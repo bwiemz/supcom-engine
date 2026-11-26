@@ -490,6 +490,7 @@ TEST_CASE("An order put in ahead of a factory's build under way ends when that b
     build.max_count = 2;
     build.begun = true;
     build.rolloff_wait = 1;
+    build.serial = 7;
     u.push_command(build, false);
     u.set_block_command_queue(true);
     UnitCommand more = build_of("a", 202);
@@ -499,5 +500,6 @@ TEST_CASE("An order put in ahead of a factory's build under way ends when that b
     REQUIRE(order_ids(u) == std::vector<osc::u32>{201});
     CHECK(u.command_queue().front().count == 2);
     CHECK(u.command_queue().front().max_count == 2);
+    CHECK(u.command_queue().front().serial == 7);
     CHECK_FALSE(u.command_queue().front().begun);
 }

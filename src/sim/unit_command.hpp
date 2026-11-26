@@ -164,6 +164,8 @@ struct UnitCommand {
     /// Moho's mIndex: the id of the queued order this one goes in before;
     /// with its top byte 0xFF, to the back.
     u32 insert_before = 0xFFFFFFFFu;
+    /// Moho's CUnitCommand::mInstanceSerial: when the order was made, among all (0: not yet).
+    u32 serial = 0;
     /// A group order's formation (a /lua/formations.lua function, e.g.
     /// AttackFormation): the sim lays its units out in slots about the target
     /// when it applies the order (M204). Empty: every unit to the target.

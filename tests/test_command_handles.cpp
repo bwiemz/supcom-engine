@@ -18,6 +18,7 @@ extern "C" {
 
 #include <memory>
 #include <string>
+#include <vector>
 
 using osc::sim::CommandType;
 using osc::sim::Unit;
@@ -125,4 +126,32 @@ TEST_CASE("IsCommandDone takes one command", "[commandhandle]") {
     CHECK(w.run("IsCommandDone(1, 2)").find("expected 1 args, but got 2") != std::string::npos);
     CHECK(w.run("IsCommandDone('move')").find("Expected a game object") != std::string::npos);
     CHECK(w.run("IsCommandDone(nil)").find("Expected a game object") != std::string::npos);
+}
+
+TEST_CASE("Each order a script issues has a handle of its own, though the sim's ids are past a "
+          "float's whole numbers",
+          "[commandhandle]") {
+    CommandWorld w;
+    lua_State* L = w.lua.raw();
+    std::vector<Unit*> units;
+    for (const char* name : {"a", "b"}) {
+        Unit& u = w.unit(w.spawn());
+        u.set_motion_type("RULEUMT_Land");
+        u.add_command_cap("RULEUCC_Move");
+        lua_newtable(L);
+        lua_pushstring(L, "_c_object");
+        lua_pushlightuserdata(L, &u);
+        lua_rawset(L, -3);
+        lua_setglobal(L, name);
+        units.push_back(&u);
+    }
+    REQUIRE(
+        w.run("first = IssueMove({a}, {10, 0, 10}) second = IssueMove({b}, {20, 0, 20})").empty());
+    REQUIRE(units[1]->command_queue().size() == 1);
+    CHECK(units[1]->command_queue().front().command_id == 0x80000001u);
+
+    units[0]->clear_commands();
+    CHECK(w.run("assert(first ~= second)").empty());
+    CHECK(w.run("assert(IsCommandDone(first))").empty());
+    CHECK(w.run("assert(not IsCommandDone(second))").empty());
 }
