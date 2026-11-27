@@ -419,6 +419,8 @@ void StateIO::save(StateWriter& w, const UnitCommand& c) {
     w.i32v(c.patrol_scan);
     w.i32v(c.handout_wait);
     w.b(c.guard_prepared);
+    w.b(c.guard_ward_unfinished);
+    w.b(c.silo_assist);
     w.ids(c.patrol_claimed);
     w.vec3(c.patrol_from);
     w.i32v(c.patrol_runs);
@@ -494,6 +496,8 @@ void StateIO::load(StateReader& r, UnitCommand& c) {
     c.patrol_scan = r.i32v();
     c.handout_wait = r.i32v();
     c.guard_prepared = r.b();
+    c.guard_ward_unfinished = r.b();
+    c.silo_assist = r.b();
     c.patrol_claimed = r.ids();
     c.patrol_from = r.vec3();
     c.patrol_runs = r.i32v();
@@ -1307,6 +1311,7 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.f64v(u.repair_build_time_);
     w.f64v(u.repair_cost_mass_);
     w.f64v(u.repair_cost_energy_);
+    w.b(u.repair_inherits_work_);
     w.id(u.capture_target_id_);
     w.i32v(u.capture_ticks_);
     w.i32v(u.capture_progress_);
@@ -1763,6 +1768,7 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.repair_build_time_ = r.f64v();
     u.repair_cost_mass_ = r.f64v();
     u.repair_cost_energy_ = r.f64v();
+    u.repair_inherits_work_ = r.b();
     u.capture_target_id_ = r.id();
     u.capture_ticks_ = r.i32v();
     u.capture_progress_ = r.i32v();

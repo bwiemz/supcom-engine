@@ -777,6 +777,7 @@ public:
     EntityId repair_target_id() const { return repair_target_id_; }
     void set_repair_target_id(EntityId id) { repair_target_id_ = id; }
     bool is_repairing() const { return static_cast<bool>(repair_target_id_); }
+    bool repair_inherits_work() const { return repair_inherits_work_; }
     bool start_repair(const UnitCommand& cmd, EntityRegistry& registry, lua_State* L);
     bool progress_repair(f64 dt, EntityRegistry& registry, lua_State* L,
                           f32 efficiency = 1.0f);
@@ -814,6 +815,11 @@ public:
     /// Slot -> enhancement, by slot name (scripts see them in this order).
     const std::map<std::string, std::string>& enhancements() const { return enhancements_; }
     bool is_enhancing() const { return enhancing_; }
+    void set_enhancing(bool e) { enhancing_ = e; }
+    /// Moho's UNITSTATE_Enhancing.
+    bool enhances() const;
+    /// Moho's UNITSTATE_Upgrading.
+    bool upgrades() const;
     const std::string& enhance_name() const { return enhance_name_; }
     /// Reads the enhancement from the unit's own blueprint in `store` (not
     /// self.Blueprint, which only FAF's unit script sets).
@@ -1925,7 +1931,29 @@ private:
     /// or nothing while the guard goes on as before. `ref` is what it
     /// guards: the guarded unit's position, or the point.
     std::optional<OrderStep> guard_engage(UnitCommand& cmd, const Unit* guarded, const Vector3& ref,
-                                          SimContext& ctx);
+                                          SimContext& ctx, bool& looks, bool task_out = false);
+    /// Moho's CUnitGuardTask::GetBestEnemy and SetEnemy.
+    std::optional<OrderStep> guard_look(UnitCommand& cmd, const Unit* guarded, const Vector3& ref,
+                                        SimContext& ctx);
+    std::optional<OrderStep> guard_runs(UnitCommand& cmd, Unit& ward, bool looked, bool help_ended,
+                                        SimContext& ctx);
+    /// Moho's CUnitGuardTask constructor's flag.
+    bool guard_ward_unfinished(const UnitCommand& cmd, EntityRegistry& registry) const;
+    /// Moho's CUnitGuardTask::ShouldAbortGuardForBuilderContext.
+    bool guard_ends_for_builder(const UnitCommand& cmd, Unit* ward, SimContext& ctx);
+    bool guard_finds_work(Unit* ward, const Vector3& point, SimContext& ctx);
+    /// Moho's CUnitGuardTask::TryResolveGuardBuildBlueprint.
+    const UnitCommand* guard_build_to_take_up(const Unit& ward, SimContext& ctx) const;
+    /// Moho's CUnitGuardTask::DispatchMobileBuildTask.
+    OrderStep take_up_guard_build(UnitCommand& cmd, const Unit& ward, const UnitCommand& build);
+    void hand_out_guard_task(UnitCommand& cmd, const Unit* ward, UnitCommand task);
+    /// Moho's CUnitGuardTask::SelectAssistOrCaptureCandidateUnit.
+    Unit* guard_assist_candidate(Unit& ward, SimContext& ctx) const;
+    /// Moho's CUnitGuardTask::SelectAssistOrCaptureCandidateUnit.
+    Unit* guard_point_candidate(const Vector3& point, SimContext& ctx) const;
+    /// Moho's CUnitGuardTask::DispatchAssistOrCaptureTask.
+    bool guard_dispatch(UnitCommand& cmd, const Unit* ward, Unit& help, SimContext& ctx);
+    OrderStep end_guard();
     /// A Guard of a point: go there, and take on enemies near it.
     OrderStep order_guard_point(UnitCommand& cmd, SimContext& ctx);
     /// Head for `goal`, setting a new path only when it moved by a unit.
@@ -1954,7 +1982,12 @@ private:
     /// first.
     OrderStep order_repair_construction(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff,
                                         Unit& target, bool task_waits = false);
-    /// Help with what the guarded unit works on, or follow it. Never ends.
+    static const Unit* guard_repair_reach(const UnitCommand& cmd, const Unit& target,
+                                          EntityRegistry& registry);
+    static Unit* guard_repair_target(Unit& target, EntityRegistry& registry);
+    /// Moho's CUnitRepairTask with isSilo.
+    OrderStep order_silo_assist(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff,
+                                Unit& silo);
     OrderStep order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff);
     /// A factory guarding a factory takes work from its queue (Moho's guard
     /// task for an immobile FACTORY, TryDispatchFactoryOrUpgradeFromGuardQueues).
@@ -2224,6 +2257,7 @@ private:
     f64 repair_build_time_ = 0;   // target's Economy.BuildTime
     f64 repair_cost_mass_ = 0;    // target's Economy.BuildCostMass
     f64 repair_cost_energy_ = 0;  // target's Economy.BuildCostEnergy
+    bool repair_inherits_work_ = false; // Moho's mInheritingWork
     EntityId capture_target_id_{}; // the unit it captures, once begun (Moho's mTargetEntity)
     i32 capture_ticks_ = 0;        // the capture's ticks, one captor's (Moho's mCaptureTime)
     i32 capture_progress_ = 0;     // of them, done (Moho's mCaptureProgress)
