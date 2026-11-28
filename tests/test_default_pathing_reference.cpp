@@ -394,7 +394,7 @@ Scene id_scene(IdHistory& history) {
         "id histories",
         kRefillBeat + 600,
         kCrowdBeat + 150,
-        0x7e58f271u,
+        0xec496acau,
         [](Game&) {},
         [&history](Game& g, int t) {
             if (t < static_cast<int>(kSpent)) {
@@ -566,7 +566,7 @@ Scene water_scene(WaterWatch& watch) {
         "water",
         900,
         200,
-        0x5ddfc845u,
+        0x1133d1cfu,
         [](Game& g) {
             g.make("frigate", 1, 78.5f, 10.5f);
             g.make("frigate", 1, 84.5f, 14.5f);

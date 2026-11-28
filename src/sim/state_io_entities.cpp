@@ -576,6 +576,7 @@ void StateIO::save(StateWriter& w, const Navigator& n) {
     w.vec3(n.motion_node_.direction);
     w.b(n.motion_node_set_);
     w.b(n.motion_node_stops_);
+    w.b(n.drove_moho_);
     w.u8v(n.collision_.type);
     w.b(n.steer_paused_);
 }
@@ -633,6 +634,7 @@ void StateIO::load(StateReader& r, Navigator& n, SimState& sim, i32 army) {
     n.motion_node_.direction = r.vec3();
     n.motion_node_set_ = r.b();
     n.motion_node_stops_ = r.b();
+    n.drove_moho_ = r.b();
     n.collision_.type = r.u8v();
     n.steer_paused_ = r.b();
 }
@@ -1232,8 +1234,8 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.f32v(u.hover_physics_.max_acceleration);
     w.f32v(u.hover_physics_.wobble_factor);
     w.f32v(u.hover_physics_.wobble_speed);
-    for (const Vector3* v : {&u.hover_step_, &u.hover_tilt_, &u.wobble_offset_, &u.wobble_velocity_,
-                             &u.wobble_target_}) {
+    for (const Vector3* v : {&u.motion_accel_, &u.hover_tilt_, &u.wobble_offset_,
+                             &u.wobble_velocity_, &u.wobble_target_}) {
         w.vec3(*v);
     }
     for (const blueprints::Footprint* fp : {&u.footprints_.main, &u.footprints_.alt}) {
@@ -1332,8 +1334,9 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.f32v(d.rotate_threshold);
     w.f32v(d.max_speed_reverse);
     w.f32v(d.backup_distance);
-    w.f32v(d.turn_facing_rate);
     w.f32v(d.max_steer_force);
+    w.f32v(d.turn_degrees);
+    w.f32v(d.turn_facing_degrees);
     const Unit::LifeBar& bar = u.life_bar_;
     w.f32v(bar.size);
     w.f32v(bar.height);
@@ -1613,6 +1616,7 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     enum8(w, u.motion_state_);
     w.vec3(u.tumble_torque_);
     w.vec3(u.velocity_);
+    w.vec3(u.tick_velocity_);
     // motion_step_: taken by the tick's commit, zero between ticks
     w.id(u.creator_id_);
     w.b(u.lifts_off_);
@@ -1685,7 +1689,7 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.hover_physics_.max_acceleration = r.f32v();
     u.hover_physics_.wobble_factor = r.f32v();
     u.hover_physics_.wobble_speed = r.f32v();
-    for (Vector3* v : {&u.hover_step_, &u.hover_tilt_, &u.wobble_offset_, &u.wobble_velocity_,
+    for (Vector3* v : {&u.motion_accel_, &u.hover_tilt_, &u.wobble_offset_, &u.wobble_velocity_,
                        &u.wobble_target_}) {
         *v = r.vec3();
     }
@@ -1789,8 +1793,9 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     d.rotate_threshold = r.f32v();
     d.max_speed_reverse = r.f32v();
     d.backup_distance = r.f32v();
-    d.turn_facing_rate = r.f32v();
     d.max_steer_force = r.f32v();
+    d.turn_degrees = r.f32v();
+    d.turn_facing_degrees = r.f32v();
     Unit::LifeBar& bar = u.life_bar_;
     bar.size = r.f32v();
     bar.height = r.f32v();
@@ -2075,6 +2080,7 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.motion_state_ = enum8<Unit::MotionState>(r);
     u.tumble_torque_ = r.vec3();
     u.velocity_ = r.vec3();
+    u.tick_velocity_ = r.vec3();
     u.creator_id_ = r.id();
     u.lifts_off_ = r.b();
     u.aborted_command_ = r.u32v();

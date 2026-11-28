@@ -126,8 +126,11 @@ static void read_drive(lua_State* L, const BlueprintStore& store, const Blueprin
         if (drive.max_accel <= 0) drive.max_accel = max_speed;
         drive.max_brake = number("MaxBrake", drive.max_accel);
         if (drive.max_brake <= 0) drive.max_brake = drive.max_accel;
-        drive.turn_rate = number("TurnRate", 0) * kDegToRad;
-        if (drive.turn_rate <= 0) drive.turn_rate = 90.0f * kDegToRad;
+        drive.turn_degrees = number("TurnRate", 0);
+        if (drive.turn_degrees <= 0) {
+            drive.turn_degrees = 90.0f;
+        }
+        drive.turn_rate = drive.turn_degrees * kDegToRad;
         drive.turn_radius = number("TurnRadius", 0);
         // FAF: MaxSpeedReverse defaults to MaxSpeed (every retail unit gives it).
         drive.max_speed_reverse = number("MaxSpeedReverse", max_speed);
@@ -142,7 +145,7 @@ static void read_drive(lua_State* L, const BlueprintStore& store, const Blueprin
             drive.backup_distance = size_z * 3.0f;
         }
         drive.rotate_threshold = number("RotateOnSpotThreshold", 0.5f);
-        drive.turn_facing_rate = number("TurnFacingRate", 0) * kDegToRad;
+        drive.turn_facing_degrees = number("TurnFacingRate", 0);
         drive.max_steer_force = number("MaxSteerForce", 0);
         lua_pushstring(L, "RotateOnSpot");
         lua_rawget(L, physics);

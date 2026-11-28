@@ -139,6 +139,7 @@ TEST_CASE("A unit put down in a lake stands on its bed, on the seabed layer", "[
     // The original game's Warp onto a lake's bed leaves an amphibious tank on
     // the seabed layer at once, standing as moving.
     Unit* u = mover(sim, "RULEUMT_Amphibious", 30.0f, 64.0f);
+    u->warp(sim.terrain(), {30.0f, 0.0f, 64.0f});
     ticks(sim, 5);
     CHECK(u->layer() == "Seabed");
     CHECK(u->position().y == Catch::Approx(0.0f).margin(0.01));
