@@ -532,15 +532,29 @@ TEST_CASE("A repeating factory's raised order goes round whole, its count back a
 TEST_CASE("A factory's build under way ends unfinished a beat after its order goes from behind "
           "an order put in ahead of it, and that order goes too",
           "[session][rules]") {
+    const bool players = GENERATE(false, true);
+    CAPTURE(players);
     for (const bool removed : {false, true}) {
         CAPTURE(removed);
         BuildRuleHarness h;
         REQUIRE(h.state.do_string("__blueprints.test_tank.Economy.BuildTime = 200\n"
-                                  "local factory = CreateUnit('test_factory', 1, 0, 0, 0)\n"
-                                  "IssueBuildFactory({factory}, 'test_tank', 1)\n"
-                                  "IssueBuildFactory({factory}, 'test_experimental', 1)\n"));
+                                  "__factory = CreateUnit('test_factory', 1, 0, 0, 0)\n"));
         osc::sim::Unit* f = find_factory(h);
         REQUIRE(f);
+        if (players) {
+            const auto issue = [&](const char* blueprint, osc::u32 id) {
+                osc::sim::UnitCommand build;
+                build.type = osc::sim::CommandType::BuildFactory;
+                build.blueprint_id = blueprint;
+                build.command_id = id;
+                h.sim.schedule_command(0, {f->entity_id()}, build, false);
+            };
+            issue("test_tank", 0x01000000u);
+            issue("test_experimental", 0x01000002u);
+        } else {
+            REQUIRE(h.state.do_string("IssueBuildFactory({__factory}, 'test_tank', 1)\n"
+                                      "IssueBuildFactory({__factory}, 'test_experimental', 1)\n"));
+        }
         const auto building = [&] {
             const osc::sim::Entity* e = h.sim.entity_registry().find(f->build_target_id());
             return e ? e->blueprint_id() : std::string();

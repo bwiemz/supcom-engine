@@ -4994,10 +4994,9 @@ static int l_FlushIntelInRect(lua_State* L) {
     return 0;
 }
 
-// IsCommandDone(command): whether an Issue*'s command is finished -- no live
-// unit still has it queued. Moho's is done once the CUnitCommand is gone
-// (faf-re cfunc_IsCommandDoneL); retail's factories wait on it for a new
-// unit to roll off before they take the next build.
+// IsCommandDone(command): whether an Issue*'s command is finished: Moho's
+// CUnitCommand is gone (faf-re cfunc_IsCommandDoneL). Retail's factories wait
+// on it for a new unit to roll off before they take the next build.
 static int l_IsCommandDone(lua_State* L) {
     const int n = lua_gettop(L);
     if (n != 1) return arg_count_error(L, "IsCommandDone(command)", 1, n);
@@ -5005,9 +5004,9 @@ static int l_IsCommandDone(lua_State* L) {
         return luaL_error(L, "Expected a game object. (Did you call with '.' instead of ':'?)");
     auto* sim = get_sim(L);
     const lua_Number id = lua_tonumber(L, 1);
-    const bool queued =
-        sim && id >= 1 && id <= 4294967295.0 && sim->command_queued(static_cast<u32>(id));
-    lua_pushboolean(L, queued ? 0 : 1);
+    const bool alive =
+        sim && id >= 1 && id <= 4294967295.0 && sim->command_alive(static_cast<u32>(id));
+    lua_pushboolean(L, alive ? 0 : 1);
     return 1;
 }
 

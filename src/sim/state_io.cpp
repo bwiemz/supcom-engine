@@ -26,7 +26,7 @@ namespace osc::sim {
 namespace {
 
 constexpr char kMagic[8] = {'O', 'S', 'C', 'S', 'I', 'M', '0', '1'};
-constexpr u32 kVersion = 137; // 2: entities' wanted loops (M216b);
+constexpr u32 kVersion = 138; // 2: entities' wanted loops (M216b);
                               // 3: emitter overrides (M214d);
                               // 4: jammers' fake blips (M215e); 5: intel handles (M215g);
                               // 6: weapons' lead physics;
@@ -187,6 +187,7 @@ constexpr u32 kVersion = 137; // 2: entities' wanted loops (M216b);
                               //      orders' serials
                               // 136: a unit's velocity a tick; TurnRate, TurnFacingRate in degrees
                               // 137: a mobile build's Building state, kept as its site moves
+                              // 138: the players' orders not yet deleted; no lost work's beat
 
 
 // Past any game's ids (entities_ is indexed by id: a late game's runs to a
@@ -570,6 +571,7 @@ void StateIO::save(StateWriter& w, const SimState& sim) {
     }
     save_id_pool(w, sim.sim_command_ids_);
     save_ids(w, std::vector<u32>(sim.sim_commands_.begin(), sim.sim_commands_.end()));
+    save_ids(w, std::vector<u32>(sim.player_commands_.begin(), sim.player_commands_.end()));
     w.u32v(sim.next_command_serial_);
     w.u32v(sim.player_commands_issued_);
     w.b(sim.game_ended_);
@@ -834,6 +836,8 @@ void StateIO::load(StateReader& r, SimState& sim) {
     }
     const std::vector<u32> held = load_ids(r);
     sim.sim_commands_ = std::set<u32>(held.begin(), held.end());
+    const std::vector<u32> players = load_ids(r);
+    sim.player_commands_ = std::set<u32>(players.begin(), players.end());
     sim.next_command_serial_ = r.u32v();
     sim.player_commands_issued_ = r.u32v();
     sim.game_ended_ = r.b();

@@ -747,36 +747,36 @@ static int platoon_FindPrioritizedUnit(lua_State* L) {
     return 1;
 }
 
-// platoon:IsCommandsActive(cmdId)
-// Returns true if any unit in the platoon still has a command with this ID.
+// platoon:IsCommandsActive(commands): whether any of the commands, a list or
+// one, still exists, as Moho's cfunc_CPlatoonIsCommandsActiveL asks of each.
 static int platoon_IsCommandsActive(lua_State* L) {
+    const int n = lua_gettop(L);
+    if (n != 2) {
+        return arg_count_error(L, "CPlatoon:IsCommandsActive()", 2, n);
+    }
     auto* platoon = check_platoon(L);
     auto* sim = get_sim(L);
     if (!platoon || !sim) {
         lua_pushboolean(L, 0);
         return 1;
     }
-
-    u32 cmd_id = static_cast<u32>(lua_tonumber(L, 2));
-    if (cmd_id == 0) {
-        lua_pushboolean(L, 0);
-        return 1;
-    }
-
-    for (sim::EntityId id : platoon->unit_ids()) {
-        auto* e = sim->entity_registry().find(id);
-        if (!e || e->destroyed() || !e->is_unit()) continue;
-        auto* unit = static_cast<sim::Unit*>(e);
-
-        for (const auto& cmd : unit->command_queue()) {
-            if (cmd.command_id == cmd_id) {
-                lua_pushboolean(L, 1);
-                return 1;
-            }
+    const auto alive = [&](int index) {
+        if (lua_type(L, index) != LUA_TNUMBER) {
+            return false;
+        }
+        const lua_Number id = lua_tonumber(L, index);
+        return id >= 1 && id <= 4294967295.0 && sim->command_alive(static_cast<u32>(id));
+    };
+    bool active = alive(2);
+    if (lua_istable(L, 2)) {
+        const int count = luaL_getn(L, 2);
+        for (int i = 1; i <= count && !active; ++i) {
+            lua_rawgeti(L, 2, i);
+            active = alive(lua_gettop(L));
+            lua_pop(L, 1);
         }
     }
-
-    lua_pushboolean(L, 0);
+    lua_pushboolean(L, active ? 1 : 0);
     return 1;
 }
 
