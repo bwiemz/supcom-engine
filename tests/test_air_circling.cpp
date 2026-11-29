@@ -3,6 +3,7 @@
 // a drone circles what it works on. HoverOverAttack aircraft, and winged
 // ones, never circle.
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include "blueprints/blueprint_store.hpp"
@@ -1163,4 +1164,96 @@ TEST_CASE("A flier moves its collision box's centre by its velocity and stands t
     }
     CHECK(d.is_repairing());
     CHECK(turned_most > 0.002f);
+}
+
+namespace {
+
+/// Flat at 10, with a hill of `hill` on the points 70..71: in a look ahead of 8 or more from
+/// 66.3, 66.3, not of 4.
+std::unique_ptr<osc::map::Terrain> hill_ground(f32 hill) {
+    std::vector<osc::u16> heights(static_cast<size_t>(129) * 129, 1280);
+    if (hill > 0.0f) {
+        for (size_t z = 70; z <= 71; ++z) {
+            for (size_t x = 70; x <= 71; ++x) {
+                heights[z * 129 + x] = static_cast<osc::u16>(hill * 128.0f);
+            }
+        }
+    }
+    osc::map::Heightmap hm(128, 128, 1.0f / 128.0f, std::move(heights));
+    return std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false);
+}
+
+/// A build drone's velocity after one circling step round 63, 63 from 66.3, 66.3, `above` its
+/// height, at 2 a second west; its move's goal is `off` west.
+Vector3 drone_circles(f32 hill, f32 off, f32 above) {
+    World w(hill_ground(hill));
+    Unit& d = *w.make("buildbot", 66.3f, 66.3f);
+    d.set_position({66.3f, 13.0f + above, 66.3f});
+    d.set_current_altitude(3.0f + above);
+    d.set_air_velocity({-2.0f, 0.0f, 0.0f});
+    osc::sim::CircleAround around;
+    around.center = {63.0f, 10.0f, 63.0f};
+    around.move_goal = {66.3f - off, 10.0f, 66.3f};
+    osc::sim::fly_circling(d, around, w.sim, w.sim.terrain(), 0.1f);
+    return d.air_velocity();
+}
+
+} // namespace
+
+TEST_CASE("A circling drone damps by CalcMoveAir's move: by its height over the ground ahead of "
+          "it, toward its move's goal, and slowed short of rising ground",
+          "[air_circling]") {
+    f32 off = 0.0f;
+    f32 above = 0.0f;
+    f32 hill = 0.0f;
+    SECTION("a goal 7.79 off, 1.81 over its height, the ground ahead 10 higher (Lainelas)") {
+        off = 7.7928f;
+        above = 1.8135f;
+        hill = 20.0f;
+    }
+    SECTION("a goal 7.89 off, 1.5 over its height, the ground ahead 10 higher (great_game)") {
+        off = 7.8869f;
+        above = 1.4955f;
+        hill = 20.0f;
+    }
+    SECTION("a goal 20 off, 1.39 under its height, the ground ahead 15 higher (Setons_Fungame)") {
+        off = 20.0f;
+        above = -1.3889f;
+        hill = 25.0f;
+    }
+    const Vector3 flat = drone_circles(0.0f, off, above);
+    const Vector3 rising = drone_circles(hill, off, above);
+    INFO("flat " << flat.x << " " << flat.z << ", rising ground ahead " << rising.x << " "
+                 << rising.z);
+    CHECK(flat.x - rising.x == Catch::Approx(0.6f).margin(0.01f));
+    CHECK(flat.z == rising.z);
+}
+
+TEST_CASE("A circling gunship with an order after its attack damps as one flying through at its "
+          "top speed",
+          "[air_circling]") {
+    const auto circling = [](bool then_move) {
+        auto w = std::make_unique<World>();
+        Unit& g = *w->make("gunship", 40.0f, 64.0f);
+        World::arm(g, 8.0f);
+        World::attack_ground(g, {60.0f, 10.0f, 64.0f});
+        tick_until([&] { w->tick(g); }, "the gunship circles its target", 200,
+                   [&] { return engaged(g) && g.air_combat().flying; });
+        for (int t = 0; t < 5; ++t) {
+            w->tick(g);
+        }
+        if (then_move) {
+            osc::sim::UnitCommand move;
+            move.type = osc::sim::CommandType::Move;
+            move.target_pos = {90.0f, 10.0f, 64.0f};
+            g.push_command(move, false);
+        }
+        w->tick(g);
+        const Vector3 v = g.air_velocity();
+        return std::hypot(v.x, v.z);
+    };
+    const f32 alone = circling(false);
+    const f32 then_moving = circling(true);
+    INFO("speed with the attack alone " << alone << ", with a move after " << then_moving);
+    CHECK(then_moving > alone + 0.05f);
 }
