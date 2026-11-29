@@ -246,20 +246,26 @@ void forget_target(UnitCommand& c) {
     c.patrol_claimed.clear();
 }
 
-// Moho's FindCommandById and OkayToMessWith(command): the units that hold the order, whoever
-// the edit names, if the edit's source may give them orders.
-std::vector<Unit*> holders_of(SimState& sim, u32 id) {
-    std::vector<Unit*> holders;
+// Moho's FindCommandById and OkayToMessWith(command): the order with the id, wherever it is held,
+// if its units take the source's orders; of two the engine holds under one id, the newer.
+std::vector<std::pair<Unit*, UnitCommand*>> orders_with_id(SimState& sim, u32 id) {
+    std::vector<std::pair<Unit*, UnitCommand*>> orders;
+    u32 newest = 0;
     sim.entity_registry().for_each_unit([&](Entity& e) {
         auto& u = static_cast<Unit&>(e);
-        if (!u.destroyed() && !u.commands_with_id(id).empty()) {
-            holders.push_back(&u);
+        if (u.destroyed()) {
+            return;
+        }
+        for (UnitCommand* c : u.commands_with_id(id)) {
+            newest = std::max(newest, c->serial);
+            orders.emplace_back(&u, c);
         }
     });
-    if (!holders.empty() && !sim.okay_to_mess_with(holders.front()->army())) {
-        holders.clear();
+    std::erase_if(orders, [&](const auto& o) { return o.second->serial != newest; });
+    if (!orders.empty() && !sim.okay_to_mess_with(orders.front().first->army())) {
+        orders.clear();
     }
-    return holders;
+    return orders;
 }
 
 void set_command_target(SimState& sim, lua_State* L, const SimCallbackEntry& cb) {
@@ -268,20 +274,29 @@ void set_command_target(SimState& sim, lua_State* L, const SimCallbackEntry& cb)
         return;
     }
     std::vector<SimState::CommandToRetarget> orders;
-    for (Unit* u : holders_of(sim, static_cast<u32>(*command))) {
-        for (UnitCommand* c : u->commands_with_id(static_cast<u32>(*command))) {
-            if (c->from_patrol || c->from_guard) {
-                continue;
-            }
-            const bool front = !u->command_queue().empty() && &u->command_queue().front() == c;
-            orders.push_back({u, c, front});
+    std::vector<std::pair<Unit*, UnitCommand*>> heads;
+    for (const auto& [u, c] : orders_with_id(sim, static_cast<u32>(*command))) {
+        if (c->from_patrol || c->from_guard) {
+            continue;
+        }
+        const bool front = !u->command_queue().empty() && &u->command_queue().front() == c;
+        orders.push_back({u, c, front});
+        if (front) {
+            heads.emplace_back(u, c);
         }
     }
     std::optional<std::pair<f32, f32>> footprint;
     if (!orders.empty() && orders.front().command->type == CommandType::BuildMobile) {
         footprint = blueprint_footprint_cells(L, orders.front().command->blueprint_id);
     }
-    sim.retarget_command(cb, orders, footprint, &sim.random());
+    if (!sim.retarget_command(cb, orders, footprint, &sim.random())) {
+        return;
+    }
+    for (const auto& [u, c] : heads) {
+        if (!u->destroyed()) {
+            u->end_moved_work(*c, L, sim.entity_registry());
+        }
+    }
 }
 
 void remove_command(SimState& sim, lua_State* L, const SimCallbackEntry& cb) {
@@ -300,12 +315,10 @@ void set_command_type(SimState& sim, const SimCallbackEntry& cb) {
     if (!command || !type || static_cast<CommandType>(*type) != CommandType::Patrol) {
         return;
     }
-    for (Unit* u : holders_of(sim, static_cast<u32>(*command))) {
-        for (UnitCommand* c : u->commands_with_id(static_cast<u32>(*command))) {
-            if (c->type == CommandType::Move) {
-                c->type = CommandType::Patrol;
-                forget_target(*c);
-            }
+    for (const auto& [u, c] : orders_with_id(sim, static_cast<u32>(*command))) {
+        if (c->type == CommandType::Move) {
+            c->type = CommandType::Patrol;
+            forget_target(*c);
         }
     }
 }
@@ -496,19 +509,14 @@ void post_load(SimState& sim, lua_State* L) {
 
 } // namespace
 
-void SimState::retarget_command(const SimCallbackEntry& cb,
+bool SimState::retarget_command(const SimCallbackEntry& cb,
                                 const std::vector<CommandToRetarget>& orders,
                                 std::optional<std::pair<f32, f32>> footprint,
                                 SimRandom* picks) const {
     if (orders.empty() || !retargetable(orders.front().command->type)) {
-        return;
+        return false;
     }
     const UnitCommand& order = *orders.front().command;
-    for (const auto& o : orders) {
-        if (o.command->type == CommandType::BuildMobile && o.unit->build_target_id() && o.front) {
-            return;
-        }
-    }
     if (order.target_id) {
         const auto* target = number_in(cb, "Target", 1, 9007199254740991.0);
         const Entity* old = entity_registry_.find(order.target_id);
@@ -516,7 +524,7 @@ void SimState::retarget_command(const SimCallbackEntry& cb,
             target ? entity_registry_.find(EntityId(static_cast<u64>(*target))) : nullptr;
         if (!old || old->destroyed() || !to || to->destroyed() || to->army() != old->army() ||
             to->is_unit() != old->is_unit()) {
-            return;
+            return false;
         }
         const i32 point =
             picks && to->is_unit() ? static_cast<const Unit*>(to)->pick_target_point(*picks) : -1;
@@ -527,12 +535,12 @@ void SimState::retarget_command(const SimCallbackEntry& cb,
             o.command->target_point = point;
             forget_target(*o.command);
         }
-        return;
+        return true;
     }
     const auto* x = number_in(cb, "X", -1e6, 1e6);
     const auto* z = number_in(cb, "Z", -1e6, 1e6);
     if (!x || !z) {
-        return;
+        return false;
     }
     Vector3 point{static_cast<f32>(*x), 0.0f, static_cast<f32>(*z)};
     if (order.type == CommandType::BuildMobile && footprint) {
@@ -556,6 +564,7 @@ void SimState::retarget_command(const SimCallbackEntry& cb,
         c->target_pos = to;
         forget_target(*c);
     }
+    return true;
 }
 
 namespace {

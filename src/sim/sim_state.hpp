@@ -638,9 +638,9 @@ public:
         bool front = false;
     };
     /// Sim::SetCommandTarget / CUnitCommand::SetTarget: the order moves for
-    /// all its units, a formation keeping its shape.
+    /// all its units, a formation keeping its shape; whether it moved.
     /// `picks`: the stream a new target unit's target point is drawn from (null for a preview).
-    void retarget_command(const SimCallbackEntry& cb, const std::vector<CommandToRetarget>& orders,
+    bool retarget_command(const SimCallbackEntry& cb, const std::vector<CommandToRetarget>& orders,
                           std::optional<std::pair<f32, f32>> footprint, SimRandom* picks) const;
     /// A player's order for the units they selected, as Moho's UI issues it
     /// (M206k): a move, patrol or transport call goes to the RALLYPOINT

@@ -395,3 +395,70 @@ TEST_CASE("A move with the id of an earlier order whose walk was aborted goes on
     CHECK(b.command_queue().size() == 1);
     CHECK(b.position().x > from + 0.5f);
 }
+
+TEST_CASE("A build under way moved elsewhere ends where it stands, its unit left unfinished, and "
+          "its builder takes up the new site or fails on it",
+          "[order-switch]") {
+    struct Case {
+        const char* what;
+        f32 x;
+        f32 z;
+        bool builds;
+    };
+    const Case c = GENERATE(Case{"to free ground", 30.0f, 66.0f, true},
+                            Case{"onto the unit it left", 24.0f, 60.0f, false});
+    CAPTURE(c.what);
+    World w;
+    REQUIRE(w.state
+                .do_string("heard = ''"
+                           " function Plain:OnStopBuild(u, order)"
+                           "   heard = heard .. 'stop ' .. tostring(order) .. ' '"
+                           " end"
+                           " function Plain:OnFailedToBuild() heard = heard .. 'failed ' end")
+                .ok());
+    const auto heard = [&] {
+        lua_State* L = w.state.raw();
+        lua_getglobal(L, "heard");
+        std::string s = lua_tostring(L, -1);
+        lua_pop(L, 1);
+        return s;
+    };
+    Unit& b = *w.make("builder", 20.5f, 60.5f);
+    w.issue(b, CommandType::BuildMobile, 23.0f, 60.0f, true);
+    osc::test::tick_until([&] { w.sim.tick(); }, "the build begins", 100,
+                          [&] { return static_cast<bool>(b.build_target_id()); });
+    for (int t = 0; t < 5; ++t) {
+        w.sim.tick();
+    }
+    const EntityId left = b.build_target_id();
+    REQUIRE(left);
+    osc::sim::SimCallbackEntry cb;
+    cb.func_name = osc::sim::kSetCommandTargetCallback;
+    cb.args["Command"] = static_cast<double>(b.command_queue().front().command_id);
+    cb.args["X"] = static_cast<double>(c.x);
+    cb.args["Y"] = 0.0;
+    cb.args["Z"] = static_cast<double>(c.z);
+    cb.unit_ids = {b.entity_id()};
+    w.sim.submit_callback(cb);
+    w.sim.tick();
+    CHECK(heard() == "stop MobileBuild ");
+    CHECK(b.build_target_id() != left);
+    const auto* unfinished = static_cast<const Unit*>(w.sim.entity_registry().find(left));
+    REQUIRE(unfinished);
+    CHECK(unfinished->is_being_built());
+    if (c.builds) {
+        osc::test::tick_until([&] { w.sim.tick(); }, "a build begins at the new site", 300,
+                              [&] { return b.build_target_id() && b.build_target_id() != left; });
+        const osc::sim::Entity* site = w.sim.entity_registry().find(b.build_target_id());
+        REQUIRE(site);
+        CHECK(site->position().x == c.x);
+        CHECK(site->position().z == c.z);
+        CHECK(heard() == "stop MobileBuild ");
+    } else {
+        osc::test::tick_until([&] { w.sim.tick(); }, "the order ends", 100,
+                              [&] { return b.command_queue().empty(); });
+        CHECK(heard() == "stop MobileBuild failed ");
+        CHECK_FALSE(b.build_target_id());
+    }
+    CHECK(static_cast<const Unit*>(w.sim.entity_registry().find(left))->is_being_built());
+}

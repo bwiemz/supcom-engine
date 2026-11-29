@@ -22,6 +22,7 @@
 #include "sim/prop.hpp"
 #include "sim/sca_parser.hpp"
 #include "sim/shield.hpp"
+#include "sim/sim_callback_queue.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
@@ -2249,6 +2250,59 @@ TEST_CASE("A Lua thread's IssueClearCommands ends a unit's task inside the call"
     CHECK(w.number("cleared") > 0.0f);
     CHECK(w.number("after") == w.number("cleared"));
     CHECK_FALSE(working());
+}
+
+TEST_CASE("A reclaim, repair or capture under way ends as its order is moved to another target",
+          "[tick-phases][commands]") {
+    const std::string task = GENERATE("reclaim", "repair", "capture");
+    CAPTURE(task);
+    Phases w;
+    Unit& eng = w.make("eng", "tank", 1, 100.0f, 100.0f);
+    eng.set_build_rate(10.0f);
+    eng.set_max_build_distance(10.0f);
+    REQUIRE(w.run("stopped = 0"
+                  " function Plain:OnStopReclaim() stopped = GetGameTick() end"
+                  " function Plain:OnStopBuild() stopped = GetGameTick() end"
+                  " function Plain:OnFailedCapture() stopped = GetGameTick() end"
+                  " function Plain:GetReclaimCosts() return 100, 0, 30 end"));
+    std::vector<osc::sim::EntityId> targets;
+    for (const f32 x : {102.0f, 140.0f}) {
+        if (task == "reclaim") {
+            eng.add_category("RECLAIM");
+            auto wreck = std::make_unique<osc::sim::Prop>();
+            wreck->set_position({x, 10.0f, 100.0f});
+            wreck->reclaim_mass_max = 30.0f;
+            wreck->reclaimable_category = true;
+            targets.push_back(w.sim.entity_registry().register_entity(std::move(wreck)));
+        } else {
+            Unit& target = w.make("target", "t1", task == "repair" ? 1 : 2, x, 100.0f);
+            target.set_health(5.0f);
+            targets.push_back(target.entity_id());
+        }
+    }
+    UnitCommand work = order(task == "reclaim"  ? CommandType::Reclaim
+                             : task == "repair" ? CommandType::Repair
+                                                : CommandType::Capture,
+                             targets[0]);
+    work.command_id = 7;
+    eng.push_command(work, false);
+    const auto working = [&] {
+        return eng.is_reclaiming() || eng.is_repairing() || eng.is_capturing();
+    };
+    tick_until([&] { w.sim.tick(); }, "the engineer starts its task", 10, working);
+    REQUIRE(w.number("stopped") == 0.0f);
+
+    osc::sim::SimCallbackEntry moved;
+    moved.func_name = osc::sim::kSetCommandTargetCallback;
+    moved.args["Command"] = 7.0;
+    moved.args["Target"] = static_cast<double>(targets[1].key());
+    moved.unit_ids = {eng.entity_id()};
+    REQUIRE(w.run("now = GetGameTick()"));
+    w.sim.run_sim_callback(moved);
+    CHECK(w.number("stopped") == w.number("now"));
+    CHECK_FALSE(working());
+    REQUIRE_FALSE(eng.command_queue().empty());
+    CHECK(eng.command_queue().front().target_id == targets[1]);
 }
 
 namespace {
