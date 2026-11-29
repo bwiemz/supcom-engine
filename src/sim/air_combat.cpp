@@ -76,6 +76,56 @@ Vector3 flat_nose(const Unit& unit) {
     return {osc::dmath::sin(unit.heading()), 0.0f, osc::dmath::cos(unit.heading())};
 }
 
+/// VecSetLength: `v` scaled to `length`, unless it has none.
+void set_length(Vector3& v, f32 length) {
+    const f32 len_sq = (v.x * v.x + v.y * v.y) + v.z * v.z;
+    if (len_sq > 0.0f) {
+        const f32 scale = length / std::sqrt(len_sq);
+        v = {v.x * scale, v.y * scale, v.z * scale};
+    }
+}
+
+/// CalcMoveAir's move: ComputeAirControl steers by it, CalcAirMovementDampingFactor measures it.
+struct AirWant {
+    Vector3 want;
+    Vector3 raw;
+    f32 dist = 0.0f;
+    f32 height = 0.0f;
+};
+
+AirWant air_want(Unit& unit, const AirMove& move, SimState* sim, const map::Terrain* terrain,
+                 f32 dt) {
+    const Vector3 pos = unit.pending_position();
+    const f32 top = unit.max_airspeed() * unit.speed_mult();
+    AirWant w;
+    w.want = {move.target.x - pos.x, 0.0f, move.target.z - pos.z};
+    w.dist = std::sqrt(w.want.x * w.want.x + w.want.z * w.want.z);
+    set_length(w.want, move.top_speed ? top : std::min(w.dist, top));
+    w.raw = w.want;
+    const u32 tick = sim ? sim->tick_count() : unit.next_lift_tick();
+    const f32 slow = unit.track_lift_ground(terrain, w.dist, tick, dt, move.landing);
+    w.want.x *= slow;
+    w.want.z *= slow;
+    w.height = pos.y - unit.air_floor(terrain, pos.x, pos.z);
+    w.want.y = unit.lift_ground() + move.elevation - pos.y;
+    if (move.landing && w.want.y < 0.0f) {
+        static const CategoryName kTransportation{"TRANSPORTATION"};
+        w.want.y = unit.has_category(kTransportation) ? std::min(w.want.y, -3.0f)
+                                                      : std::min(w.want.y * 0.5f, -0.25f);
+    }
+    if (!(move.landing && move.elevation == 0.0f) && move.elevation > 0.0f &&
+        w.height < move.elevation * 0.5f) {
+        const Vector3 v0 = unit.air_velocity();
+        const f32 lv = unit.lift_velocity();
+        if (top * 0.08f > std::sqrt(v0.x * v0.x + lv * lv + v0.z * v0.z)) {
+            const f32 ratio = std::min(w.height / move.elevation, 1.0f);
+            w.want.x *= ratio;
+            w.want.z *= ratio;
+        }
+    }
+    return w;
+}
+
 /// Moho's RandomUniformIntRange: [lo, hi); lo when the range is empty.
 i32 uniform(SimRandom& rng, i32 lo, i32 hi) {
     return hi <= lo ? lo : static_cast<i32>(rng.next_int(lo, hi - 1));
@@ -380,41 +430,14 @@ void fly_winged_to(Unit& unit, const Vector3& goal, SimState& sim, const map::Te
 void fly_air_move(Unit& unit, const AirMove& move, SimState* sim, const map::Terrain* terrain,
                   f32 dt) {
     const AirCombatRules& r = unit.air_combat_rules();
-    Vector3 pos = unit.pending_position();
     const f32 top = unit.max_airspeed() * unit.speed_mult();
-    const f32 dx = move.target.x - pos.x;
-    const f32 dz = move.target.z - pos.z;
-    const f32 dist = std::sqrt(dx * dx + dz * dz);
-    const f32 speed = move.top_speed ? top : std::min(dist, top);
+    const AirWant w = air_want(unit, move, sim, terrain, dt);
+    const Vector3& want = w.want;
+    const Vector3& raw = w.raw;
+    const f32 dist = w.dist;
+    const f32 height = w.height;
     if (dist > unit.start_turn_distance()) {
         unit.set_unit_state("CannotFindPlaceToLand", false);
-    }
-    Vector3 want{};
-    if (dist > 0.0f) {
-        want = {dx / dist * speed, 0.0f, dz / dist * speed};
-    }
-    const Vector3 raw = want;
-    const u32 tick = sim ? sim->tick_count() : unit.next_lift_tick();
-    const f32 slow = unit.track_lift_ground(terrain, dist, tick, dt, move.landing);
-    want.x *= slow;
-    want.z *= slow;
-    const Vector3 v0 = unit.air_velocity();
-
-    const f32 height = pos.y - unit.air_floor(terrain, pos.x, pos.z);
-    want.y = unit.lift_ground() + move.elevation - pos.y;
-    if (move.landing && want.y < 0.0f) {
-        static const CategoryName kTransportation{"TRANSPORTATION"};
-        want.y = unit.has_category(kTransportation) ? std::min(want.y, -3.0f)
-                                                    : std::min(want.y * 0.5f, -0.25f);
-    }
-    if (!(move.landing && move.elevation == 0.0f) && move.elevation > 0.0f &&
-        height < move.elevation * 0.5f) {
-        const f32 lv = unit.lift_velocity();
-        if (top * 0.08f > std::sqrt(v0.x * v0.x + lv * lv + v0.z * v0.z)) {
-            const f32 ratio = std::min(height / move.elevation, 1.0f);
-            want.x *= ratio;
-            want.z *= ratio;
-        }
     }
 
     const Quaternion body = unit.pending_orientation();
@@ -485,19 +508,6 @@ void circling_draws(AirCombatState& st, const AirCombatRules& r, f32 attack_elev
                       scaled(static_cast<u32>(std::max(longest - shortest, 0)));
 }
 
-namespace {
-
-/// VecSetLength: `v` scaled to `length`, unless it has none.
-void set_length(Vector3& v, f32 length) {
-    const f32 len_sq = (v.x * v.x + v.y * v.y) + v.z * v.z;
-    if (len_sq > 0.0f) {
-        const f32 scale = length / std::sqrt(len_sq);
-        v = {v.x * scale, v.y * scale, v.z * scale};
-    }
-}
-
-} // namespace
-
 CirclingSteer circling_steer(const CirclingInput& in, const map::Terrain* terrain) {
     // The way to the centre, flat; due east when it is overhead.
     Vector3 toward{in.center.x - in.position.x, 0.0f, in.center.z - in.position.z};
@@ -566,29 +576,23 @@ void fly_circling(Unit& unit, const CircleAround& around, SimState& sim,
     in.height = r.attack_elevation + st.circle_elevation;
     in.reverse = st.circle_reverse;
     in.fly_in_water = unit.fly_in_water();
-    const f32 to_x = around.center.x - pos.x;
-    const f32 to_z = around.center.z - pos.z;
-    unit.track_lift_ground(terrain, std::sqrt(to_x * to_x + to_z * to_z), sim.tick_count(), dt);
+    AirMove move;
+    move.target = around.move_goal;
+    move.elevation = unit.elevation_target();
+    move.top_speed = around.top_speed;
+    const AirWant w = air_want(unit, move, &sim, terrain, dt);
     const CirclingSteer steer = circling_steer(in, terrain);
 
-    // CalcAirMovementDampingFactor reads its move vector, to its goal at most
-    // its top speed long, and to its flying height.
     const f32 top = unit.max_airspeed() * unit.speed_mult();
-    f32 damping = 1.0f;
     static const CategoryName kTargetChaser{"TARGETCHASER"};
-    if (!unit.has_category(kTargetChaser)) {
-        const f32 mx = around.move_goal.x - pos.x;
-        const f32 mz = around.move_goal.z - pos.z;
-        const f32 flat = std::min(std::sqrt(mx * mx + mz * mz), top);
-        const f32 my = unit.air_floor(terrain, pos.x, pos.z) + unit.elevation_target() - pos.y;
-        damping =
-            air_move_damping(std::sqrt(flat * flat + my * my), top, r.k_move, r.k_move_damping);
-    }
+    const f32 want_len = std::sqrt(w.want.x * w.want.x + w.want.y * w.want.y + w.want.z * w.want.z);
+    const f32 damping = unit.has_category(kTargetChaser)
+                            ? 1.0f
+                            : air_move_damping(want_len, top, r.k_move, r.k_move_damping);
     const f32 elevation = unit.elevation_target();
-    const f32 height = pos.y - unit.air_floor(terrain, pos.x, pos.z);
     const AirAxes axes =
         hover_axes(unit.pending_orientation(), unit.air_dv(), r.bank_factor, r.bank_forward,
-                   elevation > 0.0f ? height / elevation : 1.0f, steer.toward);
+                   elevation > 0.0f ? w.height / elevation : 1.0f, steer.toward);
     air_control(unit, steer.velocity, steer.velocity.y, damping, axes, false, r.circling_turn_mult,
                 0.0f, &sim, terrain, dt);
 }

@@ -214,6 +214,7 @@ struct CircleAround {
     /// Where its move order would take it (Moho's mTargetPosition), which
     /// the airframe's damping reads.
     Vector3 move_goal;
+    bool top_speed = false; ///< Moho's mAlwaysUseTopSpeed
 };
 
 /// The flight an aircraft's orders leave for its motion step: Moho's

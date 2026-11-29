@@ -1227,6 +1227,7 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
                                 ? static_cast<const Unit*>(target)->target_point(cmd.target_point)
                                 : target->position();
             around.move_goal = target->position();
+            around.top_speed = navigator_.speed_through_goal();
             // (asked again: engage's scripts may have switched a weapon off)
             const Weapon* const circling = target_weapon(*this, *target, ctx.sim);
             around.weapon_radius = circling ? circling->max_range : 0.0f;
@@ -1433,6 +1434,7 @@ OrderStep Unit::order_attack_ground(UnitCommand& cmd, SimContext& ctx) {
             CircleAround around;
             around.center = at;
             around.move_goal = at;
+            around.top_speed = navigator_.speed_through_goal();
             around.weapon_radius = weapon ? weapon->max_range : 0.0f;
             set_course({.kind = AirCourse::Kind::Circle, .around = around});
             return OrderStep::Hold;
