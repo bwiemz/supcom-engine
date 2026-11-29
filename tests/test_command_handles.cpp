@@ -1,13 +1,15 @@
 // A script's Issue* hands back the command its units took, as Moho's returns
-// the CUnitCommand's object; IsCommandDone(command) is true once no unit
-// holds it. Retail's factories wait on it while a new unit rolls off.
+// the CUnitCommand's object; IsCommandDone(command) is true once that is gone.
+// Retail's factories wait on it while a new unit rolls off.
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
 #include "lua/sim_bindings.hpp"
 #include "sim/manipulator.hpp"
+#include "sim/platoon.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
@@ -36,6 +38,7 @@ struct CommandWorld {
     osc::sim::EntityId spawn() {
         auto u = std::make_unique<Unit>();
         u->set_army(0);
+        u->set_max_speed(6.0f);
         return sim.entity_registry().register_entity(std::move(u));
     }
     Unit& unit(osc::sim::EntityId id) {
@@ -46,8 +49,13 @@ struct CommandWorld {
         auto r = lua.do_string(code);
         return r.ok() ? std::string() : r.error().message;
     }
+    void set_handle(const char* name, osc::u32 command_id) {
+        lua_pushdouble(lua.raw(), command_id);
+        lua_setglobal(lua.raw(), name);
+    }
     bool done(osc::u32 command_id) {
-        auto r = lua.do_string("return IsCommandDone(" + std::to_string(command_id) + ")");
+        set_handle("__command", command_id);
+        auto r = lua.do_string("return IsCommandDone(__command)");
         REQUIRE(r.ok());
         lua_State* L = lua.raw();
         const bool v = lua_toboolean(L, -1) != 0;
@@ -97,21 +105,29 @@ TEST_CASE("A script's order goes into queues as one command with an id", "[comma
     w.sim.set_human_input_active(false);
 }
 
-TEST_CASE("IsCommandDone: done once no live unit holds the command", "[commandhandle]") {
+TEST_CASE("IsCommandDone: done once a beat ends with no live unit holding the command",
+          "[commandhandle]") {
+    const osc::u32 own_id = GENERATE(0u, 0x01000005u);
+    CAPTURE(own_id);
     CommandWorld w;
     const osc::sim::EntityId a = w.spawn();
     const osc::sim::EntityId b = w.spawn();
-    const osc::u32 cmd = w.sim.route_command({a, b}, move_to(100, 0), false);
+    UnitCommand move = move_to(100, 0);
+    move.command_id = own_id;
+    const osc::u32 cmd = w.sim.route_command({a, b}, move, false);
     REQUIRE(cmd != 0);
     CHECK_FALSE(w.done(cmd));
 
     // One unit dropping it isn't enough: the other still has it.
     w.unit(a).clear_commands();
+    w.sim.tick();
     CHECK(w.sim.command_queued(cmd));
     CHECK_FALSE(w.done(cmd));
     // A dead unit's queue holds nothing.
     w.unit(b).mark_destroyed();
     CHECK_FALSE(w.sim.command_queued(cmd));
+    CHECK_FALSE(w.done(cmd));
+    w.sim.tick();
     CHECK(w.done(cmd));
 
     // No such command, or none at all: done.
@@ -152,6 +168,66 @@ TEST_CASE("Each order a script issues has a handle of its own, though the sim's 
 
     units[0]->clear_commands();
     CHECK(w.run("assert(first ~= second)").empty());
+    CHECK(w.run("assert(not IsCommandDone(first))").empty());
+    w.sim.tick();
     CHECK(w.run("assert(IsCommandDone(first))").empty());
     CHECK(w.run("assert(not IsCommandDone(second))").empty());
+}
+
+TEST_CASE("A script that clears its order sees it done only from the next beat on",
+          "[commandhandle]") {
+    CommandWorld w;
+    lua_State* L = w.lua.raw();
+    Unit& u = w.unit(w.spawn());
+    u.set_motion_type("RULEUMT_Land");
+    u.add_command_cap("RULEUCC_Move");
+    lua_newtable(L);
+    lua_pushstring(L, "_c_object");
+    lua_pushlightuserdata(L, &u);
+    lua_rawset(L, -3);
+    lua_setglobal(L, "a");
+    REQUIRE(w.run("cmd = IssueMove({a}, {50, 0, 50}) IssueClearCommands({a})"
+                  " assert(not IsCommandDone(cmd))")
+                .empty());
+    CHECK(u.command_queue().empty());
+    w.sim.tick();
+    CHECK(w.run("assert(IsCommandDone(cmd))").empty());
+}
+
+TEST_CASE("A platoon's IsCommandsActive asks whether any of its commands, a list or one, still "
+          "exists, held in the platoon or not",
+          "[commandhandle]") {
+    CommandWorld w;
+    w.sim.add_army("ARMY_1", "Player");
+    const osc::sim::EntityId a = w.spawn();
+    const osc::sim::EntityId b = w.spawn();
+    osc::sim::Platoon* platoon = w.sim.get_army(0)->create_platoon("");
+    platoon->add_unit(a);
+    lua_State* L = w.lua.raw();
+    lua_newtable(L);
+    lua_pushstring(L, "_c_object");
+    lua_pushlightuserdata(L, platoon);
+    lua_rawset(L, -3);
+    lua_setglobal(L, "p");
+    w.set_handle("mine", w.sim.route_command({a}, move_to(100, 0), false));
+    w.set_handle("theirs", w.sim.route_command({b}, move_to(0, 100), false));
+    const auto active = [&](const std::string& commands) {
+        return w.run("assert(moho.platoon_methods.IsCommandsActive(p, " + commands + "))").empty();
+    };
+    CHECK(active("theirs"));
+    CHECK(w.run("moho.platoon_methods.IsCommandsActive(p)").find("expected 2 args, but got 1") !=
+          std::string::npos);
+
+    w.unit(a).clear_commands();
+    CHECK(active("mine"));
+    CHECK(active("{mine}"));
+    w.sim.tick();
+    CHECK_FALSE(active("mine"));
+    CHECK(active("{mine, theirs}"));
+    CHECK_FALSE(active("{mine}"));
+    CHECK_FALSE(active("{}"));
+
+    w.unit(b).clear_commands();
+    w.sim.tick();
+    CHECK_FALSE(active("{mine, theirs}"));
 }
