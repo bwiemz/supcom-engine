@@ -358,7 +358,7 @@ Scene crowd_scene(FitWatch& fits) {
         "crowd",
         900,
         150,
-        0x01d57282u,
+        0xf5ccbc61u,
         [](Game& g) {
             make_crowd(g);
             order_crowd(g, 0);

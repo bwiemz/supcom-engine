@@ -5,6 +5,7 @@
 #include "map/pathfinding_grid.hpp"
 #include "sim/collision.hpp"
 #include "sim/entity_registry.hpp"
+#include "sim/flight_math.hpp"
 #include "sim/navigator.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
@@ -46,6 +47,26 @@ V2 normalized(V2 v) {
 }
 bool zero(V2 v) {
     return v.x * v.x + v.z * v.z <= 1e-6f;
+}
+
+Vector3 minus(const Vector3& a, const Vector3& b) {
+    return {a.x - b.x, a.y - b.y, a.z - b.z};
+}
+f32 dot(const Vector3& a, const Vector3& b) {
+    return a.y * b.y + a.z * b.z + a.x * b.x;
+}
+f32 distance_sq(const Vector3& a, const Vector3& b) {
+    const Vector3 d = minus(a, b);
+    return d.z * d.z + d.y * d.y + d.x * d.x;
+}
+/// moho::NormalizeVectorInto.
+Vector3 normalized_or_zero(const Vector3& v) {
+    const f32 length = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+    if (!(length > 0.0f)) {
+        return {};
+    }
+    const f32 inverse = 1.0f / length;
+    return {v.x * inverse, inverse * v.y, inverse * v.z};
 }
 
 /// Its facing, flattened (heading 0 is +z, pi/2 is +x).
@@ -137,9 +158,9 @@ const Unit* more_in_line(const Unit& a1, const Unit& a2) {
 
 /// Moho's braking lead (sub_596930's helper): how far ahead of it a unit
 /// going `v` a second would stop.
-f32 braking_lead(V2 v, const Unit& u, bool ignore_braking) {
+f32 braking_lead(const Vector3& v, const Unit& u, bool ignore_braking) {
     if (ignore_braking) return 0;
-    const f32 speed_sq = dot(v, v);
+    const f32 speed_sq = v.x * v.x + v.y * v.y + v.z * v.z;
     const f32 a = u.drive().max_accel;
     return a > 0 ? speed_sq / (a * 2.0f) : 0.0f;
 }
@@ -149,43 +170,60 @@ f32 braking_lead(V2 v, const Unit& u, bool ignore_braking) {
 /// (SizeZ + lead) long. So a unit braking further than its own length has
 /// a box that no longer covers its rear; that is Moho's placement, kept.
 struct Box {
-    V2 center, axis0, axis1;
-    f32 extent0 = 0, extent1 = 0;
+    V2 center;
+    V2 axis[2];
+    f32 extent[2] = {};
 };
 
-Box box_of(const Unit& u, V2 at, f32 lead) {
-    const V2 f = forward(u);
+Box box_of(const Unit& u, const Vector3& at, f32 lead, f32 length) {
+    const Quaternion& q = u.orientation();
+    const V2 forward{((q.w * q.y) + (q.z * q.x)) * 2.0f, 1.0f - ((q.y * q.y) + (q.x * q.x)) * 2.0f};
+    const V2 right{1.0f - ((q.z * q.z) + (q.y * q.y)) * 2.0f, ((q.z * q.x) - (q.w * q.y)) * 2.0f};
     Box b;
-    b.center = {at.x + f.x * lead, at.z + f.z * lead};
-    b.axis1 = f;
-    b.axis0 = {f.z, -f.x};
-    b.extent0 = (u.size_x() + u.size_z()) * 0.25f;
-    b.extent1 = (u.size_z() + lead) * 0.5f;
+    b.center = {at.x + forward.x * lead, forward.z * lead + at.z};
+    b.axis[0] = right;
+    b.axis[1] = forward;
+    b.extent[0] = (u.size_x() + u.size_z()) * 0.25f;
+    b.extent[1] = length * 0.5f;
     return b;
 }
 
-bool overlap_on(const Box& a, const Box& b, V2 axis) {
-    const V2 n = normalized(axis);
-    if (zero(n)) return true;
-    const f32 dist = std::abs(dot({b.center.x - a.center.x, b.center.z - a.center.z}, n));
-    const f32 ra = std::abs(dot(a.axis0, n)) * a.extent0 + std::abs(dot(a.axis1, n)) * a.extent1;
-    const f32 rb = std::abs(dot(b.axis0, n)) * b.extent0 + std::abs(dot(b.axis1, n)) * b.extent1;
-    return dist <= ra + rb;
+/// Wm3's TestBox2Box2, each bound summed in x87 precision.
+bool boxes_meet(const Box& a, const Box& b) {
+    const V2 d{b.center.x - a.center.x, b.center.z - a.center.z};
+    const auto bound = [](f32 e, f32 e0, f32 c0, f32 e1, f32 c1) {
+        return static_cast<f32>(static_cast<f64>(e) + static_cast<f64>(e0) * c0 +
+                                static_cast<f64>(e1) * c1);
+    };
+    const f32 c00 = std::abs(dot(a.axis[0], b.axis[0]));
+    const f32 c01 = std::abs(dot(a.axis[0], b.axis[1]));
+    if (std::abs(dot(a.axis[0], d)) > bound(a.extent[0], b.extent[0], c00, b.extent[1], c01)) {
+        return false;
+    }
+    const f32 c10 = std::abs(dot(a.axis[1], b.axis[0]));
+    const f32 c11 = std::abs(dot(a.axis[1], b.axis[1]));
+    if (std::abs(dot(a.axis[1], d)) > bound(a.extent[1], b.extent[0], c10, b.extent[1], c11)) {
+        return false;
+    }
+    if (std::abs(dot(b.axis[0], d)) > bound(b.extent[0], a.extent[0], c00, a.extent[1], c10)) {
+        return false;
+    }
+    return !(std::abs(dot(b.axis[1], d)) > bound(b.extent[1], a.extent[0], c01, a.extent[1], c11));
 }
 
 /// Moho's func_UnitsWillCollide: the two units' boxes, each led by its
 /// braking distance at the given velocity, overlap.
-bool will_collide(const Unit& a, V2 a_at, V2 a_vel, const Unit& b, V2 b_at, V2 b_vel,
-                  bool ignore_braking) {
+bool will_collide(const Unit& a, const Vector3& a_at, const Vector3& a_vel, const Unit& b,
+                  const Vector3& b_at, const Vector3& b_vel, bool ignore_braking) {
     const f32 a_lead = braking_lead(a_vel, a, ignore_braking);
     const f32 b_lead = braking_lead(b_vel, b, ignore_braking);
-    const f32 reach = a.size_z() + a_lead + b.size_z() + b_lead;
-    const f32 dx = a_at.x - b_at.x, dz = a_at.z - b_at.z;
-    if (dx * dx + dz * dz > reach * reach) return false;
-    const Box ba = box_of(a, a_at, a_lead);
-    const Box bb = box_of(b, b_at, b_lead);
-    return overlap_on(ba, bb, ba.axis0) && overlap_on(ba, bb, ba.axis1) &&
-           overlap_on(ba, bb, bb.axis0) && overlap_on(ba, bb, bb.axis1);
+    const f32 a_length = a.size_z() + a_lead;
+    const f32 b_length = b.size_z() + b_lead;
+    const f32 reach = a_length + b_length;
+    if (distance_sq(a_at, b_at) > reach * reach) {
+        return false;
+    }
+    return boxes_meet(box_of(a, a_at, a_lead, a_length), box_of(b, b_at, b_lead, b_length));
 }
 
 /// Where the unit expects to be each of the next ticks.
@@ -213,12 +251,12 @@ void predict(Unit& rec, const std::vector<Vector3>& rec_path, const Unit& other,
     Navigator& nav = rec.navigator();
     if (nav.collision().other == other.entity_id()) nav.clear_collision();
     const bool ignore_braking = same_formation_layer(rec, other);
-    V2 rec_at{rec.position().x, rec.position().z};
-    V2 other_at{other.position().x, other.position().z};
+    Vector3 rec_at = rec.position();
+    Vector3 other_at = other.position();
     // A unit with no path keeps a velocity of zero throughout (retail 0x00597800 reads one only
     // from a path: the unit's own at its first node, then its steps).
-    V2 rec_vel{};
-    V2 other_vel{};
+    Vector3 rec_vel{};
+    Vector3 other_vel{};
     // Past the first node, a unit on Moho's spline has for velocity its step since the node
     // three back, read as one tick's (retail 0x0059E2D0 subtracts the nodes and
     // UnitsWillCollide scales by 10): three times its speed, so its braking lead is nine
@@ -232,30 +270,27 @@ void predict(Unit& rec, const std::vector<Vector3>& rec_path, const Unit& other,
         if (nav.has_collision() && nav.collision().tick < now + step) return;
         if (!rec_path.empty()) {
             if (step >= static_cast<int>(rec_path.size())) return;
-            const V2 p{rec_path[step].x, rec_path[step].z};
-            rec_vel = step > 0 ? V2{(p.x - rec_at.x) / rec_per, (p.z - rec_at.z) / rec_per}
-                               : V2{rec.velocity().x, rec.velocity().z};
+            const Vector3& p = rec_path[step];
+            rec_vel = step > 0 ? Vector3{(p.x - rec_at.x) / rec_per, (p.y - rec_at.y) / rec_per,
+                                         (p.z - rec_at.z) / rec_per}
+                               : rec.velocity();
             rec_at = p;
         }
         if (!other_path.empty()) {
             if (step >= static_cast<int>(other_path.size())) return;
-            const V2 p{other_path[step].x, other_path[step].z};
-            other_vel = step > 0
-                            ? V2{(p.x - other_at.x) / other_per, (p.z - other_at.z) / other_per}
-                            : V2{other.velocity().x, other.velocity().z};
+            const Vector3& p = other_path[step];
+            other_vel =
+                step > 0 ? Vector3{(p.x - other_at.x) / other_per, (p.y - other_at.y) / other_per,
+                                   (p.z - other_at.z) / other_per}
+                         : other.velocity();
             other_at = p;
         }
         if (will_collide(rec, rec_at, rec_vel, other, other_at, other_vel, ignore_braking)) {
             const f32 held =
-                nav.has_collision()
-                    ? (rec_at.x - nav.collision().at.x) * (rec_at.x - nav.collision().at.x) +
-                          (rec_at.z - nav.collision().at.z) * (rec_at.z - nav.collision().at.z)
-                    : 9999.0f;
-            const f32 fresh = (rec_at.x - other_at.x) * (rec_at.x - other_at.x) +
-                              (rec_at.z - other_at.z) * (rec_at.z - other_at.z);
-            if (held > fresh)
-                nav.set_collision(
-                    {other.entity_id(), now + step, {other_at.x, 0.0f, other_at.z}, 1});
+                nav.has_collision() ? distance_sq(rec_at, nav.collision().at) : 9999.0f;
+            if (held > distance_sq(rec_at, other_at)) {
+                nav.set_collision({other.entity_id(), now + step, other_at, 1});
+            }
             return;
         }
         if (rec_path.empty() && other_path.empty()) return;
@@ -348,13 +383,12 @@ void spline_path(const Unit& u, std::vector<Vector3>& out) {
 
 /// Where Moho judges a unit in a meeting: its spline's next node, else where it is
 /// (ResolvePathProbePosition).
-V2 probe_at(const Unit& u) {
+Vector3 probe_at(const Unit& u) {
     const Navigator& nav = u.navigator();
     if (nav.has_spline() && !nav.spline().empty()) {
-        const Vector3& p = nav.spline().nodes()[nav.spline().current()].position;
-        return {p.x, p.z};
+        return nav.spline().nodes()[nav.spline().current()].position;
     }
-    return {u.position().x, u.position().z};
+    return u.position();
 }
 
 bool ignores_structures(const Unit& u) {
@@ -455,10 +489,10 @@ void resolve_moho(SimState& sim, Unit& owner) {
     Entity* oe = sim.entity_registry().find(col.other);
     if (!oe || oe->destroyed() || !oe->is_unit()) return;
     auto& other = static_cast<Unit&>(*oe);
-    const V2 owner_live{owner.position().x, owner.position().z};
-    const V2 other_live{other.position().x, other.position().z};
-    const V2 owner_vel{owner.velocity().x, owner.velocity().z};
-    const V2 other_vel{other.velocity().x, other.velocity().z};
+    const Vector3 owner_live = owner.position();
+    const Vector3 other_live = other.position();
+    const Vector3 owner_vel = owner.velocity();
+    const Vector3 other_vel = other.velocity();
     const auto set = [&](u8 type, Vector3 avoid) {
         col.type = type;
         nav.set_collision(col);
@@ -469,24 +503,24 @@ void resolve_moho(SimState& sim, Unit& owner) {
         set(0, owner.position());
         return;
     }
-    const V2 owner_at = probe_at(owner);
-    const V2 other_at = probe_at(other);
+    const Vector3 owner_at = probe_at(owner);
+    const Vector3 other_at = probe_at(other);
     steer_log(sim, owner, "resolve");
     // Velocities a tick apart in Moho's units: 1e-6 a tick squared is 1e-4 a second.
-    const V2 dv{other_vel.x - owner_vel.x, other_vel.z - owner_vel.z};
-    const bool threat = !zero(other_vel) &&
+    const Vector3 dv = minus(other_vel, owner_vel);
+    const bool threat = dot(other_vel, other_vel) > 0 &&
                         will_collide(owner, owner_at, owner_vel, other, other_at, other_vel,
                                      same_formation_layer(owner, other)) &&
-                        dot(dv, dv) > 1e-4f &&
-                        dot({other_live.x - owner_live.x, other_live.z - owner_live.z}, dv) < 0;
+                        dot(dv, dv) > 1e-4f && dot(minus(other_live, owner_live), dv) < 0;
     if (!threat) {
         set(0, owner.position());
         return;
     }
     const f32 apart = larger_size(owner) + larger_size(other) + 0.5f;
     const bool formation = same_formation_layer(owner, other);
-    const V2 away = normalized({owner_live.x - other_live.x, owner_live.z - other_live.z});
-    const V2 heading = normalized(other_vel);
+    const Vector3 to_owner = minus(owner_live, other_live);
+    const Vector3 away = normalized_or_zero(to_owner);
+    const Vector3 heading = normalized_or_zero(other_vel);
     // Not within the cone, one ahead going its way among them, it brakes: retail's
     // overtaking is its path navigator's, which moves the target cell aside before.
     if (!(dot(away, heading) > kCone)) {
@@ -509,30 +543,32 @@ void resolve_moho(SimState& sim, Unit& owner) {
             on.set_held_for(owner.entity_id());
         }
     }
-    V2 base = owner_at;
-    V2 dir;
-    if (!zero(owner_vel) && dot(away, forward(owner)) < 0) {
-        const V2 own = normalized(owner_vel);
-        const V2 of = forward(other);
-        V2 side{of.z, -of.x};
-        if (!(dot(side, away) > 0)) side = {-side.x, -side.z};
+    Vector3 base = owner_at;
+    Vector3 dir;
+    if (dot(owner_vel, owner_vel) > 0 && dot(away, forward_moho(owner.orientation())) < 0) {
+        const Vector3 own = normalized_or_zero(owner_vel);
+        const Quaternion& q = other.orientation();
+        Vector3 side{1.0f - ((q.z * q.z) + (q.y * q.y)) * 2.0f, ((q.w * q.z) + (q.y * q.x)) * 2.0f,
+                     ((q.z * q.x) - (q.w * q.y)) * 2.0f};
+        if (!(dot(side, away) > 0)) {
+            side = {-side.x, -side.y, -side.z};
+        }
         const f32 ways = dot(own, heading);
         if (ways > kCone) {
-            dir = normalized({away.x + side.x, away.z + side.z});
+            dir = normalized_or_zero({away.x + side.x, away.y + side.y, away.z + side.z});
         } else if (-kCone > ways) {
             dir = side;
             base = other_live;
         } else {
-            dir = normalized({own.x + away.x, own.z + away.z});
+            dir = normalized_or_zero({own.x + away.x, own.y + away.y, own.z + away.z});
         }
     } else {
-        const f32 cross =
-            (owner_live.z - other_live.z) * heading.x - heading.z * (owner_live.x - other_live.x);
+        const f32 cross = to_owner.z * heading.x - heading.z * to_owner.x;
         const f32 turn = (formation ? kPi * 0.25f : kPi * 0.5f) * (cross > 0 ? -1.0f : 1.0f);
         const f32 c = osc::dmath::cos(turn), s = osc::dmath::sin(turn);
-        dir = {heading.x * c + heading.z * s, -heading.x * s + heading.z * c};
+        dir = {heading.x * c + heading.z * s, heading.y, -heading.x * s + heading.z * c};
     }
-    const Vector3 avoid{base.x + dir.x * apart, owner.position().y, base.z + dir.z * apart};
+    const Vector3 avoid{base.x + dir.x * apart, base.y + dir.y * apart, base.z + dir.z * apart};
     // Only where it fits; the point kept is the one aimed at, not where the fit found room.
     Vector3 fits = avoid;
     if (!place(sim, owner, fits)) return;
@@ -739,10 +775,11 @@ void resolve(SimState& sim, Unit& owner, i32 now, PathCache& cache) {
     const V2 other_vel{other.velocity().x, other.velocity().z};
     // Not moving, not on course to meet, or not closing: nothing to do.
     const V2 rel_vel{owner_vel.x - other_vel.x, owner_vel.z - other_vel.z};
-    const bool closing = !zero(other_vel) && !zero(rel_vel) &&
-                         will_collide(owner, owner_at, owner_vel, other, other_at, other_vel,
-                                      same_formation_layer(owner, other)) &&
-                         dot({owner_at.x - other_at.x, owner_at.z - other_at.z}, rel_vel) < 0;
+    const bool closing =
+        !zero(other_vel) && !zero(rel_vel) &&
+        will_collide(owner, owner.position(), owner.velocity(), other, other.position(),
+                     other.velocity(), same_formation_layer(owner, other)) &&
+        dot({owner_at.x - other_at.x, owner_at.z - other_at.z}, rel_vel) < 0;
     if (!closing) {
         nav.set_next_check(now);
         return;
