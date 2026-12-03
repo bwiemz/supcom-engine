@@ -110,6 +110,7 @@ add_executable(osc_tests
     test_cheat_commands.cpp
     test_external_factory.cpp
     test_factory_move.cpp
+    test_order_switch.cpp
     test_damage_callbacks.cpp
     test_profiler_self_time.cpp
     test_game_state_setup_ui.cpp
@@ -249,6 +250,7 @@ add_executable(osc_tests
     test_lobby_wire.cpp
     test_net_lobby.cpp
     test_command_routing.cpp
+    test_sim_command_ids.cpp
     test_command_sources.cpp
     test_sim_rand.cpp
     test_video_decoder.cpp

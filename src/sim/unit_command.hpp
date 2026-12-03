@@ -84,7 +84,8 @@ inline bool instant_order(CommandType type) {
     case CommandType::Teleport:
     case CommandType::Reclaim:
     case CommandType::Capture:
-    case CommandType::Upgrade: return true;
+    case CommandType::Upgrade:
+    case CommandType::DestroySelf: return true;
     default: return false;
     }
 }
@@ -164,6 +165,8 @@ struct UnitCommand {
     /// Moho's mIndex: the id of the queued order this one goes in before;
     /// with its top byte 0xFF, to the back.
     u32 insert_before = 0xFFFFFFFFu;
+    /// Moho's CUnitCommand::mInstanceSerial: when the order was made, among all (0: not yet).
+    u32 serial = 0;
     /// A group order's formation (a /lua/formations.lua function, e.g.
     /// AttackFormation): the sim lays its units out in slots about the target
     /// when it applies the order (M204). Empty: every unit to the target.
@@ -278,6 +281,7 @@ struct UnitCommand {
     f32 rebuild_bonus = 0;
     EntityId clearing_prop_id{};
     bool clearing_approached = false;
+    bool end_walk = false;
     /// A launch order's target is within its weapon's range band this tick:
     /// only then does the weapon take it, as Moho's fire-at task hands the
     /// weapon its target (runtime state).
@@ -332,6 +336,10 @@ struct UnitCommand {
     /// An engineer guarding a factory has walked up to it (Moho's guard
     /// task's Preparing). Runtime state.
     bool guard_prepared = false;
+    /// Moho's CUnitGuardTask constructor's flag.
+    bool guard_ward_unfinished = false;
+    /// Moho's CUnitRepairTask isSilo.
+    bool silo_assist = false;
     /// What a patrol leg has gone to reclaim, not to be picked again on it
     /// (Moho's patrol task's entity set). Runtime state.
     std::vector<EntityId> patrol_claimed;

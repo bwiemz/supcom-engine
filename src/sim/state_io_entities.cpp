@@ -370,6 +370,7 @@ void StateIO::save(StateWriter& w, const UnitCommand& c) {
     w.str(c.blueprint_id);
     w.u32v(c.command_id);
     w.u32v(c.insert_before);
+    w.u32v(c.serial);
     w.str(c.formation);
     w.b(c.has_facing);
     w.f32v(c.facing);
@@ -398,6 +399,7 @@ void StateIO::save(StateWriter& w, const UnitCommand& c) {
     w.f32v(c.rebuild_bonus);
     w.id(c.clearing_prop_id);
     w.b(c.clearing_approached);
+    w.b(c.end_walk);
     w.b(c.in_band);
     w.id(c.beacon_id);
     w.id(c.assigned_id);
@@ -418,6 +420,8 @@ void StateIO::save(StateWriter& w, const UnitCommand& c) {
     w.i32v(c.patrol_scan);
     w.i32v(c.handout_wait);
     w.b(c.guard_prepared);
+    w.b(c.guard_ward_unfinished);
+    w.b(c.silo_assist);
     w.ids(c.patrol_claimed);
     w.vec3(c.patrol_from);
     w.i32v(c.patrol_runs);
@@ -444,6 +448,7 @@ void StateIO::load(StateReader& r, UnitCommand& c) {
     c.blueprint_id = r.str();
     c.command_id = r.u32v();
     c.insert_before = r.u32v();
+    c.serial = r.u32v();
     c.formation = r.str();
     c.has_facing = r.b();
     c.facing = r.f32v();
@@ -472,6 +477,7 @@ void StateIO::load(StateReader& r, UnitCommand& c) {
     c.rebuild_bonus = r.f32v();
     c.clearing_prop_id = r.id();
     c.clearing_approached = r.b();
+    c.end_walk = r.b();
     c.in_band = r.b();
     c.beacon_id = r.id();
     c.assigned_id = r.id();
@@ -492,6 +498,8 @@ void StateIO::load(StateReader& r, UnitCommand& c) {
     c.patrol_scan = r.i32v();
     c.handout_wait = r.i32v();
     c.guard_prepared = r.b();
+    c.guard_ward_unfinished = r.b();
+    c.silo_assist = r.b();
     c.patrol_claimed = r.ids();
     c.patrol_from = r.vec3();
     c.patrol_runs = r.i32v();
@@ -892,12 +900,12 @@ void StateIO::save(StateWriter& w, const Manipulator& m) {
         const auto& x = static_cast<const AnimManipulator&>(m);
         w.str(x.current_anim_);
         w.f32v(x.rate_);
-        w.f32v(x.fraction_);
+        w.f32v(x.time_);
         w.f32v(x.duration_);
         w.b(x.looping_);
         w.b(x.directional_);
         w.b(x.motion_scaled_);
-        w.b(x.finished_);
+        w.b(x.signaled_);
         // sca_data_: from the animation cache, if the play found it
         w.b(x.sca_data_ != nullptr);
         save_i32s(w, x.sca_to_scm_map_);
@@ -1044,12 +1052,12 @@ std::unique_ptr<Manipulator> StateIO::load_manipulator(StateReader& r, Unit& own
         auto x = std::make_unique<AnimManipulator>();
         x->current_anim_ = r.str();
         x->rate_ = r.f32v();
-        x->fraction_ = r.f32v();
+        x->time_ = r.f32v();
         x->duration_ = r.f32v();
         x->looping_ = r.b();
         x->directional_ = r.b();
         x->motion_scaled_ = r.b();
-        x->finished_ = r.b();
+        x->signaled_ = r.b();
         if (r.b()) {
             x->sca_data_ = sim.anim_cache() ? sim.anim_cache()->get(x->current_anim_) : nullptr;
             if (!x->sca_data_) r.fail("an animation that no longer loads: " + x->current_anim_);
@@ -1305,6 +1313,7 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.f64v(u.repair_build_time_);
     w.f64v(u.repair_cost_mass_);
     w.f64v(u.repair_cost_energy_);
+    w.b(u.repair_inherits_work_);
     w.id(u.capture_target_id_);
     w.i32v(u.capture_ticks_);
     w.i32v(u.capture_progress_);
@@ -1761,6 +1770,7 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.repair_build_time_ = r.f64v();
     u.repair_cost_mass_ = r.f64v();
     u.repair_cost_energy_ = r.f64v();
+    u.repair_inherits_work_ = r.b();
     u.capture_target_id_ = r.id();
     u.capture_ticks_ = r.i32v();
     u.capture_progress_ = r.i32v();

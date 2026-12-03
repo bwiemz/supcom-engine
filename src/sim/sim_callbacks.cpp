@@ -5,6 +5,7 @@
 #include "blueprints/blueprint_store.hpp"
 #include "map/terrain.hpp"
 #include "sim/army_brain.hpp"
+#include "sim/blueprint_categories.hpp"
 #include "sim/build_placement.hpp"
 #include "sim/lua_bytes.hpp"
 #include "sim/sim_console.hpp"
@@ -245,21 +246,37 @@ void forget_target(UnitCommand& c) {
     c.patrol_claimed.clear();
 }
 
+// Moho's FindCommandById and OkayToMessWith(command): the units that hold the order, whoever
+// the edit names, if the edit's source may give them orders.
+std::vector<Unit*> holders_of(SimState& sim, u32 id) {
+    std::vector<Unit*> holders;
+    sim.entity_registry().for_each_unit([&](Entity& e) {
+        auto& u = static_cast<Unit&>(e);
+        if (!u.destroyed() && !u.commands_with_id(id).empty()) {
+            holders.push_back(&u);
+        }
+    });
+    if (!holders.empty() && !sim.okay_to_mess_with(holders.front()->army())) {
+        holders.clear();
+    }
+    return holders;
+}
+
 void set_command_target(SimState& sim, lua_State* L, const SimCallbackEntry& cb) {
     const auto* command = number_in(cb, "Command", 1, 4294967295.0);
     if (!command) {
         return;
     }
     std::vector<SimState::CommandToRetarget> orders;
-    for_each_unit(sim, cb, [&](Unit& u) {
-        for (UnitCommand* c : u.commands_with_id(static_cast<u32>(*command))) {
+    for (Unit* u : holders_of(sim, static_cast<u32>(*command))) {
+        for (UnitCommand* c : u->commands_with_id(static_cast<u32>(*command))) {
             if (c->from_patrol || c->from_guard) {
                 continue;
             }
-            const bool front = !u.command_queue().empty() && &u.command_queue().front() == c;
-            orders.push_back({&u, c, front});
+            const bool front = !u->command_queue().empty() && &u->command_queue().front() == c;
+            orders.push_back({u, c, front});
         }
-    });
+    }
     std::optional<std::pair<f32, f32>> footprint;
     if (!orders.empty() && orders.front().command->type == CommandType::BuildMobile) {
         footprint = blueprint_footprint_cells(L, orders.front().command->blueprint_id);
@@ -283,33 +300,14 @@ void set_command_type(SimState& sim, const SimCallbackEntry& cb) {
     if (!command || !type || static_cast<CommandType>(*type) != CommandType::Patrol) {
         return;
     }
-    for_each_unit(sim, cb, [&](Unit& u) {
-        for (UnitCommand* c : u.commands_with_id(static_cast<u32>(*command))) {
+    for (Unit* u : holders_of(sim, static_cast<u32>(*command))) {
+        for (UnitCommand* c : u->commands_with_id(static_cast<u32>(*command))) {
             if (c->type == CommandType::Move) {
                 c->type = CommandType::Patrol;
                 forget_target(*c);
             }
         }
-    });
-}
-
-/// Whether the blueprint `id` makes a unit that moves (Moho's IsMobile: a
-/// Physics.MotionType other than RULEUMT_None).
-bool blueprint_is_mobile(lua_State* L, const std::string& id) {
-    const int top = lua_gettop(L);
-    bool mobile = false;
-    if (blueprints::push_blueprint(L, id)) {
-        lua_pushstring(L, "Physics");
-        lua_rawget(L, -2);
-        if (lua_istable(L, -1)) {
-            lua_pushstring(L, "MotionType");
-            lua_rawget(L, -2);
-            mobile = lua_type(L, -1) == LUA_TSTRING &&
-                     std::string_view(lua_tostring(L, -1)) != "RULEUMT_None";
-        }
     }
-    lua_settop(L, top);
-    return mobile;
 }
 
 /// Moho's Sim::CreateUnit for CMDST_CreateUnit (faf-re Sim.cpp 0x00748AA0):
@@ -523,6 +521,7 @@ void SimState::retarget_command(const SimCallbackEntry& cb,
         const i32 point =
             picks && to->is_unit() ? static_cast<const Unit*>(to)->pick_target_point(*picks) : -1;
         for (const auto& o : orders) {
+            o.command->end_walk = o.front && o.unit->walks_to_work(*o.command);
             o.command->target_id = to->entity_id();
             o.command->target_pos = to->position();
             o.command->target_point = point;
@@ -553,6 +552,7 @@ void SimState::retarget_command(const SimCallbackEntry& cb,
         }
         to = clamp_to_playable(to, o.unit->army());
         to.y = terrain() ? terrain()->get_surface_height(to.x, to.z) : 0.0f;
+        c->end_walk = o.front && o.unit->walks_to_work(*c);
         c->target_pos = to;
         forget_target(*c);
     }
