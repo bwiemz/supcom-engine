@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <spdlog/spdlog.h>
 
 namespace osc::sim {
@@ -205,8 +206,10 @@ void Navigator::hold(int ticks, EntityId for_id) {
 }
 
 bool Navigator::update(Unit& unit, f32 max_speed, f64 dt, const map::Terrain* terrain) {
+    drove_moho_ = false;
     if (unit.is_air_unit()) return slide(unit, max_speed, dt, terrain);
     if (moho_pending_ || moho_active_ || motion_node_set_) {
+        drove_moho_ = true;
         return drive_moho(unit, max_speed, dt, terrain);
     }
     return drive(unit, max_speed, dt, terrain);
@@ -554,11 +557,24 @@ void Navigator::drive_spline(Unit& unit, f32 max_speed, f64 dt, const map::Terra
     pos.x = node->position.x;
     pos.z = node->position.z;
     const f32 heading = osc::dmath::atan2(node->direction.x, node->direction.z);
-    // Facing the node's heading as CalcMoveCommon sets it (COORDS_Orient), tilted to the
-    // ground unnormalized: the motion normalizes once, in MoveTo.
-    const Quaternion level = coords_orient_moho(node->direction);
+    // Facing the node's heading as CalcMoveCommon sets it (COORDS_Orient).
+    const bool hover = unit.is_hover();
+    Quaternion level;
+    if (hover) {
+        Vector3 aim{node->position.x + node->direction.x, node->position.y + node->direction.y,
+                    node->position.z + node->direction.z};
+        if (sim_) {
+            if (const std::optional<Vector3> target =
+                    unit.hover_node_aim(sim_->entity_registry())) {
+                aim = *target;
+            }
+        }
+        level = unit.heading_toward(node->position, aim);
+    } else {
+        level = coords_orient_moho(node->direction);
+    }
     Quaternion facing = level;
-    if (terrain) {
+    if (terrain && !hover) {
         const Unit::GroundStance stance = unit.ground_stance(terrain, pos.x, pos.z, level, false);
         pos.y = stance.y;
         facing = stance.orientation;
@@ -579,6 +595,7 @@ void Navigator::drive_spline(Unit& unit, f32 max_speed, f64 dt, const map::Terra
         // It stays, its velocity gone, and is pushed back toward where it was
         // (CalcMoveCommon: AddImpulse at a hundredth of its top speed).
         unit.set_motion_velocity({});
+        unit.set_motion_accel({});
         unit.set_motion_pos(from);
         const f32 bx = from.x - pos.x;
         const f32 bz = from.z - pos.z;
@@ -588,8 +605,9 @@ void Navigator::drive_spline(Unit& unit, f32 max_speed, f64 dt, const map::Terra
             unit.add_impulse({bx * scale, 0, bz * scale}, true);
         }
         unit.set_orientation(
-            terrain ? unit.ground_stance(terrain, from.x, from.z, level, false).orientation
-                    : level);
+            terrain && !hover
+                ? unit.ground_stance(terrain, from.x, from.z, level, false).orientation
+                : level);
         unit.note_drive(0, 0, max_speed, turning);
         return;
     }
@@ -597,8 +615,11 @@ void Navigator::drive_spline(Unit& unit, f32 max_speed, f64 dt, const map::Terra
     unit.set_orientation(facing);
     // Its step from mPos to the node, the node's own height and all (CalcMoveCommon).
     const Vector3& was = unit.motion_pos();
-    unit.set_motion_velocity(
-        {node->position.x - was.x, node->position.y - was.y, node->position.z - was.z});
+    const Vector3 moved{node->position.x - was.x, node->position.y - was.y,
+                        node->position.z - was.z};
+    const Vector3& before = unit.motion_velocity();
+    unit.set_motion_accel({moved.x - before.x, moved.y - before.y, moved.z - before.z});
+    unit.set_motion_velocity(moved);
     unit.set_motion_pos(node->position);
     // Its speed along its heading; it is stopping within a second's run of its target
     // (CUnitMotion::ProcessCommonMotionState).
