@@ -2252,7 +2252,8 @@ TEST_CASE("A Lua thread's IssueClearCommands ends a unit's task inside the call"
     CHECK_FALSE(working());
 }
 
-TEST_CASE("A reclaim, repair or capture under way ends as its order is moved to another target",
+TEST_CASE("A reclaim, repair or capture under way ends as its order is moved to another target, "
+          "and a reclaim or capture tells its script of the new focus",
           "[tick-phases][commands]") {
     const std::string task = GENERATE("reclaim", "repair", "capture");
     CAPTURE(task);
@@ -2264,7 +2265,9 @@ TEST_CASE("A reclaim, repair or capture under way ends as its order is moved to 
                   " function Plain:OnStopReclaim() stopped = GetGameTick() end"
                   " function Plain:OnStopBuild() stopped = GetGameTick() end"
                   " function Plain:OnFailedCapture() stopped = GetGameTick() end"
-                  " function Plain:GetReclaimCosts() return 100, 0, 30 end"));
+                  " function Plain:GetReclaimCosts() return 100, 0, 30 end"
+                  " focused = 0"
+                  " function Plain:OnAssignedFocusEntity() focused = focused + 1 end"));
     std::vector<osc::sim::EntityId> targets;
     for (const f32 x : {102.0f, 140.0f}) {
         if (task == "reclaim") {
@@ -2297,9 +2300,10 @@ TEST_CASE("A reclaim, repair or capture under way ends as its order is moved to 
     moved.args["Command"] = 7.0;
     moved.args["Target"] = static_cast<double>(targets[1].key());
     moved.unit_ids = {eng.entity_id()};
-    REQUIRE(w.run("now = GetGameTick()"));
+    REQUIRE(w.run("now = GetGameTick() before = focused"));
     w.sim.run_sim_callback(moved);
     CHECK(w.number("stopped") == w.number("now"));
+    CHECK(w.number("focused") - w.number("before") == (task == "repair" ? 0.0f : 1.0f));
     CHECK_FALSE(working());
     REQUIRE_FALSE(eng.command_queue().empty());
     CHECK(eng.command_queue().front().target_id == targets[1]);

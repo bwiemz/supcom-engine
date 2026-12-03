@@ -1032,6 +1032,7 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
 }
 
 void Unit::end_moved_work(const UnitCommand& cmd, lua_State* L, EntityRegistry& registry) {
+    const EntityId target = cmd.target_id;
     switch (cmd.type) {
     case CommandType::BuildMobile:
         if (build_target_id_ && build_command_id_ == cmd.command_id) {
@@ -1053,13 +1054,16 @@ void Unit::end_moved_work(const UnitCommand& cmd, lua_State* L, EntityRegistry& 
         if (reclaim_target_id_) {
             stop_reclaiming(L, &registry);
         }
-        return;
+        break;
     case CommandType::Capture:
         if (capture_target_id_) {
             stop_capturing(L, registry);
         }
-        return;
+        break;
     default: return;
+    }
+    if (!destroyed() && target && registry.find(target)) {
+        notify_focus_assigned(L);
     }
 }
 

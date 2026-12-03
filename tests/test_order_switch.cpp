@@ -397,7 +397,7 @@ TEST_CASE("A move with the id of an earlier order whose walk was aborted goes on
 }
 
 TEST_CASE("A build under way moved elsewhere ends where it stands, its unit left unfinished, and "
-          "its builder takes up the new site or fails on it",
+          "its builder, Building until its order ends, takes up the new site or fails on it",
           "[order-switch]") {
     struct Case {
         const char* what;
@@ -424,6 +424,20 @@ TEST_CASE("A build under way moved elsewhere ends where it stands, its unit left
         return s;
     };
     Unit& b = *w.make("builder", 20.5f, 60.5f);
+    const auto building = [&] {
+        lua_State* L = w.state.raw();
+        lua_getglobal(L, "moho");
+        lua_pushstring(L, "unit_methods");
+        lua_gettable(L, -2);
+        lua_pushstring(L, "IsUnitState");
+        lua_gettable(L, -2);
+        lua_rawgeti(L, LUA_REGISTRYINDEX, b.lua_table_ref());
+        lua_pushstring(L, "Building");
+        REQUIRE(lua_pcall(L, 2, 1, 0) == 0);
+        const bool in = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 3);
+        return in;
+    };
     w.issue(b, CommandType::BuildMobile, 23.0f, 60.0f, true);
     osc::test::tick_until([&] { w.sim.tick(); }, "the build begins", 100,
                           [&] { return static_cast<bool>(b.build_target_id()); });
@@ -432,6 +446,7 @@ TEST_CASE("A build under way moved elsewhere ends where it stands, its unit left
     }
     const EntityId left = b.build_target_id();
     REQUIRE(left);
+    CHECK(building());
     osc::sim::SimCallbackEntry cb;
     cb.func_name = osc::sim::kSetCommandTargetCallback;
     cb.args["Command"] = static_cast<double>(b.command_queue().front().command_id);
@@ -443,12 +458,18 @@ TEST_CASE("A build under way moved elsewhere ends where it stands, its unit left
     w.sim.tick();
     CHECK(heard() == "stop MobileBuild ");
     CHECK(b.build_target_id() != left);
+    CHECK(building());
     const auto* unfinished = static_cast<const Unit*>(w.sim.entity_registry().find(left));
     REQUIRE(unfinished);
     CHECK(unfinished->is_being_built());
     if (c.builds) {
+        bool held = true;
         osc::test::tick_until([&] { w.sim.tick(); }, "a build begins at the new site", 300,
-                              [&] { return b.build_target_id() && b.build_target_id() != left; });
+                              [&] {
+                                  held = held && building();
+                                  return b.build_target_id() && b.build_target_id() != left;
+                              });
+        CHECK(held);
         const osc::sim::Entity* site = w.sim.entity_registry().find(b.build_target_id());
         REQUIRE(site);
         CHECK(site->position().x == c.x);
@@ -459,6 +480,7 @@ TEST_CASE("A build under way moved elsewhere ends where it stands, its unit left
                               [&] { return b.command_queue().empty(); });
         CHECK(heard() == "stop MobileBuild failed ");
         CHECK_FALSE(b.build_target_id());
+        CHECK_FALSE(building());
     }
     CHECK(static_cast<const Unit*>(w.sim.entity_registry().find(left))->is_being_built());
 }
