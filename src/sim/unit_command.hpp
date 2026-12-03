@@ -276,6 +276,9 @@ struct UnitCommand {
     /// TASKSTATE_Waiting) and turned to it (TASKSTATE_Starting): it looks at
     /// neither again. Runtime state.
     bool reached = false;
+    /// A mobile build's task has passed TASKSTATE_Waiting: Moho's UNITSTATE_Building, which
+    /// only the task's end clears. Runtime state.
+    bool building = false;
     bool faced = false;
     EntityId rebuild_wreck_id{};
     f32 rebuild_bonus = 0;

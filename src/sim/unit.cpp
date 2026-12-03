@@ -1031,6 +1031,42 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
     return true;
 }
 
+void Unit::end_moved_work(const UnitCommand& cmd, lua_State* L, EntityRegistry& registry) {
+    const EntityId target = cmd.target_id;
+    switch (cmd.type) {
+    case CommandType::BuildMobile:
+        if (build_target_id_ && build_command_id_ == cmd.command_id) {
+            stop_assisting(L, &registry);
+        }
+        return;
+    case CommandType::Repair:
+        if (build_target_id_ && build_command_id_ == cmd.command_id) {
+            stop_assisting(L, &registry);
+        }
+        if (repair_target_id_) {
+            stop_repairing(L, registry);
+        }
+        if (silo_assist_id_) {
+            end_silo_assist(L, registry);
+        }
+        return;
+    case CommandType::Reclaim:
+        if (reclaim_target_id_) {
+            stop_reclaiming(L, &registry);
+        }
+        break;
+    case CommandType::Capture:
+        if (capture_target_id_) {
+            stop_capturing(L, registry);
+        }
+        break;
+    default: return;
+    }
+    if (!destroyed() && target && registry.find(target)) {
+        notify_focus_assigned(L);
+    }
+}
+
 void Unit::end_gone_orders(SimContext& ctx) {
     if (destroyed() || !in_registry()) {
         return;

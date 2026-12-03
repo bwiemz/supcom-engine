@@ -221,7 +221,7 @@ static int unit_IsUnitState(lua_State* L) {
             result = (u->is_building() && !u->build_repairs()) ||
                      (!u->command_queue().empty() &&
                       u->command_queue().front().type == sim::CommandType::BuildMobile &&
-                      (u->arm_awaited() || u->command_queue().front().task_wait > 0));
+                      u->command_queue().front().building);
         } else if (std::strcmp(state, "Moving") == 0) {
             // Moho's move task holds UNITSTATE_Moving from its start (CUnitMoveTask, 0x006180E0),
             // before it has a path.

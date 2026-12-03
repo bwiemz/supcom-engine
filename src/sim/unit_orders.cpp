@@ -1617,6 +1617,7 @@ OrderStep Unit::order_build_mobile(UnitCommand& cmd, f64 dt, SimContext& ctx, f3
             }
             end_approach(cmd);
             cmd.reached = true;
+            cmd.building = true;
         }
         {
             const Vector3 site = build_aim_point(L, ctx.terrain, cmd.blueprint_id, cmd.target_pos);

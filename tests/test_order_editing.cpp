@@ -257,7 +257,7 @@ TEST_CASE("A moved formation order keeps its shape", "[order_edit]") {
     CHECK(b.command_queue().front().target_pos.z == 30.0f);
 }
 
-TEST_CASE("A moved build order snaps to its footprint, unless it is under way", "[order_edit]") {
+TEST_CASE("A moved build order snaps to its footprint, under way or not", "[order_edit]") {
     World w;
     const char* code = "__blueprints = { ueb0101 = { Footprint = { SizeX = 2, SizeZ = 2 } } }";
     REQUIRE(luaL_loadbuffer(w.L, code, std::strlen(code), "bp") == 0);
@@ -280,7 +280,25 @@ TEST_CASE("A moved build order snaps to its footprint, unless it is under way", 
     a.push_command(build, true);
     a.set_build_target_id(EntityId::of(99, 1));
     w.sim->run_sim_callback(retarget(5, {a.entity_id()}, 30, 40));
-    CHECK(a.command_queue().front().target_pos.x == 60.0f);
+    CHECK(a.command_queue().front().target_pos.x == 30.0f);
+}
+
+TEST_CASE("An edit moves the newer of two orders the engine holds under one id", "[order_edit]") {
+    World w;
+    Unit& a = w.walker(10, 10);
+    Unit& b = w.walker(10, 20);
+    UnitCommand old;
+    old.type = CommandType::Move;
+    old.command_id = 7;
+    old.serial = 3;
+    old.target_pos = {50, 0, 50};
+    a.push_command(old, true);
+    UnitCommand newer = old;
+    newer.serial = 9;
+    b.push_command(newer, true);
+    w.sim->run_sim_callback(retarget(7, {b.entity_id()}, 30, 40));
+    CHECK(a.command_queue().front().target_pos.x == 50.0f);
+    CHECK(b.command_queue().front().target_pos.x == 30.0f);
 }
 
 TEST_CASE("An order with no place is left alone", "[order_edit]") {
