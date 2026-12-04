@@ -623,9 +623,11 @@ public:
     /// units, whatever the order (Moho's CUnitCommand decodes its target with
     /// CAiTarget::UpdateTarget, which calls Unit::PickTargetPoint).
     void pick_target_point(UnitCommand& command);
-    /// Whether a live unit still has the command in its queue (IsCommandDone
-    /// is its negation: a command is done once no unit holds it).
+    /// Whether a live unit still has the command in its queue.
     bool command_queued(u32 command_id) const;
+    /// Whether Moho's CUnitCommand still exists (IsCommandDone is its
+    /// negation): until the end of the beat in which no unit holds it.
+    bool command_alive(u32 command_id) const;
     struct QueueWithPending {
         std::vector<UnitCommand> orders;
         std::vector<bool> pending; ///< each order's: not applied yet
@@ -906,9 +908,9 @@ public:
     void kill_cleanup();
     /// Moho's deletion queue at the end of the beat, then its EntityDB::Purge.
     void run_deletion_queue();
-    /// Moho's CCommandDB::PublishSyncData after the purge: an order of the sim's that no unit or
-    /// factory holds is gone, and its serial given back.
-    void release_sim_commands();
+    /// Moho's CCommandDB::PublishSyncData after the purge: an order that no unit or factory holds
+    /// is gone, and a sim order's serial given back.
+    void delete_unheld_commands();
 
     static u32 sim_generation() { return s_sim_generation_; }
     static void increment_sim_generation() { ++s_sim_generation_; }
@@ -1362,6 +1364,7 @@ private:
     std::map<EntityId, EntityIntel> entity_intel_; ///< by entity id: painted in id order
     IdPool sim_command_ids_;
     std::set<u32> sim_commands_; ///< the serials of the sim's orders still held
+    std::set<u32> player_commands_; ///< the ids of the players' orders still held
     u32 next_command_serial_ = 1;
     u32 issuing_source_ = 0;
     u32 player_commands_issued_ = 0;

@@ -562,21 +562,19 @@ u32 SimState::take_sim_command_id() {
 void SimState::number_command(UnitCommand& command) {
     if (command.command_id == 0) {
         command.command_id = take_sim_command_id();
+    } else if ((command.command_id & 0xFF000000u) != 0x80000000u) {
+        player_commands_.insert(command.command_id);
     }
     command.serial = next_command_serial_++;
 }
 
-void SimState::release_sim_commands() {
-    if (sim_commands_.empty()) {
+void SimState::delete_unheld_commands() {
+    if (sim_commands_.empty() && player_commands_.empty()) {
         sim_command_ids_.update();
         return;
     }
-    std::set<u32> held;
-    const auto hold = [&](const UnitCommand& c) {
-        if ((c.command_id & 0xFF000000u) == 0x80000000u) {
-            held.insert(c.command_id & 0xFFFFFFu);
-        }
-    };
+    std::unordered_set<u32> held;
+    const auto hold = [&](const UnitCommand& c) { held.insert(c.command_id); };
     entity_registry_.for_each_unit([&](Entity& e) {
         const auto& unit = static_cast<const Unit&>(e);
         if (unit.destroyed() || unit.is_dying()) {
@@ -586,13 +584,14 @@ void SimState::release_sim_commands() {
         std::for_each(unit.rally_orders().begin(), unit.rally_orders().end(), hold);
     });
     for (auto it = sim_commands_.begin(); it != sim_commands_.end();) {
-        if (held.contains(*it)) {
+        if (held.contains(0x80000000u | *it)) {
             ++it;
             continue;
         }
         sim_command_ids_.give_back(*it);
         it = sim_commands_.erase(it);
     }
+    std::erase_if(player_commands_, [&](u32 id) { return !held.contains(id); });
     sim_command_ids_.update();
 }
 
@@ -1805,6 +1804,13 @@ bool SimState::takes_command(const Unit& unit, const UnitCommand& command, bool 
     return target->guarded_unit_id() != unit.entity_id();
 }
 
+bool SimState::command_alive(u32 command_id) const {
+    const bool listed = (command_id & 0xFF000000u) == 0x80000000u
+                            ? sim_commands_.contains(command_id & 0xFFFFFFu)
+                            : player_commands_.contains(command_id);
+    return listed || command_queued(command_id);
+}
+
 bool SimState::command_queued(u32 command_id) const {
     if (command_id == 0) return false;
     bool found = false;
@@ -2529,7 +2535,7 @@ void SimState::advance_tick() {
 
 void SimState::end_beat(bool ticked) {
     run_deletion_queue();
-    release_sim_commands();
+    delete_unheld_commands();
 
     // VFX: expire timed effects (decals, splats) and garbage collect destroyed ones
     {

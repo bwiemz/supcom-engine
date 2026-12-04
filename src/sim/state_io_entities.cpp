@@ -411,7 +411,6 @@ void StateIO::save(StateWriter& w, const UnitCommand& c) {
     w.i32v(c.count);
     w.i32v(c.max_count);
     w.u32v(c.work_order);
-    w.u32v(c.work_order_gone);
     w.ids(c.launch_queue);
     w.i32v(c.launch_wait);
     enum8(w, c.dock_phase);
@@ -489,7 +488,6 @@ void StateIO::load(StateReader& r, UnitCommand& c) {
     c.count = r.i32v();
     c.max_count = r.i32v();
     c.work_order = r.u32v();
-    c.work_order_gone = r.u32v();
     c.launch_queue = r.ids();
     c.launch_wait = r.i32v();
     c.dock_phase = enum8<DockPhase>(r);

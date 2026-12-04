@@ -1910,7 +1910,7 @@ private:
     static bool waits_out_task(UnitCommand& cmd);
     /// Moho's CFactoryBuildTask::Execute ends unfinished once its command is
     /// gone, deleted in the Sync after it left every queue.
-    static bool lost_work(UnitCommand& cmd, SimContext& ctx);
+    static bool lost_work(const UnitCommand& cmd, const SimContext& ctx);
     /// Whether the unit is paused, `cmd` then waiting kTaskRetryTicks.
     bool waits_paused(UnitCommand& cmd) const;
     /// A build its army's unit cap stopped: the order `command_id` (if

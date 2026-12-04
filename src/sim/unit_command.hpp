@@ -222,10 +222,8 @@ struct UnitCommand {
     i32 max_count = 1;
     /// The order a factory build under way was started for, once an order put
     /// in ahead took its place (Moho's CFactoryBuildTask holds its own); 0:
-    /// this one. And the beat the sim first found that order in no queue.
-    /// Runtime state.
+    /// this one. Runtime state.
     u32 work_order = 0;
-    u32 work_order_gone = 0;
     /// A factory command (Moho's IssueFactoryCommand, M206k): it goes to the
     /// units' rally orders, not their queues, and a fresh one clears those.
     /// A player's move, patrol or transport call to a selected factory.
