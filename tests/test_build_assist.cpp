@@ -515,6 +515,7 @@ TEST_CASE("A builder that must face its target turns to it before it repairs",
     Unit* eng = w.engineer("eng", 16.0f);
     Unit::Drive drive;
     drive.turn_rate = 1.5f;
+    drive.turn_degrees = 1.5f * 57.29578f;
     eng->set_drive(drive);
     eng->set_need_to_face_target_to_build(true);
     eng->push_command(order(CommandType::Repair, *w.site, 1), true);
@@ -536,6 +537,7 @@ TEST_CASE("A guard that must face what it helps build turns to it first", "[buil
     Unit* helper = w.engineer("helper", 14.0f);
     Unit::Drive drive;
     drive.turn_rate = 1.5f;
+    drive.turn_degrees = 1.5f * 57.29578f;
     helper->set_drive(drive);
     helper->set_need_to_face_target_to_build(true);
     eng->push_command(order(CommandType::Repair, *w.site, 1), true);

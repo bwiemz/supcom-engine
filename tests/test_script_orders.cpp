@@ -487,6 +487,7 @@ TEST_CASE("An engineer whose build waits at its site is Building", "[script_orde
     Unit unit;
     osc::sim::UnitCommand build;
     build.type = CommandType::BuildMobile;
+    build.building = true;
     build.task_wait = 10;
     unit.push_command(build, true);
     lua_State* L = lua.raw();

@@ -1227,6 +1227,7 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
                                 ? static_cast<const Unit*>(target)->target_point(cmd.target_point)
                                 : target->position();
             around.move_goal = target->position();
+            around.top_speed = navigator_.speed_through_goal();
             // (asked again: engage's scripts may have switched a weapon off)
             const Weapon* const circling = target_weapon(*this, *target, ctx.sim);
             around.weapon_radius = circling ? circling->max_range : 0.0f;
@@ -1433,6 +1434,7 @@ OrderStep Unit::order_attack_ground(UnitCommand& cmd, SimContext& ctx) {
             CircleAround around;
             around.center = at;
             around.move_goal = at;
+            around.top_speed = navigator_.speed_through_goal();
             around.weapon_radius = weapon ? weapon->max_range : 0.0f;
             set_course({.kind = AirCourse::Kind::Circle, .around = around});
             return OrderStep::Hold;
@@ -1617,6 +1619,7 @@ OrderStep Unit::order_build_mobile(UnitCommand& cmd, f64 dt, SimContext& ctx, f3
             }
             end_approach(cmd);
             cmd.reached = true;
+            cmd.building = true;
         }
         {
             const Vector3 site = build_aim_point(L, ctx.terrain, cmd.blueprint_id, cmd.target_pos);
@@ -1773,16 +1776,12 @@ OrderStep Unit::order_build_in_place(UnitCommand& cmd, f64 dt, SimContext& ctx, 
     return OrderStep::Hold;
 }
 
-bool Unit::lost_work(UnitCommand& cmd, SimContext& ctx) {
+bool Unit::lost_work(const UnitCommand& cmd, const SimContext& ctx) {
     if (cmd.work_order == 0 || !ctx.sim) {
         return false;
     }
-    const u32 now = ctx.sim->beat_count();
-    if (cmd.work_order_gone == 0 && !ctx.sim->command_queued(cmd.work_order)) {
-        cmd.work_order_gone = now;
-    }
     const bool executes = cmd.rolloff_wait > 0 ? cmd.rolloff_wait == 1 : cmd.task_wait <= 1;
-    return cmd.work_order_gone != 0 && cmd.work_order_gone < now && executes;
+    return executes && !ctx.sim->command_alive(cmd.work_order);
 }
 
 bool Unit::waits_out_task(UnitCommand& cmd) {
@@ -1832,14 +1831,12 @@ OrderStep Unit::end_factory_build_order(UnitCommand& cmd) {
         cmd.task_wait = 0;
         cmd.begun = false;
         cmd.work_order = 0;
-        cmd.work_order_gone = 0;
         return OrderStep::Next;
     }
     if (repeat_queue_) {
         auto finished = std::move(cmd); // cmd is the element pop_front destroys
         finished.rolloff_wait = 0;
         finished.work_order = 0;
-        finished.work_order_gone = 0;
         finished.count = std::max(finished.max_count, 1);
         command_queue_.pop_front();
         command_queue_.push_back(std::move(finished));

@@ -214,6 +214,7 @@ struct CircleAround {
     /// Where its move order would take it (Moho's mTargetPosition), which
     /// the airframe's damping reads.
     Vector3 move_goal;
+    bool top_speed = false; ///< Moho's mAlwaysUseTopSpeed
 };
 
 /// The flight an aircraft's orders leave for its motion step: Moho's
@@ -296,10 +297,12 @@ public:
     bool slaved_turning() const { return slaved_turning_; }
     /// Turn the hull toward its weapons' work, stopped (unit_facing.cpp).
     /// `held`: only weighed, as in Moho's stunned CalcMoveCommon.
-    void face_weapons_work(f64 dt, const EntityRegistry& registry, bool held);
-    /// Turn toward the heading `want` by at most `max_step` radians, onto it
-    /// within that; false when already facing it.
-    bool rotate_yaw_toward(f32 want, f32 max_step, bool turn);
+    void face_weapons_work(const EntityRegistry& registry, bool held);
+    /// CUnitMotion::CalcMoveCommon's desired target.
+    std::optional<Vector3> hover_node_aim(const EntityRegistry& registry);
+    /// CUnitMotion::CalcMoveCommon: RotateDirectionTowardTargetLimited, then
+    /// BuildHeadingQuaternionFromDirection2D, unnormalized.
+    Quaternion heading_toward(const Vector3& at, const Vector3& aim) const;
     /// AI.NeedUnpack: its weapon unpacks, holding the unit still, before it
     /// fires (retail's mobile artillery). A new order packs it up, and it
     /// looks for no targets while it moves (see begin_order).
@@ -511,11 +514,12 @@ public:
         f32 rotate_threshold = 0.5f; ///< RotateOnSpotThreshold: slower than this it pivots
         f32 max_speed_reverse = 0;   ///< MaxSpeedReverse (0: it can't back up; absent: MaxSpeed)
         f32 backup_distance = 0;     ///< BackUpDistance: a goal behind it this near, it backs to
-        /// TurnFacingRate, radians per second: how fast a hover's body turns
-        /// to its work (none without one, as Moho's)
-        f32 turn_facing_rate = 0;
         /// MaxSteerForce: the slide across its heading it keeps (0: MaxAcceleration)
         f32 max_steer_force = 0;
+        /// TurnRate and TurnFacingRate in the blueprint's degrees, as Moho's SteeringParams
+        /// takes them.
+        f32 turn_degrees = 0;
+        f32 turn_facing_degrees = 0;
     };
     const Drive& drive() const { return drive_; }
     void set_drive(const Drive& d) { drive_ = d; }
@@ -533,6 +537,7 @@ public:
     void set_motion_velocity(const Vector3& v) { motion_velocity_ = v; }
     const Vector3& motion_pos() const { return motion_pos_; }
     void set_motion_pos(const Vector3& p) { motion_pos_ = p; }
+    void set_motion_accel(const Vector3& a) { motion_accel_ = a; }
     /// mTargetPosition: where its steering last sent it.
     const Vector3& motion_target() const { return motion_target_; }
     void set_motion_target(const Vector3& p) { motion_target_ = p; }
@@ -666,6 +671,9 @@ public:
         default: return false;
         }
     }
+    /// Moho's build, repair, reclaim and capture tasks' OnEvent: the work a moved head order has
+    /// under way ends, and a reclaim or capture runs OnAssignedFocusEntity for its new target.
+    void end_moved_work(const UnitCommand& cmd, lua_State* L, EntityRegistry& registry);
     /// The tasks of orders no longer at the head end (Moho's task destructors).
     void end_gone_orders(SimContext& ctx);
     std::vector<UnitCommand*> commands_with_id(u32 id) {
@@ -1216,7 +1224,8 @@ public:
     void set_hover_physics(const HoverPhysics& h) { hover_physics_ = h; }
     /// Moho's CUnitMotion::CalcMoveHover after its move: the lean into its
     /// acceleration and the wobble, then the snap.
-    void tick_hover(const map::Terrain* terrain, u32 tick, SimRandom& random, bool moho = false);
+    void tick_hover(const map::Terrain* terrain, u32 tick, SimRandom& random, bool moho = false,
+                    bool surface_collision = false);
     const Vector3& hover_tilt() const { return hover_tilt_; }
     const Vector3& wobble_offset() const { return wobble_offset_; }
     /// Physics.RaisedPlatforms: quads of four (x, z, height) corners.
@@ -1268,7 +1277,12 @@ public:
     /// Per second, as of the last commit: off the air layer a mobile unit's own motion step, else
     /// its move between the last two commits. Weapons that LeadTarget aim ahead by it.
     const Vector3& velocity() const { return velocity_; }
-    void set_velocity(const Vector3& v) { velocity_ = v; }
+    /// Moho's Unit::GetVelocity: a tick's.
+    const Vector3& tick_velocity() const { return tick_velocity_; }
+    void set_velocity(const Vector3& v) {
+        velocity_ = v;
+        tick_velocity_ = {v.x * 0.1f, v.y * 0.1f, v.z * 0.1f};
+    }
     void advance_coords() override;
 
     /// Moho's CUnitMotion motion state (EUnitMotionState), as a killed aircraft goes through it:
@@ -1770,6 +1784,11 @@ public:
     void clear_on_unit_built_callbacks(lua_State* L);
 
 private:
+    const Weapon* slaved_weapon(const EntityRegistry& registry, Vector3& at) const;
+    bool track_slaved_arc(const Weapon& slaved, const Vector3& at);
+    f32 steering_turn_rate() const;
+    bool steer_toward(const Vector3& aim, bool turn);
+    Vector3 attack_angle_aim(const Vector3& target) const;
     void call_on_reclaimed(EntityId target_id, EntityRegistry& registry, lua_State* L);
     void run_on_reclaimed(Entity& target, lua_State* L);
     /// Ask for this tick's step along the navigator's path, no faster than
@@ -1910,7 +1929,7 @@ private:
     static bool waits_out_task(UnitCommand& cmd);
     /// Moho's CFactoryBuildTask::Execute ends unfinished once its command is
     /// gone, deleted in the Sync after it left every queue.
-    static bool lost_work(UnitCommand& cmd, SimContext& ctx);
+    static bool lost_work(const UnitCommand& cmd, const SimContext& ctx);
     /// Whether the unit is paused, `cmd` then waiting kTaskRetryTicks.
     bool waits_paused(UnitCommand& cmd) const;
     /// A build its army's unit cap stopped: the order `command_id` (if
@@ -2222,7 +2241,7 @@ private:
     bool stand_upright_ = false;
     bool sink_lower_ = false;
     HoverPhysics hover_physics_;
-    Vector3 hover_step_;
+    Vector3 motion_accel_; ///< CUnitMotion's mVector44: its velocity's change at its last node
     Vector3 hover_tilt_;
     Vector3 wobble_offset_;
     Vector3 wobble_velocity_;
@@ -2268,6 +2287,7 @@ private:
     bool paused_ = false;
     MotionHorz motion_horz_ = MotionHorz::Stopped;
     void update_motion_horz(lua_State* L, bool crossing, const Vector3& from);
+    void raise_motion_horz(MotionHorz next, lua_State* L);
     /// What Moho's CalcMoveCommon returned this tick, where its motion runs it: held, or on the
     /// ground with Moho pathing.
     enum class CommonMove : u8 { None, Stood, Moved };
@@ -2549,6 +2569,7 @@ private:
     MotionState motion_state_ = MotionState::None;
     Vector3 tumble_torque_{};
     Vector3 velocity_{};
+    Vector3 tick_velocity_{};
     Vector3 motion_step_{};
     // Misc flags
     EntityId creator_id_{};

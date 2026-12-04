@@ -221,7 +221,7 @@ static int unit_IsUnitState(lua_State* L) {
             result = (u->is_building() && !u->build_repairs()) ||
                      (!u->command_queue().empty() &&
                       u->command_queue().front().type == sim::CommandType::BuildMobile &&
-                      (u->arm_awaited() || u->command_queue().front().task_wait > 0));
+                      u->command_queue().front().building);
         } else if (std::strcmp(state, "Moving") == 0) {
             // Moho's move task holds UNITSTATE_Moving from its start (CUnitMoveTask, 0x006180E0),
             // before it has a path.
@@ -1748,15 +1748,12 @@ static int unit_GetFuelRatio(lua_State* L) {
     return 1;
 }
 
-// GetVelocity(): how far it moved over its last tick, per tick (x, y, z),
-// as Moho's gives it. FAF reads it for its targets (projectile area damage
-// leads a moving unit by it) and caches moho.unit_methods.GetVelocity.
 static int unit_GetVelocity(lua_State* L) {
     auto* u = check_unit(L);
-    const sim::Vector3 v = u ? u->velocity() : sim::Vector3{};
-    lua_pushnumber(L, v.x * 0.1f);
-    lua_pushnumber(L, v.y * 0.1f);
-    lua_pushnumber(L, v.z * 0.1f);
+    const sim::Vector3 v = u ? u->tick_velocity() : sim::Vector3{};
+    lua_pushnumber(L, v.x);
+    lua_pushnumber(L, v.y);
+    lua_pushnumber(L, v.z);
     return 3;
 }
 
