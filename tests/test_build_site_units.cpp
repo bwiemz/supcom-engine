@@ -66,7 +66,13 @@ struct Site {
                     Physics = { SkirtSizeX = 8, SkirtSizeZ = 8, SkirtOffsetX = -1.5,
                                 SkirtOffsetZ = -1.5 },
                     Economy = { BuildTime = 100, BuildCostMass = 1, BuildCostEnergy = 1,
-                                BuildableCategory = { 'ueb0101' } },
+                                BuildableCategory = { 'ueb0101', 'uel0201' } },
+                },
+                uel0201 = {
+                    BlueprintId = 'uel0201',
+                    Footprint = { SizeX = 1, SizeZ = 1 },
+                    Physics = { MotionType = 'RULEUMT_Land' },
+                    Economy = { BuildTime = 100, BuildCostMass = 1, BuildCostEnergy = 1 },
                 },
                 ueb1101 = {
                     BlueprintId = 'ueb1101',
@@ -82,6 +88,8 @@ struct Site {
                 CheckBuildRestriction = function(self, bp) return true end,
             }
             Engineer.__index = Engineer
+            Tank = { OnFailedToBeBuilt = function(self) __osc_destroy(self) end }
+            Tank.__index = Tank
         )";
         REQUIRE(luaL_loadbuffer(L, code.c_str(), code.size(), "stub") == 0);
         REQUIRE(lua_pcall(L, 0, 0, 0) == 0);
@@ -89,6 +97,9 @@ struct Site {
         lua_pushlightuserdata(L, this);
         lua_pushcclosure(L, &Site::create_building_unit, 1);
         lua_rawset(L, LUA_REGISTRYINDEX);
+        lua_pushlightuserdata(L, this);
+        lua_pushcclosure(L, &Site::destroy, 1);
+        lua_setglobal(L, "__osc_destroy");
 
         std::vector<osc::u16> heights(129 * 129, 0);
         osc::map::Heightmap hm(128, 128, 1.0f / 128.0f, std::move(heights));
@@ -121,13 +132,32 @@ struct Site {
         u->set_health(0.0f);
         u->set_fraction_complete(0.0f);
         u->set_is_being_built(true);
+        const bool tank = std::string(lua_tostring(L, 1)) == "uel0201";
+        if (tank) {
+            u->set_motion_type("RULEUMT_Land");
+            u->set_footprint_size(1.0f, 1.0f);
+            u->set_collision_shape(
+                {osc::sim::CollisionShapeType::BOX, 0.0f, 0.25f, 0.0f, 0.35f, 0.25f, 0.45f});
+        }
         Unit* raw = u.get();
         self->sim.entity_registry().register_entity(std::move(u));
-        self->bind(*raw, nullptr);
+        self->bind(*raw, tank ? "Tank" : nullptr);
         self->built_id = raw->entity_id();
         osc::sim::push_entity_key(L, raw->entity_id());
         lua_rawgeti(L, LUA_REGISTRYINDEX, raw->lua_table_ref());
         return 2;
+    }
+
+    static int destroy(lua_State* L) {
+        auto* self = static_cast<Site*>(lua_touserdata(L, lua_upvalueindex(1)));
+        lua_pushstring(L, "_c_object");
+        lua_rawget(L, 1);
+        auto* e = static_cast<osc::sim::Entity*>(lua_touserdata(L, -1));
+        lua_pop(L, 1);
+        if (e) {
+            self->sim.entity_registry().destroy(*e);
+        }
+        return 0;
     }
 
     void bind(osc::sim::Entity& e, const char* cls) {
@@ -780,4 +810,60 @@ TEST_CASE("A guard whose own work makes its ward's building whole takes the ward
     REQUIRE(g->command_queue().size() == 1);
     CHECK(g->command_queue().front().command_id == 3);
     CHECK(s.failed() == 1);
+}
+
+TEST_CASE("Sim::LocationIsFree counts a unit destroyed until it is gone at the tick's end, as "
+          "Moho's entity queued for delete",
+          "[build][build_site]") {
+    Site s;
+    const osc::sim::OccupancyRect cells{48, 48, 53, 53};
+    Unit* tank = s.walker(0, 50.5f, 50.5f);
+    s.sim.entity_registry().advance_coords();
+    REQUIRE_FALSE(osc::sim::location_is_free(s.sim, nullptr, cells, false));
+    s.sim.entity_registry().destroy(*tank);
+    CHECK_FALSE(osc::sim::location_is_free(s.sim, nullptr, cells, false));
+    s.sim.tick();
+    CHECK(osc::sim::location_is_free(s.sim, nullptr, cells, false));
+}
+
+TEST_CASE("A factory whose build is cancelled waits for the unfinished unit its script "
+          "destroys, as for any idle unit on its footprint, and starts its next build at its "
+          "next look",
+          "[build][build_site]") {
+    Site s;
+    Unit* factory = s.factory(80.5f, 50.5f);
+    UnitCommand tank;
+    tank.type = CommandType::BuildFactory;
+    tank.blueprint_id = "uel0201";
+    tank.command_id = 1;
+    factory->push_command(tank, true);
+    UnitCommand next = tank;
+    next.blueprint_id = "ueb0101";
+    next.command_id = 2;
+    factory->push_command(next, false);
+    s.sim.tick();
+    REQUIRE(s.built());
+    const osc::sim::EntityId first = s.built_id;
+    s.built_id = {};
+    factory->decrease_build_count(1, 1, s.sim.entity_registry(), s.L);
+    s.sim.tick();
+    CHECK_FALSE(s.built());
+    CHECK_FALSE(s.sim.entity_registry().find(first));
+    const int ticks =
+        tick_until([&] { s.sim.tick(); }, "the factory builds", 100, [&] { return s.built(); });
+    CHECK(ticks == 49);
+}
+
+TEST_CASE("SIM_TryToBuild asked for idle units sends off its army's resting land units with no "
+          "order, one being built among them",
+          "[build][build_site]") {
+    Site s;
+    Unit* frame = s.walker(0, 81.0f, 50.5f);
+    frame->set_is_being_built(true);
+    s.sim.tick();
+    s.sim.tick();
+    REQUIRE(frame->command_queue().empty());
+    osc::sim::SimContext ctx = s.sim.sim_context();
+    osc::sim::try_to_build(ctx, 0, osc::sim::OccupancyRect{78, 48, 83, 53}, true);
+    CHECK(frame->stepping_aside());
 }

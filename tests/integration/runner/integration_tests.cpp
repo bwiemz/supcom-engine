@@ -13144,8 +13144,9 @@ void test_factory_assist(TestContext& ctx) {
     // too (Moho's CUnitGuardTask: a repeating factory's lone order may go to
     // its assister, its count back at its most and sent round, here to where
     // it was), so both build one, and the order stays.
+    lua_check("A is cleared", "IssueClearCommands({__osc_a})");
+    tick_for(ctx, 1);
     lua_check("A repeating, B takes A's only order too", R"(
-        IssueClearCommands({__osc_a})
         IssueBuildFactory({__osc_a}, 'uel0201', 1)
         __osc_a:SetRepeatQueue(true)
         IssueFactoryAssist({__osc_b}, __osc_a)
