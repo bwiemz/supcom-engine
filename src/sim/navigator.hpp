@@ -95,6 +95,7 @@ public:
     /// Following, or about to follow, a path as Moho's units do (roadmap
     /// item 4c-2c; SimState::moho_pathing).
     bool moho_active() const { return moho_active_ || moho_pending_; }
+    bool drove_moho() const { return drove_moho_; }
     const path::PathNavigator& moho_path() const { return moho_; }
     path::PathNavigator& moho_path() { return moho_; }
     /// Its Moho pathing state (whether it is following, its waypoint and
@@ -269,6 +270,7 @@ private:
     Vector3 avoid_target_{};   ///< mCollisionAvoidTarget
     path::Node motion_node_{}; ///< CUnitMotion's mNextWaypoint
     bool motion_node_set_ = false;
+    bool drove_moho_ = false;
     bool motion_node_stops_ = false;
     bool steer_paused_ = false; ///< mPausedForStateTransition
     /// Its target is outside the goal: driven through at speed, not stopped

@@ -75,6 +75,7 @@ Unit* hull(SimState& sim, f32 x, f32 z, const std::string& motion = "RULEUMT_Lan
     drive.max_accel = 50.0f;
     drive.max_brake = 50.0f;
     drive.turn_rate = 90.0f * kDeg;
+    drive.turn_degrees = 90.0f;
     u->set_drive(drive);
     auto gun = std::make_unique<Weapon>();
     gun->target_priorities = {osc::sim::parse_category_list("ALLUNITS")};
@@ -226,7 +227,7 @@ TEST_CASE("Moving, the hull faces its path; arrived, it turns to the target", "[
         },
         "it finishes its move", 120, [&] { return u->command_queue().empty(); });
     CHECK(faced_path);
-    // Faced as rotate_yaw_toward counts it: within a dot of 0.9999, 0.81 degrees.
+    // Faced as Moho counts it: within a dot of 0.9999, 0.81 degrees.
     tick_until([&] { sim.tick(); }, "arrived, it turns to the target", 60,
                [&] {
                    const f32 bearing = osc::dmath::atan2(foe->position().x - u->position().x,

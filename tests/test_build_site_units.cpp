@@ -313,6 +313,7 @@ TEST_CASE("A builder that must face its site turns to it once, not again after a
     Unit::Drive drive;
     drive.max_accel = 50.0f;
     drive.turn_rate = 1.5f;
+    drive.turn_degrees = 1.5f * 57.29578f;
     s.engineer->set_drive(drive);
     s.engineer->set_need_to_face_target_to_build(true);
     Unit* foe = s.walker(1, 50.5f, 50.5f);

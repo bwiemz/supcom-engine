@@ -22,6 +22,7 @@
 #include "sim/saved_game.hpp"
 #include "sim/sim_snapshot.hpp"
 #include "sim/sim_state.hpp"
+#include "sim/steering.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
 #include "sim/weapon.hpp"
@@ -1104,4 +1105,28 @@ TEST_CASE("With Moho pathing a navigator's goal position is its goal cell's cent
     w.run(tank, "the tank arrives", 400, ticks);
     CHECK(tank.navigator().goal_pos(tank).x == tank.position().x);
     CHECK(tank.navigator().goal_pos(tank).z == tank.position().z);
+}
+
+TEST_CASE("With Moho pathing a unit passing one pushed toward it steps aside only if they meet "
+          "in 3D, as UnitsWillCollide measures",
+          "[moho_pathing]") {
+    const auto steps_aside = [](f32 rise) {
+        World w(true);
+        Unit& a = *w.make("tank", 64.75f, 65.75f);
+        Unit& b = *w.make("tank", 64.5f, 64.5f);
+        World::move(b, 64.5f, 120.5f);
+        tick_until([&] { w.sim.tick(); }, "B on its spline", 10,
+                   [&] { return b.navigator().has_spline(); });
+        const osc::sim::Vector3 at = a.position();
+        a.set_position({at.x, at.y + rise, at.z});
+        a.advance_coords();
+        a.set_velocity({-0.05f, 0, -0.4f});
+        b.set_velocity({0, 0, 2.0f});
+        const auto now = static_cast<i32>(w.sim.tick_count());
+        b.navigator().set_collision({a.entity_id(), now, a.position(), 1});
+        osc::sim::steer_units(w.sim, {b.entity_id()});
+        return b.navigator().sidestepping();
+    };
+    CHECK(steps_aside(0.0f));
+    CHECK_FALSE(steps_aside(3.0f));
 }
