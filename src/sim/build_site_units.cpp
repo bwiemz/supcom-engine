@@ -56,7 +56,7 @@ std::vector<Unit*> units_meeting(EntityRegistry& registry, const OrientedBox& bo
 
 /// Moho's Unit::IsDead.
 bool dead(const Unit& u) {
-    return u.destroyed() || u.is_dying();
+    return u.is_dying();
 }
 
 /// Whether a structure's skirt (RUnitBlueprint::GetSkirtRect) overlaps the
@@ -222,7 +222,7 @@ void try_to_build(SimContext& ctx, i32 army, const OccupancyRect& rect, bool req
         if (!rests || u->layer() == "Air" || dead(*u) || u->army() != army) {
             continue;
         }
-        if (require_idle && !u->is_idle_state()) {
+        if (require_idle && !u->command_queue().empty()) {
             continue;
         }
         blockers.push_back(u);

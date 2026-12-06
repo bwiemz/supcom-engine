@@ -12,6 +12,7 @@
 #include "lua/sim_bindings.hpp"
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
+#include "sim/air_combat.hpp"
 #include "sim/bone_data.hpp"
 #include "sim/flight_math.hpp"
 #include "sim/occupancy.hpp"
@@ -184,6 +185,28 @@ TEST_CASE("CalcAirMovementDampingFactor: KMove at top speed, more toward KMoveDa
     CHECK(osc::sim::air_move_damping(8.0f, 12.0f, 0.8f, 2.0f) == Approx(1.5f));
     CHECK(osc::sim::air_move_damping(3.0f, 12.0f, 0.8f, 2.0f) == Approx(2.0f));
     CHECK(osc::sim::air_move_damping(0.2f, 12.0f, 0.8f, 2.0f) == Approx(2.0f));
+}
+
+TEST_CASE("A hovering flier at its top speed toward a far goal keeps it: CalcMoveAir's move is "
+          "VecSetLength's, its top speed long, so its damping is KMove",
+          "[air_motion]") {
+    const auto [tx, tz] =
+        GENERATE(table<f32, f32>({{100.0f, 70.0f}, {100.0f, 79.0f}, {100.0f, 64.0f}}));
+    World w;
+    Unit& g = w.make("gunship", 60.0f, 64.0f);
+    g.set_position({60.0f, 20.0f, 64.0f});
+    g.set_current_altitude(10.0f);
+    const f32 dx = tx - 60.0f;
+    const f32 dz = tz - 64.0f;
+    const f32 scale = 12.0f / std::sqrt(dx * dx + dz * dz);
+    g.set_air_velocity({dx * scale, 0.0f, dz * scale});
+    osc::sim::AirMove move;
+    move.target = {tx, 10.0f, tz};
+    move.elevation = 10.0f;
+    osc::sim::fly_air_move(g, move, &w.sim, w.sim.terrain(), 0.1f);
+    INFO("toward " << tx << ", " << tz);
+    CHECK(g.air_velocity().x == dx * scale);
+    CHECK(g.air_velocity().z == dz * scale);
 }
 
 TEST_CASE("ComputeAirControl's level step: KMove x the move against the damping", "[air_motion]") {

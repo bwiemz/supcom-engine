@@ -1031,6 +1031,42 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
     return true;
 }
 
+void Unit::end_moved_work(const UnitCommand& cmd, lua_State* L, EntityRegistry& registry) {
+    const EntityId target = cmd.target_id;
+    switch (cmd.type) {
+    case CommandType::BuildMobile:
+        if (build_target_id_ && build_command_id_ == cmd.command_id) {
+            stop_assisting(L, &registry);
+        }
+        return;
+    case CommandType::Repair:
+        if (build_target_id_ && build_command_id_ == cmd.command_id) {
+            stop_assisting(L, &registry);
+        }
+        if (repair_target_id_) {
+            stop_repairing(L, registry);
+        }
+        if (silo_assist_id_) {
+            end_silo_assist(L, registry);
+        }
+        return;
+    case CommandType::Reclaim:
+        if (reclaim_target_id_) {
+            stop_reclaiming(L, &registry);
+        }
+        break;
+    case CommandType::Capture:
+        if (capture_target_id_) {
+            stop_capturing(L, registry);
+        }
+        break;
+    default: return;
+    }
+    if (!destroyed() && target && registry.find(target)) {
+        notify_focus_assigned(L);
+    }
+}
+
 void Unit::end_gone_orders(SimContext& ctx) {
     if (destroyed() || !in_registry()) {
         return;
@@ -1137,6 +1173,7 @@ void Unit::advance_coords() {
                               ? motion_step_
                               : Vector3{p.x - was.x, p.y - was.y, p.z - was.z};
     motion_step_ = {};
+    tick_velocity_ = moved;
     const auto per_second = static_cast<f32>(1.0 / SimState::SECONDS_PER_TICK);
     velocity_ = {moved.x * per_second, moved.y * per_second, moved.z * per_second};
 }
@@ -1201,12 +1238,22 @@ void Unit::take_step(f64 dt, SimContext& ctx) {
         }
         if (ctx.sim) {
             step_dead_motion(ctx.terrain, ctx.sim->random(), ctx.L, ctx.sim);
+            if (in_registry() && motion_state_ == MotionState::None) {
+                tick_hover(ctx.terrain, ctx.sim->tick_count(), ctx.sim->random(),
+                           ctx.sim->moho_pathing(), surface_collision_);
+                if (!can_fly() && !is_being_built_) {
+                    raise_motion_horz(MotionHorz::Stopped, ctx.L);
+                }
+            }
         }
         if (ctx.sim && in_registry()) {
             ctx.sim->step_economy_events(*this);
         }
         if (in_registry()) {
             tick_manipulators(static_cast<f32>(dt), ctx.L);
+        }
+        if (ctx.sim && ctx.sim->moho_pathing() && !can_fly()) {
+            motion_step_ = motion_velocity_;
         }
         return;
     }
@@ -1238,11 +1285,17 @@ void Unit::take_step(f64 dt, SimContext& ctx) {
         raised_platform_id_ = deck;
     }
     if (goes_on && ctx.sim) {
-        tick_hover(ctx.terrain, ctx.sim->tick_count(), ctx.sim->random(), ctx.sim->moho_pathing());
+        tick_hover(ctx.terrain, ctx.sim->tick_count(), ctx.sim->random(), ctx.sim->moho_pathing(),
+                   meets);
     }
     const bool crossed = crossing != 0.0f || in_layer_transition();
     if (crossed) {
         motion_step_ = layer_transition_step_; // its velocity, kept while it crosses
+    } else if (ctx.sim && ctx.sim->moho_pathing() && !can_fly() &&
+               (!drove_ || navigator_.drove_moho())) {
+        if (snap_serial() == snaps) {
+            motion_step_ = motion_velocity_;
+        }
     } else if (!can_fly() && (immobile_ || is_stunned())) {
         motion_step_ = motion_velocity_;
     } else if (snap_serial() == snaps) {
@@ -1390,10 +1443,9 @@ bool Unit::motion_tick(f64 dt, SimContext& ctx) {
     }
     // ...and, on the same terms, the terrain type under it (Moho's Unit::UpdateTerrainType, after
     // UpdateCurrentLayer, for a unit that can't fly)
+    const Vector3& tv = tick_velocity_;
     if (!dying_ && !can_fly() && !immobile_ && !is_stunned() &&
-        (velocity_.x * velocity_.x + velocity_.y * velocity_.y + velocity_.z * velocity_.z) *
-                0.01f >
-            1e-6f) {
+        tv.x * tv.x + tv.y * tv.y + tv.z * tv.z > 0.000001f) {
         update_terrain_type(ctx.terrain, position(), L);
         if (!in_registry()) {
             return false;
@@ -1420,7 +1472,7 @@ bool Unit::motion_tick(f64 dt, SimContext& ctx) {
     // doesn't MoveTo.
     if (immobile_ || is_stunned()) {
         if (!can_fly()) {
-            face_weapons_work(dt, ctx.registry, true);
+            face_weapons_work(ctx.registry, true);
             const bool moved = !off_layer && brake_in_place(ctx.sim && ctx.sim->moho_pathing());
             common_move_ = moved ? CommonMove::Moved : CommonMove::Stood;
         }
@@ -1432,11 +1484,11 @@ bool Unit::motion_tick(f64 dt, SimContext& ctx) {
     }
 
     // Stopped, its hull turns to its weapons' work (Moho's CalcMoveCommon).
-    face_weapons_work(dt, ctx.registry, false);
-    if (turned_in_place_ && ctx.terrain && snaps_to_ground()) {
+    face_weapons_work(ctx.registry, false);
+    const bool moho = ctx.sim && ctx.sim->moho_pathing();
+    if (turned_in_place_ && ctx.terrain && snaps_to_ground() && !is_hover() && !moho) {
         stand_on_ground(ctx.terrain, pending_position(), pending_orientation());
     }
-    const bool moho = ctx.sim && ctx.sim->moho_pathing();
     bool moved = drove_;
     if (!drove_ && !is_air_unit()) {
         const Vector3 was = pending_position();
@@ -1458,6 +1510,7 @@ bool Unit::motion_tick(f64 dt, SimContext& ctx) {
             set_orientation(facing);
             ground_speed_ = 0;
             motion_velocity_ = {};
+            motion_accel_ = {};
             motion_pos_ = was;
             const f32 len = std::sqrt(back.x * back.x + back.z * back.z);
             if (!pushed_ && len > 0) {
@@ -3557,6 +3610,10 @@ void Unit::update_motion_horz(lua_State* L, bool crossing, const Vector3& from) 
             next = MotionHorz::Stopped;
         }
     }
+    raise_motion_horz(next, L);
+}
+
+void Unit::raise_motion_horz(MotionHorz next, lua_State* L) {
     if (next == motion_horz_) return;
     const MotionHorz old = motion_horz_;
     motion_horz_ = next;
@@ -3655,6 +3712,8 @@ void Unit::add_impulse(const Vector3& impulse, bool moving) {
     motion_velocity_ = {impulse.x + motion_velocity_.x * 0.5f,
                         impulse.y + motion_velocity_.y * 0.5f,
                         impulse.z + motion_velocity_.z * 0.5f};
+    motion_accel_ = {impulse.x + motion_accel_.x * 0.5f, impulse.y + motion_accel_.y * 0.5f,
+                     impulse.z + motion_accel_.z * 0.5f};
     // mFormationTopSpeed * 0.2, against a tick's step, as the binary compares them.
     const f32 most = nav_speed() * 0.2f;
     const Vector3& v = motion_velocity_;
@@ -3662,6 +3721,7 @@ void Unit::add_impulse(const Vector3& impulse, bool moving) {
     if (speed > most && speed > 0) {
         const f32 scale = most / speed;
         motion_velocity_ = {v.x * scale, v.y * scale, v.z * scale};
+        motion_accel_ = motion_velocity_;
     }
     surface_collision_ = true;
     pushed_ = true;
@@ -3669,6 +3729,7 @@ void Unit::add_impulse(const Vector3& impulse, bool moving) {
 
 bool Unit::coast_moho(const map::Terrain* terrain) {
     target_speed_ = 0;
+    motion_accel_ = {};
     if (parent_entity_id() || !has_motion()) {
         ground_speed_ = 0;
         motion_velocity_ = {};
@@ -3681,8 +3742,9 @@ bool Unit::coast_moho(const map::Terrain* terrain) {
         ground_speed_ = 0;
         // Still, it is snapped to the ground only when its motion asks (CalcMoveLand:
         // mProcessSurfaceCollision, set as it is made and as it is pushed).
-        if (surface_collision_ && terrain)
+        if (surface_collision_ && terrain && !is_hover()) {
             stand_on_ground(terrain, pending_position(), pending_orientation(), false);
+        }
         return false;
     }
     v = braked(v);
@@ -3693,7 +3755,7 @@ bool Unit::coast_moho(const map::Terrain* terrain) {
     motion_pos_ = {p.x, p.y + v.y, p.z}; // where it coasted to, before the ground snap
     const f32 heading = quat_yaw(pending_orientation());
     ground_speed_ = (v.x * osc::dmath::sin(heading) + v.z * osc::dmath::cos(heading)) * 10.0f;
-    if (terrain) {
+    if (terrain && !is_hover()) {
         stand_on_ground(terrain, p, pending_orientation(), false);
     } else {
         set_position(p);
@@ -3717,6 +3779,7 @@ Vector3 Unit::braked(const Vector3& v) const {
 
 bool Unit::brake_in_place(bool moho) {
     target_speed_ = 0;
+    motion_accel_ = {};
     const Vector3& v = motion_velocity_;
     if (!moho || parent_entity_id() || !has_motion() ||
         (v.x * v.x + v.y * v.y + v.z * v.z < 0.000001f && !turned_in_place_)) {
@@ -3959,18 +4022,13 @@ void limit_length(Vector3& v, f32 max_length) {
 
 } // namespace
 
-void Unit::tick_hover(const map::Terrain* terrain, u32 tick, SimRandom& random, bool moho) {
-    if (!is_hover() || can_fly() || is_being_built_ || dying_ || immobile_ || is_stunned() ||
+void Unit::tick_hover(const map::Terrain* terrain, u32 tick, SimRandom& random, bool moho,
+                      bool surface_collision) {
+    if (!is_hover() || can_fly() || is_being_built_ || immobile_ || is_stunned() ||
         parent_entity_id()) {
         return;
     }
-    const Vector3& at = pending_position();
-    const Vector3& was = position();
-    const Vector3 step{at.x - was.x, at.y - was.y, at.z - was.z};
-    const Vector3 accel =
-        drove_ ? Vector3{step.x - hover_step_.x, step.y - hover_step_.y, step.z - hover_step_.z}
-               : Vector3{};
-    hover_step_ = step;
+    const Vector3& accel = motion_accel_;
 
     const HoverPhysics& h = hover_physics_;
     const f32 bank = h.max_acceleration > 0 ? h.banking_slope / h.max_acceleration : 0.0f;
@@ -3993,10 +4051,11 @@ void Unit::tick_hover(const map::Terrain* terrain, u32 tick, SimRandom& random, 
     wobble_offset_.y = wobble_offset_.y * 0.98f + wobble_velocity_.y;
     wobble_offset_.z = wobble_offset_.z * 0.98f + wobble_velocity_.z;
 
-    if (terrain && !teleporting_) {
+    if (terrain && (!teleporting_ || surface_collision)) {
         // With Moho pathing the tilt is left for MoveTo to normalize, once, after it.
         stand_on_ground(terrain, pending_position(), pending_orientation(), !moho);
     }
+    surface_collision_ = false;
     if (moho) set_orientation(quat_normalized_moho(pending_orientation()));
 }
 
@@ -4092,8 +4151,11 @@ void Unit::update_current_layer(const map::Terrain* terrain, lua_State* L) {
     // velocity, per tick, over 0.001), not held still or stunned (faf-re
     // CUnitMotion::UpdateCurrentLayer).
     if (!terrain || dying_ || is_air_unit() || immobile_ || is_stunned()) return;
+    const Vector3& tv = tick_velocity_;
+    if (!(tv.x * tv.x + tv.y * tv.y + tv.z * tv.z > 0.000001f)) {
+        return;
+    }
     const Vector3& v = velocity_;
-    if ((v.x * v.x + v.y * v.y + v.z * v.z) * 0.01f <= 1e-6f) return;
     const bool floats = is_hover() || motion_type_ == "RULEUMT_AmphibiousFloating";
     const f32 ground = terrain->get_terrain_height(position().x, position().z);
     // A map without water has its surface far below.
@@ -4142,9 +4204,7 @@ void Unit::begin_layer_transition(const Vector3& to, const Quaternion& to_facing
     layer_transition_to_ = to;
     layer_transition_to_facing_ = to_facing;
     // Its motion's velocity is kept while it crosses (CalcMoveCommon returns before the move).
-    const auto per_tick = static_cast<f32>(SimState::SECONDS_PER_TICK);
-    layer_transition_step_ = {velocity_.x * per_tick, velocity_.y * per_tick,
-                              velocity_.z * per_tick};
+    layer_transition_step_ = tick_velocity_;
 }
 
 void Unit::transition_between_layers() {

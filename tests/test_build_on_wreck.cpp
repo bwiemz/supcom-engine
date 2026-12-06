@@ -309,6 +309,7 @@ TEST_CASE("A builder that must face its site turns to it before it builds", "[bu
     WreckSite w;
     Unit::Drive drive;
     drive.turn_rate = 1.5f;
+    drive.turn_degrees = 1.5f * 57.29578f;
     w.engineer->set_drive(drive);
     w.engineer->set_orientation(osc::sim::euler_to_quat(3.0f, 0.0f, 0.0f));
     w.engineer->set_need_to_face_target_to_build(true);
