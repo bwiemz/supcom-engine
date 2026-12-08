@@ -10,11 +10,312 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
+#include <limits>
 
 namespace osc::renderer {
 
 using stencil_volume::CastPush;
+
+namespace {
+
+// Instanced 2D circle rasterization into the R8_UNORM fog-of-war coverage mask.
+// Each vision circle emits 1 quad (2 tris vs ~180 tris for a 45-sided cylinder)
+// blended with VK_BLEND_OP_MAX so arbitrary overlap counts (>=256) never wrap.
+const char* const kMaskVert = R"glsl(
+#version 450
+
+layout(push_constant) uniform Push {
+    vec2 origin;
+    vec2 invSize;
+    float aaPad;
+} pc;
+
+layout(location = 0) in vec2 inCentre;
+layout(location = 1) in float inRadius;
+
+layout(location = 0) out vec2 fragLocal;
+
+void main() {
+    const vec2 corners[6] = vec2[](
+        vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(1.0, 1.0),
+        vec2(-1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, 1.0)
+    );
+    vec2 c = corners[gl_VertexIndex];
+    float r = max(inRadius, 0.0);
+    float ext = r + pc.aaPad;
+    vec2 world = inCentre + c * ext;
+    vec2 uv = (world - pc.origin) * pc.invSize;
+    gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);
+    fragLocal = r > 0.0 ? c * (ext / r) : vec2(2.0);
+}
+)glsl";
+
+const char* const kMaskFrag = R"glsl(
+#version 450
+
+layout(location = 0) in vec2 fragLocal;
+layout(location = 0) out float outMask;
+
+void main() {
+    float d = length(fragLocal);
+    float w = max(fwidth(d), 1e-4);
+    float cov = clamp((1.0 - d) / w + 0.5, 0.0, 1.0);
+    if (cov <= 0.0) discard;
+    outMask = cov;
+}
+)glsl";
+
+// Fullscreen triangle applying the 2D R8_UNORM fog mask over an orthographic /
+// flat-plane view (e.g. Cartographic minimap or Cartographic main view).
+const char* const kOrthoApplyFrag = R"glsl(
+#version 450
+
+layout(set = 0, binding = 0) uniform sampler2D fogMask;
+
+layout(push_constant) uniform Push {
+    mat4 invViewProj;
+    vec4 area;       // offset.x, offset.y, extent.w, extent.h
+    vec4 maskBounds; // origin.x, origin.z, invSize.x, invSize.z
+    float planeY;
+    float fogAlpha;
+    uint allFogged;
+} pc;
+
+layout(location = 0) out vec4 outColor;
+
+void main() {
+    if (pc.allFogged != 0u) {
+        outColor = vec4(0.0, 0.0, 0.0, pc.fogAlpha);
+        return;
+    }
+    vec2 ndc = ((gl_FragCoord.xy - pc.area.xy) / pc.area.zw) * 2.0 - 1.0;
+    vec4 p0 = pc.invViewProj * vec4(ndc, 0.0, 1.0);
+    vec4 p1 = pc.invViewProj * vec4(ndc, 1.0, 1.0);
+    p0.xyz /= p0.w;
+    p1.xyz /= p1.w;
+    float dy = p1.y - p0.y;
+    float t = abs(dy) > 1e-5 ? (pc.planeY - p0.y) / dy : 0.0;
+    vec2 worldXZ = mix(p0.xz, p1.xz, t);
+    vec2 uv = (worldXZ - pc.maskBounds.xy) * pc.maskBounds.zw;
+    float lit = texture(fogMask, uv).r;
+    float alpha = (1.0 - lit) * pc.fogAlpha;
+    if (alpha <= 0.001) discard;
+    outColor = vec4(0.0, 0.0, 0.0, alpha);
+}
+)glsl";
+
+// Fullscreen triangle applying the 2D R8_UNORM fog mask over a 3D perspective
+// scene by reconstructing world XZ from the depth buffer.
+const char* const kDepthApplyFrag = R"glsl(
+#version 450
+
+layout(set = 0, binding = 0) uniform sampler2D fogMask;
+layout(set = 0, binding = 1) uniform sampler2D depthTex;
+
+layout(push_constant) uniform Push {
+    mat4 invViewProj;
+    vec4 area;       // offset.x, offset.y, extent.w, extent.h
+    vec4 maskBounds; // origin.x, origin.z, invSize.x, invSize.z
+    float fogAlpha;
+    uint allFogged;
+} pc;
+
+layout(location = 0) out vec4 outColor;
+
+void main() {
+    if (pc.allFogged != 0u) {
+        outColor = vec4(0.0, 0.0, 0.0, pc.fogAlpha);
+        return;
+    }
+    float depth = texelFetch(depthTex, ivec2(gl_FragCoord.xy), 0).r;
+    if (depth >= 1.0) {
+        outColor = vec4(0.0, 0.0, 0.0, pc.fogAlpha);
+        return;
+    }
+    vec2 ndc = ((gl_FragCoord.xy - pc.area.xy) / pc.area.zw) * 2.0 - 1.0;
+    vec4 world = pc.invViewProj * vec4(ndc, depth, 1.0);
+    world.xz /= world.w;
+    vec2 uv = (world.xz - pc.maskBounds.xy) * pc.maskBounds.zw;
+    float lit = texture(fogMask, uv).r;
+    float alpha = (1.0 - lit) * pc.fogAlpha;
+    if (alpha <= 0.001) discard;
+    outColor = vec4(0.0, 0.0, 0.0, alpha);
+}
+)glsl";
+
+struct MaskDrawPush {
+    f32 origin[2];
+    f32 inv_size[2];
+    f32 aa_pad;
+};
+static_assert(sizeof(MaskDrawPush) == 20, "matches kMaskVert push constant block");
+
+struct OrthoApplyPush {
+    f32 inv_view_proj[16];
+    f32 area[4];
+    f32 mask_bounds[4];
+    f32 plane_y;
+    f32 fog_alpha;
+    u32 all_fogged;
+};
+static_assert(sizeof(OrthoApplyPush) == 108, "matches kOrthoApplyFrag push constant block");
+
+struct DepthApplyPush {
+    f32 inv_view_proj[16];
+    f32 area[4];
+    f32 mask_bounds[4];
+    f32 fog_alpha;
+    u32 all_fogged;
+};
+static_assert(sizeof(DepthApplyPush) == 104, "matches kDepthApplyFrag push constant block");
+
+/// Double-precision column-major 4x4 matrix inverse (for NDC+depth -> world).
+bool mat4_invert(const f32* m, f32* out) {
+    f64 a[16];
+    for (int i = 0; i < 16; ++i) a[i] = static_cast<f64>(m[i]);
+
+    f64 inv[16];
+    inv[0] = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] +
+             a[9] * a[7] * a[14] + a[13] * a[6] * a[11] - a[13] * a[7] * a[10];
+    inv[4] = -a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15] -
+             a[8] * a[7] * a[14] - a[12] * a[6] * a[11] + a[12] * a[7] * a[10];
+    inv[8] = a[4] * a[9] * a[15] - a[4] * a[11] * a[13] - a[8] * a[5] * a[15] +
+             a[8] * a[7] * a[13] + a[12] * a[5] * a[11] - a[12] * a[7] * a[9];
+    inv[12] = -a[4] * a[9] * a[14] + a[4] * a[10] * a[13] + a[8] * a[5] * a[14] -
+              a[8] * a[6] * a[13] - a[12] * a[5] * a[10] + a[12] * a[6] * a[9];
+
+    inv[1] = -a[1] * a[10] * a[15] + a[1] * a[11] * a[14] + a[9] * a[2] * a[15] -
+             a[9] * a[3] * a[14] - a[13] * a[2] * a[11] + a[13] * a[3] * a[10];
+    inv[5] = a[0] * a[10] * a[15] - a[0] * a[11] * a[14] - a[8] * a[2] * a[15] +
+             a[8] * a[3] * a[14] + a[12] * a[2] * a[11] - a[12] * a[3] * a[10];
+    inv[9] = -a[0] * a[9] * a[15] + a[0] * a[11] * a[13] + a[8] * a[1] * a[15] -
+             a[8] * a[3] * a[13] - a[12] * a[1] * a[11] + a[12] * a[3] * a[9];
+    inv[13] = a[0] * a[9] * a[14] - a[0] * a[10] * a[13] - a[8] * a[1] * a[14] +
+              a[8] * a[2] * a[13] + a[12] * a[1] * a[10] - a[12] * a[2] * a[9];
+
+    inv[2] = a[1] * a[6] * a[15] - a[1] * a[7] * a[14] - a[5] * a[2] * a[15] + a[5] * a[3] * a[14] +
+             a[13] * a[2] * a[7] - a[13] * a[3] * a[6];
+    inv[6] = -a[0] * a[6] * a[15] + a[0] * a[7] * a[14] + a[4] * a[2] * a[15] -
+             a[4] * a[3] * a[14] - a[12] * a[2] * a[7] + a[12] * a[3] * a[6];
+    inv[10] = a[0] * a[5] * a[15] - a[0] * a[7] * a[13] - a[4] * a[1] * a[15] +
+              a[4] * a[3] * a[13] + a[12] * a[1] * a[7] - a[12] * a[3] * a[5];
+    inv[14] = -a[0] * a[5] * a[14] + a[0] * a[6] * a[13] + a[4] * a[1] * a[14] -
+              a[4] * a[2] * a[13] - a[12] * a[1] * a[6] + a[12] * a[2] * a[5];
+
+    inv[3] = -a[1] * a[6] * a[11] + a[1] * a[7] * a[10] + a[5] * a[2] * a[11] -
+             a[5] * a[3] * a[10] - a[9] * a[2] * a[7] + a[9] * a[3] * a[6];
+    inv[7] = a[0] * a[6] * a[11] - a[0] * a[7] * a[10] - a[4] * a[2] * a[11] + a[4] * a[3] * a[10] +
+             a[8] * a[2] * a[7] - a[8] * a[3] * a[6];
+    inv[11] = -a[0] * a[5] * a[11] + a[0] * a[7] * a[9] + a[4] * a[1] * a[11] - a[4] * a[3] * a[9] -
+              a[8] * a[1] * a[7] + a[8] * a[3] * a[5];
+    inv[15] = a[0] * a[5] * a[10] - a[0] * a[6] * a[9] - a[4] * a[1] * a[10] + a[4] * a[2] * a[9] +
+              a[8] * a[1] * a[6] - a[8] * a[2] * a[5];
+
+    const f64 det = a[0] * inv[0] + a[1] * inv[4] + a[2] * inv[8] + a[3] * inv[12];
+    if (std::abs(det) < 1e-18) return false;
+    const f64 inv_det = 1.0 / det;
+    for (int i = 0; i < 16; ++i) out[i] = static_cast<f32>(inv[i] * inv_det);
+    return true;
+}
+
+u32 grow_circle_capacity(u32 current, u32 needed, u32 limit) {
+    u32 cap = std::max(current, VisionRenderer::INITIAL_CIRCLES);
+    const u32 target = std::min(needed, limit);
+    while (cap < target) {
+        if (cap >= limit / 2) {
+            cap = limit;
+            break;
+        }
+        cap *= 2;
+    }
+    return cap;
+}
+
+VkPipeline make_fullscreen_fog_pipeline(VkDevice device, VkRenderPass render_pass,
+                                        VkPipelineLayout layout, VkShaderModule vert,
+                                        VkShaderModule frag) {
+    std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vert;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = frag;
+    stages[1].pName = "main";
+
+    VkPipelineVertexInputStateCreateInfo vi{};
+    vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    VkPipelineInputAssemblyStateCreateInfo ia{};
+    ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vp{};
+    vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vp.viewportCount = 1;
+    vp.scissorCount = 1;
+    const std::array<VkDynamicState, 2> dyn_states = {VK_DYNAMIC_STATE_VIEWPORT,
+                                                      VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dyn{};
+    dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dyn.dynamicStateCount = static_cast<u32>(dyn_states.size());
+    dyn.pDynamicStates = dyn_states.data();
+    VkPipelineRasterizationStateCreateInfo raster{};
+    raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    raster.polygonMode = VK_POLYGON_MODE_FILL;
+    raster.cullMode = VK_CULL_MODE_NONE;
+    raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    raster.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{};
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo depth{};
+    depth.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    depth.depthTestEnable = VK_FALSE;
+    depth.depthWriteEnable = VK_FALSE;
+    depth.stencilTestEnable = VK_FALSE;
+    VkPipelineColorBlendAttachmentState att{};
+    att.blendEnable = VK_TRUE;
+    att.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    att.colorBlendOp = VK_BLEND_OP_ADD;
+    att.srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    att.alphaBlendOp = VK_BLEND_OP_ADD;
+    // Write RGB only so scene glow alpha and cartographic contour alpha stay untouched.
+    att.colorWriteMask =
+        VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+    VkPipelineColorBlendStateCreateInfo blend{};
+    blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    blend.attachmentCount = 1;
+    blend.pAttachments = &att;
+
+    VkGraphicsPipelineCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    ci.stageCount = static_cast<u32>(stages.size());
+    ci.pStages = stages.data();
+    ci.pVertexInputState = &vi;
+    ci.pInputAssemblyState = &ia;
+    ci.pViewportState = &vp;
+    ci.pRasterizationState = &raster;
+    ci.pMultisampleState = &ms;
+    ci.pDepthStencilState = &depth;
+    ci.pColorBlendState = &blend;
+    ci.pDynamicState = &dyn;
+    ci.layout = layout;
+    ci.renderPass = render_pass;
+
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline) !=
+        VK_SUCCESS) {
+        spdlog::error("VisionRenderer: fullscreen fog pipeline creation failed");
+        return VK_NULL_HANDLE;
+    }
+    return pipeline;
+}
+
+} // namespace
 
 std::vector<RangeRing> vision_circles(const sim::FrameView& view, i32 focus_army) {
     std::vector<RangeRing> circles;
@@ -26,10 +327,18 @@ std::vector<RangeRing> vision_circles(const sim::FrameView& view, i32 focus_army
     const auto allied = [&](i32 army) {
         return army == focus_army || (army >= 0 && army < 32 && (allies >> army & 1u) != 0);
     };
-    for (const sim::EntityRecord& e : view.entities()) {
+    const auto entities = view.entities();
+    if (entities.size() > 32) {
+        circles.reserve(std::min<size_t>(entities.size() / 2, VisionRenderer::MAX_CIRCLES));
+    }
+    for (const sim::EntityRecord& e : entities) {
         if (!e.is_unit || e.is_being_built || e.is_dying || !allied(e.army)) continue;
+        // Fast-path hook note: if EntityRecord exposes a numeric vision_radius on merge,
+        // read it directly here instead of scanning snap->intel_of(e).
         for (const sim::IntelRecord& intel : snap->intel_of(e)) {
-            if (intel.type != "Vision") continue;
+            if (intel.radius <= 0.0f || intel.type.size() != 6 || intel.type[0] != 'V' ||
+                intel.type != "Vision")
+                continue;
             // The intel's range is kept in whole units
             const f32 radius = std::floor(intel.radius);
             if (radius <= 0.0f) break;
@@ -41,10 +350,473 @@ std::vector<RangeRing> vision_circles(const sim::FrameView& view, i32 focus_army
     return circles;
 }
 
-void VisionRenderer::init(VkDevice device, VmaAllocator allocator, VkRenderPass render_pass) {
+bool VisionRenderer::ensure_circle_capacity(u32 fi, u32 needed) {
+    if (!allocator_ || fi >= FRAMES_IN_FLIGHT) return false;
+    const u32 target = std::min(needed, MAX_CIRCLES);
+    if (target <= circle_cap_[fi] && circle_buf_[fi].buffer != VK_NULL_HANDLE) return true;
+    const u32 new_cap = grow_circle_capacity(circle_cap_[fi], target, MAX_CIRCLES);
+
+    AllocatedBuffer next{};
+    void* mapped = stencil_volume::make_buffer(allocator_, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                                               sizeof(RangeRing) * new_cap, next);
+    if (!mapped || !next.buffer) {
+        spdlog::warn("VisionRenderer: failed to grow circle buffer to {}", new_cap);
+        return false;
+    }
+    if (circle_buf_[fi].buffer) {
+        vmaDestroyBuffer(allocator_, circle_buf_[fi].buffer, circle_buf_[fi].allocation);
+    }
+    circle_buf_[fi] = next;
+    circle_mapped_[fi] = mapped;
+    circle_cap_[fi] = new_cap;
+    return true;
+}
+
+void VisionRenderer::init_mask_resources(VkRenderPass render_pass) {
+    if (!device_ || !allocator_) return;
+
+    // 1. Samplers (linear clamp-to-border 0 for R8 fog mask; nearest clamp for depth)
+    {
+        VkSamplerCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        ci.magFilter = VK_FILTER_LINEAR;
+        ci.minFilter = VK_FILTER_LINEAR;
+        ci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        ci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+        ci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+        ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+        ci.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+        ci.maxLod = 0.0f;
+        vkCreateSampler(device_, &ci, nullptr, &mask_sampler_);
+
+        ci.magFilter = VK_FILTER_NEAREST;
+        ci.minFilter = VK_FILTER_NEAREST;
+        ci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        ci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        vkCreateSampler(device_, &ci, nullptr, &depth_sampler_);
+    }
+
+    // 2. Render pass for the 2D R8_UNORM offscreen mask (clear to 0 -> shader read-only)
+    {
+        VkAttachmentDescription att{};
+        att.format = VK_FORMAT_R8_UNORM;
+        att.samples = VK_SAMPLE_COUNT_1_BIT;
+        att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        att.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+        const VkAttachmentReference color_ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription subpass{};
+        subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpass.colorAttachmentCount = 1;
+        subpass.pColorAttachments = &color_ref;
+
+        std::array<VkSubpassDependency, 2> deps{};
+        deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+        deps[0].dstSubpass = 0;
+        deps[0].srcStageMask =
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        deps[0].srcAccessMask = 0;
+        deps[0].dstAccessMask =
+            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+        deps[1].srcSubpass = 0;
+        deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+        deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        deps[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        deps[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+
+        VkRenderPassCreateInfo rp_ci{};
+        rp_ci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rp_ci.attachmentCount = 1;
+        rp_ci.pAttachments = &att;
+        rp_ci.subpassCount = 1;
+        rp_ci.pSubpasses = &subpass;
+        rp_ci.dependencyCount = static_cast<u32>(deps.size());
+        rp_ci.pDependencies = deps.data();
+        if (vkCreateRenderPass(device_, &rp_ci, nullptr, &mask_pass_) != VK_SUCCESS) {
+            spdlog::error("VisionRenderer: 2D fog mask render pass creation failed");
+            return;
+        }
+    }
+
+    // 3. Per-frame-in-flight R8_UNORM mask images and framebuffers
+    for (u32 i = 0; i < FRAMES_IN_FLIGHT; ++i) {
+        VkImageCreateInfo img_ci{};
+        img_ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        img_ci.imageType = VK_IMAGE_TYPE_2D;
+        img_ci.format = VK_FORMAT_R8_UNORM;
+        img_ci.extent = {kMaskSize, kMaskSize, 1};
+        img_ci.mipLevels = 1;
+        img_ci.arrayLayers = 1;
+        img_ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        img_ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        img_ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        img_ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+        VmaAllocationCreateInfo alloc_ci{};
+        alloc_ci.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+        if (vmaCreateImage(allocator_, &img_ci, &alloc_ci, &mask_image_[i].image,
+                           &mask_image_[i].allocation, nullptr) != VK_SUCCESS) {
+            spdlog::error("VisionRenderer: failed to allocate R8 fog mask image");
+            return;
+        }
+
+        VkImageViewCreateInfo view_ci{};
+        view_ci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        view_ci.image = mask_image_[i].image;
+        view_ci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        view_ci.format = VK_FORMAT_R8_UNORM;
+        view_ci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (vkCreateImageView(device_, &view_ci, nullptr, &mask_image_[i].view) != VK_SUCCESS) {
+            spdlog::error("VisionRenderer: failed to create R8 fog mask view");
+            return;
+        }
+
+        VkFramebufferCreateInfo fb_ci{};
+        fb_ci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fb_ci.renderPass = mask_pass_;
+        fb_ci.attachmentCount = 1;
+        fb_ci.pAttachments = &mask_image_[i].view;
+        fb_ci.width = kMaskSize;
+        fb_ci.height = kMaskSize;
+        fb_ci.layers = 1;
+        if (vkCreateFramebuffer(device_, &fb_ci, nullptr, &mask_fb_[i]) != VK_SUCCESS) {
+            spdlog::error("VisionRenderer: failed to create R8 fog mask framebuffer");
+            return;
+        }
+    }
+
+    // 4. Descriptor pool + layouts (1-sampler for ortho apply, 2-sampler for depth apply)
+    {
+        VkDescriptorSetLayoutBinding b0{};
+        b0.binding = 0;
+        b0.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        b0.descriptorCount = 1;
+        b0.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        VkDescriptorSetLayoutCreateInfo dsl_ci{};
+        dsl_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dsl_ci.bindingCount = 1;
+        dsl_ci.pBindings = &b0;
+        vkCreateDescriptorSetLayout(device_, &dsl_ci, nullptr, &mask_ds_layout_);
+
+        std::array<VkDescriptorSetLayoutBinding, 2> db{};
+        db[0] = b0;
+        db[1] = b0;
+        db[1].binding = 1;
+        dsl_ci.bindingCount = 2;
+        dsl_ci.pBindings = db.data();
+        vkCreateDescriptorSetLayout(device_, &dsl_ci, nullptr, &depth_ds_layout_);
+
+        VkDescriptorPoolSize pool_size{};
+        pool_size.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        pool_size.descriptorCount = FRAMES_IN_FLIGHT * 3;
+        VkDescriptorPoolCreateInfo pool_ci{};
+        pool_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        pool_ci.maxSets = FRAMES_IN_FLIGHT * 2;
+        pool_ci.poolSizeCount = 1;
+        pool_ci.pPoolSizes = &pool_size;
+        if (vkCreateDescriptorPool(device_, &pool_ci, nullptr, &ds_pool_) != VK_SUCCESS) {
+            spdlog::error("VisionRenderer: descriptor pool creation failed");
+            return;
+        }
+
+        const std::array<VkDescriptorSetLayout, FRAMES_IN_FLIGHT> mask_layouts = {mask_ds_layout_,
+                                                                                  mask_ds_layout_};
+        VkDescriptorSetAllocateInfo alloc_ci{};
+        alloc_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        alloc_ci.descriptorPool = ds_pool_;
+        alloc_ci.descriptorSetCount = FRAMES_IN_FLIGHT;
+        alloc_ci.pSetLayouts = mask_layouts.data();
+        vkAllocateDescriptorSets(device_, &alloc_ci, mask_ds_.data());
+
+        const std::array<VkDescriptorSetLayout, FRAMES_IN_FLIGHT> depth_layouts = {
+            depth_ds_layout_, depth_ds_layout_};
+        alloc_ci.pSetLayouts = depth_layouts.data();
+        vkAllocateDescriptorSets(device_, &alloc_ci, depth_ds_.data());
+
+        for (u32 i = 0; i < FRAMES_IN_FLIGHT; ++i) {
+            VkDescriptorImageInfo img_info{};
+            img_info.sampler = mask_sampler_;
+            img_info.imageView = mask_image_[i].view;
+            img_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            VkWriteDescriptorSet write{};
+            write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            write.dstSet = mask_ds_[i];
+            write.dstBinding = 0;
+            write.descriptorCount = 1;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            write.pImageInfo = &img_info;
+            vkc::update_descriptor_sets(device_, 1, &write, 0, nullptr);
+        }
+    }
+
+    // 5. Mask rasterization pipeline (instanced 2D circle quads with VK_BLEND_OP_MAX)
+    mask_draw_layout_ =
+        stencil_volume::make_layout(device_, VK_SHADER_STAGE_VERTEX_BIT, sizeof(MaskDrawPush));
+    VkShaderModule mask_vert = compile_glsl(device_, kMaskVert, "vision_mask.vert", true);
+    VkShaderModule mask_frag = compile_glsl(device_, kMaskFrag, "vision_mask.frag", false);
+    if (mask_vert && mask_frag && mask_draw_layout_) {
+        std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
+        stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        stages[0].module = mask_vert;
+        stages[0].pName = "main";
+        stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = mask_frag;
+        stages[1].pName = "main";
+
+        VkVertexInputBindingDescription binding{0, sizeof(RangeRing),
+                                                VK_VERTEX_INPUT_RATE_INSTANCE};
+        const std::array<VkVertexInputAttributeDescription, 2> attrs = {{
+            {0, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(RangeRing, x)},
+            {1, 0, VK_FORMAT_R32_SFLOAT, offsetof(RangeRing, outer)},
+        }};
+        VkPipelineVertexInputStateCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        vi.vertexBindingDescriptionCount = 1;
+        vi.pVertexBindingDescriptions = &binding;
+        vi.vertexAttributeDescriptionCount = static_cast<u32>(attrs.size());
+        vi.pVertexAttributeDescriptions = attrs.data();
+
+        VkPipelineInputAssemblyStateCreateInfo ia{};
+        ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineViewportStateCreateInfo vp{};
+        vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        vp.viewportCount = 1;
+        vp.scissorCount = 1;
+        const std::array<VkDynamicState, 2> dyn_states = {VK_DYNAMIC_STATE_VIEWPORT,
+                                                          VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo dyn{};
+        dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+        dyn.dynamicStateCount = static_cast<u32>(dyn_states.size());
+        dyn.pDynamicStates = dyn_states.data();
+        VkPipelineRasterizationStateCreateInfo raster{};
+        raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        raster.polygonMode = VK_POLYGON_MODE_FILL;
+        raster.cullMode = VK_CULL_MODE_NONE;
+        raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        raster.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{};
+        ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineColorBlendAttachmentState att{};
+        att.blendEnable = VK_TRUE;
+        att.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        att.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        att.colorBlendOp = VK_BLEND_OP_MAX;
+        att.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        att.alphaBlendOp = VK_BLEND_OP_MAX;
+        att.colorWriteMask = VK_COLOR_COMPONENT_R_BIT;
+        VkPipelineColorBlendStateCreateInfo blend{};
+        blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        blend.attachmentCount = 1;
+        blend.pAttachments = &att;
+
+        VkGraphicsPipelineCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        ci.stageCount = static_cast<u32>(stages.size());
+        ci.pStages = stages.data();
+        ci.pVertexInputState = &vi;
+        ci.pInputAssemblyState = &ia;
+        ci.pViewportState = &vp;
+        ci.pRasterizationState = &raster;
+        ci.pMultisampleState = &ms;
+        ci.pColorBlendState = &blend;
+        ci.pDynamicState = &dyn;
+        ci.layout = mask_draw_layout_;
+        ci.renderPass = mask_pass_;
+        if (vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &ci, nullptr,
+                                      &mask_draw_pipeline_) != VK_SUCCESS) {
+            spdlog::error("VisionRenderer: 2D mask draw pipeline creation failed");
+        }
+    }
+    if (mask_vert) vkDestroyShaderModule(device_, mask_vert, nullptr);
+    if (mask_frag) vkDestroyShaderModule(device_, mask_frag, nullptr);
+
+    // 6. Orthographic / flat-plane fullscreen mask-apply pipeline (inside render_pass)
+    if (render_pass && mask_ds_layout_) {
+        VkPushConstantRange push{};
+        push.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        push.size = sizeof(OrthoApplyPush);
+        VkPipelineLayoutCreateInfo pl_ci{};
+        pl_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        pl_ci.setLayoutCount = 1;
+        pl_ci.pSetLayouts = &mask_ds_layout_;
+        pl_ci.pushConstantRangeCount = 1;
+        pl_ci.pPushConstantRanges = &push;
+        vkCreatePipelineLayout(device_, &pl_ci, nullptr, &mask_ortho_layout_);
+
+        VkShaderModule screen_vert =
+            compile_glsl(device_, stencil_volume::kScreenVert, "vision_ortho.vert", true);
+        VkShaderModule ortho_frag =
+            compile_glsl(device_, kOrthoApplyFrag, "vision_ortho.frag", false);
+        if (screen_vert && ortho_frag && mask_ortho_layout_) {
+            mask_ortho_pipeline_ = make_fullscreen_fog_pipeline(
+                device_, render_pass, mask_ortho_layout_, screen_vert, ortho_frag);
+        }
+        if (screen_vert) vkDestroyShaderModule(device_, screen_vert, nullptr);
+        if (ortho_frag) vkDestroyShaderModule(device_, ortho_frag, nullptr);
+    }
+}
+
+void VisionRenderer::init_depth_resources(VkFormat color_format) {
+    if (!device_ || color_format == VK_FORMAT_UNDEFINED || !depth_ds_layout_) return;
+    if (depth_apply_pipeline_ && depth_color_format_ == color_format) return;
+
+    destroy_depth_framebuffer();
+    if (depth_apply_pipeline_) {
+        vkDestroyPipeline(device_, depth_apply_pipeline_, nullptr);
+        depth_apply_pipeline_ = VK_NULL_HANDLE;
+    }
+    if (depth_apply_layout_) {
+        vkDestroyPipelineLayout(device_, depth_apply_layout_, nullptr);
+        depth_apply_layout_ = VK_NULL_HANDLE;
+    }
+    if (depth_apply_pass_) {
+        vkDestroyRenderPass(device_, depth_apply_pass_, nullptr);
+        depth_apply_pass_ = VK_NULL_HANDLE;
+    }
+
+    VkAttachmentDescription att{};
+    att.format = color_format;
+    att.samples = VK_SAMPLE_COUNT_1_BIT;
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    att.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+    const VkAttachmentReference color_ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1;
+    subpass.pColorAttachments = &color_ref;
+
+    std::array<VkSubpassDependency, 2> deps{};
+    deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    deps[0].dstSubpass = 0;
+    deps[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    deps[0].dstAccessMask =
+        VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+    deps[1].srcSubpass = 0;
+    deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+    deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps[1].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    deps[1].dstAccessMask =
+        VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+    VkRenderPassCreateInfo rp_ci{};
+    rp_ci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rp_ci.attachmentCount = 1;
+    rp_ci.pAttachments = &att;
+    rp_ci.subpassCount = 1;
+    rp_ci.pSubpasses = &subpass;
+    rp_ci.dependencyCount = static_cast<u32>(deps.size());
+    rp_ci.pDependencies = deps.data();
+    if (vkCreateRenderPass(device_, &rp_ci, nullptr, &depth_apply_pass_) != VK_SUCCESS) {
+        spdlog::error("VisionRenderer: depth fog apply render pass creation failed");
+        return;
+    }
+
+    VkPushConstantRange push{};
+    push.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    push.size = sizeof(DepthApplyPush);
+    VkPipelineLayoutCreateInfo pl_ci{};
+    pl_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pl_ci.setLayoutCount = 1;
+    pl_ci.pSetLayouts = &depth_ds_layout_;
+    pl_ci.pushConstantRangeCount = 1;
+    pl_ci.pPushConstantRanges = &push;
+    vkCreatePipelineLayout(device_, &pl_ci, nullptr, &depth_apply_layout_);
+
+    VkShaderModule screen_vert =
+        compile_glsl(device_, stencil_volume::kScreenVert, "vision_depth.vert", true);
+    VkShaderModule depth_frag = compile_glsl(device_, kDepthApplyFrag, "vision_depth.frag", false);
+    if (screen_vert && depth_frag && depth_apply_layout_) {
+        depth_apply_pipeline_ = make_fullscreen_fog_pipeline(
+            device_, depth_apply_pass_, depth_apply_layout_, screen_vert, depth_frag);
+        depth_color_format_ = color_format;
+    }
+    if (screen_vert) vkDestroyShaderModule(device_, screen_vert, nullptr);
+    if (depth_frag) vkDestroyShaderModule(device_, depth_frag, nullptr);
+}
+
+void VisionRenderer::update_depth_descriptors() {
+    if (!device_ || !depth_only_view_ || !mask_sampler_ || !depth_sampler_) return;
+    for (u32 i = 0; i < FRAMES_IN_FLIGHT; ++i) {
+        if (!depth_ds_[i] || !mask_image_[i].view) continue;
+        std::array<VkDescriptorImageInfo, 2> infos{};
+        infos[0].sampler = mask_sampler_;
+        infos[0].imageView = mask_image_[i].view;
+        infos[0].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        infos[1].sampler = depth_sampler_;
+        infos[1].imageView = depth_only_view_;
+        infos[1].imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+
+        std::array<VkWriteDescriptorSet, 2> writes{};
+        for (u32 b = 0; b < 2; ++b) {
+            writes[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[b].dstSet = depth_ds_[i];
+            writes[b].dstBinding = b;
+            writes[b].descriptorCount = 1;
+            writes[b].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[b].pImageInfo = &infos[b];
+        }
+        vkc::update_descriptor_sets(device_, static_cast<u32>(writes.size()), writes.data(), 0,
+                                    nullptr);
+    }
+}
+
+void VisionRenderer::destroy_depth_framebuffer() {
+    if (device_ && depth_apply_fb_) {
+        vkDestroyFramebuffer(device_, depth_apply_fb_, nullptr);
+    }
+    depth_apply_fb_ = VK_NULL_HANDLE;
+    depth_fb_color_view_ = VK_NULL_HANDLE;
+    depth_fb_w_ = 0;
+    depth_fb_h_ = 0;
+}
+
+void VisionRenderer::set_depth_target(VkFormat color_format, VkImageView depth_only_view) {
+    destroy_depth_framebuffer();
+    depth_only_view_ = depth_only_view;
+    if (!device_ || !depth_only_view_) return;
+    init_depth_resources(color_format);
+    update_depth_descriptors();
+}
+
+void VisionRenderer::init(VkDevice device, VmaAllocator allocator, VkRenderPass render_pass,
+                          bool enable_legacy_stencil) {
     using namespace stencil_volume;
-    // The cylinder: the ring volume's template, its height 0 at the bottom,
-    // 1 at the top (a circle is a ring with no hole)
+    device_ = device;
+    allocator_ = allocator;
+
+    for (u32 i = 0; i < FRAMES_IN_FLIGHT; ++i) {
+        circle_cap_[i] = 0;
+        (void)ensure_circle_capacity(i, INITIAL_CIRCLES);
+    }
+
+    init_mask_resources(render_pass);
+
+    if (!enable_legacy_stencil || !render_pass) return;
+
+    // Legacy 3D cylinder stencil fallback (used only when an unmodified caller
+    // invokes render() without first calling record_mask()).
     const std::vector<RingVertex> volume = ring_volume_vertices(0.0f, 1.0f);
     const std::vector<u16> indices = ring_volume_indices();
     index_count_ = static_cast<u32>(indices.size());
@@ -52,9 +824,6 @@ void VisionRenderer::init(VkDevice device, VmaAllocator allocator, VkRenderPass 
                 volume_, volume.data());
     make_buffer(allocator, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, sizeof(u16) * indices.size(), indices_,
                 indices.data());
-    for (u32 i = 0; i < FRAMES_IN_FLIGHT; ++i)
-        circle_mapped_[i] = make_buffer(allocator, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                                        sizeof(RangeRing) * MAX_CIRCLES, circle_buf_[i]);
 
     cast_layout_ = make_layout(device, VK_SHADER_STAGE_VERTEX_BIT, sizeof(CastPush));
     screen_layout_ = make_layout(device, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(f32) * 4);
@@ -65,16 +834,13 @@ void VisionRenderer::init(VkDevice device, VmaAllocator allocator, VkRenderPass 
     VkShaderModule screen_frag = compile_glsl(device, kScreenFrag, "vision_screen.frag", false);
     if (cast_vert && cast_frag && screen_vert && screen_frag) {
         constexpr auto keep = VK_STENCIL_OP_KEEP;
-        // CastVision: where the depth so far lies behind a face, its front
-        // faces count up and its back faces down (incr/decr wrap), nothing
-        // written but the stencil
         PassState cast{true};
         cast.front = stencil(VK_COMPARE_OP_ALWAYS, 0xFF, 0x00, 0xFF, keep, keep,
                              VK_STENCIL_OP_INCREMENT_AND_WRAP);
         cast.back = cast.front;
         cast.back.depthFailOp = VK_STENCIL_OP_DECREMENT_AND_WRAP;
         cast_ = make_pipeline(device, render_pass, cast_layout_, cast_vert, cast_frag, cast);
-        // Vision: black at alpha 0.33 over the colour where no circle counted
+
         PassState fog;
         fog.front = fog.back = stencil(VK_COMPARE_OP_EQUAL, 0xFF, 0x00, 0x00, keep, keep, keep);
         fog.write = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
@@ -95,16 +861,124 @@ void VisionRenderer::update(const std::vector<RangeRing>& circles, u32 fi) {
         warned_full_ = true;
         circles_.resize(MAX_CIRCLES);
     }
-    if (circle_mapped_[fi] && !circles_.empty())
-        std::memcpy(circle_mapped_[fi], circles_.data(), sizeof(RangeRing) * circles_.size());
+    if (fi >= FRAMES_IN_FLIGHT) return;
+
+    mask_recorded_[fi] = false;
+    const u32 count = static_cast<u32>(circles_.size());
+    if (count > 0) {
+        (void)ensure_circle_capacity(fi, count);
+    }
+    const u32 uploaded = std::min(count, circle_cap_[fi]);
+    circle_count_[fi] = uploaded;
+    if (circle_mapped_[fi] && uploaded > 0) {
+        std::memcpy(circle_mapped_[fi], circles_.data(), sizeof(RangeRing) * uploaded);
+    }
+
+    // Tight world AABB over active positive-radius circles (isotropic square
+    // domain padded by 4 texels so rim AA never clips and outside samples 0).
+    f32 min_x = std::numeric_limits<f32>::max();
+    f32 max_x = std::numeric_limits<f32>::lowest();
+    f32 min_z = std::numeric_limits<f32>::max();
+    f32 max_z = std::numeric_limits<f32>::lowest();
+    bool any = false;
+    for (u32 i = 0; i < uploaded; ++i) {
+        const RangeRing& c = circles_[i];
+        if (c.outer <= 0.0f) continue;
+        any = true;
+        min_x = std::min(min_x, c.x - c.outer);
+        max_x = std::max(max_x, c.x + c.outer);
+        min_z = std::min(min_z, c.z - c.outer);
+        max_z = std::max(max_z, c.z + c.outer);
+    }
+    if (!any) {
+        mask_all_fogged_[fi] = true;
+        mask_bounds_[fi] = {0.0f, 0.0f, 1.0f, 1.0f};
+        mask_aa_pad_[fi] = 0.0f;
+        return;
+    }
+    mask_all_fogged_[fi] = false;
+    const f32 span = std::max({max_x - min_x, max_z - min_z, 1.0f});
+    const f32 pad = 4.0f * span / static_cast<f32>(kMaskSize - 8);
+    const f32 full_span = span + 2.0f * pad;
+    const f32 cx = 0.5f * (min_x + max_x);
+    const f32 cz = 0.5f * (min_z + max_z);
+    const f32 inv_span = 1.0f / full_span;
+    mask_bounds_[fi] = {cx - 0.5f * full_span, cz - 0.5f * full_span, inv_span, inv_span};
+    mask_aa_pad_[fi] = 1.5f * full_span / static_cast<f32>(kMaskSize);
+}
+
+void VisionRenderer::record_mask(VkCommandBuffer cmd, u32 fi) {
+    if (!drawn_ || fi >= FRAMES_IN_FLIGHT || !mask_pass_ || !mask_fb_[fi] || !mask_draw_pipeline_) {
+        return;
+    }
+
+    VkClearValue clear{};
+    clear.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
+    VkRenderPassBeginInfo begin{};
+    begin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    begin.renderPass = mask_pass_;
+    begin.framebuffer = mask_fb_[fi];
+    begin.renderArea = {{0, 0}, {kMaskSize, kMaskSize}};
+    begin.clearValueCount = 1;
+    begin.pClearValues = &clear;
+    vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
+
+    if (!mask_all_fogged_[fi] && circle_count_[fi] > 0 && circle_buf_[fi].buffer) {
+        const VkRect2D area{{0, 0}, {kMaskSize, kMaskSize}};
+        vkc::set_area(cmd, area);
+        MaskDrawPush push{};
+        push.origin[0] = mask_bounds_[fi][0];
+        push.origin[1] = mask_bounds_[fi][1];
+        push.inv_size[0] = mask_bounds_[fi][2];
+        push.inv_size[1] = mask_bounds_[fi][3];
+        push.aa_pad = mask_aa_pad_[fi];
+
+        vkc::bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mask_draw_pipeline_);
+        vkc::push_constants(cmd, mask_draw_layout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push),
+                            &push);
+        VkBuffer buf = circle_buf_[fi].buffer;
+        VkDeviceSize offset = 0;
+        vkCmdBindVertexBuffers(cmd, 0, 1, &buf, &offset);
+        vkc::draw(cmd, 6, circle_count_[fi], 0, 0);
+    }
+
+    vkCmdEndRenderPass(cmd);
+    mask_recorded_[fi] = true;
 }
 
 void VisionRenderer::render(VkCommandBuffer cmd, const VkRect2D& area, const f32* view_proj,
                             u32 fi) const {
-    if (!drawn_ || !cast_ || !fog_ || !circle_buf_[fi].buffer) return;
+    if (!drawn_ || fi >= FRAMES_IN_FLIGHT) return;
+
+    // 2D R8 mask path (zero stencil volumes, zero 256-overlap wraparound)
+    if (mask_recorded_[fi] && mask_ortho_pipeline_ && mask_ds_[fi]) {
+        OrthoApplyPush push{};
+        if (!mask_all_fogged_[fi]) {
+            if (!mat4_invert(view_proj, push.inv_view_proj)) return;
+        }
+        push.area[0] = static_cast<f32>(area.offset.x);
+        push.area[1] = static_cast<f32>(area.offset.y);
+        push.area[2] = static_cast<f32>(area.extent.width);
+        push.area[3] = static_cast<f32>(area.extent.height);
+        std::memcpy(push.mask_bounds, mask_bounds_[fi].data(), sizeof(push.mask_bounds));
+        push.plane_y = plane_y_;
+        push.fog_alpha = kFogAlpha;
+        push.all_fogged = mask_all_fogged_[fi] ? 1u : 0u;
+
+        vkc::set_area(cmd, area);
+        vkc::bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mask_ortho_pipeline_);
+        vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mask_ortho_layout_, 0, 1,
+                                  &mask_ds_[fi], 0, nullptr);
+        vkc::push_constants(cmd, mask_ortho_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push),
+                            &push);
+        vkc::draw(cmd, 3, 1, 0, 0);
+        return;
+    }
+
+    // Legacy 3D stencil fallback when caller has not invoked record_mask()
+    if (!cast_ || !fog_ || !circle_buf_[fi].buffer) return;
     vkc::set_area(cmd, area);
 
-    // The stencil cleared first (RenderFogOfWar's Clear)
     VkClearAttachment clear{};
     clear.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
     clear.clearValue.depthStencil = {1.0f, 0};
@@ -113,7 +987,7 @@ void VisionRenderer::render(VkCommandBuffer cmd, const VkRect2D& area, const f32
     rect.layerCount = 1;
     vkCmdClearAttachments(cmd, 1, &clear, 1, &rect);
 
-    if (!circles_.empty()) {
+    if (circle_count_[fi] > 0) {
         CastPush push{};
         std::memcpy(push.view_proj, view_proj, sizeof(push.view_proj));
         push.heights[0] = bottom_;
@@ -124,7 +998,7 @@ void VisionRenderer::render(VkCommandBuffer cmd, const VkRect2D& area, const f32
         const std::array<VkDeviceSize, 2> offsets = {0, 0};
         vkCmdBindVertexBuffers(cmd, 0, 2, buffers.data(), offsets.data());
         vkCmdBindIndexBuffer(cmd, indices_.buffer, 0, VK_INDEX_TYPE_UINT16);
-        vkc::draw_indexed(cmd, index_count_, static_cast<u32>(circles_.size()), 0, 0, 0);
+        vkc::draw_indexed(cmd, index_count_, circle_count_[fi], 0, 0, 0);
     }
     constexpr std::array<f32, 4> kFog = {0.0f, 0.0f, 0.0f, kFogAlpha};
     vkc::bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fog_);
@@ -133,27 +1007,128 @@ void VisionRenderer::render(VkCommandBuffer cmd, const VkRect2D& area, const f32
     vkc::draw(cmd, 3, 1, 0, 0);
 }
 
+void VisionRenderer::render_with_depth(VkCommandBuffer cmd, VkImageView scene_color_view,
+                                       u32 target_w, u32 target_h, const VkRect2D& area,
+                                       const f32* view_proj, u32 fi) {
+    if (!drawn_ || fi >= FRAMES_IN_FLIGHT || !mask_recorded_[fi] || !depth_apply_pipeline_ ||
+        !depth_apply_pass_ || !depth_ds_[fi] || !scene_color_view || target_w == 0 ||
+        target_h == 0) {
+        return;
+    }
+
+    if (depth_apply_fb_ == VK_NULL_HANDLE || depth_fb_color_view_ != scene_color_view ||
+        depth_fb_w_ != target_w || depth_fb_h_ != target_h) {
+        destroy_depth_framebuffer();
+        VkFramebufferCreateInfo fb_ci{};
+        fb_ci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fb_ci.renderPass = depth_apply_pass_;
+        fb_ci.attachmentCount = 1;
+        fb_ci.pAttachments = &scene_color_view;
+        fb_ci.width = target_w;
+        fb_ci.height = target_h;
+        fb_ci.layers = 1;
+        if (vkCreateFramebuffer(device_, &fb_ci, nullptr, &depth_apply_fb_) != VK_SUCCESS) {
+            spdlog::error("VisionRenderer: failed to create depth fog apply framebuffer");
+            return;
+        }
+        depth_fb_color_view_ = scene_color_view;
+        depth_fb_w_ = target_w;
+        depth_fb_h_ = target_h;
+    }
+
+    DepthApplyPush push{};
+    if (!mask_all_fogged_[fi]) {
+        if (!mat4_invert(view_proj, push.inv_view_proj)) return;
+    }
+    push.area[0] = static_cast<f32>(area.offset.x);
+    push.area[1] = static_cast<f32>(area.offset.y);
+    push.area[2] = static_cast<f32>(area.extent.width);
+    push.area[3] = static_cast<f32>(area.extent.height);
+    std::memcpy(push.mask_bounds, mask_bounds_[fi].data(), sizeof(push.mask_bounds));
+    push.fog_alpha = kFogAlpha;
+    push.all_fogged = mask_all_fogged_[fi] ? 1u : 0u;
+
+    VkRenderPassBeginInfo begin{};
+    begin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    begin.renderPass = depth_apply_pass_;
+    begin.framebuffer = depth_apply_fb_;
+    begin.renderArea = area;
+    vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
+
+    vkc::set_area(cmd, area);
+    vkc::bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, depth_apply_pipeline_);
+    vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, depth_apply_layout_, 0, 1,
+                              &depth_ds_[fi], 0, nullptr);
+    vkc::push_constants(cmd, depth_apply_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push),
+                        &push);
+    vkc::draw(cmd, 3, 1, 0, 0);
+
+    vkCmdEndRenderPass(cmd);
+}
+
 void VisionRenderer::destroy(VkDevice device, VmaAllocator allocator) {
-    for (VkPipeline* p : {&cast_, &fog_}) {
-        if (*p) vkDestroyPipeline(device, *p, nullptr);
-        *p = VK_NULL_HANDLE;
+    if (device) device_ = device;
+    if (allocator) allocator_ = allocator;
+
+    destroy_depth_framebuffer();
+    if (device_) {
+        for (VkPipeline* p :
+             {&cast_, &fog_, &mask_draw_pipeline_, &mask_ortho_pipeline_, &depth_apply_pipeline_}) {
+            if (*p) vkDestroyPipeline(device_, *p, nullptr);
+            *p = VK_NULL_HANDLE;
+        }
+        for (VkPipelineLayout* l : {&cast_layout_, &screen_layout_, &mask_draw_layout_,
+                                    &mask_ortho_layout_, &depth_apply_layout_}) {
+            if (*l) vkDestroyPipelineLayout(device_, *l, nullptr);
+            *l = VK_NULL_HANDLE;
+        }
+        for (VkRenderPass* rp : {&mask_pass_, &depth_apply_pass_}) {
+            if (*rp) vkDestroyRenderPass(device_, *rp, nullptr);
+            *rp = VK_NULL_HANDLE;
+        }
+        for (VkFramebuffer& fb : mask_fb_) {
+            if (fb) vkDestroyFramebuffer(device_, fb, nullptr);
+            fb = VK_NULL_HANDLE;
+        }
+        for (AllocatedImage& img : mask_image_) {
+            if (img.view) vkDestroyImageView(device_, img.view, nullptr);
+            if (img.image && allocator_) vmaDestroyImage(allocator_, img.image, img.allocation);
+            img = {};
+        }
+        if (ds_pool_) vkDestroyDescriptorPool(device_, ds_pool_, nullptr);
+        ds_pool_ = VK_NULL_HANDLE;
+        mask_ds_.fill(VK_NULL_HANDLE);
+        depth_ds_.fill(VK_NULL_HANDLE);
+        if (mask_ds_layout_) vkDestroyDescriptorSetLayout(device_, mask_ds_layout_, nullptr);
+        mask_ds_layout_ = VK_NULL_HANDLE;
+        if (depth_ds_layout_) vkDestroyDescriptorSetLayout(device_, depth_ds_layout_, nullptr);
+        depth_ds_layout_ = VK_NULL_HANDLE;
+        if (mask_sampler_) vkDestroySampler(device_, mask_sampler_, nullptr);
+        mask_sampler_ = VK_NULL_HANDLE;
+        if (depth_sampler_) vkDestroySampler(device_, depth_sampler_, nullptr);
+        depth_sampler_ = VK_NULL_HANDLE;
     }
-    for (VkPipelineLayout* l : {&cast_layout_, &screen_layout_}) {
-        if (*l) vkDestroyPipelineLayout(device, *l, nullptr);
-        *l = VK_NULL_HANDLE;
-    }
-    const auto free = [allocator](AllocatedBuffer& b) {
-        if (b.buffer) vmaDestroyBuffer(allocator, b.buffer, b.allocation);
+
+    const auto free_buf = [&](AllocatedBuffer& b) {
+        if (b.buffer && allocator_) vmaDestroyBuffer(allocator_, b.buffer, b.allocation);
         b = {};
     };
-    free(volume_);
-    free(indices_);
+    free_buf(volume_);
+    free_buf(indices_);
     for (u32 i = 0; i < FRAMES_IN_FLIGHT; ++i) {
-        free(circle_buf_[i]);
+        free_buf(circle_buf_[i]);
         circle_mapped_[i] = nullptr;
+        circle_cap_[i] = 0;
     }
+    circle_count_.fill(0);
+    mask_recorded_.fill(false);
+    mask_all_fogged_.fill(false);
+    depth_only_view_ = VK_NULL_HANDLE;
+    depth_color_format_ = VK_FORMAT_UNDEFINED;
     circles_.clear();
     drawn_ = false;
+    device_ = VK_NULL_HANDLE;
+    allocator_ = VK_NULL_HANDLE;
 }
 
 } // namespace osc::renderer

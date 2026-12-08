@@ -115,6 +115,15 @@ public:
                const std::optional<PlayableRect>& resources = std::nullopt,
                VkDescriptorSet cartographic = VK_NULL_HANDLE);
 
+    /// Direct atlased minimap build + GPU instance upload for view rect (x, y, w, h)
+    /// without copying thousands of icon UIQuads into UIRenderer::quads_.
+    /// Call render(cmd, ui_layout, viewport_w, viewport_h, ui_scale) to draw.
+    void paint_direct(const sim::FrameView& view, const Camera& camera, TextureCache& tex_cache,
+                      f32 x, f32 y, f32 w, f32 h, u32 viewport_w, u32 viewport_h,
+                      const std::unordered_set<sim::EntityId>* selected_ids, lua_State* L,
+                      const std::optional<PlayableRect>& resources = std::nullopt,
+                      VkDescriptorSet cartographic = VK_NULL_HANDLE);
+
     /// Issue draw calls. Caller must have the UI pipeline bound.
     void render(VkCommandBuffer cmd, VkPipelineLayout layout, u32 viewport_w, u32 viewport_h,
                 f32 scale = 1.0f);
@@ -132,6 +141,8 @@ public:
     const std::vector<UIQuad>& quads() const { return quads_; }
 
     u32 quad_count() const { return quad_count_; }
+    u32 draw_group_count() const { return static_cast<u32>(draw_groups_.size()); }
+    u32 instance_capacity(u32 fi) const { return fi < FRAMES_IN_FLIGHT ? instance_cap_[fi] : 0; }
 
     /// Test if screen-space point (mx, my) is on the minimap drawn this
     /// frame. If true, writes world coordinates to out_wx, out_wz.
@@ -142,10 +153,15 @@ public:
     static constexpr u32 MINIMAP_SIZE = 200; // pixels
     static constexpr u32 MINIMAP_MARGIN = 10; // from bottom-left corner
     static constexpr u32 MINIMAP_TEX_SIZE = 256; // terrain texture resolution
-    static constexpr u32 MAX_MINIMAP_QUADS = 2048;
+    static constexpr u32 INITIAL_MINIMAP_QUADS = 2048;
+    static constexpr u32 MAX_MINIMAP_QUADS = INITIAL_MINIMAP_QUADS; // legacy alias
+    static constexpr u32 HARD_MAX_MINIMAP_QUADS = 262144;
     static constexpr u32 FRAMES_IN_FLIGHT = 2;
 
 private:
+    bool ensure_instance_capacity(u32 fi, u32 needed);
+    void upload_quads();
+
     /// Build the map's quads into quads_ for the map drawn at area_.
     void build(const sim::FrameView& view, const Camera& camera, TextureCache& tex_cache,
                u32 viewport_w, u32 viewport_h, bool framed,
@@ -157,8 +173,10 @@ private:
                    f32 r, f32 g, f32 b, f32 a,
                    VkDescriptorSet ds = VK_NULL_HANDLE);
 
+    VmaAllocator allocator_ = VK_NULL_HANDLE;
     AllocatedBuffer instance_buf_[FRAMES_IN_FLIGHT] = {};
     void* instance_mapped_[FRAMES_IN_FLIGHT] = {};
+    u32 instance_cap_[FRAMES_IN_FLIGHT] = {};
     u32 fi_ = 0;
     StrategicIconRenderer* icons_ = nullptr;
     f32 deposit_icon_scale_ = 1.0f;
