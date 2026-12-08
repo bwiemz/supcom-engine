@@ -1,6 +1,7 @@
 #include "sim/path_walk.hpp"
 
 #include "map/terrain.hpp"
+#include "sim/path_tables.hpp"
 
 #include <cmath>
 
@@ -60,14 +61,17 @@ bool GridLine::beyond_end() const {
 
 bool footprint_clear_along_line(const blueprints::Footprint& fp, bool on_water,
                                 const map::Terrain& terrain, const OccupancyGrid& grid, Cell from,
-                                Cell to, f32 probe_x, f32 probe_z) {
+                                Cell to, f32 probe_x, f32 probe_z,
+                                const TerrainCapsCache* caps_cache) {
+    const TerrainCapsCache::Entry* entry =
+        caps_cache ? caps_cache->find_entry(fp, terrain) : nullptr;
     GridLine line(1, static_cast<f32>(from.x) + probe_x, static_cast<f32>(from.z) + probe_z,
                   static_cast<f32>(to.x) + probe_x, static_cast<f32>(to.z) + probe_z);
     // Tested before the end check: the first cell always is.
     for (;;) {
         const Cell raw = line.cell();
         const Cell c{static_cast<i16>(raw.x), static_cast<i16>(raw.z)};
-        u8 caps = map_caps(fp, terrain, c.x, c.z);
+        u8 caps = entry ? entry->get(c.x, c.z) : map_caps(fp, terrain, c.x, c.z);
         if (on_water) caps = static_cast<u8>(caps & ~blueprints::occupancy::kSub);
         if (footprint_fits(fp, terrain, grid, c.x, c.z, caps) == 0) return false;
         line.advance();
@@ -76,9 +80,11 @@ bool footprint_clear_along_line(const blueprints::Footprint& fp, bool on_water,
 }
 
 bool cell_step_clear(const blueprints::Footprint& fp, bool on_water, const map::Terrain& terrain,
-                     const OccupancyGrid& grid, Cell from, Cell to) {
+                     const OccupancyGrid& grid, Cell from, Cell to,
+                     const TerrainCapsCache* caps_cache) {
     const auto along = [&](f32 px, f32 pz) {
-        return footprint_clear_along_line(fp, on_water, terrain, grid, from, to, px, pz);
+        return footprint_clear_along_line(fp, on_water, terrain, grid, from, to, px, pz,
+                                          caps_cache);
     };
     if (from.x == to.x || from.z == to.z) return along(kProbeCentre, kProbeCentre);
     const bool main_diagonal = (to.x > from.x && to.z > from.z) || (to.x < from.x && to.z < from.z);

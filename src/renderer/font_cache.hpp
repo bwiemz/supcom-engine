@@ -6,6 +6,7 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <string>
 #include <unordered_map>
@@ -43,8 +44,27 @@ struct FontAtlas {
     VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
     FontMetrics metrics{};
     std::unordered_map<u32, GlyphInfo> glyphs; // codepoint → glyph
+    std::array<const GlyphInfo*, 128> ascii_glyphs{};
+    const GlyphInfo* space_glyph = nullptr;
+    bool ascii_ready = false;
     u32 atlas_width = 0;
     u32 atlas_height = 0;
+
+    /// Fast glyph lookup: O(1) array index for ASCII once load_font() freezes
+    /// the map, falling back to hash lookup for non-ASCII or manually populated atlases.
+    const GlyphInfo* find_glyph(u32 codepoint) const {
+        if (ascii_ready && codepoint < ascii_glyphs.size()) {
+            return ascii_glyphs[codepoint];
+        }
+        const auto it = glyphs.find(codepoint);
+        return it != glyphs.end() ? &it->second : nullptr;
+    }
+
+    const GlyphInfo* find_space() const {
+        if (ascii_ready) return space_glyph;
+        const auto it = glyphs.find(32);
+        return it != glyphs.end() ? &it->second : nullptr;
+    }
 };
 
 /// One line of single-byte text with its top at y: emit(x, y, glyph) per drawn glyph's top-left.
@@ -52,20 +72,17 @@ template <typename Emit>
 f32 place_glyphs(const FontAtlas& atlas, const std::string& text, f32 x, f32 y, Emit&& emit) {
     f32 cursor_x = x;
     const f32 baseline_y = y + atlas.metrics.ascent;
+    const GlyphInfo* space = atlas.find_space();
     for (char c : text) {
-        auto it = atlas.glyphs.find(static_cast<u32>(static_cast<u8>(c)));
-        if (it == atlas.glyphs.end()) {
-            auto sp = atlas.glyphs.find(32);
-            if (sp != atlas.glyphs.end()) {
-                cursor_x += sp->second.x_advance;
-            }
+        const GlyphInfo* gi = atlas.find_glyph(static_cast<u32>(static_cast<u8>(c)));
+        if (!gi) {
+            if (space) cursor_x += space->x_advance;
             continue;
         }
-        const GlyphInfo& gi = it->second;
-        if (gi.width > 0 && gi.height > 0) {
-            emit(cursor_x + gi.x_offset, baseline_y + gi.y_offset, gi);
+        if (gi->width > 0 && gi->height > 0) {
+            emit(cursor_x + gi->x_offset, baseline_y + gi->y_offset, *gi);
         }
-        cursor_x += gi.x_advance;
+        cursor_x += gi->x_advance;
     }
     return cursor_x - x;
 }

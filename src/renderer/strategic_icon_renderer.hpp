@@ -164,6 +164,8 @@ public:
     /// TeamColorMode, as Moho's RenderUnitIcon reads it.
     void set_team_color_mode(bool on) { team_color_mode_ = on; }
     void set_focus_army(i32 army) { focus_army_ = army; }
+    i32 focus_army() const { return focus_army_; }
+    const ReconView* recon() const { return recon_; }
     bool team_color_mode() const { return team_color_mode_; }
     void set_team_colors(const sim::TeamColors& colors) { team_colors_ = colors; }
     void set_team_palette(std::vector<u32> palette) { team_palette_ = std::move(palette); }
@@ -310,6 +312,11 @@ private:
     };
     std::vector<Group> groups_;
     Runs scratch_runs_;
+    struct ArmyRgb {
+        f32 r = 0.7f, g = 0.7f, b = 0.7f;
+        f32 team_r = 0.7f, team_g = 0.7f, team_b = 0.7f;
+    };
+    std::vector<ArmyRgb> army_rgb_lut_;
 
     std::unordered_map<std::string, IconBlueprint> icon_blueprints_;
     std::unordered_map<const std::string*, const IconBlueprint*> interned_blueprints_;

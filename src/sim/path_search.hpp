@@ -10,10 +10,21 @@
 #include "sim/fnv.hpp"
 #include "sim/occupancy.hpp" // OccupancyRect
 
+#include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
+namespace osc {
+class WorkerPool;
+}
+
+namespace osc::blueprints {
+struct Footprint;
+}
+
 namespace osc::sim {
+class OccupancyGrid;
 class PathTables;
 struct StateIO;
 } // namespace osc::sim
@@ -22,6 +33,30 @@ namespace osc::sim::path {
 
 class ClusterMap;
 class PathQueue;
+
+/// Hoisted owner invariants for MobileBlockers::unit_blocked_prepared(), kept on the stack
+/// for a single PathSearch::run() call (100% thread-safe, zero stale pointers across ticks).
+struct BlockerOwner {
+    const void* owner = nullptr;
+    EntityId owner_id{};
+    i32 army = -1;
+    u8 layer_enum = 0;
+    const std::string* layer = nullptr;
+    u8 fp_size_x = 1;
+    u8 fp_size_z = 1;
+    bool naval = false;
+    bool ignores_structures = false;
+    bool upgrading = false;
+    EntityId awaited{};
+    u64 formation = 0;
+};
+
+/// Per-run hoisted traversal context (TerrainCapsCache entry + BlockerOwner).
+struct TraverseCache {
+    const void* caps_entry = nullptr;
+    BlockerOwner blocker_owner{};
+    bool has_blocker_owner = false;
+};
 
 /// Moho's SOCellPos: a footprint's corner cell.
 struct Cell {
@@ -57,6 +92,20 @@ public:
     /// cluster's rect, through its finer portals).
     virtual bool should_search_rect(const OccupancyRect& r) const = 0;
     virtual bool can_traverse(Cell c) const = 0;
+    /// Optional per-run hoisted traversal cache (defaults to no-op / `can_traverse(c)`).
+    virtual void prepare_traverse_cache(const PathTables& /*tables*/,
+                                        TraverseCache& /*out*/) const {}
+    virtual bool can_traverse_fast(Cell c, const TraverseCache& /*cache*/) const {
+        return can_traverse(c);
+    }
+    /// Optional footprint for main-thread TerrainCapsCache prewarming before parallel PathQueue.
+    virtual const blueprints::Footprint* prewarm_footprint() const { return nullptr; }
+    /// Whether `can_traverse()` may query MobileBlockers (false for SearchType::None).
+    virtual bool uses_blockers() const { return true; }
+    /// True if concurrent read-only search calls on WorkerPool threads are safe.
+    virtual bool parallel_safe() const { return false; }
+    /// Fingerprint of all inputs affecting a SearchType::None search (for cross-army speculation).
+    virtual u64 spec_fingerprint() const { return 0; }
     /// Whether to take the edge to `to`; may change its cost.
     virtual bool in_bounds(Cell from, Cell to, f32& cost) const = 0;
     /// The search ended: the cells from its anchor to the goal (`reached`),
@@ -67,6 +116,7 @@ public:
 
 private:
     friend class PathQueue;
+    friend class CrossArmyPathSpeculator;
     PathQueue* queue_ = nullptr;
     Traveler* prev_ = nullptr;
     Traveler* next_ = nullptr;
@@ -182,9 +232,12 @@ private:
 
     u32 find_or_create(Cell c);
     void note_candidate(Cell c, f32 estimate);
-    Step expand(Cell c, ClusterMap& map, i32& budget, std::vector<Neighbour>& out);
-    bool collect(Cell c, ClusterMap& map, i32& budget, std::vector<Neighbour>& out);
-    bool add_adjacent(Cell c, const ClusterMap& map, std::vector<Neighbour>& out);
+    Step expand(Cell c, ClusterMap& map, i32& budget, const TraverseCache& cache,
+                std::vector<Neighbour>& out);
+    bool collect(Cell c, ClusterMap& map, i32& budget, const TraverseCache& cache,
+                 std::vector<Neighbour>& out);
+    bool add_adjacent(Cell c, const ClusterMap& map, const TraverseCache& cache,
+                      std::vector<Neighbour>& out);
     bool add_cluster_edges(Cell c, u32 level, ClusterMap& map, i32& budget,
                            std::vector<Neighbour>& out);
 
@@ -199,10 +252,14 @@ private:
     i32 pathcap_ = 0;
 };
 
+class CrossArmyPathSpeculator;
+
 /// Moho's PathQueue: one army's searches, first come first served, one in
 /// flight, from the budget it is given each tick.
 class PathQueue {
     friend struct osc::sim::StateIO; // snapshots (state_io.hpp)
+    friend class CrossArmyPathSpeculator;
+
 public:
     class PendingView {
     public:
@@ -246,6 +303,8 @@ public:
     bool queued(const Traveler& t) const;
     /// Moho's Work: search until the budget is spent or nobody waits.
     void work(PathTables& tables, i32& budget);
+    /// Same, with an explicit WorkerPool* (nullptr forces strictly serial execution).
+    void work(PathTables& tables, i32& budget, WorkerPool* pool);
 
     PendingView pending() const { return {head_, tail_, pending_count_}; }
     const PathSearch& search() const { return search_; }
@@ -261,6 +320,7 @@ public:
 private:
     void push_back_pending(Traveler& t);
     void unlink_pending(Traveler& t);
+    void work_serial_step(PathTables& tables, i32& budget, WorkerPool* pool);
 
     Traveler* head_ = nullptr;
     Traveler* tail_ = nullptr;
@@ -268,6 +328,56 @@ private:
     PathSearch search_;
     u64 searches_done_ = 0;
     u64 expansions_done_ = 0;
+};
+
+/// Speculative cross-army parallel runner for SearchType::None (blocker-free) searches.
+///
+/// Before `SimState::tick_armies()` loops over armies 0..N-1, call `speculate(...)` to run
+/// eligible armies' in-flight or head SearchType::None searches in parallel across `WorkerPool`.
+/// As the army loop reaches army `index`, call `commit_or_work(...)`: if terrain, occupancy,
+/// queue head/in-flight identity, and traveler input fingerprint all match, the completed or
+/// paused `PathSearch` is move-swapped in O(1) with zero copy and 100% bit-exact parity;
+/// otherwise it falls back seamlessly to `queue.work(...)`.
+class CrossArmyPathSpeculator {
+public:
+    struct Request {
+        PathQueue* queue = nullptr;
+        i32 budget = 0;
+    };
+
+    void speculate(PathTables& tables, const OccupancyGrid& grid, std::span<const Request> armies,
+                   WorkerPool* pool);
+
+    void commit_or_work(size_t army_index, PathQueue& queue, PathTables& tables,
+                        const OccupancyGrid& grid, i32& budget, WorkerPool* pool);
+
+    void reset();
+    u64 hits() const { return hits_; }
+    u64 misses() const { return misses_; }
+
+private:
+    struct Slot {
+        bool active = false;
+        bool was_inflight = false;
+        PathQueue* queue = nullptr;
+        Traveler* traveler = nullptr;
+        EntityId owner_id{};
+        u64 traveler_fp = 0;
+        u32 start_expansions = 0;
+        size_t start_nodes = 0;
+        i32 start_budget = 0;
+        i32 budget_after = 0;
+        PathSearch::Step step = PathSearch::Step::Continue;
+        PathSearch search;
+    };
+
+    std::vector<Slot> slots_;
+    std::vector<size_t> active_indices_;
+    u64 terrain_stamp_ = 0;
+    u64 occupancy_stamp_ = 0;
+    bool valid_ = false;
+    u64 hits_ = 0;
+    u64 misses_ = 0;
 };
 
 /// Cell `c` packed for a lookup, as Moho's int16 x and z.

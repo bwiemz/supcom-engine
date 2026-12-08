@@ -1070,6 +1070,39 @@ void StrategicIconRenderer::collect(const sim::FrameView& view,
     ensure_icon_atlas_descriptor(tex_cache);
     for (auto& run : runs) run.clear();
 
+    // Precompute per-army RGB (normal + team-color mode) once per collect call.
+    army_rgb_lut_.clear();
+    if (const sim::WorldSnapshot* cur = view.cur()) {
+        const size_t n = cur->armies.size();
+        army_rgb_lut_.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            ArmyRgb& rgb = army_rgb_lut_[i];
+            const sim::ArmyRecord& brain = cur->armies[i];
+            if (brain.valid) {
+                if (brain.has_color) {
+                    rgb.r = brain.r / 255.0f;
+                    rgb.g = brain.g / 255.0f;
+                    rgb.b = brain.b / 255.0f;
+                } else if (i < 8) {
+                    rgb.r = ARMY_COLORS[i][0];
+                    rgb.g = ARMY_COLORS[i][1];
+                    rgb.b = ARMY_COLORS[i][2];
+                }
+            }
+            if (const auto team = team_color(view, static_cast<i32>(i))) {
+                rgb.team_r = static_cast<f32>(*team >> 16 & 0xFFu) / 255.0f;
+                rgb.team_g = static_cast<f32>(*team >> 8 & 0xFFu) / 255.0f;
+                rgb.team_b = static_cast<f32>(*team & 0xFFu) / 255.0f;
+            } else {
+                rgb.team_r = rgb.r;
+                rgb.team_g = rgb.g;
+                rgb.team_b = rgb.b;
+            }
+        }
+    }
+    const std::array<f32, 3> unid_rgb =
+        recon_ ? recon_->unidentified_rgb() : std::array<f32, 3>{1.0f, 1.0f, 1.0f};
+
     // One unit's icon, into its run: the world's units, then the
     // player's remembered structures gone from it unseen (M215d).
     const auto one = [&](const sim::EntityRecord& entity) {
@@ -1141,17 +1174,23 @@ void StrategicIconRenderer::collect(const sim::FrameView& view,
             icon.underlay_path = &entry.path;
             icon.underlay = cached_texture(entry.path, entry.tex, tex_cache);
         }
-        if (const auto team = identified ? team_color(view, entity.army) : std::nullopt) {
-            icon.r = static_cast<f32>(*team >> 16 & 0xFFu) / 255.0f;
-            icon.g = static_cast<f32>(*team >> 8 & 0xFFu) / 255.0f;
-            icon.b = static_cast<f32>(*team & 0xFFu) / 255.0f;
-        } else if (identified) {
-            get_army_color(entity, view, icon.r, icon.g, icon.b);
+        if (identified) {
+            if (entity.army >= 0 && static_cast<size_t>(entity.army) < army_rgb_lut_.size()) {
+                const ArmyRgb& rgb = army_rgb_lut_[static_cast<size_t>(entity.army)];
+                icon.r = rgb.team_r;
+                icon.g = rgb.team_g;
+                icon.b = rgb.team_b;
+            } else if (const auto team = team_color(view, entity.army)) {
+                icon.r = static_cast<f32>(*team >> 16 & 0xFFu) / 255.0f;
+                icon.g = static_cast<f32>(*team >> 8 & 0xFFu) / 255.0f;
+                icon.b = static_cast<f32>(*team & 0xFFu) / 255.0f;
+            } else {
+                get_army_color(entity, view, icon.r, icon.g, icon.b);
+            }
         } else if (recon_) {
-            const auto [ur, ug, ub] = recon_->unidentified_rgb();
-            icon.r = ur;
-            icon.g = ug;
-            icon.b = ub;
+            icon.r = unid_rgb[0];
+            icon.g = unid_rgb[1];
+            icon.b = unid_rgb[2];
         }
         const size_t run = selected                                  ? 3
                            : bp.sort_priority < static_cast<u8>('A') ? 2
@@ -1159,7 +1198,8 @@ void StrategicIconRenderer::collect(const sim::FrameView& view,
                                                                      : 0;
         // A remembered structure maybe dead: its tint halved
         // (DarkenRgbPreserveAlpha, for intel's MaybeDead; M215d).
-        if (recon_ && recon_->maybe_dead(entity.id)) {
+        // Only Sight::Remembered entities can be ghosts (maybe_dead).
+        if (recon_ && sight == Sight::Remembered && recon_->maybe_dead(entity.id)) {
             icon.r *= 0.5f;
             icon.g *= 0.5f;
             icon.b *= 0.5f;

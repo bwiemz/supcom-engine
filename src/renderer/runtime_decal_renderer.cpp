@@ -67,7 +67,92 @@ AllocatedBuffer make_mapped(VmaAllocator allocator, VkDeviceSize size, VkBufferU
     return buf;
 }
 
+/// Conservative lower bound on decal_lod_metric over an AABB.
+f32 aabb_min_lod_metric(const std::array<f32, 16>& view, const std::array<f32, 3>& eye,
+                        f32 half_width, const std::array<f32, 3>& bmin,
+                        const std::array<f32, 3>& bmax) {
+    // depth = -(view[2]*(x-ex) + view[6]*(y-ey) + view[10]*(z-ez)).
+    const f32 px = view[2] >= 0.0f ? bmax[0] : bmin[0];
+    const f32 py = view[6] >= 0.0f ? bmax[1] : bmin[1];
+    const f32 pz = view[10] >= 0.0f ? bmax[2] : bmin[2];
+    return decal_lod_metric(view, eye, half_width, px, py, pz) - 1e-3f;
+}
+
+void expand_box(std::array<f32, 3>& bmin, std::array<f32, 3>& bmax, const std::array<f32, 3>& pmin,
+                const std::array<f32, 3>& pmax, bool first) {
+    if (first) {
+        bmin = pmin;
+        bmax = pmax;
+        return;
+    }
+    for (size_t k = 0; k < 3; ++k) {
+        if (pmin[k] < bmin[k]) bmin[k] = pmin[k];
+        if (pmax[k] > bmax[k]) bmax[k] = pmax[k];
+    }
+}
+
+f32 effective_cutoff(f32 cutoff) {
+    return cutoff <= 0.0f ? std::numeric_limits<f32>::infinity() : cutoff;
+}
+
 } // namespace
+
+void RuntimeDecalRenderer::SpatialGrid::reset(u32 map_w, u32 map_h) {
+    const u32 w =
+        std::max<u32>(1, (map_w + static_cast<u32>(kTileSize) - 1) / static_cast<u32>(kTileSize));
+    const u32 h =
+        std::max<u32>(1, (map_h + static_cast<u32>(kTileSize) - 1) / static_cast<u32>(kTileSize));
+    if (width != w || height != h || tiles.size() != static_cast<size_t>(w) * h) {
+        width = w;
+        height = h;
+        tiles.assign(static_cast<size_t>(w) * h, SpatialTile{});
+    } else {
+        for (u32 idx : non_empty) {
+            tiles[idx].indices.clear();
+            tiles[idx].max_cutoff_lod = 0.0f;
+        }
+    }
+    non_empty.clear();
+    all_max_cutoff_lod = 0.0f;
+    has_any = false;
+}
+
+void RuntimeDecalRenderer::SpatialGrid::clear() {
+    for (u32 idx : non_empty) {
+        tiles[idx].indices.clear();
+        tiles[idx].max_cutoff_lod = 0.0f;
+    }
+    non_empty.clear();
+    all_max_cutoff_lod = 0.0f;
+    has_any = false;
+}
+
+void RuntimeDecalRenderer::SpatialGrid::insert(u32 entry_index, f32 mid_x, f32 mid_y, f32 mid_z,
+                                               f32 cull_radius, f32 lod_x, f32 lod_y, f32 lod_z,
+                                               f32 cutoff_lod) {
+    if (tiles.empty()) return;
+    const i32 raw_tx = static_cast<i32>(std::floor(mid_x / kTileSize));
+    const i32 raw_tz = static_cast<i32>(std::floor(mid_z / kTileSize));
+    const u32 tx = static_cast<u32>(std::clamp<i32>(raw_tx, 0, static_cast<i32>(width) - 1));
+    const u32 tz = static_cast<u32>(std::clamp<i32>(raw_tz, 0, static_cast<i32>(height) - 1));
+    const u32 tid = tz * width + tx;
+    SpatialTile& tile = tiles[tid];
+    const bool tile_first = tile.indices.empty();
+    if (tile_first) non_empty.push_back(tid);
+    tile.indices.push_back(entry_index);
+
+    const std::array<f32, 3> cmin = {mid_x - cull_radius, mid_y - cull_radius, mid_z - cull_radius};
+    const std::array<f32, 3> cmax = {mid_x + cull_radius, mid_y + cull_radius, mid_z + cull_radius};
+    const std::array<f32, 3> lp = {lod_x, lod_y, lod_z};
+    expand_box(tile.cull_min, tile.cull_max, cmin, cmax, tile_first);
+    expand_box(tile.lod_min, tile.lod_max, lp, lp, tile_first);
+    const f32 eff = effective_cutoff(cutoff_lod);
+    tile.max_cutoff_lod = tile_first ? eff : std::max(tile.max_cutoff_lod, eff);
+
+    expand_box(all_lod_min, all_lod_max, lp, lp, !has_any);
+    all_max_cutoff_lod = has_any ? std::max(all_max_cutoff_lod, eff) : eff;
+    has_any = true;
+}
 
 void RuntimeDecalRenderer::init(VkDevice device, VmaAllocator allocator, VkRenderPass render_pass,
                                 VkDescriptorSetLayout terrain_layout,
@@ -122,12 +207,27 @@ void RuntimeDecalRenderer::clear() {
     indices_.clear();
     scratch_gathered_.clear();
     scratch_indices_.clear();
+    dead_indices_ = 0;
     gathered_generation_ = ~0u;
+    ++index_base_version_;
     last_tick_.reset();
     last_terrain_ = nullptr;
     last_mesh_ = nullptr;
+    last_textures_ = nullptr;
     gathered_decals_total_ = 0;
-    for (u32& g : index_generation_) g = ~0u;
+    index_compactions_total_ = 0;
+    for (u32 i = 0; i < FRAMES_IN_FLIGHT; ++i) {
+        index_slot_version_[i] = 0;
+        index_slot_uploaded_[i] = 0;
+    }
+    decal_grid_.clear();
+    decal_grid_generation_ = ~0u;
+    visible_decals_.clear();
+    splat_grid_.clear();
+    splat_grid_erase_gen_ = ~0u;
+    splat_grid_count_ = 0;
+    visible_splats_.clear();
+    splat_tex_cache_.clear();
     decal_draws_.clear();
     runs_.clear();
     splat_count_ = 0;
@@ -137,8 +237,8 @@ void RuntimeDecalRenderer::update(const sim::WorldSnapshot* snap, i32 focus_army
                                   const map::Terrain& terrain, const TerrainMesh& mesh,
                                   const std::array<f32, 16>& view, const std::array<f32, 3>& eye,
                                   f32 half_width, const Frustum& frustum, TextureCache& textures,
-                                  u32 fi, int graphics_fidelity,
-                                  const ui::UserDecals* user_decals) {
+                                  u32 fi, int graphics_fidelity, const ui::UserDecals* user_decals,
+                                  bool sync_textures) {
     decal_draws_.clear();
     runs_.clear();
     splat_count_ = 0;
@@ -147,39 +247,91 @@ void RuntimeDecalRenderer::update(const sim::WorldSnapshot* snap, i32 focus_army
         last_mesh_ != &mesh) {
         gathered_.clear();
         indices_.clear();
+        dead_indices_ = 0;
         gathered_generation_ = ~0u;
-        for (u32& g : index_generation_) g = ~0u;
+        ++index_base_version_;
+        for (u32 i = 0; i < FRAMES_IN_FLIGHT; ++i) {
+            index_slot_version_[i] = 0;
+            index_slot_uploaded_[i] = 0;
+        }
+        decal_grid_.reset(terrain.map_width(), terrain.map_height());
+        decal_grid_generation_ = ~0u;
+        splat_grid_.reset(terrain.map_width(), terrain.map_height());
+        splat_grid_erase_gen_ = ~0u;
+        splat_grid_count_ = 0;
+        splat_tex_cache_.clear();
+    }
+    if (last_textures_ != &textures) {
+        splat_tex_cache_.clear();
+        last_textures_ = &textures;
     }
     last_tick_ = snap->tick;
     last_terrain_ = &terrain;
     last_mesh_ = &mesh;
     decals_.update(*snap, focus_army);
-    if (decals_.generation() != gathered_generation_) gather(mesh, textures);
+    if (decals_.generation() != gathered_generation_) {
+        gather(terrain, mesh, textures, sync_textures);
+    }
     upload_indices(fi);
 
-    // The decals: DrawDecalPass's LOD fade at their middle, times their own.
+    if (decal_grid_generation_ != decals_.generation()) {
+        rebuild_decal_grid(terrain);
+        decal_grid_generation_ = decals_.generation();
+    }
+
+    // The decals: O(1) strategic-zoom bypass + 64x64 spatial tile culling,
+    // sorting surviving indices back into exact insertion order.
     const auto& decals = decals_.decals();
-    for (size_t i = 0; i < decals.size() && i < gathered_.size(); ++i) {
-        const RuntimeDecals::Decal& d = decals[i];
-        const Gathered& g = gathered_[i];
-        if (g.index_count == 0 || !index_buf_[fi].buffer) continue;
-        if (graphics_fidelity == 0 && d.fidelity > 0) continue;
-        const f32 ground = terrain.get_terrain_height(g.mid_x, g.mid_z);
-        if (!frustum.is_sphere_visible(g.mid_x, ground, g.mid_z, g.radius + 64.0f)) continue;
-        const f32 alpha =
-            decal_lod_alpha(d.info.cut_off_lod, d.info.near_cut_off_lod,
-                            decal_lod_metric(view, eye, half_width, g.mid_x, ground, g.mid_z)) *
-            d.alpha;
-        if (alpha < 1.0f / 255.0f) continue;
-        DecalDraw draw;
-        draw.decal = &d;
-        draw.technique = *decal_technique(d.info.type);
-        std::memcpy(draw.u, g.u, sizeof(draw.u));
-        std::memcpy(draw.v, g.v, sizeof(draw.v));
-        draw.alpha = alpha;
-        draw.first_index = g.first_index;
-        draw.index_count = g.index_count;
-        decal_draws_.push_back(draw);
+    const bool decals_bypassed =
+        !decal_grid_.has_any || !index_buf_[fi].buffer ||
+        (half_width > 0.0f && std::isfinite(decal_grid_.all_max_cutoff_lod) &&
+         aabb_min_lod_metric(view, eye, half_width, decal_grid_.all_lod_min,
+                             decal_grid_.all_lod_max) >= decal_grid_.all_max_cutoff_lod);
+    if (!decals_bypassed) {
+        visible_decals_.clear();
+        for (u32 tid : decal_grid_.non_empty) {
+            const SpatialTile& tile = decal_grid_.tiles[tid];
+            if (!frustum.is_box_visible(tile.cull_min, tile.cull_max)) continue;
+            if (half_width > 0.0f && std::isfinite(tile.max_cutoff_lod) &&
+                aabb_min_lod_metric(view, eye, half_width, tile.lod_min, tile.lod_max) >=
+                    tile.max_cutoff_lod) {
+                continue;
+            }
+            for (u32 idx : tile.indices) {
+                const RuntimeDecals::Decal& d = decals[idx];
+                const Gathered& g = gathered_[idx];
+                if (graphics_fidelity == 0 && d.fidelity > 0) continue;
+                if (!frustum.is_sphere_visible(g.mid_x, g.ground_y, g.mid_z, g.radius + 64.0f))
+                    continue;
+                const f32 alpha = decal_lod_alpha(d.info.cut_off_lod, d.info.near_cut_off_lod,
+                                                  decal_lod_metric(view, eye, half_width, g.mid_x,
+                                                                   g.ground_y, g.mid_z)) *
+                                  d.alpha;
+                if (alpha < 1.0f / 255.0f) continue;
+                visible_decals_.push_back(idx);
+            }
+        }
+        if (!std::is_sorted(visible_decals_.begin(), visible_decals_.end())) {
+            std::sort(visible_decals_.begin(), visible_decals_.end());
+        }
+        decal_draws_.reserve(visible_decals_.size());
+        for (u32 idx : visible_decals_) {
+            const RuntimeDecals::Decal& d = decals[idx];
+            const Gathered& g = gathered_[idx];
+            const f32 alpha = decal_lod_alpha(d.info.cut_off_lod, d.info.near_cut_off_lod,
+                                              decal_lod_metric(view, eye, half_width, g.mid_x,
+                                                               g.ground_y, g.mid_z)) *
+                              d.alpha;
+            DecalDraw draw;
+            draw.decal = &d;
+            draw.technique = *decal_technique(d.info.type);
+            std::memcpy(draw.u, g.u, sizeof(draw.u));
+            std::memcpy(draw.v, g.v, sizeof(draw.v));
+            draw.alpha = alpha;
+            draw.first_index = g.first_index;
+            draw.index_count = g.index_count;
+            decal_draws_.push_back(draw);
+        }
     }
 
     build_splats(terrain, view, eye, half_width, frustum, textures, fi, graphics_fidelity,
@@ -192,9 +344,9 @@ bool RuntimeDecalRenderer::same_decal_geometry(const Gathered& g, const RuntimeD
            g.scale_z == d.info.scale_z && g.rotation_y == d.info.rotation_y;
 }
 
-void RuntimeDecalRenderer::gather_one(const RuntimeDecals::Decal& d, const TerrainMesh& mesh,
-                                      TextureCache& textures, Gathered& g,
-                                      std::vector<u32>& out_indices) {
+void RuntimeDecalRenderer::gather_one(const RuntimeDecals::Decal& d, const map::Terrain& terrain,
+                                      const TerrainMesh& mesh, TextureCache& textures, Gathered& g,
+                                      std::vector<u32>& out_indices, bool sync_textures) {
     g = {};
     g.id = d.id;
     g.type = d.info.type;
@@ -215,16 +367,24 @@ void RuntimeDecalRenderer::gather_one(const RuntimeDecals::Decal& d, const Terra
     decal_bounds(d.info, min_x, min_z, max_x, max_z);
     g.mid_x = (min_x + max_x) * 0.5f;
     g.mid_z = (min_z + max_z) * 0.5f;
+    g.ground_y = terrain.get_terrain_height(g.mid_x, g.mid_z);
     g.radius = 0.5f * std::hypot(max_x - min_x, max_z - min_z);
-    // Moho loads a decal's textures as it is added (SetName).
-    (void)textures.get_blocking(d.info.texture_path);
-    if (!d.info.texture2_path.empty()) (void)textures.get_blocking(d.info.texture2_path);
+    // Interactive play prefetches asynchronously so decal spawns never stall the
+    // render thread; offscreen/dispatch captures block so frame-1 goldens are deterministic.
+    if (sync_textures) {
+        if (!d.info.texture_path.empty()) (void)textures.get_blocking(d.info.texture_path);
+        if (!d.info.texture2_path.empty()) (void)textures.get_blocking(d.info.texture2_path);
+    } else {
+        if (!d.info.texture_path.empty()) (void)textures.get(d.info.texture_path);
+        if (!d.info.texture2_path.empty()) (void)textures.get(d.info.texture2_path);
+    }
     g.first_index = static_cast<u32>(out_indices.size());
     mesh.collect_indices(min_x, min_z, max_x, max_z, out_indices);
     g.index_count = static_cast<u32>(out_indices.size()) - g.first_index;
 }
 
-void RuntimeDecalRenderer::gather(const TerrainMesh& mesh, TextureCache& textures) {
+void RuntimeDecalRenderer::gather(const map::Terrain& terrain, const TerrainMesh& mesh,
+                                  TextureCache& textures, bool sync_textures) {
     const auto& decals = decals_.decals();
     // Append-only fast path: existing decals remain an intact prefix, so only
     // gather geometry and terrain indices for newly appended decals.
@@ -235,56 +395,131 @@ void RuntimeDecalRenderer::gather(const TerrainMesh& mesh, TextureCache& texture
     if (prefix_matches) {
         for (size_t i = gathered_.size(); i < decals.size(); ++i) {
             Gathered& g = gathered_.emplace_back();
-            gather_one(decals[i], mesh, textures, g, indices_);
+            gather_one(decals[i], terrain, mesh, textures, g, indices_, sync_textures);
         }
         gathered_generation_ = decals_.generation();
         return;
     }
 
-    // Compaction path: surviving decals stay in insertion order followed by any
-    // newly appended decals. Reuse surviving decals' precomputed matrices and
-    // terrain indices in one linear pass without re-querying the mesh.
+    // Expiration/replacement path: match survivors in insertion order while
+    // tracking tombstoned index holes. Defer full index-buffer compaction until
+    // >= 25% of indices_ are dead so single decal expirations cost zero GPU
+    // re-uploads.
     scratch_gathered_.clear();
     scratch_gathered_.reserve(decals.size());
-    scratch_indices_.clear();
-    scratch_indices_.reserve(indices_.size());
 
     size_t oi = 0;
+    size_t newly_dead = 0;
     for (const RuntimeDecals::Decal& d : decals) {
         size_t match = oi;
         while (match < gathered_.size() && !same_decal_geometry(gathered_[match], d)) ++match;
         if (match < gathered_.size()) {
-            Gathered g = gathered_[match];
-            const u32 old_first = g.first_index;
-            g.first_index = static_cast<u32>(scratch_indices_.size());
-            if (g.index_count > 0) {
-                const auto begin_off = static_cast<std::ptrdiff_t>(old_first);
-                const auto end_off = begin_off + static_cast<std::ptrdiff_t>(g.index_count);
-                scratch_indices_.insert(scratch_indices_.end(), indices_.begin() + begin_off,
-                                        indices_.begin() + end_off);
+            for (size_t skipped = oi; skipped < match; ++skipped) {
+                newly_dead += gathered_[skipped].index_count;
             }
-            scratch_gathered_.push_back(g);
+            scratch_gathered_.push_back(gathered_[match]);
             oi = match + 1;
         } else {
-            // Once past all surviving decals, every remaining decal is new.
+            for (size_t skipped = oi; skipped < gathered_.size(); ++skipped) {
+                newly_dead += gathered_[skipped].index_count;
+            }
             oi = gathered_.size();
             Gathered& g = scratch_gathered_.emplace_back();
-            gather_one(d, mesh, textures, g, scratch_indices_);
+            gather_one(d, terrain, mesh, textures, g, indices_, sync_textures);
         }
     }
+    for (size_t skipped = oi; skipped < gathered_.size(); ++skipped) {
+        newly_dead += gathered_[skipped].index_count;
+    }
+    dead_indices_ += newly_dead;
     gathered_.swap(scratch_gathered_);
-    indices_.swap(scratch_indices_);
+
+    if (dead_indices_ > 0 && dead_indices_ * 4 >= indices_.size()) {
+        scratch_indices_.clear();
+        scratch_indices_.reserve(indices_.size() > dead_indices_ ? indices_.size() - dead_indices_
+                                                                 : 0);
+        for (Gathered& g : gathered_) {
+            if (g.index_count == 0) {
+                g.first_index = static_cast<u32>(scratch_indices_.size());
+                continue;
+            }
+            const auto begin_off = static_cast<std::ptrdiff_t>(g.first_index);
+            const auto end_off = begin_off + static_cast<std::ptrdiff_t>(g.index_count);
+            g.first_index = static_cast<u32>(scratch_indices_.size());
+            scratch_indices_.insert(scratch_indices_.end(), indices_.begin() + begin_off,
+                                    indices_.begin() + end_off);
+        }
+        indices_.swap(scratch_indices_);
+        dead_indices_ = 0;
+        ++index_base_version_;
+        ++index_compactions_total_;
+    }
+
     gathered_generation_ = decals_.generation();
 }
 
+void RuntimeDecalRenderer::rebuild_decal_grid(const map::Terrain& terrain) {
+    decal_grid_.reset(terrain.map_width(), terrain.map_height());
+    const auto& decals = decals_.decals();
+    const size_t n = std::min(decals.size(), gathered_.size());
+    for (size_t i = 0; i < n; ++i) {
+        const Gathered& g = gathered_[i];
+        if (g.index_count == 0) continue;
+        decal_grid_.insert(static_cast<u32>(i), g.mid_x, g.ground_y, g.mid_z, g.radius + 64.0f,
+                           g.mid_x, g.ground_y, g.mid_z, decals[i].info.cut_off_lod);
+    }
+}
+
+void RuntimeDecalRenderer::sync_splat_grid(const map::Terrain& terrain) {
+    const auto& splats = decals_.splats();
+    const u32 erase_gen = decals_.splat_erase_generation();
+    const bool full_rebuild =
+        erase_gen != splat_grid_erase_gen_ || splats.size() < splat_grid_count_;
+    if (full_rebuild) {
+        splat_grid_.reset(terrain.map_width(), terrain.map_height());
+        splat_grid_count_ = 0;
+        splat_grid_erase_gen_ = erase_gen;
+    }
+    if (splat_tex_cache_.size() != splats.size()) {
+        splat_tex_cache_.resize(splats.size());
+    }
+    constexpr std::array<std::array<f32, 2>, 4> kLocal = {{{0, 0}, {1, 0}, {1, 1}, {0, 1}}};
+    for (size_t i = splat_grid_count_; i < splats.size(); ++i) {
+        const RuntimeDecals::Decal& s = splats[i];
+        if (!s.placed) {
+            f32 min_y = std::numeric_limits<f32>::max();
+            f32 max_y = std::numeric_limits<f32>::lowest();
+            for (size_t c = 0; c < 4; ++c) {
+                const auto xz = decal_corner(s.info, kLocal[c][0], kLocal[c][1]);
+                const f32 y = terrain.get_terrain_height(xz[0], xz[1]);
+                s.corners[c] = {xz[0], y, xz[1]};
+                min_y = std::min(min_y, y);
+                max_y = std::max(max_y, y);
+            }
+            s.mid_x = (s.corners[0][0] + s.corners[2][0]) * 0.5f;
+            s.mid_z = (s.corners[0][2] + s.corners[2][2]) * 0.5f;
+            s.radius = 0.5f * std::hypot(s.info.scale_x, s.info.scale_z);
+            s.min_y = min_y;
+            s.max_y = max_y;
+            s.placed = true;
+        }
+        splat_grid_.insert(static_cast<u32>(i), s.mid_x, s.corners[0][1], s.mid_z, s.radius + 64.0f,
+                           s.corners[0][0], s.corners[0][1], s.corners[0][2], s.info.cut_off_lod);
+    }
+    splat_grid_count_ = splats.size();
+}
+
 void RuntimeDecalRenderer::upload_indices(u32 fi) {
-    if (index_generation_[fi] == gathered_generation_) return;
-    if (indices_.empty()) {
-        index_generation_[fi] = gathered_generation_;
+    const u32 need = static_cast<u32>(indices_.size());
+    if (index_slot_version_[fi] == index_base_version_ && index_slot_uploaded_[fi] == need) return;
+    if (need == 0) {
+        index_slot_version_[fi] = index_base_version_;
+        index_slot_uploaded_[fi] = 0;
         return;
     }
     if (!allocator_) return;
-    const u32 need = static_cast<u32>(indices_.size());
+    bool full_copy = index_slot_version_[fi] != index_base_version_ ||
+                     need < index_slot_uploaded_[fi] || !index_buf_[fi].buffer;
     if (need > index_capacity_[fi]) {
         // This frame's fence has been waited on: its buffer is free.
         if (index_buf_[fi].buffer)
@@ -293,10 +528,18 @@ void RuntimeDecalRenderer::upload_indices(u32 fi) {
         index_buf_[fi] = make_mapped(allocator_, sizeof(u32) * static_cast<VkDeviceSize>(capacity),
                                      VK_BUFFER_USAGE_INDEX_BUFFER_BIT, index_mapped_[fi]);
         index_capacity_[fi] = index_buf_[fi].buffer ? capacity : 0;
+        full_copy = true;
     }
     if (!index_mapped_[fi]) return;
-    std::memcpy(index_mapped_[fi], indices_.data(), sizeof(u32) * indices_.size());
-    index_generation_[fi] = gathered_generation_;
+    auto* dst = static_cast<u32*>(index_mapped_[fi]);
+    if (full_copy) {
+        std::memcpy(dst, indices_.data(), sizeof(u32) * need);
+    } else if (need > index_slot_uploaded_[fi]) {
+        const u32 start = index_slot_uploaded_[fi];
+        std::memcpy(dst + start, indices_.data() + start, sizeof(u32) * (need - start));
+    }
+    index_slot_version_[fi] = index_base_version_;
+    index_slot_uploaded_[fi] = need;
 }
 
 void RuntimeDecalRenderer::build_splats(const map::Terrain& terrain,
@@ -306,10 +549,87 @@ void RuntimeDecalRenderer::build_splats(const map::Terrain& terrain,
                                         int graphics_fidelity, const ui::UserDecals* user_decals) {
     auto* out = static_cast<SplatVertex*>(splat_mapped_[fi]);
     if (!out || !splat_pipeline_) return;
-    std::vector<RuntimeDecals::Decal> user;
-    if (user_decals) {
+
+    sync_splat_grid(terrain);
+
+    constexpr std::array<std::array<f32, 2>, 4> kLocal = {{{0, 0}, {1, 0}, {1, 1}, {0, 1}}};
+    const u64 tex_epoch = textures.epoch();
+    u32 budget = 0;
+    u32 written = 0;
+
+    const auto emit_quad = [&](const RuntimeDecals::Decal& s, f32 alpha, VkDescriptorSet ds) {
+        std::array<SplatVertex, 4> quad{};
+        for (size_t c = 0; c < 4; ++c)
+            quad[c] = {{s.corners[c][0], s.corners[c][1], s.corners[c][2]},
+                       {kLocal[c][0], kLocal[c][1]},
+                       alpha};
+        for (const size_t c : {0u, 1u, 2u, 0u, 2u, 3u}) out[written++] = quad[c];
+        if (runs_.empty() || runs_.back().texture != ds)
+            runs_.push_back({ds, written - kVerticesPerSplat, 0});
+        runs_.back().vertex_count += kVerticesPerSplat;
+        ++splat_count_;
+    };
+
+    // Runtime splats: O(1) strategic-zoom bypass + 64x64 spatial tile culling,
+    // sorting surviving indices back into exact insertion order before applying
+    // the kMaxSplats budget.
+    const auto& splats = decals_.splats();
+    const bool splats_bypassed =
+        !splat_grid_.has_any ||
+        (half_width > 0.0f && std::isfinite(splat_grid_.all_max_cutoff_lod) &&
+         aabb_min_lod_metric(view, eye, half_width, splat_grid_.all_lod_min,
+                             splat_grid_.all_lod_max) > splat_grid_.all_max_cutoff_lod);
+    if (!splats_bypassed) {
+        visible_splats_.clear();
+        for (u32 tid : splat_grid_.non_empty) {
+            const SpatialTile& tile = splat_grid_.tiles[tid];
+            if (!frustum.is_box_visible(tile.cull_min, tile.cull_max)) continue;
+            if (half_width > 0.0f && std::isfinite(tile.max_cutoff_lod) &&
+                aabb_min_lod_metric(view, eye, half_width, tile.lod_min, tile.lod_max) >
+                    tile.max_cutoff_lod) {
+                continue;
+            }
+            for (u32 idx : tile.indices) {
+                const RuntimeDecals::Decal& s = splats[idx];
+                if (graphics_fidelity == 0 && s.fidelity > 0) continue;
+                const auto& corners = s.corners;
+                if (!frustum.is_sphere_visible(s.mid_x, corners[0][1], s.mid_z, s.radius + 64.0f))
+                    continue;
+                const f32 distance = decal_lod_metric(view, eye, half_width, corners[0][0],
+                                                      corners[0][1], corners[0][2]);
+                if (distance > s.info.cut_off_lod) continue;
+                visible_splats_.push_back(idx);
+            }
+        }
+        if (!std::is_sorted(visible_splats_.begin(), visible_splats_.end())) {
+            std::sort(visible_splats_.begin(), visible_splats_.end());
+        }
+        for (u32 idx : visible_splats_) {
+            if (++budget >= kMaxSplats) break;
+            const RuntimeDecals::Decal& s = splats[idx];
+            const auto& corners = s.corners;
+            const f32 distance = decal_lod_metric(view, eye, half_width, corners[0][0],
+                                                  corners[0][1], corners[0][2]);
+            const f32 alpha =
+                decal_lod_alpha(s.info.cut_off_lod, s.info.near_cut_off_lod, distance) * s.alpha;
+            CachedSplatTex& cache = splat_tex_cache_[idx];
+            VkDescriptorSet ds = VK_NULL_HANDLE;
+            if (cache.id == s.id && cache.epoch == tex_epoch && cache.ds != VK_NULL_HANDLE) {
+                ds = cache.ds;
+            } else {
+                const GPUTexture* texture = textures.drawable(s.info.texture_path);
+                if (!texture) continue;
+                ds = texture->descriptor_set;
+                cache = {s.id, tex_epoch, ds};
+            }
+            emit_quad(s, alpha, ds);
+        }
+    }
+
+    // User decals (cursor/build-range splats): few entries, infinite cutoff LOD.
+    if (user_decals && budget < kMaxSplats) {
         for (const ui::UserDecals::Decal* d : user_decals->splats()) {
-            RuntimeDecals::Decal& s = user.emplace_back();
+            RuntimeDecals::Decal s;
             s.splat = true;
             s.fidelity = 0;
             s.info.texture_path = d->texture;
@@ -321,17 +641,6 @@ void RuntimeDecalRenderer::build_splats(const map::Terrain& terrain,
             s.info.scale_z = d->scale[2];
             s.info.cut_off_lod = std::numeric_limits<f32>::max();
             s.info.near_cut_off_lod = 0.0f;
-        }
-    }
-    u32 budget = 0;
-    u32 written = 0;
-    const auto& splats = decals_.splats();
-    for (size_t i = 0; i < splats.size() + user.size(); ++i) {
-        const RuntimeDecals::Decal& s = i < splats.size() ? splats[i] : user[i - splats.size()];
-        if (graphics_fidelity == 0 && s.fidelity > 0) continue; // Low draws fidelity 0 alone
-        // CWldSplat::UpdateVertices: its corners on the terrain, once.
-        constexpr std::array<std::array<f32, 2>, 4> kLocal = {{{0, 0}, {1, 0}, {1, 1}, {0, 1}}};
-        if (!s.placed) {
             for (size_t c = 0; c < 4; ++c) {
                 const auto xz = decal_corner(s.info, kLocal[c][0], kLocal[c][1]);
                 s.corners[c] = {xz[0], terrain.get_terrain_height(xz[0], xz[1]), xz[1]};
@@ -339,34 +648,18 @@ void RuntimeDecalRenderer::build_splats(const map::Terrain& terrain,
             s.mid_x = (s.corners[0][0] + s.corners[2][0]) * 0.5f;
             s.mid_z = (s.corners[0][2] + s.corners[2][2]) * 0.5f;
             s.radius = 0.5f * std::hypot(s.info.scale_x, s.info.scale_z);
-            s.placed = true;
+            if (!frustum.is_sphere_visible(s.mid_x, s.corners[0][1], s.mid_z, s.radius + 64.0f))
+                continue;
+            const f32 distance = decal_lod_metric(view, eye, half_width, s.corners[0][0],
+                                                  s.corners[0][1], s.corners[0][2]);
+            if (distance > s.info.cut_off_lod) continue;
+            if (++budget >= kMaxSplats) break;
+            const f32 alpha =
+                decal_lod_alpha(s.info.cut_off_lod, s.info.near_cut_off_lod, distance) * s.alpha;
+            const GPUTexture* texture = textures.drawable(s.info.texture_path);
+            if (!texture) continue;
+            emit_quad(s, alpha, texture->descriptor_set);
         }
-        const auto& corners = s.corners;
-        if (!frustum.is_sphere_visible(s.mid_x, corners[0][1], s.mid_z, s.radius + 64.0f)) continue;
-        // The LOD metric at its first corner; past its cutoff it isn't drawn.
-        const f32 distance =
-            decal_lod_metric(view, eye, half_width, corners[0][0], corners[0][1], corners[0][2]);
-        if (distance > s.info.cut_off_lod) continue;
-        if (++budget >= kMaxSplats) break;
-        const f32 alpha =
-            decal_lod_alpha(s.info.cut_off_lod, s.info.near_cut_off_lod, distance) * s.alpha;
-        // Load splat textures asynchronously so combat bursts never stall the
-        // render thread on VFS I/O; not-yet-ready splats retry on subsequent
-        // frames once TextureCache::flush_uploads() completes them.
-        const GPUTexture* texture = textures.drawable(s.info.texture_path);
-        if (!texture) {
-            continue;
-        }
-
-        std::array<SplatVertex, 4> quad{};
-        for (size_t c = 0; c < 4; ++c)
-            quad[c] = {
-                {corners[c][0], corners[c][1], corners[c][2]}, {kLocal[c][0], kLocal[c][1]}, alpha};
-        for (const size_t c : {0u, 1u, 2u, 0u, 2u, 3u}) out[written++] = quad[c];
-        if (runs_.empty() || runs_.back().texture != texture->descriptor_set)
-            runs_.push_back({texture->descriptor_set, written - kVerticesPerSplat, 0});
-        runs_.back().vertex_count += kVerticesPerSplat;
-        ++splat_count_;
     }
 }
 

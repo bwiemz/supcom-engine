@@ -62,6 +62,10 @@ public:
 private:
     mutable bool in_static_snapshot_ = false;
     mutable bool in_dynamic_props_ = false;
+    // Transient fixed-point cache for Prop::step_fall (cleared on fall_down/whack/sink_away
+    // and validated against orientation() bits so script SetOrientation invalidates safely).
+    bool fall_settled_ = false;
+    Quaternion fall_settled_ori_{};
 };
 
 } // namespace osc::sim

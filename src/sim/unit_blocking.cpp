@@ -52,6 +52,8 @@ struct OwnerBlockCtx {
     i32 army = -1;
     UnitLayer layer_enum = UnitLayer::Land;
     const std::string* layer = nullptr;
+    u8 fp_size_x = 1;
+    u8 fp_size_z = 1;
     bool naval = false;
     bool ignores_structures = false;
     bool upgrading = false;
@@ -60,17 +62,37 @@ struct OwnerBlockCtx {
 
     static OwnerBlockCtx make(const Unit& u) {
         static const CategoryName kNaval{"NAVAL"};
+        const blueprints::Footprint& fp = u.footprint();
         return {
             &u,
             u.entity_id(),
             u.army(),
             u.layer_enum(),
             &u.layer(),
+            fp.size_x,
+            fp.size_z,
             u.has_category(kNaval),
-            (u.footprint().flags & blueprints::kFootprintIgnoreStructures) != 0,
+            (fp.flags & blueprints::kFootprintIgnoreStructures) != 0,
             u.has_unit_state(UnitState::Upgrading),
             awaited_transport(u),
             u.has_unit_state(UnitState::Attacking) ? 0 : formation_layer(u),
+        };
+    }
+
+    static OwnerBlockCtx from_prepared(const path::BlockerOwner& b) {
+        return {
+            static_cast<const Unit*>(b.owner),
+            b.owner_id,
+            b.army,
+            static_cast<UnitLayer>(b.layer_enum),
+            b.layer,
+            b.fp_size_x,
+            b.fp_size_z,
+            b.naval,
+            b.ignores_structures,
+            b.upgrading,
+            b.awaited,
+            b.formation,
         };
     }
 };
@@ -118,13 +140,15 @@ bool any_unit_touching(const SimState& sim, const Vector3& lo, const Vector3& hi
     const auto check_bounds_and_post = [&](const Entity& e) -> bool {
         const auto& u = static_cast<const Unit&>(e);
         if (!pre_filter(u)) return false;
-        const auto bounds = collision_bounds(e);
-        if (!bounds) return false;
-        const auto& [bmin, bmax] = *bounds;
+        Vector3 bmin{};
+        Vector3 bmax{};
+        OrientedBox cand_box{};
+        bool cand_is_box = false;
+        if (!collision_bounds_and_box(e, bmin, bmax, cand_box, cand_is_box)) return false;
         if (lo.x > bmax.x || bmin.x > hi.x || lo.y > bmax.y || bmin.y > hi.y || lo.z > bmax.z ||
             bmin.z > hi.z)
             return false;
-        return post_filter(u);
+        return post_filter(u, cand_box, cand_is_box);
     };
 
     // CollisionCells::for_each_in_rect is const and read-only (thread-local dedup).
@@ -227,7 +251,7 @@ bool can_move_at(const SimState& sim, const Unit& unit, i32 x, i32 z) {
             }
             return !c.has_unit_state(UnitState::Attached);
         },
-        [](const Unit&) { return true; });
+        [](const Unit&, const OrientedBox&, bool) { return true; });
 }
 
 bool boxes_overlap(const OrientedBox& a, const OrientedBox& b) {
@@ -272,11 +296,11 @@ bool is_source_unit(i32 mode, const Unit& owner, const Unit& c) {
     return is_source_unit_fast(mode, OwnerBlockCtx::make(owner), c);
 }
 
-bool UnitBlockers::unit_blocked(EntityId unit_id, path::Cell cell, i32 mode) const {
-    const Unit* unit = find_unit(sim_, unit_id);
-    if (!unit) return false;
-    const blueprints::Footprint& fp = unit->footprint();
-    const f32 span = std::max(fp.size_x, fp.size_z);
+namespace {
+
+bool unit_blocked_with_ctx(const SimState& sim, const OwnerBlockCtx& ctx, path::Cell cell,
+                           i32 mode) {
+    const f32 span = std::max(ctx.fp_size_x, ctx.fp_size_z);
     const Vector3 lo{static_cast<f32>(cell.x), -1000.0f, static_cast<f32>(cell.z)};
     const Vector3 hi{lo.x + span, 1000.0f, lo.z + span};
     // The footprint's box, at the middle of the span's square.
@@ -285,26 +309,63 @@ bool UnitBlockers::unit_blocked(EntityId unit_id, path::Cell cell, i32 mode) con
     box.axis[0] = {1, 0, 0};
     box.axis[1] = {0, 1, 0};
     box.axis[2] = {0, 0, 1};
-    box.extent[0] = static_cast<f32>(fp.size_x) * 0.5f;
+    box.extent[0] = static_cast<f32>(ctx.fp_size_x) * 0.5f;
     box.extent[1] = 1000.0f;
-    box.extent[2] = static_cast<f32>(fp.size_z) * 0.5f;
-    const OwnerBlockCtx ctx = OwnerBlockCtx::make(*unit);
+    box.extent[2] = static_cast<f32>(ctx.fp_size_z) * 0.5f;
     return any_unit_touching(
-        sim_, lo, hi,
+        sim, lo, hi,
         [&](const Unit& c) {
-            if (c.layer() == "Land") {
+            const UnitLayer layer = c.layer_enum();
+            if (layer == UnitLayer::Land) {
                 if (ctx.ignores_structures && !ignores_structures(c)) return false;
-            } else if (c.layer() == "Air" || c.layer() == "Sub") {
+            } else if (layer == UnitLayer::Air || layer == UnitLayer::Sub) {
                 return false;
             }
             // Units in one formation don't block each other.
             return !same_formation_fast(ctx, c) && !is_source_unit_fast(mode, ctx, c);
         },
-        [&](const Unit& c) {
+        [&](const Unit& c, const OrientedBox& cand_box, bool cand_is_box) {
             if (!c.is_mobile()) return true;
             if (std::max(c.footprint().size_x, c.footprint().size_z) <= 1) return true;
-            return shape_overlaps_box(c, box);
+            if (cand_is_box) return boxes_overlap(cand_box, box);
+            return box_sphere_overlap(box, cand_box.centre, cand_box.extent[0]);
         });
+}
+
+} // namespace
+
+bool UnitBlockers::prepare_owner(EntityId unit_id, path::BlockerOwner& out) const {
+    const Unit* unit = find_unit(sim_, unit_id);
+    if (!unit) {
+        out = {};
+        return false;
+    }
+    const OwnerBlockCtx ctx = OwnerBlockCtx::make(*unit);
+    out.owner = ctx.owner;
+    out.owner_id = ctx.owner_id;
+    out.army = ctx.army;
+    out.layer_enum = static_cast<u8>(ctx.layer_enum);
+    out.layer = ctx.layer;
+    out.fp_size_x = ctx.fp_size_x;
+    out.fp_size_z = ctx.fp_size_z;
+    out.naval = ctx.naval;
+    out.ignores_structures = ctx.ignores_structures;
+    out.upgrading = ctx.upgrading;
+    out.awaited = ctx.awaited;
+    out.formation = ctx.formation;
+    return true;
+}
+
+bool UnitBlockers::unit_blocked_prepared(const path::BlockerOwner& owner, path::Cell cell,
+                                         i32 mode) const {
+    if (!owner.owner) return false;
+    return unit_blocked_with_ctx(sim_, OwnerBlockCtx::from_prepared(owner), cell, mode);
+}
+
+bool UnitBlockers::unit_blocked(EntityId unit_id, path::Cell cell, i32 mode) const {
+    const Unit* unit = find_unit(sim_, unit_id);
+    if (!unit) return false;
+    return unit_blocked_with_ctx(sim_, OwnerBlockCtx::make(*unit), cell, mode);
 }
 
 bool UnitBlockers::unit_blocked_at(EntityId unit_id, f32 x, f32 z, i32 mode) const {
@@ -314,7 +375,7 @@ bool UnitBlockers::unit_blocked_at(EntityId unit_id, f32 x, f32 z, i32 mode) con
     const blueprints::Footprint& fp = unit->footprint();
     const path::Cell cell{static_cast<i16>(std::lrint(x - static_cast<f32>(fp.size_x) * 0.5f)),
                           static_cast<i16>(std::lrint(z - static_cast<f32>(fp.size_z) * 0.5f))};
-    return unit_blocked(unit_id, cell, mode);
+    return unit_blocked_with_ctx(sim_, OwnerBlockCtx::make(*unit), cell, mode);
 }
 
 bool UnitBlockers::swept_blocked(EntityId unit_id, const path::WorldPoint& from,
@@ -349,10 +410,14 @@ bool UnitBlockers::swept_blocked(EntityId unit_id, const path::WorldPoint& from,
     return any_unit_touching(
         sim_, lo, hi,
         [&](const Unit& c) {
-            if (c.layer() == "Air" || c.layer() == "Sub") return false;
+            const UnitLayer layer = c.layer_enum();
+            if (layer == UnitLayer::Air || layer == UnitLayer::Sub) return false;
             return !same_formation_fast(ctx, c) && !is_source_unit_fast(mode, ctx, c);
         },
-        [&](const Unit& c) { return shape_overlaps_box(c, box); });
+        [&](const Unit&, const OrientedBox& cand_box, bool cand_is_box) {
+            if (cand_is_box) return boxes_overlap(cand_box, box);
+            return box_sphere_overlap(box, cand_box.centre, cand_box.extent[0]);
+        });
 }
 
 } // namespace osc::sim

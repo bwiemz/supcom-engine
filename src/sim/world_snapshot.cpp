@@ -25,6 +25,102 @@
 
 namespace osc::sim {
 
+IntelType parse_intel_type(std::string_view name) {
+    switch (name.size()) {
+    case 4: return name == "Omni" ? IntelType::Omni : IntelType::Unknown;
+    case 5:
+        if (name == "Radar") return IntelType::Radar;
+        if (name == "Sonar") return IntelType::Sonar;
+        if (name == "Cloak") return IntelType::Cloak;
+        if (name == "Spoof") return IntelType::Spoof;
+        return IntelType::Unknown;
+    case 6: return name == "Vision" ? IntelType::Vision : IntelType::Unknown;
+    case 10: return name == "CloakField" ? IntelType::CloakField : IntelType::Unknown;
+    case 11: return name == "WaterVision" ? IntelType::WaterVision : IntelType::Unknown;
+    case 12:
+        if (name == "RadarStealth") return IntelType::RadarStealth;
+        if (name == "SonarStealth") return IntelType::SonarStealth;
+        return IntelType::Unknown;
+    case 17:
+        if (name == "RadarStealthField") return IntelType::RadarStealthField;
+        if (name == "SonarStealthField") return IntelType::SonarStealthField;
+        return IntelType::Unknown;
+    default: return IntelType::Unknown;
+    }
+}
+
+InternedString intel_type_interned(IntelType type) {
+    static const std::array<InternedString, 13> kNames = {
+        InternedString(),
+        InternedString("Vision"),
+        InternedString("WaterVision"),
+        InternedString("Radar"),
+        InternedString("Sonar"),
+        InternedString("Omni"),
+        InternedString("RadarStealth"),
+        InternedString("RadarStealthField"),
+        InternedString("SonarStealth"),
+        InternedString("SonarStealthField"),
+        InternedString("Cloak"),
+        InternedString("CloakField"),
+        InternedString("Spoof"),
+    };
+    const auto idx = static_cast<size_t>(type);
+    return idx < kNames.size() ? kNames[idx] : InternedString();
+}
+
+void DecalSplatCache::clear() {
+    table.reset();
+    id_to_slot.clear();
+    slot_mask = 0;
+    slot_gen = 1;
+    generation = 0;
+    last_sim = nullptr;
+    last_tick = 0;
+    alive_scratch.clear();
+    pending_settled.clear();
+}
+
+bool DecalSplatCache::find_slot(u32 id, u32& out_index) const {
+    if (slot_mask == 0) return false;
+    u32 pos = (id * 2654435761u) & slot_mask;
+    for (;;) {
+        const Slot& s = id_to_slot[pos];
+        if (s.generation != slot_gen) return false;
+        if (s.id == id) {
+            out_index = s.index;
+            return true;
+        }
+        pos = (pos + 1u) & slot_mask;
+    }
+}
+
+void DecalSplatCache::rebuild_index() {
+    const size_t n = table ? table->entries.size() : 0;
+    if (n == 0) {
+        slot_mask = 0;
+        return;
+    }
+    size_t cap = 64;
+    while (cap < n * 2) cap <<= 1u;
+    if (id_to_slot.size() < cap) {
+        id_to_slot.assign(cap, Slot{});
+        slot_gen = 1;
+    } else if (++slot_gen == 0) {
+        std::fill(id_to_slot.begin(), id_to_slot.end(), Slot{});
+        slot_gen = 1;
+    }
+    slot_mask = static_cast<u32>(id_to_slot.size() - 1);
+    for (u32 i = 0; i < static_cast<u32>(n); ++i) {
+        const u32 id = table->entries[i].id;
+        u32 pos = (id * 2654435761u) & slot_mask;
+        while (id_to_slot[pos].generation == slot_gen) {
+            pos = (pos + 1u) & slot_mask;
+        }
+        id_to_slot[pos] = {id, i, slot_gen};
+    }
+}
+
 namespace {
 
 Vector3 lerp(const Vector3& a, const Vector3& b, f32 t) {
@@ -156,12 +252,61 @@ void capture_frame(const SimState& sim, const IEffect& fx, EffectRecord& r) {
     r.framed = true;
     if (e->is_unit()) {
         const auto& u = static_cast<const Unit&>(*e);
-        r.frame_position = u.bone_world_position(fx.bone_index());
-        r.frame_rotation = u.bone_world_rotation(fx.bone_index());
+        const BoneData* bd = u.bone_data();
+        if (bd && bd->is_valid(fx.bone_index())) {
+            const BonePose pose = u.bone_world_transform(fx.bone_index());
+            r.frame_position = pose.position;
+            r.frame_rotation = pose.rotation;
+        } else {
+            r.frame_position = u.pending_position();
+            r.frame_rotation = u.pending_orientation();
+        }
         return;
     }
     r.frame_position = e->position();
     r.frame_rotation = e->orientation();
+}
+
+/// Fused beam + frame capture for ATTACHED_EMITTER: resolves the owning entity
+/// and bone transform once instead of doing 2 registry lookups and 4 bone walks.
+void capture_attached_emitter(const SimState& sim, const IEffect& fx, EffectRecord& r) {
+    if (fx.has_frame()) {
+        r.framed = true;
+        r.frame_position = fx.frame_position();
+        r.frame_rotation = fx.frame_rotation();
+        if (fx.entity_id()) capture_beam(sim, fx, r);
+        return;
+    }
+    if (!fx.entity_id()) {
+        r.framed = true;
+        return;
+    }
+    const Entity* e = sim.entity_registry().find(fx.entity_id());
+    if (!e || e->destroyed()) return;
+    r.framed = true;
+    r.beam = EffectRecord::BeamReach::Along;
+    if (e->is_unit()) {
+        const auto& u = static_cast<const Unit&>(*e);
+        const i32 bone = fx.bone_index();
+        const BoneData* bd = u.bone_data();
+        if (bd && bd->is_valid(bone)) {
+            const BonePose pose = u.bone_world_transform(bone);
+            r.frame_position = pose.position;
+            r.frame_rotation = pose.rotation;
+            r.beam_start = pose.position;
+            r.beam_dir = quat_rotate(pose.rotation, Vector3{0.0f, 0.0f, 1.0f});
+        } else {
+            r.frame_position = u.pending_position();
+            r.frame_rotation = u.pending_orientation();
+            r.beam_start = bone >= 0 ? u.pending_position() : e->position();
+            r.beam_dir = quat_rotate(u.pending_orientation(), Vector3{0.0f, 0.0f, 1.0f});
+        }
+        return;
+    }
+    r.frame_position = e->position();
+    r.frame_rotation = e->orientation();
+    r.beam_start = beam_point(*e, fx.bone_index());
+    r.beam_dir = beam_axis(*e, fx.bone_index());
 }
 
 /// Each army's recon of `u` (M215d): the sim's, the unit's layer, cloak,
@@ -188,22 +333,17 @@ template <class Record> void recycle(Record& r) {
 }
 
 CommandRecord command_record(const UnitCommand& c, bool pending) {
-    return {c.type,       c.target_id,
-            c.target_pos, c.type == CommandType::BuildMobile ? c.blueprint_id : std::string(),
-            pending,      c.from_guard,
-            c.command_id, static_cast<u8>(moho_command_number(c))};
+    return {c.type,
+            c.target_id,
+            c.target_pos,
+            c.type == CommandType::BuildMobile ? InternedPath(c.blueprint_id) : InternedPath(),
+            pending,
+            c.from_guard,
+            c.command_id,
+            static_cast<u8>(moho_command_number(c))};
 }
 
-/// What records point into (offset and count): one chunk of records' own,
-/// joined into the snapshot's in order after (capture_world).
-struct SideLists {
-    size_t begin = 0, end = 0; ///< the records that filled them
-    decltype(WorldSnapshot::bones) bones;
-    decltype(WorldSnapshot::commands) commands;
-    decltype(WorldSnapshot::intel) intel;
-    decltype(WorldSnapshot::weapon_ranges) weapon_ranges;
-    decltype(WorldSnapshot::adjacent) adjacent;
-};
+using SideLists = CaptureScratch::SideLists;
 
 void capture_unit(const Unit& u, EntityRecord& r, SideLists& out) {
     r.unit_id = u.interned_unit_id();
@@ -243,7 +383,7 @@ void capture_unit(const Unit& u, EntityRecord& r, SideLists& out) {
     r.life_bar_offset = u.life_bar().offset;
     r.life_bar_render = u.life_bar().render;
     r.hide_lifebars = u.life_bar().hide;
-    r.being_upgraded = u.has_unit_state("BeingUpgraded");
+    r.being_upgraded = u.has_unit_state(UnitState::BeingUpgraded);
     r.attached = u.is_loaded();
     r.build_rate = u.build_rate();
     r.creator_id = u.creator_id();
@@ -264,6 +404,9 @@ void capture_unit(const Unit& u, EntityRecord& r, SideLists& out) {
     r.skeleton_bones =
         bd ? static_cast<u16>(std::min<size_t>(bd->bones.size(), std::numeric_limits<u16>::max()))
            : 0u;
+    // Materialize lazy unit pose inside parallel Capture::entities (1 disjoint
+    // Unit* per worker), strictly BEFORE parallel Capture::effects reads bone_world_*().
+    u.ensure_pose();
     if (u.has_animated_pose()) {
         const auto offset = static_cast<u32>(out.bones.size());
         const u32 count = u.append_skinning_matrices(out.bones);
@@ -292,8 +435,9 @@ void capture_unit(const Unit& u, EntityRecord& r, SideLists& out) {
     r.vision_radius = 0.0f;
     for (const auto& [type, state] : u.intel_states()) {
         if (state.radius >= 1.0f) {
-            out.intel.push_back({type, state.radius, state.enabled});
-            if (type == "Vision") {
+            const IntelTypeName name(type);
+            out.intel.push_back({name, state.radius, state.enabled});
+            if (name.kind == IntelType::Vision) {
                 r.vision_radius = state.radius;
             }
         }
@@ -480,6 +624,15 @@ void WorldSnapshot::clear() {
     weapon_ranges.clear();
     adjacent.clear();
     effects.clear();
+    emitter_effect_indices.clear();
+    beam_effect_indices.clear();
+    trail_effect_indices.clear();
+    effect_indices_built = false;
+    effect_indexed_count = 0;
+    decal_table.reset();
+    decal_tombstones.clear();
+    unsettled_decals.clear();
+    decal_split_active = false;
     armies.clear();
     sight.clear();
     player_result = 0;
@@ -558,7 +711,80 @@ void capture_sight(const SimState& sim, i32 army, SightMap& out) {
     flatten(map::IntelLayer::Water, out.water_cell, out.water_width, out.water_height, out.water);
 }
 
-void capture_world(const SimState& sim, WorldSnapshot& out, i32 sight_army) {
+namespace {
+
+void fill_effect_record(const SimState& sim, const IEffect& fx, EffectRecord& r) {
+    const bool same_id = r.id == fx.id();
+    const EffectType t = fx.type();
+    r.id = fx.id();
+    r.type = t;
+    r.blueprint_path = fx.interned_blueprint_path();
+    r.entity_id = fx.entity_id();
+    r.target_entity_id = fx.target_entity_id();
+    r.offset_x = fx.offset_x();
+    r.offset_y = fx.offset_y();
+    r.offset_z = fx.offset_z();
+    r.scale = fx.scale();
+    const u32 ov_serial = fx.overrides_serial();
+    if (ov_serial != 0) {
+        if (!same_id || r.overrides_serial != ov_serial) {
+            r.emitter_params_set = fx.emitter_params_set();
+            for (size_t i = 0; i < r.emitter_params.size(); ++i)
+                r.emitter_params[i] = fx.emitter_param(static_cast<u8>(i));
+            r.curve_ops = fx.curve_ops();
+            r.overrides_serial = ov_serial;
+        }
+    } else if (r.overrides_serial != 0) {
+        r.emitter_params_set = 0;
+        r.emitter_params.fill(0.0f);
+        r.curve_ops.clear();
+        r.overrides_serial = 0;
+    }
+    r.army = fx.army();
+    r.light_size = fx.light_size();
+    r.light_lifetime = fx.light_duration();
+    if (r.glow_texture != fx.glow_texture()) r.glow_texture = fx.glow_texture();
+    if (r.ramp_texture != fx.ramp_texture()) r.ramp_texture = fx.ramp_texture();
+    r.thickness = static_cast<f32>(fx.thickness());
+    r.length = static_cast<f32>(fx.length());
+    if (r.decal.get() != fx.decal().get()) r.decal = fx.decal();
+    r.seen_by = fx.seen_by();
+
+    if (r.beam != EffectRecord::BeamReach::None) {
+        r.beam = EffectRecord::BeamReach::None;
+        r.beam_start = {};
+        r.beam_end = {};
+        r.beam_dir = {};
+    }
+    if (r.anchored) {
+        r.anchored = false;
+        r.anchor = {};
+    }
+    if (r.framed) {
+        r.framed = false;
+        r.frame_position = {};
+        r.frame_rotation = {};
+    }
+    switch (t) {
+    case EffectType::DECAL:
+    case EffectType::SPLAT:
+    case EffectType::ATTACHED_BEAM: break;
+    case EffectType::BEAM_ENTITY_TO_ENTITY:
+    case EffectType::BEAM_EMITTER: capture_beam(sim, fx, r); break;
+    case EffectType::TRAIL_EMITTER: capture_anchor(sim, fx, r); break;
+    case EffectType::ATTACHED_EMITTER: capture_attached_emitter(sim, fx, r); break;
+    case EffectType::EMITTER_AT_ENTITY:
+    case EffectType::EMITTER_AT_BONE:
+    case EffectType::LIGHT_PARTICLE:
+    case EffectType::LIGHT_PARTICLE_INTEL: capture_frame(sim, fx, r); break;
+    }
+}
+
+void capture_world_impl(const SimState& sim, WorldSnapshot& out, i32 sight_army,
+                        DecalSplatCache* decal_cache, CaptureScratch* scratch) {
+    CaptureScratch local_scratch;
+    CaptureScratch& sc = scratch ? *scratch : local_scratch;
+
     out.tick = sim.tick_count();
     out.bones.clear();
     out.commands.clear();
@@ -578,8 +804,9 @@ void capture_world(const SimState& sim, WorldSnapshot& out, i32 sight_army) {
     const EntityRegistry& reg = sim.entity_registry();
     const u64 prop_gen = reg.static_prop_gen();
     auto static_table = reg.cached_static_props();
-    std::vector<const Entity*> live;
-    live.reserve(out.entities.size() + 64);
+    std::vector<const Entity*>& live = sc.live_entities;
+    live.clear();
+    if (live.capacity() < out.entities.size() + 64) live.reserve(out.entities.size() + 64);
     reg.for_each_non_prop([&](const Entity& e) {
         if (!e.destroyed()) live.push_back(&e);
     });
@@ -610,11 +837,22 @@ void capture_world(const SimState& sim, WorldSnapshot& out, i32 sight_army) {
     const size_t old_size = out.entities.size();
     out.entities.resize(live.size());
     constexpr size_t kChunk = 256;
-    std::vector<SideLists> sides((live.size() + kChunk - 1) / kChunk);
+    const size_t num_chunks = (live.size() + kChunk - 1) / kChunk;
+    if (sc.sides.size() < num_chunks) sc.sides.resize(num_chunks);
+    for (size_t c = 0; c < num_chunks; ++c) {
+        SideLists& s = sc.sides[c];
+        s.begin = 0;
+        s.end = 0;
+        s.bones.clear();
+        s.commands.clear();
+        s.intel.clear();
+        s.weapon_ranges.clear();
+        s.adjacent.clear();
+    }
     {
         PROFILE_ZONE("Capture::entities");
-        WorkerPool::instance().for_each(live.size(), kChunk, [&](size_t begin, size_t end) {
-            SideLists& side = sides[begin / kChunk];
+        WorkerPool::instance().parallel_for(live.size(), kChunk, [&](size_t begin, size_t end) {
+            SideLists& side = sc.sides[begin / kChunk];
             side.begin = begin;
             side.end = end;
             for (size_t i = begin; i < end; ++i) {
@@ -692,8 +930,27 @@ void capture_world(const SimState& sim, WorldSnapshot& out, i32 sight_army) {
     // what came before its chunk
     {
         PROFILE_ZONE("Capture::join");
-        for (size_t c = 0; c < sides.size(); ++c) {
-            SideLists& side = sides[c];
+        size_t total_bones = 0;
+        size_t total_commands = 0;
+        size_t total_intel = 0;
+        size_t total_weapon_ranges = 0;
+        size_t total_adjacent = 0;
+        for (size_t c = 0; c < num_chunks; ++c) {
+            const SideLists& side = sc.sides[c];
+            total_bones += side.bones.size();
+            total_commands += side.commands.size();
+            total_intel += side.intel.size();
+            total_weapon_ranges += side.weapon_ranges.size();
+            total_adjacent += side.adjacent.size();
+        }
+        out.bones.reserve(total_bones);
+        out.commands.reserve(total_commands);
+        out.intel.reserve(total_intel);
+        out.weapon_ranges.reserve(total_weapon_ranges);
+        out.adjacent.reserve(total_adjacent);
+
+        for (size_t c = 0; c < num_chunks; ++c) {
+            SideLists& side = sc.sides[c];
             const auto bones = static_cast<u32>(out.bones.size());
             const auto commands = static_cast<u32>(out.commands.size());
             const auto intel = static_cast<u32>(out.intel.size());
@@ -741,87 +998,152 @@ void capture_world(const SimState& sim, WorldSnapshot& out, i32 sight_army) {
     out.kind_indices_built = true;
     out.kind_indexed_count = out.entities.size();
 
-    size_t effects = 0;
+    out.decal_table.reset();
+    out.decal_tombstones.clear();
+    out.unsettled_decals.clear();
+    out.decal_split_active = decal_cache != nullptr;
+
     {
         PROFILE_ZONE("Capture::effects");
         const auto& all_effects = sim.effect_registry().all();
-        if (out.effects.capacity() < all_effects.size()) {
-            out.effects.reserve(all_effects.size());
-        }
-        for (const auto& fx : all_effects) {
-            if (!fx || fx->destroyed()) continue;
-            EffectRecord& r =
-                effects < out.effects.size() ? out.effects[effects] : out.effects.emplace_back();
-            ++effects;
-            const bool same_id = r.id == fx->id();
-            const EffectType t = fx->type();
-            r.id = fx->id();
-            r.type = t;
-            if (r.blueprint_path != fx->blueprint_path()) r.blueprint_path = fx->blueprint_path();
-            r.entity_id = fx->entity_id();
-            r.target_entity_id = fx->target_entity_id();
-            r.offset_x = fx->offset_x();
-            r.offset_y = fx->offset_y();
-            r.offset_z = fx->offset_z();
-            r.scale = fx->scale();
-            const u32 ov_serial = fx->overrides_serial();
-            if (ov_serial != 0) {
-                if (!same_id || r.overrides_serial != ov_serial) {
-                    r.emitter_params_set = fx->emitter_params_set();
-                    for (size_t i = 0; i < r.emitter_params.size(); ++i)
-                        r.emitter_params[i] = fx->emitter_param(static_cast<u8>(i));
-                    r.curve_ops = fx->curve_ops();
-                    r.overrides_serial = ov_serial;
-                }
-            } else if (r.overrides_serial != 0) {
-                r.emitter_params_set = 0;
-                r.emitter_params.fill(0.0f);
-                r.curve_ops.clear();
-                r.overrides_serial = 0;
-            }
-            r.army = fx->army();
-            r.light_size = fx->light_size();
-            r.light_lifetime = fx->light_duration();
-            if (r.glow_texture != fx->glow_texture()) r.glow_texture = fx->glow_texture();
-            if (r.ramp_texture != fx->ramp_texture()) r.ramp_texture = fx->ramp_texture();
-            r.thickness = static_cast<f32>(fx->thickness());
-            r.length = static_cast<f32>(fx->length());
-            if (r.decal.get() != fx->decal().get()) r.decal = fx->decal();
-            r.seen_by = fx->seen_by();
+        std::vector<const IEffect*>& dynamic_fx = sc.dynamic_effects;
+        dynamic_fx.clear();
 
-            if (r.beam != EffectRecord::BeamReach::None) {
-                r.beam = EffectRecord::BeamReach::None;
-                r.beam_start = {};
-                r.beam_end = {};
-                r.beam_dir = {};
+        if (decal_cache) {
+            constexpr size_t kDecalCompactThreshold = 512;
+            if (decal_cache->last_sim != &sim || sim.tick_count() < decal_cache->last_tick) {
+                decal_cache->clear();
             }
-            if (r.anchored) {
-                r.anchored = false;
-                r.anchor = {};
+            decal_cache->last_sim = &sim;
+            decal_cache->last_tick = sim.tick_count();
+
+            u32 lookers = 0;
+            for (size_t i = 0; i < sim.army_count() && i < 32; ++i) {
+                const ArmyBrain* brain = sim.army_at(i);
+                if (brain && !brain->is_civilian()) lookers |= 1u << i;
             }
-            if (r.framed) {
-                r.framed = false;
-                r.frame_position = {};
-                r.frame_rotation = {};
+            const u32 next_tick = sim.tick_count() + 1;
+            const DecalSplatTable* cur_table = decal_cache->table.get();
+            const size_t table_n = cur_table ? cur_table->entries.size() : 0;
+            decal_cache->alive_scratch.assign(table_n, 0);
+            decal_cache->pending_settled.clear();
+
+            for (const IEffect* fx : all_effects) {
+                if (!fx || fx->destroyed()) continue;
+                const auto& dec = fx->decal();
+                if (!dec) {
+                    dynamic_fx.push_back(fx);
+                    continue;
+                }
+                u32 slot = 0;
+                if (cur_table && decal_cache->find_slot(fx->id(), slot)) {
+                    const DecalRecord& rec = cur_table->entries[slot];
+                    if (rec.decal.get() == dec.get() && rec.seen_by == fx->seen_by()) {
+                        decal_cache->alive_scratch[slot] = 1;
+                        continue;
+                    }
+                    // Synthetic seen_by or spec mutation on a previously settled id:
+                    // leave slot unmarked (tombstoned) and emit in unsettled overlay.
+                }
+                const bool settled = decal_sight_settled(*dec, fx->seen_by(), fx->created_tick(),
+                                                         next_tick, lookers);
+                if (settled) {
+                    decal_cache->pending_settled.push_back({fx->id(), dec, fx->seen_by()});
+                } else {
+                    out.unsettled_decals.push_back({fx->id(), dec, fx->seen_by()});
+                }
             }
-            switch (t) {
-            case EffectType::DECAL:
-            case EffectType::SPLAT:
-            case EffectType::ATTACHED_BEAM: break;
-            case EffectType::BEAM_ENTITY_TO_ENTITY:
-            case EffectType::BEAM_EMITTER: capture_beam(sim, *fx, r); break;
-            case EffectType::TRAIL_EMITTER: capture_anchor(sim, *fx, r); break;
-            case EffectType::ATTACHED_EMITTER:
-                capture_beam(sim, *fx, r);
-                capture_frame(sim, *fx, r);
-                break;
-            case EffectType::EMITTER_AT_ENTITY:
-            case EffectType::EMITTER_AT_BONE:
-            case EffectType::LIGHT_PARTICLE:
-            case EffectType::LIGHT_PARTICLE_INTEL: capture_frame(sim, *fx, r); break;
+
+            size_t dead_count = 0;
+            for (size_t i = 0; i < table_n; ++i) {
+                if (decal_cache->alive_scratch[i] == 0) ++dead_count;
+            }
+            const bool rebuild =
+                (!cur_table && !decal_cache->pending_settled.empty()) ||
+                (dead_count + decal_cache->pending_settled.size() >= kDecalCompactThreshold);
+            if (rebuild) {
+                auto next_table = std::make_shared<DecalSplatTable>();
+                next_table->generation = ++decal_cache->generation;
+                next_table->entries.reserve(table_n - dead_count +
+                                            decal_cache->pending_settled.size());
+                if (cur_table) {
+                    for (size_t i = 0; i < table_n; ++i) {
+                        if (decal_cache->alive_scratch[i] != 0) {
+                            next_table->entries.push_back(cur_table->entries[i]);
+                        }
+                    }
+                }
+                for (DecalRecord& rec : decal_cache->pending_settled) {
+                    next_table->entries.push_back(std::move(rec));
+                }
+                if (!std::is_sorted(
+                        next_table->entries.begin(), next_table->entries.end(),
+                        [](const DecalRecord& a, const DecalRecord& b) { return a.id < b.id; })) {
+                    std::sort(
+                        next_table->entries.begin(), next_table->entries.end(),
+                        [](const DecalRecord& a, const DecalRecord& b) { return a.id < b.id; });
+                }
+                decal_cache->table = std::move(next_table);
+                decal_cache->rebuild_index();
+                out.decal_table = decal_cache->table;
+            } else {
+                out.decal_table = decal_cache->table;
+                if (dead_count > 0 && cur_table) {
+                    out.decal_tombstones.reserve(dead_count);
+                    for (size_t i = 0; i < table_n; ++i) {
+                        if (decal_cache->alive_scratch[i] == 0) {
+                            out.decal_tombstones.push_back(cur_table->entries[i].id);
+                        }
+                    }
+                }
+                // Newly settled decals waiting for the next batch compaction ride
+                // in unsettled_decals so they render immediately on this tick.
+                if (!decal_cache->pending_settled.empty()) {
+                    out.unsettled_decals.insert(
+                        out.unsettled_decals.end(),
+                        std::make_move_iterator(decal_cache->pending_settled.begin()),
+                        std::make_move_iterator(decal_cache->pending_settled.end()));
+                }
+            }
+            if (!std::is_sorted(
+                    out.unsettled_decals.begin(), out.unsettled_decals.end(),
+                    [](const DecalRecord& a, const DecalRecord& b) { return a.id < b.id; })) {
+                std::sort(out.unsettled_decals.begin(), out.unsettled_decals.end(),
+                          [](const DecalRecord& a, const DecalRecord& b) { return a.id < b.id; });
+            }
+        } else {
+            dynamic_fx.reserve(all_effects.size());
+            for (const IEffect* fx : all_effects) {
+                if (!fx || fx->destroyed()) continue;
+                dynamic_fx.push_back(fx);
             }
         }
-        out.effects.resize(effects);
+
+        out.effects.resize(dynamic_fx.size());
+        constexpr size_t kEffectChunk = 128;
+        WorkerPool::instance().parallel_for(
+            dynamic_fx.size(), kEffectChunk, [&](size_t begin, size_t end) {
+                for (size_t i = begin; i < end; ++i) {
+                    fill_effect_record(sim, *dynamic_fx[i], out.effects[i]);
+                }
+            });
+
+        out.emitter_effect_indices.clear();
+        out.beam_effect_indices.clear();
+        out.trail_effect_indices.clear();
+        for (u32 i = 0; i < static_cast<u32>(out.effects.size()); ++i) {
+            const EffectRecord& r = out.effects[i];
+            if (r.framed) out.emitter_effect_indices.push_back(i);
+            if (r.beam != EffectRecord::BeamReach::None || r.type == EffectType::BEAM_EMITTER ||
+                r.type == EffectType::ATTACHED_BEAM ||
+                r.type == EffectType::BEAM_ENTITY_TO_ENTITY ||
+                r.type == EffectType::ATTACHED_EMITTER) {
+                out.beam_effect_indices.push_back(i);
+            }
+            if (r.type == EffectType::TRAIL_EMITTER) out.trail_effect_indices.push_back(i);
+        }
+        out.effect_indices_built = true;
+        out.effect_indexed_count = out.effects.size();
     }
 
     for (size_t i = 0; i < sim.army_count(); ++i) {
@@ -863,6 +1185,17 @@ void capture_world(const SimState& sim, WorldSnapshot& out, i32 sight_army) {
     out.debug_lines.insert(out.debug_lines.end(), sim.debug_canvas().lines().begin(),
                            sim.debug_canvas().lines().end());
     capture_pending(sim, out);
+}
+
+} // namespace
+
+void capture_world(const SimState& sim, WorldSnapshot& out, i32 sight_army) {
+    capture_world_impl(sim, out, sight_army, nullptr, nullptr);
+}
+
+void capture_world(const SimState& sim, WorldSnapshot& out, i32 sight_army,
+                   DecalSplatCache& decal_cache, CaptureScratch* scratch) {
+    capture_world_impl(sim, out, sight_army, &decal_cache, scratch);
 }
 
 void capture_pending(const SimState& sim, WorldSnapshot& out) {
@@ -907,7 +1240,7 @@ void WorldHistory::capture_staged(const SimState& sim) {
 
 void WorldHistory::stage_world(const SimState& sim) {
     WorldSnapshot& now = snaps_[staged_];
-    capture_world(sim, now, sight_army_.load());
+    capture_world(sim, now, sight_army_.load(), decal_cache_, &capture_scratch_);
     static std::atomic<u64> next_serial{0};
     now.serial = ++next_serial;
     // Each entity's record in the capture it will follow (both ascending by
@@ -1028,6 +1361,8 @@ void WorldHistory::clear() {
     staged_ready_ = false;
     events_.clear();
     staged_events_.clear();
+    decal_cache_.clear();
+    capture_scratch_.clear();
 }
 
 FrameView::Pair FrameView::lookup(EntityId id) const {

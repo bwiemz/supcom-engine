@@ -594,3 +594,125 @@ TEST_CASE("Speculative parallel weapon targeting falls back cleanly when Lua mut
     CHECK(par_targets[11] != p_e11);
     CHECK(par_targets[12] != p_e12);
 }
+
+TEST_CASE("S1 speculative parallel weapon commit matches forced-serial across query_digest, "
+          "one-way alliance, and non-world Lua callbacks",
+          "[weapon][targets][pool][wave6]") {
+    struct PoolRestore {
+        ~PoolRestore() { osc::WorkerPool::instance().set_enabled(true); }
+    } restore;
+    osc::WorkerPool::instance().set_enabled(true);
+
+    struct MutateCtx {
+        SimState* sim = nullptr;
+        Weapon* range_shrunk_weapon = nullptr;
+        Unit* cloaked_enemy = nullptr;
+        int calls = 0;
+        int harmless_calls = 0;
+    };
+
+    const auto run_sim = [](bool force_serial) {
+        LuaGuard g;
+        SimState sim(g.L, nullptr);
+        sim.set_force_serial_weapons(force_serial);
+        std::vector<osc::u16> heights(257 * 257, 1000);
+        osc::map::Heightmap hm(256, 256, 1.0f / 128.0f, std::move(heights));
+        sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
+        sim.build_pathfinding_grid();
+        sim.add_army("ARMY_1", "ARMY_1");
+        sim.add_army("ARMY_2", "ARMY_2");
+        sim.add_army("ARMY_3", "ARMY_3");
+        // Army 2 starts neutral to Army 0; callback will flip one-way to Enemy.
+        sim.set_alliance(0, 2, osc::sim::Alliance::Neutral);
+        sim.set_fog_of_war("none");
+        sim.set_victory_condition("sandbox");
+
+        std::vector<Unit*> shooters;
+        std::vector<Unit*> enemies;
+        for (int i = 0; i < 64; ++i) {
+            const int row = i / 8;
+            const f32 x = 24.0f + static_cast<f32>(i % 8) * 24.0f;
+            const f32 z = 24.0f + static_cast<f32>(row) * 24.0f;
+            Unit* s = unit(sim, 0, x, z);
+            auto w = std::make_unique<Weapon>();
+            w->max_range = 18.0f;
+            w->damage = 10.0f;
+            w->fire_clock = 100000;
+            w->target_check_period = 1;
+            w->target_priorities = {osc::sim::parse_category_list("ALLUNITS")};
+            s->add_weapon(std::move(w));
+            shooters.push_back(s);
+
+            // Half are army 1 enemies, last 8 also have a closer army 2 (initially neutral) unit.
+            Unit* e = unit(sim, 1, x + 12.0f, z);
+            enemies.push_back(e);
+            if (i >= 56) {
+                unit(sim, 2, x + 4.0f, z);
+            }
+        }
+
+        // Harmless OnGotTarget callback on shooter #5: must NOT bump target_world_epoch_.
+        MutateCtx ctx{&sim, shooters[12]->weapons()[0].get(), enemies[14], 0, 0};
+        const auto make_weapon_table = [&](lua_CFunction fn) {
+            lua_pushlightuserdata(g.L, &ctx);
+            lua_pushcclosure(g.L, fn, 1);
+            lua_newtable(g.L);
+            lua_pushstring(g.L, "OnGotTarget");
+            lua_pushvalue(g.L, -3);
+            lua_rawset(g.L, -3);
+            const int ref = luaL_ref(g.L, LUA_REGISTRYINDEX);
+            lua_pop(g.L, 1);
+            return ref;
+        };
+
+        const int harmless_ref = make_weapon_table([](lua_State* L) -> int {
+            auto* c = static_cast<MutateCtx*>(lua_touserdata(L, lua_upvalueindex(1)));
+            ++c->harmless_calls;
+            return 0;
+        });
+        shooters[5]->weapons()[0]->script_class = true;
+        shooters[5]->weapons()[0]->lua_table_ref = harmless_ref;
+
+        // Mutating OnGotTarget on shooter #10: shrinks shooter #12's max_range directly
+        // (tests Weapon::query_digest()), cloaks enemy #14, and flips Army 0 -> Army 2 one-way
+        // directly on ArmyBrain (tests alliance_digest()).
+        const int mut_ref = make_weapon_table([](lua_State* L) -> int {
+            auto* c = static_cast<MutateCtx*>(lua_touserdata(L, lua_upvalueindex(1)));
+            ++c->calls;
+            if (c->range_shrunk_weapon) c->range_shrunk_weapon->max_range = 2.0f;
+            if (c->cloaked_enemy) c->cloaked_enemy->set_do_not_target(true);
+            if (c->sim) {
+                if (auto* b = c->sim->get_army(0)) {
+                    b->set_alliance(2, osc::sim::Alliance::Enemy);
+                }
+            }
+            return 0;
+        });
+        shooters[10]->weapons()[0]->script_class = true;
+        shooters[10]->weapons()[0]->lua_table_ref = mut_ref;
+
+        sim.entity_registry().advance_coords();
+        sim.tick();
+
+        std::vector<osc::sim::EntityId> targets;
+        targets.reserve(shooters.size());
+        for (const Unit* s : shooters) {
+            targets.push_back(s->weapons()[0]->target_entity_id);
+        }
+        return std::tuple{ctx.harmless_calls, ctx.calls, sim.beat_checksum().total(),
+                          std::move(targets)};
+    };
+
+    const auto [s_harmless, s_mut, s_csum, s_targets] = run_sim(true);
+    const auto [p_harmless, p_mut, p_csum, p_targets] = run_sim(false);
+    CHECK(s_harmless == 1);
+    CHECK(s_mut == 1);
+    CHECK(p_harmless == s_harmless);
+    CHECK(p_mut == s_mut);
+    CHECK(p_csum == s_csum);
+    CHECK(p_targets == s_targets);
+    // Shooter #12 had max_range shrunk to 2.0 mid-tick -> must have no target.
+    CHECK_FALSE(p_targets[12]);
+    // Shooter #14's enemy became do_not_target mid-tick -> must not target enemy #14.
+    CHECK(p_targets[14] == s_targets[14]);
+}

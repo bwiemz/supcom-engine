@@ -484,25 +484,30 @@ void OverlayRenderer::add_intel_rings(const sim::FrameView& view, const sim::Wor
 
         for (const auto& intel : snap.intel_of(*e)) {
             // Captured with a radius of at least 1; ringed when on.
-            const std::string& type = intel.type;
-            if (!intel.enabled || !intel_ring_types_.count(type)) continue;
+            if (!intel.enabled || !intel_ring_types_.count(intel.type.str())) continue;
 
             // Color by intel type
             f32 cr = 0, cg = 0, cb = 0, ca = 0.35f;
-            if (type == "Radar") {
+            switch (intel.type.kind) {
+            case sim::IntelType::Radar:
                 cg = 0.8f;
                 cb = 0.3f;
-            } else if (type == "Sonar") {
+                break;
+            case sim::IntelType::Sonar:
                 cg = 0.4f;
                 cb = 0.9f;
-            } else if (type == "Omni") {
+                break;
+            case sim::IntelType::Omni:
                 cr = 0.9f;
                 cg = 0.9f;
                 cb = 0.3f;
-            } else if (type == "Vision") {
+                break;
+            case sim::IntelType::Vision:
                 cg = 0.6f;
                 ca = 0.2f;
-            } else continue; // skip unknown intel types
+                break;
+            default: continue; // skip unknown intel types
+            }
 
             f32 radius = intel.radius;
             f32 prev_sx2 = 0, prev_sy2 = 0;

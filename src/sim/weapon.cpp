@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -279,9 +280,57 @@ void Weapon::set_speculative_plan(const SpeculativePlan* plan) {
 }
 
 void Weapon::note_world_mutated() {
-    if (g_speculative_plan && g_speculative_plan->mutation_epoch) {
-        ++(*g_speculative_plan->mutation_epoch);
+    if (g_speculative_plan && g_speculative_plan->legacy_mutation_epoch) {
+        ++(*g_speculative_plan->legacy_mutation_epoch);
     }
+}
+
+namespace {
+
+u64 mix_u64(u64 h, u64 v) {
+    h ^= v;
+    h *= 0x100000001b3ull;
+    return h;
+}
+
+} // namespace
+
+u64 Weapon::query_digest() const {
+    u64 h = 0xcbf29ce484222325ull;
+    h = mix_u64(h, std::bit_cast<u32>(max_range));
+    h = mix_u64(h, std::bit_cast<u32>(min_range));
+    h = mix_u64(h, std::bit_cast<u32>(max_height_diff));
+    h = mix_u64(h, std::bit_cast<u32>(tracking_radius));
+    h = mix_u64(h, std::bit_cast<u32>(heading_arc_center));
+    h = mix_u64(h, std::bit_cast<u32>(heading_arc_range));
+    const u64 flags =
+        static_cast<u64>(fire_target_layer_caps) | (static_cast<u64>(enabled) << 8) |
+        (static_cast<u64>(ignore_if_disabled) << 9) |
+        (static_cast<u64>(always_recheck_target) << 10) | (static_cast<u64>(manual_fire) << 11) |
+        (static_cast<u64>(targets_projectiles) << 12) |
+        (static_cast<u64>(above_water_targets_only) << 13) |
+        (static_cast<u64>(below_water_targets_only) << 14) | (static_cast<u64>(turreted) << 15) |
+        (static_cast<u64>(slaved_to_body) << 16) |
+        (static_cast<u64>(static_cast<u32>(aim_bone)) << 32);
+    h = mix_u64(h, flags);
+    h = mix_u64(h, blacklist.size());
+    for (const auto& [id, ttl] : blacklist) {
+        h = mix_u64(h, id.key());
+        h = mix_u64(h, static_cast<u64>(static_cast<u32>(ttl)));
+    }
+    h = mix_u64(h, target_priorities_version_);
+    h = mix_u64(h, target_priorities.size());
+    return h;
+}
+
+i32 Weapon::resolve_muzzle_bone(const Unit& owner) const {
+    const BoneData* bd = owner.bone_data();
+    if (cached_muzzle_bone_idx_ != -2 && cached_muzzle_bd_ == bd) {
+        return cached_muzzle_bone_idx_;
+    }
+    cached_muzzle_bd_ = bd;
+    cached_muzzle_bone_idx_ = find_muzzle_bone(owner, muzzle_bone_name);
+    return cached_muzzle_bone_idx_;
 }
 
 bool impact_missed(const Weapon::TargetMark& target, const Entity* hit, const char* kind,
@@ -332,7 +381,7 @@ bool Weapon::can_fire(const Unit& owner, const EntityRegistry& registry,
     // standing on the seabed fires while its guns are above the water.
     if (above_water_fire_only) {
         Vector3 muzzle = owner.pending_position();
-        if (const i32 bone = find_muzzle_bone(owner, muzzle_bone_name); bone >= 0)
+        if (const i32 bone = resolve_muzzle_bone(owner); bone >= 0)
             muzzle = owner.bone_world_position(bone);
         if (muzzle.y <= water_surface(sim)) return false;
     }
@@ -395,7 +444,6 @@ bool Weapon::call_script(lua_State* L, const char* method, const char* arg) cons
     lua_gettable(L, self);
     bool result = true;
     if (lua_isfunction(L, -1)) {
-        note_world_mutated();
         lua_pushvalue(L, self);
         if (arg) lua_pushstring(L, arg);
         if (lua_pcall(L, arg ? 2 : 1, 1, 0) != 0) {
@@ -1080,10 +1128,12 @@ void Weapon::update_targeting(Unit& owner, EntityRegistry& registry, const SimSt
     if (can_query) {
         bool used_speculative = false;
         if (const SpeculativePlan* plan = g_speculative_plan;
-            plan && plan->mutation_epoch && *plan->mutation_epoch == plan->snapshot_epoch) {
+            plan && plan->world_epoch && *plan->world_epoch == plan->snapshot_world_epoch &&
+            owner.owner_weapon_epoch() == plan->snapshot_owner_epoch) {
             for (size_t i = 0; i < plan->count; ++i) {
                 if (plan->entries[i].weapon == this &&
-                    plan->entries[i].assumed_current_target == target_entity_id) {
+                    plan->entries[i].assumed_current_target == target_entity_id &&
+                    plan->entries[i].query_digest == query_digest()) {
                     best_id = plan->entries[i].best_id;
                     used_speculative = true;
                     break;
@@ -1258,7 +1308,7 @@ size_t Weapon::speculate_unit_targets(const Unit& owner, const EntityRegistry& r
                                        /*filters_checked=*/true, assumed_current)) {
             best_id = best->entity_id();
         }
-        out[written++] = {&w, assumed_current, best_id};
+        out[written++] = {&w, assumed_current, best_id, w.query_digest()};
     }
     return written;
 }
@@ -1415,19 +1465,52 @@ bool Weapon::in_firing_range(const Unit& owner, const Vector3& at) const {
 
 const AimManipulator* Weapon::fire_control(const Unit& owner) const {
     if (!owner.has_aim_manipulator()) return nullptr;
+    const u32 ver = owner.manipulator_version();
+    if (cached_fc_manip_ver_ == ver && cached_fc_label_ == fire_control_label) {
+        if (!cached_fire_control_ || !cached_fire_control_->is_destroyed()) {
+            return cached_fire_control_;
+        }
+    }
     const AimManipulator* first = nullptr;
+    const AimManipulator* found = nullptr;
     for (const auto& m : owner.manipulators()) {
         if (m->kind() != Manipulator::Kind::Aim || m->is_destroyed()) continue;
         const auto* aim = static_cast<const AimManipulator*>(m.get());
         if (aim->weapon_index() != weapon_index) continue;
-        if (!fire_control_label.empty() && aim->label() == fire_control_label) return aim;
+        if (!fire_control_label.empty() && aim->label() == fire_control_label) {
+            found = aim;
+            break;
+        }
         if (!first) first = aim;
     }
-    return first;
+    if (!found) found = first;
+    cached_fire_control_ = found;
+    cached_fc_manip_ver_ = ver;
+    cached_fc_label_ = fire_control_label;
+    return found;
 }
 
 void Weapon::update_aim(Unit& owner, EntityRegistry& registry, lua_State* L) {
     if (!owner.has_aim_manipulator()) return;
+
+    const Entity* target = target_entity_id ? registry.find(target_entity_id) : nullptr;
+    const bool aiming = target || has_ground_target;
+
+    // Fast idle early-out: when no target is held and every matching aim controller is already
+    // cleared, avoid collecting arrays or mutating manipulators.
+    if (!aiming) {
+        bool any_tracking = false;
+        for (const auto& m : owner.manipulators()) {
+            if (m->kind() != Manipulator::Kind::Aim || m->is_destroyed()) continue;
+            const auto* aim = static_cast<const AimManipulator*>(m.get());
+            if (aim->weapon_index() == weapon_index && aim->has_target()) {
+                any_tracking = true;
+                break;
+            }
+        }
+        if (!any_tracking) return;
+    }
+
     // Collect first: a tracking callback may add manipulators (the vector
     // may grow) or destroy them (they stay allocated until the unit's
     // manipulators tick).
@@ -1451,21 +1534,24 @@ void Weapon::update_aim(Unit& owner, EntityRegistry& registry, lua_State* L) {
     const std::span<AimManipulator*> aims =
         overflow_aims.empty() ? std::span<AimManipulator*>(inline_aims.data(), inline_count)
                               : std::span<AimManipulator*>(overflow_aims);
-    const Entity* target = target_entity_id ? registry.find(target_entity_id) : nullptr;
-    const bool aiming = target || has_ground_target;
     constexpr f32 kDegToRad = 3.14159265358979f / 180.0f;
     const bool scripted = script_class && L;
+    const i32 bone = aiming ? resolve_muzzle_bone(owner) : -1;
     for (AimManipulator* aim : aims) {
         if (aim->is_destroyed()) continue;
         const bool was_tracking = aim->has_target();
         if (aiming) {
-            const i32 bone = find_muzzle_bone(owner, muzzle_bone_name);
-            const Vector3 from =
-                bone >= 0 ? owner.bone_world_position(bone) : owner.pending_position();
-            const Vector3 at =
-                target ? aim_point(*target, owner, from,
-                                   bone >= 0 ? owner.bone_world_forward(bone) : owner_facing(owner))
-                       : ground_target;
+            Vector3 from;
+            Vector3 forward;
+            if (bone >= 0) {
+                const BonePose mp = owner.bone_world_transform(bone);
+                from = mp.position;
+                forward = quat_rotate(mp.rotation, Vector3{0.0f, 0.0f, 1.0f});
+            } else {
+                from = owner.pending_position();
+                forward = owner_facing(owner);
+            }
+            const Vector3 at = target ? aim_point(*target, owner, from, forward) : ground_target;
             aim->set_target(at, firing_tolerance * kDegToRad);
             const f32 dx = at.x - from.x;
             const f32 dz = at.z - from.z;
@@ -1512,9 +1598,10 @@ bool Weapon::try_fire(Unit& owner, EntityRegistry& registry, lua_State* L, const
     // From the muzzle as the turret is posed now.
     Vector3 spawn_pos = owner.pending_position();
     std::optional<Quaternion> muzzle;
-    if (const i32 bone = find_muzzle_bone(owner, muzzle_bone_name); bone >= 0) {
-        spawn_pos = owner.bone_world_position(bone);
-        muzzle = owner.bone_world_rotation(bone);
+    if (const i32 bone = resolve_muzzle_bone(owner); bone >= 0) {
+        const BonePose mp = owner.bone_world_transform(bone);
+        spawn_pos = mp.position;
+        muzzle = mp.rotation;
     }
 
     const std::string& layer = owner.layer();
@@ -1797,7 +1884,6 @@ Projectile* Weapon::launch(Unit& owner, const Vector3& spawn_pos, const Entity* 
     }
     proj->in_water = in_water;
     EntityId proj_id = registry.register_entity(std::move(proj));
-    note_world_mutated();
     auto* proj_ptr = static_cast<Projectile*>(registry.find(proj_id));
     // The launch order it fired for is done.
     if (manual_fire) {

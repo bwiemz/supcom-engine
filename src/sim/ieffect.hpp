@@ -9,6 +9,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -502,6 +503,7 @@ public:
                                                         const void* store_tag, size_t store_count) {
         if (bp_cache_store_tag_ != store_tag || bp_cache_store_count_ != store_count) {
             effect_bp_cache_.clear();
+            ts_bp_cache_.fill({});
             bp_cache_store_tag_ = store_tag;
             bp_cache_store_count_ = store_count;
         }
@@ -513,7 +515,87 @@ public:
         return inserted->second;
     }
 
+    /// L3: O(1) TString*-keyed direct-mapped front cache over effect_bp_cache_,
+    /// guarded by gc_epoch + store tag/count (zero string hash on hit).
+    CachedEffectBlueprint& effect_blueprint_cache_entry_ts(const void* ts_ptr,
+                                                           std::string_view raw_path, u64 gc_epoch,
+                                                           const void* store_tag,
+                                                           size_t store_count) {
+        if (bp_cache_store_tag_ != store_tag || bp_cache_store_count_ != store_count) {
+            effect_bp_cache_.clear();
+            ts_bp_cache_.fill({});
+            bp_cache_store_tag_ = store_tag;
+            bp_cache_store_count_ = store_count;
+        }
+        if (ts_ptr) {
+            if (ts_bp_cache_epoch_ != gc_epoch) {
+                ts_bp_cache_.fill({});
+                ts_bp_cache_epoch_ = gc_epoch;
+            }
+            const size_t idx = ts_slot(ts_ptr);
+            auto& slot = ts_bp_cache_[idx];
+            if (slot.ts == ts_ptr && slot.entry != nullptr) {
+                return *slot.entry;
+            }
+            CachedEffectBlueprint& entry =
+                effect_blueprint_cache_entry(raw_path, store_tag, store_count);
+            slot = {ts_ptr, &entry};
+            return entry;
+        }
+        return effect_blueprint_cache_entry(raw_path, store_tag, store_count);
+    }
+
+    /// L3: O(1) TString*-keyed intern cache for decal/splat textures & types,
+    /// eliminating global InternedString mutex locks across 947k CreateSplatOnBone calls.
+    InternedString intern_string_ts(const void* ts_ptr, std::string_view sv, u64 gc_epoch) {
+        if (sv.empty()) return {};
+        if (ts_ptr) {
+            if (ts_decal_str_epoch_ != gc_epoch) {
+                ts_decal_str_cache_.fill({});
+                ts_decal_str_epoch_ = gc_epoch;
+            }
+            auto& slot = ts_decal_str_cache_[ts_slot(ts_ptr)];
+            if (slot.ts == ts_ptr) return slot.str;
+            InternedString interned(sv);
+            slot = {ts_ptr, interned};
+            return interned;
+        }
+        return InternedString(sv);
+    }
+
+    /// L3: 256-entry aliasing shared_ptr slab for DecalSpec (zero per-splat malloc;
+    /// slab outlives SimState safely while referenced by any WorldSnapshot).
+    std::shared_ptr<const DecalSpec> alloc_decal_spec(const DecalSpec& spec) {
+        if (!current_decal_slab_ ||
+            current_decal_slab_->used >= current_decal_slab_->specs.size()) {
+            current_decal_slab_ = std::make_shared<DecalSlab>();
+        }
+        DecalSpec& slot = current_decal_slab_->specs[current_decal_slab_->used++];
+        slot = spec;
+        return std::shared_ptr<const DecalSpec>(current_decal_slab_, &slot);
+    }
+
 private:
+    struct DecalSlab {
+        std::array<DecalSpec, 256> specs;
+        u32 used = 0;
+    };
+
+    struct TsBpSlot {
+        const void* ts = nullptr;
+        CachedEffectBlueprint* entry = nullptr;
+    };
+
+    struct TsStrSlot {
+        const void* ts = nullptr;
+        InternedString str;
+    };
+
+    static size_t ts_slot(const void* ts) noexcept {
+        const auto h = reinterpret_cast<std::uintptr_t>(ts);
+        return ((h >> 4u) ^ (h >> 10u)) & 63u;
+    }
+
     struct Chunk {
         std::array<IEffect, kChunkSize> slots;
     };
@@ -660,6 +742,11 @@ private:
         chunks_.clear();
         lifetime_by_blueprint_.clear();
         effect_bp_cache_.clear();
+        ts_bp_cache_.fill({});
+        ts_bp_cache_epoch_ = 0;
+        ts_decal_str_cache_.fill({});
+        ts_decal_str_epoch_ = 0;
+        current_decal_slab_.reset();
         bp_cache_store_tag_ = nullptr;
         bp_cache_store_count_ = 0;
     }
@@ -736,6 +823,11 @@ private:
         lifetime_by_blueprint_; ///< lookup cache only
     std::unordered_map<std::string, CachedEffectBlueprint, SvHash, SvEqual>
         effect_bp_cache_;                      ///< transient lookup cache for Create*Emitter/Trail
+    std::array<TsBpSlot, 64> ts_bp_cache_{};   ///< transient TString* L1 effect bp cache
+    u64 ts_bp_cache_epoch_ = 0;                ///< transient gc_epoch guard for ts_bp_cache_
+    std::array<TsStrSlot, 64> ts_decal_str_cache_{}; ///< transient TString* L1 decal string cache
+    u64 ts_decal_str_epoch_ = 0; ///< transient gc_epoch guard for ts_decal_str_cache_
+    std::shared_ptr<DecalSlab> current_decal_slab_; ///< transient 256-entry aliasing DecalSpec slab
     const void* bp_cache_store_tag_ = nullptr; ///< transient cache guard
     size_t bp_cache_store_count_ = 0;          ///< transient cache guard
     u32 next_id_ = 1;

@@ -484,6 +484,7 @@ void TextureCache::evict(const std::string& key) {
     if (it == cache_.end()) return;
     drop(it->second->image);
     cache_.erase(it);
+    ++epoch_;
 }
 
 void TextureCache::drop(AllocatedImage& image) {
@@ -550,6 +551,7 @@ void TextureCache::destroy(VkDevice device, VmaAllocator allocator) {
     }
     cache_.clear();
     failed_.clear();
+    ++epoch_;
     for (auto& [path, cube] : cubes_) {
         if (cube.view) vkDestroyImageView(device, cube.view, nullptr);
         if (cube.image) vmaDestroyImage(allocator, cube.image, cube.allocation);

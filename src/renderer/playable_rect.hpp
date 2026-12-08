@@ -38,6 +38,8 @@ public:
     bool hides(sim::EntityId id) const { return hidden_.count(id) != 0; }
 
     const std::optional<PlayableRect>& rect() const { return rect_; }
+    /// Monotonic counter incremented whenever apply() or clear() updates hidden_.
+    u64 generation() const { return generation_; }
 
     /// A new world: nothing hidden, nothing pending.
     void clear();
@@ -46,6 +48,7 @@ private:
     std::optional<PlayableRect> pending_;
     std::optional<PlayableRect> rect_;
     std::unordered_set<sim::EntityId> hidden_;
+    u64 generation_ = 0;
 };
 
 } // namespace osc::renderer

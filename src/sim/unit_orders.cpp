@@ -714,8 +714,8 @@ void Unit::begin_order(UnitCommand& cmd, SimContext& ctx) {
     // Moho's CUnitMoveTask constructor (ShouldUseCurrentCommandTargetPosition):
     // a factory-issued move that is the unit's last order settles its goal.
     if (cmd.type == CommandType::Move && cmd.from_factory && command_queue_.size() == 1 &&
-        !has_unit_state("TransportLoading") && !has_unit_state("Teleporting") &&
-        !has_unit_state("Guarding")) {
+        !has_unit_state(UnitState::TransportLoading) && !has_unit_state(UnitState::Teleporting) &&
+        !has_unit_state(UnitState::Guarding)) {
         const Vector3 dest{static_cast<f32>(std::lrint(cmd.target_pos.x)), cmd.target_pos.y,
                            static_cast<f32>(std::lrint(cmd.target_pos.z))};
         if (dest.x != 0 || dest.y != 0 || dest.z != 0) {
@@ -1058,7 +1058,8 @@ namespace {
 bool keeps_attack_without_weapon(const Unit& unit, const UnitCommand& cmd) {
     static const CategoryName kDirectFire{"DIRECTFIRE"};
     return cmd.form_attack || unit.has_category(kDirectFire) ||
-           (unit.motion_type() == "RULEUMT_SurfacingSub" && unit.layer() == "Sub");
+           (unit.motion_type_enum() == MotionType::SurfacingSub &&
+            unit.layer_enum() == UnitLayer::Sub);
 }
 
 } // namespace
@@ -1082,18 +1083,21 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
         command_queue_.pop_front();
         return OrderStep::Next;
     }
-    // Its longest weapon's range: a dying target's reach (Moho's
-    // VectorIsWithinAttackRange, any weapon's), and the guard leash's
-    f32 best_range = 0;
-    for (auto& w : weapons_) {
-        if (w->enabled && !w->fire_on_death && !w->manual_fire)
-            best_range = std::max(best_range, w->max_range);
-    }
     // Check distance to target
     f32 dx = target->position().x - position().x;
     f32 dz = target->position().z - position().z;
     f32 dist2 = dx * dx + dz * dz;
-    f32 range2 = best_range * best_range;
+    // Its longest weapon's range: only needed for dying targets or un-armed guard/patrol leashes.
+    f32 range2 = 0.0f;
+    if (dead || ((cmd.from_guard || cmd.from_patrol) && !cmd.leash_armed && !cmd.engaged)) {
+        f32 best_range = 0.0f;
+        for (const auto& w : weapons_) {
+            if (w->enabled && !w->fire_on_death && !w->manual_fire) {
+                best_range = std::max(best_range, w->max_range);
+            }
+        }
+        range2 = best_range * best_range;
+    }
     if (dead) {
         if (cmd.engaged) {
             end_attack_run(*this);
@@ -1226,7 +1230,7 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
     // reach or its EngageDistance, makes its runs: Moho's attack task hands
     // the target to the attacker and CalcMoveAir flies the combat tactics
     // from then on. It never parks at range.
-    if (air_combat_rules_.winged && layer_ == "Air" && ctx.sim) {
+    if (air_combat_rules_.winged && layer_enum() == UnitLayer::Air && ctx.sim) {
         const f32 engage_distance = air_combat_rules_.engage_distance;
         if (!cmd.engaged && (in_reach || dist2 < engage_distance * engage_distance)) {
             ask_attacker();
@@ -1262,8 +1266,8 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
             // (asked again: engage's scripts may have switched a weapon off)
             const Weapon* const circling = target_weapon(*this, *target, ctx.sim);
             around.weapon_radius = circling ? circling->max_range : 0.0f;
-            around.target_in_air =
-                target->is_unit() && static_cast<const Unit*>(target)->layer() == "Air";
+            around.target_in_air = target->is_unit() &&
+                                   static_cast<const Unit*>(target)->layer_enum() == UnitLayer::Air;
             set_course({.kind = AirCourse::Kind::Circle, .around = around});
             return OrderStep::Hold;
         }
@@ -1277,8 +1281,9 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
             goal.x += cmd.slot_offset.x;
             goal.z += cmd.slot_offset.z;
         }
+        static const CategoryName kMobile{"MOBILE"};
         const bool mobile =
-            target->is_unit() && static_cast<const Unit*>(target)->has_category("MOBILE");
+            target->is_unit() && static_cast<const Unit*>(target)->has_category(kMobile);
         if (can_fly()) {
             if (!navigator_.is_moving() || navigator_.goal().x != goal.x ||
                 navigator_.goal().z != goal.z) {
@@ -1431,7 +1436,7 @@ OrderStep Unit::order_attack_ground(UnitCommand& cmd, SimContext& ctx) {
     // A winged aircraft flies at the point and, within its weapon's reach or
     // its EngageDistance, makes its runs over it. With no weapon that can
     // hit it, the order ends there (the attacker can't attack it).
-    if (air_combat_rules_.winged && layer_ == "Air" && ctx.sim) {
+    if (air_combat_rules_.winged && layer_enum() == UnitLayer::Air && ctx.sim) {
         const f32 engage_distance = air_combat_rules_.engage_distance;
         const bool reached = (weapon && weapon->in_firing_range(*this, at)) ||
                              dist2 < engage_distance * engage_distance;
@@ -2095,7 +2100,7 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, f64 dt, SimContext& ctx) {
                 economy_.reclaim_mass = costs.mass * static_cast<f64>(reclaim_rate_);
                 economy_.reclaim_energy = costs.energy * static_cast<f64>(reclaim_rate_);
             }
-            set_unit_state("Reclaiming", true);
+            set_unit_state(UnitState::Reclaiming, true);
             // (after its script's GetReclaimCosts, as the task's Processing state)
             reclaimed = registry.find(cmd.target_id);
             if (reclaimed && !reclaimed->destroyed()) {
@@ -2114,7 +2119,7 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, f64 dt, SimContext& ctx) {
         if (!reclaim_arm_ready(*reclaimed)) {
             return OrderStep::Hold;
         }
-        set_unit_state("Reclaiming", true);
+        set_unit_state(UnitState::Reclaiming, true);
         // Each tick it wears the unit down, the task makes it its focus
         // (Unit::SetFocusEntity in CUnitReclaimTask's Starting state):
         // OnAssignedFocusEntity, before the unit loses its health.
@@ -2312,7 +2317,7 @@ OrderStep Unit::order_silo_assist(UnitCommand& cmd, f64 dt, SimContext& ctx, f32
             command_queue_.pop_front();
             return OrderStep::Next;
         }
-        set_unit_state("Repairing", true);
+        set_unit_state(UnitState::Repairing, true);
     }
     if (!paused_ && (silo.destroyed() || !silo.silo_building())) {
         end_silo_assist(ctx.L, ctx.registry);
@@ -2386,7 +2391,7 @@ OrderStep Unit::order_repair_construction(UnitCommand& cmd, f64 dt, SimContext& 
             return OrderStep::Gone;
         }
         if (build_repairs_ && build_target_id_ == tid) {
-            set_unit_state("Repairing", true);
+            set_unit_state(UnitState::Repairing, true);
         }
     }
     // It builds alongside any builder; whoever completes it finishes it
@@ -2462,7 +2467,8 @@ OrderStep Unit::order_capture(UnitCommand& cmd, f64 /*dt*/, SimContext& ctx) {
             if (effective_speed() <= 0) return end();
             cmd.approached = true;
             const Vector3 place = capture_place(tunit, ctx);
-            if (!has_category("AIR")) {
+            static const CategoryName kAir{"AIR"};
+            if (!has_category(kAir)) {
                 reserve_for_order(cmd.command_id, place, ctx.sim);
             }
             set_path_goal(place, ctx);
@@ -2546,9 +2552,12 @@ void Unit::validate_rally_orders(SimContext& ctx) {
         const Entity* e = ctx.registry.find(order.target_id);
         const auto* target =
             e && e->is_unit() && !e->destroyed() ? static_cast<const Unit*>(e) : nullptr;
+        static const CategoryName kFerryBeacon{"FERRYBEACON"};
+        static const CategoryName kTransportation{"TRANSPORTATION"};
+        static const CategoryName kAirStaging{"AIRSTAGINGPLATFORM"};
         return !target ||
-               !(target->has_category("FERRYBEACON") || target->has_category("TRANSPORTATION") ||
-                 target->has_category("AIRSTAGINGPLATFORM"));
+               !(target->has_category(kFerryBeacon) || target->has_category(kTransportation) ||
+                 target->has_category(kAirStaging));
     });
     set_up_initial_rally(ctx.L, ctx.sim);
 }
@@ -2572,7 +2581,9 @@ void Unit::hand_over_rally_orders(EntityId built_id, EntityId rally_id, SimConte
     auto& built = static_cast<Unit&>(*built_entity);
     auto& rally = static_cast<Unit&>(*rally_entity);
     // Aircraft and ships don't take a rally order to board a transport.
-    const bool air_or_naval = built.has_category("AIR") || built.has_category("NAVAL");
+    static const CategoryName kAir{"AIR"};
+    static const CategoryName kNaval{"NAVAL"};
+    const bool air_or_naval = built.has_category(kAir) || built.has_category(kNaval);
     for (const UnitCommand& order : rally.rally_orders()) {
         if (order.type == CommandType::TransportLoad && air_or_naval) continue;
         built.command_queue_.push_back(order);
@@ -2660,17 +2671,27 @@ std::optional<OrderStep> Unit::guard_look(UnitCommand& cmd, const Unit* guarded,
         (weapon->ignore_if_disabled && !weapon->enabled)) {
         return std::nullopt;
     }
-    const u32 enemy_mask = ctx.sim->enemy_army_mask(own_army);
-    const auto keep = [&](const Entity& e) {
-        return weapon->passes_enemy_filters(*this, static_cast<const Unit&>(e), ctx.sim,
-                                            ctx.registry);
-    };
-    thread_local std::vector<Entity*> candidates;
-    ctx.registry.units_in_radius_for_armies_into(position().x, position().z, guard_scan_radius_,
-                                                 enemy_mask, /*include_overflow=*/true, candidates,
-                                                 keep);
-    Entity* enemy = weapon->find_best_enemy_filtered(*this, candidates, guard_scan_radius_, false,
-                                                     ctx.sim, ctx.registry);
+    Entity* enemy = nullptr;
+    if (const SpeculativeOrderPlan* plan = speculative_order_plan();
+        plan && plan->entry && plan->world_epoch &&
+        *plan->world_epoch == plan->snapshot_world_epoch && plan->entry->unit == this &&
+        !plan->entry->is_patrol && plan->entry->command_id == cmd.command_id &&
+        owner_weapon_epoch() == plan->entry->owner_epoch &&
+        weapon->query_digest() == plan->entry->weapon_digest) {
+        enemy = plan->entry->best_id ? ctx.registry.find(plan->entry->best_id) : nullptr;
+    } else {
+        const u32 enemy_mask = ctx.sim->enemy_army_mask(own_army);
+        const auto keep = [&](const Entity& e) {
+            return weapon->passes_enemy_filters(*this, static_cast<const Unit&>(e), ctx.sim,
+                                                ctx.registry);
+        };
+        thread_local std::vector<Entity*> candidates;
+        ctx.registry.units_in_radius_for_armies_into(position().x, position().z, guard_scan_radius_,
+                                                     enemy_mask, /*include_overflow=*/true,
+                                                     candidates, keep);
+        enemy = weapon->find_best_enemy_filtered(*this, candidates, guard_scan_radius_, false,
+                                                 ctx.sim, ctx.registry);
+    }
     if (!enemy) return std::nullopt;
     // Moho's SetEnemy: its attack task above the guard's, the fight
     // leashed to what it guards.
@@ -3024,7 +3045,7 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
                         return OrderStep::Gone;
                     }
                     if (build_target_id_ == target_build_id) {
-                        set_unit_state("Repairing", true);
+                        set_unit_state(UnitState::Repairing, true);
                     }
                 }
             }
@@ -3124,7 +3145,7 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
                         return OrderStep::Gone;
                     }
                     if (silo_assist_id_ == cmd.target_id) {
-                        set_unit_state("Repairing", true);
+                        set_unit_state(UnitState::Repairing, true);
                     }
                     if (target_unit->destroyed() || !target_unit->silo_building()) {
                         return OrderStep::Hold;
@@ -3334,8 +3355,9 @@ const Unit* Unit::guard_repair_reach(const UnitCommand& cmd, const Unit& target,
         return &target;
     }
     const Entity* creator = registry.find(target.creator_id());
+    static const CategoryName kFactory{"FACTORY"};
     if (!creator || creator->destroyed() || !creator->is_unit() ||
-        !static_cast<const Unit*>(creator)->has_category("FACTORY")) {
+        !static_cast<const Unit*>(creator)->has_category(kFactory)) {
         return &target;
     }
     return static_cast<const Unit*>(creator);
@@ -3610,7 +3632,8 @@ OrderStep Unit::guard_follow(const Unit& target, bool working,
         return OrderStep::Hold;
     }
     if (!working && !destroyed() && in_registry()) {
-        const f32 follow = has_category("ENGINEER") ? 2 * max_build_distance_ : 10.0f;
+        static const CategoryName kEngineer{"ENGINEER"};
+        const f32 follow = has_category(kEngineer) ? 2 * max_build_distance_ : 10.0f;
         const f32 gdx = target.position().x - position().x;
         const f32 gdz = target.position().z - position().z;
         if (gdx * gdx + gdz * gdz > follow * follow) {
@@ -3744,7 +3767,8 @@ bool Unit::reverse_load_makes_task(const UnitCommand& cmd, EntityRegistry& regis
     if (transport->has_category(kCarrier) || transport->is_staging_platform()) {
         return true;
     }
-    return !transport->has_category("TELEPORTATION") && transport->can_fly();
+    static const CategoryName kTeleportation{"TELEPORTATION"};
+    return !transport->has_category(kTeleportation) && transport->can_fly();
 }
 
 OrderStep Unit::order_reverse_load(UnitCommand& cmd, SimContext& ctx) {
@@ -3783,7 +3807,7 @@ OrderStep Unit::order_transport_load(UnitCommand& cmd, SimContext& ctx) {
             return order_refuel(cmd, ctx);
         }
         if (cmd.type == CommandType::Dock) {
-            set_unit_state("Refueling", false);
+            set_unit_state(UnitState::Refueling, false);
             command_queue_.pop_front();
             return OrderStep::Next;
         }
@@ -3813,7 +3837,7 @@ OrderStep Unit::order_transport_pickup(UnitCommand& cmd, SimContext& ctx) {
         return OrderStep::Next;
     };
     if (pickup_phase_ == PickupPhase::None) {
-        set_unit_state("TransportLoading", true);
+        set_unit_state(UnitState::TransportLoading, true);
         call_lua_method(L, "OnStartTransportLoading");
         if (destroyed() || !in_registry()) return OrderStep::Gone;
         pickup_phase_ = PickupPhase::Holding;
@@ -4016,7 +4040,7 @@ void Unit::finish_pickup(bool completed, lua_State* L) {
     pickup_phase_ = PickupPhase::None;
     pickup_ticks_ = 0;
     call_lua_method(L, "OnStopTransportLoading");
-    set_unit_state("TransportLoading", false);
+    set_unit_state(UnitState::TransportLoading, false);
     if (!completed && !destroyed() && in_registry()) call_lua_method(L, "OnTransportAborted");
 }
 
@@ -4047,7 +4071,7 @@ bool Unit::hover_low(f64 dt, SimContext& ctx) {
         return true;
     }
     if (current_altitude_ > transport_hover_height_) {
-        set_unit_state("MovingDown", true);
+        set_unit_state(UnitState::MovingDown, true);
         set_vert_event("Down", ctx.L);
         if (destroyed() || !in_registry()) {
             return false;
@@ -4057,7 +4081,7 @@ bool Unit::hover_low(f64 dt, SimContext& ctx) {
     if (current_altitude_ != transport_hover_height_) {
         return false;
     }
-    set_unit_state("MovingDown", false);
+    set_unit_state(UnitState::MovingDown, false);
     set_vert_event("Hover", ctx.L);
     return !destroyed() && in_registry();
 }
@@ -4245,10 +4269,10 @@ bool Unit::cargo_aboard(const std::vector<EntityId>& ids) const {
 Unit::UnloadStep Unit::unload_at(Vector3 at, const std::vector<EntityId>& ids, SimContext& ctx) {
     if (!cargo_aboard(ids)) {
         end_land_goal(ctx.sim, true);
-        set_unit_state("TransportUnloading", false);
+        set_unit_state(UnitState::TransportUnloading, false);
         return UnloadStep::Done;
     }
-    set_unit_state("TransportUnloading", true);
+    set_unit_state(UnitState::TransportUnloading, true);
     if (is_air_unit()) {
         if (!reach_land_goal(at, ctx)) {
             return UnloadStep::Holding;
@@ -4275,7 +4299,7 @@ Unit::UnloadStep Unit::unload_at(Vector3 at, const std::vector<EntityId>& ids, S
     }
     if (destroyed() || !in_registry()) return UnloadStep::Gone;
     end_land_goal(ctx.sim, true);
-    set_unit_state("TransportUnloading", false);
+    set_unit_state(UnitState::TransportUnloading, false);
     return UnloadStep::Done;
 }
 
@@ -4306,7 +4330,7 @@ OrderStep Unit::order_staging_release(UnitCommand& cmd, SimContext& ctx) {
             unit->push_command(move, true);
         }
     }
-    set_unit_state("TransportUnloading", false);
+    set_unit_state(UnitState::TransportUnloading, false);
     if (!command_queue_.empty() && &command_queue_.front() == &cmd &&
         command_queue_.front().command_id == order_id)
         command_queue_.pop_front();
@@ -4482,7 +4506,7 @@ void Unit::donate_sacrifice(Unit& target, lua_State* L) {
 namespace {
 
 bool sacrifice_upgrading(const Unit& u) {
-    return u.has_unit_state("Upgrading") || u.is_enhancing() ||
+    return u.has_unit_state(UnitState::Upgrading) || u.is_enhancing() ||
            (!u.command_queue().empty() && u.command_queue().front().type == CommandType::Upgrade);
 }
 
@@ -4538,7 +4562,8 @@ OrderStep Unit::order_sacrifice(UnitCommand& cmd, SimContext& ctx) {
         Unit* go_to = target;
         Unit* creator =
             target->is_being_built() ? live_unit(registry, target->creator_id()) : nullptr;
-        if (creator && creator->has_category("FACTORY")) {
+        static const CategoryName kFactory{"FACTORY"};
+        if (creator && creator->has_category(kFactory)) {
             go_to = creator;
         } else if (sacrifice_upgrading(*target)) {
             if (Unit* next = live_unit(registry, target->build_target_id())) {
@@ -4647,7 +4672,7 @@ OrderStep Unit::order_ferry(UnitCommand& cmd, SimContext& ctx) {
         ferry_leg_set_ = false;
         ferry_for_ = beacon_id;
     }
-    set_unit_state("Ferrying", true);
+    set_unit_state(UnitState::Ferrying, true);
     const Vector3 home = registry.find(beacon_id)->position();
     i32 route = 0;
     while (route < static_cast<i32>(command_queue_.size()) &&
@@ -4700,7 +4725,7 @@ OrderStep Unit::order_ferry(UnitCommand& cmd, SimContext& ctx) {
             registry.for_each_army_unit(army(), [&](Unit& u) {
                 if (room <= 0 || u.destroyed() || u.is_dying() || u.transport_id() ||
                     u.command_queue().empty() || !u.has_category(kLand) ||
-                    !u.has_unit_state("WaitForFerry")) {
+                    !u.has_unit_state(UnitState::WaitForFerry)) {
                     return;
                 }
                 if (u.has_category(kCommand) && !has_category(kCanTransportCommander)) return;
@@ -4786,7 +4811,7 @@ OrderStep Unit::order_wait_for_ferry(UnitCommand& cmd, SimContext& ctx) {
     // (assigned_id), and it boards as for a load order.
     const Entity* beacon = registry.find(cmd.target_id);
     if (!beacon || beacon->destroyed()) {
-        set_unit_state("WaitForFerry", false);
+        set_unit_state(UnitState::WaitForFerry, false);
         release_navigator(); // its walk to the beacon ends too
         command_queue_.pop_front();
         return OrderStep::Next;
@@ -4805,7 +4830,7 @@ OrderStep Unit::order_wait_for_ferry(UnitCommand& cmd, SimContext& ctx) {
             const f32 ldz = ferry->position().z - position().z;
             if (ldx * ldx + ldz * ldz <= load_range * load_range) {
                 abort_move();
-                set_unit_state("WaitForFerry", false);
+                set_unit_state(UnitState::WaitForFerry, false);
                 attach_to_transport(ferry, registry, L);
                 command_queue_.pop_front();
                 return OrderStep::Next;
@@ -4822,9 +4847,10 @@ OrderStep Unit::order_wait_for_ferry(UnitCommand& cmd, SimContext& ctx) {
     constexpr f32 wait_range = 4.0f;
     const f32 bdx = beacon->position().x - position().x;
     const f32 bdz = beacon->position().z - position().z;
-    if (has_unit_state("WaitForFerry") || bdx * bdx + bdz * bdz <= wait_range * wait_range) {
+    if (has_unit_state(UnitState::WaitForFerry) ||
+        bdx * bdx + bdz * bdz <= wait_range * wait_range) {
         abort_move();
-        set_unit_state("WaitForFerry", true);
+        set_unit_state(UnitState::WaitForFerry, true);
         return OrderStep::Hold;
     }
     if (!navigator_.is_moving() && !navigator_.ended()) {
@@ -4832,7 +4858,7 @@ OrderStep Unit::order_wait_for_ferry(UnitCommand& cmd, SimContext& ctx) {
     }
     if (!nav_update() && effective_speed() > 0 && navigator_.status() == Navigator::Status::Idle) {
         // As near as it gets.
-        set_unit_state("WaitForFerry", true);
+        set_unit_state(UnitState::WaitForFerry, true);
     }
     return OrderStep::Hold;
 }

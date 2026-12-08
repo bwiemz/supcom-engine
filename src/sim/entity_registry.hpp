@@ -193,6 +193,8 @@ public:
     /// GetReclaimablesInRect). init_spatial_grid sizes them.
     CollisionCells& collision_cells() { return cells_; }
     const CollisionCells& collision_cells() const { return cells_; }
+    /// Prop-free 16u spatial grid for projectile and collision-beam line queries.
+    const LineColliderGrid& line_colliders() const { return line_colliders_; }
     /// Commit every entity's move, in id order (Moho's AdvanceCoords over its coordinate list).
     void advance_coords();
     /// Record an entity whose pending/last transform or velocity needs advance_coords().
@@ -653,6 +655,12 @@ private:
     /// High 12 bits (moho >> 20) select a bucket in O(1); low 20 bits index slots directly.
     class MohoIdTable {
     public:
+        static constexpr u32 kNoSlot = ~u32{0};
+        struct GridSlots {
+            u32 grid = kNoSlot;
+            u32 unit = kNoSlot;
+        };
+
         EntityId find_id(u32 moho) const noexcept {
             if (prefix_to_bucket_.empty()) return EntityId{};
             const u16 bi = prefix_to_bucket_[moho >> 20];
@@ -665,17 +673,8 @@ private:
         bool contains(u32 moho) const noexcept { return static_cast<bool>(find_id(moho)); }
 
         EntityId& operator[](u32 moho) {
-            if (prefix_to_bucket_.empty()) {
-                prefix_to_bucket_.assign(kPrefixCount, kNoBucket);
-            }
-            const u32 prefix = moho >> 20;
-            u16 bi = prefix_to_bucket_[prefix];
-            if (bi == kNoBucket) {
-                bi = static_cast<u16>(buckets_.size());
-                prefix_to_bucket_[prefix] = bi;
-                buckets_.push_back({prefix, {}});
-            }
-            auto& slots = buckets_[bi].slots;
+            Bucket& bucket = ensure_bucket(moho >> 20);
+            auto& slots = bucket.slots;
             const u32 idx = moho & 0xFFFFFu;
             if (idx >= slots.size()) {
                 const size_t needed = static_cast<size_t>(idx) + 1;
@@ -685,6 +684,35 @@ private:
                 slots.resize(needed);
             }
             return slots[idx];
+        }
+
+        void set_grid_slots(u32 moho, u32 grid_slot, u32 unit_slot) {
+            Bucket& bucket = ensure_bucket(moho >> 20);
+            auto& gslots = bucket.grid_slots;
+            const u32 idx = moho & 0xFFFFFu;
+            if (idx >= gslots.size()) {
+                const size_t needed = static_cast<size_t>(idx) + 1;
+                if (needed > gslots.capacity()) {
+                    gslots.reserve(std::max(needed, std::max<size_t>(gslots.capacity() * 2, 64)));
+                }
+                gslots.resize(needed);
+            }
+            gslots[idx] = {grid_slot, unit_slot};
+        }
+
+        GridSlots* find_grid_slots(u32 moho) noexcept {
+            if (prefix_to_bucket_.empty()) return nullptr;
+            const u16 bi = prefix_to_bucket_[moho >> 20];
+            if (bi == kNoBucket) return nullptr;
+            auto& gslots = buckets_[bi].grid_slots;
+            const u32 idx = moho & 0xFFFFFu;
+            return idx < gslots.size() ? &gslots[idx] : nullptr;
+        }
+
+        void clear_grid_slots() noexcept {
+            for (auto& b : buckets_) {
+                b.grid_slots.clear();
+            }
         }
 
         void erase(u32 moho) noexcept {
@@ -712,7 +740,21 @@ private:
         struct Bucket {
             u32 prefix = 0;
             std::vector<EntityId> slots;
+            std::vector<GridSlots> grid_slots;
         };
+
+        Bucket& ensure_bucket(u32 prefix) {
+            if (prefix_to_bucket_.empty()) {
+                prefix_to_bucket_.assign(kPrefixCount, kNoBucket);
+            }
+            u16 bi = prefix_to_bucket_[prefix];
+            if (bi == kNoBucket) {
+                bi = static_cast<u16>(buckets_.size());
+                prefix_to_bucket_[prefix] = bi;
+                buckets_.push_back({prefix, {}, {}});
+            }
+            return buckets_[bi];
+        }
 
         std::vector<u16> prefix_to_bucket_;
         std::vector<Bucket> buckets_;
@@ -881,8 +923,12 @@ private:
     mutable bool jammer_units_dirty_ = false;
     mutable std::vector<EntityId> dirty_blips_;
     mutable std::array<std::vector<EntityId>, kReconVisArmies> gone_recon_entities_;
-    mutable std::vector<Entity*> dirty_coords_;
-    mutable std::vector<Entity*> dirty_coords_batch_;
+    struct DirtyCoordEntry {
+        u64 seq = 0;
+        Entity* entity = nullptr;
+    };
+    mutable std::vector<DirtyCoordEntry> dirty_coords_;
+    mutable std::vector<DirtyCoordEntry> dirty_coords_batch_;
     mutable bool dirty_coords_all_ = false;
     mutable bool dirty_coords_has_dead_ = false;
     mutable u64 static_prop_gen_ = 0;

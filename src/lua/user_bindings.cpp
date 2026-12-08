@@ -72,6 +72,7 @@
 
 extern "C" {
 #include <lauxlib.h>
+#include <lhost.h>
 #include <lua.h>
 }
 
@@ -469,6 +470,7 @@ static int worldview_Register(lua_State* L) {
 
 /// A vector's three numbers ({x, y, z}, as SCR_ToLua writes one).
 static bool read_vec3(lua_State* L, int idx, f32 out[3]) {
+    if (lua_read_vec3(L, idx, out)) return true;
     if (!lua_istable(L, idx)) return false;
     bool ok = true;
     for (int i = 0; i < 3; ++i) {

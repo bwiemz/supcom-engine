@@ -4,6 +4,7 @@
 #include "core/dmath.hpp"
 #include "map/pathfinding_grid.hpp"
 #include "sim/collision.hpp"
+#include "sim/collision_cells.hpp"
 #include "sim/entity_registry.hpp"
 #include "sim/flight_math.hpp"
 #include "sim/navigator.hpp"
@@ -90,7 +91,7 @@ bool steers_moho(const Unit& u) {
 }
 
 bool can_fly(const Unit& u) {
-    return u.motion_type() == "RULEUMT_Air";
+    return u.motion_type_enum() == MotionType::Air;
 }
 bool moving(const Unit& u) {
     return u.navigator().busy();
@@ -710,10 +711,10 @@ void resolve_moho(SimState& sim, Unit& owner) {
 /// Moho's unit half of CUnitMotion::ProcessSurfaceCollisionFromLastMove and
 /// Sim::DoCollisionsFor (FAF 0x00597CD0): the units its box overlaps are pushed apart,
 /// the push shared by their masses.
-void collide_moho_units(SimState& sim, Unit& owner) {
-    if (!owner.has_motion() || owner.is_air_unit() || owner.layer() == "Sub" || owner.is_dying() ||
-        owner.is_being_built() || owner.parent_entity_id() || can_fly(owner) || owner.pushed() ||
-        owner.is_naval() || owner.destroyed()) {
+void collide_moho_units(SimState& sim, Unit& owner, bool allow_cells_fast_path) {
+    if (!owner.has_motion() || owner.is_air_unit() || owner.layer_enum() == UnitLayer::Sub ||
+        owner.is_dying() || owner.is_being_built() || owner.parent_entity_id() || can_fly(owner) ||
+        owner.pushed() || owner.is_naval() || owner.destroyed()) {
         return;
     }
     const Vector3& ov = owner.motion_velocity();
@@ -739,37 +740,123 @@ void collide_moho_units(SimState& sim, Unit& owner) {
     std::array<Hit, 16> small_hits{};
     size_t small_count = 0;
     std::vector<Hit> extra_hits;
-    sim.entity_registry().any_unit_collider(
-        box.centre.x - reach_x, box.centre.z - reach_z, box.centre.x + reach_x,
-        box.centre.z + reach_z, [&](const Entity& e) {
-            if (&e == &owner || e.destroyed()) return false;
-            if (e.collision_shape().type != CollisionShapeType::BOX) return false;
-            const auto& c = static_cast<const Unit&>(e);
-            if (ignored_fast(owner_ctx, c) || c.is_air_unit()) return false;
-            // Two on one order work together: none of them pushes (short-circuits before later
-            // hits while preserving all earlier hits in exact unit_cells_ visit order).
-            const bool same_order = owner_order != 0 && !c.command_queue().empty() &&
-                                    c.command_queue().front().command_id == owner_order;
-            if (!same_order) {
-                if (!c.is_mobile()) return false;
-                if (owner_fl != 0 && c.army() == owner_ctx.army && !attacking(c) &&
-                    formation_layer(c) == owner_fl) {
+
+    const f32 lo_x = box.centre.x - reach_x;
+    const f32 lo_z = box.centre.z - reach_z;
+    const f32 hi_x = box.centre.x + reach_x;
+    const f32 hi_z = box.centre.z + reach_z;
+
+    const auto visit_fallback = [&](const Entity& e) {
+        if (&e == &owner || e.destroyed()) return false;
+        if (e.collision_shape().type != CollisionShapeType::BOX) return false;
+        const auto& c = static_cast<const Unit&>(e);
+        if (ignored_fast(owner_ctx, c) || c.is_air_unit()) return false;
+        // Two on one order work together: none of them pushes (short-circuits before later
+        // hits while preserving all earlier hits in exact unit_cells_ visit order).
+        const bool same_order = owner_order != 0 && !c.command_queue().empty() &&
+                                c.command_queue().front().command_id == owner_order;
+        if (!same_order) {
+            if (!c.is_mobile()) return false;
+            if (owner_fl != 0 && c.army() == owner_ctx.army && !attacking(c) &&
+                formation_layer(c) == owner_fl) {
+                return false;
+            }
+        }
+        const auto shape = collision_box(e);
+        if (!shape) return false; // shortcut: a sphere's contact is left out
+        const auto contact = box_contact(*shape, box);
+        if (!contact || contact->depth < 0.001f) return false;
+        if (same_order) return true;
+        const Hit h{const_cast<Unit*>(&c), contact->depth};
+        if (small_count < small_hits.size()) {
+            small_hits[small_count++] = h;
+        } else {
+            extra_hits.push_back(h);
+        }
+        return false;
+    };
+
+    // Bit-exact 4x4 CollisionCells 0/1-hit fast path:
+    // - Guarded by interior map bounds + !has_unindexed_units() + exact COLLIDER_REACH envelope
+    //   (matching unit_blocking.cpp:134-165 and entity_registry.cpp:1328-1354).
+    // - 0 hits: return immediately; 1 non-same_order non-large-collider hit: apply directly
+    //   (visit order is mathematically unique).
+    // - >=2 hits, any same_order hit, or any large_collider hit: fall back to any_unit_collider
+    //   so unit_cells_ visit order, same_order short-circuit, and RNG draws stay 100% bit-exact.
+    bool ran_fast = false;
+    bool need_fallback = !allow_cells_fast_path;
+    const CollisionCells& cells = sim.entity_registry().collision_cells();
+    if (!need_fallback && cells.initialized() && !cells.has_unindexed_units() &&
+        std::isfinite(lo_x) && std::isfinite(lo_z) && std::isfinite(hi_x) && std::isfinite(hi_z)) {
+        const f32 world_w = static_cast<f32>(cells.width() << 2);
+        const f32 world_h = static_cast<f32>(cells.height() << 2);
+        if (lo_x > 0.0f && lo_z > 0.0f && hi_x < world_w && hi_z < world_h) {
+            const i32 min_cx = std::max(0, (static_cast<i32>(std::floor(lo_x)) - 1) >> 2);
+            const i32 min_cz = std::max(0, (static_cast<i32>(std::floor(lo_z)) - 1) >> 2);
+            const i32 max_cx =
+                std::min(cells.width(), (static_cast<i32>(std::ceil(hi_x)) + 4) >> 2);
+            const i32 max_cz =
+                std::min(cells.height(), (static_cast<i32>(std::ceil(hi_z)) + 4) >> 2);
+            ran_fast = true;
+            if (max_cx > min_cx && max_cz > min_cz) {
+                const CollisionCells::Rect rect{
+                    static_cast<u16>(min_cx),
+                    static_cast<u16>(min_cz),
+                    static_cast<u16>(max_cx - min_cx),
+                    static_cast<u16>(max_cz - min_cz),
+                };
+                const auto near = [&](const Entity& e, f32 reach) {
+                    const Vector3& p = e.position();
+                    return p.x >= lo_x - reach && p.x <= hi_x + reach && p.z >= lo_z - reach &&
+                           p.z <= hi_z + reach;
+                };
+                cells.for_each_in_rect(rect, true, false, false, [&](Entity& e) -> bool {
+                    if (&e == &owner || e.destroyed() || !e.in_registry()) return false;
+                    if (e.collision_shape().type != CollisionShapeType::BOX) return false;
+                    const bool is_large = e.shape_reach() > EntityRegistry::COLLIDER_REACH;
+                    if (is_large) {
+                        if (!near(e, e.shape_reach())) return false;
+                    } else {
+                        if (!near(e, EntityRegistry::COLLIDER_REACH)) return false;
+                        const Quaternion& q = e.orientation();
+                        const f32 norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+                        const f32 reach = e.shape_reach() * 1.01f + 0.01f;
+                        if (std::abs(norm - 1.0f) <= 1e-3f &&
+                            reach < EntityRegistry::COLLIDER_REACH && !near(e, reach)) {
+                            return false;
+                        }
+                    }
+                    const auto& c = static_cast<const Unit&>(e);
+                    if (ignored_fast(owner_ctx, c) || c.is_air_unit()) return false;
+                    const bool same_order = owner_order != 0 && !c.command_queue().empty() &&
+                                            c.command_queue().front().command_id == owner_order;
+                    if (!same_order) {
+                        if (!c.is_mobile()) return false;
+                        if (owner_fl != 0 && c.army() == owner_ctx.army && !attacking(c) &&
+                            formation_layer(c) == owner_fl) {
+                            return false;
+                        }
+                    }
+                    const auto shape = collision_box(e);
+                    if (!shape) return false;
+                    const auto contact = box_contact(*shape, box);
+                    if (!contact || contact->depth < 0.001f) return false;
+                    if (same_order || is_large || small_count >= 1) {
+                        need_fallback = true;
+                        return true;
+                    }
+                    small_hits[small_count++] = Hit{const_cast<Unit*>(&c), contact->depth};
                     return false;
-                }
+                });
             }
-            const auto shape = collision_box(e);
-            if (!shape) return false; // shortcut: a sphere's contact is left out
-            const auto contact = box_contact(*shape, box);
-            if (!contact || contact->depth < 0.001f) return false;
-            if (same_order) return true;
-            const Hit h{const_cast<Unit*>(&c), contact->depth};
-            if (small_count < small_hits.size()) {
-                small_hits[small_count++] = h;
-            } else {
-                extra_hits.push_back(h);
-            }
-            return false;
-        });
+        }
+    }
+
+    if (!ran_fast || need_fallback) {
+        small_count = 0;
+        extra_hits.clear();
+        sim.entity_registry().any_unit_collider(lo_x, lo_z, hi_x, hi_z, visit_fallback);
+    }
     if (small_count == 0) return;
     const f32 owner_mass = owner.load_metric();
     const f32 speed = std::sqrt(ov.x * ov.x + ov.y * ov.y + ov.z * ov.z);
@@ -1057,8 +1144,8 @@ bool same_formation_layer(const Unit& a, const Unit& b) {
 }
 
 bool outranks(const Unit& a, const Unit& b) {
-    if (a.immobile() || a.has_unit_state("Upgrading")) return true;
-    if (b.immobile() || b.has_unit_state("Upgrading")) return false;
+    if (a.immobile() || a.has_unit_state(UnitState::Upgrading)) return true;
+    if (b.immobile() || b.has_unit_state(UnitState::Upgrading)) return false;
     if (a.is_naval() != b.is_naval()) return a.is_naval();
     // One that paths through structures goes first.
     const bool a_ignores = (a.footprint().flags & blueprints::kFootprintIgnoreStructures) != 0;
@@ -1117,7 +1204,11 @@ void steer_units(SimState& sim, const std::vector<EntityId>& ids) {
 }
 
 void collide_units(SimState& sim, Unit& u) {
-    collide_moho_units(sim, u);
+    collide_moho_units(sim, u, true);
+}
+
+void collide_units_via_grid(SimState& sim, Unit& u) {
+    collide_moho_units(sim, u, false);
 }
 
 void note_platform_candidates(SimState& sim, Unit& owner) {
@@ -1129,8 +1220,8 @@ void note_platform_candidates(SimState& sim, Unit& owner) {
         return;
     }
     std::vector<EntityId> met;
-    if (owner.layer() != "Air" && owner.layer() != "Sub" && !owner.is_dying() &&
-        !owner.parent_entity_id() && !can_fly(owner) && !owner.pushed()) {
+    if (owner.layer_enum() != UnitLayer::Air && owner.layer_enum() != UnitLayer::Sub &&
+        !owner.is_dying() && !owner.parent_entity_id() && !can_fly(owner) && !owner.pushed()) {
         const OrientedBox box =
             oriented_box(owner.position(), owner.orientation(),
                          {owner.size_x() * 0.5f, owner.size_y(), owner.size_z() * 0.5f});

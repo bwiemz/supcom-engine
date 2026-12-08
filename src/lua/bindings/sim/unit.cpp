@@ -109,6 +109,20 @@ static int unit_PlayUnitSound(lua_State* L) {
     if (!e || e->destroyed()) { lua_pushboolean(L, 0); return 1; }
     if (!lookup_blueprint_audio(L, e, 2)) { lua_pushboolean(L, 0); return 1; }
 
+    const char* bank_p = nullptr;
+    const char* cue_p = nullptr;
+    const char* lod_p = nullptr;
+    size_t bank_len = 0, cue_len = 0, lod_len = 0;
+    if (lua_read_sound_table(L, lua_gettop(L), &bank_p, &bank_len, &cue_p, &cue_len, &lod_p,
+                             &lod_len)) {
+        std::string bank(bank_p, bank_len);
+        std::string cue(cue_p, cue_len);
+        std::string lod = (lod_p && lod_len > 0) ? std::string(lod_p, lod_len) : std::string{};
+        lua_pop(L, 3);
+        request_world_sound(L, *e, std::move(bank), std::move(cue), std::move(lod));
+        lua_pushboolean(L, 1);
+        return 1;
+    }
     std::string bank, cue, lod;
     const bool ok = extract_sound_table(L, lua_gettop(L), bank, cue, &lod);
     lua_pop(L, 3);

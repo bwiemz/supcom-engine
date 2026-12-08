@@ -205,8 +205,11 @@ void StateIO::save(StateWriter& w, const Entity& e) {
         w.i32v(c.bone);
     }
     // grid_cell_x_, grid_cell_z_, prop_cell_, registry_, registry_seq_, in_dirty_coords_,
-    // has_blip_cache_, in_dirty_blips_, has_recon_entry_, recon_gone_queued_:
-    // the registry's / recon's transient bookkeeping, rebuilt on load in build_intel_grids
+    // has_blip_cache_, in_dirty_blips_, has_recon_entry_, recon_gone_queued_,
+    // line_grid_gen_, line_grid_bucket_, line_grid_slot_, line_grid_owner_,
+    // aabb_center_offset_, aabb_half_extents_, blip_slot_, aabb_cache_valid_,
+    // aabb_y_reliable_, ori_norm_fixed_:
+    // the registry's / recon's / collider-grid's transient bookkeeping, rebuilt on load
     w.b(e.script_destroy_notified_);
     w.b(e.script_owns_death_);
     w.b(e.is_collision_beam_);
@@ -650,6 +653,8 @@ void StateIO::load(StateReader& r, CategoryExpr& c, int depth) {
 // ----------------------------------------------------------------- Weapon
 
 void StateIO::save(StateWriter& w, const Weapon& wp) {
+    // target_priorities_version_, cached_muzzle_bd_, cached_muzzle_bone_idx_,
+    // cached_fire_control_, cached_fc_manip_ver_, cached_fc_label_: transient caches/versions.
     w.tag("WEAP");
     w.str(wp.label);
     w.f32v(wp.max_range);
@@ -806,6 +811,7 @@ void StateIO::load(StateReader& r, Weapon& wp) {
     wp.bomb_drop_threshold = r.f32v();
     wp.target_priorities.resize(r.size(5));
     for (CategoryExpr& c : wp.target_priorities) load(r, c);
+    wp.note_target_priorities_changed();
     load(r, wp.restrict_disallow);
     load(r, wp.restrict_only_allow);
     wp.above_water_targets_only = r.b();
@@ -1478,8 +1484,9 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     save_bytes(w, u.pose_locals_.model_space);
     // pose_order_, pose_locals_.changed, pose_bone_data_, pose_dirty_, pose_order_dirty_,
     // has_builder_arm_, has_collision_detector_, has_slaver_, has_aim_manipulator_,
-    // has_always_active_pose_: update_pose's scratch and manipulator capability caches rebuilt on
-    // load.
+    // has_always_active_pose_, painted_enabled_mask_, can_defer_pose_, owner_weapon_epoch_,
+    // manipulator_version_, pose_affected_mask_, recon_vis_:
+    // update_pose's scratch and manipulator/intel/recon transient caches rebuilt on load.
     w.ids(u.cargo_ids_);
     w.i32v(u.storage_slots_);
     w.ids(u.stored_ids_);
@@ -2545,7 +2552,8 @@ void StateIO::save(StateWriter& w, const Prop& p) {
     w.i32v(p.bounded_priority);
     w.i32v(p.bounded_tick);
     w.b(p.bounded_handle != -1);
-    // in_static_snapshot_, in_dynamic_props_: transient WorldSnapshot bookkeeping (reset on load)
+    // in_static_snapshot_, in_dynamic_props_, fall_settled_, fall_settled_ori_:
+    // transient WorldSnapshot / falling fixed-point bookkeeping (reset on load)
 }
 
 void StateIO::load(StateReader& r, Prop& p) {

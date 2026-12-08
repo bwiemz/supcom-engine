@@ -5,17 +5,21 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "blueprints/footprint.hpp"
+#include "core/worker_pool.hpp"
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
+#include "sim/fnv.hpp"
 #include "sim/occupancy.hpp"
 #include "sim/path_clusters.hpp"
 #include "sim/path_finder.hpp"
 #include "sim/path_search.hpp"
 #include "sim/path_tables.hpp"
 
+#include <array>
 #include <climits>
 #include <cstdlib>
 #include <memory>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -510,4 +514,325 @@ TEST_CASE("Intrusive PathQueue preserves FIFO order across middle/edge cancels a
     CHECK(q.pending().empty());
     CHECK(q.pending().front() == nullptr);
     CHECK(q.pending().back() == nullptr);
+}
+
+TEST_CASE("TerrainCapsCache matches map_caps bit-for-bit across pow2/f32 scales, pure/mixed "
+          "layers, incremental flattenings, and full blocking rebuilds",
+          "[path_search]") {
+    using osc::blueprints::Footprint;
+    using osc::sim::map_caps;
+    using osc::sim::TerrainCapsCache;
+
+    const auto make_fp = [](u8 sx, u8 sz, u8 caps, f32 min_wd, f32 max_wd, f32 max_slope) {
+        Footprint fp;
+        fp.size_x = sx;
+        fp.size_z = sz;
+        fp.caps = caps;
+        fp.min_water_depth = min_wd;
+        fp.max_water_depth = max_wd;
+        fp.max_slope = max_slope;
+        return fp;
+    };
+
+    const std::array<Footprint, 4> cached_fps = {
+        make_fp(2, 2, oc::kLand, 0.0f, 0.05f, 0.75f),                 // 1-bit land
+        make_fp(3, 3, oc::kWater, 1.5f, 1000.0f, 0.0f),               // 1-bit water
+        make_fp(2, 4, oc::kLand | oc::kSeabed, 0.0f, 1000.0f, 0.75f), // 2-bit mixed
+        make_fp(2, 3, oc::kLand | oc::kWater, 0.25f, 1.5f, 0.5f),     // 2-bit mixed
+    };
+    const Footprint uncached_fp = make_fp(4, 4, oc::kLand, 0.0f, 0.05f, 0.75f);
+
+    for (const f32 scale : {1.0f / 128.0f, 1.0f / 100.0f}) {
+        INFO("scale " << scale);
+        constexpr u32 kSize = 160;
+        std::vector<osc::u16> heights(static_cast<size_t>(kSize + 1) * (kSize + 1), 0);
+        for (u32 z = 0; z <= kSize; ++z) {
+            for (u32 x = 0; x <= kSize; ++x) {
+                // Mix flat land, gentle shore, deep water, and steep cliff bands.
+                u32 raw = 1600;
+                if (x < 50) raw = 700 + x * 12; // underwater -> shore
+                else if (x >= 90 && x < 110) raw = 1600 + ((x - 90) % 4) * 140; // steep ridges
+                if (z >= 70 && z < 100) raw = raw > 500 ? raw - 450 : 100;      // channel
+                heights[static_cast<size_t>(z) * (kSize + 1) + x] = static_cast<osc::u16>(raw);
+            }
+        }
+        osc::map::Heightmap hm(kSize, kSize, scale, std::move(heights));
+        osc::map::Terrain terrain(std::move(hm), 10.0f, true);
+        std::vector<u8> types(static_cast<size_t>(kSize) * kSize, 1);
+        for (u32 z = 20; z < 35; ++z) {
+            for (u32 x = 25; x < 40; ++x) types[static_cast<size_t>(z) * kSize + x] = 9;
+        }
+        terrain.set_terrain_types(std::move(types));
+        std::array<bool, 256> blocking{};
+        blocking[9] = true;
+        terrain.set_blocking_types(blocking);
+
+        TerrainCapsCache cache;
+        for (const Footprint& fp : cached_fps) {
+            cache.prewarm(fp, terrain, &osc::WorkerPool::instance());
+        }
+        REQUIRE(cache.entry_count() == cached_fps.size());
+
+        const auto verify_all = [&] {
+            for (const Footprint& fp : cached_fps) {
+                for (i32 z = -1; z <= static_cast<i32>(kSize); ++z) {
+                    for (i32 x = -1; x <= static_cast<i32>(kSize); ++x) {
+                        const u8 got = cache.lookup(fp, terrain, x, z);
+                        const u8 expected = map_caps(fp, terrain, x, z);
+                        if (got != expected) {
+                            INFO("fp " << int(fp.size_x) << "x" << int(fp.size_z) << " caps "
+                                       << int(fp.caps) << " at " << x << "," << z);
+                            REQUIRE(got == expected);
+                        }
+                    }
+                }
+            }
+        };
+
+        verify_all();
+
+        // Incremental flattening patch path.
+        terrain.flatten(42, 45, 14, 12, 13.5f);
+        terrain.flatten(95, 75, 8, 8, 8.2f);
+        cache.sync(terrain, &osc::WorkerPool::instance());
+        verify_all();
+
+        // Full rebuild via changed_everywhere() (blocking types change).
+        blocking[9] = false;
+        blocking[1] = false;
+        terrain.set_blocking_types(blocking);
+        cache.sync(terrain, &osc::WorkerPool::instance());
+        verify_all();
+
+        // Read-only const miss fallback must not mutate entry_count().
+        const TerrainCapsCache& ccache = cache;
+        const size_t before = ccache.entry_count();
+        for (i32 z = 0; z < 40; z += 3) {
+            for (i32 x = 0; x < 40; x += 3) {
+                CHECK(ccache.lookup(uncached_fp, terrain, x, z) ==
+                      map_caps(uncached_fp, terrain, x, z));
+            }
+        }
+        CHECK(ccache.entry_count() == before);
+    }
+}
+
+TEST_CASE("Parallel intra-army PathQueue::work matches forced-serial bit-for-bit across tight "
+          "budgets and multi-tick resumes",
+          "[path_search]") {
+    const auto build_world = [] {
+        World w;
+        w.grid.fill(oc::kLand, {90, 0, 92, 110}, true);
+        w.grid.fill(oc::kLand, {90, 116, 92, static_cast<i32>(kMap)}, true);
+        w.grid.fill(oc::kLand, {170, 30, 172, 220}, true);
+        w.make_tables();
+        while (!w.tables->done()) w.tables->update_background(100000, nullptr);
+        return w;
+    };
+
+    World w_par = build_world();
+    World w_ser = build_world();
+    PathQueue q_par;
+    PathQueue q_ser;
+
+    struct Spec {
+        i32 cls;
+        Cell from;
+        Cell to;
+        i32 pathcap;
+    };
+    const std::array<Spec, 12> specs = {{
+        {0, {12, 12}, {235, 220}, 100000},
+        {1, {20, 40}, {210, 40}, 100000},
+        {0, {30, 60}, {42, 62}, 100000},
+        {2, {18, 90}, {220, 90}, 100000}, // too wide for 6-cell? 5x5 fits 6-cell gap
+        {1, {15, 200}, {230, 20}, 100000},
+        {0, {25, 130}, {240, 180}, 30}, // tight pathcap
+        {0, {10, 180}, {200, 15}, 100000},
+        {1, {40, 20}, {195, 210}, 100000},
+        {0, {50, 100}, {140, 120}, 100000},
+        {2, {25, 160}, {180, 10}, 100000},
+        {0, {60, 40}, {220, 200}, 100000},
+        {1, {35, 220}, {215, 200}, 100000},
+    }};
+
+    std::array<PathFinder, 12> f_par;
+    std::array<PathFinder, 12> f_ser;
+    for (size_t i = 0; i < specs.size(); ++i) {
+        w_par.aim(f_par[i], specs[i].cls, specs[i].from, specs[i].to, SearchType::None,
+                  specs[i].pathcap);
+        w_ser.aim(f_ser[i], specs[i].cls, specs[i].from, specs[i].to, SearchType::None,
+                  specs[i].pathcap);
+        q_par.queue(f_par[i]);
+        q_ser.queue(f_ser[i]);
+    }
+
+    const auto q_fp = [](const PathQueue& q) {
+        osc::sim::Fnv h;
+        q.fingerprint(h);
+        return h.h;
+    };
+
+    const auto q_idle = [](const PathQueue& q) {
+        return q.pending().empty() && q.search().traveler() == nullptr;
+    };
+
+    const std::array<i32, 10> budgets = {45, 90, 180, 70, 320, 110, 500, 200, 800, 50000};
+    for (size_t tick = 0; tick < 200 && (!q_idle(q_par) || !q_idle(q_ser)); ++tick) {
+        const i32 slice = budgets[tick < budgets.size() ? tick : budgets.size() - 1];
+        i32 b_par = slice;
+        i32 b_ser = slice;
+        q_par.work(*w_par.tables, b_par, &osc::WorkerPool::instance());
+        q_ser.work(*w_ser.tables, b_ser, nullptr);
+        INFO("tick " << tick << " slice " << slice);
+        REQUIRE(b_par == b_ser);
+        REQUIRE(q_fp(q_par) == q_fp(q_ser));
+        REQUIRE(q_par.searches_done() == q_ser.searches_done());
+        REQUIRE(q_par.expansions_done() == q_ser.expansions_done());
+        REQUIRE(q_par.search().nodes().size() == q_ser.search().nodes().size());
+    }
+
+    REQUIRE(q_idle(q_par));
+    REQUIRE(q_idle(q_ser));
+    for (size_t i = 0; i < specs.size(); ++i) {
+        INFO("search " << i);
+        REQUIRE(f_par[i].has_result());
+        REQUIRE(f_ser[i].has_result());
+        CHECK(f_par[i].reached() == f_ser[i].reached());
+        CHECK(f_par[i].path() == f_ser[i].path());
+    }
+}
+
+TEST_CASE("CrossArmyPathSpeculator matches forced-serial bit-for-bit across hits, in-flight "
+          "resumes, cancellations, and occupancy invalidation",
+          "[path_search]") {
+    using osc::sim::path::CrossArmyPathSpeculator;
+
+    const auto build_world = [] {
+        World w;
+        w.grid.fill(oc::kLand, {110, 0, 112, 120}, true);
+        w.grid.fill(oc::kLand, {110, 128, 112, static_cast<i32>(kMap)}, true);
+        w.make_tables();
+        while (!w.tables->done()) w.tables->update_background(100000, nullptr);
+        return w;
+    };
+
+    World w_spec = build_world();
+    World w_ser = build_world();
+    std::array<PathQueue, 4> q_spec;
+    std::array<PathQueue, 4> q_ser;
+
+    std::array<PathFinder, 8> f_spec;
+    std::array<PathFinder, 8> f_ser;
+    const std::array<std::pair<Cell, Cell>, 8> routes = {{
+        {{12, 12}, {235, 225}},  // army 0 head (started in-flight)
+        {{20, 220}, {210, 30}},  // army 0 tail added after speculate()
+        {{15, 40}, {225, 190}},  // army 1 head (hit)
+        {{30, 80}, {200, 80}},   // army 2 head (cancelled before commit -> miss)
+        {{35, 100}, {190, 180}}, // army 2 replacement
+        {{18, 170}, {230, 45}},  // army 3 head (hit)
+        {{25, 60}, {195, 210}},  // round 2 army 0 (hit)
+        {{40, 190}, {215, 25}},  // round 2 army 1 (occupancy stamp invalidated -> miss)
+    }};
+    for (size_t i = 0; i < routes.size(); ++i) {
+        const i32 cls = static_cast<i32>(i % 2);
+        w_spec.aim(f_spec[i], cls, routes[i].first, routes[i].second);
+        w_ser.aim(f_ser[i], cls, routes[i].first, routes[i].second);
+    }
+
+    q_spec[0].queue(f_spec[0]);
+    q_ser[0].queue(f_ser[0]);
+    // Put army 0's head search in flight with a small budget.
+    {
+        i32 b0 = 18;
+        i32 b1 = 18;
+        q_spec[0].work(*w_spec.tables, b0, nullptr);
+        q_ser[0].work(*w_ser.tables, b1, nullptr);
+        REQUIRE(q_spec[0].search().traveler() == &f_spec[0]);
+        REQUIRE(q_ser[0].search().traveler() == &f_ser[0]);
+    }
+    q_spec[1].queue(f_spec[2]);
+    q_ser[1].queue(f_ser[2]);
+    q_spec[2].queue(f_spec[3]);
+    q_spec[2].queue(f_spec[4]);
+    q_ser[2].queue(f_ser[3]);
+    q_ser[2].queue(f_ser[4]);
+    q_spec[3].queue(f_spec[5]);
+    q_ser[3].queue(f_ser[5]);
+
+    const auto q_fp = [](const PathQueue& q) {
+        osc::sim::Fnv h;
+        q.fingerprint(h);
+        return h.h;
+    };
+
+    CrossArmyPathSpeculator spec;
+    const std::array<CrossArmyPathSpeculator::Request, 4> req1 = {{
+        {&q_spec[0], 5000},
+        {&q_spec[1], 5000},
+        {&q_spec[2], 5000},
+        {&q_spec[3], 5000},
+    }};
+    spec.speculate(*w_spec.tables, w_spec.grid, req1, &osc::WorkerPool::instance());
+
+    // Mutate army 0's tail after speculation: in-flight head must still hit and then drain tail.
+    q_spec[0].queue(f_spec[1]);
+    q_ser[0].queue(f_ser[1]);
+    // Cancel army 2's speculated head before its turn: must miss cleanly and run f[4].
+    q_spec[2].cancel(f_spec[3]);
+    q_ser[2].cancel(f_ser[3]);
+
+    for (size_t a = 0; a < 4; ++a) {
+        i32 b_spec = 5000;
+        i32 b_ser = 5000;
+        spec.commit_or_work(a, q_spec[a], *w_spec.tables, w_spec.grid, b_spec,
+                            &osc::WorkerPool::instance());
+        q_ser[a].work(*w_ser.tables, b_ser, nullptr);
+        INFO("round 1 army " << a);
+        REQUIRE(b_spec == b_ser);
+        REQUIRE(q_fp(q_spec[a]) == q_fp(q_ser[a]));
+        REQUIRE(q_spec[a].searches_done() == q_ser[a].searches_done());
+        REQUIRE(q_spec[a].expansions_done() == q_ser[a].expansions_done());
+    }
+    CHECK(spec.hits() == 3);
+    CHECK(spec.misses() == 1);
+
+    // Round 2: occupancy stamp invalidation between army 0 and army 1.
+    q_spec[0].queue(f_spec[6]);
+    q_ser[0].queue(f_ser[6]);
+    q_spec[1].queue(f_spec[7]);
+    q_ser[1].queue(f_ser[7]);
+    const std::array<CrossArmyPathSpeculator::Request, 2> req2 = {{
+        {&q_spec[0], 5000},
+        {&q_spec[1], 5000},
+    }};
+    spec.speculate(*w_spec.tables, w_spec.grid, req2, &osc::WorkerPool::instance());
+
+    i32 b0_spec = 5000, b0_ser = 5000;
+    spec.commit_or_work(0, q_spec[0], *w_spec.tables, w_spec.grid, b0_spec,
+                        &osc::WorkerPool::instance());
+    q_ser[0].work(*w_ser.tables, b0_ser, nullptr);
+    REQUIRE(b0_spec == b0_ser);
+    REQUIRE(q_fp(q_spec[0]) == q_fp(q_ser[0]));
+
+    // Mutate occupancy before army 1 commits -> stamp mismatch -> miss + bit-exact fallback.
+    w_spec.grid.fill(oc::kLand, {140, 100, 144, 140}, true);
+    w_ser.grid.fill(oc::kLand, {140, 100, 144, 140}, true);
+    i32 b1_spec = 5000, b1_ser = 5000;
+    spec.commit_or_work(1, q_spec[1], *w_spec.tables, w_spec.grid, b1_spec,
+                        &osc::WorkerPool::instance());
+    q_ser[1].work(*w_ser.tables, b1_ser, nullptr);
+    REQUIRE(b1_spec == b1_ser);
+    REQUIRE(q_fp(q_spec[1]) == q_fp(q_ser[1]));
+    CHECK(spec.hits() == 4);
+    CHECK(spec.misses() == 2);
+
+    for (size_t i = 0; i < routes.size(); ++i) {
+        if (i == 3) continue; // cancelled
+        INFO("route " << i);
+        REQUIRE(f_spec[i].has_result());
+        REQUIRE(f_ser[i].has_result());
+        CHECK(f_spec[i].reached() == f_ser[i].reached());
+        CHECK(f_spec[i].path() == f_ser[i].path());
+    }
 }

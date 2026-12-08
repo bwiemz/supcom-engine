@@ -219,7 +219,9 @@ void ParticleRenderer::update(const ParticleSystem& particles, TextureCache& tex
     std::memcpy(instance_mapped_[fi], instances.data(), sizeof(ParticleInstance) * count);
 
     // A texture still loading skips its run this frame; an emitter that
-    // names none draws with white.
+    // names none draws with white. Reuse epoch-guarded descriptors cached on
+    // EmitterBlueprintData to avoid per-run hash lookups every frame.
+    const u64 tex_epoch = tex_cache.epoch();
     const auto set_of = [&](const std::string& path) -> VkDescriptorSet {
         if (path.empty()) return tex_cache.fallback_descriptor();
         const GPUTexture* tex = tex_cache.get(path);
@@ -227,9 +229,24 @@ void ParticleRenderer::update(const ParticleSystem& particles, TextureCache& tex
     };
     for (const ParticleSystem::Group& run : particles.groups()) {
         if (run.offset >= count) break;
-        VkDescriptorSet texture = set_of(run.texture);
-        VkDescriptorSet ramp = set_of(run.ramp);
-        if (!texture || !ramp) continue;
+        VkDescriptorSet texture = VK_NULL_HANDLE;
+        VkDescriptorSet ramp = VK_NULL_HANDLE;
+        if (run.bp && run.bp->cached_tex_cache == &tex_cache &&
+            run.bp->cached_tex_epoch == tex_epoch && run.bp->cached_tex_ds != VK_NULL_HANDLE &&
+            run.bp->cached_ramp_ds != VK_NULL_HANDLE) {
+            texture = run.bp->cached_tex_ds;
+            ramp = run.bp->cached_ramp_ds;
+        } else {
+            texture = set_of(run.texture);
+            ramp = set_of(run.ramp);
+            if (!texture || !ramp) continue;
+            if (run.bp) {
+                run.bp->cached_tex_ds = texture;
+                run.bp->cached_ramp_ds = ramp;
+                run.bp->cached_tex_cache = &tex_cache;
+                run.bp->cached_tex_epoch = tex_epoch;
+            }
+        }
         const u32 n = std::min(run.count, count - run.offset);
         groups_.push_back(
             {run.under_water, run.blendmode, run.light, texture, ramp, run.offset, n});

@@ -14,6 +14,10 @@ namespace osc::map {
 class Terrain;
 }
 
+namespace osc::sim {
+class TerrainCapsCache;
+}
+
 namespace osc::sim::path {
 
 /// Moho's GridTraversalLine (struct_Line): the cells a segment crosses, in
@@ -43,12 +47,14 @@ private:
 /// always tested.
 bool footprint_clear_along_line(const blueprints::Footprint& fp, bool on_water,
                                 const map::Terrain& terrain, const OccupancyGrid& grid, Cell from,
-                                Cell to, f32 probe_x, f32 probe_z);
+                                Cell to, f32 probe_x, f32 probe_z,
+                                const TerrainCapsCache* caps_cache = nullptr);
 
 /// Moho's IsCellStepClearForUnit: a straight step walked down its middle; a
 /// diagonal one twice, its probe against opposite corners of the cells, so
 /// it never cuts a corner.
 bool cell_step_clear(const blueprints::Footprint& fp, bool on_water, const map::Terrain& terrain,
-                     const OccupancyGrid& grid, Cell from, Cell to);
+                     const OccupancyGrid& grid, Cell from, Cell to,
+                     const TerrainCapsCache* caps_cache = nullptr);
 
 } // namespace osc::sim::path
