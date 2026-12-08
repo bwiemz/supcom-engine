@@ -449,7 +449,7 @@ static int proj_CreateChildProjectile(lua_State* L) {
 
     // Its own blueprint (script class, mesh), its parent's flight: speed,
     // orientation and target. Retail's split missiles and cluster shells.
-    auto child = std::make_unique<sim::Projectile>();
+    auto child = sim->entity_registry().create_projectile();
     child->set_blueprint_id(lowercase_arg(L, 2));
     child->set_position(parent->position());
     child->set_orientation(parent->orientation());

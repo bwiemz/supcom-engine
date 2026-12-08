@@ -2690,7 +2690,7 @@ void SimState::advance_tick() {
     // armies tick (Sim::AdvanceBeat).
     if (path_tables_) {
         PROFILE_ZONE("Sim::path_clusters");
-        path_tables_->update_background(path::kBackgroundBudget);
+        path_tables_->update_background(path::kBackgroundBudget, &worker_pool());
     }
     // Moho clears the beat's resource accumulators globally before any army or task runs.
     // Paused beats never enter advance_tick, so their last report remains available.

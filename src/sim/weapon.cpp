@@ -1716,7 +1716,7 @@ Projectile* Weapon::launch(Unit& owner, const Vector3& spawn_pos, const Entity* 
     }
 
     // Create projectile
-    auto proj = std::make_unique<Projectile>();
+    auto proj = registry.create_projectile();
     proj->set_position(spawn_pos);
     proj->set_army(owner.army());
     proj->velocity = vel;

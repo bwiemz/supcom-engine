@@ -831,8 +831,7 @@ static int entity_CreateProjectile(lua_State* L) {
     auto* sim = get_sim(L);
     if (!sim) { lua_pushnil(L); return 1; }
 
-    // Note for Wave 5 merge: swaps cleanly to sim->entity_registry().create_projectile()
-    auto proj = std::make_unique<sim::Projectile>();
+    auto proj = sim->entity_registry().create_projectile();
     auto* proj_ptr = proj.get();
     set_lowercased_blueprint_id(*proj_ptr, L, 2);
     sim::SimRandom* rng = &sim->entity_registry().sim_random();
@@ -880,8 +879,7 @@ static int entity_CreateProjectileAtBone(lua_State* L) {
     if (!sim) { lua_pushnil(L); return 1; }
 
     const i32 bone_idx = resolve_bone_index(e, L, 3);
-    // Note for Wave 5 merge: swaps cleanly to sim->entity_registry().create_projectile()
-    auto proj = std::make_unique<sim::Projectile>();
+    auto proj = sim->entity_registry().create_projectile();
     auto* proj_ptr = proj.get();
     set_lowercased_blueprint_id(*proj_ptr, L, 2);
     sim::SimRandom* rng = &sim->entity_registry().sim_random();
