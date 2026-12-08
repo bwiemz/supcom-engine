@@ -6,7 +6,10 @@
 
 #include "sim/influence_map.hpp"
 
+#include <bit>
+#include <map>
 #include <optional>
+#include <vector>
 
 using namespace osc;
 using Catch::Matchers::WithinAbs;
@@ -272,4 +275,138 @@ TEST_CASE("Threat types are named as Moho's", "[influence]") {
     CHECK(t == ThreatType::StructuresNotMex);
     CHECK_FALSE(sim::threat_type_from_name("antisurface", t)); // case matters
     CHECK_FALSE(sim::threat_type_from_name("Surface", t));
+}
+
+TEST_CASE("Flat InfluenceMap preserves ascending EntityId order, churn integrity, and bit-exact "
+          "float sums",
+          "[influence]") {
+    InfluenceMap map(512, 512, 4);
+
+    // Deterministic LCG for scrambled EntityIds, positions, and threat sources.
+    u64 rng = 0x123456789abcdef0ull;
+    const auto next_u32 = [&] {
+        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+        return static_cast<u32>(rng >> 32);
+    };
+
+    // Track expected live entries in a reference std::map to verify order & exact float sums.
+    struct RefEntry {
+        i32 army = 0;
+        i32 cell = 0;
+        f32 surface = 0.0f;
+        f32 air = 0.0f;
+        f32 economy = 0.0f;
+    };
+    std::map<sim::EntityId, RefEntry> expected;
+
+    // 1. Insert 300 scrambled units across cells and armies (triggers FlatEntryIndex growth).
+    std::vector<sim::EntityId> ids;
+    for (u32 i = 0; i < 300; ++i) {
+        const u32 moho = (next_u32() % 4000) + 1;
+        const sim::EntityId id = sim::EntityId::of(moho, (i % 7) + 1);
+        ids.push_back(id);
+        const i32 army = static_cast<i32>(next_u32() % 3) + 1;
+        const f32 x = static_cast<f32>(next_u32() % 512);
+        const f32 z = static_cast<f32>(next_u32() % 512);
+        ThreatSource src;
+        src.surface = static_cast<f32>((next_u32() % 97) + 1) * 0.37f;
+        src.air = static_cast<f32>(next_u32() % 41) * 0.23f;
+        src.economy = static_cast<f32>(next_u32() % 19) * 0.17f;
+        src.mobile = (next_u32() & 1u) != 0;
+        src.flies = src.mobile && ((next_u32() & 3u) == 0);
+        map.report(id, army, {x, 0.0f, z}, src);
+        expected[id] = {army, map.cell_of({x, 0.0f, z}), src.surface, src.air, src.economy};
+    }
+
+    // 2. Heavy churn: move half across cells, remove a third, re-insert new ones (tests tombstones
+    //    and in-place tombstone reclaim in FlatEntryIndex + sorted shifts in FlatCellEntries).
+    for (size_t i = 0; i < ids.size(); i += 3) {
+        map.remove(ids[i]);
+        expected.erase(ids[i]);
+    }
+    for (size_t i = 1; i < ids.size(); i += 2) {
+        const sim::EntityId id = ids[i];
+        if (!expected.count(id)) continue;
+        const f32 x = static_cast<f32>(next_u32() % 512);
+        const f32 z = static_cast<f32>(next_u32() % 512);
+        auto& ref = expected[id];
+        ThreatSource src;
+        src.surface = ref.surface;
+        src.air = ref.air;
+        src.economy = ref.economy;
+        src.mobile = true;
+        map.report(id, ref.army, {x, 0.0f, z}, src);
+        ref.cell = map.cell_of({x, 0.0f, z});
+    }
+    for (u32 i = 0; i < 120; ++i) {
+        const sim::EntityId id = sim::EntityId::of(5000 + (i * 37) % 120, 1);
+        const i32 army = static_cast<i32>(i % 3) + 1;
+        const f32 x = static_cast<f32>((i * 53) % 512);
+        const f32 z = static_cast<f32>((i * 71) % 512);
+        ThreatSource src;
+        src.surface = static_cast<f32>((i % 31) + 1) * 0.71f;
+        src.air = static_cast<f32>(i % 13) * 0.19f;
+        src.economy = static_cast<f32>(i % 7) * 0.11f;
+        src.mobile = true;
+        map.report(id, army, {x, 0.0f, z}, src);
+        expected[id] = {army, map.cell_of({x, 0.0f, z}), src.surface, src.air, src.economy};
+    }
+
+    REQUIRE(map.entry_count() == expected.size());
+
+    // 3. for_each_entry MUST iterate in strict global ascending EntityId order (checksum
+    // invariant).
+    std::vector<sim::EntityId> visited;
+    map.for_each_entry([&](const InfluenceMap::EntryView& v) { visited.push_back(v.id); });
+    REQUIRE(visited.size() == expected.size());
+    size_t idx = 0;
+    for (const auto& [id, ref] : expected) {
+        CHECK(visited[idx++] == id);
+        CHECK(map.has_entry(id));
+        CHECK(map.strength(id) == 1.0f);
+    }
+
+    // 4. Update and verify bit-identical float32 summation order per (cell, army).
+    map.update([](i32 army) { return army == 0; },
+               [](sim::EntityId) {
+                   return std::optional<InfluenceMap::UnitState>({ThreatLayer::Land, true, false});
+               });
+
+    const int cells = map.width() * map.height();
+    std::vector<std::array<f32, 4>> ref_overall(static_cast<size_t>(cells), {0, 0, 0, 0});
+    std::vector<std::array<f32, 4>> ref_antisurf(static_cast<size_t>(cells), {0, 0, 0, 0});
+    // Reference iterates expected (std::map) in ascending EntityId order, matching
+    // std::map<EntityId, Entry>.
+    for (const auto& [id, ref] : expected) {
+        const f32 total = ref.air * 1.0f + ref.surface * 1.0f + 0.0f + ref.economy * 1.0f;
+        ref_overall[static_cast<size_t>(ref.cell)][static_cast<size_t>(ref.army)] += total;
+        ref_antisurf[static_cast<size_t>(ref.cell)][static_cast<size_t>(ref.army)] +=
+            ref.surface * 1.0f;
+    }
+    for (i32 z = 0; z < map.height(); ++z) {
+        for (i32 x = 0; x < map.width(); ++x) {
+            const size_t c = static_cast<size_t>(x + z * map.width());
+            for (i32 a = 1; a <= 3; ++a) {
+                CHECK(std::bit_cast<u32>(map.cell_threat(x, z, ThreatType::Overall, a)) ==
+                      std::bit_cast<u32>(ref_overall[c][static_cast<size_t>(a)]));
+                CHECK(std::bit_cast<u32>(map.cell_threat(x, z, ThreatType::AntiSurface, a)) ==
+                      std::bit_cast<u32>(ref_antisurf[c][static_cast<size_t>(a)]));
+            }
+        }
+    }
+
+    // 5. Fade all mobile entries out through update() compaction.
+    for (int step = 0; step < 65; ++step) {
+        map.update([](i32 army) { return army == 0; },
+                   [](sim::EntityId) {
+                       return std::optional<InfluenceMap::UnitState>(
+                           {ThreatLayer::Land, true, false});
+                   });
+    }
+    size_t remaining = 0;
+    map.for_each_entry([&](const InfluenceMap::EntryView& v) {
+        CHECK_FALSE(v.mobile);
+        ++remaining;
+    });
+    CHECK(remaining == map.entry_count());
 }
