@@ -464,3 +464,28 @@ TEST_CASE("A navigator is PathFinding while its army looks for its way, and has 
         }
     }
 }
+
+TEST_CASE("PathNavigator continuation merges cleanly after consuming a prefix",
+          "[path_navigator]") {
+    // Walk partway down a long path so path_head_ advances, then drop a wall
+    // forcing both short (in-place prefix reuse) and longer continuation merges.
+    Walk w;
+    w.start(0, 10.5f, 64.5f, {120, 64});
+    tick_until([&] { w.step(); }, "it gets a path and advances partway", 200,
+               [&] { return w.nav.state() == State::HasPath && w.x >= 45.0f; });
+    REQUIRE_FALSE(w.nav.path().empty());
+
+    // Place a tall wall ahead to trigger a long detour continuation merge.
+    const osc::sim::OccupancyRect wall{70, 20, 72, 108};
+    w.grid.fill(oc::kLand, wall, true);
+    w.tables->dirty(wall);
+
+    bool saw_continuing = false;
+    while (w.ticks < 1200 && w.step()) {
+        if (w.nav.state() == State::Continuing) saw_continuing = true;
+    }
+    CHECK(saw_continuing);
+    CHECK(w.nav.state() == State::Idle);
+    CHECK(w.nav.current() == Cell{120, 64});
+    CHECK(w.nav.path().empty());
+}

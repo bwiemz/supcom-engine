@@ -42,7 +42,7 @@ public:
         return true;
     }
 
-    static constexpr size_t kSize = 512;
+    static constexpr size_t kSize = 2048;
 
 private:
     struct Change {

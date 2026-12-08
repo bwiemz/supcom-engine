@@ -3,6 +3,7 @@
 #include "map/terrain.hpp"
 
 #include <algorithm>
+#include <array>
 
 namespace osc::sim {
 
@@ -22,7 +23,18 @@ path::OccupationWindow FootprintOccupation::window(i32 x, i32 z) const {
     // Row r, bit b: the class may stand with its corner on (x + b, z + r)
     // as far as row r's cells go. A closed cell closes every corner whose
     // footprint covers it, b from c - size_x + 1 to c.
-    std::vector<u32> rows(static_cast<size_t>(size_z + kSpan - 1), (1U << kSpan) - 1);
+    const auto row_count = static_cast<size_t>(size_z + kSpan - 1);
+    constexpr size_t kStackRows = 32;
+    std::array<u32, kStackRows> stack_rows;
+    std::vector<u32> heap_rows;
+    u32* rows = nullptr;
+    if (row_count <= kStackRows) {
+        std::fill_n(stack_rows.data(), row_count, (1U << kSpan) - 1);
+        rows = stack_rows.data();
+    } else {
+        heap_rows.assign(row_count, (1U << kSpan) - 1);
+        rows = heap_rows.data();
+    }
     for (i32 r = 0; r < size_z + kSpan - 1; ++r) {
         for (i32 c = 0; c < size_x + kSpan - 1; ++c) {
             if (footprint_fits(cell_, terrain_, grid_, x + c, z + r) != 0) continue;
