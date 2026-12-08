@@ -50,6 +50,7 @@ struct OwnerBlockCtx {
     const Unit* owner = nullptr;
     EntityId owner_id{};
     i32 army = -1;
+    UnitLayer layer_enum = UnitLayer::Land;
     const std::string* layer = nullptr;
     bool naval = false;
     bool ignores_structures = false;
@@ -63,18 +64,19 @@ struct OwnerBlockCtx {
             &u,
             u.entity_id(),
             u.army(),
+            u.layer_enum(),
             &u.layer(),
             u.has_category(kNaval),
             (u.footprint().flags & blueprints::kFootprintIgnoreStructures) != 0,
-            u.has_unit_state("Upgrading"),
+            u.has_unit_state(UnitState::Upgrading),
             awaited_transport(u),
-            u.has_unit_state("Attacking") ? 0 : formation_layer(u),
+            u.has_unit_state(UnitState::Attacking) ? 0 : formation_layer(u),
         };
     }
 };
 
 bool same_formation_fast(const OwnerBlockCtx& o, const Unit& c) {
-    return o.formation != 0 && c.army() == o.army && !c.has_unit_state("Attacking") &&
+    return o.formation != 0 && c.army() == o.army && !c.has_unit_state(UnitState::Attacking) &&
            formation_layer(c) == o.formation;
 }
 
@@ -84,10 +86,13 @@ bool is_source_unit_fast(i32 mode, const OwnerBlockCtx& o, const Unit& c) {
     if (&c == o.owner || c.destroyed() || c.is_dying() || !c.is_mobile()) return true;
     // Planning, a unit on the move will be gone by the time it gets there.
     if (mode == 1 && c.moved_last_tick()) return true;
-    if (c.has_unit_state("Attached")) return true;
-    if (*o.layer != c.layer()) return true;
+    if (c.has_unit_state(UnitState::Attached)) return true;
+    if (c.layer_enum() != o.layer_enum ||
+        (o.layer_enum == UnitLayer::Custom && *o.layer != c.layer()))
+        return true;
     if (o.naval && !c.has_category(kNaval)) return true;
-    if (c.has_category(kAir) && (c.layer() == "Air" || c.transport_capacity() > 0)) return true;
+    if (c.has_category(kAir) && (c.layer_enum() == UnitLayer::Air || c.transport_capacity() > 0))
+        return true;
     if (o.ignores_structures && c.footprint().flags == 0) return true;
     if (o.awaited && o.awaited == awaited_transport(c)) {
         return true;
@@ -123,8 +128,7 @@ bool any_unit_touching(const SimState& sim, const Vector3& lo, const Vector3& hi
     };
 
     // CollisionCells::for_each_in_rect is const and read-only (thread-local dedup).
-    const CollisionCells& cells =
-        const_cast<EntityRegistry&>(sim.entity_registry()).collision_cells();
+    const CollisionCells& cells = sim.entity_registry().collision_cells();
     const f32 world_w = static_cast<f32>(cells.width() << 2);
     const f32 world_h = static_cast<f32>(cells.height() << 2);
     if (cells.initialized() && !cells.has_unindexed_units() && std::isfinite(lo.x) &&
@@ -186,7 +190,7 @@ bool moving_bits(const Vector3& v) {
 /// A unit Moho gives an AiTransport (RULEUCC_Transport, or a pod platform).
 bool has_transport(const Unit& u) {
     static const CategoryName kPodStaging{"PODSTAGINGPLATFORM"};
-    return u.has_command_cap("RULEUCC_Transport") || u.has_category(kPodStaging);
+    return u.has_command_cap(CommandCap::Transport) || u.has_category(kPodStaging);
 }
 
 } // namespace
@@ -199,15 +203,16 @@ bool can_move_at(const SimState& sim, const Unit& unit, i32 x, i32 z) {
     const Vector3 lo{static_cast<f32>(x), -1000.0f, static_cast<f32>(z)};
     const Vector3 hi{lo.x + span, 1000.0f, lo.z + span};
     const bool carrier = has_transport(unit);
-    const bool transport_loading = carrier && unit.has_unit_state("TransportLoading");
-    const bool owner_sub = unit.layer() == "Sub";
+    const bool transport_loading = carrier && unit.has_unit_state(UnitState::TransportLoading);
+    const bool owner_sub = unit.layer_enum() == UnitLayer::Sub;
     return !any_unit_touching(
         sim, lo, hi,
         [&](const Unit& c) {
             if (&c == &unit || c.destroyed() || c.is_dying() || c.is_being_built()) {
                 return false;
             }
-            if (c.layer() == "Air" || (owner_sub && c.layer() != "Sub")) {
+            if (c.layer_enum() == UnitLayer::Air ||
+                (owner_sub && c.layer_enum() != UnitLayer::Sub)) {
                 return false;
             }
             if (c.has_category(kFerryBeacon) && c.creator_id() == unit.entity_id()) {
@@ -220,7 +225,7 @@ bool can_move_at(const SimState& sim, const Unit& unit, i32 x, i32 z) {
                     return false;
                 }
             }
-            return !c.has_unit_state("Attached");
+            return !c.has_unit_state(UnitState::Attached);
         },
         [](const Unit&) { return true; });
 }

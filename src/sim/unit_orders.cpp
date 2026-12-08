@@ -2525,7 +2525,7 @@ void Unit::set_up_initial_rally(lua_State* L, SimState* sim) {
         }
         sim->number_command(rally);
     }
-    rally_orders_.push_back(rally);
+    add_rally_order(rally);
 }
 
 void Unit::validate_rally_orders(SimContext& ctx) {

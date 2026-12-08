@@ -1257,6 +1257,9 @@ private:
     void sync_intel();
     /// Paint (+1) or rub out (-1) a handle of `army`'s intel.
     void paint_intel(i32 army, IntelSource source, const Vector3& pos, u32 radius, i8 delta);
+    /// Move a painted handle of `army`'s intel from `from` to `to` via crescent delta raster.
+    void paint_intel_move(i32 army, IntelSource source, const Vector3& from, const Vector3& to,
+                          u32 radius);
     /// The armies' senses before counters, at `pos` (GetNewReconFor of the
     /// sharers).
     u8 recon_senses(const Vector3& pos, u32 sharers, bool below, bool sonar) const;

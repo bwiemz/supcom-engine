@@ -283,6 +283,9 @@ void EntityRegistry::unregister_entity(EntityId id) {
                 u.set_target_grid_handle(-1, 0, 0);
             }
         }
+        if (!entity->is_prop()) {
+            line_colliders_.remove(id);
+        }
     }
     if (entity->has_recon_entry() && !entity->recon_gone_queued()) {
         entity->set_recon_gone_queued(true);
@@ -406,6 +409,7 @@ void EntityRegistry::init_spatial_grid(u32 map_width, u32 map_height) {
     // (the order it was made, as Moho links each as it is made).
     for_each([](Entity& e) { e.cell_link() = CellLink{}; });
     cells_.init(map_width, map_height);
+    line_colliders_.init(map_width, map_height);
 
     // Retroactively insert all existing entities (e.g. props created before grid init)
     for_each([this](Entity& e) {
@@ -416,6 +420,8 @@ void EntityRegistry::init_spatial_grid(u32 map_width, u32 map_height) {
         if (e.is_prop()) {
             e.set_prop_cell(-1);
             prop_cell_update(e);
+        } else {
+            line_colliders_.add_or_update(e);
         }
         cells_.link(e);
     });
@@ -518,8 +524,11 @@ void EntityRegistry::notify_moved(Entity& entity, bool moved) {
     }
     if (entity.is_prop()) {
         prop_cell_update(entity);
-    } else if (entity.is_unit() && !target_grid_dirty_) {
-        target_grid_update_pos(static_cast<const Unit&>(entity));
+    } else {
+        if (entity.is_unit() && !target_grid_dirty_) {
+            target_grid_update_pos(static_cast<const Unit&>(entity));
+        }
+        line_colliders_.update_position(entity);
     }
 
     i32 new_cx, new_cz;
@@ -968,7 +977,10 @@ void EntityRegistry::notify_collision_shape_changed(Entity& entity) {
     if (entity.shape_reach() > COLLIDER_REACH) large_colliders_.insert(entity.entity_id());
     else large_colliders_.erase(entity.entity_id());
     // As Moho installs a new collision primitive: relinked at once.
-    if (grid_initialized_) cells_.link(entity);
+    if (grid_initialized_) {
+        cells_.link(entity);
+        line_colliders_.add_or_update(entity);
+    }
 }
 
 bool EntityRegistry::any_unit_collider_impl(f32 x0, f32 z0, f32 x1, f32 z1,
@@ -1026,6 +1038,10 @@ void EntityRegistry::collect_colliders(f32 x0, f32 z0, f32 x1, f32 z1,
 
 void EntityRegistry::collect_line_colliders(f32 x0, f32 z0, f32 x1, f32 z1,
                                             std::vector<EntityId>& out) const {
+    if (grid_initialized_) {
+        line_colliders_.collect_along_segment_ids(x0, z0, x1, z1, out, true);
+        return;
+    }
     gather_colliders(x0, z0, x1, z1, false, out);
 }
 

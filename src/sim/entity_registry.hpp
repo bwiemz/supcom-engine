@@ -5,6 +5,7 @@
 #include "sim/entity_id.hpp"
 #include "sim/entity_table.hpp"
 #include "sim/id_pool.hpp"
+#include "sim/line_collider_grid.hpp"
 #include "sim/sim_random.hpp"
 
 #include <algorithm>
@@ -519,6 +520,8 @@ private:
     /// leaves as collect_garbage frees it, not as it is unregistered: Moho's
     /// gathers find a destroyed one until the end of the beat.
     CollisionCells cells_;
+    /// Prop-free 16u spatial grid for projectile and collision-beam line queries.
+    LineColliderGrid line_colliders_;
 
     // Derived/transient unit indexes (rebuilt lazily after StateIO::load).
     mutable std::unordered_map<u32, CommandHolderSet> command_holders_;

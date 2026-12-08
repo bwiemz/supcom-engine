@@ -647,6 +647,7 @@ void Unit::on_category_added(u32 cat_id) {
     if (!reg) return;
     static const CategoryName kStaging{"AIRSTAGINGPLATFORM"};
     static const CategoryName kFactory{"FACTORY"};
+    static const CategoryName kCqueMov{"CQUEMOV"};
     static const CategoryName kFavorsWater{"FAVORSWATER"};
     static const CategoryName kTransportation{"TRANSPORTATION"};
     static const CategoryName kMobile{"MOBILE"};
@@ -655,6 +656,8 @@ void Unit::on_category_added(u32 cat_id) {
         reg->note_staging_platform(*this);
     } else if (cat_id == kFactory.id) {
         reg->note_skirt_reach(skirt_reach());
+        reg->note_rally_unit_changed(*this);
+    } else if (cat_id == kCqueMov.id) {
         reg->note_rally_unit_changed(*this);
     } else if (cat_id == kFavorsWater.id) {
         if (!destroyed() && !command_queue_.empty()) {

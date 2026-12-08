@@ -125,13 +125,14 @@ bool same_formation(const Unit& a, const Unit& b) {
 }
 
 bool attacking(const Unit& u) {
-    return u.has_unit_state("Attacking");
+    return u.has_unit_state(UnitState::Attacking);
 }
 
 /// Hoisted owner fields for ignored() inside candidate loops.
 struct OwnerIgnoreCtx {
     const Unit* owner = nullptr;
     EntityId owner_id{};
+    UnitLayer layer_enum = UnitLayer::Land;
     const std::string* layer = nullptr;
     bool naval = false;
     bool ignores_structures = false;
@@ -143,10 +144,11 @@ struct OwnerIgnoreCtx {
         return {
             &u,
             u.entity_id(),
+            u.layer_enum(),
             &u.layer(),
             u.is_naval(),
             (u.footprint().flags & blueprints::kFootprintIgnoreStructures) != 0,
-            u.has_unit_state("Upgrading"),
+            u.has_unit_state(UnitState::Upgrading),
             awaited_transport(u),
             u.army(),
         };
@@ -157,8 +159,10 @@ struct OwnerIgnoreCtx {
 /// owner ignores `c` altogether.
 bool ignored_fast(const OwnerIgnoreCtx& o, const Unit& c) {
     if (&c == o.owner || !steers(c) || !c.is_mobile()) return true;
-    if (c.has_unit_state("Attached")) return true;
-    if (c.layer() != *o.layer || (o.naval && !c.is_naval())) return true;
+    if (c.has_unit_state(UnitState::Attached)) return true;
+    if (c.layer_enum() != o.layer_enum ||
+        (o.layer_enum == UnitLayer::Custom && c.layer() != *o.layer) || (o.naval && !c.is_naval()))
+        return true;
     if (can_fly(c) && (c.is_air_unit() || c.transport_capacity() > 0)) return true;
     // One that ignores structures passes over a unit with no footprint flags at all
     // (func_IsSourceUnit, 0x0062EEA0).

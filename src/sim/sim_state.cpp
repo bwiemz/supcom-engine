@@ -3446,6 +3446,22 @@ void SimState::paint_intel(i32 army, IntelSource source, const Vector3& pos, u32
     }
 }
 
+void SimState::paint_intel_move(i32 army, IntelSource source, const Vector3& from,
+                                const Vector3& to, u32 radius) {
+    if (!intel_grids_ || army < 0 || radius == 0) return;
+    const map::IntelLayer layer = intel_source_layer(source);
+    const u32 n = intel_grids_->armies();
+    const auto move_one = [&](u32 a) {
+        intel_grids_->grid(a, layer).move_circle_world(from.x, from.z, to.x, to.z, radius);
+    };
+    if (intel_source_is_field(source)) {
+        for (u32 a = 0; a < n; ++a)
+            if (a != static_cast<u32>(army)) move_one(a);
+    } else if (static_cast<u32>(army) < n) {
+        move_one(static_cast<u32>(army));
+    }
+}
+
 namespace {
 /// A radius as Moho's handles keep it: whole units, never below 0.
 u32 intel_radius(f32 r) {
@@ -3544,9 +3560,8 @@ void SimState::sync_intel() {
             if (update || stopped) {
                 h.last_tick = tick;
                 if (pos.x != h.pos.x || pos.y != h.pos.y || pos.z != h.pos.z) {
-                    paint_intel(army, source, h.pos, h.radius, -1);
+                    paint_intel_move(army, source, h.pos, pos, h.radius);
                     h.pos = pos;
-                    paint_intel(army, source, h.pos, h.radius, 1);
                 }
             }
         }
