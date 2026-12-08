@@ -653,8 +653,8 @@ void StateIO::load(StateReader& r, CategoryExpr& c, int depth) {
 // ----------------------------------------------------------------- Weapon
 
 void StateIO::save(StateWriter& w, const Weapon& wp) {
-    // cached_muzzle_bd_, cached_muzzle_bone_idx_, cached_fire_control_, cached_fc_manip_ver_,
-    // cached_fc_label_: transient bone/manipulator pointer caches rebuilt on demand.
+    // target_priorities_version_, cached_muzzle_bd_, cached_muzzle_bone_idx_,
+    // cached_fire_control_, cached_fc_manip_ver_, cached_fc_label_: transient caches/versions.
     w.tag("WEAP");
     w.str(wp.label);
     w.f32v(wp.max_range);
@@ -811,6 +811,7 @@ void StateIO::load(StateReader& r, Weapon& wp) {
     wp.bomb_drop_threshold = r.f32v();
     wp.target_priorities.resize(r.size(5));
     for (CategoryExpr& c : wp.target_priorities) load(r, c);
+    wp.note_target_priorities_changed();
     load(r, wp.restrict_disallow);
     load(r, wp.restrict_only_allow);
     wp.above_water_targets_only = r.b();

@@ -320,7 +320,7 @@ public:
 private:
     void push_back_pending(Traveler& t);
     void unlink_pending(Traveler& t);
-    void work_serial_step(PathTables& tables, i32& budget);
+    void work_serial_step(PathTables& tables, i32& budget, WorkerPool* pool);
 
     Traveler* head_ = nullptr;
     Traveler* tail_ = nullptr;

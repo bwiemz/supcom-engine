@@ -467,6 +467,7 @@ static int weapon_SetTargetingPriorities(lua_State* L) {
             if (!priority.empty()) w->target_priorities.push_back(std::move(priority));
         }
     }
+    w->note_target_priorities_changed();
     return 0;
 }
 

@@ -382,8 +382,9 @@ void Navigator::navigate(Unit& unit, PrepareMoveCache* cache) {
         ended_ = true;
         return;
     }
-    tables->sync_caps();
-    tables->prewarm_caps(unit.footprint());
+    auto* pool = &WorkerPool::instance();
+    tables->sync_caps(pool);
+    tables->prewarm_caps(unit.footprint(), pool);
     // CAiNavigatorLand::Execute: the path navigator first.
     const bool moved = pos.x != last_pos_.x || pos.y != last_pos_.y || pos.z != last_pos_.z;
     last_pos_ = pos;

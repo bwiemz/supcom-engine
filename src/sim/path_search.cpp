@@ -452,17 +452,17 @@ bool PathQueue::queued(const Traveler& t) const {
     return t.queue_ == this;
 }
 
-void PathQueue::work_serial_step(PathTables& tables, i32& budget) {
+void PathQueue::work_serial_step(PathTables& tables, i32& budget, WorkerPool* pool) {
     if (!search_.traveler()) {
         if (!head_) return;
         Traveler* t = head_;
         unlink_pending(*t);
         if (const blueprints::Footprint* fp = t->prewarm_footprint()) {
-            tables.prewarm_caps(*fp, nullptr);
+            tables.prewarm_caps(*fp, pool);
         }
         search_.begin(*t);
     } else if (const blueprints::Footprint* fp = search_.traveler()->prewarm_footprint()) {
-        tables.prewarm_caps(*fp, nullptr);
+        tables.prewarm_caps(*fp, pool);
     }
     const PathSearch::Step step = search_.run(tables, budget);
     // Out of budget, it stays in flight for the next tick.
@@ -589,12 +589,12 @@ void PathQueue::work(PathTables& tables, i32& budget, WorkerPool* pool) {
                 }
                 clear_scratch();
                 if (need_serial_tail && budget > 0) {
-                    work_serial_step(tables, budget);
+                    work_serial_step(tables, budget, pool);
                 }
                 continue;
             }
         }
-        work_serial_step(tables, budget);
+        work_serial_step(tables, budget, pool);
     }
 }
 

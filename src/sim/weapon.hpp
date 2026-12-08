@@ -332,6 +332,8 @@ public:
                                          size_t max_out);
     /// Fast digest of query-relevant Weapon config fields (catches direct Lua binding writes).
     u64 query_digest() const;
+    /// Bump monotonic version after mutating `target_priorities` so `query_digest()` stays O(1).
+    void note_target_priorities_changed() { ++target_priorities_version_; }
     /// Install/clear the active thread-local speculative plan during serial commit.
     static void set_speculative_plan(const SpeculativePlan* plan);
     /// Legacy fallback notification when running without SimState::target_world_epoch_.
@@ -485,6 +487,7 @@ private:
     i32 resolve_muzzle_bone(const Unit& owner) const;
 
     // Transient SimThread-only caches (never mutated during parallel speculation).
+    u32 target_priorities_version_ = 0;
     mutable const BoneData* cached_muzzle_bd_ = nullptr;
     mutable i32 cached_muzzle_bone_idx_ = -2;
     mutable const AimManipulator* cached_fire_control_ = nullptr;

@@ -34,13 +34,8 @@ u8 eval_multi_cell_caps(const blueprints::Footprint& fp, const map::Terrain::Cel
     if (x0 < 0 || z0 < 0 || x1 >= mw || z1 >= mh) return 0;
 
     if (pow2_lut) {
-        // Check blocking on every cell in [x0..x1] x [z0..z1] inclusive (matching map_caps()).
-        for (i32 z = z0; z <= z1; ++z) {
-            const size_t row = static_cast<size_t>(z) * static_cast<size_t>(mw);
-            for (i32 x = x0; x <= x1; ++x) {
-                if (pow2_lut[row + static_cast<size_t>(x)].blocking != 0) return 0;
-            }
-        }
+        // Fuse interior [x0..x1) x [z0..z1) blocking + height/slope scan, then check right/bottom
+        // border cells [x == x1] and [z == z1] for blocking (exact match to map_caps()).
         u16 min_raw = std::numeric_limits<u16>::max();
         u16 max_raw = 0;
         u16 max_diff_raw = 0;
@@ -48,10 +43,16 @@ u8 eval_multi_cell_caps(const blueprints::Footprint& fp, const map::Terrain::Cel
             const size_t row = static_cast<size_t>(qz) * static_cast<size_t>(mw);
             for (i32 qx = x0; qx < x1; ++qx) {
                 const map::Terrain::CellCaps& c = pow2_lut[row + static_cast<size_t>(qx)];
+                if (c.blocking != 0) return 0;
                 if (c.min_raw < min_raw) min_raw = c.min_raw;
                 if (c.max_raw > max_raw) max_raw = c.max_raw;
                 if (track_slope && c.max_diff_raw > max_diff_raw) max_diff_raw = c.max_diff_raw;
             }
+            if (pow2_lut[row + static_cast<size_t>(x1)].blocking != 0) return 0;
+        }
+        const size_t bottom_row = static_cast<size_t>(z1) * static_cast<size_t>(mw);
+        for (i32 x = x0; x <= x1; ++x) {
+            if (pow2_lut[bottom_row + static_cast<size_t>(x)].blocking != 0) return 0;
         }
         const f32 lowest = static_cast<f32>(min_raw) * scale;
         const f32 highest = static_cast<f32>(max_raw) * scale;
@@ -65,12 +66,6 @@ u8 eval_multi_cell_caps(const blueprints::Footprint& fp, const map::Terrain::Cel
         return caps;
     }
 
-    for (i32 z = z0; z <= z1; ++z) {
-        const size_t row = static_cast<size_t>(z) * static_cast<size_t>(mw);
-        for (i32 x = x0; x <= x1; ++x) {
-            if (f32_lut[row + static_cast<size_t>(x)].blocking != 0) return 0;
-        }
-    }
     f32 lowest = std::numeric_limits<f32>::infinity();
     f32 highest = -std::numeric_limits<f32>::infinity();
     f32 step = 0.0f;
@@ -78,10 +73,16 @@ u8 eval_multi_cell_caps(const blueprints::Footprint& fp, const map::Terrain::Cel
         const size_t row = static_cast<size_t>(qz) * static_cast<size_t>(mw);
         for (i32 qx = x0; qx < x1; ++qx) {
             const map::Terrain::CellCapsF32& c = f32_lut[row + static_cast<size_t>(qx)];
+            if (c.blocking != 0) return 0;
             lowest = std::min(lowest, c.lowest);
             highest = std::max(highest, c.highest);
             if (track_slope) step = std::max(step, c.max_step);
         }
+        if (f32_lut[row + static_cast<size_t>(x1)].blocking != 0) return 0;
+    }
+    const size_t bottom_row = static_cast<size_t>(z1) * static_cast<size_t>(mw);
+    for (i32 x = x0; x <= x1; ++x) {
+        if (f32_lut[bottom_row + static_cast<size_t>(x)].blocking != 0) return 0;
     }
     u8 caps = fp.caps;
     if (fp.min_water_depth > water - highest) caps &= static_cast<u8>(~kWaterSubSeabed);
@@ -118,42 +119,73 @@ void TerrainCapsCache::fill_rect(Entry& entry, const map::Terrain& terrain, i32 
     u64* const bits = entry.bits.data();
 
     const auto fill_rows = [&](i32 r0, i32 r1) {
-        for (i32 z = r0; z < r1; ++z) {
-            const size_t row_base = static_cast<size_t>(z) * static_cast<size_t>(mw);
-            for (i32 x = cx0; x < cx1; ++x) {
-                const u8 caps = eval_multi_cell_caps(entry.fp, pow2_lut, f32_lut, scale, water,
-                                                     track_slope, mw, mh, x, z);
-                const size_t idx = row_base + static_cast<size_t>(x);
-                if (!two_bit) {
-                    const size_t word = idx >> 6;
-                    const u64 mask = 1ull << (idx & 63u);
-                    if (caps != 0) bits[word] |= mask;
-                    else bits[word] &= ~mask;
-                } else {
-                    const u64 code = caps == 0           ? 0ull
-                                     : caps == full_caps ? 3ull
-                                     : caps == land_only ? 1ull
-                                                         : 2ull;
-                    const size_t bit_pos = idx << 1;
-                    const size_t word = bit_pos >> 6;
-                    const u32 shift = static_cast<u32>(bit_pos & 63u);
-                    bits[word] = (bits[word] & ~(3ull << shift)) | (code << shift);
+        if (!two_bit) {
+            for (i32 z = r0; z < r1; ++z) {
+                const size_t row_base = static_cast<size_t>(z) * static_cast<size_t>(mw);
+                i32 x = cx0;
+                while (x < cx1) {
+                    const size_t idx0 = row_base + static_cast<size_t>(x);
+                    const size_t word = idx0 >> 6;
+                    const u32 start_bit = static_cast<u32>(idx0 & 63u);
+                    const i32 count = std::min(cx1 - x, static_cast<i32>(64u - start_bit));
+                    u64 val = 0;
+                    for (i32 k = 0; k < count; ++k) {
+                        const u8 caps = eval_multi_cell_caps(entry.fp, pow2_lut, f32_lut, scale,
+                                                             water, track_slope, mw, mh, x + k, z);
+                        val |= static_cast<u64>(caps != 0) << (start_bit + static_cast<u32>(k));
+                    }
+                    if (count == 64) {
+                        bits[word] = val;
+                    } else {
+                        const u64 mask = ((1ull << static_cast<u32>(count)) - 1ull) << start_bit;
+                        bits[word] = (bits[word] & ~mask) | val;
+                    }
+                    x += count;
+                }
+            }
+        } else {
+            for (i32 z = r0; z < r1; ++z) {
+                const size_t row_base = static_cast<size_t>(z) * static_cast<size_t>(mw);
+                i32 x = cx0;
+                while (x < cx1) {
+                    const size_t idx0 = row_base + static_cast<size_t>(x);
+                    const size_t bit_pos0 = idx0 << 1;
+                    const size_t word = bit_pos0 >> 6;
+                    const u32 start_bit = static_cast<u32>(bit_pos0 & 63u);
+                    const i32 count = std::min(cx1 - x, static_cast<i32>((64u - start_bit) >> 1));
+                    u64 val = 0;
+                    for (i32 k = 0; k < count; ++k) {
+                        const u8 caps = eval_multi_cell_caps(entry.fp, pow2_lut, f32_lut, scale,
+                                                             water, track_slope, mw, mh, x + k, z);
+                        const u64 code = caps == 0           ? 0ull
+                                         : caps == full_caps ? 3ull
+                                         : caps == land_only ? 1ull
+                                                             : 2ull;
+                        val |= code << (start_bit + (static_cast<u32>(k) << 1));
+                    }
+                    if (count == 32) {
+                        bits[word] = val;
+                    } else {
+                        const u64 mask = ((1ull << (static_cast<u32>(count) << 1)) - 1ull)
+                                         << start_bit;
+                        bits[word] = (bits[word] & ~mask) | val;
+                    }
+                    x += count;
                 }
             }
         }
     };
 
-    // Full-width multi-row fills can run in parallel across 64-row bands: 64 * mw cells is always
-    // an exact multiple of 64 bits (for both 1-bit and 2-bit packing), so bands write disjoint u64
-    // words with zero synchronization.
+    // Full-width multi-row fills run in parallel across word-aligned row bands so bands write
+    // disjoint u64 words with zero synchronization: 16 rows when mw % 64 == 0, 64 rows otherwise.
     const bool full_width = cx0 == 0 && cx1 == mw && cz0 == 0 && cz1 == mh;
     const size_t area = static_cast<size_t>(cx1 - cx0) * static_cast<size_t>(cz1 - cz0);
     if (full_width && pool && pool->workers() > 0 && area >= 65536 && mh >= 128) {
-        constexpr i32 kBandRows = 64;
-        const size_t bands = static_cast<size_t>((mh + kBandRows - 1) / kBandRows);
+        const i32 band_rows = (mw & 63) == 0 ? 16 : 64;
+        const size_t bands = static_cast<size_t>((mh + band_rows - 1) / band_rows);
         pool->parallel_for(bands, 1, [&](size_t lo, size_t hi) {
-            const i32 r0 = static_cast<i32>(lo) * kBandRows;
-            const i32 r1 = std::min(mh, static_cast<i32>(hi) * kBandRows);
+            const i32 r0 = static_cast<i32>(lo) * band_rows;
+            const i32 r1 = std::min(mh, static_cast<i32>(hi) * band_rows);
             fill_rows(r0, r1);
         });
         return;

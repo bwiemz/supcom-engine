@@ -293,23 +293,6 @@ u64 mix_u64(u64 h, u64 v) {
     return h;
 }
 
-void hash_category_expr(u64& h, const CategoryExpr& expr) {
-    h = mix_u64(h, static_cast<u64>(expr.op()));
-    if (expr.op() == CategoryExpr::Op::Name) {
-        const std::string& name = expr.category_name();
-        h = mix_u64(h, name.size());
-        for (const unsigned char c : name) {
-            h = mix_u64(h, c);
-        }
-    } else {
-        const auto& ops = expr.operands();
-        h = mix_u64(h, ops.size());
-        for (const CategoryExpr& child : ops) {
-            hash_category_expr(h, child);
-        }
-    }
-}
-
 } // namespace
 
 u64 Weapon::query_digest() const {
@@ -335,10 +318,8 @@ u64 Weapon::query_digest() const {
         h = mix_u64(h, id.key());
         h = mix_u64(h, static_cast<u64>(static_cast<u32>(ttl)));
     }
+    h = mix_u64(h, target_priorities_version_);
     h = mix_u64(h, target_priorities.size());
-    for (const CategoryExpr& expr : target_priorities) {
-        hash_category_expr(h, expr);
-    }
     return h;
 }
 

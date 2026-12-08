@@ -178,20 +178,22 @@ struct QuatBasis {
     }
 
     /// Exact match to `quat_rotate(q, {sx, 0, 0})`, `{0, sy, 0}`, `{0, 0, sz}`.
+    /// Zero lanes keep `+ 0.0f` so IEEE-754 `-0.0f` canonicalizes to `+0.0f` identically to
+    /// `quat_rotate()` (e.g., `dmath::atan2(±0.0f, -1.0f)` in `Prop::whack`).
     Vector3 rotate_x(f32 sx) const {
-        return {2.0f * (m00 * sx) + sx, 2.0f * (m10 * sx), 2.0f * (m20 * sx)};
+        return {2.0f * (m00 * sx) + sx, 2.0f * (m10 * sx) + 0.0f, 2.0f * (m20 * sx) + 0.0f};
     }
     Vector3 rotate_y(f32 sy) const {
-        return {2.0f * (m01 * sy), 2.0f * (m11 * sy) + sy, 2.0f * (m21 * sy)};
+        return {2.0f * (m01 * sy) + 0.0f, 2.0f * (m11 * sy) + sy, 2.0f * (m21 * sy) + 0.0f};
     }
     Vector3 rotate_z(f32 sz) const {
-        return {2.0f * (m02 * sz), 2.0f * (m12 * sz), 2.0f * (m22 * sz) + sz};
+        return {2.0f * (m02 * sz) + 0.0f, 2.0f * (m12 * sz) + 0.0f, 2.0f * (m22 * sz) + sz};
     }
 
     /// Exact match to `quat_rotate(q, {1, 0, 0})`, `{0, 1, 0}`, `{0, 0, 1}`.
-    Vector3 axis_x() const { return {2.0f * m00 + 1.0f, 2.0f * m10, 2.0f * m20}; }
-    Vector3 axis_y() const { return {2.0f * m01, 2.0f * m11 + 1.0f, 2.0f * m21}; }
-    Vector3 axis_z() const { return {2.0f * m02, 2.0f * m12, 2.0f * m22 + 1.0f}; }
+    Vector3 axis_x() const { return {2.0f * m00 + 1.0f, 2.0f * m10 + 0.0f, 2.0f * m20 + 0.0f}; }
+    Vector3 axis_y() const { return {2.0f * m01 + 0.0f, 2.0f * m11 + 1.0f, 2.0f * m21 + 0.0f}; }
+    Vector3 axis_z() const { return {2.0f * m02 + 0.0f, 2.0f * m12 + 0.0f, 2.0f * m22 + 1.0f}; }
 };
 
 } // namespace
