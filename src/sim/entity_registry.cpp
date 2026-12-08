@@ -627,9 +627,11 @@ void EntityRegistry::target_grid_remove(const Unit& unit) const {
     }
     bucket.pop_back();
     unit.set_target_grid_handle(-1, 0, 0);
-    if (target_army_counts_[slot] > 0 && --target_army_counts_[slot] == 0 &&
-        slot < kTargetArmySlots) {
-        active_target_armies_mask_ &= ~(u32{1} << slot);
+    if (target_army_counts_[slot] > 0) {
+        --target_army_counts_[slot];
+        if (target_army_counts_[slot] == 0 && slot < kTargetArmySlots) {
+            active_target_armies_mask_ &= ~(u32{1} << slot);
+        }
     }
 }
 

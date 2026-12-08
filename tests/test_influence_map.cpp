@@ -385,7 +385,8 @@ TEST_CASE("Flat InfluenceMap preserves ascending EntityId order, churn integrity
     }
     for (i32 z = 0; z < map.height(); ++z) {
         for (i32 x = 0; x < map.width(); ++x) {
-            const size_t c = static_cast<size_t>(x + z * map.width());
+            const size_t c =
+                static_cast<size_t>(x) + static_cast<size_t>(z) * static_cast<size_t>(map.width());
             for (i32 a = 1; a <= 3; ++a) {
                 CHECK(std::bit_cast<u32>(map.cell_threat(x, z, ThreatType::Overall, a)) ==
                       std::bit_cast<u32>(ref_overall[c][static_cast<size_t>(a)]));

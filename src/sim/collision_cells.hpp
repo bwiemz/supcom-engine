@@ -115,7 +115,8 @@ private:
             u32 first_node = kNil;
         };
         static const Entity* tombstone() {
-            return reinterpret_cast<const Entity*>(static_cast<uintptr_t>(1));
+            alignas(16) static constexpr unsigned char kSentinel = 0;
+            return reinterpret_cast<const Entity*>(&kSentinel);
         }
 
         std::vector<Slot> slots;

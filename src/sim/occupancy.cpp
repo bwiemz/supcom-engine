@@ -129,7 +129,7 @@ u8 map_caps(const blueprints::Footprint& fp, const map::Terrain& terrain, i32 x0
     // Multi-cell footprint: fuse blocking check, min/max height, and horizontal/vertical edge
     // steps into a single row-major pass so each heightmap vertex is read once instead of 5x.
     const bool track_slope = (fp.caps & kLandSeabed) != 0 && fp.max_slope != 0.0f;
-    const auto span_x = static_cast<size_t>(x1 - x0 + 1);
+    const auto span_x = static_cast<size_t>(static_cast<i64>(x1) - static_cast<i64>(x0) + 1);
     constexpr size_t kStackCols = 32;
     std::array<f32, kStackCols> stack_prev{};
     std::vector<f32> heap_prev;

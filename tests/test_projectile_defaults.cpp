@@ -454,6 +454,7 @@ TEST_CASE("ProjectilePhysicsTemplate preserves absent fields and replays RNG bit
     }};
 
     std::vector<Baseline> uncached;
+    uncached.reserve(cases.size());
     for (size_t i = 0; i < cases.size(); ++i) {
         uncached.push_back(
             run_case(cases[i].first, cases[i].second, 100u + static_cast<osc::u32>(i)));

@@ -286,6 +286,7 @@ TEST_CASE("pooled collision cells keep LIFO order across churn, recycling, and w
     EntityRegistry reg;
     reg.init_spatial_grid(512, 512);
     std::vector<EntityId> ids;
+    ids.reserve(12);
     for (int i = 0; i < 12; ++i) {
         ids.push_back(
             add_unit(reg, {10.0f + 0.05f * static_cast<f32>(i), 0, 10.0f}, box(0.4f, 0.4f)));
@@ -324,8 +325,10 @@ TEST_CASE("for_each_in_rect and gather_into spill past inline dedup and allow re
     // 28 units across cells [2..5] x [2..5], including wide boxes spanning multiple cells so
     // dedup spills past the 16-entry inline stack set into thread-local storage.
     for (int i = 0; i < 28; ++i) {
-        const f32 x = 9.0f + static_cast<f32>(i % 7) * 2.0f;
-        const f32 z = 9.0f + static_cast<f32>(i / 7) * 3.5f;
+        const int col = i % 7;
+        const int row = i / 7;
+        const f32 x = 9.0f + static_cast<f32>(col) * 2.0f;
+        const f32 z = 9.0f + static_cast<f32>(row) * 3.5f;
         const bool wide = (i % 3 == 0);
         add_unit(reg, {x, 0, z}, wide ? box(3.0f, 3.0f) : box(0.5f, 0.5f));
     }
@@ -376,6 +379,7 @@ TEST_CASE("for_each_in_rect and gather_into spill past inline dedup and allow re
     // Concurrent read-only queries across threads mutate neither CollisionCells nor Entity.
     std::atomic<bool> all_ok{true};
     std::vector<std::thread> threads;
+    threads.reserve(4);
     for (int t = 0; t < 4; ++t) {
         threads.emplace_back([&] {
             std::vector<Entity*> local;
