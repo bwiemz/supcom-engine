@@ -71,6 +71,38 @@ LUA_API void     osc_lua_set_category_mt (lua_State *L, int idx);
    category metatable itself is registered/changed or a snapshot loads. */
 LUA_API uint64_t osc_lua_category_write_epoch (lua_State *L);
 
+/* Hostkey slot indices matching osc::sim::LuaKey::UiLeft..UiDepth (11..17). */
+#define LUA_HOSTKEY_UI_LEFT    11
+#define LUA_HOSTKEY_UI_TOP     12
+#define LUA_HOSTKEY_UI_RIGHT   13
+#define LUA_HOSTKEY_UI_BOTTOM  14
+#define LUA_HOSTKEY_UI_WIDTH   15
+#define LUA_HOSTKEY_UI_HEIGHT  16
+#define LUA_HOSTKEY_UI_DEPTH   17
+
+/* Bitmask of which UI layout fields (Left..Depth) to read / which were dirty. */
+#define LUA_UILAYOUT_LEFT      (1u << 0u)
+#define LUA_UILAYOUT_TOP       (1u << 1u)
+#define LUA_UILAYOUT_RIGHT     (1u << 2u)
+#define LUA_UILAYOUT_BOTTOM    (1u << 3u)
+#define LUA_UILAYOUT_WIDTH     (1u << 4u)
+#define LUA_UILAYOUT_HEIGHT    (1u << 5u)
+#define LUA_UILAYOUT_DEPTH     (1u << 6u)
+#define LUA_UILAYOUT_RECT      (LUA_UILAYOUT_LEFT | LUA_UILAYOUT_TOP | \
+                                LUA_UILAYOUT_RIGHT | LUA_UILAYOUT_BOTTOM | \
+                                LUA_UILAYOUT_WIDTH | LUA_UILAYOUT_HEIGHT)
+#define LUA_UILAYOUT_ALL       (LUA_UILAYOUT_RECT | LUA_UILAYOUT_DEPTH)
+
+/* Fused direct Table* reader for UI layout LazyVars ("Left".."Depth" in
+   hostkey slots 11..17) with zero stack push/pop and zero string hashing.
+   For each bit i set in `want_mask` (0..6): writes the clean value (plain
+   number, numeric string, or LazyVar table's clean lv[1]) into `out[i]`, or
+   sets bit i in the returned dirty mask when lv[1] is nil so the caller can
+   invoke the LazyVar's __call in Lua. */
+LUA_API unsigned int lua_read_ui_layout (lua_State *L, int idx,
+                                         unsigned int want_mask,
+                                         float out[7]);
+
 #ifdef __cplusplus
 }
 #endif

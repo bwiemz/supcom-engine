@@ -267,14 +267,12 @@ void collect_hit(lua_State* L, UIControl* ctrl, f32 x, f32 y,
     if (!ctrl->hidden() && !ctrl->hit_test_disabled() && !(skip && skip->count(ctrl))) {
         lua_rawgeti(L, LUA_REGISTRYINDEX, ctrl->lua_table_ref());
         const int tbl = lua_gettop(L);
-        const f32 left = read_lazyvar(L, tbl, "Left");
-        const f32 top = read_lazyvar(L, tbl, "Top");
-        const auto rect =
-            control_rect(left, top, read_lazyvar(L, tbl, "Right"), read_lazyvar(L, tbl, "Bottom"),
-                         read_lazyvar(L, tbl, "Width"), read_lazyvar(L, tbl, "Height"));
-        const bool inside = x >= rect.x && x < rect.x + rect.w && y >= rect.y &&
-                            y < rect.y + rect.h &&
-                            (!ctrl->alpha_hit_test() || opaque(*ctrl, x - left, y - top));
+        const UILayout layout = read_ui_rect_layout(L, tbl);
+        const auto rect = control_rect(layout.left, layout.top, layout.right, layout.bottom,
+                                       layout.width, layout.height);
+        const bool inside =
+            x >= rect.x && x < rect.x + rect.w && y >= rect.y && y < rect.y + rect.h &&
+            (!ctrl->alpha_hit_test() || opaque(*ctrl, x - layout.left, y - layout.top));
         const f32 depth = inside ? read_lazyvar(L, tbl, "Depth") : 0.0f;
         lua_pop(L, 1);
         if (inside && (!best || depth > best_depth)) {
@@ -356,10 +354,9 @@ i32 item_list_row(lua_State* L, const UIControl& list, const UIEvent& ev) {
     lua_rawgeti(L, LUA_REGISTRYINDEX, list.lua_table_ref());
     const int tbl = lua_gettop(L);
     if (lua_istable(L, tbl)) {
-        const auto rect =
-            control_rect(read_lazyvar(L, tbl, "Left"), read_lazyvar(L, tbl, "Top"),
-                         read_lazyvar(L, tbl, "Right"), read_lazyvar(L, tbl, "Bottom"),
-                         read_lazyvar(L, tbl, "Width"), read_lazyvar(L, tbl, "Height"));
+        const UILayout layout = read_ui_rect_layout(L, tbl);
+        const auto rect = control_rect(layout.left, layout.top, layout.right, layout.bottom,
+                                       layout.width, layout.height);
         if (ev.mouse_x >= rect.x && ev.mouse_x < rect.x + rect.w) {
             row = item_list_row_at(list, rect.h, static_cast<f32>(ev.mouse_y - rect.y));
         }
@@ -807,10 +804,9 @@ TrackPoint track_point(lua_State* L, const UIControl& bar, const UIEvent& ev) {
     lua_rawgeti(L, LUA_REGISTRYINDEX, bar.lua_table_ref());
     const int tbl = lua_gettop(L);
     if (lua_istable(L, tbl)) {
-        const auto rect =
-            control_rect(read_lazyvar(L, tbl, "Left"), read_lazyvar(L, tbl, "Top"),
-                         read_lazyvar(L, tbl, "Right"), read_lazyvar(L, tbl, "Bottom"),
-                         read_lazyvar(L, tbl, "Width"), read_lazyvar(L, tbl, "Height"));
+        const UILayout layout = read_ui_rect_layout(L, tbl);
+        const auto rect = control_rect(layout.left, layout.top, layout.right, layout.bottom,
+                                       layout.width, layout.height);
         const bool vert = bar.scroll_axis() == "Vert";
         point.at = static_cast<f32>(vert ? ev.mouse_y - rect.y : ev.mouse_x - rect.x);
         point.track = vert ? rect.h : rect.w;
@@ -942,21 +938,35 @@ void UIDispatch::hover_item_list(lua_State* L, UIControl* target, const UIEvent&
 
 void UIDispatch::update_controls(lua_State* L, UIControlRegistry& registry,
                                   f64 dt) {
-    // Snapshot control pointers before iterating.  OnFrame callbacks (e.g.
-    // menu animation completing → lobby import) can create hundreds of new
-    // controls, invalidating the registry's internal vector references.
+    // Snapshot active-frame control pointers before iterating.  OnFrame
+    // callbacks (e.g. menu animation completing -> lobby import) can create
+    // or toggle NeedsFrameUpdate on controls, mutating the registry's vectors.
     // unique_ptr elements are stable (the UIControl* doesn't move), so raw
-    // pointers remain valid — but we must re-check destroyed() after each pcall.
-    auto& all = registry.all();
-    std::vector<UIControl*> snapshot;
-    snapshot.reserve(all.size());
-    for (auto& p : all) {
+    // pointers remain valid -- we re-check destroyed() and needs_frame_update()
+    // after each pcall. Swap our scratch vector into a local so nested calls
+    // (if any) stay safe with zero allocations in steady state.
+    struct ScratchGuard {
+        std::vector<UIControl*>& pool;
+        std::vector<UIControl*> local;
+        explicit ScratchGuard(std::vector<UIControl*>& p) : pool(p) {
+            local.swap(pool);
+            local.clear();
+        }
+        ~ScratchGuard() {
+            local.clear();
+            if (local.capacity() > pool.capacity()) pool.swap(local);
+        }
+    } guard(frame_snapshot_);
+
+    const auto& active = registry.active_frame_controls();
+    guard.local.reserve(active.size());
+    for (UIControl* p : active) {
         if (p && !p->destroyed() && p->needs_frame_update() &&
             p->lua_table_ref() >= 0)
-            snapshot.push_back(p.get());
+            guard.local.push_back(p);
     }
 
-    for (auto* ctrl : snapshot) {
+    for (auto* ctrl : guard.local) {
         if (!ctrl || ctrl->destroyed() || ctrl->lua_table_ref() < 0) continue;
         if (!ctrl->needs_frame_update()) continue;
         if (ctrl->control_type() == UIControl::ControlType::Movie) {

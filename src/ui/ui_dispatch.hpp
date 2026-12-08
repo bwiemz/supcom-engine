@@ -192,6 +192,7 @@ private:
     UIControl* mouseover_list_ = nullptr; ///< the ItemList told of a row under the mouse
     i32 mouseover_row_ = -1;              ///< that row
     std::unordered_map<std::string, std::optional<AlphaMask>> alpha_masks_;
+    std::vector<UIControl*> frame_snapshot_; ///< scratch reused by update_controls
 };
 
 } // namespace osc::ui

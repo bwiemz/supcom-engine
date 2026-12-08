@@ -8,6 +8,7 @@
 #include "renderer/command_feedback.hpp"
 #include "renderer/renderer.hpp"
 #include "sim/sim_state.hpp"
+#include "ui/lazyvar.hpp"
 #include "ui/ui_control.hpp"
 #include "ui/console.hpp"
 #include "ui/keymap.hpp"
@@ -20,6 +21,7 @@
 #include "support/memory_mount.hpp"
 #include "support/temp_path.hpp"
 #include "support/tiny_movie.hpp"
+#include "support/vulkan_device.hpp"
 #include "video/movie_player.hpp"
 
 #include <GLFW/glfw3.h>
@@ -2095,4 +2097,296 @@ TEST_CASE("A press still reaches the control OnMouseButtonPress destroys, not it
     f.dispatch.on_mouse_button(GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS, 0);
     f.deliver();
     CHECK(f.check("whos('ButtonPress') == 'entry'"));
+}
+
+TEST_CASE("Host-key UI LazyVar reader matches read_lazyvar across clean, dirty, and dependent vars",
+          "[ui][lua][lazyvar]") {
+    osc::lua::LuaState lua;
+    auto res = lua.do_string(R"(
+        depth_calls = 0
+        local lv_mt = {
+            __call = function(self)
+                if self[1] == nil then
+                    self[1] = self.compute()
+                end
+                return self[1]
+            end,
+        }
+        local function make_lv(val, compute)
+            local t = { val, compute = compute }
+            function t:SetDirty() self[1] = nil end
+            function t:Set(v) self[1] = v end
+            return setmetatable(t, lv_mt)
+        end
+
+        base_x = make_lv(10, function() return 25 end)
+        ctrl = {}
+        -- Clean, dirty, plain number, numeric string, and dependent LazyVars:
+        ctrl.Left = make_lv(nil, function()
+            local v = base_x()
+            -- Side effect during Left() marks Right dirty before Right is read!
+            ctrl.Right:SetDirty()
+            return v + 5
+        end)
+        ctrl.Top = 40
+        ctrl.Right = make_lv(999, function() return ctrl.Left() + 120 end)
+        ctrl.Bottom = '260'
+        ctrl.Width = make_lv(120, function() return 120 end)
+        ctrl.Height = make_lv(nil, function() return 220 end)
+        ctrl.Depth = make_lv(nil, function()
+            depth_calls = depth_calls + 1
+            return 7
+        end)
+    )");
+    INFO((res.ok() ? std::string() : res.error().message));
+    REQUIRE(res.ok());
+
+    lua_State* L = lua.raw();
+    lua_getglobal(L, "ctrl");
+    const int tbl = lua_gettop(L);
+
+    // 1. read_ui_rect_layout must evaluate Left (which dirties Right), recompute Right & Height,
+    //    and MUST NOT evaluate Depth!
+    const osc::ui::UILayout rect_only = osc::ui::read_ui_rect_layout(L, tbl);
+    CHECK(lua_gettop(L) == tbl);
+    CHECK(rect_only.left == 15.0f);
+    CHECK(rect_only.top == 40.0f);
+    CHECK(rect_only.right == 135.0f);
+    CHECK(rect_only.bottom == 260.0f);
+    CHECK(rect_only.width == 120.0f);
+    CHECK(rect_only.height == 220.0f);
+    lua_getglobal(L, "depth_calls");
+    CHECK(lua_tonumber(L, -1) == 0.0);
+    lua_pop(L, 1);
+
+    // 2. read_ui_layout evaluates Depth too and matches read_lazyvar on every field.
+    const osc::ui::UILayout full = osc::ui::read_ui_layout(L, tbl);
+    CHECK(lua_gettop(L) == tbl);
+    CHECK(full.left == osc::ui::read_lazyvar(L, tbl, "Left"));
+    CHECK(full.top == osc::ui::read_lazyvar(L, tbl, "Top"));
+    CHECK(full.right == osc::ui::read_lazyvar(L, tbl, "Right"));
+    CHECK(full.bottom == osc::ui::read_lazyvar(L, tbl, "Bottom"));
+    CHECK(full.width == osc::ui::read_lazyvar(L, tbl, "Width"));
+    CHECK(full.height == osc::ui::read_lazyvar(L, tbl, "Height"));
+    CHECK(full.depth == 7.0f);
+    CHECK(full.depth == osc::ui::read_lazyvar(L, tbl, "Depth"));
+    lua_getglobal(L, "depth_calls");
+    CHECK(lua_tonumber(L, -1) == 1.0);
+    lua_pop(L, 1);
+
+    // 3. Pure-Lua SetDirty() on base_x + Left must immediately be observed (no stale C++ cache!).
+    REQUIRE(lua.do_string("base_x:SetDirty() ctrl.Left:SetDirty()").ok());
+    const osc::ui::UILayout after_dirty = osc::ui::read_ui_layout(L, tbl);
+    CHECK(after_dirty.left == 30.0f);
+    CHECK(after_dirty.right == 150.0f);
+    CHECK(after_dirty.depth == 7.0f);
+    lua_pop(L, 1);
+}
+
+TEST_CASE("UIControlRegistry tracks active_frame_controls, world_views, and movies dynamically",
+          "[ui][lua]") {
+    InputFixture f;
+    f.run(R"(
+        frame_log = {}
+        local function make(name)
+            local c = setmetatable({
+                OnFrame = function(self, dt)
+                    table.insert(frame_log, name)
+                    if self.stop_after then self:SetNeedsFrameUpdate(false) end
+                    if self.kill_other then self.kill_other:Destroy() end
+                end,
+            }, { __index = moho.control_methods })
+            InternalCreateGroup(c, GetFrame(0))
+            return c
+        end
+        for i = 1, 20 do make('static_' .. i) end
+        a = make('a')
+        b = make('b')
+        c = make('c')
+        a:SetNeedsFrameUpdate(true)
+        b:SetNeedsFrameUpdate(true)
+        c:SetNeedsFrameUpdate(true)
+        mov = setmetatable({}, { __index = moho.movie_methods })
+        InternalCreateMovie(mov, GetFrame(0))
+    )");
+
+    auto* ca = control_of(f.lua.raw(), "a");
+    auto* cb = control_of(f.lua.raw(), "b");
+    auto* cc = control_of(f.lua.raw(), "c");
+    auto* cmov = control_of(f.lua.raw(), "mov");
+    REQUIRE(ca);
+    REQUIRE(cb);
+    REQUIRE(cc);
+    REQUIRE(cmov);
+
+    CHECK(f.registry.active_frame_controls() == std::vector<osc::ui::UIControl*>{ca, cb, cc});
+    CHECK(f.registry.movies() == std::vector<osc::ui::UIControl*>{cmov});
+
+    // Registering a WorldView directly updates world_views(), and destroying drops it.
+    auto wv = std::make_unique<osc::ui::WorldView>();
+    osc::ui::WorldView* wv_ptr = wv.get();
+    const osc::u32 wv_id = f.registry.add(std::move(wv));
+    CHECK(f.registry.world_views() == std::vector<osc::ui::WorldView*>{wv_ptr});
+    CHECK(f.registry.get(wv_id) == wv_ptr);
+
+    // Turning NeedsFrameUpdate off and back on preserves ascending control_id() order.
+    f.run("a:SetNeedsFrameUpdate(false) a:SetNeedsFrameUpdate(true)");
+    CHECK(f.registry.active_frame_controls() == std::vector<osc::ui::UIControl*>{ca, cb, cc});
+
+    // Dynamic disable + destruction mid-OnFrame cleanly skips destroyed/disabled controls.
+    f.run("a.stop_after = true; a.kill_other = b");
+    f.dispatch.update_controls(f.lua.raw(), f.registry, 0.016);
+    CHECK(f.check("table.concat(frame_log, ',') == 'a,c'"));
+    CHECK(f.registry.active_frame_controls() == std::vector<osc::ui::UIControl*>{cc});
+
+    // Next frame only 'c' runs.
+    f.run("frame_log = {}");
+    f.dispatch.update_controls(f.lua.raw(), f.registry, 0.016);
+    CHECK(f.check("table.concat(frame_log, ',') == 'c'"));
+
+    // Destroying WorldView and Movie removes them from their compact lists.
+    f.registry.destroy(wv_id);
+    CHECK(f.registry.world_views().empty());
+    CHECK(f.registry.get(wv_id) == nullptr);
+    f.run("moho.control_methods.Destroy(mov)");
+    CHECK(f.registry.movies().empty());
+}
+
+TEST_CASE("UIRenderer grows instance buffers past MAX_UI_QUADS and fuses WorldView collection",
+          "[ui][renderer]") {
+    if (!osc::test::vulkan_device()) SKIP("no Vulkan device");
+
+    osc::vfs::VirtualFileSystem vfs;
+    osc::renderer::Renderer r;
+    REQUIRE(r.init(256, 256, "ui_quads_grow", /*offscreen=*/true));
+    r.init_ui_caches(&vfs);
+
+    osc::lua::LuaState lua;
+    osc::sim::SimState sim(lua.raw(), nullptr);
+    osc::ui::UIControlRegistry registry;
+    osc::lua::register_moho_bindings(lua, sim);
+    osc::lua::register_ui_bindings(lua, registry);
+
+    // 1. Create 9,000 visible solid-color Bitmap controls (> MAX_UI_QUADS = 8192):
+    //    8,500 green quads at depth 10 covering (2, 2, 16x16), followed by 500 red
+    //    quads at depth 20 covering (200, 200, 16x16). After depth-sorting, the red
+    //    quads sit at instance indices 8500..8999 — strictly beyond MAX_UI_QUADS — so
+    //    (208, 208) can only render red if the instance buffer grows dynamically.
+    auto res = lua.do_string(R"(
+        local root = GetFrame(0)
+        rawset(root, 'Left', 0) rawset(root, 'Top', 0)
+        rawset(root, 'Right', 256) rawset(root, 'Bottom', 256)
+        rawset(root, 'Width', 256) rawset(root, 'Height', 256)
+        rawset(root, 'Depth', 0)
+        bitmaps = {}
+        for i = 1, 9000 do
+            local b = setmetatable({}, { __index = moho.bitmap_methods })
+            InternalCreateBitmap(b, root)
+            if i <= 8500 then
+                rawset(b, 'Left', 2) rawset(b, 'Top', 2)
+                rawset(b, 'Right', 18) rawset(b, 'Bottom', 18)
+                rawset(b, 'Width', 16) rawset(b, 'Height', 16)
+                rawset(b, 'Depth', 10)
+                b:InternalSetSolidColor('ff00ff00')
+            else
+                rawset(b, 'Left', 200) rawset(b, 'Top', 200)
+                rawset(b, 'Right', 216) rawset(b, 'Bottom', 216)
+                rawset(b, 'Width', 16) rawset(b, 'Height', 16)
+                rawset(b, 'Depth', 20)
+                b:InternalSetSolidColor('ffff0000')
+            end
+            bitmaps[i] = b
+        end
+    )");
+    INFO((res.ok() ? std::string() : res.error().message));
+    REQUIRE(res.ok());
+
+    auto capture_frame = [&]() -> osc::ImageRGBA8 {
+        osc::ImageRGBA8 captured;
+        REQUIRE(r.request_capture([&](osc::ImageRGBA8 img) { captured = std::move(img); }));
+        r.render_ui_only(lua.raw(), &registry);
+        REQUIRE(captured.width == 256);
+        REQUIRE(captured.height == 256);
+        REQUIRE(captured.pixels.size() == 256u * 256u * 4u);
+        return captured;
+    };
+    auto pixel_at = [](const osc::ImageRGBA8& img, osc::u32 x, osc::u32 y) {
+        const size_t off = (static_cast<size_t>(y) * img.width + x) * 4u;
+        return std::array<osc::u8, 4>{img.pixels[off], img.pixels[off + 1], img.pixels[off + 2],
+                                      img.pixels[off + 3]};
+    };
+
+    // Render two frames so both FRAMES_IN_FLIGHT slots grow dynamically past 8,192.
+    for (int frame = 0; frame < 2; ++frame) {
+        const auto img = capture_frame();
+        const auto green_px = pixel_at(img, 8, 8);
+        CHECK(green_px[0] < 10);
+        CHECK(green_px[1] > 240);
+        CHECK(green_px[2] < 10);
+        const auto red_px = pixel_at(img, 208, 208);
+        CHECK(red_px[0] > 240);
+        CHECK(red_px[1] < 10);
+        CHECK(red_px[2] < 10);
+    }
+
+    // 2. Fused WorldView collection: main WorldView at depth 5 occludes depth-1 red quad
+    //    inside its rect while preserving depth-10 blue foreground quad.
+    res = lua.do_string(R"(
+        for i = 1, 9000 do moho.control_methods.Destroy(bitmaps[i]) end
+        bitmaps = nil
+        local root = GetFrame(0)
+        local function solid(l, t, w, h, d, col)
+            local b = setmetatable({}, { __index = moho.bitmap_methods })
+            InternalCreateBitmap(b, root)
+            rawset(b, 'Left', l) rawset(b, 'Top', t)
+            rawset(b, 'Right', l + w) rawset(b, 'Bottom', t + h)
+            rawset(b, 'Width', w) rawset(b, 'Height', h)
+            rawset(b, 'Depth', d)
+            b:InternalSetSolidColor(col)
+            return b
+        end
+        under_world = solid(10, 10, 40, 40, 1, 'ffff0000')
+        over_world = solid(100, 10, 40, 40, 10, 'ff0000ff')
+        wv = setmetatable({}, { __index = moho.control_methods })
+        rawset(wv, 'Left', 0) rawset(wv, 'Top', 0)
+        rawset(wv, 'Right', 256) rawset(wv, 'Bottom', 256)
+        rawset(wv, 'Width', 256) rawset(wv, 'Height', 256)
+        rawset(wv, 'Depth', 5)
+    )");
+    INFO((res.ok() ? std::string() : res.error().message));
+    REQUIRE(res.ok());
+
+    auto wv = std::make_unique<osc::ui::WorldView>();
+    osc::ui::WorldView* wv_ptr = wv.get();
+    lua_State* L = lua.raw();
+    lua_getglobal(L, "wv");
+    lua_pushstring(L, "_c_object");
+    lua_pushlightuserdata(L, wv_ptr);
+    lua_rawset(L, -3);
+    wv_ptr->set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
+    lua_pushstring(L, "__osc_root_frame");
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    lua_pushstring(L, "_c_object");
+    lua_rawget(L, -2);
+    auto* root_ctrl = static_cast<osc::ui::UIControl*>(lua_touserdata(L, -1));
+    lua_pop(L, 2);
+    REQUIRE(root_ctrl);
+    wv_ptr->set_parent(root_ctrl);
+    registry.add(std::move(wv));
+
+    const auto img = capture_frame();
+    const auto occluded_px = pixel_at(img, 25, 25);
+    CHECK(occluded_px[0] < 10);
+    CHECK(occluded_px[1] < 10);
+    CHECK(occluded_px[2] < 10);
+    const auto visible_px = pixel_at(img, 115, 25);
+    CHECK(visible_px[0] < 10);
+    CHECK(visible_px[1] < 10);
+    CHECK(visible_px[2] > 240);
+    const auto views = r.ui_views();
+    REQUIRE(views.size() == 1);
+    CHECK(views[0].x == 0.0f);
+    CHECK(views[0].y == 0.0f);
+    CHECK(views[0].w == 256.0f);
+    CHECK(views[0].h == 256.0f);
 }

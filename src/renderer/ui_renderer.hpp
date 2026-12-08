@@ -107,7 +107,9 @@ public:
     void set_frame_index(u32 fi) { fi_ = fi; }
 
     u32 quad_count() const { return quad_count_; }
+    u32 instance_capacity() const { return instance_capacity_[fi_]; }
 
+    /// Initial per-slot quad buffer capacity (grows dynamically when exceeded).
     static constexpr u32 MAX_UI_QUADS = 8192;
     static constexpr u32 FRAMES_IN_FLIGHT = 2;
 
@@ -122,10 +124,10 @@ public:
     const std::vector<SceneView>& scene_views() const { return scene_views_; }
 
 private:
-    /// Record the visible main world views (occluders) under `ctrl`.
-    void collect_world_views(lua_State* L, ui::UIControl* ctrl);
+    /// Grow the active frame slot's instance buffer to hold at least `needed` quads.
+    bool ensure_instance_capacity(u32 needed);
 
-    /// Collect quads by walking a control and its children recursively.
+    /// Collect quads and visible main world views by walking a control and its children.
     void collect_control(lua_State* L, ui::UIControl* ctrl,
                          TextureCache& tex_cache, FontCache& font_cache,
                          u32 vp_w, u32 vp_h, const ClipRect& parent_clip);
@@ -157,9 +159,12 @@ private:
     void emit_cursor_quad(lua_State* L, TextureCache& tex_cache,
                           u32 vp_w, u32 vp_h, const ClipRect& viewport_clip);
 
+    VmaAllocator allocator_ = VK_NULL_HANDLE;
     AllocatedBuffer instance_buf_[FRAMES_IN_FLIGHT] = {};
     void* instance_mapped_[FRAMES_IN_FLIGHT] = {};
+    u32 instance_capacity_[FRAMES_IN_FLIGHT] = {};
     u32 fi_ = 0;
+    bool warned_full_ = false;
 
     struct QuadEntry {
         UIInstance inst;
@@ -179,6 +184,7 @@ private:
     std::vector<UIQuad> painted_; // scratch for world view content
     std::vector<ui::WorldOccluder> world_views_; // this frame's main world views
     std::vector<SceneView> scene_views_;
+    std::vector<const ui::UIControl*> drawn_movies_; // scratch for Movie visibility tracking
     std::vector<UIDrawGroup> groups_;
     u32 quad_count_ = 0;
     f32 mouse_x_ = 0;
