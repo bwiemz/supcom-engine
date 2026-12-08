@@ -1111,15 +1111,23 @@ private:
     /// lets the unit's army send it: on the map (STIMap::IsWithin) and in its
     /// No Rush zone.
     bool target_allowed(const Unit& unit, const UnitCommand& command) const;
+    /// Per-issue batch cache for repeats_only_order (stack-local to route_command
+    /// and dispatch_due_commands so re-entrant script issues never alias).
+    struct RepeatOrderBatch {
+        std::vector<EntityId> ordered_ids;
+        bool ids_ready = false;
+        std::unordered_map<u32, std::pair<u64, bool>> cache;
+    };
     /// Whether a cleared `order` to `unit_ids` repeats the unit's only order,
     /// which Moho's ProcessIssuedUnitCommand then drops.
     bool repeats_only_order(const Unit& unit, const UnitCommand& order,
-                            const std::vector<EntityId>& unit_ids) const;
+                            const std::vector<EntityId>& unit_ids,
+                            RepeatOrderBatch* batch = nullptr) const;
     /// Whether `unit` takes `order` as it is issued to `unit_ids` (Moho's
     /// UNIT_IssueCommand): a transport that can't carry it hears
     /// OnTransportReject, and past 500 orders a queued one is not taken.
     bool issue_takes(Unit& unit, const UnitCommand& order, bool clear_existing,
-                     const std::vector<EntityId>& unit_ids);
+                     const std::vector<EntityId>& unit_ids, RepeatOrderBatch* batch = nullptr);
     /// Moho's RetargetReverseLoadUnits: the transport of `unit_ids` a reverse
     /// load goes to (`order`'s assigned_id), and its target.
     std::vector<EntityId> reverse_load_units(const std::vector<EntityId>& unit_ids,

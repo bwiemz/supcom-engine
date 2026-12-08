@@ -111,16 +111,13 @@ bool Unit::target_exempt(const Unit& enemy, const EntityRegistry& registry) cons
         return false;
     }
     static const CategoryName kEngineer{"ENGINEER"};
-    bool capturing = false;
-    registry.for_each_unit([&](const Entity& e) {
-        if (capturing || e.destroyed() || e.army() != army()) {
-            return;
+    for (const Unit* u : registry.captors_of(enemy.entity_id())) {
+        if (!u->destroyed() && u->army() == army() && !u->is_dying() &&
+            u->capture_target_id() == enemy.entity_id() && u->has_category(kEngineer)) {
+            return true;
         }
-        const auto& u = static_cast<const Unit&>(e);
-        capturing = !u.is_dying() && u.capture_target_id() == enemy.entity_id() &&
-                    u.has_category(kEngineer);
-    });
-    return capturing;
+    }
+    return false;
 }
 
 bool Unit::passes_over(const Unit& enemy, const SimState* sim,
@@ -137,12 +134,14 @@ bool Unit::passes_over(const Unit& enemy, const SimState* sim,
     return target_exempt(enemy, registry);
 }
 
-Entity* Unit::best_enemy(const std::vector<Entity*>& candidates, f32 range, SimContext& ctx) {
+Entity* Unit::best_enemy(const std::vector<Entity*>& candidates, f32 range, SimContext& ctx,
+                         bool may_target_checked) {
     if (!ctx.sim || is_being_built()) {
         return nullptr;
     }
     const Weapon* weapon = scan_weapon();
-    return weapon ? weapon->find_best_enemy(*this, candidates, range, false, ctx.sim, ctx.registry)
+    return weapon ? weapon->find_best_enemy(*this, candidates, range, false, ctx.sim, ctx.registry,
+                                            may_target_checked)
                   : nullptr;
 }
 
@@ -160,9 +159,10 @@ Entity* Unit::find_patrol_target(const UnitCommand& cmd, SimContext& ctx) {
         return box.in_bounds(e.position()) && box.contains(e.position()) &&
                Weapon::may_target(*this, static_cast<const Unit&>(e), ctx.sim);
     };
-    return best_enemy(
-        ctx.registry.units_in_radius_if(position().x, position().z, std::fabs(radius), keep),
-        radius, ctx);
+    thread_local std::vector<Entity*> candidates;
+    ctx.registry.units_in_radius_into(position().x, position().z, std::fabs(radius), candidates,
+                                      keep);
+    return best_enemy(candidates, radius, ctx, /*may_target_checked=*/true);
 }
 
 Entity* Unit::find_patrol_work(const UnitCommand& cmd, SimContext& ctx) {

@@ -17,6 +17,7 @@
 #include "sim/flight_math.hpp"
 #include "sim/occupancy.hpp"
 #include "sim/sim_state.hpp"
+#include "sim/state_io.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
 #include "sim/weapon.hpp"
@@ -1122,4 +1123,66 @@ TEST_CASE("An aircraft whose move ends on its own makes for where it would be a 
     if (attack_after) {
         CHECK(a.position().x > 105.0f);
     }
+}
+
+TEST_CASE("Staging platform index preserves unit_order_ tie-breaking across add_category and "
+          "StateIO load",
+          "[air_motion][save]") {
+    osc::sim::BoneData skeleton;
+    skeleton.bones.push_back({"root", {}, {}, -1, {}, {}});
+    osc::sim::BoneInfo point;
+    point.name = "Attachpoint01";
+    point.parent_index = 0;
+    point.local_position = point.world_position = {0.0f, 1.0f, 0.0f};
+    skeleton.bones.push_back(point);
+
+    World w;
+    // Register a non-staging unit first, then a staging pad closer to the plane, then add
+    // AIRSTAGINGPLATFORM to the earlier unit: staging_platforms_ must keep unit_order_ order.
+    Unit& early = w.make("tank", 120.0f, 128.0f);
+    early.set_bone_data(&skeleton);
+    osc::sim::StagingRules rules;
+    rules.scan_radius = 200.0f;
+    early.set_staging_rules(rules);
+
+    Unit& closer = w.make("pad", 40.0f, 128.0f);
+    closer.set_bone_data(&skeleton);
+    closer.set_staging_rules(rules);
+
+    early.add_category("AIRSTAGINGPLATFORM");
+    REQUIRE(w.sim.entity_registry().staging_platforms().size() == 2);
+    CHECK(w.sim.entity_registry().staging_platforms()[0] == &early);
+    CHECK(w.sim.entity_registry().staging_platforms()[1] == &closer);
+
+    Unit& plane = w.make("gunship", 30.0f, 128.0f);
+    plane.add_command_cap("RULEUCC_Dock");
+    plane.set_fuel_use_time(100.0f);
+    plane.set_fuel_ratio(0.1f);
+    osc::sim::UnitCommand patrol;
+    patrol.type = osc::sim::CommandType::Patrol;
+    patrol.target_pos = {200.0f, 10.0f, 128.0f};
+    plane.push_command(patrol, true);
+
+    // Save before ticking, verify both original and loaded pick `early` (first in unit_order_).
+    const auto bytes = osc::sim::save_sim_state(w.sim);
+    World loaded;
+    REQUIRE(osc::sim::load_sim_state(loaded.sim, bytes).empty());
+    auto* l_early = static_cast<Unit*>(loaded.sim.entity_registry().find(early.entity_id()));
+    auto* l_closer = static_cast<Unit*>(loaded.sim.entity_registry().find(closer.entity_id()));
+    auto* l_plane = static_cast<Unit*>(loaded.sim.entity_registry().find(plane.entity_id()));
+    REQUIRE(l_early != nullptr);
+    REQUIRE(l_closer != nullptr);
+    REQUIRE(l_plane != nullptr);
+    l_early->set_bone_data(&skeleton);
+    l_closer->set_bone_data(&skeleton);
+
+    w.sim.tick();
+    loaded.sim.tick();
+    REQUIRE(!plane.command_queue().empty());
+    CHECK(plane.command_queue().front().type == osc::sim::CommandType::Dock);
+    CHECK(plane.command_queue().front().target_id == early.entity_id());
+
+    REQUIRE(!l_plane->command_queue().empty());
+    CHECK(l_plane->command_queue().front().type == osc::sim::CommandType::Dock);
+    CHECK(l_plane->command_queue().front().target_id == early.entity_id());
 }

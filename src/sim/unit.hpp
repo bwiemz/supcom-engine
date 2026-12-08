@@ -355,8 +355,11 @@ public:
     }
     bool has_category(CategoryName cat) const { return category_bits_.test(cat.id); }
     void add_category(std::string cat) {
-        category_bits_.set(CategoryIds::intern(cat));
+        const u32 id = CategoryIds::intern(cat);
+        const bool added = !category_bits_.test(id);
+        category_bits_.set(id);
         categories_.insert(std::move(cat));
+        if (added) on_category_added(id);
     }
 
     /// A factory's rally orders (Moho's builder factory command queue,
@@ -375,6 +378,8 @@ public:
     }
     /// RUnitBlueprint::GetSkirtRect where it stands, out to whole cells.
     OccupancyRect skirt_cells() const;
+    /// Conservative bound on how far skirt_cells() can reach from position().
+    f32 skirt_reach() const;
     // FAF's CQUEMOV: FA-Binary-Patches hooks/BuildUnit.cpp, section/SelectUnit.cpp
     bool takes_orders_unfinished() const {
         static const CategoryName kFactory{"FACTORY"};
@@ -630,9 +635,7 @@ public:
         if (!command_queue_.empty() && command_queue_.front().type == CommandType::WaitForFerry)
             command_queue_.front().assigned_id = ferry_id;
     }
-    const std::deque<UnitCommand>& command_queue() const {
-        return command_queue_;
-    }
+    const std::deque<UnitCommand>& command_queue() const { return command_queue_.deque(); }
     /// The unit this one guards (GetGuardedUnit): its current order's
     /// target when that is a Guard, else 0. Fighting for its guard, it still
     /// guards (Moho keeps the guarded unit while the attack task runs).
@@ -695,6 +698,9 @@ public:
             if (c.command_id == id) {
                 out.push_back(&c);
             }
+        }
+        if (!out.empty()) {
+            note_command_edited();
         }
         return out;
     }
@@ -805,7 +811,7 @@ public:
     /// Capture helpers (Moho's CUnitCaptureTask): the target of the capture
     /// it has started, else 0.
     EntityId capture_target_id() const { return capture_target_id_; }
-    void set_capture_target_id(EntityId id) { capture_target_id_ = id; }
+    void set_capture_target_id(EntityId id);
     bool is_capturing() const { return static_cast<bool>(capture_target_id_); }
     /// Moho's UNITSTATE_BeingCaptured: a capture of it has started and not
     /// ended (its CaptorCount).
@@ -1168,7 +1174,10 @@ public:
         return uses_alt_footprint() ? footprints_.alt_class : footprints_.main_class;
     }
     i32 alt_footprint_class() const { return footprints_.alt_class; }
-    void set_footprints(const blueprints::UnitFootprints& f) { footprints_ = f; }
+    void set_footprints(const blueprints::UnitFootprints& f) {
+        footprints_ = f;
+        note_skirt_changed();
+    }
     bool uses_alt_footprint() const { return using_alt_footprint_ || force_alt_footprint_; }
     void set_force_alt_footprint(bool on) { force_alt_footprint_ = on; }
     /// Where an aircraft flies for `goal`: the centre of the cells its
@@ -1769,6 +1778,7 @@ public:
     void set_skirt(f32 sx, f32 sz, f32 ox, f32 oz) {
         skirt_size_x_ = sx; skirt_size_z_ = sz;
         skirt_offset_x_ = ox; skirt_offset_z_ = oz;
+        note_skirt_changed();
     }
 
     /// Moho's Unit::CollectAllOverlapping.
@@ -1990,7 +2000,8 @@ private:
     /// Moho's FindBestEnemy with the unit's primary weapon: of `candidates`
     /// (in id order), the enemy within `range` (XZ) of the unit it takes on
     /// first, or null (unit_patrol.cpp).
-    Entity* best_enemy(const std::vector<Entity*>& candidates, f32 range, SimContext& ctx);
+    Entity* best_enemy(const std::vector<Entity*>& candidates, f32 range, SimContext& ctx,
+                       bool may_target_checked = false);
     /// The weapon a guard or patrol looks for enemies with (Moho's
     /// GetPrimaryWeapon: weapon 0, unless it fires only on death, by hand,
     /// or not at all), or null.
@@ -2266,7 +2277,114 @@ private:
     UnitEconomy economy_;
     std::unordered_set<std::string> categories_;
     CategoryBits category_bits_; // categories_, as ids
-    std::deque<UnitCommand> command_queue_;
+
+    void on_command_added(const UnitCommand& cmd, bool front_changed);
+    void on_command_removed(u32 cmd_id, CommandType type, bool front_changed);
+    void on_commands_clearing();
+    void on_category_added(u32 cat_id);
+    void note_command_edited();
+    void note_skirt_changed();
+
+    /// Thin wrapper over std::deque<UnitCommand> that keeps EntityRegistry's
+    /// transient command-holder index synchronized across every queue mutation.
+    class CommandQueue {
+    public:
+        using value_type = UnitCommand;
+        using iterator = std::deque<UnitCommand>::iterator;
+        using const_iterator = std::deque<UnitCommand>::const_iterator;
+        using size_type = std::deque<UnitCommand>::size_type;
+        using reference = std::deque<UnitCommand>::reference;
+        using const_reference = std::deque<UnitCommand>::const_reference;
+
+        explicit CommandQueue(Unit* owner) : owner_(owner) {}
+        CommandQueue(const CommandQueue&) = delete;
+        CommandQueue& operator=(const CommandQueue&) = delete;
+        CommandQueue(CommandQueue&&) = delete;
+        CommandQueue& operator=(CommandQueue&&) = delete;
+        ~CommandQueue() = default;
+
+        const std::deque<UnitCommand>& deque() const { return q_; }
+        operator const std::deque<UnitCommand>&() const { return q_; }
+
+        bool empty() const { return q_.empty(); }
+        size_type size() const { return q_.size(); }
+        reference front() { return q_.front(); }
+        const_reference front() const { return q_.front(); }
+        reference back() { return q_.back(); }
+        const_reference back() const { return q_.back(); }
+        reference operator[](size_type i) { return q_[i]; }
+        const_reference operator[](size_type i) const { return q_[i]; }
+        iterator begin() { return q_.begin(); }
+        iterator end() { return q_.end(); }
+        const_iterator begin() const { return q_.begin(); }
+        const_iterator end() const { return q_.end(); }
+        const_iterator cbegin() const { return q_.cbegin(); }
+        const_iterator cend() const { return q_.cend(); }
+
+        void push_back(const UnitCommand& cmd) {
+            const bool was_empty = q_.empty();
+            q_.push_back(cmd);
+            owner_->on_command_added(q_.back(), was_empty);
+        }
+        void push_back(UnitCommand&& cmd) {
+            const bool was_empty = q_.empty();
+            q_.push_back(std::move(cmd));
+            owner_->on_command_added(q_.back(), was_empty);
+        }
+        void push_front(const UnitCommand& cmd) {
+            q_.push_front(cmd);
+            owner_->on_command_added(q_.front(), true);
+        }
+        void push_front(UnitCommand&& cmd) {
+            q_.push_front(std::move(cmd));
+            owner_->on_command_added(q_.front(), true);
+        }
+        void pop_front() {
+            const u32 id = q_.front().command_id;
+            const CommandType type = q_.front().type;
+            q_.pop_front();
+            owner_->on_command_removed(id, type, true);
+        }
+        void pop_back() {
+            const bool was_front = (q_.size() == 1);
+            const u32 id = q_.back().command_id;
+            const CommandType type = q_.back().type;
+            q_.pop_back();
+            owner_->on_command_removed(id, type, was_front);
+        }
+        void clear() {
+            if (q_.empty()) return;
+            owner_->on_commands_clearing();
+            q_.clear();
+        }
+        iterator insert(const_iterator pos, const UnitCommand& cmd) {
+            const bool at_front = (pos == q_.cbegin());
+            iterator it = q_.insert(pos, cmd);
+            owner_->on_command_added(*it, at_front);
+            return it;
+        }
+        iterator insert(const_iterator pos, UnitCommand&& cmd) {
+            const bool at_front = (pos == q_.cbegin());
+            iterator it = q_.insert(pos, std::move(cmd));
+            owner_->on_command_added(*it, at_front);
+            return it;
+        }
+        iterator erase(const_iterator pos) {
+            const bool at_front = (pos == q_.cbegin());
+            const u32 id = pos->command_id;
+            const CommandType type = pos->type;
+            iterator it = q_.erase(pos);
+            owner_->on_command_removed(id, type, at_front);
+            return it;
+        }
+        void resize(size_type n) { q_.resize(n); }
+
+    private:
+        std::deque<UnitCommand> q_;
+        Unit* owner_;
+    };
+
+    CommandQueue command_queue_{this};
     std::optional<std::pair<u32, CommandType>> noted_head_;
     std::vector<std::unique_ptr<Weapon>> weapons_;
     std::vector<UnitCommand> rally_orders_; // see rally_orders()
