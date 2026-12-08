@@ -237,8 +237,8 @@ void RuntimeDecalRenderer::update(const sim::WorldSnapshot* snap, i32 focus_army
                                   const map::Terrain& terrain, const TerrainMesh& mesh,
                                   const std::array<f32, 16>& view, const std::array<f32, 3>& eye,
                                   f32 half_width, const Frustum& frustum, TextureCache& textures,
-                                  u32 fi, int graphics_fidelity,
-                                  const ui::UserDecals* user_decals) {
+                                  u32 fi, int graphics_fidelity, const ui::UserDecals* user_decals,
+                                  bool sync_textures) {
     decal_draws_.clear();
     runs_.clear();
     splat_count_ = 0;
@@ -269,7 +269,9 @@ void RuntimeDecalRenderer::update(const sim::WorldSnapshot* snap, i32 focus_army
     last_terrain_ = &terrain;
     last_mesh_ = &mesh;
     decals_.update(*snap, focus_army);
-    if (decals_.generation() != gathered_generation_) gather(terrain, mesh, textures);
+    if (decals_.generation() != gathered_generation_) {
+        gather(terrain, mesh, textures, sync_textures);
+    }
     upload_indices(fi);
 
     if (decal_grid_generation_ != decals_.generation()) {
@@ -344,7 +346,7 @@ bool RuntimeDecalRenderer::same_decal_geometry(const Gathered& g, const RuntimeD
 
 void RuntimeDecalRenderer::gather_one(const RuntimeDecals::Decal& d, const map::Terrain& terrain,
                                       const TerrainMesh& mesh, TextureCache& textures, Gathered& g,
-                                      std::vector<u32>& out_indices) {
+                                      std::vector<u32>& out_indices, bool sync_textures) {
     g = {};
     g.id = d.id;
     g.type = d.info.type;
@@ -367,17 +369,22 @@ void RuntimeDecalRenderer::gather_one(const RuntimeDecals::Decal& d, const map::
     g.mid_z = (min_z + max_z) * 0.5f;
     g.ground_y = terrain.get_terrain_height(g.mid_x, g.mid_z);
     g.radius = 0.5f * std::hypot(max_x - min_x, max_z - min_z);
-    // Start async prefetch without blocking the render thread (record_decals
-    // skips textures still loading until flush_uploads() completes them).
-    if (!d.info.texture_path.empty()) (void)textures.get(d.info.texture_path);
-    if (!d.info.texture2_path.empty()) (void)textures.get(d.info.texture2_path);
+    // Interactive play prefetches asynchronously so decal spawns never stall the
+    // render thread; offscreen/dispatch captures block so frame-1 goldens are deterministic.
+    if (sync_textures) {
+        if (!d.info.texture_path.empty()) (void)textures.get_blocking(d.info.texture_path);
+        if (!d.info.texture2_path.empty()) (void)textures.get_blocking(d.info.texture2_path);
+    } else {
+        if (!d.info.texture_path.empty()) (void)textures.get(d.info.texture_path);
+        if (!d.info.texture2_path.empty()) (void)textures.get(d.info.texture2_path);
+    }
     g.first_index = static_cast<u32>(out_indices.size());
     mesh.collect_indices(min_x, min_z, max_x, max_z, out_indices);
     g.index_count = static_cast<u32>(out_indices.size()) - g.first_index;
 }
 
 void RuntimeDecalRenderer::gather(const map::Terrain& terrain, const TerrainMesh& mesh,
-                                  TextureCache& textures) {
+                                  TextureCache& textures, bool sync_textures) {
     const auto& decals = decals_.decals();
     // Append-only fast path: existing decals remain an intact prefix, so only
     // gather geometry and terrain indices for newly appended decals.
@@ -388,7 +395,7 @@ void RuntimeDecalRenderer::gather(const map::Terrain& terrain, const TerrainMesh
     if (prefix_matches) {
         for (size_t i = gathered_.size(); i < decals.size(); ++i) {
             Gathered& g = gathered_.emplace_back();
-            gather_one(decals[i], terrain, mesh, textures, g, indices_);
+            gather_one(decals[i], terrain, mesh, textures, g, indices_, sync_textures);
         }
         gathered_generation_ = decals_.generation();
         return;
@@ -418,7 +425,7 @@ void RuntimeDecalRenderer::gather(const map::Terrain& terrain, const TerrainMesh
             }
             oi = gathered_.size();
             Gathered& g = scratch_gathered_.emplace_back();
-            gather_one(d, terrain, mesh, textures, g, indices_);
+            gather_one(d, terrain, mesh, textures, g, indices_, sync_textures);
         }
     }
     for (size_t skipped = oi; skipped < gathered_.size(); ++skipped) {

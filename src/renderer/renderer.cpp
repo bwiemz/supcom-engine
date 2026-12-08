@@ -4020,7 +4020,8 @@ void Renderer::update_view_effects(u32 fi, const std::array<f32, 16>& vp, const 
                                terrain_mesh_, view_camera_->view(), {ex, ey, ez},
                                view_camera_->tan_half_fov_y(aspect) * aspect, frustum,
                                texture_cache_, fi, fidelity(),
-                               frame_ui_registry_ ? &frame_ui_registry_->user_decals() : nullptr);
+                               frame_ui_registry_ ? &frame_ui_registry_->user_decals() : nullptr,
+                               offscreen_ || record_dispatch_);
     }
 
     // Update strategic icons (zoom-dependent 2D icons replacing 3D meshes)

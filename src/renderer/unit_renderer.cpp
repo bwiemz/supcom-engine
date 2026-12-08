@@ -1476,14 +1476,15 @@ void UnitRenderer::destroy(VkDevice device, VmaAllocator allocator) {
     group_map_gen_ = 0;
     army_lut_.clear();
     reaches_.clear(); // the next map's entities
-    births_.clear();
+    // Preserve births_ and static_prop_births_ across clear_scene()/build_scene()
+    // lighting/terrain rebuilds on the same live sim (births_.finish() and
+    // sync_static_prop_grid()'s `now < last_static_tick_` clear stale entries on
+    // a new game).
     static_prop_grid_.clear();
-    static_prop_births_.clear();
     last_playable_rect_ = nullptr;
     last_playable_rect_gen_ = ~0ull;
     last_recon_focus_ = -2;
     last_recon_ghost_count_ = 0;
-    last_static_tick_ = 0;
     last_dynamic_birth_serial_ = 0;
     last_dynamic_tex_cache_ = nullptr;
     last_dynamic_had_lua_ = false;

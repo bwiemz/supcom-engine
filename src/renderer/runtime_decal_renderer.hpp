@@ -50,7 +50,7 @@ public:
                 const TerrainMesh& mesh, const std::array<f32, 16>& view,
                 const std::array<f32, 3>& eye, f32 half_width, const Frustum& frustum,
                 TextureCache& textures, u32 fi, int graphics_fidelity = 2,
-                const ui::UserDecals* user_decals = nullptr);
+                const ui::UserDecals* user_decals = nullptr, bool sync_textures = false);
 
     /// A runtime decal this frame draws, over the terrain's vertices with
     /// index_buffer(), in its technique's pass.
@@ -144,8 +144,9 @@ private:
     static bool same_decal_geometry(const Gathered& g, const RuntimeDecals::Decal& d);
     void gather_one(const RuntimeDecals::Decal& d, const map::Terrain& terrain,
                     const TerrainMesh& mesh, TextureCache& textures, Gathered& g,
-                    std::vector<u32>& out_indices);
-    void gather(const map::Terrain& terrain, const TerrainMesh& mesh, TextureCache& textures);
+                    std::vector<u32>& out_indices, bool sync_textures);
+    void gather(const map::Terrain& terrain, const TerrainMesh& mesh, TextureCache& textures,
+                bool sync_textures);
     void rebuild_decal_grid(const map::Terrain& terrain);
     void sync_splat_grid(const map::Terrain& terrain);
     void upload_indices(u32 fi);
