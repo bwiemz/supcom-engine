@@ -15,7 +15,9 @@
 #include "sim/manipulator.hpp"
 #include "sim/projectile.hpp"
 #include "sim/prop.hpp"
+#include "sim/saved_game.hpp"
 #include "sim/shield.hpp"
+#include "sim/sim_snapshot.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 #include "support/tick_until.hpp"
@@ -27,7 +29,9 @@ extern "C" {
 
 #include <array>
 #include <bit>
+#include <cstdint>
 #include <memory>
+#include <unordered_set>
 #include <vector>
 
 using osc::map::CellPassability;
@@ -604,4 +608,237 @@ TEST_CASE("EntityRegistry flat live_ and dense live_by_moho_ survive churn, unre
                                                return false;
                                            });
     CHECK(stopped == 1);
+}
+
+TEST_CASE("ProjectilePool keeps pointers stable across slabs and defers reuse until after "
+          "collect_garbage release",
+          "[lifetime][projectile_pool]") {
+    osc::sim::EntityRegistry reg;
+    const auto& pool = reg.projectile_pool();
+    CHECK(pool.slab_count() == 0);
+    CHECK(pool.live_count() == 0);
+    CHECK(pool.free_count() == 0);
+
+    // 1. Multi-slab growth (> 2 * kSlabSlots) keeps every raw Projectile* stable & untagged.
+    constexpr size_t kTotal = osc::sim::ProjectilePool::kSlabSlots * 2 + 76;
+    std::vector<std::pair<osc::sim::EntityId, osc::sim::Projectile*>> live;
+    live.reserve(kTotal);
+    for (size_t i = 0; i < kTotal; ++i) {
+        auto p = reg.create_projectile();
+        osc::sim::Projectile* raw = p.get();
+        REQUIRE(raw != nullptr);
+        CHECK((reinterpret_cast<std::uintptr_t>(raw) & (alignof(osc::sim::Projectile) - 1)) == 0);
+        raw->set_army(static_cast<osc::i32>(i % 4));
+        raw->damage_amount = static_cast<osc::f32>(i + 1);
+        raw->set_position({static_cast<osc::f32>(i), 5.0f, 1.0f});
+        const osc::sim::EntityId id = reg.register_entity(std::move(p));
+        live.emplace_back(id, raw);
+    }
+    CHECK(pool.slab_count() == 3);
+    CHECK(pool.live_count() == kTotal);
+    CHECK(pool.free_count() == 0);
+    for (size_t i = 0; i < kTotal; ++i) {
+        const auto [id, raw] = live[i];
+        REQUIRE(reg.find(id) == raw);
+        REQUIRE(reg.holds(raw));
+        CHECK(raw->damage_amount == static_cast<osc::f32>(i + 1));
+        CHECK(raw->position().x == static_cast<osc::f32>(i));
+    }
+
+    // 2. Dropping an unregistered ProjectilePtr returns its slot cleanly to the free list.
+    const void* orphan_addr = nullptr;
+    {
+        auto orphan = reg.create_projectile();
+        orphan_addr = orphan.get();
+        CHECK(pool.live_count() == kTotal + 1);
+    }
+    CHECK(pool.live_count() == kTotal);
+    CHECK(pool.free_count() == 1);
+    {
+        auto reused = reg.create_projectile();
+        CHECK(reused.get() == orphan_addr);
+        CHECK(pool.free_count() == 0);
+    }
+    CHECK(pool.free_count() == 1);
+
+    // 3. Deferred reuse strictly AFTER collect_garbage's release callback.
+    constexpr size_t kBatch = 10;
+    std::unordered_set<const void*> freed_addrs;
+    std::vector<osc::sim::EntityId> unregistered_ids;
+    for (size_t i = 0; i < kBatch; ++i) {
+        const auto [id, raw] = live[i];
+        freed_addrs.insert(raw);
+        unregistered_ids.push_back(id);
+        reg.unregister_entity(id);
+        CHECK(reg.find(id) == nullptr);
+        CHECK_FALSE(reg.holds(raw));
+    }
+    // Slots remain live in graveyard_ until collect_garbage runs.
+    CHECK(pool.live_count() == kTotal);
+    CHECK(pool.free_count() == 1);
+
+    size_t released_in_cb = 0;
+    bool reused_prematurely = false;
+    std::vector<osc::sim::ProjectilePtr> allocated_during_cb;
+    reg.collect_garbage([&](osc::sim::Entity& e) {
+        ++released_in_cb;
+        CHECK_FALSE(e.in_registry());
+        // Allocating inside release_script_handle MUST NOT reuse a graveyard slot.
+        auto probe = reg.create_projectile();
+        if (freed_addrs.count(probe.get()) > 0) reused_prematurely = true;
+        allocated_during_cb.push_back(std::move(probe));
+    });
+    CHECK(released_in_cb == kBatch);
+    CHECK_FALSE(reused_prematurely);
+    allocated_during_cb.clear();
+
+    // After collect_garbage returns, every graveyard projectile slot is back in free_list_.
+    CHECK(pool.live_count() == kTotal - kBatch);
+    CHECK(pool.free_count() >= kBatch);
+    size_t reused_from_freed = 0;
+    std::vector<osc::sim::ProjectilePtr> fresh;
+    fresh.reserve(pool.free_count());
+    const size_t avail = pool.free_count();
+    for (size_t i = 0; i < avail; ++i) {
+        auto p = reg.create_projectile();
+        if (freed_addrs.count(p.get()) > 0) ++reused_from_freed;
+        CHECK(p->entity_id() == osc::sim::EntityId{});
+        CHECK_FALSE(p->in_registry());
+        CHECK(p->damage_amount == 0.0f);
+        fresh.push_back(std::move(p));
+    }
+    CHECK(reused_from_freed == kBatch);
+}
+
+TEST_CASE("Unit hot/cold lazy sidecars and pooled Projectiles round-trip through StateIO",
+          "[lifetime][savegame]") {
+    // Verify sizeof(Unit) reflects hot/cold splitting (down from 5,312 B to 4,168 B).
+    CHECK(sizeof(Unit) <= 4256);
+
+    LuaGuard g1;
+    SimState sim(g1.L, nullptr);
+    sim.set_terrain(std::make_unique<osc::map::Terrain>(flat_heightmap(), 0.0f, false));
+    sim.build_pathfinding_grid();
+    sim.add_army("ARMY_1", "ARMY_1");
+    osc::sim::GameSetup setup;
+    setup.scenario = "/maps/test/test_scenario.lua";
+    setup.seed = 9;
+    sim.set_game_setup(setup);
+
+    // Default unit: cold accessors return defaults.
+    auto u_def = std::make_unique<Unit>();
+    u_def->set_army(0);
+    u_def->set_position({12.0f, 0.0f, 12.0f});
+    CHECK(u_def->armor_type() == "Default");
+    CHECK(u_def->nuke_silo_ammo() == 0);
+    CHECK(u_def->tactical_silo_ammo() == 0);
+    CHECK(u_def->enhancements().empty());
+    CHECK(u_def->build_restriction().empty());
+    CHECK(u_def->stats().empty());
+    CHECK(u_def->adjacent_unit_ids().empty());
+    CHECK(u_def->air_facing().x == 0.0f);
+    CHECK(u_def->recoil_impulse().x == 0.0f);
+    const osc::sim::EntityId def_id = sim.entity_registry().register_entity(std::move(u_def));
+
+    // Fully populated cold-sidecar unit.
+    auto u_full = std::make_unique<Unit>();
+    u_full->set_army(0);
+    u_full->set_position({24.0f, 0.0f, 24.0f});
+    u_full->set_armor_type("Commander");
+    // SiloCold
+    u_full->give_nuke_silo_ammo(2);
+    u_full->give_tactical_silo_ammo(5);
+    u_full->order_silo_build(true);
+    // EnhanceCold
+    u_full->add_enhancement("LeftArm", "AdvancedCoolingUpgrade");
+    // StructureCold
+    u_full->add_build_restriction(osc::sim::CategoryExpr::name("EXPERIMENTAL"));
+    u_full->add_adjacent(def_id);
+    u_full->set_raised_platforms(
+        {0.0f, 0.0f, 2.0f, 4.0f, 0.0f, 2.0f, 4.0f, 4.0f, 2.0f, 0.0f, 4.0f, 2.0f});
+    u_full->set_raised_platform_candidates({def_id});
+    osc::sim::TransportLayout layout;
+    layout.class_generic_up_to = 2;
+    layout.class2_attach_size = 3;
+    u_full->set_transport_layout(layout);
+    // RareLuaCold
+    u_full->set_stat("Kills", 7.5);
+    u_full->hide_bone(3);
+    u_full->set_unit_state("CustomColdState", true);
+    u_full->add_intel("CustomIntel", 42.0f);
+    u_full->enable_intel("CustomIntel");
+    // AirFlightCold
+    u_full->set_air_velocity({3.0f, 0.0f, -2.0f});
+    u_full->set_air_facing({1.0f, 0.0f, 0.0f});
+    // MotionFxCold
+    u_full->set_roll_physics(0.75f, 0.35f);
+    u_full->add_recoil_impulse({1.0f, 0.0f, 2.0f});
+    const osc::sim::EntityId full_id = sim.entity_registry().register_entity(std::move(u_full));
+
+    // Pooled projectiles.
+    std::vector<osc::sim::EntityId> proj_ids;
+    for (int i = 0; i < 4; ++i) {
+        auto p = sim.entity_registry().create_projectile();
+        p->set_army(0);
+        p->set_position({10.0f + static_cast<osc::f32>(i), 5.0f, 20.0f});
+        p->velocity = {2.0f, 0.5f, -1.0f};
+        p->damage_amount = 125.0f + static_cast<osc::f32>(i);
+        p->set_lifetime(8.0f, 0);
+        proj_ids.push_back(sim.entity_registry().register_entity(std::move(p)));
+    }
+    REQUIRE(sim.entity_registry().projectile_pool().live_count() == 4);
+
+    std::vector<osc::u8> snap;
+    const std::string save_err = osc::sim::save_snapshot(sim, snap);
+    INFO(save_err);
+    REQUIRE(save_err.empty());
+
+    LuaGuard g2;
+    SimState restored(g2.L, nullptr);
+    restored.set_terrain(std::make_unique<osc::map::Terrain>(flat_heightmap(), 0.0f, false));
+    restored.build_pathfinding_grid();
+    restored.add_army("ARMY_1", "ARMY_1");
+    restored.set_game_setup(setup);
+    const std::string load_err = osc::sim::load_snapshot(restored, snap);
+    INFO(load_err);
+    REQUIRE(load_err.empty());
+
+    const auto* r_def = dynamic_cast<const Unit*>(restored.entity_registry().find(def_id));
+    REQUIRE(r_def != nullptr);
+    CHECK(r_def->armor_type() == "Default");
+    CHECK(r_def->nuke_silo_ammo() == 0);
+    CHECK(r_def->enhancements().empty());
+    CHECK(r_def->stats().empty());
+
+    const auto* r_full = dynamic_cast<const Unit*>(restored.entity_registry().find(full_id));
+    REQUIRE(r_full != nullptr);
+    CHECK(r_full->armor_type() == "Commander");
+    CHECK(r_full->nuke_silo_ammo() == 2);
+    CHECK(r_full->tactical_silo_ammo() == 5);
+    CHECK(r_full->silo_build_count(true) == 1);
+    CHECK(r_full->has_enhancement("AdvancedCoolingUpgrade"));
+    CHECK_FALSE(r_full->build_restriction().empty());
+    CHECK(r_full->adjacent_unit_ids().count(def_id) == 1);
+    CHECK(r_full->has_raised_platforms());
+    CHECK(r_full->raised_platform_candidates() == std::vector<osc::sim::EntityId>{def_id});
+    CHECK(r_full->get_stat("Kills") == 7.5);
+    CHECK(r_full->is_bone_hidden(3));
+    CHECK(r_full->has_unit_state("CustomColdState"));
+    CHECK(r_full->is_intel_enabled("CustomIntel"));
+    CHECK(r_full->get_intel_radius("CustomIntel") == 42.0f);
+    CHECK(r_full->air_dv().x == 3.0f);
+    CHECK(r_full->air_dv().z == -2.0f);
+    CHECK(r_full->air_facing().x == 1.0f);
+    CHECK(r_full->recoil_impulse().x != 0.0f);
+
+    // Restored projectiles are pool-backed and preserve all fields.
+    CHECK(restored.entity_registry().projectile_pool().live_count() == 4);
+    for (int i = 0; i < 4; ++i) {
+        const auto* rp =
+            dynamic_cast<const osc::sim::Projectile*>(restored.entity_registry().find(proj_ids[i]));
+        REQUIRE(rp != nullptr);
+        CHECK(rp->position().x == 10.0f + static_cast<osc::f32>(i));
+        CHECK(rp->velocity.x == 2.0f);
+        CHECK(rp->damage_amount == 125.0f + static_cast<osc::f32>(i));
+    }
 }

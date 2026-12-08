@@ -7,10 +7,14 @@
 
 #include "blueprints/blueprint_store.hpp"
 #include "blueprints/footprint.hpp"
+#include "core/worker_pool.hpp"
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
+#include "sim/fnv.hpp"
 #include "sim/occupancy.hpp"
 #include "sim/path_clusters.hpp"
+#include "sim/path_finder.hpp"
+#include "sim/path_search.hpp"
 #include "sim/path_tables.hpp"
 #include "sim/saved_game.hpp"
 #include "sim/sim_snapshot.hpp"
@@ -636,4 +640,142 @@ TEST_CASE("A claim with no caps fills nothing, but its claim and its release sti
     sim.release_ground(EntityId::of(9, 1));
     CHECK(map.dirty(1, 5, 5));
     CHECK_FALSE(map.dirty(1, 0, 0));
+}
+
+TEST_CASE("Parallel PathTables::update_background matches single-threaded serials, cache builds, "
+          "and paths bit-for-bit",
+          "[path_clusters]") {
+    constexpr u32 kSize = 192;
+    std::vector<u16> heights(static_cast<size_t>(kSize + 1) * (kSize + 1), 1600);
+    // Add a steep ridge and a shallow water channel so multiple footprint classes diverge.
+    for (u32 z = 0; z <= kSize; ++z) {
+        for (u32 x = 0; x <= kSize; ++x) {
+            const size_t idx = static_cast<size_t>(z) * (kSize + 1) + x;
+            if (x >= 70 && x <= 74 && z >= 20 && z <= 165) {
+                heights[idx] = 2600;
+            } else if (z >= 110 && z <= 118 && x >= 12 && x <= 175) {
+                heights[idx] = 1100;
+            }
+        }
+    }
+    osc::map::Heightmap hm_a(kSize, kSize, 1.0f / 128.0f, heights);
+    osc::map::Heightmap hm_b(kSize, kSize, 1.0f / 128.0f, heights);
+    const osc::map::Terrain terrain_a(std::move(hm_a), 10.0f, true);
+    const osc::map::Terrain terrain_b(std::move(hm_b), 10.0f, true);
+
+    NamedFootprint amph = land_class(2, "Amphib2x2");
+    amph.caps = static_cast<u8>(oc::kLand | oc::kSeabed);
+    amph.max_water_depth = 20.0f;
+    const std::vector<NamedFootprint> classes = {
+        land_class(1, "Land1x1"),
+        land_class(2, "Land2x2"),
+        land_class(3, "Land3x3"),
+        amph,
+    };
+
+    OccupancyGrid grid_a(kSize, kSize);
+    OccupancyGrid grid_b(kSize, kSize);
+    osc::sim::PathTables serial_tables(classes, terrain_a, grid_a);
+    osc::sim::PathTables parallel_tables(classes, terrain_b, grid_b);
+
+    auto& pool = osc::WorkerPool::instance();
+    pool.set_enabled(true);
+
+    const auto assert_identical = [&] {
+        REQUIRE(serial_tables.done() == parallel_tables.done());
+        REQUIRE(serial_tables.cache().builds() == parallel_tables.cache().builds());
+        REQUIRE(serial_tables.cache().live_payloads() == parallel_tables.cache().live_payloads());
+        osc::sim::Fnv fa;
+        osc::sim::Fnv fb;
+        serial_tables.fingerprint(fa);
+        parallel_tables.fingerprint(fb);
+        REQUIRE(fa.h == fb.h);
+        for (size_t m = 0; m < classes.size(); ++m) {
+            const ClusterMap& a = serial_tables.map(m);
+            const ClusterMap& b = parallel_tables.map(m);
+            REQUIRE(a.done() == b.done());
+            for (u32 level = 1; level <= path::kClusterLevels; ++level) {
+                for (i32 cz = 0; cz < a.clusters_z(level); ++cz) {
+                    for (i32 cx = 0; cx < a.clusters_x(level); ++cx) {
+                        REQUIRE(a.dirty(level, cx, cz) == b.dirty(level, cx, cz));
+                        const Cluster* ca = a.cluster(level, cx, cz);
+                        const Cluster* cb = b.cluster(level, cx, cz);
+                        REQUIRE((ca != nullptr) == (cb != nullptr));
+                        if (!ca) continue;
+                        REQUIRE(ca->serial == cb->serial);
+                        REQUIRE(ca->same_content(*cb));
+                    }
+                }
+            }
+        }
+    };
+
+    // Exercise partial budgets crossing L1/L2/map boundaries, then drain completely.
+    for (const i32 budget : {40, 170, 350, 700, 1000, INT_MAX}) {
+        serial_tables.update_background(budget, nullptr);
+        parallel_tables.update_background(budget, &pool);
+        assert_identical();
+    }
+    REQUIRE(serial_tables.done());
+    REQUIRE(parallel_tables.done());
+
+    // Repeated occupancy mutations + partial budgets (exercising mid-batch expiry and dedup).
+    u32 seed = 1337U;
+    const auto next = [&seed] {
+        seed = seed * 1664525U + 1013904223U;
+        return static_cast<i32>(seed >> 8);
+    };
+    for (int round = 0; round < 12; ++round) {
+        for (int k = 0; k < 6; ++k) {
+            const i32 x0 = 4 + (next() % static_cast<i32>(kSize - 16));
+            const i32 z0 = 4 + (next() % static_cast<i32>(kSize - 16));
+            const OccupancyRect r{x0, z0, x0 + 2 + (next() % 8), z0 + 2 + (next() % 8)};
+            const bool fill = (next() % 3) != 0;
+            grid_a.fill(oc::kLand, r, fill);
+            grid_b.fill(oc::kLand, r, fill);
+            serial_tables.dirty(r);
+            parallel_tables.dirty(r);
+        }
+        for (const i32 budget : {30, 110, 260, INT_MAX}) {
+            serial_tables.update_background(budget, nullptr);
+            parallel_tables.update_background(budget, &pool);
+            assert_identical();
+        }
+    }
+
+    // Verify hierarchical path searches on both tables return identical waypoints.
+    for (size_t cls = 0; cls < classes.size(); ++cls) {
+        path::PathWorld wa;
+        wa.terrain = &terrain_a;
+        wa.grid = &grid_a;
+        wa.playable = {0, 0, static_cast<i32>(kSize), static_cast<i32>(kSize)};
+        wa.pathcap = 4000;
+        path::PathWorld wb = wa;
+        wb.terrain = &terrain_b;
+        wb.grid = &grid_b;
+
+        path::PathFinder fa;
+        path::PathFinder fb;
+        fa.set_unit(classes[cls], static_cast<i32>(cls), false);
+        fb.set_unit(classes[cls], static_cast<i32>(cls), false);
+        const path::NavGoal goal{{172, 172, 178, 178}, {}};
+        fa.set_goal(goal);
+        fb.set_goal(goal);
+        fa.prepare(wa, path::SearchType::Initial, {8, 8}, 8.5f, 8.5f);
+        fb.prepare(wb, path::SearchType::Initial, {8, 8}, 8.5f, 8.5f);
+
+        path::PathQueue qa;
+        path::PathQueue qb;
+        qa.queue(fa);
+        qb.queue(fb);
+        i32 ba = 10000;
+        i32 bb = 10000;
+        qa.work(serial_tables, ba);
+        qb.work(parallel_tables, bb);
+        REQUIRE(fa.has_result());
+        REQUIRE(fb.has_result());
+        CHECK(fa.reached() == fb.reached());
+        CHECK(fa.path() == fb.path());
+        CHECK(ba == bb);
+    }
 }

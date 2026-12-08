@@ -13,10 +13,15 @@
 #include "sim/occupancy.hpp" // OccupancyRect
 
 #include <array>
+#include <bit>
 #include <memory>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+namespace osc {
+class WorkerPool;
+}
 
 namespace osc::sim {
 struct StateIO;
@@ -120,6 +125,14 @@ class ClusterCache {
 public:
     ClusterRef fetch(const OccupationWindow& window);
     ClusterRef fetch(const std::array<ClusterRef, 16>& children, u32 child_level);
+    /// Look up a live cached payload without building (serial thread only).
+    ClusterRef find_live(const OccupationWindow& window) const;
+    ClusterRef find_live(const std::array<const Cluster*, 16>& children, u32 child_level) const;
+    /// Commit a pre-built cluster into the cache (or return an already-live hit),
+    /// preserving exact fetch() serial/sweep/builds semantics.
+    ClusterRef commit_or_fetch(const OccupationWindow& window, Cluster* prebuilt);
+    ClusterRef commit_or_fetch(const std::array<ClusterRef, 16>& children, u32 child_level,
+                               Cluster* prebuilt);
     /// Payloads still held (tests).
     size_t live_payloads() const;
     /// Clusters built rather than found (tests).
@@ -159,6 +172,11 @@ class OccupationSource {
 public:
     virtual ~OccupationSource() = default;
     virtual OccupationWindow window(i32 x, i32 z) const = 0;
+    /// Whether window(x, z) is safe to call concurrently from worker threads
+    /// once prepare_parallel() has run on the calling thread.
+    virtual bool thread_safe() const { return false; }
+    /// Warm any lazily-initialized read-only caches before parallel window() calls.
+    virtual void prepare_parallel() const {}
 };
 
 /// Moho's gpg::BitArray2D: bit (x, z) in word x + (z / 32) * width, bit
@@ -177,6 +195,9 @@ public:
     /// Moho's AnyBitSet: from word `progress` on, wrapping, the first set
     /// bit (the lowest in its word); `progress` stays on that word.
     bool find_set(u32& progress, i32& x, i32& z) const;
+    /// Visit every set bit in exact find_set() order starting at `start_progress`
+    /// without mutating state. `fn(u32 word_index, i32 x, i32 z)` returns false to stop.
+    template <typename Fn> void for_each_set_from(u32 start_progress, Fn&& fn) const;
     bool any() const;
     /// Its bits, for the sync checksum.
     void fingerprint(Fnv& f) const;
@@ -186,6 +207,24 @@ private:
     i32 height_ = 0;
     std::vector<u32> words_;
 };
+
+template <typename Fn> void BitGrid::for_each_set_from(u32 start_progress, Fn&& fn) const {
+    const auto size = static_cast<u32>(words_.size());
+    if (size == 0) return;
+    u32 cur = start_progress < size ? start_progress : 0;
+    for (u32 looked = 0; looked < size; ++looked) {
+        u32 word = words_[cur];
+        while (word != 0) {
+            const u32 bit = static_cast<u32>(std::countr_zero(word));
+            word &= word - 1;
+            const i32 x = static_cast<i32>(cur % static_cast<u32>(width_));
+            const i32 z =
+                static_cast<i32>(bit) + 32 * static_cast<i32>(cur / static_cast<u32>(width_));
+            if (!fn(cur, x, z)) return;
+        }
+        if (++cur == size) cur = 0;
+    }
+}
 
 /// Moho's gpg::HaStar::ClusterMap: one class's clusters, levels 1 and 2,
 /// each rebuilt when dirty as a search or the background work reaches it.
@@ -214,6 +253,13 @@ public:
     /// Moho's BackgroundWork: rebuild dirty top-level clusters, scanning on
     /// from where the last call stopped, until done or out of budget.
     void background_work(i32& budget);
+    /// Same, with an explicit WorkerPool* (nullptr forces single-threaded execution).
+    void background_work(i32& budget, WorkerPool* pool);
+    /// Batch background_work across multiple ClusterMaps sharing one ClusterCache:
+    /// computes dirty windows & clusters in parallel via `pool`, then commits
+    /// into ClusterCache serially in exact canonical (map, cluster) order.
+    static void background_work_batch(const std::vector<ClusterMap*>& maps, i32& budget,
+                                      WorkerPool* pool);
 
     /// The cluster as last built (null before its first build).
     const Cluster* cluster(u32 level, i32 cx, i32 cz) const {

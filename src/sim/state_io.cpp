@@ -254,6 +254,8 @@ void StateIO::save(StateWriter& w, const EntityRegistry& reg) {
     w.tag("REGY");
     // entities_ in order_'s order, each with its class; live_, order_,
     // unit_order_, non_prop_order_, prop_order_, the grids and large_colliders_ follow from them.
+    // projectile_pool_: transient chunked memory arena for pooled Projectiles (live state is in
+    // entities_).
     // graveyard_ is empty between ticks, removed_slots_ is order_'s own.
     // static_prop_gen_, static_props_cache_, dynamic_prop_ids_, static_prop_tombstones_:
     // transient WorldSnapshot prop cache (reset and bumped on load).
@@ -312,6 +314,7 @@ void StateIO::load(StateReader& r, EntityRegistry& reg, SimState& sim) {
     r.tag("REGY");
     // What the boot made goes, unannounced: nothing of it was ever the
     // saved game's.
+    reg.graveyard_.clear();
     reg.entities_.clear();
     reg.live_by_moho_.clear();
     reg.live_.clear();
@@ -351,16 +354,16 @@ void StateIO::load(StateReader& r, EntityRegistry& reg, SimState& sim) {
 
     const size_t n = r.size(64);
     for (size_t i = 0; i < n && r.ok(); ++i) {
-        std::unique_ptr<Entity> e;
+        EntityPtr e;
         switch (enum8<EntityKind>(r)) {
         case EntityKind::Unit: {
             auto u = std::make_unique<Unit>();
             load(r, *u, sim);
-            e = std::move(u);
+            e = EntityPtr(u.release(), EntityDeleter{nullptr});
             break;
         }
         case EntityKind::Projectile: {
-            auto p = std::make_unique<Projectile>();
+            auto p = reg.create_projectile();
             load(r, *p);
             p->set_blueprint_info(sim.projectile_blueprint_info(p->blueprint_id()));
             e = std::move(p);
@@ -372,18 +375,19 @@ void StateIO::load(StateReader& r, EntityRegistry& reg, SimState& sim) {
             if (auto* bones = sim.bone_cache())
                 p->set_bone_data(bones->get(p->blueprint_id(), sim.lua_state()));
             read_prop_blueprint(sim.lua_state(), *p);
-            e = std::move(p);
+            e = EntityPtr(p.release(), EntityDeleter{nullptr});
             break;
         }
         case EntityKind::Shield: {
             auto s = std::make_unique<Shield>();
             load(r, *s);
-            e = std::move(s);
+            e = EntityPtr(s.release(), EntityDeleter{nullptr});
             break;
         }
         case EntityKind::Entity: {
-            e = std::make_unique<Entity>();
-            load(r, *e);
+            auto plain = std::make_unique<Entity>();
+            load(r, *plain);
+            e = EntityPtr(plain.release(), EntityDeleter{nullptr});
             break;
         }
         default: return r.fail("an entity of an unknown kind");
@@ -777,7 +781,7 @@ void StateIO::load(StateReader& r, SimState& sim) {
     // units.
     sim.entity_registry_.for_each_unit([&](Entity& e) {
         const auto& u = static_cast<Unit&>(e);
-        for (const OccupancyRect& rr : {u.idle_landing_.reserved, u.order_reservation_.reserved}) {
+        for (const OccupancyRect& rr : {u.idle_landing().reserved, u.order_reservation_.reserved}) {
             if (rr.x1 > rr.x0 && rr.z1 > rr.z0) {
                 sim.occupancy_.reserve(rr, true);
             }
