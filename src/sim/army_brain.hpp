@@ -8,6 +8,7 @@
 #include "sim/platoon.hpp"
 
 #include <algorithm>
+#include <array>
 #include <memory>
 #include <map>
 #include <optional>
@@ -92,7 +93,12 @@ class ArmyBrain {
 public:
     // --- Identity ---
     i32 index() const { return index_; }
-    void set_index(i32 i) { index_ = i; }
+    void set_index(i32 i) {
+        if (index_ != i) {
+            index_ = i;
+            rebuild_alliance_masks();
+        }
+    }
 
     const std::string& name() const { return name_; }
     void set_name(const std::string& n) { name_ = n; }
@@ -239,11 +245,31 @@ public:
     std::vector<Entity*> get_units(EntityRegistry& registry) const;
 
     // --- Alliance ---
+    static constexpr i32 kDenseAlliances = 32;
     void set_alliance(i32 other_army, Alliance alliance);
     Alliance get_alliance(i32 other_army) const;
-    bool is_ally(i32 other_army) const;
-    bool is_enemy(i32 other_army) const;
-    bool is_neutral(i32 other_army) const;
+    bool is_ally(i32 other_army) const {
+        if (static_cast<u32>(other_army) < static_cast<u32>(kDenseAlliances)) {
+            return ((ally_mask_ >> static_cast<u32>(other_army)) & 1u) != 0;
+        }
+        return get_alliance(other_army) == Alliance::Ally;
+    }
+    bool is_enemy(i32 other_army) const {
+        if (static_cast<u32>(other_army) < static_cast<u32>(kDenseAlliances)) {
+            return ((enemy_mask_ >> static_cast<u32>(other_army)) & 1u) != 0;
+        }
+        return get_alliance(other_army) == Alliance::Enemy;
+    }
+    bool is_neutral(i32 other_army) const {
+        if (static_cast<u32>(other_army) < static_cast<u32>(kDenseAlliances)) {
+            return ((neutral_mask_ >> static_cast<u32>(other_army)) & 1u) != 0;
+        }
+        return get_alliance(other_army) == Alliance::Neutral;
+    }
+    /// Bitmasks over armies 0..31 for this army's alliances.
+    u32 ally_mask() const { return ally_mask_; }
+    u32 enemy_mask() const { return enemy_mask_; }
+    u32 neutral_mask() const { return neutral_mask_; }
 
     // --- Start position ---
     const Vector3& start_position() const { return start_position_; }
@@ -396,6 +422,7 @@ private:
     EconomyState economy_;
     f64 mass_efficiency_ = 1.0;
     std::vector<EconRequest*> requests_;
+    std::vector<EconRequest*> econ_requests_scratch_;
     GrantRatios grant_ratios_;
     f64 energy_efficiency_ = 1.0;
     i32 unit_cap_ = 1000;
@@ -411,6 +438,13 @@ private:
     f64 bank_energy_ = 0.0;
 
     std::unordered_map<i32, Alliance> alliances_;
+    std::array<Alliance, kDenseAlliances> dense_alliances_{};
+    u32 dense_alliance_set_mask_ = 0;
+    u32 ally_mask_ = 1u;
+    u32 enemy_mask_ = ~1u;
+    u32 neutral_mask_ = 0u;
+    void rebuild_alliance_masks();
+    void sync_dense_alliances();
     Vector3 start_position_;
     Vector3 no_rush_offset_;
     std::unique_ptr<InfluenceMap> influence_map_;
