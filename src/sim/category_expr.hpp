@@ -1,5 +1,8 @@
 #pragma once
 
+#include "core/types.hpp"
+#include "sim/category_set.hpp"
+
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -30,6 +33,9 @@ public:
 
     bool empty() const { return op_ == Op::None; }
     bool matches(const std::unordered_set<std::string>& categories) const;
+    /// The same test against a unit's categories as ids (Unit::category_bits): a bit test per
+    /// name rather than a string hash, for the hot paths (a weapon's target priorities).
+    bool matches(const CategoryBits& categories) const;
 
     Op op() const { return op_; }
     /// A Name's category
@@ -40,6 +46,7 @@ public:
 private:
     Op op_ = Op::None;
     std::string name_;
+    u32 id_ = 0; ///< a Name's category, interned (CategoryIds): kept with name_
     std::vector<CategoryExpr> operands_; // two, for the set operations
 };
 

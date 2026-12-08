@@ -383,7 +383,7 @@ void StateIO::load(StateReader& r, EntityRegistry& reg, SimState& sim) {
         if (e->is_unit()) reg.unit_order_.push_back({id, e.get(), seq});
         reg.live_.insert(e.get());
         Entity& placed = *e;
-        reg.entities_[id] = std::move(e);
+        reg.entities_.insert(id, std::move(e));
         reg.live_by_moho_[id.moho()] = id;
         ++reg.live_count_;
         // As notify_collision_shape_changed, but for the collision cells,

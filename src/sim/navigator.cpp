@@ -289,7 +289,7 @@ void Navigator::navigate(Unit& unit) {
         if (!moho_square_set_) {
             Vector3 dest = goal_;
             prepare_move(unit, *map, sim_->occupancy(), sim_->move_bounds(unit.army()), dest, 0,
-                         nullptr, {false});
+                         nullptr, {false}, &prepare_memo_);
             const OccupancyRect at = footprint_rect(fp, dest.x, dest.z);
             goal.outer = {at.x0, at.z0, at.x0 + 1, at.z0 + 1};
         }

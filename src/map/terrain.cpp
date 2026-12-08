@@ -1,8 +1,14 @@
 #include "map/terrain.hpp"
 
 #include <algorithm>
+#include <atomic>
 
 namespace osc::map {
+
+u64 Terrain::next_stamp() {
+    static std::atomic<u64> next{0};
+    return ++next;
+}
 
 Terrain::Terrain(Heightmap heightmap, f32 water_elevation, bool has_water)
     : heightmap_(std::move(heightmap)),
@@ -70,6 +76,9 @@ std::optional<Flattening> Terrain::flatten(i32 x, i32 z, i32 size_x, i32 size_z,
     }
     heightmap_.set_rect(f.x0, f.z0, f.x1, f.z1, elevation);
     flattenings_.push_back(f);
+    stamp_ = next_stamp();
+    // The points set, and a point either side for the cells they corner.
+    changes_.record(stamp_, f.x0 - 1, f.z0 - 1, f.x1 + 1, f.z1 + 1);
     return f;
 }
 
@@ -80,12 +89,14 @@ void Terrain::set_flattenings(std::vector<Flattening> flattenings) {
     for (const Flattening& f : flattenings_) {
         heightmap_.set_rect(f.x0, f.z0, f.x1, f.z1, f.elevation);
     }
+    changed_everywhere();
 }
 
 void Terrain::copy_deformations_from(const Terrain& source) {
     heightmap_ = source.heightmap_;
     flattenings_ = source.flattenings_;
     flattenings_resets_ = source.flattenings_resets_;
+    changed_everywhere();
 }
 
 f32 Terrain::water_ratio() const {
@@ -115,6 +126,7 @@ void Terrain::set_strata(std::vector<StratumInfo> strata,
 void Terrain::set_terrain_types(std::vector<u8> types) {
     const size_t cells = static_cast<size_t>(map_width()) * map_height();
     terrain_types_ = types.size() == cells ? std::move(types) : std::vector<u8>{};
+    changed_everywhere();
 }
 
 u8 Terrain::terrain_type(f32 x, f32 z) const {
@@ -124,17 +136,6 @@ u8 Terrain::terrain_type(f32 x, f32 z) const {
     const auto cz = static_cast<u32>(z);
     if (cx >= map_width() || cz >= map_height()) return kDefault;
     return terrain_types_[static_cast<size_t>(cz) * map_width() + cx];
-}
-
-bool Terrain::is_blocking_cell(i32 x, i32 z) const {
-    if (x < 0 || z < 0 || static_cast<u32>(x) >= map_width() || static_cast<u32>(z) >= map_height())
-        return true;
-    constexpr u8 kDefault = 1;
-    const u8 type =
-        terrain_types_.empty()
-            ? kDefault
-            : terrain_types_[static_cast<size_t>(z) * map_width() + static_cast<u32>(x)];
-    return blocking_[type];
 }
 
 void Terrain::set_decals(std::vector<DecalInfo> decals) {

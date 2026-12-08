@@ -4,6 +4,7 @@
 #include "sim/entity.hpp" // Vector3
 #include "sim/path_navigator.hpp"
 #include "sim/path_spline.hpp"
+#include "sim/prepare_move.hpp"
 
 #include <string>
 #include <utility>
@@ -286,6 +287,8 @@ private:
     bool moho_amphibious_ = false;
     OccupancyRect moho_square_{};
     bool moho_square_set_ = false;
+    /// The goal's prepare_move search, kept for when an order asks the same goal again.
+    PrepareMoveMemo prepare_memo_;
 
     // Memo of the last outright path failure (see FAILED_PATH_RETRY_CALLS).
     bool has_failed_request_ = false;

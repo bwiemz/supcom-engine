@@ -19,6 +19,7 @@ CategoryExpr CategoryExpr::name(std::string category) {
     if (category == "ALLUNITS") return all();
     CategoryExpr e;
     e.op_ = Op::Name;
+    e.id_ = CategoryIds::intern(category);
     e.name_ = std::move(category);
     return e;
 }
@@ -37,6 +38,21 @@ bool CategoryExpr::matches(const std::unordered_set<std::string>& categories) co
     // ALLUNITS: anything but a projectile (whose set holds ALLPROJECTILES).
     case Op::All: return categories.count("ALLPROJECTILES") == 0;
     case Op::Name: return categories.count(name_) > 0;
+    case Op::Union: return operands_[0].matches(categories) || operands_[1].matches(categories);
+    case Op::Intersection:
+        return operands_[0].matches(categories) && operands_[1].matches(categories);
+    case Op::Difference:
+        return operands_[0].matches(categories) && !operands_[1].matches(categories);
+    }
+    return false;
+}
+
+bool CategoryExpr::matches(const CategoryBits& categories) const {
+    static const CategoryName kAllProjectiles{"ALLPROJECTILES"};
+    switch (op_) {
+    case Op::None: return false;
+    case Op::All: return !categories.test(kAllProjectiles.id);
+    case Op::Name: return categories.test(id_);
     case Op::Union: return operands_[0].matches(categories) || operands_[1].matches(categories);
     case Op::Intersection:
         return operands_[0].matches(categories) && operands_[1].matches(categories);
