@@ -308,9 +308,12 @@ struct WorldSnapshot {
     /// and moving/falling/sinking/attached/scrolling props), ascending id.
     std::vector<EntityRecord> entities;
     /// Versioned COW table of stationary props (trees, rocks, static wrecks),
-    /// ascending id. Shared across beats when EntityRegistry::static_prop_gen()
-    /// has not changed.
+    /// ascending id. Shared across beats with a small tombstone overlay until
+    /// compaction threshold is reached.
     std::shared_ptr<const StaticPropTable> static_props;
+    /// Ascending EntityIds present in `static_props->entities` that have since
+    /// been mutated (now live in `entities`) or destroyed (skipped everywhere).
+    std::vector<EntityId> static_prop_tombstones;
     /// Kind-partitioned indices into `entities` (each strictly ascending id),
     /// populated by capture_world(). Helpers fall back to scanning `entities`
     /// when a snapshot is hand-constructed or edited in place by tests.
@@ -364,12 +367,22 @@ struct WorldSnapshot {
         const std::less<const EntityRecord*> before;
         return !before(&e, first) && before(&e, first + static_props->entities.size());
     }
+    bool is_static_prop_tombstoned(EntityId id) const {
+        if (static_prop_tombstones.empty()) return false;
+        const auto it =
+            std::lower_bound(static_prop_tombstones.begin(), static_prop_tombstones.end(), id);
+        return it != static_prop_tombstones.end() && *it == id;
+    }
     std::span<const EntityRecord> static_prop_entities() const {
         return static_props ? std::span<const EntityRecord>(static_props->entities)
                             : std::span<const EntityRecord>();
     }
     size_t total_entity_count() const {
-        return entities.size() + (static_props ? static_props->entities.size() : 0);
+        const size_t static_n = static_props ? static_props->entities.size() : 0;
+        const size_t live_static = static_n >= static_prop_tombstones.size()
+                                       ? static_n - static_prop_tombstones.size()
+                                       : 0;
+        return entities.size() + live_static;
     }
 
     template <typename Fn> void for_each_unit(Fn&& fn) const {
@@ -396,22 +409,48 @@ struct WorldSnapshot {
         for (const EntityRecord& e : entities)
             if (e.is_collision_beam) fn(e);
     }
-    /// Visit dynamic `entities` and `static_props` merged in ascending EntityId
-    /// order, passing `(const EntityRecord&, bool is_static_prop)` so callers
-    /// can preserve EntityId ordering while skipping interpolation on static props.
+    /// Visit dynamic `entities` and live (non-tombstoned) `static_props` merged
+    /// in ascending EntityId order, passing `(const EntityRecord&, bool is_static_prop)`
+    /// so callers can preserve EntityId ordering while skipping interpolation on static props.
     template <typename Fn> void for_each_entity_ordered_with_static(Fn&& fn) const {
         const auto sp = static_prop_entities();
+        if (sp.empty()) {
+            for (const EntityRecord& e : entities) fn(e, false);
+            return;
+        }
+        const auto& tombs = static_prop_tombstones;
+        const size_t dn = entities.size();
+        const size_t sn = sp.size();
+        const size_t tn = tombs.size();
         size_t i = 0;
         size_t j = 0;
-        while (i < entities.size() && j < sp.size()) {
+        size_t t = 0;
+        const auto skip_tombstoned = [&] {
+            while (j < sn && t < tn) {
+                if (tombs[t] < sp[j].id) {
+                    ++t;
+                } else if (tombs[t] == sp[j].id) {
+                    ++j;
+                    ++t;
+                } else {
+                    break;
+                }
+            }
+        };
+        skip_tombstoned();
+        while (i < dn && j < sn) {
             if (entities[i].id < sp[j].id) {
                 fn(entities[i++], false);
             } else {
                 fn(sp[j++], true);
+                skip_tombstoned();
             }
         }
-        while (i < entities.size()) fn(entities[i++], false);
-        while (j < sp.size()) fn(sp[j++], true);
+        while (i < dn) fn(entities[i++], false);
+        while (j < sn) {
+            fn(sp[j++], true);
+            skip_tombstoned();
+        }
     }
     /// Visit dynamic `entities` and `static_props` merged in ascending EntityId order.
     template <typename Fn> void for_each_entity_ordered(Fn&& fn) const {

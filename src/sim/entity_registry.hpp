@@ -28,6 +28,7 @@ class Terrain;
 namespace osc::sim {
 
 class Entity;
+class Prop;
 class Unit;
 enum class CommandType : u8;
 struct Fnv;
@@ -341,14 +342,20 @@ public:
             if (Entity* e = prop_order_[i].entity) fn(*e);
     }
 
-    /// Monotonic process-unique generation bumped whenever any static prop is added, removed,
-    /// mutated visually, transitions between static and dynamic, or loaded via StateIO.
+    /// Monotonic process-unique generation bumped on full StaticPropTable rebuilds
+    /// (initial build, compaction, StateIO load, or explicit invalidation).
     u64 static_prop_gen() const { return static_prop_gen_; }
     void bump_static_prop_gen() const;
+    void note_prop_mutated(const Prop& prop) const;
+    void note_prop_removed(const Prop& prop) const;
     std::shared_ptr<const StaticPropTable> cached_static_props() const;
+    const std::vector<EntityId>& static_prop_tombstones() const { return static_prop_tombstones_; }
     void set_cached_static_props(std::shared_ptr<const StaticPropTable> table,
                                  std::vector<EntityId> dynamic_prop_ids) const;
-    void collect_live_dynamic_props(std::vector<const Entity*>& out) const;
+    /// Append live dynamic/overlay props to `out`, pruning destroyed ones in place.
+    /// Returns how many of the appended props are currently stationary (`!is_dynamic_fn(p)`).
+    size_t collect_live_dynamic_props(std::vector<const Entity*>& out,
+                                      bool (*is_dynamic_fn)(const Prop&)) const;
 
     u32 grid_width() const { return grid_width_; }
     u32 grid_height() const { return grid_height_; }
@@ -784,6 +791,9 @@ private:
     mutable u64 static_prop_gen_ = 0;
     mutable std::shared_ptr<const StaticPropTable> static_props_cache_;
     mutable std::vector<EntityId> dynamic_prop_ids_;
+    mutable std::vector<EntityId> static_prop_tombstones_;
+
+    void insert_static_prop_tombstone(EntityId id) const;
 
     void ensure_command_holders() const;
     void index_add_command(Unit& unit, u32 command_id, CommandType type) const;

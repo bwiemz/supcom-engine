@@ -255,8 +255,8 @@ void StateIO::save(StateWriter& w, const EntityRegistry& reg) {
     // entities_ in order_'s order, each with its class; live_, order_,
     // unit_order_, non_prop_order_, prop_order_, the grids and large_colliders_ follow from them.
     // graveyard_ is empty between ticks, removed_slots_ is order_'s own.
-    // static_prop_gen_, static_props_cache_, dynamic_prop_ids_: transient WorldSnapshot prop
-    // cache (reset and bumped on load).
+    // static_prop_gen_, static_props_cache_, dynamic_prop_ids_, static_prop_tombstones_:
+    // transient WorldSnapshot prop cache (reset and bumped on load).
     // next_seq_ and the slots' seqs only find a slot, so a load numbers the
     // entities afresh in order_'s order.
     std::vector<std::reference_wrapper<const Entity>> live;
@@ -322,6 +322,7 @@ void StateIO::load(StateReader& r, EntityRegistry& reg, SimState& sim) {
     reg.prop_order_.clear();
     reg.static_props_cache_.reset();
     reg.dynamic_prop_ids_.clear();
+    reg.static_prop_tombstones_.clear();
     reg.bump_static_prop_gen();
     reg.next_seq_ = 1;
     reg.id_pools_.clear();

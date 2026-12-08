@@ -2397,7 +2397,7 @@ void StateIO::save(StateWriter& w, const Prop& p) {
     w.i32v(p.bounded_priority);
     w.i32v(p.bounded_tick);
     w.b(p.bounded_handle != -1);
-    // in_static_snapshot_: transient WorldSnapshot bookkeeping (reset on load)
+    // in_static_snapshot_, in_dynamic_props_: transient WorldSnapshot bookkeeping (reset on load)
 }
 
 void StateIO::load(StateReader& r, Prop& p) {
@@ -2417,6 +2417,7 @@ void StateIO::load(StateReader& r, Prop& p) {
     p.bounded_tick = r.i32v();
     p.bounded_handle = r.b() ? 0 : -1;
     p.in_static_snapshot_ = false;
+    p.in_dynamic_props_ = false;
 }
 
 void StateIO::save(StateWriter& w, const Shield& s) {

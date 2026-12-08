@@ -568,7 +568,6 @@ public:
 
 private:
     void notify_prop_changed();
-    void notify_prop_motion_changed();
 
     EntityId entity_id_{};
     i32 army_ = -1;

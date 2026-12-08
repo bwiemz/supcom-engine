@@ -371,14 +371,18 @@ std::shared_ptr<const StaticPropTable> build_static_props(const EntityRegistry& 
         const auto& prop = static_cast<const Prop&>(e);
         if (is_dynamic_prop(prop)) {
             prop.set_in_static_snapshot(false);
+            prop.set_in_dynamic_props(true);
             dynamic_ids.push_back(prop.entity_id());
         } else {
             prop.set_in_static_snapshot(true);
+            prop.set_in_dynamic_props(false);
             static_live.push_back(&prop);
         }
     });
-    std::sort(static_live.begin(), static_live.end(),
-              [](const Prop* a, const Prop* b) { return a->entity_id() < b->entity_id(); });
+    const auto by_id = [](const Prop* a, const Prop* b) { return a->entity_id() < b->entity_id(); };
+    if (!std::is_sorted(static_live.begin(), static_live.end(), by_id)) {
+        std::sort(static_live.begin(), static_live.end(), by_id);
+    }
 
     auto table = std::make_shared<StaticPropTable>();
     table->generation = gen;
@@ -427,7 +431,10 @@ const EntityRecord* WorldSnapshot::find(EntityId id) const {
     if (it != entities.end() && it->id == id) {
         return &*it;
     }
-    return static_props ? static_props->find(id) : nullptr;
+    if (static_props && !is_static_prop_tombstoned(id)) {
+        return static_props->find(id);
+    }
+    return nullptr;
 }
 
 const EntityRecord* WorldSnapshot::find_unit(EntityId id) const {
@@ -460,6 +467,7 @@ void WorldSnapshot::clear() {
     previous_serial = 0;
     entities.clear();
     static_props.reset();
+    static_prop_tombstones.clear();
     unit_indices.clear();
     projectile_indices.clear();
     beam_indices.clear();
@@ -563,26 +571,38 @@ void capture_world(const SimState& sim, WorldSnapshot& out, i32 sight_army) {
     out.deposits.assign(sim.resource_deposits().begin(), sim.resource_deposits().end());
 
     // Stationary props live in a versioned COW StaticPropTable shared across
-    // unchanged beats (zero copy / zero prop iteration when static_prop_gen_ is
-    // unchanged). Moving/falling/sinking/attached/scrolling props stay in
-    // dynamic `entities` for smooth frame interpolation.
+    // beats. Single prop creations/mutations/destructions accumulate in a small
+    // dynamic overlay + tombstone list until compaction (kStaticPropCompactThreshold),
+    // avoiding 49k-prop table rebuilds during late-game wreck/reclaim churn.
+    constexpr size_t kStaticPropCompactThreshold = 512;
     const EntityRegistry& reg = sim.entity_registry();
     const u64 prop_gen = reg.static_prop_gen();
     auto static_table = reg.cached_static_props();
-    if (!static_table || static_table->generation != prop_gen) {
-        static_table = build_static_props(reg, prop_gen);
-    }
-    out.static_props = std::move(static_table);
-
-    // Dynamic records are kept from capture to capture and rewritten in place.
-    // Each chunk fills side lists on the worker pool (read-only sim access) and
-    // joins them in ascending id order afterward.
     std::vector<const Entity*> live;
     live.reserve(out.entities.size() + 64);
     reg.for_each_non_prop([&](const Entity& e) {
         if (!e.destroyed()) live.push_back(&e);
     });
-    reg.collect_live_dynamic_props(live);
+    const size_t non_prop_count = live.size();
+    bool need_rebuild = !static_table || static_table->generation != prop_gen ||
+                        reg.static_prop_tombstones().size() >= kStaticPropCompactThreshold;
+    if (!need_rebuild) {
+        const size_t stationary_dynamic = reg.collect_live_dynamic_props(live, is_dynamic_prop);
+        if (reg.static_prop_tombstones().size() + stationary_dynamic >=
+            kStaticPropCompactThreshold) {
+            need_rebuild = true;
+            live.resize(non_prop_count);
+        }
+    }
+    if (need_rebuild) {
+        if (static_table && static_table->generation == prop_gen) {
+            reg.bump_static_prop_gen();
+        }
+        static_table = build_static_props(reg, reg.static_prop_gen());
+        reg.collect_live_dynamic_props(live, is_dynamic_prop);
+    }
+    out.static_props = std::move(static_table);
+    out.static_prop_tombstones = reg.static_prop_tombstones();
     // The registry walks in the order entities were made, and Moho's ids
     // aren't made in order.
     std::sort(live.begin(), live.end(),
@@ -905,7 +925,8 @@ void WorldHistory::stage_world(const SimState& sim) {
             if (j < before.entities.size() && before.entities[j].id == e.id &&
                 before.entities[j].snap_serial == e.snap_serial) {
                 now.previous[i] = static_cast<u32>(j);
-            } else if (e.is_prop && !before_static.empty()) {
+            } else if (e.is_prop && !before_static.empty() &&
+                       !before.is_static_prop_tombstoned(e.id)) {
                 // Prop just transitioned from static -> dynamic: pair against its
                 // previous static record so even its first falling/moving tick
                 // interpolates smoothly.
@@ -1015,7 +1036,8 @@ FrameView::Pair FrameView::pair_for(const EntityRecord& e) const {
             if ((j & WorldSnapshot::kPrevInStaticBit) != 0) {
                 const u32 idx = j & ~WorldSnapshot::kPrevInStaticBit;
                 const auto prev_static = prev_->static_prop_entities();
-                if (idx < prev_static.size() && prev_static[idx].id == e.id) {
+                if (idx < prev_static.size() && prev_static[idx].id == e.id &&
+                    !prev_->is_static_prop_tombstoned(e.id)) {
                     return {&prev_static[idx], &e};
                 }
             } else if (j < prev_->entities.size() && prev_->entities[j].id == e.id) {
