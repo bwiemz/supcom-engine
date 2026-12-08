@@ -38,9 +38,11 @@ App::Window::Window(App& app)
     // test the game check no other thread touches the sim's Lua meanwhile
     if (opt.sim_thread) {
         sim_thread = std::make_unique<SimThread>();
+#ifdef OSC_LUA_THREAD_CHECK
         if (opt.lan_game_test() || opt.fast_match_ticks > 0 || opt.play_for > 0 ||
             opt.loading_screen_test)
             lua::install_lua_thread_check();
+#endif
     }
 }
 

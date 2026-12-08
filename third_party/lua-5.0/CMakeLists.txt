@@ -47,6 +47,18 @@ target_include_directories(lua50 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 # lmathlib's transcendental functions (see the note in lmathlib.c).
 target_link_libraries(lua50 PUBLIC osc_fdlibm)
 
+# Compile-time gate for lua_lock(L) thread ownership checks (lstate.h).
+string(TOUPPER "${OSC_LUA_THREAD_CHECK}" _osc_lua_thread_check_upper)
+if(_osc_lua_thread_check_upper STREQUAL "AUTO")
+    if(OSC_SANITIZE)
+        target_compile_definitions(lua50 PUBLIC OSC_LUA_THREAD_CHECK=1)
+    else()
+        target_compile_definitions(lua50 PUBLIC $<$<CONFIG:Debug>:OSC_LUA_THREAD_CHECK=1>)
+    endif()
+elseif(OSC_LUA_THREAD_CHECK)
+    target_compile_definitions(lua50 PUBLIC OSC_LUA_THREAD_CHECK=1)
+endif()
+
 # Suppress common warnings in vendored code
 if(MSVC)
     target_compile_options(lua50 PRIVATE /W0)
