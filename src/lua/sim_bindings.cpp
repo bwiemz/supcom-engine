@@ -1796,19 +1796,23 @@ static void deal_blast(lua_State* L, sim::SimState& sim, const Blast& blast) {
     // takes part as any target does: one the blast spares (an ally's, without
     // friendly fire) neither takes it nor shields anyone from it, so it gives
     // no protection for free.
-    // Hookup (Branch B S7): once SimState exposes shield_entities(), iterate
-    // it directly here instead of collect_colliders().
-    registry.collect_colliders(blast.at.x - blast.outer, blast.at.z - blast.outer,
-                               blast.at.x + blast.outer, blast.at.z + blast.outer, near);
-    for (const sim::EntityId id : near) {
-        const sim::Entity* e = registry.find(id);
-        if (!e || !e->is_shield() || e->lua_table_ref() < 0 || spared(*e)) {
+    for (const sim::Entity* e : sim.shield_entities()) {
+        if (!e || e->destroyed() || e->collision_shape().type == sim::CollisionShapeType::NONE ||
+            e->lua_table_ref() < 0 || spared(*e)) {
+            continue;
+        }
+        const f32 reach =
+            std::max(sim::EntityRegistry::COLLIDER_REACH, e->shape_reach()) + blast.outer;
+        const sim::Vector3& sp = e->position();
+        if (sp.x < blast.at.x - reach || sp.x > blast.at.x + reach || sp.z < blast.at.z - reach ||
+            sp.z > blast.at.z + reach) {
             continue;
         }
         const f32 d =
             sim::shape_distance(e->collision_shape(), e->position(), e->orientation(), blast.at);
         if (d < -kShieldSurface || d > blast.outer) continue; // inside it, or out of reach
-        covers.push_back({id, 0, e->collision_shape(), e->position(), e->orientation()});
+        covers.push_back(
+            {e->entity_id(), 0, e->collision_shape(), e->position(), e->orientation()});
     }
     for (auto& c : covers) {
         if (const sim::Entity* e = registry.find(c.id)) {
@@ -1864,6 +1868,8 @@ static void deal_blast(lua_State* L, sim::SimState& sim, const Blast& blast) {
         cells.for_each_in_rect(box, true, true, true,
                                [&](sim::Entity& ent) { process_candidate(&ent); });
     } else {
+        registry.collect_colliders(blast.at.x - blast.outer, blast.at.z - blast.outer,
+                                   blast.at.x + blast.outer, blast.at.z + blast.outer, near);
         candidates = registry.collect_in_radius(blast.at.x, blast.at.z, blast.outer);
         candidates.insert(candidates.end(), near.begin(), near.end());
         std::sort(candidates.begin(), candidates.end());

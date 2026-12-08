@@ -637,17 +637,15 @@ private:
     f32 fraction_complete_ = 1.0f;
     f32 footprint_size_x_ = 0;
     f32 footprint_size_z_ = 0;
-    bool destroyed_ = false;
     InternedString blueprint_id_;
     int lua_table_ref_ = -2; // LUA_NOREF
     int lua_position_ref_ = -2;
     std::vector<AmbientSound> ambient_sounds_;
     const BoneData* bone_data_ = nullptr; // shared per-blueprint, not owned
-    bool do_not_target_ = false;
-    bool reclaimable_ = true;
     InternedString custom_name_;
-    u32 ui_refresh_requests_ = 0;
     InternedString strategic_underlay_;
+    u32 ui_refresh_requests_ = 0;
+    u32 mesh_changes_ = 0;
     f32 scale_x_ = 1.0f;
     f32 scale_y_ = 1.0f;
     f32 scale_z_ = 1.0f;
@@ -659,9 +657,6 @@ private:
     f32 shape_reach_ = 0; ///< collision_reach(collision_shape_)
     CollisionShape default_collision_shape_;
     InternedString mesh_override_;
-    u32 mesh_changes_ = 0;
-    bool unselectable_ = false;
-    bool is_wreckage_ = false;
     EntityId parent_entity_id_{};
     i32 parent_bone_ = -1;
     i32 attached_bone_ = -1;
@@ -681,6 +676,11 @@ private:
     SimState* sim_ = nullptr;            // transient back-pointer resolved in set_registry()
     BlipSnapshot* blip_slot_ = nullptr;  // transient direct pointer into SimState::blip_cache_
     u64 registry_seq_ = 0;               // see registry_seq
+    bool destroyed_ = false;
+    bool do_not_target_ = false;
+    bool reclaimable_ = true;
+    bool unselectable_ = false;
+    bool is_wreckage_ = false;
     bool in_dirty_coords_ = false;       // transient: queued in EntityRegistry::dirty_coords_
     bool has_blip_cache_ = false;        // transient: present in SimState::blip_cache_
     bool in_dirty_blips_ = false;        // transient: queued in EntityRegistry::dirty_blips_

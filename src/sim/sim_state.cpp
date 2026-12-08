@@ -8,6 +8,8 @@
 #include "sim/collision.hpp"
 #include "sim/collision_beam.hpp"
 #include "sim/decal.hpp"
+#include "sim/navigator.hpp"
+#include "sim/path_search.hpp"
 #include "sim/path_tables.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/platoon.hpp"
@@ -103,6 +105,15 @@ SimState::SimState(lua_State* L, blueprints::BlueprintStore* store)
     entity_registry_.set_tick_source(&tick_count_);
     entity_registry_.set_unregister_hook(
         [this](Entity& entity) { on_entity_unregistered(entity); });
+    if (L_) {
+        lua_setparallelfor(
+            L_,
+            [](void* ud, size_t count, size_t grain, lua_ParallelTaskFn fn, void* ctx) {
+                static_cast<WorkerPool*>(ud)->parallel_for(
+                    count, grain, [fn, ctx](size_t lo, size_t hi) { fn(ctx, lo, hi); });
+            },
+            &worker_pool(), static_cast<int>(worker_pool().workers()));
+    }
 }
 
 SimState* SimState::from_registry(const EntityRegistry* reg) {
@@ -811,6 +822,9 @@ void SimState::destroy_orphaned_stored_units() {
 
 SimState::~SimState() {
     destroying_ = true;
+    if (L_) {
+        lua_setparallelfor(L_, nullptr, nullptr, 0);
+    }
     {
         std::lock_guard<std::mutex> lock(g_registry_sim_mutex);
         g_registry_to_sim.erase(&entity_registry_);
@@ -2950,6 +2964,14 @@ void SimState::tick() {
                 lua_pop(L_, 1);
             }
             lua_freeze_code(L_);
+            for (const char* name : {"EffectTemplates", "categories", "__modules"}) {
+                lua_pushstring(L_, name);
+                lua_rawget(L_, LUA_GLOBALSINDEX);
+                if (lua_istable(L_, -1)) {
+                    lua_freeze_static_tree(L_, -1);
+                }
+                lua_pop(L_, 1);
+            }
             lua_setlazysweep(L_, 1);
             lua_setmanualgc(L_, 1);
         }
@@ -3392,6 +3414,15 @@ void SimState::tick_armies() {
             tick_army_units_[listed ? static_cast<size_t>(army) : n].push_back(e.entity_id());
         });
     }
+    thread_local path::CrossArmyPathSpeculator path_speculator;
+    if (path_tables_ && n >= 2 && worker_pool().workers() > 0) {
+        thread_local std::vector<path::CrossArmyPathSpeculator::Request> spec_reqs;
+        spec_reqs.resize(n);
+        for (size_t a = 0; a < n; ++a) {
+            spec_reqs[a] = {&armies_[a]->path_queue(), path::kArmyPathBudget};
+        }
+        path_speculator.speculate(*path_tables_, occupancy_, spec_reqs, &worker_pool());
+    }
     for (size_t index = 0; index < tick_army_units_.size(); ++index) {
         const std::vector<EntityId>& units = tick_army_units_[index];
         if (index < n) {
@@ -3412,9 +3443,11 @@ void SimState::tick_armies() {
         if (path_tables_ && index < n) {
             PROFILE_ZONE("Sim::armies_path_queue");
             i32 budget = path::kArmyPathBudget;
-            armies_[index]->path_queue().work(*path_tables_, budget);
+            path_speculator.commit_or_work(index, armies_[index]->path_queue(), *path_tables_,
+                                           occupancy_, budget, &worker_pool());
         }
     }
+    path_speculator.reset();
 }
 
 void SimState::tick_army_weapons(const std::vector<EntityId>& units, SimContext& ctx) {
@@ -3612,17 +3645,7 @@ void SimState::tick_army_weapons(const std::vector<EntityId>& units, SimContext&
 }
 
 void SimState::navigate_units(const std::vector<EntityId>& ids) {
-    for (const EntityId id : ids) {
-        Entity* e = entity_registry_.find(id);
-        if (!e || e->destroyed() || !e->is_unit()) {
-            continue;
-        }
-        auto& unit = *static_cast<Unit*>(e);
-        if (unit.is_dying() || unit.is_being_built() || unit.is_air_unit() || unit.transport_id()) {
-            continue;
-        }
-        unit.navigator().navigate(unit, &prepare_move_cache_);
-    }
+    navigate_units_parallel(*this, ids, prepare_move_cache_, &worker_pool());
 }
 
 void SimState::tick_unit_orders() {
@@ -3836,8 +3859,7 @@ void SimState::update_entities() {
     const bool proj_pool_available = !force_serial_projectiles_ &&
                                      entity_registry_.grid_initialized() &&
                                      worker_pool().workers() > 0 && armies_.size() <= 32;
-    // @verifier hookup: pass &entity_registry_.line_colliders() once EntityRegistry exposes it.
-    const LineColliderGrid* const line_grid = nullptr;
+    const LineColliderGrid* const line_grid = &entity_registry_.line_colliders();
     struct SpecProjJob {
         size_t walk_idx = 0;
         const Projectile* proj = nullptr;

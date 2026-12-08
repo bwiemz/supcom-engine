@@ -404,9 +404,9 @@ void capture_unit(const Unit& u, EntityRecord& r, SideLists& out) {
     r.skeleton_bones =
         bd ? static_cast<u16>(std::min<size_t>(bd->bones.size(), std::numeric_limits<u16>::max()))
            : 0u;
-    // WAVE 6 HOOKUP (Branch B S2a lazy update_pose):
-    // Materialize u.ensure_pose() here inside parallel Capture::entities (1 disjoint
+    // Materialize lazy unit pose inside parallel Capture::entities (1 disjoint
     // Unit* per worker), strictly BEFORE parallel Capture::effects reads bone_world_*().
+    u.ensure_pose();
     if (u.has_animated_pose()) {
         const auto offset = static_cast<u32>(out.bones.size());
         const u32 count = u.append_skinning_matrices(out.bones);
