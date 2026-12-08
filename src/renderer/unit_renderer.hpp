@@ -22,6 +22,7 @@ namespace osc::sim {
 class FrameView;
 struct ArmyRecord;
 struct EntityRecord;
+struct WorldSnapshot;
 }
 
 namespace osc::renderer {
@@ -69,8 +70,15 @@ public:
     /// The tick entity `id`'s mesh instance was made: the one it had at the
     /// last update with these `mesh_changes`, else `now`.
     u32 tick(sim::EntityId id, u32 mesh_changes, u32 now);
+    /// Look up a preserved birth tick in the previous update without recording.
+    std::optional<u32> find(sim::EntityId id, u32 mesh_changes) const;
     /// Ends the update: keeps what it asked for, one each.
     void finish();
+    void clear() {
+        births_.clear();
+        next_.clear();
+        cursor_ = 0;
+    }
     size_t size() const { return births_.size(); }
 
 private:
@@ -210,6 +218,11 @@ public:
     /// update(), in the room set_ghost_slots left.
     bool inject_mesh(const GPUMesh* mesh, const MeshInstance& instance, TextureCache* tex_cache);
 
+    /// Counters for spatial static-prop grid / strategic bypass verification.
+    u64 static_prop_grid_rebuilds() const { return static_prop_grid_.rebuilds; }
+    u32 static_prop_tiles_visited() const { return last_static_tiles_visited_; }
+    u32 static_props_evaluated() const { return last_static_props_evaluated_; }
+
     void set_frame_index(u32 fi) { fi_ = fi; }
 
     /// This frame's instances, one sorted line each: mesh, model matrix,
@@ -246,6 +259,9 @@ private:
                   lua_State* L) const;
     void classify_group_stages(u32 idx);
     void rebuild_stage_buckets();
+    void sync_static_prop_grid(const sim::WorldSnapshot* cur, MeshCache& mesh_cache, lua_State* L,
+                               TextureCache* tex_cache, u32 now, bool has_lod_metric);
+    std::optional<u32> find_static_prop_birth(sim::EntityId id, u32 mesh_changes) const;
 
     /// Make `buffer` hold `need` elements of `size` bytes, growing it to
     /// grown_capacity(), which drops what it held. False if it can't hold
@@ -326,6 +342,73 @@ private:
         f32 last_drawn_scale = 0.0f;
     };
     EntityCache<CachedReach> reaches_;
+
+    // 64x64 world-unit spatial grid over StaticPropTable, rebuilt once per
+    // StaticPropTable::generation so stationary props never touch reaches_ or
+    // births_ per frame and frustum/LOD-cull at tile granularity.
+    static constexpr f32 kStaticPropTileSize = 64.0f;
+    static constexpr u32 kUnborn = ~0u;
+    struct StaticPropBirth {
+        sim::EntityId id{};
+        u32 mesh_changes = 0;
+        u32 birth_tick = kUnborn;
+    };
+    struct StaticPropEntry {
+        f32 reach = -1.0f;
+        f32 bound_radius = 2.0f;
+        u32 birth_tick = kUnborn;
+        const GPUMesh* last_drawn = nullptr;
+        f32 last_drawn_scale = 0.0f;
+        bool hidden_by_playable = false;
+    };
+    struct StaticPropTile {
+        std::array<f32, 3> cull_min{};
+        std::array<f32, 3> cull_max{};
+        std::array<f32, 3> pos_min{};
+        std::array<f32, 3> pos_max{};
+        f32 max_reach = 0.0f;
+        std::vector<u32> indices;
+    };
+    struct StaticPropGrid {
+        const void* table_ptr = nullptr;
+        u64 table_gen = ~0ull;
+        const MeshCache* mesh_cache_ptr = nullptr;
+        const TextureCache* tex_cache_ptr = nullptr;
+        bool had_lua = false;
+        bool births_stamped = false;
+        u32 width = 0;
+        u32 height = 0;
+        std::vector<StaticPropEntry> entries;
+        std::vector<StaticPropTile> tiles;
+        std::vector<u32> non_empty;
+        u64 rebuilds = 0;
+
+        void clear() {
+            table_ptr = nullptr;
+            table_gen = ~0ull;
+            mesh_cache_ptr = nullptr;
+            tex_cache_ptr = nullptr;
+            had_lua = false;
+            births_stamped = false;
+            width = 0;
+            height = 0;
+            entries.clear();
+            tiles.clear();
+            non_empty.clear();
+        }
+    };
+    StaticPropGrid static_prop_grid_;
+    std::vector<StaticPropBirth> static_prop_births_;
+    const UserPlayableRect* last_playable_rect_ = nullptr;
+    u64 last_playable_rect_gen_ = ~0ull;
+    i32 last_recon_focus_ = -2;
+    size_t last_recon_ghost_count_ = 0;
+    u32 last_static_tick_ = 0;
+    u64 last_dynamic_birth_serial_ = 0;
+    const TextureCache* last_dynamic_tex_cache_ = nullptr;
+    bool last_dynamic_had_lua_ = false;
+    u32 last_static_tiles_visited_ = 0;
+    u32 last_static_props_evaluated_ = 0;
 
     sim::GameColors game_colors_;
     const ReconView* recon_ = nullptr;

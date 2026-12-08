@@ -796,6 +796,10 @@ void App::Window::update_ui(double dt) {
             renderer.ui_dispatch().ui_has_mouse(ui_lua_state.raw(), ui_registry, mx, my);
         renderer.set_mouse_over_ui(over_ui);
         renderer.camera().set_mouse_enabled(!over_ui);
+        last_over_ui_mx = mx;
+        last_over_ui_my = my;
+        last_over_ui_value = over_ui;
+        last_over_ui_valid = true;
     }
     if (sim_state && sim_state->has_playable_rect()) {
         renderer.camera().set_playable_rect(sim_state->playable_x0(), sim_state->playable_z0(),
@@ -888,11 +892,16 @@ void App::Window::update_input(double dt, const sim::FrameView& frame_view) {
             if (!over_ui) {
                 osc::f64 mx = 0, my = 0;
                 renderer.ui_mouse_position(mx, my);
-                over_ui =
-                    renderer.ui_dispatch().ui_has_mouse(ui_lua_state.raw(), ui_registry, mx, my);
+                if (last_over_ui_valid && mx == last_over_ui_mx && my == last_over_ui_my) {
+                    over_ui = last_over_ui_value;
+                } else {
+                    over_ui = renderer.ui_dispatch().ui_has_mouse(ui_lua_state.raw(), ui_registry,
+                                                                  mx, my);
+                }
             }
             return *over_ui;
         });
+        last_over_ui_valid = false;
         // (not while the pointer is pinned: CUIWorldView::Frame skips it)
         if (input_handler.cursor_world() && !renderer.mouse_scrubbing()) {
             osc::lua::update_world_view_cursor(ui_lua_state.raw());

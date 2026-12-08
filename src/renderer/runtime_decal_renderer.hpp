@@ -83,10 +83,13 @@ public:
     const std::vector<u32>& gathered_indices() const { return indices_; }
     /// Cumulative number of decals freshly gathered (excludes reused survivors).
     u64 gathered_decals_total() const { return gathered_decals_total_; }
+    /// Cumulative number of index-buffer compactions (for tests).
+    u64 index_compactions_total() const { return index_compactions_total_; }
 
     /// HighFidelityTerrain's kMaxSplatsPerFrame.
     static constexpr u32 kMaxSplats = 2500;
     static constexpr u32 FRAMES_IN_FLIGHT = 2;
+    static constexpr f32 kTileSize = 64.0f;
 
 private:
     /// A decal's triangles and matrix, gathered once when the decal appears.
@@ -99,6 +102,7 @@ private:
         f32 u[4] = {};
         f32 v[4] = {};
         f32 mid_x = 0, mid_z = 0;
+        f32 ground_y = 0;
         f32 radius = 0;
         u32 first_index = 0, index_count = 0;
     };
@@ -107,11 +111,43 @@ private:
         VkDescriptorSet texture = VK_NULL_HANDLE;
         u32 first_vertex = 0, vertex_count = 0;
     };
+    /// 64x64 world-unit spatial grid over decals or splats.
+    struct SpatialTile {
+        std::array<f32, 3> cull_min{};
+        std::array<f32, 3> cull_max{};
+        std::array<f32, 3> lod_min{};
+        std::array<f32, 3> lod_max{};
+        f32 max_cutoff_lod = 0.0f;
+        std::vector<u32> indices;
+    };
+    struct SpatialGrid {
+        u32 width = 0;
+        u32 height = 0;
+        std::vector<SpatialTile> tiles;
+        std::vector<u32> non_empty;
+        std::array<f32, 3> all_lod_min{};
+        std::array<f32, 3> all_lod_max{};
+        f32 all_max_cutoff_lod = 0.0f;
+        bool has_any = false;
+
+        void reset(u32 map_w, u32 map_h);
+        void clear();
+        void insert(u32 entry_index, f32 mid_x, f32 mid_y, f32 mid_z, f32 cull_radius, f32 lod_x,
+                    f32 lod_y, f32 lod_z, f32 cutoff_lod);
+    };
+    struct CachedSplatTex {
+        u32 id = 0;
+        u64 epoch = 0;
+        VkDescriptorSet ds = VK_NULL_HANDLE;
+    };
 
     static bool same_decal_geometry(const Gathered& g, const RuntimeDecals::Decal& d);
-    void gather_one(const RuntimeDecals::Decal& d, const TerrainMesh& mesh, TextureCache& textures,
-                    Gathered& g, std::vector<u32>& out_indices);
-    void gather(const TerrainMesh& mesh, TextureCache& textures);
+    void gather_one(const RuntimeDecals::Decal& d, const map::Terrain& terrain,
+                    const TerrainMesh& mesh, TextureCache& textures, Gathered& g,
+                    std::vector<u32>& out_indices);
+    void gather(const map::Terrain& terrain, const TerrainMesh& mesh, TextureCache& textures);
+    void rebuild_decal_grid(const map::Terrain& terrain);
+    void sync_splat_grid(const map::Terrain& terrain);
     void upload_indices(u32 fi);
     void build_splats(const map::Terrain& terrain, const std::array<f32, 16>& view,
                       const std::array<f32, 3>& eye, f32 half_width, const Frustum& frustum,
@@ -128,17 +164,32 @@ private:
     std::vector<u32> indices_;
     std::vector<Gathered> scratch_gathered_;
     std::vector<u32> scratch_indices_;
+    size_t dead_indices_ = 0;
     u32 gathered_generation_ = ~0u;
+    u64 index_base_version_ = 1;
+    u64 index_compactions_total_ = 0;
     std::optional<u32> last_tick_;
     const map::Terrain* last_terrain_ = nullptr;
     const TerrainMesh* last_mesh_ = nullptr;
+    const TextureCache* last_textures_ = nullptr;
     u64 gathered_decals_total_ = 0;
     std::vector<DecalDraw> decal_draws_;
+
+    SpatialGrid decal_grid_;
+    u32 decal_grid_generation_ = ~0u;
+    std::vector<u32> visible_decals_;
+
+    SpatialGrid splat_grid_;
+    u32 splat_grid_erase_gen_ = ~0u;
+    size_t splat_grid_count_ = 0;
+    std::vector<u32> visible_splats_;
+    std::vector<CachedSplatTex> splat_tex_cache_;
 
     AllocatedBuffer index_buf_[FRAMES_IN_FLIGHT] = {};
     void* index_mapped_[FRAMES_IN_FLIGHT] = {};
     u32 index_capacity_[FRAMES_IN_FLIGHT] = {};
-    u32 index_generation_[FRAMES_IN_FLIGHT] = {~0u, ~0u};
+    u64 index_slot_version_[FRAMES_IN_FLIGHT] = {};
+    u32 index_slot_uploaded_[FRAMES_IN_FLIGHT] = {};
 
     AllocatedBuffer splat_buf_[FRAMES_IN_FLIGHT] = {};
     void* splat_mapped_[FRAMES_IN_FLIGHT] = {};

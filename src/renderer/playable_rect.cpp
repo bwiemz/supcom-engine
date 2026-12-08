@@ -26,12 +26,14 @@ void UserPlayableRect::apply(const sim::FrameView& view) {
         const auto z = static_cast<i32>(e.position.z);
         if (x < rect.x0 || x >= rect.x1 || z < rect.z0 || z >= rect.z1) hidden_.insert(e.id);
     });
+    ++generation_;
 }
 
 void UserPlayableRect::clear() {
     pending_.reset();
     rect_.reset();
     hidden_.clear();
+    ++generation_;
 }
 
 } // namespace osc::renderer

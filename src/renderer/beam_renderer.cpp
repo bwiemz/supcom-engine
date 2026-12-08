@@ -230,8 +230,9 @@ void BeamRenderer::update(const sim::FrameView& view, const Camera& camera,
         (prev && (prev->serial == 0 || prev->serial != before_serial_))) {
         before_.clear();
         if (prev)
-            for (const sim::EffectRecord& fx : prev->effects)
+            prev->for_each_beam_effect([&](const sim::EffectRecord& fx) {
                 if (fx.beam != sim::EffectRecord::BeamReach::None) before_.emplace_back(fx.id, &fx);
+            });
         std::sort(before_.begin(), before_.end(),
                   [](const auto& a, const auto& b) { return a.first < b.first; });
         before_snapshot_ = prev;
@@ -252,18 +253,18 @@ void BeamRenderer::update(const sim::FrameView& view, const Camera& camera,
     if (const f32 len = length(forward); len > 1e-6f) forward = scale(forward, 1.0f / len);
 
     strips_.clear();
-    for (const sim::EffectRecord& fx : cur->effects) {
-        if (fx.beam == sim::EffectRecord::BeamReach::None || strips_.size() >= MAX_BEAMS) continue;
+    cur->for_each_beam_effect([&](const sim::EffectRecord& fx) {
+        if (fx.beam == sim::EffectRecord::BeamReach::None || strips_.size() >= MAX_BEAMS) return;
         const BeamBlueprintData* bp = blueprints.get(fx.blueprint_path, L);
-        if (!bp) continue; // an emitter's, not a beam's
+        if (!bp) return;                                 // an emitter's, not a beam's
         if (!fidelity_allows(bp->fidelity, fidelity_)) { // Moho destroys it on making
             drawn_effects_.push_back(fx.id);
             if (fx.entity_id) drawn_entities_.push_back(fx.entity_id);
-            continue;
+            return;
         }
         Vector3 start;
         Vector3 end;
-        if (!ends_of(fx, bp->length, start, end)) continue;
+        if (!ends_of(fx, bp->length, start, end)) return;
         if (const sim::EffectRecord* was = last_tick(fx.id)) {
             Vector3 s0;
             Vector3 e0;
@@ -272,7 +273,7 @@ void BeamRenderer::update(const sim::FrameView& view, const Camera& camera,
                 end = lerp(e0, end, view.alpha());
             }
         }
-        if (recon && !recon->sees_beam(view, start, end)) continue;
+        if (recon && !recon->sees_beam(view, start, end)) return;
         // Past its LODCutoff (its nearer end), not drawn.
         if (bp->lod_cutoff > 0 &&
             std::min(length(sub(start, eye)), length(sub(end, eye))) > bp->lod_cutoff) {
@@ -280,21 +281,21 @@ void BeamRenderer::update(const sim::FrameView& view, const Camera& camera,
             if (fx.entity_id) {
                 drawn_entities_.push_back(fx.entity_id);
             }
-            continue;
+            return;
         }
         const GPUTexture* tex = bp->texture.empty() ? nullptr : tex_cache.get(bp->texture);
-        if (!tex) continue; // loading, or not there
+        if (!tex) return; // loading, or not there
 
         // EmitInterpolatedBeamQuadVertices / BeamVS: the axis from end to
         // start, the strip pushed Thickness each way across it and the view;
         // V runs 0 to length × RepeatRate (1 without), both scrolled.
         const Vector3 axis = sub(start, end);
         const f32 len = length(axis);
-        if (len < 1e-4f) continue;
+        if (len < 1e-4f) return;
         const f32 repeat = bp->repeat_rate != 0.0f ? len * bp->repeat_rate : 1.0f;
         Vector3 side = cross(forward, scale(axis, 1.0f / len));
         const f32 side_len = length(side);
-        if (side_len < 1e-6f) continue; // seen end-on
+        if (side_len < 1e-6f) return; // seen end-on
         side = scale(side, bp->thickness / side_len);
         const f32 us = bp->ushift * time;
         const f32 vs = bp->vshift * time;
@@ -313,7 +314,7 @@ void BeamRenderer::update(const sim::FrameView& view, const Camera& camera,
         }
         drawn_effects_.push_back(fx.id);
         if (fx.entity_id) drawn_entities_.push_back(fx.entity_id);
-    }
+    });
 
     if (!std::is_sorted(drawn_effects_.begin(), drawn_effects_.end())) {
         std::sort(drawn_effects_.begin(), drawn_effects_.end());

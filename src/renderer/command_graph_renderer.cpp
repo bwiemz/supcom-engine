@@ -168,7 +168,7 @@ public:
             const i32 x1 = static_cast<i32>(std::floor(ox + 0.5f));
             const i32 z0 = static_cast<i32>(std::floor(oz - 0.5f));
             const i32 z1 = static_cast<i32>(std::floor(oz + 0.5f));
-            const std::string_view bp(order.blueprint_id);
+            const std::string_view bp(order.blueprint_id.str());
             for (i32 cx = x0; cx <= x1; ++cx) {
                 for (i32 cz = z0; cz <= z1; ++cz) {
                     const auto it = cells_.find(CellKey{builder.army, bp, cx, cz});
@@ -343,7 +343,7 @@ command_graph_paths(const sim::FrameView& view, const std::unordered_set<sim::En
             leg.index = first + n;
             leg.style = s;
             leg.line_color = chosen ? s->line_selected_color : s->line_color;
-            path.legs.push_back(std::move(leg));
+            path.legs.push_back(leg);
         }
         const auto anchor =
             std::find_if(path.legs.begin(), path.legs.end(), [](const CommandGraphPath::Leg& l) {
@@ -356,7 +356,7 @@ command_graph_paths(const sim::FrameView& view, const std::unordered_set<sim::En
             CommandGraphPath::Leg back = *anchor;
             back.closes = true;
             path.chain.push_back(path.chain[at + 1]);
-            path.legs.push_back(std::move(back));
+            path.legs.push_back(back);
         }
         paths.push_back(std::move(path));
     };

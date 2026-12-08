@@ -7,18 +7,23 @@
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
 #include "renderer/camera.hpp"
+#include "renderer/minimap_renderer.hpp"
+#include "renderer/playable_rect.hpp"
 #include "renderer/render_scripts.hpp"
 #include "renderer/renderer.hpp"
 #include "renderer/runtime_decal_renderer.hpp"
+#include "renderer/strategic_icon_renderer.hpp"
 #include "renderer/texture_cache.hpp"
 #include "renderer/ui_renderer.hpp"
 #include "renderer/unit_renderer.hpp"
+#include "renderer/vision_renderer.hpp"
 #include "renderer/vk_cmd.hpp"
 #include "sim/decal.hpp"
 #include "sim/world_snapshot.hpp"
 #include "support/memory_mount.hpp"
 #include "support/vulkan_device.hpp"
 #include "ui/ui_control.hpp"
+#include "ui/world_view.hpp"
 #include "vfs/virtual_file_system.hpp"
 
 #include <fmt/format.h>
@@ -749,4 +754,366 @@ TEST_CASE("UIRenderer::collect_ui performs zero GPU slot writes before finish_an
     CHECK(ui_renderer.has_staged_ui());
     CHECK(ui_renderer.staged_quad_count() == 1);
     CHECK(ui_renderer.quad_count() == 0);
+}
+
+TEST_CASE("RuntimeDecalRenderer 64x64 spatial tile grid draw-order parity, strategic LOD bypass, "
+          "async prefetch, and 25% tombstone compaction",
+          "[renderer][decals][wave6]") {
+    if (!osc::test::vulkan_device()) SKIP("no Vulkan device");
+
+    auto files = std::make_unique<osc::test::MemoryMount>();
+    files->add("/textures/d_async.dds", white_dds());
+    files->add("/textures/s_grid.dds", white_dds());
+    osc::vfs::VirtualFileSystem vfs;
+    vfs.mount("/", std::move(files));
+
+    constexpr osc::u32 kSize = 256;
+    std::vector<osc::u16> heights((kSize + 1) * (kSize + 1), 0);
+    osc::map::Terrain terrain(osc::map::Heightmap(kSize, kSize, 1.0f / 128.0f, std::move(heights)),
+                              0.0f, false);
+
+    osc::renderer::Renderer r;
+    REQUIRE(r.init(128, 128, "decal_grid_w6", /*offscreen=*/true));
+    r.init_ui_caches(&vfs);
+    r.build_scene(&terrain, nullptr, {}, &vfs, nullptr);
+    r.set_decals_enabled(true);
+    r.set_player_army(0);
+    r.camera().set_input_enabled(false);
+    r.camera().set_target(128.0f, 128.0f);
+    r.camera().set_eye_distance(80.0f);
+
+    osc::sim::WorldSnapshot snap;
+    snap.armies.resize(1);
+    snap.armies[0].valid = true;
+    osc::sim::WorldEvents events;
+    const auto render_tick = [&](osc::u32 tick) {
+        snap.tick = tick;
+        snap.serial = tick;
+        r.render(osc::sim::FrameView(&snap, &snap, 1.0f), events, nullptr, nullptr);
+    };
+
+    const auto add = [&](osc::u32 id, bool splat, const char* tex, osc::f32 x, osc::f32 z,
+                         osc::f32 lod) {
+        auto spec = std::make_shared<osc::sim::DecalSpec>();
+        spec->splat = splat;
+        spec->type = splat ? "" : "Albedo";
+        spec->texture1 = tex;
+        spec->position = {x, 0.0f, z};
+        spec->size_x = 4.0f;
+        spec->size_z = 4.0f;
+        spec->lod = lod;
+        osc::sim::EffectRecord& rec = snap.effects.emplace_back();
+        rec.id = id;
+        rec.type = splat ? osc::sim::EffectType::SPLAT : osc::sim::EffectType::DECAL;
+        rec.decal = std::move(spec);
+        rec.seen_by = 1u;
+    };
+
+    // Place 20 decals and 20 splats interleaved across different 64x64 tiles around camera target.
+    const std::array<std::array<osc::f32, 2>, 4> kTilePts = {{
+        {110.0f, 110.0f},
+        {140.0f, 110.0f},
+        {110.0f, 140.0f},
+        {140.0f, 140.0f},
+    }};
+    for (osc::u32 i = 0; i < 20; ++i) {
+        const auto& pt = kTilePts[i % 4];
+        const osc::u32 row = i / 5u;
+        add(100 + i, false, "/textures/d_async.dds", pt[0] + static_cast<osc::f32>(i % 3u),
+            pt[1] + static_cast<osc::f32>(row), 250.0f);
+        add(200 + i, true, "/textures/s_grid.dds", pt[0] + static_cast<osc::f32>(i % 3u),
+            pt[1] + static_cast<osc::f32>(row), 250.0f);
+    }
+
+    // 1. Decal gather prefetches asynchronously with zero upload_waits stalls.
+    (void)osc::renderer::take_command_counts();
+    render_tick(1);
+    CHECK(osc::renderer::take_command_counts().upload_waits == 0);
+    r.texture_cache().wait_reads();
+    render_tick(1);
+
+    // 2. Tile-grid draw order matches exact ascending insertion ID order.
+    const auto& draws = r.runtime_decals().decal_draws();
+    REQUIRE(draws.size() == 20);
+    for (size_t i = 0; i < draws.size(); ++i) {
+        CHECK(draws[i].decal->id == 100 + i);
+    }
+    CHECK(r.runtime_decals().splat_count() == 20);
+
+    // 3. Strategic zoom past max cutoff LOD bypasses all decals and splats in O(1).
+    r.camera().set_eye_distance(800.0f);
+    render_tick(2);
+    CHECK(r.runtime_decals().decal_draws().empty());
+    CHECK(r.runtime_decals().splat_count() == 0);
+    r.camera().set_eye_distance(80.0f);
+    render_tick(3);
+    CHECK(r.runtime_decals().decal_draws().size() == 20);
+
+    // 4. Expiring 1 of 20 decals (5% < 25%) defers index compaction (zero compactions).
+    const osc::u64 compactions_before = r.runtime_decals().index_compactions_total();
+    std::erase_if(snap.effects, [](const osc::sim::EffectRecord& e) { return e.id == 105; });
+    for (osc::u32 t = 4; t <= 10; ++t) render_tick(t);
+    CHECK(r.runtime_decals().decal_draws().size() == 19);
+    CHECK(r.runtime_decals().index_compactions_total() == compactions_before);
+
+    // 5. Expiring 5 more decals (6/20 = 30% >= 25%) triggers exactly one compaction.
+    std::erase_if(snap.effects,
+                  [](const osc::sim::EffectRecord& e) { return e.id >= 100 && e.id <= 104; });
+    for (osc::u32 t = 11; t <= 17; ++t) render_tick(t);
+    CHECK(r.runtime_decals().decal_draws().size() == 14);
+    CHECK(r.runtime_decals().index_compactions_total() == compactions_before + 1);
+}
+
+TEST_CASE("UnitRenderer StaticPropGrid tombstone filtering, playable_rect birth parity, and "
+          "strategic bypass",
+          "[renderer][unit_renderer][wave6]") {
+    if (!osc::test::vulkan_device()) SKIP("no Vulkan device");
+
+    auto files = std::make_unique<osc::test::MemoryMount>();
+    files->add("/textures/white.dds", white_dds());
+    files->add("/meshes/tri.scm", triangle_scm());
+    osc::vfs::VirtualFileSystem vfs;
+    vfs.mount("/", std::move(files));
+
+    osc::lua::LuaState lua;
+    osc::blueprints::BlueprintStore store(lua.raw());
+    lua.set_blueprint_store(&store);
+    osc::lua::register_blueprint_store_bindings(lua);
+    REQUIRE(lua.do_string(R"(
+        __blueprints = {}
+        local mbp = {
+            BlueprintId = '/meshes/prop_mesh',
+            Source = '/meshes/prop_mesh',
+            LODs = { { MeshName = '/meshes/tri.scm', AlbedoName = '/textures/white.dds',
+                       ShaderName = 'NormalMappedAlpha', LODCutoff = 500 } },
+        }
+        RegisterMeshBlueprint(mbp)
+        __blueprints['/meshes/prop_mesh'] = mbp
+        local pbp = {
+            BlueprintId = 'test_prop',
+            Source = '/props/test_prop/test_prop_prop.bp',
+            Display = { MeshBlueprint = '/meshes/prop_mesh', UniformScale = 1.0 },
+        }
+        RegisterPropBlueprint(pbp)
+        __blueprints['test_prop'] = pbp
+    )")
+                .ok());
+
+    constexpr osc::u32 kSize = 256;
+    std::vector<osc::u16> heights((kSize + 1) * (kSize + 1), 0);
+    osc::map::Terrain terrain(osc::map::Heightmap(kSize, kSize, 1.0f / 128.0f, std::move(heights)),
+                              0.0f, false);
+
+    osc::renderer::Renderer r;
+    REQUIRE(r.init(128, 128, "static_prop_grid_w6", /*offscreen=*/true));
+    r.init_ui_caches(&vfs);
+    r.build_scene(&terrain, &store, {"test_prop"}, &vfs, lua.raw());
+    r.camera().set_input_enabled(false);
+    r.camera().set_target(32.0f, 32.0f);
+    r.camera().set_eye_distance(50.0f);
+
+    auto table = std::make_shared<osc::sim::StaticPropTable>();
+    table->generation = 7;
+    const auto add_prop = [&](osc::u32 moho, osc::f32 x, osc::f32 z) {
+        osc::sim::EntityRecord e;
+        e.id = osc::sim::EntityId::of(moho, 1);
+        e.is_prop = true;
+        e.position = {x, 0.0f, z};
+        e.blueprint_id = osc::InternedString("test_prop");
+        table->entities.push_back(e);
+        return e.id;
+    };
+    const osc::sim::EntityId prop_a = add_prop(1, 30.0f, 32.0f);     // inside initial playable rect
+    const osc::sim::EntityId prop_b = add_prop(2, 34.0f, 32.0f);     // hidden until rect expands
+    const osc::sim::EntityId prop_far = add_prop(3, 240.0f, 240.0f); // offscreen tile
+    (void)prop_far;
+
+    osc::sim::WorldSnapshot snap;
+    snap.tick = 10;
+    snap.serial = 10;
+    snap.static_props = table;
+    osc::sim::WorldEvents events;
+
+    // Initial playable rect hides prop_b (x=34 >= 32) while showing prop_a (x=30 < 32).
+    r.playable_rect().sync({0, 0, 32, 64});
+    r.render(osc::sim::FrameView(&snap, &snap, 1.0f), events, nullptr, lua.raw());
+    r.texture_cache().wait_reads();
+    r.render(osc::sim::FrameView(&snap, &snap, 1.0f), events, nullptr, lua.raw());
+
+    const auto& ur = r.unit_renderer();
+    CHECK(ur.static_prop_grid_rebuilds() == 1);
+    CHECK(ur.static_prop_tiles_visited() == 1); // far tile culled out
+    REQUIRE(ur.mesh_groups().size() == 1);
+    REQUIRE(ur.mesh_groups()[0].instance_count == 1);
+    CHECK(ur.mesh_instances()[ur.mesh_groups()[0].instance_offset].shader_time == 10.0f);
+
+    // Tick 20: tombstone prop_a AND expand playable rect to reveal prop_b (same table generation!).
+    snap.tick = 20;
+    snap.serial = 20;
+    snap.static_prop_tombstones.push_back(prop_a);
+    r.playable_rect().sync({0, 0, 64, 64});
+    r.render(osc::sim::FrameView(&snap, &snap, 1.0f), events, nullptr, lua.raw());
+    CHECK(ur.static_prop_grid_rebuilds() == 1); // zero grid rebuild
+    REQUIRE(ur.mesh_groups().size() == 1);
+    REQUIRE(ur.mesh_groups()[0].instance_count == 1);
+    // prop_b stayed kUnborn while hidden at tick 10, so its birth stamps tick 20 when revealed!
+    CHECK(ur.mesh_instances()[ur.mesh_groups()[0].instance_offset].shader_time == 20.0f);
+    (void)prop_b;
+
+    // Strategic zoom (!meshes_drawn): evaluates zero static props and zero rebuilds.
+    r.camera().set_eye_distance(500.0f);
+    r.render(osc::sim::FrameView(&snap, &snap, 1.0f), events, nullptr, lua.raw());
+    CHECK(ur.static_props_evaluated() == 0);
+    CHECK(ur.static_prop_grid_rebuilds() == 1);
+}
+
+TEST_CASE("Shared single 1024x1024 fog mask and unchanged-serial skip across world and minimap",
+          "[renderer][vision][wave6]") {
+    if (!osc::test::vulkan_device()) SKIP("no Vulkan device");
+
+    auto files = std::make_unique<osc::test::MemoryMount>();
+    files->add("/textures/white.dds", white_dds());
+    osc::vfs::VirtualFileSystem vfs;
+    vfs.mount("/", std::move(files));
+
+    constexpr osc::u32 kSize = 64;
+    std::vector<osc::u16> heights((kSize + 1) * (kSize + 1), 0);
+    osc::map::Terrain terrain(osc::map::Heightmap(kSize, kSize, 1.0f / 128.0f, std::move(heights)),
+                              0.0f, false);
+
+    osc::renderer::Renderer r;
+    REQUIRE(r.init(128, 128, "shared_fog_w6", /*offscreen=*/true));
+    r.init_ui_caches(&vfs);
+    r.build_scene(&terrain, nullptr, {}, &vfs, nullptr);
+    r.set_player_army(0);
+    r.set_fog_enabled(true);
+    r.camera().set_input_enabled(false);
+    r.camera().set_target(32.0f, 32.0f);
+    r.camera().set_eye_distance(50.0f);
+
+    osc::sim::WorldSnapshot snap;
+    snap.tick = 1;
+    snap.serial = 100;
+    snap.armies.resize(1);
+    snap.armies[0].valid = true;
+    snap.sight.army = 0;
+    snap.sight.everywhere = false;
+    for (osc::u32 i = 0; i < 4; ++i) {
+        osc::sim::EntityRecord u;
+        u.id = osc::sim::EntityId::of(i + 1, 1);
+        u.is_unit = true;
+        u.army = 0;
+        u.position = {16.0f + static_cast<osc::f32>(i) * 8.0f, 0.0f, 32.0f};
+        u.vision_radius = 12.0f;
+        snap.entities.push_back(u);
+    }
+
+    const osc::u32 val_before = osc::renderer::Renderer::validation_error_count();
+    osc::sim::WorldEvents events;
+    // Render 6 consecutive frames at serial 100 (FRAMES_IN_FLIGHT = 2).
+    for (int f = 0; f < 6; ++f) {
+        r.render(osc::sim::FrameView(&snap, &snap, 1.0f), events, nullptr, nullptr);
+    }
+    // Single shared mask: minimap_vision records 0 times, world_vision records once per slot (2).
+    CHECK(r.minimap_vision().mask_records_total() == 0);
+    CHECK(r.minimap_vision().drawn());
+    CHECK(r.minimap_vision().circles().size() == 4);
+    CHECK(r.world_vision().mask_records_total() == 2);
+    CHECK(r.world_vision().circle_uploads_total() == 2);
+
+    // Advancing serial to 101 re-records each slot once and then skips again.
+    snap.tick = 2;
+    snap.serial = 101;
+    for (int f = 0; f < 4; ++f) {
+        r.render(osc::sim::FrameView(&snap, &snap, 1.0f), events, nullptr, nullptr);
+    }
+    CHECK(r.minimap_vision().mask_records_total() == 0);
+    CHECK(r.world_vision().mask_records_total() == 4);
+    CHECK(r.world_vision().circle_uploads_total() == 4);
+    CHECK(osc::renderer::Renderer::validation_error_count() == val_before);
+}
+
+TEST_CASE("MinimapRenderer icon cache hits on unchanged serial and invalidates on selection change",
+          "[renderer][minimap][wave6]") {
+    if (!osc::test::vulkan_device()) SKIP("no Vulkan device");
+
+    auto files = std::make_unique<osc::test::MemoryMount>();
+    files->add("/textures/white.dds", white_dds());
+    osc::vfs::VirtualFileSystem vfs;
+    vfs.mount("/", std::move(files));
+
+    osc::lua::LuaState lua;
+    osc::blueprints::BlueprintStore store(lua.raw());
+    lua.set_blueprint_store(&store);
+    osc::lua::register_blueprint_store_bindings(lua);
+    REQUIRE(lua.do_string(R"(
+        __blueprints = {}
+        local ubp = {
+            BlueprintId = 'icon_unit',
+            Source = '/units/icon_unit/icon_unit_unit.bp',
+            StrategicIconName = '/textures/white.dds',
+        }
+        RegisterUnitBlueprint(ubp)
+        __blueprints['icon_unit'] = ubp
+    )")
+                .ok());
+
+    constexpr osc::u32 kSize = 64;
+    std::vector<osc::u16> heights((kSize + 1) * (kSize + 1), 0);
+    osc::map::Terrain terrain(osc::map::Heightmap(kSize, kSize, 1.0f / 128.0f, std::move(heights)),
+                              0.0f, false);
+
+    osc::renderer::Renderer r;
+    REQUIRE(r.init(128, 128, "minimap_cache_w6", /*offscreen=*/true));
+    r.init_ui_caches(&vfs);
+    r.build_scene(&terrain, &store, {}, &vfs, lua.raw());
+
+    osc::renderer::MinimapRenderer minimap;
+    minimap.build_terrain_texture(terrain, r.texture_cache());
+    osc::renderer::StrategicIconRenderer icons;
+    icons.build_atlas(r.texture_cache());
+    minimap.set_icons(&icons);
+
+    osc::renderer::Camera cam;
+    cam.set_target(32.0f, 32.0f);
+    cam.set_eye_distance(50.0f);
+
+    osc::sim::WorldSnapshot snap;
+    snap.tick = 1;
+    snap.serial = 42;
+    snap.armies.resize(1);
+    snap.armies[0].valid = true;
+    osc::sim::EntityRecord u;
+    u.id = osc::sim::EntityId::of(1, 1);
+    u.is_unit = true;
+    u.army = 0;
+    u.blueprint_id = osc::InternedString("icon_unit");
+    u.position = {32.0f, 0.0f, 32.0f};
+    snap.entities.push_back(u);
+
+    std::unordered_set<osc::sim::EntityId> selected;
+    std::vector<osc::renderer::UIQuad> warm, q1, q2, q3;
+    const osc::sim::FrameView view(&snap, &snap, 1.0f);
+    // Warm async texture reads (e.g. generic icon lookups in mock VFS) so
+    // TextureCache::loading() reaches 0 before checking steady-state hits.
+    minimap.paint(view, cam, r.texture_cache(), 0, 0, 100, 100, 128, 128, &selected, lua.raw(),
+                  warm);
+    r.texture_cache().wait_reads();
+    r.texture_cache().flush_uploads();
+
+    const osc::u64 misses_after_warm = minimap.icon_cache_misses();
+    minimap.paint(view, cam, r.texture_cache(), 0, 0, 100, 100, 128, 128, &selected, lua.raw(), q1);
+    CHECK(minimap.icon_cache_misses() == misses_after_warm + 1);
+    CHECK(minimap.icon_cache_hits() == 0);
+
+    // Pan camera on the same snapshot serial: icon cache hits, live frustum updates cleanly.
+    cam.set_target(20.0f, 20.0f);
+    minimap.paint(view, cam, r.texture_cache(), 0, 0, 100, 100, 128, 128, &selected, lua.raw(), q2);
+    CHECK(minimap.icon_cache_misses() == misses_after_warm + 1);
+    CHECK(minimap.icon_cache_hits() == 1);
+
+    // Changing selection invalidates the cache immediately.
+    selected.insert(u.id);
+    minimap.paint(view, cam, r.texture_cache(), 0, 0, 100, 100, 128, 128, &selected, lua.raw(), q3);
+    CHECK(minimap.icon_cache_misses() == misses_after_warm + 2);
 }

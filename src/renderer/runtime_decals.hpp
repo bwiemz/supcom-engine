@@ -7,9 +7,11 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace osc::sim {
+struct DecalSpec;
 struct WorldSnapshot;
 }
 
@@ -49,6 +51,8 @@ public:
         mutable f32 mid_x = 0.0f;
         mutable f32 mid_z = 0.0f;
         mutable f32 radius = 0.0f;
+        mutable f32 min_y = 0.0f;
+        mutable f32 max_y = 0.0f;
     };
 
     /// A splat's fade a beat, and a decal's (CDecalManager::ProcessRemovals).
@@ -69,20 +73,43 @@ public:
     /// Changes whenever a decal (not a splat) comes or goes, so the
     /// renderer knows to gather their triangles again.
     u32 generation() const { return generation_; }
+    /// Changes whenever a splat comes or goes, so the renderer knows to
+    /// update its splat spatial grid.
+    u32 splat_generation() const { return splat_generation_; }
+    /// Changes only when splats are erased or cleared (not on append-only growth).
+    u32 splat_erase_generation() const { return splat_erase_generation_; }
+    /// Largest cutoff LOD among live decals / splats (for O(1) strategic bypass).
+    f32 max_decal_cutoff_lod() const { return max_decal_cutoff_lod_; }
+    f32 max_splat_cutoff_lod() const { return max_splat_cutoff_lod_; }
 
 private:
-    void add(const sim::WorldSnapshot& snap, size_t effect);
+    void add_spec(u32 id, const sim::DecalSpec& spec);
     void fade(u32 tick);
+    void recompute_decal_max_lod();
+    void recompute_splat_max_lod();
 
     std::vector<Decal> decals_;
     std::vector<Decal> splats_;
     /// The effects taken (added, or dropped for an unknown type) and live:
-    /// those the last update saw, ascending id.
-    std::vector<u32> taken_;
-    std::vector<u32> seen_; ///< this update's, while it runs
+    /// those the last update saw.
+    std::unordered_set<u32> taken_;
+    std::unordered_set<u32> next_taken_;
+    std::vector<u32> prev_tombstones_;
+    std::vector<u32> prev_unsettled_seen_;
+    std::vector<u32> cur_unsettled_seen_;
+    std::vector<u32> new_tombstones_;
+    std::vector<u32> removed_scratch_;
+    u64 last_table_gen_ = 0;
+    bool split_active_ = false;
     std::optional<u32> last_tick_;
     i32 last_focus_ = -1;
     u32 generation_ = 0;
+    u32 splat_generation_ = 0;
+    u32 splat_erase_generation_ = 0;
+    f32 max_decal_cutoff_lod_ = 0.0f;
+    f32 max_splat_cutoff_lod_ = 0.0f;
+    u32 earliest_decal_fade_tick_ = ~0u;
+    u32 earliest_splat_fade_tick_ = ~0u;
 };
 
 } // namespace osc::renderer

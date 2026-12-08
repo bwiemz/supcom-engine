@@ -13,6 +13,8 @@
 
 #include <functional>
 #include <optional>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 struct lua_State;
@@ -178,6 +180,10 @@ private:
     void emit_cursor_quad(lua_State* L, TextureCache& tex_cache,
                           u32 vp_w, u32 vp_h, const ClipRect& viewport_clip);
 
+    /// Epoch-guarded UIControl* -> {path, VkDescriptorSet} lookup inside UIRenderer.
+    VkDescriptorSet resolve_control_texture(const ui::UIControl* ctrl, const std::string& path,
+                                            TextureCache& tex_cache);
+
     VmaAllocator allocator_ = VK_NULL_HANDLE;
     AllocatedBuffer instance_buf_[FRAMES_IN_FLIGHT] = {};
     void* instance_mapped_[FRAMES_IN_FLIGHT] = {};
@@ -220,6 +226,17 @@ private:
     u32 quad_count_ = 0;
     f32 mouse_x_ = 0;
     f32 mouse_y_ = 0;
+
+    // Epoch-guarded UIControl* -> {frame_texture path, VkDescriptorSet} cache.
+    struct CachedControlTex {
+        std::string path;
+        VkDescriptorSet ds = VK_NULL_HANDLE;
+        u32 last_seen_frame = 0;
+    };
+    std::unordered_map<const ui::UIControl*, CachedControlTex> ctrl_tex_cache_;
+    const TextureCache* ctrl_tex_owner_ = nullptr;
+    u64 ctrl_tex_epoch_ = 0;
+    u32 ctrl_tex_frame_ = 0;
 };
 
 } // namespace osc::renderer

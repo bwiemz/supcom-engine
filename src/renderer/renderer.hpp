@@ -685,6 +685,7 @@ private:
     bool frame_prepared_ = false;
     bool ui_collected_this_frame_ = false;
     bool main_world_view_resources_ = true;
+    u64 last_prewarmed_effect_serial_ = 0;
     std::vector<SceneView> prepared_views_;
     sim::WorldEvents frame_events_;
 
@@ -1170,6 +1171,8 @@ private:
     VisionRenderer vision_renderer_; ///< the world's fog of war (scene pass)
     bool fog_on_ = false;            ///< this frame's: a focus army, fog of war
     std::vector<RangeRing> fog_circles_;
+    u64 fog_circles_serial_ = 0;
+    i32 fog_circles_army_ = -2;
     UIRenderer ui_renderer_;
     MovieTextures movie_textures_; ///< Movie controls' frames (M216a)
     OverlayRenderer overlay_renderer_;
@@ -1254,10 +1257,16 @@ private:
         f32 u[4] = {};      ///< the texture matrix's u column (DecalsVS)
         f32 v[4] = {};      ///< its v (world z) column
         f32 mid_x = 0, mid_z = 0;
-        f32 radius = 0; ///< its bounds' half diagonal, for the view's cull
+        f32 ground_y = 0; ///< cached terrain height at (mid_x, mid_z)
+        f32 radius = 0;   ///< its bounds' half diagonal, for the view's cull
         f32 cut_off_lod = 1000.0f;
         f32 near_cut_off_lod = 0.0f;
         u32 first_index = 0, index_count = 0;
+        VkDescriptorSet cached_albedo_ds = VK_NULL_HANDLE;
+        VkDescriptorSet cached_spec_ds = VK_NULL_HANDLE;
+        u64 cached_tex_epoch = 0;
+        bool animated_albedo = false;
+        bool animated_spec = false;
     };
     std::vector<StoredDecal> stored_decals_;
     /// A decal this frame draws: the map's or a script's, its technique,
@@ -1267,13 +1276,16 @@ private:
         DecalTechnique technique = DecalTechnique::Albedo;
         const std::string* albedo = nullptr;
         const std::string* spec = nullptr;
+        VkDescriptorSet albedo_ds = VK_NULL_HANDLE;
+        VkDescriptorSet spec_ds = VK_NULL_HANDLE;
         const f32* u = nullptr;
         const f32* v = nullptr;
         f32 alpha = 1, rotation_y = 0;
         u32 first_index = 0, index_count = 0;
         bool runtime = false;
     };
-    std::vector<FrameDecal> frame_decals_;
+    static constexpr size_t kDecalTechniqueCount = 6;
+    std::array<std::vector<FrameDecal>, kDecalTechniqueCount> frame_decals_;
     /// This frame's decals, the map's then the scripts', seen and not faded
     /// out (M212e: the normal pass and the colour passes both draw them), at
     /// `ticks` (the sim's, and the frame's fraction of the next), which picks

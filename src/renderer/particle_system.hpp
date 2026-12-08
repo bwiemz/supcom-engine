@@ -92,6 +92,7 @@ public:
         bool light = false;
         std::string texture, ramp;
         u32 offset = 0, count = 0;
+        const EmitterBlueprintData* bp = nullptr;
     };
     const std::vector<Group>& groups() const { return groups_; }
 
