@@ -6,6 +6,7 @@
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
 #include "renderer/command_feedback.hpp"
+#include "renderer/renderer.hpp"
 #include "sim/sim_state.hpp"
 #include "ui/ui_control.hpp"
 #include "ui/console.hpp"
@@ -16,6 +17,7 @@
 #include "ui/world_view.hpp"
 #include "vfs/directory_mount.hpp"
 #include "vfs/virtual_file_system.hpp"
+#include "support/memory_mount.hpp"
 #include "support/temp_path.hpp"
 #include "support/tiny_movie.hpp"
 #include "video/movie_player.hpp"
@@ -282,8 +284,7 @@ TEST_CASE("UI hit-testing picks the deepest control as Moho does", "[ui][lua]") 
 
 namespace {
 
-void write_dxt5(const std::filesystem::path& file, std::uint8_t left_alpha,
-                std::uint8_t right_alpha) {
+std::vector<char> dxt5_bytes(std::uint8_t left_alpha, std::uint8_t right_alpha) {
     std::vector<char> dds(128 + 2 * 16, 0);
     const auto put = [&](std::size_t offset, std::uint32_t value) {
         std::memcpy(&dds[offset], &value, 4);
@@ -299,9 +300,44 @@ void write_dxt5(const std::filesystem::path& file, std::uint8_t left_alpha,
     dds[129] = static_cast<char>(left_alpha);
     dds[144] = static_cast<char>(right_alpha);
     dds[145] = static_cast<char>(right_alpha);
+    return dds;
+}
+
+void write_dxt5(const std::filesystem::path& file, std::uint8_t left_alpha,
+                std::uint8_t right_alpha) {
+    const std::vector<char> dds = dxt5_bytes(left_alpha, right_alpha);
     std::ofstream(file, std::ios::binary)
         .write(dds.data(), static_cast<std::streamsize>(dds.size()));
 }
+
+class CountingMemoryMount final : public osc::vfs::MountPoint {
+public:
+    void add(const std::string& path, std::vector<char> data) { inner_.add(path, std::move(data)); }
+
+    std::optional<std::vector<char>> read_file(std::string_view relative_path) const override {
+        ++reads_;
+        return inner_.read_file(relative_path);
+    }
+
+    bool file_exists(std::string_view relative_path) const override {
+        return inner_.file_exists(relative_path);
+    }
+
+    std::vector<std::string> find_files(std::string_view directory,
+                                        std::string_view pattern) const override {
+        return inner_.find_files(directory, pattern);
+    }
+
+    std::optional<osc::vfs::FileInfo> get_file_info(std::string_view relative_path) const override {
+        return inner_.get_file_info(relative_path);
+    }
+
+    int reads() const { return reads_; }
+
+private:
+    osc::test::MemoryMount inner_;
+    mutable int reads_ = 0;
+};
 
 } // namespace
 
@@ -354,6 +390,67 @@ TEST_CASE("UseAlphaHitTest hits a bitmap only where its frame's texel has alpha"
     REQUIRE(lua.do_string("button:SetFrame(1)").ok());
     CHECK(dispatch.hit_test(L, root, 12.5, 11.5) == under);
     fs::remove_all(root_dir);
+}
+
+TEST_CASE("mouse_over_ui reuses Renderer's persistent UIDispatch alpha mask cache",
+          "[ui][lua][input]") {
+    auto mount = std::make_unique<CountingMemoryMount>();
+    const CountingMemoryMount* raw_mount = mount.get();
+    mount->add("/textures/half.dds", dxt5_bytes(255, 0));
+
+    osc::vfs::VirtualFileSystem vfs;
+    vfs.mount("/", std::move(mount));
+
+    osc::lua::LuaState lua;
+    lua.set_vfs(&vfs);
+    osc::sim::SimState sim(lua.raw(), nullptr);
+    osc::ui::UIControlRegistry registry;
+    osc::lua::register_moho_bindings(lua, sim);
+    osc::lua::register_ui_bindings(lua, registry);
+
+    auto result = lua.do_string(R"(
+        button = {}
+        setmetatable(button, { __index = moho.bitmap_methods })
+        InternalCreateBitmap(button, GetFrame(0))
+        button:SetNewTexture('/textures/half.dds')
+        button:UseAlphaHitTest(true)
+        rawset(button, 'Left', 10) rawset(button, 'Top', 10)
+        rawset(button, 'Right', 18) rawset(button, 'Bottom', 14)
+        rawset(button, 'Width', 8) rawset(button, 'Height', 4)
+        rawset(button, 'Depth', 5)
+    )");
+    INFO((result.ok() ? std::string() : result.error().message));
+    REQUIRE(result.ok());
+
+    lua_State* L = lua.raw();
+    osc::renderer::Renderer renderer;
+    lua_pushstring(L, "__osc_renderer");
+    lua_pushlightuserdata(L, &renderer);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+
+    // First query populates the alpha mask cache on renderer.ui_dispatch();
+    // subsequent queries reuse it without touching the VFS again.
+    const int before = raw_mount->reads();
+    CHECK(osc::app::mouse_over_ui(L, 12.5, 11.5));
+    CHECK(raw_mount->reads() == before + 1);
+    CHECK_FALSE(osc::app::mouse_over_ui(L, 15.5, 11.5));
+    CHECK(osc::app::mouse_over_ui(L, 12.5, 11.5));
+    CHECK_FALSE(osc::app::mouse_over_ui(L, 15.5, 11.5));
+    CHECK(raw_mount->reads() == before + 1);
+
+    // Forgetting UI controls drops cached alpha masks so the next query reloads once.
+    renderer.forget_ui_controls();
+    CHECK(osc::app::mouse_over_ui(L, 12.5, 11.5));
+    CHECK(raw_mount->reads() == before + 2);
+    CHECK_FALSE(osc::app::mouse_over_ui(L, 15.5, 11.5));
+    CHECK(raw_mount->reads() == before + 2);
+
+    // Without a registered Renderer, mouse_over_ui still falls back cleanly.
+    lua_pushstring(L, "__osc_renderer");
+    lua_pushnil(L);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+    CHECK(osc::app::mouse_over_ui(L, 12.5, 11.5));
+    CHECK_FALSE(osc::app::mouse_over_ui(L, 15.5, 11.5));
 }
 
 TEST_CASE("Hiding a control hides its children, each told by OnHide, as Moho's", "[ui][lua]") {
