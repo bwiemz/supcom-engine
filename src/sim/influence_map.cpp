@@ -115,34 +115,43 @@ void InfluenceMap::insert(EntityId id, i32 source_army, const Vector3& pos,
 
 void InfluenceMap::report(EntityId id, i32 source_army, const Vector3& pos,
                           const ThreatSource& source) {
-    const auto known = entry_cells_.find(id);
-    if (known == entry_cells_.end()) {
+    i32* known = entry_cells_.find(id);
+    if (!known) {
         insert(id, source_army, pos, source);
         return;
     }
-    if (known->second == cell_of(pos)) {
-        auto& entry = cells_[static_cast<size_t>(known->second)].entries.at(id);
-        entry.strength = 1.0f;
-        entry.decay_ticks = kFreshTicks;
-        entry.position = pos;
+    const i32 next_cell = cell_of(pos);
+    if (*known == next_cell) {
+        if (Entry* entry = cells_[static_cast<size_t>(*known)].entries.find(id)) {
+            entry->strength = 1.0f;
+            entry->decay_ticks = kFreshTicks;
+            entry->position = pos;
+        }
         return;
     }
-    remove(id);
-    insert(id, source_army, pos, source);
+    cells_[static_cast<size_t>(*known)].entries.erase(id);
+    *known = next_cell;
+    Entry entry;
+    entry.source_army = source_army;
+    entry.position = pos;
+    entry.source = source;
+    entry.decay = source.mobile ? kMobileDecay : 0.0f;
+    entry.decay_ticks = kFreshTicks;
+    cells_[static_cast<size_t>(next_cell)].entries[id] = entry;
 }
 
 void InfluenceMap::remove(EntityId id) {
-    const auto known = entry_cells_.find(id);
-    if (known == entry_cells_.end()) return;
-    cells_[static_cast<size_t>(known->second)].entries.erase(id);
-    entry_cells_.erase(known);
+    const i32* known = entry_cells_.find(id);
+    if (!known) return;
+    cells_[static_cast<size_t>(*known)].entries.erase(id);
+    entry_cells_.erase(id);
 }
 
 f32 InfluenceMap::strength(EntityId id) const {
-    const auto known = entry_cells_.find(id);
-    return known == entry_cells_.end()
-               ? 0.0f
-               : cells_[static_cast<size_t>(known->second)].entries.at(id).strength;
+    const i32* known = entry_cells_.find(id);
+    if (!known) return 0.0f;
+    const Entry* entry = cells_[static_cast<size_t>(*known)].entries.find(id);
+    return entry ? entry->strength : 0.0f;
 }
 
 void InfluenceMap::update(const std::function<bool(i32 army)>& allied_or_self,
@@ -158,20 +167,22 @@ void InfluenceMap::update(const std::function<bool(i32 army)>& allied_or_self,
                       a[kUnknown] + a[kAntiAir] + a[kLand] + a[kStructuresNotMex];
         for (auto& lanes : cell.threats) lanes.fill(0.0f);
 
-        for (auto it = cell.entries.begin(); it != cell.entries.end();) {
-            Entry& entry = it->second;
+        auto& items = cell.entries.items();
+        size_t write = 0;
+        for (size_t read = 0; read < items.size(); ++read) {
+            const EntityId id = items[read].first;
+            Entry& entry = items[read].second;
             if (entry.decay_ticks > 0) --entry.decay_ticks;
             if (entry.decay_ticks == 0) entry.strength = decay_lane(entry.strength, entry.decay);
             if (entry.strength <= 0.0f) {
-                entry_cells_.erase(it->first);
-                it = cell.entries.erase(it);
+                entry_cells_.erase(id);
                 continue;
             }
             // What the army knows now of an enemy's unit that still exists:
             // its layer, and whether it has seen it closely (Moho reads the
             // recon flags; see the design's note on detail).
             if (!allied_or_self(entry.source_army)) {
-                if (const auto state = unit_state(it->first)) {
+                if (const auto state = unit_state(id)) {
                     entry.layer = state->layer;
                     if (state->known_fake) entry.strength = 0.0f;
                     else if (state->detailed) entry.detailed = true;
@@ -213,8 +224,10 @@ void InfluenceMap::update(const std::function<bool(i32 army)>& allied_or_self,
                     lanes[kUnknown] += total;
                 }
             }
-            ++it;
+            if (write != read) items[write] = std::move(items[read]);
+            ++write;
         }
+        items.resize(write);
     }
 }
 

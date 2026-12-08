@@ -8,11 +8,13 @@
 #include "core/types.hpp"
 #include "sim/entity.hpp" // Vector3
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <functional>
-#include <map>
 #include <optional>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace osc::sim {
@@ -85,7 +87,7 @@ public:
     void report(EntityId id, i32 source_army, const Vector3& pos, const ThreatSource& source);
     /// Drop unit `id`'s entry (a dead structure the army has seen gone).
     void remove(EntityId id);
-    bool has_entry(EntityId id) const { return entry_cells_.count(id) > 0; }
+    bool has_entry(EntityId id) const { return entry_cells_.contains(id); }
     size_t entry_count() const { return entry_cells_.size(); }
     /// Unit `id`'s entry strength, or 0 without one.
     f32 strength(EntityId id) const;
@@ -139,11 +141,20 @@ public:
         bool mobile = false;
         f32 strength = 0;
     };
-    /// Each entry, in unit id order.
+    /// Each entry, in global ascending unit id order.
     template <typename F> void for_each_entry(F&& fn) const {
-        for (const auto& [id, cell] : entry_cells_) {
-            const Entry& e = cells_[static_cast<size_t>(cell)].entries.at(id);
-            fn(EntryView{id, e.source_army, e.position, e.source.mobile, e.strength});
+        if (entry_cells_.size() == 0) return;
+        std::vector<std::pair<EntityId, const Entry*>> all;
+        all.reserve(entry_cells_.size());
+        for (const Cell& c : cells_) {
+            for (const auto& [id, e] : c.entries) {
+                all.emplace_back(id, &e);
+            }
+        }
+        std::sort(all.begin(), all.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (const auto& [id, e] : all) {
+            fn(EntryView{id, e->source_army, e->position, e->source.mobile, e->strength});
         }
     }
 
@@ -179,10 +190,175 @@ private:
         f32 decay = 0.0f; ///< per update once decay_ticks runs out
         i32 decay_ticks = 10;
     };
+
+    /// Contiguous sorted vector of per-cell entries (ascending EntityId order
+    /// for bit-exact float summation and snapshot serialization).
+    class FlatCellEntries {
+    public:
+        using Item = std::pair<EntityId, Entry>;
+        using iterator = std::vector<Item>::iterator;
+        using const_iterator = std::vector<Item>::const_iterator;
+
+        size_t size() const { return items_.size(); }
+        bool empty() const { return items_.empty(); }
+        void clear() { items_.clear(); }
+        iterator begin() { return items_.begin(); }
+        iterator end() { return items_.end(); }
+        const_iterator begin() const { return items_.begin(); }
+        const_iterator end() const { return items_.end(); }
+        std::vector<Item>& items() { return items_; }
+        const std::vector<Item>& items() const { return items_; }
+
+        Entry* find(EntityId id) {
+            auto it = lower_bound(id);
+            return (it != items_.end() && it->first == id) ? &it->second : nullptr;
+        }
+        const Entry* find(EntityId id) const {
+            auto it = lower_bound(id);
+            return (it != items_.end() && it->first == id) ? &it->second : nullptr;
+        }
+        Entry& operator[](EntityId id) {
+            if (items_.empty() || items_.back().first < id) {
+                return items_.emplace_back(id, Entry{}).second;
+            }
+            auto it = lower_bound(id);
+            if (it != items_.end() && it->first == id) return it->second;
+            return items_.emplace(it, id, Entry{})->second;
+        }
+        void erase(EntityId id) {
+            auto it = lower_bound(id);
+            if (it != items_.end() && it->first == id) items_.erase(it);
+        }
+
+    private:
+        iterator lower_bound(EntityId id) {
+            return std::lower_bound(items_.begin(), items_.end(), id,
+                                    [](const Item& a, EntityId k) { return a.first < k; });
+        }
+        const_iterator lower_bound(EntityId id) const {
+            return std::lower_bound(items_.begin(), items_.end(), id,
+                                    [](const Item& a, EntityId k) { return a.first < k; });
+        }
+
+        std::vector<Item> items_;
+    };
+
+    /// Open-addressed flat EntityId -> cell index table (<= 50% load factor).
+    class FlatEntryIndex {
+    public:
+        i32* find(EntityId id) {
+            if (slots_.empty()) return nullptr;
+            const u64 key = id.key();
+            for (size_t i = home(key);; i = (i + 1) & mask_) {
+                Slot& slot = slots_[i];
+                if (slot.key == key) return &slot.cell;
+                if (slot.key == kEmpty) return nullptr;
+            }
+        }
+        const i32* find(EntityId id) const {
+            if (slots_.empty()) return nullptr;
+            const u64 key = id.key();
+            for (size_t i = home(key);; i = (i + 1) & mask_) {
+                const Slot& slot = slots_[i];
+                if (slot.key == key) return &slot.cell;
+                if (slot.key == kEmpty) return nullptr;
+            }
+        }
+        bool contains(EntityId id) const { return find(id) != nullptr; }
+        size_t size() const { return live_; }
+        void clear() {
+            slots_.clear();
+            mask_ = 0;
+            shift_ = 64;
+            used_ = 0;
+            live_ = 0;
+        }
+        i32& operator[](EntityId id) {
+            if (i32* existing = find(id)) return *existing;
+            if (slots_.empty() || (used_ + 1) * 2 > slots_.size()) {
+                const size_t cap =
+                    slots_.empty()
+                        ? 16
+                        : ((live_ + 1) * 4 <= slots_.size() ? slots_.size() : slots_.size() * 2);
+                rebuild(cap);
+            }
+            const u64 key = id.key();
+            size_t target = slots_.size();
+            for (size_t i = home(key);; i = (i + 1) & mask_) {
+                Slot& slot = slots_[i];
+                if (slot.key == kEmpty) {
+                    if (target == slots_.size()) {
+                        target = i;
+                        ++used_;
+                    }
+                    break;
+                }
+                if (slot.key == kTombstone && target == slots_.size()) {
+                    target = i;
+                }
+            }
+            Slot& dst = slots_[target];
+            dst.key = key;
+            dst.cell = 0;
+            ++live_;
+            return dst.cell;
+        }
+        void erase(EntityId id) {
+            if (slots_.empty()) return;
+            const u64 key = id.key();
+            for (size_t i = home(key);; i = (i + 1) & mask_) {
+                Slot& slot = slots_[i];
+                if (slot.key == key) {
+                    slot.key = kTombstone;
+                    --live_;
+                    return;
+                }
+                if (slot.key == kEmpty) return;
+            }
+        }
+
+    private:
+        // EntityId keys are 53 bits, so these two sentinels never collide.
+        static constexpr u64 kEmpty = ~u64{0};
+        static constexpr u64 kTombstone = ~u64{1};
+        struct Slot {
+            u64 key = kEmpty;
+            i32 cell = 0;
+        };
+        size_t home(u64 key) const {
+            return static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> shift_);
+        }
+        void rebuild(size_t capacity) {
+            std::vector<Slot> old = std::move(slots_);
+            slots_.assign(capacity, Slot{});
+            mask_ = capacity - 1;
+            shift_ = 64u - static_cast<u32>(std::countr_zero(capacity));
+            used_ = 0;
+            live_ = 0;
+            for (const Slot& s : old) {
+                if (s.key == kEmpty || s.key == kTombstone) continue;
+                for (size_t i = home(s.key);; i = (i + 1) & mask_) {
+                    if (slots_[i].key == kEmpty) {
+                        slots_[i] = s;
+                        ++used_;
+                        ++live_;
+                        break;
+                    }
+                }
+            }
+        }
+
+        std::vector<Slot> slots_;
+        size_t mask_ = 0;
+        u32 shift_ = 64;
+        size_t used_ = 0;
+        size_t live_ = 0;
+    };
+
     struct Cell {
-        std::map<EntityId, Entry> entries; ///< by unit id
-        std::vector<Lanes> threats;   ///< per source army, rebuilt each update
-        Lanes assigned{};             ///< scripts'
+        FlatCellEntries entries;    ///< by ascending unit id
+        std::vector<Lanes> threats; ///< per source army, rebuilt each update
+        Lanes assigned{};           ///< scripts'
         Lanes assigned_decay{};
     };
 
@@ -193,7 +369,7 @@ private:
     i32 width_ = 0;
     i32 height_ = 0;
     std::vector<Cell> cells_;
-    std::map<EntityId, i32> entry_cells_; ///< unit id -> its entry's cell
+    FlatEntryIndex entry_cells_; ///< unit id -> its entry's cell
 };
 
 } // namespace osc::sim

@@ -1,8 +1,10 @@
 #include "map/heightmap.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
+#include <limits>
 
 namespace osc::map {
 
@@ -299,31 +301,134 @@ std::optional<f32> Heightmap::intersect(f32 px, f32 py, f32 pz, f32 dx, f32 dy, 
         return triangle(false, x, z, p_start, p_end, t0);
     };
 
-    // Walk the cells the line crosses in order. (Moho walks a min/max pyramid
-    // to skip cells far below the line; the cells it tests, and so the first
-    // hit, are the same.)
+    // Walk the cells the line crosses in order, skipping coarse max-height
+    // pyramid blocks (tiers_) that lie wholly below the line and rejecting
+    // leaf cells below the line before triangle plane tests. Every skipped
+    // block lands on the exact (x, z, t) the 1x1 DDA would reach.
     const Point first = along(pos, dir, start);
     auto x = static_cast<i32>(std::floor(first.x));
     auto z = static_cast<i32>(std::floor(first.z));
     const i32 step_x = dx > 0.0f ? 1 : (dx < 0.0f ? -1 : 0);
     const i32 step_z = dz > 0.0f ? 1 : (dz < 0.0f ? -1 : 0);
-    const auto next_x = [&] {
-        return step_x == 0 ? end : (static_cast<f32>(step_x > 0 ? x + 1 : x) - px) / dx;
+    const auto wall_tx = [&](i32 wx) {
+        return step_x == 0 ? end : (static_cast<f32>(wx) - px) / dx;
     };
-    const auto next_z = [&] {
-        return step_z == 0 ? end : (static_cast<f32>(step_z > 0 ? z + 1 : z) - pz) / dz;
+    const auto wall_tz = [&](i32 wz) {
+        return step_z == 0 ? end : (static_cast<f32>(wz) - pz) / dz;
     };
+    const auto next_x = [&] { return wall_tx(step_x > 0 ? x + 1 : x); };
+    const auto next_z = [&] { return wall_tz(step_z > 0 ? z + 1 : z); };
     const auto last_x = static_cast<i32>(grid_width_) - 1;
     const auto last_z = static_cast<i32>(grid_height_) - 1;
+    const u32 map_w = static_cast<u32>(last_x);
+    const u32 map_h = static_cast<u32>(last_z);
+
+    // Conservative height margin covering float32 rounding in normal/plane dot
+    // products and sub-ULP edge overshoots on steep cliffs.
+    // Guard against dx == dz (where cell()'s diagonal split divides by
+    // dir.x - dir.z == 0) so we preserve bit-identical results with the 1x1 DDA.
+    const bool can_skip = std::abs(dx - dz) > 1e-6f * std::max(std::abs(dx), std::abs(dz));
+    const f32 max_coord = static_cast<f32>(std::max(last_x, last_z));
+    const f32 height_span = std::max(max_height_ - min_height_, 1.0f);
+    const f32 eps = std::max(0.05f, 1e-5f * max_coord * height_span + 1e-4f * max_coord);
+
+    constexpr int kMaxPyramidTiers = 16;
+    const int top_tier = std::min<int>(static_cast<int>(tiers_.size()) - 1, kMaxPyramidTiers - 1);
+    std::array<f32, kMaxPyramidTiers> fail_until;
+    fail_until.fill(-std::numeric_limits<f32>::infinity());
+
     f32 t = start;
     while (true) {
+        if (can_skip && x >= 0 && x < last_x && z >= 0 && z < last_z) {
+            bool skipped = false;
+            for (int ti = top_tier; ti >= 0; --ti) {
+                if (t < fail_until[static_cast<size_t>(ti)]) continue;
+                const u32 shift = static_cast<u32>(ti + 1);
+                const u32 tx_idx = static_cast<u32>(x) >> shift;
+                const u32 tz_idx = static_cast<u32>(z) >> shift;
+                // Odd/non-power-of-two edge guard: tiers_[ti] only guarantees
+                // exact coverage over complete (1 << shift) blocks inside the map.
+                if (tx_idx >= (map_w >> shift) || tz_idx >= (map_h >> shift)) continue;
+
+                const i32 block = 1 << shift;
+                const i32 bx0 = static_cast<i32>(tx_idx << shift);
+                const i32 bx1 = bx0 + block;
+                const i32 bz0 = static_cast<i32>(tz_idx << shift);
+                const i32 bz1 = bz0 + block;
+                const f32 btx = wall_tx(step_x > 0 ? bx1 : bx0);
+                const f32 btz = wall_tz(step_z > 0 ? bz1 : bz0);
+                const f32 b_exit_t = std::min(btx, btz);
+                const bool b_last = b_exit_t >= end;
+                const f32 b_t1 = b_last ? end : b_exit_t;
+                if (b_t1 <= t) continue;
+
+                const Tier& tier = tiers_[static_cast<size_t>(ti)];
+                const f32 block_max =
+                    static_cast<f32>(tier.max[static_cast<size_t>(tz_idx) * tier.width + tx_idx]) *
+                    scale_;
+                const f32 y_min = std::min(py + dy * t, py + dy * b_t1);
+                if (y_min > block_max + eps) {
+                    if (b_last) return std::nullopt;
+                    t = b_t1;
+                    if (btx <= btz) {
+                        x = step_x > 0 ? bx1 : bx0 - 1;
+                        if (step_z > 0) {
+                            i32 nz =
+                                std::clamp(static_cast<i32>(std::floor(pz + dz * btx)), z, bz1 - 1);
+                            while (nz > z && wall_tz(nz) >= btx) --nz;
+                            while (nz + 1 < bz1 && wall_tz(nz + 1) < btx) ++nz;
+                            z = nz;
+                        } else if (step_z < 0) {
+                            i32 nz =
+                                std::clamp(static_cast<i32>(std::floor(pz + dz * btx)), bz0, z);
+                            while (nz < z && wall_tz(nz + 1) >= btx) ++nz;
+                            while (nz > bz0 && wall_tz(nz) < btx) --nz;
+                            z = nz;
+                        }
+                    } else {
+                        z = step_z > 0 ? bz1 : bz0 - 1;
+                        if (step_x > 0) {
+                            i32 nx =
+                                std::clamp(static_cast<i32>(std::floor(px + dx * btz)), x, bx1 - 1);
+                            while (nx > x && wall_tx(nx) > btz) --nx;
+                            while (nx + 1 < bx1 && wall_tx(nx + 1) <= btz) ++nx;
+                            x = nx;
+                        } else if (step_x < 0) {
+                            i32 nx =
+                                std::clamp(static_cast<i32>(std::floor(px + dx * btz)), bx0, x);
+                            while (nx < x && wall_tx(nx + 1) > btz) ++nx;
+                            while (nx > bx0 && wall_tx(nx) <= btz) --nx;
+                            x = nx;
+                        }
+                    }
+                    skipped = true;
+                    break;
+                }
+                fail_until[static_cast<size_t>(ti)] = b_t1;
+            }
+            if (skipped) continue;
+        }
+
         const f32 tx = next_x();
         const f32 tz = next_z();
         const f32 exit_t = std::min(tx, tz);
         const bool last = exit_t >= end;
         const f32 t1 = last ? end : exit_t;
         if (x >= 0 && x < last_x && z >= 0 && z < last_z) {
-            if (auto hit = cell(x, z, t, t1)) return hit;
+            bool test_cell = !can_skip;
+            if (!test_cell) {
+                const u32 ux = static_cast<u32>(x);
+                const u32 uz = static_cast<u32>(z);
+                const size_t r0 = static_cast<size_t>(uz) * grid_width_ + ux;
+                const size_t r1 = r0 + grid_width_;
+                const u16 max_raw = std::max({data_[r0], data_[r0 + 1], data_[r1], data_[r1 + 1]});
+                const f32 cell_max = static_cast<f32>(max_raw) * scale_;
+                const f32 y_min = std::min(py + dy * t, py + dy * t1);
+                test_cell = y_min <= cell_max + eps;
+            }
+            if (test_cell) {
+                if (auto hit = cell(x, z, t, t1)) return hit;
+            }
         }
         if (last) return std::nullopt;
         t = t1;
