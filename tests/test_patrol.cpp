@@ -17,6 +17,7 @@
 #include "sim/sim_snapshot.hpp"
 #include "sim/shield.hpp"
 #include "sim/sim_state.hpp"
+#include "sim/state_io.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
 #include "sim/weapon.hpp"
@@ -2228,4 +2229,61 @@ TEST_CASE("A lone attack on a dying unit ends within its reach of it; on a livin
             CHECK(ticks == 300);
         }
     }
+}
+
+TEST_CASE("target_exempt tracks engineer captors across start, dying, stop, and StateIO load",
+          "[patrol][capture][save]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    two_armies(sim);
+    sim.add_army("ARMY_3", "ARMY_3");
+
+    Unit* gun0 = still(sim, 0, 20.0f, 20.0f);
+    Unit* gun2 = still(sim, 2, 20.0f, 25.0f);
+    Unit* enemy = still(sim, 1, 30.0f, 20.0f);
+    Unit* eng = still(sim, 0, 28.0f, 20.0f);
+    eng->add_category("ENGINEER");
+    eng->set_build_rate(5.0f);
+    eng->set_max_build_distance(10.0f);
+    enemy->set_build_rate(1.0f);
+
+    // Start capture via command (sets captor_count_ and capture_target_id_).
+    osc::sim::UnitCommand cap;
+    cap.type = CommandType::Capture;
+    cap.target_id = enemy->entity_id();
+    cap.target_pos = enemy->position();
+    REQUIRE(eng->start_capture(cap, sim.entity_registry(), g.L));
+    REQUIRE(enemy->is_being_captured());
+
+    // Army 0 passes over the enemy; army 2 (different army) does not.
+    CHECK(gun0->passes_over(*enemy, &sim, sim.entity_registry()));
+    CHECK_FALSE(gun2->passes_over(*enemy, &sim, sim.entity_registry()));
+
+    // StateIO save/load rebuilds captors_by_target_ lazily and keeps the exemption.
+    const auto bytes = osc::sim::save_sim_state(sim);
+    LuaGuard g2;
+    SimState loaded(g2.L, nullptr);
+    flat(loaded);
+    two_armies(loaded);
+    loaded.add_army("ARMY_3", "ARMY_3");
+    REQUIRE(osc::sim::load_sim_state(loaded, bytes).empty());
+    auto* l_gun0 = static_cast<Unit*>(loaded.entity_registry().find(gun0->entity_id()));
+    auto* l_gun2 = static_cast<Unit*>(loaded.entity_registry().find(gun2->entity_id()));
+    auto* l_enemy = static_cast<Unit*>(loaded.entity_registry().find(enemy->entity_id()));
+    auto* l_eng = static_cast<Unit*>(loaded.entity_registry().find(eng->entity_id()));
+    REQUIRE(l_gun0 != nullptr);
+    REQUIRE(l_gun2 != nullptr);
+    REQUIRE(l_enemy != nullptr);
+    REQUIRE(l_eng != nullptr);
+    CHECK(l_gun0->passes_over(*l_enemy, &loaded, loaded.entity_registry()));
+    CHECK_FALSE(l_gun2->passes_over(*l_enemy, &loaded, loaded.entity_registry()));
+
+    // Dying engineer immediately stops exempting its target.
+    l_eng->begin_dying();
+    CHECK_FALSE(l_gun0->passes_over(*l_enemy, &loaded, loaded.entity_registry()));
+
+    // Stopping capture removes the captor from the index and clears exemption.
+    eng->stop_capturing(g.L, sim.entity_registry());
+    CHECK_FALSE(gun0->passes_over(*enemy, &sim, sim.entity_registry()));
 }

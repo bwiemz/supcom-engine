@@ -2,9 +2,12 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "map/heightmap.hpp"
+#include "map/terrain.hpp"
 #include "sim/army_brain.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/sim_state.hpp"
+#include "sim/state_io.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
 
@@ -440,4 +443,131 @@ TEST_CASE("A special action goes only to a unit with RULEUCC_SpecialAction", "[r
     u.add_command_cap("RULEUCC_SpecialAction");
     CHECK(w.takes(u, CommandType::SpecialAction));
     CHECK(w.takes(u, CommandType::SpecialAction, target.entity_id()));
+}
+
+TEST_CASE("Bulk repeats_only_order drops identical repeats and updates on mixed-queue clears and "
+          "insert_command swaps",
+          "[routing]") {
+    IssueWorld w;
+    std::vector<Unit*> units;
+    std::vector<osc::sim::EntityId> ids;
+    // >8 units exercises CommandHolderSet's hash-index promotion path.
+    for (int i = 0; i < 24; ++i) {
+        Unit& u = w.make(0, {}, "RULEUMT_Land", {static_cast<osc::f32>(i), 0.0f, 10.0f});
+        units.push_back(&u);
+        ids.push_back(u.entity_id());
+    }
+    UnitCommand move;
+    move.type = CommandType::Move;
+    move.target_pos = {50.0f, 0.0f, 50.0f};
+    const osc::u32 first_id = w.sim.route_command(ids, move, true);
+    REQUIRE(first_id != 0);
+
+    // Re-issue identical move with reversed + duplicate IDs: every unit drops the repeat.
+    std::vector<osc::sim::EntityId> shuffled(ids.rbegin(), ids.rend());
+    shuffled.push_back(ids.front());
+    CHECK(w.sim.route_command(shuffled, move, true) == 0);
+    for (const Unit* u : units) {
+        REQUIRE(u->command_queue().size() == 1);
+        CHECK(u->command_queue().front().command_id == first_id);
+    }
+
+    // Dying unit still counts as a holder of first_id (unlike delete_unheld_commands).
+    units.back()->begin_dying();
+    CHECK(w.sim.route_command(ids, move, true) == 0);
+
+    // Mixed-queue edge case: unit 0 gets a second order, so unit 0 clears first_id during the
+    // batch, causing all remaining units to see first_id no longer matches `ids` and replace it.
+    UnitCommand extra;
+    extra.type = CommandType::Move;
+    extra.target_pos = {90.0f, 0.0f, 90.0f};
+    REQUIRE(w.sim.route_command({ids.front()}, extra, false) != 0);
+    const osc::u32 replaced_id = w.sim.route_command(ids, move, true);
+    REQUIRE(replaced_id != 0);
+    REQUIRE(replaced_id != first_id);
+    for (const Unit* u : units) {
+        REQUIRE(u->command_queue().size() == 1);
+        CHECK(u->command_queue().front().command_id == replaced_id);
+    }
+
+    // insert_command ahead of a begun head swaps command_id in place; command_holders_ stays
+    // synced.
+    Unit& single = w.make(0, {}, "RULEUMT_Land", {5.0f, 0.0f, 5.0f});
+    UnitCommand head_move;
+    head_move.type = CommandType::Move;
+    head_move.target_pos = {20.0f, 0.0f, 20.0f};
+    head_move.command_id = 500;
+    head_move.begun = true;
+    single.push_command(head_move, true);
+    UnitCommand ins;
+    ins.type = CommandType::Move;
+    ins.target_pos = {30.0f, 0.0f, 30.0f};
+    ins.command_id = 501;
+    ins.insert_before = 500;
+    single.insert_command(ins);
+    REQUIRE(single.command_queue().size() == 2);
+    CHECK(w.sim.entity_registry().command_holders(500) != nullptr);
+    CHECK(w.sim.entity_registry().command_holders(501) != nullptr);
+    single.clear_commands();
+    CHECK(w.sim.entity_registry().command_holders(500) == nullptr);
+    CHECK(w.sim.entity_registry().command_holders(501) == nullptr);
+}
+
+TEST_CASE("AssistMove uses command-holder counts across bulk groups and StateIO round-trips",
+          "[routing][transport][save]") {
+    SECTION("Bulk land-only group drops AssistMove") {
+        IssueWorld w;
+        std::vector<Unit*> land;
+        std::vector<osc::sim::EntityId> ids;
+        for (int i = 0; i < 12; ++i) {
+            Unit& u = w.make(0, {"MOBILE", "LAND"}, "RULEUMT_Land",
+                             {static_cast<osc::f32>(i * 2), 0.0f, 10.0f});
+            land.push_back(&u);
+            ids.push_back(u.entity_id());
+        }
+        UnitCommand assist;
+        assist.type = CommandType::AssistMove;
+        assist.target_pos = {80.0f, 0.0f, 80.0f};
+        REQUIRE(w.sim.route_command(ids, assist, true) != 0);
+        w.sim.tick();
+        for (const Unit* u : land) {
+            CHECK(u->command_queue().empty());
+        }
+    }
+
+    SECTION("Bulk land + transport group keeps AssistMove, including after StateIO load") {
+        auto add_flat_terrain = [](SimState& sim) {
+            std::vector<osc::u16> heights(129 * 129, 0);
+            osc::map::Heightmap hm(128, 128, 1.0f / 128.0f, std::move(heights));
+            sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
+            sim.build_pathfinding_grid();
+        };
+        IssueWorld w;
+        add_flat_terrain(w.sim);
+        std::vector<osc::sim::EntityId> ids;
+        for (int i = 0; i < 10; ++i) {
+            Unit& u = w.make(0, {"MOBILE", "LAND"}, "RULEUMT_Land",
+                             {10.0f + static_cast<osc::f32>(i * 2), 0.0f, 10.0f});
+            u.set_max_speed(5.0f);
+            ids.push_back(u.entity_id());
+        }
+        Unit& trans =
+            w.make(0, {"AIR", "MOBILE", "TRANSPORTATION"}, "RULEUMT_Air", {5.0f, 10.0f, 5.0f});
+        ids.push_back(trans.entity_id());
+        UnitCommand assist;
+        assist.type = CommandType::AssistMove;
+        assist.target_pos = {80.0f, 0.0f, 80.0f};
+        REQUIRE(w.sim.route_command(ids, assist, true) != 0);
+
+        const auto bytes = osc::sim::save_sim_state(w.sim);
+        IssueWorld loaded;
+        add_flat_terrain(loaded.sim);
+        REQUIRE(osc::sim::load_sim_state(loaded.sim, bytes).empty());
+        loaded.sim.tick();
+
+        auto* loaded_land = static_cast<Unit*>(loaded.sim.entity_registry().find(ids.front()));
+        REQUIRE(loaded_land != nullptr);
+        REQUIRE(!loaded_land->command_queue().empty());
+        CHECK(loaded_land->command_queue().front().assist_phase == osc::sim::AssistPhase::Walking);
+    }
 }

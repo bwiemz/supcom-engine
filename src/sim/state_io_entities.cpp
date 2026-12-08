@@ -2119,6 +2119,11 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
         cb.cat_ref = r.i32v();
     }
     u.refresh_bone_matrices();
+    // EntityRegistry's derived unit indexes (command_holders_, command_holders_dirty_,
+    // next_command_holder_version_, favors_water_epoch_, captors_by_target_, captors_dirty_,
+    // staging_platforms_, staging_platforms_dirty_, max_skirt_reach_, max_skirt_reach_dirty_)
+    // follow from the loaded units and are rebuilt lazily after load.
+    sim.entity_registry().invalidate_unit_indexes();
 }
 
 // ---------------------------------------------------- Projectile, Prop, Shield

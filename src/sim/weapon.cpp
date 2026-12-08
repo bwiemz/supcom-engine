@@ -806,7 +806,7 @@ bool Weapon::may_target(const Unit& owner, const Unit& enemy, const SimState* si
 
 Entity* Weapon::find_best_enemy(const Unit& owner, const std::vector<Entity*>& candidates,
                                 f32 range, bool use_3d, const SimState* sim,
-                                const EntityRegistry& registry) const {
+                                const EntityRegistry& registry, bool may_target_checked) const {
     if (owner.army() < 0) {
         return nullptr;
     }
@@ -840,7 +840,7 @@ Entity* Weapon::find_best_enemy(const Unit& owner, const std::vector<Entity*>& c
         if (dist2 > range * range) {
             continue;
         }
-        if (!may_target(owner, enemy, sim)) {
+        if (!may_target_checked && !may_target(owner, enemy, sim)) {
             continue;
         }
         if (owner.passes_over(enemy, sim, registry) || blacklisted(enemy.entity_id()) ||
@@ -1030,9 +1030,10 @@ void Weapon::update_targeting(Unit& owner, EntityRegistry& registry, const SimSt
     const auto may = [&](const Entity& e) {
         return may_target(owner, static_cast<const Unit&>(e), sim);
     };
-    if (const Entity* best = find_best_enemy(
-            owner, registry.units_in_radius_if(owner.position().x, owner.position().z, reach, may),
-            reach, turreted || slaved_to_body, sim, registry)) {
+    thread_local std::vector<Entity*> candidates;
+    registry.units_in_radius_into(owner.position().x, owner.position().z, reach, candidates, may);
+    if (const Entity* best = find_best_enemy(owner, candidates, reach, turreted || slaved_to_body,
+                                             sim, registry, /*may_target_checked=*/true)) {
         best_id = best->entity_id();
     }
     if (!best_id) {

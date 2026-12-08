@@ -782,3 +782,60 @@ TEST_CASE("A brain's BuildStructure reservations survive a save", "[brain][build
     CHECK(kept.at({12, 50}).builder == w.engineer->entity_id());
     CHECK(kept.at({12, 50}).command == 0);
 }
+
+TEST_CASE("Unregistering a non-dying skirted factory re-reserves overlapping large skirts via "
+          "spatial query and survives StateIO load",
+          "[brain][build][save]") {
+    for (const bool round_trip : {false, true}) {
+        CAPTURE(round_trip);
+        World w;
+        w.sim.entity_registry().init_spatial_grid(64, 64);
+
+        auto make_factory = [&](osc::f32 x, osc::f32 z) -> Unit* {
+            auto u = std::make_unique<Unit>();
+            u->set_army(0);
+            u->set_motion_type("RULEUMT_None");
+            u->add_category("FACTORY");
+            u->add_category("STRUCTURE");
+            u->set_position({x, 0.0f, z});
+            u->set_footprint_size(4.0f, 4.0f);
+            // 24x24 skirt (> default 16 pad) exercises dynamic max_skirt_reach_ tracking.
+            u->set_skirt(24.0f, 24.0f, -10.0f, -10.0f);
+            auto* raw = u.get();
+            w.sim.entity_registry().register_entity(std::move(u));
+            w.sim.occupy_ground(raw->entity_id(),
+                                {osc::blueprints::occupancy::kLand,
+                                 {{static_cast<osc::i32>(x), static_cast<osc::i32>(z),
+                                   static_cast<osc::i32>(x) + 2, static_cast<osc::i32>(z) + 2}}});
+            w.sim.reserve_ground(raw->skirt_cells(), true);
+            return raw;
+        };
+
+        Unit* a = make_factory(20.0f, 20.0f); // skirt [8, 32) x [8, 32)
+        Unit* b = make_factory(36.0f, 20.0f); // skirt [24, 48) x [8, 32) -> overlap [24, 32)
+        const auto a_id = a->entity_id();
+
+        if (round_trip) {
+            const auto bytes = osc::sim::save_sim_state(w.sim);
+            osc::lua::LuaState lua;
+            osc::sim::SimState loaded(lua.raw(), nullptr);
+            std::vector<osc::u16> heights(65 * 65, 1000);
+            osc::map::Heightmap hm(64, 64, 1.0f / 128.0f, std::move(heights));
+            loaded.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
+            loaded.build_pathfinding_grid();
+            loaded.entity_registry().init_spatial_grid(64, 64);
+            loaded.add_army("ARMY_1", "ARMY_1");
+            REQUIRE(osc::sim::load_sim_state(loaded, bytes).empty());
+            loaded.entity_registry().unregister_entity(a_id);
+            CHECK_FALSE(loaded.occupancy().reserved_any({10, 20, 11, 21})); // A-only cell released
+            CHECK(loaded.occupancy().reserved_any({28, 20, 29, 21})); // A & B overlap re-reserved
+            CHECK(loaded.occupancy().reserved_any({40, 20, 41, 21})); // B-only cell preserved
+        } else {
+            w.sim.entity_registry().unregister_entity(a_id);
+            CHECK_FALSE(w.sim.occupancy().reserved_any({10, 20, 11, 21})); // A-only cell released
+            CHECK(w.sim.occupancy().reserved_any({28, 20, 29, 21})); // A & B overlap re-reserved
+            CHECK(w.sim.occupancy().reserved_any({40, 20, 41, 21})); // B-only cell preserved
+        }
+        (void)b;
+    }
+}

@@ -2,6 +2,7 @@
 #include "sim/collision.hpp"
 #include "sim/entity.hpp"
 #include "sim/fnv.hpp"
+#include "sim/unit.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -110,6 +111,25 @@ EntityId EntityRegistry::register_entity(std::unique_ptr<Entity> entity) {
     ++live_count_;
 
     notify_collision_shape_changed(*made);
+    if (made->is_unit()) {
+        auto& u = static_cast<Unit&>(*made);
+        if (!command_holders_dirty_ && !u.destroyed()) {
+            for (const UnitCommand& c : u.command_queue()) {
+                index_add_command(u, c.command_id, c.type);
+            }
+        }
+        if (!captors_dirty_ && u.capture_target_id()) {
+            index_add_captor(u, u.capture_target_id());
+        }
+        static const CategoryName kStaging{"AIRSTAGINGPLATFORM"};
+        if (!staging_platforms_dirty_ && u.has_category(kStaging)) {
+            staging_platforms_.push_back(&u);
+        }
+        if (!max_skirt_reach_dirty_ &&
+            (u.reserves_skirt() || u.skirt_size_x() != 0 || u.skirt_size_z() != 0)) {
+            max_skirt_reach_ = std::max(max_skirt_reach_, u.skirt_reach());
+        }
+    }
     if (grid_initialized_) {
         auto* e = made;
         i32 cx, cz;
@@ -141,7 +161,25 @@ void EntityRegistry::unregister_entity(EntityId id) {
     if (entity->is_unit()) {
         if (Slot* slot = find_slot(unit_order_, seq); slot && slot->entity == entity.get())
             slot->entity = nullptr;
+        auto& u = static_cast<Unit&>(*entity);
+        if (!command_holders_dirty_ && !u.destroyed()) {
+            for (const UnitCommand& c : u.command_queue()) {
+                index_remove_command(u, c.command_id, c.type);
+            }
+        }
+        if (!captors_dirty_ && u.capture_target_id()) {
+            index_remove_captor(u, u.capture_target_id());
+        }
+        if (!staging_platforms_dirty_ && !staging_platforms_.empty()) {
+            const auto it =
+                std::lower_bound(staging_platforms_.begin(), staging_platforms_.end(), seq,
+                                 [](const Unit* p, u64 s) { return p->registry_seq() < s; });
+            if (it != staging_platforms_.end() && *it == &u) {
+                staging_platforms_.erase(it);
+            }
+        }
     }
+    ++favors_water_epoch_;
     large_colliders_.erase(id);
     if (grid_initialized_) {
         i32 cx = entity->grid_cell_x();
@@ -161,6 +199,12 @@ void EntityRegistry::unregister_entity(EntityId id) {
 void EntityRegistry::destroy(Entity& entity) {
     if (entity.destroyed() || find(entity.entity_id()) != &entity) {
         return;
+    }
+    if (!command_holders_dirty_ && entity.is_unit()) {
+        auto& u = static_cast<Unit&>(entity);
+        for (const UnitCommand& c : u.command_queue()) {
+            index_remove_command(u, c.command_id, c.type);
+        }
     }
     entity.mark_destroyed();
     deletion_queue_.push_back(entity.entity_id());
@@ -295,6 +339,9 @@ void EntityRegistry::advance_coords() {
 }
 
 void EntityRegistry::notify_moved(Entity& entity, bool moved) {
+    if (moved) {
+        ++favors_water_epoch_;
+    }
     if (!grid_initialized_) {
         return;
     }
@@ -359,13 +406,19 @@ std::vector<EntityId> EntityRegistry::collect_in_radius(f32 x, f32 z, f32 radius
 }
 
 std::vector<Entity*> EntityRegistry::units_in_radius(f32 x, f32 z, f32 radius) const {
-    return units_in_radius_impl(x, z, radius, nullptr, nullptr);
+    std::vector<Entity*> result;
+    units_in_radius_impl(x, z, radius, result, nullptr, nullptr);
+    return result;
 }
 
-std::vector<Entity*> EntityRegistry::units_in_radius_impl(f32 x, f32 z, f32 radius,
-                                                          bool (*keep)(const Entity&, void*),
-                                                          void* ctx) const {
-    std::vector<Entity*> result;
+void EntityRegistry::units_in_radius_into(f32 x, f32 z, f32 radius,
+                                          std::vector<Entity*>& out) const {
+    units_in_radius_impl(x, z, radius, out, nullptr, nullptr);
+}
+
+void EntityRegistry::units_in_radius_impl(f32 x, f32 z, f32 radius, std::vector<Entity*>& out,
+                                          bool (*keep)(const Entity&, void*), void* ctx) const {
+    out.clear();
     const f32 r2 = radius * radius;
     const auto within = [&](const Entity& e) {
         const f32 dx = e.position().x - x;
@@ -374,27 +427,24 @@ std::vector<Entity*> EntityRegistry::units_in_radius_impl(f32 x, f32 z, f32 radi
     };
     if (!grid_initialized_) {
         for_each_unit([&](Entity& e) {
-            if (!e.destroyed() && within(e)) result.push_back(&e);
+            if (!e.destroyed() && within(e)) out.push_back(&e);
         });
-        std::sort(result.begin(), result.end(),
-                  [](const Entity* a, const Entity* b) { return a->entity_id() < b->entity_id(); });
-        return result;
-    }
-    i32 cx_min, cz_min, cx_max, cz_max;
-    world_to_cell(x - radius, z - radius, cx_min, cz_min);
-    world_to_cell(x + radius, z + radius, cx_max, cz_max);
-    std::vector<UnitRef> found;
-    for (i32 cz = cz_min; cz <= cz_max; ++cz) {
-        for (i32 cx = cx_min; cx <= cx_max; ++cx) {
-            for (const UnitRef& unit : unit_cells_[cell_index(cx, cz)])
-                if (!unit.entity->destroyed() && within(*unit.entity)) found.push_back(unit);
+    } else {
+        i32 cx_min, cz_min, cx_max, cz_max;
+        world_to_cell(x - radius, z - radius, cx_min, cz_min);
+        world_to_cell(x + radius, z + radius, cx_max, cz_max);
+        for (i32 cz = cz_min; cz <= cz_max; ++cz) {
+            for (i32 cx = cx_min; cx <= cx_max; ++cx) {
+                for (const UnitRef& unit : unit_cells_[cell_index(cx, cz)])
+                    if (!unit.entity->destroyed() && within(*unit.entity))
+                        out.push_back(unit.entity);
+            }
         }
     }
-    std::sort(found.begin(), found.end(),
-              [](const UnitRef& a, const UnitRef& b) { return a.id < b.id; });
-    result.reserve(found.size());
-    for (const UnitRef& unit : found) result.push_back(unit.entity);
-    return result;
+    if (out.size() > 1) {
+        std::sort(out.begin(), out.end(),
+                  [](const Entity* a, const Entity* b) { return a->entity_id() < b->entity_id(); });
+    }
 }
 
 std::vector<EntityId> EntityRegistry::collect_in_rect(f32 x0, f32 z0, f32 x1, f32 z1) const {
@@ -643,6 +693,263 @@ void EntityRegistry::gather_colliders(f32 x0, f32 z0, f32 x1, f32 z1, bool props
     // in a cell too: one canonical list.
     std::sort(out.begin(), out.end());
     out.erase(std::unique(out.begin(), out.end()), out.end());
+}
+
+// --- Derived unit indexes ---
+
+namespace {
+
+void classify_assist_unit(const Unit& u, bool& is_transport, bool& is_mobile_land) {
+    static const CategoryName kTransportation{"TRANSPORTATION"};
+    static const CategoryName kMobile{"MOBILE"};
+    static const CategoryName kLand{"LAND"};
+    is_transport = u.has_category(kTransportation);
+    is_mobile_land = !is_transport && u.has_category(kMobile) && u.has_category(kLand);
+}
+
+} // namespace
+
+void EntityRegistry::invalidate_unit_indexes() const {
+    command_holders_.clear();
+    command_holders_dirty_ = true;
+    ++next_command_holder_version_;
+    ++favors_water_epoch_;
+    captors_by_target_.clear();
+    captors_dirty_ = true;
+    staging_platforms_.clear();
+    staging_platforms_dirty_ = true;
+    max_skirt_reach_ = 0.0f;
+    max_skirt_reach_dirty_ = true;
+}
+
+void EntityRegistry::invalidate_command_holders() const {
+    command_holders_.clear();
+    command_holders_dirty_ = true;
+    ++next_command_holder_version_;
+}
+
+void EntityRegistry::ensure_command_holders() const {
+    if (!command_holders_dirty_) return;
+    command_holders_.clear();
+    command_holders_dirty_ = false;
+    for (const Slot& slot : unit_order_) {
+        if (!slot.entity || slot.entity->destroyed()) continue;
+        auto& u = static_cast<Unit&>(*slot.entity);
+        for (const UnitCommand& c : u.command_queue()) {
+            index_add_command(u, c.command_id, c.type);
+        }
+    }
+}
+
+void EntityRegistry::index_add_command(Unit& unit, u32 command_id, CommandType type) const {
+    CommandHolderSet& set = command_holders_[command_id];
+    size_t pos = set.entries.size();
+    if (!set.index.empty()) {
+        if (const auto it = set.index.find(&unit); it != set.index.end()) {
+            pos = it->second;
+        }
+    } else {
+        for (size_t i = 0; i < set.entries.size(); ++i) {
+            if (set.entries[i].unit == &unit) {
+                pos = i;
+                break;
+            }
+        }
+    }
+    if (pos < set.entries.size()) {
+        ++set.entries[pos].count;
+    } else {
+        set.entries.push_back({&unit, 1});
+        if (!set.index.empty()) {
+            set.index.emplace(&unit, pos);
+        } else if (set.entries.size() > CommandHolderSet::kLinearLimit) {
+            set.index.reserve(set.entries.size() * 2);
+            for (size_t i = 0; i < set.entries.size(); ++i) {
+                set.index.emplace(set.entries[i].unit, i);
+            }
+        }
+    }
+    if (type == CommandType::AssistMove) {
+        bool is_transport = false;
+        bool is_mobile_land = false;
+        classify_assist_unit(unit, is_transport, is_mobile_land);
+        if (is_transport) {
+            ++set.assist_transports;
+        } else if (is_mobile_land) {
+            ++set.assist_land;
+        }
+    }
+    set.version = ++next_command_holder_version_;
+}
+
+void EntityRegistry::index_remove_command(Unit& unit, u32 command_id, CommandType type) const {
+    const auto map_it = command_holders_.find(command_id);
+    if (map_it == command_holders_.end()) return;
+    CommandHolderSet& set = map_it->second;
+    size_t pos = set.entries.size();
+    if (!set.index.empty()) {
+        if (const auto it = set.index.find(&unit); it != set.index.end()) {
+            pos = it->second;
+        }
+    } else {
+        for (size_t i = 0; i < set.entries.size(); ++i) {
+            if (set.entries[i].unit == &unit) {
+                pos = i;
+                break;
+            }
+        }
+    }
+    if (pos == set.entries.size()) return;
+    if (type == CommandType::AssistMove) {
+        bool is_transport = false;
+        bool is_mobile_land = false;
+        classify_assist_unit(unit, is_transport, is_mobile_land);
+        if (is_transport && set.assist_transports > 0) {
+            --set.assist_transports;
+        } else if (is_mobile_land && set.assist_land > 0) {
+            --set.assist_land;
+        }
+    }
+    if (--set.entries[pos].count == 0) {
+        const size_t last = set.entries.size() - 1;
+        if (pos != last) {
+            set.entries[pos] = set.entries[last];
+            if (!set.index.empty()) {
+                set.index[set.entries[pos].unit] = pos;
+            }
+        }
+        set.entries.pop_back();
+        if (!set.index.empty()) {
+            set.index.erase(&unit);
+        }
+        if (set.entries.empty()) {
+            command_holders_.erase(map_it);
+            return;
+        }
+    }
+    set.version = ++next_command_holder_version_;
+}
+
+const EntityRegistry::CommandHolderSet* EntityRegistry::command_holders(u32 command_id) const {
+    ensure_command_holders();
+    const auto it = command_holders_.find(command_id);
+    return it == command_holders_.end() ? nullptr : &it->second;
+}
+
+void EntityRegistry::note_command_added(Unit& unit, u32 command_id, CommandType type) const {
+    if (command_holders_dirty_) return;
+    index_add_command(unit, command_id, type);
+}
+
+void EntityRegistry::note_command_removed(Unit& unit, u32 command_id, CommandType type) const {
+    if (command_holders_dirty_) return;
+    index_remove_command(unit, command_id, type);
+}
+
+void EntityRegistry::bump_command_version(u32 command_id) const {
+    if (command_holders_dirty_) return;
+    if (const auto it = command_holders_.find(command_id); it != command_holders_.end()) {
+        it->second.version = ++next_command_holder_version_;
+    }
+}
+
+void EntityRegistry::ensure_captors() const {
+    if (!captors_dirty_) return;
+    captors_by_target_.clear();
+    captors_dirty_ = false;
+    for (const Slot& slot : unit_order_) {
+        if (!slot.entity) continue;
+        auto& u = static_cast<Unit&>(*slot.entity);
+        if (const EntityId tid = u.capture_target_id()) {
+            index_add_captor(u, tid);
+        }
+    }
+}
+
+void EntityRegistry::index_add_captor(Unit& unit, EntityId target_id) const {
+    auto& list = captors_by_target_[target_id];
+    if (std::find(list.begin(), list.end(), &unit) == list.end()) {
+        list.push_back(&unit);
+    }
+}
+
+void EntityRegistry::index_remove_captor(Unit& unit, EntityId target_id) const {
+    const auto it = captors_by_target_.find(target_id);
+    if (it == captors_by_target_.end()) return;
+    auto& list = it->second;
+    if (const auto found = std::find(list.begin(), list.end(), &unit); found != list.end()) {
+        *found = list.back();
+        list.pop_back();
+    }
+    if (list.empty()) {
+        captors_by_target_.erase(it);
+    }
+}
+
+const std::vector<Unit*>& EntityRegistry::captors_of(EntityId target_id) const {
+    ensure_captors();
+    static const std::vector<Unit*> kEmpty;
+    const auto it = captors_by_target_.find(target_id);
+    return it == captors_by_target_.end() ? kEmpty : it->second;
+}
+
+void EntityRegistry::note_capture_target_changed(Unit& unit, EntityId old_target,
+                                                 EntityId new_target) const {
+    if (old_target == new_target || captors_dirty_) return;
+    if (old_target) index_remove_captor(unit, old_target);
+    if (new_target) index_add_captor(unit, new_target);
+}
+
+void EntityRegistry::ensure_staging_platforms() const {
+    if (!staging_platforms_dirty_) return;
+    staging_platforms_.clear();
+    staging_platforms_dirty_ = false;
+    static const CategoryName kStaging{"AIRSTAGINGPLATFORM"};
+    for (const Slot& slot : unit_order_) {
+        if (!slot.entity) continue;
+        auto& u = static_cast<Unit&>(*slot.entity);
+        if (u.has_category(kStaging)) {
+            staging_platforms_.push_back(&u);
+        }
+    }
+}
+
+const std::vector<Unit*>& EntityRegistry::staging_platforms() const {
+    ensure_staging_platforms();
+    return staging_platforms_;
+}
+
+void EntityRegistry::note_staging_platform(Unit& unit) const {
+    if (staging_platforms_dirty_) return;
+    const u64 seq = unit.registry_seq();
+    const auto it = std::lower_bound(staging_platforms_.begin(), staging_platforms_.end(), seq,
+                                     [](const Unit* p, u64 s) { return p->registry_seq() < s; });
+    if (it == staging_platforms_.end() || *it != &unit) {
+        staging_platforms_.insert(it, &unit);
+    }
+}
+
+void EntityRegistry::ensure_max_skirt_reach() const {
+    if (!max_skirt_reach_dirty_) return;
+    max_skirt_reach_ = 0.0f;
+    max_skirt_reach_dirty_ = false;
+    for (const Slot& slot : unit_order_) {
+        if (!slot.entity) continue;
+        const auto& u = static_cast<const Unit&>(*slot.entity);
+        if (u.reserves_skirt() || u.skirt_size_x() != 0 || u.skirt_size_z() != 0) {
+            max_skirt_reach_ = std::max(max_skirt_reach_, u.skirt_reach());
+        }
+    }
+}
+
+f32 EntityRegistry::max_skirt_reach() const {
+    ensure_max_skirt_reach();
+    return max_skirt_reach_;
+}
+
+void EntityRegistry::note_skirt_reach(f32 reach) const {
+    if (max_skirt_reach_dirty_) return;
+    max_skirt_reach_ = std::max(max_skirt_reach_, reach);
 }
 
 } // namespace osc::sim
