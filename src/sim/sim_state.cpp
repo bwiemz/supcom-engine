@@ -822,9 +822,11 @@ void SimState::destroy_orphaned_stored_units() {
 
 SimState::~SimState() {
     destroying_ = true;
-    if (L_) {
-        lua_setparallelfor(L_, nullptr, nullptr, 0);
-    }
+    // The Lua GC's parallel-for hook, set in the constructor, stays: it captures
+    // nothing and reaches only WorkerPool::instance(), which outlives every sim,
+    // so a Lua state that outlives this sim still marks safely through it. Not
+    // touching L_ here also keeps this safe for an owner that closes its Lua
+    // state before destroying the sim, as many test fixtures do.
     {
         std::lock_guard<std::mutex> lock(g_registry_sim_mutex);
         g_registry_to_sim.erase(&entity_registry_);
