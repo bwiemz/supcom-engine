@@ -473,7 +473,8 @@ void StateIO::save(StateWriter& w, const SimState& sim) {
         w.f32v(f.size_x);
         w.f32v(f.size_z);
     });
-    // occupancy_: made again from what stands on it
+    // occupancy_: made again from what stands on it; prepare_move_cache_: transient cache cleared
+    // on load
     save_by_id(w, sim.ground_occupants_, [&](const GroundOccupant& g) {
         w.u8v(g.caps);
         w.size(g.rects.size());
@@ -652,6 +653,7 @@ void StateIO::load(StateReader& r, SimState& sim) {
     sim.sim_random_.state_ = r.u64v();
     sim.seed_ = r.u64v();
     sim.projectile_info_.clear(); // (the projectiles fill it again as they load)
+    sim.prepare_move_cache_.clear();
     load(r, sim.entity_registry_, sim);
     sim.bounded_props_.clear();
     sim.entity_registry_.for_each([&](Entity& e) {

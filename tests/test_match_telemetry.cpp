@@ -2,6 +2,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "app/match_telemetry.hpp"
+#include "core/profiler.hpp"
 #include "lua/match_records.hpp"
 #include "lua/lua_state.hpp"
 #include "sim/manipulator.hpp"
@@ -278,4 +279,44 @@ TEST_CASE("UI performance marks are queued for the next match sample", "[telemet
     REQUIRE(state.do_string("MarkPerformanceMoment('slow battle') MarkPerformanceMoment()"));
     CHECK(osc::lua::pending_marks() == std::vector<std::string>{"slow battle", ""});
     osc::lua::pending_marks().clear();
+}
+
+TEST_CASE("MatchTelemetry writes slow-tick spike records with profiler zones",
+          "[telemetry][profiler]") {
+    const auto path = std::filesystem::temp_directory_path() / "osc_match_spike_test.jsonl";
+    osc::lua::LuaState lua;
+    osc::sim::SimState sim(lua.raw(), nullptr);
+    sim.add_army("ARMY_1", "ARMY_1");
+    auto& profiler = osc::Profiler::instance();
+    const bool was_enabled = profiler.enabled();
+    profiler.set_enabled(true);
+    {
+        osc::app::MatchTelemetry telemetry(path.string());
+        REQUIRE(telemetry.is_open());
+        telemetry.set_spike_threshold_ms(50.0);
+
+        profiler.begin_frame();
+        {
+            PROFILE_ZONE("TelemetrySpike::tick");
+            sim.tick();
+        }
+        profiler.end_frame();
+        telemetry.after_tick(sim, 82.5);
+        telemetry.finish(&sim, "ticks");
+    }
+    profiler.set_enabled(was_enabled);
+
+    const auto spikes = records(path, "spike");
+    REQUIRE(spikes.size() == 1);
+    CHECK(spikes[0]["tick"] == 1);
+    CHECK(spikes[0]["ms"].get<double>() == Catch::Approx(82.5));
+    CHECK(spikes[0].contains("entities"));
+    CHECK(spikes[0].contains("threads"));
+    REQUIRE(spikes[0]["zones"].is_array());
+    CHECK_FALSE(spikes[0]["zones"].empty());
+
+    // Match record reader ignores spike records cleanly.
+    const auto parsed = osc::lua::read_match_record(path, false);
+    REQUIRE(parsed);
+    std::filesystem::remove(path);
 }

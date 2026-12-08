@@ -1,15 +1,19 @@
 #include "app/match_telemetry.hpp"
 
+#include "core/profiler.hpp"
 #include "core/version.hpp"
 #include "sim/army_brain.hpp"
 #include "sim/sim_state.hpp"
+#include "sim/thread_manager.hpp"
 #include "sim/unit.hpp"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 
 namespace osc::app {
 
@@ -52,10 +56,22 @@ const char* result_name(sim::BrainState state) {
     return "unknown";
 }
 
+constexpr size_t kTopSpikeZones = 8;
+
+f64 env_spike_threshold_ms(f64 fallback) {
+    const char* raw = std::getenv("OSC_SPIKE_THRESHOLD_MS");
+    if (!raw || !*raw) return fallback;
+    char* end = nullptr;
+    const f64 parsed = std::strtod(raw, &end);
+    if (end == raw || !std::isfinite(parsed) || parsed < 0.0) return fallback;
+    return parsed;
+}
+
 } // namespace
 
 MatchTelemetry::MatchTelemetry(const std::string& path)
-    : out_(path, std::ios::out | std::ios::trunc) {
+    : out_(path, std::ios::out | std::ios::trunc),
+      spike_threshold_ms_(env_spike_threshold_ms(kDefaultSpikeThresholdMs)) {
     if (!out_.is_open()) spdlog::warn("--match-telemetry: cannot write {}", path);
 }
 
@@ -285,11 +301,42 @@ void MatchTelemetry::write_events(const sim::SimState& sim) {
     }
 }
 
-void MatchTelemetry::after_tick(const sim::SimState& sim) {
+void MatchTelemetry::write_spike(sim::SimState& sim, f64 ms) {
+    nlohmann::json zones = nlohmann::json::array();
+    const Profiler& p = Profiler::instance();
+    if (p.enabled()) {
+        const u32 n = p.last_frame_zone_count();
+        const ProfileFrameZone* raw = p.last_frame_zones();
+        std::vector<u32> order(n);
+        for (u32 i = 0; i < n; ++i) order[i] = i;
+        const size_t keep = std::min<size_t>(n, kTopSpikeZones);
+        std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(keep),
+                          order.end(),
+                          [&](u32 a, u32 b) { return raw[a].self_us > raw[b].self_us; });
+        for (size_t i = 0; i < keep; ++i) {
+            const ProfileFrameZone& z = raw[order[i]];
+            zones.push_back({{"name", z.name},
+                             {"self_us", std::round(z.self_us * 10.0) / 10.0},
+                             {"inclusive_us", std::round(z.elapsed_us * 10.0) / 10.0},
+                             {"calls", z.call_count}});
+        }
+    }
+    out_ << nlohmann::json{{"record", "spike"},
+                           {"tick", sim.tick_count()},
+                           {"ms", std::round(ms * 100.0) / 100.0},
+                           {"entities", sim.entity_registry().count()},
+                           {"threads", sim.thread_manager().active_count()},
+                           {"zones", std::move(zones)}}
+                .dump()
+         << '\n';
+}
+
+void MatchTelemetry::after_tick(sim::SimState& sim, f64 tick_ms) {
     if (!out_.is_open() || finished_) return;
     const u32 tick = sim.tick_count();
     if (tick == 0 || tick == last_tick_) return;
     const auto now = Clock::now();
+    f64 step_wall_ms = 0.0;
     if (!started_) {
         started_ = true;
         write_match(sim);
@@ -298,12 +345,17 @@ void MatchTelemetry::after_tick(const sim::SimState& sim) {
         // shared among them.
         const f64 ms = std::chrono::duration<f64, std::milli>(now - last_tick_at_).count() /
                        static_cast<f64>(tick - last_tick_);
+        step_wall_ms = ms;
         tick_wall_ms_total_ += ms * static_cast<f64>(tick - last_tick_);
         tick_wall_count_ += tick - last_tick_;
         if (ms > tick_wall_ms_worst_) tick_wall_ms_worst_ = ms;
     }
     last_tick_at_ = now;
     last_tick_ = tick;
+    const f64 measured_ms = tick_ms >= 0.0 ? tick_ms : step_wall_ms;
+    if (spike_threshold_ms_ > 0.0 && measured_ms >= spike_threshold_ms_) {
+        write_spike(sim, measured_ms);
+    }
     army_results_.clear();
     for (size_t a = 0; a < sim.army_count(); ++a) {
         const auto* brain = sim.army_at(a);

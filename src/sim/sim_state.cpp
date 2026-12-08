@@ -438,16 +438,20 @@ void SimState::on_entity_unregistered(Entity& entity) {
             const OccupancyRect gone = unit.skirt_cells();
             reserve_ground(gone, false);
             if (!unit.is_dying() && !unit.is_being_built()) {
-                entity_registry_.for_each_unit([&](Entity& e) {
-                    auto& other = static_cast<Unit&>(e);
-                    if (&other == &unit || other.destroyed() || !other.reserves_skirt()) {
-                        return;
-                    }
-                    const OccupancyRect r = other.skirt_cells();
-                    if (r.x0 < gone.x1 && gone.x0 < r.x1 && r.z0 < gone.z1 && gone.z0 < r.z1) {
-                        reserve_ground(r, true);
-                    }
-                });
+                const f32 pad = std::max(entity_registry_.max_skirt_reach(), 16.0f);
+                entity_registry_.for_each_in_rect(
+                    static_cast<f32>(gone.x0) - pad, static_cast<f32>(gone.z0) - pad,
+                    static_cast<f32>(gone.x1) + pad, static_cast<f32>(gone.z1) + pad, true,
+                    [&](Entity& e) {
+                        auto& other = static_cast<Unit&>(e);
+                        if (&other == &unit || other.destroyed() || !other.reserves_skirt()) {
+                            return;
+                        }
+                        const OccupancyRect r = other.skirt_cells();
+                        if (r.x0 < gone.x1 && gone.x0 < r.x1 && r.z0 < gone.z1 && gone.z0 < r.z1) {
+                            reserve_ground(r, true);
+                        }
+                    });
             }
         }
     }
@@ -990,6 +994,7 @@ bool SimState::is_valid_teleport_destination(
 
 void SimState::set_terrain(std::unique_ptr<map::Terrain> terrain) {
     path_tables_.reset(); // they read the old map (build_pathfinding_grid makes new)
+    prepare_move_cache_.clear();
     terrain_ = std::move(terrain);
     // One cell of the occupation grid a map cell, empty (the map's
     // structures and props claim theirs as they are made).
@@ -1006,6 +1011,7 @@ bool SimState::flatten_map_rect(i32 x, i32 z, i32 size_x, i32 size_z, f32 elevat
     if (!flat) {
         return false;
     }
+    entity_registry_.note_favors_water_changed();
     const i32 lo_x = std::max(0, x - 1);
     const i32 lo_z = std::max(0, z - 1);
     if (path_tables_) {
@@ -1082,6 +1088,8 @@ void SimState::build_pathfinding_grid() {
 }
 
 void SimState::reset_path_tables() {
+    entity_registry_.invalidate_unit_indexes();
+    prepare_move_cache_.clear();
     path_tables_.reset();
     if (!terrain_ || !blueprint_store_ || blueprint_store_->footprint_classes().empty()) return;
     path_tables_ =
@@ -1314,6 +1322,7 @@ u32 SimState::route_command(const std::vector<EntityId>& unit_ids, const UnitCom
                                                 ? reverse_load_units(unit_ids, issued)
                                                 : unit_ids;
     bool queued = false;
+    RepeatOrderBatch repeat_batch;
     for (const auto& [uid, cmd] : expand_group_command(issue_ids, issued)) {
         auto* e = entity_registry_.find(uid);
         if (!e || e->destroyed() || !e->is_unit()) continue;
@@ -1321,7 +1330,7 @@ u32 SimState::route_command(const std::vector<EntityId>& unit_ids, const UnitCom
         if (cmd.type == CommandType::Stop && clear_existing) {
             stop_unit(*unit);
         } else if (!apply_silo_build(*unit, cmd) &&
-                   issue_takes(*unit, issued, clear_existing, issue_ids)) {
+                   issue_takes(*unit, issued, clear_existing, issue_ids, &repeat_batch)) {
             if (issued.type != CommandType::Stop && issued.serial == 0) {
                 number_command(issued);
             }
@@ -1508,7 +1517,8 @@ bool SimState::target_allowed(const Unit& unit, const UnitCommand& command) cons
 }
 
 bool SimState::repeats_only_order(const Unit& unit, const UnitCommand& order,
-                                  const std::vector<EntityId>& unit_ids) const {
+                                  const std::vector<EntityId>& unit_ids,
+                                  RepeatOrderBatch* batch) const {
     switch (order.type) {
     case CommandType::Move:
     case CommandType::Attack:
@@ -1544,25 +1554,56 @@ bool SimState::repeats_only_order(const Unit& unit, const UnitCommand& order,
     } else {
         return false;
     }
-    std::vector<EntityId> holders;
-    entity_registry_.for_each_unit([&](const Entity& e) {
-        const auto& q = static_cast<const Unit&>(e).command_queue();
-        if (!e.destroyed() && std::any_of(q.begin(), q.end(), [&](const UnitCommand& c) {
-                return c.command_id == current.command_id;
-            })) {
-            holders.push_back(e.entity_id());
+    const EntityRegistry::CommandHolderSet* set =
+        entity_registry_.command_holders(current.command_id);
+    const u64 ver = set ? set->version : 0;
+    if (batch) {
+        if (const auto it = batch->cache.find(current.command_id);
+            it != batch->cache.end() && it->second.first == ver) {
+            return it->second.second;
         }
-    });
-    std::vector<EntityId> ordered = unit_ids;
-    std::sort(holders.begin(), holders.end());
-    std::sort(ordered.begin(), ordered.end());
-    ordered.erase(std::unique(ordered.begin(), ordered.end()), ordered.end());
-    return holders == ordered;
+    }
+    std::vector<EntityId> local_ordered;
+    const std::vector<EntityId>* ordered_ptr = nullptr;
+    if (batch) {
+        if (!batch->ids_ready) {
+            batch->ordered_ids = unit_ids;
+            std::sort(batch->ordered_ids.begin(), batch->ordered_ids.end());
+            batch->ordered_ids.erase(
+                std::unique(batch->ordered_ids.begin(), batch->ordered_ids.end()),
+                batch->ordered_ids.end());
+            batch->ids_ready = true;
+        }
+        ordered_ptr = &batch->ordered_ids;
+    } else {
+        local_ordered = unit_ids;
+        std::sort(local_ordered.begin(), local_ordered.end());
+        local_ordered.erase(std::unique(local_ordered.begin(), local_ordered.end()),
+                            local_ordered.end());
+        ordered_ptr = &local_ordered;
+    }
+    const std::vector<EntityId>& ordered = *ordered_ptr;
+    bool match = false;
+    if (!set) {
+        match = ordered.empty();
+    } else if (set->entries.size() == ordered.size()) {
+        std::vector<EntityId> holders;
+        holders.reserve(set->entries.size());
+        for (const auto& entry : set->entries) {
+            holders.push_back(entry.unit->entity_id());
+        }
+        std::sort(holders.begin(), holders.end());
+        match = (holders == ordered);
+    }
+    if (batch) {
+        batch->cache[current.command_id] = {ver, match};
+    }
+    return match;
 }
 
 bool SimState::issue_takes(Unit& unit, const UnitCommand& order, bool clear_existing,
-                           const std::vector<EntityId>& unit_ids) {
-    if (clear_existing && repeats_only_order(unit, order, unit_ids)) {
+                           const std::vector<EntityId>& unit_ids, RepeatOrderBatch* batch) {
+    if (clear_existing && repeats_only_order(unit, order, unit_ids, batch)) {
         return false;
     }
     const auto& queue = unit.command_queue();
@@ -2365,6 +2406,7 @@ void SimState::dispatch_due_commands() {
         const std::vector<EntityId> issue_ids = base.type == CommandType::TransportReverseLoad
                                                     ? reverse_load_units(sc.unit_ids, base)
                                                     : sc.unit_ids;
+        RepeatOrderBatch repeat_batch;
         for (auto& [uid, expanded] : expand_group_command(issue_ids, base)) {
             auto* e = entity_registry_.find(uid);
             if (!e || e->destroyed() || !e->is_unit()) continue;
@@ -2382,7 +2424,7 @@ void SimState::dispatch_due_commands() {
             }
             // Each selected unit independently replaces (fresh order) or
             // appends (queued/shift) — matching the Issue* bindings.
-            if (!issue_takes(*unit, base, sc.clear_existing, issue_ids)) {
+            if (!issue_takes(*unit, base, sc.clear_existing, issue_ids, &repeat_batch)) {
                 continue;
             }
             if (base.type != CommandType::Stop && base.serial == 0) {
@@ -2859,7 +2901,7 @@ void SimState::navigate_units(const std::vector<EntityId>& ids) {
         if (unit.is_dying() || unit.is_being_built() || unit.is_air_unit() || unit.transport_id()) {
             continue;
         }
-        unit.navigator().navigate(unit);
+        unit.navigator().navigate(unit, &prepare_move_cache_);
     }
 }
 

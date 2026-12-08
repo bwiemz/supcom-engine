@@ -21,9 +21,15 @@
 #include <unordered_map>
 #include <vector>
 
+namespace osc::map {
+class Terrain;
+}
+
 namespace osc::sim {
 
 class Entity;
+class Unit;
+enum class CommandType : u8;
 struct Fnv;
 
 class EntityRegistry {
@@ -145,15 +151,29 @@ public:
     /// what was unregistered meanwhile.
     std::vector<Entity*> units_in_radius(f32 x, f32 z, f32 radius) const;
 
+    /// Same units as units_in_radius, written into caller-owned `out` (cleared
+    /// first) to reuse its buffer across calls.
+    void units_in_radius_into(f32 x, f32 z, f32 radius, std::vector<Entity*>& out) const;
+
+    /// Same units as units_in_radius_if, written into caller-owned `out`
+    /// (cleared first) to reuse its buffer across calls.
+    template <typename F>
+    void units_in_radius_into(f32 x, f32 z, f32 radius, std::vector<Entity*>& out, F&& keep) const {
+        using Keep = std::remove_reference_t<F>;
+        units_in_radius_impl(
+            x, z, radius, out,
+            [](const Entity& e, void* ctx) { return (*static_cast<Keep*>(ctx))(e); },
+            const_cast<void*>(static_cast<const void*>(&keep)));
+    }
+
     /// units_in_radius's units that `keep` keeps, in the same ascending id
     /// order. `keep` must be a test of one unit alone, with no effect on
     /// anything: it is asked before the sort, so only the kept are sorted.
     template <typename F>
     std::vector<Entity*> units_in_radius_if(f32 x, f32 z, f32 radius, F&& keep) const {
-        using Keep = std::remove_reference_t<F>;
-        return units_in_radius_impl(
-            x, z, radius, [](const Entity& e, void* ctx) { return (*static_cast<Keep*>(ctx))(e); },
-            const_cast<void*>(static_cast<const void*>(&keep)));
+        std::vector<Entity*> result;
+        units_in_radius_into(x, z, radius, result, std::forward<F>(keep));
+        return result;
     }
 
     /// Collect entity IDs within an axis-aligned rectangle (2D, ignoring Y),
@@ -276,6 +296,57 @@ public:
     void set_tick_source(const u32* tick) { tick_ = tick; }
     u32 tick() const { return tick_ ? *tick_ : 0; }
 
+    /// Transient per-command_id holder index (live, non-destroyed units' command_queue_ only;
+    /// rally_orders_ are excluded). Used by repeats_only_order, FAVORSWATER, and order_assist_move.
+    struct CommandHolderSet {
+        struct Entry {
+            Unit* unit;
+            u32 count;
+        };
+        static constexpr size_t kLinearLimit = 8;
+        std::vector<Entry> entries;
+        std::unordered_map<Unit*, size_t>
+            index;                 // populated lazily when entries.size() > kLinearLimit
+        u32 assist_transports = 0; // AssistMove cmds on live TRANSPORTATION units
+        u32 assist_land = 0; // AssistMove cmds on live !TRANSPORTATION && MOBILE && LAND units
+        u64 version = 0;     // monotonic across registry lifetime
+
+        // Memoized FAVORSWATER group check for this command_id.
+        mutable u64 cached_version = 0;
+        mutable u64 cached_fw_epoch = 0;
+        mutable const map::Terrain* cached_terrain = nullptr;
+        mutable size_t cached_flattenings = 0;
+        mutable u32 cached_flattening_resets = 0;
+        mutable bool cached_has_water = false;
+        mutable f32 cached_water_elev = 0.0f;
+        mutable bool cached_all_water = false;
+    };
+
+    /// Live (!destroyed()) units holding `command_id` in their command_queue_, or null if none.
+    const CommandHolderSet* command_holders(u32 command_id) const;
+    u64 favors_water_epoch() const { return favors_water_epoch_; }
+    void note_favors_water_changed() const { ++favors_water_epoch_; }
+    void note_command_added(Unit& unit, u32 command_id, CommandType type) const;
+    void note_command_removed(Unit& unit, u32 command_id, CommandType type) const;
+    void bump_command_version(u32 command_id) const;
+    void invalidate_command_holders() const;
+
+    /// Registered units whose capture_target_id() == target_id (caller checks
+    /// live/dying/army/ENGINEER).
+    const std::vector<Unit*>& captors_of(EntityId target_id) const;
+    void note_capture_target_changed(Unit& unit, EntityId old_target, EntityId new_target) const;
+
+    /// Registered units with AIRSTAGINGPLATFORM, in exact unit_order_ (registry_seq_) order.
+    const std::vector<Unit*>& staging_platforms() const;
+    void note_staging_platform(Unit& unit) const;
+
+    /// Upper bound on how far any skirted unit's skirt can reach from its position.
+    f32 max_skirt_reach() const;
+    void note_skirt_reach(f32 reach) const;
+
+    /// Clear and mark dirty all derived unit indexes (e.g. after StateIO::load).
+    void invalidate_unit_indexes() const;
+
 private:
     /// Every live entity by its id: looked up, never walked (order_ is the order).
     EntityTable entities_;
@@ -351,11 +422,32 @@ private:
     /// gathers find a destroyed one until the end of the beat.
     CollisionCells cells_;
 
+    // Derived/transient unit indexes (rebuilt lazily after StateIO::load).
+    mutable std::unordered_map<u32, CommandHolderSet> command_holders_;
+    mutable bool command_holders_dirty_ = false;
+    mutable u64 next_command_holder_version_ = 1;
+    mutable u64 favors_water_epoch_ = 1;
+    mutable std::unordered_map<EntityId, std::vector<Unit*>> captors_by_target_;
+    mutable bool captors_dirty_ = false;
+    mutable std::vector<Unit*> staging_platforms_;
+    mutable bool staging_platforms_dirty_ = false;
+    mutable f32 max_skirt_reach_ = 0.0f;
+    mutable bool max_skirt_reach_dirty_ = false;
+
+    void ensure_command_holders() const;
+    void index_add_command(Unit& unit, u32 command_id, CommandType type) const;
+    void index_remove_command(Unit& unit, u32 command_id, CommandType type) const;
+    void ensure_captors() const;
+    void index_add_captor(Unit& unit, EntityId target_id) const;
+    void index_remove_captor(Unit& unit, EntityId target_id) const;
+    void ensure_staging_platforms() const;
+    void ensure_max_skirt_reach() const;
+
     bool any_unit_collider_impl(f32 x0, f32 z0, f32 x1, f32 z1, bool (*visit)(const Entity&, void*),
                                 void* ctx) const;
-    /// units_in_radius_if's gather; a null `keep` keeps every unit.
-    std::vector<Entity*> units_in_radius_impl(f32 x, f32 z, f32 radius,
-                                              bool (*keep)(const Entity&, void*), void* ctx) const;
+    /// units_in_radius_into's gather; a null `keep` keeps every unit.
+    void units_in_radius_impl(f32 x, f32 z, f32 radius, std::vector<Entity*>& out,
+                              bool (*keep)(const Entity&, void*), void* ctx) const;
     void gather_colliders(f32 x0, f32 z0, f32 x1, f32 z1, bool props,
                           std::vector<EntityId>& out) const;
     void world_to_cell(f32 wx, f32 wz, i32& cx, i32& cz) const;

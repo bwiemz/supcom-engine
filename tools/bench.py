@@ -9,9 +9,11 @@ GPU, with what they drew (src/app/render_bench.cpp, M223b). This plays the
 pinned scenarios with them and compares the reports:
 
   Scenarios: early, late (the sim; late with --grid-pathing for now), late-moho
-  (late with Moho's pathing), early-mt, late-mt (with --moho-random); render-battle, render-late,
-  render-strategic (the renderer: the pinned game saved at a tick, made once
-  per machine beside the baselines, then the scene's camera path over it).
+  (late with Moho's pathing), crowd-8ai and crowd-8ai-12k (8 AIs on SCMP_009
+  with Moho pathing, late-game crowd stress), early-mt, late-mt (with
+  --moho-random); render-battle, render-late, render-strategic (the renderer:
+  the pinned game saved at a tick, made once per machine beside the baselines,
+  then the scene's camera path over it).
 
   run <opensupcom> <report.json> [--scenario S] [--repeat N]
       Play scenario S (default: early) N times (default 1); keep the fastest
@@ -81,6 +83,29 @@ SCENARIOS: dict[str, list[str]] = {
 # (--grid-pathing): its report also counts the searches.
 SCENARIOS["late-moho"] = list(SCENARIOS["late"])
 SCENARIOS["late"] = [*SCENARIOS["late"], "--grid-pathing"]
+# Late-game crowd stress: 8 AIs on Seton's Clutch (SCMP_009) with Moho pathing.
+SCENARIOS["crowd-8ai-12k"] = [
+    "--map",
+    MAP,
+    "--ai-skirmish",
+    "--ai-armies",
+    "8",
+    "--ticks",
+    "12000",
+    "--seed",
+    "4242",
+]
+SCENARIOS["crowd-8ai"] = [
+    "--map",
+    MAP,
+    "--ai-skirmish",
+    "--ai-armies",
+    "8",
+    "--ticks",
+    "18000",
+    "--seed",
+    "4242",
+]
 # The same games with Moho's random stream (--moho-random).
 SCENARIOS["early-mt"] = [*SCENARIOS["early"], "--moho-random"]
 SCENARIOS["late-mt"] = [*SCENARIOS["late"], "--moho-random"]
@@ -421,6 +446,8 @@ def self_test() -> int:
         (run_outcome(0, False), "failed"),
         (run_outcome(-11, True), "failed"),  # a crash
         (run_outcome(SKIPPED, False), "skipped"),
+        ("crowd-8ai" in SCENARIOS and "--grid-pathing" not in SCENARIOS["crowd-8ai"], True),
+        ("crowd-8ai-12k" in SCENARIOS and "8" in SCENARIOS["crowd-8ai-12k"], True),
     ]
     failed = [i for i, (got, want) in enumerate(cases) if got != want]
     for i in failed:

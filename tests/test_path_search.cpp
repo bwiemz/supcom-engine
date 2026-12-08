@@ -452,3 +452,62 @@ TEST_CASE("A traveler gone mid-search leaves its queue, and a queue gone first l
     CHECK_FALSE(a.queued(mover));
     CHECK(b.queued(mover));
 }
+
+TEST_CASE("Intrusive PathQueue preserves FIFO order across middle/edge cancels and re-queues",
+          "[path_search]") {
+    using osc::sim::path::Traveler;
+    World w;
+    w.make_tables();
+    PathQueue q;
+    std::array<PathFinder, 5> f;
+    for (size_t i = 0; i < f.size(); ++i) {
+        w.aim(f[i], 0, {10 + static_cast<i32>(i) * 4, 10}, {240, 240});
+        q.queue(f[i]);
+    }
+    const auto order = [&] {
+        std::vector<const Traveler*> v;
+        for (const Traveler* t : q.pending()) v.push_back(t);
+        return v;
+    };
+    REQUIRE(q.pending().size() == 5);
+    CHECK(q.pending().front() == &f[0]);
+    CHECK(q.pending().back() == &f[4]);
+    for (const auto& t : f) CHECK(q.queued(t));
+
+    // Cancel middle, front, back.
+    q.cancel(f[2]);
+    CHECK_FALSE(q.queued(f[2]));
+    CHECK(order() == std::vector<const Traveler*>{&f[0], &f[1], &f[3], &f[4]});
+
+    q.cancel(f[0]);
+    CHECK_FALSE(q.queued(f[0]));
+    CHECK(q.pending().front() == &f[1]);
+
+    q.cancel(f[4]);
+    CHECK_FALSE(q.queued(f[4]));
+    CHECK(q.pending().back() == &f[3]);
+    CHECK(order() == std::vector<const Traveler*>{&f[1], &f[3]});
+
+    // Re-queue moves an already pending traveler to the back.
+    q.queue(f[1]);
+    CHECK(order() == std::vector<const Traveler*>{&f[3], &f[1]});
+
+    // Start f[3] in flight, then re-queue it: abandons active search and appends to back.
+    i32 budget = 15;
+    q.work(*w.tables, budget);
+    REQUIRE(q.search().traveler() == &f[3]);
+    CHECK(q.queued(f[3]));
+    CHECK(order() == std::vector<const Traveler*>{&f[1]});
+
+    q.queue(f[3]);
+    CHECK(q.search().traveler() == nullptr);
+    CHECK(q.queued(f[3]));
+    CHECK(order() == std::vector<const Traveler*>{&f[1], &f[3]});
+
+    // Cancel everything and confirm empty state.
+    q.cancel(f[1]);
+    q.cancel(f[3]);
+    CHECK(q.pending().empty());
+    CHECK(q.pending().front() == nullptr);
+    CHECK(q.pending().back() == nullptr);
+}

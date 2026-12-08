@@ -89,6 +89,19 @@ public:
     /// cleared), so data derived from the grid can tell it is stale.
     u64 version() const { return version_; }
 
+    /// Changes only when passability for `m`'s movement class actually changes
+    /// (e.g. a land structure does not invalidate naval labels, nor a naval
+    /// shipyard land labels).
+    u64 version_for(const MoveClass& m) const {
+        switch (m.kind) {
+        case MoveClass::Kind::Air: return 0;
+        case MoveClass::Kind::Land: return land_version_;
+        case MoveClass::Kind::Water: return water_version_;
+        case MoveClass::Kind::Amphibious: return amphibious_version_;
+        }
+        return version_;
+    }
+
 private:
     /// A cell's terrain class and water depth, from its corner points.
     void classify_cell(const Heightmap& heightmap, u32 gx, u32 gz, CellPassability& pass,
@@ -122,6 +135,9 @@ private:
     f32 max_diff_ = 0; ///< the largest height step a passable cell's edge has
     bool has_water_ = false;
     u64 version_ = 0;
+    u64 land_version_ = 0;
+    u64 water_version_ = 0;
+    u64 amphibious_version_ = 0;
 };
 
 } // namespace osc::map

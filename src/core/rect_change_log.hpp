@@ -3,7 +3,7 @@
 #include "core/types.hpp"
 
 #include <algorithm>
-#include <array>
+#include <vector>
 
 namespace osc {
 
@@ -18,6 +18,7 @@ public:
 
     /// The grid took `stamp` for a change within [x0, x1) x [z0, z1), to the layers in `layers`.
     void record(u64 stamp, i32 x0, i32 z0, i32 x1, i32 z1, u8 layers = 1) {
+        if (ring_.empty()) ring_.resize(kSize);
         Change& slot = ring_[count_ % kSize];
         if (count_ >= kSize) forgotten_ = std::max(forgotten_, slot.stamp);
         slot = {stamp, x0, z0, x1, z1, layers};
@@ -42,7 +43,7 @@ public:
         return true;
     }
 
-    static constexpr size_t kSize = 512;
+    static constexpr size_t kSize = 2048;
 
 private:
     struct Change {
@@ -50,7 +51,9 @@ private:
         i32 x0 = 0, z0 = 0, x1 = 0, z1 = 0;
         u8 layers = 0;
     };
-    std::array<Change, kSize> ring_{};
+    // Heap-backed lazily on first record() so embedding RectChangeLog inside OccupancyGrid
+    // (SimState) and Terrain keeps their sizeof small (Windows Debug default stack is 1 MB).
+    std::vector<Change> ring_;
     size_t count_ = 0;
     u64 forgotten_ = 0; ///< the newest stamp the log can no longer see past
 };

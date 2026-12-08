@@ -19,16 +19,29 @@ endif()
 # CPU (lockstep, replays). No contraction into fused multiply-adds -- GCC's
 # default outside ISO mode and Clang's within an expression; it changes the
 # rounding wherever the CPU has FMA (ARM64, x86-64 built for AVX2) -- and
-# MSVC's precise model. x86-64 uses SSE2, so there is no x87 excess
-# precision; 32-bit x86 would have it.
+# MSVC's precise model. Passed at both compile and link time so LTO codegen
+# never re-enables FMA contraction. x86-64 uses SSE2, so there is no x87
+# excess precision; 32-bit x86 would have it.
 if(MSVC)
     add_compile_options(/fp:precise)
 else()
     add_compile_options(-ffp-contract=off)
+    add_link_options(-ffp-contract=off)
 endif()
 if(CMAKE_SIZEOF_VOID_P EQUAL 4)
     message(WARNING "32-bit builds may use x87 excess precision: the sim would not be "
                     "deterministic across platforms")
+endif()
+
+# Release / RelWithDebInfo optimization: CMake's RelWithDebInfo defaults to -O2
+# on GCC/Clang (and /Ob1 on MSVC). Upgrade to -O3 while keeping -g so profiles
+# and crash backtraces retain full DWARF symbolication.
+if(MSVC)
+    foreach(_osc_var IN ITEMS CMAKE_C_FLAGS_RELWITHDEBINFO CMAKE_CXX_FLAGS_RELWITHDEBINFO)
+        string(REPLACE "/Ob1" "/Ob2" ${_osc_var} "${${_osc_var}}")
+    endforeach()
+else()
+    add_compile_options($<$<OR:$<CONFIG:RelWithDebInfo>,$<CONFIG:Release>>:-O3>)
 endif()
 
 add_library(osc_warnings INTERFACE)
@@ -59,3 +72,64 @@ if(OSC_SANITIZE)
         message(STATUS "Sanitizers enabled: ${_osc_sanitizers}")
     endif()
 endif()
+
+# Link-Time Optimization (LTO on GCC/MSVC, ThinLTO on Clang) for Release and
+# RelWithDebInfo. Targets that rely on -fno-strict-aliasing (osc_fdlibm) opt
+# out via INTERPROCEDURAL_OPTIMIZATION FALSE.
+option(OSC_LTO "Enable Link-Time Optimization (LTO/ThinLTO) for Release/RelWithDebInfo" ON)
+if(OSC_LTO AND NOT OSC_SANITIZE)
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT _osc_ipo_supported OUTPUT _osc_ipo_error)
+    if(_osc_ipo_supported)
+        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO ON)
+        if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            add_link_options($<$<OR:$<CONFIG:RelWithDebInfo>,$<CONFIG:Release>>:-flto=auto>)
+        endif()
+        message(STATUS "LTO enabled for Release/RelWithDebInfo")
+    else()
+        message(STATUS "OSC_LTO requested but IPO not supported: ${_osc_ipo_error}")
+    endif()
+endif()
+
+# Optional Profile-Guided Optimization (PGO).
+set(OSC_PGO_GENERATE "" CACHE PATH
+    "Directory for PGO instrumentation profiles (non-empty enables profile generation)")
+set(OSC_PGO_USE "" CACHE PATH
+    "Profile directory (GCC) or merged .profdata/.pgd file (Clang/MSVC) for PGO use")
+if(OSC_PGO_GENERATE AND OSC_PGO_USE)
+    message(FATAL_ERROR "OSC_PGO_GENERATE and OSC_PGO_USE are mutually exclusive")
+endif()
+if(OSC_PGO_GENERATE)
+    if(MSVC)
+        add_compile_options(/GL)
+        add_link_options(/LTCG "/GENPROFILE:PGD=${OSC_PGO_GENERATE}/opensupcom.pgd")
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        add_compile_options("-fprofile-generate=${OSC_PGO_GENERATE}")
+        add_link_options("-fprofile-generate=${OSC_PGO_GENERATE}")
+    else()
+        add_compile_options("-fprofile-generate=${OSC_PGO_GENERATE}" -fprofile-update=atomic)
+        add_link_options("-fprofile-generate=${OSC_PGO_GENERATE}")
+    endif()
+    message(STATUS "PGO profile generation enabled -> ${OSC_PGO_GENERATE}")
+elseif(OSC_PGO_USE)
+    if(MSVC)
+        add_compile_options(/GL)
+        add_link_options(/LTCG "/USEPROFILE:PGD=${OSC_PGO_USE}")
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        add_compile_options("-fprofile-use=${OSC_PGO_USE}"
+                            -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date)
+        add_link_options("-fprofile-use=${OSC_PGO_USE}")
+    else()
+        add_compile_options("-fprofile-use=${OSC_PGO_USE}" -fprofile-correction -Wno-missing-profile)
+        add_link_options("-fprofile-use=${OSC_PGO_USE}")
+    endif()
+    message(STATUS "PGO optimization enabled <- ${OSC_PGO_USE}")
+endif()
+
+# Compile-time gate for lua_lock(L) cross-thread check (OE-134): active in
+# Debug and sanitizer builds by default, compiled out in Release/RelWithDebInfo
+# unless explicitly overridden with -DOSC_LUA_THREAD_CHECK=ON.
+set(OSC_LUA_THREAD_CHECK "AUTO" CACHE STRING
+    "Enable Lua cross-thread lua_lock check (AUTO=Debug/Sanitizers only, ON, OFF)")
+set_property(CACHE OSC_LUA_THREAD_CHECK PROPERTY STRINGS AUTO ON OFF)

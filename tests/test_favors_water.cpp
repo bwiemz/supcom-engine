@@ -10,6 +10,7 @@
 #include "sim/game_setup.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/sim_state.hpp"
+#include "sim/state_io.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
 #include "sim/weapon.hpp"
@@ -309,4 +310,70 @@ TEST_CASE("FAF's Unit:ForceAltFootprint sets and clears the forced alt footprint
     CHECK(u->footprint().min_water_depth == 1.5f);
     REQUIRE(w.state.do_string("made:ForceAltFootprint(false)").ok());
     CHECK(u->footprint().caps == (oc::kLand | oc::kWater));
+}
+
+TEST_CASE("FAVORSWATER group cache invalidates on dying, front-order change, terrain flatten, and "
+          "StateIO load",
+          "[favorswater][save]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    sea(sim);
+
+    // >8 units sharing command_id 77: all on water, bound for water -> alt footprint.
+    std::vector<Unit*> group;
+    for (int i = 0; i < 10; ++i) {
+        Unit* u = salem(sim, 20.0f, 15.0f + static_cast<f32>(i * 6));
+        u->push_command(move_to({40.0f, 0.0f, 15.0f + static_cast<f32>(i * 6)}, 77), true);
+        group.push_back(u);
+    }
+    // Add one unit on land with the same order: whole group falls back to main footprint.
+    Unit* straggler = salem(sim, 64.0f, 20.0f);
+    straggler->push_command(move_to({40.0f, 0.0f, 20.0f}, 77), true);
+    sim.tick();
+    CHECK(group.front()->footprint().caps == (oc::kLand | oc::kWater));
+
+    // Once straggler starts dying, cache invalidates and the remaining water group switches to alt.
+    straggler->begin_dying();
+    for (Unit* u : group) {
+        u->push_command(move_to({40.0f, 0.0f, u->position().z}, 77), true);
+    }
+    sim.tick();
+    for (const Unit* u : group) {
+        CHECK(u->footprint().caps == oc::kWater);
+    }
+
+    // Front-order change on a single holder: unit 0 has [land(99), water(88)], others have
+    // water(88).
+    Unit* a = salem(sim, 20.0f, 100.0f);
+    Unit* b = salem(sim, 20.0f, 110.0f);
+    a->push_command(move_to({64.0f, 0.0f, 20.0f}, 99), true);
+    a->push_command(move_to({40.0f, 0.0f, 100.0f}, 88), false);
+    b->push_command(move_to({40.0f, 0.0f, 110.0f}, 88), true);
+    sim.tick();
+    CHECK(b->footprint().caps == (oc::kLand | oc::kWater));
+
+    // Popping a's land front order leaves 88 at the front -> cache invalidates and b takes water.
+    auto ctx = sim.sim_context();
+    a->remove_command(99, ctx);
+    b->push_command(move_to({42.0f, 0.0f, 110.0f}, 88), true);
+    sim.tick();
+    CHECK(b->footprint().caps == oc::kWater);
+
+    // Raising the destination terrain above water invalidates the cached result.
+    REQUIRE(sim.flatten_map_rect(38, 106, 8, 8, kWater + 3.0f));
+    b->push_command(move_to({43.0f, 0.0f, 110.0f}, 88), true);
+    sim.tick();
+    CHECK(b->footprint().caps == (oc::kLand | oc::kWater));
+
+    // StateIO save/load round-trip rebuilds command_holders_ cleanly.
+    const auto bytes = osc::sim::save_sim_state(sim);
+    LuaGuard g2;
+    SimState loaded(g2.L, nullptr);
+    sea(loaded);
+    REQUIRE(osc::sim::load_sim_state(loaded, bytes).empty());
+    loaded.tick();
+    auto* loaded_first =
+        static_cast<Unit*>(loaded.entity_registry().find(group.front()->entity_id()));
+    REQUIRE(loaded_first != nullptr);
+    CHECK(loaded_first->footprint().caps == oc::kWater);
 }

@@ -139,6 +139,7 @@ void Unit::insert_command(UnitCommand cmd) {
         return;
     }
     if (at == command_queue_.begin() && at->begun) {
+        on_command_removed(at->command_id, at->type, true);
         std::swap(cmd.command_id, at->command_id);
         std::swap(cmd.serial, at->serial);
         std::swap(cmd.count, at->count);
@@ -146,6 +147,7 @@ void Unit::insert_command(UnitCommand cmd) {
         if (at->work_order == 0) {
             at->work_order = cmd.command_id;
         }
+        on_command_added(*at, true);
         command_queue_.insert(std::next(command_queue_.begin()), std::move(cmd));
     } else {
         command_queue_.insert(at, std::move(cmd));
@@ -506,6 +508,104 @@ OccupancyRect Unit::skirt_cells() const {
             static_cast<i32>(std::ceil(z0 + skirt_size_z()))};
 }
 
+f32 Unit::skirt_reach() const {
+    const f32 fx = std::max(std::fabs(footprint_size_x()), std::fabs(skirt_size_x()));
+    const f32 fz = std::max(std::fabs(footprint_size_z()), std::fabs(skirt_size_z()));
+    const f32 rx = fx * 0.5f + std::fabs(skirt_offset_x()) + std::fabs(skirt_size_x()) + 2.0f;
+    const f32 rz = fz * 0.5f + std::fabs(skirt_offset_z()) + std::fabs(skirt_size_z()) + 2.0f;
+    return std::max(rx, rz);
+}
+
+void Unit::on_command_added(const UnitCommand& cmd, bool front_changed) {
+    if (destroyed()) return;
+    const EntityRegistry* reg = registry();
+    if (!reg) return;
+    reg->note_command_added(*this, cmd.command_id, cmd.type);
+    if (front_changed) {
+        static const CategoryName kFavorsWater{"FAVORSWATER"};
+        if (has_category(kFavorsWater)) {
+            for (const UnitCommand& c : command_queue_) {
+                if (c.command_id != cmd.command_id) {
+                    reg->bump_command_version(c.command_id);
+                }
+            }
+        }
+    }
+}
+
+void Unit::on_command_removed(u32 cmd_id, CommandType type, bool front_changed) {
+    if (destroyed()) return;
+    const EntityRegistry* reg = registry();
+    if (!reg) return;
+    reg->note_command_removed(*this, cmd_id, type);
+    if (front_changed) {
+        static const CategoryName kFavorsWater{"FAVORSWATER"};
+        if (has_category(kFavorsWater)) {
+            for (const UnitCommand& c : command_queue_) {
+                reg->bump_command_version(c.command_id);
+            }
+        }
+    }
+}
+
+void Unit::on_commands_clearing() {
+    if (destroyed()) return;
+    const EntityRegistry* reg = registry();
+    if (!reg) return;
+    for (const UnitCommand& c : command_queue_) {
+        reg->note_command_removed(*this, c.command_id, c.type);
+    }
+}
+
+void Unit::on_category_added(u32 cat_id) {
+    const EntityRegistry* reg = registry();
+    if (!reg) return;
+    static const CategoryName kStaging{"AIRSTAGINGPLATFORM"};
+    static const CategoryName kFactory{"FACTORY"};
+    static const CategoryName kFavorsWater{"FAVORSWATER"};
+    static const CategoryName kTransportation{"TRANSPORTATION"};
+    static const CategoryName kMobile{"MOBILE"};
+    static const CategoryName kLand{"LAND"};
+    if (cat_id == kStaging.id) {
+        reg->note_staging_platform(*this);
+    } else if (cat_id == kFactory.id) {
+        reg->note_skirt_reach(skirt_reach());
+    } else if (cat_id == kFavorsWater.id) {
+        if (!destroyed() && !command_queue_.empty()) {
+            for (const UnitCommand& c : command_queue_) {
+                reg->bump_command_version(c.command_id);
+            }
+        }
+    } else if (cat_id == kTransportation.id || cat_id == kMobile.id || cat_id == kLand.id) {
+        if (!destroyed() && !command_queue_.empty()) {
+            reg->invalidate_command_holders();
+        }
+    }
+}
+
+void Unit::note_command_edited() {
+    if (const EntityRegistry* reg = registry()) {
+        reg->note_favors_water_changed();
+    }
+}
+
+void Unit::note_skirt_changed() {
+    const EntityRegistry* reg = registry();
+    if (!reg) return;
+    if (reserves_skirt() || skirt_size_x_ != 0 || skirt_size_z_ != 0) {
+        reg->note_skirt_reach(skirt_reach());
+    }
+}
+
+void Unit::set_capture_target_id(EntityId id) {
+    const EntityId old_id = std::exchange(capture_target_id_, id);
+    if (old_id != id) {
+        if (const EntityRegistry* reg = registry()) {
+            reg->note_capture_target_changed(*this, old_id, id);
+        }
+    }
+}
+
 // --- Adjacency helpers ---
 
 namespace {
@@ -625,6 +725,16 @@ void Unit::fire_adjacency_callbacks(SimState& sim, lua_State* L) {
 void Unit::begin_dying() {
     if (dying_) return;
     dying_ = true;
+    if (!destroyed() && !command_queue_.empty()) {
+        static const CategoryName kFavorsWater{"FAVORSWATER"};
+        if (has_category(kFavorsWater)) {
+            if (const EntityRegistry* reg = registry()) {
+                for (const UnitCommand& c : command_queue_) {
+                    reg->bump_command_version(c.command_id);
+                }
+            }
+        }
+    }
     needs_kill_cleanup_ = true;
     set_do_not_target(true);
     economy_.consumption_mass = 0;
@@ -1503,7 +1613,8 @@ bool Unit::motion_tick(f64 dt, SimContext& ctx) {
         // ground it won't fit back, as the drive does: it stops there, and
         // is pushed back toward where it was.
         const Vector3& now = pending_position();
-        if (moho && ctx.sim->footprint_fits_at(footprint(), now.x, now.z) == 0 &&
+        if (moho && (now.x != was.x || now.z != was.z) &&
+            ctx.sim->footprint_fits_at(footprint(), now.x, now.z) == 0 &&
             ctx.sim->footprint_fits_at(footprint(), was.x, was.z) != 0) {
             Vector3 back{was.x - now.x, 0, was.z - now.z};
             set_position(was);
@@ -2834,7 +2945,7 @@ bool Unit::start_capture(const UnitCommand& cmd, EntityRegistry& registry, lua_S
     economy_.capture_mass = mass_rate / SimState::SECONDS_PER_TICK;
     economy_.capture_request = {};
     economy_.capture_request.ask(mass_rate, energy_rate);
-    capture_target_id_ = target_id;
+    set_capture_target_id(target_id);
     ++target_unit->captor_count_;
 
     spdlog::info("start_capture: entity #{} capturing #{} ({} ticks, {:.1f} energy, {:.1f} mass; "
@@ -2895,7 +3006,8 @@ bool Unit::progress_capture(EntityRegistry& registry, lua_State* L, bool paid) {
 
 void Unit::stop_capturing(lua_State* L, EntityRegistry& registry) {
     // Cleared before any script runs (one may end it again)
-    const EntityId target_id = std::exchange(capture_target_id_, EntityId());
+    const EntityId target_id = capture_target_id_;
+    set_capture_target_id(EntityId());
     capture_ticks_ = 0;
     capture_progress_ = 0;
     economy_.capture_energy = 0;

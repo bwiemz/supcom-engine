@@ -8,6 +8,7 @@
 #include <vulkan/vulkan.h>
 
 #include <array>
+#include <optional>
 #include <vector>
 
 namespace osc::map {
@@ -78,14 +79,23 @@ public:
     const RuntimeDecals& decals() const { return decals_; }
     /// The splats this frame draws.
     u32 splat_count() const { return splat_count_; }
+    /// Gathered terrain indices for the current live decals.
+    const std::vector<u32>& gathered_indices() const { return indices_; }
+    /// Cumulative number of decals freshly gathered (excludes reused survivors).
+    u64 gathered_decals_total() const { return gathered_decals_total_; }
 
     /// HighFidelityTerrain's kMaxSplatsPerFrame.
     static constexpr u32 kMaxSplats = 2500;
     static constexpr u32 FRAMES_IN_FLIGHT = 2;
 
 private:
-    /// A decal's triangles and matrix, gathered when the decals change.
+    /// A decal's triangles and matrix, gathered once when the decal appears.
     struct Gathered {
+        u32 id = 0;
+        map::DecalType type = map::DecalType::Albedo;
+        f32 pos_x = 0, pos_z = 0;
+        f32 scale_x = 0, scale_z = 0;
+        f32 rotation_y = 0;
         f32 u[4] = {};
         f32 v[4] = {};
         f32 mid_x = 0, mid_z = 0;
@@ -98,6 +108,9 @@ private:
         u32 first_vertex = 0, vertex_count = 0;
     };
 
+    static bool same_decal_geometry(const Gathered& g, const RuntimeDecals::Decal& d);
+    void gather_one(const RuntimeDecals::Decal& d, const TerrainMesh& mesh, TextureCache& textures,
+                    Gathered& g, std::vector<u32>& out_indices);
     void gather(const TerrainMesh& mesh, TextureCache& textures);
     void upload_indices(u32 fi);
     void build_splats(const map::Terrain& terrain, const std::array<f32, 16>& view,
@@ -113,7 +126,13 @@ private:
     RuntimeDecals decals_;
     std::vector<Gathered> gathered_; ///< per decals_.decals()
     std::vector<u32> indices_;
+    std::vector<Gathered> scratch_gathered_;
+    std::vector<u32> scratch_indices_;
     u32 gathered_generation_ = ~0u;
+    std::optional<u32> last_tick_;
+    const map::Terrain* last_terrain_ = nullptr;
+    const TerrainMesh* last_mesh_ = nullptr;
+    u64 gathered_decals_total_ = 0;
     std::vector<DecalDraw> decal_draws_;
 
     AllocatedBuffer index_buf_[FRAMES_IN_FLIGHT] = {};

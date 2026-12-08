@@ -18,6 +18,7 @@
 #include "sim/path_search.hpp"
 
 #include <limits>
+#include <span>
 #include <vector>
 
 namespace osc::sim::path {
@@ -93,7 +94,7 @@ public:
     f32 target_x() const;
     f32 target_z() const;
     /// The path ahead, the target first once it has one.
-    const std::vector<Cell>& path() const { return path_; }
+    std::span<const Cell> path() const { return std::span<const Cell>(path_).subspan(path_head_); }
     bool cell_in_goal(Cell c) const;
     PathFinder& finder() { return finder_; }
     const PathFinder& finder() const { return finder_; }
@@ -119,6 +120,16 @@ private:
     void request_continuation(i32 mode);
     void queue_search(SearchType type);
 
+    bool path_empty() const { return path_head_ >= path_.size(); }
+    size_t path_size() const { return path_.size() - path_head_; }
+    Cell path_at(size_t i) const { return path_[path_head_ + i]; }
+    Cell path_back() const { return path_.back(); }
+    void clear_path() {
+        path_.clear();
+        path_head_ = 0;
+    }
+    void prepend_cells(const Cell* data, size_t count);
+
     PathFinder finder_;
     blueprints::Footprint footprint_;
     bool on_water_ = false;
@@ -131,6 +142,7 @@ private:
     State state_ = State::Idle;
     NavGoal goal_;
     std::vector<Cell> path_;
+    size_t path_head_ = 0;
     Cell current_;
     Cell target_;
     u32 last_blocked_cell_ = 0; ///< packed; 0 none

@@ -6,8 +6,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -17,12 +20,12 @@ namespace osc {
 /// Per-zone accumulated statistics over a sliding window.
 struct ProfileZoneStats {
     const char* name = "";
-    f64 last_us = 0;        // most recent sample (microseconds)
-    f64 avg_us = 0;         // rolling average
-    f64 min_us = 1e12;      // min over window
-    f64 max_us = 0;         // max over window
-    u32 call_count = 0;     // calls this frame
-    u32 depth = 0;          // nesting depth (for display indentation)
+    f64 last_us = 0;    // most recent sample (microseconds)
+    f64 avg_us = 0;     // rolling average
+    f64 min_us = 1e12;  // min over window
+    f64 max_us = 0;     // max over window
+    u32 call_count = 0; // calls this frame
+    u32 depth = 0;      // nesting depth (for display indentation)
     // Since enabling: what a whole run's report sums
     f64 total_us = 0;
     f64 total_self_us = 0; // of total_us, outside the zones within it
@@ -30,6 +33,15 @@ struct ProfileZoneStats {
     f64 worst_frame_us = 0; // the most this zone took in one frame
     u64 worst_frame = 0;    // which frame that was (counting from 1)
     u64 slow_frames = 0;    // frames it took over kSlowFrameUs in
+};
+
+/// One zone's timing within a single completed frame / tick.
+struct ProfileFrameZone {
+    const char* name = "";
+    f64 elapsed_us = 0;
+    f64 self_us = 0;
+    u32 call_count = 0;
+    u32 depth = 0;
 };
 
 /// Lightweight performance profiler with scoped timers and per-zone stats.
@@ -40,11 +52,14 @@ struct ProfileZoneStats {
 ///   { PROFILE_ZONE("Render"); ... }
 ///   Profiler::instance().end_frame();
 ///
-/// Stats are accumulated in a ring buffer for rolling averages.
+/// Each thread keeps its own private zone stack (so SimThread and worker
+/// threads record zones concurrently without disturbing the owner thread);
+/// non-owner samples are drained and merged cleanly on end_frame() /
+/// flush_threads(). Stats are accumulated in a ring buffer for rolling averages.
 class Profiler {
 public:
-    static constexpr u32 HISTORY_SIZE = 120;  // ~2 seconds at 60fps
-    static constexpr u32 MAX_ZONES = 64;
+    static constexpr u32 HISTORY_SIZE = 120; // ~2 seconds at 60fps
+    static constexpr u32 MAX_ZONES = 256;
     /// A frame slower than this is a hitch at 60 fps (two frames' time).
     static constexpr f64 kSlowFrameUs = 33'000;
 
@@ -53,25 +68,34 @@ public:
         return s_instance;
     }
 
-    /// Its zones are the enabling thread's (the main one): a zone another
-    /// thread runs (the sim's, OE-134) isn't counted, as it would race on
-    /// the frame's samples.
+    /// Enable or disable profiling. The calling thread becomes the frame
+    /// owner (calls begin_frame / end_frame); other threads (e.g. SimThread)
+    /// record concurrently into per-thread buffers merged on end_frame().
     void set_enabled(bool e) {
-        enabled_ = e;
-        owner_ = std::this_thread::get_id();
+        if (e) {
+            owner_buf_.store(current_thread_buffer(), std::memory_order_release);
+            enabled_.store(true, std::memory_order_release);
+        } else {
+            enabled_.store(false, std::memory_order_release);
+            if (current_thread_buffer() == owner_buf_.load(std::memory_order_acquire)) {
+                flush_threads();
+            }
+        }
     }
-    bool enabled() const { return enabled_; }
+    bool enabled() const { return enabled_.load(std::memory_order_relaxed); }
 
     /// Call at the start of each frame to reset per-frame accumulators.
     void begin_frame() {
-        if (!enabled_) return;
+        if (!enabled_.load(std::memory_order_relaxed)) return;
         frame_zone_count_ = 0;
-        depth_ = 0;
+        ThreadBuffer* buf = current_thread_buffer();
+        if (buf->stack_depth == 0) buf->depth = 0;
     }
 
-    /// Call at the end of each frame to commit samples to the ring buffer.
+    /// Call at the end of each frame to merge off-thread samples and commit to
+    /// the ring buffer.
     void end_frame() {
-        if (!enabled_) return;
+        if (!enabled_.load(std::memory_order_relaxed)) return;
         frame_count_++;
 
         // Compute frame total
@@ -87,97 +111,80 @@ public:
         frame_start_ = frame_end;
         frame_start_valid_ = true;
 
+        // Merge samples recorded concurrently on non-owner threads (e.g. SimThread).
+        drain_worker_buffers_into(frame_zones_, frame_zone_count_);
+
+        // Preserve this frame's committed zone breakdown (for slow-tick spike dumps).
+        last_frame_zone_count_ = frame_zone_count_;
+        for (u32 i = 0; i < frame_zone_count_; ++i) last_frame_zones_[i] = frame_zones_[i];
+
         // Commit zone samples
         for (u32 i = 0; i < frame_zone_count_; ++i) {
-            auto& sample = frame_zones_[i];
-            // Find or create persistent zone
-            i32 idx = find_or_create_zone(sample.name);
-            if (idx < 0) continue;
-
-            auto& zone = zones_[idx];
-            zone.depth = sample.depth;
-            zone.last_us = sample.elapsed_us;
-            zone.call_count = sample.call_count;
-            zone.total_us += sample.elapsed_us;
-            zone.total_self_us += sample.self_us;
-            zone.total_calls += sample.call_count;
-            if (sample.elapsed_us > zone.worst_frame_us) {
-                zone.worst_frame_us = sample.elapsed_us;
-                zone.worst_frame = frame_count_;
-            }
-            if (sample.elapsed_us > kSlowFrameUs) zone.slow_frames++;
-
-            // Update history ring buffer
-            auto& hist = zone_history_[idx];
-            hist[history_index_] = sample.elapsed_us;
-
-            // Recompute rolling stats
-            f64 sum = 0, mn = 1e12, mx = 0;
-            u32 valid_count = 0;
-            u32 window = std::min(frame_count_, HISTORY_SIZE);
-            for (u32 j = 0; j < window; ++j) {
-                u32 hi = (history_index_ + HISTORY_SIZE - j) % HISTORY_SIZE;
-                f64 v = hist[hi];
-                if (v >= 0) {
-                    sum += v;
-                    mn = std::min(mn, v);
-                    mx = std::max(mx, v);
-                    valid_count++;
-                }
-            }
-            zone.avg_us = valid_count > 0 ? sum / valid_count : 0;
-            zone.min_us = valid_count > 0 ? mn : 0;
-            zone.max_us = mx;
+            commit_zone_sample(frame_zones_[i], true);
         }
 
         history_index_ = (history_index_ + 1) % HISTORY_SIZE;
     }
 
-    /// Start timing a named zone (typically called via PROFILE_ZONE macro).
-    void push_zone(const char* name) {
-        if (!enabled_ || std::this_thread::get_id() != owner_) return;
-        if (stack_depth_ >= MAX_STACK) return;
+    /// Merge any pending off-thread zone samples into persistent totals
+    /// without advancing the frame counter.
+    void flush_threads() {
+        ProfileFrameZone drained[MAX_ZONES];
+        u32 drained_count = 0;
+        drain_worker_buffers_into(drained, drained_count);
+        for (u32 i = 0; i < drained_count; ++i) {
+            commit_zone_sample(drained[i], false);
+        }
+    }
 
-        stack_[stack_depth_] = {name, clock::now(), depth_, 0.0};
-        stack_depth_++;
-        depth_++;
+    /// Start timing a named zone (typically called via PROFILE_ZONE macro).
+    /// Returns true if a stack entry was pushed and must be paired with pop_zone().
+    bool push_zone(const char* name) {
+        if (!enabled_.load(std::memory_order_acquire)) return false;
+        ThreadBuffer* buf = current_thread_buffer();
+        if (buf->stack_depth >= MAX_STACK) return false;
+
+        buf->stack[buf->stack_depth] = {name, clock::now(), buf->depth, 0.0};
+        buf->stack_depth++;
+        buf->depth++;
+        return true;
     }
 
     /// End timing the current zone.
     void pop_zone() {
-        if (!enabled_ || std::this_thread::get_id() != owner_ || stack_depth_ == 0) return;
+        ThreadBuffer* buf = current_thread_buffer();
+        if (buf->stack_depth == 0) return;
 
-        stack_depth_--;
-        auto& entry = stack_[stack_depth_];
-        f64 elapsed = to_us(clock::now() - entry.start);
-        depth_ = entry.depth;
+        buf->stack_depth--;
+        auto& entry = buf->stack[buf->stack_depth];
+        buf->depth = entry.depth;
+        if (!enabled_.load(std::memory_order_relaxed)) return;
+
+        const f64 elapsed = to_us(clock::now() - entry.start);
         // Its own time: less what the zones within it took (self time, what
         // a ranking of costs sums without counting a nested zone twice)
         const f64 self = elapsed - entry.child_us;
-        if (stack_depth_ > 0) stack_[stack_depth_ - 1].child_us += elapsed;
+        if (buf->stack_depth > 0) buf->stack[buf->stack_depth - 1].child_us += elapsed;
 
-        // Accumulate into frame zones
-        i32 fz = find_frame_zone(entry.name);
-        if (fz >= 0) {
-            frame_zones_[fz].elapsed_us += elapsed;
-            frame_zones_[fz].self_us += self;
-            frame_zones_[fz].call_count++;
-        } else if (frame_zone_count_ < MAX_ZONES) {
-            auto& z = frame_zones_[frame_zone_count_++];
-            z.name = entry.name;
-            z.elapsed_us = elapsed;
-            z.self_us = self;
-            z.call_count = 1;
-            z.depth = entry.depth;
+        if (buf == owner_buf_.load(std::memory_order_acquire)) {
+            accumulate_zone(frame_zones_, frame_zone_count_, entry.name, elapsed, self, 1,
+                            entry.depth);
+        } else {
+            std::lock_guard<std::mutex> lock(buf->mutex);
+            accumulate_zone(buf->pending, buf->pending_count, entry.name, elapsed, self, 1,
+                            entry.depth);
         }
     }
 
     /// Get all active zone stats (for overlay display or log output).
     const ProfileZoneStats* zone_stats() const { return zones_; }
+    /// Zones committed by the most recent end_frame() (owner + merged workers).
+    const ProfileFrameZone* last_frame_zones() const { return last_frame_zones_; }
+    u32 last_frame_zone_count() const { return last_frame_zone_count_; }
     /// This frame's time so far in zone `name`, in microseconds (0 when it
     /// hasn't run): the render benchmark reads it before the frame ends.
     f64 frame_zone_us(const char* name) const {
-        const i32 i = find_frame_zone(name);
+        const i32 i = find_zone_in(frame_zones_, frame_zone_count_, name);
         return i >= 0 ? frame_zones_[i].elapsed_us : 0.0;
     }
     u32 zone_count() const { return persistent_zone_count_; }
@@ -263,25 +270,137 @@ private:
         f64 child_us; ///< what the zones within it have taken so far
     };
 
-    struct FrameZone {
-        const char* name = "";
-        f64 elapsed_us = 0;
-        f64 self_us = 0;
-        u32 call_count = 0;
+    static constexpr u32 MAX_STACK = 32;
+
+    /// Per-thread zone stack and pending samples (owned by Profiler so worker
+    /// threads exiting before end_frame() never leave dangling pointers).
+    struct ThreadBuffer {
         u32 depth = 0;
+        u32 stack_depth = 0;
+        StackEntry stack[MAX_STACK] = {};
+        std::mutex mutex;
+        ProfileFrameZone pending[MAX_ZONES] = {};
+        u32 pending_count = 0;
     };
 
-    static constexpr u32 MAX_STACK = 16;
+    ThreadBuffer* current_thread_buffer() {
+        thread_local ThreadBuffer* tls_buf = nullptr;
+        thread_local Profiler* tls_owner = nullptr;
+        if (tls_buf && tls_owner == this) return tls_buf;
+        auto buf = std::make_unique<ThreadBuffer>();
+        ThreadBuffer* raw = buf.get();
+        {
+            std::lock_guard<std::mutex> lock(threads_mutex_);
+            threads_.push_back(std::move(buf));
+        }
+        tls_buf = raw;
+        tls_owner = this;
+        return raw;
+    }
 
-    bool enabled_ = false;
-    std::thread::id owner_;
-    u32 depth_ = 0;
-    u32 stack_depth_ = 0;
-    StackEntry stack_[MAX_STACK] = {};
+    static i32 find_zone_in(const ProfileFrameZone* zones, u32 count, const char* name) {
+        for (u32 i = 0; i < count; ++i) {
+            if (zones[i].name == name || std::strcmp(zones[i].name, name) == 0)
+                return static_cast<i32>(i);
+        }
+        return -1;
+    }
+
+    static void accumulate_zone(ProfileFrameZone* zones, u32& count, const char* name, f64 elapsed,
+                                f64 self, u32 calls, u32 depth) {
+        const i32 fz = find_zone_in(zones, count, name);
+        if (fz >= 0) {
+            zones[fz].elapsed_us += elapsed;
+            zones[fz].self_us += self;
+            zones[fz].call_count += calls;
+        } else if (count < MAX_ZONES) {
+            auto& z = zones[count++];
+            z.name = name;
+            z.elapsed_us = elapsed;
+            z.self_us = self;
+            z.call_count = calls;
+            z.depth = depth;
+        }
+    }
+
+    void drain_worker_buffers_into(ProfileFrameZone* dst, u32& dst_count) {
+        const ThreadBuffer* owner = owner_buf_.load(std::memory_order_acquire);
+        std::vector<ThreadBuffer*> workers;
+        {
+            std::lock_guard<std::mutex> lock(threads_mutex_);
+            workers.reserve(threads_.size());
+            for (const auto& up : threads_) {
+                if (up.get() != owner) workers.push_back(up.get());
+            }
+        }
+        ProfileFrameZone scratch[MAX_ZONES];
+        for (ThreadBuffer* buf : workers) {
+            u32 n = 0;
+            {
+                std::lock_guard<std::mutex> lock(buf->mutex);
+                n = buf->pending_count;
+                for (u32 i = 0; i < n; ++i) scratch[i] = buf->pending[i];
+                buf->pending_count = 0;
+            }
+            for (u32 i = 0; i < n; ++i) {
+                accumulate_zone(dst, dst_count, scratch[i].name, scratch[i].elapsed_us,
+                                scratch[i].self_us, scratch[i].call_count, scratch[i].depth);
+            }
+        }
+    }
+
+    void commit_zone_sample(const ProfileFrameZone& sample, bool update_history) {
+        i32 idx = find_or_create_zone(sample.name);
+        if (idx < 0) return;
+
+        auto& zone = zones_[idx];
+        zone.depth = sample.depth;
+        zone.last_us = sample.elapsed_us;
+        zone.call_count = sample.call_count;
+        zone.total_us += sample.elapsed_us;
+        zone.total_self_us += sample.self_us;
+        zone.total_calls += sample.call_count;
+        if (sample.elapsed_us > zone.worst_frame_us) {
+            zone.worst_frame_us = sample.elapsed_us;
+            zone.worst_frame = frame_count_;
+        }
+        if (sample.elapsed_us > kSlowFrameUs) zone.slow_frames++;
+
+        if (!update_history) return;
+
+        auto& hist = zone_history_[idx];
+        hist[history_index_] = sample.elapsed_us;
+
+        f64 sum = 0, mn = 1e12, mx = 0;
+        u32 valid_count = 0;
+        u32 window = std::min(frame_count_, HISTORY_SIZE);
+        for (u32 j = 0; j < window; ++j) {
+            u32 hi = (history_index_ + HISTORY_SIZE - j) % HISTORY_SIZE;
+            f64 v = hist[hi];
+            if (v >= 0) {
+                sum += v;
+                mn = std::min(mn, v);
+                mx = std::max(mx, v);
+                valid_count++;
+            }
+        }
+        zone.avg_us = valid_count > 0 ? sum / valid_count : 0;
+        zone.min_us = valid_count > 0 ? mn : 0;
+        zone.max_us = mx;
+    }
+
+    std::atomic<bool> enabled_{false};
+    std::atomic<ThreadBuffer*> owner_buf_{nullptr};
+    std::mutex threads_mutex_;
+    std::vector<std::unique_ptr<ThreadBuffer>> threads_;
 
     // Per-frame accumulation (reset each begin_frame)
-    FrameZone frame_zones_[MAX_ZONES] = {};
+    ProfileFrameZone frame_zones_[MAX_ZONES] = {};
     u32 frame_zone_count_ = 0;
+
+    // Last committed frame's zones (for slow-tick spike dumps)
+    ProfileFrameZone last_frame_zones_[MAX_ZONES] = {};
+    u32 last_frame_zone_count_ = 0;
 
     // Persistent zone stats
     ProfileZoneStats zones_[MAX_ZONES] = {};
@@ -300,17 +419,9 @@ private:
     u64 timed_frames_ = 0;
     u64 slow_frames_ = 0;
 
-    i32 find_frame_zone(const char* name) const {
-        for (u32 i = 0; i < frame_zone_count_; ++i) {
-            if (std::strcmp(frame_zones_[i].name, name) == 0)
-                return static_cast<i32>(i);
-        }
-        return -1;
-    }
-
     i32 find_or_create_zone(const char* name) {
         for (u32 i = 0; i < persistent_zone_count_; ++i) {
-            if (std::strcmp(zones_[i].name, name) == 0)
+            if (zones_[i].name == name || std::strcmp(zones_[i].name, name) == 0)
                 return static_cast<i32>(i);
         }
         if (persistent_zone_count_ < MAX_ZONES) {
@@ -325,8 +436,15 @@ private:
 
 /// RAII scoped timer that pushes/pops a profiler zone.
 struct ProfileScope {
-    ProfileScope(const char* name) { Profiler::instance().push_zone(name); }
-    ~ProfileScope() { Profiler::instance().pop_zone(); }
+    explicit ProfileScope(const char* name) : active_(Profiler::instance().push_zone(name)) {}
+    ~ProfileScope() {
+        if (active_) Profiler::instance().pop_zone();
+    }
+    ProfileScope(const ProfileScope&) = delete;
+    ProfileScope& operator=(const ProfileScope&) = delete;
+
+private:
+    bool active_ = false;
 };
 
 } // namespace osc

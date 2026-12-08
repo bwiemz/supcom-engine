@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include "core/dmath.hpp"
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
 #include "renderer/command_graph_renderer.hpp"
@@ -21,11 +22,14 @@
 extern "C" {
 #include <lauxlib.h>
 #include <lua.h>
+#include <lualib.h>
 }
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -1108,4 +1112,165 @@ TEST_CASE("Taking a guard off its queue takes the build it runs for the guard wi
     a.push_command(move, false);
     w.sim->run_sim_callback(removal(5, {a.entity_id()}));
     CHECK(ids_of(a) == std::vector<osc::u32>{6});
+}
+
+TEST_CASE("plan_formation matches brute-force assignment with ties, categories, and far targets",
+          "[formation]") {
+    lua_State* L = lua_open();
+    luaopen_base(L);
+    luaopen_table(L);
+    luaopen_math(L);
+    lua_settop(L, 0);
+    const std::string chunk = R"(
+        ecc_calls = 0
+        cat_tank = { kind = 'tank' }
+        cat_arty = { kind = 'arty' }
+        cat_both = { kind = 'both' }
+        function EntityCategoryContains(cat, unit)
+            ecc_calls = ecc_calls + 1
+            if cat.kind == 'tank' then return unit.bp == 'bp_tank' or unit.bp == 'bp_heavy' end
+            if cat.kind == 'arty' then return unit.bp == 'bp_arty' end
+            if cat.kind == 'both' then return unit.bp ~= 'bp_scout' end
+            return false
+        end
+        function import(path)
+            return {
+                Stress = function(units)
+                    local slots = {}
+                    local n = table.getn(units)
+                    -- Emit 240 slots mixing specific categories, overlapping categories, and nil wildcards
+                    -- (fewer than n so leftover units also exercise the target fallback).
+                    local count = n - 10
+                    for i = 1, count do
+                        local col = math.mod(i - 1, 20) - 10
+                        local row = -math.floor((i - 1) / 20)
+                        local cat = nil
+                        local m = math.mod(i, 4)
+                        if m == 1 then cat = cat_tank
+                        elseif m == 2 then cat = cat_arty
+                        elseif m == 3 then cat = cat_both
+                        end
+                        slots[i] = { col, row, cat }
+                    end
+                    return slots
+                end
+            }
+        end
+    )";
+    REQUIRE(luaL_loadbuffer(L, chunk.data(), chunk.size(), "formation_stress") == 0);
+    REQUIRE(lua_pcall(L, 0, 0, 0) == 0);
+
+    // 250 units across 4 blueprints, including intentional exact distance ties.
+    const std::array<std::string, 4> bps{"bp_tank", "bp_heavy", "bp_arty", "bp_scout"};
+    std::vector<osc::sim::FormationMember> units;
+    units.reserve(250);
+    osc::u32 seed = 0x12345678u;
+    auto next_f = [&] {
+        seed = seed * 1664525u + 1013904223u;
+        return static_cast<osc::f32>((seed >> 8) & 0xFFFFu) / 65535.0f;
+    };
+    for (int i = 0; i < 250; ++i) {
+        osc::sim::FormationMember m;
+        m.id = EntityId::of(static_cast<osc::u32>(i + 1), 1);
+        m.army = 0;
+        // Pairwise symmetric positions for indices 0..19 to force exact ties on slot distances.
+        if (i < 20) {
+            const int pair = i / 2;
+            const osc::f32 sign = (i % 2 == 0) ? -1.0f : 1.0f;
+            m.position = {100.0f + sign * static_cast<osc::f32>(pair + 1), 0.0f, 100.0f};
+        } else {
+            m.position = {40.0f + next_f() * 120.0f, 0.0f, 40.0f + next_f() * 120.0f};
+        }
+        m.size = (i % 7 == 0) ? 2.0f : 1.0f;
+        m.blueprint_id = bps[static_cast<size_t>(i % 4)];
+        units.push_back(m);
+    }
+
+    const auto push_unit = [](lua_State* s, const osc::sim::FormationMember& u) {
+        lua_newtable(s);
+        lua_pushstring(s, "bp");
+        lua_pushlstring(s, u.blueprint_id.data(), u.blueprint_id.size());
+        lua_rawset(s, -3);
+    };
+
+    // Brute-force reference reproducing the exact slot coordinates and O(N^2) selection order.
+    const auto reference = [&](const osc::sim::Vector3& target, osc::f32 heading) {
+        const osc::f32 fx = osc::dmath::sin(heading);
+        const osc::f32 fz = osc::dmath::cos(heading);
+        const osc::f32 rx = -fz;
+        const osc::f32 rz = fx;
+        osc::f32 widest = 1.0f;
+        for (const auto& u : units) widest = std::max(widest, u.size);
+        const osc::f32 scale = widest + 2.0f;
+
+        const auto matches = [&](int slot_1based, const std::string& bp) {
+            const int m = slot_1based % 4;
+            if (m == 1) return bp == "bp_tank" || bp == "bp_heavy";
+            if (m == 2) return bp == "bp_arty";
+            if (m == 3) return bp != "bp_scout";
+            return true;
+        };
+
+        std::vector<bool> taken(units.size(), false);
+        std::vector<osc::sim::FormationSlot> out;
+        const int count = static_cast<int>(units.size()) - 10;
+        for (int s = 1; s <= count; ++s) {
+            const int col = (s - 1) % 20 - 10;
+            const int row = (s - 1) / 20;
+            const osc::f32 sx = static_cast<osc::f32>(col);
+            const osc::f32 sy = -static_cast<osc::f32>(row);
+            const osc::f32 wx = target.x + (rx * sx + fx * sy) * scale;
+            const osc::f32 wz = target.z + (rz * sx + fz * sy) * scale;
+            size_t best = units.size();
+            osc::f32 best_d2 = std::numeric_limits<osc::f32>::max();
+            for (size_t i = 0; i < units.size(); ++i) {
+                if (taken[i]) continue;
+                const osc::f32 dx = units[i].position.x - wx;
+                const osc::f32 dz = units[i].position.z - wz;
+                const osc::f32 d2 = dx * dx + dz * dz;
+                if (d2 >= best_d2 || !matches(s, units[i].blueprint_id)) continue;
+                best = i;
+                best_d2 = d2;
+            }
+            if (best == units.size()) continue;
+            taken[best] = true;
+            out.push_back({units[best].id, {wx, target.y, wz}});
+        }
+        for (size_t i = 0; i < units.size(); ++i) {
+            if (!taken[i]) out.push_back({units[i].id, target});
+        }
+        std::sort(out.begin(), out.end(),
+                  [](const auto& a, const auto& b) { return a.unit_id < b.unit_id; });
+        return out;
+    };
+
+    // Test both an interior target (with symmetric ties) and a far-off target outside the bbox.
+    for (const osc::sim::Vector3 target :
+         {osc::sim::Vector3{100.0f, 5.0f, 100.0f}, osc::sim::Vector3{600.0f, 5.0f, 650.0f}}) {
+        lua_pushstring(L, "ecc_calls");
+        lua_pushnumber(L, 0);
+        lua_rawset(L, LUA_GLOBALSINDEX);
+
+        const osc::f32 heading = 0.0f;
+        const auto got =
+            osc::sim::plan_formation(L, units, push_unit, nullptr, "Stress", target, heading);
+        const auto expected = reference(target, heading);
+
+        REQUIRE(got.size() == expected.size());
+        for (size_t i = 0; i < got.size(); ++i) {
+            REQUIRE(got[i].unit_id == expected[i].unit_id);
+            REQUIRE(got[i].position.x == expected[i].position.x);
+            REQUIRE(got[i].position.y == expected[i].position.y);
+            REQUIRE(got[i].position.z == expected[i].position.z);
+        }
+
+        // EntityCategoryContains should run at most num_cats * num_bps (3 * 4 = 12) times.
+        lua_pushstring(L, "ecc_calls");
+        lua_rawget(L, LUA_GLOBALSINDEX);
+        const int calls = static_cast<int>(lua_tonumber(L, -1));
+        lua_pop(L, 1);
+        CHECK(calls <= 12);
+    }
+    CHECK(lua_gettop(L) == 0);
+    lua_close(L);
 }

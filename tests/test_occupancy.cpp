@@ -602,6 +602,7 @@ TEST_CASE("prepare_move's memo answers as a fresh search does, and searches agai
 TEST_CASE("A change log tells a region untouched only as far back as it remembers",
           "[occupancy][prepare_move]") {
     using osc::RectChangeLog;
+    STATIC_REQUIRE(sizeof(RectChangeLog) <= 64);
     RectChangeLog log(10);
     CHECK_FALSE(log.unchanged_since(9, 0, 0, 4, 4)); // before the grid was made
     CHECK(log.unchanged_since(10, 0, 0, 4, 4));
@@ -702,4 +703,98 @@ TEST_CASE("prepare_move's memo stands through changes away from the cells it rea
     for (size_t k = 0; k <= osc::RectChangeLog::kSize; ++k)
         w.sim.occupy_cells(oc::kLand, {2, 60, 3, 61}, k % 2 == 0);
     CHECK_FALSE(from_memo());
+}
+
+TEST_CASE(
+    "PrepareMoveCache shares searches across units, normalizes step, and respects change logs",
+    "[occupancy][prepare_move]") {
+    UnitWorld w;
+    REQUIRE(w.state.do_string("CreateUnit('tank', 1, 50, 10, 10)").ok());
+    REQUIRE(w.state.do_string("CreateUnit('tank', 1, 30, 10, 10)").ok());
+    REQUIRE(w.state.do_string("CreateUnit('pgen', 1, 40, 10, 10)").ok());
+    std::vector<osc::sim::Unit*> tanks;
+    w.sim.entity_registry().for_each_unit([&](osc::sim::Entity& e) {
+        if (e.blueprint_id() == "tank") tanks.push_back(static_cast<osc::sim::Unit*>(&e));
+    });
+    REQUIRE(tanks.size() == 2);
+    osc::sim::Unit* east = tanks[0]->position().x > tanks[1]->position().x ? tanks[0] : tanks[1];
+    osc::sim::Unit* west = east == tanks[0] ? tanks[1] : tanks[0];
+
+    const OccupancyRect bounds = w.sim.move_bounds(0);
+    const osc::sim::Vector3 site{40.0f, 10.0f, 10.0f};
+    osc::sim::PrepareMoveCache cache;
+
+    // Uncached references for east and west units (different nearest passing positions).
+    osc::sim::Vector3 ref_east = site;
+    osc::sim::Vector3 ref_west = site;
+    REQUIRE(osc::sim::prepare_move(*east, *w.sim.terrain(), w.sim.occupancy(), bounds, ref_east, 0,
+                                   nullptr, {false}));
+    REQUIRE(osc::sim::prepare_move(*west, *w.sim.terrain(), w.sim.occupancy(), bounds, ref_west, 0,
+                                   nullptr, {false}));
+    REQUIRE(ref_east.x != ref_west.x);
+
+    // First query misses and populates cache; second unit hits the same entry and still picks
+    // its own nearest place.
+    osc::sim::Vector3 got_east = site;
+    REQUIRE(osc::sim::prepare_move(*east, *w.sim.terrain(), w.sim.occupancy(), bounds, got_east, 0,
+                                   nullptr, {false}, cache));
+    CHECK(cache.misses() == 1);
+    CHECK(cache.hits() == 0);
+    CHECK(got_east.x == ref_east.x);
+    CHECK(got_east.z == ref_east.z);
+
+    osc::sim::Vector3 got_west = site;
+    REQUIRE(osc::sim::prepare_move(*west, *w.sim.terrain(), w.sim.occupancy(), bounds, got_west, 0,
+                                   nullptr, {false}, cache));
+    CHECK(cache.misses() == 1);
+    CHECK(cache.hits() == 1);
+    CHECK(got_west.x == ref_west.x);
+    CHECK(got_west.z == ref_west.z);
+
+    // Explicit step == side * 2 normalizes to the same key as step == 0.
+    const osc::i32 side =
+        std::max<osc::i32>(std::max(east->footprint().size_x, east->footprint().size_z), 1);
+    osc::sim::Vector3 got_norm = site;
+    REQUIRE(osc::sim::prepare_move(*east, *w.sim.terrain(), w.sim.occupancy(), bounds, got_norm,
+                                   side * 2, nullptr, {false}, cache));
+    CHECK(cache.misses() == 1);
+    CHECK(cache.hits() == 2);
+    CHECK(got_norm.x == ref_east.x);
+    CHECK(got_norm.z == ref_east.z);
+
+    // Off-region ground change and in-region water change leave land cache entry valid.
+    w.sim.occupy_cells(oc::kLand, {2, 50, 4, 52}, true);
+    w.sim.occupy_cells(oc::kWater, {39, 9, 41, 11}, true);
+    osc::sim::Vector3 got_after_far = site;
+    REQUIRE(osc::sim::prepare_move(*east, *w.sim.terrain(), w.sim.occupancy(), bounds,
+                                   got_after_far, 0, nullptr, {false}, cache));
+    CHECK(cache.misses() == 1);
+    CHECK(cache.hits() == 3);
+
+    // In-region ground change invalidates the cached search and recomputes identically.
+    w.sim.occupy_cells(oc::kLand, {40, 10, 44, 14}, true);
+    osc::sim::Vector3 ref_after = site;
+    osc::sim::Vector3 got_after = site;
+    REQUIRE(osc::sim::prepare_move(*east, *w.sim.terrain(), w.sim.occupancy(), bounds, ref_after, 0,
+                                   nullptr, {false}));
+    REQUIRE(osc::sim::prepare_move(*east, *w.sim.terrain(), w.sim.occupancy(), bounds, got_after, 0,
+                                   nullptr, {false}, cache));
+    CHECK(cache.misses() == 2);
+    CHECK(got_after.x == ref_after.x);
+    CHECK(got_after.z == ref_after.z);
+
+    // Tests/exclusions bypass cache without mutating stats.
+    const u64 hits_before = cache.hits();
+    const u64 misses_before = cache.misses();
+    osc::sim::Vector3 dest_res = site;
+    osc::sim::prepare_move(*east, *w.sim.terrain(), w.sim.occupancy(), bounds, dest_res, 0, nullptr,
+                           {true}, cache);
+    CHECK(cache.hits() == hits_before);
+    CHECK(cache.misses() == misses_before);
+
+    // clear() resets entries and counters.
+    cache.clear();
+    CHECK(cache.size() == 0);
+    CHECK(cache.hits() == 0);
+    CHECK(cache.misses() == 0);
 }
