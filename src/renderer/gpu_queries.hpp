@@ -105,6 +105,11 @@ public:
     /// on a tiler a timestamp between passes can cost the frame a millisecond.
     void mark(VkCommandBuffer cmd, Pass pass);
     void set_timing_passes(bool on) { timing_passes_ = on; }
+    /// Whether to record pipelineStatistics queries each frame (off by default
+    /// for interactive gameplay; enabled by --render-bench or GPU profiling).
+    void set_counting_statistics(bool on) { counting_statistics_ = on; }
+    bool counting_statistics() const { return counting_statistics_; }
+    bool statistics_supported() const { return statistics_ != VK_NULL_HANDLE; }
     /// At its end, after the last render pass.
     void end(VkCommandBuffer cmd, u32 slot);
 
@@ -117,6 +122,7 @@ public:
 private:
     struct Slot {
         u64 sequence = 0; ///< the frame it holds results for (0: none)
+        bool stats_active = false;
         Marks marks;
     };
     VkQueryPool timestamps_ = VK_NULL_HANDLE;
@@ -125,6 +131,7 @@ private:
     u64 valid_mask_ = 0;
     std::vector<Slot> slots_;
     bool timing_passes_ = false;
+    bool counting_statistics_ = false;
     u32 open_ = ~0u; ///< the slot begun and not yet ended (none: ~0u)
     Frame latest_;
 };

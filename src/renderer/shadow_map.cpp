@@ -282,6 +282,8 @@ void ShadowMap::create(VkDevice device, VmaAllocator allocator, u32 size,
             if (m) vkDestroyShaderModule(device_, m, nullptr);
     }
 
+    map_layout_ready_ = false;
+    mask_layout_ready_ = false;
     spdlog::info("Shadow map created ({}x{} map, its depth and the blur's targets)", size_, size_);
 }
 
@@ -330,6 +332,7 @@ void ShadowMap::begin(VkCommandBuffer cmd, VkRenderPass pass, VkFramebuffer fb,
 
 void ShadowMap::begin_map(VkCommandBuffer cmd) const {
     begin(cmd, map_pass_, map_fb_, 2);
+    map_layout_ready_ = true;
 }
 
 void ShadowMap::record_mask(VkCommandBuffer cmd, bool blur) const {
@@ -348,6 +351,38 @@ void ShadowMap::record_mask(VkCommandBuffer cmd, bool blur) const {
         pass(blur_b_fb_, blur_v_pipeline_, blur_v_ds_);
     } else {
         pass(blur_b_fb_, copy_pipeline_, blur_h_ds_);
+    }
+    mask_layout_ready_ = true;
+}
+
+void ShadowMap::ensure_shader_read_layout(VkCommandBuffer cmd) const {
+    if (map_layout_ready_ && mask_layout_ready_) return;
+    std::array<VkImageMemoryBarrier, 2> barriers{};
+    u32 count = 0;
+    const auto add_barrier = [&](VkImage img) {
+        VkImageMemoryBarrier& b = barriers[count++];
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = img;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        b.srcAccessMask = 0;
+        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    };
+    if (!map_layout_ready_ && map_.image) {
+        add_barrier(map_.image);
+        map_layout_ready_ = true;
+    }
+    if (!mask_layout_ready_ && blur_b_.image) {
+        add_barrier(blur_b_.image);
+        mask_layout_ready_ = true;
+    }
+    if (count > 0) {
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr,
+                             count, barriers.data());
     }
 }
 

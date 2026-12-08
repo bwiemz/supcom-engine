@@ -10,6 +10,7 @@
 #include "map/terrain.hpp"
 #include "renderer/beam_blueprint.hpp"
 #include "renderer/camera.hpp"
+#include "renderer/frustum.hpp"
 #include "renderer/effect_blueprint_file.hpp"
 #include "renderer/emitter_blueprint.hpp"
 #include "renderer/particle_system.hpp"
@@ -532,4 +533,181 @@ TEST_CASE("Only a SortOrder below efx_ParticleWaterSurface snaps under the water
     CHECK_FALSE(drawn(2).under_water);
     CHECK(drawn(3).center.y == 20.0f - osc::renderer::kParticleWaterOffset);
     CHECK(drawn(3).under_water);
+}
+
+TEST_CASE("ParticleSystem swap-removes dead particles and pools light blueprints",
+          "[renderer][emitter]") {
+    osc::lua::LuaState lua;
+    osc::test::EffectBlueprints blueprints(lua);
+    blueprints.add("/effects/emitters/short_emit.bp", R"(
+        EmitterBlueprint {
+            Lifetime = -1,
+            Repeattime = 10,
+            InterpolateEmission = false,
+            EmitIfVisible = false,
+            TextureName = '/textures/particles/short.dds',
+            LifetimeCurve = { Keys = { { x = 0, y = 2, z = 0 } } },
+            EmitRateCurve = { Keys = { { x = 0, y = 2, z = 0 } } },
+        }
+    )");
+    blueprints.add("/effects/emitters/long_emit.bp", R"(
+        EmitterBlueprint {
+            Lifetime = -1,
+            Repeattime = 10,
+            InterpolateEmission = false,
+            EmitIfVisible = false,
+            TextureName = '/textures/particles/long.dds',
+            LifetimeCurve = { Keys = { { x = 0, y = 20, z = 0 } } },
+            EmitRateCurve = { Keys = { { x = 0, y = 1, z = 0 } } },
+        }
+    )");
+
+    osc::renderer::EmitterBlueprintCache cache;
+    cache.set_blueprints(blueprints.store());
+    osc::renderer::Camera camera;
+    osc::renderer::ParticleSystem ps;
+
+    const auto make_em = [](osc::u32 id, const char* path) {
+        osc::sim::EffectRecord fx;
+        fx.id = id;
+        fx.type = osc::sim::EffectType::EMITTER_AT_ENTITY;
+        fx.blueprint_path = path;
+        fx.framed = true;
+        fx.frame_position = {10, 5, 10};
+        return fx;
+    };
+    const auto make_light = [](osc::u32 id, osc::f32 life) {
+        osc::sim::EffectRecord fx;
+        fx.id = id;
+        fx.type = osc::sim::EffectType::LIGHT_PARTICLE;
+        fx.framed = true;
+        fx.frame_position = {10, 5, 10};
+        fx.light_size = 4.0f;
+        fx.light_lifetime = life;
+        fx.glow_texture = "/textures/particles/glow_02.dds";
+        fx.ramp_texture = "/textures/particles/ramp_blue_22.dds";
+        return fx;
+    };
+
+    // Tick 1: short emitter (lifetime 2), long emitter (lifetime 20), and two
+    // lights sharing (glow_texture, ramp_texture) — pooled into one group.
+    osc::sim::WorldSnapshot t1;
+    t1.tick = 1;
+    t1.effects = {make_em(1, "/effects/emitters/short_emit.bp"),
+                  make_em(2, "/effects/emitters/long_emit.bp"), make_light(10, 2.0f),
+                  make_light(11, 10.0f)};
+    ps.update(osc::sim::FrameView(&t1, &t1, 0.5f), camera, nullptr, cache, lua.raw(), nullptr);
+    CHECK(ps.particle_count() == 5);
+    osc::u32 light_groups = 0;
+    osc::u32 light_instances = 0;
+    for (const auto& g : ps.groups()) {
+        if (g.light) {
+            ++light_groups;
+            light_instances += g.count;
+        }
+    }
+    CHECK(light_groups == 1);
+    CHECK(light_instances == 2);
+
+    // Tick 4: tick 1's short particles and light 10 have expired and been
+    // swap-removed; long emitter's particles and light 11 survive intact.
+    osc::sim::WorldSnapshot t4;
+    t4.tick = 4;
+    t4.effects = {make_em(2, "/effects/emitters/long_emit.bp"), make_light(11, 10.0f)};
+    ps.update(osc::sim::FrameView(&t1, &t4, 0.5f), camera, nullptr, cache, lua.raw(), nullptr);
+    osc::u32 long_drawn = 0;
+    osc::u32 light11_drawn = 0;
+    osc::u32 short_drawn = 0;
+    for (const auto& d : ps.drawn()) {
+        if (d.effect_id == 1) ++short_drawn;
+        if (d.effect_id == 2) ++long_drawn;
+        if (d.effect_id == 11) ++light11_drawn;
+    }
+    CHECK(short_drawn == 0);
+    CHECK(long_drawn >= 2);
+    CHECK(light11_drawn == 1);
+}
+
+TEST_CASE("ParticleSystem frustum culling, DrawMode skips, and record_drawn gate",
+          "[renderer][emitter]") {
+    osc::lua::LuaState lua;
+    osc::test::EffectBlueprints blueprints(lua);
+    blueprints.add("/effects/emitters/cull_emit.bp", R"(
+        EmitterBlueprint {
+            Lifetime = -1,
+            Repeattime = 10,
+            InterpolateEmission = false,
+            EmitIfVisible = false,
+            TextureName = '/textures/particles/cull.dds',
+            LifetimeCurve = { Keys = { { x = 0, y = 20, z = 0 } } },
+            EmitRateCurve = { Keys = { { x = 0, y = 2, z = 0 } } },
+            StartSizeCurve = { Keys = { { x = 0, y = 2, z = 0 } } },
+            EndSizeCurve = { Keys = { { x = 0, y = 2, z = 0 } } },
+        }
+    )");
+
+    osc::renderer::EmitterBlueprintCache cache;
+    cache.set_blueprints(blueprints.store());
+    osc::renderer::Camera camera;
+    camera.init(512.0f, 512.0f);
+    camera.set_target(50.0f, 50.0f);
+    camera.set_eye_distance(40.0f);
+
+    osc::renderer::ParticleSystem ps;
+    osc::sim::WorldSnapshot snap;
+    snap.tick = 1;
+    osc::sim::EffectRecord em;
+    em.id = 1;
+    em.type = osc::sim::EffectType::EMITTER_AT_ENTITY;
+    em.blueprint_path = "/effects/emitters/cull_emit.bp";
+    em.framed = true;
+    em.frame_position = {50.0f, 0.0f, 50.0f};
+    osc::sim::EffectRecord light;
+    light.id = 2;
+    light.type = osc::sim::EffectType::LIGHT_PARTICLE;
+    light.framed = true;
+    light.frame_position = {50.0f, 0.0f, 50.0f};
+    light.light_size = 3.0f;
+    light.light_lifetime = 20.0f;
+    light.glow_texture = "/textures/particles/glow.dds";
+    light.ramp_texture = "/textures/particles/ramp.dds";
+    snap.effects = {em, light};
+
+    // 1. In view with record_drawn disabled: GPU instances built, drawn() empty.
+    ps.set_record_drawn(false);
+    const osc::renderer::Frustum near_frustum(camera.view_proj(1.5f));
+    ps.update(osc::sim::FrameView(&snap, &snap, 0.5f), camera, nullptr, cache, lua.raw(), nullptr,
+              &near_frustum, osc::renderer::ParticleSystem::DrawMode::All);
+    CHECK(ps.particle_count() == 3);
+    CHECK(ps.instances().size() == 3);
+    CHECK(ps.drawn().empty());
+
+    // 2. Strategic zoom (DrawMode::None): zero GPU instances, simulation preserved.
+    ps.update(osc::sim::FrameView(&snap, &snap, 0.5f), camera, nullptr, cache, lua.raw(), nullptr,
+              &near_frustum, osc::renderer::ParticleSystem::DrawMode::None);
+    CHECK(ps.particle_count() == 3);
+    CHECK(ps.instances().empty());
+    CHECK(ps.groups().empty());
+
+    // 3. Cartographic main (DrawMode::LightsOnly): only light particle builds a quad.
+    ps.update(osc::sim::FrameView(&snap, &snap, 0.5f), camera, nullptr, cache, lua.raw(), nullptr,
+              &near_frustum, osc::renderer::ParticleSystem::DrawMode::LightsOnly);
+    CHECK(ps.particle_count() == 3);
+    REQUIRE(ps.instances().size() == 1);
+    REQUIRE(ps.groups().size() == 1);
+    CHECK(ps.groups().front().light);
+
+    // 4. Pan camera far away: cull_frustum culls all GPU quads while particles stay alive.
+    camera.set_target(450.0f, 450.0f);
+    const osc::renderer::Frustum far_frustum(camera.view_proj(1.5f));
+    ps.update(osc::sim::FrameView(&snap, &snap, 0.5f), camera, nullptr, cache, lua.raw(), nullptr,
+              &far_frustum, osc::renderer::ParticleSystem::DrawMode::All);
+    CHECK(ps.particle_count() == 3);
+    CHECK(ps.instances().empty());
+
+    // 5. Pan back: surviving particles immediately produce GPU quads again.
+    camera.set_target(50.0f, 50.0f);
+    ps.update(osc::sim::FrameView(&snap, &snap, 0.5f), camera, nullptr, cache, lua.raw(), nullptr,
+              &near_frustum, osc::renderer::ParticleSystem::DrawMode::All);
+    CHECK(ps.instances().size() == 3);
 }

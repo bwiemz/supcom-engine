@@ -26,6 +26,7 @@ class Camera;
 class Frustum;
 class ReconView;
 class TextureCache;
+struct GPUTexture;
 struct TrailBlueprintData;
 class TrailBlueprintCache;
 
@@ -45,9 +46,17 @@ public:
     /// this frame's ribbons. What the player's intel doesn't show
     /// (`recon`, may be null) doesn't emit; nor does what is out of view
     /// (`frustum`, may be null) or past its LODCutoff.
+    /// `cull_frustum` (if non-null) frustum-culls ribbon generation per view;
+    /// `draw_ribbons` false (strategic zoom / cartographic) skips ribbon
+    /// generation while preserving segment simulation and lifetime expiry.
     void update(const sim::FrameView& view, const Camera& camera, const Frustum* frustum,
                 TrailBlueprintCache& blueprints, TextureCache& tex_cache, lua_State* L,
-                const ReconView* recon, u32 fi);
+                const ReconView* recon, u32 fi, const Frustum* cull_frustum = nullptr,
+                bool draw_ribbons = true);
+
+    /// Whether to populate the debug/dump `drawn()` vector each frame.
+    void set_record_drawn(bool on) { record_drawn_ = on; }
+    bool record_drawn() const { return record_drawn_; }
 
     /// Draw the trails under the water (negative SortOrder) or the others;
     /// the scene pass must be open.
@@ -124,6 +133,13 @@ private:
         VkDescriptorSet ramp = VK_NULL_HANDLE, repeat = VK_NULL_HANDLE;
         u32 first_vertex = 0, vertex_count = 0;
     };
+    struct Ribbon {
+        bool under_water;
+        f32 sort_order;
+        i32 blendmode;
+        VkDescriptorSet ramp, repeat;
+        std::array<Vertex, 6> v;
+    };
 
     /// Record the tick `view` shows and emit what it brings (OnTick).
     void advance(const sim::FrameView& view, const sim::Vector3& eye, const Frustum* frustum,
@@ -143,12 +159,18 @@ private:
     std::unordered_set<u32> unknown_;       ///< trail effects without a readable blueprint
     std::unordered_set<u32> unmade_;        ///< trails left out at the fidelity they came at
     int fidelity_ = 2;
+    bool record_drawn_ = true;
     std::unordered_set<std::string> names_; ///< blueprint paths the segments point at
     std::vector<Segment> segments_;
     std::optional<u32> last_tick_;
     bool deferred_blueprints_ = false; ///< retry cold effects even while paused
     std::vector<Group> groups_;
     std::vector<Drawn> drawn_;
+    std::vector<u32> live_ids_;
+    std::vector<Ribbon> ribbons_;
+    std::vector<
+        std::pair<const TrailBlueprintData*, std::pair<const GPUTexture*, const GPUTexture*>>>
+        tex_cache_scratch_;
 };
 
 } // namespace osc::renderer

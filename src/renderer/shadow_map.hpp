@@ -46,6 +46,10 @@ public:
     /// The terrain's mask, B: Moho's blur, once (across into A, down into
     /// B), or with ren_ShadowBlur off a copy of the map's G.
     void record_mask(VkCommandBuffer cmd, bool blur) const;
+    /// Ensure map_ and blur_b_ are in SHADER_READ_ONLY_OPTIMAL when the shadow
+    /// pass is skipped (no light camera / shadow fidelity 0 / strategic zoom),
+    /// satisfying Vulkan descriptor layout validation with a one-time barrier.
+    void ensure_shader_read_layout(VkCommandBuffer cmd) const;
 
 private:
     void begin(VkCommandBuffer cmd, VkRenderPass pass, VkFramebuffer fb, u32 clear_count) const;
@@ -71,6 +75,8 @@ private:
     VkDescriptorPool blur_ds_pool_ = VK_NULL_HANDLE;
     VkDescriptorSet blur_h_ds_ = VK_NULL_HANDLE; ///< the map, point
     VkDescriptorSet blur_v_ds_ = VK_NULL_HANDLE; ///< target A, bilinear
+    mutable bool map_layout_ready_ = false;
+    mutable bool mask_layout_ready_ = false;
 };
 
 } // namespace osc::renderer

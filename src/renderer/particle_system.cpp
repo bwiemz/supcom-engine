@@ -117,11 +117,13 @@ void ParticleSystem::clear() {
     unmade_.clear();
     particles_.clear();
     added_.clear();
+    light_blueprints_.clear();
     last_tick_.reset();
     deferred_blueprints_ = false;
     instances_.clear();
     groups_.clear();
     drawn_.clear();
+    live_ids_.clear();
 }
 
 void ParticleSystem::add_wave(const WaveParticle& wave) {
@@ -275,6 +277,24 @@ void ParticleSystem::emit(u32 id, Emitter& e, u32 ticks, u32 now_tick,
     }
 }
 
+const EmitterBlueprintData* ParticleSystem::light_blueprint(const std::string& texture,
+                                                            const std::string& ramp) {
+    for (const auto& bp : light_blueprints_) {
+        if (bp->texture == texture && bp->ramp_texture == ramp) {
+            return bp.get();
+        }
+    }
+    auto bp = std::make_unique<EmitterBlueprintData>();
+    bp->texture = texture;
+    bp->ramp_texture = ramp;
+    bp->blendmode = kBlendAdd;
+    bp->flat = true;
+    bp->light = true;
+    const EmitterBlueprintData* raw = bp.get();
+    light_blueprints_.push_back(std::move(bp));
+    return raw;
+}
+
 void ParticleSystem::make_light(const sim::EffectRecord& fx, const sim::FrameView& view, u32 tick) {
     const Vector3& at = fx.frame_position;
     if (fx.type == sim::EffectType::LIGHT_PARTICLE_INTEL && recon_ &&
@@ -286,22 +306,15 @@ void ParticleSystem::make_light(const sim::EffectRecord& fx, const sim::FrameVie
     if (particles_.size() >= MAX_PARTICLES) {
         return;
     }
-    auto bp = std::make_shared<EmitterBlueprintData>();
-    bp->texture = fx.glow_texture;
-    bp->ramp_texture = fx.ramp_texture;
-    bp->blendmode = kBlendAdd;
-    bp->flat = true;
-    bp->light = true;
     Particle p;
-    p.bp = bp.get();
-    p.own = std::move(bp);
+    p.bp = light_blueprint(fx.glow_texture, fx.ramp_texture);
     p.effect_id = fx.id;
     p.born = static_cast<f64>(tick);
     p.lifetime = fx.light_lifetime;
     p.position = at;
     p.begin_size = fx.light_size;
     p.end_size = fx.light_size;
-    particles_.push_back(p);
+    particles_.push_back(std::move(p));
 }
 
 void ParticleSystem::apply_overrides(Emitter& e, const sim::EffectRecord& fx,
@@ -373,10 +386,10 @@ void ParticleSystem::advance(const sim::FrameView& view, const Vector3& eye, con
     const bool same_tick = last_tick_ && tick == *last_tick_;
     const u32 steps = last_tick_ ? std::max(tick - *last_tick_, 1u) : 1;
     deferred_blueprints_ = false;
-    std::unordered_set<u32> live;
+    live_ids_.clear();
     for (const sim::EffectRecord& fx : snap.effects) {
         if (!fx.framed) continue;
-        live.insert(fx.id);
+        live_ids_.push_back(fx.id);
         if (unknown_.count(fx.id) || unmade_.count(fx.id)) continue;
         if (fx.type == sim::EffectType::LIGHT_PARTICLE ||
             fx.type == sim::EffectType::LIGHT_PARTICLE_INTEL) {
@@ -449,17 +462,24 @@ void ParticleSystem::advance(const sim::FrameView& view, const Vector3& eye, con
         e.clock += e.tick_increment;
     }
     // Emitters gone from the world stop; their particles live on.
+    if (!std::is_sorted(live_ids_.begin(), live_ids_.end())) {
+        std::sort(live_ids_.begin(), live_ids_.end());
+    }
+    const auto is_live = [this](u32 id) {
+        return std::binary_search(live_ids_.begin(), live_ids_.end(), id);
+    };
     for (auto it = emitters_.begin(); it != emitters_.end();)
-        it = live.count(it->first) ? std::next(it) : emitters_.erase(it);
+        it = is_live(it->first) ? std::next(it) : emitters_.erase(it);
     for (auto* set : {&lights_, &unknown_, &unmade_})
         for (auto it = set->begin(); it != set->end();)
-            it = live.count(*it) ? std::next(it) : set->erase(it);
+            it = is_live(*it) ? std::next(it) : set->erase(it);
     last_tick_ = tick;
 }
 
 void ParticleSystem::update(const sim::FrameView& view, const Camera& camera,
                             const Frustum* frustum, EmitterBlueprintCache& blueprints, lua_State* L,
-                            const map::Terrain* terrain) {
+                            const map::Terrain* terrain, const Frustum* cull_frustum,
+                            DrawMode draw_mode) {
     instances_.clear();
     groups_.clear();
     drawn_.clear();
@@ -471,12 +491,6 @@ void ParticleSystem::update(const sim::FrameView& view, const Camera& camera,
     f32 ez = 0;
     camera.eye_position(ex, ey, ez);
     const Vector3 eye{ex, ey, ez};
-    const Vector3 forward =
-        normalized(sub({camera.focus_x(), camera.focus_y(), camera.focus_z()}, eye));
-    // The view's right and up in the world (InverseViewMatrix rows 0, 1).
-    const auto v = camera.view();
-    const Vector3 right{v[0], v[4], v[8]};
-    const Vector3 up{v[1], v[5], v[9]};
 
     if (last_tick_ && cur->tick < *last_tick_) clear(); // a new game
     if (!last_tick_ || cur->tick != *last_tick_ ||
@@ -489,12 +503,31 @@ void ParticleSystem::update(const sim::FrameView& view, const Camera& camera,
     for (Particle& p : added_) {
         if (particles_.size() >= MAX_PARTICLES) break;
         p.born = now;
-        particles_.push_back(p);
+        particles_.push_back(std::move(p));
     }
     added_.clear();
-    std::erase_if(particles_, [now](const Particle& p) {
-        return p.lifetime <= 0.0f || now >= p.born + static_cast<f64>(p.lifetime);
-    });
+    // Swap-remove expired particles in O(dead) instead of shifting shared_ptrs;
+    // the bucket sort below orders all surviving particles into draw buckets.
+    for (size_t i = 0; i < particles_.size();) {
+        const Particle& p = particles_[i];
+        if (p.lifetime <= 0.0f || now >= p.born + static_cast<f64>(p.lifetime)) {
+            if (i + 1 != particles_.size()) {
+                particles_[i] = std::move(particles_.back());
+            }
+            particles_.pop_back();
+        } else {
+            ++i;
+        }
+    }
+
+    if (draw_mode == DrawMode::None || particles_.empty()) return;
+
+    const Vector3 forward =
+        normalized(sub({camera.focus_x(), camera.focus_y(), camera.focus_z()}, eye));
+    // The view's right and up in the world (InverseViewMatrix rows 0, 1).
+    const auto v = camera.view();
+    const Vector3 right{v[0], v[4], v[8]};
+    const Vector3 up{v[1], v[5], v[9]};
 
     // Draw order (draws_before), each bucket in the order it emitted: what
     // a stable sort of the particles gives, in linear time. The order is
@@ -502,7 +535,9 @@ void ParticleSystem::update(const sim::FrameView& view, const Camera& camera,
     // in one bucket, and each particle goes into its bucket in turn.
     // (One born in a tick the drawn time hasn't reached yet waits: a sped-up
     // game publishes several ticks' emission at once.)
-    const auto drawable = [now](const Particle& p) {
+    const bool lights_only = draw_mode == DrawMode::LightsOnly;
+    const auto drawable = [now, lights_only](const Particle& p) {
+        if (lights_only && !p.bp->light) return false;
         return p.bp->blendmode >= 0 && p.bp->blendmode <= kBlendRefract && p.born <= now;
     };
     // A stamp no other ordering has had (another system may share these
@@ -515,6 +550,7 @@ void ParticleSystem::update(const sim::FrameView& view, const Camera& camera,
         p.bp->draw_update = stamp;
         order_blueprints_.push_back(p.bp);
     }
+    if (order_blueprints_.empty()) return;
     std::sort(order_blueprints_.begin(), order_blueprints_.end(),
               [](const EmitterBlueprintData* a, const EmitterBlueprintData* b) {
                   return draws_before(*a, *b);
@@ -534,6 +570,7 @@ void ParticleSystem::update(const sim::FrameView& view, const Camera& camera,
     const std::vector<const Particle*>& order = order_;
 
     instances_.reserve(order.size());
+    if (record_drawn_) drawn_.reserve(order.size());
     for (const Particle* pp : order) {
         const Particle& p = *pp;
         const EmitterBlueprintData& bp = *p.bp;
@@ -544,27 +581,38 @@ void ParticleSystem::update(const sim::FrameView& view, const Camera& camera,
         // r), (A/r² − V/r)(e^−rt − 1) + A·t/r + P.
         const bool drag = bp.particle_resistance && p.resistance > 1e-6f;
         Vector3 pos = p.position;
-        Vector3 heading = add(p.velocity, scale(p.acceleration, t));
+        f32 drag_inv = 0.0f;
+        f32 drag_fall = 0.0f;
         if (drag) {
-            const f32 inv = 1.0f / p.resistance;
-            const f32 fall = std::exp(-p.resistance * t);
+            drag_inv = 1.0f / p.resistance;
+            drag_fall = std::exp(-p.resistance * t);
             if (lie != Lie::AlignToBone)
-                pos = add(add(scale(sub(scale(p.acceleration, inv * inv), scale(p.velocity, inv)),
-                                    fall - 1.0f),
-                              scale(p.acceleration, inv * t)),
+                pos = add(add(scale(sub(scale(p.acceleration, drag_inv * drag_inv),
+                                        scale(p.velocity, drag_inv)),
+                                    drag_fall - 1.0f),
+                              scale(p.acceleration, drag_inv * t)),
                           p.position);
-            heading = add(scale(sub(p.velocity, scale(p.acceleration, inv)), fall),
-                          scale(p.acceleration, inv));
         } else if (lie != Lie::AlignToBone) {
             pos = add(add(p.position, scale(p.velocity, t)), scale(p.acceleration, 0.5f * t * t));
         }
         const f32 size = p.begin_size + (p.end_size - p.begin_size) / p.lifetime * t;
+
+        // Frustum-cull GPU quad generation (conservative corner radius sqrt(2)*|size|
+        // <= 1.5*|size|). When debug `drawn_` recording is off, offscreen particles skip trig & UV
+        // work entirely.
+        const bool visible = !cull_frustum || cull_frustum->is_sphere_visible(
+                                                  pos.x, pos.y, pos.z, std::abs(size) * 1.5f);
+        if (!visible && !record_drawn_) continue;
 
         // Its quad: facing the camera, flat on the world, or along its
         // motion (WorldVSAlign), turned by its angle where it isn't aligned.
         Vector3 ax;
         Vector3 ay;
         if (lie == Lie::Align || lie == Lie::AlignToBone) {
+            const Vector3 heading =
+                drag ? add(scale(sub(p.velocity, scale(p.acceleration, drag_inv)), drag_fall),
+                           scale(p.acceleration, drag_inv))
+                     : add(p.velocity, scale(p.acceleration, t));
             const Vector3 d = normalized(heading);
             ax = scale(normalized(cross(forward, d)), size);
             ay = scale(d, size);
@@ -586,33 +634,37 @@ void ParticleSystem::update(const sim::FrameView& view, const Camera& camera,
             uv = {frame * std::floor(p.framerate * t), frame, p.texture_selection,
                   1.0f / std::max(bp.strip_count, 1.0f)};
         }
-        ParticleInstance inst{};
-        inst.center[0] = pos.x;
-        inst.center[1] = pos.y;
-        inst.center[2] = pos.z;
-        inst.axis_x[0] = ax.x;
-        inst.axis_x[1] = ax.y;
-        inst.axis_x[2] = ax.z;
-        inst.axis_y[0] = ay.x;
-        inst.axis_y[1] = ay.y;
-        inst.axis_y[2] = ay.z;
-        std::copy(uv.begin(), uv.end(), inst.uv);
-        inst.ramp[0] = t / p.lifetime;
-        inst.ramp[1] = p.ramp_selection;
         const bool under = draws_under_water(bp.sort_order) && bp.blendmode != kBlendRefract;
-        const auto offset = static_cast<u32>(instances_.size());
-        instances_.push_back(inst);
-        const bool same =
-            !groups_.empty() && groups_.back().under_water == under &&
-            groups_.back().blendmode == bp.blendmode && groups_.back().light == bp.light &&
-            groups_.back().texture == bp.texture && groups_.back().ramp == bp.ramp_texture;
-        if (!same) {
-            groups_.push_back(
-                {under, bp.blendmode, bp.light, bp.texture, bp.ramp_texture, offset, 0});
+        if (visible) {
+            ParticleInstance inst{};
+            inst.center[0] = pos.x;
+            inst.center[1] = pos.y;
+            inst.center[2] = pos.z;
+            inst.axis_x[0] = ax.x;
+            inst.axis_x[1] = ax.y;
+            inst.axis_x[2] = ax.z;
+            inst.axis_y[0] = ay.x;
+            inst.axis_y[1] = ay.y;
+            inst.axis_y[2] = ay.z;
+            std::copy(uv.begin(), uv.end(), inst.uv);
+            inst.ramp[0] = t / p.lifetime;
+            inst.ramp[1] = p.ramp_selection;
+            const auto offset = static_cast<u32>(instances_.size());
+            instances_.push_back(inst);
+            const bool same =
+                !groups_.empty() && groups_.back().under_water == under &&
+                groups_.back().blendmode == bp.blendmode && groups_.back().light == bp.light &&
+                groups_.back().texture == bp.texture && groups_.back().ramp == bp.ramp_texture;
+            if (!same) {
+                groups_.push_back(
+                    {under, bp.blendmode, bp.light, bp.texture, bp.ramp_texture, offset, 0});
+            }
+            ++groups_.back().count;
         }
-        ++groups_.back().count;
-        drawn_.push_back(
-            {p.effect_id, pos, ax, ay, t, p.lifetime, uv, p.ramp_selection, bp.blendmode, under});
+        if (record_drawn_) {
+            drawn_.push_back({p.effect_id, pos, ax, ay, t, p.lifetime, uv, p.ramp_selection,
+                              bp.blendmode, under});
+        }
     }
 }
 
