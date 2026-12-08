@@ -2,7 +2,11 @@
 
 #include "core/types.hpp"
 
+#include <climits>
+#include <deque>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 struct lua_State;
@@ -12,17 +16,15 @@ namespace osc::sim {
 
 struct ThreadEntry {
     lua_State* coroutine = nullptr;
-    int lua_ref = -2;       // LUA_NOREF — no registry ref yet
+    u64 serial = 0;   // unique per thread (refs are reused)
+    int lua_ref = -2; // LUA_NOREF — no registry ref yet
     // Keeps the handle ForkThread gave out alive until the thread ends, as
     // Moho's task keeps its Lua object: scripts hold threads in trash bags,
     // which are weak tables, and one collected there was never killed.
     int wrapper_ref = -2;
-    i32 wait_until_tick = 0; // Tick at which to resume (0: the next Lua stage)
     bool dead = false;
     /// SuspendCurrentThread: asleep until ResumeThread wakes it.
     bool suspended = false;
-    std::string source;     // Debug: where this thread was forked from
-    u64 serial = 0;         // unique per thread (refs are reused)
 };
 
 class Waitable;
@@ -69,8 +71,9 @@ public:
     /// Each live thread's serial and wake tick, in order (the sim checksum's
     /// threads domain: what the scripts will run, and when).
     template <typename F> void for_each_live(F&& fn) const {
-        for (const auto& t : threads_)
-            if (!t.dead) fn(t.serial, t.wait_until_tick);
+        const size_t n = threads_.size();
+        for (size_t i = 0; i < n; ++i)
+            if (!threads_[i].dead) fn(threads_[i].serial, wake_ticks_[i]);
     }
 
     /// One line per live thread: where it was forked, where it is suspended
@@ -95,6 +98,15 @@ public:
     void set_instruction_budget(i32 budget) { instruction_budget_ = budget; }
 
 private:
+    /// Cold fork-site metadata kept parallel to threads_ (formatted lazily on
+    /// error, slow resume, describe_threads, or snapshot save).
+    struct ForkSite {
+        u32 source_id = 0; ///< 0 = none; 1-based index into source_pool_
+        i32 line = 0;      ///< > 0: append ":<line>"; == 0: source_pool_ entry verbatim
+    };
+
+    static constexpr i32 kNoSlot = INT32_MIN;
+
     /// A resume slower than this is logged under --profile (a hitch at
     /// 60 fps).
     static constexpr double kSlowResumeMs = 30.0;
@@ -103,12 +115,33 @@ private:
 
     lua_State* L_;
     std::vector<ThreadEntry> threads_;
+    /// Parallel to threads_: 4B/thread wake tick (INT32_MAX when dead, suspended, or WaitFor).
+    std::vector<i32> wake_ticks_;
+    /// Parallel to threads_: cold fork-site info (source_id + line).
+    std::vector<ForkSite> fork_sites_;
     std::vector<ThreadEntry> pending_threads_; // buffered during resume_all
+    std::vector<i32> pending_wake_ticks_;      // parallel to pending_threads_
+    std::vector<ForkSite> pending_fork_sites_; // parallel to pending_threads_
+    /// Dense lua_ref -> slot index (>= 0 in threads_, < 0 & != kNoSlot in pending_threads_).
+    std::vector<i32> ref_to_slot_;
+    /// Interned unique Lua source strings (deque for pointer stability of string_view keys).
+    std::deque<std::string> source_pool_;
+    std::unordered_map<std::string_view, u32> source_pool_index_;
     bool resuming_ = false; // true while inside resume_all loop
+    i32 running_slot_ = -1; // active threads_ index during lua_resume
+    size_t dead_count_ = 0; // dead entries currently in threads_
     u64 next_serial_ = 1;
     i32 instruction_budget_ = DEFAULT_INSTRUCTION_BUDGET;
 
+    void set_ref_slot(int ref, i32 encoded_slot);
+    void clear_ref_slot(int ref);
+    i32 lookup_ref_slot(int ref) const;
+    void mark_dead(size_t slot);
+    void splice_pending();
     void cleanup_dead_threads();
+    void rebuild_indices();
+    u32 intern_source(std::string_view src);
+    std::string format_source(ForkSite site) const;
     /// The live thread running on coroutine `co`, or null.
     ThreadEntry* find_running(lua_State* co);
 

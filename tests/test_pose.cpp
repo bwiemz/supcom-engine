@@ -9,6 +9,7 @@
 #include "sim/manipulator.hpp"
 #include "sim/sca_parser.hpp"
 #include "sim/sim_state.hpp"
+#include "sim/state_io.hpp"
 #include "sim/unit.hpp"
 #include "sim/weapon.hpp"
 
@@ -17,6 +18,7 @@ extern "C" {
 #include <lua.h>
 }
 
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -112,7 +114,7 @@ TEST_CASE("A bone the animation leaves alone follows its animated parent", "[pos
     CHECK_THAT(child.position.x, WithinAbs(1.0, 1e-5));
     CHECK_THAT(child.position.z, WithinAbs(1.0, 1e-5));
     // The renderer's matrix moves the child's vertices with the root.
-    const auto& skin = unit.animated_bone_matrices()[1];
+    const auto skin = unit.animated_bone_matrices()[1];
     CHECK_THAT(skin[12], WithinAbs(1.0, 1e-5));
     CHECK_THAT(skin[14], WithinAbs(0.0, 1e-5));
 }
@@ -144,7 +146,7 @@ TEST_CASE("A rotator turns its bone on top of the animation", "[pose]") {
     CHECK_THAT(forward.x, WithinAbs(1.0, 1e-5));
     CHECK_THAT(forward.z, WithinAbs(0.0, 1e-5));
     // Its skinning matrix carries the turn: the local X column maps to -Z.
-    const auto& skin = unit.animated_bone_matrices()[1];
+    const auto skin = unit.animated_bone_matrices()[1];
     CHECK_THAT(skin[0], WithinAbs(0.0, 1e-5));
     CHECK_THAT(skin[2], WithinAbs(-1.0, 1e-5));
 }
@@ -161,7 +163,7 @@ TEST_CASE("With no manipulator moving a bone the pose is the bind pose", "[pose]
     unit.tick_manipulators(0.1f, nullptr);
 
     CHECK_THAT(unit.bone_pose(1).position.z, WithinAbs(1.0, 1e-6));
-    const auto& skin = unit.animated_bone_matrices()[1];
+    const auto skin = unit.animated_bone_matrices()[1];
     CHECK_THAT(skin[0], WithinAbs(1.0, 1e-6));
     CHECK_THAT(skin[14], WithinAbs(0.0, 1e-6));
 }
@@ -860,4 +862,207 @@ TEST_CASE("An animation plays on top of the manipulators before it", "[pose]") {
     CHECK_THAT(child.position.x, WithinAbs(1.0, 1e-5));
     const Vector3 forward = quat_rotate(child.rotation, {0, 0, 1});
     CHECK_THAT(forward.x, WithinAbs(1.0, 1e-5));
+}
+
+TEST_CASE("quat_axis_angle zero fast path is bit-exact for +0.0f and -0.0f", "[pose]") {
+    for (const char axis : {'x', 'y', 'z'}) {
+        for (const f32 angle : {0.0f, -0.0f}) {
+            const Quaternion q = quat_axis_angle(axis, angle);
+            const f32 s = osc::dmath::sin(angle * 0.5f);
+            const f32 c = osc::dmath::cos(angle * 0.5f);
+            const Quaternion ref = axis == 'x'   ? Quaternion{s, 0, 0, c}
+                                   : axis == 'z' ? Quaternion{0, 0, s, c}
+                                                 : Quaternion{0, s, 0, c};
+            CHECK(std::bit_cast<u32>(q.x) == std::bit_cast<u32>(ref.x));
+            CHECK(std::bit_cast<u32>(q.y) == std::bit_cast<u32>(ref.y));
+            CHECK(std::bit_cast<u32>(q.z) == std::bit_cast<u32>(ref.z));
+            CHECK(std::bit_cast<u32>(q.w) == std::bit_cast<u32>(ref.w));
+        }
+    }
+}
+
+TEST_CASE("Manipulator::Kind and Unit capability flags stay synchronized across lifecycle and "
+          "StateIO",
+          "[pose][save]") {
+    lua::LuaState lua;
+    SimState sim(lua.raw(), nullptr);
+    BoneData bd = make_master_and_slave();
+
+    auto owned = std::make_unique<Unit>();
+    Unit& u = *owned;
+    u.set_bone_data(&bd);
+    const EntityId id = sim.entity_registry().register_entity(std::move(owned));
+
+    CHECK_FALSE(u.has_builder_arm());
+    CHECK_FALSE(u.has_collision_detector());
+    CHECK_FALSE(u.has_aim_manipulator());
+
+    auto* rot = u.add_manipulator(std::make_unique<RotateManipulator>());
+    auto* anim = u.add_manipulator(std::make_unique<AnimManipulator>());
+    auto* slide = u.add_manipulator(std::make_unique<SlideManipulator>());
+    auto* aim = static_cast<AimManipulator*>(u.add_manipulator(std::make_unique<AimManipulator>()));
+    auto* slaver = u.add_manipulator(std::make_unique<SlaverManipulator>());
+    auto* col = u.add_manipulator(std::make_unique<CollisionDetectorManipulator>());
+    auto* foot = u.add_manipulator(std::make_unique<FootPlantManipulator>());
+    auto* storage = u.add_manipulator(
+        std::make_unique<StorageManipulator>(&sim, true, Vector3{0, 0, 0}, Vector3{0, 1, 0}));
+    auto* thrust = u.add_manipulator(std::make_unique<ThrustManipulator>());
+    auto* bone_ent = u.add_manipulator(std::make_unique<BoneEntityManipulator>(&sim, id, 0));
+
+    CHECK(rot->kind() == Manipulator::Kind::Rotate);
+    CHECK(anim->kind() == Manipulator::Kind::Anim);
+    CHECK(slide->kind() == Manipulator::Kind::Slide);
+    CHECK(aim->kind() == Manipulator::Kind::Aim);
+    CHECK(slaver->kind() == Manipulator::Kind::Slaver);
+    CHECK(col->kind() == Manipulator::Kind::CollisionDetector);
+    CHECK(foot->kind() == Manipulator::Kind::FootPlant);
+    CHECK(storage->kind() == Manipulator::Kind::Storage);
+    CHECK(thrust->kind() == Manipulator::Kind::Thrust);
+    CHECK(bone_ent->kind() == Manipulator::Kind::BoneEntity);
+
+    CHECK(u.has_aim_manipulator());
+    CHECK(u.has_collision_detector());
+    CHECK_FALSE(u.has_builder_arm());
+
+    // Setting builder_arm after add_manipulator updates the cached capability flag.
+    aim->set_builder_arm(true);
+    CHECK(u.has_builder_arm());
+
+    // StateIO round-trip restores Kind and all transient capability flags.
+    const auto bytes = save_sim_state(sim);
+    lua::LuaState lua2;
+    SimState loaded(lua2.raw(), nullptr);
+    REQUIRE(load_sim_state(loaded, bytes).empty());
+    auto* u2 = static_cast<Unit*>(loaded.entity_registry().find(id));
+    REQUIRE(u2 != nullptr);
+    REQUIRE(u2->manipulators().size() == 10);
+    CHECK(u2->manipulators()[0]->kind() == Manipulator::Kind::Rotate);
+    CHECK(u2->manipulators()[3]->kind() == Manipulator::Kind::Aim);
+    CHECK(u2->manipulators()[5]->kind() == Manipulator::Kind::CollisionDetector);
+    CHECK(u2->has_aim_manipulator());
+    CHECK(u2->has_builder_arm());
+    CHECK(u2->has_collision_detector());
+
+    // Removing / destroying manipulators clears flags cleanly.
+    col->mark_destroyed();
+    aim->mark_destroyed();
+    u.tick_manipulators(0.1f, nullptr);
+    CHECK_FALSE(u.has_collision_detector());
+    CHECK_FALSE(u.has_builder_arm());
+    CHECK_FALSE(u.has_aim_manipulator());
+}
+
+TEST_CASE("Dirty-tracked pose_ updates on precedence, enable, aim, and slaver transitions",
+          "[pose]") {
+    BoneData bd = make_master_and_slave();
+    Unit unit;
+    unit.set_bone_data(&bd);
+
+    auto& rot = static_cast<RotateManipulator&>(
+        *unit.add_manipulator(std::make_unique<RotateManipulator>()));
+    rot.set_bone_index(1);
+    rot.set_axis('y');
+    rot.set_goal(90.0f);
+    rot.set_speed(900.0f);
+    rot.set_precedence(10);
+
+    auto& slaver = static_cast<SlaverManipulator&>(
+        *unit.add_manipulator(std::make_unique<SlaverManipulator>()));
+    slaver.set_slave_bone(2);
+    slaver.set_master_bone(1);
+    slaver.set_max_rate(450.0f); // 45 deg/tick -> takes 2 ticks after master settles
+    slaver.set_precedence(5);
+
+    // Tick 1: rotator reaches 90 deg; slaver catches master in after_pose.
+    unit.tick_manipulators(0.1f, nullptr);
+    CHECK(unit.has_animated_pose());
+    const Vector3 fwd1 = quat_rotate(unit.bone_pose(2).rotation, {0, 0, 1});
+    CHECK_THAT(fwd1.z, WithinAbs(1.0, 1e-5));
+
+    // Tick 2: rotator is stationary (no change), but slaver steps 45 deg -> pose MUST update.
+    unit.tick_manipulators(0.1f, nullptr);
+    const Vector3 fwd2 = quat_rotate(unit.bone_pose(2).rotation, {0, 0, 1});
+    CHECK_THAT(fwd2.x, WithinAbs(std::sin(3.14159265 / 4.0), 1e-4));
+
+    // Tick 3..4: slaver finishes reaching 90 deg -> pose MUST update until at_goal.
+    unit.tick_manipulators(0.1f, nullptr);
+    const Vector3 fwd3 = quat_rotate(unit.bone_pose(2).rotation, {0, 0, 1});
+    CHECK_THAT(fwd3.x, WithinAbs(1.0, 1e-4));
+    if (!slaver.is_at_goal()) {
+        unit.tick_manipulators(0.1f, nullptr);
+    }
+    REQUIRE(slaver.is_at_goal());
+
+    // Steady-state ticks with no change keep exact pose and bone_world_position.
+    const Vector3 pos_steady = unit.bone_world_position(2);
+    std::vector<std::array<f32, 16>> skin_before;
+    REQUIRE(unit.compute_skinning_matrices(skin_before) == 3);
+    for (int i = 0; i < 5; ++i) {
+        unit.tick_manipulators(0.1f, nullptr);
+    }
+    const Vector3 pos_after = unit.bone_world_position(2);
+    CHECK(pos_after.x == pos_steady.x);
+    CHECK(pos_after.y == pos_steady.y);
+    CHECK(pos_after.z == pos_steady.z);
+    std::vector<std::array<f32, 16>> skin_after;
+    REQUIRE(unit.compute_skinning_matrices(skin_after) == 3);
+    for (size_t b = 0; b < skin_before.size(); ++b) {
+        for (size_t k = 0; k < 16; ++k) {
+            CHECK(std::bit_cast<u32>(skin_after[b][k]) == std::bit_cast<u32>(skin_before[b][k]));
+        }
+    }
+
+    // Disabling rotator & slaver resets pose_ back to bind pose (empty).
+    rot.set_enabled(false);
+    slaver.set_enabled(false);
+    unit.tick_manipulators(0.1f, nullptr);
+    CHECK_FALSE(unit.has_animated_pose());
+    CHECK(unit.compute_skinning_matrices(skin_after) == 0);
+}
+
+TEST_CASE("Weapon::update_aim handles more than 8 aim manipulators without skipping",
+          "[pose][aim]") {
+    lua::LuaState lua;
+    SimState sim(lua.raw(), nullptr);
+    sim.add_army("ARMY_1", "ARMY_1");
+    sim.add_army("ARMY_2", "ARMY_2");
+    BoneData bd = make_two_bones();
+
+    auto enemy_owned = std::make_unique<Unit>();
+    enemy_owned->set_army(1);
+    enemy_owned->set_position({0.0f, 0.0f, 50.0f});
+    enemy_owned->set_health(100.0f);
+    enemy_owned->set_max_health(100.0f);
+    enemy_owned->add_category("LAND");
+    const EntityId enemy_id = sim.entity_registry().register_entity(std::move(enemy_owned));
+
+    auto owned = std::make_unique<Unit>();
+    Unit& u = *owned;
+    u.set_army(0);
+    u.set_bone_data(&bd);
+    auto w = std::make_unique<Weapon>();
+    w->weapon_index = 0;
+    w->max_range = 100.0f;
+    w->fire_control_label = "Turret9";
+    w->target_priorities = {parse_category_list("LAND")};
+    w->target_entity_id = enemy_id;
+    Weapon* wp = w.get();
+    u.add_weapon(std::move(w));
+    sim.entity_registry().register_entity(std::move(owned));
+
+    std::vector<AimManipulator*> aims;
+    for (int i = 0; i < 10; ++i) {
+        auto* aim =
+            static_cast<AimManipulator*>(u.add_manipulator(std::make_unique<AimManipulator>()));
+        aim->set_weapon(0, "Turret" + std::to_string(i));
+        aim->set_yaw_bone(0);
+        aims.push_back(aim);
+    }
+
+    CHECK(wp->fire_control(u) == aims[9]);
+    wp->update(u, sim.entity_registry(), nullptr, &sim);
+    for (const AimManipulator* aim : aims) {
+        CHECK(aim->has_target());
+        CHECK(aim->target().z == 50.0f);
+    }
 }

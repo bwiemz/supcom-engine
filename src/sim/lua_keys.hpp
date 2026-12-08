@@ -25,13 +25,25 @@ enum class LuaKey : int {
     Op,        // "__op": a category expression's operation
     Left,      // "__left": its operands
     Right,     // "__right"
+    CRef,      // "_c_ref": a forked thread wrapper's coroutine registry ref
+    CSerial,   // "_c_serial": a forked thread wrapper's unique serial
+    ThreadMt,  // "__osc_thread_mt": shared metatable for thread wrappers
+    UiLeft,    // "Left": UI control layout edge (Wave 4 prep)
+    UiTop,     // "Top"
+    UiRight,   // "Right"
+    UiBottom,  // "Bottom"
+    UiWidth,   // "Width"
+    UiHeight,  // "Height"
+    UiDepth,   // "Depth"
     Count
 };
 
 /// Push `key`'s string, as lua_pushstring would.
 inline void push_key(lua_State* L, LuaKey key) {
     static constexpr const char* kNames[] = {
-        "_c_object", "_c_unit", "_c_sim_gen", "_c_entity_id", "__name", "__op", "__left", "__right",
+        "_c_object", "_c_unit", "_c_sim_gen", "_c_entity_id", "__name",          "__op",
+        "__left",    "__right", "_c_ref",     "_c_serial",    "__osc_thread_mt", "Left",
+        "Top",       "Right",   "Bottom",     "Width",        "Height",          "Depth",
     };
     static_assert(std::size(kNames) == static_cast<std::size_t>(LuaKey::Count));
     static_assert(static_cast<int>(LuaKey::Count) <= LUA_HOSTKEYS);

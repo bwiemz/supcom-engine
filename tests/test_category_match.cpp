@@ -5,9 +5,12 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "lua/category_utils.hpp"
+#include "lua/lua_state.hpp"
+#include "lua/sim_bindings.hpp"
 #include "sim/category_set.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/sim_random.hpp"
+#include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 
 extern "C" {
@@ -17,6 +20,7 @@ extern "C" {
 #include <array>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -263,4 +267,73 @@ TEST_CASE("ALLUNITS holds unit blueprints alone", "[category]") {
     CHECK_FALSE(mobile_units.matches(shell));
     // Its other categories still count
     CHECK(reclaimable.matches(tree, false));
+}
+
+TEST_CASE("CategoryIds thread-local read cache observes cross-thread interning", "[category]") {
+    constexpr int kCount = 64;
+    std::vector<osc::u32> writer_ids(kCount, 0);
+    std::thread writer([&] {
+        for (int i = 0; i < kCount; ++i) {
+            writer_ids[static_cast<size_t>(i)] =
+                osc::sim::CategoryIds::intern("W3_THREAD_CAT_" + std::to_string(i));
+        }
+    });
+    writer.join();
+
+    CHECK(osc::sim::CategoryIds::count() >= static_cast<osc::u32>(kCount));
+    for (int i = 0; i < kCount; ++i) {
+        const std::string name = "W3_THREAD_CAT_" + std::to_string(i);
+        const auto found = osc::sim::CategoryIds::find(name);
+        REQUIRE(found.has_value());
+        CHECK(*found == writer_ids[static_cast<size_t>(i)]);
+        CHECK(osc::sim::CategoryIds::intern(name) == *found);
+    }
+    CHECK_FALSE(osc::sim::CategoryIds::find("W3_NEVER_INTERNED_CAT").has_value());
+}
+
+TEST_CASE("Cached CategoryMatcher updates on late intern, handles invalidation, and bypasses "
+          "plain tables",
+          "[category]") {
+    osc::lua::LuaState state;
+    osc::sim::SimState sim(state.raw(), nullptr);
+    osc::lua::register_sim_bindings(state, sim);
+    lua_State* L = state.raw();
+
+    // 1. Cached osc_category_mt expression compiled before its name is interned.
+    REQUIRE(state.do_string("cat_late = categories.W3_LATE_INTERN_CAT + categories.LAND").ok());
+    lua_getglobal(L, "cat_late");
+    const int cat_idx = lua_gettop(L);
+    {
+        const osc::lua::CategoryMatcher m1(L, cat_idx);
+        osc::sim::CategoryBits empty_bits;
+        CHECK_FALSE(m1.matches(empty_bits));
+    }
+    const osc::u32 late_id = osc::sim::CategoryIds::intern("W3_LATE_INTERN_CAT");
+    osc::sim::CategoryBits late_bits;
+    late_bits.set(late_id);
+    {
+        const osc::lua::CategoryMatcher m2(L, cat_idx); // cache hit with late-intern refresh
+        CHECK(m2.matches(late_bits));
+    }
+    osc::lua::invalidate_category_matcher_cache(L);
+    {
+        const osc::lua::CategoryMatcher m3(L, cat_idx); // recompiled cleanly after invalidation
+        CHECK(m3.matches(late_bits));
+    }
+    lua_pop(L, 1);
+
+    // 2. Plain table without osc_category_mt bypasses cache and reflects in-place mutations.
+    REQUIRE(state.do_string("plain_cat = { __name = 'LAND' }").ok());
+    lua_getglobal(L, "plain_cat");
+    osc::sim::CategoryBits land_bits;
+    land_bits.set(osc::sim::CategoryIds::intern("LAND"));
+    osc::sim::CategoryBits air_bits;
+    air_bits.set(osc::sim::CategoryIds::intern("AIR"));
+    CHECK(osc::lua::CategoryMatcher(L, -1).matches(land_bits));
+    CHECK_FALSE(osc::lua::CategoryMatcher(L, -1).matches(air_bits));
+
+    REQUIRE(state.do_string("plain_cat.__name = 'AIR'").ok());
+    CHECK_FALSE(osc::lua::CategoryMatcher(L, -1).matches(land_bits));
+    CHECK(osc::lua::CategoryMatcher(L, -1).matches(air_bits));
+    lua_pop(L, 1);
 }

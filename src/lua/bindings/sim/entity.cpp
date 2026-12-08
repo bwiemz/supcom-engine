@@ -165,8 +165,9 @@ int entity_IsValidBone(lua_State* L) {
     if (!bd) { lua_pushboolean(L, 0); return 1; }
 
     if (lua_type(L, 2) == LUA_TSTRING) {
-        std::string name = lua_tostring(L, 2);
-        lua_pushboolean(L, bd->find_bone(name) >= 0 ? 1 : 0);
+        const char* name = lua_tostring(L, 2);
+        const bool ok = name && bd->find_bone(std::string_view(name, lua_strlen(L, 2))) >= 0;
+        lua_pushboolean(L, ok ? 1 : 0);
     } else if (lua_type(L, 2) == LUA_TNUMBER) {
         i32 idx = static_cast<i32>(lua_tonumber(L, 2));
         lua_pushboolean(L, bd->is_valid(idx) ? 1 : 0);
@@ -300,19 +301,15 @@ static int entity_GetOrientation(lua_State* L) {
     auto* e = check_entity(L);
     sim::Quaternion q;
     if (e) q = e->orientation();
-    lua_newtable(L);
-    lua_pushnumber(L, 1);
+    osc_createtable(L, 4, 0);
     lua_pushnumber(L, q.x);
-    lua_settable(L, -3);
-    lua_pushnumber(L, 2);
+    lua_rawseti(L, -2, 1);
     lua_pushnumber(L, q.y);
-    lua_settable(L, -3);
-    lua_pushnumber(L, 3);
+    lua_rawseti(L, -2, 2);
     lua_pushnumber(L, q.z);
-    lua_settable(L, -3);
-    lua_pushnumber(L, 4);
+    lua_rawseti(L, -2, 3);
     lua_pushnumber(L, q.w);
-    lua_settable(L, -3);
+    lua_rawseti(L, -2, 4);
     // The vector metatable, as Moho's quaternions carry it: FAF multiplies
     // them (EulerToQuaternion(...) * unit:GetOrientation()).
     push_vector_metatable(L);
@@ -436,7 +433,7 @@ int entity_Destroy(lua_State* L) {
         return 0;
     }
     if (e->lua_table_ref() < 0) {
-        lua_pushstring(L, "_c_object");
+        sim::push_key(L, sim::LuaKey::CObject);
         lua_pushlightuserdata(L, nullptr);
         lua_rawset(L, 1);
     }
@@ -1093,9 +1090,9 @@ static int entity_AttachBoneToEntityBone(lua_State* L) {
                                                               attach_bone_index(target, L, 4));
     manip->set_bone_index(resolve_bone_index(unit, L, 2));
     auto* raw = unit->add_manipulator(std::move(manip));
-    lua_newtable(L);
+    osc_createtable(L, 0, 1);
     const int tbl = lua_gettop(L);
-    lua_pushstring(L, "_c_object");
+    sim::push_key(L, sim::LuaKey::CObject);
     lua_pushlightuserdata(L, raw);
     lua_rawset(L, tbl);
     set_manip_metatable(L, tbl, "__osc_bone_entity_mt", "BoneEntityManipulator");

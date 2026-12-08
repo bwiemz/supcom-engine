@@ -3,11 +3,16 @@
 #include "lua/engine_bindings.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
+#include "lua/sim_bindings.hpp"
+#include "sim/saved_game.hpp"
+#include "sim/sim_snapshot.hpp"
+#include "sim/sim_state.hpp"
 #include "sim/thread_manager.hpp"
 #include "sim/waitable.hpp"
 #include "ui/ui_control.hpp"
 
 #include <string>
+#include <vector>
 
 extern "C" {
 #include <lauxlib.h>
@@ -328,4 +333,212 @@ TEST_CASE("A thread forked by a running thread runs the same tick after the rest
     tm.resume_all(1);
     CHECK(state.do_string("assert(child_at == 1, child_at)"));
     CHECK(state.do_string("assert(order == 'poc', order)"));
+}
+
+TEST_CASE("ThreadManager O(1) slots, packed wake_ticks, and lazy fork-site preserve FIFO order "
+          "across 1,000+ coroutines",
+          "[threads]") {
+    osc::lua::LuaState state;
+    lua_State* L = state.raw();
+    osc::sim::ThreadManager tm(L);
+    tm.register_in_registry(L);
+    lua_register(L, "Sleep", sleep_ticks);
+    lua_register(L, "Park", park);
+    lua_register(L, "CurrentThread", osc::sim::ThreadManager::lua_current_thread);
+    lua_register(L, "SuspendCurrentThread", osc::sim::ThreadManager::lua_suspend_current_thread);
+    lua_register(L, "ResumeThread", osc::sim::ThreadManager::lua_resume_thread);
+    lua_register(L, "ForkThread", [](lua_State* s) {
+        lua_pushstring(s, "osc_thread_mgr");
+        lua_rawget(s, LUA_REGISTRYINDEX);
+        auto* m = static_cast<osc::sim::ThreadManager*>(lua_touserdata(s, -1));
+        lua_pop(s, 1);
+        return m->fork_thread(s);
+    });
+
+    TestWait wait;
+    g_wait = &wait;
+    REQUIRE(state.do_string(R"(
+        done_order = {}
+        done_n = 0
+        handles = {}
+        suspended_handles = {}
+        susp_n = 0
+        function record(id)
+            done_n = done_n + 1
+            done_order[done_n] = id
+        end
+        function sleeper_fn(id, delay)
+            Sleep(delay)
+            record(id)
+        end
+        function susp_fn(id)
+            susp_n = susp_n + 1
+            suspended_handles[susp_n] = CurrentThread()
+            SuspendCurrentThread()
+            record(id)
+        end
+        function self_kill_fn(id)
+            CurrentThread():Destroy()
+            Sleep(2)
+            record(id)
+        end
+        function spawn_all()
+            local d = 2
+            for i = 1, 1024 do
+                if i == 500 then
+                    handles[i] = ForkThread(self_kill_fn, i)
+                elseif i == 600 or i == 900 then
+                    handles[i] = ForkThread(susp_fn, i)
+                else
+                    handles[i] = ForkThread(sleeper_fn, i, d)
+                    d = d + 1
+                    if d > 5 then d = 2 end
+                end
+            end
+        end
+        spawn_all()
+    )"));
+    REQUIRE(tm.active_count() == 1024);
+
+    // Kill every 4th coroutine before first resume (256 killed; note 500, 600, 900 are % 4 == 0,
+    // so only kill i % 4 == 1 to keep 500, 600, 900 alive for their specific checks).
+    REQUIRE(state.do_string(R"(
+        for i = 1, 1024, 4 do
+            handles[i]:Destroy()
+        end
+    )"));
+    CHECK(tm.active_count() == 768);
+
+    // Tick 1: all surviving 768 run initial body; 500 self-kills, 600 & 900 suspend, rest sleep.
+    tm.resume_all(1);
+    CHECK(tm.active_count() == 767);
+
+    // describe_threads lazily formats fork-site strings ("...:line") for live threads.
+    const auto desc = tm.describe_threads();
+    REQUIRE(desc.size() == 767);
+    CHECK(desc.front().find("forked at ") != std::string::npos);
+    CHECK(desc.front().find(':') != std::string::npos);
+
+    // Run through tick 6 so all sleepers (delays 2..5 -> ticks 2..5) finish in exact FIFO order.
+    for (osc::u32 tick = 2; tick <= 6; ++tick) {
+        tm.resume_all(tick);
+    }
+    CHECK(tm.active_count() == 2); // only suspended 600 and 900 remain
+
+    // Resume suspended 600 and 900 via O(1) ResumeThread.
+    REQUIRE(state.do_string(R"(
+        ResumeThread(suspended_handles[1])
+        ResumeThread(suspended_handles[2])
+    )"));
+    tm.resume_all(7);
+    CHECK(tm.active_count() == 0);
+
+    // Verify exact FIFO completion order: for each wake tick 2..5, ascending ids; then 600, 900.
+    std::vector<int> expected;
+    expected.reserve(767);
+    for (int delay = 2; delay <= 5; ++delay) {
+        int d = 2;
+        for (int i = 1; i <= 1024; ++i) {
+            if (i == 500 || i == 600 || i == 900) continue;
+            const int this_d = d;
+            d = d + 1;
+            if (d > 5) d = 2;
+            if ((i - 1) % 4 == 0) continue; // killed before tick 1
+            if (this_d == delay) expected.push_back(i);
+        }
+    }
+    expected.push_back(600);
+    expected.push_back(900);
+
+    lua_pushstring(L, "done_n");
+    lua_rawget(L, LUA_GLOBALSINDEX);
+    const auto got_n = static_cast<size_t>(lua_tonumber(L, -1));
+    lua_pop(L, 1);
+    REQUIRE(got_n == expected.size());
+    lua_pushstring(L, "done_order");
+    lua_rawget(L, LUA_GLOBALSINDEX);
+    for (size_t k = 0; k < expected.size(); ++k) {
+        lua_rawgeti(L, -1, static_cast<int>(k) + 1);
+        const int got = static_cast<int>(lua_tonumber(L, -1));
+        lua_pop(L, 1);
+        REQUIRE(got == expected[k]);
+    }
+    lua_pop(L, 1);
+    g_wait = nullptr;
+}
+
+TEST_CASE("ThreadManager snapshot save/load rebuilds O(1) ref_to_slot_, wake_ticks_, and "
+          "fork_sites_",
+          "[threads][snapshot]") {
+    osc::sim::GameSetup game;
+    game.scenario = "/maps/test/test_scenario.lua";
+    game.seed = 19;
+
+    osc::lua::LuaState state;
+    osc::sim::SimState sim(state.raw(), nullptr);
+    osc::lua::register_moho_bindings(state, sim);
+    osc::lua::register_sim_bindings(state, sim);
+    lua_register(state.raw(), "Sleep", sleep_ticks);
+    sim.add_army("ARMY_1", "ARMY_1");
+    sim.set_game_setup(game);
+    sim.set_recording(true);
+
+    REQUIRE(state.do_string(R"(
+        done = 0
+        susp_h = nil
+        kill_h = nil
+        function worker(n)
+            Sleep(n)
+            done = done + 1
+        end
+        function suspender()
+            susp_h = CurrentThread()
+            SuspendCurrentThread()
+            done = done + 10
+        end
+        function boot()
+            for i = 1, 20 do
+                local h = ForkThread(worker, i + 2)
+                if i == 10 then kill_h = h end
+            end
+            ForkThread(suspender)
+        end
+        boot()
+    )"));
+
+    lua_settop(state.raw(), 0);
+    sim.tick(); // threads start, sleep / suspend
+    REQUIRE(sim.thread_manager().active_count() == 21);
+    const auto desc_before = sim.thread_manager().describe_threads();
+
+    lua_settop(state.raw(), 0);
+    const osc::sim::SavedGame save = osc::sim::save_game(sim, "threads");
+    REQUIRE_FALSE(save.snapshot.empty());
+
+    osc::lua::LuaState state2;
+    osc::sim::SimState restored(state2.raw(), nullptr);
+    osc::lua::register_moho_bindings(state2, restored);
+    osc::lua::register_sim_bindings(state2, restored);
+    lua_register(state2.raw(), "Sleep", sleep_ticks);
+    restored.add_army("ARMY_1", "ARMY_1");
+    restored.set_game_setup(game);
+    lua_settop(state2.raw(), 0);
+    const std::string err = osc::sim::load_snapshot(restored, save.snapshot);
+    INFO(err);
+    REQUIRE(err.empty());
+
+    CHECK(restored.thread_manager().active_count() == 21);
+    CHECK(restored.thread_manager().describe_threads() == desc_before);
+
+    // Exercise O(1) KillThread + ResumeThread identically on both original and restored sims.
+    REQUIRE(state.do_string("KillThread(kill_h); ResumeThread(susp_h)"));
+    REQUIRE(state2.do_string("KillThread(kill_h); ResumeThread(susp_h)"));
+    for (int t = 0; t < 25; ++t) {
+        sim.tick();
+        restored.tick();
+    }
+    CHECK(sim.thread_manager().active_count() == 0);
+    CHECK(restored.thread_manager().active_count() == 0);
+    CHECK(restored.compute_sync_checksum() == sim.compute_sync_checksum());
+    CHECK(state2.do_string("assert(done == 29, done)"));
 }

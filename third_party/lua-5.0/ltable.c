@@ -34,6 +34,7 @@
 #include "lobject.h"
 #include "lstate.h"
 #include "ltable.h"
+#include "ltm.h"
 
 
 /*
@@ -330,7 +331,7 @@ Table *luaH_new (lua_State *L, int narray, int lnhash) {
   /* OpenSupCom: during f_luaopen defaultmeta is not a table yet (gc is
      NULL); read the pointer without the member access hvalue() does. */
   t->metatable = cast(Table *, defaultmeta(L)->value.gc);
-  t->flags = cast(lu_byte, ~0);
+  t->flags = cast(lu_byte, TM_FASTFLAGS_INIT);
   /* temporary values (kept only if some malloc fails) */
   t->array = NULL;
   t->sizearray = 0;
@@ -486,6 +487,8 @@ const TObject *luaH_get (Table *t, const TObject *key) {
 
 TObject *luaH_set (lua_State *L, Table *t, const TObject *key) {
   luaC_frozenbarrier(L, t);  /* OpenSupCom (M224g): lgc.h */
+  if (G(L)->category_mt != NULL && t->metatable == G(L)->category_mt)
+    G(L)->category_write_epoch++;
   const TObject *p = luaH_get(t, key);
   t->flags = 0;
   if (p != &luaO_nilobject)
@@ -501,6 +504,8 @@ TObject *luaH_set (lua_State *L, Table *t, const TObject *key) {
 
 TObject *luaH_setnum (lua_State *L, Table *t, int key) {
   luaC_frozenbarrier(L, t);  /* OpenSupCom (M224g): lgc.h */
+  if (G(L)->category_mt != NULL && t->metatable == G(L)->category_mt)
+    G(L)->category_write_epoch++;
   const TObject *p = luaH_getnum(t, key);
   if (p != &luaO_nilobject)
     return cast(TObject *, p);
