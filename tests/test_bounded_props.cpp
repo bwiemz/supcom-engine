@@ -116,7 +116,7 @@ TEST_CASE("Bounded props survive a save and load", "[sim][props][save]") {
     CHECK(loaded.bounded_props().lowest() == loaded.entity_registry().find(cheap));
 }
 
-TEST_CASE("Evicting a bounded prop past 1000 rebuilds StaticPropTable and drops it",
+TEST_CASE("Evicting a bounded prop past 1000 tombstones StaticPropTable and drops it",
           "[sim][props][snapshot]") {
     Wrecks w;
     const osc::sim::EntityId cheap = w.add(10.0);
@@ -133,8 +133,9 @@ TEST_CASE("Evicting a bounded prop past 1000 rebuilds StaticPropTable and drops 
     osc::sim::WorldSnapshot after;
     osc::sim::capture_world(w.sim, after);
     REQUIRE(after.static_props != nullptr);
-    CHECK(after.static_props.get() != before.static_props.get());
-    CHECK(after.static_props->entities.size() == 1000);
+    CHECK(after.static_props.get() == before.static_props.get());
+    CHECK(after.static_prop_tombstones == std::vector<osc::sim::EntityId>{cheap});
+    CHECK(after.total_entity_count() == 1000);
     CHECK(after.find(cheap) == nullptr);
     CHECK(after.find(added) != nullptr);
 }

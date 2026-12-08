@@ -48,9 +48,12 @@ public:
     std::vector<std::array<f32, 16>> pose;
     void set_pose(std::vector<std::array<f32, 16>> next_pose);
 
-    /// Transient snapshot bookkeeping: true while captured in StaticPropTable.
+    /// Transient snapshot bookkeeping: whether captured in StaticPropTable or
+    /// tracked in EntityRegistry::dynamic_prop_ids_.
     bool in_static_snapshot() const { return in_static_snapshot_; }
     void set_in_static_snapshot(bool on) const { in_static_snapshot_ = on; }
+    bool in_dynamic_props() const { return in_dynamic_props_; }
+    void set_in_dynamic_props(bool on) const { in_dynamic_props_ = on; }
 
     i32 bounded_priority = 0;
     i32 bounded_tick = 0;
@@ -58,6 +61,7 @@ public:
 
 private:
     mutable bool in_static_snapshot_ = false;
+    mutable bool in_dynamic_props_ = false;
 };
 
 } // namespace osc::sim

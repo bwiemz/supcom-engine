@@ -64,19 +64,16 @@ void Prop::fall_down(f32 size_x) {
     fall_size_x = size_x;
     wake();
     if (const EntityRegistry* reg = registry()) {
-        reg->bump_static_prop_gen();
+        reg->note_prop_mutated(*this);
     }
 }
 
 void Prop::sink_away(f32 rate) {
-    const bool was_motor = has_motor();
     sink_rate = rate;
     fall_motor = false;
     wake();
-    if (in_static_snapshot_ || !was_motor || !has_motor()) {
-        if (const EntityRegistry* reg = registry()) {
-            reg->bump_static_prop_gen();
-        }
+    if (const EntityRegistry* reg = registry()) {
+        reg->note_prop_mutated(*this);
     }
 }
 
@@ -86,17 +83,15 @@ void Prop::whack(f32 nx, f32 nz, f32 force, bool breaks) {
         fall_breaks = breaks;
     }
     fall_speed += force;
-    if (in_static_snapshot_) {
-        if (const EntityRegistry* reg = registry()) {
-            reg->bump_static_prop_gen();
-        }
+    if (const EntityRegistry* reg = registry()) {
+        reg->note_prop_mutated(*this);
     }
 }
 
 void Prop::set_pose(std::vector<std::array<f32, 16>> next_pose) {
     pose = std::move(next_pose);
     if (const EntityRegistry* reg = registry()) {
-        reg->bump_static_prop_gen();
+        reg->note_prop_mutated(*this);
     }
 }
 
