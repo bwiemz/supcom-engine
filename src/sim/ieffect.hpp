@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/interned_string.hpp"
 #include "core/types.hpp"
 #include "sim/decal.hpp"
 #include "sim/entity.hpp"
@@ -7,14 +8,19 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace osc::sim {
+
+class IEffectRegistry;
 
 /// How many ticks an emitter with this Lifetime (ticks: its blueprint's, or
 /// a LIFETIME param) emits before it ends, or -1 for one that emits on.
@@ -43,22 +49,43 @@ enum class EffectType : u8 {
 };
 
 /// Lightweight tracked VFX object. Returned by Create*Emitter/Beam/Decal globals.
-/// Uses _c_object lightuserdata pattern for Lua binding.
-/// Currently state-tracking only; rendering comes in a later milestone.
+/// Pooled inside IEffectRegistry's pointer-stable slabs; cold parameter/curve/light
+/// fields live in a lazily allocated RareData side-struct.
 class IEffect {
     friend struct StateIO; // snapshots (state_io.hpp)
+    friend class IEffectRegistry;
+
 public:
+    /// An emitter's runtime parameters and curves as scripts set them
+    /// (M214d): the renderer's emitter takes them over its blueprint's.
+    /// `serial` changes with each, so it knows to take them afresh.
+    struct EmitterCurveOp {
+        u8 curve = 0;        ///< EEmitterCurve (sim/emitter_params.hpp)
+        bool resize = false; ///< ResizeEmitterCurve(length a); else a one-key curve
+        f32 a = 0, b = 0;    ///< SetEmitterCurveParam's height and size
+    };
+
+    struct RareData {
+        std::unordered_map<std::string, f64> params;
+        std::array<f32, 26> emitter_params{}; ///< by EEmitterParam, where set
+        std::vector<EmitterCurveOp> curve_ops;
+        std::string glow_texture;
+        std::string ramp_texture;
+    };
+
     u32 id() const { return id_; }
     void set_id(u32 i) { id_ = i; }
 
     EffectType type() const { return type_; }
-    void set_type(EffectType t) { type_ = t; }
+    void set_type(EffectType t);
 
-    const std::string& blueprint_path() const { return blueprint_path_; }
-    void set_blueprint_path(const std::string& p) { blueprint_path_ = p; }
+    const std::string& blueprint_path() const { return blueprint_path_.str(); }
+    InternedString interned_blueprint_path() const { return blueprint_path_; }
+    void set_blueprint_path(std::string_view p) { blueprint_path_ = InternedString(p); }
+    void set_blueprint_path(InternedString p) { blueprint_path_ = p; }
 
     EntityId entity_id() const { return entity_id_; }
-    void set_entity_id(EntityId id) { entity_id_ = id; }
+    void set_entity_id(EntityId id);
 
     EntityId target_entity_id() const { return target_entity_id_; }
     void set_target_entity_id(EntityId id) { target_entity_id_ = id; }
@@ -78,10 +105,14 @@ public:
     f32 offset_x() const { return offset_x_; }
     f32 offset_y() const { return offset_y_; }
     f32 offset_z() const { return offset_z_; }
-    void set_offset(f32 x, f32 y, f32 z) { offset_x_ = x; offset_y_ = y; offset_z_ = z; }
+    void set_offset(f32 x, f32 y, f32 z) {
+        offset_x_ = x;
+        offset_y_ = y;
+        offset_z_ = z;
+    }
 
     bool destroyed() const { return destroyed_; }
-    void mark_destroyed() { destroyed_ = true; }
+    void mark_destroyed();
 
     /// The registry reference that keeps its Lua handle alive while it
     /// lives (LUA_NOREF, -2, before a script first sees it).
@@ -89,47 +120,39 @@ public:
     void set_lua_table_ref(int r) { lua_table_ref_ = r; }
 
     /// Runtime parameter overrides (SetEmitterParam).
-    void set_param(const std::string& name, f64 value) {
-        params_[name] = value;
-        if (name == "LIFETIME") lifetime_ = value;
-        if (name == "THICKNESS") thickness_ = value;
-        if (name == "LENGTH") length_ = value;
-    }
+    void set_param(const std::string& name, f64 value);
     f64 get_param(const std::string& name) const {
-        auto it = params_.find(name);
-        return it != params_.end() ? it->second : 0.0;
+        if (!rare_) return 0.0;
+        auto it = rare_->params.find(name);
+        return it != rare_->params.end() ? it->second : 0.0;
     }
 
-    /// An emitter's runtime parameters and curves as scripts set them
-    /// (M214d): the renderer's emitter takes them over its blueprint's.
-    /// `serial` changes with each, so it knows to take them afresh.
-    struct EmitterCurveOp {
-        u8 curve = 0;        ///< EEmitterCurve (sim/emitter_params.hpp)
-        bool resize = false; ///< ResizeEmitterCurve(length a); else a one-key curve
-        f32 a = 0, b = 0;    ///< SetEmitterCurveParam's height and size
-    };
     void set_emitter_param(u8 param, f32 value) {
-        if (param >= emitter_params_.size()) return;
-        emitter_params_[param] = value;
+        if (param >= 26) return;
+        ensure_rare().emitter_params[param] = value;
         emitter_params_set_ |= 1u << param;
         ++overrides_serial_;
     }
     /// SetEmitterCurveParam replaces what came before on its curve; a resize
     /// replaces the resize before it (resizing twice is resizing once).
     void add_curve_op(const EmitterCurveOp& op) {
+        auto& ops = ensure_rare().curve_ops;
         if (!op.resize)
-            std::erase_if(curve_ops_, [&](const EmitterCurveOp& o) { return o.curve == op.curve; });
+            std::erase_if(ops, [&](const EmitterCurveOp& o) { return o.curve == op.curve; });
         else
-            std::erase_if(curve_ops_,
+            std::erase_if(ops,
                           [&](const EmitterCurveOp& o) { return o.curve == op.curve && o.resize; });
-        curve_ops_.push_back(op);
+        ops.push_back(op);
         ++overrides_serial_;
     }
     u32 emitter_params_set() const { return emitter_params_set_; }
     f32 emitter_param(u8 param) const {
-        return param < emitter_params_.size() ? emitter_params_[param] : 0;
+        return (rare_ && param < rare_->emitter_params.size()) ? rare_->emitter_params[param] : 0;
     }
-    const std::vector<EmitterCurveOp>& curve_ops() const { return curve_ops_; }
+    const std::vector<EmitterCurveOp>& curve_ops() const {
+        static const std::vector<EmitterCurveOp> kEmpty;
+        return rare_ ? rare_->curve_ops : kEmpty;
+    }
     u32 overrides_serial() const { return overrides_serial_; }
 
     /// When an emitter stops of itself (game seconds; negative: it emits
@@ -137,7 +160,7 @@ public:
     /// LIFETIME param. Its effect then ends, as Moho's emitter does; the
     /// renderer lets the particles already out fade.
     f64 ends_at() const { return ends_at_; }
-    void set_ends_at(f64 t) { ends_at_ = t; }
+    void set_ends_at(f64 t);
     /// The tick it was made on, which an emitter's lifetime counts from.
     u32 created_tick() const { return created_tick_; }
     void set_created_tick(u32 tick) { created_tick_ = tick; }
@@ -160,7 +183,29 @@ public:
     /// world capture reads: kept aside, not looked up by name each time.
     f64 thickness() const { return thickness_; }
     f64 length() const { return length_; }
-    void set_birth_time(f64 t) { birth_time_ = t; }
+    void set_birth_time(f64 t);
+
+    /// Exact expiration check matching Moho / original expire_timed().
+    bool is_expired(f64 game_time) const {
+        if (ends_at_ >= 0.0 && game_time >= ends_at_) return true;
+        if (birth_time_ >= 0.0 && lifetime_ > 0.0 && (game_time - birth_time_) >= lifetime_)
+            return true;
+        return false;
+    }
+
+    /// Conservative lower-bound expiry timestamp for the min-heap so IEEE-754
+    /// rounding of `game_time - birth_time_ >= lifetime_` never pops a tick late.
+    std::optional<f64> earliest_expiry_key() const {
+        constexpr f64 kInf = std::numeric_limits<f64>::infinity();
+        f64 key = kInf;
+        if (ends_at_ >= 0.0) key = ends_at_;
+        if (birth_time_ >= 0.0 && lifetime_ > 0.0) {
+            const f64 sum = birth_time_ + lifetime_;
+            const f64 conservative = sum - (std::abs(sum) * 1e-12 + 1e-12);
+            if (conservative < key) key = conservative;
+        }
+        return std::isfinite(key) ? std::optional<f64>(key) : std::nullopt;
+    }
 
     /// Where an At-emitter was made (CreateEmitterAtEntity/AtBone: its
     /// entity's bone as it was then; M214c). It stays there: only attached
@@ -188,15 +233,80 @@ public:
     void set_light_size(f32 s) { light_size_ = s; }
     f32 light_duration() const { return light_duration_; }
     void set_light_duration(f32 d) { light_duration_ = d; }
-    const std::string& glow_texture() const { return glow_texture_; }
-    void set_glow_texture(const std::string& t) { glow_texture_ = t; }
-    const std::string& ramp_texture() const { return ramp_texture_; }
-    void set_ramp_texture(const std::string& t) { ramp_texture_ = t; }
+    const std::string& glow_texture() const {
+        static const std::string kEmpty;
+        return rare_ ? rare_->glow_texture : kEmpty;
+    }
+    void set_glow_texture(const std::string& t) {
+        if (!t.empty() || rare_) ensure_rare().glow_texture = t;
+    }
+    const std::string& ramp_texture() const {
+        static const std::string kEmpty;
+        return rare_ ? rare_->ramp_texture : kEmpty;
+    }
+    void set_ramp_texture(const std::string& t) {
+        if (!t.empty() || rare_) ensure_rare().ramp_texture = t;
+    }
 
 private:
+    static constexpr u32 kNoIndex = std::numeric_limits<u32>::max();
+
+    RareData& ensure_rare() {
+        if (!rare_) rare_ = std::make_unique<RareData>();
+        return *rare_;
+    }
+
+    bool wants_attached_tracking() const {
+        if (destroyed_ || !entity_id_) return false;
+        return type_ == EffectType::ATTACHED_EMITTER || type_ == EffectType::TRAIL_EMITTER ||
+               type_ == EffectType::ATTACHED_BEAM;
+    }
+
+    void reset_for_reuse() {
+        id_ = 0;
+        type_ = EffectType::EMITTER_AT_ENTITY;
+        blueprint_path_ = InternedString{};
+        entity_id_ = EntityId{};
+        target_entity_id_ = EntityId{};
+        bone_index_ = -1;
+        target_bone_index_ = -1;
+        army_ = 0;
+        scale_ = 1.0f;
+        offset_x_ = 0;
+        offset_y_ = 0;
+        offset_z_ = 0;
+        destroyed_ = false;
+        lua_table_ref_ = -2;
+        emitter_params_set_ = 0;
+        overrides_serial_ = 0;
+        birth_time_ = -1.0;
+        lifetime_ = 0.0;
+        thickness_ = 0.0;
+        length_ = 0.0;
+        ends_at_ = -1.0;
+        created_tick_ = 0;
+        has_emitter_blueprint_ = false;
+        has_frame_ = false;
+        frame_position_ = {};
+        frame_rotation_ = {};
+        decal_.reset();
+        seen_by_ = 0;
+        light_size_ = 0;
+        light_duration_ = 0;
+        rare_.reset();
+        owner_ = nullptr;
+        active_idx_ = kNoIndex;
+        attached_idx_ = kNoIndex;
+        queued_for_gc_ = false;
+    }
+
     u32 id_ = 0;
     EffectType type_ = EffectType::EMITTER_AT_ENTITY;
-    std::string blueprint_path_;
+    bool destroyed_ = false;
+    bool has_emitter_blueprint_ = false;
+    bool has_frame_ = false;
+    bool queued_for_gc_ = false; ///< transient: already queued in owner_->pending_gc_
+    InternedString blueprint_path_;
     EntityId entity_id_{};        // parent entity
     EntityId target_entity_id_{}; // for beam entity-to-entity
     i32 bone_index_ = -1;
@@ -204,136 +314,473 @@ private:
     i32 army_ = 0;
     f32 scale_ = 1.0f;
     f32 offset_x_ = 0, offset_y_ = 0, offset_z_ = 0;
-    bool destroyed_ = false;
     int lua_table_ref_ = -2; // LUA_NOREF
-    std::unordered_map<std::string, f64> params_;
-    std::array<f32, 26> emitter_params_{}; ///< by EEmitterParam, where set
-    u32 emitter_params_set_ = 0;           ///< a bit per one set
-    std::vector<EmitterCurveOp> curve_ops_;
+    u32 emitter_params_set_ = 0;
     u32 overrides_serial_ = 0;
+    u32 created_tick_ = 0;
+    u32 seen_by_ = 0;
+    f32 light_size_ = 0;
+    f32 light_duration_ = 0;
 
     f64 birth_time_ = -1.0; // -1 = no auto-expiry
     f64 lifetime_ = 0.0;    // params_' LIFETIME (0 when unset)
     f64 thickness_ = 0.0;   // params_' THICKNESS (0 when unset)
     f64 length_ = 0.0;      // params_' LENGTH (0 when unset)
     f64 ends_at_ = -1.0;    // an emitter's end (see ends_at)
-    u32 created_tick_ = 0;
-    bool has_emitter_blueprint_ = false;
-    bool has_frame_ = false;
+
     Vector3 frame_position_;
     Quaternion frame_rotation_;
-
     std::shared_ptr<const DecalSpec> decal_;
-    u32 seen_by_ = 0;
+    std::unique_ptr<RareData> rare_; ///< cold params/curves/light textures (lazily allocated)
 
-    // Light particle fields
-    f32 light_size_ = 0;
-    f32 light_duration_ = 0;
-    std::string glow_texture_;
-    std::string ramp_texture_;
+    IEffectRegistry* owner_ = nullptr; ///< transient back-pointer to owning registry
+    u32 active_idx_ = kNoIndex;        ///< transient index in owner_->effects_
+    u32 attached_idx_ = kNoIndex;      ///< transient index in owner_->attached_effects_
 };
 
-inline void IEffect::end_after(f64 lifetime, f64 seconds_per_tick) {
-    const f64 ticks = emitter_life_ticks(lifetime);
-    ends_at_ = ticks >= 0 ? (static_cast<f64>(created_tick_) + ticks) * seconds_per_tick : -1.0;
-}
-
-/// Registry that owns all IEffect instances. Provides creation, lookup, and cleanup.
+/// Registry that owns all IEffect instances in pointer-stable slabs.
 /// Scripts refer to effects by id (never by pointer): gc() frees destroyed
-/// effects while trash bags may still Destroy() their handles.
+/// effects while trash bags may still Destroy() their handles. Slots are only
+/// recycled strictly AFTER gc()'s release callback has unref'd the Lua handle.
 class IEffectRegistry {
     friend struct StateIO; // snapshots (state_io.hpp)
+    friend class IEffect;
+
 public:
-    /// Create a new IEffect with auto-incremented ID.
+    static constexpr size_t kChunkSize = 256;
+
+    struct CachedEffectBlueprint {
+        InternedString interned_path;
+        u8 valid_mask = 0; ///< bit 0: Emitter, bit 1: Beam, bit 2: TrailEmitter
+        bool emitter_checked = false;
+        bool beam_checked = false;
+        bool trail_checked = false;
+        bool lifetime_checked = false;
+        std::optional<f64> emitter_lifetime;
+    };
+
+    /// Transparent string_view hash/equality for zero-allocation blueprint lookups.
+    struct SvHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view sv) const noexcept {
+            return std::hash<std::string_view>{}(sv);
+        }
+    };
+    struct SvEqual {
+        using is_transparent = void;
+        bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
+    };
+
+    IEffectRegistry() = default;
+    ~IEffectRegistry() = default;
+    IEffectRegistry(const IEffectRegistry&) = delete;
+    IEffectRegistry& operator=(const IEffectRegistry&) = delete;
+    IEffectRegistry(IEffectRegistry&&) = delete;
+    IEffectRegistry& operator=(IEffectRegistry&&) = delete;
+
+    /// Create a new IEffect with auto-incremented ID from the pointer-stable pool.
     IEffect* create() {
-        auto fx = std::make_unique<IEffect>();
-        fx->set_id(next_id_++);
-        auto* ptr = fx.get();
-        effects_.push_back(std::move(fx));
-        by_id_[ptr->id()] = ptr;
+        IEffect* ptr = acquire_slot();
+        ptr->set_id(next_id_++);
+        ptr->owner_ = this;
+        ptr->active_idx_ = static_cast<u32>(effects_.size());
+        effects_.push_back(ptr);
+        id_map_.insert(ptr->id(), ptr);
         return ptr;
     }
 
     /// The live (not destroyed) effect with this id, or nullptr.
-    IEffect* find(u32 id) {
-        auto it = by_id_.find(id);
-        return it != by_id_.end() && !it->second->destroyed() ? it->second : nullptr;
+    IEffect* find(u32 id) const {
+        IEffect* fx = id_map_.find(id);
+        return (fx && !fx->destroyed()) ? fx : nullptr;
     }
 
     /// Mark timed effects whose lifetime has expired as destroyed: decals,
     /// splats and lights by their LIFETIME, and emitters that have stopped
-    /// emitting.
+    /// emitting. Uses a min-heap keyed by conservative earliest expiry so
+    /// long-lived decals and untimed effects cost O(0) per tick.
     void expire_timed(f64 game_time) {
-        for (auto& fx : effects_) {
-            if (!fx || fx->destroyed()) continue;
-            if (fx->ends_at() >= 0 && game_time >= fx->ends_at()) {
+        if (timed_heap_.empty()) return;
+        std::vector<TimedEntry> requeue;
+        while (!timed_heap_.empty() && timed_heap_.front().expire_at <= game_time) {
+            std::pop_heap(timed_heap_.begin(), timed_heap_.end(), TimedCompare{});
+            const TimedEntry entry = timed_heap_.back();
+            timed_heap_.pop_back();
+            IEffect* fx = find(entry.id);
+            if (!fx) continue; // already destroyed or reclaimed
+            if (fx->is_expired(game_time)) {
                 fx->mark_destroyed();
-                continue;
+            } else if (const auto next = fx->earliest_expiry_key();
+                       next.has_value() && *next <= game_time) {
+                // Conservative lower bound popped slightly before exact IEEE-754 expiry.
+                requeue.push_back(
+                    {std::nextafter(game_time, std::numeric_limits<f64>::infinity()), entry.id});
             }
-            if (fx->birth_time() < 0) continue; // no auto-expiry
-            f64 lifetime = fx->lifetime();
-            if (lifetime > 0 && (game_time - fx->birth_time()) >= lifetime) {
-                fx->mark_destroyed();
-            }
+        }
+        for (const TimedEntry& e : requeue) {
+            timed_heap_.push_back(e);
+            std::push_heap(timed_heap_.begin(), timed_heap_.end(), TimedCompare{});
         }
     }
 
     /// Destroy the effects that follow an entity which is gone: its attached
-    /// emitters, trails and beams go with it, as in Moho. (One-shot emitters
-    /// placed at an entity or bone stay: a death explosion outlives the unit.)
-    /// `gone(id)` says whether entity `id` no longer exists.
+    /// emitters, trails and beams go with it, as in Moho. Only scans the compact
+    /// attached-effect watchlist (skips decals, splats, at-bone/at-entity emitters).
     template <typename Gone> void destroy_detached(Gone gone) {
-        for (auto& fx : effects_) {
-            if (!fx || fx->destroyed() || !fx->entity_id()) {
+        size_t i = 0;
+        while (i < attached_effects_.size()) {
+            IEffect* fx = attached_effects_[i];
+            if (!fx || !fx->wants_attached_tracking()) {
+                detach_from_watchlist_at(i);
                 continue;
             }
-            const EffectType t = fx->type();
-            if (t != EffectType::ATTACHED_EMITTER && t != EffectType::TRAIL_EMITTER &&
-                t != EffectType::ATTACHED_BEAM)
+            if (gone(fx->entity_id())) {
+                detach_from_watchlist_at(i);
+                fx->mark_destroyed();
                 continue;
-            if (gone(fx->entity_id())) fx->mark_destroyed();
+            }
+            ++i;
         }
     }
 
-    /// Remove destroyed effects (call periodically).
-    /// Free the destroyed effects; `release(fx)` runs for each first (the
-    /// sim drops its Lua handle there).
+    /// Free destroyed effects; `release(fx)` runs for each in deterministic
+    /// ascending creation-id order strictly BEFORE the slot is recycled.
     template <typename Release> void gc(Release release) {
-        for (const auto& fx : effects_) {
-            if (fx && fx->destroyed()) {
-                release(*fx);
-                by_id_.erase(fx->id());
-            }
+        if (pending_gc_.empty()) return;
+        if (pending_gc_.size() > 1) {
+            std::sort(pending_gc_.begin(), pending_gc_.end(),
+                      [](const IEffect* a, const IEffect* b) { return a->id() < b->id(); });
         }
-        effects_.erase(
-            std::remove_if(effects_.begin(), effects_.end(),
-                           [](const std::unique_ptr<IEffect>& fx) {
-                               return !fx || fx->destroyed();
-                           }),
-            effects_.end());
+        size_t min_idx = effects_.size();
+        for (IEffect* fx : pending_gc_) {
+            if (!fx) continue;
+            release(*fx);
+            id_map_.erase(fx->id());
+            remove_from_attached_watchlist(fx);
+            if (fx->active_idx_ < effects_.size()) {
+                effects_[fx->active_idx_] = nullptr;
+                if (fx->active_idx_ < min_idx) min_idx = fx->active_idx_;
+            }
+            fx->reset_for_reuse();
+            free_slots_.push_back(fx);
+        }
+        pending_gc_.clear();
+
+        if (min_idx < effects_.size()) {
+            size_t write = min_idx;
+            for (size_t read = min_idx; read < effects_.size(); ++read) {
+                if (IEffect* live = effects_[read]) {
+                    effects_[write] = live;
+                    live->active_idx_ = static_cast<u32>(write);
+                    ++write;
+                }
+            }
+            effects_.resize(write);
+        }
     }
     void gc() {
         gc([](IEffect&) {});
     }
 
-    const std::vector<std::unique_ptr<IEffect>>& all() const { return effects_; }
+    const std::vector<IEffect*>& all() const { return effects_; }
     size_t count() const { return effects_.size(); }
 
     /// An emitter blueprint's Lifetime (ticks; none for a path that isn't
     /// an emitter blueprint), from `compute` the first time it is asked.
     template <typename Compute>
-    std::optional<f64> blueprint_lifetime(const std::string& path, Compute compute) {
+    std::optional<f64> blueprint_lifetime(std::string_view path, Compute compute) {
         auto it = lifetime_by_blueprint_.find(path);
         if (it == lifetime_by_blueprint_.end())
-            it = lifetime_by_blueprint_.emplace(path, compute()).first;
+            it = lifetime_by_blueprint_.emplace(std::string(path), compute()).first;
         return it->second;
     }
 
+    /// Look up or insert a cached effect blueprint entry keyed by raw script path
+    /// (zero heap allocation on cache hit). Invalidated automatically if `store_tag`
+    /// or `store_count` changes.
+    CachedEffectBlueprint& effect_blueprint_cache_entry(std::string_view raw_path,
+                                                        const void* store_tag, size_t store_count) {
+        if (bp_cache_store_tag_ != store_tag || bp_cache_store_count_ != store_count) {
+            effect_bp_cache_.clear();
+            bp_cache_store_tag_ = store_tag;
+            bp_cache_store_count_ = store_count;
+        }
+        auto it = effect_bp_cache_.find(raw_path);
+        if (it != effect_bp_cache_.end()) return it->second;
+        auto [inserted, _] =
+            effect_bp_cache_.emplace(std::string(raw_path), CachedEffectBlueprint{});
+        inserted->second.interned_path = InternedString(raw_path);
+        return inserted->second;
+    }
+
 private:
-    std::vector<std::unique_ptr<IEffect>> effects_;
-    std::unordered_map<u32, IEffect*> by_id_; ///< lookup only; never iterated
-    std::unordered_map<std::string, std::optional<f64>> lifetime_by_blueprint_; ///< lookup only
+    struct Chunk {
+        std::array<IEffect, kChunkSize> slots;
+    };
+
+    struct TimedEntry {
+        f64 expire_at = 0.0;
+        u32 id = 0;
+    };
+
+    struct TimedCompare {
+        bool operator()(const TimedEntry& a, const TimedEntry& b) const noexcept {
+            return a.expire_at > b.expire_at; // min-heap
+        }
+    };
+
+    /// Flat open-addressed u32 -> IEffect* table using backward-shift deletion
+    /// (zero per-node allocations, zero tombstones, zero sentinel pointers).
+    class FlatIdMap {
+    public:
+        struct Slot {
+            u32 id = 0;
+            IEffect* ptr = nullptr;
+        };
+
+        void clear() {
+            slots_.clear();
+            size_ = 0;
+        }
+
+        void reserve(size_t count) {
+            size_t cap = 16;
+            while (cap * 7 < count * 10) cap <<= 1u;
+            if (cap > slots_.size()) rehash(cap);
+        }
+
+        IEffect* find(u32 id) const {
+            if (slots_.empty()) return nullptr;
+            const size_t mask = slots_.size() - 1;
+            size_t idx = hash(id) & mask;
+            for (;;) {
+                const Slot& s = slots_[idx];
+                if (s.ptr == nullptr) return nullptr;
+                if (s.id == id) return s.ptr;
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        void insert(u32 id, IEffect* ptr) {
+            if (slots_.empty() || (size_ + 1) * 10 >= slots_.size() * 7) {
+                rehash(slots_.empty() ? 64 : slots_.size() * 2);
+            }
+            const size_t mask = slots_.size() - 1;
+            size_t idx = hash(id) & mask;
+            for (;;) {
+                Slot& s = slots_[idx];
+                if (s.ptr == nullptr) {
+                    s.id = id;
+                    s.ptr = ptr;
+                    ++size_;
+                    return;
+                }
+                if (s.id == id) {
+                    s.ptr = ptr;
+                    return;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        void erase(u32 id) {
+            if (slots_.empty()) return;
+            const size_t mask = slots_.size() - 1;
+            size_t idx = hash(id) & mask;
+            for (;;) {
+                if (slots_[idx].ptr == nullptr) return;
+                if (slots_[idx].id == id) break;
+                idx = (idx + 1) & mask;
+            }
+            // Backward-shift deletion preserves probe chains without tombstones.
+            size_t hole = idx;
+            size_t cur = (idx + 1) & mask;
+            while (slots_[cur].ptr != nullptr) {
+                const size_t home = hash(slots_[cur].id) & mask;
+                const size_t dist_cur = (cur - home) & mask;
+                const size_t dist_hole = (hole - home) & mask;
+                if (dist_hole < dist_cur) {
+                    slots_[hole] = slots_[cur];
+                    hole = cur;
+                }
+                cur = (cur + 1) & mask;
+            }
+            slots_[hole] = {};
+            --size_;
+        }
+
+    private:
+        static size_t hash(u32 x) noexcept {
+            x ^= x >> 16u;
+            x *= 0x7feb352du;
+            x ^= x >> 15u;
+            x *= 0x846ca68bu;
+            x ^= x >> 16u;
+            return static_cast<size_t>(x);
+        }
+
+        void rehash(size_t new_cap) {
+            std::vector<Slot> old = std::move(slots_);
+            slots_.assign(new_cap, Slot{});
+            size_ = 0;
+            for (const Slot& s : old) {
+                if (s.ptr != nullptr) insert(s.id, s.ptr);
+            }
+        }
+
+        std::vector<Slot> slots_;
+        size_t size_ = 0;
+    };
+
+    IEffect* acquire_slot() {
+        if (!free_slots_.empty()) {
+            IEffect* ptr = free_slots_.back();
+            free_slots_.pop_back();
+            return ptr;
+        }
+        auto chunk = std::make_unique<Chunk>();
+        Chunk* raw = chunk.get();
+        chunks_.push_back(std::move(chunk));
+        // Push slots [1..kChunkSize-1] in reverse so slot 0 returns first and
+        // subsequent allocations walk forward sequentially through the slab.
+        free_slots_.reserve(free_slots_.size() + kChunkSize - 1);
+        for (size_t i = kChunkSize; i-- > 1;) {
+            free_slots_.push_back(&raw->slots[i]);
+        }
+        return &raw->slots[0];
+    }
+
+    void clear_for_load() {
+        effects_.clear();
+        attached_effects_.clear();
+        timed_heap_.clear();
+        pending_gc_.clear();
+        id_map_.clear();
+        free_slots_.clear();
+        chunks_.clear();
+        lifetime_by_blueprint_.clear();
+        effect_bp_cache_.clear();
+        bp_cache_store_tag_ = nullptr;
+        bp_cache_store_count_ = 0;
+    }
+
+    IEffect* alloc_slot_for_load() {
+        IEffect* fx = acquire_slot();
+        fx->reset_for_reuse();
+        return fx;
+    }
+
+    void register_loaded(IEffect* fx) {
+        fx->owner_ = this;
+        fx->active_idx_ = static_cast<u32>(effects_.size());
+        effects_.push_back(fx);
+        id_map_.insert(fx->id(), fx);
+        if (fx->destroyed()) {
+            fx->queued_for_gc_ = true;
+            pending_gc_.push_back(fx);
+        } else {
+            sync_attached(fx);
+            enqueue_timed(fx);
+        }
+    }
+
+    void note_destroyed(IEffect* fx) {
+        if (!fx->queued_for_gc_) {
+            fx->queued_for_gc_ = true;
+            pending_gc_.push_back(fx);
+        }
+    }
+
+    void sync_attached(IEffect* fx) {
+        const bool want = fx->wants_attached_tracking();
+        if (want && fx->attached_idx_ == IEffect::kNoIndex) {
+            fx->attached_idx_ = static_cast<u32>(attached_effects_.size());
+            attached_effects_.push_back(fx);
+        } else if (!want && fx->attached_idx_ != IEffect::kNoIndex) {
+            remove_from_attached_watchlist(fx);
+        }
+    }
+
+    void remove_from_attached_watchlist(IEffect* fx) {
+        const u32 idx = fx->attached_idx_;
+        if (idx == IEffect::kNoIndex) return;
+        detach_from_watchlist_at(idx);
+    }
+
+    void detach_from_watchlist_at(size_t idx) {
+        if (idx >= attached_effects_.size()) return;
+        IEffect* removed = attached_effects_[idx];
+        IEffect* last = attached_effects_.back();
+        attached_effects_[idx] = last;
+        if (last) last->attached_idx_ = static_cast<u32>(idx);
+        attached_effects_.pop_back();
+        if (removed) removed->attached_idx_ = IEffect::kNoIndex;
+    }
+
+    void enqueue_timed(IEffect* fx) {
+        if (fx->destroyed()) return;
+        if (const auto key = fx->earliest_expiry_key(); key.has_value()) {
+            timed_heap_.push_back({*key, fx->id()});
+            std::push_heap(timed_heap_.begin(), timed_heap_.end(), TimedCompare{});
+        }
+    }
+
+    std::vector<std::unique_ptr<Chunk>> chunks_; ///< pointer-stable slab storage (transient pool)
+    std::vector<IEffect*> free_slots_;           ///< recycled slab slots (transient pool)
+    std::vector<IEffect*> effects_;              ///< live + pending-gc effects in creation order
+    FlatIdMap id_map_;                           ///< lookup only; never iterated
+    std::vector<IEffect*> attached_effects_;     ///< transient watchlist for destroy_detached
+    std::vector<TimedEntry> timed_heap_;         ///< transient min-heap for expire_timed
+    std::vector<IEffect*> pending_gc_;           ///< transient queue of destroyed effects
+    std::unordered_map<std::string, std::optional<f64>, SvHash, SvEqual>
+        lifetime_by_blueprint_; ///< lookup cache only
+    std::unordered_map<std::string, CachedEffectBlueprint, SvHash, SvEqual>
+        effect_bp_cache_;                      ///< transient lookup cache for Create*Emitter/Trail
+    const void* bp_cache_store_tag_ = nullptr; ///< transient cache guard
+    size_t bp_cache_store_count_ = 0;          ///< transient cache guard
     u32 next_id_ = 1;
 };
+
+inline void IEffect::set_type(EffectType t) {
+    type_ = t;
+    if (owner_) owner_->sync_attached(this);
+}
+
+inline void IEffect::set_entity_id(EntityId id) {
+    entity_id_ = id;
+    if (owner_) owner_->sync_attached(this);
+}
+
+inline void IEffect::mark_destroyed() {
+    if (!destroyed_) {
+        destroyed_ = true;
+        if (owner_) owner_->note_destroyed(this);
+    }
+}
+
+inline void IEffect::set_param(const std::string& name, f64 value) {
+    ensure_rare().params[name] = value;
+    if (name == "LIFETIME") {
+        lifetime_ = value;
+        if (owner_) owner_->enqueue_timed(this);
+    }
+    if (name == "THICKNESS") thickness_ = value;
+    if (name == "LENGTH") length_ = value;
+}
+
+inline void IEffect::set_ends_at(f64 t) {
+    ends_at_ = t;
+    if (owner_) owner_->enqueue_timed(this);
+}
+
+inline void IEffect::end_after(f64 lifetime, f64 seconds_per_tick) {
+    const f64 ticks = emitter_life_ticks(lifetime);
+    set_ends_at(ticks >= 0 ? (static_cast<f64>(created_tick_) + ticks) * seconds_per_tick : -1.0);
+}
+
+inline void IEffect::set_birth_time(f64 t) {
+    birth_time_ = t;
+    if (owner_) owner_->enqueue_timed(this);
+}
 
 } // namespace osc::sim

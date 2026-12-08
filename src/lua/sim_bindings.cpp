@@ -1472,7 +1472,7 @@ static void call_ondamageby(lua_State* L, int target_idx, const sim::Entity* by)
     if (!by || by->army() < 0) {
         return;
     }
-    lua_pushstring(L, "OnDamageBy");
+    lua_pushhostkey(L, LUA_HOSTKEY_ONDAMAGEBY, "OnDamageBy");
     lua_gettable(L, target_idx);
     if (!lua_isfunction(L, -1)) {
         lua_pop(L, 1);
@@ -1498,49 +1498,31 @@ static int l_Damage(lua_State* L) {
     // Retail's order is Damage(instigator, location, target, amount, type)
     // (Projectile.DoDamage, CollisionBeam, DoT all call it so); this
     // engine's own tests use Damage(instigator, target, amount, [vector],
-    // type). Only retail's has a table third. Rearrange it into the second,
-    // the vector being the hit's direction: location to target.
-    if (lua_istable(L, 3) && lua_type(L, 4) == LUA_TNUMBER) {
-        lua_settop(L, 5);
-        const bool located = lua_istable(L, 2);
-        f32 lx = 0, ly = 0, lz = 0;
-        if (located) {
-            for (int i = 1; i <= 3; ++i) {
-                lua_rawgeti(L, 2, i);
-                const f32 v = static_cast<f32>(lua_tonumber(L, -1));
-                lua_pop(L, 1);
-                (i == 1 ? lx : i == 2 ? ly : lz) = v;
-            }
-        }
-        lua_pushvalue(L, 1); // instigator
-        lua_pushvalue(L, 3); // target
-        lua_pushvalue(L, 4); // amount
-        const auto* target = static_cast<const sim::Entity*>(osc_rawget_cobject(L, 3));
-        if (located && target) {
-            // A vector, as Moho pushes it: shield.lua reads its .x/.y/.z
-            push_vec3(L, target->position().x - lx, target->position().y - ly,
-                      target->position().z - lz);
-        } else {
-            lua_pushnil(L);
-        }
-        lua_pushvalue(L, 5); // type
-        for (int i = 0; i < 5; ++i) lua_remove(L, 1);
+    // type). Only retail's has a table third. Handle retail's order directly
+    // without shifting stack slots or allocating a direction Vector3 before
+    // early-outs reject dead/zero-damage targets.
+    const int orig_top = lua_gettop(L);
+    const bool retail_order = lua_istable(L, 3) && lua_type(L, 4) == LUA_TNUMBER;
+    int target_idx = 2;
+    int amount_idx = 3;
+    int vector_idx = 0;
+    int dtype_idx = 4;
+    if (retail_order) {
+        target_idx = 3;
+        amount_idx = 4;
+        dtype_idx = 5;
+    } else {
+        if (!lua_istable(L, 2)) return 0; // target must be a table
+        vector_idx = (orig_top >= 5) ? 4 : 0;
+        dtype_idx = (orig_top >= 5) ? 5 : 4;
     }
-    int nargs = lua_gettop(L);
-    // arg1 = instigator, arg2 = target, arg3 = amount
-    // 4 args: arg4 = damageType (no vector)
-    // 5 args: arg4 = vector, arg5 = damageType
-    if (!lua_istable(L, 2)) return 0; // target must be a table
 
-    f32 amount = static_cast<f32>(lua_tonumber(L, 3));
+    f32 amount = static_cast<f32>(lua_tonumber(L, amount_idx));
     if (amount <= 0) return 0;
-
-    int vector_idx = (nargs >= 5) ? 4 : 0;
-    int dtype_idx = (nargs >= 5) ? 5 : 4;
 
     // Apply armor multiplier
     auto* sim = get_sim(L);
-    auto* target_e = static_cast<sim::Entity*>(osc_rawget_cobject(L, 2));
+    auto* target_e = static_cast<sim::Entity*>(osc_rawget_cobject(L, target_idx));
     // Moho's SIM_Damage deals single-target damage only to the living.
     if (target_e && target_e->is_unit() && static_cast<sim::Unit*>(target_e)->is_dying()) {
         return 0;
@@ -1550,10 +1532,10 @@ static int l_Damage(lua_State* L) {
         auto* target_unit = static_cast<sim::Unit*>(target_e);
         // can_take_damage guard
         if (!target_unit->can_take_damage()) return 0;
-        const char* dtype = (dtype_idx > 0 && lua_type(L, dtype_idx) == LUA_TSTRING)
-                            ? lua_tostring(L, dtype_idx) : "Normal";
-        amount *= sim->armor_definition().get_multiplier(
-            target_unit->armor_type(), dtype);
+        const char* dtype = (dtype_idx <= orig_top && lua_type(L, dtype_idx) == LUA_TSTRING)
+                                ? lua_tostring(L, dtype_idx)
+                                : "Normal";
+        amount *= sim->armor_definition().get_multiplier(target_unit->armor_type(), dtype);
         if (amount <= 0) return 0;
         // Track attacker
         if (auto* instigator = static_cast<sim::Entity*>(osc_rawget_cobject(L, 1))) {
@@ -1562,11 +1544,28 @@ static int l_Damage(lua_State* L) {
         }
     }
 
-    call_ondamageby(L, 2, by);
+    // Read retail location vector BEFORE OnDamageBy in case a callback mutates it.
+    bool has_retail_dir = false;
+    sim::Vector3 retail_dir{};
+    if (retail_order && target_e && lua_istable(L, 2)) {
+        f32 loc[3];
+        if (!lua_read_vec3(L, 2, loc)) {
+            for (int i = 1; i <= 3; ++i) {
+                lua_rawgeti(L, 2, i);
+                loc[i - 1] = static_cast<f32>(lua_tonumber(L, -1));
+                lua_pop(L, 1);
+            }
+        }
+        retail_dir = {target_e->position().x - loc[0], target_e->position().y - loc[1],
+                      target_e->position().z - loc[2]};
+        has_retail_dir = true;
+    }
+
+    call_ondamageby(L, target_idx, by);
 
     // Look up OnDamage method on the target
-    lua_pushstring(L, "OnDamage");
-    lua_gettable(L, 2); // target["OnDamage"]
+    lua_pushhostkey(L, LUA_HOSTKEY_ONDAMAGE, "OnDamage");
+    lua_gettable(L, target_idx); // target["OnDamage"]
     if (!lua_isfunction(L, -1)) {
         lua_pop(L, 1);
         // Fallback: directly reduce health if no OnDamage handler
@@ -1577,15 +1576,25 @@ static int l_Damage(lua_State* L) {
     }
 
     // Call target:OnDamage(instigator, amount, vector, damageType)
-    lua_pushvalue(L, 2); // self (target)
-    lua_pushvalue(L, 1); // instigator
+    lua_pushvalue(L, target_idx); // self (target)
+    lua_pushvalue(L, 1);          // instigator
     lua_pushnumber(L, amount);
-    if (vector_idx > 0) {
+    if (retail_order) {
+        if (has_retail_dir) {
+            push_vec3(L, retail_dir.x, retail_dir.y, retail_dir.z);
+        } else {
+            lua_pushnil(L);
+        }
+    } else if (vector_idx > 0) {
         lua_pushvalue(L, vector_idx); // vector
     } else {
         lua_pushnil(L); // no vector provided
     }
-    lua_pushvalue(L, dtype_idx); // damageType
+    if (dtype_idx <= orig_top) {
+        lua_pushvalue(L, dtype_idx); // damageType
+    } else {
+        lua_pushnil(L);
+    }
     if (lua_pcall(L, 5, 0, 0) != 0) {
         spdlog::warn("OnDamage error: {}", lua_tostring(L, -1));
         lua_pop(L, 1);
@@ -1596,9 +1605,7 @@ static int l_Damage(lua_State* L) {
 // Helper: get the C++ Entity* from a Lua entity table
 static sim::Entity* extract_entity(lua_State* L, int idx) {
     if (!lua_istable(L, idx)) return nullptr;
-    sim::rawget_key(L, idx, sim::LuaKey::CObject);
-    void* object = lua_isuserdata(L, -1) ? lua_touserdata(L, -1) : nullptr;
-    lua_pop(L, 1);
+    void* object = osc_rawget_cobject(L, idx);
     if (!object) return entity_by_handle_id(L, idx);
     // Platoons, brains and weapons carry a _c_object too: only a registered
     // entity's is one.
@@ -1623,7 +1630,8 @@ static bool is_object_handle(lua_State* L, int idx) {
 // Helper: call OnDamage on a target entity via its Lua table registry ref.
 // Returns true if the call succeeded (regardless of whether OnDamage existed).
 static bool call_ondamage(lua_State* L, int target_ref, int instigator_idx, f32 amount,
-                          int damageType_idx, const sim::Vector3* direction = nullptr) {
+                          int damageType_idx, const sim::Vector3* direction = nullptr,
+                          const char* pre_dtype = nullptr, sim::EntityId pre_instigator_id = {}) {
     lua_rawgeti(L, LUA_REGISTRYINDEX, target_ref);
     if (!lua_istable(L, -1)) {
         lua_pop(L, 1);
@@ -1635,14 +1643,19 @@ static bool call_ondamage(lua_State* L, int target_ref, int instigator_idx, f32 
     const sim::Entity* by = nullptr;
     if (e && e->is_unit()) {
         auto* sim = get_sim(L);
-        const char* dtype = (damageType_idx > 0 && lua_type(L, damageType_idx) == LUA_TSTRING)
-                            ? lua_tostring(L, damageType_idx) : "Normal";
+        const char* dtype = pre_dtype ? pre_dtype
+                            : (damageType_idx > 0 && lua_type(L, damageType_idx) == LUA_TSTRING)
+                                ? lua_tostring(L, damageType_idx)
+                                : "Normal";
         auto* u = static_cast<sim::Unit*>(e);
         if (sim) {
-            amount *= sim->armor_definition().get_multiplier(
-                u->armor_type(), dtype);
+            amount *= sim->armor_definition().get_multiplier(u->armor_type(), dtype);
         }
-        by = instigator_idx > 0 ? extract_entity(L, instigator_idx) : nullptr;
+        if (pre_instigator_id && sim) {
+            by = sim->entity_registry().find(pre_instigator_id);
+        } else if (instigator_idx > 0 && !pre_instigator_id) {
+            by = extract_entity(L, instigator_idx);
+        }
         if (by && amount > 0) {
             u->set_last_attacker_id(by->entity_id());
         }
@@ -1650,7 +1663,7 @@ static bool call_ondamage(lua_State* L, int target_ref, int instigator_idx, f32 
     if (amount <= 0) { lua_pop(L, 1); return true; }
     call_ondamageby(L, lua_gettop(L), by);
 
-    lua_pushstring(L, "OnDamage");
+    lua_pushhostkey(L, LUA_HOSTKEY_ONDAMAGE, "OnDamage");
     lua_gettable(L, -2);
     if (!lua_isfunction(L, -1)) {
         lua_pop(L, 2); // pop non-function + target table
@@ -1717,7 +1730,7 @@ static f32 shield_absorption(lua_State* L, const sim::Entity& shield, const Blas
     f32 absorbed = std::min(shield.health(), blast.amount);
     const int top = lua_gettop(L);
     lua_rawgeti(L, LUA_REGISTRYINDEX, shield.lua_table_ref());
-    lua_pushstring(L, "OnGetDamageAbsorption");
+    lua_pushhostkey(L, LUA_HOSTKEY_ONGETDAMAGEABSORPTION, "OnGetDamageAbsorption");
     lua_gettable(L, -2);
     if (lua_isfunction(L, -1)) {
         lua_pushvalue(L, top + 1);
@@ -1751,14 +1764,61 @@ static bool box_meets_cube(const sim::Entity& e, const sim::Vector3& c, f32 half
 
 static bool no_splash(const sim::Entity& e) {
     static const sim::CategoryName kNoSplash{"NOSPLASHDAMAGE"};
+    static const std::string kNoSplashStr{"NOSPLASHDAMAGE"};
     if (e.is_unit()) {
         return static_cast<const sim::Unit&>(e).has_category(kNoSplash);
     }
     if (e.is_projectile()) {
-        return static_cast<const sim::Projectile&>(e).categories().count("NOSPLASHDAMAGE") > 0;
+        return static_cast<const sim::Projectile&>(e).categories().count(kNoSplashStr) > 0;
     }
     return false;
 }
+
+namespace {
+
+/// Re-entrancy-safe scratch buffers for deal_blast (OnDamage can trigger death
+/// weapons that recursively call DamageArea).
+struct BlastScratch {
+    std::vector<sim::EntityId> near;
+    std::vector<Cover> covers;
+    std::vector<sim::EntityId> candidates;
+    std::vector<std::pair<sim::EntityId, f32>> hits;
+
+    void clear() {
+        near.clear();
+        covers.clear();
+        candidates.clear();
+        hits.clear();
+    }
+};
+
+struct BlastScratchGuard {
+    static std::vector<std::unique_ptr<BlastScratch>>& pool() {
+        thread_local std::vector<std::unique_ptr<BlastScratch>> p;
+        return p;
+    }
+    std::unique_ptr<BlastScratch> buf;
+
+    BlastScratchGuard() {
+        auto& p = pool();
+        if (!p.empty()) {
+            buf = std::move(p.back());
+            p.pop_back();
+            buf->clear();
+        } else {
+            buf = std::make_unique<BlastScratch>();
+        }
+    }
+    ~BlastScratchGuard() {
+        buf->clear();
+        auto& p = pool();
+        if (p.size() < 4) p.push_back(std::move(buf));
+    }
+    BlastScratchGuard(const BlastScratchGuard&) = delete;
+    BlastScratchGuard& operator=(const BlastScratchGuard&) = delete;
+};
+
+} // namespace
 
 /// Moho's DamageArea and DamageRing, as FAF's Lua copy of it
 /// (/lua/sim/DamageArea.lua) and retail's shields describe it:
@@ -1782,15 +1842,19 @@ static void deal_blast(lua_State* L, sim::SimState& sim, const Blast& blast) {
                sim.is_ally(instigator_army, e.army());
     };
 
+    BlastScratchGuard scratch_guard;
+    auto& near = scratch_guard.buf->near;
+    auto& covers = scratch_guard.buf->covers;
+    auto& candidates = scratch_guard.buf->candidates;
+    auto& hits = scratch_guard.buf->hits;
+
     // The shields it meets from outside, and what each absorbs (asked before
     // any damage, as a script may drop a shield when it is spent). A shield
     // takes part as any target does: one the blast spares (an ally's, without
     // friendly fire) neither takes it nor shields anyone from it, so it gives
     // no protection for free.
-    std::vector<sim::EntityId> near;
     registry.collect_colliders(blast.at.x - blast.outer, blast.at.z - blast.outer,
                                blast.at.x + blast.outer, blast.at.z + blast.outer, near);
-    std::vector<Cover> covers;
     for (const sim::EntityId id : near) {
         const sim::Entity* e = registry.find(id);
         if (!e || !e->is_shield() || e->lua_table_ref() < 0 || spared(*e)) {
@@ -1813,7 +1877,6 @@ static void deal_blast(lua_State* L, sim::SimState& sim, const Blast& blast) {
     // prop's shape, not its position (its feet), or a beam ending on a
     // Galactic Colossus's hull, or a shell on a tall structure's roof, would
     // miss them. They come in the order of Moho's GatherUnmarkedEntities.
-    std::vector<sim::EntityId> candidates;
     if (auto& cells = registry.collision_cells(); cells.initialized()) {
         const auto box =
             sim::CollisionCells::box_rect(blast.at.x - blast.outer, blast.at.z - blast.outer,
@@ -1830,7 +1893,6 @@ static void deal_blast(lua_State* L, sim::SimState& sim, const Blast& blast) {
     // Moho's COGrid::ForAllEntitiesIterator, which DamageArea gathers with: past a radius of 3,
     // whatever's box meets the cube of 0.707 the radius round the centre is reached untested.
     const f32 cube = !blast.ring && blast.outer > 3.0f ? blast.outer * 0.70700002f : 0.0f;
-    std::vector<std::pair<sim::EntityId, f32>> hits;
     for (const sim::EntityId id : candidates) {
         const sim::Entity* e = registry.find(id);
         if (!e || e->lua_table_ref() < 0) {
@@ -1873,13 +1935,16 @@ static void deal_blast(lua_State* L, sim::SimState& sim, const Blast& blast) {
         return sim::Vector3{e.position().x - blast.at.x, e.position().y - blast.at.y,
                             e.position().z - blast.at.z};
     };
+    const char* dtype = (blast.type_idx > 0 && lua_type(L, blast.type_idx) == LUA_TSTRING)
+                            ? lua_tostring(L, blast.type_idx)
+                            : "Normal";
     for (const auto& [id, amount] : hits) {
         const sim::Entity* e = registry.find(id);
         if (!e || e->lua_table_ref() < 0) {
             continue;
         }
         const sim::Vector3 v = from_centre(*e);
-        call_ondamage(L, e->lua_table_ref(), 1, amount, blast.type_idx, &v);
+        call_ondamage(L, e->lua_table_ref(), 1, amount, blast.type_idx, &v, dtype, instigator_id);
     }
     if (blast.ring) {
         return;
@@ -1890,11 +1955,14 @@ static void deal_blast(lua_State* L, sim::SimState& sim, const Blast& blast) {
             continue;
         }
         const sim::Vector3 v = from_centre(*e);
-        call_ondamage(L, e->lua_table_ref(), 1, c.absorbed, blast.type_idx, &v);
+        call_ondamage(L, e->lua_table_ref(), 1, c.absorbed, blast.type_idx, &v, dtype,
+                      instigator_id);
     }
 }
 
 static sim::Vector3 lua_position(lua_State* L, int idx) {
+    f32 raw[3];
+    if (lua_read_vec3(L, idx, raw)) return {raw[0], raw[1], raw[2]};
     sim::Vector3 v;
     if (!lua_istable(L, idx)) return v;
     for (int i = 1; i <= 3; ++i) {
@@ -2252,66 +2320,112 @@ static void push_ieffect_table(lua_State* L, sim::IEffect* fx) {
         lua_rawgeti(L, LUA_REGISTRYINDEX, fx->lua_table_ref());
         return;
     }
-    lua_newtable(L); // the effect table
+    if (!lua_push_ieffect_fast(L, fx->id())) {
+        osc_createtable(L, 0, 1); // fits _c_effect_id with 0 rehashes
 
-    lua_pushstring(L, "_c_effect_id");
-    lua_pushdouble(L, fx->id());
-    lua_rawset(L, -3);
+        lua_pushhostkey(L, LUA_HOSTKEY_EFFECT_ID, "_c_effect_id");
+        lua_pushdouble(L, fx->id());
+        lua_rawset(L, -3);
 
-    // Set metatable: cached __osc_ieffect_mt in registry
-    lua_pushstring(L, "__osc_ieffect_mt");
-    lua_rawget(L, LUA_REGISTRYINDEX);
-    if (!lua_istable(L, -1)) {
-        // First time: build from moho.IEffect
-        lua_pop(L, 1);
-        lua_newtable(L); // metatable
-
-        // __index = moho.IEffect (after flattening, has all methods)
-        lua_pushstring(L, "__index");
-        lua_pushstring(L, "moho");
-        lua_rawget(L, LUA_GLOBALSINDEX);
-        if (lua_istable(L, -1)) {
-            lua_pushstring(L, "IEffect");
-            lua_rawget(L, -2);
-            lua_remove(L, -2); // remove moho table
-        }
+        // Set metatable: cached __osc_ieffect_mt in registry
+        lua_pushhostkey(L, LUA_HOSTKEY_EFFECT_MT, "__osc_ieffect_mt");
+        lua_rawget(L, LUA_REGISTRYINDEX);
         if (!lua_istable(L, -1)) {
-            // moho.IEffect not available yet — use dummy __index
+            // First time: build from moho.IEffect
             lua_pop(L, 1);
-            lua_pushcfunction(L, [](lua_State* Ls) -> int {
-                lua_pushvalue(Ls, 1);
-                return 1;
-            });
-        }
-        lua_rawset(L, -3); // mt.__index = moho.IEffect or dummy
+            osc_createtable(L, 0, 1); // metatable
 
-        // Cache it
-        lua_pushstring(L, "__osc_ieffect_mt");
-        lua_pushvalue(L, -2);
-        lua_rawset(L, LUA_REGISTRYINDEX);
+            // __index = moho.IEffect (after flattening, has all methods)
+            lua_pushstring(L, "__index");
+            lua_pushstring(L, "moho");
+            lua_rawget(L, LUA_GLOBALSINDEX);
+            if (lua_istable(L, -1)) {
+                lua_pushstring(L, "IEffect");
+                lua_rawget(L, -2);
+                lua_remove(L, -2); // remove moho table
+            }
+            if (!lua_istable(L, -1)) {
+                // moho.IEffect not available yet — use dummy __index
+                lua_pop(L, 1);
+                lua_pushcfunction(L, [](lua_State* Ls) -> int {
+                    lua_pushvalue(Ls, 1);
+                    return 1;
+                });
+            }
+            lua_rawset(L, -3); // mt.__index = moho.IEffect or dummy
+
+            // Cache it
+            lua_pushhostkey(L, LUA_HOSTKEY_EFFECT_MT, "__osc_ieffect_mt");
+            lua_pushvalue(L, -2);
+            lua_rawset(L, LUA_REGISTRYINDEX);
+        }
+        lua_setmetatable(L, -2);
     }
-    lua_setmetatable(L, -2);
     lua_pushvalue(L, -1);
     fx->set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
 }
 
-/// An emitter blueprint's Lifetime (ticks; Moho's default 0), or none when
-/// `path` names no emitter blueprint -- e.g. a beam's, which
-/// CreateBeamEmitterOnEntity passes to the attached-emitter creator.
-static std::optional<f64> emitter_blueprint_lifetime(lua_State* L, sim::SimState& sim,
-                                                     const std::string& path) {
-    return sim.effect_registry().blueprint_lifetime(path, [&]() -> std::optional<f64> {
-        auto* store = sim.blueprint_store();
-        const auto* entry =
-            store ? store->find_effect(path, blueprints::BlueprintType::Emitter) : nullptr;
-        if (!entry) return std::nullopt;
-        store->push_lua_table(*entry, L);
-        lua_pushstring(L, "Lifetime");
-        lua_rawget(L, -2);
-        const f64 lifetime = lua_type(L, -1) == LUA_TNUMBER ? lua_tonumber(L, -1) : 0.0;
-        lua_pop(L, 2);
-        return lifetime;
-    });
+/// Look up (and lazily cache) an effect blueprint entry by raw Lua string arg.
+/// Zero heap allocations on cache hit; validates against BlueprintStore once.
+static sim::IEffectRegistry::CachedEffectBlueprint&
+cached_effect_blueprint(sim::SimState& sim, std::string_view raw_path) {
+    const auto* store = sim.blueprint_store();
+    return sim.effect_registry().effect_blueprint_cache_entry(raw_path, store,
+                                                              store ? store->total_count() : 0);
+}
+
+static bool
+effect_blueprint_exists(sim::SimState& sim, std::string_view raw_path,
+                        blueprints::BlueprintType type,
+                        sim::IEffectRegistry::CachedEffectBlueprint** out_entry = nullptr) {
+    auto& entry = cached_effect_blueprint(sim, raw_path);
+    if (out_entry) *out_entry = &entry;
+    const auto* store = sim.blueprint_store();
+    if (type == blueprints::BlueprintType::Emitter) {
+        if (!entry.emitter_checked) {
+            entry.emitter_checked = true;
+            if (store && store->find_effect(raw_path, type)) entry.valid_mask |= 1u;
+        }
+        return (entry.valid_mask & 1u) != 0;
+    }
+    if (type == blueprints::BlueprintType::Beam) {
+        if (!entry.beam_checked) {
+            entry.beam_checked = true;
+            if (store && store->find_effect(raw_path, type)) entry.valid_mask |= 2u;
+        }
+        return (entry.valid_mask & 2u) != 0;
+    }
+    if (type == blueprints::BlueprintType::TrailEmitter) {
+        if (!entry.trail_checked) {
+            entry.trail_checked = true;
+            if (store && store->find_effect(raw_path, type)) entry.valid_mask |= 4u;
+        }
+        return (entry.valid_mask & 4u) != 0;
+    }
+    return store && store->find_effect(raw_path, type);
+}
+
+static std::optional<f64>
+emitter_lifetime_cached(lua_State* L, sim::SimState& sim,
+                        sim::IEffectRegistry::CachedEffectBlueprint& entry) {
+    if (!entry.lifetime_checked) {
+        entry.lifetime_checked = true;
+        const std::string& path = entry.interned_path.str();
+        entry.emitter_lifetime =
+            sim.effect_registry().blueprint_lifetime(path, [&]() -> std::optional<f64> {
+                auto* store = sim.blueprint_store();
+                const auto* bp =
+                    store ? store->find_effect(path, blueprints::BlueprintType::Emitter) : nullptr;
+                if (!bp) return std::nullopt;
+                store->push_lua_table(*bp, L);
+                lua_pushstring(L, "Lifetime");
+                lua_rawget(L, -2);
+                const f64 lifetime = lua_type(L, -1) == LUA_TNUMBER ? lua_tonumber(L, -1) : 0.0;
+                lua_pop(L, 2);
+                return lifetime;
+            });
+    }
+    return entry.emitter_lifetime;
 }
 
 /// An emitter made now ends when its blueprint's Lifetime runs out (see
@@ -2320,35 +2434,42 @@ static std::optional<f64> emitter_blueprint_lifetime(lua_State* L, sim::SimState
 /// 16,000 of a four-AI game, walked three times a tick. One without an
 /// emitter blueprint (a beam; Moho makes no emitter for an unknown one) runs
 /// until it is destroyed or its entity goes.
-static void time_emitter(lua_State* L, sim::SimState& sim, sim::IEffect& fx) {
+static void time_emitter(lua_State* L, sim::SimState& sim, sim::IEffect& fx,
+                         sim::IEffectRegistry::CachedEffectBlueprint* cached = nullptr) {
     fx.set_created_tick(sim.tick_count());
-    const std::optional<f64> lifetime = emitter_blueprint_lifetime(L, sim, fx.blueprint_path());
+    auto& entry = cached ? *cached : cached_effect_blueprint(sim, fx.blueprint_path());
+    const std::optional<f64> lifetime = emitter_lifetime_cached(L, sim, entry);
     fx.set_has_emitter_blueprint(lifetime.has_value());
     fx.end_after(lifetime.value_or(-1.0), sim::SimState::SECONDS_PER_TICK);
 }
 
-static bool effect_blueprint_registered(const sim::SimState& sim, const char* name,
-                                        blueprints::BlueprintType type) {
-    const auto* store = sim.blueprint_store();
-    return store && store->find_effect(name, type);
-}
-
 /// Moho: CEffectManagerImpl::CreateEmitter and CreateTrail warn; cfunc_CreateBeamEmitterL errors.
-static bool unknown_effect(lua_State* L, const sim::SimState& sim, int idx,
-                           blueprints::BlueprintType type, const char* kind) {
+static bool unknown_effect(lua_State* L, sim::SimState& sim, int idx,
+                           blueprints::BlueprintType type, const char* kind,
+                           sim::IEffectRegistry::CachedEffectBlueprint** out_entry = nullptr) {
     const char* name = lua_tostring(L, idx);
-    if (!name || effect_blueprint_registered(sim, name, type)) {
+    if (!name) {
+        if (out_entry) *out_entry = nullptr;
+        return false;
+    }
+    const std::string_view sv(name, lua_strlen(L, idx));
+    if (effect_blueprint_exists(sim, sv, type, out_entry)) {
         return false;
     }
     spdlog::warn("Failed to create {} as you passed in an invalid blueprint name {}.", kind, name);
     return true;
 }
 
-static void check_beam_name(lua_State* L, const sim::SimState& sim, int idx) {
-    const char* name = luaL_checkstring(L, idx);
-    if (!effect_blueprint_registered(sim, name, blueprints::BlueprintType::Beam)) {
+static sim::IEffectRegistry::CachedEffectBlueprint* check_beam_name(lua_State* L,
+                                                                    sim::SimState& sim, int idx) {
+    size_t len = 0;
+    const char* name = luaL_checklstring(L, idx, &len);
+    sim::IEffectRegistry::CachedEffectBlueprint* entry = nullptr;
+    if (!effect_blueprint_exists(sim, std::string_view(name, len), blueprints::BlueprintType::Beam,
+                                 &entry)) {
         luaL_error(L, "Unknown beam kind: %s", name);
     }
+    return entry;
 }
 
 // CreateEmitterAtEntity(entity, army, blueprintPath): an emitter where the
@@ -2370,18 +2491,19 @@ static int l_CreateEmitterAtEntity(lua_State* L) {
     auto* sim = get_sim(L);
     if (!sim) { lua_pushnil(L); return 1; }
     auto* entity = effect_check_entity(L, 1);
-    i32 army = static_cast<i32>(luaL_optnumber(L, 2, 0));
-    if (unknown_effect(L, *sim, 3, blueprints::BlueprintType::Emitter, "emitter")) {
+    const i32 army = static_cast<i32>(luaL_optnumber(L, 2, 0));
+    sim::IEffectRegistry::CachedEffectBlueprint* cached = nullptr;
+    if (unknown_effect(L, *sim, 3, blueprints::BlueprintType::Emitter, "emitter", &cached)) {
         return 0;
     }
-    const char* bp = luaL_optstring(L, 3, "");
     auto* fx = sim->effect_registry().create();
     fx->set_type(sim::EffectType::EMITTER_AT_ENTITY);
     fx->set_entity_id(entity ? entity->entity_id() : sim::EntityId());
     fx->set_army(army);
-    fx->set_blueprint_path(bp);
+    if (cached) fx->set_blueprint_path(cached->interned_path);
+    else fx->set_blueprint_path(luaL_optstring(L, 3, ""));
     frame_at(*fx, entity, -1);
-    time_emitter(L, *sim, *fx);
+    time_emitter(L, *sim, *fx, cached);
     push_ieffect_table(L, fx);
     return 1;
 }
@@ -2398,16 +2520,17 @@ static int l_CreateEmitterOnEntity(lua_State* L) {
     }
     auto* entity = effect_check_entity(L, 1);
     const i32 army = static_cast<i32>(luaL_optnumber(L, 2, 0));
-    if (unknown_effect(L, *sim, 3, blueprints::BlueprintType::Emitter, "emitter")) {
+    sim::IEffectRegistry::CachedEffectBlueprint* cached = nullptr;
+    if (unknown_effect(L, *sim, 3, blueprints::BlueprintType::Emitter, "emitter", &cached)) {
         return 0;
     }
-    const char* bp = luaL_optstring(L, 3, "");
     auto* fx = sim->effect_registry().create();
     fx->set_type(sim::EffectType::ATTACHED_EMITTER);
     fx->set_entity_id(entity ? entity->entity_id() : sim::EntityId());
     fx->set_army(army);
-    fx->set_blueprint_path(bp);
-    time_emitter(L, *sim, *fx);
+    if (cached) fx->set_blueprint_path(cached->interned_path);
+    else fx->set_blueprint_path(luaL_optstring(L, 3, ""));
+    time_emitter(L, *sim, *fx, cached);
     push_ieffect_table(L, fx);
     return 1;
 }
@@ -2417,20 +2540,21 @@ static int l_CreateEmitterAtBone(lua_State* L) {
     auto* sim = get_sim(L);
     if (!sim) { lua_pushnil(L); return 1; }
     auto* entity = effect_check_entity(L, 1);
-    i32 bone = effect_bone_arg(L, 2, entity, -1);
-    i32 army = static_cast<i32>(luaL_optnumber(L, 3, 0));
-    if (unknown_effect(L, *sim, 4, blueprints::BlueprintType::Emitter, "emitter")) {
+    const i32 bone = effect_bone_arg(L, 2, entity, -1);
+    const i32 army = static_cast<i32>(luaL_optnumber(L, 3, 0));
+    sim::IEffectRegistry::CachedEffectBlueprint* cached = nullptr;
+    if (unknown_effect(L, *sim, 4, blueprints::BlueprintType::Emitter, "emitter", &cached)) {
         return 0;
     }
-    const char* bp = luaL_optstring(L, 4, "");
     auto* fx = sim->effect_registry().create();
     fx->set_type(sim::EffectType::EMITTER_AT_BONE);
     fx->set_entity_id(entity ? entity->entity_id() : sim::EntityId());
     fx->set_bone_index(bone);
     fx->set_army(army);
-    fx->set_blueprint_path(bp);
+    if (cached) fx->set_blueprint_path(cached->interned_path);
+    else fx->set_blueprint_path(luaL_optstring(L, 4, ""));
     frame_at(*fx, entity, bone);
-    time_emitter(L, *sim, *fx);
+    time_emitter(L, *sim, *fx, cached);
     push_ieffect_table(L, fx);
     return 1;
 }
@@ -2440,21 +2564,22 @@ static int create_attached_emitter(lua_State* L, bool beam) {
     auto* sim = get_sim(L);
     if (!sim) { lua_pushnil(L); return 1; }
     auto* entity = effect_check_entity(L, 1);
-    i32 bone = effect_bone_arg(L, 2, entity, -1);
-    i32 army = static_cast<i32>(luaL_optnumber(L, 3, 0));
+    const i32 bone = effect_bone_arg(L, 2, entity, -1);
+    const i32 army = static_cast<i32>(luaL_optnumber(L, 3, 0));
+    sim::IEffectRegistry::CachedEffectBlueprint* cached = nullptr;
     if (beam) {
-        check_beam_name(L, *sim, 4);
-    } else if (unknown_effect(L, *sim, 4, blueprints::BlueprintType::Emitter, "emitter")) {
+        cached = check_beam_name(L, *sim, 4);
+    } else if (unknown_effect(L, *sim, 4, blueprints::BlueprintType::Emitter, "emitter", &cached)) {
         return 0;
     }
-    const char* bp = luaL_optstring(L, 4, "");
     auto* fx = sim->effect_registry().create();
     fx->set_type(sim::EffectType::ATTACHED_EMITTER);
     fx->set_entity_id(entity ? entity->entity_id() : sim::EntityId());
     fx->set_bone_index(bone);
     fx->set_army(army);
-    fx->set_blueprint_path(bp);
-    time_emitter(L, *sim, *fx);
+    if (cached) fx->set_blueprint_path(cached->interned_path);
+    else fx->set_blueprint_path(luaL_optstring(L, 4, ""));
+    time_emitter(L, *sim, *fx, cached);
     push_ieffect_table(L, fx);
     return 1;
 }
@@ -2477,18 +2602,19 @@ static int l_CreateTrail(lua_State* L) {
         return 1;
     }
     auto* entity = effect_check_entity(L, 1);
-    i32 bone = effect_bone_arg(L, 2, entity, -1);
-    i32 army = static_cast<i32>(luaL_optnumber(L, 3, 0));
-    if (unknown_effect(L, *sim, 4, blueprints::BlueprintType::TrailEmitter, "trail")) {
+    const i32 bone = effect_bone_arg(L, 2, entity, -1);
+    const i32 army = static_cast<i32>(luaL_optnumber(L, 3, 0));
+    sim::IEffectRegistry::CachedEffectBlueprint* cached = nullptr;
+    if (unknown_effect(L, *sim, 4, blueprints::BlueprintType::TrailEmitter, "trail", &cached)) {
         return 0;
     }
-    const char* bp = luaL_optstring(L, 4, "");
     auto* fx = sim->effect_registry().create();
     fx->set_type(sim::EffectType::TRAIL_EMITTER);
     fx->set_entity_id(entity ? entity->entity_id() : sim::EntityId());
     fx->set_bone_index(bone);
     fx->set_army(army);
-    fx->set_blueprint_path(bp);
+    if (cached) fx->set_blueprint_path(cached->interned_path);
+    else fx->set_blueprint_path(luaL_optstring(L, 4, ""));
     push_ieffect_table(L, fx);
     return 1;
 }
@@ -2497,13 +2623,13 @@ static int l_CreateTrail(lua_State* L) {
 static int l_CreateBeamEmitter(lua_State* L) {
     auto* sim = get_sim(L);
     if (!sim) { lua_pushnil(L); return 1; }
-    check_beam_name(L, *sim, 1);
-    const char* bp = lua_tostring(L, 1);
-    i32 army = static_cast<i32>(luaL_optnumber(L, 2, 0));
+    auto* cached = check_beam_name(L, *sim, 1);
+    const i32 army = static_cast<i32>(luaL_optnumber(L, 2, 0));
     auto* fx = sim->effect_registry().create();
     fx->set_type(sim::EffectType::BEAM_EMITTER);
     fx->set_army(army);
-    fx->set_blueprint_path(bp);
+    if (cached) fx->set_blueprint_path(cached->interned_path);
+    else fx->set_blueprint_path(lua_tostring(L, 1));
     push_ieffect_table(L, fx);
     return 1;
 }
@@ -2532,15 +2658,10 @@ static int l_CreateAttachedBeam(lua_State* L) {
 // AttachBeamToEntity(emitter, entity, bone, army) → emitter (modified in place)
 static int l_AttachBeamToEntity(lua_State* L) {
     // arg1 = emitter (IEffect table), arg2 = entity, arg3 = bone, arg4 = army
-    // Read _c_object from emitter
-    if (lua_istable(L, 1)) {
-        lua_pushstring(L, "_c_effect_id");
-        lua_rawget(L, 1);
+    u32 id = 0;
+    if (lua_get_effect_id(L, 1, &id)) {
         auto* sim = get_sim(L);
-        auto* fx = sim && lua_isnumber(L, -1)
-                       ? sim->effect_registry().find(static_cast<u32>(lua_tonumber(L, -1)))
-                       : nullptr;
-        lua_pop(L, 1);
+        auto* fx = sim ? sim->effect_registry().find(id) : nullptr;
         if (fx) {
             auto* entity = effect_check_entity(L, 2);
             fx->set_entity_id(entity ? entity->entity_id() : sim::EntityId());
@@ -2557,12 +2678,11 @@ static int l_AttachBeamEntityToEntity(lua_State* L) {
     auto* sim = get_sim(L);
     if (!sim) { lua_pushnil(L); return 1; }
     auto* start_ent = effect_check_entity(L, 1);
-    i32 start_bone = effect_bone_arg(L, 2, start_ent, -1);
+    const i32 start_bone = effect_bone_arg(L, 2, start_ent, -1);
     auto* end_ent = effect_check_entity(L, 3);
-    i32 end_bone = effect_bone_arg(L, 4, end_ent, -1);
-    i32 army = static_cast<i32>(luaL_optnumber(L, 5, 0));
-    check_beam_name(L, *sim, 6);
-    const char* bp = lua_tostring(L, 6);
+    const i32 end_bone = effect_bone_arg(L, 4, end_ent, -1);
+    const i32 army = static_cast<i32>(luaL_optnumber(L, 5, 0));
+    auto* cached = check_beam_name(L, *sim, 6);
     auto* fx = sim->effect_registry().create();
     fx->set_type(sim::EffectType::BEAM_ENTITY_TO_ENTITY);
     fx->set_entity_id(start_ent ? start_ent->entity_id() : sim::EntityId());
@@ -2570,7 +2690,8 @@ static int l_AttachBeamEntityToEntity(lua_State* L) {
     fx->set_target_entity_id(end_ent ? end_ent->entity_id() : sim::EntityId());
     fx->set_target_bone_index(end_bone);
     fx->set_army(army);
-    fx->set_blueprint_path(bp);
+    if (cached) fx->set_blueprint_path(cached->interned_path);
+    else fx->set_blueprint_path(lua_tostring(L, 6));
     push_ieffect_table(L, fx);
     return 1;
 }
@@ -2622,6 +2743,8 @@ static int l_CreateLightParticleIntel(lua_State* L) {
 
 /// A vector argument ({x, y, z} at [1..3]), or the origin.
 static sim::Vector3 decal_vector_arg(lua_State* L, int idx) {
+    f32 out[3];
+    if (lua_read_vec3(L, idx, out)) return {out[0], out[1], out[2]};
     if (!lua_istable(L, idx)) return {};
     lua_rawgeti(L, idx, 1);
     lua_rawgeti(L, idx, 2);

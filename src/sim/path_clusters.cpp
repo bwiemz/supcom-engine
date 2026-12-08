@@ -1,9 +1,13 @@
 #include "sim/path_clusters.hpp"
 
+#include "core/worker_pool.hpp"
+
 #include <algorithm>
+#include <bit>
 #include <climits>
 #include <cmath>
 #include <functional>
+#include <limits>
 
 namespace osc::sim::path {
 
@@ -367,16 +371,33 @@ template <typename Map> void ClusterCache::sweep(Map& entries, size_t& at) {
     at = std::max<size_t>(1024, entries.size() * 2);
 }
 
-ClusterRef ClusterCache::fetch(const OccupationWindow& window) {
+ClusterRef ClusterCache::find_live(const OccupationWindow& window) const {
+    if (const auto it = by_window_.find(window); it != by_window_.end()) return it->second.lock();
+    return {};
+}
+
+ClusterRef ClusterCache::find_live(const std::array<const Cluster*, 16>& children,
+                                   u32 child_level) const {
+    ChildrenKey key;
+    key.level = child_level;
+    for (size_t i = 0; i < children.size(); ++i) {
+        key.serials[i] = children[i] ? children[i]->serial : 0;
+    }
+    if (const auto it = by_children_.find(key); it != by_children_.end()) return it->second.lock();
+    return {};
+}
+
+ClusterRef ClusterCache::commit_or_fetch(const OccupationWindow& window, Cluster* prebuilt) {
     if (const auto it = by_window_.find(window); it != by_window_.end())
         if (ClusterRef live = it->second.lock()) return live;
     sweep(by_window_, sweep_windows_at_);
-    ClusterRef built = keep(build_cluster(window));
+    ClusterRef built = keep(prebuilt ? std::move(*prebuilt) : build_cluster(window));
     by_window_[window] = built;
     return built;
 }
 
-ClusterRef ClusterCache::fetch(const std::array<ClusterRef, 16>& children, u32 child_level) {
+ClusterRef ClusterCache::commit_or_fetch(const std::array<ClusterRef, 16>& children,
+                                         u32 child_level, Cluster* prebuilt) {
     ChildrenKey key;
     key.level = child_level;
     std::array<const Cluster*, 16> raw{};
@@ -387,9 +408,17 @@ ClusterRef ClusterCache::fetch(const std::array<ClusterRef, 16>& children, u32 c
     if (const auto it = by_children_.find(key); it != by_children_.end())
         if (ClusterRef live = it->second.lock()) return live;
     sweep(by_children_, sweep_children_at_);
-    ClusterRef built = keep(build_cluster(raw, child_level));
+    ClusterRef built = keep(prebuilt ? std::move(*prebuilt) : build_cluster(raw, child_level));
     by_children_[key] = built;
     return built;
+}
+
+ClusterRef ClusterCache::fetch(const OccupationWindow& window) {
+    return commit_or_fetch(window, nullptr);
+}
+
+ClusterRef ClusterCache::fetch(const std::array<ClusterRef, 16>& children, u32 child_level) {
+    return commit_or_fetch(children, child_level, nullptr);
 }
 
 size_t ClusterCache::live_payloads() const {
@@ -433,8 +462,7 @@ bool BitGrid::find_set(u32& progress, i32& x, i32& z) const {
         if (++looked == size) return false;
     }
     const u32 word = words_[cur];
-    i32 bit = 0;
-    while (((word >> bit) & 1U) == 0) ++bit;
+    const i32 bit = std::countr_zero(word);
     x = static_cast<i32>(cur % static_cast<u32>(width_));
     z = bit + 32 * static_cast<i32>(cur / static_cast<u32>(width_));
     progress = cur;
@@ -543,16 +571,323 @@ void ClusterMap::rebuild_clean() {
 }
 
 void ClusterMap::background_work(i32& budget) {
-    const bool unlimited = budget == INT_MAX;
-    while (!done_ && budget > 0) {
+    background_work(budget, &WorkerPool::instance());
+}
+
+void ClusterMap::background_work(i32& budget, WorkerPool* pool) {
+    if (done_ || budget <= 0) return;
+    if (!pool || pool->workers() == 0) {
+        const bool unlimited = budget == INT_MAX;
+        while (!done_ && budget > 0) {
+            i32 cx = 0;
+            i32 cz = 0;
+            if (!dirty_[kClusterLevels].find_set(progress_, cx, cz)) {
+                done_ = true;
+                break;
+            }
+            if (unlimited) budget = INT_MAX;
+            work_on_cluster(cx, cz, kClusterLevels, budget);
+        }
+        return;
+    }
+    const std::vector<ClusterMap*> single{this};
+    background_work_batch(single, budget, pool);
+}
+
+void ClusterMap::background_work_batch(const std::vector<ClusterMap*>& maps, i32& budget,
+                                       WorkerPool* pool) {
+    if (maps.empty() || budget <= 0) return;
+    if (!pool || pool->workers() == 0) {
+        for (ClusterMap* m : maps) {
+            if (m && !m->done_ && budget > 0) m->background_work(budget, nullptr);
+        }
+        return;
+    }
+
+    constexpr u32 kNone = std::numeric_limits<u32>::max();
+    struct L1Job {
+        u32 map_idx = 0;
         i32 cx = 0;
         i32 cz = 0;
-        if (!dirty_[kClusterLevels].find_set(progress_, cx, cz)) {
-            done_ = true;
-            break;
+        OccupationWindow window{};
+        const Cluster* existing = nullptr;
+        u32 unique_l1_idx = kNone;
+    };
+    struct L2Plan {
+        u32 map_idx = 0;
+        i32 cx = 0;
+        i32 cz = 0;
+        u32 progress_word = 0;
+        u32 l1_begin = 0;
+        u32 l1_end = 0;
+        bool complete_l2 = false;
+        bool reset_unlimited = false;
+        u32 unique_l2_idx = kNone;
+    };
+    struct UniqueL1 {
+        OccupationWindow window{};
+        Cluster built;
+        bool consumed = false;
+    };
+    struct UniqueL2 {
+        std::array<const Cluster*, 16> raw{};
+        Cluster built;
+        bool consumed = false;
+    };
+    struct WindowKeyHash {
+        size_t operator()(const OccupationWindow& w) const noexcept {
+            size_t h = 0;
+            for (const u16 row : w.rows) h = h * 1000003U ^ row;
+            return h;
         }
-        if (unlimited) budget = INT_MAX;
-        work_on_cluster(cx, cz, kClusterLevels, budget);
+    };
+    struct RawChildrenHash {
+        size_t operator()(const std::array<const Cluster*, 16>& raw) const noexcept {
+            size_t h = 0;
+            for (const Cluster* c : raw) {
+                const auto v = reinterpret_cast<uintptr_t>(c);
+                h = h * 1000003U ^ static_cast<size_t>(v ^ (v >> 3));
+            }
+            return h;
+        }
+    };
+
+    // Dry-run the exact serial scan & budget accounting across all maps in canonical
+    // order without mutating dirty_ / progress_ / cache_.
+    std::vector<L1Job> l1_jobs;
+    std::vector<L2Plan> l2_plans;
+    std::vector<u32> map_plan_end(maps.size(), 0);
+    i32 sim_budget = budget;
+    for (u32 mi = 0; mi < static_cast<u32>(maps.size()); ++mi) {
+        ClusterMap* m = maps[mi];
+        if (!m || m->done_ || sim_budget <= 0) {
+            map_plan_end[mi] = static_cast<u32>(l2_plans.size());
+            continue;
+        }
+        const bool map_unlimited = (sim_budget == INT_MAX);
+        m->dirty_[kClusterLevels].for_each_set_from(
+            m->progress_, [&](u32 word_idx, i32 cx, i32 cz) -> bool {
+                if (sim_budget <= 0) return false;
+                if (map_unlimited) sim_budget = INT_MAX;
+                L2Plan plan;
+                plan.map_idx = mi;
+                plan.cx = cx;
+                plan.cz = cz;
+                plan.progress_word = word_idx;
+                plan.l1_begin = static_cast<u32>(l1_jobs.size());
+                plan.reset_unlimited = map_unlimited;
+                bool all_children_done = true;
+                for (i32 z = 0; z < 4 && all_children_done; ++z) {
+                    for (i32 x = 0; x < 4; ++x) {
+                        const i32 ccx = cx * 4 + x;
+                        const i32 ccz = cz * 4 + z;
+                        if (!m->dirty_[1].test(ccx, ccz)) continue;
+                        if (sim_budget <= 0) {
+                            all_children_done = false;
+                            break;
+                        }
+                        l1_jobs.push_back(L1Job{mi, ccx, ccz, {}, nullptr, kNone});
+                        sim_budget -= kClusterCost;
+                    }
+                }
+                plan.l1_end = static_cast<u32>(l1_jobs.size());
+                plan.complete_l2 = all_children_done;
+                if (all_children_done) sim_budget -= kClusterCost;
+                l2_plans.push_back(plan);
+                return sim_budget > 0;
+            });
+        map_plan_end[mi] = static_cast<u32>(l2_plans.size());
+    }
+
+    // Small-work fast path: avoid worker wake-up overhead when fewer than 2 clusters
+    // need rebuilding (also marks empty non-done maps done cleanly).
+    if (l1_jobs.size() + l2_plans.size() < 2) {
+        for (ClusterMap* m : maps) {
+            if (m && !m->done_ && budget > 0) m->background_work(budget, nullptr);
+        }
+        return;
+    }
+
+    // Phase 1A: Compute OccupationWindows (in parallel for thread-safe sources after
+    // warming any read-only LUTs on the main thread; serially for non-thread-safe mocks).
+    std::vector<u32> parallel_l1_indices;
+    parallel_l1_indices.reserve(l1_jobs.size());
+    std::vector<u8> map_prepared(maps.size(), 0);
+    for (u32 i = 0; i < static_cast<u32>(l1_jobs.size()); ++i) {
+        const u32 mi = l1_jobs[i].map_idx;
+        if (!map_prepared[mi]) {
+            map_prepared[mi] = 1;
+            if (maps[mi]->source_.thread_safe()) maps[mi]->source_.prepare_parallel();
+        }
+        if (maps[mi]->source_.thread_safe()) {
+            parallel_l1_indices.push_back(i);
+        } else {
+            l1_jobs[i].window = maps[mi]->source_.window(l1_jobs[i].cx << kClusterShift[1],
+                                                         l1_jobs[i].cz << kClusterShift[1]);
+        }
+    }
+    if (parallel_l1_indices.size() >= 2) {
+        pool->for_each(parallel_l1_indices.size(), 1, [&](size_t begin, size_t end) {
+            for (size_t k = begin; k < end; ++k) {
+                L1Job& job = l1_jobs[parallel_l1_indices[k]];
+                job.window = maps[job.map_idx]->source_.window(job.cx << kClusterShift[1],
+                                                               job.cz << kClusterShift[1]);
+            }
+        });
+    } else if (parallel_l1_indices.size() == 1) {
+        L1Job& job = l1_jobs[parallel_l1_indices[0]];
+        job.window = maps[job.map_idx]->source_.window(job.cx << kClusterShift[1],
+                                                       job.cz << kClusterShift[1]);
+    }
+
+    // Phase 1B: Serial read-only cache pre-probe and within-batch window deduplication.
+    // Temporary pins keep existing cached Cluster* payloads alive solely during Phase 2
+    // parallel L2 reads, and are dropped BEFORE Phase 3 so weak_ptr expiry semantics match
+    // single-threaded execution bit-for-bit.
+    std::vector<ClusterRef> phase2_pins;
+    std::vector<UniqueL1> unique_l1;
+    std::unordered_map<OccupationWindow, u32, WindowKeyHash> seen_l1;
+    seen_l1.reserve(l1_jobs.size());
+    for (L1Job& job : l1_jobs) {
+        ClusterCache& cache = maps[job.map_idx]->cache_;
+        if (ClusterRef live = cache.find_live(job.window)) {
+            job.existing = live.get();
+            phase2_pins.push_back(std::move(live));
+            continue;
+        }
+        const auto [it, inserted] = seen_l1.emplace(job.window, static_cast<u32>(unique_l1.size()));
+        if (inserted) {
+            unique_l1.push_back(UniqueL1{job.window, {}, false});
+        }
+        job.unique_l1_idx = it->second;
+    }
+
+    // Phase 1C: Parallel level-1 build_cluster() for unique cache misses.
+    if (unique_l1.size() >= 2) {
+        pool->for_each(unique_l1.size(), 1, [&](size_t begin, size_t end) {
+            for (size_t i = begin; i < end; ++i) {
+                unique_l1[i].built = build_cluster(unique_l1[i].window);
+            }
+        });
+    } else if (unique_l1.size() == 1) {
+        unique_l1[0].built = build_cluster(unique_l1[0].window);
+    }
+
+    // Phase 2A: Gather read-only child payloads for completed L2 clusters & deduplicate.
+    std::vector<UniqueL2> unique_l2;
+    std::unordered_map<std::array<const Cluster*, 16>, u32, RawChildrenHash> seen_l2;
+    seen_l2.reserve(l2_plans.size());
+    for (L2Plan& plan : l2_plans) {
+        if (!plan.complete_l2) continue;
+        ClusterMap* m = maps[plan.map_idx];
+        std::array<const Cluster*, 16> raw{};
+        bool all_existing = true;
+        u32 next_dirty = plan.l1_begin;
+        for (i32 z = 0; z < 4; ++z) {
+            for (i32 x = 0; x < 4; ++x) {
+                const i32 ccx = plan.cx * 4 + x;
+                const i32 ccz = plan.cz * 4 + z;
+                const size_t slot = grid_index(x, z, 4);
+                if (next_dirty < plan.l1_end && l1_jobs[next_dirty].cx == ccx &&
+                    l1_jobs[next_dirty].cz == ccz) {
+                    const L1Job& j = l1_jobs[next_dirty++];
+                    if (j.existing) {
+                        raw[slot] = j.existing;
+                    } else {
+                        raw[slot] = &unique_l1[j.unique_l1_idx].built;
+                        all_existing = false;
+                    }
+                } else {
+                    raw[slot] = m->levels_[1][m->index(1, ccx, ccz)].get();
+                }
+            }
+        }
+        if (all_existing && m->cache_.find_live(raw, 1)) {
+            continue;
+        }
+        const auto [it, inserted] = seen_l2.emplace(raw, static_cast<u32>(unique_l2.size()));
+        if (inserted) {
+            unique_l2.push_back(UniqueL2{raw, {}, false});
+        }
+        plan.unique_l2_idx = it->second;
+    }
+
+    // Phase 2B: Parallel level-2 build_cluster() for unique cache misses.
+    if (unique_l2.size() >= 2) {
+        pool->for_each(unique_l2.size(), 1, [&](size_t begin, size_t end) {
+            for (size_t i = begin; i < end; ++i) {
+                unique_l2[i].built = build_cluster(unique_l2[i].raw, 1);
+            }
+        });
+    } else if (unique_l2.size() == 1) {
+        unique_l2[0].built = build_cluster(unique_l2[0].raw, 1);
+    }
+
+    // Drop temporary Phase-2 pins BEFORE serial commit so weak_ptr refcounts and expiry
+    // behavior during Phase 3 match single-threaded execution exactly.
+    phase2_pins.clear();
+
+    // Phase 3: Serial commit in exact canonical (map, L2 cluster, L1 children, L2 parent)
+    // order so ClusterCache::next_serial_, builds(), sweeps, progress_, done_, and budget
+    // match single-threaded execution bit-for-bit.
+    u32 plan_cursor = 0;
+    for (u32 mi = 0; mi < static_cast<u32>(maps.size()); ++mi) {
+        ClusterMap* m = maps[mi];
+        const u32 plan_end = map_plan_end[mi];
+        if (!m || m->done_ || budget <= 0) {
+            plan_cursor = plan_end;
+            continue;
+        }
+        while (plan_cursor < plan_end) {
+            const L2Plan& plan = l2_plans[plan_cursor++];
+            m->progress_ = plan.progress_word;
+            if (plan.reset_unlimited) budget = INT_MAX;
+            for (u32 li = plan.l1_begin; li < plan.l1_end; ++li) {
+                const L1Job& j = l1_jobs[li];
+                Cluster* prebuilt = nullptr;
+                if (j.unique_l1_idx != kNone && !unique_l1[j.unique_l1_idx].consumed) {
+                    prebuilt = &unique_l1[j.unique_l1_idx].built;
+                }
+                const u64 builds_before = m->cache_.builds();
+                ClusterRef ref = m->cache_.commit_or_fetch(j.window, prebuilt);
+                if (prebuilt && m->cache_.builds() != builds_before) {
+                    unique_l1[j.unique_l1_idx].consumed = true;
+                }
+                budget -= kClusterCost;
+                m->levels_[1][m->index(1, j.cx, j.cz)] = std::move(ref);
+                m->dirty_[1].set(j.cx, j.cz, false);
+            }
+            if (plan.complete_l2) {
+                std::array<ClusterRef, 16> children;
+                for (i32 z = 0; z < 4; ++z) {
+                    for (i32 x = 0; x < 4; ++x) {
+                        children[grid_index(x, z, 4)] =
+                            m->levels_[1][m->index(1, plan.cx * 4 + x, plan.cz * 4 + z)];
+                    }
+                }
+                Cluster* prebuilt = nullptr;
+                if (plan.unique_l2_idx != kNone && !unique_l2[plan.unique_l2_idx].consumed) {
+                    prebuilt = &unique_l2[plan.unique_l2_idx].built;
+                }
+                const u64 builds_before = m->cache_.builds();
+                ClusterRef ref = m->cache_.commit_or_fetch(children, 1, prebuilt);
+                if (prebuilt && m->cache_.builds() != builds_before) {
+                    unique_l2[plan.unique_l2_idx].consumed = true;
+                }
+                budget -= kClusterCost;
+                m->levels_[2][m->index(2, plan.cx, plan.cz)] = std::move(ref);
+                m->dirty_[2].set(plan.cx, plan.cz, false);
+            }
+        }
+        // Mirror the serial loop's final find_set() check when budget remains: marks done_
+        // iff no dirty top-level clusters remain.
+        if (!m->done_ && budget > 0) {
+            i32 dx = 0;
+            i32 dz = 0;
+            if (!m->dirty_[kClusterLevels].find_set(m->progress_, dx, dz)) {
+                m->done_ = true;
+            }
+        }
     }
 }
 

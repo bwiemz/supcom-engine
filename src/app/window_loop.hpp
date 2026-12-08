@@ -127,10 +127,13 @@ private:
     /// and orders.
     void update_input(double dt, const sim::FrameView& frame_view);
     /// This frame drawn, and captured when it is the capture's.
-    /// `before_draw(drawn)` runs once what reads the live sim is done, right
-    /// before the draw (it starts the sim thread's ticks), told whether this
-    /// frame is drawn at all.
-    void render(const sim::FrameView& frame_view, const std::function<void(bool)>& before_draw);
+    /// `before_prepare(drawn)` runs before Phase A (`prepare_live_and_ui`),
+    /// told whether this frame is drawn at all. `before_snapshot()` runs
+    /// immediately after Phase A finishes all live-sim/UI-script reads and
+    /// right before Phase B (`render_snapshot`), so `start_sim()` can launch
+    /// the sim thread to overlap with GPU fence wait and snapshot rendering.
+    void render(const sim::FrameView& frame_view, const std::function<void(bool)>& before_prepare,
+                const std::function<void()>& before_snapshot = {});
     void update_title(double dt);
 
     // window_session.cpp: the UI's requests between games.

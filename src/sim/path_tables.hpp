@@ -12,6 +12,10 @@
 #include <memory>
 #include <vector>
 
+namespace osc {
+class WorkerPool;
+}
+
 namespace osc::map {
 class Terrain;
 }
@@ -25,6 +29,8 @@ public:
     FootprintOccupation(const blueprints::Footprint& fp, const map::Terrain& terrain,
                         const OccupancyGrid& grid);
     path::OccupationWindow window(i32 x, i32 z) const override;
+    bool thread_safe() const override { return true; }
+    void prepare_parallel() const override;
 
 private:
     blueprints::Footprint fp_;
@@ -56,6 +62,8 @@ public:
     /// Rebuild dirty clusters, the maps in class order spending one budget
     /// (Moho's UpdateBackground).
     void update_background(i32 budget);
+    /// Same, with an explicit WorkerPool* (nullptr forces single-threaded execution).
+    void update_background(i32 budget, WorkerPool* pool);
     /// Every map caught up.
     bool done() const;
 

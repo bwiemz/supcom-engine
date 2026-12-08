@@ -187,7 +187,51 @@ static int unit_GetWeaponCount(lua_State* L) {
 
 static int unit_GetCurrentLayer(lua_State* L) {
     auto* u = check_unit(L);
-    lua_pushstring(L, u ? u->layer().c_str() : "Land");
+    if (!u) {
+        lua_pushhostkey(L, LUA_HOSTKEY_LAYER_LAND, "Land");
+        return 1;
+    }
+    const std::string& layer = u->layer();
+    if (!layer.empty()) {
+        switch (layer[0]) {
+        case 'L':
+            if (layer == "Land") {
+                lua_pushhostkey(L, LUA_HOSTKEY_LAYER_LAND, "Land");
+                return 1;
+            }
+            break;
+        case 'A':
+            if (layer == "Air") {
+                lua_pushhostkey(L, LUA_HOSTKEY_LAYER_AIR, "Air");
+                return 1;
+            }
+            break;
+        case 'W':
+            if (layer == "Water") {
+                lua_pushhostkey(L, LUA_HOSTKEY_LAYER_WATER, "Water");
+                return 1;
+            }
+            break;
+        case 'S':
+            if (layer == "Seabed") {
+                lua_pushhostkey(L, LUA_HOSTKEY_LAYER_SEABED, "Seabed");
+                return 1;
+            }
+            if (layer == "Sub") {
+                lua_pushhostkey(L, LUA_HOSTKEY_LAYER_SUB, "Sub");
+                return 1;
+            }
+            break;
+        case 'O':
+            if (layer == "Orbit") {
+                lua_pushhostkey(L, LUA_HOSTKEY_LAYER_ORBIT, "Orbit");
+                return 1;
+            }
+            break;
+        default: break;
+        }
+    }
+    lua_pushlstring(L, layer.data(), layer.size());
     return 1;
 }
 
@@ -1377,8 +1421,9 @@ static int unit_GetShieldRatio(lua_State* L) {
 static int unit_SetShieldRatio(lua_State* L) {
     auto* u = check_unit(L);
     if (u) {
-        f32 ratio = static_cast<f32>(luaL_checknumber(L, 2));
-        u->set_shield_ratio(ratio);
+        const f32 ratio = static_cast<f32>(lua_type(L, 2) == LUA_TNUMBER ? lua_tonumber(L, 2)
+                                                                         : luaL_checknumber(L, 2));
+        if (u->shield_ratio() != ratio) u->set_shield_ratio(ratio);
     }
     return 0;
 }

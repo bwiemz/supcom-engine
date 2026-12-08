@@ -539,6 +539,15 @@ struct WorldEvents {
     std::vector<CameraFollowRecord> camera_follows;
     std::vector<IntelFlushRecord> intel_flushes;
     std::vector<SoundEventRecord> sounds;
+    bool empty() const {
+        return deaths.empty() && shakes.empty() && camera_follows.empty() &&
+               intel_flushes.empty() && sounds.empty();
+    }
+    /// Drain all events from `src` into `*this`, swapping empty destination
+    /// buffers to avoid reallocations.
+    void append_from(WorldEvents& src);
+    /// Drain render-consumed events (all except sounds) from `src` into `*this`.
+    void append_render_from(WorldEvents& src);
     void clear() {
         deaths.clear();
         shakes.clear();
@@ -585,6 +594,12 @@ public:
     u32 ticks_captured() const { return captured_; }
     /// The renderer takes these (and clears them) as it shows them.
     WorldEvents& events() { return events_; }
+    /// Drain the front event buffer into `dst` (for an overlapped render pass
+    /// isolated from subsequent staged-to-front publishes).
+    void take_events(WorldEvents& dst) { dst.append_from(events_); }
+    /// Drain only the render-consumed events (deaths, shakes, camera follows,
+    /// intel flushes) from the front buffer into `dst`, leaving `sounds` intact.
+    void take_render_events(WorldEvents& dst) { dst.append_render_from(events_); }
 
 private:
     /// The older, the previous, the current and the staged capture (a

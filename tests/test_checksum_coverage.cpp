@@ -822,3 +822,62 @@ TEST_CASE("Unit bitmask states, caps, layer/motion fields, and intel round-trip 
     CHECK(uc.is_intel_enabled("CustomModIntel"));
     CHECK_FALSE(uc.disable_maintenance_intel());
 }
+
+TEST_CASE("Gaussian spare cache flips only the rng checksum domain and survives save/load",
+          "[sync][checksum]") {
+    const auto bits = [](osc::f32 v) { return std::bit_cast<osc::u32>(v); };
+    for (const bool mt : {false, true}) {
+        INFO("mt=" << mt);
+        LuaGuard ga, gb;
+        SimState a(ga.L, nullptr), b(gb.L, nullptr);
+        setup(a);
+        setup(b);
+        a.set_moho_random(mt);
+        b.set_moho_random(mt);
+        a.set_seed(17);
+        b.set_seed(17);
+        REQUIRE(changed_domains(a.checksum_parts(), b.checksum_parts()).empty());
+
+        // Cache a Gaussian spare on `a` and advance `b` by raw u32 draws to the exact same
+        // generator state without caching a spare.
+        (void)a.random().gaussian();
+        if (mt) {
+            while (b.random().words_drawn() < a.random().words_drawn()) {
+                (void)b.random().next_u32();
+            }
+            REQUIRE(b.random().words_drawn() == a.random().words_drawn());
+        } else {
+            while (b.random().state() != a.random().state()) {
+                (void)b.random().next_u32();
+            }
+            REQUIRE(b.random().state() == a.random().state());
+        }
+
+        CHECK(changed_domains(a.checksum_parts(), b.checksum_parts()) == "rng");
+        CHECK(a.compute_sync_checksum() != b.compute_sync_checksum());
+
+        // Saving and restoring mid-Gaussian-pair preserves both checksum and next gaussian() draw.
+        const osc::sim::SavedGame save = osc::sim::save_game(a, "mid-gaussian");
+        REQUIRE_FALSE(save.snapshot.empty());
+        LuaGuard gc;
+        SimState restored(gc.L, nullptr);
+        setup(restored);
+        const std::string err = osc::sim::load_snapshot(restored, save.snapshot);
+        INFO(err);
+        REQUIRE(err.empty());
+        CHECK(changed_domains(a.checksum_parts(), restored.checksum_parts()).empty());
+        CHECK(restored.compute_sync_checksum() == a.compute_sync_checksum());
+
+        // Consuming the cached spare flips only the rng domain, matches bit-for-bit across
+        // original and restored, and converges back to `b`'s checksum (stale gaussian_ ignored).
+        const SimState::ChecksumParts before_consume = a.checksum_parts();
+        const osc::u32 draw_a = bits(a.random().gaussian());
+        const osc::u32 draw_restored = bits(restored.random().gaussian());
+        CHECK(draw_a == draw_restored);
+        CHECK(changed_domains(before_consume, a.checksum_parts()) == "rng");
+        CHECK(changed_domains(a.checksum_parts(), restored.checksum_parts()).empty());
+        CHECK(a.compute_sync_checksum() == restored.compute_sync_checksum());
+        CHECK(changed_domains(a.checksum_parts(), b.checksum_parts()).empty());
+        CHECK(a.compute_sync_checksum() == b.compute_sync_checksum());
+    }
+}

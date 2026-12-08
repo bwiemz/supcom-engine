@@ -1,10 +1,16 @@
 #include <catch2/catch_test_macros.hpp>
+#include "blueprints/blueprint_store.hpp"
 #include "core/front_end_data.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
 #include "lua/net_lobby.hpp"
+#include "lua/sim_bindings.hpp"
 #include "sim/lua_sim.hpp"
+#include "sim/manipulator.hpp"
+#include "sim/projectile.hpp"
 #include "sim/sim_state.hpp"
+#include "sim/unit.hpp"
+#include "sim/weapon.hpp"
 #include "ui/ui_control.hpp"
 #include "vfs/mount_point.hpp"
 #include "vfs/virtual_file_system.hpp"
@@ -1063,4 +1069,146 @@ TEST_CASE("A Lua state's sim reads back as stored, and as none once cleared", "[
     osc::sim::set_sim(L, nullptr);
     CHECK(osc::sim::get_sim(L) == nullptr);
     CHECK(lua_gettop(L) == top);
+}
+
+TEST_CASE("Wave 5 hot sim bindings: cached GetBlueprint, CreateProjectile, Damage re-entrancy, "
+          "PlaySound, GetPosition, and GetCurrentLayer",
+          "[lua][sim]") {
+    LuaState state;
+    lua_State* L = state.raw();
+    osc::blueprints::BlueprintStore store(L);
+    osc::sim::SimState sim(L, &store);
+    state.set_blueprint_store(&store);
+    register_moho_bindings(state, sim);
+    register_sim_bindings(state, sim);
+
+    // Register one unit blueprint and one projectile blueprint in BlueprintStore.
+    REQUIRE(state
+                .do_string(R"(
+        _bp_unit = { BlueprintId = 'uel0101', General = { UnitName = 'Scout' } }
+        _bp_proj = {
+            BlueprintId = '/projectiles/test/test_proj.bp',
+            Physics = {
+                PositionX = 1, PositionY = 2, PositionZ = 3,
+                PositionXRange = 0, PositionYRange = 0, PositionZRange = 0,
+                DirectionX = 0, DirectionY = 1, DirectionZ = 0,
+                DirectionXRange = 0, DirectionYRange = 0, DirectionZRange = 0,
+                InitialSpeed = 10, InitialSpeedRange = 0,
+            },
+        }
+    )")
+                .ok());
+    lua_getglobal(L, "_bp_unit");
+    store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+    lua_pop(L, 1);
+    lua_getglobal(L, "_bp_proj");
+    store.register_blueprint(L, osc::blueprints::BlueprintType::Projectile, lua_gettop(L));
+    lua_pop(L, 1);
+
+    // Advance past beat 1 so post-beat-1 blueprint and ProjectileLaunch caches activate.
+    sim.tick();
+    sim.tick();
+    REQUIRE(sim.beat_count() >= 1);
+
+    REQUIRE(state
+                .do_string(R"(
+        _test_unit_mt = {
+            __index = function(_, k)
+                local v = moho.unit_methods[k]
+                if v ~= nil then return v end
+                return moho.entity_methods[k]
+            end,
+        }
+    )")
+                .ok());
+
+    // Spawn two units with Lua handles & OnDamage callbacks.
+    auto make_unit = [&](const char* global_name, osc::sim::Vector3 pos, const char* layer) {
+        auto u = std::make_unique<osc::sim::Unit>();
+        u->set_blueprint_id("uel0101");
+        u->set_position(pos);
+        u->set_layer(layer);
+        u->set_health(100.0f);
+        u->set_max_health(100.0f);
+        u->set_can_take_damage(true);
+        u->set_collision_shape({osc::sim::CollisionShapeType::BOX, 0, 0, 0, 1.0f, 1.0f, 1.0f});
+        auto* raw = u.get();
+        (void)sim.entity_registry().register_entity(std::move(u));
+
+        lua_newtable(L);
+        lua_pushstring(L, "_c_object");
+        lua_pushlightuserdata(L, raw);
+        lua_rawset(L, -3);
+        lua_getglobal(L, "_test_unit_mt");
+        lua_setmetatable(L, -2);
+        lua_pushvalue(L, -1);
+        raw->set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
+        lua_setglobal(L, global_name);
+        return raw;
+    };
+
+    auto* u1 = make_unit("u1", {10.0f, 5.0f, 20.0f}, "Land");
+    auto* u2 = make_unit("u2", {12.0f, 5.0f, 20.0f}, "Seabed");
+    sim.entity_registry().init_spatial_grid(256.0f, 256.0f);
+
+    const auto res = state.do_string(R"(
+        -- Cached GetBlueprint hits post-beat-1 EntityBlueprintRefCache
+        local bp1 = u1:GetBlueprint()
+        local bp2 = u1:GetBlueprint()
+        assert(bp1 == bp2 and bp1.General.UnitName == 'Scout')
+
+        -- Pre-interned GetCurrentLayer & SetShieldRatio
+        assert(u1:GetCurrentLayer() == 'Land')
+        assert(u2:GetCurrentLayer() == 'Seabed')
+        u1:SetShieldRatio(0.5)
+        u1:SetShieldRatio(0.5)
+
+        -- GetPosition caches ref and updates in-place via lua_push_update_vec3_ref
+        local p1 = u1:GetPosition()
+        assert(p1[1] == 10 and p1[2] == 5 and p1[3] == 20)
+        u1:SetPosition({ 15, 6, 25 }, true)
+        local p2 = u1:GetPosition()
+        assert(p1 == p2 and p2[1] == 15 and p2[2] == 6 and p2[3] == 25)
+
+        -- PlaySound fast table reader
+        u1:PlaySound({ Bank = 'TestBank', Cue = 'TestCue', LodCutoff = 'Weapon_LodCutoff' })
+
+        -- CreateProjectile (explicit offset+dir skips blueprint launch lookup; nil uses cache)
+        local pr1 = u1:CreateProjectile('/projectiles/test/test_proj.bp', 1, 0, 2, 0, 0, 1)
+        local pr2 = u1:CreateProjectile('/projectiles/test/test_proj.bp')
+        local pr3 = u1:CreateProjectile('/projectiles/test/test_proj.bp')
+        local pr4 = u1:CreateProjectileAtBone('/projectiles/test/test_proj.bp', 0)
+        assert(pr1 ~= nil and pr2 ~= nil and pr3 ~= nil and pr4 ~= nil)
+
+        -- Retail 5-arg Damage(instigator, location, target, amount, type)
+        dmg_calls = 0
+        dmg_dir = nil
+        u1.OnDamage = function(self, inst, amt, vec, dtype)
+            dmg_calls = dmg_calls + 1
+            dmg_dir = vec
+            assert(dtype == 'Normal')
+            -- Recursive DamageArea inside OnDamage exercises BlastScratchGuard re-entrancy
+            if dmg_calls == 1 then
+                DamageArea(self, self:GetPosition(), 10, 5, 'Normal', true, false)
+            end
+        end
+        u2_hits = 0
+        u2.OnDamage = function(self, inst, amt, vec, dtype)
+            u2_hits = u2_hits + 1
+        end
+        Damage(u2, { 12, 6, 25 }, u1, 0, 'Normal')  -- early-out: zero damage
+        assert(dmg_calls == 0)
+        Damage(u2, { 12, 6, 25 }, u1, 10, 'Normal')
+        assert(dmg_calls == 1 and dmg_dir[1] == 3 and dmg_dir[2] == 0 and dmg_dir[3] == 0)
+        assert(u2_hits == 1)
+    )");
+    INFO((res.ok() ? std::string() : res.error().message));
+    REQUIRE(res.ok());
+    CHECK(u1->shield_ratio() == 0.5f);
+    REQUIRE(sim.sound_requests().size() == 1);
+    CHECK(sim.sound_requests()[0].bank == "TestBank");
+    CHECK(sim.sound_requests()[0].cue == "TestCue");
+    CHECK(sim.sound_requests()[0].lod_cutoff == "Weapon_LodCutoff");
+    CHECK_FALSE(sim.sound_requests()[0].underwater);
+    (void)u2;
 }

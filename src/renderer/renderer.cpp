@@ -1707,6 +1707,11 @@ void Renderer::clear_scene() {
 
     terrain_map_width_ = 0;
     terrain_map_height_ = 0;
+    frame_events_.clear();
+    prepared_views_.clear();
+    frame_prepared_ = false;
+    ui_collected_this_frame_ = false;
+    main_world_view_resources_ = true;
     destroy_terrain_strata_ubo();
     camera_.set_ground(nullptr, false, 0.0f);
     cameras_.for_each_other([](Camera& camera) { camera.set_ground(nullptr, false, 0.0f); });
@@ -2174,15 +2179,27 @@ Renderer::TerrainStrataViews Renderer::terrain_strata_views(const map::Terrain& 
 void Renderer::render(const sim::FrameView& view, sim::WorldEvents& events, const BuildGhost* ghost,
                       lua_State* L, ui::UIControlRegistry* ui_registry,
                       const std::unordered_set<sim::EntityId>* selected_ids) {
-    const RenderScriptScope scripts(!scripts_suspended_);
+    prepare_live_and_ui(view, events, ghost, L, ui_registry, selected_ids);
+    render_snapshot(view, ghost, L, ui_registry, selected_ids);
+}
+
+void Renderer::prepare_live_and_ui(const sim::FrameView& view, sim::WorldEvents& events,
+                                   const BuildGhost* ghost, lua_State* L,
+                                   ui::UIControlRegistry* ui_registry,
+                                   const std::unordered_set<sim::EntityId>* selected_ids) {
+    (void)selected_ids;
+    PROFILE_ZONE("Render::prepare_live_ui");
+    const RenderScriptScope scripts(scripts_suspended_ ? RenderScriptMode::Suspended
+                                                       : RenderScriptMode::AllAllowed);
     if (!scripts_suspended_ && terrain_source_ && terrain_snapshot_ &&
         (terrain_source_->flattenings_resets() != terrain_->flattenings_resets() ||
          terrain_source_->flattenings().size() != terrain_->flattenings().size())) {
         terrain_snapshot_->copy_deformations_from(*terrain_source_);
     }
-    const std::vector<SceneView> views = drawn_views();
-    split_ = views.size() > 1;
-    for (const SceneView& v : views) {
+
+    prepared_views_ = drawn_views();
+    split_ = prepared_views_.size() > 1;
+    for (const SceneView& v : prepared_views_) {
         v.camera->set_viewport(v.w, v.h);
     }
     camera_view_ = view;
@@ -2191,13 +2208,45 @@ void Renderer::render(const sim::FrameView& view, sim::WorldEvents& events, cons
     }
     events.camera_follows.clear();
     camera_game_time_ = view.cur() ? view.time() * 0.1 : 0.0;
+
+    // Apply camera shakes strictly BEFORE OnRenderWorld / build_outlines so world
+    // shapes and camera matrices agree on the post-shake view.
+    if (!events.shakes.empty()) {
+        for (const SceneView& v : prepared_views_) {
+            f32 total_intensity = 0;
+            for (const auto& ev : events.shakes) {
+                f32 dx = v.camera->target_x() - ev.x;
+                f32 dz = v.camera->target_z() - ev.z;
+                f32 dist = std::sqrt(dx * dx + dz * dz);
+                if (dist < ev.radius) {
+                    f32 t = 1.0f - dist / ev.radius;
+                    total_intensity += ev.min_shake + t * (ev.max_shake - ev.min_shake);
+                }
+            }
+            v.camera->apply_shake(total_intensity);
+        }
+        events.shakes.clear();
+    }
+
+    // Drain remaining render-consumed events (deaths, intel flushes) into our
+    // frame-local buffer so Phase B is isolated from WorldHistory::events().
+    frame_events_.append_render_from(events);
+
     // FA's own game interface replaces the C++ HUD placeholders.
     {
         bool world_ui = false;
+        main_world_view_resources_ = true;
         if (L) {
             lua_pushstring(L, core::kWorldUiActiveKey);
             lua_rawget(L, LUA_REGISTRYINDEX);
             world_ui = lua_toboolean(L, -1) != 0;
+            lua_pop(L, 1);
+
+            lua_pushstring(L, "__osc_world_view");
+            lua_rawget(L, LUA_REGISTRYINDEX);
+            if (const auto* wv = static_cast<const ui::WorldView*>(lua_touserdata(L, -1))) {
+                main_world_view_resources_ = wv->resource_rendering();
+            }
             lua_pop(L, 1);
         }
         legacy_hud_active_ = legacy_hud_ || !world_ui;
@@ -2206,6 +2255,97 @@ void Renderer::render(const sim::FrameView& view, sim::WorldEvents& events, cons
         overlay_renderer_.set_intel_ring_types(
             legacy_hud_active_ ? kAllIntelRingTypes : std::unordered_set<std::string>{});
     }
+
+    // The frame's step, which UI updates, particles and overlays run on, with or
+    // without a UI (an offscreen test has none).
+    frame_dt_ = take_frame_dt();
+    wave_clock_ += static_cast<f64>(frame_dt_);
+    // The order marks, aged by the frame (Moho's UpdateCommandFeedbackBlips)
+    feedback_blips_.update(frame_dt_);
+
+    ui_collected_this_frame_ = false;
+    if (!scripts_suspended_) {
+        world_meshes_ =
+            ui_registry ? shown_world_meshes(*ui_registry) : std::vector<WorldMeshDraw>{};
+        border_meshes_ = map_border_meshes(L);
+
+        // Pre-warm newly seen effect blueprints while the sim is idle.
+        if (L && view.cur()) {
+            for (const sim::EffectRecord& fx : view.cur()->effects) {
+                if (fx.blueprint_path.empty()) continue;
+                switch (fx.type) {
+                case sim::EffectType::EMITTER_AT_ENTITY:
+                case sim::EffectType::EMITTER_AT_BONE:
+                case sim::EffectType::ATTACHED_EMITTER:
+                    (void)emitter_bp_cache_.get(fx.blueprint_path, L);
+                    break;
+                case sim::EffectType::BEAM_EMITTER:
+                case sim::EffectType::ATTACHED_BEAM:
+                case sim::EffectType::BEAM_ENTITY_TO_ENTITY:
+                    (void)beam_bp_cache_.get(fx.blueprint_path, L);
+                    break;
+                case sim::EffectType::TRAIL_EMITTER:
+                    (void)trail_bp_cache_.get(fx.blueprint_path, L);
+                    break;
+                default: break;
+                }
+            }
+        }
+
+        if (ui_registry) {
+            PROFILE_ZONE("Render::ui_update");
+            const f32 dt = frame_dt_;
+            total_time_ += dt;
+            if (!ui_ran_early_ && L) {
+                if (dt > 0.0f && dt < 1.0f)
+                    ui_dispatch_.update_controls(L, *ui_registry, static_cast<f64>(dt));
+                ui_dispatch_.dispatch_events(L, *ui_registry);
+            }
+            // Finalize async texture uploads (GpuUploads-only; independent of slot fi)
+            // so newly decoded UI bitmaps are ready during CPU UI collection.
+            texture_cache_.flush_uploads();
+            update_system_cursor(L);
+            ui_renderer_.set_scale(ui_scale_);
+            if (L) {
+                PROFILE_ZONE("UI::tree");
+                ui_renderer_.collect_ui(L, *ui_registry, texture_cache_, font_cache_, ui_width(),
+                                        ui_height(), static_cast<f32>(ui_dispatch_.mouse_x()),
+                                        static_cast<f32>(ui_dispatch_.mouse_y()));
+                scene_views_ = ui_renderer_.scene_views();
+                ui_collected_this_frame_ = true;
+            }
+        }
+
+        // Collect FAF's OnRenderWorld shapes and build-adjacency outlines (which may
+        // call live-sim-reading scripts) post-shake for every drawn view into CPU cache.
+        for (const SceneView& v : prepared_views_) {
+            use_view(v);
+            const auto vp = view_camera_->view_proj(view_aspect());
+            const Frustum frustum(vp);
+            prepare_world_shapes(L, view, frustum, ghost);
+        }
+        use_view(prepared_views_.front());
+    }
+    ui_ran_early_ = false;
+    frame_prepared_ = true;
+}
+
+void Renderer::render_snapshot(const sim::FrameView& view, const BuildGhost* ghost, lua_State* L,
+                               ui::UIControlRegistry* ui_registry,
+                               const std::unordered_set<sim::EntityId>* selected_ids) {
+    if (!frame_prepared_ || prepared_views_.empty()) {
+        scripts_suspended_ = false;
+        ui_collected_this_frame_ = false;
+        return;
+    }
+    const bool suspended = scripts_suspended_;
+    const bool ui_collected = ui_collected_this_frame_;
+    frame_prepared_ = false;
+    scripts_suspended_ = false;
+    ui_collected_this_frame_ = false;
+
+    const RenderScriptScope scripts(suspended ? RenderScriptMode::Suspended
+                                              : RenderScriptMode::SnapshotOnly);
 
     PROFILE_ZONE("Render::frame");
     // Select current frame's sync objects
@@ -2242,35 +2382,20 @@ void Renderer::render(const sim::FrameView& view, sim::WorldEvents& events, cons
     set_frame_slot(fi);
     minimap_renderer_.begin_frame();
 
-    // Camera shakes of the ticks since the last frame
-    if (!events.shakes.empty()) {
-        for (const SceneView& v : views) {
-            f32 total_intensity = 0;
-            for (const auto& ev : events.shakes) {
-                f32 dx = v.camera->target_x() - ev.x;
-                f32 dz = v.camera->target_z() - ev.z;
-                f32 dist = std::sqrt(dx * dx + dz * dz);
-                if (dist < ev.radius) {
-                    f32 t = 1.0f - dist / ev.radius;
-                    total_intensity += ev.min_shake + t * (ev.max_shake - ev.min_shake);
-                }
-            }
-            v.camera->apply_shake(total_intensity);
-        }
-        events.shakes.clear();
-    }
-
-    // Finalize any async texture loads that completed this frame
+    // Finalize any async texture loads that completed since Phase A
     texture_cache_.flush_uploads();
 
     // View-projection matrix (computed early for frustum culling)
-    use_view(views.front());
+    use_view(prepared_views_.front());
     auto vp = view_camera_->view_proj(view_aspect());
     Frustum frustum(vp);
 
     cartographic_view_.reset(); // until a minimap view draws it
     minimap_record_slot_.reset();
-    update_frame_scene(fi, vp, frustum, view, events, ghost, L, ui_registry, selected_ids);
+    // Temporarily expose Phase A's collection flag to update_frame_scene.
+    ui_collected_this_frame_ = ui_collected;
+    update_frame_scene(fi, vp, frustum, view, frame_events_, ghost, L, ui_registry, selected_ids);
+    ui_collected_this_frame_ = false;
 
     if (record_dispatch_) clear_dispatch();
     // Record command buffer
@@ -2311,18 +2436,19 @@ void Renderer::render(const sim::FrameView& view, sim::WorldEvents& events, cons
 
     // Each view draws through its own camera (CUIWorldView::GetCamera)
     if (split_) {
-        use_view(views[1]);
+        use_view(prepared_views_[1]);
         const auto vp2 = view_camera_->view_proj(view_aspect());
         const Frustum frustum2(vp2);
         set_frame_slot(other);
         update_view_units(other, frustum2, view, ghost, L, selected_ids);
-        update_view_effects(other, vp2, frustum2, view, events, ghost, L, selected_ids, false);
+        update_view_effects(other, vp2, frustum2, view, frame_events_, ghost, L, selected_ids,
+                            false);
         strategic_icon_renderer_.record_atlas_updates(cmd_);
         record_view(other, vp2, frustum2, ticks, true);
         capture_view_dispatch(1);
         layers.push_back({view_area_, overlay_renderer_.drawn()});
         set_frame_slot(fi);
-        use_view(views.front());
+        use_view(prepared_views_.front());
     }
 
     // ==================== COMPOSITE + BLOOM ====================
@@ -3394,112 +3520,117 @@ void Renderer::render_ui_only(lua_State* L, ui::UIControlRegistry* ui_registry) 
     submit_and_present(fi, image_index, false, capturing, false);
 }
 
-void Renderer::update_world_shapes(lua_State* L, const sim::FrameView& frame,
-                                   const Frustum& frustum, const BuildGhost* ghost, u32 fi) {
-    if (!scripts_suspended_) {
-        // The world's size of one of the UI's points at a spot: the LOD metric
-        // (the view's width at its depth) over the view's width in points
-        sim::Vector3 eye;
-        view_camera_->eye_position(eye.x, eye.y, eye.z);
-        sim::Vector3 forward{view_camera_->focus_x() - eye.x, view_camera_->focus_y() - eye.y,
-                             view_camera_->focus_z() - eye.z};
-        const f32 length =
-            std::sqrt(forward.x * forward.x + forward.y * forward.y + forward.z * forward.z);
-        if (length > 0.0f) forward = {forward.x / length, forward.y / length, forward.z / length};
-        const f32 fov = view_camera_->fov();
-        const f32 width = view_points()[0] > 0 ? static_cast<f32>(view_points()[0]) : 1.0f;
-        world_shapes_.begin(
-            [eye, forward, fov, width](const sim::Vector3& p) {
-                return lod_metric(p, eye, forward, fov) / width;
-            },
-            eye);
+void Renderer::prepare_world_shapes(lua_State* L, const sim::FrameView& frame,
+                                    const Frustum& frustum, const BuildGhost* ghost) {
+    // Runs strictly in Phase A while live sim is idle.
+    if (!RenderScriptScope::live_sim_scripts_allowed()) return;
 
-        // The sim's debug drawing: both canvases of the latest beat, a pixel wide, as Moho's
-        // WRenViewport::Render draws them in every world view (DrawLine, DrawCircle)
-        if (const sim::WorldSnapshot* now = frame.cur()) {
-            for (const sim::DebugLine& l : now->debug_lines)
-                world_shapes_.hairline(l.a, l.b, l.color);
-        }
+    // The world's size of one of the UI's points at a spot: the LOD metric
+    // (the view's width at its depth) over the view's width in points
+    sim::Vector3 eye;
+    view_camera_->eye_position(eye.x, eye.y, eye.z);
+    sim::Vector3 forward{view_camera_->focus_x() - eye.x, view_camera_->focus_y() - eye.y,
+                         view_camera_->focus_z() - eye.z};
+    const f32 length =
+        std::sqrt(forward.x * forward.x + forward.y * forward.y + forward.z * forward.z);
+    if (length > 0.0f) forward = {forward.x / length, forward.y / length, forward.z / length};
+    const f32 fov = view_camera_->fov();
+    const f32 width = view_points()[0] > 0 ? static_cast<f32>(view_points()[0]) : 1.0f;
+    world_shapes_.begin(
+        [eye, forward, fov, width](const sim::Vector3& p) {
+            return lod_metric(p, eye, forward, fov) / width;
+        },
+        eye);
 
-        // Placing a structure: its pad and the pads of the focus army's structures
-        // standing or under way, outlined on the ground, those in view
-        // (build_outlines). As Moho's DrawBuildDragAdjacencyHighlights, only those
-        // its camera lists in view, and none at or past the depth of the build's
-        // mesh's IconFadeInZoom: one out of view lights nothing.
-        if (ghost) {
-            const f32 fade = strategic_icon_renderer_.fade_in_zoom(ghost->blueprint_id, L);
-            std::vector<StructurePad> pads = structure_pads(frame, player_army_);
-            std::erase_if(pads, [&](const StructurePad& pad) {
-                const f32 cx = (pad.site.x0 + pad.site.x1) * 0.5f;
-                const f32 cz = (pad.site.z0 + pad.site.z1) * 0.5f;
-                const f32 reach = std::max(pad.site.x1 - pad.site.x0, pad.site.z1 - pad.site.z0);
-                return !frustum.is_sphere_visible(cx, pad.y, cz, reach) ||
-                       lod_metric({pad.x, pad.y, pad.z}, eye, forward, fov) >= fade;
-            });
-            for (const PadOutline& o : build_outlines(pads, *ghost, adjacency_bonus_)) {
-                const f32 cx = (o.site.x0 + o.site.x1) * 0.5f;
-                const f32 cz = (o.site.z0 + o.site.z1) * 0.5f;
-                const f32 reach = std::max(o.site.x1 - o.site.x0, o.site.z1 - o.site.z0);
-                if (!frustum.is_sphere_visible(cx, o.y, cz, reach)) continue;
-                world_shapes_.box({o.site.x0, o.y, o.site.z0}, o.site.x1 - o.site.x0,
-                                  o.site.z1 - o.site.z0, o.color, 0.0f);
-            }
-        }
-
-        const ui::WorldView* view = view_world_view_;
-        if (!view && L) {
-            lua_pushstring(L, "__osc_world_view");
-            lua_rawget(L, LUA_REGISTRYINDEX);
-            view = static_cast<const ui::WorldView*>(lua_touserdata(L, -1));
-            lua_pop(L, 1);
-        }
-        if (view && view->custom_render() && view->lua_table_ref() >= 0) {
-            const int top = lua_gettop(L);
-            lua_rawgeti(L, LUA_REGISTRYINDEX, view->lua_table_ref());
-            if (lua_istable(L, -1)) {
-                lua_pushstring(L, "OnRenderWorld");
-                lua_gettable(L, -2);
-                if (lua_isfunction(L, -1)) {
-                    lua_pushvalue(L, -2);
-                    lua_pushnumber(L, static_cast<lua_Number>(frame_dt_));
-                    lua_pushstring(L, kWorldShapesKey);
-                    lua_pushlightuserdata(L, &world_shapes_);
-                    lua_rawset(L, LUA_REGISTRYINDEX);
-                    if (lua_pcall(L, 2, 0, 0) != 0) {
-                        spdlog::warn("OnRenderWorld: {}",
-                                     lua_isstring(L, -1) ? lua_tostring(L, -1) : "(error)");
-                    }
-                    lua_pushstring(L, kWorldShapesKey);
-                    lua_pushnil(L);
-                    lua_rawset(L, LUA_REGISTRYINDEX);
-                }
-            }
-            lua_settop(L, top);
-        }
-
-        cached_world_shapes_[view_world_view_] = world_shapes_.quads();
+    // The sim's debug drawing: both canvases of the latest beat, a pixel wide, as Moho's
+    // WRenViewport::Render draws them in every world view (DrawLine, DrawCircle)
+    if (const sim::WorldSnapshot* now = frame.cur()) {
+        for (const sim::DebugLine& l : now->debug_lines) world_shapes_.hairline(l.a, l.b, l.color);
     }
 
+    // Placing a structure: its pad and the pads of the focus army's structures
+    // standing or under way, outlined on the ground, those in view
+    // (build_outlines). As Moho's DrawBuildDragAdjacencyHighlights, only those
+    // its camera lists in view, and none at or past the depth of the build's
+    // mesh's IconFadeInZoom: one out of view lights nothing.
+    if (ghost) {
+        const f32 fade = strategic_icon_renderer_.fade_in_zoom(ghost->blueprint_id, L);
+        std::vector<StructurePad> pads = structure_pads(frame, player_army_);
+        std::erase_if(pads, [&](const StructurePad& pad) {
+            const f32 cx = (pad.site.x0 + pad.site.x1) * 0.5f;
+            const f32 cz = (pad.site.z0 + pad.site.z1) * 0.5f;
+            const f32 reach = std::max(pad.site.x1 - pad.site.x0, pad.site.z1 - pad.site.z0);
+            return !frustum.is_sphere_visible(cx, pad.y, cz, reach) ||
+                   lod_metric({pad.x, pad.y, pad.z}, eye, forward, fov) >= fade;
+        });
+        for (const PadOutline& o : build_outlines(pads, *ghost, adjacency_bonus_)) {
+            const f32 cx = (o.site.x0 + o.site.x1) * 0.5f;
+            const f32 cz = (o.site.z0 + o.site.z1) * 0.5f;
+            const f32 reach = std::max(o.site.x1 - o.site.x0, o.site.z1 - o.site.z0);
+            if (!frustum.is_sphere_visible(cx, o.y, cz, reach)) continue;
+            world_shapes_.box({o.site.x0, o.y, o.site.z0}, o.site.x1 - o.site.x0,
+                              o.site.z1 - o.site.z0, o.color, 0.0f);
+        }
+    }
+
+    const ui::WorldView* view = view_world_view_;
+    if (!view && L) {
+        lua_pushstring(L, "__osc_world_view");
+        lua_rawget(L, LUA_REGISTRYINDEX);
+        view = static_cast<const ui::WorldView*>(lua_touserdata(L, -1));
+        lua_pop(L, 1);
+    }
+    if (view && view->custom_render() && view->lua_table_ref() >= 0 && L) {
+        const int top = lua_gettop(L);
+        lua_rawgeti(L, LUA_REGISTRYINDEX, view->lua_table_ref());
+        if (lua_istable(L, -1)) {
+            lua_pushstring(L, "OnRenderWorld");
+            lua_gettable(L, -2);
+            if (lua_isfunction(L, -1)) {
+                lua_pushvalue(L, -2);
+                lua_pushnumber(L, static_cast<lua_Number>(frame_dt_));
+                lua_pushstring(L, kWorldShapesKey);
+                lua_pushlightuserdata(L, &world_shapes_);
+                lua_rawset(L, LUA_REGISTRYINDEX);
+                if (lua_pcall(L, 2, 0, 0) != 0) {
+                    spdlog::warn("OnRenderWorld: {}",
+                                 lua_isstring(L, -1) ? lua_tostring(L, -1) : "(error)");
+                }
+                lua_pushstring(L, kWorldShapesKey);
+                lua_pushnil(L);
+                lua_rawset(L, LUA_REGISTRYINDEX);
+            }
+        }
+        lua_settop(L, top);
+    }
+
+    cached_world_shapes_[view_world_view_] = world_shapes_.quads();
+}
+
+void Renderer::upload_world_shapes(u32 fi) {
     // Each a quad of the batch: white (FromSolidColor 0xFFFFFFFF) times its
     // colour, as two triangles
     world_shapes_quads_.clear();
-    const auto& cached_quads = cached_world_shapes_[view_world_view_];
-    world_shapes_quads_.reserve(cached_quads.size());
-    VkDescriptorSet white = texture_cache_.fallback_descriptor();
-    for (const ShapeQuad& s : cached_quads) {
-        const std::array<f32, 4> c = {static_cast<f32>((s.color >> 16) & 0xFFu) / 255.0f,
-                                      static_cast<f32>((s.color >> 8) & 0xFFu) / 255.0f,
-                                      static_cast<f32>(s.color & 0xFFu) / 255.0f,
-                                      static_cast<f32>((s.color >> 24) & 0xFFu) / 255.0f};
-        const auto vertex = [&](size_t i, f32 u, f32 v) {
-            const sim::Vector3& p = s.corners[i];
-            return WorldQuadBatch::Vertex{{p.x, p.y, p.z}, {u, v}, {c[0], c[1], c[2], c[3]}};
-        };
-        WorldQuadBatch::Quad q;
-        q.ds = white;
-        q.v = {vertex(0, 0, 0), vertex(1, 1, 0), vertex(2, 1, 1),
-               vertex(2, 1, 1), vertex(3, 0, 1), vertex(0, 0, 0)};
-        world_shapes_quads_.push_back(q);
+    const auto it = cached_world_shapes_.find(view_world_view_);
+    if (it != cached_world_shapes_.end()) {
+        const auto& cached_quads = it->second;
+        world_shapes_quads_.reserve(cached_quads.size());
+        VkDescriptorSet white = texture_cache_.fallback_descriptor();
+        for (const ShapeQuad& s : cached_quads) {
+            const std::array<f32, 4> c = {static_cast<f32>((s.color >> 16) & 0xFFu) / 255.0f,
+                                          static_cast<f32>((s.color >> 8) & 0xFFu) / 255.0f,
+                                          static_cast<f32>(s.color & 0xFFu) / 255.0f,
+                                          static_cast<f32>((s.color >> 24) & 0xFFu) / 255.0f};
+            const auto vertex = [&](size_t i, f32 u, f32 v) {
+                const sim::Vector3& p = s.corners[i];
+                return WorldQuadBatch::Vertex{{p.x, p.y, p.z}, {u, v}, {c[0], c[1], c[2], c[3]}};
+            };
+            WorldQuadBatch::Quad q;
+            q.ds = white;
+            q.v = {vertex(0, 0, 0), vertex(1, 1, 0), vertex(2, 1, 1),
+                   vertex(2, 1, 1), vertex(3, 0, 1), vertex(0, 0, 0)};
+            world_shapes_quads_.push_back(q);
+        }
     }
     world_shapes_batch_.upload(world_shapes_quads_, fi);
 }
@@ -3556,34 +3687,14 @@ void Renderer::update_frame_scene(u32 fi, const std::array<f32, 16>& vp, const F
         frame_boundary_.set_off();
     }
 
-    // The frame's step, which the particles and overlays run on, with or
-    // without a UI (an offscreen test has none).
-    {
-        frame_dt_ = take_frame_dt();
-        wave_clock_ += static_cast<f64>(frame_dt_);
-    }
-    // The order marks, aged by the frame (Moho's UpdateCommandFeedbackBlips)
-    feedback_blips_.update(frame_dt_);
-
-    if (!scripts_suspended_) {
-        world_meshes_ =
-            ui_registry ? shown_world_meshes(*ui_registry) : std::vector<WorldMeshDraw>{};
-        border_meshes_ = map_border_meshes(L);
-    }
     update_view_units(fi, frustum, view, ghost, L, selected_ids);
 
-    // Update UI quads (walk control tree, read LazyVar positions)
-    if (ui_registry && scripts_suspended_) ui_renderer_.reuse_frame();
-    if (ui_registry && !scripts_suspended_) {
-        PROFILE_ZONE("Render::ui_update");
-        const f32 dt = frame_dt_;
-        total_time_ += dt;
-        if (!ui_ran_early_) {
-            if (dt > 0.0f && dt < 1.0f)
-                ui_dispatch_.update_controls(L, *ui_registry, static_cast<f64>(dt));
-            ui_dispatch_.dispatch_events(L, *ui_registry);
-        }
-        ui_ran_early_ = false;
+    // Post-fence UI upload: prepare movie staging buffers for slot `fi`, paint
+    // deferred minimap views (preparing cartographic targets post-fence), and
+    // upload UI instances into slot `fi`.
+    if (ui_registry && !ui_collected_this_frame_) ui_renderer_.reuse_frame();
+    if (ui_registry && ui_collected_this_frame_) {
+        PROFILE_ZONE("Render::ui_upload");
         // FA's minimap WorldView shows the minimap, drawn with the UI.
         WorldViewPainter minimap_painter;
         if (!legacy_hud_active_) {
@@ -3655,13 +3766,7 @@ void Renderer::update_frame_scene(u32 fi, const std::array<f32, 16>& vp, const F
             };
         }
         movie_textures_.prepare(*ui_registry, fi);
-        update_system_cursor(L);
-        ui_renderer_.set_scale(ui_scale_);
-        PROFILE_ZONE("UI::tree");
-        ui_renderer_.update(L, *ui_registry, texture_cache_, font_cache_, ui_width(), ui_height(),
-                            static_cast<f32>(ui_dispatch_.mouse_x()),
-                            static_cast<f32>(ui_dispatch_.mouse_y()), minimap_painter);
-        scene_views_ = ui_renderer_.scene_views();
+        ui_renderer_.finish_and_upload(*ui_registry, minimap_painter);
     }
 
     // The fog of war, from the focus army's vision circles (Moho's VisionDB),
@@ -3826,7 +3931,7 @@ void Renderer::update_view_effects(u32 fi, const std::array<f32, 16>& vp, const 
                                player_army_, recon_, drag_box_, texture_cache_, mesh_cache_, L, fi,
                                frame_dt_);
 
-    update_world_shapes(L, view, frustum, ghost, fi);
+    upload_world_shapes(fi);
     if (!primary && fog_on_) {
         vision_renderer_.update(fog_circles_, fi);
         minimap_vision_.update(fog_circles_, fi);
@@ -3900,13 +4005,8 @@ void Renderer::update_view_effects(u32 fi, const std::array<f32, 16>& vp, const 
 
     {
         bool resources = view_camera_->icons_visible() && view_resources_;
-        if (!split_ && L) {
-            lua_pushstring(L, "__osc_world_view");
-            lua_rawget(L, LUA_REGISTRYINDEX);
-            if (const auto* wv = static_cast<const ui::WorldView*>(lua_touserdata(L, -1))) {
-                resources = resources && wv->resource_rendering();
-            }
-            lua_pop(L, 1);
+        if (!split_) {
+            resources = resources && main_world_view_resources_;
         }
         std::vector<ResourceIcon> icons;
         if (resources && terrain_ && view.cur()) {

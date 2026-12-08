@@ -155,10 +155,33 @@ public:
     /// Render one frame from the world as `view` draws it, between the
     /// sim's last two ticks. It shows (and takes) the death flashes and
     /// camera shakes in `events`, and draws `ghost` when placing a structure.
-    /// The renderer reads no live sim state.
+    /// Equivalent to calling `prepare_live_and_ui(...)` followed by
+    /// `render_snapshot(...)`.
     void render(const sim::FrameView& view, sim::WorldEvents& events, const BuildGhost* ghost,
                 lua_State* L, ui::UIControlRegistry* ui_registry = nullptr,
                 const std::unordered_set<sim::EntityId>* selected_ids = nullptr);
+
+    /// Phase A of rendering (runs on the main thread while live SimState is idle,
+    /// BEFORE launching `SimThread` and BEFORE waiting on the GPU frame fence):
+    /// syncs terrain deformations, applies camera follows and shakes, runs UI frame
+    /// scripts and CPU-only UI collection (`UIRenderer::collect_ui`), runs
+    /// `OnRenderWorld` and build-adjacency outlines post-shake, pre-warms newly seen
+    /// effect blueprints, and drains render events into a frame-local buffer.
+    /// Performs NO writes to per-frame GPU slot `fi` resources.
+    void prepare_live_and_ui(const sim::FrameView& view, sim::WorldEvents& events,
+                             const BuildGhost* ghost, lua_State* L,
+                             ui::UIControlRegistry* ui_registry = nullptr,
+                             const std::unordered_set<sim::EntityId>* selected_ids = nullptr);
+
+    /// Phase B of rendering (runs concurrently with `SimThread` under
+    /// `RenderScriptScope(SnapshotOnly)` / `live_sim_locked() == true`):
+    /// waits on the frame fence and acquires a swapchain image, performs all
+    /// post-fence slot-`fi` GPU uploads (movies, minimap, UI quads, world shapes,
+    /// units, effects, fog, overlays), records commands, submits, and presents.
+    /// Touches no live `SimState` or `sim_lua_state`.
+    void render_snapshot(const sim::FrameView& view, const BuildGhost* ghost, lua_State* L,
+                         ui::UIControlRegistry* ui_registry = nullptr,
+                         const std::unordered_set<sim::EntityId>* selected_ids = nullptr);
 
     /// Everything the last render() generated from the world -- mesh
     /// instances and bone poses, overlay, strategic-icon, minimap and HUD
@@ -659,6 +682,11 @@ private:
     bool scripts_suspended_ = false;
     bool ui_ran_early_ = false; ///< run_ui_frame ran this frame
     f32 early_dt_ = 0.0f;       ///< the step it took
+    bool frame_prepared_ = false;
+    bool ui_collected_this_frame_ = false;
+    bool main_world_view_resources_ = true;
+    std::vector<SceneView> prepared_views_;
+    sim::WorldEvents frame_events_;
 
 
     static VkBool32 VKAPI_CALL vulkan_debug_callback(
@@ -779,11 +807,14 @@ private:
     /// overlays, the water's, sky's and terrain's time, the scripts' decals,
     /// the legacy HUD, the strategic icons and the profile overlay -- in that
     /// order, into frame slot `fi`'s buffers.
-    /// FAF's world drawing: the drawn view's OnRenderWorld(self, delta),
-    /// with its custom rendering on (SetCustomRender), collecting the shapes
-    /// UI_DrawLine and its kin draw; into frame slot `fi`.
-    void update_world_shapes(lua_State* L, const sim::FrameView& frame, const Frustum& frustum,
-                             const BuildGhost* ghost, u32 fi);
+    /// Phase A (CPU-only, live sim idle): collect `world_shapes_` from debug
+    /// lines, build-adjacency outlines (`adjacency_bonus_`), and `OnRenderWorld`
+    /// into `cached_world_shapes_[view_world_view_]`.
+    void prepare_world_shapes(lua_State* L, const sim::FrameView& frame, const Frustum& frustum,
+                              const BuildGhost* ghost);
+    /// Phase B (post-fence): convert `cached_world_shapes_[view_world_view_]` to
+    /// quads and upload into slot `fi`.
+    void upload_world_shapes(u32 fi);
     void update_frame_scene(u32 fi, const std::array<f32, 16>& vp, const Frustum& frustum,
                             const sim::FrameView& view, sim::WorldEvents& events,
                             const BuildGhost* ghost, lua_State* L,

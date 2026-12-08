@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include "core/worker_pool.hpp"
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
 #include "sim/manipulator.hpp"
@@ -10,11 +11,14 @@
 #include "support/tick_until.hpp"
 
 extern "C" {
+#include <lauxlib.h>
 #include <lua.h>
 }
 
+#include <algorithm>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using osc::f32;
@@ -394,4 +398,199 @@ TEST_CASE("Per-army 16u targeting grid tracks set_army, overflow armies, and all
     sim.set_alliance(0, 2, osc::sim::Alliance::Enemy);
     CHECK((sim.enemy_army_mask(0) & 0x7u) == ((osc::u32{1} << 1) | (osc::u32{1} << 2)));
     (void)gun;
+}
+
+TEST_CASE("Speculative parallel weapon targeting matches serial bit-for-bit",
+          "[weapon][targets][pool]") {
+    struct PoolRestore {
+        ~PoolRestore() { osc::WorkerPool::instance().set_enabled(true); }
+    } restore;
+
+    struct RunResult {
+        std::vector<osc::u32> checksums;
+        std::vector<osc::sim::EntityId> targets;
+    };
+
+    const auto run_sim = [](bool parallel) {
+        osc::WorkerPool::instance().set_enabled(parallel);
+        LuaGuard g;
+        SimState sim(g.L, nullptr);
+        std::vector<osc::u16> heights(257 * 257, 1000);
+        osc::map::Heightmap hm(256, 256, 1.0f / 128.0f, std::move(heights));
+        sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
+        sim.build_pathfinding_grid();
+        sim.add_army("ARMY_1", "ARMY_1");
+        sim.add_army("ARMY_2", "ARMY_2");
+        sim.add_army("ARMY_3", "ARMY_3");
+        sim.set_alliance(0, 2, osc::sim::Alliance::Ally);
+        sim.set_fog_of_war("none");
+        sim.set_victory_condition("sandbox");
+
+        std::vector<Unit*> shooters;
+        shooters.reserve(180);
+        for (int i = 0; i < 180; ++i) {
+            const int row = i / 18;
+            const f32 x = 20.0f + static_cast<f32>(i % 18) * 12.0f;
+            const f32 z = 20.0f + static_cast<f32>(row) * 18.0f;
+            Unit* u = unit(sim, 0, x, z);
+            auto w0 = std::make_unique<Weapon>();
+            w0->weapon_index = 0;
+            w0->max_range = 32.0f;
+            w0->damage = 10.0f;
+            w0->fire_clock = 100000;
+            w0->target_check_period = 2;
+            w0->always_recheck_target = (i % 3 == 0);
+            w0->target_priorities = {osc::sim::parse_category_list("COMMAND"),
+                                     osc::sim::parse_category_list("ALLUNITS")};
+            u->add_weapon(std::move(w0));
+
+            auto w1 = std::make_unique<Weapon>();
+            w1->weapon_index = 1;
+            w1->max_range = 28.0f;
+            w1->damage = 5.0f;
+            w1->fire_clock = 100000;
+            w1->target_check_period = 2;
+            w1->prefers_primary_weapon_target = (i % 2 == 0);
+            w1->stop_on_primary_weapon_busy = (i % 5 == 0);
+            w1->target_priorities = {osc::sim::parse_category_list("ALLUNITS")};
+            u->add_weapon(std::move(w1));
+            shooters.push_back(u);
+        }
+
+        // Friendly decoys (army 2) and varied enemies (army 1).
+        for (int i = 0; i < 40; ++i) {
+            const int row = i / 10;
+            unit(sim, 2, 24.0f + static_cast<f32>(i % 10) * 20.0f,
+                 22.0f + static_cast<f32>(row) * 40.0f);
+        }
+        for (int i = 0; i < 180; ++i) {
+            const int row = i / 18;
+            const f32 x = 25.0f + static_cast<f32>(i % 18) * 12.0f;
+            const f32 z = 24.0f + static_cast<f32>(row) * 18.0f;
+            Unit* e = unit(sim, 1, x, z);
+            if (i % 7 == 0) e->add_category("COMMAND");
+            if (i % 11 == 0) e->add_category("BENIGN");
+            if (i % 13 == 0) e->set_do_not_target(true);
+            if (i % 17 == 0) e->set_cloaked(true);
+        }
+        sim.entity_registry().advance_coords();
+
+        RunResult out;
+        for (int t = 0; t < 10; ++t) {
+            sim.tick();
+            out.checksums.push_back(sim.beat_checksum().total());
+        }
+        for (const Unit* u : shooters) {
+            for (const auto& w : u->weapons()) {
+                out.targets.push_back(w->target_entity_id);
+            }
+        }
+        return out;
+    };
+
+    const RunResult serial = run_sim(false);
+    const RunResult parallel = run_sim(true);
+    CHECK(parallel.checksums == serial.checksums);
+    CHECK(parallel.targets == serial.targets);
+    // Verify units actually acquired targets during the run.
+    const bool any_acquired =
+        std::any_of(parallel.targets.begin(), parallel.targets.end(),
+                    [](osc::sim::EntityId id) { return static_cast<bool>(id); });
+    CHECK(any_acquired);
+}
+
+TEST_CASE("Speculative parallel weapon targeting falls back cleanly when Lua mutates world state",
+          "[weapon][targets][pool]") {
+    struct PoolRestore {
+        ~PoolRestore() { osc::WorkerPool::instance().set_enabled(true); }
+    } restore;
+
+    struct MutateCtx {
+        Unit* victim = nullptr;
+        Unit* runner = nullptr;
+        int callbacks = 0;
+    };
+
+    const auto run_sim = [](bool parallel) {
+        osc::WorkerPool::instance().set_enabled(parallel);
+        LuaGuard g;
+        SimState sim(g.L, nullptr);
+        std::vector<osc::u16> heights(257 * 257, 1000);
+        osc::map::Heightmap hm(256, 256, 1.0f / 128.0f, std::move(heights));
+        sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
+        sim.build_pathfinding_grid();
+        sim.add_army("ARMY_1", "ARMY_1");
+        sim.add_army("ARMY_2", "ARMY_2");
+        sim.set_fog_of_war("none");
+        sim.set_victory_condition("sandbox");
+
+        std::vector<Unit*> shooters;
+        std::vector<Unit*> enemies;
+        for (int i = 0; i < 180; ++i) {
+            const int row = i / 18;
+            const f32 x = 20.0f + static_cast<f32>(i % 18) * 12.0f;
+            const f32 z = 20.0f + static_cast<f32>(row) * 18.0f;
+            Unit* s = unit(sim, 0, x, z);
+            auto w = std::make_unique<Weapon>();
+            w->max_range = 25.0f;
+            w->damage = 10.0f;
+            w->fire_clock = 100000;
+            w->target_check_period = 1;
+            w->target_priorities = {osc::sim::parse_category_list("ALLUNITS")};
+            s->add_weapon(std::move(w));
+            shooters.push_back(s);
+
+            Unit* e = unit(sim, 1, x + 5.0f, z);
+            enemies.push_back(e);
+        }
+
+        // Attach a Lua OnGotTarget script to shooter #10 that mutates enemies #11 and #12 mid-tick.
+        MutateCtx mctx{enemies[11], enemies[12], 0};
+        lua_pushlightuserdata(g.L, &mctx);
+        lua_pushcclosure(
+            g.L,
+            [](lua_State* L) -> int {
+                auto* ctx = static_cast<MutateCtx*>(lua_touserdata(L, lua_upvalueindex(1)));
+                ++ctx->callbacks;
+                if (ctx->victim) ctx->victim->set_do_not_target(true);
+                if (ctx->runner) ctx->runner->begin_dying();
+                return 0;
+            },
+            1);
+        lua_newtable(g.L);
+        lua_pushstring(g.L, "OnGotTarget");
+        lua_pushvalue(g.L, -3);
+        lua_rawset(g.L, -3);
+        const int weapon_ref = luaL_ref(g.L, LUA_REGISTRYINDEX);
+        lua_pop(g.L, 1);
+
+        Weapon* scripted = shooters[10]->weapons()[0].get();
+        scripted->script_class = true;
+        scripted->lua_table_ref = weapon_ref;
+
+        sim.entity_registry().advance_coords();
+        sim.tick();
+
+        std::vector<osc::sim::EntityId> targets;
+        targets.reserve(shooters.size());
+        for (const Unit* s : shooters) {
+            targets.push_back(s->weapons()[0]->target_entity_id);
+        }
+        return std::tuple{mctx.callbacks, sim.beat_checksum().total(), enemies[11]->entity_id(),
+                          enemies[12]->entity_id(), std::move(targets)};
+    };
+
+    const auto [serial_cb, serial_csum, s_e11, s_e12, serial_targets] = run_sim(false);
+    const auto [par_cb, par_csum, p_e11, p_e12, par_targets] = run_sim(true);
+    CHECK(serial_cb == 1);
+    CHECK(par_cb == serial_cb);
+    CHECK(par_csum == serial_csum);
+    CHECK(par_targets == serial_targets);
+    // Enemy #11 became do_not_target and enemy #12 warped away during shooter #10's OnGotTarget,
+    // so shooters #11 and #12 must not pick them (proving mutation_epoch triggered serial
+    // fallback).
+    CHECK(p_e11 == s_e11);
+    CHECK(p_e12 == s_e12);
+    CHECK(par_targets[11] != p_e11);
+    CHECK(par_targets[12] != p_e12);
 }

@@ -304,12 +304,11 @@ EntityId Unit::ferry_beacon(SimContext& ctx, UnitCommand& head) {
     // A transport of the army ferrying from here keeps one already: an order
     // given to several shares its beacon, as Moho's shared command does.
     EntityId shared{};
-    registry.for_each_unit([&](const Entity& e) {
-        if (shared || e.destroyed() || !e.is_unit() || e.army() != army() ||
-            e.entity_id() == entity_id()) {
+    registry.for_each_army_unit(army(), [&](Unit& u) {
+        if (shared || u.destroyed() || u.entity_id() == entity_id()) {
             return;
         }
-        for (const UnitCommand& c : static_cast<const Unit&>(e).command_queue()) {
+        for (const UnitCommand& c : u.command_queue()) {
             if (c.type != CommandType::Ferry || !c.beacon_id) {
                 continue;
             }
@@ -587,7 +586,8 @@ Vector3 Unit::repair_place(const Unit& target, SimContext& ctx) const {
 }
 
 Vector3 Unit::capture_place(const Unit& target, SimContext& ctx) const {
-    if (has_category("AIR")) {
+    static const CategoryName kAir{"AIR"};
+    if (has_category(kAir)) {
         return target.position();
     }
     if (!ctx.sim || !ctx.terrain) {
@@ -612,6 +612,11 @@ Vector3 Unit::guard_anchor_place(const Unit& guarded, SimContext& ctx) const {
 }
 
 bool Unit::tick_orders(f64 dt, SimContext& ctx, f32 econ_eff) {
+    if (command_queue_.empty() && !order_reservation_.held && !has_builder_arm() &&
+        !air_combat_.flying && air_combat_.state == 0 && !attack_task_) {
+        arm_awaited_ = false;
+        return true;
+    }
     if (order_reservation_.held &&
         (command_queue_.empty() || command_queue_.front().command_id != order_reservation_.order)) {
         free_order_reservation(ctx.sim);
@@ -1051,17 +1056,19 @@ namespace {
 /// Moho's sub test reads AI.AutoSurfaceToAttack too, true unless a blueprint
 /// says otherwise; no retail or FAF blueprint does, so it is not read here.
 bool keeps_attack_without_weapon(const Unit& unit, const UnitCommand& cmd) {
-    return cmd.form_attack || unit.has_category("DIRECTFIRE") ||
+    static const CategoryName kDirectFire{"DIRECTFIRE"};
+    return cmd.form_attack || unit.has_category(kDirectFire) ||
            (unit.motion_type() == "RULEUMT_SurfacingSub" && unit.layer() == "Sub");
 }
 
 } // namespace
 
 OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
+    static const CategoryName kTargetChaser{"TARGETCHASER"};
     auto& registry = ctx.registry;
     // A structure or a TARGETCHASER keeps no slot in its formation (Moho's
     // attack task drops the formation as it starts for them).
-    if (cmd.has_slot && (!is_mobile() || has_category("TARGETCHASER"))) cmd.has_slot = false;
+    if (cmd.has_slot && (!is_mobile() || has_category(kTargetChaser))) cmd.has_slot = false;
     // Attack: move toward target if out of weapon range, else stop
     if (!cmd.target_id) {
         return order_attack_ground(cmd, ctx);
@@ -2645,14 +2652,25 @@ std::optional<OrderStep> Unit::guard_look(UnitCommand& cmd, const Unit* guarded,
     if (!guard_reacts(guarded)) {
         return std::nullopt;
     }
-    if (!ctx.sim || is_being_built() || !scan_weapon()) return std::nullopt;
-    const auto may = [&](const Entity& e) {
-        return Weapon::may_target(*this, static_cast<const Unit&>(e), ctx.sim);
+    if (!ctx.sim || is_being_built()) return std::nullopt;
+    const Weapon* weapon = scan_weapon();
+    if (!weapon) return std::nullopt;
+    const i32 own_army = army();
+    if (own_army < 0 || static_cast<size_t>(own_army) >= ctx.sim->army_count() ||
+        (weapon->ignore_if_disabled && !weapon->enabled)) {
+        return std::nullopt;
+    }
+    const u32 enemy_mask = ctx.sim->enemy_army_mask(own_army);
+    const auto keep = [&](const Entity& e) {
+        return weapon->passes_enemy_filters(*this, static_cast<const Unit&>(e), ctx.sim,
+                                            ctx.registry);
     };
     thread_local std::vector<Entity*> candidates;
-    ctx.registry.units_in_radius_into(position().x, position().z, guard_scan_radius_, candidates,
-                                      may);
-    Entity* enemy = best_enemy(candidates, guard_scan_radius_, ctx, /*may_target_checked=*/true);
+    ctx.registry.units_in_radius_for_armies_into(position().x, position().z, guard_scan_radius_,
+                                                 enemy_mask, /*include_overflow=*/true, candidates,
+                                                 keep);
+    Entity* enemy = weapon->find_best_enemy_filtered(*this, candidates, guard_scan_radius_, false,
+                                                     ctx.sim, ctx.registry);
     if (!enemy) return std::nullopt;
     // Moho's SetEnemy: its attack task above the guard's, the fight
     // leashed to what it guards.
@@ -2678,7 +2696,8 @@ OrderStep Unit::order_guard_point(UnitCommand& cmd, SimContext& ctx) {
     if (const auto step = guard_engage(cmd, nullptr, cmd.target_pos, ctx, looks)) {
         return *step;
     }
-    if (looks && has_category("REPAIR")) {
+    static const CategoryName kRepair{"REPAIR"};
+    if (looks && has_category(kRepair)) {
         if (Unit* help = guard_point_candidate(cmd.target_pos, ctx)) {
             abort_move();
             guard_dispatch(cmd, nullptr, *help, ctx);
@@ -2716,7 +2735,12 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
     // (faf-re CUnitGuardTask): its order outlives what it guards, and it
     // keeps to where that stood (the original game, probed 2026-10-13:
     // tools/moho_probes `rebuild`).
-    const bool rebuilder = has_category("REBUILDER");
+    static const CategoryName kRebuilder{"REBUILDER"};
+    static const CategoryName kFactory{"FACTORY"};
+    static const CategoryName kEngineer{"ENGINEER"};
+    static const CategoryName kRepair{"REPAIR"};
+    static const CategoryName kReclaim{"RECLAIM"};
+    const bool rebuilder = has_category(kRebuilder);
     auto* target = registry.find(cmd.target_id);
     if (!target || target->destroyed() || !target->is_unit()) {
         const u32 cmd_id = cmd.command_id;
@@ -2740,7 +2764,7 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
     if (rebuilder) cmd.target_pos = target_unit->position(); // where it stood, should it go
 
     // A factory guarding a factory takes work from its queue.
-    if (!is_mobile() && has_category("FACTORY") && target_unit->has_category("FACTORY"))
+    if (!is_mobile() && has_category(kFactory) && target_unit->has_category(kFactory))
         return guard_factory_queue(cmd, *target_unit, dt, ctx, econ_eff);
 
     bool task_waits = waits_out_task(cmd);
@@ -2789,8 +2813,8 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
 
     // Moho's guard task of an engineer guarding a factory starts Preparing:
     // it walks up to the factory, then waits a tick before it hands out.
-    if (!cmd.guard_prepared && !guard_sleeps(target_unit) && target_unit->has_category("FACTORY") &&
-        !target_unit->has_category("ENGINEER")) {
+    if (!cmd.guard_prepared && !guard_sleeps(target_unit) && target_unit->has_category(kFactory) &&
+        !target_unit->has_category(kEngineer)) {
         if (effective_speed() <= 0 || (flies_winged_on_guard(*this) && ctx.sim)) {
             cmd.guard_prepared = true;
         } else {
@@ -2868,13 +2892,13 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
     // RefreshGuardedUnitFromTarget), so it helps none of its work: a support
     // commander guarding a factory doesn't build with it (probed
     // 2026-10-13, `scu-assist`). It still repairs it.
-    const bool repairs = has_category("REPAIR");
+    const bool repairs = has_category(kRepair);
     const auto needs_repair = [&] {
         return target_unit->health() < target_unit->max_health() ||
                target_unit->shield_needs_repair(registry, L) ||
                (!target_unit->is_paused() && target_unit->enhances());
     };
-    const bool reclaims = has_category("RECLAIM") && build_rate_ > 0 && !rebuilder;
+    const bool reclaims = has_category(kReclaim) && build_rate_ > 0 && !rebuilder;
     Unit* const help = repairs ? guard_assist_candidate(*target_unit, ctx) : nullptr;
     const Unit* candidate = help ? guard_repair_target(*help, registry) : nullptr;
 
@@ -2926,7 +2950,7 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
         working = true;
         EntityId target_build_id = target_unit->build_target_id();
         const bool helping = build_target_id_ == target_build_id;
-        const bool factory_build = !helping && target_unit->has_category("FACTORY");
+        const bool factory_build = !helping && target_unit->has_category(kFactory);
         if (!helping && hands_out()) {
             return held();
         }
@@ -3196,8 +3220,9 @@ std::optional<OrderStep> Unit::guard_runs(UnitCommand& cmd, Unit& ward, bool loo
         return take_up_guard_build(cmd, ward, *build);
     }
     if (guard_finds_work(&ward, cmd.target_pos, ctx)) {
+        static const CategoryName kRepair{"REPAIR"};
         abort_move();
-        Unit* help = has_category("REPAIR") ? guard_assist_candidate(ward, ctx) : nullptr;
+        Unit* help = has_category(kRepair) ? guard_assist_candidate(ward, ctx) : nullptr;
         if (!(help && guard_dispatch(cmd, &ward, *help, ctx)) && help_ended) {
             cmd.handout_wait = guard_sleeps(&ward) ? 6 : 1;
         }
@@ -3210,20 +3235,27 @@ std::optional<OrderStep> Unit::guard_runs(UnitCommand& cmd, Unit& ward, bool loo
 }
 
 bool Unit::guard_ward_unfinished(const UnitCommand& cmd, EntityRegistry& registry) const {
+    static const CategoryName kRebuilder{"REBUILDER"};
+    static const CategoryName kFactory{"FACTORY"};
+    static const CategoryName kShield{"SHIELD"};
+    static const CategoryName kSilo{"SILO"};
     const Entity* target = cmd.target_id ? registry.find(cmd.target_id) : nullptr;
     if (!target || target->destroyed() || !target->is_unit()) {
         return false;
     }
     const auto& ward = static_cast<const Unit&>(*target);
-    if (!ward.is_mobile() && has_category("REBUILDER")) {
+    if (!ward.is_mobile() && has_category(kRebuilder)) {
         return false;
     }
-    return (ward.is_being_built() || ward.upgrades()) && !ward.has_category("FACTORY") &&
-           !ward.has_category("SHIELD") && !ward.has_category("SILO") && !ward.is_mobile();
+    return (ward.is_being_built() || ward.upgrades()) && !ward.has_category(kFactory) &&
+           !ward.has_category(kShield) && !ward.has_category(kSilo) && !ward.is_mobile();
 }
 
 bool Unit::guard_ends_for_builder(const UnitCommand& cmd, Unit* ward, SimContext& ctx) {
-    if ((!has_category("ENGINEER") && !has_category("POD")) || has_category("REBUILDER")) {
+    static const CategoryName kEngineer{"ENGINEER"};
+    static const CategoryName kPod{"POD"};
+    static const CategoryName kRebuilder{"REBUILDER"};
+    if ((!has_category(kEngineer) && !has_category(kPod)) || has_category(kRebuilder)) {
         return false;
     }
     if (command_queue_.size() < 2 &&
@@ -3234,22 +3266,25 @@ bool Unit::guard_ends_for_builder(const UnitCommand& cmd, Unit* ward, SimContext
 }
 
 bool Unit::guard_finds_work(Unit* ward, const Vector3& point, SimContext& ctx) {
+    static const CategoryName kRepair{"REPAIR"};
+    static const CategoryName kReclaim{"RECLAIM"};
     if (!ward) {
-        return has_category("REPAIR") && guard_point_candidate(point, ctx);
+        return has_category(kRepair) && guard_point_candidate(point, ctx);
     }
-    if (has_category("RECLAIM") && ward->is_reclaiming() && ctx.L &&
+    if (has_category(kReclaim) && ward->is_reclaiming() && ctx.L &&
         blueprint_builds(ctx.L, blueprint_id())) {
         const Entity* focus = ctx.registry.find(ward->reclaim_target_id());
         if (focus && !focus->destroyed()) {
             return true;
         }
     }
-    return has_category("REPAIR") && guard_assist_candidate(*ward, ctx);
+    return has_category(kRepair) && guard_assist_candidate(*ward, ctx);
 }
 
 const UnitCommand* Unit::guard_build_to_take_up(const Unit& ward, SimContext& ctx) const {
+    static const CategoryName kRebuilder{"REBUILDER"};
     // Moho's BuilderGetNextRebuildStructure
-    if (has_category("REBUILDER")) {
+    if (has_category(kRebuilder)) {
         return nullptr;
     }
     std::vector<EntityId> seen;
@@ -3810,10 +3845,8 @@ OrderStep Unit::order_transport_pickup(UnitCommand& cmd, SimContext& ctx) {
         // their queue. Moho holds until each has it at its head.
         std::vector<Unit*> wanted;
         bool holding = false;
-        registry.for_each_unit([&](Entity& e) {
-            if (e.destroyed() || !e.is_unit() || e.army() != army() || e.entity_id() == me) return;
-            auto& u = static_cast<Unit&>(e);
-            if (u.is_dying() || u.transport_id()) {
+        registry.for_each_army_unit(army(), [&](Unit& u) {
+            if (u.destroyed() || u.entity_id() == me || u.is_dying() || u.transport_id()) {
                 return;
             }
             const bool ordered =
@@ -4630,20 +4663,12 @@ OrderStep Unit::order_ferry(UnitCommand& cmd, SimContext& ctx) {
     };
 
     if (ferry_phase_ == FerryPhase::Load) {
+        static const CategoryName kLand{"LAND"};
+        static const CategoryName kCommand{"COMMAND"};
+        static const CategoryName kCanTransportCommander{"CANTRANSPORTCOMMANDER"};
         // The army's land units waiting at the beacon, as many as it
         // has room for, board it; with none left and cargo aboard, it
         // sets out. Meanwhile it keeps to the beacon.
-        i32 boarding = 0;
-        registry.for_each_unit([&](const Entity& e) {
-            if (e.destroyed() || !e.is_unit() || e.army() != army()) return;
-            const auto& u = static_cast<const Unit&>(e);
-            if (u.is_dying() || u.transport_id() || u.command_queue().empty()) {
-                return;
-            }
-            const UnitCommand& wait = u.command_queue().front();
-            if (wait.type == CommandType::WaitForFerry && wait.assigned_id == entity_id())
-                ++boarding;
-        });
         // Room is what the slots would still hold with those already
         // boarding aboard (M206l): a trial copy takes their slots, then each
         // new unit's that fits. A transport without attach points counts
@@ -4652,31 +4677,33 @@ OrderStep Unit::order_ferry(UnitCommand& cmd, SimContext& ctx) {
         std::optional<TransportSlots> trial;
         if (slots && slots->has_points()) {
             trial.emplace(*slots);
-            registry.for_each_unit([&](const Entity& e) {
-                if (e.destroyed() || !e.is_unit() || e.army() != army()) return;
-                const auto& u = static_cast<const Unit&>(e);
-                if (u.is_dying() || u.transport_id() || u.command_queue().empty()) {
-                    return;
-                }
-                const UnitCommand& wait = u.command_queue().front();
-                if (wait.type == CommandType::WaitForFerry && wait.assigned_id == entity_id())
+        }
+        i32 boarding = 0;
+        registry.for_each_army_unit(army(), [&](const Unit& u) {
+            if (u.destroyed() || u.is_dying() || u.transport_id() || u.command_queue().empty()) {
+                return;
+            }
+            const UnitCommand& wait = u.command_queue().front();
+            if (wait.type == CommandType::WaitForFerry && wait.assigned_id == entity_id()) {
+                ++boarding;
+                if (trial) {
                     (void)trial->assign(u.entity_id(), u.transport_class(),
                                         u.transport_attach_bone());
-            });
-        }
+                }
+            }
+        });
         i32 room = trial ? std::numeric_limits<i32>::max()
                    : transport_capacity() > 0
                        ? transport_capacity() - static_cast<i32>(cargo_ids_.size()) - boarding
                        : std::numeric_limits<i32>::max();
         if (room > 0) {
-            registry.for_each_unit([&](Entity& e) {
-                if (room <= 0 || e.destroyed() || !e.is_unit() || e.army() != army()) return;
-                auto& u = static_cast<Unit&>(e);
-                if (u.is_dying() || u.transport_id() || u.command_queue().empty() ||
-                    !u.has_category("LAND") || !u.has_unit_state("WaitForFerry")) {
+            registry.for_each_army_unit(army(), [&](Unit& u) {
+                if (room <= 0 || u.destroyed() || u.is_dying() || u.transport_id() ||
+                    u.command_queue().empty() || !u.has_category(kLand) ||
+                    !u.has_unit_state("WaitForFerry")) {
                     return;
                 }
-                if (u.has_category("COMMAND") && !has_category("CANTRANSPORTCOMMANDER")) return;
+                if (u.has_category(kCommand) && !has_category(kCanTransportCommander)) return;
                 const UnitCommand& wait = u.command_queue().front();
                 if (wait.type != CommandType::WaitForFerry || wait.target_id != beacon_id ||
                     wait.assigned_id) {

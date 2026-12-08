@@ -2,6 +2,7 @@
 #include "sim/collision.hpp"
 #include "sim/entity.hpp"
 #include "sim/fnv.hpp"
+#include "sim/projectile.hpp"
 #include "sim/prop.hpp"
 #include "sim/unit.hpp"
 #include "sim/world_snapshot.hpp"
@@ -9,7 +10,11 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cassert>
 #include <cmath>
+#include <cstddef>
+#include <new>
+#include <utility>
 #include <spdlog/spdlog.h>
 
 namespace osc::sim {
@@ -23,8 +28,140 @@ u64 next_static_prop_gen() {
 
 } // namespace
 
+struct ProjectilePool::Slab {
+    struct alignas(Projectile) Slot {
+        std::byte storage[sizeof(Projectile)];
+    };
+    std::array<Slot, kSlabSlots> slots;
+    size_t bump = 0;
+};
+
+ProjectilePool::ProjectilePool() = default;
+ProjectilePool::~ProjectilePool() {
+    assert(live_count_ == 0 && "all pooled Projectiles must be released before pool destruction");
+}
+
+Projectile* ProjectilePool::acquire() {
+    void* raw = nullptr;
+    if (!free_list_.empty()) {
+        raw = free_list_.back();
+        free_list_.pop_back();
+    } else {
+        if (slabs_.empty() || slabs_.back()->bump == kSlabSlots) {
+            slabs_.push_back(std::make_unique<Slab>());
+        }
+        Slab& slab = *slabs_.back();
+        raw = slab.slots[slab.bump++].storage;
+    }
+    Projectile* p = nullptr;
+    try {
+        p = ::new (raw) Projectile();
+    } catch (...) {
+        free_list_.push_back(raw);
+        throw;
+    }
+    ++live_count_;
+    return p;
+}
+
+void ProjectilePool::release(Projectile* p) noexcept {
+    if (!p) return;
+    p->~Projectile();
+    free_list_.push_back(static_cast<void*>(p));
+    --live_count_;
+}
+
+void EntityDeleter::operator()(Entity* e) const noexcept {
+    if (!e) return;
+    if (pool) {
+        pool->release(static_cast<Projectile*>(e));
+    } else {
+        delete e;
+    }
+}
+
+void EntityDeleter::operator()(Projectile* p) const noexcept {
+    if (!p) return;
+    if (pool) {
+        pool->release(p);
+    } else {
+        delete p;
+    }
+}
+
+EntityRegistry::PooledEntityTable::PooledEntityTable() = default;
+EntityRegistry::PooledEntityTable::~PooledEntityTable() = default;
+
+void EntityRegistry::PooledEntityTable::insert(EntityId id, EntityPtr entity) {
+    assert(id);
+    const u64 key = id.key();
+    if (!slots_.empty()) {
+        for (size_t i = home(key);; i = (i + 1) & mask_) {
+            Slot& slot = slots_[i];
+            if (slot.key == key) {
+                const EntityPtr first = std::exchange(slot.entity, std::move(entity));
+                return;
+            }
+            if (slot.key == kEmpty) break;
+        }
+    }
+    if ((used_ + 1) * 2 > slots_.size()) {
+        rebuild(std::max<size_t>(16, std::bit_ceil((live_ + 1) * 4)));
+    }
+    size_t i = home(key);
+    while (slots_[i].key != kEmpty && slots_[i].key != kTombstone) i = (i + 1) & mask_;
+    if (slots_[i].key == kEmpty) ++used_;
+    slots_[i].key = key;
+    slots_[i].entity = std::move(entity);
+    ++live_;
+}
+
+EntityPtr EntityRegistry::PooledEntityTable::take(EntityId id) {
+    const u64 key = id.key();
+    if (slots_.empty() || key == kEmpty) return nullptr;
+    for (size_t i = home(key);; i = (i + 1) & mask_) {
+        Slot& slot = slots_[i];
+        if (slot.key == key) {
+            slot.key = kTombstone;
+            --live_;
+            return std::move(slot.entity);
+        }
+        if (slot.key == kEmpty) return nullptr;
+    }
+}
+
+void EntityRegistry::PooledEntityTable::clear() {
+    std::vector<Slot> gone = std::exchange(slots_, {});
+    mask_ = 0;
+    shift_ = 64;
+    used_ = 0;
+    live_ = 0;
+    gone.clear();
+}
+
+void EntityRegistry::PooledEntityTable::rebuild(size_t capacity) {
+    std::vector<Slot> old = std::exchange(slots_, std::vector<Slot>(capacity));
+    mask_ = capacity - 1;
+    shift_ = 64 - static_cast<u32>(std::countr_zero(capacity));
+    used_ = 0;
+    for (Slot& s : old) {
+        if (s.key == kEmpty || s.key == kTombstone) continue;
+        size_t i = home(s.key);
+        while (slots_[i].key != kEmpty) i = (i + 1) & mask_;
+        slots_[i] = std::move(s);
+        ++used_;
+    }
+}
+
 EntityRegistry::EntityRegistry() : static_prop_gen_(next_static_prop_gen()) {}
-EntityRegistry::~EntityRegistry() = default;
+EntityRegistry::~EntityRegistry() {
+    graveyard_.clear();
+    entities_.clear();
+}
+
+ProjectilePtr EntityRegistry::create_projectile() {
+    return ProjectilePtr(projectile_pool_.acquire(), EntityDeleter{&projectile_pool_});
+}
 
 void EntityRegistry::bump_static_prop_gen() const {
     static_prop_gen_ = next_static_prop_gen();
@@ -183,6 +320,10 @@ EntityRegistry::Slot* EntityRegistry::find_slot(std::vector<Slot>& slots, u64 se
 }
 
 EntityId EntityRegistry::register_entity(std::unique_ptr<Entity> entity) {
+    return register_entity(EntityPtr(entity.release(), EntityDeleter{nullptr}));
+}
+
+EntityId EntityRegistry::register_entity(EntityPtr entity) {
     const EntityId id = reserve_id(*entity);
     entity->set_entity_id(id);
     entity->place_now();
@@ -287,7 +428,7 @@ EntityId EntityRegistry::register_entity(std::unique_ptr<Entity> entity) {
 void EntityRegistry::unregister_entity(EntityId id) {
     // Take the entity out before the hook: the hook runs scripts (OnDestroy),
     // which may create or remove entities and so grow the table.
-    std::unique_ptr<Entity> entity = entities_.take(id);
+    EntityPtr entity = entities_.take(id);
     if (!entity) return;
     --live_count_;
     const u32 moho = id.moho();
@@ -468,7 +609,7 @@ Entity* EntityRegistry::find(EntityId id) const {
 }
 
 void EntityRegistry::collect_garbage(const std::function<void(Entity&)>& release) {
-    std::vector<std::unique_ptr<Entity>> dead;
+    std::vector<EntityPtr> dead;
     dead.swap(graveyard_);
     for (const auto& e : dead) cells_.unlink(*e);
     if (release)

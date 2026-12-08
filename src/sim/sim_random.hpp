@@ -126,12 +126,24 @@ public:
     u64 state() const { return state_; }
 
     u64 digest() const {
-        if (!mt_) {
-            return state_;
+        if (!has_gaussian_) {
+            if (!mt_) {
+                return state_;
+            }
+            Fnv f;
+            f.mix(mt_seed_);
+            f.mix(mt_drawn_);
+            return f.h;
         }
         Fnv f;
-        f.mix(mt_seed_);
-        f.mix(mt_drawn_);
+        if (mt_) {
+            f.mix(mt_seed_);
+            f.mix(mt_drawn_);
+        } else {
+            f.mix(state_);
+        }
+        f.mix(1ULL);
+        f.mix_f32(gaussian_);
         return f.h;
     }
 

@@ -100,3 +100,33 @@ TEST_CASE("A throwing pool chunk finishes the job before propagating, and the po
     pool.for_each(64, 1, [&](size_t begin, size_t end) { after += static_cast<int>(end - begin); });
     CHECK(after == 128);
 }
+
+TEST_CASE("WorkerPool leaves headroom and parallel_for matches serial across counts", "[pool]") {
+    auto& pool = WorkerPool::instance();
+    pool.set_enabled(true);
+    CHECK(pool.enabled());
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    const unsigned expected_workers = std::max(1u, hw > 2 ? hw - 2 : 1u);
+    CHECK(pool.workers() == expected_workers);
+
+    for (const size_t count :
+         {size_t{0}, size_t{1}, size_t{7}, size_t{16}, size_t{17}, size_t{1000}, size_t{4097}}) {
+        std::vector<unsigned> parallel_out(count, 0);
+        pool.parallel_for(count, 16, [&](size_t begin, size_t end) {
+            for (size_t i = begin; i < end; ++i) {
+                parallel_out[i] = static_cast<unsigned>(i * 2654435761u + 17u);
+            }
+        });
+        pool.set_enabled(false);
+        CHECK_FALSE(pool.enabled());
+        CHECK(pool.workers() == 0);
+        std::vector<unsigned> serial_out(count, 0);
+        pool.parallel_for(count, 16, [&](size_t begin, size_t end) {
+            for (size_t i = begin; i < end; ++i) {
+                serial_out[i] = static_cast<unsigned>(i * 2654435761u + 17u);
+            }
+        });
+        pool.set_enabled(true);
+        CHECK(parallel_out == serial_out);
+    }
+}

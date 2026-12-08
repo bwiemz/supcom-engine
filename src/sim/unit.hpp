@@ -666,8 +666,8 @@ public:
     void set_layer(std::string_view l) { layer_.set(l); }
     void set_layer(UnitLayer l) { layer_.set(l); }
 
-    const std::string& armor_type() const { return armor_type_; }
-    void set_armor_type(const std::string& t) { armor_type_ = t; }
+    const std::string& armor_type() const { return armor_type_.str(); }
+    void set_armor_type(std::string_view t) { armor_type_ = InternedString(t); }
 
     bool is_being_built() const { return is_being_built_; }
     void set_is_being_built(bool b) { is_being_built_ = b; }
@@ -857,7 +857,8 @@ public:
     }
     bool has_toggle_cap(std::string_view cap) const {
         if (const auto c = find_toggle_cap(cap)) return has_toggle_cap(*c);
-        return custom_toggle_caps_ && custom_toggle_caps_->count(std::string(cap)) > 0;
+        return rare_lua_ && rare_lua_->custom_toggle_caps &&
+               rare_lua_->custom_toggle_caps->count(std::string(cap)) > 0;
     }
     /// Its toggle caps, a bit each as the script bits number them.
     u16 toggle_cap_bits() const { return toggle_caps_bits_; }
@@ -866,36 +867,38 @@ public:
             toggle_caps_bits_ |= static_cast<u16>(1u << static_cast<u8>(*c));
             return;
         }
-        if (!custom_toggle_caps_) {
-            custom_toggle_caps_ = std::make_unique<std::unordered_set<std::string>>();
+        auto& custom = ensure_rare_lua().custom_toggle_caps;
+        if (!custom) {
+            custom = std::make_unique<std::unordered_set<std::string>>();
         }
-        custom_toggle_caps_->emplace(cap);
+        custom->emplace(cap);
     }
     void remove_toggle_cap(std::string_view cap) {
         if (const auto c = find_toggle_cap(cap)) {
             toggle_caps_bits_ &= static_cast<u16>(~(1u << static_cast<u8>(*c)));
             return;
         }
-        if (custom_toggle_caps_) {
-            custom_toggle_caps_->erase(std::string(cap));
+        if (rare_lua_ && rare_lua_->custom_toggle_caps) {
+            rare_lua_->custom_toggle_caps->erase(std::string(cap));
         }
     }
     void restore_toggle_caps() {
         toggle_caps_bits_ = original_toggle_caps_bits_;
-        if (original_custom_toggle_caps_ && !original_custom_toggle_caps_->empty()) {
-            custom_toggle_caps_ =
-                std::make_unique<std::unordered_set<std::string>>(*original_custom_toggle_caps_);
-        } else {
-            custom_toggle_caps_.reset();
+        if (rare_lua_ && rare_lua_->original_custom_toggle_caps &&
+            !rare_lua_->original_custom_toggle_caps->empty()) {
+            rare_lua_->custom_toggle_caps = std::make_unique<std::unordered_set<std::string>>(
+                *rare_lua_->original_custom_toggle_caps);
+        } else if (rare_lua_) {
+            rare_lua_->custom_toggle_caps.reset();
         }
     }
     void snapshot_toggle_caps() {
         original_toggle_caps_bits_ = toggle_caps_bits_;
-        if (custom_toggle_caps_ && !custom_toggle_caps_->empty()) {
-            original_custom_toggle_caps_ =
-                std::make_unique<std::unordered_set<std::string>>(*custom_toggle_caps_);
-        } else {
-            original_custom_toggle_caps_.reset();
+        if (rare_lua_ && rare_lua_->custom_toggle_caps && !rare_lua_->custom_toggle_caps->empty()) {
+            rare_lua_->original_custom_toggle_caps =
+                std::make_unique<std::unordered_set<std::string>>(*rare_lua_->custom_toggle_caps);
+        } else if (rare_lua_) {
+            rare_lua_->original_custom_toggle_caps.reset();
         }
     }
 
@@ -1195,7 +1198,9 @@ public:
     EntityId repair_target_id() const { return repair_target_id_; }
     void set_repair_target_id(EntityId id) { repair_target_id_ = id; }
     bool is_repairing() const { return static_cast<bool>(repair_target_id_); }
-    bool repair_inherits_work() const { return repair_inherits_work_; }
+    bool repair_inherits_work() const {
+        return structure_cold_ && structure_cold_->repair_inherits_work;
+    }
     bool start_repair(const UnitCommand& cmd, EntityRegistry& registry, lua_State* L);
     bool progress_repair(f64 dt, EntityRegistry& registry, lua_State* L,
                           f32 efficiency = 1.0f);
@@ -1231,14 +1236,20 @@ public:
     void add_enhancement(const std::string& slot, const std::string& enh);
     void remove_enhancement(const std::string& enh);
     /// Slot -> enhancement, by slot name (scripts see them in this order).
-    const std::map<std::string, std::string>& enhancements() const { return enhancements_; }
+    const std::map<std::string, std::string>& enhancements() const {
+        static const std::map<std::string, std::string> kEmpty;
+        return enhance_ ? enhance_->enhancements : kEmpty;
+    }
     bool is_enhancing() const { return enhancing_; }
     void set_enhancing(bool e) { enhancing_ = e; }
     /// Moho's UNITSTATE_Enhancing.
     bool enhances() const;
     /// Moho's UNITSTATE_Upgrading.
     bool upgrades() const;
-    const std::string& enhance_name() const { return enhance_name_; }
+    const std::string& enhance_name() const {
+        static const std::string kEmpty;
+        return enhance_ ? enhance_->enhance_name : kEmpty;
+    }
     /// Reads the enhancement from the unit's own blueprint in `store` (not
     /// self.Blueprint, which only FAF's unit script sets).
     bool start_enhance(const UnitCommand& cmd, lua_State* L,
@@ -1254,18 +1265,41 @@ public:
     // Stats/telemetry system
     void set_stat(const std::string& key, f64 value);
     f64 get_stat(const std::string& key, f64 default_val = 0) const;
-    const std::unordered_map<std::string, f64>& stats() const { return stats_; }
+    const std::unordered_map<std::string, f64>& stats() const {
+        static const std::unordered_map<std::string, f64> kEmpty;
+        return rare_lua_ ? rare_lua_->stats : kEmpty;
+    }
     bool has_stat(const std::string& key) const;
 
     // Silo ammo system (nuke + tactical missile counters)
-    i32 nuke_silo_ammo() const { return nuke_silo_ammo_; }
-    i32 tactical_silo_ammo() const { return tactical_silo_ammo_; }
-    void give_nuke_silo_ammo(i32 amount) { nuke_silo_ammo_ += amount; if (nuke_silo_ammo_ < 0) nuke_silo_ammo_ = 0; }
-    void give_tactical_silo_ammo(i32 amount) { tactical_silo_ammo_ += amount; if (tactical_silo_ammo_ < 0) tactical_silo_ammo_ = 0; }
-    void remove_nuke_silo_ammo(i32 amount) { nuke_silo_ammo_ -= amount; if (nuke_silo_ammo_ < 0) nuke_silo_ammo_ = 0; }
-    void remove_tactical_silo_ammo(i32 amount) { tactical_silo_ammo_ -= amount; if (tactical_silo_ammo_ < 0) tactical_silo_ammo_ = 0; }
+    i32 nuke_silo_ammo() const { return silo_ ? silo_->nuke_ammo : 0; }
+    i32 tactical_silo_ammo() const { return silo_ ? silo_->tactical_ammo : 0; }
+    void give_nuke_silo_ammo(i32 amount) {
+        if (!silo_ && amount <= 0) return;
+        auto& s = ensure_silo();
+        s.nuke_ammo += amount;
+        if (s.nuke_ammo < 0) s.nuke_ammo = 0;
+    }
+    void give_tactical_silo_ammo(i32 amount) {
+        if (!silo_ && amount <= 0) return;
+        auto& s = ensure_silo();
+        s.tactical_ammo += amount;
+        if (s.tactical_ammo < 0) s.tactical_ammo = 0;
+    }
+    void remove_nuke_silo_ammo(i32 amount) {
+        if (!silo_ && amount >= 0) return;
+        auto& s = ensure_silo();
+        s.nuke_ammo -= amount;
+        if (s.nuke_ammo < 0) s.nuke_ammo = 0;
+    }
+    void remove_tactical_silo_ammo(i32 amount) {
+        if (!silo_ && amount >= 0) return;
+        auto& s = ensure_silo();
+        s.tactical_ammo -= amount;
+        if (s.tactical_ammo < 0) s.tactical_ammo = 0;
+    }
     /// The same, by kind: nukes, or tactical missiles (anti-nukes' too).
-    i32 silo_ammo(bool nuke) const { return nuke ? nuke_silo_ammo_ : tactical_silo_ammo_; }
+    i32 silo_ammo(bool nuke) const { return nuke ? nuke_silo_ammo() : tactical_silo_ammo(); }
     void give_silo_ammo(bool nuke, i32 amount) {
         nuke ? give_nuke_silo_ammo(amount) : give_tactical_silo_ammo(amount);
     }
@@ -1285,10 +1319,13 @@ public:
         f64 energy = 0;
         f64 mass = 0;
     };
-    const SiloBuild& silo_build() const { return silo_build_; }
-    bool silo_building() const { return silo_build_.weapon >= 0; }
+    const SiloBuild& silo_build() const {
+        static const SiloBuild kEmpty{};
+        return silo_ ? silo_->silo_build : kEmpty;
+    }
+    bool silo_building() const { return silo_ && silo_->silo_build.weapon >= 0; }
     /// A build of a missile of that kind, ordered (IssueSiloBuildNuke/Tactical).
-    void order_silo_build(bool nuke) { silo_orders_.push_back(nuke); }
+    void order_silo_build(bool nuke) { ensure_silo().silo_orders.push_back(nuke); }
     /// Builds of that kind ordered and not yet finished (the one under way
     /// included), as GetMissileInfo reports them.
     i32 silo_build_count(bool nuke) const;
@@ -1317,7 +1354,7 @@ public:
     /// GiveNukeSiloAmmo(blocks, true), FAF's: the missile under way, else the
     /// next one, has `blocks` of its 10 * BuildTime / build rate done.
     void set_silo_blocks(i32 blocks);
-    i32 silo_blocks() const { return silo_blocks_; }
+    i32 silo_blocks() const { return silo_ ? silo_->silo_blocks : 0; }
     /// An assisting engineer's build power, `rate`, on the missile under way.
     void assist_silo_build(f32 rate, f64 dt, f32 efficiency);
     /// The silo whose missile this unit's Guard helps build, else 0.
@@ -1357,11 +1394,12 @@ public:
     }
     bool has_unit_state(std::string_view state) const {
         if (const auto s = find_unit_state(state)) return has_unit_state(*s);
-        return custom_unit_states_ && custom_unit_states_->count(std::string(state)) > 0;
+        return rare_lua_ && rare_lua_->custom_unit_states &&
+               rare_lua_->custom_unit_states->count(std::string(state)) > 0;
     }
     u64 unit_state_bits() const { return unit_state_bits_; }
     const std::unordered_set<std::string>* custom_unit_states() const {
-        return custom_unit_states_.get();
+        return rare_lua_ ? rare_lua_->custom_unit_states.get() : nullptr;
     }
     /// Moho's CheckAutoInitiate: an idle unit -- no orders, or only an
     /// attack (a FormAttack too) whose target is dying or gone -- may take an
@@ -1390,12 +1428,13 @@ public:
             return;
         }
         if (v) {
-            if (!custom_unit_states_) {
-                custom_unit_states_ = std::make_unique<std::unordered_set<std::string>>();
+            auto& custom = ensure_rare_lua().custom_unit_states;
+            if (!custom) {
+                custom = std::make_unique<std::unordered_set<std::string>>();
             }
-            custom_unit_states_->emplace(state);
-        } else if (custom_unit_states_) {
-            custom_unit_states_->erase(std::string(state));
+            custom->emplace(state);
+        } else if (rare_lua_ && rare_lua_->custom_unit_states) {
+            rare_lua_->custom_unit_states->erase(std::string(state));
         }
     }
 
@@ -1483,8 +1522,10 @@ public:
     /// Physics.RollDamping and RollStability: how a hull's rock (RecoilImpulse)
     /// dies away and rights itself (Moho's defaults 0.5, 0.2).
     void set_roll_physics(f32 damping, f32 stability) {
-        roll_damping_ = damping;
-        roll_stability_ = stability;
+        if (!motion_fx_ && damping == 0.5f && stability == 0.2f) return;
+        auto& fx = ensure_motion_fx();
+        fx.roll_damping = damping;
+        fx.roll_stability = stability;
     }
     /// Unit:RecoilImpulse (Moho's CUnitMotion::AddRecoilImpulse): a tenth of
     /// what of `impulse` lies across its hull (the rest, along its heading,
@@ -1492,9 +1533,15 @@ public:
     /// (dive_lean_normal). Retail's weapons push one for a ShipRock weapon,
     /// which no blueprint sets.
     void add_recoil_impulse(const Vector3& impulse);
-    const Vector3& recoil_impulse() const { return recoil_impulse_; }
+    const Vector3& recoil_impulse() const {
+        static const Vector3 kZero{};
+        return motion_fx_ ? motion_fx_->recoil_impulse : kZero;
+    }
     /// The rock it leans by on top of its dive (Moho's mBodyTiltOffset).
-    const Vector3& body_tilt() const { return body_tilt_; }
+    const Vector3& body_tilt() const {
+        static const Vector3 kZero{};
+        return motion_fx_ ? motion_fx_->body_tilt : kZero;
+    }
     /// How far under the water's surface a sub is (M206o): 0 at the surface,
     /// down to its Physics.Elevation when dived.
     f32 sub_elevation() const { return sub_elevation_; }
@@ -1555,12 +1602,20 @@ public:
     f32 lift_velocity() const { return lift_velocity_; }
     void set_lift_velocity(f32 v);
     void set_air_velocity(const Vector3& v) {
-        air_dv_.x = v.x - air_velocity_.x;
-        air_dv_.z = v.z - air_velocity_.z;
+        const f32 dx = v.x - air_velocity_.x;
+        const f32 dz = v.z - air_velocity_.z;
+        if (air_flight_ || dx != 0.0f || dz != 0.0f) {
+            auto& af = ensure_air_flight();
+            af.air_dv.x = dx;
+            af.air_dv.z = dz;
+        }
         air_velocity_ = v;
     }
     /// Its last tick's change of velocity (CalcHoverOrientation's).
-    const Vector3& air_dv() const { return air_dv_; }
+    const Vector3& air_dv() const {
+        static const Vector3 kZero{};
+        return air_flight_ ? air_flight_->air_dv : kZero;
+    }
     /// Its SPhysBody's angular momentum, in world axes.
     const Vector3& air_spin() const { return air_spin_; }
     void set_air_spin(const Vector3& w) { air_spin_ = w; }
@@ -1570,8 +1625,14 @@ public:
     /// Unit::PredictAheadBomb a second on: its velocity turned each tick by its turn rate.
     Vector3 air_stop_point() const;
     /// Moho's mFormationVec: the way it faces once at its goal.
-    const Vector3& air_facing() const { return air_facing_; }
-    void set_air_facing(const Vector3& f) { air_facing_ = f; }
+    const Vector3& air_facing() const {
+        static const Vector3 kZero{};
+        return air_flight_ ? air_flight_->air_facing : kZero;
+    }
+    void set_air_facing(const Vector3& f) {
+        if (!air_flight_ && f.x == 0.0f && f.y == 0.0f && f.z == 0.0f) return;
+        ensure_air_flight().air_facing = f;
+    }
     bool flew_at(u32 tick) const { return lift_tick_ == tick; }
     bool has_flown() const { return lift_tick_ != 0; }
 
@@ -1668,12 +1729,24 @@ public:
     /// acceleration and the wobble, then the snap.
     void tick_hover(const map::Terrain* terrain, u32 tick, SimRandom& random, bool moho = false,
                     bool surface_collision = false);
-    const Vector3& hover_tilt() const { return hover_tilt_; }
-    const Vector3& wobble_offset() const { return wobble_offset_; }
+    const Vector3& hover_tilt() const {
+        static const Vector3 kZero{};
+        return motion_fx_ ? motion_fx_->hover_tilt : kZero;
+    }
+    const Vector3& wobble_offset() const {
+        static const Vector3 kZero{};
+        return motion_fx_ ? motion_fx_->wobble_offset : kZero;
+    }
     /// Physics.RaisedPlatforms: quads of four (x, z, height) corners.
-    bool has_raised_platforms() const { return !raised_platforms_.empty(); }
+    bool has_raised_platforms() const {
+        return structure_cold_ && !structure_cold_->raised_platforms.empty();
+    }
     void set_raised_platforms(std::vector<f32> quads) {
-        raised_platforms_ = std::move(quads);
+        if (quads.empty()) {
+            if (structure_cold_) structure_cold_->raised_platforms.clear();
+        } else {
+            ensure_structure_cold().raised_platforms = std::move(quads);
+        }
         note_raised_platforms_changed();
     }
     /// Moho's Unit::DistanceToOccupiedRect: its deck's height at (x, z), 0 off it.
@@ -1682,10 +1755,15 @@ public:
     const Unit* raised_platform() const;
     /// Moho's mRaisedPlatformCandidates: the units its box met as its motion ticked.
     const std::vector<EntityId>& raised_platform_candidates() const {
-        return raised_platform_candidates_;
+        static const std::vector<EntityId> kEmpty;
+        return structure_cold_ ? structure_cold_->raised_platform_candidates : kEmpty;
     }
     void set_raised_platform_candidates(std::vector<EntityId> ids) {
-        raised_platform_candidates_ = std::move(ids);
+        if (ids.empty()) {
+            if (structure_cold_) structure_cold_->raised_platform_candidates.clear();
+            return;
+        }
+        ensure_structure_cold().raised_platform_candidates = std::move(ids);
     }
     /// Moho's CUnitMotion::FindIntersectingRaisedPlatform, from where it stood before its move.
     void find_raised_platform();
@@ -1700,7 +1778,9 @@ public:
     void set_layer_transition_duration(f32 s) { layer_transition_duration_ = s; }
     /// Crossing the shore: its motion blends it between the two layers' stances,
     /// and moves it no other way (Moho's mLayerTransitionTicks, nonzero).
-    bool in_layer_transition() const { return layer_transition_ticks_ != 0.0f; }
+    bool in_layer_transition() const {
+        return motion_fx_ && motion_fx_->layer_transition_ticks != 0.0f;
+    }
     /// Moho's CUnitMotion::UpdateCurrentLayer, each tick it moves: the layer
     /// it is on by the ground under it and the water over that.
     void update_current_layer(const map::Terrain* terrain, lua_State* L);
@@ -1828,36 +1908,39 @@ public:
             command_caps_bits_ |= (u32{1} << static_cast<u8>(*c));
             return;
         }
-        if (!custom_command_caps_) {
-            custom_command_caps_ = std::make_unique<std::unordered_set<std::string>>();
+        auto& custom = ensure_rare_lua().custom_command_caps;
+        if (!custom) {
+            custom = std::make_unique<std::unordered_set<std::string>>();
         }
-        custom_command_caps_->emplace(cap);
+        custom->emplace(cap);
     }
     void remove_command_cap(std::string_view cap) {
         if (const auto c = find_command_cap(cap)) {
             command_caps_bits_ &= ~(u32{1} << static_cast<u8>(*c));
             return;
         }
-        if (custom_command_caps_) {
-            custom_command_caps_->erase(std::string(cap));
+        if (rare_lua_ && rare_lua_->custom_command_caps) {
+            rare_lua_->custom_command_caps->erase(std::string(cap));
         }
     }
     void restore_command_caps() {
         command_caps_bits_ = original_command_caps_bits_;
-        if (original_custom_command_caps_ && !original_custom_command_caps_->empty()) {
-            custom_command_caps_ =
-                std::make_unique<std::unordered_set<std::string>>(*original_custom_command_caps_);
-        } else {
-            custom_command_caps_.reset();
+        if (rare_lua_ && rare_lua_->original_custom_command_caps &&
+            !rare_lua_->original_custom_command_caps->empty()) {
+            rare_lua_->custom_command_caps = std::make_unique<std::unordered_set<std::string>>(
+                *rare_lua_->original_custom_command_caps);
+        } else if (rare_lua_) {
+            rare_lua_->custom_command_caps.reset();
         }
     }
     void snapshot_command_caps() {
         original_command_caps_bits_ = command_caps_bits_;
-        if (custom_command_caps_ && !custom_command_caps_->empty()) {
-            original_custom_command_caps_ =
-                std::make_unique<std::unordered_set<std::string>>(*custom_command_caps_);
-        } else {
-            original_custom_command_caps_.reset();
+        if (rare_lua_ && rare_lua_->custom_command_caps &&
+            !rare_lua_->custom_command_caps->empty()) {
+            rare_lua_->original_custom_command_caps =
+                std::make_unique<std::unordered_set<std::string>>(*rare_lua_->custom_command_caps);
+        } else if (rare_lua_) {
+            rare_lua_->original_custom_command_caps.reset();
         }
     }
     bool has_command_cap(CommandCap cap) const {
@@ -1865,7 +1948,8 @@ public:
     }
     bool has_command_cap(std::string_view cap) const {
         if (const auto c = find_command_cap(cap)) return has_command_cap(*c);
-        return custom_command_caps_ && custom_command_caps_->count(std::string(cap)) > 0;
+        return rare_lua_ && rare_lua_->custom_command_caps &&
+               rare_lua_->custom_command_caps->count(std::string(cap)) > 0;
     }
     /// General.SelectionPriority, 1 without one
     int selection_priority() const { return selection_priority_; }
@@ -1875,20 +1959,26 @@ public:
     /// What it may not build grows by a category (Unit:AddBuildRestriction);
     /// remove_build_restriction takes one off it
     void add_build_restriction(CategoryExpr category) {
-        build_restriction_ =
-            build_restriction_.empty()
-                ? std::move(category)
-                : CategoryExpr::combine(CategoryExpr::Op::Union, std::move(build_restriction_),
-                                        std::move(category));
+        if (category.empty()) return;
+        auto& br = ensure_structure_cold().build_restriction;
+        br = br.empty() ? std::move(category)
+                        : CategoryExpr::combine(CategoryExpr::Op::Union, std::move(br),
+                                                std::move(category));
     }
     void remove_build_restriction(CategoryExpr category) {
-        if (build_restriction_.empty()) return;
-        build_restriction_ = CategoryExpr::combine(
-            CategoryExpr::Op::Difference, std::move(build_restriction_), std::move(category));
+        if (!structure_cold_ || structure_cold_->build_restriction.empty()) return;
+        structure_cold_->build_restriction = CategoryExpr::combine(
+            CategoryExpr::Op::Difference, std::move(structure_cold_->build_restriction),
+            std::move(category));
     }
-    void restore_build_restrictions() { build_restriction_ = {}; }
+    void restore_build_restrictions() {
+        if (structure_cold_) structure_cold_->build_restriction = {};
+    }
     /// What it may not build (empty: no restriction)
-    const CategoryExpr& build_restriction() const { return build_restriction_; }
+    const CategoryExpr& build_restriction() const {
+        static const CategoryExpr kEmpty{};
+        return structure_cold_ ? structure_cold_->build_restriction : kEmpty;
+    }
 
     /// Moho's UnitAttributes::spawnElevationOffset: Physics.Elevation, or
     /// what SetElevation gave it.
@@ -1935,7 +2025,17 @@ public:
     bool docks_at(EntityId platform_id) const;
     i32 transport_capacity() const { return transport_capacity_; }
     void set_transport_capacity(i32 c) { transport_capacity_ = c; }
-    void set_transport_layout(const TransportLayout& layout) { transport_layout_ = layout; }
+    void set_transport_layout(const TransportLayout& layout) {
+        const TransportLayout def{};
+        if (!structure_cold_ && layout.class_generic_up_to == def.class_generic_up_to &&
+            layout.class2_attach_size == def.class2_attach_size &&
+            layout.class3_attach_size == def.class3_attach_size &&
+            layout.class4_attach_size == def.class4_attach_size &&
+            layout.class_s_attach_size == def.class_s_attach_size) {
+            return;
+        }
+        ensure_structure_cold().transport_layout = layout;
+    }
     /// The blueprint's SizeY: a carried unit with no AttachPoint bone hangs
     /// by its centre, half of it up, where entities attached to its bone -1
     /// sit (bone_world_transform).
@@ -1987,9 +2087,12 @@ public:
         std::string layer;        ///< Land or Water, its layer down there
         OccupancyRect reserved{}; ///< the place it reserved (none when empty)
     };
-    const IdleLanding& idle_landing() const { return idle_landing_; }
+    const IdleLanding& idle_landing() const {
+        static const IdleLanding kEmpty{};
+        return air_flight_ ? air_flight_->idle_landing : kEmpty;
+    }
     /// For tests: its landing as given (no reservation taken or freed).
-    void set_idle_landing(const IdleLanding& l) { idle_landing_ = l; }
+    void set_idle_landing(const IdleLanding& l) { ensure_air_flight().idle_landing = l; }
     /// Its reservation goes (landed, taken off, or gone).
     void free_landing_reservation(SimState& sim);
     /// The place an order reserved to walk to (Moho's guard task's move
@@ -2109,13 +2212,18 @@ public:
     bool footprint_fits(const map::PathfindingGrid& grid) const;
 
     // Bone visibility (per-unit, ShowBone/HideBone)
-    bool is_bone_hidden(i32 idx) const { return hidden_bones_.count(idx) > 0; }
-    void show_bone(i32 idx) { hidden_bones_.erase(idx); }
-    void hide_bone(i32 idx) { hidden_bones_.insert(idx); }
+    bool is_bone_hidden(i32 idx) const {
+        return rare_lua_ && rare_lua_->hidden_bones.count(idx) > 0;
+    }
+    void show_bone(i32 idx) {
+        if (rare_lua_) rare_lua_->hidden_bones.erase(idx);
+    }
+    void hide_bone(i32 idx) { ensure_rare_lua().hidden_bones.insert(idx); }
     /// The hidden bones, as a mask of the first 64 (the renderer's most).
     u64 hidden_bone_mask() const {
+        if (!rare_lua_ || rare_lua_->hidden_bones.empty()) return 0;
         u64 mask = 0;
-        for (const i32 i : hidden_bones_)
+        for (const i32 i : rare_lua_->hidden_bones)
             if (i >= 0 && i < 64) mask |= u64{1} << i;
         return mask;
     }
@@ -2314,10 +2422,17 @@ public:
 
     // Adjacency system
     /// Adjacent structures in id order: their callbacks fire in this order.
-    const std::set<EntityId>& adjacent_unit_ids() const { return adjacent_unit_ids_; }
-    void add_adjacent(EntityId id) { adjacent_unit_ids_.insert(id); }
-    void remove_adjacent(EntityId id) { adjacent_unit_ids_.erase(id); }
-    void clear_adjacents() { adjacent_unit_ids_.clear(); }
+    const std::set<EntityId>& adjacent_unit_ids() const {
+        static const std::set<EntityId> kEmpty;
+        return structure_cold_ ? structure_cold_->adjacent_unit_ids : kEmpty;
+    }
+    void add_adjacent(EntityId id) { ensure_structure_cold().adjacent_unit_ids.insert(id); }
+    void remove_adjacent(EntityId id) {
+        if (structure_cold_) structure_cold_->adjacent_unit_ids.erase(id);
+    }
+    void clear_adjacents() {
+        if (structure_cold_) structure_cold_->adjacent_unit_ids.clear();
+    }
 
     f32 skirt_size_x() const { return skirt_size_x_; }
     f32 skirt_size_z() const { return skirt_size_z_; }
@@ -2344,7 +2459,7 @@ public:
         int cat_ref;
     };
     void add_on_unit_built_callback(int func_ref, int cat_ref) {
-        on_unit_built_callbacks_.push_back({func_ref, cat_ref});
+        ensure_structure_cold().on_unit_built_callbacks.push_back({func_ref, cat_ref});
     }
     void fire_on_unit_built_callbacks(lua_State* L, Entity* built_unit);
     void clear_on_unit_built_callbacks(lua_State* L);
@@ -2776,56 +2891,6 @@ private:
     /// Wait at a beacon until a ferry takes the unit, then board it.
     OrderStep order_wait_for_ferry(UnitCommand& cmd, SimContext& ctx);
 
-    InternedString unit_id_;
-    std::string armor_type_ = "Default";
-    f32 build_rate_ = 1.0f;
-    f32 cap_cost_ = 1.0f;           // Moho's RUnitBlueprint default
-    f32 max_build_distance_ = 5.0f; // Moho's RUnitBlueprint default
-    f32 guard_scan_radius_ = 25.0f;
-    f32 attack_angle_ = 0.0f;      // AI.AttackAngle, degrees
-    bool slaved_turning_ = false;  // turning to a slaved target (Moho's hysteresis)
-    Vector3 attack_facing_;        // a parked attack's or a build's facing; zero: none
-    bool turned_in_place_ = false; // this tick
-    f32 guard_return_radius_ = 50.0f;
-    bool need_unpack_ = false;
-    bool need_to_face_target_to_build_ = false;
-    LayerField layer_;
-    MotionTypeField motion_type_;     // raw MotionType from blueprint
-    f32 layer_change_offset_ = -0.1f; // Physics.LayerChangeOffsetHeight (Moho's default)
-    f32 layer_transition_duration_ = 0.0f; // Physics.LayerTransitionDuration, seconds
-    // A shore crossing (Moho's CUnitMotion mLayerTransitionTicks, mLastTrans, mCurTrans): the
-    // blend's tick (0: none), its two ends, and the step a tick it keeps its velocity at.
-    f32 layer_transition_ticks_ = 0.0f;
-    Vector3 layer_transition_from_;
-    Quaternion layer_transition_from_facing_;
-    Vector3 layer_transition_to_;
-    Quaternion layer_transition_to_facing_;
-    Vector3 layer_transition_step_;
-    u8 terrain_type_ = 0; // Moho's CurrentTerrainType
-    std::vector<f32> raised_platforms_;
-    std::vector<EntityId> raised_platform_candidates_;
-    EntityId raised_platform_id_{};
-    bool stand_upright_ = false;
-    bool sink_lower_ = false;
-    HoverPhysics hover_physics_;
-    Vector3 motion_accel_; ///< CUnitMotion's mVector44: its velocity's change at its last node
-    Vector3 hover_tilt_;
-    Vector3 wobble_offset_;
-    Vector3 wobble_velocity_;
-    Vector3 wobble_target_;
-    blueprints::UnitFootprints footprints_;
-    bool using_alt_footprint_ = false;
-    bool force_alt_footprint_ = false;
-    f32 naval_draft_ = 0;           // abs(Physics.Elevation) for naval units
-    u32 jammer_blips_ = 0;          // Intel.JammerBlips
-    f32 jam_radius_min_ = 0, jam_radius_max_ = 0; // Intel.JamRadius
-    bool is_being_built_ = false;
-    f32 max_speed_ = 0;
-    Navigator navigator_;
-    UnitEconomy economy_;
-    std::unordered_set<std::string> categories_;
-    CategoryBits category_bits_; // categories_, as ids
-
     void on_command_added(const UnitCommand& cmd, bool front_changed);
     void on_command_removed(u32 cmd_id, CommandType type, bool front_changed);
     void on_commands_clearing();
@@ -2834,6 +2899,175 @@ private:
     void note_skirt_changed();
     void note_raised_platforms_changed();
     void note_motion_type_changed();
+    void update_motion_horz(lua_State* L, bool crossing, const Vector3& from);
+    void raise_motion_horz(MotionHorz next, lua_State* L);
+    MotionHorz common_motion_horz(const Vector3& at) const;
+    void update_motion_turn(lua_State* L);
+    /// With no navigator driving it, it brakes to a stop along its heading. False if it
+    /// stood still.
+    bool coast(f64 dt, const map::Terrain* terrain);
+    Vector3 braked(const Vector3& v) const;
+    bool brake_in_place(bool moho);
+    /// Moho's CUnitMotion::CalcRollHack: the up its hull tilts to, from its
+    /// lean into a dive and its rock (add_recoil_impulse).
+    Vector3 dive_lean_normal(f32 diving_speed);
+    void update_pose();
+    /// CAniPoseBone::GetCompositeTransform: a bone composed down from our transform.
+    BonePose posed_bone(const BoneData& bd, i32 bone) const;
+    /// Give up slots whose unit is no longer aboard (it died, was taken off
+    /// the cargo list, or left), as Moho's TransportUnreserveUnattachedSpots.
+    void release_stale_slots(const EntityRegistry& registry);
+    /// The beacon a ferry route loads at: the one a transport of its army
+    /// already keeps there, else a new one from AI.BeaconName. 0 without one.
+    EntityId ferry_beacon(SimContext& ctx, UnitCommand& head);
+    /// Fly a ferry leg toward `to`; true while under way.
+    bool ferry_fly(SimContext& ctx, const Vector3& to, bool through = false);
+    /// A teleport or an OverCharge whose order went unfinished: the script
+    /// hears OnFailedTeleport, or the weapon OnDisableWeapon.
+    void settle_interrupted_orders(lua_State* L);
+    bool end_gone_loading(SimContext& ctx);
+    bool end_gone_tasks(SimContext& ctx);
+    /// Take the missile under way off the silo: its request, the unit
+    /// state. The script hears nothing: it was not finished (the Yolona
+    /// Oss's tells a cancel by the state going without OnSiloBuildEnd).
+    void abandon_silo_build();
+    /// A finished missile: taken off the silo, then OnSiloBuildEnd and OnNukeArmed (before it
+    /// is stored, as in Moho's SiloTick).
+    void end_silo_build(lua_State* L);
+    f64 silo_blocks_progress(i32 blocks) const;
+    void set_motion_step(const Vector3& step);
+    void note_rally_unit_changed();
+    void note_jammer_changed();
+
+    /// What Moho's CalcMoveCommon returned this tick, where its motion runs it: held, or on the
+    /// ground with Moho pathing.
+    enum class CommonMove : u8 { None, Stood, Moved };
+    /// A carrier taking in aircraft ordered aboard (Moho's CUnitCarrierRetrieve).
+    enum class RetrievePhase : u8 { None, Gather, Surface, Watch };
+    /// An aircraft landing on a carrier (Moho's CUnitCarrierLand).
+    enum class LandPhase : u8 { None, Approach, Hold, Descend };
+    /// A transport's pickup (M206m).
+    enum class PickupPhase : u8 { None, Holding, Flying, Landing, Waiting };
+    /// A ferry's cycle (M206f, Moho's CUnitFerryTask).
+    enum class FerryPhase : u8 { Load, Out, Unload, Back };
+    /// Diving and surfacing (M206o).
+    enum class VertMotion : u8 { None, Down, Up };
+
+    /// The running Script order's task (M206w).
+    struct ScriptTaskRun {
+        u32 serial = 0;         ///< its order's task_serial
+        int object_ref = -2;    ///< its Lua object (LUA_NOREF: none runs)
+        u32 wait = 0;           ///< ticks to skip before its next TaskTick
+        bool suspended = false; ///< asleep until its order goes (Suspend)
+    };
+    struct CarrierLanding {
+        EntityId carrier{};
+        LandPhase phase = LandPhase::None;
+        StoragePlace place{};
+        Vector3 approach{};
+        i32 wait = 0;
+        bool glided = false;   // came near enough to glide the rest
+        bool deck_set = false; // its turn and the deck's height fixed
+    };
+    struct LandGoal {
+        bool held = false;
+        u32 order = 0;
+        Vector3 asked{};
+        Vector3 at{};
+        bool arrived = false;
+    };
+
+    /// Cold silo state: allocated lazily only for nuke/tactical missile launchers.
+    struct SiloCold {
+        std::deque<bool> silo_orders; // builds ordered, oldest first (true: a nuke)
+        SiloBuild silo_build;
+        i32 nuke_ammo = 0;
+        i32 tactical_ammo = 0;
+        i32 silo_blocks = 0;
+    };
+    /// Cold enhancement state: allocated lazily only for units with enhancements (ACUs/sACUs).
+    struct EnhanceCold {
+        std::map<std::string, std::string> enhancements; // slot -> enh name
+        f64 enhance_build_time = 0;
+        std::string enhance_name;
+        std::string enhance_slot; // blueprint Slot of enhance_name, "" if none
+    };
+    /// Cold structure/builder/transport-layout state: allocated lazily when populated.
+    struct StructureCold {
+        CategoryExpr build_restriction;
+        std::set<EntityId> adjacent_unit_ids;
+        std::vector<UnitBuiltCallback> on_unit_built_callbacks;
+        std::vector<f32> raised_platforms;
+        std::vector<EntityId> raised_platform_candidates;
+        EntityId raised_platform_id{};
+        TransportLayout transport_layout;
+        f64 repair_build_time = 0;
+        f64 repair_cost_mass = 0;
+        f64 repair_cost_energy = 0;
+        bool repair_inherits_work = false;
+    };
+    /// Cold rarely-used Lua state (stats, hidden bones, custom mod caps/states/intel).
+    struct RareLuaCold {
+        std::unordered_map<std::string, f64> stats;
+        std::unordered_set<i32> hidden_bones;
+        std::unique_ptr<std::unordered_set<std::string>> custom_toggle_caps;
+        std::unique_ptr<std::unordered_set<std::string>> original_custom_toggle_caps;
+        std::unique_ptr<std::unordered_set<std::string>> custom_unit_states;
+        std::unique_ptr<std::unordered_map<std::string, IntelState>> custom_intel_states;
+        std::unique_ptr<std::unordered_map<std::string, IntelState>> intel_states_cache;
+        std::unique_ptr<std::unordered_set<std::string>> custom_command_caps;
+        std::unique_ptr<std::unordered_set<std::string>> original_custom_command_caps;
+    };
+    /// Cold aircraft flight/idle-landing state: allocated lazily for aircraft.
+    struct AirFlightCold {
+        AirCourse course;
+        IdleLanding idle_landing;
+        Vector3 air_dv{};
+        Vector3 air_facing{};
+    };
+    /// Cold shore-crossing, hover-wobble, and dive/recoil tilt state.
+    struct MotionFxCold {
+        f32 layer_transition_ticks = 0.0f;
+        Vector3 layer_transition_from{};
+        Quaternion layer_transition_from_facing{};
+        Vector3 layer_transition_to{};
+        Quaternion layer_transition_to_facing{};
+        Vector3 layer_transition_step{};
+        Vector3 hover_tilt{};
+        Vector3 wobble_offset{};
+        Vector3 wobble_velocity{};
+        Vector3 wobble_target{};
+        Vector3 dive_lean{};
+        Vector3 recoil_impulse{};
+        Vector3 body_tilt{};
+        f32 roll_damping = 0.5f;   // Physics.RollDamping
+        f32 roll_stability = 0.2f; // Physics.RollStability
+    };
+
+    SiloCold& ensure_silo() {
+        if (!silo_) silo_ = std::make_unique<SiloCold>();
+        return *silo_;
+    }
+    EnhanceCold& ensure_enhance() {
+        if (!enhance_) enhance_ = std::make_unique<EnhanceCold>();
+        return *enhance_;
+    }
+    StructureCold& ensure_structure_cold() {
+        if (!structure_cold_) structure_cold_ = std::make_unique<StructureCold>();
+        return *structure_cold_;
+    }
+    RareLuaCold& ensure_rare_lua() const {
+        if (!rare_lua_) rare_lua_ = std::make_unique<RareLuaCold>();
+        return *rare_lua_;
+    }
+    AirFlightCold& ensure_air_flight() {
+        if (!air_flight_) air_flight_ = std::make_unique<AirFlightCold>();
+        return *air_flight_;
+    }
+    MotionFxCold& ensure_motion_fx() {
+        if (!motion_fx_) motion_fx_ = std::make_unique<MotionFxCold>();
+        return *motion_fx_;
+    }
 
     /// Thin wrapper over std::deque<UnitCommand> that keeps EntityRegistry's
     /// transient command-holder index synchronized across every queue mutation.
@@ -2934,138 +3168,215 @@ private:
         Unit* owner_;
     };
 
-    CommandQueue command_queue_{this};
-    std::optional<std::pair<u32, CommandType>> noted_head_;
+    // --- Hot per-tick identity, combat, targeting, intel, order & motion state ---
+    InternedString unit_id_;
+    InternedString armor_type_{"Default"};
+    LayerField layer_;
+    MotionTypeField motion_type_; // raw MotionType from blueprint
+    u64 unit_state_bits_ = 0;     // known EUnitState bitmask (strict ASCII order)
+    CategoryBits category_bits_;  // categories_, as ids
     std::vector<std::unique_ptr<Weapon>> weapons_;
-    std::vector<UnitCommand> rally_orders_; // see rally_orders()
-    EntityId build_target_id_{};            // entity ID of unit being built
-    f64 build_time_ = 0;          // target's Economy.BuildTime
-    f64 build_cost_mass_ = 0;     // target's Economy.BuildCostMass
-    f64 build_cost_energy_ = 0;   // target's Economy.BuildCostEnergy
-    f32 work_progress_ = 0.0f;
-    f32 build_progress_seen_ = 0.0f; // Moho's CBuildTaskHelper mFractionComplete
-    EntityId reclaim_target_id_{};   // entity ID being reclaimed
-    f32 reclaim_rate_ = 0;        // fraction_complete decrease per second
-    i32 reclaim_wait_ = 0;
-    bool builder_on_target_ = true;
-    bool arm_awaited_ = false;
-    bool reclaim_held_ = false;   // this tick's reclaim banks nothing (FAF's paused rule)
-    EntityId repair_target_id_{}; // entity ID of unit being repaired
-    f64 repair_build_time_ = 0;   // target's Economy.BuildTime
-    f64 repair_cost_mass_ = 0;    // target's Economy.BuildCostMass
-    f64 repair_cost_energy_ = 0;  // target's Economy.BuildCostEnergy
-    bool repair_inherits_work_ = false; // Moho's mInheritingWork
-    EntityId capture_target_id_{}; // the unit it captures, once begun (Moho's mTargetEntity)
-    i32 capture_ticks_ = 0;        // the capture's ticks, one captor's (Moho's mCaptureTime)
-    i32 capture_progress_ = 0;     // of them, done (Moho's mCaptureProgress)
-    bool capturable_ = true;       // can this unit be captured?
-    i32 captor_count_ = 0;         // the captures of it under way (Moho's CaptorCount)
-    bool paused_ = false;
-    MotionHorz motion_horz_ = MotionHorz::Stopped;
-    void update_motion_horz(lua_State* L, bool crossing, const Vector3& from);
-    void raise_motion_horz(MotionHorz next, lua_State* L);
-    /// What Moho's CalcMoveCommon returned this tick, where its motion runs it: held, or on the
-    /// ground with Moho pathing.
-    enum class CommonMove : u8 { None, Stood, Moved };
-    CommonMove common_move_ = CommonMove::None;
-    /// ProcessCommonMotionState on it, from `at`, where it stood before its MoveTo.
-    MotionHorz common_motion_horz(const Vector3& at) const;
-    MotionTurn motion_turn_ = MotionTurn::Straight;
-    MotionTurn motion_turn_next_ = MotionTurn::Straight;
-    void update_motion_turn(lua_State* L);
-    Drive drive_;
-    f32 ground_speed_ = 0;
-    f32 target_speed_ = 0;
-    f32 top_speed_ = 0;
-    bool drove_ = false; ///< the navigator drove it this tick
-    bool jostled_ = false;
-    /// With no navigator driving it, it brakes to a stop along its heading. False if it
-    /// stood still.
-    bool coast(f64 dt, const map::Terrain* terrain);
-    Vector3 braked(const Vector3& v) const;
-    bool brake_in_place(bool moho);
-    /// Moho's CUnitMotion::CalcRollHack: the up its hull tilts to, from its
-    /// lean into a dive and its rock (add_recoil_impulse).
-    Vector3 dive_lean_normal(f32 diving_speed);
-    EntityId shield_entity_id_{}; // entity ID of shield (set by _c_CreateShield)
-    bool busy_ = false;
-    i32 stun_ticks_ = 0; ///< ticks of stun left (set_stunned)
-    bool block_command_queue_ = false;
-    i32 fire_state_ = 0;         // 0=ReturnFire, 1=HoldFire, 2=HoldGround
-    u16 script_bits_ = 0;        // 9 toggle bits (0-8)
-    u32 creation_tick_ = 0;      // the tick it was made (Moho's mCreationTick)
-    u16 toggle_caps_bits_ = 0;   // RULEUTC_* toggle capabilities (bits 0..8)
-    u16 original_toggle_caps_bits_ = 0;
-    std::unique_ptr<std::unordered_set<std::string>> custom_toggle_caps_;
-    std::unique_ptr<std::unordered_set<std::string>> original_custom_toggle_caps_;
-    f32 surface_threat_ = 0;
-    f32 air_threat_ = 0;
-    f32 sub_threat_ = 0;
-    f32 economy_threat_ = 0;
-    /// The running Script order's task (M206w).
-    struct ScriptTaskRun {
-        u32 serial = 0;         ///< its order's task_serial
-        int object_ref = -2;    ///< its Lua object (LUA_NOREF: none runs)
-        u32 wait = 0;           ///< ticks to skip before its next TaskTick
-        bool suspended = false; ///< asleep until its order goes (Suspend)
-    };
-    ScriptTaskRun script_task_;
-    u32 next_task_serial_ = 0;
-    i32 script_task_result_ = 0;
-    // Enhancement system
-    std::map<std::string, std::string> enhancements_; // slot → enh name
-    bool enhancing_ = false;
-    f64 enhance_build_time_ = 0;
-    std::string enhance_name_;
-    std::string enhance_slot_; // blueprint Slot of enhance_name_, "" if none
-    bool immobile_ = false;
-    bool factory_assist_build_ = false;           // see factory_assist_build()
-    EntityId auto_attack_target_{};               // request_auto_attack's, used the same tick
-    /// The order a build (build_target_id_) is for, and whether the builder
-    /// lets it go once that order is no longer the head (M206u): a mobile
-    /// build, a repair's or a guard's help. A factory's build is cancelled
-    /// by its own paths (stop_unit, end_guard_build), an upgrade by its own.
-    u32 build_command_id_ = 0;
-    bool build_released_with_order_ = false;
-    bool build_repairs_ = false;
-    std::string build_order_;     ///< the order OnStartBuild was given, for OnStopBuild
-    i32 assist_rolloff_wait_ = 0; ///< an assist build's roll-off (holds_for_rolloff)
-    /// A paused factory's order taken from the factory it guards, not begun.
-    std::string assist_pending_bp_;
-    u32 sacrifice_order_ = 0;
-    u64 unit_state_bits_ = 0; // known EUnitState bitmask (strict ASCII order)
-    std::unique_ptr<std::unordered_set<std::string>> custom_unit_states_;
-    // Shield health ratio (0-1); 0 until a shield sets it, as in Moho's
-    // SSTIUnitVariableData (the UI shows a shield bar above 0).
-    f32 shield_ratio_ = 0.0f;
-    LifeBar life_bar_;
-    // Bone visibility
-    std::unordered_set<i32> hidden_bones_;
-    // Intel system
+    CommandQueue command_queue_{this};
     std::array<f32, kUnitIntelCount> intel_radii_{};
-    u16 intel_present_mask_ = 0;
-    u16 intel_enabled_mask_ = 0;
-    std::unique_ptr<std::unordered_map<std::string, IntelState>> custom_intel_states_;
-    mutable std::unique_ptr<std::unordered_map<std::string, IntelState>> intel_states_cache_;
-    mutable bool intel_states_cache_dirty_ = true;
-    bool has_painted_intel_ = false;
-    PaintedIntel painted_intel_{};
-    bool intel_dirty_ = true;
+    EntityId focus_entity_id_{};
+    EntityId shield_entity_id_{}; // entity ID of shield (set by _c_CreateShield)
+    EntityId transport_id_{};     // entity ID of transport this unit is on (0 = not loaded)
+    EntityId build_target_id_{};  // entity ID of unit being built
+    EntityId reclaim_target_id_{};
+    EntityId repair_target_id_{};
+    EntityId capture_target_id_{};
+    EntityId auto_attack_target_{}; // request_auto_attack's, used the same tick
+    EntityId last_attacker_id_{};
+    EntityId creator_id_{};
+    EntityId silo_assist_id_{}; // the silo a Guard lends its build power, Repairing it
+    EntityId ferry_for_{};      // the beacon the cycle runs from: a new route starts afresh
+    u32 command_caps_bits_ = 0;
+    u32 original_command_caps_bits_ = 0;
     u32 recon_held_stamp_ = 0;
     u32 recon_any_mask_ = 0;
     u32 recon_omni_mask_ = 0;
     u32 los_ever_mask_ = 0;
     mutable i32 target_grid_cell_ = -1;
     mutable u32 target_grid_slot_ = 0;
-    mutable u8 target_grid_army_slot_ = 0;
-    // Manipulator system
+    f32 max_speed_ = 0;
+    f32 speed_mult_ = 1.0f; // speed multiplier (reduced when carrying cargo)
+    f32 shield_ratio_ = 0.0f;
+    f32 size_x_ = 1.0f, size_y_ = 1.0f, size_z_ = 1.0f;
+    Vector3 velocity_{};
+    Vector3 tick_velocity_{};
+    Vector3 motion_step_{};
+    Vector3 motion_velocity_{}; ///< CUnitMotion's mVelocity, a tick's step
+    Vector3 motion_pos_{};      ///< CUnitMotion's mPos
+    Vector3 motion_target_{};
+    Vector3 motion_accel_{};                      ///< CUnitMotion's mVector44
+    i32 stun_ticks_ = 0;                          ///< ticks of stun left (set_stunned)
+    i32 fire_state_ = 0;                          // 0=ReturnFire, 1=HoldFire, 2=HoldGround
+    u32 creation_tick_ = 0;                       // the tick it was made (Moho's mCreationTick)
+    u32 jammer_blips_ = 0;                        // Intel.JammerBlips
+    f32 jam_radius_min_ = 0, jam_radius_max_ = 0; // Intel.JamRadius
+    f32 build_rate_ = 1.0f;
+    f32 cap_cost_ = 1.0f;           // Moho's RUnitBlueprint default
+    f32 max_build_distance_ = 5.0f; // Moho's RUnitBlueprint default
+    f32 guard_scan_radius_ = 25.0f;
+    f32 guard_return_radius_ = 50.0f;
+    f32 attack_angle_ = 0.0f; // AI.AttackAngle, degrees
+    Vector3 attack_facing_{}; // a parked attack's or a build's facing; zero: none
+    f32 work_progress_ = 0.0f;
+    f32 build_progress_seen_ = 0.0f; // Moho's CBuildTaskHelper mFractionComplete
+    f32 reclaim_rate_ = 0;           // fraction_complete decrease per second
+    i32 reclaim_wait_ = 0;
+    i32 capture_ticks_ = 0;
+    i32 capture_progress_ = 0;
+    i32 captor_count_ = 0;
+    f32 ground_speed_ = 0;
+    f32 target_speed_ = 0;
+    f32 top_speed_ = 0;
+    f32 surface_threat_ = 0;
+    f32 air_threat_ = 0;
+    f32 sub_threat_ = 0;
+    f32 economy_threat_ = 0;
     f32 health_band_ = 1.0f;
-    std::vector<std::unique_ptr<Manipulator>> manipulators_;
-    std::vector<BonePose> pose_; // empty: the bind pose
-    // Reused each tick by update_pose (no allocation once sized).
-    std::vector<Manipulator*> pose_order_;
-    PoseLocals pose_locals_;
-    const BoneData* pose_bone_data_ = nullptr;
+    f32 layer_change_offset_ = -0.1f; // Physics.LayerChangeOffsetHeight (Moho's default)
+    f32 layer_transition_duration_ = 0.0f;
+    f32 naval_draft_ = 0; // abs(Physics.Elevation) for naval units
+    f32 average_density_ = 0.49f;
+    Vector3 inertia_tensor_{};
+    f32 skirt_size_x_ = 0;
+    f32 skirt_size_z_ = 0;
+    f32 skirt_offset_x_ = 0;
+    f32 skirt_offset_z_ = 0;
+    f32 accel_mult_ = 1.0f;
+    f32 turn_mult_ = 1.0f;
+    f32 break_off_distance_mult_ = 1.0f;
+    f32 break_off_trigger_mult_ = 1.0f;
+    f32 fuel_ratio_ = -1.0f; // -1 = no fuel system (sentinel)
+    f32 fuel_use_time_ = 0.0f;
+    f32 fuel_recharge_rate_ = 0.0f;
+    f32 elevation_ = 0;
+    f32 blueprint_elevation_ = 0;
+    f32 blueprint_elevation_target_ = 18.0f;
+    f32 elevation_target_ = 18.0f; // target altitude above its air floor, from Physics.Elevation
+    f32 sub_elevation_ = 0.0f;
+    f32 dive_surface_speed_ = 1.0f; // Physics.DiveSurfaceSpeed
+    f32 heading_ = 0;
+    f32 pitch_ = 0;
+    f32 bank_angle_ = 0;
+    f32 current_airspeed_ = 0;
+    f32 nav_speed_ = 0;
+    f32 current_altitude_ = 0;
+    f32 max_airspeed_ = 0;
+    f32 turn_rate_rad_ = 0;
+    f32 accel_rate_ = 0;
+    f32 climb_rate_ = 5.0f;
+    f32 lift_velocity_ = 0.0f;
+    f32 lift_ground_ = 0.0f;
+    f32 transport_hover_height_ = 0.0f; // Air.TransportHoverHeight
+    f32 auto_land_time_ = 0.0f;         // Air.AutoLandTime
+    f32 start_turn_distance_ = 0.0f;    // Air.StartTurnDistance
+    Vector3 air_velocity_{};
+    Vector3 air_spin_{};
+    Vector3 aside_goal_{};
+    Vector3 tumble_torque_{};
+    Vector3 pickup_center_{};
+    Quaternion pickup_facing_{};
+    Vector3 beam_from_{};
+    Quaternion beam_from_orientation_{};
+    u32 lift_tick_ = 0;
+    u32 build_command_id_ = 0;
+    u32 sacrifice_order_ = 0;
+    u32 next_task_serial_ = 0;
+    u32 launch_index_ = 0;
+    u32 next_generic_ = 0;
+    u32 teleport_snap_ = 0;
+    u32 aborted_command_ = 0;
+    u32 attack_task_order_ = 0;
+    i32 script_task_result_ = 0;
+    i32 assist_rolloff_wait_ = 0;
+    i32 storage_slots_ = 0;
+    i32 generic_overflow_ = 0;
+    i32 retrieve_wait_ = 0;
+    i32 transport_class_ = 1;
+    i32 transport_capacity_ = 0;
+    i32 pickup_ticks_ = 0;
+    i32 beam_up_ticks_ = 0;
+    i32 ferry_index_ = 0;
+    int selection_priority_ = 1;
+    i32 docking_slots_ = 0;
+    u16 intel_present_mask_ = 0;
+    u16 intel_enabled_mask_ = 0;
+    u16 script_bits_ = 0; // 9 toggle bits (0-8)
+    u16 toggle_caps_bits_ = 0;
+    u16 original_toggle_caps_bits_ = 0;
+    mutable u8 target_grid_army_slot_ = 0;
+    u8 vet_level_ = 0;
+    u8 terrain_type_ = 0; // Moho's CurrentTerrainType
+    MotionHorz motion_horz_ = MotionHorz::Stopped;
+    CommonMove common_move_ = CommonMove::None;
+    MotionTurn motion_turn_ = MotionTurn::Straight;
+    MotionTurn motion_turn_next_ = MotionTurn::Straight;
+    RetrievePhase retrieve_phase_ = RetrievePhase::None;
+    PickupPhase pickup_phase_ = PickupPhase::None;
+    FerryPhase ferry_phase_ = FerryPhase::Load;
+    VertMotion vert_motion_ = VertMotion::None;
+    MotionState motion_state_ = MotionState::None;
+    // Densely packed 1-byte boolean flags (eliminates ~200 B of inter-field alignment padding).
+    bool dying_ = false;
+    bool needs_kill_cleanup_ = false;
+    bool transferred_ = false;
+    bool is_being_built_ = false;
+    bool immobile_ = false;
+    bool paused_ = false;
+    bool busy_ = false;
+    bool block_command_queue_ = false;
+    bool can_take_damage_ = true;
+    bool can_be_killed_ = true;
+    bool cloaked_ = false;
+    bool radar_stealth_ = false;
+    bool sonar_stealth_ = false;
+    bool auto_mode_ = false;
+    bool repeat_queue_ = false;
+    bool auto_surface_mode_ = false;
+    bool auto_overcharge_ = false;
+    bool overcharge_paused_ = false;
+    bool overcharge_armed_ = false;
+    bool attack_task_ = false;
+    bool nav_requested_ = false;
+    bool stepping_aside_ = false;
+    bool drove_ = false;
+    bool jostled_ = false;
+    bool pushed_ = false;
+    bool in_state_transition_ = false;
+    bool surface_collision_ = true;
+    bool stand_upright_ = false;
+    bool sink_lower_ = false;
+    bool using_alt_footprint_ = false;
+    bool force_alt_footprint_ = false;
+    bool slaved_turning_ = false;
+    bool turned_in_place_ = false;
+    bool need_unpack_ = false;
+    bool need_to_face_target_to_build_ = false;
+    bool builder_on_target_ = true;
+    bool arm_awaited_ = false;
+    bool reclaim_held_ = false;
+    bool capturable_ = true;
+    bool enhancing_ = false;
+    bool factory_assist_build_ = false;
+    bool build_released_with_order_ = false;
+    bool build_repairs_ = false;
+    bool silo_assist_renewed_ = false;
+    bool teleporting_ = false;
+    bool ferry_leg_set_ = false;
+    bool refuel_started_ = false;
+    bool dock_repair_asked_ = false;
+    bool holds_storage_ = false;
+    mutable bool in_storage_index_ = false; // transient: tracked in EntityRegistry::storage_units_
+    bool air_class_ = false;                // Transport.AirClass
+    bool lift_ground_set_ = false;
+    bool fly_in_water_ = false; // Air.FlyInWater
+    bool lifts_off_ = false;
+    mutable bool intel_states_cache_dirty_ = true;
+    bool has_painted_intel_ = false;
+    bool intel_dirty_ = true;
     bool pose_dirty_ = true;
     bool pose_order_dirty_ = true;
     bool has_builder_arm_ = false;
@@ -3073,245 +3384,52 @@ private:
     bool has_slaver_ = false;
     bool has_aim_manipulator_ = false;
     bool has_always_active_pose_ = false;
-    void update_pose();
-    /// CAniPoseBone::GetCompositeTransform: a bone composed down from our transform.
-    BonePose posed_bone(const BoneData& bd, i32 bone) const;
-    // Transport system
-    std::vector<EntityId> cargo_ids_; // entity IDs of units loaded on this transport
-    i32 storage_slots_ = 0;           // Transport.StorageSlots (M206q)
-    std::vector<EntityId> stored_ids_; // stored units, in the order they were stored
-    u32 launch_index_ = 0;            // the launch bone used last
-    // Landing on carriers (M206s): the units with a place reserved, the
-    // next generic point, and the queue's wait for the next pass round.
-    std::vector<EntityId> storage_reserved_;
-    u32 next_generic_ = 0;
-    i32 generic_overflow_ = 0;
-    // A carrier taking in aircraft ordered aboard (Moho's
-    // CUnitCarrierRetrieve): those it waits for, and where it is.
-    enum class RetrievePhase : u8 { None, Gather, Surface, Watch };
-    RetrievePhase retrieve_phase_ = RetrievePhase::None;
-    std::vector<EntityId> retrieve_ids_;
-    i32 retrieve_wait_ = 0;
-    // An aircraft landing on a carrier (Moho's CUnitCarrierLand): its place,
-    // the point it comes in from, and where it is.
-    enum class LandPhase : u8 { None, Approach, Hold, Descend };
-    struct CarrierLanding {
-        EntityId carrier{};
-        LandPhase phase = LandPhase::None;
-        StoragePlace place{};
-        Vector3 approach{};
-        i32 wait = 0;
-        bool glided = false;   // came near enough to glide the rest
-        bool deck_set = false; // its turn and the deck's height fixed
-    };
+
+    // --- Large inline subsystems & 8-byte aligned containers ---
+    f64 build_time_ = 0;        // target's Economy.BuildTime
+    f64 build_cost_mass_ = 0;   // target's Economy.BuildCostMass
+    f64 build_cost_energy_ = 0; // target's Economy.BuildCostEnergy
+    Navigator navigator_;
+    UnitEconomy economy_;
+    PaintedIntel painted_intel_{};
+    blueprints::UnitFootprints footprints_;
+    Drive drive_;
+    HoverPhysics hover_physics_;
+    LifeBar life_bar_;
+    StagingRules staging_rules_;
+    AirCombatRules air_combat_rules_;
+    AirCombatState air_combat_;
     CarrierLanding landing_;
-    EntityId transport_id_{};        // entity ID of transport this unit is on (0 = not loaded)
-    f32 speed_mult_ = 1.0f;          // speed multiplier (reduced when carrying cargo)
-    i32 transport_class_ = 1;        // cargo TransportClass (1=small, 2=medium, 3=large)
-    i32 transport_capacity_ = 0;     // transport Class1Capacity (max small slots)
-    TransportLayout transport_layout_;
-    std::unique_ptr<TransportSlots> transport_slots_;
-    // The blueprint's size and AverageDensity (Moho's defaults 1 and 0.49):
-    // a transport picks up its largest units first.
-    f32 size_x_ = 1.0f, size_y_ = 1.0f, size_z_ = 1.0f;
-    f32 average_density_ = 0.49f;
-    Vector3 inertia_tensor_{};
-    Vector3 motion_velocity_{}; ///< CUnitMotion's mVelocity, a tick's step
-    /// CUnitMotion's mPos: the node it last stood on, or where it coasted to, before the
-    /// ground snap; a node's velocity is the step from it.
-    Vector3 motion_pos_{};
-    Vector3 motion_target_{};
-    bool pushed_ = false;              ///< mIsBeingPushed
-    bool in_state_transition_ = false; ///< mInStateTransition
-    bool surface_collision_ = true;    ///< mProcessSurfaceCollision; a new CUnitMotion's is set
-    /// Give up slots whose unit is no longer aboard (it died, was taken off
-    /// the cargo list, or left), as Moho's TransportUnreserveUnattachedSpots.
-    void release_stale_slots(const EntityRegistry& registry);
-    // Veterancy
-    u8 vet_level_ = 0;
-    // Stats/telemetry
-    std::unordered_map<std::string, f64> stats_;
-    // Silo ammo counters
-    i32 nuke_silo_ammo_ = 0;
-    i32 tactical_silo_ammo_ = 0;
-    std::deque<bool> silo_orders_; // builds ordered, oldest first (true: a nuke)
-    SiloBuild silo_build_;
-    i32 silo_blocks_ = 0;
-    EntityId silo_assist_id_{};        // the silo a Guard lends its build power, Repairing it
-    bool silo_assist_renewed_ = false; // ...lent this tick
-    // Orders handed to the script (M206d): a teleport charging (and the snap
-    // count its warp will change), an OverCharge weapon switched on.
-    bool teleporting_ = false;
-    u32 teleport_snap_ = 0;
-    bool overcharge_armed_ = false;
-    // A transport's pickup (M206m): where it is in the order (holding for
-    // its units' orders, flying to them, coming down to its hover height,
-    // waiting while they board), the units it has given slots to that aren't
-    // aboard yet, their centre, and the ticks it has waited there.
-    enum class PickupPhase : u8 { None, Holding, Flying, Landing, Waiting };
-    PickupPhase pickup_phase_ = PickupPhase::None;
-    std::vector<EntityId> pickup_ids_;
-    std::vector<EntityId> pickup_called_;  ///< of pickup_ids_, those that have called it
-    std::vector<EntityId> load_requested_; ///< CUnitLoadUnits' mRequestedUnits, till its first tick
-    Vector3 pickup_center_{};
-    Quaternion pickup_facing_{};
-    i32 pickup_ticks_ = 0;
-    f32 transport_hover_height_ = 0.0f; // Air.TransportHoverHeight
-    f32 auto_land_time_ = 0.0f;         // Air.AutoLandTime
-    f32 start_turn_distance_ = 0.0f;    // Air.StartTurnDistance
-    IdleLanding idle_landing_;
     OrderReservation order_reservation_;
-    struct LandGoal {
-        bool held = false;
-        u32 order = 0;
-        Vector3 asked{};
-        Vector3 at{};
-        bool arrived = false;
-    };
     LandGoal land_goal_;
-    // A unit beaming up into its transport (M206m): ticks left of the 10,
-    // and where it started.
-    i32 beam_up_ticks_ = 0;
-    Vector3 beam_from_{};
-    Quaternion beam_from_orientation_{};
-    // A ferry's cycle (M206f, Moho's CUnitFerryTask): loading at its beacon,
-    // flying out along its route, unloading at its end, flying back; which
-    // route point it heads for, and whether that leg's path is asked for.
-    enum class FerryPhase : u8 { Load, Out, Unload, Back };
-    FerryPhase ferry_phase_ = FerryPhase::Load;
-    i32 ferry_index_ = 0;
-    bool ferry_leg_set_ = false;
-    EntityId ferry_for_{}; // the beacon the cycle runs from: a new route starts afresh
-    /// The beacon a ferry route loads at: the one a transport of its army
-    /// already keeps there, else a new one from AI.BeaconName. 0 without one.
-    EntityId ferry_beacon(SimContext& ctx, UnitCommand& head);
-    /// Fly a ferry leg toward `to`; true while under way.
-    bool ferry_fly(SimContext& ctx, const Vector3& to, bool through = false);
-    /// A teleport or an OverCharge whose order went unfinished: the script
-    /// hears OnFailedTeleport, or the weapon OnDisableWeapon.
-    void settle_interrupted_orders(lua_State* L);
-    bool end_gone_loading(SimContext& ctx);
-    bool end_gone_tasks(SimContext& ctx);
-    /// Take the missile under way off the silo: its request, the unit
-    /// state. The script hears nothing: it was not finished (the Yolona
-    /// Oss's tells a cancel by the state going without OnSiloBuildEnd).
-    void abandon_silo_build();
-    /// A finished missile: taken off the silo, then OnSiloBuildEnd and OnNukeArmed (before it
-    /// is stored, as in Moho's SiloTick).
-    void end_silo_build(lua_State* L);
-    f64 silo_blocks_progress(i32 blocks) const;
-    // Adjacency system
-    std::set<EntityId> adjacent_unit_ids_;
-    int selection_priority_ = 1;
-    f32 skirt_size_x_ = 0;
-    f32 skirt_size_z_ = 0;
-    f32 skirt_offset_x_ = 0;
-    f32 skirt_offset_z_ = 0;
-    // Movement multipliers
-    f32 accel_mult_ = 1.0f;
-    f32 turn_mult_ = 1.0f;
-    f32 break_off_distance_mult_ = 1.0f;
-    f32 break_off_trigger_mult_ = 1.0f;
-    // Fuel system
-    f32 fuel_ratio_ = -1.0f;     // -1 = no fuel system (sentinel)
-    f32 fuel_use_time_ = 0.0f;   // seconds of flight time
-    f32 fuel_recharge_rate_ = 0.0f; // Physics.FuelRechargeRate
-    /// Docked, it has heard OnStartRefueling (Moho's mHasDoneCallback).
-    bool refuel_started_ = false;
-    /// Docked and damaged, it asked its army for its repair last tick: the
-    /// heal comes from the next tick (Moho's economy request).
-    bool dock_repair_asked_ = false;
-    bool holds_storage_ = false;
-    mutable bool in_storage_index_ = false; // transient: tracked in EntityRegistry::storage_units_
-    bool air_class_ = false;     // Transport.AirClass
-    i32 docking_slots_ = 0;      // Transport.DockingSlots
-    StagingRules staging_rules_; // a staging platform's service
-    AirCombatRules air_combat_rules_; // a winged aircraft's attack runs
-    AirCombatState air_combat_;       // its attack run under way
-    // Air movement state
-    f32 heading_ = 0;            // yaw in radians
-    f32 pitch_ = 0;              // pitch in radians (visual only for dive/climb)
-    f32 bank_angle_ = 0;         // roll in radians (visual banking on turns)
-    f32 current_airspeed_ = 0;   // current speed (ramps toward max_airspeed_)
-    bool nav_requested_ = false;
-    bool stepping_aside_ = false; // on a walk step_aside began, to aside_goal_
-    Vector3 aside_goal_{};
-    AirCourse course_;
-    f32 nav_speed_ = 0;
-    f32 current_altitude_ = 0;   // actual Y offset above terrain
-    f32 max_airspeed_ = 0;       // from blueprint Air.MaxAirspeed (fallback: max_speed_)
-    f32 turn_rate_rad_ = 0;      // yaw rate rad/s, from Air.TurnSpeed (rad/s)
-    f32 accel_rate_ = 0;         // from Air.AccelerateRate (fallback: max_airspeed * 0.5)
-    f32 climb_rate_ = 5.0f;      // vertical speed limit (units/sec)
-    f32 lift_velocity_ = 0.0f;
-    Vector3 air_velocity_{};
-    Vector3 air_dv_{};
-    Vector3 air_spin_{};
-    Vector3 air_facing_{};
-    f32 lift_ground_ = 0.0f;
-    bool lift_ground_set_ = false;
-    u32 lift_tick_ = 0;
-    f32 elevation_target_ = 18.0f; // target altitude above its air floor, from Physics.Elevation
-    bool fly_in_water_ = false;    // Air.FlyInWater
-    // Diving and surfacing (M206o).
-    enum class VertMotion : u8 { None, Down, Up };
-    VertMotion vert_motion_ = VertMotion::None;
-    f32 sub_elevation_ = 0.0f;
-    f32 dive_surface_speed_ = 1.0f; // Physics.DiveSurfaceSpeed
-    Vector3 dive_lean_;
-    Vector3 recoil_impulse_;    ///< Moho's mRecoilImpulse
-    Vector3 body_tilt_;         ///< Moho's mBodyTiltOffset
-    f32 roll_damping_ = 0.5f;   // Physics.RollDamping
-    f32 roll_stability_ = 0.2f; // Physics.RollStability
+    ScriptTaskRun script_task_;
+    std::optional<std::pair<u32, CommandType>> noted_head_;
+    std::unordered_set<std::string> categories_;
+    std::vector<UnitCommand> rally_orders_; // see rally_orders()
+    std::vector<std::unique_ptr<Manipulator>> manipulators_;
+    std::vector<BonePose> pose_; // empty: the bind pose
+    std::vector<Manipulator*> pose_order_;
+    PoseLocals pose_locals_;
+    const BoneData* pose_bone_data_ = nullptr;
+    std::vector<EntityId> cargo_ids_;
+    std::vector<EntityId> stored_ids_;
+    std::vector<EntityId> storage_reserved_;
+    std::vector<EntityId> retrieve_ids_;
+    std::vector<EntityId> pickup_ids_;
+    std::vector<EntityId> pickup_called_;
+    std::vector<EntityId> load_requested_;
+    std::unique_ptr<TransportSlots> transport_slots_;
+    std::string build_order_;
+    std::string assist_pending_bp_;
     std::string vert_event_ = "Top";
-    // A killed aircraft's fall (step_dead_motion)
-    MotionState motion_state_ = MotionState::None;
-    Vector3 tumble_torque_{};
-    Vector3 velocity_{};
-    Vector3 tick_velocity_{};
-    Vector3 motion_step_{};
-    void set_motion_step(const Vector3& step);
-    void note_rally_unit_changed();
-    void note_jammer_changed();
-    // Misc flags
-    EntityId creator_id_{};
-    bool lifts_off_ = false;
-    /// The order running as its move was aborted (its command id, 0: none).
-    u32 aborted_command_ = 0;
-    /// An attack order's task runs (Moho's CUnitAttackTargetTask on the
-    /// unit's order thread): from the tick the order began, until it is gone
-    /// from the head of the queue (end_gone_attack). Its order's command id.
-    bool attack_task_ = false;
-    u32 attack_task_order_ = 0;
-    bool auto_overcharge_ = false;
-    bool overcharge_paused_ = false;
-    bool cloaked_ = false;
-    bool radar_stealth_ = false;
-    bool sonar_stealth_ = false;
-    bool auto_mode_ = false;
-    bool repeat_queue_ = false;
-    bool auto_surface_mode_ = false;
-    EntityId focus_entity_id_{};
-    // Damage/kill flags
-    bool can_take_damage_ = true;
-    bool can_be_killed_ = true;
-    EntityId last_attacker_id_{};
-    // Command caps (RULEUCC_* bitmask + lazy fallback for custom mod caps)
-    u32 command_caps_bits_ = 0;
-    u32 original_command_caps_bits_ = 0;
-    std::unique_ptr<std::unordered_set<std::string>> custom_command_caps_;
-    std::unique_ptr<std::unordered_set<std::string>> original_custom_command_caps_;
-    // Build restrictions
-    CategoryExpr build_restriction_;
-    f32 elevation_ = 0;
-    f32 blueprint_elevation_ = 0;
-    f32 blueprint_elevation_target_ = 18.0f;
-    bool dying_ = false;             ///< killed; see begin_dying
-    bool needs_kill_cleanup_ = false;
-    bool transferred_ = false;       ///< replaced; see set_transferred
-    // OnUnitBuilt callbacks (function + category filter)
-    std::vector<UnitBuiltCallback> on_unit_built_callbacks_;
-    // Build queue (factory production queue)
+
+    // --- Lazily-allocated cold sidecars (nullptr on standard mobile combat units) ---
+    std::unique_ptr<SiloCold> silo_;
+    std::unique_ptr<EnhanceCold> enhance_;
+    std::unique_ptr<StructureCold> structure_cold_;
+    mutable std::unique_ptr<RareLuaCold> rare_lua_;
+    std::unique_ptr<AirFlightCold> air_flight_;
+    std::unique_ptr<MotionFxCold> motion_fx_;
 };
 
 /// Whether a reclaim may start on `target` (Moho's Sim.cpp UNITCOMMAND_Reclaim

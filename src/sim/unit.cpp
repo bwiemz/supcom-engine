@@ -905,8 +905,9 @@ void Unit::abort_move() {
 
 Vector3 Unit::air_stop_point() const {
     Vector3 at = pending_position();
-    f32 vx = (air_velocity_.x - air_dv_.x * 0.5f) * 0.1f;
-    f32 vz = (air_velocity_.z - air_dv_.z * 0.5f) * 0.1f;
+    const Vector3 dv = air_flight_ ? air_flight_->air_dv : Vector3{};
+    f32 vx = (air_velocity_.x - dv.x * 0.5f) * 0.1f;
+    f32 vz = (air_velocity_.z - dv.z * 0.5f) * 0.1f;
     const f32 turn = air_turn_rate() * 0.1f;
     const f32 c = osc::dmath::cos(turn);
     const f32 s = osc::dmath::sin(turn);
@@ -944,7 +945,7 @@ void Unit::update_speed_through() {
 
 bool Unit::nav_update(f32 speed_cap) {
     nav_requested_ = true;
-    course_ = {};
+    if (air_flight_) air_flight_->course = {};
     nav_speed_ = speed_cap > 0 ? std::min(effective_speed(), speed_cap) : effective_speed();
     if (!is_air_unit() && nav_speed_ <= 0 && navigator_.is_moving() && !navigator_.moho_active()) {
         return false;
@@ -983,15 +984,19 @@ bool Unit::nav_step(f64 dt, const map::Terrain* terrain) {
 }
 
 void Unit::set_course(const AirCourse& course) {
-    course_ = course;
+    if (course.kind == AirCourse::Kind::None) {
+        if (air_flight_) air_flight_->course = {};
+    } else {
+        ensure_air_flight().course = course;
+    }
     nav_requested_ = false;
 }
 
 bool Unit::step_course(f64 dt, SimContext& ctx) {
-    const AirCourse course = std::exchange(course_, {});
-    if (course.kind == AirCourse::Kind::None) {
+    if (!air_flight_ || air_flight_->course.kind == AirCourse::Kind::None) {
         return nav_step(dt, ctx.terrain);
     }
+    const AirCourse course = std::exchange(air_flight_->course, {});
     navigator_.set_ended(false);
     if (transport_id_ || !ctx.sim) {
         return false;
@@ -1310,7 +1315,7 @@ void Unit::end_gone_orders(SimContext& ctx) {
 
 void Unit::tick_commands(f64 dt, SimContext& ctx) {
     nav_requested_ = false;
-    course_ = {};
+    if (air_flight_) air_flight_->course = {};
     if (destroyed()) {
         return;
     }
@@ -1527,8 +1532,8 @@ void Unit::take_step(f64 dt, SimContext& ctx) {
     common_move_ = CommonMove::None;
     const Vector3 from = pending_position();
     const u32 snaps = snap_serial();
-    const f32 crossing = layer_transition_ticks_;
-    const EntityId deck = raised_platform_id_;
+    const f32 crossing = motion_fx_ ? motion_fx_->layer_transition_ticks : 0.0f;
+    const EntityId deck = structure_cold_ ? structure_cold_->raised_platform_id : EntityId{};
     const bool meets = surface_collision_;
     find_raised_platform();
     const bool goes_on = motion_tick(dt, ctx);
@@ -1536,7 +1541,11 @@ void Unit::take_step(f64 dt, SimContext& ctx) {
         return;
     }
     if (!meets && pending_position().x == from.x && pending_position().z == from.z) {
-        raised_platform_id_ = deck;
+        if (deck) {
+            ensure_structure_cold().raised_platform_id = deck;
+        } else if (structure_cold_) {
+            structure_cold_->raised_platform_id = EntityId{};
+        }
     }
     if (goes_on && ctx.sim) {
         tick_hover(ctx.terrain, ctx.sim->tick_count(), ctx.sim->random(), ctx.sim->moho_pathing(),
@@ -1544,7 +1553,8 @@ void Unit::take_step(f64 dt, SimContext& ctx) {
     }
     const bool crossed = crossing != 0.0f || in_layer_transition();
     if (crossed) {
-        set_motion_step(layer_transition_step_); // its velocity, kept while it crosses
+        set_motion_step(motion_fx_ ? motion_fx_->layer_transition_step
+                                   : Vector3{}); // its velocity, kept while it crosses
     } else if (ctx.sim && ctx.sim->moho_pathing() && !can_fly() &&
                (!drove_ || navigator_.drove_moho())) {
         if (snap_serial() == snaps) {
@@ -1819,7 +1829,8 @@ bool Unit::motion_tick(f64 dt, SimContext& ctx) {
 }
 
 void Unit::tick_silo(f64 dt, SimContext& ctx) {
-    if (is_being_built() || !(silo_building() || !silo_orders_.empty() || auto_mode_)) {
+    if (is_being_built() ||
+        !(silo_building() || (silo_ && !silo_->silo_orders.empty()) || auto_mode_)) {
         return;
     }
     // A missile asks through a request of its own (Moho's CAiSiloBuildImpl).
@@ -2762,25 +2773,32 @@ bool Unit::start_repair(const UnitCommand& cmd, EntityRegistry& registry,
 
     // Its blueprint's BuildTime/BuildCostMass/BuildCostEnergy
     const BuildEconomy costs = blueprint_build_economy(L, target_unit->unit_id());
-    repair_build_time_ = costs.time;
-    repair_cost_mass_ = costs.mass;
-    repair_cost_energy_ = costs.energy;
-
-    if (repair_build_time_ <= 0) return false;
+    if (costs.time <= 0) {
+        if (structure_cold_) {
+            structure_cold_->repair_build_time = costs.time;
+            structure_cold_->repair_cost_mass = costs.mass;
+            structure_cold_->repair_cost_energy = costs.energy;
+        }
+        return false;
+    }
+    auto& sc = ensure_structure_cold();
+    sc.repair_build_time = costs.time;
+    sc.repair_cost_mass = costs.mass;
+    sc.repair_cost_energy = costs.energy;
 
     repair_target_id_ = cmd.target_id;
-    repair_inherits_work_ = enhancing;
+    sc.repair_inherits_work = enhancing;
 
     // Set economy consumption (same formula as build)
     economy_.consumption_mass =
-        repair_cost_mass_ * static_cast<f64>(build_rate_) / repair_build_time_;
+        sc.repair_cost_mass * static_cast<f64>(build_rate_) / sc.repair_build_time;
     economy_.consumption_energy =
-        repair_cost_energy_ * static_cast<f64>(build_rate_) / repair_build_time_;
+        sc.repair_cost_energy * static_cast<f64>(build_rate_) / sc.repair_build_time;
     economy_.consumption_active = true;
 
     spdlog::info("start_repair: entity #{} repairing #{} "
                  "(BuildTime={:.0f} BuildRate={:.1f})",
-                 entity_id(), cmd.target_id, repair_build_time_, build_rate_);
+                 entity_id(), cmd.target_id, sc.repair_build_time, build_rate_);
 
     {
         const Vector3 at = target->position();
@@ -2832,7 +2850,8 @@ bool Unit::progress_repair(f64 dt, EntityRegistry& registry, lua_State* L,
         return false;
     }
 
-    if (repair_build_time_ <= 0) {
+    const f64 repair_build_time = structure_cold_ ? structure_cold_->repair_build_time : 0.0;
+    if (repair_build_time <= 0) {
         stop_repairing(L, registry);
         return false;
     }
@@ -2865,7 +2884,7 @@ bool Unit::progress_repair(f64 dt, EntityRegistry& registry, lua_State* L,
     }
 
     // heal_per_tick = (build_rate / build_time) * max_health * dt * efficiency
-    f32 heal_rate = build_rate_ / static_cast<f32>(repair_build_time_);
+    f32 heal_rate = build_rate_ / static_cast<f32>(repair_build_time);
     f32 heal_amount = heal_rate * target->max_health() * static_cast<f32>(dt) * efficiency;
 
     // Moho's CBuildTaskHelper::UpdateWorkProgress: a SHIELD unit's focus entity is its bubble.
@@ -2907,7 +2926,7 @@ bool Unit::progress_repair(f64 dt, EntityRegistry& registry, lua_State* L,
 
     if ((new_health >= target->max_health() &&
          (!bubble || bubble->health() >= bubble->max_health())) ||
-        repair_inherits_work_) {
+        repair_inherits_work()) {
         spdlog::info("repair complete: entity #{} finished repairing #{}",
                      entity_id(), repair_target_id_);
         stop_repairing(L, registry);
@@ -2921,10 +2940,12 @@ void Unit::stop_repairing(lua_State* L, EntityRegistry& registry) {
 
     // Zero repair state BEFORE lua_pcall to prevent re-entrant double-callback
     repair_target_id_ = EntityId();
-    repair_build_time_ = 0;
-    repair_cost_mass_ = 0;
-    repair_cost_energy_ = 0;
-    repair_inherits_work_ = false;
+    if (structure_cold_) {
+        structure_cold_->repair_build_time = 0;
+        structure_cold_->repair_cost_mass = 0;
+        structure_cold_->repair_cost_energy = 0;
+        structure_cold_->repair_inherits_work = false;
+    }
 
     // Clear economy drain
     economy_.consumption_mass = 0;
@@ -3175,35 +3196,38 @@ void Unit::stop_capturing(lua_State* L, EntityRegistry& registry) {
 // --- Stats/telemetry system ---
 
 void Unit::set_stat(const std::string& key, f64 value) {
-    stats_[key] = value;
+    ensure_rare_lua().stats[key] = value;
 }
 
 f64 Unit::get_stat(const std::string& key, f64 default_val) const {
-    auto it = stats_.find(key);
-    return (it != stats_.end()) ? it->second : default_val;
+    if (!rare_lua_) return default_val;
+    auto it = rare_lua_->stats.find(key);
+    return (it != rare_lua_->stats.end()) ? it->second : default_val;
 }
 
 bool Unit::has_stat(const std::string& key) const {
-    return stats_.count(key) > 0;
+    return rare_lua_ && rare_lua_->stats.count(key) > 0;
 }
 
 // --- Enhancement system ---
 
 bool Unit::has_enhancement(const std::string& enh) const {
-    for (auto& [slot, name] : enhancements_) {
+    if (!enhance_) return false;
+    for (const auto& [slot, name] : enhance_->enhancements) {
         if (name == enh) return true;
     }
     return false;
 }
 
 void Unit::add_enhancement(const std::string& slot, const std::string& enh) {
-    enhancements_[slot] = enh;
+    ensure_enhance().enhancements[slot] = enh;
 }
 
 void Unit::remove_enhancement(const std::string& enh) {
-    for (auto it = enhancements_.begin(); it != enhancements_.end(); ++it) {
+    if (!enhance_) return;
+    for (auto it = enhance_->enhancements.begin(); it != enhance_->enhancements.end(); ++it) {
         if (it->second == enh) {
-            enhancements_.erase(it);
+            enhance_->enhancements.erase(it);
             return;
         }
     }
@@ -3211,8 +3235,9 @@ void Unit::remove_enhancement(const std::string& enh) {
 
 bool Unit::start_enhance(const UnitCommand& cmd, lua_State* L,
                          const blueprints::BlueprintStore* store) {
-    enhance_name_ = cmd.blueprint_id;
-    enhance_slot_.clear();
+    auto& enh = ensure_enhance();
+    enh.enhance_name = cmd.blueprint_id;
+    enh.enhance_slot.clear();
 
     // Read the enhancement from Blueprint.Enhancements[name]
     f64 enh_build_time = 0, enh_cost_mass = 0, enh_cost_energy = 0;
@@ -3225,7 +3250,7 @@ bool Unit::start_enhance(const UnitCommand& cmd, lua_State* L,
             lua_pushstring(L, "Enhancements");
             lua_gettable(L, -2);
             if (lua_istable(L, -1)) {
-                lua_pushstring(L, enhance_name_.c_str());
+                lua_pushstring(L, enh.enhance_name.c_str());
                 lua_gettable(L, -2);
                 if (lua_istable(L, -1)) {
                     lua_pushstring(L, "BuildTime");
@@ -3245,8 +3270,7 @@ bool Unit::start_enhance(const UnitCommand& cmd, lua_State* L,
 
                     lua_pushstring(L, "Slot");
                     lua_gettable(L, -2);
-                    if (lua_type(L, -1) == LUA_TSTRING)
-                        enhance_slot_ = lua_tostring(L, -1);
+                    if (lua_type(L, -1) == LUA_TSTRING) enh.enhance_slot = lua_tostring(L, -1);
                     lua_pop(L, 1);
                 }
                 lua_pop(L, 1); // enh entry
@@ -3259,19 +3283,19 @@ bool Unit::start_enhance(const UnitCommand& cmd, lua_State* L,
     if (enh_build_time <= 0 || build_rate_ <= 0) {
         spdlog::warn("start_enhance: invalid BuildTime ({}) or BuildRate ({}) "
                      "for enhancement '{}' on entity #{}",
-                     enh_build_time, build_rate_, enhance_name_, entity_id());
-        enhance_name_.clear();
+                     enh_build_time, build_rate_, enh.enhance_name, entity_id());
+        enh.enhance_name.clear();
         return false;
     }
 
-    enhance_build_time_ = enh_build_time;
+    enh.enhance_build_time = enh_build_time;
     work_progress_ = 0.0f;
 
     // Set economy drain
     economy_.consumption_mass =
-        enh_cost_mass * static_cast<f64>(build_rate_) / enhance_build_time_;
+        enh_cost_mass * static_cast<f64>(build_rate_) / enh.enhance_build_time;
     economy_.consumption_energy =
-        enh_cost_energy * static_cast<f64>(build_rate_) / enhance_build_time_;
+        enh_cost_energy * static_cast<f64>(build_rate_) / enh.enhance_build_time;
     economy_.consumption_active = true;
     set_unit_state("Upgrading", true);
 
@@ -3283,7 +3307,7 @@ bool Unit::start_enhance(const UnitCommand& cmd, lua_State* L,
         lua_gettable(L, self_tbl);
         if (lua_isfunction(L, -1)) {
             lua_pushvalue(L, self_tbl); // self
-            lua_pushstring(L, enhance_name_.c_str());
+            lua_pushstring(L, enh.enhance_name.c_str());
             if (lua_pcall(L, 2, 0, 0) != 0) {
                 spdlog::warn("OnWorkBegin error: {}", lua_tostring(L, -1));
                 lua_pop(L, 1);
@@ -3293,8 +3317,8 @@ bool Unit::start_enhance(const UnitCommand& cmd, lua_State* L,
                 economy_.consumption_energy = 0;
                 economy_.consumption_active = false;
                 set_unit_state("Upgrading", false);
-                enhance_build_time_ = 0;
-                enhance_name_.clear();
+                enh.enhance_build_time = 0;
+                enh.enhance_name.clear();
                 return false;
             }
         } else {
@@ -3306,13 +3330,13 @@ bool Unit::start_enhance(const UnitCommand& cmd, lua_State* L,
     enhancing_ = true;
     spdlog::info("start_enhance: entity #{} enhancing '{}' "
                  "(BuildTime={:.0f} BuildRate={:.1f} CostMass={:.0f} CostEnergy={:.0f})",
-                 entity_id(), enhance_name_, enhance_build_time_, build_rate_,
-                 enh_cost_mass, enh_cost_energy);
+                 entity_id(), enh.enhance_name, enh.enhance_build_time, build_rate_, enh_cost_mass,
+                 enh_cost_energy);
     return true;
 }
 
 bool Unit::progress_enhance(f64 dt, lua_State* L, f32 efficiency) {
-    if (enhance_build_time_ <= 0 || build_rate_ <= 0) {
+    if (!enhance_ || enhance_->enhance_build_time <= 0 || build_rate_ <= 0) {
         cancel_enhance(L);
         return false;
     }
@@ -3320,8 +3344,10 @@ bool Unit::progress_enhance(f64 dt, lua_State* L, f32 efficiency) {
         return true;
     }
 
-    work_progress_ = std::min(1.0f, work_progress_ + static_cast<f32>(
-        static_cast<f64>(build_rate_) / enhance_build_time_ * dt) * efficiency);
+    work_progress_ =
+        std::min(1.0f, work_progress_ + static_cast<f32>(static_cast<f64>(build_rate_) /
+                                                         enhance_->enhance_build_time * dt) *
+                                            efficiency);
 
     // Update WorkProgress on Lua table
     if (lua_table_ref() >= 0) {
@@ -3340,6 +3366,7 @@ bool Unit::progress_enhance(f64 dt, lua_State* L, f32 efficiency) {
 }
 
 void Unit::finish_enhance(lua_State* L) {
+    auto& enh = ensure_enhance();
     work_progress_ = 1.0f;
 
     // Clear economy drain
@@ -3355,7 +3382,7 @@ void Unit::finish_enhance(lua_State* L) {
         lua_gettable(L, self_tbl);
         if (lua_isfunction(L, -1)) {
             lua_pushvalue(L, self_tbl); // self
-            lua_pushstring(L, enhance_name_.c_str());
+            lua_pushstring(L, enh.enhance_name.c_str());
             if (lua_pcall(L, 2, 0, 0) != 0) {
                 spdlog::warn("OnWorkEnd error: {}", lua_tostring(L, -1));
                 lua_pop(L, 1);
@@ -3367,27 +3394,27 @@ void Unit::finish_enhance(lua_State* L) {
     }
 
     // Also add to the C++ enhancement map (slot read in start_enhance)
-    if (!enhance_slot_.empty()) enhancements_[enhance_slot_] = enhance_name_;
+    if (!enh.enhance_slot.empty()) enh.enhancements[enh.enhance_slot] = enh.enhance_name;
 
-    spdlog::info("finish_enhance: entity #{} completed enhancement '{}'",
-                 entity_id(), enhance_name_);
+    spdlog::info("finish_enhance: entity #{} completed enhancement '{}'", entity_id(),
+                 enh.enhance_name);
     enhancing_ = false;
     set_unit_state("Upgrading", false);
-    enhance_build_time_ = 0;
+    enh.enhance_build_time = 0;
     work_progress_ = 0.0f;
-    enhance_name_.clear();
+    enh.enhance_name.clear();
 }
 
 void Unit::cancel_enhance(lua_State* L) {
     // Call self:OnWorkFail(enhancement_name)
-    if (lua_table_ref() >= 0 && !enhance_name_.empty()) {
+    if (lua_table_ref() >= 0 && enhance_ && !enhance_->enhance_name.empty()) {
         lua_rawgeti(L, LUA_REGISTRYINDEX, lua_table_ref());
         int self_tbl = lua_gettop(L);
         lua_pushstring(L, "OnWorkFail");
         lua_gettable(L, self_tbl);
         if (lua_isfunction(L, -1)) {
             lua_pushvalue(L, self_tbl);
-            lua_pushstring(L, enhance_name_.c_str());
+            lua_pushstring(L, enhance_->enhance_name.c_str());
             if (lua_pcall(L, 2, 0, 0) != 0) {
                 spdlog::warn("OnWorkFail error: {}", lua_tostring(L, -1));
                 lua_pop(L, 1);
@@ -3405,9 +3432,11 @@ void Unit::cancel_enhance(lua_State* L) {
 
     enhancing_ = false;
     set_unit_state("Upgrading", false);
-    enhance_build_time_ = 0;
     work_progress_ = 0.0f;
-    enhance_name_.clear();
+    if (enhance_) {
+        enhance_->enhance_build_time = 0;
+        enhance_->enhance_name.clear();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3418,18 +3447,18 @@ bool Unit::is_intel_enabled(std::string_view type) const {
     if (const auto t = find_unit_intel_type(type)) {
         return is_intel_enabled(*t);
     }
-    if (!custom_intel_states_) return false;
-    const auto it = custom_intel_states_->find(std::string(type));
-    return it != custom_intel_states_->end() && it->second.enabled;
+    if (!rare_lua_ || !rare_lua_->custom_intel_states) return false;
+    const auto it = rare_lua_->custom_intel_states->find(std::string(type));
+    return it != rare_lua_->custom_intel_states->end() && it->second.enabled;
 }
 
 f32 Unit::get_intel_radius(std::string_view type) const {
     if (const auto t = find_unit_intel_type(type)) {
         return get_intel_radius(*t);
     }
-    if (!custom_intel_states_) return 0.0f;
-    const auto it = custom_intel_states_->find(std::string(type));
-    return it != custom_intel_states_->end() ? it->second.radius : 0.0f;
+    if (!rare_lua_ || !rare_lua_->custom_intel_states) return 0.0f;
+    const auto it = rare_lua_->custom_intel_states->find(std::string(type));
+    return it != rare_lua_->custom_intel_states->end() ? it->second.radius : 0.0f;
 }
 
 void Unit::init_intel(std::string_view type, f32 radius) {
@@ -3449,10 +3478,11 @@ void Unit::init_intel(std::string_view type, f32 radius) {
         }
         if (idx < kIntelSources) intel_dirty_ = true;
     } else {
-        if (!custom_intel_states_) {
-            custom_intel_states_ = std::make_unique<std::unordered_map<std::string, IntelState>>();
+        auto& custom = ensure_rare_lua().custom_intel_states;
+        if (!custom) {
+            custom = std::make_unique<std::unordered_map<std::string, IntelState>>();
         }
-        (*custom_intel_states_)[std::string(type)] = IntelState{radius, false};
+        (*custom)[std::string(type)] = IntelState{radius, false};
     }
     intel_states_cache_dirty_ = true;
 }
@@ -3467,11 +3497,11 @@ void Unit::add_intel(std::string_view type, f32 radius) {
         intel_radii_[idx] = radius;
         if (idx < kIntelSources) intel_dirty_ = true;
     } else {
-        if (!custom_intel_states_) {
-            custom_intel_states_ = std::make_unique<std::unordered_map<std::string, IntelState>>();
+        auto& custom = ensure_rare_lua().custom_intel_states;
+        if (!custom) {
+            custom = std::make_unique<std::unordered_map<std::string, IntelState>>();
         }
-        if (!custom_intel_states_->try_emplace(std::string(type), IntelState{radius, false})
-                 .second) {
+        if (!custom->try_emplace(std::string(type), IntelState{radius, false}).second) {
             return;
         }
     }
@@ -3495,9 +3525,9 @@ void Unit::enable_intel(std::string_view type) {
         intel_states_cache_dirty_ = true;
         return;
     }
-    if (!custom_intel_states_) return;
-    const auto it = custom_intel_states_->find(std::string(type));
-    if (it == custom_intel_states_->end()) return;
+    if (!rare_lua_ || !rare_lua_->custom_intel_states) return;
+    const auto it = rare_lua_->custom_intel_states->find(std::string(type));
+    if (it == rare_lua_->custom_intel_states->end()) return;
     it->second.enabled = true;
     intel_states_cache_dirty_ = true;
 }
@@ -3520,9 +3550,9 @@ void Unit::disable_intel(std::string_view type) {
         }
         return;
     }
-    if (!custom_intel_states_) return;
-    const auto it = custom_intel_states_->find(std::string(type));
-    if (it != custom_intel_states_->end()) {
+    if (!rare_lua_ || !rare_lua_->custom_intel_states) return;
+    const auto it = rare_lua_->custom_intel_states->find(std::string(type));
+    if (it != rare_lua_->custom_intel_states->end()) {
         it->second.enabled = false;
         intel_states_cache_dirty_ = true;
     }
@@ -3556,42 +3586,44 @@ void Unit::set_intel_radius(std::string_view type, f32 radius) {
         intel_radii_[idx] = radius;
         if (idx < kIntelSources) intel_dirty_ = true;
     } else {
-        if (!custom_intel_states_) {
-            custom_intel_states_ = std::make_unique<std::unordered_map<std::string, IntelState>>();
+        auto& custom = ensure_rare_lua().custom_intel_states;
+        if (!custom) {
+            custom = std::make_unique<std::unordered_map<std::string, IntelState>>();
         }
-        (*custom_intel_states_)[std::string(type)].radius = radius;
+        (*custom)[std::string(type)].radius = radius;
     }
     intel_states_cache_dirty_ = true;
 }
 
 const std::unordered_map<std::string, IntelState>& Unit::intel_states() const {
-    if (intel_present_mask_ == 0 && (!custom_intel_states_ || custom_intel_states_->empty())) {
+    const auto* custom = rare_lua_ ? rare_lua_->custom_intel_states.get() : nullptr;
+    if (intel_present_mask_ == 0 && (!custom || custom->empty())) {
         static const std::unordered_map<std::string, IntelState> kEmpty;
         return kEmpty;
     }
-    if (intel_states_cache_dirty_) {
-        if (!intel_states_cache_) {
-            intel_states_cache_ = std::make_unique<std::unordered_map<std::string, IntelState>>();
+    auto& cache = ensure_rare_lua().intel_states_cache;
+    if (intel_states_cache_dirty_ || !cache) {
+        if (!cache) {
+            cache = std::make_unique<std::unordered_map<std::string, IntelState>>();
         } else {
-            intel_states_cache_->clear();
+            cache->clear();
         }
         u16 mask = intel_present_mask_;
         while (mask != 0) {
             const auto idx = static_cast<size_t>(std::countr_zero(mask));
             const u16 bit = static_cast<u16>(1u << idx);
-            intel_states_cache_->emplace(
-                kUnitIntelNames[idx],
-                IntelState{intel_radii_[idx], (intel_enabled_mask_ & bit) != 0});
+            cache->emplace(kUnitIntelNames[idx],
+                           IntelState{intel_radii_[idx], (intel_enabled_mask_ & bit) != 0});
             mask = static_cast<u16>(mask & (mask - 1));
         }
-        if (custom_intel_states_) {
-            for (const auto& [k, v] : *custom_intel_states_) {
-                intel_states_cache_->emplace(k, v);
+        if (rare_lua_->custom_intel_states) {
+            for (const auto& [k, v] : *rare_lua_->custom_intel_states) {
+                cache->emplace(k, v);
             }
         }
         intel_states_cache_dirty_ = false;
     }
-    return *intel_states_cache_;
+    return *cache;
 }
 
 // ---------------------------------------------------------------------------
@@ -3599,8 +3631,11 @@ const std::unordered_map<std::string, IntelState>& Unit::intel_states() const {
 // ---------------------------------------------------------------------------
 
 TransportSlots* Unit::transport_slots() {
-    if (!transport_slots_ && bone_data())
-        transport_slots_ = std::make_unique<TransportSlots>(*bone_data(), transport_layout_);
+    if (!transport_slots_ && bone_data()) {
+        const TransportLayout layout =
+            structure_cold_ ? structure_cold_->transport_layout : TransportLayout{};
+        transport_slots_ = std::make_unique<TransportSlots>(*bone_data(), layout);
+    }
     return transport_slots_.get();
 }
 
@@ -3718,7 +3753,10 @@ f32 Unit::lift_steer(f32 want, bool winged, const map::Terrain* terrain) const {
 }
 
 void Unit::set_lift_velocity(f32 v) {
-    air_dv_.y = v - lift_velocity_;
+    const f32 dy = v - lift_velocity_;
+    if (air_flight_ || dy != 0.0f) {
+        ensure_air_flight().air_dv.y = dy;
+    }
     lift_velocity_ = v;
 }
 
@@ -4384,9 +4422,11 @@ Unit::GroundStance Unit::snap_stance(const map::Terrain* terrain, f32 x, f32 z,
         y += elevation_;
         // The tilt is added to the normal first, the wobble to that sum (SnapToGround,
         // 0x006C1C15).
-        normal.x = (hover_tilt_.x + normal.x) + wobble_offset_.x;
-        normal.y = (hover_tilt_.y + normal.y) + wobble_offset_.y;
-        normal.z = (hover_tilt_.z + normal.z) + wobble_offset_.z;
+        if (motion_fx_) {
+            normal.x = (motion_fx_->hover_tilt.x + normal.x) + motion_fx_->wobble_offset.x;
+            normal.y = (motion_fx_->hover_tilt.y + normal.y) + motion_fx_->wobble_offset.y;
+            normal.z = (motion_fx_->hover_tilt.z + normal.z) + motion_fx_->wobble_offset.z;
+        }
     }
     // Moho's MoveTo normalizes the orientation SnapToGround tilted (faf-re CUnitMotion.cpp).
     const Quaternion tilted = tilt_to(facing, normal);
@@ -4418,25 +4458,26 @@ void Unit::tick_hover(const map::Terrain* terrain, u32 tick, SimRandom& random, 
     const Vector3& accel = motion_accel_;
 
     const HoverPhysics& h = hover_physics_;
+    auto& fx = ensure_motion_fx();
     const f32 bank = h.max_acceleration > 0 ? h.banking_slope / h.max_acceleration : 0.0f;
-    hover_tilt_.x = hover_tilt_.x * 0.8f + accel.x * 10.0f * bank * 0.2f;
-    hover_tilt_.y = hover_tilt_.y * 0.8f;
-    hover_tilt_.z = hover_tilt_.z * 0.8f + accel.z * 10.0f * bank * 0.2f;
+    fx.hover_tilt.x = fx.hover_tilt.x * 0.8f + accel.x * 10.0f * bank * 0.2f;
+    fx.hover_tilt.y = fx.hover_tilt.y * 0.8f;
+    fx.hover_tilt.z = fx.hover_tilt.z * 0.8f + accel.z * 10.0f * bank * 0.2f;
 
     if (tick % 5 == 0) {
-        wobble_target_.x = random.range(-h.wobble_factor, h.wobble_factor);
-        wobble_target_.z = random.range(-h.wobble_factor, h.wobble_factor);
+        fx.wobble_target.x = random.range(-h.wobble_factor, h.wobble_factor);
+        fx.wobble_target.z = random.range(-h.wobble_factor, h.wobble_factor);
     }
-    Vector3 push{wobble_target_.x - wobble_offset_.x, wobble_target_.y - wobble_offset_.y,
-                 wobble_target_.z - wobble_offset_.z};
+    Vector3 push{fx.wobble_target.x - fx.wobble_offset.x, fx.wobble_target.y - fx.wobble_offset.y,
+                 fx.wobble_target.z - fx.wobble_offset.z};
     limit_length(push, h.wobble_speed * 0.1f);
-    wobble_velocity_.x += push.x;
-    wobble_velocity_.y += push.y;
-    wobble_velocity_.z += push.z;
-    limit_length(wobble_velocity_, h.wobble_speed);
-    wobble_offset_.x = wobble_offset_.x * 0.98f + wobble_velocity_.x;
-    wobble_offset_.y = wobble_offset_.y * 0.98f + wobble_velocity_.y;
-    wobble_offset_.z = wobble_offset_.z * 0.98f + wobble_velocity_.z;
+    fx.wobble_velocity.x += push.x;
+    fx.wobble_velocity.y += push.y;
+    fx.wobble_velocity.z += push.z;
+    limit_length(fx.wobble_velocity, h.wobble_speed);
+    fx.wobble_offset.x = fx.wobble_offset.x * 0.98f + fx.wobble_velocity.x;
+    fx.wobble_offset.y = fx.wobble_offset.y * 0.98f + fx.wobble_velocity.y;
+    fx.wobble_offset.z = fx.wobble_offset.z * 0.98f + fx.wobble_velocity.z;
 
     if (terrain && (!teleporting_ || surface_collision)) {
         // With Moho pathing the tilt is left for MoveTo to normalize, once, after it.
@@ -4456,28 +4497,34 @@ void Unit::stand_on_ground(const map::Terrain* terrain, Vector3 at, const Quater
 
 const Unit* Unit::raised_platform() const {
     const EntityRegistry* registry = this->registry();
-    if (!registry || !raised_platform_id_) {
+    if (!registry || !structure_cold_ || !structure_cold_->raised_platform_id) {
         return nullptr;
     }
-    const Entity* e = registry->find(raised_platform_id_);
+    const Entity* e = registry->find(structure_cold_->raised_platform_id);
     return e && e->is_unit() && !e->destroyed() ? static_cast<const Unit*>(e) : nullptr;
 }
 
 void Unit::find_raised_platform() {
-    raised_platform_id_ = EntityId();
+    if (!structure_cold_) {
+        return;
+    }
+    structure_cold_->raised_platform_id = EntityId();
+    if (structure_cold_->raised_platform_candidates.empty()) {
+        return;
+    }
     const EntityRegistry* registry = this->registry();
     if (!registry) {
         return;
     }
     const Vector3 at = position();
     f32 nearest_d2 = std::numeric_limits<f32>::infinity();
-    for (const EntityId id : raised_platform_candidates_) {
+    for (const EntityId id : structure_cold_->raised_platform_candidates) {
         const Entity* e = registry->find(id);
         if (!e || e->destroyed() || !e->is_unit()) {
             continue;
         }
         const auto& u = static_cast<const Unit&>(*e);
-        if (u.is_mobile() || u.raised_platforms_.empty()) {
+        if (u.is_mobile() || !u.has_raised_platforms()) {
             continue;
         }
         const Vector3 p = u.position();
@@ -4487,19 +4534,20 @@ void Unit::find_raised_platform() {
         const f32 d2 = (dx * dx + dz * dz) + dy * dy;
         if (d2 < nearest_d2) {
             nearest_d2 = d2;
-            raised_platform_id_ = id;
+            structure_cold_->raised_platform_id = id;
         }
     }
 }
 
 f32 Unit::raised_platform_height(f32 x, f32 z) const {
-    if (dying_) {
+    if (dying_ || !structure_cold_ || structure_cold_->raised_platforms.empty()) {
         return 0.0f;
     }
     const Vector3 at = position();
-    const size_t quads = raised_platforms_.size() / 12;
+    const auto& platforms = structure_cold_->raised_platforms;
+    const size_t quads = platforms.size() / 12;
     for (size_t i = 0; i < quads; ++i) {
-        const f32* q = &raised_platforms_[i * 12];
+        const f32* q = &platforms[i * 12];
         const f32 x0 = q[0] + at.x;
         const f32 z0 = q[1] + at.z;
         const f32 x1 = q[3] + at.x;
@@ -4585,26 +4633,29 @@ void Unit::update_current_layer(const map::Terrain* terrain, lua_State* L) {
 }
 
 void Unit::begin_layer_transition(const Vector3& to, const Quaternion& to_facing) {
-    layer_transition_ticks_ = 1.0f;
-    layer_transition_from_ = position();
-    layer_transition_from_facing_ = orientation();
-    layer_transition_to_ = to;
-    layer_transition_to_facing_ = to_facing;
+    auto& fx = ensure_motion_fx();
+    fx.layer_transition_ticks = 1.0f;
+    fx.layer_transition_from = position();
+    fx.layer_transition_from_facing = orientation();
+    fx.layer_transition_to = to;
+    fx.layer_transition_to_facing = to_facing;
     // Its motion's velocity is kept while it crosses (CalcMoveCommon returns before the move).
-    layer_transition_step_ = tick_velocity_;
+    fx.layer_transition_step = tick_velocity_;
 }
 
 void Unit::transition_between_layers() {
+    if (!motion_fx_) return;
+    auto& fx = *motion_fx_;
     // Linear in its place, the short way round in its facing, a tick at a time over the
     // duration's ticks, ending on the tick before the last.
     const f32 span = layer_transition_duration_ * 10.0f;
-    const f32 progress = layer_transition_ticks_ / span;
-    set_position(vec3_lerp(layer_transition_from_, layer_transition_to_, progress));
+    const f32 progress = fx.layer_transition_ticks / span;
+    set_position(vec3_lerp(fx.layer_transition_from, fx.layer_transition_to, progress));
     set_orientation(
-        quat_nlerp(layer_transition_from_facing_, layer_transition_to_facing_, progress));
-    layer_transition_ticks_ += 1.0f;
+        quat_nlerp(fx.layer_transition_from_facing, fx.layer_transition_to_facing, progress));
+    fx.layer_transition_ticks += 1.0f;
     surface_collision_ = false;
-    if (layer_transition_ticks_ >= span) layer_transition_ticks_ = 0.0f;
+    if (fx.layer_transition_ticks >= span) fx.layer_transition_ticks = 0.0f;
 }
 
 void Unit::update_terrain_type(const map::Terrain* terrain, const Vector3& at, lua_State* L) {
@@ -4640,7 +4691,8 @@ void Unit::update_terrain_type(const map::Terrain* terrain, const Vector3& at, l
 }
 
 void Unit::free_landing_reservation(SimState& sim) {
-    OccupancyRect& r = idle_landing_.reserved;
+    if (!air_flight_) return;
+    OccupancyRect& r = air_flight_->idle_landing.reserved;
     if (r.x1 > r.x0 && r.z1 > r.z0) sim.reserve_ground(r, false);
     r = {};
 }
@@ -4662,13 +4714,17 @@ void Unit::free_order_reservation(SimState* sim) {
 }
 
 const OccupancyRect& Unit::reserved_ground() const {
-    return order_reservation_.held ? order_reservation_.reserved : idle_landing_.reserved;
+    if (order_reservation_.held) return order_reservation_.reserved;
+    static const OccupancyRect kEmpty{};
+    return air_flight_ ? air_flight_->idle_landing.reserved : kEmpty;
 }
 
 void Unit::take_off(SimContext& ctx) {
     lifts_off_ = false;
-    idle_landing_.descending = false;
-    idle_landing_.idle_since = 0;
+    if (air_flight_) {
+        air_flight_->idle_landing.descending = false;
+        air_flight_->idle_landing.idle_since = 0;
+    }
     if (ctx.sim) free_landing_reservation(*ctx.sim);
     set_layer_with_callback("Air", ctx.L);
     if (destroyed() || !in_registry()) return;
@@ -4737,17 +4793,20 @@ bool Unit::tick_idle_landing(f64 dt, SimContext& ctx, bool flown) {
     if (!is_air_unit()) {
         return false;
     }
-    IdleLanding& land = idle_landing_;
     if (!command_queue_.empty() || navigator_.busy()) {
         // An order: no clock, no landing.
-        land.idle_since = 0;
-        if (land.descending) {
-            land.descending = false;
-            free_landing_reservation(sim);
-            set_unit_state("MovingDown", false);
+        if (air_flight_) {
+            IdleLanding& land = air_flight_->idle_landing;
+            land.idle_since = 0;
+            if (land.descending) {
+                land.descending = false;
+                free_landing_reservation(sim);
+                set_unit_state("MovingDown", false);
+            }
         }
         return false;
     }
+    IdleLanding& land = ensure_air_flight().idle_landing;
     const u32 now = sim.tick_count();
     if (land.idle_since == 0) {
         land.idle_since = now + 1;
@@ -4869,7 +4928,7 @@ void Unit::fly_unflown_tick(f64 dt, SimContext& ctx) {
 
 void Unit::rest_air_body() {
     air_velocity_ = {};
-    air_dv_ = {};
+    if (air_flight_) air_flight_->air_dv = {};
     air_spin_ = {};
     lift_velocity_ = 0.0f;
 }
@@ -4972,8 +5031,11 @@ void Unit::tick_dive(const map::Terrain* terrain, lua_State* L, bool moved, bool
         at.y = water + sub_elevation_;
         set_position(at);
     }
-    if (!can_fly() && !snaps_to_ground() &&
-        (moved || dived || dive_lean_.x * dive_lean_.x + dive_lean_.z * dive_lean_.z > 0.000001f)) {
+    const bool has_dive_lean =
+        motion_fx_ && motion_fx_->dive_lean.x * motion_fx_->dive_lean.x +
+                              motion_fx_->dive_lean.z * motion_fx_->dive_lean.z >
+                          0.000001f;
+    if (!can_fly() && !snaps_to_ground() && (moved || dived || has_dive_lean)) {
         const Quaternion tilted = tilt_to(pending_orientation(), dive_lean_normal(speed));
         set_orientation(normalize ? quat_normalized(tilted) : tilted);
     }
@@ -4992,24 +5054,29 @@ void Unit::add_recoil_impulse(const Vector3& impulse) {
         along = {forward.x * scale, forward.y * scale, forward.z * scale};
     }
     constexpr f32 kRecoilShare = 0.1f;
-    recoil_impulse_.x += (impulse.x - along.x) * kRecoilShare;
-    recoil_impulse_.y += (impulse.y - along.y) * kRecoilShare;
-    recoil_impulse_.z += (impulse.z - along.z) * kRecoilShare;
+    auto& fx = ensure_motion_fx();
+    fx.recoil_impulse.x += (impulse.x - along.x) * kRecoilShare;
+    fx.recoil_impulse.y += (impulse.y - along.y) * kRecoilShare;
+    fx.recoil_impulse.z += (impulse.z - along.z) * kRecoilShare;
 }
 
 Vector3 Unit::dive_lean_normal(f32 diving_speed) {
+    if (!motion_fx_ && vert_motion_ == VertMotion::None) {
+        return {0.0f, 1.0f, 0.0f};
+    }
+    auto& fx = ensure_motion_fx();
     // Its rock first: the recoil, damped, moves the tilt, which the hull's
     // stability pulls back on (0x006C1350). Neither tips it up or down.
-    body_tilt_.y = 0.0f;
-    recoil_impulse_.y = 0.0f;
-    const f32 damping = 1.0f - roll_damping_;
-    recoil_impulse_ = {recoil_impulse_.x * damping, recoil_impulse_.y * damping,
-                       recoil_impulse_.z * damping};
-    body_tilt_ = {body_tilt_.x + recoil_impulse_.x, body_tilt_.y + recoil_impulse_.y,
-                  body_tilt_.z + recoil_impulse_.z};
-    recoil_impulse_ = {recoil_impulse_.x - body_tilt_.x * roll_stability_,
-                       recoil_impulse_.y - body_tilt_.y * roll_stability_,
-                       recoil_impulse_.z - body_tilt_.z * roll_stability_};
+    fx.body_tilt.y = 0.0f;
+    fx.recoil_impulse.y = 0.0f;
+    const f32 damping = 1.0f - fx.roll_damping;
+    fx.recoil_impulse = {fx.recoil_impulse.x * damping, fx.recoil_impulse.y * damping,
+                         fx.recoil_impulse.z * damping};
+    fx.body_tilt = {fx.body_tilt.x + fx.recoil_impulse.x, fx.body_tilt.y + fx.recoil_impulse.y,
+                    fx.body_tilt.z + fx.recoil_impulse.z};
+    fx.recoil_impulse = {fx.recoil_impulse.x - fx.body_tilt.x * fx.roll_stability,
+                         fx.recoil_impulse.y - fx.body_tilt.y * fx.roll_stability,
+                         fx.recoil_impulse.z - fx.body_tilt.z * fx.roll_stability};
     Vector3 target;
     if (vert_motion_ != VertMotion::None) {
         const Quaternion& q = orientation();
@@ -5020,10 +5087,10 @@ Vector3 Unit::dive_lean_normal(f32 diving_speed) {
         target.x = (w2 * q.y + x2 * q.z) * diving_speed * scale;
         target.z = (1.0f - (y2 * q.y + x2 * q.x)) * diving_speed * scale;
     }
-    dive_lean_.x = target.x * 0.25f + dive_lean_.x * 0.75f;
-    dive_lean_.z = target.z * 0.25f + dive_lean_.z * 0.75f;
+    fx.dive_lean.x = target.x * 0.25f + fx.dive_lean.x * 0.75f;
+    fx.dive_lean.z = target.z * 0.25f + fx.dive_lean.z * 0.75f;
     return normalized(
-        {dive_lean_.x + body_tilt_.x, 1.0f + body_tilt_.y, dive_lean_.z + body_tilt_.z});
+        {fx.dive_lean.x + fx.body_tilt.x, 1.0f + fx.body_tilt.y, fx.dive_lean.z + fx.body_tilt.z});
 }
 
 void Unit::set_layer_with_callback(const std::string& new_layer, lua_State* L) {
@@ -5898,7 +5965,8 @@ i32 Unit::silo_max_storage(bool nuke) const {
 }
 
 i32 Unit::silo_build_count(bool nuke) const {
-    return static_cast<i32>(std::count(silo_orders_.begin(), silo_orders_.end(), nuke));
+    if (!silo_) return 0;
+    return static_cast<i32>(std::count(silo_->silo_orders.begin(), silo_->silo_orders.end(), nuke));
 }
 
 void Unit::update_silo(f64 dt, f32 efficiency, lua_State* L) {
@@ -5907,11 +5975,13 @@ void Unit::update_silo(f64 dt, f32 efficiency, lua_State* L) {
         if (paused_) return;
         // Ordered builds come first, oldest first (one for a kind the unit
         // can't build is dropped); in auto mode, then, a kind with room.
-        while (!silo_orders_.empty() && !silo_weapon(silo_orders_.front()))
-            silo_orders_.pop_front();
+        if (silo_) {
+            while (!silo_->silo_orders.empty() && !silo_weapon(silo_->silo_orders.front()))
+                silo_->silo_orders.pop_front();
+        }
         std::optional<bool> kind;
-        if (!silo_orders_.empty()) {
-            kind = silo_orders_.front();
+        if (silo_ && !silo_->silo_orders.empty()) {
+            kind = silo_->silo_orders.front();
         } else if (auto_mode_) {
             for (const bool nuke : {true, false}) {
                 if (silo_weapon(nuke) && silo_ammo(nuke) < silo_max_storage(nuke)) {
@@ -5926,11 +5996,12 @@ void Unit::update_silo(f64 dt, f32 efficiency, lua_State* L) {
         const MissileCost cost = missile_cost(L, weapon->projectile_bp_id);
         if (cost.build_time <= 0) {
             // Nothing to build: its projectile has no Economy.
-            if (!silo_orders_.empty()) silo_orders_.pop_front();
+            if (silo_ && !silo_->silo_orders.empty()) silo_->silo_orders.pop_front();
             return;
         }
-        silo_build_ = {weapon->weapon_index, *kind, 0.0, cost.build_time, cost.energy, cost.mass};
-        silo_build_.progress = silo_blocks_progress(std::exchange(silo_blocks_, 0));
+        auto& s = ensure_silo();
+        s.silo_build = {weapon->weapon_index, *kind, 0.0, cost.build_time, cost.energy, cost.mass};
+        s.silo_build.progress = silo_blocks_progress(std::exchange(s.silo_blocks, 0));
         set_unit_state("SiloBuildingAmmo", true);
         call_with_weapon(L, *this, "OnSiloBuildStart", *weapon);
         if (!silo_building()) {
@@ -5939,10 +6010,11 @@ void Unit::update_silo(f64 dt, f32 efficiency, lua_State* L) {
         // Its first block goes down next tick, once the economy has its
         // request.
     } else {
+        auto& s = *silo_;
         // Its weapon switched off: the missile is abandoned (the builds
         // ordered wait for a weapon; retail's scripts StopSiloBuild when an
         // enhancement removes one).
-        const auto index = static_cast<size_t>(silo_build_.weapon);
+        const auto index = static_cast<size_t>(s.silo_build.weapon);
         if (index >= weapons_.size() || !weapons_[index]->enabled) {
             abandon_silo_build();
             return;
@@ -5952,37 +6024,38 @@ void Unit::update_silo(f64 dt, f32 efficiency, lua_State* L) {
             economy_.silo_mass = 0;
             return;
         }
-        silo_build_.progress =
-            std::min(1.0, silo_build_.progress + static_cast<f64>(build_rate_) * dt /
-                                                     silo_build_.build_time * efficiency);
-        if (!is_building() && !enhancing_) work_progress_ = static_cast<f32>(silo_build_.progress);
+        s.silo_build.progress =
+            std::min(1.0, s.silo_build.progress + static_cast<f64>(build_rate_) * dt /
+                                                      s.silo_build.build_time * efficiency);
+        if (!is_building() && !enhancing_) work_progress_ = static_cast<f32>(s.silo_build.progress);
         // Done, allowing for the rounding of its blocks' sum.
-        if (silo_build_.progress >= 1.0 - 1e-9) {
+        if (s.silo_build.progress >= 1.0 - 1e-9) {
             // Done (Moho's SiloTick, SBS_Finish): its script hears OnSiloBuildEnd and OnNukeArmed,
             // then the missile goes into storage and the order it was for is met.
-            const bool nuke = silo_build_.nuke;
+            const bool nuke = s.silo_build.nuke;
             end_silo_build(L);
             give_silo_ammo(nuke, 1);
             spdlog::info("Silo: {} #{} built a {} missile ({} stored)", unit_id_, entity_id(),
                          nuke ? "nuclear" : "tactical", silo_ammo(nuke));
-            if (!silo_orders_.empty() && silo_orders_.front() == nuke) silo_orders_.pop_front();
+            if (silo_ && !silo_->silo_orders.empty() && silo_->silo_orders.front() == nuke)
+                silo_->silo_orders.pop_front();
             return;
         }
     }
-    if (paused_ || build_rate_ <= 0) return;
+    if (paused_ || build_rate_ <= 0 || !silo_) return;
     // What it asks of the economy: the missile's cost over its build time at
     // the unit's build rate, as adjacency adjusts it (the engine asks the
     // unit's script for its EnergyBuildAdjMod and MassBuildAdjMod).
-    const f64 per_second = static_cast<f64>(build_rate_) / silo_build_.build_time;
-    economy_.silo_energy =
-        silo_build_.energy * script_number(L, *this, "GetEnergyBuildAdjMod", 1.0) * per_second;
+    const f64 per_second = static_cast<f64>(build_rate_) / silo_->silo_build.build_time;
+    economy_.silo_energy = silo_->silo_build.energy *
+                           script_number(L, *this, "GetEnergyBuildAdjMod", 1.0) * per_second;
     economy_.silo_mass =
-        silo_build_.mass * script_number(L, *this, "GetMassBuildAdjMod", 1.0) * per_second;
+        silo_->silo_build.mass * script_number(L, *this, "GetMassBuildAdjMod", 1.0) * per_second;
 }
 
 void Unit::abandon_silo_build() {
     if (!silo_building()) return;
-    silo_build_ = {};
+    silo_->silo_build = {};
     economy_.silo_energy = 0;
     economy_.silo_mass = 0;
     set_unit_state("SiloBuildingAmmo", false);
@@ -5991,7 +6064,7 @@ void Unit::abandon_silo_build() {
 
 void Unit::end_silo_build(lua_State* L) {
     if (!silo_building()) return;
-    const auto index = static_cast<size_t>(silo_build_.weapon);
+    const auto index = static_cast<size_t>(silo_->silo_build.weapon);
     abandon_silo_build();
     if (index >= weapons_.size()) return;
     // For a missile of either kind (DispatchWeaponCallback): retail's OnNukeArmed has its brain
@@ -6001,8 +6074,9 @@ void Unit::end_silo_build(lua_State* L) {
 }
 
 void Unit::stop_silo_build() {
-    silo_orders_.clear();
-    silo_blocks_ = 0;
+    if (!silo_) return;
+    silo_->silo_orders.clear();
+    silo_->silo_blocks = 0;
     abandon_silo_build();
 }
 
@@ -6026,7 +6100,8 @@ void Unit::run_stop(lua_State* L) {
 }
 
 f64 Unit::silo_blocks_progress(i32 blocks) const {
-    const f64 blocks_total = 10.0 * silo_build_.build_time / static_cast<f64>(build_rate_);
+    if (!silo_) return 0.0;
+    const f64 blocks_total = 10.0 * silo_->silo_build.build_time / static_cast<f64>(build_rate_);
     if (!(blocks_total > 0)) {
         return 0.0;
     }
@@ -6035,9 +6110,9 @@ f64 Unit::silo_blocks_progress(i32 blocks) const {
 
 void Unit::set_silo_blocks(i32 blocks) {
     if (silo_building()) {
-        silo_build_.progress = silo_blocks_progress(blocks);
-    } else {
-        silo_blocks_ = blocks;
+        silo_->silo_build.progress = silo_blocks_progress(blocks);
+    } else if (silo_ || blocks != 0) {
+        ensure_silo().silo_blocks = blocks;
     }
 }
 
@@ -6056,9 +6131,9 @@ void Unit::end_silo_assist(lua_State* L, EntityRegistry& registry) {
 
 void Unit::assist_silo_build(f32 rate, f64 dt, f32 efficiency) {
     if (!silo_building() || paused_) return;
-    silo_build_.progress =
-        std::min(1.0, silo_build_.progress +
-                          static_cast<f64>(rate) * dt / silo_build_.build_time * efficiency);
+    silo_->silo_build.progress =
+        std::min(1.0, silo_->silo_build.progress +
+                          static_cast<f64>(rate) * dt / silo_->silo_build.build_time * efficiency);
 }
 
 Weapon* Unit::overcharge_weapon() const {

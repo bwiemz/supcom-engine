@@ -1,26 +1,36 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include "app/sim_thread.hpp"
 #include "blueprints/blueprint_store.hpp"
 #include "lua/blueprint_bindings.hpp"
 #include "lua/lua_state.hpp"
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
 #include "renderer/camera.hpp"
+#include "renderer/render_scripts.hpp"
 #include "renderer/renderer.hpp"
 #include "renderer/runtime_decal_renderer.hpp"
 #include "renderer/texture_cache.hpp"
+#include "renderer/ui_renderer.hpp"
 #include "renderer/unit_renderer.hpp"
 #include "renderer/vk_cmd.hpp"
 #include "sim/decal.hpp"
 #include "sim/world_snapshot.hpp"
 #include "support/memory_mount.hpp"
 #include "support/vulkan_device.hpp"
+#include "ui/ui_control.hpp"
 #include "vfs/virtual_file_system.hpp"
 
 #include <fmt/format.h>
 
+extern "C" {
+#include <lauxlib.h>
+#include <lua.h>
+}
+
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstring>
 #include <memory>
@@ -557,4 +567,186 @@ TEST_CASE("Renderer skips dead shadow, reflection, and cartographic passes and g
     CHECK_FALSE(r.last_gpu_frame().counted);
 
     CHECK(osc::renderer::Renderer::validation_error_count() == val_before);
+}
+
+TEST_CASE("Split prepare_live_and_ui + render_snapshot matches render() and overlaps SimThread",
+          "[renderer][overlap]") {
+    if (!osc::test::vulkan_device()) SKIP("no Vulkan device");
+
+    auto files = std::make_unique<osc::test::MemoryMount>();
+    files->add("/textures/white.dds", white_dds());
+    osc::vfs::VirtualFileSystem vfs;
+    vfs.mount("/", std::move(files));
+
+    constexpr osc::u32 kSize = 64;
+    std::vector<osc::u16> heights((kSize + 1) * (kSize + 1), 0);
+    osc::map::Terrain terrain(osc::map::Heightmap(kSize, kSize, 1.0f / 128.0f, std::move(heights)),
+                              0.0f, false);
+
+    auto make_renderer = [&](osc::renderer::Renderer& r, const char* name) {
+        REQUIRE(r.init(64, 64, name, /*offscreen=*/true));
+        r.init_ui_caches(&vfs);
+        r.build_scene(&terrain, nullptr, {}, &vfs, nullptr);
+        r.set_fixed_frame_dt(1.0f / 60.0f);
+        r.set_player_army(0);
+        r.camera().set_input_enabled(false);
+        r.camera().set_target(32.0f, 32.0f);
+        r.camera().set_eye_distance(40.0f);
+    };
+
+    osc::renderer::Renderer r_single;
+    osc::renderer::Renderer r_split;
+    make_renderer(r_single, "single_render");
+    make_renderer(r_split, "split_render");
+
+    // Verify adjacency_bonus runs during Phase A with live_sim_locked() == false.
+    bool adj_ran = false;
+    bool adj_saw_unlocked = false;
+    r_split.set_adjacency_bonus([&](osc::sim::EntityId, const std::string&) {
+        adj_ran = true;
+        adj_saw_unlocked = osc::renderer::RenderScriptScope::live_sim_scripts_allowed() &&
+                           !osc::renderer::RenderScriptScope::live_sim_locked();
+        return true;
+    });
+    r_single.set_adjacency_bonus([&](osc::sim::EntityId, const std::string&) { return true; });
+
+    // Minimal UI tree with a solid-colored root control + blueprint IconFadeInZoom
+    // so build_outlines exercises adjacency_bonus_ in Phase A.
+    osc::lua::LuaState ui_lua;
+    REQUIRE(ui_lua.do_string(
+        "__blueprints = { ueb0101 = { Display = { Mesh = { IconFadeInZoom = 130 } } } }"));
+    lua_State* L = ui_lua.raw();
+    osc::ui::UIControlRegistry registry;
+    auto root_ptr = std::make_unique<osc::ui::UIControl>();
+    osc::ui::UIControl* root = root_ptr.get();
+    root->set_solid_color(0xFF336699u);
+    root->set_has_solid_color(true);
+    lua_newtable(L);
+    lua_pushstring(L, "_c_object");
+    lua_pushlightuserdata(L, root);
+    lua_rawset(L, -3);
+    const auto set_num = [&](const char* k, double v) {
+        lua_pushstring(L, k);
+        lua_pushnumber(L, v);
+        lua_rawset(L, -3);
+    };
+    set_num("Left", 0.0);
+    set_num("Top", 0.0);
+    set_num("Right", 64.0);
+    set_num("Bottom", 64.0);
+    set_num("Depth", 1.0);
+    lua_pushvalue(L, -1);
+    const int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    root->set_lua_table_ref(ref);
+    lua_pushstring(L, "__osc_root_frame");
+    lua_insert(L, -2);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+    registry.add(std::move(root_ptr));
+
+    // World snapshot with a structure touching the build ghost + debug line + camera shake.
+    osc::sim::WorldSnapshot snap;
+    snap.tick = 10;
+    snap.serial = 1;
+    osc::sim::EntityRecord st;
+    st.id = osc::sim::EntityId::of(1, 1);
+    st.is_unit = true;
+    st.is_structure = true;
+    st.army = 0;
+    st.position = {30.0f, 0.0f, 30.0f};
+    st.footprint_size_x = 2.0f;
+    st.footprint_size_z = 2.0f;
+    st.skirt_size_x = 2.0f;
+    st.skirt_size_z = 2.0f;
+    st.health = 100.0f;
+    st.max_health = 100.0f;
+    snap.entities.push_back(st);
+    snap.debug_lines.push_back({{28.0f, 1.0f, 28.0f}, {34.0f, 1.0f, 34.0f}, 0xFF00FF00u});
+
+    osc::renderer::BuildGhost ghost;
+    ghost.blueprint_id = "ueb0101";
+    ghost.x = 32.0f;
+    ghost.y = 0.0f;
+    ghost.z = 30.0f;
+    ghost.pad_x0 = 31.0f;
+    ghost.pad_z0 = 29.0f;
+    ghost.pad_x1 = 33.0f;
+    ghost.pad_z1 = 31.0f;
+    ghost.valid = true;
+
+    osc::sim::WorldEvents events_single;
+    events_single.shakes.push_back({32.0f, 32.0f, 50.0f, 2.0f, 0.5f});
+    events_single.deaths.push_back({32.0f, 0.0f, 32.0f, 1.0f, 0});
+    osc::sim::WorldEvents events_split = events_single;
+
+    const osc::sim::FrameView view(&snap, &snap, 1.0f);
+    const osc::u32 val_before = osc::renderer::Renderer::validation_error_count();
+
+    // Single-call render.
+    r_single.render(view, events_single, &ghost, L, &registry);
+    CHECK(events_single.shakes.empty());
+    CHECK(events_single.deaths.empty());
+
+    // Split Phase A -> concurrent SimThread -> Phase B render.
+    r_split.prepare_live_and_ui(view, events_split, &ghost, L, &registry);
+    CHECK(adj_ran);
+    CHECK(adj_saw_unlocked);
+    CHECK(events_split.shakes.empty());
+    CHECK(events_split.deaths.empty());
+
+    osc::app::SimThread sim_thread;
+    std::atomic<bool> sim_ran{false};
+    sim_thread.start([&] { sim_ran.store(true, std::memory_order_release); });
+    r_split.render_snapshot(view, &ghost, L, &registry);
+    sim_thread.wait();
+    CHECK(sim_ran.load(std::memory_order_acquire));
+
+    std::ostringstream dump_single;
+    std::ostringstream dump_split;
+    r_single.dump_frame(dump_single);
+    r_split.dump_frame(dump_split);
+    CHECK(dump_single.str() == dump_split.str());
+    CHECK(r_single.world_shapes().quads().size() == r_split.world_shapes().quads().size());
+    CHECK(osc::renderer::Renderer::validation_error_count() == val_before);
+}
+
+TEST_CASE("UIRenderer::collect_ui performs zero GPU slot writes before finish_and_upload",
+          "[renderer][ui][overlap]") {
+    osc::lua::LuaState ui_lua;
+    lua_State* L = ui_lua.raw();
+    osc::ui::UIControlRegistry registry;
+    auto root_ptr = std::make_unique<osc::ui::UIControl>();
+    osc::ui::UIControl* root = root_ptr.get();
+    root->set_solid_color(0xFFFFFFFFu);
+    root->set_has_solid_color(true);
+    lua_newtable(L);
+    lua_pushstring(L, "_c_object");
+    lua_pushlightuserdata(L, root);
+    lua_rawset(L, -3);
+    const auto set_num = [&](const char* k, double v) {
+        lua_pushstring(L, k);
+        lua_pushnumber(L, v);
+        lua_rawset(L, -3);
+    };
+    set_num("Left", 0.0);
+    set_num("Top", 0.0);
+    set_num("Right", 100.0);
+    set_num("Bottom", 50.0);
+    set_num("Depth", 1.0);
+    lua_pushvalue(L, -1);
+    const int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    root->set_lua_table_ref(ref);
+    lua_pushstring(L, "__osc_root_frame");
+    lua_insert(L, -2);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+    registry.add(std::move(root_ptr));
+
+    // Uninitialized UIRenderer has null instance_mapped_ (no GPU device needed):
+    // collect_ui runs purely on CPU and stages quads without touching GPU buffers.
+    osc::renderer::UIRenderer ui_renderer;
+    osc::renderer::TextureCache textures;
+    osc::renderer::FontCache fonts;
+    ui_renderer.collect_ui(L, registry, textures, fonts, 100, 50, 0.0f, 0.0f);
+    CHECK(ui_renderer.has_staged_ui());
+    CHECK(ui_renderer.staged_quad_count() == 1);
+    CHECK(ui_renderer.quad_count() == 0);
 }
