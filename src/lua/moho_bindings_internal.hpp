@@ -95,20 +95,12 @@ struct MethodEntry {
     lua_CFunction func;
 };
 
-// ── Lua 5.0 C-API hot-path wrappers (prep for w3-lua-vm merge) ──
-// When w3-lua-vm lands, @verifier only flips these 3 wrapper bodies to call
-// lua_createtable / lua_pushvec3 / lua_get_cobject directly.
-
 /// Pre-size a Lua table with `narr` array slots and `nrec` hash slots.
-/// w3-lua-vm switchover: `lua_createtable(L, narr, nrec);`
 inline void osc_createtable(lua_State* L, int narr, int nrec) {
-    (void)narr;
-    (void)nrec;
-    lua_newtable(L);
+    lua_createtable(L, narr, nrec);
 }
 
 /// Push a 3-element vector table `{x, y, z}` with the shared vector metatable.
-/// w3-lua-vm switchover: `lua_pushvec3(L, x, y, z);` (after lua_set_vector_mt).
 void osc_pushvec3(lua_State* L, f32 x, f32 y, f32 z);
 
 /// Single-pass lookup of `_c_object`, `_c_sim_gen`, and `_c_unit` on table at `idx`.
@@ -121,17 +113,13 @@ struct CObjectFields {
 };
 
 /// Returns true if `idx` is a table and populates `out`.
-/// w3-lua-vm switchover: route directly to `lua_get_cobject(L, idx, ...)`.
 bool osc_get_cobject(lua_State* L, int idx, CObjectFields& out);
 
-/// Fast host-key lookup for callers that only need `_c_object` lightuserdata.
+/// Fast direct Table* lookup for callers that only need `_c_object` userdata.
 inline void* osc_rawget_cobject(lua_State* L, int idx) {
-    if (!lua_istable(L, idx)) return nullptr;
-    if (idx < 0 && idx > LUA_REGISTRYINDEX) idx = lua_gettop(L) + idx + 1;
-    sim::rawget_key(L, idx, sim::LuaKey::CObject);
-    void* p = lua_isuserdata(L, -1) ? lua_touserdata(L, -1) : nullptr;
-    lua_pop(L, 1);
-    return p;
+    void* obj = nullptr;
+    const unsigned int flags = lua_get_cobject(L, idx, &obj, nullptr, nullptr);
+    return (flags & LUA_COBJECT_OBJ) != 0 ? obj : nullptr;
 }
 
 // lua/moho_bindings.cpp

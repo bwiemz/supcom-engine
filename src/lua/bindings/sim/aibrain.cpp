@@ -1149,11 +1149,11 @@ static int brain_GetPlatoonsList(lua_State* L) {
         return 1;
     }
 
-    osc_createtable(L, static_cast<int>(brain->platoon_count()), 0);
+    const auto& live = brain->live_platoons();
+    osc_createtable(L, static_cast<int>(live.size()), 0);
     const int result = lua_gettop(L);
     int idx = 1;
-    for (size_t i = 0; i < brain->platoon_count(); i++) {
-        auto* p = brain->platoon_at(i);
+    for (auto* p : live) {
         if (!p || p->destroyed() || p->lua_table_ref() < 0) continue;
         lua_rawgeti(L, LUA_REGISTRYINDEX, p->lua_table_ref());
         lua_rawseti(L, result, idx++);
@@ -1780,12 +1780,7 @@ static int brain_AssignUnitsToPlatoon(lua_State* L) {
             // A unit is in exactly one platoon (the pool when in no other):
             // assigning moves it.
             if (owner) {
-                for (size_t pi = 0; pi < owner->platoon_count(); ++pi) {
-                    auto* other = owner->platoon_at(pi);
-                    if (other && other != platoon && !other->destroyed() &&
-                        other->has_unit(e->entity_id()))
-                        other->remove_unit(e->entity_id());
-                }
+                owner->remove_unit_from_other_platoons(e->entity_id(), platoon);
             }
             platoon->add_unit(e->entity_id());
             platoon->set_unit_squad(e->entity_id(), squad);

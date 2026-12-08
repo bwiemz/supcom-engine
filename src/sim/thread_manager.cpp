@@ -1,6 +1,7 @@
 #include "sim/thread_manager.hpp"
 #include "core/profiler.hpp"
 #include "core/test_status.hpp"
+#include "sim/lua_keys.hpp"
 #include "sim/lua_profile.hpp"
 #include "sim/waitable.hpp"
 
@@ -43,20 +44,17 @@ struct ActiveThreadGuard {
     ActiveThreadGuard& operator=(const ActiveThreadGuard&) = delete;
 };
 
-// Wave 3 merge note for @verifier: once w3-lua-vm lands new LUA_HOSTKEYS (_c_ref, _c_serial,
-// __osc_thread_mt) and lua_createtable(L, narr, nrec), flip these 4 tiny helpers to
-// push_key(L, LuaKey::CRef / CSerial / ThreadMt) and lua_createtable(L, 0, 2).
 inline void push_thread_ref_key(lua_State* L) {
-    lua_pushstring(L, "_c_ref");
+    push_key(L, LuaKey::CRef);
 }
 inline void push_thread_serial_key(lua_State* L) {
-    lua_pushstring(L, "_c_serial");
+    push_key(L, LuaKey::CSerial);
 }
 inline void push_thread_mt_key(lua_State* L) {
-    lua_pushstring(L, "__osc_thread_mt");
+    push_key(L, LuaKey::ThreadMt);
 }
 inline void new_thread_wrapper_table(lua_State* L) {
-    lua_newtable(L);
+    lua_createtable(L, 0, 2);
 }
 
 constexpr i32 encode_pending_slot(size_t idx) {

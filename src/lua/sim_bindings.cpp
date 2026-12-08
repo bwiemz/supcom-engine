@@ -1444,7 +1444,7 @@ static void setup_categories(lua_State* L) {
     lua_pushstring(L, "osc_category_mt");
     lua_pushvalue(L, -2);
     lua_rawset(L, LUA_REGISTRYINDEX);
-    // w3-lua-vm switchover: osc_lua_set_category_mt(L, -1);
+    osc_lua_set_category_mt(L, -1);
     register_category_metatable(L, -1);
     sim::invalidate_blueprint_category_index(L);
     lua_pop(L, 1);
@@ -3757,7 +3757,10 @@ static int l_OrientFromDir(lua_State* L) {
 void push_vector_metatable(lua_State* L) {
     lua_pushstring(L, "__osc_vector_mt");
     lua_gettable(L, LUA_REGISTRYINDEX);
-    if (!lua_isnil(L, -1)) return; // already created
+    if (!lua_isnil(L, -1)) {
+        lua_set_vector_mt(L, -1);
+        return; // already created
+    }
     lua_pop(L, 1); // pop nil
 
     lua_newtable(L); // the metatable
@@ -3794,6 +3797,7 @@ void push_vector_metatable(lua_State* L) {
     lua_pushstring(L, "__osc_vector_mt");
     lua_pushvalue(L, -2);
     lua_settable(L, LUA_REGISTRYINDEX);
+    lua_set_vector_mt(L, -1);
 }
 
 static void push_vec3(lua_State* L, f32 x, f32 y, f32 z) {
@@ -5348,15 +5352,10 @@ static int l_NotifyUpgrade(lua_State* L) {
     }
 
     if (auto* brain = sim->get_army(from->army())) {
-        const auto platoon_of = [brain](sim::EntityId id) -> sim::Platoon* {
-            for (size_t i = 0; i < brain->platoon_count(); ++i) {
-                sim::Platoon* p = brain->platoon_at(i);
-                if (p && !p->destroyed() && p->has_unit(id)) return p;
-            }
-            return nullptr;
-        };
-        if (sim::Platoon* p = platoon_of(to->entity_id())) p->remove_unit(to->entity_id());
-        if (sim::Platoon* p = platoon_of(from->entity_id())) {
+        if (sim::Platoon* p = brain->find_unit_platoon(to->entity_id())) {
+            p->remove_unit(to->entity_id());
+        }
+        if (sim::Platoon* p = brain->find_unit_platoon(from->entity_id())) {
             const std::string squad = p->get_unit_squad(from->entity_id());
             p->add_unit(to->entity_id());
             p->set_unit_squad(to->entity_id(), squad);
@@ -6086,6 +6085,10 @@ void register_core_bindings(LuaState& state) {
 
 void register_sim_bindings(LuaState& state, sim::SimState& sim) {
     lua_State* L = state.raw();
+
+    // Prime the cached vector metatable for lua_pushvec3
+    push_vector_metatable(L);
+    lua_pop(L, 1);
 
     state.register_function("print", l_print_sim);
 

@@ -123,23 +123,17 @@ struct CategoryMatcher::Compiled {
 
 namespace {
 
-// ── w3-lua-vm switchover hook (3 lines) ──
-// Once w3-lua-vm merges, replace these bodies with:
-//   return osc_lua_gc_epoch(L);
-//   return osc_lua_category_write_epoch(L);
-// (and in sim_bindings.cpp setup_categories(L), call `osc_lua_set_category_mt(L, -1);`).
-u64 current_gc_epoch(lua_State* /*L*/) noexcept {
-    return 0;
+u64 current_gc_epoch(lua_State* L) noexcept {
+    return osc_lua_gc_epoch(L);
 }
-u64 current_cat_write_epoch(lua_State* /*L*/) noexcept {
-    return 0;
+u64 current_cat_write_epoch(lua_State* L) noexcept {
+    return osc_lua_category_write_epoch(L);
 }
 
 struct StateCategoryCache {
     const void* category_mt_ptr = nullptr;
     u64 gc_epoch = 0;
     u64 cat_write_epoch = 0;
-    int last_gc_kb = 0;
     std::unordered_map<const void*, std::shared_ptr<const CategoryMatcher::Compiled>> entries;
 };
 
@@ -260,6 +254,14 @@ compile_fresh(lua_State* L, int idx, const void* expected_mt, bool& all_category
     return compiled;
 }
 
+const void* lookup_registry_category_mt(lua_State* L) {
+    lua_pushstring(L, "osc_category_mt");
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    const void* ptr = lua_istable(L, -1) ? lua_topointer(L, -1) : nullptr;
+    lua_pop(L, 1);
+    return ptr;
+}
+
 } // namespace
 
 void register_category_metatable(lua_State* L, int mt_idx) {
@@ -271,7 +273,6 @@ void register_category_metatable(lua_State* L, int mt_idx) {
     cache->entries.clear();
     cache->gc_epoch = current_gc_epoch(L);
     cache->cat_write_epoch = current_cat_write_epoch(L);
-    cache->last_gc_kb = lua_getgccount(L);
 }
 
 void evict_cached_category_matcher(lua_State* L, const void* table_ptr) {
@@ -288,38 +289,49 @@ void invalidate_category_matcher_cache(lua_State* L) {
     cache->entries.clear();
     cache->gc_epoch = current_gc_epoch(L);
     cache->cat_write_epoch = current_cat_write_epoch(L);
-    cache->last_gc_kb = lua_getgccount(L);
 }
 
 CategoryMatcher::CategoryMatcher(lua_State* L, int cat_idx) {
     if (cat_idx < 0 && cat_idx > LUA_REGISTRYINDEX) cat_idx = lua_gettop(L) + cat_idx + 1;
 
     StateCategoryCache* cache = find_state_cache(L, false);
-    if (cache && cache->category_mt_ptr && lua_istable(L, cat_idx) &&
-        has_category_mt(L, cat_idx, cache->category_mt_ptr)) {
+    if (!cache && L && current_cat_write_epoch(L) > 0) {
+        if (const void* mt_ptr = lookup_registry_category_mt(L)) {
+            cache = find_state_cache(L, true);
+            if (cache) {
+                cache->category_mt_ptr = mt_ptr;
+                cache->entries.clear();
+                cache->gc_epoch = current_gc_epoch(L);
+                cache->cat_write_epoch = current_cat_write_epoch(L);
+            }
+        }
+    }
+    if (cache && lua_istable(L, cat_idx)) {
         const u64 gc_ep = current_gc_epoch(L);
         const u64 cw_ep = current_cat_write_epoch(L);
-        const int gc_kb = lua_getgccount(L);
-        if (gc_ep != cache->gc_epoch || cw_ep != cache->cat_write_epoch ||
-            (gc_ep == 0 && gc_kb < cache->last_gc_kb) || cache->entries.size() > 4096) {
+        if (cw_ep != cache->cat_write_epoch) {
+            cache->category_mt_ptr = lookup_registry_category_mt(L);
             cache->entries.clear();
             cache->gc_epoch = gc_ep;
             cache->cat_write_epoch = cw_ep;
+        } else if (gc_ep != cache->gc_epoch || cache->entries.size() > 4096) {
+            cache->entries.clear();
+            cache->gc_epoch = gc_ep;
         }
-        cache->last_gc_kb = gc_kb;
-
-        const void* ptr = lua_topointer(L, cat_idx);
-        if (const auto it = cache->entries.find(ptr); it != cache->entries.end()) {
-            compiled_ = it->second;
+        if (cache->category_mt_ptr && has_category_mt(L, cat_idx, cache->category_mt_ptr)) {
+            const void* ptr = lua_topointer(L, cat_idx);
+            if (const auto it = cache->entries.find(ptr); it != cache->entries.end()) {
+                compiled_ = it->second;
+                return;
+            }
+            bool all_category_mt = true;
+            auto compiled = compile_fresh(L, cat_idx, cache->category_mt_ptr, all_category_mt);
+            if (all_category_mt) {
+                cache->entries.emplace(ptr, compiled);
+            }
+            compiled_ = std::move(compiled);
             return;
         }
-        bool all_category_mt = true;
-        auto compiled = compile_fresh(L, cat_idx, cache->category_mt_ptr, all_category_mt);
-        if (all_category_mt) {
-            cache->entries.emplace(ptr, compiled);
-        }
-        compiled_ = std::move(compiled);
-        return;
     }
 
     bool all_category_mt = false;

@@ -94,26 +94,12 @@ namespace osc::lua {
 
 bool osc_get_cobject(lua_State* L, int idx, CObjectFields& out) {
     out = {};
-    if (!lua_istable(L, idx)) return false;
-    if (idx < 0 && idx > LUA_REGISTRYINDEX) idx = lua_gettop(L) + idx + 1;
-
-    sim::rawget_key(L, idx, sim::LuaKey::CUnit);
-    if (lua_isuserdata(L, -1)) out.c_unit = lua_touserdata(L, -1);
-    lua_pop(L, 1);
-
-    sim::rawget_key(L, idx, sim::LuaKey::CSimGen);
-    if (lua_isnumber(L, -1)) {
-        out.sim_gen = static_cast<u32>(lua_tonumber(L, -1));
-        out.has_sim_gen = true;
-    }
-    lua_pop(L, 1);
-
-    sim::rawget_key(L, idx, sim::LuaKey::CObject);
-    if (lua_isuserdata(L, -1)) {
-        out.c_object = lua_touserdata(L, -1);
-        out.has_c_object = true;
-    }
-    lua_pop(L, 1);
+    uint64_t gen = 0;
+    const unsigned int flags = lua_get_cobject(L, idx, &out.c_object, &gen, &out.c_unit);
+    if ((flags & LUA_COBJECT_TABLE) == 0) return false;
+    out.has_c_object = (flags & LUA_COBJECT_OBJ) != 0;
+    out.has_sim_gen = (flags & LUA_COBJECT_SIMGEN) != 0;
+    if (out.has_sim_gen) out.sim_gen = static_cast<u32>(gen);
     return true;
 }
 
@@ -206,15 +192,7 @@ bool extract_sound_table(lua_State* L, int idx, std::string& bank, std::string& 
 }
 
 void osc_pushvec3(lua_State* L, f32 x, f32 y, f32 z) {
-    osc_createtable(L, 3, 0);
-    lua_pushnumber(L, x);
-    lua_rawseti(L, -2, 1);
-    lua_pushnumber(L, y);
-    lua_rawseti(L, -2, 2);
-    lua_pushnumber(L, z);
-    lua_rawseti(L, -2, 3);
-    push_vector_metatable(L); // pos.x as well as pos[1], as Moho's vectors
-    lua_setmetatable(L, -2);
+    lua_pushvec3(L, static_cast<double>(x), static_cast<double>(y), static_cast<double>(z));
 }
 
 // Push a Vector3 as a Lua table {[1]=x, [2]=y, [3]=z}
@@ -1775,6 +1753,10 @@ static const MohoClassDef moho_classes[] = {
 
 void register_moho_bindings(LuaState& state, sim::SimState& sim) {
     lua_State* L = state.raw();
+
+    // Prime the cached vector metatable for lua_pushvec3
+    push_vector_metatable(L);
+    lua_pop(L, 1);
 
     // Store sim state pointer in registry
     sim::set_sim(L, &sim);
@@ -5009,6 +4991,10 @@ static int l_SessionIsMultiplayer(lua_State* L) {
 void register_ui_bindings(LuaState& state, ui::UIControlRegistry& registry) {
     lua_State* L = state.raw();
     clear_chat_history(L);
+
+    // Prime the cached vector metatable for lua_pushvec3
+    push_vector_metatable(L);
+    lua_pop(L, 1);
 
     // Font metrics read this state's VFS, or none: an earlier state's may be gone
     ui::FontMetricsProvider::instance().set_vfs(LuaState::get_vfs(L));

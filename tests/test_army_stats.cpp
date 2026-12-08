@@ -506,8 +506,8 @@ TEST_CASE("Energy stall disables active intel maintenance toggles", "[intel][eco
              "Radar", "Sonar", "Omni", "Jammer",
              "RadarStealth", "SonarStealth", "CloakField",
          }) {
-        intel_unit->add_intel(std::string(intel), 10.0f);
-        intel_unit->enable_intel(std::string(intel));
+        intel_unit->add_intel(intel, 10.0f);
+        intel_unit->enable_intel(intel);
     }
     intel_unit->economy().maintenance_active = true;
     intel_unit->economy().energy_maintenance_override = 100.0;
@@ -523,7 +523,7 @@ TEST_CASE("Energy stall disables active intel maintenance toggles", "[intel][eco
              "Radar", "Sonar", "Omni", "Jammer",
              "RadarStealth", "SonarStealth", "CloakField",
          }) {
-        REQUIRE_FALSE(unit->is_intel_enabled(std::string(intel)));
+        REQUIRE_FALSE(unit->is_intel_enabled(intel));
     }
     REQUIRE_FALSE(unit->has_radar_stealth());
     REQUIRE_FALSE(unit->has_sonar_stealth());
