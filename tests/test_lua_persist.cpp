@@ -686,3 +686,124 @@ TEST_CASE("Saving mid-lazy-string-sweep matches a post-sweep save", "[lua_persis
     while (lua_sweepstep(a.L, 1'000'000) == 0) {}
     CHECK(a.str("keep.k1 .. ':' .. keep.k200") == "val_1:val_200");
 }
+
+TEST_CASE("lpersist restores TABLE_HAS_CUNIT and single_sim_gen across L_EXACT and L_INSERT",
+          "[lua_persist]") {
+    int old_ptrs[4] = {};
+    int new_ptrs[4] = {};
+    struct Map {
+        int* from;
+        int* to;
+    } map{old_ptrs, new_ptrs};
+
+    lua_PersistHooks hooks;
+    hooks.ud = &map;
+    hooks.name = [](void* ud, void* p, std::uint32_t* kind, std::uint64_t* id) {
+        auto* m = static_cast<Map*>(ud);
+        for (int i = 0; i < 4; ++i) {
+            if (p == m->from + i) {
+                *kind = 11;
+                *id = static_cast<std::uint64_t>(i);
+                return true;
+            }
+        }
+        return false;
+    };
+    hooks.find = [](void* ud, std::uint32_t kind, std::uint64_t id, void** p) {
+        auto* m = static_cast<Map*>(ud);
+        if (kind != 11 || id >= 4) return false;
+        *p = m->to + id;
+        return true;
+    };
+
+    // 1. Single-generation weapon + entity handles (covers both L_EXACT and L_INSERT tables).
+    State a;
+    // Exact weapon table (all string keys -> saved as L_EXACT).
+    lua_newtable(a.L);
+    lua_pushstring(a.L, "_c_object");
+    lua_pushlightuserdata(a.L, old_ptrs + 0);
+    lua_rawset(a.L, -3);
+    lua_pushstring(a.L, "_c_unit");
+    lua_pushlightuserdata(a.L, old_ptrs + 1);
+    lua_rawset(a.L, -3);
+    lua_pushstring(a.L, "_c_sim_gen");
+    lua_pushnumber(a.L, 42);
+    lua_rawset(a.L, -3);
+    lua_setglobal(a.L, "weapon_exact");
+
+    // Table with a table key (cannot use L_EXACT -> saved as L_INSERT).
+    lua_newtable(a.L);
+    lua_pushstring(a.L, "_c_object");
+    lua_pushlightuserdata(a.L, old_ptrs + 2);
+    lua_rawset(a.L, -3);
+    lua_pushstring(a.L, "_c_unit");
+    lua_pushlightuserdata(a.L, old_ptrs + 1);
+    lua_rawset(a.L, -3);
+    lua_pushstring(a.L, "_c_sim_gen");
+    lua_pushnumber(a.L, 42);
+    lua_rawset(a.L, -3);
+    lua_newtable(a.L);
+    lua_pushnumber(a.L, 1);
+    lua_rawset(a.L, -3);
+    lua_setglobal(a.L, "weapon_insert");
+
+    // Entity table (no _c_unit).
+    lua_newtable(a.L);
+    lua_pushstring(a.L, "_c_object");
+    lua_pushlightuserdata(a.L, old_ptrs + 3);
+    lua_rawset(a.L, -3);
+    lua_pushstring(a.L, "_c_sim_gen");
+    lua_pushnumber(a.L, 42);
+    lua_rawset(a.L, -3);
+    lua_setglobal(a.L, "entity_exact");
+
+    // Unpersist into a brand-new State b where lua_get_cobject was never called yet.
+    State b;
+    unpersist(b, persist(a, hooks), hooks);
+
+    auto probe = [](lua_State* L, const char* global_name) {
+        lua_getglobal(L, global_name);
+        void* obj = nullptr;
+        std::uint64_t gen = 0;
+        void* cunit = nullptr;
+        const unsigned int f = lua_get_cobject(L, -1, &obj, &gen, &cunit);
+        lua_pop(L, 1);
+        return std::tuple{f, obj, gen, cunit};
+    };
+
+    const auto [f_we, obj_we, gen_we, cu_we] = probe(b.L, "weapon_exact");
+    CHECK(f_we == (LUA_COBJECT_TABLE | LUA_COBJECT_OBJ | LUA_COBJECT_SIMGEN | LUA_COBJECT_CUNIT));
+    CHECK(obj_we == new_ptrs + 0);
+    CHECK(gen_we == 42u);
+    CHECK(cu_we == new_ptrs + 1);
+
+    const auto [f_wi, obj_wi, gen_wi, cu_wi] = probe(b.L, "weapon_insert");
+    CHECK(f_wi == (LUA_COBJECT_TABLE | LUA_COBJECT_OBJ | LUA_COBJECT_SIMGEN | LUA_COBJECT_CUNIT));
+    CHECK(obj_wi == new_ptrs + 2);
+    CHECK(gen_wi == 42u);
+    CHECK(cu_wi == new_ptrs + 1);
+
+    const auto [f_ent, obj_ent, gen_ent, cu_ent] = probe(b.L, "entity_exact");
+    CHECK(f_ent == (LUA_COBJECT_TABLE | LUA_COBJECT_OBJ | LUA_COBJECT_SIMGEN));
+    CHECK(obj_ent == new_ptrs + 3);
+    CHECK(gen_ent == 42u);
+    CHECK(cu_ent == nullptr);
+
+    // 2. Mixed sim generations must disable single_sim_gen and report each table's exact gen.
+    lua_getglobal(a.L, "weapon_exact");
+    lua_pushstring(a.L, "_c_sim_gen");
+    lua_pushnumber(a.L, 99);
+    lua_rawset(a.L, -3);
+    lua_pop(a.L, 1);
+
+    State c;
+    unpersist(c, persist(a, hooks), hooks);
+    const auto [f_c1, _o1, gen_c1, cu_c1] = probe(c.L, "weapon_exact");
+    const auto [f_c2, _o2, gen_c2, cu_c2] = probe(c.L, "entity_exact");
+    CHECK((f_c1 & LUA_COBJECT_CUNIT) != 0);
+    CHECK(gen_c1 == 99u);
+    CHECK(cu_c1 == new_ptrs + 1);
+    CHECK((f_c2 & LUA_COBJECT_CUNIT) == 0);
+    CHECK(gen_c2 == 42u);
+    CHECK(cu_c2 == nullptr);
+}

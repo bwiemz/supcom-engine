@@ -64,9 +64,11 @@
 #include "lua/sim_sync.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdio>
 #include <cctype>
+#include <cstdint>
 #include <map>
 #include <chrono>
 #include <cmath>
@@ -296,8 +298,8 @@ void request_world_sound(lua_State* L, const sim::Entity& e, std::string bank, s
     if (!sim) return;
     bool underwater = false;
     if (e.is_unit()) {
-        const std::string& layer = static_cast<const sim::Unit&>(e).layer();
-        underwater = !layer.empty() && layer[0] == 'S' && (layer == "Sub" || layer == "Seabed");
+        const auto layer = static_cast<const sim::Unit&>(e).layer_enum();
+        underwater = layer == sim::UnitLayer::Sub || layer == sim::UnitLayer::Seabed;
     }
     sim->request_sound({std::move(bank), std::move(cue), std::move(lod_cutoff), e.position(),
                         underwater, e.entity_id()});
@@ -309,17 +311,58 @@ namespace {
 /// BlueprintEntry::lua_ref once post-beat-1 blueprints are frozen. Eliminates
 /// std::string alloc + tolower + string-hash lookup across millions of GetBlueprint calls.
 struct EntityBlueprintRefCache {
+    struct FastSlot {
+        const std::string* key = nullptr;
+        int lua_ref = -2;
+    };
+    static constexpr size_t kFastMask = 255;
+
     const sim::SimState* sim = nullptr;
     const blueprints::BlueprintStore* store = nullptr;
     const lua_State* store_lua = nullptr;
     size_t store_count = 0;
     u32 sim_generation = 0;
     u32 last_beat = 0;
+    std::array<FastSlot, 256> fast{};
     std::unordered_map<const std::string*, int> refs;
+
+    static size_t fast_slot(const std::string* key) noexcept {
+        const auto h = reinterpret_cast<std::uintptr_t>(key);
+        return ((h >> 5u) ^ (h >> 13u)) & kFastMask;
+    }
+
+    void clear() {
+        refs.clear();
+        fast.fill({});
+    }
 };
 
 EntityBlueprintRefCache& entity_blueprint_ref_cache() {
     thread_local EntityBlueprintRefCache cache;
+    return cache;
+}
+
+struct BoneIndexCache {
+    struct Slot {
+        const sim::BoneData* bd = nullptr;
+        const void* ts = nullptr;
+        i32 bone_idx = -1;
+    };
+    static constexpr size_t kMask = 63;
+
+    const void* reg_key = nullptr;
+    u64 gc_epoch = 0;
+    std::array<Slot, 64> slots{};
+
+    static size_t slot_of(const sim::BoneData* bd, const void* ts) noexcept {
+        const auto h = (reinterpret_cast<std::uintptr_t>(bd) >> 5u) ^
+                       (reinterpret_cast<std::uintptr_t>(ts) >> 4u);
+        return (h ^ (h >> 6u)) & kMask;
+    }
+};
+
+BoneIndexCache& bone_index_cache() {
+    thread_local BoneIndexCache cache;
     return cache;
 }
 
@@ -349,7 +392,7 @@ bool push_entity_blueprint(lua_State* L, const sim::Entity* e) {
         const lua_State* store_L = store->lua_state();
         if (cache.sim != sim || cache.store != store || cache.store_lua != store_L ||
             cache.store_count != total || cache.sim_generation != gen || beat < cache.last_beat) {
-            cache.refs.clear();
+            cache.clear();
             cache.sim = sim;
             cache.store = store;
             cache.store_lua = store_L;
@@ -359,19 +402,36 @@ bool push_entity_blueprint(lua_State* L, const sim::Entity* e) {
         cache.last_beat = beat;
 
         const std::string* key = &bp_id; // InternedString unique pointer identity
-        if (const auto it = cache.refs.find(key); it != cache.refs.end()) {
-            if (it->second < 0) return false;
-            lua_rawgeti(L, LUA_REGISTRYINDEX, it->second);
+        auto& fslot = cache.fast[EntityBlueprintRefCache::fast_slot(key)];
+        if (fslot.key == key) {
+            if (fslot.lua_ref < 0) return false;
+            lua_rawgeti(L, LUA_REGISTRYINDEX, fslot.lua_ref);
             if (lua_istable(L, -1)) return true;
+            lua_pop(L, 1);
+            fslot = {};
+            cache.refs.erase(key);
+        }
+        if (const auto it = cache.refs.find(key); it != cache.refs.end()) {
+            if (it->second < 0) {
+                fslot = {key, -1};
+                return false;
+            }
+            lua_rawgeti(L, LUA_REGISTRYINDEX, it->second);
+            if (lua_istable(L, -1)) {
+                fslot = {key, it->second};
+                return true;
+            }
             lua_pop(L, 1);
             cache.refs.erase(it);
         }
         const auto* entry = store->find(bp_id);
         if (!entry) {
             cache.refs.emplace(key, -1);
+            fslot = {key, -1};
             return false;
         }
         cache.refs.emplace(key, entry->lua_ref);
+        fslot = {key, entry->lua_ref};
         store->push_lua_table(*entry, L);
         if (lua_istable(L, -1)) return true;
         lua_pop(L, 1);
@@ -394,10 +454,25 @@ i32 resolve_bone_index(const sim::Entity* e, lua_State* L, int arg) {
     auto* bd = e->bone_data();
     if (!bd) return 0; // fallback root
 
-    if (lua_type(L, arg) == LUA_TSTRING) {
-        const char* name = lua_tostring(L, arg);
-        const i32 idx = name ? bd->find_bone(std::string_view(name, lua_strlen(L, arg))) : -1;
-        return (idx >= 0) ? idx : 0; // fallback to root
+    const char* name = nullptr;
+    size_t len = 0;
+    if (const void* ts = lua_string_identity(L, arg, &name, &len)) {
+        auto& cache = bone_index_cache();
+        const void* rk = lua_topointer(L, LUA_REGISTRYINDEX);
+        const u64 ep = osc_lua_gc_epoch(L);
+        if (cache.reg_key != rk || cache.gc_epoch != ep) {
+            cache.slots.fill({});
+            cache.reg_key = rk;
+            cache.gc_epoch = ep;
+        }
+        auto& slot = cache.slots[BoneIndexCache::slot_of(bd, ts)];
+        if (slot.bd == bd && slot.ts == ts) {
+            return slot.bone_idx;
+        }
+        const i32 idx = name ? bd->find_bone(std::string_view(name, len)) : -1;
+        const i32 resolved = (idx >= 0) ? idx : 0;
+        slot = {bd, ts, resolved};
+        return resolved;
     }
     if (lua_type(L, arg) == LUA_TNUMBER) {
         i32 idx = static_cast<i32>(lua_tonumber(L, arg));

@@ -228,6 +228,19 @@ LUA_API void  lua_setmanualgc (lua_State *L, int on);
 LUA_API void  lua_freeze (lua_State *L, int idx);
 /* OpenSupCom: freeze compiled Protos and rooted 0-upvalue C closures (lgc.c) */
 LUA_API void  lua_freeze_code (lua_State *L);
+/* OpenSupCom: freeze immutable non-weak metatabled static table trees
+   (Class/State/module/template tables, skipping weak and C-object tables). */
+LUA_API void  lua_freeze_static_tree (lua_State *L, int idx);
+/* OpenSupCom: returns 1 if the GC object at `idx' is frozen (FROZENBIT). */
+LUA_API int   lua_isfrozen (lua_State *L, int idx);
+/* OpenSupCom: monotonic epoch incremented on any mutation to a frozen table. */
+LUA_API unsigned long long lua_frozenwriteepoch (lua_State *L);
+/* OpenSupCom: optional parallel-for callback for exact stop-the-world GC mark. */
+typedef void (*lua_ParallelTaskFn)(void *ctx, size_t lo, size_t hi);
+typedef void (*lua_ParallelForFn)(void *pool_ud, size_t count, size_t grain,
+                                  lua_ParallelTaskFn task, void *task_ctx);
+LUA_API void  lua_setparallelfor (lua_State *L, lua_ParallelForFn fn,
+                                  void *pool_ud, int workers);
 
 /*
 ** miscellaneous functions

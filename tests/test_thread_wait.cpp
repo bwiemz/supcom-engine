@@ -542,3 +542,81 @@ TEST_CASE("ThreadManager snapshot save/load rebuilds O(1) ref_to_slot_, wake_tic
     CHECK(restored.compute_sync_checksum() == sim.compute_sync_checksum());
     CHECK(state2.do_string("assert(done == 29, done)"));
 }
+
+TEST_CASE("Fused lua_fork_thread_fast and lua_resume_thread_fast preserve level-2 fork sites and "
+          "yield modes",
+          "[threads]") {
+    osc::lua::LuaState state;
+    lua_State* L = state.raw();
+    osc::sim::ThreadManager tm(L);
+    tm.register_in_registry(L);
+    TestWait wait;
+    g_wait = &wait;
+    lua_register(L, "Park", park);
+    lua_register(L, "Sleep", sleep_ticks);
+    lua_register(L, "CurrentThread", osc::sim::ThreadManager::lua_current_thread);
+    lua_register(L, "SuspendCurrentThread", osc::sim::ThreadManager::lua_suspend_current_thread);
+    lua_register(L, "ResumeThread", osc::sim::ThreadManager::lua_resume_thread);
+    lua_register(L, "ForkThread", [](lua_State* s) {
+        lua_pushstring(s, "osc_thread_mgr");
+        lua_rawget(s, LUA_REGISTRYINDEX);
+        auto* m = static_cast<osc::sim::ThreadManager*>(lua_touserdata(s, -1));
+        lua_pop(s, 1);
+        return m->fork_thread(s);
+    });
+
+    // Load with an explicit chunk name so fork-site formatting is deterministic.
+    const std::string script = R"(
+        zero_resumed = 0
+        wait_resumed = 0
+        susp_resumed = 0
+        susp_handle = nil
+        function UnitFork(fn, a, b)
+            return ForkThread(fn, a, b)
+        end
+        function worker_sleep(a, b)
+            Sleep(0)
+            zero_resumed = zero_resumed + a + b
+            Sleep(4)
+        end
+        function worker_park()
+            Park()
+            wait_resumed = wait_resumed + 1
+        end
+        function worker_susp()
+            susp_handle = CurrentThread()
+            SuspendCurrentThread()
+            susp_resumed = susp_resumed + 1
+        end
+        function caller_site()
+            for i = 1, 50 do UnitFork(worker_sleep, 1, 2) end
+            UnitFork(worker_park)
+            UnitFork(worker_susp)
+        end
+        caller_site()
+    )";
+    REQUIRE(luaL_loadbuffer(L, script.data(), script.size(), "@unit_fork_test.lua") == 0);
+    REQUIRE(lua_pcall(L, 0, 0, 0) == 0);
+
+    // Every thread forked through UnitFork must record caller_site()'s line (level 2),
+    // not UnitFork's wrapper line (level 1).
+    const auto desc = tm.describe_threads();
+    REQUIRE(desc.size() == 52);
+    CHECK(desc[0].find("forked at @unit_fork_test.lua:24") != std::string::npos);
+    CHECK(desc[50].find("forked at @unit_fork_test.lua:25") != std::string::npos);
+    CHECK(desc[51].find("forked at @unit_fork_test.lua:26") != std::string::npos);
+
+    // Tick 1: Sleep(0) re-runs immediately on same tick; Park() and SuspendCurrentThread() block.
+    tm.resume_all(1);
+    REQUIRE(state.do_string("assert(zero_resumed == 150, zero_resumed)"));
+    REQUIRE(wait.has_waiting_thread());
+    CHECK(tm.active_count() == 52);
+
+    // Wake parked & suspended threads and run until all complete.
+    tm.wake(wait, 2);
+    REQUIRE(state.do_string("ResumeThread(susp_handle)"));
+    for (osc::u32 tick = 2; tick <= 6; ++tick) tm.resume_all(tick);
+    REQUIRE(state.do_string("assert(wait_resumed == 1 and susp_resumed == 1)"));
+    CHECK(tm.active_count() == 0);
+    g_wait = nullptr;
+}

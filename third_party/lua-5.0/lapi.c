@@ -616,6 +616,7 @@ LUA_API void lua_rawset (lua_State *L, int idx) {
   t = luaA_index(L, idx);
   api_check(L, ttistable(t));
   setobj2t(luaH_set(L, hvalue(t), L->top-2), L->top-1);  /* write barrier */
+  luaH_note_cobj_val(L, hvalue(t), L->top-2, L->top-1);
   L->top -= 2;
   lua_unlock(L);
 }
@@ -649,6 +650,8 @@ LUA_API int lua_setmetatable (lua_State *L, int objindex) {
       if (G(L)->category_mt != NULL &&
           (h->metatable == G(L)->category_mt || newmt == G(L)->category_mt))
         G(L)->category_write_epoch++;
+      if (h->extra_flags & TABLE_IS_INDEX_TARGET)
+        G(L)->index_cache_epoch++;
       h->metatable = newmt;  /* write barrier */
       break;
     }
@@ -869,6 +872,50 @@ LUA_API void lua_freeze_code (lua_State *L) {
   lua_unlock(L);
 }
 
+LUA_API void lua_freeze_static_tree (lua_State *L, int idx) {
+  StkId o;
+  lua_lock(L);
+  o = luaA_index(L, idx);
+  if (ttistable(o)) {
+    luaC_freeze_static_tree(L, hvalue(o));
+  }
+  else if (ttisfunction(o)) {
+    luaC_freezeclosure(L, clvalue(o));
+  }
+  lua_unlock(L);
+}
+
+LUA_API int lua_isfrozen (lua_State *L, int idx) {
+  const TObject *o;
+  int res = 0;
+  lua_lock(L);
+  o = luaA_indexAcceptable(L, idx);
+  if (o != NULL && iscollectable(o)) {
+    res = isfrozen(&o->value.gc->gch) != 0 ? 1 : 0;
+  }
+  lua_unlock(L);
+  return res;
+}
+
+LUA_API unsigned long long lua_frozenwriteepoch (lua_State *L) {
+  unsigned long long ep;
+  lua_lock(L);
+  ep = cast(unsigned long long, G(L)->frozen_write_epoch);
+  lua_unlock(L);
+  return ep;
+}
+
+LUA_API void lua_setparallelfor (lua_State *L, lua_ParallelForFn fn,
+                                 void *pool_ud, int workers) {
+  global_State *g;
+  lua_lock(L);
+  g = G(L);
+  g->parallel_for = fn;
+  g->parallel_ud = pool_ud;
+  g->parallel_workers = (fn != NULL && workers > 1) ? workers : 0;
+  lua_unlock(L);
+}
+
 LUA_API int lua_sweepstep (lua_State *L, int work) {
   int ended;
   lua_lock(L);
@@ -1006,23 +1053,29 @@ LUA_API unsigned int lua_get_cobject (lua_State *L, int idx, void **out_obj,
       flags |= LUA_COBJECT_OBJ;
     }
   }
-  if (out_cunit != NULL) {
+  if (out_cunit != NULL && (t->extra_flags & TABLE_HAS_CUNIT)) {
     const TObject *v = fast_getstr(t, g->cobj_key[1]);
     if (ttislightuserdata(v) || ttisuserdata(v)) {
       *out_cunit = to_userdata_ptr(v);
       flags |= LUA_COBJECT_CUNIT;
     }
   }
-  if (out_sim_gen != NULL) {
-    const TObject *v = fast_getstr(t, g->cobj_key[2]);
-    TObject n;
-    if (ttisnumber(v)) {
-      *out_sim_gen = cast(uint64_t, nvalue(v));
+  if (out_sim_gen != NULL && (t->extra_flags & TABLE_HAS_SIMGEN)) {
+    if (g->single_sim_gen != 0u && g->single_sim_gen != 0xFFFFFFFFu) {
+      *out_sim_gen = cast(uint64_t, g->single_sim_gen);
       flags |= LUA_COBJECT_SIMGEN;
     }
-    else if ((v = luaV_tonumber(v, &n)) != NULL) {
-      *out_sim_gen = cast(uint64_t, nvalue(v));
-      flags |= LUA_COBJECT_SIMGEN;
+    else {
+      const TObject *v = fast_getstr(t, g->cobj_key[2]);
+      TObject n;
+      if (ttisnumber(v)) {
+        *out_sim_gen = cast(uint64_t, nvalue(v));
+        flags |= LUA_COBJECT_SIMGEN;
+      }
+      else if ((v = luaV_tonumber(v, &n)) != NULL) {
+        *out_sim_gen = cast(uint64_t, nvalue(v));
+        flags |= LUA_COBJECT_SIMGEN;
+      }
     }
   }
   lua_unlock(L);
@@ -1296,6 +1349,307 @@ LUA_API int lua_read_sound_table (lua_State *L, int idx,
   }
   lua_unlock(L);
   return 1;
+}
+
+
+/* Inline FREELIST_REF (1) / ARRAYSIZE_REF (2) allocation matching lauxlib.c's
+   luaL_ref(L, LUA_REGISTRYINDEX). Returns >= 3 on fast hit, or -2 (LUA_NOREF)
+   if the registry's sizes table has not been created yet so caller falls back
+   once to luaL_ref. */
+static int fast_registry_ref (lua_State *L, const TObject *val) {
+  Table *reg = hvalue(registry(L));
+  const TObject *fv = luaH_getnum(reg, 1 /* FREELIST_REF */);
+  int ref = ttisnumber(fv) ? cast(int, nvalue(fv)) : 0;
+  if (ref != 0) {
+    const TObject *next = luaH_getnum(reg, ref);
+    setobj2t(luaH_setnum(L, reg, 1), next);
+    setobj2t(luaH_setnum(L, reg, ref), val);
+    return ref;
+  }
+  {
+    const TObject *sv = luaH_getnum(reg, 2 /* ARRAYSIZE_REF */);
+    if (ttistable(sv)) {
+      Table *sizes = hvalue(sv);
+      const TObject *sn =
+          sizes->lsizenode > 0 ? luaH_get(sizes, registry(L)) : &luaO_nilobject;
+      if (ttisnumber(sn)) {
+        int n = cast(int, nvalue(sn));
+        if (n < 2) n = 2;  /* RESERVED_REFS */
+        ref = n + 1;
+        setnvalue(luaH_set(L, sizes, registry(L)), lua_numfloat(cast(lua_Number, ref)));
+        setobj2t(luaH_setnum(L, reg, ref), val);
+        return ref;
+      }
+    }
+  }
+  return -2;  /* LUA_NOREF: sizes not initialized yet */
+}
+
+
+LUA_API int lua_push_ieffect_fast_ref (lua_State *L, uint32_t id, int *out_ref) {
+  global_State *g;
+  TString *mt_key;
+  TString *id_key;
+  const TObject *mt_val;
+  Table *t;
+  TObject kobj;
+  TObject *slot;
+  lua_lock(L);
+  luaC_checkGC(L);
+  g = G(L);
+  mt_key = g->hostkey[LUA_HOSTKEY_EFFECT_MT];
+  if (mt_key == NULL)
+    mt_key = g->hostkey[LUA_HOSTKEY_EFFECT_MT] = luaS_newliteral(L, "__osc_ieffect_mt");
+  mt_val = fast_getstr(hvalue(registry(L)), mt_key);
+  if (!ttistable(mt_val)) {
+    lua_unlock(L);
+    return 0;
+  }
+  id_key = g->hostkey[LUA_HOSTKEY_EFFECT_ID];
+  if (id_key == NULL)
+    id_key = g->hostkey[LUA_HOSTKEY_EFFECT_ID] = luaS_newliteral(L, "_c_effect_id");
+  t = luaH_new(L, 0, 1);  /* 2 hash slots: fits _c_effect_id + _destroyed with 0 rehashes */
+  t->metatable = hvalue(mt_val);
+  setsvalue(&kobj, id_key);
+  slot = luaH_set(L, t, &kobj);
+  setnvalue(slot, cast(lua_Number, id));
+  sethvalue(L->top, t);
+  if (out_ref != NULL) {
+    *out_ref = fast_registry_ref(L, L->top);
+  }
+  api_incr_top(L);
+  lua_unlock(L);
+  return 1;
+}
+
+
+LUA_API int lua_destroy_ieffect_fast (lua_State *L, int idx, uint32_t *out_id) {
+  const TObject *o;
+  Table *t;
+  global_State *g;
+  TString *id_key;
+  TString *dest_key;
+  const TObject *v;
+  TObject tmp;
+  TObject kobj;
+  TObject *slot;
+  int found = 0;
+  lua_lock(L);
+  o = fast_index_acceptable(L, idx);
+  if (o == NULL || !ttistable(o)) {
+    lua_unlock(L);
+    return 0;
+  }
+  t = hvalue(o);
+  g = G(L);
+  id_key = g->hostkey[LUA_HOSTKEY_EFFECT_ID];
+  if (id_key == NULL)
+    id_key = g->hostkey[LUA_HOSTKEY_EFFECT_ID] = luaS_newliteral(L, "_c_effect_id");
+  v = fast_getstr(t, id_key);
+  if (ttisnumber(v)) {
+    if (out_id) *out_id = cast(uint32_t, nvalue(v));
+    found = 1;
+  }
+  else if ((v = luaV_tonumber(v, &tmp)) != NULL) {
+    if (out_id) *out_id = cast(uint32_t, nvalue(v));
+    found = 1;
+  }
+  dest_key = g->hostkey[LUA_HOSTKEY_DESTROYED];
+  if (dest_key == NULL)
+    dest_key = g->hostkey[LUA_HOSTKEY_DESTROYED] = luaS_newliteral(L, "_destroyed");
+  setsvalue(&kobj, dest_key);
+  slot = luaH_set(L, t, &kobj);
+  setbvalue(slot, 1);
+  lua_unlock(L);
+  return found;
+}
+
+
+LUA_API const void *lua_string_identity (lua_State *L, int idx,
+                                         const char **out_str, size_t *out_len) {
+  const TObject *o;
+  const TString *ts;
+  lua_lock(L);
+  o = fast_index_acceptable(L, idx);
+  if (o == NULL || !ttisstring(o)) {
+    lua_unlock(L);
+    return NULL;
+  }
+  ts = tsvalue(o);
+  if (out_str) *out_str = getstr(ts);
+  if (out_len) *out_len = ts->tsv.len;
+  lua_unlock(L);
+  return cast(const void *, ts);
+}
+
+
+LUA_API int lua_create_projectile_handle_fast (lua_State *L, void *proj_ptr,
+                                               uint32_t sim_gen, int class_ref,
+                                               int *out_ref) {
+  global_State *g;
+  const TObject *mt_val;
+  Table *t;
+  TObject kobj;
+  TObject vobj;
+  lua_lock(L);
+  luaC_checkGC(L);
+  mt_val = luaH_getnum(hvalue(registry(L)), class_ref);
+  if (!ttistable(mt_val)) {
+    lua_unlock(L);
+    return 0;
+  }
+  g = G(L);
+  if (g->cobj_key[0] == NULL) {
+    g->cobj_key[0] = luaS_newliteral(L, "_c_object");
+    g->cobj_key[1] = luaS_newliteral(L, "_c_unit");
+    g->cobj_key[2] = luaS_newliteral(L, "_c_sim_gen");
+  }
+  t = luaH_new(L, 0, 2);  /* 4 hash slots: fits _c_object, _c_sim_gen, DamageData, Trash */
+  t->metatable = hvalue(mt_val);
+  setsvalue(&kobj, g->cobj_key[0]);
+  setpvalue(luaH_set(L, t, &kobj), proj_ptr);
+  setsvalue(&kobj, g->cobj_key[2]);
+  setnvalue(&vobj, cast(lua_Number, sim_gen));
+  setobj2t(luaH_set(L, t, &kobj), &vobj);
+  luaH_note_cobj_val(L, t, &kobj, &vobj);
+  sethvalue(L->top, t);
+  if (out_ref != NULL) {
+    *out_ref = fast_registry_ref(L, L->top);
+  }
+  api_incr_top(L);
+  lua_unlock(L);
+  return 1;
+}
+
+
+static int find_fork_site_at_level (lua_State *L, int level,
+                                    const void **out_src_ts,
+                                    const char **out_src_str, size_t *out_src_len,
+                                    int *out_line) {
+  CallInfo *ci;
+  for (ci = L->ci; level > 0 && ci > L->base_ci; ci--) {
+    level--;
+    if (!(ci->state & CI_C))
+      level -= ci->u.l.tailcalls;
+  }
+  if (level != 0 || ci == L->base_ci || (ci->state & CI_C)) return 0;
+  {
+    Proto *p = ci_func(ci)->l.p;
+    const Instruction *pc_ptr = (ci->state & CI_HASFRAME) ? *ci->u.l.pc : ci->u.l.savedpc;
+    int pc_rel = pcRel(pc_ptr, p);
+    int line = (pc_rel >= 0) ? getline(p, pc_rel) : -1;
+    if (line > 0 && p->source != NULL) {
+      if (out_src_ts) *out_src_ts = cast(const void *, p->source);
+      if (out_src_str) *out_src_str = getstr(p->source);
+      if (out_src_len) *out_src_len = p->source->tsv.len;
+      if (out_line) *out_line = line;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+
+LUA_API int lua_fork_thread_fast (lua_State *L, int nargs,
+                                  lua_State **out_co, int *out_co_ref,
+                                  const void **out_src_ts,
+                                  const char **out_src_str, size_t *out_src_len,
+                                  int *out_line) {
+  lua_State *co;
+  TObject thobj;
+  int i;
+  int found_site;
+  if (out_src_ts) *out_src_ts = NULL;
+  if (out_src_str) *out_src_str = NULL;
+  if (out_src_len) *out_src_len = 0;
+  if (out_line) *out_line = 0;
+  lua_lock(L);
+  luaC_checkGC(L);
+  co = luaE_newthread(L);
+  luaD_checkstack(co, nargs + 1);
+  for (i = 0; i <= nargs; i++) {
+    setobj2s(co->top++, L->base + i);
+  }
+  setthvalue(&thobj, co);
+  if (out_co) *out_co = co;
+  if (out_co_ref) {
+    int ref = fast_registry_ref(L, &thobj);
+    *out_co_ref = ref;
+    if (ref == -2) {
+      /* Caller will fall back once to luaL_ref using pushed thread. */
+      setobj2s(L->top, &thobj);
+      api_incr_top(L);
+    }
+  }
+  /* Exact match for ThreadManager::fork_thread: try level 2 first, then level 1. */
+  found_site = find_fork_site_at_level(L, 2, out_src_ts, out_src_str, out_src_len, out_line);
+  if (!found_site) {
+    found_site = find_fork_site_at_level(L, 1, out_src_ts, out_src_str, out_src_len, out_line);
+  }
+  lua_unlock(L);
+  return found_site;
+}
+
+
+LUA_API int lua_resume_thread_fast (lua_State *co, int *out_kind,
+                                    int *out_ticks, void **out_waitable) {
+  int top = cast(int, co->top - co->base);
+  int nargs = top > 1 ? top - 1 : 0;
+  int status = lua_resume(co, nargs);
+  if (status != 0) {
+    if (out_kind) *out_kind = -1;
+    return status;
+  }
+  lua_lock(co);
+  /* Equivalent to lua_getstack(co, 0, &ar) == 0 (ldebug.c:103). */
+  if (co->ci == co->base_ci) {
+    co->top = co->base;
+    if (out_kind) *out_kind = LUA_THREAD_DEAD;
+    lua_unlock(co);
+    return 0;
+  }
+  if (co->top > co->base) {
+    const TObject *last = co->top - 1;
+    if (ttisnumber(last)) {
+      if (out_ticks) *out_ticks = cast(int, nvalue(last));
+      if (out_kind) *out_kind = LUA_THREAD_YIELD_NUM;
+      co->top = co->base;
+      lua_unlock(co);
+      return 0;
+    }
+    if (ttislightuserdata(last)) {
+      if (out_waitable) *out_waitable = pvalue(last);
+      if (out_kind) *out_kind = LUA_THREAD_YIELD_PTR;
+      co->top = co->base;
+      lua_unlock(co);
+      return 0;
+    }
+  }
+  co->top = co->base;
+  if (out_kind) *out_kind = LUA_THREAD_YIELD_NONE;
+  lua_unlock(co);
+  return 0;
+}
+
+
+LUA_API const void *lua_category_table_ptr (lua_State *L, int idx) {
+  const TObject *o;
+  const Table *t;
+  global_State *g;
+  lua_lock(L);
+  o = fast_index_acceptable(L, idx);
+  if (o == NULL || !ttistable(o)) {
+    lua_unlock(L);
+    return NULL;
+  }
+  t = hvalue(o);
+  g = G(L);
+  if (g->category_mt == NULL || t->metatable != g->category_mt) {
+    lua_unlock(L);
+    return NULL;
+  }
+  lua_unlock(L);
+  return cast(const void *, t);
 }
 
 

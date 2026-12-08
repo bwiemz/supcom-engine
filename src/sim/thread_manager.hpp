@@ -127,6 +127,13 @@ private:
     /// Interned unique Lua source strings (deque for pointer stability of string_view keys).
     std::deque<std::string> source_pool_;
     std::unordered_map<std::string_view, u32> source_pool_index_;
+    /// Transient direct-mapped TString* -> source_pool_ id cache, guarded by osc_lua_gc_epoch.
+    struct SourceTsSlot {
+        const void* ts = nullptr;
+        u32 source_id = 0;
+    };
+    u64 source_ts_gc_epoch_ = 0;
+    SourceTsSlot source_ts_cache_[64]{};
     bool resuming_ = false; // true while inside resume_all loop
     i32 running_slot_ = -1; // active threads_ index during lua_resume
     size_t dead_count_ = 0; // dead entries currently in threads_

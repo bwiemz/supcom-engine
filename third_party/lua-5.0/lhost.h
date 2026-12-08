@@ -119,6 +119,8 @@ LUA_API unsigned int lua_read_ui_layout (lua_State *L, int idx,
 #define LUA_HOSTKEY_LAYER_SEABED           30
 #define LUA_HOSTKEY_LAYER_SUB              31
 #define LUA_HOSTKEY_LAYER_ORBIT            32
+#define LUA_HOSTKEY_ONCREATE               33
+#define LUA_HOSTKEY_DESTROY                34
 
 /* Direct Table* read of numeric `_c_effect_id` on table at `idx` (0 stack ops).
    Returns 1 and writes `*out_id` when present and numeric, else 0. */
@@ -149,6 +151,64 @@ LUA_API int lua_read_sound_table (lua_State *L, int idx,
                                   const char **out_bank, size_t *out_bank_len,
                                   const char **out_cue, size_t *out_cue_len,
                                   const char **out_lod, size_t *out_lod_len);
+
+/* Direct Table* creation of an IEffect Lua handle `{ _c_effect_id = id }` AND
+   inline FREELIST_REF registry ref allocation (100% compatible with luaL_ref /
+   luaL_unref). Pushes the new table, writes `*out_ref`, and returns 1 on fast
+   path; returns 0 (pushing nothing) if `__osc_ieffect_mt` is not cached yet. */
+LUA_API int lua_push_ieffect_fast_ref (lua_State *L, uint32_t id, int *out_ref);
+
+/* Fused IEffect:Destroy fast path: reads numeric `_c_effect_id` into `*out_id`
+   and sets `_destroyed = true` on table `idx` in one call. Returns 1 if `idx`
+   was a table with numeric `_c_effect_id`, else 0 (still sets `_destroyed` if
+   `idx` is a table). */
+LUA_API int lua_destroy_ieffect_fast (lua_State *L, int idx, uint32_t *out_id);
+
+/* Return the interned TString* identity of a Lua string at `idx` (0 stack ops)
+   plus its data pointer and length, or NULL if `idx` is not a string. Valid
+   only while osc_lua_gc_epoch(L) has not advanced (or while the string stays
+   pinned). */
+LUA_API const void *lua_string_identity (lua_State *L, int idx,
+                                         const char **out_str, size_t *out_len);
+
+/* Fused projectile Lua handle creation: allocates a 4-hash-slot table (0
+   rehashes), attaches registry[class_ref] as metatable, sets `_c_object` and
+   `_c_sim_gen`, allocates a FREELIST_REF registry ref into `*out_ref`, and
+   pushes the handle onto the stack. Returns 1 on success, 0 if class_ref does
+   not resolve to a table (pushing nothing). */
+LUA_API int lua_create_projectile_handle_fast (lua_State *L, void *proj_ptr,
+                                               uint32_t sim_gen, int class_ref,
+                                               int *out_ref);
+
+/* Fused ThreadManager::fork_thread fast path: creates a new coroutine, moves
+   fn + `nargs` args from `L` (consuming them), allocates a FREELIST_REF
+   registry ref for the coroutine into `*out_co_ref`, and reads the caller's
+   exact fork site (Proto::source TString* + lineinfo) directly without
+   lua_getinfo("S") / luaO_chunkid. Returns 1 on success, 0 if caller has no
+   Lua frame (still succeeds creating coroutine; `*out_src_ts` is NULL). */
+LUA_API int lua_fork_thread_fast (lua_State *L, int nargs,
+                                  lua_State **out_co, int *out_co_ref,
+                                  const void **out_src_ts,
+                                  const char **out_src_str, size_t *out_src_len,
+                                  int *out_line);
+
+/* Return codes for lua_resume_thread_fast (*out_kind): */
+#define LUA_THREAD_DEAD       0
+#define LUA_THREAD_YIELD_NUM  1
+#define LUA_THREAD_YIELD_PTR  2
+#define LUA_THREAD_YIELD_NONE 3
+
+/* Fused ThreadManager::resume_all fast path: computes nargs, runs lua_resume,
+   checks `co->ci == co->base_ci` (dead) without lua_getstack, extracts yielded
+   number or lightuserdata, and clears the coroutine stack on non-error return.
+   Returns 0 on normal yield/completion (with *out_kind set), or non-zero Lua
+   error status (leaving error message on top of `co`'s stack). */
+LUA_API int lua_resume_thread_fast (lua_State *co, int *out_kind,
+                                    int *out_ticks, void **out_waitable);
+
+/* Fast category-table check: returns `(const void *)hvalue(o)` if `idx` is a
+   table whose metatable equals the registered category metatable, else NULL. */
+LUA_API const void *lua_category_table_ptr (lua_State *L, int idx);
 
 #ifdef __cplusplus
 }

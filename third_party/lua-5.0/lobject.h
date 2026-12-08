@@ -293,10 +293,18 @@ typedef struct Node {
 } Node;
 
 
+/* OpenSupCom: sticky table metadata stored in free 64-bit padding byte
+   (offset 12, never cleared by `t->flags = 0'). */
+#define TABLE_IS_INDEX_TARGET  (1u << 0u)  /* used as mt/__index in VM index cache */
+#define TABLE_HAS_CUNIT        (1u << 1u)  /* _c_unit key written (weapons) */
+#define TABLE_HAS_SIMGEN       (1u << 2u)  /* _c_sim_gen key written */
+
+
 typedef struct Table {
   CommonHeader;
   lu_byte flags;  /* 1<<p means tagmethod(p) is not present */ 
   lu_byte lsizenode;  /* log2 of size of `node' array */
+  lu_byte extra_flags;  /* OpenSupCom: TABLE_* sticky flags (free padding byte) */
   struct Table *metatable;
   TObject *array;  /* array part */
   Node *node;

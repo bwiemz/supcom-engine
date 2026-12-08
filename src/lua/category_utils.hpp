@@ -51,7 +51,8 @@ public:
     struct Compiled;
 
 private:
-    std::shared_ptr<const Compiled> compiled_;
+    const Compiled* ptr_ = nullptr;
+    std::shared_ptr<const Compiled> owned_;
 };
 
 /// Register `osc_category_mt` at `mt_idx` for `L`'s global Lua state and clear

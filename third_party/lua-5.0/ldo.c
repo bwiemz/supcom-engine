@@ -112,7 +112,7 @@ int luaD_rawrunprotected (lua_State *L, Pfunc f, void *ud) {
      protected call instead of escaping a catch block with L->errorJmp
      still pointing at this frame. */
   const char *foreign = NULL;
-  char foreign_msg[256];
+  static thread_local char foreign_msg[256];
   try {
     (*f)(L, ud);
   }

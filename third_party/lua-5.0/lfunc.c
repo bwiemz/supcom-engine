@@ -28,7 +28,25 @@ Closure *luaF_newCclosure (lua_State *L, int nelems) {
 
 
 Closure *luaF_newLclosure (lua_State *L, int nelems, TObject *e) {
-  Closure *c = cast(Closure *, luaM_malloc(L, sizeLclosure(nelems)));
+  global_State *g = G(L);
+  Closure *c;
+  if (nelems == 0 && g->nlclosure0_pool > 0) {
+    void *p = g->lclosure0_pool;
+    g->lclosure0_pool = *cast(void **, p);
+    g->nlclosure0_pool--;
+    g->nblocks += cast(lu_mem, sizeLclosure(0));
+    c = cast(Closure *, p);
+  }
+  else if (nelems == 1 && g->nlclosure1_pool > 0) {
+    void *p = g->lclosure1_pool;
+    g->lclosure1_pool = *cast(void **, p);
+    g->nlclosure1_pool--;
+    g->nblocks += cast(lu_mem, sizeLclosure(1));
+    c = cast(Closure *, p);
+  }
+  else {
+    c = cast(Closure *, luaM_malloc(L, sizeLclosure(nelems)));
+  }
   luaC_link(L, valtogco(c), LUA_TFUNCTION);
   c->l.isC = 0;
   c->l.g = *e;
@@ -38,6 +56,7 @@ Closure *luaF_newLclosure (lua_State *L, int nelems, TObject *e) {
 
 
 UpVal *luaF_findupval (lua_State *L, StkId level) {
+  global_State *g = G(L);
   GCObject **pp = &L->openupval;
   UpVal *p;
   UpVal *v;
@@ -45,7 +64,16 @@ UpVal *luaF_findupval (lua_State *L, StkId level) {
     if (p->v == level) return p;
     pp = &p->next;
   }
-  v = luaM_new(L, UpVal);  /* not found: create a new one */
+  if (g->nupval_pool > 0) {
+    void *blk = g->upval_pool;
+    g->upval_pool = *cast(void **, blk);
+    g->nupval_pool--;
+    g->nblocks += cast(lu_mem, sizeof(UpVal));
+    v = cast(UpVal *, blk);
+  }
+  else {
+    v = luaM_new(L, UpVal);  /* not found: create a new one */
+  }
   v->tt = LUA_TUPVAL;
   v->marked = 1;  /* open upvalues should not be collected */
   v->v = level;  /* current value lives in the stack */
@@ -103,9 +131,41 @@ void luaF_freeproto (lua_State *L, Proto *f) {
 
 
 void luaF_freeclosure (lua_State *L, Closure *c) {
-  int size = (c->c.isC) ? sizeCclosure(c->c.nupvalues) :
-                          sizeLclosure(c->l.nupvalues);
-  luaM_free(L, c, size);
+  global_State *g = G(L);
+  if (!c->c.isC) {
+    if (c->l.nupvalues == 0 && g->nlclosure0_pool < LCLOSURE0_POOL_MAX) {
+      g->nblocks -= cast(lu_mem, sizeLclosure(0));
+      *cast(void **, c) = g->lclosure0_pool;
+      g->lclosure0_pool = c;
+      g->nlclosure0_pool++;
+      return;
+    }
+    if (c->l.nupvalues == 1 && g->nlclosure1_pool < LCLOSURE1_POOL_MAX) {
+      g->nblocks -= cast(lu_mem, sizeLclosure(1));
+      *cast(void **, c) = g->lclosure1_pool;
+      g->lclosure1_pool = c;
+      g->nlclosure1_pool++;
+      return;
+    }
+  }
+  {
+    int size = (c->c.isC) ? sizeCclosure(c->c.nupvalues) :
+                            sizeLclosure(c->l.nupvalues);
+    luaM_free(L, c, size);
+  }
+}
+
+
+void luaF_freeupval (lua_State *L, UpVal *uv) {
+  global_State *g = G(L);
+  if (g->nupval_pool < UPVAL_POOL_MAX) {
+    g->nblocks -= cast(lu_mem, sizeof(UpVal));
+    *cast(void **, uv) = g->upval_pool;
+    g->upval_pool = uv;
+    g->nupval_pool++;
+    return;
+  }
+  luaM_freelem(L, uv);
 }
 
 

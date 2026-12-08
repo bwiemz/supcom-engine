@@ -13,6 +13,7 @@
 
 extern "C" {
 #include <lauxlib.h>
+#include <lhost.h>
 #include <lua.h>
 }
 
@@ -120,6 +121,8 @@ void ThreadManager::rebuild_indices() {
     ref_to_slot_.clear();
     dead_count_ = 0;
     running_slot_ = -1;
+    source_ts_gc_epoch_ = 0;
+    std::fill(std::begin(source_ts_cache_), std::end(source_ts_cache_), SourceTsSlot{});
     const size_t n = threads_.size();
     if (wake_ticks_.size() != n) {
         wake_ticks_.resize(n, 0);
@@ -220,6 +223,8 @@ void ThreadManager::rebind(lua_State* L) {
     pending_wake_ticks_.clear();
     pending_fork_sites_.clear();
     ref_to_slot_.clear();
+    source_ts_gc_epoch_ = 0;
+    std::fill(std::begin(source_ts_cache_), std::end(source_ts_cache_), SourceTsSlot{});
     dead_count_ = 0;
     running_slot_ = -1;
     resuming_ = false;
@@ -304,46 +309,46 @@ void ThreadManager::register_in_registry(lua_State* L) {
 
 int ThreadManager::fork_thread(lua_State* L) {
     // Stack: [1]=function, [2..n]=args
-    // No extra diagnostics needed — just the standard check
     luaL_checktype(L, 1, LUA_TFUNCTION);
-    int nargs = lua_gettop(L) - 1;
+    const int nargs = lua_gettop(L) - 1;
 
-    // Create a new coroutine
-    lua_State* co = lua_newthread(L);
-    // Stack: [1]=fn, [2..n]=args, [n+1]=thread
-
-    // Store thread ref in registry to prevent GC
-    lua_pushvalue(L, -1);
-    int ref = luaL_ref(L, LUA_REGISTRYINDEX);
-
-    // Move function and args to the coroutine's stack
-    lua_pushvalue(L, 1); // function
-    lua_xmove(L, co, 1);
-    for (int i = 2; i <= nargs + 1; i++) {
-        lua_pushvalue(L, i);
-        lua_xmove(L, co, 1);
+    // Fused L5 fork: creates coroutine, copies fn+args directly, allocates
+    // registry ref inline (falling back to luaL_ref once if freelist unset),
+    // and captures exact level-2/level-1 Proto->source TString* + line without
+    // lua_Debug / luaO_chunkid overhead.
+    lua_State* co = nullptr;
+    int ref = LUA_NOREF;
+    const void* src_ts = nullptr;
+    const char* src_str = nullptr;
+    size_t src_len = 0;
+    int line = 0;
+    const int found_site =
+        lua_fork_thread_fast(L, nargs, &co, &ref, &src_ts, &src_str, &src_len, &line);
+    if (ref == LUA_NOREF) {
+        // lua_fork_thread_fast pushed `co` onto L for one-time luaL_ref fallback.
+        ref = luaL_ref(L, LUA_REGISTRYINDEX);
     }
 
-    // Capture lightweight fork-site metadata (interned source id + line; no heap
-    // string concat on fork, formatted lazily on error/slow-resume/describe/save).
-    // Try level 2 first (actual call site, e.g. OnStopBeingBuilt line 2409),
-    // then fall back to level 1 (wrapper method, e.g. Unit:ForkThread line 414).
+    // Unconditionally preserve deterministic fork_sites_ for StateIO::save.
     ForkSite site;
-    {
-        lua_Debug ar;
-        for (int level = 2; level >= 1; --level) {
-            if (lua_getstack(L, level, &ar)) {
-                lua_getinfo(L, "l", &ar);
-                if (ar.currentline > 0) {
-                    lua_getinfo(L, "S", &ar);
-                    if (ar.source) {
-                        site.source_id = intern_source(ar.source);
-                        site.line = ar.currentline;
-                        break;
-                    }
-                }
-            }
+    if (found_site && src_ts != nullptr && src_str != nullptr && line > 0) {
+        const u64 ep = osc_lua_gc_epoch(L);
+        if (ep != source_ts_gc_epoch_) {
+            source_ts_gc_epoch_ = ep;
+            std::fill(std::begin(source_ts_cache_), std::end(source_ts_cache_), SourceTsSlot{});
         }
+        const auto h = static_cast<size_t>((reinterpret_cast<uintptr_t>(src_ts) >> 4) ^
+                                           (reinterpret_cast<uintptr_t>(src_ts) >> 12));
+        auto& slot = source_ts_cache_[h & (std::size(source_ts_cache_) - 1)];
+        if (slot.ts == src_ts && slot.source_id != 0) {
+            site.source_id = slot.source_id;
+        } else {
+            const u32 id = intern_source(std::string_view(src_str, src_len));
+            slot.ts = src_ts;
+            slot.source_id = id;
+            site.source_id = id;
+        }
+        site.line = line;
     }
 
     ThreadEntry entry;
@@ -351,10 +356,6 @@ int ThreadManager::fork_thread(lua_State* L) {
     entry.lua_ref = ref;
     entry.serial = next_serial_++;
     entry.dead = false;
-
-    // Pop the raw thread — we return a wrapper table instead.
-    // The raw thread stays alive via the registry ref.
-    lua_pop(L, 1);
 
     // Build wrapper: { _c_ref, _c_serial } with shared metatable that has Destroy.
     // This matches the original engine's CThread userdata behavior.
@@ -494,6 +495,58 @@ void ThreadManager::resume_all(u32 current_tick) {
         }
         auto& t = threads_[i];
         if (t.dead) {
+            continue;
+        }
+
+        if (!need_hook && !timed && !lua_prof) {
+            // Fused L5 hot path: combines nargs, lua_resume, dead check, yield
+            // value extraction, and stack reset in one Lua boundary call.
+            int kind = -1;
+            int yield_ticks = 0;
+            void* yield_waitable = nullptr;
+            int status = 0;
+            {
+                const i32 prev_slot = running_slot_;
+                running_slot_ = static_cast<i32>(i);
+                const ActiveThreadGuard guard(t.coroutine, this);
+                status = lua_resume_thread_fast(t.coroutine, &kind, &yield_ticks, &yield_waitable);
+                running_slot_ = prev_slot;
+            }
+            if (status == 0) {
+                if (kind == LUA_THREAD_DEAD) {
+                    mark_dead(i);
+                } else if (t.suspended) {
+                    wake_ticks_[i] = INT32_MAX;
+                } else if (kind == LUA_THREAD_YIELD_NUM) {
+                    if (yield_ticks == 0) {
+                        again = true;
+                        continue;
+                    }
+                    if (!t.dead) {
+                        wake_ticks_[i] = now + std::max(1, yield_ticks - 1);
+                    }
+                } else if (kind == LUA_THREAD_YIELD_PTR) {
+                    auto* waitable = static_cast<Waitable*>(yield_waitable);
+                    waitable->set_waiting_thread(t.lua_ref, t.serial);
+                    wake_ticks_[i] = INT32_MAX;
+                    continue;
+                } else {
+                    if (!t.dead) {
+                        wake_ticks_[i] = now + 1;
+                    }
+                }
+            } else {
+                const char* err = lua_tostring(t.coroutine, -1);
+                const std::string src = format_source(fork_sites_[i]);
+                spdlog::warn("Thread error: {} [forked at {}]", err ? err : "(unknown)",
+                             src.empty() ? "?" : src);
+                if (test_status::count_lua_failures()) {
+                    test_status::record_failure(fmt::format("Lua thread error: {} [forked at {}]",
+                                                            err ? err : "(unknown)",
+                                                            src.empty() ? "?" : src));
+                }
+                mark_dead(i);
+            }
             continue;
         }
 
