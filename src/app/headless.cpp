@@ -62,10 +62,14 @@ std::string victors(const osc::sim::SimState& sim) {
 } // namespace
 
 void App::tick_headless() {
+    osc::Profiler::instance().begin_frame();
     const auto start = BenchRecorder::Clock::now();
     sim_state->tick();
-    if (bench) bench->record(BenchRecorder::Clock::now() - start);
-    if (telemetry) telemetry->after_tick(*sim_state);
+    const auto elapsed = BenchRecorder::Clock::now() - start;
+    osc::Profiler::instance().end_frame();
+    const double ms = std::chrono::duration<double, std::milli>(elapsed).count();
+    if (bench) bench->record_tick(elapsed, *sim_state);
+    if (telemetry) telemetry->after_tick(*sim_state, ms);
 }
 
 int App::run_headless() {
@@ -157,9 +161,7 @@ int App::run_headless() {
         spdlog::info("Running {} sim ticks ({:.1f}s game time)...", opt.tick_count,
                      opt.tick_count * osc::sim::SimState::SECONDS_PER_TICK);
         for (osc::u32 i = sim_state->tick_count(); i < opt.tick_count; i++) {
-            osc::Profiler::instance().begin_frame();
             tick_headless();
-            osc::Profiler::instance().end_frame();
             if (!after_headless_tick() || sim_state->game_over()) {
                 break;
             }

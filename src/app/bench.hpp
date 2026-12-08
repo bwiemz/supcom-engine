@@ -4,6 +4,8 @@
 // and which game it was, for tools/bench.py to compare with a baseline.
 // Measuring reads clocks only: the game is the one it would be without it.
 
+#include "core/types.hpp"
+
 #include <chrono>
 #include <string>
 #include <vector>
@@ -13,6 +15,23 @@ class SimState;
 }
 
 namespace osc::app {
+
+/// One profiler zone captured during a slow-tick spike.
+struct SlowTickZone {
+    std::string name;
+    double self_us = 0;
+    double inclusive_us = 0;
+    u32 calls = 0;
+};
+
+/// Detailed breakdown of a single tick exceeding the slow-tick threshold.
+struct SlowTickSpike {
+    size_t tick = 0;
+    double ms = 0;
+    size_t entities = 0;
+    size_t active_threads = 0;
+    std::vector<SlowTickZone> top_zones;
+};
 
 /// A run of tick times' figures, in milliseconds.
 struct TickStats {
@@ -34,12 +53,16 @@ TickStats tick_stats(const std::vector<double>& tick_ms);
 class BenchRecorder {
 public:
     using Clock = std::chrono::steady_clock;
+    static constexpr double kDefaultSpikeThresholdMs = 50.0;
 
     /// Loading counts from here to the first tick.
     explicit BenchRecorder(std::string report_path);
 
     /// One tick's time.
     void record(Clock::duration tick);
+    /// One tick's time plus slow-tick spike capture (logs & records spikes
+    /// over `spike_threshold_ms_`, including top profiler zones when enabled).
+    void record_tick(Clock::duration tick, sim::SimState& sim);
     /// `ticks` ticks run together in `ms` (a frame's, or a sim job's): each
     /// counted at their mean.
     void record_ms(double ms, size_t ticks);
@@ -49,6 +72,10 @@ public:
     /// What the run is (a Performance Lab scenario's name), and the tick it
     /// started from (a saved game's).
     void set_scenario(std::string name, size_t start_tick);
+    /// Threshold in ms above which a tick is dumped as a spike (0 disables).
+    void set_spike_threshold_ms(double ms) { spike_threshold_ms_ = ms; }
+    [[nodiscard]] double spike_threshold_ms() const { return spike_threshold_ms_; }
+    [[nodiscard]] const std::vector<SlowTickSpike>& spikes() const { return spikes_; }
 
     /// Write the report: the ticks' figures, overall and for each 1,000
     /// ticks, and the ten slowest ticks; the load time; the game's checksum
@@ -65,6 +92,9 @@ private:
     Clock::time_point created_;
     Clock::time_point first_tick_{};
     std::vector<double> tick_ms_;
+    std::vector<SlowTickSpike> spikes_;
+    double spike_threshold_ms_ = kDefaultSpikeThresholdMs;
+    size_t spikes_logged_ = 0;
     std::string scenario_;
     size_t start_tick_ = 0;
     double unit_ticks_ = 0; ///< units summed over the ticks noted

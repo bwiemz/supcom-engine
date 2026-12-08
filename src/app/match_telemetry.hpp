@@ -75,6 +75,9 @@ class MatchTelemetry {
 public:
     /// A sample every 5 game seconds (30 until schema 2).
     static constexpr u32 kSampleEvery = 50;
+    /// Default slow-tick spike dump threshold in ms (overridable via
+    /// OSC_SPIKE_THRESHOLD_MS or set_spike_threshold_ms; 0 disables).
+    static constexpr f64 kDefaultSpikeThresholdMs = 50.0;
 
     /// Opens (truncates) `path`; is_open() says whether it could.
     explicit MatchTelemetry(const std::string& path);
@@ -85,10 +88,16 @@ public:
 
     [[nodiscard]] bool is_open() const { return out_.is_open(); }
 
+    /// Set threshold in ms above which a tick emits a `spike` record (0 disables).
+    void set_spike_threshold_ms(f64 ms) { spike_threshold_ms_ = ms; }
+    [[nodiscard]] f64 spike_threshold_ms() const { return spike_threshold_ms_; }
+
     /// After a sim tick: the `match` record the first time, a tick's time,
     /// and the armies' samples when one is due. A tick it has seen is
-    /// ignored, so every frame may call it.
-    void after_tick(const sim::SimState& sim);
+    /// ignored, so every frame may call it. When `tick_ms >= 0`, uses that
+    /// exact tick duration for slow-tick spike detection instead of inter-tick
+    /// wall time.
+    void after_tick(sim::SimState& sim, f64 tick_ms = -1.0);
 
     /// How the game ran over the last stretch: a `perf` record.
     void write_perf(const PerfSample& p);
@@ -103,6 +112,7 @@ private:
     void write_match(const sim::SimState& sim);
     void write_samples(const sim::SimState& sim);
     void write_events(const sim::SimState& sim);
+    void write_spike(sim::SimState& sim, f64 ms);
 
     /// A unit as the events last saw it.
     struct Seen {
@@ -133,6 +143,7 @@ private:
     f64 tick_wall_ms_total_ = 0;
     f64 tick_wall_ms_worst_ = 0;
     u32 tick_wall_count_ = 0;
+    f64 spike_threshold_ms_ = kDefaultSpikeThresholdMs;
     /// Each army's result as of the last tick seen, for an `end` written
     /// without the sim (the destructor's).
     std::vector<std::string> army_results_;

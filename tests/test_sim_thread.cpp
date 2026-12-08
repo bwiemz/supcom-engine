@@ -71,7 +71,12 @@ TEST_CASE("A watched Lua state used off its owner's thread is counted", "[simthr
     osc::lua::watch_lua_state(L, other_id);
     lua_pushnil(L);
     lua_pop(L, 1);
+#ifdef OSC_LUA_THREAD_CHECK
     CHECK(osc::lua::lua_thread_violations() > before);
+#else
+    // Release builds compile lua_lock(L) out unless OSC_LUA_THREAD_CHECK is enabled.
+    CHECK(osc::lua::lua_thread_violations() == before);
+#endif
 
     // Anyone's again: no more counted
     osc::lua::watch_lua_state(L, {});

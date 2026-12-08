@@ -7,12 +7,15 @@
 #include "sim/entity.hpp"
 #include "sim/lua_profile.hpp"
 #include "sim/sim_state.hpp"
+#include "sim/thread_manager.hpp"
 
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
+#include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <numeric>
 
@@ -36,6 +39,36 @@ nlohmann::json to_json(const TickStats& s) {
 constexpr size_t kWindow = 1000; ///< ticks per window of the report
 constexpr size_t kSlowest = 10;  ///< the slowest ticks the report lists
 constexpr size_t kTopLua = 40;   ///< the Lua functions and engine calls listed
+constexpr size_t kTopSpikeZones = 8;
+constexpr size_t kMaxStoredSpikes = 256;
+constexpr size_t kMaxLoggedSpikes = 64;
+
+double env_spike_threshold_ms(double fallback) {
+    const char* raw = std::getenv("OSC_SPIKE_THRESHOLD_MS");
+    if (!raw || !*raw) return fallback;
+    char* end = nullptr;
+    const double parsed = std::strtod(raw, &end);
+    if (end == raw || !std::isfinite(parsed) || parsed < 0.0) return fallback;
+    return parsed;
+}
+
+std::vector<SlowTickZone> collect_spike_zones() {
+    std::vector<SlowTickZone> out;
+    const Profiler& p = Profiler::instance();
+    if (!p.enabled()) return out;
+    const u32 n = p.last_frame_zone_count();
+    const ProfileFrameZone* raw = p.last_frame_zones();
+    out.reserve(n);
+    for (u32 i = 0; i < n; ++i) {
+        out.push_back({raw[i].name, raw[i].self_us, raw[i].elapsed_us, raw[i].call_count});
+    }
+    const size_t keep = std::min(out.size(), kTopSpikeZones);
+    std::partial_sort(
+        out.begin(), out.begin() + static_cast<std::ptrdiff_t>(keep), out.end(),
+        [](const SlowTickZone& a, const SlowTickZone& b) { return a.self_us > b.self_us; });
+    out.resize(keep);
+    return out;
+}
 
 /// The profile of the run (--profile): each zone, the costliest by its own
 /// time first, the Lua functions that ran the most instructions, and the
@@ -99,11 +132,40 @@ TickStats tick_stats(const std::vector<double>& tick_ms) {
 }
 
 BenchRecorder::BenchRecorder(std::string report_path)
-    : path_(std::move(report_path)), created_(Clock::now()) {}
+    : path_(std::move(report_path)), created_(Clock::now()),
+      spike_threshold_ms_(env_spike_threshold_ms(kDefaultSpikeThresholdMs)) {}
 
 void BenchRecorder::record(Clock::duration tick) {
     if (tick_ms_.empty()) first_tick_ = Clock::now() - tick;
     tick_ms_.push_back(std::chrono::duration<double, std::milli>(tick).count());
+}
+
+void BenchRecorder::record_tick(Clock::duration tick, sim::SimState& sim) {
+    record(tick);
+    const double ms = tick_ms_.back();
+    if (spike_threshold_ms_ <= 0.0 || ms < spike_threshold_ms_) return;
+
+    SlowTickSpike spike;
+    spike.tick = sim.tick_count() > 0 ? sim.tick_count() : tick_ms_.size();
+    spike.ms = ms;
+    spike.entities = sim.entity_registry().count();
+    spike.active_threads = sim.thread_manager().active_count();
+    spike.top_zones = collect_spike_zones();
+
+    if (spikes_logged_ < kMaxLoggedSpikes) {
+        std::string zones_str;
+        const size_t show = std::min<size_t>(spike.top_zones.size(), 5);
+        for (size_t i = 0; i < show; ++i) {
+            const auto& z = spike.top_zones[i];
+            zones_str +=
+                fmt::format("{}{}={:.0f}/{:.0f}us", i == 0 ? " | zones(self/incl): " : ", ", z.name,
+                            z.self_us, z.inclusive_us);
+        }
+        spdlog::warn("[spike] tick {} took {:.2f} ms (entities={}, threads={}){}", spike.tick,
+                     spike.ms, spike.entities, spike.active_threads, zones_str);
+        ++spikes_logged_;
+    }
+    if (spikes_.size() < kMaxStoredSpikes) spikes_.push_back(std::move(spike));
 }
 
 void BenchRecorder::record_ms(double ms, size_t ticks) {
@@ -191,6 +253,23 @@ bool BenchRecorder::write(const sim::SimState& sim) const {
     full["scenario"] = scenario_;
     full["start_tick"] = start_tick_;
     full["units_mean"] = unit_notes_ ? unit_ticks_ / static_cast<double>(unit_notes_) : 0.0;
+    full["spike_threshold_ms"] = spike_threshold_ms_;
+    nlohmann::json spike_list = nlohmann::json::array();
+    for (const SlowTickSpike& s : spikes_) {
+        nlohmann::json zarr = nlohmann::json::array();
+        for (const SlowTickZone& z : s.top_zones) {
+            zarr.push_back({{"name", z.name},
+                            {"self_us", z.self_us},
+                            {"inclusive_us", z.inclusive_us},
+                            {"calls", z.calls}});
+        }
+        spike_list.push_back({{"tick", s.tick},
+                              {"ms", s.ms},
+                              {"entities", s.entities},
+                              {"threads", s.active_threads},
+                              {"zones", std::move(zarr)}});
+    }
+    full["slow_ticks"] = std::move(spike_list);
     if (Profiler::instance().enabled()) full["profile"] = profile_json(tick_ms_.size());
     std::ofstream out(path_, std::ios::binary | std::ios::trunc);
     if (!out) return false;

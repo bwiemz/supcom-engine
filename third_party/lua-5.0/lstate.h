@@ -27,10 +27,17 @@
 */
 /* OpenSupCom (OE-134): the engine may install a check that a state is
 ** used only from the thread that owns it now (the sim's own thread runs the
-** sim's state while the main thread draws); none installed, none made. */
+** sim's state while the main thread draws). Compiled out in Release unless
+** OSC_LUA_THREAD_CHECK is defined so lua_lock(L) carries zero overhead. */
+#ifdef OSC_LUA_THREAD_CHECK
 extern void (*osc_lua_lock_check)(lua_State *L);
 #ifndef lua_lock
 #define lua_lock(L)	(osc_lua_lock_check ? osc_lua_lock_check(L) : (void) 0)
+#endif
+#else
+#ifndef lua_lock
+#define lua_lock(L)	((void) 0)
+#endif
 #endif
 
 #ifndef lua_unlock
