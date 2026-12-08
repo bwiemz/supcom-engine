@@ -12,9 +12,10 @@
 #include "sim/unit_command.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
-#include <unordered_map>
 #include <ostream>
+#include <unordered_map>
 #include <vector>
 
 namespace osc::sim {
@@ -127,21 +128,43 @@ bool attacking(const Unit& u) {
     return u.has_unit_state("Attacking");
 }
 
+/// Hoisted owner fields for ignored() inside candidate loops.
+struct OwnerIgnoreCtx {
+    const Unit* owner = nullptr;
+    EntityId owner_id{};
+    const std::string* layer = nullptr;
+    bool naval = false;
+    bool ignores_structures = false;
+    bool upgrading = false;
+    EntityId awaited{};
+    i32 army = -1;
+
+    static OwnerIgnoreCtx make(const Unit& u) {
+        return {
+            &u,
+            u.entity_id(),
+            &u.layer(),
+            u.is_naval(),
+            (u.footprint().flags & blueprints::kFootprintIgnoreStructures) != 0,
+            u.has_unit_state("Upgrading"),
+            awaited_transport(u),
+            u.army(),
+        };
+    }
+};
+
 /// Moho's func_IsSourceUnit, as steering asks it (mode 2): whether the
 /// owner ignores `c` altogether.
-bool ignored(const Unit& owner, const Unit& c) {
-    if (&c == &owner || !steers(c) || !c.is_mobile()) return true;
+bool ignored_fast(const OwnerIgnoreCtx& o, const Unit& c) {
+    if (&c == o.owner || !steers(c) || !c.is_mobile()) return true;
     if (c.has_unit_state("Attached")) return true;
-    if (c.layer() != owner.layer() || (owner.is_naval() && !c.is_naval())) return true;
+    if (c.layer() != *o.layer || (o.naval && !c.is_naval())) return true;
     if (can_fly(c) && (c.is_air_unit() || c.transport_capacity() > 0)) return true;
     // One that ignores structures passes over a unit with no footprint flags at all
     // (func_IsSourceUnit, 0x0062EEA0).
-    if ((owner.footprint().flags & blueprints::kFootprintIgnoreStructures) != 0 &&
-        c.footprint().flags == 0)
-        return true;
-    if (owner.has_unit_state("Upgrading") && c.creator_id() == owner.entity_id()) return true;
-    const EntityId awaited = awaited_transport(owner);
-    return awaited && awaited == awaited_transport(c);
+    if (o.ignores_structures && c.footprint().flags == 0) return true;
+    if (o.upgrading && c.creator_id() == o.owner_id) return true;
+    return o.awaited && o.awaited == awaited_transport(c);
 }
 
 /// Moho's func_UnitMoreInLineToOther(a1, a2): the one that faces the other
@@ -156,13 +179,37 @@ const Unit* more_in_line(const Unit& a1, const Unit& a2) {
     return a2_align <= a1_align ? &a2 : &a1;
 }
 
+/// Hoisted per-unit 2D OBB axes and constants invariant across predict() steps and candidates.
+struct UnitObb2D {
+    V2 forward;
+    V2 right;
+    f32 extent0 = 0;
+    f32 size_z = 0;
+    f32 max_accel = 0;
+    f32 two_accel = 0; ///< exact power-of-2 multiply for braking_lead division parity
+    f32 per = 0;
+
+    static UnitObb2D make(const Unit& u) {
+        const Quaternion& q = u.orientation();
+        const f32 a = u.drive().max_accel;
+        return {
+            {((q.w * q.y) + (q.z * q.x)) * 2.0f, 1.0f - ((q.y * q.y) + (q.x * q.x)) * 2.0f},
+            {1.0f - ((q.z * q.z) + (q.y * q.y)) * 2.0f, ((q.z * q.x) - (q.w * q.y)) * 2.0f},
+            (u.size_x() + u.size_z()) * 0.25f,
+            u.size_z(),
+            a,
+            a * 2.0f,
+            u.navigator().has_spline() ? kTick : kStep * kTick,
+        };
+    }
+};
+
 /// Moho's braking lead (sub_596930's helper): how far ahead of it a unit
 /// going `v` a second would stop.
-f32 braking_lead(const Vector3& v, const Unit& u, bool ignore_braking) {
-    if (ignore_braking) return 0;
+f32 braking_lead(const Vector3& v, const UnitObb2D& o, bool ignore_braking) {
+    if (ignore_braking || !(o.max_accel > 0.0f)) return 0.0f;
     const f32 speed_sq = v.x * v.x + v.y * v.y + v.z * v.z;
-    const f32 a = u.drive().max_accel;
-    return a > 0 ? speed_sq / (a * 2.0f) : 0.0f;
+    return speed_sq / o.two_accel;
 }
 
 /// A unit's box in plan view, led by its braking distance: Moho's
@@ -175,15 +222,12 @@ struct Box {
     f32 extent[2] = {};
 };
 
-Box box_of(const Unit& u, const Vector3& at, f32 lead, f32 length) {
-    const Quaternion& q = u.orientation();
-    const V2 forward{((q.w * q.y) + (q.z * q.x)) * 2.0f, 1.0f - ((q.y * q.y) + (q.x * q.x)) * 2.0f};
-    const V2 right{1.0f - ((q.z * q.z) + (q.y * q.y)) * 2.0f, ((q.z * q.x) - (q.w * q.y)) * 2.0f};
+Box box_of(const UnitObb2D& o, const Vector3& at, f32 lead, f32 length) {
     Box b;
-    b.center = {at.x + forward.x * lead, forward.z * lead + at.z};
-    b.axis[0] = right;
-    b.axis[1] = forward;
-    b.extent[0] = (u.size_x() + u.size_z()) * 0.25f;
+    b.center = {at.x + o.forward.x * lead, o.forward.z * lead + at.z};
+    b.axis[0] = o.right;
+    b.axis[1] = o.forward;
+    b.extent[0] = o.extent0;
     b.extent[1] = length * 0.5f;
     return b;
 }
@@ -213,18 +257,43 @@ bool boxes_meet(const Box& a, const Box& b) {
 
 /// Moho's func_UnitsWillCollide: the two units' boxes, each led by its
 /// braking distance at the given velocity, overlap.
-bool will_collide(const Unit& a, const Vector3& a_at, const Vector3& a_vel, const Unit& b,
-                  const Vector3& b_at, const Vector3& b_vel, bool ignore_braking) {
+bool will_collide_obb(const UnitObb2D& a, const Vector3& a_at, const Vector3& a_vel,
+                      const UnitObb2D& b, const Vector3& b_at, const Vector3& b_vel,
+                      bool ignore_braking) {
     const f32 a_lead = braking_lead(a_vel, a, ignore_braking);
     const f32 b_lead = braking_lead(b_vel, b, ignore_braking);
-    const f32 a_length = a.size_z() + a_lead;
-    const f32 b_length = b.size_z() + b_lead;
+    const f32 a_length = a.size_z + a_lead;
+    const f32 b_length = b.size_z + b_lead;
     const f32 reach = a_length + b_length;
     if (distance_sq(a_at, b_at) > reach * reach) {
         return false;
     }
     return boxes_meet(box_of(a, a_at, a_lead, a_length), box_of(b, b_at, b_lead, b_length));
 }
+
+bool will_collide(const Unit& a, const Vector3& a_at, const Vector3& a_vel, const Unit& b,
+                  const Vector3& b_at, const Vector3& b_vel, bool ignore_braking) {
+    return will_collide_obb(UnitObb2D::make(a), a_at, a_vel, UnitObb2D::make(b), b_at, b_vel,
+                            ignore_braking);
+}
+
+/// Non-owning view over a unit's remaining spline nodes (zero copy, zero alloc).
+struct SplineView {
+    const path::Node* data = nullptr;
+    size_t count = 0;
+
+    bool empty() const { return count == 0; }
+    size_t size() const { return count; }
+    const Vector3& at(size_t i) const { return data[i].position; }
+};
+
+struct VecPathView {
+    const std::vector<Vector3>* vec = nullptr;
+
+    bool empty() const { return !vec || vec->empty(); }
+    size_t size() const { return vec ? vec->size() : 0; }
+    const Vector3& at(size_t i) const { return (*vec)[i]; }
+};
 
 /// Where the unit expects to be each of the next ticks.
 void path_ahead(const Unit& u, std::vector<Vector3>& out) {
@@ -245,8 +314,9 @@ const std::vector<Vector3>& cached_path(PathCache& cache, const Unit& u) {
 /// Moho's PredictCollisionForSteerings: walk `rec`'s path and `other`'s
 /// together, every third node, and record in `rec`'s navigator the first
 /// meeting nearer than the one it holds.
-void predict(Unit& rec, const std::vector<Vector3>& rec_path, const Unit& other,
-             const std::vector<Vector3>& other_path, i32 now) {
+template <typename RecView, typename OtherView>
+void predict_view(Unit& rec, const UnitObb2D& rec_obb, const RecView& rec_path, const Unit& other,
+                  const UnitObb2D& other_obb, const OtherView& other_path, i32 now) {
     if (rec_path.empty() && other_path.empty()) return;
     Navigator& nav = rec.navigator();
     if (nav.collision().other == other.entity_id()) nav.clear_collision();
@@ -261,31 +331,31 @@ void predict(Unit& rec, const std::vector<Vector3>& rec_path, const Unit& other,
     // three back, read as one tick's (retail 0x0059E2D0 subtracts the nodes and
     // UnitsWillCollide scales by 10): three times its speed, so its braking lead is nine
     // times its own. The grid drive's sampled path keeps its true speed.
-    const auto per = [](const Unit& u) {
-        return u.navigator().has_spline() ? kTick : kStep * kTick;
-    };
-    const f32 rec_per = per(rec);
-    const f32 other_per = per(other);
+    const f32 rec_per = rec_obb.per;
+    const f32 other_per = other_obb.per;
+    const int rec_size = static_cast<int>(rec_path.size());
+    const int other_size = static_cast<int>(other_path.size());
     for (int step = 0;; step += kStep) {
         if (nav.has_collision() && nav.collision().tick < now + step) return;
-        if (!rec_path.empty()) {
-            if (step >= static_cast<int>(rec_path.size())) return;
-            const Vector3& p = rec_path[step];
+        if (rec_size > 0) {
+            if (step >= rec_size) return;
+            const Vector3& p = rec_path.at(static_cast<size_t>(step));
             rec_vel = step > 0 ? Vector3{(p.x - rec_at.x) / rec_per, (p.y - rec_at.y) / rec_per,
                                          (p.z - rec_at.z) / rec_per}
                                : rec.velocity();
             rec_at = p;
         }
-        if (!other_path.empty()) {
-            if (step >= static_cast<int>(other_path.size())) return;
-            const Vector3& p = other_path[step];
+        if (other_size > 0) {
+            if (step >= other_size) return;
+            const Vector3& p = other_path.at(static_cast<size_t>(step));
             other_vel =
                 step > 0 ? Vector3{(p.x - other_at.x) / other_per, (p.y - other_at.y) / other_per,
                                    (p.z - other_at.z) / other_per}
                          : other.velocity();
             other_at = p;
         }
-        if (will_collide(rec, rec_at, rec_vel, other, other_at, other_vel, ignore_braking)) {
+        if (will_collide_obb(rec_obb, rec_at, rec_vel, other_obb, other_at, other_vel,
+                             ignore_braking)) {
             const f32 held =
                 nav.has_collision() ? distance_sq(rec_at, nav.collision().at) : 9999.0f;
             if (held > distance_sq(rec_at, other_at)) {
@@ -293,7 +363,7 @@ void predict(Unit& rec, const std::vector<Vector3>& rec_path, const Unit& other,
             }
             return;
         }
-        if (rec_path.empty() && other_path.empty()) return;
+        if (rec_size == 0 && other_size == 0) return;
     }
 }
 
@@ -308,16 +378,23 @@ void check(SimState& sim, Unit& owner, i32 now, PathCache& cache) {
     const f32 a = accel(owner);
     const f32 radius = static_cast<f32>(owner_path.size()) * owner.max_speed() * kTick +
                        owner.max_speed() * owner.max_speed() / (a * 2.0f) + larger_size(owner);
-    for (Entity* e :
-         sim.entity_registry().units_in_radius(owner.position().x, owner.position().z, radius)) {
+    const OwnerIgnoreCtx owner_ctx = OwnerIgnoreCtx::make(owner);
+    const UnitObb2D owner_obb = UnitObb2D::make(owner);
+    const VecPathView owner_view{&owner_path};
+    thread_local std::vector<Entity*> radius_scratch;
+    sim.entity_registry().units_in_radius_into(owner.position().x, owner.position().z, radius,
+                                               radius_scratch);
+    for (Entity* e : radius_scratch) {
         auto& c = static_cast<Unit&>(*e);
-        if (ignored(owner, c)) continue;
+        if (ignored_fast(owner_ctx, c)) continue;
         if (c.navigator().sidestepping()) continue; // a PT_2 path under way
         const std::vector<Vector3>& cand_path = cached_path(cache, c);
-        if (c.army() == owner.army() && !outranks(c, owner)) {
-            predict(c, cand_path, owner, owner_path, now); // it yields
+        const UnitObb2D cand_obb = UnitObb2D::make(c);
+        const VecPathView cand_view{&cand_path};
+        if (c.army() == owner_ctx.army && !outranks(c, owner)) {
+            predict_view(c, cand_obb, cand_view, owner, owner_obb, owner_view, now); // it yields
         } else if (!cand_path.empty() || can_fly(c)) {
-            predict(owner, owner_path, c, cand_path, now); // the owner yields
+            predict_view(owner, owner_obb, owner_view, c, cand_obb, cand_view, now); // owner yields
         }
     }
 }
@@ -372,13 +449,14 @@ void steer_log(const SimState& sim, const Unit& u, const char* what) {
 
 // ---- Moho pathing: CAiSteeringImpl on the unit's spline ----
 
-/// Where a unit on Moho's spline will be: its nodes from the next (none without a spline).
-void spline_path(const Unit& u, std::vector<Vector3>& out) {
-    out.clear();
+/// Non-owning view over a unit's remaining spline nodes (none without a spline).
+SplineView spline_view(const Unit& u) {
     const Navigator& nav = u.navigator();
-    if (!nav.has_spline()) return;
+    if (!nav.has_spline()) return {};
     const auto& nodes = nav.spline().nodes();
-    for (size_t k = nav.spline().current(); k < nodes.size(); ++k) out.push_back(nodes[k].position);
+    const size_t cur = nav.spline().current();
+    if (cur >= nodes.size()) return {};
+    return {nodes.data() + cur, nodes.size() - cur};
 }
 
 /// Where Moho judges a unit in a meeting: its spline's next node, else where it is
@@ -395,24 +473,44 @@ bool ignores_structures(const Unit& u) {
     return (u.footprint().flags & blueprints::kFootprintIgnoreStructures) != 0;
 }
 
-} // namespace
-
-std::vector<Entity*> units_meeting_sphere(SimState& sim, const Vector3& c, f32 r) {
+/// Zero-alloc sphere gather visiting every unit meeting `(c, r)` (past radius 3, also its
+/// 0.707 inner box) in exact Moho CollisionCells LIFO order. `pre_filter` runs BEFORE
+/// expensive collision_box/box_sphere_overlap; a conservative unit-quaternion reach check
+/// (matching EntityRegistry::any_unit_collider's `shape_reach * 1.01 + 0.01` + NaN bypass)
+/// rejects far BOX candidates before building their OrientedBox.
+template <typename PreFilter, typename Visit>
+void for_each_unit_meeting_sphere(SimState& sim, const Vector3& c, f32 r, PreFilter&& pre_filter,
+                                  Visit&& visit) {
     constexpr f32 kReach = 32.0f; // past any unit's shape from its centre
     const f32 inner = r * 0.70700002f;
-    CollisionCells& cells = sim.entity_registry().collision_cells();
-    const std::vector<Entity*> gathered =
-        cells.initialized()
-            ? cells.gather(CollisionCells::box_rect(c.x - r, c.z - r, c.x + r, c.z + r), true,
-                           false)
-            : sim.entity_registry().units_in_radius(c.x, c.z, r + kReach);
-    std::vector<Entity*> out;
-    for (Entity* e : gathered) {
-        const CollisionShape& shape = e->collision_shape();
+    const auto test_entity = [&](Entity& e) {
+        if (!pre_filter(e)) return;
+        const CollisionShape& shape = e.collision_shape();
         Vector3 lo, hi;
         bool meets = false;
         if (shape.type == CollisionShapeType::BOX) {
-            const OrientedBox box = *collision_box(*e);
+            const Quaternion& q = e.orientation();
+            const f32 norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+            const f32 reach = e.shape_reach() * 1.01f + 0.01f;
+            if (std::abs(norm - 1.0f) <= 1e-3f && reach >= 0.0f) {
+                const Vector3& pos = e.position();
+                const f32 dx = pos.x - c.x;
+                const f32 dy = pos.y - c.y;
+                const f32 dz = pos.z - c.z;
+                const f32 lim = r + reach;
+                if (std::abs(dx) > lim || std::abs(dy) > lim || std::abs(dz) > lim) return;
+                const f32 d2_xz = dx * dx + dz * dz;
+                if (d2_xz > lim * lim) {
+                    const f32 in_lim = inner + reach;
+                    if (r <= 3.0f || std::abs(dx) > in_lim || std::abs(dz) > in_lim ||
+                        std::abs(dy) > in_lim) {
+                        return;
+                    }
+                } else if (r <= 3.0f && d2_xz + dy * dy > lim * lim) {
+                    return;
+                }
+            }
+            const OrientedBox box = *collision_box(e);
             Vector3 half{};
             for (int i = 0; i < 3; ++i) {
                 half.x += std::abs(box.axis[i].x) * box.extent[i];
@@ -423,19 +521,42 @@ std::vector<Entity*> units_meeting_sphere(SimState& sim, const Vector3& c, f32 r
             hi = {box.centre.x + half.x, box.centre.y + half.y, box.centre.z + half.z};
             meets = box_sphere_overlap(box, c, r);
         } else if (shape.type == CollisionShapeType::SPHERE) {
-            const Vector3 at = collision_centre(*e);
+            const Vector3 at = collision_centre(e);
             lo = {at.x - shape.sx, at.y - shape.sx, at.z - shape.sx};
             hi = {at.x + shape.sx, at.y + shape.sx, at.z + shape.sx};
             const f32 dx = at.x - c.x, dy = at.y - c.y, dz = at.z - c.z;
             meets = dx * dx + dy * dy + dz * dz <= (r + shape.sx) * (r + shape.sx);
         } else {
-            continue;
+            return;
         }
         const bool in_inner = r > 3.0f && !(c.x - inner > hi.x) && !(lo.x > c.x + inner) &&
                               !(c.y - inner > hi.y) && !(lo.y > c.y + inner) &&
                               !(c.z - inner > hi.z) && !(lo.z > c.z + inner);
-        if (in_inner || meets) out.push_back(e);
+        if (in_inner || meets) visit(e);
+    };
+
+    const CollisionCells& cells = sim.entity_registry().collision_cells();
+    if (cells.initialized()) {
+        cells.for_each_in_rect(CollisionCells::box_rect(c.x - r, c.z - r, c.x + r, c.z + r), true,
+                               false, false, test_entity);
+    } else {
+        thread_local std::vector<Entity*> fallback_buf;
+        sim.entity_registry().units_in_radius_into(c.x, c.z, r + kReach, fallback_buf);
+        for (Entity* e : fallback_buf) test_entity(*e);
     }
+}
+
+struct SteeringScratch {
+    std::vector<Unit*> preferred;
+    std::vector<Unit*> deferred;
+};
+
+} // namespace
+
+std::vector<Entity*> units_meeting_sphere(SimState& sim, const Vector3& c, f32 r) {
+    std::vector<Entity*> out;
+    for_each_unit_meeting_sphere(
+        sim, c, r, [](const Entity&) { return true; }, [&](Entity& e) { out.push_back(&e); });
     return out;
 }
 
@@ -449,35 +570,42 @@ void check_moho(SimState& sim, Unit& owner) {
     nav.clear_collision();
     if (owner.layer() == "Sub") return;
     const i32 now = static_cast<i32>(sim.tick_count());
-    std::vector<Vector3> owner_path;
-    spline_path(owner, owner_path);
+    const SplineView owner_path = spline_view(owner);
     const f32 top = owner.max_speed();
     const f32 a = owner.drive().max_accel;
     const f32 nodes = nav.has_spline() ? static_cast<f32>(nav.spline().nodes().size()) : 0.0f;
     const f32 radius =
         nodes * top * kTick + (a > 0 ? top * top / (a * 2.0f) : 0.0f) + larger_size(owner);
-    std::vector<Unit*> preferred;
-    std::vector<Unit*> deferred;
-    for (Entity* e : units_meeting_sphere(sim, owner.position(), radius)) {
-        auto& c = static_cast<Unit&>(*e);
-        if (ignored(owner, c)) continue;
-        const Navigator& cn = c.navigator();
-        if (cn.has_spline() && cn.spline().type() == path::PathType::Sidestep) continue;
-        if (c.army() == owner.army() && !outranks(c, owner)) {
-            deferred.push_back(&c);
-            continue;
-        }
-        if (!cn.has_spline() && !can_fly(c)) continue;
-        preferred.push_back(&c);
+    const OwnerIgnoreCtx owner_ctx = OwnerIgnoreCtx::make(owner);
+    thread_local SteeringScratch scratch;
+    scratch.preferred.clear();
+    scratch.deferred.clear();
+
+    for_each_unit_meeting_sphere(
+        sim, owner.position(), radius,
+        [&](const Entity& e) {
+            const auto& c = static_cast<const Unit&>(e);
+            if (ignored_fast(owner_ctx, c)) return false;
+            const Navigator& cn = c.navigator();
+            return !(cn.has_spline() && cn.spline().type() == path::PathType::Sidestep);
+        },
+        [&](Entity& e) {
+            auto& c = static_cast<Unit&>(e);
+            if (c.army() == owner_ctx.army && !outranks(c, owner)) {
+                scratch.deferred.push_back(&c);
+                return;
+            }
+            if (!c.navigator().has_spline() && !can_fly(c)) return;
+            scratch.preferred.push_back(&c);
+        });
+
+    if (scratch.preferred.empty() && scratch.deferred.empty()) return;
+    const UnitObb2D owner_obb = UnitObb2D::make(owner);
+    for (Unit* c : scratch.preferred) {
+        predict_view(owner, owner_obb, owner_path, *c, UnitObb2D::make(*c), spline_view(*c), now);
     }
-    std::vector<Vector3> cand_path;
-    for (Unit* c : preferred) {
-        spline_path(*c, cand_path);
-        predict(owner, owner_path, *c, cand_path, now); // the owner yields
-    }
-    for (Unit* c : deferred) {
-        spline_path(*c, cand_path);
-        predict(*c, cand_path, owner, owner_path, now); // it yields
+    for (Unit* c : scratch.deferred) {
+        predict_view(*c, UnitObb2D::make(*c), spline_view(*c), owner, owner_obb, owner_path, now);
     }
 }
 
@@ -596,55 +724,75 @@ void collide_moho_units(SimState& sim, Unit& owner) {
         reach_x += std::abs(box.axis[i].x) * box.extent[i];
         reach_z += std::abs(box.axis[i].z) * box.extent[i];
     }
+    const OwnerIgnoreCtx owner_ctx = OwnerIgnoreCtx::make(owner);
+    const u32 owner_order =
+        owner.command_queue().empty() ? 0 : owner.command_queue().front().command_id;
+    const u64 owner_fl = attacking(owner) ? 0 : formation_layer(owner);
     struct Hit {
-        EntityId id{};
-        f32 depth;
+        Unit* unit = nullptr;
+        f32 depth = 0.0f;
     };
-    std::vector<Hit> hits;
+    std::array<Hit, 16> small_hits{};
+    size_t small_count = 0;
+    std::vector<Hit> extra_hits;
     sim.entity_registry().any_unit_collider(
         box.centre.x - reach_x, box.centre.z - reach_z, box.centre.x + reach_x,
         box.centre.z + reach_z, [&](const Entity& e) {
             if (&e == &owner || e.destroyed()) return false;
+            if (e.collision_shape().type != CollisionShapeType::BOX) return false;
+            const auto& c = static_cast<const Unit&>(e);
+            if (ignored_fast(owner_ctx, c) || c.is_air_unit()) return false;
+            // Two on one order work together: none of them pushes (short-circuits before later
+            // hits while preserving all earlier hits in exact unit_cells_ visit order).
+            const bool same_order = owner_order != 0 && !c.command_queue().empty() &&
+                                    c.command_queue().front().command_id == owner_order;
+            if (!same_order) {
+                if (!c.is_mobile()) return false;
+                if (owner_fl != 0 && c.army() == owner_ctx.army && !attacking(c) &&
+                    formation_layer(c) == owner_fl) {
+                    return false;
+                }
+            }
             const auto shape = collision_box(e);
             if (!shape) return false; // shortcut: a sphere's contact is left out
-            if (const auto contact = box_contact(*shape, box))
-                hits.push_back({e.entity_id(), contact->depth});
+            const auto contact = box_contact(*shape, box);
+            if (!contact || contact->depth < 0.001f) return false;
+            if (same_order) return true;
+            const Hit h{const_cast<Unit*>(&c), contact->depth};
+            if (small_count < small_hits.size()) {
+                small_hits[small_count++] = h;
+            } else {
+                extra_hits.push_back(h);
+            }
             return false;
         });
+    if (small_count == 0) return;
     const f32 owner_mass = owner.load_metric();
     const f32 speed = std::sqrt(ov.x * ov.x + ov.y * ov.y + ov.z * ov.z);
     const f32 approach = std::min(owner.max_speed() * 0.1f, speed);
-    const u32 owner_order =
-        owner.command_queue().empty() ? 0 : owner.command_queue().front().command_id;
-    for (const Hit& hit : hits) {
-        if (hit.depth < 0.001f) continue;
-        Entity* e = sim.entity_registry().find(hit.id);
-        if (!e || !e->is_unit()) continue;
-        auto& c = static_cast<Unit&>(*e);
-        if (ignored(owner, c) || c.is_air_unit()) continue;
-        // Two on one order work together: none of them pushes.
-        if (owner_order != 0 && !c.command_queue().empty() &&
-            c.command_queue().front().command_id == owner_order)
-            return;
-        if (!c.is_mobile() || same_formation_layer(owner, c)) continue;
+    const f32 half_owner_size = larger_size(owner) * 0.5f;
+    const auto allowed = [](const Unit& pushed, const Unit& against) {
+        return pushed.footprint().flags == 0 ||
+               (ignores_structures(pushed) && ignores_structures(against));
+    };
+    const auto apply_hit = [&](const Hit& hit) {
+        Unit& c = *hit.unit;
         V2 dir{owner.last_position().x - c.position().x, owner.last_position().z - c.position().z};
         if (dir.x * dir.x + dir.z * dir.z < 0.000001f)
             dir = {sim.random().range(-1.0f, 1.0f), sim.random().range(-1.0f, 1.0f)};
         dir = normalized(dir);
-        const f32 push = std::max(larger_size(owner) * 0.5f, hit.depth) + approach;
+        const f32 push = std::max(half_owner_size, hit.depth) + approach;
         const f32 their = owner_mass / (c.load_metric() + owner_mass);
         const f32 mine = 1.0f - their;
-        const auto allowed = [](const Unit& pushed, const Unit& against) {
-            return pushed.footprint().flags == 0 ||
-                   (ignores_structures(pushed) && ignores_structures(against));
-        };
         if (mine > 0.1f && allowed(owner, c) && !owner.immobile())
             owner.add_impulse({dir.x * push * mine, 0, dir.z * push * mine},
                               owner.navigator().has_motion_node());
         if (their > 0.1f && allowed(c, owner) && !c.immobile())
             c.add_impulse({-dir.x * push * their, 0, -dir.z * push * their},
                           c.navigator().has_motion_node());
-    }
+    };
+    for (size_t i = 0; i < small_count; ++i) apply_hit(small_hits[i]);
+    for (const Hit& hit : extra_hits) apply_hit(hit);
 }
 
 /// ProcessSplineMovement's mPausedForStateTransition: held still, the steering stops and
@@ -889,8 +1037,9 @@ u64 formation_layer(const Unit& u) {
     const UnitCommand& head = q.front();
     // (Moho's GuardBusy, a guard off fighting for its unit: here its head
     // order is the fight, so it isn't in the guard formation.)
+    static const CategoryName kEngineer{"ENGINEER"};
     constexpr u32 kKindShift = 32 + EntityId::kGenerationBits;
-    if (head.type == CommandType::Guard && head.target_id && !u.has_category("ENGINEER")) {
+    if (head.type == CommandType::Guard && head.target_id && !u.has_category(kEngineer)) {
         return (u64{1} << kKindShift) | head.target_id.key();
     }
     if (head.formed) {

@@ -453,3 +453,90 @@ TEST_CASE("Overtaking in one formation, the slower unit isn't stopped for the fa
     CHECK(slow_held(false)); // the steering stops it for the overtaker
     CHECK_FALSE(slow_held(true));
 }
+
+TEST_CASE("UnitBlockers 4x4 cell lookup handles exact cell boundaries, unregistered graveyard "
+          "units, and map-edge fallback",
+          "[unit_blocking]") {
+    World w;
+    Unit& owner = *w.make("tank", 10.5f, 10.5f);
+    // bigtank has half-extent 0.9: at x=3.1 its box [2.2, 4.0] is strictly in cell 0 while
+    // Cell{4, 30} queries [4.0, 5.0] in cell 1; at x=8.9 its box [8.0, 9.8] is strictly in cell 2
+    // while Cell{7, 30} queries [7.0, 8.0] in cell 1.
+    w.make("bigtank", 3.1f, 30.0f);
+    w.make("bigtank", 8.9f, 30.0f);
+    Unit& grave = *w.make("bigtank", 30.0f, 30.0f);
+    w.make("bigtank", 0.5f, 50.0f);
+    w.make("bigtank", 127.5f, 50.0f);
+    w.sim.tick();
+    w.sim.tick();
+    const EntityId id = owner.entity_id();
+
+    CHECK(w.blockers().unit_blocked(id, Cell{4, 30}, 2));
+    CHECK_FALSE(w.blockers().unit_blocked(id, Cell{5, 30}, 2));
+    CHECK(w.blockers().unit_blocked(id, Cell{7, 30}, 2));
+    CHECK_FALSE(w.blockers().unit_blocked(id, Cell{6, 30}, 2));
+
+    // Unregistered graveyard unit stays in CollisionCells until collect_garbage(), yet must not
+    // block unit_blocked or swept_blocked.
+    using osc::sim::path::WorldPoint;
+    REQUIRE(w.blockers().unit_blocked(id, Cell{30, 30}, 2));
+    REQUIRE(w.blockers().swept_blocked(id, WorldPoint{20, 0, 30}, WorldPoint{40, 0, 30}, 2));
+    w.sim.entity_registry().unregister_entity(grave.entity_id());
+    CHECK_FALSE(w.blockers().unit_blocked(id, Cell{30, 30}, 2));
+    CHECK_FALSE(w.blockers().swept_blocked(id, WorldPoint{20, 0, 30}, WorldPoint{40, 0, 30}, 2));
+
+    // Map-edge queries fall back cleanly without wraparound from x=127.5 into row+1 cell 0.
+    CHECK(w.blockers().unit_blocked(id, Cell{0, 50}, 2));
+    CHECK(w.blockers().unit_blocked(id, Cell{127, 50}, 2));
+    CHECK_FALSE(w.blockers().unit_blocked(id, Cell{0, 54}, 2));
+}
+
+TEST_CASE("units_meeting_sphere catches r > 3 inner-box corners and collide_units short-circuits "
+          "on same_order",
+          "[unit_blocking]") {
+    World w;
+    // tank half-extent is 0.4: at (57.3, 57.3) its box [56.9, 57.7] overlaps the r=10 inner box
+    // [42.93, 57.07] even though XZ center distance is sqrt(7.3^2 + 7.3^2) = 10.32 > 10.
+    Unit& corner = *w.make("tank", 57.3f, 57.3f);
+    Unit& far_tank = *w.make("tank", 65.0f, 65.0f);
+    // Registered in exact unit_cells_ visit order: other1, ally (same_order), other2.
+    Unit& other1 = *w.make("tank", 30.6f, 30.5f);
+    Unit& ally = *w.make("tank", 30.55f, 30.5f);
+    Unit& other2 = *w.make("tank", 30.4f, 30.5f);
+    Unit& owner = *w.make("tank", 30.5f, 30.5f);
+    w.sim.tick();
+    w.sim.tick();
+
+    const auto met = osc::sim::units_meeting_sphere(w.sim, {50.0f, 10.0f, 50.0f}, 10.0f);
+    const auto has = [&](const Unit& u) {
+        for (const osc::sim::Entity* e : met) {
+            if (e == &u) return true;
+        }
+        return false;
+    };
+    CHECK(has(corner));
+    CHECK_FALSE(has(far_tank));
+
+    order(owner, osc::sim::CommandType::Move, 77, false);
+    order(ally, osc::sim::CommandType::Move, 77, false);
+    order(other1, osc::sim::CommandType::Move, 81, false);
+    order(other2, osc::sim::CommandType::Move, 82, false);
+    // Re-stack them after settling ticks (which separate overlapping units) so all three overlap
+    // owner's box at the moment collide_units() runs.
+    other1.set_position({30.6f, 10.0f, 30.5f});
+    ally.set_position({30.55f, 10.0f, 30.5f});
+    other2.set_position({30.4f, 10.0f, 30.5f});
+    owner.set_position({30.5f, 10.0f, 30.5f});
+    for (Unit* u : {&owner, &other1, &ally, &other2}) {
+        u->place_now();
+        u->set_average_density(1.0f);
+        u->set_pushed(false);
+        u->set_motion_velocity({0.0f, 0.0f, 0.0f});
+    }
+    owner.set_motion_velocity({0.2f, 0.0f, 0.0f});
+    osc::sim::collide_units(w.sim, owner);
+
+    CHECK(other1.pushed());
+    CHECK_FALSE(ally.pushed());
+    CHECK_FALSE(other2.pushed());
+}

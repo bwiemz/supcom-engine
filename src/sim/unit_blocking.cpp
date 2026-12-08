@@ -1,6 +1,7 @@
 #include "sim/unit_blocking.hpp"
 
 #include "sim/collision.hpp"
+#include "sim/collision_cells.hpp"
 #include "sim/entity_registry.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/steering.hpp"
@@ -43,21 +44,126 @@ bool ignores_structures(const Unit& u) {
     return (u.footprint().flags & blueprints::kFootprintIgnoreStructures) != 0;
 }
 
-/// Whether `blocks` says yes to a unit whose collision box (Moho's cached
-/// one) touches the box from `lo` to `hi` (touching counts). Moho gathers
-/// them all and tests each; only whether any blocks matters, so the first
-/// answers.
-template <typename F>
-bool any_unit_touching(const SimState& sim, const Vector3& lo, const Vector3& hi, F&& blocks) {
-    return sim.entity_registry().any_unit_collider(lo.x, lo.z, hi.x, hi.z, [&](const Entity& e) {
+/// Hoisted owner invariants for is_source_unit() and same_formation_layer() inside
+/// candidate loops.
+struct OwnerBlockCtx {
+    const Unit* owner = nullptr;
+    EntityId owner_id{};
+    i32 army = -1;
+    const std::string* layer = nullptr;
+    bool naval = false;
+    bool ignores_structures = false;
+    bool upgrading = false;
+    EntityId awaited{};
+    u64 formation = 0; ///< 0 if attacking or not in a formation
+
+    static OwnerBlockCtx make(const Unit& u) {
+        static const CategoryName kNaval{"NAVAL"};
+        return {
+            &u,
+            u.entity_id(),
+            u.army(),
+            &u.layer(),
+            u.has_category(kNaval),
+            (u.footprint().flags & blueprints::kFootprintIgnoreStructures) != 0,
+            u.has_unit_state("Upgrading"),
+            awaited_transport(u),
+            u.has_unit_state("Attacking") ? 0 : formation_layer(u),
+        };
+    }
+};
+
+bool same_formation_fast(const OwnerBlockCtx& o, const Unit& c) {
+    return o.formation != 0 && c.army() == o.army && !c.has_unit_state("Attacking") &&
+           formation_layer(c) == o.formation;
+}
+
+bool is_source_unit_fast(i32 mode, const OwnerBlockCtx& o, const Unit& c) {
+    static const CategoryName kNaval{"NAVAL"};
+    static const CategoryName kAir{"AIR"};
+    if (&c == o.owner || c.destroyed() || c.is_dying() || !c.is_mobile()) return true;
+    // Planning, a unit on the move will be gone by the time it gets there.
+    if (mode == 1 && c.moved_last_tick()) return true;
+    if (c.has_unit_state("Attached")) return true;
+    if (*o.layer != c.layer()) return true;
+    if (o.naval && !c.has_category(kNaval)) return true;
+    if (c.has_category(kAir) && (c.layer() == "Air" || c.transport_capacity() > 0)) return true;
+    if (o.ignores_structures && c.footprint().flags == 0) return true;
+    if (o.awaited && o.awaited == awaited_transport(c)) {
+        return true;
+    }
+    if (o.upgrading && c.creator_id() == o.owner_id) return true;
+    if (mode == 2) return false;
+    if (c.has_category(kAir) && c.army() == o.army) return true;
+    if (!o.awaited && awaited_transport(c)) {
+        return false;
+    }
+    return outranks(*o.owner, c);
+}
+
+/// Whether `pre_filter` + AABB touch + `post_filter` says yes to any live unit whose collision
+/// box touches `[lo, hi]` (touching counts). Uses the 4x4 CollisionCells grid (64x finer cell
+/// area than the 32x32 unit grid) when safely inside map bounds and all units are indexed, with
+/// 1-cell boundary padding for exact 4u touching and graveyard (`in_registry()`) filtering; falls
+/// back to `any_unit_collider` on off-map rects, uninitialized CollisionCells, or NaN/unindexed
+/// units. Cheap `pre_filter` runs BEFORE `collision_bounds` and `post_filter`.
+template <typename PreFilter, typename PostFilter>
+bool any_unit_touching(const SimState& sim, const Vector3& lo, const Vector3& hi,
+                       PreFilter&& pre_filter, PostFilter&& post_filter) {
+    const auto check_bounds_and_post = [&](const Entity& e) -> bool {
+        const auto& u = static_cast<const Unit&>(e);
+        if (!pre_filter(u)) return false;
         const auto bounds = collision_bounds(e);
         if (!bounds) return false;
         const auto& [bmin, bmax] = *bounds;
         if (lo.x > bmax.x || bmin.x > hi.x || lo.y > bmax.y || bmin.y > hi.y || lo.z > bmax.z ||
             bmin.z > hi.z)
             return false;
-        return blocks(static_cast<const Unit&>(e));
-    });
+        return post_filter(u);
+    };
+
+    // CollisionCells::for_each_in_rect is const and read-only (thread-local dedup).
+    const CollisionCells& cells =
+        const_cast<EntityRegistry&>(sim.entity_registry()).collision_cells();
+    const f32 world_w = static_cast<f32>(cells.width() << 2);
+    const f32 world_h = static_cast<f32>(cells.height() << 2);
+    if (cells.initialized() && !cells.has_unindexed_units() && std::isfinite(lo.x) &&
+        std::isfinite(lo.z) && std::isfinite(hi.x) && std::isfinite(hi.z) && lo.x > 0.0f &&
+        lo.z > 0.0f && hi.x < world_w && hi.z < world_h) {
+        // Pad by 1 cell around exact 4u boundaries so touching boxes (bmax == 4k, lo == 4k)
+        // are never missed, clamped cleanly to [0, width) x [0, height) to prevent wrapping.
+        const i32 min_cx = std::max(0, (static_cast<i32>(std::floor(lo.x)) - 1) >> 2);
+        const i32 min_cz = std::max(0, (static_cast<i32>(std::floor(lo.z)) - 1) >> 2);
+        const i32 max_cx = std::min(cells.width(), (static_cast<i32>(std::ceil(hi.x)) + 4) >> 2);
+        const i32 max_cz = std::min(cells.height(), (static_cast<i32>(std::ceil(hi.z)) + 4) >> 2);
+        if (max_cx <= min_cx || max_cz <= min_cz) return false;
+        const CollisionCells::Rect rect{
+            static_cast<u16>(min_cx),
+            static_cast<u16>(min_cz),
+            static_cast<u16>(max_cx - min_cx),
+            static_cast<u16>(max_cz - min_cz),
+        };
+        return cells.for_each_in_rect(rect, true, false, false, [&](Entity& e) -> bool {
+            // Graveyard guard: unregistered units stay in CollisionCells until collect_garbage().
+            if (e.destroyed() || !e.in_registry() ||
+                e.collision_shape().type == CollisionShapeType::NONE) {
+                return false;
+            }
+            // Match any_unit_collider's COLLIDER_REACH envelope (relevant for non-unit
+            // quaternions).
+            const f32 max_r = e.shape_reach() > EntityRegistry::COLLIDER_REACH
+                                  ? e.shape_reach()
+                                  : EntityRegistry::COLLIDER_REACH;
+            const Vector3& p = e.position();
+            if (p.x < lo.x - max_r || p.x > hi.x + max_r || p.z < lo.z - max_r ||
+                p.z > hi.z + max_r) {
+                return false;
+            }
+            return check_bounds_and_post(e);
+        });
+    }
+
+    return sim.entity_registry().any_unit_collider(lo.x, lo.z, hi.x, hi.z, check_bounds_and_post);
 }
 
 const Unit* find_unit(const SimState& sim, EntityId id) {
@@ -93,25 +199,30 @@ bool can_move_at(const SimState& sim, const Unit& unit, i32 x, i32 z) {
     const Vector3 lo{static_cast<f32>(x), -1000.0f, static_cast<f32>(z)};
     const Vector3 hi{lo.x + span, 1000.0f, lo.z + span};
     const bool carrier = has_transport(unit);
-    return !any_unit_touching(sim, lo, hi, [&](const Unit& c) {
-        if (&c == &unit || c.destroyed() || c.is_dying() || c.is_being_built()) {
-            return false;
-        }
-        if (c.layer() == "Air" || (unit.layer() == "Sub" && c.layer() != "Sub")) {
-            return false;
-        }
-        if (c.has_category(kFerryBeacon) && c.creator_id() == unit.entity_id()) {
-            return false;
-        }
-        // A transport looking for a place minds no other unit moving, nor any
-        // while it loads; another transport always counts.
-        if (carrier && !(has_transport(c) && !c.has_category(kPodStaging))) {
-            if (moving_bits(c.velocity()) || unit.has_unit_state("TransportLoading")) {
+    const bool transport_loading = carrier && unit.has_unit_state("TransportLoading");
+    const bool owner_sub = unit.layer() == "Sub";
+    return !any_unit_touching(
+        sim, lo, hi,
+        [&](const Unit& c) {
+            if (&c == &unit || c.destroyed() || c.is_dying() || c.is_being_built()) {
                 return false;
             }
-        }
-        return !c.has_unit_state("Attached");
-    });
+            if (c.layer() == "Air" || (owner_sub && c.layer() != "Sub")) {
+                return false;
+            }
+            if (c.has_category(kFerryBeacon) && c.creator_id() == unit.entity_id()) {
+                return false;
+            }
+            // A transport looking for a place minds no other unit moving, nor any
+            // while it loads; another transport always counts.
+            if (carrier && !(has_transport(c) && !c.has_category(kPodStaging))) {
+                if (moving_bits(c.velocity()) || transport_loading) {
+                    return false;
+                }
+            }
+            return !c.has_unit_state("Attached");
+        },
+        [](const Unit&) { return true; });
 }
 
 bool boxes_overlap(const OrientedBox& a, const OrientedBox& b) {
@@ -153,30 +264,7 @@ bool shape_overlaps_box(const Entity& e, const OrientedBox& box) {
 }
 
 bool is_source_unit(i32 mode, const Unit& owner, const Unit& c) {
-    static const CategoryName kNaval{"NAVAL"};
-    static const CategoryName kAir{"AIR"};
-    if (&c == &owner || c.destroyed() || c.is_dying() || !c.is_mobile()) return true;
-    // Planning, a unit on the move will be gone by the time it gets there.
-    if (mode == 1 && c.moved_last_tick()) return true;
-    if (c.has_unit_state("Attached")) return true;
-    if (owner.layer() != c.layer()) return true;
-    if (owner.has_category(kNaval) && !c.has_category(kNaval)) return true;
-    if (c.has_category(kAir) && (c.layer() == "Air" || c.transport_capacity() > 0)) return true;
-    if (ignores_structures(owner) && c.footprint().flags == 0) return true;
-    const EntityId awaited = awaited_transport(owner);
-    if (awaited && awaited == awaited_transport(c)) {
-        return true;
-    }
-    if (owner.has_unit_state("Upgrading") && c.creator_id() == owner.entity_id()) return true;
-    if (mode == 2) return false;
-    if (c.has_category(kAir) && c.army() == owner.army()) return true;
-    if (!awaited && awaited_transport(c)) {
-        return false;
-    }
-    // The owner minds what it doesn't outrank. FAF's exe calls
-    // owner->IsHigherPriorityThan(candidate) here (0x0062F00E: ecx the owner,
-    // eax the candidate); faf-re's text has them the other way round.
-    return outranks(owner, c);
+    return is_source_unit_fast(mode, OwnerBlockCtx::make(owner), c);
 }
 
 bool UnitBlockers::unit_blocked(EntityId unit_id, path::Cell cell, i32 mode) const {
@@ -195,18 +283,23 @@ bool UnitBlockers::unit_blocked(EntityId unit_id, path::Cell cell, i32 mode) con
     box.extent[0] = static_cast<f32>(fp.size_x) * 0.5f;
     box.extent[1] = 1000.0f;
     box.extent[2] = static_cast<f32>(fp.size_z) * 0.5f;
-    return any_unit_touching(sim_, lo, hi, [&](const Unit& c) {
-        if (c.layer() == "Land") {
-            if (ignores_structures(*unit) && !ignores_structures(c)) return false;
-        } else if (c.layer() == "Air" || c.layer() == "Sub") {
-            return false;
-        }
-        // Units in one formation don't block each other.
-        if (same_formation_layer(*unit, c) || is_source_unit(mode, *unit, c)) return false;
-        if (!c.is_mobile()) return true;
-        if (std::max(c.footprint().size_x, c.footprint().size_z) <= 1) return true;
-        return shape_overlaps_box(c, box);
-    });
+    const OwnerBlockCtx ctx = OwnerBlockCtx::make(*unit);
+    return any_unit_touching(
+        sim_, lo, hi,
+        [&](const Unit& c) {
+            if (c.layer() == "Land") {
+                if (ctx.ignores_structures && !ignores_structures(c)) return false;
+            } else if (c.layer() == "Air" || c.layer() == "Sub") {
+                return false;
+            }
+            // Units in one formation don't block each other.
+            return !same_formation_fast(ctx, c) && !is_source_unit_fast(mode, ctx, c);
+        },
+        [&](const Unit& c) {
+            if (!c.is_mobile()) return true;
+            if (std::max(c.footprint().size_x, c.footprint().size_z) <= 1) return true;
+            return shape_overlaps_box(c, box);
+        });
 }
 
 bool UnitBlockers::unit_blocked_at(EntityId unit_id, f32 x, f32 z, i32 mode) const {
@@ -247,11 +340,14 @@ bool UnitBlockers::swept_blocked(EntityId unit_id, const path::WorldPoint& from,
                      box.centre.z - reach(&Vector3::z)};
     const Vector3 hi{box.centre.x + reach(&Vector3::x), box.centre.y + reach(&Vector3::y),
                      box.centre.z + reach(&Vector3::z)};
-    return any_unit_touching(sim_, lo, hi, [&](const Unit& c) {
-        if (!shape_overlaps_box(c, box)) return false;
-        if (c.layer() == "Air" || c.layer() == "Sub") return false;
-        return !same_formation_layer(*unit, c) && !is_source_unit(mode, *unit, c);
-    });
+    const OwnerBlockCtx ctx = OwnerBlockCtx::make(*unit);
+    return any_unit_touching(
+        sim_, lo, hi,
+        [&](const Unit& c) {
+            if (c.layer() == "Air" || c.layer() == "Sub") return false;
+            return !same_formation_fast(ctx, c) && !is_source_unit_fast(mode, ctx, c);
+        },
+        [&](const Unit& c) { return shape_overlaps_box(c, box); });
 }
 
 } // namespace osc::sim
