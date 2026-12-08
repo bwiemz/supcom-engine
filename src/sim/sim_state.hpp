@@ -13,6 +13,7 @@
 #include "sim/ieffect.hpp"
 #include "sim/intel_sources.hpp"
 #include "sim/occupancy.hpp"
+#include "sim/prepare_move.hpp"
 #include "sim/replay.hpp"
 #include "sim/resource_deposit.hpp"
 #include "sim/sim_console.hpp"
@@ -1298,6 +1299,8 @@ private:
     /// One cluster map a footprint class over terrain_ and occupancy_
     /// (roadmap item 4c), made with the pathfinding grid.
     std::unique_ptr<PathTables> path_tables_;
+    /// Shared transient prepare_move search cache across navigating units.
+    PrepareMoveCache prepare_move_cache_;
     UnitBlockers unit_blockers_{*this};
     DebugCanvas debug_canvas_;           // see debug_canvas
     std::vector<DebugLine> debug_lines_; // see debug_canvas

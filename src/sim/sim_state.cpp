@@ -994,6 +994,7 @@ bool SimState::is_valid_teleport_destination(
 
 void SimState::set_terrain(std::unique_ptr<map::Terrain> terrain) {
     path_tables_.reset(); // they read the old map (build_pathfinding_grid makes new)
+    prepare_move_cache_.clear();
     terrain_ = std::move(terrain);
     // One cell of the occupation grid a map cell, empty (the map's
     // structures and props claim theirs as they are made).
@@ -1088,6 +1089,7 @@ void SimState::build_pathfinding_grid() {
 
 void SimState::reset_path_tables() {
     entity_registry_.invalidate_unit_indexes();
+    prepare_move_cache_.clear();
     path_tables_.reset();
     if (!terrain_ || !blueprint_store_ || blueprint_store_->footprint_classes().empty()) return;
     path_tables_ =
@@ -2899,7 +2901,7 @@ void SimState::navigate_units(const std::vector<EntityId>& ids) {
         if (unit.is_dying() || unit.is_being_built() || unit.is_air_unit() || unit.transport_id()) {
             continue;
         }
-        unit.navigator().navigate(unit);
+        unit.navigator().navigate(unit, &prepare_move_cache_);
     }
 }
 
