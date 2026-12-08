@@ -615,7 +615,8 @@ void EntityRegistry::collect_garbage(const std::function<void(Entity&)>& release
     if (release)
         for (const auto& e : dead) release(*e);
     if (dirty_coords_has_dead_) {
-        std::erase_if(dirty_coords_, [](const Entity* e) { return !e->in_registry(); });
+        std::erase_if(dirty_coords_,
+                      [](const DirtyCoordEntry& d) { return !d.entity->in_registry(); });
         dirty_coords_has_dead_ = false;
     }
     dead.clear();
@@ -642,6 +643,7 @@ void EntityRegistry::init_spatial_grid(u32 map_width, u32 map_height) {
     for_each([](Entity& e) { e.set_grid_cell(-1, -1); });
     grid_cells_.clear();
     unit_cells_.clear();
+    live_by_moho_.clear_grid_slots();
 
     grid_width_ = (map_width + CELL_SIZE - 1) / CELL_SIZE;
     grid_height_ = (map_height + CELL_SIZE - 1) / CELL_SIZE;
@@ -699,25 +701,68 @@ size_t EntityRegistry::cell_index(i32 cx, i32 cz) const {
 
 void EntityRegistry::grid_insert(Entity& entity, i32 cx, i32 cz) {
     const size_t i = cell_index(cx, cz);
-    grid_cells_[i].push_back(entity.entity_id());
-    if (entity.is_unit()) unit_cells_[i].push_back({entity.entity_id(), &entity});
+    const EntityId id = entity.entity_id();
+    const u32 grid_slot = static_cast<u32>(grid_cells_[i].size());
+    grid_cells_[i].push_back(id);
+    u32 unit_slot = MohoIdTable::kNoSlot;
+    if (entity.is_unit()) {
+        unit_slot = static_cast<u32>(unit_cells_[i].size());
+        unit_cells_[i].push_back({id, &entity});
+    }
+    live_by_moho_.set_grid_slots(id.moho(), grid_slot, unit_slot);
 }
 
 void EntityRegistry::grid_remove(const Entity& entity, i32 cx, i32 cz) {
     const size_t i = cell_index(cx, cz);
+    const EntityId id = entity.entity_id();
+    MohoIdTable::GridSlots* gs = live_by_moho_.find_grid_slots(id.moho());
     auto& cell = grid_cells_[i];
-    auto it = std::find(cell.begin(), cell.end(), entity.entity_id());
-    if (it != cell.end()) {
-        *it = cell.back(); // swap-and-pop for O(1) removal
+    if (gs && gs->grid < cell.size() && cell[gs->grid] == id) {
+        const u32 idx = gs->grid;
+        gs->grid = MohoIdTable::kNoSlot;
+        const EntityId moved = cell.back();
+        cell[idx] = moved;
         cell.pop_back();
+        if (idx < cell.size()) {
+            if (auto* ms = live_by_moho_.find_grid_slots(moved.moho())) ms->grid = idx;
+        }
+    } else {
+        auto it = std::find(cell.begin(), cell.end(), id);
+        if (it != cell.end()) {
+            const u32 idx = static_cast<u32>(it - cell.begin());
+            const EntityId moved = cell.back();
+            *it = moved; // swap-and-pop for O(1) removal
+            cell.pop_back();
+            if (idx < cell.size()) {
+                if (auto* ms = live_by_moho_.find_grid_slots(moved.moho())) ms->grid = idx;
+            }
+        }
+        if (gs) gs->grid = MohoIdTable::kNoSlot;
     }
     if (!entity.is_unit()) return;
     auto& units = unit_cells_[i];
-    auto u = std::find_if(units.begin(), units.end(),
-                          [&](const UnitRef& r) { return r.id == entity.entity_id(); });
-    if (u != units.end()) {
-        *u = units.back();
+    if (gs && gs->unit < units.size() && units[gs->unit].id == id) {
+        const u32 idx = gs->unit;
+        gs->unit = MohoIdTable::kNoSlot;
+        const UnitRef moved = units.back();
+        units[idx] = moved;
         units.pop_back();
+        if (idx < units.size()) {
+            if (auto* ms = live_by_moho_.find_grid_slots(moved.id.moho())) ms->unit = idx;
+        }
+    } else {
+        auto u =
+            std::find_if(units.begin(), units.end(), [&](const UnitRef& r) { return r.id == id; });
+        if (u != units.end()) {
+            const u32 idx = static_cast<u32>(u - units.begin());
+            const UnitRef moved = units.back();
+            *u = moved;
+            units.pop_back();
+            if (idx < units.size()) {
+                if (auto* ms = live_by_moho_.find_grid_slots(moved.id.moho())) ms->unit = idx;
+            }
+        }
+        if (gs) gs->unit = MohoIdTable::kNoSlot;
     }
 }
 
@@ -726,7 +771,7 @@ void EntityRegistry::mark_coord_dirty(Entity& entity) {
         return;
     }
     entity.set_in_dirty_coords(true);
-    dirty_coords_.push_back(&entity);
+    dirty_coords_.push_back({entity.registry_seq(), &entity});
 }
 
 void EntityRegistry::advance_coords() {
@@ -750,11 +795,11 @@ void EntityRegistry::advance_coords() {
     dirty_coords_batch_.swap(dirty_coords_);
     dirty_coords_has_dead_ = false;
     if (dirty_coords_batch_.size() > 1) {
-        std::sort(
-            dirty_coords_batch_.begin(), dirty_coords_batch_.end(),
-            [](const Entity* a, const Entity* b) { return a->registry_seq() < b->registry_seq(); });
+        std::sort(dirty_coords_batch_.begin(), dirty_coords_batch_.end(),
+                  [](const DirtyCoordEntry& a, const DirtyCoordEntry& b) { return a.seq < b.seq; });
     }
-    for (Entity* e : dirty_coords_batch_) {
+    for (const DirtyCoordEntry& entry : dirty_coords_batch_) {
+        Entity* e = entry.entity;
         if (!e || !e->in_registry()) {
             continue;
         }
@@ -1292,9 +1337,11 @@ void EntityRegistry::props_touching(f32 x0, f32 z0, f32 x1, f32 z1,
             consider(*e, e->shape_reach());
         }
     }
-    std::sort(out.begin(), out.end(),
-              [](const Entity* a, const Entity* b) { return a->entity_id() < b->entity_id(); });
-    out.erase(std::unique(out.begin(), out.end()), out.end());
+    if (out.size() > 1) {
+        std::sort(out.begin(), out.end(),
+                  [](const Entity* a, const Entity* b) { return a->entity_id() < b->entity_id(); });
+        out.erase(std::unique(out.begin(), out.end()), out.end());
+    }
 }
 
 void EntityRegistry::notify_collision_shape_changed(Entity& entity) {

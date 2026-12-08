@@ -244,14 +244,17 @@ CollisionCells::Rect CollisionCells::box_rect(f32 min_x, f32 min_z, f32 max_x, f
 }
 
 std::optional<CollisionCells::Rect> CollisionCells::cells_of(const Entity& e, bool& finite) const {
-    const auto bounds = collision_bounds(e);
-    if (!bounds) {
+    f32 min_x = 0.0f;
+    f32 min_z = 0.0f;
+    f32 max_x = 0.0f;
+    f32 max_z = 0.0f;
+    if (!collision_bounds_xz(e, min_x, min_z, max_x, max_z)) {
         finite = true;
         return std::nullopt;
     }
-    finite = std::isfinite(bounds->first.x) && std::isfinite(bounds->first.z) &&
-             std::isfinite(bounds->second.x) && std::isfinite(bounds->second.z);
-    Rect r = box_rect(bounds->first.x, bounds->first.z, bounds->second.x, bounds->second.z);
+    finite = std::isfinite(min_x) && std::isfinite(min_z) && std::isfinite(max_x) &&
+             std::isfinite(max_z);
+    Rect r = box_rect(min_x, min_z, max_x, max_z);
     // No wider or deeper than the map: a box that big covers every cell
     // anyway. Only a broken shape or orientation makes one, and Moho would
     // fill its full span, up to 65535 cells square.

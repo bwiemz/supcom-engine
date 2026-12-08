@@ -2,6 +2,7 @@
 
 #include "map/terrain.hpp"
 #include "sim/path_clusters.hpp" // octile_distance
+#include "sim/path_tables.hpp"   // TerrainCapsCache
 
 #include <algorithm>
 #include <cmath>
@@ -76,9 +77,15 @@ void PathFinder::prepare(const PathWorld& world, SearchType type, Cell anchor, f
     inside_playable_ = static_cast<f32>(p.x0) <= x - span && static_cast<f32>(p.z0) <= z - span &&
                        x + span <= static_cast<f32>(p.x1) && z + span <= static_cast<f32>(p.z1);
     const OccupancyRect at = footprint_rect(footprint_, x, z);
-    has_occupancy_mask_ =
-        world.terrain && world.grid &&
-        footprint_fits(footprint_, *world.terrain, *world.grid, at.x0, at.z0) != 0;
+    if (world.terrain && world.grid) {
+        const u8 caps = world.caps_cache
+                            ? world.caps_cache->lookup(footprint_, *world.terrain, at.x0, at.z0)
+                            : map_caps(footprint_, *world.terrain, at.x0, at.z0);
+        has_occupancy_mask_ =
+            footprint_fits(footprint_, *world.terrain, *world.grid, at.x0, at.z0, caps) != 0;
+    } else {
+        has_occupancy_mask_ = false;
+    }
     if (type == SearchType::None) {
         history_.clear();
         return;
@@ -123,9 +130,41 @@ bool PathFinder::should_search_rect(const OccupancyRect& r) const {
     return !inside(r, goal_.inner);
 }
 
+void PathFinder::prepare_traverse_cache(const PathTables& tables, TraverseCache& out) const {
+    out = {};
+    if (has_occupancy_mask_ && world_.terrain) {
+        out.caps_entry = tables.caps_cache().find_entry(footprint_, *world_.terrain);
+    }
+    if (type_ != SearchType::None && world_.blockers) {
+        out.has_blocker_owner = world_.blockers->prepare_owner(world_.owner, out.blocker_owner);
+    }
+}
+
+bool PathFinder::can_traverse_fast(Cell c, const TraverseCache& cache) const {
+    if (has_occupancy_mask_ && world_.terrain && world_.grid) {
+        u8 caps = cache.caps_entry
+                      ? static_cast<const TerrainCapsCache::Entry*>(cache.caps_entry)->get(c.x, c.z)
+                      : (world_.caps_cache
+                             ? world_.caps_cache->lookup(footprint_, *world_.terrain, c.x, c.z)
+                             : map_caps(footprint_, *world_.terrain, c.x, c.z));
+        if (on_water_) caps = static_cast<u8>(caps & ~blueprints::occupancy::kSub);
+        if (footprint_fits(footprint_, *world_.terrain, *world_.grid, c.x, c.z, caps) == 0)
+            return false;
+    }
+    // A first search never minds mobile units; a leader's minds them all.
+    if (type_ == SearchType::None || !world_.blockers) return true;
+    const i32 mode = type_ == SearchType::Leader ? 2 : 1;
+    if (cache.has_blocker_owner) {
+        return !world_.blockers->unit_blocked_prepared(cache.blocker_owner, c, mode);
+    }
+    return !world_.blockers->unit_blocked(world_.owner, c, mode);
+}
+
 bool PathFinder::can_traverse(Cell c) const {
     if (has_occupancy_mask_ && world_.terrain && world_.grid) {
-        u8 caps = map_caps(footprint_, *world_.terrain, c.x, c.z);
+        u8 caps = world_.caps_cache
+                      ? world_.caps_cache->lookup(footprint_, *world_.terrain, c.x, c.z)
+                      : map_caps(footprint_, *world_.terrain, c.x, c.z);
         if (on_water_) caps = static_cast<u8>(caps & ~blueprints::occupancy::kSub);
         if (footprint_fits(footprint_, *world_.terrain, *world_.grid, c.x, c.z, caps) == 0)
             return false;
@@ -163,6 +202,25 @@ void mix_footprint(Fnv& f, const blueprints::Footprint& fp) {
     f.mix_f32(fp.max_slope);
     f.mix_f32(fp.min_water_depth);
     f.mix_f32(fp.max_water_depth);
+}
+
+u64 PathFinder::spec_fingerprint() const {
+    Fnv f;
+    mix_rect(f, world_.playable);
+    f.mix(static_cast<u64>(static_cast<u32>(world_.pathcap)) << 1 | (world_.use_whole_map ? 1 : 0));
+    f.mix(reinterpret_cast<uintptr_t>(world_.terrain));
+    f.mix(reinterpret_cast<uintptr_t>(world_.grid));
+    mix_footprint(f, footprint_);
+    f.mix(static_cast<u32>(class_));
+    f.mix(static_cast<u64>(static_cast<u32>(max_span_)) << 1 | (on_water_ ? 1 : 0));
+    mix_rect(f, goal_.outer);
+    mix_rect(f, goal_.inner);
+    f.mix(static_cast<u64>(type_) | (static_cast<u64>(inside_playable_ ? 1 : 0) << 8) |
+          (static_cast<u64>(has_occupancy_mask_ ? 1 : 0) << 9));
+    f.mix(pack_cell(anchor_));
+    f.mix(history_.size());
+    for (const OccupancyRect& r : history_) mix_rect(f, r);
+    return f.h;
 }
 
 void PathFinder::fingerprint(Fnv& f) const {

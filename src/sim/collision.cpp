@@ -138,6 +138,64 @@ std::optional<f32> segment_enters(const CollisionShape& shape, const Vector3& po
     return enter;
 }
 
+namespace {
+
+/// Precomputed quaternion products matching `quat_rotate()` (`entity.hpp`) operation-for-operation
+/// so fused bounds/OBB transforms are 0-ULP bit-identical while computing products once instead
+/// of 4x-8x per candidate.
+struct QuatBasis {
+    f32 m00, m01, m02; // (t8+t10), (t6-t4), (t3+t7)
+    f32 m10, m11, m12; // (t4+t6), (t5+t10), (t9-t2)
+    f32 m20, m21, m22; // (t7-t3), (t2+t9), (t5+t8)
+
+    explicit QuatBasis(const Quaternion& q) {
+        const f32 t2 = q.w * q.x;
+        const f32 t3 = q.w * q.y;
+        const f32 t4 = q.w * q.z;
+        const f32 t5 = -q.x * q.x;
+        const f32 t6 = q.x * q.y;
+        const f32 t7 = q.x * q.z;
+        const f32 t8 = -q.y * q.y;
+        const f32 t9 = q.y * q.z;
+        const f32 t10 = -q.z * q.z;
+        m00 = t8 + t10;
+        m01 = t6 - t4;
+        m02 = t3 + t7;
+        m10 = t4 + t6;
+        m11 = t5 + t10;
+        m12 = t9 - t2;
+        m20 = t7 - t3;
+        m21 = t2 + t9;
+        m22 = t5 + t8;
+    }
+
+    Vector3 rotate(const Vector3& v) const {
+        return {
+            2.0f * (m00 * v.x + m01 * v.y + m02 * v.z) + v.x,
+            2.0f * (m10 * v.x + m11 * v.y + m12 * v.z) + v.y,
+            2.0f * (m20 * v.x + m21 * v.y + m22 * v.z) + v.z,
+        };
+    }
+
+    /// Exact match to `quat_rotate(q, {sx, 0, 0})`, `{0, sy, 0}`, `{0, 0, sz}`.
+    Vector3 rotate_x(f32 sx) const {
+        return {2.0f * (m00 * sx) + sx, 2.0f * (m10 * sx), 2.0f * (m20 * sx)};
+    }
+    Vector3 rotate_y(f32 sy) const {
+        return {2.0f * (m01 * sy), 2.0f * (m11 * sy) + sy, 2.0f * (m21 * sy)};
+    }
+    Vector3 rotate_z(f32 sz) const {
+        return {2.0f * (m02 * sz), 2.0f * (m12 * sz), 2.0f * (m22 * sz) + sz};
+    }
+
+    /// Exact match to `quat_rotate(q, {1, 0, 0})`, `{0, 1, 0}`, `{0, 0, 1}`.
+    Vector3 axis_x() const { return {2.0f * m00 + 1.0f, 2.0f * m10, 2.0f * m20}; }
+    Vector3 axis_y() const { return {2.0f * m01, 2.0f * m11 + 1.0f, 2.0f * m21}; }
+    Vector3 axis_z() const { return {2.0f * m02, 2.0f * m12, 2.0f * m22 + 1.0f}; }
+};
+
+} // namespace
+
 Vector3 collision_centre(const Entity& e) {
     const CollisionShape& s = e.collision_shape();
     const Vector3& p = e.position();
@@ -149,19 +207,59 @@ Vector3 collision_centre(const Entity& e) {
 std::optional<std::pair<Vector3, Vector3>> collision_bounds(const Entity& e) {
     const CollisionShape& s = e.collision_shape();
     if (s.type == CollisionShapeType::NONE) return std::nullopt;
-    const Vector3 c = collision_centre(e);
+    const Vector3& p = e.position();
+    const QuatBasis qb(e.orientation());
+    const Vector3 rc = qb.rotate({s.cx, s.cy, s.cz});
+    const Vector3 c{p.x + rc.x, p.y + rc.y, p.z + rc.z};
     Vector3 half{s.sx, s.sx, s.sx};
     if (s.type == CollisionShapeType::BOX) {
         // Each world axis spans the box's turned half-extents along it.
-        const Vector3 ax = quat_rotate(e.orientation(), {s.sx, 0, 0});
-        const Vector3 ay = quat_rotate(e.orientation(), {0, s.sy, 0});
-        const Vector3 az = quat_rotate(e.orientation(), {0, 0, s.sz});
+        const Vector3 ax = qb.rotate_x(s.sx);
+        const Vector3 ay = qb.rotate_y(s.sy);
+        const Vector3 az = qb.rotate_z(s.sz);
         half = {std::abs(ax.x) + std::abs(ay.x) + std::abs(az.x),
                 std::abs(ax.y) + std::abs(ay.y) + std::abs(az.y),
                 std::abs(ax.z) + std::abs(ay.z) + std::abs(az.z)};
     }
     return std::pair{Vector3{c.x - half.x, c.y - half.y, c.z - half.z},
                      Vector3{c.x + half.x, c.y + half.y, c.z + half.z}};
+}
+
+bool collision_bounds_xz(const Entity& e, f32& min_x, f32& min_z, f32& max_x, f32& max_z) {
+    const CollisionShape& s = e.collision_shape();
+    if (s.type == CollisionShapeType::NONE) return false;
+    const Vector3& p = e.position();
+    const Quaternion& q = e.orientation();
+    const f32 t2 = q.w * q.x;
+    const f32 t3 = q.w * q.y;
+    const f32 t4 = q.w * q.z;
+    const f32 t5 = -q.x * q.x;
+    const f32 t6 = q.x * q.y;
+    const f32 t7 = q.x * q.z;
+    const f32 t8 = -q.y * q.y;
+    const f32 t9 = q.y * q.z;
+    const f32 t10 = -q.z * q.z;
+    const f32 m00 = t8 + t10;
+    const f32 m01 = t6 - t4;
+    const f32 m02 = t3 + t7;
+    const f32 m20 = t7 - t3;
+    const f32 m21 = t2 + t9;
+    const f32 m22 = t5 + t8;
+    const f32 cx = p.x + (2.0f * (m00 * s.cx + m01 * s.cy + m02 * s.cz) + s.cx);
+    const f32 cz = p.z + (2.0f * (m20 * s.cx + m21 * s.cy + m22 * s.cz) + s.cz);
+    f32 hx = s.sx;
+    f32 hz = s.sx;
+    if (s.type == CollisionShapeType::BOX) {
+        hx = std::abs(2.0f * (m00 * s.sx) + s.sx) + std::abs(2.0f * (m01 * s.sy)) +
+             std::abs(2.0f * (m02 * s.sz));
+        hz = std::abs(2.0f * (m20 * s.sx)) + std::abs(2.0f * (m21 * s.sy)) +
+             std::abs(2.0f * (m22 * s.sz) + s.sz);
+    }
+    min_x = cx - hx;
+    max_x = cx + hx;
+    min_z = cz - hz;
+    max_z = cz + hz;
+    return true;
 }
 
 f32 shape_distance(const CollisionShape& shape, const Vector3& position,
@@ -183,11 +281,12 @@ f32 shape_distance(const CollisionShape& shape, const Vector3& position,
 
 OrientedBox oriented_box(const Vector3& centre, const Quaternion& orientation,
                          const Vector3& half) {
+    const QuatBasis qb(orientation);
     OrientedBox b;
     b.centre = centre;
-    b.axis[0] = quat_rotate(orientation, {1, 0, 0});
-    b.axis[1] = quat_rotate(orientation, {0, 1, 0});
-    b.axis[2] = quat_rotate(orientation, {0, 0, 1});
+    b.axis[0] = qb.axis_x();
+    b.axis[1] = qb.axis_y();
+    b.axis[2] = qb.axis_z();
     b.extent[0] = half.x;
     b.extent[1] = half.y;
     b.extent[2] = half.z;
@@ -199,7 +298,57 @@ std::optional<OrientedBox> collision_box(const Entity& e) {
     if (s.type != CollisionShapeType::BOX) {
         return std::nullopt;
     }
-    return oriented_box(collision_centre(e), e.orientation(), {s.sx, s.sy, s.sz});
+    const Vector3& p = e.position();
+    const QuatBasis qb(e.orientation());
+    const Vector3 rc = qb.rotate({s.cx, s.cy, s.cz});
+    OrientedBox b;
+    b.centre = {p.x + rc.x, p.y + rc.y, p.z + rc.z};
+    b.axis[0] = qb.axis_x();
+    b.axis[1] = qb.axis_y();
+    b.axis[2] = qb.axis_z();
+    b.extent[0] = s.sx;
+    b.extent[1] = s.sy;
+    b.extent[2] = s.sz;
+    return b;
+}
+
+bool collision_bounds_and_box(const Entity& e, Vector3& out_min, Vector3& out_max,
+                              OrientedBox& out_box, bool& out_is_box) {
+    const CollisionShape& s = e.collision_shape();
+    if (s.type == CollisionShapeType::NONE) {
+        out_is_box = false;
+        return false;
+    }
+    const Vector3& p = e.position();
+    const QuatBasis qb(e.orientation());
+    const Vector3 rc = qb.rotate({s.cx, s.cy, s.cz});
+    const Vector3 c{p.x + rc.x, p.y + rc.y, p.z + rc.z};
+    if (s.type == CollisionShapeType::BOX) {
+        const Vector3 ax = qb.rotate_x(s.sx);
+        const Vector3 ay = qb.rotate_y(s.sy);
+        const Vector3 az = qb.rotate_z(s.sz);
+        const Vector3 half{std::abs(ax.x) + std::abs(ay.x) + std::abs(az.x),
+                           std::abs(ax.y) + std::abs(ay.y) + std::abs(az.y),
+                           std::abs(ax.z) + std::abs(ay.z) + std::abs(az.z)};
+        out_min = {c.x - half.x, c.y - half.y, c.z - half.z};
+        out_max = {c.x + half.x, c.y + half.y, c.z + half.z};
+        out_box.centre = c;
+        out_box.axis[0] = qb.axis_x();
+        out_box.axis[1] = qb.axis_y();
+        out_box.axis[2] = qb.axis_z();
+        out_box.extent[0] = s.sx;
+        out_box.extent[1] = s.sy;
+        out_box.extent[2] = s.sz;
+        out_is_box = true;
+        return true;
+    }
+    const f32 r = s.sx;
+    out_min = {c.x - r, c.y - r, c.z - r};
+    out_max = {c.x + r, c.y + r, c.z + r};
+    out_box.centre = c;
+    out_box.extent[0] = r;
+    out_is_box = false;
+    return true;
 }
 
 namespace {
@@ -234,20 +383,37 @@ std::optional<BoxContact> box_contact(const OrientedBox& shape, const OrientedBo
     const std::array<Vector3, 3> b{box.axis[0], box.axis[2], box.axis[1]};
     std::array<Vector3, 15> axes;
     std::array<f32, 15> overlap{};
+    // Test the 6 face axes first; ~85-95% of non-colliding pairs separate here without
+    // computing any of the 9 edge-edge cross products (bit-identical to all-15 eager build).
     for (int i = 0; i < 3; ++i) {
         axes[i] = a[i];
-        axes[3 + i] = b[i];
-        for (int j = 0; j < 3; ++j) {
-            axes[6 + i * 3 + j] = cross(a[i], b[j]);
-        }
-    }
-    for (size_t i = 0; i < axes.size(); ++i) {
         const auto [a_min, a_max] = project(shape, axes[i]);
         const auto [b_min, b_max] = project(box, axes[i]);
         if (a_min > b_max || b_min > a_max) {
             return std::nullopt;
         }
         overlap[i] = std::fmin(a_max, b_max) - std::fmax(a_min, b_min);
+    }
+    for (size_t i = 0; i < 3; ++i) {
+        axes[3 + i] = b[i];
+        const auto [a_min, a_max] = project(shape, axes[3 + i]);
+        const auto [b_min, b_max] = project(box, axes[3 + i]);
+        if (a_min > b_max || b_min > a_max) {
+            return std::nullopt;
+        }
+        overlap[3 + i] = std::fmin(a_max, b_max) - std::fmax(a_min, b_min);
+    }
+    for (size_t i = 0; i < 3; ++i) {
+        for (size_t j = 0; j < 3; ++j) {
+            const size_t k = 6 + i * 3 + j;
+            axes[k] = cross(a[i], b[j]);
+            const auto [a_min, a_max] = project(shape, axes[k]);
+            const auto [b_min, b_max] = project(box, axes[k]);
+            if (a_min > b_max || b_min > a_max) {
+                return std::nullopt;
+            }
+            overlap[k] = std::fmin(a_max, b_max) - std::fmax(a_min, b_min);
+        }
     }
     std::optional<BoxContact> best;
     size_t best_axis = 0;

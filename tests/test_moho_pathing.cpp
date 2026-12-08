@@ -9,6 +9,7 @@
 
 #include "blueprints/blueprint_store.hpp"
 #include "blueprints/footprint.hpp"
+#include "core/worker_pool.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
 #include "lua/sim_bindings.hpp"
@@ -16,9 +17,12 @@
 #include "map/terrain.hpp"
 #include "sim/army_brain.hpp"
 #include "sim/category_expr.hpp"
+#include "sim/collision_cells.hpp"
+#include "sim/fnv.hpp"
 #include "sim/occupancy.hpp"
 #include "sim/path_navigator.hpp"
 #include "sim/path_tables.hpp"
+#include "sim/prepare_move.hpp"
 #include "sim/saved_game.hpp"
 #include "sim/sim_snapshot.hpp"
 #include "sim/sim_state.hpp"
@@ -1129,4 +1133,176 @@ TEST_CASE("With Moho pathing a unit passing one pushed toward it steps aside onl
     };
     CHECK(steps_aside(0.0f));
     CHECK_FALSE(steps_aside(3.0f));
+}
+
+TEST_CASE("navigate_units_parallel matches forced-serial bit-for-bit across 85 moving units, "
+          "may_stop barriers, and mid-run re-orders",
+          "[moho_pathing]") {
+    const auto setup_world = [](World& w, std::vector<EntityId>& ids) {
+        w.sim.entity_registry().init_spatial_grid(kMap, kMap);
+        osc::sim::GroundOccupant wall;
+        wall.caps = oc::kLand;
+        wall.rects = {{60, 0, 62, 54}, {60, 74, 62, static_cast<i32>(kMap)}};
+        w.sim.occupy_ground(EntityId::of(9999, 1), wall);
+        ids.reserve(85);
+        for (int i = 0; i < 85; ++i) {
+            const int col = i % 10;
+            const int row = i / 10;
+            const f32 x = 10.5f + static_cast<f32>(col) * 4.5f;
+            const f32 z = 10.5f + static_cast<f32>(row) * 11.0f;
+            Unit* u = w.make(i % 4 == 0 ? "bigtank" : "tank", x, z);
+            ids.push_back(u->entity_id());
+        }
+        w.sim.tick();
+        for (int i = 0; i < 85; ++i) {
+            auto* u = static_cast<Unit*>(w.sim.entity_registry().find(ids[static_cast<size_t>(i)]));
+            // Put a few units on short moves near the middle of `ids` so they hit may_stop()
+            // barriers while >64 active units remain in parallel runs.
+            if (i == 42 || i == 80) {
+                World::move(*u, u->position().x + 2.5f, u->position().z);
+            } else {
+                World::move(*u, 112.5f - static_cast<f32>(i % 5) * 4.0f,
+                            12.5f + static_cast<f32>((i * 7) % 100));
+            }
+        }
+        // Advance a few ticks so searches complete and units are actively navigating paths.
+        for (int t = 0; t < 6; ++t) w.sim.tick();
+    };
+
+    World w_par(true);
+    World w_ser(true);
+    std::vector<EntityId> ids_par;
+    std::vector<EntityId> ids_ser;
+    setup_world(w_par, ids_par);
+    setup_world(w_ser, ids_ser);
+    REQUIRE(ids_par == ids_ser);
+    REQUIRE(w_par.sim.compute_sync_checksum() == w_ser.sim.compute_sync_checksum());
+
+    osc::sim::PrepareMoveCache cache_par;
+    osc::sim::PrepareMoveCache cache_ser;
+    const auto queue_fp = [](osc::sim::SimState& sim) {
+        osc::sim::Fnv h;
+        sim.get_army(0)->path_queue().fingerprint(h);
+        return h.h;
+    };
+
+    for (int step = 0; step < 40; ++step) {
+        if (step == 15) {
+            // Re-order a subset mid-run to mix moho_pending barriers with active parallel runs.
+            for (size_t i = 0; i < 85; i += 25) {
+                auto* up = static_cast<Unit*>(w_par.sim.entity_registry().find(ids_par[i]));
+                auto* us = static_cast<Unit*>(w_ser.sim.entity_registry().find(ids_ser[i]));
+                World::move(*up, 115.5f, 95.5f);
+                World::move(*us, 115.5f, 95.5f);
+            }
+        }
+        osc::sim::navigate_units_parallel(w_par.sim, ids_par, cache_par,
+                                          &osc::WorkerPool::instance());
+        osc::sim::navigate_units_parallel(w_ser.sim, ids_ser, cache_ser, nullptr);
+        INFO("parallel navigate step " << step);
+        REQUIRE(queue_fp(w_par.sim) == queue_fp(w_ser.sim));
+        REQUIRE(w_par.sim.compute_sync_checksum() == w_ser.sim.compute_sync_checksum());
+
+        w_par.sim.tick();
+        w_ser.sim.tick();
+        REQUIRE(w_par.sim.compute_sync_checksum() == w_ser.sim.compute_sync_checksum());
+    }
+}
+
+TEST_CASE("collide_units 4x4 CollisionCells fast path matches collide_units_via_grid bit-for-bit "
+          "across 0-hit, 1-hit, multi-hit, same-order, map-edge, and large-collider cases",
+          "[moho_pathing]") {
+    const auto add_giant_bp = [](World& w) {
+        lua_State* L = w.state.raw();
+        REQUIRE(
+            w.state
+                .do_string("return {BlueprintId = 'giant', Categories = {'LAND', 'MOBILE'},"
+                           " Defense = {MaxHealth = 1000}, SizeX = 22, SizeY = 4, SizeZ = 22,"
+                           " Footprint = {SizeX = 3, SizeZ = 3},"
+                           " Physics = {MotionType = 'RULEUMT_Land', MaxSpeed = 2,"
+                           "  MaxAcceleration = 2, MaxBrake = 2, TurnRate = 60, TurnRadius = 0}}")
+                .ok());
+        w.store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+        lua_pop(L, 1);
+        lua_pushstring(L, "__osc_unit_script_classes");
+        lua_rawget(L, LUA_REGISTRYINDEX);
+        lua_pushstring(L, "giant");
+        lua_getglobal(L, "Plain");
+        lua_rawset(L, -3);
+        lua_pop(L, 1);
+    };
+
+    const auto setup_units = [&](World& w) {
+        w.sim.entity_registry().init_spatial_grid(kMap, kMap);
+        add_giant_bp(w);
+        std::vector<Unit*> units;
+        // 1. 0-hit isolated unit.
+        units.push_back(w.make("tank", 40.5f, 40.5f));
+        // 2. 1-hit overlapping pair with distinct orders (exercises 4x4 1-hit fast path).
+        units.push_back(w.make("tank", 60.5f, 60.5f));
+        units.push_back(w.make("tank", 60.8f, 60.6f));
+        // 3. Multi-hit overlapping triple (exercises >= 2 fallback).
+        units.push_back(w.make("tank", 80.5f, 80.5f));
+        units.push_back(w.make("tank", 80.7f, 80.5f));
+        units.push_back(w.make("tank", 80.5f, 80.7f));
+        // 4. Same-order overlapping pair (exercises same_order fallback).
+        units.push_back(w.make("tank", 95.5f, 60.5f));
+        units.push_back(w.make("tank", 95.8f, 60.5f));
+        // 5. Edge-of-map overlapping pair (x < 2, exercises interior bounds guard).
+        units.push_back(w.make("tank", 1.2f, 50.5f));
+        units.push_back(w.make("tank", 1.5f, 50.5f));
+        // 6. Large collider (shape_reach() > COLLIDER_REACH) overlapping a tank.
+        units.push_back(w.make("tank", 50.5f, 95.5f));
+        units.push_back(w.make("giant", 58.5f, 95.5f));
+
+        // Give the same-order pair an identical command_id; distinct ids for the 1-hit pair.
+        osc::sim::UnitCommand cmd_a;
+        cmd_a.type = osc::sim::CommandType::Move;
+        cmd_a.target_pos = {100.0f, 10.0f, 60.5f};
+        cmd_a.command_id = 777;
+        units[6]->push_command(cmd_a, true);
+        units[7]->push_command(cmd_a, true);
+
+        osc::sim::UnitCommand cmd_1;
+        cmd_1.type = osc::sim::CommandType::Move;
+        cmd_1.target_pos = {70.0f, 10.0f, 60.5f};
+        cmd_1.command_id = 101;
+        units[1]->push_command(cmd_1, true);
+        osc::sim::UnitCommand cmd_2 = cmd_1;
+        cmd_2.command_id = 102;
+        units[2]->push_command(cmd_2, true);
+
+        w.sim.tick();
+        for (Unit* u : units) {
+            u->set_motion_velocity({0.12f, 0.0f, 0.04f});
+        }
+        return units;
+    };
+
+    World w_fast(true);
+    World w_grid(true);
+    const std::vector<Unit*> u_fast = setup_units(w_fast);
+    const std::vector<Unit*> u_grid = setup_units(w_grid);
+
+    // Ensure the 4x4 CollisionCells index is active and complete so the fast path executes.
+    REQUIRE(w_fast.sim.entity_registry().collision_cells().initialized());
+    REQUIRE_FALSE(w_fast.sim.entity_registry().collision_cells().has_unindexed_units());
+    REQUIRE(u_fast.back()->shape_reach() > osc::sim::EntityRegistry::COLLIDER_REACH);
+
+    for (int round = 0; round < 5; ++round) {
+        for (size_t i = 0; i < u_fast.size(); ++i) {
+            osc::sim::collide_units(w_fast.sim, *u_fast[i]);
+            osc::sim::collide_units_via_grid(w_grid.sim, *u_grid[i]);
+        }
+        INFO("round " << round);
+        for (size_t i = 0; i < u_fast.size(); ++i) {
+            INFO("unit " << i);
+            CHECK(u_fast[i]->motion_velocity().x == u_grid[i]->motion_velocity().x);
+            CHECK(u_fast[i]->motion_velocity().y == u_grid[i]->motion_velocity().y);
+            CHECK(u_fast[i]->motion_velocity().z == u_grid[i]->motion_velocity().z);
+            CHECK(u_fast[i]->pushed() == u_grid[i]->pushed());
+            CHECK(u_fast[i]->in_state_transition() == u_grid[i]->in_state_transition());
+        }
+        REQUIRE(w_fast.sim.compute_sync_checksum() == w_grid.sim.compute_sync_checksum());
+    }
 }

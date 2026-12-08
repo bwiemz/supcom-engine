@@ -11,12 +11,18 @@
 #include <utility>
 #include <vector>
 
+namespace osc {
+class WorkerPool;
+}
+
 namespace osc::map {
 class Pathfinder;
 class Terrain;
 }
 
 namespace osc::sim {
+class ArmyBrain;
+class PathTables;
 class SimState;
 class Unit;
 
@@ -70,6 +76,18 @@ public:
     /// When `cache` is provided, prepare_move shares results across units through it
     /// instead of allocating a per-unit PrepareMoveMemo.
     void navigate(Unit& unit, PrepareMoveCache* cache = nullptr);
+
+    /// Internal helpers for `navigate_units_parallel()` (strictly single-unit state).
+    bool moho_pending() const { return moho_pending_; }
+    struct ParallelNavResult {
+        bool need_queue = false;
+        bool has_path = false;
+    };
+    ParallelNavResult navigate_moho_deferred(Unit& unit, ArmyBrain& army, const PathTables& tables,
+                                             const map::Terrain& map);
+    void commit_moho_status(bool has_path) {
+        status_ = has_path ? Status::Moving : Status::WaitingForPath;
+    }
 
     /// Move the unit toward its goal at up to `max_speed`. Returns true until
     /// the goal is reached (including while waiting for a throttled path,
@@ -302,5 +320,10 @@ private:
     static constexpr f32 ARRIVAL_TOLERANCE = 0.5f;
     static constexpr f32 WAYPOINT_TOLERANCE = 1.5f;
 };
+
+/// 3-phase parallel `SimState::navigate_units()` helper (bit-exact to serial `Navigator::navigate`
+/// in canonical `ids` order; `pool == nullptr` forces strictly serial execution).
+void navigate_units_parallel(SimState& sim, const std::vector<EntityId>& ids,
+                             PrepareMoveCache& cache, WorkerPool* pool);
 
 } // namespace osc::sim

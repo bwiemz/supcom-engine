@@ -1,5 +1,7 @@
 #include "sim/path_search.hpp"
 
+#include "core/worker_pool.hpp"
+#include "map/terrain.hpp"
 #include "sim/path_clusters.hpp"
 #include "sim/path_tables.hpp"
 
@@ -216,10 +218,12 @@ PathSearch::Step PathSearch::run(PathTables& tables, i32& budget) {
     const i32 cls = traveler_->footprint_class();
     if (cls < 0 || static_cast<size_t>(cls) >= tables.size()) return Step::PathCapExceeded;
     ClusterMap& map = tables.map(static_cast<size_t>(cls));
+    TraverseCache cache{};
+    traveler_->prepare_traverse_cache(tables, cache);
     while (!open_.empty()) {
         const u32 cur = open_.top();
         neighbours_.clear();
-        const Step step = expand(nodes_[cur].cell, map, budget, neighbours_);
+        const Step step = expand(nodes_[cur].cell, map, budget, cache, neighbours_);
         if (step != Step::Continue) return step;
         nodes_[cur].state = State::Closed;
         open_.pop();
@@ -247,7 +251,7 @@ PathSearch::Step PathSearch::run(PathTables& tables, i32& budget) {
 }
 
 PathSearch::Step PathSearch::expand(Cell c, ClusterMap& map, i32& budget,
-                                    std::vector<Neighbour>& out) {
+                                    const TraverseCache& cache, std::vector<Neighbour>& out) {
     // The budget is spent before the goal test: reaching the goal on the
     // last unit still costs it.
     --budget;
@@ -258,10 +262,11 @@ PathSearch::Step PathSearch::expand(Cell c, ClusterMap& map, i32& budget,
         return Step::GoalReached;
     }
     if (expand_count_ > pathcap_) return Step::PathCapExceeded;
-    return collect(c, map, budget, out) ? Step::Continue : Step::BudgetExhausted;
+    return collect(c, map, budget, cache, out) ? Step::Continue : Step::BudgetExhausted;
 }
 
-bool PathSearch::collect(Cell c, ClusterMap& map, i32& budget, std::vector<Neighbour>& out) {
+bool PathSearch::collect(Cell c, ClusterMap& map, i32& budget, const TraverseCache& cache,
+                         std::vector<Neighbour>& out) {
     const i32 x = wide(c.x);
     const i32 z = wide(c.z);
     // Near enough to search cell by cell, or from the top of the
@@ -273,7 +278,7 @@ bool PathSearch::collect(Cell c, ClusterMap& map, i32& budget, std::vector<Neigh
         const i32 mask = kClusterSize[static_cast<size_t>(level)] - 1;
         if ((x & mask) != 0 && (z & mask) != 0) continue; // not on its grid
         const bool ok = level == 0
-                            ? add_adjacent(c, map, out)
+                            ? add_adjacent(c, map, cache, out)
                             : add_cluster_edges(c, static_cast<u32>(level), map, budget, out);
         if (!ok) return false;
         if (level > 0 &&
@@ -283,7 +288,8 @@ bool PathSearch::collect(Cell c, ClusterMap& map, i32& budget, std::vector<Neigh
     return true;
 }
 
-bool PathSearch::add_adjacent(Cell c, const ClusterMap& map, std::vector<Neighbour>& out) {
+bool PathSearch::add_adjacent(Cell c, const ClusterMap& map, const TraverseCache& cache,
+                              std::vector<Neighbour>& out) {
     u32 taken = 0;
     for (size_t step = 0; step < 8; ++step) {
         if ((taken & kStepGate[step]) != kStepGate[step]) continue;
@@ -291,7 +297,7 @@ bool PathSearch::add_adjacent(Cell c, const ClusterMap& map, std::vector<Neighbo
         const i32 z = wide(c.z) + kStepZ[step];
         if (!traveler_->should_search_rect(map.cluster_rect(x, z, 1))) continue;
         const Cell to = narrow(x, z);
-        if (!traveler_->can_traverse(to)) continue;
+        if (!traveler_->can_traverse_fast(to, cache)) continue;
         f32 cost = kStepCost[step];
         if (!traveler_->in_bounds(c, to, cost)) continue;
         out.push_back({to, cost});
@@ -446,23 +452,149 @@ bool PathQueue::queued(const Traveler& t) const {
     return t.queue_ == this;
 }
 
+void PathQueue::work_serial_step(PathTables& tables, i32& budget) {
+    if (!search_.traveler()) {
+        if (!head_) return;
+        Traveler* t = head_;
+        unlink_pending(*t);
+        if (const blueprints::Footprint* fp = t->prewarm_footprint()) {
+            tables.prewarm_caps(*fp, nullptr);
+        }
+        search_.begin(*t);
+    } else if (const blueprints::Footprint* fp = search_.traveler()->prewarm_footprint()) {
+        tables.prewarm_caps(*fp, nullptr);
+    }
+    const PathSearch::Step step = search_.run(tables, budget);
+    // Out of budget, it stays in flight for the next tick.
+    if (step != PathSearch::Step::BudgetExhausted) {
+        ++searches_done_;
+        expansions_done_ += search_.expansions();
+        // Off the queue before it hears: hearing, it may queue again.
+        search_.traveler()->queue_ = nullptr;
+        search_.finish(step == PathSearch::Step::GoalReached);
+    }
+}
+
 void PathQueue::work(PathTables& tables, i32& budget) {
+    work(tables, budget, &WorkerPool::instance());
+}
+
+void PathQueue::work(PathTables& tables, i32& budget, WorkerPool* pool) {
+    if (budget <= 0 || (!search_.traveler() && !head_)) return;
+    tables.sync_caps(pool);
+    tables.prepare_parallel_terrain();
+
+    constexpr size_t kMinParallelBatch = 4;
+    constexpr size_t kMaxParallelBatch = 16;
+    thread_local std::vector<PathSearch> scratch_searches;
+
     while (budget > 0) {
-        if (!search_.traveler()) {
-            if (!head_) return; // the rest goes unspent
-            Traveler* t = head_;
-            unlink_pending(*t);
-            search_.begin(*t);
+        if (!search_.traveler() && !head_) return;
+        if (pool && pool->workers() > 0 && tables.done()) {
+            const size_t limit = std::min<size_t>(pool->workers(), kMaxParallelBatch);
+            std::array<Traveler*, kMaxParallelBatch> batch_travelers{};
+            size_t batch_count = 0;
+            bool use_inflight = false;
+            if (Traveler* active = search_.traveler()) {
+                if (active->parallel_safe()) {
+                    batch_travelers[batch_count++] = active;
+                    use_inflight = true;
+                }
+            }
+            if (use_inflight || !search_.traveler()) {
+                for (Traveler* cur = head_; cur && batch_count < limit; cur = cur->next_) {
+                    if (!cur->parallel_safe()) break;
+                    batch_travelers[batch_count++] = cur;
+                }
+            }
+            if (batch_count >= kMinParallelBatch) {
+                // Pre-warm multi-cell terrain caps on the main thread before parallel dispatch.
+                for (size_t k = 0; k < batch_count; ++k) {
+                    if (const blueprints::Footprint* fp = batch_travelers[k]->prewarm_footprint()) {
+                        tables.prewarm_caps(*fp, pool);
+                    }
+                }
+                if (scratch_searches.size() < batch_count) {
+                    scratch_searches.resize(batch_count);
+                }
+                struct SlotResult {
+                    PathSearch::Step step = PathSearch::Step::Continue;
+                    i32 budget_after = 0;
+                };
+                std::array<SlotResult, kMaxParallelBatch> results{};
+                const i32 start_budget = budget;
+                // Capture main-thread buffer pointer explicitly: referencing `thread_local`
+                // `scratch_searches` inside the worker lambda would access each worker's own
+                // unresized TLS instance.
+                PathSearch* const scratch_data = scratch_searches.data();
+                pool->parallel_for(batch_count, 1, [&](size_t lo, size_t hi) {
+                    for (size_t k = lo; k < hi; ++k) {
+                        PathSearch& ps = (k == 0 && use_inflight) ? search_ : scratch_data[k];
+                        if (!(k == 0 && use_inflight)) {
+                            ps.begin(*batch_travelers[k]);
+                        }
+                        i32 slot_budget = start_budget;
+                        results[k].step = ps.run(tables, slot_budget);
+                        results[k].budget_after = slot_budget;
+                    }
+                });
+
+                const auto clear_scratch = [&] {
+                    for (size_t k = 0; k < batch_count; ++k) scratch_searches[k].drop();
+                };
+
+                bool need_serial_tail = false;
+                for (size_t k = 0; k < batch_count; ++k) {
+                    Traveler* t = batch_travelers[k];
+                    if (k == 0 && use_inflight) {
+                        budget = results[0].budget_after;
+                        if (results[0].step == PathSearch::Step::BudgetExhausted) {
+                            clear_scratch();
+                            return;
+                        }
+                        ++searches_done_;
+                        expansions_done_ += search_.expansions();
+                        search_.traveler()->queue_ = nullptr;
+                        search_.finish(results[0].step == PathSearch::Step::GoalReached);
+                        continue;
+                    }
+                    if (head_ != t) {
+                        need_serial_tail = true;
+                        break;
+                    }
+                    const i32 used = start_budget - results[k].budget_after;
+                    if (results[k].step != PathSearch::Step::BudgetExhausted && used < budget) {
+                        unlink_pending(*t);
+                        budget -= used;
+                        ++searches_done_;
+                        expansions_done_ += scratch_searches[k].expansions();
+                        t->queue_ = nullptr;
+                        // Swap into search_ before finish() so q.search() retains the exact last
+                        // completed search state (nodes(), expansions()) just like serial mode.
+                        std::swap(search_, scratch_searches[k]);
+                        search_.finish(results[k].step == PathSearch::Step::GoalReached);
+                        continue;
+                    }
+                    if (k == 0 && results[0].step == PathSearch::Step::BudgetExhausted) {
+                        // Slot 0 ran with the exact remaining budget and exhausted it: move-swap
+                        // straight into search_ with zero re-run.
+                        unlink_pending(*t);
+                        std::swap(search_, scratch_searches[0]);
+                        budget = results[0].budget_after;
+                        clear_scratch();
+                        return;
+                    }
+                    need_serial_tail = true;
+                    break;
+                }
+                clear_scratch();
+                if (need_serial_tail && budget > 0) {
+                    work_serial_step(tables, budget);
+                }
+                continue;
+            }
         }
-        const PathSearch::Step step = search_.run(tables, budget);
-        // Out of budget, it stays in flight for the next tick.
-        if (step != PathSearch::Step::BudgetExhausted) {
-            ++searches_done_;
-            expansions_done_ += search_.expansions();
-            // Off the queue before it hears: hearing, it may queue again.
-            search_.traveler()->queue_ = nullptr;
-            search_.finish(step == PathSearch::Step::GoalReached);
-        }
+        work_serial_step(tables, budget);
     }
 }
 
@@ -470,6 +602,120 @@ void PathQueue::fingerprint(Fnv& f) const {
     f.mix(pending_count_);
     for (const Traveler* t = head_; t; t = t->next_) f.mix(t->owner());
     search_.fingerprint(f);
+}
+
+void CrossArmyPathSpeculator::reset() {
+    for (Slot& s : slots_) {
+        s.active = false;
+        s.queue = nullptr;
+        s.traveler = nullptr;
+        s.search.drop();
+    }
+    active_indices_.clear();
+    valid_ = false;
+}
+
+void CrossArmyPathSpeculator::speculate(PathTables& tables, const OccupancyGrid& grid,
+                                        std::span<const Request> armies, WorkerPool* pool) {
+    reset();
+    if (!pool || pool->workers() == 0 || !tables.done() || armies.size() < 2) return;
+    tables.sync_caps(pool);
+    tables.prepare_parallel_terrain();
+    terrain_stamp_ = tables.terrain().stamp();
+    occupancy_stamp_ = grid.stamp();
+
+    if (slots_.size() < armies.size()) slots_.resize(armies.size());
+    active_indices_.clear();
+
+    for (size_t i = 0; i < armies.size(); ++i) {
+        PathQueue* q = armies[i].queue;
+        const i32 budget = armies[i].budget;
+        if (!q || budget <= 0) continue;
+        Traveler* t = q->search_.traveler();
+        const bool was_inflight = t != nullptr;
+        if (!t) t = q->head_;
+        // Strictly speculate SearchType::None (blocker-free) searches so prior armies'
+        // navigate/steer/weapon passes cannot invalidate MobileBlockers queries.
+        if (!t || t->uses_blockers() || !t->parallel_safe()) continue;
+        if (const blueprints::Footprint* fp = t->prewarm_footprint()) {
+            tables.prewarm_caps(*fp, pool);
+        }
+        Slot& slot = slots_[i];
+        slot.active = true;
+        slot.was_inflight = was_inflight;
+        slot.queue = q;
+        slot.traveler = t;
+        slot.owner_id = t->owner();
+        slot.traveler_fp = t->spec_fingerprint();
+        slot.start_expansions = was_inflight ? q->search_.expansions() : 0;
+        slot.start_nodes = was_inflight ? q->search_.nodes().size() : 0;
+        slot.start_budget = budget;
+        slot.budget_after = budget;
+        slot.step = PathSearch::Step::Continue;
+        if (was_inflight) {
+            slot.search = q->search_;
+        } else {
+            slot.search.begin(*t);
+        }
+        active_indices_.push_back(i);
+    }
+
+    if (active_indices_.size() < 2) {
+        reset();
+        return;
+    }
+
+    pool->parallel_for(active_indices_.size(), 1, [&](size_t lo, size_t hi) {
+        for (size_t k = lo; k < hi; ++k) {
+            Slot& slot = slots_[active_indices_[k]];
+            i32 b = slot.start_budget;
+            slot.step = slot.search.run(tables, b);
+            slot.budget_after = b;
+        }
+    });
+    valid_ = true;
+}
+
+void CrossArmyPathSpeculator::commit_or_work(size_t army_index, PathQueue& queue,
+                                             PathTables& tables, const OccupancyGrid& grid,
+                                             i32& budget, WorkerPool* pool) {
+    if (valid_ && army_index < slots_.size()) {
+        Slot& slot = slots_[army_index];
+        if (slot.active) {
+            slot.active = false;
+            const bool queue_matches =
+                slot.was_inflight
+                    ? (queue.search_.traveler() == slot.traveler &&
+                       queue.search_.expansions() == slot.start_expansions &&
+                       queue.search_.nodes().size() == slot.start_nodes)
+                    : (queue.search_.traveler() == nullptr && queue.head_ == slot.traveler);
+            const bool match = slot.queue == &queue && tables.done() &&
+                               tables.terrain().stamp() == terrain_stamp_ &&
+                               grid.stamp() == occupancy_stamp_ && budget == slot.start_budget &&
+                               queue_matches && slot.traveler->owner() == slot.owner_id &&
+                               slot.traveler->spec_fingerprint() == slot.traveler_fp;
+            if (match) {
+                ++hits_;
+                if (!slot.was_inflight) queue.unlink_pending(*slot.traveler);
+                std::swap(queue.search_, slot.search);
+                slot.search.drop();
+                budget = slot.budget_after;
+                if (slot.step != PathSearch::Step::BudgetExhausted) {
+                    ++queue.searches_done_;
+                    queue.expansions_done_ += queue.search_.expansions();
+                    queue.search_.traveler()->queue_ = nullptr;
+                    queue.search_.finish(slot.step == PathSearch::Step::GoalReached);
+                }
+                if (budget > 0) {
+                    queue.work(tables, budget, pool);
+                }
+                return;
+            }
+            ++misses_;
+            slot.search.drop();
+        }
+    }
+    queue.work(tables, budget, pool);
 }
 
 } // namespace osc::sim::path

@@ -5,8 +5,259 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 
 namespace osc::sim {
+
+namespace {
+
+namespace oc = blueprints::occupancy;
+constexpr u8 kLandSeabed = oc::kLand | oc::kSeabed;
+constexpr u8 kWaterSubSeabed = oc::kWater | oc::kSub | oc::kSeabed;
+constexpr f32 kNoWater = -10000.0f;
+
+void warm_terrain_lut(const map::Terrain& terrain) {
+    if (terrain.has_pow2_cell_lut()) {
+        (void)terrain.cell_caps_lut();
+    } else {
+        (void)terrain.cell_caps_f32_lut();
+    }
+}
+
+u8 eval_multi_cell_caps(const blueprints::Footprint& fp, const map::Terrain::CellCaps* pow2_lut,
+                        const map::Terrain::CellCapsF32* f32_lut, f32 scale, f32 water,
+                        bool track_slope, i32 mw, i32 mh, i32 x0, i32 z0) noexcept {
+    const i32 sx = fp.size_x;
+    const i32 sz = fp.size_z;
+    const i32 x1 = x0 + sx;
+    const i32 z1 = z0 + sz;
+    if (x0 < 0 || z0 < 0 || x1 >= mw || z1 >= mh) return 0;
+
+    if (pow2_lut) {
+        // Check blocking on every cell in [x0..x1] x [z0..z1] inclusive (matching map_caps()).
+        for (i32 z = z0; z <= z1; ++z) {
+            const size_t row = static_cast<size_t>(z) * static_cast<size_t>(mw);
+            for (i32 x = x0; x <= x1; ++x) {
+                if (pow2_lut[row + static_cast<size_t>(x)].blocking != 0) return 0;
+            }
+        }
+        u16 min_raw = std::numeric_limits<u16>::max();
+        u16 max_raw = 0;
+        u16 max_diff_raw = 0;
+        for (i32 qz = z0; qz < z1; ++qz) {
+            const size_t row = static_cast<size_t>(qz) * static_cast<size_t>(mw);
+            for (i32 qx = x0; qx < x1; ++qx) {
+                const map::Terrain::CellCaps& c = pow2_lut[row + static_cast<size_t>(qx)];
+                if (c.min_raw < min_raw) min_raw = c.min_raw;
+                if (c.max_raw > max_raw) max_raw = c.max_raw;
+                if (track_slope && c.max_diff_raw > max_diff_raw) max_diff_raw = c.max_diff_raw;
+            }
+        }
+        const f32 lowest = static_cast<f32>(min_raw) * scale;
+        const f32 highest = static_cast<f32>(max_raw) * scale;
+        u8 caps = fp.caps;
+        if (fp.min_water_depth > water - highest) caps &= static_cast<u8>(~kWaterSubSeabed);
+        if (water - lowest > fp.max_water_depth) caps &= static_cast<u8>(~kLandSeabed);
+        if (track_slope && (caps & kLandSeabed) != 0) {
+            const f32 step = static_cast<f32>(max_diff_raw) * scale;
+            if (step > fp.max_slope) caps &= static_cast<u8>(~kLandSeabed);
+        }
+        return caps;
+    }
+
+    for (i32 z = z0; z <= z1; ++z) {
+        const size_t row = static_cast<size_t>(z) * static_cast<size_t>(mw);
+        for (i32 x = x0; x <= x1; ++x) {
+            if (f32_lut[row + static_cast<size_t>(x)].blocking != 0) return 0;
+        }
+    }
+    f32 lowest = std::numeric_limits<f32>::infinity();
+    f32 highest = -std::numeric_limits<f32>::infinity();
+    f32 step = 0.0f;
+    for (i32 qz = z0; qz < z1; ++qz) {
+        const size_t row = static_cast<size_t>(qz) * static_cast<size_t>(mw);
+        for (i32 qx = x0; qx < x1; ++qx) {
+            const map::Terrain::CellCapsF32& c = f32_lut[row + static_cast<size_t>(qx)];
+            lowest = std::min(lowest, c.lowest);
+            highest = std::max(highest, c.highest);
+            if (track_slope) step = std::max(step, c.max_step);
+        }
+    }
+    u8 caps = fp.caps;
+    if (fp.min_water_depth > water - highest) caps &= static_cast<u8>(~kWaterSubSeabed);
+    if (water - lowest > fp.max_water_depth) caps &= static_cast<u8>(~kLandSeabed);
+    if (track_slope && (caps & kLandSeabed) != 0 && step > fp.max_slope) {
+        caps &= static_cast<u8>(~kLandSeabed);
+    }
+    return caps;
+}
+
+} // namespace
+
+void TerrainCapsCache::fill_rect(Entry& entry, const map::Terrain& terrain, i32 x0, i32 z0, i32 x1,
+                                 i32 z1, WorkerPool* pool) {
+    const i32 mw = static_cast<i32>(entry.width);
+    const i32 mh = static_cast<i32>(entry.height);
+    if (mw <= 0 || mh <= 0) return;
+    const i32 cx0 = std::max(x0, 0);
+    const i32 cz0 = std::max(z0, 0);
+    const i32 cx1 = std::min(x1, mw);
+    const i32 cz1 = std::min(z1, mh);
+    if (cx0 >= cx1 || cz0 >= cz1) return;
+
+    const map::Terrain::CellCaps* pow2_lut =
+        terrain.has_pow2_cell_lut() ? terrain.cell_caps_lut().data() : nullptr;
+    const map::Terrain::CellCapsF32* f32_lut =
+        pow2_lut ? nullptr : terrain.cell_caps_f32_lut().data();
+    const f32 scale = terrain.heightmap().scale();
+    const f32 water = terrain.has_water() ? terrain.water_elevation() : kNoWater;
+    const bool track_slope = (entry.fp.caps & kLandSeabed) != 0 && entry.fp.max_slope != 0.0f;
+    const bool two_bit = entry.two_bit;
+    const u8 full_caps = entry.key.caps;
+    const u8 land_only = entry.land_only_caps;
+    u64* const bits = entry.bits.data();
+
+    const auto fill_rows = [&](i32 r0, i32 r1) {
+        for (i32 z = r0; z < r1; ++z) {
+            const size_t row_base = static_cast<size_t>(z) * static_cast<size_t>(mw);
+            for (i32 x = cx0; x < cx1; ++x) {
+                const u8 caps = eval_multi_cell_caps(entry.fp, pow2_lut, f32_lut, scale, water,
+                                                     track_slope, mw, mh, x, z);
+                const size_t idx = row_base + static_cast<size_t>(x);
+                if (!two_bit) {
+                    const size_t word = idx >> 6;
+                    const u64 mask = 1ull << (idx & 63u);
+                    if (caps != 0) bits[word] |= mask;
+                    else bits[word] &= ~mask;
+                } else {
+                    const u64 code = caps == 0           ? 0ull
+                                     : caps == full_caps ? 3ull
+                                     : caps == land_only ? 1ull
+                                                         : 2ull;
+                    const size_t bit_pos = idx << 1;
+                    const size_t word = bit_pos >> 6;
+                    const u32 shift = static_cast<u32>(bit_pos & 63u);
+                    bits[word] = (bits[word] & ~(3ull << shift)) | (code << shift);
+                }
+            }
+        }
+    };
+
+    // Full-width multi-row fills can run in parallel across 64-row bands: 64 * mw cells is always
+    // an exact multiple of 64 bits (for both 1-bit and 2-bit packing), so bands write disjoint u64
+    // words with zero synchronization.
+    const bool full_width = cx0 == 0 && cx1 == mw && cz0 == 0 && cz1 == mh;
+    const size_t area = static_cast<size_t>(cx1 - cx0) * static_cast<size_t>(cz1 - cz0);
+    if (full_width && pool && pool->workers() > 0 && area >= 65536 && mh >= 128) {
+        constexpr i32 kBandRows = 64;
+        const size_t bands = static_cast<size_t>((mh + kBandRows - 1) / kBandRows);
+        pool->parallel_for(bands, 1, [&](size_t lo, size_t hi) {
+            const i32 r0 = static_cast<i32>(lo) * kBandRows;
+            const i32 r1 = std::min(mh, static_cast<i32>(hi) * kBandRows);
+            fill_rows(r0, r1);
+        });
+        return;
+    }
+    fill_rows(cz0, cz1);
+}
+
+void TerrainCapsCache::sync(const map::Terrain& terrain, WorkerPool* pool) {
+    const u32 mw = terrain.map_width();
+    const u32 mh = terrain.map_height();
+    const u64 stamp = terrain.stamp();
+    if (terrain_ == &terrain && terrain_stamp_ == stamp && width_ == mw && height_ == mh) {
+        return;
+    }
+    if (entries_.empty()) {
+        terrain_ = &terrain;
+        terrain_stamp_ = stamp;
+        flattenings_resets_ = terrain.flattenings_resets();
+        flattenings_count_ = terrain.flattenings().size();
+        width_ = mw;
+        height_ = mh;
+        return;
+    }
+
+    warm_terrain_lut(terrain);
+    const auto& flats = terrain.flattenings();
+    const bool incremental =
+        terrain_ == &terrain && width_ == mw && height_ == mh &&
+        terrain.flattenings_resets() == flattenings_resets_ && flats.size() >= flattenings_count_ &&
+        terrain.unchanged_since(terrain_stamp_, -1000000, -1000000, -999999, -999999);
+
+    if (incremental) {
+        for (size_t i = flattenings_count_; i < flats.size(); ++i) {
+            const map::Flattening& f = flats[i];
+            for (const auto& e : entries_) {
+                fill_rect(*e, terrain, f.x0 - static_cast<i32>(e->fp.size_x),
+                          f.z0 - static_cast<i32>(e->fp.size_z), f.x1 + 1, f.z1 + 1, nullptr);
+            }
+        }
+    } else {
+        terrain_ = &terrain;
+        width_ = mw;
+        height_ = mh;
+        const size_t cells = static_cast<size_t>(mw) * static_cast<size_t>(mh);
+        for (const auto& e : entries_) {
+            e->width = mw;
+            e->height = mh;
+            const size_t total_bits = e->two_bit ? (cells << 1) : cells;
+            e->bits.assign((total_bits + 63) >> 6, 0ull);
+            fill_rect(*e, terrain, 0, 0, static_cast<i32>(mw), static_cast<i32>(mh), pool);
+        }
+    }
+
+    terrain_stamp_ = stamp;
+    flattenings_resets_ = terrain.flattenings_resets();
+    flattenings_count_ = flats.size();
+}
+
+void TerrainCapsCache::prewarm(const blueprints::Footprint& fp, const map::Terrain& terrain,
+                               WorkerPool* pool) {
+    if (!cacheable(fp)) return;
+    sync(terrain, pool);
+    const Key key = Key::from_footprint(fp);
+    for (const auto& e : entries_) {
+        if (e->key == key) return;
+    }
+    warm_terrain_lut(terrain);
+    auto entry = std::make_unique<Entry>();
+    entry->key = key;
+    entry->fp = fp;
+    entry->width = width_;
+    entry->height = height_;
+    entry->land_only_caps = static_cast<u8>(fp.caps & ~kWaterSubSeabed);
+    entry->water_only_caps = static_cast<u8>(fp.caps & ~kLandSeabed);
+    const bool distinct_land = entry->land_only_caps != 0 && entry->land_only_caps != fp.caps;
+    const bool distinct_water = entry->water_only_caps != 0 && entry->water_only_caps != fp.caps;
+    entry->two_bit = distinct_land || distinct_water;
+    const size_t cells = static_cast<size_t>(width_) * static_cast<size_t>(height_);
+    const size_t total_bits = entry->two_bit ? (cells << 1) : cells;
+    entry->bits.assign((total_bits + 63) >> 6, 0ull);
+    fill_rect(*entry, terrain, 0, 0, static_cast<i32>(width_), static_cast<i32>(height_), pool);
+    entries_.push_back(std::move(entry));
+}
+
+const TerrainCapsCache::Entry*
+TerrainCapsCache::find_entry(const blueprints::Footprint& fp,
+                             const map::Terrain& terrain) const noexcept {
+    if (terrain_ != &terrain || terrain.stamp() != terrain_stamp_ || !cacheable(fp)) {
+        return nullptr;
+    }
+    const Key key = Key::from_footprint(fp);
+    for (const auto& e : entries_) {
+        if (e->key == key) return e.get();
+    }
+    return nullptr;
+}
+
+u8 TerrainCapsCache::lookup(const blueprints::Footprint& fp, const map::Terrain& terrain, i32 x0,
+                            i32 z0) const noexcept {
+    if (const Entry* e = find_entry(fp, terrain)) {
+        return e->get(x0, z0);
+    }
+    return map_caps(fp, terrain, x0, z0);
+}
 
 FootprintOccupation::FootprintOccupation(const blueprints::Footprint& fp,
                                          const map::Terrain& terrain, const OccupancyGrid& grid)
@@ -64,7 +315,8 @@ path::OccupationWindow FootprintOccupation::window(i32 x, i32 z) const {
 }
 
 PathTables::PathTables(const std::vector<blueprints::NamedFootprint>& classes,
-                       const map::Terrain& terrain, const OccupancyGrid& grid) {
+                       const map::Terrain& terrain, const OccupancyGrid& grid)
+    : terrain_(&terrain) {
     sources_.reserve(classes.size());
     maps_.reserve(classes.size());
     for (const blueprints::NamedFootprint& fp : classes) {
@@ -73,6 +325,18 @@ PathTables::PathTables(const std::vector<blueprints::NamedFootprint>& classes,
             *sources_.back(), cache_, terrain.map_width(), terrain.map_height(),
             std::max<i32>(fp.size_x, 1), std::max<i32>(fp.size_z, 1)));
     }
+}
+
+void PathTables::sync_caps(WorkerPool* pool) {
+    if (terrain_) caps_cache_.sync(*terrain_, pool);
+}
+
+void PathTables::prewarm_caps(const blueprints::Footprint& fp, WorkerPool* pool) {
+    if (terrain_) caps_cache_.prewarm(fp, *terrain_, pool);
+}
+
+void PathTables::prepare_parallel_terrain() const {
+    if (terrain_) warm_terrain_lut(*terrain_);
 }
 
 void PathTables::dirty(const OccupancyRect& r) {

@@ -1,5 +1,6 @@
 #include "sim/navigator.hpp"
 #include "core/dmath.hpp"
+#include "core/worker_pool.hpp"
 #include "sim/air_combat.hpp"
 #include "sim/army_brain.hpp"
 #include "sim/entity_registry.hpp"
@@ -261,6 +262,61 @@ void Navigator::set_speed_through_goal(bool b) {
     }
 }
 
+Navigator::ParallelNavResult Navigator::navigate_moho_deferred(Unit& unit, ArmyBrain& army,
+                                                               const PathTables& tables,
+                                                               const map::Terrain& map) {
+    using State = path::PathNavigator::State;
+    const Vector3 pos = unit.position();
+    const bool moved = pos.x != last_pos_.x || pos.y != last_pos_.y || pos.z != last_pos_.z;
+    last_pos_ = pos;
+    path::NavUnit nav;
+    nav.x = pos.x;
+    nav.y = pos.y;
+    nav.z = pos.z;
+    nav.moved = moved;
+    nav.immobile = unit.immobile();
+    nav.attacking = unit.has_unit_state(UnitState::Attacking);
+    nav.layer = layer_token(unit.layer());
+    const auto& queue = unit.command_queue();
+    nav.waiting_for_transport =
+        !queue.empty() &&
+        (queue.front().type == CommandType::TransportLoad ||
+         (queue.front().type == CommandType::TransportReverseLoad &&
+          queue.front().target_id == unit.entity_id()) ||
+         (queue.front().type == CommandType::AssistMove && queue.front().assigned_id));
+    nav.tick = sim_->tick_count();
+    nav.probe_bucket = EntityRegistry::moho_id(unit.entity_id()) % 7;
+    nav.max_speed = unit.max_speed();
+    constexpr f32 kRadToDeg = 180.0f / 3.14159265358979f;
+    nav.turns_wide = unit.drive().turn_radius > unit.drive().turn_rate * kRadToDeg;
+    nav.surfacing_sub = unit.motion_type_enum() == MotionType::SurfacingSub;
+    const OccupancyRect playable = sim_->move_bounds(unit.army(), false);
+    path::PathWorld world{&map, &sim_->occupancy(), playable, army.use_whole_map(),
+                          default_pathcap(std::max(map.map_width(), map.map_height()))};
+    world.blockers = &sim_->unit_blockers();
+    world.owner = unit.entity_id();
+    world.personal_pos_max_distance = sim_->navigator_personal_pos_max_distance();
+    world.caps_cache = &tables.caps_cache();
+
+    ParallelNavResult res{};
+    res.need_queue = moho_.update_deferred(nav, world, army.path_queue());
+    const State st = moho_.state();
+    // Caller guarantees !may_stop(), so st is never Idle or Failed here.
+    const path::Cell target = moho_.target();
+    if (st != State::Thinking && (target != moho_waypoint_cell_ || waypoints_.empty())) {
+        const bool first = moho_waypoint_cell_ == path::Cell{-32768, -32768};
+        moho_waypoint_cell_ = target;
+        waypoint_refresh_ = true;
+        waypoints_.assign(1, Vector3{moho_.target_x(), pos.y, moho_.target_z()});
+        waypoint_index_ = 0;
+        sidestep_ = false;
+        through_target_ = moho_.cell_in_goal(target) ? speed_through_goal_
+                                                     : !first && moho_.last_node_index() < 0;
+    }
+    res.has_path = st == State::HasPath;
+    return res;
+}
+
 void Navigator::navigate(Unit& unit, PrepareMoveCache* cache) {
     if (!moho_pending_ && !moho_active_) {
         return;
@@ -310,7 +366,7 @@ void Navigator::navigate(Unit& unit, PrepareMoveCache* cache) {
                           moho_.goal().outer.z0 == at.z0 && moho_.goal().outer.x1 == at.x1 &&
                           moho_.goal().outer.z1 == at.z1;
         if (!same) {
-            moho_.set_unit(fp, cls, unit.layer() == "Water");
+            moho_.set_unit(fp, cls, unit.layer_enum() == UnitLayer::Water);
             moho_.set_goal(goal, pos.x, pos.z);
             reset_steering();
             best_dist_ = 1e30f;
@@ -326,6 +382,8 @@ void Navigator::navigate(Unit& unit, PrepareMoveCache* cache) {
         ended_ = true;
         return;
     }
+    tables->sync_caps();
+    tables->prewarm_caps(unit.footprint());
     // CAiNavigatorLand::Execute: the path navigator first.
     const bool moved = pos.x != last_pos_.x || pos.y != last_pos_.y || pos.z != last_pos_.z;
     last_pos_ = pos;
@@ -335,7 +393,7 @@ void Navigator::navigate(Unit& unit, PrepareMoveCache* cache) {
     nav.z = pos.z;
     nav.moved = moved;
     nav.immobile = unit.immobile();
-    nav.attacking = unit.has_unit_state("Attacking");
+    nav.attacking = unit.has_unit_state(UnitState::Attacking);
     nav.layer = layer_token(unit.layer());
     const auto& queue = unit.command_queue();
     nav.waiting_for_transport =
@@ -350,13 +408,14 @@ void Navigator::navigate(Unit& unit, PrepareMoveCache* cache) {
     // TurnRadius against TurnRate in its blueprint's units, degrees a second.
     constexpr f32 kRadToDeg = 180.0f / 3.14159265358979f;
     nav.turns_wide = unit.drive().turn_radius > unit.drive().turn_rate * kRadToDeg;
-    nav.surfacing_sub = unit.motion_type() == "RULEUMT_SurfacingSub";
+    nav.surfacing_sub = unit.motion_type_enum() == MotionType::SurfacingSub;
     const OccupancyRect playable = sim_->move_bounds(unit.army(), false);
     path::PathWorld world{map, &sim_->occupancy(), playable, army->use_whole_map(),
                           default_pathcap(std::max(map->map_width(), map->map_height()))};
     world.blockers = &sim_->unit_blockers();
     world.owner = unit.entity_id();
     world.personal_pos_max_distance = sim_->navigator_personal_pos_max_distance();
+    world.caps_cache = &tables->caps_cache();
     moho_.update(nav, world, army->path_queue());
     const State st = moho_.state();
     if (st == State::Idle || st == State::Failed) {
@@ -399,6 +458,106 @@ void Navigator::navigate(Unit& unit, PrepareMoveCache* cache) {
                                                      : !first && moho_.last_node_index() < 0;
     }
     status_ = st == State::HasPath ? Status::Moving : Status::WaitingForPath;
+}
+
+void navigate_units_parallel(SimState& sim, const std::vector<EntityId>& ids,
+                             PrepareMoveCache& cache, WorkerPool* pool) {
+    constexpr size_t kParallelThreshold = 64;
+    constexpr size_t kGrain = 16;
+
+    PathTables* tables = sim.path_tables();
+    const map::Terrain* map = sim.terrain();
+    const EntityRegistry& reg = sim.entity_registry();
+
+    const bool can_parallel = pool && pool->workers() > 0 && tables && map && !sim.steer_log() &&
+                              ids.size() >= kParallelThreshold;
+    if (!can_parallel) {
+        for (const EntityId id : ids) {
+            Entity* e = reg.find(id);
+            if (!e || e->destroyed() || !e->is_unit()) continue;
+            auto& unit = *static_cast<Unit*>(e);
+            if (unit.is_dying() || unit.is_being_built() || unit.is_air_unit() ||
+                unit.transport_id()) {
+                continue;
+            }
+            unit.navigator().navigate(unit, &cache);
+        }
+        return;
+    }
+
+    tables->sync_caps(pool);
+    tables->prepare_parallel_terrain();
+
+    struct Item {
+        Unit* unit = nullptr;
+        ArmyBrain* army = nullptr;
+        bool serial_barrier = false;
+    };
+    thread_local std::vector<Item> items;
+    thread_local std::vector<Navigator::ParallelNavResult> results;
+    items.clear();
+    items.reserve(ids.size());
+
+    for (const EntityId id : ids) {
+        Entity* e = reg.find(id);
+        if (!e || e->destroyed() || !e->is_unit()) continue;
+        auto* unit = static_cast<Unit*>(e);
+        if (unit->is_dying() || unit->is_being_built() || unit->is_air_unit() ||
+            unit->transport_id()) {
+            continue;
+        }
+        Navigator& nav = unit->navigator();
+        if (!nav.moho_active()) continue;
+        ArmyBrain* army = sim.get_army(unit->army());
+        const Vector3& pos = unit->position();
+        // Treat pending goal transitions, non-busy units, or units that may stop (flipping
+        // busy() or calling steer_stop/check_moho) as serial barriers so zero mutations occur
+        // before earlier barriers and parallel runs are 100% independent.
+        const bool barrier =
+            !army || nav.moho_pending() || !nav.busy() || nav.moho_path().may_stop(pos.x, pos.z);
+        if (!barrier) {
+            tables->prewarm_caps(unit->footprint(), pool);
+        }
+        items.push_back({unit, army, barrier});
+    }
+
+    const size_t n = items.size();
+    size_t i = 0;
+    while (i < n) {
+        if (items[i].serial_barrier) {
+            items[i].unit->navigator().navigate(*items[i].unit, &cache);
+            ++i;
+            continue;
+        }
+        // Contiguous run of !serial_barrier units: zero units in [lo, hi) can flip busy() or
+        // call steer_stop(), so PathNavigator::update_deferred is 100% independent across them.
+        const size_t lo = i;
+        while (i < n && !items[i].serial_barrier) ++i;
+        const size_t count = i - lo;
+        if (count < kParallelThreshold) {
+            for (size_t k = lo; k < i; ++k) {
+                items[k].unit->navigator().navigate(*items[k].unit, &cache);
+            }
+            continue;
+        }
+        results.resize(count);
+        Item* const run_items = items.data() + lo;
+        Navigator::ParallelNavResult* const run_results = results.data();
+        pool->parallel_for(count, kGrain, [&](size_t rlo, size_t rhi) {
+            for (size_t k = rlo; k < rhi; ++k) {
+                run_results[k] = run_items[k].unit->navigator().navigate_moho_deferred(
+                    *run_items[k].unit, *run_items[k].army, *tables, *map);
+            }
+        });
+        // Canonical serial commit in exact `ids` order (queue pushes + status_).
+        for (size_t k = 0; k < count; ++k) {
+            Navigator& nav = run_items[k].unit->navigator();
+            if (run_results[k].need_queue) {
+                run_items[k].army->path_queue().queue(nav.moho_path().finder());
+            }
+            nav.commit_moho_status(run_results[k].has_path);
+        }
+    }
 }
 
 bool Navigator::drive_moho(Unit& unit, f32 max_speed, f64 dt, const map::Terrain* terrain) {
