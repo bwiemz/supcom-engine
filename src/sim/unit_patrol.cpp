@@ -152,11 +152,17 @@ Entity* Unit::find_patrol_target(const UnitCommand& cmd, SimContext& ctx) {
     // farther than the scan radius from this one. Gathering by that radius (the same squared
     // distance test), then the box's bounds and the box, gives the candidates the leg's box
     // gave and find_best_enemy kept, in the same id order.
+    // best_enemy takes nothing without a sim, under construction or with no scan weapon, and only
+    // a unit Weapon::may_target keeps: the gather asks the same first.
+    if (!ctx.sim || is_being_built() || !scan_weapon()) return nullptr;
     const f32 radius = guard_scan_radius();
-    std::vector<Entity*> candidates;
-    for (Entity* e : ctx.registry.units_in_radius(position().x, position().z, std::fabs(radius)))
-        if (box.in_bounds(e->position()) && box.contains(e->position())) candidates.push_back(e);
-    return best_enemy(candidates, radius, ctx);
+    const auto keep = [&](const Entity& e) {
+        return box.in_bounds(e.position()) && box.contains(e.position()) &&
+               Weapon::may_target(*this, static_cast<const Unit&>(e), ctx.sim);
+    };
+    return best_enemy(
+        ctx.registry.units_in_radius_if(position().x, position().z, std::fabs(radius), keep),
+        radius, ctx);
 }
 
 Entity* Unit::find_patrol_work(const UnitCommand& cmd, SimContext& ctx) {

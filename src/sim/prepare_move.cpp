@@ -33,6 +33,18 @@ blueprints::Footprint move_footprint(const Unit& unit, const map::Terrain& map,
 
 namespace {
 
+/// The occupancy grids footprint_fits can read for `fp`: the ground grid for LAND or SEABED caps
+/// that mind structures, the water grid for WATER. map_caps only takes caps away, so a search
+/// reads no other.
+u8 grids_read(const blueprints::Footprint& fp) {
+    constexpr u8 kLandSeabed = oc::kLand | oc::kSeabed;
+    u8 grids = 0;
+    if ((fp.flags & blueprints::kFootprintIgnoreStructures) == 0 && (fp.caps & kLandSeabed) != 0)
+        grids |= OccupancyGrid::kGroundGrid;
+    if ((fp.caps & oc::kWater) != 0) grids |= OccupancyGrid::kWaterGrid;
+    return grids;
+}
+
 /// The nearest of `found` to the unit (the first on a tie), into `dest`.
 void take_nearest(const Unit& unit, const std::vector<Vector3>& found, Vector3& dest) {
     const Vector3 at = unit.position();
@@ -58,7 +70,13 @@ bool prepare_move(const Unit& unit, const map::Terrain& map, const OccupancyGrid
     if (exclude || tests.reservations || tests.units) memo = nullptr;
     if (memo && memo->set && memo->dest_x == dest.x && memo->dest_z == dest.z && memo->fp == fp &&
         memo->on_water == on_water && memo->bounds == bounds && memo->step == step &&
-        memo->terrain_stamp == map.stamp() && memo->grid_stamp == grid.stamp()) {
+        map.unchanged_since(memo->terrain_stamp, memo->read.x0, memo->read.z0, memo->read.x1,
+                            memo->read.z1) &&
+        grid.unchanged_since(memo->grid_stamp, memo->read, grids_read(fp))) {
+        // What it read is as it was: the same search, so the same places. Brought forward, so
+        // the next look need only see the changes after these.
+        memo->terrain_stamp = map.stamp();
+        memo->grid_stamp = grid.stamp();
         if (memo->fits) return true;
         if (memo->found.empty()) return false;
         take_nearest(unit, memo->found, dest);
@@ -80,11 +98,26 @@ bool prepare_move(const Unit& unit, const map::Terrain& map, const OccupancyGrid
     const i32 side = std::max<i32>(std::max(fp.size_x, fp.size_z), 1);
     const f32 hx = static_cast<f32>(fp.size_x) * 0.5f;
     const f32 hz = static_cast<f32>(fp.size_z) * 0.5f;
+    // The cells the search reads, for the memo: each place's footprint, its grid points to the
+    // far corner (map_caps) and its cells (footprint_fits), a cell's margin about them.
+    i32 read_x0 = std::numeric_limits<i32>::max();
+    i32 read_z0 = std::numeric_limits<i32>::max();
+    i32 read_x1 = std::numeric_limits<i32>::min();
+    i32 read_z1 = std::numeric_limits<i32>::min();
+    const auto note_read = [&](i32 x, i32 z) {
+        if (!memo) return;
+        read_x0 = std::min(read_x0, x - 1);
+        read_z0 = std::min(read_z0, z - 1);
+        read_x1 = std::max(read_x1, x + side + 2);
+        read_z1 = std::max(read_z1, z + side + 2);
+        memo->read = {read_x0, read_z0, read_x1, read_z1};
+    };
     // Moho's IsPrepareMoveCandidateValid: clear of the skirt rect (its one
     // cell, touching counting: ShouldTestPrepareMoveCellAgainstSkirt); inside
     // the bounds by its side; its footprint fits (on the Water layer, SUB
     // aside); no other unit has reserved it, nor stands on it.
     const auto valid = [&](i32 x, i32 z, f32 wx, f32 wz) {
+        note_read(x, z);
         if (exclude && exclude->x1 > exclude->x0 && exclude->z1 > exclude->z0) {
             const auto cx = static_cast<f32>(x);
             const auto cz = static_cast<f32>(z);

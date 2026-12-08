@@ -5,6 +5,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "blueprints/footprint.hpp"
+#include "core/rect_change_log.hpp"
 #include "blueprints/blueprint_store.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
@@ -30,6 +31,7 @@ extern "C" {
 #include <vector>
 
 using osc::f32;
+using osc::u64;
 using osc::u8;
 using osc::blueprints::Footprint;
 using osc::sim::EntityId;
@@ -506,8 +508,8 @@ TEST_CASE("The starting layer: air footprints fly, a beacon floats, the rest by 
     CHECK(is(starting_layer(oc::kLand | oc::kSeabed, false, *dry, 10.0f, 10.0f), "Land"));
 }
 
-TEST_CASE("Stamps change with every write to the grid and every change to what footprints stand "
-          "on",
+TEST_CASE("Stamps change with every write to the ground and water grids and every change to what "
+          "footprints stand on",
           "[occupancy][prepare_move]") {
     OccupancyGrid grid(64, 64);
     const auto made = grid.stamp();
@@ -516,8 +518,8 @@ TEST_CASE("Stamps change with every write to the grid and every change to what f
     grid.fill(oc::kLand, {1, 1, 2, 2}, true);
     CHECK(grid.stamp() != made);
     const auto filled = grid.stamp();
-    grid.reserve({3, 3, 4, 4}, true);
-    CHECK(grid.stamp() != filled);
+    grid.reserve({3, 3, 4, 4}, true); // what a footprint fits by is unchanged
+    CHECK(grid.stamp() == filled);
     CHECK(OccupancyGrid(64, 64).stamp() != grid.stamp());
 
     auto t = terrain(true);
@@ -595,4 +597,109 @@ TEST_CASE("prepare_move's memo answers as a fresh search does, and searches agai
     osc::sim::prepare_move(*tank, *w.sim.terrain(), w.sim.occupancy(), bounds, dest, 0, nullptr,
                            {true}, &memo);
     CHECK_FALSE(memo.set);
+}
+
+TEST_CASE("A change log tells a region untouched only as far back as it remembers",
+          "[occupancy][prepare_move]") {
+    using osc::RectChangeLog;
+    RectChangeLog log(10);
+    CHECK_FALSE(log.unchanged_since(9, 0, 0, 4, 4)); // before the grid was made
+    CHECK(log.unchanged_since(10, 0, 0, 4, 4));
+    log.record(11, 4, 0, 6, 2);
+    CHECK(log.unchanged_since(10, 0, 0, 4, 4)); // [0, 4) doesn't reach column 4
+    CHECK_FALSE(log.unchanged_since(10, 0, 0, 5, 4));
+    CHECK(log.unchanged_since(11, 0, 0, 5, 4)); // the change was seen
+    log.record(12, 0, 0, 2, 2, OccupancyGrid::kGroundGrid);
+    CHECK(log.unchanged_since(11, 0, 0, 1, 1, OccupancyGrid::kWaterGrid)); // another layer
+    CHECK_FALSE(log.unchanged_since(11, 0, 0, 1, 1, OccupancyGrid::kGroundGrid));
+    CHECK_FALSE(log.unchanged_since(11, 0, 0, 1, 1)); // any layer
+    log.forget_all(20);
+    CHECK_FALSE(log.unchanged_since(11, 100, 100, 101, 101));
+    CHECK(log.unchanged_since(20, 0, 0, 5, 4));
+    for (u64 s = 21; s < 21 + RectChangeLog::kSize; ++s) log.record(s, 100, 100, 101, 101);
+    CHECK(log.unchanged_since(20, 0, 0, 5, 4));                // every change since is still kept
+    log.record(21 + RectChangeLog::kSize, 100, 100, 101, 101); // the oldest, 21, is dropped
+    CHECK_FALSE(log.unchanged_since(20, 0, 0, 5, 4));
+    CHECK(log.unchanged_since(21, 0, 0, 5, 4));
+}
+
+TEST_CASE("prepare_move's memo stands through changes away from the cells it read, not near them",
+          "[occupancy][prepare_move]") {
+    UnitWorld w;
+    REQUIRE(w.state.do_string("CreateUnit('tank', 1, 50, 10, 20)").ok());
+    REQUIRE(w.state.do_string("CreateUnit('pgen', 1, 40, 10, 10)").ok());
+    osc::sim::Unit* tank = nullptr;
+    w.sim.entity_registry().for_each_unit([&](osc::sim::Entity& e) {
+        if (e.blueprint_id() == "tank") tank = static_cast<osc::sim::Unit*>(&e);
+    });
+    REQUIRE(tank);
+    const OccupancyRect bounds = w.sim.move_bounds(0);
+    const osc::sim::Vector3 site{40.0f, 10.0f, 10.0f};
+    osc::sim::PrepareMoveMemo memo;
+    const auto ask = [&] {
+        osc::sim::Vector3 dest = site;
+        const bool ok = osc::sim::prepare_move(*tank, *w.sim.terrain(), w.sim.occupancy(), bounds,
+                                               dest, 0, nullptr, {false}, &memo);
+        return std::pair{ok, dest};
+    };
+    REQUIRE(ask().first);
+    REQUIRE_FALSE(memo.fits);
+    REQUIRE_FALSE(memo.found.empty());
+    // A marker among the kept places, where the tank stands: an answer from the memo takes it
+    // (the nearest), a search made afresh never finds it.
+    const osc::sim::Vector3 marker{tank->position().x, 10.0f, tank->position().z};
+    const auto from_memo = [&] {
+        const auto [ok, dest] = ask();
+        return ok && dest.x == marker.x && dest.z == marker.z;
+    };
+    memo.found.push_back(marker);
+    CHECK(from_memo());
+    // Away from the cells it read: the grid's stamp moves on, the memo stands and moves with it.
+    const auto before = w.sim.occupancy().stamp();
+    w.sim.occupy_cells(oc::kLand, {2, 50, 4, 52}, true);
+    CHECK(w.sim.occupancy().stamp() != before);
+    CHECK(from_memo());
+    CHECK(memo.grid_stamp == w.sim.occupancy().stamp());
+    REQUIRE(w.sim.terrain()->flatten(2, 40, 2, 2, 12.0f));
+    CHECK(from_memo());
+    CHECK(memo.terrain_stamp == w.sim.terrain()->stamp());
+    // A reservation, which this search doesn't read, changes no stamp.
+    const OccupancyRect inside{memo.read.x0 + 1, memo.read.z0 + 1, memo.read.x0 + 2,
+                               memo.read.z0 + 2};
+    const auto reserved = w.sim.occupancy().stamp();
+    w.sim.reserve_ground(inside, true);
+    CHECK(w.sim.occupancy().stamp() == reserved);
+    CHECK(from_memo());
+    // The water grid there, which a land unit's search doesn't read either: the memo stands.
+    w.sim.occupy_cells(oc::kWater, inside, true);
+    CHECK(w.sim.occupancy().stamp() != reserved);
+    CHECK(from_memo());
+    // The ground grid in the cells it read: a search afresh.
+    w.sim.occupy_cells(oc::kLand, inside, true);
+    CHECK_FALSE(from_memo());
+    memo.found.push_back(marker);
+    CHECK(from_memo());
+    REQUIRE(w.sim.terrain()->flatten(inside.x0, inside.z0, 1, 1, 12.0f));
+    CHECK_FALSE(from_memo());
+    // At the edge of the cells it read: a write just past it leaves the memo, one just within
+    // doesn't.
+    memo.found.push_back(marker);
+    CHECK(from_memo());
+    REQUIRE(memo.read.x1 < 63);
+    const auto row = (memo.read.z0 + memo.read.z1) / 2;
+    w.sim.occupy_cells(oc::kLand, {memo.read.x1, row, memo.read.x1 + 1, row + 1}, true);
+    CHECK(from_memo());
+    w.sim.occupy_cells(oc::kLand, {memo.read.x1 - 1, row, memo.read.x1, row + 1}, true);
+    CHECK_FALSE(from_memo());
+    // A change everywhere at once (which terrain types block): a search afresh.
+    memo.found.push_back(marker);
+    CHECK(from_memo());
+    w.sim.terrain()->set_blocking_types({});
+    CHECK_FALSE(from_memo());
+    // More changes since than the log keeps, however far away: a search afresh.
+    memo.found.push_back(marker);
+    CHECK(from_memo());
+    for (size_t k = 0; k <= osc::RectChangeLog::kSize; ++k)
+        w.sim.occupy_cells(oc::kLand, {2, 60, 3, 61}, k % 2 == 0);
+    CHECK_FALSE(from_memo());
 }

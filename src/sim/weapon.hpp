@@ -287,6 +287,10 @@ public:
     /// it takes on first, or null.
     Entity* find_best_enemy(const Unit& owner, const std::vector<Entity*>& candidates, f32 range,
                             bool use_3d, const SimState* sim, const EntityRegistry& registry) const;
+    /// find_best_enemy's first tests of a candidate, each of it alone: alive (not dying), an
+    /// enemy of the owner's army, and known to that army. A gather asks them before its sort
+    /// (EntityRegistry::units_in_radius_if): fewer to sort, and the same pick.
+    static bool may_target(const Unit& owner, const Unit& enemy, const SimState* sim);
     /// The target is within MaxRadius (it may be tracked from farther) and
     /// outside MinRadius, horizontally.
     bool in_firing_range(const Unit& owner, const Entity& target) const;

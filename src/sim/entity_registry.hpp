@@ -3,6 +3,7 @@
 #include "core/types.hpp"
 #include "sim/collision_cells.hpp"
 #include "sim/entity_id.hpp"
+#include "sim/entity_table.hpp"
 #include "sim/id_pool.hpp"
 #include "sim/sim_random.hpp"
 
@@ -144,6 +145,17 @@ public:
     /// what was unregistered meanwhile.
     std::vector<Entity*> units_in_radius(f32 x, f32 z, f32 radius) const;
 
+    /// units_in_radius's units that `keep` keeps, in the same ascending id
+    /// order. `keep` must be a test of one unit alone, with no effect on
+    /// anything: it is asked before the sort, so only the kept are sorted.
+    template <typename F>
+    std::vector<Entity*> units_in_radius_if(f32 x, f32 z, f32 radius, F&& keep) const {
+        using Keep = std::remove_reference_t<F>;
+        return units_in_radius_impl(
+            x, z, radius, [](const Entity& e, void* ctx) { return (*static_cast<Keep*>(ctx))(e); },
+            const_cast<void*>(static_cast<const void*>(&keep)));
+    }
+
     /// Collect entity IDs within an axis-aligned rectangle (2D, ignoring Y),
     /// in ascending id order.
     std::vector<EntityId> collect_in_rect(f32 x0, f32 z0, f32 x1, f32 z1) const;
@@ -266,7 +278,7 @@ public:
 
 private:
     /// Every live entity by its id: looked up, never walked (order_ is the order).
-    std::unordered_map<EntityId, std::unique_ptr<Entity>> entities_;
+    EntityTable entities_;
     std::unordered_map<u32, EntityId> live_by_moho_;
     size_t live_count_ = 0;
     std::unordered_set<const void*> live_; ///< the registered entities, for holds()
@@ -341,6 +353,9 @@ private:
 
     bool any_unit_collider_impl(f32 x0, f32 z0, f32 x1, f32 z1, bool (*visit)(const Entity&, void*),
                                 void* ctx) const;
+    /// units_in_radius_if's gather; a null `keep` keeps every unit.
+    std::vector<Entity*> units_in_radius_impl(f32 x, f32 z, f32 radius,
+                                              bool (*keep)(const Entity&, void*), void* ctx) const;
     void gather_colliders(f32 x0, f32 z0, f32 x1, f32 z1, bool props,
                           std::vector<EntityId>& out) const;
     void world_to_cell(f32 wx, f32 wz, i32& cx, i32& cz) const;

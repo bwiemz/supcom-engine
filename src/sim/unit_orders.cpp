@@ -2621,9 +2621,12 @@ std::optional<OrderStep> Unit::guard_look(UnitCommand& cmd, const Unit* guarded,
     if (!guard_reacts(guarded)) {
         return std::nullopt;
     }
-    Entity* enemy =
-        best_enemy(ctx.registry.units_in_radius(position().x, position().z, guard_scan_radius_),
-                   guard_scan_radius_, ctx);
+    const auto may = [&](const Entity& e) {
+        return Weapon::may_target(*this, static_cast<const Unit&>(e), ctx.sim);
+    };
+    Entity* enemy = best_enemy(
+        ctx.registry.units_in_radius_if(position().x, position().z, guard_scan_radius_, may),
+        guard_scan_radius_, ctx);
     if (!enemy) return std::nullopt;
     // Moho's SetEnemy: its attack task above the guard's, the fight
     // leashed to what it guards.

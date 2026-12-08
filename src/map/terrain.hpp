@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/rect_change_log.hpp"
 #include "map/heightmap.hpp"
 #include "map/scmap_parser.hpp"
 
@@ -168,19 +169,38 @@ public:
     /// Blocking, by TypeCode: retail's Dirt09 and Lava01).
     void set_blocking_types(const std::array<bool, 256>& blocking) {
         blocking_ = blocking;
-        stamp_ = next_stamp();
+        changed_everywhere();
     }
     /// Moho's STIMap::IsBlockingTerrain: map cell (x, z) is blocked -- the
     /// map's last row and column (and beyond), or a cell of a blocking type.
-    bool is_blocking_cell(i32 x, i32 z) const;
+    bool is_blocking_cell(i32 x, i32 z) const {
+        if (x < 0 || z < 0 || static_cast<u32>(x) >= map_width() ||
+            static_cast<u32>(z) >= map_height())
+            return true;
+        constexpr u8 kDefault = 1;
+        const u8 type =
+            terrain_types_.empty()
+                ? kDefault
+                : terrain_types_[static_cast<size_t>(z) * map_width() + static_cast<u32>(x)];
+        return blocking_[type];
+    }
 
     /// Changes whenever what a footprint stands on does (the heights, the terrain types or which
     /// block): unique in the process, so a search kept with it (PrepareMoveMemo) knows when to
     /// look again. A copy keeps its source's until either changes.
     u64 stamp() const { return stamp_; }
+    /// Nothing a footprint stands on has changed in grid points or cells [x0, x1) x [z0, z1)
+    /// since stamp() was `since`; false when that is too far back to tell.
+    bool unchanged_since(u64 since, i32 x0, i32 z0, i32 x1, i32 z1) const {
+        return since == stamp_ || changes_.unchanged_since(since, x0, z0, x1, z1);
+    }
 
 private:
     static u64 next_stamp();
+    void changed_everywhere() {
+        stamp_ = next_stamp();
+        changes_.forget_all(stamp_);
+    }
 
 
     Heightmap heightmap_;
@@ -205,6 +225,7 @@ private:
     ScmapSky sky_;
     ScmapCartographic cartographic_;
     u64 stamp_ = next_stamp();
+    RectChangeLog changes_{stamp_};
 };
 
 } // namespace osc::map

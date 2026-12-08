@@ -793,6 +793,14 @@ Weapon::Solution Weapon::solution_status(const Unit& owner, const Vector3& at, f
     return Solution::Available;
 }
 
+bool Weapon::may_target(const Unit& owner, const Unit& enemy, const SimState* sim) {
+    if (enemy.is_dying()) return false;
+    if (sim ? !sim->is_enemy(owner.army(), enemy.army()) : enemy.army() == owner.army()) {
+        return false;
+    }
+    return known_to_army(owner, enemy, sim);
+}
+
 Entity* Weapon::find_best_enemy(const Unit& owner, const std::vector<Entity*>& candidates,
                                 f32 range, bool use_3d, const SimState* sim,
                                 const EntityRegistry& registry) const {
@@ -822,9 +830,6 @@ Entity* Weapon::find_best_enemy(const Unit& owner, const std::vector<Entity*>& c
             continue;
         }
         const auto& enemy = static_cast<const Unit&>(*e);
-        if (enemy.is_dying()) {
-            continue;
-        }
         const Vector3& pos = enemy.position();
         const f32 dx = at.x - pos.x;
         const f32 dz = at.z - pos.z;
@@ -832,10 +837,7 @@ Entity* Weapon::find_best_enemy(const Unit& owner, const std::vector<Entity*>& c
         if (dist2 > range * range) {
             continue;
         }
-        if (sim ? !sim->is_enemy(owner.army(), enemy.army()) : enemy.army() == owner.army()) {
-            continue;
-        }
-        if (!known_to_army(owner, enemy, sim)) {
+        if (!may_target(owner, enemy, sim)) {
             continue;
         }
         if (owner.passes_over(enemy, sim, registry) || blacklisted(enemy.entity_id()) ||
@@ -1021,9 +1023,13 @@ void Weapon::update_targeting(Unit& owner, EntityRegistry& registry, const SimSt
 
     const f32 reach = max_range * std::max(1.0f, tracking_radius);
     EntityId best_id{};
+    // Only the units find_best_enemy may take are gathered (and sorted): the same pick.
+    const auto may = [&](const Entity& e) {
+        return may_target(owner, static_cast<const Unit&>(e), sim);
+    };
     if (const Entity* best = find_best_enemy(
-            owner, registry.units_in_radius(owner.position().x, owner.position().z, reach), reach,
-            turreted || slaved_to_body, sim, registry)) {
+            owner, registry.units_in_radius_if(owner.position().x, owner.position().z, reach, may),
+            reach, turreted || slaved_to_body, sim, registry)) {
         best_id = best->entity_id();
     }
     if (!best_id) {

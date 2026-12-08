@@ -65,7 +65,6 @@ u64 OccupancyGrid::next_stamp() {
 }
 
 void OccupancyGrid::set(std::vector<u8>& cells, const OccupancyRect& r, bool occupied) {
-    stamp_ = next_stamp();
     const i32 x0 = std::max(r.x0, 0);
     const i32 z0 = std::max(r.z0, 0);
     const i32 x1 = std::min(r.x1, static_cast<i32>(width_));
@@ -78,6 +77,9 @@ void OccupancyGrid::set(std::vector<u8>& cells, const OccupancyRect& r, bool occ
 
 void OccupancyGrid::fill(u8 caps, const OccupancyRect& r, bool occupied) {
     const u8 grids = grids_of(caps);
+    if ((grids & (kGroundGrid | kWaterGrid)) == 0) return;
+    stamp_ = next_stamp();
+    changes_.record(stamp_, r.x0, r.z0, r.x1, r.z1, grids);
     if ((grids & kGroundGrid) != 0) set(ground_, r, occupied);
     if ((grids & kWaterGrid) != 0) set(water_, r, occupied);
 }
