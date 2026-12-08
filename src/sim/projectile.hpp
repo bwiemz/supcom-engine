@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
@@ -16,6 +17,7 @@ namespace osc::sim {
 
 class EntityRegistry;
 class SimRandom;
+struct ProjectilePhysicsTemplate;
 
 /// What a projectile's blueprint says of it as a target (M206b), shared by
 /// every projectile of the blueprint.
@@ -180,6 +182,12 @@ public:
     /// drawn as Moho's Projectile draws them.
     BlueprintPhysics apply_blueprint_physics(lua_State* L, SimRandom* rng = nullptr);
 
+    /// Apply a pre-parsed `ProjectilePhysicsTemplate` and replay the exact
+    /// Moho `SimRandom` draw sequence, preserving existing member values for
+    /// any blueprint field absent from `tmpl.present`.
+    BlueprintPhysics apply_physics_template(const ProjectilePhysicsTemplate& tmpl,
+                                            SimRandom* rng = nullptr);
+
     /// What retail's Projectile.OnImpact calls the thing hit: 'Unit',
     /// 'UnitAir', 'UnitUnderwater', 'Prop', 'Shield', 'Projectile',
     /// 'ProjectileUnderwater', or, reaching the ground, 'Terrain', 'Water' or
@@ -225,5 +233,75 @@ private:
 
     std::shared_ptr<const ProjectileBlueprintInfo> info_;
 };
+
+/// Parsed snapshot of a projectile blueprint's `Physics` table so post-beat-1
+/// spawns avoid ~30 Lua table lookups per projectile while preserving exact
+/// absent-field defaults and `SimRandom` draw order.
+struct ProjectilePhysicsTemplate {
+    enum Present : u32 {
+        kVelocityAlign = 1u << 0,
+        kStayUpright = 1u << 1,
+        kAcceleration = 1u << 2,
+        kMaxSpeed = 1u << 3,
+        kTrackTarget = 1u << 4,
+        kTurnRate = 1u << 5,
+        kLeadTarget = 1u << 6,
+        kMaxZigZag = 1u << 7,
+        kZigZagFrequency = 1u << 8,
+        kStayUnderwater = 1u << 9,
+        kDestroyOnWater = 1u << 10,
+        kDetonateAboveHeight = 1u << 11,
+        kDetonateBelowHeight = 1u << 12,
+        kCollideSurface = 1u << 13,
+        kCollideEntity = 1u << 14,
+        kUseGravity = 1u << 15,
+        kLifetime = 1u << 16,
+        kInitialSpeed = 1u << 17,
+        kBounceVelDamp = 1u << 18,
+    };
+
+    bool found_blueprint = false;
+    bool has_physics = false;
+    u32 present = 0;
+
+    bool velocity_align = true;
+    bool stay_upright = false;
+    bool tracking = false;
+    bool lead_target = true;
+    bool stay_underwater = false;
+    bool destroy_on_water = false;
+    bool collide_surface = true;
+    bool collide_entity = true;
+    bool use_gravity = false;
+    bool realistic_ordinance = false;
+
+    f32 acceleration = 0.0f;
+    f32 max_speed = 0.0f;
+    f32 turn_rate = 0.0f;
+    f32 max_zig_zag = 0.0f;
+    f32 zig_zag_freq = 0.0f;
+    f32 detonate_above_height = 0.0f;
+    f32 detonate_below_height = 0.0f;
+    f32 lifetime = Projectile::DEFAULT_LIFETIME;
+    f32 initial_speed = 1.0f;
+    f32 spin = 0.0f;
+    f32 spin_range = 0.0f;
+    f32 turn_rate_range = 0.0f;
+    f32 max_speed_range = 0.0f;
+    f32 acceleration_range = 0.0f;
+    f32 lifetime_range = 0.0f;
+    f32 initial_speed_range = 0.0f;
+    f32 min_bounces = 0.0f;
+    f32 max_bounces = 0.0f;
+    f32 bounce_damping = 0.5f;
+};
+
+/// Parse `blueprint_id`'s `Physics` table directly from Lua without consulting
+/// or updating the post-beat-1 physics template cache.
+ProjectilePhysicsTemplate parse_projectile_physics_template(lua_State* L,
+                                                            std::string_view blueprint_id);
+
+/// Clear the transient post-beat-1 `ProjectilePhysicsTemplate` cache.
+void clear_projectile_physics_cache();
 
 } // namespace osc::sim
