@@ -744,7 +744,8 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
             if ((j & sim::WorldSnapshot::kPrevInStaticBit) != 0) {
                 const u32 idx = j & ~sim::WorldSnapshot::kPrevInStaticBit;
                 if (prev->static_props && idx < prev->static_props->entities.size() &&
-                    prev->static_props->entities[idx].id == e.id) {
+                    prev->static_props->entities[idx].id == e.id &&
+                    !prev->is_static_prop_tombstoned(e.id)) {
                     return &prev->static_props->entities[idx];
                 }
             } else if (j < prev->entities.size() && prev->entities[j].id == e.id) {
