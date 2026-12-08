@@ -76,8 +76,11 @@ TEST_CASE("BenchRecorder captures slow-tick spikes with top profiler zones", "[b
 
     profiler.set_enabled(was_enabled);
 
-    std::ifstream in(path);
-    const auto doc = nlohmann::json::parse(in);
+    nlohmann::json doc;
+    {
+        std::ifstream in(path);
+        doc = nlohmann::json::parse(in);
+    }
     REQUIRE(doc.contains("slow_ticks"));
     REQUIRE(doc["slow_ticks"].size() == 1);
     CHECK(doc["slow_ticks"][0]["tick"] == sim.tick_count());

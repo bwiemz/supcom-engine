@@ -602,6 +602,7 @@ TEST_CASE("prepare_move's memo answers as a fresh search does, and searches agai
 TEST_CASE("A change log tells a region untouched only as far back as it remembers",
           "[occupancy][prepare_move]") {
     using osc::RectChangeLog;
+    STATIC_REQUIRE(sizeof(RectChangeLog) <= 64);
     RectChangeLog log(10);
     CHECK_FALSE(log.unchanged_since(9, 0, 0, 4, 4)); // before the grid was made
     CHECK(log.unchanged_since(10, 0, 0, 4, 4));
