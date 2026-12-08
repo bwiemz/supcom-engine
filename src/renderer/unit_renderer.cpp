@@ -445,7 +445,7 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
     shader_time_ = static_cast<f32>(std::fmod(view.time(), static_cast<f64>(kShaderTimeWrap)));
     // One entity's mesh instance (or cube): the world's, then the player's
     // remembered structures gone from it unseen (MaybeDead; M215d).
-    const auto draw = [&](const sim::EntityRecord& entity) {
+    const auto draw = [&](const sim::EntityRecord& entity, bool is_static_prop) {
         // Kept while the entity has no mesh too: the LOD it last drew stands
         // in while the textures of the mesh it's given next load.
         CachedReach& cached = reaches_.at(entity.id);
@@ -498,7 +498,7 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
         if (!shows_mesh(sight)) return;
         const bool remembered = sight == Sight::Remembered;
 
-        const sim::Vector3 pos = view.position(entity);
+        const sim::Vector3 pos = is_static_prop ? entity.position : view.position(entity);
         // Another army's shield or script entity shows where the player's
         // army sees (shield.lua's SetVizToEnemies('Intel'), a script
         // entity's default; UserEntity::UpdateVisibility's CanSeePoint).
@@ -589,7 +589,9 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
                     std::max(5.0f, std::sqrt(rx * rx + ry * ry + rz * rz) * std::max({sx, sy, sz}));
                 if (!frustum->is_sphere_visible(pos.x, pos.y, pos.z, radius)) return;
             }
-            build_model_matrix(inst.model, pos, view.orientation(entity), sx, sy, sz);
+            build_model_matrix(inst.model, pos,
+                               is_static_prop ? entity.orientation : view.orientation(entity), sx,
+                               sy, sz);
             // A wreck has no team colour: a negative red tells the mesh
             // shaders to crumple it and draw it as FA's WreckagePS does.
             const bool wreck = entity.is_wreckage || gpu->wreckage;
@@ -650,8 +652,8 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
                         std::max(bc, std::max(static_cast<u32>(entity.skeleton_bones), min_hidden));
                 }
                 if (bc > MAX_BONES_PER_UNIT) bc = MAX_BONES_PER_UNIT;
-                gd.bones.push_back(
-                    {remembered ? nullptr : &entity, bc, entity.hidden_bones, frozen, remembered});
+                gd.bones.push_back({remembered ? nullptr : &entity, bc, entity.hidden_bones, frozen,
+                                    remembered, is_static_prop});
                 gd.bones_per_instance = std::max(gd.bones_per_instance, bc);
             } else {
                 gd.bones.push_back({});
@@ -667,9 +669,12 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
             cube_scratch_.push_back({pos.x, pos.y, pos.z, 2.0f, r, g, b, a});
         }
     };
-    for (const sim::EntityRecord& entity : view.entities()) draw(entity);
+    view.for_each_entity_ordered_with_static(
+        [&](const sim::EntityRecord& entity, bool is_static_prop) {
+            draw(entity, is_static_prop);
+        });
     if (recon_)
-        for (const sim::EntityRecord& ghost : recon_->ghosts()) draw(ghost);
+        for (const sim::EntityRecord& ghost : recon_->ghosts()) draw(ghost, false);
 
     // Entities gone since the last update take their mesh instances with them.
     births_.finish();
@@ -736,7 +741,13 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
         if (fast_prev && !ptr_before(&e, cur_first) && ptr_before(&e, cur_last)) {
             const u32 j = cur->previous[static_cast<size_t>(&e - cur_first)];
             if (j == sim::WorldSnapshot::kNoPrevious) return nullptr;
-            if (j < prev->entities.size() && prev->entities[j].id == e.id) {
+            if ((j & sim::WorldSnapshot::kPrevInStaticBit) != 0) {
+                const u32 idx = j & ~sim::WorldSnapshot::kPrevInStaticBit;
+                if (prev->static_props && idx < prev->static_props->entities.size() &&
+                    prev->static_props->entities[idx].id == e.id) {
+                    return &prev->static_props->entities[idx];
+                }
+            } else if (j < prev->entities.size() && prev->entities[j].id == e.id) {
                 return &prev->entities[j];
             }
         }
@@ -802,7 +813,8 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
                             const auto to = cur->bones_of(*ib.entity);
                             bc = std::min(static_cast<u32>(to.size()), group_bones);
                             if (bc > 0) {
-                                const sim::EntityRecord* from_rec = resolve_prev(*ib.entity);
+                                const sim::EntityRecord* from_rec =
+                                    ib.is_static_prop ? nullptr : resolve_prev(*ib.entity);
                                 const bool blend =
                                     from_rec && from_rec->bone_count == ib.entity->bone_count;
                                 const size_t bytes =

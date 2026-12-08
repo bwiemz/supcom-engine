@@ -46,21 +46,22 @@ RangeScene collect_range_scene(const RangeOverlays& overlays, const sim::FrameVi
         return range_unit(*snap, e, *bp, at.x, at.z);
     };
     if (selected && settings.render_selected) {
-        for (const sim::EntityRecord& e : view.entities())
+        view.for_each_unit([&](const sim::EntityRecord& e) {
             if (selected->count(e.id) != 0)
                 if (auto unit = own(e)) scene.selected.push_back(*unit);
+        });
     }
     // CameraImpl's units in view, for the active filters: the focus army's
     // whose bounds the view holds (here a sphere round the footprint)
     if (!overlays.filters().empty()) {
-        for (const sim::EntityRecord& e : view.entities()) {
-            if (e.is_being_built) continue;
+        view.for_each_unit([&](const sim::EntityRecord& e) {
+            if (e.is_being_built) return;
             auto unit = own(e);
-            if (!unit) continue;
+            if (!unit) return;
             const sim::Vector3 at = view.position(e);
             const f32 reach = std::max({e.footprint_size_x, e.footprint_size_z, 1.0f});
             if (frustum.is_sphere_visible(at.x, at.y, at.z, reach)) scene.in_view.push_back(*unit);
-        }
+        });
     }
     if (hovered && settings.render_highlighted) {
         if (const sim::EntityRecord* e = view.find(hovered)) {

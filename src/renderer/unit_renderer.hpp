@@ -284,7 +284,8 @@ private:
         u32 bone_count = 0;                        // 0 = no skinning
         u64 hidden = 0;                            // bones Unit:HideBone hid (bit i, bone i)
         const std::vector<std::array<f32, 16>>* frozen = nullptr; // a remembered structure's pose
-        bool remembered = false; // frozen pose (even at rest: never fall back to live bones)
+        bool remembered = false;     // frozen pose (even at rest: never fall back to live bones)
+        bool is_static_prop = false; // stationary prop in StaticPropTable (no pose interpolation)
     };
     struct GroupData {
         const GPUMesh* mesh = nullptr;

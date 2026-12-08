@@ -178,6 +178,12 @@ bool Renderer::init(u32 width, u32 height, const std::string& title,
         }
     }
     if (!has_stencil()) spdlog::warn("No depth-stencil format: range overlays won't draw");
+    {
+        VkFormatProperties props{};
+        vkGetPhysicalDeviceFormatProperties(physical_device_, depth_format_, &props);
+        depth_sampled_supported_ =
+            (props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
+    }
     create_depth_image();
 
     // Render pass & framebuffers
@@ -603,6 +609,9 @@ void Renderer::init_sub_renderers() {
         frame_boundary_.init(device_, cartographic_.frame_pass());
         // The world's fog of war, drawn as Moho's RenderFogOfWar draws it
         vision_renderer_.init(device_, allocator_, frame_.scene_pass());
+        if (depth_only_view_) {
+            vision_renderer_.set_depth_target(VK_FORMAT_R8G8B8A8_UNORM, depth_only_view_);
+        }
     }
     // FA's water (M213a)
     water_renderer_.init(device_, allocator_, frame_.scene_pass());
@@ -709,6 +718,9 @@ void Renderer::create_depth_image() {
     img_ci.samples = VK_SAMPLE_COUNT_1_BIT;
     img_ci.tiling = VK_IMAGE_TILING_OPTIMAL;
     img_ci.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    if (depth_sampled_supported_) {
+        img_ci.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+    }
 
     VmaAllocationCreateInfo alloc_ci{};
     alloc_ci.usage = VMA_MEMORY_USAGE_GPU_ONLY;
@@ -727,6 +739,11 @@ void Renderer::create_depth_image() {
     view_ci.subresourceRange.levelCount = 1;
     view_ci.subresourceRange.layerCount = 1;
     VK_CHECK(vkCreateImageView(device_, &view_ci, nullptr, &depth_image_.view));
+
+    if (depth_sampled_supported_) {
+        view_ci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        VK_CHECK(vkCreateImageView(device_, &view_ci, nullptr, &depth_only_view_));
+    }
 }
 
 void Renderer::create_render_pass() {
@@ -2262,13 +2279,16 @@ void Renderer::render(const sim::FrameView& view, sim::WorldEvents& events, cons
     mesh_draws_.fill(0); // this frame's, for tests (M211k)
     cartographic_mesh_draws_.fill(0);
 
-    // The movies' new frames (barriers + copy, before any render pass)
+    // The movies' new frames and newly discovered strategic icon atlas tiles
+    // (barriers / offscreen blit passes, before any scene render pass)
     movie_textures_.record(cmd_);
+    strategic_icon_renderer_.record_atlas_updates(cmd_);
     record_terrain_sync(cmd_);
     // The cartographic frame the minimap's quad samples (its own passes),
     // its range rings and fog drawn into it — skipped on clean frames where
     // the active double-buffered minimap slot is reused.
     if (cartographic_view_ && minimap_record_slot_) {
+        minimap_vision_.record_mask(cmd_, fi);
         const u32 slot = *minimap_record_slot_;
         cartographic_.record(
             cmd_, slot, *cartographic_view_,
@@ -2297,6 +2317,7 @@ void Renderer::render(const sim::FrameView& view, sim::WorldEvents& events, cons
         set_frame_slot(other);
         update_view_units(other, frustum2, view, ghost, L, selected_ids);
         update_view_effects(other, vp2, frustum2, view, events, ghost, L, selected_ids, false);
+        strategic_icon_renderer_.record_atlas_updates(cmd_);
         record_view(other, vp2, frustum2, ticks, true);
         capture_view_dispatch(1);
         layers.push_back({view_area_, overlay_renderer_.drawn()});
@@ -2336,6 +2357,9 @@ void Renderer::record_view(u32 fi, const std::array<f32, 16>& vp, const Frustum&
     // A cartographic view's frame, through its camera, in its rect: its
     // range rings (at its zoom) and the fog
     if (cartographic_main_) {
+        if (!minimap_vision_.mask_ready(fi)) {
+            minimap_vision_.record_mask(cmd_, fi);
+        }
         cartographic_main_ = cartographic_.record_main_frame(
             cmd_, fi, window_width_, window_height_, view_area_, vp.data(),
             [&](VkCommandBuffer cmd, const f32* view_proj, const VkRect2D& area) {
@@ -2367,6 +2391,9 @@ void Renderer::record_view(u32 fi, const std::array<f32, 16>& vp, const Frustum&
     // ==================== MAIN PASS ====================
     PROFILE_ZONE("Render::main_pass");
     gpu_queries_.mark(cmd_, GpuFrameQueries::Pass::Main);
+    if (!cartographic_main_) {
+        vision_renderer_.record_mask(cmd_, fi);
+    }
     if (after_another) {
         keep_scene_drawn();
     }
@@ -3948,15 +3975,17 @@ void Renderer::record_main_pass(u32 fi, const std::array<f32, 16>& vp, bool afte
     // (M213d).
     // A cartographic main view draws neither
     const bool high_water = !cartographic_main_ && water_renderer_.has_water() && fidelity() >= 2;
+    const bool depth_fog = !cartographic_main_ && vision_renderer_.drawn() &&
+                           vision_renderer_.mask_ready(fi) && vision_renderer_.has_depth_pipeline();
     const bool refracting =
         !cartographic_main_ && fidelity() >= 2 && particle_renderer_.refracting();
+    const bool any_split = high_water || depth_fog || refracting;
     VkRenderPassBeginInfo rp_begin{};
     rp_begin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     if (after_another) {
-        rp_begin.renderPass =
-            high_water || refracting ? frame_.next_view_first_pass() : frame_.next_view_pass();
+        rp_begin.renderPass = any_split ? frame_.next_view_first_pass() : frame_.next_view_pass();
     } else {
-        rp_begin.renderPass = high_water || refracting ? frame_.first_pass() : frame_.scene_pass();
+        rp_begin.renderPass = any_split ? frame_.first_pass() : frame_.scene_pass();
     }
     rp_begin.framebuffer = frame_.scene_framebuffer();
     // The first view's pass clears the whole frame, as Moho clears the head
@@ -4123,7 +4152,8 @@ void Renderer::record_main_pass(u32 fi, const std::array<f32, 16>& vp, bool afte
     if (water_renderer_.has_water()) {
         if (high_water) {
             water_renderer_.render_mask(cmd_, view_area_, fi);
-            copy_and_continue(cmd_, refracting ? frame_.middle_pass() : frame_.second_pass());
+            copy_and_continue(cmd_, (depth_fog || refracting) ? frame_.middle_pass()
+                                                              : frame_.second_pass());
             water_renderer_.render_surface(cmd_, view_area_, fi);
         } else {
             water_renderer_.render_surface_low(cmd_, view_area_, fi);
@@ -4154,7 +4184,50 @@ void Renderer::record_main_pass(u32 fi, const std::array<f32, 16>& vp, bool afte
     // The fog of war over all of it (WRenViewport::Render: after the meshes
     // and effects, before the refracting effects and the world view's own
     // overlays): what no vision circle holds, darkened to 67%
-    vision_renderer_.render(cmd_, view_area_, vp.data(), fi);
+    if (depth_fog) {
+        vkCmdEndRenderPass(cmd_);
+        const VkImageAspectFlags depth_aspect =
+            VK_IMAGE_ASPECT_DEPTH_BIT |
+            (has_stencil() ? static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_STENCIL_BIT) : 0u);
+        VkImageMemoryBarrier to_read{};
+        to_read.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        to_read.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        to_read.oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        to_read.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+        to_read.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_read.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_read.image = depth_image_.image;
+        to_read.subresourceRange = {depth_aspect, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(
+            cmd_,
+            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &to_read);
+
+        vision_renderer_.render_with_depth(cmd_, frame_.scene_color().view, window_width_,
+                                           window_height_, view_area_, vp.data(), fi);
+
+        VkImageMemoryBarrier to_attach = to_read;
+        to_attach.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        to_attach.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                  VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        to_attach.oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+        to_attach.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                 VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &to_attach);
+
+        VkRenderPassBeginInfo resume{};
+        resume.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        resume.renderPass = refracting ? frame_.middle_pass() : frame_.second_pass();
+        resume.framebuffer = frame_.scene_framebuffer();
+        resume.renderArea = view_area_;
+        vkCmdBeginRenderPass(cmd_, &resume, VK_SUBPASS_CONTENTS_INLINE);
+        vkc::set_area(cmd_, view_area_);
+    } else {
+        vision_renderer_.render(cmd_, view_area_, vp.data(), fi);
+    }
     // The order lines and waypoints, over the world (TCommand)
     command_graph_renderer_.render(cmd_, view_area_, vp.data(), fi);
 
@@ -5281,6 +5354,9 @@ Renderer::capture_cartographic(const map::Terrain& terrain, const CartographicRe
             draw_minimap_meshes(c, minimap_fi_, vp);
         };
     }
+    if (overlays && overlays->fog) {
+        minimap_vision_.record_mask(cmd, 0);
+    }
     cartographic_.record(cmd, 0, view, draw_overlays, draw_meshes_into);
     // Both stages (shader-readable) copied out
     const std::array<VkImage, 2> images = {cartographic_.frame(0).image,
@@ -5406,6 +5482,7 @@ void Renderer::recreate_swapchain() {
     vkDeviceWaitIdle(device_);
 
     // Destroy the frame's targets (they depend on window size)
+    vision_renderer_.set_depth_target(VK_FORMAT_UNDEFINED, VK_NULL_HANDLE);
     destroy_frame_targets();
 
     // Destroy old framebuffers and depth image
@@ -5413,6 +5490,10 @@ void Renderer::recreate_swapchain() {
         vkDestroyFramebuffer(device_, fb, nullptr);
     framebuffers_.clear();
 
+    if (depth_only_view_) {
+        vkDestroyImageView(device_, depth_only_view_, nullptr);
+        depth_only_view_ = VK_NULL_HANDLE;
+    }
     vkDestroyImageView(device_, depth_image_.view, nullptr);
     vmaDestroyImage(allocator_, depth_image_.image, depth_image_.allocation);
 
@@ -5437,6 +5518,9 @@ void Renderer::recreate_swapchain() {
 
     // Recreate the frame's targets at new resolution
     create_frame_targets();
+    if (depth_only_view_) {
+        vision_renderer_.set_depth_target(VK_FORMAT_R8G8B8A8_UNORM, depth_only_view_);
+    }
     bloom_.create_pipelines(render_pass_, texture_ds_layout_);
 }
 
@@ -5607,6 +5691,10 @@ void Renderer::shutdown() {
     vkDestroyRenderPass(device_, render_pass_, nullptr);
 
     // Depth image
+    if (depth_only_view_) {
+        vkDestroyImageView(device_, depth_only_view_, nullptr);
+        depth_only_view_ = VK_NULL_HANDLE;
+    }
     vkDestroyImageView(device_, depth_image_.view, nullptr);
     vmaDestroyImage(allocator_, depth_image_.image, depth_image_.allocation);
 

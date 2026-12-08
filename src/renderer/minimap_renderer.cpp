@@ -235,8 +235,7 @@ void MinimapRenderer::upload_quads() {
     for (u32 i = 0; i < quad_count_; ++i) {
         if (draw_groups_.empty() || draw_groups_.back().ds != quads_[i].texture_ds)
             draw_groups_.push_back({quads_[i].texture_ds, i, 1});
-        else
-            draw_groups_.back().count++;
+        else draw_groups_.back().count++;
     }
     if (quad_count_ > 0 && fi_ < FRAMES_IN_FLIGHT && instance_mapped_[fi_]) {
         auto* dst = static_cast<UIInstance*>(instance_mapped_[fi_]);

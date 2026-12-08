@@ -327,26 +327,33 @@ std::vector<RangeRing> vision_circles(const sim::FrameView& view, i32 focus_army
     const auto allied = [&](i32 army) {
         return army == focus_army || (army >= 0 && army < 32 && (allies >> army & 1u) != 0);
     };
-    const auto entities = view.entities();
-    if (entities.size() > 32) {
-        circles.reserve(std::min<size_t>(entities.size() / 2, VisionRenderer::MAX_CIRCLES));
+    const bool fast_kind = snap->has_valid_kind_indices();
+    const size_t approx_units = fast_kind ? snap->unit_indices.size() : snap->entities.size() / 2;
+    if (approx_units > 16) {
+        circles.reserve(std::min<size_t>(approx_units, VisionRenderer::MAX_CIRCLES));
     }
-    for (const sim::EntityRecord& e : entities) {
-        if (!e.is_unit || e.is_being_built || e.is_dying || !allied(e.army)) continue;
-        // Fast-path hook note: if EntityRecord exposes a numeric vision_radius on merge,
-        // read it directly here instead of scanning snap->intel_of(e).
-        for (const sim::IntelRecord& intel : snap->intel_of(e)) {
-            if (intel.radius <= 0.0f || intel.type.size() != 6 || intel.type[0] != 'V' ||
-                intel.type != "Vision")
-                continue;
-            // The intel's range is kept in whole units
-            const f32 radius = std::floor(intel.radius);
-            if (radius <= 0.0f) break;
-            const sim::Vector3 at = view.position(e);
-            circles.push_back({at.x, at.z, 0.0f, radius});
-            break;
+    view.for_each_unit([&](const sim::EntityRecord& e) {
+        if (!e.is_unit || e.is_being_built || e.is_dying || !allied(e.army)) return;
+        f32 raw_radius = 0.0f;
+        if (fast_kind) {
+            raw_radius = e.vision_radius;
+        } else if (e.vision_radius > 0.0f) {
+            raw_radius = e.vision_radius;
+        } else {
+            for (const sim::IntelRecord& intel : snap->intel_of(e)) {
+                if (intel.radius <= 0.0f || intel.type.size() != 6 || intel.type[0] != 'V' ||
+                    intel.type != "Vision")
+                    continue;
+                raw_radius = intel.radius;
+                break;
+            }
         }
-    }
+        // The intel's range is kept in whole units
+        const f32 radius = std::floor(raw_radius);
+        if (radius <= 0.0f) return;
+        const sim::Vector3 at = view.position(e);
+        circles.push_back({at.x, at.z, 0.0f, radius});
+    });
     return circles;
 }
 

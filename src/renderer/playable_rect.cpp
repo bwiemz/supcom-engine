@@ -20,12 +20,12 @@ void UserPlayableRect::apply(const sim::FrameView& view) {
     pending_.reset();
     rect_ = rect;
     hidden_.clear();
-    for (const sim::EntityRecord& e : view.entities()) {
+    view.for_each_entity_ordered([&](const sim::EntityRecord& e) {
         // Moho truncates the position to whole units.
         const auto x = static_cast<i32>(e.position.x);
         const auto z = static_cast<i32>(e.position.z);
         if (x < rect.x0 || x >= rect.x1 || z < rect.z0 || z >= rect.z1) hidden_.insert(e.id);
-    }
+    });
 }
 
 void UserPlayableRect::clear() {

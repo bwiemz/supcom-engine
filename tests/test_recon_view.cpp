@@ -567,6 +567,7 @@ TEST_CASE("ReconView: sorted vector merge and cursor match reference map under h
     std::unordered_map<sim::EntityId, RefMem> oracle;
     std::unordered_map<sim::EntityId, bool> oracle_proj;
 
+    // NOLINTNEXTLINE(bugprone-random-generator-seed)
     std::mt19937 rng(42);
     u32 next_moho = 10;
 

@@ -136,6 +136,10 @@ public:
     u32 packed_atlas_icon_count() const { return packed_atlas_icons_; }
     bool has_pending_atlas_updates() const { return !pending_atlas_bakes_.empty(); }
     VkDescriptorSet icon_atlas_descriptor() const { return icon_atlas_ds_; }
+    /// Whether `q` draws icon texture `src_ds` (either directly or via its baked
+    /// slot in the 2D icon atlas), with vertical UV orientation `flipped_v`.
+    bool quad_matches_texture(const UIQuad& q, VkDescriptorSet src_ds,
+                              bool flipped_v = false) const;
     bool is_strategic_zoom() const { return strategic_zoom_active_; }
     /// ui_AlwaysRenderStrategicIcons (M217i): icons at every zoom, over the
     /// meshes, past no IconFadeInZoom.

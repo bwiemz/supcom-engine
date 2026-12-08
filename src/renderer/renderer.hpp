@@ -915,7 +915,9 @@ private:
 
     // Depth
     AllocatedImage depth_image_{};
+    VkImageView depth_only_view_ = VK_NULL_HANDLE; ///< depth-aspect view for shader sampling (fog)
     VkFormat depth_format_ = VK_FORMAT_D32_SFLOAT; ///< with a stencil, where the device has one
+    bool depth_sampled_supported_ = false;
     bool has_stencil() const { return depth_format_ != VK_FORMAT_D32_SFLOAT; }
 
     // Render pass & framebuffers

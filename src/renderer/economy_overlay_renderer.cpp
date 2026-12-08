@@ -201,30 +201,30 @@ void EconomyOverlayRenderer::update(const sim::FrameView& view, const Camera& ca
     camera.eye_position(ex, ey, ez);
     const auto dir = camera.direction();
 
-    for (const sim::EntityRecord& e : view.entities()) {
+    view.for_each_unit([&](const sim::EntityRecord& e) {
         if (!e.is_unit || e.army != focus_army || e.is_dying) {
-            continue;
+            return;
         }
         const sim::Vector3& p = e.position;
         const f32 depth = (p.x - ex) * dir[0] + (p.y - ey) * dir[1] + (p.z - ez) * dir[2];
         if (depth >= fade_in_zoom(e.blueprint_id)) {
-            continue;
+            return;
         }
         const f32 energy = e.energy_produced - e.energy_requested;
         const f32 mass = e.mass_produced - e.mass_requested;
         if (energy == 0.0f && mass == 0.0f) {
-            continue;
+            return;
         }
         const f32 cx = vp[0] * p.x + vp[4] * p.y + vp[8] * p.z + vp[12];
         const f32 cy = vp[1] * p.x + vp[5] * p.y + vp[9] * p.z + vp[13];
         const f32 cw = vp[3] * p.x + vp[7] * p.y + vp[11] * p.z + vp[15];
         if (cw <= 0.001f) {
-            continue;
+            return;
         }
         const f32 sx = (cx / cw + 1.0f) * 0.5f * sw;
         const f32 sy = (cy / cw + 1.0f) * 0.5f * sh;
         if (sx < -64.0f || sx > sw + 64.0f || sy < -64.0f || sy > sh + 64.0f) {
-            continue;
+            return;
         }
 
         EconomyReadout r;
@@ -254,7 +254,7 @@ void EconomyOverlayRenderer::update(const sim::FrameView& view, const Camera& ca
         emit_text(r.mass, r.bar_left + 1.0f, mass_base + 1.0f, 0xFF000000u, font_cache);
         emit_text(r.mass, r.bar_left, mass_base, r.mass_color, font_cache);
         readouts_.push_back(std::move(r));
-    }
+    });
 
     if (!quads_.empty() && instance_mapped_[fi_]) {
         std::memcpy(instance_mapped_[fi_], quads_.data(), quads_.size() * sizeof(UIInstance));

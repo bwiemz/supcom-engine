@@ -772,6 +772,26 @@ void StrategicIconRenderer::record_atlas_updates(VkCommandBuffer cmd) {
     pending_atlas_bakes_.clear();
 }
 
+bool StrategicIconRenderer::quad_matches_texture(const UIQuad& q, VkDescriptorSet src_ds,
+                                                 bool flipped_v) const {
+    if (!src_ds) return false;
+    if (q.texture_ds == src_ds) {
+        return flipped_v ? (q.inst.uv[1] == 1.0f && q.inst.uv[3] == 0.0f)
+                         : (q.inst.uv[1] == 0.0f && q.inst.uv[3] == 1.0f);
+    }
+    if (icon_atlas_ds_ && q.texture_ds == icon_atlas_ds_) {
+        const auto it = atlas_slots_.find(src_ds);
+        if (it == atlas_slots_.end() || !it->second.baked) return false;
+        const auto& uv = it->second.uv;
+        constexpr f32 kEps = 1e-6f;
+        const f32 exp_v0 = flipped_v ? uv[3] : uv[1];
+        const f32 exp_v1 = flipped_v ? uv[1] : uv[3];
+        return std::abs(q.inst.uv[0] - uv[0]) < kEps && std::abs(q.inst.uv[1] - exp_v0) < kEps &&
+               std::abs(q.inst.uv[2] - uv[2]) < kEps && std::abs(q.inst.uv[3] - exp_v1) < kEps;
+    }
+    return false;
+}
+
 void StrategicIconRenderer::forget_blueprints() {
     quad_texture_ptrs_.clear();
     quad_textures_cache_.clear();
@@ -1127,7 +1147,7 @@ void StrategicIconRenderer::collect(const sim::FrameView& view,
             icon.b = static_cast<f32>(*team & 0xFFu) / 255.0f;
         } else if (identified) {
             get_army_color(entity, view, icon.r, icon.g, icon.b);
-        } else {
+        } else if (recon_) {
             const auto [ur, ug, ub] = recon_->unidentified_rgb();
             icon.r = ur;
             icon.g = ug;
@@ -1146,7 +1166,7 @@ void StrategicIconRenderer::collect(const sim::FrameView& view,
         }
         runs[run].push_back(icon);
     };
-    for (const sim::EntityRecord& entity : view.entities()) one(entity);
+    view.for_each_unit(one);
     if (recon_) {
         for (const sim::EntityRecord& ghost : recon_->ghosts()) one(ghost);
         for (const sim::EntityRecord& fake : recon_->fakes()) one(fake); // jammers' (M215e)
@@ -1192,37 +1212,37 @@ template <class Place, class SquareFn, class IconFn>
 void StrategicIconRenderer::projectile_marks(const sim::FrameView& view, lua_State* L,
                                              TextureCache& tex_cache, Place&& place,
                                              SquareFn&& square, IconFn&& icon) {
-    for (const sim::EntityRecord& entity : view.entities()) {
+    view.for_each_projectile([&](const sim::EntityRecord& entity) {
         if (!entity.is_projectile || entity.army < 0) {
-            continue;
+            return;
         }
         if (recon_ && !shows_icon(recon_->sight(entity))) {
-            continue;
+            return;
         }
         const IconBlueprint& bp = icon_blueprint(entity.blueprint_id, L);
         if (!bp.projectile) {
-            continue;
+            return;
         }
         const GPUTexture* tex = nullptr;
         if (!bp.projectile_icon.empty()) {
             if (!projectile_icons_on_) {
-                continue;
+                return;
             }
             tex = tex_cache.get_blocking(bp.projectile_icon);
             if (!tex || tex->width == 0) {
-                continue;
+                return;
             }
         }
         f32 sx = 0;
         f32 sy = 0;
         if (!place(view.position(entity), sx, sy)) {
-            continue;
+            return;
         }
         sx = std::floor(sx);
         sy = std::floor(sy);
         if (tex) {
             icon(sx, sy, bp.projectile_icon, *tex);
-            continue;
+            return;
         }
         f32 r = 1.0f;
         f32 g = 1.0f;
@@ -1231,7 +1251,7 @@ void StrategicIconRenderer::projectile_marks(const sim::FrameView& view, lua_Sta
             get_army_color(entity, view, r, g, b);
         }
         square(square_quad(sx, sy, bp.icon_size * projectile_icon_scale_, r, g, b));
-    }
+    });
 }
 
 template <class Emit>
