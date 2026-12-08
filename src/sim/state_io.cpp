@@ -253,8 +253,10 @@ template <typename Map, typename Save> void save_by_id(StateWriter& w, const Map
 void StateIO::save(StateWriter& w, const EntityRegistry& reg) {
     w.tag("REGY");
     // entities_ in order_'s order, each with its class; live_, order_,
-    // unit_order_, the grids and large_colliders_ follow from them.
+    // unit_order_, non_prop_order_, prop_order_, the grids and large_colliders_ follow from them.
     // graveyard_ is empty between ticks, removed_slots_ is order_'s own.
+    // static_prop_gen_, static_props_cache_, dynamic_prop_ids_: transient WorldSnapshot prop
+    // cache (reset and bumped on load).
     // next_seq_ and the slots' seqs only find a slot, so a load numbers the
     // entities afresh in order_'s order.
     std::vector<std::reference_wrapper<const Entity>> live;
@@ -316,6 +318,11 @@ void StateIO::load(StateReader& r, EntityRegistry& reg, SimState& sim) {
     reg.live_count_ = 0;
     reg.order_.clear();
     reg.unit_order_.clear();
+    reg.non_prop_order_.clear();
+    reg.prop_order_.clear();
+    reg.static_props_cache_.reset();
+    reg.dynamic_prop_ids_.clear();
+    reg.bump_static_prop_gen();
     reg.next_seq_ = 1;
     reg.id_pools_.clear();
     reg.removed_slots_ = 0;
@@ -393,6 +400,8 @@ void StateIO::load(StateReader& r, EntityRegistry& reg, SimState& sim) {
         e->set_registry_seq(seq);
         reg.order_.push_back({id, e.get(), seq});
         if (e->is_unit()) reg.unit_order_.push_back({id, e.get(), seq});
+        if (e->is_prop()) reg.prop_order_.push_back({id, e.get(), seq});
+        else reg.non_prop_order_.push_back({id, e.get(), seq});
         reg.live_.insert(e.get());
         Entity& placed = *e;
         reg.entities_.insert(id, std::move(e));

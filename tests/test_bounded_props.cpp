@@ -6,6 +6,7 @@
 #include "sim/prop.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/state_io.hpp"
+#include "sim/world_snapshot.hpp"
 
 extern "C" {
 #include <lauxlib.h>
@@ -113,4 +114,27 @@ TEST_CASE("Bounded props survive a save and load", "[sim][props][save]") {
     REQUIRE(osc::sim::load_sim_state(loaded, bytes).empty());
     CHECK(loaded.bounded_props().size() == 2);
     CHECK(loaded.bounded_props().lowest() == loaded.entity_registry().find(cheap));
+}
+
+TEST_CASE("Evicting a bounded prop past 1000 rebuilds StaticPropTable and drops it",
+          "[sim][props][snapshot]") {
+    Wrecks w;
+    const osc::sim::EntityId cheap = w.add(10.0);
+    for (int i = 0; i < 999; ++i) {
+        w.add(500.0);
+    }
+    osc::sim::WorldSnapshot before;
+    osc::sim::capture_world(w.sim, before);
+    REQUIRE(before.static_props != nullptr);
+    REQUIRE(before.static_props->entities.size() == 1000);
+    CHECK(before.find(cheap) != nullptr);
+
+    const osc::sim::EntityId added = w.add(300.0);
+    osc::sim::WorldSnapshot after;
+    osc::sim::capture_world(w.sim, after);
+    REQUIRE(after.static_props != nullptr);
+    CHECK(after.static_props.get() != before.static_props.get());
+    CHECK(after.static_props->entities.size() == 1000);
+    CHECK(after.find(cheap) == nullptr);
+    CHECK(after.find(added) != nullptr);
 }

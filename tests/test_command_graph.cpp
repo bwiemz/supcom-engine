@@ -4,6 +4,7 @@
 #include "lua/lua_state.hpp"
 #include "renderer/camera.hpp"
 #include "renderer/command_graph_renderer.hpp"
+#include "renderer/texture_cache.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
@@ -735,4 +736,180 @@ TEST_CASE("The order under the cursor, and a hovered unit's, are drawn highlight
     nodes = osc::renderer::command_graph_nodes(paths, 0, ent(1));
     CHECK(nodes[0].highlighted);
     CHECK_FALSE(nodes[1].highlighted);
+}
+
+TEST_CASE("BuildSiteIndex matches brute-force build_started across cell boundaries and many orders",
+          "[renderer][command_graph]") {
+    osc::sim::WorldSnapshot world;
+    // Mix props, enemy structures, same-army structures on/near integer boundaries
+    // (including negative coordinates), and builders with many queued sites.
+    for (osc::u32 p = 1; p <= 40; ++p) {
+        osc::sim::EntityRecord prop;
+        prop.id = ent(p);
+        prop.army = 0;
+        prop.is_prop = true;
+        prop.position = {static_cast<osc::f32>(p), 0, 10};
+        world.entities.push_back(prop);
+    }
+    struct Site {
+        osc::i32 army;
+        const char* bp;
+        osc::f32 x;
+        osc::f32 z;
+    };
+    const std::vector<Site> buildings = {
+        {0, "ueb1101", 10.0f, 10.0f}, {0, "ueb1101", 20.49f, 10.51f},
+        {0, "ueb0101", -3.2f, -4.8f}, {1, "ueb1101", 30.0f, 10.0f}, // other army
+        {0, "ueb1102", 40.0f, 10.0f},                               // different blueprint
+    };
+    osc::u32 next_id = 100;
+    for (const auto& b : buildings) {
+        osc::sim::EntityRecord e;
+        e.id = ent(next_id++);
+        e.army = b.army;
+        e.is_unit = true;
+        e.blueprint_id = osc::InternedString(b.bp);
+        e.position = {b.x, 0, b.z};
+        world.entities.push_back(e);
+    }
+
+    // Add 3 builders queueing boundary offsets around every site plus 200 distinct sites.
+    const std::vector<std::tuple<const char*, osc::f32, osc::f32>> probes = {
+        {"ueb1101", 10.0f, 10.0f},    // exact hit
+        {"ueb1101", 10.499f, 9.501f}, // inside < 0.5 across cell boundary
+        {"ueb1101", 9.501f, 10.499f}, // inside < 0.5 across cell boundary
+        {"ueb1101", 10.500f, 10.0f},  // exact 0.5 (not < 0.5 -> planned!)
+        {"ueb1101", 10.501f, 10.0f},  // outside
+        {"ueb1101", 20.0f, 11.0f},    // |dx|=0.49, |dz|=0.49 across int boundary -> hit
+        {"ueb1101", 20.99f, 10.02f},  // |dx|=0.50 -> miss
+        {"ueb0101", -3.69f, -4.31f},  // negative coords inside < 0.5 -> hit
+        {"ueb0101", -3.71f, -4.8f},   // negative coords outside -> miss
+        {"ueb1101", 30.0f, 10.0f},    // enemy army at site -> planned
+        {"ueb1101", 40.0f, 10.0f},    // wrong blueprint at site -> planned
+    };
+    osc::sim::EntityRecord builder;
+    builder.id = ent(next_id++);
+    builder.army = 0;
+    builder.is_unit = true;
+    builder.command_offset = static_cast<osc::u32>(world.commands.size());
+    for (const auto& [bp, x, z] : probes) {
+        osc::sim::CommandRecord c;
+        c.type = osc::sim::CommandType::BuildMobile;
+        c.blueprint_id = bp;
+        c.target_pos = {x, 0, z};
+        world.commands.push_back(c);
+    }
+    for (int i = 0; i < 200; ++i) {
+        osc::sim::CommandRecord c;
+        c.type = osc::sim::CommandType::BuildMobile;
+        c.blueprint_id = (i % 2 == 0) ? "ueb1101" : "ueb0101";
+        c.target_pos = {100.0f + static_cast<osc::f32>(i * 3), 0, 50.0f};
+        world.commands.push_back(c);
+    }
+    builder.command_count = static_cast<osc::u32>(world.commands.size()) - builder.command_offset;
+    world.entities.push_back(builder);
+
+    // Brute-force oracle matching build_started semantics.
+    std::vector<osc::renderer::PlannedSite> oracle;
+    for (size_t i = 0; i < builder.command_count; ++i) {
+        const auto& c = world.commands[builder.command_offset + i];
+        bool started = false;
+        for (const auto& e : world.entities) {
+            if (e.is_unit && e.army == builder.army && e.blueprint_id == c.blueprint_id &&
+                std::abs(e.position.x - c.target_pos.x) < 0.5f &&
+                std::abs(e.position.z - c.target_pos.z) < 0.5f) {
+                started = true;
+                break;
+            }
+        }
+        if (!started) {
+            oracle.push_back({c.blueprint_id, c.target_pos});
+        }
+    }
+
+    const auto got = osc::renderer::planned_build_sites(world, nullptr, 0);
+    REQUIRE(got.size() == oracle.size());
+    for (size_t i = 0; i < oracle.size(); ++i) {
+        CAPTURE(i);
+        CHECK(got[i].blueprint == oracle[i].blueprint);
+        CHECK(got[i].position.x == oracle[i].position.x);
+        CHECK(got[i].position.z == oracle[i].position.z);
+    }
+}
+
+TEST_CASE("CommandGraphRenderer caches planned sites per snapshot key and invalidates on change",
+          "[renderer][command_graph]") {
+    osc::sim::WorldSnapshot world;
+    world.serial = 1;
+    world.tick = 10;
+    world.pending_serial = 1;
+
+    osc::sim::CommandRecord c1;
+    c1.type = osc::sim::CommandType::BuildMobile;
+    c1.blueprint_id = "ueb1101";
+    c1.target_pos = {10, 0, 10};
+    world.commands = {c1};
+
+    osc::sim::EntityRecord builder0;
+    builder0.id = ent(1);
+    builder0.army = 0;
+    builder0.is_unit = true;
+    builder0.command_offset = 0;
+    builder0.command_count = 1;
+    osc::sim::EntityRecord builder1 = builder0;
+    builder1.id = ent(2);
+    builder1.army = 1;
+    world.entities = {builder0, builder1};
+
+    osc::renderer::CommandGraphRenderer renderer;
+    osc::renderer::Camera camera;
+    osc::renderer::TextureCache tex_cache;
+    std::unordered_set<osc::sim::EntityId> selected;
+
+    const auto update = [&](const std::unordered_set<osc::sim::EntityId>* sel, osc::i32 army) {
+        renderer.update(osc::sim::FrameView(&world, &world, 1.0f), camera, sel, army, tex_cache,
+                        nullptr, 0.0f, 768, false, 0);
+    };
+
+    update(&selected, 0);
+    REQUIRE(renderer.planned_sites().size() == 1);
+    CHECK(renderer.planned_sites()[0].blueprint == "ueb1101");
+
+    // Mutate command without changing cache key -> cache hit keeps prior result.
+    world.commands[0].blueprint_id = "ueb0101";
+    update(&selected, 0);
+    REQUIRE(renderer.planned_sites().size() == 1);
+    CHECK(renderer.planned_sites()[0].blueprint == "ueb1101");
+
+    // Bumping serial invalidates cache.
+    ++world.serial;
+    update(&selected, 0);
+    REQUIRE(renderer.planned_sites().size() == 1);
+    CHECK(renderer.planned_sites()[0].blueprint == "ueb0101");
+
+    // Bumping pending_serial invalidates cache.
+    world.commands[0].blueprint_id = "ueb1102";
+    ++world.pending_serial;
+    update(&selected, 0);
+    REQUIRE(renderer.planned_sites().size() == 1);
+    CHECK(renderer.planned_sites()[0].blueprint == "ueb1102");
+
+    // Changing selection invalidates cache (adds army 1's selected builder too).
+    selected.insert(ent(2));
+    update(&selected, 0);
+    CHECK(renderer.planned_sites().size() == 2);
+
+    // Changing player_army invalidates cache.
+    selected.clear();
+    world.commands[0].blueprint_id = "ueb1103";
+    update(&selected, 1);
+    REQUIRE(renderer.planned_sites().size() == 1);
+    CHECK(renderer.planned_sites()[0].blueprint == "ueb1103");
+
+    // Hand-built snapshot with serial == 0 never serves stale cache.
+    world.serial = 0;
+    world.commands[0].blueprint_id = "ueb1104";
+    update(&selected, 1);
+    REQUIRE(renderer.planned_sites().size() == 1);
+    CHECK(renderer.planned_sites()[0].blueprint == "ueb1104");
 }

@@ -12,11 +12,14 @@
 #include "lua/sim_bindings.hpp"
 #include "sim/army_brain.hpp"
 #include "sim/bone_data.hpp"
+#include "sim/decal.hpp"
+#include "sim/ieffect.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/projectile.hpp"
 #include "sim/prop.hpp"
 #include "sim/shield.hpp"
 #include "sim/sim_state.hpp"
+#include "sim/state_io.hpp"
 #include "sim/unit.hpp"
 #include "sim/weapon.hpp"
 #include "sim/world_snapshot.hpp"
@@ -598,20 +601,54 @@ TEST_CASE("A prop's record reused for another prop keeps no pose of the last one
 
     WorldSnapshot snap;
     osc::sim::capture_world(sim, snap);
-    REQUIRE(snap.entities.size() == 2);
-    CHECK(snap.entities[0].bone_count == 2);
+    REQUIRE(snap.static_props != nullptr);
+    REQUIRE(snap.static_props->entities.size() == 2);
+    CHECK(snap.entities.empty());
+    const auto* posed_rec = snap.find(posed);
+    REQUIRE(posed_rec != nullptr);
+    CHECK(posed_rec->bone_count == 2);
+    CHECK(snap.bones_of(*posed_rec).size() == 2);
 
-    // The wreck goes: the tree takes its record
+    // The wreck goes: the tree takes its static-table slot
     entity(sim, posed).mark_destroyed();
     osc::sim::capture_world(sim, snap);
-    REQUIRE(snap.entities.size() == 1);
-    const auto& r = snap.entities[0];
+    REQUIRE(snap.static_props != nullptr);
+    REQUIRE(snap.static_props->entities.size() == 1);
+    const auto& r = snap.static_props->entities[0];
     CHECK(r.id == plain);
     CHECK(r.is_prop);
     CHECK(r.bone_count == 0);
     CHECK(r.bone_offset == 0);
     CHECK(r.blueprint_id == "/env/evergreen/props/trees/pine06_prop.bp");
     CHECK(r.position.x == 4.0f);
+
+    // And the same for dynamic props: a sinking tree taking a sinking wreck's
+    // reused slot in snap.entities keeps no pose of the last one's.
+    auto dyn_wreck = std::make_unique<osc::sim::Prop>();
+    dyn_wreck->set_blueprint_id("/env/wrecks/uel0101_wreck.bp");
+    dyn_wreck->pose.assign(2, filled(3.0f));
+    dyn_wreck->sink_away(-1.0f);
+    const osc::sim::EntityId dyn_posed =
+        sim.entity_registry().register_entity(std::move(dyn_wreck));
+    auto dyn_tree = std::make_unique<osc::sim::Prop>();
+    dyn_tree->set_blueprint_id("/env/evergreen/props/trees/pine06_prop.bp");
+    dyn_tree->set_position({8, 0, 8});
+    dyn_tree->sink_away(-1.0f);
+    const osc::sim::EntityId dyn_plain = sim.entity_registry().register_entity(std::move(dyn_tree));
+
+    osc::sim::capture_world(sim, snap);
+    REQUIRE(snap.entities.size() == 2);
+    CHECK(snap.entities[0].id == dyn_posed);
+    CHECK(snap.entities[0].bone_count == 2);
+
+    entity(sim, dyn_posed).mark_destroyed();
+    osc::sim::capture_world(sim, snap);
+    REQUIRE(snap.entities.size() == 1);
+    CHECK(snap.entities[0].id == dyn_plain);
+    CHECK(snap.entities[0].is_prop);
+    CHECK(snap.entities[0].bone_count == 0);
+    CHECK(snap.entities[0].bone_offset == 0);
+    CHECK(snap.entities[0].position.x == 8.0f);
 }
 
 TEST_CASE("An interned string is one copy per text", "[interp][snapshot]") {
@@ -1004,6 +1041,7 @@ TEST_CASE("A capture shared over the worker pool is the one a walk in id order m
     }
     const auto capture = [&](bool pool) {
         osc::WorkerPool::instance().set_enabled(pool);
+        sim.entity_registry().bump_static_prop_gen();
         WorldSnapshot snap;
         osc::sim::capture_world(sim, snap, -1);
         osc::WorkerPool::instance().set_enabled(true);
@@ -1012,6 +1050,20 @@ TEST_CASE("A capture shared over the worker pool is the one a walk in id order m
     const WorldSnapshot shared = capture(true);
     const WorldSnapshot alone = capture(false);
     REQUIRE(shared.entities.size() == alone.entities.size());
+    REQUIRE(shared.static_props != nullptr);
+    REQUIRE(alone.static_props != nullptr);
+    REQUIRE(shared.static_props->entities.size() == alone.static_props->entities.size());
+    REQUIRE(shared.static_props->bones.size() == alone.static_props->bones.size());
+    for (size_t i = 0; i < alone.static_props->entities.size(); ++i) {
+        const auto& a = shared.static_props->entities[i];
+        const auto& b = alone.static_props->entities[i];
+        const bool same = a.id == b.id && a.is_prop == b.is_prop &&
+                          a.bone_offset == b.bone_offset && a.bone_count == b.bone_count;
+        CHECK(same);
+        if (!same) break;
+    }
+    CHECK(shared.unit_indices == alone.unit_indices);
+    CHECK(shared.dynamic_prop_indices == alone.dynamic_prop_indices);
     for (size_t i = 0; i < alone.entities.size(); ++i) {
         const auto& a = shared.entities[i];
         const auto& b = alone.entities[i];
@@ -1291,4 +1343,348 @@ TEST_CASE("Reused captures clear projectile launch and impact state", "[interp][
     REQUIRE(snap.find(prop_id));
     CHECK_FALSE(snap.find(prop_id)->launched);
     CHECK(snap.find(prop_id)->step_scale == 1.0f);
+}
+
+TEST_CASE("Unchanged beats share StaticPropTable; every prop mutator rebuilds it",
+          "[interp][snapshot][props]") {
+    osc::lua::LuaState lua;
+    SimState sim(lua.raw(), nullptr);
+    osc::lua::register_sim_bindings(lua, sim);
+    osc::lua::register_moho_bindings(lua, sim);
+
+    const osc::sim::EntityId uid = spawn_at(sim, {5, 0, 5});
+    auto p1 = std::make_unique<osc::sim::Prop>();
+    p1->set_blueprint_id("/env/props/rock01.bp");
+    p1->set_position({10, 0, 10});
+    p1->set_max_health(100.0f);
+    p1->set_health(100.0f);
+    auto* raw_p1 = p1.get();
+    const osc::sim::EntityId pid1 = sim.entity_registry().register_entity(std::move(p1));
+    auto p2 = std::make_unique<osc::sim::Prop>();
+    p2->set_blueprint_id("/env/props/tree01.bp");
+    p2->set_position({20, 0, 20});
+    const osc::sim::EntityId pid2 = sim.entity_registry().register_entity(std::move(p2));
+
+    WorldHistory history;
+    end_tick(sim, history);
+    const auto* table0 = history.cur().static_props.get();
+    REQUIRE(table0 != nullptr);
+    REQUIRE(table0->entities.size() == 2);
+    CHECK(history.cur().entities.size() == 1); // only the unit is dynamic
+
+    // Moving a unit does not rebuild StaticPropTable.
+    unit(sim, uid).set_position({9, 0, 5});
+    unit(sim, uid).set_health(50.0f);
+    end_tick(sim, history);
+    CHECK(history.cur().static_props.get() == table0);
+    CHECK(history.prev().static_props.get() == table0);
+
+    // Every visual/reclaim/pose prop mutator invalidates and updates StaticPropTable.
+    const auto expect_rebuild = [&](auto&& mutate, auto&& verify) {
+        const auto* before = history.cur().static_props.get();
+        mutate();
+        end_tick(sim, history);
+        REQUIRE(history.cur().static_props != nullptr);
+        CHECK(history.cur().static_props.get() != before);
+        verify(history.cur());
+    };
+
+    expect_rebuild([&] { raw_p1->set_health(40.0f); },
+                   [&](const WorldSnapshot& s) { CHECK(s.find(pid1)->health == 40.0f); });
+    expect_rebuild([&] { raw_p1->set_max_health(200.0f); },
+                   [&](const WorldSnapshot& s) { CHECK(s.find(pid1)->max_health == 200.0f); });
+    expect_rebuild(
+        [&] { raw_p1->set_fraction_complete(0.5f); },
+        [&](const WorldSnapshot& s) { CHECK(s.find(pid1)->fraction_complete == Approx(0.5f)); });
+    expect_rebuild([&] { raw_p1->set_scale(2.0f, 3.0f, 4.0f); },
+                   [&](const WorldSnapshot& s) { CHECK(s.find(pid1)->scale_y == 3.0f); });
+    expect_rebuild([&] { raw_p1->set_mesh_override("/meshes/alt_mesh"); },
+                   [&](const WorldSnapshot& s) {
+                       CHECK(s.find(pid1)->mesh_override == "/meshes/alt_mesh");
+                       CHECK(s.find(pid1)->mesh_changes == 1);
+                   });
+    expect_rebuild([&] { raw_p1->set_is_wreckage(true); },
+                   [&](const WorldSnapshot& s) { CHECK(s.find(pid1)->is_wreckage); });
+    expect_rebuild([&] { raw_p1->set_viz_enemies(osc::sim::VizMode::NEVER); },
+                   [&](const WorldSnapshot& s) {
+                       CHECK(s.find(pid1)->viz_to(2) == osc::sim::VizMode::NEVER);
+                   });
+    expect_rebuild([&] { raw_p1->set_pose({filled(7.0f), filled(9.0f)}); },
+                   [&](const WorldSnapshot& s) {
+                       const auto* rec = s.find(pid1);
+                       REQUIRE(rec != nullptr);
+                       CHECK(rec->bone_count == 2);
+                       const auto bones = s.bones_of(*rec);
+                       REQUIRE(bones.size() == 2);
+                       CHECK(bones[0][0] == 7.0f);
+                       CHECK(bones[1][0] == 9.0f);
+                       const FrameView view(&history.prev(), &history.cur(), 0.5f);
+                       std::vector<osc::sim::BoneMatrix> out;
+                       REQUIRE(view.bones(pid1, out));
+                       REQUIRE(out.size() == 2);
+                       CHECK(out[1][0] == 9.0f);
+                       out.clear();
+                       REQUIRE(view.bones(*rec, out));
+                       REQUIRE(out.size() == 2);
+                       CHECK(out[0][0] == 7.0f);
+                   });
+
+    // Lua TryCopyPose calls Prop::set_pose and updates StaticPropTable.
+    const osc::sim::BoneData bd = make_test_bones(2);
+    unit(sim, uid).set_mesh_override("/units/uel0101/uel0101_mesh");
+    sim.entity_registry().find(pid2)->set_mesh_override("/units/uel0101/uel0101_mesh_wreck");
+    pose_unit_x(unit(sim, uid), bd, 2.5f);
+    lua_State* L = lua.raw();
+    const auto push_obj = [&](const char* name, void* ptr) {
+        lua_newtable(L);
+        lua_pushstring(L, "_c_object");
+        lua_pushlightuserdata(L, ptr);
+        lua_rawset(L, -3);
+        lua_setglobal(L, name);
+    };
+    push_obj("src_unit", &unit(sim, uid));
+    push_obj("dst_prop", sim.entity_registry().find(pid2));
+    end_tick(sim, history); // flush pid2's mesh_override before checking TryCopyPose rebuild
+    expect_rebuild([&] { REQUIRE(lua.do_string("TryCopyPose(src_unit, dst_prop, false)").ok()); },
+                   [&](const WorldSnapshot& s) {
+                       const auto* rec = s.find(pid2);
+                       REQUIRE(rec != nullptr);
+                       CHECK(rec->bone_count == 2);
+                       CHECK(s.bones_of(*rec).size() == 2);
+                   });
+
+    // Moving a placed prop promotes it to dynamic entities while moving, then
+    // re-parks it into StaticPropTable once its coords settle.
+    raw_p1->set_position({14, 0, 10});
+    end_tick(sim, history);
+    CHECK(history.cur().static_props->find(pid1) == nullptr);
+    REQUIRE(history.cur().find(pid1) != nullptr);
+    CHECK(history.cur().find(pid1)->position.x == 14.0f);
+    end_tick(sim, history); // settles: last_position == position
+    CHECK(history.cur().static_props->find(pid1) != nullptr);
+    CHECK(history.cur().static_props->find(pid1)->position.x == 14.0f);
+
+    // Warping a stationary prop (set_position + place_now) updates StaticPropTable
+    // in place without leaving stale coordinates.
+    auto p3 = std::make_unique<osc::sim::Prop>();
+    p3->set_position({30, 0, 30});
+    auto* raw_p3 = p3.get();
+    const osc::sim::EntityId pid3 = sim.entity_registry().register_entity(std::move(p3));
+    WorldSnapshot warp_a;
+    osc::sim::capture_world(sim, warp_a);
+    REQUIRE(warp_a.static_props->find(pid3) != nullptr);
+    CHECK(warp_a.static_props->find(pid3)->position.x == 30.0f);
+    raw_p3->set_position({35, 0, 30});
+    raw_p3->place_now();
+    WorldSnapshot warp_b;
+    osc::sim::capture_world(sim, warp_b);
+    CHECK(warp_b.static_props.get() != warp_a.static_props.get());
+    REQUIRE(warp_b.static_props->find(pid3) != nullptr);
+    CHECK(warp_b.static_props->find(pid3)->position.x == 35.0f);
+
+    // Destroying a static prop removes it from StaticPropTable.
+    expect_rebuild([&] { entity(sim, pid2).mark_destroyed(); },
+                   [&](const WorldSnapshot& s) { CHECK(s.find(pid2) == nullptr); });
+
+    // Save/load resets and rebuilds StaticPropTable cleanly.
+    const auto saved = osc::sim::save_sim_state(sim);
+    osc::lua::LuaState lua2;
+    SimState loaded(lua2.raw(), nullptr);
+    REQUIRE(osc::sim::load_sim_state(loaded, saved).empty());
+    WorldSnapshot loaded_snap;
+    osc::sim::capture_world(loaded, loaded_snap);
+    REQUIRE(loaded_snap.static_props != nullptr);
+    CHECK(loaded_snap.static_props.get() != history.cur().static_props.get());
+    REQUIRE(loaded_snap.find(pid1) != nullptr);
+    CHECK(loaded_snap.find(pid1)->health == 40.0f);
+    CHECK(loaded_snap.find(pid2) == nullptr);
+}
+
+TEST_CASE("A falling or sinking prop interpolates from tick 1 without rebuilding StaticPropTable",
+          "[interp][snapshot][props]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    auto tree = std::make_unique<osc::sim::Prop>();
+    tree->set_position({20, 0, 20});
+    tree->place_now();
+    auto* raw_tree = tree.get();
+    const osc::sim::EntityId tree_id = sim.entity_registry().register_entity(std::move(tree));
+
+    auto rock = std::make_unique<osc::sim::Prop>();
+    rock->set_position({40, 0, 40});
+    rock->place_now();
+    const osc::sim::EntityId rock_id = sim.entity_registry().register_entity(std::move(rock));
+
+    WorldHistory history;
+    history.capture(sim);
+    REQUIRE(history.cur().entities.empty());
+    REQUIRE(history.cur().static_props != nullptr);
+    REQUIRE(history.cur().static_props->entities.size() == 2);
+
+    // Tick 1 of sinking: transitions from static_props -> dynamic entities and
+    // interpolates smoothly via kPrevInStaticBit instead of snapping.
+    raw_tree->sink_away(-2.0f);
+    sim.tick();
+    history.capture(sim);
+    REQUIRE(history.cur().entities.size() == 1);
+    REQUIRE(history.cur().static_props->entities.size() == 1);
+    CHECK(history.cur().static_props->find(rock_id) != nullptr);
+    const auto* sinking = history.cur().find(tree_id);
+    REQUIRE(sinking != nullptr);
+    CHECK(sinking->position.y == Approx(-0.2f));
+    const FrameView tick1_view(&history.prev(), &history.cur(), 0.5f);
+    CHECK(tick1_view.position(*sinking).y == Approx(-0.1f));
+
+    // Subsequent ticks while sinking keep the exact same StaticPropTable pointer.
+    const auto* stable_table = history.cur().static_props.get();
+    sim.tick();
+    history.capture(sim);
+    CHECK(history.cur().static_props.get() == stable_table);
+    const auto* sinking2 = history.cur().find(tree_id);
+    REQUIRE(sinking2 != nullptr);
+    CHECK(sinking2->position.y == Approx(-0.4f));
+    const FrameView tick2_view(&history.prev(), &history.cur(), 0.5f);
+    CHECK(tick2_view.position(*sinking2).y == Approx(-0.3f));
+
+    // Destroying a dynamic prop removes it without rebuilding StaticPropTable.
+    raw_tree->mark_destroyed();
+    sim.tick();
+    history.capture(sim);
+    CHECK(history.cur().static_props.get() == stable_table);
+    CHECK(history.cur().entities.empty());
+    CHECK(history.cur().find(tree_id) == nullptr);
+    CHECK(history.cur().find(rock_id) != nullptr);
+}
+
+TEST_CASE("Snapshot kind indices partition dynamic entities in id order and capture vision_radius",
+          "[interp][snapshot]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+
+    auto u1 = std::make_unique<Unit>();
+    u1->set_army(0);
+    u1->set_intel_radius("Vision", 26.0f);
+    u1->enable_intel("Vision");
+    const osc::sim::EntityId u1_id = sim.entity_registry().register_entity(std::move(u1));
+
+    auto p1 = std::make_unique<osc::sim::Prop>();
+    p1->set_position({10, 0, 10});
+    const osc::sim::EntityId static_prop_id = sim.entity_registry().register_entity(std::move(p1));
+
+    auto proj = std::make_unique<osc::sim::Projectile>();
+    proj->set_army(0);
+    const osc::sim::EntityId proj_id = sim.entity_registry().register_entity(std::move(proj));
+
+    auto beam = std::make_unique<Entity>();
+    beam->set_collision_beam(true);
+    beam->set_beam_enabled(true);
+    const osc::sim::EntityId beam_id = sim.entity_registry().register_entity(std::move(beam));
+
+    auto p2 = std::make_unique<osc::sim::Prop>();
+    p2->sink_away(-1.0f);
+    const osc::sim::EntityId dyn_prop_id = sim.entity_registry().register_entity(std::move(p2));
+
+    auto u2 = std::make_unique<Unit>();
+    u2->set_army(1);
+    const osc::sim::EntityId u2_id = sim.entity_registry().register_entity(std::move(u2));
+
+    WorldSnapshot snap;
+    osc::sim::capture_world(sim, snap);
+    REQUIRE(snap.has_valid_kind_indices());
+    REQUIRE(snap.unit_indices.size() == 2);
+    REQUIRE(snap.projectile_indices.size() == 1);
+    REQUIRE(snap.beam_indices.size() == 1);
+    REQUIRE(snap.dynamic_prop_indices.size() == 1);
+    REQUIRE(snap.static_props != nullptr);
+    REQUIRE(snap.static_props->entities.size() == 1);
+    CHECK(snap.total_entity_count() == 6);
+
+    // find() finds dynamic and static; find_unit() only resolves units.
+    REQUIRE(snap.find(u1_id) != nullptr);
+    REQUIRE(snap.find_unit(u1_id) != nullptr);
+    CHECK(snap.find_unit(u1_id)->vision_radius == 26.0f);
+    REQUIRE(snap.find_unit(u2_id) != nullptr);
+    CHECK(snap.find_unit(u2_id)->vision_radius == 0.0f);
+    CHECK(snap.find(static_prop_id) != nullptr);
+    CHECK(snap.find_unit(static_prop_id) == nullptr);
+    CHECK(snap.find_unit(proj_id) == nullptr);
+    CHECK(snap.find_unit(beam_id) == nullptr);
+    CHECK(snap.find_unit(dyn_prop_id) == nullptr);
+
+    // Ordered merge yields every dynamic and static entity in strictly ascending id order.
+    std::vector<osc::sim::EntityId> merged;
+    size_t static_seen = 0;
+    const FrameView view(&snap, &snap, 1.0f);
+    view.for_each_entity_ordered_with_static([&](const osc::sim::EntityRecord& r, bool is_static) {
+        if (!merged.empty()) {
+            CHECK(merged.back() < r.id);
+        }
+        merged.push_back(r.id);
+        if (is_static) {
+            ++static_seen;
+            CHECK(r.id == static_prop_id);
+        }
+    });
+    CHECK(merged.size() == 6);
+    CHECK(static_seen == 1);
+    CHECK(sizeof(osc::sim::EntityRegistry) < 16384);
+    CHECK(sizeof(osc::sim::SimState) < 65536);
+}
+
+TEST_CASE("Capture::effects reuses decal slots cleanly and clears beam/emitter state on reuse",
+          "[interp][snapshot][effects]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    const osc::sim::EntityId uid = spawn_at(sim, {5, 0, 5});
+
+    osc::sim::IEffect* beam = sim.effect_registry().create();
+    beam->set_type(osc::sim::EffectType::ATTACHED_BEAM);
+    beam->set_blueprint_path("/effects/emitters/beam.bp");
+    beam->set_entity_id(uid);
+    beam->set_emitter_param(0, 4.5f);
+    beam->set_param("LENGTH", 12.0);
+    beam->set_param("THICKNESS", 0.5);
+
+    auto spec = std::make_shared<osc::sim::DecalSpec>();
+    spec->texture1 = "/env/common/decals/scorch_01.dds";
+    spec->position = {12, 0, 14};
+    spec->size_x = 4.0f;
+    spec->size_z = 4.0f;
+    osc::sim::IEffect* decal = sim.effect_registry().create();
+    decal->set_type(osc::sim::EffectType::DECAL);
+    decal->set_army(0);
+    decal->set_decal(spec);
+    decal->set_seen_by(1u);
+
+    WorldSnapshot snap;
+    osc::sim::capture_world(sim, snap);
+    REQUIRE(snap.effects.size() == 2);
+    CHECK(snap.effects[0].type == osc::sim::EffectType::ATTACHED_BEAM);
+    CHECK(snap.effects[0].emitter_params_set == 1u);
+    CHECK(snap.effects[1].type == osc::sim::EffectType::DECAL);
+    CHECK(snap.effects[1].decal.get() == spec.get());
+    CHECK(snap.effects[1].seen_by == 1u);
+
+    // Same slot fast-path reuse keeps decal intact and picks up seen_by updates.
+    decal->set_seen_by(3u);
+    osc::sim::capture_world(sim, snap);
+    REQUIRE(snap.effects.size() == 2);
+    CHECK(snap.effects[1].decal.get() == spec.get());
+    CHECK(snap.effects[1].seen_by == 3u);
+
+    // Deleting the beam shifts the decal into slot 0: no stale beam/emitter state leaks.
+    beam->mark_destroyed();
+    osc::sim::capture_world(sim, snap);
+    REQUIRE(snap.effects.size() == 1);
+    const auto& reused = snap.effects[0];
+    CHECK(reused.type == osc::sim::EffectType::DECAL);
+    CHECK(reused.decal.get() == spec.get());
+    CHECK(reused.seen_by == 3u);
+    CHECK(reused.blueprint_path.empty());
+    CHECK(reused.emitter_params_set == 0u);
+    CHECK(reused.length == 0.0f);
+    CHECK(reused.thickness == 0.0f);
+    CHECK_FALSE(reused.anchored);
+    CHECK_FALSE(reused.framed);
+    CHECK_FALSE(reused.entity_id);
 }

@@ -93,15 +93,14 @@ sim::EntityId user_unit_id(lua_State* L, int idx = 1) {
 const sim::EntityRecord* record(lua_State* L, int idx = 1) {
     const sim::EntityId id = user_unit_id(L, idx);
     const sim::WorldSnapshot* world = id ? ui_world(L) : nullptr;
-    const sim::EntityRecord* r = world ? world->find(id) : nullptr;
-    return r && r->is_unit ? r : nullptr;
+    return world ? world->find_unit(id) : nullptr;
 }
 
 /// The unit `id` if the UI's tick shows it, as a unit object; else nil.
 void push_user_unit_or_nil(lua_State* L, sim::EntityId id) {
     const sim::WorldSnapshot* world = id ? ui_world(L) : nullptr;
-    const sim::EntityRecord* r = world ? world->find(id) : nullptr;
-    if (r && r->is_unit) push_user_unit(L, id, r->army);
+    const sim::EntityRecord* r = world ? world->find_unit(id) : nullptr;
+    if (r) push_user_unit(L, id, r->army);
     else lua_pushnil(L);
 }
 

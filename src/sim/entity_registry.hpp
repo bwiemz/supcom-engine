@@ -31,6 +31,7 @@ class Entity;
 class Unit;
 enum class CommandType : u8;
 struct Fnv;
+struct StaticPropTable;
 
 class EntityRegistry {
     friend struct StateIO; // snapshots (state_io.hpp)
@@ -322,6 +323,32 @@ public:
         for (size_t i = 0; i < unit_order_.size(); ++i)
             if (Entity* e = unit_order_[i].entity) fn(*e);
     }
+
+    /// Iterate non-prop entities alone (units, projectiles, shields, beams, script entities),
+    /// skipping stationary map props during per-tick snapshot capture.
+    template <typename F> void for_each_non_prop(F&& fn) const {
+        const Walking guard(walking_);
+        const size_t n = non_prop_order_.size();
+        for (size_t i = 0; i < n; ++i)
+            if (Entity* e = non_prop_order_[i].entity) fn(*e);
+    }
+
+    /// Iterate props alone, in creation order.
+    template <typename F> void for_each_prop(F&& fn) const {
+        const Walking guard(walking_);
+        const size_t n = prop_order_.size();
+        for (size_t i = 0; i < n; ++i)
+            if (Entity* e = prop_order_[i].entity) fn(*e);
+    }
+
+    /// Monotonic process-unique generation bumped whenever any static prop is added, removed,
+    /// mutated visually, transitions between static and dynamic, or loaded via StateIO.
+    u64 static_prop_gen() const { return static_prop_gen_; }
+    void bump_static_prop_gen() const;
+    std::shared_ptr<const StaticPropTable> cached_static_props() const;
+    void set_cached_static_props(std::shared_ptr<const StaticPropTable> table,
+                                 std::vector<EntityId> dynamic_prop_ids) const;
+    void collect_live_dynamic_props(std::vector<const Entity*>& out) const;
 
     u32 grid_width() const { return grid_width_; }
     u32 grid_height() const { return grid_height_; }
@@ -648,8 +675,10 @@ private:
         u64 seq = 0;
     };
     std::vector<Slot> order_;
-    std::vector<Slot> unit_order_; ///< the units of order_, for for_each_unit
-    size_t removed_slots_ = 0;     ///< null slots in order_ (and so in unit_order_)
+    std::vector<Slot> unit_order_;     ///< the units of order_, for for_each_unit
+    std::vector<Slot> non_prop_order_; ///< order_ without props, for fast snapshot capture
+    std::vector<Slot> prop_order_;     ///< the props of order_, for StaticPropTable rebuilds
+    size_t removed_slots_ = 0;         ///< null slots in order_ (and so in unit_order_)
     /// The next entity's Slot::seq.
     u64 next_seq_ = 1;
     /// The slot of `slots` (order_ or unit_order_) whose seq is `seq`, by a
@@ -752,6 +781,9 @@ private:
     mutable std::vector<Entity*> dirty_coords_batch_;
     mutable bool dirty_coords_all_ = false;
     mutable bool dirty_coords_has_dead_ = false;
+    mutable u64 static_prop_gen_ = 0;
+    mutable std::shared_ptr<const StaticPropTable> static_props_cache_;
+    mutable std::vector<EntityId> dynamic_prop_ids_;
 
     void ensure_command_holders() const;
     void index_add_command(Unit& unit, u32 command_id, CommandType type) const;

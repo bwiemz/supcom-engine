@@ -3,6 +3,7 @@
 #include "sim/collision.hpp"
 #include "sim/entity_registry.hpp"
 #include "sim/pose.hpp"
+#include "sim/prop.hpp"
 
 #include <bit>
 #include <cmath>
@@ -27,6 +28,22 @@ bool same_quat_finite(const Quaternion& a, const Quaternion& b) {
 
 } // namespace
 
+void Entity::notify_prop_changed() {
+    if (registry_) {
+        registry_->bump_static_prop_gen();
+    }
+}
+
+void Entity::notify_prop_motion_changed() {
+    if (!registry_) {
+        return;
+    }
+    const auto& prop = static_cast<const Prop&>(*this);
+    if (prop.in_static_snapshot() || !prop.has_motor()) {
+        registry_->bump_static_prop_gen();
+    }
+}
+
 void Entity::set_army(i32 a) {
     if (army_ == a) return;
     const i32 old_army = army_;
@@ -36,6 +53,9 @@ void Entity::set_army(i32 a) {
         if (has_blip_cache_ && !in_dirty_blips_) {
             registry_->mark_blip_dirty(*this);
         }
+        if (is_prop()) {
+            registry_->bump_static_prop_gen();
+        }
     }
 }
 
@@ -43,8 +63,13 @@ void Entity::set_blueprint_id(std::string_view id) {
     const InternedString next(id);
     if (blueprint_id_ == next) return;
     blueprint_id_ = next;
-    if (registry_ && has_blip_cache_ && !in_dirty_blips_) {
-        registry_->mark_blip_dirty(*this);
+    if (registry_) {
+        if (has_blip_cache_ && !in_dirty_blips_) {
+            registry_->mark_blip_dirty(*this);
+        }
+        if (is_prop()) {
+            registry_->bump_static_prop_gen();
+        }
     }
 }
 
@@ -79,8 +104,16 @@ void Entity::set_position(const Vector3& p) {
     if (!placed_) {
         position_ = p;
         last_position_ = p;
-    } else if (registry_ && !in_dirty_coords_ && !same_vec3_finite(position_, p)) {
-        registry_->mark_coord_dirty(*this);
+        if (pending_changed && registry_ && is_prop()) {
+            notify_prop_motion_changed();
+        }
+    } else if (registry_) {
+        if (!in_dirty_coords_ && !same_vec3_finite(position_, p)) {
+            registry_->mark_coord_dirty(*this);
+        }
+        if (pending_changed && is_prop()) {
+            notify_prop_motion_changed();
+        }
     }
     if (pending_changed && registry_ && has_blip_cache_ && !in_dirty_blips_) {
         registry_->mark_blip_dirty(*this);
@@ -88,16 +121,27 @@ void Entity::set_position(const Vector3& p) {
 }
 
 void Entity::set_orientation(const Quaternion& o) {
+    const bool pending_changed = !same_quat_finite(pending_orientation_, o);
     pending_orientation_ = o;
     if (!placed_) {
         orientation_ = o;
         last_orientation_ = o;
-    } else if (registry_ && !in_dirty_coords_ && !same_quat_finite(orientation_, o)) {
-        registry_->mark_coord_dirty(*this);
+        if (pending_changed && registry_ && is_prop()) {
+            notify_prop_motion_changed();
+        }
+    } else if (registry_) {
+        if (!in_dirty_coords_ && !same_quat_finite(orientation_, o)) {
+            registry_->mark_coord_dirty(*this);
+        }
+        if (pending_changed && is_prop()) {
+            notify_prop_motion_changed();
+        }
     }
 }
 
 void Entity::advance_coords() {
+    const bool was_moving = placed_ && (!same_vec3_finite(last_position_, position_) ||
+                                        !same_quat_finite(last_orientation_, orientation_));
     placed_ = true;
     last_position_ = position_;
     last_orientation_ = orientation_;
@@ -108,8 +152,15 @@ void Entity::advance_coords() {
         orientation_.z != pending_orientation_.z || orientation_.w != pending_orientation_.w;
     position_ = pending_position_;
     orientation_ = pending_orientation_;
-    if (registry_ && (moved || turned)) {
-        registry_->notify_moved(*this, moved);
+    if (registry_) {
+        if (moved || turned) {
+            registry_->notify_moved(*this, moved);
+            if (is_prop()) {
+                notify_prop_motion_changed();
+            }
+        } else if (was_moving && is_prop()) {
+            notify_prop_motion_changed();
+        }
     }
 }
 
@@ -241,6 +292,9 @@ void Entity::change_scroller(const ScrollerSpec& spec) {
         scroller_->last_orientation = orientation_;
     }
     scroller_->set(spec, scroll_start_, scroll_end_);
+    if (registry_ && is_prop()) {
+        notify_prop_changed();
+    }
 }
 
 } // namespace osc::sim
