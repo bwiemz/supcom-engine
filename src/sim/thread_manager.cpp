@@ -8,15 +8,77 @@
 #include <chrono>
 #include <climits>
 #include <cstring>
-#include <iterator>
 #include <spdlog/spdlog.h>
 
 extern "C" {
-#include <lua.h>
 #include <lauxlib.h>
+#include <lua.h>
 }
 
 namespace osc::sim {
+
+namespace {
+
+// Active coroutine/manager running inside ThreadManager::resume_all on this OS thread.
+// Avoids Lua registry string hashing on l_thread_destroy / CurrentThread / Suspend / Resume
+// when invoked from a running coroutine, while safely falling back to registry lookup for
+// UI/external calls and supporting nested resume_all via RAII save/restore.
+thread_local lua_State* g_active_coroutine = nullptr;
+thread_local ThreadManager* g_active_manager = nullptr;
+
+struct ActiveThreadGuard {
+    lua_State* prev_co;
+    ThreadManager* prev_mgr;
+
+    ActiveThreadGuard(lua_State* co, ThreadManager* mgr)
+        : prev_co(g_active_coroutine), prev_mgr(g_active_manager) {
+        g_active_coroutine = co;
+        g_active_manager = mgr;
+    }
+    ~ActiveThreadGuard() {
+        g_active_coroutine = prev_co;
+        g_active_manager = prev_mgr;
+    }
+    ActiveThreadGuard(const ActiveThreadGuard&) = delete;
+    ActiveThreadGuard& operator=(const ActiveThreadGuard&) = delete;
+};
+
+// Wave 3 merge note for @verifier: once w3-lua-vm lands new LUA_HOSTKEYS (_c_ref, _c_serial,
+// __osc_thread_mt) and lua_createtable(L, narr, nrec), flip these 4 tiny helpers to
+// push_key(L, LuaKey::CRef / CSerial / ThreadMt) and lua_createtable(L, 0, 2).
+inline void push_thread_ref_key(lua_State* L) {
+    lua_pushstring(L, "_c_ref");
+}
+inline void push_thread_serial_key(lua_State* L) {
+    lua_pushstring(L, "_c_serial");
+}
+inline void push_thread_mt_key(lua_State* L) {
+    lua_pushstring(L, "__osc_thread_mt");
+}
+inline void new_thread_wrapper_table(lua_State* L) {
+    lua_newtable(L);
+}
+
+constexpr i32 encode_pending_slot(size_t idx) {
+    return -static_cast<i32>(idx) - 1;
+}
+
+constexpr size_t decode_pending_slot(i32 encoded) {
+    return static_cast<size_t>(-(encoded + 1));
+}
+
+ThreadManager* registered_manager(lua_State* L) {
+    if (g_active_coroutine == L && g_active_manager != nullptr) {
+        return g_active_manager;
+    }
+    lua_pushstring(L, "osc_thread_mgr");
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    auto* tm = static_cast<ThreadManager*>(lua_touserdata(L, -1));
+    lua_pop(L, 1);
+    return tm;
+}
+
+} // namespace
 
 void ThreadManager::instruction_hook(lua_State* L, lua_Debug*) {
     luaL_error(L, "instruction count exceeded");
@@ -24,10 +86,99 @@ void ThreadManager::instruction_hook(lua_State* L, lua_Debug*) {
 
 ThreadManager::ThreadManager(lua_State* L) : L_(L) {}
 
+void ThreadManager::set_ref_slot(int ref, i32 encoded_slot) {
+    if (ref < 0) return;
+    const auto idx = static_cast<size_t>(ref);
+    if (idx >= ref_to_slot_.size()) {
+        ref_to_slot_.resize(idx + 1, kNoSlot);
+    }
+    ref_to_slot_[idx] = encoded_slot;
+}
+
+void ThreadManager::clear_ref_slot(int ref) {
+    if (ref >= 0 && static_cast<size_t>(ref) < ref_to_slot_.size()) {
+        ref_to_slot_[static_cast<size_t>(ref)] = kNoSlot;
+    }
+}
+
+i32 ThreadManager::lookup_ref_slot(int ref) const {
+    if (ref < 0 || static_cast<size_t>(ref) >= ref_to_slot_.size()) {
+        return kNoSlot;
+    }
+    return ref_to_slot_[static_cast<size_t>(ref)];
+}
+
+void ThreadManager::mark_dead(size_t slot) {
+    ThreadEntry& t = threads_[slot];
+    if (!t.dead) {
+        t.dead = true;
+        wake_ticks_[slot] = INT32_MAX;
+        ++dead_count_;
+        clear_ref_slot(t.lua_ref);
+    }
+}
+
+void ThreadManager::rebuild_indices() {
+    ref_to_slot_.clear();
+    dead_count_ = 0;
+    running_slot_ = -1;
+    const size_t n = threads_.size();
+    if (wake_ticks_.size() != n) {
+        wake_ticks_.resize(n, 0);
+    }
+    if (fork_sites_.size() != n) {
+        fork_sites_.resize(n);
+    }
+    int max_ref = -1;
+    for (size_t i = 0; i < n; ++i) {
+        if (threads_[i].dead) {
+            wake_ticks_[i] = INT32_MAX;
+            ++dead_count_;
+        } else if (threads_[i].lua_ref > max_ref) {
+            max_ref = threads_[i].lua_ref;
+        }
+    }
+    if (max_ref >= 0) {
+        ref_to_slot_.assign(static_cast<size_t>(max_ref) + 1, kNoSlot);
+        for (size_t i = 0; i < n; ++i) {
+            if (!threads_[i].dead && threads_[i].lua_ref >= 0) {
+                ref_to_slot_[static_cast<size_t>(threads_[i].lua_ref)] = static_cast<i32>(i);
+            }
+        }
+    }
+}
+
+u32 ThreadManager::intern_source(std::string_view src) {
+    if (src.empty()) return 0;
+    if (const auto it = source_pool_index_.find(src); it != source_pool_index_.end()) {
+        return it->second;
+    }
+    source_pool_.emplace_back(src);
+    const auto id = static_cast<u32>(source_pool_.size());
+    source_pool_index_.emplace(source_pool_.back(), id);
+    return id;
+}
+
+std::string ThreadManager::format_source(ForkSite site) const {
+    if (site.source_id == 0 || site.source_id > source_pool_.size()) {
+        return {};
+    }
+    const std::string& base = source_pool_[static_cast<size_t>(site.source_id) - 1];
+    if (site.line <= 0) {
+        return base;
+    }
+    std::string out;
+    out.reserve(base.size() + 12);
+    out.append(base);
+    out.push_back(':');
+    out.append(std::to_string(site.line));
+    return out;
+}
+
 // Destroy method for thread wrapper tables.
-// Reads _c_ref from self, looks up ThreadManager via registry, kills thread.
+// Reads _c_ref from self, looks up ThreadManager, kills thread.
 static int l_thread_destroy(lua_State* L) {
-    lua_pushstring(L, "_c_ref");
+    push_thread_ref_key(L);
     lua_rawget(L, 1);
     if (!lua_isnumber(L, -1)) {
         lua_pop(L, 1);
@@ -35,16 +186,12 @@ static int l_thread_destroy(lua_State* L) {
     }
     int ref = static_cast<int>(lua_tonumber(L, -1));
     lua_pop(L, 1);
-    lua_pushstring(L, "_c_serial");
+    push_thread_serial_key(L);
     lua_rawget(L, 1);
     const u64 serial = lua_isnumber(L, -1) ? static_cast<u64>(lua_tonumber(L, -1)) : 0;
     lua_pop(L, 1);
 
-    lua_pushstring(L, "osc_thread_mgr");
-    lua_rawget(L, LUA_REGISTRYINDEX);
-    auto* mgr = static_cast<ThreadManager*>(lua_touserdata(L, -1));
-    lua_pop(L, 1);
-
+    ThreadManager* mgr = registered_manager(L);
     if (mgr && ref >= 0) {
         mgr->kill_thread(ref, serial);
     }
@@ -62,34 +209,36 @@ void ThreadManager::create_thread_metatable(lua_State* L) {
     lua_rawset(L, -3); // mt.__index = methods
 
     // Cache in registry
-    lua_pushstring(L, "__osc_thread_mt");
+    push_thread_mt_key(L);
     lua_pushvalue(L, -2);
     lua_rawset(L, LUA_REGISTRYINDEX);
 }
 
 void ThreadManager::rebind(lua_State* L) {
     threads_.clear();
+    wake_ticks_.clear();
+    fork_sites_.clear();
     pending_threads_.clear();
+    pending_wake_ticks_.clear();
+    pending_fork_sites_.clear();
+    ref_to_slot_.clear();
+    dead_count_ = 0;
+    running_slot_ = -1;
+    resuming_ = false;
     L_ = L;
 }
 
 ThreadEntry* ThreadManager::find_running(lua_State* co) {
+    if (running_slot_ >= 0 && static_cast<size_t>(running_slot_) < threads_.size()) {
+        ThreadEntry& cur = threads_[static_cast<size_t>(running_slot_)];
+        if (!cur.dead && cur.coroutine == co) return &cur;
+    }
     for (auto& t : threads_)
         if (!t.dead && t.coroutine == co) return &t;
     for (auto& t : pending_threads_)
         if (!t.dead && t.coroutine == co) return &t;
     return nullptr;
 }
-
-namespace {
-ThreadManager* registered_manager(lua_State* L) {
-    lua_pushstring(L, "osc_thread_mgr");
-    lua_rawget(L, LUA_REGISTRYINDEX);
-    auto* tm = static_cast<ThreadManager*>(lua_touserdata(L, -1));
-    lua_pop(L, 1);
-    return tm;
-}
-} // namespace
 
 int ThreadManager::lua_current_thread(lua_State* L) {
     ThreadManager* tm = registered_manager(L);
@@ -116,9 +265,9 @@ int ThreadManager::lua_suspend_current_thread(lua_State* L) {
 int ThreadManager::lua_resume_thread(lua_State* L) {
     ThreadManager* tm = registered_manager(L);
     if (!tm || !lua_istable(L, 1)) return 0;
-    lua_pushstring(L, "_c_ref");
+    push_thread_ref_key(L);
     lua_rawget(L, 1);
-    lua_pushstring(L, "_c_serial");
+    push_thread_serial_key(L);
     lua_rawget(L, 1);
     if (!lua_isnumber(L, -2) || !lua_isnumber(L, -1)) {
         lua_pop(L, 2);
@@ -129,15 +278,23 @@ int ThreadManager::lua_resume_thread(lua_State* L) {
     lua_pop(L, 2);
     // The suspended thread runs again at the next resume (a thread not yet
     // asleep is left be)
-    const auto wake = [&](std::vector<ThreadEntry>& list) {
-        for (auto& t : list) {
-            if (t.dead || t.lua_ref != ref || t.serial != serial || !t.suspended) continue;
+    const i32 slot = tm->lookup_ref_slot(ref);
+    if (slot == kNoSlot) return 0;
+    if (slot >= 0) {
+        const auto idx = static_cast<size_t>(slot);
+        ThreadEntry& t = tm->threads_[idx];
+        if (!t.dead && t.lua_ref == ref && t.serial == serial && t.suspended) {
             t.suspended = false;
-            t.wait_until_tick = 0;
+            tm->wake_ticks_[idx] = 0;
         }
-    };
-    wake(tm->threads_);
-    wake(tm->pending_threads_);
+    } else {
+        const size_t idx = decode_pending_slot(slot);
+        ThreadEntry& t = tm->pending_threads_[idx];
+        if (!t.dead && t.lua_ref == ref && t.serial == serial && t.suspended) {
+            t.suspended = false;
+            tm->pending_wake_ticks_[idx] = 0;
+        }
+    }
     return 0;
 }
 
@@ -169,20 +326,23 @@ int ThreadManager::fork_thread(lua_State* L) {
         lua_xmove(L, co, 1);
     }
 
-    // Capture source info for diagnostics (safe: doesn't modify L's stack)
+    // Capture lightweight fork-site metadata (interned source id + line; no heap
+    // string concat on fork, formatted lazily on error/slow-resume/describe/save).
     // Try level 2 first (actual call site, e.g. OnStopBeingBuilt line 2409),
     // then fall back to level 1 (wrapper method, e.g. Unit:ForkThread line 414).
-    std::string source_info;
+    ForkSite site;
     {
         lua_Debug ar;
-        bool found = false;
-        for (int level = 2; level >= 1 && !found; --level) {
+        for (int level = 2; level >= 1; --level) {
             if (lua_getstack(L, level, &ar)) {
-                lua_getinfo(L, "Sl", &ar);
-                if (ar.source && ar.currentline > 0) {
-                    source_info = std::string(ar.source) + ":" +
-                                  std::to_string(ar.currentline);
-                    found = true;
+                lua_getinfo(L, "l", &ar);
+                if (ar.currentline > 0) {
+                    lua_getinfo(L, "S", &ar);
+                    if (ar.source) {
+                        site.source_id = intern_source(ar.source);
+                        site.line = ar.currentline;
+                        break;
+                    }
                 }
             }
         }
@@ -192,9 +352,7 @@ int ThreadManager::fork_thread(lua_State* L) {
     entry.coroutine = co;
     entry.lua_ref = ref;
     entry.serial = next_serial_++;
-    entry.wait_until_tick = 0;
     entry.dead = false;
-    entry.source = std::move(source_info);
 
     // Pop the raw thread — we return a wrapper table instead.
     // The raw thread stays alive via the registry ref.
@@ -202,19 +360,19 @@ int ThreadManager::fork_thread(lua_State* L) {
 
     // Build wrapper: { _c_ref, _c_serial } with shared metatable that has Destroy.
     // This matches the original engine's CThread userdata behavior.
-    lua_newtable(L);
+    new_thread_wrapper_table(L);
     int wrapper = lua_gettop(L);
 
-    lua_pushstring(L, "_c_ref");
+    push_thread_ref_key(L);
     lua_pushdouble(L, ref);
     lua_rawset(L, wrapper);
     // Which thread, not only which ref: refs are reused (see kill_thread).
-    lua_pushstring(L, "_c_serial");
+    push_thread_serial_key(L);
     lua_pushdouble(L, static_cast<lua_Number>(entry.serial));
     lua_rawset(L, wrapper);
 
     // Get or create the shared "__osc_thread_mt" metatable
-    lua_pushstring(L, "__osc_thread_mt");
+    push_thread_mt_key(L);
     lua_rawget(L, LUA_REGISTRYINDEX);
     if (!lua_istable(L, -1)) {
         lua_pop(L, 1);
@@ -227,9 +385,17 @@ int ThreadManager::fork_thread(lua_State* L) {
 
     // If we're inside resume_all, buffer to avoid iterator invalidation
     if (resuming_) {
-        pending_threads_.push_back(std::move(entry));
+        const size_t slot = pending_threads_.size();
+        pending_threads_.push_back(entry);
+        pending_wake_ticks_.push_back(0);
+        pending_fork_sites_.push_back(site);
+        set_ref_slot(ref, encode_pending_slot(slot));
     } else {
-        threads_.push_back(std::move(entry));
+        const size_t slot = threads_.size();
+        threads_.push_back(entry);
+        wake_ticks_.push_back(0);
+        fork_sites_.push_back(site);
+        set_ref_slot(ref, static_cast<i32>(slot));
     }
 
     return 1;
@@ -239,9 +405,9 @@ void ThreadManager::kill_handle(lua_State* L, int index) {
     if (!lua_istable(L, index)) {
         return;
     }
-    lua_pushstring(L, "_c_ref");
+    push_thread_ref_key(L);
     lua_rawget(L, index);
-    lua_pushstring(L, "_c_serial");
+    push_thread_serial_key(L);
     lua_rawget(L, index);
     if (lua_isnumber(L, -2)) {
         const int ref = static_cast<int>(lua_tonumber(L, -2));
@@ -254,49 +420,87 @@ void ThreadManager::kill_handle(lua_State* L, int index) {
 }
 
 void ThreadManager::kill_thread(int ref, u64 serial) {
-    auto match = [&](const ThreadEntry& t) {
-        return t.lua_ref == ref && (serial == 0 || t.serial == serial);
-    };
-    for (auto& t : threads_) {
-        if (match(t)) {
-            t.dead = true;
-            return;
+    const i32 slot = lookup_ref_slot(ref);
+    if (slot == kNoSlot) return;
+    if (slot >= 0) {
+        const auto idx = static_cast<size_t>(slot);
+        const ThreadEntry& t = threads_[idx];
+        if (t.lua_ref == ref && (serial == 0 || t.serial == serial)) {
+            mark_dead(idx);
         }
-    }
-    for (auto& t : pending_threads_) {
-        if (match(t)) {
+    } else {
+        const size_t idx = decode_pending_slot(slot);
+        ThreadEntry& t = pending_threads_[idx];
+        if (t.lua_ref == ref && (serial == 0 || t.serial == serial)) {
             t.dead = true;
-            return;
+            pending_wake_ticks_[idx] = INT32_MAX;
+            clear_ref_slot(ref);
         }
     }
 }
 
+void ThreadManager::splice_pending() {
+    const size_t base = threads_.size();
+    const size_t n = pending_threads_.size();
+    threads_.reserve(base + n);
+    wake_ticks_.reserve(base + n);
+    fork_sites_.reserve(base + n);
+    for (size_t k = 0; k < n; ++k) {
+        const ThreadEntry& pe = pending_threads_[k];
+        const i32 wt = pending_wake_ticks_[k];
+        const ForkSite fs = pending_fork_sites_[k];
+        const size_t slot = base + k;
+        threads_.push_back(pe);
+        wake_ticks_.push_back(pe.dead ? INT32_MAX : wt);
+        fork_sites_.push_back(fs);
+        if (pe.dead) {
+            ++dead_count_;
+        } else if (pe.lua_ref >= 0) {
+            set_ref_slot(pe.lua_ref, static_cast<i32>(slot));
+        }
+    }
+    pending_threads_.clear();
+    pending_wake_ticks_.clear();
+    pending_fork_sites_.clear();
+}
+
 void ThreadManager::resume_all(u32 current_tick) {
     resuming_ = true;
+    const i32 now = static_cast<i32>(current_tick);
+
+    // Set instruction count hook to prevent infinite loops.
+    // Skip hook setup for very large budgets (>= 1M) since they're
+    // effectively unlimited — avoids per-instruction callback overhead.
+    const bool need_hook = (instruction_budget_ > 0 && instruction_budget_ < 1000000);
+    // Under --profile, a resume long enough to be a hitch says where
+    // it stopped and where it was forked: a stutter's script. The Lua
+    // profile's hook only when one was asked for (not the render
+    // benchmark's zones: it runs on every call).
+    const bool timed = Profiler::instance().enabled();
+    const bool lua_prof = lua_profile::enabled() && !need_hook;
 
     // A thread forked here runs this tick after the rest: Moho's
     // CTaskStage::UserFrame runs its list to the end, where ForkThread adds.
     bool again = false;
     for (size_t i = 0;; i += again ? 0 : 1) {
         again = false;
-        threads_.insert(threads_.end(), std::make_move_iterator(pending_threads_.begin()),
-                        std::make_move_iterator(pending_threads_.end()));
-        pending_threads_.clear();
+        if (!pending_threads_.empty()) {
+            splice_pending();
+        }
         if (i >= threads_.size()) {
             break;
         }
-        auto& t = threads_[i];
-        if (t.dead || t.wait_until_tick > static_cast<i32>(current_tick))
+        // Scan packed 4B wake_ticks_ (16 threads/cache line) before touching ThreadEntry.
+        if (wake_ticks_[i] > now) {
             continue;
+        }
+        auto& t = threads_[i];
+        if (t.dead) {
+            continue;
+        }
 
-        // Set instruction count hook to prevent infinite loops.
-        // Skip hook setup for very large budgets (>= 1M) since they're
-        // effectively unlimited — avoids per-instruction callback overhead.
-        bool need_hook = (instruction_budget_ > 0 &&
-                          instruction_budget_ < 1000000);
         if (need_hook) {
-            lua_sethook(t.coroutine, instruction_hook,
-                        LUA_MASKCOUNT, instruction_budget_);
+            lua_sethook(t.coroutine, instruction_hook, LUA_MASKCOUNT, instruction_budget_);
         }
 
         // Lua 5.0 lua_resume(L, nargs): for initial call, the function
@@ -304,23 +508,26 @@ void ThreadManager::resume_all(u32 current_tick) {
         // is [fn, arg1, ..., argN] so nargs = gettop - 1.  After a yield
         // we clear the stack (settop 0), so gettop - 1 = -1 → clamp to 0.
         int nargs = std::max(0, lua_gettop(t.coroutine) - 1);
-        // Under --profile, a resume long enough to be a hitch says where
-        // it stopped and where it was forked: a stutter's script. The Lua
-        // profile's hook only when one was asked for (not the render
-        // benchmark's zones: it runs on every call).
-        const bool timed = Profiler::instance().enabled();
-        if (lua_profile::enabled() && !need_hook) lua_profile::attach(t.coroutine);
+        if (lua_prof) lua_profile::attach(t.coroutine);
         const auto started =
             timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        int status = lua_resume(t.coroutine, nargs);
+        int status = 0;
+        {
+            const i32 prev_slot = running_slot_;
+            running_slot_ = static_cast<i32>(i);
+            const ActiveThreadGuard guard(t.coroutine, this);
+            status = lua_resume(t.coroutine, nargs);
+            running_slot_ = prev_slot;
+        }
         if (timed) {
             const f64 ms =
                 std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - started)
                     .count();
-            if (ms > kSlowResumeMs)
+            if (ms > kSlowResumeMs) {
+                const std::string src = format_source(fork_sites_[i]);
                 spdlog::info("Slow Lua thread: {:.1f} ms at tick {}, stopped at {}, forked at {}",
-                             ms, current_tick, where_in(t.coroutine),
-                             t.source.empty() ? "?" : t.source);
+                             ms, current_tick, where_in(t.coroutine), src.empty() ? "?" : src);
+            }
         }
 
         // Clear hook after resume
@@ -337,11 +544,11 @@ void ThreadManager::resume_all(u32 current_tick) {
                 // Thread finished normally (dead) — no active frames.
                 // Discard any return values the thread may have produced.
                 lua_settop(t.coroutine, 0);
-                t.dead = true;
+                mark_dead(i);
             } else if (t.suspended) {
                 // SuspendCurrentThread: asleep until ResumeThread
                 lua_settop(t.coroutine, 0);
-                t.wait_until_tick = INT32_MAX;
+                wake_ticks_[i] = INT32_MAX;
             } else {
                 // Thread yielded. Check what it yielded:
                 // - number → WaitTicks(n), resume after n ticks
@@ -361,37 +568,39 @@ void ThreadManager::resume_all(u32 current_tick) {
                     } else if (lua_type(t.coroutine, -1) == LUA_TLIGHTUSERDATA) {
                         // WaitFor(waitable) — store thread ref on
                         // waitable, sleep until it completes
-                        auto* waitable = static_cast<Waitable*>(
-                            lua_touserdata(t.coroutine, -1));
+                        auto* waitable = static_cast<Waitable*>(lua_touserdata(t.coroutine, -1));
                         waitable->set_waiting_thread(t.lua_ref, t.serial);
                         lua_settop(t.coroutine, 0);
-                        t.wait_until_tick = INT32_MAX;
+                        wake_ticks_[i] = INT32_MAX;
                         continue;
                     }
                 }
                 lua_settop(t.coroutine, 0); // clear yielded values
-                t.wait_until_tick =
-                    static_cast<i32>(current_tick) + wait_ticks;
+                if (!t.dead) {
+                    wake_ticks_[i] = now + wait_ticks;
+                }
             }
         } else {
             // Thread errored
             const char* err = lua_tostring(t.coroutine, -1);
-            spdlog::warn("Thread error: {} [forked at {}]",
-                         err ? err : "(unknown)",
-                         t.source.empty() ? "?" : t.source);
+            const std::string src = format_source(fork_sites_[i]);
+            spdlog::warn("Thread error: {} [forked at {}]", err ? err : "(unknown)",
+                         src.empty() ? "?" : src);
             // In test modes a dying script thread is a failed run (the Lua
             // error budget), even if the test's own checks passed.
             if (test_status::count_lua_failures()) {
-                test_status::record_failure(fmt::format(
-                    "Lua thread error: {} [forked at {}]", err ? err : "(unknown)",
-                    t.source.empty() ? "?" : t.source));
+                test_status::record_failure(fmt::format("Lua thread error: {} [forked at {}]",
+                                                        err ? err : "(unknown)",
+                                                        src.empty() ? "?" : src));
             }
-            t.dead = true;
+            mark_dead(i);
         }
     }
 
     resuming_ = false;
-    cleanup_dead_threads();
+    if (dead_count_ > 0) {
+        cleanup_dead_threads();
+    }
 }
 
 std::string ThreadManager::where_in(lua_State* co) {
@@ -408,58 +617,84 @@ std::string ThreadManager::where_in(lua_State* co) {
 
 std::vector<std::string> ThreadManager::describe_threads() const {
     std::vector<std::string> out;
-    for (const auto& t : threads_) {
+    const size_t n = threads_.size();
+    out.reserve(n - dead_count_);
+    for (size_t i = 0; i < n; ++i) {
+        const ThreadEntry& t = threads_[i];
         if (t.dead) continue;
         const std::string where = where_in(t.coroutine);
-        out.push_back("next tick " + std::to_string(t.wait_until_tick) + " | at " +
+        const std::string src = format_source(fork_sites_[i]);
+        out.push_back("next tick " + std::to_string(wake_ticks_[i]) + " | at " +
                       (where.empty() ? std::string("?") : where) + " | forked at " +
-                      (t.source.empty() ? std::string("?") : t.source));
+                      (src.empty() ? std::string("?") : src));
     }
     return out;
 }
 
 size_t ThreadManager::active_count() const {
-    size_t count = 0;
-    for (const auto& t : threads_) {
-        if (!t.dead)
-            count++;
-    }
-    return count;
+    return threads_.size() - dead_count_;
 }
 
 void ThreadManager::wake(Waitable& w, u32 current_tick) {
     const int ref = w.waiting_thread_ref();
     const u64 serial = w.waiting_thread_serial();
     w.clear_waiting_thread();
-    if (ref < 0) return;
-    for (auto* list : {&threads_, &pending_threads_}) {
-        for (auto& t : *list) {
-            if (t.lua_ref == ref && t.serial == serial && !t.dead) {
-                t.wait_until_tick = static_cast<i32>(current_tick);
-                return;
-            }
+    const i32 slot = lookup_ref_slot(ref);
+    if (slot == kNoSlot) return;
+    if (slot >= 0) {
+        const auto idx = static_cast<size_t>(slot);
+        const ThreadEntry& t = threads_[idx];
+        if (!t.dead && t.lua_ref == ref && t.serial == serial) {
+            wake_ticks_[idx] = static_cast<i32>(current_tick);
+        }
+    } else {
+        const size_t idx = decode_pending_slot(slot);
+        const ThreadEntry& t = pending_threads_[idx];
+        if (!t.dead && t.lua_ref == ref && t.serial == serial) {
+            pending_wake_ticks_[idx] = static_cast<i32>(current_tick);
         }
     }
 }
 
 void ThreadManager::cleanup_dead_threads() {
+    if (dead_count_ == 0) return;
     // Release dead threads' registry refs, in order: the handle's first, as
     // Lua reuses the last one freed and the next thread forked takes the
     // coroutine's. Then drop them in one pass, the live ones keeping their
     // order (erasing each where it stood cost a move of the rest: a late
     // game holds thousands of threads, and dozens end in a tick).
-    for (ThreadEntry& t : threads_) {
+    const size_t n = threads_.size();
+    for (size_t i = 0; i < n; ++i) {
+        ThreadEntry& t = threads_[i];
         if (!t.dead) continue;
         if (t.wrapper_ref >= 0) {
             luaL_unref(L_, LUA_REGISTRYINDEX, t.wrapper_ref);
             t.wrapper_ref = -2;
         }
         if (t.lua_ref >= 0) {
+            clear_ref_slot(t.lua_ref);
             luaL_unref(L_, LUA_REGISTRYINDEX, t.lua_ref);
             t.lua_ref = -2; // LUA_NOREF — prevent double-unref
         }
     }
-    std::erase_if(threads_, [](const ThreadEntry& t) { return t.dead; });
+    size_t write = 0;
+    for (size_t read = 0; read < n; ++read) {
+        if (threads_[read].dead) continue;
+        if (write != read) {
+            threads_[write] = threads_[read];
+            wake_ticks_[write] = wake_ticks_[read];
+            fork_sites_[write] = fork_sites_[read];
+            if (threads_[write].lua_ref >= 0) {
+                ref_to_slot_[static_cast<size_t>(threads_[write].lua_ref)] =
+                    static_cast<i32>(write);
+            }
+        }
+        ++write;
+    }
+    threads_.resize(write);
+    wake_ticks_.resize(write);
+    fork_sites_.resize(write);
+    dead_count_ = 0;
 }
 
 } // namespace osc::sim

@@ -1,7 +1,29 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include "blueprints/blueprint_store.hpp"
+#include "lua/lua_state.hpp"
+#include "lua/moho_bindings.hpp"
+#include "lua/sim_bindings.hpp"
+#include "map/heightmap.hpp"
+#include "map/terrain.hpp"
+#include "sim/army_brain.hpp"
 #include "sim/platoon.hpp"
+#include "sim/saved_game.hpp"
+#include "sim/sim_snapshot.hpp"
+#include "sim/sim_state.hpp"
+#include "sim/unit.hpp"
 
+extern "C" {
+#include <lauxlib.h>
+#include <lua.h>
+}
+
+#include <memory>
+#include <string>
+#include <vector>
+
+using osc::sim::ArmyBrain;
+using osc::sim::EntityId;
 using osc::sim::Platoon;
 
 TEST_CASE("Platoon squads: Moho's classes read in any case", "[sim][platoon]") {
@@ -33,4 +55,233 @@ TEST_CASE("Platoon squads: a unit is in its squad by class, else by name", "[sim
     CHECK_FALSE(p.in_squad(eid(2), "Unassigned"));
     CHECK(p.in_squad(eid(3), "unassigned"));
     CHECK_FALSE(p.in_squad(eid(3), "Scout"));
+    CHECK(p.unit_squad_class(eid(1)) == 5);
+    CHECK(p.unit_squad_class(eid(2)) == -1);
+    CHECK(p.unit_squad_class(eid(3)) == 0);
+}
+
+TEST_CASE("Platoon FlatUnitSet, batch remove_units, and ArmyBrain O(1) ownership index keep exact "
+          "unit order",
+          "[sim][platoon]") {
+    const auto eid = [](osc::u32 n) { return EntityId::of(n, 1); };
+    ArmyBrain brain;
+    Platoon* pool = brain.create_platoon("ArmyPool");
+    pool->set_unique_name("ArmyPool");
+    CHECK(brain.army_pool() == pool);
+    CHECK(brain.find_platoon_by_name("armypool") == pool);
+
+    // Populate 200 units (past FlatUnitSet activation threshold) and verify duplicate add is no-op.
+    std::vector<EntityId> all_ids;
+    all_ids.reserve(200);
+    for (osc::u32 i = 1; i <= 200; ++i) {
+        const EntityId id = eid(i);
+        all_ids.push_back(id);
+        pool->add_unit(id);
+    }
+    pool->add_unit(eid(42));
+    REQUIRE(pool->unit_ids() == all_ids);
+    for (EntityId id : all_ids) {
+        REQUIRE(pool->has_unit(id));
+        REQUIRE(brain.find_unit_platoon(id) == pool);
+    }
+
+    // FormPlatoon order: add to new platoon FIRST, then batch remove_units from pool.
+    Platoon* strike = brain.create_platoon("Strike");
+    strike->set_unique_name("StrikeOne");
+    CHECK(brain.find_platoon_by_name("strikeone") == strike);
+    std::vector<EntityId> batch;
+    std::vector<EntityId> remaining;
+    batch.reserve(40);
+    remaining.reserve(160);
+    for (osc::u32 i = 1; i <= 200; ++i) {
+        const EntityId id = eid(i);
+        if (i % 5 == 0) {
+            strike->add_unit(id);
+            strike->set_unit_squad(id, "Attack");
+            batch.push_back(id);
+        } else {
+            remaining.push_back(id);
+        }
+    }
+    pool->remove_units(batch);
+
+    CHECK(pool->unit_ids() == remaining);
+    CHECK(strike->unit_ids() == batch);
+    for (EntityId id : batch) {
+        CHECK_FALSE(pool->has_unit(id));
+        CHECK(strike->has_unit(id));
+        CHECK(strike->unit_squad_class(id) == 1);
+        CHECK(brain.find_unit_platoon(id) == strike);
+    }
+    for (EntityId id : remaining) {
+        CHECK(pool->has_unit(id));
+        CHECK(brain.find_unit_platoon(id) == pool);
+    }
+
+    // Single remove_unit_from_other_platoons + re-add after tombstone + destroy_platoon cleanup.
+    Platoon* guard = brain.create_platoon("Guard");
+    brain.remove_unit_from_other_platoons(eid(10), guard);
+    guard->add_unit(eid(10));
+    CHECK_FALSE(strike->has_unit(eid(10)));
+    CHECK(brain.find_unit_platoon(eid(10)) == guard);
+
+    // Re-add a previously removed unit back to pool to exercise tombstone reclaim.
+    pool->add_unit(eid(5));
+    CHECK(pool->has_unit(eid(5)));
+    CHECK(brain.find_unit_platoon(eid(5)) == pool);
+
+    brain.destroy_platoon(strike);
+    CHECK(brain.find_platoon_by_name("StrikeOne") == nullptr);
+    CHECK(brain.find_unit_platoon(eid(5)) == pool);     // moved to pool before destroy -> intact
+    CHECK(brain.find_unit_platoon(eid(10)) == guard);   // moved to guard before destroy -> intact
+    CHECK(brain.find_unit_platoon(eid(15)) == nullptr); // still in strike -> cleared
+
+    guard->clear_units();
+    CHECK(guard->unit_ids().empty());
+    CHECK(brain.find_unit_platoon(eid(10)) == nullptr);
+    CHECK(brain.live_platoons().size() == 2); // pool and guard
+}
+
+TEST_CASE("FormPlatoon, CanFormPlatoon, clean_up_platoons, and snapshot load preserve exact order "
+          "and rebuild indexes",
+          "[sim][platoon][snapshot]") {
+    const auto make_terrain = [] {
+        std::vector<osc::u16> heights(65 * 65, 1280);
+        osc::map::Heightmap hm(64, 64, 1.0f / 128.0f, std::move(heights));
+        return std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false);
+    };
+    osc::sim::GameSetup game;
+    game.scenario = "/maps/test/test_scenario.lua";
+    game.seed = 23;
+
+    const auto init_world = [&](osc::lua::LuaState& state, osc::blueprints::BlueprintStore& store,
+                                osc::sim::SimState& sim) {
+        osc::lua::register_moho_bindings(state, sim);
+        osc::lua::register_sim_bindings(state, sim);
+        sim.set_terrain(make_terrain());
+        sim.add_army("ARMY_1", "ARMY_1");
+        sim.set_game_setup(game);
+        sim.set_victory_condition("sandbox");
+        lua_State* L = state.raw();
+        REQUIRE(
+            state
+                .do_string("return {BlueprintId = 'tank', Categories = {'LAND', 'MOBILE'},"
+                           " Defense = {MaxHealth = 100}, SizeX = 0.8, SizeY = 0.5, SizeZ = 0.8,"
+                           " Footprint = {SizeX = 1, SizeZ = 1},"
+                           " Physics = {MotionType = 'RULEUMT_Land', MaxSpeed = 4}}")
+                .ok());
+        store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+        lua_pop(L, 1);
+        store.expose_to_lua(L);
+        REQUIRE(state
+                    .do_string("Plain = setmetatable({}, {__index = moho.unit_methods})"
+                               " Plain.__index = Plain")
+                    .ok());
+        lua_pushstring(L, "__osc_unit_script_classes");
+        lua_newtable(L);
+        lua_pushstring(L, "tank");
+        lua_getglobal(L, "Plain");
+        lua_rawset(L, -3);
+        lua_rawset(L, LUA_REGISTRYINDEX);
+        // Bind ARMY_1 brain table with moho.aibrain_methods metatable.
+        lua_newtable(L);
+        lua_pushstring(L, "_c_object");
+        lua_pushlightuserdata(L, sim.get_army(0));
+        lua_rawset(L, -3);
+        lua_newtable(L);
+        lua_pushstring(L, "__index");
+        lua_getglobal(L, "moho");
+        lua_pushstring(L, "aibrain_methods");
+        lua_rawget(L, -2);
+        lua_remove(L, -2);
+        lua_rawset(L, -3);
+        lua_setmetatable(L, -2);
+        lua_pushvalue(L, -1);
+        sim.get_army(0)->set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
+        lua_setglobal(L, "brain");
+        lua_settop(L, 0);
+    };
+
+    osc::lua::LuaState state;
+    osc::blueprints::BlueprintStore store{state.raw()};
+    osc::sim::SimState sim{state.raw(), &store};
+    init_world(state, store, sim);
+    sim.set_recording(true);
+
+    // Create ArmyPool via Lua, spawn 30 tanks into it, test CanFormPlatoon + FormPlatoon.
+    const auto ran = state.do_string(R"(
+        pool = brain:MakePlatoon('ArmyPool', '')
+        pool:UniquelyNamePlatoon('ArmyPool')
+        for i = 1, 30 do
+            CreateUnit('tank', 1, 10 + (i - 1) * 1.2, 10, 20)
+        end
+        cat_land = { __name = 'LAND' }
+        tmpl = {'Strike', 'PlanA', {cat_land, 5, 10, 'Attack', 'AttackFormation'},
+                                    {cat_land, 0, 8, 'Guard', 'None'}}
+        can_form = pool:CanFormPlatoon(tmpl, 1)
+        zero_only = {'Empty', '', {cat_land, 0, 5, 'Attack', 'None'}}
+        can_zero = pool:CanFormPlatoon(zero_only, 1)
+        assert(can_form == true)
+        assert(can_zero == true)
+        p = pool:FormPlatoon(tmpl, 1)
+        p:DisbandOnIdle()
+    )");
+    INFO((ran.ok() ? std::string() : ran.error().message));
+    REQUIRE(ran.ok());
+    lua_settop(state.raw(), 0);
+
+    ArmyBrain* army = sim.get_army(0);
+    REQUIRE(army != nullptr);
+    Platoon* pool = army->army_pool();
+    REQUIRE(pool != nullptr);
+    CHECK(pool->unit_ids().size() == 12); // 30 - 10 - 8
+    REQUIRE(army->live_platoons().size() == 2);
+    Platoon* formed = army->live_platoons()[1];
+    CHECK(formed->unit_ids().size() == 18);
+    for (size_t i = 0; i < formed->unit_ids().size(); ++i) {
+        const EntityId id = formed->unit_ids()[i];
+        CHECK(army->find_unit_platoon(id) == formed);
+        CHECK(formed->unit_squad_class(id) == (i < 10 ? 1 : 3)); // 10 Attack, 8 Guard
+    }
+    for (EntityId id : pool->unit_ids()) {
+        CHECK(army->find_unit_platoon(id) == pool);
+    }
+
+    // Snapshot save & load BEFORE clean_up_platoons disbands the idle platoon.
+    const osc::sim::SavedGame save = osc::sim::save_game(sim, "platoons");
+    REQUIRE_FALSE(save.snapshot.empty());
+
+    osc::lua::LuaState state2;
+    osc::blueprints::BlueprintStore store2{state2.raw()};
+    osc::sim::SimState restored{state2.raw(), &store2};
+    init_world(state2, store2, restored);
+    const std::string err = osc::sim::load_snapshot(restored, save.snapshot);
+    INFO(err);
+    REQUIRE(err.empty());
+
+    ArmyBrain* army2 = restored.get_army(0);
+    REQUIRE(army2 != nullptr);
+    REQUIRE(army2->army_pool() != nullptr);
+    CHECK(army2->army_pool()->unit_ids() == pool->unit_ids());
+    REQUIRE(army2->live_platoons().size() == 2);
+    Platoon* formed2 = army2->live_platoons()[1];
+    CHECK(formed2->unit_ids() == formed->unit_ids());
+    for (size_t i = 0; i < formed2->unit_ids().size(); ++i) {
+        const EntityId id = formed2->unit_ids()[i];
+        CHECK(army2->find_unit_platoon(id) == formed2);
+        CHECK(formed2->unit_squad_class(id) == (i < 10 ? 1 : 3));
+    }
+
+    // Tick both sims: clean_up_platoons disbands the idle platoon and returns units to ArmyPool.
+    sim.tick();
+    restored.tick();
+    CHECK(army->live_platoons().size() == 1);
+    CHECK(army2->live_platoons().size() == 1);
+    CHECK(army->army_pool()->unit_ids().size() == 30);
+    CHECK(army2->army_pool()->unit_ids() == army->army_pool()->unit_ids());
+    for (EntityId id : army2->army_pool()->unit_ids()) {
+        CHECK(army2->find_unit_platoon(id) == army2->army_pool());
+        CHECK(army2->army_pool()->unit_squad_class(id) == 0);
+    }
+    CHECK(restored.compute_sync_checksum() == sim.compute_sync_checksum());
 }
