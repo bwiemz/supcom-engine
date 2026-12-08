@@ -166,12 +166,23 @@ public:
     u8 terrain_type(f32 x, f32 z) const;
     /// Which terrain types no footprint stands on (/lua/TerrainTypes.lua's
     /// Blocking, by TypeCode: retail's Dirt09 and Lava01).
-    void set_blocking_types(const std::array<bool, 256>& blocking) { blocking_ = blocking; }
+    void set_blocking_types(const std::array<bool, 256>& blocking) {
+        blocking_ = blocking;
+        stamp_ = next_stamp();
+    }
     /// Moho's STIMap::IsBlockingTerrain: map cell (x, z) is blocked -- the
     /// map's last row and column (and beyond), or a cell of a blocking type.
     bool is_blocking_cell(i32 x, i32 z) const;
 
+    /// Changes whenever what a footprint stands on does (the heights, the terrain types or which
+    /// block): unique in the process, so a search kept with it (PrepareMoveMemo) knows when to
+    /// look again. A copy keeps its source's until either changes.
+    u64 stamp() const { return stamp_; }
+
 private:
+    static u64 next_stamp();
+
+
     Heightmap heightmap_;
     std::vector<Flattening> flattenings_;
     u32 flattenings_resets_ = 0;
@@ -193,6 +204,7 @@ private:
     f32 water_deep_elevation_ = 0.0f;
     ScmapSky sky_;
     ScmapCartographic cartographic_;
+    u64 stamp_ = next_stamp();
 };
 
 } // namespace osc::map

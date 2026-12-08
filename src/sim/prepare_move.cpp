@@ -31,10 +31,52 @@ blueprints::Footprint move_footprint(const Unit& unit, const map::Terrain& map,
     return fp;
 }
 
+namespace {
+
+/// The nearest of `found` to the unit (the first on a tie), into `dest`.
+void take_nearest(const Unit& unit, const std::vector<Vector3>& found, Vector3& dest) {
+    const Vector3 at = unit.position();
+    f32 best = std::numeric_limits<f32>::infinity();
+    for (const Vector3& p : found) {
+        const f32 dx = p.x - at.x;
+        const f32 dz = p.z - at.z;
+        if (const f32 d = dx * dx + dz * dz; d < best) {
+            best = d;
+            dest.x = p.x;
+            dest.z = p.z;
+        }
+    }
+}
+
+} // namespace
+
 bool prepare_move(const Unit& unit, const map::Terrain& map, const OccupancyGrid& grid,
                   const OccupancyRect& bounds, Vector3& dest, i32 step,
-                  const MoveExclusion* exclude, const MoveTests& tests) {
+                  const MoveExclusion* exclude, const MoveTests& tests, PrepareMoveMemo* memo) {
     const blueprints::Footprint fp = move_footprint(unit, map, dest);
+    const bool on_water = unit.layer() == "Water";
+    if (exclude || tests.reservations || tests.units) memo = nullptr;
+    if (memo && memo->set && memo->dest_x == dest.x && memo->dest_z == dest.z && memo->fp == fp &&
+        memo->on_water == on_water && memo->bounds == bounds && memo->step == step &&
+        memo->terrain_stamp == map.stamp() && memo->grid_stamp == grid.stamp()) {
+        if (memo->fits) return true;
+        if (memo->found.empty()) return false;
+        take_nearest(unit, memo->found, dest);
+        return true;
+    }
+    if (memo) {
+        memo->set = true;
+        memo->dest_x = dest.x;
+        memo->dest_z = dest.z;
+        memo->fp = fp;
+        memo->on_water = on_water;
+        memo->bounds = bounds;
+        memo->step = step;
+        memo->terrain_stamp = map.stamp();
+        memo->grid_stamp = grid.stamp();
+        memo->fits = false;
+        memo->found.clear();
+    }
     const i32 side = std::max<i32>(std::max(fp.size_x, fp.size_z), 1);
     const f32 hx = static_cast<f32>(fp.size_x) * 0.5f;
     const f32 hz = static_cast<f32>(fp.size_z) * 0.5f;
@@ -56,7 +98,7 @@ bool prepare_move(const Unit& unit, const map::Terrain& map, const OccupancyGrid
             wx + border > static_cast<f32>(bounds.x1) || wz + border > static_cast<f32>(bounds.z1))
             return false;
         u8 caps = map_caps(fp, map, x, z);
-        if (unit.layer() == "Water") caps = static_cast<u8>(caps & ~oc::kSub);
+        if (on_water) caps = static_cast<u8>(caps & ~oc::kSub);
         if (footprint_fits(fp, map, grid, x, z, caps) == 0) return false;
         if (tests.reservations &&
             grid.reserved_any({x, z, x + fp.size_x, z + fp.size_z}, unit.reserved_ground())) {
@@ -71,9 +113,13 @@ bool prepare_move(const Unit& unit, const map::Terrain& map, const OccupancyGrid
     const OccupancyRect start = footprint_rect(fp, dest.x, dest.z);
     const i32 sx = start.x0;
     const i32 sz = start.z0;
-    if (valid(sx, sz, dest.x, dest.z)) return true;
+    if (valid(sx, sz, dest.x, dest.z)) {
+        if (memo) memo->fits = true;
+        return true;
+    }
     if (step <= 0) step = side * 2;
-    std::vector<Vector3> found;
+    std::vector<Vector3> local;
+    std::vector<Vector3>& found = memo ? memo->found : local;
     int looked = 0;
     for (i32 ring = 1;; ++ring) {
         for (i32 rx = -ring; rx <= ring; ++rx) {
@@ -90,17 +136,7 @@ bool prepare_move(const Unit& unit, const map::Terrain& map, const OccupancyGrid
         if (!found.empty()) break;
         if (looked >= 900) return false;
     }
-    const Vector3 at = unit.position();
-    f32 best = std::numeric_limits<f32>::infinity();
-    for (const Vector3& p : found) {
-        const f32 dx = p.x - at.x;
-        const f32 dz = p.z - at.z;
-        if (const f32 d = dx * dx + dz * dz; d < best) {
-            best = d;
-            dest.x = p.x;
-            dest.z = p.z;
-        }
-    }
+    take_nearest(unit, found, dest);
     return true;
 }
 

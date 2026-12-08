@@ -23,6 +23,8 @@ struct OccupancyRect {
     i32 z0 = 0;
     i32 x1 = 0;
     i32 z1 = 0;
+
+    bool operator==(const OccupancyRect&) const = default;
 };
 
 /// Moho's SFootprint::ToCellPos: the cell a footprint centred at (wx, wz)
@@ -70,7 +72,13 @@ public:
     void reserve(const OccupancyRect& r, bool reserved) { set(reserved_, r, reserved); }
     bool reserved_any(const OccupancyRect& r, const OccupancyRect& own = {}) const;
 
+    /// Changes with every write to the grid: unique in the process, so a search kept with it
+    /// (PrepareMoveMemo) knows when to look again. A copy keeps its source's until either changes.
+    u64 stamp() const { return stamp_; }
+
 private:
+    static u64 next_stamp();
+
     bool any(const std::vector<u8>& cells, const OccupancyRect& r) const;
     void set(std::vector<u8>& cells, const OccupancyRect& r, bool occupied);
 
@@ -79,6 +87,7 @@ private:
     std::vector<u8> ground_;
     std::vector<u8> water_;
     std::vector<u8> reserved_;
+    u64 stamp_ = next_stamp();
 };
 
 /// The caps a footprint at cell `x0, z0` has from the map alone: Moho's

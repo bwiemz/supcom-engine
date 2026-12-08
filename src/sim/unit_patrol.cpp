@@ -44,12 +44,12 @@ struct PatrolBox {
         registry.for_each_in_rect(center.x - reach_x, center.z - reach_z, center.x + reach_x,
                                   center.z + reach_z, units_only, std::forward<F>(fn));
     }
-    /// The live units in its bounds, in id order (from the grid of units).
-    std::vector<Entity*> units(const EntityRegistry& registry) const {
+    /// Within its bounds, the rectangle about it, as EntityRegistry::units_in_rect tests a unit.
+    bool in_bounds(const Vector3& p) const {
         const f32 reach_x = std::fabs(along_z) * half_width + std::fabs(along_x) * half_length;
         const f32 reach_z = std::fabs(along_x) * half_width + std::fabs(along_z) * half_length;
-        return registry.units_in_rect(center.x - reach_x, center.z - reach_z, center.x + reach_x,
-                                      center.z + reach_z);
+        return p.x >= center.x - reach_x && p.x <= center.x + reach_x &&
+               p.z >= center.z - reach_z && p.z <= center.z + reach_z;
     }
 };
 
@@ -148,10 +148,15 @@ Entity* Unit::best_enemy(const std::vector<Entity*>& candidates, f32 range, SimC
 
 Entity* Unit::find_patrol_target(const UnitCommand& cmd, SimContext& ctx) {
     const PatrolBox box = patrol_box(*this, cmd);
+    // The box runs the whole leg, often across the map, but find_best_enemy takes no unit
+    // farther than the scan radius from this one. Gathering by that radius (the same squared
+    // distance test), then the box's bounds and the box, gives the candidates the leg's box
+    // gave and find_best_enemy kept, in the same id order.
+    const f32 radius = guard_scan_radius();
     std::vector<Entity*> candidates;
-    for (Entity* e : box.units(ctx.registry))
-        if (box.contains(e->position())) candidates.push_back(e);
-    return best_enemy(candidates, guard_scan_radius(), ctx);
+    for (Entity* e : ctx.registry.units_in_radius(position().x, position().z, std::fabs(radius)))
+        if (box.in_bounds(e->position()) && box.contains(e->position())) candidates.push_back(e);
+    return best_enemy(candidates, radius, ctx);
 }
 
 Entity* Unit::find_patrol_work(const UnitCommand& cmd, SimContext& ctx) {

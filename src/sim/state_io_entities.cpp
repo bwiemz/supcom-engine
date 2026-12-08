@@ -566,6 +566,7 @@ void StateIO::save(StateWriter& w, const Navigator& n) {
     w.i32v(n.moho_square_.x1);
     w.i32v(n.moho_square_.z1);
     w.b(n.moho_square_set_);
+    // prepare_memo_: a cache of prepare_move's search, not saved (a loaded one searches again)
     save(w, n.spline_);
     w.b(n.has_spline_);
     w.b(n.waypoint_refresh_);
@@ -652,6 +653,8 @@ void StateIO::load(StateReader& r, CategoryExpr& c, int depth) {
     if (depth > 64) return r.fail("a category rule nested too deep");
     c.op_ = enum8<CategoryExpr::Op>(r);
     c.name_ = r.str();
+    // id_: interned from name_ (the ids are this process's)
+    c.id_ = c.op_ == CategoryExpr::Op::Name ? CategoryIds::intern(c.name_) : 0;
     c.operands_.resize(r.size(5));
     for (CategoryExpr& o : c.operands_) load(r, o, depth + 1);
 }

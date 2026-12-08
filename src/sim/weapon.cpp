@@ -721,6 +721,12 @@ bool Weapon::can_attack(const Entity& target, const SimState* sim, SimRandom* rn
     } else {
         return false;
     }
+    // A unit's categories as ids (a bit test a name); a projectile's as its names.
+    if (target.is_unit()) {
+        const CategoryBits& bits = static_cast<const Unit&>(target).category_bits();
+        return (restrict_only_allow.empty() || restrict_only_allow.matches(bits)) &&
+               !restrict_disallow.matches(bits);
+    }
     const auto& categories = target_categories(target);
     return (restrict_only_allow.empty() || restrict_only_allow.matches(categories)) &&
            !restrict_disallow.matches(categories);
@@ -802,12 +808,21 @@ Entity* Weapon::find_best_enemy(const Unit& owner, const std::vector<Entity*>& c
     f32 best_distance = std::numeric_limits<f32>::infinity();
     Solution best_solution = Solution::OutsideMaxRange;
     u32 best_category = kNoCategory;
+    const map::Heightmap* blockage =
+        sim && sim->terrain() && sim->con_vars().weapon_terrain_blockage_test
+            ? &sim->terrain()->heightmap()
+            : nullptr;
+    // Every test before the priorities below is a filter, with no effect on the others: the
+    // cheap ones go first (the army's knowledge is two lookups, after the allies are left out),
+    // and the terrain's line of fire (Moho's AI_TestForTerrainBlockage, up to four ray casts)
+    // last, asked only of a candidate the priorities would take. One they wouldn't take changes
+    // nothing whether or not the ground hides it, so the pick is the same.
     for (Entity* e : candidates) {
         if (!e || e->destroyed() || !e->is_unit()) {
             continue;
         }
         const auto& enemy = static_cast<const Unit&>(*e);
-        if (enemy.is_dying() || !known_to_army(owner, enemy, sim)) {
+        if (enemy.is_dying()) {
             continue;
         }
         const Vector3& pos = enemy.position();
@@ -820,6 +835,9 @@ Entity* Weapon::find_best_enemy(const Unit& owner, const std::vector<Entity*>& c
         if (sim ? !sim->is_enemy(owner.army(), enemy.army()) : enemy.army() == owner.army()) {
             continue;
         }
+        if (!known_to_army(owner, enemy, sim)) {
+            continue;
+        }
         if (owner.passes_over(enemy, sim, registry) || blacklisted(enemy.entity_id()) ||
             enemy.do_not_target() || !is_weapon_targetable(owner, enemy, sim) ||
             !can_attack(enemy, sim)) {
@@ -828,10 +846,6 @@ Entity* Weapon::find_best_enemy(const Unit& owner, const std::vector<Entity*>& c
         const Solution status = solution_status(owner, pos, dist2);
         if ((status == Solution::InsideMinRange || status == Solution::NoSolution) &&
             !(owner.is_mobile() && (auto_initiate_attack_command || slaved_to_body))) {
-            continue;
-        }
-        if (sim && sim->terrain() && sim->con_vars().weapon_terrain_blockage_test &&
-            ground_hides(owner, pos, ballistic_arc, sim->terrain()->heightmap())) {
             continue;
         }
         if (owner.need_unpack() && status != Solution::Available) {
@@ -848,10 +862,16 @@ Entity* Weapon::find_best_enemy(const Unit& owner, const std::vector<Entity*>& c
             used = use_3d ? used + 4.0f : used * 4.0f;
         }
         const bool seen = !sim || sim->los_ever(enemy, static_cast<u32>(owner.army()));
-        const auto& categories = enemy.categories();
+        const CategoryBits& categories = enemy.category_bits();
         u32 closest_seen = kNoCategory;
+        // The priorities' pick, on copies until the terrain has had its say.
+        Entity* pick = best;
+        f32 pick_distance = best_distance;
+        Solution pick_solution = best_solution;
+        u32 pick_category = best_category;
+        bool taken = false;
         for (u32 i = 0; i < target_priorities.size(); ++i) {
-            if (i > best_category || (status > best_solution && best)) {
+            if (i > pick_category || (status > pick_solution && pick)) {
                 break;
             }
             if (!target_priorities[i].matches(categories)) {
@@ -861,20 +881,28 @@ Entity* Weapon::find_best_enemy(const Unit& owner, const std::vector<Entity*>& c
                 closest_seen = i;
             }
             bool take = false;
-            if (best_category > closest_seen) {
+            if (pick_category > closest_seen) {
                 take = true;
             } else if (current) {
-                take = !(current == best || (!(best_distance > used) && current != e));
+                take = !(current == pick || (!(pick_distance > used) && current != e));
             } else {
-                take = best_distance > used;
+                take = pick_distance > used;
             }
             if (take) {
-                best_distance = used;
-                best = e;
-                best_solution = status;
-                best_category = closest_seen;
+                pick_distance = used;
+                pick = e;
+                pick_solution = status;
+                pick_category = closest_seen;
+                taken = true;
             }
         }
+        if (!taken || (blockage && ground_hides(owner, pos, ballistic_arc, *blockage))) {
+            continue;
+        }
+        best = pick;
+        best_distance = pick_distance;
+        best_solution = pick_solution;
+        best_category = pick_category;
     }
     return best;
 }
@@ -1159,8 +1187,8 @@ bool can_attack_target(const Unit& unit, const Unit& target, bool range_check) {
             continue;
         }
         if ((!w->restrict_only_allow.empty() &&
-             !w->restrict_only_allow.matches(target.categories())) ||
-            w->restrict_disallow.matches(target.categories())) {
+             !w->restrict_only_allow.matches(target.category_bits())) ||
+            w->restrict_disallow.matches(target.category_bits())) {
             continue;
         }
         if (unit.is_mobile() || !range_check || (w->min_range <= dist && dist <= w->max_range)) {

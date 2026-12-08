@@ -1,8 +1,14 @@
 #include "map/terrain.hpp"
 
 #include <algorithm>
+#include <atomic>
 
 namespace osc::map {
+
+u64 Terrain::next_stamp() {
+    static std::atomic<u64> next{0};
+    return ++next;
+}
 
 Terrain::Terrain(Heightmap heightmap, f32 water_elevation, bool has_water)
     : heightmap_(std::move(heightmap)),
@@ -70,6 +76,7 @@ std::optional<Flattening> Terrain::flatten(i32 x, i32 z, i32 size_x, i32 size_z,
     }
     heightmap_.set_rect(f.x0, f.z0, f.x1, f.z1, elevation);
     flattenings_.push_back(f);
+    stamp_ = next_stamp();
     return f;
 }
 
@@ -80,12 +87,14 @@ void Terrain::set_flattenings(std::vector<Flattening> flattenings) {
     for (const Flattening& f : flattenings_) {
         heightmap_.set_rect(f.x0, f.z0, f.x1, f.z1, f.elevation);
     }
+    stamp_ = next_stamp();
 }
 
 void Terrain::copy_deformations_from(const Terrain& source) {
     heightmap_ = source.heightmap_;
     flattenings_ = source.flattenings_;
     flattenings_resets_ = source.flattenings_resets_;
+    stamp_ = next_stamp();
 }
 
 f32 Terrain::water_ratio() const {
@@ -115,6 +124,7 @@ void Terrain::set_strata(std::vector<StratumInfo> strata,
 void Terrain::set_terrain_types(std::vector<u8> types) {
     const size_t cells = static_cast<size_t>(map_width()) * map_height();
     terrain_types_ = types.size() == cells ? std::move(types) : std::vector<u8>{};
+    stamp_ = next_stamp();
 }
 
 u8 Terrain::terrain_type(f32 x, f32 z) const {

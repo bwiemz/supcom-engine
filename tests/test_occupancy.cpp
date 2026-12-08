@@ -13,6 +13,7 @@
 #include "map/terrain.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/occupancy.hpp"
+#include "sim/prepare_move.hpp"
 #include "sim/saved_game.hpp"
 #include "sim/sim_snapshot.hpp"
 #include "sim/sim_state.hpp"
@@ -25,6 +26,7 @@ extern "C" {
 #include <array>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using osc::f32;
@@ -502,4 +504,95 @@ TEST_CASE("The starting layer: air footprints fly, a beacon floats, the rest by 
     // No water on the map: Land
     const auto dry = terrain(false);
     CHECK(is(starting_layer(oc::kLand | oc::kSeabed, false, *dry, 10.0f, 10.0f), "Land"));
+}
+
+TEST_CASE("Stamps change with every write to the grid and every change to what footprints stand "
+          "on",
+          "[occupancy][prepare_move]") {
+    OccupancyGrid grid(64, 64);
+    const auto made = grid.stamp();
+    const OccupancyGrid copy = grid;
+    CHECK(copy.stamp() == made);
+    grid.fill(oc::kLand, {1, 1, 2, 2}, true);
+    CHECK(grid.stamp() != made);
+    const auto filled = grid.stamp();
+    grid.reserve({3, 3, 4, 4}, true);
+    CHECK(grid.stamp() != filled);
+    CHECK(OccupancyGrid(64, 64).stamp() != grid.stamp());
+
+    auto t = terrain(true);
+    auto stamp = t->stamp();
+    const auto changed = [&] {
+        const bool c = t->stamp() != stamp;
+        stamp = t->stamp();
+        return c;
+    };
+    REQUIRE(t->flatten(40, 10, 2, 2, 12.0f));
+    CHECK(changed());
+    t->set_flattenings({});
+    CHECK(changed());
+    t->set_terrain_types(std::vector<u8>(64 * 64, 1));
+    CHECK(changed());
+    t->set_blocking_types({});
+    CHECK(changed());
+    CHECK(terrain(true)->stamp() != t->stamp());
+}
+
+TEST_CASE("prepare_move's memo answers as a fresh search does, and searches again once the grid "
+          "changes",
+          "[occupancy][prepare_move]") {
+    UnitWorld w;
+    REQUIRE(w.state.do_string("CreateUnit('tank', 1, 50, 10, 20)").ok());
+    osc::sim::Unit* tank = nullptr;
+    w.sim.entity_registry().for_each_unit([&](osc::sim::Entity& e) {
+        if (e.blueprint_id() == "tank") tank = static_cast<osc::sim::Unit*>(&e);
+    });
+    REQUIRE(tank);
+    const OccupancyRect bounds = w.sim.move_bounds(0);
+    osc::sim::PrepareMoveMemo memo;
+    const auto ask = [&](osc::sim::Vector3 dest, osc::sim::PrepareMoveMemo* kept) {
+        const bool ok = osc::sim::prepare_move(*tank, *w.sim.terrain(), w.sim.occupancy(), bounds,
+                                               dest, 0, nullptr, {false}, kept);
+        return std::pair{ok, dest};
+    };
+    // The memo's answer, checked against a search made afresh
+    const auto same = [&](const osc::sim::Vector3& dest) {
+        const auto fresh = ask(dest, nullptr);
+        const auto kept = ask(dest, &memo);
+        CHECK(kept.first == fresh.first);
+        CHECK(kept.second.x == fresh.second.x);
+        CHECK(kept.second.z == fresh.second.z);
+        return fresh;
+    };
+    const osc::sim::Vector3 site{40.0f, 10.0f, 10.0f};
+    // A place the tank fits: kept as asked, and asked again
+    same(site);
+    same(site);
+    CHECK(memo.fits);
+    // A power generator on it: the nearest place about it, as the memo keeps them
+    REQUIRE(w.state.do_string("pgen = CreateUnit('pgen', 1, 40, 10, 10)").ok());
+    const auto moved = same(site);
+    CHECK(moved.first);
+    CHECK((moved.second.x != site.x || moved.second.z != site.z));
+    CHECK_FALSE(memo.fits);
+    CHECK_FALSE(memo.found.empty());
+    // Asked again with the tank elsewhere: the nearest of the kept places to where it is now
+    same(site);
+    tank->set_position({44.0f, 10.0f, 14.0f});
+    same(site);
+    tank->set_position({36.0f, 10.0f, 6.0f});
+    same(site);
+    // The generator gone, the grid changed: the memo searches again, and the place is free
+    REQUIRE(w.state.do_string("moho.entity_methods.Destroy(pgen)").ok());
+    w.sim.tick();
+    const auto freed = same(site);
+    CHECK(freed.second.x == site.x);
+    CHECK(freed.second.z == site.z);
+    CHECK(memo.fits);
+    // A search with a test of its own is never kept
+    memo = {};
+    osc::sim::Vector3 dest = site;
+    osc::sim::prepare_move(*tank, *w.sim.terrain(), w.sim.occupancy(), bounds, dest, 0, nullptr,
+                           {true}, &memo);
+    CHECK_FALSE(memo.set);
 }

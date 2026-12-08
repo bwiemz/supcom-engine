@@ -3,6 +3,7 @@
 #include "map/terrain.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 
 namespace osc::sim {
@@ -58,7 +59,13 @@ bool OccupancyGrid::any(const std::vector<u8>& cells, const OccupancyRect& r) co
     return false;
 }
 
+u64 OccupancyGrid::next_stamp() {
+    static std::atomic<u64> next{0};
+    return ++next;
+}
+
 void OccupancyGrid::set(std::vector<u8>& cells, const OccupancyRect& r, bool occupied) {
+    stamp_ = next_stamp();
     const i32 x0 = std::max(r.x0, 0);
     const i32 z0 = std::max(r.z0, 0);
     const i32 x1 = std::min(r.x1, static_cast<i32>(width_));
