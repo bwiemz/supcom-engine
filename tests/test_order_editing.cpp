@@ -1215,8 +1215,10 @@ TEST_CASE("plan_formation matches brute-force assignment with ties, categories, 
         std::vector<osc::sim::FormationSlot> out;
         const int count = static_cast<int>(units.size()) - 10;
         for (int s = 1; s <= count; ++s) {
-            const osc::f32 sx = static_cast<osc::f32>((s - 1) % 20 - 10);
-            const osc::f32 sy = -static_cast<osc::f32>((s - 1) / 20);
+            const int col = (s - 1) % 20 - 10;
+            const int row = (s - 1) / 20;
+            const osc::f32 sx = static_cast<osc::f32>(col);
+            const osc::f32 sy = -static_cast<osc::f32>(row);
             const osc::f32 wx = target.x + (rx * sx + fx * sy) * scale;
             const osc::f32 wz = target.z + (rz * sx + fz * sy) * scale;
             size_t best = units.size();

@@ -480,7 +480,8 @@ std::vector<FormationSlot> plan_formation(lua_State* L, const std::vector<Format
                     }
                 }
                 if (scx + r < b.gw) {
-                    const f32 lim = b.suffix_min_x[static_cast<size_t>(scx + r)];
+                    const f32 lim =
+                        b.suffix_min_x[static_cast<size_t>(scx) + static_cast<size_t>(r)];
                     if (std::isfinite(lim)) {
                         const f32 d = slot.x < lim ? lim - slot.x : 0.0f;
                         ring_min_d2 = std::min(ring_min_d2, d * d + base_dz2);
@@ -494,7 +495,8 @@ std::vector<FormationSlot> plan_formation(lua_State* L, const std::vector<Format
                     }
                 }
                 if (scz + r < b.gh) {
-                    const f32 lim = b.suffix_min_z[static_cast<size_t>(scz + r)];
+                    const f32 lim =
+                        b.suffix_min_z[static_cast<size_t>(scz) + static_cast<size_t>(r)];
                     if (std::isfinite(lim)) {
                         const f32 d = slot.z < lim ? lim - slot.z : 0.0f;
                         ring_min_d2 = std::min(ring_min_d2, base_dx2 + d * d);

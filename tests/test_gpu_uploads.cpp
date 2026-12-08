@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -199,8 +200,12 @@ TEST_CASE("RuntimeDecalRenderer loads splats asynchronously and gathers decals i
         const auto& fresh = r.runtime_decals().decal_draws()[i];
         CHECK(fresh.first_index == incremental_draws[i].first_index);
         CHECK(fresh.index_count == incremental_draws[i].index_count);
-        CHECK(std::memcmp(fresh.u, incremental_draws[i].u.data(), sizeof(fresh.u)) == 0);
-        CHECK(std::memcmp(fresh.v, incremental_draws[i].v.data(), sizeof(fresh.v)) == 0);
+        for (size_t k = 0; k < 4; ++k) {
+            CHECK(std::bit_cast<osc::u32>(fresh.u[k]) ==
+                  std::bit_cast<osc::u32>(incremental_draws[i].u[k]));
+            CHECK(std::bit_cast<osc::u32>(fresh.v[k]) ==
+                  std::bit_cast<osc::u32>(incremental_draws[i].v[k]));
+        }
     }
 
     // 5. An earlier tick (new game) clears cached geometry even if effect IDs repeat.

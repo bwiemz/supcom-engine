@@ -37,7 +37,9 @@ endif()
 # on GCC/Clang (and /Ob1 on MSVC). Upgrade to -O3 while keeping -g so profiles
 # and crash backtraces retain full DWARF symbolication.
 if(MSVC)
-    add_compile_options($<$<CONFIG:RelWithDebInfo>:/O2 /Ob2>)
+    foreach(_osc_var IN ITEMS CMAKE_C_FLAGS_RELWITHDEBINFO CMAKE_CXX_FLAGS_RELWITHDEBINFO)
+        string(REPLACE "/Ob1" "/Ob2" ${_osc_var} "${${_osc_var}}")
+    endforeach()
 else()
     add_compile_options($<$<OR:$<CONFIG:RelWithDebInfo>,$<CONFIG:Release>>:-O3>)
 endif()
