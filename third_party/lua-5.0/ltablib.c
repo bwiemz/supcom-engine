@@ -13,6 +13,11 @@
 
 #include "lauxlib.h"
 #include "lualib.h"
+#include "lobject.h"
+#include "lstate.h"
+#include "lstring.h"
+#include "ltable.h"
+#include "lvm.h"
 
 
 #define aux_getn(L,n)	(luaL_checktype(L, n, LUA_TTABLE), luaL_getn(L, n))
@@ -68,23 +73,82 @@ static int luaB_setn (lua_State *L) {
 
 static int luaB_tinsert (lua_State *L) {
   int v = lua_gettop(L);  /* number of arguments */
-  int n = aux_getn(L, 1) + 1;
-  int pos;  /* where to insert new element */
-  if (v == 2)  /* called with only 2 arguments */
-    pos = n;  /* insert new element at the end */
-  else {
-    pos = luaL_checkint(L, 2);  /* 2nd argument is the position */
-    if (pos > n) n = pos;  /* `grow' array if necessary */
-    v = 3;  /* function may be called with more than 3 args */
+  if (v == 2 && ttistable(L->base)) {
+    /* Fast path for 2-arg append table.insert(t, val): single t.n / sizes
+       probe + direct luaH_setnum instead of double getn/setn + C API calls. */
+    TObject *tobj = L->base;
+    Table *h = hvalue(tobj);
+    global_State *g = G(L);
+    TString *nk = g->n_key;
+    int pos = -1;
+    int has_field_n = 0;
+    if (nk == NULL) nk = g->n_key = luaS_newliteral(L, "n");
+    if (h->lsizenode > 0) {
+      const TObject *nv = luaH_getstr(h, nk);
+      TObject tmp;
+      if (ttisnumber(nv)) {
+        int cur = cast(int, nvalue(nv));
+        if (cur >= 0) { pos = cur + 1; has_field_n = 1; }
+      }
+      else if ((nv = luaV_tonumber(nv, &tmp)) != NULL) {
+        int cur = cast(int, nvalue(nv));
+        if (cur >= 0) { pos = cur + 1; has_field_n = 1; }
+      }
+    }
+    if (has_field_n) {
+      TObject kobj;
+      setsvalue(&kobj, nk);
+      setnvalue(luaH_set(L, h, &kobj), lua_numfloat(cast(lua_Number, pos)));
+      setobj2t(luaH_setnum(L, h, pos), L->base + 1);
+      return 0;
+    }
+    {
+      const TObject *sv = luaH_getnum(hvalue(registry(L)), 2 /* ARRAYSIZE_REF */);
+      if (ttistable(sv)) {
+        Table *sizes = hvalue(sv);
+        const TObject *sn = sizes->lsizenode > 0 ? luaH_get(sizes, tobj) : &luaO_nilobject;
+        TObject tmp;
+        if (ttisnumber(sn)) {
+          int cur = cast(int, nvalue(sn));
+          if (cur >= 0) pos = cur + 1;
+        }
+        else if ((sn = luaV_tonumber(sn, &tmp)) != NULL) {
+          int cur = cast(int, nvalue(sn));
+          if (cur >= 0) pos = cur + 1;
+        }
+        if (pos < 0) {
+          int n = 0;
+          while (n < h->sizearray && !ttisnil(&h->array[n])) n++;
+          if (n == h->sizearray && h->lsizenode > 0) {
+            while (!ttisnil(luaH_getnum(h, n + 1))) n++;
+          }
+          pos = n + 1;
+        }
+        setnvalue(luaH_set(L, sizes, tobj), lua_numfloat(cast(lua_Number, pos)));
+        setobj2t(luaH_setnum(L, h, pos), L->base + 1);
+        return 0;
+      }
+    }
   }
-  luaL_setn(L, 1, n);  /* new size */
-  while (--n >= pos) {  /* move up elements */
-    lua_rawgeti(L, 1, n);
-    lua_rawseti(L, 1, n+1);  /* t[n+1] = t[n] */
+  {
+    int n = aux_getn(L, 1) + 1;
+    int pos;  /* where to insert new element */
+    if (v == 2)  /* called with only 2 arguments */
+      pos = n;  /* insert new element at the end */
+    else {
+      pos = luaL_checkint(L, 2);  /* 2nd argument is the position */
+      if (pos > n) n = pos;  /* `grow' array if necessary */
+      v = 3;  /* function may be called with more than 3 args */
+    }
+    luaL_setn(L, 1, n);  /* new size */
+    while (--n >= pos) {  /* move up elements */
+      lua_rawgeti(L, 1, n);
+      lua_rawseti(L, 1, n+1);  /* t[n+1] = t[n] */
+    }
+    lua_pushvalue(L, v);
+    lua_rawseti(L, 1, pos);  /* t[pos] = v */
+    return 0;
   }
-  lua_pushvalue(L, v);
-  lua_rawseti(L, 1, pos);  /* t[pos] = v */
-  return 0;
 }
 
 

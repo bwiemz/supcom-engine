@@ -798,6 +798,23 @@ static void Arith (lua_State *L, StkId ra,
       VMCASE(OP_TFORLOOP) { \
         int nvar = GETARG_C(i) + 1; \
         StkId cb = ra + nvar + 2;  /* call base */ \
+        if (iscfunction(ra) && clvalue(ra)->c.f == G(L)->next_fn && \
+            ttistable(ra + 1) && \
+            !(L->hookmask & (LUA_MASKCALL | LUA_MASKRET))) { \
+          setobjs2s(cb, ra + 2); \
+          if (luaH_next(L, hvalue(ra + 1), cb)) { \
+            int _j; \
+            setobjs2s(ra + 2, cb); \
+            if (nvar >= 2) setobjs2s(ra + 3, cb + 1); \
+            for (_j = 2; _j < nvar; _j++) setnilvalue(ra + 2 + _j); \
+            dojump(pc, GETARG_sBx(*pc) + 1); \
+          } else { \
+            int _j; \
+            for (_j = 0; _j < nvar; _j++) setnilvalue(ra + 2 + _j); \
+            pc++; \
+          } \
+          VMNEXT(); \
+        } \
         setobjs2s(cb, ra); \
         setobjs2s(cb+1, ra+1); \
         setobjs2s(cb+2, ra+2); \
@@ -819,8 +836,11 @@ static void Arith (lua_State *L, StkId ra,
       } \
       VMCASE(OP_TFORPREP) {  /* for compatibility only */ \
         if (ttistable(ra)) { \
+          global_State *_g = G(L); \
+          TString *_nk = _g->next_key; \
+          if (_nk == NULL) _nk = _g->next_key = luaS_newliteral(L, "next"); \
           setobjs2s(ra+1, ra); \
-          setobj2s(ra, luaH_getstr(hvalue(gt(L)), luaS_new(L, "next"))); \
+          setobj2s(ra, luaH_getstr(hvalue(gt(L)), _nk)); \
         } \
         dojump(pc, GETARG_sBx(i)); \
         VMNEXT(); \

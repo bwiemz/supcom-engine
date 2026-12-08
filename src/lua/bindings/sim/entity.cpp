@@ -70,6 +70,7 @@
 #include <set>
 #include <sstream>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 #include <spdlog/spdlog.h>
 #include <lua.h>
@@ -96,9 +97,17 @@ static int entity_PlaySound(lua_State* L) {
     auto* e = check_entity(L);
     if (!e || e->destroyed()) return 0;
 
-    std::string bank, cue, lod;
-    if (!extract_sound_table(L, 2, bank, cue, &lod)) return 0;
-    request_world_sound(L, *e, std::move(bank), std::move(cue), std::move(lod));
+    const char* bank_p = nullptr;
+    const char* cue_p = nullptr;
+    const char* lod_p = nullptr;
+    size_t bank_len = 0;
+    size_t cue_len = 0;
+    size_t lod_len = 0;
+    if (!lua_read_sound_table(L, 2, &bank_p, &bank_len, &cue_p, &cue_len, &lod_p, &lod_len)) {
+        return 0;
+    }
+    request_world_sound(L, *e, std::string(bank_p, bank_len), std::string(cue_p, cue_len),
+                        std::string(lod_p, lod_len));
     return 0;
 }
 
@@ -231,6 +240,9 @@ static int entity_GetPosition(lua_State* L) {
     }
     const sim::Vector3& p = e->position();
     if (e->lua_position_ref() >= 0) {
+        if (lua_push_update_vec3_ref(L, e->lua_position_ref(), p.x, p.y, p.z)) {
+            return 1;
+        }
         lua_rawgeti(L, LUA_REGISTRYINDEX, e->lua_position_ref());
         if (lua_istable(L, -1)) {
             lua_pushnumber(L, p.x);
@@ -277,14 +289,19 @@ static int entity_SetPosition(lua_State* L) {
     if (!e) return 0;
 
     if (lua_istable(L, 2)) {
-        lua_rawgeti(L, 2, 1);
-        lua_rawgeti(L, 2, 2);
-        lua_rawgeti(L, 2, 3);
         sim::Vector3 v;
-        v.x = static_cast<f32>(lua_tonumber(L, -3));
-        v.y = static_cast<f32>(lua_tonumber(L, -2));
-        v.z = static_cast<f32>(lua_tonumber(L, -1));
-        lua_pop(L, 3);
+        f32 raw[3];
+        if (lua_read_vec3(L, 2, raw)) {
+            v = {raw[0], raw[1], raw[2]};
+        } else {
+            lua_rawgeti(L, 2, 1);
+            lua_rawgeti(L, 2, 2);
+            lua_rawgeti(L, 2, 3);
+            v.x = static_cast<f32>(lua_tonumber(L, -3));
+            v.y = static_cast<f32>(lua_tonumber(L, -2));
+            v.z = static_cast<f32>(lua_tonumber(L, -1));
+            lua_pop(L, 3);
+        }
         // Moho's SetPosition: the committed transform moved to `pos`, pending; an immediate one
         // is committed at once and shown as a jump.
         e->set_orientation(e->orientation());
@@ -678,7 +695,8 @@ struct ProjectileLaunch {
 
 /// Nothing for an id with no blueprint (Moho's "Invalid blueprint" error): the
 /// projectile is made unlaunched.
-static std::optional<ProjectileLaunch> projectile_launch(lua_State* L, const std::string& bp_id) {
+static std::optional<ProjectileLaunch> parse_projectile_launch(lua_State* L,
+                                                               const std::string& bp_id) {
     const int top = lua_gettop(L);
     if (bp_id.empty() || !blueprints::push_blueprint(L, bp_id)) return std::nullopt;
     ProjectileLaunch launch;
@@ -704,6 +722,76 @@ static std::optional<ProjectileLaunch> projectile_launch(lua_State* L, const std
     }
     lua_settop(L, top);
     return launch;
+}
+
+struct ProjectileLaunchCache {
+    const sim::SimState* sim = nullptr;
+    const blueprints::BlueprintStore* store = nullptr;
+    const lua_State* main_lua = nullptr;
+    size_t store_count = 0;
+    u32 sim_generation = 0;
+    u32 last_beat = 0;
+    std::unordered_map<const std::string*, std::optional<ProjectileLaunch>> by_id;
+};
+
+static std::optional<ProjectileLaunch> projectile_launch(lua_State* L, const sim::SimState* sim,
+                                                         const std::string& bp_id) {
+    if (bp_id.empty()) return std::nullopt;
+    // Gate caching strictly on post-beat-1 lua_freeze so pre-beat-1 blueprint
+    // mods and standalone Lua tests never observe stale cached values.
+    if (sim && sim->beat_count() >= 1) {
+        thread_local ProjectileLaunchCache cache;
+        const u32 gen = sim::SimState::sim_generation();
+        const auto* store = sim->blueprint_store();
+        const size_t total = store ? store->total_count() : 0;
+        const lua_State* main_lua = sim->lua_state();
+        const u32 beat = sim->beat_count();
+        if (cache.sim != sim || cache.store != store || cache.store_count != total ||
+            cache.sim_generation != gen || cache.main_lua != main_lua || beat < cache.last_beat) {
+            cache.by_id.clear();
+            cache.sim = sim;
+            cache.store = store;
+            cache.store_count = total;
+            cache.main_lua = main_lua;
+            cache.sim_generation = gen;
+        }
+        cache.last_beat = beat;
+
+        const std::string* key = &bp_id; // InternedString unique pointer identity
+        if (const auto it = cache.by_id.find(key); it != cache.by_id.end()) {
+            return it->second;
+        }
+        const auto parsed = parse_projectile_launch(L, bp_id);
+        if (parsed.has_value()) {
+            cache.by_id.emplace(key, parsed);
+        }
+        return parsed;
+    }
+    return parse_projectile_launch(L, bp_id);
+}
+
+/// Set `proj->set_blueprint_id(...)` from lowercased Lua string arg `idx` with
+/// zero heap allocation for paths up to 255 bytes.
+static void set_lowercased_blueprint_id(sim::Projectile& proj, lua_State* L, int idx) {
+    if (lua_type(L, idx) != LUA_TSTRING) {
+        proj.set_blueprint_id({});
+        return;
+    }
+    const char* src = lua_tostring(L, idx);
+    const size_t len = src ? lua_strlen(L, idx) : 0;
+    if (len == 0) {
+        proj.set_blueprint_id({});
+        return;
+    }
+    if (len < 256) {
+        char buf[256];
+        for (size_t i = 0; i < len; ++i) {
+            buf[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(src[i])));
+        }
+        proj.set_blueprint_id(std::string_view(buf, len));
+        return;
+    }
+    proj.set_blueprint_id(lowercase_arg(L, idx));
 }
 
 /// `base` moved by up to `range` either way, uniformly (Moho's FRand(-range, range) + base),
@@ -743,31 +831,35 @@ static int entity_CreateProjectile(lua_State* L) {
     auto* sim = get_sim(L);
     if (!sim) { lua_pushnil(L); return 1; }
 
+    // Note for Wave 5 merge: swaps cleanly to sim->entity_registry().create_projectile()
     auto proj = std::make_unique<sim::Projectile>();
-    proj->set_blueprint_id(lowercase_arg(L, 2));
+    auto* proj_ptr = proj.get();
+    set_lowercased_blueprint_id(*proj_ptr, L, 2);
     sim::SimRandom* rng = &sim->entity_registry().sim_random();
-    const auto launch = projectile_launch(L, proj->blueprint_id());
+    const bool has_offset = !lua_isnoneornil(L, 3);
+    const bool has_dir = !lua_isnoneornil(L, 6);
+    const std::optional<ProjectileLaunch> launch =
+        (has_offset && has_dir) ? std::nullopt
+                                : projectile_launch(L, sim, proj_ptr->blueprint_id());
     const auto given = [&](int idx) {
         return sim::Vector3{static_cast<f32>(luaL_optnumber(L, idx, 0)),
                             static_cast<f32>(luaL_optnumber(L, idx + 1, 0)),
                             static_cast<f32>(luaL_optnumber(L, idx + 2, 0))};
     };
-    const sim::Vector3 offset = !lua_isnoneornil(L, 3) ? given(3)
-                                : launch ? spread(launch->offset, launch->offset_range, rng)
-                                         : sim::Vector3{};
-    const sim::Vector3 direction = !lua_isnoneornil(L, 6) ? given(6)
+    const sim::Vector3 offset = has_offset ? given(3)
+                                : launch   ? spread(launch->offset, launch->offset_range, rng)
+                                           : sim::Vector3{};
+    const sim::Vector3 direction = has_dir ? given(6)
                                    : launch
                                        ? spread(launch->direction, launch->direction_range, rng)
                                        : sim::Vector3{};
     const sim::Vector3 at = e->position();
-    proj->set_position({at.x + offset.x, at.y + offset.y, at.z + offset.z});
-    proj->set_army(e->army());
-    proj->launcher_id = launcher_of(*e);
-    aim_projectile(*proj, direction, apply_script_projectile_physics(L, *proj));
+    proj_ptr->set_position({at.x + offset.x, at.y + offset.y, at.z + offset.z});
+    proj_ptr->set_army(e->army());
+    proj_ptr->launcher_id = launcher_of(*e);
+    aim_projectile(*proj_ptr, direction, apply_script_projectile_physics(L, *proj_ptr));
 
-    sim::EntityId proj_id = sim->entity_registry().register_entity(std::move(proj));
-    auto* proj_ptr = static_cast<sim::Projectile*>(
-        sim->entity_registry().find(proj_id));
+    (void)sim->entity_registry().register_entity(std::move(proj));
 
     // Its script object, as for every projectile (OnCreate runs).
     sim::create_projectile_object(L, *proj_ptr, under_water(sim, proj_ptr->position()), true);
@@ -788,28 +880,28 @@ static int entity_CreateProjectileAtBone(lua_State* L) {
     if (!sim) { lua_pushnil(L); return 1; }
 
     const i32 bone_idx = resolve_bone_index(e, L, 3);
+    // Note for Wave 5 merge: swaps cleanly to sim->entity_registry().create_projectile()
     auto proj = std::make_unique<sim::Projectile>();
-    proj->set_blueprint_id(lowercase_arg(L, 2));
+    auto* proj_ptr = proj.get();
+    set_lowercased_blueprint_id(*proj_ptr, L, 2);
     sim::SimRandom* rng = &sim->entity_registry().sim_random();
-    const auto launch = projectile_launch(L, proj->blueprint_id());
+    const auto launch = projectile_launch(L, sim, proj_ptr->blueprint_id());
     sim::Vector3 direction =
         launch ? spread(launch->direction, launch->direction_range, rng) : sim::Vector3{};
     const f32 speed = launch ? spread(launch->speed, launch->speed_range, rng) : 0.0f;
-    proj->set_position(bone_world_position(e, bone_idx));
-    proj->set_army(e->army());
-    proj->launcher_id = launcher_of(*e);
-    apply_script_projectile_physics(L, *proj);
+    proj_ptr->set_position(bone_world_position(e, bone_idx));
+    proj_ptr->set_army(e->army());
+    proj_ptr->launcher_id = launcher_of(*e);
+    apply_script_projectile_physics(L, *proj_ptr);
     const sim::Quaternion bone_world_rot =
         e->is_unit() ? static_cast<const sim::Unit*>(e)->bone_world_rotation(bone_idx)
                      : e->bone_world_transform(bone_idx).rotation;
-    proj->set_orientation(bone_world_rot);
+    proj_ptr->set_orientation(bone_world_rot);
     if (direction.x == 0.0f && direction.y == 0.0f && direction.z == 0.0f)
         direction = sim::quat_rotate(bone_world_rot, {0, 0, 1});
-    proj->velocity = {direction.x * speed, direction.y * speed, direction.z * speed};
+    proj_ptr->velocity = {direction.x * speed, direction.y * speed, direction.z * speed};
 
-    sim::EntityId proj_id = sim->entity_registry().register_entity(std::move(proj));
-    auto* proj_ptr = static_cast<sim::Projectile*>(
-        sim->entity_registry().find(proj_id));
+    (void)sim->entity_registry().register_entity(std::move(proj));
 
     // Its script object, as for every projectile (OnCreate runs).
     sim::create_projectile_object(L, *proj_ptr, under_water(sim, proj_ptr->position()), true);
@@ -991,12 +1083,23 @@ static int entity_SetParentOffset(lua_State* L) {
     auto* e = check_entity(L); if (!e) return 0;
     sim::Vector3 off;
     if (lua_istable(L, 2)) {
-        lua_pushnumber(L, 1); lua_rawget(L, 2);
-        off.x = static_cast<f32>(lua_tonumber(L, -1)); lua_pop(L, 1);
-        lua_pushnumber(L, 2); lua_rawget(L, 2);
-        off.y = static_cast<f32>(lua_tonumber(L, -1)); lua_pop(L, 1);
-        lua_pushnumber(L, 3); lua_rawget(L, 2);
-        off.z = static_cast<f32>(lua_tonumber(L, -1)); lua_pop(L, 1);
+        f32 raw[3];
+        if (lua_read_vec3(L, 2, raw)) {
+            off = {raw[0], raw[1], raw[2]};
+        } else {
+            lua_pushnumber(L, 1);
+            lua_rawget(L, 2);
+            off.x = static_cast<f32>(lua_tonumber(L, -1));
+            lua_pop(L, 1);
+            lua_pushnumber(L, 2);
+            lua_rawget(L, 2);
+            off.y = static_cast<f32>(lua_tonumber(L, -1));
+            lua_pop(L, 1);
+            lua_pushnumber(L, 3);
+            lua_rawget(L, 2);
+            off.z = static_cast<f32>(lua_tonumber(L, -1));
+            lua_pop(L, 1);
+        }
     } else {
         off.x = static_cast<f32>(luaL_optnumber(L, 2, 0));
         off.y = static_cast<f32>(luaL_optnumber(L, 3, 0));

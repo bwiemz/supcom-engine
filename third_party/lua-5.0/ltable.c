@@ -136,6 +136,14 @@ static int arrayindex (const TObject *key) {
 static int luaH_index (lua_State *L, Table *t, StkId key) {
   int i;
   if (ttisnil(key)) return -1;  /* first iteration */
+  if (ttisstring(key)) {
+    const TObject *v = luaH_getstr(t, tsvalue(key));
+    if (v == &luaO_nilobject)
+      luaG_runerror(L, "invalid key for `next'");
+    i = cast(int, (cast(const lu_byte *, v) -
+                   cast(const lu_byte *, gval(gnode(t, 0)))) / sizeof(Node));
+    return i + t->sizearray;
+  }
   i = arrayindex(key);
   if (0 <= i && i <= t->sizearray) {  /* is `key' inside array part? */
     return i-1;  /* yes; that's the index (corrected to C) */
@@ -160,11 +168,15 @@ int luaH_next (lua_State *L, Table *t, StkId key) {
       return 1;
     }
   }
-  for (i -= t->sizearray; i < sizenode(t); i++) {  /* then hash part */
-    if (!ttisnil(gval(gnode(t, i)))) {  /* a non-nil value? */
-      setobj2s(key, gkey(gnode(t, i)));
-      setobj2s(key+1, gval(gnode(t, i)));
-      return 1;
+  if (t->lsizenode > 0) {
+    int nsize = sizenode(t);
+    for (i -= t->sizearray; i < nsize; i++) {  /* then hash part */
+      Node *n = gnode(t, i);
+      if (!ttisnil(gval(n))) {  /* a non-nil value? */
+        setobj2s(key, gkey(n));
+        setobj2s(key+1, gval(n));
+        return 1;
+      }
     }
   }
   return 0;  /* no more elements */

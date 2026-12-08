@@ -47,6 +47,12 @@ static int default_panic (lua_State *L) {
 
 
 static lua_State *mallocstate (lua_State *L) {
+  if (L != NULL && G(L)->nthread_pool > 0) {
+    global_State *g = G(L);
+    lua_State *L1 = g->thread_pool[--g->nthread_pool];
+    g->nblocks += sizeof(lua_State) + EXTRASPACE;
+    return L1;
+  }
   lu_byte *block = (lu_byte *)luaM_malloc(L, sizeof(lua_State) + EXTRASPACE);
   if (block == NULL) return NULL;
   else {
@@ -57,17 +63,36 @@ static lua_State *mallocstate (lua_State *L) {
 
 
 static void freestate (lua_State *L, lua_State *L1) {
+  if (L != NULL && G(L)->nthread_pool < THREAD_POOL_MAX) {
+    global_State *g = G(L);
+    g->nblocks -= sizeof(lua_State) + EXTRASPACE;
+    g->thread_pool[g->nthread_pool++] = L1;
+    return;
+  }
   luaM_free(L, cast(lu_byte *, L1) - EXTRASPACE,
                sizeof(lua_State) + EXTRASPACE);
 }
 
 
 static void stack_init (lua_State *L1, lua_State *L) {
-  L1->stack = luaM_newvector(L, BASIC_STACK_SIZE + EXTRA_STACK, TObject);
+  global_State *g = G(L);
+  if (L != L1 && g->nstack_pool > 0) {
+    L1->stack = g->stack_pool[--g->nstack_pool];
+    g->nblocks += cast(lu_mem, BASIC_STACK_SIZE + EXTRA_STACK) * sizeof(TObject);
+  }
+  else {
+    L1->stack = luaM_newvector(L, BASIC_STACK_SIZE + EXTRA_STACK, TObject);
+  }
   L1->stacksize = BASIC_STACK_SIZE + EXTRA_STACK;
   L1->top = L1->stack;
   L1->stack_last = L1->stack+(L1->stacksize - EXTRA_STACK)-1;
-  L1->base_ci = luaM_newvector(L, BASIC_CI_SIZE, CallInfo);
+  if (L != L1 && g->nci_pool > 0) {
+    L1->base_ci = g->ci_pool[--g->nci_pool];
+    g->nblocks += cast(lu_mem, BASIC_CI_SIZE) * sizeof(CallInfo);
+  }
+  else {
+    L1->base_ci = luaM_newvector(L, BASIC_CI_SIZE, CallInfo);
+  }
   L1->ci = L1->base_ci;
   L1->ci->state = CI_C;  /*  not a Lua function */
   setnilvalue(L1->top++);  /* `function' entry for this `ci' */
@@ -79,8 +104,41 @@ static void stack_init (lua_State *L1, lua_State *L) {
 
 
 static void freestack (lua_State *L, lua_State *L1) {
-  luaM_freearray(L, L1->base_ci, L1->size_ci, CallInfo);
-  luaM_freearray(L, L1->stack, L1->stacksize, TObject);
+  global_State *g = G(L);
+  if (L != L1 && L1->size_ci == BASIC_CI_SIZE && g->nci_pool < THREAD_POOL_MAX) {
+    g->nblocks -= cast(lu_mem, BASIC_CI_SIZE) * sizeof(CallInfo);
+    g->ci_pool[g->nci_pool++] = L1->base_ci;
+  }
+  else {
+    luaM_freearray(L, L1->base_ci, L1->size_ci, CallInfo);
+  }
+  if (L != L1 && L1->stacksize == BASIC_STACK_SIZE + EXTRA_STACK &&
+      g->nstack_pool < THREAD_POOL_MAX) {
+    g->nblocks -= cast(lu_mem, BASIC_STACK_SIZE + EXTRA_STACK) * sizeof(TObject);
+    g->stack_pool[g->nstack_pool++] = L1->stack;
+  }
+  else {
+    luaM_freearray(L, L1->stack, L1->stacksize, TObject);
+  }
+}
+
+static void drain_thread_pools (global_State *g) {
+  int i;
+  for (i = 0; i < g->nthread_pool; i++) {
+    luaM_realloc(NULL, cast(lu_byte *, g->thread_pool[i]) - EXTRASPACE,
+                 sizeof(lua_State) + EXTRASPACE, 0);
+  }
+  g->nthread_pool = 0;
+  for (i = 0; i < g->nstack_pool; i++) {
+    luaM_realloc(NULL, g->stack_pool[i],
+                 cast(lu_mem, BASIC_STACK_SIZE + EXTRA_STACK) * sizeof(TObject), 0);
+  }
+  g->nstack_pool = 0;
+  for (i = 0; i < g->nci_pool; i++) {
+    luaM_realloc(NULL, g->ci_pool[i],
+                 cast(lu_mem, BASIC_CI_SIZE) * sizeof(CallInfo), 0);
+  }
+  g->nci_pool = 0;
 }
 
 
@@ -121,10 +179,18 @@ static void f_luaopen (lua_State *L, void *ud) {
   g->hostdata = NULL;
   memset(g->hostkey, 0, sizeof(g->hostkey));
   memset(g->cobj_key, 0, sizeof(g->cobj_key));
+  g->meta_key = NULL;
+  g->n_key = NULL;
+  g->next_key = NULL;
+  memset(g->type_names, 0, sizeof(g->type_names));
+  g->next_fn = NULL;
   g->vector_mt = NULL;
   g->category_mt = NULL;
   g->gc_epoch = 0;
   g->category_write_epoch = 0;
+  g->nthread_pool = 0;
+  g->nstack_pool = 0;
+  g->nci_pool = 0;
   setnilvalue(gkey(g->dummynode));
   setnilvalue(gval(g->dummynode));
   g->dummynode->next = NULL;
@@ -174,6 +240,7 @@ static void close_state (lua_State *L) {
   }
   freestack(L, L);
   if (G(L)) {
+    drain_thread_pools(G(L));
     lua_assert(G(L)->nblocks == sizeof(lua_State) + sizeof(global_State));
     luaM_freelem(NULL, G(L));
   }

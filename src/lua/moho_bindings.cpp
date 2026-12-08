@@ -76,6 +76,7 @@
 #include <sstream>
 #include <initializer_list>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include <fmt/format.h>
@@ -105,16 +106,20 @@ bool osc_get_cobject(lua_State* L, int idx, CObjectFields& out) {
 
 sim::Entity* check_entity(lua_State* L, int idx) {
     if (idx < 0 && idx > LUA_REGISTRYINDEX) idx = lua_gettop(L) + idx + 1;
-    CObjectFields f;
-    if (!osc_get_cobject(L, idx, f) || f.c_unit != nullptr) return nullptr;
+    void* c_object = nullptr;
+    void* c_unit = nullptr;
+    uint64_t sim_gen = 0;
+    const unsigned int flags = lua_get_cobject(L, idx, &c_object, &sim_gen, &c_unit);
+    if ((flags & LUA_COBJECT_TABLE) == 0 || c_unit != nullptr) return nullptr;
 
     // Check sim generation — stale handles from a previous SimState return nullptr
-    if (f.has_sim_gen && f.sim_gen != sim::SimState::sim_generation()) {
+    if ((flags & LUA_COBJECT_SIMGEN) != 0 &&
+        static_cast<u32>(sim_gen) != sim::SimState::sim_generation()) {
         return nullptr; // Stale handle from old SimState
     }
 
-    if (f.has_c_object) {
-        return static_cast<sim::Entity*>(f.c_object);
+    if ((flags & LUA_COBJECT_OBJ) != 0) {
+        return static_cast<sim::Entity*>(c_object);
     }
 
     // A handle by id (the UI state's unit objects): those outlive their
@@ -166,28 +171,40 @@ static osc::FrontEndData* get_front_end_data(lua_State* L) {
 /// Returns false if the table is missing or lacks Bank/Cue keys.
 bool extract_sound_table(lua_State* L, int idx, std::string& bank, std::string& cue,
                          std::string* lod_cutoff) {
-    if (!lua_istable(L, idx)) return false;
-    if (lod_cutoff) {
-        // Sound{..., LodCutoff = 'Weapon_LodCutoff'}: the variable whose value
-        // is how far away the sound is still heard.
-        lua_pushstring(L, "LodCutoff");
-        lua_rawget(L, idx);
-        lod_cutoff->assign(lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : "");
-        lua_pop(L, 1);
+    const char* bank_p = nullptr;
+    const char* cue_p = nullptr;
+    const char* lod_p = nullptr;
+    size_t bank_len = 0;
+    size_t cue_len = 0;
+    size_t lod_len = 0;
+    if (lua_read_sound_table(L, idx, &bank_p, &bank_len, &cue_p, &cue_len,
+                             lod_cutoff ? &lod_p : nullptr, lod_cutoff ? &lod_len : nullptr)) {
+        bank.assign(bank_p, bank_len);
+        cue.assign(cue_p, cue_len);
+        if (lod_cutoff) lod_cutoff->assign(lod_p, lod_len);
+        return true;
     }
-
+    if (!lua_istable(L, idx)) return false;
+    if (idx < 0 && idx > LUA_REGISTRYINDEX) idx = lua_gettop(L) + idx + 1;
     lua_pushstring(L, "Bank");
     lua_rawget(L, idx);
-    if (lua_type(L, -1) != LUA_TSTRING) { lua_pop(L, 1); return false; }
-    bank = lua_tostring(L, -1);
+    const char* b = lua_tostring(L, -1);
     lua_pop(L, 1);
-
+    if (!b) return false;
     lua_pushstring(L, "Cue");
     lua_rawget(L, idx);
-    if (lua_type(L, -1) != LUA_TSTRING) { lua_pop(L, 1); return false; }
-    cue = lua_tostring(L, -1);
+    const char* c = lua_tostring(L, -1);
     lua_pop(L, 1);
-
+    if (!c) return false;
+    bank = b;
+    cue = c;
+    if (lod_cutoff) {
+        lua_pushstring(L, "LodCutoff");
+        lua_rawget(L, idx);
+        const char* l = lua_tostring(L, -1);
+        *lod_cutoff = l ? l : "";
+        lua_pop(L, 1);
+    }
     return true;
 }
 
@@ -280,21 +297,88 @@ void request_world_sound(lua_State* L, const sim::Entity& e, std::string bank, s
     bool underwater = false;
     if (e.is_unit()) {
         const std::string& layer = static_cast<const sim::Unit&>(e).layer();
-        underwater = layer == "Sub" || layer == "Seabed";
+        underwater = !layer.empty() && layer[0] == 'S' && (layer == "Sub" || layer == "Seabed");
     }
     sim->request_sound({std::move(bank), std::move(cue), std::move(lod_cutoff), e.position(),
                         underwater, e.entity_id()});
 }
+
+namespace {
+
+/// Per-thread O(1) cache mapping InternedString address (&e->blueprint_id()) ->
+/// BlueprintEntry::lua_ref once post-beat-1 blueprints are frozen. Eliminates
+/// std::string alloc + tolower + string-hash lookup across millions of GetBlueprint calls.
+struct EntityBlueprintRefCache {
+    const sim::SimState* sim = nullptr;
+    const blueprints::BlueprintStore* store = nullptr;
+    const lua_State* store_lua = nullptr;
+    size_t store_count = 0;
+    u32 sim_generation = 0;
+    u32 last_beat = 0;
+    std::unordered_map<const std::string*, int> refs;
+};
+
+EntityBlueprintRefCache& entity_blueprint_ref_cache() {
+    thread_local EntityBlueprintRefCache cache;
+    return cache;
+}
+
+} // namespace
 
 /// Push the entity's blueprint table from the blueprint store (what
 /// GetBlueprint returns). Engine code reads blueprints this way, never through
 /// self.Blueprint: that is a field FAF's scripts set and retail's do not.
 /// Pushes nothing and returns false when the entity has no blueprint.
 bool push_entity_blueprint(lua_State* L, const sim::Entity* e) {
-    if (!e || e->blueprint_id().empty()) return false;
-    auto* store = LuaState::get_blueprint_store(L);
+    if (!e) return false;
+    const std::string& bp_id = e->blueprint_id();
+    if (bp_id.empty()) return false;
+
+    const sim::SimState* sim = get_sim(L);
+    blueprints::BlueprintStore* store = sim ? sim->blueprint_store() : nullptr;
+    if (!store) store = LuaState::get_blueprint_store(L);
     if (!store) return false;
-    auto* entry = store->find(e->blueprint_id());
+
+    // Gate caching strictly on post-beat-1 frozen blueprints so pre-beat-1
+    // mods and standalone Lua tests never observe stale cached refs.
+    if (sim && sim->beat_count() >= 1 && sim->blueprint_store() == store) {
+        auto& cache = entity_blueprint_ref_cache();
+        const u32 gen = sim::SimState::sim_generation();
+        const u32 beat = sim->beat_count();
+        const size_t total = store->total_count();
+        const lua_State* store_L = store->lua_state();
+        if (cache.sim != sim || cache.store != store || cache.store_lua != store_L ||
+            cache.store_count != total || cache.sim_generation != gen || beat < cache.last_beat) {
+            cache.refs.clear();
+            cache.sim = sim;
+            cache.store = store;
+            cache.store_lua = store_L;
+            cache.store_count = total;
+            cache.sim_generation = gen;
+        }
+        cache.last_beat = beat;
+
+        const std::string* key = &bp_id; // InternedString unique pointer identity
+        if (const auto it = cache.refs.find(key); it != cache.refs.end()) {
+            if (it->second < 0) return false;
+            lua_rawgeti(L, LUA_REGISTRYINDEX, it->second);
+            if (lua_istable(L, -1)) return true;
+            lua_pop(L, 1);
+            cache.refs.erase(it);
+        }
+        const auto* entry = store->find(bp_id);
+        if (!entry) {
+            cache.refs.emplace(key, -1);
+            return false;
+        }
+        cache.refs.emplace(key, entry->lua_ref);
+        store->push_lua_table(*entry, L);
+        if (lua_istable(L, -1)) return true;
+        lua_pop(L, 1);
+        return false;
+    }
+
+    const auto* entry = store->find(bp_id);
     if (!entry) return false;
     store->push_lua_table(*entry, L);
     if (lua_istable(L, -1)) return true;
@@ -370,7 +454,7 @@ sim::Manipulator* check_manip_base(lua_State* L) {
 // Sets _destroyed = true on the Lua self table
 static int destroy_tracked_object(lua_State* L) {
     if (lua_istable(L, 1)) {
-        lua_pushstring(L, "_destroyed");
+        lua_pushhostkey(L, LUA_HOSTKEY_DESTROYED, "_destroyed");
         lua_pushboolean(L, 1);
         lua_rawset(L, 1);
     }
@@ -380,7 +464,7 @@ static int destroy_tracked_object(lua_State* L) {
 // Checks _destroyed field on self
 int been_destroyed_check(lua_State* L) {
     if (lua_istable(L, 1)) {
-        lua_pushstring(L, "_destroyed");
+        lua_pushhostkey(L, LUA_HOSTKEY_DESTROYED, "_destroyed");
         lua_rawget(L, 1);
         bool destroyed = lua_toboolean(L, -1) != 0;
         lua_pop(L, 1);
