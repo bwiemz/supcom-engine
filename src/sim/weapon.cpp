@@ -262,12 +262,27 @@ bool stood_still(const Entity& e) {
     return same_bits(p.x, last.x) && same_bits(p.y, last.y) && same_bits(p.z, last.z);
 }
 
+/// Whether this thread is currently committing a speculative weapon batch; any Lua script or
+/// command routing during commit bumps `*mutation_epoch`, forcing remaining units to fall back
+/// to exact serial target acquisition.
+thread_local const Weapon::SpeculativePlan* g_speculative_plan = nullptr;
+
 /// Not in the air (Moho's LAYER_Air); only units have a layer.
 bool off_air(const Entity& e) {
     return !e.is_unit() || static_cast<const Unit&>(e).layer_enum() != UnitLayer::Air;
 }
 
 } // namespace
+
+void Weapon::set_speculative_plan(const SpeculativePlan* plan) {
+    g_speculative_plan = plan;
+}
+
+void Weapon::note_world_mutated() {
+    if (g_speculative_plan && g_speculative_plan->mutation_epoch) {
+        ++(*g_speculative_plan->mutation_epoch);
+    }
+}
 
 bool impact_missed(const Weapon::TargetMark& target, const Entity* hit, const char* kind,
                    bool projectile) {
@@ -380,6 +395,7 @@ bool Weapon::call_script(lua_State* L, const char* method, const char* arg) cons
     lua_gettable(L, self);
     bool result = true;
     if (lua_isfunction(L, -1)) {
+        note_world_mutated();
         lua_pushvalue(L, self);
         if (arg) lua_pushstring(L, arg);
         if (lua_pcall(L, arg ? 2 : 1, 1, 0) != 0) {
@@ -810,24 +826,40 @@ bool Weapon::may_target(const Unit& owner, const Unit& enemy, const SimState* si
     return known_to_army(owner, enemy, sim);
 }
 
+bool Weapon::passes_enemy_filters(const Unit& owner, const Unit& enemy, const SimState* sim,
+                                  const EntityRegistry& registry, bool ignore_blacklist) const {
+    if (enemy.do_not_target() || !may_target(owner, enemy, sim)) return false;
+    if (!ignore_blacklist && !blacklist.empty() && blacklisted(enemy.entity_id())) return false;
+    if (!is_weapon_targetable(owner, enemy, sim) || !can_attack(enemy, sim)) return false;
+    return !owner.passes_over(enemy, sim, registry);
+}
+
 Entity* Weapon::find_best_enemy(const Unit& owner, const std::vector<Entity*>& candidates,
                                 f32 range, bool use_3d, const SimState* sim,
                                 const EntityRegistry& registry, bool may_target_checked) const {
     return find_best_enemy_impl(owner, candidates, range, use_3d, sim, registry, may_target_checked,
-                                /*filters_checked=*/false);
+                                /*filters_checked=*/false, target_entity_id);
+}
+
+Entity* Weapon::find_best_enemy_filtered(const Unit& owner, const std::vector<Entity*>& candidates,
+                                         f32 range, bool use_3d, const SimState* sim,
+                                         const EntityRegistry& registry) const {
+    return find_best_enemy_impl(owner, candidates, range, use_3d, sim, registry,
+                                /*may_target_checked=*/true, /*filters_checked=*/true,
+                                target_entity_id);
 }
 
 Entity* Weapon::find_best_enemy_impl(const Unit& owner, const std::vector<Entity*>& candidates,
                                      f32 range, bool use_3d, const SimState* sim,
                                      const EntityRegistry& registry, bool may_target_checked,
-                                     bool filters_checked) const {
+                                     bool filters_checked, EntityId current_id) const {
     if (owner.army() < 0) {
         return nullptr;
     }
     const Vector3 at = owner.position();
     const Vector3 forward = aim_bone >= 0 ? owner.bone_world_forward(aim_bone)
                                           : quat_rotate(owner.orientation(), Vector3{0, 0, 1});
-    const Entity* current = target_entity_id ? registry.find(target_entity_id) : nullptr;
+    const Entity* current = current_id ? registry.find(current_id) : nullptr;
     constexpr u32 kNoCategory = 9999;
     Entity* best = nullptr;
     f32 best_distance = std::numeric_limits<f32>::infinity();
@@ -1046,29 +1078,39 @@ void Weapon::update_targeting(Unit& owner, EntityRegistry& registry, const SimSt
     const bool can_query = owner_army >= 0 && !(ignore_if_disabled && !enabled) &&
                            (!sim || static_cast<size_t>(owner_army) < sim->army_count());
     if (can_query) {
-        const u32 enemy_mask =
-            sim ? sim->enemy_army_mask(owner_army)
-                : (static_cast<u32>(owner_army) < EntityRegistry::kTargetArmySlots
-                       ? ~(u32{1} << static_cast<u32>(owner_army))
-                       : ~u32{0});
-        // Hoist all pure per-candidate filters ahead of the sort: only units that can actually
-        // be targeted are kept and sorted, yielding the exact same pick.
-        const auto keep = [&](const Entity& e) {
-            const auto& enemy = static_cast<const Unit&>(e);
-            if (enemy.do_not_target() || !may_target(owner, enemy, sim)) return false;
-            if (!blacklist.empty() && blacklisted(enemy.entity_id())) return false;
-            if (!is_weapon_targetable(owner, enemy, sim) || !can_attack(enemy, sim)) return false;
-            return !owner.passes_over(enemy, sim, registry);
-        };
-        thread_local std::vector<Entity*> candidates;
-        registry.units_in_radius_for_armies_into(owner.position().x, owner.position().z, reach,
-                                                 enemy_mask, /*include_overflow=*/true, candidates,
-                                                 keep);
-        if (const Entity* best =
-                find_best_enemy_impl(owner, candidates, reach, turreted || slaved_to_body, sim,
-                                     registry, /*may_target_checked=*/true,
-                                     /*filters_checked=*/true)) {
-            best_id = best->entity_id();
+        bool used_speculative = false;
+        if (const SpeculativePlan* plan = g_speculative_plan;
+            plan && plan->mutation_epoch && *plan->mutation_epoch == plan->snapshot_epoch) {
+            for (size_t i = 0; i < plan->count; ++i) {
+                if (plan->entries[i].weapon == this &&
+                    plan->entries[i].assumed_current_target == target_entity_id) {
+                    best_id = plan->entries[i].best_id;
+                    used_speculative = true;
+                    break;
+                }
+            }
+        }
+        if (!used_speculative) {
+            const u32 enemy_mask =
+                sim ? sim->enemy_army_mask(owner_army)
+                    : (static_cast<u32>(owner_army) < EntityRegistry::kTargetArmySlots
+                           ? ~(u32{1} << static_cast<u32>(owner_army))
+                           : ~u32{0});
+            // Hoist all pure per-candidate filters ahead of the sort: only units that can actually
+            // be targeted are kept and sorted, yielding the exact same pick.
+            const auto keep = [&](const Entity& e) {
+                return passes_enemy_filters(owner, static_cast<const Unit&>(e), sim, registry);
+            };
+            thread_local std::vector<Entity*> candidates;
+            registry.units_in_radius_for_armies_into(owner.position().x, owner.position().z, reach,
+                                                     enemy_mask, /*include_overflow=*/true,
+                                                     candidates, keep);
+            if (const Entity* best =
+                    find_best_enemy_impl(owner, candidates, reach, turreted || slaved_to_body, sim,
+                                         registry, /*may_target_checked=*/true,
+                                         /*filters_checked=*/true, target_entity_id)) {
+                best_id = best->entity_id();
+            }
         }
     }
     if (!best_id) {
@@ -1103,6 +1145,122 @@ void Weapon::update_targeting(Unit& owner, EntityRegistry& registry, const SimSt
     retarget_misses = 0;
     target_held = false;
     has_ground_target = false;
+}
+
+size_t Weapon::speculate_unit_targets(const Unit& owner, const EntityRegistry& registry,
+                                      const SimState* sim, SpeculativeTarget* out, size_t max_out) {
+    if (max_out == 0 || unpack_search_paused(owner) || owner.fire_state() == 1) {
+        return 0;
+    }
+    const i32 owner_army = owner.army();
+    if (owner_army < 0 || (sim && static_cast<size_t>(owner_army) >= sim->army_count())) {
+        return 0;
+    }
+    const Weapon* primary = primary_weapon(owner);
+    bool primary_holds_valid = false;
+    if (primary && primary->has_target()) {
+        if (primary->target_entity_id) {
+            const Entity* pt = registry.find(primary->target_entity_id);
+            primary_holds_valid = pt && !pt->destroyed() && primary->can_target(owner, *pt, sim);
+        } else {
+            primary_holds_valid = true;
+        }
+    }
+    const auto& queue = owner.command_queue();
+    const UnitCommand* order = queue.empty() ? nullptr : &queue.front();
+    const map::Terrain* terrain = sim ? sim->terrain() : nullptr;
+    const bool flier = owner.layer_enum() == UnitLayer::Air;
+    const EntityId ordered = attack_order_target(owner);
+    const bool owner_attacking = owner.attacking();
+    const bool owner_unpack = owner.need_unpack();
+    const bool owner_moved = owner.moved_last_tick();
+    const u32 enemy_mask = sim ? sim->enemy_army_mask(owner_army)
+                               : (static_cast<u32>(owner_army) < EntityRegistry::kTargetArmySlots
+                                      ? ~(u32{1} << static_cast<u32>(owner_army))
+                                      : ~u32{0});
+
+    thread_local std::vector<Entity*> candidates;
+    size_t written = 0;
+    for (const auto& wp : owner.weapons()) {
+        if (written >= max_out) break;
+        const Weapon& w = *wp;
+        if (!w.enabled || w.manual_fire || w.targets_projectiles || w.target_check_clock != 0) {
+            continue;
+        }
+        if (primary && primary != &w && primary_holds_valid) {
+            if (w.stop_on_primary_weapon_busy &&
+                primary->can_attack_target_of(owner, *primary, registry, sim)) {
+                continue;
+            }
+            if (w.prefers_primary_weapon_target &&
+                w.can_attack_target_of(owner, *primary, registry, sim)) {
+                const std::optional<Vector3> at = primary->target_point(registry);
+                if (at && w.in_firing_range(owner, *at) && w.in_heading_arc(owner, *at) &&
+                    (w.max_height_diff <= 0 ||
+                     std::fabs(at->y - owner.position().y) <= w.max_height_diff)) {
+                    continue;
+                }
+            }
+        }
+        const bool passing_over = w.retarget_cooldown != 0;
+        const bool ground_order = order && order->type == CommandType::Attack &&
+                                  !order->target_id && order->engaged && w.attacks_on_order() &&
+                                  w.can_attack_ground(order->target_pos, terrain);
+        if (!passing_over && ground_order &&
+            (flier || w.in_firing_range(owner, order->target_pos))) {
+            continue;
+        }
+        if (ordered && !passing_over) {
+            const Entity* target = registry.find(ordered);
+            if (target &&
+                (flier ? w.can_pick(owner, *target, sim) : w.can_target(owner, *target, sim))) {
+                continue;
+            }
+        }
+        if (owner_attacking && (owner_unpack || (w.auto_initiate_attack_command &&
+                                                 !owner.auto_initiate_allowed(registry)))) {
+            continue;
+        }
+        EntityId assumed_current = w.target_entity_id;
+        if (assumed_current) {
+            const Entity* target = registry.find(assumed_current);
+            if (!target || target->destroyed()) {
+                assumed_current = EntityId();
+            } else if (!w.can_target(owner, *target, sim) ||
+                       (w.always_recheck_target && !known_to_army(owner, *target, sim))) {
+                assumed_current = EntityId();
+            } else if (!w.always_recheck_target) {
+                continue;
+            }
+        } else if (w.has_ground_target && !w.always_recheck_target &&
+                   w.can_attack_ground(w.ground_target, terrain)) {
+            const f32 dx = w.ground_target.x - owner.position().x;
+            const f32 dz = w.ground_target.z - owner.position().z;
+            if (w.solution_status(owner, w.ground_target, dx * dx + dz * dz) ==
+                Solution::Available) {
+                continue;
+            }
+        }
+
+        const f32 reach = w.max_range * std::max(1.0f, w.tracking_radius);
+        const bool ignore_blacklist = w.blacklist.empty() || owner_moved;
+        const auto keep = [&](const Entity& e) {
+            return w.passes_enemy_filters(owner, static_cast<const Unit&>(e), sim, registry,
+                                          ignore_blacklist);
+        };
+        registry.units_in_radius_for_armies_into(owner.position().x, owner.position().z, reach,
+                                                 enemy_mask, /*include_overflow=*/true, candidates,
+                                                 keep);
+        EntityId best_id{};
+        if (const Entity* best =
+                w.find_best_enemy_impl(owner, candidates, reach, w.turreted || w.slaved_to_body,
+                                       sim, registry, /*may_target_checked=*/true,
+                                       /*filters_checked=*/true, assumed_current)) {
+            best_id = best->entity_id();
+        }
+        out[written++] = {&w, assumed_current, best_id};
+    }
+    return written;
 }
 
 void Weapon::acquire_projectile(const Unit& owner, EntityRegistry& registry, const SimState* sim) {
@@ -1639,6 +1797,7 @@ Projectile* Weapon::launch(Unit& owner, const Vector3& spawn_pos, const Entity* 
     }
     proj->in_water = in_water;
     EntityId proj_id = registry.register_entity(std::move(proj));
+    note_world_mutated();
     auto* proj_ptr = static_cast<Projectile*>(registry.find(proj_id));
     // The launch order it fired for is done.
     if (manual_fire) {

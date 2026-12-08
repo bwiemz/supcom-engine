@@ -291,10 +291,47 @@ public:
     Entity* find_best_enemy(const Unit& owner, const std::vector<Entity*>& candidates, f32 range,
                             bool use_3d, const SimState* sim, const EntityRegistry& registry,
                             bool may_target_checked = false) const;
+    /// Like find_best_enemy, when `candidates` has already been filtered with
+    /// `passes_enemy_filters` ahead of sorting.
+    Entity* find_best_enemy_filtered(const Unit& owner, const std::vector<Entity*>& candidates,
+                                     f32 range, bool use_3d, const SimState* sim,
+                                     const EntityRegistry& registry) const;
+    /// All pure per-candidate enemy filters hoisted ahead of sorting (may_target, do_not_target,
+    /// blacklist, cloak/omni targetability, can_attack, passes_over). Set `ignore_blacklist` when
+    /// simulating a unit whose blacklist will clear on move before update_targeting runs.
+    bool passes_enemy_filters(const Unit& owner, const Unit& enemy, const SimState* sim,
+                              const EntityRegistry& registry, bool ignore_blacklist = false) const;
     /// find_best_enemy's first tests of a candidate, each of it alone: alive (not dying), an
     /// enemy of the owner's army, and known to that army. A gather asks them before its sort
     /// (EntityRegistry::units_in_radius_if): fewer to sort, and the same pick.
     static bool may_target(const Unit& owner, const Unit& enemy, const SimState* sim);
+
+    /// Speculative per-weapon target search result computed on a worker thread before serial
+    /// commit. Consumed in O(1) inside update_targeting only when `assumed_current_target` matches
+    /// the weapon's target_entity_id at search time and no world mutation occurred since the
+    /// parallel snapshot.
+    struct SpeculativeTarget {
+        const Weapon* weapon = nullptr;
+        EntityId assumed_current_target{};
+        EntityId best_id{};
+    };
+    struct SpeculativePlan {
+        const SpeculativeTarget* entries = nullptr;
+        size_t count = 0;
+        u64* mutation_epoch = nullptr;
+        u64 snapshot_epoch = 0;
+    };
+    /// Compute speculative unit-target spatial searches for all eligible weapons on `owner`
+    /// (pure read-only; safe to call concurrently across distinct units once registry target_grid
+    /// and captors indexes are pre-warmed). Returns number of entries written into `out`.
+    static size_t speculate_unit_targets(const Unit& owner, const EntityRegistry& registry,
+                                         const SimState* sim, SpeculativeTarget* out,
+                                         size_t max_out);
+    /// Install/clear the active thread-local speculative plan during serial commit.
+    static void set_speculative_plan(const SpeculativePlan* plan);
+    /// Bump the active speculative plan's mutation epoch when Lua or command routing runs during
+    /// serial commit, forcing remaining units to fall back to exact serial target search.
+    static void note_world_mutated();
     /// The target is within MaxRadius (it may be tracked from farther) and
     /// outside MinRadius, horizontally.
     bool in_firing_range(const Unit& owner, const Entity& target) const;
@@ -434,11 +471,12 @@ private:
     /// CAimManipulator::Aim lobs them on the low arc.
     bool lobs_falling_shots() const;
     /// Internal find_best_enemy implementation; `filters_checked` skips pure filters already
-    /// hoisted into the spatial-grid predicate (`update_targeting`).
+    /// hoisted into the spatial-grid predicate (`update_targeting`), and `current_id` overrides
+    /// `target_entity_id` for read-only speculative evaluation.
     Entity* find_best_enemy_impl(const Unit& owner, const std::vector<Entity*>& candidates,
                                  f32 range, bool use_3d, const SimState* sim,
                                  const EntityRegistry& registry, bool may_target_checked,
-                                 bool filters_checked) const;
+                                 bool filters_checked, EntityId current_id) const;
 };
 
 /// Moho's UserUnit::CanAttackTarget

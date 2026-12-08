@@ -146,23 +146,32 @@ Entity* Unit::best_enemy(const std::vector<Entity*>& candidates, f32 range, SimC
 }
 
 Entity* Unit::find_patrol_target(const UnitCommand& cmd, SimContext& ctx) {
-    const PatrolBox box = patrol_box(*this, cmd);
     // The box runs the whole leg, often across the map, but find_best_enemy takes no unit
-    // farther than the scan radius from this one. Gathering by that radius (the same squared
-    // distance test), then the box's bounds and the box, gives the candidates the leg's box
-    // gave and find_best_enemy kept, in the same id order.
-    // best_enemy takes nothing without a sim, under construction or with no scan weapon, and only
-    // a unit Weapon::may_target keeps: the gather asks the same first.
-    if (!ctx.sim || is_being_built() || !scan_weapon()) return nullptr;
+    // farther than the scan radius from this one. Gathering from the per-army targeting grid by
+    // that radius (skipping friendly and neutral armies), then testing the leg's box and hoisting
+    // all pure enemy filters ahead of sorting, gives the exact same pick in canonical id order.
+    if (!ctx.sim || is_being_built()) return nullptr;
+    const Weapon* weapon = scan_weapon();
+    if (!weapon) return nullptr;
+    const i32 own_army = army();
+    if (own_army < 0 || static_cast<size_t>(own_army) >= ctx.sim->army_count() ||
+        (weapon->ignore_if_disabled && !weapon->enabled)) {
+        return nullptr;
+    }
+    const PatrolBox box = patrol_box(*this, cmd);
     const f32 radius = guard_scan_radius();
+    const u32 enemy_mask = ctx.sim->enemy_army_mask(own_army);
     const auto keep = [&](const Entity& e) {
         return box.in_bounds(e.position()) && box.contains(e.position()) &&
-               Weapon::may_target(*this, static_cast<const Unit&>(e), ctx.sim);
+               weapon->passes_enemy_filters(*this, static_cast<const Unit&>(e), ctx.sim,
+                                            ctx.registry);
     };
     thread_local std::vector<Entity*> candidates;
-    ctx.registry.units_in_radius_into(position().x, position().z, std::fabs(radius), candidates,
-                                      keep);
-    return best_enemy(candidates, radius, ctx, /*may_target_checked=*/true);
+    ctx.registry.units_in_radius_for_armies_into(position().x, position().z, std::fabs(radius),
+                                                 enemy_mask, /*include_overflow=*/true, candidates,
+                                                 keep);
+    return weapon->find_best_enemy_filtered(*this, candidates, radius, false, ctx.sim,
+                                            ctx.registry);
 }
 
 Entity* Unit::find_patrol_work(const UnitCommand& cmd, SimContext& ctx) {

@@ -4,7 +4,6 @@
 #include <atomic>
 #include <condition_variable>
 #include <exception>
-#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -13,20 +12,23 @@ namespace osc {
 
 namespace {
 
-/// One for_each's work, shared with the threads that take part: a worker
-/// that wakes late finds its chunks all taken and leaves, never touching the
-/// next call's.
+/// One dispatch's work, stack-allocated in the caller and referenced by active
+/// workers while Impl::job points to it. The caller clears Impl::job under
+/// Impl::m and waits until done == chunks && active_workers == 0 before the
+/// stack frame unwinds, so no worker can ever touch a finished Job.
 struct Job {
-    const WorkerPool::Range* fn = nullptr;
+    WorkerPool::RawRange fn = nullptr;
+    void* ctx = nullptr;
     size_t count = 0;
     size_t grain = 1;
     size_t chunks = 0;
     std::atomic<size_t> next{0};
     std::atomic<size_t> done{0};
-    std::exception_ptr failure; // under Impl::m; rethrown after every chunk completes
+    size_t active_workers = 0;  // guarded by Impl::m
+    std::exception_ptr failure; // guarded by Impl::m; rethrown after every chunk completes
 };
 
-/// Whether this thread is running a chunk (a for_each inside one runs inline).
+/// Whether this thread is running a chunk (a dispatch inside one runs inline).
 thread_local bool g_in_chunk = false;
 
 struct InChunk {
@@ -39,10 +41,10 @@ struct InChunk {
 
 struct WorkerPool::Impl {
     std::vector<std::thread> threads;
-    std::mutex call; ///< one for_each at a time
-    std::mutex m;    ///< guards job, generation, stop
+    std::mutex call; ///< one dispatch at a time
+    std::mutex m;    ///< guards job, generation, stop, active_workers, failure
     std::condition_variable work, finished;
-    std::shared_ptr<Job> job;
+    Job* job = nullptr;
     u64 generation = 0;
     bool stop = false;
     std::atomic<bool> enabled{true};
@@ -58,41 +60,51 @@ struct WorkerPool::Impl {
 
     void run(Job& j) {
         const InChunk guard;
+        size_t local_done = 0;
         for (;;) {
-            const size_t begin = j.next.fetch_add(j.grain);
-            if (begin >= j.count) break;
+            const size_t idx = j.next.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= j.chunks) break;
+            const size_t begin = idx * j.grain;
             try {
-                (*j.fn)(begin, std::min(begin + j.grain, j.count));
+                j.fn(begin, std::min(begin + j.grain, j.count), j.ctx);
             } catch (...) {
                 const std::lock_guard lock(m);
                 if (!j.failure) j.failure = std::current_exception();
             }
-            if (j.done.fetch_add(1) + 1 == j.chunks) {
-                const std::lock_guard<std::mutex> lock(m);
-                finished.notify_all();
-            }
+            ++local_done;
+        }
+        if (local_done > 0) {
+            j.done.fetch_add(local_done, std::memory_order_release);
         }
     }
 
     void worker() {
         u64 seen = 0;
         for (;;) {
-            std::shared_ptr<Job> mine;
+            Job* mine = nullptr;
             {
                 std::unique_lock<std::mutex> lock(m);
-                work.wait(lock, [&] { return stop || generation != seen; });
+                work.wait(lock, [&] { return stop || (generation != seen && job != nullptr); });
                 if (stop) return;
                 seen = generation;
                 mine = job;
+                ++mine->active_workers;
             }
-            if (mine) run(*mine);
+            run(*mine);
+            {
+                const std::lock_guard<std::mutex> lock(m);
+                if (--mine->active_workers == 0 &&
+                    mine->done.load(std::memory_order_acquire) == mine->chunks) {
+                    finished.notify_all();
+                }
+            }
         }
     }
 };
 
 WorkerPool::WorkerPool() : impl_(new Impl) {
     const u32 hardware = std::max(1u, std::thread::hardware_concurrency());
-    const u32 count = hardware > 2 ? hardware - 2 : 0;
+    const u32 count = std::max(1u, hardware > 2 ? hardware - 2 : 1u);
     try {
         for (u32 i = 0; i < count; ++i) impl_->threads.emplace_back([this] { impl_->worker(); });
     } catch (...) {
@@ -111,38 +123,66 @@ WorkerPool& WorkerPool::instance() {
 }
 
 u32 WorkerPool::workers() const {
-    return impl_->enabled ? static_cast<u32>(impl_->threads.size()) : 0;
+    return impl_->enabled.load(std::memory_order_relaxed) ? static_cast<u32>(impl_->threads.size())
+                                                          : 0;
 }
 
 void WorkerPool::set_enabled(bool enabled) {
-    impl_->enabled = enabled;
+    impl_->enabled.store(enabled, std::memory_order_relaxed);
+}
+
+bool WorkerPool::enabled() const {
+    return impl_->enabled.load(std::memory_order_relaxed);
 }
 
 void WorkerPool::for_each(size_t count, size_t grain, const Range& fn) {
     if (count == 0) return;
+    const auto thunk = [](size_t begin, size_t end, void* raw) {
+        (*static_cast<const Range*>(raw))(begin, end);
+    };
+    for_each_raw(count, grain, thunk, const_cast<void*>(static_cast<const void*>(&fn)));
+}
+
+void WorkerPool::for_each_raw(size_t count, size_t grain, RawRange fn, void* ctx) {
+    if (count == 0) return;
     grain = std::max<size_t>(grain, 1);
-    if (!impl_->enabled || impl_->threads.empty() || g_in_chunk || count <= grain) {
+    if (!impl_->enabled.load(std::memory_order_relaxed) || impl_->threads.empty() || g_in_chunk ||
+        count <= grain) {
         const InChunk guard;
-        fn(0, count);
+        fn(0, count, ctx);
         return;
     }
     const std::lock_guard<std::mutex> one(impl_->call);
-    auto job = std::make_shared<Job>();
-    job->fn = &fn;
-    job->count = count;
-    job->grain = grain;
-    job->chunks = (count + grain - 1) / grain;
+    const size_t chunks = (count + grain - 1) / grain;
+    Job job;
+    job.fn = fn;
+    job.ctx = ctx;
+    job.count = count;
+    job.grain = grain;
+    job.chunks = chunks;
+    size_t wake = 0;
+    const size_t total_threads = impl_->threads.size();
     {
         const std::lock_guard<std::mutex> lock(impl_->m);
-        impl_->job = job;
+        impl_->job = &job;
         ++impl_->generation;
+        wake = std::min(chunks - 1, total_threads);
     }
-    impl_->work.notify_all();
-    impl_->run(*job);
-    std::unique_lock<std::mutex> lock(impl_->m);
-    impl_->finished.wait(lock, [&] { return job->done.load() == job->chunks; });
-    impl_->job.reset();
-    if (job->failure) std::rethrow_exception(job->failure);
+    if (wake >= total_threads) {
+        impl_->work.notify_all();
+    } else {
+        for (size_t i = 0; i < wake; ++i) impl_->work.notify_one();
+    }
+    impl_->run(job);
+    {
+        std::unique_lock<std::mutex> lock(impl_->m);
+        impl_->job = nullptr;
+        impl_->finished.wait(lock, [&] {
+            return job.done.load(std::memory_order_acquire) == job.chunks &&
+                   job.active_workers == 0;
+        });
+    }
+    if (job.failure) std::rethrow_exception(job.failure);
 }
 
 } // namespace osc

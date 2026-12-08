@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/worker_pool.hpp"
 #include "sim/ai_personality.hpp"
 #include "sim/armor_definition.hpp"
 #include "sim/army_brain.hpp"
@@ -400,6 +401,9 @@ public:
 
     // Lua state access (for weapon/projectile updates)
     lua_State* lua_state() const { return L_; }
+
+    /// Process-wide worker pool for deterministic read-only sim parallelism.
+    osc::WorkerPool& worker_pool() const { return osc::WorkerPool::instance(); }
 
     /// One beat, Moho's Sim::AdvanceBeat: its commands, its tick unless the game is paused or
     /// over, then the deletion queue, the effects, the Lua collection and the checksum.
@@ -1166,6 +1170,7 @@ private:
     /// searches.
     void tick_armies();
     void navigate_units(const std::vector<EntityId>& ids);
+    void tick_army_weapons(const std::vector<EntityId>& units, SimContext& ctx);
     /// Moho's stage B: each unit's orders, in creation order.
     void tick_unit_orders();
     /// Moho's stage A (CTaskStage::UserFrame over Entity::TaskTick): each entity in the walk's

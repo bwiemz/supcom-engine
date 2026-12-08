@@ -29,6 +29,7 @@
 #include "sim/script_class.hpp"
 #include "sim/shield.hpp"
 #include "sim/unit.hpp"
+#include "sim/weapon.hpp"
 #include "sim/world_snapshot.hpp"
 
 extern "C" {
@@ -62,6 +63,10 @@ namespace {
 
 /// The registry key under which a Lua state holds its sim (lua_sim.hpp).
 constexpr const char* kSimKey = "osc_sim_state";
+
+/// Active mutation counter during SimState::recon_tick serial commit; bumped whenever
+/// OnIntelChange / OnDetectedBy executes Lua so remaining entities recompute recon_detect.
+thread_local u64* g_recon_mutation_epoch = nullptr;
 
 } // namespace
 
@@ -1459,6 +1464,7 @@ bool apply_silo_build(Unit& unit, const UnitCommand& cmd) {
 
 u32 SimState::route_command(const std::vector<EntityId>& unit_ids, const UnitCommand& command,
                             bool clear_existing) {
+    Weapon::note_world_mutated();
     // A player's order is a command, applied in a beat as Moho applies it:
     // under a network session it is broadcast and every peer schedules it
     // for the same beat; in single-player it is scheduled for the next beat.
@@ -2688,21 +2694,30 @@ void SimState::advance_tick() {
     }
     // Moho clears the beat's resource accumulators globally before any army or task runs.
     // Paused beats never enter advance_tick, so their last report remains available.
-    entity_registry_.for_each_unit([](Entity& e) {
-        auto& unit = static_cast<Unit&>(e);
-        if (!unit.destroyed() && !unit.is_dying()) {
-            auto& economy = unit.economy();
-            economy.produced_mass = 0;
-            economy.produced_energy = 0;
-            economy.reclaimed_mass = 0;
-            economy.reclaimed_energy = 0;
-            economy.spent_mass = 0;
-            economy.spent_energy = 0;
-        }
-    });
+    {
+        PROFILE_ZONE("Sim::econ_zero");
+        entity_registry_.for_each_unit([](Entity& e) {
+            auto& unit = static_cast<Unit&>(e);
+            if (!unit.destroyed() && !unit.is_dying()) {
+                auto& economy = unit.economy();
+                economy.produced_mass = 0;
+                economy.produced_energy = 0;
+                economy.reclaimed_mass = 0;
+                economy.reclaimed_energy = 0;
+                economy.spent_mass = 0;
+                economy.spent_energy = 0;
+            }
+        });
+    }
     // Each army's tick begins by destroying its spent platoons (Moho's CArmyImpl::OnTick).
-    clean_up_platoons();
-    update_influence_maps();
+    {
+        PROFILE_ZONE("Sim::platoons");
+        clean_up_platoons();
+    }
+    {
+        PROFILE_ZONE("Sim::influence_update");
+        update_influence_maps();
+    }
 
     if (pathfinder_) {
         pathfinder_->reset_request_count();
@@ -2724,7 +2739,10 @@ void SimState::advance_tick() {
 
     update_visibility();
     update_decal_sight();
-    feed_influence_map();
+    {
+        PROFILE_ZONE("Sim::influence_feed");
+        feed_influence_map();
+    }
 
     // --- Victory-condition enforcement (mode + team aware) ---
     update_victory();
@@ -2742,16 +2760,25 @@ void SimState::advance_tick() {
 
     destroy_orphaned_stored_units();
 
-    kill_cleanup();
+    {
+        PROFILE_ZONE("Sim::kill_cleanup");
+        kill_cleanup();
+    }
     // Moho's AdvanceCoords, after KillCleanup: the tick's moves are committed at once.
-    entity_registry_.advance_coords();
+    {
+        PROFILE_ZONE("Sim::advance_coords");
+        entity_registry_.advance_coords();
+    }
     // AdvanceBeat's roll of the debug canvas: this tick's drawing is the last tick's
     debug_lines_ = debug_canvas_.take();
 }
 
 void SimState::end_beat(bool ticked) {
-    run_deletion_queue();
-    delete_unheld_commands();
+    {
+        PROFILE_ZONE("Sim::deletion_queue");
+        run_deletion_queue();
+        delete_unheld_commands();
+    }
 
     // VFX: expire timed effects (decals, splats) and garbage collect destroyed ones
     {
@@ -2779,16 +2806,19 @@ void SimState::end_beat(bool ticked) {
     // Entities unregistered this tick may still have been on the C++ stack
     // (destroyed from their own callbacks); only now is freeing them safe,
     // their Lua handles cut first.
-    entity_registry_.collect_garbage([this](Entity& e) {
-        if (e.is_prop()) {
-            auto& prop = static_cast<Prop&>(e);
-            if (prop.bounded_handle != -1) {
-                bounded_props_.remove(prop.bounded_handle);
-                prop.bounded_handle = -1;
+    {
+        PROFILE_ZONE("Sim::entity_gc");
+        entity_registry_.collect_garbage([this](Entity& e) {
+            if (e.is_prop()) {
+                auto& prop = static_cast<Prop&>(e);
+                if (prop.bounded_handle != -1) {
+                    bounded_props_.remove(prop.bounded_handle);
+                    prop.bounded_handle = -1;
+                }
             }
-        }
-        release_script_handle(e);
-    });
+            release_script_handle(e);
+        });
+    }
 
     if (beat_observer_) {
         PROFILE_ZONE("Sim::observer");
@@ -2836,7 +2866,8 @@ void SimState::tick_army_economy(size_t index) {
     PROFILE_ZONE("Sim::economy");
     ArmyBrain& army = *armies_[index];
     request_economy_events(index);
-    std::vector<ArmyBrain*> allies;
+    thread_local std::vector<ArmyBrain*> allies;
+    allies.clear();
     for (const auto& other : armies_) {
         if (other.get() != &army && army.is_ally(other->index())) {
             allies.push_back(other.get());
@@ -3084,10 +3115,39 @@ void SimState::tick_armies() {
             tick_army_economy(index);
         }
         if (moho_pathing_) {
-            navigate_units(units);
-            steer_units(*this, units);
+            {
+                PROFILE_ZONE("Sim::armies_nav");
+                navigate_units(units);
+            }
+            {
+                PROFILE_ZONE("Sim::armies_steer");
+                steer_units(*this, units);
+            }
         }
         SimContext ctx = sim_context();
+        tick_army_weapons(units, ctx);
+        if (path_tables_ && index < n) {
+            PROFILE_ZONE("Sim::armies_path_queue");
+            i32 budget = path::kArmyPathBudget;
+            armies_[index]->path_queue().work(*path_tables_, budget);
+        }
+    }
+}
+
+void SimState::tick_army_weapons(const std::vector<EntityId>& units, SimContext& ctx) {
+    PROFILE_ZONE("Sim::armies_weapons");
+    if (units.empty()) {
+        return;
+    }
+    constexpr size_t kParallelThreshold = 64;
+    constexpr size_t kGrain = 32;
+    constexpr size_t kRespecThreshold = 128;
+    constexpr u32 kMaxRespecs = 4;
+
+    const bool pool_available = entity_registry_.grid_initialized() &&
+                                worker_pool().workers() > 0 && units.size() >= kParallelThreshold;
+
+    if (!pool_available) {
         for (const EntityId id : units) {
             Entity* e = entity_registry_.find(id);
             if (e && !e->destroyed() && e->is_unit() &&
@@ -3095,11 +3155,167 @@ void SimState::tick_armies() {
                 static_cast<Unit*>(e)->tick_weapons(ctx);
             }
         }
-        if (path_tables_ && index < n) {
-            i32 budget = path::kArmyPathBudget;
-            armies_[index]->path_queue().work(*path_tables_, budget);
+        return;
+    }
+
+    struct EligibleUnit {
+        size_t unit_idx = 0;
+        const Unit* unit = nullptr;
+        u32 plan_offset = 0;
+        u32 plan_cap = 0;
+        u32 plan_count = 0;
+        u64 plan_epoch = 0;
+    };
+    thread_local std::vector<EligibleUnit> eligible;
+    thread_local std::vector<Weapon::SpeculativeTarget> plans_buf;
+    eligible.clear();
+    plans_buf.clear();
+
+    u32 total_slots = 0;
+    for (size_t idx = 0; idx < units.size(); ++idx) {
+        Entity* e = entity_registry_.find(units[idx]);
+        if (!e || e->destroyed() || !e->is_unit()) {
+            continue;
+        }
+        const auto* u = static_cast<const Unit*>(e);
+        if (u->is_dying() || u->is_being_built() || u->transport_id() || u->fire_state() == 1 ||
+            u->weapons().empty()) {
+            continue;
+        }
+        u32 ready_weapons = 0;
+        for (const auto& w : u->weapons()) {
+            if (w->enabled && !w->manual_fire && !w->targets_projectiles &&
+                w->target_check_clock == 0) {
+                ++ready_weapons;
+            }
+        }
+        if (ready_weapons > 0) {
+            eligible.push_back({idx, u, total_slots, ready_weapons, 0, 0});
+            total_slots += ready_weapons;
         }
     }
+
+    if (eligible.size() < kParallelThreshold) {
+        for (const EntityId id : units) {
+            Entity* e = entity_registry_.find(id);
+            if (e && !e->destroyed() && e->is_unit() &&
+                !static_cast<const Unit*>(e)->weapons().empty()) {
+                static_cast<Unit*>(e)->tick_weapons(ctx);
+            }
+        }
+        return;
+    }
+
+    // Pre-warm lazy mutable EntityRegistry indexes on the main thread before concurrent reads.
+    {
+        thread_local std::vector<Entity*> warm;
+        entity_registry_.units_in_radius_for_armies_into(0.0f, 0.0f, 0.0f, 0u, false, warm,
+                                                         [](const Entity&) { return false; });
+        (void)entity_registry_.captors_of(EntityId{});
+    }
+
+    plans_buf.resize(total_slots);
+    EligibleUnit* const eligible_data = eligible.data();
+    Weapon::SpeculativeTarget* const plans_data = plans_buf.data();
+    const auto speculate_range = [&](size_t begin_elig, size_t end_elig, u64 epoch) {
+        PROFILE_ZONE("Sim::armies_weapons_par");
+        const size_t n = end_elig - begin_elig;
+        worker_pool().parallel_for(n, kGrain, [&](size_t lo, size_t hi) {
+            for (size_t k = lo; k < hi; ++k) {
+                EligibleUnit& item = eligible_data[begin_elig + k];
+                const Unit* u = item.unit;
+                if (!u || u->destroyed() || u->is_dying() || u->is_being_built() ||
+                    u->transport_id() || u->fire_state() == 1) {
+                    item.plan_count = 0;
+                    item.plan_epoch = epoch;
+                    continue;
+                }
+                item.plan_count = static_cast<u32>(Weapon::speculate_unit_targets(
+                    *u, entity_registry_, this, plans_data + item.plan_offset, item.plan_cap));
+                item.plan_epoch = epoch;
+            }
+        });
+    };
+
+    u64 mutation_epoch = 0;
+    u64 snapshot_epoch = 0;
+    speculate_range(0, eligible.size(), snapshot_epoch);
+
+    struct PlanResetGuard {
+        ~PlanResetGuard() { Weapon::set_speculative_plan(nullptr); }
+    } plan_reset_guard;
+
+    PROFILE_ZONE("Sim::armies_weapons_commit");
+    size_t elig_cursor = 0;
+    u32 respec_count = 0;
+    for (size_t idx = 0; idx < units.size(); ++idx) {
+        const EntityId id = units[idx];
+        Entity* e = entity_registry_.find(id);
+        if (!e || e->destroyed() || !e->is_unit() ||
+            static_cast<const Unit*>(e)->weapons().empty()) {
+            if (elig_cursor < eligible.size() && eligible[elig_cursor].unit_idx == idx) {
+                ++elig_cursor;
+            }
+            continue;
+        }
+        auto* u = static_cast<Unit*>(e);
+
+        // If a prior unit's Lua callback or command mutated world state, check whether a long
+        // non-firing run of eligible units begins here and re-speculate that slice in parallel.
+        if (mutation_epoch != snapshot_epoch && respec_count < kMaxRespecs &&
+            elig_cursor < eligible.size() && eligible[elig_cursor].unit_idx == idx &&
+            eligible.size() - elig_cursor >= kRespecThreshold) {
+            size_t quiet_run = 0;
+            for (size_t j = elig_cursor; j < eligible.size(); ++j) {
+                const Entity* ce = entity_registry_.find(units[eligible[j].unit_idx]);
+                if (!ce || ce->destroyed() || !ce->is_unit()) {
+                    ++quiet_run;
+                    continue;
+                }
+                const auto& cu = static_cast<const Unit&>(*ce);
+                bool may_fire = false;
+                for (const auto& w : cu.weapons()) {
+                    if (w->enabled && !w->manual_fire && w->has_target() && w->fire_clock <= 1) {
+                        may_fire = true;
+                        break;
+                    }
+                }
+                if (may_fire) break;
+                ++quiet_run;
+            }
+            if (quiet_run >= kRespecThreshold) {
+                thread_local std::vector<Entity*> warm;
+                entity_registry_.units_in_radius_for_armies_into(
+                    0.0f, 0.0f, 0.0f, 0u, false, warm, [](const Entity&) { return false; });
+                (void)entity_registry_.captors_of(EntityId{});
+                for (size_t j = elig_cursor; j < elig_cursor + quiet_run; ++j) {
+                    Entity* ce = entity_registry_.find(units[eligible[j].unit_idx]);
+                    eligible[j].unit = (ce && !ce->destroyed() && ce->is_unit())
+                                           ? static_cast<const Unit*>(ce)
+                                           : nullptr;
+                }
+                snapshot_epoch = mutation_epoch;
+                ++respec_count;
+                speculate_range(elig_cursor, elig_cursor + quiet_run, snapshot_epoch);
+            }
+        }
+
+        Weapon::SpeculativePlan plan{};
+        plan.mutation_epoch = &mutation_epoch;
+        plan.snapshot_epoch = snapshot_epoch;
+        if (elig_cursor < eligible.size() && eligible[elig_cursor].unit_idx == idx) {
+            if (mutation_epoch == snapshot_epoch &&
+                eligible[elig_cursor].plan_epoch == snapshot_epoch &&
+                eligible[elig_cursor].plan_count > 0) {
+                plan.entries = plans_buf.data() + eligible[elig_cursor].plan_offset;
+                plan.count = eligible[elig_cursor].plan_count;
+            }
+            ++elig_cursor;
+        }
+        Weapon::set_speculative_plan(&plan);
+        u->tick_weapons(ctx);
+    }
+    Weapon::set_speculative_plan(nullptr);
 }
 
 void SimState::navigate_units(const std::vector<EntityId>& ids) {
@@ -3142,8 +3358,10 @@ void SimState::update_entities() {
             stepping_events_.emplace_back(evt.unit_id(), &evt);
         }
     });
-    std::stable_sort(stepping_events_.begin(), stepping_events_.end(),
-                     [](const auto& a, const auto& b) { return a.first < b.first; });
+    if (stepping_events_.size() > 1) {
+        std::stable_sort(stepping_events_.begin(), stepping_events_.end(),
+                         [](const auto& a, const auto& b) { return a.first < b.first; });
+    }
 
     // Units on paths look ahead for others they would meet (M203c).
     if (!moho_pathing_) {
@@ -3152,9 +3370,42 @@ void SimState::update_entities() {
 
     followed_.clear();
     std::vector<EntityId>& walk = entity_registry_.walk();
-    std::vector<EntityId> walked;
-    walked.reserve(walk.size());
-    std::unordered_map<EntityId, size_t> put_back;
+    thread_local std::vector<EntityId> walked_scratch;
+    walked_scratch.clear();
+    walked_scratch.reserve(walk.size());
+    thread_local std::vector<std::pair<EntityId, size_t>> put_back_scratch;
+    put_back_scratch.clear();
+
+    enum class StepZone : u8 { None, Unit, Projectile, Beam, Shield, Prop, Other };
+    const auto zone_name = [](StepZone z) -> const char* {
+        switch (z) {
+        case StepZone::Unit: return "Sim::entities_units";
+        case StepZone::Projectile: return "Sim::entities_projectiles";
+        case StepZone::Beam: return "Sim::entities_beams";
+        case StepZone::Shield: return "Sim::entities_shields";
+        case StepZone::Prop: return "Sim::entities_props";
+        case StepZone::Other: return "Sim::entities_other";
+        case StepZone::None: return nullptr;
+        }
+        return nullptr;
+    };
+    const bool profiling = Profiler::instance().enabled();
+    struct ZoneResetGuard {
+        StepZone active = StepZone::None;
+        void switch_to(StepZone want, const char* name) {
+            if (want == active) return;
+            if (active != StepZone::None) Profiler::instance().pop_zone();
+            active = Profiler::instance().push_zone(name) ? want : StepZone::None;
+        }
+        void clear() {
+            if (active != StepZone::None) {
+                Profiler::instance().pop_zone();
+                active = StepZone::None;
+            }
+        }
+        ~ZoneResetGuard() { clear(); }
+    } zone_guard;
+
     size_t last_step = 0;
     for (size_t i = 0; i < walk.size(); ++i) {
         const EntityId id = walk[i];
@@ -3163,14 +3414,23 @@ void SimState::update_entities() {
             continue;
         }
         e->tick_scroller();
-        Entity* parent = attach_parent(*e);
+        Entity* parent = nullptr;
+        if (e->parent_entity_id() || e->is_collision_beam() ||
+            (e->is_unit() && static_cast<const Unit*>(e)->transport_id())) {
+            parent = attach_parent(*e);
+        }
         // Moho's Entity::TaskTick returns -4 and CTaskStage::UserFrame runs it again at the end of
         // the frame; a wait no step has ended since the last (a cycle) is let go.
         if (parent && parent->walk() == Entity::Walk::Stepping &&
             parent->stepped_tick() != tick_count_ && parent->stepped_tick() == e->stepped_tick()) {
-            const auto again = put_back.find(id);
-            if (again == put_back.end() || again->second < last_step) {
-                put_back[id] = i;
+            auto again = std::find_if(put_back_scratch.begin(), put_back_scratch.end(),
+                                      [id](const auto& p) { return p.first == id; });
+            if (again == put_back_scratch.end() || again->second < last_step) {
+                if (again == put_back_scratch.end()) {
+                    put_back_scratch.emplace_back(id, i);
+                } else {
+                    again->second = i;
+                }
                 walk.push_back(id);
                 continue;
             }
@@ -3183,6 +3443,15 @@ void SimState::update_entities() {
                 follow_parent(*e, *parent);
             }
         }
+        if (profiling) {
+            StepZone want = StepZone::Other;
+            if (e->is_unit()) want = StepZone::Unit;
+            else if (e->is_projectile()) want = StepZone::Projectile;
+            else if (e->is_collision_beam()) want = StepZone::Beam;
+            else if (e->is_shield()) want = StepZone::Shield;
+            else if (e->is_prop()) want = StepZone::Prop;
+            zone_guard.switch_to(want, zone_name(want));
+        }
         e->set_stepped_tick(tick_count_);
         const Entity::Walk next = step_entity(*e, parent != nullptr, ctx);
         e = entity_registry_.find(id);
@@ -3190,12 +3459,14 @@ void SimState::update_entities() {
             continue;
         }
         if (next == Entity::Walk::Stepping) {
-            walked.push_back(id);
+            walked_scratch.push_back(id);
         } else {
             e->set_walk(next);
         }
     }
-    walk = std::move(walked);
+    zone_guard.clear();
+    walk.swap(walked_scratch);
+    walked_scratch.clear();
     stepping_events_.clear();
     // With Moho pathing, units meet as Moho's motion has them (collide_units), which leaves
     // submerged units be (ProcessSurfaceCollisionFromLastMove skips LAYER_Sub).
@@ -3801,11 +4072,17 @@ u8 SimState::recon_in(f32 x0, f32 z0, f32 x1, f32 z1, f32 y, u32 viewer) const {
 
 void SimState::update_visibility() {
     PROFILE_ZONE("Sim::visibility");
-    sync_intel();
+    {
+        PROFILE_ZONE("Sim::visibility_sync");
+        sync_intel();
+    }
     if (!intel_grids_) {
         return;
     }
-    refresh_blips();
+    {
+        PROFILE_ZONE("Sim::visibility_blips");
+        refresh_blips();
+    }
     const u32 army = recon_army();
     if (army < intel_grids_->armies()) {
         recon_tick(army);
@@ -3992,6 +4269,7 @@ void SimState::forget_gone(u32 army) {
 // CAiReconDBImpl::ReconTick (FR ai/CAiReconDBImpl.cpp:520): a held blip's changes in unit order,
 // then the new blips', each OnIntelChange before its OnDetectedBy (GenerateNewBlips).
 void SimState::recon_tick(u32 army) {
+    PROFILE_ZONE("Sim::visibility_recon");
     forget_gone(army);
     const u32 sharers = intel_sharers(army);
     const u32 bit = 1u << army;
@@ -4021,24 +4299,106 @@ void SimState::recon_tick(u32 army) {
         EntityId id{};
         EntityVisSnapshot now;
     };
-    std::vector<Fresh> fresh;
-    for (const EntityId id : recon_units_scratch_) {
-        Entity* e = entity_registry_.find(id);
-        if (!e || e->destroyed()) {
-            continue;
+    thread_local std::vector<Fresh> fresh;
+    fresh.clear();
+
+    struct ReconSample {
+        Entity* entity = nullptr;
+        u8 flags = 0;
+    };
+    constexpr size_t kReconParallelThreshold = 256;
+    constexpr size_t kReconGrain = 64;
+    constexpr size_t kReconRespecThreshold = 1024;
+    constexpr size_t kReconQuietBeforeRespec = 16;
+    constexpr u32 kMaxReconRespecs = 2;
+
+    const size_t count = recon_units_scratch_.size();
+    const bool pool_available = worker_pool().workers() > 0 && count >= kReconParallelThreshold;
+    thread_local std::vector<ReconSample> samples;
+    ReconSample* samples_data = nullptr;
+    if (pool_available) {
+        samples.resize(count);
+        samples_data = samples.data();
+    }
+
+    const auto sample_range = [&](size_t begin_idx, size_t end_idx) {
+        PROFILE_ZONE("Sim::visibility_recon_par");
+        const size_t n = end_idx - begin_idx;
+        worker_pool().parallel_for(n, kReconGrain, [&](size_t lo, size_t hi) {
+            for (size_t k = lo; k < hi; ++k) {
+                const size_t idx = begin_idx + k;
+                Entity* e = entity_registry_.find(recon_units_scratch_[idx]);
+                if (!e || e->destroyed()) {
+                    samples_data[idx] = {nullptr, 0};
+                    continue;
+                }
+                samples_data[idx] = {e, recon_detect(*e, e->position(), army, sharers)};
+            }
+        });
+    };
+
+    u64 recon_epoch = 0;
+    u64 snapshot_epoch = 0;
+    size_t sample_end = 0;
+    if (pool_available) {
+        sample_range(0, count);
+        sample_end = count;
+    }
+
+    struct ReconEpochGuard {
+        u64* prev;
+        explicit ReconEpochGuard(u64* cur) : prev(g_recon_mutation_epoch) {
+            g_recon_mutation_epoch = cur;
         }
-        const u8 f = recon_detect(*e, e->position(), army, sharers);
+        ~ReconEpochGuard() { g_recon_mutation_epoch = prev; }
+    } recon_epoch_guard(&recon_epoch);
+
+    PROFILE_ZONE("Sim::visibility_recon_commit");
+    u32 respec_count = 0;
+    size_t quiet_since_mutation = 0;
+    for (size_t idx = 0; idx < count; ++idx) {
+        const EntityId id = recon_units_scratch_[idx];
+        Entity* e = nullptr;
+        u8 f = 0;
+        if (pool_available && recon_epoch == snapshot_epoch && idx < sample_end) {
+            e = samples[idx].entity;
+            if (!e) continue;
+            f = samples[idx].flags;
+        } else {
+            if (pool_available && recon_epoch != snapshot_epoch &&
+                respec_count < kMaxReconRespecs &&
+                quiet_since_mutation >= kReconQuietBeforeRespec &&
+                count - idx >= kReconRespecThreshold) {
+                snapshot_epoch = recon_epoch;
+                ++respec_count;
+                quiet_since_mutation = 0;
+                sample_range(idx, count);
+                sample_end = count;
+                e = samples[idx].entity;
+                if (!e) continue;
+                f = samples[idx].flags;
+            } else {
+                e = entity_registry_.find(id);
+                if (!e || e->destroyed()) {
+                    continue;
+                }
+                f = recon_detect(*e, e->position(), army, sharers);
+            }
+        }
+        const u64 epoch_before = recon_epoch;
         const EntityVisSnapshot now{(f & kReconLOS) != 0, (f & kReconRadar) != 0,
                                     (f & kReconSonar) != 0, (f & kReconOmni) != 0};
         const bool own = e->army() == static_cast<i32>(army);
         const bool had = !own && holds_blip(*e, army);
         if (!own && !had && now.any()) {
             fresh.push_back({id, now});
+            if (recon_epoch != snapshot_epoch) ++quiet_since_mutation;
             continue;
         }
         if (!own && !had) {
             // Not owned, not previously holding a blip, and not detected now: skip creating an
             // all-false prev_entity_vis_ entry.
+            if (recon_epoch != snapshot_epoch) ++quiet_since_mutation;
             continue;
         }
         EntityVisSnapshot& slot = prev_entity_vis_[id][army];
@@ -4063,6 +4423,11 @@ void SimState::recon_tick(u32 army) {
                 static_cast<Unit&>(*e).set_recon_held_stamp(held_stamp);
             }
             fire(id, was, now);
+        }
+        if (recon_epoch == epoch_before) {
+            if (recon_epoch != snapshot_epoch) ++quiet_since_mutation;
+        } else {
+            quiet_since_mutation = 0;
         }
     }
     for (const Fresh& f : fresh) {
@@ -4334,6 +4699,8 @@ void SimState::fire_on_intel_change(EntityId entity_id, u32 army_idx, const char
         return;
     }
 
+    if (g_recon_mutation_epoch) ++(*g_recon_mutation_epoch);
+
     lua_pushvalue(L_, brain_tbl); // self (brain)
 
     // The army's blip of the unit (push_blip)
@@ -4411,6 +4778,7 @@ void SimState::fire_on_detected_by(EntityId entity_id, u32 army_idx) {
     lua_pushstring(L_, "OnDetectedBy");
     lua_gettable(L_, unit_tbl);
     if (lua_isfunction(L_, -1)) {
+        if (g_recon_mutation_epoch) ++(*g_recon_mutation_epoch);
         lua_pushvalue(L_, unit_tbl);
         lua_pushnumber(L_, static_cast<lua_Number>(army_idx + 1));
         if (lua_pcall(L_, 2, 0, 0) != 0) {
@@ -4812,7 +5180,12 @@ void SimState::update_victory() {
         i32 struct_or_eng = 0;    // (STRUCTURE|ENGINEER) - WALL (domination)
         bool has_command = false; // a living, non-dying ACU (demoralization)
     };
-    std::vector<Tally> tally(n);
+    static const CategoryName kWall{"WALL"};
+    static const CategoryName kStructure{"STRUCTURE"};
+    static const CategoryName kEngineer{"ENGINEER"};
+    static const CategoryName kCommand{"COMMAND"};
+    thread_local std::vector<Tally> tally;
+    tally.assign(n, Tally{});
     entity_registry_.for_each_unit([&](Entity& e) {
         if (!e.is_unit() || e.destroyed()) return;
         i32 a = e.army();
@@ -4820,15 +5193,13 @@ void SimState::update_victory() {
         auto* u = static_cast<Unit*>(&e);
         Tally& t = tally[static_cast<size_t>(a)];
         ++t.all;
-        if (!u->has_category("WALL")) {
+        if (!u->has_category(kWall)) {
             ++t.non_wall;
-            if (u->has_category("STRUCTURE") || u->has_category("ENGINEER"))
-                ++t.struct_or_eng;
+            if (u->has_category(kStructure) || u->has_category(kEngineer)) ++t.struct_or_eng;
         }
         // A dying unit is mid death-animation: treat the ACU as already lost so
         // Assassination resolves the instant the commander starts to die.
-        if (u->has_category("COMMAND") && !u->is_dying())
-            t.has_command = true;
+        if (u->has_category(kCommand) && !u->is_dying()) t.has_command = true;
     });
 
     for (size_t i = 0; i < n; ++i)
