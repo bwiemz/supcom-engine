@@ -4,7 +4,10 @@
 #include "sim/world_snapshot.hpp"
 
 #include <cmath>
+#include <cstdint>
+#include <random>
 #include <span>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -542,4 +545,248 @@ TEST_CASE("ReconView: remembered structures handle unposed (bone_count == 0) tra
     REQUIRE(recon.frozen_pose(eid(1)) != nullptr);
     REQUIRE(recon.frozen_pose(eid(1))->size() == 2);
     CHECK((*recon.frozen_pose(eid(1)))[0][12] == 5.0f);
+}
+
+TEST_CASE("ReconView: sorted vector merge and cursor match reference map under heavy churn",
+          "[renderer][recon]") {
+    // Reference oracle preserving original unordered_map behavior for enemy units & projectiles.
+    struct RefMem {
+        bool ever_seen = false;
+        bool in_sight = false;
+        bool detected = false;
+        bool is_mobile = true;
+        bool maybe_dead = false;
+        sim::EntityRecord snapshot;
+        std::vector<sim::BoneMatrix> pose;
+        f32 fraction = 1.0f;
+    };
+
+    World w;
+    ReconView recon;
+    recon.set_focus_army(0);
+    std::unordered_map<sim::EntityId, RefMem> oracle;
+    std::unordered_map<sim::EntityId, bool> oracle_proj;
+
+    std::mt19937 rng(42);
+    u32 next_moho = 10;
+
+    // Seed static props (must be ignored by ReconView::update and always return Seen).
+    auto static_table = std::make_shared<sim::StaticPropTable>();
+    for (u32 i = 1; i <= 5; ++i) {
+        sim::EntityRecord p;
+        p.id = eid(i);
+        p.army = -1;
+        p.is_prop = true;
+        p.position = {static_cast<f32>(i * 10), 0, 10};
+        static_table->entities.push_back(p);
+    }
+    w.snap.static_props = static_table;
+
+    for (int step = 0; step < 30; ++step) {
+        // Randomly spawn/remove enemy units (both mobile and structures) and projectiles.
+        if (w.snap.entities.size() > 8) {
+            const size_t drop = rng() % w.snap.entities.size();
+            w.snap.entities.erase(w.snap.entities.begin() + static_cast<std::ptrdiff_t>(drop));
+        }
+        for (int k = 0; k < 3; ++k) {
+            const bool is_proj = (rng() % 4 == 0);
+            const f32 x = static_cast<f32>(20 + (rng() % 200));
+            const f32 z = static_cast<f32>(20 + (rng() % 200));
+            const i32 army = (rng() % 5 == 0) ? 0 : 1;
+            if (is_proj) {
+                w.add(next_moho++, army, x, z).is_projectile = true;
+            } else {
+                auto& u = w.unit(next_moho++, army, x, z, (rng() % 2) == 0);
+                u.fraction_complete = 0.25f + 0.25f * static_cast<f32>(step % 4);
+            }
+        }
+
+        // Toggle between kind-indexed sorted snapshots and out-of-order hand-built snapshots.
+        const bool sorted_indexed = (step % 3 != 2);
+        if (sorted_indexed) {
+            std::sort(
+                w.snap.entities.begin(), w.snap.entities.end(),
+                [](const sim::EntityRecord& a, const sim::EntityRecord& b) { return a.id < b.id; });
+            w.snap.unit_indices.clear();
+            w.snap.projectile_indices.clear();
+            for (u32 i = 0; i < w.snap.entities.size(); ++i) {
+                if (w.snap.entities[i].is_unit) {
+                    w.snap.unit_indices.push_back(i);
+                } else if (w.snap.entities[i].is_projectile) {
+                    w.snap.projectile_indices.push_back(i);
+                }
+            }
+            w.snap.kind_indices_built = true;
+            w.snap.kind_indexed_count = w.snap.entities.size();
+        } else {
+            std::shuffle(w.snap.entities.begin(), w.snap.entities.end(), rng);
+            w.snap.kind_indices_built = false;
+            w.snap.kind_indexed_count = 0;
+        }
+
+        // Move vision/radar circles around.
+        w.circles.clear();
+        w.paint(static_cast<f32>(40 + (step * 17) % 180), static_cast<f32>(40 + (step * 23) % 180),
+                VisFlag::Vision);
+        w.paint(static_cast<f32>(60 + (step * 31) % 160), static_cast<f32>(80 + (step * 13) % 160),
+                VisFlag::Radar);
+
+        // Optional FlushIntelInRect every 7th step.
+        std::vector<sim::IntelFlushRecord> flushes;
+        if (step % 7 == 5) {
+            sim::IntelFlushRecord f;
+            f.x0 = 40;
+            f.z0 = 40;
+            f.x1 = 160;
+            f.z1 = 160;
+            for (const auto& [id, m] : oracle) {
+                if (!m.maybe_dead && m.snapshot.position.x >= f.x0 &&
+                    m.snapshot.position.x <= f.x1 && m.snapshot.position.z >= f.z0 &&
+                    m.snapshot.position.z <= f.z1) {
+                    f.forgotten.push_back({id, 1u});
+                }
+            }
+            flushes.push_back(std::move(f));
+        }
+
+        // Run ReconView tick.
+        w.tick(recon, flushes);
+
+        // Advance oracle in lockstep.
+        for (const auto& f : flushes) {
+            for (const auto& [id, mask] : f.forgotten) {
+                if ((mask & 1u) != 0) oracle.erase(id);
+            }
+            for (auto it = oracle.begin(); it != oracle.end();) {
+                const auto& pos = it->second.snapshot.position;
+                if (it->second.maybe_dead && pos.x >= f.x0 && pos.x <= f.x1 && pos.z >= f.z0 &&
+                    pos.z <= f.z1) {
+                    it = oracle.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        std::unordered_map<sim::EntityId, const sim::EntityRecord*> live_units;
+        oracle_proj.clear();
+        for (const auto& e : w.snap.entities) {
+            if (e.army == 0) continue;
+            if (e.is_unit) {
+                live_units[e.id] = &e;
+            } else if (e.is_projectile) {
+                oracle_proj[e.id] = w.snap.sight.sees(e.position.x, e.position.y, e.position.z);
+            }
+        }
+        for (auto it = oracle.begin(); it != oracle.end();) {
+            if (live_units.contains(it->first)) {
+                ++it;
+                continue;
+            }
+            const auto& m = it->second;
+            const bool keep = !m.is_mobile && m.ever_seen &&
+                              !w.snap.sight.sees(m.snapshot.position.x, m.snapshot.position.y,
+                                                 m.snapshot.position.z);
+            if (!keep) {
+                it = oracle.erase(it);
+            } else {
+                it->second.maybe_dead = true;
+                it->second.in_sight = false;
+                it->second.detected = false;
+                ++it;
+            }
+        }
+        for (const auto& [id, e] : live_units) {
+            const bool los = (e->los_now & 1u) != 0;
+            const bool det = (e->detected & 1u) != 0;
+            auto& m = oracle[id];
+            m.maybe_dead = false;
+            m.is_mobile = e->is_mobile;
+            m.in_sight = los;
+            m.detected = det;
+            if (los) {
+                m.ever_seen = true;
+                m.snapshot = *e;
+                m.fraction = e->fraction_complete;
+            } else if (e->is_mobile && !det) {
+                m.ever_seen = false;
+            }
+        }
+
+        // Compare every entity's sight (ascending, reverse, and random query order to stress
+        // cursor!).
+        const auto oracle_sight = [&](const sim::EntityRecord& e) -> Sight {
+            if (e.army == 0 || (!e.is_unit && !e.is_projectile)) return Sight::Seen;
+            if (e.is_projectile) {
+                auto it = oracle_proj.find(e.id);
+                return (it != oracle_proj.end() && it->second) ? Sight::Seen : Sight::Hidden;
+            }
+            auto it = oracle.find(e.id);
+            if (it == oracle.end()) return Sight::Hidden;
+            const auto& m = it->second;
+            if (m.in_sight) return Sight::Seen;
+            if (!m.is_mobile && m.ever_seen) return Sight::Remembered;
+            if (m.detected) return m.ever_seen ? Sight::SeenBlip : Sight::Blip;
+            return Sight::Hidden;
+        };
+
+        for (const auto& p : static_table->entities) {
+            CHECK(recon.sight(p) == Sight::Seen);
+        }
+        for (const auto& e : w.snap.entities) {
+            CHECK(recon.sight(e) == oracle_sight(e));
+            // Repeated lookup for same ID (cursor pinned at hit).
+            CHECK(recon.sight(e) == oracle_sight(e));
+            CHECK(recon.maybe_dead(e.id) == false);
+        }
+        // Reverse order lookup (forces binary search fallback).
+        for (size_t i = w.snap.entities.size(); i-- > 0;) {
+            CHECK(recon.sight(w.snap.entities[i]) == oracle_sight(w.snap.entities[i]));
+        }
+        // Ghosts match oracle maybe_dead set.
+        size_t oracle_ghosts = 0;
+        for (const auto& [id, m] : oracle) {
+            if (m.maybe_dead) {
+                ++oracle_ghosts;
+                CHECK(recon.maybe_dead(id));
+            }
+        }
+        CHECK(recon.ghosts().size() == oracle_ghosts);
+        for (const auto& g : recon.ghosts()) {
+            CHECK(recon.sight(g) == Sight::Remembered);
+            CHECK(oracle.contains(g.id));
+            CHECK(oracle.at(g.id).maybe_dead);
+        }
+    }
+}
+
+TEST_CASE("ReconView: frozen pose skips unchanged copies and captures single-float changes",
+          "[renderer][recon]") {
+    World w;
+    sim::EntityRecord& turret = w.unit(1, 1, 100, 100, false);
+    turret.bone_count = 2;
+    turret.bone_offset = 0;
+    sim::BoneMatrix b0{};
+    sim::BoneMatrix b1{};
+    b0[0] = 1.0f;
+    b1[12] = 3.0f;
+    w.snap.bones = {b0, b1};
+
+    ReconView recon;
+    recon.set_focus_army(0);
+    w.sense(100, 100, VisFlag::Vision);
+    w.tick(recon);
+    // Second tick in sight with identical pose (hits memcmp unchanged fast path).
+    w.tick(recon);
+
+    // Mutate one float while in sight -> must update remembered pose.
+    w.snap.bones[1][12] = 7.5f;
+    w.tick(recon);
+
+    // Leave sight -> frozen_pose holds the updated float.
+    w.sense(0, 0, VisFlag::None);
+    w.tick(recon);
+    REQUIRE(recon.frozen_pose(eid(1)) != nullptr);
+    REQUIRE(recon.frozen_pose(eid(1))->size() == 2);
+    CHECK((*recon.frozen_pose(eid(1)))[0][0] == 1.0f);
+    CHECK((*recon.frozen_pose(eid(1)))[1][12] == 7.5f);
 }

@@ -247,20 +247,36 @@ public:
 
     /// The entity teleported (Warp, or SetPosition with `immediate`): the
     /// renderer jumps it to its new pose instead of sliding it there.
-    void note_snap() { ++snap_serial_; }
+    void note_snap() {
+        ++snap_serial_;
+        if (registry_ && is_prop()) notify_prop_changed();
+    }
     u32 snap_serial() const { return snap_serial_; }
 
     f32 health() const { return health_; }
-    void set_health(f32 h) { health_ = std::max(0.0f, h); }
+    void set_health(f32 h) {
+        const f32 clamped = std::max(0.0f, h);
+        if (clamped == health_) return;
+        health_ = clamped;
+        if (registry_ && is_prop()) notify_prop_changed();
+    }
 
     f32 max_health() const { return max_health_; }
-    void set_max_health(f32 h) { max_health_ = h; }
+    void set_max_health(f32 h) {
+        if (h == max_health_) return;
+        max_health_ = h;
+        if (registry_ && is_prop()) notify_prop_changed();
+    }
 
     f32 regen_rate() const { return regen_rate_; }
     void set_regen_rate(f32 r) { regen_rate_ = r; }
 
     f32 fraction_complete() const { return fraction_complete_; }
-    void set_fraction_complete(f32 f) { fraction_complete_ = f; }
+    void set_fraction_complete(f32 f) {
+        if (f == fraction_complete_) return;
+        fraction_complete_ = f;
+        if (registry_ && is_prop()) notify_prop_changed();
+    }
 
     bool destroyed() const { return destroyed_; }
     void mark_destroyed();
@@ -332,7 +348,12 @@ public:
 
     const std::string& custom_name() const { return custom_name_; }
     InternedString interned_custom_name() const { return custom_name_; }
-    void set_custom_name(std::string_view name) { custom_name_ = InternedString(name); }
+    void set_custom_name(std::string_view name) {
+        const InternedString next(name);
+        if (custom_name_ == next) return;
+        custom_name_ = next;
+        if (registry_ && is_prop()) notify_prop_changed();
+    }
     u32 ui_refresh_requests() const { return ui_refresh_requests_; }
     void request_ui_refresh() { ++ui_refresh_requests_; }
 
@@ -342,23 +363,48 @@ public:
     const std::string& strategic_underlay() const { return strategic_underlay_; }
     InternedString interned_strategic_underlay() const { return strategic_underlay_; }
     void set_strategic_underlay(std::string_view name) {
-        strategic_underlay_ = InternedString(name);
+        const InternedString next(name);
+        if (strategic_underlay_ == next) return;
+        strategic_underlay_ = next;
+        if (registry_ && is_prop()) notify_prop_changed();
     }
 
     f32 scale_x() const { return scale_x_; }
     f32 scale_y() const { return scale_y_; }
     f32 scale_z() const { return scale_z_; }
-    void set_scale(f32 sx, f32 sy, f32 sz) { scale_x_ = sx; scale_y_ = sy; scale_z_ = sz; }
+    void set_scale(f32 sx, f32 sy, f32 sz) {
+        if (scale_x_ == sx && scale_y_ == sy && scale_z_ == sz) return;
+        scale_x_ = sx;
+        scale_y_ = sy;
+        scale_z_ = sz;
+        if (registry_ && is_prop()) notify_prop_changed();
+    }
 
     // Visibility
     VizMode viz_allies() const { return viz_allies_; }
     VizMode viz_enemies() const { return viz_enemies_; }
     VizMode viz_focus_player() const { return viz_focus_player_; }
     VizMode viz_neutrals() const { return viz_neutrals_; }
-    void set_viz_allies(VizMode m) { viz_allies_ = m; }
-    void set_viz_enemies(VizMode m) { viz_enemies_ = m; }
-    void set_viz_focus_player(VizMode m) { viz_focus_player_ = m; }
-    void set_viz_neutrals(VizMode m) { viz_neutrals_ = m; }
+    void set_viz_allies(VizMode m) {
+        if (viz_allies_ == m) return;
+        viz_allies_ = m;
+        if (registry_ && is_prop()) notify_prop_changed();
+    }
+    void set_viz_enemies(VizMode m) {
+        if (viz_enemies_ == m) return;
+        viz_enemies_ = m;
+        if (registry_ && is_prop()) notify_prop_changed();
+    }
+    void set_viz_focus_player(VizMode m) {
+        if (viz_focus_player_ == m) return;
+        viz_focus_player_ = m;
+        if (registry_ && is_prop()) notify_prop_changed();
+    }
+    void set_viz_neutrals(VizMode m) {
+        if (viz_neutrals_ == m) return;
+        viz_neutrals_ = m;
+        if (registry_ && is_prop()) notify_prop_changed();
+    }
 
     // Collision shape: its blueprint's until a script sets one ('None'
     // included); RevertCollisionShape goes back to the blueprint's.
@@ -392,6 +438,7 @@ public:
         if (mesh_override_ == path) return;
         mesh_override_ = InternedString(path);
         ++mesh_changes_;
+        if (registry_ && is_prop()) notify_prop_changed();
     }
     /// Counts its mesh overrides' changes: the renderer remakes a mesh
     /// instance when it moves, without comparing names every frame.
@@ -399,7 +446,11 @@ public:
 
     // Wreckage flag (set by SetMaxReclaimValues to visually distinguish wrecks)
     bool is_wreckage() const { return is_wreckage_; }
-    void set_is_wreckage(bool b) { is_wreckage_ = b; }
+    void set_is_wreckage(bool b) {
+        if (is_wreckage_ == b) return;
+        is_wreckage_ = b;
+        if (registry_ && is_prop()) notify_prop_changed();
+    }
 
     // Selection
     bool unselectable() const { return unselectable_; }
@@ -424,15 +475,18 @@ public:
         parent_entity_id_ = pid; parent_bone_ = pbone; attached_bone_ = abone;
         followed_parent_snap_ = kNotFollowed; // attaching is a jump
         wake();
+        if (registry_ && is_prop()) notify_prop_changed();
     }
     /// The parent's snap serial when this entity last followed it: the
     /// entity jumps with its parent (see SimState::follow_parent).
     u32 followed_parent_snap() const { return followed_parent_snap_; }
     void set_followed_parent_snap(u32 s) { followed_parent_snap_ = s; }
     void clear_parent() {
+        const bool had_parent = static_cast<bool>(parent_entity_id_);
         parent_entity_id_ = EntityId();
         parent_bone_ = -1;
         attached_bone_ = -1;
+        if (had_parent && registry_ && is_prop()) notify_prop_changed();
     }
     const Vector3& parent_offset() const { return parent_offset_; }
     void set_parent_offset(const Vector3& off) { parent_offset_ = off; }
@@ -513,6 +567,9 @@ public:
     const Scroll& scroll_end() const { return scroll_end_; }
 
 private:
+    void notify_prop_changed();
+    void notify_prop_motion_changed();
+
     EntityId entity_id_{};
     i32 army_ = -1;
     Vector3 position_;

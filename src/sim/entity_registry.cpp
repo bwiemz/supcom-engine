@@ -2,17 +2,57 @@
 #include "sim/collision.hpp"
 #include "sim/entity.hpp"
 #include "sim/fnv.hpp"
+#include "sim/prop.hpp"
 #include "sim/unit.hpp"
+#include "sim/world_snapshot.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <spdlog/spdlog.h>
 
 namespace osc::sim {
 
-EntityRegistry::EntityRegistry() = default;
+namespace {
+
+u64 next_static_prop_gen() {
+    static std::atomic<u64> s_gen{1};
+    return s_gen.fetch_add(1, std::memory_order_relaxed);
+}
+
+} // namespace
+
+EntityRegistry::EntityRegistry() : static_prop_gen_(next_static_prop_gen()) {}
 EntityRegistry::~EntityRegistry() = default;
+
+void EntityRegistry::bump_static_prop_gen() const {
+    static_prop_gen_ = next_static_prop_gen();
+}
+
+std::shared_ptr<const StaticPropTable> EntityRegistry::cached_static_props() const {
+    return static_props_cache_;
+}
+
+void EntityRegistry::set_cached_static_props(std::shared_ptr<const StaticPropTable> table,
+                                             std::vector<EntityId> dynamic_prop_ids) const {
+    static_props_cache_ = std::move(table);
+    dynamic_prop_ids_ = std::move(dynamic_prop_ids);
+}
+
+void EntityRegistry::collect_live_dynamic_props(std::vector<const Entity*>& out) const {
+    size_t i = 0;
+    while (i < dynamic_prop_ids_.size()) {
+        const Entity* e = find(dynamic_prop_ids_[i]);
+        if (!e || e->destroyed() || !e->is_prop()) {
+            dynamic_prop_ids_[i] = dynamic_prop_ids_.back();
+            dynamic_prop_ids_.pop_back();
+            continue;
+        }
+        out.push_back(e);
+        ++i;
+    }
+}
 
 EntityId EntityRegistry::reserve_id(const Entity& e) {
     const u32 source = e.army() >= 0 ? static_cast<u32>(e.army()) & 0xFFu : 0xFFu;
@@ -103,6 +143,12 @@ EntityId EntityRegistry::register_entity(std::unique_ptr<Entity> entity) {
     entity->set_registry_seq(seq);
     order_.push_back({id, entity.get(), seq});
     if (entity->is_unit()) unit_order_.push_back({id, entity.get(), seq});
+    if (entity->is_prop()) {
+        prop_order_.push_back({id, entity.get(), seq});
+        bump_static_prop_gen();
+    } else {
+        non_prop_order_.push_back({id, entity.get(), seq});
+    }
     live_.insert(entity.get());
     walk_.push_back(id);
     Entity* const made = entity.get();
@@ -195,6 +241,17 @@ void EntityRegistry::unregister_entity(EntityId id) {
     if (Slot* slot = find_slot(order_, seq); slot && slot->entity == entity.get()) {
         slot->entity = nullptr;
         ++removed_slots_;
+    }
+    if (entity->is_prop()) {
+        if (Slot* slot = find_slot(prop_order_, seq); slot && slot->entity == entity.get())
+            slot->entity = nullptr;
+        const auto& prop = static_cast<const Prop&>(*entity);
+        if (prop.in_static_snapshot() || !prop.has_motor()) {
+            bump_static_prop_gen();
+        }
+    } else {
+        if (Slot* slot = find_slot(non_prop_order_, seq); slot && slot->entity == entity.get())
+            slot->entity = nullptr;
     }
     if (entity->is_unit()) {
         if (Slot* slot = find_slot(unit_order_, seq); slot && slot->entity == entity.get())
@@ -312,6 +369,13 @@ void EntityRegistry::destroy(Entity& entity) {
 }
 
 void EntityRegistry::note_entity_marked_destroyed(Entity& entity) const {
+    if (entity.is_prop()) {
+        const auto& prop = static_cast<const Prop&>(entity);
+        if (prop.in_static_snapshot() || !prop.has_motor()) {
+            bump_static_prop_gen();
+        }
+        return;
+    }
     if (!entity.is_unit()) return;
     auto& u = static_cast<Unit&>(entity);
     if (!command_holders_dirty_) {
@@ -375,6 +439,8 @@ void EntityRegistry::compact() {
     const auto empty = [](const Slot& s) { return s.entity == nullptr; };
     std::erase_if(order_, empty);
     std::erase_if(unit_order_, empty);
+    std::erase_if(non_prop_order_, empty);
+    std::erase_if(prop_order_, empty);
     removed_slots_ = 0;
 }
 
@@ -1193,6 +1259,9 @@ void EntityRegistry::invalidate_unit_indexes() const {
     dirty_coords_batch_.clear();
     dirty_coords_has_dead_ = false;
     dirty_coords_all_ = true;
+    static_props_cache_.reset();
+    dynamic_prop_ids_.clear();
+    bump_static_prop_gen();
 }
 
 void EntityRegistry::invalidate_command_holders() const {

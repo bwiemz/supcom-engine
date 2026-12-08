@@ -274,6 +274,12 @@ private:
     WorldQuadBatch batch_;
     std::vector<Leg> legs_;
     std::vector<PlannedSite> planned_;
+    bool planned_cache_valid_ = false;
+    u64 planned_cache_serial_ = 0;
+    u32 planned_cache_tick_ = 0;
+    u64 planned_cache_pending_serial_ = 0;
+    i32 planned_cache_army_ = -1;
+    std::vector<sim::EntityId> planned_cache_selected_;
     /// A structure blueprint's footprint and skirt: size x, z, skirt x, z,
     /// offset x, z
     const std::array<f32, 6>& pad_of(const std::string& bp, lua_State* L);

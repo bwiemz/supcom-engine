@@ -20,7 +20,9 @@ extern "C" {
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <map>
+#include <string_view>
 
 namespace osc::renderer {
 
@@ -125,6 +127,112 @@ constexpr std::array<sim::CommandType, 20> kDrawnTypes = {
     sim::CommandType::AggressiveMove, sim::CommandType::TransportReverseLoad,
 };
 
+/// Per-snapshot spatial hash over units keyed by (army, blueprint_id, 1u cell)
+/// for O(1) exact `|dx| < 0.5 && |dz| < 0.5` build-started checks (replacing O(B*N)).
+class BuildSiteIndex {
+public:
+    void build(const sim::WorldSnapshot& world) {
+        if (built_) return;
+        built_ = true;
+        world.for_each_unit([&](const sim::EntityRecord& e) {
+            if (e.blueprint_id.empty()) return;
+            const f32 x = e.position.x;
+            const f32 z = e.position.z;
+            if (!std::isfinite(x) || !std::isfinite(z) || std::abs(x) >= kMaxCoord ||
+                std::abs(z) >= kMaxCoord) {
+                overflow_.push_back(&e);
+                return;
+            }
+            const CellKey key{e.army, std::string_view(e.blueprint_id.str()),
+                              static_cast<i32>(std::floor(x)), static_cast<i32>(std::floor(z))};
+            cells_[key].emplace_back(x, z);
+        });
+    }
+
+    bool started(const sim::WorldSnapshot& world, const sim::EntityRecord& builder, size_t index,
+                 const sim::CommandRecord& order) {
+        if (index == 0 && !order.pending && builder.build_target_id) {
+            return true;
+        }
+        if (order.blueprint_id.empty()) {
+            return false;
+        }
+        const f32 ox = order.target_pos.x;
+        const f32 oz = order.target_pos.z;
+        if (!std::isfinite(ox) || !std::isfinite(oz)) {
+            return false;
+        }
+        build(world);
+        if (std::abs(ox) < kMaxCoord && std::abs(oz) < kMaxCoord) {
+            const i32 x0 = static_cast<i32>(std::floor(ox - 0.5f));
+            const i32 x1 = static_cast<i32>(std::floor(ox + 0.5f));
+            const i32 z0 = static_cast<i32>(std::floor(oz - 0.5f));
+            const i32 z1 = static_cast<i32>(std::floor(oz + 0.5f));
+            const std::string_view bp(order.blueprint_id);
+            for (i32 cx = x0; cx <= x1; ++cx) {
+                for (i32 cz = z0; cz <= z1; ++cz) {
+                    const auto it = cells_.find(CellKey{builder.army, bp, cx, cz});
+                    if (it == cells_.end()) continue;
+                    for (const auto& [px, pz] : it->second) {
+                        if (std::abs(px - ox) < 0.5f && std::abs(pz - oz) < 0.5f) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        for (const sim::EntityRecord* e : overflow_) {
+            if (e->army == builder.army && e->blueprint_id == order.blueprint_id &&
+                std::abs(e->position.x - ox) < 0.5f && std::abs(e->position.z - oz) < 0.5f) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+private:
+    static constexpr f32 kMaxCoord = 1.0e8f;
+    struct CellKey {
+        i32 army = 0;
+        std::string_view blueprint;
+        i32 cx = 0;
+        i32 cz = 0;
+        bool operator==(const CellKey&) const = default;
+    };
+    struct CellKeyHash {
+        size_t operator()(const CellKey& k) const noexcept {
+            size_t h = std::hash<std::string_view>{}(k.blueprint);
+            auto mix = [&](u64 v) {
+                h ^= static_cast<size_t>(v) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+            };
+            mix(static_cast<u32>(k.army));
+            mix(static_cast<u32>(k.cx));
+            mix(static_cast<u32>(k.cz));
+            return h;
+        }
+    };
+
+    bool built_ = false;
+    std::unordered_map<CellKey, std::vector<std::pair<f32, f32>>, CellKeyHash> cells_;
+    std::vector<const sim::EntityRecord*> overflow_;
+};
+
+bool selection_matches(const std::vector<sim::EntityId>& cached,
+                       const std::unordered_set<sim::EntityId>* selected) {
+    if (!selected || selected->empty()) {
+        return cached.empty();
+    }
+    if (cached.size() != selected->size()) {
+        return false;
+    }
+    for (const sim::EntityId id : cached) {
+        if (selected->count(id) == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 CommandGraphStyle command_graph_style(lua_State* L, int params, const std::string& name) {
@@ -156,12 +264,12 @@ std::vector<std::pair<const sim::EntityRecord*, bool>>
 command_graph_units(const sim::WorldSnapshot& world,
                     const std::unordered_set<sim::EntityId>* selected, i32 player_army) {
     std::vector<std::pair<const sim::EntityRecord*, bool>> out;
-    for (const sim::EntityRecord& e : world.entities) {
+    world.for_each_unit([&](const sim::EntityRecord& e) {
         const bool chosen = selected && selected->count(e.id) > 0;
-        if (e.is_unit && (chosen || e.army == player_army)) {
+        if (chosen || e.army == player_army) {
             out.emplace_back(&e, chosen);
         }
-    }
+    });
     return out;
 }
 
@@ -170,25 +278,28 @@ bool build_started(const sim::WorldSnapshot& world, const sim::EntityRecord& bui
     if (index == 0 && !order.pending && builder.build_target_id) {
         return true;
     }
-    for (const auto& e : world.entities) {
-        if (e.is_unit && e.army == builder.army && e.blueprint_id == order.blueprint_id &&
+    bool started = false;
+    world.for_each_unit([&](const sim::EntityRecord& e) {
+        if (started) return;
+        if (e.army == builder.army && e.blueprint_id == order.blueprint_id &&
             std::abs(e.position.x - order.target_pos.x) < 0.5f &&
             std::abs(e.position.z - order.target_pos.z) < 0.5f) {
-            return true;
+            started = true;
         }
-    }
-    return false;
+    });
+    return started;
 }
 
 std::vector<PlannedSite> planned_build_sites(const sim::WorldSnapshot& world,
                                              const std::unordered_set<sim::EntityId>* selected,
                                              i32 player_army) {
     std::vector<PlannedSite> sites;
+    BuildSiteIndex index;
     for (const auto& [e, chosen] : command_graph_units(world, selected, player_army)) {
         const auto orders = world.orders_of(*e);
         for (size_t i = 0; i < orders.size(); ++i) {
             if (orders[i].type == sim::CommandType::BuildMobile &&
-                !orders[i].blueprint_id.empty() && !build_started(world, *e, i, orders[i])) {
+                !orders[i].blueprint_id.empty() && !index.started(world, *e, i, orders[i])) {
                 sites.push_back({orders[i].blueprint_id, orders[i].target_pos});
             }
         }
@@ -651,12 +762,33 @@ void CommandGraphRenderer::update(const sim::FrameView& view, const Camera& came
                                   i32 player_army, TextureCache& tex_cache, lua_State* L, f32 time,
                                   u32 viewport_h, bool shown, u32 fi) {
     legs_.clear();
-    planned_.clear();
     const sim::WorldSnapshot* cur = view.cur();
     // The army's planned structures stand as ghosts with or without Shift
     // (retail shows a queued structure's ghost until it is started, so
     // another engineer can be sent to it); Shift shows the order lines.
-    if (cur) planned_ = planned_build_sites(*cur, selected, player_army);
+    if (!cur) {
+        planned_.clear();
+        planned_cache_valid_ = false;
+    } else {
+        const bool cache_hit = planned_cache_valid_ && cur->serial != 0 &&
+                               cur->serial == planned_cache_serial_ &&
+                               cur->tick == planned_cache_tick_ &&
+                               cur->pending_serial == planned_cache_pending_serial_ &&
+                               player_army == planned_cache_army_ &&
+                               selection_matches(planned_cache_selected_, selected);
+        if (!cache_hit) {
+            planned_ = planned_build_sites(*cur, selected, player_army);
+            planned_cache_valid_ = cur->serial != 0;
+            planned_cache_serial_ = cur->serial;
+            planned_cache_tick_ = cur->tick;
+            planned_cache_pending_serial_ = cur->pending_serial;
+            planned_cache_army_ = player_army;
+            planned_cache_selected_.clear();
+            if (selected && !selected->empty()) {
+                planned_cache_selected_.assign(selected->begin(), selected->end());
+            }
+        }
+    }
     if (!shown || !cur || !batch_.ready(fi)) {
         batch_.upload({}, fi);
         return;
@@ -717,6 +849,7 @@ void CommandGraphRenderer::update(const sim::FrameView& view, const Camera& came
         }
         legs_.push_back({edge.units, edge.type, edge.from, edge.to, col, s->line_texture});
     }
+    BuildSiteIndex build_sites;
     for (const CommandGraphPath& path : paths) {
         const sim::EntityRecord* e = path.unit;
         for (size_t i = 0; i < path.legs.size(); ++i) {
@@ -730,7 +863,7 @@ void CommandGraphRenderer::update(const sim::FrameView& view, const Camera& came
             const GPUTexture* wp_tex =
                 s->waypoint_texture.empty() ? nullptr : tex_cache.get(s->waypoint_texture);
             const bool site = wp_tex && !leg.closes && !blueprint.empty() && per_px > 0.0f &&
-                              !build_started(*cur, *e, leg.index, leg.order);
+                              !build_sites.started(*cur, *e, leg.index, leg.order);
             if (!site) {
                 continue;
             }
