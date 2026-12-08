@@ -10,8 +10,15 @@ extern "C" {
 #include <lualib.h>
 }
 
+#include <lgc.h>
 #include <lhost.h>
+#include <llimits.h>
+#include <lstate.h>
+#include <lstring.h>
+#include <ltable.h>
 
+#include <array>
+#include <cstdint>
 #include <string>
 
 namespace {
@@ -401,4 +408,454 @@ TEST_CASE("A state's threads share its host data and keys", "[lua_gc]") {
     lua_sethostdata(co, nullptr);
     CHECK(lua_gethostdata(L) == nullptr);
     lua_settop(L, 0);
+}
+
+TEST_CASE("Instruction is 32-bit and computed-goto handles dynamic hook transitions", "[lua_gc]") {
+    static_assert(sizeof(Instruction) == 4, "Instruction must be 32-bit");
+    Lua lua;
+    lua_State* L = lua.L;
+
+    struct HookCtx {
+        int count_hits = 0;
+        int line_hits = 0;
+        bool disable_after_three = false;
+    } ctx;
+    lua_sethostdata(L, &ctx);
+
+    lua_register(L, "enable_hook", [](lua_State* hL) -> int {
+        auto* c = static_cast<HookCtx*>(lua_gethostdata(hL));
+        c->disable_after_three = lua_toboolean(hL, 1) != 0;
+        constexpr int kHookMask = static_cast<int>((1u << static_cast<unsigned>(LUA_HOOKCOUNT)) |
+                                                   (1u << static_cast<unsigned>(LUA_HOOKLINE)));
+        lua_sethook(
+            hL,
+            [](lua_State* sL, lua_Debug* ar) {
+                auto* hc = static_cast<HookCtx*>(lua_gethostdata(sL));
+                if (ar->event == LUA_HOOKCOUNT) ++hc->count_hits;
+                if (ar->event == LUA_HOOKLINE) ++hc->line_hits;
+                if (hc->disable_after_three && hc->count_hits >= 3) {
+                    lua_sethook(sL, nullptr, 0, 0);
+                }
+            },
+            kHookMask, 5);
+        return 0;
+    });
+
+    // Exercise hookless fast path (arithmetic, bitwise, concat, closures, tailcalls,
+    // metamethods) transitioning dynamically into hooked loop mid-function and back to fast path.
+    const std::string vm_err = lua.run(R"(
+        local mt = {}
+        mt.__add = function(a, b) return setmetatable({ v = a.v + b.v }, mt) end
+        mt.__eq = function(a, b) return a.v == b.v end
+        mt.__index = function(t, k) return k == 'extra' and 7 or nil end
+        local function tail_sum(n, acc)
+            if n == 0 then return acc end
+            return tail_sum(n - 1, acc + n)
+        end
+        local a = setmetatable({ v = 10 }, mt)
+        local b = setmetatable({ v = 32 }, mt)
+        local c = a + b
+        assert(c.v == 42 and a.extra == 7)
+        assert(setmetatable({ v = 42 }, mt) == c)
+        assert(tail_sum(20, 0) == 210)
+        assert((1 | 2) == 3 and (7 & 3) == 3 and (1 << 4) == 16 and (32 >> 2) == 8)
+        local arr = { 10, 20, 30 }
+        assert(table.getn(arr) == 3 and ('a' .. 'b' .. 'c') == 'abc')
+
+        enable_hook(true)
+        local s = 0
+        for i = 1, 100 do s = s + i end
+        assert(s == 5050)
+    )");
+    INFO(vm_err);
+    REQUIRE(vm_err.empty());
+    CHECK(ctx.count_hits == 3);
+    CHECK(ctx.line_hits >= 1);
+    CHECK(L->hookmask == 0);
+
+    // Hook yielding inside a coroutine must suspend and resume cleanly.
+    REQUIRE(lua.run(R"(
+        co = coroutine.create(function()
+            local total = 0
+            for i = 1, 20 do total = total + i end
+            return total
+        end)
+    )")
+                .empty());
+    lua_getglobal(L, "co");
+    lua_State* co = lua_tothread(L, -1);
+    REQUIRE(co != nullptr);
+    lua_pop(L, 1);
+    constexpr int kCountMask = static_cast<int>(1u << static_cast<unsigned>(LUA_HOOKCOUNT));
+    lua_sethook(
+        co,
+        [](lua_State* sL, lua_Debug*) {
+            lua_sethook(sL, nullptr, 0, 0);
+            lua_yield(sL, 0);
+        },
+        kCountMask, 3);
+    CHECK(lua_resume(co, 0) == 0);
+    CHECK(co->hookmask == 0);
+    CHECK(lua_resume(co, 0) == 0);
+    REQUIRE(lua_gettop(co) == 1);
+    CHECK(lua_tonumber(co, -1) == 210);
+    lua_settop(co, 0);
+}
+
+TEST_CASE("Metatable weak-mode cache invalidates when __mode mutates", "[lua_gc]") {
+    Lua lua;
+    REQUIRE(lua.run(R"(
+        mt = { __mode = 'v' }
+        bags = {}
+        for i = 1, 40 do
+            bags[i] = setmetatable({ a = {}, b = 'keep' }, mt)
+        end
+    )")
+                .empty());
+    lua.collect();
+    REQUIRE(lua.run(R"(
+        for i = 1, 40 do
+            assert(bags[i].a == nil, 'weak value not cleared')
+            assert(bags[i].b == 'keep')
+        end
+        -- Mutate __mode from 'v' to 'k': cache must invalidate via luaH_set.
+        mt.__mode = 'k'
+        kref = {}
+        bags[1][{}] = { tag = 'dead_key' }
+        bags[1][kref] = { tag = 'live_key' }
+    )")
+                .empty());
+    lua.collect();
+    REQUIRE(lua.run(R"(
+        local n = 0
+        for k, v in pairs(bags[1]) do
+            if type(k) == 'table' then
+                n = n + 1
+                assert(k == kref and v.tag == 'live_key')
+            end
+        end
+        assert(n == 1)
+        -- Mutate __mode to nil (strong) and non-string: entries must stay.
+        mt.__mode = nil
+        bags[2][{}] = { tag = 'strong' }
+    )")
+                .empty());
+    lua.collect();
+    REQUIRE(lua.run(R"(
+        local found = false
+        for k, v in pairs(bags[2]) do
+            if type(k) == 'table' and v.tag == 'strong' then found = true end
+        end
+        assert(found)
+        mt.__mode = 123
+        bags[3].held = { x = 9 }
+    )")
+                .empty());
+    lua.collect();
+    REQUIRE(lua.run(R"(
+        assert(bags[3].held and bags[3].held.x == 9)
+        mt.__mode = 'kv'
+        bags[4][{}] = {}
+    )")
+                .empty());
+    lua.collect();
+    REQUIRE(lua.run(R"(
+        for k in pairs(bags[4]) do assert(type(k) ~= 'table') end
+    )")
+                .empty());
+}
+
+TEST_CASE("Extended lua_freeze freezes Protos and 0-upvalue C closures", "[lua_gc]") {
+    Lua lua;
+    lua_State* L = lua.L;
+
+    // Build a table with nested Lua closures (with sub-Protos + string constants),
+    // a 0-upvalue C closure (freezable), and a 1-upvalue C closure (not freezable).
+    REQUIRE(lua.run(R"(
+        c_only = {
+            sub = { str = 'const_text' },
+        }
+        mod = {
+            make = function(x)
+                local prefix = 'nested_'
+                return function(y)
+                    return prefix .. tostring(x) .. '_' .. tostring(y)
+                end
+            end,
+        }
+    )")
+                .empty());
+
+    auto zero_upval_fn = [](lua_State* sL) -> int {
+        lua_pushnumber(sL, 99);
+        return 1;
+    };
+    auto one_upval_fn = [](lua_State* sL) -> int {
+        lua_pushvalue(sL, lua_upvalueindex(1));
+        return 1;
+    };
+
+    lua_getglobal(L, "c_only");
+    lua_pushstring(L, "fn0");
+    lua_pushcclosure(L, zero_upval_fn, 0);
+    lua_rawset(L, -3);
+    lua_pop(L, 1);
+
+    lua_getglobal(L, "mod");
+    lua_pushstring(L, "fn1");
+    lua_pushstring(L, "upval_kept");
+    lua_pushcclosure(L, one_upval_fn, 1);
+    lua_rawset(L, -3);
+    lua_pop(L, 1);
+
+    // Freezing c_only (plain table + 0-upvalue C closure) adds ZERO frozenroots!
+    lua.freeze("c_only");
+    CHECK(G(L)->nfrozenroots == 0);
+    lua_getglobal(L, "c_only");
+    lua_pushstring(L, "fn0");
+    lua_rawget(L, -2);
+    const auto* ccl = static_cast<const Closure*>(lua_topointer(L, -1));
+    CHECK(isfrozen(&ccl->c) != 0);
+    lua_settop(L, 0);
+
+    // Freezing mod freezes make's Proto and its nested sub-Proto (and fixes their strings),
+    // while keeping mod as a frozenroot for the LClosure + 1-upvalue CClosure.
+    lua.freeze("mod");
+    CHECK(G(L)->nfrozenroots == 1);
+    lua_getglobal(L, "mod");
+    lua_pushstring(L, "make");
+    lua_rawget(L, -2);
+    const auto* lcl = static_cast<const Closure*>(lua_topointer(L, -1));
+    REQUIRE(lcl != nullptr);
+    REQUIRE(!lcl->c.isC);
+    CHECK(isfrozen(lcl->l.p) != 0);
+    REQUIRE(lcl->l.p->sizep == 1);
+    CHECK(isfrozen(lcl->l.p->p[0]) != 0);
+    CHECK((static_cast<unsigned>(lcl->l.p->source->tsv.marked) & STR_FIXED) != 0);
+    lua_settop(L, 0);
+
+    // Direct lua_freeze on a Lua closure freezes its Proto tree too.
+    REQUIRE(lua.run("standalone = function() return 'standalone_str' end").empty());
+    lua_getglobal(L, "standalone");
+    lua_freeze(L, -1);
+    const auto* scl = static_cast<const Closure*>(lua_topointer(L, -1));
+    CHECK(isfrozen(scl->l.p) != 0);
+    lua_settop(L, 0);
+
+    for (int i = 0; i < 3; ++i) {
+        REQUIRE(lua.run(kGarbage).empty());
+        lua.collect();
+    }
+    REQUIRE(lua.run(R"(
+        assert(c_only.fn0() == 99)
+        assert(mod.fn1() == 'upval_kept')
+        assert(mod.make(3)(4) == 'nested_3_4')
+        assert(standalone() == 'standalone_str')
+    )")
+                .empty());
+}
+
+TEST_CASE("Lazy sweepstrings defers string sweep and read barrier revives dead strings",
+          "[lua_gc]") {
+    Lua lua;
+    lua_State* L = lua.L;
+    lua_setlazysweep(L, 1);
+    lua_setmanualgc(L, 1);
+
+    // Create a distinctive dynamic string and record its interned pointer, then drop it.
+    REQUIRE(lua.run(R"(
+        local tmp = 'revive_' .. tostring(987654)
+        for i = 1, 8000 do local s = 'ephem_' .. i end
+        probe_ptr_str = tmp
+    )")
+                .empty());
+    lua_getglobal(L, "probe_ptr_str");
+    const char* orig_ptr = lua_tostring(L, -1);
+    REQUIRE(orig_ptr != nullptr);
+    lua_pop(L, 1);
+    REQUIRE(lua.run("probe_ptr_str = nil").empty());
+
+    const int nuse_before = static_cast<int>(G(L)->strt.nuse);
+    lua.collect();
+    // Lazy string sweep must still be active right after collect (not stop-the-world).
+    CHECK(G(L)->sweepstr_active == 1);
+    CHECK(static_cast<int>(G(L)->strt.nuse) == nuse_before);
+
+    // Read barrier: re-intern the dead-but-unswept string before sweep reaches its bucket.
+    lua_pushstring(L, "revive_987654");
+    const char* revived_ptr = lua_tostring(L, -1);
+    CHECK(revived_ptr == orig_ptr);
+    lua_setglobal(L, "revived");
+
+    // Sweep to completion in small slices: ephemeral strings freed, revived string intact.
+    const int slices = lua.sweep_all(200);
+    CHECK(slices > 5);
+    CHECK(G(L)->sweepstr_active == 0);
+    CHECK(static_cast<int>(G(L)->strt.nuse) < nuse_before / 2);
+    REQUIRE(lua.run("assert(revived == 'revive_987654')").empty());
+
+    // Another collection + sweep must keep the revived string alive cleanly.
+    lua.collect();
+    lua.sweep_all(1'000'000);
+    REQUIRE(lua.run("assert(revived == 'revive_987654')").empty());
+
+    // Triggering luaS_resize mid-lazy-string-sweep must not leak or corrupt revived strings.
+    REQUIRE(lua.run("for i = 1, 6000 do local s = 'drop_' .. i end").empty());
+    lua.collect();
+    REQUIRE(G(L)->sweepstr_active == 1);
+    // Force string table growth while sweepstr_active == 1.
+    REQUIRE(lua.run("kept = {}; for i = 1, 10000 do kept[i] = 'grow_' .. i end").empty());
+    lua.sweep_all(1'000'000);
+    REQUIRE(lua.run(R"(
+        assert(revived == 'revive_987654')
+        assert(kept[1] == 'grow_1' and kept[10000] == 'grow_10000')
+    )")
+                .empty());
+}
+
+TEST_CASE("New C-API primitives: createtable, pushvec3, get_cobject, hostkeys, epochs",
+          "[lua_gc]") {
+    Lua lua;
+    lua_State* L = lua.L;
+
+    // 1. lua_createtable: exact array sizing + pairs/getn parity + hash pre-sizing.
+    lua_createtable(L, 5, 0);
+    const auto* arr_tbl = static_cast<const Table*>(lua_topointer(L, -1));
+    CHECK(arr_tbl->sizearray == 5);
+    CHECK(arr_tbl->lsizenode == 0);
+    for (int i = 1; i <= 5; ++i) {
+        lua_pushnumber(L, i * 10);
+        lua_rawseti(L, -2, i);
+    }
+    lua_setglobal(L, "ct_arr");
+    const std::string ct_err = lua.run(R"(
+        assert(table.getn(ct_arr) == 5)
+        local s = 0
+        for k, v in pairs(ct_arr) do s = s + k * v end
+        assert(s == 1*10 + 2*20 + 3*30 + 4*40 + 5*50)
+    )");
+    INFO(ct_err);
+    REQUIRE(ct_err.empty());
+
+    lua_createtable(L, 0, 3);
+    const auto* hash_tbl = static_cast<const Table*>(lua_topointer(L, -1));
+    CHECK(hash_tbl->sizearray == 0);
+    CHECK(hash_tbl->lsizenode >= 2); // >= 4 slots: 3 keys fit with 0 rehashes
+    const Node* orig_nodes = hash_tbl->node;
+    for (const char* k : {"a", "b", "c"}) {
+        lua_pushstring(L, k);
+        lua_pushnumber(L, 1);
+        lua_rawset(L, -3);
+    }
+    CHECK(hash_tbl->node == orig_nodes);
+    lua_pop(L, 1);
+
+    // 2. lua_set_vector_mt + lua_pushvec3
+    REQUIRE(lua.run("vec_mt = { __index = { len2 = function(v) return "
+                    "v[1]*v[1]+v[2]*v[2]+v[3]*v[3] end } }")
+                .empty());
+    lua_getglobal(L, "vec_mt");
+    lua_set_vector_mt(L, -1);
+    lua_pop(L, 1);
+
+    lua_pushvec3(L, 3.0, 4.0, 12.0);
+    const auto* vtbl = static_cast<const Table*>(lua_topointer(L, -1));
+    CHECK(vtbl->sizearray == 3);
+    CHECK(vtbl->lsizenode == 0);
+    lua_setglobal(L, "v");
+    REQUIRE(lua.run("assert(v[1] == 3 and v[2] == 4 and v[3] == 12 and v:len2() == 169)").empty());
+
+    // Clearing vector_mt produces a plain table without metatable.
+    lua_set_vector_mt(L, 0);
+    lua_pushvec3(L, 1.0, 2.0, 3.0);
+    CHECK(lua_getmetatable(L, -1) == 0);
+    lua_pop(L, 1);
+
+    // 3. lua_get_cobject: 0 stack push/pop, optional NULL outputs, missing vs 0 sim_gen.
+    int dummy_obj = 1;
+    int dummy_unit = 2;
+    lua_newtable(L);
+    lua_pushstring(L, "_c_object");
+    lua_pushlightuserdata(L, &dummy_obj);
+    lua_rawset(L, -3);
+    lua_pushstring(L, "_c_sim_gen");
+    lua_pushnumber(L, 77);
+    lua_rawset(L, -3);
+    lua_pushstring(L, "_c_unit");
+    lua_pushlightuserdata(L, &dummy_unit);
+    lua_rawset(L, -3);
+
+    const int top_before = lua_gettop(L);
+    void* got_obj = nullptr;
+    std::uint64_t got_gen = 0;
+    void* got_unit = nullptr;
+    const unsigned int flags = lua_get_cobject(L, -1, &got_obj, &got_gen, &got_unit);
+    CHECK(lua_gettop(L) == top_before);
+    CHECK(flags == (LUA_COBJECT_TABLE | LUA_COBJECT_OBJ | LUA_COBJECT_SIMGEN | LUA_COBJECT_CUNIT));
+    CHECK(got_obj == &dummy_obj);
+    CHECK(got_gen == 77);
+    CHECK(got_unit == &dummy_unit);
+
+    // Partial query with NULL outputs skips those fields cleanly.
+    got_obj = nullptr;
+    const unsigned int partial_flags = lua_get_cobject(L, -1, &got_obj, nullptr, nullptr);
+    CHECK(partial_flags == (LUA_COBJECT_TABLE | LUA_COBJECT_OBJ));
+    CHECK(got_obj == &dummy_obj);
+    lua_pop(L, 1);
+
+    // Non-table returns 0.
+    lua_pushnumber(L, 5);
+    CHECK(lua_get_cobject(L, -1, &got_obj, &got_gen, &got_unit) == 0);
+    CHECK(got_obj == nullptr);
+    lua_pop(L, 1);
+
+    // 4. Expanded LUA_HOSTKEYS (>= 32 slots including ThreadManager & Wave 4 UI keys).
+    static_assert(LUA_HOSTKEYS >= 32);
+    constexpr std::array<const char*, 10> extra_keys = {
+        "_c_ref", "_c_serial", "__osc_thread_mt", "Left",   "Top",
+        "Right",  "Bottom",    "Width",           "Height", "Depth",
+    };
+    for (int i = 0; i < static_cast<int>(extra_keys.size()); ++i) {
+        lua_pushhostkey(L, 8 + i, extra_keys[static_cast<size_t>(i)]);
+        CHECK(std::string(lua_tostring(L, -1)) == extra_keys[static_cast<size_t>(i)]);
+        lua_pop(L, 1);
+    }
+
+    // 5. osc_lua_gc_epoch & osc_lua_category_write_epoch.
+    const std::uint64_t gc0 = osc_lua_gc_epoch(L);
+    lua.collect();
+    const std::uint64_t gc1 = osc_lua_gc_epoch(L);
+    CHECK(gc1 == gc0 + 1);
+    lua.collect();
+    CHECK(osc_lua_gc_epoch(L) == gc1 + 1);
+
+    REQUIRE(lua.run(R"(
+        cat_mt = {}
+        cat_a = setmetatable({ __name = 'LAND' }, cat_mt)
+        plain_t = { x = 1 }
+    )")
+                .empty());
+    lua_getglobal(L, "cat_mt");
+    const std::uint64_t cw0 = osc_lua_category_write_epoch(L);
+    osc_lua_set_category_mt(L, -1);
+    lua_pop(L, 1);
+    const std::uint64_t cw1 = osc_lua_category_write_epoch(L);
+    CHECK(cw1 == cw0 + 1);
+
+    // Writing to a plain table must NOT bump category_write_epoch.
+    REQUIRE(lua.run("plain_t.y = 2; plain_t[1] = 3").empty());
+    CHECK(osc_lua_category_write_epoch(L) == cw1);
+
+    // Writing to a category_mt table via luaH_set and luaH_setnum MUST bump it.
+    REQUIRE(lua.run("cat_a.__name = 'AIR'").empty());
+    const std::uint64_t cw2 = osc_lua_category_write_epoch(L);
+    CHECK(cw2 > cw1);
+
+    REQUIRE(lua.run("cat_a[1] = 42").empty());
+    const std::uint64_t cw3 = osc_lua_category_write_epoch(L);
+    CHECK(cw3 > cw2);
+
+    // Changing a category table's metatable MUST bump it too.
+    REQUIRE(lua.run("setmetatable(cat_a, nil)").empty());
+    CHECK(osc_lua_category_write_epoch(L) > cw3);
 }
