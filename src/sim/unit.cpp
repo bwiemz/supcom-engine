@@ -2327,6 +2327,13 @@ bool Unit::progress_reclaim(f64 dt, EntityRegistry& registry, lua_State* L) {
         economy_.reclaim_mass = 0;
         economy_.reclaim_energy = 0;
     }
+    // A unit under construction reclaimed to nothing isn't ended by the task (CUnitReclaimTask's
+    // Complete, Steam 0x62687E-0x626B4F): its own decay check (Unit::decay, Moho's Unit tick)
+    // finds it with no health and calls its OnDecayed, retail's Destroy -- no OnReclaimed, no
+    // end effects. The task waits for it to go, and ends the tick after (above).
+    if (target->is_unit() && static_cast<const Unit*>(target)->is_being_built()) {
+        return true;
+    }
     // The task ends the tick after its target goes (CUnitReclaimTask::TaskTick).
     call_on_reclaimed(reclaim_target_id_, registry, L);
     spdlog::info("Reclaim complete: entity #{} finished reclaiming #{}", entity_id(),

@@ -77,6 +77,9 @@ struct ReclaimSim {
                 OnReclaimed = function(self, by)
                     table.insert(log, 'frame reclaimed')
                 end,
+                OnDecayed = function(self)
+                    table.insert(log, 'frame decayed')
+                end,
             }
             Frame.__index = Frame
         )";
@@ -506,10 +509,38 @@ TEST_CASE("A damaged unit under construction is reclaimed from its health's shar
     CHECK(frame->fraction_complete() == 0.3f);
     CHECK(frame->health() == 180.0f);
     tick_until([&] { w.sim.tick(); }, "the frame is reclaimed", 200,
-               [&] { return w.sim.entity_registry().find(frame_id) == nullptr; });
-    CHECK(w.log() == "frame reclaimed");
+               [&] { return frame->fraction_complete() <= 0.0f; });
+    // (no blueprint costs, so it never decays: it stays, at nothing, with no OnReclaimed)
+    CHECK(w.log().empty());
     w.sim.tick(); // the army takes in the last of it
     CHECK(w.sim.get_army(0)->economy().mass.reclaimed == Catch::Approx(22.5));
+}
+
+TEST_CASE("A unit under construction reclaimed to nothing ends by its own decay, not as reclaimed",
+          "[reclaim][build]") {
+    // CUnitReclaimTask never ends a frame it takes to nothing: the frame's own decay check
+    // (Moho's Unit tick, Materialize(-0.1 / build time)) finds it with no health and calls
+    // OnDecayed, retail's Destroy. No OnReclaimed, so no reclaim end effects or callbacks. The
+    // reclaimer holds its order till the frame goes, and ends it the tick after.
+    ReclaimSim w;
+    Unit* frame = w.frame(0.1f, 60.0f);
+    const EntityId frame_id = frame->entity_id();
+    Unit* eng = w.engineer(10.0f);
+    eng->set_build_rate(5.0f);
+    eng->push_command(order(CommandType::Reclaim, frame_id), true);
+    tick_until([&] { w.sim.tick(); }, "the frame decays", 200,
+               [&] { return w.log().find("frame decayed") != std::string::npos; });
+    CHECK(w.log() == "frame decayed");
+    CHECK(frame->health() == 0.0f);
+    CHECK(frame->fraction_complete() == 0.0f);
+    REQUIRE(eng->command_queue().size() == 1);
+    // Retail's OnDecayed destroys it (here from outside, between ticks, so the frame decays once
+    // more in the tick it goes); the reclaimer's order ends the tick after, and nothing calls it
+    // reclaimed.
+    w.sim.entity_registry().destroy(*frame);
+    w.sim.tick();
+    CHECK(eng->command_queue().empty());
+    CHECK(w.log().find("reclaimed") == std::string::npos);
 }
 
 TEST_CASE("A guard helping reclaim a unit under construction takes its health down with it",

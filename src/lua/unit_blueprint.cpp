@@ -288,6 +288,7 @@ static std::unique_ptr<sim::Weapon> read_weapon(lua_State* L, int we, i32 index)
     for (auto [field, flag] :
          {std::pair{"AboveWaterTargetsOnly", &weapon->above_water_targets_only},
           std::pair{"BelowWaterTargetsOnly", &weapon->below_water_targets_only},
+          std::pair{"IgnoreIfDisabled", &weapon->ignore_if_disabled},
           std::pair{"UseFiringSolutionInsteadOfAimBone", &weapon->use_firing_solution},
           std::pair{"AboveWaterFireOnly", &weapon->above_water_fire_only},
           std::pair{"AlwaysRecheckTarget", &weapon->always_recheck_target},

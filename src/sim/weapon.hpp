@@ -136,6 +136,8 @@ public:
     CategoryExpr restrict_only_allow;      // TargetRestrictOnlyAllow
     bool above_water_targets_only = false; // AboveWaterTargetsOnly
     bool below_water_targets_only = false; // BelowWaterTargetsOnly
+    /// IgnoreIfDisabled: switched off, it can attack nothing (Moho's CanAttackTarget)
+    bool ignore_if_disabled = false;
     bool yaw_only_on_target = false;       // YawOnlyOnTarget: its aim controllers ignore the pitch
     bool aims_straight_on_disable = false; // AimsStraightOnDisable: disabled, its aim turns ahead
     bool above_water_fire_only = false;    // AboveWaterFireOnly

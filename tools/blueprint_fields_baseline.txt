@@ -1,7 +1,6 @@
 # Engine-only blueprint fields src/ doesn't read yet (tools/check_blueprint_fields.py)
 CatchUpAcc
 GroundCollisionOffset
-IgnoreIfDisabled
 PlaceholderMeshName
 QuickSelectPriority
 RepairRate

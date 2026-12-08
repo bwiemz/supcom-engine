@@ -1135,7 +1135,7 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
     // can hit it if its layers and categories take it, switched off or not:
     // Moho's UnitWeapon::CanAttackTarget asks nothing of alliance, cloak or
     // DoNotTarget, and passes over a disabled weapon only with
-    // IgnoreIfDisabled, which the engine doesn't read.
+    // IgnoreIfDisabled (Weapon::can_attack).
     if (!weapon && !keeps_attack_without_weapon(*this, cmd)) {
         release_navigator();
         command_queue_.pop_front();
