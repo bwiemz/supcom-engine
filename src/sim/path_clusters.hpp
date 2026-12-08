@@ -59,9 +59,19 @@ struct ClusterNode {
 /// the order of `x | z << 8`, and the quantised cost between each pair
 /// inside it.
 struct Cluster {
+    struct AdjEdge {
+        u16 to = 0;
+        i8 bucket = 0;
+    };
+
     std::vector<ClusterNode> nodes;
     /// Pair (s, t) at pair_index(s, t); -1 where s can't reach t inside.
     std::vector<i8> edges;
+    /// Precomputed CSR adjacency derived from `nodes` and `edges` (built by
+    /// build_cluster; edges per vertex stored in ascending `to` order, skipping
+    /// self and unreachable pairs).
+    std::vector<u32> adj_offset;
+    std::vector<AdjEdge> adj_edges;
     /// The cache's name for this payload; never reused.
     u64 serial = 0;
 
@@ -71,6 +81,21 @@ struct Cluster {
         return a + ((b * (b - 1)) >> 1);
     }
     i8 edge(u32 a, u32 b) const { return edges[pair_index(a, b)]; }
+    /// Index of portal `(x, z)` in `nodes` (sorted by `x | z << 8`), or
+    /// `static_cast<u32>(nodes.size())` if absent.
+    u32 find_node(u8 x, u8 z) const {
+        const u16 target = static_cast<u16>(x | (static_cast<u16>(z) << 8));
+        u32 lo = 0;
+        u32 hi = static_cast<u32>(nodes.size());
+        while (lo < hi) {
+            const u32 mid = lo + ((hi - lo) >> 1);
+            const u16 key = static_cast<u16>(nodes[mid].x | (static_cast<u16>(nodes[mid].z) << 8));
+            if (key < target) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < nodes.size() && nodes[lo].x == x && nodes[lo].z == z) return lo;
+        return static_cast<u32>(nodes.size());
+    }
     bool same_content(const Cluster& o) const { return nodes == o.nodes && edges == o.edges; }
 };
 using ClusterRef = std::shared_ptr<const Cluster>;

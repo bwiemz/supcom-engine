@@ -6,6 +6,7 @@
 #include "sim/path_spline.hpp"
 #include "sim/prepare_move.hpp"
 
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -66,7 +67,9 @@ public:
     void set_ended(bool e) { ended_ = e; }
 
     /// Moho pathing's CAiNavigatorLand::Execute, run in its army's phase.
-    void navigate(Unit& unit);
+    /// When `cache` is provided, prepare_move shares results across units through it
+    /// instead of allocating a per-unit PrepareMoveMemo.
+    void navigate(Unit& unit, PrepareMoveCache* cache = nullptr);
 
     /// Move the unit toward its goal at up to `max_speed`. Returns true until
     /// the goal is reached (including while waiting for a throttled path,
@@ -287,8 +290,9 @@ private:
     bool moho_amphibious_ = false;
     OccupancyRect moho_square_{};
     bool moho_square_set_ = false;
-    /// The goal's prepare_move search, kept for when an order asks the same goal again.
-    PrepareMoveMemo prepare_memo_;
+    /// Fallback per-unit prepare_move search cache, allocated lazily only when navigate()
+    /// is called without a shared PrepareMoveCache.
+    std::unique_ptr<PrepareMoveMemo> prepare_memo_;
 
     // Memo of the last outright path failure (see FAILED_PATH_RETRY_CALLS).
     bool has_failed_request_ = false;

@@ -10,7 +10,6 @@
 #include "sim/fnv.hpp"
 #include "sim/occupancy.hpp" // OccupancyRect
 
-#include <deque>
 #include <utility>
 #include <vector>
 
@@ -39,6 +38,8 @@ public:
     Traveler() = default;
     Traveler(const Traveler&) = delete;
     Traveler& operator=(const Traveler&) = delete;
+    Traveler(Traveler&&) = delete;
+    Traveler& operator=(Traveler&&) = delete;
     /// Leaves the queue it is on, waiting or in flight (Moho's intrusive
     /// list node unlinks as it goes, a fix faf-re's ~CAiPathFinder notes).
     virtual ~Traveler();
@@ -67,6 +68,9 @@ public:
 private:
     friend class PathQueue;
     PathQueue* queue_ = nullptr;
+    Traveler* prev_ = nullptr;
+    Traveler* next_ = nullptr;
+    bool in_pending_ = false;
 };
 
 /// Moho's AStarOpenHeap: a binary min-heap of handles, ties broken as
@@ -188,6 +192,7 @@ private:
     std::vector<Node> nodes_;
     CellIndex index_; ///< packed cell -> node (lookup only)
     OpenHeap open_;
+    std::vector<Neighbour> neighbours_; ///< reusable scratch for expand()
     Cell closest_;
     f32 closest_distance_ = 0;
     i32 expand_count_ = 0;
@@ -199,6 +204,35 @@ private:
 class PathQueue {
     friend struct osc::sim::StateIO; // snapshots (state_io.hpp)
 public:
+    class PendingView {
+    public:
+        struct Iterator {
+            Traveler* cur = nullptr;
+            Traveler* operator*() const { return cur; }
+            Iterator& operator++() {
+                cur = cur ? cur->next_ : nullptr;
+                return *this;
+            }
+            bool operator==(const Iterator& o) const { return cur == o.cur; }
+            bool operator!=(const Iterator& o) const { return cur != o.cur; }
+        };
+
+        PendingView(Traveler* head, Traveler* tail, size_t count)
+            : head_(head), tail_(tail), count_(count) {}
+
+        bool empty() const { return count_ == 0; }
+        size_t size() const { return count_; }
+        Traveler* front() const { return head_; }
+        Traveler* back() const { return tail_; }
+        Iterator begin() const { return {head_}; }
+        Iterator end() const { return {nullptr}; }
+
+    private:
+        Traveler* head_ = nullptr;
+        Traveler* tail_ = nullptr;
+        size_t count_ = 0;
+    };
+
     PathQueue() = default;
     PathQueue(const PathQueue&) = delete;
     PathQueue& operator=(const PathQueue&) = delete;
@@ -213,7 +247,7 @@ public:
     /// Moho's Work: search until the budget is spent or nobody waits.
     void work(PathTables& tables, i32& budget);
 
-    const std::deque<Traveler*>& pending() const { return pending_; }
+    PendingView pending() const { return {head_, tail_, pending_count_}; }
     const PathSearch& search() const { return search_; }
     /// The searches it has finished and the cells they expanded, since the
     /// game (or its load) began: the bench's measure of search work. Not
@@ -225,7 +259,12 @@ public:
     void fingerprint(Fnv& f) const;
 
 private:
-    std::deque<Traveler*> pending_;
+    void push_back_pending(Traveler& t);
+    void unlink_pending(Traveler& t);
+
+    Traveler* head_ = nullptr;
+    Traveler* tail_ = nullptr;
+    size_t pending_count_ = 0;
     PathSearch search_;
     u64 searches_done_ = 0;
     u64 expansions_done_ = 0;

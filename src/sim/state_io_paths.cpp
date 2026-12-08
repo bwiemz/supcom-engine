@@ -17,6 +17,8 @@
 #include "sim/state_io.hpp"
 #include "sim/unit.hpp"
 
+#include <span>
+
 namespace osc::sim {
 
 namespace {
@@ -49,7 +51,7 @@ path::Cell load_cell(StateReader& r) {
     return c;
 }
 
-void save_cells(StateWriter& w, const std::vector<path::Cell>& cells) {
+void save_cells(StateWriter& w, std::span<const path::Cell> cells) {
     w.size(cells.size());
     for (const path::Cell c : cells) save_cell(w, c);
 }
@@ -139,7 +141,8 @@ path::PathFinder* StateIO::traveler_of(SimState& sim, EntityId id) {
 // ------------------------------------------------------------- PathFinder
 
 void StateIO::save(StateWriter& w, const path::PathFinder& f) {
-    // queue_: the army queue's load sets it
+    // queue_: the army queue's load sets it; prev_, next_, in_pending_: intrusive links rebuilt on
+    // load
     save_world(w, f.world_);
     save_footprint(w, f.footprint_);
     w.i32v(f.class_);
@@ -228,7 +231,8 @@ void StateIO::save(StateWriter& w, const path::PathNavigator& n) {
     w.b(n.unit_.waiting_for_transport);
     w.u8v(static_cast<u8>(n.state_));
     save_goal(w, n.goal_);
-    save_cells(w, n.path_);
+    // path_head_: only the remaining tail [path_head_..end) is written; loaded with path_head_ = 0
+    save_cells(w, n.path());
     save_cell(w, n.current_);
     save_cell(w, n.target_);
     w.u32v(n.last_blocked_cell_);
@@ -268,6 +272,7 @@ void StateIO::load(StateReader& r, path::PathNavigator& n, SimState& sim, i32 ar
     n.state_ = static_cast<path::PathNavigator::State>(r.u8v());
     n.goal_ = load_goal(r);
     n.path_ = load_cells(r);
+    n.path_head_ = 0;
     n.current_ = load_cell(r);
     n.target_ = load_cell(r);
     n.last_blocked_cell_ = r.u32v();
@@ -292,7 +297,8 @@ void StateIO::load(StateReader& r, path::PathNavigator& n, SimState& sim, i32 ar
 // --------------------------------------------------------- PathSearch
 
 void StateIO::save(StateWriter& w, const path::PathSearch& s) {
-    // traveler_: the queue's save names it; index_: made again from nodes_
+    // traveler_: the queue's save names it; index_: made again from nodes_;
+    // neighbours_: reusable scratch cleared each expand()
     w.size(s.nodes_.size());
     for (const path::PathSearch::Node& n : s.nodes_) {
         save_cell(w, n.cell);
@@ -351,8 +357,9 @@ void StateIO::load(StateReader& r, path::PathSearch& s) {
 
 void StateIO::save(StateWriter& w, const path::PathQueue& q, const SimState& sim) {
     // searches_done_, expansions_done_: the bench's counters, not game state
-    w.size(q.pending_.size());
-    for (const path::Traveler* t : q.pending_) {
+    // head_, tail_, pending_count_: intrusive pending list serialized in FIFO order
+    w.size(q.pending_count_);
+    for (const path::Traveler* t = q.head_; t; t = t->next_) {
         w.id(traveler_id(sim, t));
     }
     w.id(q.search_.traveler_ ? traveler_id(sim, q.search_.traveler_) : EntityId());
@@ -360,20 +367,31 @@ void StateIO::save(StateWriter& w, const path::PathQueue& q, const SimState& sim
 }
 
 void StateIO::load(StateReader& r, path::PathQueue& q, SimState& sim) {
-    for (path::Traveler* t : q.pending_) t->queue_ = nullptr;
+    for (path::Traveler* t = q.head_; t;) {
+        path::Traveler* next = t->next_;
+        t->queue_ = nullptr;
+        t->prev_ = nullptr;
+        t->next_ = nullptr;
+        t->in_pending_ = false;
+        t = next;
+    }
+    q.head_ = nullptr;
+    q.tail_ = nullptr;
+    q.pending_count_ = 0;
     if (q.search_.traveler_) q.search_.traveler_->queue_ = nullptr;
-    q.pending_.clear();
     q.search_.traveler_ = nullptr;
     const size_t pending = r.size(8);
     for (size_t i = 0; i < pending && r.ok(); ++i) {
         path::PathFinder* f = traveler_of(sim, r.id());
         if (!f) return r.fail("a path queue names no unit");
-        q.pending_.push_back(f);
+        if (f->queue_) return r.fail("a path queue names a unit twice");
+        q.push_back_pending(*f);
         f->queue_ = &q;
     }
     if (const EntityId id = r.id()) {
         path::PathFinder* f = traveler_of(sim, id);
         if (!f) return r.fail("a path search names no unit");
+        if (f->queue_) return r.fail("a path search names a queued unit");
         q.search_.traveler_ = f;
         f->queue_ = &q;
     }

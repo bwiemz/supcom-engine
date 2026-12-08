@@ -8,6 +8,14 @@
 
 namespace osc::map {
 
+namespace {
+
+bool is_amphibious_passable(CellPassability c) {
+    return c == CellPassability::Passable || c == CellPassability::Water;
+}
+
+} // namespace
+
 PathfindingGrid::PathfindingGrid(const Heightmap& heightmap, f32 water_elevation, bool has_water,
                                  u32 cell_size, f32 slope_threshold)
     : cell_size_(cell_size), map_width_(heightmap.map_width()), map_height_(heightmap.map_height()),
@@ -75,6 +83,9 @@ void PathfindingGrid::refresh_terrain(const Heightmap& heightmap, i32 x0, i32 z0
     const i32 gx1 = std::min((x1 - 1) / cs, static_cast<i32>(grid_width_) - 1);
     const i32 gz1 = std::min((z1 - 1) / cs, static_cast<i32>(grid_height_) - 1);
     bool changed = false;
+    bool land_changed = false;
+    bool water_changed = false;
+    bool amphibious_changed = false;
     for (i32 gz = gz0; gz <= gz1; ++gz) {
         for (i32 gx = gx0; gx <= gx1; ++gx) {
             const auto i = static_cast<size_t>(gz) * grid_width_ + static_cast<size_t>(gx);
@@ -83,13 +94,25 @@ void PathfindingGrid::refresh_terrain(const Heightmap& heightmap, i32 x0, i32 z0
             classify_cell(heightmap, static_cast<u32>(gx), static_cast<u32>(gz), pass, depth);
             const bool covered = i < obstacle_refs_.size() && obstacle_refs_[i] > 0;
             const CellPassability now = covered ? CellPassability::Obstacle : pass;
-            changed |= base_cells_[i] != pass || cells_[i] != now || water_depth_[i] != depth;
+            const CellPassability old = cells_[i];
+            const f32 old_depth = water_depth_[i];
+            changed |= base_cells_[i] != pass || old != now || old_depth != depth;
+            if ((old == CellPassability::Passable) != (now == CellPassability::Passable))
+                land_changed = true;
+            if ((old == CellPassability::Water) != (now == CellPassability::Water) ||
+                (now == CellPassability::Water && old_depth != depth))
+                water_changed = true;
+            if (is_amphibious_passable(old) != is_amphibious_passable(now))
+                amphibious_changed = true;
             base_cells_[i] = pass;
             cells_[i] = now;
             water_depth_[i] = depth;
         }
     }
     if (changed) ++version_;
+    if (land_changed) ++land_version_;
+    if (water_changed) ++water_version_;
+    if (amphibious_changed) ++amphibious_version_;
 }
 
 CellPassability PathfindingGrid::get(u32 gx, u32 gz) const {
@@ -169,15 +192,31 @@ void PathfindingGrid::mark_obstacle(f32 wx, f32 wz, f32 sizeX, f32 sizeZ) {
 
     if (obstacle_refs_.size() != cells_.size()) obstacle_refs_.assign(cells_.size(), 0);
     bool changed = false;
+    bool land_changed = false;
+    bool water_changed = false;
+    bool amphibious_changed = false;
     for (u32 z = gz0; z <= gz1; ++z) {
         for (u32 x = gx0; x <= gx1; ++x) {
             const size_t i = static_cast<size_t>(z) * grid_width_ + x;
             if (obstacle_refs_[i] < UINT16_MAX) ++obstacle_refs_[i];
-            changed |= cells_[i] != CellPassability::Obstacle;
-            cells_[i] = CellPassability::Obstacle;
+            const CellPassability old = cells_[i];
+            if (old != CellPassability::Obstacle) {
+                changed = true;
+                if (old == CellPassability::Passable) {
+                    land_changed = true;
+                    amphibious_changed = true;
+                } else if (old == CellPassability::Water) {
+                    water_changed = true;
+                    amphibious_changed = true;
+                }
+                cells_[i] = CellPassability::Obstacle;
+            }
         }
     }
     if (changed) ++version_;
+    if (land_changed) ++land_version_;
+    if (water_changed) ++water_version_;
+    if (amphibious_changed) ++amphibious_version_;
 }
 
 void PathfindingGrid::clear_obstacle(f32 wx, f32 wz, f32 sizeX, f32 sizeZ) {
@@ -186,17 +225,31 @@ void PathfindingGrid::clear_obstacle(f32 wx, f32 wz, f32 sizeX, f32 sizeZ) {
     covered_cells(wx, wz, sizeX, sizeZ, gx0, gz0, gx1, gz1);
 
     bool changed = false;
+    bool land_changed = false;
+    bool water_changed = false;
+    bool amphibious_changed = false;
     for (u32 z = gz0; z <= gz1; ++z) {
         for (u32 x = gx0; x <= gx1; ++x) {
             const size_t i = static_cast<size_t>(z) * grid_width_ + x;
             if (obstacle_refs_[i] == 0) continue;
             if (--obstacle_refs_[i] == 0) {
-                cells_[i] = base_cells_[i]; // restore terrain passability
+                const CellPassability now = base_cells_[i];
+                cells_[i] = now; // restore terrain passability
                 changed = true;
+                if (now == CellPassability::Passable) {
+                    land_changed = true;
+                    amphibious_changed = true;
+                } else if (now == CellPassability::Water) {
+                    water_changed = true;
+                    amphibious_changed = true;
+                }
             }
         }
     }
     if (changed) ++version_;
+    if (land_changed) ++land_version_;
+    if (water_changed) ++water_version_;
+    if (amphibious_changed) ++amphibious_version_;
 }
 
 } // namespace osc::map

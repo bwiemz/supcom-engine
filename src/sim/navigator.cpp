@@ -261,7 +261,7 @@ void Navigator::set_speed_through_goal(bool b) {
     }
 }
 
-void Navigator::navigate(Unit& unit) {
+void Navigator::navigate(Unit& unit, PrepareMoveCache* cache) {
     if (!moho_pending_ && !moho_active_) {
         return;
     }
@@ -288,8 +288,14 @@ void Navigator::navigate(Unit& unit) {
         path::NavGoal goal{moho_square_, {}};
         if (!moho_square_set_) {
             Vector3 dest = goal_;
-            prepare_move(unit, *map, sim_->occupancy(), sim_->move_bounds(unit.army()), dest, 0,
-                         nullptr, {false}, &prepare_memo_);
+            if (cache) {
+                prepare_move(unit, *map, sim_->occupancy(), sim_->move_bounds(unit.army()), dest, 0,
+                             nullptr, {false}, *cache);
+            } else {
+                if (!prepare_memo_) prepare_memo_ = std::make_unique<PrepareMoveMemo>();
+                prepare_move(unit, *map, sim_->occupancy(), sim_->move_bounds(unit.army()), dest, 0,
+                             nullptr, {false}, prepare_memo_.get());
+            }
             const OccupancyRect at = footprint_rect(fp, dest.x, dest.z);
             goal.outer = {at.x0, at.z0, at.x0 + 1, at.z0 + 1};
         }
