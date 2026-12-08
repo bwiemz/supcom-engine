@@ -2,11 +2,18 @@
 
 // FA's drawn fog of war (Moho's RenderFogOfWar, faf-re
 // render/VisionRenderer.cpp; retail's vision.fx CastVision and frame.fx
-// Vision): each vision circle of the user's VisionDB is cast into the
-// stencil as a cylinder against the depth so far (z-fail, wrapping counts),
-// then what no circle holds is darkened to 67% (black at alpha 0.33, colour
-// only). Two states, no explored ground. Moho skips the pass for an
-// observer and with ren_FogOfWar off.
+// Vision): what no vision circle holds is darkened to 67% (black at alpha
+// 0.33, colour only). Two states, no explored ground. Moho skips the pass for
+// an observer and with ren_FogOfWar off.
+//
+// Rather than casting 3D 45-sided stencil-volume cylinders (which emits ~1.4M
+// tris/pass at 4k allied units and suffers 8-bit INCREMENT_AND_WRAP wraparound
+// blackouts at 256 overlapping allied circles), VisionRenderer renders all
+// allied vision circles into a compact 2D R8_UNORM offscreen coverage mask
+// using instanced 2D circle quads with VK_BLEND_OP_MAX (zero wraparound, 2
+// tris/circle), then applies an O(1) single-triangle fullscreen darken pass in
+// both cartographic/orthographic views (render) and 3D perspective scenes
+// (render_with_depth).
 
 #include "core/types.hpp"
 #include "renderer/range_overlays.hpp"
@@ -14,6 +21,7 @@
 
 #include <vulkan/vulkan.h>
 
+#include <array>
 #include <vector>
 
 namespace osc::sim {
@@ -27,47 +35,104 @@ namespace osc::renderer {
 /// radius whose army is the focus army or one it calls an ally, at its
 /// position interpolated between the ticks, its radius the whole units of
 /// its vision. Not one being built, dying or gone; the vision's toggle
-/// doesn't matter. Each a ring with no hole (`inner` 0), for the cylinder.
+/// doesn't matter. Each a ring with no hole (`inner` 0).
 /// None for an observer (`focus_army` -1).
 std::vector<RangeRing> vision_circles(const sim::FrameView& view, i32 focus_army);
 
 class VisionRenderer {
 public:
-    void init(VkDevice device, VmaAllocator allocator, VkRenderPass render_pass);
+    /// Initialize GPU pipelines and 2D R8_UNORM fog mask resources.
+    /// `render_pass` is the pass in which render() draws (e.g. cartographic
+    /// frame_pass or main scene_pass). Set `enable_legacy_stencil` to false for
+    /// color-only render passes without a depth-stencil attachment.
+    void init(VkDevice device, VmaAllocator allocator, VkRenderPass render_pass,
+              bool enable_legacy_stencil = true);
 
-    /// The map's height range: the cylinders reach from 5 below its lowest
-    /// point to its highest, as the range volumes do.
+    /// The map's height range (used for legacy stencil fallback and optional
+    /// ray-plane projection in tilted orthographic views).
     void set_heights(f32 lowest, f32 highest) {
         bottom_ = lowest - 5.0f;
         top_ = highest;
     }
+
+    /// Reference horizontal plane height for tilted flat-plane projection in
+    /// render() (ignored by top-down orthographic cameras like Cartographic).
+    void set_plane_height(f32 y) { plane_y_ = y; }
+
+    /// Configure the 3D depth-sampling fog pass for render_with_depth().
+    /// `color_format` is the scene color target format (VK_FORMAT_R8G8B8A8_UNORM),
+    /// and `depth_only_view` is a VK_IMAGE_ASPECT_DEPTH_BIT view of the scene
+    /// depth image (created with VK_IMAGE_USAGE_SAMPLED_BIT). Safe to call again
+    /// whenever the swapchain/scene depth target is recreated on resize.
+    void set_depth_target(VkFormat color_format, VkImageView depth_only_view);
 
     /// This frame's circles (none: all of it fogged).
     void update(const std::vector<RangeRing>& circles, u32 fi);
     /// No fog this frame (an observer's, or with the fog off).
     void set_off() {
         circles_.clear();
+        circle_count_.fill(0);
+        mask_recorded_.fill(false);
+        mask_all_fogged_.fill(false);
         drawn_ = false;
     }
 
-    /// The fog, in a pass with a depth buffer that has a stencil; the
-    /// stencil is cleared first and left as the circles counted it.
+    /// Render the 2D R8_UNORM offscreen fog-of-war coverage mask for frame slot
+    /// `fi`. Must be called OUTSIDE any active render pass before render() or
+    /// render_with_depth(). Uses instanced 2D circle quads with VK_BLEND_OP_MAX
+    /// (zero 256-overlap wraparound, 2 tris/circle).
+    void record_mask(VkCommandBuffer cmd, u32 fi);
+
+    /// Apply fog inside an active render pass (e.g. cartographic minimap or
+    /// cartographic main view). When record_mask(cmd, fi) has been called this
+    /// frame, samples the 2D R8 mask in an O(1) fullscreen triangle pass;
+    /// otherwise falls back to legacy stencil volumes for unmodified callers.
     void render(VkCommandBuffer cmd, const VkRect2D& area, const f32* view_proj, u32 fi) const;
+
+    /// Apply the 2D R8 fog mask over a 3D perspective scene using its depth
+    /// buffer. Must be called OUTSIDE any active render pass while:
+    ///  - `scene_color_view` is in VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+    ///  - `depth_only_view` (set via set_depth_target) is in
+    ///    VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+    /// Darkens RGB to 67% where the 2D mask is 0 (and on sky pixels depth >= 1),
+    /// leaving scene alpha untouched.
+    void render_with_depth(VkCommandBuffer cmd, VkImageView scene_color_view, u32 target_w,
+                           u32 target_h, const VkRect2D& area, const f32* view_proj, u32 fi);
 
     /// What the last update() drew (tests read it)
     const std::vector<RangeRing>& circles() const { return circles_; }
     bool drawn() const { return drawn_; }
+    bool mask_ready(u32 fi) const { return fi < FRAMES_IN_FLIGHT && mask_recorded_[fi]; }
+    bool has_depth_pipeline() const {
+        return depth_apply_pipeline_ != VK_NULL_HANDLE && depth_only_view_ != VK_NULL_HANDLE;
+    }
+    u32 circle_capacity(u32 fi) const { return fi < FRAMES_IN_FLIGHT ? circle_cap_[fi] : 0; }
+    VkImageView mask_view(u32 fi) const {
+        return fi < FRAMES_IN_FLIGHT ? mask_image_[fi].view : VK_NULL_HANDLE;
+    }
 
     void destroy(VkDevice device, VmaAllocator allocator);
 
     static constexpr u32 FRAMES_IN_FLIGHT = 2;
-    /// Circles a frame (Moho's batches have no limit; this is more than a
-    /// full game's units)
-    static constexpr u32 MAX_CIRCLES = 16384;
+    /// Initial circle instance buffer capacity; grows dynamically up to MAX_CIRCLES.
+    static constexpr u32 INITIAL_CIRCLES = 4096;
+    static constexpr u32 MAX_CIRCLES = 65536;
+    /// Offscreen 2D R8_UNORM fog-of-war coverage mask resolution.
+    static constexpr u32 kMaskSize = 1024;
     /// frame.fx's Vision: VisionPS(0.33)
     static constexpr f32 kFogAlpha = 0.33f;
 
 private:
+    bool ensure_circle_capacity(u32 fi, u32 needed);
+    void init_mask_resources(VkRenderPass render_pass);
+    void init_depth_resources(VkFormat color_format);
+    void update_depth_descriptors();
+    void destroy_depth_framebuffer();
+
+    VkDevice device_ = VK_NULL_HANDLE;
+    VmaAllocator allocator_ = VK_NULL_HANDLE;
+
+    // Legacy 3D stencil fallback (only used if render() is called without record_mask())
     VkPipeline cast_ = VK_NULL_HANDLE;
     VkPipeline fog_ = VK_NULL_HANDLE;
     VkPipelineLayout cast_layout_ = VK_NULL_HANDLE;
@@ -75,9 +140,48 @@ private:
     AllocatedBuffer volume_ = {};
     AllocatedBuffer indices_ = {};
     u32 index_count_ = 0;
+
+    // Dynamic per-frame circle instance buffers (shared by 2D mask and legacy fallback)
     AllocatedBuffer circle_buf_[FRAMES_IN_FLIGHT] = {};
     void* circle_mapped_[FRAMES_IN_FLIGHT] = {};
+    u32 circle_cap_[FRAMES_IN_FLIGHT] = {};
+    std::array<u32, FRAMES_IN_FLIGHT> circle_count_{};
+
+    // 2D R8_UNORM fog-of-war coverage mask resources
+    std::array<AllocatedImage, FRAMES_IN_FLIGHT> mask_image_{};
+    std::array<VkFramebuffer, FRAMES_IN_FLIGHT> mask_fb_{};
+    std::array<VkDescriptorSet, FRAMES_IN_FLIGHT> mask_ds_{};
+    std::array<std::array<f32, 4>, FRAMES_IN_FLIGHT>
+        mask_bounds_{}; ///< origin_x, origin_z, inv_w, inv_h
+    std::array<f32, FRAMES_IN_FLIGHT> mask_aa_pad_{};
+    std::array<bool, FRAMES_IN_FLIGHT> mask_recorded_{};
+    std::array<bool, FRAMES_IN_FLIGHT> mask_all_fogged_{};
+
+    VkSampler mask_sampler_ = VK_NULL_HANDLE;
+    VkSampler depth_sampler_ = VK_NULL_HANDLE;
+    VkDescriptorPool ds_pool_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout mask_ds_layout_ = VK_NULL_HANDLE;
+    VkRenderPass mask_pass_ = VK_NULL_HANDLE;
+    VkPipelineLayout mask_draw_layout_ = VK_NULL_HANDLE;
+    VkPipeline mask_draw_pipeline_ = VK_NULL_HANDLE;
+    VkPipelineLayout mask_ortho_layout_ = VK_NULL_HANDLE;
+    VkPipeline mask_ortho_pipeline_ = VK_NULL_HANDLE;
+
+    // 3D depth-sampled fog apply resources
+    VkFormat depth_color_format_ = VK_FORMAT_UNDEFINED;
+    VkImageView depth_only_view_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout depth_ds_layout_ = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, FRAMES_IN_FLIGHT> depth_ds_{};
+    VkRenderPass depth_apply_pass_ = VK_NULL_HANDLE;
+    VkPipelineLayout depth_apply_layout_ = VK_NULL_HANDLE;
+    VkPipeline depth_apply_pipeline_ = VK_NULL_HANDLE;
+    VkFramebuffer depth_apply_fb_ = VK_NULL_HANDLE;
+    VkImageView depth_fb_color_view_ = VK_NULL_HANDLE;
+    u32 depth_fb_w_ = 0;
+    u32 depth_fb_h_ = 0;
+
     f32 bottom_ = -5.0f, top_ = 256.0f;
+    f32 plane_y_ = 0.0f;
     std::vector<RangeRing> circles_;
     bool drawn_ = false;
     bool warned_full_ = false;
