@@ -145,6 +145,9 @@ void Renderer::on_scroll(f64 y_offset) {
 bool Renderer::init(u32 width, u32 height, const std::string& title,
                     bool offscreen) {
     offscreen_ = offscreen;
+    particle_system_.set_record_drawn(offscreen_);
+    beam_renderer_.set_record_drawn(offscreen_);
+    trail_renderer_.set_record_drawn(offscreen_);
     if (!create_window(width, height, title, offscreen)) return false;
 
     const auto close_window = [this] {
@@ -991,10 +994,15 @@ void Renderer::record_shadow_pass(u32 fi, const std::array<f32, 16>& view_proj) 
                                       static_cast<f32>(SHADOW_MAP_SIZE), 0.0f};
     std::memcpy(ubo + offsetof(LightUboData, shadow), state.data(), sizeof(state));
 
+    if (!light) {
+        shadow_map_.ensure_shader_read_layout(cmd_);
+        return;
+    }
+
     // The map: the terrain (R its depth over 128, G 1), then the meshes
     // and the placeholder cubes (R their depth, G 0).
     shadow_map_.begin_map(cmd_);
-    if (light) {
+    {
         ShadowCasters::Frame casters;
         casters.terrain = &terrain_mesh_;
         casters.units = &unit_renderer_;
@@ -1009,6 +1017,7 @@ void Renderer::record_shadow_pass(u32 fi, const std::array<f32, 16>& view_proj) 
 
     // The terrain's mask, B: Moho's blur, or a copy of the map's G.
     shadow_map_.record_mask(cmd_, video_options_.shadow_blur);
+    ++shadow_passes_recorded_;
 }
 
 void Renderer::create_pipelines() {
@@ -1481,6 +1490,8 @@ void Renderer::create_frame_targets() {
     u32 w = window_width_;
     u32 h = window_height_;
     frame_.create(device_, allocator_, w, h, depth_format_, depth_image_.view);
+    reflection_dirty_ = true;
+    reflection_layout_ready_ = false;
 
     bloom_.create(device_, allocator_, w, h, frame_.scene_color().view, texture_ds_layout_,
                   texture_sampler_);
@@ -1620,7 +1631,10 @@ void Renderer::clear_scene() {
     unit_renderer_.destroy(device_, allocator_);
     minimap_units_.destroy(device_, allocator_);
     minimap_meshes_gathered_ = false;
+    has_active_carto_ = false;
+    minimap_record_slot_.reset();
     mesh_cache_.forget_reaches(); // the next map's blueprints
+    mesh_cache_.invalidate_textures();
     water_renderer_.clear();
     sky_renderer_.clear();
     cartographic_.clear(texture_cache_);
@@ -1822,6 +1836,8 @@ void Renderer::build_scene(const map::Terrain* terrain, blueprints::BlueprintSto
     minimap_renderer_.build_terrain_texture(*terrain, texture_cache_);
     // and the cartographic map's lookups, which retail's minimap draws
     cartographic_.build(*terrain, texture_cache_);
+    has_active_carto_ = false;
+    minimap_record_slot_.reset();
 
     // Build strategic icon atlas
     strategic_icon_renderer_.build_atlas(texture_cache_);
@@ -2207,7 +2223,6 @@ void Renderer::render(const sim::FrameView& view, sim::WorldEvents& events, cons
     // the other slot while the GPU could still be reading it, and the draws
     // then showed data one frame old.)
     set_frame_slot(fi);
-    minimap_units_.set_frame_index(fi);
     minimap_renderer_.begin_frame();
 
     // Camera shakes of the ticks since the last frame
@@ -2237,6 +2252,7 @@ void Renderer::render(const sim::FrameView& view, sim::WorldEvents& events, cons
     Frustum frustum(vp);
 
     cartographic_view_.reset(); // until a minimap view draws it
+    minimap_record_slot_.reset();
     update_frame_scene(fi, vp, frustum, view, events, ghost, L, ui_registry, selected_ids);
 
     if (record_dispatch_) clear_dispatch();
@@ -2250,16 +2266,22 @@ void Renderer::render(const sim::FrameView& view, sim::WorldEvents& events, cons
     movie_textures_.record(cmd_);
     record_terrain_sync(cmd_);
     // The cartographic frame the minimap's quad samples (its own passes),
-    // its range rings and fog drawn into it
-    if (cartographic_view_) {
+    // its range rings and fog drawn into it — skipped on clean frames where
+    // the active double-buffered minimap slot is reused.
+    if (cartographic_view_ && minimap_record_slot_) {
+        const u32 slot = *minimap_record_slot_;
         cartographic_.record(
-            cmd_, fi, *cartographic_view_,
+            cmd_, slot, *cartographic_view_,
             [&](VkCommandBuffer cmd, const f32* view_proj, const VkRect2D& area) {
                 draw_minimap_overlays(cmd, view_proj, area, fi);
             },
             [&](VkCommandBuffer cmd, const f32* view_proj) {
                 draw_minimap_meshes(cmd, fi, view_proj);
             });
+        active_carto_slot_ = slot;
+        has_active_carto_ = true;
+        active_carto_key_ = std::move(pending_carto_key_);
+        ++minimap_renders_recorded_;
     }
 
     const f32 ticks = static_cast<f32>(view.time());
@@ -2323,19 +2345,24 @@ void Renderer::record_view(u32 fi, const std::array<f32, 16>& vp, const Frustum&
             });
     }
 
-    // ==================== SHADOW PASS ====================
-    gpu_queries_.mark(cmd_, GpuFrameQueries::Pass::Shadow);
-    record_shadow_pass(fi, vp);
+    // Cartographic main view never reads shadows, terrain normals, reflection,
+    // or lit terrain decals — skip all four dead passes completely.
+    if (!cartographic_main_) {
+        // ==================== SHADOW PASS ====================
+        gpu_queries_.mark(cmd_, GpuFrameQueries::Pass::Shadow);
+        record_shadow_pass(fi, vp);
 
-    // ==================== NORMALS ====================
-    collect_frame_decals(frustum, ticks);
-    gpu_queries_.mark(cmd_, GpuFrameQueries::Pass::Normals);
+        // ==================== NORMALS ====================
+        collect_frame_decals(frustum, ticks);
+        gpu_queries_.mark(cmd_, GpuFrameQueries::Pass::Normals);
+        record_normal_pass(fi, vp);
 
-    record_normal_pass(fi, vp);
-
-    // ==================== REFLECTION ====================
-    gpu_queries_.mark(cmd_, GpuFrameQueries::Pass::Reflection);
-    record_reflection_pass(fi, vp);
+        // ==================== REFLECTION ====================
+        gpu_queries_.mark(cmd_, GpuFrameQueries::Pass::Reflection);
+        record_reflection_pass(fi, vp, frustum);
+    } else {
+        shadow_camera_valid_ = false;
+    }
 
     // ==================== MAIN PASS ====================
     PROFILE_ZONE("Render::main_pass");
@@ -2571,9 +2598,11 @@ void Renderer::record_normal_pass(u32 fi, const std::array<f32, 16>& vp) {
         record_decals(cmd_, fi, DecalTechnique::Normals, decal_normal_pipeline_, vp);
     }
     vkCmdEndRenderPass(cmd_);
+    ++normal_passes_recorded_;
 }
 
-void Renderer::record_reflection_pass(u32 fi, const std::array<f32, 16>& vp) {
+void Renderer::record_reflection_pass(u32 fi, const std::array<f32, 16>& vp,
+                                      const Frustum& frustum) {
     // Moho's RenderReflections (M213b): the units, mirrored in the water's
     // plane, into a target of their own cleared to transparent black, which
     // the water's surface reads. The scene's pass and pipelines draw it; the
@@ -2582,23 +2611,75 @@ void Renderer::record_reflection_pass(u32 fi, const std::array<f32, 16>& vp) {
     // the target: a source stage takes in the stages before it, and a write
     // after a read needs no more than that.
     // Only the high fidelity water reads it (M213d).
-    if (water_renderer_.has_water() && frame_.reflection_framebuffer() && fidelity() >= 2) {
-        PROFILE_ZONE("Render::reflection");
-        std::array<VkClearValue, 2> cleared{};
-        cleared[1].depthStencil = {1.0f, 0};
-        VkRenderPassBeginInfo mirror{};
-        mirror.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-        mirror.renderPass = frame_.scene_pass();
-        mirror.framebuffer = frame_.reflection_framebuffer();
-        mirror.renderArea = view_area_;
-        mirror.clearValueCount = static_cast<u32>(cleared.size());
-        mirror.pClearValues = cleared.data();
-        vkCmdBeginRenderPass(cmd_, &mirror, VK_SUBPASS_CONTENTS_INLINE);
-        vkc::set_area(cmd_, view_area_);
-        draw_meshes(cmd_, fi, mirrored_view_proj(vp, water_renderer_.water_elevation()),
-                    MeshPass::Reflection);
-        vkCmdEndRenderPass(cmd_);
+    if (!water_renderer_.has_water() || !frame_.reflection_framebuffer() || fidelity() < 2) return;
+
+    const bool strategic = strategic_icon_renderer_.is_strategic_zoom();
+    const bool has_reflected =
+        !strategic && !unit_renderer_.stage_groups(MeshStage::Reflection).empty();
+    const f32 water_y = water_renderer_.water_elevation();
+    const bool water_in_frustum =
+        terrain_map_width_ <= 0.0f || terrain_map_height_ <= 0.0f ||
+        frustum.is_box_visible({0.0f, water_y, 0.0f},
+                               {terrain_map_width_, water_y, terrain_map_height_});
+    if (!has_reflected || !water_in_frustum) {
+        if (!reflection_layout_ready_ || reflection_dirty_) {
+            VkImage img = frame_.reflection().image;
+            const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            VkImageMemoryBarrier to_clear{};
+            to_clear.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            to_clear.oldLayout = reflection_layout_ready_ ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                                          : VK_IMAGE_LAYOUT_UNDEFINED;
+            to_clear.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            to_clear.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_clear.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_clear.image = img;
+            to_clear.subresourceRange = range;
+            to_clear.srcAccessMask = 0; // WAR after last frame's fragment read
+            to_clear.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(cmd_,
+                                 reflection_layout_ready_ ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                                                          : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                                 &to_clear);
+            const VkClearColorValue clear_zero = {{0.0f, 0.0f, 0.0f, 0.0f}};
+            vkCmdClearColorImage(cmd_, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear_zero, 1,
+                                 &range);
+            VkImageMemoryBarrier to_read{};
+            to_read.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            to_read.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            to_read.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            to_read.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_read.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            to_read.image = img;
+            to_read.subresourceRange = range;
+            to_read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            to_read.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr,
+                                 1, &to_read);
+            reflection_layout_ready_ = true;
+            reflection_dirty_ = false;
+        }
+        return;
     }
+
+    PROFILE_ZONE("Render::reflection");
+    std::array<VkClearValue, 2> cleared{};
+    cleared[1].depthStencil = {1.0f, 0};
+    VkRenderPassBeginInfo mirror{};
+    mirror.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    mirror.renderPass = frame_.scene_pass();
+    mirror.framebuffer = frame_.reflection_framebuffer();
+    mirror.renderArea = view_area_;
+    mirror.clearValueCount = static_cast<u32>(cleared.size());
+    mirror.pClearValues = cleared.data();
+    vkCmdBeginRenderPass(cmd_, &mirror, VK_SUBPASS_CONTENTS_INLINE);
+    vkc::set_area(cmd_, view_area_);
+    draw_meshes(cmd_, fi, mirrored_view_proj(vp, water_y), MeshPass::Reflection);
+    vkCmdEndRenderPass(cmd_);
+    reflection_layout_ready_ = true;
+    reflection_dirty_ = true;
+    ++reflection_passes_recorded_;
 }
 
 // --- UI-only rendering (loading screen) ---
@@ -2631,7 +2712,22 @@ void Renderer::clear_dispatch() {
 
 void Renderer::set_record_dispatch(bool record) {
     record_dispatch_ = record;
+    const bool keep_drawn = offscreen_ || record_dispatch_ || profile_overlay_hidden_;
+    beam_renderer_.set_record_drawn(keep_drawn);
+    trail_renderer_.set_record_drawn(keep_drawn);
     if (!record) clear_dispatch();
+}
+
+void Renderer::set_profile_overlay_hidden(bool hidden) {
+    profile_overlay_hidden_ = hidden;
+    profile_overlay_.set_hidden(hidden);
+    gpu_queries_.set_counting_statistics(hidden);
+    // --render-bench hides the profile overlay and reads beam/trail drawn counts
+    // (never particle_system_.drawn()), while enabling pipelineStatistics queries.
+    particle_system_.set_record_drawn(hidden ? false : offscreen_);
+    const bool keep_drawn = offscreen_ || record_dispatch_ || profile_overlay_hidden_;
+    beam_renderer_.set_record_drawn(keep_drawn);
+    trail_renderer_.set_record_drawn(keep_drawn);
 }
 
 void Renderer::capture_view_dispatch(u32 view) {
@@ -2780,13 +2876,17 @@ const char* Renderer::mesh_pipeline_role(VkPipeline pipeline) const {
 
 void Renderer::draw_meshes(VkCommandBuffer cmd, u32 fi, const std::array<f32, 16>& vp,
                            MeshPass stage) {
-    if (unit_renderer_.mesh_groups().empty() || !mesh_pipeline_) return;
+    if (!mesh_pipeline_) return;
+    const auto& stage_indices = unit_renderer_.stage_groups(stage);
+    if (stage_indices.empty()) return;
     // At strategic zoom the icons stand in for the meshes; all but the map's
-    // border, whose one LOD shows to 100000 (map-border_*_mesh.bp).
+    // border, whose one LOD shows to 100000 (map-border_*_mesh.bp), which only
+    // lives in BeforeWater.
     const bool strategic = strategic_icon_renderer_.is_strategic_zoom();
+    if (strategic && (stage != MeshPass::BeforeWater || !unit_renderer_.has_map_imager())) return;
+
     const bool mirrored = stage == MeshPass::Reflection;
     const f32 surface = water_renderer_.water_elevation();
-    vkc::bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mesh_pipeline_);
 
     // Push viewProj as first 64 bytes (bone offsets per-group below)
     struct MeshPushConstants {
@@ -2811,96 +2911,63 @@ void Renderer::draw_meshes(VkCommandBuffer cmd, u32 fi, const std::array<f32, 16
     mesh_pc.surface = surface;
     mesh_pc.time = unit_renderer_.shader_time();
 
-    // Bind fallback (1x1 white) as baseline — ensures set=0 is always valid
     VkDescriptorSet fallback_ds = texture_cache_.fallback_descriptor();
-    if (fallback_ds) {
-        vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mesh_layout_, 0, 1,
-                                  &fallback_ds, 0, nullptr);
-    }
+    VkDescriptorSet specteam_fallback = texture_cache_.specteam_fallback_descriptor();
+    VkDescriptorSet normal_fallback = texture_cache_.normal_fallback_descriptor();
 
-    // Bind bone SSBO at set=1 (once for all groups)
+    // Bind frame-invariant sets once: bone SSBO at set=1 and shadow at set=4.
     if (bone_ds_[fi]) {
         vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mesh_layout_, 1, 1,
                                   &bone_ds_[fi], 0, nullptr);
     }
-
-    // Bind specteam fallback at set=2 (alpha=0 = no team color)
-    VkDescriptorSet specteam_fallback = texture_cache_.specteam_fallback_descriptor();
-    if (specteam_fallback) {
-        vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mesh_layout_, 2, 1,
-                                  &specteam_fallback, 0, nullptr);
-    }
-
-    // Bind normal map fallback at set=3 (flat normal = no perturbation)
-    VkDescriptorSet normal_fallback = texture_cache_.normal_fallback_descriptor();
-    if (normal_fallback) {
-        vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mesh_layout_, 3, 1,
-                                  &normal_fallback, 0, nullptr);
-    }
-
-    // Bind shadow descriptor set at set=4
     if (shadow_ds_[fi]) {
         vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mesh_layout_, 4, 1,
                                   &shadow_ds_[fi], 0, nullptr);
     }
 
-    VkPipeline bound = mesh_pipeline_;
+    VkDescriptorSet bound_s0 = VK_NULL_HANDLE;
+    VkDescriptorSet bound_s2 = VK_NULL_HANDLE;
+    VkDescriptorSet bound_s3 = VK_NULL_HANDLE;
+    VkDescriptorSet bound_s5 = VK_NULL_HANDLE;
+    VkDescriptorSet bound_s6 = VK_NULL_HANDLE;
+    VkPipeline bound = VK_NULL_HANDLE;
     u32 draw_order = 0;
-    for (auto& group : unit_renderer_.mesh_groups()) {
-        if (!group.mesh || group.instance_count == 0) continue;
-        // Moho's buckets (M213b): a technique's render stage puts it
-        // before the water or after it, or after the effects too (the
-        // shields', M211k), or after the effects under the water (the
-        // kelp's, UnderwaterClutter); only units are reflected.
+    const auto& all_groups = unit_renderer_.mesh_groups();
+    for (u32 idx : stage_indices) {
+        const MeshDrawGroup& group = all_groups[idx];
         const MeshTechnique technique = drawn_technique(group);
         if (strategic && technique != MeshTechnique::MapImager) continue;
-        // A name mesh.fx has no technique for has no stage: no pass draws it.
-        if (!has_render_stage(technique)) continue;
-        const bool after_effects = is_post_effect_technique(technique);
-        const bool after_water = is_post_water_technique(technique);
-        const bool after_effects_under_water = is_pre_water_post_effect_technique(technique);
-        if ((stage == MeshPass::AfterEffects) != after_effects ||
-            (stage == MeshPass::BeforeWaterAfterEffects) != after_effects_under_water ||
-            (stage == MeshPass::BeforeWater && after_water) ||
-            (stage == MeshPass::AfterWater && !after_water) ||
-            (stage == MeshPass::Reflection && !group.reflected))
-            continue;
 
-        // Bind per-group albedo texture descriptor (always bind to avoid
-        // stale set=0 from prior group)
+        // Elide redundant descriptor set binds when identical across adjacent groups.
         VkDescriptorSet albedo_ds = group.texture_ds ? group.texture_ds : fallback_ds;
-        if (albedo_ds) {
+        if (albedo_ds && albedo_ds != bound_s0) {
             vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mesh_layout_, 0, 1,
                                       &albedo_ds, 0, nullptr);
+            bound_s0 = albedo_ds;
         }
-
-        // Bind per-group specteam texture descriptor (always bind to avoid
-        // stale set=2 from prior group)
         VkDescriptorSet spec_ds = group.specteam_ds ? group.specteam_ds : specteam_fallback;
-        if (spec_ds) {
+        if (spec_ds && spec_ds != bound_s2) {
             vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mesh_layout_, 2, 1,
                                       &spec_ds, 0, nullptr);
+            bound_s2 = spec_ds;
         }
-
-        // Bind per-group normal map descriptor (always bind to avoid
-        // stale set=3 from prior group)
         VkDescriptorSet norm_ds = group.normal_ds ? group.normal_ds : normal_fallback;
-        if (norm_ds) {
+        if (norm_ds && norm_ds != bound_s3) {
             vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mesh_layout_, 3, 1,
                                       &norm_ds, 0, nullptr);
+            bound_s3 = norm_ds;
         }
-
-        // The mesh's lookup texture (set=5) and secondary (set=6),
-        // transparent black without them
         VkDescriptorSet lookup_ds = group.lookup_ds ? group.lookup_ds : specteam_fallback;
-        if (lookup_ds) {
+        if (lookup_ds && lookup_ds != bound_s5) {
             vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mesh_layout_, 5, 1,
                                       &lookup_ds, 0, nullptr);
+            bound_s5 = lookup_ds;
         }
         VkDescriptorSet secondary_ds = group.secondary_ds ? group.secondary_ds : specteam_fallback;
-        if (secondary_ds) {
+        if (secondary_ds && secondary_ds != bound_s6) {
             vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mesh_layout_, 6, 1,
                                       &secondary_ds, 0, nullptr);
+            bound_s6 = secondary_ds;
         }
 
         VkBuffer vbufs[] = {group.mesh->vertex_buf.buffer, unit_renderer_.mesh_instance_buffer()};
@@ -3009,12 +3076,12 @@ void Renderer::draw_meshes(VkCommandBuffer cmd, u32 fi, const std::array<f32, 16
             if (record_dispatch_) {
                 const char* stage_name = "all";
                 switch (stage) {
-                case MeshPass::All: break;
                 case MeshPass::BeforeWater: stage_name = "pre-water"; break;
                 case MeshPass::AfterWater: stage_name = "post-water"; break;
                 case MeshPass::AfterEffects: stage_name = "post-effect"; break;
                 case MeshPass::BeforeWaterAfterEffects: stage_name = "pre-water-post-effect"; break;
                 case MeshPass::Reflection: stage_name = "reflection"; break;
+                case MeshPass::Count: break;
                 }
                 group.dump_dispatch.push_back(fmt::format(
                     "technique={} stage={} pass={} pipeline={} drawn={} lane={} shader_id={} "
@@ -3050,6 +3117,7 @@ void Renderer::update_minimap_meshes(const sim::FrameView& view, lua_State* L, u
     const CartographicRenderer::View& frame = *cartographic_view_;
     minimap_lod_metric_ = renderer::minimap_lod_metric(frame.x1 - frame.x0, minimap_lod_scale_);
     const Frustum frustum(cartographic_.mesh_view_proj(frame));
+    minimap_units_.set_frame_index(fi);
     minimap_units_.set_ghost_slots(0);
     minimap_units_.update(view, mesh_cache_, L, &texture_cache_, nullptr, &frustum, true,
                           minimap_lod_metric_);
@@ -3105,6 +3173,7 @@ void Renderer::draw_cartographic_groups(
     const std::array<VkDescriptorSet, 3> sets = {fallback, bones, ramp};
     vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0,
                               static_cast<u32>(sets.size()), sets.data(), 0, nullptr);
+    VkDescriptorSet bound_albedo = fallback;
     VkPipeline bound = VK_NULL_HANDLE;
     u32 draw_order = 0;
     const int lane = std::clamp(fidelity(), 0, 2);
@@ -3129,8 +3198,11 @@ void Renderer::draw_cartographic_groups(
             continue;
         }
         VkDescriptorSet albedo = group.texture_ds ? group.texture_ds : fallback;
-        vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &albedo, 0,
-                                  nullptr);
+        if (albedo != bound_albedo) {
+            vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &albedo,
+                                      0, nullptr);
+            bound_albedo = albedo;
+        }
         VkBuffer vbufs[] = {group.mesh->vertex_buf.buffer, units.mesh_instance_buffer()};
         VkDeviceSize offsets[] = {0, static_cast<VkDeviceSize>(group.instance_offset) *
                                          sizeof(MeshInstance)};
@@ -3383,10 +3455,11 @@ void Renderer::update_world_shapes(lua_State* L, const sim::FrameView& frame,
 
     // Each a quad of the batch: white (FromSolidColor 0xFFFFFFFF) times its
     // colour, as two triangles
-    std::vector<WorldQuadBatch::Quad> quads;
-    quads.reserve(cached_world_shapes_[view_world_view_].size());
+    world_shapes_quads_.clear();
+    const auto& cached_quads = cached_world_shapes_[view_world_view_];
+    world_shapes_quads_.reserve(cached_quads.size());
     VkDescriptorSet white = texture_cache_.fallback_descriptor();
-    for (const ShapeQuad& s : cached_world_shapes_[view_world_view_]) {
+    for (const ShapeQuad& s : cached_quads) {
         const std::array<f32, 4> c = {static_cast<f32>((s.color >> 16) & 0xFFu) / 255.0f,
                                       static_cast<f32>((s.color >> 8) & 0xFFu) / 255.0f,
                                       static_cast<f32>(s.color & 0xFFu) / 255.0f,
@@ -3399,9 +3472,9 @@ void Renderer::update_world_shapes(lua_State* L, const sim::FrameView& frame,
         q.ds = white;
         q.v = {vertex(0, 0, 0), vertex(1, 1, 0), vertex(2, 1, 1),
                vertex(2, 1, 1), vertex(3, 0, 1), vertex(0, 0, 0)};
-        quads.push_back(q);
+        world_shapes_quads_.push_back(q);
     }
-    world_shapes_batch_.upload(quads, fi);
+    world_shapes_batch_.upload(world_shapes_quads_, fi);
 }
 
 f32 Renderer::take_frame_dt() {
@@ -3507,11 +3580,44 @@ void Renderer::update_frame_scene(u32 fi, const std::array<f32, 16>& vp, const F
                     const auto m = cartographic_minimap(
                         r.x, r.y, r.w, r.h, static_cast<f32>(terrain_->map_width()),
                         static_cast<f32>(terrain_->map_height()), ui_scale_);
-                    if (m && cartographic_.prepare(fi, m->frame.width, m->frame.height)) {
-                        at = {m->rect.x, m->rect.y, m->rect.w, m->rect.h};
-                        cartographic = cartographic_.ui_descriptor(fi);
-                        cartographic_view_ = m->frame;
-                        minimap_lod_scale_ = wv.lod_scale();
+                    if (m) {
+                        MinimapCacheKey key = make_minimap_cache_key(view, m->frame, wv.lod_scale(),
+                                                                     ghost, selected_ids);
+                        const bool can_reuse =
+                            has_active_carto_ && !record_dispatch_ && !texture_cache_.loading() &&
+                            key.snapshot_serial != 0 && key == active_carto_key_ &&
+                            cartographic_.width(active_carto_slot_) == m->frame.width &&
+                            cartographic_.height(active_carto_slot_) == m->frame.height &&
+                            cartographic_.ui_descriptor(active_carto_slot_) != VK_NULL_HANDLE;
+                        if (can_reuse) {
+                            // Keep the idle alternate ping-pong slot sized to match after
+                            // creation or resize (zero GPU hazard: only active_carto_slot_ can
+                            // be in flight from the prior frame) without re-rendering it.
+                            const u32 alt_slot = 1u - active_carto_slot_;
+                            if (cartographic_.width(alt_slot) != m->frame.width ||
+                                cartographic_.height(alt_slot) != m->frame.height) {
+                                (void)cartographic_.prepare(alt_slot, m->frame.width,
+                                                            m->frame.height);
+                            }
+                            at = {m->rect.x, m->rect.y, m->rect.w, m->rect.h};
+                            cartographic = cartographic_.ui_descriptor(active_carto_slot_);
+                            cartographic_view_ = m->frame;
+                            minimap_lod_scale_ = wv.lod_scale();
+                        } else {
+                            // Write into the alternate ping-pong slot so any prior frame in flight
+                            // still sampling active_carto_slot_ has zero read/write hazard.
+                            const u32 write_slot =
+                                has_active_carto_ ? (1u - active_carto_slot_) : 0u;
+                            if (cartographic_.prepare(write_slot, m->frame.width,
+                                                      m->frame.height)) {
+                                at = {m->rect.x, m->rect.y, m->rect.w, m->rect.h};
+                                cartographic = cartographic_.ui_descriptor(write_slot);
+                                cartographic_view_ = m->frame;
+                                minimap_lod_scale_ = wv.lod_scale();
+                                minimap_record_slot_ = write_slot;
+                                pending_carto_key_ = std::move(key);
+                            }
+                        }
                     }
                 }
                 minimap_renderer_.paint(view, camera_, texture_cache_, at.x, at.y, at.w, at.h,
@@ -3540,7 +3646,13 @@ void Renderer::update_frame_scene(u32 fi, const std::array<f32, 16>& vp, const F
     trail_renderer_.set_fidelity(fidelity());
     particle_system_.set_fidelity(fidelity());
     update_view_effects(fi, vp, frustum, view, events, ghost, L, selected_ids, true);
-    update_minimap_meshes(view, L, fi);
+    if (!cartographic_view_) {
+        minimap_meshes_gathered_ = false;
+        minimap_lod_metric_ = 0.0f;
+        minimap_mesh_draws_.fill(0);
+    } else if (minimap_record_slot_) {
+        update_minimap_meshes(view, L, fi);
+    }
 
 
     // The terrain's Time (M212f): set when the terrain would re-tessellate,
@@ -3655,12 +3767,18 @@ void Renderer::update_view_effects(u32 fi, const std::array<f32, 16>& vp, const 
                                    bool primary) {
     // Effects emit where any view sees them (Moho's CAM_GetAllCameras)
     const Frustum* emit_frustum = split_ ? nullptr : &frustum;
+    const bool strategic = strategic_icon_renderer_.is_strategic_zoom();
+    const bool draw_trails = !cartographic_main_ && !strategic;
+    const ParticleSystem::DrawMode particle_draw_mode =
+        cartographic_main_
+            ? ParticleSystem::DrawMode::LightsOnly
+            : (strategic ? ParticleSystem::DrawMode::None : ParticleSystem::DrawMode::All);
     // FA's beams, before the overlay, which leaves the ones drawn to them (M214a)
     beam_renderer_.update(view, *view_camera_, beam_bp_cache_, texture_cache_, L, &recon_,
                           unit_renderer_.shader_time(), fi);
     // And its trails, which likewise leave their dots to them (M214b)
     trail_renderer_.update(view, *view_camera_, emit_frustum, trail_bp_cache_, texture_cache_, L,
-                           &recon_, fi);
+                           &recon_, fi, &frustum, draw_trails);
     // And its particles, likewise; a new tick's emission, then this frame's quads (M214c)
     {
         PROFILE_ZONE("Render::particle_update");
@@ -3670,7 +3788,8 @@ void Renderer::update_view_effects(u32 fi, const std::array<f32, 16>& vp, const 
             wave_system_.update(frustum, frame_dt_, view.cur()->tick, wave_clock_, waves_emitted_);
             for (const WaveParticle& w : waves_emitted_) particle_system_.add_wave(w);
         }
-        particle_system_.update(view, *view_camera_, emit_frustum, emitter_bp_cache_, L, terrain_);
+        particle_system_.update(view, *view_camera_, emit_frustum, emitter_bp_cache_, L, terrain_,
+                                &frustum, particle_draw_mode);
         particle_renderer_.update(particle_system_, texture_cache_, fi);
     }
 
@@ -3702,7 +3821,7 @@ void Renderer::update_view_effects(u32 fi, const std::array<f32, 16>& vp, const 
         if (cartographic_main_) {
             main_frame_ranges_.update(batches, range_overlays_->settings(), span, zoom, fi);
         }
-        if (primary && cartographic_view_) {
+        if (primary && cartographic_view_ && minimap_record_slot_) {
             update_minimap_overlays(view, ghost, L, selected_ids, span, fi);
         }
     }
@@ -4967,6 +5086,102 @@ void Renderer::set_volume_heights(const map::Heightmap& h) {
     cartographic_.set_volume_heights(lowest - 5.0f, h.max_height());
 }
 
+Renderer::MinimapCacheKey Renderer::make_minimap_cache_key(
+    const sim::FrameView& view, const CartographicRenderer::View& frame, f32 lod_scale,
+    const BuildGhost* ghost, const std::unordered_set<sim::EntityId>* selected_ids) const {
+    MinimapCacheKey key;
+    if (const sim::WorldSnapshot* cur = view.cur()) {
+        key.snapshot_serial = cur->serial;
+        key.tick = cur->tick;
+        key.fog_on = fog_enabled_ && player_army_ >= 0 && cur->sight.army == player_army_ &&
+                     !cur->sight.everywhere;
+    }
+    key.view_width = frame.width;
+    key.view_height = frame.height;
+    key.x0 = frame.x0;
+    key.z0 = frame.z0;
+    key.x1 = frame.x1;
+    key.z1 = frame.z1;
+    key.lod_scale = lod_scale;
+    key.default_mini_lod = ui::WorldView::default_mini_lod();
+    const auto& cam_rect = view_camera_->playable_rect();
+    key.ring_span = std::max(cam_rect[2] - cam_rect[0], cam_rect[3] - cam_rect[1]);
+    key.faf_exe = faf_exe_;
+    key.player_army = player_army_;
+    key.fidelity = fidelity();
+    key.playable_boundary = playable_boundary_;
+    if (const auto& pr = playable_rect_.rect()) {
+        key.has_playable_rect = true;
+        key.pr_x0 = pr->x0;
+        key.pr_z0 = pr->z0;
+        key.pr_x1 = pr->x1;
+        key.pr_z1 = pr->z1;
+    }
+    if (terrain_) {
+        key.ground_flattenings = terrain_->flattenings().size();
+        key.ground_resets = terrain_->flattenings_resets();
+    }
+    key.hovered = hovered_;
+    if (selected_ids && !selected_ids->empty()) {
+        key.selection_count = selected_ids->size();
+        u64 x = 0;
+        u64 s = 0;
+        for (sim::EntityId id : *selected_ids) {
+            u64 h = id.key();
+            h ^= h >> 30u;
+            h *= 0xBF58476D1CE4E5B9ULL;
+            h ^= h >> 27u;
+            h *= 0x94D049BB133111EBULL;
+            x ^= h;
+            s += h;
+        }
+        key.selection_xor = x;
+        key.selection_sum = s;
+    }
+    if (ghost) {
+        key.has_ghost = true;
+        key.ghost_bp = ghost->blueprint_id;
+        key.ghost_x = ghost->cursor_x;
+        key.ghost_z = ghost->cursor_z;
+    }
+    if (range_overlays_) {
+        u64 h = 1469598103934665603ULL;
+        const auto mix_bytes = [&h](const void* p, size_t n) {
+            const auto* b = static_cast<const unsigned char*>(p);
+            for (size_t i = 0; i < n; ++i) {
+                h ^= b[i];
+                h *= 1099511628211ULL;
+            }
+        };
+        const auto mix_val = [&](const auto& v) { mix_bytes(&v, sizeof(v)); };
+        const auto& st = range_overlays_->settings();
+        mix_val(st.render_selected);
+        mix_val(st.render_highlighted);
+        mix_val(st.render_build);
+        mix_val(st.fill);
+        mix_val(st.inner_thickness_coeff);
+        mix_val(st.outer_thickness_coeff);
+        mix_val(st.enabled);
+        for (const std::string& f : range_overlays_->filters()) {
+            const size_t len = f.size();
+            mix_val(len);
+            mix_bytes(f.data(), len);
+        }
+        for (const auto& [name, prof] : range_overlays_->profiles()) {
+            const size_t len = name.size();
+            mix_val(len);
+            mix_bytes(name.data(), len);
+            mix_val(prof.normal);
+            mix_val(prof.selected);
+            mix_val(prof.rollover);
+            mix_val(prof.inner);
+            mix_val(prof.outer);
+        }
+        key.range_digest = h;
+    }
+    return key;
+}
+
 void Renderer::update_minimap_overlays(const sim::FrameView& view, const BuildGhost* ghost,
                                        lua_State* L,
                                        const std::unordered_set<sim::EntityId>* selected_ids,
@@ -4995,7 +5210,9 @@ void Renderer::update_fog(const sim::FrameView& view, u32 fi) {
     if (fog_on_) {
         fog_circles_ = vision_circles(view, player_army_);
         vision_renderer_.update(fog_circles_, fi);
-        minimap_vision_.update(fog_circles_, fi);
+        if (minimap_record_slot_ || cartographic_main_) {
+            minimap_vision_.update(fog_circles_, fi);
+        }
     } else {
         vision_renderer_.set_off();
         minimap_vision_.set_off();
@@ -5016,6 +5233,8 @@ Renderer::capture_cartographic(const map::Terrain& terrain, const CartographicRe
     if (!device_ || view.width == 0 || view.height == 0) return std::nullopt;
     vkQueueWaitIdle(graphics_queue_);
     cartographic_.build(terrain, texture_cache_);
+    has_active_carto_ = false;
+    minimap_record_slot_.reset();
     if (!cartographic_.ready()) return std::nullopt;
     if (overlays) {
         set_volume_heights(terrain.heightmap());

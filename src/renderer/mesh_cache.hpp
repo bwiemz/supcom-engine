@@ -2,6 +2,7 @@
 
 #include "renderer/cartographic_technique.hpp"
 #include "renderer/vk_types.hpp"
+#include "core/interned_string.hpp"
 #include "core/types.hpp"
 #include "sim/entity.hpp"
 #include "sim/scm_parser.hpp"
@@ -26,6 +27,7 @@ class BlueprintStore;
 namespace osc::renderer {
 
 class GpuUploads;
+class TextureCache;
 
 /// GPU-resident mesh data for a single blueprint.
 /// Which of FA's mesh.fx techniques draws a mesh (its LOD's ShaderName).
@@ -301,6 +303,19 @@ struct GPUMesh {
     /// first (MeshBatchKeyLess; M211k).
     f32 sort_order = 0.0f;
     bool scrolling = false;
+
+    // Cached material descriptors resolved against a TextureCache & MeshCache
+    // texture epoch, avoiding 5 string-keyed TextureCache hash lookups per draw
+    // group each frame once the mesh's textures have settled.
+    mutable const TextureCache* cached_tex_cache = nullptr;
+    mutable u64 cached_tex_epoch = 0;
+    mutable bool cached_textures_ready = false;
+    mutable bool cached_descriptors_ready = false;
+    mutable VkDescriptorSet cached_texture_ds = VK_NULL_HANDLE;
+    mutable VkDescriptorSet cached_specteam_ds = VK_NULL_HANDLE;
+    mutable VkDescriptorSet cached_normal_ds = VK_NULL_HANDLE;
+    mutable VkDescriptorSet cached_lookup_ds = VK_NULL_HANDLE;
+    mutable VkDescriptorSet cached_secondary_ds = VK_NULL_HANDLE;
 };
 
 /// A single LOD level: mesh data + its LODCutoff.
@@ -335,13 +350,16 @@ public:
 
     /// Get or lazily load GPU mesh for a blueprint ID (highest detail LOD).
     /// Returns nullptr if mesh unavailable (caller falls back to cube).
+    const GPUMesh* get(InternedString blueprint_id, lua_State* L);
     const GPUMesh* get(const std::string& blueprint_id, lua_State* L);
 
     /// The blueprint's LOD at the LOD metric `metric` (lod_at); nullptr
     /// past them all or without a mesh.
+    const GPUMesh* get_lod(InternedString blueprint_id, f32 metric, lua_State* L);
     const GPUMesh* get_lod(const std::string& blueprint_id, f32 metric, lua_State* L);
 
     /// Get the full LODSet for introspection. Returns nullptr if not loaded.
+    const LODSet* get_lod_set(InternedString blueprint_id) const;
     const LODSet* get_lod_set(const std::string& blueprint_id) const;
 
     /// An SCM file drawn with `albedo` by the shader `shader` (a UI world
@@ -357,6 +375,7 @@ public:
     /// A blueprint's Display.UniformScale (1 without one), cached. A mesh
     /// set with SetMesh is a mesh blueprint, which has no scale: the
     /// entity's own blueprint gives it.
+    f32 blueprint_scale(InternedString blueprint_id, lua_State* L);
     f32 blueprint_scale(const std::string& blueprint_id, lua_State* L);
     /// A mesh blueprint's own UniformScale (RMeshBlueprint's; 1 without
     /// one), which the map's border is drawn at (MapImager::AddBorder).
@@ -365,9 +384,15 @@ public:
     /// How far the mesh a blueprint draws with shows (lod_reach of its mesh
     /// blueprint's LODs, minimap_meshes.hpp), cached: a unit's or prop's
     /// Display.MeshBlueprint, or a mesh blueprint itself. 0 without one.
+    f32 lod_reach(InternedString bp_id, lua_State* L);
     f32 lod_reach(const std::string& bp_id, lua_State* L);
     /// A new map's blueprints: the reaches are read again.
     void forget_reaches() { reach_cache_.clear(); }
+
+    /// Monotonic token stamped on GPUMesh cached material descriptors; bump on
+    /// scene teardown or TextureCache rebuild to invalidate stale descriptors.
+    u64 texture_epoch() const { return texture_epoch_; }
+    void invalidate_textures();
 
     void destroy(VkDevice device, VmaAllocator allocator);
 
@@ -383,7 +408,7 @@ private:
     static std::string derive_base_path(const std::string& mesh_bp_id);
 
     /// Load all LOD levels for a blueprint. Returns true if at least one LOD loaded.
-    bool load_lod_set(const std::string& bp_id, lua_State* L);
+    bool load_lod_set(InternedString bp_id, lua_State* L);
 
     /// A number at a mesh blueprint's top (its SortOrder), 0 without one.
     f32 read_mesh_number(const std::string& mesh_bp_id, const char* field, lua_State* L);
@@ -424,9 +449,17 @@ private:
     /// An SCM file's bone names, in its order (empty if it can't be read).
     std::vector<std::string> scm_bone_names(const std::string& mesh_path);
 
-    std::unordered_map<std::string, LODSet> lod_cache_;
-    std::unordered_map<std::string, f32> scale_cache_;
-    std::unordered_map<std::string, f32> reach_cache_;
+    struct InternedHash {
+        size_t operator()(InternedString s) const noexcept {
+            return std::hash<const std::string*>{}(&s.str());
+        }
+    };
+
+    std::unordered_map<InternedString, LODSet, InternedHash> lod_cache_;
+    std::unordered_map<InternedString, f32, InternedHash> scale_cache_;
+    std::unordered_map<InternedString, f32, InternedHash> reach_cache_;
+    std::unordered_map<std::string, GPUMesh> file_cache_;
+    std::unordered_set<std::string> file_failed_;
     /// A mesh blueprint's LODs: each one's LODCutoff (none if it gives none)
     /// and resolved ShaderName.
     struct LodFields {
@@ -434,7 +467,8 @@ private:
         std::string shader;
     };
     std::vector<LodFields> read_lods(const std::string& mesh_bp_id, lua_State* L);
-    std::unordered_set<std::string> failed_;
+    std::unordered_set<InternedString, InternedHash> failed_;
+    u64 texture_epoch_ = 1;
 
     VkDevice device_ = VK_NULL_HANDLE;
     VmaAllocator allocator_ = VK_NULL_HANDLE;

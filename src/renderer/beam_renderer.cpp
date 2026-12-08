@@ -251,19 +251,14 @@ void BeamRenderer::update(const sim::FrameView& view, const Camera& camera,
     Vector3 forward = sub({camera.focus_x(), camera.focus_y(), camera.focus_z()}, eye);
     if (const f32 len = length(forward); len > 1e-6f) forward = scale(forward, 1.0f / len);
 
-    struct Strip {
-        i32 blendmode;
-        VkDescriptorSet ds;
-        std::array<Vertex, 6> v;
-    };
-    std::vector<Strip> strips;
+    strips_.clear();
     for (const sim::EffectRecord& fx : cur->effects) {
-        if (fx.beam == sim::EffectRecord::BeamReach::None || strips.size() >= MAX_BEAMS) continue;
+        if (fx.beam == sim::EffectRecord::BeamReach::None || strips_.size() >= MAX_BEAMS) continue;
         const BeamBlueprintData* bp = blueprints.get(fx.blueprint_path, L);
         if (!bp) continue; // an emitter's, not a beam's
         if (!fidelity_allows(bp->fidelity, fidelity_)) { // Moho destroys it on making
-            drawn_effects_.insert(fx.id);
-            if (fx.entity_id) drawn_entities_.insert(fx.entity_id);
+            drawn_effects_.push_back(fx.id);
+            if (fx.entity_id) drawn_entities_.push_back(fx.entity_id);
             continue;
         }
         Vector3 start;
@@ -281,9 +276,9 @@ void BeamRenderer::update(const sim::FrameView& view, const Camera& camera,
         // Past its LODCutoff (its nearer end), not drawn.
         if (bp->lod_cutoff > 0 &&
             std::min(length(sub(start, eye)), length(sub(end, eye))) > bp->lod_cutoff) {
-            drawn_effects_.insert(fx.id);
+            drawn_effects_.push_back(fx.id);
             if (fx.entity_id) {
-                drawn_entities_.insert(fx.entity_id);
+                drawn_entities_.push_back(fx.entity_id);
             }
             continue;
         }
@@ -310,21 +305,32 @@ void BeamRenderer::update(const sim::FrameView& view, const Camera& camera,
         const Vertex b = vertex(add(end, side), 1.0f + us, repeat + vs, bp->end_color);
         const Vertex c = vertex(sub(end, side), us, repeat + vs, bp->end_color);
         const Vertex d = vertex(sub(start, side), us, vs, bp->start_color);
-        strips.push_back({bp->blendmode, tex->descriptor_set, {a, b, c, a, c, d}});
+        strips_.push_back({bp->blendmode, tex->descriptor_set, {a, b, c, a, c, d}});
 
-        drawn_.push_back({fx.id, fx.blueprint_path, start, end, bp->thickness, bp->start_color,
-                          bp->end_color, bp->blendmode, us, vs, repeat + vs});
-        drawn_effects_.insert(fx.id);
-        if (fx.entity_id) drawn_entities_.insert(fx.entity_id);
+        if (record_drawn_) {
+            drawn_.push_back({fx.id, fx.blueprint_path, start, end, bp->thickness, bp->start_color,
+                              bp->end_color, bp->blendmode, us, vs, repeat + vs});
+        }
+        drawn_effects_.push_back(fx.id);
+        if (fx.entity_id) drawn_entities_.push_back(fx.entity_id);
     }
 
+    if (!std::is_sorted(drawn_effects_.begin(), drawn_effects_.end())) {
+        std::sort(drawn_effects_.begin(), drawn_effects_.end());
+    }
+    if (!std::is_sorted(drawn_entities_.begin(), drawn_entities_.end())) {
+        std::sort(drawn_entities_.begin(), drawn_entities_.end());
+    }
+
+    if (strips_.empty()) return;
+
     // Runs by blend, then texture (Moho's beam buckets).
-    std::stable_sort(strips.begin(), strips.end(), [](const Strip& x, const Strip& y) {
+    std::stable_sort(strips_.begin(), strips_.end(), [](const Strip& x, const Strip& y) {
         return x.blendmode != y.blendmode ? x.blendmode < y.blendmode : x.ds < y.ds;
     });
     auto* out = static_cast<Vertex*>(vertex_mapped_[fi]);
     u32 n = 0;
-    for (const Strip& s : strips) {
+    for (const Strip& s : strips_) {
         if (groups_.empty() || groups_.back().blendmode != s.blendmode || groups_.back().ds != s.ds)
             groups_.push_back({s.blendmode, s.ds, n, 0});
         std::memcpy(out + n, s.v.data(), sizeof(Vertex) * s.v.size());
