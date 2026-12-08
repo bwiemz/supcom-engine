@@ -139,3 +139,145 @@ TEST_CASE("An emitter emits for its Lifetime in whole ticks, as Moho counts", "[
     CHECK(at_once->destroyed());
     CHECK_FALSE(forever->destroyed());
 }
+
+TEST_CASE("Pooled IEffectRegistry preserves pointer stability, ordered GC release, and FlatIdMap",
+          "[effects]") {
+    using osc::sim::IEffect;
+    IEffectRegistry reg;
+
+    // Allocate across > 2 chunks (kChunkSize = 256) and verify pointers remain stable.
+    std::vector<IEffect*> created;
+    std::vector<osc::u32> ids;
+    created.reserve(700);
+    ids.reserve(700);
+    for (int i = 0; i < 700; ++i) {
+        IEffect* fx = reg.create();
+        fx->set_lua_table_ref(1000 + i);
+        created.push_back(fx);
+        ids.push_back(fx->id());
+    }
+    REQUIRE(reg.count() == 700);
+    for (size_t i = 0; i < created.size(); ++i) {
+        CHECK(reg.find(ids[i]) == created[i]);
+    }
+
+    // Destroy in reverse/interleaved order; gc() must still invoke release() in
+    // strictly ascending creation-id order BEFORE recycling slots.
+    std::vector<osc::u32> destroyed_ids;
+    for (int i = 699; i >= 0; i -= 3) {
+        created[static_cast<size_t>(i)]->mark_destroyed();
+        destroyed_ids.push_back(ids[static_cast<size_t>(i)]);
+        CHECK(reg.find(ids[static_cast<size_t>(i)]) == nullptr);
+    }
+    std::vector<osc::u32> released_ids;
+    reg.gc([&](IEffect& fx) {
+        CHECK(fx.destroyed());
+        CHECK(fx.lua_table_ref() == 1000 + static_cast<int>(fx.id() - 1));
+        released_ids.push_back(fx.id());
+    });
+    REQUIRE(released_ids.size() == destroyed_ids.size());
+    for (size_t i = 1; i < released_ids.size(); ++i) {
+        CHECK(released_ids[i - 1] < released_ids[i]);
+    }
+
+    // Remaining live effects stay in creation order and every FlatIdMap entry stays valid.
+    const auto& remaining = reg.all();
+    REQUIRE(remaining.size() == 700 - destroyed_ids.size());
+    for (size_t i = 0; i < remaining.size(); ++i) {
+        CHECK_FALSE(remaining[i]->destroyed());
+        CHECK(reg.find(remaining[i]->id()) == remaining[i]);
+        if (i > 0) CHECK(remaining[i - 1]->id() < remaining[i]->id());
+    }
+    for (osc::u32 dead_id : destroyed_ids) {
+        CHECK(reg.find(dead_id) == nullptr);
+    }
+
+    // Subsequent allocations reuse freed slots cleanly without stale fields.
+    for (int i = 0; i < 400; ++i) {
+        IEffect* fx = reg.create();
+        CHECK_FALSE(fx->destroyed());
+        CHECK(fx->lua_table_ref() == -2);
+        CHECK(fx->lifetime() == 0.0);
+        CHECK(reg.find(fx->id()) == fx);
+    }
+}
+
+TEST_CASE("IEffect RareData, attached watchlist transitions, timed heap boundaries, and BP cache",
+          "[effects]") {
+    using osc::sim::EffectType;
+    using osc::sim::EntityId;
+    IEffectRegistry reg;
+
+    // 1. RareData lazy allocation & field accessors.
+    auto* fx = reg.create();
+    CHECK(fx->glow_texture().empty());
+    CHECK(fx->ramp_texture().empty());
+    CHECK(fx->curve_ops().empty());
+    fx->set_param("THICKNESS", 2.5);
+    fx->set_param("LENGTH", 14.0);
+    fx->set_param("CUSTOM", 9.0);
+    fx->set_emitter_param(3, 4.25f);
+    fx->add_curve_op({1, false, 1.0f, 2.0f});
+    fx->set_glow_texture("/tex/glow.dds");
+    fx->set_ramp_texture("/tex/ramp.dds");
+    CHECK(fx->thickness() == 2.5);
+    CHECK(fx->length() == 14.0);
+    CHECK(fx->get_param("CUSTOM") == 9.0);
+    CHECK(fx->emitter_param(3) == 4.25f);
+    CHECK(fx->curve_ops().size() == 1);
+    CHECK(fx->glow_texture() == "/tex/glow.dds");
+    CHECK(fx->ramp_texture() == "/tex/ramp.dds");
+
+    // 2. Attached watchlist updates when type or entity_id changes dynamically.
+    const EntityId e1 = EntityId::of(11, 1);
+    const EntityId e2 = EntityId::of(12, 1);
+    auto* morph = reg.create();
+    morph->set_type(EffectType::EMITTER_AT_ENTITY);
+    morph->set_entity_id(e1);
+    // Not attached yet -> must survive destroy_detached for e1.
+    reg.destroy_detached([&](EntityId id) { return id == e1; });
+    CHECK_FALSE(morph->destroyed());
+    // Promote to ATTACHED_EMITTER -> now tracked in watchlist.
+    morph->set_type(EffectType::ATTACHED_EMITTER);
+    morph->set_entity_id(e2);
+    reg.destroy_detached([&](EntityId id) { return id == e1; });
+    CHECK_FALSE(morph->destroyed());
+    reg.destroy_detached([&](EntityId id) { return id == e2; });
+    CHECK(morph->destroyed());
+
+    // 3. IEEE-754 boundary in timed_heap_: 0.3 - 0.1 is 0.19999999999999998 < 0.2,
+    //    so it must NOT expire at 0.3 and MUST expire at 0.4.
+    auto* edge = reg.create();
+    edge->set_birth_time(0.1);
+    edge->set_param("LIFETIME", 0.2);
+    reg.expire_timed(0.3);
+    CHECK_FALSE(edge->destroyed());
+    reg.expire_timed(0.4);
+    CHECK(edge->destroyed());
+
+    // Cancelling ends_at back to -1.0 must still honor remaining LIFETIME.
+    auto* fallback = reg.create();
+    fallback->set_birth_time(10.0);
+    fallback->set_param("LIFETIME", 5.0);
+    fallback->set_ends_at(11.0);
+    fallback->set_ends_at(-1.0);
+    reg.expire_timed(11.0);
+    CHECK_FALSE(fallback->destroyed());
+    reg.expire_timed(15.0);
+    CHECK(fallback->destroyed());
+
+    // 4. Transparent string_view effect blueprint cache invalidates on store tag/count change.
+    int tag_a = 0;
+    int tag_b = 0;
+    auto& e_a = reg.effect_blueprint_cache_entry("/effects/fire.bp", &tag_a, 10);
+    e_a.emitter_checked = true;
+    e_a.valid_mask = 1;
+    auto& e_a2 = reg.effect_blueprint_cache_entry("/effects/fire.bp", &tag_a, 10);
+    CHECK(e_a2.emitter_checked);
+    CHECK(e_a2.valid_mask == 1);
+    auto& e_b = reg.effect_blueprint_cache_entry("/effects/fire.bp", &tag_b, 10);
+    CHECK_FALSE(e_b.emitter_checked);
+    e_b.emitter_checked = true;
+    auto& e_c = reg.effect_blueprint_cache_entry("/effects/fire.bp", &tag_b, 11);
+    CHECK_FALSE(e_c.emitter_checked);
+}

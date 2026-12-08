@@ -86,21 +86,19 @@ namespace osc::lua {
 
 // Effects are named by id (see push_ieffect_table): nullptr once destroyed.
 static sim::IEffect* check_ieffect(lua_State* L, int idx = 1) {
-    if (!lua_istable(L, idx)) return nullptr;
+    u32 id = 0;
+    if (!lua_get_effect_id(L, idx, &id)) return nullptr;
     auto* sim = get_sim(L);
-    lua_pushstring(L, "_c_effect_id");
-    lua_rawget(L, idx);
-    auto* fx = sim && lua_isnumber(L, -1)
-                   ? sim->effect_registry().find(static_cast<u32>(lua_tonumber(L, -1)))
-                   : nullptr;
-    lua_pop(L, 1);
-    return fx;
+    return sim ? sim->effect_registry().find(id) : nullptr;
 }
 
 // ScaleEmitter(scale) → self
 static int ieffect_ScaleEmitter(lua_State* L) {
-    auto* fx = check_ieffect(L);
-    if (fx) fx->set_scale(static_cast<f32>(luaL_optnumber(L, 2, 1.0)));
+    if (auto* fx = check_ieffect(L)) {
+        const f64 s =
+            (lua_type(L, 2) == LUA_TNUMBER) ? lua_tonumber(L, 2) : luaL_optnumber(L, 2, 1.0);
+        fx->set_scale(static_cast<f32>(s));
+    }
     lua_pushvalue(L, 1);
     return 1;
 }
@@ -187,7 +185,7 @@ static int ieffect_Destroy(lua_State* L) {
     if (fx) fx->mark_destroyed();
     // Also set _destroyed on Lua table for BeenDestroyed check
     if (lua_istable(L, 1)) {
-        lua_pushstring(L, "_destroyed");
+        lua_pushhostkey(L, LUA_HOSTKEY_DESTROYED, "_destroyed");
         lua_pushboolean(L, 1);
         lua_rawset(L, 1);
     }

@@ -17,6 +17,11 @@
 
 #include "lauxlib.h"
 #include "lualib.h"
+#include "lobject.h"
+#include "lstate.h"
+#include "lstring.h"
+#include "ltable.h"
+#include "ltm.h"
 
 
 
@@ -91,26 +96,70 @@ static int luaB_error (lua_State *L) {
 
 
 static int luaB_getmetatable (lua_State *L) {
-  luaL_checkany(L, 1);
-  if (!lua_getmetatable(L, 1)) {
-    lua_pushnil(L);
+  const TObject *obj;
+  Table *mt = NULL;
+  global_State *g = G(L);
+  if (L->top == L->base) luaL_checkany(L, 1);
+  obj = L->base;
+  switch (ttype(obj)) {
+    case LUA_TTABLE:
+      mt = hvalue(obj)->metatable;
+      break;
+    case LUA_TUSERDATA:
+      mt = uvalue(obj)->uv.metatable;
+      break;
+    default:
+      mt = g->mt[ttype(obj)];
+      break;
+  }
+  if (mt == NULL || mt == hvalue(defaultmeta(L))) {
+    setnilvalue(L->top);
+    L->top++;
     return 1;  /* no metatable */
   }
-  luaL_getmetafield(L, 1, "__metatable");
-  return 1;  /* returns either __metatable field (if present) or metatable */
+  if (mt->lsizenode > 0) {
+    TString *mk = g->meta_key;
+    const TObject *v;
+    if (mk == NULL) mk = g->meta_key = luaS_newliteral(L, "__metatable");
+    v = luaH_getstr(mt, mk);
+    if (!ttisnil(v)) {
+      setobj2s(L->top, v);
+      L->top++;
+      return 1;
+    }
+  }
+  sethvalue(L->top, mt);
+  L->top++;
+  return 1;
 }
 
 
 static int luaB_setmetatable (lua_State *L) {
-  int t = lua_type(L, 2);
-  luaL_checktype(L, 1, LUA_TTABLE);
-  luaL_argcheck(L, t == LUA_TNIL || t == LUA_TTABLE, 2,
-                    "nil or table expected");
-  if (luaL_getmetafield(L, 1, "__metatable"))
-    luaL_error(L, "cannot change a protected metatable");
-  lua_settop(L, 2);
-  lua_setmetatable(L, 1);
-  return 1;
+  if (L->top >= L->base + 2 && ttistable(L->base) &&
+      (ttisnil(L->base + 1) || ttistable(L->base + 1))) {
+    global_State *g = G(L);
+    Table *mt = hvalue(L->base)->metatable;
+    if (mt != NULL && mt != hvalue(defaultmeta(L)) && mt->lsizenode > 0) {
+      TString *mk = g->meta_key;
+      if (mk == NULL) mk = g->meta_key = luaS_newliteral(L, "__metatable");
+      if (!ttisnil(luaH_getstr(mt, mk)))
+        luaL_error(L, "cannot change a protected metatable");
+    }
+    L->top = L->base + 2;
+    lua_setmetatable(L, 1);
+    return 1;
+  }
+  {
+    int t = lua_type(L, 2);
+    luaL_checktype(L, 1, LUA_TTABLE);
+    luaL_argcheck(L, t == LUA_TNIL || t == LUA_TTABLE, 2,
+                      "nil or table expected");
+    if (luaL_getmetafield(L, 1, "__metatable"))
+      luaL_error(L, "cannot change a protected metatable");
+    lua_settop(L, 2);
+    lua_setmetatable(L, 1);
+    return 1;
+  }
 }
 
 
@@ -202,13 +251,41 @@ static int luaB_collectgarbage (lua_State *L) {
 
 
 static int luaB_type (lua_State *L) {
-  luaL_checkany(L, 1);
-  lua_pushstring(L, lua_typename(L, lua_type(L, 1)));
+  global_State *g = G(L);
+  int tt;
+  TString *ts;
+  if (L->top == L->base) luaL_checkany(L, 1);
+  tt = ttype(L->base);
+  if (tt >= 0 && tt <= NUM_TAGS) {
+    ts = g->type_names[tt];
+    if (ts == NULL)
+      ts = g->type_names[tt] = luaS_new(L, luaT_typenames[tt]);
+    setsvalue2s(L->top, ts);
+    L->top++;
+    return 1;
+  }
+  lua_pushstring(L, lua_typename(L, tt));
   return 1;
 }
 
 
 static int luaB_next (lua_State *L) {
+  if (L->top > L->base && ttistable(L->base)) {
+    if (L->top == L->base + 1) {
+      setnilvalue(L->top);
+      L->top++;
+    }
+    else {
+      L->top = L->base + 2;
+    }
+    if (luaH_next(L, hvalue(L->base), L->base + 1)) {
+      L->top = L->base + 3;
+      return 2;
+    }
+    setnilvalue(L->base + 1);
+    L->top = L->base + 2;
+    return 1;
+  }
   luaL_checktype(L, 1, LUA_TTABLE);
   lua_settop(L, 2);  /* create a 2nd argument if there isn't one */
   if (lua_next(L, 1))
@@ -221,11 +298,15 @@ static int luaB_next (lua_State *L) {
 
 
 static int luaB_pairs (lua_State *L) {
+  global_State *g = G(L);
+  TString *nk;
   luaL_checktype(L, 1, LUA_TTABLE);
-  lua_pushliteral(L, "next");
-  lua_rawget(L, LUA_GLOBALSINDEX);  /* return generator, */
-  lua_pushvalue(L, 1);  /* state, */
-  lua_pushnil(L);  /* and initial value */
+  nk = g->next_key;
+  if (nk == NULL) nk = g->next_key = luaS_newliteral(L, "next");
+  setobj2s(L->top, luaH_getstr(hvalue(gt(L)), nk));
+  setobjs2s(L->top + 1, L->base);
+  setnilvalue(L->top + 2);
+  L->top += 3;
   return 3;
 }
 
@@ -285,6 +366,10 @@ static int luaB_dofile (lua_State *L) {
 
 
 static int luaB_assert (lua_State *L) {
+  if (L->top > L->base && !l_isfalse(L->base)) {
+    L->top = L->base + 1;
+    return 1;
+  }
   luaL_checkany(L, 1);
   if (!lua_toboolean(L, 1))
     return luaL_error(L, "%s", luaL_optstring(L, 2, "assertion failed!"));
@@ -647,6 +732,7 @@ static const luaL_reg co_funcs[] = {
 
 
 static void base_open (lua_State *L) {
+  G(L)->next_fn = luaB_next;
   lua_pushliteral(L, "_G");
   lua_pushvalue(L, LUA_GLOBALSINDEX);
   luaL_openlib(L, NULL, base_funcs, 0);  /* open lib into global table */

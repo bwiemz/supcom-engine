@@ -208,4 +208,26 @@ TEST_CASE("Effects draw with their registered blueprints: a mod's, not the file'
     CHECK(named->lifetime == 7.0f);
     // The mod's own file names no blueprint of its own: its Source does.
     CHECK(emitters.get("/mods/osc/effects/flash_emit.bp", L) == nullptr);
+
+    SECTION("SnapshotOnly mode locks live sim while allowing read-only UI blueprint lookups") {
+        blueprints.add("/effects/emitters/snap_emit.bp", "EmitterBlueprint { Lifetime = 21 }");
+        blueprints.add("/effects/emitters/snap_beam.bp", "BeamBlueprint { Lifetime = 22 }");
+        blueprints.add("/effects/emitters/snap_trail.bp",
+                       "TrailEmitterBlueprint { Lifetime = 23 }");
+        const osc::renderer::RenderScriptScope snap_only(
+            osc::renderer::RenderScriptMode::SnapshotOnly);
+        CHECK(osc::renderer::RenderScriptScope::live_sim_locked());
+        CHECK_FALSE(osc::renderer::RenderScriptScope::live_sim_scripts_allowed());
+        CHECK(osc::renderer::RenderScriptScope::ui_lua_allowed());
+
+        const auto* e = emitters.get("/effects/emitters/snap_emit.bp", L);
+        const auto* b = beams.get("/effects/emitters/snap_beam.bp", L);
+        const auto* t = trails.get("/effects/emitters/snap_trail.bp", L);
+        REQUIRE(e != nullptr);
+        REQUIRE(b != nullptr);
+        REQUIRE(t != nullptr);
+        CHECK(e->lifetime == 21.0f);
+        CHECK(b->lifetime == 22.0f);
+        CHECK(t->lifetime == 23.0f);
+    }
 }

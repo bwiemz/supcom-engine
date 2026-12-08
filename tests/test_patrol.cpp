@@ -2287,3 +2287,74 @@ TEST_CASE("target_exempt tracks engineer captors across start, dying, stop, and 
     eng->stop_capturing(g.L, sim.entity_registry());
     CHECK_FALSE(gun0->passes_over(*enemy, &sim, sim.entity_registry()));
 }
+
+TEST_CASE("Patrol and guard target scans use per-army grid and skip friendly/filtered units",
+          "[patrol][guard]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    two_armies(sim);
+    sim.add_army("ARMY_3", "ARMY_3");
+    sim.set_alliance(0, 2, osc::sim::Alliance::Ally);
+
+    const auto arm = [](Unit* u) {
+        auto w = std::make_unique<osc::sim::Weapon>();
+        w->weapon_index = 0;
+        w->max_range = 25.0f;
+        w->damage = 10.0f;
+        w->fire_clock = 100000;
+        w->fire_target_layer_caps = osc::sim::parse_layer_caps("Land");
+        w->target_priorities = {osc::sim::parse_category_list("COMMAND"),
+                                osc::sim::parse_category_list("ALLUNITS")};
+        u->add_weapon(std::move(w));
+        u->set_guard_scan_radius(25.0f);
+    };
+
+    // Patrolling unit surrounded by 30 friendly/allied units and filtered enemy units.
+    Unit* patroller = walker(sim, 40.0f, 40.0f);
+    arm(patroller);
+    Unit* guardian = walker(sim, 40.0f, 80.0f);
+    arm(guardian);
+
+    for (int i = 0; i < 30; ++i) {
+        const int row = i / 6;
+        still(sim, i % 2 == 0 ? 0 : 2, 42.0f + static_cast<osc::f32>(i % 6),
+              38.0f + static_cast<osc::f32>(row));
+    }
+    // Filtered-out enemies near patroller: BENIGN, do_not_target, wrong layer (Air).
+    Unit* benign = still(sim, 1, 43.0f, 40.0f);
+    benign->add_category("BENIGN");
+    Unit* dnt = still(sim, 1, 44.0f, 40.0f);
+    dnt->set_do_not_target(true);
+    Unit* air_enemy = still(sim, 1, 45.0f, 40.0f);
+    air_enemy->set_layer("Air");
+    // Valid land enemy and higher-priority COMMAND enemy slightly farther away.
+    Unit* near_enemy = still(sim, 1, 48.0f, 40.0f);
+    Unit* prio_enemy = still(sim, 1, 52.0f, 40.0f);
+    prio_enemy->add_category("COMMAND");
+
+    // Near guardian: filtered do_not_target and one valid land enemy.
+    Unit* g_dnt = still(sim, 1, 43.0f, 80.0f);
+    g_dnt->set_do_not_target(true);
+    Unit* g_enemy = still(sim, 1, 50.0f, 80.0f);
+
+    patroller->push_command(patrol(90.0f, 40.0f, 1), true);
+    osc::sim::UnitCommand guard_cmd;
+    guard_cmd.type = CommandType::Guard;
+    guard_cmd.target_pos = {40.0f, 0.0f, 80.0f};
+    guard_cmd.command_id = 2;
+    guard_cmd.serial = 2;
+    guardian->push_command(guard_cmd, true);
+
+    sim.entity_registry().advance_coords();
+    for (int t = 0; t < 10; ++t) sim.tick();
+
+    REQUIRE_FALSE(patroller->command_queue().empty());
+    CHECK(patroller->command_queue().front().type == CommandType::Attack);
+    CHECK(patroller->command_queue().front().target_id == prio_enemy->entity_id());
+
+    REQUIRE_FALSE(guardian->command_queue().empty());
+    CHECK(guardian->command_queue().front().type == CommandType::Attack);
+    CHECK(guardian->command_queue().front().target_id == g_enemy->entity_id());
+    (void)near_enemy;
+}

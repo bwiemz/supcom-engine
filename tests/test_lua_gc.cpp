@@ -919,3 +919,211 @@ TEST_CASE("lua_freeze_code freezes loaded Protos and rooted 0-upvalue C closures
     lua.sweep_all(1 << 20);
     REQUIRE(lua.run("assert(add10(5) == '15_ok'); assert(weak_closures.temp == nil)").empty());
 }
+
+TEST_CASE("Wave 5 Lua 5.0 VM, stdlib fast paths, and direct C helpers preserve exact semantics",
+          "[lua_gc]") {
+    Lua lua;
+    lua_State* L = lua.L;
+    luaopen_math(L);
+    lua_settop(L, 0);
+
+    // 1. OP_TFORLOOP fast path for standard `next` + fallback on custom next / call-ret hooks.
+    const std::string tfor_err = lua.run(R"(
+        local empty = {}
+        local count = 0
+        for k, v in pairs(empty) do count = count + 1 end
+        assert(count == 0)
+
+        local arr = { 10, 20, 30, 40 }
+        local sum = 0
+        for k, v in pairs(arr) do sum = sum + k * v end
+        assert(sum == 10 + 40 + 90 + 160)
+
+        -- Lua 5.0 compat `for k, v in tbl do` (OP_TFORPREP cached next_key)
+        local mixed = { 5, 6, a = 100, b = 200 }
+        local msum = 0
+        local seen_nil_third = true
+        for k, v, extra in mixed do
+            msum = msum + v
+            if extra ~= nil then seen_nil_third = false end
+        end
+        assert(msum == 311 and seen_nil_third)
+
+        -- 1-var loop and custom iterator must behave identically
+        local keys = 0
+        for k in pairs(mixed) do keys = keys + 1 end
+        assert(keys == 4)
+
+        local orig_next = next
+        local custom_calls = 0
+        next = function(t, k)
+            custom_calls = custom_calls + 1
+            return orig_next(t, k)
+        end
+        local csum = 0
+        for k, v in pairs(arr) do csum = csum + v end
+        next = orig_next
+        assert(csum == 100 and custom_calls == 5)
+    )");
+    INFO(tfor_err);
+    REQUIRE(tfor_err.empty());
+
+    // Call/return hook must bypass OP_TFORLOOP next fast path so C-call hooks still fire.
+    int hook_calls = 0;
+    lua_sethostdata(L, &hook_calls);
+    constexpr int kCallMask = static_cast<int>(1u << static_cast<unsigned>(LUA_HOOKCALL));
+    lua_sethook(
+        L,
+        [](lua_State* sL, lua_Debug* ar) {
+            if (ar->event == LUA_HOOKCALL) {
+                ++(*static_cast<int*>(lua_gethostdata(sL)));
+            }
+        },
+        kCallMask, 0);
+    REQUIRE(lua.run("local t = { 1, 2, 3 }; local s = 0; for k, v in pairs(t) do s = s + v end; "
+                    "assert(s == 6)")
+                .empty());
+    lua_sethook(L, nullptr, 0, 0);
+    lua_sethostdata(L, nullptr);
+    CHECK(hook_calls >= 5); // pairs + 4 next() calls
+
+    // 2. Fast getmetatable / setmetatable / type / assert / table.* / math.*
+    const std::string stdlib_err = lua.run(R"(
+        -- getmetatable / setmetatable + protected __metatable
+        local t = {}
+        assert(getmetatable(t) == nil)
+        local mt = { tag = 7 }
+        assert(setmetatable(t, mt) == t)
+        assert(getmetatable(t) == mt)
+        assert(setmetatable(t, nil) == t)
+        assert(getmetatable(t) == nil)
+        local locked = setmetatable({}, { __metatable = 'sealed' })
+        assert(getmetatable(locked) == 'sealed')
+        local ok_lock = pcall(setmetatable, locked, {})
+        assert(not ok_lock)
+
+        -- type() across all Lua value tags
+        assert(type(nil) == 'nil')
+        assert(type(true) == 'boolean')
+        assert(type(42) == 'number')
+        assert(type('hi') == 'string')
+        assert(type({}) == 'table')
+        assert(type(print) == 'function')
+        assert(type(coroutine.create(function() end)) == 'thread')
+
+        -- assert() pass-through & error
+        assert(assert(123, 'ignored') == 123)
+        local ok_a, err_a = pcall(assert, false, 'custom boom')
+        assert(not ok_a and string.find(err_a, 'custom boom', 1, true))
+
+        -- table.getn / setn / insert (both weak sizes table and explicit .n field)
+        local a = {}
+        assert(table.getn(a) == 0)
+        for i = 1, 20 do table.insert(a, i * 2) end
+        assert(table.getn(a) == 20 and a[1] == 2 and a[20] == 40)
+        table.insert(a, 2, 999)
+        assert(table.getn(a) == 21 and a[2] == 999 and a[3] == 4 and a[21] == 40)
+        table.setn(a, 5)
+        assert(table.getn(a) == 5)
+
+        local with_n = { n = 0 }
+        table.insert(with_n, 'x')
+        table.insert(with_n, 'y')
+        assert(with_n.n == 2 and table.getn(with_n) == 2 and with_n[2] == 'y')
+        table.setn(with_n, 1)
+        assert(with_n.n == 1)
+
+        -- math.abs / ceil / floor / min / max (numbers + numeric strings)
+        assert(math.abs(-3.5) == 3.5 and math.abs('-4') == 4)
+        assert(math.floor(2.75) == 2 and math.ceil(2.25) == 3)
+        assert(math.min(9, -2, 5, '3') == -2)
+        assert(math.max(9, -2, '12', 5) == 12)
+    )");
+    INFO(stdlib_err);
+    REQUIRE(stdlib_err.empty());
+
+    // 3. Direct C helpers: effect id/fast push, vec3 ref update + reader, sound table reader.
+    REQUIRE(lua.run("effect_mt = { __index = { kind = 'fx' } }").empty());
+    lua_getglobal(L, "effect_mt");
+    lua_pushhostkey(L, LUA_HOSTKEY_EFFECT_MT, "osc_ieffect_mt");
+    lua_insert(L, -2);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+
+    REQUIRE(lua_push_ieffect_fast(L, 12345678u) == 1);
+    std::uint32_t got_id = 0;
+    CHECK(lua_get_effect_id(L, -1, &got_id) == 1);
+    CHECK(got_id == 12345678u);
+    lua_setglobal(L, "fx_obj");
+    REQUIRE(lua.run("assert(fx_obj.kind == 'fx' and fx_obj._c_effect_id == 12345678)").empty());
+
+    lua_pushvec3(L, 1.0, 2.0, 3.0);
+    const int vec_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    REQUIRE(lua_push_update_vec3_ref(L, vec_ref, 4.5, -5.25, 6.125) == 1);
+    float out_v[3] = {};
+    CHECK(lua_read_vec3(L, -1, out_v) == 1);
+    CHECK(out_v[0] == 4.5f);
+    CHECK(out_v[1] == -5.25f);
+    CHECK(out_v[2] == 6.125f);
+    lua_pop(L, 1);
+    luaL_unref(L, LUA_REGISTRYINDEX, vec_ref);
+
+    REQUIRE(lua.run("snd = { Bank = 'Explosions', Cue = 'Boom', LodCutoff = 'Weapon_LodCutoff' }")
+                .empty());
+    lua_getglobal(L, "snd");
+    const char* bank = nullptr;
+    const char* cue = nullptr;
+    const char* lod = nullptr;
+    size_t bank_len = 0;
+    size_t cue_len = 0;
+    size_t lod_len = 0;
+    CHECK(lua_read_sound_table(L, -1, &bank, &bank_len, &cue, &cue_len, &lod, &lod_len) == 1);
+    CHECK(std::string(bank, bank_len) == "Explosions");
+    CHECK(std::string(cue, cue_len) == "Boom");
+    CHECK(std::string(lod, lod_len) == "Weapon_LodCutoff");
+    lua_pop(L, 1);
+}
+
+TEST_CASE("Coroutine pool recycles threads across GC cycles and drains cleanly on lua_close",
+          "[lua_gc]") {
+    lua_State* L = lua_open();
+    luaopen_base(L);
+    lua_setlazysweep(L, 1);
+
+    const char* script = R"(
+        local function recurse(n)
+            if n <= 0 then return 1 end
+            return 1 + recurse(n - 1)
+        end
+        for round = 1, 4 do
+            for i = 1, 200 do
+                local co = coroutine.create(function(x)
+                    coroutine.yield(x + 1)
+                    if i == 1 then return recurse(18) end -- grows CallInfo past BASIC_CI_SIZE
+                    return x * 2
+                end)
+                local ok1, v1 = coroutine.resume(co, i)
+                assert(ok1 and v1 == i + 1)
+                local ok2, v2 = coroutine.resume(co)
+                assert(ok2 and (i == 1 and v2 == 19 or v2 == i * 2))
+            end
+        end
+    )";
+    REQUIRE(luaL_loadbuffer(L, script, std::string(script).size(), "co_pool") == 0);
+    REQUIRE(lua_pcall(L, 0, 0, 0) == 0);
+
+    // Collect and sweep to populate and exercise the thread/stack/CI pools.
+    lua_setgcthreshold(L, 0);
+    while (lua_sweepstep(L, 500) == 0) {}
+    CHECK(G(L)->nthread_pool > 0);
+    CHECK(G(L)->nthread_pool <= THREAD_POOL_MAX);
+    CHECK(G(L)->nstack_pool > 0);
+    CHECK(G(L)->nci_pool > 0);
+
+    // Reuse pooled coroutines in a second wave, then close mid-lazy-sweep to verify
+    // drain_thread_pools + exact nblocks accounting under lua_assert & ASan/LSan.
+    REQUIRE(luaL_loadbuffer(L, script, std::string(script).size(), "co_pool_reuse") == 0);
+    REQUIRE(lua_pcall(L, 0, 0, 0) == 0);
+    lua_setgcthreshold(L, 0);
+    (void)lua_sweepstep(L, 32);
+    lua_close(L);
+}

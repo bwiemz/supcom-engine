@@ -1183,7 +1183,7 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     save(w, static_cast<const Entity&>(u));
     w.tag("UNIT");
     w.str(u.unit_id_.str());
-    w.str(u.armor_type_);
+    w.str(u.armor_type_.str());
     w.f32v(u.build_rate_);
     w.f32v(u.cap_cost_);
     w.f32v(u.max_build_distance_);
@@ -1199,16 +1199,22 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.str(u.motion_type_.str());
     w.f32v(u.layer_change_offset_);
     w.f32v(u.layer_transition_duration_);
-    w.f32v(u.layer_transition_ticks_);
-    w.vec3(u.layer_transition_from_);
-    w.quat(u.layer_transition_from_facing_);
-    w.vec3(u.layer_transition_to_);
-    w.quat(u.layer_transition_to_facing_);
-    w.vec3(u.layer_transition_step_);
+    const Unit::MotionFxCold default_fx{};
+    const Unit::MotionFxCold& fx = u.motion_fx_ ? *u.motion_fx_ : default_fx;
+    w.f32v(fx.layer_transition_ticks);
+    w.vec3(fx.layer_transition_from);
+    w.quat(fx.layer_transition_from_facing);
+    w.vec3(fx.layer_transition_to);
+    w.quat(fx.layer_transition_to_facing);
+    w.vec3(fx.layer_transition_step);
     w.u8v(u.terrain_type_);
-    w.size(u.raised_platforms_.size());
-    for (f32 v : u.raised_platforms_) {
-        w.f32v(v);
+    if (u.structure_cold_) {
+        w.size(u.structure_cold_->raised_platforms.size());
+        for (f32 v : u.structure_cold_->raised_platforms) {
+            w.f32v(v);
+        }
+    } else {
+        w.size(0);
     }
     w.b(u.stand_upright_);
     w.b(u.sink_lower_);
@@ -1216,8 +1222,8 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.f32v(u.hover_physics_.max_acceleration);
     w.f32v(u.hover_physics_.wobble_factor);
     w.f32v(u.hover_physics_.wobble_speed);
-    for (const Vector3* v : {&u.motion_accel_, &u.hover_tilt_, &u.wobble_offset_,
-                             &u.wobble_velocity_, &u.wobble_target_}) {
+    for (const Vector3* v : {&u.motion_accel_, &fx.hover_tilt, &fx.wobble_offset,
+                             &fx.wobble_velocity, &fx.wobble_target}) {
         w.vec3(*v);
     }
     for (const blueprints::Footprint* fp : {&u.footprints_.main, &u.footprints_.alt}) {
@@ -1294,10 +1300,10 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.b(u.arm_awaited_);
     // reclaim_held_: set by the tick's orders and taken by its bank, false between ticks
     w.id(u.repair_target_id_);
-    w.f64v(u.repair_build_time_);
-    w.f64v(u.repair_cost_mass_);
-    w.f64v(u.repair_cost_energy_);
-    w.b(u.repair_inherits_work_);
+    w.f64v(u.structure_cold_ ? u.structure_cold_->repair_build_time : 0.0);
+    w.f64v(u.structure_cold_ ? u.structure_cold_->repair_cost_mass : 0.0);
+    w.f64v(u.structure_cold_ ? u.structure_cold_->repair_cost_energy : 0.0);
+    w.b(u.structure_cold_ ? u.structure_cold_->repair_inherits_work : false);
     w.id(u.capture_target_id_);
     w.i32v(u.capture_ticks_);
     w.i32v(u.capture_progress_);
@@ -1337,11 +1343,12 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.b(u.pushed_);
     w.b(u.in_state_transition_);
     w.b(u.surface_collision_);
-    w.size(u.raised_platform_candidates_.size());
-    for (const EntityId id : u.raised_platform_candidates_) {
+    const auto& raised_candidates = u.raised_platform_candidates();
+    w.size(raised_candidates.size());
+    for (const EntityId id : raised_candidates) {
         w.id(id);
     }
-    w.id(u.raised_platform_id_);
+    w.id(u.structure_cold_ ? u.structure_cold_->raised_platform_id : EntityId{});
     w.id(u.shield_entity_id_);
     w.b(u.busy_);
     w.i32v(u.stun_ticks_);
@@ -1364,8 +1371,10 @@ void StateIO::save(StateWriter& w, const Unit& u) {
             w.size(sorted.size());
             for (const auto& s : sorted) w.str(s);
         };
-        save_toggle_caps(u.toggle_caps_bits_, u.custom_toggle_caps_.get());
-        save_toggle_caps(u.original_toggle_caps_bits_, u.original_custom_toggle_caps_.get());
+        save_toggle_caps(u.toggle_caps_bits_,
+                         u.rare_lua_ ? u.rare_lua_->custom_toggle_caps.get() : nullptr);
+        save_toggle_caps(u.original_toggle_caps_bits_,
+                         u.rare_lua_ ? u.rare_lua_->original_custom_toggle_caps.get() : nullptr);
     }
     w.f32v(u.surface_threat_);
     w.f32v(u.air_threat_);
@@ -1377,15 +1386,17 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.b(u.script_task_.suspended);
     w.u32v(u.next_task_serial_);
     w.i32v(u.script_task_result_);
-    w.size(u.enhancements_.size());
-    for (const auto& [slot, name] : u.enhancements_) {
+    const auto& enhancements = u.enhancements();
+    w.size(enhancements.size());
+    for (const auto& [slot, name] : enhancements) {
         w.str(slot);
         w.str(name);
     }
+    static const std::string kEmptyStr;
     w.b(u.enhancing_);
-    w.f64v(u.enhance_build_time_);
-    w.str(u.enhance_name_);
-    w.str(u.enhance_slot_);
+    w.f64v(u.enhance_ ? u.enhance_->enhance_build_time : 0.0);
+    w.str(u.enhance_ ? u.enhance_->enhance_name : kEmptyStr);
+    w.str(u.enhance_ ? u.enhance_->enhance_slot : kEmptyStr);
     w.b(u.immobile_);
     w.b(u.factory_assist_build_);
     // auto_attack_target_ isn't saved: a weapon sets it and the unit uses it
@@ -1407,15 +1418,19 @@ void StateIO::save(StateWriter& w, const Unit& u) {
             sorted.emplace_back(unit_state_name(static_cast<UnitState>(idx)));
             bits &= bits - 1;
         }
-        if (u.custom_unit_states_) {
-            for (const std::string& s : *u.custom_unit_states_) sorted.push_back(s);
+        if (u.rare_lua_ && u.rare_lua_->custom_unit_states) {
+            for (const std::string& s : *u.rare_lua_->custom_unit_states) sorted.push_back(s);
             std::sort(sorted.begin(), sorted.end());
         }
         w.size(sorted.size());
         for (const auto& s : sorted) w.str(s);
     }
     w.f32v(u.shield_ratio_);
-    save_i32_set(w, u.hidden_bones_);
+    if (u.rare_lua_) {
+        save_i32_set(w, u.rare_lua_->hidden_bones);
+    } else {
+        w.size(0);
+    }
     {
         // intel_states_cache_, intel_states_cache_dirty_: derived view over intel_radii_,
         // intel_present_mask_, intel_enabled_mask_, custom_intel_states_.
@@ -1428,8 +1443,8 @@ void StateIO::save(StateWriter& w, const Unit& u) {
                                IntelState{u.intel_radii_[idx], (u.intel_enabled_mask_ & bit) != 0});
             present = static_cast<u16>(present & (present - 1));
         }
-        if (u.custom_intel_states_) {
-            for (const auto& [name, st] : *u.custom_intel_states_) {
+        if (u.rare_lua_ && u.rare_lua_->custom_intel_states) {
+            for (const auto& [name, st] : *u.rare_lua_->custom_intel_states) {
                 intel.emplace_back(name, st);
             }
         }
@@ -1490,7 +1505,9 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.f32v(u.speed_mult_);
     w.i32v(u.transport_class_);
     w.i32v(u.transport_capacity_);
-    const TransportLayout& tl = u.transport_layout_;
+    const TransportLayout default_tl{};
+    const TransportLayout& tl =
+        u.structure_cold_ ? u.structure_cold_->transport_layout : default_tl;
     w.i32v(tl.class_generic_up_to);
     w.i32v(tl.class2_attach_size);
     w.i32v(tl.class3_attach_size);
@@ -1516,19 +1533,23 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.f32v(u.average_density_);
     w.vec3(u.inertia_tensor_);
     w.u8v(u.vet_level_);
-    save_str_f64(w, u.stats_);
-    w.i32v(u.nuke_silo_ammo_);
-    w.i32v(u.tactical_silo_ammo_);
-    w.size(u.silo_orders_.size());
-    for (bool nuke : u.silo_orders_) w.b(nuke);
-    const Unit::SiloBuild& sb = u.silo_build_;
+    save_str_f64(w, u.stats());
+    w.i32v(u.nuke_silo_ammo());
+    w.i32v(u.tactical_silo_ammo());
+    if (u.silo_) {
+        w.size(u.silo_->silo_orders.size());
+        for (bool nuke : u.silo_->silo_orders) w.b(nuke);
+    } else {
+        w.size(0);
+    }
+    const Unit::SiloBuild& sb = u.silo_build();
     w.i32v(sb.weapon);
     w.b(sb.nuke);
     w.f64v(sb.progress);
     w.f64v(sb.build_time);
     w.f64v(sb.energy);
     w.f64v(sb.mass);
-    w.i32v(u.silo_blocks_);
+    w.i32v(u.silo_blocks());
     w.id(u.silo_assist_id_); // (silo_assist_renewed_ isn't: a tick's update sets it afresh)
     w.b(u.teleporting_);
     w.u32v(u.teleport_snap_);
@@ -1544,14 +1565,15 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     // Idle aircraft (item 6)
     w.f32v(u.auto_land_time_);
     w.f32v(u.start_turn_distance_);
-    w.u32v(u.idle_landing_.idle_since);
-    w.b(u.idle_landing_.descending);
-    w.vec3(u.idle_landing_.target);
-    w.str(u.idle_landing_.layer);
-    w.i32v(u.idle_landing_.reserved.x0);
-    w.i32v(u.idle_landing_.reserved.z0);
-    w.i32v(u.idle_landing_.reserved.x1);
-    w.i32v(u.idle_landing_.reserved.z1);
+    const Unit::IdleLanding& il = u.idle_landing();
+    w.u32v(il.idle_since);
+    w.b(il.descending);
+    w.vec3(il.target);
+    w.str(il.layer);
+    w.i32v(il.reserved.x0);
+    w.i32v(il.reserved.z0);
+    w.i32v(il.reserved.x1);
+    w.i32v(il.reserved.z1);
     w.b(u.order_reservation_.held);
     w.u32v(u.order_reservation_.order);
     w.i32v(u.order_reservation_.reserved.x0);
@@ -1572,8 +1594,9 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.i32v(u.ferry_index_);
     w.b(u.ferry_leg_set_);
     w.id(u.ferry_for_);
-    w.size(u.adjacent_unit_ids_.size());
-    for (const EntityId id : u.adjacent_unit_ids_) {
+    const auto& adjacent = u.adjacent_unit_ids();
+    w.size(adjacent.size());
+    for (const EntityId id : adjacent) {
         w.id(id);
     }
     w.f32v(u.skirt_size_x_);
@@ -1641,19 +1664,19 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.b(u.lift_ground_set_);
     w.u32v(u.lift_tick_);
     w.vec3(u.air_velocity_);
-    w.vec3(u.air_dv_);
+    w.vec3(u.air_flight_ ? u.air_flight_->air_dv : Vector3{});
     w.vec3(u.air_spin_);
-    w.vec3(u.air_facing_);
+    w.vec3(u.air_flight_ ? u.air_flight_->air_facing : Vector3{});
     w.f32v(u.elevation_target_);
     w.b(u.fly_in_water_);
     enum8(w, u.vert_motion_);
     w.f32v(u.sub_elevation_);
     w.f32v(u.dive_surface_speed_);
-    w.vec3(u.dive_lean_);
-    w.vec3(u.recoil_impulse_);
-    w.vec3(u.body_tilt_);
-    w.f32v(u.roll_damping_);
-    w.f32v(u.roll_stability_);
+    w.vec3(fx.dive_lean);
+    w.vec3(fx.recoil_impulse);
+    w.vec3(fx.body_tilt);
+    w.f32v(fx.roll_damping);
+    w.f32v(fx.roll_stability);
     w.str(u.vert_event_);
     enum8(w, u.motion_state_);
     w.vec3(u.tumble_torque_);
@@ -1692,10 +1715,12 @@ void StateIO::save(StateWriter& w, const Unit& u) {
             w.size(sorted.size());
             for (const auto& s : sorted) w.str(s);
         };
-        save_command_caps(u.command_caps_bits_, u.custom_command_caps_.get());
-        save_command_caps(u.original_command_caps_bits_, u.original_custom_command_caps_.get());
+        save_command_caps(u.command_caps_bits_,
+                          u.rare_lua_ ? u.rare_lua_->custom_command_caps.get() : nullptr);
+        save_command_caps(u.original_command_caps_bits_,
+                          u.rare_lua_ ? u.rare_lua_->original_custom_command_caps.get() : nullptr);
     }
-    save(w, u.build_restriction_);
+    save(w, u.build_restriction());
     w.i32v(u.selection_priority_);
     w.f32v(u.elevation_);
     w.f32v(u.blueprint_elevation_);
@@ -1703,10 +1728,14 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.b(u.dying_);
     w.b(u.needs_kill_cleanup_);
     w.b(u.transferred_);
-    w.size(u.on_unit_built_callbacks_.size());
-    for (const Unit::UnitBuiltCallback& cb : u.on_unit_built_callbacks_) {
-        w.i32v(cb.func_ref);
-        w.i32v(cb.cat_ref);
+    if (u.structure_cold_) {
+        w.size(u.structure_cold_->on_unit_built_callbacks.size());
+        for (const Unit::UnitBuiltCallback& cb : u.structure_cold_->on_unit_built_callbacks) {
+            w.i32v(cb.func_ref);
+            w.i32v(cb.cat_ref);
+        }
+    } else {
+        w.size(0);
     }
 }
 
@@ -1714,7 +1743,7 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     load(r, static_cast<Entity&>(u));
     r.tag("UNIT");
     u.unit_id_ = InternedString(r.str());
-    u.armor_type_ = r.str();
+    u.armor_type_ = InternedString(r.str());
     u.build_rate_ = r.f32v();
     u.cap_cost_ = r.f32v();
     u.max_build_distance_ = r.f32v();
@@ -1728,18 +1757,44 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.turned_in_place_ = r.b();
     u.layer_.set(r.str());
     u.motion_type_.set(r.str());
+    u.silo_.reset();
+    u.enhance_.reset();
+    u.structure_cold_.reset();
+    u.rare_lua_.reset();
+    u.air_flight_.reset();
+    u.motion_fx_.reset();
+    auto is_zero_v3 = [](const Vector3& v) { return v.x == 0.0f && v.y == 0.0f && v.z == 0.0f; };
+    auto is_id_quat = [](const Quaternion& q) {
+        return q.x == 0.0f && q.y == 0.0f && q.z == 0.0f && q.w == 1.0f;
+    };
     u.layer_change_offset_ = r.f32v();
     u.layer_transition_duration_ = r.f32v();
-    u.layer_transition_ticks_ = r.f32v();
-    u.layer_transition_from_ = r.vec3();
-    u.layer_transition_from_facing_ = r.quat();
-    u.layer_transition_to_ = r.vec3();
-    u.layer_transition_to_facing_ = r.quat();
-    u.layer_transition_step_ = r.vec3();
+    {
+        const f32 ticks = r.f32v();
+        const Vector3 from = r.vec3();
+        const Quaternion from_q = r.quat();
+        const Vector3 to = r.vec3();
+        const Quaternion to_q = r.quat();
+        const Vector3 step = r.vec3();
+        if (ticks != 0.0f || !is_zero_v3(from) || !is_id_quat(from_q) || !is_zero_v3(to) ||
+            !is_id_quat(to_q) || !is_zero_v3(step)) {
+            auto& fx = u.ensure_motion_fx();
+            fx.layer_transition_ticks = ticks;
+            fx.layer_transition_from = from;
+            fx.layer_transition_from_facing = from_q;
+            fx.layer_transition_to = to;
+            fx.layer_transition_to_facing = to_q;
+            fx.layer_transition_step = step;
+        }
+    }
     u.terrain_type_ = r.u8v();
-    u.raised_platforms_.resize(r.size(4));
-    for (f32& v : u.raised_platforms_) {
-        v = r.f32v();
+    {
+        const size_t rp_n = r.size(4);
+        if (rp_n > 0) {
+            auto& rp = u.ensure_structure_cold().raised_platforms;
+            rp.resize(rp_n);
+            for (f32& v : rp) v = r.f32v();
+        }
     }
     u.stand_upright_ = r.b();
     u.sink_lower_ = r.b();
@@ -1747,9 +1802,19 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.hover_physics_.max_acceleration = r.f32v();
     u.hover_physics_.wobble_factor = r.f32v();
     u.hover_physics_.wobble_speed = r.f32v();
-    for (Vector3* v : {&u.motion_accel_, &u.hover_tilt_, &u.wobble_offset_, &u.wobble_velocity_,
-                       &u.wobble_target_}) {
-        *v = r.vec3();
+    {
+        u.motion_accel_ = r.vec3();
+        const Vector3 ht = r.vec3();
+        const Vector3 wo = r.vec3();
+        const Vector3 wv = r.vec3();
+        const Vector3 wt = r.vec3();
+        if (!is_zero_v3(ht) || !is_zero_v3(wo) || !is_zero_v3(wv) || !is_zero_v3(wt)) {
+            auto& fx = u.ensure_motion_fx();
+            fx.hover_tilt = ht;
+            fx.wobble_offset = wo;
+            fx.wobble_velocity = wv;
+            fx.wobble_target = wt;
+        }
     }
     for (blueprints::Footprint* fp : {&u.footprints_.main, &u.footprints_.alt}) {
         fp->size_x = r.u8v();
@@ -1829,10 +1894,19 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.builder_on_target_ = r.b();
     u.arm_awaited_ = r.b();
     u.repair_target_id_ = r.id();
-    u.repair_build_time_ = r.f64v();
-    u.repair_cost_mass_ = r.f64v();
-    u.repair_cost_energy_ = r.f64v();
-    u.repair_inherits_work_ = r.b();
+    {
+        const f64 rbt = r.f64v();
+        const f64 rcm = r.f64v();
+        const f64 rce = r.f64v();
+        const bool riw = r.b();
+        if (rbt != 0.0 || rcm != 0.0 || rce != 0.0 || riw) {
+            auto& sc = u.ensure_structure_cold();
+            sc.repair_build_time = rbt;
+            sc.repair_cost_mass = rcm;
+            sc.repair_cost_energy = rce;
+            sc.repair_inherits_work = riw;
+        }
+    }
     u.capture_target_id_ = r.id();
     u.capture_ticks_ = r.i32v();
     u.capture_progress_ = r.i32v();
@@ -1872,11 +1946,16 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.pushed_ = r.b();
     u.in_state_transition_ = r.b();
     u.surface_collision_ = r.b();
-    u.raised_platform_candidates_.resize(r.size(4));
-    for (EntityId& id : u.raised_platform_candidates_) {
-        id = r.id();
+    {
+        const size_t rc_n = r.size(4);
+        if (rc_n > 0) {
+            auto& rc = u.ensure_structure_cold().raised_platform_candidates;
+            rc.resize(rc_n);
+            for (EntityId& id : rc) id = r.id();
+        }
+        const EntityId rpid = r.id();
+        if (rpid) u.ensure_structure_cold().raised_platform_id = rpid;
     }
-    u.raised_platform_id_ = r.id();
     u.shield_entity_id_ = r.id();
     u.busy_ = r.b();
     u.stun_ticks_ = r.i32v();
@@ -1885,24 +1964,26 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.script_bits_ = r.u16v();
     u.creation_tick_ = r.u32v();
     {
-        auto load_toggle_caps = [&](u16& bits,
-                                    std::unique_ptr<std::unordered_set<std::string>>& custom) {
-            bits = 0;
-            custom.reset();
-            const size_t n = r.size(4);
-            for (size_t i = 0; i < n; ++i) {
-                std::string cap = r.str();
-                if (const auto c = find_toggle_cap(cap)) {
-                    bits |= static_cast<u16>(1u << static_cast<u8>(*c));
-                } else {
-                    if (!custom) custom = std::make_unique<std::unordered_set<std::string>>();
-                    custom->insert(std::move(cap));
+        auto load_toggle_caps =
+            [&](u16& bits,
+                std::unique_ptr<std::unordered_set<std::string>> Unit::RareLuaCold::* field) {
+                bits = 0;
+                const size_t n = r.size(4);
+                for (size_t i = 0; i < n; ++i) {
+                    std::string cap = r.str();
+                    if (const auto c = find_toggle_cap(cap)) {
+                        bits |= static_cast<u16>(1u << static_cast<u8>(*c));
+                    } else {
+                        auto& custom = u.ensure_rare_lua().*field;
+                        if (!custom) custom = std::make_unique<std::unordered_set<std::string>>();
+                        custom->insert(std::move(cap));
+                    }
                 }
-            }
-        };
-        load_toggle_caps(u.toggle_caps_bits_, u.custom_toggle_caps_);
+            };
+        load_toggle_caps(u.toggle_caps_bits_, &Unit::RareLuaCold::custom_toggle_caps);
         // noted_head_ isn't saved: a loaded unit's queue head is noted afresh
-        load_toggle_caps(u.original_toggle_caps_bits_, u.original_custom_toggle_caps_);
+        load_toggle_caps(u.original_toggle_caps_bits_,
+                         &Unit::RareLuaCold::original_custom_toggle_caps);
     }
     u.surface_threat_ = r.f32v();
     u.air_threat_ = r.f32v();
@@ -1914,16 +1995,26 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.script_task_.suspended = r.b();
     u.next_task_serial_ = r.u32v();
     u.script_task_result_ = r.i32v();
-    u.enhancements_.clear();
-    const size_t enhancements = r.size(8);
-    for (size_t i = 0; i < enhancements; ++i) {
-        std::string slot = r.str();
-        u.enhancements_[slot] = r.str();
+    {
+        const size_t enhancements = r.size(8);
+        if (enhancements > 0) {
+            auto& map = u.ensure_enhance().enhancements;
+            for (size_t i = 0; i < enhancements; ++i) {
+                std::string slot = r.str();
+                map[slot] = r.str();
+            }
+        }
+        u.enhancing_ = r.b();
+        const f64 ebt = r.f64v();
+        std::string ename = r.str();
+        std::string eslot = r.str();
+        if (ebt != 0.0 || !ename.empty() || !eslot.empty()) {
+            auto& enh = u.ensure_enhance();
+            enh.enhance_build_time = ebt;
+            enh.enhance_name = std::move(ename);
+            enh.enhance_slot = std::move(eslot);
+        }
     }
-    u.enhancing_ = r.b();
-    u.enhance_build_time_ = r.f64v();
-    u.enhance_name_ = r.str();
-    u.enhance_slot_ = r.str();
     u.immobile_ = r.b();
     u.factory_assist_build_ = r.b();
     u.build_command_id_ = r.u32v();
@@ -1935,19 +2026,19 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.sacrifice_order_ = r.u32v();
     {
         u.unit_state_bits_ = 0;
-        u.custom_unit_states_.reset();
         const size_t n = r.size(4);
         for (size_t i = 0; i < n; ++i) {
             u.set_unit_state(r.str(), true);
         }
     }
     u.shield_ratio_ = r.f32v();
-    u.hidden_bones_ = load_i32_set(r);
+    {
+        auto hb = load_i32_set(r);
+        if (!hb.empty()) u.ensure_rare_lua().hidden_bones = std::move(hb);
+    }
     u.intel_radii_.fill(0.0f);
     u.intel_present_mask_ = 0;
     u.intel_enabled_mask_ = 0;
-    u.custom_intel_states_.reset();
-    u.intel_states_cache_.reset();
     u.intel_states_cache_dirty_ = true;
     const size_t intel = r.size(9);
     for (size_t i = 0; i < intel; ++i) {
@@ -1961,11 +2052,11 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
             if (enabled) u.intel_enabled_mask_ |= bit;
             u.intel_radii_[idx] = radius;
         } else {
-            if (!u.custom_intel_states_) {
-                u.custom_intel_states_ =
-                    std::make_unique<std::unordered_map<std::string, IntelState>>();
+            auto& custom = u.ensure_rare_lua().custom_intel_states;
+            if (!custom) {
+                custom = std::make_unique<std::unordered_map<std::string, IntelState>>();
             }
-            (*u.custom_intel_states_)[std::move(name)] = IntelState{radius, enabled};
+            (*custom)[std::move(name)] = IntelState{radius, enabled};
         }
     }
     u.has_painted_intel_ = r.b();
@@ -2023,12 +2114,13 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.speed_mult_ = r.f32v();
     u.transport_class_ = r.i32v();
     u.transport_capacity_ = r.i32v();
-    TransportLayout& tl = u.transport_layout_;
-    tl.class_generic_up_to = r.i32v();
-    tl.class2_attach_size = r.i32v();
-    tl.class3_attach_size = r.i32v();
-    tl.class4_attach_size = r.i32v();
-    tl.class_s_attach_size = r.i32v();
+    TransportLayout loaded_tl{};
+    loaded_tl.class_generic_up_to = r.i32v();
+    loaded_tl.class2_attach_size = r.i32v();
+    loaded_tl.class3_attach_size = r.i32v();
+    loaded_tl.class4_attach_size = r.i32v();
+    loaded_tl.class_s_attach_size = r.i32v();
+    u.set_transport_layout(loaded_tl);
 
     // Its skeleton, as creation gave it (the bone cache, by blueprint)
     if (auto* bones = sim.bone_cache())
@@ -2039,7 +2131,7 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
             r.fail("a transport's slots, and no skeleton: " + u.blueprint_id());
             return;
         }
-        u.transport_slots_ = std::make_unique<TransportSlots>(*u.bone_data(), u.transport_layout_);
+        u.transport_slots_ = std::make_unique<TransportSlots>(*u.bone_data(), loaded_tl);
         auto& slots = u.transport_slots_->slots_;
         slots.resize(r.size(20));
         for (TransportSlots::Slot& s : slots) {
@@ -2055,19 +2147,34 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.average_density_ = r.f32v();
     u.inertia_tensor_ = r.vec3();
     u.vet_level_ = r.u8v();
-    u.stats_ = load_str_f64<std::unordered_map<std::string, f64>>(r);
-    u.nuke_silo_ammo_ = r.i32v();
-    u.tactical_silo_ammo_ = r.i32v();
-    u.silo_orders_.resize(r.size(1));
-    for (bool& nuke : u.silo_orders_) nuke = r.b();
-    Unit::SiloBuild& sb = u.silo_build_;
-    sb.weapon = r.i32v();
-    sb.nuke = r.b();
-    sb.progress = r.f64v();
-    sb.build_time = r.f64v();
-    sb.energy = r.f64v();
-    sb.mass = r.f64v();
-    u.silo_blocks_ = r.i32v();
+    {
+        auto loaded_stats = load_str_f64<std::unordered_map<std::string, f64>>(r);
+        if (!loaded_stats.empty()) u.ensure_rare_lua().stats = std::move(loaded_stats);
+    }
+    {
+        const i32 nuke_ammo = r.i32v();
+        const i32 tac_ammo = r.i32v();
+        std::deque<bool> orders(r.size(1));
+        for (bool& nuke : orders) nuke = r.b();
+        Unit::SiloBuild sb{};
+        sb.weapon = r.i32v();
+        sb.nuke = r.b();
+        sb.progress = r.f64v();
+        sb.build_time = r.f64v();
+        sb.energy = r.f64v();
+        sb.mass = r.f64v();
+        const i32 blocks = r.i32v();
+        if (nuke_ammo != 0 || tac_ammo != 0 || !orders.empty() || sb.weapon != -1 || sb.nuke ||
+            sb.progress != 0.0 || sb.build_time != 0.0 || sb.energy != 0.0 || sb.mass != 0.0 ||
+            blocks != 0) {
+            auto& s = u.ensure_silo();
+            s.nuke_ammo = nuke_ammo;
+            s.tactical_ammo = tac_ammo;
+            s.silo_orders = std::move(orders);
+            s.silo_build = sb;
+            s.silo_blocks = blocks;
+        }
+    }
     u.silo_assist_id_ = r.id();
     u.teleporting_ = r.b();
     u.teleport_snap_ = r.u32v();
@@ -2082,14 +2189,22 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.transport_hover_height_ = r.f32v();
     u.auto_land_time_ = r.f32v();
     u.start_turn_distance_ = r.f32v();
-    u.idle_landing_.idle_since = r.u32v();
-    u.idle_landing_.descending = r.b();
-    u.idle_landing_.target = r.vec3();
-    u.idle_landing_.layer = r.str();
-    u.idle_landing_.reserved.x0 = r.i32v();
-    u.idle_landing_.reserved.z0 = r.i32v();
-    u.idle_landing_.reserved.x1 = r.i32v();
-    u.idle_landing_.reserved.z1 = r.i32v();
+    {
+        Unit::IdleLanding il{};
+        il.idle_since = r.u32v();
+        il.descending = r.b();
+        il.target = r.vec3();
+        il.layer = r.str();
+        il.reserved.x0 = r.i32v();
+        il.reserved.z0 = r.i32v();
+        il.reserved.x1 = r.i32v();
+        il.reserved.z1 = r.i32v();
+        if (il.idle_since != 0 || il.descending || !is_zero_v3(il.target) || !il.layer.empty() ||
+            il.reserved.x0 != 0 || il.reserved.z0 != 0 || il.reserved.x1 != 0 ||
+            il.reserved.z1 != 0) {
+            u.ensure_air_flight().idle_landing = std::move(il);
+        }
+    }
     u.order_reservation_.held = r.b();
     u.order_reservation_.order = r.u32v();
     u.order_reservation_.reserved.x0 = r.i32v();
@@ -2110,10 +2225,14 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.ferry_index_ = r.i32v();
     u.ferry_leg_set_ = r.b();
     u.ferry_for_ = r.id();
-    u.adjacent_unit_ids_.clear();
-    const size_t adjacent = r.size(8);
-    for (size_t i = 0; i < adjacent; ++i) {
-        u.adjacent_unit_ids_.insert(r.id());
+    {
+        const size_t adjacent = r.size(8);
+        if (adjacent > 0) {
+            auto& adj = u.ensure_structure_cold().adjacent_unit_ids;
+            for (size_t i = 0; i < adjacent; ++i) {
+                adj.insert(r.id());
+            }
+        }
     }
     u.skirt_size_x_ = r.f32v();
     u.skirt_size_z_ = r.f32v();
@@ -2180,19 +2299,36 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.lift_ground_set_ = r.b();
     u.lift_tick_ = r.u32v();
     u.air_velocity_ = r.vec3();
-    u.air_dv_ = r.vec3();
-    u.air_spin_ = r.vec3();
-    u.air_facing_ = r.vec3();
+    {
+        const Vector3 dv = r.vec3();
+        u.air_spin_ = r.vec3();
+        const Vector3 af = r.vec3();
+        if (!is_zero_v3(dv) || !is_zero_v3(af)) {
+            auto& air = u.ensure_air_flight();
+            air.air_dv = dv;
+            air.air_facing = af;
+        }
+    }
     u.elevation_target_ = r.f32v();
     u.fly_in_water_ = r.b();
     u.vert_motion_ = enum8<Unit::VertMotion>(r);
     u.sub_elevation_ = r.f32v();
     u.dive_surface_speed_ = r.f32v();
-    u.dive_lean_ = r.vec3();
-    u.recoil_impulse_ = r.vec3();
-    u.body_tilt_ = r.vec3();
-    u.roll_damping_ = r.f32v();
-    u.roll_stability_ = r.f32v();
+    {
+        const Vector3 dl = r.vec3();
+        const Vector3 ri = r.vec3();
+        const Vector3 bt = r.vec3();
+        const f32 rd = r.f32v();
+        const f32 rs = r.f32v();
+        if (!is_zero_v3(dl) || !is_zero_v3(ri) || !is_zero_v3(bt) || rd != 0.5f || rs != 0.2f) {
+            auto& fx = u.ensure_motion_fx();
+            fx.dive_lean = dl;
+            fx.recoil_impulse = ri;
+            fx.body_tilt = bt;
+            fx.roll_damping = rd;
+            fx.roll_stability = rs;
+        }
+    }
     u.vert_event_ = r.str();
     u.motion_state_ = enum8<Unit::MotionState>(r);
     u.tumble_torque_ = r.vec3();
@@ -2216,25 +2352,31 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.can_be_killed_ = r.b();
     u.last_attacker_id_ = r.id();
     {
-        auto load_command_caps = [&](u32& bits,
-                                     std::unique_ptr<std::unordered_set<std::string>>& custom) {
-            bits = 0;
-            custom.reset();
-            const size_t n = r.size(4);
-            for (size_t i = 0; i < n; ++i) {
-                std::string cap = r.str();
-                if (const auto c = find_command_cap(cap)) {
-                    bits |= (u32{1} << static_cast<u8>(*c));
-                } else {
-                    if (!custom) custom = std::make_unique<std::unordered_set<std::string>>();
-                    custom->insert(std::move(cap));
+        auto load_command_caps =
+            [&](u32& bits,
+                std::unique_ptr<std::unordered_set<std::string>> Unit::RareLuaCold::* field) {
+                bits = 0;
+                const size_t n = r.size(4);
+                for (size_t i = 0; i < n; ++i) {
+                    std::string cap = r.str();
+                    if (const auto c = find_command_cap(cap)) {
+                        bits |= (u32{1} << static_cast<u8>(*c));
+                    } else {
+                        auto& custom = u.ensure_rare_lua().*field;
+                        if (!custom) custom = std::make_unique<std::unordered_set<std::string>>();
+                        custom->insert(std::move(cap));
+                    }
                 }
-            }
-        };
-        load_command_caps(u.command_caps_bits_, u.custom_command_caps_);
-        load_command_caps(u.original_command_caps_bits_, u.original_custom_command_caps_);
+            };
+        load_command_caps(u.command_caps_bits_, &Unit::RareLuaCold::custom_command_caps);
+        load_command_caps(u.original_command_caps_bits_,
+                          &Unit::RareLuaCold::original_custom_command_caps);
     }
-    load(r, u.build_restriction_);
+    {
+        CategoryExpr br;
+        load(r, br);
+        if (!br.empty()) u.ensure_structure_cold().build_restriction = std::move(br);
+    }
     u.selection_priority_ = r.i32v();
     u.elevation_ = r.f32v();
     u.blueprint_elevation_ = r.f32v();
@@ -2242,10 +2384,16 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.dying_ = r.b();
     u.needs_kill_cleanup_ = r.b();
     u.transferred_ = r.b();
-    u.on_unit_built_callbacks_.resize(r.size(8));
-    for (Unit::UnitBuiltCallback& cb : u.on_unit_built_callbacks_) {
-        cb.func_ref = r.i32v();
-        cb.cat_ref = r.i32v();
+    {
+        const size_t cb_n = r.size(8);
+        if (cb_n > 0) {
+            auto& cbs = u.ensure_structure_cold().on_unit_built_callbacks;
+            cbs.resize(cb_n);
+            for (Unit::UnitBuiltCallback& cb : cbs) {
+                cb.func_ref = r.i32v();
+                cb.cat_ref = r.i32v();
+            }
+        }
     }
     // EntityRegistry's derived unit indexes (command_holders_, command_holders_dirty_,
     // next_command_holder_version_, favors_water_epoch_, captors_by_target_, captors_dirty_,

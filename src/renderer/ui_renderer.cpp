@@ -623,6 +623,7 @@ void UIRenderer::collect_control(lua_State* L, ui::UIControl* ctrl,
                 entry.inst.uv[2] = 1.0f;
                 entry.inst.uv[3] = 1.0f;
                 has_visual = true;
+                has_staged_movies_ = true;
             }
         } else if (ctrl->has_solid_color()) {
             // Solid color — use white fallback texture
@@ -752,18 +753,23 @@ void UIRenderer::collect_control(lua_State* L, ui::UIControl* ctrl,
                                         wv->gets_global_camera_commands(), wv->resource_rendering(),
                                         wv});
             }
-        } else if (on_screen && minimap_painter_ && *minimap_painter_) {
-            painted_.clear();
-            (*minimap_painter_)(*wv, {left, top, width, height}, painted_);
-            for (const auto& q : painted_) {
-                QuadEntry e{};
-                e.inst = q.inst;
-                e.texture_ds = q.texture_ds;
-                e.clip = self_clip;
-                e.depth = depth;
-                e.band = ui::DrawBand::WorldContent;
-                e.control = false;
-                quads_.push_back(e);
+        } else if (on_screen) {
+            if (minimap_painter_ && *minimap_painter_) {
+                painted_.clear();
+                (*minimap_painter_)(*wv, {left, top, width, height}, painted_);
+                for (const auto& q : painted_) {
+                    QuadEntry e{};
+                    e.inst = q.inst;
+                    e.texture_ds = q.texture_ds;
+                    e.clip = self_clip;
+                    e.depth = depth;
+                    e.band = ui::DrawBand::WorldContent;
+                    e.control = false;
+                    quads_.push_back(e);
+                }
+            } else {
+                pending_minimaps_.push_back(
+                    {wv, {left, top, width, height}, self_clip, depth, quads_.size()});
             }
         }
     }
@@ -777,38 +783,122 @@ void UIRenderer::collect_control(lua_State* L, ui::UIControl* ctrl,
     }
 }
 
-void UIRenderer::update(lua_State* L, const ui::UIControlRegistry& registry,
-                        TextureCache& tex_cache, FontCache& font_cache,
-                        u32 viewport_w, u32 viewport_h,
-                        f32 mouse_x, f32 mouse_y,
-                        const WorldViewPainter& minimap) {
+void UIRenderer::collect_ui(lua_State* L, const ui::UIControlRegistry& /*registry*/,
+                            TextureCache& tex_cache, FontCache& font_cache, u32 viewport_w,
+                            u32 viewport_h, f32 mouse_x, f32 mouse_y) {
     mouse_x_ = mouse_x;
     mouse_y_ = mouse_y;
-    quads_.clear();
-    groups_.clear();
-    quad_count_ = 0;
-
-    if (!instance_mapped_[fi_]) return;
-
-    // Find the root frame from Lua registry
-    lua_pushstring(L, "__osc_root_frame");
-    lua_rawget(L, LUA_REGISTRYINDEX);
-    void* root_ptr = nullptr;
-    lua_get_cobject(L, -1, &root_ptr, nullptr, nullptr);
-    lua_pop(L, 1);
-    auto* root = static_cast<ui::UIControl*>(root_ptr);
-
-    if (!root) return;
-
-    // Walk the control tree once: collects quads AND main world views in the same pass.
     world_views_.clear();
     scene_views_.clear();
-    ClipRect viewport_clip{0, 0, static_cast<i32>(viewport_w),
-                           static_cast<i32>(viewport_h)};
-    minimap_painter_ = &minimap;
-    collect_control(L, root, tex_cache, font_cache, viewport_w, viewport_h,
-                    viewport_clip);
-    minimap_painter_ = nullptr;
+    pending_minimaps_.clear();
+    collected_cursor_.reset();
+    has_staged_movies_ = false;
+    has_staged_ui_ = true;
+
+    // Collect into staged_quads_ while keeping `quads_` intact (so an early
+    // frame skip before finish_and_upload leaves the last finalized frame's
+    // quads available for reuse_frame()).
+    quads_.swap(staged_quads_);
+    quads_.clear();
+
+    // Find the root frame from Lua registry
+    ui::UIControl* root = nullptr;
+    if (L) {
+        lua_pushstring(L, "__osc_root_frame");
+        lua_rawget(L, LUA_REGISTRYINDEX);
+        void* root_ptr = nullptr;
+        lua_get_cobject(L, -1, &root_ptr, nullptr, nullptr);
+        lua_pop(L, 1);
+        root = static_cast<ui::UIControl*>(root_ptr);
+    }
+
+    if (root) {
+        ClipRect viewport_clip{0, 0, static_cast<i32>(viewport_w), static_cast<i32>(viewport_h)};
+        minimap_painter_ = nullptr;
+        collect_control(L, root, tex_cache, font_cache, viewport_w, viewport_h, viewport_clip);
+
+        // Collect cursor quad separately so it is never culled by hidden_by_world
+        // and Phase B needs no Lua read for __osc_active_cursor.
+        const size_t before_cursor = quads_.size();
+        emit_cursor_quad(L, tex_cache, viewport_w, viewport_h, viewport_clip);
+        if (quads_.size() > before_cursor) {
+            collected_cursor_ = quads_.back();
+            quads_.pop_back();
+        }
+    }
+
+    quads_.swap(staged_quads_);
+}
+
+void UIRenderer::finish_and_upload(const ui::UIControlRegistry& registry,
+                                   const WorldViewPainter& minimap) {
+    groups_.clear();
+    quad_count_ = 0;
+    if (!has_staged_ui_) return;
+    has_staged_ui_ = false;
+
+    if (!instance_mapped_[fi_]) {
+        staged_quads_.clear();
+        pending_minimaps_.clear();
+        collected_cursor_.reset();
+        return;
+    }
+
+    quads_.clear();
+    if (pending_minimaps_.empty() || !minimap) {
+        quads_.swap(staged_quads_);
+        staged_quads_.clear();
+    } else {
+        // Splice painted minimap quads at their exact tree-traversal positions so
+        // stable_sort tie-breaking matches inline collection identically.
+        quads_.reserve(staged_quads_.size() + pending_minimaps_.size() * 64);
+        size_t cursor = 0;
+        for (const PendingMinimap& pm : pending_minimaps_) {
+            const size_t idx = std::min(pm.insert_index, staged_quads_.size());
+            if (idx > cursor) {
+                quads_.insert(quads_.end(),
+                              std::make_move_iterator(staged_quads_.begin() +
+                                                      static_cast<std::ptrdiff_t>(cursor)),
+                              std::make_move_iterator(staged_quads_.begin() +
+                                                      static_cast<std::ptrdiff_t>(idx)));
+                cursor = idx;
+            }
+            painted_.clear();
+            minimap(*pm.view, pm.rect, painted_);
+            for (const auto& q : painted_) {
+                QuadEntry e{};
+                e.inst = q.inst;
+                e.texture_ds = q.texture_ds;
+                e.clip = pm.clip;
+                e.depth = pm.depth;
+                e.band = ui::DrawBand::WorldContent;
+                e.control = false;
+                quads_.push_back(e);
+            }
+        }
+        if (cursor < staged_quads_.size()) {
+            quads_.insert(quads_.end(),
+                          std::make_move_iterator(staged_quads_.begin() +
+                                                  static_cast<std::ptrdiff_t>(cursor)),
+                          std::make_move_iterator(staged_quads_.end()));
+        }
+        staged_quads_.clear();
+    }
+    pending_minimaps_.clear();
+
+    // Refresh movie descriptors post-prepare() so any replaced or retired movie
+    // never references a stale descriptor set.
+    if (has_staged_movies_) {
+        has_staged_movies_ = false;
+        for (QuadEntry& q : quads_) {
+            if (q.movie) {
+                q.texture_ds = movies_ ? movies_->descriptor(q.movie) : VK_NULL_HANDLE;
+            }
+        }
+        std::erase_if(quads_, [](const QuadEntry& q) {
+            return q.movie != nullptr && q.texture_ds == VK_NULL_HANDLE;
+        });
+    }
 
     // UI below a main world view is hidden where the view covers it: FA
     // draws the 3D world into the view (here: the scene underneath all UI).
@@ -835,10 +925,10 @@ void UIRenderer::update(lua_State* L, const ui::UIControlRegistry& registry,
         }
     }
 
-    // Emit cursor quad at mouse position (topmost depth)
-    emit_cursor_quad(L, tex_cache, viewport_w, viewport_h, viewport_clip);
-
-    // (debug removed)
+    if (collected_cursor_) {
+        quads_.push_back(*collected_cursor_);
+        collected_cursor_.reset();
+    }
 
     if (quads_.empty()) return;
 
@@ -850,6 +940,21 @@ void UIRenderer::update(lua_State* L, const ui::UIControlRegistry& registry,
                      });
 
     reuse_frame();
+}
+
+void UIRenderer::update(lua_State* L, const ui::UIControlRegistry& registry,
+                        TextureCache& tex_cache, FontCache& font_cache,
+                        u32 viewport_w, u32 viewport_h,
+                        f32 mouse_x, f32 mouse_y,
+                        const WorldViewPainter& minimap) {
+    if (!instance_mapped_[fi_]) {
+        quads_.clear();
+        groups_.clear();
+        quad_count_ = 0;
+        return;
+    }
+    collect_ui(L, registry, tex_cache, font_cache, viewport_w, viewport_h, mouse_x, mouse_y);
+    finish_and_upload(registry, minimap);
 }
 
 UIInstance ui_upload_instance(UIInstance inst, bool control, f32 scale, f32 controls_alpha) {
@@ -1012,6 +1117,11 @@ void UIRenderer::destroy(VkDevice device, VmaAllocator allocator) {
     allocator_ = VK_NULL_HANDLE;
     warned_full_ = false;
     quad_count_ = 0;
+    staged_quads_.clear();
+    pending_minimaps_.clear();
+    collected_cursor_.reset();
+    has_staged_ui_ = false;
+    has_staged_movies_ = false;
 }
 
 } // namespace osc::renderer

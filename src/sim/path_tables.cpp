@@ -1,5 +1,6 @@
 #include "sim/path_tables.hpp"
 
+#include "core/worker_pool.hpp"
 #include "map/terrain.hpp"
 
 #include <algorithm>
@@ -14,6 +15,14 @@ FootprintOccupation::FootprintOccupation(const blueprints::Footprint& fp,
     fp_.size_z = std::max<u8>(fp_.size_z, 1);
     cell_.size_x = 1;
     cell_.size_z = 1;
+}
+
+void FootprintOccupation::prepare_parallel() const {
+    if (terrain_.has_pow2_cell_lut()) {
+        (void)terrain_.cell_caps_lut();
+    } else {
+        (void)terrain_.cell_caps_f32_lut();
+    }
 }
 
 path::OccupationWindow FootprintOccupation::window(i32 x, i32 z) const {
@@ -71,7 +80,22 @@ void PathTables::dirty(const OccupancyRect& r) {
 }
 
 void PathTables::update_background(i32 budget) {
-    for (const auto& m : maps_) m->background_work(budget);
+    update_background(budget, &WorkerPool::instance());
+}
+
+void PathTables::update_background(i32 budget, WorkerPool* pool) {
+    if (budget <= 0 || maps_.empty()) return;
+    if (!pool || pool->workers() == 0) {
+        for (const auto& m : maps_) m->background_work(budget, nullptr);
+        return;
+    }
+    std::vector<path::ClusterMap*> active;
+    active.reserve(maps_.size());
+    for (const auto& m : maps_) {
+        if (!m->done()) active.push_back(m.get());
+    }
+    if (active.empty()) return;
+    path::ClusterMap::background_work_batch(active, budget, pool);
 }
 
 bool PathTables::done() const {

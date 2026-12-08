@@ -479,10 +479,14 @@ void StateIO::load(StateReader& r, ArmyBrain& a, SimState& sim) {
 void StateIO::save(StateWriter& w, const IEffectRegistry& fx) {
     w.tag("EFCT");
     w.size(fx.effects_.size());
-    for (const auto& e : fx.effects_) {
+    static const std::unordered_map<std::string, f64> kEmptyParams;
+    static const std::array<f32, 26> kEmptyEmitterParams{};
+    static const std::vector<IEffect::EmitterCurveOp> kEmptyCurveOps;
+    static const std::string kEmptyStr;
+    for (const auto* e : fx.effects_) {
         w.u32v(e->id_);
         enum8(w, e->type_);
-        w.str(e->blueprint_path_);
+        w.str(e->blueprint_path_.str());
         w.id(e->entity_id_);
         w.id(e->target_entity_id_);
         w.i32v(e->bone_index_);
@@ -494,11 +498,13 @@ void StateIO::save(StateWriter& w, const IEffectRegistry& fx) {
         w.f32v(e->offset_z_);
         w.b(e->destroyed_);
         w.i32v(e->lua_table_ref_);
-        save_str_f64(w, e->params_);
-        for (const f32 v : e->emitter_params_) w.f32v(v);
+        const IEffect::RareData* rare = e->rare_.get();
+        save_str_f64(w, rare ? rare->params : kEmptyParams);
+        for (const f32 v : (rare ? rare->emitter_params : kEmptyEmitterParams)) w.f32v(v);
         w.u32v(e->emitter_params_set_);
-        w.size(e->curve_ops_.size());
-        for (const auto& op : e->curve_ops_) {
+        const auto& ops = rare ? rare->curve_ops : kEmptyCurveOps;
+        w.size(ops.size());
+        for (const auto& op : ops) {
             w.u8v(op.curve);
             w.b(op.resize);
             w.f32v(op.a);
@@ -532,23 +538,28 @@ void StateIO::save(StateWriter& w, const IEffectRegistry& fx) {
         w.u32v(e->seen_by_);
         w.f32v(e->light_size_);
         w.f32v(e->light_duration_);
-        w.str(e->glow_texture_);
-        w.str(e->ramp_texture_);
+        w.str(rare ? rare->glow_texture : kEmptyStr);
+        w.str(rare ? rare->ramp_texture : kEmptyStr);
+        // owner_, active_idx_, attached_idx_, queued_for_gc_: transient registry indices
+        // thickness_, length_: derived from rare_->params on load
     }
-    // by_id_: from effects_; lifetime_by_blueprint_: a cache
+    // chunks_, free_slots_, id_map_, attached_effects_, timed_heap_, pending_gc_:
+    // pool storage and derived indices rebuilt from effects_ on load.
+    // lifetime_by_blueprint_, effect_bp_cache_, bp_cache_store_tag_, bp_cache_store_count_: caches
     w.u32v(fx.next_id_);
 }
 
 void StateIO::load(StateReader& r, IEffectRegistry& fx) {
     r.tag("EFCT");
-    fx.effects_.clear();
-    fx.by_id_.clear();
+    fx.clear_for_load();
     const size_t n = r.size(64);
+    fx.effects_.reserve(n);
+    fx.id_map_.reserve(n);
     for (size_t i = 0; i < n && r.ok(); ++i) {
-        auto e = std::make_unique<IEffect>();
+        IEffect* e = fx.alloc_slot_for_load();
         e->id_ = r.u32v();
         e->type_ = enum8<EffectType>(r);
-        e->blueprint_path_ = r.str();
+        e->blueprint_path_ = InternedString(r.str());
         e->entity_id_ = r.id();
         e->target_entity_id_ = r.id();
         e->bone_index_ = r.i32v();
@@ -560,13 +571,12 @@ void StateIO::load(StateReader& r, IEffectRegistry& fx) {
         e->offset_z_ = r.f32v();
         e->destroyed_ = r.b();
         e->lua_table_ref_ = r.i32v();
-        e->params_ = load_str_f64<std::unordered_map<std::string, f64>>(r);
-        e->thickness_ = e->get_param("THICKNESS");
-        e->length_ = e->get_param("LENGTH");
-        for (f32& v : e->emitter_params_) v = r.f32v();
+        auto params = load_str_f64<std::unordered_map<std::string, f64>>(r);
+        std::array<f32, 26> emitter_params{};
+        for (f32& v : emitter_params) v = r.f32v();
         e->emitter_params_set_ = r.u32v();
-        e->curve_ops_.resize(r.size(10));
-        for (auto& op : e->curve_ops_) {
+        std::vector<IEffect::EmitterCurveOp> curve_ops(r.size(10));
+        for (auto& op : curve_ops) {
             op.curve = r.u8v();
             op.resize = r.b();
             op.a = r.f32v();
@@ -600,10 +610,21 @@ void StateIO::load(StateReader& r, IEffectRegistry& fx) {
         e->seen_by_ = r.u32v();
         e->light_size_ = r.f32v();
         e->light_duration_ = r.f32v();
-        e->glow_texture_ = r.str();
-        e->ramp_texture_ = r.str();
-        fx.by_id_[e->id_] = e.get();
-        fx.effects_.push_back(std::move(e));
+        std::string glow = r.str();
+        std::string ramp = r.str();
+        const bool has_rare = !params.empty() || e->emitter_params_set_ != 0 ||
+                              !curve_ops.empty() || !glow.empty() || !ramp.empty();
+        if (has_rare) {
+            auto& rare = e->ensure_rare();
+            rare.params = std::move(params);
+            rare.emitter_params = emitter_params;
+            rare.curve_ops = std::move(curve_ops);
+            rare.glow_texture = std::move(glow);
+            rare.ramp_texture = std::move(ramp);
+            e->thickness_ = e->get_param("THICKNESS");
+            e->length_ = e->get_param("LENGTH");
+        }
+        fx.register_loaded(e);
     }
     fx.next_id_ = r.u32v();
 }

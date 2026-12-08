@@ -21,9 +21,9 @@ extern "C" {
 #endif
 
 /* How many keys a state keeps (covers core sim/entity/category keys,
-   ThreadManager keys _c_ref/_c_serial/__osc_thread_mt, and UI layout keys
-   Left/Top/Right/Bottom/Width/Height/Depth with room to grow). */
-#define LUA_HOSTKEYS	32
+   ThreadManager keys _c_ref/_c_serial/__osc_thread_mt, UI layout keys
+   Left..Depth, and hot sim/effect/damage/sound/layer keys with room to grow). */
+#define LUA_HOSTKEYS	48
 
 LUA_API void  lua_sethostdata (lua_State *L, void *p);
 LUA_API void *lua_gethostdata (lua_State *L);
@@ -102,6 +102,53 @@ LUA_API uint64_t osc_lua_category_write_epoch (lua_State *L);
 LUA_API unsigned int lua_read_ui_layout (lua_State *L, int idx,
                                          unsigned int want_mask,
                                          float out[7]);
+
+/* Hostkey slots 18..32 for hot sim/VFX/damage/sound/layer bindings. */
+#define LUA_HOSTKEY_EFFECT_ID              18
+#define LUA_HOSTKEY_EFFECT_MT              19
+#define LUA_HOSTKEY_DESTROYED              20
+#define LUA_HOSTKEY_ONDAMAGE               21
+#define LUA_HOSTKEY_ONDAMAGEBY             22
+#define LUA_HOSTKEY_ONGETDAMAGEABSORPTION  23
+#define LUA_HOSTKEY_SOUND_BANK             24
+#define LUA_HOSTKEY_SOUND_CUE              25
+#define LUA_HOSTKEY_SOUND_LOD              26
+#define LUA_HOSTKEY_LAYER_LAND             27
+#define LUA_HOSTKEY_LAYER_AIR              28
+#define LUA_HOSTKEY_LAYER_WATER            29
+#define LUA_HOSTKEY_LAYER_SEABED           30
+#define LUA_HOSTKEY_LAYER_SUB              31
+#define LUA_HOSTKEY_LAYER_ORBIT            32
+
+/* Direct Table* read of numeric `_c_effect_id` on table at `idx` (0 stack ops).
+   Returns 1 and writes `*out_id` when present and numeric, else 0. */
+LUA_API int lua_get_effect_id (lua_State *L, int idx, uint32_t *out_id);
+
+/* Direct Table* creation of an IEffect Lua handle `{ _c_effect_id = id }` when
+   `__osc_ieffect_mt` is already cached in the registry. Pushes the new table
+   and returns 1 on fast path; returns 0 (pushing nothing) if `__osc_ieffect_mt`
+   has not been initialized yet so the caller builds it lazily. */
+LUA_API int lua_push_ieffect_fast (lua_State *L, uint32_t id);
+
+/* Direct registry[ref] fetch + in-place update of array[0..2] = (x, y, z) for
+   Entity:GetPosition's cached vector table. Pushes the table and returns 1 on
+   fast path; returns 0 (pushing nothing) if ref is not a >=3-element table. */
+LUA_API int lua_push_update_vec3_ref (lua_State *L, int ref,
+                                      double x, double y, double z);
+
+/* Direct Table* read of numeric array elements [1..3] into out[0..2] with 0
+   stack ops. Returns 1 when `idx` is a table whose raw array[0..2] are all
+   numbers, else 0 so callers can fall back to general indexing. */
+LUA_API int lua_read_vec3 (lua_State *L, int idx, float out[3]);
+
+/* Direct Table* read of Sound{Bank, Cue, LodCutoff} fields via hostkeys with
+   zero stack ops and zero string hashing. Returned string pointers point into
+   interned Lua TStrings valid while the table remains alive on the stack.
+   Returns 1 when `idx` is a table with string Bank and Cue, else 0. */
+LUA_API int lua_read_sound_table (lua_State *L, int idx,
+                                  const char **out_bank, size_t *out_bank_len,
+                                  const char **out_cue, size_t *out_cue_len,
+                                  const char **out_lod, size_t *out_lod_len);
 
 #ifdef __cplusplus
 }

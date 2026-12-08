@@ -21,6 +21,14 @@
 #include "ltable.h"
 #include "ltm.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#define OSC_PREFETCH(p) __builtin_prefetch((p), 0, 1)
+#elif defined(_MSC_VER)
+#include <xmmintrin.h>
+#define OSC_PREFETCH(p) _mm_prefetch(cast(const char *, (p)), _MM_HINT_T1)
+#else
+#define OSC_PREFETCH(p) ((void)0)
+#endif
 
 typedef struct GCState {
   GCObject *tmark;  /* list of marked objects to be traversed */
@@ -28,6 +36,8 @@ typedef struct GCState {
   GCObject *wv;  /* list of traversed value-weak tables */
   GCObject *wkv;  /* list of traversed key-value weak tables */
   global_State *g;
+  lu_byte curwhite; /* cached g->currentwhite */
+  lu_byte strkeep;  /* STR_FIXED | curwhite: strings with any bit set need no write */
 } GCState;
 
 
@@ -41,8 +51,15 @@ typedef struct GCState {
 #define unmark(x)	resetbit((x)->gch.marked, 0)
 #define ismarked(x)	((x)->gch.marked & ((1<<4)|1))
 
-#define stringmark(g,s) do { if (!((s)->tsv.marked & STR_FIXED)) \
-                               (s)->tsv.marked = (g)->currentwhite; } while (0)
+#define stringmark(g,s) do { \
+  if (((s)->tsv.marked & (STR_FIXED | (g)->currentwhite)) == 0) \
+    (s)->tsv.marked = (g)->currentwhite; \
+} while (0)
+
+#define stringmark_fast(st,s) do { \
+  if (((s)->tsv.marked & (st)->strkeep) == 0) \
+    (s)->tsv.marked = (st)->curwhite; \
+} while (0)
 
 
 #define isfinalized(u)		(!testbit((u)->uv.marked, 1))
@@ -57,15 +74,32 @@ typedef struct GCState {
 
 
 #define markobject(st,o) do { checkconsistency(o); \
-  if (iscollectable(o)) { \
-    if (ttisstring(o)) stringmark((st)->g, tsvalue(o)); \
-    else if (!ismarked(gcvalue(o))) reallymarkobject(st, gcvalue(o)); \
+  int _tt = ttype(o); \
+  if (_tt >= LUA_TSTRING) { \
+    GCObject *_gc = (o)->value.gc; \
+    if (_tt == LUA_TSTRING) { \
+      if ((_gc->ts.tsv.marked & (st)->strkeep) == 0) \
+        _gc->ts.tsv.marked = (st)->curwhite; \
+    } else if (_tt == LUA_TTABLE) { \
+      if (!ismarked(_gc)) { \
+        setbit(_gc->gch.marked, 0); \
+        _gc->h.gclist = (st)->tmark; \
+        (st)->tmark = _gc; \
+      } \
+    } else if (!ismarked(_gc)) { \
+      reallymarkobject(st, _gc); \
+    } \
   } } while (0)
 
 #define condmarkobject(st,o,c) do { checkconsistency(o); \
-  if (iscollectable(o) && (c)) { \
-    if (ttisstring(o)) stringmark((st)->g, tsvalue(o)); \
-    else if (!ismarked(gcvalue(o))) reallymarkobject(st, gcvalue(o)); \
+  if ((c) && iscollectable(o)) { \
+    GCObject *_gc = (o)->value.gc; \
+    if (ttisstring(o)) { \
+      if ((_gc->ts.tsv.marked & (st)->strkeep) == 0) \
+        _gc->ts.tsv.marked = (st)->curwhite; \
+    } else if (!ismarked(_gc)) { \
+      reallymarkobject(st, _gc); \
+    } \
   } } while (0)
 
 #define markvalue(st,t) { if (!ismarked(valtogco(t))) \
@@ -158,11 +192,14 @@ static void removekey (Node *n) {
 
 
 static void traversetable (GCState *st, Table *h) {
-  int i;
   int weakkey = 0;
   int weakvalue = 0;
   Table *mt = h->metatable;
-  markvalue(st, mt);
+  if (!ismarked(valtogco(mt))) {
+    setbit(mt->marked, 0);
+    mt->gclist = st->tmark;
+    st->tmark = valtogco(mt);
+  }
   lua_assert(h->lsizenode || h->node == st->g->dummynode);
   if (!(mt->flags & (1u << TM_MODE))) {
     if (mt->flags & TM_MODECACHED) {
@@ -193,18 +230,45 @@ static void traversetable (GCState *st, Table *h) {
       *weaklist = valtogco(h);  /* ... so put in the appropriate list */
     }
   }
-  if (!weakvalue) {
-    i = h->sizearray;
-    while (i--)
-      markobject(st, &h->array[i]);
+  if (!weakkey && !weakvalue) {
+    /* Fast path for normal (non-weak) tables (~99.9% of heap): forward linear
+       scans friendly to HW prefetchers, inline table/string marking, and skip
+       the hash loop completely when the table uses dummynode (lsizenode == 0). */
+    if (h->sizearray > 0) {
+      TObject *o = h->array;
+      TObject *end = o + h->sizearray;
+      for (; o < end; o++) {
+        markobject(st, o);
+      }
+    }
+    if (h->lsizenode > 0) {
+      Node *n = h->node;
+      Node *end = n + sizenode(h);
+      for (; n < end; n++) {
+        if (!ttisnil(gval(n))) {
+          lua_assert(!ttisnil(gkey(n)));
+          markobject(st, gkey(n));
+          markobject(st, gval(n));
+        }
+      }
+    }
+    return;
   }
-  i = sizenode(h);
-  while (i--) {
-    Node *n = gnode(h, i);
-    if (!ttisnil(gval(n))) {
-      lua_assert(!ttisnil(gkey(n)));
-      condmarkobject(st, gkey(n), !weakkey);
-      condmarkobject(st, gval(n), !weakvalue);
+  if (!weakvalue && h->sizearray > 0) {
+    TObject *o = h->array;
+    TObject *end = o + h->sizearray;
+    for (; o < end; o++)
+      markobject(st, o);
+  }
+  if (h->lsizenode > 0) {
+    Node *n = h->node;
+    Node *end = n + sizenode(h);
+    for (; n < end; n++) {
+      if (!ttisnil(gval(n))) {
+        lua_assert(!ttisnil(gkey(n)));
+        condmarkobject(st, gkey(n), !weakkey);
+        condmarkobject(st, gval(n), !weakvalue);
+      }
     }
   }
 }
@@ -244,7 +308,7 @@ static void traverseclosure (GCState *st, Closure *cl) {
     for (i=0; i<cl->l.nupvalues; i++) {  /* mark its upvalues */
       UpVal *u = cl->l.upvals[i];
       markobject(st, u->v);
-      u->marked = 1;
+      if (!u->marked) u->marked = 1;
     }
   }
 }
@@ -284,34 +348,45 @@ static void traversestack (GCState *st, lua_State *L1) {
 static lu_mem propagatemarks (GCState *st) {
   lu_mem mf = 0;
   while (st->tmark) {  /* traverse marked objects */
-    switch (st->tmark->gch.tt) {
+    GCObject *o = st->tmark;
+    switch (o->gch.tt) {
       case LUA_TTABLE: {
-        Table *h = gcotoh(st->tmark);
-        st->tmark = h->gclist;
+        Table *h = gcotoh(o);
+        GCObject *next = h->gclist;
+        st->tmark = next;
+        if (next) OSC_PREFETCH(next);
+        if (h->sizearray > 0) OSC_PREFETCH(h->array);
+        if (h->lsizenode > 0) OSC_PREFETCH(h->node);
         traversetable(st, h);
         mf += sizeof(Table) + sizeof(TObject) * h->sizearray +
                               sizeof(Node) * sizenode(h);
         break;
       }
       case LUA_TFUNCTION: {
-        Closure *cl = gcotocl(st->tmark);
-        st->tmark = cl->c.gclist;
+        Closure *cl = gcotocl(o);
+        GCObject *next = cl->c.gclist;
+        st->tmark = next;
+        if (next) OSC_PREFETCH(next);
         traverseclosure(st, cl);
         mf += (cl->c.isC) ? sizeCclosure(cl->c.nupvalues) :
                             sizeLclosure(cl->l.nupvalues);
         break;
       }
       case LUA_TTHREAD: {
-        lua_State *th = gcototh(st->tmark);
-        st->tmark = th->gclist;
+        lua_State *th = gcototh(o);
+        GCObject *next = th->gclist;
+        st->tmark = next;
+        if (next) OSC_PREFETCH(next);
         traversestack(st, th);
         mf += sizeof(lua_State) + sizeof(TObject) * th->stacksize +
                                   sizeof(CallInfo) * th->size_ci;
         break;
       }
       case LUA_TPROTO: {
-        Proto *p = gcotop(st->tmark);
-        st->tmark = p->gclist;
+        Proto *p = gcotop(o);
+        GCObject *next = p->gclist;
+        st->tmark = next;
+        if (next) OSC_PREFETCH(next);
         traverseproto(st, p);
         /* do not need 'mf' for this case (cannot happen inside a udata) */
         break;
@@ -403,13 +478,15 @@ static int sweeplist (lua_State *L, GCObject **p, int limit) {
   GCObject *curr;
   int count = 0;  /* number of collected items */
   while ((curr = *p) != NULL) {
+    GCObject *next = curr->gch.next;
+    if (next) OSC_PREFETCH(next);
     if ((curr->gch.marked & ~(KEYWEAK | VALUEWEAK)) > limit) {
       unmark(curr);
       p = &curr->gch.next;
     }
     else {
       count++;
-      *p = curr->gch.next;
+      *p = next;
       freeobj(L, curr);
     }
   }
@@ -530,6 +607,12 @@ static void markroot (GCState *st, lua_State *L) {
   for (i = 0; i < 3; i++) {
     if (g->cobj_key[i]) stringmark(g, g->cobj_key[i]);
   }
+  if (g->meta_key) stringmark(g, g->meta_key);
+  if (g->n_key) stringmark(g, g->n_key);
+  if (g->next_key) stringmark(g, g->next_key);
+  for (i = 0; i <= NUM_TAGS; i++) {
+    if (g->type_names[i]) stringmark(g, g->type_names[i]);
+  }
   traversestack(st, g->mainthread);
   if (L != g->mainthread)  /* another thread is running? */
     markvalue(st, L);  /* cannot collect it */
@@ -548,6 +631,8 @@ static size_t mark (lua_State *L) {
   GCState st;
   GCObject *wkv;
   st.g = G(L);
+  st.curwhite = st.g->currentwhite;
+  st.strkeep = cast(lu_byte, STR_FIXED | st.curwhite);
   st.tmark = NULL;
   st.wkv = st.wk = st.wv = NULL;
   markroot(&st, L);
@@ -623,13 +708,15 @@ int luaC_sweepstep (lua_State *L, int work) {
 
   if (g->sweeppos != NULL) {
     while (work > 0 && (curr = *g->sweeppos) != NULL) {
+      GCObject *next = curr->gch.next;
+      if (next) OSC_PREFETCH(next);
       if ((curr->gch.marked & ~(KEYWEAK | VALUEWEAK)) > 0) {  /* alive */
         unmark(curr);
         g->sweeppos = &curr->gch.next;
         work -= 1;
       }
       else {  /* garbage */
-        *g->sweeppos = curr->gch.next;
+        *g->sweeppos = next;
         freeobj(L, curr);
         work -= SWEEPFREECOST;
       }

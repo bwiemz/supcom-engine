@@ -20,6 +20,7 @@ extern "C" {
 
 #include <bit>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <random>
 #include <string>
@@ -300,4 +301,173 @@ TEST_CASE("Each army made takes its start from two words of Moho's stream, and G
     CHECK(s.sim.random().words_drawn() == 6);
     CHECK(bits(s.sim.get_army(0)->start_position().x) == 0x432f8329u);
     CHECK(bits(s.sim.get_army(0)->start_position().z) == 0x433947ddu);
+}
+
+TEST_CASE("SimRandom::digest includes Gaussian spare presence and exact value bits",
+          "[simrand][checksum]") {
+    const auto bits = [](osc::f32 v) { return std::bit_cast<osc::u32>(v); };
+    const auto sync_raw_to = [](SimRandom& dst, const SimRandom& target, bool mt) {
+        if (mt) {
+            while (dst.words_drawn() < target.words_drawn()) {
+                (void)dst.next_u32();
+            }
+            REQUIRE(dst.words_drawn() == target.words_drawn());
+        } else {
+            while (dst.state() != target.state()) {
+                (void)dst.next_u32();
+            }
+            REQUIRE(dst.state() == target.state());
+        }
+    };
+
+    for (const bool mt : {false, true}) {
+        INFO("mt=" << mt);
+        // 1. Cached spare vs same underlying generator draw count with no spare.
+        SimRandom cached;
+        SimRandom plain;
+        cached.set_mt19937(mt);
+        plain.set_mt19937(mt);
+        cached.seed(42);
+        plain.seed(42);
+        (void)cached.gaussian();
+        sync_raw_to(plain, cached, mt);
+
+        CHECK(cached.digest() != plain.digest());
+        const osc::u32 spare_bits = bits(cached.gaussian());
+        const osc::u32 plain_bits = bits(plain.gaussian());
+        CHECK(spare_bits != plain_bits);
+
+        // 2. Consuming the spare leaves stale gaussian_ behind; digest must ignore it and match a
+        //    generator at the same draw count that never cached a spare.
+        SimRandom stale;
+        SimRandom clean;
+        stale.set_mt19937(mt);
+        clean.set_mt19937(mt);
+        stale.seed(123);
+        clean.seed(123);
+        (void)stale.gaussian();
+        (void)stale.gaussian(); // has_gaussian_ is now false, gaussian_ still holds the spare
+        sync_raw_to(clean, stale, mt);
+        CHECK(stale.digest() == clean.digest());
+        CHECK(bits(stale.gaussian()) == bits(clean.gaussian()));
+
+        // Reseeding clears has_gaussian_ without zeroing gaussian_; stale bits must not leak.
+        stale.seed(99);
+        clean.seed(99);
+        CHECK(stale.digest() == clean.digest());
+
+        // 3. Same underlying generator state with has_gaussian_ == true on both, but differing
+        //    spare float bits (via saved snapshot mutation), must produce distinct digests.
+        osc::lua::LuaState lua_src;
+        osc::sim::SimState src(lua_src.raw(), nullptr);
+        SimRandom& src_rng = src.entity_registry().sim_random();
+        src_rng.set_mt19937(mt);
+        src_rng.seed(7);
+        (void)src_rng.gaussian();
+
+        SimRandom peek;
+        peek.set_mt19937(mt);
+        peek.seed(7);
+        (void)peek.gaussian();
+        const osc::u32 orig_spare_bits = bits(peek.gaussian());
+
+        std::vector<osc::u8> snap = osc::sim::save_sim_state(src);
+        std::vector<osc::u8> mutated = snap;
+        // Locate the serialized (f32 gaussian_, bool has_gaussian_ = 1) sequence at the end of
+        // StateIO::save(SimState) before save_path_maps (which writes a single 0 byte with no map).
+        osc::u8 needle[5];
+        std::memcpy(needle, &orig_spare_bits, 4);
+        needle[4] = 1;
+        size_t match_pos = mutated.size();
+        size_t match_count = 0;
+        for (size_t i = 0; i + sizeof(needle) <= mutated.size(); ++i) {
+            if (std::memcmp(mutated.data() + i, needle, sizeof(needle)) == 0) {
+                match_pos = i;
+                ++match_count;
+            }
+        }
+        REQUIRE(match_count == 1);
+        const osc::u32 flipped_bits = orig_spare_bits ^ 1u;
+        std::memcpy(mutated.data() + match_pos, &flipped_bits, 4);
+
+        osc::lua::LuaState lua_orig;
+        osc::lua::LuaState lua_mut;
+        osc::sim::SimState loaded_orig(lua_orig.raw(), nullptr);
+        osc::sim::SimState loaded_mut(lua_mut.raw(), nullptr);
+        REQUIRE(osc::sim::load_sim_state(loaded_orig, snap).empty());
+        REQUIRE(osc::sim::load_sim_state(loaded_mut, mutated).empty());
+
+        SimRandom& r_orig = loaded_orig.entity_registry().sim_random();
+        SimRandom& r_mut = loaded_mut.entity_registry().sim_random();
+        CHECK(r_orig.state() == r_mut.state());
+        CHECK(r_orig.words_drawn() == r_mut.words_drawn());
+        CHECK(r_orig.digest() != r_mut.digest());
+        CHECK(bits(r_orig.gaussian()) == orig_spare_bits);
+        CHECK(bits(r_mut.gaussian()) == flipped_bits);
+        // Once the spare is consumed on both, digests match again.
+        CHECK(r_orig.digest() == r_mut.digest());
+    }
+}
+
+TEST_CASE("SimRandom::digest distinguishes all 2,000 Gaussian spare pairs for SplitMix64 and "
+          "MT19937",
+          "[simrand][checksum]") {
+    const auto bits = [](osc::f32 v) { return std::bit_cast<osc::u32>(v); };
+    for (const bool mt : {false, true}) {
+        INFO("mt=" << mt);
+        int differing_next_draws = 0;
+        int digest_collisions = 0;
+        int stale_mismatches = 0;
+        for (osc::u64 seed = 1; seed <= 2000; ++seed) {
+            SimRandom a;
+            SimRandom b;
+            a.set_mt19937(mt);
+            b.set_mt19937(mt);
+            a.seed(seed);
+            b.seed(seed);
+
+            (void)a.gaussian(); // caches spare
+            if (mt) {
+                while (b.words_drawn() < a.words_drawn()) {
+                    (void)b.next_u32();
+                }
+            } else {
+                while (b.state() != a.state()) {
+                    (void)b.next_u32();
+                }
+            }
+
+            const osc::u64 da = a.digest();
+            const osc::u64 db = b.digest();
+            const osc::u32 ga = bits(a.gaussian());
+            const osc::u32 gb = bits(b.gaussian());
+            if (ga != gb) {
+                ++differing_next_draws;
+                if (da == db) {
+                    ++digest_collisions;
+                }
+            }
+
+            // After consuming a's spare, a has stale gaussian_ with has_gaussian_ == false;
+            // a fresh generator advanced to the same draw count must match a's digest.
+            SimRandom c;
+            c.set_mt19937(mt);
+            c.seed(seed);
+            if (mt) {
+                while (c.words_drawn() < a.words_drawn()) {
+                    (void)c.next_u32();
+                }
+            } else {
+                while (c.state() != a.state()) {
+                    (void)c.next_u32();
+                }
+            }
+            if (a.digest() != c.digest()) {
+                ++stale_mismatches;
+            }
+        }
+        CHECK(differing_next_draws == 2000);
+        CHECK(digest_collisions == 0);
+        CHECK(stale_mismatches == 0);
+    }
 }

@@ -9,6 +9,9 @@
 #include "lua/moho_bindings.hpp"
 #include "lua/session_clients.hpp"
 #include "lua/sim_sync.hpp"
+#include "map/heightmap.hpp"
+#include "map/intel_grid.hpp"
+#include "map/terrain.hpp"
 #include "sim/build_info.hpp"
 #include "sim/lua_sim.hpp"
 #include "sim/manipulator.hpp"
@@ -17,6 +20,7 @@
 #include "sim/sim_callback_queue.hpp"
 #include "sim/sim_snapshot.hpp"
 #include "sim/sim_state.hpp"
+#include "sim/state_io.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
 #include "support/tick_until.hpp"
@@ -27,6 +31,8 @@ extern "C" {
 #include <lua.h>
 }
 
+#include <algorithm>
+#include <array>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -674,4 +680,283 @@ TEST_CASE("A game loaded from a save saves again with its whole history", "[save
     CHECK(again.beat == 20);
     CHECK(again.game.checksums == a.recorded_replay().checksums);
     CHECK(again.game.commands.size() == a.recorded_replay().commands.size());
+}
+
+TEST_CASE("Sim snapshot v140 explicitly rejects legacy v139 snapshots even under current "
+          "SavedGame header and build ID",
+          "[savegame][save]") {
+    const auto read_u32_le = [](const std::vector<osc::u8>& buf, size_t off) {
+        osc::u32 v = 0;
+        std::memcpy(&v, buf.data() + off, sizeof v);
+        return v;
+    };
+    const auto write_u32_le = [](std::vector<osc::u8>& buf, size_t off, osc::u32 v) {
+        std::memcpy(buf.data() + off, &v, sizeof v);
+    };
+    // Mirrors sim_snapshot.cpp's trailing integrity hash so the OSCSNAP1 container stays valid
+    // when we downgrade the embedded OSCSIM01 version from 140 to 139.
+    const auto snapshot_hash = [](const osc::u8* p, size_t n) {
+        osc::u64 h = 0xcbf29ce484222325ull;
+        size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            osc::u64 w = 0;
+            std::memcpy(&w, p + i, sizeof w);
+            h = (h ^ w) * 0x9E3779B97F4A7C15ull;
+            h ^= h >> 32;
+        }
+        for (; i < n; ++i) h = (h ^ p[i]) * 0x100000001b3ull;
+        return h;
+    };
+
+    LuaGuard ga;
+    SimState src(ga.L, nullptr);
+    src.set_seed(42);
+    setup(src);
+    src.set_recording(true);
+    for (int i = 0; i < 4; ++i) src.tick();
+
+    // 1. Direct save_sim_state / load_sim_state version gate.
+    std::vector<osc::u8> state_bytes = osc::sim::save_sim_state(src);
+    REQUIRE(state_bytes.size() >= 12);
+    REQUIRE(std::memcmp(state_bytes.data(), "OSCSIM01", 8) == 0);
+    REQUIRE(read_u32_le(state_bytes, 8) == 140u);
+
+    std::vector<osc::u8> v139_bytes = state_bytes;
+    write_u32_le(v139_bytes, 8, 139u);
+
+    LuaGuard gb;
+    SimState target(gb.L, nullptr);
+    target.set_seed(7);
+    setup(target);
+    const osc::u32 checksum_before = target.compute_sync_checksum();
+    const size_t entities_before = target.entity_registry().count();
+    const std::string err = osc::sim::load_sim_state(target, v139_bytes);
+    CHECK(err == "a sim snapshot of another version");
+    CHECK(target.tick_count() == 0);
+    CHECK(target.entity_registry().count() == entities_before);
+    CHECK(target.compute_sync_checksum() == checksum_before);
+
+    // 2. Wrapped inside a SavedGame with current SavedGame::kVersion and current build_id():
+    // outer SavedGame deserialization and OSCSNAP1 hash pass, while load_sim_state rejects v139.
+    SavedGame save = osc::sim::save_game(src, "legacy-v139-embedded");
+    REQUIRE(save.version == SavedGame::kVersion);
+    REQUIRE(save.build == osc::sim::build_id());
+    REQUIRE(save.snapshot.size() > 16);
+
+    const std::array<osc::u8, 8> sim_magic{'O', 'S', 'C', 'S', 'I', 'M', '0', '1'};
+    const auto it =
+        std::search(save.snapshot.begin(), save.snapshot.end(), sim_magic.begin(), sim_magic.end());
+    REQUIRE(it != save.snapshot.end());
+    const size_t sim_off = static_cast<size_t>(it - save.snapshot.begin());
+    REQUIRE(sim_off + 12 <= save.snapshot.size() - sizeof(osc::u64));
+    REQUIRE(read_u32_le(save.snapshot, sim_off + 8) == 140u);
+
+    write_u32_le(save.snapshot, sim_off + 8, 139u);
+    const size_t body_len = save.snapshot.size() - sizeof(osc::u64);
+    const osc::u64 new_hash = snapshot_hash(save.snapshot.data(), body_len);
+    std::memcpy(save.snapshot.data() + body_len, &new_hash, sizeof new_hash);
+
+    SavedGame loaded;
+    REQUIRE(SavedGame::deserialize(save.serialize(), loaded) == SaveLoadError::None);
+    CHECK(loaded.version == SavedGame::kVersion);
+    CHECK(loaded.build == osc::sim::build_id());
+
+    LuaGuard gc;
+    SimState target2(gc.L, nullptr);
+    target2.set_seed(save.game.seed);
+    setup(target2);
+    const osc::u32 checksum2_before = target2.compute_sync_checksum();
+    const std::string snap_err = osc::sim::load_snapshot(target2, loaded.snapshot);
+    CHECK(snap_err == "the sim's state: a sim snapshot of another version");
+    CHECK(target2.tick_count() == 0);
+    CHECK(target2.compute_sync_checksum() == checksum2_before);
+}
+
+TEST_CASE("Continued play after restoring a v140 save preserves active painted intel through "
+          "movement, disable, and unit destruction",
+          "[savegame][save][intel][fow]") {
+    using osc::map::IntelLayer;
+
+    const auto make_flat_terrain = [] {
+        constexpr osc::u32 kMap = 256;
+        std::vector<osc::u16> heights((kMap + 1) * (kMap + 1), 1024);
+        osc::map::Heightmap hm(kMap, kMap, 1.0f / 128.0f, std::move(heights));
+        return std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false);
+    };
+
+    const auto boot_intel_sim = [&](SimState& sim) {
+        sim.set_seed(77);
+        sim.set_terrain(make_flat_terrain());
+        sim.build_pathfinding_grid();
+        sim.add_army("ARMY_1", "ARMY_1");
+        sim.add_army("ARMY_2", "ARMY_2");
+        sim.set_fog_of_war("explored");
+        sim.set_victory_condition("sandbox");
+        sim.build_intel_grids();
+
+        auto scout = std::make_unique<Unit>();
+        scout->set_army(0);
+        scout->set_layer("Land");
+        scout->set_motion_type("RULEUMT_Land");
+        scout->set_max_speed(8.0f);
+        scout->set_position({32.0f, 8.0f, 32.0f});
+        scout->set_intel_radius("Vision", 20.0f);
+        scout->enable_intel("Vision");
+        scout->set_intel_radius("Radar", 36.0f);
+        scout->enable_intel("Radar");
+        const osc::sim::EntityId scout_id = sim.entity_registry().register_entity(std::move(scout));
+
+        auto omni_tower = std::make_unique<Unit>();
+        omni_tower->set_army(0);
+        omni_tower->set_layer("Land");
+        omni_tower->set_position({184.0f, 8.0f, 184.0f});
+        omni_tower->set_intel_radius("Vision", 16.0f);
+        omni_tower->enable_intel("Vision");
+        omni_tower->set_intel_radius("Omni", 32.0f);
+        omni_tower->enable_intel("Omni");
+        const osc::sim::EntityId tower_id =
+            sim.entity_registry().register_entity(std::move(omni_tower));
+
+        auto enemy = std::make_unique<Unit>();
+        enemy->set_army(1);
+        enemy->set_layer("Land");
+        enemy->set_position({210.0f, 8.0f, 48.0f});
+        enemy->set_intel_radius("Vision", 18.0f);
+        enemy->enable_intel("Vision");
+        const osc::sim::EntityId enemy_id = sim.entity_registry().register_entity(std::move(enemy));
+
+        osc::sim::GameSetup game;
+        game.scenario = "/maps/test/test_scenario.lua";
+        game.seed = 77;
+        sim.set_game_setup(game);
+        return std::array<osc::sim::EntityId, 3>{scout_id, tower_id, enemy_id};
+    };
+
+    const auto assert_intel_equal = [](const SimState& a, const SimState& b) {
+        REQUIRE(a.intel_grids() != nullptr);
+        REQUIRE(b.intel_grids() != nullptr);
+        REQUIRE(a.intel_grids()->armies() == b.intel_grids()->armies());
+        for (osc::u32 army = 0; army < a.intel_grids()->armies(); ++army) {
+            for (const IntelLayer layer :
+                 {IntelLayer::Vision, IntelLayer::Water, IntelLayer::Radar, IntelLayer::Sonar,
+                  IntelLayer::Omni, IntelLayer::RadarCounter, IntelLayer::SonarCounter,
+                  IntelLayer::VisionCounter}) {
+                REQUIRE(a.intel_grids()->grid(army, layer).cells() ==
+                        b.intel_grids()->grid(army, layer).cells());
+            }
+        }
+    };
+
+    LuaGuard ga;
+    SimState orig(ga.L, nullptr);
+    const auto [scout_id, tower_id, enemy_id] = boot_intel_sim(orig);
+    orig.set_recording(true);
+
+    // Tick until per-unit painted_intel_ is active on all intel-bearing units.
+    for (int i = 0; i < 4; ++i) orig.tick();
+
+    const auto* orig_scout = dynamic_cast<const Unit*>(orig.entity_registry().find(scout_id));
+    const auto* orig_tower = dynamic_cast<const Unit*>(orig.entity_registry().find(tower_id));
+    REQUIRE(orig_scout != nullptr);
+    REQUIRE(orig_tower != nullptr);
+    REQUIRE(orig_scout->has_painted_intel());
+    REQUIRE(orig_tower->has_painted_intel());
+    REQUIRE(orig.intel_grids() != nullptr);
+    CHECK(orig.intel_grids()->grid(0, IntelLayer::Vision).visible(32.0f, 32.0f));
+    CHECK(orig.intel_grids()->grid(0, IntelLayer::Radar).visible(32.0f, 32.0f));
+    CHECK(orig.intel_grids()->grid(0, IntelLayer::Omni).visible(184.0f, 184.0f));
+    CHECK(orig.intel_grids()->grid(1, IntelLayer::Vision).visible(210.0f, 48.0f));
+    CHECK_FALSE(orig.intel_grids()->grid(0, IntelLayer::Vision).visible(136.0f, 32.0f));
+
+    // Round-trip through SavedGame (embedded v140 sim snapshot + Lua heap) AND direct state_io.
+    const SavedGame save = osc::sim::save_game(orig, "intel-v140");
+    SavedGame decoded;
+    REQUIRE(SavedGame::deserialize(save.serialize(), decoded) == SaveLoadError::None);
+
+    LuaGuard gb;
+    SimState restored(gb.L, nullptr);
+    boot_intel_sim(restored);
+    const std::string load_err = osc::sim::load_snapshot(restored, decoded.snapshot);
+    INFO(load_err);
+    REQUIRE(load_err.empty());
+
+    const auto* rest_scout = dynamic_cast<const Unit*>(restored.entity_registry().find(scout_id));
+    const auto* rest_tower = dynamic_cast<const Unit*>(restored.entity_registry().find(tower_id));
+    REQUIRE(rest_scout != nullptr);
+    REQUIRE(rest_tower != nullptr);
+    CHECK(rest_scout->has_painted_intel());
+    CHECK(rest_tower->has_painted_intel());
+    CHECK(restored.compute_sync_checksum() == orig.compute_sync_checksum());
+    assert_intel_equal(orig, restored);
+
+    // Also verify direct save_sim_state / load_sim_state restores active painted_intel_.
+    {
+        const std::vector<osc::u8> raw_v140 = osc::sim::save_sim_state(orig);
+        LuaGuard gc;
+        SimState direct(gc.L, nullptr);
+        boot_intel_sim(direct);
+        REQUIRE(osc::sim::load_sim_state(direct, raw_v140).empty());
+        const auto* d_scout = dynamic_cast<const Unit*>(direct.entity_registry().find(scout_id));
+        REQUIRE(d_scout != nullptr);
+        CHECK(d_scout->has_painted_intel());
+        CHECK(direct.compute_sync_checksum() == orig.compute_sync_checksum());
+        assert_intel_equal(orig, direct);
+    }
+
+    // Continued play phase 1: move scout from (32, 32) to distant (136, 32) in both sims.
+    const UnitCommand cmd = move_to(136.0f, 32.0f);
+    orig.schedule_command(0, {scout_id}, cmd, true);
+    restored.schedule_command(0, {scout_id}, cmd, true);
+    for (int i = 0; i < 160; ++i) {
+        orig.tick();
+        restored.tick();
+        REQUIRE(restored.compute_sync_checksum() == orig.compute_sync_checksum());
+        if (i % 16 == 15) assert_intel_equal(orig, restored);
+    }
+    assert_intel_equal(orig, restored);
+
+    // Scout reached (136, 32): old origin (32, 32) must be cleanly unpainted (0 leaked cells),
+    // and new location (136, 32) must have active vision + radar.
+    REQUIRE(rest_scout->position().x > 125.0f);
+    CHECK_FALSE(restored.intel_grids()->grid(0, IntelLayer::Vision).visible(32.0f, 32.0f));
+    CHECK_FALSE(restored.intel_grids()->grid(0, IntelLayer::Radar).visible(32.0f, 32.0f));
+    CHECK(restored.intel_grids()->grid(0, IntelLayer::Vision).visible(136.0f, 32.0f));
+    CHECK(restored.intel_grids()->grid(0, IntelLayer::Radar).visible(136.0f, 32.0f));
+
+    // Continued play phase 2: disable Radar on the scout — Vision stays painted, Radar unpaints.
+    auto* orig_scout_mut = dynamic_cast<Unit*>(orig.entity_registry().find(scout_id));
+    auto* rest_scout_mut = dynamic_cast<Unit*>(restored.entity_registry().find(scout_id));
+    REQUIRE(orig_scout_mut != nullptr);
+    REQUIRE(rest_scout_mut != nullptr);
+    orig_scout_mut->disable_intel("Radar");
+    rest_scout_mut->disable_intel("Radar");
+    for (int i = 0; i < 3; ++i) {
+        orig.tick();
+        restored.tick();
+        REQUIRE(restored.compute_sync_checksum() == orig.compute_sync_checksum());
+    }
+    assert_intel_equal(orig, restored);
+    CHECK(restored.intel_grids()->grid(0, IntelLayer::Vision).visible(136.0f, 32.0f));
+    CHECK_FALSE(restored.intel_grids()->grid(0, IntelLayer::Radar).visible(136.0f, 32.0f));
+    for (const osc::i8 c : restored.intel_grids()->grid(0, IntelLayer::Radar).cells()) {
+        REQUIRE(c == 0);
+    }
+
+    // Continued play phase 3: destroy the omni/vision tower — its Vision and Omni fully unpaint.
+    orig.entity_registry().unregister_entity(tower_id);
+    restored.entity_registry().unregister_entity(tower_id);
+    for (int i = 0; i < 3; ++i) {
+        orig.tick();
+        restored.tick();
+        REQUIRE(restored.compute_sync_checksum() == orig.compute_sync_checksum());
+    }
+    assert_intel_equal(orig, restored);
+    CHECK_FALSE(restored.intel_grids()->grid(0, IntelLayer::Vision).visible(184.0f, 184.0f));
+    CHECK_FALSE(restored.intel_grids()->grid(0, IntelLayer::Omni).visible(184.0f, 184.0f));
+    for (const osc::i8 c : restored.intel_grids()->grid(0, IntelLayer::Omni).cells()) {
+        REQUIRE(c == 0);
+    }
+    // Army 1's untouched unit still retains its vision.
+    CHECK(restored.entity_registry().find(enemy_id) != nullptr);
+    CHECK(restored.intel_grids()->grid(1, IntelLayer::Vision).visible(210.0f, 48.0f));
 }

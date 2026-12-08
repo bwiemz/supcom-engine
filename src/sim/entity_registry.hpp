@@ -3,7 +3,6 @@
 #include "core/types.hpp"
 #include "sim/collision_cells.hpp"
 #include "sim/entity_id.hpp"
-#include "sim/entity_table.hpp"
 #include "sim/id_pool.hpp"
 #include "sim/line_collider_grid.hpp"
 #include "sim/sim_random.hpp"
@@ -28,11 +27,51 @@ class Terrain;
 namespace osc::sim {
 
 class Entity;
+class Projectile;
 class Prop;
 class Unit;
 enum class CommandType : u8;
 struct Fnv;
 struct StaticPropTable;
+
+/// Pointer-stable chunked slab arena for Projectile objects, owned by EntityRegistry.
+/// Slots never move across slab growth and raw Projectile* pointers are never bit-tagged.
+class ProjectilePool {
+public:
+    static constexpr size_t kSlabSlots = 512;
+
+    ProjectilePool();
+    ~ProjectilePool();
+    ProjectilePool(const ProjectilePool&) = delete;
+    ProjectilePool& operator=(const ProjectilePool&) = delete;
+
+    /// Construct a fresh Projectile in a pool slot (reusing a freed slot if available).
+    Projectile* acquire();
+    /// Destroy `p` and return its slot to the free list (called strictly after
+    /// EntityRegistry::collect_garbage invokes release_script_handle).
+    void release(Projectile* p) noexcept;
+
+    size_t slab_count() const noexcept { return slabs_.size(); }
+    size_t live_count() const noexcept { return live_count_; }
+    size_t free_count() const noexcept { return free_list_.size(); }
+
+private:
+    struct Slab;
+    std::vector<std::unique_ptr<Slab>> slabs_;
+    std::vector<void*> free_list_;
+    size_t live_count_ = 0;
+};
+
+/// Custom deleter for EntityRegistry-owned pointers: returns pooled Projectiles to
+/// their owning ProjectilePool and deletes heap-allocated entities normally.
+struct EntityDeleter {
+    ProjectilePool* pool = nullptr;
+    void operator()(Entity* e) const noexcept;
+    void operator()(Projectile* p) const noexcept;
+};
+
+using EntityPtr = std::unique_ptr<Entity, EntityDeleter>;
+using ProjectilePtr = std::unique_ptr<Projectile, EntityDeleter>;
 
 class EntityRegistry {
     friend struct StateIO; // snapshots (state_io.hpp)
@@ -49,13 +88,20 @@ public:
     EntityRegistry();
     ~EntityRegistry();
 
-    /// Register an entity and assign it a unique ID. Returns the ID.
+    /// Allocate a fresh Projectile from this registry's pointer-stable ProjectilePool.
+    /// Register it via register_entity(std::move(p)); dropping it before registration
+    /// safely returns its slot to the pool.
+    ProjectilePtr create_projectile();
+    const ProjectilePool& projectile_pool() const { return projectile_pool_; }
+
+    /// Register an entity (pool-backed or heap-backed) and assign it a unique ID. Returns the ID.
     ///
     /// Its Moho id is EntityDB::DoReserveId's: a family and source in the
     /// high bits (a unit its army << 20; a projectile (army | 0x100) << 20; a prop
     /// 0x2FF << 20; a shield (army | 0x400) << 20; any other (army | 0x500) << 20; no
     /// army is 255), and the pool's serial: its least released one free again, else
     /// its next.
+    EntityId register_entity(EntityPtr entity);
     EntityId register_entity(std::unique_ptr<Entity> entity);
     /// Moho's id of the entity keyed `id`.
     static u32 moho_id(EntityId id) { return id.moho(); }
@@ -672,8 +718,53 @@ private:
         std::vector<Bucket> buckets_;
     };
 
+    /// Open-addressed hash table of owned EntityPtrs (supporting pooled Projectiles).
+    class PooledEntityTable {
+    public:
+        PooledEntityTable();
+        ~PooledEntityTable();
+        PooledEntityTable(const PooledEntityTable&) = delete;
+        PooledEntityTable& operator=(const PooledEntityTable&) = delete;
+
+        Entity* find(EntityId id) const {
+            if (slots_.empty()) return nullptr;
+            const u64 key = id.key();
+            for (size_t i = home(key);; i = (i + 1) & mask_) {
+                const Slot& slot = slots_[i];
+                if (slot.key == key) return slot.entity.get();
+                if (slot.key == kEmpty) return nullptr;
+            }
+        }
+        bool contains(EntityId id) const { return find(id) != nullptr; }
+        void insert(EntityId id, EntityPtr entity);
+        EntityPtr take(EntityId id);
+        void clear();
+        size_t size() const { return live_; }
+
+    private:
+        static constexpr u64 kEmpty = 0;
+        static constexpr u64 kTombstone = ~u64{0};
+        struct Slot {
+            u64 key = kEmpty;
+            EntityPtr entity;
+        };
+        size_t home(u64 key) const {
+            return static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> shift_);
+        }
+        void rebuild(size_t capacity);
+
+        std::vector<Slot> slots_;
+        size_t mask_ = 0;
+        u32 shift_ = 64;
+        size_t used_ = 0;
+        size_t live_ = 0;
+    };
+
+    /// Declared BEFORE entities_ and graveyard_ so all pooled Projectiles are returned
+    /// before slabs are freed on destruction.
+    ProjectilePool projectile_pool_;
     /// Every live entity by its id: looked up, never walked (order_ is the order).
-    EntityTable entities_;
+    PooledEntityTable entities_;
     MohoIdTable live_by_moho_;
     size_t live_count_ = 0;
     LivePointerSet live_; ///< the registered entities, for holds()
@@ -714,7 +805,7 @@ private:
         Walking& operator=(const Walking&) = delete;
     };
     void compact();
-    std::vector<std::unique_ptr<Entity>> graveyard_; ///< see collect_garbage()
+    std::vector<EntityPtr> graveyard_; ///< see collect_garbage()
     std::deque<EntityId> deletion_queue_;
     std::vector<EntityId> walk_;
     UnregisterHook unregister_hook_;

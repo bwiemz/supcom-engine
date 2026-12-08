@@ -14,6 +14,8 @@
 
 #include "lauxlib.h"
 #include "lualib.h"
+#include "lobject.h"
+#include "lstate.h"
 
 /* OpenSupCom: the transcendental functions come from FDLIBM (osc_fdlibm.h),
 ** so a script's math.sin, math.pow or ^ gives the same bits on every platform
@@ -42,8 +44,15 @@
 #endif
 
 
+static inline lua_Number fast_checknum (lua_State *L, int idx) {
+  StkId o = L->base + (idx - 1);
+  if (o < L->top && ttisnumber(o)) return nvalue(o);
+  return luaL_checknumber(L, idx);
+}
+
 static int math_abs (lua_State *L) {
-  lua_pushnumber(L, fabs(luaL_checknumber(L, 1)));
+  setnvalue(L->top, lua_numfloat(fabs(fast_checknum(L, 1))));
+  L->top++;
   return 1;
 }
 
@@ -83,12 +92,14 @@ static int math_atan2 (lua_State *L) {
 }
 
 static int math_ceil (lua_State *L) {
-  lua_pushnumber(L, ceil(luaL_checknumber(L, 1)));
+  setnvalue(L->top, lua_numfloat(ceil(fast_checknum(L, 1))));
+  L->top++;
   return 1;
 }
 
 static int math_floor (lua_State *L) {
-  lua_pushnumber(L, floor(luaL_checknumber(L, 1)));
+  setnvalue(L->top, lua_numfloat(floor(fast_checknum(L, 1))));
+  L->top++;
   return 1;
 }
 
@@ -148,29 +159,31 @@ static int math_ldexp (lua_State *L) {
 
 
 static int math_min (lua_State *L) {
-  int n = lua_gettop(L);  /* number of arguments */
-  lua_Number dmin = luaL_checknumber(L, 1);
+  int n = cast(int, L->top - L->base);  /* number of arguments */
+  lua_Number dmin = fast_checknum(L, 1);
   int i;
-  for (i=2; i<=n; i++) {
-    lua_Number d = luaL_checknumber(L, i);
+  for (i = 2; i <= n; i++) {
+    lua_Number d = fast_checknum(L, i);
     if (d < dmin)
       dmin = d;
   }
-  lua_pushnumber(L, dmin);
+  setnvalue(L->top, lua_numfloat(dmin));
+  L->top++;
   return 1;
 }
 
 
 static int math_max (lua_State *L) {
-  int n = lua_gettop(L);  /* number of arguments */
-  lua_Number dmax = luaL_checknumber(L, 1);
+  int n = cast(int, L->top - L->base);  /* number of arguments */
+  lua_Number dmax = fast_checknum(L, 1);
   int i;
-  for (i=2; i<=n; i++) {
-    lua_Number d = luaL_checknumber(L, i);
+  for (i = 2; i <= n; i++) {
+    lua_Number d = fast_checknum(L, i);
     if (d > dmax)
       dmax = d;
   }
-  lua_pushnumber(L, dmax);
+  setnvalue(L->top, lua_numfloat(dmax));
+  L->top++;
   return 1;
 }
 

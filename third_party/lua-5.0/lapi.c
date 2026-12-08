@@ -933,9 +933,9 @@ LUA_API void lua_pushvec3 (lua_State *L, double x, double y, double z) {
   lua_lock(L);
   luaC_checkGC(L);
   t = luaH_new(L, 3, 0);
-  setnvalue(&t->array[0], cast(lua_Number, x));
-  setnvalue(&t->array[1], cast(lua_Number, y));
-  setnvalue(&t->array[2], cast(lua_Number, z));
+  setnvalue(&t->array[0], lua_numfloat(x));
+  setnvalue(&t->array[1], lua_numfloat(y));
+  setnvalue(&t->array[2], lua_numfloat(z));
   if (G(L)->vector_mt != NULL)
     t->metatable = G(L)->vector_mt;
   sethvalue(L->top, t);
@@ -949,6 +949,29 @@ static void *to_userdata_ptr (const TObject *o) {
   return NULL;
 }
 
+static inline const TObject *fast_getstr (const Table *t, const TString *key) {
+  if (t->lsizenode == 0) return &luaO_nilobject;
+  {
+    const Node *n = gnode(t, lmod(key->tsv.hash, sizenode(t)));
+    do {
+      if (ttisstring(gkey(n)) && tsvalue(gkey(n)) == key)
+        return gval(n);
+      n = n->next;
+    } while (n);
+  }
+  return &luaO_nilobject;
+}
+
+static inline const TObject *fast_index_acceptable (lua_State *L, int idx) {
+  if (idx == 1)
+    return (L->base < L->top) ? L->base : NULL;
+  if (idx > 0) {
+    StkId p = L->base + (idx - 1);
+    return (p < L->top) ? p : NULL;
+  }
+  return luaA_indexAcceptable(L, idx);
+}
+
 LUA_API unsigned int lua_get_cobject (lua_State *L, int idx, void **out_obj,
                                       uint64_t *out_sim_gen, void **out_cunit) {
   const TObject *o;
@@ -959,7 +982,7 @@ LUA_API unsigned int lua_get_cobject (lua_State *L, int idx, void **out_obj,
   if (out_sim_gen) *out_sim_gen = 0;
   if (out_cunit) *out_cunit = NULL;
   lua_lock(L);
-  o = luaA_indexAcceptable(L, idx);
+  o = fast_index_acceptable(L, idx);
   if (o == NULL || !ttistable(o)) {
     lua_unlock(L);
     return 0;
@@ -967,32 +990,32 @@ LUA_API unsigned int lua_get_cobject (lua_State *L, int idx, void **out_obj,
   t = hvalue(o);
   g = G(L);
   flags = LUA_COBJECT_TABLE;
+  if (t->lsizenode == 0) {
+    lua_unlock(L);
+    return flags;
+  }
+  if (g->cobj_key[0] == NULL) {
+    g->cobj_key[0] = luaS_newliteral(L, "_c_object");
+    g->cobj_key[1] = luaS_newliteral(L, "_c_unit");
+    g->cobj_key[2] = luaS_newliteral(L, "_c_sim_gen");
+  }
   if (out_obj != NULL) {
-    TString *k = g->cobj_key[0];
-    const TObject *v;
-    if (k == NULL) k = g->cobj_key[0] = luaS_newliteral(L, "_c_object");
-    v = luaH_getstr(t, k);
+    const TObject *v = fast_getstr(t, g->cobj_key[0]);
     if (ttislightuserdata(v) || ttisuserdata(v)) {
       *out_obj = to_userdata_ptr(v);
       flags |= LUA_COBJECT_OBJ;
     }
   }
   if (out_cunit != NULL) {
-    TString *k = g->cobj_key[1];
-    const TObject *v;
-    if (k == NULL) k = g->cobj_key[1] = luaS_newliteral(L, "_c_unit");
-    v = luaH_getstr(t, k);
+    const TObject *v = fast_getstr(t, g->cobj_key[1]);
     if (ttislightuserdata(v) || ttisuserdata(v)) {
       *out_cunit = to_userdata_ptr(v);
       flags |= LUA_COBJECT_CUNIT;
     }
   }
   if (out_sim_gen != NULL) {
-    TString *k = g->cobj_key[2];
-    const TObject *v;
+    const TObject *v = fast_getstr(t, g->cobj_key[2]);
     TObject n;
-    if (k == NULL) k = g->cobj_key[2] = luaS_newliteral(L, "_c_sim_gen");
-    v = luaH_getstr(t, k);
     if (ttisnumber(v)) {
       *out_sim_gen = cast(uint64_t, nvalue(v));
       flags |= LUA_COBJECT_SIMGEN;
@@ -1103,6 +1126,176 @@ LUA_API unsigned int lua_read_ui_layout (lua_State *L, int idx,
   }
   lua_unlock(L);
   return dirty_mask;
+}
+
+
+LUA_API int lua_get_effect_id (lua_State *L, int idx, uint32_t *out_id) {
+  const TObject *o;
+  global_State *g;
+  TString *key;
+  const TObject *v;
+  TObject tmp;
+  lua_lock(L);
+  o = fast_index_acceptable(L, idx);
+  if (o == NULL || !ttistable(o)) {
+    lua_unlock(L);
+    return 0;
+  }
+  g = G(L);
+  key = g->hostkey[LUA_HOSTKEY_EFFECT_ID];
+  if (key == NULL)
+    key = g->hostkey[LUA_HOSTKEY_EFFECT_ID] = luaS_newliteral(L, "_c_effect_id");
+  v = fast_getstr(hvalue(o), key);
+  if (ttisnumber(v)) {
+    *out_id = cast(uint32_t, nvalue(v));
+    lua_unlock(L);
+    return 1;
+  }
+  if ((v = luaV_tonumber(v, &tmp)) != NULL) {
+    *out_id = cast(uint32_t, nvalue(v));
+    lua_unlock(L);
+    return 1;
+  }
+  lua_unlock(L);
+  return 0;
+}
+
+
+LUA_API int lua_push_ieffect_fast (lua_State *L, uint32_t id) {
+  global_State *g;
+  TString *mt_key;
+  TString *id_key;
+  const TObject *mt_val;
+  Table *t;
+  TObject kobj;
+  TObject *slot;
+  lua_lock(L);
+  luaC_checkGC(L);
+  g = G(L);
+  mt_key = g->hostkey[LUA_HOSTKEY_EFFECT_MT];
+  if (mt_key == NULL)
+    mt_key = g->hostkey[LUA_HOSTKEY_EFFECT_MT] = luaS_newliteral(L, "__osc_ieffect_mt");
+  mt_val = fast_getstr(hvalue(registry(L)), mt_key);
+  if (!ttistable(mt_val)) {
+    lua_unlock(L);
+    return 0;
+  }
+  id_key = g->hostkey[LUA_HOSTKEY_EFFECT_ID];
+  if (id_key == NULL)
+    id_key = g->hostkey[LUA_HOSTKEY_EFFECT_ID] = luaS_newliteral(L, "_c_effect_id");
+  t = luaH_new(L, 0, 1);  /* 2 hash slots: fits _c_effect_id with 0 rehashes */
+  t->metatable = hvalue(mt_val);
+  setsvalue(&kobj, id_key);
+  slot = luaH_set(L, t, &kobj);
+  setnvalue(slot, cast(lua_Number, id));
+  sethvalue(L->top, t);
+  api_incr_top(L);
+  lua_unlock(L);
+  return 1;
+}
+
+
+LUA_API int lua_push_update_vec3_ref (lua_State *L, int ref,
+                                      double x, double y, double z) {
+  const TObject *v;
+  Table *t;
+  lua_lock(L);
+  v = luaH_getnum(hvalue(registry(L)), ref);
+  if (!ttistable(v)) {
+    lua_unlock(L);
+    return 0;
+  }
+  t = hvalue(v);
+  if (t->sizearray < 3 || isfrozen(t)) {
+    lua_unlock(L);
+    return 0;
+  }
+  setnvalue(&t->array[0], lua_numfloat(x));
+  setnvalue(&t->array[1], lua_numfloat(y));
+  setnvalue(&t->array[2], lua_numfloat(z));
+  sethvalue(L->top, t);
+  api_incr_top(L);
+  lua_unlock(L);
+  return 1;
+}
+
+
+LUA_API int lua_read_vec3 (lua_State *L, int idx, float out[3]) {
+  const TObject *o;
+  const Table *t;
+  lua_lock(L);
+  o = fast_index_acceptable(L, idx);
+  if (o != NULL && ttistable(o)) {
+    t = hvalue(o);
+    if (t->sizearray >= 3 &&
+        ttisnumber(&t->array[0]) &&
+        ttisnumber(&t->array[1]) &&
+        ttisnumber(&t->array[2])) {
+      out[0] = cast(float, nvalue(&t->array[0]));
+      out[1] = cast(float, nvalue(&t->array[1]));
+      out[2] = cast(float, nvalue(&t->array[2]));
+      lua_unlock(L);
+      return 1;
+    }
+  }
+  lua_unlock(L);
+  return 0;
+}
+
+
+LUA_API int lua_read_sound_table (lua_State *L, int idx,
+                                  const char **out_bank, size_t *out_bank_len,
+                                  const char **out_cue, size_t *out_cue_len,
+                                  const char **out_lod, size_t *out_lod_len) {
+  const TObject *o;
+  const Table *t;
+  global_State *g;
+  const TObject *v_bank;
+  const TObject *v_cue;
+  lua_lock(L);
+  o = fast_index_acceptable(L, idx);
+  if (o == NULL || !ttistable(o)) {
+    lua_unlock(L);
+    return 0;
+  }
+  t = hvalue(o);
+  if (t->lsizenode == 0) {
+    lua_unlock(L);
+    return 0;
+  }
+  g = G(L);
+  if (g->hostkey[LUA_HOSTKEY_SOUND_BANK] == NULL) {
+    g->hostkey[LUA_HOSTKEY_SOUND_BANK] = luaS_newliteral(L, "Bank");
+    g->hostkey[LUA_HOSTKEY_SOUND_CUE] = luaS_newliteral(L, "Cue");
+    g->hostkey[LUA_HOSTKEY_SOUND_LOD] = luaS_newliteral(L, "LodCutoff");
+  }
+  v_bank = fast_getstr(t, g->hostkey[LUA_HOSTKEY_SOUND_BANK]);
+  if (!ttisstring(v_bank)) {
+    lua_unlock(L);
+    return 0;
+  }
+  v_cue = fast_getstr(t, g->hostkey[LUA_HOSTKEY_SOUND_CUE]);
+  if (!ttisstring(v_cue)) {
+    lua_unlock(L);
+    return 0;
+  }
+  *out_bank = svalue(v_bank);
+  *out_bank_len = tsvalue(v_bank)->tsv.len;
+  *out_cue = svalue(v_cue);
+  *out_cue_len = tsvalue(v_cue)->tsv.len;
+  if (out_lod != NULL) {
+    const TObject *v_lod = fast_getstr(t, g->hostkey[LUA_HOSTKEY_SOUND_LOD]);
+    if (ttisstring(v_lod)) {
+      *out_lod = svalue(v_lod);
+      if (out_lod_len) *out_lod_len = tsvalue(v_lod)->tsv.len;
+    }
+    else {
+      *out_lod = "";
+      if (out_lod_len) *out_lod_len = 0;
+    }
+  }
+  lua_unlock(L);
+  return 1;
 }
 
 

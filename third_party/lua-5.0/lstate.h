@@ -117,6 +117,8 @@ typedef struct CallInfo {
 #define ci_func(ci)	(clvalue((ci)->base - 1))
 
 
+#define THREAD_POOL_MAX         128
+
 /*
 ** `global state', shared by all threads of this state
 */
@@ -152,15 +154,28 @@ typedef struct global_State {
   Node dummynode[1];  /* common node array for all empty tables */
   TString *tmname[TM_N];  /* array with tag-method names */
   Table *mt[NUM_TAGS + 1];  /* LuaPlus: per-type metatables (indexed by LUA_T* type) */
+
   /* OpenSupCom: the host's pointer (lua_sethostdata), its keys
      (lua_pushhostkey), cached metatables, and epochs (lhost.h) */
   void *hostdata;
   TString *hostkey[LUA_HOSTKEYS];
   TString *cobj_key[3];       /* "_c_object", "_c_unit", "_c_sim_gen" */
+  TString *meta_key;          /* "__metatable" (lazy-interned) */
+  TString *n_key;             /* "n" (lazy-interned for getn/setn) */
+  TString *next_key;          /* "next" (lazy-interned for TFORPREP/pairs) */
+  TString *type_names[NUM_TAGS + 1]; /* lazy-interned lua_typename strings */
+  lua_CFunction next_fn;      /* standard luaB_next for OP_TFORLOOP fast path */
   struct Table *vector_mt;    /* cached metatable for lua_pushvec3 */
   struct Table *category_mt;  /* registered metatable for category write epoch */
   uint64_t gc_epoch;
   uint64_t category_write_epoch;
+  /* OpenSupCom: recycled coroutine structs / default stacks / default CIs */
+  struct lua_State *thread_pool[THREAD_POOL_MAX];
+  int nthread_pool;
+  TObject *stack_pool[THREAD_POOL_MAX];
+  int nstack_pool;
+  CallInfo *ci_pool[THREAD_POOL_MAX];
+  int nci_pool;
 } global_State;
 
 
