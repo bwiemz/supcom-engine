@@ -486,14 +486,14 @@ private:
     class LivePointerSet {
     public:
         bool contains(const void* p) const noexcept {
-            const uintptr_t key = reinterpret_cast<uintptr_t>(p);
-            if (key <= kTombstone || slots_.empty()) return false;
+            if (!p || slots_.empty()) return false;
+            const void* tomb = tombstone();
             const size_t mask = slots_.size() - 1;
-            size_t slot = hash_slot(key);
+            size_t slot = hash_slot(p);
             for (;;) {
-                const uintptr_t v = slots_[slot];
-                if (v == key) return true;
-                if (v == kEmpty) return false;
+                const void* v = slots_[slot];
+                if (v == nullptr) return false;
+                if (v == p && v != tomb) return true;
                 slot = (slot + 1) & mask;
             }
         }
@@ -501,8 +501,7 @@ private:
         size_t size() const noexcept { return count_; }
 
         void insert(const void* p) {
-            const uintptr_t key = reinterpret_cast<uintptr_t>(p);
-            if (key <= kTombstone) return;
+            if (!p) return;
             if (slots_.empty() || (used_ + 1) * 2 > slots_.size()) {
                 const size_t next_cap =
                     slots_.empty()
@@ -510,19 +509,21 @@ private:
                         : ((count_ + 1) * 4 <= slots_.size() ? slots_.size() : slots_.size() * 2);
                 rehash(next_cap);
             }
+            const void* tomb = tombstone();
             const size_t mask = slots_.size() - 1;
-            size_t slot = hash_slot(key);
+            size_t slot = hash_slot(p);
             size_t first_tomb = slots_.size();
             for (;;) {
-                const uintptr_t v = slots_[slot];
-                if (v == key) return;
-                if (v == kTombstone) {
+                const void* v = slots_[slot];
+                if (v == tomb) {
                     if (first_tomb == slots_.size()) first_tomb = slot;
-                } else if (v == kEmpty) {
+                } else if (v == p) {
+                    return;
+                } else if (v == nullptr) {
                     if (first_tomb != slots_.size()) {
-                        slots_[first_tomb] = key;
+                        slots_[first_tomb] = p;
                     } else {
-                        slots_[slot] = key;
+                        slots_[slot] = p;
                         ++used_;
                     }
                     ++count_;
@@ -533,18 +534,18 @@ private:
         }
 
         void erase(const void* p) noexcept {
-            const uintptr_t key = reinterpret_cast<uintptr_t>(p);
-            if (key <= kTombstone || slots_.empty()) return;
+            if (!p || slots_.empty()) return;
+            const void* tomb = tombstone();
             const size_t mask = slots_.size() - 1;
-            size_t slot = hash_slot(key);
+            size_t slot = hash_slot(p);
             for (;;) {
-                const uintptr_t v = slots_[slot];
-                if (v == key) {
-                    slots_[slot] = kTombstone;
+                const void* v = slots_[slot];
+                if (v == nullptr) return;
+                if (v == p && v != tomb) {
+                    slots_[slot] = tomb;
                     --count_;
                     return;
                 }
-                if (v == kEmpty) return;
                 slot = (slot + 1) & mask;
             }
         }
@@ -555,31 +556,36 @@ private:
                 slots_.shrink_to_fit();
                 shift_ = 64;
             } else {
-                std::fill(slots_.begin(), slots_.end(), kEmpty);
+                std::fill(slots_.begin(), slots_.end(), nullptr);
             }
             count_ = 0;
             used_ = 0;
         }
 
     private:
-        static constexpr uintptr_t kEmpty = 0;
-        static constexpr uintptr_t kTombstone = 1;
         static constexpr u64 kFibMult = 11400714819323198485ull;
+        static const void* tombstone() noexcept {
+            static constexpr char kTombstoneTag = 0;
+            return &kTombstoneTag;
+        }
 
-        size_t hash_slot(uintptr_t key) const noexcept {
+        size_t hash_slot(const void* p) const noexcept {
+            const uintptr_t key = reinterpret_cast<uintptr_t>(p);
             return static_cast<size_t>((static_cast<u64>(key >> 3) * kFibMult) >> shift_);
         }
 
         void rehash(size_t cap) {
-            std::vector<uintptr_t> next(cap, kEmpty);
+            std::vector<const void*> next(cap, nullptr);
+            const void* tomb = tombstone();
             const u32 next_shift = static_cast<u32>(64 - std::countr_zero(cap));
             const size_t mask = cap - 1;
             size_t next_count = 0;
-            for (const uintptr_t v : slots_) {
-                if (v <= kTombstone) continue;
+            for (const void* v : slots_) {
+                if (v == nullptr || v == tomb) continue;
+                const uintptr_t key = reinterpret_cast<uintptr_t>(v);
                 size_t slot =
-                    static_cast<size_t>((static_cast<u64>(v >> 3) * kFibMult) >> next_shift);
-                while (next[slot] != kEmpty) {
+                    static_cast<size_t>((static_cast<u64>(key >> 3) * kFibMult) >> next_shift);
+                while (next[slot] != nullptr) {
                     slot = (slot + 1) & mask;
                 }
                 next[slot] = v;
@@ -591,7 +597,7 @@ private:
             used_ = next_count;
         }
 
-        std::vector<uintptr_t> slots_;
+        std::vector<const void*> slots_;
         u32 shift_ = 64;
         size_t count_ = 0;
         size_t used_ = 0;
