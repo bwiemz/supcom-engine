@@ -215,10 +215,11 @@ TEST_CASE("S5 inline recon_vis, blip_slot, painted_enabled_mask, and StateIO rou
 
         std::vector<osc::sim::EntityId> scouts;
         for (int i = 0; i < 24; ++i) {
+            const int row = i / 6;
             auto u = std::make_unique<osc::sim::Unit>();
             u->set_army(0);
             u->set_position({30.0f + static_cast<osc::f32>(i % 6) * 30.0f, 8.3f,
-                             30.0f + static_cast<osc::f32>(i / 6) * 40.0f});
+                             30.0f + static_cast<osc::f32>(row) * 40.0f});
             u->set_intel_radius("Vision", 24.0f);
             u->enable_intel("Vision");
             if (i % 3 == 0) {
@@ -229,10 +230,11 @@ TEST_CASE("S5 inline recon_vis, blip_slot, painted_enabled_mask, and StateIO rou
         }
         std::vector<osc::sim::EntityId> enemies;
         for (int i = 0; i < 280; ++i) {
+            const int row = i / 20;
             auto u = std::make_unique<osc::sim::Unit>();
             u->set_army(1);
             u->set_position({20.0f + static_cast<osc::f32>(i % 20) * 10.0f, 8.3f,
-                             20.0f + static_cast<osc::f32>(i / 20) * 14.0f});
+                             20.0f + static_cast<osc::f32>(row) * 14.0f});
             enemies.push_back(sim.entity_registry().register_entity(std::move(u)));
         }
 

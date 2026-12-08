@@ -2395,8 +2395,9 @@ TEST_CASE("S3 speculative parallel patrol and guard scans match forced-serial bi
         std::vector<Unit*> agents;
         std::vector<Unit*> enemies;
         for (int i = 0; i < 48; ++i) {
+            const int row = i / 8;
             const osc::f32 x = 24.0f + static_cast<osc::f32>(i % 8) * 28.0f;
-            const osc::f32 z = 24.0f + static_cast<osc::f32>(i / 8) * 34.0f;
+            const osc::f32 z = 24.0f + static_cast<osc::f32>(row) * 34.0f;
             Unit* u = walker(sim, x, z);
             arm(u);
             if (i % 2 == 0) {

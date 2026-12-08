@@ -273,8 +273,9 @@ TEST_CASE("S4b speculative parallel ballistic projectiles match forced-serial bi
         for (int i = 0; i < 64; ++i) {
             auto p = std::make_unique<Projectile>();
             p->set_army(0);
+            const int row = i / 12;
             const f32 z = 30.0f + static_cast<f32>(i % 12) * 12.0f;
-            p->set_position({50.0f + static_cast<f32>(i / 12) * 4.0f, 15.0f, z});
+            p->set_position({50.0f + static_cast<f32>(row) * 4.0f, 15.0f, z});
             p->velocity = {45.0f, -2.0f, 0.0f};
             p->ballistic_accel = -4.9f;
             p->acceleration = 2.0f;
