@@ -198,3 +198,32 @@ TEST_CASE("Raised-platform structure index tracks creation, mobility, and destru
     CHECK(u->raised_platform_candidates().empty());
     CHECK(u->ground_y(sim.terrain(), 64.0f, 64.5f) == kGround);
 }
+
+TEST_CASE("Overlapping raised-platform structures break ties in exact unit_cells_ order",
+          "[platforms]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    sim.build_spatial_grid();
+
+    // Decoy at slot 0 in cell (2, 2), then two co-located factories (simulating an in-place
+    // factory upgrade) with different deck heights.
+    Unit* decoy = tank(sim, 72.0f, 72.0f);
+    Unit* f1 = factory(sim, 64.0f, 64.0f);
+    Unit* f2 = factory(sim, 64.0f, 64.0f);
+    f2->set_raised_platforms(
+        {-1.1f, -1.6f, 0.8f, 1.1f, -1.6f, 0.8f, -1.1f, 1.9f, 0.8f, 1.1f, 1.9f, 0.8f});
+
+    // Destroying the decoy swap-pops f2 ahead of f1 in unit_cells_, while
+    // raised_platform_structures_ keeps f1 ahead of f2 in registry_seq_ order.
+    sim.entity_registry().destroy(*decoy);
+    sim.tick();
+    REQUIRE(sim.entity_registry().raised_platform_structures().size() == 2);
+    REQUIRE(sim.entity_registry().raised_platform_structures()[0] == f1);
+    REQUIRE(sim.entity_registry().raised_platform_structures()[1] == f2);
+
+    Unit* u = tank(sim, 64.0f, 64.5f);
+    sim.tick();
+    REQUIRE(u->raised_platform() == f2);
+    CHECK(u->ground_y(sim.terrain(), 64.0f, 64.5f) == Approx(kGround + 0.8f));
+}

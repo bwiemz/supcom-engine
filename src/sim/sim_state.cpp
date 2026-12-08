@@ -918,6 +918,26 @@ Entity::Walk SimState::step_entity(Entity& e, bool attached, SimContext& ctx) {
                             met.push_back(s->entity_id());
                         }
                     }
+                    // When two or more raised-platform structures overlap the same unit (e.g. an
+                    // in-place upgrading factory at identical coordinates),
+                    // Unit::find_raised_platform breaks exact distance ties by first-seen order in
+                    // unit_cells_. Re-collect via any_unit_collider in that rare case for bit-exact
+                    // parity.
+                    if (met.size() > 1) {
+                        met.clear();
+                        entity_registry_.any_unit_collider(
+                            box.centre.x - reach_x, box.centre.z - reach_z, box.centre.x + reach_x,
+                            box.centre.z + reach_z, [&](const Entity& ce) {
+                                if (&ce == &unit || ce.destroyed() || !ce.is_unit()) return false;
+                                const auto& cu = static_cast<const Unit&>(ce);
+                                if (cu.is_mobile() || !cu.has_raised_platforms()) return false;
+                                const auto shape = collision_box(ce);
+                                if (shape && box_contact(*shape, box)) {
+                                    met.push_back(ce.entity_id());
+                                }
+                                return false;
+                            });
+                    }
                 }
                 unit.set_raised_platform_candidates(std::move(met));
             }
