@@ -145,17 +145,23 @@ bool App::Window::frame() {
     update_title(dt);
     {
         PROFILE_ZONE("Frame::render");
-        render(frame_view, [&](bool drawn) {
-            if (!threaded) return;
-            // The UI's frame callbacks and events run their scripts, which
-            // may read the live sim: here, before its tick starts, not in
-            // the draw
-            if (drawn) renderer.run_ui_frame(ui_lua_state.raw(), &ui_registry);
-            // Every Lua-backed renderer preparation finishes before the next job.
-        });
+        render(
+            frame_view,
+            [&](bool drawn) {
+                if (!threaded) return;
+                // The UI's frame callbacks and events run their scripts, which
+                // may read the live sim: here, before its tick starts, not in
+                // the draw.
+                if (drawn) renderer.run_ui_frame(ui_lua_state.raw(), &ui_registry);
+            },
+            [&] {
+                // Phase A (prepare_live_and_ui) finished all live-sim and UI-script
+                // preparation; launch the sim thread now so it overlaps with GPU
+                // fence wait and Phase B (render_snapshot).
+                if (threaded) start_sim(session_dt);
+            });
     }
 
-    if (threaded) start_sim(session_dt);
     pace_play_for(frame_started);
 
     if (exit_requested()) {
@@ -908,10 +914,12 @@ void App::Window::update_input(double dt, const sim::FrameView& frame_view) {
 }
 
 void App::Window::render(const sim::FrameView& frame_view,
-                         const std::function<void(bool)>& before_draw) {
+                         const std::function<void(bool)>& before_prepare,
+                         const std::function<void()>& before_snapshot) {
     if (fast_match_in_game()) {
         if (fast_match_frames++ % kFastMatchDrawEvery != 0) {
-            before_draw(false);
+            before_prepare(false);
+            if (before_snapshot) before_snapshot();
             return;
         }
         ++fast_match_drawn;
@@ -950,21 +958,29 @@ void App::Window::render(const sim::FrameView& frame_view,
         renderer.set_command_preview(drag ? drag->command_id : 0,
                                      drag ? drag->at : osc::sim::Vector3{}, !drag || drag->valid,
                                      drag && drag->held);
-        // (from here the draw reads only the snapshots and what was set above)
-        before_draw(true);
-        renderer.render(frame_view, world_interp.history.events(), ghost ? &*ghost : nullptr,
-                        ui_lua_state.raw(), &ui_registry, sel.empty() ? nullptr : &sel);
+        // Phase A: run UI scripts and CPU-only live/UI preparation while sim is idle.
+        before_prepare(true);
+        renderer.prepare_live_and_ui(frame_view, world_interp.history.events(),
+                                     ghost ? &*ghost : nullptr, ui_lua_state.raw(), &ui_registry,
+                                     sel.empty() ? nullptr : &sel);
+        // Launch sim thread (if threaded) to overlap with GPU wait + Phase B.
+        if (before_snapshot) before_snapshot();
+        // Phase B: snapshot-only rendering & post-fence GPU uploads.
+        renderer.render_snapshot(frame_view, ghost ? &*ghost : nullptr, ui_lua_state.raw(),
+                                 &ui_registry, sel.empty() ? nullptr : &sel);
         if (bench)
             bench->after_frame(renderer, std::chrono::duration<osc::f64, std::milli>(
                                              std::chrono::steady_clock::now() - render_start)
                                              .count());
         if (tests) {
+            quiesce_sim();
             Frame frame{frame_view, renderer, input_handler};
             tests->frame_rendered(engine, frame);
         }
     } else {
         // No sim state (front-end/lobby) — render UI only
-        before_draw(true);
+        before_prepare(true);
+        if (before_snapshot) before_snapshot();
         renderer.render_ui_only(ui_lua_state.raw(), &ui_registry);
     }
 }

@@ -5,7 +5,11 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "app/sim_thread.hpp"
+#include "lua/lua_state.hpp"
 #include "lua/lua_thread_check.hpp"
+#include "renderer/render_scripts.hpp"
+#include "sim/sim_state.hpp"
+#include "sim/world_snapshot.hpp"
 
 extern "C" {
 #include <lua.h>
@@ -86,4 +90,129 @@ TEST_CASE("A watched Lua state used off its owner's thread is counted", "[simthr
     CHECK(osc::lua::lua_thread_violations() == after);
     osc::lua::watch_lua_state(nullptr, {});
     lua_close(L);
+}
+
+TEST_CASE("RenderScriptScope separates live-sim lock from UI-state blueprint reads",
+          "[simthread][renderer]") {
+    using osc::renderer::RenderScriptMode;
+    using osc::renderer::RenderScriptScope;
+
+    CHECK(RenderScriptScope::allowed());
+    CHECK(RenderScriptScope::ui_lua_allowed());
+    CHECK_FALSE(RenderScriptScope::live_sim_locked());
+    CHECK(RenderScriptScope::live_sim_scripts_allowed());
+
+    {
+        const RenderScriptScope snap(RenderScriptMode::SnapshotOnly);
+        CHECK(RenderScriptScope::allowed());
+        CHECK(RenderScriptScope::ui_lua_allowed());
+        CHECK(RenderScriptScope::live_sim_locked());
+        CHECK_FALSE(RenderScriptScope::live_sim_scripts_allowed());
+
+        {
+            const RenderScriptScope suspended(RenderScriptMode::Suspended);
+            CHECK_FALSE(RenderScriptScope::allowed());
+            CHECK_FALSE(RenderScriptScope::ui_lua_allowed());
+            CHECK(RenderScriptScope::live_sim_locked());
+            CHECK_FALSE(RenderScriptScope::live_sim_scripts_allowed());
+        }
+        // Restores SnapshotOnly cleanly.
+        CHECK(RenderScriptScope::ui_lua_allowed());
+        CHECK(RenderScriptScope::live_sim_locked());
+        CHECK_FALSE(RenderScriptScope::live_sim_scripts_allowed());
+    }
+
+    // Legacy bool constructor remains backward-compatible.
+    {
+        const RenderScriptScope busy(false);
+        CHECK_FALSE(RenderScriptScope::allowed());
+        CHECK_FALSE(RenderScriptScope::ui_lua_allowed());
+        CHECK(RenderScriptScope::live_sim_locked());
+        CHECK_FALSE(RenderScriptScope::live_sim_scripts_allowed());
+    }
+    CHECK(RenderScriptScope::allowed());
+    CHECK_FALSE(RenderScriptScope::live_sim_locked());
+    CHECK(RenderScriptScope::live_sim_scripts_allowed());
+}
+
+TEST_CASE("WorldEvents double-buffering loses zero events across overlapped SimThread frames",
+          "[simthread][events]") {
+    osc::lua::LuaState sim_lua;
+    osc::sim::SimState sim(sim_lua.raw(), nullptr);
+    osc::sim::WorldHistory history;
+    osc::app::SimThread sim_thread;
+
+    // Seed an initial published snapshot so FrameView is always valid.
+    history.capture(sim);
+
+    constexpr int kIterations = 120;
+    size_t total_deaths = 0;
+    size_t total_shakes = 0;
+    size_t total_follows = 0;
+    size_t total_sounds = 0;
+    osc::f32 death_x_sum = 0.0f;
+
+    osc::sim::WorldEvents frame_events;
+    for (int i = 1; i <= kIterations; ++i) {
+        // Phase A (sim idle): drain previously published front events into frame-local buffer.
+        history.take_render_events(frame_events);
+        total_sounds += history.events().sounds.size();
+        history.events().sounds.clear();
+
+        // Snapshot view for Phase B.
+        const osc::sim::FrameView view(&history.prev(), &history.cur(), 1.0f);
+        const osc::u32 seen_tick = view.cur() ? view.cur()->tick : 0;
+
+        // Launch SimThread to stage the next tick's events + world concurrently.
+        sim.set_ticking_elsewhere(true);
+        sim_thread.start([&, iter = i] {
+            sim.tick();
+            sim.add_death_event(static_cast<osc::f32>(iter), 1.0f, 2.0f, 3.0f, 0);
+            sim.add_camera_shake({static_cast<osc::f32>(iter), 0.0f, 10.0f, 2.0f, 0.5f});
+            sim.add_camera_follow({osc::sim::EntityId::of(static_cast<osc::u32>(iter), 1),
+                                   osc::sim::EntityId::of(static_cast<osc::u32>(iter + 1), 1),
+                                   1.0f});
+            sim.request_sound({"Bank", "Cue", "UnitMove_LodCutoff", {1.0f, 2.0f, 3.0f}, false, {}});
+            history.stage_events(sim);
+            history.stage_world(sim);
+        });
+
+        // Phase B (concurrent with SimThread): consume frame-local events and read FrameView.
+        if (i % 7 != 0) {
+            for (const auto& d : frame_events.deaths) {
+                ++total_deaths;
+                death_x_sum += d.x;
+            }
+            total_shakes += frame_events.shakes.size();
+            total_follows += frame_events.camera_follows.size();
+            frame_events.clear();
+        }
+        // On skipped frames (i % 7 == 0), frame_events stays populated for the next frame.
+        CHECK(view.cur() != nullptr);
+        CHECK(view.cur()->tick == seen_tick);
+
+        // Quiesce SimThread and publish staged snapshot + events to front buffer.
+        sim_thread.wait();
+        sim.set_ticking_elsewhere(false);
+        CHECK(history.publish());
+    }
+
+    // Drain final published frame.
+    history.take_render_events(frame_events);
+    total_sounds += history.events().sounds.size();
+    history.events().sounds.clear();
+    for (const auto& d : frame_events.deaths) {
+        ++total_deaths;
+        death_x_sum += d.x;
+    }
+    total_shakes += frame_events.shakes.size();
+    total_follows += frame_events.camera_follows.size();
+    frame_events.clear();
+
+    CHECK(total_deaths == static_cast<size_t>(kIterations));
+    CHECK(total_shakes == static_cast<size_t>(kIterations));
+    CHECK(total_follows == static_cast<size_t>(kIterations));
+    CHECK(total_sounds == static_cast<size_t>(kIterations));
+    const osc::f32 expected_sum = static_cast<osc::f32>(kIterations * (kIterations + 1)) * 0.5f;
+    CHECK(death_x_sum == expected_sum);
 }

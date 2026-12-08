@@ -964,6 +964,32 @@ void WorldHistory::stage_events(const SimState& sim) {
             {sim.tick_count(), r.bank, r.cue, r.lod_cutoff, r.pos, r.underwater, r.entity_id});
 }
 
+namespace {
+template <typename T> void drain_vector(std::vector<T>& to, std::vector<T>& from) {
+    if (from.empty()) return;
+    if (to.empty()) {
+        to.swap(from);
+        return;
+    }
+    to.insert(to.end(), std::make_move_iterator(from.begin()), std::make_move_iterator(from.end()));
+    from.clear();
+}
+} // namespace
+
+void WorldEvents::append_from(WorldEvents& src) {
+    if (&src == this) return;
+    append_render_from(src);
+    drain_vector(sounds, src.sounds);
+}
+
+void WorldEvents::append_render_from(WorldEvents& src) {
+    if (&src == this) return;
+    drain_vector(deaths, src.deaths);
+    drain_vector(shakes, src.shakes);
+    drain_vector(camera_follows, src.camera_follows);
+    drain_vector(intel_flushes, src.intel_flushes);
+}
+
 bool WorldHistory::publish() {
     if (!staged_ready_) return false;
     const int freed = older_;
@@ -973,16 +999,7 @@ bool WorldHistory::publish() {
     staged_ = freed;
     staged_ready_ = false;
     ++captured_;
-    const auto take = [](auto& to, auto& from) {
-        to.insert(to.end(), std::make_move_iterator(from.begin()),
-                  std::make_move_iterator(from.end()));
-        from.clear();
-    };
-    take(events_.deaths, staged_events_.deaths);
-    take(events_.shakes, staged_events_.shakes);
-    take(events_.camera_follows, staged_events_.camera_follows);
-    take(events_.intel_flushes, staged_events_.intel_flushes);
-    take(events_.sounds, staged_events_.sounds);
+    events_.append_from(staged_events_);
     return true;
 }
 

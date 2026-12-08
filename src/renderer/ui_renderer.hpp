@@ -12,6 +12,7 @@
 #include <vulkan/vulkan.h>
 
 #include <functional>
+#include <optional>
 #include <vector>
 
 struct lua_State;
@@ -76,13 +77,28 @@ public:
     void set_scale(f32 scale) { scale_ = scale; }
     void init(VkDevice device, VmaAllocator allocator);
 
-    /// Walk all controls, read LazyVar positions from Lua, build quad list.
+    /// Walk all controls, read LazyVar positions from Lua, build quad list,
+    /// and upload into the active frame slot.
     /// A shown minimap WorldView is filled by `minimap` (if given).
     void update(lua_State* L, const ui::UIControlRegistry& registry,
                 TextureCache& tex_cache, FontCache& font_cache,
                 u32 viewport_w, u32 viewport_h,
                 f32 mouse_x = 0, f32 mouse_y = 0,
                 const WorldViewPainter& minimap = {});
+
+    /// Phase A (CPU-only, before GPU fence / before SimThread starts):
+    /// walk the UI control tree, evaluate LazyVars from Lua, collect control quads,
+    /// cursor quad, main world views, and pending minimap placements without touching
+    /// any per-frame GPU slot buffer or overwriting the last finalized frame's quads.
+    void collect_ui(lua_State* L, const ui::UIControlRegistry& registry, TextureCache& tex_cache,
+                    FontCache& font_cache, u32 viewport_w, u32 viewport_h, f32 mouse_x = 0,
+                    f32 mouse_y = 0);
+
+    /// Phase B (post-fence, after `set_frame_index(fi)` and `MovieTextures::prepare`):
+    /// paint deferred minimap WorldViews, resolve movie descriptors, apply world-view
+    /// occlusion and depth sorting, and upload instances into slot `fi_`.
+    void finish_and_upload(const ui::UIControlRegistry& registry,
+                           const WorldViewPainter& minimap = {});
 
     /// Upload the previously prepared quads for this frame slot, without evaluating Lua.
     void reuse_frame();
@@ -108,6 +124,9 @@ public:
 
     u32 quad_count() const { return quad_count_; }
     u32 instance_capacity() const { return instance_capacity_[fi_]; }
+    bool has_staged_ui() const { return has_staged_ui_; }
+    size_t staged_quad_count() const { return staged_quads_.size(); }
+    size_t pending_minimap_count() const { return pending_minimaps_.size(); }
 
     /// Initial per-slot quad buffer capacity (grows dynamically when exceeded).
     static constexpr u32 MAX_UI_QUADS = 8192;
@@ -175,10 +194,22 @@ private:
         const ui::UIControl* movie = nullptr; ///< the movie whose frame this is
         bool control = true;                  ///< a control's own: SetUIControlsAlpha scales it
     };
+    struct PendingMinimap {
+        const ui::WorldView* view = nullptr;
+        ui::ControlRect rect{};
+        ClipRect clip{};
+        f32 depth = 0.0f;
+        size_t insert_index = 0;
+    };
     bool draw_cursor_ = true;
     f32 scale_ = 1.0f;
     f32 controls_alpha_ = 1.0f;
     std::vector<QuadEntry> quads_;
+    std::vector<QuadEntry> staged_quads_;
+    std::vector<PendingMinimap> pending_minimaps_;
+    std::optional<QuadEntry> collected_cursor_;
+    bool has_staged_ui_ = false;
+    bool has_staged_movies_ = false;
     const WorldViewPainter* minimap_painter_ = nullptr; // during update()
     const MovieTextures* movies_ = nullptr;
     std::vector<UIQuad> painted_; // scratch for world view content

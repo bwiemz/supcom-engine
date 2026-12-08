@@ -133,7 +133,7 @@ EmitterBlueprintData parse(lua_State* L, int t) {
 
 const EmitterBlueprintData* EmitterBlueprintCache::get(const std::string& path, lua_State* L) {
     if (auto it = cache_.find(path); it != cache_.end()) return &it->second;
-    if (path.empty() || failed_.count(path) || !RenderScriptScope::allowed()) return nullptr;
+    if (path.empty() || failed_.count(path) || !RenderScriptScope::ui_lua_allowed()) return nullptr;
     EmitterBlueprintData data;
     if (!read_effect_blueprint(store_, L, path, blueprints::BlueprintType::Emitter,
                                [&data](lua_State* S, int t) { data = parse(S, t); })) {
