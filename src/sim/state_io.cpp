@@ -26,7 +26,7 @@ namespace osc::sim {
 namespace {
 
 constexpr char kMagic[8] = {'O', 'S', 'C', 'S', 'I', 'M', '0', '1'};
-constexpr u32 kVersion = 138; // 2: entities' wanted loops (M216b);
+constexpr u32 kVersion = 139; // 2: entities' wanted loops (M216b);
                               // 3: emitter overrides (M214d);
                               // 4: jammers' fake blips (M215e); 5: intel handles (M215g);
                               // 6: weapons' lead physics;
@@ -188,6 +188,7 @@ constexpr u32 kVersion = 138; // 2: entities' wanted loops (M216b);
                               // 136: a unit's velocity a tick; TurnRate, TurnFacingRate in degrees
                               // 137: a mobile build's Building state, kept as its site moves
                               // 138: the players' orders not yet deleted; no lost work's beat
+                              // 139: weapons' IgnoreIfDisabled
 
 
 // Past any game's ids (entities_ is indexed by id: a late game's runs to a

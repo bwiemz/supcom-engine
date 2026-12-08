@@ -717,6 +717,7 @@ void StateIO::save(StateWriter& w, const Weapon& wp) {
     save(w, wp.restrict_only_allow);
     w.b(wp.above_water_targets_only);
     w.b(wp.below_water_targets_only);
+    w.b(wp.ignore_if_disabled);
     w.b(wp.yaw_only_on_target);
     w.b(wp.aims_straight_on_disable);
     w.b(wp.above_water_fire_only);
@@ -818,6 +819,7 @@ void StateIO::load(StateReader& r, Weapon& wp) {
     load(r, wp.restrict_only_allow);
     wp.above_water_targets_only = r.b();
     wp.below_water_targets_only = r.b();
+    wp.ignore_if_disabled = r.b();
     wp.yaw_only_on_target = r.b();
     wp.aims_straight_on_disable = r.b();
     wp.above_water_fire_only = r.b();

@@ -695,6 +695,9 @@ bool Weapon::can_pick(const Unit& owner, const Entity& target, const SimState* s
 }
 
 bool Weapon::can_attack(const Entity& target, const SimState* sim, SimRandom* rng) const {
+    // Moho's UnitWeapon::CanAttackTarget (faf-re UnitWeapon.cpp 0x006D5720) asks this first:
+    // a weapon switched off counts for nothing only if its blueprint says so.
+    if (ignore_if_disabled && !enabled) return false;
     if (target.is_unit()) {
         const auto& unit = static_cast<const Unit&>(target);
         if (fire_target_layer_caps != 0xFF &&

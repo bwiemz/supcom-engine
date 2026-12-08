@@ -1729,6 +1729,34 @@ TEST_CASE("A plain attack goes on while a weapon's layers take its target", "[at
     }
 }
 
+TEST_CASE("A switched-off IgnoreIfDisabled weapon doesn't keep a plain attack going",
+          "[attack][lua]") {
+    // Moho's UnitWeapon::CanAttackTarget (faf-re UnitWeapon.cpp 0x006D5720) first passes over a
+    // switched-off weapon whose blueprint has IgnoreIfDisabled: the Ferret above, its land gun so
+    // marked, has no weapon for a land target, and its plain attack is given up.
+    FormAttackWorld w;
+    Unit* off = w.tank(10.0f, 10.0f, 20.0f);
+    off->weapons().front()->fire_target_layer_caps = osc::sim::parse_layer_caps("Air");
+    auto land_gun = std::make_unique<osc::sim::Weapon>();
+    land_gun->target_priorities = {osc::sim::parse_category_list("ALLUNITS")};
+    land_gun->max_range = 20.0f;
+    land_gun->fire_target_layer_caps = osc::sim::parse_layer_caps("Land");
+    land_gun->enabled = false;
+    land_gun->ignore_if_disabled = true;
+    osc::sim::Weapon& gun = *land_gun;
+    off->add_weapon(std::move(land_gun));
+    const Unit* enemy = still(w.sim, 1, 60.0f, 4.0f);
+    CHECK_FALSE(gun.can_attack(*enemy, &w.sim));
+    gun.enabled = true;
+    CHECK(gun.can_attack(*enemy, &w.sim));
+    gun.enabled = false;
+    w.global("off", off);
+    w.global("enemy", enemy);
+    w.run("IssueAttack({off}, enemy)");
+    for (int i = 0; i < 3; ++i) w.sim.tick();
+    CHECK(off->command_queue().empty());
+}
+
 TEST_CASE("A FormAttack's unit with no weapon that can hit its target keeps its slot",
           "[attack][lua][formation]") {
     // FormAttack's task is made with +0x8D set (0x5F92A0 passes 1), so
