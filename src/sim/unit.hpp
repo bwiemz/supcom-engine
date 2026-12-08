@@ -2357,19 +2357,19 @@ private:
             owner_->on_commands_clearing();
             q_.clear();
         }
-        iterator insert(const_iterator pos, const UnitCommand& cmd) {
+        iterator insert(const const_iterator& pos, const UnitCommand& cmd) {
             const bool at_front = (pos == q_.cbegin());
             iterator it = q_.insert(pos, cmd);
             owner_->on_command_added(*it, at_front);
             return it;
         }
-        iterator insert(const_iterator pos, UnitCommand&& cmd) {
+        iterator insert(const const_iterator& pos, UnitCommand&& cmd) {
             const bool at_front = (pos == q_.cbegin());
             iterator it = q_.insert(pos, std::move(cmd));
             owner_->on_command_added(*it, at_front);
             return it;
         }
-        iterator erase(const_iterator pos) {
+        iterator erase(const const_iterator& pos) {
             const bool at_front = (pos == q_.cbegin());
             const u32 id = pos->command_id;
             const CommandType type = pos->type;

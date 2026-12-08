@@ -258,10 +258,10 @@ void RuntimeDecalRenderer::gather(const TerrainMesh& mesh, TextureCache& texture
             const u32 old_first = g.first_index;
             g.first_index = static_cast<u32>(scratch_indices_.size());
             if (g.index_count > 0) {
-                scratch_indices_.insert(scratch_indices_.end(),
-                                        indices_.begin() + static_cast<std::ptrdiff_t>(old_first),
-                                        indices_.begin() +
-                                            static_cast<std::ptrdiff_t>(old_first + g.index_count));
+                const auto begin_off = static_cast<std::ptrdiff_t>(old_first);
+                const auto end_off = begin_off + static_cast<std::ptrdiff_t>(g.index_count);
+                scratch_indices_.insert(scratch_indices_.end(), indices_.begin() + begin_off,
+                                        indices_.begin() + end_off);
             }
             scratch_gathered_.push_back(g);
             oi = match + 1;
