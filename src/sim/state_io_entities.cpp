@@ -137,20 +137,6 @@ CollisionShape load_shape(StateReader& r) {
     return s;
 }
 
-// A manipulator's kind, in the stream.
-enum class ManipKind : u8 {
-    Rotate = 1,
-    Anim,
-    Slide,
-    Aim,
-    Slaver,
-    CollisionDetector,
-    FootPlant,
-    Storage,
-    Thrust,
-    BoneEntity,
-};
-
 } // namespace
 
 // ---------------------------------------------------------------- Entity
@@ -870,20 +856,9 @@ void StateIO::load(StateReader& r, Weapon& wp) {
 
 void StateIO::save(StateWriter& w, const Manipulator& m) {
     w.tag("MANP");
-    ManipKind kind{};
-    if (dynamic_cast<const RotateManipulator*>(&m)) kind = ManipKind::Rotate;
-    else if (dynamic_cast<const AnimManipulator*>(&m)) kind = ManipKind::Anim;
-    else if (dynamic_cast<const SlideManipulator*>(&m)) kind = ManipKind::Slide;
-    else if (dynamic_cast<const AimManipulator*>(&m)) kind = ManipKind::Aim;
-    else if (dynamic_cast<const SlaverManipulator*>(&m)) kind = ManipKind::Slaver;
-    else if (dynamic_cast<const CollisionDetectorManipulator*>(&m))
-        kind = ManipKind::CollisionDetector;
-    else if (dynamic_cast<const FootPlantManipulator*>(&m)) kind = ManipKind::FootPlant;
-    else if (dynamic_cast<const StorageManipulator*>(&m)) kind = ManipKind::Storage;
-    else if (dynamic_cast<const ThrustManipulator*>(&m)) kind = ManipKind::Thrust;
-    else if (dynamic_cast<const BoneEntityManipulator*>(&m)) kind = ManipKind::BoneEntity;
+    const Manipulator::Kind kind = m.kind_;
     enum8(w, kind);
-    // Waitable, then Manipulator (owner_: the unit loading it)
+    // Waitable, then Manipulator (owner_: the unit loading it; kind_: written above)
     w.i32v(m.waiting_thread_ref_);
     w.u64v(m.waiting_thread_serial_);
     w.i32v(m.bone_index_);
@@ -892,7 +867,7 @@ void StateIO::save(StateWriter& w, const Manipulator& m) {
     w.b(m.destroyed_);
     w.i32v(m.lua_table_ref_);
     switch (kind) {
-    case ManipKind::Rotate: {
+    case Manipulator::Kind::Rotate: {
         const auto& x = static_cast<const RotateManipulator&>(m);
         w.u8v(static_cast<u8>(x.axis_));
         w.f32v(x.current_angle_);
@@ -905,7 +880,7 @@ void StateIO::save(StateWriter& w, const Manipulator& m) {
         w.b(x.spin_down_);
         break;
     }
-    case ManipKind::Anim: {
+    case Manipulator::Kind::Anim: {
         const auto& x = static_cast<const AnimManipulator&>(m);
         w.str(x.current_anim_);
         w.f32v(x.rate_);
@@ -929,7 +904,7 @@ void StateIO::save(StateWriter& w, const Manipulator& m) {
         // frame_world_: scratch
         break;
     }
-    case ManipKind::Slide: {
+    case Manipulator::Kind::Slide: {
         const auto& x = static_cast<const SlideManipulator&>(m);
         w.vec3(x.current_);
         w.vec3(x.goal_);
@@ -938,7 +913,7 @@ void StateIO::save(StateWriter& w, const Manipulator& m) {
         w.b(x.world_units_);
         break;
     }
-    case ManipKind::Aim: {
+    case Manipulator::Kind::Aim: {
         const auto& x = static_cast<const AimManipulator&>(m);
         w.i32v(x.yaw_bone_);
         w.i32v(x.pitch_bone_);
@@ -971,7 +946,7 @@ void StateIO::save(StateWriter& w, const Manipulator& m) {
         w.b(x.aims_straight_on_disable_);
         break;
     }
-    case ManipKind::Slaver: {
+    case Manipulator::Kind::Slaver: {
         const auto& x = static_cast<const SlaverManipulator&>(m);
         w.i32v(x.slave_bone_);
         w.i32v(x.master_bone_);
@@ -981,7 +956,7 @@ void StateIO::save(StateWriter& w, const Manipulator& m) {
         w.b(x.at_goal_);
         break;
     }
-    case ManipKind::CollisionDetector: {
+    case Manipulator::Kind::CollisionDetector: {
         const auto& x = static_cast<const CollisionDetectorManipulator&>(m);
         w.size(x.watched_.size());
         for (const auto& watch : x.watched_) {
@@ -992,7 +967,7 @@ void StateIO::save(StateWriter& w, const Manipulator& m) {
         w.b(x.terrain_check_);
         break;
     }
-    case ManipKind::FootPlant: {
+    case Manipulator::Kind::FootPlant: {
         const auto& x = static_cast<const FootPlantManipulator&>(m);
         w.i32v(x.foot_bone_);
         w.i32v(x.knee_bone_);
@@ -1001,7 +976,7 @@ void StateIO::save(StateWriter& w, const Manipulator& m) {
         w.f32v(x.max_foot_fall_);
         break;
     }
-    case ManipKind::Storage: {
+    case Manipulator::Kind::Storage: {
         const auto& x = static_cast<const StorageManipulator&>(m); // sim_: the loading sim
         w.b(x.mass_);
         w.vec3(x.empty_);
@@ -1009,7 +984,7 @@ void StateIO::save(StateWriter& w, const Manipulator& m) {
         w.vec3(x.current_);
         break;
     }
-    case ManipKind::Thrust: {
+    case Manipulator::Kind::Thrust: {
         const auto& x = static_cast<const ThrustManipulator&>(m);
         w.vec3(x.cap_min_);
         w.vec3(x.cap_max_);
@@ -1022,7 +997,7 @@ void StateIO::save(StateWriter& w, const Manipulator& m) {
         w.b(x.has_last_velocity_);
         break;
     }
-    case ManipKind::BoneEntity: {
+    case Manipulator::Kind::BoneEntity: {
         const auto& x = static_cast<const BoneEntityManipulator&>(m); // sim_: the loading sim
         w.id(x.target_id_);
         w.i32v(x.target_bone_);
@@ -1033,7 +1008,7 @@ void StateIO::save(StateWriter& w, const Manipulator& m) {
 
 std::unique_ptr<Manipulator> StateIO::load_manipulator(StateReader& r, Unit& owner, SimState& sim) {
     r.tag("MANP");
-    const auto kind = enum8<ManipKind>(r);
+    const auto kind = enum8<Manipulator::Kind>(r);
     const int waiting_ref = r.i32v();
     const u64 waiting_serial = r.u64v();
     const i32 bone = r.i32v();
@@ -1043,7 +1018,7 @@ std::unique_ptr<Manipulator> StateIO::load_manipulator(StateReader& r, Unit& own
     const int table_ref = r.i32v();
     std::unique_ptr<Manipulator> m;
     switch (kind) {
-    case ManipKind::Rotate: {
+    case Manipulator::Kind::Rotate: {
         auto x = std::make_unique<RotateManipulator>();
         x->axis_ = static_cast<char>(r.u8v());
         x->current_angle_ = r.f32v();
@@ -1057,7 +1032,7 @@ std::unique_ptr<Manipulator> StateIO::load_manipulator(StateReader& r, Unit& own
         m = std::move(x);
         break;
     }
-    case ManipKind::Anim: {
+    case Manipulator::Kind::Anim: {
         auto x = std::make_unique<AnimManipulator>();
         x->current_anim_ = r.str();
         x->rate_ = r.f32v();
@@ -1083,7 +1058,7 @@ std::unique_ptr<Manipulator> StateIO::load_manipulator(StateReader& r, Unit& own
         m = std::move(x);
         break;
     }
-    case ManipKind::Slide: {
+    case Manipulator::Kind::Slide: {
         auto x = std::make_unique<SlideManipulator>();
         x->current_ = r.vec3();
         x->goal_ = r.vec3();
@@ -1093,7 +1068,7 @@ std::unique_ptr<Manipulator> StateIO::load_manipulator(StateReader& r, Unit& own
         m = std::move(x);
         break;
     }
-    case ManipKind::Aim: {
+    case Manipulator::Kind::Aim: {
         auto x = std::make_unique<AimManipulator>();
         x->yaw_bone_ = r.i32v();
         x->pitch_bone_ = r.i32v();
@@ -1127,7 +1102,7 @@ std::unique_ptr<Manipulator> StateIO::load_manipulator(StateReader& r, Unit& own
         m = std::move(x);
         break;
     }
-    case ManipKind::Slaver: {
+    case Manipulator::Kind::Slaver: {
         auto x = std::make_unique<SlaverManipulator>();
         x->slave_bone_ = r.i32v();
         x->master_bone_ = r.i32v();
@@ -1138,7 +1113,7 @@ std::unique_ptr<Manipulator> StateIO::load_manipulator(StateReader& r, Unit& own
         m = std::move(x);
         break;
     }
-    case ManipKind::CollisionDetector: {
+    case Manipulator::Kind::CollisionDetector: {
         auto x = std::make_unique<CollisionDetectorManipulator>();
         x->watched_.resize(r.size(6));
         for (auto& watch : x->watched_) {
@@ -1150,7 +1125,7 @@ std::unique_ptr<Manipulator> StateIO::load_manipulator(StateReader& r, Unit& own
         m = std::move(x);
         break;
     }
-    case ManipKind::FootPlant: {
+    case Manipulator::Kind::FootPlant: {
         auto x = std::make_unique<FootPlantManipulator>();
         x->foot_bone_ = r.i32v();
         x->knee_bone_ = r.i32v();
@@ -1160,7 +1135,7 @@ std::unique_ptr<Manipulator> StateIO::load_manipulator(StateReader& r, Unit& own
         m = std::move(x);
         break;
     }
-    case ManipKind::Storage: {
+    case Manipulator::Kind::Storage: {
         const bool mass = r.b();
         const Vector3 empty = r.vec3();
         const Vector3 full = r.vec3();
@@ -1169,7 +1144,7 @@ std::unique_ptr<Manipulator> StateIO::load_manipulator(StateReader& r, Unit& own
         m = std::move(x);
         break;
     }
-    case ManipKind::Thrust: {
+    case Manipulator::Kind::Thrust: {
         auto x = std::make_unique<ThrustManipulator>();
         x->cap_min_ = r.vec3();
         x->cap_max_ = r.vec3();
@@ -1183,7 +1158,7 @@ std::unique_ptr<Manipulator> StateIO::load_manipulator(StateReader& r, Unit& own
         m = std::move(x);
         break;
     }
-    case ManipKind::BoneEntity: {
+    case Manipulator::Kind::BoneEntity: {
         const EntityId target = r.id();
         const i32 target_bone = r.i32v();
         m = std::make_unique<BoneEntityManipulator>(&sim, target, target_bone);
@@ -1441,7 +1416,6 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     }
     w.f32v(u.shield_ratio_);
     save_i32_set(w, u.hidden_bones_);
-    // animated_bone_matrices_: the renderer's, from pose_
     {
         // intel_states_cache_, intel_states_cache_dirty_: derived view over intel_radii_,
         // intel_present_mask_, intel_enabled_mask_, custom_intel_states_.
@@ -1487,7 +1461,10 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     save_poses(w, u.pose_);
     save_poses(w, u.pose_locals_.local);
     save_bytes(w, u.pose_locals_.model_space);
-    // pose_order_, pose_locals_.changed: update_pose's scratch
+    // pose_order_, pose_locals_.changed, pose_bone_data_, pose_dirty_, pose_order_dirty_,
+    // has_builder_arm_, has_collision_detector_, has_slaver_, has_aim_manipulator_,
+    // has_always_active_pose_: update_pose's scratch and manipulator capability caches rebuilt on
+    // load.
     w.ids(u.cargo_ids_);
     w.i32v(u.storage_slots_);
     w.ids(u.stored_ids_);
@@ -2016,6 +1993,11 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.pose_ = load_poses(r);
     u.pose_locals_.local = load_poses(r);
     u.pose_locals_.model_space = load_bytes(r);
+    u.pose_order_.clear();
+    u.rebuild_manipulator_flags();
+    u.pose_order_dirty_ = true;
+    u.pose_dirty_ = true;
+    u.pose_bone_data_ = nullptr;
     u.cargo_ids_ = r.ids();
     u.storage_slots_ = r.i32v();
     u.stored_ids_ = r.ids();
@@ -2051,8 +2033,6 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     // Its skeleton, as creation gave it (the bone cache, by blueprint)
     if (auto* bones = sim.bone_cache())
         u.set_bone_data(bones->get(u.blueprint_id(), sim.lua_state()));
-    u.animated_bone_matrices_.clear();
-    u.init_animated_bones();
     u.transport_slots_.reset();
     if (r.b()) {
         if (!u.bone_data()) {
@@ -2267,7 +2247,6 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
         cb.func_ref = r.i32v();
         cb.cat_ref = r.i32v();
     }
-    u.refresh_bone_matrices();
     // EntityRegistry's derived unit indexes (command_holders_, command_holders_dirty_,
     // next_command_holder_version_, favors_water_epoch_, captors_by_target_, captors_dirty_,
     // staging_platforms_, staging_platforms_dirty_, raised_platform_structures_,

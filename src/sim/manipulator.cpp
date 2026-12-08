@@ -14,8 +14,70 @@
 namespace osc::sim {
 
 // ---------------------------------------------------------------------------
+// Manipulator
+// ---------------------------------------------------------------------------
+
+void Manipulator::mark_owner_pose_dirty() {
+    if (owner_) {
+        owner_->mark_pose_dirty();
+    }
+}
+
+void Manipulator::set_bone_index(i32 b) {
+    if (bone_index_ != b) {
+        bone_index_ = b;
+        mark_owner_pose_dirty();
+    }
+}
+
+void Manipulator::set_precedence(i32 p) {
+    if (precedence_ != p) {
+        precedence_ = p;
+        if (owner_) {
+            owner_->mark_pose_order_dirty();
+            owner_->mark_pose_dirty();
+        }
+    }
+}
+
+void Manipulator::set_enabled(bool e) {
+    if (enabled_ != e) {
+        enabled_ = e;
+        if (owner_) {
+            owner_->rebuild_manipulator_flags();
+            owner_->mark_pose_order_dirty();
+            owner_->mark_pose_dirty();
+        }
+    }
+}
+
+void Manipulator::mark_destroyed() {
+    if (!destroyed_) {
+        destroyed_ = true;
+        if (owner_) {
+            owner_->mark_pose_order_dirty();
+            owner_->mark_pose_dirty();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // RotateManipulator
 // ---------------------------------------------------------------------------
+
+void RotateManipulator::set_axis(char a) {
+    if (axis_ != a) {
+        axis_ = a;
+        mark_owner_pose_dirty();
+    }
+}
+
+void RotateManipulator::set_current_angle(f32 angle) {
+    if (current_angle_ != angle) {
+        current_angle_ = angle;
+        mark_owner_pose_dirty();
+    }
+}
 
 void RotateManipulator::set_goal(f32 angle) {
     goal_angle_ = angle;
@@ -27,6 +89,7 @@ void RotateManipulator::clear_goal() {
 }
 
 void RotateManipulator::tick(f32 dt) {
+    const f32 prev_angle = current_angle_;
     if (has_goal_) {
         // Goal mode: move current_angle toward goal_angle at speed_ deg/s
         // using shortest-arc rotation
@@ -37,13 +100,13 @@ void RotateManipulator::tick(f32 dt) {
         while (diff < -180.0f) diff += 360.0f;
         if (std::abs(diff) < 0.01f) {
             current_angle_ = goal_angle_;
-            return;
-        }
-        f32 step = speed_ * dt;
-        if (std::abs(diff) <= step) {
-            current_angle_ = goal_angle_;
         } else {
-            current_angle_ += (diff > 0 ? step : -step);
+            f32 step = speed_ * dt;
+            if (std::abs(diff) <= step) {
+                current_angle_ = goal_angle_;
+            } else {
+                current_angle_ += (diff > 0 ? step : -step);
+            }
         }
     } else {
         // Continuous mode: accelerate current_speed toward target_speed
@@ -65,6 +128,9 @@ void RotateManipulator::tick(f32 dt) {
         if (current_angle_ > 36000.0f || current_angle_ < -36000.0f) {
             current_angle_ = std::fmod(current_angle_, 360.0f);
         }
+    }
+    if (current_angle_ != prev_angle) {
+        mark_owner_pose_dirty();
     }
 }
 
@@ -126,11 +192,13 @@ void AnimManipulator::play_anim(const std::string& anim, bool loop,
         }
     }
     update_signal();
+    mark_owner_pose_dirty();
 }
 
 void AnimManipulator::set_rate(f32 rate) {
     rate_ = rate;
     update_signal();
+    mark_owner_pose_dirty();
 }
 
 namespace {
@@ -164,6 +232,7 @@ void AnimManipulator::set_animation_fraction(f32 frac) {
         frac = 0.0f > frac ? 0.0f : frac;
     }
     time_ = duration_ * frac;
+    mark_owner_pose_dirty();
 }
 
 void AnimManipulator::set_animation_time(f32 time) {
@@ -171,9 +240,12 @@ void AnimManipulator::set_animation_time(f32 time) {
         return;
     }
     time_ = looping_ ? wrap_time(time, duration_) : clamp_time(time, duration_);
+    mark_owner_pose_dirty();
 }
 
 void AnimManipulator::tick(f32 dt) {
+    const f32 prev_time = time_;
+    const f32 prev_blend = blend_remaining_;
     if (sca_data_) {
         f32 rate = directional_ && owner() && owner()->ground_speed() < 0 ? -rate_ : rate_;
         if (motion_scaled_ && owner()) {
@@ -189,6 +261,9 @@ void AnimManipulator::tick(f32 dt) {
     if (blend_remaining_ > 0.0f) {
         blend_remaining_ -= dt;
         if (blend_remaining_ < 0.0f) blend_remaining_ = 0.0f;
+    }
+    if (time_ != prev_time || blend_remaining_ != prev_blend) {
+        mark_owner_pose_dirty();
     }
 }
 
@@ -208,6 +283,16 @@ void AnimManipulator::set_bone_enabled(i32 scm_idx, bool enabled) {
         disabled_bones_.erase(scm_idx);
     else
         disabled_bones_.insert(scm_idx);
+    mark_owner_pose_dirty();
+}
+
+void AnimManipulator::set_blend_time(f32 seconds) {
+    if (blend_time_ != seconds) {
+        blend_time_ = seconds;
+        if (blend_remaining_ > 0.0f) {
+            mark_owner_pose_dirty();
+        }
+    }
 }
 
 bool AnimManipulator::is_bone_enabled(i32 scm_idx) const {
@@ -308,34 +393,33 @@ void SlideManipulator::set_goal(f32 x, f32 y, f32 z) {
 }
 
 void SlideManipulator::tick(f32 dt) {
+    const Vector3 prev = current_;
     // Moho's slider at a negative speed is at its goal at once (retail's
     // build effects SetSpeed(-1), then WaitFor it)
     if (speed_ < 0) {
         current_ = goal_;
-        return;
-    }
-    if (speed_ == 0) {
-        return;
-    }
+    } else if (speed_ > 0) {
+        f32 dx = goal_.x - current_.x;
+        f32 dy = goal_.y - current_.y;
+        f32 dz = goal_.z - current_.z;
+        f32 dist = std::sqrt(dx * dx + dy * dy + dz * dz);
 
-    f32 dx = goal_.x - current_.x;
-    f32 dy = goal_.y - current_.y;
-    f32 dz = goal_.z - current_.z;
-    f32 dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-
-    if (dist < 0.001f) {
-        current_ = goal_;
-        return;
+        if (dist < 0.001f) {
+            current_ = goal_;
+        } else {
+            f32 step = speed_ * dt;
+            if (step >= dist) {
+                current_ = goal_;
+            } else {
+                f32 ratio = step / dist;
+                current_.x += dx * ratio;
+                current_.y += dy * ratio;
+                current_.z += dz * ratio;
+            }
+        }
     }
-
-    f32 step = speed_ * dt;
-    if (step >= dist) {
-        current_ = goal_;
-    } else {
-        f32 ratio = step / dist;
-        current_.x += dx * ratio;
-        current_.y += dy * ratio;
-        current_.z += dz * ratio;
+    if (current_.x != prev.x || current_.y != prev.y || current_.z != prev.z) {
+        mark_owner_pose_dirty();
     }
 }
 
@@ -415,6 +499,7 @@ void SlideManipulator::apply_pose(PoseLocals& pose) {
 
 void StorageManipulator::tick(f32 /*dt*/) {
     if (!owner_ || owner_->is_being_built()) return;
+    const Vector3 prev = current_;
     f32 full = 0;
     if (auto* army = sim_ ? sim_->get_army(owner_->army()) : nullptr) {
         const auto& res = mass_ ? army->economy().mass : army->economy().energy;
@@ -425,6 +510,9 @@ void StorageManipulator::tick(f32 /*dt*/) {
                          empty_.z * empty + full_.z * full};
     current_ = {current_.x * 0.9f + target.x * 0.1f, current_.y * 0.9f + target.y * 0.1f,
                 current_.z * 0.9f + target.z * 0.1f};
+    if (current_.x != prev.x || current_.y != prev.y || current_.z != prev.z) {
+        mark_owner_pose_dirty();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -497,6 +585,7 @@ Quaternion bone_model_rotation(const PoseLocals& pose, const BoneData& bd, i32 b
 void ThrustManipulator::set_rest(const Vector3& rest) {
     rest_ = rest;
     orientation_ = shortest_arc(rest_, {0.0f, 1.0f, 0.0f});
+    mark_owner_pose_dirty();
 }
 
 void ThrustManipulator::set_thrusting_param(const Vector3& cap_min, const Vector3& cap_max,
@@ -505,6 +594,7 @@ void ThrustManipulator::set_thrusting_param(const Vector3& cap_min, const Vector
     cap_max_ = cap_max;
     turn_force_mult_ = turn_force_mult;
     turn_speed_ = turn_speed;
+    mark_owner_pose_dirty();
 }
 
 void ThrustManipulator::tick(f32 dt) {
@@ -546,17 +636,36 @@ void ThrustManipulator::apply_pose(PoseLocals& pose) {
 // SlaverManipulator
 // ---------------------------------------------------------------------------
 
+void SlaverManipulator::set_slave_bone(i32 b) {
+    if (slave_bone_ != b) {
+        slave_bone_ = b;
+        mark_owner_pose_dirty();
+    }
+}
+
+void SlaverManipulator::set_master_bone(i32 b) {
+    if (master_bone_ != b) {
+        master_bone_ = b;
+        mark_owner_pose_dirty();
+    }
+}
+
 void SlaverManipulator::set_max_rate(f32 degrees_per_second) {
     max_rate_rad_ = degrees_per_second * kDegToRad;
 }
 
 void SlaverManipulator::tick(f32 dt) {
+    const Quaternion prev = current_;
     if (max_rate_rad_ < 0.0f) {
         current_ = master_turn_;
         at_goal_ = true;
-        return;
+    } else {
+        at_goal_ = turn_at_most(current_, master_turn_, max_rate_rad_ * dt);
     }
-    at_goal_ = turn_at_most(current_, master_turn_, max_rate_rad_ * dt);
+    if (current_.x != prev.x || current_.y != prev.y || current_.z != prev.z ||
+        current_.w != prev.w) {
+        mark_owner_pose_dirty();
+    }
 }
 
 void SlaverManipulator::after_pose(const PoseLocals& pose) {
@@ -588,9 +697,50 @@ void AimManipulator::set_firing_arc(f32 yaw_min, f32 yaw_max, f32 yaw_speed, f32
 }
 
 void AimManipulator::set_heading_pitch(f32 h, f32 p) {
+    const f32 prev_h = heading_;
+    const f32 prev_p = pitch_;
     const bool full_circle = yaw_max_ - yaw_min_ >= 2.0f * kPi - 1e-4f;
     heading_ = full_circle ? wrap_angle(h) : std::clamp(h, yaw_min_, yaw_max_);
     pitch_ = std::clamp(p, pitch_min_, pitch_max_);
+    if (heading_ != prev_h || pitch_ != prev_p) {
+        mark_owner_pose_dirty();
+    }
+}
+
+void AimManipulator::set_yaw_bone(i32 b) {
+    if (yaw_bone_ != b) {
+        yaw_bone_ = b;
+        mark_owner_pose_dirty();
+    }
+}
+
+void AimManipulator::set_pitch_bone(i32 b) {
+    if (pitch_bone_ != b) {
+        pitch_bone_ = b;
+        mark_owner_pose_dirty();
+    }
+}
+
+void AimManipulator::set_aims_straight_on_disable(bool b) {
+    if (aims_straight_on_disable_ != b) {
+        aims_straight_on_disable_ = b;
+        if (owner_) {
+            owner_->rebuild_manipulator_flags();
+            owner_->mark_pose_order_dirty();
+            owner_->mark_pose_dirty();
+        }
+    }
+}
+
+void AimManipulator::set_builder_arm(bool b) {
+    if (builder_arm_ != b) {
+        builder_arm_ = b;
+        if (owner_) {
+            owner_->rebuild_manipulator_flags();
+            owner_->mark_pose_order_dirty();
+            owner_->mark_pose_dirty();
+        }
+    }
 }
 
 i32 AimManipulator::hold_ticks(const Unit& unit) const {
@@ -693,6 +843,8 @@ void AimManipulator::tick(f32 dt) {
         want_pitch = std::clamp(0.0f, pitch_min_, pitch_max_);
     }
 
+    const f32 prev_h = heading_;
+    const f32 prev_p = pitch_;
     const f32 heading_left =
         full_circle ? wrap_angle(want_heading - heading_) : want_heading - heading_;
     if (full_circle) {
@@ -702,6 +854,9 @@ void AimManipulator::tick(f32 dt) {
     }
     if (pitches) {
         pitch_ = approach(pitch_, want_pitch, pitch_speed_ * dt);
+    }
+    if (heading_ != prev_h || pitch_ != prev_p) {
+        mark_owner_pose_dirty();
     }
 
     if (!tracks) return;

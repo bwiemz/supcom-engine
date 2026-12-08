@@ -2120,22 +2120,25 @@ public:
         return mask;
     }
 
-    // Animated bone matrices (for GPU skinning)
-    const std::vector<std::array<f32, 16>>& animated_bone_matrices() const {
-        return animated_bone_matrices_;
-    }
-    std::vector<std::array<f32, 16>>& animated_bone_matrices() {
-        return animated_bone_matrices_;
-    }
-    u32 animated_bone_count() const {
-        return static_cast<u32>(animated_bone_matrices_.size());
-    }
-    void init_animated_bones();
+    // Animated bone matrices (computed lazily on demand / snapshot capture from pose_)
+    const std::vector<BonePose>& pose() const { return pose_; }
+    bool has_animated_pose() const { return !pose_.empty(); }
+    u32 compute_skinning_matrices(std::vector<std::array<f32, 16>>& out) const;
+    u32 append_skinning_matrices(std::vector<std::array<f32, 16>>& out) const;
+    std::vector<std::array<f32, 16>> animated_bone_matrices() const;
+    u32 animated_bone_count() const;
+    void init_animated_bones() {}
 
     // Manipulator system
     Manipulator* add_manipulator(std::unique_ptr<Manipulator> m);
     void remove_manipulator(Manipulator* m);
     void tick_manipulators(f32 dt, lua_State* L);
+    void mark_pose_dirty() { pose_dirty_ = true; }
+    void mark_pose_order_dirty() { pose_order_dirty_ = true; }
+    void rebuild_manipulator_flags();
+    bool has_builder_arm() const { return has_builder_arm_; }
+    bool has_collision_detector() const { return has_collision_detector_; }
+    bool has_aim_manipulator() const { return has_aim_manipulator_; }
     /// Moho's CCollisionManipulator::ManipulatorUpdate, once the pose has
     /// moved: each enabled collision detector's watched bones that crossed
     /// their line this tick, told to the script as
@@ -3038,8 +3041,6 @@ private:
     LifeBar life_bar_;
     // Bone visibility
     std::unordered_set<i32> hidden_bones_;
-    // Animated bone matrices (identity = no deformation)
-    std::vector<std::array<f32, 16>> animated_bone_matrices_;
     // Intel system
     std::array<f32, kUnitIntelCount> intel_radii_{};
     u16 intel_present_mask_ = 0;
@@ -3064,11 +3065,17 @@ private:
     // Reused each tick by update_pose (no allocation once sized).
     std::vector<Manipulator*> pose_order_;
     PoseLocals pose_locals_;
+    const BoneData* pose_bone_data_ = nullptr;
+    bool pose_dirty_ = true;
+    bool pose_order_dirty_ = true;
+    bool has_builder_arm_ = false;
+    bool has_collision_detector_ = false;
+    bool has_slaver_ = false;
+    bool has_aim_manipulator_ = false;
+    bool has_always_active_pose_ = false;
     void update_pose();
     /// CAniPoseBone::GetCompositeTransform: a bone composed down from our transform.
     BonePose posed_bone(const BoneData& bd, i32 bone) const;
-    /// The renderer's matrices from pose_ (update_pose's end, and a load's).
-    void refresh_bone_matrices();
     // Transport system
     std::vector<EntityId> cargo_ids_; // entity IDs of units loaded on this transport
     i32 storage_slots_ = 0;           // Transport.StorageSlots (M206q)

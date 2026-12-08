@@ -5,6 +5,7 @@
 #include "map/intel_grid.hpp"
 
 #include "sim/army_brain.hpp"
+#include "sim/bone_data.hpp"
 #include "sim/entity_registry.hpp"
 #include "sim/ieffect.hpp"
 #include "sim/projectile.hpp"
@@ -19,6 +20,7 @@
 #include <cmath>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <type_traits>
 
 namespace osc::sim {
@@ -266,11 +268,17 @@ void capture_unit(const Unit& u, EntityRecord& r, SideLists& out) {
     r.tactical_silo_builds = u.silo_build_count(false);
 
     r.hidden_bones = u.hidden_bone_mask();
-    const auto& pose = u.animated_bone_matrices();
-    if (!pose.empty()) {
-        r.bone_offset = static_cast<u32>(out.bones.size());
-        r.bone_count = static_cast<u32>(pose.size());
-        out.bones.insert(out.bones.end(), pose.begin(), pose.end());
+    const BoneData* bd = u.bone_data();
+    r.skeleton_bones =
+        bd ? static_cast<u16>(std::min<size_t>(bd->bones.size(), std::numeric_limits<u16>::max()))
+           : 0u;
+    if (u.has_animated_pose()) {
+        const auto offset = static_cast<u32>(out.bones.size());
+        const u32 count = u.append_skinning_matrices(out.bones);
+        if (count > 0) {
+            r.bone_offset = offset;
+            r.bone_count = count;
+        }
     }
 
     r.command_offset = static_cast<u32>(out.commands.size());

@@ -14,9 +14,11 @@
 #include "sim/unit.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <span>
 #include <string_view>
 #include <spdlog/spdlog.h>
 
@@ -1254,10 +1256,12 @@ bool Weapon::in_firing_range(const Unit& owner, const Vector3& at) const {
 }
 
 const AimManipulator* Weapon::fire_control(const Unit& owner) const {
+    if (!owner.has_aim_manipulator()) return nullptr;
     const AimManipulator* first = nullptr;
     for (const auto& m : owner.manipulators()) {
-        const auto* aim = dynamic_cast<const AimManipulator*>(m.get());
-        if (!aim || aim->is_destroyed() || aim->weapon_index() != weapon_index) continue;
+        if (m->kind() != Manipulator::Kind::Aim || m->is_destroyed()) continue;
+        const auto* aim = static_cast<const AimManipulator*>(m.get());
+        if (aim->weapon_index() != weapon_index) continue;
         if (!fire_control_label.empty() && aim->label() == fire_control_label) return aim;
         if (!first) first = aim;
     }
@@ -1265,15 +1269,30 @@ const AimManipulator* Weapon::fire_control(const Unit& owner) const {
 }
 
 void Weapon::update_aim(Unit& owner, EntityRegistry& registry, lua_State* L) {
+    if (!owner.has_aim_manipulator()) return;
     // Collect first: a tracking callback may add manipulators (the vector
     // may grow) or destroy them (they stay allocated until the unit's
     // manipulators tick).
-    std::vector<AimManipulator*> aims;
+    std::array<AimManipulator*, 8> inline_aims{};
+    size_t inline_count = 0;
+    std::vector<AimManipulator*> overflow_aims;
     for (const auto& m : owner.manipulators()) {
-        auto* aim = dynamic_cast<AimManipulator*>(m.get());
-        if (aim && !aim->is_destroyed() && aim->weapon_index() == weapon_index) aims.push_back(aim);
+        if (m->kind() != Manipulator::Kind::Aim || m->is_destroyed()) continue;
+        auto* aim = static_cast<AimManipulator*>(m.get());
+        if (aim->weapon_index() != weapon_index) continue;
+        if (inline_count < inline_aims.size()) {
+            inline_aims[inline_count++] = aim;
+        } else {
+            if (overflow_aims.empty()) {
+                overflow_aims.assign(inline_aims.begin(), inline_aims.end());
+            }
+            overflow_aims.push_back(aim);
+        }
     }
-    if (aims.empty()) return;
+    if (inline_count == 0) return;
+    const std::span<AimManipulator*> aims =
+        overflow_aims.empty() ? std::span<AimManipulator*>(inline_aims.data(), inline_count)
+                              : std::span<AimManipulator*>(overflow_aims);
     const Entity* target = target_entity_id ? registry.find(target_entity_id) : nullptr;
     const bool aiming = target || has_ground_target;
     constexpr f32 kDegToRad = 3.14159265358979f / 180.0f;

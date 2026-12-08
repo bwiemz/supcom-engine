@@ -312,14 +312,16 @@ void mix_unit_script_state(Fnv& units, const Unit& u, UnitScratch& scratch) {
         }
     }
     // Its collision detectors' bones: each contact told once (OnAnimCollision).
-    for (const auto& m : u.manipulators()) {
-        const auto* detector = dynamic_cast<const CollisionDetectorManipulator*>(m.get());
-        if (!detector || detector->is_destroyed()) continue;
-        units.mix(0x434f4c4400000000ull | (detector->enabled() ? 1u : 0u) | // "COLD"
-                  (detector->terrain_check() ? 2u : 0u));
-        for (const auto& watch : detector->watched()) {
-            units.mix(static_cast<u64>(static_cast<u32>(watch.bone)) << 2 |
-                      (watch.below_foot_height ? 1u : 0u) | (watch.below_surface ? 2u : 0u));
+    if (u.has_collision_detector()) {
+        for (const auto& m : u.manipulators()) {
+            if (m->kind() != Manipulator::Kind::CollisionDetector || m->is_destroyed()) continue;
+            const auto* detector = static_cast<const CollisionDetectorManipulator*>(m.get());
+            units.mix(0x434f4c4400000000ull | (detector->enabled() ? 1u : 0u) | // "COLD"
+                      (detector->terrain_check() ? 2u : 0u));
+            for (const auto& watch : detector->watched()) {
+                units.mix(static_cast<u64>(static_cast<u32>(watch.bone)) << 2 |
+                          (watch.below_foot_height ? 1u : 0u) | (watch.below_surface ? 2u : 0u));
+            }
         }
     }
 }

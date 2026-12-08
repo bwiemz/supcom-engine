@@ -500,3 +500,46 @@ TEST_CASE("ReconView: the unidentified colour's channels", "[renderer][recon]") 
     CHECK(g == 0x66 / 255.0f);
     CHECK(b == 0x99 / 255.0f);
 }
+
+TEST_CASE("ReconView: remembered structures handle unposed (bone_count == 0) transitions cleanly",
+          "[renderer][recon]") {
+    World w;
+    sim::EntityRecord& pgen = w.unit(1, 1, 100, 100, false);
+    pgen.bone_count = 0;
+    pgen.skeleton_bones = 4;
+
+    ReconView recon;
+    recon.set_focus_army(0);
+
+    // Seen at rest (bone_count == 0): remembered pose is empty (rest pose).
+    w.sense(100, 100, VisFlag::Vision);
+    w.tick(recon);
+    CHECK(recon.sight(pgen) == Sight::Seen);
+
+    // Out of sight, it starts animating (bone_count == 2): frozen_pose stays null (rest pose),
+    // never picking up the unseen live animation.
+    pgen.bone_count = 2;
+    pgen.bone_offset = 0;
+    sim::BoneMatrix turned{};
+    turned[12] = 5.0f;
+    w.snap.bones = {turned, turned};
+    w.sense(0, 0, VisFlag::None);
+    w.tick(recon);
+    CHECK(recon.sight(pgen) == Sight::Remembered);
+    CHECK(recon.frozen_pose(eid(1)) == nullptr);
+
+    // Seen again while animated, then out of sight it returns to rest (bone_count == 0):
+    // frozen_pose keeps the 2-bone animated pose as last seen.
+    w.sense(100, 100, VisFlag::Vision);
+    w.tick(recon);
+    CHECK(recon.sight(pgen) == Sight::Seen);
+
+    pgen.bone_count = 0;
+    w.snap.bones.clear();
+    w.sense(0, 0, VisFlag::None);
+    w.tick(recon);
+    CHECK(recon.sight(pgen) == Sight::Remembered);
+    REQUIRE(recon.frozen_pose(eid(1)) != nullptr);
+    REQUIRE(recon.frozen_pose(eid(1))->size() == 2);
+    CHECK((*recon.frozen_pose(eid(1)))[0][12] == 5.0f);
+}

@@ -618,8 +618,8 @@ bool Unit::tick_orders(f64 dt, SimContext& ctx, f32 econ_eff) {
     }
     const bool awaited = std::exchange(arm_awaited_, false);
     // Moho's CUnitMobileBuildTask aims the arm at Waiting and zeroes it as the task ends
-    if (!awaited && !is_reclaiming() && !is_repairing() && !is_capturing() && !is_building() &&
-        !silo_assist_id_ &&
+    if (has_builder_arm() && !awaited && !is_reclaiming() && !is_repairing() && !is_capturing() &&
+        !is_building() && !silo_assist_id_ &&
         (command_queue_.empty() || (command_queue_.front().type == CommandType::BuildMobile
                                         ? !command_queue_.front().reached
                                         : command_queue_.front().task_wait <= 0))) {
