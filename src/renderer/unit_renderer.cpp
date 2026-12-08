@@ -11,13 +11,14 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
+#include <bit>
 #include <cmath>
 #include <iterator>
 #include <limits>
 #include <cstring>
 #include <ostream>
 #include <string>
-#include <algorithm>
 #include <unordered_map>
 
 namespace osc::renderer {
@@ -322,6 +323,7 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
         u32 bone_count = 0;  // 0 = no skinning
         u64 hidden = 0;      // bones Unit:HideBone hid (bit i, bone i)
         const std::vector<sim::BoneMatrix>* frozen = nullptr; // a remembered structure's pose
+        bool remembered = false; // frozen pose (even at rest: never fall back to live bones)
     };
 
     // Group mesh instances by GPUMesh pointer, with bone info
@@ -532,10 +534,18 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
             // Track bone data for this instance (a prop has a pose only when
             // TryCopyPose gave it its unit's)
             if (entity.is_unit || entity.bone_count > 0) {
-                u32 bc = entity.bone_count;
+                const std::vector<sim::BoneMatrix>* frozen =
+                    remembered ? recon_->frozen_pose(entity.id) : nullptr;
+                u32 bc = remembered ? (frozen ? static_cast<u32>(frozen->size()) : 0u)
+                                    : entity.bone_count;
+                if (entity.hidden_bones != 0) {
+                    const u32 min_hidden =
+                        64u - static_cast<u32>(std::countl_zero(entity.hidden_bones));
+                    bc =
+                        std::max(bc, std::max(static_cast<u32>(entity.skeleton_bones), min_hidden));
+                }
                 if (bc > MAX_BONES_PER_UNIT) bc = MAX_BONES_PER_UNIT;
-                gd.bones.push_back({entity.id, bc, entity.hidden_bones,
-                                    remembered ? recon_->frozen_pose(entity.id) : nullptr});
+                gd.bones.push_back({entity.id, bc, entity.hidden_bones, frozen, remembered});
                 gd.bones_per_instance = std::max(gd.bones_per_instance, bc);
             } else {
                 gd.bones.push_back({});
@@ -634,7 +644,8 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
 
                         u32 bc = 0;
                         const std::vector<sim::BoneMatrix>* pose = gd.bones[i].frozen;
-                        if (!pose && gd.bones[i].id && view.bones(gd.bones[i].id, blended))
+                        if (!pose && !gd.bones[i].remembered && gd.bones[i].id &&
+                            view.bones(gd.bones[i].id, blended))
                             pose = &blended;
                         if (pose) {
                             const auto& mats = *pose;

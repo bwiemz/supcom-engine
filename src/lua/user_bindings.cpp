@@ -2661,6 +2661,9 @@ void update_world_view_icons(lua_State* L) {
 
 void register_user_bindings(LuaState& state) {
     lua_State* L = state.raw();
+    // Prime the cached vector metatable for lua_pushvec3
+    push_vector_metatable(L);
+    lua_pop(L, 1);
     // Globals of the UI state.
     state.register_function("SetInvertMidMouseButton", l_SetInvertMidMouseButton);
     state.register_function("AddCommandFeedbackBlip", l_AddCommandFeedbackBlip);

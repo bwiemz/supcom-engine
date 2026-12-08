@@ -11,6 +11,7 @@
 #include "lua/moho_bindings.hpp"
 #include "lua/sim_bindings.hpp"
 #include "sim/army_brain.hpp"
+#include "sim/bone_data.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/projectile.hpp"
 #include "sim/prop.hpp"
@@ -80,6 +81,30 @@ std::array<osc::f32, 16> filled(osc::f32 v) {
     std::array<osc::f32, 16> m{};
     m.fill(v);
     return m;
+}
+
+osc::sim::BoneData make_test_bones(int count) {
+    osc::sim::BoneData bd;
+    for (int i = 0; i < count; ++i) {
+        osc::sim::BoneInfo bi;
+        bi.name = "bone" + std::to_string(i);
+        bi.parent_index = -1;
+        bi.inverse_bind_pose = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        bd.name_to_index[bi.name] = i;
+        bd.bones.push_back(std::move(bi));
+    }
+    return bd;
+}
+
+void pose_unit_x(Unit& u, const osc::sim::BoneData& bd, osc::f32 x) {
+    u.set_bone_data(&bd);
+    u.destroy_all_manipulators();
+    auto* slider = static_cast<osc::sim::SlideManipulator*>(
+        u.add_manipulator(std::make_unique<osc::sim::SlideManipulator>()));
+    slider->set_bone_index(0);
+    slider->set_goal(x, 0.0f, 0.0f);
+    slider->set_speed(-1.0f);
+    u.tick_manipulators(0.1f, nullptr);
 }
 
 } // namespace
@@ -248,11 +273,12 @@ TEST_CASE("capture_world records live entities in id order with their bone poses
           "[interp][snapshot]") {
     LuaGuard g;
     SimState sim(g.L, nullptr);
+    const osc::sim::BoneData bd3 = make_test_bones(3);
     const osc::sim::EntityId a = spawn_at(sim, {1, 2, 3});
     const osc::sim::EntityId b = spawn_at(sim, {4, 5, 6});
     const osc::sim::EntityId gone = spawn_at(sim, {7, 8, 9});
     entity(sim, gone).mark_destroyed();
-    unit(sim, b).animated_bone_matrices().assign(3, filled(2.0f));
+    pose_unit_x(unit(sim, b), bd3, 2.0f);
 
     WorldSnapshot snap;
     osc::sim::capture_world(sim, snap);
@@ -271,13 +297,35 @@ TEST_CASE("capture_world records live entities in id order with their bone poses
     const auto* pb = snap.find(b);
     REQUIRE(pb != nullptr);
     REQUIRE(pb->bone_count == 3);
-    CHECK(snap.bones_of(*pb)[2][0] == 2.0f);
+    CHECK(pb->skeleton_bones == 3);
+    CHECK(snap.bones_of(*pb)[0][12] == Approx(2.0f));
 
     // A second capture into the same snapshot replaces the first.
     entity(sim, a).mark_destroyed();
     osc::sim::capture_world(sim, snap);
     CHECK(snap.entities.size() == 1);
     CHECK(snap.bones.size() == 3);
+}
+
+TEST_CASE("capture_world omits skinning matrices for unposed units while keeping skeleton_bones "
+          "and hidden_bones",
+          "[interp][snapshot]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    const osc::sim::BoneData bd4 = make_test_bones(4);
+    const osc::sim::EntityId id = spawn_at(sim, {10, 0, 10});
+    Unit& u = unit(sim, id);
+    u.set_bone_data(&bd4);
+    u.hide_bone(2);
+
+    WorldSnapshot snap;
+    osc::sim::capture_world(sim, snap);
+    const auto* rec = snap.find(id);
+    REQUIRE(rec != nullptr);
+    CHECK(rec->bone_count == 0);
+    CHECK(snap.bones.empty());
+    CHECK(rec->skeleton_bones == 4);
+    CHECK(rec->hidden_bones == (osc::u64{1} << 2));
 }
 
 TEST_CASE("WorldHistory keeps the last two ticks and follows the sim's ticks",
@@ -505,8 +553,9 @@ TEST_CASE("A capture's record reused for another entity keeps nothing of the las
     u.set_blueprint_id("uel0105");
     u.set_custom_name("Bob");
     u.set_vet_level(3);
+    const osc::sim::BoneData bd2 = make_test_bones(2);
     u.set_build_target_id(osc::sim::EntityId::of(77, 1));
-    u.animated_bone_matrices().assign(2, filled(1.0f));
+    pose_unit_x(u, bd2, 1.0f);
     auto rock = std::make_unique<Entity>();
     rock->set_position({9, 0, 9});
     rock->set_blueprint_id("/env/common/props/rocks/rock01_prop.bp");
@@ -668,25 +717,27 @@ TEST_CASE("FrameView blends bone poses between ticks", "[interp][view]") {
     LuaGuard g;
     SimState sim(g.L, nullptr);
     WorldHistory history;
+    const osc::sim::BoneData bd2 = make_test_bones(2);
+    const osc::sim::BoneData bd3 = make_test_bones(3);
     const osc::sim::EntityId id = spawn_at(sim, {0, 0, 0});
-    unit(sim, id).animated_bone_matrices().assign(2, filled(0.0f));
+    pose_unit_x(unit(sim, id), bd2, 1.0f);
     end_tick(sim, history);
-    unit(sim, id).animated_bone_matrices().assign(2, filled(4.0f));
+    pose_unit_x(unit(sim, id), bd2, 5.0f);
     end_tick(sim, history);
 
     const FrameView view(&history.prev(), &history.cur(), 0.25f);
     std::vector<std::array<osc::f32, 16>> out;
     REQUIRE(view.bones(id, out));
     REQUIRE(out.size() == 2);
-    CHECK(out[1][7] == Approx(1.0f));
+    CHECK(out[0][12] == Approx(2.0f));
 
     // A pose whose bone count changed (a new mesh) is taken as it is.
-    unit(sim, id).animated_bone_matrices().assign(3, filled(8.0f));
+    pose_unit_x(unit(sim, id), bd3, 8.0f);
     end_tick(sim, history);
     const FrameView view2(&history.prev(), &history.cur(), 0.25f);
     REQUIRE(view2.bones(id, out));
     REQUIRE(out.size() == 3);
-    CHECK(out[0][0] == Approx(8.0f));
+    CHECK(out[0][12] == Approx(8.0f));
 }
 
 TEST_CASE("FrameView without history reads the live sim", "[interp][view]") {

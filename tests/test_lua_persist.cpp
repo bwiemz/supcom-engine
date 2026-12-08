@@ -602,3 +602,87 @@ TEST_CASE("A load keeps the loading state's host data and keys", "[lua_persist]"
     CHECK(lua_tostring(b.L, -1) == key);
     lua_settop(b.L, 0);
 }
+
+TEST_CASE("Frozen Protos, 0-upvalue C closures, vector_mt, and category_mt round-trip",
+          "[lua_persist]") {
+    static_assert(sizeof(Instruction) == 4, "Persisted bytecode must use 32-bit Instruction");
+    State a;
+    a.run(R"(
+        vec_mt = { __index = { sum = function(v) return v[1] + v[2] + v[3] end } }
+        cat_mt = {}
+        cat = setmetatable({ __name = 'TECH1' }, cat_mt)
+        mod = {
+            nested = function(k)
+                return function(x) return 'r:' .. k .. ':' .. x end
+            end,
+        }
+        cmod = {}
+    )");
+    lua_getglobal(a.L, "vec_mt");
+    lua_set_vector_mt(a.L, -1);
+    lua_pop(a.L, 1);
+
+    lua_getglobal(a.L, "cat_mt");
+    osc_lua_set_category_mt(a.L, -1);
+    lua_pop(a.L, 1);
+
+    lua_getglobal(a.L, "cmod");
+    lua_pushstring(a.L, "ping");
+    lua_pushcclosure(
+        a.L,
+        [](lua_State* sL) -> int {
+            lua_pushnumber(sL, 123);
+            return 1;
+        },
+        0);
+    lua_rawset(a.L, -3);
+    lua_pop(a.L, 1);
+
+    freeze(a, "mod");
+    freeze(a, "cmod");
+
+    State b;
+    const std::uint64_t b_gc0 = osc_lua_gc_epoch(b.L);
+    const std::uint64_t b_cw0 = osc_lua_category_write_epoch(b.L);
+    copy(a, b);
+    CHECK(osc_lua_gc_epoch(b.L) > b_gc0);
+    CHECK(osc_lua_category_write_epoch(b.L) > b_cw0);
+    CHECK(frozen_count(b) == frozen_count(a));
+
+    // Frozen Proto and 0-upvalue C closure remain frozen and work across collections.
+    b.run("collectgarbage() collectgarbage()");
+    CHECK(b.str("mod.nested('a')(7)") == "r:a:7");
+    CHECK(b.str("cmod.ping()") == "123");
+
+    // Restored vector_mt is attached automatically by lua_pushvec3.
+    lua_pushvec3(b.L, 2.0, 5.0, 9.0);
+    lua_setglobal(b.L, "v2");
+    CHECK(b.str("v2:sum()") == "16");
+
+    // Restored category_mt still triggers category_write_epoch on mutation.
+    const std::uint64_t cw_before = osc_lua_category_write_epoch(b.L);
+    b.run("cat.__name = 'TECH2'");
+    CHECK(osc_lua_category_write_epoch(b.L) > cw_before);
+}
+
+TEST_CASE("Saving mid-lazy-string-sweep matches a post-sweep save", "[lua_persist]") {
+    State a;
+    lua_setlazysweep(a.L, 1);
+    lua_setmanualgc(a.L, 1);
+    a.run(R"(
+        keep = {}
+        for i = 1, 200 do keep['k' .. i] = 'val_' .. i end
+        for i = 1, 4000 do local s = 'trash_' .. i end
+    )");
+    a.run("collectgarbage()");
+    REQUIRE(G(a.L)->sweepstr_active == 1);
+    // Save before string sweep completes, restore into b, verify all live strings survive.
+    const std::string mid = persist(a);
+    State b;
+    unpersist(b, mid);
+    b.run("collectgarbage()");
+    CHECK(b.str("keep.k1 .. ':' .. keep.k200") == "val_1:val_200");
+    // Finish a's sweep and verify both states remain identical.
+    while (lua_sweepstep(a.L, 1'000'000) == 0) {}
+    CHECK(a.str("keep.k1 .. ':' .. keep.k200") == "val_1:val_200");
+}

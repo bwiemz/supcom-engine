@@ -5,6 +5,7 @@
 
 #include "blueprints/blueprint_store.hpp"
 #include "sim/army_brain.hpp"
+#include "sim/blueprint_categories.hpp"
 #include "sim/economy_event.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/platoon.hpp"
@@ -310,6 +311,7 @@ std::string StateIO::load_snapshot(SimState& sim, const std::vector<u8>& in) {
     };
     if (std::string err = lua_unpersist(L, heap, hooks); !err.empty())
         return "the Lua heap: " + err;
+    invalidate_blueprint_category_index(L);
 
     // Each thread's coroutine, from its registry ref
     for (ThreadEntry& t : sim.thread_manager_.threads_) {

@@ -14,6 +14,13 @@ inline Quaternion quat_conjugate(const Quaternion& q) {
 
 /// A rotation of `radians` about the bone-local axis 'x', 'y' or 'z'.
 inline Quaternion quat_axis_angle(char axis, f32 radians) {
+    if (radians == 0.0f) {
+        switch (axis) {
+        case 'x': return {radians, 0.0f, 0.0f, 1.0f};
+        case 'z': return {0.0f, 0.0f, radians, 1.0f};
+        default: return {0.0f, radians, 0.0f, 1.0f};
+        }
+    }
     const f32 s = osc::dmath::sin(radians * 0.5f);
     const f32 c = osc::dmath::cos(radians * 0.5f);
     switch (axis) {

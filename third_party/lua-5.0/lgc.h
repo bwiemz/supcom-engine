@@ -16,16 +16,28 @@
 
 
 /*
-** OpenSupCom (M224g): frozen tables (lua_freeze). A frozen table is fixed
-** (never collected, and not traversed by the mark), and lives off `rootgc'
-** (not swept). One that holds anything but frozen tables and strings -- or
-** is written after it froze -- is a frozen root: the mark traverses it every
-** collection, so what it holds is marked.
+** OpenSupCom (M224g): frozen objects (lua_freeze). A frozen table, Proto, or
+** 0-upvalue CClosure is fixed (never collected, and not traversed by the mark),
+** and lives off `rootgc' (not swept). A frozen table that holds anything else
+** -- an LClosure, a CClosure with upvalues, a userdata, a table that can't
+** freeze -- or is written after it froze is a frozen root: the mark traverses
+** it every collection, so what it holds lives.
 */
-#define FROZENBIT	5  /* a frozen table */
-#define FROZENROOTBIT	6  /* in `frozenroots' */
-#define isfrozen(t)	((t)->marked & (1<<FROZENBIT))
+#define FROZENBIT	5u  /* a frozen table, Proto, or 0-upvalue CClosure */
+#define FROZENROOTBIT	6u  /* in `frozenroots' */
+#define isfrozen(o)	((cast(unsigned int, (o)->marked)) & (1u << FROZENBIT))
 #define luaC_frozenbarrier(L,t)	{ if (isfrozen(t)) luaC_frozenwrite(L,t); }
+
+/*
+** OpenSupCom: 2-white string marking for lazy sweepstrings. Non-fixed strings
+** alternate between STR_WHITE0 and STR_WHITE1 across collections; fixed strings
+** carry STR_FIXED (bit 4) and are never collected until lua_close.
+*/
+#define STR_WHITE0	(1u << 0u)
+#define STR_WHITE1	(1u << 1u)
+#define STR_WHITES	(STR_WHITE0 | STR_WHITE1)
+#define STR_FIXED	(1u << 4u)
+#define otherwhite(g)	cast(lu_byte, cast(unsigned int, (g)->currentwhite) ^ STR_WHITES)
 
 
 size_t luaC_separateudata (lua_State *L);
@@ -36,6 +48,8 @@ int luaC_sweepstep (lua_State *L, int work);
 void luaC_endsweep (lua_State *L);
 void luaC_link (lua_State *L, GCObject *o, lu_byte tt);
 void luaC_freeze (lua_State *L, Table *t);
+void luaC_freezeclosure (lua_State *L, Closure *cl);
+void luaC_freezecode (lua_State *L);
 void luaC_frozenwrite (lua_State *L, Table *t);
 
 

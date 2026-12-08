@@ -97,9 +97,8 @@ static int platoon_GetPlatoonUnits(lua_State* L) {
     for (sim::EntityId id : platoon->unit_ids()) {
         auto* e = sim->entity_registry().find(id);
         if (e && !e->destroyed() && e->lua_table_ref() >= 0) {
-            lua_pushnumber(L, idx++);
             lua_rawgeti(L, LUA_REGISTRYINDEX, e->lua_table_ref());
-            lua_rawset(L, result);
+            lua_rawseti(L, result, idx++);
         }
     }
     return 1;
@@ -158,14 +157,16 @@ static int platoon_count_matching(lua_State* L, bool around) {
 static int platoon_GetSquadPosition(lua_State* L) {
     auto* platoon = check_platoon(L);
     auto* sim = get_sim(L);
-    const std::string squad = lua_type(L, 2) == LUA_TSTRING ? lua_tostring(L, 2) : "";
+    const std::string_view squad =
+        lua_type(L, 2) == LUA_TSTRING ? std::string_view(lua_tostring(L, 2)) : std::string_view{};
+    const int target_class = squad.empty() ? -2 : sim::Platoon::squad_class(squad);
     sim::Vector3 sum{0, 0, 0};
     int n = 0;
     if (platoon && sim) {
         for (sim::EntityId id : platoon->unit_ids()) {
+            if (!squad.empty() && !platoon->in_squad_precomputed(id, target_class, squad)) continue;
             auto* e = sim->entity_registry().find(id);
             if (!e || e->destroyed()) continue;
-            if (!squad.empty() && !platoon->in_squad(id, squad)) continue;
             sum.x += e->position().x;
             sum.y += e->position().y;
             sum.z += e->position().z;
@@ -188,12 +189,14 @@ static int platoon_CanAttackTarget(lua_State* L) {
     auto* target = check_entity(L, 3);
     bool can = false;
     if (platoon && sim && target && !target->destroyed() && target->is_unit()) {
-        const std::string squad =
-            lua_type(L, 2) == LUA_TSTRING ? lua_tostring(L, 2) : "";
+        const std::string_view squad = lua_type(L, 2) == LUA_TSTRING
+                                           ? std::string_view(lua_tostring(L, 2))
+                                           : std::string_view{};
+        const int target_class = squad.empty() ? -2 : sim::Platoon::squad_class(squad);
         const u8 target_bit =
             sim::layer_to_bit(static_cast<sim::Unit*>(target)->layer());
         for (sim::EntityId id : platoon->unit_ids()) {
-            if (!squad.empty() && !platoon->in_squad(id, squad)) continue;
+            if (!squad.empty() && !platoon->in_squad_precomputed(id, target_class, squad)) continue;
             auto* e = sim->entity_registry().find(id);
             if (!e || e->destroyed() || !e->is_unit()) continue;
             for (const auto& w : static_cast<sim::Unit*>(e)->weapons()) {
@@ -226,16 +229,17 @@ static int platoon_GetSquadUnits(lua_State* L) {
     lua_newtable(L);
     if (!platoon || !sim) return 1;
 
-    std::string squad = lua_isstring(L, 2) ? lua_tostring(L, 2) : "";
+    const std::string_view squad =
+        lua_isstring(L, 2) ? std::string_view(lua_tostring(L, 2)) : std::string_view{};
+    const int target_class = squad.empty() ? -2 : sim::Platoon::squad_class(squad);
     int result = lua_gettop(L);
     int idx = 1;
     for (sim::EntityId id : platoon->unit_ids()) {
+        if (!squad.empty() && !platoon->in_squad_precomputed(id, target_class, squad)) continue;
         auto* e = sim->entity_registry().find(id);
         if (!e || e->destroyed() || e->lua_table_ref() < 0) continue;
-        if (!squad.empty() && !platoon->in_squad(id, squad)) continue;
-        lua_pushnumber(L, idx++);
         lua_rawgeti(L, LUA_REGISTRYINDEX, e->lua_table_ref());
-        lua_rawset(L, result);
+        lua_rawseti(L, result, idx++);
     }
     return 1;
 }
@@ -245,16 +249,13 @@ static int platoon_GetPlatoonPosition(lua_State* L) {
     auto* sim = get_sim(L);
     if (!platoon || !sim) { lua_pushnil(L); return 1; }
 
-    auto pos = platoon->get_position(sim->entity_registry());
-    // Check if platoon has any units (position will be 0,0,0 if empty)
-    bool has_units = false;
-    for (sim::EntityId id : platoon->unit_ids()) {
-        auto* e = sim->entity_registry().find(id);
-        if (e && !e->destroyed()) { has_units = true; break; }
+    const auto pos = platoon->try_get_position(sim->entity_registry());
+    if (!pos) {
+        lua_pushnil(L);
+        return 1;
     }
-    if (!has_units) { lua_pushnil(L); return 1; }
 
-    push_vector3(L, pos);
+    push_vector3(L, *pos);
     return 1;
 }
 
@@ -316,7 +317,7 @@ static std::vector<sim::EntityId> order_units(lua_State* L, const sim::SimState&
         if (!e || e->destroyed() || !e->is_unit()) {
             continue;
         }
-        const int c = sim::Platoon::squad_class(platoon.get_unit_squad(id));
+        const int c = platoon.unit_squad_class(id);
         const bool taken = only < 0 ? c >= 1 && c <= last : c == only && c >= first && c <= last;
         if (whole || taken) {
             ids.push_back(id);
@@ -789,7 +790,7 @@ static std::vector<sim::EntityId> squad_units_for_order(const sim::SimState& sim
     std::vector<sim::EntityId> ids;
     for (int squad = 1; squad <= 5; ++squad) {
         for (sim::EntityId id : platoon.unit_ids()) {
-            if (sim::Platoon::squad_class(platoon.get_unit_squad(id)) != squad) continue;
+            if (platoon.unit_squad_class(id) != squad) continue;
             const auto* e = sim.entity_registry().find(id);
             if (!e || e->destroyed() || !e->is_unit()) continue;
             const auto& u = static_cast<const sim::Unit&>(*e);
@@ -1046,20 +1047,25 @@ static int platoon_CanFormPlatoon(lua_State* L) {
                             : multiplier;
         lua_pop(L, 1);
 
-        // Count matching units in pool
+        // Count matching units in pool (early-out once sub-table's min_count is
+        // satisfied and the non-empty platoon requirement is already met).
         int matched = 0;
-        for (sim::EntityId id : platoon->unit_ids()) {
-            const sim::Unit* unit = filter.take(sim->entity_registry().find(id));
-            if (!unit) continue;
+        const int need = (min_count > 0) ? min_count : (total == 0 ? 1 : 0);
+        if (need > 0) {
+            for (sim::EntityId id : platoon->unit_ids()) {
+                const sim::Unit* unit = filter.take(sim->entity_registry().find(id));
+                if (!unit) continue;
 
-            if (has_location) {
-                auto pos = unit->position();
-                f32 dx = pos.x - loc_x;
-                f32 dz = pos.z - loc_z;
-                if (dx * dx + dz * dz > radius_sq) continue;
+                if (has_location) {
+                    auto pos = unit->position();
+                    f32 dx = pos.x - loc_x;
+                    f32 dz = pos.z - loc_z;
+                    if (dx * dx + dz * dz > radius_sq) continue;
+                }
+
+                matched++;
+                if (matched >= need) break;
             }
-
-            matched++;
         }
         total += matched;
 
@@ -1120,10 +1126,10 @@ static int platoon_FormPlatoon(lua_State* L) {
     auto* new_platoon = brain->create_platoon("");
     new_platoon->set_plan_name(plan);
 
-    // Snapshot pool unit IDs (remove_unit modifies the vector)
-    auto pool_ids = pool->unit_ids();
+    // Pool is mutated only after the template loop via batch remove_units().
+    const auto& pool_ids = pool->unit_ids();
 
-    // Track which IDs we've transferred (to remove from pool after)
+    // Track which IDs we've transferred (to remove from pool in one pass after)
     std::vector<sim::EntityId> transferred;
 
     // Iterate template sub-tables starting at index 3
@@ -1174,12 +1180,8 @@ static int platoon_FormPlatoon(lua_State* L) {
         for (sim::EntityId id : pool_ids) {
             if (taken >= max_count) break;
 
-            // Skip if already transferred in a previous sub-table
-            bool already = false;
-            for (sim::EntityId t : transferred) {
-                if (t == id) { already = true; break; }
-            }
-            if (already) continue;
+            // Skip if already transferred in a previous sub-table (O(1) via new_platoon)
+            if (new_platoon->has_unit(id)) continue;
 
             const sim::Unit* unit = filter.take(sim->entity_registry().find(id));
             if (!unit) continue;
@@ -1201,10 +1203,8 @@ static int platoon_FormPlatoon(lua_State* L) {
         lua_pop(L, 1); // sub
     }
 
-    // Remove transferred units from pool
-    for (sim::EntityId id : transferred) {
-        pool->remove_unit(id);
-    }
+    // Remove transferred units from pool in a single order-preserving pass
+    pool->remove_units(transferred);
 
     // Build Lua table for new platoon (same pattern as brain_MakePlatoon)
     lua_newtable(L);

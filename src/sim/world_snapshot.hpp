@@ -116,6 +116,7 @@ struct EntityRecord {
     f32 skirt_size_x = 0, skirt_size_z = 0, skirt_offset_x = 0, skirt_offset_z = 0;
     bool is_being_built = false;
     bool is_mobile = false; ///< Unit::is_mobile: its blueprint's motion type (M215a)
+    u16 skeleton_bones = 0; ///< skeleton bone count (used by HideBone when bone_count == 0)
     /// Each army's recon of it (bit per army; M215d): in its line of sight
     /// now (a cloak defeats vision, omni the cloak), and detected by any
     /// sense (stealth defeats radar and sonar; radar reaches it only above

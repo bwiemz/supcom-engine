@@ -107,8 +107,12 @@ void ReconView::update(const sim::FrameView& view, std::span<const sim::IntelFlu
             else m.sight = Sight::Hidden;
         } else if (los) {
             m.sight = Sight::Seen;
-            const auto bones = cur->bones_of(e);
-            m.pose.assign(bones.begin(), bones.end());
+            if (e.bone_count > 0) {
+                const auto bones = cur->bones_of(e);
+                m.pose.assign(bones.begin(), bones.end());
+            } else {
+                m.pose.clear();
+            }
             m.fraction = e.fraction_complete;
             m.last = e; // as it's drawn, should it die out of sight
         } else if (m.seen_ever) {

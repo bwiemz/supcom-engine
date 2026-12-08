@@ -109,6 +109,9 @@ static void f_luaopen (lua_State *L, void *ud) {
   g->sweeppos = NULL;
   g->sweepdead = 0;
   g->lazysweep = 0;
+  g->currentwhite = STR_WHITE0;
+  g->sweepstr_active = 0;
+  g->sweepstrgc = 0;
   g->manualgc = 0;
   g->frozengc = NULL;
   g->frozenroots = NULL;
@@ -117,6 +120,11 @@ static void f_luaopen (lua_State *L, void *ud) {
   memset(g->mt, 0, sizeof(g->mt));  /* LuaPlus: init per-type metatables */
   g->hostdata = NULL;
   memset(g->hostkey, 0, sizeof(g->hostkey));
+  memset(g->cobj_key, 0, sizeof(g->cobj_key));
+  g->vector_mt = NULL;
+  g->category_mt = NULL;
+  g->gc_epoch = 0;
+  g->category_write_epoch = 0;
   setnilvalue(gkey(g->dummynode));
   setnilvalue(gval(g->dummynode));
   g->dummynode->next = NULL;

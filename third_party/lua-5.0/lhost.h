@@ -12,14 +12,18 @@
 #ifndef lhost_h
 #define lhost_h
 
+#include <stdint.h>
+
 #include "lua.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* How many keys a state keeps */
-#define LUA_HOSTKEYS	16
+/* How many keys a state keeps (covers core sim/entity/category keys,
+   ThreadManager keys _c_ref/_c_serial/__osc_thread_mt, and UI layout keys
+   Left/Top/Right/Bottom/Width/Height/Depth with room to grow). */
+#define LUA_HOSTKEYS	32
 
 LUA_API void  lua_sethostdata (lua_State *L, void *p);
 LUA_API void *lua_gethostdata (lua_State *L);
@@ -30,6 +34,42 @@ LUA_API void *lua_gethostdata (lua_State *L);
    value is the one lua_pushstring(L, s) pushes, and the push may collect as
    that one may. */
 LUA_API void  lua_pushhostkey (lua_State *L, int k, const char *s);
+
+/* Cache the Vector metatable (at stack index `idx', or nil / 0 to clear) in
+   global_State so lua_pushvec3 attaches it without a registry lookup. */
+LUA_API void  lua_set_vector_mt (lua_State *L, int idx);
+
+/* Allocate a 3-element array table directly (1 allocation, 0 rehashes),
+   populate array[0..2] with (x, y, z), attach the cached vector metatable if
+   set, and push it onto the stack. */
+LUA_API void  lua_pushvec3 (lua_State *L, double x, double y, double z);
+
+/* Return bitmask flags for lua_get_cobject. */
+#define LUA_COBJECT_TABLE   (1u << 0u)  /* stack slot is a table */
+#define LUA_COBJECT_OBJ     (1u << 1u)  /* _c_object userdata found */
+#define LUA_COBJECT_SIMGEN  (1u << 2u)  /* _c_sim_gen number found */
+#define LUA_COBJECT_CUNIT   (1u << 3u)  /* _c_unit userdata found */
+
+/* Fused direct Table* lookup of _c_object, _c_sim_gen, and _c_unit with zero
+   stack pushes/pops and zero luaC_checkGC. Any output pointer may be NULL to
+   skip probing that field. Returns 0 if `idx' is not a table, otherwise a
+   bitmask of LUA_COBJECT_* flags indicating which requested fields were found. */
+LUA_API unsigned int lua_get_cobject (lua_State *L, int idx, void **out_obj,
+                                      uint64_t *out_sim_gen, void **out_cunit);
+
+/* Monotonic epoch bumped at the very start of every luaC_collectgarbage (before
+   mark/sweep) and on snapshot unpersist: prevents const Table* ABA reuse across
+   collections and lazy sweeps. */
+LUA_API uint64_t osc_lua_gc_epoch (lua_State *L);
+
+/* Register the category metatable (at stack index `idx', or nil / 0 to clear)
+   whose instances bump osc_lua_category_write_epoch on table mutation. */
+LUA_API void     osc_lua_set_category_mt (lua_State *L, int idx);
+
+/* Monotonic epoch bumped whenever luaH_set / luaH_setnum / lua_setmetatable
+   mutates a table carrying the registered category metatable, or when the
+   category metatable itself is registered/changed or a snapshot loads. */
+LUA_API uint64_t osc_lua_category_write_epoch (lua_State *L);
 
 #ifdef __cplusplus
 }

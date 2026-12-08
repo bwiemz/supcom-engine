@@ -204,3 +204,24 @@ TEST_CASE("SCM bones: a bone's rest transform and box are CAniSkel's", "[scm]") 
     CHECK(root_box.lo.x == 0.0f);
     CHECK(root_box.hi.y == 0.0f);
 }
+
+TEST_CASE("BoneData::find_bone matches ASCII case-insensitively with string_view slices", "[scm]") {
+    osc::sim::BoneData bd;
+    const std::string long_name(88, 'b');
+    const std::string long_upper(88, 'B');
+    bd.name_to_index["turret_muzzle_01"] = 3;
+    bd.name_to_index["attachpoint"] = 7;
+    bd.name_to_index[long_name] = 11;
+
+    CHECK(bd.find_bone("turret_muzzle_01") == 3);
+    CHECK(bd.find_bone("TURRET_MUZZLE_01") == 3);
+    CHECK(bd.find_bone("Turret_Muzzle_01") == 3);
+    CHECK(bd.find_bone("AttachPoint") == 7);
+    CHECK(bd.find_bone(long_upper) == 11);
+    CHECK(bd.find_bone("missing_bone") == -1);
+    CHECK(bd.find_bone("") == -1);
+
+    // Non-null-terminated string_view slice into a larger buffer.
+    const std::string buf = "xxxAttachPointyyy";
+    CHECK(bd.find_bone(std::string_view(buf.data() + 3, 11)) == 7);
+}
