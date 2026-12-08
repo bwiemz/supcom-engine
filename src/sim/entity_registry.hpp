@@ -102,9 +102,7 @@ public:
     /// army is 255), and the pool's serial: its least released one free again, else
     /// its next.
     EntityId register_entity(EntityPtr entity);
-    EntityId register_entity(std::unique_ptr<Entity> entity) {
-        return register_entity(EntityPtr(entity.release(), EntityDeleter{nullptr}));
-    }
+    EntityId register_entity(std::unique_ptr<Entity> entity);
     /// Moho's id of the entity keyed `id`.
     static u32 moho_id(EntityId id) { return id.moho(); }
     /// The live entity Moho numbers `moho`; none if there is none.

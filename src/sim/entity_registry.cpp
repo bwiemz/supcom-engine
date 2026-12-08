@@ -319,6 +319,10 @@ EntityRegistry::Slot* EntityRegistry::find_slot(std::vector<Slot>& slots, u64 se
     return it != slots.end() && it->seq == seq ? &*it : nullptr;
 }
 
+EntityId EntityRegistry::register_entity(std::unique_ptr<Entity> entity) {
+    return register_entity(EntityPtr(entity.release(), EntityDeleter{nullptr}));
+}
+
 EntityId EntityRegistry::register_entity(EntityPtr entity) {
     const EntityId id = reserve_id(*entity);
     entity->set_entity_id(id);
