@@ -433,6 +433,12 @@ private:
     /// No BallisticArc, but its shots fall and don't track: Moho's
     /// CAimManipulator::Aim lobs them on the low arc.
     bool lobs_falling_shots() const;
+    /// Internal find_best_enemy implementation; `filters_checked` skips pure filters already
+    /// hoisted into the spatial-grid predicate (`update_targeting`).
+    Entity* find_best_enemy_impl(const Unit& owner, const std::vector<Entity*>& candidates,
+                                 f32 range, bool use_3d, const SimState* sim,
+                                 const EntityRegistry& registry, bool may_target_checked,
+                                 bool filters_checked) const;
 };
 
 /// Moho's UserUnit::CanAttackTarget

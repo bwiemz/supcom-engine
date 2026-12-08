@@ -195,3 +195,39 @@ TEST_CASE("An edit of the sim's order finds it by its id in every unit that hold
     REQUIRE_FALSE(u.command_queue().empty());
     CHECK(u.command_queue().front().target_pos.x == 30.0f);
 }
+
+TEST_CASE("Live command refcount drops dying units, keeps rally orders, and storage index matches "
+          "army storage",
+          "[command_ids]") {
+    World w;
+    Unit& f = w.factory(0.0f);
+    Unit& u = w.walker(10.0f);
+    REQUIRE(f.rally_orders().size() == 1);
+    const osc::u32 rally_id = f.rally_orders().front().command_id;
+
+    // A sim command held only by a dying unit is released even before the unit is destroyed.
+    const osc::u32 move_id = w.move(u);
+    REQUIRE(move_id != rally_id);
+    CHECK(w.sim.entity_registry().has_live_queue_command(move_id));
+    u.begin_dying();
+    CHECK_FALSE(w.sim.entity_registry().has_live_queue_command(move_id));
+    // Factory's rally order remains held via rally_units_ even though no unit queue holds it.
+    CHECK_FALSE(w.sim.entity_registry().rally_units().empty());
+    w.ticks(static_cast<int>(IdPool::kHeldUpdates));
+    // move_id's serial (1) is recycled while rally_id's serial (0) stays held by the factory.
+    Unit& fresh = w.walker(20.0f);
+    CHECK(w.move(fresh) == move_id);
+
+    // Storage index tracks producing units that hold non-zero storage capacity.
+    u.economy().storage_mass = 0.0;
+    fresh.economy().production_active = true;
+    fresh.economy().storage_mass = 500.0;
+    fresh.economy().storage_energy = 1000.0;
+    w.ticks(1);
+    CHECK(w.sim.entity_registry().storage_units().size() == 1);
+    CHECK(w.sim.get_army(0)->economy().mass.max_storage >= 500.0);
+    fresh.economy().production_active = false;
+    w.ticks(1);
+    CHECK(w.sim.entity_registry().storage_units().empty());
+    CHECK(w.sim.get_army(0)->economy().mass.max_storage == 0.0f);
+}

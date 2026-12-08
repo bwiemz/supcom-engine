@@ -166,3 +166,35 @@ TEST_CASE("A unit stands on no mobile unit's deck", "[platforms]") {
     sim.tick();
     CHECK(u->position().y == kGround);
 }
+
+TEST_CASE("Raised-platform structure index tracks creation, mobility, and destruction",
+          "[platforms]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    CHECK(sim.entity_registry().raised_platform_structures().empty());
+
+    Unit* f = factory(sim, 64.0f, 64.0f);
+    Unit* u = tank(sim, 64.0f, 64.5f);
+    REQUIRE(sim.entity_registry().raised_platform_structures().size() == 1);
+    sim.tick();
+    REQUIRE_FALSE(u->raised_platform_candidates().empty());
+    CHECK(u->ground_y(sim.terrain(), 64.0f, 64.5f) == Approx(kGround + 0.5f));
+
+    // Becoming mobile drops the structure from the platform index; returning to immobile restores
+    // it.
+    f->set_motion_type("RULEUMT_Land");
+    CHECK(sim.entity_registry().raised_platform_structures().empty());
+    f->set_motion_type("RULEUMT_None");
+    CHECK(sim.entity_registry().raised_platform_structures().size() == 1);
+
+    // Destroying the last platform structure leaves the index empty and clears stale candidates on
+    // the next moving/surface-collision tick via the empty fast-path.
+    sim.entity_registry().destroy(*f);
+    sim.tick();
+    CHECK(sim.entity_registry().raised_platform_structures().empty());
+    u->set_surface_collision(true);
+    sim.tick();
+    CHECK(u->raised_platform_candidates().empty());
+    CHECK(u->ground_y(sim.terrain(), 64.0f, 64.5f) == kGround);
+}
