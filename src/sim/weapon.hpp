@@ -136,6 +136,8 @@ public:
     CategoryExpr restrict_only_allow;      // TargetRestrictOnlyAllow
     bool above_water_targets_only = false; // AboveWaterTargetsOnly
     bool below_water_targets_only = false; // BelowWaterTargetsOnly
+    /// IgnoreIfDisabled: switched off, it can attack nothing (Moho's CanAttackTarget)
+    bool ignore_if_disabled = false;
     bool yaw_only_on_target = false;       // YawOnlyOnTarget: its aim controllers ignore the pitch
     bool aims_straight_on_disable = false; // AimsStraightOnDisable: disabled, its aim turns ahead
     bool above_water_fire_only = false;    // AboveWaterFireOnly
@@ -287,6 +289,10 @@ public:
     /// it takes on first, or null.
     Entity* find_best_enemy(const Unit& owner, const std::vector<Entity*>& candidates, f32 range,
                             bool use_3d, const SimState* sim, const EntityRegistry& registry) const;
+    /// find_best_enemy's first tests of a candidate, each of it alone: alive (not dying), an
+    /// enemy of the owner's army, and known to that army. A gather asks them before its sort
+    /// (EntityRegistry::units_in_radius_if): fewer to sort, and the same pick.
+    static bool may_target(const Unit& owner, const Unit& enemy, const SimState* sim);
     /// The target is within MaxRadius (it may be tracked from farther) and
     /// outside MinRadius, horizontally.
     bool in_firing_range(const Unit& owner, const Entity& target) const;

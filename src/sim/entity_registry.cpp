@@ -105,7 +105,7 @@ EntityId EntityRegistry::register_entity(std::unique_ptr<Entity> entity) {
     live_.insert(entity.get());
     walk_.push_back(id);
     Entity* const made = entity.get();
-    entities_[id] = std::move(entity);
+    entities_.insert(id, std::move(entity));
     live_by_moho_[id.moho()] = id;
     ++live_count_;
 
@@ -125,12 +125,10 @@ EntityId EntityRegistry::register_entity(std::unique_ptr<Entity> entity) {
 }
 
 void EntityRegistry::unregister_entity(EntityId id) {
-    const auto found = entities_.find(id);
-    if (found == entities_.end() || !found->second) return;
     // Take the entity out before the hook: the hook runs scripts (OnDestroy),
     // which may create or remove entities and so grow the table.
-    std::unique_ptr<Entity> entity = std::move(found->second);
-    entities_.erase(found);
+    std::unique_ptr<Entity> entity = entities_.take(id);
+    if (!entity) return;
     --live_count_;
     const u32 moho = id.moho();
     live_by_moho_.erase(moho);
@@ -192,8 +190,7 @@ void EntityRegistry::purge_destroyed() {
 }
 
 Entity* EntityRegistry::find(EntityId id) const {
-    const auto it = entities_.find(id);
-    return it == entities_.end() ? nullptr : it->second.get();
+    return entities_.find(id);
 }
 
 void EntityRegistry::collect_garbage(const std::function<void(Entity&)>& release) {
@@ -362,12 +359,18 @@ std::vector<EntityId> EntityRegistry::collect_in_radius(f32 x, f32 z, f32 radius
 }
 
 std::vector<Entity*> EntityRegistry::units_in_radius(f32 x, f32 z, f32 radius) const {
+    return units_in_radius_impl(x, z, radius, nullptr, nullptr);
+}
+
+std::vector<Entity*> EntityRegistry::units_in_radius_impl(f32 x, f32 z, f32 radius,
+                                                          bool (*keep)(const Entity&, void*),
+                                                          void* ctx) const {
     std::vector<Entity*> result;
     const f32 r2 = radius * radius;
     const auto within = [&](const Entity& e) {
         const f32 dx = e.position().x - x;
         const f32 dz = e.position().z - z;
-        return dx * dx + dz * dz <= r2;
+        return dx * dx + dz * dz <= r2 && (!keep || keep(e, ctx));
     };
     if (!grid_initialized_) {
         for_each_unit([&](Entity& e) {

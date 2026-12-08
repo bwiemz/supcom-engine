@@ -7,6 +7,7 @@
 // of every cell it considers.
 
 #include "blueprints/footprint.hpp"
+#include "core/rect_change_log.hpp"
 #include "core/types.hpp"
 
 #include <vector>
@@ -23,6 +24,8 @@ struct OccupancyRect {
     i32 z0 = 0;
     i32 x1 = 0;
     i32 z1 = 0;
+
+    bool operator==(const OccupancyRect&) const = default;
 };
 
 /// Moho's SFootprint::ToCellPos: the cell a footprint centred at (wx, wz)
@@ -70,7 +73,19 @@ public:
     void reserve(const OccupancyRect& r, bool reserved) { set(reserved_, r, reserved); }
     bool reserved_any(const OccupancyRect& r, const OccupancyRect& own = {}) const;
 
+    /// Changes with every write to the ground or water grid (what footprint_fits reads; the
+    /// reservations aside): unique in the process, so a search kept with it (PrepareMoveMemo)
+    /// knows when to look again. A copy keeps its source's until either changes.
+    u64 stamp() const { return stamp_; }
+    /// No write to `grids` (kGroundGrid, kWaterGrid) since stamp() was `since` has touched the
+    /// cells of `r`; false when that is too far back to tell.
+    bool unchanged_since(u64 since, const OccupancyRect& r, u8 grids) const {
+        return since == stamp_ || changes_.unchanged_since(since, r.x0, r.z0, r.x1, r.z1, grids);
+    }
+
 private:
+    static u64 next_stamp();
+
     bool any(const std::vector<u8>& cells, const OccupancyRect& r) const;
     void set(std::vector<u8>& cells, const OccupancyRect& r, bool occupied);
 
@@ -79,6 +94,8 @@ private:
     std::vector<u8> ground_;
     std::vector<u8> water_;
     std::vector<u8> reserved_;
+    u64 stamp_ = next_stamp();
+    RectChangeLog changes_{stamp_};
 };
 
 /// The caps a footprint at cell `x0, z0` has from the map alone: Moho's

@@ -20,7 +20,9 @@ public:
     f32 get_height(f32 x, f32 z) const;
 
     /// Raw height at grid position (no interpolation, no bounds check).
-    f32 get_height_at_grid(u32 gx, u32 gz) const;
+    f32 get_height_at_grid(u32 gx, u32 gz) const {
+        return static_cast<f32>(data_[gz * grid_width_ + gx]) * scale_;
+    }
 
     /// Where the line p + t * d first meets the terrain, for t in
     /// [start, end]: Moho's CHeightField::Intersection. Each grid cell is two

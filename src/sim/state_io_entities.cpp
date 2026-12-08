@@ -566,6 +566,7 @@ void StateIO::save(StateWriter& w, const Navigator& n) {
     w.i32v(n.moho_square_.x1);
     w.i32v(n.moho_square_.z1);
     w.b(n.moho_square_set_);
+    // prepare_memo_: a cache of prepare_move's search, not saved (a loaded one searches again)
     save(w, n.spline_);
     w.b(n.has_spline_);
     w.b(n.waypoint_refresh_);
@@ -652,6 +653,8 @@ void StateIO::load(StateReader& r, CategoryExpr& c, int depth) {
     if (depth > 64) return r.fail("a category rule nested too deep");
     c.op_ = enum8<CategoryExpr::Op>(r);
     c.name_ = r.str();
+    // id_: interned from name_ (the ids are this process's)
+    c.id_ = c.op_ == CategoryExpr::Op::Name ? CategoryIds::intern(c.name_) : 0;
     c.operands_.resize(r.size(5));
     for (CategoryExpr& o : c.operands_) load(r, o, depth + 1);
 }
@@ -717,6 +720,7 @@ void StateIO::save(StateWriter& w, const Weapon& wp) {
     save(w, wp.restrict_only_allow);
     w.b(wp.above_water_targets_only);
     w.b(wp.below_water_targets_only);
+    w.b(wp.ignore_if_disabled);
     w.b(wp.yaw_only_on_target);
     w.b(wp.aims_straight_on_disable);
     w.b(wp.above_water_fire_only);
@@ -818,6 +822,7 @@ void StateIO::load(StateReader& r, Weapon& wp) {
     load(r, wp.restrict_only_allow);
     wp.above_water_targets_only = r.b();
     wp.below_water_targets_only = r.b();
+    wp.ignore_if_disabled = r.b();
     wp.yaw_only_on_target = r.b();
     wp.aims_straight_on_disable = r.b();
     wp.above_water_fire_only = r.b();

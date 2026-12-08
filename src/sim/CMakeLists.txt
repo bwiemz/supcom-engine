@@ -49,6 +49,7 @@ add_library(osc_sim STATIC
     steering.cpp
     unit_blocking.cpp
     entity_registry.cpp
+    entity_table.cpp
     id_pool.cpp
     thread_manager.cpp
     lua_profile.cpp

@@ -109,10 +109,6 @@ f32 Heightmap::look_ahead_max(f32 x, f32 z, f32 look_ahead) const {
            scale_;
 }
 
-f32 Heightmap::get_height_at_grid(u32 gx, u32 gz) const {
-    return static_cast<f32>(data_[gz * grid_width_ + gx]) * scale_;
-}
-
 void Heightmap::set_rect(i32 x0, i32 z0, i32 x1, i32 z1, f32 elevation) {
     x0 = std::max(x0, 0);
     z0 = std::max(z0, 0);

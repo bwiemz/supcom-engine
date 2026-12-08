@@ -363,15 +363,23 @@ public:
     /// M206j): each unit it finishes takes a copy of them, after the
     /// roll-off move its script gives it. Only an immobile FACTORY keeps
     /// them.
-    bool keeps_rally_orders() const { return !is_mobile() && has_category("FACTORY"); }
+    bool keeps_rally_orders() const {
+        static const CategoryName kFactory{"FACTORY"};
+        return !is_mobile() && has_category(kFactory);
+    }
     /// Moho's Unit constructor: a factory with no motion reserves the cells
     /// under its skirt (skirt_cells) for as long as it stands.
-    bool reserves_skirt() const { return !has_motion() && has_category("FACTORY"); }
+    bool reserves_skirt() const {
+        static const CategoryName kFactory{"FACTORY"};
+        return !has_motion() && has_category(kFactory);
+    }
     /// RUnitBlueprint::GetSkirtRect where it stands, out to whole cells.
     OccupancyRect skirt_cells() const;
     // FAF's CQUEMOV: FA-Binary-Patches hooks/BuildUnit.cpp, section/SelectUnit.cpp
     bool takes_orders_unfinished() const {
-        return has_category("FACTORY") || has_category("CQUEMOV");
+        static const CategoryName kFactory{"FACTORY"};
+        static const CategoryName kCqueMov{"CQUEMOV"};
+        return has_category(kFactory) || has_category(kCqueMov);
     }
     const std::vector<UnitCommand>& rally_orders() const { return rally_orders_; }
     void add_rally_order(const UnitCommand& cmd) { rally_orders_.push_back(cmd); }

@@ -1135,7 +1135,7 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
     // can hit it if its layers and categories take it, switched off or not:
     // Moho's UnitWeapon::CanAttackTarget asks nothing of alliance, cloak or
     // DoNotTarget, and passes over a disabled weapon only with
-    // IgnoreIfDisabled, which the engine doesn't read.
+    // IgnoreIfDisabled (Weapon::can_attack).
     if (!weapon && !keeps_attack_without_weapon(*this, cmd)) {
         release_navigator();
         command_queue_.pop_front();
@@ -2621,9 +2621,12 @@ std::optional<OrderStep> Unit::guard_look(UnitCommand& cmd, const Unit* guarded,
     if (!guard_reacts(guarded)) {
         return std::nullopt;
     }
-    Entity* enemy =
-        best_enemy(ctx.registry.units_in_radius(position().x, position().z, guard_scan_radius_),
-                   guard_scan_radius_, ctx);
+    const auto may = [&](const Entity& e) {
+        return Weapon::may_target(*this, static_cast<const Unit&>(e), ctx.sim);
+    };
+    Entity* enemy = best_enemy(
+        ctx.registry.units_in_radius_if(position().x, position().z, guard_scan_radius_, may),
+        guard_scan_radius_, ctx);
     if (!enemy) return std::nullopt;
     // Moho's SetEnemy: its attack task above the guard's, the fight
     // leashed to what it guards.
