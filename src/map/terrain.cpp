@@ -2,8 +2,24 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <cmath>
+#include <cstdlib>
 
 namespace osc::map {
+
+namespace {
+
+/// True iff `s` is a positive normal IEEE-754 power of two with enough exponent headroom
+/// that `u16 * s` and `|a - b| * s` are exact without subnormals or overflow.
+bool is_exact_pow2_scale(f32 s) {
+    if (!(s > 0.0f) || !std::isfinite(s)) return false;
+    const u32 bits = std::bit_cast<u32>(s);
+    const u32 exp = (bits >> 23) & 0xFFu;
+    return (bits & 0x007FFFFFu) == 0 && exp >= 16 && exp <= 230;
+}
+
+} // namespace
 
 u64 Terrain::next_stamp() {
     static std::atomic<u64> next{0};
@@ -11,9 +27,8 @@ u64 Terrain::next_stamp() {
 }
 
 Terrain::Terrain(Heightmap heightmap, f32 water_elevation, bool has_water)
-    : heightmap_(std::move(heightmap)),
-      water_elevation_(water_elevation),
-      has_water_(has_water) {}
+    : heightmap_(std::move(heightmap)), water_elevation_(water_elevation), has_water_(has_water),
+      pow2_scale_(is_exact_pow2_scale(heightmap_.scale())) {}
 
 f32 Terrain::get_terrain_height(f32 x, f32 z) const {
     return heightmap_.get_height(x, z);
@@ -79,6 +94,9 @@ std::optional<Flattening> Terrain::flatten(i32 x, i32 z, i32 size_x, i32 size_z,
     stamp_ = next_stamp();
     // The points set, and a point either side for the cells they corner.
     changes_.record(stamp_, f.x0 - 1, f.z0 - 1, f.x1 + 1, f.z1 + 1);
+    if (cell_lut_valid_) {
+        update_cell_lut_rect(f.x0 - 1, f.z0 - 1, f.x1 + 1, f.z1 + 1);
+    }
     return f;
 }
 
@@ -96,7 +114,93 @@ void Terrain::copy_deformations_from(const Terrain& source) {
     heightmap_ = source.heightmap_;
     flattenings_ = source.flattenings_;
     flattenings_resets_ = source.flattenings_resets_;
+    pow2_scale_ = is_exact_pow2_scale(heightmap_.scale());
     changed_everywhere();
+}
+
+void Terrain::rebuild_cell_lut() const {
+    const u32 mw = map_width();
+    const u32 mh = map_height();
+    const size_t total = static_cast<size_t>(mw) * mh;
+    if (pow2_scale_) {
+        cell_lut_f32_.clear();
+        cell_lut_.resize(total);
+    } else {
+        cell_lut_.clear();
+        cell_lut_f32_.resize(total);
+    }
+    if (mw > 0 && mh > 0) {
+        update_cell_lut_rect(0, 0, static_cast<i32>(mw), static_cast<i32>(mh));
+    }
+    cell_lut_valid_ = true;
+}
+
+void Terrain::update_cell_lut_rect(i32 x0, i32 z0, i32 x1, i32 z1) const {
+    const i32 mw = static_cast<i32>(map_width());
+    const i32 mh = static_cast<i32>(map_height());
+    if (mw <= 0 || mh <= 0) return;
+    const i32 cx0 = std::max(x0, 0);
+    const i32 cz0 = std::max(z0, 0);
+    const i32 cx1 = std::min(x1, mw);
+    const i32 cz1 = std::min(z1, mh);
+    if (cx0 >= cx1 || cz0 >= cz1) return;
+
+    const auto cell_blocked = [&](i32 x, i32 z) -> u8 {
+        constexpr u8 kDefault = 1;
+        const u8 type = terrain_types_.empty()
+                            ? kDefault
+                            : terrain_types_[static_cast<size_t>(z) * static_cast<size_t>(mw) +
+                                             static_cast<size_t>(x)];
+        return blocking_[type] ? 1 : 0;
+    };
+
+    if (pow2_scale_) {
+        const f32 inv_scale = 1.0f / heightmap_.scale();
+        const auto raw_at = [&](i32 x, i32 z) -> u16 {
+            return static_cast<u16>(
+                heightmap_.get_height_at_grid(static_cast<u32>(x), static_cast<u32>(z)) *
+                inv_scale);
+        };
+        for (i32 z = cz0; z < cz1; ++z) {
+            const size_t row = static_cast<size_t>(z) * static_cast<size_t>(mw);
+            u16 h00 = raw_at(cx0, z);
+            u16 h01 = raw_at(cx0, z + 1);
+            for (i32 x = cx0; x < cx1; ++x) {
+                const u16 h10 = raw_at(x + 1, z);
+                const u16 h11 = raw_at(x + 1, z + 1);
+                const u16 lo = std::min({h00, h10, h01, h11});
+                const u16 hi = std::max({h00, h10, h01, h11});
+                const i32 d0 = std::abs(static_cast<i32>(h10) - static_cast<i32>(h00));
+                const i32 d1 = std::abs(static_cast<i32>(h11) - static_cast<i32>(h01));
+                const i32 d2 = std::abs(static_cast<i32>(h01) - static_cast<i32>(h00));
+                const i32 d3 = std::abs(static_cast<i32>(h11) - static_cast<i32>(h10));
+                cell_lut_[row + static_cast<size_t>(x)] = {
+                    lo, hi, static_cast<u16>(std::max({d0, d1, d2, d3})), cell_blocked(x, z), 0,
+                };
+                h00 = h10;
+                h01 = h11;
+            }
+        }
+    } else {
+        for (i32 z = cz0; z < cz1; ++z) {
+            const size_t row = static_cast<size_t>(z) * static_cast<size_t>(mw);
+            f32 h00 = heightmap_.get_height_at_grid(static_cast<u32>(cx0), static_cast<u32>(z));
+            f32 h01 = heightmap_.get_height_at_grid(static_cast<u32>(cx0), static_cast<u32>(z + 1));
+            for (i32 x = cx0; x < cx1; ++x) {
+                const f32 h10 =
+                    heightmap_.get_height_at_grid(static_cast<u32>(x + 1), static_cast<u32>(z));
+                const f32 h11 =
+                    heightmap_.get_height_at_grid(static_cast<u32>(x + 1), static_cast<u32>(z + 1));
+                const f32 lo = std::min({h00, h10, h01, h11});
+                const f32 hi = std::max({h00, h10, h01, h11});
+                const f32 step = std::max({std::fabs(h10 - h00), std::fabs(h11 - h01),
+                                           std::fabs(h01 - h00), std::fabs(h11 - h10)});
+                cell_lut_f32_[row + static_cast<size_t>(x)] = {lo, hi, step, cell_blocked(x, z)};
+                h00 = h10;
+                h01 = h11;
+            }
+        }
+    }
 }
 
 f32 Terrain::water_ratio() const {
