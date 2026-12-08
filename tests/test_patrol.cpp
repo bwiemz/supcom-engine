@@ -2358,3 +2358,97 @@ TEST_CASE("Patrol and guard target scans use per-army grid and skip friendly/fil
     CHECK(guardian->command_queue().front().target_id == g_enemy->entity_id());
     (void)near_enemy;
 }
+
+TEST_CASE("S3 speculative parallel patrol and guard scans match forced-serial bit-for-bit",
+          "[patrol][guard][pool][wave6]") {
+    struct PoolRestore {
+        ~PoolRestore() { osc::WorkerPool::instance().set_enabled(true); }
+    } restore;
+    osc::WorkerPool::instance().set_enabled(true);
+
+    const auto run_sim = [](bool force_serial) {
+        LuaGuard g;
+        SimState sim(g.L, nullptr);
+        sim.set_force_serial_orders(force_serial);
+        std::vector<osc::u16> heights(257 * 257, 0);
+        osc::map::Heightmap hm(256, 256, 1.0f / 128.0f, std::move(heights));
+        sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
+        sim.build_pathfinding_grid();
+        two_armies(sim);
+        sim.set_fog_of_war("none");
+        sim.set_victory_condition("sandbox");
+
+        const auto arm = [](Unit* u) {
+            auto w = std::make_unique<osc::sim::Weapon>();
+            w->weapon_index = 0;
+            w->max_range = 22.0f;
+            w->damage = 10.0f;
+            w->fire_clock = 100000;
+            w->fire_target_layer_caps = osc::sim::parse_layer_caps("Land");
+            w->target_priorities = {osc::sim::parse_category_list("COMMAND"),
+                                    osc::sim::parse_category_list("ALLUNITS")};
+            u->add_weapon(std::move(w));
+            u->set_guard_scan_radius(22.0f);
+        };
+
+        // 48 patrolling & guarding units (> kParallelThreshold = 32) across 256x256 map.
+        std::vector<Unit*> agents;
+        std::vector<Unit*> enemies;
+        for (int i = 0; i < 48; ++i) {
+            const osc::f32 x = 24.0f + static_cast<osc::f32>(i % 8) * 28.0f;
+            const osc::f32 z = 24.0f + static_cast<osc::f32>(i / 8) * 34.0f;
+            Unit* u = walker(sim, x, z);
+            arm(u);
+            if (i % 2 == 0) {
+                u->push_command(patrol(x + 12.0f, z, static_cast<osc::u32>(i + 1)), true);
+            } else {
+                osc::sim::UnitCommand gc;
+                gc.type = CommandType::Guard;
+                gc.target_pos = {x, 0.0f, z};
+                gc.command_id = static_cast<osc::u32>(i + 1);
+                gc.serial = static_cast<osc::u32>(i + 1);
+                u->push_command(gc, true);
+            }
+            agents.push_back(u);
+
+            Unit* e1 = still(sim, 1, x + 10.0f, z);
+            if (i % 5 == 0) e1->set_do_not_target(true);
+            Unit* e2 = still(sim, 1, x + 14.0f, z);
+            if (i % 3 == 0) e2->add_category("COMMAND");
+            enemies.push_back(e2);
+        }
+
+        sim.entity_registry().advance_coords();
+        std::vector<osc::u32> checksums;
+        for (int t = 0; t < 12; ++t) {
+            if (t == 5) {
+                enemies[20]->begin_dying();
+                enemies[21]->set_do_not_target(true);
+            }
+            sim.tick();
+            checksums.push_back(sim.beat_checksum().total());
+        }
+
+        std::vector<std::pair<int, EntityId>> heads;
+        heads.reserve(agents.size());
+        for (const Unit* u : agents) {
+            if (u->command_queue().empty()) {
+                heads.emplace_back(-1, EntityId{});
+            } else {
+                heads.emplace_back(static_cast<int>(u->command_queue().front().type),
+                                   u->command_queue().front().target_id);
+            }
+        }
+        return std::tuple{std::move(checksums), std::move(heads)};
+    };
+
+    const auto [s_csums, s_heads] = run_sim(true);
+    const auto [p_csums, p_heads] = run_sim(false);
+    CHECK(p_csums == s_csums);
+    CHECK(p_heads == s_heads);
+    int attacks = 0;
+    for (const auto& [type, target] : p_heads) {
+        if (type == static_cast<int>(CommandType::Attack) && target) ++attacks;
+    }
+    CHECK(attacks >= 40);
+}

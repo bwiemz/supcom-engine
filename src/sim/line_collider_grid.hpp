@@ -63,6 +63,12 @@ public:
     /// and zero heap allocations when `out` has sufficient capacity. Unsorted.
     void collect_along_segment(f32 x0, f32 z0, f32 x1, f32 z1, std::vector<Entity*>& out) const;
 
+    /// Same as `collect_along_segment`, additionally rejecting inline colliders
+    /// whose rotation-invariant vertical envelope `[y - reach, y + reach]` cannot
+    /// touch the segment's `[min(y0, y1), max(y0, y1)]` slab before dereferencing `Entity*`.
+    void collect_along_segment_y(f32 x0, f32 y0, f32 z0, f32 x1, f32 y1, f32 z1,
+                                 std::vector<Entity*>& out) const;
+
     /// Same candidates as `collect_along_segment`, returned as EntityIds.
     /// When `sort` is true, sorts `out` in ascending EntityId order (matching
     /// EntityRegistry::collect_line_colliders's canonical ordering).
@@ -71,24 +77,32 @@ public:
 
 private:
     static constexpr i32 kLargeBucket = -2;
+    static constexpr i32 kInlineBucket = -3;
 
     struct CellEntry {
         Entity* entity = nullptr;
         EntityId id{};
         f32 x = 0.0f;
+        f32 y = 0.0f;
         f32 z = 0.0f;
+        f32 y_reach = 0.0f;
     };
 
     struct LargeEntry {
         Entity* entity = nullptr;
         EntityId id{};
         f32 x = 0.0f;
+        f32 y = 0.0f;
         f32 z = 0.0f;
         f32 reach = 0.0f;
+        f32 y_reach = 0.0f;
     };
 
-    /// Open-addressed Fibonacci-hashed table mapping EntityId::key() to its
-    /// current bucket (cell index >= 0, or kLargeBucket) and vector slot index.
+    /// Open-addressed Fibonacci-hashed table mapping EntityId::key() to either an
+    /// inline handle (`bucket == kInlineBucket`, real bucket/index stored on `entity`)
+    /// or fallback `(bucket, index)` when the same entity is simultaneously indexed
+    /// in another LineColliderGrid. Hot `update_position()` never probes this map
+    /// for inline-owned entities.
     struct SlotMap {
         static constexpr u64 kEmpty = 0;
         static constexpr u64 kTombstone = ~u64{0};
@@ -96,6 +110,7 @@ private:
 
         struct Slot {
             u64 key = kEmpty;
+            Entity* entity = nullptr;
             i32 bucket = -1;
             u32 index = 0;
         };
@@ -112,8 +127,8 @@ private:
 
         Slot* find(u64 key);
         const Slot* find(u64 key) const;
-        void insert_or_assign(u64 key, i32 bucket, u32 index);
-        bool erase(u64 key, i32& out_bucket, u32& out_index);
+        void insert_or_assign(u64 key, Entity* entity, i32 bucket, u32 index);
+        bool erase(u64 key, Entity*& out_entity, i32& out_bucket, u32& out_index);
         void rebuild(size_t capacity);
         void clear();
     };
@@ -123,13 +138,14 @@ private:
     i32 cell_index(i32 cx, i32 cz) const { return cz * static_cast<i32>(grid_width_) + cx; }
 
     void remove_from_bucket(i32 bucket, u32 index);
-    u32 push_to_cell(i32 bucket, Entity& entity, f32 px, f32 pz);
-    u32 push_to_large(Entity& entity, f32 px, f32 pz, f32 reach);
+    u32 push_to_cell(i32 bucket, Entity& entity, f32 px, f32 py, f32 pz, f32 y_reach);
+    u32 push_to_large(Entity& entity, f32 px, f32 py, f32 pz, f32 reach, f32 y_reach);
 
-    template <typename Emit>
-    void visit_along_segment(f32 x0, f32 z0, f32 x1, f32 z1, Emit&& emit) const;
+    template <bool FilterY, typename Emit>
+    void visit_along_segment(f32 x0, f32 y0, f32 z0, f32 x1, f32 y1, f32 z1, Emit&& emit) const;
 
     bool initialized_ = false;
+    u32 gen_ = 1;
     u32 grid_width_ = 0;
     u32 grid_height_ = 0;
     std::vector<std::vector<CellEntry>> cells_;

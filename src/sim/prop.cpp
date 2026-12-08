@@ -5,12 +5,22 @@
 #include "sim/entity_registry.hpp"
 #include "sim/flight_math.hpp"
 
+#include <bit>
 #include <cmath>
 #include <utility>
 
 namespace osc::sim {
 
 namespace {
+
+bool f32_bits_equal(f32 a, f32 b) {
+    return std::bit_cast<u32>(a) == std::bit_cast<u32>(b);
+}
+
+bool quat_bits_equal(const Quaternion& a, const Quaternion& b) {
+    return f32_bits_equal(a.x, b.x) && f32_bits_equal(a.y, b.y) && f32_bits_equal(a.z, b.z) &&
+           f32_bits_equal(a.w, b.w);
+}
 
 constexpr f32 kPi = 3.1415927f;
 constexpr f32 kHalfPi = 1.5707964f;
@@ -62,6 +72,7 @@ void Prop::fall_down(f32 size_x) {
     fall_angle = 0;
     fall_speed = 0;
     fall_size_x = size_x;
+    fall_settled_ = false;
     wake();
     if (const EntityRegistry* reg = registry()) {
         reg->note_prop_mutated(*this);
@@ -71,6 +82,7 @@ void Prop::fall_down(f32 size_x) {
 void Prop::sink_away(f32 rate) {
     sink_rate = rate;
     fall_motor = false;
+    fall_settled_ = false;
     wake();
     if (const EntityRegistry* reg = registry()) {
         reg->note_prop_mutated(*this);
@@ -83,6 +95,7 @@ void Prop::whack(f32 nx, f32 nz, f32 force, bool breaks) {
         fall_breaks = breaks;
     }
     fall_speed += force;
+    fall_settled_ = false;
     if (const EntityRegistry* reg = registry()) {
         reg->note_prop_mutated(*this);
     }
@@ -99,6 +112,14 @@ void Prop::step_fall(const map::Terrain* terrain) {
     if (!fall_motor) {
         return;
     }
+    const Quaternion& cur_ori = orientation();
+    if (fall_settled_ && quat_bits_equal(cur_ori, fall_settled_ori_)) {
+        return;
+    }
+    fall_settled_ = false;
+    const f32 init_angle = fall_angle;
+    const f32 init_speed = fall_speed;
+    const f32 init_direction = fall_direction;
     const f32 previous = fall_angle;
     if (fall_breaks) {
         fall_speed += kAccelFactor * previous;
@@ -125,11 +146,16 @@ void Prop::step_fall(const map::Terrain* terrain) {
                          -dmath::sin(elevation),
                          static_cast<f32>(dmath::cos(static_cast<double>(fall_direction)) * level)};
     Vector3 p = position();
-    const Quaternion& o = orientation();
+    const Quaternion& o = cur_ori;
     const Vector3 up{(o.y * o.x - o.w * o.z) * 2.0f, 1.0f - (o.z * o.z + o.x * o.x) * 2.0f,
                      (o.z * o.y + o.w * o.x) * 2.0f};
     const Quaternion delta = tilt_arc(target, up);
     if (std::fabs(std::fabs(delta.w) - 1.0f) <= 0.0001f) {
+        if (f32_bits_equal(fall_angle, init_angle) && f32_bits_equal(fall_speed, init_speed) &&
+            f32_bits_equal(fall_direction, init_direction)) {
+            fall_settled_ = true;
+            fall_settled_ori_ = o;
+        }
         return;
     }
 

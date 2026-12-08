@@ -2,11 +2,13 @@
 
 #include "sim/entity.hpp"
 
+#include <array>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 struct lua_State;
@@ -16,8 +18,67 @@ namespace osc::map { class Terrain; }
 namespace osc::sim {
 
 class EntityRegistry;
+class LineColliderGrid;
 class SimRandom;
+class SimState;
 struct ProjectilePhysicsTemplate;
+
+/// Snapshot of every projectile field read by a ballistic step + collision sweep,
+/// compared bit-for-bit at commit to catch any direct Lua field mutation.
+struct ProjectileFlightInputs {
+    Vector3 from;
+    Quaternion facing;
+    Vector3 velocity;
+    Vector3 angular_velocity;
+    f32 acceleration = 0.0f;
+    f32 ballistic_accel = 0.0f;
+    f32 max_speed = 0.0f;
+    f32 turn_rate = 0.0f;
+    f32 detonate_above_height = 0.0f;
+    f32 detonate_below_height = 0.0f;
+    f32 detonate_above_override = -1.0f;
+    f32 detonate_below_override = -1.0f;
+    EntityId launcher_id{};
+    EntityId target_entity_id{};
+    i32 army = -1;
+    u16 flags = 0;
+
+    bool exact_equals(const ProjectileFlightInputs& o) const;
+};
+
+/// Result of a pure read-only parallel ballistic flight + collision sweep for a
+/// non-tracking, unattached projectile (consumed serially in EntityId/walk order).
+struct ProjectileSpeculativeStep {
+    static constexpr size_t kMaxInlineHits = 4;
+
+    ProjectileFlightInputs inputs;
+    u64 snapshot_epoch = 0;
+    u32 assumed_enemy_mask = 0;
+    bool checked_enemy_mask = false;
+    bool valid = false;
+
+    Vector3 next_velocity;
+    Vector3 next_pos;
+    Quaternion next_facing;
+    Vector3 next_angular_velocity;
+
+    f32 surface_t = 2.0f;
+    const char* surface_type = nullptr;
+    bool ground = false;
+    bool has_water_crossing = false;
+
+    Vector3 sweep_start;
+    Vector3 sweep_end;
+    f32 sweep_length = 1.0f;
+    std::array<std::pair<f32, EntityId>, kMaxInlineHits> hits{};
+    u8 hit_count = 0;
+    bool hits_overflowed = false;
+
+    bool has_detonate_band_result = false;
+    bool has_detonate_burst = false;
+    Vector3 detonate_at;
+    f32 detonate_interpolation = 0.0f;
+};
 
 /// What a projectile's blueprint says of it as a target (M206b), shared by
 /// every projectile of the blueprint.
@@ -155,10 +216,24 @@ public:
     bool bounce_pending = false;
     Vector3 bounce_velocity;
 
+    /// Whether this projectile is eligible for a read-only parallel ballistic step.
+    bool can_speculate_ballistic() const {
+        return !destroyed() && !impact_waiting() && !tracking && !bounce_pending &&
+               !parent_entity_id();
+    }
+
+    /// Pure read-only ballistic flight + terrain/entity sweep + detonate-band prepass
+    /// suitable for worker-thread execution before serial commit.
+    bool speculate_ballistic_step(f64 dt, const EntityRegistry& registry, const SimState* sim,
+                                  const map::Terrain* terrain, const LineColliderGrid* line_grid,
+                                  u64 snapshot_epoch, ProjectileSpeculativeStep& out) const;
+
     /// Its step, `tick` the sim's (Moho's MotionTick): the impact its last
     /// step found, else its move and the collision check.
     void update(f64 dt, EntityRegistry& registry, lua_State* L,
-                const map::Terrain* terrain = nullptr, u32 tick = 0);
+                const map::Terrain* terrain = nullptr, u32 tick = 0,
+                const LineColliderGrid* line_grid = nullptr,
+                const ProjectileSpeculativeStep* spec = nullptr, u64 cur_proj_epoch = 0);
 
     /// At launch: whether it steers on at its last aim once its target is
     /// gone (keep_last_aim), from its target's layer.
@@ -218,13 +293,21 @@ private:
         const Entity* hit = nullptr;
         const char* type = nullptr;
     };
+    ProjectileFlightInputs capture_flight_inputs() const;
+
     /// This tick's path, `from` to where it is now, against what it can hit: the nearest hit
     /// (its scripts may have destroyed it).
     std::optional<PathImpact> collide(const Vector3& from, EntityRegistry& registry, lua_State* L,
-                                      const map::Terrain* terrain);
+                                      const map::Terrain* terrain,
+                                      const LineColliderGrid* line_grid = nullptr);
     /// Moho's detonate band, CheckCollision's last test: an 'Air' burst where this tick's path
     /// crosses its height above the ground, which stands in place of anything else it met.
-    std::optional<PathImpact> detonate_band(const Vector3& from, const map::Terrain* terrain) const;
+    std::optional<PathImpact> detonate_band(const Vector3& from, const Vector3& to,
+                                            const map::Terrain* terrain) const;
+    std::optional<PathImpact> detonate_band(const Vector3& from,
+                                            const map::Terrain* terrain) const {
+        return detonate_band(from, pending_position(), terrain);
+    }
     void record_impact(const Vector3& at, f32 interpolation, const Entity* hit, const char* type,
                        const map::Terrain* terrain);
     /// Whether its script and `other`'s both let them meet

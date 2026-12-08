@@ -4,6 +4,7 @@
 #include "sim/entity_registry.hpp"
 #include "sim/pose.hpp"
 #include "sim/prop.hpp"
+#include "sim/sim_state.hpp"
 
 #include <bit>
 #include <cmath>
@@ -28,6 +29,68 @@ bool same_quat_finite(const Quaternion& a, const Quaternion& b) {
 
 } // namespace
 
+Entity::~Entity() {
+    if (sim_ && !sim_->destroying()) {
+        sim_->on_entity_unlinking(*this);
+    }
+}
+
+void Entity::set_registry(EntityRegistry* r) {
+    if (registry_ == r) {
+        if (r && !aabb_cache_valid_) update_world_aabb_cache();
+        return;
+    }
+    if (sim_ && !sim_->destroying() && r == nullptr) {
+        sim_->on_entity_unlinking(*this);
+    }
+    registry_ = r;
+    sim_ = r ? SimState::from_registry(r) : nullptr;
+    if (r) {
+        update_world_aabb_cache();
+        if (sim_ && !sim_->destroying()) {
+            sim_->on_entity_registered(*this);
+        }
+    }
+}
+
+void Entity::update_world_aabb_cache() {
+    const CollisionShape& s = collision_shape_;
+    if (s.type == CollisionShapeType::NONE) {
+        aabb_center_offset_ = {};
+        aabb_half_extents_ = {};
+        aabb_cache_valid_ = true;
+        aabb_y_reliable_ = false;
+        return;
+    }
+    const Quaternion& q = orientation_;
+    const Vector3 offset = quat_rotate(q, {s.cx, s.cy, s.cz});
+    Vector3 half{s.sx, s.sx, s.sx};
+    if (s.type == CollisionShapeType::BOX) {
+        const Vector3 ax = quat_rotate(q, {s.sx, 0.0f, 0.0f});
+        const Vector3 ay = quat_rotate(q, {0.0f, s.sy, 0.0f});
+        const Vector3 az = quat_rotate(q, {0.0f, 0.0f, s.sz});
+        half = {std::abs(ax.x) + std::abs(ay.x) + std::abs(az.x),
+                std::abs(ax.y) + std::abs(ay.y) + std::abs(az.y),
+                std::abs(ax.z) + std::abs(ay.z) + std::abs(az.z)};
+    }
+    aabb_center_offset_ = offset;
+    aabb_half_extents_ = half;
+    aabb_cache_valid_ = true;
+    const f32 len2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    aabb_y_reliable_ = std::isfinite(len2) && std::abs(len2 - 1.0f) <= 1e-4f &&
+                       std::isfinite(offset.x) && std::isfinite(offset.y) &&
+                       std::isfinite(offset.z) && std::isfinite(half.x) && std::isfinite(half.y) &&
+                       std::isfinite(half.z) && half.x >= 0.0f && half.y >= 0.0f && half.z >= 0.0f;
+}
+
+void Entity::set_do_not_target(bool b) {
+    if (do_not_target_ == b) return;
+    do_not_target_ = b;
+    if (sim_ && !sim_->destroying()) {
+        sim_->bump_target_world_epoch();
+    }
+}
+
 void Entity::notify_prop_changed() {
     if (registry_) {
         registry_->note_prop_mutated(static_cast<const Prop&>(*this));
@@ -46,6 +109,9 @@ void Entity::set_army(i32 a) {
         if (is_prop()) {
             notify_prop_changed();
         }
+    }
+    if (sim_ && !sim_->destroying()) {
+        sim_->on_entity_army_changed(*this);
     }
 }
 
@@ -72,6 +138,9 @@ void Entity::mark_destroyed() {
     if (registry_ && has_recon_entry_ && !recon_gone_queued_) {
         recon_gone_queued_ = true;
         registry_->note_recon_entity_gone(entity_id_);
+    }
+    if (sim_ && !sim_->destroying()) {
+        sim_->on_entity_destroyed_flag(*this);
     }
 }
 
@@ -108,14 +177,28 @@ void Entity::set_position(const Vector3& p) {
     if (pending_changed && registry_ && has_blip_cache_ && !in_dirty_blips_) {
         registry_->mark_blip_dirty(*this);
     }
+    if (pending_changed && sim_ && !sim_->destroying()) {
+        if (is_unit()) {
+            sim_->bump_target_world_epoch();
+            if (!placed_) sim_->bump_intel_world_epoch();
+        }
+        if (!placed_ && !is_prop() &&
+            (is_unit() || is_shield() || collision_shape_.type != CollisionShapeType::NONE)) {
+            sim_->bump_proj_world_epoch();
+        }
+    }
 }
 
 void Entity::set_orientation(const Quaternion& o) {
     const bool pending_changed = !same_quat_finite(pending_orientation_, o);
+    if (pending_changed) {
+        ori_norm_fixed_ = false;
+    }
     pending_orientation_ = o;
     if (!placed_) {
         orientation_ = o;
         last_orientation_ = o;
+        update_world_aabb_cache();
         if (pending_changed && registry_ && is_prop()) {
             notify_prop_changed();
         }
@@ -125,6 +208,16 @@ void Entity::set_orientation(const Quaternion& o) {
         }
         if (pending_changed && is_prop()) {
             notify_prop_changed();
+        }
+    }
+    if (pending_changed && sim_ && !sim_->destroying()) {
+        if (is_unit()) {
+            sim_->bump_target_world_epoch();
+            if (!placed_) sim_->bump_intel_world_epoch();
+        }
+        if (!placed_ && !is_prop() &&
+            (is_unit() || is_shield() || collision_shape_.type != CollisionShapeType::NONE)) {
+            sim_->bump_proj_world_epoch();
         }
     }
 }
@@ -140,11 +233,17 @@ void Entity::advance_coords() {
         orientation_.z != pending_orientation_.z || orientation_.w != pending_orientation_.w;
     position_ = pending_position_;
     orientation_ = pending_orientation_;
+    if (turned || !aabb_cache_valid_) {
+        update_world_aabb_cache();
+    }
     if (registry_ && (moved || turned)) {
         registry_->notify_moved(*this, moved);
         if (is_prop()) {
             notify_prop_changed();
         }
+    }
+    if ((moved || turned) && sim_ && !sim_->destroying()) {
+        sim_->on_entity_coords_advanced(*this);
     }
 }
 
@@ -176,10 +275,46 @@ void Entity::wake() {
     }
 }
 
+void Entity::set_parent(EntityId pid, i32 pbone, i32 abone) {
+    const bool parent_changed = parent_entity_id_ != pid;
+    parent_entity_id_ = pid;
+    parent_bone_ = pbone;
+    attached_bone_ = abone;
+    followed_parent_snap_ = kNotFollowed; // attaching is a jump
+    wake();
+    if (registry_ && is_prop()) notify_prop_changed();
+    if (parent_changed && sim_ && !sim_->destroying()) {
+        if (is_unit()) sim_->bump_target_world_epoch();
+        if (!is_prop() &&
+            (is_unit() || is_shield() || collision_shape_.type != CollisionShapeType::NONE)) {
+            sim_->bump_proj_world_epoch();
+        }
+    }
+}
+
+void Entity::clear_parent() {
+    const bool had_parent = static_cast<bool>(parent_entity_id_);
+    parent_entity_id_ = EntityId();
+    parent_bone_ = -1;
+    attached_bone_ = -1;
+    if (had_parent && registry_ && is_prop()) notify_prop_changed();
+    if (had_parent && sim_ && !sim_->destroying()) {
+        if (is_unit()) sim_->bump_target_world_epoch();
+        if (!is_prop() &&
+            (is_unit() || is_shield() || collision_shape_.type != CollisionShapeType::NONE)) {
+            sim_->bump_proj_world_epoch();
+        }
+    }
+}
+
 void Entity::set_collision_shape(const CollisionShape& s) {
     collision_shape_ = s;
     shape_reach_ = collision_reach(s);
+    update_world_aabb_cache();
     if (registry_) registry_->notify_collision_shape_changed(*this);
+    if (sim_ && !sim_->destroying()) {
+        sim_->on_entity_shape_changed(*this);
+    }
 }
 
 void TextureScroller::set(const ScrollerSpec& s, Scroll& start, Scroll& end) {

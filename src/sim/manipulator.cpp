@@ -26,6 +26,9 @@ void Manipulator::mark_owner_pose_dirty() {
 void Manipulator::set_bone_index(i32 b) {
     if (bone_index_ != b) {
         bone_index_ = b;
+        if (owner_) {
+            owner_->rebuild_manipulator_flags();
+        }
         mark_owner_pose_dirty();
     }
 }
@@ -747,7 +750,14 @@ i32 AimManipulator::hold_ticks(const Unit& unit) const {
     if (reset_pose_ticks_ > 0) {
         return reset_pose_ticks_;
     }
-    for (const auto& weapon : unit.weapons()) {
+    const auto& weapons = unit.weapons();
+    if (weapon_index_ >= 0 && static_cast<size_t>(weapon_index_) < weapons.size()) {
+        const Weapon* direct = weapons[static_cast<size_t>(weapon_index_)].get();
+        if (direct->weapon_index == weapon_index_) {
+            return direct->aim_reset_ticks;
+        }
+    }
+    for (const auto& weapon : weapons) {
         if (weapon->weapon_index == weapon_index_) {
             return weapon->aim_reset_ticks;
         }
@@ -841,6 +851,9 @@ void AimManipulator::tick(f32 dt) {
         }
         want_heading = full_circle ? 0.0f : std::clamp(0.0f, yaw_min_, yaw_max_);
         want_pitch = std::clamp(0.0f, pitch_min_, pitch_max_);
+        if (heading_ == want_heading && (!pitches || pitch_ == want_pitch)) {
+            return;
+        }
     }
 
     const f32 prev_h = heading_;

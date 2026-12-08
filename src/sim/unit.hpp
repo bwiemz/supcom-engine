@@ -27,7 +27,10 @@
 #include <utility>
 #include <vector>
 
-namespace osc::sim { class Manipulator; }
+namespace osc::sim {
+class AimManipulator;
+class Manipulator;
+} // namespace osc::sim
 namespace osc::blueprints { class BlueprintStore; }
 
 struct lua_State;
@@ -663,14 +666,27 @@ public:
     const std::string& layer() const { return layer_.str(); }
     UnitLayer layer_enum() const { return layer_.kind(); }
     u8 layer_bit() const { return layer_.bit(); }
-    void set_layer(std::string_view l) { layer_.set(l); }
-    void set_layer(UnitLayer l) { layer_.set(l); }
+    void set_layer(std::string_view l) {
+        const UnitLayer prev = layer_.kind();
+        layer_.set(l);
+        if (layer_.kind() != prev) on_layer_changed();
+    }
+    void set_layer(UnitLayer l) {
+        const UnitLayer prev = layer_.kind();
+        layer_.set(l);
+        if (layer_.kind() != prev) on_layer_changed();
+    }
 
     const std::string& armor_type() const { return armor_type_.str(); }
     void set_armor_type(std::string_view t) { armor_type_ = InternedString(t); }
 
     bool is_being_built() const { return is_being_built_; }
-    void set_is_being_built(bool b) { is_being_built_ = b; }
+    void set_is_being_built(bool b) {
+        if (is_being_built_ == b) return;
+        is_being_built_ = b;
+        ++owner_weapon_epoch_;
+        note_target_world_changed();
+    }
     bool producing() const { return economy_.production_active && !is_being_built_ && !dying_; }
     /// Whether its last step kept its storage in its army's (Moho's CEconStorage).
     bool holds_storage() const { return holds_storage_; }
@@ -691,6 +707,8 @@ public:
 
     // Weapons
     void add_weapon(std::unique_ptr<Weapon> w);
+    u32 owner_weapon_epoch() const { return owner_weapon_epoch_; }
+    void bump_owner_weapon_epoch() { ++owner_weapon_epoch_; }
     Weapon* get_weapon(i32 index);
     const std::vector<std::unique_ptr<Weapon>>& weapons() const {
         return weapons_;
@@ -827,6 +845,7 @@ public:
     void set_fire_state(i32 s) {
         if (fire_state_ != s) {
             fire_state_ = s;
+            ++owner_weapon_epoch_;
             request_ui_refresh();
         }
     }
@@ -1100,6 +1119,33 @@ public:
             note_command_edited();
         }
         return out;
+    }
+
+    /// Speculative parallel patrol/guard enemy scan computed before serial Sim::orders commit.
+    struct SpeculativeOrderScan {
+        const Unit* unit = nullptr;
+        u32 command_id = 0;
+        u32 owner_epoch = 0;
+        u64 weapon_digest = 0;
+        EntityId best_id{};
+        bool is_patrol = false;
+    };
+    struct SpeculativeOrderPlan {
+        const SpeculativeOrderScan* entry = nullptr;
+        const u64* world_epoch = nullptr;
+        u64 snapshot_world_epoch = 0;
+    };
+    static void set_speculative_order_plan(const SpeculativeOrderPlan* plan);
+    static const SpeculativeOrderPlan* speculative_order_plan();
+    /// Pure read-only patrol/guard enemy scan (safe across threads once registry indexes are warm).
+    bool speculate_order_scan(const EntityRegistry& registry, const SimState& sim,
+                              SpeculativeOrderScan& out) const;
+    /// The weapon a guard or patrol looks for enemies with (Moho's GetPrimaryWeapon).
+    const Weapon* scan_weapon() const;
+    bool has_silo_assist() const { return static_cast<bool>(silo_assist_id_); }
+    bool has_reclaim_activity() const {
+        return reclaim_held_ || economy_.reclaim_mass != 0.0 || economy_.reclaim_energy != 0.0 ||
+               economy_.reclaimed_mass != 0.0 || economy_.reclaimed_energy != 0.0;
     }
 
     /// Moho's attacker stage, in its army's step of CArmyImpl::OnTick.
@@ -1419,8 +1465,11 @@ public:
     }
     void set_unit_state(UnitState s, bool v) {
         const u64 bit = u64{1} << static_cast<u8>(s);
-        if (v) unit_state_bits_ |= bit;
-        else unit_state_bits_ &= ~bit;
+        const u64 next = v ? (unit_state_bits_ | bit) : (unit_state_bits_ & ~bit);
+        if (next != unit_state_bits_) {
+            unit_state_bits_ = next;
+            ++owner_weapon_epoch_;
+        }
     }
     void set_unit_state(std::string_view state, bool v) {
         if (const auto s = find_unit_state(state)) {
@@ -1461,7 +1510,13 @@ public:
     void clear_cargo() { cargo_ids_.clear(); }
 
     EntityId transport_id() const { return transport_id_; }
-    void set_transport_id(EntityId id) { transport_id_ = id; }
+    void set_transport_id(EntityId id) {
+        if (transport_id_ == id) return;
+        transport_id_ = id;
+        ++owner_weapon_epoch_;
+        note_target_world_changed();
+        note_proj_world_changed();
+    }
     bool is_loaded() const { return static_cast<bool>(transport_id_); }
 
     f32 speed_mult() const { return speed_mult_; }
@@ -1853,11 +1908,26 @@ public:
     bool overcharge_paused() const { return overcharge_paused_; }
     void set_overcharge_paused(bool b) { overcharge_paused_ = b; }
     bool is_cloaked() const { return cloaked_; }
-    void set_cloaked(bool v) { cloaked_ = v; }
+    void set_cloaked(bool v) {
+        if (cloaked_ == v) return;
+        cloaked_ = v;
+        note_target_world_changed();
+        note_intel_world_changed();
+    }
     bool has_radar_stealth() const { return radar_stealth_; }
-    void set_radar_stealth(bool v) { radar_stealth_ = v; }
+    void set_radar_stealth(bool v) {
+        if (radar_stealth_ == v) return;
+        radar_stealth_ = v;
+        note_target_world_changed();
+        note_intel_world_changed();
+    }
     bool has_sonar_stealth() const { return sonar_stealth_; }
-    void set_sonar_stealth(bool v) { sonar_stealth_ = v; }
+    void set_sonar_stealth(bool v) {
+        if (sonar_stealth_ == v) return;
+        sonar_stealth_ = v;
+        note_target_world_changed();
+        note_intel_world_changed();
+    }
     bool auto_mode() const { return auto_mode_; }
     void set_auto_mode(bool v) { auto_mode_ = v; }
     /// Factory repeat-build flag (UserUnit:IsRepeatQueue / SetRepeatQueue):
@@ -2229,8 +2299,17 @@ public:
     }
 
     // Animated bone matrices (computed lazily on demand / snapshot capture from pose_)
-    const std::vector<BonePose>& pose() const { return pose_; }
-    bool has_animated_pose() const { return !pose_.empty(); }
+    /// Materialize any deferred bone pose updates. Must only be called on SimThread or on
+    /// disjoint Unit instances (e.g. inside Capture::entities strictly before Capture::effects).
+    void ensure_pose() const;
+    const std::vector<BonePose>& pose() const {
+        ensure_pose();
+        return pose_;
+    }
+    bool has_animated_pose() const {
+        ensure_pose();
+        return !pose_.empty();
+    }
     u32 compute_skinning_matrices(std::vector<std::array<f32, 16>>& out) const;
     u32 append_skinning_matrices(std::vector<std::array<f32, 16>>& out) const;
     std::vector<std::array<f32, 16>> animated_bone_matrices() const;
@@ -2241,9 +2320,18 @@ public:
     Manipulator* add_manipulator(std::unique_ptr<Manipulator> m);
     void remove_manipulator(Manipulator* m);
     void tick_manipulators(f32 dt, lua_State* L);
-    void mark_pose_dirty() { pose_dirty_ = true; }
-    void mark_pose_order_dirty() { pose_order_dirty_ = true; }
+    void mark_pose_dirty() {
+        pose_dirty_ = true;
+        ++owner_weapon_epoch_;
+        if (layer_.kind() == UnitLayer::Seabed) note_target_world_changed();
+    }
+    void mark_pose_order_dirty() {
+        pose_order_dirty_ = true;
+        ++owner_weapon_epoch_;
+    }
     void rebuild_manipulator_flags();
+    void on_bone_data_changed() override;
+    u32 manipulator_version() const { return manipulator_version_; }
     bool has_builder_arm() const { return has_builder_arm_; }
     bool has_collision_detector() const { return has_collision_detector_; }
     bool has_aim_manipulator() const { return has_aim_manipulator_; }
@@ -2375,8 +2463,11 @@ public:
     void clear_painted_intel() {
         has_painted_intel_ = false;
         painted_intel_ = PaintedIntel{};
+        painted_enabled_mask_ = 0;
         intel_dirty_ = true;
     }
+    u8 painted_enabled_mask() const { return painted_enabled_mask_; }
+    void set_painted_enabled_mask(u8 mask) { painted_enabled_mask_ = mask; }
     bool intel_dirty() const { return intel_dirty_; }
     void clear_intel_dirty() { intel_dirty_ = false; }
 
@@ -2386,27 +2477,52 @@ public:
 
     // Transient recon masks mirrored from SimState::prev_entity_vis_ / los_ever_
     // (rebuilt on StateIO::load in SimState::build_intel_grids()).
+    // Full 4-bit/army snapshot (vision=1, radar=2, sonar=4, omni=8) packed inline for 32 armies.
     u32 recon_any_mask() const { return recon_any_mask_; }
     u32 recon_omni_mask() const { return recon_omni_mask_; }
     u32 los_ever_mask() const { return los_ever_mask_; }
+    u8 recon_vis_bits(u32 army) const {
+        if (army >= 32) return 0;
+        return static_cast<u8>((recon_vis_[army >> 4] >> ((army & 15u) << 2)) & 0xFu);
+    }
+    bool has_any_recon_vis() const { return (recon_vis_[0] | recon_vis_[1]) != 0; }
+    void clear_recon_vis() { recon_vis_ = {0, 0}; }
+    void set_recon_vis_bits(u32 army, u8 bits) {
+        if (army >= 32) return;
+        const size_t w = army >> 4;
+        const u32 sh = (army & 15u) << 2;
+        const u64 mask = u64{0xFu} << sh;
+        recon_vis_[w] = (recon_vis_[w] & ~mask) | (static_cast<u64>(bits & 0xFu) << sh);
+        set_recon_army_state(army, (bits & 0xFu) != 0, (bits & 0x8u) != 0);
+    }
     void set_recon_masks(u32 any_mask, u32 omni_mask, u32 los_ever_mask) {
+        const bool changed = recon_any_mask_ != any_mask || recon_omni_mask_ != omni_mask ||
+                             los_ever_mask_ != los_ever_mask;
         recon_any_mask_ = any_mask;
         recon_omni_mask_ = omni_mask;
         los_ever_mask_ = los_ever_mask;
+        if (changed) note_target_world_changed();
     }
     void set_recon_army_state(u32 army, bool any, bool omni) {
         if (army >= 32) return;
         const u32 bit = u32{1} << army;
+        const u32 prev_any = recon_any_mask_;
+        const u32 prev_omni = recon_omni_mask_;
         if (any) recon_any_mask_ |= bit;
         else recon_any_mask_ &= ~bit;
         if (omni) recon_omni_mask_ |= bit;
         else recon_omni_mask_ &= ~bit;
+        if (recon_any_mask_ != prev_any || recon_omni_mask_ != prev_omni) {
+            note_target_world_changed();
+        }
     }
     void set_los_ever_army(u32 army, bool seen) {
         if (army >= 32) return;
         const u32 bit = u32{1} << army;
+        const u32 prev = los_ever_mask_;
         if (seen) los_ever_mask_ |= bit;
         else los_ever_mask_ &= ~bit;
+        if (los_ever_mask_ != prev) note_target_world_changed();
     }
 
     // Transient 16u per-army targeting-grid handle (owned by EntityRegistry).
@@ -2665,10 +2781,6 @@ private:
     /// first, or null (unit_patrol.cpp).
     Entity* best_enemy(const std::vector<Entity*>& candidates, f32 range, SimContext& ctx,
                        bool may_target_checked = false);
-    /// The weapon a guard or patrol looks for enemies with (Moho's
-    /// GetPrimaryWeapon: weapon 0, unless it fires only on death, by hand,
-    /// or not at all), or null.
-    const Weapon* scan_weapon() const;
     /// An enemy its scans leave alone (Moho's IsTargetExempt): the target of
     /// a reclaim or capture in its queue, or a unit its army's engineers are
     /// capturing.
@@ -2898,6 +3010,12 @@ private:
     void note_command_edited();
     void note_skirt_changed();
     void note_raised_platforms_changed();
+    void note_target_world_changed();
+    void note_proj_world_changed();
+    void note_intel_world_changed();
+    void on_layer_changed();
+    void normalize_pending_orientation();
+    bool bone_affected_by_deferred_pose(i32 bone) const;
     void note_motion_type_changed();
     void update_motion_horz(lua_State* L, bool crossing, const Vector3& from);
     void raise_motion_horz(MotionHorz next, lua_State* L);
@@ -2911,9 +3029,10 @@ private:
     /// Moho's CUnitMotion::CalcRollHack: the up its hull tilts to, from its
     /// lean into a dive and its rock (add_recoil_impulse).
     Vector3 dive_lean_normal(f32 diving_speed);
-    void update_pose();
+    void update_pose() const;
     /// CAniPoseBone::GetCompositeTransform: a bone composed down from our transform.
     BonePose posed_bone(const BoneData& bd, i32 bone) const;
+    BonePose posed_bone_impl(const BoneData& bd, i32 bone, bool use_posed) const;
     /// Give up slots whose unit is no longer aboard (it died, was taken off
     /// the cargo list, or left), as Moho's TransportUnreserveUnattachedSpots.
     void release_stale_slots(const EntityRegistry& registry);
@@ -3376,14 +3495,20 @@ private:
     bool lifts_off_ = false;
     mutable bool intel_states_cache_dirty_ = true;
     bool has_painted_intel_ = false;
+    u8 painted_enabled_mask_ = 0;
     bool intel_dirty_ = true;
-    bool pose_dirty_ = true;
-    bool pose_order_dirty_ = true;
+    mutable bool pose_dirty_ = true;
+    mutable bool pose_order_dirty_ = true;
     bool has_builder_arm_ = false;
     bool has_collision_detector_ = false;
     bool has_slaver_ = false;
     bool has_aim_manipulator_ = false;
     bool has_always_active_pose_ = false;
+    bool can_defer_pose_ = false;
+    u32 owner_weapon_epoch_ = 1;
+    u32 manipulator_version_ = 1;
+    u64 pose_affected_mask_ = ~u64{0};
+    std::array<u64, 2> recon_vis_{0, 0};
 
     // --- Large inline subsystems & 8-byte aligned containers ---
     f64 build_time_ = 0;        // target's Economy.BuildTime
@@ -3407,10 +3532,10 @@ private:
     std::unordered_set<std::string> categories_;
     std::vector<UnitCommand> rally_orders_; // see rally_orders()
     std::vector<std::unique_ptr<Manipulator>> manipulators_;
-    std::vector<BonePose> pose_; // empty: the bind pose
-    std::vector<Manipulator*> pose_order_;
-    PoseLocals pose_locals_;
-    const BoneData* pose_bone_data_ = nullptr;
+    mutable std::vector<BonePose> pose_; // empty: the bind pose
+    mutable std::vector<Manipulator*> pose_order_;
+    mutable PoseLocals pose_locals_;
+    mutable const BoneData* pose_bone_data_ = nullptr;
     std::vector<EntityId> cargo_ids_;
     std::vector<EntityId> stored_ids_;
     std::vector<EntityId> storage_reserved_;

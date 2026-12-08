@@ -129,7 +129,13 @@ void MotionTypeField::set(std::string_view s) {
 }
 
 void Unit::add_weapon(std::unique_ptr<Weapon> w) {
+    if (can_defer_pose_) {
+        ensure_pose();
+        can_defer_pose_ = false;
+        pose_affected_mask_ = ~u64{0};
+    }
     weapons_.push_back(std::move(w));
+    ++owner_weapon_epoch_;
 }
 
 bool reclaim_target_valid(const Entity& target) {
@@ -602,6 +608,7 @@ f32 Unit::skirt_reach() const {
 }
 
 void Unit::on_command_added(const UnitCommand& cmd, bool front_changed) {
+    ++owner_weapon_epoch_;
     if (destroyed()) return;
     const EntityRegistry* reg = registry();
     if (!reg) return;
@@ -619,6 +626,7 @@ void Unit::on_command_added(const UnitCommand& cmd, bool front_changed) {
 }
 
 void Unit::on_command_removed(u32 cmd_id, CommandType type, bool front_changed) {
+    ++owner_weapon_epoch_;
     if (destroyed()) return;
     const EntityRegistry* reg = registry();
     if (!reg) return;
@@ -634,6 +642,7 @@ void Unit::on_command_removed(u32 cmd_id, CommandType type, bool front_changed) 
 }
 
 void Unit::on_commands_clearing() {
+    ++owner_weapon_epoch_;
     if (destroyed()) return;
     const EntityRegistry* reg = registry();
     if (!reg) return;
@@ -643,6 +652,8 @@ void Unit::on_commands_clearing() {
 }
 
 void Unit::on_category_added(u32 cat_id) {
+    ++owner_weapon_epoch_;
+    note_target_world_changed();
     const EntityRegistry* reg = registry();
     if (!reg) return;
     static const CategoryName kStaging{"AIRSTAGINGPLATFORM"};
@@ -690,6 +701,58 @@ void Unit::note_raised_platforms_changed() {
     if (const EntityRegistry* reg = registry()) {
         reg->note_raised_platform_changed(*this);
     }
+    if (SimState* s = sim_state(); s && !s->destroying()) {
+        s->mark_raised_platforms_grid_dirty();
+    }
+}
+
+void Unit::note_target_world_changed() {
+    if (SimState* s = sim_state(); s && !s->destroying()) {
+        s->bump_target_world_epoch();
+    }
+}
+
+void Unit::note_proj_world_changed() {
+    if (SimState* s = sim_state(); s && !s->destroying()) {
+        s->bump_proj_world_epoch();
+    }
+}
+
+void Unit::note_intel_world_changed() {
+    if (SimState* s = sim_state(); s && !s->destroying()) {
+        s->bump_intel_world_epoch();
+    }
+}
+
+void Unit::on_layer_changed() {
+    ++owner_weapon_epoch_;
+    if (SimState* s = sim_state(); s && !s->destroying()) {
+        s->bump_target_world_epoch();
+        s->bump_proj_world_epoch();
+        s->bump_intel_world_epoch();
+    }
+}
+
+void Unit::normalize_pending_orientation() {
+    const Quaternion& q = pending_orientation();
+    const auto q_eq = [](const Quaternion& a, const Quaternion& b) {
+        return std::bit_cast<u32>(a.x) == std::bit_cast<u32>(b.x) &&
+               std::bit_cast<u32>(a.y) == std::bit_cast<u32>(b.y) &&
+               std::bit_cast<u32>(a.z) == std::bit_cast<u32>(b.z) &&
+               std::bit_cast<u32>(a.w) == std::bit_cast<u32>(b.w);
+    };
+    if (ori_norm_fixed() && q_eq(orientation(), q)) {
+        return;
+    }
+    const Quaternion n = quat_normalized_moho(q);
+    if (q_eq(n, q)) {
+        if (!q_eq(orientation(), n)) {
+            set_orientation(n);
+        }
+        set_ori_norm_fixed(true);
+        return;
+    }
+    set_orientation(n);
 }
 
 void Unit::note_motion_type_changed() {
@@ -699,6 +762,9 @@ void Unit::note_motion_type_changed() {
         if (has_blip_cache() && !in_dirty_blips()) {
             reg->mark_blip_dirty(*this);
         }
+    }
+    if (SimState* s = sim_state(); s && !s->destroying()) {
+        s->mark_raised_platforms_grid_dirty();
     }
 }
 
@@ -717,6 +783,7 @@ void Unit::note_jammer_changed() {
 void Unit::set_capture_target_id(EntityId id) {
     const EntityId old_id = std::exchange(capture_target_id_, id);
     if (old_id != id) {
+        note_target_world_changed();
         if (const EntityRegistry* reg = registry()) {
             reg->note_capture_target_changed(*this, old_id, id);
         }
@@ -843,6 +910,12 @@ void Unit::begin_dying() {
     if (dying_) return;
     dying_ = true;
     needs_kill_cleanup_ = true;
+    ++owner_weapon_epoch_;
+    if (SimState* s = sim_state(); s && !s->destroying()) {
+        s->bump_target_world_epoch();
+        s->bump_proj_world_epoch();
+        s->bump_intel_world_epoch();
+    }
     if (const EntityRegistry* reg = registry()) {
         reg->note_unit_began_dying(*this);
         if (!destroyed() && !command_queue_.empty()) {
@@ -926,14 +999,16 @@ void Unit::update_speed_through() {
         return type == CommandType::Move || type == CommandType::Attack ||
                type == CommandType::Patrol || type == CommandType::Guard;
     };
-    if (is_being_built() || dying_ || destroyed() || has_unit_state("Refueling")) {
+    if (is_being_built() || dying_ || destroyed() || has_unit_state(UnitState::Refueling)) {
         return;
     }
-    bool through = has_unit_state("ForceSpeedThrough") || has_unit_state("CannotFindPlaceToLand");
+    bool through = has_unit_state(UnitState::ForceSpeedThrough) ||
+                   has_unit_state(UnitState::CannotFindPlaceToLand);
     if (!through && !command_queue_.empty()) {
         const UnitCommand& current = command_queue_.front();
-        if (current.type == CommandType::Guard && can_fly() && !has_unit_state("Ferrying") &&
-            !has_category("EXPERIMENTAL")) {
+        static const CategoryName kExperimental{"EXPERIMENTAL"};
+        if (current.type == CommandType::Guard && can_fly() &&
+            !has_unit_state(UnitState::Ferrying) && !has_category(kExperimental)) {
             through = true;
         } else {
             through =
@@ -1129,6 +1204,20 @@ bool Unit::end_gone_loading(SimContext& ctx) {
 }
 
 bool Unit::end_gone_tasks(SimContext& ctx) {
+    static constexpr u64 kGoneTaskStateMask =
+        (u64{1} << static_cast<u8>(UnitState::Ferrying)) |
+        (u64{1} << static_cast<u8>(UnitState::WaitForFerry)) |
+        (u64{1} << static_cast<u8>(UnitState::AssistMoving)) |
+        (u64{1} << static_cast<u8>(UnitState::LandingOnPlatform)) |
+        (u64{1} << static_cast<u8>(UnitState::Refueling));
+    if (!attack_task_ && !teleporting_ && !overcharge_armed_ &&
+        (unit_state_bits_ & kGoneTaskStateMask) == 0 && sacrifice_order_ == 0 &&
+        !has_script_task() && retrieve_phase_ == RetrievePhase::None &&
+        landing_.phase == LandPhase::None && !factory_assist_build_ && assist_pending_bp_.empty() &&
+        !(build_target_id_ && build_released_with_order_) && !is_reclaiming() && !is_repairing() &&
+        !is_capturing()) {
+        return true;
+    }
     // An attack order taken away (cleared, replaced, removed): its task's end.
     if (!end_gone_attack(ctx.L)) {
         return false;
@@ -1143,20 +1232,22 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
     // A ferry, or a unit waiting for one, whose order is gone from the head
     // of its queue stops being one.
     const UnitCommand* head = command_queue_.empty() ? nullptr : &command_queue_.front();
-    if (has_unit_state("Ferrying") && !(head && head->type == CommandType::Ferry)) {
-        set_unit_state("Ferrying", false);
+    if (has_unit_state(UnitState::Ferrying) && !(head && head->type == CommandType::Ferry)) {
+        set_unit_state(UnitState::Ferrying, false);
         ferry_phase_ = FerryPhase::Load;
         ferry_index_ = 0;
         ferry_leg_set_ = false;
         ferry_for_ = EntityId();
     }
-    if (has_unit_state("WaitForFerry") && !(head && head->type == CommandType::WaitForFerry)) {
-        set_unit_state("WaitForFerry", false);
+    if (has_unit_state(UnitState::WaitForFerry) &&
+        !(head && head->type == CommandType::WaitForFerry)) {
+        set_unit_state(UnitState::WaitForFerry, false);
     }
     // A transport's AssistMove gone from the head of its queue, or another
     // in its place not yet begun, ends its task.
-    if (has_unit_state("AssistMoving") && !(head && head->type == CommandType::AssistMove &&
-                                            head->assist_phase != AssistPhase::Start)) {
+    if (has_unit_state(UnitState::AssistMoving) &&
+        !(head && head->type == CommandType::AssistMove &&
+          head->assist_phase != AssistPhase::Start)) {
         end_assist_move(ctx);
         if (destroyed() || !in_registry()) {
             return false;
@@ -1198,17 +1289,17 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
           head->assigned_id == landing_.carrier)) {
         abandon_landing(ctx.registry);
     }
-    if (has_unit_state("LandingOnPlatform") &&
+    if (has_unit_state(UnitState::LandingOnPlatform) &&
         !(head && head->type == CommandType::TransportReverseLoad &&
           head->target_id == entity_id())) {
-        set_unit_state("TransportLoading", false);
-        set_unit_state("LandingOnPlatform", false);
+        set_unit_state(UnitState::TransportLoading, false);
+        set_unit_state(UnitState::LandingOnPlatform, false);
         navigator_.set_speed_through_goal(false);
     }
     // A refuel (M206r) whose order is gone.
-    if (has_unit_state("Refueling") &&
+    if (has_unit_state(UnitState::Refueling) &&
         !(head && (head->type == CommandType::Dock || head->type == CommandType::TransportLoad))) {
-        set_unit_state("Refueling", false);
+        set_unit_state(UnitState::Refueling, false);
         navigator_.set_speed_through_goal(false);
     }
     // A factory whose guard order went while it built for the guarded
@@ -1323,6 +1414,36 @@ void Unit::tick_commands(f64 dt, SimContext& ctx) {
         end_script_task(ctx.L);
         return;
     }
+    // Single-branch idle fast path: structures and idle combat units with empty queues and no
+    // active order/transport/builder/manual-fire state exit in O(1).
+    static constexpr u64 kIdleGoneStateMask =
+        (u64{1} << static_cast<u8>(UnitState::Ferrying)) |
+        (u64{1} << static_cast<u8>(UnitState::WaitForFerry)) |
+        (u64{1} << static_cast<u8>(UnitState::AssistMoving)) |
+        (u64{1} << static_cast<u8>(UnitState::LandingOnPlatform)) |
+        (u64{1} << static_cast<u8>(UnitState::Refueling));
+    if (command_queue_.empty() && pickup_phase_ == PickupPhase::None && beam_up_ticks_ == 0 &&
+        !transport_slots_ && storage_reserved_.empty() && !transport_id_ &&
+        !(can_fly() && lifts_off_) && !has_builder_arm() && !order_reservation_.held &&
+        !air_combat_.flying && air_combat_.state == 0 && !attack_task_ && !teleporting_ &&
+        !overcharge_armed_ && (unit_state_bits_ & kIdleGoneStateMask) == 0 &&
+        sacrifice_order_ == 0 && !has_script_task() && retrieve_phase_ == RetrievePhase::None &&
+        landing_.phase == LandPhase::None && !factory_assist_build_ && assist_pending_bp_.empty() &&
+        !build_target_id_ && !repair_target_id_ && !reclaim_target_id_ && !capture_target_id_ &&
+        !stepping_aside_ && !silo_assist_id_) {
+        bool any_manual_fire = false;
+        for (const auto& w : weapons_) {
+            if (w->manual_fire) {
+                any_manual_fire = true;
+                break;
+            }
+        }
+        if (!any_manual_fire) {
+            arm_awaited_ = false;
+            silo_assist_renewed_ = false;
+            return;
+        }
+    }
     auto& registry = ctx.registry;
 
     if (!end_gone_loading(ctx)) {
@@ -1355,7 +1476,8 @@ void Unit::tick_commands(f64 dt, SimContext& ctx) {
     // carries the order out (Moho's motion target set, layer Air); so does an
     // experimental one made on the ground, with no order.
     if (can_fly() && !is_being_built() && (!command_queue_.empty() || lifts_off_) &&
-        !parent_entity_id() && (layer_ == "Land" || layer_ == "Water")) {
+        !parent_entity_id() &&
+        (layer_.kind() == UnitLayer::Land || layer_.kind() == UnitLayer::Water)) {
         take_off(ctx);
         if (destroyed() || !in_registry()) {
             return;
@@ -1382,6 +1504,7 @@ void Unit::tick_commands(f64 dt, SimContext& ctx) {
         }
         keep_stepping_aside();
         for (auto& weapon : weapons_) {
+            if (!weapon->manual_fire) continue;
             if (destroyed() || !in_registry() || dying_) {
                 return;
             }
@@ -1391,7 +1514,9 @@ void Unit::tick_commands(f64 dt, SimContext& ctx) {
             return;
         }
     }
-    tend_unfinished(ctx);
+    if (build_target_id_ || repair_target_id_) {
+        tend_unfinished(ctx);
+    }
     if (silo_assist_id_ && !silo_assist_renewed_) {
         end_silo_assist(ctx.L, registry);
     }
@@ -1798,7 +1923,7 @@ bool Unit::motion_tick(f64 dt, SimContext& ctx) {
     // (A hover's comes after its hover tick, which tilts it.)
     if (moho && is_mobile() && !can_fly() && !immobile() && !parent_entity_id() && !is_crashing() &&
         !is_hover()) {
-        set_orientation(quat_normalized_moho(pending_orientation()));
+        normalize_pending_orientation();
     }
 
     // A hovering aircraft circles its work (item 6).
@@ -1823,7 +1948,7 @@ bool Unit::motion_tick(f64 dt, SimContext& ctx) {
     // CUnitMotion::MoveTo commits a flier's every CalcMoveAir, flown or landed, normalizing its
     // orientation.
     if (can_fly() && !is_being_built() && motion_state_ == MotionState::None) {
-        set_orientation(quat_normalized_moho(pending_orientation()));
+        normalize_pending_orientation();
     }
     return true;
 }
@@ -3112,6 +3237,7 @@ bool Unit::start_capture(const UnitCommand& cmd, EntityRegistry& registry, lua_S
     economy_.capture_request.ask(mass_rate, energy_rate);
     set_capture_target_id(target_id);
     ++target_unit->captor_count_;
+    target_unit->note_target_world_changed();
 
     spdlog::info("start_capture: entity #{} capturing #{} ({} ticks, {:.1f} energy, {:.1f} mass; "
                  "{} captor(s))",
@@ -3189,6 +3315,7 @@ void Unit::stop_capturing(lua_State* L, EntityRegistry& registry) {
     auto* target_unit = static_cast<Unit*>(target);
     if (target_unit->is_dying()) return;
     target_unit->captor_count_ = std::max(target_unit->captor_count_ - 1, 0);
+    target_unit->note_target_world_changed();
     target_unit->call_lua_method_with_entity(L, "OnFailedBeingCaptured", this);
     call_lua_method_with_entity(L, "OnFailedCapture", registry.find(target_id));
 }
@@ -3521,7 +3648,11 @@ void Unit::enable_intel(std::string_view type) {
         } else if (*t == UnitIntelType::SonarStealth) {
             set_sonar_stealth(true);
         }
-        if (idx < kIntelSources) intel_dirty_ = true;
+        if (idx < kIntelSources) {
+            intel_dirty_ = true;
+            note_target_world_changed();
+            note_intel_world_changed();
+        }
         intel_states_cache_dirty_ = true;
         return;
     }
@@ -3538,7 +3669,11 @@ void Unit::disable_intel(std::string_view type) {
         const u16 bit = static_cast<u16>(1u << idx);
         if ((intel_present_mask_ & bit) != 0) {
             intel_enabled_mask_ = static_cast<u16>(intel_enabled_mask_ & ~bit);
-            if (idx < kIntelSources) intel_dirty_ = true;
+            if (idx < kIntelSources) {
+                intel_dirty_ = true;
+                note_target_world_changed();
+                note_intel_world_changed();
+            }
             intel_states_cache_dirty_ = true;
         }
         if (*t == UnitIntelType::Cloak) {
@@ -3573,7 +3708,11 @@ bool Unit::disable_maintenance_intel() {
     if ((hit & static_cast<u16>(1u << static_cast<u8>(UnitIntelType::SonarStealth))) != 0) {
         set_sonar_stealth(false);
     }
-    if ((hit & 0xFFu) != 0) intel_dirty_ = true;
+    if ((hit & 0xFFu) != 0) {
+        intel_dirty_ = true;
+        note_target_world_changed();
+        note_intel_world_changed();
+    }
     intel_states_cache_dirty_ = true;
     return true;
 }
@@ -3584,7 +3723,11 @@ void Unit::set_intel_radius(std::string_view type, f32 radius) {
         const u16 bit = static_cast<u16>(1u << idx);
         intel_present_mask_ |= bit;
         intel_radii_[idx] = radius;
-        if (idx < kIntelSources) intel_dirty_ = true;
+        if (idx < kIntelSources) {
+            intel_dirty_ = true;
+            note_target_world_changed();
+            note_intel_world_changed();
+        }
     } else {
         auto& custom = ensure_rare_lua().custom_intel_states;
         if (!custom) {
@@ -4484,7 +4627,7 @@ void Unit::tick_hover(const map::Terrain* terrain, u32 tick, SimRandom& random, 
         stand_on_ground(terrain, pending_position(), pending_orientation(), !moho);
     }
     surface_collision_ = false;
-    if (moho) set_orientation(quat_normalized_moho(pending_orientation()));
+    if (moho) normalize_pending_orientation();
 }
 
 void Unit::stand_on_ground(const map::Terrain* terrain, Vector3 at, const Quaternion& facing,
@@ -5261,6 +5404,9 @@ void Unit::call_lua_method_with_entity(lua_State* L, const char* method_name,
 // ---------------------------------------------------------------------------
 
 Manipulator* Unit::add_manipulator(std::unique_ptr<Manipulator> m) {
+    if (can_defer_pose_) {
+        ensure_pose();
+    }
     m->set_owner(this);
     auto* raw = m.get();
     manipulators_.push_back(std::move(m));
@@ -5270,20 +5416,28 @@ Manipulator* Unit::add_manipulator(std::unique_ptr<Manipulator> m) {
     return raw;
 }
 
+void Unit::on_bone_data_changed() {
+    rebuild_manipulator_flags();
+}
+
 void Unit::rebuild_manipulator_flags() {
+    ++manipulator_version_;
     has_builder_arm_ = false;
     has_collision_detector_ = false;
     has_slaver_ = false;
     has_aim_manipulator_ = false;
     has_always_active_pose_ = false;
+    bool has_non_simple_pose = false;
+    u64 direct_mask = 0;
     for (const auto& m : manipulators_) {
+        if (m->is_destroyed()) continue;
         switch (m->kind()) {
         case Manipulator::Kind::Aim: {
-            const auto& aim = static_cast<const AimManipulator&>(*m);
+            auto* aim = static_cast<AimManipulator*>(m.get());
             has_aim_manipulator_ = true;
-            if (aim.builder_arm()) {
+            if (aim->builder_arm()) {
                 has_builder_arm_ = true;
-                if (aim.enabled() || aim.aims_straight_on_disable()) {
+                if (aim->enabled() || aim->aims_straight_on_disable()) {
                     has_always_active_pose_ = true;
                 }
             }
@@ -5297,7 +5451,49 @@ void Unit::rebuild_manipulator_flags() {
                 has_always_active_pose_ = true;
             }
             break;
-        default: break;
+        case Manipulator::Kind::Rotate:
+        case Manipulator::Kind::Slide:
+            if (m->enabled()) {
+                const i32 bi = m->bone_index();
+                if (bi >= 0 && bi < 64) {
+                    direct_mask |= (u64{1} << bi);
+                } else if (bi >= 64) {
+                    has_non_simple_pose = true;
+                }
+            }
+            break;
+        case Manipulator::Kind::FootPlant: break;
+        default:
+            if (m->enabled()) {
+                has_non_simple_pose = true;
+            }
+            break;
+        }
+    }
+    const BoneData* bd = bone_data();
+    can_defer_pose_ = false;
+    pose_affected_mask_ = ~u64{0};
+    if (!has_builder_arm_ && !has_collision_detector_ && !has_always_active_pose_ && !has_slaver_ &&
+        !has_aim_manipulator_ && !has_non_simple_pose && weapons_.empty() && children().empty() &&
+        bd && bd->bones.size() <= 64) {
+        u64 affected = direct_mask;
+        for (size_t i = 0; i < bd->bones.size(); ++i) {
+            const i32 p = bd->bones[i].parent_index;
+            if (p >= 0 && static_cast<size_t>(p) < i && ((affected >> p) & 1ull) != 0) {
+                affected |= (u64{1} << i);
+            }
+        }
+        bool touches_target = false;
+        for (const i32 tb : bd->target_bones) {
+            if (tb >= 0 && static_cast<size_t>(tb) < bd->bones.size() &&
+                ((affected >> tb) & 1ull) != 0) {
+                touches_target = true;
+                break;
+            }
+        }
+        if (!touches_target) {
+            can_defer_pose_ = true;
+            pose_affected_mask_ = affected;
         }
     }
 }
@@ -5523,7 +5719,9 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
         pose_order_dirty_ = true;
         pose_dirty_ = true;
     }
-    update_pose();
+    if (!can_defer_pose_ || !weapons_.empty() || !children().empty()) {
+        update_pose();
+    }
     // Moho's CBuilderArmManipulator turns in the pose being built, and tells
     // the builder and the scripts from there.
     if (has_builder_arm_) {
@@ -5635,7 +5833,19 @@ void Unit::check_collision_detectors(lua_State* L) {
     }
 }
 
-void Unit::update_pose() {
+bool Unit::bone_affected_by_deferred_pose(i32 bone) const {
+    if (!can_defer_pose_) return true;
+    if (bone < 0 || bone >= 64) return true;
+    return ((pose_affected_mask_ >> bone) & 1ull) != 0;
+}
+
+void Unit::ensure_pose() const {
+    if (can_defer_pose_ && (pose_dirty_ || pose_order_dirty_ || pose_bone_data_ != bone_data())) {
+        update_pose();
+    }
+}
+
+void Unit::update_pose() const {
     const BoneData* bd = bone_data();
     if (!bd || manipulators_.empty()) {
         pose_.clear();
@@ -5705,6 +5915,7 @@ void Unit::update_pose() {
 }
 
 u32 Unit::append_skinning_matrices(std::vector<std::array<f32, 16>>& out) const {
+    ensure_pose();
     const BoneData* bd = bone_data();
     if (!bd || pose_.empty() || pose_.size() != bd->bones.size()) {
         return 0;
@@ -5748,6 +5959,14 @@ u32 Unit::animated_bone_count() const {
 BonePose Unit::bone_pose(i32 bone) const {
     const BoneData* bd = bone_data();
     if (!bd || !bd->is_valid(bone)) return {};
+    if (can_defer_pose_ && (pose_dirty_ || pose_order_dirty_ || pose_bone_data_ != bd)) {
+        if (bone_affected_by_deferred_pose(bone)) {
+            ensure_pose();
+        } else {
+            const BoneInfo& info = bd->bones[static_cast<size_t>(bone)];
+            return {info.world_position, info.world_rotation};
+        }
+    }
     if (static_cast<size_t>(bone) < pose_.size()) return pose_[static_cast<size_t>(bone)];
     const BoneInfo& info = bd->bones[static_cast<size_t>(bone)];
     return {info.world_position, info.world_rotation};
@@ -5789,20 +6008,35 @@ BonePose Unit::bone_world_transform(i32 bone) const {
 }
 
 BonePose Unit::posed_bone(const BoneData& bd, i32 bone) const {
+    bool use_posed = true;
+    if (can_defer_pose_ && (pose_dirty_ || pose_order_dirty_ || pose_bone_data_ != &bd)) {
+        if (bone_affected_by_deferred_pose(bone)) {
+            ensure_pose();
+        } else {
+            use_posed = false;
+        }
+    }
+    if (use_posed) {
+        use_posed = !pose_.empty() && pose_locals_.local.size() == bd.bones.size();
+    }
+    return posed_bone_impl(bd, bone, use_posed);
+}
+
+BonePose Unit::posed_bone_impl(const BoneData& bd, i32 bone, bool use_posed) const {
     const auto i = static_cast<size_t>(bone);
-    const bool posed = !pose_.empty() && pose_locals_.local.size() == bd.bones.size();
-    const BonePose rest = posed ? pose_locals_.local[i]
-                                : BonePose{bd.bones[i].local_position, bd.bones[i].local_rotation};
+    const BonePose rest = use_posed
+                              ? pose_locals_.local[i]
+                              : BonePose{bd.bones[i].local_position, bd.bones[i].local_rotation};
     const f32 s = bd.model_scale;
     const BonePose local{{rest.position.x * s, rest.position.y * s, rest.position.z * s},
                          rest.rotation};
     const i32 parent = bd.bones[i].parent_index;
     const bool model_space =
-        posed && i < pose_locals_.model_space.size() && pose_locals_.model_space[i] != 0;
+        use_posed && i < pose_locals_.model_space.size() && pose_locals_.model_space[i] != 0;
     if (model_space || parent < 0 || static_cast<size_t>(parent) >= i) {
         return compose_moho(local, {pending_position(), pending_orientation()});
     }
-    return compose_moho(local, posed_bone(bd, parent));
+    return compose_moho(local, posed_bone_impl(bd, parent, use_posed));
 }
 
 i32 Unit::target_point_count() const {

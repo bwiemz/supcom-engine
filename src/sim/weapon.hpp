@@ -314,12 +314,15 @@ public:
         const Weapon* weapon = nullptr;
         EntityId assumed_current_target{};
         EntityId best_id{};
+        u64 query_digest = 0;
     };
     struct SpeculativePlan {
         const SpeculativeTarget* entries = nullptr;
         size_t count = 0;
-        u64* mutation_epoch = nullptr;
-        u64 snapshot_epoch = 0;
+        const u64* world_epoch = nullptr;
+        u64 snapshot_world_epoch = 0;
+        u32 snapshot_owner_epoch = 0;
+        u64* legacy_mutation_epoch = nullptr;
     };
     /// Compute speculative unit-target spatial searches for all eligible weapons on `owner`
     /// (pure read-only; safe to call concurrently across distinct units once registry target_grid
@@ -327,10 +330,11 @@ public:
     static size_t speculate_unit_targets(const Unit& owner, const EntityRegistry& registry,
                                          const SimState* sim, SpeculativeTarget* out,
                                          size_t max_out);
+    /// Fast digest of query-relevant Weapon config fields (catches direct Lua binding writes).
+    u64 query_digest() const;
     /// Install/clear the active thread-local speculative plan during serial commit.
     static void set_speculative_plan(const SpeculativePlan* plan);
-    /// Bump the active speculative plan's mutation epoch when Lua or command routing runs during
-    /// serial commit, forcing remaining units to fall back to exact serial target search.
+    /// Legacy fallback notification when running without SimState::target_world_epoch_.
     static void note_world_mutated();
     /// The target is within MaxRadius (it may be tracked from farther) and
     /// outside MinRadius, horizontally.
@@ -477,6 +481,15 @@ private:
                                  f32 range, bool use_3d, const SimState* sim,
                                  const EntityRegistry& registry, bool may_target_checked,
                                  bool filters_checked, EntityId current_id) const;
+    /// Cached muzzle bone lookup (SimThread-only; guarded by owner.bone_data()).
+    i32 resolve_muzzle_bone(const Unit& owner) const;
+
+    // Transient SimThread-only caches (never mutated during parallel speculation).
+    mutable const BoneData* cached_muzzle_bd_ = nullptr;
+    mutable i32 cached_muzzle_bone_idx_ = -2;
+    mutable const AimManipulator* cached_fire_control_ = nullptr;
+    mutable u32 cached_fc_manip_ver_ = 0;
+    mutable std::string cached_fc_label_;
 };
 
 /// Moho's UserUnit::CanAttackTarget
