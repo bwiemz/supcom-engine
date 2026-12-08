@@ -226,6 +226,8 @@ LUA_API void  lua_setmanualgc (lua_State *L, int on);
 /* OpenSupCom (M224g): make the plain tables reachable from the table at
    `idx' (and their strings) permanent, skipped by the collector (lgc.h) */
 LUA_API void  lua_freeze (lua_State *L, int idx);
+/* OpenSupCom: freeze compiled Protos and rooted 0-upvalue C closures (lgc.c) */
+LUA_API void  lua_freeze_code (lua_State *L);
 
 /*
 ** miscellaneous functions

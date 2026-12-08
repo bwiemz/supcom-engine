@@ -2660,6 +2660,7 @@ void SimState::tick() {
                 lua_freeze(L_, -1);
                 lua_pop(L_, 1);
             }
+            lua_freeze_code(L_);
             lua_setlazysweep(L_, 1);
             lua_setmanualgc(L_, 1);
         }

@@ -302,7 +302,11 @@ public:
 
     // --- Platoons ---
     /// Flat open-addressed EntityId -> Platoon* ownership index for O(1) platoon
-    /// lookup without scanning every platoon in the army.
+    /// lookup without scanning every platoon in the army. When a unit briefly
+    /// belongs to >1 live platoon simultaneously (e.g., Unit::finish_build adds
+    /// a completed unit to ArmyPool after OnStopBeingBuilt already assigned it),
+    /// the slot stores nullptr and `overflow` holds all live owners in ascending
+    /// platoon_id() order.
     struct UnitPlatoonIndex {
         static constexpr u64 kEmptyKey = ~u64{0};
         static constexpr u64 kTombstoneKey = ~u64{1};
@@ -311,18 +315,20 @@ public:
 
         struct Slot {
             u64 key = kEmptyKey;
-            Platoon* platoon = nullptr;
+            Platoon* platoon = nullptr; // nullptr when multi-owned (see `overflow`)
         };
 
         std::vector<Slot> slots;
+        std::unordered_map<u64, std::vector<Platoon*>> overflow;
         size_t count = 0;
         size_t used = 0;
 
         Platoon* find(EntityId id) const;
-        void set(EntityId id, Platoon* platoon);
+        void add(EntityId id, Platoon* platoon);
         void erase_if_matches(EntityId id, const Platoon* platoon);
         void clear() {
             slots.clear();
+            overflow.clear();
             count = 0;
             used = 0;
         }

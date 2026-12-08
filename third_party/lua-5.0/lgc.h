@@ -49,6 +49,7 @@ void luaC_endsweep (lua_State *L);
 void luaC_link (lua_State *L, GCObject *o, lu_byte tt);
 void luaC_freeze (lua_State *L, Table *t);
 void luaC_freezeclosure (lua_State *L, Closure *cl);
+void luaC_freezecode (lua_State *L);
 void luaC_frozenwrite (lua_State *L, Table *t);
 
 

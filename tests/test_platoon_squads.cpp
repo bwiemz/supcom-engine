@@ -285,3 +285,61 @@ TEST_CASE("FormPlatoon, CanFormPlatoon, clean_up_platoons, and snapshot load pre
     }
     CHECK(restored.compute_sync_checksum() == sim.compute_sync_checksum());
 }
+
+TEST_CASE("ArmyBrain::UnitPlatoonIndex handles multi-platoon ownership identically to linear scan",
+          "[sim][platoon][snapshot]") {
+    const auto eid = [](osc::u32 n) { return EntityId::of(n, 1); };
+    ArmyBrain brain;
+    Platoon* pool = brain.create_platoon("ArmyPool");
+    pool->set_unique_name("ArmyPool");
+    Platoon* p1 = brain.create_platoon("Strike1");
+    Platoon* p2 = brain.create_platoon("Strike2");
+    Platoon* p3 = brain.create_platoon("Strike3");
+
+    // Simulate Unit::finish_build adding unit 42 to ArmyPool after OnStopBeingBuilt
+    // already assigned it to p1 (and also test 3-platoon membership with p2).
+    p1->add_unit(eid(42));
+    pool->add_unit(eid(42));
+    CHECK(pool->has_unit(eid(42)));
+    CHECK(p1->has_unit(eid(42)));
+    // Creation-order scan finds lowest platoon_id() first (pool < p1).
+    CHECK(brain.find_unit_platoon(eid(42)) == pool);
+
+    p2->add_unit(eid(42));
+    CHECK(brain.find_unit_platoon(eid(42)) == pool);
+
+    // Removing p1 keeps pool as earliest live owner while p2 remains.
+    p1->remove_unit(eid(42));
+    CHECK(brain.find_unit_platoon(eid(42)) == pool);
+    CHECK_FALSE(p1->has_unit(eid(42)));
+    CHECK(p2->has_unit(eid(42)));
+
+    // Re-add to p1, then destroy p2; demotes from 3 -> 2 -> 1 cleanly.
+    p1->add_unit(eid(42));
+    brain.destroy_platoon(p2);
+    CHECK(brain.find_unit_platoon(eid(42)) == pool);
+    p1->clear_units();
+    CHECK(brain.find_unit_platoon(eid(42)) == pool);
+
+    // Re-create multi-membership {pool, p1} and verify remove_unit_from_other_platoons
+    // removes from BOTH pool and p1 while keeping p3 intact.
+    p1->add_unit(eid(42));
+    p3->add_unit(eid(42));
+    brain.remove_unit_from_other_platoons(eid(42), p3);
+    CHECK_FALSE(pool->has_unit(eid(42)));
+    CHECK_FALSE(p1->has_unit(eid(42)));
+    CHECK(p3->has_unit(eid(42)));
+    CHECK(brain.find_unit_platoon(eid(42)) == p3);
+
+    // Verify rebuild_platoon_indices() preserves multi-platoon ownership and ascending order.
+    pool->add_unit(eid(77));
+    p1->add_unit(eid(77));
+    p3->add_unit(eid(77));
+    brain.rebuild_platoon_indices();
+    CHECK(brain.find_unit_platoon(eid(77)) == pool);
+    brain.remove_unit_from_other_platoons(eid(77), nullptr);
+    CHECK_FALSE(pool->has_unit(eid(77)));
+    CHECK_FALSE(p1->has_unit(eid(77)));
+    CHECK_FALSE(p3->has_unit(eid(77)));
+    CHECK(brain.find_unit_platoon(eid(77)) == nullptr);
+}

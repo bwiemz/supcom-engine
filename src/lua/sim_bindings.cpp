@@ -5352,9 +5352,7 @@ static int l_NotifyUpgrade(lua_State* L) {
     }
 
     if (auto* brain = sim->get_army(from->army())) {
-        if (sim::Platoon* p = brain->find_unit_platoon(to->entity_id())) {
-            p->remove_unit(to->entity_id());
-        }
+        brain->remove_unit_from_other_platoons(to->entity_id(), nullptr);
         if (sim::Platoon* p = brain->find_unit_platoon(from->entity_id())) {
             const std::string squad = p->get_unit_squad(from->entity_id());
             p->add_unit(to->entity_id());

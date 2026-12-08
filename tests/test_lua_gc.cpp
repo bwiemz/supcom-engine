@@ -859,3 +859,63 @@ TEST_CASE("New C-API primitives: createtable, pushvec3, get_cobject, hostkeys, e
     REQUIRE(lua.run("setmetatable(cat_a, nil)").empty());
     CHECK(osc_lua_category_write_epoch(L) > cw3);
 }
+
+TEST_CASE("lua_freeze_code freezes loaded Protos and rooted 0-upvalue C closures safely",
+          "[lua_gc]") {
+    Lua lua;
+    lua_State* L = lua.L;
+    lua_setlazysweep(L, 1);
+
+    auto noop_cfunc = [](lua_State*) -> int { return 0; };
+    lua_pushcfunction(L, noop_cfunc);
+    lua_setglobal(L, "global_c_fn");
+    lua_newtable(L);
+    lua_pushstring(L, "unit_methods");
+    lua_newtable(L);
+    lua_pushstring(L, "Method");
+    lua_pushcfunction(L, noop_cfunc);
+    lua_rawset(L, -3);
+    lua_rawset(L, -3);
+    lua_setglobal(L, "moho");
+
+    REQUIRE(lua.run(R"(
+        function make_adder(base)
+            return function(x) return base + x .. '_ok' end
+        end
+        add10 = make_adder(10)
+        weak_closures = setmetatable({ temp = function() return 1 end }, { __mode = 'v' })
+    )")
+                .empty());
+
+    lua_freeze_code(L);
+
+    // Loaded Proto and rooted 0-upvalue C closures must be frozen on frozengc.
+    lua_getglobal(L, "add10");
+    const auto* lcl = static_cast<const Closure*>(lua_topointer(L, -1));
+    REQUIRE(lcl != nullptr);
+    REQUIRE(!lcl->c.isC);
+    CHECK(isfrozen(lcl->l.p));
+    CHECK_FALSE(isfrozen(&lcl->l)); // LClosure itself stays collectable
+    lua_pop(L, 1);
+
+    lua_getglobal(L, "global_c_fn");
+    const auto* gcl = static_cast<const Closure*>(lua_topointer(L, -1));
+    REQUIRE(gcl != nullptr);
+    CHECK(isfrozen(&gcl->c));
+    lua_pop(L, 1);
+
+    lua_getglobal(L, "moho");
+    lua_pushstring(L, "unit_methods");
+    lua_rawget(L, -2);
+    lua_pushstring(L, "Method");
+    lua_rawget(L, -2);
+    const auto* mcl = static_cast<const Closure*>(lua_topointer(L, -1));
+    REQUIRE(mcl != nullptr);
+    CHECK(isfrozen(&mcl->c));
+    lua_pop(L, 3);
+
+    // Weak table holding an LClosure still clears on GC (only its Proto froze).
+    lua.collect();
+    lua.sweep_all(1 << 20);
+    REQUIRE(lua.run("assert(add10(5) == '15_ok'); assert(weak_closures.temp == nil)").empty());
+}

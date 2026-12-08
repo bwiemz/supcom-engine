@@ -862,6 +862,13 @@ LUA_API void lua_freeze (lua_State *L, int idx) {
   lua_unlock(L);
 }
 
+
+LUA_API void lua_freeze_code (lua_State *L) {
+  lua_lock(L);
+  luaC_freezecode(L);
+  lua_unlock(L);
+}
+
 LUA_API int lua_sweepstep (lua_State *L, int work) {
   int ended;
   lua_lock(L);

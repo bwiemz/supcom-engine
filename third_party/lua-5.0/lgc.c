@@ -774,6 +774,57 @@ void luaC_freezeclosure (lua_State *L, Closure *cl) {
 }
 
 
+static void freeze_cclosures_in_table (Table *t) {
+  int i;
+  for (i = 0; i < t->sizearray; i++) {
+    const TObject *o = &t->array[i];
+    if (ttisfunction(o)) {
+      Closure *cl = clvalue(o);
+      if (cl->c.isC && cl->c.nupvalues == 0) {
+        cl->c.marked |= cast(lu_byte, (1u<<FROZENBIT) | (1u<<4u));
+      }
+    }
+  }
+  for (i = 0; i < sizenode(t); i++) {
+    const TObject *o = gval(gnode(t, i));
+    if (ttisfunction(o)) {
+      Closure *cl = clvalue(o);
+      if (cl->c.isC && cl->c.nupvalues == 0) {
+        cl->c.marked |= cast(lu_byte, (1u<<FROZENBIT) | (1u<<4u));
+      }
+    }
+  }
+}
+
+
+void luaC_freezecode (lua_State *L) {
+  global_State *g = G(L);
+  GCObject *o;
+  luaC_endsweep(L);  /* every live object on `rootgc' */
+  for (o = g->rootgc; o != NULL; o = o->gch.next) {
+    if (o->gch.tt == LUA_TPROTO) {
+      freeze_proto(L, gcotop(o));
+    }
+  }
+  if (ttistable(gt(L))) {
+    Table *globals = hvalue(gt(L));
+    const TObject *moho;
+    freeze_cclosures_in_table(globals);
+    moho = luaH_getstr(globals, luaS_newliteral(L, "moho"));
+    if (ttistable(moho)) {
+      Table *mt = hvalue(moho);
+      int i;
+      freeze_cclosures_in_table(mt);
+      for (i = 0; i < sizenode(mt); i++) {
+        const TObject *v = gval(gnode(mt, i));
+        if (ttistable(v)) freeze_cclosures_in_table(hvalue(v));
+      }
+    }
+  }
+  move_frozen_off_rootgc(g);
+}
+
+
 void luaC_freeze (lua_State *L, Table *root) {
   global_State *g = G(L);
   Table **stack = NULL;

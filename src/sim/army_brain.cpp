@@ -508,7 +508,15 @@ Platoon* ArmyBrain::UnitPlatoonIndex::find(EntityId id) const {
     size_t idx = platoon_index_hash(key, mask);
     for (;;) {
         const Slot& s = slots[idx];
-        if (s.key == key) return s.platoon;
+        if (s.key == key) {
+            if (s.platoon) return !s.platoon->destroyed() ? s.platoon : nullptr;
+            if (const auto it = overflow.find(key); it != overflow.end()) {
+                for (Platoon* p : it->second) {
+                    if (p && !p->destroyed()) return p;
+                }
+            }
+            return nullptr;
+        }
         if (s.key == kEmptyKey) return nullptr;
         idx = (idx + 1) & mask;
     }
@@ -537,7 +545,8 @@ void ArmyBrain::UnitPlatoonIndex::reserve_for(size_t n) {
     }
 }
 
-void ArmyBrain::UnitPlatoonIndex::set(EntityId id, Platoon* platoon) {
+void ArmyBrain::UnitPlatoonIndex::add(EntityId id, Platoon* platoon) {
+    if (!platoon || platoon->destroyed()) return;
     if (slots.empty() || (used + 1) * 2 > slots.size()) {
         rehash(platoon_index_pow2(std::max<size_t>(count * 4, 64)));
     }
@@ -548,7 +557,25 @@ void ArmyBrain::UnitPlatoonIndex::set(EntityId id, Platoon* platoon) {
     for (;;) {
         Slot& s = slots[idx];
         if (s.key == key) {
-            s.platoon = platoon;
+            if (s.platoon == platoon) return;
+            if (s.platoon) {
+                auto& vec = overflow[key];
+                if (s.platoon->platoon_id() < platoon->platoon_id()) {
+                    vec = {s.platoon, platoon};
+                } else {
+                    vec = {platoon, s.platoon};
+                }
+                s.platoon = nullptr;
+            } else {
+                auto& vec = overflow[key];
+                if (std::find(vec.begin(), vec.end(), platoon) == vec.end()) {
+                    const auto pos = std::lower_bound(
+                        vec.begin(), vec.end(), platoon, [](const Platoon* a, const Platoon* b) {
+                            return a->platoon_id() < b->platoon_id();
+                        });
+                    vec.insert(pos, platoon);
+                }
+            }
             return;
         }
         if (s.key == kEmptyKey) {
@@ -580,6 +607,19 @@ void ArmyBrain::UnitPlatoonIndex::erase_if_matches(EntityId id, const Platoon* p
                 s.key = kTombstoneKey;
                 s.platoon = nullptr;
                 --count;
+            } else if (!s.platoon) {
+                if (const auto it = overflow.find(key); it != overflow.end()) {
+                    auto& vec = it->second;
+                    std::erase(vec, platoon);
+                    if (vec.size() == 1) {
+                        s.platoon = vec[0];
+                        overflow.erase(it);
+                    } else if (vec.empty()) {
+                        overflow.erase(it);
+                        s.key = kTombstoneKey;
+                        --count;
+                    }
+                }
             }
             return;
         }
@@ -612,19 +652,40 @@ Platoon* ArmyBrain::find_platoon_by_name(const std::string& name) {
 }
 
 Platoon* ArmyBrain::find_unit_platoon(EntityId id) const {
-    Platoon* p = unit_platoon_index_.find(id);
-    return (p && !p->destroyed()) ? p : nullptr;
+    return unit_platoon_index_.find(id);
 }
 
 void ArmyBrain::remove_unit_from_other_platoons(EntityId id, const Platoon* keep) {
-    if (Platoon* cur = find_unit_platoon(id); cur && cur != keep) {
-        cur->remove_unit(id);
+    if (unit_platoon_index_.slots.empty()) return;
+    const u64 key = id.key();
+    const size_t mask = unit_platoon_index_.slots.size() - 1;
+    size_t idx = platoon_index_hash(key, mask);
+    for (;;) {
+        const auto& s = unit_platoon_index_.slots[idx];
+        if (s.key == key) {
+            if (Platoon* cur = s.platoon) {
+                if (cur != keep && !cur->destroyed()) {
+                    cur->remove_unit(id);
+                }
+            } else if (const auto it = unit_platoon_index_.overflow.find(key);
+                       it != unit_platoon_index_.overflow.end()) {
+                const std::vector<Platoon*> owners = it->second;
+                for (Platoon* p : owners) {
+                    if (p && p != keep && !p->destroyed()) {
+                        p->remove_unit(id);
+                    }
+                }
+            }
+            return;
+        }
+        if (s.key == UnitPlatoonIndex::kEmptyKey) return;
+        idx = (idx + 1) & mask;
     }
 }
 
 void ArmyBrain::on_platoon_unit_added(Platoon* p, EntityId id) {
     if (p && !p->destroyed()) {
-        unit_platoon_index_.set(id, p);
+        unit_platoon_index_.add(id, p);
     }
 }
 
@@ -707,7 +768,7 @@ void ArmyBrain::rebuild_platoon_indices() {
             }
         }
         for (EntityId id : p->unit_ids()) {
-            unit_platoon_index_.set(id, p);
+            unit_platoon_index_.add(id, p);
         }
     }
 }
