@@ -187,14 +187,6 @@ template <class Record> void recycle(Record& r) {
     r = kBlank;
 }
 
-/// The next record of `records` to fill: a recycled one while there are
-/// some, else a new one. `used` counts those handed out.
-template <class Record> Record& next_record(std::vector<Record>& records, size_t& used) {
-    if (used == records.size()) records.emplace_back();
-    else recycle(records[used]);
-    return records[used++];
-}
-
 CommandRecord command_record(const UnitCommand& c, bool pending) {
     return {c.type,       c.target_id,
             c.target_pos, c.type == CommandType::BuildMobile ? c.blueprint_id : std::string(),
@@ -297,8 +289,15 @@ void capture_unit(const Unit& u, EntityRecord& r, SideLists& out) {
     // Only what can be drawn: a ring needs a radius. Moho's rings show an
     // intel off as well as on (its toggle hides them; UserUnit::GetIntelRanges).
     r.intel_offset = static_cast<u32>(out.intel.size());
-    for (const auto& [type, state] : u.intel_states())
-        if (state.radius >= 1.0f) out.intel.push_back({type, state.radius, state.enabled});
+    r.vision_radius = 0.0f;
+    for (const auto& [type, state] : u.intel_states()) {
+        if (state.radius >= 1.0f) {
+            out.intel.push_back({type, state.radius, state.enabled});
+            if (type == "Vision") {
+                r.vision_radius = state.radius;
+            }
+        }
+    }
     r.intel_count = static_cast<u32>(out.intel.size()) - r.intel_offset;
 
     r.weapon_range_offset = static_cast<u32>(out.weapon_ranges.size());
@@ -315,12 +314,141 @@ void capture_unit(const Unit& u, EntityRecord& r, SideLists& out) {
     r.adjacent_count = static_cast<u32>(out.adjacent.size()) - r.adjacent_offset;
 }
 
+bool is_dynamic_prop(const Prop& p) {
+    if (p.has_motor() || p.parent_entity_id() || p.scroller().has_value()) {
+        return true;
+    }
+    const Vector3& pos = p.position();
+    const Vector3& last_pos = p.last_position();
+    if (pos.x != last_pos.x || pos.y != last_pos.y || pos.z != last_pos.z) {
+        return true;
+    }
+    const Quaternion& ori = p.orientation();
+    const Quaternion& last_ori = p.last_orientation();
+    return ori.x != last_ori.x || ori.y != last_ori.y || ori.z != last_ori.z || ori.w != last_ori.w;
+}
+
+void fill_prop_record(const Prop& p, EntityRecord& r, std::vector<BoneMatrix>& bones_out) {
+    r.id = p.entity_id();
+    r.position = p.position();
+    r.orientation = p.orientation();
+    r.beam_end = p.beam_endpoint();
+    r.snap_serial = p.snap_serial();
+    r.scroll_start = p.scroll_start();
+    r.scroll_end = p.scroll_end();
+    r.is_prop = true;
+    r.is_collision_beam = p.is_collision_beam();
+    r.beam_enabled = p.beam_enabled();
+    r.is_wreckage = p.is_wreckage();
+    r.army = p.army();
+    r.blueprint_id = p.interned_blueprint_id();
+    r.mesh_override = p.interned_mesh_override();
+    r.mesh_changes = p.mesh_changes();
+    r.viz = static_cast<u8>(
+        static_cast<u8>(p.viz_focus_player()) | static_cast<u8>(p.viz_allies()) << 2 |
+        static_cast<u8>(p.viz_enemies()) << 4 | static_cast<u8>(p.viz_neutrals()) << 6);
+    r.scale_x = p.scale_x();
+    r.scale_y = p.scale_y();
+    r.scale_z = p.scale_z();
+    r.fraction_complete = p.fraction_complete();
+    r.health = p.health();
+    r.max_health = p.max_health();
+    r.custom_name = p.interned_custom_name();
+    r.strategic_underlay = p.interned_strategic_underlay();
+    if (!p.pose.empty()) {
+        r.bone_offset = static_cast<u32>(bones_out.size());
+        r.bone_count = static_cast<u32>(p.pose.size());
+        bones_out.insert(bones_out.end(), p.pose.begin(), p.pose.end());
+    }
+}
+
+std::shared_ptr<const StaticPropTable> build_static_props(const EntityRegistry& reg, u64 gen) {
+    PROFILE_ZONE("Capture::static_props");
+    std::vector<const Prop*> static_live;
+    std::vector<EntityId> dynamic_ids;
+    reg.for_each_prop([&](const Entity& e) {
+        if (e.destroyed()) return;
+        const auto& prop = static_cast<const Prop&>(e);
+        if (is_dynamic_prop(prop)) {
+            prop.set_in_static_snapshot(false);
+            prop.set_in_dynamic_props(true);
+            dynamic_ids.push_back(prop.entity_id());
+        } else {
+            prop.set_in_static_snapshot(true);
+            prop.set_in_dynamic_props(false);
+            static_live.push_back(&prop);
+        }
+    });
+    const auto by_id = [](const Prop* a, const Prop* b) { return a->entity_id() < b->entity_id(); };
+    if (!std::is_sorted(static_live.begin(), static_live.end(), by_id)) {
+        std::sort(static_live.begin(), static_live.end(), by_id);
+    }
+
+    auto table = std::make_shared<StaticPropTable>();
+    table->generation = gen;
+    table->entities.resize(static_live.size());
+
+    constexpr size_t kChunk = 256;
+    std::vector<std::vector<BoneMatrix>> chunk_bones((static_live.size() + kChunk - 1) / kChunk);
+    WorkerPool::instance().for_each(static_live.size(), kChunk, [&](size_t begin, size_t end) {
+        auto& local_bones = chunk_bones[begin / kChunk];
+        for (size_t i = begin; i < end; ++i) {
+            EntityRecord& r = table->entities[i];
+            fill_prop_record(*static_live[i], r, local_bones);
+        }
+    });
+    for (size_t c = 0; c < chunk_bones.size(); ++c) {
+        auto& local_bones = chunk_bones[c];
+        if (local_bones.empty()) continue;
+        const auto base = static_cast<u32>(table->bones.size());
+        const size_t begin = c * kChunk;
+        const size_t end = std::min(begin + kChunk, static_live.size());
+        for (size_t i = begin; i < end; ++i) {
+            if (table->entities[i].bone_count > 0) {
+                table->entities[i].bone_offset += base;
+            }
+        }
+        table->bones.insert(table->bones.end(), local_bones.begin(), local_bones.end());
+    }
+    assert(
+        std::is_sorted(table->entities.begin(), table->entities.end(),
+                       [](const EntityRecord& a, const EntityRecord& b) { return a.id < b.id; }));
+    reg.set_cached_static_props(table, std::move(dynamic_ids));
+    return table;
+}
+
 } // namespace
 
-const EntityRecord* WorldSnapshot::find(EntityId id) const {
-    auto it = std::lower_bound(entities.begin(), entities.end(), id,
-                               [](const EntityRecord& e, EntityId v) { return e.id < v; });
+const EntityRecord* StaticPropTable::find(EntityId id) const {
+    const auto it = std::lower_bound(entities.begin(), entities.end(), id,
+                                     [](const EntityRecord& e, EntityId v) { return e.id < v; });
     return it != entities.end() && it->id == id ? &*it : nullptr;
+}
+
+const EntityRecord* WorldSnapshot::find(EntityId id) const {
+    const auto it = std::lower_bound(entities.begin(), entities.end(), id,
+                                     [](const EntityRecord& e, EntityId v) { return e.id < v; });
+    if (it != entities.end() && it->id == id) {
+        return &*it;
+    }
+    if (static_props && !is_static_prop_tombstoned(id)) {
+        return static_props->find(id);
+    }
+    return nullptr;
+}
+
+const EntityRecord* WorldSnapshot::find_unit(EntityId id) const {
+    if (has_valid_kind_indices()) {
+        const auto it =
+            std::lower_bound(unit_indices.begin(), unit_indices.end(), id,
+                             [this](u32 idx, EntityId v) { return entities[idx].id < v; });
+        if (it != unit_indices.end() && entities[*it].id == id) {
+            return &entities[*it];
+        }
+        return nullptr;
+    }
+    const EntityRecord* r = find(id);
+    return r && r->is_unit ? r : nullptr;
 }
 
 std::span<const CommandRecord> WorldSnapshot::orders_of(const EntityRecord& e) const {
@@ -338,6 +466,14 @@ void WorldSnapshot::clear() {
     previous.clear();
     previous_serial = 0;
     entities.clear();
+    static_props.reset();
+    static_prop_tombstones.clear();
+    unit_indices.clear();
+    projectile_indices.clear();
+    beam_indices.clear();
+    dynamic_prop_indices.clear();
+    kind_indices_built = false;
+    kind_indexed_count = 0;
     bones.clear();
     commands.clear();
     intel.clear();
@@ -434,16 +570,39 @@ void capture_world(const SimState& sim, WorldSnapshot& out, i32 sight_army) {
     capture_fake_blips(sim, out);
     out.deposits.assign(sim.resource_deposits().begin(), sim.resource_deposits().end());
 
-    // The records are kept from capture to capture and rewritten in place:
-    // made anew, with their strings, they took a third of an eight-AI
-    // match's tick. Each is filled on the worker pool (it reads the sim
-    // only), a chunk of them with lists of their own that are joined in
-    // order after, so the snapshot is the one a walk in id order makes.
+    // Stationary props live in a versioned COW StaticPropTable shared across
+    // beats. Single prop creations/mutations/destructions accumulate in a small
+    // dynamic overlay + tombstone list until compaction (kStaticPropCompactThreshold),
+    // avoiding 49k-prop table rebuilds during late-game wreck/reclaim churn.
+    constexpr size_t kStaticPropCompactThreshold = 512;
+    const EntityRegistry& reg = sim.entity_registry();
+    const u64 prop_gen = reg.static_prop_gen();
+    auto static_table = reg.cached_static_props();
     std::vector<const Entity*> live;
     live.reserve(out.entities.size() + 64);
-    sim.entity_registry().for_each([&](const Entity& e) {
+    reg.for_each_non_prop([&](const Entity& e) {
         if (!e.destroyed()) live.push_back(&e);
     });
+    const size_t non_prop_count = live.size();
+    bool need_rebuild = !static_table || static_table->generation != prop_gen ||
+                        reg.static_prop_tombstones().size() >= kStaticPropCompactThreshold;
+    if (!need_rebuild) {
+        const size_t stationary_dynamic = reg.collect_live_dynamic_props(live, is_dynamic_prop);
+        if (reg.static_prop_tombstones().size() + stationary_dynamic >=
+            kStaticPropCompactThreshold) {
+            need_rebuild = true;
+            live.resize(non_prop_count);
+        }
+    }
+    if (need_rebuild) {
+        if (static_table && static_table->generation == prop_gen) {
+            reg.bump_static_prop_gen();
+        }
+        static_table = build_static_props(reg, reg.static_prop_gen());
+        reg.collect_live_dynamic_props(live, is_dynamic_prop);
+    }
+    out.static_props = std::move(static_table);
+    out.static_prop_tombstones = reg.static_prop_tombstones();
     // The registry walks in the order entities were made, and Moho's ids
     // aren't made in order.
     std::sort(live.begin(), live.end(),
@@ -460,9 +619,6 @@ void capture_world(const SimState& sim, WorldSnapshot& out, i32 sight_army) {
             side.end = end;
             for (size_t i = begin; i < end; ++i) {
                 const Entity& e = *live[i];
-                // A record that held neither a unit nor a shield holds only what
-                // every entity's sets below, and a pose: for another such entity
-                // (most are props) clearing the pose does, not a whole new record.
                 const bool plain = e.is_prop();
                 EntityRecord& r = out.entities[i];
                 if (i < old_size && plain && r.is_prop) {
@@ -470,6 +626,10 @@ void capture_world(const SimState& sim, WorldSnapshot& out, i32 sight_army) {
                     r.bone_count = 0;
                 } else {
                     recycle(r);
+                }
+                if (plain) {
+                    fill_prop_record(static_cast<const Prop&>(e), r, side.bones);
+                    continue;
                 }
                 r.id = e.entity_id();
                 r.position = e.position();
@@ -491,7 +651,7 @@ void capture_world(const SimState& sim, WorldSnapshot& out, i32 sight_army) {
                 r.scroll_start = e.scroll_start();
                 r.scroll_end = e.scroll_end();
                 r.is_unit = e.is_unit();
-                r.is_prop = e.is_prop();
+                r.is_prop = false;
                 r.is_projectile = e.is_projectile();
                 r.is_shield = e.is_shield();
                 r.is_collision_beam = e.is_collision_beam();
@@ -515,14 +675,6 @@ void capture_world(const SimState& sim, WorldSnapshot& out, i32 sight_army) {
                 if (e.is_unit()) {
                     capture_unit(static_cast<const Unit&>(e), r, side);
                     capture_recon(sim, static_cast<const Unit&>(e), r);
-                }
-                if (e.is_prop()) {
-                    const auto& pose = static_cast<const Prop&>(e).pose; // TryCopyPose
-                    if (!pose.empty()) {
-                        r.bone_offset = static_cast<u32>(side.bones.size());
-                        r.bone_count = static_cast<u32>(pose.size());
-                        side.bones.insert(side.bones.end(), pose.begin(), pose.end());
-                    }
                 }
                 if (e.is_shield()) {
                     const auto& s = static_cast<const Shield&>(e);
@@ -569,46 +721,108 @@ void capture_world(const SimState& sim, WorldSnapshot& out, i32 sight_army) {
             append(out.adjacent, side.adjacent);
         }
     }
-    // In id order, which find()'s binary search relies on.
+    // In id order, which find() and kind-partitioned binary searches rely on.
     assert(
         std::is_sorted(out.entities.begin(), out.entities.end(),
                        [](const EntityRecord& a, const EntityRecord& b) { return a.id < b.id; }));
 
-    size_t effects = 0;
-    PROFILE_ZONE("Capture::effects");
-    for (const auto& fx : sim.effect_registry().all()) {
-        if (!fx || fx->destroyed()) continue;
-        EffectRecord& r = next_record(out.effects, effects);
-        r.id = fx->id();
-        r.type = fx->type();
-        r.blueprint_path = fx->blueprint_path();
-        r.entity_id = fx->entity_id();
-        r.target_entity_id = fx->target_entity_id();
-        r.offset_x = fx->offset_x();
-        r.offset_y = fx->offset_y();
-        r.offset_z = fx->offset_z();
-        r.scale = fx->scale();
-        if (fx->overrides_serial() != 0) {
-            r.emitter_params_set = fx->emitter_params_set();
-            for (size_t i = 0; i < r.emitter_params.size(); ++i)
-                r.emitter_params[i] = fx->emitter_param(static_cast<u8>(i));
-            r.curve_ops = fx->curve_ops();
-            r.overrides_serial = fx->overrides_serial();
-        }
-        r.army = fx->army();
-        r.light_size = fx->light_size();
-        r.light_lifetime = fx->light_duration();
-        r.glow_texture = fx->glow_texture();
-        r.ramp_texture = fx->ramp_texture();
-        r.thickness = static_cast<f32>(fx->thickness());
-        r.length = static_cast<f32>(fx->length());
-        r.decal = fx->decal();
-        r.seen_by = fx->seen_by();
-        capture_beam(sim, *fx, r);
-        capture_anchor(sim, *fx, r);
-        capture_frame(sim, *fx, r);
+    // Kind-partitioned dynamic indices (strictly ascending EntityId).
+    out.unit_indices.clear();
+    out.projectile_indices.clear();
+    out.beam_indices.clear();
+    out.dynamic_prop_indices.clear();
+    for (u32 i = 0; i < static_cast<u32>(out.entities.size()); ++i) {
+        const EntityRecord& r = out.entities[i];
+        if (r.is_unit) out.unit_indices.push_back(i);
+        else if (r.is_projectile) out.projectile_indices.push_back(i);
+        else if (r.is_prop) out.dynamic_prop_indices.push_back(i);
+        if (r.is_collision_beam) out.beam_indices.push_back(i);
     }
-    out.effects.resize(effects);
+    out.kind_indices_built = true;
+    out.kind_indexed_count = out.entities.size();
+
+    size_t effects = 0;
+    {
+        PROFILE_ZONE("Capture::effects");
+        const auto& all_effects = sim.effect_registry().all();
+        if (out.effects.capacity() < all_effects.size()) {
+            out.effects.reserve(all_effects.size());
+        }
+        for (const auto& fx : all_effects) {
+            if (!fx || fx->destroyed()) continue;
+            EffectRecord& r =
+                effects < out.effects.size() ? out.effects[effects] : out.effects.emplace_back();
+            ++effects;
+            const bool same_id = r.id == fx->id();
+            const EffectType t = fx->type();
+            r.id = fx->id();
+            r.type = t;
+            if (r.blueprint_path != fx->blueprint_path()) r.blueprint_path = fx->blueprint_path();
+            r.entity_id = fx->entity_id();
+            r.target_entity_id = fx->target_entity_id();
+            r.offset_x = fx->offset_x();
+            r.offset_y = fx->offset_y();
+            r.offset_z = fx->offset_z();
+            r.scale = fx->scale();
+            const u32 ov_serial = fx->overrides_serial();
+            if (ov_serial != 0) {
+                if (!same_id || r.overrides_serial != ov_serial) {
+                    r.emitter_params_set = fx->emitter_params_set();
+                    for (size_t i = 0; i < r.emitter_params.size(); ++i)
+                        r.emitter_params[i] = fx->emitter_param(static_cast<u8>(i));
+                    r.curve_ops = fx->curve_ops();
+                    r.overrides_serial = ov_serial;
+                }
+            } else if (r.overrides_serial != 0) {
+                r.emitter_params_set = 0;
+                r.emitter_params.fill(0.0f);
+                r.curve_ops.clear();
+                r.overrides_serial = 0;
+            }
+            r.army = fx->army();
+            r.light_size = fx->light_size();
+            r.light_lifetime = fx->light_duration();
+            if (r.glow_texture != fx->glow_texture()) r.glow_texture = fx->glow_texture();
+            if (r.ramp_texture != fx->ramp_texture()) r.ramp_texture = fx->ramp_texture();
+            r.thickness = static_cast<f32>(fx->thickness());
+            r.length = static_cast<f32>(fx->length());
+            if (r.decal.get() != fx->decal().get()) r.decal = fx->decal();
+            r.seen_by = fx->seen_by();
+
+            if (r.beam != EffectRecord::BeamReach::None) {
+                r.beam = EffectRecord::BeamReach::None;
+                r.beam_start = {};
+                r.beam_end = {};
+                r.beam_dir = {};
+            }
+            if (r.anchored) {
+                r.anchored = false;
+                r.anchor = {};
+            }
+            if (r.framed) {
+                r.framed = false;
+                r.frame_position = {};
+                r.frame_rotation = {};
+            }
+            switch (t) {
+            case EffectType::DECAL:
+            case EffectType::SPLAT:
+            case EffectType::ATTACHED_BEAM: break;
+            case EffectType::BEAM_ENTITY_TO_ENTITY:
+            case EffectType::BEAM_EMITTER: capture_beam(sim, *fx, r); break;
+            case EffectType::TRAIL_EMITTER: capture_anchor(sim, *fx, r); break;
+            case EffectType::ATTACHED_EMITTER:
+                capture_beam(sim, *fx, r);
+                capture_frame(sim, *fx, r);
+                break;
+            case EffectType::EMITTER_AT_ENTITY:
+            case EffectType::EMITTER_AT_BONE:
+            case EffectType::LIGHT_PARTICLE:
+            case EffectType::LIGHT_PARTICLE_INTEL: capture_frame(sim, *fx, r); break;
+            }
+        }
+        out.effects.resize(effects);
+    }
 
     for (size_t i = 0; i < sim.army_count(); ++i) {
         ArmyRecord& a = out.armies.emplace_back();
@@ -704,12 +918,29 @@ void WorldHistory::stage_world(const SimState& sim) {
     now.previous_serial = 0;
     if (captured_ > 0 && before.serial != 0) {
         size_t j = 0;
+        const auto before_static = before.static_prop_entities();
         for (size_t i = 0; i < now.entities.size(); ++i) {
             const EntityRecord& e = now.entities[i];
             while (j < before.entities.size() && before.entities[j].id < e.id) ++j;
             if (j < before.entities.size() && before.entities[j].id == e.id &&
-                before.entities[j].snap_serial == e.snap_serial)
+                before.entities[j].snap_serial == e.snap_serial) {
                 now.previous[i] = static_cast<u32>(j);
+            } else if (e.is_prop && !before_static.empty() &&
+                       !before.is_static_prop_tombstoned(e.id)) {
+                // Prop just transitioned from static -> dynamic: pair against its
+                // previous static record so even its first falling/moving tick
+                // interpolates smoothly.
+                const auto it =
+                    std::lower_bound(before_static.begin(), before_static.end(), e.id,
+                                     [](const EntityRecord& s, EntityId v) { return s.id < v; });
+                if (it != before_static.end() && it->id == e.id &&
+                    it->snap_serial == e.snap_serial) {
+                    const auto idx = static_cast<size_t>(it - before_static.begin());
+                    if (idx < WorldSnapshot::kPrevInStaticBit) {
+                        now.previous[i] = WorldSnapshot::kPrevInStaticBit | static_cast<u32>(idx);
+                    }
+                }
+            }
         }
         now.previous_serial = before.serial;
     }
@@ -791,6 +1022,8 @@ FrameView::Pair FrameView::lookup(EntityId id) const {
 
 FrameView::Pair FrameView::pair_for(const EntityRecord& e) const {
     if (!prev_) return {nullptr, &e};
+    // Stationary props live in StaticPropTable and never interpolate.
+    if (cur_ && cur_->is_static_prop_record(e)) return {nullptr, &e};
     // One of the newest tick's records, whose previous record the history
     // has found already: no search (std::less orders any two pointers).
     if (cur_ && prev_->serial != 0 && cur_->previous_serial == prev_->serial &&
@@ -800,9 +1033,17 @@ FrameView::Pair FrameView::pair_for(const EntityRecord& e) const {
         if (!before(&e, first) && before(&e, first + cur_->entities.size())) {
             const u32 j = cur_->previous[static_cast<size_t>(&e - first)];
             if (j == WorldSnapshot::kNoPrevious) return {nullptr, &e};
-            // (A copy edited since could have moved it: then search.)
-            if (j < prev_->entities.size() && prev_->entities[j].id == e.id)
+            if ((j & WorldSnapshot::kPrevInStaticBit) != 0) {
+                const u32 idx = j & ~WorldSnapshot::kPrevInStaticBit;
+                const auto prev_static = prev_->static_prop_entities();
+                if (idx < prev_static.size() && prev_static[idx].id == e.id &&
+                    !prev_->is_static_prop_tombstoned(e.id)) {
+                    return {&prev_static[idx], &e};
+                }
+            } else if (j < prev_->entities.size() && prev_->entities[j].id == e.id) {
+                // (A copy edited since could have moved it: then search.)
                 return {&prev_->entities[j], &e};
+            }
         }
     }
     const EntityRecord* from = prev_->find(e.id);
@@ -866,18 +1107,24 @@ Vector3 FrameView::beam_end(const Entity& e) const {
     return beam_end(*p.to);
 }
 
-bool FrameView::bones(EntityId id, std::vector<BoneMatrix>& out) const {
-    const Pair p = lookup(id);
-    if (!p.to || p.to->bone_count == 0) return false;
-    const auto to = cur_->bones_of(*p.to);
+bool FrameView::bones(const EntityRecord& e, std::vector<BoneMatrix>& out) const {
+    if (!cur_ || e.bone_count == 0) return false;
+    const auto to = cur_->bones_of(e);
     out.assign(to.begin(), to.end());
+    const Pair p = pair_for(e);
     // A changed bone count is a different skeleton: nothing to blend from.
-    if (!p.from || p.from->bone_count != p.to->bone_count) return true;
+    if (!p.from || p.from == &e || p.from->bone_count != e.bone_count) return true;
     const auto from = prev_->bones_of(*p.from);
     for (size_t b = 0; b < out.size(); ++b)
         for (size_t i = 0; i < 16; ++i)
             out[b][i] = from[b][i] + (to[b][i] - from[b][i]) * alpha_;
     return true;
+}
+
+bool FrameView::bones(EntityId id, std::vector<BoneMatrix>& out) const {
+    if (!cur_) return false;
+    const EntityRecord* to = cur_->find(id);
+    return to ? bones(*to, out) : false;
 }
 
 } // namespace osc::sim

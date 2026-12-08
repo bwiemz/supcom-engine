@@ -2,9 +2,11 @@
 
 #include "core/dmath.hpp"
 #include "map/terrain.hpp"
+#include "sim/entity_registry.hpp"
 #include "sim/flight_math.hpp"
 
 #include <cmath>
+#include <utility>
 
 namespace osc::sim {
 
@@ -61,12 +63,18 @@ void Prop::fall_down(f32 size_x) {
     fall_speed = 0;
     fall_size_x = size_x;
     wake();
+    if (const EntityRegistry* reg = registry()) {
+        reg->note_prop_mutated(*this);
+    }
 }
 
 void Prop::sink_away(f32 rate) {
     sink_rate = rate;
     fall_motor = false;
     wake();
+    if (const EntityRegistry* reg = registry()) {
+        reg->note_prop_mutated(*this);
+    }
 }
 
 void Prop::whack(f32 nx, f32 nz, f32 force, bool breaks) {
@@ -75,6 +83,16 @@ void Prop::whack(f32 nx, f32 nz, f32 force, bool breaks) {
         fall_breaks = breaks;
     }
     fall_speed += force;
+    if (const EntityRegistry* reg = registry()) {
+        reg->note_prop_mutated(*this);
+    }
+}
+
+void Prop::set_pose(std::vector<std::array<f32, 16>> next_pose) {
+    pose = std::move(next_pose);
+    if (const EntityRegistry* reg = registry()) {
+        reg->note_prop_mutated(*this);
+    }
 }
 
 void Prop::step_fall(const map::Terrain* terrain) {

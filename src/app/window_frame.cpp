@@ -290,8 +290,12 @@ void App::Window::write_perf_sample() {
     p.tick_ms_worst = s.tick_ms_worst;
     // From the published world: the live one may be ticking on its thread
     const auto& world = world_interp.history.cur();
-    p.entities = static_cast<u32>(world.entities.size());
-    for (const auto& e : world.entities) p.units += e.is_unit ? 1 : 0;
+    p.entities = static_cast<u32>(world.total_entity_count());
+    if (world.has_valid_kind_indices()) {
+        p.units = static_cast<u32>(world.unit_indices.size());
+    } else {
+        for (const auto& e : world.entities) p.units += e.is_unit ? 1 : 0;
+    }
     app.telemetry->write_perf(p);
     s.clear();
 }

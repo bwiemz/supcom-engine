@@ -6,16 +6,51 @@
 #include "map/heightmap.hpp"
 #include "sim/world_snapshot.hpp"
 
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 
 namespace osc::renderer {
 
-void MinimapRenderer::init(VkDevice device, VmaAllocator allocator) {
+namespace {
+
+u32 grow_minimap_capacity(u32 current, u32 needed, u32 limit) {
+    u32 cap = std::max(current, MinimapRenderer::INITIAL_MINIMAP_QUADS);
+    const u32 target = std::min(needed, limit);
+    while (cap < target) {
+        if (cap >= limit / 2) {
+            cap = limit;
+            break;
+        }
+        cap *= 2;
+    }
+    return cap;
+}
+
+} // namespace
+
+void MinimapRenderer::init(VkDevice /*device*/, VmaAllocator allocator) {
+    allocator_ = allocator;
+    if (!allocator_) return;
+    for (u32 i = 0; i < FRAMES_IN_FLIGHT; i++) {
+        instance_cap_[i] = 0;
+        (void)ensure_instance_capacity(i, INITIAL_MINIMAP_QUADS);
+    }
+}
+
+bool MinimapRenderer::ensure_instance_capacity(u32 fi, u32 needed) {
+    if (!allocator_ || fi >= FRAMES_IN_FLIGHT) return false;
+    const u32 target = std::min(needed, HARD_MAX_MINIMAP_QUADS);
+    if (target <= instance_cap_[fi] && instance_buf_[fi].buffer != VK_NULL_HANDLE) {
+        return true;
+    }
+    const u32 new_cap = grow_minimap_capacity(instance_cap_[fi], target, HARD_MAX_MINIMAP_QUADS);
+
     VkBufferCreateInfo buf_info{};
     buf_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    buf_info.size = MAX_MINIMAP_QUADS * sizeof(UIInstance);
+    buf_info.size = static_cast<VkDeviceSize>(new_cap) * sizeof(UIInstance);
     buf_info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
 
     VmaAllocationCreateInfo alloc_info{};
@@ -23,22 +58,33 @@ void MinimapRenderer::init(VkDevice device, VmaAllocator allocator) {
     alloc_info.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
     alloc_info.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
-    for (u32 i = 0; i < FRAMES_IN_FLIGHT; i++) {
-        VmaAllocationInfo info{};
-        vmaCreateBuffer(allocator, &buf_info, &alloc_info,
-                        &instance_buf_[i].buffer, &instance_buf_[i].allocation, &info);
-        instance_mapped_[i] = info.pMappedData;
+    AllocatedBuffer next{};
+    VmaAllocationInfo info{};
+    if (vmaCreateBuffer(allocator_, &buf_info, &alloc_info, &next.buffer, &next.allocation,
+                        &info) != VK_SUCCESS) {
+        spdlog::warn("MinimapRenderer: failed to grow instance buffer to {} quads", new_cap);
+        return false;
     }
+    if (instance_buf_[fi].buffer) {
+        vmaDestroyBuffer(allocator_, instance_buf_[fi].buffer, instance_buf_[fi].allocation);
+    }
+    instance_buf_[fi] = next;
+    instance_mapped_[fi] = info.pMappedData;
+    instance_cap_[fi] = new_cap;
+    return true;
 }
 
 void MinimapRenderer::destroy(VkDevice /*device*/, VmaAllocator allocator) {
+    if (allocator) allocator_ = allocator;
     for (u32 i = 0; i < FRAMES_IN_FLIGHT; i++) {
-        if (instance_buf_[i].buffer)
-            vmaDestroyBuffer(allocator, instance_buf_[i].buffer,
-                             instance_buf_[i].allocation);
+        if (instance_buf_[i].buffer && allocator_) {
+            vmaDestroyBuffer(allocator_, instance_buf_[i].buffer, instance_buf_[i].allocation);
+        }
         instance_buf_[i] = {};
         instance_mapped_[i] = nullptr;
+        instance_cap_[i] = 0;
     }
+    allocator_ = VK_NULL_HANDLE;
 }
 
 void MinimapRenderer::build_terrain_texture(
@@ -164,13 +210,37 @@ bool minimap_to_world(const MapArea& view, const MapArea& area, f32 mx, f32 my,
 void MinimapRenderer::emit_quad(f32 x, f32 y, f32 w, f32 h,
                                  f32 r, f32 g, f32 b, f32 a,
                                  VkDescriptorSet ds) {
-    if (quads_.size() >= MAX_MINIMAP_QUADS) return;
+    if (quads_.size() >= HARD_MAX_MINIMAP_QUADS) return;
     UIQuad q{};
     q.inst.rect[0] = x; q.inst.rect[1] = y; q.inst.rect[2] = w; q.inst.rect[3] = h;
     q.inst.uv[0] = 0; q.inst.uv[1] = 0; q.inst.uv[2] = 1; q.inst.uv[3] = 1;
     q.inst.color[0] = r; q.inst.color[1] = g; q.inst.color[2] = b; q.inst.color[3] = a;
     q.texture_ds = ds;
     quads_.push_back(q);
+}
+
+void MinimapRenderer::upload_quads() {
+    draw_groups_.clear();
+    if (quads_.size() > HARD_MAX_MINIMAP_QUADS) {
+        quads_.resize(HARD_MAX_MINIMAP_QUADS);
+    }
+    const u32 total = static_cast<u32>(quads_.size());
+    if (total > 0) {
+        (void)ensure_instance_capacity(fi_, total);
+    }
+    const u32 cap = fi_ < FRAMES_IN_FLIGHT && instance_cap_[fi_] > 0 ? instance_cap_[fi_] : total;
+    quad_count_ = std::min(total, cap);
+
+    // Batch consecutive quads by texture and upload
+    for (u32 i = 0; i < quad_count_; ++i) {
+        if (draw_groups_.empty() || draw_groups_.back().ds != quads_[i].texture_ds)
+            draw_groups_.push_back({quads_[i].texture_ds, i, 1});
+        else draw_groups_.back().count++;
+    }
+    if (quad_count_ > 0 && fi_ < FRAMES_IN_FLIGHT && instance_mapped_[fi_]) {
+        auto* dst = static_cast<UIInstance*>(instance_mapped_[fi_]);
+        for (u32 i = 0; i < quad_count_; ++i) dst[i] = quads_[i].inst;
+    }
 }
 
 void MinimapRenderer::update(const sim::FrameView& view, const Camera& camera,
@@ -188,22 +258,7 @@ void MinimapRenderer::update(const sim::FrameView& view, const Camera& camera,
     view_ = {margin, static_cast<f32>(viewport_h) - size - margin, size, size};
     area_ = fit_map_area(view_.x, view_.y, view_.w, view_.h, map_w_, map_h_);
     build(view, camera, tex_cache, viewport_w, viewport_h, /*framed=*/true, selected_ids, L);
-    if (quads_.size() > MAX_MINIMAP_QUADS) {
-        quads_.resize(MAX_MINIMAP_QUADS);
-    }
-
-    // Batch consecutive quads by texture and upload
-    for (u32 i = 0; i < quads_.size(); ++i) {
-        if (draw_groups_.empty() || draw_groups_.back().ds != quads_[i].texture_ds)
-            draw_groups_.push_back({quads_[i].texture_ds, i, 1});
-        else
-            draw_groups_.back().count++;
-    }
-    quad_count_ = static_cast<u32>(quads_.size());
-    if (quad_count_ > 0 && instance_mapped_[fi_]) {
-        auto* dst = static_cast<UIInstance*>(instance_mapped_[fi_]);
-        for (u32 i = 0; i < quad_count_; ++i) dst[i] = quads_[i].inst;
-    }
+    upload_quads();
 }
 
 std::vector<UIInstance> camera_outline(const std::array<std::array<f32, 2>, 4>& corners,
@@ -331,6 +386,24 @@ void MinimapRenderer::paint(const sim::FrameView& view, const Camera& camera,
     out.insert(out.end(), quads_.begin(), quads_.end());
 }
 
+void MinimapRenderer::paint_direct(const sim::FrameView& view, const Camera& camera,
+                                   TextureCache& tex_cache, f32 x, f32 y, f32 w, f32 h,
+                                   u32 viewport_w, u32 viewport_h,
+                                   const std::unordered_set<sim::EntityId>* selected_ids,
+                                   lua_State* L, const std::optional<PlayableRect>& resources,
+                                   VkDescriptorSet cartographic) {
+    quads_.clear();
+    draw_groups_.clear();
+    quad_count_ = 0;
+    if (map_w_ <= 0 || map_h_ <= 0) return;
+    view_ = {x, y, w, h};
+    area_ = fit_map_area(x, y, w, h, map_w_, map_h_);
+    if (area_.w <= 0 || area_.h <= 0) return;
+    build(view, camera, tex_cache, viewport_w, viewport_h, /*framed=*/false, selected_ids, L,
+          resources, cartographic);
+    upload_quads();
+}
+
 void MinimapRenderer::build(const sim::FrameView& view, const Camera& camera,
                             TextureCache& tex_cache, u32 viewport_w, u32 viewport_h, bool framed,
                             const std::unordered_set<sim::EntityId>* selected_ids, lua_State* L,
@@ -414,7 +487,7 @@ void MinimapRenderer::build(const sim::FrameView& view, const Camera& camera,
 
 void MinimapRenderer::render(VkCommandBuffer cmd, VkPipelineLayout layout, u32 viewport_w,
                              u32 viewport_h, f32 scale) {
-    if (quad_count_ == 0) return;
+    if (quad_count_ == 0 || fi_ >= FRAMES_IN_FLIGHT || !instance_buf_[fi_].buffer) return;
 
     // Push viewport size
     f32 vp[2] = {static_cast<f32>(viewport_w) / scale, static_cast<f32>(viewport_h) / scale};

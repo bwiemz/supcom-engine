@@ -625,6 +625,17 @@ public:
     /// The GPU's time split by pass in last_gpu_frame(), at a cost to the frame.
     void set_timing_passes(bool on) { gpu_queries_.set_timing_passes(on); }
     bool gpu_timestamps_supported() const { return gpu_queries_.timestamps_supported(); }
+    /// Whether to record GPU pipelineStatistics queries (off by default for
+    /// interactive gameplay; enabled for --render-bench / GPU profiling).
+    void set_counting_statistics(bool on) { gpu_queries_.set_counting_statistics(on); }
+    bool counting_statistics() const { return gpu_queries_.counting_statistics(); }
+    bool gpu_statistics_supported() const { return gpu_queries_.statistics_supported(); }
+    /// Monotonic counters of recorded passes (for dead-pass skip and minimap
+    /// throttling verification in tests).
+    u64 shadow_passes_recorded() const { return shadow_passes_recorded_; }
+    u64 normal_passes_recorded() const { return normal_passes_recorded_; }
+    u64 reflection_passes_recorded() const { return reflection_passes_recorded_; }
+    u64 minimap_renders_recorded() const { return minimap_renders_recorded_; }
     /// How many world frames render() has recorded (the GPU figures name one).
     u64 frame_sequence() const { return frame_sequence_; }
     /// VRAM over the device-local heaps (VMA): what the renderer allocated,
@@ -638,7 +649,7 @@ public:
     VramUsage vram_usage() const;
     /// The profiler's on-screen overlay, drawn while the profiler runs
     /// unless hidden (the render benchmark times zones without it).
-    void set_profile_overlay_hidden(bool hidden) { profile_overlay_.set_hidden(hidden); }
+    void set_profile_overlay_hidden(bool hidden);
     /// The GPU's name, as the driver gives it.
     const std::string& device_name() const { return device_name_; }
 
@@ -824,7 +835,7 @@ private:
     void record_normal_pass(u32 fi, const std::array<f32, 16>& vp);
     /// Moho's RenderReflections (M213b): the units mirrored in the water's
     /// plane, for the high fidelity water.
-    void record_reflection_pass(u32 fi, const std::array<f32, 16>& vp);
+    void record_reflection_pass(u32 fi, const std::array<f32, 16>& vp, const Frustum& frustum);
     /// The world's scene into the offscreen scene target, as Moho's frame
     /// draws it: the sky, the terrain and its decals, the range overlays,
     /// the meshes either side of the water, the effects, the order lines and
@@ -904,7 +915,9 @@ private:
 
     // Depth
     AllocatedImage depth_image_{};
+    VkImageView depth_only_view_ = VK_NULL_HANDLE; ///< depth-aspect view for shader sampling (fog)
     VkFormat depth_format_ = VK_FORMAT_D32_SFLOAT; ///< with a stencil, where the device has one
+    bool depth_sampled_supported_ = false;
     bool has_stencil() const { return depth_format_ != VK_FORMAT_D32_SFLOAT; }
 
     // Render pass & framebuffers
@@ -1076,6 +1089,43 @@ private:
     /// The cartographic frame a minimap view draws this frame (the first
     /// cartographic one painted), recorded before the scene's passes.
     std::optional<CartographicRenderer::View> cartographic_view_;
+    /// Dirty key governing cartographic minimap & minimap_units_ re-rendering.
+    struct MinimapCacheKey {
+        u64 snapshot_serial = 0;
+        u32 tick = 0;
+        u32 view_width = 0, view_height = 0;
+        f32 x0 = 0, z0 = 0, x1 = 0, z1 = 0;
+        f32 lod_scale = 0;
+        f32 default_mini_lod = 0;
+        f32 ring_span = 0;
+        bool faf_exe = false;
+        bool fog_on = false;
+        i32 player_army = -1;
+        int fidelity = 2;
+        bool playable_boundary = false;
+        bool has_playable_rect = false;
+        i32 pr_x0 = 0, pr_z0 = 0, pr_x1 = 0, pr_z1 = 0;
+        size_t ground_flattenings = 0;
+        u64 ground_resets = 0;
+        sim::EntityId hovered{};
+        size_t selection_count = 0;
+        u64 selection_xor = 0;
+        u64 selection_sum = 0;
+        bool has_ghost = false;
+        std::string ghost_bp;
+        f32 ghost_x = 0, ghost_z = 0;
+        u64 range_digest = 0;
+        bool operator==(const MinimapCacheKey&) const = default;
+    };
+    MinimapCacheKey
+    make_minimap_cache_key(const sim::FrameView& view, const CartographicRenderer::View& frame,
+                           f32 lod_scale, const BuildGhost* ghost,
+                           const std::unordered_set<sim::EntityId>* selected_ids) const;
+    u32 active_carto_slot_ = 0;
+    bool has_active_carto_ = false;
+    MinimapCacheKey active_carto_key_{};
+    MinimapCacheKey pending_carto_key_{};
+    std::optional<u32> minimap_record_slot_;
     /// That minimap view's camera's LOD scale (cam_DefaultMiniLOD when made)
     f32 minimap_lod_scale_ = 1.8f;
     /// The minimap's meshes, gathered through its camera apart from the
@@ -1113,6 +1163,7 @@ private:
     HudRenderer hud_renderer_;
     SelectionInfoRenderer selection_info_renderer_;
     ProfileOverlay profile_overlay_;
+    bool profile_overlay_hidden_ = false;
     ui::UIDispatch ui_dispatch_;
     bool flushing_input_ = false; ///< flush_events is pumping the window's queue
     f64 last_frame_time_ = 0.0;
@@ -1294,6 +1345,7 @@ private:
     std::unordered_map<const ui::WorldView*, std::vector<ShapeQuad>> cached_world_shapes_;
     WorldShapes world_shapes_;          ///< FAF's world drawing, this frame
     WorldQuadBatch world_shapes_batch_; ///< and drawn
+    std::vector<WorldQuadBatch::Quad> world_shapes_quads_;
     bool ui_keys_blocked_ = false;
     SelectionRenderer selection_renderer_;
     RangeOverlays own_range_overlays_;
@@ -1327,6 +1379,8 @@ private:
     /// The frame's own targets (the scene, the water's refraction and
     /// reflection, the normal target), the scene's passes and framebuffers.
     FrameTargets frame_;
+    bool reflection_dirty_ = true;
+    bool reflection_layout_ready_ = false;
 
     /// FA's bloom (M211e): its half-size targets, and the composite that
     /// puts the scene on the screen.
@@ -1351,14 +1405,7 @@ private:
     /// after the effects above it, the shields' (M211k), and after the
     /// effects under it but before it, UnderwaterClutter's (RenderMeshes(0x18)).
     /// Dry maps use the same stages.
-    enum class MeshPass {
-        All,
-        BeforeWater,
-        AfterWater,
-        Reflection,
-        AfterEffects,
-        BeforeWaterAfterEffects
-    };
+    using MeshPass = MeshStage;
     /// The mesh instances' draws, with the scene's pipelines, seen by `vp`
     /// (for the reflection, already mirrored).
     void draw_meshes(VkCommandBuffer cmd, u32 fi, const std::array<f32, 16>& vp, MeshPass stage);
@@ -1372,6 +1419,10 @@ private:
     CommandCounts last_command_counts_;
     f64 last_gpu_wait_ms_ = 0;
     u64 frame_sequence_ = 0;
+    u64 shadow_passes_recorded_ = 0;
+    u64 normal_passes_recorded_ = 0;
+    u64 reflection_passes_recorded_ = 0;
+    u64 minimap_renders_recorded_ = 0;
 
     // Cleanup
     DeletionQueue deletion_queue_;

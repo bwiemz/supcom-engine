@@ -167,6 +167,10 @@ vec3 decodeNormal(sampler2D nmap, vec2 uv) {
     return texture(nmap, uv).rgb * 2.0 - 1.0;
 }
 
+vec3 decodeNormalGrad(sampler2D nmap, vec2 uv, vec2 ddx, vec2 ddy) {
+    return textureGrad(nmap, uv, ddx, ddy).rgb * 2.0 - 1.0;
+}
+
 // TTerrain maps (the original game's) blend four strata, from the first
 // blend texture; TTerrainXP maps all eight (FA's TerrainPS, TerrainAlbedoXP).
 bool terrainXP() {
@@ -189,15 +193,44 @@ void terrainMasks(vec2 blendUV, out vec4 b0, out vec4 b1) {
 // its own size, blended by the raw masks (a TTerrain map's b1 is 0: its
 // lower stratum and the next four).
 vec3 strataNormal(vec2 worldXZ, vec4 b0, vec4 b1) {
-    vec3 n = decodeNormal(normalMap0, worldXZ / strata.normalSize0_3.x);
-    n = mix(n, decodeNormal(normalMap1, worldXZ / strata.normalSize0_3.y), b0.r);
-    n = mix(n, decodeNormal(normalMap2, worldXZ / strata.normalSize0_3.z), b0.g);
-    n = mix(n, decodeNormal(normalMap3, worldXZ / strata.normalSize0_3.w), b0.b);
-    n = mix(n, decodeNormal(normalMap4, worldXZ / strata.normalSize4_7.x), b0.a);
-    n = mix(n, decodeNormal(normalMap5, worldXZ / strata.normalSize4_7.y), b1.r);
-    n = mix(n, decodeNormal(normalMap6, worldXZ / strata.normalSize4_7.z), b1.g);
-    n = mix(n, decodeNormal(normalMap7, worldXZ / strata.normalSize4_7.w), b1.b);
-    n = mix(n, decodeNormal(normalMap8, worldXZ / strata.normalSize8.x), b1.a);
+    vec2 ddx = dFdx(worldXZ);
+    vec2 ddy = dFdy(worldXZ);
+    float s0 = strata.normalSize0_3.x;
+    vec3 n = decodeNormalGrad(normalMap0, worldXZ / s0, ddx / s0, ddy / s0);
+    if (b0.r > 0.001) {
+        float s = strata.normalSize0_3.y;
+        n = mix(n, decodeNormalGrad(normalMap1, worldXZ / s, ddx / s, ddy / s), b0.r);
+    }
+    if (b0.g > 0.001) {
+        float s = strata.normalSize0_3.z;
+        n = mix(n, decodeNormalGrad(normalMap2, worldXZ / s, ddx / s, ddy / s), b0.g);
+    }
+    if (b0.b > 0.001) {
+        float s = strata.normalSize0_3.w;
+        n = mix(n, decodeNormalGrad(normalMap3, worldXZ / s, ddx / s, ddy / s), b0.b);
+    }
+    if (b0.a > 0.001) {
+        float s = strata.normalSize4_7.x;
+        n = mix(n, decodeNormalGrad(normalMap4, worldXZ / s, ddx / s, ddy / s), b0.a);
+    }
+    if (terrainXP()) {
+        if (b1.r > 0.001) {
+            float s = strata.normalSize4_7.y;
+            n = mix(n, decodeNormalGrad(normalMap5, worldXZ / s, ddx / s, ddy / s), b1.r);
+        }
+        if (b1.g > 0.001) {
+            float s = strata.normalSize4_7.z;
+            n = mix(n, decodeNormalGrad(normalMap6, worldXZ / s, ddx / s, ddy / s), b1.g);
+        }
+        if (b1.b > 0.001) {
+            float s = strata.normalSize4_7.w;
+            n = mix(n, decodeNormalGrad(normalMap7, worldXZ / s, ddx / s, ddy / s), b1.b);
+        }
+        if (b1.a > 0.001) {
+            float s = strata.normalSize8.x;
+            n = mix(n, decodeNormalGrad(normalMap8, worldXZ / s, ddx / s, ddy / s), b1.a);
+        }
+    }
     return normalize(n);
 }
 
@@ -281,56 +314,70 @@ void main() {
     vec4 b1;
     terrainMasks(blendUV, b0, b1);
 
-    // Per-stratum UVs: the world over each texture's size
-    vec2 uv0 = fragWorldXZ / strata.albedoSize0_3.x;
-    vec2 uv1 = fragWorldXZ / strata.albedoSize0_3.y;
-    vec2 uv2 = fragWorldXZ / strata.albedoSize0_3.z;
-    vec2 uv3 = fragWorldXZ / strata.albedoSize0_3.w;
-    vec2 uv4 = fragWorldXZ / strata.albedoSize4_7.x;
-    vec2 uv5 = fragWorldXZ / strata.albedoSize4_7.y;
-    vec2 uv6 = fragWorldXZ / strata.albedoSize4_7.z;
-    vec2 uv7 = fragWorldXZ / strata.albedoSize4_7.w;
-    vec2 uv8 = fragWorldXZ / strata.albedoSize8_upper.x;
-
-    // Sample each stratum albedo
-    vec4 s0 = texture(stratum0, uv0);
-    vec4 s1 = texture(stratum1, uv1);
-    // TTerrainGlow: FA's stratum 1 scrolls by 0.01 (sin, cos) of Time / 8
-    // (TerrainGlowVS); its alpha at the offset swapped is the glow, and its
-    // own alpha goes (TerrainGlowPS). FA numbers the strata above its lower
-    // albedo from 0, the engine from 1: FA's stratum 1 (mask.y) is s2 here,
-    // masked by m0.g (Varga Pass's lav_lava02).
-    bool glowing = terrainGlow();
-    vec2 offset = glowing ? vec2(sin(pc.terrainTime * 0.125), cos(pc.terrainTime * 0.125)) * 0.01
-                          : vec2(0.0);
-    vec4 s2 = texture(stratum2, uv2 + offset);
-    float lava = 0.0;
-    if (glowing) {
-        lava = texture(stratum2, uv2 + offset.yx).a;
-        s2.a = 0.0;
-    }
-    vec4 s3 = texture(stratum3, uv3);
-    vec4 s4 = texture(stratum4, uv4);
-    vec4 s5 = texture(stratum5, uv5);
-    vec4 s6 = texture(stratum6, uv6);
-    vec4 s7 = texture(stratum7, uv7);
-    vec4 s8 = texture(stratum8, uv8);
+    // Compute screen-space derivatives in uniform control flow so guarded
+    // textureGrad() samples keep bit-exact mip and anisotropic filtering.
+    vec2 ddx = dFdx(fragWorldXZ);
+    vec2 ddy = dFdy(fragWorldXZ);
 
     // Each stratum replaces the layers below by its mask, sharpened as FA
     // sharpens it: saturate(mask * 2 - 1), so a mask under one half adds
     // nothing. The upper stratum then covers the rest by its own alpha.
     vec4 m0 = clamp(b0 * 2.0 - 1.0, 0.0, 1.0);
     vec4 m1 = clamp(b1 * 2.0 - 1.0, 0.0, 1.0);
-    vec4 albedo = s0;
-    albedo = mix(albedo, s1, m0.r);
-    albedo = mix(albedo, s2, m0.g);
-    albedo = mix(albedo, s3, m0.b);
-    albedo = mix(albedo, s4, m0.a);
-    albedo = mix(albedo, s5, m1.r);
-    albedo = mix(albedo, s6, m1.g);
-    albedo = mix(albedo, s7, m1.b);
-    albedo = mix(albedo, s8, m1.a);
-    vec4 upper = texture(upperAlbedo, fragWorldXZ / strata.albedoSize8_upper.y);
+
+    float s0_scale = strata.albedoSize0_3.x;
+    vec4 albedo = textureGrad(stratum0, fragWorldXZ / s0_scale, ddx / s0_scale, ddy / s0_scale);
+    if (m0.r > 0.001) {
+        float s = strata.albedoSize0_3.y;
+        albedo = mix(albedo, textureGrad(stratum1, fragWorldXZ / s, ddx / s, ddy / s), m0.r);
+    }
+    // TTerrainGlow: FA's stratum 1 scrolls by 0.01 (sin, cos) of Time / 8
+    // (TerrainGlowVS); its alpha at the offset swapped is the glow, and its
+    // own alpha goes (TerrainGlowPS). FA numbers the strata above its lower
+    // albedo from 0, the engine from 1: FA's stratum 1 (mask.y) is s2 here,
+    // masked by m0.g (Varga Pass's lav_lava02).
+    bool glowing = terrainGlow();
+    float lava = 0.0;
+    if (m0.g > 0.001) {
+        float s = strata.albedoSize0_3.z;
+        vec2 uv2 = fragWorldXZ / s;
+        vec2 offset = glowing ? vec2(sin(pc.terrainTime * 0.125), cos(pc.terrainTime * 0.125)) * 0.01
+                              : vec2(0.0);
+        vec4 s2 = textureGrad(stratum2, uv2 + offset, ddx / s, ddy / s);
+        if (glowing) {
+            lava = textureGrad(stratum2, uv2 + offset.yx, ddx / s, ddy / s).a;
+            s2.a = 0.0;
+        }
+        albedo = mix(albedo, s2, m0.g);
+    }
+    if (m0.b > 0.001) {
+        float s = strata.albedoSize0_3.w;
+        albedo = mix(albedo, textureGrad(stratum3, fragWorldXZ / s, ddx / s, ddy / s), m0.b);
+    }
+    if (m0.a > 0.001) {
+        float s = strata.albedoSize4_7.x;
+        albedo = mix(albedo, textureGrad(stratum4, fragWorldXZ / s, ddx / s, ddy / s), m0.a);
+    }
+    if (xp) {
+        if (m1.r > 0.001) {
+            float s = strata.albedoSize4_7.y;
+            albedo = mix(albedo, textureGrad(stratum5, fragWorldXZ / s, ddx / s, ddy / s), m1.r);
+        }
+        if (m1.g > 0.001) {
+            float s = strata.albedoSize4_7.z;
+            albedo = mix(albedo, textureGrad(stratum6, fragWorldXZ / s, ddx / s, ddy / s), m1.g);
+        }
+        if (m1.b > 0.001) {
+            float s = strata.albedoSize4_7.w;
+            albedo = mix(albedo, textureGrad(stratum7, fragWorldXZ / s, ddx / s, ddy / s), m1.b);
+        }
+        if (m1.a > 0.001) {
+            float s = strata.albedoSize8_upper.x;
+            albedo = mix(albedo, textureGrad(stratum8, fragWorldXZ / s, ddx / s, ddy / s), m1.a);
+        }
+    }
+    float su = strata.albedoSize8_upper.y;
+    vec4 upper = textureGrad(upperAlbedo, fragWorldXZ / su, ddx / su, ddy / su);
     albedo.rgb = mix(albedo.rgb, upper.rgb, upper.a);
     vec3 color = albedo.rgb;
 
@@ -444,15 +491,28 @@ layout(location = 0) out vec4 outColor;
 void main() {
     vec2 mapSize = vec2(pc.mapWidth, pc.mapHeight);
     vec2 blendUV = fragWorldXZ / mapSize;
-    vec4 b0;
-    vec4 b1;
-    terrainMasks(blendUV, b0, b1);
+    vec4 b0 = texture(blendMap0, blendUV);
     vec4 mask = clamp(b0 * 2.0 - 1.0, 0.0, 1.0);
-    vec3 albedo = texture(stratum0, fragWorldXZ / strata.albedoSize0_3.x).rgb;
-    albedo = mix(albedo, texture(stratum1, fragWorldXZ / strata.albedoSize0_3.y).rgb, mask.x);
-    albedo = mix(albedo, texture(stratum2, fragWorldXZ / strata.albedoSize0_3.z).rgb, mask.y);
-    albedo = mix(albedo, texture(stratum3, fragWorldXZ / strata.albedoSize0_3.w).rgb, mask.z);
-    albedo = mix(albedo, texture(stratum4, fragWorldXZ / strata.albedoSize4_7.x).rgb, mask.w);
+    vec2 ddx = dFdx(fragWorldXZ);
+    vec2 ddy = dFdy(fragWorldXZ);
+    float s0_scale = strata.albedoSize0_3.x;
+    vec3 albedo = textureGrad(stratum0, fragWorldXZ / s0_scale, ddx / s0_scale, ddy / s0_scale).rgb;
+    if (mask.x > 0.001) {
+        float s = strata.albedoSize0_3.y;
+        albedo = mix(albedo, textureGrad(stratum1, fragWorldXZ / s, ddx / s, ddy / s).rgb, mask.x);
+    }
+    if (mask.y > 0.001) {
+        float s = strata.albedoSize0_3.z;
+        albedo = mix(albedo, textureGrad(stratum2, fragWorldXZ / s, ddx / s, ddy / s).rgb, mask.y);
+    }
+    if (mask.z > 0.001) {
+        float s = strata.albedoSize0_3.w;
+        albedo = mix(albedo, textureGrad(stratum3, fragWorldXZ / s, ddx / s, ddy / s).rgb, mask.z);
+    }
+    if (mask.w > 0.001) {
+        float s = strata.albedoSize4_7.x;
+        albedo = mix(albedo, textureGrad(stratum4, fragWorldXZ / s, ddx / s, ddy / s).rgb, mask.w);
+    }
 
     // The map's normal map tile under the point (UtilitySamplerA, rebound
     // per tile), bilinear, kept within the tile.

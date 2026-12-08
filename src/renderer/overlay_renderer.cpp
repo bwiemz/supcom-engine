@@ -127,16 +127,16 @@ std::vector<std::array<f32, 4>> convex_rows(const std::array<f32, 4>& xs,
 
 std::vector<StructurePad> structure_pads(const sim::FrameView& view, i32 army) {
     std::vector<StructurePad> pads;
-    for (const sim::EntityRecord& e : view.entities()) {
+    view.for_each_unit([&](const sim::EntityRecord& e) {
         if (!e.is_unit || !e.is_structure || e.army != army || e.is_dying) {
-            continue;
+            return;
         }
         const sim::Vector3 pos = view.position(e);
         pads.push_back({sim::StructureSite::of(pos.x, pos.z, e.footprint_size_x, e.footprint_size_z,
                                                e.skirt_size_x, e.skirt_size_z, e.skirt_offset_x,
                                                e.skirt_offset_z),
                         pos.x, pos.y, pos.z, e.id});
-    }
+    });
     return pads;
 }
 
@@ -153,8 +153,27 @@ void OverlayRenderer::emit_quad(f32 x, f32 y, f32 w, f32 h,
 
 void OverlayRenderer::emit_line(f32 x0, f32 y0, f32 x1, f32 y1, f32 thick, f32 r, f32 g, f32 b,
                                 f32 a) {
-    for (const auto& run : line_runs(x0, y0, x1, y1, thick)) {
-        emit_quad(run[0], run[1], run[2], run[3], r, g, b, a);
+    if (quad_count_ >= MAX_OVERLAY_QUADS) return;
+    const f32 dx = x1 - x0;
+    const f32 dy = y1 - y0;
+    const f32 width = std::max(2.0f * thick, 1.0f);
+    const bool x_major = std::abs(dx) >= std::abs(dy);
+    const f32 minor = x_major ? std::abs(dy) : std::abs(dx);
+    const u32 steps = std::clamp(static_cast<u32>(std::ceil(minor / width)), 1u, 256u);
+    const f32 half = width * 0.5f;
+    const f32 inv_steps = 1.0f / static_cast<f32>(steps);
+    for (u32 i = 0; i < steps && quad_count_ < MAX_OVERLAY_QUADS; ++i) {
+        const f32 t0 = static_cast<f32>(i) * inv_steps;
+        const f32 t1 = static_cast<f32>(i + 1) * inv_steps;
+        const f32 xa = x0 + dx * t0;
+        const f32 xb = x0 + dx * t1;
+        const f32 ya = y0 + dy * t0;
+        const f32 yb = y0 + dy * t1;
+        const f32 left = std::min(xa, xb) - (x_major ? 0.0f : half);
+        const f32 right = std::max(xa, xb) + (x_major ? 0.0f : half);
+        const f32 top = std::min(ya, yb) - (x_major ? half : 0.0f);
+        const f32 bottom = std::max(ya, yb) + (x_major ? half : 0.0f);
+        emit_quad(left, top, right - left, bottom - top, r, g, b, a);
     }
 }
 
@@ -224,9 +243,10 @@ void OverlayRenderer::emit_argb(f32 left, f32 top, f32 right, f32 bottom, u32 ar
               static_cast<f32>((argb >> 24) & 0xFF) / 255.0f);
 }
 
-void OverlayRenderer::emit_lifebars(const sim::EntityRecord& e, const sim::Vector3& pos,
-                                    const Camera& camera, const std::array<f32, 16>& vp, f32 sw,
-                                    f32 sh, f64 sim_time) {
+void OverlayRenderer::emit_lifebars(const sim::EntityRecord& e, const sim::Vector3& pos, f32 cx,
+                                    f32 cy, const f32 right[3], const f32 up[3],
+                                    const std::array<f32, 16>& vp, f32 sw, f32 sh,
+                                    bool fuel_blink) {
     // Who gets bars (CWldSession::RenderStrategicIcons): zoomed in closer
     // than ui_LifebarLOD, not dead, its blueprint's LifeBarRender; the
     // player's and allies' units, another's only while hovered (its health
@@ -234,7 +254,7 @@ void OverlayRenderer::emit_lifebars(const sim::EntityRecord& e, const sim::Vecto
     // (the upgrade's own progress shows), one on a transport unless the
     // show_attached_unit_lifebars option says, or one whose
     // Display.HideLifebars.
-    if (!unit_bars_ || camera.zoom() >= kLifebarLod || e.is_dying || !e.life_bar_render) return;
+    if (e.is_dying || !e.life_bar_render) return;
     const bool friendly = !recon_ || recon_->friendly(e.army);
     if (!friendly && e.id != hovered_) return;
     if (e.being_upgraded || (e.attached && !attached_lifebars_) || e.hide_lifebars) return;
@@ -242,12 +262,8 @@ void OverlayRenderer::emit_lifebars(const sim::EntityRecord& e, const sim::Vecto
     // Its size in world units at its own depth, so bars shrink as the
     // camera pulls back; the stack hangs below the unit along the camera's
     // up axis by its blueprint's LifeBarOffset (DrawUnitLifebars).
-    const auto view = camera.view();
-    const f32 right[3] = {view[0], view[4], view[8]};
-    const f32 up[3] = {view[1], view[5], view[9]};
-    f32 cx = 0, cy = 0, rx = 0, ry = 0;
-    if (!world_to_screen(pos.x, pos.y, pos.z, vp, sw, sh, cx, cy) ||
-        !world_to_screen(pos.x + right[0], pos.y + right[1], pos.z + right[2], vp, sw, sh, rx,
+    f32 rx = 0, ry = 0;
+    if (!world_to_screen(pos.x + right[0], pos.y + right[1], pos.z + right[2], vp, sw, sh, rx,
                          ry)) {
         return;
     }
@@ -278,7 +294,6 @@ void OverlayRenderer::emit_lifebars(const sim::EntityRecord& e, const sim::Vecto
     // work progress is further along. Empty fuel blinks in the warning
     // colour, full.
     constexpr f32 kNoFuel = -1.0f;
-    const bool blink = std::fmod(sim_time * kFuelEmptyBlinkRate, 1.0) > 0.5;
     f32 second = 0, third = 0;
     u32 second_color = 0, third_color = 0;
     if (e.is_unit) {
@@ -291,7 +306,7 @@ void OverlayRenderer::emit_lifebars(const sim::EntityRecord& e, const sim::Vecto
             } else {
                 third_color = kFuelBar;
                 third = e.fuel_ratio;
-                if (!(e.fuel_ratio > 0.0f) && blink) {
+                if (!(e.fuel_ratio > 0.0f) && fuel_blink) {
                     third_color = kFuelWarning;
                     third = 1.0f;
                 }
@@ -304,7 +319,7 @@ void OverlayRenderer::emit_lifebars(const sim::EntityRecord& e, const sim::Vecto
                 second_color = kProgressBar;
                 second = e.work_progress;
             }
-            if (e.fuel_ratio > kNoFuel && !(e.fuel_ratio > 0.0f) && blink) {
+            if (e.fuel_ratio > kNoFuel && !(e.fuel_ratio > 0.0f) && fuel_blink) {
                 second_color = kFuelWarning;
                 second = 1.0f;
             }
@@ -384,48 +399,60 @@ void OverlayRenderer::add_unit_overlays(const sim::FrameView& view, const sim::W
                                         const Camera& camera, const std::array<f32, 16>& vp_matrix,
                                         const std::unordered_set<sim::EntityId>* selected_ids,
                                         const Frustum* frustum, f32 sw, f32 sh, f32 cam_dist) {
-    for (const sim::EntityRecord& entity : view.entities()) {
-        if (!entity.is_unit) continue;
-        if (recon_ && recon_->sight(entity) != Sight::Seen) continue;
+    // Nothing in this pass draws when unit bars are off or zoomed past both
+    // lifebar and chevron/cargo cutoffs: skip scanning all entities.
+    const bool lifebars_active = camera.zoom() < kLifebarLod;
+    const bool extras_active = cam_dist < 400.0f;
+    if (!unit_bars_ || (!lifebars_active && !extras_active)) return;
+
+    const auto cam_view = camera.view();
+    const f32 right[3] = {cam_view[0], cam_view[4], cam_view[8]};
+    const f32 up[3] = {cam_view[1], cam_view[5], cam_view[9]};
+    const bool fuel_blink = std::fmod(view.time() * kFuelEmptyBlinkRate, 1.0) > 0.5;
+
+    view.for_each_unit([&](const sim::EntityRecord& entity) {
+        if (quad_count_ >= MAX_OVERLAY_QUADS) return;
+        if (!entity.is_unit) return;
+        if (recon_ && recon_->sight(entity) != Sight::Seen) return;
 
         auto pos = view.position(entity);
 
         // Frustum cull
-        if (frustum && !frustum->is_sphere_visible(pos.x, pos.y, pos.z, 10.0f)) continue;
-
-        bool is_selected = selected_ids &&
-                           selected_ids->count(entity.id) > 0;
+        if (frustum && !frustum->is_sphere_visible(pos.x, pos.y, pos.z, 10.0f)) return;
 
         // Project unit position to screen
         f32 sx, sy;
-        if (!world_to_screen(pos.x, pos.y, pos.z, vp_matrix, sw, sh, sx, sy))
-            continue;
+        if (!world_to_screen(pos.x, pos.y, pos.z, vp_matrix, sw, sh, sx, sy)) return;
 
         // --- Lifebars (Moho's lifebar pass) ---
-        emit_lifebars(entity, pos, camera, vp_matrix, sw, sh, view.time());
-        const sim::EntityRecord* unit = &entity;
-        f32 hp_frac = (entity.max_health > 0) ? entity.health / entity.max_health : 1.0f;
+        if (lifebars_active) {
+            emit_lifebars(entity, pos, sx, sy, right, up, vp_matrix, sw, sh, fuel_blink);
+        }
+        if (!extras_active) return;
 
+        const sim::EntityRecord* unit = &entity;
         // --- Veterancy indicators (gold chevrons above health bar) ---
-        if (unit_bars_ && unit->vet_level > 0 && cam_dist < 400.0f &&
-            (hp_frac < 0.999f || is_selected)) {
-            constexpr f32 CHEV_SIZE = 5.0f;  // each chevron square
-            constexpr f32 CHEV_GAP  = 1.5f;  // gap between chevrons
-            constexpr f32 CHEV_Y_OFFSET = 26.0f; // above health bar
-            u8 vl = unit->vet_level;
-            if (vl > 5) vl = 5;
-            f32 total_w = vl * CHEV_SIZE + (vl - 1) * CHEV_GAP;
-            f32 start_x = sx - total_w * 0.5f;
-            f32 cy = sy - CHEV_Y_OFFSET;
-            for (u8 v = 0; v < vl; v++) {
-                f32 cx = start_x + v * (CHEV_SIZE + CHEV_GAP);
-                emit_quad(cx, cy, CHEV_SIZE, CHEV_SIZE,
-                          1.0f, 0.85f, 0.1f, 0.9f); // gold
+        if (unit->vet_level > 0) {
+            const f32 hp_frac = (entity.max_health > 0) ? entity.health / entity.max_health : 1.0f;
+            const bool is_selected = selected_ids && selected_ids->count(entity.id) > 0;
+            if (hp_frac < 0.999f || is_selected) {
+                constexpr f32 CHEV_SIZE = 5.0f;      // each chevron square
+                constexpr f32 CHEV_GAP = 1.5f;       // gap between chevrons
+                constexpr f32 CHEV_Y_OFFSET = 26.0f; // above health bar
+                u8 vl = unit->vet_level;
+                if (vl > 5) vl = 5;
+                f32 total_w = vl * CHEV_SIZE + (vl - 1) * CHEV_GAP;
+                f32 start_x = sx - total_w * 0.5f;
+                f32 cy = sy - CHEV_Y_OFFSET;
+                for (u8 v = 0; v < vl; v++) {
+                    f32 cx = start_x + v * (CHEV_SIZE + CHEV_GAP);
+                    emit_quad(cx, cy, CHEV_SIZE, CHEV_SIZE, 1.0f, 0.85f, 0.1f, 0.9f); // gold
+                }
             }
         }
 
         // --- Transport cargo indicators (small dots below unit) ---
-        if (unit_bars_ && unit->cargo_count > 0 && cam_dist < 400.0f) {
+        if (unit->cargo_count > 0) {
             constexpr f32 CARGO_DOT = 4.0f;
             constexpr f32 CARGO_GAP = 2.0f;
             constexpr f32 CARGO_Y = 8.0f; // below unit center
@@ -439,7 +466,7 @@ void OverlayRenderer::add_unit_overlays(const sim::FrameView& view, const sim::W
                           0.3f, 0.8f, 1.0f, 0.8f); // light blue
             }
         }
-    }
+    });
 }
 
 void OverlayRenderer::add_intel_rings(const sim::FrameView& view, const sim::WorldSnapshot& snap,
@@ -509,34 +536,32 @@ void OverlayRenderer::add_intel_rings(const sim::FrameView& view, const sim::Wor
 
 void OverlayRenderer::add_beams(const sim::FrameView& view, const std::array<f32, 16>& vp_matrix,
                                 f32 sw, f32 sh, f32 eye_x, f32 eye_z) {
-    for (const sim::EntityRecord& entity : view.entities()) {
-        if (!entity.is_collision_beam || !entity.beam_enabled) continue;
-        if (beams_ && beams_->drew_on_entity(entity.id)) continue; // drawn as FA's
+    view.for_each_beam([&](const sim::EntityRecord& entity) {
+        if (!entity.is_collision_beam || !entity.beam_enabled) return;
+        if (beams_ && beams_->drew_on_entity(entity.id)) return; // drawn as FA's
 
         auto src_pos = view.position(entity);
         auto dst_pos = view.beam_end(entity);
         // A beam shows where the player's army sees either end
         // (CEfxBeam::CanSeeCam; M215b).
-        if (recon_ && !recon_->sees_beam(view, src_pos, dst_pos)) continue;
+        if (recon_ && !recon_->sees_beam(view, src_pos, dst_pos)) return;
 
         f32 dx = src_pos.x - eye_x;
         f32 dz = src_pos.z - eye_z;
-        if (dx * dx + dz * dz > 600.0f * 600.0f) continue;
+        if (dx * dx + dz * dz > 600.0f * 600.0f) return;
 
         f32 sx0, sy0, sx1, sy1;
-        if (!world_to_screen(src_pos.x, src_pos.y, src_pos.z, vp_matrix, sw, sh, sx0, sy0))
-            continue;
-        if (!world_to_screen(dst_pos.x, dst_pos.y, dst_pos.z, vp_matrix, sw, sh, sx1, sy1))
-            continue;
+        if (!world_to_screen(src_pos.x, src_pos.y, src_pos.z, vp_matrix, sw, sh, sx0, sy0)) return;
+        if (!world_to_screen(dst_pos.x, dst_pos.y, dst_pos.z, vp_matrix, sw, sh, sx1, sy1)) return;
 
         f32 ldx = sx1 - sx0, ldy = sy1 - sy0;
         f32 len = std::sqrt(ldx * ldx + ldy * ldy);
-        if (len < 2.0f) continue;
+        if (len < 2.0f) return;
 
         constexpr f32 BEAM_THICK = 3.5f; // thicker for weapons
         // Red/orange for weapon beams
         emit_line(sx0, sy0, sx1, sy1, BEAM_THICK, 1.0f, 0.4f, 0.1f, 0.8f);
-    }
+    });
 }
 
 void OverlayRenderer::add_effect_particles(const sim::FrameView& view,

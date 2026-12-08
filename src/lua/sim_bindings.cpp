@@ -2144,7 +2144,7 @@ static int l_TryCopyPose(lua_State* L) {
     if (unit_mesh.empty() || prop.mesh_override().empty() ||
         base_mesh(prop.mesh_override()) != base_mesh(unit_mesh))
         return 0;
-    prop.pose = unit.animated_bone_matrices();
+    prop.set_pose(unit.animated_bone_matrices());
     if (lua_toboolean(L, 3)) {
         prop.set_position(unit.position());
         prop.set_orientation(unit.orientation());

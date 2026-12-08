@@ -12,14 +12,16 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <functional>
 #include <iterator>
 #include <limits>
-#include <cstring>
 #include <ostream>
 #include <string>
-#include <unordered_map>
 
 namespace osc::renderer {
 
@@ -33,33 +35,6 @@ static VkDescriptorSet texture_set(const std::string& path, VkDescriptorSet stan
                                    TextureCache& tex_cache) {
     const GPUTexture* texture = tex_cache.drawable(path);
     return texture ? texture->descriptor_set : stand_in;
-}
-
-/// Resolve army color for an entity: a unit's army's. Moho gives any other
-/// mesh instance white (UserEntity::CreateMeshInstance's -1; only UserUnit's
-/// takes the army's), a projectile's too (M211g).
-static void get_army_color(const sim::EntityRecord& entity, const sim::FrameView& view,
-                            f32& r, f32& g, f32& b, f32& a) {
-    i32 army = entity.army;
-    const sim::ArmyRecord* brain = entity.is_unit && view.cur() ? view.cur()->army(army) : nullptr;
-    if (brain) {
-        if (brain->has_color) {
-            r = brain->r / 255.0f;
-            g = brain->g / 255.0f;
-            b = brain->b / 255.0f;
-        } else if (army < 8) {
-            r = ARMY_COLORS[army][0];
-            g = ARMY_COLORS[army][1];
-            b = ARMY_COLORS[army][2];
-        } else {
-            r = g = b = 0.7f;
-        }
-    } else {
-        r = g = b = 1.0f; // props, projectiles: white (the albedo shows through)
-    }
-    // A meshless unit's cube fades while it's built. A mesh doesn't: its
-    // build mesh's technique draws it (M211f).
-    a = (entity.fraction_complete < 1.0f) ? 0.4f : 1.0f;
 }
 
 /// FA wraps an instance's time (HardwareMeshBatch's kMeshShaderTimeWrapSeconds).
@@ -252,16 +227,17 @@ void UnitRenderer::build(VmaAllocator allocator, GpuUploads& uploads) {
 
 void UnitRenderer::preload_meshes(const std::vector<std::string>& bp_ids, MeshCache& mesh_cache,
                                   TextureCache* tex_cache, lua_State* L) {
+    texture_epoch_ = mesh_cache.texture_epoch();
     u32 loaded = 0, failed = 0;
-    for (auto& id : bp_ids) {
-        if (mesh_cache.get(id, L))
-            loaded++;
+    for (const auto& id : bp_ids) {
+        const InternedString key(id);
+        if (mesh_cache.get(key, L)) loaded++;
         else
             failed++;
     }
     if (tex_cache) {
         for (const auto& id : bp_ids) {
-            prefetch(id, mesh_cache, *tex_cache, L);
+            prefetch(InternedString(id), mesh_cache, *tex_cache, L);
         }
         tex_cache->wait_reads();
         tex_cache->flush_uploads();
@@ -271,25 +247,51 @@ void UnitRenderer::preload_meshes(const std::vector<std::string>& bp_ids, MeshCa
                  bp_ids.size(), loaded, failed);
 }
 
-bool UnitRenderer::textures_ready(const GPUMesh& mesh, TextureCache& tex_cache) {
-    if (ready_.count(&mesh) > 0) {
+bool UnitRenderer::textures_ready(const GPUMesh& mesh, TextureCache& tex_cache) const {
+    if (mesh.cached_textures_ready && mesh.cached_tex_cache == &tex_cache &&
+        mesh.cached_tex_epoch == texture_epoch_) {
         return true;
     }
     bool ready = true;
+    bool descriptors_final = true;
     for (const std::string* path : {&mesh.texture_path, &mesh.specteam_path, &mesh.normal_path,
                                     &mesh.lookup_path, &mesh.secondary_path}) {
-        if (!path->empty() && !tex_cache.get(*path) && tex_cache.pending(*path)) {
+        if (path->empty()) continue;
+        if (tex_cache.get(*path)) continue;
+        if (tex_cache.pending(*path)) {
             ready = false;
+            descriptors_final = false;
+        } else if (!tex_cache.drawable(*path) && tex_cache.loading()) {
+            // Permanently failed texture falls back to kFailsToLoad which loads async on first
+            // miss.
+            descriptors_final = false;
         }
     }
     if (ready) {
-        ready_.insert(&mesh);
+        mesh.cached_tex_cache = &tex_cache;
+        mesh.cached_tex_epoch = texture_epoch_;
+        mesh.cached_textures_ready = true;
+        if (descriptors_final) {
+            mesh.cached_texture_ds =
+                texture_set(mesh.texture_path, tex_cache.fallback_descriptor(), tex_cache);
+            mesh.cached_specteam_ds = texture_set(
+                mesh.specteam_path, tex_cache.specteam_fallback_descriptor(), tex_cache);
+            mesh.cached_normal_ds =
+                texture_set(mesh.normal_path, tex_cache.normal_fallback_descriptor(), tex_cache);
+            mesh.cached_lookup_ds =
+                texture_set(mesh.lookup_path, tex_cache.specteam_fallback_descriptor(), tex_cache);
+            mesh.cached_secondary_ds = texture_set(
+                mesh.secondary_path, tex_cache.specteam_fallback_descriptor(), tex_cache);
+            mesh.cached_descriptors_ready = true;
+        } else {
+            mesh.cached_descriptors_ready = false;
+        }
     }
     return ready;
 }
 
-void UnitRenderer::prefetch(const std::string& id, MeshCache& mesh_cache, TextureCache& tex_cache,
-                            lua_State* L) {
+void UnitRenderer::prefetch(InternedString id, MeshCache& mesh_cache, TextureCache& tex_cache,
+                            lua_State* L) const {
     if (id.empty() || !mesh_cache.get(id, L)) {
         return;
     }
@@ -300,6 +302,38 @@ void UnitRenderer::prefetch(const std::string& id, MeshCache& mesh_cache, Textur
     }
 }
 
+void UnitRenderer::classify_group_stages(u32 idx) {
+    const MeshDrawGroup& group = mesh_groups_[idx];
+    if (!group.mesh || group.instance_count == 0) return;
+    const MeshTechnique technique = drawn_technique(group);
+    if (!has_render_stage(technique)) return;
+    if (technique == MeshTechnique::MapImager) has_map_imager_ = true;
+    if (is_post_effect_technique(technique)) {
+        stage_groups_[static_cast<size_t>(MeshStage::AfterEffects)].push_back(idx);
+        return;
+    }
+    if (is_pre_water_post_effect_technique(technique)) {
+        stage_groups_[static_cast<size_t>(MeshStage::BeforeWaterAfterEffects)].push_back(idx);
+        return;
+    }
+    if (is_post_water_technique(technique)) {
+        stage_groups_[static_cast<size_t>(MeshStage::AfterWater)].push_back(idx);
+    } else {
+        stage_groups_[static_cast<size_t>(MeshStage::BeforeWater)].push_back(idx);
+    }
+    if (group.reflected) {
+        stage_groups_[static_cast<size_t>(MeshStage::Reflection)].push_back(idx);
+    }
+}
+
+void UnitRenderer::rebuild_stage_buckets() {
+    for (auto& bucket : stage_groups_) bucket.clear();
+    has_map_imager_ = false;
+    for (u32 i = 0; i < static_cast<u32>(mesh_groups_.size()); ++i) {
+        classify_group_stages(i);
+    }
+}
+
 static bool sorts_before(const MeshDrawGroup& a, const MeshDrawGroup& b) {
     return a.mesh->sort_order < b.mesh->sort_order;
 }
@@ -307,7 +341,11 @@ static bool sorts_before(const MeshDrawGroup& a, const MeshDrawGroup& b) {
 void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua_State* L,
                           TextureCache* tex_cache, const Camera* camera, const Frustum* frustum,
                           bool meshes_drawn, std::optional<f32> lod_metric) {
+    texture_epoch_ = mesh_cache.texture_epoch();
     mesh_groups_.clear();
+    for (auto& bucket : stage_groups_) bucket.clear();
+    has_map_imager_ = false;
+    mesh_instance_total_ = 0;
     cube_instance_count_ = 0;
 
     if (!cubes_[fi_].mapped || !meshes_[fi_].mapped) return;
@@ -315,29 +353,85 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
     cube_scratch_.clear();
     u32 mesh_count = 0;
 
-    // Frustum culling replaces old distance-only prop culling
+    // Reset persistent flat group map in O(1) via generation bump.
+    ++group_map_gen_;
+    if (group_map_gen_ == 0) {
+        for (auto& slot : group_map_) slot.gen = 0;
+        group_map_gen_ = 1;
+    }
+    if (group_map_.empty()) {
+        group_map_.resize(256);
+    }
+    for (auto& b : bucket_groups_) b.clear();
+    u32 used_groups = 0;
 
-    // Per-instance bone info (parallel to mesh_groups entries)
-    struct InstanceBones {
-        sim::EntityId id{};  // none = no bones (props, projectiles)
-        u32 bone_count = 0;  // 0 = no skinning
-        u64 hidden = 0;      // bones Unit:HideBone hid (bit i, bone i)
-        const std::vector<sim::BoneMatrix>* frozen = nullptr; // a remembered structure's pose
-        bool remembered = false; // frozen pose (even at rest: never fall back to live bones)
+    const auto hash_key = [](const GPUMesh* key, u8 bucket) -> size_t {
+        const u64 p = static_cast<u64>(reinterpret_cast<uintptr_t>(key));
+        return static_cast<size_t>(((p >> 4u) * 11400714819323198485ULL) ^
+                                   (static_cast<u64>(bucket) * 0x9e3779b97f4a7c15ULL));
+    };
+    const auto get_or_add_group = [&](u8 bucket, const GPUMesh* gpu,
+                                      sim::EntityId first_entity) -> GroupData& {
+        size_t mask = group_map_.size() - 1;
+        size_t pos = hash_key(gpu, bucket) & mask;
+        while (group_map_[pos].gen == group_map_gen_) {
+            if (group_map_[pos].key == gpu && group_map_[pos].bucket == bucket) {
+                return group_pool_[group_map_[pos].group_index];
+            }
+            pos = (pos + 1) & mask;
+        }
+        if ((static_cast<size_t>(used_groups) + 1) * 2 > group_map_.size()) {
+            const size_t new_size = group_map_.size() * 2;
+            group_map_.assign(new_size, GroupMapSlot{});
+            group_map_gen_ = 1;
+            mask = new_size - 1;
+            for (u8 b = 0; b < 4; ++b) {
+                for (u32 idx : bucket_groups_[b]) {
+                    const GPUMesh* k = group_pool_[idx].mesh;
+                    size_t p = hash_key(k, b) & mask;
+                    while (group_map_[p].gen == group_map_gen_) p = (p + 1) & mask;
+                    group_map_[p] = {k, idx, group_map_gen_, b};
+                }
+            }
+            pos = hash_key(gpu, bucket) & mask;
+            while (group_map_[pos].gen == group_map_gen_) pos = (pos + 1) & mask;
+        }
+        const u32 idx = used_groups++;
+        if (idx == group_pool_.size()) group_pool_.emplace_back();
+        GroupData& gd = group_pool_[idx];
+        gd.mesh = gpu;
+        gd.instances.clear();
+        gd.bones.clear();
+        gd.bones_per_instance = 0;
+        gd.first_entity = first_entity;
+        bucket_groups_[bucket].push_back(idx);
+        group_map_[pos] = {gpu, idx, group_map_gen_, bucket};
+        return gd;
     };
 
-    // Group mesh instances by GPUMesh pointer, with bone info
-    struct GroupData {
-        std::vector<MeshInstance> instances;
-        std::vector<InstanceBones> bones;
-        u32 bones_per_instance = 0; // the most any of its instances has
-        sim::EntityId first_entity{};
-    };
-    // Opaque instances (0), then blended ones (1): a build technique's or a
-    // build effect's, which blend by their own alpha with pipelines of their
-    // own (M211e-g). Each apart for what isn't reflected (0) and what is (1):
-    // units, which the water reflects (M213b).
-    std::unordered_map<const GPUMesh*, GroupData> mesh_groups[2][2];
+    // Precompute per-army colours and team_color_lookup rows once per frame.
+    const f32 default_color_lookup = team_color_lookup(nullptr, game_colors_);
+    army_lut_.clear();
+    if (const sim::WorldSnapshot* cur_snap = view.cur()) {
+        const auto& armies = cur_snap->armies;
+        army_lut_.resize(armies.size());
+        for (size_t i = 0; i < armies.size(); ++i) {
+            const sim::ArmyRecord& brain = armies[i];
+            ArmyVisual& av = army_lut_[i];
+            if (brain.has_color) {
+                av.r = brain.r / 255.0f;
+                av.g = brain.g / 255.0f;
+                av.b = brain.b / 255.0f;
+            } else if (i < 8) {
+                av.r = ARMY_COLORS[i][0];
+                av.g = ARMY_COLORS[i][1];
+                av.b = ARMY_COLORS[i][2];
+            } else {
+                av.r = av.g = av.b = 0.7f;
+            }
+            av.color_lookup = team_color_lookup(&brain, game_colors_);
+        }
+    }
 
     // The eye and view direction, for each mesh's LOD metric.
     sim::Vector3 eye;
@@ -351,7 +445,7 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
     shader_time_ = static_cast<f32>(std::fmod(view.time(), static_cast<f64>(kShaderTimeWrap)));
     // One entity's mesh instance (or cube): the world's, then the player's
     // remembered structures gone from it unseen (MaybeDead; M215d).
-    const auto draw = [&](const sim::EntityRecord& entity) {
+    const auto draw = [&](const sim::EntityRecord& entity, bool is_static_prop) {
         // Kept while the entity has no mesh too: the LOD it last drew stands
         // in while the textures of the mesh it's given next load.
         CachedReach& cached = reaches_.at(entity.id);
@@ -404,7 +498,7 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
         if (!shows_mesh(sight)) return;
         const bool remembered = sight == Sight::Remembered;
 
-        const sim::Vector3 pos = view.position(entity);
+        const sim::Vector3 pos = is_static_prop ? entity.position : view.position(entity);
         // Another army's shield or script entity shows where the player's
         // army sees (shield.lua's SetVizToEnemies('Intel'), a script
         // entity's default; UserEntity::UpdateVisibility's CanSeePoint).
@@ -427,9 +521,6 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
                 return;
             }
         }
-
-        f32 r, g, b, a;
-        get_army_color(entity, view, r, g, b, a);
 
         // Moho's LOD metric: the view's width at the entity's depth. Past its
         // mesh's last cutoff nothing draws; a unit without a mesh, its cube.
@@ -470,6 +561,19 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
             cached.last_drawn_scale = mesh_scale;
         }
 
+        // Resolve army colour via precomputed per-army LUT.
+        const bool valid_army =
+            entity.army >= 0 && static_cast<size_t>(entity.army) < army_lut_.size();
+        f32 r = 1.0f;
+        f32 g = 1.0f;
+        f32 b = 1.0f;
+        if (entity.is_unit && valid_army) {
+            const ArmyVisual& av = army_lut_[static_cast<size_t>(entity.army)];
+            r = av.r;
+            g = av.g;
+            b = av.b;
+        }
+
         if (gpu) {
             MeshInstance inst{};
             f32 sx = entity.scale_x * mesh_scale;
@@ -485,7 +589,9 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
                     std::max(5.0f, std::sqrt(rx * rx + ry * ry + rz * rz) * std::max({sx, sy, sz}));
                 if (!frustum->is_sphere_visible(pos.x, pos.y, pos.z, radius)) return;
             }
-            build_model_matrix(inst.model, pos, view.orientation(entity), sx, sy, sz);
+            build_model_matrix(inst.model, pos,
+                               is_static_prop ? entity.orientation : view.orientation(entity), sx,
+                               sy, sz);
             // A wreck has no team colour: a negative red tells the mesh
             // shaders to crumple it and draw it as FA's WreckagePS does.
             const bool wreck = entity.is_wreckage || gpu->wreckage;
@@ -503,8 +609,9 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
             inst.g = g;
             inst.b = b;
             inst.a = 1.0f;
-            inst.color_lookup = team_color_lookup(
-                view.cur() ? view.cur()->army(entity.army) : nullptr, game_colors_);
+            inst.color_lookup = valid_army
+                                    ? army_lut_[static_cast<size_t>(entity.army)].color_lookup
+                                    : default_color_lookup;
             inst.shader_time = std::fmod(static_cast<f32>(birth), kShaderTimeWrap);
             // The technique's parameter, which UserEntity copies at each
             // sync: the fraction complete (a remembered structure's, when
@@ -526,9 +633,9 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
             // entity's mesh instance, and a wreck is a prop; a remembered
             // structure is its recon blip's.
             const bool reflected = entity.is_unit && !entity.is_wreckage && !remembered;
-            auto& gd =
-                mesh_groups[is_blended_technique(gpu->technique) ? 1 : 0][reflected ? 1 : 0][gpu];
-            if (gd.instances.empty()) gd.first_entity = entity.id;
+            const u8 bucket = static_cast<u8>((is_blended_technique(gpu->technique) ? 2 : 0) +
+                                              (reflected ? 1 : 0));
+            GroupData& gd = get_or_add_group(bucket, gpu, entity.id);
             gd.instances.push_back(inst);
 
             // Track bone data for this instance (a prop has a pose only when
@@ -545,7 +652,8 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
                         std::max(bc, std::max(static_cast<u32>(entity.skeleton_bones), min_hidden));
                 }
                 if (bc > MAX_BONES_PER_UNIT) bc = MAX_BONES_PER_UNIT;
-                gd.bones.push_back({entity.id, bc, entity.hidden_bones, frozen, remembered});
+                gd.bones.push_back({remembered ? nullptr : &entity, bc, entity.hidden_bones, frozen,
+                                    remembered, is_static_prop});
                 gd.bones_per_instance = std::max(gd.bones_per_instance, bc);
             } else {
                 gd.bones.push_back({});
@@ -557,12 +665,16 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
             // only carry effects (NullShell, the ACU's warp-in) and markers.
             // A unit without one is a gap worth seeing, so it stands in as a
             // cube in its army's colour.
+            const f32 a = (entity.fraction_complete < 1.0f) ? 0.4f : 1.0f;
             cube_scratch_.push_back({pos.x, pos.y, pos.z, 2.0f, r, g, b, a});
         }
     };
-    for (const sim::EntityRecord& entity : view.entities()) draw(entity);
+    view.for_each_entity_ordered_with_static(
+        [&](const sim::EntityRecord& entity, bool is_static_prop) {
+            draw(entity, is_static_prop);
+        });
     if (recon_)
-        for (const sim::EntityRecord& ghost : recon_->ghosts()) draw(ghost);
+        for (const sim::EntityRecord& ghost : recon_->ghosts()) draw(ghost, false);
 
     // Entities gone since the last update take their mesh instances with them.
     births_.finish();
@@ -572,10 +684,10 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
     // instances and the build ghost's, and its groups' bones. What a buffer
     // can't hold (past its limit, or with no memory to grow) goes undrawn.
     u64 bone_need = 0;
-    for (const auto& by_fading : mesh_groups)
-        for (const auto& by_reflection : by_fading)
-            for (const auto& [gpu, gd] : by_reflection)
-                bone_need += u64{gd.bones_per_instance} * gd.instances.size();
+    for (u32 i = 0; i < used_groups; ++i) {
+        const GroupData& gd = group_pool_[i];
+        bone_need += u64{gd.bones_per_instance} * gd.instances.size();
+    }
     reserve(cubes_[fi_], static_cast<u32>(cube_scratch_.size()), sizeof(CubeInstance),
             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, kMaxInstances);
     reserve(meshes_[fi_], mesh_count + ghost_slots_, sizeof(MeshInstance),
@@ -587,39 +699,86 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
     if (bones_[fi_].capacity != bone_capacity) ++bone_generation_[fi_];
 
     cube_instance_count_ = std::min(static_cast<u32>(cube_scratch_.size()), cubes_[fi_].capacity);
-    std::memcpy(cubes_[fi_].mapped, cube_scratch_.data(),
-                cube_instance_count_ * sizeof(CubeInstance));
+    if (cube_instance_count_ > 0) {
+        std::memcpy(cubes_[fi_].mapped, cube_scratch_.data(),
+                    cube_instance_count_ * sizeof(CubeInstance));
+    }
     auto* mesh_instances = static_cast<MeshInstance*>(meshes_[fi_].mapped);
     auto* bone_data = static_cast<f32*>(bones_[fi_].mapped);
 
     // Flatten mesh groups into contiguous instance buffer + bone SSBO
     u32 offset = 0;
     u32 bone_offset = 0; // in mat4 units (each mat4 = 16 floats)
-    static constexpr f32 IDENTITY[16] = {
-        1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    static_assert(sizeof(sim::BoneMatrix) == sizeof(f32) * 16, "BoneMatrix is 16 floats");
+    static constexpr std::array<f32, MAX_BONES_PER_UNIT * 16> kIdentityBones = [] {
+        std::array<f32, MAX_BONES_PER_UNIT * 16> out{};
+        for (u32 b = 0; b < MAX_BONES_PER_UNIT; ++b) {
+            out[static_cast<size_t>(b) * 16 + 0] = 1.0f;
+            out[static_cast<size_t>(b) * 16 + 5] = 1.0f;
+            out[static_cast<size_t>(b) * 16 + 10] = 1.0f;
+            out[static_cast<size_t>(b) * 16 + 15] = 1.0f;
+        }
+        return out;
+    }();
     // A hidden bone's skinning matrix (column-major): nothing but y -1000.
     static constexpr f32 kHiddenBone[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1000, 0, 1};
     const u32 max_bone_entries = bones_[fi_].capacity;
     const u32 max_instances = meshes_[fi_].capacity;
-    std::vector<sim::BoneMatrix> blended; // this frame's pose, between ticks
+
+    const sim::WorldSnapshot* const cur = view.cur();
+    const sim::WorldSnapshot* const prev = view.prev();
+    const f32 alpha = view.alpha();
+    const bool fast_prev = cur && prev && prev->serial != 0 &&
+                           cur->previous_serial == prev->serial &&
+                           cur->previous.size() == cur->entities.size() && !cur->entities.empty();
+    const sim::EntityRecord* const cur_first = fast_prev ? cur->entities.data() : nullptr;
+    const sim::EntityRecord* const cur_last =
+        fast_prev ? cur_first + cur->entities.size() : nullptr;
+    const std::less<const sim::EntityRecord*> ptr_before;
+
+    const auto resolve_prev = [&](const sim::EntityRecord& e) -> const sim::EntityRecord* {
+        if (!prev) return nullptr;
+        if (fast_prev && !ptr_before(&e, cur_first) && ptr_before(&e, cur_last)) {
+            const u32 j = cur->previous[static_cast<size_t>(&e - cur_first)];
+            if (j == sim::WorldSnapshot::kNoPrevious) return nullptr;
+            if ((j & sim::WorldSnapshot::kPrevInStaticBit) != 0) {
+                const u32 idx = j & ~sim::WorldSnapshot::kPrevInStaticBit;
+                if (prev->static_props && idx < prev->static_props->entities.size() &&
+                    prev->static_props->entities[idx].id == e.id &&
+                    !prev->is_static_prop_tombstoned(e.id)) {
+                    return &prev->static_props->entities[idx];
+                }
+            } else if (j < prev->entities.size() && prev->entities[j].id == e.id) {
+                return &prev->entities[j];
+            }
+        }
+        const sim::EntityRecord* from = prev->find(e.id);
+        if (from && from->snap_serial != e.snap_serial) from = nullptr;
+        return from;
+    };
 
     mesh_groups_.clear();
-    for (int fading = 0; fading < 2; ++fading)
-        for (int reflected = 0; reflected < 2; ++reflected) {
-            auto& groups = mesh_groups[fading][reflected];
-            std::vector<const GPUMesh*> ordered;
-            ordered.reserve(groups.size());
-            for (const auto& [gpu, gd] : groups) ordered.push_back(gpu);
+    mesh_groups_.reserve(used_groups);
+    for (size_t fading = 0; fading < 2; ++fading) {
+        for (size_t reflected = 0; reflected < 2; ++reflected) {
+            auto& slots = bucket_groups_[fading * 2 + reflected];
             // Equal SortOrder groups follow entity order, independent of GPU addresses.
-            std::sort(ordered.begin(), ordered.end(), [&](const GPUMesh* a, const GPUMesh* b) {
-                return groups.at(a).first_entity < groups.at(b).first_entity;
-            });
-            for (const auto* gpu : ordered) {
-                auto& gd = groups.at(gpu);
+            if (!std::is_sorted(slots.begin(), slots.end(), [&](u32 a, u32 b) {
+                    return group_pool_[a].first_entity < group_pool_[b].first_entity;
+                })) {
+                std::sort(slots.begin(), slots.end(), [&](u32 a, u32 b) {
+                    return group_pool_[a].first_entity < group_pool_[b].first_entity;
+                });
+            }
+            for (u32 slot_idx : slots) {
+                const GroupData& gd = group_pool_[slot_idx];
+                const GPUMesh* gpu = gd.mesh;
                 const u32 count =
                     std::min(static_cast<u32>(gd.instances.size()), max_instances - offset);
-                std::memcpy(mesh_instances + offset, gd.instances.data(),
-                            count * sizeof(MeshInstance));
+                if (count > 0) {
+                    std::memcpy(mesh_instances + offset, gd.instances.data(),
+                                count * sizeof(MeshInstance));
+                }
 
                 MeshDrawGroup group;
                 group.mesh = gpu;
@@ -632,60 +791,95 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
                 // (all instances in a group share the same blueprint/mesh)
                 const u32 group_bones = gd.bones_per_instance;
 
-                // Write bone matrices to SSBO
+                // Write bone matrices to SSBO directly without per-entity lookup or vector copy.
                 group.bone_base_offset = bone_offset;
                 group.bones_per_instance = group_bones;
 
                 if (bone_data && group_bones > 0 && bone_offset < max_bone_entries) {
-                    u32 max_for_bones = (max_bone_entries - bone_offset) / group_bones;
-                    u32 safe_count = std::min(count, max_for_bones);
-                    for (u32 i = 0; i < safe_count; i++) {
-                        u32 base = bone_offset + i * group_bones;
-
+                    const u32 max_for_bones = (max_bone_entries - bone_offset) / group_bones;
+                    const u32 safe_count = std::min(count, max_for_bones);
+                    for (u32 i = 0; i < safe_count; ++i) {
+                        f32* const dst =
+                            bone_data + static_cast<size_t>(bone_offset + i * group_bones) * 16;
+                        const InstanceBones& ib = gd.bones[i];
                         u32 bc = 0;
-                        const std::vector<sim::BoneMatrix>* pose = gd.bones[i].frozen;
-                        if (!pose && !gd.bones[i].remembered && gd.bones[i].id &&
-                            view.bones(gd.bones[i].id, blended))
-                            pose = &blended;
-                        if (pose) {
-                            const auto& mats = *pose;
-                            bc = static_cast<u32>(mats.size());
-                            if (bc > group_bones) bc = group_bones;
-
-                            // Copy actual bone matrices
-                            for (u32 b = 0; b < bc; b++) {
-                                std::memcpy(bone_data + (base + b) * 16, mats[b].data(),
-                                            sizeof(f32) * 16);
+                        if (ib.frozen) {
+                            bc = std::min(static_cast<u32>(ib.frozen->size()), group_bones);
+                            if (bc > 0) {
+                                std::memcpy(dst, ib.frozen->data(),
+                                            static_cast<size_t>(bc) * sizeof(sim::BoneMatrix));
+                            }
+                        } else if (!ib.remembered && ib.entity && cur &&
+                                   ib.entity->bone_count > 0) {
+                            const auto to = cur->bones_of(*ib.entity);
+                            bc = std::min(static_cast<u32>(to.size()), group_bones);
+                            if (bc > 0) {
+                                const sim::EntityRecord* from_rec =
+                                    ib.is_static_prop ? nullptr : resolve_prev(*ib.entity);
+                                const bool blend =
+                                    from_rec && from_rec->bone_count == ib.entity->bone_count;
+                                const size_t bytes =
+                                    static_cast<size_t>(bc) * sizeof(sim::BoneMatrix);
+                                if (!blend) {
+                                    std::memcpy(dst, to.data(), bytes);
+                                } else {
+                                    const auto from = prev->bones_of(*from_rec);
+                                    if (alpha == 0.0f) {
+                                        std::memcpy(dst, from.data(), bytes);
+                                    } else if (alpha == 1.0f ||
+                                               std::memcmp(from.data(), to.data(), bytes) == 0) {
+                                        std::memcpy(dst, to.data(), bytes);
+                                    } else {
+                                        for (u32 b = 0; b < bc; ++b) {
+                                            const f32* const f = from[b].data();
+                                            const f32* const t = to[b].data();
+                                            f32* const d = dst + static_cast<size_t>(b) * 16;
+                                            for (u32 k = 0; k < 16; ++k) {
+                                                d[k] = f[k] + (t[k] - f[k]) * alpha;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
-                        // Fill remaining with identity
-                        for (u32 b = bc; b < group_bones; b++) {
-                            std::memcpy(bone_data + (base + b) * 16, IDENTITY, sizeof(f32) * 16);
+                        // Fill remaining with identity in one contiguous copy
+                        if (bc < group_bones) {
+                            std::memcpy(dst + static_cast<size_t>(bc) * 16, kIdentityBones.data(),
+                                        static_cast<size_t>(group_bones - bc) *
+                                            sizeof(sim::BoneMatrix));
                         }
                         // A hidden bone is parked as Moho's HardwareMeshBatch
                         // parks it: no rotation or scale, far below the world
                         // (kHiddenBoneDepth), so its geometry, and its shadow,
                         // collapse out of sight (M211h).
-                        for (u32 b = 0; b < group_bones && b < 64; b++) {
-                            if ((gd.bones[i].hidden >> b & 1u) != 0)
-                                std::memcpy(bone_data + (base + b) * 16, kHiddenBone,
-                                            sizeof(f32) * 16);
+                        u64 mask = ib.hidden;
+                        if (group_bones < 64) {
+                            mask &= (u64{1} << group_bones) - 1u;
+                        }
+                        while (mask != 0) {
+                            const u32 b = static_cast<u32>(std::countr_zero(mask));
+                            std::memcpy(dst + static_cast<size_t>(b) * 16, kHiddenBone,
+                                        sizeof(f32) * 16);
+                            mask &= mask - 1u;
                         }
                     }
                     bone_offset += safe_count * group_bones;
                 }
 
                 bind_mesh_textures(group, tex_cache);
-                mesh_groups_.push_back(group);
+                mesh_groups_.push_back(std::move(group));
 
                 offset += count;
             }
         }
+    }
+    mesh_instance_total_ = offset;
     // Moho draws its mesh batches by their blueprint's SortOrder, smallest
     // first (MeshBatchKeyLess; M211k): a shield's impacts (500), its fill
     // (999), then the shield (1000). Stable: the opaque groups still come
     // before the blended ones, whose SortOrder is the same.
     std::stable_sort(mesh_groups_.begin(), mesh_groups_.end(), sorts_before);
+    rebuild_stage_buckets();
 }
 
 bool UnitRenderer::inject_ghost(const GPUMesh* mesh, f32 x, f32 y, f32 z, f32 r, f32 g, f32 b,
@@ -695,9 +889,7 @@ bool UnitRenderer::inject_ghost(const GPUMesh* mesh, f32 x, f32 y, f32 z, f32 r,
         return false;
     }
 
-    // Count total instances already used (update() left room for one more)
-    u32 total = 0;
-    for (auto& g : mesh_groups_) total += g.instance_count;
+    const u32 total = mesh_instance_total_;
     if (total >= meshes_[fi_].capacity) return false;
 
     auto* instances = static_cast<MeshInstance*>(meshes_[fi_].mapped);
@@ -744,8 +936,11 @@ bool UnitRenderer::inject_ghost(const GPUMesh* mesh, f32 x, f32 y, f32 z, f32 r,
         // Moho's build preview is a MeshRenderer instance, batched by its
         // SortOrder with the rest (CBuildDragPreview::CreateBuildPreviewMeshInstance).
         mesh_groups_.insert(
-            std::upper_bound(mesh_groups_.begin(), mesh_groups_.end(), grp, sorts_before), grp);
+            std::upper_bound(mesh_groups_.begin(), mesh_groups_.end(), grp, sorts_before),
+            std::move(grp));
+        rebuild_stage_buckets();
     }
+    ++mesh_instance_total_;
 
     return true;
 }
@@ -755,12 +950,30 @@ void UnitRenderer::bind_mesh_textures(MeshDrawGroup& grp, TextureCache* tex_cach
         return;
     }
     const GPUMesh& mesh = *grp.mesh;
+    if (mesh.cached_descriptors_ready && mesh.cached_tex_cache == tex_cache &&
+        mesh.cached_tex_epoch == texture_epoch_) {
+        grp.texture_ds = mesh.cached_texture_ds;
+        grp.specteam_ds = mesh.cached_specteam_ds;
+        grp.normal_ds = mesh.cached_normal_ds;
+        grp.lookup_ds = mesh.cached_lookup_ds;
+        grp.secondary_ds = mesh.cached_secondary_ds;
+        return;
+    }
     TextureCache& tex = *tex_cache;
     grp.texture_ds = texture_set(mesh.texture_path, tex.fallback_descriptor(), tex);
     grp.specteam_ds = texture_set(mesh.specteam_path, tex.specteam_fallback_descriptor(), tex);
     grp.normal_ds = texture_set(mesh.normal_path, tex.normal_fallback_descriptor(), tex);
     grp.lookup_ds = texture_set(mesh.lookup_path, tex.specteam_fallback_descriptor(), tex);
     grp.secondary_ds = texture_set(mesh.secondary_path, tex.specteam_fallback_descriptor(), tex);
+    if (mesh.cached_textures_ready && mesh.cached_tex_cache == tex_cache &&
+        mesh.cached_tex_epoch == texture_epoch_ && !tex.loading()) {
+        mesh.cached_texture_ds = grp.texture_ds;
+        mesh.cached_specteam_ds = grp.specteam_ds;
+        mesh.cached_normal_ds = grp.normal_ds;
+        mesh.cached_lookup_ds = grp.lookup_ds;
+        mesh.cached_secondary_ds = grp.secondary_ds;
+        mesh.cached_descriptors_ready = true;
+    }
 }
 
 bool UnitRenderer::inject_mesh(const GPUMesh* mesh, const MeshInstance& instance,
@@ -769,8 +982,7 @@ bool UnitRenderer::inject_mesh(const GPUMesh* mesh, const MeshInstance& instance
     if (tex_cache && !textures_ready(*mesh, *tex_cache)) {
         return false;
     }
-    u32 total = 0;
-    for (auto& g : mesh_groups_) total += g.instance_count;
+    const u32 total = mesh_instance_total_;
     if (total >= meshes_[fi_].capacity) return false;
     static_cast<MeshInstance*>(meshes_[fi_].mapped)[total] = instance;
     if (!mesh_groups_.empty()) {
@@ -778,6 +990,7 @@ bool UnitRenderer::inject_mesh(const GPUMesh* mesh, const MeshInstance& instance
         if (last.mesh == mesh && !last.ghost &&
             last.instance_offset + last.instance_count == total) {
             ++last.instance_count;
+            ++mesh_instance_total_;
             return true;
         }
     }
@@ -793,7 +1006,9 @@ bool UnitRenderer::inject_mesh(const GPUMesh* mesh, const MeshInstance& instance
     grp.instance_offset = total;
     grp.instance_count = 1;
     bind_mesh_textures(grp, tex_cache);
-    mesh_groups_.push_back(grp);
+    mesh_groups_.push_back(std::move(grp));
+    classify_group_stages(static_cast<u32>(mesh_groups_.size() - 1));
+    ++mesh_instance_total_;
     return true;
 }
 
@@ -815,8 +1030,15 @@ void UnitRenderer::destroy(VkDevice device, VmaAllocator allocator) {
     allocator_ = VK_NULL_HANDLE;
     cube_instance_count_ = 0;
     mesh_groups_.clear();
+    for (auto& bucket : stage_groups_) bucket.clear();
+    has_map_imager_ = false;
+    mesh_instance_total_ = 0;
+    group_pool_.clear();
+    group_map_.clear();
+    for (auto& bucket : bucket_groups_) bucket.clear();
+    group_map_gen_ = 0;
+    army_lut_.clear();
     reaches_.clear(); // the next map's entities
-    ready_.clear();
 }
 
 void UnitRenderer::dump(std::ostream& out) const {

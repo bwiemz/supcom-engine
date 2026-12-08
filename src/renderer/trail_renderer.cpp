@@ -238,10 +238,10 @@ void TrailRenderer::advance(const sim::FrameView& view, const Vector3& eye, cons
     const bool same_tick = last_tick_ && tick == *last_tick_;
     const u32 steps = last_tick_ ? std::max(tick - *last_tick_, 1u) : 1;
     deferred_blueprints_ = false;
-    std::unordered_set<u32> live;
+    live_ids_.clear();
     for (const sim::EffectRecord& fx : snap.effects) {
         if (fx.type != sim::EffectType::TRAIL_EMITTER) continue;
-        live.insert(fx.id);
+        live_ids_.push_back(fx.id);
         if (!fx.anchored || unknown_.count(fx.id) || unmade_.count(fx.id)) continue;
         auto it = emitters_.find(fx.id);
         // A settled retry hydrates only deferred emitters. Existing ones
@@ -291,17 +291,24 @@ void TrailRenderer::advance(const sim::FrameView& view, const Vector3& eye, cons
         emit(fx.id, e, e.points[n - 2], e.points[n - 1]);
     }
     // Trails gone from the world stop; their segments stay theirs.
+    if (!std::is_sorted(live_ids_.begin(), live_ids_.end())) {
+        std::sort(live_ids_.begin(), live_ids_.end());
+    }
+    const auto is_live = [this](u32 id) {
+        return std::binary_search(live_ids_.begin(), live_ids_.end(), id);
+    };
     for (auto it = emitters_.begin(); it != emitters_.end();)
-        it = live.count(it->first) ? std::next(it) : emitters_.erase(it);
+        it = is_live(it->first) ? std::next(it) : emitters_.erase(it);
     for (auto* set : {&unknown_, &unmade_})
         for (auto it = set->begin(); it != set->end();)
-            it = live.count(*it) ? std::next(it) : set->erase(it);
+            it = is_live(*it) ? std::next(it) : set->erase(it);
     last_tick_ = tick;
 }
 
 void TrailRenderer::update(const sim::FrameView& view, const Camera& camera, const Frustum* frustum,
                            TrailBlueprintCache& blueprints, TextureCache& tex_cache, lua_State* L,
-                           const ReconView* recon, u32 fi) {
+                           const ReconView* recon, u32 fi, const Frustum* cull_frustum,
+                           bool draw_ribbons) {
     groups_.clear();
     drawn_.clear();
     const sim::WorldSnapshot* cur = view.cur();
@@ -312,8 +319,6 @@ void TrailRenderer::update(const sim::FrameView& view, const Camera& camera, con
     f32 ez = 0;
     camera.eye_position(ex, ey, ez);
     const Vector3 eye{ex, ey, ez};
-    Vector3 forward = sub({camera.focus_x(), camera.focus_y(), camera.focus_z()}, eye);
-    if (const f32 len = length(forward); len > 1e-6f) forward = scale(forward, 1.0f / len);
 
     if (last_tick_ && cur->tick < *last_tick_) clear(); // a new game
     if (!last_tick_ || cur->tick != *last_tick_ ||
@@ -327,35 +332,42 @@ void TrailRenderer::update(const sim::FrameView& view, const Camera& camera, con
         return now >= static_cast<f64>(std::max(s.start_born, s.end_born)) +
                           static_cast<f64>(s.bp->trail_length);
     });
-    if (!vertex_mapped_[fi]) return;
+    if (!draw_ribbons || !vertex_mapped_[fi] || segments_.empty()) return;
 
-    struct Ribbon {
-        bool under_water;
-        f32 sort_order;
-        i32 blendmode;
-        VkDescriptorSet ramp, repeat;
-        std::array<Vertex, 6> v;
+    Vector3 forward = sub({camera.focus_x(), camera.focus_y(), camera.focus_z()}, eye);
+    if (const f32 len = length(forward); len > 1e-6f) forward = scale(forward, 1.0f / len);
+
+    ribbons_.clear();
+    tex_cache_scratch_.clear();
+    const auto lookup_textures =
+        [&](const TrailBlueprintData* bp) -> std::pair<const GPUTexture*, const GPUTexture*> {
+        for (const auto& [k, v] : tex_cache_scratch_) {
+            if (k == bp) return v;
+        }
+        const auto get = [&tex_cache](const std::string& path) {
+            return path.empty() ? nullptr : tex_cache.get(path);
+        };
+        const std::pair<const GPUTexture*, const GPUTexture*> res{get(bp->ramp_texture),
+                                                                  get(bp->repeat_texture)};
+        tex_cache_scratch_.emplace_back(bp, res);
+        return res;
     };
-    std::vector<Ribbon> ribbons;
-    ribbons.reserve(segments_.size());
-    // Each blueprint's textures, looked up once a frame.
-    std::unordered_map<const TrailBlueprintData*, std::pair<const GPUTexture*, const GPUTexture*>>
-        textures;
+
     for (const Segment& s : segments_) {
         const TrailBlueprintData& bp = *s.bp;
         if (bp.trail_length <= 0) continue;
         const f32 t0 = static_cast<f32>((now - s.start_born) / bp.trail_length);
         const f32 t1 = static_cast<f32>((now - s.end_born) / bp.trail_length);
         if ((t0 <= 0 && t1 <= 0) || (t0 >= 1 && t1 >= 1)) continue; // unborn or spent
-        auto tex = textures.find(s.bp);
-        if (tex == textures.end()) {
-            const auto get = [&tex_cache](const std::string& path) {
-                return path.empty() ? nullptr : tex_cache.get(path);
-            };
-            tex = textures.emplace(s.bp, std::pair{get(bp.ramp_texture), get(bp.repeat_texture)})
-                      .first;
+        if (cull_frustum) {
+            const Vector3 mid{(s.start.x + s.end.x) * 0.5f, (s.start.y + s.end.y) * 0.5f,
+                              (s.start.z + s.end.z) * 0.5f};
+            const f32 half_len = 0.5f * length(sub(s.end, s.start));
+            if (!cull_frustum->is_sphere_visible(mid.x, mid.y, mid.z, half_len + bp.size)) {
+                continue;
+            }
         }
-        const auto [ramp, repeat] = tex->second;
+        const auto [ramp, repeat] = lookup_textures(s.bp);
         if (!ramp || !repeat) continue; // loading, or not there
 
         // PackTrailSegmentQuadVertices / TrailVS: each end pushed Size along
@@ -375,18 +387,22 @@ void TrailRenderer::update(const sim::FrameView& view, const Camera& camera, con
         const Vertex c = vertex(add(s.end, s1), t1, 0.0f, s.u_end);
         const Vertex d = vertex(add(s.start, s0), t0, 0.0f, s.u_start);
         const bool under = draws_under_water(bp.sort_order);
-        ribbons.push_back({under,
-                           bp.sort_order,
-                           bp.blendmode,
-                           ramp->descriptor_set,
-                           repeat->descriptor_set,
-                           {a, b, c, a, c, d}});
-        drawn_.push_back({s.effect_id, *s.blueprint, s.start, s.end, s.start_tangent, t0, t1,
-                          s.u_start, s.u_end, bp.size, bp.blendmode, under});
+        ribbons_.push_back({under,
+                            bp.sort_order,
+                            bp.blendmode,
+                            ramp->descriptor_set,
+                            repeat->descriptor_set,
+                            {a, b, c, a, c, d}});
+        if (record_drawn_) {
+            drawn_.push_back({s.effect_id, *s.blueprint, s.start, s.end, s.start_tangent, t0, t1,
+                              s.u_start, s.u_end, bp.size, bp.blendmode, under});
+        }
     }
 
+    if (ribbons_.empty()) return;
+
     // Runs by pass, then Moho's trail buckets: SortOrder, blend, textures.
-    std::stable_sort(ribbons.begin(), ribbons.end(), [](const Ribbon& x, const Ribbon& y) {
+    std::stable_sort(ribbons_.begin(), ribbons_.end(), [](const Ribbon& x, const Ribbon& y) {
         if (x.under_water != y.under_water) return x.under_water;
         if (x.sort_order != y.sort_order) return x.sort_order < y.sort_order;
         if (x.blendmode != y.blendmode) return x.blendmode < y.blendmode;
@@ -395,7 +411,7 @@ void TrailRenderer::update(const sim::FrameView& view, const Camera& camera, con
     });
     auto* out = static_cast<Vertex*>(vertex_mapped_[fi]);
     u32 n = 0;
-    for (const Ribbon& r : ribbons) {
+    for (const Ribbon& r : ribbons_) {
         const bool same = !groups_.empty() && groups_.back().under_water == r.under_water &&
                           groups_.back().blendmode == r.blendmode &&
                           groups_.back().ramp == r.ramp && groups_.back().repeat == r.repeat;
@@ -440,6 +456,9 @@ void TrailRenderer::clear() {
     deferred_blueprints_ = false;
     groups_.clear();
     drawn_.clear();
+    live_ids_.clear();
+    ribbons_.clear();
+    tex_cache_scratch_.clear();
 }
 
 void TrailRenderer::destroy(VkDevice device, VmaAllocator allocator) {

@@ -62,10 +62,25 @@ public:
     /// CWorldParticles stamps a particle when it uploads it.
     void add_wave(const WaveParticle& wave);
 
+    /// Which particles generate GPU quads this frame.
+    /// Simulation (emission, lifetime expiry, catch-up) always runs regardless.
+    enum class DrawMode : u8 {
+        All,        ///< normal perspective view: all visible particles
+        LightsOnly, ///< cartographic main view: only light particles (TLight)
+        None,       ///< strategic zoom: skip quad generation, preserve simulation
+    };
+
     /// Emit what a tick `view` hasn't shown before brings, then place this
     /// frame's particles. `terrain` (may be null) is the water they snap to.
+    /// `cull_frustum` (if non-null) frustum-culls GPU quad generation per view
+    /// without affecting emitter visibility or particle lifetime.
     void update(const sim::FrameView& view, const Camera& camera, const Frustum* frustum,
-                EmitterBlueprintCache& blueprints, lua_State* L, const map::Terrain* terrain);
+                EmitterBlueprintCache& blueprints, lua_State* L, const map::Terrain* terrain,
+                const Frustum* cull_frustum = nullptr, DrawMode draw_mode = DrawMode::All);
+
+    /// Whether to populate the debug/test `drawn()` vector each frame.
+    void set_record_drawn(bool on) { record_drawn_ = on; }
+    bool record_drawn() const { return record_drawn_; }
 
     /// This frame's quads, in draw order.
     const std::vector<ParticleInstance>& instances() const { return instances_; }
@@ -173,6 +188,9 @@ private:
     /// A light's one particle, born on `tick`; a LightParticleIntel the
     /// player's army doesn't see then is never made.
     void make_light(const sim::EffectRecord& fx, const sim::FrameView& view, u32 tick);
+    /// Pooled immutable blueprint for light particles sharing `(texture, ramp)`.
+    const EmitterBlueprintData* light_blueprint(const std::string& texture,
+                                                const std::string& ramp);
     /// Emit one tick's particles, `ticks` back (Tick).
     void emit(u32 id, Emitter& e, u32 ticks, u32 now_tick, const map::Terrain* terrain);
     /// A uniform [0, 1) draw from the renderer's own stream (splitmix64),
@@ -186,6 +204,9 @@ private:
     std::unordered_set<u32>
         unmade_; ///< never made: unseen CreateIfVisible, or not at this fidelity
     int fidelity_ = 2;
+    bool record_drawn_ = true;
+    // Declared before particles_/added_ so pooled blueprints outlive them on destruction.
+    std::vector<std::unique_ptr<EmitterBlueprintData>> light_blueprints_;
     std::vector<Particle> particles_;
     std::vector<Particle> added_; ///< waves, born at the next update
     std::optional<u32> last_tick_;
@@ -194,7 +215,8 @@ private:
     std::vector<ParticleInstance> instances_;
     std::vector<Group> groups_;
     std::vector<Drawn> drawn_;
-    // The draw order's work, kept between updates.
+    // The draw order's work and tick-cleanup scratch, kept between updates.
+    std::vector<u32> live_ids_;
     std::vector<const EmitterBlueprintData*> order_blueprints_;
     std::vector<u32> bucket_starts_;
     std::vector<const Particle*> order_;

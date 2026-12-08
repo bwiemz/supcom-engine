@@ -1042,6 +1042,69 @@ LUA_API uint64_t osc_lua_category_write_epoch (lua_State *L) {
   return epoch;
 }
 
+static const char *const kUiLayoutKeys[7] = {
+  "Left", "Top", "Right", "Bottom", "Width", "Height", "Depth"
+};
+
+LUA_API unsigned int lua_read_ui_layout (lua_State *L, int idx,
+                                         unsigned int want_mask,
+                                         float out[7]) {
+  const TObject *o;
+  Table *t;
+  global_State *g;
+  unsigned int dirty_mask = 0u;
+  unsigned int i;
+  lua_lock(L);
+  o = luaA_indexAcceptable(L, idx);
+  if (o == NULL || !ttistable(o)) {
+    for (i = 0u; i < 7u; i++) {
+      if (want_mask & (1u << i)) out[i] = 0.0f;
+    }
+    lua_unlock(L);
+    return 0u;
+  }
+  t = hvalue(o);
+  g = G(L);
+  for (i = 0u; i < 7u; i++) {
+    TString *key;
+    const TObject *v;
+    TObject tmp;
+    if (!(want_mask & (1u << i))) continue;
+    key = g->hostkey[LUA_HOSTKEY_UI_LEFT + cast(int, i)];
+    if (key == NULL)
+      key = g->hostkey[LUA_HOSTKEY_UI_LEFT + cast(int, i)] =
+          luaS_new(L, kUiLayoutKeys[i]);
+    api_check(L, strcmp(getstr(key), kUiLayoutKeys[i]) == 0);
+    v = luaH_getstr(t, key);
+    if (ttisnumber(v)) {
+      out[i] = cast(float, nvalue(v));
+    }
+    else if (ttistable(v)) {
+      const TObject *v1 = luaH_getnum(hvalue(v), 1);
+      if (!ttisnil(v1)) {
+        if (ttisnumber(v1))
+          out[i] = cast(float, nvalue(v1));
+        else if (luaV_tonumber(v1, &tmp) != NULL)
+          out[i] = cast(float, nvalue(&tmp));
+        else
+          out[i] = 0.0f;
+      }
+      else {
+        out[i] = 0.0f;
+        dirty_mask |= (1u << i);
+      }
+    }
+    else if (luaV_tonumber(v, &tmp) != NULL) {
+      out[i] = cast(float, nvalue(&tmp));
+    }
+    else {
+      out[i] = 0.0f;
+    }
+  }
+  lua_unlock(L);
+  return dirty_mask;
+}
+
 
 /*
 ** miscellaneous functions

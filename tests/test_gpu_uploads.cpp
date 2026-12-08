@@ -1,11 +1,15 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include "blueprints/blueprint_store.hpp"
+#include "lua/blueprint_bindings.hpp"
+#include "lua/lua_state.hpp"
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
 #include "renderer/camera.hpp"
 #include "renderer/renderer.hpp"
 #include "renderer/runtime_decal_renderer.hpp"
 #include "renderer/texture_cache.hpp"
+#include "renderer/unit_renderer.hpp"
 #include "renderer/vk_cmd.hpp"
 #include "sim/decal.hpp"
 #include "sim/world_snapshot.hpp"
@@ -13,11 +17,14 @@
 #include "support/vulkan_device.hpp"
 #include "vfs/virtual_file_system.hpp"
 
+#include <fmt/format.h>
+
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cstring>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -44,6 +51,56 @@ std::vector<char> white_dds() {
     put(104, 0xFF000000);
     put(108, 0x1000);
     return d;
+}
+
+/// Minimal valid SCM v5 binary with 3 vertices (1 triangle) and 0 bones.
+std::vector<char> triangle_scm() {
+    constexpr osc::u32 kHeaderSize = 48;
+    constexpr osc::u32 kVertCount = 3;
+    constexpr osc::u32 kVertSize = 68;
+    constexpr osc::u32 kIndexCount = 3;
+    constexpr osc::u32 kVertOffset = kHeaderSize;
+    constexpr osc::u32 kIndexOffset = kVertOffset + kVertCount * kVertSize;
+    constexpr osc::u32 kTotalSize = kIndexOffset + kIndexCount * 2;
+    std::vector<char> d(kTotalSize, 0);
+    const auto put_u32 = [&](size_t off, osc::u32 v) { std::memcpy(d.data() + off, &v, 4); };
+    const auto put_u16 = [&](size_t off, osc::u16 v) { std::memcpy(d.data() + off, &v, 2); };
+    const auto put_f32 = [&](size_t off, osc::f32 v) { std::memcpy(d.data() + off, &v, 4); };
+    std::memcpy(d.data(), "MODL", 4);
+    put_u32(4, 5); // version
+    put_u32(8, kHeaderSize);
+    put_u32(12, 0); // bone_count
+    put_u32(16, kVertOffset);
+    put_u32(20, 0);
+    put_u32(24, kVertCount);
+    put_u32(28, kIndexOffset);
+    put_u32(32, kIndexCount);
+    const std::array<std::array<osc::f32, 3>, 3> pos = {
+        {{0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}}};
+    for (osc::u32 i = 0; i < kVertCount; ++i) {
+        const size_t base = kVertOffset + static_cast<size_t>(i) * kVertSize;
+        put_f32(base + 0, pos[i][0]);
+        put_f32(base + 4, pos[i][1]);
+        put_f32(base + 8, pos[i][2]);
+        put_f32(base + 16, 1.0f); // normal y = 1
+    }
+    put_u16(kIndexOffset + 0, 0);
+    put_u16(kIndexOffset + 2, 1);
+    put_u16(kIndexOffset + 4, 2);
+    return d;
+}
+
+osc::u64 bone_pose_digest(const std::vector<osc::sim::BoneMatrix>& mats) {
+    std::string pose;
+    for (const auto& m : mats) {
+        for (osc::f32 v : m) pose += fmt::format("{:.4f},", v);
+    }
+    osc::u64 h = 1469598103934665603ULL;
+    for (unsigned char c : pose) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
 }
 
 } // namespace
@@ -214,4 +271,290 @@ TEST_CASE("RuntimeDecalRenderer loads splats asynchronously and gathers decals i
     render_snap(1);
     REQUIRE(r.runtime_decals().decals().decals().size() == 1);
     CHECK(r.runtime_decals().gathered_indices() != incremental_indices);
+}
+
+TEST_CASE("UnitRenderer MeshStage bucketing, HideBone preservation, bone fast paths, and GPUMesh "
+          "descriptor cache",
+          "[renderer][unit_renderer]") {
+    if (!osc::test::vulkan_device()) SKIP("no Vulkan device");
+
+    auto files = std::make_unique<osc::test::MemoryMount>();
+    files->add("/textures/white.dds", white_dds());
+    files->add("/meshes/tri.scm", triangle_scm());
+    osc::vfs::VirtualFileSystem vfs;
+    vfs.mount("/", std::move(files));
+
+    osc::lua::LuaState lua;
+    osc::blueprints::BlueprintStore store(lua.raw());
+    lua.set_blueprint_store(&store);
+    osc::lua::register_blueprint_store_bindings(lua);
+    const auto loaded = lua.do_string(R"(
+        __blueprints = {}
+        local function reg_mesh(id, shader)
+            local bp = {
+                BlueprintId = id,
+                Source = id,
+                LODs = {
+                    {
+                        MeshName = '/meshes/tri.scm',
+                        AlbedoName = '/textures/white.dds',
+                        ShaderName = shader,
+                        LODCutoff = 1000,
+                    },
+                },
+            }
+            RegisterMeshBlueprint(bp)
+            __blueprints[id] = bp
+        end
+        reg_mesh('/meshes/unit_mesh', 'Unit')
+        reg_mesh('/meshes/alpha_mesh', 'AlphaFade')
+        reg_mesh('/meshes/shield_mesh', 'ShieldUEF')
+        reg_mesh('/meshes/kelp_mesh', 'UnderwaterClutter')
+        reg_mesh('/meshes/noop_mesh', 'Shield')
+
+        local ubp = {
+            BlueprintId = 'test_unit',
+            Source = '/units/test_unit/test_unit_unit.bp',
+            Display = { MeshBlueprint = '/meshes/unit_mesh', UniformScale = 1.0 },
+        }
+        RegisterUnitBlueprint(ubp)
+        __blueprints['test_unit'] = ubp
+    )");
+    UNSCOPED_INFO((loaded.ok() ? std::string() : loaded.error().message));
+    REQUIRE(loaded.ok());
+
+    constexpr osc::u32 kSize = 32;
+    std::vector<osc::u16> heights((kSize + 1) * (kSize + 1), 0);
+    osc::map::Terrain terrain(osc::map::Heightmap(kSize, kSize, 1.0f / 128.0f, std::move(heights)),
+                              0.0f, false);
+
+    osc::renderer::Renderer r;
+    REQUIRE(r.init(64, 64, "unit_renderer_w4", /*offscreen=*/true));
+    r.init_ui_caches(&vfs);
+    r.build_scene(&terrain, &store,
+                  {"test_unit", "/meshes/alpha_mesh", "/meshes/shield_mesh", "/meshes/kelp_mesh",
+                   "/meshes/noop_mesh"},
+                  &vfs, lua.raw());
+    r.camera().set_input_enabled(false);
+    r.camera().set_target(16.0f, 16.0f);
+    r.camera().set_eye_distance(30.0f);
+
+    const osc::u32 val_before = osc::renderer::Renderer::validation_error_count();
+    osc::sim::WorldEvents events;
+
+    // 1. Pre-bucketed MeshStage lists across all 5 stages (and stage-less Shield skipped).
+    osc::sim::WorldSnapshot snap_stages;
+    snap_stages.tick = 1;
+    snap_stages.serial = 1;
+    snap_stages.armies.resize(1);
+    snap_stages.armies[0].valid = true;
+    const auto add_ent = [&](osc::u32 moho, bool is_unit, const char* bp, const char* ov) {
+        osc::sim::EntityRecord& e = snap_stages.entities.emplace_back();
+        e.id = osc::sim::EntityId::of(moho, 1);
+        e.position = {16.0f, 0.0f, 16.0f};
+        e.is_unit = is_unit;
+        e.army = 0;
+        e.blueprint_id = osc::InternedString(bp);
+        e.mesh_override = osc::InternedString(ov);
+        return &e;
+    };
+    add_ent(1, true, "test_unit", "");            // Unit -> BeforeWater + Reflection
+    add_ent(2, false, "", "/meshes/alpha_mesh");  // AlphaFade -> AfterWater
+    add_ent(3, false, "", "/meshes/shield_mesh"); // ShieldUEF -> AfterEffects
+    add_ent(4, false, "", "/meshes/kelp_mesh");   // UnderwaterClutter -> BeforeWaterAfterEffects
+    add_ent(5, false, "", "/meshes/noop_mesh");   // Shield -> no render stage
+
+    r.render(osc::sim::FrameView(&snap_stages, &snap_stages, 1.0f), events, nullptr, lua.raw());
+    const auto& ur = r.unit_renderer();
+    CHECK(ur.stage_groups(osc::renderer::MeshStage::BeforeWater).size() == 1);
+    CHECK(ur.stage_groups(osc::renderer::MeshStage::Reflection).size() == 1);
+    CHECK(ur.stage_groups(osc::renderer::MeshStage::AfterWater).size() == 1);
+    CHECK(ur.stage_groups(osc::renderer::MeshStage::AfterEffects).size() == 1);
+    CHECK(ur.stage_groups(osc::renderer::MeshStage::BeforeWaterAfterEffects).size() == 1);
+    CHECK_FALSE(ur.has_map_imager());
+    // Cached GPUMesh descriptors populated once textures are ready.
+    REQUIRE(!ur.mesh_groups().empty());
+    CHECK(ur.mesh_groups().front().mesh->cached_textures_ready);
+    CHECK(ur.mesh_groups().front().mesh->cached_descriptors_ready);
+
+    // 2. HideBone preservation (bone_count == 0 && hidden_bones != 0) + unchanged-bone fast path +
+    // animated-bone interpolation.
+    const osc::sim::BoneMatrix kIdentity = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const osc::sim::BoneMatrix kHidden = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1000, 0, 1};
+    osc::sim::BoneMatrix pose_a = kIdentity;
+    pose_a[12] = 2.0f;
+    osc::sim::BoneMatrix pose_b = kIdentity;
+    pose_b[12] = 6.0f;
+    osc::sim::BoneMatrix pose_mid = kIdentity;
+    pose_mid[12] = 4.0f;
+
+    osc::sim::WorldSnapshot prev;
+    prev.tick = 2;
+    prev.serial = 2;
+    prev.armies.resize(1);
+    prev.armies[0].valid = true;
+
+    osc::sim::WorldSnapshot cur;
+    cur.tick = 3;
+    cur.serial = 3;
+    cur.previous_serial = prev.serial;
+    cur.armies.resize(1);
+    cur.armies[0].valid = true;
+
+    // Unit 10: bone_count == 0, skeleton_bones == 3, hidden_bones = bit 2 (Wave 3 HideBone fix).
+    {
+        osc::sim::EntityRecord e;
+        e.id = osc::sim::EntityId::of(10, 1);
+        e.position = {14.0f, 0.0f, 16.0f};
+        e.is_unit = true;
+        e.army = 0;
+        e.blueprint_id = osc::InternedString("test_unit");
+        e.bone_count = 0;
+        e.skeleton_bones = 3;
+        e.hidden_bones = (1ull << 2u);
+        prev.entities.push_back(e);
+        cur.entities.push_back(e);
+        cur.previous.push_back(0);
+    }
+    // Unit 11: unchanged pose between prev and cur (hits memcmp == 0 fast path at alpha = 0.5).
+    {
+        osc::sim::EntityRecord e;
+        e.id = osc::sim::EntityId::of(11, 1);
+        e.position = {16.0f, 0.0f, 16.0f};
+        e.is_unit = true;
+        e.army = 0;
+        e.blueprint_id = osc::InternedString("test_unit");
+        e.bone_offset = static_cast<osc::u32>(prev.bones.size());
+        e.bone_count = 3;
+        prev.bones.insert(prev.bones.end(), {pose_a, kIdentity, kIdentity});
+        cur.bones.insert(cur.bones.end(), {pose_a, kIdentity, kIdentity});
+        prev.entities.push_back(e);
+        cur.entities.push_back(e);
+        cur.previous.push_back(1);
+    }
+    // Unit 12: animated pose between prev (x=2) and cur (x=6) at alpha = 0.5 -> midpoint (x=4).
+    {
+        osc::sim::EntityRecord e;
+        e.id = osc::sim::EntityId::of(12, 1);
+        e.position = {18.0f, 0.0f, 16.0f};
+        e.is_unit = true;
+        e.army = 0;
+        e.blueprint_id = osc::InternedString("test_unit");
+        e.bone_offset = static_cast<osc::u32>(prev.bones.size());
+        e.bone_count = 3;
+        prev.bones.insert(prev.bones.end(), {pose_a, kIdentity, kIdentity});
+        cur.bones.insert(cur.bones.end(), {pose_b, kIdentity, kIdentity});
+        prev.entities.push_back(e);
+        cur.entities.push_back(e);
+        cur.previous.push_back(2);
+    }
+
+    r.render(osc::sim::FrameView(&prev, &cur, 0.5f), events, nullptr, lua.raw());
+    REQUIRE(ur.mesh_groups().size() == 1);
+    CHECK(ur.mesh_groups().front().bones_per_instance == 3);
+
+    std::ostringstream dump;
+    ur.dump(dump);
+    const std::string text = dump.str();
+    const std::string want_hidden =
+        fmt::format("bones 3 {:016x}", bone_pose_digest({kIdentity, kIdentity, kHidden}));
+    const std::string want_static =
+        fmt::format("bones 3 {:016x}", bone_pose_digest({pose_a, kIdentity, kIdentity}));
+    const std::string want_interp =
+        fmt::format("bones 3 {:016x}", bone_pose_digest({pose_mid, kIdentity, kIdentity}));
+    INFO(text);
+    CHECK(text.find(want_hidden) != std::string::npos);
+    CHECK(text.find(want_static) != std::string::npos);
+    CHECK(text.find(want_interp) != std::string::npos);
+    CHECK(osc::renderer::Renderer::validation_error_count() == val_before);
+}
+
+TEST_CASE("Renderer skips dead shadow, reflection, and cartographic passes and gates "
+          "pipelineStatistics",
+          "[renderer][dead_pass_skip]") {
+    if (!osc::test::vulkan_device()) SKIP("no Vulkan device");
+
+    auto files = std::make_unique<osc::test::MemoryMount>();
+    files->add("/textures/white.dds", white_dds());
+    osc::vfs::VirtualFileSystem vfs;
+    vfs.mount("/", std::move(files));
+
+    constexpr osc::u32 kSize = 256;
+    std::vector<osc::u16> heights((kSize + 1) * (kSize + 1), 5 * 128);
+    osc::map::Terrain terrain(osc::map::Heightmap(kSize, kSize, 1.0f / 128.0f, std::move(heights)),
+                              10.0f, true);
+    std::vector<osc::map::StratumInfo> strata(10);
+    for (auto& s : strata) s.albedo_scale = s.normal_scale = 4.0f;
+    strata[0].albedo_path = "/textures/white.dds";
+    terrain.set_strata(std::move(strata), {}, {});
+
+    osc::renderer::Renderer r;
+    REQUIRE(r.init(64, 64, "dead_pass_skip", /*offscreen=*/true));
+    r.init_ui_caches(&vfs);
+    r.build_scene(&terrain, nullptr, {}, &vfs, nullptr);
+    r.camera().set_input_enabled(false);
+    r.camera().set_target(128.0f, 128.0f);
+    r.camera().set_eye_distance(50.0f);
+
+    const osc::u32 val_before = osc::renderer::Renderer::validation_error_count();
+    osc::sim::WorldSnapshot snap;
+    snap.tick = 1;
+    snap.serial = 1;
+    osc::sim::WorldEvents events;
+    const auto draw_one = [&]() {
+        r.render(osc::sim::FrameView(&snap, &snap, 1.0f), events, nullptr, nullptr);
+    };
+
+    // 1. pipelineStatistics is OFF by default.
+    CHECK_FALSE(r.counting_statistics());
+    for (int i = 0; i < 4; ++i) draw_one();
+    CHECK_FALSE(r.last_gpu_frame().counted);
+
+    // 2. Reflection pass skipped when water has 0 reflected units (one-time clean clear, zero
+    // reflection passes recorded).
+    CHECK(r.reflection_passes_recorded() == 0);
+    CHECK(r.shadow_passes_recorded() > 0);
+    CHECK(r.normal_passes_recorded() > 0);
+
+    // 3. Shadow pass skipped when shadow_fidelity == 0 (layout barrier keeps validation clean).
+    r.video_options().shadow_fidelity = 0;
+    const osc::u64 shadows_before = r.shadow_passes_recorded();
+    for (int i = 0; i < 3; ++i) draw_one();
+    CHECK(r.shadow_passes_recorded() == shadows_before);
+
+    // 4. Shadow pass skipped at strategic zoom (past ren_ShadowLOD) even with shadow_fidelity = 3.
+    r.video_options().shadow_fidelity = 3;
+    r.camera().set_zoom(r.camera().max_zoom());
+    for (int i = 0; i < 3; ++i) draw_one();
+    CHECK(r.shadow_passes_recorded() == shadows_before);
+
+    // 5. cartographic_main_ skips shadow, normal, and reflection passes completely.
+    r.camera().set_eye_distance(50.0f);
+    r.camera().set_ortho(true);
+    draw_one();
+    REQUIRE(r.cartographic_main());
+    const osc::u64 sh_carto = r.shadow_passes_recorded();
+    const osc::u64 nm_carto = r.normal_passes_recorded();
+    const osc::u64 rf_carto = r.reflection_passes_recorded();
+    for (int i = 0; i < 3; ++i) draw_one();
+    CHECK(r.shadow_passes_recorded() == sh_carto);
+    CHECK(r.normal_passes_recorded() == nm_carto);
+    CHECK(r.reflection_passes_recorded() == rf_carto);
+    r.camera().set_ortho(false);
+
+    // 6. Enabling pipelineStatistics (via --render-bench's set_profile_overlay_hidden(true) or
+    // set_counting_statistics(true)) enables hardware counters; disabling turns them off again.
+    r.set_profile_overlay_hidden(true);
+    CHECK(r.counting_statistics());
+    for (int i = 0; i < 4; ++i) draw_one();
+    if (r.gpu_statistics_supported()) {
+        CHECK(r.last_gpu_frame().counted);
+        CHECK(r.last_gpu_frame().primitives > 0);
+    }
+    r.set_counting_statistics(false);
+    CHECK_FALSE(r.counting_statistics());
+    for (int i = 0; i < 4; ++i) draw_one();
+    CHECK_FALSE(r.last_gpu_frame().counted);
+
+    CHECK(osc::renderer::Renderer::validation_error_count() == val_before);
 }

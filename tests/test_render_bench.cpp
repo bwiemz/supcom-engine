@@ -185,3 +185,13 @@ TEST_CASE("The --gpu-passes flag asks the render bench to time each pass", "[ben
     REQUIRE(whole);
     CHECK_FALSE(whole->gpu_passes);
 }
+
+TEST_CASE("GpuFrameQueries gates pipelineStatistics behind counting_statistics", "[bench]") {
+    osc::renderer::GpuFrameQueries queries;
+    CHECK_FALSE(queries.counting_statistics());
+    CHECK_FALSE(queries.statistics_supported());
+    queries.set_counting_statistics(true);
+    CHECK(queries.counting_statistics());
+    queries.set_counting_statistics(false);
+    CHECK_FALSE(queries.counting_statistics());
+}
