@@ -3,6 +3,7 @@
 #include "core/color.hpp"
 #include "core/console_output.hpp"
 #include "lua/moho_bindings.hpp"
+#include "lua/moho_bindings_internal.hpp"
 #include "lua/unit_blueprint.hpp"
 #include "lua/engine_bindings.hpp"
 #include "core/dmath.hpp"
@@ -46,6 +47,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <cstring>
@@ -197,7 +199,7 @@ static int l_c_CreateEntity(lua_State* L) {
     auto* ent = sim->entity_registry().find(id);
 
     // Store C++ pointer in the Lua table (self at index 1)
-    lua_pushstring(L, "_c_object");
+    sim::push_key(L, sim::LuaKey::CObject);
     lua_pushlightuserdata(L, ent);
     lua_rawset(L, 1);
 
@@ -517,12 +519,12 @@ static sim::EntityId create_unit_core(lua_State* L, const char* bp_id, int army,
     sim::push_new_script_object(L, "Unit");
 
     // _c_object
-    lua_pushstring(L, "_c_object");
+    sim::push_key(L, sim::LuaKey::CObject);
     lua_pushlightuserdata(L, unit_ptr);
     lua_rawset(L, -3);
 
     // Store sim generation for stale-handle detection across reloads
-    lua_pushstring(L, "_c_sim_gen");
+    sim::push_key(L, sim::LuaKey::CSimGen);
     lua_pushnumber(L, static_cast<f64>(sim::SimState::sim_generation()));
     lua_rawset(L, -3);
 
@@ -530,7 +532,7 @@ static sim::EntityId create_unit_core(lua_State* L, const char* bp_id, int army,
     lua_pushstring(L, "EntityId");
     sim::push_entity_id(L, id);
     lua_rawset(L, -3);
-    lua_pushstring(L, "_c_entity_id");
+    sim::push_key(L, sim::LuaKey::CEntityId);
     sim::push_entity_key(L, id);
     lua_rawset(L, -3);
     lua_pushstring(L, "Army");
@@ -1078,13 +1080,12 @@ static int l_ListArmies(lua_State* L) {
         lua_newtable(L);
         return 1;
     }
-    lua_newtable(L);
+    osc_createtable(L, static_cast<int>(sim->army_count()), 0);
     for (size_t i = 0; i < sim->army_count(); i++) {
         auto* brain = sim->army_at(i);
         if (brain) {
-            lua_pushnumber(L, static_cast<int>(i) + 1);
             lua_pushstring(L, brain->name().c_str());
-            lua_settable(L, -3);
+            lua_rawseti(L, -2, static_cast<int>(i) + 1);
         }
     }
     return 1;
@@ -1175,11 +1176,7 @@ static int l_Warp(lua_State* L) {
     if (!sim) return 0;
 
     // Get entity from first arg
-    if (!lua_istable(L, 1)) return 0;
-    lua_pushstring(L, "_c_object");
-    lua_rawget(L, 1);
-    auto* entity = static_cast<sim::Entity*>(lua_touserdata(L, -1));
-    lua_pop(L, 1);
+    auto* entity = static_cast<sim::Entity*>(osc_rawget_cobject(L, 1));
     if (!entity) return 0;
 
     // Get position from second arg
@@ -1225,17 +1222,12 @@ static int l_Warp(lua_State* L) {
 /// SetWeaponEnabled skip every weapon it turned off.
 static int l_IsDestroyed(lua_State* L) {
     bool destroyed = true;
-    if (lua_istable(L, 1)) {
-        lua_pushstring(L, "_c_object");
-        lua_rawget(L, 1);
-        const void* object = lua_touserdata(L, -1);
-        lua_pop(L, 1);
-        lua_pushstring(L, "_c_unit"); // a weapon's unit
-        lua_rawget(L, 1);
-        const void* owner = lua_touserdata(L, -1);
-        lua_pop(L, 1);
+    CObjectFields f;
+    if (osc_get_cobject(L, 1, f)) {
+        const void* object = f.c_object;
+        const void* owner = f.c_unit;
         const auto* sim = get_sim(L);
-        const auto& registry = sim ? &sim->entity_registry() : nullptr;
+        const auto* registry = sim ? &sim->entity_registry() : nullptr;
         if (!object) {
             destroyed = true;
         } else if (registry && registry->holds(object)) {
@@ -1260,22 +1252,15 @@ static int l_IsDestroyed(lua_State* L) {
 // ====================================================================
 
 static int l_IsUnit(lua_State* L) {
-    if (!lua_istable(L, 1)) { lua_pushboolean(L, 0); return 1; }
-    lua_pushstring(L, "_c_object");
-    lua_rawget(L, 1);
-    auto* e = lua_isuserdata(L, -1)
-        ? static_cast<sim::Entity*>(lua_touserdata(L, -1))
-        : nullptr;
-    lua_pop(L, 1);
+    auto* e = static_cast<sim::Entity*>(osc_rawget_cobject(L, 1));
     lua_pushboolean(L, e && e->is_unit() ? 1 : 0);
     return 1;
 }
 
 static int l_IsEntity(lua_State* L) {
     if (!lua_istable(L, 1)) { lua_pushboolean(L, 0); return 1; }
-    lua_pushstring(L, "_c_object");
-    lua_rawget(L, 1);
-    bool is_entity = lua_isuserdata(L, -1);
+    sim::rawget_key(L, 1, sim::LuaKey::CObject);
+    bool is_entity = lua_isuserdata(L, -1) != 0;
     lua_pop(L, 1);
     lua_pushboolean(L, is_entity ? 1 : 0);
     return 1;
@@ -1371,14 +1356,21 @@ static int l_GetTerrainTypeOffset(lua_State* L) {
 // Category metatable — supports __add (union), __sub (difference),
 // __mul (intersection) for combining categories into compound trees.
 static int category_compound(lua_State* L, const char* op) {
-    lua_newtable(L);
-    lua_pushstring(L, "__op");    lua_pushstring(L, op);  lua_rawset(L, -3);
-    lua_pushstring(L, "__left");  lua_pushvalue(L, 1);    lua_rawset(L, -3);
-    lua_pushstring(L, "__right"); lua_pushvalue(L, 2);    lua_rawset(L, -3);
+    osc_createtable(L, 0, 3);
+    sim::push_key(L, sim::LuaKey::Op);
+    lua_pushstring(L, op);
+    lua_rawset(L, -3);
+    sim::push_key(L, sim::LuaKey::Left);
+    lua_pushvalue(L, 1);
+    lua_rawset(L, -3);
+    sim::push_key(L, sim::LuaKey::Right);
+    lua_pushvalue(L, 2);
+    lua_rawset(L, -3);
     // Apply category metatable so further chaining works
     lua_pushstring(L, "osc_category_mt");
     lua_rawget(L, LUA_REGISTRYINDEX);
     lua_setmetatable(L, -2);
+    evict_cached_category_matcher(L, lua_topointer(L, -1));
     return 1;
 }
 
@@ -1396,8 +1388,7 @@ static int category_mul(lua_State* L) {
 
 static int category_tostring(lua_State* L) {
     if (lua_istable(L, 1)) {
-        lua_pushstring(L, "__name");
-        lua_rawget(L, 1);
+        sim::rawget_key(L, 1, sim::LuaKey::Name);
         if (lua_isstring(L, -1)) return 1;
         lua_pop(L, 1);
     }
@@ -1414,8 +1405,8 @@ static int categories_index(lua_State* L) {
     }
 
     // Create a category object table
-    lua_newtable(L);
-    lua_pushstring(L, "__name");
+    osc_createtable(L, 0, 1);
+    sim::push_key(L, sim::LuaKey::Name);
     lua_pushstring(L, name);
     lua_rawset(L, -3);
 
@@ -1423,6 +1414,7 @@ static int categories_index(lua_State* L) {
     lua_pushstring(L, "osc_category_mt");
     lua_rawget(L, LUA_REGISTRYINDEX);
     lua_setmetatable(L, -2);
+    evict_cached_category_matcher(L, lua_topointer(L, -1));
 
     // Cache it in the categories table
     lua_pushvalue(L, 2); // key
@@ -1452,6 +1444,9 @@ static void setup_categories(lua_State* L) {
     lua_pushstring(L, "osc_category_mt");
     lua_pushvalue(L, -2);
     lua_rawset(L, LUA_REGISTRYINDEX);
+    // w3-lua-vm switchover: osc_lua_set_category_mt(L, -1);
+    register_category_metatable(L, -1);
+    sim::invalidate_blueprint_category_index(L);
     lua_pop(L, 1);
 
     // Create the categories global table with __index metamethod
@@ -1520,12 +1515,7 @@ static int l_Damage(lua_State* L) {
         lua_pushvalue(L, 1); // instigator
         lua_pushvalue(L, 3); // target
         lua_pushvalue(L, 4); // amount
-        lua_pushstring(L, "_c_object");
-        lua_rawget(L, 3);
-        const auto* target = lua_isuserdata(L, -1)
-                                 ? static_cast<const sim::Entity*>(lua_touserdata(L, -1))
-                                 : nullptr;
-        lua_pop(L, 1);
+        const auto* target = static_cast<const sim::Entity*>(osc_rawget_cobject(L, 3));
         if (located && target) {
             // A vector, as Moho pushes it: shield.lua reads its .x/.y/.z
             push_vec3(L, target->position().x - lx, target->position().y - ly,
@@ -1550,12 +1540,7 @@ static int l_Damage(lua_State* L) {
 
     // Apply armor multiplier
     auto* sim = get_sim(L);
-    lua_pushstring(L, "_c_object");
-    lua_rawget(L, 2);
-    auto* target_e = lua_isuserdata(L, -1)
-                         ? static_cast<sim::Entity*>(lua_touserdata(L, -1))
-                         : nullptr;
-    lua_pop(L, 1);
+    auto* target_e = static_cast<sim::Entity*>(osc_rawget_cobject(L, 2));
     // Moho's SIM_Damage deals single-target damage only to the living.
     if (target_e && target_e->is_unit() && static_cast<sim::Unit*>(target_e)->is_dying()) {
         return 0;
@@ -1571,16 +1556,9 @@ static int l_Damage(lua_State* L) {
             target_unit->armor_type(), dtype);
         if (amount <= 0) return 0;
         // Track attacker
-        if (lua_istable(L, 1)) {
-            lua_pushstring(L, "_c_object");
-            lua_rawget(L, 1);
-            auto* instigator = lua_isuserdata(L, -1)
-                ? static_cast<sim::Entity*>(lua_touserdata(L, -1)) : nullptr;
-            lua_pop(L, 1);
-            if (instigator) {
-                target_unit->set_last_attacker_id(instigator->entity_id());
-                by = instigator;
-            }
+        if (auto* instigator = static_cast<sim::Entity*>(osc_rawget_cobject(L, 1))) {
+            target_unit->set_last_attacker_id(instigator->entity_id());
+            by = instigator;
         }
     }
 
@@ -1632,9 +1610,9 @@ static sim::Entity* extract_entity(lua_State* L, int idx) {
 /// Whether the table at `idx` is a handle to one object (a unit, a blip),
 /// not a list of them.
 static bool is_object_handle(lua_State* L, int idx) {
-    for (const char* key : {"_c_object", "_c_entity_id"}) {
-        lua_pushstring(L, key);
-        lua_rawget(L, idx);
+    if (idx < 0 && idx > LUA_REGISTRYINDEX) idx = lua_gettop(L) + idx + 1;
+    for (const sim::LuaKey key : {sim::LuaKey::CObject, sim::LuaKey::CEntityId}) {
+        sim::rawget_key(L, idx, key);
         const bool present = !lua_isnil(L, -1);
         lua_pop(L, 1);
         if (present) return true;
@@ -1653,12 +1631,7 @@ static bool call_ondamage(lua_State* L, int target_ref, int instigator_idx, f32 
     }
 
     // Apply armor multiplier
-    lua_pushstring(L, "_c_object");
-    lua_rawget(L, -2);
-    auto* e = lua_isuserdata(L, -1)
-                  ? static_cast<sim::Entity*>(lua_touserdata(L, -1))
-                  : nullptr;
-    lua_pop(L, 1);
+    auto* e = static_cast<sim::Entity*>(osc_rawget_cobject(L, -1));
     const sim::Entity* by = nullptr;
     if (e && e->is_unit()) {
         auto* sim = get_sim(L);
@@ -2043,13 +2016,7 @@ static int stub_dummy_object(lua_State* L) {
 
 /// The C++ entity behind a Lua entity table, or nullptr.
 static sim::Entity* entity_of_table(lua_State* L, int idx) {
-    if (!lua_istable(L, idx)) return nullptr;
-    lua_pushstring(L, "_c_object");
-    lua_rawget(L, idx);
-    auto* e = lua_isuserdata(L, -1) ? static_cast<sim::Entity*>(lua_touserdata(L, -1))
-                                    : nullptr;
-    lua_pop(L, 1);
-    return e;
+    return static_cast<sim::Entity*>(osc_rawget_cobject(L, idx));
 }
 
 static int l_IsProp(lua_State* L) {
@@ -2255,17 +2222,9 @@ void register_category_bindings(LuaState& state) {
 
 /// Extract Entity* from a Lua arg (table with _c_object lightuserdata).
 static sim::Entity* effect_check_entity(lua_State* L, int idx) {
-    if (!lua_istable(L, idx)) return nullptr;
-    sim::rawget_key(L, idx, sim::LuaKey::CUnit); // a weapon table: its _c_object is a Weapon*
-    const bool weapon = lua_isuserdata(L, -1);
-    lua_pop(L, 1);
-    if (weapon) return nullptr;
-    sim::rawget_key(L, idx, sim::LuaKey::CObject);
-    auto* e = lua_isuserdata(L, -1)
-                  ? static_cast<sim::Entity*>(lua_touserdata(L, -1))
-                  : nullptr;
-    lua_pop(L, 1);
-    return e;
+    CObjectFields f;
+    if (!osc_get_cobject(L, idx, f) || f.c_unit != nullptr) return nullptr;
+    return static_cast<sim::Entity*>(f.c_object);
 }
 
 /// A bone argument to an effect function: a bone name (as retail scripts
@@ -2273,7 +2232,9 @@ static sim::Entity* effect_check_entity(lua_State* L, int idx) {
 static i32 effect_bone_arg(lua_State* L, int idx, const sim::Entity* entity, i32 fallback) {
     if (lua_type(L, idx) == LUA_TNUMBER) return static_cast<i32>(lua_tonumber(L, idx));
     if (lua_type(L, idx) == LUA_TSTRING && entity && entity->bone_data()) {
-        const i32 bone = entity->bone_data()->find_bone(lua_tostring(L, idx));
+        const char* name = lua_tostring(L, idx);
+        const i32 bone =
+            name ? entity->bone_data()->find_bone(std::string_view(name, lua_strlen(L, idx))) : -1;
         return bone >= 0 ? bone : fallback;
     }
     return fallback;
@@ -2767,13 +2728,7 @@ static int l_CreateSplatOnBone(lua_State* L) {
 
 /// Extract Unit* from a Lua self table (arg 1) containing _c_object.
 static sim::Unit* manip_check_unit(lua_State* L, int idx = 1) {
-    if (!lua_istable(L, idx)) return nullptr;
-    lua_pushstring(L, "_c_object");
-    lua_rawget(L, idx);
-    auto* e = lua_isuserdata(L, -1)
-                  ? static_cast<sim::Entity*>(lua_touserdata(L, -1))
-                  : nullptr;
-    lua_pop(L, 1);
+    auto* e = static_cast<sim::Entity*>(osc_rawget_cobject(L, idx));
     if (e && e->is_unit()) return static_cast<sim::Unit*>(e);
     return nullptr;
 }
@@ -2784,8 +2739,8 @@ static i32 manip_resolve_bone(const sim::Entity* e, lua_State* L, int arg) {
     auto* bd = e->bone_data();
     if (!bd) return 0;
     if (lua_type(L, arg) == LUA_TSTRING) {
-        std::string name = lua_tostring(L, arg);
-        i32 idx = bd->find_bone(name);
+        const char* name = lua_tostring(L, arg);
+        const i32 idx = name ? bd->find_bone(std::string_view(name, lua_strlen(L, arg))) : -1;
         return (idx >= 0) ? idx : 0;
     }
     if (lua_type(L, arg) == LUA_TNUMBER) {
@@ -2856,10 +2811,7 @@ void set_manip_metatable(lua_State* L, int table_idx, const char* cache_key,
     lua_setmetatable(L, table_idx);
 
     // Let the manipulator detach this table when it is freed.
-    lua_pushstring(L, "_c_object");
-    lua_rawget(L, table_idx);
-    auto* manip = static_cast<sim::Manipulator*>(lua_touserdata(L, -1));
-    lua_pop(L, 1);
+    auto* manip = static_cast<sim::Manipulator*>(osc_rawget_cobject(L, table_idx));
     if (manip && manip->lua_table_ref() < 0) {
         lua_pushvalue(L, table_idx);
         manip->set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
@@ -2905,7 +2857,7 @@ static int l_CreateRotator(lua_State* L) {
     // Create Lua table with _c_object
     lua_newtable(L);
     int tbl = lua_gettop(L);
-    lua_pushstring(L, "_c_object");
+    sim::push_key(L, sim::LuaKey::CObject);
     lua_pushlightuserdata(L, raw);
     lua_rawset(L, tbl);
 
@@ -2926,7 +2878,7 @@ static int l_CreateAnimator(lua_State* L) {
 
     lua_newtable(L);
     int tbl = lua_gettop(L);
-    lua_pushstring(L, "_c_object");
+    sim::push_key(L, sim::LuaKey::CObject);
     lua_pushlightuserdata(L, raw);
     lua_rawset(L, tbl);
 
@@ -2964,7 +2916,7 @@ static int l_CreateSlider(lua_State* L) {
 
     lua_newtable(L);
     int tbl = lua_gettop(L);
-    lua_pushstring(L, "_c_object");
+    sim::push_key(L, sim::LuaKey::CObject);
     lua_pushlightuserdata(L, raw);
     lua_rawset(L, tbl);
 
@@ -2979,28 +2931,16 @@ static int l_CreateAimController(lua_State* L) {
     // arg 1 can be either a weapon table or a unit table
     sim::Unit* unit = nullptr;
     sim::Weapon* weapon = nullptr;
-    if (lua_istable(L, 1)) {
+    CObjectFields f;
+    if (osc_get_cobject(L, 1, f)) {
         // A weapon table stores its owner in _c_unit (its _c_object is a
         // Weapon*, which must never be treated as an Entity*); a unit table
         // has only _c_object.
-        lua_pushstring(L, "_c_unit");
-        lua_rawget(L, 1);
-        const bool is_weapon = lua_isuserdata(L, -1);
-        if (is_weapon) unit = static_cast<sim::Unit*>(lua_touserdata(L, -1));
-        lua_pop(L, 1);
-        if (is_weapon) {
-            lua_pushstring(L, "_c_object");
-            lua_rawget(L, 1);
-            if (lua_isuserdata(L, -1)) weapon = static_cast<sim::Weapon*>(lua_touserdata(L, -1));
-            lua_pop(L, 1);
-        }
-
-        if (!is_weapon) {
-            lua_pushstring(L, "_c_object");
-            lua_rawget(L, 1);
-            auto* ent = lua_isuserdata(L, -1)
-                            ? static_cast<sim::Entity*>(lua_touserdata(L, -1)) : nullptr;
-            lua_pop(L, 1);
+        if (f.c_unit != nullptr) {
+            unit = static_cast<sim::Unit*>(f.c_unit);
+            weapon = static_cast<sim::Weapon*>(f.c_object);
+        } else {
+            auto* ent = static_cast<sim::Entity*>(f.c_object);
             if (ent && ent->is_unit()) unit = static_cast<sim::Unit*>(ent);
         }
     }
@@ -3031,7 +2971,7 @@ static int l_CreateAimController(lua_State* L) {
 
     lua_newtable(L);
     int tbl = lua_gettop(L);
-    lua_pushstring(L, "_c_object");
+    sim::push_key(L, sim::LuaKey::CObject);
     lua_pushlightuserdata(L, raw);
     lua_rawset(L, tbl);
 
@@ -3069,7 +3009,7 @@ static int l_CreateBuilderArmController(lua_State* L) {
 
     lua_newtable(L);
     int tbl = lua_gettop(L);
-    lua_pushstring(L, "_c_object");
+    sim::push_key(L, sim::LuaKey::CObject);
     lua_pushlightuserdata(L, raw);
     lua_rawset(L, tbl);
 
@@ -3092,7 +3032,7 @@ static int l_CreateCollisionDetector(lua_State* L) {
 
     lua_newtable(L);
     int tbl = lua_gettop(L);
-    lua_pushstring(L, "_c_object");
+    sim::push_key(L, sim::LuaKey::CObject);
     lua_pushlightuserdata(L, raw);
     lua_rawset(L, tbl);
 
@@ -3119,7 +3059,7 @@ static int l_CreateFootPlantController(lua_State* L) {
 
     lua_newtable(L);
     int tbl = lua_gettop(L);
-    lua_pushstring(L, "_c_object");
+    sim::push_key(L, sim::LuaKey::CObject);
     lua_pushlightuserdata(L, raw);
     lua_rawset(L, tbl);
 
@@ -3142,7 +3082,7 @@ static int l_CreateSlaver(lua_State* L) {
 
     lua_newtable(L);
     int tbl = lua_gettop(L);
-    lua_pushstring(L, "_c_object");
+    sim::push_key(L, sim::LuaKey::CObject);
     lua_pushlightuserdata(L, raw);
     lua_rawset(L, tbl);
 
@@ -3184,7 +3124,7 @@ static int l_CreateStorageManip(lua_State* L) {
 
     lua_newtable(L);
     int tbl = lua_gettop(L);
-    lua_pushstring(L, "_c_object");
+    sim::push_key(L, sim::LuaKey::CObject);
     lua_pushlightuserdata(L, raw);
     lua_rawset(L, tbl);
 
@@ -3215,7 +3155,7 @@ static int l_CreateThrustController(lua_State* L) {
 
     lua_newtable(L);
     int tbl = lua_gettop(L);
-    lua_pushstring(L, "_c_object");
+    sim::push_key(L, sim::LuaKey::CObject);
     lua_pushlightuserdata(L, raw);
     lua_rawset(L, tbl);
 
@@ -3254,15 +3194,7 @@ static int l_CreateResourceDeposit(lua_State* L) {
 // WaitFor(waitable) — yield until manipulator/economy event completes
 // ====================================================================
 static int l_WaitFor(lua_State* L) {
-    if (!lua_istable(L, 1)) return 0;
-
-    lua_pushstring(L, "_c_object");
-    lua_rawget(L, 1);
-    auto* waitable = lua_isuserdata(L, -1)
-                         ? static_cast<sim::Waitable*>(lua_touserdata(L, -1))
-                         : nullptr;
-    lua_pop(L, 1);
-
+    auto* waitable = static_cast<sim::Waitable*>(osc_rawget_cobject(L, 1));
     if (!waitable || waitable->is_cancelled()) return 0;
 
     // If already done, return immediately (no yield)
@@ -3300,7 +3232,7 @@ static int l_CreateEconomyEvent(lua_State* L) {
     // Return a Lua table with _c_object = lightuserdata(EconomyEvent*); the
     // event keeps a ref to it so it can detach it before being freed.
     lua_newtable(L);
-    lua_pushstring(L, "_c_object");
+    sim::push_key(L, sim::LuaKey::CObject);
     lua_pushlightuserdata(L, static_cast<sim::Waitable*>(evt));
     lua_rawset(L, -3);
     lua_pushvalue(L, -1);
@@ -3310,13 +3242,7 @@ static int l_CreateEconomyEvent(lua_State* L) {
 
 // EconomyEventIsDone(handle) -> bool
 static int l_EconomyEventIsDone(lua_State* L) {
-    if (!lua_istable(L, 1)) { lua_pushboolean(L, 1); return 1; }
-    lua_pushstring(L, "_c_object");
-    lua_rawget(L, 1);
-    auto* waitable = lua_isuserdata(L, -1)
-                         ? static_cast<sim::Waitable*>(lua_touserdata(L, -1))
-                         : nullptr;
-    lua_pop(L, 1);
+    auto* waitable = static_cast<sim::Waitable*>(osc_rawget_cobject(L, 1));
     lua_pushboolean(L, (!waitable || waitable->is_done() || waitable->is_cancelled()) ? 1 : 0);
     return 1;
 }
@@ -3325,13 +3251,7 @@ static int l_EconomyEventIsDone(lua_State* L) {
 static int l_RemoveEconomyEvent(lua_State* L) {
     // arg1 = unit (not used), arg2 = handle table
     int handle_idx = lua_istable(L, 2) ? 2 : 1;
-    if (!lua_istable(L, handle_idx)) return 0;
-    lua_pushstring(L, "_c_object");
-    lua_rawget(L, handle_idx);
-    auto* waitable = lua_isuserdata(L, -1)
-                         ? static_cast<sim::Waitable*>(lua_touserdata(L, -1))
-                         : nullptr;
-    lua_pop(L, 1);
+    auto* waitable = static_cast<sim::Waitable*>(osc_rawget_cobject(L, handle_idx));
     if (waitable) {
         auto* evt = dynamic_cast<sim::EconomyEvent*>(waitable);
         if (evt) evt->cancel();
@@ -3359,17 +3279,17 @@ static int l_ArmyIsOutOfGame(lua_State* L) {
 
 /// Whether the blueprint named `id` (of any kind: a unit's, a prop's, a
 /// projectile's) answers to `category`; nullopt for no such blueprint.
-static std::optional<bool> blueprint_matches(lua_State* L, const std::string& id,
+static std::optional<bool> blueprint_matches(lua_State* L, std::string_view id,
                                              const osc::lua::CategoryMatcher& category) {
     auto* sim = get_sim(L);
     auto* store = sim ? sim->blueprint_store() : nullptr;
-    const auto* entry = store ? store->find(id) : nullptr;
-    if (!entry) return std::nullopt;
-    std::unordered_set<std::string> cats;
-    store->push_lua_table(*entry, L);
-    sim::collect_blueprint_categories(L, lua_gettop(L), cats);
-    lua_pop(L, 1);
-    return category.matches(cats, entry->type == blueprints::BlueprintType::Unit);
+    if (const auto* index = sim::get_blueprint_category_index(L, store)) {
+        if (const auto* entry = index->find(id)) {
+            return category.matches(entry->bits, entry->is_unit);
+        }
+        return std::nullopt;
+    }
+    return std::nullopt;
 }
 
 /// What Moho's category queries test (ResolveEntityCategoryCountBlueprint):
@@ -3380,8 +3300,11 @@ static std::optional<bool> blueprint_matches(lua_State* L, const std::string& id
 /// destroyed this beat still answers, as Moho's does until the beat's end.
 static std::optional<bool> category_test(lua_State* L, int idx,
                                          const osc::lua::CategoryMatcher& category) {
-    if (lua_type(L, idx) == LUA_TSTRING)
-        return blueprint_matches(L, lua_tostring(L, idx), category);
+    if (lua_type(L, idx) == LUA_TSTRING) {
+        const char* s = lua_tostring(L, idx);
+        return blueprint_matches(
+            L, s ? std::string_view(s, lua_strlen(L, idx)) : std::string_view{}, category);
+    }
     const sim::Entity* entity = extract_entity(L, idx);
     if (!entity) return std::nullopt;
     if (entity->is_unit())
@@ -3443,9 +3366,8 @@ static int category_filter(lua_State* L, bool keep_matches) {
         const int item = lua_gettop(L);
         const std::optional<bool> matches = category_test(L, item, category);
         if (matches && *matches == keep_matches) {
-            lua_pushnumber(L, out_idx++);
             lua_pushvalue(L, item);
-            lua_rawset(L, result);
+            lua_rawseti(L, result, out_idx++);
         }
         lua_pop(L, 1); // pop the item
     }
@@ -3479,27 +3401,9 @@ static int l_EntityCategoryEmpty(lua_State* L) {
         if (auto* sim = get_sim(L)) store = sim->blueprint_store();
     }
     bool empty = true;
-    if (store) {
+    if (const auto* index = sim::get_blueprint_category_index(L, store)) {
         const osc::lua::CategoryMatcher category(L, 1);
-        using blueprints::BlueprintType;
-        for (const BlueprintType type :
-             {BlueprintType::Unit, BlueprintType::Prop, BlueprintType::Projectile}) {
-            for (const auto* entry : store->get_all(type)) {
-                store->push_lua_table(*entry, L);
-                std::unordered_set<std::string> cats;
-                sim::collect_blueprint_categories(L, lua_gettop(L), cats);
-                lua_pop(L, 1);
-                if (cats.empty()) continue;
-                // Moho's projectile blueprints hold ALLPROJECTILES (ALLUNITS
-                // is every entity but them).
-                if (type == BlueprintType::Projectile) cats.insert("ALLPROJECTILES");
-                if (category.matches(cats, type == BlueprintType::Unit)) {
-                    empty = false;
-                    break;
-                }
-            }
-            if (!empty) break;
-        }
+        empty = category.is_empty_for_blueprints(*index);
     }
     lua_pushboolean(L, empty ? 1 : 0);
     return 1;
@@ -3507,28 +3411,30 @@ static int l_EntityCategoryEmpty(lua_State* L) {
 
 // EntityCategoryGetUnitList(category) -> table of blueprint IDs
 static int l_EntityCategoryGetUnitList(lua_State* L) {
-    lua_newtable(L);
-    int result = lua_gettop(L);
-    int out_idx = 1;
-
     auto* sim = get_sim(L);
-    if (!sim || !sim->blueprint_store() || !lua_istable(L, 1)) return 1;
+    auto* store = sim ? sim->blueprint_store() : nullptr;
+    const auto* index = lua_istable(L, 1) ? sim::get_blueprint_category_index(L, store) : nullptr;
+    if (!index) {
+        lua_newtable(L);
+        return 1;
+    }
 
-    auto* store = sim->blueprint_store();
-    auto entries = store->get_all(blueprints::BlueprintType::Unit);
     const osc::lua::CategoryMatcher category(L, 1);
-    for (const auto* entry : entries) {
-        store->push_lua_table(*entry, L);
-        int bp_tbl = lua_gettop(L);
-
-        std::unordered_set<std::string> bp_cats;
-        sim::collect_blueprint_categories(L, bp_tbl, bp_cats);
-        if (!bp_cats.empty() && category.matches(bp_cats)) {
-            lua_pushnumber(L, out_idx++);
-            lua_pushstring(L, entry->id.c_str());
-            lua_rawset(L, result);
+    size_t match_count = 0;
+    const auto& bits = category.matching_unit_blueprints(*index, &match_count);
+    osc_createtable(L, static_cast<int>(match_count), 0);
+    const int result = lua_gettop(L);
+    const auto& entries = index->entries();
+    int out_idx = 1;
+    for (size_t w = 0; w < bits.size(); ++w) {
+        u64 word = bits[w];
+        while (word != 0) {
+            const size_t bit = static_cast<size_t>(std::countr_zero(word));
+            word &= word - 1;
+            const auto& id = entries[w * 64 + bit].id;
+            lua_pushlstring(L, id.data(), id.size());
+            lua_rawseti(L, result, out_idx++);
         }
-        lua_pop(L, 1); // bp_table
     }
     return 1;
 }
@@ -3549,14 +3455,12 @@ static void restrict_army_builds(lua_State* L, bool restrict) {
                                            ? sim::parse_category_list(lua_tostring(L, 2))
                                            : sim::compile_category(L, 2);
     std::vector<std::string> ids;
-    auto* store = sim->blueprint_store();
-    for (const auto* entry : store->get_all(blueprints::BlueprintType::Unit)) {
-        store->push_lua_table(*entry, L);
-        std::unordered_set<std::string> bp_cats;
-        sim::collect_blueprint_categories(L, lua_gettop(L), bp_cats);
-        lua_pop(L, 1);
-        if (category.matches(bp_cats)) {
-            ids.push_back(entry->id);
+    if (const auto* index = sim::get_blueprint_category_index(L, sim->blueprint_store())) {
+        const auto& entries = index->entries();
+        for (size_t i = 0; i < index->unit_count(); ++i) {
+            if (category.matches(entries[i].bits)) {
+                ids.push_back(entries[i].id);
+            }
         }
     }
     if (restrict) {
@@ -3573,13 +3477,14 @@ static void restrict_army_builds(lua_State* L, bool restrict) {
 
 // Helper: create a simple category table with __name and metatable
 static void push_simple_category(lua_State* L, const char* name) {
-    lua_newtable(L);
-    lua_pushstring(L, "__name");
+    osc_createtable(L, 0, 1);
+    sim::push_key(L, sim::LuaKey::Name);
     lua_pushstring(L, name);
     lua_rawset(L, -3);
     lua_pushstring(L, "osc_category_mt");
     lua_rawget(L, LUA_REGISTRYINDEX);
     lua_setmetatable(L, -2);
+    evict_cached_category_matcher(L, lua_topointer(L, -1));
 }
 
 /// A category that matches nothing (a parse that named no known word)
@@ -3588,23 +3493,25 @@ static void push_empty_category(lua_State* L) {
     lua_pushstring(L, "osc_category_mt");
     lua_rawget(L, LUA_REGISTRYINDEX);
     lua_setmetatable(L, -2);
+    evict_cached_category_matcher(L, lua_topointer(L, -1));
 }
 
 /// The two categories on top of the stack combined by `op`, in their place
 static void combine_categories(lua_State* L, const char* op) {
-    lua_newtable(L);
-    lua_pushstring(L, "__op");
+    osc_createtable(L, 0, 3);
+    sim::push_key(L, sim::LuaKey::Op);
     lua_pushstring(L, op);
     lua_rawset(L, -3);
-    lua_pushstring(L, "__left");
+    sim::push_key(L, sim::LuaKey::Left);
     lua_pushvalue(L, -4);
     lua_rawset(L, -3);
-    lua_pushstring(L, "__right");
+    sim::push_key(L, sim::LuaKey::Right);
     lua_pushvalue(L, -3);
     lua_rawset(L, -3);
     lua_pushstring(L, "osc_category_mt");
     lua_rawget(L, LUA_REGISTRYINDEX);
     lua_setmetatable(L, -2);
+    evict_cached_category_matcher(L, lua_topointer(L, -1));
     lua_replace(L, -3); // the node where the left one was
     lua_pop(L, 1);      // and the right one gone
 }
@@ -3771,7 +3678,7 @@ static int push_rect_gather(lua_State* L, bool props) {
     }
     const auto found = sim->entity_registry().collision_cells().gather(
         sim::CollisionCells::query_rect(x0, z0, x1, z1), true, props);
-    lua_newtable(L);
+    osc_createtable(L, static_cast<int>(found.size()), 0);
     const int result = lua_gettop(L);
     int n = 0;
     for (const sim::Entity* e : found) {
@@ -3798,13 +3705,15 @@ static void read_vec3(lua_State* L, int idx, f32& x, f32& y, f32& z);
 /// metatable, as Moho hands them out (SCR_ToLua<Quaternion>). FAF adds
 /// quaternion arithmetic to that metatable (utils.lua: `q1 * q2`).
 static void push_quaternion(lua_State* L, f32 x, f32 y, f32 z, f32 w) {
-    lua_newtable(L);
-    const f32 lanes[] = {x, y, z, w};
-    for (int k = 0; k < 4; ++k) {
-        lua_pushnumber(L, k + 1);
-        lua_pushnumber(L, lanes[k]);
-        lua_rawset(L, -3);
-    }
+    osc_createtable(L, 4, 0);
+    lua_pushnumber(L, x);
+    lua_rawseti(L, -2, 1);
+    lua_pushnumber(L, y);
+    lua_rawseti(L, -2, 2);
+    lua_pushnumber(L, z);
+    lua_rawseti(L, -2, 3);
+    lua_pushnumber(L, w);
+    lua_rawseti(L, -2, 4);
     push_vector_metatable(L);
     lua_setmetatable(L, -2);
 }
@@ -3888,12 +3797,7 @@ void push_vector_metatable(lua_State* L) {
 }
 
 static void push_vec3(lua_State* L, f32 x, f32 y, f32 z) {
-    lua_newtable(L);
-    lua_pushnumber(L, 1); lua_pushnumber(L, x); lua_rawset(L, -3);
-    lua_pushnumber(L, 2); lua_pushnumber(L, y); lua_rawset(L, -3);
-    lua_pushnumber(L, 3); lua_pushnumber(L, z); lua_rawset(L, -3);
-    push_vector_metatable(L);
-    lua_setmetatable(L, -2);
+    osc_pushvec3(L, x, y, z);
 }
 
 static void read_vec3(lua_State* L, int idx, f32& x, f32& y, f32& z) {
@@ -3986,11 +3890,7 @@ static int l_Vector(lua_State* L) {
 static int l_Vector2(lua_State* L) {
     f32 x = static_cast<f32>(lua_tonumber(L, 1));
     f32 y = static_cast<f32>(lua_tonumber(L, 2));
-    lua_newtable(L);
-    lua_pushnumber(L, 1); lua_pushnumber(L, x); lua_rawset(L, -3);
-    lua_pushnumber(L, 2); lua_pushnumber(L, y); lua_rawset(L, -3);
-    push_vector_metatable(L);
-    lua_setmetatable(L, -2);
+    push_vector2(L, x, y);
     return 1;
 }
 
@@ -4780,15 +4680,9 @@ static void for_each_unit_in_table(lua_State* L, int table_idx,
     if (!lua_istable(L, table_idx)) return;
     lua_pushnil(L);
     while (lua_next(L, table_idx) != 0) {
-        if (lua_istable(L, -1)) {
-            lua_pushstring(L, "_c_object");
-            lua_rawget(L, -2);
-            if (lua_isuserdata(L, -1)) {
-                auto* e = static_cast<sim::Entity*>(lua_touserdata(L, -1));
-                if (e && e->is_unit() && !e->destroyed())
-                    fn(static_cast<sim::Unit*>(e), ctx);
-            }
-            lua_pop(L, 1); // _c_object
+        if (auto* e = static_cast<sim::Entity*>(osc_rawget_cobject(L, -1));
+            e && e->is_unit() && !e->destroyed()) {
+            fn(static_cast<sim::Unit*>(e), ctx);
         }
         lua_pop(L, 1); // value (keep key for lua_next)
     }
@@ -4859,8 +4753,7 @@ static std::vector<sim::EntityId> live_unit_list(lua_State* L, int idx, const ch
             luaL_error(L, "Expected a game object. (Did you call with '.' instead of ':'?)");
             return {};
         }
-        lua_pushstring(L, "_c_object");
-        lua_rawget(L, entry);
+        sim::rawget_key(L, entry, sim::LuaKey::CObject);
         const bool held = lua_isuserdata(L, -1) != 0;
         void* object = held ? lua_touserdata(L, -1) : nullptr;
         lua_settop(L, entry - 1);
@@ -5757,10 +5650,7 @@ static int l_CreateShield(lua_State* L) {
     int owner_tbl = lua_gettop(L);
 
     // Get owner's _c_object
-    lua_pushstring(L, "_c_object");
-    lua_rawget(L, owner_tbl);
-    auto* owner_entity = static_cast<sim::Entity*>(lua_touserdata(L, -1));
-    lua_pop(L, 1);
+    auto* owner_entity = static_cast<sim::Entity*>(osc_rawget_cobject(L, owner_tbl));
     if (!owner_entity || !owner_entity->is_unit()) {
         spdlog::warn("_c_CreateShield: spec.Owner has no valid _c_object unit");
         lua_pop(L, 1); // pop owner table
@@ -5817,7 +5707,7 @@ static int l_CreateShield(lua_State* L) {
     }
 
     // Set _c_object on self table (arg 1)
-    lua_pushstring(L, "_c_object");
+    sim::push_key(L, sim::LuaKey::CObject);
     lua_pushlightuserdata(L, shield_ptr);
     lua_rawset(L, 1);
 
@@ -6283,7 +6173,7 @@ void register_sim_bindings(LuaState& state, sim::SimState& sim) {
     state.register_function("GetTerrainTypeOffset", l_GetTerrainTypeOffset);
     state.register_function("GetPlayableRect", [](lua_State* L) -> int {
         auto* sim = get_sim(L);
-        lua_newtable(L);
+        osc_createtable(L, 4, 0);
         if (sim) {
             f32 x0 = 0, z0 = 0, x1 = 0, z1 = 0;
             if (sim->has_playable_rect()) {
@@ -6293,10 +6183,14 @@ void register_sim_bindings(LuaState& state, sim::SimState& sim) {
                 x1 = static_cast<f32>(sim->terrain()->map_width());
                 z1 = static_cast<f32>(sim->terrain()->map_height());
             }
-            lua_pushnumber(L, 1); lua_pushnumber(L, x0); lua_settable(L, -3);
-            lua_pushnumber(L, 2); lua_pushnumber(L, z0); lua_settable(L, -3);
-            lua_pushnumber(L, 3); lua_pushnumber(L, x1); lua_settable(L, -3);
-            lua_pushnumber(L, 4); lua_pushnumber(L, z1); lua_settable(L, -3);
+            lua_pushnumber(L, x0);
+            lua_rawseti(L, -2, 1);
+            lua_pushnumber(L, z0);
+            lua_rawseti(L, -2, 2);
+            lua_pushnumber(L, x1);
+            lua_rawseti(L, -2, 3);
+            lua_pushnumber(L, z1);
+            lua_rawseti(L, -2, 4);
         }
         return 1;
     });

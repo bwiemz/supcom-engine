@@ -21,6 +21,8 @@ public:
     /// The id of `name` if some entity has had it, else nothing (a category
     /// nobody has matches no one).
     static std::optional<u32> find(std::string_view name);
+    /// Number of interned category ids so far (monotonically non-decreasing).
+    static u32 count() noexcept;
 };
 
 /// A category name interned once, for a test made often: a hot path keeps
@@ -43,6 +45,13 @@ public:
         const size_t word = id / 64;
         return word < words_.size() && ((words_[word] >> (id % 64)) & 1) != 0;
     }
+    bool empty() const noexcept {
+        for (const u64 w : words_) {
+            if (w != 0) return false;
+        }
+        return true;
+    }
+    void clear() noexcept { words_.clear(); }
 
 private:
     std::vector<u64> words_;

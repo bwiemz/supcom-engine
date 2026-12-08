@@ -91,25 +91,14 @@ extern "C" {
 namespace osc::lua {
 
 static sim::ArmyBrain* check_brain(lua_State* L, int idx = 1) {
-    if (!lua_istable(L, idx)) return nullptr;
+    CObjectFields f;
+    if (!osc_get_cobject(L, idx, f)) return nullptr;
 
     // Check sim generation — stale handles from a previous SimState return nullptr
-    sim::rawget_key(L, idx, sim::LuaKey::CSimGen);
-    if (lua_isnumber(L, -1)) {
-        u32 stored_gen = static_cast<u32>(lua_tonumber(L, -1));
-        lua_pop(L, 1);
-        if (stored_gen != sim::SimState::sim_generation()) {
-            return nullptr;  // Stale handle from old SimState
-        }
-    } else {
-        lua_pop(L, 1);
-        // No generation stored — legacy table, allow through
+    if (f.has_sim_gen && f.sim_gen != sim::SimState::sim_generation()) {
+        return nullptr; // Stale handle from old SimState
     }
-
-    sim::rawget_key(L, idx, sim::LuaKey::CObject);
-    auto* brain = static_cast<sim::ArmyBrain*>(lua_touserdata(L, -1));
-    lua_pop(L, 1);
-    return brain;
+    return static_cast<sim::ArmyBrain*>(f.c_object);
 }
 
 // ====================================================================
@@ -135,16 +124,15 @@ static int brain_NumCurrentlyBuilding(lua_State* L) {
     int count = 0;
     const CategoryMatcher builder_category(L, 3);
     const CategoryMatcher target_category(L, 2);
-    for (auto* e : brain->get_units(sim->entity_registry())) {
-        if (!e || e->destroyed() || !e->is_unit()) continue;
-        auto* builder = static_cast<sim::Unit*>(e);
-        if (!builder->is_building()) continue;
-        auto* target = sim->entity_registry().find(builder->build_target_id());
-        if (!target || target->destroyed() || !target->is_unit()) continue;
-        if (!builder_category.matches(builder->category_bits())) continue;
-        if (!target_category.matches(static_cast<sim::Unit*>(target)->category_bits())) continue;
+    sim->entity_registry().for_each_army_unit(brain->index(), [&](const sim::Unit& builder) {
+        if (builder.destroyed() || !builder.is_building()) return;
+        const auto* target = sim->entity_registry().find(builder.build_target_id());
+        if (!target || target->destroyed() || !target->is_unit()) return;
+        if (!builder_category.matches(builder.category_bits())) return;
+        if (!target_category.matches(static_cast<const sim::Unit*>(target)->category_bits()))
+            return;
         ++count;
-    }
+    });
     lua_pushnumber(L, count);
     return 1;
 }
@@ -335,11 +323,8 @@ static int brain_GetCurrentUnits(lua_State* L) {
     if (lua_istable(L, 2)) {
         const osc::lua::CategoryMatcher category(L, 2);
         i32 count = 0;
-        sim->entity_registry().for_each_unit([&](const sim::Entity& e) {
-            if (e.army() == brain->index() && !e.destroyed() && e.is_unit()) {
-                auto* u = static_cast<const sim::Unit*>(&e);
-                if (category.matches(u->category_bits())) count++;
-            }
+        sim->entity_registry().for_each_army_unit(brain->index(), [&](const sim::Unit& u) {
+            if (!u.destroyed() && category.matches(u.category_bits())) count++;
         });
         lua_pushnumber(L, count);
     } else {
@@ -400,28 +385,22 @@ static int brain_GetListOfUnits(lua_State* L) {
     const bool need_built =
         has_category && (top < cat_idx + 2 || lua_toboolean(L, cat_idx + 2) != 0);
 
-    auto entities = brain->get_units(sim->entity_registry());
     const std::optional<osc::lua::CategoryMatcher> category =
         has_category ? std::optional<osc::lua::CategoryMatcher>(std::in_place, L, cat_idx)
                      : std::nullopt;
 
     lua_newtable(L);
+    const int result = lua_gettop(L);
     int idx = 1;
-    for (auto* entity : entities) {
-        if (!entity || entity->destroyed()) continue;
-        if (entity->lua_table_ref() < 0) continue;
-        if (!entity->is_unit()) continue;
-        auto* unit = static_cast<sim::Unit*>(entity);
-        if (need_built && unit->is_being_built()) continue;
-        if (need_idle && !unit->command_queue().empty()) {
-            continue;
-        }
-        if (category && !category->matches(unit->category_bits())) continue;
+    sim->entity_registry().for_each_army_unit(brain->index(), [&](const sim::Unit& unit) {
+        if (unit.destroyed() || unit.lua_table_ref() < 0) return;
+        if (need_built && unit.is_being_built()) return;
+        if (need_idle && !unit.command_queue().empty()) return;
+        if (category && !category->matches(unit.category_bits())) return;
 
-        lua_pushnumber(L, idx++);
-        lua_rawgeti(L, LUA_REGISTRYINDEX, entity->lua_table_ref());
-        lua_rawset(L, -3);
-    }
+        lua_rawgeti(L, LUA_REGISTRYINDEX, unit.lua_table_ref());
+        lua_rawseti(L, result, idx++);
+    });
     return 1;
 }
 
@@ -452,30 +431,29 @@ bool around_point(const sim::SimState& sim, i32 army, const sim::Unit& u,
     return known_to(sim, army, u);
 }
 
-/// Moho's func_GetUnitsAroundPoint, as the original game answers it: the
-/// live units whose centres lie strictly within `r` of (x, z), across the
-/// map (height ignored), in id order. Probed in retail FA (2026-10-12,
-/// tools/moho_probes): a radius of 1 finds a 2x2 power generator from 0.99
-/// off its centre but not from 1.0 (inside its footprint still), nor 1.06
-/// off diagonally; height is ignored (it is found from 0.6 off sideways and
-/// 0.9 up); a radius of 0 finds nothing; GetNumUnitsAroundPoint answers the
-/// same at every point. (faf-re decompiles it as a gather of 4-unit
-/// collision cells with no distance test, which the original contradicts:
-/// that reached a neighbour 4 units off, and retail's engineers repaired it
-/// instead of building.)
-std::vector<const sim::Unit*> units_around_centre(const sim::SimState& sim, f32 x, f32 z, f32 r) {
-    std::vector<const sim::Unit*> out;
-    if (!(r > 0)) {
-        return out;
-    }
-    for (const sim::Entity* e : sim.entity_registry().units_in_radius(x, z, r)) {
-        const f32 dx = e->position().x - x;
-        const f32 dz = e->position().z - z;
-        if (dx * dx + dz * dz < r * r) {
-            out.push_back(static_cast<const sim::Unit*>(e));
+/// Bitmask of army slots [0, 32) matching `alliance` relative to `brain_army`
+/// (all bits set when `alliance` is nullopt). Used to prune the 16u per-army
+/// targeting grid before touching individual units.
+u32 alliance_army_mask(const sim::SimState& sim, i32 brain_army, std::optional<Alliance> alliance) {
+    if (!alliance) return ~u32{0};
+    u32 mask = 0;
+    const size_t n = std::min<size_t>(sim.army_count(), sim::EntityRegistry::kTargetArmySlots);
+    for (size_t a = 0; a < n; ++a) {
+        if (alliance_with(sim, brain_army, static_cast<i32>(a)) == *alliance) {
+            mask |= u32{1} << static_cast<u32>(a);
         }
     }
-    return out;
+    if (*alliance == Alliance::Neutral && n < sim::EntityRegistry::kTargetArmySlots) {
+        for (size_t a = n; a < sim::EntityRegistry::kTargetArmySlots; ++a) {
+            if (static_cast<i32>(a) != brain_army) {
+                mask |= u32{1} << static_cast<u32>(a);
+            }
+        }
+    } else if (*alliance == Alliance::Ally && brain_army >= static_cast<i32>(n) &&
+               static_cast<size_t>(brain_army) < sim::EntityRegistry::kTargetArmySlots) {
+        mask |= u32{1} << static_cast<u32>(brain_army);
+    }
+    return mask;
 }
 
 // Moho's CAiBrain::CanBuildStructureAt with an alliance asked.
@@ -489,12 +467,30 @@ bool can_build_ignoring(const sim::SimState& sim, const sim::StructurePlacement&
         const sim::StructureSite skirt = sim::StructureSite::of(placement.rules(bp), x, z);
         const f32 extent = std::max(skirt.x1 - skirt.x0, skirt.z1 - skirt.z0);
         const Alliance mirrored = *ignore == Alliance::Enemy ? Alliance::Ally : Alliance::Enemy;
-        for (const sim::Unit* u : units_around_centre(sim, x, z, extent)) {
-            if (!u->has_category("STRUCTURE")) {
-                continue;
+        if (extent > 0.0f) {
+            static const sim::CategoryName kStructure{"STRUCTURE"};
+            const f32 r2 = extent * extent;
+            u32 mask = alliance_army_mask(sim, army, mirrored);
+            if (*ignore != Alliance::Enemy) {
+                mask |= alliance_army_mask(sim, army, Alliance::Neutral);
             }
-            if (around_point(sim, army, *u, mirrored) ||
-                (*ignore != Alliance::Enemy && around_point(sim, army, *u, Alliance::Neutral))) {
+            bool blocked = false;
+            sim.entity_registry().for_each_unit_in_radius_for_armies(
+                x, z, extent, mask, true, [&](const sim::Unit& u) {
+                    const f32 dx = u.position().x - x;
+                    const f32 dz = u.position().z - z;
+                    if (!(dx * dx + dz * dz < r2) || !u.has_category(kStructure)) {
+                        return true;
+                    }
+                    if (around_point(sim, army, u, mirrored) ||
+                        (*ignore != Alliance::Enemy &&
+                         around_point(sim, army, u, Alliance::Neutral))) {
+                        blocked = true;
+                        return false;
+                    }
+                    return true;
+                });
+            if (blocked) {
                 return false;
             }
         }
@@ -587,19 +583,34 @@ static int brain_GetUnitsAroundPoint(lua_State* L) {
     const f32 radius = static_cast<f32>(lua_tonumber(L, radius_arg));
     const auto alliance = alliance_arg(L, radius_arg + 1);
 
-    lua_newtable(L);
+    if (!(radius > 0.0f)) {
+        lua_newtable(L);
+        return 1;
+    }
+
+    // Moho's func_GetUnitsAroundPoint: live units whose centres lie strictly
+    // within `radius` of (px, pz), filtered before sorting in ascending id order.
+    thread_local std::vector<sim::Entity*> scratch;
+    const f32 r2 = radius * radius;
+    const i32 army = brain->index();
+    const u32 army_mask = alliance_army_mask(*sim, army, alliance);
+    sim->entity_registry().units_in_radius_for_armies_into(
+        px, pz, radius, army_mask, true, scratch, [&](const sim::Entity& e) {
+            const f32 dx = e.position().x - px;
+            const f32 dz = e.position().z - pz;
+            if (!(dx * dx + dz * dz < r2)) return false;
+            const auto& unit = static_cast<const sim::Unit&>(e);
+            if (unit.lua_table_ref() < 0) return false;
+            if (!around_point(*sim, army, unit, alliance)) return false;
+            return !category || category->matches(unit.category_bits());
+        });
+
+    osc_createtable(L, static_cast<int>(scratch.size()), 0);
+    const int result = lua_gettop(L);
     int idx = 1;
-    for (const sim::Unit* unit : units_around_centre(*sim, px, pz, radius)) {
-        if (!around_point(*sim, brain->index(), *unit, alliance)) {
-            continue;
-        }
-
-        if (unit->lua_table_ref() < 0) continue;
-        if (category && !category->matches(unit->category_bits())) continue;
-
-        lua_pushnumber(L, idx++);
+    for (const sim::Entity* unit : scratch) {
         lua_rawgeti(L, LUA_REGISTRYINDEX, unit->lua_table_ref());
-        lua_rawset(L, -3);
+        lua_rawseti(L, result, idx++);
     }
     return 1;
 }
@@ -628,15 +639,6 @@ static int brain_SetArmyStat(lua_State* L) {
     return 0;
 }
 
-static bool blueprint_in(lua_State* L, const blueprints::BlueprintStore& store,
-                         const blueprints::BlueprintEntry& entry, const CategoryMatcher& category) {
-    store.push_lua_table(entry, L);
-    std::unordered_set<std::string> cats;
-    sim::collect_blueprint_categories(L, lua_gettop(L), cats);
-    lua_pop(L, 1);
-    return category.matches(cats);
-}
-
 // Moho's CAiBrain::GetBlueprintStat: SumCategory, 0 for a stat without per-blueprint counts
 static int brain_GetBlueprintStat(lua_State* L) {
     auto* brain = check_brain(L);
@@ -646,12 +648,14 @@ static int brain_GetBlueprintStat(lua_State* L) {
     auto* sim = get_sim(L);
     const auto* store = sim ? sim->blueprint_store() : nullptr;
     f64 total = 0.0;
-    if (per_bp && store && lua_istable(L, 3)) {
-        const CategoryMatcher category(L, 3);
-        for (const auto& [bp_id, value] : *per_bp) {
-            const auto* entry = store->find(bp_id);
-            if (entry && blueprint_in(L, *store, *entry, category)) {
-                total += value;
+    if (per_bp && lua_istable(L, 3)) {
+        if (const auto* index = sim::get_blueprint_category_index(L, store)) {
+            const CategoryMatcher category(L, 3);
+            for (const auto& [bp_id, value] : *per_bp) {
+                if (const auto* entry = index->find(bp_id);
+                    entry && category.matches(entry->bits, true)) {
+                    total += value;
+                }
             }
         }
     }
@@ -664,13 +668,15 @@ static std::set<std::string> unit_blueprints_in(lua_State* L, int idx) {
     std::set<std::string> ids;
     auto* sim = get_sim(L);
     const auto* store = sim ? sim->blueprint_store() : nullptr;
-    if (!store) {
+    const auto* index = sim::get_blueprint_category_index(L, store);
+    if (!index) {
         return ids;
     }
     const CategoryMatcher category(L, idx);
-    for (const auto* entry : store->get_all(blueprints::BlueprintType::Unit)) {
-        if (blueprint_in(L, *store, *entry, category)) {
-            ids.insert(entry->id);
+    const auto& entries = index->entries();
+    for (size_t i = 0; i < index->unit_count(); ++i) {
+        if (category.matches(entries[i].bits, true)) {
+            ids.insert(entries[i].id);
         }
     }
     return ids;
@@ -1113,17 +1119,22 @@ static int brain_GetNumUnitsAroundPoint(lua_State* L) {
 
     int count = 0;
     // faf-re func_EntitiesAroundPoint: as GetUnitsAroundPoint, centres
-    // strictly within the radius.
-    for (const sim::Unit* unit : units_around_centre(*sim, px, pz, radius)) {
-        if (!around_point(*sim, brain->index(), *unit, alliance)) {
-            continue;
-        }
-
-        if (unit->lua_table_ref() < 0) continue;
-
-        if (category && !category->matches(unit->category_bits())) continue;
-
-        count++;
+    // strictly within the radius; zero allocation and zero sort.
+    if (radius > 0.0f) {
+        const f32 r2 = radius * radius;
+        const i32 army = brain->index();
+        const u32 army_mask = alliance_army_mask(*sim, army, alliance);
+        sim->entity_registry().for_each_unit_in_radius_for_armies(
+            px, pz, radius, army_mask, true, [&](const sim::Unit& unit) {
+                const f32 dx = unit.position().x - px;
+                const f32 dz = unit.position().z - pz;
+                if (dx * dx + dz * dz < r2 && unit.lua_table_ref() >= 0 &&
+                    around_point(*sim, army, unit, alliance) &&
+                    (!category || category->matches(unit.category_bits()))) {
+                    ++count;
+                }
+                return true;
+            });
     }
 
     lua_pushnumber(L, count);
@@ -1138,14 +1149,14 @@ static int brain_GetPlatoonsList(lua_State* L) {
         return 1;
     }
 
-    lua_newtable(L);
+    osc_createtable(L, static_cast<int>(brain->platoon_count()), 0);
+    const int result = lua_gettop(L);
     int idx = 1;
     for (size_t i = 0; i < brain->platoon_count(); i++) {
         auto* p = brain->platoon_at(i);
         if (!p || p->destroyed() || p->lua_table_ref() < 0) continue;
-        lua_pushnumber(L, idx++);
         lua_rawgeti(L, LUA_REGISTRYINDEX, p->lua_table_ref());
-        lua_rawset(L, -3);
+        lua_rawseti(L, result, idx++);
     }
     return 1;
 }
@@ -1389,12 +1400,7 @@ static int brain_BuildStructure(lua_State* L) {
         spdlog::debug("brain_BuildStructure: arg2 not table");
         return 0;
     }
-    lua_pushstring(L, "_c_object");
-    lua_rawget(L, 2);
-    auto* e = lua_isuserdata(L, -1)
-                  ? static_cast<sim::Entity*>(lua_touserdata(L, -1))
-                  : nullptr;
-    lua_pop(L, 1);
+    auto* e = static_cast<sim::Entity*>(osc_rawget_cobject(L, 2));
     if (!e || !e->is_unit() || e->destroyed()) {
         spdlog::debug("brain_BuildStructure: no valid unit");
         return 0;
@@ -1455,13 +1461,7 @@ static int brain_BuildStructure(lua_State* L) {
 // brain:BuildUnit(factory, blueprintId)
 // factory = arg 2 (Lua table with _c_object), blueprintId = arg 3 (string)
 static int brain_BuildUnit(lua_State* L) {
-    if (!lua_istable(L, 2)) return 0;
-    lua_pushstring(L, "_c_object");
-    lua_rawget(L, 2);
-    auto* e = lua_isuserdata(L, -1)
-                  ? static_cast<sim::Entity*>(lua_touserdata(L, -1))
-                  : nullptr;
-    lua_pop(L, 1);
+    auto* e = static_cast<sim::Entity*>(osc_rawget_cobject(L, 2));
     if (!e || !e->is_unit() || e->destroyed()) return 0;
     auto* unit = static_cast<sim::Unit*>(e);
 
@@ -1491,8 +1491,23 @@ static int brain_CanBuildPlatoon(lua_State* L) {
     int tmpl = 2;
     int facs = 3;
 
+    // Extract live factory Unit* once instead of re-reading Lua tables per template entry.
+    std::vector<const sim::Unit*> factories;
+    for (int f = 1;; f++) {
+        lua_rawgeti(L, facs, f);
+        if (lua_isnil(L, -1)) {
+            lua_pop(L, 1);
+            break;
+        }
+        auto* e = static_cast<sim::Entity*>(osc_rawget_cobject(L, -1));
+        lua_pop(L, 1);
+        if (e && e->is_unit() && !e->destroyed()) {
+            factories.push_back(static_cast<const sim::Unit*>(e));
+        }
+    }
+
     // Iterate template sub-tables starting at index 3
-    for (int i = 3; ; i++) {
+    for (int i = 3;; i++) {
         lua_rawgeti(L, tmpl, i);
         if (lua_isnil(L, -1)) { lua_pop(L, 1); break; }
         if (!lua_istable(L, -1)) { lua_pop(L, 1); continue; }
@@ -1501,93 +1516,17 @@ static int brain_CanBuildPlatoon(lua_State* L) {
         // sub[1] = blueprint ID string
         lua_rawgeti(L, sub, 1);
         if (!lua_isstring(L, -1)) { lua_pop(L, 2); continue; }
-        std::string bp_id = lua_tostring(L, -1);
+        const char* raw_id = lua_tostring(L, -1);
+        std::string bp_id(raw_id ? raw_id : "", raw_id ? lua_strlen(L, -1) : 0);
         lua_pop(L, 1);
-
-        // Look up the blueprint's categories
-        std::unordered_set<std::string> bp_cats;
-        if (blueprints::push_blueprint(L, bp_id)) {
-            sim::collect_blueprint_categories(L, lua_gettop(L), bp_cats);
-            lua_pop(L, 1);
-        }
-
-        if (bp_cats.empty()) {
-            lua_pop(L, 1); // sub
-            lua_pushboolean(L, 0);
-            return 1;
-        }
 
         // Check if any factory can build this blueprint
         bool found = false;
-        for (int f = 1; !found; f++) {
-            lua_rawgeti(L, facs, f);
-            if (lua_isnil(L, -1)) { lua_pop(L, 1); break; }
-            if (!lua_istable(L, -1)) { lua_pop(L, 1); continue; }
-
-            // Get factory Unit*
-            lua_pushstring(L, "_c_object");
-            lua_rawget(L, -2);
-            auto* e = lua_isuserdata(L, -1)
-                          ? static_cast<sim::Entity*>(lua_touserdata(L, -1))
-                          : nullptr;
-            lua_pop(L, 1); // _c_object
-
-            if (!e || !e->is_unit() || e->destroyed()) {
-                lua_pop(L, 1); // factory table
-                continue;
+        for (const sim::Unit* fac : factories) {
+            if (sim::blueprint_matches_buildable_category(L, fac->blueprint_id(), bp_id)) {
+                found = true;
+                break;
             }
-
-            // Look up factory blueprint's Economy.BuildableCategory
-            if (blueprints::push_blueprint(L, e->blueprint_id())) {
-                lua_pushstring(L, "Economy");
-                lua_rawget(L, -2);
-                if (lua_istable(L, -1)) {
-                    lua_pushstring(L, "BuildableCategory");
-                    lua_rawget(L, -2);
-                    if (lua_istable(L, -1)) {
-                        // Table of category strings
-                        int bc = lua_gettop(L);
-                        for (int b = 1; !found; b++) {
-                            lua_rawgeti(L, bc, b);
-                            if (lua_isnil(L, -1)) {
-                                lua_pop(L, 1);
-                                break;
-                            }
-                            if (lua_isstring(L, -1)) {
-                                std::string pattern = lua_tostring(L, -1);
-                                bool match = true;
-                                std::istringstream ss(pattern);
-                                std::string token;
-                                while (ss >> token) {
-                                    if (bp_cats.count(token) == 0) {
-                                        match = false;
-                                        break;
-                                    }
-                                }
-                                if (match) found = true;
-                            }
-                            lua_pop(L, 1); // entry
-                        }
-                    } else if (lua_isstring(L, -1)) {
-                        // Single string fallback
-                        std::string pattern = lua_tostring(L, -1);
-                        bool match = true;
-                        std::istringstream ss(pattern);
-                        std::string token;
-                        while (ss >> token) {
-                            if (bp_cats.count(token) == 0) {
-                                match = false;
-                                break;
-                            }
-                        }
-                        if (match) found = true;
-                    }
-                    lua_pop(L, 1); // BuildableCategory
-                }
-                lua_pop(L, 1); // Economy
-                lua_pop(L, 1); // factory bp
-            }
-            lua_pop(L, 1); // factory table
         }
 
         lua_pop(L, 1); // sub
@@ -1619,16 +1558,10 @@ static int brain_BuildPlatoon(lua_State* L) {
 
     // Collect factory Unit* pointers
     std::vector<sim::Unit*> factories;
-    for (int f = 1; ; f++) {
+    for (int f = 1;; f++) {
         lua_rawgeti(L, facs, f);
         if (lua_isnil(L, -1)) { lua_pop(L, 1); break; }
-        if (!lua_istable(L, -1)) { lua_pop(L, 1); continue; }
-        lua_pushstring(L, "_c_object");
-        lua_rawget(L, -2);
-        auto* e = lua_isuserdata(L, -1)
-                      ? static_cast<sim::Entity*>(lua_touserdata(L, -1))
-                      : nullptr;
-        lua_pop(L, 1); // _c_object
+        auto* e = static_cast<sim::Entity*>(osc_rawget_cobject(L, -1));
         lua_pop(L, 1); // factory table
         if (e && e->is_unit() && !e->destroyed())
             factories.push_back(static_cast<sim::Unit*>(e));
@@ -1753,10 +1686,10 @@ static int brain_MakePlatoon(lua_State* L) {
     platoon->set_plan_name(plan);
 
     // Create Lua table: { _c_object = lightuserdata(Platoon*) }
-    lua_newtable(L);
+    osc_createtable(L, 0, 2);
     int plat_tbl = lua_gettop(L);
 
-    lua_pushstring(L, "_c_object");
+    sim::push_key(L, sim::LuaKey::CObject);
     lua_pushlightuserdata(L, platoon);
     lua_rawset(L, plat_tbl);
 
@@ -1835,22 +1768,18 @@ static int brain_AssignUnitsToPlatoon(lua_State* L) {
     if (!lua_istable(L, 3)) return 0;
     int units_tbl = 3;
     int n = luaL_getn(L, units_tbl);
+    auto* owner = check_brain(L);
 
     for (int i = 1; i <= n; i++) {
         lua_rawgeti(L, units_tbl, i);
         int unit_tbl = lua_gettop(L);
 
-        lua_pushstring(L, "_c_object");
-        lua_rawget(L, unit_tbl);
-        auto* e = lua_isuserdata(L, -1)
-                      ? static_cast<sim::Entity*>(lua_touserdata(L, -1))
-                      : nullptr;
-        lua_pop(L, 1);
+        auto* e = static_cast<sim::Entity*>(osc_rawget_cobject(L, unit_tbl));
 
         if (e && e->is_unit() && !e->destroyed()) {
             // A unit is in exactly one platoon (the pool when in no other):
             // assigning moves it.
-            if (auto* owner = check_brain(L); owner) {
+            if (owner) {
                 for (size_t pi = 0; pi < owner->platoon_count(); ++pi) {
                     auto* other = owner->platoon_at(pi);
                     if (other && other != platoon && !other->destroyed() &&
@@ -1956,7 +1885,7 @@ static int brain_DisbandPlatoon(lua_State* L) {
 
     // Null out _c_object on the platoon Lua table
     if (lua_istable(L, 2)) {
-        lua_pushstring(L, "_c_object");
+        sim::push_key(L, sim::LuaKey::CObject);
         lua_pushnil(L);
         lua_rawset(L, 2);
     }
@@ -2172,13 +2101,11 @@ static int brain_IsAnyEngineerBuilding(lua_State* L) {
     i32 army = brain->index();
 
     bool found = false;
-    sim->entity_registry().for_each_unit([&](sim::Entity& e) {
-        if (found) return;
-        if (e.destroyed() || !e.is_unit()) return;
-        auto& unit = static_cast<sim::Unit&>(e);
-        if (unit.army() != army) return;
-        if (!unit.has_category("ENGINEER") && !unit.has_category("COMMAND"))
-            return;
+    static const sim::CategoryName kEngineer{"ENGINEER"};
+    static const sim::CategoryName kCommand{"COMMAND"};
+    sim->entity_registry().for_each_army_unit(army, [&](const sim::Unit& unit) {
+        if (found || unit.destroyed()) return;
+        if (!unit.has_category(kEngineer) && !unit.has_category(kCommand)) return;
         if (!unit.is_building()) return;
 
         // Check if the unit being built matches the category
@@ -2319,11 +2246,12 @@ static int brain_SetUpAttackVectorsToArmy(lua_State* L) {
         return 0;
     }
     std::vector<sim::Vector3> at;
-    sim->entity_registry().for_each_unit([&](sim::Entity& e) {
-        if (e.destroyed() || e.army() != enemy) return;
-        const auto& u = static_cast<const sim::Unit&>(e);
+    static const sim::CategoryName kMobile{"MOBILE"};
+    static const sim::CategoryName kStructure{"STRUCTURE"};
+    sim->entity_registry().for_each_army_unit(enemy, [&](const sim::Unit& u) {
+        if (u.destroyed()) return;
         if (given ? wanted.matches(u.category_bits())
-                  : u.has_category("MOBILE") && !u.has_category("STRUCTURE"))
+                  : u.has_category(kMobile) && !u.has_category(kStructure))
             at.push_back(u.position());
     });
     // A cell's bounds take its edges: a unit on one marks both cells.
@@ -2403,10 +2331,21 @@ std::vector<const sim::Unit*> units_around(const sim::SimState& sim, i32 army,
                                            const osc::lua::CategoryMatcher& category,
                                            const sim::Vector3& at, f32 reach, Alliance alliance) {
     std::vector<const sim::Unit*> out;
-    for (const sim::Unit* u : units_around_centre(sim, at.x, at.z, reach)) {
-        if (around_point(sim, army, *u, alliance) && category.matches(u->category_bits())) {
-            out.push_back(u);
-        }
+    if (!(reach > 0.0f)) return out;
+    thread_local std::vector<sim::Entity*> scratch;
+    const f32 r2 = reach * reach;
+    const u32 army_mask = alliance_army_mask(sim, army, alliance);
+    sim.entity_registry().units_in_radius_for_armies_into(
+        at.x, at.z, reach, army_mask, true, scratch, [&](const sim::Entity& e) {
+            const f32 dx = e.position().x - at.x;
+            const f32 dz = e.position().z - at.z;
+            if (!(dx * dx + dz * dz < r2)) return false;
+            const auto& u = static_cast<const sim::Unit&>(e);
+            return around_point(sim, army, u, alliance) && category.matches(u.category_bits());
+        });
+    out.reserve(scratch.size());
+    for (const sim::Entity* e : scratch) {
+        out.push_back(static_cast<const sim::Unit*>(e));
     }
     return out;
 }

@@ -2,12 +2,16 @@
 #include "core/types.hpp"
 #include "sim/category_set.hpp"
 
-#include <optional>
+#include <memory>
 #include <string>
 #include <unordered_set>
 #include <vector>
 
 struct lua_State;
+
+namespace osc::sim {
+class BlueprintCategoryIndex;
+}
 
 namespace osc::lua {
 
@@ -15,36 +19,51 @@ namespace osc::lua {
 /// units. The table at `cat_idx` may be a simple {__name="FOO"} or a
 /// compound tree with {__op="union|intersection|difference", __left,
 /// __right}; testing a unit then costs a few bit tests, not a walk over Lua
-/// tables and a string hash per name. Compile it where the query starts:
-/// it reads the table as it is then.
+/// tables and a string hash per name.
+///
+/// Tables carrying `osc_category_mt` are cached per Lua global state by table
+/// pointer; plain tables (e.g. unit-test literals without `osc_category_mt`)
+/// bypass the cache.
 class CategoryMatcher {
 public:
     CategoryMatcher(lua_State* L, int cat_idx);
 
-    /// A unit's categories (sim::Unit::category_bits).
-    bool matches(const sim::CategoryBits& cats) const;
+    /// A unit's or blueprint's categories (sim::Unit::category_bits).
+    /// ALLUNITS holds unit blueprints alone: `unit` false for props/projectiles.
+    bool matches(const sim::CategoryBits& cats, bool unit = true) const;
+
     /// A set of category names (a blueprint's, see
     /// sim::collect_blueprint_categories, or a projectile's). ALLUNITS holds
     /// unit blueprints alone: `unit` false for another's (a prop's).
     bool matches(const std::unordered_set<std::string>& cats, bool unit = true) const;
 
+    /// Whether no entity blueprint (unit, prop, or projectile with non-empty
+    /// categories, with projectiles implicitly holding ALLPROJECTILES) matches
+    /// this category. Memoized per `(compiled matcher, index.version())`.
+    bool is_empty_for_blueprints(const sim::BlueprintCategoryIndex& index) const;
+
+    /// Compact bitset over `[0 .. index.unit_count())` of unit blueprints with
+    /// non-empty categories matching this category. Memoized per
+    /// `(compiled matcher, index.version())`.
+    const std::vector<u64>& matching_unit_blueprints(const sim::BlueprintCategoryIndex& index,
+                                                     size_t* out_count = nullptr) const;
+
+    struct Compiled;
+
 private:
-    enum class Kind : u8 { Never, Name, AllUnits, Union, Intersection, Difference };
-    struct Node {
-        Kind kind = Kind::Never;
-        std::string name;      // Name: the category; AllUnits: ALLPROJECTILES
-        std::optional<u32> id; // its CategoryIds id, if anyone has it
-        int left = -1;
-        int right = -1;
-    };
-
-    int compile(lua_State* L, int idx, int depth);
-    int add(Kind kind, std::string name = {});
-    template <typename Has> bool test(int node, const Has& has) const;
-
-    std::vector<Node> nodes_;
-    int root_ = -1;
+    std::shared_ptr<const Compiled> compiled_;
 };
+
+/// Register `osc_category_mt` at `mt_idx` for `L`'s global Lua state and clear
+/// its compiled matcher cache.
+void register_category_metatable(lua_State* L, int mt_idx);
+
+/// Evict any cached `CategoryMatcher` keyed by `table_ptr` in `L`'s global Lua
+/// state (called when constructing a fresh `osc_category_mt` table).
+void evict_cached_category_matcher(lua_State* L, const void* table_ptr);
+
+/// Clear all cached compiled `CategoryMatcher` entries for `L`'s global Lua state.
+void invalidate_category_matcher_cache(lua_State* L);
 
 /// Check whether a unit's categories match a Lua category table (compiled
 /// for this one test: in a loop over units, compile a CategoryMatcher once).

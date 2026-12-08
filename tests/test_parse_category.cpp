@@ -8,10 +8,12 @@
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
 #include "lua/sim_bindings.hpp"
+#include "sim/blueprint_categories.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/sim_state.hpp"
 
 extern "C" {
+#include <lauxlib.h>
 #include <lua.h>
 }
 
@@ -166,4 +168,63 @@ TEST_CASE("EntityCategoryEmpty: whether any unit, prop or projectile blueprint i
     REQUIRE_FALSE(r.ok());
     CHECK(r.error().message.find("attempt to use as EntityCategory a number value") !=
           std::string::npos);
+}
+
+TEST_CASE("Precomputed blueprint category bitsets stay exact across store growth and post-tick "
+          "buildability cache",
+          "[category]") {
+    CategoryWorld w;
+    lua_State* L = w.state.raw();
+
+    // Initially no NAVAL unit exists.
+    REQUIRE(w.state
+                .do_string("__empty1 = EntityCategoryEmpty(categories.NAVAL)\n"
+                           "__list1 = EntityCategoryGetUnitList(categories.TECH1)\n")
+                .ok());
+    lua_getglobal(L, "__empty1");
+    CHECK(lua_toboolean(L, -1) != 0);
+    lua_getglobal(L, "__list1");
+    CHECK(luaL_getn(L, -1) == 2); // mex1, tank
+    lua_pop(L, 2);
+
+    // Register a new NAVAL TECH1 unit blueprint and a factory with BuildableCategory.
+    REQUIRE(w.state
+                .do_string("return {BlueprintId = 'boat', Categories = {'NAVAL', 'TECH1', "
+                           "'MOBILE'}, Physics = {MotionType = 'RULEUMT_Water', MaxSpeed = 4}}")
+                .ok());
+    w.store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+    lua_pop(L, 1);
+    REQUIRE(w.state
+                .do_string("return {BlueprintId = 'nfac', Categories = {'STRUCTURE', 'FACTORY'}, "
+                           "Physics = {MotionType = 'RULEUMT_None'}, "
+                           "Economy = {BuildableCategory = {'NAVAL TECH1', 'mex2'}}}")
+                .ok());
+    w.store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+    lua_pop(L, 1);
+    w.store.expose_to_lua(L);
+
+    REQUIRE(w.state
+                .do_string("__empty2 = EntityCategoryEmpty(categories.NAVAL)\n"
+                           "__list2 = EntityCategoryGetUnitList(categories.TECH1)\n")
+                .ok());
+    lua_getglobal(L, "__empty2");
+    CHECK(lua_toboolean(L, -1) == 0);
+    lua_getglobal(L, "__list2");
+    CHECK(luaL_getn(L, -1) == 3); // mex1, tank, boat
+    lua_pop(L, 2);
+
+    // Beat 0 (direct Lua fallback) vs beat >= 1 (precomputed build-info cache) must agree.
+    for (int phase = 0; phase < 2; ++phase) {
+        if (phase == 1) w.sim.tick();
+        CHECK(osc::sim::blueprint_can_build(L, "nfac", "boat"));
+        CHECK(osc::sim::blueprint_can_build(L, "nfac", "mex2"));
+        CHECK_FALSE(osc::sim::blueprint_can_build(L, "nfac", "tank"));
+        CHECK(osc::sim::blueprint_matches_buildable_category(L, "nfac", "boat"));
+        CHECK(osc::sim::blueprint_matches_buildable_category(L, "nfac", "mex2"));
+        CHECK_FALSE(osc::sim::blueprint_matches_buildable_category(L, "nfac", "tank"));
+        CHECK(osc::sim::blueprint_is_mobile(L, "boat"));
+        CHECK_FALSE(osc::sim::blueprint_is_mobile(L, "nfac"));
+        CHECK(osc::sim::blueprint_builds(L, "nfac"));
+        CHECK_FALSE(osc::sim::blueprint_builds(L, "boat"));
+    }
 }

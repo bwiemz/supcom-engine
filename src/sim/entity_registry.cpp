@@ -40,8 +40,7 @@ EntityId EntityRegistry::reserve_id(const Entity& e) {
 }
 
 EntityId EntityRegistry::live_id(u32 moho) const {
-    const auto it = live_by_moho_.find(moho);
-    return it == live_by_moho_.end() ? EntityId() : it->second;
+    return live_by_moho_.find_id(moho);
 }
 
 void EntityRegistry::update_id_pools() {
@@ -820,6 +819,72 @@ void EntityRegistry::units_in_radius_for_armies_impl(f32 x, f32 z, f32 radius, u
     if (out.size() > 1) {
         std::sort(out.begin(), out.end(),
                   [](const Entity* a, const Entity* b) { return a->entity_id() < b->entity_id(); });
+    }
+}
+
+void EntityRegistry::for_each_unit_in_radius_for_armies_impl(f32 x, f32 z, f32 radius,
+                                                             u32 army_mask, bool include_overflow,
+                                                             bool (*visit)(const Unit&, void*),
+                                                             void* ctx) const {
+    const f32 r2 = radius * radius;
+    if (!grid_initialized_) {
+        const Walking guard(walking_);
+        const size_t n = unit_order_.size();
+        for (size_t i = 0; i < n; ++i) {
+            Entity* e = unit_order_[i].entity;
+            if (!e || e->destroyed()) continue;
+            const i32 a = e->army();
+            const bool in_mask = (static_cast<u32>(a) < kTargetArmySlots)
+                                     ? (((army_mask >> static_cast<u32>(a)) & 1u) != 0)
+                                     : include_overflow;
+            if (!in_mask) continue;
+            const f32 dx = e->position().x - x;
+            const f32 dz = e->position().z - z;
+            if (dx * dx + dz * dz <= r2 && !visit(static_cast<const Unit&>(*e), ctx)) {
+                return;
+            }
+        }
+        return;
+    }
+    ensure_target_grid();
+    u32 mask = army_mask & active_target_armies_mask_;
+    const bool check_overflow = include_overflow && target_army_counts_[kTargetOverflowSlot] > 0;
+    if (mask == 0 && !check_overflow) {
+        return;
+    }
+    i32 cx_min = 0;
+    i32 cz_min = 0;
+    i32 cx_max = 0;
+    i32 cz_max = 0;
+    target_world_to_cell(x - radius, z - radius, cx_min, cz_min);
+    target_world_to_cell(x + radius, z + radius, cx_max, cz_max);
+    const auto scan_slot = [&](u32 slot) -> bool {
+        const auto& grid = target_cells_[slot];
+        for (i32 cz = cz_min; cz <= cz_max; ++cz) {
+            const size_t row = static_cast<size_t>(cz) * target_grid_width_;
+            for (i32 cx = cx_min; cx <= cx_max; ++cx) {
+                const auto& bucket = grid[row + static_cast<size_t>(cx)];
+                for (const TargetEntry& entry : bucket) {
+                    const f32 dx = entry.x - x;
+                    const f32 dz = entry.z - z;
+                    if (dx * dx + dz * dz <= r2) {
+                        const Unit& u = *entry.unit;
+                        if (!u.destroyed() && !visit(u, ctx)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    };
+    while (mask != 0) {
+        const u32 slot = static_cast<u32>(std::countr_zero(mask));
+        mask &= mask - 1;
+        if (!scan_slot(slot)) return;
+    }
+    if (check_overflow) {
+        (void)scan_slot(static_cast<u32>(kTargetOverflowSlot));
     }
 }
 
