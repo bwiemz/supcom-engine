@@ -6,6 +6,7 @@
 
 #include "core/types.hpp"
 #include "sim/entity_id.hpp"
+#include "sim/lua_keys.hpp"
 #include "sim/lua_sim.hpp"
 
 #include <string>
@@ -93,6 +94,33 @@ struct MethodEntry {
     const char* name;
     lua_CFunction func;
 };
+
+/// Pre-size a Lua table with `narr` array slots and `nrec` hash slots.
+inline void osc_createtable(lua_State* L, int narr, int nrec) {
+    lua_createtable(L, narr, nrec);
+}
+
+/// Push a 3-element vector table `{x, y, z}` with the shared vector metatable.
+void osc_pushvec3(lua_State* L, f32 x, f32 y, f32 z);
+
+/// Single-pass lookup of `_c_object`, `_c_sim_gen`, and `_c_unit` on table at `idx`.
+struct CObjectFields {
+    void* c_object = nullptr;
+    void* c_unit = nullptr;
+    u32 sim_gen = 0;
+    bool has_c_object = false; // true when _c_object is a lightuserdata (even if nullptr)
+    bool has_sim_gen = false;
+};
+
+/// Returns true if `idx` is a table and populates `out`.
+bool osc_get_cobject(lua_State* L, int idx, CObjectFields& out);
+
+/// Fast direct Table* lookup for callers that only need `_c_object` userdata.
+inline void* osc_rawget_cobject(lua_State* L, int idx) {
+    void* obj = nullptr;
+    const unsigned int flags = lua_get_cobject(L, idx, &obj, nullptr, nullptr);
+    return (flags & LUA_COBJECT_OBJ) != 0 ? obj : nullptr;
+}
 
 // lua/moho_bindings.cpp
 sim::Unit* check_unit(lua_State* L, int idx = 1);

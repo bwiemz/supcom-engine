@@ -15,6 +15,7 @@
 #include <fmt/format.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <limits>
 #include <map>
 #include <optional>
@@ -70,7 +71,9 @@ void set_registry_int(lua_State* L, const char* key, int v) {
 }
 
 /// 0-based army (-1 observer) -> Lua's 1-based (-1 stays).
-lua_Number to_lua_army(int army) { return army >= 0 ? army + 1 : -1; }
+lua_Number to_lua_army(int army) {
+    return army >= 0 ? army + 1 : -1;
+}
 
 /// Take (and clear) a focus request pending in `L`'s registry.
 bool take_focus_request(lua_State* L, int& requested, const char* key = kFocusArmyRequestKey) {
@@ -170,32 +173,218 @@ void apply_debug_selection(lua_State* sim_L, lua_State* ui_L,
     if (sim::SimState* sim = sim::get_sim(sim_L)) sim->set_debug_selection(std::move(ids));
 }
 
-/// Moho's Sim::Sync (0x00747B8x): with an army set by SetArmyStatsSyncArmy,
-/// its stats as the sim's Sync.__ArmyStats (Stats<CArmyStatItem>'s tree, by
-/// STAT_GetLuaTable), the tick on it. The engine keeps an army's stats as
-/// numbers by name: each is a Float, made in the names' order (Moho's in the
-/// order the game made them).
-void sync_army_stats(lua_State* sim_L) {
+/// Capture the sync army's stats into a flat C++ snapshot (zero Lua allocations
+/// in sim_L); deliver() builds Sync.__ArmyStats directly on ui_L.
+std::optional<SyncPacket::ArmyStatsSnapshot> capture_army_stats(lua_State* sim_L) {
     sim::SimState* sim = sim::get_sim(sim_L);
     const sim::ArmyBrain* brain = sim ? sim->get_army(sim->sync_army()) : nullptr;
-    if (!brain) return;
-    EngineStats tree;
-    const std::map<std::string, f64> stats(brain->stats().begin(), brain->stats().end());
-    for (const auto& [name, value] : stats) tree.set_float(name, static_cast<f32>(value));
-    const std::map<std::string, std::map<std::string, f64>> per_blueprint(
-        brain->all_blueprint_stats().begin(), brain->all_blueprint_stats().end());
-    for (const auto& [name, values] : per_blueprint) tree.item(name).blueprints = values;
-    lua_pushstring(sim_L, "Sync");
-    lua_rawget(sim_L, LUA_GLOBALSINDEX);
-    if (lua_istable(sim_L, -1)) {
-        lua_pushstring(sim_L, "__ArmyStats");
-        tree.push(sim_L);
-        lua_pushstring(sim_L, "Tick");
-        lua_pushnumber(sim_L, sim->tick_count());
-        lua_rawset(sim_L, -3);
-        lua_rawset(sim_L, -3);
+    if (!brain) return std::nullopt;
+
+    SyncPacket::ArmyStatsSnapshot snap;
+    snap.tick = sim->tick_count();
+    snap.floats.reserve(brain->stats().size());
+    for (const auto& [name, value] : brain->stats()) {
+        snap.floats.emplace_back(name, static_cast<f32>(value));
     }
-    lua_pop(sim_L, 1);
+    std::sort(snap.floats.begin(), snap.floats.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+
+    snap.blueprints.reserve(brain->all_blueprint_stats().size());
+    for (const auto& [name, values] : brain->all_blueprint_stats()) {
+        snap.blueprints.emplace_back(name, values);
+    }
+    std::sort(snap.blueprints.begin(), snap.blueprints.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    return snap;
+}
+
+/// Moho's Sim::Sync (0x00747B8x): build Sync.__ArmyStats directly onto the Sync
+/// table at the top of `ui_L` from the captured flat snapshot.
+void attach_army_stats(lua_State* ui_L, const SyncPacket::ArmyStatsSnapshot& snap) {
+    if (!lua_istable(ui_L, -1)) return;
+    EngineStats tree;
+    for (const auto& [name, value] : snap.floats) tree.set_float(name, value);
+    for (const auto& [name, values] : snap.blueprints) tree.item(name).blueprints = values;
+
+    lua_pushstring(ui_L, "__ArmyStats");
+    tree.push(ui_L);
+    lua_pushstring(ui_L, "Tick");
+    lua_pushnumber(ui_L, snap.tick);
+    lua_rawset(ui_L, -3);
+    lua_rawset(ui_L, -3);
+}
+
+/// Read Sync.FocusArmyChanged.new from the Sync table at `sync_idx` and convert
+/// Lua's 1-based army (-1 observer) into internal 0-based army (-1 observer).
+std::optional<i32> read_focus_army_changed(lua_State* L, int sync_idx) {
+    if (sync_idx < 0) sync_idx = lua_gettop(L) + sync_idx + 1;
+    if (!lua_istable(L, sync_idx)) return std::nullopt;
+    std::optional<i32> result;
+    lua_pushstring(L, "FocusArmyChanged");
+    lua_rawget(L, sync_idx);
+    if (lua_istable(L, -1)) {
+        lua_pushstring(L, "new");
+        lua_rawget(L, -2);
+        if (lua_isnumber(L, -1)) {
+            const int army = static_cast<int>(lua_tonumber(L, -1));
+            result = army > 0 ? army - 1 : -1;
+        }
+        lua_pop(L, 1);
+    }
+    lua_pop(L, 1);
+    return result;
+}
+
+constexpr int kMaxSyncCopyDepth = 64;
+
+bool is_plain_sync_key(lua_State* L, int idx) {
+    const int t = lua_type(L, idx);
+    return t == LUA_TNUMBER || t == LUA_TSTRING || t == LUA_TBOOLEAN;
+}
+
+bool is_plain_sync_value(lua_State* L, int idx) {
+    const int t = lua_type(L, idx);
+    return t == LUA_TNIL || t == LUA_TNUMBER || t == LUA_TSTRING || t == LUA_TBOOLEAN ||
+           t == LUA_TTABLE;
+}
+
+SyncPacket::Value pack_lua_value(lua_State* from, int idx, int depth, SyncPacket& pkt,
+                                 std::unordered_map<const void*, u32>& seen,
+                                 std::vector<SyncPacket::Entry>& scratch);
+
+SyncPacket::Value pack_lua_table(lua_State* from, int idx, int depth, SyncPacket& pkt,
+                                 std::unordered_map<const void*, u32>& seen,
+                                 std::vector<SyncPacket::Entry>& scratch) {
+    const void* ptr = lua_topointer(from, idx);
+    if (auto it = seen.find(ptr); it != seen.end()) {
+        pkt.tables[it->second].ref_count++;
+        return SyncPacket::Value::make_table(it->second);
+    }
+    const u32 table_id = static_cast<u32>(pkt.tables.size());
+    pkt.tables.push_back(SyncPacket::TableDesc{0u, 0u, 0u, 0u, 1u});
+    seen.emplace(ptr, table_id);
+
+    // Match core::copy_lua_value: past the depth cap, or without stack, stay empty.
+    if (depth >= kMaxSyncCopyDepth || !lua_checkstack(from, 4)) {
+        return SyncPacket::Value::make_table(table_id);
+    }
+
+    const size_t mark = scratch.size();
+    lua_pushnil(from);
+    while (lua_next(from, idx) != 0) {
+        const int v_idx = lua_gettop(from);
+        const int k_idx = v_idx - 1;
+        if (is_plain_sync_key(from, k_idx) && is_plain_sync_value(from, v_idx)) {
+            const SyncPacket::Value kv = pack_lua_value(from, k_idx, depth + 1, pkt, seen, scratch);
+            const SyncPacket::Value vv = pack_lua_value(from, v_idx, depth + 1, pkt, seen, scratch);
+            scratch.push_back({kv, vv});
+        }
+        lua_pop(from, 1); // value; key stays for lua_next
+    }
+
+    const u32 entry_count = static_cast<u32>(scratch.size() - mark);
+    u32 int_keys = 0;
+    u32 max_int_key = 0;
+    for (size_t i = mark; i < scratch.size(); ++i) {
+        const auto& k = scratch[i].key;
+        if (k.tag == SyncPacket::Tag::Number && k.num >= 1.0 && k.num <= 16777216.0) {
+            const auto ik = static_cast<u32>(k.num);
+            if (static_cast<double>(ik) == k.num) {
+                ++int_keys;
+                if (ik > max_int_key) max_int_key = ik;
+            }
+        }
+    }
+    const u32 array_count = (int_keys > 0 && max_int_key <= int_keys * 2u) ? max_int_key : 0u;
+    const u32 hash_count = (array_count > 0u) ? (entry_count - int_keys) : entry_count;
+
+    const u32 entry_offset = static_cast<u32>(pkt.entries.size());
+    if (entry_count > 0u) {
+        pkt.entries.insert(pkt.entries.end(), scratch.begin() + static_cast<std::ptrdiff_t>(mark),
+                           scratch.end());
+    }
+    scratch.resize(mark);
+
+    auto& desc = pkt.tables[table_id];
+    desc.entry_offset = entry_offset;
+    desc.entry_count = entry_count;
+    desc.array_count = array_count;
+    desc.hash_count = hash_count;
+    return SyncPacket::Value::make_table(table_id);
+}
+
+SyncPacket::Value pack_lua_value(lua_State* from, int idx, int depth, SyncPacket& pkt,
+                                 std::unordered_map<const void*, u32>& seen,
+                                 std::vector<SyncPacket::Entry>& scratch) {
+    switch (lua_type(from, idx)) {
+    case LUA_TNUMBER: return SyncPacket::Value::make_number(lua_tonumber(from, idx));
+    case LUA_TBOOLEAN: return SyncPacket::Value::make_bool(lua_toboolean(from, idx) != 0);
+    case LUA_TSTRING: {
+        const size_t n = lua_strlen(from, idx);
+        const char* s = lua_tostring(from, idx);
+        const u32 off = static_cast<u32>(pkt.strings.size());
+        if (n > 0 && s) {
+            pkt.strings.insert(pkt.strings.end(), s, s + n);
+        }
+        return SyncPacket::Value::make_string(off, static_cast<u32>(n));
+    }
+    case LUA_TTABLE: return pack_lua_table(from, idx, depth, pkt, seen, scratch);
+    default: return SyncPacket::Value::make_nil();
+    }
+}
+
+void unpack_lua_value(const SyncPacket& pkt, const SyncPacket::Value& v, lua_State* to,
+                      std::vector<int>& refs, std::vector<u32>& used_refs);
+
+void unpack_lua_table(const SyncPacket& pkt, u32 table_id, lua_State* to, std::vector<int>& refs,
+                      std::vector<u32>& used_refs) {
+    const SyncPacket::TableDesc& desc = pkt.tables[table_id];
+    if (desc.ref_count >= 2u && refs[table_id] != LUA_NOREF) {
+        lua_rawgeti(to, LUA_REGISTRYINDEX, refs[table_id]);
+        return;
+    }
+
+    lua_createtable(to, static_cast<int>(desc.array_count), static_cast<int>(desc.hash_count));
+    if (desc.ref_count >= 2u) {
+        lua_pushvalue(to, -1);
+        refs[table_id] = luaL_ref(to, LUA_REGISTRYINDEX);
+        used_refs.push_back(table_id);
+    }
+
+    if (desc.entry_count == 0u || !lua_checkstack(to, 4)) {
+        return;
+    }
+
+    const int dst = lua_gettop(to);
+    for (u32 i = 0; i < desc.entry_count; ++i) {
+        const SyncPacket::Entry& e = pkt.entries[desc.entry_offset + i];
+        if (e.key.tag == SyncPacket::Tag::Number && e.key.num >= 1.0 && e.key.num <= 2147483647.0) {
+            const int ik = static_cast<int>(e.key.num);
+            if (static_cast<double>(ik) == e.key.num) {
+                unpack_lua_value(pkt, e.val, to, refs, used_refs);
+                lua_rawseti(to, dst, ik);
+                continue;
+            }
+        }
+        unpack_lua_value(pkt, e.key, to, refs, used_refs);
+        unpack_lua_value(pkt, e.val, to, refs, used_refs);
+        lua_rawset(to, dst);
+    }
+}
+
+void unpack_lua_value(const SyncPacket& pkt, const SyncPacket::Value& v, lua_State* to,
+                      std::vector<int>& refs, std::vector<u32>& used_refs) {
+    switch (v.tag) {
+    case SyncPacket::Tag::Number: lua_pushdouble(to, v.num); return;
+    case SyncPacket::Tag::BoolFalse: lua_pushboolean(to, 0); return;
+    case SyncPacket::Tag::BoolTrue: lua_pushboolean(to, 1); return;
+    case SyncPacket::Tag::String:
+        lua_pushlstring(to, v.len > 0u ? (pkt.strings.data() + v.offset) : "", v.len);
+        return;
+    case SyncPacket::Tag::Table: unpack_lua_table(pkt, v.table_id, to, refs, used_refs); return;
+    case SyncPacket::Tag::Nil:
+    default: lua_pushnil(to); return;
+    }
 }
 
 void push_sim_sync(lua_State* sim_L) {
@@ -418,10 +607,38 @@ void set_focus_army(lua_State* sim_L, lua_State* ui_L, int army) {
     if (ui_L) set_registry_int(ui_L, "__osc_focus_army", army);
 }
 
-SyncQueue::SyncQueue() : packets_state_(lua_open()) {}
+SyncQueue::SyncQueue() = default;
 
-SyncQueue::~SyncQueue() {
-    lua_close(packets_state_);
+SyncQueue::~SyncQueue() = default;
+
+void SyncQueue::pack_sync_table(lua_State* sim_L, int sync_idx, SyncPacket& pkt) {
+    if (sync_idx < 0) sync_idx = lua_gettop(sim_L) + sync_idx + 1;
+    pack_seen_.clear();
+    pack_scratch_.clear();
+    pkt.focus_army_changed = read_focus_army_changed(sim_L, sync_idx);
+    pkt.root = pack_lua_value(sim_L, sync_idx, 0, pkt, pack_seen_, pack_scratch_);
+    pack_seen_.clear();
+    pack_scratch_.clear();
+}
+
+void SyncQueue::unpack_sync_table(const SyncPacket& pkt, lua_State* ui_L) {
+    if (unpack_refs_.size() < pkt.tables.size()) {
+        unpack_refs_.resize(pkt.tables.size(), LUA_NOREF);
+    }
+    struct UnrefGuard {
+        lua_State* L;
+        std::vector<int>& refs;
+        std::vector<u32>& used;
+        ~UnrefGuard() {
+            for (const u32 tid : used) {
+                luaL_unref(L, LUA_REGISTRYINDEX, refs[tid]);
+                refs[tid] = LUA_NOREF;
+            }
+            used.clear();
+        }
+    } guard{ui_L, unpack_refs_, unpack_used_refs_};
+
+    unpack_lua_value(pkt, pkt.root, ui_L, unpack_refs_, unpack_used_refs_);
 }
 
 void SyncQueue::queue(lua_State* sim_L, lua_State* ui_L) {
@@ -429,14 +646,26 @@ void SyncQueue::queue(lua_State* sim_L, lua_State* ui_L) {
         return;
     }
     apply_ui_filter(sim_L, ui_L);
-    sync_army_stats(sim_L);
+
+    SyncPacket pkt;
+    if (!free_packets_.empty()) {
+        pkt = std::move(free_packets_.back());
+        free_packets_.pop_back();
+        pkt.clear();
+    }
+
+    pkt.army_stats_tree = capture_army_stats(sim_L);
+
     push_sim_sync(sim_L);
-    copy_lua_value(sim_L, -1, packets_state_);
+    pack_sync_table(sim_L, -1, pkt);
     lua_pop(sim_L, 1);
-    packets_.push_back(luaL_ref(packets_state_, LUA_REGISTRYINDEX));
+
     sim::SimState* sim = sim::get_sim(sim_L);
-    print_lines_.push_back(sim ? sim->take_print_lines() : std::vector<std::string>{});
-    army_stats_.push_back(take_army_stats(sim_L, sim));
+    if (sim) {
+        pkt.print_lines = sim->take_print_lines();
+        pkt.xml_army_stats = take_army_stats(sim_L, sim);
+    }
+    packets_.push_back(std::move(pkt));
     call_global(sim_L, "ResetSyncTable", 0);
 }
 
@@ -468,55 +697,71 @@ std::string SyncQueue::deliver(lua_State* sim_L, lua_State* ui_L) {
         return {};
     }
     const bool queued = !packets_.empty();
-    lua_State* from = queued ? packets_state_ : sim_L;
     std::vector<std::string> print_lines;
     std::string army_stats;
+
     if (queued) {
-        lua_rawgeti(packets_state_, LUA_REGISTRYINDEX, packets_.front());
-        luaL_unref(packets_state_, LUA_REGISTRYINDEX, packets_.front());
+        SyncPacket pkt = std::move(packets_.front());
         packets_.pop_front();
-        print_lines = std::move(print_lines_.front());
-        print_lines_.pop_front();
-        army_stats = std::move(army_stats_.front());
-        army_stats_.pop_front();
+        print_lines = std::move(pkt.print_lines);
+        army_stats = std::move(pkt.xml_army_stats);
+
+        // A worker applies focus changes in the sim only. Publish the matching
+        // UI focus with this beat's Sync, after the worker has been collected.
+        if (pkt.focus_army_changed) {
+            set_registry_int(ui_L, "__osc_focus_army", *pkt.focus_army_changed);
+        }
+
+        // PreviousSync = Sync; Sync = unpacked beat's arena (with deferred __ArmyStats)
+        lua_pushstring(ui_L, "PreviousSync");
+        lua_pushstring(ui_L, "Sync");
+        lua_rawget(ui_L, LUA_GLOBALSINDEX);
+        lua_rawset(ui_L, LUA_GLOBALSINDEX);
+
+        lua_pushstring(ui_L, "Sync");
+        unpack_sync_table(pkt, ui_L);
+        if (pkt.army_stats_tree) {
+            attach_army_stats(ui_L, *pkt.army_stats_tree);
+        }
+        lua_rawset(ui_L, LUA_GLOBALSINDEX);
+
+        constexpr size_t kMaxPooledPackets = 8;
+        constexpr size_t kMaxRetainedBytes = 4u * 1024u * 1024u;
+        pkt.clear();
+        if (free_packets_.size() < kMaxPooledPackets &&
+            pkt.strings.capacity() <= kMaxRetainedBytes) {
+            free_packets_.push_back(std::move(pkt));
+        }
     } else {
         if (sim::SimState* sim = sim::get_sim(sim_L)) {
             print_lines = sim->take_print_lines();
             army_stats = take_army_stats(sim_L, sim);
         }
         apply_ui_filter(sim_L, ui_L);
-        sync_army_stats(sim_L);
+        const auto stats_snap = capture_army_stats(sim_L);
         push_sim_sync(sim_L);
-    }
 
-    // A worker applies focus changes in the sim only. Publish the matching
-    // UI focus with this beat's Sync, after the worker has been collected.
-    lua_pushstring(from, "FocusArmyChanged");
-    lua_rawget(from, -2);
-    if (lua_istable(from, -1)) {
-        lua_pushstring(from, "new");
-        lua_rawget(from, -2);
-        if (lua_isnumber(from, -1)) {
-            const int army = static_cast<int>(lua_tonumber(from, -1));
-            set_registry_int(ui_L, "__osc_focus_army", army > 0 ? army - 1 : -1);
+        if (const auto focus = read_focus_army_changed(sim_L, -1)) {
+            set_registry_int(ui_L, "__osc_focus_army", *focus);
         }
-        lua_pop(from, 1);
-    }
-    lua_pop(from, 1);
 
-    // PreviousSync = Sync; Sync = copy of the beat's
-    lua_pushstring(ui_L, "PreviousSync");
-    lua_pushstring(ui_L, "Sync");
-    lua_rawget(ui_L, LUA_GLOBALSINDEX);
-    lua_rawset(ui_L, LUA_GLOBALSINDEX);
-    lua_pushstring(ui_L, "Sync");
-    copy_lua_value(from, -1, ui_L);
-    lua_rawset(ui_L, LUA_GLOBALSINDEX);
-    lua_pop(from, 1);
+        // PreviousSync = Sync; Sync = copy of the beat's (with deferred __ArmyStats)
+        lua_pushstring(ui_L, "PreviousSync");
+        lua_pushstring(ui_L, "Sync");
+        lua_rawget(ui_L, LUA_GLOBALSINDEX);
+        lua_rawset(ui_L, LUA_GLOBALSINDEX);
 
-    if (!queued) {
+        lua_pushstring(ui_L, "Sync");
+        copy_lua_value(sim_L, -1, ui_L);
+        if (stats_snap) {
+            attach_army_stats(ui_L, *stats_snap);
+        }
+        lua_rawset(ui_L, LUA_GLOBALSINDEX);
+        lua_pop(sim_L, 1);
+
         call_global(sim_L, "ResetSyncTable", 0);
     }
+
     call_global(ui_L, "OnSync", 0);
     for (const std::string& line : print_lines) {
         core::console_print(ui_L, line);
@@ -525,12 +770,7 @@ std::string SyncQueue::deliver(lua_State* sim_L, lua_State* ui_L) {
 }
 
 void SyncQueue::clear() {
-    for (const int ref : packets_) {
-        luaL_unref(packets_state_, LUA_REGISTRYINDEX, ref);
-    }
     packets_.clear();
-    print_lines_.clear();
-    army_stats_.clear();
     ui_request_.reset();
     ui_selection_.reset();
 }

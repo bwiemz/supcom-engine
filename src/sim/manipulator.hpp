@@ -25,22 +25,37 @@ struct SCAData;
 class Manipulator : public Waitable {
     friend struct StateIO; // snapshots (state_io.hpp)
 public:
+    enum class Kind : u8 {
+        Rotate = 1,
+        Anim,
+        Slide,
+        Aim,
+        Slaver,
+        CollisionDetector,
+        FootPlant,
+        Storage,
+        Thrust,
+        BoneEntity,
+    };
+
     ~Manipulator() override = default;
+
+    Kind kind() const { return kind_; }
 
     Unit* owner() const { return owner_; }
     void set_owner(Unit* u) { owner_ = u; }
 
     i32 bone_index() const { return bone_index_; }
-    void set_bone_index(i32 b) { bone_index_ = b; }
+    void set_bone_index(i32 b);
 
     i32 precedence() const { return precedence_; }
-    void set_precedence(i32 p) { precedence_ = p; }
+    void set_precedence(i32 p);
 
     bool enabled() const { return enabled_; }
-    void set_enabled(bool e) { enabled_ = e; }
+    void set_enabled(bool e);
 
     bool is_destroyed() const { return destroyed_; }
-    void mark_destroyed() { destroyed_ = true; }
+    void mark_destroyed();
 
     /// Registry ref to this manipulator's Lua table (LUA_NOREF if none).
     /// Whoever frees the manipulator nulls that table's _c_object first
@@ -66,6 +81,10 @@ public:
     bool is_cancelled() const override { return destroyed_; }
 
 protected:
+    explicit Manipulator(Kind k) : kind_(k) {}
+    void mark_owner_pose_dirty();
+
+    Kind kind_;
     Unit* owner_ = nullptr;
     i32 bone_index_ = 0;
     i32 precedence_ = 0;
@@ -80,10 +99,12 @@ protected:
 class RotateManipulator : public Manipulator {
     friend struct StateIO; // snapshots (state_io.hpp)
 public:
+    RotateManipulator() : Manipulator(Kind::Rotate) {}
+
     void tick(f32 dt) override;
     bool is_at_goal() const override;
 
-    void set_axis(char a) { axis_ = a; }
+    void set_axis(char a);
     char axis() const { return axis_; }
 
     void set_goal(f32 angle);
@@ -91,7 +112,7 @@ public:
     void set_speed(f32 speed) { speed_ = speed; }
     void set_target_speed(f32 speed) { target_speed_ = speed; }
     void set_accel(f32 accel) { accel_ = accel; }
-    void set_current_angle(f32 angle) { current_angle_ = angle; }
+    void set_current_angle(f32 angle);
     f32 current_angle() const { return current_angle_; }
     void set_spin_down(bool sd) { spin_down_ = sd; }
     bool has_goal() const { return has_goal_; }
@@ -115,6 +136,8 @@ private:
 class AnimManipulator : public Manipulator {
     friend struct StateIO; // snapshots (state_io.hpp)
 public:
+    AnimManipulator() : Manipulator(Kind::Anim) {}
+
     void tick(f32 dt) override;
     bool is_at_goal() const override;
 
@@ -143,7 +166,7 @@ public:
     bool is_bone_enabled(i32 scm_idx) const;
 
     /// Set cross-fade blend duration for animation transitions.
-    void set_blend_time(f32 seconds) { blend_time_ = seconds; }
+    void set_blend_time(f32 seconds);
     f32 blend_time() const { return blend_time_; }
 
     /// Set the animated bones' transforms (relative to their parents) for
@@ -185,6 +208,8 @@ private:
 class SlideManipulator : public Manipulator {
     friend struct StateIO; // snapshots (state_io.hpp)
 public:
+    SlideManipulator() : Manipulator(Kind::Slide) {}
+
     void tick(f32 dt) override;
     bool is_at_goal() const override;
 
@@ -211,6 +236,8 @@ private:
 class AimManipulator : public Manipulator {
     friend struct StateIO; // snapshots (state_io.hpp)
 public:
+    AimManipulator() : Manipulator(Kind::Aim) {}
+
     /// Turn heading and pitch toward the target at the arc's slew speeds,
     /// within its limits; with no target, return to rest after the reset
     /// time. On target within the tolerance the weapon gave.
@@ -231,8 +258,8 @@ public:
     void set_reset_pose_ticks(i32 t) { reset_pose_ticks_ = t; }
     void set_aim_heading_offset(f32 o) { aim_heading_offset_ = o; }
 
-    void set_yaw_bone(i32 b) { yaw_bone_ = b; }
-    void set_pitch_bone(i32 b) { pitch_bone_ = b; }
+    void set_yaw_bone(i32 b);
+    void set_pitch_bone(i32 b);
     void set_muzzle_bone(i32 b) { muzzle_bone_ = b; }
 
     /// The weapon (index within its unit) this controller aims for, and the
@@ -262,10 +289,10 @@ public:
     /// target, so after its reset time it turns back to straight ahead
     /// (Moho's CAimManipulator::ManipulatorUpdate); without, a disabled one
     /// isn't run.
-    void set_aims_straight_on_disable(bool b) { aims_straight_on_disable_ = b; }
+    void set_aims_straight_on_disable(bool b);
     bool aims_straight_on_disable() const { return aims_straight_on_disable_; }
     /// CreateBuilderArmController's: the unit's build orders aim it
-    void set_builder_arm(bool b) { builder_arm_ = b; }
+    void set_builder_arm(bool b);
     bool builder_arm() const { return builder_arm_; }
     bool tracking() const { return tracking_; }
     /// A build arm's tracking before this tick's pose turned it.
@@ -328,14 +355,16 @@ private:
 class SlaverManipulator : public Manipulator {
     friend struct StateIO; // snapshots (state_io.hpp)
 public:
+    SlaverManipulator() : Manipulator(Kind::Slaver) {}
+
     /// Moho reads the master from CAniActor's prior pose.
     void tick(f32 dt) override;
     bool is_at_goal() const override { return at_goal_; }
     void apply_pose(PoseLocals& pose) override { pose.rotate(slave_bone_, current_); }
     void after_pose(const PoseLocals& pose) override;
 
-    void set_slave_bone(i32 b) { slave_bone_ = b; }
-    void set_master_bone(i32 b) { master_bone_ = b; }
+    void set_slave_bone(i32 b);
+    void set_master_bone(i32 b);
     i32 slave_bone() const { return slave_bone_; }
     i32 master_bone() const { return master_bone_; }
     void set_max_rate(f32 degrees_per_second);
@@ -363,6 +392,8 @@ private:
 class CollisionDetectorManipulator : public Manipulator {
     friend struct StateIO; // snapshots (state_io.hpp)
 public:
+    CollisionDetectorManipulator() : Manipulator(Kind::CollisionDetector) {}
+
     /// The height in the unit's frame a bone collides below.
     static constexpr f32 kFootHeight = 0.1f;
 
@@ -397,6 +428,8 @@ private:
 class FootPlantManipulator : public Manipulator {
     friend struct StateIO; // snapshots (state_io.hpp)
 public:
+    FootPlantManipulator() : Manipulator(Kind::FootPlant) {}
+
     void tick(f32 /*dt*/) override {} // IK deferred
     bool is_at_goal() const override { return true; }
 
@@ -424,7 +457,8 @@ public:
     /// `empty` and `full`: the bone's offset, in its own frame, at empty and
     /// at full storage. It starts at `empty`.
     StorageManipulator(SimState* sim, bool mass, const Vector3& empty, const Vector3& full)
-        : sim_(sim), mass_(mass), empty_(empty), full_(full), current_(empty) {}
+        : Manipulator(Kind::Storage), sim_(sim), mass_(mass), empty_(empty), full_(full),
+          current_(empty) {}
 
     /// A tenth of the way toward the offset for the army's stored fraction,
     /// each tick, as Moho's CStorageManipulator eases it; held while the
@@ -450,7 +484,8 @@ class BoneEntityManipulator : public Manipulator {
     friend struct StateIO; // snapshots (state_io.hpp)
 public:
     BoneEntityManipulator(SimState* sim, EntityId target_id, i32 target_bone)
-        : sim_(sim), target_id_(target_id), target_bone_(target_bone) {}
+        : Manipulator(Kind::BoneEntity), sim_(sim), target_id_(target_id),
+          target_bone_(target_bone) {}
 
     void tick(f32 /*dt*/) override {}
     bool is_at_goal() const override { return true; }
@@ -470,6 +505,8 @@ private:
 class ThrustManipulator : public Manipulator {
     friend struct StateIO; // snapshots (state_io.hpp)
 public:
+    ThrustManipulator() : Manipulator(Kind::Thrust) {}
+
     /// `rest`: the bone's forward (+Z) in its bind pose, relative to its parent.
     void set_rest(const Vector3& rest);
     void set_thrusting_param(const Vector3& cap_min, const Vector3& cap_max, f32 turn_force_mult,

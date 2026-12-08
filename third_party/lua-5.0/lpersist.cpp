@@ -47,7 +47,7 @@
 namespace {
 
 constexpr char kMagic[8] = {'O', 'S', 'C', 'L', 'U', 'A', '5', '0'};
-constexpr std::uint32_t kVersion = 1;
+constexpr std::uint32_t kVersion = 2;
 
 // What an object is, in the stream.
 enum Kind : std::uint8_t {
@@ -228,6 +228,8 @@ class Persister {
     visit(gt(L_));
     for (int i = 0; i <= NUM_TAGS; ++i)
       if (g_->mt[i] != nullptr) add(valtogco(g_->mt[i]));
+    if (g_->vector_mt != nullptr) add(valtogco(g_->vector_mt));
+    if (g_->category_mt != nullptr) add(valtogco(g_->category_mt));
     for (int i = 0; i < g_->nfrozenroots; ++i) add(valtogco(g_->frozenroots[i]));
     // Walk until nothing new appears: values reached through upvalues left
     // open on threads the walk doesn't reach join late.
@@ -253,17 +255,26 @@ class Persister {
     value(registry(L_));
     value(gt(L_));
     for (int i = 0; i <= NUM_TAGS; ++i) object(g_->mt[i] ? valtogco(g_->mt[i]) : nullptr);
+    object(g_->vector_mt ? valtogco(g_->vector_mt) : nullptr);
+    object(g_->category_mt ? valtogco(g_->category_mt) : nullptr);
     w_.u32(static_cast<std::uint32_t>(g_->nfrozenroots));
     for (int i = 0; i < g_->nfrozenroots; ++i) object(valtogco(g_->frozenroots[i]));
     return err_;
   }
 
  private:
-  // Every interned string: a removed key's string is written only if it
-  // is still one of them (otherwise its memory is gone).
+  // Every live interned string: a removed key's string is written only if it
+  // is still alive (dead-but-unswept strings from a lazy sweep are skipped so
+  // a save mid-sweep matches a post-sweep save bit for bit).
   void collect_strings() {
-    for (int i = 0; i < g_->strt.size; ++i)
-      for (GCObject *o = g_->strt.hash[i]; o != nullptr; o = o->gch.next) strings_.insert(o);
+    const lu_byte deadwhite = otherwhite(g_);
+    const bool sweeping = g_->sweepstr_active != 0;
+    for (int i = 0; i < g_->strt.size; ++i) {
+      for (GCObject *o = g_->strt.hash[i]; o != nullptr; o = o->gch.next) {
+        if (sweeping && o->gch.marked == deadwhite) continue;
+        strings_.insert(o);
+      }
+    }
   }
 
   void add(GCObject *o) {
@@ -410,6 +421,7 @@ class Persister {
         Closure *cl = gcotocl(o);
         w_.u8(cl->c.isC ? K_CCLOSURE : K_LCLOSURE);
         w_.u8(cl->c.nupvalues);
+        if (cl->c.isC) w_.u8((cl->c.marked & (1 << FROZENBIT)) ? F_FROZEN : 0);
         break;
       }
       case LUA_TPROTO: {
@@ -421,6 +433,7 @@ class Persister {
         w_.i32(p->sizelineinfo);
         w_.i32(p->sizelocvars);
         w_.i32(p->sizeupvalues);
+        w_.u8((p->marked & (1 << FROZENBIT)) ? F_FROZEN : 0);
         break;
       }
       case LUA_TUPVAL:
@@ -685,6 +698,8 @@ class Unpersister {
     }
 
     TObject reg, globals;
+    setnilvalue(&reg);
+    setnilvalue(&globals);
     value(&reg);
     value(&globals);
     Table *mt[NUM_TAGS + 1];
@@ -692,6 +707,10 @@ class Unpersister {
       GCObject *o = object(K_TABLE);
       mt[i] = o ? gcotoh(o) : nullptr;
     }
+    GCObject *vec_mt_obj = object(K_TABLE);
+    Table *vec_mt = vec_mt_obj ? gcotoh(vec_mt_obj) : nullptr;
+    GCObject *cat_mt_obj = object(K_TABLE);
+    Table *cat_mt = cat_mt_obj ? gcotoh(cat_mt_obj) : nullptr;
     const std::uint32_t nroots = r_.u32();
     if (nroots > count) return fail("a malformed Lua snapshot");
     std::vector<Table *> frozen_roots(nroots);
@@ -701,6 +720,7 @@ class Unpersister {
         return fail("a frozen root that is no frozen table");
       t = gcotoh(objs_[n - 1].o);
     }
+    if (!err.empty()) return;
     if (!r_.ok() || !r_.at_end()) return fail("a malformed Lua snapshot");
     if (!ttistable(&reg) || !ttistable(&globals)) return fail("a snapshot without its registry");
 
@@ -709,15 +729,29 @@ class Unpersister {
     setobj(registry(L_), &reg);
     setobj(gt(L_), &globals);
     for (int i = 0; i <= NUM_TAGS; ++i) g_->mt[i] = mt[i];
+    g_->vector_mt = vec_mt;
+    g_->category_mt = cat_mt;
+    g_->gc_epoch++;
+    g_->category_write_epoch++;
     committed = true;
     L_->top = L_->base;
     thaw();
+    // Finish any pending lazy sweep of the old heap before marking the new heap
+    // so `currentwhite` is stable when we pre-mark loaded strings for the flip.
+    luaC_endsweep(L_);
     // Collect the old heap, all of it now. The new one is marked
     // beforehand, so the collector neither walks it nor clears its weak
     // tables: they keep what the saved game's held until its next
-    // collection. The collection leaves the threshold as the saved state's
-    // mode has it.
-    for (const Created &c : objs_) c.o->gch.marked |= 1;
+    // collection. Loaded strings get `otherwhite(g_)` so they match the new
+    // `currentwhite` after luaC_collectgarbage flips it.
+    const lu_byte next_white = otherwhite(g_);
+    for (const Created &c : objs_) {
+      if (c.kind == K_STRING) {
+        if (!(c.o->gch.marked & STR_FIXED)) c.o->gch.marked = next_white;
+      } else {
+        c.o->gch.marked |= 1;
+      }
+    }
     // The old heap's userdata go without their finalizers: those would run
     // the old heap's code against the new registry.
     for (GCObject *o = g_->rootudata; o != nullptr; o = o->gch.next)
@@ -734,7 +768,7 @@ class Unpersister {
     if (err.empty()) err = what;
   }
 
-  // The old heap's frozen tables are garbage like the rest of it: back on
+  // The old heap's frozen objects are garbage like the rest of it: back on
   // `rootgc', no longer marked, for the collection to free. (The strings
   // they fixed stay: a state's own -- reserved words, metamethod names --
   // are fixed too, and must stay so.)
@@ -756,14 +790,33 @@ class Unpersister {
   // fixed, on `frozengc', its strings fixed, and its frozen roots in order.
   void freeze(const std::vector<Table *> &roots) {
     for (const Created &c : objs_) {
-      if (c.kind == K_TABLE && (c.flags & F_FROZEN))
+      if (c.kind == K_TABLE && (c.flags & F_FROZEN)) {
         c.o->gch.marked |= static_cast<lu_byte>((1 << FROZENBIT) | (1 << 4));
-      else if (c.kind == K_STRING && (c.flags & F_FIXED))
+      } else if (c.kind == K_CCLOSURE && c.a == 0 && (c.flags & F_FROZEN)) {
+        c.o->gch.marked |= static_cast<lu_byte>((1 << FROZENBIT) | (1 << 4));
+      } else if (c.kind == K_PROTO && (c.flags & F_FROZEN)) {
+        std::vector<Proto *> stack = {gcotop(c.o)};
+        while (!stack.empty()) {
+          Proto *p = stack.back();
+          stack.pop_back();
+          if (p == nullptr || isfrozen(p)) continue;
+          p->marked |= static_cast<lu_byte>((1 << FROZENBIT) | (1 << 4));
+          if (p->source != nullptr) luaS_fix(p->source);
+          for (int i = 0; i < p->sizek; ++i)
+            if (ttisstring(p->k + i)) luaS_fix(tsvalue(p->k + i));
+          for (int i = 0; i < p->sizelocvars; ++i)
+            if (p->locvars[i].varname != nullptr) luaS_fix(p->locvars[i].varname);
+          for (int i = 0; i < p->sizeupvalues; ++i)
+            if (p->upvalues[i] != nullptr) luaS_fix(p->upvalues[i]);
+          for (int i = 0; i < p->sizep; ++i) stack.push_back(p->p[i]);
+        }
+      } else if (c.kind == K_STRING && (c.flags & F_FIXED)) {
         luaS_fix(gcotots(c.o));
+      }
     }
     for (GCObject **p = &g_->rootgc; *p != nullptr;) {
       GCObject *o = *p;
-      if (o->gch.tt == LUA_TTABLE && (o->gch.marked & (1 << FROZENBIT))) {
+      if (o->gch.marked & (1 << FROZENBIT)) {
         *p = o->gch.next;
         o->gch.next = g_->frozengc;
         g_->frozengc = o;
@@ -809,6 +862,8 @@ class Unpersister {
       }
       case K_CCLOSURE: {
         const int n = r_.u8();
+        c.flags = r_.u8();
+        if ((c.flags & F_FROZEN) && n != 0) return fail("a frozen C closure with upvalues");
         Closure *cl = luaF_newCclosure(L_, n);
         cl->c.f = &anchor;
         for (int i = 0; i < n; ++i) setnilvalue(&cl->c.upvalue[i]);
@@ -819,6 +874,7 @@ class Unpersister {
       case K_PROTO: {
         Proto *p = luaF_newproto(L_);
         const std::int32_t sizes[6] = {r_.i32(), r_.i32(), r_.i32(), r_.i32(), r_.i32(), r_.i32()};
+        c.flags = r_.u8();
         // Each array's contents follow: at least this many bytes an entry
         const std::size_t bytes[6] = {1, sizeof(Instruction), 4, sizeof(int), 12, 4};
         for (int i = 0; i < 6; ++i)
@@ -889,6 +945,7 @@ class Unpersister {
   }
 
   void value(TObject *o) {
+    setnilvalue(o);
     switch (r_.u8()) {
       case T_NIL: setnilvalue(o); return;
       case T_FALSE: setbvalue(o, 0); return;
@@ -939,6 +996,7 @@ class Unpersister {
         if (p == nullptr) return fail("a closure without its prototype");
         cl->l.p = gcotop(p);
         value(&cl->l.g);
+        if (!ttistable(&cl->l.g)) return fail("a closure without its globals table");
         for (int i = 0; i < c.a; ++i) {
           GCObject *uv = object(K_UPVAL);
           if (uv == nullptr) return fail("a closure without an upvalue");
@@ -1047,7 +1105,8 @@ class Unpersister {
         TObject k, v;
         value(&k);
         value(&v);
-        if (ttisnil(&k)) return fail("a nil table key");
+        if (!err.empty()) return;
+        if (ttisnil(&k) || ttype(&k) == LUA_TNONE) return fail("a nil table key");
         setobj(luaH_set(L_, h, &k), &v);
       }
       if (sizenode(h) != size) return fail("a table that grew as it was filled");

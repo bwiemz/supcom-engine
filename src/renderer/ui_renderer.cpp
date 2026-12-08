@@ -16,8 +16,9 @@
 #include <utility>
 
 extern "C" {
-#include <lua.h>
 #include <lauxlib.h>
+#include <lhost.h>
+#include <lua.h>
 }
 
 namespace osc::renderer {
@@ -34,7 +35,10 @@ ClipRect ClipRect::intersect(const ClipRect& a, const ClipRect& b) {
 }
 
 void UIRenderer::init(VkDevice device, VmaAllocator allocator) {
-    // Create persistently-mapped instance buffer for UI quads
+    (void)device;
+    allocator_ = allocator;
+    warned_full_ = false;
+    // Create persistently-mapped instance buffer for UI quads (grows dynamically if exceeded).
     VkBufferCreateInfo buf_info{};
     buf_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     buf_info.size = sizeof(UIInstance) * MAX_UI_QUADS;
@@ -55,7 +59,63 @@ void UIRenderer::init(VkDevice device, VmaAllocator allocator) {
             return;
         }
         instance_mapped_[i] = result_info.pMappedData;
+        instance_capacity_[i] = MAX_UI_QUADS;
     }
+}
+
+bool UIRenderer::ensure_instance_capacity(u32 needed) {
+    if (needed <= instance_capacity_[fi_] && instance_mapped_[fi_] != nullptr) {
+        return true;
+    }
+    if (allocator_ == VK_NULL_HANDLE) {
+        return false;
+    }
+
+    u32 capacity = std::max(instance_capacity_[fi_], MAX_UI_QUADS);
+    while (capacity < needed) {
+        const u32 doubled = capacity * 2u;
+        if (doubled <= capacity) {
+            capacity = needed;
+            break;
+        }
+        capacity = doubled;
+    }
+
+    VkBufferCreateInfo buf_info{};
+    buf_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    buf_info.size = static_cast<VkDeviceSize>(sizeof(UIInstance)) * capacity;
+    buf_info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+
+    VmaAllocationCreateInfo alloc_info{};
+    alloc_info.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
+    alloc_info.flags =
+        VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    alloc_info.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+    AllocatedBuffer grown{};
+    VmaAllocationInfo result_info{};
+    if (vmaCreateBuffer(allocator_, &buf_info, &alloc_info, &grown.buffer, &grown.allocation,
+                        &result_info) == VK_SUCCESS &&
+        result_info.pMappedData != nullptr) {
+        // Safe to destroy the slot's previous buffer: its prior frame fence was
+        // waited on before this slot's update()/reuse_frame() ran.
+        if (instance_buf_[fi_].buffer) {
+            vmaDestroyBuffer(allocator_, instance_buf_[fi_].buffer, instance_buf_[fi_].allocation);
+        }
+        instance_buf_[fi_] = grown;
+        instance_mapped_[fi_] = result_info.pMappedData;
+        instance_capacity_[fi_] = capacity;
+        return true;
+    }
+    if (grown.buffer) {
+        vmaDestroyBuffer(allocator_, grown.buffer, grown.allocation);
+    }
+    if (!warned_full_) {
+        spdlog::warn("UIRenderer: frame needs {} quads, but buffer holds {}; the rest go undrawn",
+                     needed, instance_capacity_[fi_]);
+        warned_full_ = true;
+    }
+    return false;
 }
 
 void UIRenderer::argb_to_rgba(u32 argb, f32 out[4]) {
@@ -147,8 +207,6 @@ void UIRenderer::emit_text_quads(ui::UIControl* ctrl, FontCache& font_cache,
     const GlyphRaster raster = glyph_raster(font_cache, *ctrl, *atlas, scale_);
     // Emit one quad per glyph
     for (size_t i = 0; i < text.size();) {
-        if (quad_count_ >= MAX_UI_QUADS) break;
-
         const u32 codepoint = next_codepoint(text, i);
         auto git = atlas->glyphs.find(codepoint);
         if (git == atlas->glyphs.end()) {
@@ -191,22 +249,18 @@ void UIRenderer::emit_text_quads(ui::UIControl* ctrl, FontCache& font_cache,
 
             // Drop shadow
             if (ctrl->drop_shadow()) {
-                if (quad_count_ < MAX_UI_QUADS) {
-                    QuadEntry shadow = entry;
-                    shadow.inst.rect[0] += 1.0f;
-                    shadow.inst.rect[1] += 1.0f;
-                    shadow.inst.color[0] = 0.0f;
-                    shadow.inst.color[1] = 0.0f;
-                    shadow.inst.color[2] = 0.0f;
-                    shadow.inst.color[3] = color[3] * 0.7f;
-                    shadow.depth = depth + 0.005f; // shadow behind text
-                    quads_.push_back(shadow);
-                    quad_count_++;
-                }
+                QuadEntry shadow = entry;
+                shadow.inst.rect[0] += 1.0f;
+                shadow.inst.rect[1] += 1.0f;
+                shadow.inst.color[0] = 0.0f;
+                shadow.inst.color[1] = 0.0f;
+                shadow.inst.color[2] = 0.0f;
+                shadow.inst.color[3] = color[3] * 0.7f;
+                shadow.depth = depth + 0.005f; // shadow behind text
+                quads_.push_back(shadow);
             }
 
             quads_.push_back(entry);
-            quad_count_++;
         }
 
         cursor_x += gi.x_advance;
@@ -221,7 +275,7 @@ void UIRenderer::emit_edit_quads(ui::UIControl* ctrl, TextureCache& tex_cache,
     f32 full_uv[4] = {0.0f, 0.0f, 1.0f, 1.0f};
 
     // 1. Background rect
-    if (ctrl->bg_visible() && quad_count_ < MAX_UI_QUADS) {
+    if (ctrl->bg_visible()) {
         QuadEntry bg{};
         bg.texture_ds = tex_cache.fallback_descriptor();
         bg.clip = clip;
@@ -232,7 +286,6 @@ void UIRenderer::emit_edit_quads(ui::UIControl* ctrl, TextureCache& tex_cache,
         argb_to_rgba(ctrl->background_color(), bg.inst.color);
         bg.inst.color[3] *= alpha;
         quads_.push_back(bg);
-        quad_count_++;
     }
 
     // 2. Text content (uses foreground color)
@@ -246,8 +299,7 @@ void UIRenderer::emit_edit_quads(ui::UIControl* ctrl, TextureCache& tex_cache,
     }
 
     // 3. Caret (blinking vertical line): only the focused Edit's, as Moho's
-    if (ctrl->has_keyboard_focus() && ctrl->caret_visible() && ctrl->input_enabled() &&
-        quad_count_ < MAX_UI_QUADS) {
+    if (ctrl->has_keyboard_focus() && ctrl->caret_visible() && ctrl->input_enabled()) {
         const FontAtlas* atlas = font_cache.get(ctrl->font_family(),
                                                  ctrl->font_pointsize());
         f32 caret_x = left + 2.0f; // small left padding
@@ -280,7 +332,6 @@ void UIRenderer::emit_edit_quads(ui::UIControl* ctrl, TextureCache& tex_cache,
         argb_to_rgba(ctrl->caret_color(), caret.inst.color);
         caret.inst.color[3] = ctrl->caret_alpha() * alpha;
         quads_.push_back(caret);
-        quad_count_++;
     }
 }
 
@@ -305,7 +356,7 @@ void UIRenderer::emit_itemlist_quads(ui::UIControl* ctrl,
                             static_cast<i32>(items.size()));
 
     // Background
-    if (quad_count_ < MAX_UI_QUADS) {
+    {
         QuadEntry bg{};
         bg.texture_ds = tex_cache.fallback_descriptor();
         bg.clip = clip;
@@ -316,27 +367,25 @@ void UIRenderer::emit_itemlist_quads(ui::UIControl* ctrl,
         argb_to_rgba(ctrl->item_bg_color(), bg.inst.color);
         bg.inst.color[3] *= alpha;
         quads_.push_back(bg);
-        quad_count_++;
     }
 
-    for (i32 i = scroll_top; i < end_row && quad_count_ < MAX_UI_QUADS; i++) {
+    for (i32 i = scroll_top; i < end_row; i++) {
         f32 row_y = top + static_cast<f32>(i - scroll_top) * row_height;
 
         const ui::ItemRowColors colors = ui::item_list_row_colors(*ctrl, i);
         if (colors.has_bg) {
-            if (quad_count_ < MAX_UI_QUADS) {
-                QuadEntry sel{};
-                sel.texture_ds = tex_cache.fallback_descriptor();
-                sel.clip = clip;
-                sel.depth = depth;
-                sel.inst.rect[0] = left; sel.inst.rect[1] = row_y;
-                sel.inst.rect[2] = width; sel.inst.rect[3] = row_height;
-                std::memcpy(sel.inst.uv, full_uv, sizeof(full_uv));
-                argb_to_rgba(colors.bg, sel.inst.color);
-                sel.inst.color[3] *= alpha;
-                quads_.push_back(sel);
-                quad_count_++;
-            }
+            QuadEntry sel{};
+            sel.texture_ds = tex_cache.fallback_descriptor();
+            sel.clip = clip;
+            sel.depth = depth;
+            sel.inst.rect[0] = left;
+            sel.inst.rect[1] = row_y;
+            sel.inst.rect[2] = width;
+            sel.inst.rect[3] = row_height;
+            std::memcpy(sel.inst.uv, full_uv, sizeof(full_uv));
+            argb_to_rgba(colors.bg, sel.inst.color);
+            sel.inst.color[3] *= alpha;
+            quads_.push_back(sel);
         }
 
         // Row text — emit glyphs directly
@@ -351,7 +400,6 @@ void UIRenderer::emit_itemlist_quads(ui::UIControl* ctrl,
             const GlyphRaster raster = glyph_raster(font_cache, *ctrl, *atlas, scale_);
 
             for (size_t at = 0; at < items[i].size();) {
-                if (quad_count_ >= MAX_UI_QUADS) break;
                 const u32 codepoint = next_codepoint(items[i], at);
                 auto git = atlas->glyphs.find(codepoint);
                 if (git == atlas->glyphs.end()) {
@@ -384,7 +432,6 @@ void UIRenderer::emit_itemlist_quads(ui::UIControl* ctrl,
                     glyph.inst.uv[3] = rg->v1;
                     std::memcpy(glyph.inst.color, color, sizeof(color));
                     quads_.push_back(glyph);
-                    quad_count_++;
                 }
                 cursor_x += gi.x_advance;
             }
@@ -402,7 +449,7 @@ void UIRenderer::emit_scrollbar_quads(lua_State* L, ui::UIControl* ctrl,
     bool is_vert = (ctrl->scroll_axis() == "Vert");
 
     // Background texture
-    if (!ctrl->sb_bg_texture().empty() && quad_count_ < MAX_UI_QUADS) {
+    if (!ctrl->sb_bg_texture().empty()) {
         const GPUTexture* tex = tex_cache.get(ctrl->sb_bg_texture());
         if (tex) {
             QuadEntry bg{};
@@ -414,7 +461,6 @@ void UIRenderer::emit_scrollbar_quads(lua_State* L, ui::UIControl* ctrl,
             std::memcpy(bg.inst.uv, full_uv, sizeof(full_uv));
             std::memcpy(bg.inst.color, white, sizeof(white));
             quads_.push_back(bg);
-            quad_count_++;
         }
     }
 
@@ -435,7 +481,7 @@ void UIRenderer::emit_scrollbar_quads(lua_State* L, ui::UIControl* ctrl,
     ctrl->set_drawn_thumb(span.start, span.length);
 
     const auto emit = [&](const GPUTexture* tex, f32 from, f32 length) {
-        if (!tex || length <= 0 || quad_count_ >= MAX_UI_QUADS) {
+        if (!tex || length <= 0) {
             return;
         }
         QuadEntry quad{};
@@ -456,7 +502,6 @@ void UIRenderer::emit_scrollbar_quads(lua_State* L, ui::UIControl* ctrl,
         std::memcpy(quad.inst.uv, full_uv, sizeof(full_uv));
         std::memcpy(quad.inst.color, white, sizeof(white));
         quads_.push_back(quad);
-        quad_count_++;
     };
     emit(cap_top, span.start, top_len);
     emit(middle, span.start + top_len, span.length - top_len - bottom_len);
@@ -477,36 +522,38 @@ void UIRenderer::collect_control(lua_State* L, ui::UIControl* ctrl,
             collect_control(L, child, tex_cache, font_cache, vp_w, vp_h, parent_clip);
         return;
     }
-    if (quad_count_ >= MAX_UI_QUADS) return;
 
     // Get the control's Lua table
     int ref = ctrl->lua_table_ref();
-    if (ref < 0) return;
+    if (ref < 0) {
+        for (auto* child : ctrl->children())
+            collect_control(L, child, tex_cache, font_cache, vp_w, vp_h, parent_clip);
+        return;
+    }
     lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
     if (!lua_istable(L, -1)) {
         lua_pop(L, 1);
+        for (auto* child : ctrl->children())
+            collect_control(L, child, tex_cache, font_cache, vp_w, vp_h, parent_clip);
         return;
     }
 
     int tbl_idx = lua_gettop(L);
     const size_t first_quad = quads_.size();
 
-    // Read layout LazyVars
-    f32 left = read_lazyvar(L, tbl_idx, "Left");
-    f32 top = read_lazyvar(L, tbl_idx, "Top");
-    f32 right = read_lazyvar(L, tbl_idx, "Right");
-    f32 bottom = read_lazyvar(L, tbl_idx, "Bottom");
-    f32 width = read_lazyvar(L, tbl_idx, "Width");
-    f32 height = read_lazyvar(L, tbl_idx, "Height");
-    f32 depth = read_lazyvar(L, tbl_idx, "Depth");
-    const auto bitmap = ui::bitmap_quad(left, top, right, bottom, width, height);
+    // Read all 7 layout LazyVars in one host-key pass (100% coherent with Lua SetDirty()).
+    const ui::UILayout layout = ui::read_ui_layout(L, tbl_idx);
+    const f32 left = layout.left;
+    const f32 top = layout.top;
+    const f32 depth = layout.depth;
+    const auto bitmap = ui::bitmap_quad(layout.left, layout.top, layout.right, layout.bottom,
+                                        layout.width, layout.height);
 
     // Drawn over its edges (see ui::control_rect).
-    {
-        const auto rect = ui::control_rect(left, top, right, bottom, width, height);
-        width = rect.w;
-        height = rect.h;
-    }
+    const auto rect = ui::control_rect(layout.left, layout.top, layout.right, layout.bottom,
+                                       layout.width, layout.height);
+    const f32 width = rect.w;
+    const f32 height = rect.h;
 
     // Moho does not clip a control to its parent: `parent_clip` is the
     // viewport, and children are walked even when this control is empty or
@@ -607,21 +654,22 @@ void UIRenderer::collect_control(lua_State* L, ui::UIControl* ctrl,
                 f32 white[4] = {1.0f, 1.0f, 1.0f, alpha};
                 f32 full_uv[4] = {0.0f, 0.0f, 1.0f, 1.0f};
 
-                auto emit_border_quad = [&](const std::string& tex_path,
-                                            f32 qx, f32 qy, f32 qw, f32 qh) {
-                    if (quad_count_ >= MAX_UI_QUADS || tex_path.empty()) return;
+                auto emit_border_quad = [&](const std::string& tex_path, f32 qx, f32 qy, f32 qw,
+                                            f32 qh) {
+                    if (tex_path.empty()) return;
                     const GPUTexture* tex = tex_cache.get(tex_path);
                     if (!tex) return;
                     QuadEntry q{};
                     q.texture_ds = tex->descriptor_set;
                     q.clip = parent_clip;
                     q.depth = depth - 0.001f; // border behind content
-                    q.inst.rect[0] = qx; q.inst.rect[1] = qy;
-                    q.inst.rect[2] = qw; q.inst.rect[3] = qh;
+                    q.inst.rect[0] = qx;
+                    q.inst.rect[1] = qy;
+                    q.inst.rect[2] = qw;
+                    q.inst.rect[3] = qh;
                     std::memcpy(q.inst.uv, full_uv, sizeof(full_uv));
                     std::memcpy(q.inst.color, white, sizeof(white));
                     quads_.push_back(q);
-                    quad_count_++;
                 };
 
                 f32 inner_w = width - 2.0f * bw;
@@ -662,7 +710,6 @@ void UIRenderer::collect_control(lua_State* L, ui::UIControl* ctrl,
             entry.clip = parent_clip;
             entry.depth = depth;
             quads_.push_back(entry);
-            quad_count_++;
 
         }
 
@@ -695,22 +742,29 @@ void UIRenderer::collect_control(lua_State* L, ui::UIControl* ctrl,
         for (size_t i = first_quad; i < quads_.size(); ++i) quads_[i].band = band;
     }
 
-    // A minimap view shows the map: world content, over UnderWorld controls.
-    if (auto* wv = dynamic_cast<ui::WorldView*>(ctrl);
-        wv && wv->is_minimap() && on_screen && minimap_painter_ && *minimap_painter_) {
-        painted_.clear();
-        (*minimap_painter_)(*wv, {left, top, width, height}, painted_);
-        for (const auto& q : painted_) {
-            if (quad_count_ >= MAX_UI_QUADS) break;
-            QuadEntry e{};
-            e.inst = q.inst;
-            e.texture_ds = q.texture_ds;
-            e.clip = self_clip;
-            e.depth = depth;
-            e.band = ui::DrawBand::WorldContent;
-            e.control = false;
-            quads_.push_back(e);
-            quad_count_++;
+    // Record main WorldViews (occluders + scene views) fused into the same walk,
+    // and paint minimap WorldViews directly as WorldContent.
+    if (auto* wv = dynamic_cast<ui::WorldView*>(ctrl)) {
+        if (!wv->is_minimap()) {
+            if (rect.w > 0 && rect.h > 0) {
+                world_views_.push_back({rect, depth});
+                scene_views_.push_back({wv->camera(), rect.x, rect.y, rect.w, rect.h,
+                                        wv->gets_global_camera_commands(), wv->resource_rendering(),
+                                        wv});
+            }
+        } else if (on_screen && minimap_painter_ && *minimap_painter_) {
+            painted_.clear();
+            (*minimap_painter_)(*wv, {left, top, width, height}, painted_);
+            for (const auto& q : painted_) {
+                QuadEntry e{};
+                e.inst = q.inst;
+                e.texture_ds = q.texture_ds;
+                e.clip = self_clip;
+                e.depth = depth;
+                e.band = ui::DrawBand::WorldContent;
+                e.control = false;
+                quads_.push_back(e);
+            }
         }
     }
 
@@ -721,28 +775,6 @@ void UIRenderer::collect_control(lua_State* L, ui::UIControl* ctrl,
         collect_control(L, child, tex_cache, font_cache, vp_w, vp_h,
                         parent_clip);
     }
-}
-
-void UIRenderer::collect_world_views(lua_State* L, ui::UIControl* ctrl) {
-    if (!ctrl || ctrl->destroyed()) return;
-    auto* wv = dynamic_cast<ui::WorldView*>(ctrl);
-    if (wv && !ctrl->hidden() && !wv->is_minimap() && ctrl->lua_table_ref() >= 0) {
-        lua_rawgeti(L, LUA_REGISTRYINDEX, ctrl->lua_table_ref());
-        const int t = lua_gettop(L);
-        const auto rect = ui::control_rect(
-            read_lazyvar(L, t, "Left"), read_lazyvar(L, t, "Top"),
-            read_lazyvar(L, t, "Right"), read_lazyvar(L, t, "Bottom"),
-            read_lazyvar(L, t, "Width"), read_lazyvar(L, t, "Height"));
-        const f32 depth = read_lazyvar(L, t, "Depth");
-        lua_pop(L, 1);
-        if (rect.w > 0 && rect.h > 0) {
-            world_views_.push_back({rect, depth});
-            scene_views_.push_back({wv->camera(), rect.x, rect.y, rect.w, rect.h,
-                                    wv->gets_global_camera_commands(), wv->resource_rendering(),
-                                    wv});
-        }
-    }
-    for (auto* child : ctrl->children()) collect_world_views(L, child);
 }
 
 void UIRenderer::update(lua_State* L, const ui::UIControlRegistry& registry,
@@ -761,20 +793,16 @@ void UIRenderer::update(lua_State* L, const ui::UIControlRegistry& registry,
     // Find the root frame from Lua registry
     lua_pushstring(L, "__osc_root_frame");
     lua_rawget(L, LUA_REGISTRYINDEX);
-    if (!lua_istable(L, -1)) {
-        lua_pop(L, 1);
-        return;
-    }
-
-    // Get _c_object from root frame
-    lua_pushstring(L, "_c_object");
-    lua_rawget(L, -2);
-    auto* root = static_cast<ui::UIControl*>(lua_touserdata(L, -1));
-    lua_pop(L, 2); // pop _c_object + root table
+    void* root_ptr = nullptr;
+    lua_get_cobject(L, -1, &root_ptr, nullptr, nullptr);
+    lua_pop(L, 1);
+    auto* root = static_cast<ui::UIControl*>(root_ptr);
 
     if (!root) return;
 
-    // Walk the control tree from root with full viewport as initial clip
+    // Walk the control tree once: collects quads AND main world views in the same pass.
+    world_views_.clear();
+    scene_views_.clear();
     ClipRect viewport_clip{0, 0, static_cast<i32>(viewport_w),
                            static_cast<i32>(viewport_h)};
     minimap_painter_ = &minimap;
@@ -784,9 +812,6 @@ void UIRenderer::update(lua_State* L, const ui::UIControlRegistry& registry,
 
     // UI below a main world view is hidden where the view covers it: FA
     // draws the 3D world into the view (here: the scene underneath all UI).
-    world_views_.clear();
-    scene_views_.clear();
-    collect_world_views(L, root);
     if (!world_views_.empty()) {
         std::erase_if(quads_, [&](const QuadEntry& q) {
             return ui::hidden_by_world(
@@ -797,15 +822,17 @@ void UIRenderer::update(lua_State* L, const ui::UIControlRegistry& registry,
 
     // Which movies reached the screen: one that didn't (hidden, or under a
     // world view) decodes nothing until it does (UIDispatch::movie_frame).
-    std::vector<const ui::UIControl*> drawn_movies;
-    for (const QuadEntry& q : quads_)
-        if (q.movie) drawn_movies.push_back(q.movie);
-    for (const auto& ptr : registry.all()) {
-        ui::UIControl* ctrl = ptr.get();
-        if (!ctrl || ctrl->destroyed() || ctrl->control_type() != ui::UIControl::ControlType::Movie)
-            continue;
-        ctrl->set_movie_on_screen(std::find(drawn_movies.begin(), drawn_movies.end(), ctrl) !=
-                                  drawn_movies.end());
+    const auto& movies = registry.movies();
+    if (!movies.empty()) {
+        drawn_movies_.clear();
+        for (const QuadEntry& q : quads_) {
+            if (q.movie) drawn_movies_.push_back(q.movie);
+        }
+        for (ui::UIControl* ctrl : movies) {
+            if (!ctrl || ctrl->destroyed()) continue;
+            ctrl->set_movie_on_screen(std::find(drawn_movies_.begin(), drawn_movies_.end(), ctrl) !=
+                                      drawn_movies_.end());
+        }
     }
 
     // Emit cursor quad at mouse position (topmost depth)
@@ -837,11 +864,17 @@ UIInstance ui_upload_instance(UIInstance inst, bool control, f32 scale, f32 cont
 
 void UIRenderer::reuse_frame() {
     groups_.clear();
-    if (quads_.empty() || !instance_mapped_[fi_]) return;
+    quad_count_ = 0;
+    if (quads_.empty()) return;
+    u32 count = static_cast<u32>(quads_.size());
+    if (!ensure_instance_capacity(count)) {
+        count = std::min(count, instance_capacity_[fi_]);
+        if (count == 0) return;
+    }
+    if (!instance_mapped_[fi_]) return;
+    quad_count_ = count;
     // Upload instances and build draw groups (batch by consecutive same texture)
     auto* dst = static_cast<UIInstance*>(instance_mapped_[fi_]);
-    u32 count = static_cast<u32>(quads_.size());
-    if (count > MAX_UI_QUADS) count = MAX_UI_QUADS;
 
     // Scaled here, then written once: the instance buffer is the GPU's
     // (write-combined), and scaling it in place read every rect back from
@@ -925,13 +958,10 @@ void UIRenderer::emit_cursor_quad(lua_State* L, TextureCache& tex_cache,
     // Read active cursor from registry
     lua_pushstring(L, "__osc_active_cursor");
     lua_rawget(L, LUA_REGISTRYINDEX);
-    if (!lua_istable(L, -1)) { lua_pop(L, 1); return; }
-
-    // Get _c_object
-    lua_pushstring(L, "_c_object");
-    lua_rawget(L, -2);
-    auto* cursor = static_cast<ui::UIControl*>(lua_touserdata(L, -1));
-    lua_pop(L, 2);
+    void* cursor_ptr = nullptr;
+    lua_get_cobject(L, -1, &cursor_ptr, nullptr, nullptr);
+    lua_pop(L, 1);
+    auto* cursor = static_cast<ui::UIControl*>(cursor_ptr);
 
     if (!draw_cursor_ || !cursor || !cursor->cursor_visible()) return;
 
@@ -970,13 +1000,18 @@ void UIRenderer::emit_cursor_quad(lua_State* L, TextureCache& tex_cache,
 }
 
 void UIRenderer::destroy(VkDevice device, VmaAllocator allocator) {
+    (void)device;
     for (u32 i = 0; i < FRAMES_IN_FLIGHT; i++) {
         if (instance_buf_[i].buffer) {
             vmaDestroyBuffer(allocator, instance_buf_[i].buffer, instance_buf_[i].allocation);
             instance_buf_[i] = {};
         }
         instance_mapped_[i] = nullptr;
+        instance_capacity_[i] = 0;
     }
+    allocator_ = VK_NULL_HANDLE;
+    warned_full_ = false;
+    quad_count_ = 0;
 }
 
 } // namespace osc::renderer

@@ -267,3 +267,101 @@ TEST_CASE("The UI's selection reaches the sim at a beat's Sync, threaded or not"
     next.join();
     CHECK(world.debug_selection().empty());
 }
+
+TEST_CASE("SyncQueue flat arena round-trips DAGs, cycles, NUL strings, precision, depth cap, and "
+          "FocusArmyChanged",
+          "[lua][sync][thread]") {
+    LuaState sim;
+    LuaState ui;
+    run(sim, R"(
+        function ResetSyncTable() Sync = {} end
+        ResetSyncTable()
+        local shared = { n = 1, label = 'shared' }
+        local cx = { name = 'x' }
+        local cy = { name = 'y', x = cx }
+        cx.y = cy
+
+        -- 70-deep chain: level 64 must become empty (kMaxCopyDepth = 64).
+        local deep = {}
+        local cur = deep
+        for i = 1, 70 do
+            cur.next = { level = i }
+            cur = cur.next
+        end
+
+        Sync.arr = { 10, 20, 30, 40 }
+        Sync.sparse = { [1000000] = 'far', [-5] = 'neg', [2.5] = 'half' }
+        Sync.bools = { t = true, f = false, [true] = 'tk', [false] = 'fk' }
+        Sync.dbl_hi = 9007199254740991
+        Sync.dbl_lo = 1.2345678901234567e-20
+        Sync.nul_str = 'a\0b\0c'
+        Sync.empty_str = ''
+        Sync.fn = function() return 1 end
+        Sync[{}] = 'table_key_dropped'
+        Sync.a = shared
+        Sync.b = shared
+        Sync.self_ref = Sync
+        Sync.cx = cx
+        Sync.deep = deep
+        Sync.FocusArmyChanged = { new = 3, old = 1 }
+    )");
+    run(ui, "Sync = {} beats = 0 function OnSync() beats = beats + 1 end");
+    osc::lua::set_focus_army(sim.raw(), ui.raw(), 0);
+
+    osc::lua::SyncQueue sync;
+    // Beat 1: packed on a worker thread, delivered on main thread.
+    std::thread worker([&] { sync.queue(sim.raw(), nullptr); });
+    worker.join();
+    REQUIRE(sync.pending());
+    sync.deliver(sim.raw(), ui.raw());
+
+    CHECK(osc::lua::focus_army(ui.raw()) == 2); // Lua 3 -> 0-based 2
+    CHECK(global_number(ui.raw(), "beats") == 1.0);
+    run(ui, R"(
+        ok_arr = (Sync.arr[1] == 10 and Sync.arr[4] == 40 and table.getn(Sync.arr) == 4) and 1 or 0
+        ok_sparse = (Sync.sparse[1000000] == 'far' and Sync.sparse[-5] == 'neg' and
+                     Sync.sparse[2.5] == 'half') and 1 or 0
+        ok_bools = (Sync.bools.t == true and Sync.bools.f == false and
+                    Sync.bools[true] == 'tk' and Sync.bools[false] == 'fk') and 1 or 0
+        ok_dbl = (Sync.dbl_hi == 9007199254740991 and
+                  Sync.dbl_lo == 1.2345678901234567e-20) and 1 or 0
+        ok_nul = (string.len(Sync.nul_str) == 5 and
+                  string.byte(Sync.nul_str, 2) == 0 and
+                  string.byte(Sync.nul_str, 5) == string.byte('c') and
+                  Sync.empty_str == '') and 1 or 0
+        ok_dropped = (Sync.fn == nil) and 1 or 0
+
+        -- Diamond shared subtable preserves rawequal identity
+        ok_dag = (rawequal(Sync.a, Sync.b) and Sync.a.n == 1) and 1 or 0
+        Sync.a.n = 99
+        ok_dag_alias = (Sync.b.n == 99) and 1 or 0
+
+        -- Self-referential and mutual cycles preserve exact table identity
+        ok_cycle = (rawequal(Sync.self_ref, Sync) and
+                    rawequal(Sync.cx.y.x, Sync.cx) and
+                    Sync.cx.y.name == 'y') and 1 or 0
+
+        -- Depth limit: Sync (0) -> deep (1) -> ... -> level 62 (63) -> level 63 (64: empty!)
+        local node = Sync.deep
+        local reached = 0
+        while node and node.next do
+            node = node.next
+            reached = reached + 1
+        end
+        ok_depth = (reached == 63 and type(node) == 'table' and node.level == nil) and 1 or 0
+    )");
+    for (const char* name : {"ok_arr", "ok_sparse", "ok_bools", "ok_dbl", "ok_nul", "ok_dropped",
+                             "ok_dag", "ok_dag_alias", "ok_cycle", "ok_depth"}) {
+        INFO(name);
+        CHECK(global_number(ui.raw(), name) == 1.0);
+    }
+
+    // Beat 2 & 3: pooled SyncPacket reuse carries no stale data or stale FocusArmyChanged.
+    run(sim, "Sync.tag = 'beat2'");
+    sync.queue(sim.raw(), nullptr);
+    sync.deliver(sim.raw(), ui.raw());
+    CHECK(osc::lua::focus_army(ui.raw()) == 2); // unchanged
+    run(ui, "ok_reuse = (Sync.tag == 'beat2' and Sync.arr == nil and Sync.a == nil and "
+            "Sync.FocusArmyChanged == nil) and 1 or 0");
+    CHECK(global_number(ui.raw(), "ok_reuse") == 1.0);
+}

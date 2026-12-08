@@ -2,6 +2,7 @@
 
 #include "renderer/vk_types.hpp"
 #include "renderer/ui_renderer.hpp" // UIInstance, UIDrawGroup
+#include "core/interned_string.hpp"
 #include "core/types.hpp"
 #include "sim/entity_id.hpp"
 #include "sim/game_colors.hpp"
@@ -97,17 +98,22 @@ public:
     f32 fade_in_zoom(const std::string& blueprint_id, lua_State* L) {
         return icon_blueprint(blueprint_id, L).fade_in_zoom;
     }
-
-    void forget_blueprints() {
-        icon_blueprints_.clear();
-        underlay_textures_.clear();
-        generic_loaded_ = false;
+    f32 fade_in_zoom(InternedString blueprint_id, lua_State* L) {
+        return icon_blueprint(blueprint_id, L).fade_in_zoom;
     }
+
+    void forget_blueprints();
 
     /// Load these blueprints' icons (and the generic, pause and stunned ones) now,
     /// as Moho loads a blueprint's icons with the blueprint.
     void preload(const std::vector<std::string>& blueprint_ids, TextureCache& tex_cache,
                  lua_State* L);
+
+    /// Blit any newly discovered strategic icon textures into the runtime 2D GPU
+    /// texture atlas. Must be called OUTSIDE any active render pass (e.g. alongside
+    /// movie_textures_.record(cmd)). No-op when no new icons were queued since the
+    /// last call; icons fall back cleanly to individual descriptors until baked.
+    void record_atlas_updates(VkCommandBuffer cmd);
 
     /// Issue draw calls. Caller must have the UI pipeline bound.
     void render(VkCommandBuffer cmd, VkPipelineLayout layout, const VkRect2D& area,
@@ -117,14 +123,23 @@ public:
 
     void set_frame_index(u32 fi) { fi_ = fi; }
     /// This frame's quads (the render-state dump reads them), and each one's
-    /// texture.
+    /// texture (materialized lazily so normal gameplay allocates zero strings).
     const std::vector<UIInstance>& quads() const { return quads_; }
-    const std::vector<std::string>& quad_textures() const { return quad_textures_; }
+    const std::vector<std::string>& quad_textures() const;
     const std::vector<ProjectileIcon>& projectile_icons() const { return projectile_icons_; }
     /// UI_CurGlowTime
     f32 glow_time() const { return glow_time_; }
 
     u32 quad_count() const { return quad_count_; }
+    u32 group_count() const { return static_cast<u32>(groups_.size()); }
+    u32 instance_capacity(u32 fi) const { return fi < FRAMES_IN_FLIGHT ? instance_cap_[fi] : 0; }
+    u32 packed_atlas_icon_count() const { return packed_atlas_icons_; }
+    bool has_pending_atlas_updates() const { return !pending_atlas_bakes_.empty(); }
+    VkDescriptorSet icon_atlas_descriptor() const { return icon_atlas_ds_; }
+    /// Whether `q` draws icon texture `src_ds` (either directly or via its baked
+    /// slot in the 2D icon atlas), with vertical UV orientation `flipped_v`.
+    bool quad_matches_texture(const UIQuad& q, VkDescriptorSet src_ds,
+                              bool flipped_v = false) const;
     bool is_strategic_zoom() const { return strategic_zoom_active_; }
     /// ui_AlwaysRenderStrategicIcons (M217i): icons at every zoom, over the
     /// meshes, past no IconFadeInZoom.
@@ -167,8 +182,16 @@ public:
     static constexpr f32 kStrategicProjectileLod = 128.0f;
     /// Where FA's strategic icon textures live (REntityBlueprint).
     static constexpr const char* kIconDirectory = "/textures/ui/common/game/strategicicons/";
-    static constexpr u32 MAX_ICON_QUADS = 4096;
+    /// Initial per-frame instance buffer capacity; grows dynamically as needed.
+    static constexpr u32 INITIAL_ICON_QUADS = 4096;
+    static constexpr u32 MAX_ICON_QUADS = INITIAL_ICON_QUADS; // legacy alias
+    static constexpr u32 HARD_MAX_ICON_QUADS = 262144;
     static constexpr u32 FRAMES_IN_FLIGHT = 2;
+
+    /// Runtime 2D GPU texture atlas dimensions for real FA strategic icons.
+    static constexpr u32 kIconAtlasSize = 1024;
+    static constexpr u32 kIconAtlasGutter = 1;
+    static constexpr u32 kMaxAtlasIconDim = 128;
 
     /// Classify a unit into an icon type based on its categories.
     static StrategicIconType classify_unit(const sim::EntityRecord& unit);
@@ -191,8 +214,21 @@ private:
     /// A texture's quad centred at (x, y), at its own size, tinted.
     static UIInstance icon_quad(f32 x, f32 y, const GPUTexture& tex, f32 r, f32 g, f32 b,
                                 f32 scale = 1.0f);
-    void emit_icon(f32 x, f32 y, const std::string& path, const GPUTexture& tex, f32 r, f32 g,
-                   f32 b);
+    struct ResolvedIcon {
+        VkDescriptorSet ds = VK_NULL_HANDLE;
+        std::array<f32, 4> uv = {0.0f, 0.0f, 1.0f, 1.0f};
+    };
+    /// Resolve `tex` to its packed 2D atlas UV + descriptor if baked, or queue
+    /// it for GPU packing on the next record_atlas_updates() and fall back cleanly.
+    ResolvedIcon resolve_icon_texture(const GPUTexture& tex, TextureCache& tex_cache);
+    void queue_for_atlas(const GPUTexture* tex, TextureCache& tex_cache);
+    void ensure_icon_atlas_resources();
+    void ensure_icon_atlas_descriptor(TextureCache& tex_cache);
+    void reset_atlas_tracking();
+    void destroy_icon_atlas();
+    bool ensure_instance_capacity(u32 fi, u32 needed);
+    void emit_icon(f32 x, f32 y, const std::string& path, const GPUTexture& tex,
+                   TextureCache& tex_cache, f32 r, f32 g, f32 b);
 
     struct Icon {
         f32 x = 0, y = 0;
@@ -209,9 +245,9 @@ private:
     /// selected.
     using Runs = std::array<std::vector<Icon>, 4>;
     template <class Place>
-    Runs collect(const sim::FrameView& view, const std::unordered_set<sim::EntityId>* selected_ids,
+    void collect(const sim::FrameView& view, const std::unordered_set<sim::EntityId>* selected_ids,
                  TextureCache& tex_cache, lua_State* L, bool fade, f32 cam_dist, f32 fade_cap,
-                 Place&& place);
+                 Place&& place, Runs& runs);
     template <class Emit> void emit_runs(const Runs& runs, TextureCache& tex_cache, Emit&& emit);
     /// CWldSession::RenderProjectileIcons: a square, or an icon at (x, y) with its texture
     template <class Place, class SquareFn, class IconFn>
@@ -222,19 +258,29 @@ private:
     /// What a blueprint's icon draws with (Moho's REntityBlueprint fields).
     struct IconBlueprint {
         std::string rest, selected; ///< its textures; empty: no icon
-        u8 sort_priority = 0;       ///< StrategicIconSortPriority, a byte
-        bool can_fly = false;       ///< Air.CanFly: the air run
-        f32 fade_in_zoom = 0;       ///< its mesh's IconFadeInZoom
-        bool projectile = false;    ///< in category PROJECTILE
-        f32 icon_size = 1.0f;       ///< Display.StrategicIconSize
+        mutable const GPUTexture* rest_tex = nullptr;
+        mutable const GPUTexture* selected_tex = nullptr;
+        u8 sort_priority = 0;        ///< StrategicIconSortPriority, a byte
+        bool can_fly = false;        ///< Air.CanFly: the air run
+        f32 fade_in_zoom = 0;        ///< its mesh's IconFadeInZoom
+        bool projectile = false;     ///< in category PROJECTILE
+        f32 icon_size = 1.0f;        ///< Display.StrategicIconSize
         std::string projectile_icon; ///< a projectile's StrategicIconName, a texture
     };
     const IconBlueprint& icon_blueprint(const std::string& id, lua_State* L);
+    const IconBlueprint& icon_blueprint(InternedString id, lua_State* L);
     /// An underlay's texture (Unit:SetStrategicUnderlay's name, as a
     /// strategic icon's: under the icons' directory unless absolute).
-    const std::string& underlay_texture(const std::string& name);
+    struct UnderlayEntry {
+        std::string path;
+        const GPUTexture* tex = nullptr;
+    };
+    UnderlayEntry& underlay_entry(InternedString name);
     /// strategicIcons.lua's GenericIcons, PauseIcons and StunnedIcons, read once.
     void load_generic_icons(lua_State* L);
+    const GPUTexture* cached_texture(const std::string& path, const GPUTexture*& slot,
+                                     TextureCache& tex_cache);
+    void clear_texture_pointers();
 
     std::optional<u32> team_color(const sim::FrameView& view, i32 army) const;
 
@@ -243,12 +289,17 @@ private:
                                 u32 cell_x, u32 cell_y, u32 cell_size,
                                 StrategicIconType type);
 
+    VkDevice device_ = VK_NULL_HANDLE;
+    VmaAllocator allocator_ = VK_NULL_HANDLE;
     AllocatedBuffer instance_buf_[FRAMES_IN_FLIGHT] = {};
     void* instance_mapped_[FRAMES_IN_FLIGHT] = {};
+    u32 instance_cap_[FRAMES_IN_FLIGHT] = {};
     u32 fi_ = 0;
 
     std::vector<UIInstance> quads_;
-    std::vector<std::string> quad_textures_;
+    std::vector<const std::string*> quad_texture_ptrs_;
+    mutable std::vector<std::string> quad_textures_cache_;
+    mutable bool quad_textures_dirty_ = false;
     std::vector<ProjectileIcon> projectile_icons_;
     f32 glow_time_ = 0.0f;
     u32 quad_count_ = 0;
@@ -258,11 +309,47 @@ private:
         u32 first = 0, count = 0;
     };
     std::vector<Group> groups_;
+    Runs scratch_runs_;
 
     std::unordered_map<std::string, IconBlueprint> icon_blueprints_;
-    std::unordered_map<std::string, std::string> underlay_textures_;
+    std::unordered_map<const std::string*, const IconBlueprint*> interned_blueprints_;
+    std::unordered_map<std::string, UnderlayEntry> underlay_textures_;
+    std::unordered_map<const std::string*, UnderlayEntry*> interned_underlays_;
     bool generic_loaded_ = false;
     std::string generic_structure_, generic_land_, generic_naval_, generic_air_, pause_, stunned_;
+    const GPUTexture* generic_structure_tex_ = nullptr;
+    const GPUTexture* generic_land_tex_ = nullptr;
+    const GPUTexture* generic_naval_tex_ = nullptr;
+    const GPUTexture* generic_air_tex_ = nullptr;
+    const GPUTexture* pause_tex_ = nullptr;
+    const GPUTexture* stunned_tex_ = nullptr;
+
+    // Runtime 2D GPU texture atlas for real FA strategic icon DDS textures
+    struct AtlasSlot {
+        std::array<f32, 4> uv = {0.0f, 0.0f, 1.0f, 1.0f};
+        bool baked = false;
+        bool ineligible = false; ///< too large or atlas full: use fallback ds
+    };
+    struct PendingAtlasBake {
+        VkDescriptorSet src_ds = VK_NULL_HANDLE;
+        u32 x = 0, y = 0, w = 0, h = 0;
+    };
+    const TextureCache* tex_cache_owner_ = nullptr;
+    AllocatedImage icon_atlas_image_{};
+    VkDescriptorSet icon_atlas_ds_ = VK_NULL_HANDLE;
+    VkRenderPass icon_atlas_clear_pass_ = VK_NULL_HANDLE;
+    VkRenderPass icon_atlas_load_pass_ = VK_NULL_HANDLE;
+    VkFramebuffer icon_atlas_fb_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout icon_atlas_ds_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout icon_atlas_pipeline_layout_ = VK_NULL_HANDLE;
+    VkPipeline icon_atlas_pipeline_ = VK_NULL_HANDLE;
+    bool icon_atlas_initialized_ = false;
+    u32 atlas_cursor_x_ = kIconAtlasGutter;
+    u32 atlas_cursor_y_ = kIconAtlasGutter;
+    u32 atlas_shelf_h_ = 0;
+    u32 packed_atlas_icons_ = 0;
+    std::unordered_map<VkDescriptorSet, AtlasSlot> atlas_slots_;
+    std::vector<PendingAtlasBake> pending_atlas_bakes_;
 
     VkDescriptorSet atlas_ds_ = VK_NULL_HANDLE;
     bool strategic_zoom_active_ = false;

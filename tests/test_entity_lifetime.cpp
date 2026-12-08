@@ -516,3 +516,92 @@ TEST_CASE("A prop's bone in the world is its mesh's rest bone, as the original g
     CHECK(five.y == 22.0722656f);
     CHECK(five.z == 376.335999f);
 }
+
+TEST_CASE("EntityRegistry flat live_ and dense live_by_moho_ survive churn, unread stale pointers, "
+          "and post-OnDestroy holds semantics",
+          "[lifetime][ids]") {
+    osc::sim::EntityRegistry reg;
+    reg.init_spatial_grid(128, 128);
+
+    // Null, tombstone sentinel, and non-entity pointers are rejected without dereferencing.
+    int not_an_entity = 42;
+    CHECK_FALSE(reg.holds(nullptr));
+    // NOLINTNEXTLINE(performance-no-int-to-ptr)
+    CHECK_FALSE(reg.holds(reinterpret_cast<const void*>(uintptr_t{1})));
+    CHECK_FALSE(reg.holds(&not_an_entity));
+
+    // Post-OnDestroy invariant: holds() stays true inside the unregister hook and turns false
+    // after.
+    bool held_inside_hook = false;
+    reg.set_unregister_hook([&](osc::sim::Entity& e) { held_inside_hook = reg.holds(&e); });
+    auto first = std::make_unique<Unit>();
+    first->set_army(0);
+    first->set_position({10.0f, 0.0f, 10.0f});
+    const void* first_ptr = first.get();
+    const osc::sim::EntityId first_id = reg.register_entity(std::move(first));
+    REQUIRE(reg.holds(first_ptr));
+    REQUIRE(reg.live_id(first_id.moho()) == first_id);
+
+    reg.unregister_entity(first_id);
+    CHECK(held_inside_hook);
+    CHECK_FALSE(reg.holds(first_ptr));
+    CHECK(reg.live_id(first_id.moho()) == osc::sim::EntityId{});
+    reg.collect_garbage();
+    // Unread-safe lookup on a freed pointer address must not dereference.
+    CHECK_FALSE(reg.holds(first_ptr));
+    reg.set_unregister_hook({});
+
+    // Churn across multiple families and armies to exercise rehashes and tombstones.
+    std::vector<std::pair<osc::sim::EntityId, const void*>> active;
+    for (int round = 0; round < 40; ++round) {
+        for (int k = 0; k < 20; ++k) {
+            std::unique_ptr<osc::sim::Entity> e;
+            if (k % 3 == 0) {
+                auto u = std::make_unique<Unit>();
+                u->set_army(k % 4);
+                u->set_position({static_cast<osc::f32>(10 + (k % 8) * 8), 0.0f,
+                                 static_cast<osc::f32>(10 + (round % 8) * 8)});
+                e = std::move(u);
+            } else if (k % 3 == 1) {
+                auto p = std::make_unique<osc::sim::Projectile>();
+                p->set_army(k % 4);
+                e = std::move(p);
+            } else {
+                e = std::make_unique<osc::sim::Prop>();
+            }
+            const void* raw = e.get();
+            const osc::sim::EntityId id = reg.register_entity(std::move(e));
+            active.emplace_back(id, raw);
+        }
+        for (int k = 0; k < 15 && !active.empty(); ++k) {
+            const size_t idx = static_cast<size_t>(round * 3 + k * 5) % active.size();
+            const auto [id, raw] = active[idx];
+            active.erase(active.begin() + static_cast<std::ptrdiff_t>(idx));
+            reg.unregister_entity(id);
+            CHECK_FALSE(reg.holds(raw));
+            CHECK(reg.live_id(id.moho()) == osc::sim::EntityId{});
+        }
+        reg.collect_garbage();
+        for (const auto& [id, raw] : active) {
+            REQUIRE(reg.holds(raw));
+            REQUIRE(reg.live_id(id.moho()) == id);
+        }
+    }
+
+    // Verify zero-alloc army-masked radius iteration and early-out.
+    size_t army0_count = 0;
+    reg.for_each_unit_in_radius_for_armies(40.0f, 40.0f, 128.0f, osc::u32{1} << 0, false,
+                                           [&](const Unit& u) {
+                                               CHECK(u.army() == 0);
+                                               ++army0_count;
+                                               return true;
+                                           });
+    CHECK(army0_count > 0);
+    size_t stopped = 0;
+    reg.for_each_unit_in_radius_for_armies(40.0f, 40.0f, 128.0f, ~osc::u32{0}, true,
+                                           [&](const Unit&) {
+                                               ++stopped;
+                                               return false;
+                                           });
+    CHECK(stopped == 1);
+}

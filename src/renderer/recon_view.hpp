@@ -5,7 +5,6 @@
 
 #include <array>
 #include <span>
-#include <unordered_map>
 #include <vector>
 
 namespace osc::renderer {
@@ -118,29 +117,32 @@ public:
     void clear();
 
 private:
-    /// Another army's unit or projectile, as the player's army knows it.
+    /// Another army's unit, as the player's army knows it.
     struct Memory {
+        sim::EntityId id{};
         Sight sight = Sight::Hidden;
         bool seen_ever = false;            ///< Moho's LOSEver
-        std::vector<sim::BoneMatrix> pose; ///< a structure's, as last seen
-        f32 fraction = 1.0f;               ///< likewise
-        sim::EntityRecord last;            ///< likewise, the record (id 0: none)
         bool ghost = false;                ///< gone from the world, unseen
-        u64 touched = 0;                   ///< the update that last found it
+        f32 fraction = 1.0f;               ///< a structure's, as last seen
+        std::vector<sim::BoneMatrix> pose; ///< likewise
+        sim::EntityRecord last;            ///< likewise, the record (id 0: none)
     };
 
     /// Whether `e` is judged by the player's intel (not its own or an ally's,
     /// and a unit or a projectile).
     bool judged(const sim::EntityRecord& e) const;
+    const Memory* find_memory(sim::EntityId id) const;
 
     i32 focus_ = -1;
     u32 allies_ = 0; ///< the focus army's allies, bit per army
     u32 last_tick_ = 0;
     bool updated_ = false;
     bool everything_ = true;
-    u64 update_count_ = 0;
     u32 unidentified_color_ = 0xFF808080u;
-    std::unordered_map<sim::EntityId, Memory> memory_;
+    std::vector<Memory> memory_;                  ///< ascending EntityId
+    std::vector<Memory> next_memory_;             ///< scratch swapped into memory_ each tick
+    std::vector<sim::EntityId> seen_projectiles_; ///< visible enemy projectiles, ascending id
+    mutable size_t lookup_cursor_ = 0;
     std::vector<sim::EntityRecord> ghosts_;
     std::vector<sim::EntityRecord> fakes_;
 };

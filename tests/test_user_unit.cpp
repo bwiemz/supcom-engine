@@ -20,6 +20,8 @@
 #include "sim/bone_data.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/pose.hpp"
+#include "sim/projectile.hpp"
+#include "sim/prop.hpp"
 #include "sim/sim_callback_queue.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
@@ -1367,4 +1369,67 @@ TEST_CASE("UserUnit:CanAttackTarget holds a structure to its weapon's reach", "[
     )");
     INFO((result.ok() ? std::string() : result.error().message));
     CHECK(result.ok());
+}
+
+TEST_CASE("UserUnit resolves units via find_unit amidst static props and rejects prop ids",
+          "[userunit][snapshot]") {
+    UiWorld w;
+    w.unit().set_max_health(250.0f);
+    w.unit().set_health(175.0f);
+
+    // Populate hundreds of static props and projectiles around the unit.
+    osc::sim::EntityId prop_id{};
+    for (int i = 0; i < 200; ++i) {
+        auto prop = std::make_unique<osc::sim::Prop>();
+        prop->set_position({static_cast<osc::f32>(i), 0.0f, 5.0f});
+        const auto pid = w.sim.entity_registry().register_entity(std::move(prop));
+        if (i == 100) prop_id = pid;
+    }
+    for (int i = 0; i < 50; ++i) {
+        auto proj = std::make_unique<osc::sim::Projectile>();
+        proj->set_army(0);
+        w.sim.entity_registry().register_entity(std::move(proj));
+    }
+
+    // Queue a Reclaim command targeting a static prop: GetCommandQueue still resolves it.
+    // Set creator_id to a prop id: GetCreator routes through push_user_unit_or_nil -> find_unit
+    // and must return nil (not a UserUnit for a prop).
+    osc::sim::UnitCommand reclaim;
+    reclaim.type = osc::sim::CommandType::Reclaim;
+    reclaim.target_id = prop_id;
+    reclaim.target_pos = {100.0f, 0.0f, 5.0f};
+    w.unit().push_command(reclaim, true);
+    w.unit().set_creator_id(prop_id);
+
+    auto other = std::make_unique<osc::sim::Unit>();
+    other->set_army(0);
+    other->set_max_health(90.0f);
+    other->set_health(90.0f);
+    const osc::sim::EntityId other_id = w.sim.entity_registry().register_entity(std::move(other));
+    w.unit().set_build_target_id(other_id);
+
+    osc::sim::WorldHistory history;
+    history.capture(w.sim);
+    osc::lua::set_ui_world_source(w.ui.raw(), &history);
+
+    osc::lua::push_units_for_ui(w.ui.raw(), {prop_id});
+    lua_setglobal(w.ui.raw(), "prop_handle");
+
+    auto result = w.ui.do_string(R"(
+        assert(units[1]:GetHealth() == 175, 'unit health mismatch')
+        assert(not units[1]:IsDead(), 'unit should be alive')
+        local q = units[1]:GetCommandQueue()
+        assert(table.getn(q) == 1 and q[1].type == 'Reclaim', 'reclaim order missing')
+        assert(q[1].targetId == ')" +
+                                 std::to_string(osc::sim::EntityRegistry::moho_id(prop_id)) + R"(',
+               'reclaim prop targetId mismatch')
+        -- A non-unit EntityId is never returned as a UserUnit.
+        assert(table.getn(prop_handle) == 0, 'prop id must not enter UserUnit list')
+        assert(units[1]:GetCreator() == nil, 'GetCreator must reject non-unit id via find_unit')
+        local focus = units[1]:GetFocus()
+        assert(focus ~= nil and focus:GetHealth() == 90, 'GetFocus must resolve live unit via find_unit')
+    )");
+    INFO((result.ok() ? std::string() : result.error().message));
+    CHECK(result.ok());
+    osc::lua::set_ui_world_source(w.ui.raw(), nullptr);
 }

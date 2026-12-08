@@ -129,10 +129,21 @@ void StateIO::save(StateWriter& w, const Platoon& p) {
     w.b(p.disband_on_idle_);
     w.str(p.plan_name_);
     w.ids(p.unit_ids_);
-    save_id_str(w, p.squad_map_);
+    {
+        std::vector<std::pair<EntityId, std::string>> sorted;
+        sorted.reserve(p.squad_map_.size());
+        for (const auto& [k, v] : p.squad_map_) sorted.emplace_back(k, v.name);
+        std::sort(sorted.begin(), sorted.end());
+        w.size(sorted.size());
+        for (const auto& [k, v] : sorted) {
+            w.id(k);
+            w.str(v);
+        }
+    }
     save_id_str(w, p.formation_map_);
     w.str(p.formation_override_);
     w.i32v(p.priority_targets_ref_);
+    // unit_set_, owner_brain_: derived membership lookup and back-pointer rebuilt on load
 }
 
 void StateIO::load(StateReader& r, Platoon& p) {
@@ -146,10 +157,18 @@ void StateIO::load(StateReader& r, Platoon& p) {
     p.disband_on_idle_ = r.b();
     p.plan_name_ = r.str();
     p.unit_ids_ = r.ids();
-    p.squad_map_ = load_id_str<std::unordered_map<EntityId, std::string>>(r);
+    p.squad_map_.clear();
+    const size_t squad_count = r.size(12);
+    for (size_t i = 0; i < squad_count; ++i) {
+        const EntityId k = r.id();
+        std::string squad = r.str();
+        const auto cls = static_cast<i16>(Platoon::squad_class(squad));
+        p.squad_map_.emplace(k, Platoon::SquadEntry{std::move(squad), cls});
+    }
     p.formation_map_ = load_id_str<std::unordered_map<EntityId, std::string>>(r);
     p.formation_override_ = r.str();
     p.priority_targets_ref_ = r.i32v();
+    p.rebuild_caches();
 }
 
 // -------------------------------------------------------- InfluenceMap
@@ -338,6 +357,8 @@ void StateIO::save(StateWriter& w, const ArmyBrain& a, const SimState& sim) {
     }
     w.size(a.platoons_.size());
     for (const auto& p : a.platoons_) save(w, *p);
+    // unit_platoon_index_, live_platoons_, named_platoons_, army_pool_: derived from platoons_
+    // (restored by rebuild_platoon_indices on load).
     w.u32v(a.next_platoon_id_);
     save(w, a.path_queue_, sim);
 }
@@ -448,6 +469,7 @@ void StateIO::load(StateReader& r, ArmyBrain& a, SimState& sim) {
         load(r, *p);
         a.platoons_.push_back(std::move(p));
     }
+    a.rebuild_platoon_indices();
     a.next_platoon_id_ = r.u32v();
     load(r, a.path_queue_, sim);
 }
@@ -651,16 +673,19 @@ void StateIO::save(StateWriter& w, const ThreadManager& t) {
     // L_: the loading state's; coroutine: from lua_ref, once the Lua heap
     // is in (resolve_threads)
     w.size(t.threads_.size());
-    for (const ThreadEntry& e : t.threads_) {
+    for (size_t i = 0; i < t.threads_.size(); ++i) {
+        const ThreadEntry& e = t.threads_[i];
         w.i32v(e.lua_ref);
         w.i32v(e.wrapper_ref);
-        w.i32v(e.wait_until_tick);
+        w.i32v(t.wake_ticks_[i]);
         w.b(e.dead);
         w.b(e.suspended);
-        w.str(e.source);
+        w.str(t.format_source(t.fork_sites_[i]));
         w.u64v(e.serial);
     }
-    // pending_threads_, resuming_: empty and false between ticks
+    // pending_threads_, pending_wake_ticks_, pending_fork_sites_, resuming_, running_slot_:
+    // empty and inactive between ticks; ref_to_slot_, dead_count_, source_pool_,
+    // source_pool_index_: derived lookup/intern caches rebuilt on load.
     w.u64v(t.next_serial_);
     w.i32v(t.instruction_budget_);
 }
@@ -668,21 +693,36 @@ void StateIO::save(StateWriter& w, const ThreadManager& t) {
 void StateIO::load(StateReader& r, ThreadManager& t) {
     r.tag("THRD");
     t.threads_.clear();
+    t.wake_ticks_.clear();
+    t.fork_sites_.clear();
     t.pending_threads_.clear();
+    t.pending_wake_ticks_.clear();
+    t.pending_fork_sites_.clear();
+    t.ref_to_slot_.clear();
+    t.source_pool_.clear();
+    t.source_pool_index_.clear();
     t.resuming_ = false;
-    t.threads_.resize(r.size(22));
-    for (ThreadEntry& e : t.threads_) {
+    t.running_slot_ = -1;
+    t.dead_count_ = 0;
+    const size_t n = r.size(22);
+    t.threads_.resize(n);
+    t.wake_ticks_.resize(n, 0);
+    t.fork_sites_.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        ThreadEntry& e = t.threads_[i];
         e.coroutine = nullptr;
         e.lua_ref = r.i32v();
         e.wrapper_ref = r.i32v();
-        e.wait_until_tick = r.i32v();
+        t.wake_ticks_[i] = r.i32v();
         e.dead = r.b();
         e.suspended = r.b();
-        e.source = r.str();
+        const std::string src = r.str();
+        t.fork_sites_[i] = {t.intern_source(src), 0};
         e.serial = r.u64v();
     }
     t.next_serial_ = r.u64v();
     t.instruction_budget_ = r.i32v();
+    t.rebuild_indices();
 }
 
 // ------------------------------------------------------ Orders still to run

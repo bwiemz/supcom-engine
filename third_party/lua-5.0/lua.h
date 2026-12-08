@@ -177,6 +177,7 @@ LUA_API void  lua_gettable (lua_State *L, int idx);
 LUA_API void  lua_rawget (lua_State *L, int idx);
 LUA_API void  lua_rawgeti (lua_State *L, int idx, int n);
 LUA_API void  lua_newtable (lua_State *L);
+LUA_API void  lua_createtable (lua_State *L, int narr, int nrec);
 LUA_API void *lua_newuserdata (lua_State *L, size_t sz);
 LUA_API int   lua_getmetatable (lua_State *L, int objindex);
 LUA_API void  lua_getfenv (lua_State *L, int idx);
@@ -225,6 +226,8 @@ LUA_API void  lua_setmanualgc (lua_State *L, int on);
 /* OpenSupCom (M224g): make the plain tables reachable from the table at
    `idx' (and their strings) permanent, skipped by the collector (lgc.h) */
 LUA_API void  lua_freeze (lua_State *L, int idx);
+/* OpenSupCom: freeze compiled Protos and rooted 0-upvalue C closures (lgc.c) */
+LUA_API void  lua_freeze_code (lua_State *L);
 
 /*
 ** miscellaneous functions

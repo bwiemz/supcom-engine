@@ -14,6 +14,9 @@
 
 namespace osc::ui {
 
+class UIControlRegistry;
+class WorldView;
+
 /// C++ backing object for all MAUI UI controls (Group, Frame, Bitmap, etc.).
 /// Lua side holds a lightuserdata pointer to this via _c_object.
 /// Layout (Left/Top/Width/Height/Depth) is handled entirely in Lua LazyVars.
@@ -66,7 +69,7 @@ public:
 
     // --- Frame update ---
     bool needs_frame_update() const { return needs_frame_update_; }
-    void set_needs_frame_update(bool n) { needs_frame_update_ = n; }
+    void set_needs_frame_update(bool n);
 
     // --- Keyboard focus ---
     bool has_keyboard_focus() const { return has_keyboard_focus_; }
@@ -78,14 +81,14 @@ public:
     /// Destroy from those scripts must not start it again.
     bool destroying() const { return destroying_; }
     void set_destroying() { destroying_ = true; }
-    void mark_destroyed() { destroyed_ = true; }
+    void mark_destroyed();
 
     // --- Type flags ---
     virtual bool is_frame() const { return false; }
 
     enum class ControlType : u8 { Generic, Edit, ItemList, Scrollbar, Movie };
     ControlType control_type() const { return control_type_; }
-    void set_control_type(ControlType t) { control_type_ = t; }
+    void set_control_type(ControlType t);
 
     // --- Bitmap state ---
     const std::string& texture_path() const { return texture_path_; }
@@ -365,6 +368,9 @@ public:
     const std::optional<WorldMesh>& world_mesh() const { return world_mesh_; }
 
 private:
+    friend class UIControlRegistry;
+
+    UIControlRegistry* registry_ = nullptr;
     u32 control_id_ = 0;
     std::string name_;
     int lua_table_ref_ = -2; // LUA_NOREF
@@ -501,8 +507,17 @@ public:
     /// Destroy a control by ID (marks destroyed, does not immediately free).
     void destroy(u32 id);
 
-    /// Get all live controls (for frame update iteration).
+    /// Get all live controls (for iteration / tests).
     const std::vector<std::unique_ptr<UIControl>>& all() const { return controls_; }
+
+    /// Live controls with needs_frame_update() == true, in ascending control_id() order.
+    const std::vector<UIControl*>& active_frame_controls() const { return active_frame_controls_; }
+
+    /// Live WorldView controls, in ascending control_id() order.
+    const std::vector<WorldView*>& world_views() const { return world_views_; }
+
+    /// Live Movie controls, in ascending control_id() order.
+    const std::vector<UIControl*>& movies() const { return movies_; }
 
     /// Total live control count.
     u32 count() const;
@@ -538,7 +553,17 @@ public:
     const UserDecals& user_decals() const { return user_decals_; }
 
 private:
+    friend class UIControl;
+
+    void on_needs_frame_update_changed(UIControl* ctrl, bool needs);
+    void on_control_type_changed(UIControl* ctrl, UIControl::ControlType old_type,
+                                 UIControl::ControlType new_type);
+    void on_control_destroyed(UIControl* ctrl);
+
     std::vector<std::unique_ptr<UIControl>> controls_;
+    std::vector<UIControl*> active_frame_controls_;
+    std::vector<WorldView*> world_views_;
+    std::vector<UIControl*> movies_;
     UserDecals user_decals_;
     u32 next_id_ = 1;
     UIControl* keyboard_focus_ = nullptr;

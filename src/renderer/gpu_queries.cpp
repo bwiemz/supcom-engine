@@ -86,6 +86,7 @@ void GpuFrameQueries::destroy(VkDevice device) {
     timestamps_ = VK_NULL_HANDLE;
     statistics_ = VK_NULL_HANDLE;
     slots_.clear();
+    open_ = ~0u;
 }
 
 void GpuFrameQueries::collect(VkDevice device, u32 slot) {
@@ -93,7 +94,9 @@ void GpuFrameQueries::collect(VkDevice device, u32 slot) {
     Slot& held = slots_[slot];
     Frame frame;
     frame.sequence = held.sequence;
+    const bool had_stats = held.stats_active;
     held.sequence = 0;
+    held.stats_active = false;
     if (timestamps_) {
         const u32 written = held.marks.written();
         std::array<u64, kQueriesPerSlot> ticks{};
@@ -113,7 +116,7 @@ void GpuFrameQueries::collect(VkDevice device, u32 slot) {
             }
         }
     }
-    if (statistics_) {
+    if (had_stats && statistics_) {
         std::array<u64, 3> counts{}; // in the order of their bits
         if (vkGetQueryPoolResults(device, statistics_, slot, 1, sizeof(counts), counts.data(),
                                   sizeof(counts), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
@@ -135,11 +138,13 @@ void GpuFrameQueries::begin(VkCommandBuffer cmd, u32 slot, u64 sequence) {
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timestamps_,
                             kQueriesPerSlot * slot);
     }
-    if (statistics_) {
+    const bool use_stats = statistics_ != VK_NULL_HANDLE && counting_statistics_;
+    slots_[slot].stats_active = use_stats;
+    if (use_stats) {
         vkCmdResetQueryPool(cmd, statistics_, slot, 1);
         vkCmdBeginQuery(cmd, statistics_, slot, 0);
     }
-    slots_[slot].sequence = (timestamps_ || statistics_) ? sequence : 0;
+    slots_[slot].sequence = (timestamps_ || use_stats) ? sequence : 0;
 }
 
 void GpuFrameQueries::mark(VkCommandBuffer cmd, Pass pass) {
@@ -152,7 +157,7 @@ void GpuFrameQueries::mark(VkCommandBuffer cmd, Pass pass) {
 void GpuFrameQueries::end(VkCommandBuffer cmd, u32 slot) {
     open_ = ~0u;
     if (slot >= slots_.size() || slots_[slot].sequence == 0) return;
-    if (statistics_) vkCmdEndQuery(cmd, statistics_, slot);
+    if (slots_[slot].stats_active && statistics_) vkCmdEndQuery(cmd, statistics_, slot);
     if (timestamps_)
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps_,
                             kQueriesPerSlot * slot + slots_[slot].marks.end());

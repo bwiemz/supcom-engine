@@ -41,6 +41,13 @@ typedef enum {
 
 #define fasttm(l,et,e)	gfasttm(G(l), et, e)
 
+/* OpenSupCom: cached weak-mode bits in metatable Table::flags (bits 5..7,
+   cleared automatically when luaH_set sets t->flags = 0). */
+#define TM_MODECACHED      (1u << 5)
+#define TM_WEAKKEY         (1u << 6)
+#define TM_WEAKVALUE       (1u << 7)
+#define TM_FASTFLAGS_INIT  ((1u << (TM_EQ + 1)) - 1u)
+
 
 const TObject *luaT_gettm (Table *events, TMS event, TString *ename);
 const TObject *luaT_gettmbyobj (lua_State *L, const TObject *o, TMS event);

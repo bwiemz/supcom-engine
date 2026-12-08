@@ -370,7 +370,7 @@ void test_strategic_icons(TestContext& ctx) {
             return false;
         }
         const renderer::UIQuad& q = *at.front();
-        return q.texture_ds == tex->descriptor_set &&
+        return r.strategic_icons().quad_matches_texture(q, tex->descriptor_set) &&
                q.inst.rect[2] == static_cast<f32>(tex->width & ~1u) &&
                q.inst.rect[3] == static_cast<f32>(tex->height & ~1u) &&
                std::abs(q.inst.color[0] - tint[0]) < 0.01f &&
@@ -664,10 +664,9 @@ void test_strategic_icons(TestContext& ctx) {
             const f32 x = std::floor(area.x + e->position.x / map_w * area.w);
             const f32 y = std::floor(area.y + e->position.z / map_h * area.h);
             for (const renderer::UIQuad& q : r.minimap().quads()) {
-                if (tex && q.texture_ds == tex->descriptor_set && q.inst.rect[2] == 20.0f &&
-                    std::abs(q.inst.rect[0] + 10.0f - x) < 1.0f &&
-                    std::abs(q.inst.rect[1] + 10.0f - y) < 1.0f && q.inst.uv[1] == 1.0f &&
-                    q.inst.uv[3] == 0.0f) {
+                if (tex && r.strategic_icons().quad_matches_texture(q, tex->descriptor_set, true) &&
+                    q.inst.rect[2] == 20.0f && std::abs(q.inst.rect[0] + 10.0f - x) < 1.0f &&
+                    std::abs(q.inst.rect[1] + 10.0f - y) < 1.0f) {
                     ++icons;
                 }
             }
@@ -1034,7 +1033,8 @@ void test_strategic_icons(TestContext& ctx) {
         const auto& map_quads = big.minimap().quads();
         for (size_t i = 0; i < map_quads.size(); ++i) {
             const renderer::UIQuad& q = map_quads[i];
-            if (!tex || q.texture_ds != tex->descriptor_set || image.width == 0) {
+            if (!tex || !big.strategic_icons().quad_matches_texture(q, tex->descriptor_set, true) ||
+                image.width == 0) {
                 continue;
             }
             std::vector<std::array<f32, 4>> later;

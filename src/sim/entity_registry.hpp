@@ -10,15 +10,14 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <map>
 #include <memory>
 #include <set>
 #include <type_traits>
-#include <unordered_map>
-#include <unordered_set>
-#include <map>
 #include <unordered_map>
 #include <vector>
 
@@ -29,9 +28,11 @@ class Terrain;
 namespace osc::sim {
 
 class Entity;
+class Prop;
 class Unit;
 enum class CommandType : u8;
 struct Fnv;
+struct StaticPropTable;
 
 class EntityRegistry {
     friend struct StateIO; // snapshots (state_io.hpp)
@@ -105,7 +106,7 @@ public:
 
     /// Whether `e` is a registered entity, asked without reading it: a Lua
     /// handle's pointer may be a platoon's, a brain's, or a freed entity's.
-    bool holds(const void* e) const { return live_.count(e) != 0; }
+    bool holds(const void* e) const { return live_.contains(e); }
     /// Whether `e` is an entity unregistered since the last collect_garbage
     /// (its memory, and a script's handle to it, live to the beat's end).
     bool departed(const void* e) const {
@@ -189,6 +190,19 @@ public:
             x, z, radius, army_mask, include_overflow, out,
             [](const Entity& e, void* ctx) { return (*static_cast<Keep*>(ctx))(e); },
             const_cast<void*>(static_cast<const void*>(&keep)));
+    }
+
+    /// Visit live units belonging to armies in `army_mask` (plus armies < 0 or >= 32 when
+    /// `include_overflow` is true) within `radius` of (x, z), in arbitrary order with no
+    /// allocation or sort. `visit(const Unit&)` returns true to continue or false to stop early.
+    template <typename F>
+    void for_each_unit_in_radius_for_armies(f32 x, f32 z, f32 radius, u32 army_mask,
+                                            bool include_overflow, F&& visit) const {
+        using Visit = std::remove_reference_t<F>;
+        for_each_unit_in_radius_for_armies_impl(
+            x, z, radius, army_mask, include_overflow,
+            [](const Unit& u, void* ctx) { return (*static_cast<Visit*>(ctx))(u); },
+            const_cast<void*>(static_cast<const void*>(&visit)));
     }
 
     /// units_in_radius's units that `keep` keeps, in the same ascending id
@@ -310,6 +324,38 @@ public:
         for (size_t i = 0; i < unit_order_.size(); ++i)
             if (Entity* e = unit_order_[i].entity) fn(*e);
     }
+
+    /// Iterate non-prop entities alone (units, projectiles, shields, beams, script entities),
+    /// skipping stationary map props during per-tick snapshot capture.
+    template <typename F> void for_each_non_prop(F&& fn) const {
+        const Walking guard(walking_);
+        const size_t n = non_prop_order_.size();
+        for (size_t i = 0; i < n; ++i)
+            if (Entity* e = non_prop_order_[i].entity) fn(*e);
+    }
+
+    /// Iterate props alone, in creation order.
+    template <typename F> void for_each_prop(F&& fn) const {
+        const Walking guard(walking_);
+        const size_t n = prop_order_.size();
+        for (size_t i = 0; i < n; ++i)
+            if (Entity* e = prop_order_[i].entity) fn(*e);
+    }
+
+    /// Monotonic process-unique generation bumped on full StaticPropTable rebuilds
+    /// (initial build, compaction, StateIO load, or explicit invalidation).
+    u64 static_prop_gen() const { return static_prop_gen_; }
+    void bump_static_prop_gen() const;
+    void note_prop_mutated(const Prop& prop) const;
+    void note_prop_removed(const Prop& prop) const;
+    std::shared_ptr<const StaticPropTable> cached_static_props() const;
+    const std::vector<EntityId>& static_prop_tombstones() const { return static_prop_tombstones_; }
+    void set_cached_static_props(std::shared_ptr<const StaticPropTable> table,
+                                 std::vector<EntityId> dynamic_prop_ids) const;
+    /// Append live dynamic/overlay props to `out`, pruning destroyed ones in place.
+    /// Returns how many of the appended props are currently stationary (`!is_dynamic_fn(p)`).
+    size_t collect_live_dynamic_props(std::vector<const Entity*>& out,
+                                      bool (*is_dynamic_fn)(const Prop&)) const;
 
     u32 grid_width() const { return grid_width_; }
     u32 grid_height() const { return grid_height_; }
@@ -435,11 +481,202 @@ public:
     void invalidate_unit_indexes() const;
 
 private:
+    /// Flat open-addressed table of live Entity* pointers for unread-safe holds().
+    /// Keeps load <= 50% with tombstones; never dereferences keys.
+    class LivePointerSet {
+    public:
+        bool contains(const void* p) const noexcept {
+            if (!p || slots_.empty()) return false;
+            const void* tomb = tombstone();
+            const size_t mask = slots_.size() - 1;
+            size_t slot = hash_slot(p);
+            for (;;) {
+                const void* v = slots_[slot];
+                if (v == nullptr) return false;
+                if (v == p && v != tomb) return true;
+                slot = (slot + 1) & mask;
+            }
+        }
+        size_t count(const void* p) const noexcept { return contains(p) ? 1 : 0; }
+        size_t size() const noexcept { return count_; }
+
+        void insert(const void* p) {
+            if (!p) return;
+            if (slots_.empty() || (used_ + 1) * 2 > slots_.size()) {
+                const size_t next_cap =
+                    slots_.empty()
+                        ? 64
+                        : ((count_ + 1) * 4 <= slots_.size() ? slots_.size() : slots_.size() * 2);
+                rehash(next_cap);
+            }
+            const void* tomb = tombstone();
+            const size_t mask = slots_.size() - 1;
+            size_t slot = hash_slot(p);
+            size_t first_tomb = slots_.size();
+            for (;;) {
+                const void* v = slots_[slot];
+                if (v == tomb) {
+                    if (first_tomb == slots_.size()) first_tomb = slot;
+                } else if (v == p) {
+                    return;
+                } else if (v == nullptr) {
+                    if (first_tomb != slots_.size()) {
+                        slots_[first_tomb] = p;
+                    } else {
+                        slots_[slot] = p;
+                        ++used_;
+                    }
+                    ++count_;
+                    return;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        void erase(const void* p) noexcept {
+            if (!p || slots_.empty()) return;
+            const void* tomb = tombstone();
+            const size_t mask = slots_.size() - 1;
+            size_t slot = hash_slot(p);
+            for (;;) {
+                const void* v = slots_[slot];
+                if (v == nullptr) return;
+                if (v == p && v != tomb) {
+                    slots_[slot] = tomb;
+                    --count_;
+                    return;
+                }
+                slot = (slot + 1) & mask;
+            }
+        }
+
+        void clear() noexcept {
+            if (slots_.size() > 1024) {
+                slots_.clear();
+                slots_.shrink_to_fit();
+                shift_ = 64;
+            } else {
+                std::fill(slots_.begin(), slots_.end(), nullptr);
+            }
+            count_ = 0;
+            used_ = 0;
+        }
+
+    private:
+        static constexpr u64 kFibMult = 11400714819323198485ull;
+        static const void* tombstone() noexcept {
+            static constexpr char kTombstoneTag = 0;
+            return &kTombstoneTag;
+        }
+
+        size_t hash_slot(const void* p) const noexcept {
+            const uintptr_t key = reinterpret_cast<uintptr_t>(p);
+            return static_cast<size_t>((static_cast<u64>(key >> 3) * kFibMult) >> shift_);
+        }
+
+        void rehash(size_t cap) {
+            std::vector<const void*> next(cap, nullptr);
+            const void* tomb = tombstone();
+            const u32 next_shift = static_cast<u32>(64 - std::countr_zero(cap));
+            const size_t mask = cap - 1;
+            size_t next_count = 0;
+            for (const void* v : slots_) {
+                if (v == nullptr || v == tomb) continue;
+                const uintptr_t key = reinterpret_cast<uintptr_t>(v);
+                size_t slot =
+                    static_cast<size_t>((static_cast<u64>(key >> 3) * kFibMult) >> next_shift);
+                while (next[slot] != nullptr) {
+                    slot = (slot + 1) & mask;
+                }
+                next[slot] = v;
+                ++next_count;
+            }
+            slots_ = std::move(next);
+            shift_ = next_shift;
+            count_ = next_count;
+            used_ = next_count;
+        }
+
+        std::vector<const void*> slots_;
+        u32 shift_ = 64;
+        size_t count_ = 0;
+        size_t used_ = 0;
+    };
+
+    /// Dense per-(family|source) table mapping Moho 32-bit ids to live EntityIds.
+    /// High 12 bits (moho >> 20) select a bucket in O(1); low 20 bits index slots directly.
+    class MohoIdTable {
+    public:
+        EntityId find_id(u32 moho) const noexcept {
+            if (prefix_to_bucket_.empty()) return EntityId{};
+            const u16 bi = prefix_to_bucket_[moho >> 20];
+            if (bi == kNoBucket) return EntityId{};
+            const auto& slots = buckets_[bi].slots;
+            const u32 idx = moho & 0xFFFFFu;
+            return idx < slots.size() ? slots[idx] : EntityId{};
+        }
+
+        bool contains(u32 moho) const noexcept { return static_cast<bool>(find_id(moho)); }
+
+        EntityId& operator[](u32 moho) {
+            if (prefix_to_bucket_.empty()) {
+                prefix_to_bucket_.assign(kPrefixCount, kNoBucket);
+            }
+            const u32 prefix = moho >> 20;
+            u16 bi = prefix_to_bucket_[prefix];
+            if (bi == kNoBucket) {
+                bi = static_cast<u16>(buckets_.size());
+                prefix_to_bucket_[prefix] = bi;
+                buckets_.push_back({prefix, {}});
+            }
+            auto& slots = buckets_[bi].slots;
+            const u32 idx = moho & 0xFFFFFu;
+            if (idx >= slots.size()) {
+                const size_t needed = static_cast<size_t>(idx) + 1;
+                if (needed > slots.capacity()) {
+                    slots.reserve(std::max(needed, std::max<size_t>(slots.capacity() * 2, 64)));
+                }
+                slots.resize(needed);
+            }
+            return slots[idx];
+        }
+
+        void erase(u32 moho) noexcept {
+            if (prefix_to_bucket_.empty()) return;
+            const u16 bi = prefix_to_bucket_[moho >> 20];
+            if (bi == kNoBucket) return;
+            auto& slots = buckets_[bi].slots;
+            const u32 idx = moho & 0xFFFFFu;
+            if (idx < slots.size()) {
+                slots[idx] = EntityId{};
+            }
+        }
+
+        void clear() noexcept {
+            for (const auto& b : buckets_) {
+                prefix_to_bucket_[b.prefix] = kNoBucket;
+            }
+            buckets_.clear();
+        }
+
+    private:
+        static constexpr size_t kPrefixCount = 4096;
+        static constexpr u16 kNoBucket = 0xFFFFu;
+
+        struct Bucket {
+            u32 prefix = 0;
+            std::vector<EntityId> slots;
+        };
+
+        std::vector<u16> prefix_to_bucket_;
+        std::vector<Bucket> buckets_;
+    };
+
     /// Every live entity by its id: looked up, never walked (order_ is the order).
     EntityTable entities_;
-    std::unordered_map<u32, EntityId> live_by_moho_;
+    MohoIdTable live_by_moho_;
     size_t live_count_ = 0;
-    std::unordered_set<const void*> live_; ///< the registered entities, for holds()
+    LivePointerSet live_; ///< the registered entities, for holds()
     /// Every live entity in the order it was made (a new one appends).
     /// A removed entity leaves a null slot until compact(), so a walk in
     /// progress keeps its place.
@@ -451,8 +688,10 @@ private:
         u64 seq = 0;
     };
     std::vector<Slot> order_;
-    std::vector<Slot> unit_order_; ///< the units of order_, for for_each_unit
-    size_t removed_slots_ = 0;     ///< null slots in order_ (and so in unit_order_)
+    std::vector<Slot> unit_order_;     ///< the units of order_, for for_each_unit
+    std::vector<Slot> non_prop_order_; ///< order_ without props, for fast snapshot capture
+    std::vector<Slot> prop_order_;     ///< the props of order_, for StaticPropTable rebuilds
+    size_t removed_slots_ = 0;         ///< null slots in order_ (and so in unit_order_)
     /// The next entity's Slot::seq.
     u64 next_seq_ = 1;
     /// The slot of `slots` (order_ or unit_order_) whose seq is `seq`, by a
@@ -555,6 +794,12 @@ private:
     mutable std::vector<Entity*> dirty_coords_batch_;
     mutable bool dirty_coords_all_ = false;
     mutable bool dirty_coords_has_dead_ = false;
+    mutable u64 static_prop_gen_ = 0;
+    mutable std::shared_ptr<const StaticPropTable> static_props_cache_;
+    mutable std::vector<EntityId> dynamic_prop_ids_;
+    mutable std::vector<EntityId> static_prop_tombstones_;
+
+    void insert_static_prop_tombstone(EntityId id) const;
 
     void ensure_command_holders() const;
     void index_add_command(Unit& unit, u32 command_id, CommandType type) const;
@@ -582,6 +827,10 @@ private:
     void units_in_radius_for_armies_impl(f32 x, f32 z, f32 radius, u32 army_mask,
                                          bool include_overflow, std::vector<Entity*>& out,
                                          bool (*keep)(const Entity&, void*), void* ctx) const;
+    void for_each_unit_in_radius_for_armies_impl(f32 x, f32 z, f32 radius, u32 army_mask,
+                                                 bool include_overflow,
+                                                 bool (*visit)(const Unit&, void*),
+                                                 void* ctx) const;
     static u8 target_army_slot(i32 army);
     void target_world_to_cell(f32 wx, f32 wz, i32& cx, i32& cz) const;
     void ensure_target_grid() const;

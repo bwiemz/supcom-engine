@@ -10,6 +10,7 @@
 
 #include <limits.h>
 #include <stddef.h>
+#include <stdint.h>
 
 
 #include "lua.h"
@@ -114,8 +115,9 @@ typedef LUA_UACNUMBER l_uacNumber;
 /*
 ** type for virtual-machine instructions
 ** must be an unsigned with (at least) 4 bytes (see details in lopcodes.h)
+** OpenSupCom: fixed 32-bit width across LP64 and LLP64 platforms.
 */
-typedef unsigned long Instruction;
+typedef uint32_t Instruction;
 
 
 /* maximum depth for calls (unsigned short) */

@@ -9,11 +9,10 @@
 #include "sim/entity_id.hpp"
 #include "sim/game_colors.hpp"
 
+#include <array>
 #include <iosfwd>
 #include <optional>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -112,6 +111,17 @@ inline MeshTechnique drawn_technique(const MeshDrawGroup& group) {
     return group.ghost ? MeshTechnique::UnitPlace : group.mesh->technique;
 }
 
+/// Which mesh draw pass a group belongs to (pre-bucketed during UnitRenderer::update).
+enum class MeshStage : u8 {
+    BeforeWater = 0,
+    AfterWater = 1,
+    AfterEffects = 2,
+    BeforeWaterAfterEffects = 3,
+    Reflection = 4,
+    Count = 5,
+};
+inline constexpr size_t kMeshStageCount = static_cast<size_t>(MeshStage::Count);
+
 /// Renders units as real SCM meshes where available, with cube fallback.
 class UnitRenderer {
 public:
@@ -161,6 +171,13 @@ public:
     const std::vector<MeshDrawGroup>& mesh_groups() const {
         return mesh_groups_;
     }
+    /// Indices into mesh_groups() pre-bucketed for `stage`, in draw order.
+    const std::vector<u32>& stage_groups(MeshStage stage) const {
+        return stage_groups_[static_cast<size_t>(stage)];
+    }
+    /// True if any group this frame uses MeshTechnique::MapImager (the one
+    /// mesh technique still drawn at strategic zoom).
+    bool has_map_imager() const { return has_map_imager_; }
     VkBuffer mesh_instance_buffer() const { return meshes_[fi_].buf.buffer; }
     /// This frame's mesh instances, which the groups' offsets index (the
     /// tests read a shield's transform and parameter; M211k).
@@ -224,9 +241,11 @@ private:
 
     /// A group's textures, from its mesh's files (fallbacks without them).
     void bind_mesh_textures(MeshDrawGroup& grp, TextureCache* tex_cache) const;
-    bool textures_ready(const GPUMesh& mesh, TextureCache& tex_cache);
-    void prefetch(const std::string& id, MeshCache& mesh_cache, TextureCache& tex_cache,
-                  lua_State* L);
+    bool textures_ready(const GPUMesh& mesh, TextureCache& tex_cache) const;
+    void prefetch(InternedString id, MeshCache& mesh_cache, TextureCache& tex_cache,
+                  lua_State* L) const;
+    void classify_group_stages(u32 idx);
+    void rebuild_stage_buckets();
 
     /// Make `buffer` hold `need` elements of `size` bytes, growing it to
     /// grown_capacity(), which drops what it held. False if it can't hold
@@ -255,6 +274,43 @@ private:
 
     // Per-frame draw groups (rebuilt each frame)
     std::vector<MeshDrawGroup> mesh_groups_;
+    std::array<std::vector<u32>, kMeshStageCount> stage_groups_;
+    bool has_map_imager_ = false;
+    u32 mesh_instance_total_ = 0;
+
+    // Persistent scratch buffers for update() — zero steady-state per-frame heap churn
+    struct InstanceBones {
+        const sim::EntityRecord* entity = nullptr; // live record in view.cur(), null if unskinned
+        u32 bone_count = 0;                        // 0 = no skinning
+        u64 hidden = 0;                            // bones Unit:HideBone hid (bit i, bone i)
+        const std::vector<std::array<f32, 16>>* frozen = nullptr; // a remembered structure's pose
+        bool remembered = false;     // frozen pose (even at rest: never fall back to live bones)
+        bool is_static_prop = false; // stationary prop in StaticPropTable (no pose interpolation)
+    };
+    struct GroupData {
+        const GPUMesh* mesh = nullptr;
+        std::vector<MeshInstance> instances;
+        std::vector<InstanceBones> bones;
+        u32 bones_per_instance = 0; // the most any of its instances has
+        sim::EntityId first_entity{};
+    };
+    struct GroupMapSlot {
+        const GPUMesh* key = nullptr;
+        u32 group_index = 0;
+        u32 gen = 0;
+        u8 bucket = 0;
+    };
+    struct ArmyVisual {
+        f32 r = 1.0f, g = 1.0f, b = 1.0f;
+        f32 color_lookup = 0.5f;
+    };
+    std::vector<GroupData> group_pool_;
+    std::vector<GroupMapSlot> group_map_;
+    std::array<std::vector<u32>, 4> bucket_groups_;
+    u32 group_map_gen_ = 0;
+    std::vector<ArmyVisual> army_lut_;
+    u64 texture_epoch_ = 1;
+
     /// Each entity's LOD reach, read at the entity's mesh_changes and
     /// blueprint (a SetMesh, or a later entity of the id, reads it again),
     /// and the LOD it last drew. A whole map's props then cost a look each,
@@ -270,7 +326,6 @@ private:
         f32 last_drawn_scale = 0.0f;
     };
     EntityCache<CachedReach> reaches_;
-    std::unordered_set<const GPUMesh*> ready_;
 
     sim::GameColors game_colors_;
     const ReconView* recon_ = nullptr;

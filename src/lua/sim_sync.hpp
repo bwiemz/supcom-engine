@@ -1,11 +1,15 @@
 #pragma once
 
 #include "core/lua_copy.hpp"
+#include "core/types.hpp"
 #include "sim/entity_id.hpp"
 
 #include <deque>
+#include <map>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 struct lua_State;
@@ -50,8 +54,101 @@ using core::copy_lua_value;
 /// neither.
 std::string army_stats_xml(lua_State* sim_L, const sim::SimState& sim);
 
-/// The sim -> user channel's beats (Moho's mSyncDataQueue): each beat's Sync table, copied out
-/// of the sim state as the beat ends, waits here for the user side; a save holds none of them.
+/// Flat C++ arena carrying one beat's plain-data Sync graph from sim_L to ui_L
+/// without an intermediate Lua VM or stop-the-world GC on the sim thread.
+struct SyncPacket {
+    enum class Tag : u8 {
+        Nil = 0,
+        BoolFalse,
+        BoolTrue,
+        Number,
+        String,
+        Table,
+    };
+
+    struct Value {
+        Tag tag = Tag::Nil;
+        u32 len = 0; // byte length for String
+        union {
+            double num;
+            u32 offset;   // byte offset in strings
+            u32 table_id; // index in tables
+        };
+        Value() : num(0.0) {}
+
+        static Value make_nil() { return Value{}; }
+        static Value make_bool(bool b) {
+            Value v;
+            v.tag = b ? Tag::BoolTrue : Tag::BoolFalse;
+            return v;
+        }
+        static Value make_number(double d) {
+            Value v;
+            v.tag = Tag::Number;
+            v.num = d;
+            return v;
+        }
+        static Value make_string(u32 off, u32 n) {
+            Value v;
+            v.tag = Tag::String;
+            v.len = n;
+            v.offset = off;
+            return v;
+        }
+        static Value make_table(u32 id) {
+            Value v;
+            v.tag = Tag::Table;
+            v.table_id = id;
+            return v;
+        }
+    };
+
+    struct Entry {
+        Value key;
+        Value val;
+    };
+
+    struct TableDesc {
+        u32 entry_offset = 0;
+        u32 entry_count = 0;
+        u32 array_count = 0;
+        u32 hash_count = 0;
+        u32 ref_count = 0; ///< >= 2 when shared or cyclic; cached during unpack
+    };
+
+    /// Deferred snapshot of SimState::sync_army()'s stats built into ui_L on deliver().
+    struct ArmyStatsSnapshot {
+        u32 tick = 0;
+        std::vector<std::pair<std::string, f32>> floats;
+        std::vector<std::pair<std::string, std::map<std::string, f64>>> blueprints;
+    };
+
+    std::vector<char> strings;
+    std::vector<TableDesc> tables;
+    std::vector<Entry> entries;
+    Value root;
+
+    std::optional<i32>
+        focus_army_changed; ///< 0-based army (-1 observer) from Sync.FocusArmyChanged.new
+    std::optional<ArmyStatsSnapshot> army_stats_tree;
+    std::vector<std::string> print_lines;
+    std::string xml_army_stats;
+
+    void clear() {
+        strings.clear();
+        tables.clear();
+        entries.clear();
+        root = Value{};
+        focus_army_changed.reset();
+        army_stats_tree.reset();
+        print_lines.clear();
+        xml_army_stats.clear();
+    }
+};
+
+/// The sim -> user channel's beats (Moho's mSyncDataQueue): each beat's Sync table, packed out
+/// of the sim state into a flat C++ arena as the beat ends, waits here for the user side; a save
+/// holds none of them.
 class SyncQueue {
 public:
     SyncQueue();
@@ -79,11 +176,15 @@ private:
     /// since the last Sync (Sim::mSyncFilter.maskB), then the focus request (with
     /// NoteFocusArmyChanged). From ui_L, or without it what prepare_threaded took.
     void apply_ui_filter(lua_State* sim_L, lua_State* ui_L);
+    void pack_sync_table(lua_State* sim_L, int sync_idx, SyncPacket& pkt);
+    void unpack_sync_table(const SyncPacket& pkt, lua_State* ui_L);
 
-    lua_State* packets_state_ = nullptr;
-    std::deque<int> packets_;
-    std::deque<std::vector<std::string>> print_lines_;
-    std::deque<std::string> army_stats_; ///< each queued beat's army stats document, or empty
+    std::deque<SyncPacket> packets_;
+    std::vector<SyncPacket> free_packets_;
+    std::unordered_map<const void*, u32> pack_seen_;
+    std::vector<SyncPacket::Entry> pack_scratch_;
+    std::vector<int> unpack_refs_;
+    std::vector<u32> unpack_used_refs_;
     std::optional<int> ui_request_;
     std::optional<std::vector<sim::EntityId>> ui_selection_;
 };

@@ -9,6 +9,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -94,6 +95,13 @@ static void to_lower(std::string& s) {
                    [](unsigned char c) { return std::tolower(c); });
 }
 
+namespace {
+u64 next_texture_epoch() {
+    static std::atomic<u64> counter{1};
+    return counter.fetch_add(1, std::memory_order_relaxed);
+}
+} // namespace
+
 void MeshCache::init(VkDevice device, VmaAllocator allocator, GpuUploads& uploads,
                      vfs::VirtualFileSystem* vfs, blueprints::BlueprintStore* store) {
     device_ = device;
@@ -101,37 +109,43 @@ void MeshCache::init(VkDevice device, VmaAllocator allocator, GpuUploads& upload
     uploads_ = &uploads;
     vfs_ = vfs;
     store_ = store;
+    if (texture_epoch_ <= 1) {
+        texture_epoch_ = next_texture_epoch();
+    }
+}
+
+void MeshCache::invalidate_textures() {
+    texture_epoch_ = next_texture_epoch();
 }
 
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
-const GPUMesh* MeshCache::get(const std::string& blueprint_id,
-                               lua_State* L) {
+const GPUMesh* MeshCache::get(InternedString blueprint_id, lua_State* L) {
     return get_lod(blueprint_id, 0.0f, L);
+}
+
+const GPUMesh* MeshCache::get(const std::string& blueprint_id, lua_State* L) {
+    return get(InternedString(blueprint_id), L);
 }
 
 const GPUMesh* MeshCache::get_file(const std::string& scm_path, const std::string& albedo,
                                    const std::string& shader) {
     if (device_ == VK_NULL_HANDLE || scm_path.empty()) return nullptr;
-    // Kept beside the blueprints' meshes, under a key no blueprint id has.
     const std::string resolved = resolve_shader_name(shader);
     const std::string key = "file:" + scm_path + "|" + albedo + "|" + resolved;
-    if (auto it = lod_cache_.find(key); it != lod_cache_.end())
-        return it->second.lods.empty() ? nullptr : &it->second.lods.front().mesh;
-    if (failed_.count(key)) return nullptr;
+    if (auto it = file_cache_.find(key); it != file_cache_.end()) return &it->second;
+    if (file_failed_.count(key)) return nullptr;
     GPUMesh mesh = upload_scm_mesh(scm_path);
     if (mesh.index_count == 0) {
-        failed_.insert(key);
+        file_failed_.insert(key);
         return nullptr;
     }
     mesh.texture_path = albedo;
     mesh.technique = mesh_technique(resolved);
     set_cartographic(mesh, resolved);
-    LODSet set;
-    set.lods.push_back({std::move(mesh), 0.0f});
-    return &lod_cache_.emplace(key, std::move(set)).first->second.lods.front().mesh;
+    return &file_cache_.emplace(key, std::move(mesh)).first->second;
 }
 
 const GPUMesh* lod_at(const LODSet& set, f32 metric) {
@@ -163,7 +177,7 @@ void remap_vertex_bones(sim::SCMMesh& mesh, const std::vector<u8>& remap) {
     }
 }
 
-const GPUMesh* MeshCache::get_lod(const std::string& blueprint_id, f32 metric, lua_State* L) {
+const GPUMesh* MeshCache::get_lod(InternedString blueprint_id, f32 metric, lua_State* L) {
     if (device_ == VK_NULL_HANDLE) return nullptr;
 
     if (auto it = lod_cache_.find(blueprint_id); it != lod_cache_.end()) {
@@ -182,10 +196,18 @@ const GPUMesh* MeshCache::get_lod(const std::string& blueprint_id, f32 metric, l
     return get_lod(blueprint_id, metric, L);
 }
 
-const LODSet* MeshCache::get_lod_set(const std::string& blueprint_id) const {
+const GPUMesh* MeshCache::get_lod(const std::string& blueprint_id, f32 metric, lua_State* L) {
+    return get_lod(InternedString(blueprint_id), metric, L);
+}
+
+const LODSet* MeshCache::get_lod_set(InternedString blueprint_id) const {
     auto it = lod_cache_.find(blueprint_id);
     if (it != lod_cache_.end()) return &it->second;
     return nullptr;
+}
+
+const LODSet* MeshCache::get_lod_set(const std::string& blueprint_id) const {
+    return get_lod_set(InternedString(blueprint_id));
 }
 
 // ---------------------------------------------------------------------------
@@ -426,11 +448,15 @@ bool has_mesh_technique(const std::string& shader) {
     return known;
 }
 
-f32 MeshCache::blueprint_scale(const std::string& blueprint_id, lua_State* L) {
+f32 MeshCache::blueprint_scale(InternedString blueprint_id, lua_State* L) {
     if (auto it = scale_cache_.find(blueprint_id); it != scale_cache_.end()) return it->second;
-    const f32 scale = resolve_uniform_scale(blueprint_id, L);
+    const f32 scale = resolve_uniform_scale(blueprint_id.str(), L);
     scale_cache_.emplace(blueprint_id, scale);
     return scale;
+}
+
+f32 MeshCache::blueprint_scale(const std::string& blueprint_id, lua_State* L) {
+    return blueprint_scale(InternedString(blueprint_id), L);
 }
 
 f32 MeshCache::mesh_uniform_scale(const std::string& mesh_bp_id, lua_State* L) {
@@ -471,9 +497,9 @@ std::vector<MeshCache::LodFields> MeshCache::read_lods(const std::string& mesh_b
     return lods;
 }
 
-f32 MeshCache::lod_reach(const std::string& bp_id, lua_State* L) {
+f32 MeshCache::lod_reach(InternedString bp_id, lua_State* L) {
     if (auto it = reach_cache_.find(bp_id); it != reach_cache_.end()) return it->second;
-    const std::string mesh_bp_id = resolve_mesh_bp_id(bp_id, L);
+    const std::string mesh_bp_id = resolve_mesh_bp_id(bp_id.str(), L);
     std::vector<std::optional<f32>> cutoffs;
     if (!mesh_bp_id.empty()) {
         const std::vector<LodFields> lods = read_lods(mesh_bp_id, L);
@@ -486,18 +512,23 @@ f32 MeshCache::lod_reach(const std::string& bp_id, lua_State* L) {
     return reach;
 }
 
-bool MeshCache::load_lod_set(const std::string& bp_id, lua_State* L) {
-    std::string mesh_bp_id = resolve_mesh_bp_id(bp_id, L);
+f32 MeshCache::lod_reach(const std::string& bp_id, lua_State* L) {
+    return lod_reach(InternedString(bp_id), L);
+}
+
+bool MeshCache::load_lod_set(InternedString bp_id, lua_State* L) {
+    const std::string& bp_str = bp_id.str();
+    std::string mesh_bp_id = resolve_mesh_bp_id(bp_str, L);
     if (mesh_bp_id.empty()) {
         if (failed_.size() < 5)
             spdlog::info(
-                "MeshCache: no mesh blueprint for '{}' (a unit draws a cube, else nothing)", bp_id);
-        else
-            spdlog::debug("MeshCache: no mesh blueprint for '{}'", bp_id);
+                "MeshCache: no mesh blueprint for '{}' (a unit draws a cube, else nothing)",
+                bp_str);
+        else spdlog::debug("MeshCache: no mesh blueprint for '{}'", bp_str);
         return false;
     }
 
-    f32 scale = resolve_uniform_scale(bp_id, L);
+    f32 scale = resolve_uniform_scale(bp_str, L);
     const f32 sort_order = read_mesh_number(mesh_bp_id, "SortOrder", L);
     LODSet lod_set;
 
@@ -539,13 +570,12 @@ bool MeshCache::load_lod_set(const std::string& bp_id, lua_State* L) {
     // If no LODs found with MeshName fields (common due to ExtractMeshBlueprint
     // overwriting LODs[1]), fall back to existing single-LOD loading
     if (lod_set.lods.empty()) {
-        std::string mesh_path = resolve_mesh_path(bp_id, L);
+        std::string mesh_path = resolve_mesh_path(bp_str, L);
         if (mesh_path.empty()) {
             if (failed_.size() < 5)
                 spdlog::info("MeshCache: no mesh path for '{}' (a unit draws a cube, else nothing)",
-                             bp_id);
-            else
-                spdlog::debug("MeshCache: no mesh path for '{}'", bp_id);
+                             bp_str);
+            else spdlog::debug("MeshCache: no mesh path for '{}'", bp_str);
             return false;
         }
 
@@ -579,8 +609,8 @@ bool MeshCache::load_lod_set(const std::string& bp_id, lua_State* L) {
         lod_set.lods.push_back(std::move(entry));
     }
 
-    spdlog::debug("MeshCache: loaded '{}' with {} LOD level(s), scale={:.2f}",
-                   bp_id, lod_set.lods.size(), scale);
+    spdlog::debug("MeshCache: loaded '{}' with {} LOD level(s), scale={:.2f}", bp_str,
+                  lod_set.lods.size(), scale);
 
     lod_cache_[bp_id] = std::move(lod_set);
     return true;
@@ -889,10 +919,19 @@ void MeshCache::destroy(VkDevice device, VmaAllocator allocator) {
                                  entry.mesh.index_buf.allocation);
         }
     }
+    for (auto& [id, mesh] : file_cache_) {
+        if (mesh.vertex_buf.buffer)
+            vmaDestroyBuffer(allocator, mesh.vertex_buf.buffer, mesh.vertex_buf.allocation);
+        if (mesh.index_buf.buffer)
+            vmaDestroyBuffer(allocator, mesh.index_buf.buffer, mesh.index_buf.allocation);
+    }
     lod_cache_.clear();
+    file_cache_.clear();
+    file_failed_.clear();
     failed_.clear();
     scale_cache_.clear();
     forget_reaches();
+    invalidate_textures();
 }
 
 } // namespace osc::renderer

@@ -10,6 +10,7 @@
 
 #include <array>
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -116,6 +117,7 @@ struct EntityRecord {
     f32 skirt_size_x = 0, skirt_size_z = 0, skirt_offset_x = 0, skirt_offset_z = 0;
     bool is_being_built = false;
     bool is_mobile = false; ///< Unit::is_mobile: its blueprint's motion type (M215a)
+    u16 skeleton_bones = 0; ///< skeleton bone count (used by HideBone when bone_count == 0)
     /// Each army's recon of it (bit per army; M215d): in its line of sight
     /// now (a cloak defeats vision, omni the cloak), and detected by any
     /// sense (stealth defeats radar and sonar; radar reaches it only above
@@ -134,6 +136,7 @@ struct EntityRecord {
     u32 command_offset = 0, command_count = 0;   ///< into WorldSnapshot::commands
     u32 rally_offset = 0, rally_count = 0;       ///< a factory's rally orders, likewise
     u32 intel_offset = 0, intel_count = 0;       ///< into WorldSnapshot::intel
+    f32 vision_radius = 0;                       ///< Vision intel radius (>= 1), or 0 if none
     u32 adjacent_offset = 0, adjacent_count = 0; ///< into WorldSnapshot::adjacent
     u32 weapon_range_offset = 0, weapon_range_count = 0; ///< into WorldSnapshot::weapon_ranges
     u16 script_bits = 0; ///< its toggles' script bits (Unit::script_bits)
@@ -283,10 +286,43 @@ struct SightMap {
 /// Army `army`'s sight in `sim` now (nothing for an army it hasn't).
 void capture_sight(const SimState& sim, i32 army, SightMap& out);
 
+/// Immutable copy-on-write snapshot of stationary props (trees, rocks, static
+/// wrecks), ascending by EntityId. Shared across unchanged beats via
+/// std::shared_ptr so capture_world never re-copies stationary map props.
+struct StaticPropTable {
+    u64 generation = 0;                 ///< EntityRegistry::static_prop_gen() at build time
+    std::vector<EntityRecord> entities; ///< ascending id, all is_prop == true
+    std::vector<BoneMatrix> bones;      ///< TryCopyPose skinning matrices for static wrecks
+
+    const EntityRecord* find(EntityId id) const;
+    std::span<const BoneMatrix> bones_of(const EntityRecord& e) const {
+        if (e.bone_count == 0) return {};
+        return {bones.data() + e.bone_offset, e.bone_count};
+    }
+};
+
 /// The world as the renderer draws it, captured once per sim beat.
 struct WorldSnapshot {
     u32 tick = 0;
-    std::vector<EntityRecord> entities; ///< ascending id
+    /// Dynamic entities (units, projectiles, shields, beams, script entities,
+    /// and moving/falling/sinking/attached/scrolling props), ascending id.
+    std::vector<EntityRecord> entities;
+    /// Versioned COW table of stationary props (trees, rocks, static wrecks),
+    /// ascending id. Shared across beats with a small tombstone overlay until
+    /// compaction threshold is reached.
+    std::shared_ptr<const StaticPropTable> static_props;
+    /// Ascending EntityIds present in `static_props->entities` that have since
+    /// been mutated (now live in `entities`) or destroyed (skipped everywhere).
+    std::vector<EntityId> static_prop_tombstones;
+    /// Kind-partitioned indices into `entities` (each strictly ascending id),
+    /// populated by capture_world(). Helpers fall back to scanning `entities`
+    /// when a snapshot is hand-constructed or edited in place by tests.
+    std::vector<u32> unit_indices;
+    std::vector<u32> projectile_indices;
+    std::vector<u32> beam_indices;
+    std::vector<u32> dynamic_prop_indices;
+    bool kind_indices_built = false;
+    size_t kind_indexed_count = 0;
     std::vector<BoneMatrix> bones;      ///< pooled animated poses
     std::vector<CommandRecord> commands;
     std::vector<IntelRecord> intel;
@@ -312,19 +348,123 @@ struct WorldSnapshot {
     u64 serial = 0;
     /// Each entity's place in the snapshot captured before this one (the
     /// one whose serial is `previous_serial`): the same entity, not
-    /// teleported since (its snap_serial), else kNoPrevious. A frame pairs
-    /// the two records by it rather than searching (FrameView).
+    /// teleported since (its snap_serial), else kNoPrevious. High bit
+    /// `kPrevInStaticBit` (when != kNoPrevious) indexes `prev.static_props->entities`
+    /// for a prop that just transitioned from static to dynamic.
     std::vector<u32> previous;
     u64 previous_serial = 0;
     static constexpr u32 kNoPrevious = 0xFFFFFFFFu;
+    static constexpr u32 kPrevInStaticBit = 0x80000000u;
 
     const EntityRecord* find(EntityId id) const;
+    const EntityRecord* find_unit(EntityId id) const;
+    bool has_valid_kind_indices() const {
+        return kind_indices_built && kind_indexed_count == entities.size();
+    }
+    bool is_static_prop_record(const EntityRecord& e) const {
+        if (!static_props || static_props->entities.empty()) return false;
+        const EntityRecord* first = static_props->entities.data();
+        const std::less<const EntityRecord*> before;
+        return !before(&e, first) && before(&e, first + static_props->entities.size());
+    }
+    bool is_static_prop_tombstoned(EntityId id) const {
+        if (static_prop_tombstones.empty()) return false;
+        const auto it =
+            std::lower_bound(static_prop_tombstones.begin(), static_prop_tombstones.end(), id);
+        return it != static_prop_tombstones.end() && *it == id;
+    }
+    std::span<const EntityRecord> static_prop_entities() const {
+        return static_props ? std::span<const EntityRecord>(static_props->entities)
+                            : std::span<const EntityRecord>();
+    }
+    size_t total_entity_count() const {
+        const size_t static_n = static_props ? static_props->entities.size() : 0;
+        const size_t live_static = static_n >= static_prop_tombstones.size()
+                                       ? static_n - static_prop_tombstones.size()
+                                       : 0;
+        return entities.size() + live_static;
+    }
+
+    template <typename Fn> void for_each_unit(Fn&& fn) const {
+        if (has_valid_kind_indices()) {
+            for (const u32 idx : unit_indices) fn(entities[idx]);
+            return;
+        }
+        for (const EntityRecord& e : entities)
+            if (e.is_unit) fn(e);
+    }
+    template <typename Fn> void for_each_projectile(Fn&& fn) const {
+        if (has_valid_kind_indices()) {
+            for (const u32 idx : projectile_indices) fn(entities[idx]);
+            return;
+        }
+        for (const EntityRecord& e : entities)
+            if (e.is_projectile) fn(e);
+    }
+    template <typename Fn> void for_each_beam(Fn&& fn) const {
+        if (has_valid_kind_indices()) {
+            for (const u32 idx : beam_indices) fn(entities[idx]);
+            return;
+        }
+        for (const EntityRecord& e : entities)
+            if (e.is_collision_beam) fn(e);
+    }
+    /// Visit dynamic `entities` and live (non-tombstoned) `static_props` merged
+    /// in ascending EntityId order, passing `(const EntityRecord&, bool is_static_prop)`
+    /// so callers can preserve EntityId ordering while skipping interpolation on static props.
+    template <typename Fn> void for_each_entity_ordered_with_static(Fn&& fn) const {
+        const auto sp = static_prop_entities();
+        if (sp.empty()) {
+            for (const EntityRecord& e : entities) fn(e, false);
+            return;
+        }
+        const auto& tombs = static_prop_tombstones;
+        const size_t dn = entities.size();
+        const size_t sn = sp.size();
+        const size_t tn = tombs.size();
+        size_t i = 0;
+        size_t j = 0;
+        size_t t = 0;
+        const auto skip_tombstoned = [&] {
+            while (j < sn && t < tn) {
+                if (tombs[t] < sp[j].id) {
+                    ++t;
+                } else if (tombs[t] == sp[j].id) {
+                    ++j;
+                    ++t;
+                } else {
+                    break;
+                }
+            }
+        };
+        skip_tombstoned();
+        while (i < dn && j < sn) {
+            if (entities[i].id < sp[j].id) {
+                fn(entities[i++], false);
+            } else {
+                fn(sp[j++], true);
+                skip_tombstoned();
+            }
+        }
+        while (i < dn) fn(entities[i++], false);
+        while (j < sn) {
+            fn(sp[j++], true);
+            skip_tombstoned();
+        }
+    }
+    /// Visit dynamic `entities` and `static_props` merged in ascending EntityId order.
+    template <typename Fn> void for_each_entity_ordered(Fn&& fn) const {
+        for_each_entity_ordered_with_static([&](const EntityRecord& e, bool) { fn(e); });
+    }
+
     const ArmyRecord* army(i32 index) const {
         return index >= 0 && static_cast<size_t>(index) < armies.size()
                    ? &armies[static_cast<size_t>(index)]
                    : nullptr;
     }
     std::span<const BoneMatrix> bones_of(const EntityRecord& e) const {
+        if (e.bone_count == 0) return {};
+        if (is_static_prop_record(e)) return static_props->bones_of(e);
         return {bones.data() + e.bone_offset, e.bone_count};
     }
     std::span<const CommandRecord> rally_of(const EntityRecord& e) const {
@@ -483,11 +623,34 @@ public:
     const WorldSnapshot* prev() const { return prev_; }
     const WorldSnapshot* cur() const { return cur_; }
 
-    /// The newest tick's entities (empty without history).
+    /// The newest tick's dynamic entities (empty without history).
     std::span<const EntityRecord> entities() const {
         return cur_ ? std::span<const EntityRecord>(cur_->entities) : std::span<const EntityRecord>();
     }
+    /// The newest tick's stationary props (empty without history).
+    std::span<const EntityRecord> static_props() const {
+        return cur_ ? cur_->static_prop_entities() : std::span<const EntityRecord>();
+    }
     const EntityRecord* find(EntityId id) const { return cur_ ? cur_->find(id) : nullptr; }
+    const EntityRecord* find_unit(EntityId id) const {
+        return cur_ ? cur_->find_unit(id) : nullptr;
+    }
+
+    template <typename Fn> void for_each_unit(Fn&& fn) const {
+        if (cur_) cur_->for_each_unit(std::forward<Fn>(fn));
+    }
+    template <typename Fn> void for_each_projectile(Fn&& fn) const {
+        if (cur_) cur_->for_each_projectile(std::forward<Fn>(fn));
+    }
+    template <typename Fn> void for_each_beam(Fn&& fn) const {
+        if (cur_) cur_->for_each_beam(std::forward<Fn>(fn));
+    }
+    template <typename Fn> void for_each_entity_ordered(Fn&& fn) const {
+        if (cur_) cur_->for_each_entity_ordered(std::forward<Fn>(fn));
+    }
+    template <typename Fn> void for_each_entity_ordered_with_static(Fn&& fn) const {
+        if (cur_) cur_->for_each_entity_ordered_with_static(std::forward<Fn>(fn));
+    }
 
     Vector3 position(const EntityRecord& e) const;
     Quaternion orientation(const EntityRecord& e) const;
@@ -501,6 +664,7 @@ public:
     /// The entity's animated bone pose for this frame, into `out`. False
     /// when the snapshots hold no pose for it.
     bool bones(EntityId id, std::vector<BoneMatrix>& out) const;
+    bool bones(const EntityRecord& e, std::vector<BoneMatrix>& out) const;
 
 private:
     /// The two records to blend. `from` is null when the entity should be

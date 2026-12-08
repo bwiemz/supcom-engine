@@ -673,29 +673,27 @@ void SimState::clean_up_platoons() {
     if (!L_) return;
     // A unit leaves its platoon only as it is freed (Moho's ~Unit): a dying
     // one still counts; one destroyed last tick is gone by now.
-    const auto alive = [this](EntityId id) {
-        const Entity* e = entity_registry_.find(id);
-        return e && !e->destroyed();
+    const auto alive_entity = [this](EntityId id) -> Entity* {
+        Entity* e = entity_registry_.find(id);
+        return (e && !e->destroyed()) ? e : nullptr;
     };
     // Moho's AssignedSquadsAreIdle: no unit in an assigned squad (Attack,
     // Artillery, Guard, Support or Scout), alive and not dying, has an
     // order at the head of its queue.
     const auto idle = [&](const Platoon& p) {
         for (const EntityId id : p.unit_ids()) {
-            const int squad = Platoon::squad_class(p.get_unit_squad(id));
-            if (squad < 1 || !alive(id)) continue;
-            const Entity* e = entity_registry_.find(id);
-            if (!e->is_unit()) continue;
+            if (p.unit_squad_class(id) < 1) continue;
+            const Entity* e = alive_entity(id);
+            if (!e || !e->is_unit()) continue;
             const auto& unit = static_cast<const Unit&>(*e);
             if (!unit.is_dying() && !unit.command_queue().empty()) return false;
         }
         return true;
     };
     for (const auto& army : armies_) {
-        Platoon* pool = army->find_platoon_by_name("ArmyPool");
+        Platoon* pool = army->army_pool();
         std::vector<Platoon*> doomed;
-        for (size_t i = 0; i < army->platoon_count(); ++i) {
-            Platoon* p = army->platoon_at(i);
+        for (Platoon* p : army->live_platoons()) {
             if (!p || p->destroyed()) continue;
             bool disband = false;
             // (Moho would disband even the pool so; the engine keeps it, as it
@@ -703,30 +701,39 @@ void SimState::clean_up_platoons() {
             if (p->disband_on_idle() && p != pool && idle(*p)) {
                 // Its units go to the pool's unassigned squad first.
                 if (pool) {
-                    const std::vector<EntityId> ids = p->unit_ids();
-                    for (const EntityId id : ids) {
-                        if (!alive(id)) continue;
-                        p->remove_unit(id);
+                    const int pool_ref = pool->lua_table_ref();
+                    for (const EntityId id : p->unit_ids()) {
+                        Entity* e = alive_entity(id);
+                        if (!e) continue;
                         pool->add_unit(id);
                         pool->set_unit_squad(id, "Unassigned");
-                        Entity* e = entity_registry_.find(id);
-                        if (e->lua_table_ref() < 0 || pool->lua_table_ref() < 0) continue;
+                        if (e->lua_table_ref() < 0 || pool_ref < 0) continue;
                         lua_rawgeti(L_, LUA_REGISTRYINDEX, e->lua_table_ref());
                         lua_pushstring(L_, "PlatoonHandle");
-                        lua_rawgeti(L_, LUA_REGISTRYINDEX, pool->lua_table_ref());
+                        lua_rawgeti(L_, LUA_REGISTRYINDEX, pool_ref);
                         lua_rawset(L_, -3);
                         lua_pop(L_, 1);
                     }
+                    p->clear_units();
                 }
                 disband = true;
             }
-            if (!disband && p->unique_name().empty() &&
-                std::none_of(p->unit_ids().begin(), p->unit_ids().end(), alive))
-                disband = true;
+            if (!disband && p->unique_name().empty()) {
+                bool any_alive = false;
+                for (const EntityId id : p->unit_ids()) {
+                    if (alive_entity(id) != nullptr) {
+                        any_alive = true;
+                        break;
+                    }
+                }
+                if (!any_alive) disband = true;
+            }
             if (!disband) continue;
-            // Out of the army's platoons first, then each one's OnDestroy.
-            army->destroy_platoon(p);
             doomed.push_back(p);
+        }
+        // Out of the army's platoons first, then each one's OnDestroy.
+        for (Platoon* p : doomed) {
+            army->destroy_platoon(p);
         }
         for (Platoon* p : doomed) {
             const int ref = p->lua_table_ref();
@@ -2653,6 +2660,7 @@ void SimState::tick() {
                 lua_freeze(L_, -1);
                 lua_pop(L_, 1);
             }
+            lua_freeze_code(L_);
             lua_setlazysweep(L_, 1);
             lua_setmanualgc(L_, 1);
         }

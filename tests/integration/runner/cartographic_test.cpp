@@ -346,20 +346,17 @@ void check_overlays(Tally& t, renderer::Renderer& r, const map::Terrain& terrain
                 fmt::format("overlays: no vision, {} of {} pixels fogged", b.matched, b.pixels));
     }
     {
-        // The counts wrap (vision.fx's incr and decr): 255 circles over a
-        // point still hold it, 256 count it back to none
+        // The 2D R8_UNORM fog mask blends with VK_BLEND_OP_MAX: 255 and 256+
+        // overlapping circles both stay clear without 8-bit stencil wraparound.
         for (const u32 n : {255u, 256u}) {
             Input in;
             in.fog = std::vector<RangeRing>(n, RangeRing{cx, cz, 0.0f, radius});
             const auto img = r.capture_cartographic(terrain, v, &in);
-            const bool clear = n == 255;
             const Band b =
-                img ? (clear ? band(*base, *img, v, cx, cz, 0.0f, radius - 2.0f * pixel, same, 0)
-                             : band(*base, *img, v, cx, cz, 0.0f, radius - 2.0f * pixel, fogged, 1))
-                    : Band{};
+                img ? band(*base, *img, v, cx, cz, 0.0f, radius - 2.0f * pixel, same, 0) : Band{};
             t.check(b.pixels > 0 && b.matched == b.pixels,
-                    fmt::format("overlays: {} circles on one spot, {} of {} pixels inside {}", n,
-                                b.matched, b.pixels, clear ? "clear" : "fogged (wrapped)"));
+                    fmt::format("overlays: {} circles on one spot, {} of {} pixels inside clear", n,
+                                b.matched, b.pixels));
         }
     }
     {

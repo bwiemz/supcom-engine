@@ -12,6 +12,7 @@ class Terrain;
 namespace osc::sim {
 
 class Prop : public Entity {
+    friend struct StateIO; // snapshots (state_io.hpp)
 public:
     bool is_prop() const override { return true; }
 
@@ -45,10 +46,22 @@ public:
     /// TryCopyPose's copy of a unit's skinning matrices: a wreck keeps the
     /// pose its unit died in. Empty draws the mesh at rest.
     std::vector<std::array<f32, 16>> pose;
+    void set_pose(std::vector<std::array<f32, 16>> next_pose);
+
+    /// Transient snapshot bookkeeping: whether captured in StaticPropTable or
+    /// tracked in EntityRegistry::dynamic_prop_ids_.
+    bool in_static_snapshot() const { return in_static_snapshot_; }
+    void set_in_static_snapshot(bool on) const { in_static_snapshot_ = on; }
+    bool in_dynamic_props() const { return in_dynamic_props_; }
+    void set_in_dynamic_props(bool on) const { in_dynamic_props_ = on; }
 
     i32 bounded_priority = 0;
     i32 bounded_tick = 0;
     i32 bounded_handle = -1;
+
+private:
+    mutable bool in_static_snapshot_ = false;
+    mutable bool in_dynamic_props_ = false;
 };
 
 } // namespace osc::sim

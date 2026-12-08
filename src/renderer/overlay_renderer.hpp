@@ -202,9 +202,10 @@ private:
     /// The game-over banner: `game_result` says which.
     void add_game_over_banner(i32 game_result, f32 sw, f32 sh);
     /// A unit's lifebar stack, as Moho's DrawUnitLifebars (faf-re), if it
-    /// gets one; `sim_time` in ticks.
-    void emit_lifebars(const sim::EntityRecord& e, const sim::Vector3& pos, const Camera& camera,
-                       const std::array<f32, 16>& vp, f32 sw, f32 sh, f64 sim_time);
+    /// gets one; uses pre-projected center `(cx, cy)` and camera basis vectors.
+    void emit_lifebars(const sim::EntityRecord& e, const sim::Vector3& pos, f32 cx, f32 cy,
+                       const f32 right[3], const f32 up[3], const std::array<f32, 16>& vp, f32 sw,
+                       f32 sh, bool fuel_blink);
     /// A line, as line_runs lays it
     void emit_line(f32 x0, f32 y0, f32 x1, f32 y1, f32 thick, f32 r, f32 g, f32 b, f32 a);
 

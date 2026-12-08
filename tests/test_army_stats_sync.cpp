@@ -188,6 +188,64 @@ TEST_CASE("SetArmyStatsSyncArmy puts the army's stats in each beat's Sync", "[st
     CHECK(run(w.ui, "assert(Sync.__ArmyStats == nil)").empty());
 }
 
+TEST_CASE("Sync.__ArmyStats is built directly on ui_L in both threaded and unqueued modes",
+          "[stats][sync]") {
+    StatsWorld w;
+    lua_State* sim_L = w.sim_lua.raw();
+    REQUIRE(run(w.sim_lua, "SetArmyStatsSyncArmy(1)").empty());
+
+    osc::sim::ArmyBrain* brain = w.sim.get_army(1);
+    REQUIRE(brain);
+    brain->set_stat("Units_Active", 7);
+    brain->set_stat("Economy_TotalProduced_Mass", 42.5);
+    brain->record_enemy_killed("uel0101", 52, 260, false);
+
+    // Record whether sim_L ever saw Sync.__ArmyStats allocated before ResetSyncTable().
+    REQUIRE(run(w.sim_lua, R"(
+        sim_saw_stats = 0
+        Sync = {}
+        function ResetSyncTable()
+            if Sync and Sync.__ArmyStats ~= nil then
+                sim_saw_stats = sim_saw_stats + 1
+            end
+            Sync = {}
+        end
+    )")
+                .empty());
+
+    const auto check_ui_stats = [&w](const char* mode) {
+        INFO(mode);
+        const std::string err = run(w.ui, R"(
+            local stats = Sync.__ArmyStats
+            assert(stats, 'missing __ArmyStats')
+            assert(stats.Name == 'Root' and stats.Tick == 0, 'root/tick')
+            assert(stats.Children[1].Name == 'Economy' and stats.Children[3].Name == 'Units')
+            local by = {}
+            for _, c in stats.Children do by[c.Name] = c end
+            assert(by.Units.Children[1].Value == 7)
+            assert(by.Economy.Children[1].Children[1].Value == 42.5)
+            local killed
+            for _, c in by.Enemies.Children do if c.Name == 'Killed' then killed = c end end
+            assert(killed.Value == 1 and killed.Blueprints.uel0101 == '1.00')
+        )");
+        INFO(err);
+        CHECK(err.empty());
+    };
+
+    osc::lua::SyncQueue sync;
+    // 1. Threaded (queued) mode:
+    sync.queue(sim_L, nullptr);
+    sync.deliver(sim_L, w.ui.raw());
+    check_ui_stats("threaded");
+
+    // 2. Unqueued (--no-sim-thread) mode:
+    sync.deliver(sim_L, w.ui.raw());
+    check_ui_stats("unqueued");
+
+    // Neither mode should allocate Sync.__ArmyStats in sim_L!
+    CHECK(run(w.sim_lua, "assert(sim_saw_stats == 0)").empty());
+}
+
 TEST_CASE("ShowArmyStats shows the focus army's stats, or the army asked for", "[stats][console]") {
     StatsWorld w;
     osc::ui::Console console;

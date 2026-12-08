@@ -5197,7 +5197,42 @@ Manipulator* Unit::add_manipulator(std::unique_ptr<Manipulator> m) {
     m->set_owner(this);
     auto* raw = m.get();
     manipulators_.push_back(std::move(m));
+    rebuild_manipulator_flags();
+    pose_order_dirty_ = true;
+    pose_dirty_ = true;
     return raw;
+}
+
+void Unit::rebuild_manipulator_flags() {
+    has_builder_arm_ = false;
+    has_collision_detector_ = false;
+    has_slaver_ = false;
+    has_aim_manipulator_ = false;
+    has_always_active_pose_ = false;
+    for (const auto& m : manipulators_) {
+        switch (m->kind()) {
+        case Manipulator::Kind::Aim: {
+            const auto& aim = static_cast<const AimManipulator&>(*m);
+            has_aim_manipulator_ = true;
+            if (aim.builder_arm()) {
+                has_builder_arm_ = true;
+                if (aim.enabled() || aim.aims_straight_on_disable()) {
+                    has_always_active_pose_ = true;
+                }
+            }
+            break;
+        }
+        case Manipulator::Kind::CollisionDetector: has_collision_detector_ = true; break;
+        case Manipulator::Kind::Slaver: has_slaver_ = true; break;
+        case Manipulator::Kind::BoneEntity:
+        case Manipulator::Kind::Thrust:
+            if (m->enabled()) {
+                has_always_active_pose_ = true;
+            }
+            break;
+        default: break;
+        }
+    }
 }
 
 namespace {
@@ -5221,6 +5256,10 @@ void detach_manipulator_table(lua_State* L, Manipulator& m) {
 void Unit::release_manipulators(lua_State* L) {
     for (auto& m : manipulators_) detach_manipulator_table(L, *m);
     manipulators_.clear();
+    pose_order_.clear();
+    rebuild_manipulator_flags();
+    pose_order_dirty_ = true;
+    pose_dirty_ = true;
 }
 
 void Unit::release_weapon_scripts(lua_State* L, bool run_on_destroy) {
@@ -5267,17 +5306,32 @@ void Unit::remove_manipulator(Manipulator* m) {
     for (auto it = manipulators_.begin(); it != manipulators_.end(); ++it) {
         if (it->get() == m) {
             manipulators_.erase(it);
+            if (manipulators_.empty()) {
+                pose_order_.clear();
+            }
+            rebuild_manipulator_flags();
+            pose_order_dirty_ = true;
+            pose_dirty_ = true;
             return;
         }
     }
 }
 
 void Unit::aim_builder_arms(const Vector3* at, lua_State* L) {
+    if (!has_builder_arm_) {
+        if (at && L) {
+            call_lua_method(L, "OnPrepareArmToBuild");
+        }
+        return;
+    }
     if (at) {
         bool aimed = false;
         for (const auto& m : manipulators_) {
-            const auto* arm = dynamic_cast<const AimManipulator*>(m.get());
-            if (!arm || !arm->builder_arm()) {
+            if (m->kind() != Manipulator::Kind::Aim) {
+                continue;
+            }
+            const auto* arm = static_cast<const AimManipulator*>(m.get());
+            if (!arm->builder_arm()) {
                 continue;
             }
             const Vector3& t = arm->target();
@@ -5291,8 +5345,11 @@ void Unit::aim_builder_arms(const Vector3* at, lua_State* L) {
         }
     }
     for (auto& m : manipulators_) {
-        auto* arm = dynamic_cast<AimManipulator*>(m.get());
-        if (!arm || !arm->builder_arm()) {
+        if (m->kind() != Manipulator::Kind::Aim) {
+            continue;
+        }
+        auto* arm = static_cast<AimManipulator*>(m.get());
+        if (!arm->builder_arm()) {
             continue;
         }
         if (!at) {
@@ -5330,13 +5387,13 @@ namespace {
 /// A disabled aim controller whose weapon AimsStraightOnDisable still runs,
 /// and turns its bones back ahead (Moho's CAimManipulator::ManipulatorUpdate).
 bool aims_straight_while_disabled(const Manipulator& m) {
-    const auto* aim = dynamic_cast<const AimManipulator*>(&m);
-    return aim && aim->aims_straight_on_disable();
+    return m.kind() == Manipulator::Kind::Aim &&
+           static_cast<const AimManipulator&>(m).aims_straight_on_disable();
 }
 
 bool is_builder_arm(const Manipulator& m) {
-    const auto* aim = dynamic_cast<const AimManipulator*>(&m);
-    return aim && aim->builder_arm();
+    return m.kind() == Manipulator::Kind::Aim &&
+           static_cast<const AimManipulator&>(m).builder_arm();
 }
 
 /// A thread waiting for `m` goes on once it is at its goal -- reached in this
@@ -5361,13 +5418,13 @@ void wake_waiting_thread(Manipulator& m, lua_State* L) {
 } // namespace
 
 void Unit::tick_manipulators(f32 dt, lua_State* L) {
-    // Reset bone matrices to identity before manipulators write their bones.
-    // Each animator/rotator/slider writes only the bones it owns; unowned bones
-    // stay at identity rather than carrying stale data from a previous tick.
-    static constexpr std::array<f32, 16> IDENTITY = {
-        1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-    for (auto& m : animated_bone_matrices_) {
-        m = IDENTITY;
+    if (manipulators_.empty()) {
+        if (!pose_.empty()) pose_.clear();
+        pose_order_.clear();
+        pose_dirty_ = false;
+        pose_order_dirty_ = false;
+        pose_bone_data_ = bone_data();
+        return;
     }
 
     // By index: a tick may wake script threads, and nothing here may assume
@@ -5381,38 +5438,58 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
         }
     }
     // Free destroyed manipulators, detaching their Lua tables first.
+    bool any_destroyed = false;
     for (auto& m : manipulators_) {
-        if (m->is_destroyed()) detach_manipulator_table(L, *m);
+        if (m->is_destroyed()) {
+            detach_manipulator_table(L, *m);
+            any_destroyed = true;
+        }
     }
-    manipulators_.erase(
-        std::remove_if(manipulators_.begin(), manipulators_.end(),
-                        [](const auto& m) { return m->is_destroyed(); }),
-        manipulators_.end());
+    if (any_destroyed) {
+        manipulators_.erase(std::remove_if(manipulators_.begin(), manipulators_.end(),
+                                           [](const auto& m) { return m->is_destroyed(); }),
+                            manipulators_.end());
+        if (manipulators_.empty()) {
+            pose_order_.clear();
+        }
+        rebuild_manipulator_flags();
+        pose_order_dirty_ = true;
+        pose_dirty_ = true;
+    }
     update_pose();
     // Moho's CBuilderArmManipulator turns in the pose being built, and tells
     // the builder and the scripts from there.
-    for (size_t i = 0; i < manipulators_.size(); ++i) {
-        auto* arm = dynamic_cast<AimManipulator*>(manipulators_[i].get());
-        if (!arm || !arm->builder_arm() || arm->is_destroyed()) {
-            continue;
-        }
-        arm->note_pose();
-        if (!arm->enabled()) {
-            continue;
-        }
-        builder_on_target_ = arm->has_target() && arm->on_target();
-        if (arm->tracking() != arm->was_tracking() && L) {
-            call_lua_method(L,
-                            arm->tracking() ? "OnStartBuilderTracking" : "OnStopBuilderTracking");
-        }
-        if (i < manipulators_.size() && manipulators_[i].get() == arm) {
-            wake_waiting_thread(*arm, L);
+    if (has_builder_arm_) {
+        for (size_t i = 0; i < manipulators_.size(); ++i) {
+            Manipulator* m = manipulators_[i].get();
+            if (m->kind() != Manipulator::Kind::Aim || m->is_destroyed()) {
+                continue;
+            }
+            auto* arm = static_cast<AimManipulator*>(m);
+            if (!arm->builder_arm()) {
+                continue;
+            }
+            arm->note_pose();
+            if (!arm->enabled()) {
+                continue;
+            }
+            builder_on_target_ = arm->has_target() && arm->on_target();
+            if (arm->tracking() != arm->was_tracking() && L) {
+                call_lua_method(L, arm->tracking() ? "OnStartBuilderTracking"
+                                                   : "OnStopBuilderTracking");
+            }
+            if (i < manipulators_.size() && manipulators_[i].get() == arm) {
+                wake_waiting_thread(*arm, L);
+            }
         }
     }
-    check_collision_detectors(L);
+    if (has_collision_detector_) {
+        check_collision_detectors(L);
+    }
 }
 
 void Unit::check_collision_detectors(lua_State* L) {
+    if (!has_collision_detector_) return;
     const BoneData* bd = bone_data();
     if (!L || !bd || lua_table_ref() < 0) return;
     struct Crossing {
@@ -5423,8 +5500,11 @@ void Unit::check_collision_detectors(lua_State* L) {
     std::vector<Crossing> crossings;
     const map::Terrain* terrain = nullptr;
     for (const auto& m : manipulators_) {
-        auto* detector = dynamic_cast<CollisionDetectorManipulator*>(m.get());
-        if (!detector || detector->is_destroyed() || !detector->enabled()) continue;
+        if (m->kind() != Manipulator::Kind::CollisionDetector || m->is_destroyed() ||
+            !m->enabled()) {
+            continue;
+        }
+        auto* detector = static_cast<CollisionDetectorManipulator*>(m.get());
         for (auto& watch : detector->watched()) {
             if (watch.bone < 0 || static_cast<size_t>(watch.bone) >= bd->bones.size()) continue;
             const Vector3 at = bone_world_position(watch.bone);
@@ -5492,20 +5572,43 @@ void Unit::update_pose() {
     const BoneData* bd = bone_data();
     if (!bd || manipulators_.empty()) {
         pose_.clear();
+        pose_order_.clear();
+        pose_dirty_ = false;
+        pose_order_dirty_ = false;
+        pose_bone_data_ = bd;
+        return;
+    }
+    if (!pose_dirty_ && !pose_order_dirty_ && !has_always_active_pose_ && pose_bone_data_ == bd) {
         return;
     }
     const size_t count = bd->bones.size();
     // Lower precedence first; each manipulator applies on top of the ones
     // before it (an animator sets bones, aim and rotators turn them).
     std::vector<Manipulator*>& order = pose_order_;
-    order.clear();
-    for (const auto& m : manipulators_) {
-        if (!m->is_destroyed() && (m->enabled() || aims_straight_while_disabled(*m)))
-            order.push_back(m.get());
+    if (pose_order_dirty_) {
+        order.clear();
+        for (const auto& m : manipulators_) {
+            if (m->is_destroyed()) continue;
+            const Manipulator::Kind k = m->kind();
+            if (k == Manipulator::Kind::CollisionDetector || k == Manipulator::Kind::FootPlant) {
+                continue;
+            }
+            if (m->enabled() || aims_straight_while_disabled(*m)) {
+                order.push_back(m.get());
+            }
+        }
+        std::stable_sort(order.begin(), order.end(),
+                         [](const Manipulator* a, const Manipulator* b) {
+                             return a->precedence() < b->precedence();
+                         });
+        pose_order_dirty_ = false;
     }
-    std::stable_sort(order.begin(), order.end(), [](const Manipulator* a, const Manipulator* b) {
-        return a->precedence() < b->precedence();
-    });
+    pose_dirty_ = false;
+    pose_bone_data_ = bd;
+    if (order.empty() && !has_slaver_) {
+        pose_.clear();
+        return;
+    }
     PoseLocals& locals = pose_locals_;
     locals.changed = false;
     locals.local.resize(count);
@@ -5513,13 +5616,15 @@ void Unit::update_pose() {
     for (size_t i = 0; i < count; ++i)
         locals.local[i] = {bd->bones[i].local_position, bd->bones[i].local_rotation};
     for (Manipulator* m : order) m->apply_pose(locals);
-    for (const auto& m : manipulators_) {
-        if (!m->is_destroyed()) {
-            m->after_pose(locals);
+    if (has_slaver_) {
+        for (const auto& m : manipulators_) {
+            if (m->kind() == Manipulator::Kind::Slaver && !m->is_destroyed()) {
+                m->after_pose(locals);
+            }
         }
     }
     if (!locals.changed) {
-        pose_.clear(); // the bind pose; the render matrices stay identity
+        pose_.clear(); // the bind pose
         return;
     }
     // Bones are stored parents first (see the SCM parser).
@@ -5530,22 +5635,47 @@ void Unit::update_pose() {
                        ? locals.local[i]
                        : pose_compose(pose_[static_cast<size_t>(parent)], locals.local[i]);
     }
-    refresh_bone_matrices();
 }
 
-void Unit::refresh_bone_matrices() {
-    // What the renderer skins with: each bone's posed transform times its
-    // inverse bind pose (identity where a bone is at rest).
+u32 Unit::append_skinning_matrices(std::vector<std::array<f32, 16>>& out) const {
     const BoneData* bd = bone_data();
-    if (!bd || pose_.empty() || pose_.size() != bd->bones.size() ||
-        animated_bone_matrices_.size() != pose_.size())
-        return;
-    for (size_t i = 0; i < pose_.size(); ++i) {
+    if (!bd || pose_.empty() || pose_.size() != bd->bones.size()) {
+        return 0;
+    }
+    const size_t count = pose_.size();
+    const size_t start = out.size();
+    out.resize(start + count);
+    for (size_t i = 0; i < count; ++i) {
         f32 posed[16];
         pose_to_mat4(posed, pose_[i]);
-        mat4_multiply(animated_bone_matrices_[i].data(), posed,
-                      bd->bones[i].inverse_bind_pose.data());
+        mat4_multiply(out[start + i].data(), posed, bd->bones[i].inverse_bind_pose.data());
     }
+    return static_cast<u32>(count);
+}
+
+u32 Unit::compute_skinning_matrices(std::vector<std::array<f32, 16>>& out) const {
+    out.clear();
+    return append_skinning_matrices(out);
+}
+
+std::vector<std::array<f32, 16>> Unit::animated_bone_matrices() const {
+    std::vector<std::array<f32, 16>> out;
+    if (append_skinning_matrices(out) > 0) {
+        return out;
+    }
+    const BoneData* bd = bone_data();
+    if (!bd || bd->bones.empty()) {
+        return out;
+    }
+    static constexpr std::array<f32, 16> kIdentity = {1, 0, 0, 0, 0, 1, 0, 0,
+                                                      0, 0, 1, 0, 0, 0, 0, 1};
+    out.assign(bd->bones.size(), kIdentity);
+    return out;
+}
+
+u32 Unit::animated_bone_count() const {
+    const BoneData* bd = bone_data();
+    return bd ? static_cast<u32>(bd->bones.size()) : 0u;
 }
 
 BonePose Unit::bone_pose(i32 bone) const {
@@ -5980,19 +6110,10 @@ UnitCommand* Unit::launch_order_for(const Weapon& w) {
 
 void Unit::destroy_all_manipulators() {
     manipulators_.clear();
-}
-
-void Unit::init_animated_bones() {
-    if (!bone_data()) return;
-    i32 count = bone_data()->bone_count();
-    if (count <= 0) return;
-    animated_bone_matrices_.resize(static_cast<size_t>(count));
-    // Fill with identity matrices (column-major)
-    static constexpr std::array<f32, 16> IDENTITY = {
-        1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-    for (auto& m : animated_bone_matrices_) {
-        m = IDENTITY;
-    }
+    pose_order_.clear();
+    rebuild_manipulator_flags();
+    pose_order_dirty_ = true;
+    pose_dirty_ = true;
 }
 
 } // namespace osc::sim

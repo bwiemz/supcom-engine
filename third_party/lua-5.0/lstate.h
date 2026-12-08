@@ -128,13 +128,17 @@ typedef struct global_State {
   /* OpenSupCom (M224g): a lazy sweep -- the objects of the last collection
      still to be swept, a slice at a time, and where it is in them */
   GCObject *sweepgc;
-  GCObject **sweeppos;  /* NULL: no sweep under way */
+  GCObject **sweeppos;  /* NULL: no object sweep under way */
   lu_mem sweepdead;  /* the collection's dead memory, for its threshold */
-  lu_byte lazysweep;  /* sweep `rootgc' lazily (lua_setlazysweep) */
+  lu_byte lazysweep;  /* sweep `rootgc' and `strt' lazily (lua_setlazysweep) */
+  /* OpenSupCom: 2-white lazy string sweep state */
+  lu_byte currentwhite;     /* STR_WHITE0 or STR_WHITE1: live string mark */
+  lu_byte sweepstr_active;  /* 1 while a lazy string-table sweep is in progress */
+  int sweepstrgc;           /* next string-table bucket index to sweep */
   /* OpenSupCom (M208c): collect only when told (lua_setmanualgc) --
      a collection leaves the threshold at MAX_LUMEM */
   lu_byte manualgc;
-  GCObject *frozengc;  /* frozen tables (lua_freeze): never swept */
+  GCObject *frozengc;  /* frozen objects (lua_freeze): never swept */
   struct Table **frozenroots;  /* frozen tables the mark traverses */
   int nfrozenroots;
   int sizefrozenroots;
@@ -148,10 +152,15 @@ typedef struct global_State {
   Node dummynode[1];  /* common node array for all empty tables */
   TString *tmname[TM_N];  /* array with tag-method names */
   Table *mt[NUM_TAGS + 1];  /* LuaPlus: per-type metatables (indexed by LUA_T* type) */
-  /* OpenSupCom: the host's pointer (lua_sethostdata), and its keys
-     (lua_pushhostkey), marked as roots (lhost.h) */
+  /* OpenSupCom: the host's pointer (lua_sethostdata), its keys
+     (lua_pushhostkey), cached metatables, and epochs (lhost.h) */
   void *hostdata;
   TString *hostkey[LUA_HOSTKEYS];
+  TString *cobj_key[3];       /* "_c_object", "_c_unit", "_c_sim_gen" */
+  struct Table *vector_mt;    /* cached metatable for lua_pushvec3 */
+  struct Table *category_mt;  /* registered metatable for category write epoch */
+  uint64_t gc_epoch;
+  uint64_t category_write_epoch;
 } global_State;
 
 

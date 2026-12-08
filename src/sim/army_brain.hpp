@@ -301,15 +301,66 @@ public:
     void set_attack_vectors(std::vector<AttackVector> v) { attack_vectors_ = std::move(v); }
 
     // --- Platoons ---
+    /// Flat open-addressed EntityId -> Platoon* ownership index for O(1) platoon
+    /// lookup without scanning every platoon in the army. When a unit briefly
+    /// belongs to >1 live platoon simultaneously (e.g., Unit::finish_build adds
+    /// a completed unit to ArmyPool after OnStopBeingBuilt already assigned it),
+    /// the slot stores nullptr and `overflow` holds all live owners in ascending
+    /// platoon_id() order.
+    struct UnitPlatoonIndex {
+        static constexpr u64 kEmptyKey = ~u64{0};
+        static constexpr u64 kTombstoneKey = ~u64{1};
+        static_assert(EntityId::kGenerationBits + 32 < 64,
+                      "53-bit EntityId keys never collide with ~0/~1 sentinels");
+
+        struct Slot {
+            u64 key = kEmptyKey;
+            Platoon* platoon = nullptr; // nullptr when multi-owned (see `overflow`)
+        };
+
+        std::vector<Slot> slots;
+        std::unordered_map<u64, std::vector<Platoon*>> overflow;
+        size_t count = 0;
+        size_t used = 0;
+
+        Platoon* find(EntityId id) const;
+        void add(EntityId id, Platoon* platoon);
+        void erase_if_matches(EntityId id, const Platoon* platoon);
+        void clear() {
+            slots.clear();
+            overflow.clear();
+            count = 0;
+            used = 0;
+        }
+        void reserve_for(size_t n);
+        void rehash(size_t new_cap);
+    };
+
     Platoon* create_platoon(const std::string& name);
     /// The live platoon whose unique name (UniquelyNamePlatoon's) is `name`,
     /// in any case, as Moho's GetPlatoonByName.
     Platoon* find_platoon_by_name(const std::string& name);
+    /// O(1) lookup of the live platoon currently holding `id`, or nullptr.
+    Platoon* find_unit_platoon(EntityId id) const;
+    /// Remove `id` from whichever other live platoon in this army holds it, in O(1).
+    void remove_unit_from_other_platoons(EntityId id, const Platoon* keep = nullptr);
+    /// O(1) cached pointer to the army's live "ArmyPool" platoon, or nullptr.
+    Platoon* army_pool() const { return army_pool_; }
+    /// Live (non-destroyed) platoons in exact creation order.
+    const std::vector<Platoon*>& live_platoons() const { return live_platoons_; }
     void destroy_platoon(Platoon* p);
     size_t platoon_count() const { return platoons_.size(); }
     Platoon* platoon_at(size_t i) const {
         return i < platoons_.size() ? platoons_[i].get() : nullptr;
     }
+
+    /// Synchronization hooks called by Platoon on membership / lifecycle changes.
+    void on_platoon_unit_added(Platoon* p, EntityId id);
+    void on_platoon_unit_removed(const Platoon* p, EntityId id);
+    void on_platoon_destroyed(Platoon* p);
+    void on_platoon_unique_name_changed(Platoon* p);
+    /// Rebuild transient platoon indexes after StateIO::load.
+    void rebuild_platoon_indices();
 
     // --- Current plan ---
     const std::string& current_plan() const { return current_plan_; }
@@ -465,6 +516,10 @@ private:
     void count_ready(const std::string& bp_id);
 
     std::vector<std::unique_ptr<Platoon>> platoons_;
+    UnitPlatoonIndex unit_platoon_index_;  // transient O(1) unit -> live Platoon*
+    std::vector<Platoon*> live_platoons_;  // transient live platoons in creation order
+    std::vector<Platoon*> named_platoons_; // transient live uniquely-named platoons
+    Platoon* army_pool_ = nullptr;         // transient cached live "ArmyPool"
     u32 next_platoon_id_ = 1;
     std::vector<StatTrigger> stat_triggers_;
     path::PathQueue path_queue_;

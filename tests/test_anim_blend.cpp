@@ -116,7 +116,7 @@ TEST_CASE("Cross-fade blends the posed bones over time", "[anim]") {
 
     // Verify bone is at X=1 (column-major: translation at [12],[13],[14])
     {
-        auto& mat = unit.animated_bone_matrices()[0];
+        const auto mat = unit.animated_bone_matrices()[0];
         CHECK_THAT(static_cast<double>(mat[12]), WithinAbs(1.0, 0.01));
         CHECK_THAT(static_cast<double>(mat[13]), WithinAbs(0.0, 0.01));
     }
@@ -134,7 +134,7 @@ TEST_CASE("Cross-fade blends the posed bones over time", "[anim]") {
     unit.tick_manipulators(0.1f, nullptr);
 
     {
-        auto& mat = unit.animated_bone_matrices()[0];
+        const auto mat = unit.animated_bone_matrices()[0];
         CHECK_THAT(static_cast<double>(mat[12]), WithinAbs(0.75, 0.01));
         CHECK_THAT(static_cast<double>(mat[13]), WithinAbs(0.05, 0.01));
     }
@@ -143,7 +143,7 @@ TEST_CASE("Cross-fade blends the posed bones over time", "[anim]") {
     // fraction=0.4, anim_b Y = 0.4*2 = 0.8, pure new anim (no blend).
     unit.tick_manipulators(0.3f, nullptr);
     {
-        auto& mat = unit.animated_bone_matrices()[0];
+        const auto mat = unit.animated_bone_matrices()[0];
         CHECK_THAT(static_cast<double>(mat[12]), WithinAbs(0.0, 0.01));
         CHECK_THAT(static_cast<double>(mat[13]), WithinAbs(0.8, 0.01));
     }
@@ -178,14 +178,14 @@ TEST_CASE("No blend when blend_time is 0", "[anim]") {
 
     // Pure anim_b at fraction=0.1 => Y=0.2, X=0 (no blending from old pose)
     {
-        auto& mat = unit.animated_bone_matrices()[0];
+        const auto mat = unit.animated_bone_matrices()[0];
         CHECK_THAT(static_cast<double>(mat[12]), WithinAbs(0.0, 0.01));
         CHECK_THAT(static_cast<double>(mat[13]), WithinAbs(0.2, 0.05));
     }
 }
 
 // ---------------------------------------------------------------------------
-// Test 5: Identity reset clears stale bone data
+// Test 5: Identity reset clears stale pose when manipulators are removed
 // ---------------------------------------------------------------------------
 TEST_CASE("Identity reset clears stale bone data", "[anim]") {
     BoneData bd = make_one_bone();
@@ -194,17 +194,26 @@ TEST_CASE("Identity reset clears stale bone data", "[anim]") {
     unit.init_animated_bones();
     REQUIRE(unit.animated_bone_count() == 1);
 
-    // Manually set bone matrix to non-identity (put garbage translation)
-    auto& mat = unit.animated_bone_matrices()[0];
-    mat[12] = 99.0f;
-    mat[13] = 88.0f;
-    mat[14] = 77.0f;
-
-    // tick_manipulators with no manipulators should reset to identity
+    // Pose the bone with a slider, then remove all manipulators.
+    auto& slider =
+        static_cast<SlideManipulator&>(*unit.add_manipulator(std::make_unique<SlideManipulator>()));
+    slider.set_bone_index(0);
+    slider.set_goal(99.0f, 88.0f, 77.0f);
+    slider.set_speed(-1.0f);
     unit.tick_manipulators(0.1f, nullptr);
+    REQUIRE(unit.has_animated_pose());
+    REQUIRE_THAT(static_cast<double>(unit.animated_bone_matrices()[0][12]), WithinAbs(99.0, 0.001));
 
-    // Verify identity matrix: diagonal ones, everything else zero
-    auto& result = unit.animated_bone_matrices()[0];
+    // tick_manipulators with no manipulators should clear pose back to identity
+    unit.destroy_all_manipulators();
+    unit.tick_manipulators(0.1f, nullptr);
+    CHECK_FALSE(unit.has_animated_pose());
+
+    std::vector<std::array<f32, 16>> lazy;
+    CHECK(unit.compute_skinning_matrices(lazy) == 0);
+
+    // Verify on-demand identity matrix: diagonal ones, everything else zero
+    const auto result = unit.animated_bone_matrices()[0];
     // Translation should be zeroed
     CHECK_THAT(static_cast<double>(result[12]), WithinAbs(0.0, 0.001));
     CHECK_THAT(static_cast<double>(result[13]), WithinAbs(0.0, 0.001));
@@ -239,7 +248,7 @@ TEST_CASE("Finished non-looping animation holds its last frame", "[anim]") {
     REQUIRE(anim.is_at_goal());
 
     unit.tick_manipulators(0.1f, nullptr);
-    auto& mat = unit.animated_bone_matrices()[0];
+    const auto mat = unit.animated_bone_matrices()[0];
     CHECK_THAT(static_cast<double>(mat[12]), WithinAbs(1.0, 0.01));
     CHECK_THAT(anim.animation_fraction(), WithinAbs(1.0, 0.001));
 }
@@ -262,7 +271,7 @@ TEST_CASE("Paused animation poses at its set fraction", "[anim]") {
 
     for (int i = 0; i < 3; ++i) {
         unit.tick_manipulators(0.1f, nullptr);
-        auto& mat = unit.animated_bone_matrices()[0];
+        const auto mat = unit.animated_bone_matrices()[0];
         CHECK_THAT(static_cast<double>(mat[12]), WithinAbs(0.5, 0.01));
     }
     CHECK_THAT(anim.animation_fraction(), WithinAbs(0.5, 0.001));
