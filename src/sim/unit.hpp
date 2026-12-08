@@ -5,6 +5,7 @@
 #include "sim/category_set.hpp"
 #include "sim/econ_request.hpp"
 #include "sim/entity.hpp"
+#include "sim/intel_sources.hpp"
 #include "sim/navigator.hpp"
 #include "sim/pose.hpp"
 #include "sim/transport_slots.hpp"
@@ -13,12 +14,14 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <deque>
 #include <memory>
 #include <map>
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -47,6 +50,352 @@ class SimState;
 struct IntelState {
     f32 radius = 0;
     bool enabled = false;
+};
+
+/// Canonical unit intel kinds: indices 0..7 match IntelSource (painting grids); 8..12 are toggles.
+enum class UnitIntelType : u8 {
+    Vision = 0,
+    WaterVision = 1,
+    Radar = 2,
+    Sonar = 3,
+    Omni = 4,
+    RadarStealthField = 5,
+    SonarStealthField = 6,
+    CloakField = 7,
+    Cloak = 8,
+    Jammer = 9,
+    RadarStealth = 10,
+    SonarStealth = 11,
+    StealthField = 12,
+    Count = 13,
+};
+inline constexpr size_t kUnitIntelCount = static_cast<size_t>(UnitIntelType::Count);
+static_assert(static_cast<size_t>(UnitIntelType::CloakField) + 1 == kIntelSources);
+
+inline constexpr std::array<const char*, kUnitIntelCount> kUnitIntelNames = {
+    "Vision",
+    "WaterVision",
+    "Radar",
+    "Sonar",
+    "Omni",
+    "RadarStealthField",
+    "SonarStealthField",
+    "CloakField",
+    "Cloak",
+    "Jammer",
+    "RadarStealth",
+    "SonarStealth",
+    "StealthField",
+};
+
+inline std::optional<UnitIntelType> find_unit_intel_type(std::string_view name) {
+    for (size_t i = 0; i < kUnitIntelCount; ++i) {
+        if (name == kUnitIntelNames[i]) return static_cast<UnitIntelType>(i);
+    }
+    return std::nullopt;
+}
+
+/// Canonical unit layer enum (1-byte storage + precomputed weapon layer bit).
+enum class UnitLayer : u8 {
+    Land = 0,
+    Water = 1,
+    Seabed = 2,
+    Sub = 3,
+    Air = 4,
+    Orbit = 5,
+    None = 6,
+    Empty = 7,
+    Custom = 8,
+};
+
+/// Canonical unit motion type enum (Moho's ERuleBPUnitMovementType).
+enum class MotionType : u8 {
+    Empty = 0,
+    None = 1,
+    Land = 2,
+    Air = 3,
+    Water = 4,
+    Biped = 5,
+    SurfacingSub = 6,
+    Amphibious = 7,
+    Hover = 8,
+    AmphibiousFloating = 9,
+    Special = 10,
+    Custom = 11,
+};
+
+/// Canonical unit state bit positions, strictly in ascending ASCII lexicographical order
+/// so bit iteration via std::countr_zero matches std::sort order in sim_checksum.cpp.
+enum class UnitState : u8 {
+    AssistMoving = 0,
+    Attached,
+    Attacking,
+    BeingBuilt,
+    BeingCaptured,
+    BeingReclaimed,
+    BeingUpgraded,
+    BlockCommandQueue,
+    Building,
+    Busy,
+    CannotFindPlaceToLand,
+    Capturing,
+    Diving,
+    Enhancing,
+    Ferrying,
+    ForceSpeedThrough,
+    Generic,
+    Guarding,
+    Idle,
+    Immobile,
+    KillSelf,
+    LandingOnPlatform,
+    MakingAttackRun,
+    Moving,
+    MovingDown,
+    MovingUp,
+    NoReclaim,
+    PathFinding,
+    Patrolling,
+    Paused,
+    ProblemGettingToGoal,
+    Reclaiming,
+    Refueling,
+    Repairing,
+    Sacrificing,
+    SiloBuildingAmmo,
+    Stunned,
+    Teleporting,
+    TransportLoading,
+    TransportUnloading,
+    Upgrading,
+    WaitForFerry,
+    WaitingForTransport,
+    Working,
+    Count,
+};
+
+inline constexpr size_t kUnitStateCount = static_cast<size_t>(UnitState::Count);
+static_assert(kUnitStateCount <= 64, "UnitState bitmask must fit in u64");
+
+inline constexpr std::array<std::string_view, kUnitStateCount> kUnitStateNames = {
+    "AssistMoving",
+    "Attached",
+    "Attacking",
+    "BeingBuilt",
+    "BeingCaptured",
+    "BeingReclaimed",
+    "BeingUpgraded",
+    "BlockCommandQueue",
+    "Building",
+    "Busy",
+    "CannotFindPlaceToLand",
+    "Capturing",
+    "Diving",
+    "Enhancing",
+    "Ferrying",
+    "ForceSpeedThrough",
+    "Generic",
+    "Guarding",
+    "Idle",
+    "Immobile",
+    "KillSelf",
+    "LandingOnPlatform",
+    "MakingAttackRun",
+    "Moving",
+    "MovingDown",
+    "MovingUp",
+    "NoReclaim",
+    "PathFinding",
+    "Patrolling",
+    "Paused",
+    "ProblemGettingToGoal",
+    "Reclaiming",
+    "Refueling",
+    "Repairing",
+    "Sacrificing",
+    "SiloBuildingAmmo",
+    "Stunned",
+    "Teleporting",
+    "TransportLoading",
+    "TransportUnloading",
+    "Upgrading",
+    "WaitForFerry",
+    "WaitingForTransport",
+    "Working",
+};
+
+constexpr bool unit_state_names_strictly_sorted() {
+    for (size_t i = 1; i < kUnitStateNames.size(); ++i) {
+        if (!(kUnitStateNames[i - 1] < kUnitStateNames[i])) return false;
+    }
+    return true;
+}
+static_assert(unit_state_names_strictly_sorted(),
+              "kUnitStateNames must be in strict ASCII lexicographical order for checksum parity");
+
+constexpr std::string_view unit_state_name(UnitState s) {
+    return kUnitStateNames[static_cast<size_t>(s)];
+}
+
+inline std::optional<UnitState> find_unit_state(std::string_view name) {
+    const auto it = std::lower_bound(kUnitStateNames.begin(), kUnitStateNames.end(), name);
+    if (it != kUnitStateNames.end() && *it == name) {
+        return static_cast<UnitState>(it - kUnitStateNames.begin());
+    }
+    return std::nullopt;
+}
+
+/// Canonical RULEUCC_* command capability bit positions (matches flag_enums.cpp kCommandCaps).
+enum class CommandCap : u8 {
+    Move = 0,
+    Stop,
+    Attack,
+    Guard,
+    Patrol,
+    RetaliateToggle,
+    Repair,
+    Capture,
+    Transport,
+    CallTransport,
+    Nuke,
+    Tactical,
+    Teleport,
+    Ferry,
+    SiloBuildTactical,
+    SiloBuildNuke,
+    Sacrifice,
+    Pause,
+    Overcharge,
+    Dive,
+    Reclaim,
+    SpecialAction,
+    Dock,
+    Script,
+    Invalid,
+    Count,
+};
+inline constexpr size_t kCommandCapCount = static_cast<size_t>(CommandCap::Count);
+static_assert(kCommandCapCount <= 32, "CommandCap bitmask must fit in u32");
+
+inline constexpr std::array<std::string_view, kCommandCapCount> kCommandCapNames = {
+    "RULEUCC_Move",          "RULEUCC_Stop",      "RULEUCC_Attack",
+    "RULEUCC_Guard",         "RULEUCC_Patrol",    "RULEUCC_RetaliateToggle",
+    "RULEUCC_Repair",        "RULEUCC_Capture",   "RULEUCC_Transport",
+    "RULEUCC_CallTransport", "RULEUCC_Nuke",      "RULEUCC_Tactical",
+    "RULEUCC_Teleport",      "RULEUCC_Ferry",     "RULEUCC_SiloBuildTactical",
+    "RULEUCC_SiloBuildNuke", "RULEUCC_Sacrifice", "RULEUCC_Pause",
+    "RULEUCC_Overcharge",    "RULEUCC_Dive",      "RULEUCC_Reclaim",
+    "RULEUCC_SpecialAction", "RULEUCC_Dock",      "RULEUCC_Script",
+    "RULEUCC_Invalid",
+};
+
+inline std::optional<CommandCap> find_command_cap(std::string_view name) {
+    if (!name.starts_with("RULEUCC_")) return std::nullopt;
+    for (size_t i = 0; i < kCommandCapCount; ++i) {
+        if (kCommandCapNames[i] == name) return static_cast<CommandCap>(i);
+    }
+    return std::nullopt;
+}
+
+/// Canonical RULEUTC_* toggle capability bit positions (0..8 match script_bits_ & toggle_cap_bits).
+enum class ToggleCap : u8 {
+    ShieldToggle = 0,
+    WeaponToggle,
+    JammingToggle,
+    IntelToggle,
+    ProductionToggle,
+    StealthToggle,
+    GenericToggle,
+    SpecialToggle,
+    CloakToggle,
+    Count,
+};
+inline constexpr size_t kToggleCapCount = static_cast<size_t>(ToggleCap::Count);
+static_assert(kToggleCapCount <= 16, "ToggleCap bitmask must fit in u16");
+
+inline constexpr std::array<std::string_view, kToggleCapCount> kToggleCapNames = {
+    "RULEUTC_ShieldToggle",  "RULEUTC_WeaponToggle",     "RULEUTC_JammingToggle",
+    "RULEUTC_IntelToggle",   "RULEUTC_ProductionToggle", "RULEUTC_StealthToggle",
+    "RULEUTC_GenericToggle", "RULEUTC_SpecialToggle",    "RULEUTC_CloakToggle",
+};
+
+inline std::optional<ToggleCap> find_toggle_cap(std::string_view name) {
+    if (!name.starts_with("RULEUTC_")) return std::nullopt;
+    for (size_t i = 0; i < kToggleCapCount; ++i) {
+        if (kToggleCapNames[i] == name) return static_cast<ToggleCap>(i);
+    }
+    return std::nullopt;
+}
+
+/// Enum-backed layer field with transparent std::string compatibility for unowned Unit methods.
+class LayerField {
+    friend struct StateIO;
+
+public:
+    LayerField() = default;
+    UnitLayer kind() const { return kind_; }
+    u8 bit() const { return bit_; }
+    const std::string& str() const;
+    const char* c_str() const { return str().c_str(); }
+    bool empty() const { return kind_ == UnitLayer::Empty; }
+    void set(std::string_view s);
+    void set(UnitLayer k);
+
+    operator const std::string&() const { return str(); }
+    bool operator==(UnitLayer k) const { return kind_ == k; }
+    bool operator!=(UnitLayer k) const { return kind_ != k; }
+    bool operator==(std::string_view s) const { return str() == s; }
+    bool operator!=(std::string_view s) const { return str() != s; }
+    bool operator==(const char* s) const {
+        return str() == (s ? std::string_view(s) : std::string_view{});
+    }
+    bool operator!=(const char* s) const { return !(*this == s); }
+    bool operator==(const std::string& s) const { return str() == s; }
+    bool operator!=(const std::string& s) const { return str() != s; }
+    bool operator==(const LayerField& o) const {
+        return kind_ == o.kind_ && (kind_ != UnitLayer::Custom || str() == o.str());
+    }
+    bool operator!=(const LayerField& o) const { return !(*this == o); }
+
+private:
+    UnitLayer kind_ = UnitLayer::Land;
+    u8 bit_ = 0x01;
+    std::unique_ptr<std::string> custom_;
+};
+
+/// Enum-backed motion-type field with transparent std::string compatibility for unowned Unit
+/// methods.
+class MotionTypeField {
+    friend struct StateIO;
+
+public:
+    MotionTypeField() = default;
+    MotionType kind() const { return kind_; }
+    const std::string& str() const;
+    const char* c_str() const { return str().c_str(); }
+    bool empty() const { return kind_ == MotionType::Empty; }
+    void set(std::string_view s);
+    void set(MotionType k);
+
+    operator const std::string&() const { return str(); }
+    bool operator==(MotionType k) const { return kind_ == k; }
+    bool operator!=(MotionType k) const { return kind_ != k; }
+    bool operator==(std::string_view s) const { return str() == s; }
+    bool operator!=(std::string_view s) const { return str() != s; }
+    bool operator==(const char* s) const {
+        return str() == (s ? std::string_view(s) : std::string_view{});
+    }
+    bool operator!=(const char* s) const { return !(*this == s); }
+    bool operator==(const std::string& s) const { return str() == s; }
+    bool operator!=(const std::string& s) const { return str() != s; }
+    bool operator==(const MotionTypeField& o) const {
+        return kind_ == o.kind_ && (kind_ != MotionType::Custom || str() == o.str());
+    }
+    bool operator!=(const MotionTypeField& o) const { return !(*this == o); }
+
+private:
+    MotionType kind_ = MotionType::Empty;
+    std::unique_ptr<std::string> custom_;
 };
 
 struct BuildQueueEntry {
@@ -311,8 +660,11 @@ public:
     bool need_to_face_target_to_build() const { return need_to_face_target_to_build_; }
     void set_need_to_face_target_to_build(bool b) { need_to_face_target_to_build_ = b; }
 
-    const std::string& layer() const { return layer_; }
-    void set_layer(const std::string& l) { layer_ = l; }
+    const std::string& layer() const { return layer_.str(); }
+    UnitLayer layer_enum() const { return layer_.kind(); }
+    u8 layer_bit() const { return layer_.bit(); }
+    void set_layer(std::string_view l) { layer_.set(l); }
+    void set_layer(UnitLayer l) { layer_.set(l); }
 
     const std::string& armor_type() const { return armor_type_; }
     void set_armor_type(const std::string& t) { armor_type_ = t; }
@@ -322,6 +674,8 @@ public:
     bool producing() const { return economy_.production_active && !is_being_built_ && !dying_; }
     /// Whether its last step kept its storage in its army's (Moho's CEconStorage).
     bool holds_storage() const { return holds_storage_; }
+    bool in_storage_index() const { return in_storage_index_; }
+    void set_in_storage_index(bool on) const { in_storage_index_ = on; }
 
     f32 max_speed() const { return max_speed_; }
     void set_max_speed(f32 s) { max_speed_ = s; }
@@ -355,8 +709,11 @@ public:
     }
     bool has_category(CategoryName cat) const { return category_bits_.test(cat.id); }
     void add_category(std::string cat) {
-        category_bits_.set(CategoryIds::intern(cat));
+        const u32 id = CategoryIds::intern(cat);
+        const bool added = !category_bits_.test(id);
+        category_bits_.set(id);
         categories_.insert(std::move(cat));
+        if (added) on_category_added(id);
     }
 
     /// A factory's rally orders (Moho's builder factory command queue,
@@ -375,6 +732,8 @@ public:
     }
     /// RUnitBlueprint::GetSkirtRect where it stands, out to whole cells.
     OccupancyRect skirt_cells() const;
+    /// Conservative bound on how far skirt_cells() can reach from position().
+    f32 skirt_reach() const;
     // FAF's CQUEMOV: FA-Binary-Patches hooks/BuildUnit.cpp, section/SelectUnit.cpp
     bool takes_orders_unfinished() const {
         static const CategoryName kFactory{"FACTORY"};
@@ -382,7 +741,10 @@ public:
         return has_category(kFactory) || has_category(kCqueMov);
     }
     const std::vector<UnitCommand>& rally_orders() const { return rally_orders_; }
-    void add_rally_order(const UnitCommand& cmd) { rally_orders_.push_back(cmd); }
+    void add_rally_order(const UnitCommand& cmd) {
+        rally_orders_.push_back(cmd);
+        note_rally_unit_changed();
+    }
     void clear_rally_orders() { rally_orders_.clear(); }
     /// Moho's BuilderSetUpInitialRally: a factory with no rally orders is given its blueprint's
     /// initial rally, unless the no-rush radius holds it. Only the sim's own steps may call it.
@@ -490,15 +852,52 @@ public:
     }
 
     // Toggle caps (which RULEUTC_* toggles this unit supports)
-    bool has_toggle_cap(const std::string& cap) const {
-        return toggle_caps_.count(cap) > 0;
+    bool has_toggle_cap(ToggleCap cap) const {
+        return (toggle_caps_bits_ & static_cast<u16>(1u << static_cast<u8>(cap))) != 0;
+    }
+    bool has_toggle_cap(std::string_view cap) const {
+        if (const auto c = find_toggle_cap(cap)) return has_toggle_cap(*c);
+        return custom_toggle_caps_ && custom_toggle_caps_->count(std::string(cap)) > 0;
     }
     /// Its toggle caps, a bit each as the script bits number them.
-    u16 toggle_cap_bits() const;
-    void add_toggle_cap(const std::string& cap) { toggle_caps_.insert(cap); }
-    void remove_toggle_cap(const std::string& cap) { toggle_caps_.erase(cap); }
-    void restore_toggle_caps() { toggle_caps_ = original_toggle_caps_; }
-    void snapshot_toggle_caps() { original_toggle_caps_ = toggle_caps_; }
+    u16 toggle_cap_bits() const { return toggle_caps_bits_; }
+    void add_toggle_cap(std::string_view cap) {
+        if (const auto c = find_toggle_cap(cap)) {
+            toggle_caps_bits_ |= static_cast<u16>(1u << static_cast<u8>(*c));
+            return;
+        }
+        if (!custom_toggle_caps_) {
+            custom_toggle_caps_ = std::make_unique<std::unordered_set<std::string>>();
+        }
+        custom_toggle_caps_->emplace(cap);
+    }
+    void remove_toggle_cap(std::string_view cap) {
+        if (const auto c = find_toggle_cap(cap)) {
+            toggle_caps_bits_ &= static_cast<u16>(~(1u << static_cast<u8>(*c)));
+            return;
+        }
+        if (custom_toggle_caps_) {
+            custom_toggle_caps_->erase(std::string(cap));
+        }
+    }
+    void restore_toggle_caps() {
+        toggle_caps_bits_ = original_toggle_caps_bits_;
+        if (original_custom_toggle_caps_ && !original_custom_toggle_caps_->empty()) {
+            custom_toggle_caps_ =
+                std::make_unique<std::unordered_set<std::string>>(*original_custom_toggle_caps_);
+        } else {
+            custom_toggle_caps_.reset();
+        }
+    }
+    void snapshot_toggle_caps() {
+        original_toggle_caps_bits_ = toggle_caps_bits_;
+        if (custom_toggle_caps_ && !custom_toggle_caps_->empty()) {
+            original_custom_toggle_caps_ =
+                std::make_unique<std::unordered_set<std::string>>(*custom_toggle_caps_);
+        } else {
+            original_custom_toggle_caps_.reset();
+        }
+    }
 
     // Layer change with Lua OnLayerChange(new, old) callback
     void set_layer_with_callback(const std::string& new_layer, lua_State* L);
@@ -630,9 +1029,7 @@ public:
         if (!command_queue_.empty() && command_queue_.front().type == CommandType::WaitForFerry)
             command_queue_.front().assigned_id = ferry_id;
     }
-    const std::deque<UnitCommand>& command_queue() const {
-        return command_queue_;
-    }
+    const std::deque<UnitCommand>& command_queue() const { return command_queue_.deque(); }
     /// The unit this one guards (GetGuardedUnit): its current order's
     /// target when that is a Guard, else 0. Fighting for its guard, it still
     /// guards (Moho keeps the guarded unit while the attack task runs).
@@ -695,6 +1092,9 @@ public:
             if (c.command_id == id) {
                 out.push_back(&c);
             }
+        }
+        if (!out.empty()) {
+            note_command_edited();
         }
         return out;
     }
@@ -805,7 +1205,7 @@ public:
     /// Capture helpers (Moho's CUnitCaptureTask): the target of the capture
     /// it has started, else 0.
     EntityId capture_target_id() const { return capture_target_id_; }
-    void set_capture_target_id(EntityId id) { capture_target_id_ = id; }
+    void set_capture_target_id(EntityId id);
     bool is_capturing() const { return static_cast<bool>(capture_target_id_); }
     /// Moho's UNITSTATE_BeingCaptured: a capture of it has started and not
     /// ended (its CaptorCount).
@@ -951,9 +1351,18 @@ public:
     bool immobile() const { return immobile_; }
     void set_immobile(bool b) { immobile_ = b; }
 
-    // Unit states (generic string-based state tracking)
-    bool has_unit_state(const std::string& state) const { return unit_states_.count(state) > 0; }
-    const std::unordered_set<std::string>& unit_states() const { return unit_states_; }
+    // Unit states (bitmask for known EUnitState names + lazy fallback for custom mod states)
+    bool has_unit_state(UnitState s) const {
+        return (unit_state_bits_ & (u64{1} << static_cast<u8>(s))) != 0;
+    }
+    bool has_unit_state(std::string_view state) const {
+        if (const auto s = find_unit_state(state)) return has_unit_state(*s);
+        return custom_unit_states_ && custom_unit_states_->count(std::string(state)) > 0;
+    }
+    u64 unit_state_bits() const { return unit_state_bits_; }
+    const std::unordered_set<std::string>* custom_unit_states() const {
+        return custom_unit_states_.get();
+    }
     /// Moho's CheckAutoInitiate: an idle unit -- no orders, or only an
     /// attack (a FormAttack too) whose target is dying or gone -- may take an
     /// attack order of its weapons' own choosing.
@@ -970,9 +1379,24 @@ public:
             auto_attack_target_ = target;
         }
     }
-    void set_unit_state(const std::string& state, bool v) {
-        if (v) unit_states_.insert(state);
-        else   unit_states_.erase(state);
+    void set_unit_state(UnitState s, bool v) {
+        const u64 bit = u64{1} << static_cast<u8>(s);
+        if (v) unit_state_bits_ |= bit;
+        else unit_state_bits_ &= ~bit;
+    }
+    void set_unit_state(std::string_view state, bool v) {
+        if (const auto s = find_unit_state(state)) {
+            set_unit_state(*s, v);
+            return;
+        }
+        if (v) {
+            if (!custom_unit_states_) {
+                custom_unit_states_ = std::make_unique<std::unordered_set<std::string>>();
+            }
+            custom_unit_states_->emplace(state);
+        } else if (custom_unit_states_) {
+            custom_unit_states_->erase(std::string(state));
+        }
     }
 
     // Shield ratio (health bar, set by shield's UpdateShieldRatio)
@@ -1088,9 +1512,9 @@ public:
     /// A new vertical motion event, told to the script (when `L` is given)
     /// as OnMotionVertEventChange(new, old).
     void set_vert_event(const char* event, lua_State* L);
-    bool is_air_unit() const { return layer_ == "Air"; }
+    bool is_air_unit() const { return layer_.kind() == UnitLayer::Air; }
     /// An aircraft, flying or landed (MotionType Air).
-    bool can_fly() const { return motion_type_ == "RULEUMT_Air"; }
+    bool can_fly() const { return motion_type_.kind() == MotionType::Air; }
     /// An experimental aircraft made by script starts on the ground (Moho's
     /// GetStartingLayer gives it Land) and takes off on its first tick, with
     /// no order (the original, probed).
@@ -1152,8 +1576,12 @@ public:
     bool has_flown() const { return lift_tick_ != 0; }
 
     // Motion type (from blueprint Physics.MotionType)
-    const std::string& motion_type() const { return motion_type_; }
-    void set_motion_type(const std::string& mt) { motion_type_ = mt; }
+    const std::string& motion_type() const { return motion_type_.str(); }
+    MotionType motion_type_enum() const { return motion_type_.kind(); }
+    void set_motion_type(std::string_view mt) {
+        motion_type_.set(mt);
+        note_motion_type_changed();
+    }
     /// Its footprints as Moho resolves them from its blueprint (roadmap item
     /// 4): a mobile unit's is the footprint class nearest its size for its
     /// motion type's caps, a structure's its own with the layers it may be
@@ -1168,7 +1596,10 @@ public:
         return uses_alt_footprint() ? footprints_.alt_class : footprints_.main_class;
     }
     i32 alt_footprint_class() const { return footprints_.alt_class; }
-    void set_footprints(const blueprints::UnitFootprints& f) { footprints_ = f; }
+    void set_footprints(const blueprints::UnitFootprints& f) {
+        footprints_ = f;
+        note_skirt_changed();
+    }
     bool uses_alt_footprint() const { return using_alt_footprint_ || force_alt_footprint_; }
     void set_force_alt_footprint(bool on) { force_alt_footprint_ = on; }
     /// Where an aircraft flies for `goal`: the centre of the cells its
@@ -1188,14 +1619,16 @@ public:
     f32 naval_draft() const { return naval_draft_; }
     void set_naval_draft(f32 d) { naval_draft_ = d; }
     bool is_amphibious() const {
-        return motion_type_ == "RULEUMT_Amphibious" || motion_type_ == "RULEUMT_AmphibiousFloating";
+        return motion_type_.kind() == MotionType::Amphibious ||
+               motion_type_.kind() == MotionType::AmphibiousFloating;
     }
-    bool is_hover() const { return motion_type_ == "RULEUMT_Hover"; }
+    bool is_hover() const { return motion_type_.kind() == MotionType::Hover; }
     /// Under water it walks the seabed, on the terrain (Moho's
     /// UpdateCurrentLayer: Amphibious and Land units). Hover and floating
     /// units, and ships, ride the surface.
     bool walks_seabed() const {
-        return motion_type_ == "RULEUMT_Amphibious" || motion_type_ == "RULEUMT_Land";
+        return motion_type_.kind() == MotionType::Amphibious ||
+               motion_type_.kind() == MotionType::Land;
     }
     struct GroundStance {
         f32 y;
@@ -1216,7 +1649,8 @@ public:
     void stand_on_ground(const map::Terrain* terrain, Vector3 at, const Quaternion& facing,
                          bool normalize = true);
     bool snaps_to_ground() const {
-        return !can_fly() && (is_hover() || layer_ == "Land" || layer_ == "Seabed");
+        return !can_fly() && (is_hover() || layer_.kind() == UnitLayer::Land ||
+                              layer_.kind() == UnitLayer::Seabed);
     }
     /// Physics.StandUpright and Physics.SinkLower.
     void set_ground_snap_flags(bool stand_upright, bool sink_lower) {
@@ -1237,12 +1671,19 @@ public:
     const Vector3& hover_tilt() const { return hover_tilt_; }
     const Vector3& wobble_offset() const { return wobble_offset_; }
     /// Physics.RaisedPlatforms: quads of four (x, z, height) corners.
-    void set_raised_platforms(std::vector<f32> quads) { raised_platforms_ = std::move(quads); }
+    bool has_raised_platforms() const { return !raised_platforms_.empty(); }
+    void set_raised_platforms(std::vector<f32> quads) {
+        raised_platforms_ = std::move(quads);
+        note_raised_platforms_changed();
+    }
     /// Moho's Unit::DistanceToOccupiedRect: its deck's height at (x, z), 0 off it.
     f32 raised_platform_height(f32 x, f32 z) const;
     /// The deck it stands on (Moho's mRaisedPlatformUnit), as last found.
     const Unit* raised_platform() const;
     /// Moho's mRaisedPlatformCandidates: the units its box met as its motion ticked.
+    const std::vector<EntityId>& raised_platform_candidates() const {
+        return raised_platform_candidates_;
+    }
     void set_raised_platform_candidates(std::vector<EntityId> ids) {
         raised_platform_candidates_ = std::move(ids);
     }
@@ -1272,11 +1713,14 @@ public:
     void update_terrain_type(const map::Terrain* terrain, const Vector3& at, lua_State* L);
     /// Moho's Unit::IsMobile: a blueprint that moves (a structure's
     /// MotionType is RULEUMT_None).
-    bool is_mobile() const { return !motion_type_.empty() && motion_type_ != "RULEUMT_None"; }
+    bool is_mobile() const {
+        return motion_type_.kind() != MotionType::Empty && motion_type_.kind() != MotionType::None;
+    }
     /// Moho makes a CUnitMotion only for RULEUMT_Land to RULEUMT_AmphibiousFloating.
-    bool has_motion() const { return is_mobile() && motion_type_ != "RULEUMT_Special"; }
+    bool has_motion() const { return is_mobile() && motion_type_.kind() != MotionType::Special; }
     bool is_naval() const {
-        return motion_type_ == "RULEUMT_Water" || motion_type_ == "RULEUMT_SurfacingSub";
+        return motion_type_.kind() == MotionType::Water ||
+               motion_type_.kind() == MotionType::SurfacingSub;
     }
     /// Whether its motion type can be on its layer (Moho's
     /// CUnitMotion::IsOnValidLayer). A surface unit that can't drowns.
@@ -1290,8 +1734,10 @@ public:
     void set_velocity(const Vector3& v) {
         velocity_ = v;
         tick_velocity_ = {v.x * 0.1f, v.y * 0.1f, v.z * 0.1f};
+        mark_coord_dirty();
     }
     void advance_coords() override;
+    bool needs_coord_advance() const override;
 
     /// Moho's CUnitMotion motion state (EUnitMotionState), as a killed aircraft goes through it:
     /// Ballistic from the step after it dies in flight, Crashed once its fall has met the ground
@@ -1377,11 +1823,50 @@ public:
     void set_last_attacker_id(EntityId id) { last_attacker_id_ = id; }
 
     // Command caps (RULEUCC_* command capabilities)
-    void add_command_cap(const std::string& cap) { command_caps_.insert(cap); }
-    void remove_command_cap(const std::string& cap) { command_caps_.erase(cap); }
-    void restore_command_caps() { command_caps_ = original_command_caps_; }
-    void snapshot_command_caps() { original_command_caps_ = command_caps_; }
-    bool has_command_cap(const std::string& cap) const { return command_caps_.count(cap) > 0; }
+    void add_command_cap(std::string_view cap) {
+        if (const auto c = find_command_cap(cap)) {
+            command_caps_bits_ |= (u32{1} << static_cast<u8>(*c));
+            return;
+        }
+        if (!custom_command_caps_) {
+            custom_command_caps_ = std::make_unique<std::unordered_set<std::string>>();
+        }
+        custom_command_caps_->emplace(cap);
+    }
+    void remove_command_cap(std::string_view cap) {
+        if (const auto c = find_command_cap(cap)) {
+            command_caps_bits_ &= ~(u32{1} << static_cast<u8>(*c));
+            return;
+        }
+        if (custom_command_caps_) {
+            custom_command_caps_->erase(std::string(cap));
+        }
+    }
+    void restore_command_caps() {
+        command_caps_bits_ = original_command_caps_bits_;
+        if (original_custom_command_caps_ && !original_custom_command_caps_->empty()) {
+            custom_command_caps_ =
+                std::make_unique<std::unordered_set<std::string>>(*original_custom_command_caps_);
+        } else {
+            custom_command_caps_.reset();
+        }
+    }
+    void snapshot_command_caps() {
+        original_command_caps_bits_ = command_caps_bits_;
+        if (custom_command_caps_ && !custom_command_caps_->empty()) {
+            original_custom_command_caps_ =
+                std::make_unique<std::unordered_set<std::string>>(*custom_command_caps_);
+        } else {
+            original_custom_command_caps_.reset();
+        }
+    }
+    bool has_command_cap(CommandCap cap) const {
+        return (command_caps_bits_ & (u32{1} << static_cast<u8>(cap))) != 0;
+    }
+    bool has_command_cap(std::string_view cap) const {
+        if (const auto c = find_command_cap(cap)) return has_command_cap(*c);
+        return custom_command_caps_ && custom_command_caps_->count(std::string(cap)) > 0;
+    }
     /// General.SelectionPriority, 1 without one
     int selection_priority() const { return selection_priority_; }
     void set_selection_priority(int p) { selection_priority_ = std::max(p, 1); }
@@ -1729,8 +2214,11 @@ public:
     /// orientation)); false if the unit's class has no handler.
     bool call_on_teleport_unit(lua_State* L, const Vector3& location);
 
-    // Intel system (per-type enabled/disabled + radius)
-    bool is_intel_enabled(const std::string& type) const;
+    // Intel system (fixed-array hot storage + lazy custom fallback + lazy map view)
+    bool is_intel_enabled(UnitIntelType type) const {
+        return (intel_enabled_mask_ & static_cast<u16>(1u << static_cast<u8>(type))) != 0;
+    }
+    bool is_intel_enabled(std::string_view type) const;
     /// Its jammer (Intel.JammerBlips and JamRadius; M215e): the fake blips
     /// it gives each enemy army that senses it while its Jammer intel is on,
     /// and how far from it they fall.
@@ -1738,22 +2226,88 @@ public:
     f32 jam_radius_min() const { return jam_radius_min_; }
     f32 jam_radius_max() const { return jam_radius_max_; }
     void set_jammer(u32 blips, f32 radius_min, f32 radius_max) {
+        const bool had = jammer_blips_ > 0;
         jammer_blips_ = blips;
         jam_radius_min_ = radius_min;
         jam_radius_max_ = radius_max;
+        if (had != (blips > 0)) {
+            note_jammer_changed();
+        }
     }
-    f32 get_intel_radius(const std::string& type) const;
+    f32 get_intel_radius(UnitIntelType type) const {
+        const auto idx = static_cast<size_t>(type);
+        return (intel_present_mask_ & static_cast<u16>(1u << idx)) != 0 ? intel_radii_[idx] : 0.0f;
+    }
+    f32 get_intel_radius(std::string_view type) const;
     /// InitIntel: give the unit this intel, a new handle, off until
     /// EnableIntel (Moho).
-    void init_intel(const std::string& type, f32 radius);
+    void init_intel(std::string_view type, f32 radius);
     /// Register intel the unit has (from its blueprint), switched off until
     /// the script enables it. Leaves intel the unit already has untouched.
-    void add_intel(const std::string& type, f32 radius);
+    void add_intel(std::string_view type, f32 radius);
     /// EnableIntel: a no-op for intel the unit doesn't have, as in Moho.
-    void enable_intel(const std::string& type);
-    void disable_intel(const std::string& type);
-    void set_intel_radius(const std::string& type, f32 radius);
-    const std::unordered_map<std::string, IntelState>& intel_states() const { return intel_states_; }
+    void enable_intel(std::string_view type);
+    void disable_intel(std::string_view type);
+    /// Disable all enabled maintenance-gated intel types in a single bitmask op.
+    bool disable_maintenance_intel();
+    void set_intel_radius(std::string_view type, f32 radius);
+    u16 intel_present_mask() const { return intel_present_mask_; }
+    u16 intel_enabled_mask() const { return intel_enabled_mask_; }
+    const std::array<f32, kUnitIntelCount>& intel_radii() const { return intel_radii_; }
+    const std::unordered_map<std::string, IntelState>& intel_states() const;
+
+    // Inline painted intel handles (avoids SimState::painted_intel_ map lookups for live units).
+    bool has_painted_intel() const { return has_painted_intel_; }
+    void set_has_painted_intel(bool on) { has_painted_intel_ = on; }
+    PaintedIntel& painted_intel() { return painted_intel_; }
+    const PaintedIntel& painted_intel() const { return painted_intel_; }
+    void clear_painted_intel() {
+        has_painted_intel_ = false;
+        painted_intel_ = PaintedIntel{};
+        intel_dirty_ = true;
+    }
+    bool intel_dirty() const { return intel_dirty_; }
+    void clear_intel_dirty() { intel_dirty_ = false; }
+
+    // Transient stamp set by SimState::recon_tick for held blips (replaces std::set<EntityId>).
+    u32 recon_held_stamp() const { return recon_held_stamp_; }
+    void set_recon_held_stamp(u32 stamp) { recon_held_stamp_ = stamp; }
+
+    // Transient recon masks mirrored from SimState::prev_entity_vis_ / los_ever_
+    // (rebuilt on StateIO::load in SimState::build_intel_grids()).
+    u32 recon_any_mask() const { return recon_any_mask_; }
+    u32 recon_omni_mask() const { return recon_omni_mask_; }
+    u32 los_ever_mask() const { return los_ever_mask_; }
+    void set_recon_masks(u32 any_mask, u32 omni_mask, u32 los_ever_mask) {
+        recon_any_mask_ = any_mask;
+        recon_omni_mask_ = omni_mask;
+        los_ever_mask_ = los_ever_mask;
+    }
+    void set_recon_army_state(u32 army, bool any, bool omni) {
+        if (army >= 32) return;
+        const u32 bit = u32{1} << army;
+        if (any) recon_any_mask_ |= bit;
+        else recon_any_mask_ &= ~bit;
+        if (omni) recon_omni_mask_ |= bit;
+        else recon_omni_mask_ &= ~bit;
+    }
+    void set_los_ever_army(u32 army, bool seen) {
+        if (army >= 32) return;
+        const u32 bit = u32{1} << army;
+        if (seen) los_ever_mask_ |= bit;
+        else los_ever_mask_ &= ~bit;
+    }
+
+    // Transient 16u per-army targeting-grid handle (owned by EntityRegistry).
+    i32 target_grid_cell() const { return target_grid_cell_; }
+    u32 target_grid_slot() const { return target_grid_slot_; }
+    u8 target_grid_army_slot() const { return target_grid_army_slot_; }
+    void set_target_grid_handle(i32 cell, u32 slot, u8 army_slot) const {
+        target_grid_cell_ = cell;
+        target_grid_slot_ = slot;
+        target_grid_army_slot_ = army_slot;
+    }
+    void set_target_grid_slot(u32 slot) const { target_grid_slot_ = slot; }
 
     // Adjacency system
     /// Adjacent structures in id order: their callbacks fire in this order.
@@ -1769,6 +2323,7 @@ public:
     void set_skirt(f32 sx, f32 sz, f32 ox, f32 oz) {
         skirt_size_x_ = sx; skirt_size_z_ = sz;
         skirt_offset_x_ = ox; skirt_offset_z_ = oz;
+        note_skirt_changed();
     }
 
     /// Moho's Unit::CollectAllOverlapping.
@@ -1990,7 +2545,8 @@ private:
     /// Moho's FindBestEnemy with the unit's primary weapon: of `candidates`
     /// (in id order), the enemy within `range` (XZ) of the unit it takes on
     /// first, or null (unit_patrol.cpp).
-    Entity* best_enemy(const std::vector<Entity*>& candidates, f32 range, SimContext& ctx);
+    Entity* best_enemy(const std::vector<Entity*>& candidates, f32 range, SimContext& ctx,
+                       bool may_target_checked = false);
     /// The weapon a guard or patrol looks for enemies with (Moho's
     /// GetPrimaryWeapon: weapon 0, unless it fires only on death, by hand,
     /// or not at all), or null.
@@ -2230,8 +2786,8 @@ private:
     f32 guard_return_radius_ = 50.0f;
     bool need_unpack_ = false;
     bool need_to_face_target_to_build_ = false;
-    std::string layer_ = "Land";
-    std::string motion_type_;       // raw MotionType from blueprint
+    LayerField layer_;
+    MotionTypeField motion_type_;     // raw MotionType from blueprint
     f32 layer_change_offset_ = -0.1f; // Physics.LayerChangeOffsetHeight (Moho's default)
     f32 layer_transition_duration_ = 0.0f; // Physics.LayerTransitionDuration, seconds
     // A shore crossing (Moho's CUnitMotion mLayerTransitionTicks, mLastTrans, mCurTrans): the
@@ -2266,7 +2822,116 @@ private:
     UnitEconomy economy_;
     std::unordered_set<std::string> categories_;
     CategoryBits category_bits_; // categories_, as ids
-    std::deque<UnitCommand> command_queue_;
+
+    void on_command_added(const UnitCommand& cmd, bool front_changed);
+    void on_command_removed(u32 cmd_id, CommandType type, bool front_changed);
+    void on_commands_clearing();
+    void on_category_added(u32 cat_id);
+    void note_command_edited();
+    void note_skirt_changed();
+    void note_raised_platforms_changed();
+    void note_motion_type_changed();
+
+    /// Thin wrapper over std::deque<UnitCommand> that keeps EntityRegistry's
+    /// transient command-holder index synchronized across every queue mutation.
+    class CommandQueue {
+    public:
+        using value_type = UnitCommand;
+        using iterator = std::deque<UnitCommand>::iterator;
+        using const_iterator = std::deque<UnitCommand>::const_iterator;
+        using size_type = std::deque<UnitCommand>::size_type;
+        using reference = std::deque<UnitCommand>::reference;
+        using const_reference = std::deque<UnitCommand>::const_reference;
+
+        explicit CommandQueue(Unit* owner) : owner_(owner) {}
+        CommandQueue(const CommandQueue&) = delete;
+        CommandQueue& operator=(const CommandQueue&) = delete;
+        CommandQueue(CommandQueue&&) = delete;
+        CommandQueue& operator=(CommandQueue&&) = delete;
+        ~CommandQueue() = default;
+
+        const std::deque<UnitCommand>& deque() const { return q_; }
+        operator const std::deque<UnitCommand>&() const { return q_; }
+
+        bool empty() const { return q_.empty(); }
+        size_type size() const { return q_.size(); }
+        reference front() { return q_.front(); }
+        const_reference front() const { return q_.front(); }
+        reference back() { return q_.back(); }
+        const_reference back() const { return q_.back(); }
+        reference operator[](size_type i) { return q_[i]; }
+        const_reference operator[](size_type i) const { return q_[i]; }
+        iterator begin() { return q_.begin(); }
+        iterator end() { return q_.end(); }
+        const_iterator begin() const { return q_.begin(); }
+        const_iterator end() const { return q_.end(); }
+        const_iterator cbegin() const { return q_.cbegin(); }
+        const_iterator cend() const { return q_.cend(); }
+
+        void push_back(const UnitCommand& cmd) {
+            const bool was_empty = q_.empty();
+            q_.push_back(cmd);
+            owner_->on_command_added(q_.back(), was_empty);
+        }
+        void push_back(UnitCommand&& cmd) {
+            const bool was_empty = q_.empty();
+            q_.push_back(std::move(cmd));
+            owner_->on_command_added(q_.back(), was_empty);
+        }
+        void push_front(const UnitCommand& cmd) {
+            q_.push_front(cmd);
+            owner_->on_command_added(q_.front(), true);
+        }
+        void push_front(UnitCommand&& cmd) {
+            q_.push_front(std::move(cmd));
+            owner_->on_command_added(q_.front(), true);
+        }
+        void pop_front() {
+            const u32 id = q_.front().command_id;
+            const CommandType type = q_.front().type;
+            q_.pop_front();
+            owner_->on_command_removed(id, type, true);
+        }
+        void pop_back() {
+            const bool was_front = (q_.size() == 1);
+            const u32 id = q_.back().command_id;
+            const CommandType type = q_.back().type;
+            q_.pop_back();
+            owner_->on_command_removed(id, type, was_front);
+        }
+        void clear() {
+            if (q_.empty()) return;
+            owner_->on_commands_clearing();
+            q_.clear();
+        }
+        iterator insert(const const_iterator& pos, const UnitCommand& cmd) {
+            const bool at_front = (pos == q_.cbegin());
+            iterator it = q_.insert(pos, cmd);
+            owner_->on_command_added(*it, at_front);
+            return it;
+        }
+        iterator insert(const const_iterator& pos, UnitCommand&& cmd) {
+            const bool at_front = (pos == q_.cbegin());
+            iterator it = q_.insert(pos, std::move(cmd));
+            owner_->on_command_added(*it, at_front);
+            return it;
+        }
+        iterator erase(const const_iterator& pos) {
+            const bool at_front = (pos == q_.cbegin());
+            const u32 id = pos->command_id;
+            const CommandType type = pos->type;
+            iterator it = q_.erase(pos);
+            owner_->on_command_removed(id, type, at_front);
+            return it;
+        }
+        void resize(size_type n) { q_.resize(n); }
+
+    private:
+        std::deque<UnitCommand> q_;
+        Unit* owner_;
+    };
+
+    CommandQueue command_queue_{this};
     std::optional<std::pair<u32, CommandType>> noted_head_;
     std::vector<std::unique_ptr<Weapon>> weapons_;
     std::vector<UnitCommand> rally_orders_; // see rally_orders()
@@ -2326,8 +2991,10 @@ private:
     i32 fire_state_ = 0;         // 0=ReturnFire, 1=HoldFire, 2=HoldGround
     u16 script_bits_ = 0;        // 9 toggle bits (0-8)
     u32 creation_tick_ = 0;      // the tick it was made (Moho's mCreationTick)
-    std::unordered_set<std::string> toggle_caps_; // RULEUTC_* toggle capabilities
-    std::unordered_set<std::string> original_toggle_caps_;
+    u16 toggle_caps_bits_ = 0;   // RULEUTC_* toggle capabilities (bits 0..8)
+    u16 original_toggle_caps_bits_ = 0;
+    std::unique_ptr<std::unordered_set<std::string>> custom_toggle_caps_;
+    std::unique_ptr<std::unordered_set<std::string>> original_custom_toggle_caps_;
     f32 surface_threat_ = 0;
     f32 air_threat_ = 0;
     f32 sub_threat_ = 0;
@@ -2363,7 +3030,8 @@ private:
     /// A paused factory's order taken from the factory it guards, not begun.
     std::string assist_pending_bp_;
     u32 sacrifice_order_ = 0;
-    std::unordered_set<std::string> unit_states_; // generic string-based states
+    u64 unit_state_bits_ = 0; // known EUnitState bitmask (strict ASCII order)
+    std::unique_ptr<std::unordered_set<std::string>> custom_unit_states_;
     // Shield health ratio (0-1); 0 until a shield sets it, as in Moho's
     // SSTIUnitVariableData (the UI shows a shield bar above 0).
     f32 shield_ratio_ = 0.0f;
@@ -2373,7 +3041,22 @@ private:
     // Animated bone matrices (identity = no deformation)
     std::vector<std::array<f32, 16>> animated_bone_matrices_;
     // Intel system
-    std::unordered_map<std::string, IntelState> intel_states_;
+    std::array<f32, kUnitIntelCount> intel_radii_{};
+    u16 intel_present_mask_ = 0;
+    u16 intel_enabled_mask_ = 0;
+    std::unique_ptr<std::unordered_map<std::string, IntelState>> custom_intel_states_;
+    mutable std::unique_ptr<std::unordered_map<std::string, IntelState>> intel_states_cache_;
+    mutable bool intel_states_cache_dirty_ = true;
+    bool has_painted_intel_ = false;
+    PaintedIntel painted_intel_{};
+    bool intel_dirty_ = true;
+    u32 recon_held_stamp_ = 0;
+    u32 recon_any_mask_ = 0;
+    u32 recon_omni_mask_ = 0;
+    u32 los_ever_mask_ = 0;
+    mutable i32 target_grid_cell_ = -1;
+    mutable u32 target_grid_slot_ = 0;
+    mutable u8 target_grid_army_slot_ = 0;
     // Manipulator system
     f32 health_band_ = 1.0f;
     std::vector<std::unique_ptr<Manipulator>> manipulators_;
@@ -2532,6 +3215,7 @@ private:
     /// heal comes from the next tick (Moho's economy request).
     bool dock_repair_asked_ = false;
     bool holds_storage_ = false;
+    mutable bool in_storage_index_ = false; // transient: tracked in EntityRegistry::storage_units_
     bool air_class_ = false;     // Transport.AirClass
     i32 docking_slots_ = 0;      // Transport.DockingSlots
     StagingRules staging_rules_; // a staging platform's service
@@ -2579,6 +3263,9 @@ private:
     Vector3 velocity_{};
     Vector3 tick_velocity_{};
     Vector3 motion_step_{};
+    void set_motion_step(const Vector3& step);
+    void note_rally_unit_changed();
+    void note_jammer_changed();
     // Misc flags
     EntityId creator_id_{};
     bool lifts_off_ = false;
@@ -2602,9 +3289,11 @@ private:
     bool can_take_damage_ = true;
     bool can_be_killed_ = true;
     EntityId last_attacker_id_{};
-    // Command caps
-    std::unordered_set<std::string> command_caps_;
-    std::unordered_set<std::string> original_command_caps_;
+    // Command caps (RULEUCC_* bitmask + lazy fallback for custom mod caps)
+    u32 command_caps_bits_ = 0;
+    u32 original_command_caps_bits_ = 0;
+    std::unique_ptr<std::unordered_set<std::string>> custom_command_caps_;
+    std::unique_ptr<std::unordered_set<std::string>> original_custom_command_caps_;
     // Build restrictions
     CategoryExpr build_restriction_;
     f32 elevation_ = 0;

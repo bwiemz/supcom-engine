@@ -679,27 +679,26 @@ Unit* Unit::find_platform(SimContext& ctx) {
     static const CategoryName kStaging{"AIRSTAGINGPLATFORM"};
     static const CategoryName kCarrier{"CARRIER"};
     const SimState* sim = ctx.sim;
-    Unit* found = nullptr;
-    ctx.registry.for_each_unit([&](Entity& e) {
-        if (found || e.destroyed() || !e.is_unit() || e.army() != army()) return;
-        auto& pad = static_cast<Unit&>(e);
-        if (!pad.has_category(kStaging) || pad.is_dying() || pad.is_being_built()) return;
+    for (Unit* pad_ptr : ctx.registry.staging_platforms()) {
+        auto& pad = *pad_ptr;
+        if (pad.destroyed() || pad.army() != army()) continue;
+        if (!pad.has_category(kStaging) || pad.is_dying() || pad.is_being_built()) continue;
         const f32 dx = position().x - pad.position().x;
         const f32 dz = position().z - pad.position().z;
-        if (std::sqrt(dx * dx + dz * dz) > pad.staging_rules_.scan_radius) return;
+        if (std::sqrt(dx * dx + dz * dz) > pad.staging_rules_.scan_radius) continue;
         if (sim && sim->has_playable_rect() &&
             (pad.position().x < sim->playable_x0() || pad.position().x > sim->playable_x1() ||
              pad.position().z < sim->playable_z0() || pad.position().z > sim->playable_z1()))
-            return;
-        if (!pad.is_idle_state() || pad.layer() == "Sub" || pad.layer() == "Seabed") return;
+            continue;
+        if (!pad.is_idle_state() || pad.layer() == "Sub" || pad.layer() == "Seabed") continue;
         if (pad.has_category(kCarrier)) {
-            if (pad.transport_has_available_storage()) found = &pad;
+            if (pad.transport_has_available_storage()) return &pad;
         } else if (const TransportSlots* slots = pad.transport_slots();
                    slots && slots->has_space_for(transport_class_)) {
-            found = &pad;
+            return &pad;
         }
-    });
-    return found;
+    }
+    return nullptr;
 }
 
 void Unit::tick_docked(SimContext& ctx, Unit& platform) {

@@ -16,8 +16,14 @@ add_library(osc::fdlibm ALIAS osc_fdlibm)
 
 # C11 without extensions: no contraction, and MSVC then defines __STDC__
 # (with /Zc:__STDC__), so FDLIBM uses prototypes rather than K&R forms.
+# Keep FDLIBM out of LTO: it relies on -fno-strict-aliasing for int* word
+# punning on doubles, and cross-TU inlining under LTO can miscompile or alter
+# IEEE rounding.
 set_target_properties(osc_fdlibm PROPERTIES
-    C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+    C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF
+    INTERPROCEDURAL_OPTIMIZATION FALSE
+    INTERPROCEDURAL_OPTIMIZATION_RELEASE FALSE
+    INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO FALSE)
 target_include_directories(osc_fdlibm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 # As Android builds it: IEEE-only behaviour (no SVID error handling), and a
 # little-endian word order (x86-64 and ARM64 both are).
@@ -26,5 +32,5 @@ if(MSVC)
     target_compile_options(osc_fdlibm PRIVATE /W0 /Zc:__STDC__)
 else()
     # FDLIBM reads a double's words through int pointers.
-    target_compile_options(osc_fdlibm PRIVATE -w -fno-strict-aliasing)
+    target_compile_options(osc_fdlibm PRIVATE -w -fno-strict-aliasing -fno-lto)
 endif()

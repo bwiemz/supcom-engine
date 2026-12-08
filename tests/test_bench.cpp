@@ -4,7 +4,15 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "app/bench.hpp"
+#include "core/profiler.hpp"
+#include "lua/lua_state.hpp"
+#include "sim/sim_state.hpp"
 
+#include <nlohmann/json.hpp>
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 
 using osc::app::tick_stats;
@@ -36,4 +44,48 @@ TEST_CASE("A benchmark of one tick, or none", "[bench]") {
     CHECK(none.ticks == 0);
     CHECK(none.total_ms == 0);
     CHECK(none.max_tick == 0);
+}
+
+TEST_CASE("BenchRecorder captures slow-tick spikes with top profiler zones", "[bench][profiler]") {
+    const auto path = std::filesystem::temp_directory_path() / "osc_bench_spike_test.json";
+    osc::lua::LuaState lua;
+    osc::sim::SimState sim(lua.raw(), nullptr);
+    auto& profiler = osc::Profiler::instance();
+    const bool was_enabled = profiler.enabled();
+    profiler.set_enabled(true);
+
+    osc::app::BenchRecorder recorder(path.string());
+    recorder.set_spike_threshold_ms(20.0);
+
+    profiler.begin_frame();
+    {
+        PROFILE_ZONE("SpikeBench::work");
+        sim.tick();
+    }
+    profiler.end_frame();
+
+    recorder.record_tick(std::chrono::milliseconds(5), sim);
+    CHECK(recorder.spikes().empty());
+
+    recorder.record_tick(std::chrono::milliseconds(75), sim);
+    REQUIRE(recorder.spikes().size() == 1);
+    CHECK(recorder.spikes()[0].tick == sim.tick_count());
+    CHECK(recorder.spikes()[0].ms >= 75.0);
+    CHECK_FALSE(recorder.spikes()[0].top_zones.empty());
+    REQUIRE(recorder.write(sim));
+
+    profiler.set_enabled(was_enabled);
+
+    nlohmann::json doc;
+    {
+        std::ifstream in(path);
+        doc = nlohmann::json::parse(in);
+    }
+    REQUIRE(doc.contains("slow_ticks"));
+    REQUIRE(doc["slow_ticks"].size() == 1);
+    CHECK(doc["slow_ticks"][0]["tick"] == sim.tick_count());
+    CHECK(doc["slow_ticks"][0]["ms"].get<double>() >= 75.0);
+    REQUIRE(doc["slow_ticks"][0].contains("zones"));
+    CHECK_FALSE(doc["slow_ticks"][0]["zones"].empty());
+    std::filesystem::remove(path);
 }

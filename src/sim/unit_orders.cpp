@@ -445,13 +445,37 @@ void Unit::set_path_goal(const Vector3& goal, const SimContext& ctx, bool chase,
             };
             bool all = keeps_to_water(*this);
             if (all && order.command_id != 0) {
-                ctx.registry.for_each_unit([&](const Entity& e) {
-                    const auto& u = static_cast<const Unit&>(e);
-                    if (all && &u != this && !u.dying_ && !u.destroyed() &&
-                        u.has_category(kFavorsWater)) {
-                        all = keeps_to_water(u);
+                if (const auto* set = ctx.registry.command_holders(order.command_id)) {
+                    const u64 fw_epoch = ctx.registry.favors_water_epoch();
+                    const size_t flattenings = t.flattenings().size();
+                    const u32 resets = t.flattenings_resets();
+                    const bool has_w = t.has_water();
+                    if (set->cached_version == set->version && set->cached_fw_epoch == fw_epoch &&
+                        set->cached_terrain == &t && set->cached_flattenings == flattenings &&
+                        set->cached_flattening_resets == resets && set->cached_has_water == has_w &&
+                        set->cached_water_elev == water) {
+                        all = set->cached_all_water;
+                    } else {
+                        bool group_all = true;
+                        for (const auto& entry : set->entries) {
+                            const Unit& u = *entry.unit;
+                            if (!u.dying_ && !u.destroyed() && u.has_category(kFavorsWater) &&
+                                !keeps_to_water(u)) {
+                                group_all = false;
+                                break;
+                            }
+                        }
+                        set->cached_version = set->version;
+                        set->cached_fw_epoch = fw_epoch;
+                        set->cached_terrain = &t;
+                        set->cached_flattenings = flattenings;
+                        set->cached_flattening_resets = resets;
+                        set->cached_has_water = has_w;
+                        set->cached_water_elev = water;
+                        set->cached_all_water = group_all;
+                        all = group_all;
                     }
-                });
+                }
             }
             using_alt_footprint_ = all;
         }
@@ -2501,7 +2525,7 @@ void Unit::set_up_initial_rally(lua_State* L, SimState* sim) {
         }
         sim->number_command(rally);
     }
-    rally_orders_.push_back(rally);
+    add_rally_order(rally);
 }
 
 void Unit::validate_rally_orders(SimContext& ctx) {
@@ -2621,12 +2645,14 @@ std::optional<OrderStep> Unit::guard_look(UnitCommand& cmd, const Unit* guarded,
     if (!guard_reacts(guarded)) {
         return std::nullopt;
     }
+    if (!ctx.sim || is_being_built() || !scan_weapon()) return std::nullopt;
     const auto may = [&](const Entity& e) {
         return Weapon::may_target(*this, static_cast<const Unit&>(e), ctx.sim);
     };
-    Entity* enemy = best_enemy(
-        ctx.registry.units_in_radius_if(position().x, position().z, guard_scan_radius_, may),
-        guard_scan_radius_, ctx);
+    thread_local std::vector<Entity*> candidates;
+    ctx.registry.units_in_radius_into(position().x, position().z, guard_scan_radius_, candidates,
+                                      may);
+    Entity* enemy = best_enemy(candidates, guard_scan_radius_, ctx, /*may_target_checked=*/true);
     if (!enemy) return std::nullopt;
     // Moho's SetEnemy: its attack task above the guard's, the fight
     // leashed to what it guards.

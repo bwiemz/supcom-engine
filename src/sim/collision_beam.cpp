@@ -11,6 +11,7 @@
 #include "sim/weapon.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <optional>
 #include <string>
@@ -197,9 +198,17 @@ void check_collision_beam(SimState& sim, lua_State* L, EntityId beam_id, bool be
     // (a flare's lure) and other beams don't stop a beam, nor do props: Moho's
     // beam gathers with the shots' line gather (GetEntityCollisionsInLine),
     // which walks none.
-    std::vector<EntityId> candidates;
+    // `candidates` is completely consumed before any Lua callback runs, so
+    // reusing a thread-local scratch buffer is re-entrancy safe.
+    thread_local std::vector<EntityId> candidates;
     registry.collect_line_colliders(from.x, from.z, to.x, to.z, candidates);
-    std::vector<std::pair<f32, EntityId>> hits;
+
+    // `hits` spans Lua `OnCollisionCheckWeapon` callbacks below, so keep it on
+    // the stack (small-buffer fast path) with a local overflow vector for safety.
+    constexpr size_t kInlineHits = 32;
+    std::array<std::pair<f32, EntityId>, kInlineHits> inline_hits;
+    size_t inline_count = 0;
+    std::vector<std::pair<f32, EntityId>> overflow_hits;
     for (const EntityId id : candidates) {
         if (id == beam_id || id == launcher_id) continue;
         const Entity* e = registry.find(id);
@@ -210,44 +219,60 @@ void check_collision_beam(SimState& sim, lua_State* L, EntityId beam_id, bool be
         }
         const auto t =
             segment_enters(e->collision_shape(), e->position(), e->orientation(), from, to);
-        if (t) hits.emplace_back(*t, id);
+        if (t) {
+            if (overflow_hits.empty() && inline_count < kInlineHits) {
+                inline_hits[inline_count++] = {*t, id};
+            } else {
+                if (overflow_hits.empty()) {
+                    overflow_hits.reserve(kInlineHits * 2);
+                    overflow_hits.assign(inline_hits.begin(), inline_hits.begin() + inline_count);
+                }
+                overflow_hits.emplace_back(*t, id);
+            }
+        }
     }
-    std::sort(hits.begin(), hits.end());
-
-    // IgnoresAlly (Moho's UnitWeapon::GetClosestCollision, Steam's exe 0x006DD4C4): when its
-    // weapon has it, a unit on the Air layer that isn't the enemy of the beam's unit doesn't
-    // stop it (Moho's IsEnemy is no for an entity of no army).
-    bool passes_allies = false;
-    i32 owner_army = -1;
-    if (const Entity* e = registry.find(launcher_id); e && !e->destroyed() && e->is_unit()) {
-        const auto& owner = static_cast<const Unit&>(*e);
-        const i32 index = setup.weapon;
-        passes_allies = index >= 0 && static_cast<size_t>(index) < owner.weapons().size() &&
-                        owner.weapons()[static_cast<size_t>(index)]->ignores_ally;
-        owner_army = owner.army();
+    auto* hit_begin = overflow_hits.empty() ? inline_hits.data() : overflow_hits.data();
+    const size_t hit_count = overflow_hits.empty() ? inline_count : overflow_hits.size();
+    if (hit_count > 1) {
+        std::sort(hit_begin, hit_begin + hit_count);
     }
 
     // The first that lets the weapon hit it (its script may say no: an ally
-    // without CollideFriendly, a category on DoNotCollideList), then the test above.
+    // without CollideFriendly, a category on DoNotCollideList), then IgnoresAlly.
     EntityId hit_id{};
     f32 hit_t = 0.0f;
-    const int weapon = weapon_ref(registry, *beam);
-    for (const auto& [t, id] : hits) {
-        const Entity* e = registry.find(id);
-        if (!e || e->destroyed()) continue;
-        const bool allowed = weapon_allowed(L, *e, weapon);
-        // The check ran a script: the beam may be gone.
-        beam = registry.find(beam_id);
-        if (!beam || beam->destroyed()) return;
-        e = registry.find(id);
-        if (!allowed || !e || e->destroyed()) continue;
-        if (passes_allies && e->is_unit() && static_cast<const Unit*>(e)->is_air_unit() &&
-            (e->army() < 0 || !sim.is_enemy(owner_army, e->army()))) {
-            continue;
+    if (hit_count > 0) {
+        // IgnoresAlly (Moho's UnitWeapon::GetClosestCollision, Steam's exe 0x006DD4C4): when its
+        // weapon has it, a unit on the Air layer that isn't the enemy of the beam's unit doesn't
+        // stop it (Moho's IsEnemy is no for an entity of no army).
+        bool passes_allies = false;
+        i32 owner_army = -1;
+        if (const Entity* e = registry.find(launcher_id); e && !e->destroyed() && e->is_unit()) {
+            const auto& owner = static_cast<const Unit&>(*e);
+            const i32 index = setup.weapon;
+            passes_allies = index >= 0 && static_cast<size_t>(index) < owner.weapons().size() &&
+                            owner.weapons()[static_cast<size_t>(index)]->ignores_ally;
+            owner_army = owner.army();
         }
-        hit_id = id;
-        hit_t = t;
-        break;
+        const int weapon = weapon_ref(registry, *beam);
+        for (size_t i = 0; i < hit_count; ++i) {
+            const auto [t, id] = hit_begin[i];
+            const Entity* e = registry.find(id);
+            if (!e || e->destroyed()) continue;
+            const bool allowed = weapon_allowed(L, *e, weapon);
+            // The check ran a script: the beam may be gone.
+            beam = registry.find(beam_id);
+            if (!beam || beam->destroyed()) return;
+            e = registry.find(id);
+            if (!allowed || !e || e->destroyed()) continue;
+            if (passes_allies && e->is_unit() && static_cast<const Unit*>(e)->is_air_unit() &&
+                (e->army() < 0 || !sim.is_enemy(owner_army, e->army()))) {
+                continue;
+            }
+            hit_id = id;
+            hit_t = t;
+            break;
+        }
     }
 
     // How far it reaches: to what it struck, else its reach. A surface nearer than that stops it

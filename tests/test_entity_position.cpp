@@ -58,3 +58,55 @@ TEST_CASE("GetPosition refills one table per entity, as Moho's position cache", 
     check(
         "assert(p[1] == 10) moho.entity_methods.GetPosition(a) assert(p[1] == 11 and p[3] == 21)");
 }
+
+TEST_CASE("dirty_coords_ converges transforms in two advances and survives paused unregistration",
+          "[entity][coords]") {
+    sim::EntityRegistry reg;
+    reg.init_spatial_grid(128, 128);
+
+    auto make = [&](sim::Vector3 p) -> sim::Entity& {
+        auto e = std::make_unique<sim::Entity>();
+        e->set_position(p);
+        const sim::EntityId id = reg.register_entity(std::move(e));
+        return *reg.find(id);
+    };
+
+    sim::Entity& a = make({10.0f, 0.0f, 10.0f});
+    sim::Entity& b = make({20.0f, 0.0f, 20.0f});
+
+    // First advance places both entities; second confirms idle convergence.
+    reg.advance_coords();
+    CHECK(a.position().x == 10.0f);
+    CHECK(a.last_position().x == 10.0f);
+    CHECK_FALSE(a.needs_coord_advance());
+
+    // Setting an identical finite orientation/position leaves idle entities out of dirty_coords_.
+    a.set_position({10.0f, 0.0f, 10.0f});
+    a.set_orientation(a.orientation());
+    CHECK_FALSE(a.in_dirty_coords());
+
+    // Moving `a` requires two advances: tick 1 commits position (last_position != position),
+    // tick 2 converges last_position == position and drops `a` from dirty_coords_.
+    a.set_position({15.0f, 0.0f, 10.0f});
+    CHECK(a.in_dirty_coords());
+    reg.advance_coords();
+    CHECK(a.position().x == 15.0f);
+    CHECK(a.last_position().x == 10.0f);
+    CHECK(a.in_dirty_coords());
+
+    reg.advance_coords();
+    CHECK(a.position().x == 15.0f);
+    CHECK(a.last_position().x == 15.0f);
+    CHECK_FALSE(a.in_dirty_coords());
+
+    // Unregistering and garbage-collecting a dirty entity before the next advance_coords()
+    // (as happens on a paused beat) must not leave a dangling pointer in dirty_coords_.
+    b.set_position({25.0f, 0.0f, 20.0f});
+    CHECK(b.in_dirty_coords());
+    reg.unregister_entity(b.entity_id());
+    reg.collect_garbage();
+    a.set_position({18.0f, 0.0f, 10.0f});
+    reg.advance_coords();
+    CHECK(a.position().x == 18.0f);
+    CHECK(a.last_position().x == 15.0f);
+}

@@ -30,19 +30,39 @@ void scale_to(f32& x, f32& z, f32 length_sq, f32 length) {
     z *= scale;
 }
 
-/// SteeringParams (0x006990E0) in the spline's terms: a tick's speeds and
-/// rates, and the destination from `from` in the steering plane, (x, -z).
-struct Params {
+/// Loop-invariant SteeringParams (0x006990E0) derived once from `u` and `speed_limit`.
+struct UnitParams {
     f32 max_speed = 0, max_reverse = 0, max_accel = 0, max_brake = 0, max_steer = 0;
     f32 turn_rate = 0;
     f32 turn_radius = 0; // TurnRadius / turnMult; infinite for none
+};
+
+UnitParams unit_params_for(const SplineUnit& u, f32 speed_limit) {
+    UnitParams p;
+    p.turn_rate = u.turn_rate * u.turn_mult * kDegreesToRadiansPerTick;
+    // The limit replaces the blueprint's speed unless it is greater.
+    const f32 speed = speed_limit > u.max_speed ? u.max_speed : speed_limit;
+    p.max_speed = speed * u.speed_mult * kSpeedPerTick;
+    const f32 reverse = speed_limit > u.max_speed_reverse ? u.max_speed_reverse : speed_limit;
+    p.max_reverse = reverse * u.speed_mult * kSpeedPerTick;
+    p.max_accel = u.max_accel * u.accel_mult * kAccelPerTick;
+    p.max_brake = u.max_brake != 0 ? u.max_brake * u.accel_mult * kAccelPerTick : p.max_accel;
+    p.max_steer =
+        u.max_steer_force != 0 ? u.max_steer_force * u.accel_mult * kAccelPerTick : p.max_accel;
+    p.turn_radius =
+        u.turn_radius == 0 ? std::numeric_limits<f32>::infinity() : u.turn_radius / u.turn_mult;
+    return p;
+}
+
+/// Per-node planar geometry of SteeringParams: destination delta and normalized heading
+/// in the steering plane (x, -z).
+struct StepParams {
     f32 delta_x = 0, delta_z = 0, distance_sq = 0, distance = 0;
     f32 forward_x = 0, forward_z = 0;
 };
 
-Params params_for(const SplineUnit& u, const Vector3& from, const Vector3& to,
-                  const Vector3& forward, f32 speed_limit) {
-    Params p;
+StepParams step_params_for(const Vector3& from, const Vector3& to, const Vector3& forward) {
+    StepParams p;
     p.delta_x = to.x - from.x;
     p.delta_z = -(to.z - from.z);
     p.distance_sq = p.delta_x * p.delta_x + p.delta_z * p.delta_z;
@@ -59,18 +79,6 @@ Params params_for(const SplineUnit& u, const Vector3& from, const Vector3& to,
         p.forward_x = 0;
         p.forward_z = 0;
     }
-    p.turn_rate = u.turn_rate * u.turn_mult * kDegreesToRadiansPerTick;
-    // The limit replaces the blueprint's speed unless it is greater.
-    const f32 speed = speed_limit > u.max_speed ? u.max_speed : speed_limit;
-    p.max_speed = speed * u.speed_mult * kSpeedPerTick;
-    const f32 reverse = speed_limit > u.max_speed_reverse ? u.max_speed_reverse : speed_limit;
-    p.max_reverse = reverse * u.speed_mult * kSpeedPerTick;
-    p.max_accel = u.max_accel * u.accel_mult * kAccelPerTick;
-    p.max_brake = u.max_brake != 0 ? u.max_brake * u.accel_mult * kAccelPerTick : p.max_accel;
-    p.max_steer =
-        u.max_steer_force != 0 ? u.max_steer_force * u.accel_mult * kAccelPerTick : p.max_accel;
-    p.turn_radius =
-        u.turn_radius == 0 ? std::numeric_limits<f32>::infinity() : u.turn_radius / u.turn_mult;
     return p;
 }
 
@@ -170,31 +178,31 @@ void Spline::brake(const SplineUnit& u, const Pose& pose, int mode, const Spline
         step = {-step.x, -step.y, -step.z};
         braking_forward_ = false;
     }
+    UnitParams up = unit_params_for(u, u.top_speed);
+    if (mode == 4) {
+        up.max_accel *= 2.0f;
+        up.max_brake *= 2.0f;
+    }
+    const f32 max_speed_sq = up.max_speed * up.max_speed;
     bool done = false;
     while (!done) {
         cont_position_ = position;
         cont_direction_ = forward;
         cont_velocity_ = step;
         cont_state_ = PointState::None;
-        const Vector3 target{position.x + travel.x, position.y + travel.y, position.z + travel.z};
-        Params p = params_for(u, position, target, travel, u.top_speed);
-        if (mode == 4) {
-            p.max_accel *= 2.0f;
-            p.max_brake *= 2.0f;
-        }
         const f32 px = step.x;
         const f32 pz = -step.z;
         f32 bx = -step.x;
         f32 bz = step.z;
         f32 speed_sq = pz * pz + px * px;
         if (speed_sq > 0) {
-            const f32 limit = bz * pz + bx * px <= 0 ? p.max_brake : p.max_accel;
+            const f32 limit = bz * pz + bx * px <= 0 ? up.max_brake : up.max_accel;
             const f32 brake_sq = bz * bz + bx * bx;
             if (brake_sq > limit * limit) scale_to(bx, bz, brake_sq, limit);
             f32 nx = bx + px;
             f32 nz = bz + pz;
             const f32 new_sq = nz * nz + nx * nx;
-            if (new_sq > p.max_speed * p.max_speed) scale_to(nx, nz, new_sq, p.max_speed);
+            if (new_sq > max_speed_sq) scale_to(nx, nz, new_sq, up.max_speed);
             if (nz * nz + nx * nx <= 1.0e-6f) {
                 step = {};
                 speed_sq = 0;
@@ -205,7 +213,7 @@ void Spline::brake(const SplineUnit& u, const Pose& pose, int mode, const Spline
             }
         }
         done = speed_sq <= 1.0e-6f && (mode == 3 || (mode == 4 && nodes_.size() > 5));
-        if (world.height) position.y = world.height(position.x, position.z);
+        if (world.height) position.y = world.height(world.ctx, position.x, position.z);
         nodes_.push_back({position, forward});
     }
 }
@@ -270,34 +278,47 @@ void Spline::generate(const SplineUnit& u, const Pose& pose, const Vector3& dest
         return;
     }
 
+    if (nodes_.capacity() < static_cast<size_t>(limit)) {
+        nodes_.reserve(static_cast<size_t>(limit));
+    }
+
+    // Hoist loop-invariant SteeringParams derived from `u` once per generate() call.
+    // shortcut: an amphibious floater's slowing in shallow water (LayerChangeOffsetHeight)
+    // is left out; add it with naval units.
+    UnitParams up = unit_params_for(u, u.top_speed);
+    if (type == PathType::Sidestep) {
+        up.max_accel *= 2.0f;
+        up.max_brake *= 2.0f;
+    }
+    const f32 max_steer_sq = up.max_steer * up.max_steer;
+    const f32 max_speed_sq = up.max_speed * up.max_speed;
+    const f32 max_reverse_sq = up.max_reverse * up.max_reverse;
+    const f32 unit_span = std::max(u.size_x, u.size_z);
+
     for (;;) {
         cont_position_ = position;
         cont_direction_ = forward;
         cont_velocity_ = velocity;
         cont_state_ = PointState::None;
 
-        // shortcut: an amphibious floater's slowing in shallow water (LayerChangeOffsetHeight)
-        // is left out; add it with naval units.
-        Params p = params_for(u, position, destination, forward, u.top_speed);
+        const StepParams sp = step_params_for(position, destination, forward);
         const f32 vx = velocity.x;
         const f32 vz = -velocity.z;
         f32 speed = std::sqrt(vz * vz + vx * vx);
-        f32 turn_limit = speed / p.turn_radius;
-        if (p.turn_rate > turn_limit) turn_limit = p.turn_rate;
+        f32 turn_limit = speed / up.turn_radius;
+        if (up.turn_rate > turn_limit) turn_limit = up.turn_rate;
         if (type == PathType::Sidestep) {
-            p.max_accel *= 2.0f;
-            p.max_brake *= 2.0f;
             turn_limit *= 2.0f;
         }
 
         // The heading turned toward the destination; backing up, the tail.
         f32 hx = 0, hz = 0;
         if (backup) {
-            rotate_toward(turn_limit, -p.forward_x, -p.forward_z, p.delta_x, p.delta_z, hx, hz);
+            rotate_toward(turn_limit, -sp.forward_x, -sp.forward_z, sp.delta_x, sp.delta_z, hx, hz);
             hx = -hx;
             hz = -hz;
         } else {
-            rotate_toward(turn_limit, p.forward_x, p.forward_z, p.delta_x, p.delta_z, hx, hz);
+            rotate_toward(turn_limit, sp.forward_x, sp.forward_z, sp.delta_x, sp.delta_z, hx, hz);
         }
         forward = {hx, 0, -hz};
 
@@ -317,7 +338,7 @@ void Spline::generate(const SplineUnit& u, const Pose& pose, const Vector3& dest
         f32 side_x = vx - along_x;
         f32 side_z = vz - along_z;
         const f32 side_sq = side_x * side_x + side_z * side_z;
-        if (side_sq > p.max_steer * p.max_steer) scale_to(side_x, side_z, side_sq, p.max_steer);
+        if (side_sq > max_steer_sq) scale_to(side_x, side_z, side_sq, up.max_steer);
         f32 drive_x = vx - side_x;
         f32 drive_z = vz - side_z;
 
@@ -326,22 +347,22 @@ void Spline::generate(const SplineUnit& u, const Pose& pose, const Vector3& dest
         bool coasting = state == PointState::Settle || state == PointState::Stop ||
                         state == PointState::BrakeForward || state == PointState::BrakeReverse;
         if (!coasting) {
-            f32 c = steering_speed_cap(p.delta_x, p.delta_z, p.forward_x, p.forward_z, p.max_speed,
-                                       p.turn_rate, p.turn_radius, u.rotate_on_spot,
+            f32 c = steering_speed_cap(sp.delta_x, sp.delta_z, sp.forward_x, sp.forward_z,
+                                       up.max_speed, up.turn_rate, up.turn_radius, u.rotate_on_spot,
                                        u.rotate_threshold, ratio);
             if (state == PointState::Reverse || state == PointState::Sidestep) {
-                if (c > p.max_reverse) c = p.max_reverse;
-            } else if (c > p.max_speed) {
-                c = p.max_speed;
+                if (c > up.max_reverse) c = up.max_reverse;
+            } else if (c > up.max_speed) {
+                c = up.max_speed;
             }
             cap = c;
             want = c;
             if (type == PathType::Normal) {
                 // The stopping speed: sqrt(2 d brake), or all of d in a tick.
-                f32 stopping = p.distance;
-                if (p.max_brake < p.distance)
+                f32 stopping = sp.distance;
+                if (up.max_brake < sp.distance)
                     stopping = static_cast<f32>(std::sqrt(
-                        static_cast<f64>(p.distance * p.max_brake + p.distance * p.max_brake)));
+                        static_cast<f64>(sp.distance * up.max_brake + sp.distance * up.max_brake)));
                 if (stopping <= cap) {
                     cap = stopping;
                     want = stopping;
@@ -372,21 +393,22 @@ void Spline::generate(const SplineUnit& u, const Pose& pose, const Vector3& dest
         f32 accel_x = drive_hx * cap - drive_x;
         f32 accel_z = drive_hz * cap - drive_z;
         const f32 accel_limit =
-            accel_x * drive_x + accel_z * drive_z <= 0 ? p.max_brake : p.max_accel;
+            accel_x * drive_x + accel_z * drive_z <= 0 ? up.max_brake : up.max_accel;
         const f32 accel_sq = accel_x * accel_x + accel_z * accel_z;
         if (accel_sq > accel_limit * accel_limit) scale_to(accel_x, accel_z, accel_sq, accel_limit);
         f32 move_x = accel_x + drive_x;
         f32 move_z = accel_z + drive_z;
-        const f32 move_cap = backing ? p.max_reverse : p.max_speed;
+        const f32 move_cap = backing ? up.max_reverse : up.max_speed;
+        const f32 move_cap_sq = backing ? max_reverse_sq : max_speed_sq;
         const f32 move_sq = move_x * move_x + move_z * move_z;
-        if (move_sq > move_cap * move_cap) scale_to(move_x, move_z, move_sq, move_cap);
+        if (move_sq > move_cap_sq) scale_to(move_x, move_z, move_sq, move_cap);
 
         position.x = move_x + position.x;
         position.z = -move_z + position.z;
         velocity = {move_x, 0, -move_z};
         speed = std::sqrt(move_x * move_x + velocity.z * velocity.z);
-        ratio = speed / p.max_speed;
-        if (world.height) position.y = world.height(position.x, position.z);
+        ratio = speed / up.max_speed;
+        if (world.height) position.y = world.height(world.ctx, position.x, position.z);
         nodes_.push_back({position, forward});
 
         dx = destination.x - position.x;
@@ -414,8 +436,9 @@ void Spline::generate(const SplineUnit& u, const Pose& pose, const Vector3& dest
             break;
         case PointState::Reverse: {
             const f32 braking = braking_distance(u, speed);
-            const Vector3 reach = with_length(velocity, std::max(u.size_x, u.size_z) + braking);
-            if (world.wont_fit && world.wont_fit(reach.x + position.x, reach.z + position.z)) {
+            const Vector3 reach = with_length(velocity, unit_span + braking);
+            if (world.wont_fit &&
+                world.wont_fit(world.ctx, reach.x + position.x, reach.z + position.z)) {
                 state = PointState::BrakeReverse;
                 break;
             }
@@ -435,12 +458,12 @@ void Spline::generate(const SplineUnit& u, const Pose& pose, const Vector3& dest
             const f32 braking = braking_distance(u, speed);
             if (type == PathType::Normal && braking > remaining) state = PointState::Stop;
             if (alignment >= kForwardAlignedCos) break;
-            const Vector3 reach = with_length(velocity, std::max(u.size_x, u.size_z) + braking);
+            const Vector3 reach = with_length(velocity, unit_span + braking);
             const f32 rx = reach.x + position.x;
             const f32 rz = reach.z + position.z;
-            if (world.wont_fit && world.wont_fit(rx, rz)) {
+            if (world.wont_fit && world.wont_fit(world.ctx, rx, rz)) {
                 state = PointState::BrakeForward;
-            } else if (wide && world.blocked && world.blocked(rx, rz)) {
+            } else if (wide && world.blocked && world.blocked(world.ctx, rx, rz)) {
                 state = PointState::BrakeForward;
             }
             break;

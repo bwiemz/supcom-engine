@@ -483,3 +483,57 @@ TEST_CASE("A path across open ground expands about its length, not the plain", "
     INFO("expanded " << pf->last_nodes_explored());
     CHECK(pf->last_nodes_explored() < 300);
 }
+
+TEST_CASE("Pathfinder label rebuilds are selective across Land, Water, and Amphibious classes",
+          "[nav]") {
+    // 128x128 map: west half (x < 64) is flat land (height 20), east half (x >= 64) is deep water
+    // (height 0, water elevation 10).
+    constexpr osc::u32 kSize = 128;
+    std::vector<osc::u16> heights((kSize + 1) * (kSize + 1), 0);
+    for (osc::u32 z = 0; z <= kSize; ++z) {
+        for (osc::u32 x = 0; x <= kSize; ++x) {
+            // 1.0f / 128.0f height scale: 2560 -> 20.0f (land), 0 -> 0.0f (depth 10).
+            heights[z * (kSize + 1) + x] = (x < 64) ? 2560 : 0;
+        }
+    }
+    osc::map::Heightmap hm(kSize, kSize, 1.0f / 128.0f, std::move(heights));
+    osc::map::PathfindingGrid grid(hm, 10.0f, true, 2, 100.0f);
+    osc::map::Pathfinder pf(grid);
+
+    // Prime 4 label sets: Land, Water (draft 0), Water (draft 2), and Amphibious.
+    REQUIRE(pf.reachable(10.0f, 20.0f, 40.0f, 100.0f, "Land"));
+    REQUIRE(pf.reachable(80.0f, 20.0f, 110.0f, 100.0f, "Water", 0.0f, false));
+    REQUIRE(pf.reachable(80.0f, 20.0f, 110.0f, 100.0f, "Water", 2.0f, false));
+    REQUIRE(pf.reachable(10.0f, 20.0f, 110.0f, 100.0f, "Land", 0.0f, true));
+    REQUIRE(pf.label_builds() == 4);
+
+    // A land structure spanning x in [0, 64] (all land cells gx 0..31) blocks land and amphibious,
+    // NOT naval labels.
+    grid.mark_obstacle(32.0f, 64.0f, 64.0f, 4.0f);
+    CHECK(pf.reachable(80.0f, 20.0f, 110.0f, 100.0f, "Water", 0.0f, false));
+    CHECK(pf.reachable(80.0f, 20.0f, 110.0f, 100.0f, "Water", 2.0f, false));
+    CHECK(pf.label_builds() == 4); // naval labels untouched!
+
+    CHECK_FALSE(pf.reachable(30.0f, 20.0f, 30.0f, 100.0f, "Land"));
+    CHECK(pf.label_builds() == 5); // land rebuilt
+    CHECK(pf.reachable(30.0f, 20.0f, 100.0f, 100.0f, "Land", 0.0f, true));
+    CHECK(pf.label_builds() == 6); // amphibious rebuilt
+
+    // A naval shipyard spanning x in [64, 128] (all water cells gx 32..63) blocks water and
+    // amphibious, NOT land labels.
+    grid.mark_obstacle(96.0f, 64.0f, 64.0f, 4.0f);
+    CHECK_FALSE(pf.reachable(30.0f, 20.0f, 30.0f, 100.0f, "Land"));
+    CHECK(pf.label_builds() == 6); // land untouched!
+
+    CHECK_FALSE(pf.reachable(96.0f, 20.0f, 96.0f, 100.0f, "Water", 0.0f, false));
+    CHECK(pf.label_builds() == 7); // water(0) rebuilt
+    CHECK_FALSE(pf.reachable(30.0f, 20.0f, 30.0f, 100.0f, "Land", 0.0f, true));
+    CHECK(pf.label_builds() == 8); // amphibious rebuilt
+
+    // Clearing the land barrier restores land reachability without rebuilding naval labels.
+    grid.clear_obstacle(32.0f, 64.0f, 64.0f, 4.0f);
+    CHECK_FALSE(pf.reachable(96.0f, 20.0f, 96.0f, 100.0f, "Water", 0.0f, false));
+    CHECK(pf.label_builds() == 8); // water(0) still untouched!
+    CHECK(pf.reachable(30.0f, 20.0f, 30.0f, 100.0f, "Land"));
+    CHECK(pf.label_builds() == 9); // land rebuilt
+}

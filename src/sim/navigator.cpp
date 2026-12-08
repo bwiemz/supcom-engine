@@ -261,7 +261,7 @@ void Navigator::set_speed_through_goal(bool b) {
     }
 }
 
-void Navigator::navigate(Unit& unit) {
+void Navigator::navigate(Unit& unit, PrepareMoveCache* cache) {
     if (!moho_pending_ && !moho_active_) {
         return;
     }
@@ -288,8 +288,14 @@ void Navigator::navigate(Unit& unit) {
         path::NavGoal goal{moho_square_, {}};
         if (!moho_square_set_) {
             Vector3 dest = goal_;
-            prepare_move(unit, *map, sim_->occupancy(), sim_->move_bounds(unit.army()), dest, 0,
-                         nullptr, {false}, &prepare_memo_);
+            if (cache) {
+                prepare_move(unit, *map, sim_->occupancy(), sim_->move_bounds(unit.army()), dest, 0,
+                             nullptr, {false}, *cache);
+            } else {
+                if (!prepare_memo_) prepare_memo_ = std::make_unique<PrepareMoveMemo>();
+                prepare_move(unit, *map, sim_->occupancy(), sim_->move_bounds(unit.army()), dest, 0,
+                             nullptr, {false}, prepare_memo_.get());
+            }
             const OccupancyRect at = footprint_rect(fp, dest.x, dest.z);
             goal.outer = {at.x0, at.z0, at.x0 + 1, at.z0 + 1};
         }
@@ -481,19 +487,55 @@ bool Navigator::unit_at(const Unit& unit, const Vector3& p) {
 
 namespace {
 
-/// A node's height as Generate and Update give it: the terrain's, or the water's where a
-/// ship, a floating amphibian or a hover rides above it.
-void set_node_height(path::SplineWorld& world, const map::Terrain* terrain, const Unit& unit) {
-    if (!terrain) return;
-    const std::string& motion = unit.motion_type();
-    const bool rides_water = motion == "RULEUMT_Water" || motion == "RULEUMT_AmphibiousFloating" ||
-                             motion == "RULEUMT_Hover";
-    world.height = [terrain, rides_water](f32 x, f32 z) {
-        const f32 ground = terrain->get_terrain_height(x, z);
-        return rides_water && terrain->has_water() && terrain->water_elevation() > ground
-                   ? terrain->water_elevation()
-                   : ground;
-    };
+struct NavigatorSplineCtx {
+    const SimState* sim = nullptr;
+    const map::Terrain* terrain = nullptr;
+    const Unit* unit = nullptr;
+    bool clamp_water = false;
+    f32 water_elevation = 0.0f;
+};
+
+f32 nav_spline_height(const void* raw, f32 x, f32 z) {
+    const auto& c = *static_cast<const NavigatorSplineCtx*>(raw);
+    const f32 ground = c.terrain->get_terrain_height(x, z);
+    return c.clamp_water && c.water_elevation > ground ? c.water_elevation : ground;
+}
+
+bool nav_spline_wont_fit(const void* raw, f32 x, f32 z) {
+    const auto& c = *static_cast<const NavigatorSplineCtx*>(raw);
+    return c.sim->footprint_fits_at(c.unit->footprint(), x, z) == 0;
+}
+
+bool nav_spline_blocked(const void* raw, f32 x, f32 z) {
+    const auto& c = *static_cast<const NavigatorSplineCtx*>(raw);
+    return c.sim->unit_blockers().unit_blocked_at(c.unit->entity_id(), x, z, 2);
+}
+
+/// Fill stack-allocated context and non-owning SplineWorld callbacks for Generate/Update
+/// (zero heap allocations, zero std::function overhead).
+void make_spline_world(NavigatorSplineCtx& ctx, path::SplineWorld& world, const SimState* sim,
+                       const Unit& unit, bool with_checks) {
+    if (!sim) return;
+    const map::Terrain* terrain = sim->terrain();
+    ctx.sim = sim;
+    ctx.terrain = terrain;
+    ctx.unit = &unit;
+    world.ctx = &ctx;
+    if (terrain) {
+        const std::string& motion = unit.motion_type();
+        const bool rides_water = motion == "RULEUMT_Water" ||
+                                 motion == "RULEUMT_AmphibiousFloating" ||
+                                 motion == "RULEUMT_Hover";
+        ctx.clamp_water = rides_water && terrain->has_water();
+        ctx.water_elevation = terrain->water_elevation();
+        world.height = &nav_spline_height;
+    }
+    if (with_checks) {
+        world.wont_fit = &nav_spline_wont_fit;
+        // A unit that turns wider than it turns fast brakes for one standing where it
+        // would go (Generate's PPS_7: UnitIsBlockedAt, mode 2).
+        world.blocked = &nav_spline_blocked;
+    }
 }
 
 } // namespace
@@ -501,18 +543,9 @@ void set_node_height(path::SplineWorld& world, const map::Terrain* terrain, cons
 void Navigator::spline_generate(const Unit& unit, const Vector3& to, path::PathType type,
                                 bool carry_on) {
     collision_ = {}; // UpdatePath starts its collision afresh
+    NavigatorSplineCtx ctx;
     path::SplineWorld world;
-    if (sim_) {
-        set_node_height(world, sim_->terrain(), unit);
-        world.wont_fit = [&](f32 x, f32 z) {
-            return sim_->footprint_fits_at(unit.footprint(), x, z) == 0;
-        };
-        // A unit that turns wider than it turns fast brakes for one standing where it
-        // would go (Generate's PPS_7: UnitIsBlockedAt, mode 2).
-        world.blocked = [&](f32 x, f32 z) {
-            return sim_->unit_blockers().unit_blocked_at(unit.entity_id(), x, z, 2);
-        };
-    }
+    make_spline_world(ctx, world, sim_, unit, true);
     spline_.generate(spline_unit(unit), spline_pose(unit), to, type, carry_on, unit_at(unit, to),
                      world);
     has_spline_ = true;
@@ -520,8 +553,9 @@ void Navigator::spline_generate(const Unit& unit, const Vector3& to, path::PathT
 
 void Navigator::spline_brake(const Unit& unit, int mode) {
     collision_ = {};
+    NavigatorSplineCtx ctx;
     path::SplineWorld world;
-    if (sim_) set_node_height(world, sim_->terrain(), unit);
+    make_spline_world(ctx, world, sim_, unit, false);
     spline_.brake(spline_unit(unit), spline_pose(unit), mode, world);
     has_spline_ = true;
 }

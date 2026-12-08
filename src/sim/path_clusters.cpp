@@ -4,7 +4,6 @@
 #include <climits>
 #include <cmath>
 #include <functional>
-#include <queue>
 
 namespace osc::sim::path {
 
@@ -82,6 +81,31 @@ void erase_unconnected(Cluster& c) {
     }
     c.nodes = std::move(nodes);
     c.edges = std::move(edges);
+}
+
+/// Precompute CSR adjacency lists in ascending `to` order (skipping self and
+/// unreachable pairs), derived strictly from `c.nodes` and `c.edges`.
+void build_csr(Cluster& c) {
+    const auto n = static_cast<u32>(c.nodes.size());
+    c.adj_offset.assign(static_cast<size_t>(n) + 1, 0);
+    c.adj_edges.clear();
+    if (n < 2) return;
+    size_t total = 0;
+    for (u32 high = 1; high < n; ++high) {
+        for (u32 low = 0; low < high; ++low) {
+            if (c.edges[Cluster::pair_index(low, high)] >= 0) total += 2;
+        }
+    }
+    c.adj_edges.reserve(total);
+    for (u32 from = 0; from < n; ++from) {
+        c.adj_offset[from] = static_cast<u32>(c.adj_edges.size());
+        for (u32 to = 0; to < n; ++to) {
+            if (to == from) continue;
+            const i8 bucket = c.edge(from, to);
+            if (bucket >= 0) c.adj_edges.push_back({static_cast<u16>(to), bucket});
+        }
+    }
+    c.adj_offset[n] = static_cast<u32>(c.adj_edges.size());
 }
 
 /// The edge search's open list: Moho's FIFO ring over the window's cells,
@@ -204,6 +228,7 @@ Cluster build_cluster(const OccupationWindow& window) {
         }
     }
     erase_unconnected(c);
+    build_csr(c);
     return c;
 }
 
@@ -235,16 +260,19 @@ Cluster build_cluster(const std::array<const Cluster*, 16>& children, u32 child_
     std::vector<f32> dist(static_cast<size_t>(cells * cells));
     std::vector<u8> state(dist.size()); // 0 unseen, 1 open, 2 closed
     using Open = std::pair<f32, u16>;   // cost, x | z << 8
+    std::vector<Open> open;
+    open.reserve(64);
     for (u32 high = 1; high < n; ++high) {
         std::fill(state.begin(), state.end(), u8{0});
-        std::priority_queue<Open, std::vector<Open>, std::greater<>> open;
+        open.clear();
         const ClusterNode start = c.nodes[high];
         dist[at(start.x, start.z)] = 0.0f;
         state[at(start.x, start.z)] = 1;
-        open.emplace(0.0f, packed(start));
+        open.emplace_back(0.0f, packed(start));
         while (!open.empty()) {
-            const auto [d, key] = open.top();
-            open.pop();
+            const auto [d, key] = open.front();
+            std::pop_heap(open.begin(), open.end(), std::greater<>{});
+            open.pop_back();
             const i32 x = key & 0xFF;
             const i32 z = key >> 8;
             if (state[at(x, z)] == 2 || d > dist[at(x, z)]) continue;
@@ -262,23 +290,42 @@ Cluster build_cluster(const std::array<const Cluster*, 16>& children, u32 child_
                     const i32 ox = cx << shift;
                     const i32 oz = cz << shift;
                     const ClusterNode local{static_cast<u8>(x - ox), static_cast<u8>(z - oz)};
-                    const auto it = std::find(child->nodes.begin(), child->nodes.end(), local);
-                    if (it == child->nodes.end()) continue;
-                    const auto from = static_cast<u32>(it - child->nodes.begin());
-                    for (u32 to = 0; to < child->nodes.size(); ++to) {
-                        if (to == from) continue;
-                        const i8 bucket = child->edge(from, to);
-                        if (bucket < 0) continue;
-                        const ClusterNode other = child->nodes[to];
-                        const f32 reached =
-                            d + dequantize_edge_cost(bucket, node_octile(local, other));
-                        const size_t cell = at(ox + other.x, oz + other.z);
-                        if (state[cell] == 2 || (state[cell] == 1 && reached >= dist[cell]))
-                            continue;
-                        state[cell] = 1;
-                        dist[cell] = reached;
-                        open.emplace(reached,
-                                     static_cast<u16>((ox + other.x) | ((oz + other.z) << 8)));
+                    const u32 from = child->find_node(local.x, local.z);
+                    if (from == child->nodes.size()) continue;
+                    if (child->adj_offset.size() == child->nodes.size() + 1) {
+                        const u32 edge_begin = child->adj_offset[from];
+                        const u32 edge_end = child->adj_offset[from + 1];
+                        for (u32 e = edge_begin; e < edge_end; ++e) {
+                            const Cluster::AdjEdge edge = child->adj_edges[e];
+                            const ClusterNode other = child->nodes[edge.to];
+                            const f32 reached =
+                                d + dequantize_edge_cost(edge.bucket, node_octile(local, other));
+                            const size_t cell = at(ox + other.x, oz + other.z);
+                            if (state[cell] == 2 || (state[cell] == 1 && reached >= dist[cell]))
+                                continue;
+                            state[cell] = 1;
+                            dist[cell] = reached;
+                            open.emplace_back(
+                                reached, static_cast<u16>((ox + other.x) | ((oz + other.z) << 8)));
+                            std::push_heap(open.begin(), open.end(), std::greater<>{});
+                        }
+                    } else {
+                        for (u32 to = 0; to < child->nodes.size(); ++to) {
+                            if (to == from) continue;
+                            const i8 bucket = child->edge(from, to);
+                            if (bucket < 0) continue;
+                            const ClusterNode other = child->nodes[to];
+                            const f32 reached =
+                                d + dequantize_edge_cost(bucket, node_octile(local, other));
+                            const size_t cell = at(ox + other.x, oz + other.z);
+                            if (state[cell] == 2 || (state[cell] == 1 && reached >= dist[cell]))
+                                continue;
+                            state[cell] = 1;
+                            dist[cell] = reached;
+                            open.emplace_back(
+                                reached, static_cast<u16>((ox + other.x) | ((oz + other.z) << 8)));
+                            std::push_heap(open.begin(), open.end(), std::greater<>{});
+                        }
                     }
                 }
             }
@@ -291,6 +338,7 @@ Cluster build_cluster(const std::array<const Cluster*, 16>& children, u32 child_
         }
     }
     erase_unconnected(c);
+    build_csr(c);
     return c;
 }
 

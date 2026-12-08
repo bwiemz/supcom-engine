@@ -12,29 +12,8 @@ namespace osc::sim {
 
 namespace {
 
-constexpr const char* MAINTENANCE_INTEL_TYPES[] = {
-    "Cloak",
-    "CloakField",
-    "Radar",
-    "Sonar",
-    "Omni",
-    "Jammer",
-    "RadarStealth",
-    "SonarStealth",
-    "RadarStealthField",
-    "SonarStealthField",
-    "StealthField",
-    "WaterVision",
-};
-
 bool disable_maintenance_intel(Unit& unit) {
-    bool disabled = false;
-    for (const char* type : MAINTENANCE_INTEL_TYPES) {
-        if (!unit.is_intel_enabled(type)) continue;
-        unit.disable_intel(type);
-        disabled = true;
-    }
-    return disabled;
+    return unit.disable_maintenance_intel();
 }
 
 bool turn_off_maintained_shield(Unit& unit, const EntityRegistry& registry) {
@@ -186,10 +165,8 @@ f64 ArmyBrain::get_economy_trend(const std::string& resource_type) const {
 
 f32 ArmyBrain::get_unit_cost_total(const EntityRegistry& registry) const {
     f32 total = 0.0f;
-    registry.for_each_unit([&](const Entity& e) {
-        if (e.army() != index_ || e.destroyed() || !e.is_unit()) return;
-        const auto& unit = static_cast<const Unit&>(e);
-        if (!unit.is_dying()) total += unit.cap_cost();
+    registry.for_each_army_unit(index_, [&](const Unit& unit) {
+        if (!unit.destroyed() && !unit.is_dying()) total += unit.cap_cost();
     });
     return total;
 }
@@ -202,34 +179,66 @@ bool ArmyBrain::is_build_restricted(std::string blueprint_id) const {
 
 std::vector<Entity*> ArmyBrain::get_units(EntityRegistry& registry) const {
     std::vector<Entity*> result;
-    registry.for_each_unit([&](Entity& e) {
-        if (e.army() == index_ && !e.destroyed() && e.is_unit())
-            result.push_back(&e);
+    registry.for_each_army_unit(index_, [&](Unit& unit) {
+        if (!unit.destroyed()) result.push_back(&unit);
     });
     return result;
 }
 
+void ArmyBrain::rebuild_alliance_masks() {
+    ally_mask_ = 0;
+    enemy_mask_ = 0;
+    neutral_mask_ = 0;
+    for (i32 j = 0; j < kDenseAlliances; ++j) {
+        const u32 bit = u32{1} << static_cast<u32>(j);
+        const Alliance a = (dense_alliance_set_mask_ & bit) != 0
+                               ? dense_alliances_[static_cast<size_t>(j)]
+                               : (j == index_ ? Alliance::Ally : Alliance::Enemy);
+        if (a == Alliance::Ally) ally_mask_ |= bit;
+        else if (a == Alliance::Neutral) neutral_mask_ |= bit;
+        else enemy_mask_ |= bit;
+    }
+}
+
+void ArmyBrain::sync_dense_alliances() {
+    dense_alliances_.fill(Alliance::Enemy);
+    dense_alliance_set_mask_ = 0;
+    for (const auto& [other, alliance] : alliances_) {
+        if (other >= 0 && other < kDenseAlliances) {
+            dense_alliances_[static_cast<size_t>(other)] = alliance;
+            dense_alliance_set_mask_ |= (u32{1} << static_cast<u32>(other));
+        }
+    }
+    rebuild_alliance_masks();
+}
+
 void ArmyBrain::set_alliance(i32 other_army, Alliance alliance) {
     alliances_[other_army] = alliance;
+    if (other_army >= 0 && other_army < kDenseAlliances) {
+        const u32 bit = u32{1} << static_cast<u32>(other_army);
+        dense_alliances_[static_cast<size_t>(other_army)] = alliance;
+        dense_alliance_set_mask_ |= bit;
+        ally_mask_ &= ~bit;
+        enemy_mask_ &= ~bit;
+        neutral_mask_ &= ~bit;
+        if (alliance == Alliance::Ally) ally_mask_ |= bit;
+        else if (alliance == Alliance::Neutral) neutral_mask_ |= bit;
+        else enemy_mask_ |= bit;
+    }
 }
 
 Alliance ArmyBrain::get_alliance(i32 other_army) const {
+    if (static_cast<u32>(other_army) < static_cast<u32>(kDenseAlliances)) {
+        const u32 bit = u32{1} << static_cast<u32>(other_army);
+        if ((dense_alliance_set_mask_ & bit) != 0) {
+            return dense_alliances_[static_cast<size_t>(other_army)];
+        }
+        return other_army == index_ ? Alliance::Ally : Alliance::Enemy;
+    }
     auto it = alliances_.find(other_army);
     if (it != alliances_.end()) return it->second;
     if (other_army == index_) return Alliance::Ally;
     return Alliance::Enemy;
-}
-
-bool ArmyBrain::is_ally(i32 other_army) const {
-    return get_alliance(other_army) == Alliance::Ally;
-}
-
-bool ArmyBrain::is_enemy(i32 other_army) const {
-    return get_alliance(other_army) == Alliance::Enemy;
-}
-
-bool ArmyBrain::is_neutral(i32 other_army) const {
-    return get_alliance(other_army) == Alliance::Neutral;
 }
 
 void ArmyBrain::update_unit_cap_stats(const EntityRegistry& registry) {
@@ -255,7 +264,8 @@ void ArmyBrain::update_economy(EntityRegistry& registry, f64 dt,
     // that want one
     EconValue dual;
     EconValue single;
-    std::vector<EconRequest*> requests;
+    auto& requests = econ_requests_scratch_;
+    requests.clear();
     const auto pool = [&](EconRequest& r) {
         const EconValue short_of = r.outstanding();
         if (short_of.mass == 0.0f && short_of.energy == 0.0f) {
@@ -266,9 +276,8 @@ void ArmyBrain::update_economy(EntityRegistry& registry, f64 dt,
         pooled.energy += short_of.energy;
         requests.push_back(&r);
     };
-    registry.for_each_unit([&](Entity& e) {
-        if (e.army() != index_ || e.destroyed() || !e.is_unit()) return;
-        auto& unit = static_cast<Unit&>(e);
+    registry.for_each_army_unit(index_, [&](Unit& unit) {
+        if (unit.destroyed()) return;
         auto& econ = unit.economy();
         econ.ask_consumption(dt);
 
@@ -358,9 +367,8 @@ void ArmyBrain::update_economy(EntityRegistry& registry, f64 dt,
     // Moho's report of usage can hide): an energy stall's, never a mass
     // stall's, which grants energy-only requests from what is left
     if (g.dual < 1.0 || g.single < 1.0) {
-        registry.for_each_unit([&](Entity& e) {
-            if (e.army() != index_ || e.destroyed() || !e.is_unit()) return;
-            auto& unit = static_cast<Unit&>(e);
+        registry.for_each_army_unit(index_, [&](Unit& unit) {
+            if (unit.destroyed()) return;
             auto& econ = unit.economy();
             if (!econ.maintenance_active ||
                 econ.energy_maintenance_override <= 0.0) return;

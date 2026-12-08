@@ -286,9 +286,11 @@ public:
     /// Moho's UnitWeapon::TargetSolutionStatusGun for a target at `at`, `dist2` from its unit.
     Solution solution_status(const Unit& owner, const Vector3& at, f32 dist2) const;
     /// Moho's CAiAttackerImpl::FindBestEnemy: of `candidates`, the enemy within `range` of its unit
-    /// it takes on first, or null.
+    /// it takes on first, or null. Set `may_target_checked` when the caller has already filtered
+    /// `candidates` with `may_target` (e.g. via `EntityRegistry::units_in_radius_into`).
     Entity* find_best_enemy(const Unit& owner, const std::vector<Entity*>& candidates, f32 range,
-                            bool use_3d, const SimState* sim, const EntityRegistry& registry) const;
+                            bool use_3d, const SimState* sim, const EntityRegistry& registry,
+                            bool may_target_checked = false) const;
     /// find_best_enemy's first tests of a candidate, each of it alone: alive (not dying), an
     /// enemy of the owner's army, and known to that army. A gather asks them before its sort
     /// (EntityRegistry::units_in_radius_if): fewer to sort, and the same pick.
@@ -431,6 +433,12 @@ private:
     /// No BallisticArc, but its shots fall and don't track: Moho's
     /// CAimManipulator::Aim lobs them on the low arc.
     bool lobs_falling_shots() const;
+    /// Internal find_best_enemy implementation; `filters_checked` skips pure filters already
+    /// hoisted into the spatial-grid predicate (`update_targeting`).
+    Entity* find_best_enemy_impl(const Unit& owner, const std::vector<Entity*>& candidates,
+                                 f32 range, bool use_3d, const SimState* sim,
+                                 const EntityRegistry& registry, bool may_target_checked,
+                                 bool filters_checked) const;
 };
 
 /// Moho's UserUnit::CanAttackTarget

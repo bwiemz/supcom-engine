@@ -153,6 +153,13 @@
       }
     },
     {
+      "name": "linux-release",
+      "configurePreset": "linux-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
       "name": "linux-asan",
       "configurePreset": "linux-asan",
       "output": {

@@ -259,12 +259,31 @@ void mix_unit_script_state(Fnv& units, const Unit& u, UnitScratch& scratch) {
             units.mix(std::bit_cast<u64>(value));
         }
     }
-    // Its named states (Moving, Busy...), by name.
-    if (!u.unit_states().empty()) {
-        scratch.names.assign(u.unit_states().begin(), u.unit_states().end());
-        std::sort(scratch.names.begin(), scratch.names.end());
-        units.mix(0x5553544100000000ull | scratch.names.size()); // "USTA"
-        for (const auto name : scratch.names) mix_str(units, name);
+    // Its named states (Moving, Busy...), in strict ASCII lexicographical order.
+    {
+        u64 bits = u.unit_state_bits();
+        const auto* custom = u.custom_unit_states();
+        if (!custom || custom->empty()) {
+            if (bits != 0) {
+                units.mix(0x5553544100000000ull | static_cast<u64>(std::popcount(bits))); // "USTA"
+                while (bits != 0) {
+                    const auto idx = static_cast<unsigned>(std::countr_zero(bits));
+                    mix_str(units, unit_state_name(static_cast<UnitState>(idx)));
+                    bits &= bits - 1;
+                }
+            }
+        } else {
+            scratch.names.clear();
+            while (bits != 0) {
+                const auto idx = static_cast<unsigned>(std::countr_zero(bits));
+                scratch.names.push_back(unit_state_name(static_cast<UnitState>(idx)));
+                bits &= bits - 1;
+            }
+            for (const std::string& s : *custom) scratch.names.push_back(s);
+            std::sort(scratch.names.begin(), scratch.names.end());
+            units.mix(0x5553544100000000ull | scratch.names.size()); // "USTA"
+            for (const auto name : scratch.names) mix_str(units, name);
+        }
     }
     // Flags its scripts set, only those off their defaults.
     const u64 flags = (u.busy() ? 1u : 0u) | (u.block_command_queue() ? 2u : 0u) |

@@ -14,6 +14,8 @@
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <string>
 #include <utility>
@@ -315,4 +317,89 @@ TEST_CASE("Without fog of war every army is in sight of everything but a cloak",
     CHECK(w.recon(tank, 0) == kLOS);
     CHECK(w.recon(cloaked, 0) == 0);
     CHECK(w.sim.intel_grids()->grid(0, map::IntelLayer::Vision).empty());
+}
+
+TEST_CASE("Row-major IntelGrid raster and move_circle match Moho's column-major raster bit-for-bit",
+          "[intel]") {
+    // Reference verbatim Moho column-major raster (CIntelGrid::Raster).
+    const auto ref_raster = [](std::vector<i8>& cells, u32 width_u, u32 height_u, i32 gx, i32 gz,
+                               u32 radius_cells, i8 delta) {
+        const auto width = static_cast<i32>(width_u);
+        const auto height = static_cast<i32>(height_u);
+        const auto r = static_cast<i32>(radius_cells);
+        const i32 x_begin = std::clamp(gx - r, 0, width);
+        const i32 x_end = std::clamp(gx + r, 0, width);
+        const i32 r2 = r * r;
+        const u8 udelta = static_cast<u8>(delta);
+        for (i32 cx = x_begin; cx < x_end; ++cx) {
+            const i32 dx = gx - cx;
+            const auto leg = static_cast<i32>(std::sqrt(static_cast<f32>(r2 - dx * dx)));
+            const i32 z_begin = std::clamp(gz - leg, 0, height);
+            const i32 z_end = std::clamp(gz + leg, 0, height);
+            for (i32 cz = z_begin; cz < z_end; ++cz) {
+                i8& c = cells[static_cast<size_t>(cz) * width_u + static_cast<size_t>(cx)];
+                c = static_cast<i8>(static_cast<u8>(c) + udelta);
+            }
+        }
+    };
+
+    // Exhaustive radius sweep r = 0..64 plus dynamic-table radii > 128, interior + edge positions.
+    const std::vector<std::pair<i32, i32>> centers = {
+        {80, 80}, {0, 0}, {159, 159}, {2, 157}, {-5, 40}, {163, 75},
+    };
+    std::vector<u32> radii;
+    for (u32 r = 0; r <= 64; ++r) radii.push_back(r);
+    radii.push_back(128);
+    radii.push_back(129);
+    radii.push_back(145);
+
+    IntelGrid g(320, 320, 2); // 160x160 cells
+    std::vector<i8> ref(static_cast<size_t>(g.width()) * g.height(), 0);
+    for (const u32 r : radii) {
+        const auto [gx, gz] = centers[r % centers.size()];
+        const f32 wx = static_cast<f32>(gx) * 2.0f + 0.5f;
+        const f32 wz = static_cast<f32>(gz) * 2.0f + 0.5f;
+        g.add_circle(wx, wz, r * 2);
+        ref_raster(ref, g.width(), g.height(), gx, gz, r, 1);
+        REQUIRE(g.cells() == ref);
+        g.sub_circle(wx, wz, r * 2);
+        ref_raster(ref, g.width(), g.height(), gx, gz, r, -1);
+        REQUIRE(g.cells() == ref);
+    }
+
+    // move_circle equivalence across 1-cell, 2-cell, diagonal, edge, disjoint, and u8-wrapped runs.
+    IntelGrid moved(256, 256, 2); // 128x128 cells
+    std::vector<i8> moved_ref(static_cast<size_t>(moved.width()) * moved.height(), 0);
+
+    // Stack 130 overlapping circles to force signed i8 wrap-around (127 -> -128 -> -127).
+    for (int i = 0; i < 130; ++i) {
+        moved.add_circle(128.5f, 128.5f, 20);
+        ref_raster(moved_ref, moved.width(), moved.height(), 64, 64, 10, 1);
+    }
+    REQUIRE(moved.cells() == moved_ref);
+    REQUIRE(moved.count(64, 64) == static_cast<i8>(130));
+
+    struct MoveStep {
+        i32 ox, oz, nx, nz;
+        u32 r;
+    };
+    const std::vector<MoveStep> steps = {
+        {64, 64, 64, 64, 10},                          // no-op
+        {64, 64, 65, 64, 10},                          // +1 x (wrapped interior!)
+        {65, 64, 66, 65, 10},                          // diagonal +1,+1
+        {66, 65, 64, 63, 10},                          // diagonal -2,-2
+        {64, 63, 70, 63, 10},                          // partial overlap
+        {70, 63, 10, 10, 10},                          // disjoint jump
+        {10, 10, 0, 0, 10},                            // clipped against top-left edge
+        {0, 0, -4, 2, 10},                             // center off-grid
+        {-4, 2, 127, 126, 15},                         // clipped against bottom-right edge
+        {127, 126, 126, 125, 15}, {60, 60, 61, 60, 1}, // minimal radius 1
+        {60, 60, 62, 61, 130},                         // dynamic table > kMaxCachedRadius
+    };
+    for (const MoveStep& s : steps) {
+        moved.move_circle(s.ox, s.oz, s.nx, s.nz, s.r);
+        ref_raster(moved_ref, moved.width(), moved.height(), s.ox, s.oz, s.r, -1);
+        ref_raster(moved_ref, moved.width(), moved.height(), s.nx, s.nz, s.r, 1);
+        REQUIRE(moved.cells() == moved_ref);
+    }
 }

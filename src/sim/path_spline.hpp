@@ -3,7 +3,6 @@
 #include "core/types.hpp"
 #include "sim/entity.hpp" // Vector3
 
-#include <functional>
 #include <vector>
 
 namespace osc::sim {
@@ -72,14 +71,15 @@ struct Node {
     Vector3 direction;
 };
 
-/// The ground the spline is generated over.
+/// The ground the spline is generated over (non-owning function pointers + ctx; zero alloc).
 struct SplineWorld {
+    const void* ctx = nullptr;
     /// UnitWontFitAt: the unit would not fit there.
-    std::function<bool(f32 x, f32 z)> wont_fit;
+    bool (*wont_fit)(const void* ctx, f32 x, f32 z) = nullptr;
     /// UnitIsBlockedAt(..., 2): units stand in the way there.
-    std::function<bool(f32 x, f32 z)> blocked;
+    bool (*blocked)(const void* ctx, f32 x, f32 z) = nullptr;
     /// A node's height: the ground, or the water for a unit that floats.
-    std::function<f32(f32 x, f32 z)> height;
+    f32 (*height)(const void* ctx, f32 x, f32 z) = nullptr;
 };
 
 /// Moho's CAiPathSpline: the nodes a ground unit stands on, a tick apart,

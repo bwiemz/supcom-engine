@@ -470,7 +470,9 @@ const Pathfinder::ComponentLabels& Pathfinder::labels_for(
         set->labels.clear(); // built below
     }
     set->last_used = ++label_uses_;
-    if (set->labels.empty() || set->grid_version != grid_.version()) build_labels(*set);
+    const PathfindingGrid::MoveClass mover =
+        PathfindingGrid::classify(layer, key_draft, amphibious);
+    if (set->labels.empty() || set->grid_version != grid_.version_for(mover)) build_labels(*set);
     return *set;
 }
 
@@ -512,7 +514,8 @@ void Pathfinder::build_labels(ComponentLabels& set) const {
             }
         }
     }
-    set.grid_version = grid_.version();
+    set.grid_version = grid_.version_for(mover);
+    ++label_builds_;
 }
 
 bool Pathfinder::closest_reachable(u32 sx, u32 sz, u32 gx, u32 gz, const std::string& layer,

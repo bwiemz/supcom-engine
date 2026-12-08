@@ -52,19 +52,17 @@ OrderStep Unit::order_assist_move(UnitCommand& cmd, SimContext& ctx) {
         // (NewMoveTask, its transport check set).
         bool transports = false;
         bool land = false;
-        ctx.registry.for_each_unit([&](const Entity& e) {
-            if (e.destroyed() || (transports && land)) return;
-            const auto& u = static_cast<const Unit&>(e);
-            if (std::none_of(u.command_queue_.begin(), u.command_queue_.end(),
-                             [&](const UnitCommand& c) { return holds(c, cmd); })) {
-                return;
-            }
-            if (u.has_category(transportation())) {
+        if (const auto* set = ctx.registry.command_holders(cmd.command_id)) {
+            transports = set->assist_transports > 0;
+            land = set->assist_land > 0;
+        }
+        if (!in_registry() && !destroyed()) {
+            if (has_category(transportation())) {
                 transports = true;
-            } else if (mobile_land(u)) {
+            } else if (mobile_land(*this)) {
                 land = true;
             }
-        });
+        }
         if (!transports || !land) {
             command_queue_.pop_front();
             return OrderStep::Next;

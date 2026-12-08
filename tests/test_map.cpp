@@ -6,6 +6,8 @@
 #include "map/terrain.hpp"
 
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstring>
 #include <initializer_list>
 #include <limits>
@@ -167,6 +169,260 @@ TEST_CASE("A line meets the heightfield where Moho's intersection does", "[map]"
 
     // Non-finite input meets nothing.
     CHECK_FALSE(flat.intersect(5, std::numeric_limits<f32>::quiet_NaN(), 5, 1, 0, 0, 0.0f, 10.0f));
+}
+
+namespace {
+
+// Verbatim original 1x1 DDA Heightmap::intersect oracle for bit-exact fuzz verification.
+std::optional<f32> intersect_reference_1x1(const Heightmap& hm, f32 px, f32 py, f32 pz, f32 dx,
+                                           f32 dy, f32 dz, f32 start, f32 end) {
+    for (const f32 v : {px, py, pz, dx, dy, dz, start, end})
+        if (!std::isfinite(v)) return std::nullopt;
+    struct Pt {
+        f32 x, y, z;
+    };
+    const auto along = [](const Pt& p, const Pt& d, f32 t) -> Pt {
+        return {p.x + d.x * t, p.y + d.y * t, p.z + d.z * t};
+    };
+    const auto dot = [](const Pt& a, const Pt& b) -> f32 {
+        return a.x * b.x + a.y * b.y + a.z * b.z;
+    };
+    const Pt pos{px, py, pz};
+    const Pt dir{dx, dy, dz};
+    const auto clip = [&](f32 p, f32 d, f32 hi) {
+        if (d == 0.0f) return p >= 0.0f && p <= hi;
+        const f32 t0 = (-1.0f / d) * p;
+        const f32 t1 = (hi - p) / d;
+        const f32 near_t = t1 <= t0 ? t1 : t0;
+        const f32 far_t = t1 <= t0 ? t0 : t1;
+        if (near_t > start) start = near_t;
+        if (far_t <= end) end = far_t;
+        return true;
+    };
+    if (!clip(px, dx, static_cast<f32>(hm.grid_width() - 1)) ||
+        !clip(pz, dz, static_cast<f32>(hm.grid_height() - 1)))
+        return std::nullopt;
+    if (dy != 0.0f) {
+        const f32 t = (hm.max_height() - py) / dy;
+        if (dy >= 0.0f) {
+            if (t <= end) end = t;
+        } else if (t > start) {
+            start = t;
+        }
+    }
+    if (end < start) return std::nullopt;
+    if (dx == 0.0f && dz == 0.0f) {
+        const f32 t = (hm.get_height(px, pz) - py) / dy;
+        if (t >= start && end >= t) return t;
+        return std::nullopt;
+    }
+    const auto triangle = [&](bool upper, i32 x, i32 z, const Pt& p1, const Pt& p2,
+                              f32 from) -> std::optional<f32> {
+        const auto ux = static_cast<u32>(x);
+        const auto uz = static_cast<u32>(z);
+        const f32 y00 = hm.get_height_at_grid(ux, uz);
+        const f32 y11 = hm.get_height_at_grid(ux + 1, uz + 1);
+        Pt normal{};
+        if (upper) {
+            const f32 y10 = hm.get_height_at_grid(ux + 1, uz);
+            normal = {y00 - y10, 1.0f, y10 - y11};
+        } else {
+            const f32 y01 = hm.get_height_at_grid(ux, uz + 1);
+            normal = {y01 - y11, 1.0f, y00 - y01};
+        }
+        const f32 inv_len = 1.0f / std::sqrt(dot(normal, normal));
+        normal = {normal.x * inv_len, normal.y * inv_len, normal.z * inv_len};
+        const f32 plane = dot(normal, Pt{static_cast<f32>(x), y00, static_cast<f32>(z)});
+        if (dot(p1, normal) - plane < 0.0f) return from;
+        if (dot(p2, normal) - plane >= 0.0f) return std::nullopt;
+        return -((dot(pos, normal) - plane) / dot(dir, normal));
+    };
+    const auto cell = [&](i32 x, i32 z, f32 t0, f32 t1) -> std::optional<f32> {
+        const Pt p_start = along(pos, dir, t0);
+        const Pt p_end = along(pos, dir, t1);
+        const auto diag = static_cast<f32>(x - z);
+        const f32 start_diag = p_start.x - p_start.z;
+        const f32 end_diag = p_end.x - p_end.z;
+        const auto split = [&] {
+            return along(pos, dir, (diag - (pos.x - pos.z)) / (dir.x - dir.z));
+        };
+        if (diag <= start_diag) {
+            if (end_diag < diag) {
+                const Pt s = split();
+                if (auto hit = triangle(true, x, z, p_start, s, t0)) return hit;
+                return triangle(false, x, z, s, p_end, t0);
+            }
+            return triangle(true, x, z, p_start, p_end, t0);
+        }
+        if (diag <= end_diag) {
+            const Pt s = split();
+            if (auto hit = triangle(false, x, z, p_start, s, t0)) return hit;
+            return triangle(true, x, z, s, p_end, t0);
+        }
+        return triangle(false, x, z, p_start, p_end, t0);
+    };
+    const Pt first = along(pos, dir, start);
+    auto x = static_cast<i32>(std::floor(first.x));
+    auto z = static_cast<i32>(std::floor(first.z));
+    const i32 step_x = dx > 0.0f ? 1 : (dx < 0.0f ? -1 : 0);
+    const i32 step_z = dz > 0.0f ? 1 : (dz < 0.0f ? -1 : 0);
+    const auto next_x = [&] {
+        return step_x == 0 ? end : (static_cast<f32>(step_x > 0 ? x + 1 : x) - px) / dx;
+    };
+    const auto next_z = [&] {
+        return step_z == 0 ? end : (static_cast<f32>(step_z > 0 ? z + 1 : z) - pz) / dz;
+    };
+    const auto last_x = static_cast<i32>(hm.grid_width()) - 1;
+    const auto last_z = static_cast<i32>(hm.grid_height()) - 1;
+    f32 t = start;
+    while (true) {
+        const f32 tx = next_x();
+        const f32 tz = next_z();
+        const f32 exit_t = std::min(tx, tz);
+        const bool last = exit_t >= end;
+        const f32 t1 = last ? end : exit_t;
+        if (x >= 0 && x < last_x && z >= 0 && z < last_z) {
+            if (auto hit = cell(x, z, t, t1)) return hit;
+        }
+        if (last) return std::nullopt;
+        t = t1;
+        if (tx <= tz) x += step_x;
+        else z += step_z;
+    }
+}
+
+} // namespace
+
+TEST_CASE("Hierarchical Heightmap::intersect matches 1x1 DDA bit-for-bit across randomized rays "
+          "and odd map sizes",
+          "[map]") {
+    u64 rng = 0xfeedfacecafebeefull;
+    const auto next_u32 = [&] {
+        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+        return static_cast<u32>(rng >> 32);
+    };
+    const auto next_f = [&](f32 lo, f32 hi) {
+        return lo + (static_cast<f32>(next_u32() & 0xFFFFFFu) / static_cast<f32>(0x1000000u)) *
+                        (hi - lo);
+    };
+
+    struct MapSpec {
+        u32 w, h;
+        f32 scale;
+        bool cliffs;
+        u32 rays;
+    };
+    const std::vector<MapSpec> specs = {
+        {64, 64, 1.0f / 128.0f, false, 4000}, // realistic rolling hills + spikes
+        {64, 64, 1.0f, true, 3000},           // extreme cliffs up to 65535
+        {1, 1, 1.0f, false, 500},             // minimal odd map
+        {3, 5, 0.25f, false, 1500},           // odd small non-power-of-two (edge cells!)
+        {7, 7, 1.0f / 128.0f, false, 1500},   // odd square (rightmost col / bottom row uncovered)
+        {13, 19, 1.0f / 64.0f, false, 2000},  // odd rectangular
+        {37, 29, 1.0f / 128.0f, false, 2500}, // larger odd rectangular
+        {64, 16, 1.0f / 128.0f, false, 2000}, // wide power-of-two rectangular
+    };
+
+    for (const MapSpec& sp : specs) {
+        std::vector<u16> heights(static_cast<size_t>(sp.w + 1) * (sp.h + 1), 0);
+        for (u32 z = 0; z <= sp.h; ++z) {
+            for (u32 x = 0; x <= sp.w; ++x) {
+                u16 v = 0;
+                if (sp.cliffs) {
+                    v = (next_u32() % 5 == 0) ? static_cast<u16>(next_u32() & 0xFFFFu)
+                                              : static_cast<u16>(next_u32() % 64);
+                } else {
+                    const f32 hill = 1600.0f + 900.0f * std::sin(static_cast<f32>(x) * 0.23f) *
+                                                   std::cos(static_cast<f32>(z) * 0.19f);
+                    // Put spikes on the rightmost column & bottom row too (odd-map coverage test).
+                    const bool edge_spike = (x == sp.w || z == sp.h) && ((x + z) % 3 == 0);
+                    v = edge_spike ? 6000 : static_cast<u16>(std::clamp(hill, 0.0f, 65535.0f));
+                }
+                heights[static_cast<size_t>(z) * (sp.w + 1) + x] = v;
+            }
+        }
+        Heightmap hm(sp.w, sp.h, sp.scale, std::move(heights));
+
+        const auto fuzz_rays = [&](u32 count) {
+            const f32 fw = static_cast<f32>(sp.w);
+            const f32 fh = static_cast<f32>(sp.h);
+            const f32 mh = std::max(hm.max_height(), 1.0f);
+            for (u32 i = 0; i < count; ++i) {
+                const u32 mode = i % 10;
+                f32 px = next_f(-4.0f, fw + 4.0f);
+                f32 pz = next_f(-4.0f, fh + 4.0f);
+                f32 py = next_f(-5.0f, mh * 1.4f);
+                f32 dx = next_f(-1.0f, 1.0f);
+                f32 dy = next_f(-0.8f, 0.8f);
+                f32 dz = next_f(-1.0f, 1.0f);
+                f32 start = next_f(0.0f, 2.0f);
+                f32 end = start + next_f(0.1f, std::max(fw, fh) * 1.8f);
+
+                if (mode == 0) {
+                    dy = 0.0f; // strictly horizontal grazing ray
+                } else if (mode == 1) {
+                    dx = 0.0f; // axis-aligned along z
+                } else if (mode == 2) {
+                    dz = 0.0f; // axis-aligned along x
+                } else if (mode == 3) {
+                    // Exact diagonal hitting integer block corners (tx == tz tie-breaking!)
+                    px = std::floor(next_f(0.0f, fw));
+                    pz = std::floor(next_f(0.0f, fh));
+                    dx = (i & 16u) ? 1.0f : -1.0f;
+                    dz = (i & 32u) ? 1.0f : -1.0f;
+                    dy = next_f(-0.2f, 0.2f);
+                    start = 0.0f;
+                } else if (mode == 4) {
+                    // Steep downward shot from high above terrain (max tier skipping)
+                    py = mh + next_f(5.0f, 40.0f);
+                    dy = next_f(-1.5f, -0.05f);
+                } else if (mode == 5) {
+                    // Upward ray starting near/below terrain
+                    py = next_f(0.0f, mh);
+                    dy = next_f(0.01f, 1.0f);
+                } else if (mode == 6) {
+                    // Grazing right above the rightmost/bottom edge cells (odd map trap)
+                    px = fw - next_f(0.0f, 1.5f);
+                    pz = next_f(0.0f, fh);
+                    dx = next_f(-0.05f, 0.05f);
+                    dz = (i & 16u) ? 1.0f : -1.0f;
+                    py = mh * next_f(0.4f, 1.05f);
+                    dy = next_f(-0.1f, 0.1f);
+                } else if (mode == 7) {
+                    // Anti-diagonal hitting exact block corners (btx == btz with pyramid skip on!)
+                    px = std::floor(next_f(0.0f, fw));
+                    pz = std::floor(next_f(0.0f, fh));
+                    dx = (i & 16u) ? 1.0f : -1.0f;
+                    dz = -dx;
+                    dy = next_f(-0.2f, 0.2f);
+                    start = 0.0f;
+                }
+
+                const auto got = hm.intersect(px, py, pz, dx, dy, dz, start, end);
+                const auto ref = intersect_reference_1x1(hm, px, py, pz, dx, dy, dz, start, end);
+                INFO("map=" << sp.w << "x" << sp.h << " scale=" << sp.scale << " cliffs="
+                            << sp.cliffs << " max_h=" << hm.max_height() << " ray=" << i
+                            << " mode=" << mode << " p=(" << px << "," << py << "," << pz << ") d=("
+                            << dx << "," << dy << "," << dz << ") [" << start << "," << end
+                            << "] ref=" << (ref ? *ref : -1.0f) << " got=" << (got ? *got : -1.0f));
+                REQUIRE(got.has_value() == ref.has_value());
+                if (got) {
+                    REQUIRE(std::bit_cast<u32>(*got) == std::bit_cast<u32>(*ref));
+                }
+            }
+        };
+
+        fuzz_rays(sp.rays);
+
+        // Also deform terrain via set_rect() (updates tiers_) and reset(), then re-fuzz!
+        if (sp.w >= 7 && sp.h >= 7) {
+            hm.set_rect(2, 2, static_cast<i32>(sp.w) - 1, static_cast<i32>(sp.h) - 1,
+                        hm.max_height() * 0.25f);
+            fuzz_rays(400);
+            hm.reset();
+            fuzz_rays(400);
+        }
+    }
 }
 
 TEST_CASE("Terrain blocks a shot as CheckBlockingTerrain says", "[map]") {

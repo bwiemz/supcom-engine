@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <optional>
 #include <thread>
 #include <string>
 #include <vector>
@@ -781,7 +782,8 @@ void App::Window::update_ui(double dt) {
     {
         osc::f64 mx = 0, my = 0;
         renderer.ui_mouse_position(mx, my);
-        const bool over_ui = mouse_over_ui(ui_lua_state.raw(), mx, my);
+        const bool over_ui =
+            renderer.ui_dispatch().ui_has_mouse(ui_lua_state.raw(), ui_registry, mx, my);
         renderer.set_mouse_over_ui(over_ui);
         renderer.camera().set_mouse_enabled(!over_ui);
     }
@@ -871,10 +873,15 @@ void App::Window::update_input(double dt, const sim::FrameView& frame_view) {
     if (sim_state && interface_up) {
         current_command_mode = read_command_mode(ui_lua_state.raw());
         sync_build_ghost(*sim_state, current_command_mode, ghost_from_mode);
+        std::optional<bool> over_ui;
         input_handler.update(renderer, *sim_state, dt, [&] {
-            osc::f64 mx = 0, my = 0;
-            renderer.ui_mouse_position(mx, my);
-            return mouse_over_ui(ui_lua_state.raw(), mx, my);
+            if (!over_ui) {
+                osc::f64 mx = 0, my = 0;
+                renderer.ui_mouse_position(mx, my);
+                over_ui =
+                    renderer.ui_dispatch().ui_has_mouse(ui_lua_state.raw(), ui_registry, mx, my);
+            }
+            return *over_ui;
         });
         // (not while the pointer is pinned: CUIWorldView::Frame skips it)
         if (input_handler.cursor_world() && !renderer.mouse_scrubbing()) {

@@ -4,15 +4,86 @@
 #include "sim/entity_registry.hpp"
 #include "sim/pose.hpp"
 
+#include <bit>
 #include <cmath>
 
 namespace osc::sim {
 
+namespace {
+
+bool same_f32_bits_finite(f32 a, f32 b) {
+    return a == b && std::isfinite(a) && std::bit_cast<u32>(a) == std::bit_cast<u32>(b);
+}
+
+bool same_vec3_finite(const Vector3& a, const Vector3& b) {
+    return same_f32_bits_finite(a.x, b.x) && same_f32_bits_finite(a.y, b.y) &&
+           same_f32_bits_finite(a.z, b.z);
+}
+
+bool same_quat_finite(const Quaternion& a, const Quaternion& b) {
+    return same_f32_bits_finite(a.x, b.x) && same_f32_bits_finite(a.y, b.y) &&
+           same_f32_bits_finite(a.z, b.z) && same_f32_bits_finite(a.w, b.w);
+}
+
+} // namespace
+
+void Entity::set_army(i32 a) {
+    if (army_ == a) return;
+    const i32 old_army = army_;
+    army_ = a;
+    if (registry_) {
+        registry_->notify_army_changed(*this, old_army, a);
+        if (has_blip_cache_ && !in_dirty_blips_) {
+            registry_->mark_blip_dirty(*this);
+        }
+    }
+}
+
+void Entity::set_blueprint_id(std::string_view id) {
+    const InternedString next(id);
+    if (blueprint_id_ == next) return;
+    blueprint_id_ = next;
+    if (registry_ && has_blip_cache_ && !in_dirty_blips_) {
+        registry_->mark_blip_dirty(*this);
+    }
+}
+
+void Entity::mark_destroyed() {
+    if (destroyed_) return;
+    if (registry_) {
+        registry_->note_entity_marked_destroyed(*this);
+    }
+    destroyed_ = true;
+    if (registry_ && has_recon_entry_ && !recon_gone_queued_) {
+        recon_gone_queued_ = true;
+        registry_->note_recon_entity_gone(entity_id_);
+    }
+}
+
+void Entity::mark_coord_dirty() {
+    if (registry_ && !in_dirty_coords_) {
+        registry_->mark_coord_dirty(*this);
+    }
+}
+
+bool Entity::needs_coord_advance() const {
+    return !placed_ || !same_vec3_finite(position_, pending_position_) ||
+           !same_vec3_finite(last_position_, position_) ||
+           !same_quat_finite(orientation_, pending_orientation_) ||
+           !same_quat_finite(last_orientation_, orientation_);
+}
+
 void Entity::set_position(const Vector3& p) {
+    const bool pending_changed = !same_vec3_finite(pending_position_, p);
     pending_position_ = p;
     if (!placed_) {
         position_ = p;
         last_position_ = p;
+    } else if (registry_ && !in_dirty_coords_ && !same_vec3_finite(position_, p)) {
+        registry_->mark_coord_dirty(*this);
+    }
+    if (pending_changed && registry_ && has_blip_cache_ && !in_dirty_blips_) {
+        registry_->mark_blip_dirty(*this);
     }
 }
 
@@ -21,6 +92,8 @@ void Entity::set_orientation(const Quaternion& o) {
     if (!placed_) {
         orientation_ = o;
         last_orientation_ = o;
+    } else if (registry_ && !in_dirty_coords_ && !same_quat_finite(orientation_, o)) {
+        registry_->mark_coord_dirty(*this);
     }
 }
 

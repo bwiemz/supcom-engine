@@ -43,6 +43,12 @@
       "dependencies": [
         "vulkan-validationlayers"
       ]
+    },
+    "mimalloc": {
+      "description": "Optional mimalloc allocator override (pair with -DOSC_MIMALLOC=ON)",
+      "dependencies": [
+        "mimalloc"
+      ]
     }
   }
 }

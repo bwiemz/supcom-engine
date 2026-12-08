@@ -216,15 +216,14 @@ PathSearch::Step PathSearch::run(PathTables& tables, i32& budget) {
     const i32 cls = traveler_->footprint_class();
     if (cls < 0 || static_cast<size_t>(cls) >= tables.size()) return Step::PathCapExceeded;
     ClusterMap& map = tables.map(static_cast<size_t>(cls));
-    std::vector<Neighbour> neighbours;
     while (!open_.empty()) {
         const u32 cur = open_.top();
-        neighbours.clear();
-        const Step step = expand(nodes_[cur].cell, map, budget, neighbours);
+        neighbours_.clear();
+        const Step step = expand(nodes_[cur].cell, map, budget, neighbours_);
         if (step != Step::Continue) return step;
         nodes_[cur].state = State::Closed;
         open_.pop();
-        for (const Neighbour& nb : neighbours) {
+        for (const Neighbour& nb : neighbours_) {
             const u32 idx = find_or_create(nb.cell);
             const f32 reached = nodes_[cur].cost + nb.cost;
             Node& node = nodes_[idx];
@@ -312,29 +311,47 @@ bool PathSearch::add_cluster_edges(Cell c, u32 level, ClusterMap& map, i32& budg
         for (i32 cz = clusters.z0; cz < clusters.z1; ++cz) {
             const i32 oz = cz << shift;
             if (!map.work_on_cluster(cx, cz, level, budget)) return false;
-            const ClusterRef held = map.cluster_ref(level, cx, cz);
+            const Cluster* held = map.cluster(level, cx, cz);
             if (!held) continue;
             const Cluster& cl = *held;
-            const auto n = static_cast<u32>(cl.nodes.size());
-            u32 from = 0;
-            while (from < n && !(cl.nodes[from].x == static_cast<u8>(x - ox) &&
-                                 cl.nodes[from].z == static_cast<u8>(z - oz)))
-                ++from;
-            if (from == n) continue;
-            for (u32 to = 0; to < n; ++to) {
-                if (to == from) continue;
-                const i8 bucket = cl.edge(from, to);
-                if (bucket < 0) continue;
-                const Cell cand = narrow(ox + cl.nodes[to].x, oz + cl.nodes[to].z);
-                // Below the top, only into a parent cluster still wanted.
-                if (level != kClusterLevels &&
-                    !traveler_->should_search_rect(map.cluster_rect(cand.x, cand.z, level + 1)))
-                    continue;
-                f32 cost = dequantize_edge_cost(
-                    bucket, octile_distance(static_cast<i32>(cl.nodes[to].x) - cl.nodes[from].x,
-                                            static_cast<i32>(cl.nodes[to].z) - cl.nodes[from].z));
-                if (!traveler_->in_bounds(c, cand, cost)) continue;
-                out.push_back({cand, cost});
+            const u32 from = cl.find_node(static_cast<u8>(x - ox), static_cast<u8>(z - oz));
+            if (from == cl.nodes.size()) continue;
+            const ClusterNode from_node = cl.nodes[from];
+            if (cl.adj_offset.size() == cl.nodes.size() + 1) {
+                const u32 edge_begin = cl.adj_offset[from];
+                const u32 edge_end = cl.adj_offset[from + 1];
+                for (u32 e = edge_begin; e < edge_end; ++e) {
+                    const Cluster::AdjEdge edge = cl.adj_edges[e];
+                    const ClusterNode to_node = cl.nodes[edge.to];
+                    const Cell cand = narrow(ox + to_node.x, oz + to_node.z);
+                    // Below the top, only into a parent cluster still wanted.
+                    if (level != kClusterLevels &&
+                        !traveler_->should_search_rect(map.cluster_rect(cand.x, cand.z, level + 1)))
+                        continue;
+                    f32 cost = dequantize_edge_cost(
+                        edge.bucket, octile_distance(static_cast<i32>(to_node.x) - from_node.x,
+                                                     static_cast<i32>(to_node.z) - from_node.z));
+                    if (!traveler_->in_bounds(c, cand, cost)) continue;
+                    out.push_back({cand, cost});
+                }
+            } else {
+                const auto n = static_cast<u32>(cl.nodes.size());
+                for (u32 to = 0; to < n; ++to) {
+                    if (to == from) continue;
+                    const i8 bucket = cl.edge(from, to);
+                    if (bucket < 0) continue;
+                    const ClusterNode to_node = cl.nodes[to];
+                    const Cell cand = narrow(ox + to_node.x, oz + to_node.z);
+                    // Below the top, only into a parent cluster still wanted.
+                    if (level != kClusterLevels &&
+                        !traveler_->should_search_rect(map.cluster_rect(cand.x, cand.z, level + 1)))
+                        continue;
+                    f32 cost = dequantize_edge_cost(
+                        bucket, octile_distance(static_cast<i32>(to_node.x) - from_node.x,
+                                                static_cast<i32>(to_node.z) - from_node.z));
+                    if (!traveler_->in_bounds(c, cand, cost)) continue;
+                    out.push_back({cand, cost});
+                }
             }
         }
     }
@@ -374,36 +391,67 @@ Traveler::~Traveler() {
 }
 
 PathQueue::~PathQueue() {
-    for (Traveler* t : pending_) t->queue_ = nullptr;
+    for (Traveler* t = head_; t;) {
+        Traveler* next = t->next_;
+        t->queue_ = nullptr;
+        t->prev_ = nullptr;
+        t->next_ = nullptr;
+        t->in_pending_ = false;
+        t = next;
+    }
+    head_ = nullptr;
+    tail_ = nullptr;
+    pending_count_ = 0;
     if (Traveler* t = search_.traveler()) t->queue_ = nullptr;
+}
+
+void PathQueue::push_back_pending(Traveler& t) {
+    t.prev_ = tail_;
+    t.next_ = nullptr;
+    if (tail_) tail_->next_ = &t;
+    else head_ = &t;
+    tail_ = &t;
+    t.in_pending_ = true;
+    ++pending_count_;
+}
+
+void PathQueue::unlink_pending(Traveler& t) {
+    if (!t.in_pending_) return;
+    if (t.prev_) t.prev_->next_ = t.next_;
+    else head_ = t.next_;
+    if (t.next_) t.next_->prev_ = t.prev_;
+    else tail_ = t.prev_;
+    t.prev_ = nullptr;
+    t.next_ = nullptr;
+    t.in_pending_ = false;
+    --pending_count_;
 }
 
 void PathQueue::queue(Traveler& t) {
     // Moho's DList push_back: one already queued, or in flight, moves to
     // the back (an abandoned search starts again when its turn comes).
     if (t.queue_) t.queue_->cancel(t);
-    pending_.push_back(&t);
+    push_back_pending(t);
     t.queue_ = this;
 }
 
 void PathQueue::cancel(Traveler& t) {
     if (t.queue_ != this) return;
     if (search_.traveler() == &t) search_.drop();
-    pending_.erase(std::remove(pending_.begin(), pending_.end(), &t), pending_.end());
+    unlink_pending(t);
     t.queue_ = nullptr;
 }
 
 bool PathQueue::queued(const Traveler& t) const {
-    return search_.traveler() == &t ||
-           std::find(pending_.begin(), pending_.end(), &t) != pending_.end();
+    return t.queue_ == this;
 }
 
 void PathQueue::work(PathTables& tables, i32& budget) {
     while (budget > 0) {
         if (!search_.traveler()) {
-            if (pending_.empty()) return; // the rest goes unspent
-            Traveler* t = pending_.front();
-            pending_.pop_front();
+            if (!head_) return; // the rest goes unspent
+            Traveler* t = head_;
+            unlink_pending(*t);
             search_.begin(*t);
         }
         const PathSearch::Step step = search_.run(tables, budget);
@@ -419,8 +467,8 @@ void PathQueue::work(PathTables& tables, i32& budget) {
 }
 
 void PathQueue::fingerprint(Fnv& f) const {
-    f.mix(pending_.size());
-    for (const Traveler* t : pending_) f.mix(t->owner());
+    f.mix(pending_count_);
+    for (const Traveler* t = head_; t; t = t->next_) f.mix(t->owner());
     search_.fingerprint(f);
 }
 

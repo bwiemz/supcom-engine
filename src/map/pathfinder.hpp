@@ -48,6 +48,8 @@ public:
     static constexpr int MAX_REQUESTS_PER_TICK = 8;
     /// Cells the last search expanded (its cost, for tests and profiling).
     u32 last_nodes_explored() const { return last_nodes_explored_; }
+    /// Connected-component label rebuilds performed so far (tests and profiling).
+    u64 label_builds() const { return label_builds_; }
 
     /// Can a unit on `layer` get from start to goal at all? Answered from
     /// connected-component labels of the passability grid (cached per
@@ -96,6 +98,7 @@ private:
 
     mutable std::vector<ComponentLabels> label_cache_;
     mutable u64 label_uses_ = 0;
+    mutable u64 label_builds_ = 0;
     /// Land, amphibious and one per naval draft bucket. Retail uses five
     /// drafts (0, 1.5, 2, 3.6, 5), so 7 sets are live at once; fewer slots
     /// would evict and relabel (a full flood fill) on every query.

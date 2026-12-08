@@ -10,6 +10,7 @@
 #include "sim/entity.hpp" // Vector3
 #include "sim/occupancy.hpp"
 
+#include <cstddef>
 #include <vector>
 
 namespace osc::map {
@@ -71,6 +72,67 @@ struct PrepareMoveMemo {
     std::vector<Vector3> found;
 };
 
+/// Shared, bounded cache of prepare_move searches across units (e.g. an army given a
+/// group move order to the same destination, or repeated re-assertions across ticks).
+/// Purely transient and deterministic: every hit validates the exact region read via
+/// Terrain/OccupancyGrid RectChangeLog stamps, and the caller still picks the nearest
+/// candidate to the querying unit. Must be cleared when terrain or occupancy is replaced
+/// or a snapshot is loaded.
+class PrepareMoveCache {
+public:
+    static constexpr size_t kWays = 8;
+    static constexpr size_t kDefaultSets = 2048; ///< 16,384 entries, allocated lazily
+
+    explicit PrepareMoveCache(size_t num_sets = kDefaultSets);
+
+    void clear();
+
+    size_t capacity() const { return num_sets_ * kWays; }
+    size_t size() const { return occupied_; }
+    u64 hits() const { return hits_; }
+    u64 misses() const { return misses_; }
+
+    struct Key {
+        f32 dest_x = 0;
+        f32 dest_z = 0;
+        blueprints::Footprint fp{};
+        bool on_water = false;
+        OccupancyRect bounds{};
+        i32 step = 0;
+
+        bool operator==(const Key& o) const {
+            return dest_x == o.dest_x && dest_z == o.dest_z && fp == o.fp &&
+                   on_water == o.on_water && bounds == o.bounds && step == o.step;
+        }
+    };
+
+    struct Entry {
+        Key key{};
+        u64 terrain_stamp = 0;
+        u64 grid_stamp = 0;
+        OccupancyRect read{};
+        u64 last_use = 0;
+        bool fits = false;
+        std::vector<Vector3> found;
+    };
+
+private:
+    friend bool prepare_move(const Unit& unit, const map::Terrain& map, const OccupancyGrid& grid,
+                             const OccupancyRect& bounds, Vector3& dest, i32 step,
+                             const MoveExclusion* exclude, const MoveTests& tests,
+                             PrepareMoveCache& cache);
+
+    void ensure_allocated();
+
+    size_t num_sets_ = kDefaultSets;
+    std::vector<u64> hashes_;
+    std::vector<Entry> entries_;
+    u64 clock_ = 0;
+    size_t occupied_ = 0;
+    u64 hits_ = 0;
+    u64 misses_ = 0;
+};
+
 /// A destination the unit's footprint won't fit, or that fails `tests`,
 /// moves to the nearest place that passes (nearest the unit), looked for in
 /// rings `step` cells apart (twice its larger side for 0), 900 places at
@@ -82,5 +144,11 @@ bool prepare_move(const Unit& unit, const map::Terrain& map, const OccupancyGrid
                   const OccupancyRect& bounds, Vector3& dest, i32 step = 0,
                   const MoveExclusion* exclude = nullptr, const MoveTests& tests = {},
                   PrepareMoveMemo* memo = nullptr);
+
+/// Same as above, sharing search results across units via `cache` (a transient
+/// set-associative cache validated against Terrain and OccupancyGrid RectChangeLogs).
+bool prepare_move(const Unit& unit, const map::Terrain& map, const OccupancyGrid& grid,
+                  const OccupancyRect& bounds, Vector3& dest, i32 step,
+                  const MoveExclusion* exclude, const MoveTests& tests, PrepareMoveCache& cache);
 
 } // namespace osc::sim

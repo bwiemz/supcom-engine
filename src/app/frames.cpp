@@ -39,6 +39,11 @@ bool mouse_over_ui(lua_State* uiL, osc::f64 x, osc::f64 y) {
     auto* registry = static_cast<osc::ui::UIControlRegistry*>(lua_touserdata(uiL, -1));
     lua_pop(uiL, 1);
     if (!registry) return false;
+    lua_pushstring(uiL, "__osc_renderer");
+    lua_rawget(uiL, LUA_REGISTRYINDEX);
+    auto* renderer = static_cast<osc::renderer::Renderer*>(lua_touserdata(uiL, -1));
+    lua_pop(uiL, 1);
+    if (renderer) return renderer->ui_dispatch().ui_has_mouse(uiL, *registry, x, y);
     osc::ui::UIDispatch dispatch;
     return dispatch.ui_has_mouse(uiL, *registry, x, y);
 }

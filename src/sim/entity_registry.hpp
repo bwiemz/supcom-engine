@@ -5,6 +5,7 @@
 #include "sim/entity_id.hpp"
 #include "sim/entity_table.hpp"
 #include "sim/id_pool.hpp"
+#include "sim/line_collider_grid.hpp"
 #include "sim/sim_random.hpp"
 
 #include <algorithm>
@@ -21,9 +22,15 @@
 #include <unordered_map>
 #include <vector>
 
+namespace osc::map {
+class Terrain;
+}
+
 namespace osc::sim {
 
 class Entity;
+class Unit;
+enum class CommandType : u8;
 struct Fnv;
 
 class EntityRegistry {
@@ -32,6 +39,11 @@ public:
     static constexpr u32 CELL_SIZE = 32;
     /// Props have their own, finer grid: a forest puts hundreds in a CELL_SIZE cell.
     static constexpr u32 PROP_CELL_SIZE = 4;
+    /// Per-army weapon targeting grid (16u cells, inline coords for cache locality).
+    static constexpr u32 TARGET_CELL_SIZE = 16;
+    static constexpr size_t kTargetArmySlots = 32;
+    static constexpr size_t kTargetOverflowSlot = kTargetArmySlots;
+    static constexpr size_t kTargetTotalSlots = kTargetArmySlots + 1;
 
     EntityRegistry();
     ~EntityRegistry();
@@ -127,12 +139,17 @@ public:
 
     /// Called by Entity::advance_coords when its committed transform changes.
     void notify_moved(Entity& entity, bool moved);
+    /// Called by Entity::set_army when an entity changes army while registered.
+    void notify_army_changed(Entity& entity, i32 old_army, i32 new_army);
 
     /// Moho's collision cells, for its rect queries (GetUnitsInRect,
     /// GetReclaimablesInRect). init_spatial_grid sizes them.
     CollisionCells& collision_cells() { return cells_; }
+    const CollisionCells& collision_cells() const { return cells_; }
     /// Commit every entity's move, in id order (Moho's AdvanceCoords over its coordinate list).
     void advance_coords();
+    /// Record an entity whose pending/last transform or velocity needs advance_coords().
+    void mark_coord_dirty(Entity& entity);
 
     /// Collect entity IDs within radius of a point (2D distance, ignoring Y),
     /// in ascending id order.
@@ -145,15 +162,43 @@ public:
     /// what was unregistered meanwhile.
     std::vector<Entity*> units_in_radius(f32 x, f32 z, f32 radius) const;
 
+    /// Same units as units_in_radius, written into caller-owned `out` (cleared
+    /// first) to reuse its buffer across calls.
+    void units_in_radius_into(f32 x, f32 z, f32 radius, std::vector<Entity*>& out) const;
+
+    /// Same units as units_in_radius_if, written into caller-owned `out`
+    /// (cleared first) to reuse its buffer across calls.
+    template <typename F>
+    void units_in_radius_into(f32 x, f32 z, f32 radius, std::vector<Entity*>& out, F&& keep) const {
+        using Keep = std::remove_reference_t<F>;
+        units_in_radius_impl(
+            x, z, radius, out,
+            [](const Entity& e, void* ctx) { return (*static_cast<Keep*>(ctx))(e); },
+            const_cast<void*>(static_cast<const void*>(&keep)));
+    }
+
+    /// Live units belonging to armies in `army_mask` (bits 0..31; plus armies < 0 or >= 32 when
+    /// `include_overflow` is true) within `radius` of (x, z) that satisfy `keep`, written into
+    /// `out` in ascending id order. Uses the 16u per-army targeting grid with inline coordinates.
+    template <typename F>
+    void units_in_radius_for_armies_into(f32 x, f32 z, f32 radius, u32 army_mask,
+                                         bool include_overflow, std::vector<Entity*>& out,
+                                         F&& keep) const {
+        using Keep = std::remove_reference_t<F>;
+        units_in_radius_for_armies_impl(
+            x, z, radius, army_mask, include_overflow, out,
+            [](const Entity& e, void* ctx) { return (*static_cast<Keep*>(ctx))(e); },
+            const_cast<void*>(static_cast<const void*>(&keep)));
+    }
+
     /// units_in_radius's units that `keep` keeps, in the same ascending id
     /// order. `keep` must be a test of one unit alone, with no effect on
     /// anything: it is asked before the sort, so only the kept are sorted.
     template <typename F>
     std::vector<Entity*> units_in_radius_if(f32 x, f32 z, f32 radius, F&& keep) const {
-        using Keep = std::remove_reference_t<F>;
-        return units_in_radius_impl(
-            x, z, radius, [](const Entity& e, void* ctx) { return (*static_cast<Keep*>(ctx))(e); },
-            const_cast<void*>(static_cast<const void*>(&keep)));
+        std::vector<Entity*> result;
+        units_in_radius_into(x, z, radius, result, std::forward<F>(keep));
+        return result;
     }
 
     /// Collect entity IDs within an axis-aligned rectangle (2D, ignoring Y),
@@ -258,6 +303,14 @@ public:
             if (Entity* e = unit_order_[i].entity) fn(*e);
     }
 
+    /// Iterate all live units in creation order, including units created during the walk
+    /// (CTaskStage::UserFrame semantics). Safe against unit registration/unregistration mid-walk.
+    template <typename F> void for_each_unit_including_new(F&& fn) const {
+        const Walking guard(walking_);
+        for (size_t i = 0; i < unit_order_.size(); ++i)
+            if (Entity* e = unit_order_[i].entity) fn(*e);
+    }
+
     u32 grid_width() const { return grid_width_; }
     u32 grid_height() const { return grid_height_; }
     bool grid_initialized() const { return grid_initialized_; }
@@ -275,6 +328,111 @@ public:
 
     void set_tick_source(const u32* tick) { tick_ = tick; }
     u32 tick() const { return tick_ ? *tick_ : 0; }
+
+    /// Transient per-command_id holder index (live, non-destroyed units' command_queue_ only;
+    /// rally_orders_ are excluded). Used by repeats_only_order, FAVORSWATER, and order_assist_move.
+    struct CommandHolderSet {
+        struct Entry {
+            Unit* unit;
+            u32 count;
+        };
+        static constexpr size_t kLinearLimit = 8;
+        std::vector<Entry> entries;
+        std::unordered_map<Unit*, size_t>
+            index;                 // populated lazily when entries.size() > kLinearLimit
+        u32 assist_transports = 0; // AssistMove cmds on live TRANSPORTATION units
+        u32 assist_land = 0; // AssistMove cmds on live !TRANSPORTATION && MOBILE && LAND units
+        u64 version = 0;     // monotonic across registry lifetime
+
+        // Memoized FAVORSWATER group check for this command_id.
+        mutable u64 cached_version = 0;
+        mutable u64 cached_fw_epoch = 0;
+        mutable const map::Terrain* cached_terrain = nullptr;
+        mutable size_t cached_flattenings = 0;
+        mutable u32 cached_flattening_resets = 0;
+        mutable bool cached_has_water = false;
+        mutable f32 cached_water_elev = 0.0f;
+        mutable bool cached_all_water = false;
+    };
+
+    /// Live (!destroyed()) units holding `command_id` in their command_queue_, or null if none.
+    const CommandHolderSet* command_holders(u32 command_id) const;
+    u64 favors_water_epoch() const { return favors_water_epoch_; }
+    void note_favors_water_changed() const { ++favors_water_epoch_; }
+    void note_command_added(Unit& unit, u32 command_id, CommandType type) const;
+    void note_command_removed(Unit& unit, u32 command_id, CommandType type) const;
+    void bump_command_version(u32 command_id) const;
+    void invalidate_command_holders() const;
+
+    /// Registered units whose capture_target_id() == target_id (caller checks
+    /// live/dying/army/ENGINEER).
+    const std::vector<Unit*>& captors_of(EntityId target_id) const;
+    void note_capture_target_changed(Unit& unit, EntityId old_target, EntityId new_target) const;
+
+    /// Registered units with AIRSTAGINGPLATFORM, in exact unit_order_ (registry_seq_) order.
+    const std::vector<Unit*>& staging_platforms() const;
+    void note_staging_platform(Unit& unit) const;
+
+    /// Registered immobile structures with non-empty raised_platforms_, in exact registry_seq_
+    /// order.
+    const std::vector<Unit*>& raised_platform_structures() const;
+    bool has_raised_platform_structures() const { return !raised_platform_structures().empty(); }
+    void note_raised_platform_changed(Unit& unit) const;
+
+    /// Upper bound on how far any skirted unit's skirt can reach from its position.
+    f32 max_skirt_reach() const;
+    void note_skirt_reach(f32 reach) const;
+
+    /// Per-army registered units in exact unit_order_ (registry_seq_) order.
+    static constexpr size_t kIndexedArmies = 32;
+    const std::vector<Unit*>& army_units(i32 army) const;
+    const std::vector<Unit*>& overflow_army_units() const;
+    template <typename F> void for_each_army_unit(i32 army, F&& fn) const {
+        if (army >= 0 && static_cast<size_t>(army) < kIndexedArmies) {
+            const auto& list = army_units(army);
+            for (Unit* u : list) fn(*u);
+            return;
+        }
+        const auto& overflow = overflow_army_units();
+        for (Unit* u : overflow) {
+            if (unit_army(*u) == army) fn(*u);
+        }
+    }
+
+    /// Whether any live (!destroyed() && !is_dying()) unit holds `command_id` in its
+    /// command_queue_ (O(1) refcount lookup; excludes rally_orders_).
+    bool has_live_queue_command(u32 command_id) const;
+    /// Registered units eligible to hold rally orders (factories or any unit with rally orders).
+    const std::vector<Unit*>& rally_units() const;
+    void note_rally_unit_changed(Unit& unit) const;
+    /// Called by Unit::begin_dying() to drop live queue command refs and schedule kill_cleanup.
+    void note_unit_began_dying(Unit& unit) const;
+    /// Called by Entity::mark_destroyed() to drop command holder/refcount entries immediately.
+    void note_entity_marked_destroyed(Entity& entity) const;
+    /// Drain entity IDs that need kill_cleanup (rebuilt lazily after StateIO::load).
+    std::vector<EntityId> take_pending_kill_cleanup() const;
+
+    /// Registered units holding non-zero storage, in exact registry_seq_ order.
+    const std::vector<Unit*>& storage_units() const;
+    void note_storage_unit_changed(Unit& unit, bool holds_nonzero_storage) const;
+
+    /// Registered units with jammer_blips() > 0 (fast-path for SimState::update_jam_blips).
+    const std::vector<Unit*>& jammer_units() const;
+    void note_jammer_unit_changed(Unit& unit) const;
+
+    /// Dirty blip tracking for SimState::refresh_blips() (EntityIds whose pending pose/army/bp
+    /// changed while present in SimState::blip_cache_).
+    void mark_blip_dirty(Entity& entity) const;
+    std::vector<EntityId> take_dirty_blips() const;
+
+    /// Per-army gone recon entity queues for SimState::forget_gone(army).
+    static constexpr size_t kReconVisArmies = 16;
+    void note_recon_entity_gone(EntityId id) const;
+    std::vector<EntityId> take_gone_recon_entities(u32 army) const;
+    void clear_gone_recon_entities(u32 army) const;
+
+    /// Clear and mark dirty all derived unit indexes (e.g. after StateIO::load).
+    void invalidate_unit_indexes() const;
 
 private:
     /// Every live entity by its id: looked up, never walked (order_ is the order).
@@ -344,18 +502,92 @@ private:
     u32 prop_grid_width_ = 0;
     u32 prop_grid_height_ = 0;
     std::vector<std::vector<UnitRef>> prop_cells_;
+    struct TargetEntry {
+        Unit* unit;
+        EntityId id;
+        f32 x;
+        f32 z;
+    };
+    u32 target_grid_width_ = 0;
+    u32 target_grid_height_ = 0;
+    mutable std::array<std::vector<std::vector<TargetEntry>>, kTargetTotalSlots> target_cells_;
+    mutable std::array<u32, kTargetTotalSlots> target_army_counts_{};
+    mutable u32 active_target_armies_mask_ = 0;
+    mutable bool target_grid_dirty_ = true;
     /// Entities whose shape reaches beyond COLLIDER_REACH, in id order.
     std::set<EntityId> large_colliders_;
     /// Units and props by the cells their collision boxes cover. An entity
     /// leaves as collect_garbage frees it, not as it is unregistered: Moho's
     /// gathers find a destroyed one until the end of the beat.
     CollisionCells cells_;
+    /// Prop-free 16u spatial grid for projectile and collision-beam line queries.
+    LineColliderGrid line_colliders_;
+
+    // Derived/transient unit indexes (rebuilt lazily after StateIO::load).
+    mutable std::unordered_map<u32, CommandHolderSet> command_holders_;
+    mutable bool command_holders_dirty_ = false;
+    mutable u64 next_command_holder_version_ = 1;
+    mutable u64 favors_water_epoch_ = 1;
+    mutable std::unordered_map<EntityId, std::vector<Unit*>> captors_by_target_;
+    mutable bool captors_dirty_ = false;
+    mutable std::vector<Unit*> staging_platforms_;
+    mutable bool staging_platforms_dirty_ = false;
+    mutable std::vector<Unit*> raised_platform_structures_;
+    mutable bool raised_platform_structures_dirty_ = false;
+    mutable f32 max_skirt_reach_ = 0.0f;
+    mutable bool max_skirt_reach_dirty_ = false;
+    mutable std::array<std::vector<Unit*>, kIndexedArmies> army_units_;
+    mutable std::vector<Unit*> overflow_army_units_;
+    mutable bool army_units_dirty_ = false;
+    mutable std::unordered_map<u32, u32> live_queue_command_refs_;
+    mutable bool live_queue_command_refs_dirty_ = false;
+    mutable std::vector<Unit*> rally_units_;
+    mutable bool rally_units_dirty_ = false;
+    mutable std::vector<EntityId> pending_kill_cleanup_;
+    mutable bool pending_kill_cleanup_dirty_ = false;
+    mutable std::vector<Unit*> storage_units_;
+    mutable bool storage_units_dirty_ = false;
+    mutable std::vector<Unit*> jammer_units_;
+    mutable bool jammer_units_dirty_ = false;
+    mutable std::vector<EntityId> dirty_blips_;
+    mutable std::array<std::vector<EntityId>, kReconVisArmies> gone_recon_entities_;
+    mutable std::vector<Entity*> dirty_coords_;
+    mutable std::vector<Entity*> dirty_coords_batch_;
+    mutable bool dirty_coords_all_ = false;
+    mutable bool dirty_coords_has_dead_ = false;
+
+    void ensure_command_holders() const;
+    void index_add_command(Unit& unit, u32 command_id, CommandType type) const;
+    void index_remove_command(Unit& unit, u32 command_id, CommandType type) const;
+    void ensure_captors() const;
+    void index_add_captor(Unit& unit, EntityId target_id) const;
+    void index_remove_captor(Unit& unit, EntityId target_id) const;
+    void ensure_staging_platforms() const;
+    void ensure_raised_platform_structures() const;
+    void ensure_max_skirt_reach() const;
+    void ensure_army_units() const;
+    static i32 unit_army(const Unit& u);
+    void ensure_live_queue_command_refs() const;
+    void index_add_live_command_ref(u32 command_id) const;
+    void index_remove_live_command_ref(u32 command_id) const;
+    void ensure_rally_units() const;
+    void ensure_storage_units() const;
+    void ensure_jammer_units() const;
 
     bool any_unit_collider_impl(f32 x0, f32 z0, f32 x1, f32 z1, bool (*visit)(const Entity&, void*),
                                 void* ctx) const;
-    /// units_in_radius_if's gather; a null `keep` keeps every unit.
-    std::vector<Entity*> units_in_radius_impl(f32 x, f32 z, f32 radius,
-                                              bool (*keep)(const Entity&, void*), void* ctx) const;
+    /// units_in_radius_into's gather; a null `keep` keeps every unit.
+    void units_in_radius_impl(f32 x, f32 z, f32 radius, std::vector<Entity*>& out,
+                              bool (*keep)(const Entity&, void*), void* ctx) const;
+    void units_in_radius_for_armies_impl(f32 x, f32 z, f32 radius, u32 army_mask,
+                                         bool include_overflow, std::vector<Entity*>& out,
+                                         bool (*keep)(const Entity&, void*), void* ctx) const;
+    static u8 target_army_slot(i32 army);
+    void target_world_to_cell(f32 wx, f32 wz, i32& cx, i32& cz) const;
+    void ensure_target_grid() const;
+    void target_grid_insert(const Unit& unit) const;
+    void target_grid_remove(const Unit& unit) const;
+    void target_grid_update_pos(const Unit& unit) const;
     void gather_colliders(f32 x0, f32 z0, f32 x1, f32 z1, bool props,
                           std::vector<EntityId>& out) const;
     void world_to_cell(f32 wx, f32 wz, i32& cx, i32& cz) const;

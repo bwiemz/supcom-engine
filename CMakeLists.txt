@@ -42,6 +42,26 @@ add_subdirectory(src/app)
 add_executable(opensupcom src/main.cpp)
 target_link_libraries(opensupcom PRIVATE osc::warnings osc::app)
 
+# Optional mimalloc allocator override (kept optional so offline builds without
+# mimalloc in the vcpkg cache continue working out of the box).
+option(OSC_MIMALLOC "Link mimalloc allocator override into opensupcom when available" OFF)
+if(OSC_MIMALLOC)
+    find_package(mimalloc CONFIG QUIET)
+    if(TARGET mimalloc-static)
+        set(OSC_MIMALLOC_TARGET mimalloc-static)
+    elseif(TARGET mimalloc)
+        set(OSC_MIMALLOC_TARGET mimalloc)
+    else()
+        find_library(OSC_MIMALLOC_TARGET NAMES mimalloc)
+    endif()
+    if(OSC_MIMALLOC_TARGET)
+        target_link_libraries(opensupcom PRIVATE ${OSC_MIMALLOC_TARGET})
+        message(STATUS "mimalloc allocator enabled: ${OSC_MIMALLOC_TARGET}")
+    else()
+        message(WARNING "OSC_MIMALLOC=ON but mimalloc was not found; using system allocator")
+    endif()
+endif()
+
 # Export symbols from the executable so crash backtraces show function names.
 set_target_properties(opensupcom PROPERTIES ENABLE_EXPORTS ON)
 

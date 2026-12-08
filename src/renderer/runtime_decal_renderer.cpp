@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <limits>
 
@@ -119,7 +120,13 @@ void RuntimeDecalRenderer::clear() {
     decals_.clear();
     gathered_.clear();
     indices_.clear();
+    scratch_gathered_.clear();
+    scratch_indices_.clear();
     gathered_generation_ = ~0u;
+    last_tick_.reset();
+    last_terrain_ = nullptr;
+    last_mesh_ = nullptr;
+    gathered_decals_total_ = 0;
     for (u32& g : index_generation_) g = ~0u;
     decal_draws_.clear();
     runs_.clear();
@@ -136,6 +143,16 @@ void RuntimeDecalRenderer::update(const sim::WorldSnapshot* snap, i32 focus_army
     runs_.clear();
     splat_count_ = 0;
     if (!snap) return;
+    if ((last_tick_ && snap->tick < *last_tick_) || last_terrain_ != &terrain ||
+        last_mesh_ != &mesh) {
+        gathered_.clear();
+        indices_.clear();
+        gathered_generation_ = ~0u;
+        for (u32& g : index_generation_) g = ~0u;
+    }
+    last_tick_ = snap->tick;
+    last_terrain_ = &terrain;
+    last_mesh_ = &mesh;
     decals_.update(*snap, focus_army);
     if (decals_.generation() != gathered_generation_) gather(mesh, textures);
     upload_indices(fi);
@@ -169,30 +186,94 @@ void RuntimeDecalRenderer::update(const sim::WorldSnapshot* snap, i32 focus_army
                  user_decals);
 }
 
+bool RuntimeDecalRenderer::same_decal_geometry(const Gathered& g, const RuntimeDecals::Decal& d) {
+    return g.id == d.id && g.type == d.info.type && g.pos_x == d.info.position_x &&
+           g.pos_z == d.info.position_z && g.scale_x == d.info.scale_x &&
+           g.scale_z == d.info.scale_z && g.rotation_y == d.info.rotation_y;
+}
+
+void RuntimeDecalRenderer::gather_one(const RuntimeDecals::Decal& d, const TerrainMesh& mesh,
+                                      TextureCache& textures, Gathered& g,
+                                      std::vector<u32>& out_indices) {
+    g = {};
+    g.id = d.id;
+    g.type = d.info.type;
+    g.pos_x = d.info.position_x;
+    g.pos_z = d.info.position_z;
+    g.scale_x = d.info.scale_x;
+    g.scale_z = d.info.scale_z;
+    g.rotation_y = d.info.rotation_y;
+    ++gathered_decals_total_;
+    // Those drawn over the terrain's colour (normals and water apart).
+    if (!decal_technique(d.info.type)) return;
+    if (d.info.scale_x == 0.0f || d.info.scale_z == 0.0f) return;
+    decal_texture_matrix(d.info, g.u, g.v);
+    f32 min_x = 0;
+    f32 min_z = 0;
+    f32 max_x = 0;
+    f32 max_z = 0;
+    decal_bounds(d.info, min_x, min_z, max_x, max_z);
+    g.mid_x = (min_x + max_x) * 0.5f;
+    g.mid_z = (min_z + max_z) * 0.5f;
+    g.radius = 0.5f * std::hypot(max_x - min_x, max_z - min_z);
+    // Moho loads a decal's textures as it is added (SetName).
+    (void)textures.get_blocking(d.info.texture_path);
+    if (!d.info.texture2_path.empty()) (void)textures.get_blocking(d.info.texture2_path);
+    g.first_index = static_cast<u32>(out_indices.size());
+    mesh.collect_indices(min_x, min_z, max_x, max_z, out_indices);
+    g.index_count = static_cast<u32>(out_indices.size()) - g.first_index;
+}
+
 void RuntimeDecalRenderer::gather(const TerrainMesh& mesh, TextureCache& textures) {
-    gathered_.clear();
-    indices_.clear();
-    for (const RuntimeDecals::Decal& d : decals_.decals()) {
-        Gathered& g = gathered_.emplace_back();
-        // Those drawn over the terrain's colour (normals and water apart).
-        if (!decal_technique(d.info.type)) continue;
-        if (d.info.scale_x == 0.0f || d.info.scale_z == 0.0f) continue;
-        decal_texture_matrix(d.info, g.u, g.v);
-        f32 min_x = 0;
-        f32 min_z = 0;
-        f32 max_x = 0;
-        f32 max_z = 0;
-        decal_bounds(d.info, min_x, min_z, max_x, max_z);
-        g.mid_x = (min_x + max_x) * 0.5f;
-        g.mid_z = (min_z + max_z) * 0.5f;
-        g.radius = 0.5f * std::hypot(max_x - min_x, max_z - min_z);
-        // Moho loads a decal's textures as it is added (SetName).
-        (void)textures.get_blocking(d.info.texture_path);
-        if (!d.info.texture2_path.empty()) (void)textures.get_blocking(d.info.texture2_path);
-        g.first_index = static_cast<u32>(indices_.size());
-        mesh.collect_indices(min_x, min_z, max_x, max_z, indices_);
-        g.index_count = static_cast<u32>(indices_.size()) - g.first_index;
+    const auto& decals = decals_.decals();
+    // Append-only fast path: existing decals remain an intact prefix, so only
+    // gather geometry and terrain indices for newly appended decals.
+    bool prefix_matches = gathered_.size() <= decals.size();
+    for (size_t i = 0; prefix_matches && i < gathered_.size(); ++i) {
+        if (!same_decal_geometry(gathered_[i], decals[i])) prefix_matches = false;
     }
+    if (prefix_matches) {
+        for (size_t i = gathered_.size(); i < decals.size(); ++i) {
+            Gathered& g = gathered_.emplace_back();
+            gather_one(decals[i], mesh, textures, g, indices_);
+        }
+        gathered_generation_ = decals_.generation();
+        return;
+    }
+
+    // Compaction path: surviving decals stay in insertion order followed by any
+    // newly appended decals. Reuse surviving decals' precomputed matrices and
+    // terrain indices in one linear pass without re-querying the mesh.
+    scratch_gathered_.clear();
+    scratch_gathered_.reserve(decals.size());
+    scratch_indices_.clear();
+    scratch_indices_.reserve(indices_.size());
+
+    size_t oi = 0;
+    for (const RuntimeDecals::Decal& d : decals) {
+        size_t match = oi;
+        while (match < gathered_.size() && !same_decal_geometry(gathered_[match], d)) ++match;
+        if (match < gathered_.size()) {
+            Gathered g = gathered_[match];
+            const u32 old_first = g.first_index;
+            g.first_index = static_cast<u32>(scratch_indices_.size());
+            if (g.index_count > 0) {
+                const auto begin_off = static_cast<std::ptrdiff_t>(old_first);
+                const auto end_off = begin_off + static_cast<std::ptrdiff_t>(g.index_count);
+                scratch_indices_.insert(scratch_indices_.end(), indices_.begin() + begin_off,
+                                        indices_.begin() + end_off);
+            }
+            scratch_gathered_.push_back(g);
+            oi = match + 1;
+        } else {
+            // Once past all surviving decals, every remaining decal is new.
+            oi = gathered_.size();
+            Gathered& g = scratch_gathered_.emplace_back();
+            gather_one(d, mesh, textures, g, scratch_indices_);
+        }
+    }
+    gathered_.swap(scratch_gathered_);
+    indices_.swap(scratch_indices_);
     gathered_generation_ = decals_.generation();
 }
 
@@ -202,6 +283,7 @@ void RuntimeDecalRenderer::upload_indices(u32 fi) {
         index_generation_[fi] = gathered_generation_;
         return;
     }
+    if (!allocator_) return;
     const u32 need = static_cast<u32>(indices_.size());
     if (need > index_capacity_[fi]) {
         // This frame's fence has been waited on: its buffer is free.
@@ -268,7 +350,9 @@ void RuntimeDecalRenderer::build_splats(const map::Terrain& terrain,
         if (++budget >= kMaxSplats) break;
         const f32 alpha =
             decal_lod_alpha(s.info.cut_off_lod, s.info.near_cut_off_lod, distance) * s.alpha;
-        (void)textures.get_blocking(s.info.texture_path);
+        // Load splat textures asynchronously so combat bursts never stall the
+        // render thread on VFS I/O; not-yet-ready splats retry on subsequent
+        // frames once TextureCache::flush_uploads() completes them.
         const GPUTexture* texture = textures.drawable(s.info.texture_path);
         if (!texture) {
             continue;

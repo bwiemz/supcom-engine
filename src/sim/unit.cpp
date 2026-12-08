@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <cstring>
@@ -42,6 +43,90 @@ extern "C" {
 }
 
 namespace osc::sim {
+
+const std::string& LayerField::str() const {
+    static const std::array<std::string, 8> kNames = {
+        "Land", "Water", "Seabed", "Sub", "Air", "Orbit", "None", "",
+    };
+    if (kind_ == UnitLayer::Custom) {
+        return custom_ ? *custom_ : kNames[static_cast<size_t>(UnitLayer::Empty)];
+    }
+    return kNames[static_cast<size_t>(kind_)];
+}
+
+void LayerField::set(UnitLayer k) {
+    kind_ = k;
+    custom_.reset();
+    switch (k) {
+    case UnitLayer::Land: bit_ = 0x01; break;
+    case UnitLayer::Water: bit_ = 0x02; break;
+    case UnitLayer::Seabed: bit_ = 0x04; break;
+    case UnitLayer::Sub: bit_ = 0x08; break;
+    case UnitLayer::Air: bit_ = 0x10; break;
+    default: bit_ = 0x00; break;
+    }
+}
+
+void LayerField::set(std::string_view s) {
+    if (s == "Land") set(UnitLayer::Land);
+    else if (s == "Water") set(UnitLayer::Water);
+    else if (s == "Seabed") set(UnitLayer::Seabed);
+    else if (s == "Sub") set(UnitLayer::Sub);
+    else if (s == "Air") set(UnitLayer::Air);
+    else if (s == "Orbit") set(UnitLayer::Orbit);
+    else if (s == "None") set(UnitLayer::None);
+    else if (s.empty()) set(UnitLayer::Empty);
+    else {
+        kind_ = UnitLayer::Custom;
+        bit_ = 0x00;
+        if (!custom_) custom_ = std::make_unique<std::string>(s);
+        else custom_->assign(s);
+    }
+}
+
+const std::string& MotionTypeField::str() const {
+    static const std::array<std::string, 11> kNames = {
+        "",
+        "RULEUMT_None",
+        "RULEUMT_Land",
+        "RULEUMT_Air",
+        "RULEUMT_Water",
+        "RULEUMT_Biped",
+        "RULEUMT_SurfacingSub",
+        "RULEUMT_Amphibious",
+        "RULEUMT_Hover",
+        "RULEUMT_AmphibiousFloating",
+        "RULEUMT_Special",
+    };
+    if (kind_ == MotionType::Custom) {
+        return custom_ ? *custom_ : kNames[static_cast<size_t>(MotionType::Empty)];
+    }
+    return kNames[static_cast<size_t>(kind_)];
+}
+
+void MotionTypeField::set(MotionType k) {
+    kind_ = k;
+    custom_.reset();
+}
+
+void MotionTypeField::set(std::string_view s) {
+    if (s.empty()) set(MotionType::Empty);
+    else if (s == "RULEUMT_None") set(MotionType::None);
+    else if (s == "RULEUMT_Land") set(MotionType::Land);
+    else if (s == "RULEUMT_Air") set(MotionType::Air);
+    else if (s == "RULEUMT_Water") set(MotionType::Water);
+    else if (s == "RULEUMT_Biped") set(MotionType::Biped);
+    else if (s == "RULEUMT_SurfacingSub") set(MotionType::SurfacingSub);
+    else if (s == "RULEUMT_Amphibious") set(MotionType::Amphibious);
+    else if (s == "RULEUMT_Hover") set(MotionType::Hover);
+    else if (s == "RULEUMT_AmphibiousFloating") set(MotionType::AmphibiousFloating);
+    else if (s == "RULEUMT_Special") set(MotionType::Special);
+    else {
+        kind_ = MotionType::Custom;
+        if (!custom_) custom_ = std::make_unique<std::string>(s);
+        else custom_->assign(s);
+    }
+}
 
 void Unit::add_weapon(std::unique_ptr<Weapon> w) {
     weapons_.push_back(std::move(w));
@@ -139,6 +224,7 @@ void Unit::insert_command(UnitCommand cmd) {
         return;
     }
     if (at == command_queue_.begin() && at->begun) {
+        on_command_removed(at->command_id, at->type, true);
         std::swap(cmd.command_id, at->command_id);
         std::swap(cmd.serial, at->serial);
         std::swap(cmd.count, at->count);
@@ -146,6 +232,7 @@ void Unit::insert_command(UnitCommand cmd) {
         if (at->work_order == 0) {
             at->work_order = cmd.command_id;
         }
+        on_command_added(*at, true);
         command_queue_.insert(std::next(command_queue_.begin()), std::move(cmd));
     } else {
         command_queue_.insert(at, std::move(cmd));
@@ -506,6 +593,136 @@ OccupancyRect Unit::skirt_cells() const {
             static_cast<i32>(std::ceil(z0 + skirt_size_z()))};
 }
 
+f32 Unit::skirt_reach() const {
+    const f32 fx = std::max(std::fabs(footprint_size_x()), std::fabs(skirt_size_x()));
+    const f32 fz = std::max(std::fabs(footprint_size_z()), std::fabs(skirt_size_z()));
+    const f32 rx = fx * 0.5f + std::fabs(skirt_offset_x()) + std::fabs(skirt_size_x()) + 2.0f;
+    const f32 rz = fz * 0.5f + std::fabs(skirt_offset_z()) + std::fabs(skirt_size_z()) + 2.0f;
+    return std::max(rx, rz);
+}
+
+void Unit::on_command_added(const UnitCommand& cmd, bool front_changed) {
+    if (destroyed()) return;
+    const EntityRegistry* reg = registry();
+    if (!reg) return;
+    reg->note_command_added(*this, cmd.command_id, cmd.type);
+    if (front_changed) {
+        static const CategoryName kFavorsWater{"FAVORSWATER"};
+        if (has_category(kFavorsWater)) {
+            for (const UnitCommand& c : command_queue_) {
+                if (c.command_id != cmd.command_id) {
+                    reg->bump_command_version(c.command_id);
+                }
+            }
+        }
+    }
+}
+
+void Unit::on_command_removed(u32 cmd_id, CommandType type, bool front_changed) {
+    if (destroyed()) return;
+    const EntityRegistry* reg = registry();
+    if (!reg) return;
+    reg->note_command_removed(*this, cmd_id, type);
+    if (front_changed) {
+        static const CategoryName kFavorsWater{"FAVORSWATER"};
+        if (has_category(kFavorsWater)) {
+            for (const UnitCommand& c : command_queue_) {
+                reg->bump_command_version(c.command_id);
+            }
+        }
+    }
+}
+
+void Unit::on_commands_clearing() {
+    if (destroyed()) return;
+    const EntityRegistry* reg = registry();
+    if (!reg) return;
+    for (const UnitCommand& c : command_queue_) {
+        reg->note_command_removed(*this, c.command_id, c.type);
+    }
+}
+
+void Unit::on_category_added(u32 cat_id) {
+    const EntityRegistry* reg = registry();
+    if (!reg) return;
+    static const CategoryName kStaging{"AIRSTAGINGPLATFORM"};
+    static const CategoryName kFactory{"FACTORY"};
+    static const CategoryName kCqueMov{"CQUEMOV"};
+    static const CategoryName kFavorsWater{"FAVORSWATER"};
+    static const CategoryName kTransportation{"TRANSPORTATION"};
+    static const CategoryName kMobile{"MOBILE"};
+    static const CategoryName kLand{"LAND"};
+    if (cat_id == kStaging.id) {
+        reg->note_staging_platform(*this);
+    } else if (cat_id == kFactory.id) {
+        reg->note_skirt_reach(skirt_reach());
+        reg->note_rally_unit_changed(*this);
+    } else if (cat_id == kCqueMov.id) {
+        reg->note_rally_unit_changed(*this);
+    } else if (cat_id == kFavorsWater.id) {
+        if (!destroyed() && !command_queue_.empty()) {
+            for (const UnitCommand& c : command_queue_) {
+                reg->bump_command_version(c.command_id);
+            }
+        }
+    } else if (cat_id == kTransportation.id || cat_id == kMobile.id || cat_id == kLand.id) {
+        if (!destroyed() && !command_queue_.empty()) {
+            reg->invalidate_command_holders();
+        }
+    }
+}
+
+void Unit::note_command_edited() {
+    if (const EntityRegistry* reg = registry()) {
+        reg->note_favors_water_changed();
+    }
+}
+
+void Unit::note_skirt_changed() {
+    const EntityRegistry* reg = registry();
+    if (!reg) return;
+    if (reserves_skirt() || skirt_size_x_ != 0 || skirt_size_z_ != 0) {
+        reg->note_skirt_reach(skirt_reach());
+    }
+}
+
+void Unit::note_raised_platforms_changed() {
+    if (const EntityRegistry* reg = registry()) {
+        reg->note_raised_platform_changed(*this);
+    }
+}
+
+void Unit::note_motion_type_changed() {
+    if (const EntityRegistry* reg = registry()) {
+        reg->note_raised_platform_changed(*this);
+        reg->note_rally_unit_changed(*this);
+        if (has_blip_cache() && !in_dirty_blips()) {
+            reg->mark_blip_dirty(*this);
+        }
+    }
+}
+
+void Unit::note_rally_unit_changed() {
+    if (const EntityRegistry* reg = registry()) {
+        reg->note_rally_unit_changed(*this);
+    }
+}
+
+void Unit::note_jammer_changed() {
+    if (const EntityRegistry* reg = registry()) {
+        reg->note_jammer_unit_changed(*this);
+    }
+}
+
+void Unit::set_capture_target_id(EntityId id) {
+    const EntityId old_id = std::exchange(capture_target_id_, id);
+    if (old_id != id) {
+        if (const EntityRegistry* reg = registry()) {
+            reg->note_capture_target_changed(*this, old_id, id);
+        }
+    }
+}
+
 // --- Adjacency helpers ---
 
 namespace {
@@ -626,6 +843,17 @@ void Unit::begin_dying() {
     if (dying_) return;
     dying_ = true;
     needs_kill_cleanup_ = true;
+    if (const EntityRegistry* reg = registry()) {
+        reg->note_unit_began_dying(*this);
+        if (!destroyed() && !command_queue_.empty()) {
+            static const CategoryName kFavorsWater{"FAVORSWATER"};
+            if (has_category(kFavorsWater)) {
+                for (const UnitCommand& c : command_queue_) {
+                    reg->bump_command_version(c.command_id);
+                }
+            }
+        }
+    }
     set_do_not_target(true);
     economy_.consumption_mass = 0;
     economy_.consumption_energy = 0;
@@ -1164,12 +1392,30 @@ void Unit::tick_commands(f64 dt, SimContext& ctx) {
     }
 }
 
+void Unit::set_motion_step(const Vector3& step) {
+    motion_step_ = step;
+    if ((std::bit_cast<u32>(step.x) | std::bit_cast<u32>(step.y) | std::bit_cast<u32>(step.z)) !=
+        0u) {
+        mark_coord_dirty();
+    }
+}
+
+bool Unit::needs_coord_advance() const {
+    if (Entity::needs_coord_advance()) return true;
+    const u32 bits = std::bit_cast<u32>(motion_step_.x) | std::bit_cast<u32>(motion_step_.y) |
+                     std::bit_cast<u32>(motion_step_.z) | std::bit_cast<u32>(tick_velocity_.x) |
+                     std::bit_cast<u32>(tick_velocity_.y) | std::bit_cast<u32>(tick_velocity_.z) |
+                     std::bit_cast<u32>(velocity_.x) | std::bit_cast<u32>(velocity_.y) |
+                     std::bit_cast<u32>(velocity_.z);
+    return bits != 0u;
+}
+
 void Unit::advance_coords() {
     Entity::advance_coords();
     // Moho's Unit::GetVelocity: off the air layer, a unit with a motor gives its motor's velocity.
     const Vector3& p = position();
     const Vector3& was = last_position();
-    const Vector3 moved = is_mobile() && layer_ != "Air"
+    const Vector3 moved = is_mobile() && layer_.kind() != UnitLayer::Air
                               ? motion_step_
                               : Vector3{p.x - was.x, p.y - was.y, p.z - was.z};
     motion_step_ = {};
@@ -1198,6 +1444,14 @@ void Unit::manage_resources(ArmyBrain* army) {
             request.withdraw({request.requested.mass * rate, request.requested.energy * rate}), dt);
     }
     holds_storage_ = producing();
+    const bool want_storage =
+        holds_storage_ && (economy_.storage_mass != 0.0 || economy_.storage_energy != 0.0);
+    if (want_storage != in_storage_index_) {
+        in_storage_index_ = want_storage;
+        if (const EntityRegistry* reg = registry()) {
+            reg->note_storage_unit_changed(*this, want_storage);
+        }
+    }
     economy_.produced_mass = 0;
     economy_.produced_energy = 0;
     if (holds_storage_ && army) {
@@ -1253,7 +1507,7 @@ void Unit::take_step(f64 dt, SimContext& ctx) {
             tick_manipulators(static_cast<f32>(dt), ctx.L);
         }
         if (ctx.sim && ctx.sim->moho_pathing() && !can_fly()) {
-            motion_step_ = motion_velocity_;
+            set_motion_step(motion_velocity_);
         }
         return;
     }
@@ -1290,17 +1544,17 @@ void Unit::take_step(f64 dt, SimContext& ctx) {
     }
     const bool crossed = crossing != 0.0f || in_layer_transition();
     if (crossed) {
-        motion_step_ = layer_transition_step_; // its velocity, kept while it crosses
+        set_motion_step(layer_transition_step_); // its velocity, kept while it crosses
     } else if (ctx.sim && ctx.sim->moho_pathing() && !can_fly() &&
                (!drove_ || navigator_.drove_moho())) {
         if (snap_serial() == snaps) {
-            motion_step_ = motion_velocity_;
+            set_motion_step(motion_velocity_);
         }
     } else if (!can_fly() && (immobile_ || is_stunned())) {
-        motion_step_ = motion_velocity_;
+        set_motion_step(motion_velocity_);
     } else if (snap_serial() == snaps) {
         const Vector3& to = pending_position();
-        motion_step_ = {to.x - from.x, to.y - from.y, to.z - from.z};
+        set_motion_step({to.x - from.x, to.y - from.y, to.z - from.z});
     }
     // Moho raises the motion events at the end of CalcMove*, before UpdateManipulators.
     if (goes_on && !is_being_built()) {
@@ -1503,7 +1757,8 @@ bool Unit::motion_tick(f64 dt, SimContext& ctx) {
         // ground it won't fit back, as the drive does: it stops there, and
         // is pushed back toward where it was.
         const Vector3& now = pending_position();
-        if (moho && ctx.sim->footprint_fits_at(footprint(), now.x, now.z) == 0 &&
+        if (moho && (now.x != was.x || now.z != was.z) &&
+            ctx.sim->footprint_fits_at(footprint(), now.x, now.z) == 0 &&
             ctx.sim->footprint_fits_at(footprint(), was.x, was.z) != 0) {
             Vector3 back{was.x - now.x, 0, was.z - now.z};
             set_position(was);
@@ -2834,7 +3089,7 @@ bool Unit::start_capture(const UnitCommand& cmd, EntityRegistry& registry, lua_S
     economy_.capture_mass = mass_rate / SimState::SECONDS_PER_TICK;
     economy_.capture_request = {};
     economy_.capture_request.ask(mass_rate, energy_rate);
-    capture_target_id_ = target_id;
+    set_capture_target_id(target_id);
     ++target_unit->captor_count_;
 
     spdlog::info("start_capture: entity #{} capturing #{} ({} ticks, {:.1f} energy, {:.1f} mass; "
@@ -2895,7 +3150,8 @@ bool Unit::progress_capture(EntityRegistry& registry, lua_State* L, bool paid) {
 
 void Unit::stop_capturing(lua_State* L, EntityRegistry& registry) {
     // Cleared before any script runs (one may end it again)
-    const EntityId target_id = std::exchange(capture_target_id_, EntityId());
+    const EntityId target_id = capture_target_id_;
+    set_capture_target_id(EntityId());
     capture_ticks_ = 0;
     capture_progress_ = 0;
     economy_.capture_energy = 0;
@@ -3158,60 +3414,184 @@ void Unit::cancel_enhance(lua_State* L) {
 // Intel system
 // ---------------------------------------------------------------------------
 
-bool Unit::is_intel_enabled(const std::string& type) const {
-    auto it = intel_states_.find(type);
-    return it != intel_states_.end() && it->second.enabled;
+bool Unit::is_intel_enabled(std::string_view type) const {
+    if (const auto t = find_unit_intel_type(type)) {
+        return is_intel_enabled(*t);
+    }
+    if (!custom_intel_states_) return false;
+    const auto it = custom_intel_states_->find(std::string(type));
+    return it != custom_intel_states_->end() && it->second.enabled;
 }
 
-f32 Unit::get_intel_radius(const std::string& type) const {
-    auto it = intel_states_.find(type);
-    return it != intel_states_.end() ? it->second.radius : 0.0f;
+f32 Unit::get_intel_radius(std::string_view type) const {
+    if (const auto t = find_unit_intel_type(type)) {
+        return get_intel_radius(*t);
+    }
+    if (!custom_intel_states_) return 0.0f;
+    const auto it = custom_intel_states_->find(std::string(type));
+    return it != custom_intel_states_->end() ? it->second.radius : 0.0f;
 }
 
-void Unit::init_intel(const std::string& type, f32 radius) {
+void Unit::init_intel(std::string_view type, f32 radius) {
     // A new handle, off until EnableIntel (Moho's InitIntel)
-    intel_states_[type] = IntelState{radius, false};
-    if (type == "Cloak") {
-        set_cloaked(false);
-    } else if (type == "RadarStealth") {
-        set_radar_stealth(false);
-    } else if (type == "SonarStealth") {
-        set_sonar_stealth(false);
+    if (const auto t = find_unit_intel_type(type)) {
+        const auto idx = static_cast<size_t>(*t);
+        const u16 bit = static_cast<u16>(1u << idx);
+        intel_present_mask_ |= bit;
+        intel_enabled_mask_ = static_cast<u16>(intel_enabled_mask_ & ~bit);
+        intel_radii_[idx] = radius;
+        if (*t == UnitIntelType::Cloak) {
+            set_cloaked(false);
+        } else if (*t == UnitIntelType::RadarStealth) {
+            set_radar_stealth(false);
+        } else if (*t == UnitIntelType::SonarStealth) {
+            set_sonar_stealth(false);
+        }
+        if (idx < kIntelSources) intel_dirty_ = true;
+    } else {
+        if (!custom_intel_states_) {
+            custom_intel_states_ = std::make_unique<std::unordered_map<std::string, IntelState>>();
+        }
+        (*custom_intel_states_)[std::string(type)] = IntelState{radius, false};
     }
+    intel_states_cache_dirty_ = true;
 }
 
-void Unit::add_intel(const std::string& type, f32 radius) {
-    intel_states_.try_emplace(type, IntelState{radius, false});
+void Unit::add_intel(std::string_view type, f32 radius) {
+    if (const auto t = find_unit_intel_type(type)) {
+        const auto idx = static_cast<size_t>(*t);
+        const u16 bit = static_cast<u16>(1u << idx);
+        if ((intel_present_mask_ & bit) != 0) return;
+        intel_present_mask_ |= bit;
+        intel_enabled_mask_ = static_cast<u16>(intel_enabled_mask_ & ~bit);
+        intel_radii_[idx] = radius;
+        if (idx < kIntelSources) intel_dirty_ = true;
+    } else {
+        if (!custom_intel_states_) {
+            custom_intel_states_ = std::make_unique<std::unordered_map<std::string, IntelState>>();
+        }
+        if (!custom_intel_states_->try_emplace(std::string(type), IntelState{radius, false})
+                 .second) {
+            return;
+        }
+    }
+    intel_states_cache_dirty_ = true;
 }
 
-void Unit::enable_intel(const std::string& type) {
-    auto it = intel_states_.find(type);
-    if (it == intel_states_.end()) return;
+void Unit::enable_intel(std::string_view type) {
+    if (const auto t = find_unit_intel_type(type)) {
+        const auto idx = static_cast<size_t>(*t);
+        const u16 bit = static_cast<u16>(1u << idx);
+        if ((intel_present_mask_ & bit) == 0) return;
+        intel_enabled_mask_ |= bit;
+        if (*t == UnitIntelType::Cloak) {
+            set_cloaked(true);
+        } else if (*t == UnitIntelType::RadarStealth) {
+            set_radar_stealth(true);
+        } else if (*t == UnitIntelType::SonarStealth) {
+            set_sonar_stealth(true);
+        }
+        if (idx < kIntelSources) intel_dirty_ = true;
+        intel_states_cache_dirty_ = true;
+        return;
+    }
+    if (!custom_intel_states_) return;
+    const auto it = custom_intel_states_->find(std::string(type));
+    if (it == custom_intel_states_->end()) return;
     it->second.enabled = true;
-    if (type == "Cloak") {
-        set_cloaked(true);
-    } else if (type == "RadarStealth") {
-        set_radar_stealth(true);
-    } else if (type == "SonarStealth") {
-        set_sonar_stealth(true);
+    intel_states_cache_dirty_ = true;
+}
+
+void Unit::disable_intel(std::string_view type) {
+    if (const auto t = find_unit_intel_type(type)) {
+        const auto idx = static_cast<size_t>(*t);
+        const u16 bit = static_cast<u16>(1u << idx);
+        if ((intel_present_mask_ & bit) != 0) {
+            intel_enabled_mask_ = static_cast<u16>(intel_enabled_mask_ & ~bit);
+            if (idx < kIntelSources) intel_dirty_ = true;
+            intel_states_cache_dirty_ = true;
+        }
+        if (*t == UnitIntelType::Cloak) {
+            set_cloaked(false);
+        } else if (*t == UnitIntelType::RadarStealth) {
+            set_radar_stealth(false);
+        } else if (*t == UnitIntelType::SonarStealth) {
+            set_sonar_stealth(false);
+        }
+        return;
+    }
+    if (!custom_intel_states_) return;
+    const auto it = custom_intel_states_->find(std::string(type));
+    if (it != custom_intel_states_->end()) {
+        it->second.enabled = false;
+        intel_states_cache_dirty_ = true;
     }
 }
 
-void Unit::disable_intel(const std::string& type) {
-    auto it = intel_states_.find(type);
-    if (it != intel_states_.end())
-        it->second.enabled = false;
-    if (type == "Cloak") {
+bool Unit::disable_maintenance_intel() {
+    static constexpr u16 kMaintenanceIntelMask = static_cast<u16>(
+        ((u16{1} << kUnitIntelCount) - 1u) & ~(u16{1} << static_cast<u8>(UnitIntelType::Vision)));
+    const u16 hit = static_cast<u16>(intel_enabled_mask_ & kMaintenanceIntelMask);
+    if (hit == 0) return false;
+    intel_enabled_mask_ = static_cast<u16>(intel_enabled_mask_ & ~hit);
+    if ((hit & static_cast<u16>(1u << static_cast<u8>(UnitIntelType::Cloak))) != 0) {
         set_cloaked(false);
-    } else if (type == "RadarStealth") {
+    }
+    if ((hit & static_cast<u16>(1u << static_cast<u8>(UnitIntelType::RadarStealth))) != 0) {
         set_radar_stealth(false);
-    } else if (type == "SonarStealth") {
+    }
+    if ((hit & static_cast<u16>(1u << static_cast<u8>(UnitIntelType::SonarStealth))) != 0) {
         set_sonar_stealth(false);
     }
+    if ((hit & 0xFFu) != 0) intel_dirty_ = true;
+    intel_states_cache_dirty_ = true;
+    return true;
 }
 
-void Unit::set_intel_radius(const std::string& type, f32 radius) {
-    intel_states_[type].radius = radius;
+void Unit::set_intel_radius(std::string_view type, f32 radius) {
+    if (const auto t = find_unit_intel_type(type)) {
+        const auto idx = static_cast<size_t>(*t);
+        const u16 bit = static_cast<u16>(1u << idx);
+        intel_present_mask_ |= bit;
+        intel_radii_[idx] = radius;
+        if (idx < kIntelSources) intel_dirty_ = true;
+    } else {
+        if (!custom_intel_states_) {
+            custom_intel_states_ = std::make_unique<std::unordered_map<std::string, IntelState>>();
+        }
+        (*custom_intel_states_)[std::string(type)].radius = radius;
+    }
+    intel_states_cache_dirty_ = true;
+}
+
+const std::unordered_map<std::string, IntelState>& Unit::intel_states() const {
+    if (intel_present_mask_ == 0 && (!custom_intel_states_ || custom_intel_states_->empty())) {
+        static const std::unordered_map<std::string, IntelState> kEmpty;
+        return kEmpty;
+    }
+    if (intel_states_cache_dirty_) {
+        if (!intel_states_cache_) {
+            intel_states_cache_ = std::make_unique<std::unordered_map<std::string, IntelState>>();
+        } else {
+            intel_states_cache_->clear();
+        }
+        u16 mask = intel_present_mask_;
+        while (mask != 0) {
+            const auto idx = static_cast<size_t>(std::countr_zero(mask));
+            const u16 bit = static_cast<u16>(1u << idx);
+            intel_states_cache_->emplace(
+                kUnitIntelNames[idx],
+                IntelState{intel_radii_[idx], (intel_enabled_mask_ & bit) != 0});
+            mask = static_cast<u16>(mask & (mask - 1));
+        }
+        if (custom_intel_states_) {
+            for (const auto& [k, v] : *custom_intel_states_) {
+                intel_states_cache_->emplace(k, v);
+            }
+        }
+        intel_states_cache_dirty_ = false;
+    }
+    return *intel_states_cache_;
 }
 
 // ---------------------------------------------------------------------------
@@ -4139,18 +4519,18 @@ f32 Unit::raised_platform_height(f32 x, f32 z) const {
 }
 
 bool Unit::on_valid_layer() const {
-    const std::string& m = motion_type_;
-    if (layer_ == "Land") {
-        return m == "RULEUMT_Land" || m == "RULEUMT_AmphibiousFloating" ||
-               m == "RULEUMT_Amphibious" || m == "RULEUMT_Biped" || m == "RULEUMT_Hover";
+    const MotionType m = motion_type_.kind();
+    switch (layer_.kind()) {
+    case UnitLayer::Land:
+        return m == MotionType::Land || m == MotionType::AmphibiousFloating ||
+               m == MotionType::Amphibious || m == MotionType::Biped || m == MotionType::Hover;
+    case UnitLayer::Seabed: return m == MotionType::Amphibious;
+    case UnitLayer::Sub: return m == MotionType::SurfacingSub;
+    case UnitLayer::Water:
+        return m == MotionType::Water || m == MotionType::AmphibiousFloating ||
+               m == MotionType::SurfacingSub || m == MotionType::Hover;
+    default: return true;
     }
-    if (layer_ == "Seabed") return m == "RULEUMT_Amphibious";
-    if (layer_ == "Sub") return m == "RULEUMT_SurfacingSub";
-    if (layer_ == "Water") {
-        return m == "RULEUMT_Water" || m == "RULEUMT_AmphibiousFloating" ||
-               m == "RULEUMT_SurfacingSub" || m == "RULEUMT_Hover";
-    }
-    return true;
 }
 
 void Unit::update_current_layer(const map::Terrain* terrain, lua_State* L) {
@@ -4722,7 +5102,7 @@ bool Unit::call_on_teleport_unit(lua_State* L, const Vector3& location) {
 }
 
 void Unit::pause(lua_State* L, bool p) {
-    if (!has_command_cap("RULEUCC_Pause") && !has_toggle_cap("RULEUTC_GenericToggle")) {
+    if (!has_command_cap(CommandCap::Pause) && !has_toggle_cap(ToggleCap::GenericToggle)) {
         return;
     }
     if (paused_ == p) {
@@ -4730,22 +5110,6 @@ void Unit::pause(lua_State* L, bool p) {
     }
     call_lua_method(L, p ? "OnPaused" : "OnUnpaused");
     set_paused(p);
-}
-
-u16 Unit::toggle_cap_bits() const {
-    static constexpr std::array<std::string_view, 9> kToggles = {
-        "RULEUTC_ShieldToggle",  "RULEUTC_WeaponToggle",     "RULEUTC_JammingToggle",
-        "RULEUTC_IntelToggle",   "RULEUTC_ProductionToggle", "RULEUTC_StealthToggle",
-        "RULEUTC_GenericToggle", "RULEUTC_SpecialToggle",    "RULEUTC_CloakToggle"};
-    u16 bits = 0;
-    for (const std::string& cap : toggle_caps_) {
-        for (size_t i = 0; i < kToggles.size(); ++i) {
-            if (cap == kToggles[i]) {
-                bits |= static_cast<u16>(1u << i);
-            }
-        }
-    }
-    return bits;
 }
 
 void Unit::call_lua_method(lua_State* L, const char* method_name) {

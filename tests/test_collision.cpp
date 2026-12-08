@@ -14,6 +14,7 @@
 #include "sim/collision_beam.hpp"
 #include "sim/entity_registry.hpp"
 #include "sim/flight_math.hpp"
+#include "sim/line_collider_grid.hpp"
 #include "sim/lua_sim.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/projectile.hpp"
@@ -35,6 +36,7 @@ extern "C" {
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -1811,4 +1813,200 @@ TEST_CASE("a weapon's shots carry its IgnoresAlly, as Moho's PROJ_Create", "[col
             CHECK(shot->ignores_ally == ignores_ally);
         }
     }
+}
+
+TEST_CASE("LineColliderGrid skips props, catches boundary grazes, and updates in O(1)",
+          "[collision]") {
+    using osc::sim::LineColliderGrid;
+    EntityRegistry reg;
+    LineColliderGrid grid;
+    grid.init(512, 512);
+
+    // Props and NONE-shape entities are never indexed.
+    auto rock = std::make_unique<osc::sim::Prop>();
+    rock->set_position({15.0f, 0.0f, 32.0f});
+    rock->set_default_collision_shape(box(2, 2, 2));
+    const EntityId rock_id = reg.register_entity(std::move(rock));
+    grid.add_or_update(*reg.find(rock_id));
+
+    const EntityId shapeless_id = add_unit(reg, {15.0f, 0.0f, 32.0f}, CollisionShape{});
+    grid.add_or_update(*reg.find(shapeless_id));
+    CHECK(grid.empty());
+
+    // Boundary-grazing collider: center sits in cell cx=1 (x=23.8), while the
+    // vertical sweep stays strictly inside cell cx=0 (x=15.9). Distance is 7.9u
+    // (<= MAX_INLINE_REACH = 8.0u), so the +-8u fattened corridor must visit it.
+    const EntityId grazer_id = add_unit(reg, {23.8f, 0.0f, 32.0f}, sphere(7.9f));
+    grid.add_or_update(*reg.find(grazer_id));
+
+    // Large collider (> 8.0u reach) stored in the disjoint large_colliders_ list.
+    const EntityId shield_id = add_unit(reg, {100.0f, 0.0f, 130.0f}, sphere(30.0f));
+    grid.add_or_update(*reg.find(shield_id));
+    CHECK(grid.size() == 2);
+    CHECK(grid.large_count() == 1);
+
+    std::vector<EntityId> ids;
+    grid.collect_along_segment_ids(15.9f, 0.0f, 15.9f, 64.0f, ids, true);
+    CHECK(ids == std::vector<EntityId>{grazer_id});
+
+    grid.collect_along_segment_ids(95.0f, 100.0f, 105.0f, 100.0f, ids, true);
+    CHECK(ids == std::vector<EntityId>{shield_id});
+
+    // Moving across a 16u cell boundary updates the cell in place; the old cell is emptied.
+    osc::sim::Entity* grazer = reg.find(grazer_id);
+    grazer->set_position({200.0f, 0.0f, 200.0f});
+    grazer->advance_coords();
+    grid.update_position(*grazer);
+    grid.collect_along_segment_ids(15.9f, 0.0f, 15.9f, 64.0f, ids, true);
+    CHECK(ids.empty());
+    grid.collect_along_segment_ids(198.0f, 198.0f, 202.0f, 202.0f, ids, true);
+    CHECK(ids == std::vector<EntityId>{grazer_id});
+
+    // Migrating between inline cells and large_colliders_ keeps zero duplicates.
+    grazer->set_collision_shape(sphere(18.0f));
+    grid.add_or_update(*grazer);
+    CHECK(grid.size() == 2);
+    CHECK(grid.large_count() == 2);
+    grid.collect_along_segment_ids(185.0f, 200.0f, 190.0f, 200.0f, ids, true);
+    CHECK(ids == std::vector<EntityId>{grazer_id});
+
+    // Shrinking back to inline reach and clearing shape to NONE.
+    grazer->set_collision_shape(box(1, 1, 1));
+    grid.add_or_update(*grazer);
+    CHECK(grid.large_count() == 1);
+    grazer->set_collision_shape(CollisionShape{});
+    grid.add_or_update(*grazer);
+    CHECK(grid.size() == 1);
+
+    // Out-of-bounds clamped entities (x < 0 and x > map_width) are still found.
+    const EntityId oob_lo = add_unit(reg, {-25.0f, 0.0f, -10.0f}, box(2, 2, 2));
+    const EntityId oob_hi = add_unit(reg, {540.0f, 0.0f, 530.0f}, box(2, 2, 2));
+    grid.add_or_update(*reg.find(oob_lo));
+    grid.add_or_update(*reg.find(oob_hi));
+    grid.collect_along_segment_ids(-30.0f, -15.0f, 20.0f, 35.0f, ids, true);
+    CHECK(ids == std::vector<EntityId>{oob_lo});
+    grid.collect_along_segment_ids(500.0f, 490.0f, 550.0f, 540.0f, ids, true);
+    CHECK(ids == std::vector<EntityId>{oob_hi});
+
+    // Destroyed entities are skipped immediately, and swap-and-pop removal keeps peers intact.
+    const EntityId peer_a = add_unit(reg, {40.0f, 0.0f, 40.0f}, box(1, 1, 1));
+    const EntityId peer_b = add_unit(reg, {41.0f, 0.0f, 41.0f}, box(1, 1, 1));
+    const EntityId peer_c = add_unit(reg, {42.0f, 0.0f, 42.0f}, box(1, 1, 1));
+    grid.add_or_update(*reg.find(peer_a));
+    grid.add_or_update(*reg.find(peer_b));
+    grid.add_or_update(*reg.find(peer_c));
+    reg.find(peer_b)->mark_destroyed();
+    grid.collect_along_segment_ids(39.0f, 39.0f, 43.0f, 43.0f, ids, true);
+    CHECK(ids == std::vector<EntityId>{peer_a, peer_c});
+
+    grid.remove(peer_a);
+    grid.remove(peer_b);
+    grid.collect_along_segment_ids(39.0f, 39.0f, 43.0f, 43.0f, ids, true);
+    CHECK(ids == std::vector<EntityId>{peer_c});
+
+    // Non-finite query endpoints return empty without UB.
+    const f32 nan = std::numeric_limits<f32>::quiet_NaN();
+    grid.collect_along_segment_ids(nan, 0.0f, 10.0f, 10.0f, ids, true);
+    CHECK(ids.empty());
+}
+
+TEST_CASE("LineColliderGrid matches brute-force segment_enters across sweeps", "[collision]") {
+    using osc::sim::LineColliderGrid;
+    EntityRegistry reg;
+    LineColliderGrid grid;
+    grid.init(512, 512);
+
+    osc::sim::SimRandom rng;
+    rng.seed(1337);
+    std::vector<EntityId> all_units;
+
+    // 220 non-prop units spanning inline shapes (including near-8u grazers) and large shields.
+    for (int i = 0; i < 220; ++i) {
+        const f32 x = rng.range(-16.0f, 528.0f);
+        const f32 z = rng.range(-16.0f, 528.0f);
+        CollisionShape s;
+        if (i % 15 == 0) {
+            s = sphere(rng.range(10.0f, 32.0f));
+        } else if (i % 5 == 0) {
+            s = sphere(rng.range(4.0f, 7.95f));
+        } else {
+            s = box(rng.range(0.5f, 3.0f), 2.0f, rng.range(0.5f, 3.0f));
+        }
+        auto u = std::make_unique<Unit>();
+        u->set_position({x, 0.0f, z});
+        u->set_orientation(osc::sim::euler_to_quat(rng.range(0.0f, 6.283185f), 0.0f, 0.0f));
+        u->set_default_collision_shape(s);
+        const EntityId id = reg.register_entity(std::move(u));
+        grid.add_or_update(*reg.find(id));
+        all_units.push_back(id);
+    }
+
+    // 100 props at overlapping coordinates must never appear in query results.
+    for (int i = 0; i < 100; ++i) {
+        auto rock = std::make_unique<osc::sim::Prop>();
+        rock->set_position({rng.range(0.0f, 512.0f), 0.0f, rng.range(0.0f, 512.0f)});
+        rock->set_default_collision_shape(box(2.0f, 2.0f, 2.0f));
+        const EntityId id = reg.register_entity(std::move(rock));
+        grid.add_or_update(*reg.find(id));
+    }
+    CHECK(grid.size() == all_units.size());
+
+    struct Sweep {
+        f32 x0, z0, x1, z1;
+    };
+    std::vector<Sweep> sweeps = {
+        {0.0f, 0.0f, 512.0f, 512.0f},     // ++ full diagonal
+        {512.0f, 512.0f, 0.0f, 0.0f},     // -- reversed diagonal
+        {0.0f, 512.0f, 512.0f, 0.0f},     // +- anti-diagonal
+        {512.0f, 0.0f, 0.0f, 512.0f},     // -+ reversed anti-diagonal
+        {-20.0f, 100.0f, 530.0f, 100.0f}, // horizontal
+        {256.0f, -20.0f, 256.0f, 530.0f}, // vertical
+        {128.0f, 128.0f, 128.0f, 128.0f}, // zero-length segment
+        {16.0f, 0.0f, 16.0f, 512.0f},     // exact cell seam
+    };
+    for (int i = 0; i < 32; ++i) {
+        const f32 x0 = rng.range(-20.0f, 530.0f);
+        const f32 z0 = rng.range(-20.0f, 530.0f);
+        const f32 len = (i % 2 == 0) ? rng.range(1.0f, 8.0f) : rng.range(40.0f, 200.0f);
+        const f32 ang = rng.range(0.0f, 6.283185f);
+        sweeps.push_back({x0, z0, x0 + std::cos(ang) * len, z0 + std::sin(ang) * len});
+    }
+
+    std::vector<EntityId> got_ids;
+    std::vector<osc::sim::Entity*> got_ptrs;
+    for (const Sweep& sw : sweeps) {
+        grid.collect_along_segment_ids(sw.x0, sw.z0, sw.x1, sw.z1, got_ids, true);
+        grid.collect_along_segment(sw.x0, sw.z0, sw.x1, sw.z1, got_ptrs);
+
+        // Zero duplicates, zero props, and ptr/id overloads return the exact same set.
+        CHECK(std::adjacent_find(got_ids.begin(), got_ids.end()) == got_ids.end());
+        REQUIRE(got_ptrs.size() == got_ids.size());
+        std::vector<EntityId> ptr_ids;
+        ptr_ids.reserve(got_ptrs.size());
+        for (const osc::sim::Entity* e : got_ptrs) {
+            CHECK_FALSE(e->is_prop());
+            ptr_ids.push_back(e->entity_id());
+        }
+        std::sort(ptr_ids.begin(), ptr_ids.end());
+        CHECK(ptr_ids == got_ids);
+
+        // Every unit whose 3D shape intersects the segment MUST be in got_ids.
+        const Vector3 from{sw.x0, 0.0f, sw.z0};
+        const Vector3 to{sw.x1, 0.0f, sw.z1};
+        for (const EntityId id : all_units) {
+            const osc::sim::Entity* e = reg.find(id);
+            if (osc::sim::segment_enters(e->collision_shape(), e->position(), e->orientation(),
+                                         from, to)) {
+                CHECK(std::binary_search(got_ids.begin(), got_ids.end(), id));
+            }
+        }
+    }
+
+    // Diagonal corridor skips far off-diagonal corner units that an AABB would visit.
+    LineColliderGrid corner_grid;
+    corner_grid.init(512, 512);
+    const EntityId corner = add_unit(reg, {10.0f, 0.0f, 500.0f}, box(1, 1, 1));
+    corner_grid.add_or_update(*reg.find(corner));
+    corner_grid.collect_along_segment_ids(0.0f, 0.0f, 512.0f, 512.0f, got_ids, true);
+    CHECK(got_ids.empty());
 }

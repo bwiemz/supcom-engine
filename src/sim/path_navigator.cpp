@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <limits>
 
@@ -86,7 +87,7 @@ void PathNavigator::set_goal(const NavGoal& goal, f32 x, f32 z) {
 
 void PathNavigator::reset() {
     target_ = current_;
-    path_.clear();
+    clear_path();
     if (finder_.listener() == this) finder_.listen(nullptr);
     finder_.set_type(SearchType::None);
     state_ = State::Idle;
@@ -175,21 +176,55 @@ bool PathNavigator::update_forward_probe() {
     return forward_probe_;
 }
 
+void PathNavigator::prepend_cells(const Cell* data, size_t count) {
+    if (count == 0) return;
+    if (count <= path_head_) {
+        path_head_ -= count;
+        std::copy_n(data, count, path_.data() + path_head_);
+        return;
+    }
+    const size_t tail = path_.size() - path_head_;
+    if (tail == 0) {
+        path_.assign(data, data + count);
+        path_head_ = 0;
+        return;
+    }
+    const size_t total = count + tail;
+    if (total <= path_.capacity()) {
+        path_.resize(total);
+        std::move_backward(path_.begin() + static_cast<std::ptrdiff_t>(path_head_),
+                           path_.begin() + static_cast<std::ptrdiff_t>(path_head_ + tail),
+                           path_.end());
+        std::copy_n(data, count, path_.data());
+    } else {
+        std::vector<Cell> merged;
+        merged.reserve(total);
+        merged.insert(merged.end(), data, data + count);
+        merged.insert(merged.end(), path_.begin() + static_cast<std::ptrdiff_t>(path_head_),
+                      path_.end());
+        path_ = std::move(merged);
+    }
+    path_head_ = 0;
+}
+
 i32 PathNavigator::consume_prefix(i32 count) {
-    const auto size = static_cast<i32>(path_.size());
+    const auto size = static_cast<i32>(path_size());
     const i32 n = std::clamp(count, 0, size);
-    path_.erase(path_.begin(), path_.begin() + n);
-    if (path_.empty()) retry_delay_ = 0;
+    path_head_ += static_cast<size_t>(n);
+    if (path_head_ >= path_.size()) {
+        clear_path();
+        retry_delay_ = 0;
+    }
     const i32 updated = last_node_index_ - n;
     last_node_index_ = updated <= -1 ? -1 : updated;
     return updated;
 }
 
 i32 PathNavigator::direct_prefix_span() {
-    if (path_.empty()) return 0;
-    if (current_ == path_[0] && path_.size() > 1) consume_prefix(1);
-    if (path_.empty()) return 0;
-    const Cell first = path_[0];
+    if (path_empty()) return 0;
+    if (current_ == path_at(0) && path_size() > 1) consume_prefix(1);
+    if (path_empty()) return 0;
+    const Cell first = path_at(0);
     if (std::abs(first.x - current_.x) > 1 || std::abs(first.z - current_.z) > 1 ||
         !can_occupy(current_, first) || !can_reach_from_current(first))
         return 0;
@@ -197,9 +232,10 @@ i32 PathNavigator::direct_prefix_span() {
     const i32 hx = first.x - current_.x;
     const i32 hz = first.z - current_.z;
     i32 best = 0;
-    for (size_t i = 1; i < path_.size(); ++i) {
-        const Cell prev = path_[i - 1];
-        const Cell cell = path_[i];
+    const size_t count = path_size();
+    for (size_t i = 1; i < count; ++i) {
+        const Cell prev = path_at(i - 1);
+        const Cell cell = path_at(i);
         if (cell.x - prev.x != hx || cell.z - prev.z != hz) break;
         if (!can_occupy(current_, cell) || !can_reach_from_current(cell)) break;
         best = static_cast<i32>(i);
@@ -209,8 +245,8 @@ i32 PathNavigator::direct_prefix_span() {
 
 void PathNavigator::set_target_point(i32 index) {
     consume_prefix(index);
-    if (path_.empty()) return;
-    target_ = path_[0];
+    if (path_empty()) return;
+    target_ = path_at(0);
     state_ = State::HasPath;
     retry_delay_ = 0;
     target_within_one_cell_ = manhattan(current_, target_) <= 1;
@@ -218,7 +254,7 @@ void PathNavigator::set_target_point(i32 index) {
 
 bool PathNavigator::try_advance_target_point() {
     const i32 first = forward_probe_ ? std::max(0, direct_prefix_span()) : 0;
-    const auto size = static_cast<i32>(path_.size());
+    const auto size = static_cast<i32>(path_size());
     if (size <= 0) return false;
     // The farthest of the next ten (or the straight run) under 50 cells off
     // it can slide straight to (FAF's exe makes the 50 a setting); with no
@@ -227,7 +263,7 @@ bool PathNavigator::try_advance_target_point() {
         forward_probe_ ? std::min(size - 1, std::max(10, first)) : std::min(size - 1, 1);
     i32 selected = -1;
     for (i32 i = furthest; i >= first; --i) {
-        const Cell cand = path_[static_cast<size_t>(i)];
+        const Cell cand = path_at(static_cast<size_t>(i));
         if (i != first && cell_distance(current_, cand) >= world_.personal_pos_max_distance)
             continue;
         const bool occupy = can_occupy(current_, cand);
@@ -255,8 +291,8 @@ bool PathNavigator::try_advance_target_point() {
     // (The binary measures to the path's first cell here, and on success
     // clears the extended probe, 0x005B6512; faf-re's text has the target
     // cell, and clears the within-one-cell flag SetTargetPoint just set.)
-    if (selected == 0 && furthest > first && path_.size() > 1 &&
-        !can_transition(path_[0], path_[1]) && cell_distance(current_, path_[0]) < 10.0f) {
+    if (selected == 0 && furthest > first && path_size() > 1 &&
+        !can_transition(path_at(0), path_at(1)) && cell_distance(current_, path_at(0)) < 10.0f) {
         consume_prefix(1);
         return false;
     }
@@ -304,13 +340,13 @@ void PathNavigator::request_path(i32 mode) {
 }
 
 void PathNavigator::request_continuation(i32 mode) {
-    if (path_.empty()) {
+    if (path_empty()) {
         reset();
         return;
     }
-    if (current_ == path_[0]) {
+    if (current_ == path_at(0)) {
         consume_prefix(1);
-        if (path_.empty()) {
+        if (path_empty()) {
             reset();
             return;
         }
@@ -318,8 +354,8 @@ void PathNavigator::request_continuation(i32 mode) {
     // The cells it is on or beside go, and so do those it can't stand on:
     // ground it won't fit, or a unit there. It asks the way to the first
     // it can. (The binary, 0x005B5781; faf-re's text stops at a unit.)
-    while (path_.size() > 1) {
-        const Cell first = path_[0];
+    while (path_size() > 1) {
+        const Cell first = path_at(0);
         if (can_occupy(first, first) && can_transition(first, first) &&
             manhattan(first, current_) > 1)
             break;
@@ -329,9 +365,9 @@ void PathNavigator::request_continuation(i32 mode) {
     if (unit_.attacking) mode = 3;
     if (mode == 3) extended_probe_ = true;
     target_within_one_cell_ = false;
-    if (path_.empty()) return;
+    if (path_empty()) return;
     // The way from here to its next cell.
-    finder_.set_goal(single_cell_goal(path_[0]));
+    finder_.set_goal(single_cell_goal(path_at(0)));
     queue_search(search_type(mode));
     state_ = State::Continuing;
     retry_delay_ = 0;
@@ -352,9 +388,9 @@ void PathNavigator::update(const NavUnit& unit, const PathWorld& world, PathQueu
         return;
     }
     // Cells behind it go.
-    while (path_.size() > 1) {
-        const Cell first = path_[0];
-        const Cell second = path_[1];
+    while (path_size() > 1) {
+        const Cell first = path_at(0);
+        const Cell second = path_at(1);
         if (cell_distance(current_, first) < cell_distance(current_, second) ||
             !can_reach_from_current(second))
             break;
@@ -364,14 +400,14 @@ void PathNavigator::update(const NavUnit& unit, const PathWorld& world, PathQueu
         target_ = current_;
         return;
     }
-    if (path_.empty()) {
+    if (path_empty()) {
         state_ = State::Failed;
         retry_delay_ = 0;
         target_ = current_;
         return;
     }
-    if (current_ == path_.back()) {
-        path_.clear();
+    if (current_ == path_back()) {
+        clear_path();
         state_ = State::Idle;
         retry_delay_ = 0;
         target_ = current_;
@@ -411,7 +447,7 @@ void PathNavigator::update(const NavUnit& unit, const PathWorld& world, PathQueu
         }
         // Stuck a second and a half: it stops there, as arrived.
         if (no_progress_ticks_ > 30) {
-            path_.clear();
+            clear_path();
             state_ = State::Idle;
             retry_delay_ = 0;
             target_ = current_;
@@ -427,7 +463,7 @@ void PathNavigator::update(const NavUnit& unit, const PathWorld& world, PathQueu
         // here (0x005AEB48, mTargetPos before TryAdvanceTargetPoint; faf-re's
         // text has the unit's own cell, which never gets this far), and
         // passes it as a world point, as is.
-        if (!path_.empty() && aimed == path_.back() && !unit.waiting_for_transport &&
+        if (!path_empty() && aimed == path_back() && !unit.waiting_for_transport &&
             world_.blockers &&
             world_.blockers->unit_blocked_at(world_.owner,
                                              static_cast<f32>(static_cast<u16>(aimed.x)),
@@ -442,15 +478,16 @@ void PathNavigator::update(const NavUnit& unit, const PathWorld& world, PathQueu
 void PathNavigator::on_path_event(bool /*reached*/, const std::vector<Cell>& cells) {
     if (state_ == State::Searching) {
         path_ = cells;
+        path_head_ = 0;
         pathfinding_ = false;
-        if (path_.empty()) {
+        if (path_empty()) {
             state_ = State::Failed;
             retry_delay_ = 0;
             goal_problem_ = true;
             return;
         }
         // Short of the goal: its centre goes on the end, if no unit holds it.
-        if (!cell_in_goal(path_.back())) {
+        if (!cell_in_goal(path_back())) {
             goal_problem_ = true;
             const Cell centre = goal_centre(goal_);
             if (can_transition(centre, centre)) path_.push_back(centre);
@@ -483,15 +520,15 @@ void PathNavigator::on_path_event(bool /*reached*/, const std::vector<Cell>& cel
     }
     // It ends on the path's next cell: the way there goes in front.
     bool merged = false;
-    if (!path_.empty() && cells.back() == path_[0]) {
+    if (!path_empty() && cells.back() == path_at(0)) {
         last_blocked_cell_ = 0;
         search_fail_count_ = 0;
-        if (incoming > 1) path_.insert(path_.begin(), cells.begin(), cells.end() - 1);
+        if (incoming > 1) prepend_cells(cells.data(), static_cast<size_t>(incoming - 1));
         merged = true;
     }
     if (!merged) {
-        if (!path_.empty() && incoming <= 2) {
-            const Cell first = path_[0];
+        if (!path_empty() && incoming <= 2) {
+            const Cell first = path_at(0);
             if (can_occupy(first, first) && can_transition(first, first)) {
                 // Short of a cell it could stand on twice running: give up.
                 const u32 packed = pack_cell(first);
@@ -514,7 +551,7 @@ void PathNavigator::on_path_event(bool /*reached*/, const std::vector<Cell>& cel
                 return;
             }
         }
-        path_.insert(path_.begin(), cells.begin(), cells.end());
+        prepend_cells(cells.data(), static_cast<size_t>(incoming));
     }
     // (Its count of searches that found no way on runs on: only a reset
     // clears it, in the binary as in faf-re's ResetPathState.)
@@ -542,8 +579,8 @@ void PathNavigator::fingerprint(Fnv& f) const {
     f.mix(static_cast<u8>(state_));
     mix_rect(f, goal_.outer);
     mix_rect(f, goal_.inner);
-    f.mix(path_.size());
-    for (const Cell c : path_) f.mix(pack_cell(c));
+    f.mix(path_size());
+    for (const Cell c : path()) f.mix(pack_cell(c));
     f.mix(pack_cell(current_));
     f.mix(pack_cell(target_));
     f.mix(last_blocked_cell_);

@@ -20,6 +20,7 @@
 #include "sim/weapon.hpp"
 
 #include <algorithm>
+#include <bit>
 
 namespace osc::sim {
 
@@ -217,8 +218,9 @@ void StateIO::save(StateWriter& w, const Entity& e) {
         w.id(c.entity_id);
         w.i32v(c.bone);
     }
-    // grid_cell_x_, grid_cell_z_, prop_cell_, registry_, registry_seq_: the registry's, set as it
-    // takes the entity
+    // grid_cell_x_, grid_cell_z_, prop_cell_, registry_, registry_seq_, in_dirty_coords_,
+    // has_blip_cache_, in_dirty_blips_, has_recon_entry_, recon_gone_queued_:
+    // the registry's / recon's transient bookkeeping, rebuilt on load in build_intel_grids
     w.b(e.script_destroy_notified_);
     w.b(e.script_owns_death_);
     w.b(e.is_collision_beam_);
@@ -1218,8 +1220,8 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.b(u.slaved_turning_);
     w.vec3(u.attack_facing_);
     w.b(u.turned_in_place_);
-    w.str(u.layer_);
-    w.str(u.motion_type_);
+    w.str(u.layer_.str());
+    w.str(u.motion_type_.str());
     w.f32v(u.layer_change_offset_);
     w.f32v(u.layer_transition_duration_);
     w.f32v(u.layer_transition_ticks_);
@@ -1372,8 +1374,24 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.i32v(u.fire_state_);
     w.u16v(u.script_bits_);
     w.u32v(u.creation_tick_);
-    save_strings(w, u.toggle_caps_);
-    save_strings(w, u.original_toggle_caps_);
+    {
+        auto save_toggle_caps = [&](u16 bits, const std::unordered_set<std::string>* custom) {
+            std::vector<std::string> sorted;
+            for (size_t i = 0; i < kToggleCapCount; ++i) {
+                if ((bits & static_cast<u16>(1u << i)) != 0) {
+                    sorted.emplace_back(kToggleCapNames[i]);
+                }
+            }
+            if (custom) {
+                for (const std::string& s : *custom) sorted.push_back(s);
+            }
+            std::sort(sorted.begin(), sorted.end());
+            w.size(sorted.size());
+            for (const auto& s : sorted) w.str(s);
+        };
+        save_toggle_caps(u.toggle_caps_bits_, u.custom_toggle_caps_.get());
+        save_toggle_caps(u.original_toggle_caps_bits_, u.original_custom_toggle_caps_.get());
+    }
     w.f32v(u.surface_threat_);
     w.f32v(u.air_threat_);
     w.f32v(u.sub_threat_);
@@ -1406,13 +1424,41 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.i32v(u.assist_rolloff_wait_);
     w.str(u.assist_pending_bp_);
     w.u32v(u.sacrifice_order_);
-    save_strings(w, u.unit_states_);
+    {
+        std::vector<std::string> sorted;
+        u64 bits = u.unit_state_bits_;
+        while (bits != 0) {
+            const auto idx = static_cast<unsigned>(std::countr_zero(bits));
+            sorted.emplace_back(unit_state_name(static_cast<UnitState>(idx)));
+            bits &= bits - 1;
+        }
+        if (u.custom_unit_states_) {
+            for (const std::string& s : *u.custom_unit_states_) sorted.push_back(s);
+            std::sort(sorted.begin(), sorted.end());
+        }
+        w.size(sorted.size());
+        for (const auto& s : sorted) w.str(s);
+    }
     w.f32v(u.shield_ratio_);
     save_i32_set(w, u.hidden_bones_);
     // animated_bone_matrices_: the renderer's, from pose_
     {
-        std::vector<std::pair<std::string, IntelState>> intel(u.intel_states_.begin(),
-                                                              u.intel_states_.end());
+        // intel_states_cache_, intel_states_cache_dirty_: derived view over intel_radii_,
+        // intel_present_mask_, intel_enabled_mask_, custom_intel_states_.
+        std::vector<std::pair<std::string, IntelState>> intel;
+        u16 present = u.intel_present_mask_;
+        while (present != 0) {
+            const auto idx = static_cast<size_t>(std::countr_zero(present));
+            const u16 bit = static_cast<u16>(1u << idx);
+            intel.emplace_back(kUnitIntelNames[idx],
+                               IntelState{u.intel_radii_[idx], (u.intel_enabled_mask_ & bit) != 0});
+            present = static_cast<u16>(present & (present - 1));
+        }
+        if (u.custom_intel_states_) {
+            for (const auto& [name, st] : *u.custom_intel_states_) {
+                intel.emplace_back(name, st);
+            }
+        }
         std::sort(intel.begin(), intel.end(),
                   [](const auto& a, const auto& b) { return a.first < b.first; });
         w.size(intel.size());
@@ -1420,6 +1466,20 @@ void StateIO::save(StateWriter& w, const Unit& u) {
             w.str(name);
             w.f32v(st.radius);
             w.b(st.enabled);
+        }
+        w.b(u.has_painted_intel_);
+        if (u.has_painted_intel_) {
+            const PaintedIntel& p = u.painted_intel_;
+            w.i32v(p.army);
+            for (const IntelHandle& h : p.handles) {
+                w.u32v(h.radius);
+                w.b(h.enabled);
+                w.vec3(h.pos);
+                w.u32v(h.last_tick);
+            }
+            w.vec3(p.last_pos);
+            w.b(p.moved);
+            w.u32v(p.pass);
         }
     }
     w.size(u.manipulators_.size());
@@ -1640,8 +1700,24 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.b(u.can_take_damage_);
     w.b(u.can_be_killed_);
     w.id(u.last_attacker_id_);
-    save_strings(w, u.command_caps_);
-    save_strings(w, u.original_command_caps_);
+    {
+        auto save_command_caps = [&](u32 bits, const std::unordered_set<std::string>* custom) {
+            std::vector<std::string> sorted;
+            for (size_t i = 0; i < kCommandCapCount; ++i) {
+                if ((bits & (u32{1} << i)) != 0) {
+                    sorted.emplace_back(kCommandCapNames[i]);
+                }
+            }
+            if (custom) {
+                for (const std::string& s : *custom) sorted.push_back(s);
+            }
+            std::sort(sorted.begin(), sorted.end());
+            w.size(sorted.size());
+            for (const auto& s : sorted) w.str(s);
+        };
+        save_command_caps(u.command_caps_bits_, u.custom_command_caps_.get());
+        save_command_caps(u.original_command_caps_bits_, u.original_custom_command_caps_.get());
+    }
     save(w, u.build_restriction_);
     w.i32v(u.selection_priority_);
     w.f32v(u.elevation_);
@@ -1673,8 +1749,8 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.slaved_turning_ = r.b();
     u.attack_facing_ = r.vec3();
     u.turned_in_place_ = r.b();
-    u.layer_ = r.str();
-    u.motion_type_ = r.str();
+    u.layer_.set(r.str());
+    u.motion_type_.set(r.str());
     u.layer_change_offset_ = r.f32v();
     u.layer_transition_duration_ = r.f32v();
     u.layer_transition_ticks_ = r.f32v();
@@ -1831,9 +1907,26 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.fire_state_ = r.i32v();
     u.script_bits_ = r.u16v();
     u.creation_tick_ = r.u32v();
-    u.toggle_caps_ = load_strings<std::unordered_set<std::string>>(r);
-    // noted_head_ isn't saved: a loaded unit's queue head is noted afresh
-    u.original_toggle_caps_ = load_strings<std::unordered_set<std::string>>(r);
+    {
+        auto load_toggle_caps = [&](u16& bits,
+                                    std::unique_ptr<std::unordered_set<std::string>>& custom) {
+            bits = 0;
+            custom.reset();
+            const size_t n = r.size(4);
+            for (size_t i = 0; i < n; ++i) {
+                std::string cap = r.str();
+                if (const auto c = find_toggle_cap(cap)) {
+                    bits |= static_cast<u16>(1u << static_cast<u8>(*c));
+                } else {
+                    if (!custom) custom = std::make_unique<std::unordered_set<std::string>>();
+                    custom->insert(std::move(cap));
+                }
+            }
+        };
+        load_toggle_caps(u.toggle_caps_bits_, u.custom_toggle_caps_);
+        // noted_head_ isn't saved: a loaded unit's queue head is noted afresh
+        load_toggle_caps(u.original_toggle_caps_bits_, u.original_custom_toggle_caps_);
+    }
     u.surface_threat_ = r.f32v();
     u.air_threat_ = r.f32v();
     u.sub_threat_ = r.f32v();
@@ -1863,18 +1956,57 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.assist_rolloff_wait_ = r.i32v();
     u.assist_pending_bp_ = r.str();
     u.sacrifice_order_ = r.u32v();
-    u.unit_states_ = load_strings<std::unordered_set<std::string>>(r);
+    {
+        u.unit_state_bits_ = 0;
+        u.custom_unit_states_.reset();
+        const size_t n = r.size(4);
+        for (size_t i = 0; i < n; ++i) {
+            u.set_unit_state(r.str(), true);
+        }
+    }
     u.shield_ratio_ = r.f32v();
     u.hidden_bones_ = load_i32_set(r);
-    u.intel_states_.clear();
+    u.intel_radii_.fill(0.0f);
+    u.intel_present_mask_ = 0;
+    u.intel_enabled_mask_ = 0;
+    u.custom_intel_states_.reset();
+    u.intel_states_cache_.reset();
+    u.intel_states_cache_dirty_ = true;
     const size_t intel = r.size(9);
     for (size_t i = 0; i < intel; ++i) {
         std::string name = r.str();
-        IntelState st;
-        st.radius = r.f32v();
-        st.enabled = r.b();
-        u.intel_states_[name] = st;
+        const f32 radius = r.f32v();
+        const bool enabled = r.b();
+        if (const auto t = find_unit_intel_type(name)) {
+            const auto idx = static_cast<size_t>(*t);
+            const u16 bit = static_cast<u16>(1u << idx);
+            u.intel_present_mask_ |= bit;
+            if (enabled) u.intel_enabled_mask_ |= bit;
+            u.intel_radii_[idx] = radius;
+        } else {
+            if (!u.custom_intel_states_) {
+                u.custom_intel_states_ =
+                    std::make_unique<std::unordered_map<std::string, IntelState>>();
+            }
+            (*u.custom_intel_states_)[std::move(name)] = IntelState{radius, enabled};
+        }
     }
+    u.has_painted_intel_ = r.b();
+    u.painted_intel_ = PaintedIntel{};
+    if (u.has_painted_intel_) {
+        PaintedIntel& p = u.painted_intel_;
+        p.army = r.i32v();
+        for (IntelHandle& h : p.handles) {
+            h.radius = r.u32v();
+            h.enabled = r.b();
+            h.pos = r.vec3();
+            h.last_tick = r.u32v();
+        }
+        p.last_pos = r.vec3();
+        p.moved = r.b();
+        p.pass = r.u32v();
+    }
+    u.intel_dirty_ = true;
     u.manipulators_.clear();
     const size_t manipulators = r.size(8);
     for (size_t i = 0; i < manipulators && r.ok(); ++i) {
@@ -2103,8 +2235,25 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.can_take_damage_ = r.b();
     u.can_be_killed_ = r.b();
     u.last_attacker_id_ = r.id();
-    u.command_caps_ = load_strings<std::unordered_set<std::string>>(r);
-    u.original_command_caps_ = load_strings<std::unordered_set<std::string>>(r);
+    {
+        auto load_command_caps = [&](u32& bits,
+                                     std::unique_ptr<std::unordered_set<std::string>>& custom) {
+            bits = 0;
+            custom.reset();
+            const size_t n = r.size(4);
+            for (size_t i = 0; i < n; ++i) {
+                std::string cap = r.str();
+                if (const auto c = find_command_cap(cap)) {
+                    bits |= (u32{1} << static_cast<u8>(*c));
+                } else {
+                    if (!custom) custom = std::make_unique<std::unordered_set<std::string>>();
+                    custom->insert(std::move(cap));
+                }
+            }
+        };
+        load_command_caps(u.command_caps_bits_, u.custom_command_caps_);
+        load_command_caps(u.original_command_caps_bits_, u.original_custom_command_caps_);
+    }
     load(r, u.build_restriction_);
     u.selection_priority_ = r.i32v();
     u.elevation_ = r.f32v();
@@ -2119,6 +2268,22 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
         cb.cat_ref = r.i32v();
     }
     u.refresh_bone_matrices();
+    // EntityRegistry's derived unit indexes (command_holders_, command_holders_dirty_,
+    // next_command_holder_version_, favors_water_epoch_, captors_by_target_, captors_dirty_,
+    // staging_platforms_, staging_platforms_dirty_, raised_platform_structures_,
+    // raised_platform_structures_dirty_, max_skirt_reach_, max_skirt_reach_dirty_,
+    // target_grid_width_, target_grid_height_, target_cells_, target_army_counts_,
+    // active_target_armies_mask_, target_grid_dirty_, army_units_, overflow_army_units_,
+    // army_units_dirty_, live_queue_command_refs_, live_queue_command_refs_dirty_,
+    // rally_units_, rally_units_dirty_, pending_kill_cleanup_, pending_kill_cleanup_dirty_,
+    // storage_units_, storage_units_dirty_, jammer_units_, jammer_units_dirty_,
+    // dirty_blips_, gone_recon_entities_, dirty_coords_, dirty_coords_batch_,
+    // dirty_coords_all_, dirty_coords_has_dead_)
+    // and Unit's transient index / recon mask caches (intel_dirty_, recon_held_stamp_,
+    // recon_any_mask_, recon_omni_mask_, los_ever_mask_, target_grid_cell_, target_grid_slot_,
+    // target_grid_army_slot_, in_storage_index_)
+    // follow from the loaded units and recon state and are rebuilt lazily / in build_intel_grids.
+    sim.entity_registry().invalidate_unit_indexes();
 }
 
 // ---------------------------------------------------- Projectile, Prop, Shield

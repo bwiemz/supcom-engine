@@ -742,3 +742,83 @@ TEST_CASE("A paused beat ages the id pools' held serials, so the checksum counts
     CHECK(changed_domains(a.checksum_parts(), b.checksum_parts()).find("entities") !=
           std::string::npos);
 }
+
+TEST_CASE("Unit bitmask states, caps, layer/motion fields, and intel round-trip with identical "
+          "checksums",
+          "[sync][checksum]") {
+    LuaGuard ga, gb;
+    SimState a(ga.L, nullptr), b(gb.L, nullptr);
+    const auto ids_a = setup(a);
+    const auto ids_b = setup(b);
+    REQUIRE(ids_a == ids_b);
+
+    Unit& ua = unit(a, ids_a[0]);
+    Unit& ub = unit(b, ids_b[0]);
+
+    // Known states inserted in opposite order + custom mod state must yield identical USTA hash.
+    ua.set_unit_state("Upgrading", true);
+    ua.set_unit_state("Attached", true);
+    ua.set_unit_state("Moving", true);
+    ua.set_unit_state("CustomModState", true);
+
+    ub.set_unit_state("Moving", true);
+    ub.set_unit_state("CustomModState", true);
+    ub.set_unit_state("Attached", true);
+    ub.set_unit_state("Upgrading", true);
+
+    // Command caps, toggle caps, layer, motion, intel (known + custom).
+    for (Unit* u : {&ua, &ub}) {
+        u->add_command_cap("RULEUCC_Move");
+        u->add_command_cap("RULEUCC_CustomMod");
+        u->snapshot_command_caps();
+        u->remove_command_cap("RULEUCC_Move");
+        u->add_toggle_cap("RULEUTC_IntelToggle");
+        u->add_toggle_cap("RULEUTC_CustomToggle");
+        u->snapshot_toggle_caps();
+        u->set_layer("Water");
+        u->set_motion_type("RULEUMT_Hover");
+        u->init_intel("Vision", 24.0f);
+        u->enable_intel("Vision");
+        u->init_intel("Radar", 60.0f);
+        u->enable_intel("Radar");
+        u->init_intel("CustomModIntel", 15.0f);
+        u->enable_intel("CustomModIntel");
+    }
+
+    CHECK(changed_domains(a.checksum_parts(), b.checksum_parts()).empty());
+
+    // Save/load round-trip preserves bitmasks, custom sets, and intel.
+    const osc::sim::SavedGame save = osc::sim::save_game(a, "unit-bitmasks");
+    REQUIRE_FALSE(save.snapshot.empty());
+    LuaGuard gc;
+    SimState c(gc.L, nullptr);
+    setup(c);
+    const std::string err = osc::sim::load_snapshot(c, save.snapshot);
+    INFO(err);
+    REQUIRE(err.empty());
+    CHECK(changed_domains(a.checksum_parts(), c.checksum_parts()).empty());
+
+    Unit& uc = unit(c, ids_a[0]);
+    CHECK(uc.has_unit_state(osc::sim::UnitState::Attached));
+    CHECK(uc.has_unit_state("Upgrading"));
+    CHECK(uc.has_unit_state("CustomModState"));
+    CHECK_FALSE(uc.has_command_cap("RULEUCC_Move"));
+    CHECK(uc.has_command_cap("RULEUCC_CustomMod"));
+    uc.restore_command_caps();
+    CHECK(uc.has_command_cap("RULEUCC_Move"));
+    CHECK(uc.has_toggle_cap("RULEUTC_IntelToggle"));
+    CHECK(uc.has_toggle_cap("RULEUTC_CustomToggle"));
+    CHECK(uc.layer_enum() == osc::sim::UnitLayer::Water);
+    CHECK(uc.motion_type_enum() == osc::sim::MotionType::Hover);
+    CHECK(uc.is_intel_enabled(osc::sim::UnitIntelType::Vision));
+    CHECK(uc.is_intel_enabled(osc::sim::UnitIntelType::Radar));
+    CHECK(uc.is_intel_enabled("CustomModIntel"));
+    CHECK(uc.get_intel_radius("CustomModIntel") == 15.0f);
+
+    // disable_maintenance_intel clears Radar but keeps Vision and custom intel intact.
+    CHECK(uc.disable_maintenance_intel());
+    CHECK(uc.is_intel_enabled(osc::sim::UnitIntelType::Vision));
+    CHECK_FALSE(uc.is_intel_enabled(osc::sim::UnitIntelType::Radar));
+    CHECK(uc.is_intel_enabled("CustomModIntel"));
+    CHECK_FALSE(uc.disable_maintenance_intel());
+}
