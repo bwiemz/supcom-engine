@@ -14,6 +14,7 @@ add_library(osc_sim STATIC
     debug_canvas.cpp
     collision_beam.cpp
     collision_cells.cpp
+    line_collider_grid.cpp
     emitter_params.cpp
     entity.cpp
     formation.cpp

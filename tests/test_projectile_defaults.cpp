@@ -26,6 +26,7 @@ extern "C" {
 #include <cmath>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 TEST_CASE("A projectile's omitted Physics spreads read as Moho's defaults", "[blueprints]") {
@@ -339,4 +340,216 @@ TEST_CASE("A projectile a script aims faces as retail's, bit for bit", "[bluepri
     CHECK(std::bit_cast<osc::u32>(q.y) == 0x3f731ddcu);
     CHECK(std::bit_cast<osc::u32>(q.z) == 0x3e83d126u);
     CHECK(std::bit_cast<osc::u32>(q.w) == 0x3e305782u);
+}
+
+TEST_CASE("ProjectilePhysicsTemplate preserves absent fields and replays RNG bit-for-bit",
+          "[blueprints]") {
+    osc::sim::clear_projectile_physics_cache();
+    osc::lua::LuaState lua;
+    osc::sim::SimState sim(lua.raw(), nullptr);
+    REQUIRE(lua.do_string(R"(
+        __blueprints = {
+            partial = {
+                Physics = {
+                    MaxSpeed = 24.5,
+                    TrackTarget = true,
+                    TurnRateRange = 3.5,
+                },
+            },
+            full = {
+                Physics = {
+                    VelocityAlign = false,
+                    StayUpright = true,
+                    Acceleration = 4.25,
+                    AccelerationRange = 0.75,
+                    MaxSpeed = 30.0,
+                    MaxSpeedRange = 2.0,
+                    TrackTarget = true,
+                    TurnRate = 45.0,
+                    TurnRateRange = 5.0,
+                    LeadTarget = false,
+                    MaxZigZag = 1.5,
+                    ZigZagFrequency = 0.8,
+                    StayUnderwater = true,
+                    DestroyOnWater = true,
+                    DetonateAboveHeight = 12.0,
+                    DetonateBelowHeight = 2.5,
+                    CollideSurface = false,
+                    CollideEntity = false,
+                    UseGravity = true,
+                    Lifetime = 9.0,
+                    LifetimeRange = 1.25,
+                    InitialSpeed = 14.0,
+                    InitialSpeedRange = 1.5,
+                    RotationalVelocity = 60.0,
+                    RotationalVelocityRange = 15.0,
+                    MinBounceCount = 1,
+                    MaxBounceCount = 4,
+                    BounceVelDamp = 0.65,
+                },
+            },
+            bomb_spin = {
+                Physics = {
+                    RealisticOrdinance = true,
+                    RotationalVelocityRange = 2.5,
+                    InitialSpeed = 8.0,
+                },
+            },
+            bomb_flat = {
+                Physics = {
+                    RealisticOrdinance = 1,
+                    InitialSpeed = 8.0,
+                    InitialSpeedRange = 2.0,
+                },
+            },
+            no_physics = {Display = {}},
+        }
+    )")
+                .ok());
+
+    const auto bits = [](osc::f32 v) { return std::bit_cast<osc::u32>(v); };
+    const auto make_preset = [](const char* bp, osc::sim::EntityId launcher) {
+        osc::sim::Projectile p;
+        p.set_blueprint_id(bp);
+        p.launcher_id = launcher;
+        // Pre-set non-default member values to verify absent blueprint fields stay intact.
+        p.stay_upright = true;
+        p.acceleration = 7.75f;
+        p.turn_rate = 19.0f;
+        p.lead_target = false;
+        p.collide_surface = false;
+        p.bounce_damping = 0.82f;
+        p.bounce_limit = 5;
+        return p;
+    };
+
+    const osc::sim::EntityId fake_launcher = osc::sim::EntityId::of(42, 1);
+
+    // 1. Pre-beat-1 (uncached): run directly against Lua and record baseline.
+    struct Baseline {
+        osc::sim::Projectile proj;
+        osc::sim::Projectile::BlueprintPhysics bp;
+        osc::u64 words = 0;
+        osc::u32 next = 0;
+    };
+    const auto run_case = [&](const char* bp, osc::sim::EntityId launcher, osc::u32 seed) {
+        osc::sim::SimRandom rng;
+        rng.set_mt19937(true);
+        rng.seed(seed);
+        Baseline out;
+        out.proj = make_preset(bp, launcher);
+        out.bp = out.proj.apply_blueprint_physics(lua.raw(), &rng);
+        out.words = rng.words_drawn();
+        out.next = rng.next_u32();
+        return out;
+    };
+
+    const std::array<std::pair<const char*, osc::sim::EntityId>, 6> cases = {{
+        {"partial", {}},
+        {"full", {}},
+        {"bomb_spin", fake_launcher},
+        {"bomb_flat", fake_launcher},
+        {"bomb_spin", {}},
+        {"no_physics", {}},
+    }};
+
+    std::vector<Baseline> uncached;
+    for (size_t i = 0; i < cases.size(); ++i) {
+        uncached.push_back(
+            run_case(cases[i].first, cases[i].second, 100u + static_cast<osc::u32>(i)));
+    }
+
+    // Verify absent-field preservation on `partial` and zero RNG draws on `no_physics`.
+    CHECK(uncached[0].proj.stay_upright == true);
+    CHECK(bits(uncached[0].proj.acceleration) == bits(7.75f));
+    CHECK(uncached[0].proj.lead_target == false);
+    CHECK(uncached[0].proj.collide_surface == false);
+    CHECK(bits(uncached[0].proj.bounce_damping) == bits(0.82f));
+    CHECK(uncached[5].words == 0);
+    CHECK(uncached[5].proj.bounce_limit == 5);
+    CHECK(bits(uncached[5].bp.initial_speed) == bits(0.0f));
+
+    // 2. Advance beat 1 (freezes __blueprints) and run twice per case (miss -> hit).
+    sim.tick();
+    REQUIRE(sim.beat_count() >= 1);
+
+    for (int pass = 0; pass < 2; ++pass) {
+        CAPTURE(pass);
+        for (size_t i = 0; i < cases.size(); ++i) {
+            CAPTURE(cases[i].first);
+            const Baseline got =
+                run_case(cases[i].first, cases[i].second, 100u + static_cast<osc::u32>(i));
+            const Baseline& ref = uncached[i];
+            CHECK(got.words == ref.words);
+            CHECK(got.next == ref.next);
+            CHECK(got.proj.velocity_align == ref.proj.velocity_align);
+            CHECK(got.proj.stay_upright == ref.proj.stay_upright);
+            CHECK(bits(got.proj.acceleration) == bits(ref.proj.acceleration));
+            CHECK(bits(got.proj.max_speed) == bits(ref.proj.max_speed));
+            CHECK(got.proj.tracking == ref.proj.tracking);
+            CHECK(bits(got.proj.turn_rate) == bits(ref.proj.turn_rate));
+            CHECK(got.proj.lead_target == ref.proj.lead_target);
+            CHECK(bits(got.proj.max_zig_zag) == bits(ref.proj.max_zig_zag));
+            CHECK(bits(got.proj.zig_zag_freq) == bits(ref.proj.zig_zag_freq));
+            CHECK(got.proj.stay_underwater == ref.proj.stay_underwater);
+            CHECK(got.proj.destroy_on_water == ref.proj.destroy_on_water);
+            CHECK(bits(got.proj.detonate_above_height) == bits(ref.proj.detonate_above_height));
+            CHECK(bits(got.proj.detonate_below_height) == bits(ref.proj.detonate_below_height));
+            CHECK(got.proj.collide_surface == ref.proj.collide_surface);
+            CHECK(got.proj.collide_entity == ref.proj.collide_entity);
+            CHECK(got.proj.bounce_limit == ref.proj.bounce_limit);
+            CHECK(bits(got.proj.bounce_damping) == bits(ref.proj.bounce_damping));
+            CHECK(bits(got.proj.angular_velocity.x) == bits(ref.proj.angular_velocity.x));
+            CHECK(bits(got.proj.angular_velocity.y) == bits(ref.proj.angular_velocity.y));
+            CHECK(bits(got.proj.angular_velocity.z) == bits(ref.proj.angular_velocity.z));
+            CHECK(got.bp.use_gravity == ref.bp.use_gravity);
+            CHECK(bits(got.bp.lifetime) == bits(ref.bp.lifetime));
+            CHECK(got.bp.realistic_ordinance == ref.bp.realistic_ordinance);
+            CHECK(bits(got.bp.initial_speed) == bits(ref.bp.initial_speed));
+            CHECK(bits(got.bp.launch_jitter.x) == bits(ref.bp.launch_jitter.x));
+            CHECK(bits(got.bp.launch_jitter.y) == bits(ref.bp.launch_jitter.y));
+            CHECK(bits(got.bp.launch_jitter.z) == bits(ref.bp.launch_jitter.z));
+        }
+    }
+}
+
+TEST_CASE("ProjectilePhysicsTemplate cache gates on beat 1 and invalidates across sims",
+          "[blueprints]") {
+    osc::sim::clear_projectile_physics_cache();
+    {
+        osc::lua::LuaState lua;
+        osc::sim::SimState sim(lua.raw(), nullptr);
+        REQUIRE(lua.do_string("__blueprints = {shell = {Physics = {MaxSpeed = 12}}}").ok());
+
+        // Before beat 1, blueprint edits must be observed immediately (no caching yet).
+        osc::sim::Projectile p0;
+        p0.set_blueprint_id("shell");
+        (void)p0.apply_blueprint_physics(lua.raw());
+        CHECK(p0.max_speed == 12.0f);
+
+        REQUIRE(lua.do_string("__blueprints.shell.Physics.MaxSpeed = 27").ok());
+        osc::sim::Projectile p1;
+        p1.set_blueprint_id("shell");
+        (void)p1.apply_blueprint_physics(lua.raw());
+        CHECK(p1.max_speed == 27.0f);
+
+        // Beat 1 freezes __blueprints and enables caching.
+        sim.tick();
+        osc::sim::Projectile p2;
+        p2.set_blueprint_id("shell");
+        (void)p2.apply_blueprint_physics(lua.raw());
+        CHECK(p2.max_speed == 27.0f);
+    }
+
+    // A new SimState increments sim_generation() and must not read the prior sim's cache.
+    {
+        osc::lua::LuaState lua;
+        osc::sim::SimState sim(lua.raw(), nullptr);
+        REQUIRE(lua.do_string("__blueprints = {shell = {Physics = {MaxSpeed = 91}}}").ok());
+        sim.tick();
+        osc::sim::Projectile p;
+        p.set_blueprint_id("shell");
+        (void)p.apply_blueprint_physics(lua.raw());
+        CHECK(p.max_speed == 91.0f);
+    }
 }

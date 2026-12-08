@@ -13,9 +13,12 @@
 #include "map/terrain.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include <spdlog/spdlog.h>
@@ -449,9 +452,18 @@ std::optional<Projectile::PathImpact> Projectile::collide(const Vector3& from,
             }
             return sim ? !sim->is_enemy(army(), other) : other == army();
         };
-        std::vector<EntityId> candidates;
+        // `candidates` is completely consumed before any Lua `OnCollisionCheck`
+        // callback runs, so reusing a thread-local scratch buffer is re-entrancy safe.
+        thread_local std::vector<EntityId> candidates;
         registry.collect_line_colliders(start.x, start.z, end.x, end.z, candidates);
-        std::vector<std::pair<f32, EntityId>> hits;
+
+        // `hits` spans Lua `OnCollisionCheck` callbacks below, so keep it on the
+        // stack (small-buffer fast path) with a local overflow vector for safety.
+        constexpr size_t kInlineHits = 16;
+        std::array<std::pair<f32, EntityId>, kInlineHits> inline_hits;
+        size_t inline_count = 0;
+        std::vector<std::pair<f32, EntityId>> overflow_hits;
+
         for (const EntityId id : candidates) {
             if (id == entity_id() || id == launcher_id) continue;
             const Entity* e = registry.find(id);
@@ -467,11 +479,25 @@ std::optional<Projectile::PathImpact> Projectile::collide(const Vector3& from,
             const auto t =
                 segment_enters(e->collision_shape(), e->position(), e->orientation(), start, end);
             if (t && *t * kSweepLength < surface_t) {
-                hits.emplace_back(*t, id);
+                if (overflow_hits.empty() && inline_count < kInlineHits) {
+                    inline_hits[inline_count++] = {*t, id};
+                } else {
+                    if (overflow_hits.empty()) {
+                        overflow_hits.reserve(kInlineHits * 2);
+                        overflow_hits.assign(inline_hits.begin(),
+                                             inline_hits.begin() + inline_count);
+                    }
+                    overflow_hits.emplace_back(*t, id);
+                }
             }
         }
-        std::sort(hits.begin(), hits.end());
-        for (const auto& [t, id] : hits) {
+        auto* hit_begin = overflow_hits.empty() ? inline_hits.data() : overflow_hits.data();
+        const size_t hit_count = overflow_hits.empty() ? inline_count : overflow_hits.size();
+        if (hit_count > 1) {
+            std::sort(hit_begin, hit_begin + hit_count);
+        }
+        for (size_t i = 0; i < hit_count; ++i) {
+            const auto [t, id] = hit_begin[i];
             Entity* e = registry.find(id);
             if (!e || e->destroyed()) continue;
             if (!collision_allowed(L, registry, *e)) continue;
@@ -591,108 +617,214 @@ bool Projectile::collision_allowed(lua_State* L, EntityRegistry& registry, Entit
     return check(other_id, self_id);
 }
 
-Projectile::BlueprintPhysics Projectile::apply_blueprint_physics(lua_State* L, SimRandom* rng) {
-    BlueprintPhysics found;
-    velocity_align = true;
-    if (!L || blueprint_id().empty()) return found;
+namespace {
+
+/// Transient per-sim cache of parsed `ProjectilePhysicsTemplate`s, populated
+/// only once `SimState::tick()` has frozen `__blueprints` on beat 1. Keyed by
+/// the unique `InternedString` address (`&Entity::blueprint_id()`).
+struct PhysicsTemplateCache {
+    const SimState* sim = nullptr;
+    const lua_State* main_lua = nullptr;
+    u32 sim_generation = 0;
+    u32 last_beat = 0;
+    std::unordered_map<const std::string*, ProjectilePhysicsTemplate> by_id;
+};
+
+PhysicsTemplateCache& physics_template_cache() {
+    thread_local PhysicsTemplateCache cache;
+    return cache;
+}
+
+} // namespace
+
+void clear_projectile_physics_cache() {
+    PhysicsTemplateCache& cache = physics_template_cache();
+    cache.by_id.clear();
+    cache.sim = nullptr;
+    cache.main_lua = nullptr;
+    cache.sim_generation = 0;
+    cache.last_beat = 0;
+}
+
+ProjectilePhysicsTemplate parse_projectile_physics_template(lua_State* L,
+                                                            std::string_view blueprint_id) {
+    ProjectilePhysicsTemplate tmpl;
+    if (!L || blueprint_id.empty()) return tmpl;
     const int top = lua_gettop(L);
-    if (!blueprints::push_blueprint(L, blueprint_id())) return found;
+    if (!blueprints::push_blueprint(L, blueprint_id)) return tmpl;
+    tmpl.found_blueprint = true;
     lua_pushstring(L, "Physics");
     lua_rawget(L, -2);
     if (!lua_istable(L, -1)) {
         lua_settop(L, top);
-        return found;
+        return tmpl;
     }
+    tmpl.has_physics = true;
     const int physics = lua_gettop(L);
     const auto field = [&](const char* key) {
         lua_pushstring(L, key);
         lua_rawget(L, physics);
         return lua_type(L, -1);
     };
-    const auto flag = [&](const char* key, bool& out) {
-        if (field(key) == LUA_TBOOLEAN) out = lua_toboolean(L, -1) != 0;
+    const auto flag = [&](const char* key, u32 bit, bool& out) {
+        if (field(key) == LUA_TBOOLEAN) {
+            out = lua_toboolean(L, -1) != 0;
+            tmpl.present |= bit;
+        }
         lua_pop(L, 1);
     };
-    const auto number = [&](const char* key, f32& out) {
+    const auto number = [&](const char* key, u32 bit, f32& out) {
+        if (field(key) == LUA_TNUMBER) {
+            out = static_cast<f32>(lua_tonumber(L, -1));
+            tmpl.present |= bit;
+        }
+        lua_pop(L, 1);
+    };
+    const auto plain_number = [&](const char* key, f32& out) {
         if (field(key) == LUA_TNUMBER) out = static_cast<f32>(lua_tonumber(L, -1));
         lua_pop(L, 1);
     };
-    flag("VelocityAlign", velocity_align);
-    flag("StayUpright", stay_upright);
-    number("Acceleration", acceleration);
-    number("MaxSpeed", max_speed);
-    flag("TrackTarget", tracking);
-    number("TurnRate", turn_rate);
-    flag("LeadTarget", lead_target);
-    number("MaxZigZag", max_zig_zag);
-    number("ZigZagFrequency", zig_zag_freq);
-    flag("StayUnderwater", stay_underwater);
+
+    using P = ProjectilePhysicsTemplate;
+    flag("VelocityAlign", P::kVelocityAlign, tmpl.velocity_align);
+    flag("StayUpright", P::kStayUpright, tmpl.stay_upright);
+    number("Acceleration", P::kAcceleration, tmpl.acceleration);
+    number("MaxSpeed", P::kMaxSpeed, tmpl.max_speed);
+    flag("TrackTarget", P::kTrackTarget, tmpl.tracking);
+    number("TurnRate", P::kTurnRate, tmpl.turn_rate);
+    flag("LeadTarget", P::kLeadTarget, tmpl.lead_target);
+    number("MaxZigZag", P::kMaxZigZag, tmpl.max_zig_zag);
+    number("ZigZagFrequency", P::kZigZagFrequency, tmpl.zig_zag_freq);
+    flag("StayUnderwater", P::kStayUnderwater, tmpl.stay_underwater);
     // Where it ends of itself: on the water (209 retail shells), or
     // bursting at a height above the surface.
-    flag("DestroyOnWater", destroy_on_water);
-    number("DetonateAboveHeight", detonate_above_height);
-    number("DetonateBelowHeight", detonate_below_height);
+    flag("DestroyOnWater", P::kDestroyOnWater, tmpl.destroy_on_water);
+    number("DetonateAboveHeight", P::kDetonateAboveHeight, tmpl.detonate_above_height);
+    number("DetonateBelowHeight", P::kDetonateBelowHeight, tmpl.detonate_below_height);
     // Strategic missiles rise from their silos through the ground.
-    flag("CollideSurface", collide_surface);
+    flag("CollideSurface", P::kCollideSurface, tmpl.collide_surface);
     // And some hit no entity (Moho's mDoCollision, from Physics.CollideEntity:
     // FAF's UEF build beams end on dummy projectiles made inside the unit
     // being built, which would otherwise hit it and be gone at once).
-    flag("CollideEntity", collide_entity);
-    if (field("UseGravity") == LUA_TBOOLEAN) found.use_gravity = lua_toboolean(L, -1) != 0;
+    flag("CollideEntity", P::kCollideEntity, tmpl.collide_entity);
+    flag("UseGravity", P::kUseGravity, tmpl.use_gravity);
+    tmpl.realistic_ordinance = field("RealisticOrdinance") != LUA_TNIL && lua_toboolean(L, -1) != 0;
     lua_pop(L, 1);
-    found.realistic_ordinance =
-        field("RealisticOrdinance") != LUA_TNIL && lua_toboolean(L, -1) != 0;
-    lua_pop(L, 1);
-    number("Lifetime", found.lifetime);
-    found.initial_speed = 1.0f;
-    number("InitialSpeed", found.initial_speed);
-    f32 spin = 0;
-    f32 spin_range = 0;
-    number("RotationalVelocity", spin);
-    number("RotationalVelocityRange", spin_range);
+    number("Lifetime", P::kLifetime, tmpl.lifetime);
+    number("InitialSpeed", P::kInitialSpeed, tmpl.initial_speed);
+    plain_number("RotationalVelocity", tmpl.spin);
+    plain_number("RotationalVelocityRange", tmpl.spin_range);
+    plain_number("TurnRateRange", tmpl.turn_rate_range);
+    plain_number("MaxSpeedRange", tmpl.max_speed_range);
+    plain_number("AccelerationRange", tmpl.acceleration_range);
+    plain_number("LifetimeRange", tmpl.lifetime_range);
+    plain_number("MinBounceCount", tmpl.min_bounces);
+    plain_number("MaxBounceCount", tmpl.max_bounces);
+    number("BounceVelDamp", P::kBounceVelDamp, tmpl.bounce_damping);
+    plain_number("InitialSpeedRange", tmpl.initial_speed_range);
+
+    lua_settop(L, top);
+    return tmpl;
+}
+
+Projectile::BlueprintPhysics
+Projectile::apply_physics_template(const ProjectilePhysicsTemplate& tmpl, SimRandom* rng) {
+    BlueprintPhysics found;
+    velocity_align = true;
+    if (!tmpl.has_physics) return found;
+
+    using P = ProjectilePhysicsTemplate;
+    const u32 p = tmpl.present;
+    if (p & P::kVelocityAlign) velocity_align = tmpl.velocity_align;
+    if (p & P::kStayUpright) stay_upright = tmpl.stay_upright;
+    if (p & P::kAcceleration) acceleration = tmpl.acceleration;
+    if (p & P::kMaxSpeed) max_speed = tmpl.max_speed;
+    if (p & P::kTrackTarget) tracking = tmpl.tracking;
+    if (p & P::kTurnRate) turn_rate = tmpl.turn_rate;
+    if (p & P::kLeadTarget) lead_target = tmpl.lead_target;
+    if (p & P::kMaxZigZag) max_zig_zag = tmpl.max_zig_zag;
+    if (p & P::kZigZagFrequency) zig_zag_freq = tmpl.zig_zag_freq;
+    if (p & P::kStayUnderwater) stay_underwater = tmpl.stay_underwater;
+    if (p & P::kDestroyOnWater) destroy_on_water = tmpl.destroy_on_water;
+    if (p & P::kDetonateAboveHeight) detonate_above_height = tmpl.detonate_above_height;
+    if (p & P::kDetonateBelowHeight) detonate_below_height = tmpl.detonate_below_height;
+    if (p & P::kCollideSurface) collide_surface = tmpl.collide_surface;
+    if (p & P::kCollideEntity) collide_entity = tmpl.collide_entity;
+    if (p & P::kUseGravity) found.use_gravity = tmpl.use_gravity;
+    found.realistic_ordinance = tmpl.realistic_ordinance;
+    if (p & P::kLifetime) found.lifetime = tmpl.lifetime;
+    found.initial_speed = (p & P::kInitialSpeed) ? tmpl.initial_speed : 1.0f;
+
     // Moho's Projectile draws in this order, GetAngularVelocity then RandomSymmetricAround, even
     // for a range of 0.
-    const auto spread = [&](const char* key, f32& value) {
-        f32 range = 0;
-        number(key, range);
-        value += rng->range(-range, range);
-    };
     if (rng) {
         Vector3 axis{rng->gaussian(), rng->gaussian(), rng->gaussian()};
         wm3_normalize(axis);
-        const f32 rate = (spin + rng->range(-spin_range, spin_range)) * kDegToRad;
+        const f32 rate = (tmpl.spin + rng->range(-tmpl.spin_range, tmpl.spin_range)) * kDegToRad;
         angular_velocity = {axis.x * rate, axis.y * rate, axis.z * rate};
-        spread("TurnRateRange", turn_rate);
-        spread("MaxSpeedRange", max_speed);
-        spread("AccelerationRange", acceleration);
-        spread("LifetimeRange", found.lifetime);
+        turn_rate += rng->range(-tmpl.turn_rate_range, tmpl.turn_rate_range);
+        max_speed += rng->range(-tmpl.max_speed_range, tmpl.max_speed_range);
+        acceleration += rng->range(-tmpl.acceleration_range, tmpl.acceleration_range);
+        found.lifetime += rng->range(-tmpl.lifetime_range, tmpl.lifetime_range);
     }
     // Its bounces (Moho's RProjectileBlueprintPhysics defaults 0, 0 and 0.5): a pick in
     // [MinBounceCount, MaxBounceCount), as Moho scales one draw by the span.
-    f32 min_bounces = 0;
-    f32 max_bounces = 0;
-    number("MinBounceCount", min_bounces);
-    number("MaxBounceCount", max_bounces);
-    number("BounceVelDamp", bounce_damping);
-    const auto low = static_cast<i32>(min_bounces);
-    const auto span = static_cast<u32>(static_cast<i32>(max_bounces) - low);
+    if (p & P::kBounceVelDamp) bounce_damping = tmpl.bounce_damping;
+    const auto low = static_cast<i32>(tmpl.min_bounces);
+    const auto span = static_cast<u32>(static_cast<i32>(tmpl.max_bounces) - low);
     bounce_limit = low;
     if (rng) {
         bounce_limit += static_cast<i32>((static_cast<u64>(span) * rng->next_u32()) >> 32);
         if (found.realistic_ordinance && launcher_id) {
-            if (spin_range > 0.0f) {
-                found.launch_jitter.x = rng->range(-spin_range, spin_range);
-                found.launch_jitter.z = rng->range(-spin_range, spin_range);
+            if (tmpl.spin_range > 0.0f) {
+                found.launch_jitter.x = rng->range(-tmpl.spin_range, tmpl.spin_range);
+                found.launch_jitter.z = rng->range(-tmpl.spin_range, tmpl.spin_range);
             }
         } else {
-            spread("InitialSpeedRange", found.initial_speed);
+            found.initial_speed += rng->range(-tmpl.initial_speed_range, tmpl.initial_speed_range);
         }
         // Display's DrawScale and its rate, drawn by Moho whatever their ranges.
         rng->next_u32();
         rng->next_u32();
     }
-    lua_settop(L, top);
     return found;
+}
+
+Projectile::BlueprintPhysics Projectile::apply_blueprint_physics(lua_State* L, SimRandom* rng) {
+    const std::string& bp_id = blueprint_id();
+    if (!L || bp_id.empty()) {
+        velocity_align = true;
+        return {};
+    }
+
+    // Gate caching strictly on post-beat-1 lua_freeze so pre-beat-1 blueprint
+    // mods and standalone Lua tests never observe stale cached values.
+    if (const SimState* sim = get_sim(L); sim && sim->beat_count() >= 1) {
+        PhysicsTemplateCache& cache = physics_template_cache();
+        const u32 gen = SimState::sim_generation();
+        const lua_State* main_lua = sim->lua_state();
+        const u32 beat = sim->beat_count();
+        if (cache.sim != sim || cache.sim_generation != gen || cache.main_lua != main_lua ||
+            beat < cache.last_beat) {
+            cache.by_id.clear();
+            cache.sim = sim;
+            cache.main_lua = main_lua;
+            cache.sim_generation = gen;
+        }
+        cache.last_beat = beat;
+
+        const std::string* key = &bp_id; // InternedString unique pointer identity
+        if (const auto it = cache.by_id.find(key); it != cache.by_id.end()) {
+            return apply_physics_template(it->second, rng);
+        }
+        const ProjectilePhysicsTemplate tmpl = parse_projectile_physics_template(L, bp_id);
+        if (tmpl.found_blueprint) {
+            cache.by_id.emplace(key, tmpl);
+        }
+        return apply_physics_template(tmpl, rng);
+    }
+
+    return apply_physics_template(parse_projectile_physics_template(L, bp_id), rng);
 }
 
 const std::unordered_set<std::string>& Projectile::categories() const {
