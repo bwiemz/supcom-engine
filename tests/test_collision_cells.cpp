@@ -10,8 +10,10 @@
 #include "sim/prop.hpp"
 #include "sim/unit.hpp"
 
+#include <atomic>
 #include <cmath>
 #include <memory>
+#include <thread>
 #include <vector>
 
 using osc::f32;
@@ -277,4 +279,116 @@ TEST_CASE("a snapshot's links come back in their order, and go on from its count
     const EntityId d = add_unit(reg, {10, 0, 10}, box(0.5f, 0.5f));
     CHECK(reg.find(d)->cell_link().seq == count + 1);
     CHECK(gather(reg, 8, 8, 12, 12) == std::vector<EntityId>{d, a, c, b});
+}
+
+TEST_CASE("pooled collision cells keep LIFO order across churn, recycling, and wrapped boxes",
+          "[collision_cells]") {
+    EntityRegistry reg;
+    reg.init_spatial_grid(512, 512);
+    std::vector<EntityId> ids;
+    ids.reserve(12);
+    for (int i = 0; i < 12; ++i) {
+        ids.push_back(
+            add_unit(reg, {10.0f + 0.05f * static_cast<f32>(i), 0, 10.0f}, box(0.4f, 0.4f)));
+    }
+    // Remove every even unit and free them to populate the arena free list.
+    for (int i = 0; i < 12; i += 2) reg.unregister_entity(ids[static_cast<size_t>(i)]);
+    reg.collect_garbage();
+
+    // Move remaining unit 3 out and back so it jumps to the head of the cell's LIFO list.
+    reg.find(ids[3])->set_position({100, 0, 100});
+    reg.advance_coords();
+    reg.find(ids[3])->set_position({10, 0, 10});
+    reg.advance_coords();
+
+    // Spawn new units that recycle freed nodes.
+    const EntityId recycled_a = add_unit(reg, {10.2f, 0, 10.2f}, box(0.4f, 0.4f));
+    const EntityId recycled_b = add_unit(reg, {10.3f, 0, 10.3f}, box(0.4f, 0.4f));
+    CHECK(gather(reg, 8, 8, 12, 12) == std::vector<EntityId>{recycled_b, recycled_a, ids[3],
+                                                             ids[11], ids[9], ids[7], ids[5],
+                                                             ids[1]});
+
+    // A wide unit wrapping across the map edge into row 11, then removed, leaves neighbours intact.
+    const EntityId neighbour = add_unit(reg, {10, 0, 46}, box(0.5f, 0.5f));
+    const EntityId wrapped = add_unit(reg, {522, 0, 42}, box(6.0f, 0.5f));
+    CHECK(gather(reg, 8, 44, 12, 48) == std::vector<EntityId>{wrapped, neighbour});
+    reg.unregister_entity(wrapped);
+    reg.collect_garbage();
+    CHECK(gather(reg, 8, 44, 12, 48) == std::vector<EntityId>{neighbour});
+}
+
+TEST_CASE("for_each_in_rect and gather_into spill past inline dedup and allow re-entrant and "
+          "concurrent reads",
+          "[collision_cells]") {
+    EntityRegistry reg;
+    reg.init_spatial_grid(512, 512);
+    // 28 units across cells [2..5] x [2..5], including wide boxes spanning multiple cells so
+    // dedup spills past the 16-entry inline stack set into thread-local storage.
+    for (int i = 0; i < 28; ++i) {
+        const int col = i % 7;
+        const int row = i / 7;
+        const f32 x = 9.0f + static_cast<f32>(col) * 2.0f;
+        const f32 z = 9.0f + static_cast<f32>(row) * 3.5f;
+        const bool wide = (i % 3 == 0);
+        add_unit(reg, {x, 0, z}, wide ? box(3.0f, 3.0f) : box(0.5f, 0.5f));
+    }
+    add_prop(reg, {12, 0, 12}, box(3.0f, 3.0f));
+
+    const auto& cells = reg.collision_cells();
+    const auto rect = CollisionCells::query_rect(8, 8, 24, 24);
+    const auto expected_ptrs = cells.gather(rect, true, true, false);
+    REQUIRE(expected_ptrs.size() == 29);
+
+    // gather_into reuses caller buffer cleanly across calls.
+    std::vector<Entity*> buf;
+    cells.gather_into(rect, true, true, false, buf);
+    CHECK(buf == expected_ptrs);
+    cells.gather_into(rect, true, true, false, buf);
+    CHECK(buf == expected_ptrs);
+
+    // for_each_in_rect void visitor matches gather order.
+    std::vector<Entity*> visited;
+    CHECK_FALSE(
+        cells.for_each_in_rect(rect, true, true, false, [&](Entity& e) { visited.push_back(&e); }));
+    CHECK(visited == expected_ptrs);
+
+    // Early-stop bool visitor stops at the 20th entity and returns true.
+    std::vector<Entity*> partial;
+    CHECK(cells.for_each_in_rect(rect, true, true, false, [&](Entity& e) {
+        partial.push_back(&e);
+        return partial.size() == 20;
+    }));
+    REQUIRE(partial.size() == 20);
+    for (size_t i = 0; i < 20; ++i) CHECK(partial[i] == expected_ptrs[i]);
+
+    // Re-entrant nested for_each_in_rect inside a visitor callback (both spilling > 16).
+    std::vector<Entity*> outer;
+    bool inner_ok = true;
+    cells.for_each_in_rect(rect, true, true, false, [&](Entity& e) {
+        outer.push_back(&e);
+        if (outer.size() == 18) {
+            std::vector<Entity*> inner;
+            cells.for_each_in_rect(rect, true, true, false,
+                                   [&](Entity& ie) { inner.push_back(&ie); });
+            if (inner != expected_ptrs) inner_ok = false;
+        }
+    });
+    CHECK(inner_ok);
+    CHECK(outer == expected_ptrs);
+
+    // Concurrent read-only queries across threads mutate neither CollisionCells nor Entity.
+    std::atomic<bool> all_ok{true};
+    std::vector<std::thread> threads;
+    threads.reserve(4);
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&] {
+            std::vector<Entity*> local;
+            for (int iter = 0; iter < 100; ++iter) {
+                cells.gather_into(rect, true, true, false, local);
+                if (local != expected_ptrs) all_ok.store(false);
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    CHECK(all_ok.load());
 }

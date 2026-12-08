@@ -31,8 +31,20 @@ public:
 
     /// Paint, or rub out, a circle of `radius` world units about (x, z)
     /// (AddCircle/SubtractCircle: the radius in whole cells, rounded down).
-    void add_circle(f32 x, f32 z, u32 radius) { raster(x, z, radius / cell_, 1); }
-    void sub_circle(f32 x, f32 z, u32 radius) { raster(x, z, radius / cell_, -1); }
+    void add_circle(f32 x, f32 z, u32 radius) {
+        raster_cells(cell_x(x), cell_z(z), radius / cell_, 1);
+    }
+    void sub_circle(f32 x, f32 z, u32 radius) {
+        raster_cells(cell_x(x), cell_z(z), radius / cell_, -1);
+    }
+    /// Move a painted circle of `radius_cells` from cell (old_gx, old_gz) to
+    /// (new_gx, new_gz) by updating only the non-overlapping crescent cells;
+    /// bit-identical to sub_circle + add_circle under wrapping 8-bit counts.
+    void move_circle(i32 old_gx, i32 old_gz, i32 new_gx, i32 new_gz, u32 radius_cells);
+    /// World-coordinate overload of move_circle (radius in world units).
+    void move_circle_world(f32 old_x, f32 old_z, f32 new_x, f32 new_z, u32 radius) {
+        move_circle(cell_x(old_x), cell_z(old_z), cell_x(new_x), cell_z(new_z), radius / cell_);
+    }
 
     /// The cell under (x, z), floored (Moho's GridPos).
     i32 cell_x(f32 x) const;
@@ -52,10 +64,10 @@ public:
     const std::vector<i8>& cells() const { return cells_; }
 
 private:
-    /// CIntelGrid::Raster: columns gx-r to gx+r (exclusive), each of rows
-    /// gz-leg to gz+leg (exclusive), leg = (int)sqrt(r^2 - dx^2); clipped to
-    /// the grid.
-    void raster(f32 x, f32 z, u32 radius_cells, i8 delta);
+    /// CIntelGrid::Raster: row-major equivalent of Moho's column-major circle
+    /// raster (columns gx-r to gx+r exclusive, each of rows gz-leg to gz+leg
+    /// exclusive, leg = (int)sqrt(r^2 - dx^2); clipped to the grid).
+    void raster_cells(i32 gx, i32 gz, u32 radius_cells, i8 delta);
 
     u32 cell_ = 1;
     u32 width_ = 0;

@@ -388,6 +388,11 @@ public:
     bool is_ally(i32 army1, i32 army2) const;
     bool is_enemy(i32 army1, i32 army2) const;
     bool is_neutral(i32 army1, i32 army2) const;
+    /// Bitmask over armies 0..31 of armies considered enemies by `army` (0 if out of range).
+    u32 enemy_army_mask(i32 army) const {
+        if (army < 0 || static_cast<size_t>(army) >= armies_.size()) return 0;
+        return armies_[static_cast<size_t>(army)]->enemy_mask();
+    }
 
     // Armor definitions
     const ArmorDefinition& armor_definition() const { return armor_def_; }
@@ -1079,6 +1084,8 @@ public:
     bool weapons_know(const Unit& u, u32 army) const;
     /// RECON_LOSEver of army `army`'s blip of `u`: every unit's with the fog off.
     bool los_ever(const Unit& u, u32 army) const;
+    /// Whether army `army`'s last recon tick had Omni detection on unit `u`.
+    bool has_omni_intel(const Unit& u, u32 army) const;
 
     /// FlushIntelInRect(x0, z0, x1, z1): every army forgets its blips of
     /// units within the rect (edges in), as Moho's
@@ -1226,19 +1233,22 @@ private:
     /// blip of the unit (Moho calls it as its recon makes the blip).
     void fire_on_detected_by(EntityId entity_id, u32 army_idx);
     /// Keep each jammer's fakes for each army that senses it (M215e).
-    void update_jam_blips(u32 army, const std::set<EntityId>& held);
+    void update_jam_blips(u32 army);
     /// A fake's offset from jammer `u`: JamRadius's Min plus a share of
     /// its range, then a random fraction of that along a random heading.
     Vector3 jam_offset(const Unit& u);
     /// The blip objects of entities now gone: each one's OnDestroy (its
     /// destroy hooks), in entity order, and forgotten.
     void destroy_gone_blips(u32 army);
+    void destroy_gone_blips_list(u32 army, const std::vector<EntityId>& gone);
     void refresh_blips();
+    void refresh_one_blip(EntityId id, std::array<BlipSnapshot, MAX_VIS_ARMIES>& snaps);
     /// The units alive, by army, then id: the order Moho's ReconTick walks them in (EntId).
-    std::vector<EntityId> units_by_army() const;
+    void fill_units_by_army(std::vector<EntityId>& out) const;
     void recon_tick(u32 army);
     void forget_gone(u32 army);
     bool holds_blip(const Entity& e, u32 army) const;
+    void sync_unit_recon_masks();
 
     /// Whether army `army` sensed unit `id` at its last recon tick.
     bool sensed_now(EntityId id, u32 army) const { return recon_flags(id, army).any(); }
@@ -1247,6 +1257,9 @@ private:
     void sync_intel();
     /// Paint (+1) or rub out (-1) a handle of `army`'s intel.
     void paint_intel(i32 army, IntelSource source, const Vector3& pos, u32 radius, i8 delta);
+    /// Move a painted handle of `army`'s intel from `from` to `to` via crescent delta raster.
+    void paint_intel_move(i32 army, IntelSource source, const Vector3& from, const Vector3& to,
+                          u32 radius);
     /// The armies' senses before counters, at `pos` (GetNewReconFor of the
     /// sharers).
     u8 recon_senses(const Vector3& pos, u32 sharers, bool below, bool sonar) const;
@@ -1345,6 +1358,8 @@ private:
     IEffectRegistry effect_registry_;
     EconomyEventRegistry economy_events_;
     std::vector<std::pair<EntityId, EconomyEvent*>> stepping_events_;
+    std::vector<std::vector<EntityId>> tick_army_units_; // persistent scratch for tick_armies()
+    std::vector<u32> rally_held_scratch_; // persistent scratch for delete_unheld_commands()
     std::vector<std::unique_ptr<ArmyBrain>> armies_;
     u32 tick_count_ = 0;
     u32 beat_count_ = 0;
@@ -1425,6 +1440,11 @@ private:
 
     // Entities that have blip objects in Lua (push_blip), in id order.
     std::set<EntityId> blip_objects_;
+    // Transient recon/blip tracking scratch (rebuilt on StateIO::load in build_intel_grids).
+    std::vector<EntityId> recon_units_scratch_;
+    u32 recon_held_stamp_ = 0;
+    u32 gone_full_scan_mask_ = 0;
+    bool blips_full_refresh_ = false;
 
 public:
     // Build preview ghost (set by UI, consumed by renderer)
@@ -1451,9 +1471,7 @@ public:
     void push_blip(lua_State* L, EntityId entity_id, i32 army);
 
     /// Whether army `req_army`'s last recon tick sensed `entity` at all.
-    bool has_any_intel(const Entity* entity, u32 req_army) const {
-        return entity && recon_flags(entity->entity_id(), req_army).any();
-    }
+    bool has_any_intel(const Entity* entity, u32 req_army) const;
 };
 
 } // namespace osc::sim

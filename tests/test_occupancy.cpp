@@ -798,3 +798,112 @@ TEST_CASE(
     CHECK(cache.hits() == 0);
     CHECK(cache.misses() == 0);
 }
+
+TEST_CASE("Terrain 1x1 map_caps LUT and fused multi-cell map_caps match direct corners across "
+          "deformations and non-pow2 scales",
+          "[occupancy]") {
+    // Reference matching Moho's unoptimized OCCUPY_MobileCheck corner scan (verbatim pre-LUT).
+    const auto direct_ref = [](const Footprint& f, const osc::map::Terrain& t, int x0,
+                               int z0) -> u8 {
+        const auto& hm = t.heightmap();
+        const int width = static_cast<int>(hm.grid_width());
+        const int depth = static_cast<int>(hm.grid_height());
+        const bool single = std::max(f.size_x, f.size_z) == 1;
+        const int x1 = x0 + (single ? 1 : f.size_x);
+        const int z1 = z0 + (single ? 1 : f.size_z);
+        if (x0 < 0 || z0 < 0 || x1 > width - 1 || z1 > depth - 1) return 0;
+        const auto height = [&](int x, int z) {
+            return hm.get_height_at_grid(static_cast<osc::u32>(x), static_cast<osc::u32>(z));
+        };
+        f32 lowest = height(x0, z0);
+        f32 highest = lowest;
+        if (single && t.is_blocking_cell(x0, z0)) return 0;
+        for (int z = z0; z <= z1; ++z) {
+            for (int x = x0; x <= x1; ++x) {
+                const f32 y = height(x, z);
+                lowest = std::min(lowest, y);
+                highest = std::max(highest, y);
+                if (!single && t.is_blocking_cell(x, z)) return 0;
+            }
+        }
+        const f32 water = t.has_water() ? t.water_elevation() : -10000.0f;
+        u8 caps = f.caps;
+        constexpr u8 kLandSeabed = oc::kLand | oc::kSeabed;
+        constexpr u8 kWaterSubSeabed = oc::kWater | oc::kSub | oc::kSeabed;
+        if (f.min_water_depth > water - highest) caps &= static_cast<u8>(~kWaterSubSeabed);
+        if (water - lowest > f.max_water_depth) caps &= static_cast<u8>(~kLandSeabed);
+        if ((caps & kLandSeabed) != 0 && f.max_slope != 0.0f) {
+            f32 step = 0.0f;
+            for (int z = z0; z <= z1; ++z)
+                for (int x = x0 + 1; x <= x1; ++x)
+                    step = std::max(step, std::fabs(height(x, z) - height(x - 1, z)));
+            for (int x = x0; x <= x1; ++x)
+                for (int z = z0 + 1; z <= z1; ++z)
+                    step = std::max(step, std::fabs(height(x, z) - height(x, z - 1)));
+            if (step > f.max_slope) caps &= static_cast<u8>(~kLandSeabed);
+        }
+        return caps;
+    };
+
+    const Footprint fp1_land = fp(1, oc::kLand, 0.05f, 0.0f, 0.75f);
+    const Footprint fp4_amp = fp(4, oc::kLand | oc::kSeabed, 25.0f, 0.0f, 0.75f);
+    const std::array<Footprint, 6> fps{fp1_land,       kWaterLand1x1, kVehicle2x2,
+                                       kAmphibious3x3, kWater3x3,     fp4_amp};
+
+    const auto verify_all = [&](const osc::map::Terrain& t) {
+        const int w = static_cast<int>(t.map_width());
+        const int h = static_cast<int>(t.map_height());
+        for (const auto& f : fps) {
+            for (int z = 0; z < h; ++z) {
+                for (int x = 0; x < w; ++x) {
+                    const u8 got = osc::sim::map_caps(f, t, x, z);
+                    const u8 want = direct_ref(f, t, x, z);
+                    REQUIRE(got == want);
+                }
+            }
+        }
+    };
+
+    // Power-of-two heightmap (standard FA 1/128 scale) with gentle slope + cliff + water.
+    auto t = terrain(true);
+    REQUIRE(t->has_pow2_cell_lut());
+    verify_all(*t);
+
+    // Flattening updates the dirty rect + border cells in place.
+    REQUIRE(t->flatten(38, 8, 4, 4, 13.5f));
+    verify_all(*t);
+
+    // Blocking terrain types + terrain type layer invalidate and rebuild cleanly.
+    std::vector<u8> types(64 * 64, 1);
+    types[12 * 64 + 42] = 9;
+    types[20 * 64 + 15] = 9;
+    t->set_terrain_types(std::move(types));
+    std::array<bool, 256> blocking{};
+    blocking[9] = true;
+    t->set_blocking_types(blocking);
+    verify_all(*t);
+
+    // copy_deformations_from into a terrain with an already-populated LUT invalidates it.
+    auto t2 = terrain(true);
+    verify_all(*t2); // populate t2's LUT first
+    t2->copy_deformations_from(*t);
+    verify_all(*t2);
+
+    // set_flattenings reset invalidates cleanly.
+    t->set_flattenings({});
+    verify_all(*t);
+
+    // Non-power-of-two scale falls back to exact CellCapsF32 LUT.
+    std::vector<osc::u16> np2_heights(33 * 33);
+    for (int z = 0; z <= 32; ++z) {
+        for (int x = 0; x <= 32; ++x) {
+            np2_heights[static_cast<size_t>(z) * 33 + static_cast<size_t>(x)] =
+                static_cast<osc::u16>((x * 37 + z * 53) % 1500);
+        }
+    }
+    osc::map::Terrain np2(osc::map::Heightmap(32, 32, 0.01f, std::move(np2_heights)), 5.0f, true);
+    REQUIRE_FALSE(np2.has_pow2_cell_lut());
+    verify_all(np2);
+    REQUIRE(np2.flatten(10, 10, 3, 3, 7.25f));
+    verify_all(np2);
+}

@@ -185,6 +185,38 @@ public:
         return blocking_[type];
     }
 
+    /// Packed 1x1 cell summary for fast map_caps() lookups when Heightmap::scale()
+    /// is an exact positive power of two (all standard FA maps: scale == 1/128).
+    struct CellCaps {
+        u16 min_raw = 0;
+        u16 max_raw = 0;
+        u16 max_diff_raw = 0;
+        u8 blocking = 0;
+        u8 pad = 0;
+    };
+
+    /// Exact f32 fallback when Heightmap::scale() is not an exact power of two.
+    struct CellCapsF32 {
+        f32 lowest = 0.0f;
+        f32 highest = 0.0f;
+        f32 max_step = 0.0f;
+        u8 blocking = 0;
+    };
+
+    /// True when the packed u16 1x1 LUT is bit-exact for this terrain's heightmap scale.
+    bool has_pow2_cell_lut() const { return pow2_scale_; }
+    /// Lazily-built 1x1 cell LUT (map_width() * map_height() entries), kept current across
+    /// flatten(), set_flattenings(), copy_deformations_from(), set_terrain_types(), and
+    /// set_blocking_types().
+    const std::vector<CellCaps>& cell_caps_lut() const {
+        if (!cell_lut_valid_) rebuild_cell_lut();
+        return cell_lut_;
+    }
+    const std::vector<CellCapsF32>& cell_caps_f32_lut() const {
+        if (!cell_lut_valid_) rebuild_cell_lut();
+        return cell_lut_f32_;
+    }
+
     /// Changes whenever what a footprint stands on does (the heights, the terrain types or which
     /// block): unique in the process, so a search kept with it (PrepareMoveMemo) knows when to
     /// look again. A copy keeps its source's until either changes.
@@ -200,8 +232,10 @@ private:
     void changed_everywhere() {
         stamp_ = next_stamp();
         changes_.forget_all(stamp_);
+        cell_lut_valid_ = false;
     }
-
+    void rebuild_cell_lut() const;
+    void update_cell_lut_rect(i32 x0, i32 z0, i32 x1, i32 z1) const;
 
     Heightmap heightmap_;
     std::vector<Flattening> flattenings_;
@@ -226,6 +260,10 @@ private:
     ScmapCartographic cartographic_;
     u64 stamp_ = next_stamp();
     RectChangeLog changes_{stamp_};
+    bool pow2_scale_ = false;
+    mutable bool cell_lut_valid_ = false;
+    mutable std::vector<CellCaps> cell_lut_;
+    mutable std::vector<CellCapsF32> cell_lut_f32_;
 };
 
 } // namespace osc::map

@@ -94,6 +94,10 @@ Vector3 owner_facing(const Unit& owner) {
 
 bool has_omni_detection(const Unit& owner, const Entity& target, const SimState* sim) {
     if (!sim || owner.army() < 0) return false;
+    if (target.is_unit()) {
+        return sim->has_omni_intel(static_cast<const Unit&>(target),
+                                   static_cast<u32>(owner.army()));
+    }
     return sim->recon_flags(target.entity_id(), static_cast<u32>(owner.army())).omni;
 }
 
@@ -115,8 +119,8 @@ bool known_to_army(const Unit& owner, const Entity& target, const SimState* sim)
            !sim->outside_no_rush(owner.army(), target.position());
 }
 
-bool is_underwater(const std::string& layer) {
-    return layer == "Sub" || layer == "Seabed";
+bool is_underwater(UnitLayer layer) {
+    return layer == UnitLayer::Sub || layer == UnitLayer::Seabed;
 }
 
 /// The water's surface, as Moho's target points compare to it: -10000 on a
@@ -258,7 +262,7 @@ bool stood_still(const Entity& e) {
 
 /// Not in the air (Moho's LAYER_Air); only units have a layer.
 bool off_air(const Entity& e) {
-    return !e.is_unit() || static_cast<const Unit&>(e).layer() != "Air";
+    return !e.is_unit() || static_cast<const Unit&>(e).layer_enum() != UnitLayer::Air;
 }
 
 } // namespace
@@ -344,7 +348,7 @@ bool Weapon::bomb_ready(const Unit& owner, const Vector3& at,
                         const EntityRegistry& registry) const {
     const AirCombatRules& air = owner.air_combat_rules();
     if (!air.winged) return true; // Moho computes no drop for a hovering flier
-    if (!owner.has_unit_state("MakingAttackRun")) return false;
+    if (!owner.has_unit_state(UnitState::MakingAttackRun)) return false;
     // At a unit, its target point; where a moving one will be, for a bomber
     // that predicts ahead (Moho's CanFire).
     Vector3 aim = at;
@@ -700,14 +704,14 @@ bool Weapon::can_attack(const Entity& target, const SimState* sim, SimRandom* rn
     if (ignore_if_disabled && !enabled) return false;
     if (target.is_unit()) {
         const auto& unit = static_cast<const Unit&>(target);
-        if (fire_target_layer_caps != 0xFF &&
-            !(layer_to_bit(unit.layer()) & fire_target_layer_caps))
+        if (fire_target_layer_caps != 0xFF && !(unit.layer_bit() & fire_target_layer_caps))
             return false;
         // A unit on the seabed only where a target point of it is on the
         // weapon's side of the surface: a tall walker in the shallows is in
         // reach of guns above the water (Moho's CanAttackTarget). Other
         // layers are the layer caps' alone.
-        if (unit.layer() == "Seabed" && (above_water_targets_only || below_water_targets_only)) {
+        if (unit.layer_enum() == UnitLayer::Seabed &&
+            (above_water_targets_only || below_water_targets_only)) {
             i32 unused = -1;
             if (!unit.pick_target_point_by_water(rng, water_surface(sim), above_water_targets_only,
                                                  unused))
@@ -807,6 +811,14 @@ bool Weapon::may_target(const Unit& owner, const Unit& enemy, const SimState* si
 Entity* Weapon::find_best_enemy(const Unit& owner, const std::vector<Entity*>& candidates,
                                 f32 range, bool use_3d, const SimState* sim,
                                 const EntityRegistry& registry, bool may_target_checked) const {
+    return find_best_enemy_impl(owner, candidates, range, use_3d, sim, registry, may_target_checked,
+                                /*filters_checked=*/false);
+}
+
+Entity* Weapon::find_best_enemy_impl(const Unit& owner, const std::vector<Entity*>& candidates,
+                                     f32 range, bool use_3d, const SimState* sim,
+                                     const EntityRegistry& registry, bool may_target_checked,
+                                     bool filters_checked) const {
     if (owner.army() < 0) {
         return nullptr;
     }
@@ -840,13 +852,15 @@ Entity* Weapon::find_best_enemy(const Unit& owner, const std::vector<Entity*>& c
         if (dist2 > range * range) {
             continue;
         }
-        if (!may_target_checked && !may_target(owner, enemy, sim)) {
-            continue;
-        }
-        if (owner.passes_over(enemy, sim, registry) || blacklisted(enemy.entity_id()) ||
-            enemy.do_not_target() || !is_weapon_targetable(owner, enemy, sim) ||
-            !can_attack(enemy, sim)) {
-            continue;
+        if (!filters_checked) {
+            if (!may_target_checked && !may_target(owner, enemy, sim)) {
+                continue;
+            }
+            if (owner.passes_over(enemy, sim, registry) || blacklisted(enemy.entity_id()) ||
+                enemy.do_not_target() || !is_weapon_targetable(owner, enemy, sim) ||
+                !can_attack(enemy, sim)) {
+                continue;
+            }
         }
         const Solution status = solution_status(owner, pos, dist2);
         if ((status == Solution::InsideMinRange || status == Solution::NoSolution) &&
@@ -938,7 +952,7 @@ void Weapon::update_targeting(Unit& owner, EntityRegistry& registry, const SimSt
             }
         }
     }
-    const bool flier = owner.layer() == "Air";
+    const bool flier = owner.layer_enum() == UnitLayer::Air;
     // While ReTargetOnMiss passes over the attack order's target, the attacker's desired target is
     // left alone (Moho's mTargetCooldown, AAS_6); it counts down a tick at a time.
     const bool passing_over = retarget_cooldown != 0;
@@ -1026,15 +1040,34 @@ void Weapon::update_targeting(Unit& owner, EntityRegistry& registry, const SimSt
 
     const f32 reach = max_range * std::max(1.0f, tracking_radius);
     EntityId best_id{};
-    // Only the units find_best_enemy may take are gathered (and sorted): the same pick.
-    const auto may = [&](const Entity& e) {
-        return may_target(owner, static_cast<const Unit&>(e), sim);
-    };
-    thread_local std::vector<Entity*> candidates;
-    registry.units_in_radius_into(owner.position().x, owner.position().z, reach, candidates, may);
-    if (const Entity* best = find_best_enemy(owner, candidates, reach, turreted || slaved_to_body,
-                                             sim, registry, /*may_target_checked=*/true)) {
-        best_id = best->entity_id();
+    const i32 owner_army = owner.army();
+    const bool can_query = owner_army >= 0 && !(ignore_if_disabled && !enabled) &&
+                           (!sim || static_cast<size_t>(owner_army) < sim->army_count());
+    if (can_query) {
+        const u32 enemy_mask =
+            sim ? sim->enemy_army_mask(owner_army)
+                : (static_cast<u32>(owner_army) < EntityRegistry::kTargetArmySlots
+                       ? ~(u32{1} << static_cast<u32>(owner_army))
+                       : ~u32{0});
+        // Hoist all pure per-candidate filters ahead of the sort: only units that can actually
+        // be targeted are kept and sorted, yielding the exact same pick.
+        const auto keep = [&](const Entity& e) {
+            const auto& enemy = static_cast<const Unit&>(e);
+            if (enemy.do_not_target() || !may_target(owner, enemy, sim)) return false;
+            if (!blacklist.empty() && blacklisted(enemy.entity_id())) return false;
+            if (!is_weapon_targetable(owner, enemy, sim) || !can_attack(enemy, sim)) return false;
+            return !owner.passes_over(enemy, sim, registry);
+        };
+        thread_local std::vector<Entity*> candidates;
+        registry.units_in_radius_for_armies_into(owner.position().x, owner.position().z, reach,
+                                                 enemy_mask, /*include_overflow=*/true, candidates,
+                                                 keep);
+        if (const Entity* best =
+                find_best_enemy_impl(owner, candidates, reach, turreted || slaved_to_body, sim,
+                                     registry, /*may_target_checked=*/true,
+                                     /*filters_checked=*/true)) {
+            best_id = best->entity_id();
+        }
     }
     if (!best_id) {
         // Moho's acquire task, finding no enemy, takes the attacker's desired target if the weapon
@@ -1166,32 +1199,37 @@ bool Weapon::can_attack_ground(const Vector3& at, const map::Terrain* terrain) c
 }
 
 bool can_attack_target(const Unit& unit, const Unit& target, bool range_check) {
-    const std::string& at = target.layer();
+    const UnitLayer at = target.layer_enum();
     if (unit.is_mobile()) {
         if (unit.auto_surface_mode()) {
-            if (at == "Air" && unit.has_category("OVERLAYANTIAIR")) {
+            static const CategoryName kOverlayAA{"OVERLAYANTIAIR"};
+            static const CategoryName kOverlayDF{"OVERLAYDIRECTFIRE"};
+            if (at == UnitLayer::Air && unit.has_category(kOverlayAA)) {
                 return true;
             }
-            if (at == "Land" && unit.has_category("OVERLAYDIRECTFIRE")) {
+            if (at == UnitLayer::Land && unit.has_category(kOverlayDF)) {
                 return true;
             }
         }
-        const std::string& motion = unit.motion_type();
-        const bool amphibious = motion == "RULEUMT_Amphibious";
-        if (unit.layer() == "Land" && is_underwater(at)) {
-            if ((amphibious || motion == "RULEUMT_AmphibiousFloating") &&
-                unit.has_category("OVERLAYANTINAVY")) {
+        const MotionType motion = unit.motion_type_enum();
+        const bool amphibious = motion == MotionType::Amphibious;
+        if (unit.layer_enum() == UnitLayer::Land && is_underwater(at)) {
+            static const CategoryName kOverlayAN{"OVERLAYANTINAVY"};
+            if ((amphibious || motion == MotionType::AmphibiousFloating) &&
+                unit.has_category(kOverlayAN)) {
                 return true;
             }
-        } else if (unit.layer() == "Seabed" && at == "Land" && amphibious &&
-                   unit.has_category("OVERLAYDIRECTFIRE")) {
-            return true;
+        } else if (unit.layer_enum() == UnitLayer::Seabed && at == UnitLayer::Land && amphibious) {
+            static const CategoryName kOverlayDF{"OVERLAYDIRECTFIRE"};
+            if (unit.has_category(kOverlayDF)) {
+                return true;
+            }
         }
     }
     const f32 dx = target.position().x - unit.position().x;
     const f32 dz = target.position().z - unit.position().z;
     const f32 dist = std::sqrt(dx * dx + dz * dz);
-    const u8 layer = layer_to_bit(at);
+    const u8 layer = target.layer_bit();
     for (const auto& w : unit.weapons()) {
         if (w->fire_on_death || w->dummy || (w->fire_target_layer_caps & layer) == 0) {
             continue;
@@ -1281,7 +1319,7 @@ bool Weapon::try_fire(Unit& owner, EntityRegistry& registry, lua_State* L, const
         (!target || target->destroyed() || target->do_not_target() ||
          !is_weapon_targetable(owner, *target, sim) ||
          (fire_target_layer_caps != 0xFF && target->is_unit() &&
-          !(layer_to_bit(static_cast<Unit*>(target)->layer()) & fire_target_layer_caps)))) {
+          !(static_cast<Unit*>(target)->layer_bit() & fire_target_layer_caps)))) {
         target_entity_id = EntityId();
         return false;
     }

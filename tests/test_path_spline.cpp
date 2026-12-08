@@ -157,3 +157,99 @@ TEST_CASE("A mode 4 spline brakes at twice its brake and ends past its sixth nod
     const std::vector<f32> want{0.272f, 0.476f, 0.612f, 0.680f, 0.680f, 0.680f, 0.680f};
     for (size_t i = 0; i < want.size(); ++i) CHECK(std::fabs(n[i].position.z - want[i]) < 1e-5f);
 }
+
+TEST_CASE("SplineWorld function-pointer callbacks set node heights and handle blocking",
+          "[spline]") {
+    struct WorldCtx {
+        f32 wall_z = 1000.0f;
+        int height_calls = 0;
+        int wont_fit_calls = 0;
+        int blocked_calls = 0;
+    };
+    const auto height_fn = [](const void* raw, f32 x, f32 z) -> f32 {
+        auto* ctx = const_cast<WorldCtx*>(static_cast<const WorldCtx*>(raw));
+        ++ctx->height_calls;
+        return 5.0f + 0.1f * x + 0.05f * z;
+    };
+    const auto wont_fit_fn = [](const void* raw, f32 /*x*/, f32 z) -> bool {
+        auto* ctx = const_cast<WorldCtx*>(static_cast<const WorldCtx*>(raw));
+        ++ctx->wont_fit_calls;
+        return z >= ctx->wall_z;
+    };
+    const auto blocked_fn = [](const void* raw, f32 /*x*/, f32 z) -> bool {
+        auto* ctx = const_cast<WorldCtx*>(static_cast<const WorldCtx*>(raw));
+        ++ctx->blocked_calls;
+        return z >= ctx->wall_z;
+    };
+
+    SplineUnit u;
+    u.max_speed = 3.4f;
+    u.max_accel = 3.4f;
+    u.max_brake = 3.4f;
+    u.turn_rate = 90.0f;
+    u.turn_radius = 4.0f;
+    u.rotate_on_spot = false;
+    u.size_x = 0.7f;
+    u.size_z = 0.9f;
+    u.top_speed = 3.4f;
+
+    Pose pose;
+    pose.position = {10.0f, 0.0f, 10.0f};
+    pose.forward = {0.0f, 0.0f, 1.0f};
+    pose.velocity = {0.0f, 0.0f, 0.34f};
+
+    WorldCtx ctx;
+    ctx.wall_z = 11.2f;
+    SplineWorld world;
+    world.ctx = &ctx;
+    world.wont_fit = wont_fit_fn;
+    world.blocked = blocked_fn;
+    world.height = height_fn;
+
+    // Destination off to the side so alignment < kForwardAlignedCos and wont_fit/blocked are
+    // queried.
+    Spline s;
+    s.generate(u, pose, {30.0f, 0.0f, 10.0f}, PathType::Normal, false, false, world);
+    REQUIRE_FALSE(s.nodes().empty());
+    CHECK(ctx.height_calls > 0);
+    CHECK(ctx.wont_fit_calls > 0);
+    for (const Node& node : s.nodes()) {
+        const f32 expected_y = 5.0f + 0.1f * node.position.x + 0.05f * node.position.z;
+        CHECK(std::fabs(node.position.y - expected_y) < 1e-5f);
+    }
+
+    // With wont_fit passing and a wide-turning unit (turn_radius > turn_rate), blocked is queried.
+    SplineUnit u_wide = u;
+    u_wide.turn_rate = 20.0f;
+    u_wide.turn_radius = 25.0f;
+    WorldCtx blk_ctx;
+    blk_ctx.wall_z = 10.5f;
+    SplineWorld blk_world;
+    blk_world.ctx = &blk_ctx;
+    blk_world.wont_fit = [](const void* raw, f32, f32) -> bool {
+        auto* c = const_cast<WorldCtx*>(static_cast<const WorldCtx*>(raw));
+        ++c->wont_fit_calls;
+        return false;
+    };
+    blk_world.blocked = blocked_fn;
+    blk_world.height = height_fn;
+    Spline sb;
+    sb.generate(u_wide, pose, {30.0f, 0.0f, 10.0f}, PathType::Normal, false, false, blk_world);
+    REQUIRE_FALSE(sb.nodes().empty());
+    CHECK(blk_ctx.wont_fit_calls > 0);
+    CHECK(blk_ctx.blocked_calls > 0);
+
+    // Brake with height-only callback (null wont_fit and blocked).
+    WorldCtx brake_ctx;
+    SplineWorld brake_world;
+    brake_world.ctx = &brake_ctx;
+    brake_world.height = height_fn;
+    Spline b;
+    b.brake(u, pose, 4, brake_world);
+    REQUIRE(b.nodes().size() == 7);
+    CHECK(brake_ctx.height_calls == 7);
+    for (const Node& node : b.nodes()) {
+        const f32 expected_y = 5.0f + 0.1f * node.position.x + 0.05f * node.position.z;
+        CHECK(std::fabs(node.position.y - expected_y) < 1e-5f);
+    }
+}

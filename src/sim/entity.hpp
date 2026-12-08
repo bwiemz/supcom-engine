@@ -208,7 +208,7 @@ public:
     void set_entity_id(EntityId id) { entity_id_ = id; }
 
     i32 army() const { return army_; }
-    void set_army(i32 a) { army_ = a; }
+    void set_army(i32 a);
 
     /// The committed transform (Moho's GetPosition, GetTransform).
     const Vector3& position() const { return position_; }
@@ -225,6 +225,20 @@ public:
     void set_orientation(const Quaternion& o);
     /// Moho's AdvanceCoords: the pending transform becomes the committed one.
     virtual void advance_coords();
+    /// Whether advance_coords() could change any state or notify the registry.
+    virtual bool needs_coord_advance() const;
+    bool in_dirty_coords() const { return in_dirty_coords_; }
+    void set_in_dirty_coords(bool dirty) { in_dirty_coords_ = dirty; }
+    void mark_coord_dirty();
+    // Transient blip/recon bookkeeping flags (rebuilt on StateIO::load in build_intel_grids).
+    bool has_blip_cache() const { return has_blip_cache_; }
+    void set_has_blip_cache(bool on) { has_blip_cache_ = on; }
+    bool in_dirty_blips() const { return in_dirty_blips_; }
+    void set_in_dirty_blips(bool on) { in_dirty_blips_ = on; }
+    bool has_recon_entry() const { return has_recon_entry_; }
+    void set_has_recon_entry(bool on) { has_recon_entry_ = on; }
+    bool recon_gone_queued() const { return recon_gone_queued_; }
+    void set_recon_gone_queued(bool on) { recon_gone_queued_ = on; }
     /// Moho's Warp: committed at once, with no move between the last and the current.
     void place_now() {
         advance_coords();
@@ -249,7 +263,7 @@ public:
     void set_fraction_complete(f32 f) { fraction_complete_ = f; }
 
     bool destroyed() const { return destroyed_; }
-    void mark_destroyed() { destroyed_ = true; }
+    void mark_destroyed();
 
     /// The script's OnDestroy has run (Moho calls it once, however the
     /// entity goes: script Destroy or engine removal).
@@ -264,7 +278,7 @@ public:
     const std::string& blueprint_id() const { return blueprint_id_; }
     /// The same, interned: what the world snapshot copies.
     InternedString interned_blueprint_id() const { return blueprint_id_; }
-    void set_blueprint_id(std::string_view id) { blueprint_id_ = InternedString(id); }
+    void set_blueprint_id(std::string_view id);
 
     int lua_table_ref() const { return lua_table_ref_; }
     void set_lua_table_ref(int ref) { lua_table_ref_ = ref; }
@@ -555,6 +569,11 @@ private:
     CellLink cell_link_;                 // the registry's CollisionCells'
     EntityRegistry* registry_ = nullptr; // back-pointer for auto grid update
     u64 registry_seq_ = 0;               // see registry_seq
+    bool in_dirty_coords_ = false;       // transient: queued in EntityRegistry::dirty_coords_
+    bool has_blip_cache_ = false;        // transient: present in SimState::blip_cache_
+    bool in_dirty_blips_ = false;        // transient: queued in EntityRegistry::dirty_blips_
+    bool has_recon_entry_ = false;       // transient: present in SimState recon/blip maps
+    bool recon_gone_queued_ = false;     // transient: already queued in gone_recon_entities_
     bool script_destroy_notified_ = false;
     bool script_owns_death_ = false;
     // CollisionBeam fields

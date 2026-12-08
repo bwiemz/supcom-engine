@@ -303,7 +303,7 @@ void StateIO::save(StateWriter& w, const EntityRegistry& reg) {
     // faf_exe_: the host's, as SimState's;
     // walking_: no walk is under way between ticks; unregister_hook_: the
     // sim's; grid_initialized_, grid_width_, grid_height_, prop_grid_width_,
-    // prop_grid_height_: the map's
+    // prop_grid_height_: the map's; line_colliders_: rebuilt from placed entities on load
 }
 
 void StateIO::load(StateReader& r, EntityRegistry& reg, SimState& sim) {
@@ -329,6 +329,17 @@ void StateIO::load(StateReader& r, EntityRegistry& reg, SimState& sim) {
         cell.clear();
     }
     reg.cells_.clear();
+    if (reg.grid_initialized_) {
+        const u32 lw = reg.line_colliders_.initialized()
+                           ? reg.line_colliders_.grid_width() * LineColliderGrid::CELL_SIZE
+                           : reg.grid_width_ * EntityRegistry::CELL_SIZE;
+        const u32 lh = reg.line_colliders_.initialized()
+                           ? reg.line_colliders_.grid_height() * LineColliderGrid::CELL_SIZE
+                           : reg.grid_height_ * EntityRegistry::CELL_SIZE;
+        reg.line_colliders_.init(lw, lh);
+    } else {
+        reg.line_colliders_.clear();
+    }
 
     const size_t n = r.size(64);
     for (size_t i = 0; i < n && r.ok(); ++i) {
@@ -397,6 +408,8 @@ void StateIO::load(StateReader& r, EntityRegistry& reg, SimState& sim) {
             placed.set_grid_cell(cx, cz);
             if (placed.is_prop()) {
                 reg.prop_cell_update(placed);
+            } else {
+                reg.line_colliders_.add_or_update(placed);
             }
         }
     }
@@ -653,6 +666,7 @@ void StateIO::load(StateReader& r, SimState& sim) {
     sim.sim_random_.state_ = r.u64v();
     sim.seed_ = r.u64v();
     sim.projectile_info_.clear(); // (the projectiles fill it again as they load)
+    clear_projectile_physics_cache();
     sim.prepare_move_cache_.clear();
     load(r, sim.entity_registry_, sim);
     sim.bounded_props_.clear();

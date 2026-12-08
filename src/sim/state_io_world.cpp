@@ -250,7 +250,10 @@ void StateIO::save(StateWriter& w, const ArmyBrain& a, const SimState& sim) {
     save_resource(w, a.economy_.mass);
     save_resource(w, a.economy_.energy);
     w.f64v(a.mass_efficiency_);
-    // requests_: empty between ticks
+    // requests_, econ_requests_scratch_: empty / transient scratch between ticks;
+    // SimState's tick_army_units_, rally_held_scratch_, recon_units_scratch_,
+    // recon_held_stamp_, gone_full_scan_mask_, blips_full_refresh_: transient per-tick scratch
+    // and recon/blip rebuild flags (reset in build_intel_grids on load)
     w.f64v(a.grant_ratios_.dual);
     w.f64v(a.grant_ratios_.single);
     w.b(a.grant_ratios_.mass_limits);
@@ -267,6 +270,8 @@ void StateIO::save(StateWriter& w, const ArmyBrain& a, const SimState& sim) {
     w.f64v(a.bank_mass_);
     w.f64v(a.bank_energy_);
     {
+        // dense_alliances_, dense_alliance_set_mask_, ally_mask_, enemy_mask_, neutral_mask_:
+        // derived from index_ and alliances_ (restored by sync_dense_alliances on load).
         std::vector<std::pair<i32, Alliance>> sorted(a.alliances_.begin(), a.alliances_.end());
         std::sort(sorted.begin(), sorted.end(),
                   [](const auto& x, const auto& y) { return x.first < y.first; });
@@ -373,6 +378,7 @@ void StateIO::load(StateReader& r, ArmyBrain& a, SimState& sim) {
         const i32 army = r.i32v();
         a.alliances_[army] = enum32<Alliance>(r);
     }
+    a.sync_dense_alliances();
     a.start_position_ = r.vec3();
     a.no_rush_offset_ = r.vec3();
     a.build_reservations_.clear();
