@@ -1837,6 +1837,12 @@ public:
     /// Whether this unit takes the stationary structure fast path (no motion/collision work).
     bool is_stationary_step_fast_path() const noexcept;
 
+    /// W7-S2 Phase B: Thread-local collector for deferred parallel disjoint pure manipulator ticks.
+    static void set_deferred_manip_sink(std::vector<Unit*>* sink) noexcept;
+    bool can_defer_pure_manipulators() const noexcept;
+    bool manipulators_deferred() const noexcept { return manipulators_deferred_; }
+    void run_deferred_pure_manipulators(f32 dt);
+
     /// Its height with its centre at (x, z), and `facing` tilted to the
     /// ground under its box; normalized unless `normalize` is false (with Moho
     /// pathing its motion normalizes once, in MoveTo).
@@ -3659,6 +3665,7 @@ private:
     bool silo_assist_renewed_ = false;
     bool teleporting_ = false;
     bool has_manual_fire_weapon_ = false; // transient: cached from weapons_ (rebuilt on StateIO::load)
+    bool manipulators_deferred_ = false; // transient: W7-S2 Phase B deferred pure manipulator tick
     bool ferry_leg_set_ = false;
     bool refuel_started_ = false;
     bool dock_repair_asked_ = false;
@@ -3761,6 +3768,16 @@ struct UnitStepPrepass {
     f32 air_look_height = 0.0f;
     bool has_air_near = false;
     f32 air_near_height = 0.0f;
+
+    // W7-S2 Phase B: Pure read-only kinematics prepass for coast_moho (applied serially).
+    bool has_coast_moho = false;
+    f32 coast_accel_mult = 1.0f;
+    EntityId coast_platform{};
+    Vector3 coast_next_vel{};
+    Vector3 coast_next_pos{};
+    Quaternion coast_next_ori{};
+    Vector3 coast_next_motion_pos{};
+    f32 coast_next_ground_speed = 0.0f;
 };
 
 } // namespace osc::sim

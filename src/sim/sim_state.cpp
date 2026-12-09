@@ -4319,6 +4319,47 @@ void SimState::update_entities() {
         });
     };
 
+    // W7-S2 Phase B: Deferred parallel disjoint pure manipulator batch (flushed before the first
+    // non-unit in `walk`, before `follow_parent` if a parent unit was deferred, and at end of walk).
+    thread_local std::vector<Unit*> deferred_manip_units;
+    deferred_manip_units.clear();
+    const bool enable_deferred_manips =
+        !force_serial_units_ && worker_pool().workers() > 0;
+    const auto flush_deferred_manips = [&]() {
+        if (deferred_manip_units.empty()) return;
+        const size_t n = deferred_manip_units.size();
+        Unit** const units_data = deferred_manip_units.data();
+        const f32 dt = static_cast<f32>(SECONDS_PER_TICK);
+        if (n >= 32 && enable_deferred_manips) {
+            PROFILE_ZONE("Sim::entities_manips_par");
+            worker_pool().parallel_for(n, 16, [units_data, dt](size_t lo, size_t hi) {
+                for (size_t k = lo; k < hi; ++k) {
+                    units_data[k]->run_deferred_pure_manipulators(dt);
+                }
+            });
+        } else {
+            for (size_t k = 0; k < n; ++k) {
+                units_data[k]->run_deferred_pure_manipulators(dt);
+            }
+        }
+        deferred_manip_units.clear();
+    };
+    struct DeferredManipGuard {
+        std::vector<Unit*>* sink = nullptr;
+        ~DeferredManipGuard() {
+            Unit::set_deferred_manip_sink(nullptr);
+            if (sink) {
+                for (Unit* u : *sink) {
+                    if (u) u->run_deferred_pure_manipulators(static_cast<f32>(SECONDS_PER_TICK));
+                }
+                sink->clear();
+            }
+        }
+    } deferred_manip_guard{&deferred_manip_units};
+    if (enable_deferred_manips) {
+        Unit::set_deferred_manip_sink(&deferred_manip_units);
+    }
+
     size_t last_step = 0;
     for (size_t i = 0; i < walk.size(); ++i) {
         const EntityId id = walk[i];
@@ -4349,11 +4390,20 @@ void SimState::update_entities() {
         }
         last_step = i;
         if (parent) {
+            if (parent->is_unit()) {
+                auto* pu = static_cast<Unit*>(parent);
+                if (pu->manipulators_deferred()) {
+                    pu->run_deferred_pure_manipulators(static_cast<f32>(SECONDS_PER_TICK));
+                }
+            }
             followed_.push_back({id, parent->entity_id(), e, parent, parent->pending_position(),
                                  parent->pending_orientation()});
             if (!e->is_collision_beam()) {
                 follow_parent(*e, *parent);
             }
+        }
+        if (!e->is_unit() && !deferred_manip_units.empty()) {
+            flush_deferred_manips();
         }
         if (profiling) {
             StepZone want = StepZone::Other;
@@ -4488,6 +4538,8 @@ void SimState::update_entities() {
             e->set_walk(next);
         }
     }
+    Unit::set_deferred_manip_sink(nullptr);
+    flush_deferred_manips();
     follow_destroy_epoch_ = entity_registry_.destroy_epoch();
     if (follow_cache_.size() > followed_.size() * 2 + 1024) {
         follow_cache_.clear();

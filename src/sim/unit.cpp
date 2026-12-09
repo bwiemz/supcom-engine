@@ -1673,6 +1673,7 @@ void Unit::bank_reclaim(ArmyBrain* army) {
 namespace {
 
 thread_local const Unit::StepPrepass* g_step_prepass = nullptr;
+thread_local std::vector<Unit*>* g_deferred_manip_sink = nullptr;
 
 inline bool unit_same_f32(f32 a, f32 b) noexcept {
     return std::bit_cast<u32>(a) == std::bit_cast<u32>(b);
@@ -1693,6 +1694,60 @@ void Unit::set_step_prepass(const StepPrepass* prepass) noexcept {
 
 const Unit::StepPrepass* Unit::active_step_prepass() noexcept {
     return g_step_prepass;
+}
+
+void Unit::set_deferred_manip_sink(std::vector<Unit*>* sink) noexcept {
+    g_deferred_manip_sink = sink;
+}
+
+bool Unit::can_defer_pure_manipulators() const noexcept {
+    if (manipulators_.empty() || dying_ || destroyed() || parent_entity_id() || transport_id() ||
+        layer_.kind() == UnitLayer::Seabed || has_builder_arm_ || has_collision_detector_ ||
+        has_slaver_ || has_always_active_pose_) {
+        return false;
+    }
+    for (const auto& m : manipulators_) {
+        if (m->is_destroyed() || m->has_waiting_thread()) return false;
+        const Manipulator::Kind k = m->kind();
+        if (k == Manipulator::Kind::BoneEntity || k == Manipulator::Kind::Thrust ||
+            k == Manipulator::Kind::Slaver || k == Manipulator::Kind::CollisionDetector) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void Unit::run_deferred_pure_manipulators(f32 dt) {
+    if (!manipulators_deferred_) return;
+    manipulators_deferred_ = false;
+    if (destroyed() || manipulators_.empty()) return;
+
+    bool suppress_mid_tick_pose = false;
+    if (can_defer_pose_ && has_aim_manipulator_) {
+        for (const auto& m : manipulators_) {
+            if (!m->is_destroyed() && m->kind() == Manipulator::Kind::Aim && m->enabled()) {
+                const auto* aim = static_cast<const AimManipulator*>(m.get());
+                if (!aim->builder_arm() && aim->has_target()) {
+                    ensure_pose();
+                    suppress_mid_tick_pose = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    in_manipulator_tick_ = suppress_mid_tick_pose;
+    for (size_t i = 0; i < manipulators_.size(); ++i) {
+        Manipulator* m = manipulators_[i].get();
+        const bool aims_straight = m->kind() == Manipulator::Kind::Aim &&
+                                   static_cast<const AimManipulator*>(m)->aims_straight_on_disable();
+        if (m->is_destroyed() || !(m->enabled() || aims_straight)) continue;
+        m->tick(dt);
+    }
+    in_manipulator_tick_ = false;
+    if (!can_defer_pose_) {
+        update_pose();
+    }
 }
 
 bool Unit::is_stationary_step_fast_path() const noexcept {
@@ -1753,6 +1808,33 @@ void Unit::compute_step_terrain_prepass(const map::Terrain* terrain, bool moho_p
             structure_cold_ ? structure_cold_->raised_platform_id : EntityId{};
         out.ground_stance_result =
             ground_stance(terrain, ppos.x, ppos.z, pori, out.ground_stance_normalize);
+    }
+
+    // W7-S2 Phase B: Pure read-only kinematics prepass for coast_moho (applied strictly serially).
+    if (moho_pathing && has_motion() && !is_air_unit() && !can_fly() && !is_hover() &&
+        !parent_entity_id() && !immobile_ && !is_stunned() && !navigator_.busy() &&
+        !turned_in_place_) {
+        const Vector3& v0 = motion_velocity_;
+        if (v0.x * v0.x + v0.y * v0.y + v0.z * v0.z >= 0.000001f) {
+            const Vector3 v = braked(v0);
+            Vector3 p = ppos;
+            p.x += v.x;
+            p.z += v.z;
+            const Vector3 mpos{p.x, p.y + v.y, p.z};
+            const f32 heading = quat_yaw(pori);
+            const f32 gspeed =
+                (v.x * osc::dmath::sin(heading) + v.z * osc::dmath::cos(heading)) * 10.0f;
+            const GroundStance stance = ground_stance(terrain, p.x, p.z, pori, false);
+            p.y = stance.y;
+            out.has_coast_moho = true;
+            out.coast_accel_mult = accel_mult_;
+            out.coast_platform = structure_cold_ ? structure_cold_->raised_platform_id : EntityId{};
+            out.coast_next_vel = v;
+            out.coast_next_pos = p;
+            out.coast_next_ori = stance.orientation;
+            out.coast_next_motion_pos = mpos;
+            out.coast_next_ground_speed = gspeed;
+        }
     }
 
     // Flying aircraft look_ahead_for_max_terrain probe for track_lift_ground.
@@ -4560,6 +4642,24 @@ bool Unit::coast_moho(const map::Terrain* terrain) {
         }
         return false;
     }
+    if (terrain && !is_hover()) {
+        if (const StepPrepass* pre = g_step_prepass;
+            pre && pre->unit == this && pre->has_coast_moho && pre->terrain_epoch &&
+            *pre->terrain_epoch == pre->snapshot_terrain_epoch && !turned_in_place_ &&
+            unit_same_f32(pre->coast_accel_mult, accel_mult_) &&
+            pre->coast_platform ==
+                (structure_cold_ ? structure_cold_->raised_platform_id : EntityId{}) &&
+            unit_same_vec3(pre->snapshot_motion_vel, v) &&
+            unit_same_vec3(pre->snapshot_pending_pos, pending_position()) &&
+            unit_same_quat(pre->snapshot_pending_ori, pending_orientation())) {
+            motion_velocity_ = pre->coast_next_vel;
+            motion_pos_ = pre->coast_next_motion_pos;
+            ground_speed_ = pre->coast_next_ground_speed;
+            set_position(pre->coast_next_pos);
+            set_orientation(pre->coast_next_ori);
+            return true;
+        }
+    }
     v = braked(v);
     motion_velocity_ = v;
     Vector3 p = pending_position();
@@ -5683,6 +5783,9 @@ void Unit::call_lua_method_with_entity(lua_State* L, const char* method_name,
 // ---------------------------------------------------------------------------
 
 Manipulator* Unit::add_manipulator(std::unique_ptr<Manipulator> m) {
+    if (manipulators_deferred_) {
+        run_deferred_pure_manipulators(static_cast<f32>(SimState::SECONDS_PER_TICK));
+    }
     if (can_defer_pose_) {
         ensure_pose();
     }
@@ -5796,6 +5899,7 @@ void detach_manipulator_table(lua_State* L, Manipulator& m) {
 } // namespace
 
 void Unit::release_manipulators(lua_State* L) {
+    manipulators_deferred_ = false;
     for (auto& m : manipulators_) detach_manipulator_table(L, *m);
     manipulators_.clear();
     pose_order_.clear();
@@ -5845,6 +5949,9 @@ void Unit::release_weapon_scripts(lua_State* L, bool run_on_destroy) {
 }
 
 void Unit::remove_manipulator(Manipulator* m) {
+    if (manipulators_deferred_) {
+        run_deferred_pure_manipulators(static_cast<f32>(SimState::SECONDS_PER_TICK));
+    }
     for (auto it = manipulators_.begin(); it != manipulators_.end(); ++it) {
         if (it->get() == m) {
             manipulators_.erase(it);
@@ -5969,6 +6076,14 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
         pose_order_dirty_ = false;
         pose_bone_data_ = bone_data();
         pose_state_.store(kPoseClean, std::memory_order_release);
+        return;
+    }
+
+    // W7-S2 Phase B: Defer pure, self-contained, non-Seabed manipulators to the post-unit-walk
+    // parallel batch (disjoint per-unit m->tick(dt) + !can_defer_pose_ update_pose()).
+    if (g_deferred_manip_sink && can_defer_pure_manipulators()) {
+        manipulators_deferred_ = true;
+        g_deferred_manip_sink->push_back(this);
         return;
     }
 
