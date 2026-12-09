@@ -907,8 +907,10 @@ TEST_CASE("Separable 1D TerrainCapsCache::fill_rect and footprint_fits_at match 
                             REQUIRE(cache.lookup(fp, terrain, x, z) == map_caps(fp, terrain, x, z));
                         }
                     }
-                    const f32 wx = static_cast<f32>(mw / 2) + 0.5f;
-                    const f32 wz = static_cast<f32>(mh / 2) + 0.5f;
+                    const u32 mid_x = mw / 2;
+                    const u32 mid_z = mh / 2;
+                    const f32 wx = static_cast<f32>(mid_x) + 0.5f;
+                    const f32 wz = static_cast<f32>(mid_z) + 0.5f;
                     const auto r = footprint_rect(fp, wx, wz);
                     REQUIRE(cache.footprint_fits_at(fp, terrain, grid, wx, wz) ==
                             footprint_fits(fp, terrain, grid, r.x0, r.z0));
