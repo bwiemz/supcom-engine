@@ -1153,18 +1153,19 @@ static void Arith (lua_State *L, StkId ra,
             } \
           } \
           if (_idx >= 0) { \
+            int _found = 0; \
             while (_idx < _h->sizearray) { \
               if (!ttisnil(&_h->array[_idx])) { \
                 int _j; \
                 setnvalue(ra + 2, cast(lua_Number, _idx + 1)); \
                 if (nvar >= 2) setobj2s(ra + 3, &_h->array[_idx]); \
                 for (_j = 2; _j < nvar; _j++) setnilvalue(ra + 2 + _j); \
-                dojump(pc, GETARG_sBx(*pc) + 1); \
-                VMNEXT(); \
+                _found = 1; \
+                break; \
               } \
               _idx++; \
             } \
-            if (_h->lsizenode > 0) { \
+            if (!_found && _h->lsizenode > 0) { \
               int _nsize = sizenode(_h); \
               int _hi; \
               for (_hi = 0; _hi < _nsize; _hi++) { \
@@ -1174,17 +1175,19 @@ static void Arith (lua_State *L, StkId ra,
                   setobj2s(ra + 2, gkey(_n)); \
                   if (nvar >= 2) setobj2s(ra + 3, gval(_n)); \
                   for (_j = 2; _j < nvar; _j++) setnilvalue(ra + 2 + _j); \
-                  dojump(pc, GETARG_sBx(*pc) + 1); \
-                  VMNEXT(); \
+                  _found = 1; \
+                  break; \
                 } \
               } \
             } \
-            { \
+            if (_found) { \
+              dojump(pc, GETARG_sBx(*pc) + 1); \
+            } else { \
               int _j; \
               for (_j = 0; _j < nvar; _j++) setnilvalue(ra + 2 + _j); \
               pc++; \
-              VMNEXT(); \
             } \
+            VMNEXT(); \
           } \
           setobjs2s(cb, ra + 2); \
           if (luaH_next(L, _h, cb)) { \
@@ -1277,7 +1280,8 @@ static void Arith (lua_State *L, StkId ra,
 
 
 #define VM_SW_CASE(op)       case op:
-#define VM_SW_NEXT()         break
+#define VM_SW_FAST_NEXT()    goto fast_entry
+#define VM_SW_HOOKED_NEXT()  goto hooked_loop
 #define VM_HOOKED_SYNC()     do { base = L->base; } while (0)
 #define VM_FAST_SYNC()       do { \
                                base = L->base; \
@@ -1285,7 +1289,7 @@ static void Arith (lua_State *L, StkId ra,
                                  goto hooked_loop; \
                              } while (0)
 
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(OSC_NO_COMPUTED_GOTO)
 #define VM_CG_CASE(op)       L_##op:
 #define VM_CG_NEXT()         do { \
                                i = *pc++; \
@@ -1301,7 +1305,7 @@ StkId luaV_execute (lua_State *L) {
   const Instruction *pc;
   StkId base, ra;
   Instruction i;
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(OSC_NO_COMPUTED_GOTO)
   static const void *const fast_dispatch[NUM_OPCODES] = {
     &&L_OP_MOVE, &&L_OP_LOADK, &&L_OP_LOADBOOL, &&L_OP_LOADNIL,
     &&L_OP_GETUPVAL, &&L_OP_GETGLOBAL, &&L_OP_GETTABLE, &&L_OP_SETGLOBAL,
@@ -1338,7 +1342,7 @@ StkId luaV_execute (lua_State *L) {
     goto hooked_loop;
 
  fast_entry:
-#if defined(__GNUC__) || defined(__clang__)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(OSC_NO_COMPUTED_GOTO)
   VM_CG_NEXT();
   OSC_VM_OPCODES(VM_CG_CASE, VM_CG_NEXT, VM_FAST_SYNC)
 #else
@@ -1352,7 +1356,7 @@ StkId luaV_execute (lua_State *L) {
          GET_OPCODE(i) == OP_CALL ||   GET_OPCODE(i) == OP_TAILCALL ||
          GET_OPCODE(i) == OP_RETURN || GET_OPCODE(i) == OP_SETLISTO);
     switch (GET_OPCODE(i)) {
-      OSC_VM_OPCODES(VM_SW_CASE, VM_SW_NEXT, VM_FAST_SYNC)
+      OSC_VM_OPCODES(VM_SW_CASE, VM_SW_FAST_NEXT, VM_FAST_SYNC)
     }
   }
 #endif
@@ -1381,7 +1385,7 @@ StkId luaV_execute (lua_State *L) {
          GET_OPCODE(i) == OP_CALL ||   GET_OPCODE(i) == OP_TAILCALL ||
          GET_OPCODE(i) == OP_RETURN || GET_OPCODE(i) == OP_SETLISTO);
     switch (GET_OPCODE(i)) {
-      OSC_VM_OPCODES(VM_SW_CASE, VM_SW_NEXT, VM_HOOKED_SYNC)
+      OSC_VM_OPCODES(VM_SW_CASE, VM_SW_HOOKED_NEXT, VM_HOOKED_SYNC)
     }
   }
 }

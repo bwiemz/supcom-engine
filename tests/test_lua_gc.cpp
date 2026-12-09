@@ -1836,3 +1836,57 @@ TEST_CASE("VM hot-opcode fast paths preserve call/return/settable/gettable/tforl
     INFO(err);
     REQUIRE(err.empty());
 }
+
+TEST_CASE("OP_TFORLOOP switch-dispatch under LUA_MASKCOUNT hook terminates cleanly",
+          "[lua_gc][lua]") {
+    Lua lua;
+    lua_State* L = lua.L;
+
+    // Force luaV_execute() into hooked_loop (switch-based dispatch, matching MSVC's
+    // non-computed-goto loop) and abort if any loop ever runs away.
+    static int hook_hits = 0;
+    hook_hits = 0;
+    lua_sethook(
+        L,
+        [](lua_State* hl, lua_Debug*) {
+            if (++hook_hits > 10000) {
+                luaL_error(hl, "OP_TFORLOOP hook iteration limit exceeded");
+            }
+        },
+        LUA_MASKCOUNT, 100);
+
+    const std::string err = lua.run(R"(
+        -- Exact Lua 5.0 bare-table OP_TFORPREP/OP_TFORLOOP pattern from BuildRuleHarness
+        local seen = {}
+        local n_bare = 0
+        for _, id in {'a', 'b'} do
+            n_bare = n_bare + 1
+            seen[id] = true
+        end
+        assert(n_bare == 2 and seen.a and seen.b)
+
+        -- Dense array via pairs()
+        local dense = { 5, 6, 7, 8 }
+        local dsum, dcnt = 0, 0
+        for i, v in pairs(dense) do
+            dcnt = dcnt + 1
+            dsum = dsum + i * v
+        end
+        assert(dcnt == 4 and dsum == 1*5 + 2*6 + 3*7 + 4*8)
+
+        -- Mixed array + sparse holes + hash entries via pairs()
+        local mix = { 10, nil, 30, 40 }
+        mix.x = 100
+        mix.y = 200
+        local mcnt, msum = 0, 0
+        for _, v in pairs(mix) do
+            mcnt = mcnt + 1
+            msum = msum + v
+        end
+        assert(mcnt == 5 and msum == 380)
+    )");
+    lua_sethook(L, nullptr, 0, 0);
+    INFO(err);
+    REQUIRE(err.empty());
+    CHECK(hook_hits > 0);
+}
