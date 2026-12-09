@@ -318,10 +318,12 @@ public:
         bool needs_pose_epoch = false;
         bool has_can_fire = false;
         bool can_fire_result = false;
+        EntityId can_fire_target{};
         bool has_aim = false;
         bool aim_has_elev = false;
         bool aim_unsolved = false;
         bool aim_is_ground = false;
+        i32 aim_spot = -2;
         EntityId aim_target_id{};
         Vector3 aim_ground{};
         Vector3 aim_at{};

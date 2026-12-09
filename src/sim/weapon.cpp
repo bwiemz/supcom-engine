@@ -317,6 +317,8 @@ u64 Weapon::query_digest() const {
     h = mix_u64(h, std::bit_cast<u32>(tracking_radius));
     h = mix_u64(h, std::bit_cast<u32>(heading_arc_center));
     h = mix_u64(h, std::bit_cast<u32>(heading_arc_range));
+    h = mix_u64(h, std::bit_cast<u32>(muzzle_velocity));
+    h = mix_u64(h, std::bit_cast<u32>(muzzle_velocity_reduce_distance));
     const u64 flags =
         static_cast<u64>(fire_target_layer_caps) | (static_cast<u64>(enabled) << 8) |
         (static_cast<u64>(ignore_if_disabled) << 9) |
@@ -324,7 +326,10 @@ u64 Weapon::query_digest() const {
         (static_cast<u64>(targets_projectiles) << 12) |
         (static_cast<u64>(above_water_targets_only) << 13) |
         (static_cast<u64>(below_water_targets_only) << 14) | (static_cast<u64>(turreted) << 15) |
-        (static_cast<u64>(slaved_to_body) << 16) |
+        (static_cast<u64>(slaved_to_body) << 16) | (static_cast<u64>(lead_target) << 17) |
+        (static_cast<u64>(need_compute_bomb_drop) << 18) |
+        (static_cast<u64>(above_water_fire_only) << 19) |
+        (static_cast<u64>(static_cast<u8>(ballistic_arc)) << 20) |
         (static_cast<u64>(static_cast<u32>(aim_bone)) << 32);
     h = mix_u64(h, flags);
     h = mix_u64(h, blacklist.size());
@@ -391,8 +396,7 @@ bool Weapon::can_fire(const Unit& owner, const EntityRegistry& registry,
         for (size_t i = 0; i < plan->count; ++i) {
             const SpeculativeTarget& entry = plan->entries[i];
             if (entry.weapon == this && entry.has_can_fire &&
-                entry.assumed_current_target == target_entity_id &&
-                entry.query_digest == query_digest()) {
+                entry.can_fire_target == target_entity_id && entry.query_digest == query_digest()) {
                 return entry.can_fire_result;
             }
         }
@@ -1315,6 +1319,7 @@ size_t Weapon::speculate_unit_targets(const Unit& owner, const EntityRegistry& r
         if (w.target_entity_id && !w.counted_projectile && !w.targets_projectiles &&
             w.fire_clock <= 1) {
             rec.has_can_fire = true;
+            rec.can_fire_target = w.target_entity_id;
             rec.can_fire_result = w.can_fire(owner, registry, sim);
             any_work = true;
         }
@@ -1445,8 +1450,11 @@ size_t Weapon::speculate_unit_targets(const Unit& owner, const EntityRegistry& r
         }
 
         // 3. Precompute read-only aim math for weapons with an aim manipulator and a known target.
+        // Require predicted_target == w.target_entity_id as well as w.aim_spot_target so
+        // w.current_aim_spot() matches the post-acquire aim spot bit-for-bit.
         if (owner_has_aim && (predicted_target || predicted_ground) &&
-            (!predicted_target || predicted_target == w.aim_spot_target)) {
+            (!predicted_target ||
+             (predicted_target == w.target_entity_id && predicted_target == w.aim_spot_target))) {
             const Entity* aim_target = predicted_target ? registry.find(predicted_target) : nullptr;
             if (aim_target || predicted_ground) {
                 const i32 bone = w.resolve_muzzle_bone(owner);
@@ -1467,6 +1475,7 @@ size_t Weapon::speculate_unit_targets(const Unit& owner, const EntityRegistry& r
                 const f32 dist = std::sqrt(dx * dx + dz * dz);
                 rec.has_aim = true;
                 rec.aim_target_id = predicted_target;
+                rec.aim_spot = aim_target ? w.current_aim_spot() : -1;
                 rec.aim_is_ground = !aim_target && predicted_ground;
                 rec.aim_ground = predicted_ground_pos;
                 rec.aim_at = at;
@@ -1799,6 +1808,7 @@ void Weapon::update_aim_impl(Unit& owner, EntityRegistry& /*registry*/, lua_Stat
                 const SpeculativeTarget& entry = plan->entries[i];
                 if (entry.weapon == this && entry.has_aim &&
                     entry.aim_target_id == (target ? target_entity_id : EntityId{}) &&
+                    entry.aim_spot == (target ? current_aim_spot() : -1) &&
                     entry.aim_is_ground == (!target && has_ground_target) &&
                     (!entry.aim_is_ground || (entry.aim_ground.x == ground_target.x &&
                                               entry.aim_ground.y == ground_target.y &&

@@ -791,6 +791,10 @@ void Unit::on_layer_changed() {
         s->bump_target_world_epoch();
         s->note_proj_collider_changed(*this);
         s->bump_intel_world_epoch();
+        s->bump_unit_step_world_epoch();
+        if (s->path_speculator_active()) {
+            s->note_path_blocker_entity(*this);
+        }
     }
 }
 
@@ -1721,9 +1725,9 @@ void Unit::set_deferred_manip_sink(std::vector<Unit*>* sink) noexcept {
 }
 
 bool Unit::can_defer_pure_manipulators() const noexcept {
-    if (manipulators_.empty() || dying_ || destroyed() || parent_entity_id() || transport_id() ||
-        layer_.kind() == UnitLayer::Seabed || has_builder_arm_ || has_collision_detector_ ||
-        has_slaver_ || has_always_active_pose_) {
+    if (manipulators_.empty() || dying_ || destroyed() || parent_entity_id() ||
+        !children().empty() || transport_id() || layer_.kind() == UnitLayer::Seabed ||
+        has_builder_arm_ || has_collision_detector_ || has_slaver_ || has_always_active_pose_) {
         return false;
     }
     for (const auto& m : manipulators_) {
@@ -1742,21 +1746,19 @@ void Unit::run_deferred_pure_manipulators(f32 dt) {
     manipulators_deferred_ = false;
     if (destroyed() || manipulators_.empty()) return;
 
-    bool suppress_mid_tick_pose = false;
     if (can_defer_pose_ && has_aim_manipulator_) {
         for (const auto& m : manipulators_) {
             if (!m->is_destroyed() && m->kind() == Manipulator::Kind::Aim && m->enabled()) {
                 const auto* aim = static_cast<const AimManipulator*>(m.get());
                 if (!aim->builder_arm() && aim->has_target()) {
                     ensure_pose();
-                    suppress_mid_tick_pose = true;
                     break;
                 }
             }
         }
     }
 
-    in_manipulator_tick_ = suppress_mid_tick_pose;
+    in_manipulator_tick_ = true;
     for (size_t i = 0; i < manipulators_.size(); ++i) {
         Manipulator* m = manipulators_[i].get();
         const bool aims_straight =
@@ -1766,6 +1768,9 @@ void Unit::run_deferred_pure_manipulators(f32 dt) {
         m->tick(dt);
     }
     in_manipulator_tick_ = false;
+    if (pose_state_.load(std::memory_order_acquire) == kPosePendingNextTick) {
+        pose_state_.store(kPoseDirty, std::memory_order_release);
+    }
     if (!can_defer_pose_) {
         update_pose();
     }
@@ -5801,7 +5806,7 @@ Manipulator* Unit::add_manipulator(std::unique_ptr<Manipulator> m) {
     if (manipulators_deferred_) {
         run_deferred_pure_manipulators(static_cast<f32>(SimState::SECONDS_PER_TICK));
     }
-    if (can_defer_pose_) {
+    if (can_defer_pose_ && !in_manipulator_tick_) {
         ensure_pose();
     }
     m->set_owner(this);
@@ -5809,7 +5814,9 @@ Manipulator* Unit::add_manipulator(std::unique_ptr<Manipulator> m) {
     manipulators_.push_back(std::move(m));
     rebuild_manipulator_flags();
     pose_order_dirty_ = true;
-    pose_state_.store(kPoseDirty, std::memory_order_release);
+    pose_state_.store((!in_manipulator_tick_ && can_defer_pose_) ? kPosePendingNextTick
+                                                                 : kPoseDirty,
+                      std::memory_order_release);
     return raw;
 }
 
@@ -5965,13 +5972,16 @@ void Unit::remove_manipulator(Manipulator* m) {
     }
     for (auto it = manipulators_.begin(); it != manipulators_.end(); ++it) {
         if (it->get() == m) {
+            if (can_defer_pose_ && !in_manipulator_tick_) ensure_pose();
             manipulators_.erase(it);
             if (manipulators_.empty()) {
                 pose_order_.clear();
             }
             rebuild_manipulator_flags();
             pose_order_dirty_ = true;
-            pose_state_.store(kPoseDirty, std::memory_order_release);
+            pose_state_.store((!in_manipulator_tick_ && can_defer_pose_) ? kPosePendingNextTick
+                                                                         : kPoseDirty,
+                              std::memory_order_release);
             return;
         }
     }
@@ -6098,18 +6108,22 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
         return;
     }
 
-    // If any enabled AimManipulator is actively tracking a target while pose was deferred from
-    // the previous tick, materialize the exact T-1 pose BEFORE any manipulator ticks this tick,
-    // and suppress mid-loop re-materialization so later manipulators in the same tick see the
-    // exact T-1 pose (matching Moho's post-tick UpdatePose timing).
-    bool suppress_mid_tick_pose = false;
-    if (can_defer_pose_ && has_aim_manipulator_) {
+    // If any enabled AimManipulator is actively tracking a target or any manipulator may wake a
+    // waiting Lua thread while pose was deferred from T-1, materialize the exact T-1 pose BEFORE
+    // any manipulator ticks this tick, and suppress mid-loop re-materialization so later
+    // manipulators and resumed threads see the exact T-1 pose (matching Moho's post-tick
+    // UpdatePose timing).
+    if (can_defer_pose_) {
         for (const auto& m : manipulators_) {
-            if (!m->is_destroyed() && m->kind() == Manipulator::Kind::Aim && m->enabled()) {
+            if (m->is_destroyed()) continue;
+            if (m->has_waiting_thread()) {
+                ensure_pose();
+                break;
+            }
+            if (has_aim_manipulator_ && m->kind() == Manipulator::Kind::Aim && m->enabled()) {
                 const auto* aim = static_cast<const AimManipulator*>(m.get());
                 if (!aim->builder_arm() && aim->has_target()) {
                     ensure_pose();
-                    suppress_mid_tick_pose = true;
                     break;
                 }
             }
@@ -6118,7 +6132,7 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
 
     // By index: a tick may wake script threads, and nothing here may assume
     // the vector is left untouched.
-    in_manipulator_tick_ = suppress_mid_tick_pose;
+    in_manipulator_tick_ = true;
     for (size_t i = 0; i < manipulators_.size(); ++i) {
         Manipulator* m = manipulators_[i].get();
         if (m->is_destroyed() || !(m->enabled() || aims_straight_while_disabled(*m))) continue;
@@ -6145,6 +6159,8 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
         }
         rebuild_manipulator_flags();
         pose_order_dirty_ = true;
+        pose_state_.store(kPoseDirty, std::memory_order_release);
+    } else if (pose_state_.load(std::memory_order_acquire) == kPosePendingNextTick) {
         pose_state_.store(kPoseDirty, std::memory_order_release);
     }
     if (!can_defer_pose_) {
@@ -6270,7 +6286,7 @@ bool Unit::bone_affected_by_deferred_pose(i32 bone) const {
 void Unit::ensure_pose() const {
     if (!can_defer_pose_) return;
     u8 st = pose_state_.load(std::memory_order_acquire);
-    if (st == kPoseClean) return;
+    if (st == kPoseClean || st == kPosePendingNextTick) return;
     for (;;) {
         if (st == kPoseDirty) {
             if (pose_state_.compare_exchange_strong(st, kPoseComputing, std::memory_order_acq_rel,
@@ -6428,7 +6444,7 @@ BonePose Unit::bone_pose(i32 bone) const {
     const BoneData* bd = bone_data();
     if (!bd || !bd->is_valid(bone)) return {};
     if (can_defer_pose_ && !in_manipulator_tick_ &&
-        pose_state_.load(std::memory_order_acquire) != kPoseClean) {
+        pose_state_.load(std::memory_order_acquire) == kPoseDirty) {
         if (bone_affected_by_deferred_pose(bone)) {
             ensure_pose();
         } else {
@@ -6479,7 +6495,7 @@ BonePose Unit::bone_world_transform(i32 bone) const {
 BonePose Unit::posed_bone(const BoneData& bd, i32 bone) const {
     bool use_posed = true;
     if (can_defer_pose_ && !in_manipulator_tick_ &&
-        pose_state_.load(std::memory_order_acquire) != kPoseClean) {
+        pose_state_.load(std::memory_order_acquire) == kPoseDirty) {
         if (bone_affected_by_deferred_pose(bone)) {
             ensure_pose();
         } else {

@@ -695,6 +695,7 @@ public:
         is_being_built_ = b;
         ++owner_weapon_epoch_;
         note_target_world_changed();
+        note_unit_step_and_blocker_changed();
     }
     bool producing() const {
         return economy_ && economy_->production_active && !is_being_built_ && !dying_;
@@ -1602,6 +1603,7 @@ public:
         ++owner_weapon_epoch_;
         note_target_world_changed();
         note_proj_world_changed();
+        note_unit_step_and_blocker_changed();
     }
     bool is_loaded() const { return static_cast<bool>(transport_id_); }
 
@@ -2442,9 +2444,10 @@ public:
     // Animated bone matrices (computed lazily on demand / snapshot capture from pose_)
     /// Lock-free universal deferred-pose materialization (thread-safe for concurrent readers).
     void ensure_pose() const;
+    bool in_manipulator_tick() const noexcept { return in_manipulator_tick_; }
     u32 pose_serial() const { return pose_serial_; }
     bool is_bone_pose_dirty(i32 bone) const {
-        return can_defer_pose_ && pose_state_.load(std::memory_order_acquire) != kPoseClean &&
+        return can_defer_pose_ && pose_state_.load(std::memory_order_acquire) == kPoseDirty &&
                bone_affected_by_deferred_pose(bone);
     }
     const std::vector<BonePose>& pose() const {
@@ -2466,13 +2469,17 @@ public:
     void remove_manipulator(Manipulator* m);
     void tick_manipulators(f32 dt, lua_State* L);
     void mark_pose_dirty() {
-        pose_state_.store(kPoseDirty, std::memory_order_release);
+        const u8 next =
+            (!in_manipulator_tick_ && can_defer_pose_) ? kPosePendingNextTick : kPoseDirty;
+        pose_state_.store(next, std::memory_order_release);
         ++owner_pose_epoch_;
         if (layer_.kind() == UnitLayer::Seabed) note_target_world_changed();
     }
     void mark_pose_order_dirty() {
         pose_order_dirty_ = true;
-        pose_state_.store(kPoseDirty, std::memory_order_release);
+        const u8 next =
+            (!in_manipulator_tick_ && can_defer_pose_) ? kPosePendingNextTick : kPoseDirty;
+        pose_state_.store(next, std::memory_order_release);
         ++owner_pose_epoch_;
     }
     void rebuild_manipulator_flags();
@@ -3690,6 +3697,7 @@ private:
     static constexpr u8 kPoseClean = 0;
     static constexpr u8 kPoseDirty = 1;
     static constexpr u8 kPoseComputing = 2;
+    static constexpr u8 kPosePendingNextTick = 3;
     mutable std::atomic<u8> pose_state_{kPoseDirty};
     mutable bool pose_order_dirty_ = true;
     bool has_builder_arm_ = false;

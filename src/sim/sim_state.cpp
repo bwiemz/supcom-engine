@@ -1004,23 +1004,6 @@ Entity* SimState::attach_parent(const Entity& e) const {
     return id ? entity_registry_.find(id) : nullptr;
 }
 
-namespace {
-
-bool bits_eq_v3(const Vector3& a, const Vector3& b) noexcept {
-    return std::bit_cast<u32>(a.x) == std::bit_cast<u32>(b.x) &&
-           std::bit_cast<u32>(a.y) == std::bit_cast<u32>(b.y) &&
-           std::bit_cast<u32>(a.z) == std::bit_cast<u32>(b.z);
-}
-
-bool bits_eq_q(const Quaternion& a, const Quaternion& b) noexcept {
-    return std::bit_cast<u32>(a.x) == std::bit_cast<u32>(b.x) &&
-           std::bit_cast<u32>(a.y) == std::bit_cast<u32>(b.y) &&
-           std::bit_cast<u32>(a.z) == std::bit_cast<u32>(b.z) &&
-           std::bit_cast<u32>(a.w) == std::bit_cast<u32>(b.w);
-}
-
-} // namespace
-
 void SimState::follow_parent(Entity& e, const Entity& parent) {
     if (e.is_unit() && static_cast<const Unit&>(e).transport_id()) {
         if (parent.is_unit()) {
@@ -1028,37 +1011,11 @@ void SimState::follow_parent(Entity& e, const Entity& parent) {
         }
         return;
     }
-    const i32 pbone = e.parent_bone();
-    const i32 abone = e.attached_bone();
-    const Vector3 poff = e.parent_offset();
-    const Vector3 ppos = parent.pending_position();
-    const Quaternion prot = parent.pending_orientation();
-    const BoneData* pbones = parent.bone_data();
-    const BoneData* cbones = e.bone_data();
-    const auto* parent_unit = parent.is_unit() ? static_cast<const Unit*>(&parent) : nullptr;
-    const bool parent_pose_dirty = parent_unit && parent_unit->is_bone_pose_dirty(pbone);
-    const u32 pserial = parent_unit ? parent_unit->pose_serial() : 0u;
-
-    auto& entry = follow_cache_[e.entity_id()];
-    if (!parent_pose_dirty && entry.parent_id == parent.entity_id() && entry.parent_bone == pbone &&
-        entry.attached_bone == abone && entry.parent_bones == pbones &&
-        entry.child_bones == cbones && entry.parent_pose_serial == pserial &&
-        bits_eq_v3(entry.parent_offset, poff) && bits_eq_v3(entry.parent_pos, ppos) &&
-        bits_eq_q(entry.parent_rot, prot) && bits_eq_v3(e.pending_position(), entry.out_pos) &&
-        bits_eq_v3(e.position(), entry.out_pos) &&
-        bits_eq_q(e.pending_orientation(), entry.out_rot) &&
-        bits_eq_q(e.orientation(), entry.out_rot)) {
-        if (e.followed_parent_snap() != parent.snap_serial()) {
-            e.note_snap();
-            e.set_followed_parent_snap(parent.snap_serial());
-        }
-        return;
-    }
-
     // Moho's CalculateAttachedTransform (M211k); a unit's own bone is taken as its origin.
-    const BonePose own = e.is_unit() ? BonePose{} : e.bone_local_transform(abone);
+    const BonePose own = e.is_unit() ? BonePose{} : e.bone_local_transform(e.attached_bone());
     const BonePose at =
-        attached_moho(own, compose_moho({poff, Quaternion{}}, parent.bone_world_transform(pbone)));
+        attached_moho(own, compose_moho({e.parent_offset(), Quaternion{}},
+                                        parent.bone_world_transform(e.parent_bone())));
     e.set_position(at.position);
     e.set_orientation(at.rotation);
     // Attaching is a jump, and so is following a parent that jumped since: the renderer pops it.
@@ -1066,17 +1023,6 @@ void SimState::follow_parent(Entity& e, const Entity& parent) {
         e.note_snap();
         e.set_followed_parent_snap(parent.snap_serial());
     }
-    entry.parent_id = parent.entity_id();
-    entry.parent_bones = pbones;
-    entry.child_bones = cbones;
-    entry.parent_bone = pbone;
-    entry.attached_bone = abone;
-    entry.parent_pose_serial = parent_unit ? parent_unit->pose_serial() : 0u;
-    entry.parent_offset = poff;
-    entry.parent_pos = ppos;
-    entry.parent_rot = prot;
-    entry.out_pos = at.position;
-    entry.out_rot = at.rotation;
 }
 
 void SimState::refollow_attached() {
@@ -4651,9 +4597,6 @@ void SimState::update_entities() {
     Unit::set_deferred_manip_sink(nullptr);
     flush_deferred_manips();
     follow_destroy_epoch_ = entity_registry_.destroy_epoch();
-    if (follow_cache_.size() > followed_.size() * 2 + 1024) {
-        follow_cache_.clear();
-    }
     zone_guard.clear();
     walk.swap(walked_scratch);
     walked_scratch.clear();
