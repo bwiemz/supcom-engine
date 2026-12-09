@@ -2172,9 +2172,7 @@ public:
     void set_air_class(bool air_class) { air_class_ = air_class; }
     bool air_class() const { return air_class_; }
     /// A staging platform's refuelling and repair (M206r).
-    void set_staging_rules(const StagingRules& rules) {
-        ensure_air_flight().staging_rules = rules;
-    }
+    void set_staging_rules(const StagingRules& rules) { ensure_air_flight().staging_rules = rules; }
     const AirCombatRules& air_combat_rules() const {
         static const AirCombatRules kDefault{};
         return air_flight_ ? air_flight_->air_combat_rules : kDefault;
@@ -3664,7 +3662,8 @@ private:
     bool build_repairs_ = false;
     bool silo_assist_renewed_ = false;
     bool teleporting_ = false;
-    bool has_manual_fire_weapon_ = false; // transient: cached from weapons_ (rebuilt on StateIO::load)
+    bool has_manual_fire_weapon_ =
+        false; // transient: cached from weapons_ (rebuilt on StateIO::load)
     bool manipulators_deferred_ = false; // transient: W7-S2 Phase B deferred pure manipulator tick
     bool ferry_leg_set_ = false;
     bool refuel_started_ = false;

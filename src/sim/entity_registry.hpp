@@ -198,7 +198,8 @@ public:
     void note_unit_armed(Unit& unit) const;
 
     /// Live units that have an allocated `UnitEconomy` sidecar, globally and per-army, in
-    /// canonical registration order (skips combat units without economy in econ_zero/update_economy).
+    /// canonical registration order (skips combat units without economy in
+    /// econ_zero/update_economy).
     const std::vector<Unit*>& econ_units() const;
     const std::vector<Unit*>& econ_army_units(i32 army) const;
     void note_unit_has_economy(Unit& unit) const;
@@ -970,10 +971,9 @@ private:
     mutable bool army_units_dirty_ = false;
     mutable std::array<f32, kIndexedArmies> army_unit_cost_total_{};
     mutable std::array<bool, kIndexedArmies> army_unit_cost_dirty_{
-        true, true, true, true, true, true, true, true,
-        true, true, true, true, true, true, true, true,
-        true, true, true, true, true, true, true, true,
-        true, true, true, true, true, true, true, true};
+        true, true, true, true, true, true, true, true, true, true, true,
+        true, true, true, true, true, true, true, true, true, true, true,
+        true, true, true, true, true, true, true, true, true, true};
     mutable std::unordered_map<u32, u32> live_queue_command_refs_;
     mutable bool live_queue_command_refs_dirty_ = false;
     mutable std::vector<Unit*> rally_units_;

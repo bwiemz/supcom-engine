@@ -383,20 +383,20 @@ std::optional<Vector3> Weapon::target_point(const EntityRegistry& registry) cons
 
 bool Weapon::can_fire(const Unit& owner, const EntityRegistry& registry,
                       const SimState* sim) const {
-        if (const SpeculativePlan* plan = g_speculative_plan;
-            plan && plan->world_epoch && *plan->world_epoch == plan->snapshot_world_epoch &&
-            owner.owner_weapon_epoch() == plan->snapshot_owner_epoch &&
-            owner.owner_pose_epoch() == plan->snapshot_pose_epoch && target_entity_id &&
-            !counted_projectile && !targets_projectiles) {
-            for (size_t i = 0; i < plan->count; ++i) {
-                const SpeculativeTarget& entry = plan->entries[i];
-                if (entry.weapon == this && entry.has_can_fire &&
-                    entry.assumed_current_target == target_entity_id &&
-                    entry.query_digest == query_digest()) {
-                    return entry.can_fire_result;
-                }
+    if (const SpeculativePlan* plan = g_speculative_plan;
+        plan && plan->world_epoch && *plan->world_epoch == plan->snapshot_world_epoch &&
+        owner.owner_weapon_epoch() == plan->snapshot_owner_epoch &&
+        owner.owner_pose_epoch() == plan->snapshot_pose_epoch && target_entity_id &&
+        !counted_projectile && !targets_projectiles) {
+        for (size_t i = 0; i < plan->count; ++i) {
+            const SpeculativeTarget& entry = plan->entries[i];
+            if (entry.weapon == this && entry.has_can_fire &&
+                entry.assumed_current_target == target_entity_id &&
+                entry.query_digest == query_digest()) {
+                return entry.can_fire_result;
             }
         }
+    }
     if (!enabled || !has_target() || owner.busy() || owner.is_stunned()) return false;
     // Moho's CanFire: an aircraft (Air.CanFly, which every RULEUMT_Air unit
     // has) fires only on the Air layer, landed or not; a unit that unpacks to
@@ -1420,10 +1420,9 @@ size_t Weapon::speculate_unit_targets(const Unit& owner, const EntityRegistry& r
                         return w.passes_enemy_filters(owner, static_cast<const Unit&>(e), sim,
                                                       registry, ignore_blacklist);
                     };
-                    registry.units_in_radius_for_armies_into(owner.position().x, owner.position().z,
-                                                             reach, enemy_mask,
-                                                             /*include_overflow=*/true, candidates,
-                                                             keep);
+                    registry.units_in_radius_for_armies_into(
+                        owner.position().x, owner.position().z, reach, enemy_mask,
+                        /*include_overflow=*/true, candidates, keep);
                     EntityId best_id{};
                     if (const Entity* best = w.find_best_enemy_impl(
                             owner, candidates, reach, w.turreted || w.slaved_to_body, sim, registry,
@@ -1461,8 +1460,8 @@ size_t Weapon::speculate_unit_targets(const Unit& owner, const EntityRegistry& r
                     from = owner.pending_position();
                     forward = owner_facing(owner);
                 }
-                const Vector3 at =
-                    aim_target ? w.aim_point(*aim_target, owner, from, forward) : predicted_ground_pos;
+                const Vector3 at = aim_target ? w.aim_point(*aim_target, owner, from, forward)
+                                              : predicted_ground_pos;
                 const f32 dx = at.x - from.x;
                 const f32 dz = at.z - from.z;
                 const f32 dist = std::sqrt(dx * dx + dz * dz);
@@ -1566,9 +1565,9 @@ Projectile* Weapon::track_to_target(const Unit& owner, const EntityRegistry& reg
         const f32 dx = at.x - pos.x;
         const f32 dz = at.z - pos.z;
         const f32 dist2 = dx * dx + dz * dz;
-        const size_t current_shooters =
-            had_dead_shooters ? shooter_count_ro(proj, registry, *had_dead_shooters)
-                              : shooter_count(proj, registry);
+        const size_t current_shooters = had_dead_shooters
+                                            ? shooter_count_ro(proj, registry, *had_dead_shooters)
+                                            : shooter_count(proj, registry);
         if (solution_status(owner, pos, dist2) != Solution::Available ||
             current_shooters >= proj.desired_shooter_cap()) {
             continue;

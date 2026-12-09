@@ -38,10 +38,10 @@ bool Unit::is_stored_unit(EntityId id) const {
 
 bool Unit::transport_has_available_storage() const {
     // Moho counts the places reserved for aircraft landing (M206s) as taken.
-    const size_t used = transport_cold_
-                            ? (transport_cold_->stored_ids.size() +
-                               transport_cold_->storage_reserved.size())
-                            : 0u;
+    const size_t used =
+        transport_cold_
+            ? (transport_cold_->stored_ids.size() + transport_cold_->storage_reserved.size())
+            : 0u;
     return static_cast<i32>(used) < storage_slots_;
 }
 
@@ -274,7 +274,8 @@ OrderStep Unit::order_carrier_retrieve(UnitCommand& cmd, SimContext& ctx) {
             const Entity* e = registry.find(id);
             const auto* u =
                 e && !e->destroyed() && e->is_unit() ? static_cast<const Unit*>(e) : nullptr;
-            return !u || u->is_dying() || !u->has_unit_state("TransportLoading") || !u->lands_on(me);
+            return !u || u->is_dying() || !u->has_unit_state("TransportLoading") ||
+                   !u->lands_on(me);
         });
     }
     if (retrieve_ids().empty()) return ends(true);
@@ -285,8 +286,9 @@ OrderStep Unit::order_carrier_retrieve(UnitCommand& cmd, SimContext& ctx) {
 void Unit::end_retrieve(bool complete, SimContext& ctx) {
     retrieve_phase_ = RetrievePhase::None;
     retrieve_wait_ = 0;
-    const std::vector<EntityId> left =
-        transport_cold_ ? std::exchange(transport_cold_->retrieve_ids, {}) : std::vector<EntityId>{};
+    const std::vector<EntityId> left = transport_cold_
+                                           ? std::exchange(transport_cold_->retrieve_ids, {})
+                                           : std::vector<EntityId>{};
     call_lua_method(ctx.L, "OnStopTransportLoading");
     if (destroyed() || !in_registry()) return;
     reset_storage_reservation();

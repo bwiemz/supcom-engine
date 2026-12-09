@@ -915,8 +915,7 @@ TEST_CASE("W7-S2 parallel unit prepass, kinematics, and pure manipulators match 
         std::vector<osc::u16> heights(257 * 257, 1000);
         for (size_t z = 0; z < 257; ++z) {
             for (size_t x = 0; x < 257; ++x) {
-                heights[z * 257 + x] =
-                    static_cast<osc::u16>(1000 + ((x * 5 + z * 3) % 400));
+                heights[z * 257 + x] = static_cast<osc::u16>(1000 + ((x * 5 + z * 3) % 400));
             }
         }
         osc::map::Heightmap hm(256, 256, 1.0f / 128.0f, std::move(heights));
@@ -944,8 +943,8 @@ TEST_CASE("W7-S2 parallel unit prepass, kinematics, and pure manipulators match 
             plat->set_position({80.0f, 10.0f, 80.0f});
             plat->set_collision_shape(
                 {osc::sim::CollisionShapeType::BOX, 0.0f, 1.0f, 0.0f, 6.0f, 2.0f, 6.0f});
-            plat->set_raised_platforms({-4.0f, -4.0f, 1.5f, 4.0f, -4.0f, 1.5f, -4.0f, 4.0f, 1.5f,
-                                        4.0f, 4.0f, 1.5f});
+            plat->set_raised_platforms(
+                {-4.0f, -4.0f, 1.5f, 4.0f, -4.0f, 1.5f, -4.0f, 4.0f, 1.5f, 4.0f, 4.0f, 1.5f});
             sim.entity_registry().register_entity(std::move(plat));
         }
 

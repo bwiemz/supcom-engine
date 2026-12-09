@@ -1739,8 +1739,9 @@ void Unit::run_deferred_pure_manipulators(f32 dt) {
     in_manipulator_tick_ = suppress_mid_tick_pose;
     for (size_t i = 0; i < manipulators_.size(); ++i) {
         Manipulator* m = manipulators_[i].get();
-        const bool aims_straight = m->kind() == Manipulator::Kind::Aim &&
-                                   static_cast<const AimManipulator*>(m)->aims_straight_on_disable();
+        const bool aims_straight =
+            m->kind() == Manipulator::Kind::Aim &&
+            static_cast<const AimManipulator*>(m)->aims_straight_on_disable();
         if (m->is_destroyed() || !(m->enabled() || aims_straight)) continue;
         m->tick(dt);
     }
@@ -1777,10 +1778,9 @@ void Unit::compute_step_terrain_prepass(const map::Terrain* terrain, bool moho_p
     out.snapshot_pending_ori = pori;
     out.snapshot_motion_vel = motion_velocity_;
     out.snapshot_vel = velocity_;
-    out.snapshot_spatial_flags =
-        static_cast<u8>((surface_collision_ ? 1u : 0u) | (pushed_ ? 2u : 0u) |
-                        (dying_ ? 4u : 0u) | (is_being_built_ ? 8u : 0u) |
-                        ((static_cast<u8>(layer_.kind()) & 0x0Fu) << 4));
+    out.snapshot_spatial_flags = static_cast<u8>(
+        (surface_collision_ ? 1u : 0u) | (pushed_ ? 2u : 0u) | (dying_ ? 4u : 0u) |
+        (is_being_built_ ? 8u : 0u) | ((static_cast<u8>(layer_.kind()) & 0x0Fu) << 4));
     out.snapshot_foot_x = footprint().size_x;
     out.snapshot_foot_z = footprint().size_z;
 
@@ -1793,9 +1793,8 @@ void Unit::compute_step_terrain_prepass(const map::Terrain* terrain, bool moho_p
             const auto cell = [](f32 v) {
                 return static_cast<f32>(static_cast<i16>(static_cast<i32>(std::lrint(v))));
             };
-            out.terrain_type_value =
-                terrain->terrain_type(cell(pos.x - out.snapshot_foot_x * 0.5f),
-                                      cell(pos.z - out.snapshot_foot_z * 0.5f));
+            out.terrain_type_value = terrain->terrain_type(
+                cell(pos.x - out.snapshot_foot_x * 0.5f), cell(pos.z - out.snapshot_foot_z * 0.5f));
         }
     }
 
@@ -1849,8 +1848,8 @@ void Unit::compute_step_terrain_prepass(const map::Terrain* terrain, bool moho_p
         const f32 lift_factor = air_combat_rules().lift_factor;
         if (std::max(look - ppos.y, 0.0f) > lift_factor && look_speed > 1.0f) {
             out.has_air_near = true;
-            out.air_near_height =
-                terrain->look_ahead_for_max_terrain(ppos.x, ppos.z, fly_in_water_, look_speed * 0.5f);
+            out.air_near_height = terrain->look_ahead_for_max_terrain(ppos.x, ppos.z, fly_in_water_,
+                                                                      look_speed * 0.5f);
         }
     }
 }
@@ -2365,14 +2364,13 @@ Unit::BuildStart Unit::start_build(const UnitCommand& cmd, EntityRegistry& regis
 
     spdlog::info("start_build: entity #{} building {} (target #{}), "
                  "BuildTime={:.0f} BuildRate={:.1f} CostMass={:.0f} CostEnergy={:.0f}",
-                 entity_id(), cmd.blueprint_id, build_target_id_,
-                 sc.build_time, build_rate_, sc.build_cost_mass, sc.build_cost_energy);
+                 entity_id(), cmd.blueprint_id, build_target_id_, sc.build_time, build_rate_,
+                 sc.build_cost_mass, sc.build_cost_energy);
 
     // Set economy drain on builder
     if (sc.build_time > 0 && build_rate_ > 0) {
         auto& ec = economy();
-        ec.consumption_mass =
-            sc.build_cost_mass * static_cast<f64>(build_rate_) / sc.build_time;
+        ec.consumption_mass = sc.build_cost_mass * static_cast<f64>(build_rate_) / sc.build_time;
         ec.consumption_energy =
             sc.build_cost_energy * static_cast<f64>(build_rate_) / sc.build_time;
         ec.consumption_active = true;
@@ -4103,8 +4101,7 @@ bool Unit::has_transport_ai() const {
 bool Unit::transport_has_space_for(const Unit& cargo) {
     if (const TransportSlots* slots = transport_slots(); slots && slots->has_points())
         return slots->has_space_for(cargo.transport_class());
-    return transport_capacity_ <= 0 ||
-           static_cast<i32>(cargo_ids().size()) < transport_capacity_;
+    return transport_capacity_ <= 0 || static_cast<i32>(cargo_ids().size()) < transport_capacity_;
 }
 
 i32 Unit::transport_attach_bone() const {
@@ -4288,12 +4285,11 @@ void Unit::release_stale_slots(const EntityRegistry& registry) {
             u && u->transport_id() == entity_id() &&
             std::find(tc.cargo_ids.begin(), tc.cargo_ids.end(), slot.unit_id) != tc.cargo_ids.end();
         // A unit given a slot for the pickup keeps it while it still comes (M206m).
-        const bool coming =
-            u && !u->is_dying() &&
-            ((u->calls_transport(entity_id()) &&
-              std::find(tc.pickup_ids.begin(), tc.pickup_ids.end(), slot.unit_id) !=
-                  tc.pickup_ids.end()) ||
-             u->docks_at(entity_id())); // an aircraft on its way to dock (M206r)
+        const bool coming = u && !u->is_dying() &&
+                            ((u->calls_transport(entity_id()) &&
+                              std::find(tc.pickup_ids.begin(), tc.pickup_ids.end(), slot.unit_id) !=
+                                  tc.pickup_ids.end()) ||
+                             u->docks_at(entity_id())); // an aircraft on its way to dock (M206r)
         if (!aboard && !coming) stale.push_back(slot.unit_id);
     }
     for (const EntityId id : stale) {
@@ -4403,8 +4399,7 @@ void Unit::detach_cargo(std::vector<EntityId> ids, EntityRegistry& registry, lua
         // Set down where it hangs, level, its slot given up (M206l); a
         // transport without slots drops it at its origin.
         std::string bone_name = "Attachpoint";
-        TransportSlots* slots =
-            transport_cold_ ? transport_cold_->transport_slots.get() : nullptr;
+        TransportSlots* slots = transport_cold_ ? transport_cold_->transport_slots.get() : nullptr;
         const TransportSlots::Slot* slot = slots ? slots->slot_of(cargo_id) : nullptr;
         if (slot) {
             bone_name = bone_data()->bones[static_cast<size_t>(slot->bone)].name;
@@ -5834,9 +5829,7 @@ void Unit::rebuild_manipulator_flags() {
         case Manipulator::Kind::CollisionDetector: has_collision_detector_ = true; break;
         case Manipulator::Kind::Slaver: has_slaver_ = true; break;
         case Manipulator::Kind::BoneEntity:
-        case Manipulator::Kind::Thrust:
-            has_always_active_pose_ = true;
-            break;
+        case Manipulator::Kind::Thrust: has_always_active_pose_ = true; break;
         case Manipulator::Kind::Rotate:
         case Manipulator::Kind::Slide: {
             const i32 bi = m->bone_index();
@@ -5854,9 +5847,7 @@ void Unit::rebuild_manipulator_flags() {
             }
             break;
         case Manipulator::Kind::FootPlant: break;
-        default:
-            has_non_simple_pose = true;
-            break;
+        default: has_non_simple_pose = true; break;
         }
     }
     const BoneData* bd = bone_data();

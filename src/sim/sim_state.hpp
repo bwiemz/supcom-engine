@@ -1560,7 +1560,8 @@ private:
     mutable size_t raised_platform_cached_count_ = 0;
     mutable bool raised_platforms_grid_dirty_ = true;
 
-    // S5: dirty-tracked unit list in (army, EntityId) order for recon_tick (caches Unit* to skip find()).
+    // S5: dirty-tracked unit list in (army, EntityId) order for recon_tick (caches Unit* to skip
+    // find()).
     mutable bool units_by_army_dirty_ = true;
     mutable std::vector<std::pair<EntityId, Unit*>> units_by_army_cache_;
 

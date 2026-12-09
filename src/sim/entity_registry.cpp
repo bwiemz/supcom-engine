@@ -406,9 +406,9 @@ EntityId EntityRegistry::register_entity(EntityPtr entity) {
             pending_kill_cleanup_.push_back(id);
         }
         if (!storage_units_dirty_) {
-            const bool want_storage = u.holds_storage() && u.has_economy() &&
-                                      (u.economy_ro().storage_mass != 0.0 ||
-                                       u.economy_ro().storage_energy != 0.0);
+            const bool want_storage =
+                u.holds_storage() && u.has_economy() &&
+                (u.economy_ro().storage_mass != 0.0 || u.economy_ro().storage_energy != 0.0);
             u.set_in_storage_index(want_storage);
             if (want_storage) {
                 storage_units_.push_back(&u);
@@ -2161,9 +2161,9 @@ void EntityRegistry::ensure_storage_units() const {
     for (const Slot& slot : unit_order_) {
         if (!slot.entity) continue;
         auto& u = static_cast<Unit&>(*slot.entity);
-        const bool want = u.holds_storage() && u.has_economy() &&
-                          (u.economy_ro().storage_mass != 0.0 ||
-                           u.economy_ro().storage_energy != 0.0);
+        const bool want =
+            u.holds_storage() && u.has_economy() &&
+            (u.economy_ro().storage_mass != 0.0 || u.economy_ro().storage_energy != 0.0);
         u.set_in_storage_index(want);
         if (want) {
             storage_units_.push_back(&u);

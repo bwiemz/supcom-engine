@@ -126,8 +126,8 @@ bool Unit::speculate_order_scan(const EntityRegistry& registry, const SimState& 
     const bool in_formation = cmd.type == CommandType::AggressiveMove || !cmd.formation.empty();
     const bool can_work_scan =
         is_patrol && has_category(kPatrolHelper) &&
-        !(in_formation && (has_category(kCommand) || has_category(kSubcommander) ||
-                           has_category(kSacuBehavior)));
+        !(in_formation &&
+          (has_category(kCommand) || has_category(kSubcommander) || has_category(kSacuBehavior)));
     if (!can_enemy_scan && !can_work_scan) {
         return false;
     }

@@ -407,8 +407,7 @@ void ArmyBrain::update_economy(EntityRegistry& registry, f64 dt,
             Unit& unit = *up;
             if (unit.destroyed() || !unit.has_economy()) continue;
             auto& econ = unit.economy();
-            if (!econ.maintenance_active ||
-                econ.energy_maintenance_override <= 0.0) continue;
+            if (!econ.maintenance_active || econ.energy_maintenance_override <= 0.0) continue;
             if (g.of(0.0, econ.energy_maintenance_override) >= 1.0) continue;
 
             bool stopped = disable_maintenance_intel(unit);

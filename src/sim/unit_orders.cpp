@@ -612,8 +612,8 @@ Vector3 Unit::guard_anchor_place(const Unit& guarded, SimContext& ctx) const {
 }
 
 bool Unit::tick_orders(f64 dt, SimContext& ctx, f32 econ_eff) {
-    if (command_queue_.empty() &&
-        (!structure_cold_ || !structure_cold_->order_reservation.held) && !has_builder_arm() &&
+    if (command_queue_.empty() && (!structure_cold_ || !structure_cold_->order_reservation.held) &&
+        !has_builder_arm() &&
         (!air_flight_ || (!air_flight_->air_combat.flying && air_flight_->air_combat.state == 0)) &&
         !attack_task_) {
         arm_awaited_ = false;
@@ -967,8 +967,7 @@ Vector3 Unit::land_goal(const Vector3& goal, SimContext& ctx) {
     }
     const u32 order = command_queue_.front().command_id;
     if (structure_cold_ && structure_cold_->land_goal.held &&
-        structure_cold_->land_goal.order == order &&
-        structure_cold_->land_goal.asked.x == goal.x &&
+        structure_cold_->land_goal.order == order && structure_cold_->land_goal.asked.x == goal.x &&
         structure_cold_->land_goal.asked.z == goal.z) {
         return structure_cold_->land_goal.at;
     }
@@ -4030,9 +4029,8 @@ Unit::PickupStep Unit::pickup_step(SimContext& ctx) {
         if (u && u->transport_id() == me) {
             return true;
         }
-        const bool called =
-            std::find(tc.pickup_called.begin(), tc.pickup_called.end(), id) !=
-            tc.pickup_called.end();
+        const bool called = std::find(tc.pickup_called.begin(), tc.pickup_called.end(), id) !=
+                            tc.pickup_called.end();
         if (u && !u->is_dying()) {
             if (u->calls_transport(me)) {
                 if (!called) {
@@ -4236,16 +4234,16 @@ OrderStep Unit::order_call_transport(UnitCommand& cmd, SimContext& ctx) {
     if (!transport->pickup_ready()) {
         // Wait about the centre, twice its bone's offset out
         // (TransportGetPickupUnitPos).
-        Vector3 wait = transport->transport_cold_ ? transport->transport_cold_->pickup_center
-                                                  : Vector3{};
+        Vector3 wait =
+            transport->transport_cold_ ? transport->transport_cold_->pickup_center : Vector3{};
         if (slot && transport->bone_data()) {
             const Vector3 model = transport->bone_pose(slot->bone).position;
             const f32 scale = transport->bone_data()->model_scale;
             const Quaternion pf = transport->transport_cold_
                                       ? transport->transport_cold_->pickup_facing
                                       : Quaternion{};
-            const Vector3 offset = quat_rotate(
-                pf, {model.x * scale, model.y * scale, model.z * scale});
+            const Vector3 offset =
+                quat_rotate(pf, {model.x * scale, model.y * scale, model.z * scale});
             wait = {wait.x + offset.x * 2.0f, wait.y, wait.z + offset.z * 2.0f};
         }
         walk_to(wait);
@@ -4351,8 +4349,7 @@ OrderStep Unit::order_staging_release(UnitCommand& cmd, SimContext& ctx) {
     std::vector<EntityId> released;
     const auto& cargo = cargo_ids();
     for (const EntityId id : cmd.unload_ids.empty() ? cargo : cmd.unload_ids) {
-        if (std::find(cargo.begin(), cargo.end(), id) != cargo.end())
-            released.push_back(id);
+        if (std::find(cargo.begin(), cargo.end(), id) != cargo.end()) released.push_back(id);
     }
     UnitCommand move;
     move.type = CommandType::Move;

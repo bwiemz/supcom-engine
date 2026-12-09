@@ -1901,14 +1901,13 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
         };
         const bool ec_non_default =
             ec.production_mass != 0.0 || ec.production_energy != 0.0 ||
-            ec.consumption_mass != 0.0 || ec.consumption_energy != 0.0 ||
-            ec.production_active || ec.consumption_active || ec.natural_producer ||
-            ec.script_consumption_active || ec.maintenance_active ||
-            ec.energy_maintenance_override != -1.0 || ec.storage_mass != 0.0 ||
-            ec.storage_energy != 0.0 || ec.reclaim_mass != 0.0 || ec.reclaim_energy != 0.0 ||
-            ec.produced_mass != 0.0 || ec.produced_energy != 0.0 || ec.reclaimed_mass != 0.0 ||
-            ec.reclaimed_energy != 0.0 || ec.silo_mass != 0.0 || ec.silo_energy != 0.0 ||
-            ec.dock_repair_mass != 0.0 || ec.dock_repair_energy != 0.0 ||
+            ec.consumption_mass != 0.0 || ec.consumption_energy != 0.0 || ec.production_active ||
+            ec.consumption_active || ec.natural_producer || ec.script_consumption_active ||
+            ec.maintenance_active || ec.energy_maintenance_override != -1.0 ||
+            ec.storage_mass != 0.0 || ec.storage_energy != 0.0 || ec.reclaim_mass != 0.0 ||
+            ec.reclaim_energy != 0.0 || ec.produced_mass != 0.0 || ec.produced_energy != 0.0 ||
+            ec.reclaimed_mass != 0.0 || ec.reclaimed_energy != 0.0 || ec.silo_mass != 0.0 ||
+            ec.silo_energy != 0.0 || ec.dock_repair_mass != 0.0 || ec.dock_repair_energy != 0.0 ||
             ec.capture_mass != 0.0 || ec.capture_energy != 0.0 ||
             req_non_default(ec.silo_request) || req_non_default(ec.dock_repair_request) ||
             req_non_default(ec.capture_request) || req_non_default(ec.consumption_request) ||
@@ -2406,10 +2405,10 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
             *v = r.f32v();
         ar.hover_over_attack = r.b();
         ar.circling_dir_change = r.b();
-        for (f32* v :
-             {&ar.circling_min_airspeed, &ar.circling_turn_mult, &ar.circling_radius_min,
-              &ar.circling_radius_max, &ar.circling_radius_vs_air_mult, &ar.circling_elevation_ratio,
-              &ar.circling_change_frequency, &ar.bank_factor, &ar.k_roll, &ar.k_roll_damping})
+        for (f32* v : {&ar.circling_min_airspeed, &ar.circling_turn_mult, &ar.circling_radius_min,
+                       &ar.circling_radius_max, &ar.circling_radius_vs_air_mult,
+                       &ar.circling_elevation_ratio, &ar.circling_change_frequency, &ar.bank_factor,
+                       &ar.k_roll, &ar.k_roll_damping})
             *v = r.f32v();
         ar.bank_forward = r.b();
         const AirCombatRules def_ar{};

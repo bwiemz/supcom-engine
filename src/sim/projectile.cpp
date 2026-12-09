@@ -176,8 +176,7 @@ ProjectileFlightInputs Projectile::capture_flight_inputs() const {
                                 (collide_surface ? 16u : 0u) | (collide_entity ? 32u : 0u) |
                                 (destroy_on_water ? 64u : 0u) | (ignores_ally ? 128u : 0u) |
                                 (tracking ? 256u : 0u) | (lead_target ? 512u : 0u) |
-                                (keep_last_aim ? 1024u : 0u) |
-                                (has_target_position ? 2048u : 0u));
+                                (keep_last_aim ? 1024u : 0u) | (has_target_position ? 2048u : 0u));
     return in;
 }
 
@@ -259,9 +258,9 @@ bool Projectile::speculate_step(f64 dt, u32 tick, const EntityRegistry& registry
                 // Would invoke OnLostTarget Lua script; handle serially.
                 return false;
             }
-            resolved_target_pos =
-                target->is_unit() ? static_cast<const Unit*>(target)->target_point(target_point)
-                                  : collision_centre(*target);
+            resolved_target_pos = target->is_unit()
+                                      ? static_cast<const Unit*>(target)->target_point(target_point)
+                                      : collision_centre(*target);
             out.has_spec_target_entity = true;
             out.spec_target_pos = resolved_target_pos;
             out.next_target_position = resolved_target_pos;
@@ -327,10 +326,9 @@ bool Projectile::speculate_step(f64 dt, u32 tick, const EntityRegistry& registry
         if (velocity_align) {
             const Vector3 ahead = forward_of(facing);
             const f32 len_sq = ahead.x * ahead.x + ahead.y * ahead.y + ahead.z * ahead.z;
-            const f32 along =
-                len_sq > 0.0f
-                    ? (vel.x * ahead.x + vel.y * ahead.y + vel.z * ahead.z) / len_sq
-                    : 0.0f;
+            const f32 along = len_sq > 0.0f
+                                  ? (vel.x * ahead.x + vel.y * ahead.y + vel.z * ahead.z) / len_sq
+                                  : 0.0f;
             vel = {ahead.x * along, ahead.y * along, ahead.z * along};
         }
         thrust();
@@ -515,17 +513,15 @@ void Projectile::update(f64 dt, EntityRegistry& registry, lua_State* L, const ma
                 tracking_target_ok = false;
             } else {
                 const Vector3 cur_pos =
-                    target->is_unit()
-                        ? static_cast<const Unit*>(target)->target_point(target_point)
-                        : collision_centre(*target);
+                    target->is_unit() ? static_cast<const Unit*>(target)->target_point(target_point)
+                                      : collision_centre(*target);
                 if (!same_vec3_bits(cur_pos, spec->spec_target_pos)) {
                     tracking_target_ok = false;
                 } else if (spec->spec_has_target_vel) {
                     const Vector3 cur_vel =
-                        target->is_unit() ? static_cast<const Unit*>(target)->velocity()
-                        : target->is_projectile()
-                            ? static_cast<const Projectile*>(target)->velocity
-                            : Vector3{};
+                        target->is_unit()         ? static_cast<const Unit*>(target)->velocity()
+                        : target->is_projectile() ? static_cast<const Projectile*>(target)->velocity
+                                                  : Vector3{};
                     if (!same_vec3_bits(cur_vel, spec->spec_target_vel)) {
                         tracking_target_ok = false;
                     }

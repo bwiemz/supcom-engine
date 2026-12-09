@@ -1002,12 +1002,11 @@ void SimState::follow_parent(Entity& e, const Entity& parent) {
     const u32 pserial = parent_unit ? parent_unit->pose_serial() : 0u;
 
     auto& entry = follow_cache_[e.entity_id()];
-    if (!parent_pose_dirty && entry.parent_id == parent.entity_id() &&
-        entry.parent_bone == pbone && entry.attached_bone == abone &&
-        entry.parent_bones == pbones && entry.child_bones == cbones &&
-        entry.parent_pose_serial == pserial && bits_eq_v3(entry.parent_offset, poff) &&
-        bits_eq_v3(entry.parent_pos, ppos) && bits_eq_q(entry.parent_rot, prot) &&
-        bits_eq_v3(e.pending_position(), entry.out_pos) &&
+    if (!parent_pose_dirty && entry.parent_id == parent.entity_id() && entry.parent_bone == pbone &&
+        entry.attached_bone == abone && entry.parent_bones == pbones &&
+        entry.child_bones == cbones && entry.parent_pose_serial == pserial &&
+        bits_eq_v3(entry.parent_offset, poff) && bits_eq_v3(entry.parent_pos, ppos) &&
+        bits_eq_q(entry.parent_rot, prot) && bits_eq_v3(e.pending_position(), entry.out_pos) &&
         bits_eq_v3(e.position(), entry.out_pos) &&
         bits_eq_q(e.pending_orientation(), entry.out_rot) &&
         bits_eq_q(e.orientation(), entry.out_rot)) {
@@ -1182,8 +1181,7 @@ void SimState::rebuild_raised_platform_grid(const std::vector<Unit*>& platforms)
 
 Entity::Walk SimState::step_entity(Entity& e, bool attached, SimContext& ctx,
                                    const ProjectileSpeculativeStep* proj_spec,
-                                   const LineColliderGrid* line_grid,
-                                   bool proj_spec_delta_verified,
+                                   const LineColliderGrid* line_grid, bool proj_spec_delta_verified,
                                    const Unit::StepPrepass* unit_prepass, bool unit_spatial_valid,
                                    bool unit_prop_valid) {
     if (e.is_unit()) {
@@ -1195,9 +1193,9 @@ Entity::Walk SimState::step_entity(Entity& e, bool attached, SimContext& ctx,
         if (unit_prepass && unit_spatial_valid && unit_prepass->has_platform_check &&
             !unit_prepass->platform_overflow) {
             if (unit_prepass->platform_hit_count > 0) {
-                std::vector<EntityId> met(
-                    unit_prepass->platform_hits.begin(),
-                    unit_prepass->platform_hits.begin() + unit_prepass->platform_hit_count);
+                std::vector<EntityId> met(unit_prepass->platform_hits.begin(),
+                                          unit_prepass->platform_hits.begin() +
+                                              unit_prepass->platform_hit_count);
                 unit.set_raised_platform_candidates(std::move(met));
             } else if (!unit.raised_platform_candidates().empty()) {
                 unit.set_raised_platform_candidates({});
@@ -1230,9 +1228,10 @@ Entity::Walk SimState::step_entity(Entity& e, bool attached, SimContext& ctx,
                             !std::isfinite(up.z)) {
                             may_hit = true;
                         } else {
-                            // Conservative upper bound on reach_x / reach_z for any unit quaternion.
-                            const f32 u_reach = unit.size_x() * 0.5f + unit.size_y() +
-                                                unit.size_z() * 0.5f + 0.01f;
+                            // Conservative upper bound on reach_x / reach_z for any unit
+                            // quaternion.
+                            const f32 u_reach =
+                                unit.size_x() * 0.5f + unit.size_y() + unit.size_z() * 0.5f + 0.01f;
                             constexpr f32 kInvCell = 1.0f / 32.0f;
                             const auto clamp_cell = [](f32 w, u32 limit) -> u32 {
                                 if (w <= 0.0f) return 0u;
@@ -1245,7 +1244,8 @@ Entity::Walk SimState::step_entity(Entity& e, bool attached, SimContext& ctx,
                             const u32 cz0 = clamp_cell(up.z - u_reach, raised_platform_grid_h_);
                             const u32 cz1 = clamp_cell(up.z + u_reach, raised_platform_grid_h_);
                             for (u32 cz = cz0; cz <= cz1 && !may_hit; ++cz) {
-                                const size_t row = static_cast<size_t>(cz) * raised_platform_grid_w_;
+                                const size_t row =
+                                    static_cast<size_t>(cz) * raised_platform_grid_w_;
                                 for (u32 cx = cx0; cx <= cx1; ++cx) {
                                     const size_t idx = row + cx;
                                     if ((raised_platform_cells_[idx >> 6] &
@@ -4017,9 +4017,8 @@ void SimState::update_entities() {
     // W7-S2 Phase A: Lazy read-only parallel prepass for active stepping units in `walk`
     // (prop collision broadphase/OBB, raised-platform broadphase/OBB, terrain/layer/stance/air
     // lift probes, plus ready-to-plug hook point for Branch A's compute_unit_collision_hits).
-    const bool unit_pool_available = !force_serial_units_ &&
-                                     entity_registry_.grid_initialized() &&
-                                     worker_pool().workers() > 0;
+    const bool unit_pool_available =
+        !force_serial_units_ && entity_registry_.grid_initialized() && worker_pool().workers() > 0;
     struct SpecUnitJob {
         size_t walk_idx = 0;
         const Unit* unit = nullptr;
@@ -4064,8 +4063,8 @@ void SimState::update_entities() {
         // Pre-warm lazy raised-platform index before concurrent worker reads.
         const auto& platforms = entity_registry_.raised_platform_structures();
         const bool has_platforms = !platforms.empty();
-        if (has_platforms && (raised_platforms_grid_dirty_ ||
-                              raised_platform_cached_count_ != platforms.size())) {
+        if (has_platforms &&
+            (raised_platforms_grid_dirty_ || raised_platform_cached_count_ != platforms.size())) {
             rebuild_raised_platform_grid(platforms);
         }
 
@@ -4125,9 +4124,9 @@ void SimState::update_entities() {
                     }
                     if (prop_moving) {
                         out.has_prop_check = true;
-                        const OrientedBox box = oriented_box(
-                            u.position(), u.orientation(),
-                            {u.size_x() * 0.5f, u.size_y(), u.size_z() * 0.5f});
+                        const OrientedBox box =
+                            oriented_box(u.position(), u.orientation(),
+                                         {u.size_x() * 0.5f, u.size_y(), u.size_z() * 0.5f});
                         f32 rx = 0.0f;
                         f32 rz = 0.0f;
                         for (size_t ax = 0; ax < 3; ++ax) {
@@ -4163,8 +4162,8 @@ void SimState::update_entities() {
                                 !std::isfinite(up.z)) {
                                 may_hit = true;
                             } else {
-                                const f32 u_reach = u.size_x() * 0.5f + u.size_y() +
-                                                    u.size_z() * 0.5f + 0.01f;
+                                const f32 u_reach =
+                                    u.size_x() * 0.5f + u.size_y() + u.size_z() * 0.5f + 0.01f;
                                 constexpr f32 kInvCell = 1.0f / 32.0f;
                                 const auto clamp_cell = [](f32 w, u32 lim) -> u32 {
                                     if (w <= 0.0f) return 0u;
@@ -4320,11 +4319,11 @@ void SimState::update_entities() {
     };
 
     // W7-S2 Phase B: Deferred parallel disjoint pure manipulator batch (flushed before the first
-    // non-unit in `walk`, before `follow_parent` if a parent unit was deferred, and at end of walk).
+    // non-unit in `walk`, before `follow_parent` if a parent unit was deferred, and at end of
+    // walk).
     thread_local std::vector<Unit*> deferred_manip_units;
     deferred_manip_units.clear();
-    const bool enable_deferred_manips =
-        !force_serial_units_ && worker_pool().workers() > 0;
+    const bool enable_deferred_manips = !force_serial_units_ && worker_pool().workers() > 0;
     const auto flush_deferred_manips = [&]() {
         if (deferred_manip_units.empty()) return;
         const size_t n = deferred_manip_units.size();
@@ -4474,9 +4473,8 @@ void SimState::update_entities() {
                     proj_spec_attempted = true;
                     dispatch_proj_spec(i, kProjParallelThreshold);
                 } else if (proj_spec_active && proj_world_epoch_ != proj_spec_epoch) {
-                    const bool delta_overflowed =
-                        (alliance_epoch_ != proj_spec_alliance_epoch) ||
-                        line_grid->delta_overflowed();
+                    const bool delta_overflowed = (alliance_epoch_ != proj_spec_alliance_epoch) ||
+                                                  line_grid->delta_overflowed();
                     if (delta_overflowed && proj_quiet_since_mutation >= kProjQuietBeforeRespec &&
                         proj_respec_count < kProjMaxRespecs) {
                         ++proj_respec_count;
@@ -4491,9 +4489,9 @@ void SimState::update_entities() {
                             proj_spec = &cand;
                         } else if (alliance_epoch_ == proj_spec_alliance_epoch &&
                                    !line_grid->delta_overflowed() && cand.valid) {
-                            const bool check_colliders =
-                                !cand.has_water_crossing && !cand.hits_overflowed &&
-                                ((cand.inputs.flags & 32u) != 0);
+                            const bool check_colliders = !cand.has_water_crossing &&
+                                                         !cand.hits_overflowed &&
+                                                         ((cand.inputs.flags & 32u) != 0);
                             if (!line_grid->delta_affects_segment(
                                     cand.sweep_min.x, cand.sweep_max.x, cand.sweep_min.y,
                                     cand.sweep_max.y, cand.sweep_min.z, cand.sweep_max.z,
@@ -4509,9 +4507,9 @@ void SimState::update_entities() {
         }
         e->set_stepped_tick(tick_count_);
         const u64 destroy_epoch_before = entity_registry_.destroy_epoch();
-        const Entity::Walk next = step_entity(*e, parent != nullptr, ctx, proj_spec, line_grid,
-                                              proj_spec_delta_verified, unit_prepass,
-                                              unit_spatial_valid, unit_prop_valid);
+        const Entity::Walk next =
+            step_entity(*e, parent != nullptr, ctx, proj_spec, line_grid, proj_spec_delta_verified,
+                        unit_prepass, unit_spatial_valid, unit_prop_valid);
         if (unit_spec_active) {
             if (unit_step_world_epoch_ != unit_epoch_before) {
                 unit_quiet_since_mutation = 0;
@@ -5536,9 +5534,8 @@ void SimState::recon_tick(u32 army) {
         worker_pool().parallel_for(n, kReconGrain, [&](size_t lo, size_t hi) {
             for (size_t k = lo; k < hi; ++k) {
                 const size_t idx = begin_idx + k;
-                Entity* e = pointers_valid
-                                ? static_cast<Entity*>(recon_units_scratch_[idx].second)
-                                : entity_registry_.find(recon_units_scratch_[idx].first);
+                Entity* e = pointers_valid ? static_cast<Entity*>(recon_units_scratch_[idx].second)
+                                           : entity_registry_.find(recon_units_scratch_[idx].first);
                 if (!e || e->destroyed()) {
                     samples_data[idx] = {nullptr, 0};
                     continue;

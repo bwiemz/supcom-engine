@@ -280,9 +280,8 @@ bool LineColliderGrid::delta_affects_segment(f32 min_x, f32 max_x, f32 min_y, f3
         for (u8 i = 0; i < hit_count; ++i) {
             if (hits[i].second == d.id) return true;
         }
-        if (check_entity_collisions &&
-            !(d.max_x < min_x || d.min_x > max_x || d.max_y < min_y || d.min_y > max_y ||
-              d.max_z < min_z || d.min_z > max_z)) {
+        if (check_entity_collisions && !(d.max_x < min_x || d.min_x > max_x || d.max_y < min_y ||
+                                         d.min_y > max_y || d.max_z < min_z || d.min_z > max_z)) {
             return true;
         }
     }

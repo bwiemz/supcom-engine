@@ -792,7 +792,8 @@ void StateIO::load(StateReader& r, SimState& sim) {
     // units.
     sim.entity_registry_.for_each_unit([&](Entity& e) {
         const auto& u = static_cast<Unit&>(e);
-        for (const OccupancyRect& rr : {u.idle_landing().reserved, u.order_reservation().reserved}) {
+        for (const OccupancyRect& rr :
+             {u.idle_landing().reserved, u.order_reservation().reserved}) {
             if (rr.x1 > rr.x0 && rr.z1 > rr.z0) {
                 sim.occupancy_.reserve(rr, true);
             }
