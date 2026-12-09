@@ -247,12 +247,18 @@ RangeUnit range_unit(const sim::WorldSnapshot& snap, const sim::EntityRecord& e,
     u.weapons = snap.weapon_ranges_of(e);
     u.script_bits = e.script_bits;
     for (const auto& intel : snap.intel_of(e)) {
-        if (intel.type == "Radar") u.radar = intel.radius;
-        else if (intel.type == "Sonar") u.sonar = intel.radius;
-        else if (intel.type == "Omni") u.omni = intel.radius;
-        else if (intel.type == "RadarStealthField" || intel.type == "SonarStealthField" ||
-                 intel.type == "CloakField" || intel.type == "Spoof")
+        switch (intel.type.kind) {
+        case sim::IntelType::Radar: u.radar = intel.radius; break;
+        case sim::IntelType::Sonar: u.sonar = intel.radius; break;
+        case sim::IntelType::Omni: u.omni = intel.radius; break;
+        case sim::IntelType::RadarStealthField:
+        case sim::IntelType::SonarStealthField:
+        case sim::IntelType::CloakField:
+        case sim::IntelType::Spoof:
             u.counter_intel = std::max(u.counter_intel, intel.radius);
+            break;
+        default: break;
+        }
     }
     return u;
 }

@@ -251,6 +251,19 @@ static void numuse (const Table *t, int *narray, int *nhash) {
 
 static void setarrayvector (lua_State *L, Table *t, int size) {
   int i;
+  global_State *g = G(L);
+  if (t->sizearray == 0 && size == 3 && g->nvec3_pool > 0) {
+    void *p = g->vec3_pool;
+    g->vec3_pool = *cast(void **, p);
+    g->nvec3_pool--;
+    g->nblocks += cast(lu_mem, 3 * sizeof(TObject));
+    t->array = cast(TObject *, p);
+    setnilvalue(&t->array[0]);
+    setnilvalue(&t->array[1]);
+    setnilvalue(&t->array[2]);
+    t->sizearray = 3;
+    return;
+  }
   luaM_reallocvector(L, t->array, t->sizearray, size, TObject);
   for (i=t->sizearray; i<size; i++)
      setnilvalue(&t->array[i]);
@@ -270,7 +283,24 @@ static void setnodevector (lua_State *L, Table *t, int lsize) {
     lua_assert(t->node->next == NULL);  /* (`dummynode' must be empty) */
   }
   else {
-    t->node = luaM_newvector(L, size, Node);
+    global_State *g = G(L);
+    if (lsize == 1 && g->nnode2_pool > 0) {
+      void *p = g->node2_pool;
+      g->node2_pool = *cast(void **, p);
+      g->nnode2_pool--;
+      g->nblocks += cast(lu_mem, 2 * sizeof(Node));
+      t->node = cast(Node *, p);
+    }
+    else if (lsize == 2 && g->nnode4_pool > 0) {
+      void *p = g->node4_pool;
+      g->node4_pool = *cast(void **, p);
+      g->nnode4_pool--;
+      g->nblocks += cast(lu_mem, 4 * sizeof(Node));
+      t->node = cast(Node *, p);
+    }
+    else {
+      t->node = luaM_newvector(L, size, Node);
+    }
     for (i=0; i<size; i++) {
       t->node[i].next = NULL;
       setnilvalue(gkey(gnode(t, i)));
@@ -279,6 +309,26 @@ static void setnodevector (lua_State *L, Table *t, int lsize) {
   }
   t->lsizenode = cast(lu_byte, lsize);
   t->firstfree = gnode(t, size-1);  /* first free position to be used */
+}
+
+
+static void free_node_array (lua_State *L, Node *nodes, int lsize) {
+  global_State *g = G(L);
+  if (lsize == 1 && g->nnode2_pool < NODE2_POOL_MAX) {
+    g->nblocks -= cast(lu_mem, 2 * sizeof(Node));
+    *cast(void **, nodes) = g->node2_pool;
+    g->node2_pool = nodes;
+    g->nnode2_pool++;
+    return;
+  }
+  if (lsize == 2 && g->nnode4_pool < NODE4_POOL_MAX) {
+    g->nblocks -= cast(lu_mem, 4 * sizeof(Node));
+    *cast(void **, nodes) = g->node4_pool;
+    g->node4_pool = nodes;
+    g->nnode4_pool++;
+    return;
+  }
+  luaM_freearray(L, nodes, twoto(lsize), Node);
 }
 
 
@@ -320,7 +370,7 @@ static void resize (lua_State *L, Table *t, int nasize, int nhsize) {
       setobjt2t(luaH_set(L, t, gkey(old)), gval(old));
   }
   if (oldhsize)
-    luaM_freearray(L, nold, twoto(oldhsize), Node);  /* free old array */
+    free_node_array(L, nold, oldhsize);  /* free old array */
 }
 
 
@@ -338,12 +388,24 @@ static void rehash (lua_State *L, Table *t) {
 
 
 Table *luaH_new (lua_State *L, int narray, int lnhash) {
-  Table *t = luaM_new(L, Table);
+  global_State *g = G(L);
+  Table *t;
+  if (g->ntable_pool > 0) {
+    void *p = g->table_pool;
+    g->table_pool = *cast(void **, p);
+    g->ntable_pool--;
+    g->nblocks += cast(lu_mem, sizeof(Table));
+    t = cast(Table *, p);
+  }
+  else {
+    t = luaM_new(L, Table);
+  }
   luaC_link(L, valtogco(t), LUA_TTABLE);
   /* OpenSupCom: during f_luaopen defaultmeta is not a table yet (gc is
      NULL); read the pointer without the member access hvalue() does. */
   t->metatable = cast(Table *, defaultmeta(L)->value.gc);
   t->flags = cast(lu_byte, TM_FASTFLAGS_INIT);
+  t->extra_flags = 0;
   /* temporary values (kept only if some malloc fails) */
   t->array = NULL;
   t->sizearray = 0;
@@ -356,10 +418,27 @@ Table *luaH_new (lua_State *L, int narray, int lnhash) {
 
 
 void luaH_free (lua_State *L, Table *t) {
+  global_State *g = G(L);
   if (t->lsizenode)
-    luaM_freearray(L, t->node, sizenode(t), Node);
-  luaM_freearray(L, t->array, t->sizearray, TObject);
-  luaM_freelem(L, t);
+    free_node_array(L, t->node, t->lsizenode);
+  if (t->sizearray == 3 && g->nvec3_pool < VEC3_POOL_MAX) {
+    g->nblocks -= cast(lu_mem, 3 * sizeof(TObject));
+    *cast(void **, t->array) = g->vec3_pool;
+    g->vec3_pool = t->array;
+    g->nvec3_pool++;
+  }
+  else {
+    luaM_freearray(L, t->array, t->sizearray, TObject);
+  }
+  if (g->ntable_pool < TABLE_POOL_MAX) {
+    g->nblocks -= cast(lu_mem, sizeof(Table));
+    *cast(void **, t) = g->table_pool;
+    g->table_pool = t;
+    g->ntable_pool++;
+  }
+  else {
+    luaM_freelem(L, t);
+  }
 }
 
 
@@ -497,10 +576,68 @@ const TObject *luaH_get (Table *t, const TObject *key) {
 }
 
 
+void luaH_note_cobj_val (lua_State *L, Table *t, const TObject *key, const TObject *val) {
+  global_State *g = G(L);
+  TString *ts;
+  if (!ttisstring(key)) return;
+  ts = tsvalue(key);
+  if (g->cobj_key[1] == NULL) {
+    if (ts->tsv.len < 7 || getstr(ts)[0] != '_') return;
+    if (ts->tsv.len == 7 && memcmp(getstr(ts), "_c_unit", 7) == 0) {
+      t->extra_flags |= TABLE_HAS_CUNIT;
+      return;
+    }
+    if (ts->tsv.len == 10 && memcmp(getstr(ts), "_c_sim_gen", 10) == 0) {
+      t->extra_flags |= TABLE_HAS_SIMGEN;
+      if (ttisnumber(val)) {
+        lua_Number nv = nvalue(val);
+        uint32_t ugen = cast(uint32_t, nv);
+        if (ugen >= 1u && ugen < 0xFFFFFFFEu && cast(lua_Number, ugen) == nv) {
+          if (g->single_sim_gen == 0u) g->single_sim_gen = ugen;
+          else if (g->single_sim_gen != ugen) g->single_sim_gen = 0xFFFFFFFFu;
+        }
+        else g->single_sim_gen = 0xFFFFFFFFu;
+      }
+      else g->single_sim_gen = 0xFFFFFFFFu;
+    }
+    return;
+  }
+  if (ts == g->cobj_key[1]) {
+    t->extra_flags |= TABLE_HAS_CUNIT;
+  }
+  else if (ts == g->cobj_key[2]) {
+    t->extra_flags |= TABLE_HAS_SIMGEN;
+    if (ttisnumber(val)) {
+      lua_Number nv = nvalue(val);
+      uint32_t ugen = cast(uint32_t, nv);
+      if (ugen >= 1u && ugen < 0xFFFFFFFEu && cast(lua_Number, ugen) == nv) {
+        if (g->single_sim_gen == 0u) g->single_sim_gen = ugen;
+        else if (g->single_sim_gen != ugen) g->single_sim_gen = 0xFFFFFFFFu;
+      }
+      else g->single_sim_gen = 0xFFFFFFFFu;
+    }
+    else g->single_sim_gen = 0xFFFFFFFFu;
+  }
+}
+
+
 TObject *luaH_set (lua_State *L, Table *t, const TObject *key) {
+  global_State *g = G(L);
   luaC_frozenbarrier(L, t);  /* OpenSupCom (M224g): lgc.h */
-  if (G(L)->category_mt != NULL && t->metatable == G(L)->category_mt)
-    G(L)->category_write_epoch++;
+  if (g->category_mt != NULL && t->metatable == g->category_mt)
+    g->category_write_epoch++;
+  if (t->extra_flags & TABLE_IS_INDEX_TARGET)
+    g->index_cache_epoch++;
+  if (ttisstring(key)) {
+    TString *ts = tsvalue(key);
+    if (g->cobj_key[1] != NULL) {
+      if (ts == g->cobj_key[1]) t->extra_flags |= TABLE_HAS_CUNIT;
+    }
+    else if (ts->tsv.len == 7 && getstr(ts)[0] == '_' &&
+             memcmp(getstr(ts), "_c_unit", 7) == 0) {
+      t->extra_flags |= TABLE_HAS_CUNIT;
+    }
+  }
   const TObject *p = luaH_get(t, key);
   t->flags = 0;
   if (p != &luaO_nilobject)
@@ -515,9 +652,12 @@ TObject *luaH_set (lua_State *L, Table *t, const TObject *key) {
 
 
 TObject *luaH_setnum (lua_State *L, Table *t, int key) {
+  global_State *g = G(L);
   luaC_frozenbarrier(L, t);  /* OpenSupCom (M224g): lgc.h */
-  if (G(L)->category_mt != NULL && t->metatable == G(L)->category_mt)
-    G(L)->category_write_epoch++;
+  if (g->category_mt != NULL && t->metatable == g->category_mt)
+    g->category_write_epoch++;
+  if (t->extra_flags & TABLE_IS_INDEX_TARGET)
+    g->index_cache_epoch++;
   const TObject *p = luaH_getnum(t, key);
   if (p != &luaO_nilobject)
     return cast(TObject *, p);

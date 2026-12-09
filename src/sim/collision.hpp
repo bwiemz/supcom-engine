@@ -46,6 +46,11 @@ Vector3 collision_centre(const Entity& e);
 /// without a shape.
 std::optional<std::pair<Vector3, Vector3>> collision_bounds(const Entity& e);
 
+/// Plan-view (X, Z) world bounds of `e`'s collision shape, bit-identical to
+/// `collision_bounds(e)`'s X and Z components while skipping Y rotation work.
+/// Returns false when `e` has no collision shape.
+bool collision_bounds_xz(const Entity& e, f32& min_x, f32& min_z, f32& max_x, f32& max_z);
+
 /// How far `point` lies outside `shape` (worn at `position`, facing
 /// `orientation`): negative inside, by the depth to its nearest face. None
 /// is infinitely far.
@@ -64,6 +69,13 @@ OrientedBox oriented_box(const Vector3& centre, const Quaternion& orientation, c
 
 /// `e`'s box collision shape in the world; none for a sphere or no shape.
 std::optional<OrientedBox> collision_box(const Entity& e);
+
+/// Compute `e`'s world AABB (`out_min`, `out_max`) and, when `e`'s shape is a BOX,
+/// its `OrientedBox` (`out_box`, setting `out_is_box = true`) in a single quaternion
+/// basis pass — bit-identical to `collision_bounds(e)` + `collision_box(e)`.
+/// Returns false when `e` has no collision shape.
+bool collision_bounds_and_box(const Entity& e, Vector3& out_min, Vector3& out_max,
+                              OrientedBox& out_box, bool& out_is_box);
 
 struct BoxContact {
     Vector3 normal;

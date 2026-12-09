@@ -28,12 +28,119 @@ using BoneMatrix = std::array<f32, 16>;
 /// COMMAND, ENGINEER or CONSTRUCTION, STRUCTURE, AIR, NAVAL, LAND).
 enum class IconClass : u8 { Land, Air, Naval, Engineer, Commander, Structure, Generic };
 
+/// Assignable interned path wrapper (pointer-sized, zero heap alloc on copy/assign
+/// from InternedString, source-compatible with string literal assignment/comparison).
+struct InternedPath {
+    InternedString value;
+
+    InternedPath() = default;
+    InternedPath(InternedString v) : value(v) {}     // NOLINT(google-explicit-constructor)
+    InternedPath(std::string_view sv) : value(sv) {} // NOLINT(google-explicit-constructor)
+    InternedPath(const char* s)                      // NOLINT(google-explicit-constructor)
+        : value(s ? std::string_view(s) : std::string_view()) {}
+    InternedPath(const std::string& s) : value(s) {} // NOLINT(google-explicit-constructor)
+
+    InternedPath& operator=(InternedString v) {
+        value = v;
+        return *this;
+    }
+    InternedPath& operator=(std::string_view sv) {
+        value = InternedString(sv);
+        return *this;
+    }
+    InternedPath& operator=(const char* s) {
+        value = s ? InternedString(s) : InternedString();
+        return *this;
+    }
+    InternedPath& operator=(const std::string& s) {
+        value = InternedString(s);
+        return *this;
+    }
+
+    const std::string& str() const { return value.str(); }
+    // NOLINTNEXTLINE(google-explicit-constructor)
+    operator const std::string&() const { return value.str(); }
+    // NOLINTNEXTLINE(google-explicit-constructor)
+    operator InternedString() const { return value; }
+    const char* c_str() const { return value.c_str(); }
+    size_t size() const { return value.size(); }
+    bool empty() const { return value.empty(); }
+
+    friend bool operator==(const InternedPath& a, const InternedPath& b) {
+        return a.value == b.value;
+    }
+    friend bool operator==(const InternedPath& a, const InternedString& b) { return a.value == b; }
+    friend bool operator==(const InternedPath& a, std::string_view b) { return a.value == b; }
+    friend bool operator==(const InternedPath& a, const char* b) { return a.value == b; }
+    friend bool operator==(const InternedPath& a, const std::string& b) { return a.value == b; }
+};
+
+inline std::string_view format_as(const InternedPath& s) {
+    return s.str();
+}
+
+/// Known Moho intel types for O(1) enum comparisons without heap strings.
+enum class IntelType : u8 {
+    Unknown = 0,
+    Vision,
+    WaterVision,
+    Radar,
+    Sonar,
+    Omni,
+    RadarStealth,
+    RadarStealthField,
+    SonarStealth,
+    SonarStealthField,
+    Cloak,
+    CloakField,
+    Spoof,
+};
+
+/// Map a standard Moho intel type name to its enum value (or Unknown).
+IntelType parse_intel_type(std::string_view name);
+/// Pre-interned canonical name for a known IntelType (empty for Unknown).
+InternedString intel_type_interned(IntelType type);
+
+/// Zero-alloc intel type identifier carrying both O(1) IntelType enum and
+/// pre-interned string name (source-compatible with string literal construction/comparison).
+struct IntelTypeName {
+    IntelType kind = IntelType::Unknown;
+    InternedString text;
+
+    IntelTypeName() = default;
+    IntelTypeName(IntelType k) // NOLINT(google-explicit-constructor)
+        : kind(k), text(intel_type_interned(k)) {}
+    IntelTypeName(std::string_view sv) // NOLINT(google-explicit-constructor)
+        : kind(parse_intel_type(sv)),
+          text(kind != IntelType::Unknown ? intel_type_interned(kind) : InternedString(sv)) {}
+    IntelTypeName(const char* s) // NOLINT(google-explicit-constructor)
+        : IntelTypeName(s ? std::string_view(s) : std::string_view()) {}
+    IntelTypeName(const std::string& s) // NOLINT(google-explicit-constructor)
+        : IntelTypeName(std::string_view(s)) {}
+
+    const std::string& str() const { return text.str(); }
+    operator const std::string&() const {
+        return text.str();
+    } // NOLINT(google-explicit-constructor)
+    size_t size() const { return text.size(); }
+    bool empty() const { return text.empty(); }
+    char operator[](size_t i) const { return text.str()[i]; }
+
+    friend bool operator==(const IntelTypeName& a, IntelType b) { return a.kind == b; }
+    friend bool operator==(const IntelTypeName& a, const IntelTypeName& b) {
+        return a.text == b.text;
+    }
+    friend bool operator==(const IntelTypeName& a, std::string_view b) { return a.text == b; }
+    friend bool operator==(const IntelTypeName& a, const char* b) { return a.text == b; }
+    friend bool operator==(const IntelTypeName& a, const std::string& b) { return a.text == b; }
+};
+
 /// A queued order, as the renderer draws its line.
 struct CommandRecord {
     CommandType type = CommandType::Stop;
     EntityId target_id{};
     Vector3 target_pos;
-    std::string blueprint_id; ///< what a build order builds
+    InternedPath blueprint_id; ///< what a build order builds
     bool pending = false;
     bool from_guard = false; ///< a fight its Guard (behind it) broke off for
     u32 command_id = 0;
@@ -47,7 +154,7 @@ struct PendingQueue {
 
 /// An intel range a unit has, on or off (the renderer rings it).
 struct IntelRecord {
-    std::string type; ///< "Radar", "Sonar", "Omni", "Vision", ...
+    IntelTypeName type; ///< "Radar", "Sonar", "Omni", "Vision", ...
     f32 radius = 0;
     bool enabled = true;
 };
@@ -181,7 +288,7 @@ struct EntityRecord {
 struct EffectRecord {
     u32 id = 0;
     EffectType type = EffectType::EMITTER_AT_ENTITY;
-    std::string blueprint_path;
+    InternedPath blueprint_path;
     EntityId entity_id{};
     EntityId target_entity_id{};
     f32 offset_x = 0, offset_y = 0, offset_z = 0;
@@ -189,7 +296,7 @@ struct EffectRecord {
     i32 army = -1;
     f32 light_size = 0;
     f32 light_lifetime = 0; ///< ticks
-    std::string glow_texture, ramp_texture;
+    InternedPath glow_texture, ramp_texture;
     f32 thickness = 0; ///< the THICKNESS param
     f32 length = 0;    ///< the LENGTH param
     /// A beam's reach (M214a), found at capture: none; from `beam_start` to
@@ -301,6 +408,72 @@ struct StaticPropTable {
     }
 };
 
+/// One settled or unsettled decal/splat record in a snapshot.
+struct DecalRecord {
+    u32 id = 0;
+    std::shared_ptr<const DecalSpec> decal;
+    u32 seen_by = 0;
+};
+
+/// Immutable copy-on-write table of settled decals & splats (decal_sight_settled == true),
+/// ascending by effect id. Never mutated after publication, so Phase B reads safely
+/// while SimThread builds new ticks.
+struct DecalSplatTable {
+    u64 generation = 0;
+    std::vector<DecalRecord> entries; ///< ascending id, all settled & immutable
+};
+
+/// Persistent cache for settled decals/splats across captures in a WorldHistory.
+struct DecalSplatCache {
+    struct Slot {
+        u32 id = 0;
+        u32 index = 0;
+        u32 generation = 0;
+    };
+
+    std::shared_ptr<const DecalSplatTable> table;
+    std::vector<Slot> id_to_slot;
+    u32 slot_mask = 0;
+    u32 slot_gen = 1;
+    u64 generation = 0;
+    const SimState* last_sim = nullptr;
+    u32 last_tick = 0;
+    std::vector<u8> alive_scratch;
+    std::vector<DecalRecord> pending_settled;
+
+    void clear();
+    bool find_slot(u32 id, u32& out_index) const;
+    void rebuild_index();
+};
+
+/// Reusable per-capture buffers retained across ticks to eliminate per-tick
+/// heap allocations in Capture::entities / Capture::effects.
+struct CaptureScratch {
+    struct SideLists {
+        size_t begin = 0, end = 0;
+        std::vector<BoneMatrix> bones;
+        std::vector<CommandRecord> commands;
+        std::vector<IntelRecord> intel;
+        std::vector<WeaponRangeRecord> weapon_ranges;
+        std::vector<EntityId> adjacent;
+    };
+
+    std::vector<const Entity*> live_entities;
+    std::vector<SideLists> sides;
+    std::vector<const IEffect*> dynamic_effects;
+    void clear() {
+        live_entities.clear();
+        for (auto& s : sides) {
+            s.bones.clear();
+            s.commands.clear();
+            s.intel.clear();
+            s.weapon_ranges.clear();
+            s.adjacent.clear();
+        }
+        dynamic_effects.clear();
+    }
+};
+
 /// The world as the renderer draws it, captured once per sim beat.
 struct WorldSnapshot {
     u32 tick = 0;
@@ -329,6 +502,20 @@ struct WorldSnapshot {
     std::vector<WeaponRangeRecord> weapon_ranges;
     std::vector<EntityId> adjacent;
     std::vector<EffectRecord> effects;  ///< live effects, in creation order
+    /// Kind-partitioned indices into `effects`, populated by capture_world().
+    /// Self-validating: falls back to scanning `effects` when hand-edited by tests.
+    std::vector<u32> emitter_effect_indices;
+    std::vector<u32> beam_effect_indices;
+    std::vector<u32> trail_effect_indices;
+    bool effect_indices_built = false;
+    size_t effect_indexed_count = 0;
+    /// Settled immutable decals/splats (shared across beats) + tombstones + unsettled overlay.
+    /// When populated (WorldHistory captures), decals/splats are omitted from `effects` so
+    /// dynamic effect passes never scan tens of thousands of terrain decals/splats.
+    std::shared_ptr<const DecalSplatTable> decal_table;
+    std::vector<u32> decal_tombstones; ///< ascending ids in `decal_table` that have died
+    std::vector<DecalRecord> unsettled_decals;
+    bool decal_split_active = false;
     std::vector<ArmyRecord> armies;
     SightMap sight;        ///< the sight army's (WorldHistory::set_sight_army)
     i32 player_result = 0; ///< SimState::player_result()
@@ -360,6 +547,43 @@ struct WorldSnapshot {
     const EntityRecord* find_unit(EntityId id) const;
     bool has_valid_kind_indices() const {
         return kind_indices_built && kind_indexed_count == entities.size();
+    }
+    bool has_valid_effect_indices() const {
+        return effect_indices_built && effect_indexed_count == effects.size();
+    }
+    bool has_decal_split() const { return decal_split_active; }
+    bool is_decal_tombstoned(u32 id) const {
+        if (decal_tombstones.empty()) return false;
+        const auto it = std::lower_bound(decal_tombstones.begin(), decal_tombstones.end(), id);
+        return it != decal_tombstones.end() && *it == id;
+    }
+    template <typename Fn> void for_each_emitter_effect(Fn&& fn) const {
+        if (has_valid_effect_indices()) {
+            for (const u32 idx : emitter_effect_indices) fn(effects[idx]);
+            return;
+        }
+        for (const EffectRecord& fx : effects)
+            if (fx.framed) fn(fx);
+    }
+    template <typename Fn> void for_each_beam_effect(Fn&& fn) const {
+        if (has_valid_effect_indices()) {
+            for (const u32 idx : beam_effect_indices) fn(effects[idx]);
+            return;
+        }
+        for (const EffectRecord& fx : effects)
+            if (fx.beam != EffectRecord::BeamReach::None || fx.type == EffectType::BEAM_EMITTER ||
+                fx.type == EffectType::ATTACHED_BEAM ||
+                fx.type == EffectType::BEAM_ENTITY_TO_ENTITY ||
+                fx.type == EffectType::ATTACHED_EMITTER)
+                fn(fx);
+    }
+    template <typename Fn> void for_each_trail_effect(Fn&& fn) const {
+        if (has_valid_effect_indices()) {
+            for (const u32 idx : trail_effect_indices) fn(effects[idx]);
+            return;
+        }
+        for (const EffectRecord& fx : effects)
+            if (fx.type == EffectType::TRAIL_EMITTER) fn(fx);
     }
     bool is_static_prop_record(const EntityRecord& e) const {
         if (!static_props || static_props->entities.empty()) return false;
@@ -492,6 +716,9 @@ struct WorldSnapshot {
 /// left out. Ids are sequential and never reused within a session, so two
 /// snapshots can be matched by id.
 void capture_world(const SimState& sim, WorldSnapshot& out, i32 sight_army = -1);
+/// Capture `sim` using persistent scratch buffers and settled-decal COW splitting.
+void capture_world(const SimState& sim, WorldSnapshot& out, i32 sight_army,
+                   DecalSplatCache& decal_cache, CaptureScratch* scratch = nullptr);
 
 void capture_pending(const SimState& sim, WorldSnapshot& out);
 
@@ -615,6 +842,8 @@ private:
     std::atomic<i32> sight_army_{-1}; ///< (set between ticks, read by the sim thread)
     WorldEvents events_;
     WorldEvents staged_events_;
+    DecalSplatCache decal_cache_;
+    CaptureScratch capture_scratch_;
 };
 
 /// What one frame draws: the last two beats and how far between them the

@@ -122,6 +122,17 @@ static void freestack (lua_State *L, lua_State *L1) {
   }
 }
 
+static void drain_intrusive_pool (void **head, int *count, size_t elem_size) {
+  void *p = *head;
+  while (p != NULL) {
+    void *next = *cast(void **, p);
+    luaM_realloc(NULL, p, elem_size, 0);
+    p = next;
+  }
+  *head = NULL;
+  *count = 0;
+}
+
 static void drain_thread_pools (global_State *g) {
   int i;
   for (i = 0; i < g->nthread_pool; i++) {
@@ -139,6 +150,17 @@ static void drain_thread_pools (global_State *g) {
                  cast(lu_mem, BASIC_CI_SIZE) * sizeof(CallInfo), 0);
   }
   g->nci_pool = 0;
+  drain_intrusive_pool(&g->table_pool, &g->ntable_pool, sizeof(Table));
+  drain_intrusive_pool(&g->node2_pool, &g->nnode2_pool, 2 * sizeof(Node));
+  drain_intrusive_pool(&g->node4_pool, &g->nnode4_pool, 4 * sizeof(Node));
+  drain_intrusive_pool(&g->vec3_pool, &g->nvec3_pool, 3 * sizeof(TObject));
+  drain_intrusive_pool(&g->lclosure0_pool, &g->nlclosure0_pool, sizeLclosure(0));
+  drain_intrusive_pool(&g->lclosure1_pool, &g->nlclosure1_pool, sizeLclosure(1));
+  drain_intrusive_pool(&g->upval_pool, &g->nupval_pool, sizeof(UpVal));
+  if (g->index_cache != NULL) {
+    free(g->index_cache);
+    g->index_cache = NULL;
+  }
 }
 
 
@@ -170,11 +192,17 @@ static void f_luaopen (lua_State *L, void *ud) {
   g->currentwhite = STR_WHITE0;
   g->sweepstr_active = 0;
   g->sweepstrgc = 0;
+  g->nrootgc = 0;
+  g->sweep_obj_remaining = 0;
+  g->sweep_budget_ticks = 0;
   g->manualgc = 0;
   g->frozengc = NULL;
   g->frozenroots = NULL;
   g->nfrozenroots = 0;
   g->sizefrozenroots = 0;
+  g->parallel_for = NULL;
+  g->parallel_ud = NULL;
+  g->parallel_workers = 0;
   memset(g->mt, 0, sizeof(g->mt));  /* LuaPlus: init per-type metatables */
   g->hostdata = NULL;
   memset(g->hostkey, 0, sizeof(g->hostkey));
@@ -188,9 +216,27 @@ static void f_luaopen (lua_State *L, void *ud) {
   g->category_mt = NULL;
   g->gc_epoch = 0;
   g->category_write_epoch = 0;
+  g->frozen_write_epoch = 0;
+  g->index_cache_epoch = 1;
+  g->index_cache = NULL;
+  g->single_sim_gen = 0;
   g->nthread_pool = 0;
   g->nstack_pool = 0;
   g->nci_pool = 0;
+  g->table_pool = NULL;
+  g->ntable_pool = 0;
+  g->node2_pool = NULL;
+  g->nnode2_pool = 0;
+  g->node4_pool = NULL;
+  g->nnode4_pool = 0;
+  g->vec3_pool = NULL;
+  g->nvec3_pool = 0;
+  g->lclosure0_pool = NULL;
+  g->nlclosure0_pool = 0;
+  g->lclosure1_pool = NULL;
+  g->nlclosure1_pool = 0;
+  g->upval_pool = NULL;
+  g->nupval_pool = 0;
   setnilvalue(gkey(g->dummynode));
   setnilvalue(gval(g->dummynode));
   g->dummynode->next = NULL;

@@ -57,7 +57,9 @@ class VirtualFileSystem;
 
 namespace osc::sim {
 
+class LineColliderGrid;
 struct ProjectileBlueprintInfo;
+struct ProjectileSpeculativeStep;
 
 class AnimCache;
 class BoneCache;
@@ -404,6 +406,41 @@ public:
 
     /// Process-wide worker pool for deterministic read-only sim parallelism.
     osc::WorkerPool& worker_pool() const { return osc::WorkerPool::instance(); }
+
+    /// Resolve the owning SimState for an EntityRegistry, or nullptr for standalone registries.
+    static SimState* from_registry(const EntityRegistry* reg);
+    bool destroying() const { return destroying_; }
+
+    /// Fast digest of all army alliance bitmasks so speculative weapon/order/projectile
+    /// commits catch direct one-way alliance changes (e.g. SetAllianceOneWay).
+    u64 alliance_digest() const;
+
+    /// Precise world-mutation epochs for speculative parallel passes (S1, S3, S4, S5).
+    u64 target_world_epoch() const { return target_world_epoch_; }
+    void bump_target_world_epoch() { ++target_world_epoch_; }
+    u64 proj_world_epoch() const { return proj_world_epoch_; }
+    void bump_proj_world_epoch() { ++proj_world_epoch_; }
+    u64 intel_world_epoch() const { return intel_world_epoch_; }
+    void bump_intel_world_epoch() { ++intel_world_epoch_; }
+
+    /// Lifecycle hooks invoked by Entity mutators (zero edits to EntityRegistry required).
+    void on_entity_registered(Entity& entity);
+    void on_entity_unlinking(Entity& entity);
+    void on_entity_destroyed_flag(Entity& entity);
+    void on_entity_army_changed(Entity& entity);
+    void on_entity_shape_changed(Entity& entity);
+    void on_entity_coords_advanced(Entity& entity);
+    void mark_raised_platforms_grid_dirty() { raised_platforms_grid_dirty_ = true; }
+
+    /// Compact list of live Shield entities sorted in ascending EntityId order (S7).
+    /// Rebuilt lazily only when shields register, unregister, or load.
+    const std::vector<Entity*>& shield_entities() const;
+
+    /// Diagnostic parity switches: force speculative parallel passes onto serial execution.
+    void set_force_serial_weapons(bool on) { force_serial_weapons_ = on; }
+    void set_force_serial_orders(bool on) { force_serial_orders_ = on; }
+    void set_force_serial_projectiles(bool on) { force_serial_projectiles_ = on; }
+    void set_force_serial_recon(bool on) { force_serial_recon_ = on; }
 
     /// One beat, Moho's Sim::AdvanceBeat: its commands, its tick unless the game is paused or
     /// over, then the deletion queue, the effects, the Lua collection and the checksum.
@@ -989,6 +1026,8 @@ public:
         playable_x0_ = x0; playable_z0_ = z0;
         playable_x1_ = x1; playable_z1_ = z1;
         has_playable_rect_ = true;
+        bump_target_world_epoch();
+        bump_intel_world_epoch();
     }
     bool has_playable_rect() const { return has_playable_rect_; }
     f32 playable_x0() const { return playable_x0_; }
@@ -1178,7 +1217,9 @@ private:
     void update_entities();
     Entity* attach_parent(const Entity& e) const;
     void follow_parent(Entity& e, const Entity& parent);
-    Entity::Walk step_entity(Entity& e, bool attached, SimContext& ctx);
+    Entity::Walk step_entity(Entity& e, bool attached, SimContext& ctx,
+                             const ProjectileSpeculativeStep* proj_spec = nullptr,
+                             const LineColliderGrid* line_grid = nullptr);
     /// What follows a unit separation or no-rush moved after the walk follows it again.
     void refollow_attached();
     struct Followed {
@@ -1247,6 +1288,7 @@ private:
     void destroy_gone_blips(u32 army);
     void destroy_gone_blips_list(u32 army, const std::vector<EntityId>& gone);
     void refresh_blips();
+    void refresh_one_blip(const Entity& e, BlipSnapshot* snaps);
     void refresh_one_blip(EntityId id, std::array<BlipSnapshot, MAX_VIS_ARMIES>& snaps);
     /// The units alive, by army, then id: the order Moho's ReconTick walks them in (EntId).
     void fill_units_by_army(std::vector<EntityId>& out) const;
@@ -1275,6 +1317,9 @@ private:
     u8 recon_detect(const Entity& e, const Vector3& pos, u32 viewer, u32 sharers) const;
 
     lua_State* L_;
+    // Declared before entity_registry_ so it outlives the registry and its
+    // entities during ~SimState() destruction.
+    bool destroying_ = false;
     // Declared before entity_registry_ so it outlives the registry that holds a
     // SimRandom* into it (registry destruction must not see a dead RNG).
     SimRandom sim_random_;                    // deterministic, seeded per game
@@ -1450,6 +1495,41 @@ private:
     u32 recon_held_stamp_ = 0;
     u32 gone_full_scan_mask_ = 0;
     bool blips_full_refresh_ = false;
+
+    // Precise world-mutation epochs for speculative parallel passes (S1, S3, S4, S5).
+    u64 target_world_epoch_ = 1;
+    u64 proj_world_epoch_ = 1;
+    u64 intel_world_epoch_ = 1;
+
+    // S7: compact live shield index (ascending EntityId order, lazy rebuild).
+    mutable std::vector<Entity*> shield_entities_;
+    mutable bool shield_entities_dirty_ = true;
+
+    // S2a: spatial bitset acceleration for raised-platform structures (32u cells).
+    struct RaisedPlatformBox {
+        f32 min_x = 0.0f;
+        f32 min_z = 0.0f;
+        f32 max_x = 0.0f;
+        f32 max_z = 0.0f;
+        const Unit* unit = nullptr;
+    };
+    void rebuild_raised_platform_grid(const std::vector<Unit*>& platforms) const;
+    mutable std::vector<RaisedPlatformBox> raised_platform_boxes_;
+    mutable std::vector<u64> raised_platform_cells_;
+    mutable u32 raised_platform_grid_w_ = 0;
+    mutable u32 raised_platform_grid_h_ = 0;
+    mutable size_t raised_platform_cached_count_ = 0;
+    mutable bool raised_platforms_grid_dirty_ = true;
+
+    // S5: dirty-tracked unit list in (army, EntityId) order for recon_tick.
+    mutable bool units_by_army_dirty_ = true;
+    mutable std::vector<EntityId> units_by_army_cache_;
+
+    // Speculative-vs-forced-serial parity switches (tests only; false by default).
+    bool force_serial_weapons_ = false;
+    bool force_serial_orders_ = false;
+    bool force_serial_projectiles_ = false;
+    bool force_serial_recon_ = false;
 
 public:
     // Build preview ghost (set by UI, consumed by renderer)

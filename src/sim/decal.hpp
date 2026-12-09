@@ -1,11 +1,69 @@
 #pragma once
 
+#include "core/interned_string.hpp"
 #include "core/types.hpp"
 #include "sim/entity.hpp"
 
 #include <string>
+#include <string_view>
 
 namespace osc::sim {
+
+/// Interned string field for DecalSpec: 1-pointer copy/destruct with zero heap
+/// allocations per splat, source-compatible with std::string / string_view /
+/// const char* reads and writes across renderer and tests.
+struct DecalString {
+    InternedString value;
+
+    DecalString() = default;
+    DecalString(InternedString s) noexcept : value(s) {} // NOLINT(google-explicit-constructor)
+    DecalString(std::string_view sv) : value(sv) {}      // NOLINT(google-explicit-constructor)
+    DecalString(const std::string& s) : value(s) {}      // NOLINT(google-explicit-constructor)
+    DecalString(const char* s)                           // NOLINT(google-explicit-constructor)
+        : value(s ? std::string_view(s) : std::string_view{}) {}
+
+    DecalString& operator=(InternedString s) noexcept {
+        value = s;
+        return *this;
+    }
+    DecalString& operator=(std::string_view sv) {
+        value = InternedString(sv);
+        return *this;
+    }
+    DecalString& operator=(const std::string& s) {
+        value = InternedString(s);
+        return *this;
+    }
+    DecalString& operator=(const char* s) {
+        value = InternedString(s ? std::string_view(s) : std::string_view{});
+        return *this;
+    }
+
+    const std::string& str() const noexcept { return value.str(); }
+    operator const std::string&() const noexcept { // NOLINT(google-explicit-constructor)
+        return value.str();
+    }
+    operator std::string_view() const noexcept { // NOLINT(google-explicit-constructor)
+        return value.str();
+    }
+    operator InternedString() const noexcept { // NOLINT(google-explicit-constructor)
+        return value;
+    }
+    const char* c_str() const noexcept { return value.c_str(); }
+    size_t size() const noexcept { return value.size(); }
+    bool empty() const noexcept { return value.empty(); }
+
+    friend bool operator==(const DecalString& a, const DecalString& b) noexcept {
+        return a.value == b.value;
+    }
+    friend bool operator==(const DecalString& a, std::string_view b) noexcept {
+        return a.value == b;
+    }
+    friend bool operator==(const DecalString& a, const std::string& b) noexcept {
+        return a.value == b;
+    }
+    friend bool operator==(const DecalString& a, const char* b) noexcept { return a.value == b; }
+};
 
 /// A decal or splat a script made (Moho's SDecalInfo; M212c): CreateDecal,
 /// CreateSplat and CreateSplatOnBone. Placed by its corner, as the map's
@@ -13,9 +71,9 @@ namespace osc::sim {
 /// axes, `size_x` by `size_z`.
 struct DecalSpec {
     bool splat = false;
-    std::string type;     ///< CreateDecal's type name ("Albedo", ...); empty for a splat
-    std::string texture1; ///< as the script named them (the renderer resolves them)
-    std::string texture2;
+    DecalString type;     ///< CreateDecal's type name ("Albedo", ...); empty for a splat
+    DecalString texture1; ///< as the script named them (the renderer resolves them)
+    DecalString texture2;
     Vector3 position; ///< the footprint's corner
     f32 rotation_y = 0;
     f32 size_x = 1, size_z = 1;

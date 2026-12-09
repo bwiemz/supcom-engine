@@ -1712,6 +1712,11 @@ void Renderer::clear_scene() {
     frame_prepared_ = false;
     ui_collected_this_frame_ = false;
     main_world_view_resources_ = true;
+    last_prewarmed_effect_serial_ = 0;
+    fog_circles_serial_ = 0;
+    fog_circles_army_ = -2;
+    vision_renderer_.set_off();
+    minimap_vision_.set_off();
     destroy_terrain_strata_ubo();
     camera_.set_ground(nullptr, false, 0.0f);
     cameras_.for_each_other([](Camera& camera) { camera.set_ground(nullptr, false, 0.0f); });
@@ -1959,6 +1964,7 @@ void Renderer::load_map_decals(const map::Terrain& terrain) {
             decal_bounds(d, min_x, min_z, max_x, max_z);
             sd.mid_x = (min_x + max_x) * 0.5f;
             sd.mid_z = (min_z + max_z) * 0.5f;
+            sd.ground_y = terrain.get_terrain_height(sd.mid_x, sd.mid_z);
             sd.radius = 0.5f * std::hypot(max_x - min_x, max_z - min_z);
             sd.cut_off_lod = d.cut_off_lod;
             sd.near_cut_off_lod = d.near_cut_off_lod;
@@ -1968,11 +1974,27 @@ void Renderer::load_map_decals(const map::Terrain& terrain) {
             if (sd.index_count == 0) continue;
             // Loaded with the map, as Moho loads a map's decal textures: the
             // first frame shows them, every frame of an animated one too.
-            for (const std::string& frame : decal_frames(sd.albedo_path))
-                (void)texture_cache_.get_blocking(frame);
-            if (!sd.spec_path.empty())
-                for (const std::string& frame : decal_frames(sd.spec_path))
-                    (void)texture_cache_.get_blocking(frame);
+            const auto& albedo_seq = decal_frames(sd.albedo_path);
+            sd.animated_albedo = albedo_seq.size() > 1;
+            for (const std::string& frame : albedo_seq) (void)texture_cache_.get_blocking(frame);
+            if (!sd.spec_path.empty()) {
+                const auto& spec_seq = decal_frames(sd.spec_path);
+                sd.animated_spec = spec_seq.size() > 1;
+                for (const std::string& frame : spec_seq) (void)texture_cache_.get_blocking(frame);
+            }
+            if (!sd.animated_albedo) {
+                if (const GPUTexture* t = texture_cache_.drawable(sd.albedo_path)) {
+                    sd.cached_albedo_ds = t->descriptor_set;
+                }
+            }
+            if (!sd.animated_spec) {
+                if (sd.spec_path.empty()) {
+                    sd.cached_spec_ds = texture_cache_.specteam_fallback_descriptor();
+                } else if (const GPUTexture* t = texture_cache_.drawable(sd.spec_path)) {
+                    sd.cached_spec_ds = t->descriptor_set;
+                }
+            }
+            sd.cached_tex_epoch = texture_cache_.epoch();
             stored_decals_.push_back(std::move(sd));
         }
         if (!indices.empty())
@@ -2270,25 +2292,30 @@ void Renderer::prepare_live_and_ui(const sim::FrameView& view, sim::WorldEvents&
         border_meshes_ = map_border_meshes(L);
 
         // Pre-warm newly seen effect blueprints while the sim is idle.
+        // Gate on snapshot serial so repeated-tick frames skip the scan.
         if (L && view.cur()) {
-            for (const sim::EffectRecord& fx : view.cur()->effects) {
-                if (fx.blueprint_path.empty()) continue;
-                switch (fx.type) {
-                case sim::EffectType::EMITTER_AT_ENTITY:
-                case sim::EffectType::EMITTER_AT_BONE:
-                case sim::EffectType::ATTACHED_EMITTER:
-                    (void)emitter_bp_cache_.get(fx.blueprint_path, L);
-                    break;
-                case sim::EffectType::BEAM_EMITTER:
-                case sim::EffectType::ATTACHED_BEAM:
-                case sim::EffectType::BEAM_ENTITY_TO_ENTITY:
-                    (void)beam_bp_cache_.get(fx.blueprint_path, L);
-                    break;
-                case sim::EffectType::TRAIL_EMITTER:
-                    (void)trail_bp_cache_.get(fx.blueprint_path, L);
-                    break;
-                default: break;
-                }
+            const sim::WorldSnapshot& snap = *view.cur();
+            if (snap.serial == 0 || snap.serial != last_prewarmed_effect_serial_) {
+                last_prewarmed_effect_serial_ = snap.serial;
+                snap.for_each_emitter_effect([&](const sim::EffectRecord& fx) {
+                    if (fx.blueprint_path.empty()) return;
+                    if (fx.type == sim::EffectType::EMITTER_AT_ENTITY ||
+                        fx.type == sim::EffectType::EMITTER_AT_BONE ||
+                        fx.type == sim::EffectType::ATTACHED_EMITTER) {
+                        (void)emitter_bp_cache_.get(fx.blueprint_path, L);
+                    }
+                });
+                snap.for_each_beam_effect([&](const sim::EffectRecord& fx) {
+                    if (fx.blueprint_path.empty()) return;
+                    if (fx.type == sim::EffectType::BEAM_EMITTER ||
+                        fx.type == sim::EffectType::ATTACHED_BEAM ||
+                        fx.type == sim::EffectType::BEAM_ENTITY_TO_ENTITY) {
+                        (void)beam_bp_cache_.get(fx.blueprint_path, L);
+                    }
+                });
+                snap.for_each_trail_effect([&](const sim::EffectRecord& fx) {
+                    if (!fx.blueprint_path.empty()) (void)trail_bp_cache_.get(fx.blueprint_path, L);
+                });
             }
         }
 
@@ -2404,6 +2431,13 @@ void Renderer::render_snapshot(const sim::FrameView& view, const BuildGhost* gho
     mesh_draws_.fill(0); // this frame's, for tests (M211k)
     cartographic_mesh_draws_.fill(0);
 
+    // Shared single 1024x1024 R8 fog-of-war mask recorded ONCE per dirty slot
+    // before any cartographic minimap, cartographic main view, or scene pass.
+    if (fog_on_) {
+        vision_renderer_.record_mask(cmd_, fi);
+        minimap_vision_.use_shared_mask(vision_renderer_, fi);
+    }
+
     // The movies' new frames and newly discovered strategic icon atlas tiles
     // (barriers / offscreen blit passes, before any scene render pass)
     movie_textures_.record(cmd_);
@@ -2413,7 +2447,6 @@ void Renderer::render_snapshot(const sim::FrameView& view, const BuildGhost* gho
     // its range rings and fog drawn into it — skipped on clean frames where
     // the active double-buffered minimap slot is reused.
     if (cartographic_view_ && minimap_record_slot_) {
-        minimap_vision_.record_mask(cmd_, fi);
         const u32 slot = *minimap_record_slot_;
         cartographic_.record(
             cmd_, slot, *cartographic_view_,
@@ -2444,6 +2477,10 @@ void Renderer::render_snapshot(const sim::FrameView& view, const BuildGhost* gho
         update_view_effects(other, vp2, frustum2, view, frame_events_, ghost, L, selected_ids,
                             false);
         strategic_icon_renderer_.record_atlas_updates(cmd_);
+        if (fog_on_) {
+            vision_renderer_.record_mask(cmd_, other);
+            minimap_vision_.use_shared_mask(vision_renderer_, other);
+        }
         record_view(other, vp2, frustum2, ticks, true);
         capture_view_dispatch(1);
         layers.push_back({view_area_, overlay_renderer_.drawn()});
@@ -2481,11 +2518,8 @@ void Renderer::render_snapshot(const sim::FrameView& view, const BuildGhost* gho
 void Renderer::record_view(u32 fi, const std::array<f32, 16>& vp, const Frustum& frustum, f32 ticks,
                            bool after_another) {
     // A cartographic view's frame, through its camera, in its rect: its
-    // range rings (at its zoom) and the fog
+    // range rings (at its zoom) and the fog (reading the shared 2D R8 mask).
     if (cartographic_main_) {
-        if (!minimap_vision_.mask_ready(fi)) {
-            minimap_vision_.record_mask(cmd_, fi);
-        }
         cartographic_main_ = cartographic_.record_main_frame(
             cmd_, fi, window_width_, window_height_, view_area_, vp.data(),
             [&](VkCommandBuffer cmd, const f32* view_proj, const VkRect2D& area) {
@@ -2517,9 +2551,6 @@ void Renderer::record_view(u32 fi, const std::array<f32, 16>& vp, const Frustum&
     // ==================== MAIN PASS ====================
     PROFILE_ZONE("Render::main_pass");
     gpu_queries_.mark(cmd_, GpuFrameQueries::Pass::Main);
-    if (!cartographic_main_) {
-        vision_renderer_.record_mask(cmd_, fi);
-    }
     if (after_another) {
         keep_scene_drawn();
     }
@@ -3933,8 +3964,8 @@ void Renderer::update_view_effects(u32 fi, const std::array<f32, 16>& vp, const 
 
     upload_world_shapes(fi);
     if (!primary && fog_on_) {
-        vision_renderer_.update(fog_circles_, fi);
-        minimap_vision_.update(fog_circles_, fi);
+        const u64 serial = view.cur() ? view.cur()->serial : 0;
+        vision_renderer_.update(fog_circles_, fi, serial, player_army_);
     }
 
     // FA's range overlays (Moho's RangeRenderer), for the focus army
@@ -3989,7 +4020,8 @@ void Renderer::update_view_effects(u32 fi, const std::array<f32, 16>& vp, const 
                                terrain_mesh_, view_camera_->view(), {ex, ey, ez},
                                view_camera_->tan_half_fov_y(aspect) * aspect, frustum,
                                texture_cache_, fi, fidelity(),
-                               frame_ui_registry_ ? &frame_ui_registry_->user_decals() : nullptr);
+                               frame_ui_registry_ ? &frame_ui_registry_->user_decals() : nullptr,
+                               offscreen_ || record_dispatch_);
     }
 
     // Update strategic icons (zoom-dependent 2D icons replacing 3D meshes)
@@ -4469,7 +4501,7 @@ const std::string* Renderer::decal_frame(const std::string& path, f32 ticks) {
 }
 
 void Renderer::collect_frame_decals(const Frustum& frustum, f32 ticks) {
-    frame_decals_.clear();
+    for (auto& bucket : frame_decals_) bucket.clear();
     if (!decals_enabled_ || !terrain_) return;
     const f32 aspect = view_aspect();
     const f32 half_width = view_camera_->tan_half_fov_y(aspect) * aspect;
@@ -4479,40 +4511,49 @@ void Renderer::collect_frame_decals(const Frustum& frustum, f32 ticks) {
     view_camera_->eye_position(ex, ey, ez);
     const std::array<f32, 3> eye = {ex, ey, ez};
     const std::array<f32, 16> view = view_camera_->view();
+    const u64 tex_epoch = texture_cache_.epoch();
     // The map's decals are fidelity 1 (CWldTerrainDecal's load): the low
     // fidelity terrain draws none of them (M212h).
     for (const StoredDecal& sd : stored_decals_) {
         if (fidelity() == 0) break;
-        const f32 ground = terrain_->get_terrain_height(sd.mid_x, sd.mid_z);
+        const f32 ground = sd.ground_y;
         if (!frustum.is_sphere_visible(sd.mid_x, ground, sd.mid_z, sd.radius + 64.0f)) continue;
         const f32 alpha =
             decal_lod_alpha(sd.cut_off_lod, sd.near_cut_off_lod,
                             decal_lod_metric(view, eye, half_width, sd.mid_x, ground, sd.mid_z));
         if (alpha < 1.0f / 255.0f) continue;
-        // Its albedo and specular, each a frame of its sequence (CAnimTexture)
-        frame_decals_.push_back({sd.technique, decal_frame(sd.albedo_path, ticks),
-                                 decal_frame(sd.spec_path, ticks), sd.u, sd.v, alpha, sd.rotation_y,
-                                 sd.first_index, sd.index_count, false});
+        const bool static_ds = !sd.animated_albedo && !sd.animated_spec &&
+                               sd.cached_tex_epoch == tex_epoch &&
+                               sd.cached_albedo_ds != VK_NULL_HANDLE;
+        const std::string* albedo_path = static_ds ? nullptr : decal_frame(sd.albedo_path, ticks);
+        const std::string* spec_path = static_ds ? nullptr : decal_frame(sd.spec_path, ticks);
+        frame_decals_[static_cast<size_t>(sd.technique)].push_back(
+            {sd.technique, albedo_path, spec_path, static_ds ? sd.cached_albedo_ds : VK_NULL_HANDLE,
+             static_ds ? sd.cached_spec_ds : VK_NULL_HANDLE, sd.u, sd.v, alpha, sd.rotation_y,
+             sd.first_index, sd.index_count, false});
     }
     // The scripts' are terrain decals too: their textures animate alike
-    for (const auto& d : runtime_decals_.decal_draws())
-        frame_decals_.push_back({d.technique, decal_frame(d.decal->info.texture_path, ticks),
-                                 decal_frame(d.decal->info.texture2_path, ticks), d.u, d.v, d.alpha,
-                                 d.decal->info.rotation_y, d.first_index, d.index_count, true});
+    for (const auto& d : runtime_decals_.decal_draws()) {
+        frame_decals_[static_cast<size_t>(d.technique)].push_back(
+            {d.technique, decal_frame(d.decal->info.texture_path, ticks),
+             decal_frame(d.decal->info.texture2_path, ticks), VK_NULL_HANDLE, VK_NULL_HANDLE, d.u,
+             d.v, d.alpha, d.decal->info.rotation_y, d.first_index, d.index_count, true});
+    }
 }
 
 void Renderer::record_decals(VkCommandBuffer cmd, u32 fi, DecalTechnique technique,
                              VkPipeline pipeline, const std::array<f32, 16>& view_proj) {
     if (!pipeline || !terrain_ || !decal_mask_ds_ || !terrain_tex_ds_ || !shadow_ds_[fi]) return;
-    const bool any = std::any_of(frame_decals_.begin(), frame_decals_.end(),
-                                 [&](const FrameDecal& d) { return d.technique == technique; });
-    if (!any) return;
+    const auto& bucket = frame_decals_[static_cast<size_t>(technique)];
+    if (bucket.empty()) return;
     // Every decal technique's pipeline shares decal_layout_'s sets and push
-    // block.
+    // block. Bind shared sets 0, 1, and mask set 4 once per technique pass.
     vkc::bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
     const std::array<VkDescriptorSet, 2> shared = {terrain_tex_ds_, shadow_ds_[fi]};
     vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, decal_layout_, 0,
                               static_cast<u32>(shared.size()), shared.data(), 0, nullptr);
+    vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, decal_layout_, 4, 1,
+                              &decal_mask_ds_, 0, nullptr);
     VkBuffer vertices = terrain_mesh_.vertex_buffer();
     const VkDeviceSize no_offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &vertices, &no_offset);
@@ -4533,24 +4574,34 @@ void Renderer::record_decals(VkCommandBuffer cmd, u32 fi, DecalTechnique techniq
     if (technique == DecalTechnique::WaterAlbedo) pc.eye[3] = water_renderer_.water_elevation();
     VkDescriptorSet no_spec = texture_cache_.specteam_fallback_descriptor();
     std::optional<bool> bound_runtime;
-    for (const FrameDecal& d : frame_decals_) {
-        if (d.technique != technique) continue;
+    VkDescriptorSet bound_albedo = VK_NULL_HANDLE;
+    VkDescriptorSet bound_spec = VK_NULL_HANDLE;
+    for (const FrameDecal& d : bucket) {
         VkBuffer indices = d.runtime ? runtime_decals_.index_buffer(fi) : decal_indices_.buffer;
         if (!indices) continue;
         if (bound_runtime != d.runtime) {
             vkCmdBindIndexBuffer(cmd, indices, 0, VK_INDEX_TYPE_UINT32);
             bound_runtime = d.runtime;
         }
-        const GPUTexture* albedo = texture_cache_.drawable(*d.albedo);
-        if (!albedo) continue; // still loading
-        const GPUTexture* spec = texture_cache_.drawable(*d.spec);
-        if (!spec && texture_cache_.pending(*d.spec)) {
-            continue;
+        VkDescriptorSet albedo_ds = d.albedo_ds;
+        VkDescriptorSet spec_ds = d.spec_ds;
+        if (!albedo_ds) {
+            const GPUTexture* albedo = texture_cache_.drawable(*d.albedo);
+            if (!albedo) continue; // still loading
+            albedo_ds = albedo->descriptor_set;
+            const GPUTexture* spec = texture_cache_.drawable(*d.spec);
+            if (!spec && texture_cache_.pending(*d.spec)) continue;
+            spec_ds = spec ? spec->descriptor_set : no_spec;
+        } else if (!spec_ds) {
+            spec_ds = no_spec;
         }
-        const std::array<VkDescriptorSet, 3> own = {
-            albedo->descriptor_set, spec ? spec->descriptor_set : no_spec, decal_mask_ds_};
-        vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, decal_layout_, 2,
-                                  static_cast<u32>(own.size()), own.data(), 0, nullptr);
+        if (albedo_ds != bound_albedo || spec_ds != bound_spec) {
+            const std::array<VkDescriptorSet, 2> own = {albedo_ds, spec_ds};
+            vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, decal_layout_, 2,
+                                      static_cast<u32>(own.size()), own.data(), 0, nullptr);
+            bound_albedo = albedo_ds;
+            bound_spec = spec_ds;
+        }
         std::memcpy(pc.u, d.u, sizeof(pc.u));
         std::memcpy(pc.v, d.v, sizeof(pc.v));
         pc.map_alpha[2] = d.alpha;
@@ -5377,16 +5428,20 @@ void Renderer::update_fog(const sim::FrameView& view, u32 fi) {
     const sim::WorldSnapshot* cur = view.cur();
     fog_on_ = fog_enabled_ && player_army_ >= 0 && cur && cur->sight.army == player_army_ &&
               !cur->sight.everywhere;
-    fog_circles_.clear();
     // The world's, and the cartographic frames' (the minimap's, a main
-    // view's): the same circles
+    // view's): share the single 1024x1024 R8 mask recorded on vision_renderer_.
     if (fog_on_) {
-        fog_circles_ = vision_circles(view, player_army_);
-        vision_renderer_.update(fog_circles_, fi);
-        if (minimap_record_slot_ || cartographic_main_) {
-            minimap_vision_.update(fog_circles_, fi);
+        const u64 serial = cur->serial;
+        if (serial == 0 || serial != fog_circles_serial_ || player_army_ != fog_circles_army_) {
+            fog_circles_ = vision_circles(view, player_army_);
+            fog_circles_serial_ = serial;
+            fog_circles_army_ = player_army_;
         }
+        vision_renderer_.update(fog_circles_, fi, serial, player_army_);
     } else {
+        fog_circles_.clear();
+        fog_circles_serial_ = 0;
+        fog_circles_army_ = -2;
         vision_renderer_.set_off();
         minimap_vision_.set_off();
     }

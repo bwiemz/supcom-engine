@@ -48,6 +48,10 @@ public:
     bool unit_blocked_at(EntityId unit, f32 x, f32 z, i32 mode) const override;
     bool swept_blocked(EntityId unit, const path::WorldPoint& from, const path::WorldPoint& to,
                        i32 mode) const override;
+    bool prepare_owner(EntityId unit, path::BlockerOwner& out) const override;
+    bool unit_blocked_prepared(const path::BlockerOwner& owner, path::Cell cell,
+                               i32 mode) const override;
+    bool thread_safe() const override { return true; }
 
 private:
     const SimState& sim_;

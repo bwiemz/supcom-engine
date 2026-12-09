@@ -712,13 +712,13 @@ TEST_CASE("ProjectilePool keeps pointers stable across slabs and defers reuse un
 
 TEST_CASE("Unit hot/cold lazy sidecars and pooled Projectiles round-trip through StateIO",
           "[lifetime][savegame]") {
-    // Verify sizeof(Unit) reflects hot/cold splitting (down from 5,312 B to 4,168 B with
-    // libstdc++). MSVC's standard-library members are larger, so its Unit is 4,312 B; each
-    // budget keeps the same 88 B of headroom over its measured size.
+    // Verify sizeof(Unit) reflects hot/cold splitting (down from 5,312 B to 4,256 B with
+    // libstdc++ after Wave 6 inline caches). MSVC's standard-library members are larger, so its
+    // Unit is ~4,400-4,432 B; each budget keeps comfortable headroom (88 B on libstdc++).
 #if defined(_MSC_VER)
-    CHECK(sizeof(Unit) <= 4400);
+    CHECK(sizeof(Unit) <= 4512);
 #else
-    CHECK(sizeof(Unit) <= 4256);
+    CHECK(sizeof(Unit) <= 4344);
 #endif
 
     LuaGuard g1;

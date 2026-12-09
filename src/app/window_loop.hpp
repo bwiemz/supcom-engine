@@ -269,6 +269,10 @@ private:
     std::optional<renderer::BuildGhost> cached_ghost;
     bool root_resize_pending = false;
     std::optional<bool> tracking_notice;
+    bool last_over_ui_valid = false;
+    bool last_over_ui_value = false;
+    f64 last_over_ui_mx = 0.0;
+    f64 last_over_ui_my = 0.0;
     u32 job_tick0 = 0;
     /// --save-at's ticks in this window: the next to save at (an index)
     size_t next_save = 0;

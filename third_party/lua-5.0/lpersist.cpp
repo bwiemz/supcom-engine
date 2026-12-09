@@ -733,6 +733,8 @@ class Unpersister {
     g_->category_mt = cat_mt;
     g_->gc_epoch++;
     g_->category_write_epoch++;
+    g_->index_cache_epoch++;
+    g_->single_sim_gen = loaded_single_sim_gen_;
     committed = true;
     L_->top = L_->base;
     thaw();
@@ -778,12 +780,14 @@ class Unpersister {
       o->gch.marked &= static_cast<lu_byte>(~((1 << FROZENBIT) | (1 << FROZENROOTBIT) | (1 << 4)));
       o->gch.next = g_->rootgc;
       g_->rootgc = o;
+      g_->nrootgc++;
       o = next;
     }
     g_->frozengc = nullptr;
     luaM_freearray(L_, g_->frozenroots, g_->sizefrozenroots, Table *);
     g_->frozenroots = nullptr;
     g_->nfrozenroots = g_->sizefrozenroots = 0;
+    g_->frozen_write_epoch++;
   }
 
   // What the saved game froze, frozen again, as lua_freeze leaves it (lgc.c):
@@ -820,6 +824,7 @@ class Unpersister {
         *p = o->gch.next;
         o->gch.next = g_->frozengc;
         g_->frozengc = o;
+        if (g_->nrootgc > 0) g_->nrootgc--;
       } else {
         p = &o->gch.next;
       }
@@ -1080,6 +1085,28 @@ class Unpersister {
     }
   }
 
+  void note_loaded_cobj_key(Table *h, const TObject *k, const TObject *v) {
+    if (!ttisstring(k) || ttisnil(v)) return;
+    const TString *ts = tsvalue(k);
+    if (ts->tsv.len == 7 && std::memcmp(getstr(ts), "_c_unit", 7) == 0) {
+      h->extra_flags |= TABLE_HAS_CUNIT;
+    } else if (ts->tsv.len == 10 && std::memcmp(getstr(ts), "_c_sim_gen", 10) == 0) {
+      h->extra_flags |= TABLE_HAS_SIMGEN;
+      if (ttisnumber(v)) {
+        const lua_Number nv = nvalue(v);
+        const std::uint32_t ugen = static_cast<std::uint32_t>(nv);
+        if (ugen >= 1u && ugen < 0xFFFFFFFEu && static_cast<lua_Number>(ugen) == nv) {
+          if (loaded_single_sim_gen_ == 0u) loaded_single_sim_gen_ = ugen;
+          else if (loaded_single_sim_gen_ != ugen) loaded_single_sim_gen_ = 0xFFFFFFFFu;
+        } else {
+          loaded_single_sim_gen_ = 0xFFFFFFFFu;
+        }
+      } else {
+        loaded_single_sim_gen_ = 0xFFFFFFFFu;
+      }
+    }
+  }
+
   void table(Table *h, const Created &c) {
     h->metatable = metatable();
     h->flags = 0;  // the metamethod cache refills as it is used
@@ -1092,6 +1119,7 @@ class Unpersister {
         Node *n = gnode(h, i);
         value(gkey(n));
         value(gval(n));
+        note_loaded_cobj_key(h, gkey(n), gval(n));
         const std::int32_t next = r_.i32();
         if (next < -1 || next >= size) return fail("a table chain past its nodes");
         n->next = next < 0 ? nullptr : gnode(h, next);
@@ -1108,6 +1136,7 @@ class Unpersister {
         if (!err.empty()) return;
         if (ttisnil(&k) || ttype(&k) == LUA_TNONE) return fail("a nil table key");
         setobj(luaH_set(L_, h, &k), &v);
+        note_loaded_cobj_key(h, &k, &v);
       }
       if (sizenode(h) != size) return fail("a table that grew as it was filled");
     } else {
@@ -1166,6 +1195,7 @@ class Unpersister {
   const lua_PersistHooks &hooks_;
   std::vector<Created> objs_;
   std::vector<std::pair<CallInfo *, std::int32_t>> pcs_;
+  std::uint32_t loaded_single_sim_gen_ = 0;
 };
 
 struct LoadCall {

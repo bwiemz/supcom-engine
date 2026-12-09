@@ -118,6 +118,23 @@ typedef struct CallInfo {
 
 
 #define THREAD_POOL_MAX         128
+#define TABLE_POOL_MAX          4096
+#define NODE2_POOL_MAX          2048
+#define NODE4_POOL_MAX          2048
+#define VEC3_POOL_MAX           4096
+#define LCLOSURE0_POOL_MAX      1024
+#define LCLOSURE1_POOL_MAX      1024
+#define UPVAL_POOL_MAX          1024
+
+#define INDEX_CACHE_SIZE        2048
+#define INDEX_CACHE_MASK        (INDEX_CACHE_SIZE - 1)
+
+typedef struct IndexCacheEntry {
+  uint64_t epoch;
+  const struct Table *mt;
+  const TString *key;
+  TObject val;
+} IndexCacheEntry;
 
 /*
 ** `global state', shared by all threads of this state
@@ -137,6 +154,10 @@ typedef struct global_State {
   lu_byte currentwhite;     /* STR_WHITE0 or STR_WHITE1: live string mark */
   lu_byte sweepstr_active;  /* 1 while a lazy string-table sweep is in progress */
   int sweepstrgc;           /* next string-table bucket index to sweep */
+  /* OpenSupCom: adaptive lazy-sweep backlog tracking */
+  size_t nrootgc;             /* objects currently linked on rootgc */
+  size_t sweep_obj_remaining; /* remaining objects in active lazy sweep */
+  int sweep_budget_ticks;     /* beats remaining before next tick-70 GC */
   /* OpenSupCom (M208c): collect only when told (lua_setmanualgc) --
      a collection leaves the threshold at MAX_LUMEM */
   lu_byte manualgc;
@@ -144,6 +165,10 @@ typedef struct global_State {
   struct Table **frozenroots;  /* frozen tables the mark traverses */
   int nfrozenroots;
   int sizefrozenroots;
+  /* OpenSupCom: optional parallel-for callback for exact stop-the-world mark */
+  lua_ParallelForFn parallel_for;
+  void *parallel_ud;
+  int parallel_workers;
   Mbuffer buff;  /* temporary buffer for string concatentation */
   lu_mem GCthreshold;
   lu_mem nblocks;  /* number of `bytes' currently allocated */
@@ -169,6 +194,13 @@ typedef struct global_State {
   struct Table *category_mt;  /* registered metatable for category write epoch */
   uint64_t gc_epoch;
   uint64_t category_write_epoch;
+  uint64_t frozen_write_epoch;
+  /* OpenSupCom: L2 direct-mapped (mt, key) -> TObject metatable-index cache */
+  uint64_t index_cache_epoch;
+  IndexCacheEntry *index_cache;  /* lazily allocated INDEX_CACHE_SIZE entries */
+  /* OpenSupCom: L6a single-generation fast path for _c_sim_gen (0 = unset,
+     0xFFFFFFFFu = mixed/non-integer, else unique u32 sim generation). */
+  uint32_t single_sim_gen;
   /* OpenSupCom: recycled coroutine structs / default stacks / default CIs */
   struct lua_State *thread_pool[THREAD_POOL_MAX];
   int nthread_pool;
@@ -176,6 +208,21 @@ typedef struct global_State {
   int nstack_pool;
   CallInfo *ci_pool[THREAD_POOL_MAX];
   int nci_pool;
+  /* OpenSupCom: L6a intrusive small-object freelists (next ptr in first 8B) */
+  void *table_pool;
+  int ntable_pool;
+  void *node2_pool;
+  int nnode2_pool;
+  void *node4_pool;
+  int nnode4_pool;
+  void *vec3_pool;
+  int nvec3_pool;
+  void *lclosure0_pool;
+  int nlclosure0_pool;
+  void *lclosure1_pool;
+  int nlclosure1_pool;
+  void *upval_pool;
+  int nupval_pool;
 } global_State;
 
 

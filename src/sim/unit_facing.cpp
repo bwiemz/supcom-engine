@@ -122,6 +122,9 @@ f32 attack_angle_heading(f32 bearing, f32 heading, f32 attack_angle) {
 }
 
 const Weapon* Unit::slaved_weapon(const EntityRegistry& registry, Vector3& at) const {
+    if (weapons_.empty()) {
+        return nullptr;
+    }
     // The target of the first slaved weapon that has one (HasSlavedTarget).
     for (const auto& w : weapons_) {
         if (!w->slaved_to_body || !w->has_target()) {
@@ -174,7 +177,7 @@ void Unit::face_weapons_work(const EntityRegistry& registry, bool held) {
     // built, dying, carried or attached, or rising to a transport, is turned
     // by none of this.
     if (can_fly() || is_being_built() || dying_ || parent_entity_id() || beam_up_ticks_ > 0 ||
-        has_unit_state("Attached")) {
+        has_unit_state(UnitState::Attached)) {
         return;
     }
     // Driven along a path, it faces the path; a new goal overwrites a parked

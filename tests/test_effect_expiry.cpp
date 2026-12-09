@@ -281,3 +281,57 @@ TEST_CASE("IEffect RareData, attached watchlist transitions, timed heap boundari
     auto& e_c = reg.effect_blueprint_cache_entry("/effects/fire.bp", &tag_b, 11);
     CHECK_FALSE(e_c.emitter_checked);
 }
+
+TEST_CASE("DecalString, aliasing DecalSlab pool, and TString* effect caches stay valid past "
+          "registry lifetime",
+          "[effects]") {
+    using osc::sim::DecalSpec;
+    using osc::sim::DecalString;
+
+    std::vector<std::shared_ptr<const DecalSpec>> held;
+    held.reserve(600);
+
+    {
+        IEffectRegistry reg;
+        for (int i = 0; i < 600; ++i) {
+            DecalSpec spec;
+            spec.type = DecalString(i % 2 == 0 ? "Albedo" : "Normals");
+            spec.texture1 = DecalString("/textures/decals/scorch.dds");
+            spec.texture2 = DecalString("");
+            spec.size_x = static_cast<osc::f32>(i + 1);
+            spec.position = {static_cast<osc::f32>(i), 0.0f, static_cast<osc::f32>(i * 2)};
+            held.push_back(reg.alloc_decal_spec(spec));
+        }
+
+        // Exercise TString* intern & blueprint micro-caches and gc_epoch invalidation.
+        int fake_ts1 = 1;
+        int fake_ts2 = 2;
+        const auto s1 = reg.intern_string_ts(&fake_ts1, "/fx/muzzle.bp", 1);
+        const auto s2 = reg.intern_string_ts(&fake_ts1, "/fx/muzzle.bp", 1);
+        CHECK(s1 == s2);
+        CHECK(s1.str() == "/fx/muzzle.bp");
+        // After gc_epoch advances, the same pointer address can belong to a new string.
+        const auto s3 = reg.intern_string_ts(&fake_ts1, "/fx/other.bp", 2);
+        CHECK(s3.str() == "/fx/other.bp");
+
+        int store_tag = 0;
+        auto& bp1 =
+            reg.effect_blueprint_cache_entry_ts(&fake_ts2, "/fx/beam.bp", 2, &store_tag, 10);
+        bp1.beam_checked = true;
+        bp1.valid_mask = 2;
+        auto& bp2 =
+            reg.effect_blueprint_cache_entry_ts(&fake_ts2, "/fx/beam.bp", 2, &store_tag, 10);
+        CHECK(bp2.beam_checked);
+        CHECK(bp2.valid_mask == 2);
+    }
+
+    // Registry is destroyed; aliasing shared_ptrs keep every DecalSlab alive cleanly.
+    REQUIRE(held.size() == 600);
+    for (int i = 0; i < 600; ++i) {
+        const auto& s = *held[static_cast<size_t>(i)];
+        CHECK(s.type == (i % 2 == 0 ? "Albedo" : "Normals"));
+        CHECK(s.texture1 == "/textures/decals/scorch.dds");
+        CHECK(s.size_x == static_cast<osc::f32>(i + 1));
+        CHECK(s.position.z == static_cast<osc::f32>(i * 2));
+    }
+}

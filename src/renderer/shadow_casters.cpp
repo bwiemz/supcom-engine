@@ -190,6 +190,12 @@ void ShadowCasters::record(VkCommandBuffer cmd, const std::array<f32, 16>& light
         spc.time = units.shader_time();
         spc.lane = frame.lane;
 
+        // Techniques whose shadow_mesh_frag samples texAlbedo for alpha cutout.
+        const auto needs_albedo_clip = [](u32 tech) {
+            return tech == 9u || tech == 14u || tech == 15u || tech == 17u || tech == 43u ||
+                   tech == 45u;
+        };
+        VkDescriptorSet bound_albedo = VK_NULL_HANDLE;
         u32 draw_order = 0;
         for (const auto& group : units.mesh_groups()) {
             if (!group.mesh || group.instance_count == 0) continue;
@@ -203,11 +209,21 @@ void ShadowCasters::record(VkCommandBuffer cmd, const std::array<f32, 16>& light
                                 VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                                 sizeof(spc), &spc);
             // The albedo, whose alpha cuts an alpha-tested mesh's shadow
-            // (DepthClip, M211j).
-            VkDescriptorSet albedo = group.texture_ds ? group.texture_ds : frame.albedo_fallback;
-            if (albedo) {
+            // (DepthClip, M211j). Opaque live units (`group.reflected`) with a
+            // non-alpha-tested technique never sample texAlbedo, so reuse
+            // whatever valid set is already bound (falling back to albedo_fallback
+            // on the very first draw to satisfy Vulkan 1.0 static-use binding).
+            const bool clips = !group.reflected || needs_albedo_clip(spc.technique);
+            VkDescriptorSet albedo = VK_NULL_HANDLE;
+            if (clips) {
+                albedo = group.texture_ds ? group.texture_ds : frame.albedo_fallback;
+            } else if (!bound_albedo) {
+                albedo = frame.albedo_fallback ? frame.albedo_fallback : group.texture_ds;
+            }
+            if (albedo && albedo != bound_albedo) {
                 vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mesh_layout_, 1, 1,
                                           &albedo, 0, nullptr);
+                bound_albedo = albedo;
             }
 
             VkBuffer vbufs[] = {group.mesh->vertex_buf.buffer, units.mesh_instance_buffer()};

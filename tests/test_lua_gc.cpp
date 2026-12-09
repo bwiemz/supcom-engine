@@ -4,6 +4,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "core/worker_pool.hpp"
+
 extern "C" {
 #include <lauxlib.h>
 #include <lua.h>
@@ -20,6 +22,7 @@ extern "C" {
 #include <array>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -1123,6 +1126,478 @@ TEST_CASE("Coroutine pool recycles threads across GC cycles and drains cleanly o
     // drain_thread_pools + exact nblocks accounting under lua_assert & ASan/LSan.
     REQUIRE(luaL_loadbuffer(L, script, std::string(script).size(), "co_pool_reuse") == 0);
     REQUIRE(lua_pcall(L, 0, 0, 0) == 0);
+    lua_setgcthreshold(L, 0);
+    (void)lua_sweepstep(L, 32);
+    lua_close(L);
+}
+
+TEST_CASE("Parallel tick-70 GC mark matches serial reachability, weak clearing, __gc, and "
+          "static-tree freezing",
+          "[lua_gc]") {
+    auto run_gc_scenario = [](bool parallel) {
+        Lua lua;
+        lua_State* L = lua.L;
+        lua_setlazysweep(L, 1);
+        lua_setmanualgc(L, 1);
+
+        int gc_count = 0;
+        lua_sethostdata(L, &gc_count);
+        lua_register(L, "make_ud", [](lua_State* sL) -> int {
+            lua_newuserdata(sL, sizeof(int));
+            lua_pushvalue(sL, 1);
+            lua_setmetatable(sL, -2);
+            return 1;
+        });
+
+        auto& pool = osc::WorkerPool::instance();
+        const bool was_enabled = pool.enabled();
+        if (parallel) {
+            pool.set_enabled(true);
+            lua_setparallelfor(
+                L,
+                [](void* pool_ud, size_t count, size_t grain, lua_ParallelTaskFn task,
+                   void* task_ctx) {
+                    static_cast<osc::WorkerPool*>(pool_ud)->parallel_for(
+                        count, grain,
+                        [task, task_ctx](size_t lo, size_t hi) { task(task_ctx, lo, hi); });
+                },
+                &pool, 4);
+        }
+
+        // Register a userdata metatable whose __gc increments gc_count.
+        lua_newtable(L);
+        lua_pushstring(L, "__gc");
+        lua_pushcclosure(
+            L,
+            [](lua_State* sL) -> int {
+                ++(*static_cast<int*>(lua_gethostdata(sL)));
+                return 0;
+            },
+            0);
+        lua_rawset(L, -3);
+        lua_setglobal(L, "ud_mt");
+
+        REQUIRE(lua.run(R"(
+            -- Non-weak class tree + metatable (should freeze via lua_freeze_static_tree)
+            local base_mt = { tag = 'base' }
+            base_mt.__index = base_mt
+            static_tree = setmetatable({
+                k = 'hello',
+                sub = setmetatable({ v = 99 }, base_mt),
+                weak_skip = setmetatable({}, { __mode = 'v' }),
+                cobj_skip = { _c_object = 1, x = 2 },
+            }, base_mt)
+
+            -- Rich live/dead graph with weak-k, weak-v, weak-kv, closures, open UpVals,
+            -- coroutines with shrinkable stacks, and userdata with __gc.
+            live = {}
+            wk = setmetatable({}, { __mode = 'k' })
+            wv = setmetatable({}, { __mode = 'v' })
+            wkv = setmetatable({}, { __mode = 'kv' })
+            closures = {}
+            coros = {}
+            uds_live = {}
+
+            for i = 1, 2500 do
+                local node = { id = i, name = 'n' .. i, child = { a = i, b = i * 2 } }
+                node.self = node
+                live[i] = node
+                wk[node] = i
+                wv[i] = node
+                wkv[node] = node.child
+
+                -- Dead entries that must be cleared from weak tables
+                local dead_k = { dead = i }
+                local dead_v = { dead = -i }
+                wk[dead_k] = i
+                wv[10000 + i] = dead_v
+                wkv[dead_k] = dead_v
+
+                -- Dead userdata whose __gc must run
+                local dead_ud = make_ud(ud_mt)
+                if i <= 20 then uds_live[i] = make_ud(ud_mt) end
+            end
+
+            for i = 1, 200 do
+                local acc = i
+                closures[i] = function(d) acc = acc + d; return acc end
+            end
+
+            local function deep_yield(n)
+                if n <= 0 then return coroutine.yield('ok') end
+                local a, b, c = n, n + 1, n + 2
+                return deep_yield(n - 1) + (a - a) + (b - b) + (c - c)
+            end
+            for i = 1, 64 do
+                local co = coroutine.create(function()
+                    local x = i * 3
+                    local r = deep_yield(16)
+                    return r .. ':' .. x
+                end)
+                local ok, y = coroutine.resume(co)
+                assert(ok and y == 'ok')
+                coros[i] = co
+            end
+        )")
+                    .empty());
+
+        // Exercise lua_freeze_static_tree and lua_isfrozen + lua_frozenwriteepoch.
+        lua_getglobal(L, "static_tree");
+        lua_freeze_static_tree(L, -1);
+        CHECK(lua_isfrozen(L, -1) == 1);
+        lua_pushstring(L, "sub");
+        lua_rawget(L, -2);
+        CHECK(lua_isfrozen(L, -1) == 1);
+        lua_pop(L, 1);
+        lua_pushstring(L, "weak_skip");
+        lua_rawget(L, -2);
+        CHECK(lua_isfrozen(L, -1) == 0);
+        lua_pop(L, 1);
+        lua_pushstring(L, "cobj_skip");
+        lua_rawget(L, -2);
+        CHECK(lua_isfrozen(L, -1) == 0);
+        lua_pop(L, 2);
+
+        const unsigned long long fep0 = lua_frozenwriteepoch(L);
+        REQUIRE(lua.run("static_tree.sub.v = 100").empty());
+        CHECK(lua_frozenwriteepoch(L) > fep0);
+
+        // Two full tick-70 collections + lazy sweeps.
+        for (int round = 0; round < 2; ++round) {
+            lua.collect();
+            int steps = 0;
+            while (lua_sweepstep(L, 2000) == 0) {
+                ++steps;
+                REQUIRE(steps < 200);
+            }
+        }
+
+        // Resume all coroutines and compute deterministic summary signature.
+        REQUIRE(lua.run(R"(
+            sum_live = 0
+            for i = 1, 2500 do sum_live = sum_live + live[i].child.b end
+            cnt_wk = 0; for _ in pairs(wk) do cnt_wk = cnt_wk + 1 end
+            cnt_wv = 0; for _ in pairs(wv) do cnt_wv = cnt_wv + 1 end
+            cnt_wkv = 0; for _ in pairs(wkv) do cnt_wkv = cnt_wkv + 1 end
+            sum_cl = 0
+            for i = 1, 200 do sum_cl = sum_cl + closures[i](5) end
+            coro_ok = 0
+            for i = 1, 64 do
+                local ok, res = coroutine.resume(coros[i], 100)
+                if ok and res == ('100:' .. (i * 3)) then coro_ok = coro_ok + 1 end
+            end
+            assert(static_tree.sub.v == 100 and static_tree.sub.tag == 'base')
+        )")
+                    .empty());
+
+        auto get_num = [&](const char* name) {
+            lua_getglobal(L, name);
+            const double v = lua_tonumber(L, -1);
+            lua_pop(L, 1);
+            return static_cast<std::int64_t>(v);
+        };
+        std::array<std::int64_t, 7> result = {
+            get_num("sum_live"),
+            get_num("cnt_wk"),
+            get_num("cnt_wv"),
+            get_num("cnt_wkv"),
+            get_num("sum_cl"),
+            get_num("coro_ok"),
+            static_cast<std::int64_t>(gc_count),
+        };
+        if (parallel) {
+            lua_setparallelfor(L, nullptr, nullptr, 0);
+            pool.set_enabled(was_enabled);
+        }
+        return result;
+    };
+
+    const auto serial = run_gc_scenario(false);
+    const auto parallel = run_gc_scenario(true);
+    CHECK(parallel == serial);
+    CHECK(serial[1] == 2500); // weak-k kept live, cleared dead
+    CHECK(serial[2] == 2500); // weak-v kept live, cleared dead
+    CHECK(serial[3] == 2500); // weak-kv kept live, cleared dead
+    CHECK(serial[5] == 64);   // all 64 coroutines resumed intact
+    CHECK(serial[6] == 2500); // all 2500 dead userdata finalized
+}
+
+TEST_CASE("Metatable-index cache hits deep chains and invalidates on writes, setmetatable, and GC",
+          "[lua_gc]") {
+    Lua lua;
+    const std::string err = lua.run(R"(
+        Base = { val = 10, who = function(self) return 'base:' .. self.id end }
+        Base.__index = Base
+
+        Sub = setmetatable({ sub_only = 77 }, Base)
+        Sub.__index = Sub
+
+        State = setmetatable({ tag = 's1' }, Sub)
+        State.__index = State
+
+        AltState = setmetatable({ val = 999, who = function(self) return 'alt:' .. self.id end }, Base)
+        AltState.__index = AltState
+
+        local objs = {}
+        for i = 1, 20 do objs[i] = setmetatable({ id = i }, State) end
+
+        -- Warm cache on deep chain (OP_GETTABLE + OP_SELF).
+        for r = 1, 5 do
+            for i = 1, 20 do
+                assert(objs[i].val == 10)
+                assert(objs[i].sub_only == 77)
+                assert(objs[i].missing == nil)
+                assert(objs[i]:who() == 'base:' .. i)
+            end
+        end
+
+        -- 1. Existing-key overwrite on ancestor table must invalidate cache.
+        Base.val = 20
+        Base.who = function(self) return 'base2:' .. self.id end
+        assert(objs[1].val == 20)
+        assert(objs[2]:who() == 'base2:2')
+
+        -- 2. New-key shadow on intermediate table must invalidate cache.
+        State.val = 300
+        assert(objs[3].val == 300)
+
+        -- 3. Nil deletion on intermediate table must expose ancestor again.
+        State.val = nil
+        assert(objs[3].val == 20)
+
+        -- 4. setmetatable swap on instance must resolve new state immediately.
+        setmetatable(objs[4], AltState)
+        assert(objs[4].val == 999)
+        assert(objs[4]:who() == 'alt:4')
+
+        -- 5. Function __index must never be cached.
+        local calls = 0
+        local dyn = setmetatable({}, {
+            __index = function(t, k)
+                calls = calls + 1
+                return k .. '#' .. calls
+            end,
+        })
+        assert(dyn.a == 'a#1')
+        assert(dyn.a == 'a#2')
+        assert(dyn.a == 'a#3')
+
+        -- 6. Weak __index table entry cleared by GC must not return stale cached value.
+        local wmt = setmetatable({}, { __mode = 'v' })
+        wmt.__index = wmt
+        local target = { x = 1 }
+        wmt.ephemeral = target
+        local holder = setmetatable({}, wmt)
+        assert(holder.ephemeral == target)
+        target = nil
+        collectgarbage()
+        assert(holder.ephemeral == nil)
+
+        -- 7. Plain table (defaultmeta) and metatable without __index return nil.
+        local plain = { a = 1 }
+        assert(plain.nope == nil)
+        local no_idx = setmetatable({ a = 1 }, { __tostring = function() return 'x' end })
+        assert(no_idx.nope == nil)
+    )");
+    INFO(err);
+    REQUIRE(err.empty());
+}
+
+TEST_CASE(
+    "Hookless C-call fast path handles stack growth, yields, errors, multi-results, and hooks",
+    "[lua_gc]") {
+    Lua lua;
+    lua_State* L = lua.L;
+
+    // C function that forces a stack reallocation via lua_checkstack(L, 250).
+    lua_register(L, "c_grow", [](lua_State* sL) -> int {
+        const int want = static_cast<int>(luaL_checknumber(sL, 1));
+        luaL_checkstack(sL, 250, "grow");
+        for (int i = 1; i <= 200; ++i) lua_pushnumber(sL, i);
+        lua_pop(sL, 200);
+        for (int i = 1; i <= want; ++i) lua_pushnumber(sL, i * 10);
+        return want;
+    });
+
+    // C function that yields its argument (CI_YIELD).
+    lua_register(L, "c_yield", [](lua_State* sL) -> int {
+        lua_pushnumber(sL, luaL_checknumber(sL, 1) + 1);
+        return lua_yield(sL, 1);
+    });
+
+    // C function that raises a Lua error (tests savedpc line accuracy).
+    lua_register(L, "c_boom", [](lua_State* sL) -> int { return luaL_error(sL, "kaboom"); });
+
+    // C function that enables LUA_MASKRET mid-call.
+    int ret_hooks = 0;
+    lua_sethostdata(L, &ret_hooks);
+    lua_register(L, "c_arm_ret_hook", [](lua_State* sL) -> int {
+        lua_sethook(
+            sL,
+            [](lua_State* hL, lua_Debug* ar) {
+                if (ar->event == LUA_HOOKRET) {
+                    ++(*static_cast<int*>(lua_gethostdata(hL)));
+                }
+            },
+            LUA_MASKRET, 0);
+        lua_pushnumber(sL, 42);
+        return 1;
+    });
+
+    const std::string err = lua.run(R"(
+        -- 0, 1, 2, nil-padded, and MULTRET results across stack reallocation
+        c_grow(0)
+        local x = c_grow(1)
+        assert(x == 10)
+        local a, b, c = c_grow(2)
+        assert(a == 10 and b == 20 and c == nil)
+        local t = { c_grow(4) }
+        assert(t[1] == 10 and t[2] == 20 and t[3] == 30 and t[4] == 40 and t[5] == nil)
+
+        -- Tail call through C fast path
+        local function tail_grow(k) return c_grow(k) end
+        local p, q, r = tail_grow(3)
+        assert(p == 10 and q == 20 and r == 30)
+
+        -- Yield inside OP_CALL and OP_TAILCALL
+        local function tail_yield(v) return c_yield(v) end
+        local co = coroutine.create(function()
+            local r1 = c_yield(5)
+            local r2 = tail_yield(r1)
+            return r2 * 2
+        end)
+        local ok1, y1 = coroutine.resume(co)
+        assert(ok1 and y1 == 6)
+        local ok2, y2 = coroutine.resume(co, 10)
+        assert(ok2 and y2 == 11)
+        local ok3, y3 = coroutine.resume(co, 7)
+        assert(ok3 and y3 == 14)
+
+        -- Error traceback reports exact line number from savedpc
+        local ok_e, msg = pcall(function()
+            local dummy = 1
+            c_boom()
+        end)
+        assert(not ok_e and string.find(msg, 'kaboom', 1, true), msg)
+        assert(string.find(msg, ':33:', 1, true), msg)
+
+        -- Arming LUA_MASKRET from inside a C call triggers return hook
+        local v = c_arm_ret_hook()
+        assert(v == 42)
+    )");
+    lua_sethook(L, nullptr, 0, 0);
+    lua_sethostdata(L, nullptr);
+    INFO(err);
+    REQUIRE(err.empty());
+    CHECK(ret_hooks >= 1);
+}
+
+TEST_CASE("Bounded intrusive small-object freelists and fused effect/projectile C helpers stay "
+          "leak-free",
+          "[lua_gc]") {
+    lua_State* L = lua_open();
+    luaopen_base(L);
+    lua_setlazysweep(L, 1);
+
+    const char* churn = R"(
+        for round = 1, 3 do
+            for i = 1, 300 do
+                local t2 = { a = i, b = i + 1 }                 -- Node[2]
+                local t4 = { a = i, b = 2, c = 3, d = 4 }       -- Node[4]
+                local f0 = function() return 1 end              -- LClosure[0]
+                local x = i
+                local f1 = function() return x end              -- LClosure[1] + UpVal
+                assert(t2.a == i and t4.d == 4 and f0() == 1 and f1() == i)
+            end
+        end
+    )";
+    REQUIRE(luaL_loadbuffer(L, churn, std::string(churn).size(), "pool_churn") == 0);
+    REQUIRE(lua_pcall(L, 0, 0, 0) == 0);
+    for (int i = 0; i < 300; ++i) {
+        lua_pushvec3(L, i, i + 1, i + 2);
+        lua_pop(L, 1);
+    }
+
+    lua_setgcthreshold(L, 0);
+    while (lua_sweepstep(L, 1000) == 0) {}
+
+    CHECK(G(L)->ntable_pool > 0);
+    CHECK(G(L)->nnode2_pool > 0);
+    CHECK(G(L)->nnode4_pool > 0);
+    CHECK(G(L)->nvec3_pool > 0);
+    CHECK(G(L)->nlclosure0_pool > 0);
+    CHECK(G(L)->nlclosure1_pool > 0);
+    CHECK(G(L)->nupval_pool > 0);
+
+    // Second wave exercises pop-from-freelist across all 7 pools.
+    REQUIRE(luaL_loadbuffer(L, churn, std::string(churn).size(), "pool_reuse") == 0);
+    REQUIRE(lua_pcall(L, 0, 0, 0) == 0);
+    for (int i = 0; i < 128; ++i) {
+        lua_pushvec3(L, i, i, i);
+        lua_pop(L, 1);
+    }
+
+    // Fused IEffect ref push + destroy + projectile handle fast + string identity.
+    const char* setup = R"(
+        fx_mt = { __index = { kind = 'fx' } }
+        proj_cls = { __index = { kind = 'proj' } }
+        proj_cls.__index = proj_cls
+    )";
+    REQUIRE(luaL_loadbuffer(L, setup, std::string(setup).size(), "setup") == 0);
+    REQUIRE(lua_pcall(L, 0, 0, 0) == 0);
+
+    // Seed luaL_ref once so registry FREELIST_REF is initialized.
+    lua_newtable(L);
+    const int seed_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    luaL_unref(L, LUA_REGISTRYINDEX, seed_ref);
+
+    lua_getglobal(L, "fx_mt");
+    lua_pushhostkey(L, LUA_HOSTKEY_EFFECT_MT, "osc_ieffect_mt");
+    lua_insert(L, -2);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+
+    int fx_ref = LUA_NOREF;
+    REQUIRE(lua_push_ieffect_fast_ref(L, 4242u, &fx_ref) == 1);
+    REQUIRE(fx_ref >= 0);
+    std::uint32_t destroyed_id = 0;
+    CHECK(lua_destroy_ieffect_fast(L, -1, &destroyed_id) == 1);
+    CHECK(destroyed_id == 4242u);
+    lua_pushhostkey(L, LUA_HOSTKEY_DESTROYED, "_destroyed");
+    lua_rawget(L, -2);
+    CHECK(lua_toboolean(L, -1) != 0);
+    lua_pop(L, 2);
+    luaL_unref(L, LUA_REGISTRYINDEX, fx_ref);
+
+    lua_getglobal(L, "proj_cls");
+    const int proj_cls_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    int dummy_proj = 0;
+    int proj_ref = LUA_NOREF;
+    REQUIRE(lua_create_projectile_handle_fast(L, &dummy_proj, 77u, proj_cls_ref, &proj_ref) == 1);
+    REQUIRE(proj_ref >= 0);
+    void* got_obj = nullptr;
+    std::uint64_t got_gen = 0;
+    void* got_cunit = nullptr;
+    const unsigned int flags = lua_get_cobject(L, -1, &got_obj, &got_gen, &got_cunit);
+    CHECK(flags == (LUA_COBJECT_TABLE | LUA_COBJECT_OBJ | LUA_COBJECT_SIMGEN));
+    CHECK(got_obj == &dummy_proj);
+    CHECK(got_gen == 77u);
+    CHECK(got_cunit == nullptr);
+    lua_pop(L, 1);
+    luaL_unref(L, LUA_REGISTRYINDEX, proj_ref);
+    luaL_unref(L, LUA_REGISTRYINDEX, proj_cls_ref);
+
+    lua_pushstring(L, "Muzzle01");
+    lua_pushstring(L, "Muzzle01");
+    const char* s1 = nullptr;
+    size_t l1 = 0;
+    const void* id1 = lua_string_identity(L, -2, &s1, &l1);
+    const void* id2 = lua_string_identity(L, -1, nullptr, nullptr);
+    CHECK(id1 != nullptr);
+    CHECK(id1 == id2);
+    CHECK(std::string(s1, l1) == "Muzzle01");
+    lua_pop(L, 2);
+
+    // Close mid-lazy-sweep to verify all 7 freelists drain with exact nblocks accounting.
     lua_setgcthreshold(L, 0);
     (void)lua_sweepstep(L, 32);
     lua_close(L);

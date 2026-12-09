@@ -23,6 +23,7 @@ TObject *luaH_set (lua_State *L, Table *t, const TObject *key);
 Table *luaH_new (lua_State *L, int narray, int lnhash);
 void luaH_free (lua_State *L, Table *t);
 int luaH_next (lua_State *L, Table *t, StkId key);
+void luaH_note_cobj_val (lua_State *L, Table *t, const TObject *key, const TObject *val);
 
 /* exported only for debugging */
 Node *luaH_mainposition (const Table *t, const TObject *key);

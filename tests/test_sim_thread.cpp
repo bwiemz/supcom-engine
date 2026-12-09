@@ -8,6 +8,10 @@
 #include "lua/lua_state.hpp"
 #include "lua/lua_thread_check.hpp"
 #include "renderer/render_scripts.hpp"
+#include "renderer/runtime_decals.hpp"
+#include "sim/army_brain.hpp"
+#include "sim/decal.hpp"
+#include "sim/ieffect.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/world_snapshot.hpp"
 
@@ -215,4 +219,130 @@ TEST_CASE("WorldEvents double-buffering loses zero events across overlapped SimT
     CHECK(total_sounds == static_cast<size_t>(kIterations));
     const osc::f32 expected_sum = static_cast<osc::f32>(kIterations * (kIterations + 1)) * 0.5f;
     CHECK(death_x_sum == expected_sum);
+}
+
+TEST_CASE("DecalSplatTable immutability, unsettled promotion, tombstone compaction, and "
+          "RuntimeDecals split parity",
+          "[simthread][snapshot][decal][wave6]") {
+    osc::lua::LuaState sim_lua;
+    osc::sim::SimState sim(sim_lua.raw(), nullptr);
+    (void)sim.add_army("ARMY_1", "ARMY_1");
+    (void)sim.add_army("ARMY_2", "ARMY_2");
+
+    const auto make_decal = [&](bool splat, osc::u32 seen_by, osc::u32 remove_tick, osc::f32 x) {
+        auto spec = std::make_shared<osc::sim::DecalSpec>();
+        spec->splat = splat;
+        spec->type = splat ? "" : "Albedo";
+        spec->texture1 = splat ? "/textures/s.dds" : "/textures/d.dds";
+        spec->position = {x, 0.0f, 10.0f};
+        spec->size_x = 4.0f;
+        spec->size_z = 4.0f;
+        spec->lod = 200.0f;
+        spec->remove_tick = remove_tick;
+        auto* fx = sim.effect_registry().create();
+        fx->set_type(splat ? osc::sim::EffectType::SPLAT : osc::sim::EffectType::DECAL);
+        fx->set_decal(std::move(spec));
+        fx->set_seen_by(seen_by);
+        fx->set_created_tick(sim.tick_count());
+        return fx->id();
+    };
+
+    // Advance sim to tick 10 so sight-window checks have headroom.
+    for (int t = 0; t < 10; ++t) sim.tick();
+
+    // Unsettled decal (seen only by army 0, not army 1, no remove_tick).
+    const osc::u32 id_unsettled = make_decal(false, 0b01u, 0, 12.0f);
+    // Settled decal (seen by both looker armies 0 and 1).
+    const osc::u32 id_settled = make_decal(false, 0b11u, 0, 20.0f);
+    // Settled splat (seen by both armies).
+    const osc::u32 id_splat = make_decal(true, 0b11u, 0, 28.0f);
+    // Dynamic trail + beam effects must still land in snap.effects with kind indices.
+    {
+        auto* tr = sim.effect_registry().create();
+        tr->set_type(osc::sim::EffectType::TRAIL_EMITTER);
+        tr->set_blueprint_path("/effects/trail.bp");
+        auto* bm = sim.effect_registry().create();
+        bm->set_type(osc::sim::EffectType::BEAM_EMITTER);
+        bm->set_blueprint_path("/effects/beam.bp");
+    }
+
+    osc::sim::WorldHistory history;
+    osc::renderer::RuntimeDecals rd_split;
+    osc::renderer::RuntimeDecals rd_legacy;
+
+    const auto check_parity = [&](osc::i32 focus_army) {
+        history.capture(sim);
+        const osc::sim::WorldSnapshot& split_snap = history.cur();
+        osc::sim::WorldSnapshot legacy_snap;
+        osc::sim::capture_world(sim, legacy_snap);
+        REQUIRE(split_snap.has_decal_split());
+        REQUIRE_FALSE(legacy_snap.has_decal_split());
+        rd_split.update(split_snap, focus_army);
+        rd_legacy.update(legacy_snap, focus_army);
+        REQUIRE(rd_split.decals().size() == rd_legacy.decals().size());
+        for (size_t i = 0; i < rd_split.decals().size(); ++i) {
+            CHECK(rd_split.decals()[i].id == rd_legacy.decals()[i].id);
+            CHECK(rd_split.decals()[i].live == rd_legacy.decals()[i].live);
+            CHECK(rd_split.decals()[i].alpha == rd_legacy.decals()[i].alpha);
+        }
+        REQUIRE(rd_split.splats().size() == rd_legacy.splats().size());
+        for (size_t i = 0; i < rd_split.splats().size(); ++i) {
+            CHECK(rd_split.splats()[i].id == rd_legacy.splats()[i].id);
+            CHECK(rd_split.splats()[i].live == rd_legacy.splats()[i].live);
+            CHECK(rd_split.splats()[i].alpha == rd_legacy.splats()[i].alpha);
+        }
+    };
+
+    check_parity(1);
+    const auto table_v1 = history.cur().decal_table;
+    REQUIRE(table_v1 != nullptr);
+    CHECK(table_v1->entries.size() == 2); // id_settled + id_splat
+    CHECK(history.cur().unsettled_decals.size() == 1);
+    CHECK(history.cur().unsettled_decals[0].id == id_unsettled);
+    CHECK(history.cur().effects.size() == 2); // only dynamic trail + beam
+
+    // Verify kind-partitioned effect iteration and InternedPath.
+    size_t trail_count = 0;
+    size_t beam_count = 0;
+    history.cur().for_each_trail_effect([&](const osc::sim::EffectRecord& fx) {
+        ++trail_count;
+        CHECK(fx.blueprint_path == "/effects/trail.bp");
+    });
+    history.cur().for_each_beam_effect([&](const osc::sim::EffectRecord& fx) {
+        ++beam_count;
+        CHECK(fx.blueprint_path == "/effects/beam.bp");
+    });
+    CHECK(trail_count == 1);
+    CHECK(beam_count == 1);
+
+    // Next tick with zero decal mutations reuses the exact immutable DecalSplatTable pointer.
+    sim.tick();
+    check_parity(1);
+    CHECK(history.cur().decal_table.get() == table_v1.get());
+    CHECK(history.cur().decal_table->generation == table_v1->generation);
+
+    // Army 1 now sees id_unsettled: unsettled promotes via pending_settled, and parity holds.
+    if (auto* fx = sim.effect_registry().find(id_unsettled)) fx->set_seen_by(0b11u);
+    sim.tick();
+    check_parity(1);
+    CHECK(rd_split.decals().size() == 2); // id_settled + newly visible id_unsettled
+
+    // Destroying id_settled tombstones it without mutating table_v1 (COW immutability).
+    if (auto* fx = sim.effect_registry().find(id_settled)) fx->mark_destroyed();
+    sim.tick();
+    check_parity(1);
+    CHECK(table_v1->entries.size() == 2);
+    CHECK(history.cur().decal_tombstones.size() == 1);
+    CHECK(history.cur().decal_tombstones[0] == id_settled);
+
+    // IntelType enum zero-alloc parity.
+    osc::sim::IntelTypeName v("Vision");
+    osc::sim::IntelTypeName r("Radar");
+    osc::sim::IntelTypeName sf("RadarStealthField");
+    CHECK(v.kind == osc::sim::IntelType::Vision);
+    CHECK(r.kind == osc::sim::IntelType::Radar);
+    CHECK(sf.kind == osc::sim::IntelType::RadarStealthField);
+    CHECK(v == "Vision");
+    CHECK(r != "Sonar");
+    (void)id_splat;
 }

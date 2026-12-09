@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <limits>
 #include <utility>
 
 namespace osc::sim {
@@ -125,7 +126,7 @@ void LineColliderGrid::SlotMap::rebuild(size_t capacity) {
     }
 }
 
-void LineColliderGrid::SlotMap::insert_or_assign(u64 key, i32 bucket, u32 index) {
+void LineColliderGrid::SlotMap::insert_or_assign(u64 key, Entity* entity, i32 bucket, u32 index) {
     if (slots.empty()) {
         rebuild(kMinCapacity);
     } else if ((used + 1) * 2 > slots.size()) {
@@ -137,6 +138,7 @@ void LineColliderGrid::SlotMap::insert_or_assign(u64 key, i32 bucket, u32 index)
     for (size_t i = home(key);; i = (i + 1) & mask) {
         Slot& s = slots[i];
         if (s.key == key) {
+            s.entity = entity;
             s.bucket = bucket;
             s.index = index;
             return;
@@ -147,6 +149,7 @@ void LineColliderGrid::SlotMap::insert_or_assign(u64 key, i32 bucket, u32 index)
             Slot& dst = first_tombstone ? *first_tombstone : s;
             if (!first_tombstone) ++used;
             dst.key = key;
+            dst.entity = entity;
             dst.bucket = bucket;
             dst.index = index;
             ++live;
@@ -155,12 +158,15 @@ void LineColliderGrid::SlotMap::insert_or_assign(u64 key, i32 bucket, u32 index)
     }
 }
 
-bool LineColliderGrid::SlotMap::erase(u64 key, i32& out_bucket, u32& out_index) {
+bool LineColliderGrid::SlotMap::erase(u64 key, Entity*& out_entity, i32& out_bucket,
+                                      u32& out_index) {
     Slot* s = find(key);
     if (!s) return false;
+    out_entity = s->entity;
     out_bucket = s->bucket;
     out_index = s->index;
     s->key = kTombstone;
+    s->entity = nullptr;
     s->bucket = -1;
     s->index = 0;
     --live;
@@ -181,6 +187,7 @@ void LineColliderGrid::init(u32 map_width, u32 map_height) {
     slot_map_.clear();
     large_colliders_.clear();
     cells_.clear();
+    if (++gen_ == 0) gen_ = 1;
 
     grid_width_ = std::max(1u, (map_width + CELL_SIZE - 1) / CELL_SIZE);
     grid_height_ = std::max(1u, (map_height + CELL_SIZE - 1) / CELL_SIZE);
@@ -192,6 +199,7 @@ void LineColliderGrid::clear() {
     slot_map_.clear();
     large_colliders_.clear();
     cells_.clear();
+    if (++gen_ == 0) gen_ = 1;
     grid_width_ = 0;
     grid_height_ = 0;
     initialized_ = false;
@@ -209,8 +217,11 @@ void LineColliderGrid::remove_from_bucket(i32 bucket, u32 index) {
     if (bucket == kLargeBucket) {
         if (index + 1 < large_colliders_.size()) {
             large_colliders_[index] = large_colliders_.back();
-            if (SlotMap::Slot* moved = slot_map_.find(large_colliders_[index].id.key())) {
-                moved->index = index;
+            Entity* moved = large_colliders_[index].entity;
+            if (moved && moved->line_grid_owner() == this && moved->line_grid_gen() == gen_) {
+                moved->set_line_grid_slot(index);
+            } else if (SlotMap::Slot* s = slot_map_.find(large_colliders_[index].id.key())) {
+                s->index = index;
             }
         }
         large_colliders_.pop_back();
@@ -219,83 +230,161 @@ void LineColliderGrid::remove_from_bucket(i32 bucket, u32 index) {
     auto& cell = cells_[static_cast<size_t>(bucket)];
     if (index + 1 < cell.size()) {
         cell[index] = cell.back();
-        if (SlotMap::Slot* moved = slot_map_.find(cell[index].id.key())) {
-            moved->index = index;
+        Entity* moved = cell[index].entity;
+        if (moved && moved->line_grid_owner() == this && moved->line_grid_gen() == gen_) {
+            moved->set_line_grid_slot(index);
+        } else if (SlotMap::Slot* s = slot_map_.find(cell[index].id.key())) {
+            s->index = index;
         }
     }
     cell.pop_back();
 }
 
-u32 LineColliderGrid::push_to_cell(i32 bucket, Entity& entity, f32 px, f32 pz) {
+u32 LineColliderGrid::push_to_cell(i32 bucket, Entity& entity, f32 px, f32 py, f32 pz,
+                                   f32 y_reach) {
     auto& cell = cells_[static_cast<size_t>(bucket)];
     const auto idx = static_cast<u32>(cell.size());
-    cell.push_back({&entity, entity.entity_id(), px, pz});
+    cell.push_back({&entity, entity.entity_id(), px, py, pz, y_reach});
     return idx;
 }
 
-u32 LineColliderGrid::push_to_large(Entity& entity, f32 px, f32 pz, f32 reach) {
+u32 LineColliderGrid::push_to_large(Entity& entity, f32 px, f32 py, f32 pz, f32 reach,
+                                    f32 y_reach) {
     const auto idx = static_cast<u32>(large_colliders_.size());
-    large_colliders_.push_back({&entity, entity.entity_id(), px, pz, reach});
+    large_colliders_.push_back({&entity, entity.entity_id(), px, py, pz, reach, y_reach});
     return idx;
 }
 
 void LineColliderGrid::add_or_update(Entity& entity) {
     if (!initialized_) return;
     if (!is_indexable(entity)) {
-        remove(entity.entity_id());
+        remove(entity);
         return;
     }
     const Vector3& pos = entity.position();
     const f32 reach = entity.shape_reach();
+    const f32 y_reach = (entity.has_reliable_world_aabb_y() && std::isfinite(reach))
+                            ? reach
+                            : std::numeric_limits<f32>::infinity();
     // Negated <= so NaN or +Inf shape_reach routes to large_colliders_ rather than cells_.
     const bool is_large = !(reach <= MAX_INLINE_REACH);
     const i32 target_bucket =
         is_large ? kLargeBucket : cell_index(world_to_cell_x(pos.x), world_to_cell_z(pos.z));
-    const u64 key = entity.entity_id().key();
 
+    // Inline O(1) fast path for entities owned by this grid.
+    if (entity.line_grid_owner() == this && entity.line_grid_gen() == gen_) {
+        const i32 old_bucket = entity.line_grid_bucket();
+        const u32 old_index = entity.line_grid_slot();
+        if (old_bucket == target_bucket) {
+            if (target_bucket == kLargeBucket) {
+                LargeEntry& e = large_colliders_[old_index];
+                e.entity = &entity;
+                e.x = pos.x;
+                e.y = pos.y;
+                e.z = pos.z;
+                e.reach = reach;
+                e.y_reach = y_reach;
+            } else {
+                CellEntry& e = cells_[static_cast<size_t>(target_bucket)][old_index];
+                e.entity = &entity;
+                e.x = pos.x;
+                e.y = pos.y;
+                e.z = pos.z;
+                e.y_reach = y_reach;
+            }
+            return;
+        }
+        const u32 new_index =
+            is_large ? push_to_large(entity, pos.x, pos.y, pos.z, reach, y_reach)
+                     : push_to_cell(target_bucket, entity, pos.x, pos.y, pos.z, y_reach);
+        entity.set_line_grid_handle(this, gen_, target_bucket, new_index);
+        remove_from_bucket(old_bucket, old_index);
+        return;
+    }
+
+    const u64 key = entity.entity_id().key();
     if (SlotMap::Slot* existing = slot_map_.find(key)) {
         if (existing->bucket == target_bucket) {
             if (target_bucket == kLargeBucket) {
                 LargeEntry& e = large_colliders_[existing->index];
                 e.entity = &entity;
                 e.x = pos.x;
+                e.y = pos.y;
                 e.z = pos.z;
                 e.reach = reach;
+                e.y_reach = y_reach;
             } else {
                 CellEntry& e = cells_[static_cast<size_t>(target_bucket)][existing->index];
                 e.entity = &entity;
                 e.x = pos.x;
+                e.y = pos.y;
                 e.z = pos.z;
+                e.y_reach = y_reach;
             }
             return;
         }
         const i32 old_bucket = existing->bucket;
         const u32 old_index = existing->index;
-        const u32 new_index = is_large ? push_to_large(entity, pos.x, pos.z, reach)
-                                       : push_to_cell(target_bucket, entity, pos.x, pos.z);
+        const u32 new_index =
+            is_large ? push_to_large(entity, pos.x, pos.y, pos.z, reach, y_reach)
+                     : push_to_cell(target_bucket, entity, pos.x, pos.y, pos.z, y_reach);
         existing->bucket = target_bucket;
         existing->index = new_index;
         remove_from_bucket(old_bucket, old_index);
         return;
     }
 
-    const u32 new_index = is_large ? push_to_large(entity, pos.x, pos.z, reach)
-                                   : push_to_cell(target_bucket, entity, pos.x, pos.z);
-    slot_map_.insert_or_assign(key, target_bucket, new_index);
+    const u32 new_index = is_large
+                              ? push_to_large(entity, pos.x, pos.y, pos.z, reach, y_reach)
+                              : push_to_cell(target_bucket, entity, pos.x, pos.y, pos.z, y_reach);
+    if (entity.line_grid_owner() == nullptr || entity.line_grid_owner() == this) {
+        entity.set_line_grid_handle(this, gen_, target_bucket, new_index);
+        slot_map_.insert_or_assign(key, &entity, kInlineBucket, 0);
+    } else {
+        slot_map_.insert_or_assign(key, &entity, target_bucket, new_index);
+    }
 }
 
 void LineColliderGrid::update_position(Entity& entity) {
     if (!initialized_ || !is_indexable(entity)) return;
+    const Vector3& pos = entity.position();
+
+    // Hot O(1) inline path: zero SlotMap lookup on both in-cell updates and cell hops.
+    if (entity.line_grid_owner() == this && entity.line_grid_gen() == gen_) {
+        const i32 old_bucket = entity.line_grid_bucket();
+        const u32 old_index = entity.line_grid_slot();
+        if (old_bucket == kLargeBucket) {
+            LargeEntry& e = large_colliders_[old_index];
+            e.x = pos.x;
+            e.y = pos.y;
+            e.z = pos.z;
+            return;
+        }
+        const i32 new_bucket = cell_index(world_to_cell_x(pos.x), world_to_cell_z(pos.z));
+        if (new_bucket == old_bucket) {
+            CellEntry& e = cells_[static_cast<size_t>(new_bucket)][old_index];
+            e.x = pos.x;
+            e.y = pos.y;
+            e.z = pos.z;
+            return;
+        }
+        const f32 y_reach = cells_[static_cast<size_t>(old_bucket)][old_index].y_reach;
+        const u32 new_index = push_to_cell(new_bucket, entity, pos.x, pos.y, pos.z, y_reach);
+        entity.set_line_grid_handle(this, gen_, new_bucket, new_index);
+        remove_from_bucket(old_bucket, old_index);
+        return;
+    }
+
     const u64 key = entity.entity_id().key();
     SlotMap::Slot* existing = slot_map_.find(key);
     if (!existing) {
         add_or_update(entity);
         return;
     }
-    const Vector3& pos = entity.position();
     if (existing->bucket == kLargeBucket) {
         LargeEntry& e = large_colliders_[existing->index];
         e.x = pos.x;
+        e.y = pos.y;
         e.z = pos.z;
         return;
     }
@@ -303,12 +392,14 @@ void LineColliderGrid::update_position(Entity& entity) {
     if (new_bucket == existing->bucket) {
         CellEntry& e = cells_[static_cast<size_t>(new_bucket)][existing->index];
         e.x = pos.x;
+        e.y = pos.y;
         e.z = pos.z;
         return;
     }
     const i32 old_bucket = existing->bucket;
     const u32 old_index = existing->index;
-    const u32 new_index = push_to_cell(new_bucket, entity, pos.x, pos.z);
+    const f32 y_reach = cells_[static_cast<size_t>(old_bucket)][old_index].y_reach;
+    const u32 new_index = push_to_cell(new_bucket, entity, pos.x, pos.y, pos.z, y_reach);
     existing->bucket = new_bucket;
     existing->index = new_index;
     remove_from_bucket(old_bucket, old_index);
@@ -316,9 +407,18 @@ void LineColliderGrid::update_position(Entity& entity) {
 
 void LineColliderGrid::remove(EntityId id) {
     if (!id) return;
+    Entity* entity = nullptr;
     i32 bucket = -1;
     u32 index = 0;
-    if (!slot_map_.erase(id.key(), bucket, index)) return;
+    if (!slot_map_.erase(id.key(), entity, bucket, index)) return;
+    if (bucket == kInlineBucket) {
+        if (!entity || entity->line_grid_owner() != this || entity->line_grid_gen() != gen_) {
+            return;
+        }
+        bucket = entity->line_grid_bucket();
+        index = entity->line_grid_slot();
+        entity->clear_line_grid_handle();
+    }
     remove_from_bucket(bucket, index);
 }
 
@@ -326,12 +426,16 @@ void LineColliderGrid::remove(const Entity& entity) {
     remove(entity.entity_id());
 }
 
-template <typename Emit>
-void LineColliderGrid::visit_along_segment(f32 x0, f32 z0, f32 x1, f32 z1, Emit&& emit) const {
+template <bool FilterY, typename Emit>
+void LineColliderGrid::visit_along_segment(f32 x0, f32 y0, f32 z0, f32 x1, f32 y1, f32 z1,
+                                           Emit&& emit) const {
     if (!initialized_) return;
     if (!std::isfinite(x0) || !std::isfinite(z0) || !std::isfinite(x1) || !std::isfinite(z1)) {
         return;
     }
+    const bool filter_y = FilterY && std::isfinite(y0) && std::isfinite(y1);
+    const f32 seg_y_min = filter_y ? (std::min(y0, y1) - kSlabEps) : 0.0f;
+    const f32 seg_y_max = filter_y ? (std::max(y0, y1) + kSlabEps) : 0.0f;
 
     const SegmentQuery q = make_segment_query(x0, z0, x1, z1);
     const f32 pad = MAX_INLINE_REACH + kCorridorEps;
@@ -376,6 +480,12 @@ void LineColliderGrid::visit_along_segment(f32 x0, f32 z0, f32 x1, f32 z1, Emit&
         for (i32 cx = cx_lo; cx <= cx_hi; ++cx) {
             const auto& cell = cells_[row_base + static_cast<size_t>(cx)];
             for (const CellEntry& entry : cell) {
+                if constexpr (FilterY) {
+                    if (filter_y && (entry.y + entry.y_reach < seg_y_min ||
+                                     entry.y - entry.y_reach > seg_y_max)) {
+                        continue;
+                    }
+                }
                 if (segment_hits_square(q, entry.x, entry.z, MAX_INLINE_REACH) &&
                     !entry.entity->destroyed()) {
                     emit(entry.entity, entry.id);
@@ -385,6 +495,12 @@ void LineColliderGrid::visit_along_segment(f32 x0, f32 z0, f32 x1, f32 z1, Emit&
     }
 
     for (const LargeEntry& entry : large_colliders_) {
+        if constexpr (FilterY) {
+            if (filter_y &&
+                (entry.y + entry.y_reach < seg_y_min || entry.y - entry.y_reach > seg_y_max)) {
+                continue;
+            }
+        }
         if (segment_hits_square(q, entry.x, entry.z, entry.reach) && !entry.entity->destroyed()) {
             emit(entry.entity, entry.id);
         }
@@ -394,13 +510,22 @@ void LineColliderGrid::visit_along_segment(f32 x0, f32 z0, f32 x1, f32 z1, Emit&
 void LineColliderGrid::collect_along_segment(f32 x0, f32 z0, f32 x1, f32 z1,
                                              std::vector<Entity*>& out) const {
     out.clear();
-    visit_along_segment(x0, z0, x1, z1, [&](Entity* e, EntityId) { out.push_back(e); });
+    visit_along_segment<false>(x0, 0.0f, z0, x1, 0.0f, z1,
+                               [&](Entity* e, EntityId) { out.push_back(e); });
+}
+
+void LineColliderGrid::collect_along_segment_y(f32 x0, f32 y0, f32 z0, f32 x1, f32 y1, f32 z1,
+                                               std::vector<Entity*>& out) const {
+    out.clear();
+    visit_along_segment<true>(x0, y0, z0, x1, y1, z1,
+                              [&](Entity* e, EntityId) { out.push_back(e); });
 }
 
 void LineColliderGrid::collect_along_segment_ids(f32 x0, f32 z0, f32 x1, f32 z1,
                                                  std::vector<EntityId>& out, bool sort) const {
     out.clear();
-    visit_along_segment(x0, z0, x1, z1, [&](Entity*, EntityId id) { out.push_back(id); });
+    visit_along_segment<false>(x0, 0.0f, z0, x1, 0.0f, z1,
+                               [&](Entity*, EntityId id) { out.push_back(id); });
     if (sort && out.size() > 1) {
         std::sort(out.begin(), out.end());
     }

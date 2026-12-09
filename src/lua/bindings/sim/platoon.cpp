@@ -263,13 +263,7 @@ static int platoon_GetBrain(lua_State* L) {
     // A platoon being destroyed still has its brain: its OnDestroy hands
     // it to the destroy callbacks (platoon.lua's DoDestroyCallbacks), as
     // Moho's does. Afterwards the handle holds no object.
-    sim::Platoon* platoon = nullptr;
-    if (lua_istable(L, 1)) {
-        lua_pushstring(L, "_c_object");
-        lua_rawget(L, 1);
-        if (lua_isuserdata(L, -1)) platoon = static_cast<sim::Platoon*>(lua_touserdata(L, -1));
-        lua_pop(L, 1);
-    }
+    auto* platoon = static_cast<sim::Platoon*>(osc_rawget_cobject(L, 1));
     auto* sim = get_sim(L);
     if (!platoon || !sim) { lua_pushnil(L); return 1; }
 

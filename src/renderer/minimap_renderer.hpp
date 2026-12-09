@@ -81,6 +81,8 @@ public:
         terrain_ds_ = VK_NULL_HANDLE;
         map_w_ = 0;
         map_h_ = 0;
+        icon_cache_valid_ = false;
+        cached_icon_quads_.clear();
     }
 
     /// Generate the terrain background texture from heightmap.
@@ -143,6 +145,8 @@ public:
     u32 quad_count() const { return quad_count_; }
     u32 draw_group_count() const { return static_cast<u32>(draw_groups_.size()); }
     u32 instance_capacity(u32 fi) const { return fi < FRAMES_IN_FLIGHT ? instance_cap_[fi] : 0; }
+    u64 icon_cache_hits() const { return icon_cache_hits_; }
+    u64 icon_cache_misses() const { return icon_cache_misses_; }
 
     /// Test if screen-space point (mx, my) is on the minimap drawn this
     /// frame. If true, writes world coordinates to out_wx, out_wz.
@@ -201,6 +205,40 @@ private:
         u32 count = 0;
     };
     std::vector<DrawGroup> draw_groups_;
+
+    // Cached minimap unit+projectile icon quads keyed by snapshot serial,
+    // minimap rect, focus army, selection digest, and icon settings.
+    // The 4-line camera frustum outline is emitted live every frame on top.
+    struct IconCacheKey {
+        u64 snapshot_serial = 0;
+        f32 area_x = 0, area_y = 0, area_w = 0, area_h = 0;
+        f32 map_w = 0, map_h = 0;
+        i32 focus_army = -1;
+        i32 recon_focus = -2;
+        size_t recon_ghosts = 0;
+        size_t recon_fakes = 0;
+        size_t sel_count = 0;
+        u64 sel_xor = 0;
+        u64 sel_sum = 0;
+        bool icon_pass = false;
+        bool nis_icons = false;
+        bool weapons_yellow = false;
+        bool team_color_mode = false;
+        bool projectile_icons_on = false;
+        f32 icon_scale = 1.0f;
+        f32 projectile_icon_scale = 1.0f;
+        u32 packed_atlas_icons = 0;
+        u64 tex_epoch = 0;
+        const StrategicIconRenderer* icons_ptr = nullptr;
+        const TextureCache* tex_cache_ptr = nullptr;
+
+        bool operator==(const IconCacheKey&) const = default;
+    };
+    IconCacheKey icon_cache_key_{};
+    bool icon_cache_valid_ = false;
+    std::vector<UIQuad> cached_icon_quads_;
+    u64 icon_cache_hits_ = 0;
+    u64 icon_cache_misses_ = 0;
 };
 
 } // namespace osc::renderer

@@ -8,7 +8,9 @@ extern "C" {
 #include <lua.h>
 }
 
+#include <array>
 #include <atomic>
+#include <cstdint>
 #include <mutex>
 #include <optional>
 #include <string_view>
@@ -131,10 +133,27 @@ u64 current_cat_write_epoch(lua_State* L) noexcept {
 }
 
 struct StateCategoryCache {
+    struct FastSlot {
+        const void* ptr = nullptr;
+        const CategoryMatcher::Compiled* compiled = nullptr;
+    };
+    static constexpr size_t kFastMask = 63;
+
     const void* category_mt_ptr = nullptr;
     u64 gc_epoch = 0;
     u64 cat_write_epoch = 0;
+    std::array<FastSlot, 64> fast{};
     std::unordered_map<const void*, std::shared_ptr<const CategoryMatcher::Compiled>> entries;
+
+    static size_t fast_slot(const void* ptr) noexcept {
+        const auto h = reinterpret_cast<std::uintptr_t>(ptr);
+        return ((h >> 6u) ^ (h >> 12u)) & kFastMask;
+    }
+
+    void clear_entries() {
+        entries.clear();
+        fast.fill({});
+    }
 };
 
 struct GlobalCategoryCaches {
@@ -270,7 +289,7 @@ void register_category_metatable(lua_State* L, int mt_idx) {
     StateCategoryCache* cache = find_state_cache(L, true);
     if (!cache) return;
     cache->category_mt_ptr = lua_topointer(L, mt_idx);
-    cache->entries.clear();
+    cache->clear_entries();
     cache->gc_epoch = current_gc_epoch(L);
     cache->cat_write_epoch = current_cat_write_epoch(L);
 }
@@ -280,13 +299,15 @@ void evict_cached_category_matcher(lua_State* L, const void* table_ptr) {
     StateCategoryCache* cache = find_state_cache(L, false);
     if (!cache || cache->entries.empty()) return;
     cache->entries.erase(table_ptr);
+    auto& slot = cache->fast[StateCategoryCache::fast_slot(table_ptr)];
+    if (slot.ptr == table_ptr) slot = {};
 }
 
 void invalidate_category_matcher_cache(lua_State* L) {
     if (!L) return;
     StateCategoryCache* cache = find_state_cache(L, false);
     if (!cache) return;
-    cache->entries.clear();
+    cache->clear_entries();
     cache->gc_epoch = current_gc_epoch(L);
     cache->cat_write_epoch = current_cat_write_epoch(L);
 }
@@ -300,50 +321,63 @@ CategoryMatcher::CategoryMatcher(lua_State* L, int cat_idx) {
             cache = find_state_cache(L, true);
             if (cache) {
                 cache->category_mt_ptr = mt_ptr;
-                cache->entries.clear();
+                cache->clear_entries();
                 cache->gc_epoch = current_gc_epoch(L);
                 cache->cat_write_epoch = current_cat_write_epoch(L);
             }
         }
     }
-    if (cache && lua_istable(L, cat_idx)) {
-        const u64 gc_ep = current_gc_epoch(L);
-        const u64 cw_ep = current_cat_write_epoch(L);
-        if (cw_ep != cache->cat_write_epoch) {
-            cache->category_mt_ptr = lookup_registry_category_mt(L);
-            cache->entries.clear();
-            cache->gc_epoch = gc_ep;
-            cache->cat_write_epoch = cw_ep;
-        } else if (gc_ep != cache->gc_epoch || cache->entries.size() > 4096) {
-            cache->entries.clear();
-            cache->gc_epoch = gc_ep;
-        }
-        if (cache->category_mt_ptr && has_category_mt(L, cat_idx, cache->category_mt_ptr)) {
-            const void* ptr = lua_topointer(L, cat_idx);
+    if (cache) {
+        const void* ptr = lua_category_table_ptr(L, cat_idx);
+        if (ptr) {
+            const u64 gc_ep = current_gc_epoch(L);
+            const u64 cw_ep = current_cat_write_epoch(L);
+            if (cw_ep != cache->cat_write_epoch) {
+                cache->category_mt_ptr = lookup_registry_category_mt(L);
+                cache->clear_entries();
+                cache->gc_epoch = gc_ep;
+                cache->cat_write_epoch = cw_ep;
+            } else if (gc_ep != cache->gc_epoch || cache->entries.size() > 4096) {
+                cache->clear_entries();
+                cache->gc_epoch = gc_ep;
+            }
+            const size_t fidx = StateCategoryCache::fast_slot(ptr);
+            auto& fslot = cache->fast[fidx];
+            if (fslot.ptr == ptr && fslot.compiled != nullptr) {
+                ptr_ = fslot.compiled;
+                return;
+            }
             if (const auto it = cache->entries.find(ptr); it != cache->entries.end()) {
-                compiled_ = it->second;
+                fslot = {ptr, it->second.get()};
+                ptr_ = it->second.get();
                 return;
             }
             bool all_category_mt = true;
             auto compiled = compile_fresh(L, cat_idx, cache->category_mt_ptr, all_category_mt);
             if (all_category_mt) {
-                cache->entries.emplace(ptr, compiled);
+                const Compiled* raw = compiled.get();
+                cache->entries.emplace(ptr, std::move(compiled));
+                fslot = {ptr, raw};
+                ptr_ = raw;
+                return;
             }
-            compiled_ = std::move(compiled);
+            ptr_ = compiled.get();
+            owned_ = std::move(compiled);
             return;
         }
     }
 
     bool all_category_mt = false;
-    compiled_ = compile_fresh(L, cat_idx, nullptr, all_category_mt);
+    owned_ = compile_fresh(L, cat_idx, nullptr, all_category_mt);
+    ptr_ = owned_.get();
 }
 
 bool CategoryMatcher::matches(const sim::CategoryBits& cats, bool unit) const {
-    return compiled_->matches_bits(cats, unit);
+    return ptr_->matches_bits(cats, unit);
 }
 
 bool CategoryMatcher::matches(const std::unordered_set<std::string>& cats, bool unit) const {
-    return compiled_->test(compiled_->root, [&](const Compiled::Node& n) {
+    return ptr_->test(ptr_->root, [&](const Compiled::Node& n) {
         // AllUnits tests that ALLPROJECTILES is absent: no other blueprint
         // than a unit's is in it.
         if (n.kind == Compiled::Kind::AllUnits && !unit) return true;
@@ -352,16 +386,16 @@ bool CategoryMatcher::matches(const std::unordered_set<std::string>& cats, bool 
 }
 
 bool CategoryMatcher::is_empty_for_blueprints(const sim::BlueprintCategoryIndex& index) const {
-    compiled_->ensure_blueprint_bitset(index);
-    return compiled_->bp_empty;
+    ptr_->ensure_blueprint_bitset(index);
+    return ptr_->bp_empty;
 }
 
 const std::vector<u64>&
 CategoryMatcher::matching_unit_blueprints(const sim::BlueprintCategoryIndex& index,
                                           size_t* out_count) const {
-    compiled_->ensure_blueprint_bitset(index);
-    if (out_count) *out_count = compiled_->bp_unit_match_count;
-    return compiled_->bp_unit_bits;
+    ptr_->ensure_blueprint_bitset(index);
+    if (out_count) *out_count = ptr_->bp_unit_match_count;
+    return ptr_->bp_unit_bits;
 }
 
 bool unit_matches_category(lua_State* L, int cat_idx,

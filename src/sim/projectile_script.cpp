@@ -8,12 +8,14 @@
 
 extern "C" {
 #include <lauxlib.h>
+#include <lhost.h>
 #include <lua.h>
 }
 
 #include <spdlog/spdlog.h>
 
 #include <string>
+#include <unordered_map>
 
 namespace osc::sim {
 
@@ -106,6 +108,80 @@ void push_projectile_class(lua_State* L, const std::string& bp_id) {
     push_bare_projectile_metatable(L);
 }
 
+/// Transient cache mapping projectile blueprint id -> Lua registry ref of its
+/// resolved class metatable (L4), avoiding per-shot registry string lookups
+/// while reusing persistent registry refs across save/load cycles.
+struct ProjectileClassRefCache {
+    u64 sim_gen = 0;
+    const lua_State* main_lua = nullptr;
+    u64 frozen_write_epoch = 0;
+    u32 last_beat = 0;
+    std::unordered_map<std::string, int> refs;
+
+    void sync(lua_State* L, const SimState* sim) {
+        const u64 gen = SimState::sim_generation();
+        const lua_State* main_L = sim ? sim->lua_state() : nullptr;
+        const u64 fep = lua_frozenwriteepoch(L);
+        const u32 beat = sim ? sim->beat_count() : 0;
+        if (sim_gen != gen || main_lua != main_L || frozen_write_epoch != fep || beat < last_beat) {
+            refs.clear();
+            sim_gen = gen;
+            main_lua = main_L;
+            frozen_write_epoch = fep;
+        }
+        last_beat = beat;
+    }
+};
+
+ProjectileClassRefCache& projectile_class_ref_cache() {
+    static thread_local ProjectileClassRefCache cache;
+    return cache;
+}
+
+/// Return a Lua registry integer ref for bp_id's projectile class table,
+/// stored in LUA_REGISTRYINDEX["__osc_proj_mt_refs"][bp_id] so save/load
+/// reuses the same ref slot without leaking across reloads.
+int resolve_projectile_class_ref(lua_State* L, const SimState* sim, const std::string& bp_id) {
+    auto& cache = projectile_class_ref_cache();
+    cache.sync(L, sim);
+    if (auto it = cache.refs.find(bp_id); it != cache.refs.end()) {
+        return it->second;
+    }
+    constexpr const char* kRefMapKey = "__osc_proj_mt_refs";
+    const int top = lua_gettop(L);
+    lua_pushstring(L, kRefMapKey);
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    if (!lua_istable(L, -1)) {
+        lua_pop(L, 1);
+        lua_newtable(L);
+        lua_pushstring(L, kRefMapKey);
+        lua_pushvalue(L, -2);
+        lua_rawset(L, LUA_REGISTRYINDEX);
+    }
+    const int ref_map = lua_gettop(L);
+    lua_pushlstring(L, bp_id.data(), bp_id.size());
+    lua_rawget(L, ref_map);
+    int class_ref = LUA_NOREF;
+    if (lua_type(L, -1) == LUA_TNUMBER) {
+        class_ref = static_cast<int>(lua_tonumber(L, -1));
+    }
+    lua_pop(L, 1);
+    if (class_ref == LUA_NOREF) {
+        push_projectile_class(L, bp_id);
+        if (lua_istable(L, -1)) {
+            class_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+            lua_pushlstring(L, bp_id.data(), bp_id.size());
+            lua_pushnumber(L, static_cast<lua_Number>(class_ref));
+            lua_rawset(L, ref_map);
+        }
+    }
+    lua_settop(L, top);
+    if (class_ref != LUA_NOREF) {
+        cache.refs.emplace(bp_id, class_ref);
+    }
+    return class_ref;
+}
+
 } // namespace
 
 void create_projectile_object(lua_State* L, Projectile& proj, bool in_water, bool push,
@@ -127,18 +203,35 @@ void create_projectile_object(lua_State* L, Projectile& proj, bool in_water, boo
         proj.set_blueprint_info(std::move(info));
     }
     lua_settop(L, top);
-    lua_newtable(L);
-    const int obj = lua_gettop(L);
-    push_projectile_class(L, proj.blueprint_id());
-    lua_setmetatable(L, obj);
-    lua_pushstring(L, "_c_object");
-    lua_pushlightuserdata(L, &proj);
-    lua_rawset(L, obj);
-    lua_pushstring(L, "_c_sim_gen");
-    lua_pushnumber(L, static_cast<lua_Number>(SimState::sim_generation()));
-    lua_rawset(L, obj);
-    lua_pushvalue(L, obj);
-    proj.set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
+    int obj = 0;
+    const int class_ref =
+        (sim_of_registry && sim_of_registry->beat_count() >= 1)
+            ? resolve_projectile_class_ref(L, sim_of_registry, proj.blueprint_id())
+            : LUA_NOREF;
+    int table_ref = LUA_NOREF;
+    if (class_ref != LUA_NOREF &&
+        lua_create_projectile_handle_fast(L, &proj, static_cast<u32>(SimState::sim_generation()),
+                                          class_ref, &table_ref)) {
+        obj = lua_gettop(L);
+        if (table_ref == LUA_NOREF) {
+            lua_pushvalue(L, obj);
+            table_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+        }
+        proj.set_lua_table_ref(table_ref);
+    } else {
+        lua_newtable(L);
+        obj = lua_gettop(L);
+        push_projectile_class(L, proj.blueprint_id());
+        lua_setmetatable(L, obj);
+        lua_pushstring(L, "_c_object");
+        lua_pushlightuserdata(L, &proj);
+        lua_rawset(L, obj);
+        lua_pushstring(L, "_c_sim_gen");
+        lua_pushnumber(L, static_cast<lua_Number>(SimState::sim_generation()));
+        lua_rawset(L, obj);
+        lua_pushvalue(L, obj);
+        proj.set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
+    }
 
     // Moho's Projectile constructor: one that tracks with no target to go
     // for (CAiTarget::HasTarget: none, or a dead or dying unit) is destroyed
@@ -147,7 +240,7 @@ void create_projectile_object(lua_State* L, Projectile& proj, bool in_water, boo
     // parent's.
     if (proj.tracking && sim_of_registry &&
         !proj.has_live_target(sim_of_registry->entity_registry())) {
-        lua_pushstring(L, "Destroy");
+        lua_pushhostkey(L, LUA_HOSTKEY_DESTROY, "Destroy");
         lua_gettable(L, obj);
         if (lua_isfunction(L, -1)) {
             lua_pushvalue(L, obj);
@@ -161,7 +254,7 @@ void create_projectile_object(lua_State* L, Projectile& proj, bool in_water, boo
     }
 
     // OnCreate(inWater): damage data, trails, sounds, homing ground targets.
-    lua_pushstring(L, "OnCreate");
+    lua_pushhostkey(L, LUA_HOSTKEY_ONCREATE, "OnCreate");
     lua_gettable(L, obj);
     if (lua_isfunction(L, -1)) {
         lua_pushvalue(L, obj);

@@ -88,15 +88,10 @@ static int manip_Destroy(lua_State* L) {
     if (!lua_istable(L, 1)) return 0;
     // Its handle reads as gone at once (IsDestroyed), not only once its
     // unit's next step frees it.
-    lua_pushstring(L, "_destroyed");
+    lua_pushhostkey(L, LUA_HOSTKEY_DESTROYED, "_destroyed");
     lua_pushboolean(L, 1);
     lua_rawset(L, 1);
-    lua_pushstring(L, "_c_object");
-    lua_rawget(L, 1);
-    auto* m = lua_isuserdata(L, -1)
-                  ? static_cast<sim::Manipulator*>(lua_touserdata(L, -1))
-                  : nullptr;
-    lua_pop(L, 1);
+    auto* m = static_cast<sim::Manipulator*>(osc_rawget_cobject(L, 1));
     if (m) {
         // If a thread is WaitFor-ing on this manipulator, wake it so it
         // doesn't sleep forever at INT32_MAX.

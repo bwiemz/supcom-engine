@@ -163,11 +163,37 @@ GlyphRaster glyph_raster(FontCache& cache, const ui::UIControl& ctrl, const Font
 }
 
 const GlyphInfo* raster_glyph(const GlyphRaster& raster, u32 codepoint) {
-    const auto it = raster.atlas->glyphs.find(codepoint);
-    return it != raster.atlas->glyphs.end() ? &it->second : nullptr;
+    return raster.atlas->find_glyph(codepoint);
 }
 
 } // namespace
+
+VkDescriptorSet UIRenderer::resolve_control_texture(const ui::UIControl* ctrl,
+                                                    const std::string& path,
+                                                    TextureCache& tex_cache) {
+    if (path.empty()) return VK_NULL_HANDLE;
+    const u64 ep = tex_cache.epoch();
+    if (ctrl_tex_owner_ != &tex_cache || ctrl_tex_epoch_ != ep) {
+        ctrl_tex_cache_.clear();
+        ctrl_tex_owner_ = &tex_cache;
+        ctrl_tex_epoch_ = ep;
+    }
+    auto it = ctrl_tex_cache_.find(ctrl);
+    if (it != ctrl_tex_cache_.end() && it->second.ds != VK_NULL_HANDLE && it->second.path == path) {
+        it->second.last_seen_frame = ctrl_tex_frame_;
+        return it->second.ds;
+    }
+    const GPUTexture* tex = tex_cache.get(path);
+    if (!tex) return VK_NULL_HANDLE;
+    if (it != ctrl_tex_cache_.end()) {
+        it->second.path = path;
+        it->second.ds = tex->descriptor_set;
+        it->second.last_seen_frame = ctrl_tex_frame_;
+    } else {
+        ctrl_tex_cache_.emplace(ctrl, CachedControlTex{path, tex->descriptor_set, ctrl_tex_frame_});
+    }
+    return tex->descriptor_set;
+}
 
 void UIRenderer::emit_text_quads(ui::UIControl* ctrl, FontCache& font_cache,
                                   f32 left, f32 top, f32 width, f32 height,
@@ -205,22 +231,21 @@ void UIRenderer::emit_text_quads(ui::UIControl* ctrl, FontCache& font_cache,
     }
 
     const GlyphRaster raster = glyph_raster(font_cache, *ctrl, *atlas, scale_);
+    const bool same_atlas = raster.atlas == atlas;
+    const GlyphInfo* space_glyph = atlas->find_space();
+    const f32 fallback_adv =
+        space_glyph ? space_glyph->x_advance : static_cast<f32>(ctrl->font_pointsize()) * 0.6f;
     // Emit one quad per glyph
     for (size_t i = 0; i < text.size();) {
         const u32 codepoint = next_codepoint(text, i);
-        auto git = atlas->glyphs.find(codepoint);
-        if (git == atlas->glyphs.end()) {
+        const GlyphInfo* gi = atlas->find_glyph(codepoint);
+        if (!gi) {
             // Unknown glyph — advance by space width
-            auto space = atlas->glyphs.find(32);
-            if (space != atlas->glyphs.end())
-                cursor_x += space->second.x_advance;
-            else
-                cursor_x += static_cast<f32>(ctrl->font_pointsize()) * 0.6f;
+            cursor_x += fallback_adv;
             continue;
         }
 
-        const auto& gi = git->second;
-        const GlyphInfo* rg = raster_glyph(raster, codepoint);
+        const GlyphInfo* rg = same_atlas ? gi : raster_glyph(raster, codepoint);
 
         // Skip spaces (no visible glyph)
         if (rg && rg->width > 0 && rg->height > 0) {
@@ -263,7 +288,7 @@ void UIRenderer::emit_text_quads(ui::UIControl* ctrl, FontCache& font_cache,
             quads_.push_back(entry);
         }
 
-        cursor_x += gi.x_advance;
+        cursor_x += gi->x_advance;
     }
 }
 
@@ -308,12 +333,8 @@ void UIRenderer::emit_edit_quads(ui::UIControl* ctrl, TextureCache& tex_cache,
             i32 pos = ctrl->caret_position();
             size_t at = 0;
             for (i32 n = 0; n < pos && at < text.size(); n++) {
-                auto git = atlas->glyphs.find(next_codepoint(text, at));
-                if (git != atlas->glyphs.end()) {
-                    caret_x += git->second.x_advance;
-                } else {
-                    caret_x += static_cast<f32>(ctrl->font_pointsize()) * 0.6f;
-                }
+                const GlyphInfo* gi = atlas->find_glyph(next_codepoint(text, at));
+                caret_x += gi ? gi->x_advance : static_cast<f32>(ctrl->font_pointsize()) * 0.6f;
             }
         }
 
@@ -398,19 +419,19 @@ void UIRenderer::emit_itemlist_quads(ui::UIControl* ctrl,
             f32 baseline_y = row_y + font_line(*ctrl, *atlas).ascent;
             f32 cursor_x = left + 2.0f;
             const GlyphRaster raster = glyph_raster(font_cache, *ctrl, *atlas, scale_);
+            const bool same_atlas = raster.atlas == atlas;
+            const GlyphInfo* space_glyph = atlas->find_space();
+            const f32 fallback_adv = space_glyph ? space_glyph->x_advance
+                                                 : static_cast<f32>(ctrl->font_pointsize()) * 0.6f;
 
             for (size_t at = 0; at < items[i].size();) {
                 const u32 codepoint = next_codepoint(items[i], at);
-                auto git = atlas->glyphs.find(codepoint);
-                if (git == atlas->glyphs.end()) {
-                    auto sp = atlas->glyphs.find(32);
-                    cursor_x += sp != atlas->glyphs.end()
-                        ? sp->second.x_advance
-                        : static_cast<f32>(ctrl->font_pointsize()) * 0.6f;
+                const GlyphInfo* gi = atlas->find_glyph(codepoint);
+                if (!gi) {
+                    cursor_x += fallback_adv;
                     continue;
                 }
-                const auto& gi = git->second;
-                const GlyphInfo* rg = raster_glyph(raster, codepoint);
+                const GlyphInfo* rg = same_atlas ? gi : raster_glyph(raster, codepoint);
                 if (rg && rg->width > 0 && rg->height > 0) {
                     f32 gx = cursor_x + rg->x_offset * raster.shrink;
                     f32 gy = baseline_y + rg->y_offset * raster.shrink;
@@ -433,7 +454,7 @@ void UIRenderer::emit_itemlist_quads(ui::UIControl* ctrl,
                     std::memcpy(glyph.inst.color, color, sizeof(color));
                     quads_.push_back(glyph);
                 }
-                cursor_x += gi.x_advance;
+                cursor_x += gi->x_advance;
             }
         }
     }
@@ -574,9 +595,9 @@ void UIRenderer::collect_control(lua_State* L, ui::UIControl* ctrl,
     if (on_screen && width > 0 && height > 0) {
         // Determine what to render
         if (!ctrl->texture_path().empty()) {
-            const GPUTexture* tex = tex_cache.get(ctrl->frame_texture());
-            if (tex) {
-                entry.texture_ds = tex->descriptor_set;
+            VkDescriptorSet ds = resolve_control_texture(ctrl, ctrl->frame_texture(), tex_cache);
+            if (ds != VK_NULL_HANDLE) {
+                entry.texture_ds = ds;
                 f32 cm[4];
                 argb_to_rgba(ctrl->color_mask(), cm);
                 cm[3] *= ctrl->alpha();
@@ -794,6 +815,13 @@ void UIRenderer::collect_ui(lua_State* L, const ui::UIControlRegistry& /*registr
     collected_cursor_.reset();
     has_staged_movies_ = false;
     has_staged_ui_ = true;
+    ++ctrl_tex_frame_;
+    if (ctrl_tex_frame_ % 128 == 0 && !ctrl_tex_cache_.empty()) {
+        const u32 cur_frame = ctrl_tex_frame_;
+        std::erase_if(ctrl_tex_cache_, [cur_frame](const auto& kv) {
+            return cur_frame - kv.second.last_seen_frame > 128;
+        });
+    }
 
     // Collect into staged_quads_ while keeping `quads_` intact (so an early
     // frame skip before finish_and_upload leaves the last finalized frame's
@@ -844,47 +872,13 @@ void UIRenderer::finish_and_upload(const ui::UIControlRegistry& registry,
         return;
     }
 
-    quads_.clear();
-    if (pending_minimaps_.empty() || !minimap) {
-        quads_.swap(staged_quads_);
-        staged_quads_.clear();
-    } else {
-        // Splice painted minimap quads at their exact tree-traversal positions so
-        // stable_sort tie-breaking matches inline collection identically.
-        quads_.reserve(staged_quads_.size() + pending_minimaps_.size() * 64);
-        size_t cursor = 0;
-        for (const PendingMinimap& pm : pending_minimaps_) {
-            const size_t idx = std::min(pm.insert_index, staged_quads_.size());
-            if (idx > cursor) {
-                quads_.insert(quads_.end(),
-                              std::make_move_iterator(staged_quads_.begin() +
-                                                      static_cast<std::ptrdiff_t>(cursor)),
-                              std::make_move_iterator(staged_quads_.begin() +
-                                                      static_cast<std::ptrdiff_t>(idx)));
-                cursor = idx;
-            }
-            painted_.clear();
-            minimap(*pm.view, pm.rect, painted_);
-            for (const auto& q : painted_) {
-                QuadEntry e{};
-                e.inst = q.inst;
-                e.texture_ds = q.texture_ds;
-                e.clip = pm.clip;
-                e.depth = pm.depth;
-                e.band = ui::DrawBand::WorldContent;
-                e.control = false;
-                quads_.push_back(e);
-            }
-        }
-        if (cursor < staged_quads_.size()) {
-            quads_.insert(quads_.end(),
-                          std::make_move_iterator(staged_quads_.begin() +
-                                                  static_cast<std::ptrdiff_t>(cursor)),
-                          std::make_move_iterator(staged_quads_.end()));
-        }
-        staged_quads_.clear();
-    }
-    pending_minimaps_.clear();
+    // Sort, refresh movies, and world-occlude ONLY UI control quads first
+    // (UnderWorld and Overlay bands). Minimap quads live exclusively in the
+    // WorldContent band, so they splice directly at the UnderWorld/Overlay
+    // boundary post-sort without paying O(N log N) sort or per-quad occlusion
+    // over 8k-16k minimap icons.
+    quads_.swap(staged_quads_);
+    staged_quads_.clear();
 
     // Refresh movie descriptors post-prepare() so any replaced or retired movie
     // never references a stale descriptor set.
@@ -930,14 +924,74 @@ void UIRenderer::finish_and_upload(const ui::UIControlRegistry& registry,
         collected_cursor_.reset();
     }
 
-    if (quads_.empty()) return;
-
-    // Sort by band, then depth (lower = drawn first = further back)
+    // Sort UI control quads by band, then depth (lower = drawn first = further back).
     std::stable_sort(quads_.begin(), quads_.end(),
                      [](const QuadEntry& a, const QuadEntry& b) {
                          if (a.band != b.band) return a.band < b.band;
                          return a.depth < b.depth;
                      });
+
+    if (!pending_minimaps_.empty() && minimap) {
+        if (pending_minimaps_.size() > 1) {
+            std::stable_sort(
+                pending_minimaps_.begin(), pending_minimaps_.end(),
+                [](const PendingMinimap& a, const PendingMinimap& b) { return a.depth < b.depth; });
+        }
+
+        // Partition point between UnderWorld (< WorldContent) and Overlay (> WorldContent).
+        const auto split_it =
+            std::partition_point(quads_.begin(), quads_.end(), [](const QuadEntry& q) {
+                return q.band < ui::DrawBand::WorldContent;
+            });
+        const size_t split_idx = static_cast<size_t>(split_it - quads_.begin());
+
+        // Paint minimap quads into staged_quads_ (reused as assembly buffer) in
+        // one linear pass: [UnderWorld] + [WorldContent minimaps] + [Overlay].
+        staged_quads_.clear();
+        staged_quads_.reserve(quads_.size() + pending_minimaps_.size() * 256);
+        staged_quads_.insert(
+            staged_quads_.end(), std::make_move_iterator(quads_.begin()),
+            std::make_move_iterator(quads_.begin() + static_cast<std::ptrdiff_t>(split_idx)));
+
+        for (const PendingMinimap& pm : pending_minimaps_) {
+            painted_.clear();
+            minimap(*pm.view, pm.rect, painted_);
+            bool may_occlude = false;
+            for (const ui::WorldOccluder& occ : world_views_) {
+                if (pm.depth < occ.depth) {
+                    may_occlude = true;
+                    break;
+                }
+            }
+            staged_quads_.reserve(staged_quads_.size() + painted_.size() +
+                                  (quads_.size() - split_idx));
+            for (const UIQuad& q : painted_) {
+                if (may_occlude && ui::hidden_by_world({q.inst.rect[0], q.inst.rect[1],
+                                                        q.inst.rect[2], q.inst.rect[3]},
+                                                       pm.depth, world_views_)) {
+                    continue;
+                }
+                QuadEntry e{};
+                e.inst = q.inst;
+                e.texture_ds = q.texture_ds;
+                e.clip = pm.clip;
+                e.depth = pm.depth;
+                e.band = ui::DrawBand::WorldContent;
+                e.control = false;
+                staged_quads_.push_back(e);
+            }
+        }
+
+        staged_quads_.insert(
+            staged_quads_.end(),
+            std::make_move_iterator(quads_.begin() + static_cast<std::ptrdiff_t>(split_idx)),
+            std::make_move_iterator(quads_.end()));
+        quads_.swap(staged_quads_);
+        staged_quads_.clear();
+    }
+    pending_minimaps_.clear();
+
+    if (quads_.empty()) return;
 
     reuse_frame();
 }
@@ -1122,6 +1176,10 @@ void UIRenderer::destroy(VkDevice device, VmaAllocator allocator) {
     collected_cursor_.reset();
     has_staged_ui_ = false;
     has_staged_movies_ = false;
+    ctrl_tex_cache_.clear();
+    ctrl_tex_owner_ = nullptr;
+    ctrl_tex_epoch_ = 0;
+    ctrl_tex_frame_ = 0;
 }
 
 } // namespace osc::renderer

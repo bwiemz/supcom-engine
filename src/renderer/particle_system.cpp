@@ -387,21 +387,21 @@ void ParticleSystem::advance(const sim::FrameView& view, const Vector3& eye, con
     const u32 steps = last_tick_ ? std::max(tick - *last_tick_, 1u) : 1;
     deferred_blueprints_ = false;
     live_ids_.clear();
-    for (const sim::EffectRecord& fx : snap.effects) {
-        if (!fx.framed) continue;
+    snap.for_each_emitter_effect([&](const sim::EffectRecord& fx) {
+        if (!fx.framed) return;
         live_ids_.push_back(fx.id);
-        if (unknown_.count(fx.id) || unmade_.count(fx.id)) continue;
+        if (unknown_.count(fx.id) || unmade_.count(fx.id)) return;
         if (fx.type == sim::EffectType::LIGHT_PARTICLE ||
             fx.type == sim::EffectType::LIGHT_PARTICLE_INTEL) {
             if (!lights_.count(fx.id)) {
                 make_light(fx, view, tick);
             }
-            continue;
+            return;
         }
         auto it = emitters_.find(fx.id);
         // A settled retry hydrates only deferred emitters. Existing ones
         // already processed this tick, including their emission clocks.
-        if (same_tick && it != emitters_.end()) continue;
+        if (same_tick && it != emitters_.end()) return;
         const Frame frame{fx.frame_position, fx.frame_rotation};
         const Vector3 offset{fx.offset_x, fx.offset_y, fx.offset_z};
         if (it == emitters_.end()) {
@@ -409,13 +409,13 @@ void ParticleSystem::advance(const sim::FrameView& view, const Vector3& eye, con
             if (!bp) {
                 if (RenderScriptScope::allowed()) unknown_.insert(fx.id);
                 else deferred_blueprints_ = true;
-                continue;
+                return;
             }
             // One its blueprint leaves out at this fidelity: Moho makes it
             // and destroys it at once (IsBlueprintEnabledForCurrentFidelity).
             if (!fidelity_allows(bp->fidelity, fidelity_)) {
                 unmade_.insert(fx.id);
-                continue;
+                return;
             }
             Emitter e;
             e.bp = bp;
@@ -425,7 +425,7 @@ void ParticleSystem::advance(const sim::FrameView& view, const Vector3& eye, con
             // CreateIfVisible: one the player couldn't see made never is.
             if (e.bp->create_if_visible && !can_see(e, view, tick, eye, frustum)) {
                 unmade_.insert(fx.id);
-                continue;
+                return;
             }
             it = emitters_.emplace(fx.id, std::move(e)).first;
         }
@@ -446,7 +446,7 @@ void ParticleSystem::advance(const sim::FrameView& view, const Vector3& eye, con
         }
         if (e.bp->emit_if_visible && !can_see(e, view, tick, eye, frustum)) {
             e.missed += steps; // its clock stands while unseen
-            continue;
+            return;
         }
         // Ticks the sim ran that this view never showed (a slow frame) were
         // Moho's to emit, its clock running on: caught up with the missed.
@@ -460,7 +460,7 @@ void ParticleSystem::advance(const sim::FrameView& view, const Vector3& eye, con
         e.missed = 0;
         emit(fx.id, e, 0, tick, terrain);
         e.clock += e.tick_increment;
-    }
+    });
     // Emitters gone from the world stop; their particles live on.
     if (!std::is_sorted(live_ids_.begin(), live_ids_.end())) {
         std::sort(live_ids_.begin(), live_ids_.end());
@@ -657,7 +657,7 @@ void ParticleSystem::update(const sim::FrameView& view, const Camera& camera,
                 groups_.back().texture == bp.texture && groups_.back().ramp == bp.ramp_texture;
             if (!same) {
                 groups_.push_back(
-                    {under, bp.blendmode, bp.light, bp.texture, bp.ramp_texture, offset, 0});
+                    {under, bp.blendmode, bp.light, bp.texture, bp.ramp_texture, offset, 0, &bp});
             }
             ++groups_.back().count;
         }

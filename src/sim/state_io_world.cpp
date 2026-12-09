@@ -523,9 +523,9 @@ void StateIO::save(StateWriter& w, const IEffectRegistry& fx) {
         if (e->decal_) {
             const DecalSpec& d = *e->decal_;
             w.b(d.splat);
-            w.str(d.type);
-            w.str(d.texture1);
-            w.str(d.texture2);
+            w.str(d.type.str());
+            w.str(d.texture1.str());
+            w.str(d.texture2.str());
             w.vec3(d.position);
             w.f32v(d.rotation_y);
             w.f32v(d.size_x);
@@ -543,9 +543,10 @@ void StateIO::save(StateWriter& w, const IEffectRegistry& fx) {
         // owner_, active_idx_, attached_idx_, queued_for_gc_: transient registry indices
         // thickness_, length_: derived from rare_->params on load
     }
-    // chunks_, free_slots_, id_map_, attached_effects_, timed_heap_, pending_gc_:
-    // pool storage and derived indices rebuilt from effects_ on load.
-    // lifetime_by_blueprint_, effect_bp_cache_, bp_cache_store_tag_, bp_cache_store_count_: caches
+    // chunks_, free_slots_, id_map_, attached_effects_, timed_heap_, pending_gc_,
+    // current_decal_slab_: pool storage and derived indices rebuilt from effects_ on load.
+    // lifetime_by_blueprint_, effect_bp_cache_, ts_bp_cache_, ts_bp_cache_epoch_,
+    // ts_decal_str_cache_, ts_decal_str_epoch_, bp_cache_store_tag_, bp_cache_store_count_: caches
     w.u32v(fx.next_id_);
 }
 
@@ -592,20 +593,20 @@ void StateIO::load(StateReader& r, IEffectRegistry& fx) {
         e->frame_position_ = r.vec3();
         e->frame_rotation_ = r.quat();
         if (r.b()) {
-            auto d = std::make_shared<DecalSpec>();
-            d->splat = r.b();
-            d->type = r.str();
-            d->texture1 = r.str();
-            d->texture2 = r.str();
-            d->position = r.vec3();
-            d->rotation_y = r.f32v();
-            d->size_x = r.f32v();
-            d->size_z = r.f32v();
-            d->lod = r.f32v();
-            d->remove_tick = r.u32v();
-            d->army = r.i32v();
-            d->fidelity = r.u32v();
-            e->decal_ = std::move(d);
+            DecalSpec d;
+            d.splat = r.b();
+            d.type = InternedString(r.str());
+            d.texture1 = InternedString(r.str());
+            d.texture2 = InternedString(r.str());
+            d.position = r.vec3();
+            d.rotation_y = r.f32v();
+            d.size_x = r.f32v();
+            d.size_z = r.f32v();
+            d.lod = r.f32v();
+            d.remove_tick = r.u32v();
+            d.army = r.i32v();
+            d.fidelity = r.u32v();
+            e->decal_ = fx.alloc_decal_spec(d);
         }
         e->seen_by_ = r.u32v();
         e->light_size_ = r.f32v();
@@ -706,7 +707,8 @@ void StateIO::save(StateWriter& w, const ThreadManager& t) {
     }
     // pending_threads_, pending_wake_ticks_, pending_fork_sites_, resuming_, running_slot_:
     // empty and inactive between ticks; ref_to_slot_, dead_count_, source_pool_,
-    // source_pool_index_: derived lookup/intern caches rebuilt on load.
+    // source_pool_index_, source_ts_gc_epoch_, source_ts_cache_: derived lookup/intern caches
+    // rebuilt on load.
     w.u64v(t.next_serial_);
     w.i32v(t.instruction_budget_);
 }

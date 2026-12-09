@@ -341,9 +341,7 @@ std::vector<RangeRing> vision_circles(const sim::FrameView& view, i32 focus_army
             raw_radius = e.vision_radius;
         } else {
             for (const sim::IntelRecord& intel : snap->intel_of(e)) {
-                if (intel.radius <= 0.0f || intel.type.size() != 6 || intel.type[0] != 'V' ||
-                    intel.type != "Vision")
-                    continue;
+                if (intel.radius <= 0.0f || intel.type.kind != sim::IntelType::Vision) continue;
                 raw_radius = intel.radius;
                 break;
             }
@@ -860,17 +858,29 @@ void VisionRenderer::init(VkDevice device, VmaAllocator allocator, VkRenderPass 
         if (m) vkDestroyShaderModule(device, m, nullptr);
 }
 
-void VisionRenderer::update(const std::vector<RangeRing>& circles, u32 fi) {
-    circles_ = circles;
+void VisionRenderer::update(const std::vector<RangeRing>& circles, u32 fi, u64 serial, i32 army) {
+    shared_source_ = nullptr;
+    if (fi < FRAMES_IN_FLIGHT) shared_mask_[fi] = {};
     drawn_ = true;
-    if (circles_.size() > MAX_CIRCLES) {
-        if (!warned_full_) spdlog::warn("VisionRenderer: over {} vision circles", MAX_CIRCLES);
-        warned_full_ = true;
-        circles_.resize(MAX_CIRCLES);
+    if (fi < FRAMES_IN_FLIGHT && serial != 0 && mask_recorded_[fi] && mask_serial_[fi] == serial &&
+        mask_army_[fi] == army) {
+        return;
+    }
+    if (serial == 0 || circles_serial_ != serial || circles_army_ != army) {
+        circles_ = circles;
+        if (circles_.size() > MAX_CIRCLES) {
+            if (!warned_full_) spdlog::warn("VisionRenderer: over {} vision circles", MAX_CIRCLES);
+            warned_full_ = true;
+            circles_.resize(MAX_CIRCLES);
+        }
+        circles_serial_ = serial;
+        circles_army_ = army;
     }
     if (fi >= FRAMES_IN_FLIGHT) return;
 
     mask_recorded_[fi] = false;
+    mask_serial_[fi] = serial;
+    mask_army_[fi] = army;
     const u32 count = static_cast<u32>(circles_.size());
     if (count > 0) {
         (void)ensure_circle_capacity(fi, count);
@@ -879,6 +889,7 @@ void VisionRenderer::update(const std::vector<RangeRing>& circles, u32 fi) {
     circle_count_[fi] = uploaded;
     if (circle_mapped_[fi] && uploaded > 0) {
         std::memcpy(circle_mapped_[fi], circles_.data(), sizeof(RangeRing) * uploaded);
+        ++circle_uploads_total_;
     }
 
     // Tight world AABB over active positive-radius circles (isotropic square
@@ -914,10 +925,26 @@ void VisionRenderer::update(const std::vector<RangeRing>& circles, u32 fi) {
     mask_aa_pad_[fi] = 1.5f * full_span / static_cast<f32>(kMaskSize);
 }
 
+VisionRenderer::SharedMask VisionRenderer::shared_mask(u32 fi) const {
+    if (fi >= FRAMES_IN_FLIGHT) return {};
+    if (shared_mask_[fi].ready) return shared_mask_[fi];
+    return {mask_ds_[fi], mask_bounds_[fi], mask_all_fogged_[fi],
+            drawn_ && mask_recorded_[fi] && mask_ds_[fi] != VK_NULL_HANDLE};
+}
+
+void VisionRenderer::use_shared_mask(const VisionRenderer& source, u32 fi) {
+    shared_source_ = &source;
+    drawn_ = source.drawn();
+    if (fi < FRAMES_IN_FLIGHT) {
+        shared_mask_[fi] = source.shared_mask(fi);
+    }
+}
+
 void VisionRenderer::record_mask(VkCommandBuffer cmd, u32 fi) {
     if (!drawn_ || fi >= FRAMES_IN_FLIGHT || !mask_pass_ || !mask_fb_[fi] || !mask_draw_pipeline_) {
         return;
     }
+    if (mask_recorded_[fi]) return; // unchanged (serial, army) slot already rasterized
 
     VkClearValue clear{};
     clear.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
@@ -951,31 +978,36 @@ void VisionRenderer::record_mask(VkCommandBuffer cmd, u32 fi) {
 
     vkCmdEndRenderPass(cmd);
     mask_recorded_[fi] = true;
+    ++mask_records_total_;
 }
 
 void VisionRenderer::render(VkCommandBuffer cmd, const VkRect2D& area, const f32* view_proj,
                             u32 fi) const {
     if (!drawn_ || fi >= FRAMES_IN_FLIGHT) return;
 
-    // 2D R8 mask path (zero stencil volumes, zero 256-overlap wraparound)
-    if (mask_recorded_[fi] && mask_ortho_pipeline_ && mask_ds_[fi]) {
+    // 2D R8 mask path (shared from world VisionRenderer or locally recorded).
+    const bool use_shared = shared_mask_[fi].ready && shared_mask_[fi].ds != VK_NULL_HANDLE;
+    VkDescriptorSet active_ds = use_shared ? shared_mask_[fi].ds : mask_ds_[fi];
+    const auto& active_bounds = use_shared ? shared_mask_[fi].bounds : mask_bounds_[fi];
+    const bool active_all_fogged = use_shared ? shared_mask_[fi].all_fogged : mask_all_fogged_[fi];
+    if ((use_shared || mask_recorded_[fi]) && mask_ortho_pipeline_ && active_ds) {
         OrthoApplyPush push{};
-        if (!mask_all_fogged_[fi]) {
+        if (!active_all_fogged) {
             if (!mat4_invert(view_proj, push.inv_view_proj)) return;
         }
         push.area[0] = static_cast<f32>(area.offset.x);
         push.area[1] = static_cast<f32>(area.offset.y);
         push.area[2] = static_cast<f32>(area.extent.width);
         push.area[3] = static_cast<f32>(area.extent.height);
-        std::memcpy(push.mask_bounds, mask_bounds_[fi].data(), sizeof(push.mask_bounds));
+        std::memcpy(push.mask_bounds, active_bounds.data(), sizeof(push.mask_bounds));
         push.plane_y = plane_y_;
         push.fog_alpha = kFogAlpha;
-        push.all_fogged = mask_all_fogged_[fi] ? 1u : 0u;
+        push.all_fogged = active_all_fogged ? 1u : 0u;
 
         vkc::set_area(cmd, area);
         vkc::bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mask_ortho_pipeline_);
         vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mask_ortho_layout_, 0, 1,
-                                  &mask_ds_[fi], 0, nullptr);
+                                  &active_ds, 0, nullptr);
         vkc::push_constants(cmd, mask_ortho_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push),
                             &push);
         vkc::draw(cmd, 3, 1, 0, 0);
@@ -1130,6 +1162,12 @@ void VisionRenderer::destroy(VkDevice device, VmaAllocator allocator) {
     circle_count_.fill(0);
     mask_recorded_.fill(false);
     mask_all_fogged_.fill(false);
+    mask_serial_.fill(0);
+    mask_army_.fill(-2);
+    shared_mask_.fill({});
+    shared_source_ = nullptr;
+    circles_serial_ = 0;
+    circles_army_ = -2;
     depth_only_view_ = VK_NULL_HANDLE;
     depth_color_format_ = VK_FORMAT_UNDEFINED;
     circles_.clear();

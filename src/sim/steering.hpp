@@ -36,6 +36,9 @@ u64 formation_layer(const Unit& u);
 /// apart by an impulse, shared by their masses.
 void collide_units(SimState& sim, Unit& u);
 
+/// Same as `collide_units`, forcing the 32x32 `any_unit_collider` scan path (for parity tests).
+void collide_units_via_grid(SimState& sim, Unit& u);
+
 /// Moho's CUnitMotion::ProcessSurfaceCollisionFromLastMove, its candidates half.
 void note_platform_candidates(SimState& sim, Unit& owner);
 

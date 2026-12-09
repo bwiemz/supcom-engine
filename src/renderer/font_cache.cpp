@@ -327,6 +327,15 @@ FontAtlas* FontCache::load_font(const std::string& family, i32 pointsize) {
         atlas->glyphs[codepoint] = gi;
     }
 
+    // Freeze 128-entry ASCII direct LUT once all glyph insertions finish.
+    atlas->ascii_glyphs.fill(nullptr);
+    for (u32 cp = 0; cp < atlas->ascii_glyphs.size(); ++cp) {
+        const auto it = atlas->glyphs.find(cp);
+        if (it != atlas->glyphs.end()) atlas->ascii_glyphs[cp] = &it->second;
+    }
+    atlas->space_glyph = atlas->ascii_glyphs[32];
+    atlas->ascii_ready = true;
+
     // Upload atlas to GPU
     if (device_ && allocator_) {
         atlas->image = upload_r8_image(*uploads_, allocator_, device_, bitmap.data(),
@@ -391,18 +400,11 @@ f32 FontCache::string_advance(const std::string& family, i32 pointsize,
     }
 
     f32 advance = 0.0f;
+    const GlyphInfo* space = atlas->find_space();
+    const f32 fallback_adv = space ? space->x_advance : static_cast<f32>(pointsize) * 0.6f;
     for (size_t i = 0; i < text.size();) {
-        auto git = atlas->glyphs.find(next_codepoint(text, i));
-        if (git != atlas->glyphs.end()) {
-            advance += git->second.x_advance;
-        } else {
-            // Unknown glyph — use space width or heuristic
-            auto space_it = atlas->glyphs.find(32);
-            if (space_it != atlas->glyphs.end())
-                advance += space_it->second.x_advance;
-            else
-                advance += static_cast<f32>(pointsize) * 0.6f;
-        }
+        const GlyphInfo* gi = atlas->find_glyph(next_codepoint(text, i));
+        advance += gi ? gi->x_advance : fallback_adv;
     }
     return advance;
 }

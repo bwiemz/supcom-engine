@@ -2,6 +2,8 @@
 
 #include "core/types.hpp"
 
+#include <vulkan/vulkan.h>
+
 #include <array>
 #include <string>
 #include <unordered_map>
@@ -133,6 +135,12 @@ struct EmitterBlueprintData {
     /// in (a stamp unique to each), and its bucket then.
     mutable u64 draw_update = 0;
     mutable u32 draw_bucket = 0;
+
+    /// Epoch-guarded VkDescriptorSet cache for ParticleRenderer::update (R6).
+    mutable VkDescriptorSet cached_tex_ds = VK_NULL_HANDLE;
+    mutable VkDescriptorSet cached_ramp_ds = VK_NULL_HANDLE;
+    mutable const void* cached_tex_cache = nullptr;
+    mutable u64 cached_tex_epoch = 0;
 };
 
 /// Emitter blueprints by the name an effect gives (a path), each read once

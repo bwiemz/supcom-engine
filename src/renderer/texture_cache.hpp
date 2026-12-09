@@ -105,6 +105,11 @@ public:
 
     void destroy(VkDevice device, VmaAllocator allocator);
 
+    /// Monotonic counter incremented on evict() and destroy(). Renderers that
+    /// cache VkDescriptorSet handles from this cache compare against epoch()
+    /// to invalidate stale handles in O(1).
+    u64 epoch() const { return epoch_; }
+
     /// Drop the texture cached as `key`, so the next upload under that
     /// name makes a new one: for textures made per map (terrain blends,
     /// the normal overlay, the minimap). The device must be idle and
@@ -155,6 +160,7 @@ private:
     VmaAllocator allocator_ = VK_NULL_HANDLE;
     GpuUploads* uploads_ = nullptr;
     vfs::VirtualFileSystem* vfs_ = nullptr;
+    u64 epoch_ = 1;
 };
 
 } // namespace osc::renderer

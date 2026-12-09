@@ -11,6 +11,8 @@ extern "C" {
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -76,8 +78,8 @@ void collide_with_props(Unit& unit, EntityRegistry& registry, lua_State* L, u32 
         }
     }
     if (unit.is_dying() || unit.is_being_built() || unit.can_fly() || unit.transport_id() ||
-        unit.parent_entity_id() || unit.layer() == "Air" || unit.layer() == "Sub" ||
-        unit.has_category(kNaval) || unit.destroyed()) {
+        unit.parent_entity_id() || unit.layer_enum() == UnitLayer::Air ||
+        unit.layer_enum() == UnitLayer::Sub || unit.has_category(kNaval) || unit.destroyed()) {
         return;
     }
     const OrientedBox box =
@@ -89,10 +91,25 @@ void collide_with_props(Unit& unit, EntityRegistry& registry, lua_State* L, u32 
         reach_x += std::abs(box.axis[i].x) * box.extent[i];
         reach_z += std::abs(box.axis[i].z) * box.extent[i];
     }
-    std::vector<Entity*> near;
+    thread_local std::vector<Entity*> scratch_near;
     registry.props_touching(box.centre.x - reach_x, box.centre.z - reach_z, box.centre.x + reach_x,
-                            box.centre.z + reach_z, near);
-    for (Entity* e : near) {
+                            box.centre.z + reach_z, scratch_near);
+    const size_t count = scratch_near.size();
+    if (count == 0) return;
+    // Snapshot candidates into stack storage (or a local vector only when >16) before invoking
+    // Lua OnCollision callbacks so scratch_near is re-entrancy safe with zero heap allocs on
+    // the common path.
+    std::array<Entity*, 16> stack_near{};
+    std::vector<Entity*> overflow_near;
+    Entity* const* near_ptr = stack_near.data();
+    if (count <= stack_near.size()) {
+        std::copy_n(scratch_near.data(), count, stack_near.data());
+    } else {
+        overflow_near = scratch_near;
+        near_ptr = overflow_near.data();
+    }
+    for (size_t i = 0; i < count; ++i) {
+        Entity* e = near_ptr[i];
         if (e->destroyed()) {
             continue;
         }

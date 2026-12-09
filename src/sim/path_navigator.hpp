@@ -67,6 +67,13 @@ public:
     /// Moho's UpdateCurrentPosition, once a tick: `world` and `queue` are
     /// also where any search it asks for goes.
     void update(const NavUnit& unit, const PathWorld& world, PathQueue& queue);
+    /// Same as `update()`, but defers `queue.queue(finder())` to the caller (returns true iff a
+    /// search must be queued serially post-barrier). Safe for parallel execution across units
+    /// whose `may_stop(x, z)` is false.
+    bool update_deferred(const NavUnit& unit, const PathWorld& world, PathQueue& queue);
+    /// Conservative O(1) pre-check: true if `update()` for this unit at `(x, z)` could end in
+    /// `State::Idle` or `State::Failed` (causing `Navigator::busy()` to flip or `steer_stop()`).
+    bool may_stop(f32 x, f32 z) const;
     /// Steering found the way blocked (Moho's CAiNavigatorLand::Func1, which
     /// CAiSteeringImpl calls once a unit pushed back off a cell it won't fit
     /// settles): the next update asks the way to its next cell afresh.
@@ -116,9 +123,11 @@ private:
     /// The look down the way to its target, `dist` cells off, it takes once
     /// every 7 ticks: whether it should ask for the way again.
     bool way_ahead_blocked(f32 dist) const;
-    void request_path(i32 mode);
-    void request_continuation(i32 mode);
-    void queue_search(SearchType type);
+    void request_path(i32 mode, bool* deferred_queue = nullptr);
+    void request_continuation(i32 mode, bool* deferred_queue = nullptr);
+    void queue_search(SearchType type, bool* deferred_queue = nullptr);
+    void update_impl(const NavUnit& unit, const PathWorld& world, PathQueue& queue,
+                     bool* deferred_queue);
 
     bool path_empty() const { return path_head_ >= path_.size(); }
     size_t path_size() const { return path_.size() - path_head_; }

@@ -66,16 +66,37 @@ public:
     /// whenever the swapchain/scene depth target is recreated on resize.
     void set_depth_target(VkFormat color_format, VkImageView depth_only_view);
 
-    /// This frame's circles (none: all of it fogged).
-    void update(const std::vector<RangeRing>& circles, u32 fi);
+    /// This frame's circles (none: all of it fogged). When `serial != 0` matches
+    /// the already-recorded mask for `(fi, army)`, skips GPU circle re-upload and
+    /// preserves `mask_recorded_[fi]` so `record_mask()` is a no-op.
+    void update(const std::vector<RangeRing>& circles, u32 fi, u64 serial = 0, i32 army = -2);
     /// No fog this frame (an observer's, or with the fog off).
     void set_off() {
         circles_.clear();
         circle_count_.fill(0);
         mask_recorded_.fill(false);
         mask_all_fogged_.fill(false);
+        mask_serial_.fill(0);
+        mask_army_.fill(-2);
+        circles_serial_ = 0;
+        circles_army_ = -2;
+        shared_source_ = nullptr;
+        shared_mask_.fill({});
         drawn_ = false;
     }
+
+    /// Snapshot of a recorded 2D R8 mask slot for sharing across views (e.g.
+    /// world VisionRenderer -> cartographic minimap VisionRenderer).
+    struct SharedMask {
+        VkDescriptorSet ds = VK_NULL_HANDLE;
+        std::array<f32, 4> bounds{0.0f, 0.0f, 1.0f, 1.0f};
+        bool all_fogged = false;
+        bool ready = false;
+    };
+    SharedMask shared_mask(u32 fi) const;
+    /// Bind slot `fi` to read `source`'s already-recorded 2D R8 mask instead of
+    /// uploading circles and rasterizing a duplicate mask.
+    void use_shared_mask(const VisionRenderer& source, u32 fi);
 
     /// Render the 2D R8_UNORM offscreen fog-of-war coverage mask for frame slot
     /// `fi`. Must be called OUTSIDE any active render pass before render() or
@@ -100,9 +121,15 @@ public:
                            u32 target_h, const VkRect2D& area, const f32* view_proj, u32 fi);
 
     /// What the last update() drew (tests read it)
-    const std::vector<RangeRing>& circles() const { return circles_; }
+    const std::vector<RangeRing>& circles() const {
+        return shared_source_ ? shared_source_->circles() : circles_;
+    }
     bool drawn() const { return drawn_; }
-    bool mask_ready(u32 fi) const { return fi < FRAMES_IN_FLIGHT && mask_recorded_[fi]; }
+    bool mask_ready(u32 fi) const {
+        return fi < FRAMES_IN_FLIGHT && (mask_recorded_[fi] || shared_mask_[fi].ready);
+    }
+    u64 mask_records_total() const { return mask_records_total_; }
+    u64 circle_uploads_total() const { return circle_uploads_total_; }
     bool has_depth_pipeline() const {
         return depth_apply_pipeline_ != VK_NULL_HANDLE && depth_only_view_ != VK_NULL_HANDLE;
     }
@@ -156,6 +183,14 @@ private:
     std::array<f32, FRAMES_IN_FLIGHT> mask_aa_pad_{};
     std::array<bool, FRAMES_IN_FLIGHT> mask_recorded_{};
     std::array<bool, FRAMES_IN_FLIGHT> mask_all_fogged_{};
+    std::array<u64, FRAMES_IN_FLIGHT> mask_serial_{};
+    std::array<i32, FRAMES_IN_FLIGHT> mask_army_{-2, -2};
+    std::array<SharedMask, FRAMES_IN_FLIGHT> shared_mask_{};
+    const VisionRenderer* shared_source_ = nullptr;
+    u64 circles_serial_ = 0;
+    i32 circles_army_ = -2;
+    u64 mask_records_total_ = 0;
+    u64 circle_uploads_total_ = 0;
 
     VkSampler mask_sampler_ = VK_NULL_HANDLE;
     VkSampler depth_sampler_ = VK_NULL_HANDLE;

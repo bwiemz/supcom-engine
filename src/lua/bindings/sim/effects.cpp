@@ -181,13 +181,12 @@ static int ieffect_ResizeEmitterCurve(lua_State* L) {
 
 // Destroy — mark C++ object destroyed + set _destroyed on Lua table
 static int ieffect_Destroy(lua_State* L) {
-    auto* fx = check_ieffect(L);
-    if (fx) fx->mark_destroyed();
-    // Also set _destroyed on Lua table for BeenDestroyed check
-    if (lua_istable(L, 1)) {
-        lua_pushhostkey(L, LUA_HOSTKEY_DESTROYED, "_destroyed");
-        lua_pushboolean(L, 1);
-        lua_rawset(L, 1);
+    u32 id = 0;
+    if (lua_destroy_ieffect_fast(L, 1, &id)) {
+        auto* sim = get_sim(L);
+        if (auto* fx = sim ? sim->effect_registry().find(id) : nullptr) {
+            fx->mark_destroyed();
+        }
     }
     return 0;
 }

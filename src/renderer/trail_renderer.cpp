@@ -239,24 +239,24 @@ void TrailRenderer::advance(const sim::FrameView& view, const Vector3& eye, cons
     const u32 steps = last_tick_ ? std::max(tick - *last_tick_, 1u) : 1;
     deferred_blueprints_ = false;
     live_ids_.clear();
-    for (const sim::EffectRecord& fx : snap.effects) {
-        if (fx.type != sim::EffectType::TRAIL_EMITTER) continue;
+    snap.for_each_trail_effect([&](const sim::EffectRecord& fx) {
+        if (fx.type != sim::EffectType::TRAIL_EMITTER) return;
         live_ids_.push_back(fx.id);
-        if (!fx.anchored || unknown_.count(fx.id) || unmade_.count(fx.id)) continue;
+        if (!fx.anchored || unknown_.count(fx.id) || unmade_.count(fx.id)) return;
         auto it = emitters_.find(fx.id);
         // A settled retry hydrates only deferred emitters. Existing ones
         // already processed this tick, including their emission clocks.
-        if (same_tick && it != emitters_.end()) continue;
+        if (same_tick && it != emitters_.end()) return;
         if (it == emitters_.end()) {
             const TrailBlueprintData* bp = blueprints.get(fx.blueprint_path, L);
             if (!bp) {
                 if (RenderScriptScope::allowed()) unknown_.insert(fx.id);
                 else deferred_blueprints_ = true;
-                continue;
+                return;
             }
             if (!fidelity_allows(bp->fidelity, fidelity_)) { // as the particles'
                 unmade_.insert(fx.id);
-                continue;
+                return;
             }
             Emitter e;
             e.bp = bp;
@@ -267,13 +267,12 @@ void TrailRenderer::advance(const sim::FrameView& view, const Vector3& eye, cons
         Emitter& e = it->second;
         e.points.push_back({fx.anchor, tick});
         if (e.points.size() > kPointsKept) e.points.pop_front();
-        if (e.points.size() < 2) continue; // where it was, next tick
+        if (e.points.size() < 2) return; // where it was, next tick
         // A Lifetime ≥ 0 ends it that many ticks on (ProcessLifetime).
-        if (e.bp->lifetime >= 0 && static_cast<f32>(tick - e.first_tick) >= e.bp->lifetime)
-            continue;
+        if (e.bp->lifetime >= 0 && static_cast<f32>(tick - e.first_tick) >= e.bp->lifetime) return;
         if (!can_emit(e, view, tick, eye, frustum, recon)) {
             e.missed += steps;
-            continue;
+            return;
         }
         // Catch up the ticks it missed, at most TrailLength (and 24) of
         // them; dropping some, it starts afresh (OnTick).
@@ -289,7 +288,7 @@ void TrailRenderer::advance(const sim::FrameView& view, const Vector3& eye, cons
         catchup = std::min(catchup, static_cast<u32>(n - 2));
         for (u32 i = catchup; i > 0; --i) emit(fx.id, e, e.points[n - 2 - i], e.points[n - 1 - i]);
         emit(fx.id, e, e.points[n - 2], e.points[n - 1]);
-    }
+    });
     // Trails gone from the world stop; their segments stay theirs.
     if (!std::is_sorted(live_ids_.begin(), live_ids_.end())) {
         std::sort(live_ids_.begin(), live_ids_.end());

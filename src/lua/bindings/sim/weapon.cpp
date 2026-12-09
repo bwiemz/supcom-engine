@@ -81,14 +81,9 @@ extern "C" {
 namespace osc::lua {
 
 static sim::Unit* check_weapon_unit(lua_State* L, int idx = 1) {
-    if (!lua_istable(L, idx)) return nullptr;
-    lua_pushstring(L, "_c_unit");
-    lua_rawget(L, idx);
-    auto* u = lua_isuserdata(L, -1)
-                  ? static_cast<sim::Unit*>(lua_touserdata(L, -1))
-                  : nullptr;
-    lua_pop(L, 1);
-    return u;
+    void* c_unit = nullptr;
+    const unsigned int flags = lua_get_cobject(L, idx, nullptr, nullptr, &c_unit);
+    return (flags & LUA_COBJECT_CUNIT) ? static_cast<sim::Unit*>(c_unit) : nullptr;
 }
 
 /// Moho's UnitWeapon::SetTarget lists the weapon's unit among its new target's shooters at once.
@@ -106,6 +101,17 @@ static int weapon_PlaySound(lua_State* L) {
     auto* unit = check_weapon_unit(L);
     if (!unit || unit->destroyed()) return 0;
 
+    const char* bank_p = nullptr;
+    const char* cue_p = nullptr;
+    const char* lod_p = nullptr;
+    size_t bank_len = 0;
+    size_t cue_len = 0;
+    size_t lod_len = 0;
+    if (lua_read_sound_table(L, 2, &bank_p, &bank_len, &cue_p, &cue_len, &lod_p, &lod_len)) {
+        request_world_sound(L, *unit, std::string(bank_p, bank_len), std::string(cue_p, cue_len),
+                            std::string(lod_p, lod_len));
+        return 0;
+    }
     std::string bank, cue, lod;
     if (!extract_sound_table(L, 2, bank, cue, &lod)) return 0;
     request_world_sound(L, *unit, std::move(bank), std::move(cue), std::move(lod));
@@ -259,8 +265,11 @@ static int weapon_ChangeRateOfFire(lua_State* L) {
 // FA calls this from the weapon state machine; for M10 we already create projectiles
 // in C++ auto-fire, but this allows Lua to manually create them too.
 static int weapon_CreateProjectile(lua_State* L) {
-    auto* w = check_weapon(L);
-    auto* unit = check_weapon_unit(L);
+    void* c_obj = nullptr;
+    void* c_unit = nullptr;
+    const unsigned int flags = lua_get_cobject(L, 1, &c_obj, nullptr, &c_unit);
+    auto* w = (flags & LUA_COBJECT_OBJ) ? static_cast<sim::Weapon*>(c_obj) : nullptr;
+    auto* unit = (flags & LUA_COBJECT_CUNIT) ? static_cast<sim::Unit*>(c_unit) : nullptr;
     if (!w || !unit || unit->destroyed()) { lua_pushnil(L); return 1; }
 
     auto* sim = get_sim(L);
@@ -272,10 +281,18 @@ static int weapon_CreateProjectile(lua_State* L) {
     if (!lua_isnoneornil(L, 2)) bone = resolve_bone_index(unit, L, 2);
     else if (!w->muzzle_bone_name.empty() && unit->bone_data())
         bone = unit->bone_data()->find_bone(w->muzzle_bone_name);
-    const sim::Vector3 spawn = bone >= 0 ? bone_world_position(unit, bone) : unit->position();
+    sim::Vector3 spawn = unit->position();
     std::optional<sim::Quaternion> muzzle;
-    if (bone >= 0 && unit->bone_data()) {
-        muzzle = unit->bone_world_rotation(bone);
+    if (bone >= 0) {
+        const auto* bd = unit->bone_data();
+        if (bd && bd->is_valid(bone)) {
+            const sim::BonePose pose = unit->bone_world_transform(bone);
+            spawn = pose.position;
+            muzzle = pose.rotation;
+        } else {
+            spawn = unit->pending_position();
+            if (bd) muzzle = unit->pending_orientation();
+        }
     }
 
     const sim::Entity* target = nullptr;
@@ -395,13 +412,14 @@ static int weapon_SetFireControl(lua_State* L) {
 
 // weapon:IsFireControl(label): whether that aim controller gates firing.
 static int weapon_IsFireControl(lua_State* L) {
-    auto* w = check_weapon(L);
+    void* c_obj = nullptr;
+    void* c_unit = nullptr;
+    const unsigned int flags = lua_get_cobject(L, 1, &c_obj, nullptr, &c_unit);
+    auto* w = (flags & LUA_COBJECT_OBJ) ? static_cast<sim::Weapon*>(c_obj) : nullptr;
     bool is = false;
     if (w && lua_type(L, 2) == LUA_TSTRING) {
-        lua_pushstring(L, "_c_unit");
-        lua_rawget(L, 1);
-        const auto* unit = static_cast<const sim::Unit*>(lua_touserdata(L, -1));
-        lua_pop(L, 1);
+        const auto* unit =
+            (flags & LUA_COBJECT_CUNIT) ? static_cast<const sim::Unit*>(c_unit) : nullptr;
         const sim::AimManipulator* aim = unit ? w->fire_control(*unit) : nullptr;
         is = aim && aim->label() == lua_tostring(L, 2);
     }
@@ -449,6 +467,7 @@ static int weapon_SetTargetingPriorities(lua_State* L) {
             if (!priority.empty()) w->target_priorities.push_back(std::move(priority));
         }
     }
+    w->note_target_priorities_changed();
     return 0;
 }
 

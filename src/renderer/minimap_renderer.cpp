@@ -1,6 +1,7 @@
 #include "renderer/minimap_renderer.hpp"
 #include "renderer/vk_cmd.hpp"
 #include "renderer/camera.hpp"
+#include "renderer/recon_view.hpp"
 #include "renderer/texture_cache.hpp"
 #include "map/terrain.hpp"
 #include "map/heightmap.hpp"
@@ -85,6 +86,8 @@ void MinimapRenderer::destroy(VkDevice /*device*/, VmaAllocator allocator) {
         instance_cap_[i] = 0;
     }
     allocator_ = VK_NULL_HANDLE;
+    icon_cache_valid_ = false;
+    cached_icon_quads_.clear();
 }
 
 void MinimapRenderer::build_terrain_texture(
@@ -450,8 +453,65 @@ void MinimapRenderer::build(const sim::FrameView& view, const Camera& camera,
     }
 
     if (icons_) {
-        icons_->paint_map(view, area_, map_w_, map_h_, selected_ids, tex_cache, L, quads_,
-                          icon_pass);
+        const sim::WorldSnapshot* cur = view.cur();
+        const u64 serial = cur ? cur->serial : 0;
+        const ReconView* recon = icons_->recon();
+        size_t sel_count = 0;
+        u64 sel_xor = 0;
+        u64 sel_sum = 0;
+        if (selected_ids && !selected_ids->empty()) {
+            sel_count = selected_ids->size();
+            for (sim::EntityId id : *selected_ids) {
+                const u64 v = id.key() * 0x9e3779b97f4a7c15ULL;
+                sel_xor ^= v;
+                sel_sum += v;
+            }
+        }
+        const IconCacheKey key{
+            serial,
+            area_.x,
+            area_.y,
+            area_.w,
+            area_.h,
+            map_w_,
+            map_h_,
+            icons_->focus_army(),
+            recon ? recon->focus_army() : -2,
+            recon ? recon->ghosts().size() : 0,
+            recon ? recon->fakes().size() : 0,
+            sel_count,
+            sel_xor,
+            sel_sum,
+            icon_pass,
+            icons_->nis_icons(),
+            icons_->weapons_yellow(),
+            icons_->team_color_mode(),
+            icons_->projectile_icons_on(),
+            icons_->icon_scale(),
+            icons_->projectile_icon_scale(),
+            icons_->packed_atlas_icon_count(),
+            tex_cache.epoch(),
+            icons_,
+            &tex_cache,
+        };
+        if (icon_cache_valid_ && serial != 0 && key == icon_cache_key_) {
+            ++icon_cache_hits_;
+            quads_.insert(quads_.end(), cached_icon_quads_.begin(), cached_icon_quads_.end());
+        } else {
+            ++icon_cache_misses_;
+            const size_t before = quads_.size();
+            icons_->paint_map(view, area_, map_w_, map_h_, selected_ids, tex_cache, L, quads_,
+                              icon_pass);
+            // Only cache settled frames (no pending async textures or unbaked atlas icons).
+            if (serial != 0 && tex_cache.loading() == 0 && !icons_->has_pending_atlas_updates()) {
+                cached_icon_quads_.assign(quads_.begin() + static_cast<std::ptrdiff_t>(before),
+                                          quads_.end());
+                icon_cache_key_ = key;
+                icon_cache_valid_ = true;
+            } else {
+                icon_cache_valid_ = false;
+            }
+        }
     }
 
     // --- Camera frustum box ---

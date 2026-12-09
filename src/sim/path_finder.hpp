@@ -18,6 +18,10 @@ namespace osc::map {
 class Terrain;
 }
 
+namespace osc::sim {
+class TerrainCapsCache;
+}
+
 namespace osc::sim::path {
 
 /// Moho's EAiPathSearchType.
@@ -54,6 +58,15 @@ public:
     /// One stands across the straight way from `from` to `to`.
     virtual bool swept_blocked(EntityId unit, const WorldPoint& from, const WorldPoint& to,
                                i32 mode) const = 0;
+    /// Optional hoisted owner context for repeated unit_blocked() calls during one A* search
+    /// (returns false for test mocks, which fall back to unit_blocked()).
+    virtual bool prepare_owner(EntityId /*unit*/, BlockerOwner& /*out*/) const { return false; }
+    virtual bool unit_blocked_prepared(const BlockerOwner& /*owner*/, Cell /*cell*/,
+                                       i32 /*mode*/) const {
+        return false;
+    }
+    /// True if concurrent read-only queries from WorkerPool threads are safe.
+    virtual bool thread_safe() const { return false; }
 };
 
 struct PathWorld {
@@ -68,6 +81,8 @@ struct PathWorld {
     /// How far along its path a navigator may pick a target, in cells
     /// (SimState::navigator_personal_pos_max_distance).
     f32 personal_pos_max_distance = 50.0f;
+    /// Optional strictly read-only multi-cell terrain caps cache (owned by PathTables).
+    const TerrainCapsCache* caps_cache = nullptr;
 };
 
 /// Who hears a finder's answer (Moho's Listener<const SNavPath&>).
@@ -114,6 +129,16 @@ public:
     bool is_goal(Cell c) const override;
     bool should_search_rect(const OccupancyRect& r) const override;
     bool can_traverse(Cell c) const override;
+    void prepare_traverse_cache(const PathTables& tables, TraverseCache& out) const override;
+    bool can_traverse_fast(Cell c, const TraverseCache& cache) const override;
+    const blueprints::Footprint* prewarm_footprint() const override { return &footprint_; }
+    bool uses_blockers() const override {
+        return type_ != SearchType::None && world_.blockers != nullptr;
+    }
+    bool parallel_safe() const override {
+        return type_ == SearchType::None || !world_.blockers || world_.blockers->thread_safe();
+    }
+    u64 spec_fingerprint() const override;
     bool in_bounds(Cell from, Cell to, f32& cost) const override;
     void on_path(bool reached, std::vector<Cell> cells) override;
     EntityId owner() const override { return world_.owner; }

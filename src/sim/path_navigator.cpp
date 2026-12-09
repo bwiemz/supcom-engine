@@ -2,6 +2,7 @@
 
 #include "map/terrain.hpp"
 #include "sim/occupancy.hpp"
+#include "sim/path_tables.hpp"
 #include "sim/path_walk.hpp"
 
 #include <algorithm>
@@ -130,8 +131,10 @@ bool PathNavigator::can_occupy(Cell from, Cell to) const {
     if (!world_.terrain || !world_.grid) return false;
     // A longer step can't be answered by one cell: sweep it.
     if (manhattan(from, to) > 1)
-        return cell_step_clear(footprint_, on_water_, *world_.terrain, *world_.grid, from, to);
-    u8 caps = map_caps(footprint_, *world_.terrain, to.x, to.z);
+        return cell_step_clear(footprint_, on_water_, *world_.terrain, *world_.grid, from, to,
+                               world_.caps_cache);
+    u8 caps = world_.caps_cache ? world_.caps_cache->lookup(footprint_, *world_.terrain, to.x, to.z)
+                                : map_caps(footprint_, *world_.terrain, to.x, to.z);
     if (on_water_) caps = static_cast<u8>(caps & ~blueprints::occupancy::kSub);
     return footprint_fits(footprint_, *world_.terrain, *world_.grid, to.x, to.z, caps) != 0;
 }
@@ -306,8 +309,13 @@ bool PathNavigator::try_advance_target_point() {
 
 bool PathNavigator::way_ahead_blocked(f32 dist) const {
     // Only from ground it fits now (OCCUPY_FootprintFits, its map caps).
-    if (!world_.terrain || !world_.grid ||
-        footprint_fits(footprint_, *world_.terrain, *world_.grid, current_.x, current_.z) == 0)
+    if (!world_.terrain || !world_.grid) return false;
+    const u8 caps =
+        world_.caps_cache
+            ? world_.caps_cache->lookup(footprint_, *world_.terrain, current_.x, current_.z)
+            : map_caps(footprint_, *world_.terrain, current_.x, current_.z);
+    if (footprint_fits(footprint_, *world_.terrain, *world_.grid, current_.x, current_.z, caps) ==
+        0)
         return false;
     // As far as four times its top speed in cells, or its footprint's span.
     const auto span = static_cast<f32>(std::max(footprint_.size_x, footprint_.size_z));
@@ -319,13 +327,17 @@ bool PathNavigator::way_ahead_blocked(f32 dist) const {
     return unit_.turns_wide && unit_.tick > last_repath_tick_ + 10;
 }
 
-void PathNavigator::queue_search(SearchType type) {
+void PathNavigator::queue_search(SearchType type, bool* deferred_queue) {
     finder_.prepare(world_, type, current_, unit_.x, unit_.z);
-    if (queue_) queue_->queue(finder_);
+    if (deferred_queue) {
+        *deferred_queue = true;
+    } else if (queue_) {
+        queue_->queue(finder_);
+    }
     finder_.listen(this);
 }
 
-void PathNavigator::request_path(i32 mode) {
+void PathNavigator::request_path(i32 mode, bool* deferred_queue) {
     request_mode_ = mode;
     last_blocked_cell_ = 0;
     retry_delay_ = 0;
@@ -333,13 +345,13 @@ void PathNavigator::request_path(i32 mode) {
     // (Moho's FAVORSWATER alt footprint choice is left to the unit.)
     finder_.set_goal(goal_);
     pathfinding_ = true;
-    queue_search(search_type(mode));
+    queue_search(search_type(mode), deferred_queue);
     state_ = State::Searching;
     target_within_one_cell_ = false;
     update_forward_probe();
 }
 
-void PathNavigator::request_continuation(i32 mode) {
+void PathNavigator::request_continuation(i32 mode, bool* deferred_queue) {
     if (path_empty()) {
         reset();
         return;
@@ -368,23 +380,47 @@ void PathNavigator::request_continuation(i32 mode) {
     if (path_empty()) return;
     // The way from here to its next cell.
     finder_.set_goal(single_cell_goal(path_at(0)));
-    queue_search(search_type(mode));
+    queue_search(search_type(mode), deferred_queue);
     state_ = State::Continuing;
     retry_delay_ = 0;
 }
 
+bool PathNavigator::may_stop(f32 x, f32 z) const {
+    if (state_ == State::Idle || state_ == State::Failed) return true;
+    if (request_countdown_ > 0) return false;
+    const OccupancyRect at = footprint_rect(footprint_, x, z);
+    const Cell cur{static_cast<i16>(at.x0), static_cast<i16>(at.z0)};
+    if (retry_delay_ > 0) {
+        if (retry_delay_ > 1) return false;
+        return path_empty() || (path_size() == 1 && cur == path_at(0));
+    }
+    if (state_ != State::HasPath && state_ != State::FollowingLeader) return false;
+    return path_empty() || cur == path_back() || no_progress_ticks_ >= 30;
+}
+
+bool PathNavigator::update_deferred(const NavUnit& unit, const PathWorld& world, PathQueue& queue) {
+    bool queued = false;
+    update_impl(unit, world, queue, &queued);
+    return queued;
+}
+
 void PathNavigator::update(const NavUnit& unit, const PathWorld& world, PathQueue& queue) {
+    update_impl(unit, world, queue, nullptr);
+}
+
+void PathNavigator::update_impl(const NavUnit& unit, const PathWorld& world, PathQueue& queue,
+                                bool* deferred_queue) {
     unit_ = unit;
     world_ = world;
     queue_ = &queue;
     set_current(unit.x, unit.z);
     if (request_countdown_ > 0) {
-        if (--request_countdown_ == 0) request_path(request_mode_);
+        if (--request_countdown_ == 0) request_path(request_mode_, deferred_queue);
         target_ = current_;
         return;
     }
     if (retry_delay_ > 0) {
-        if (--retry_delay_ == 0) request_continuation(2);
+        if (--retry_delay_ == 0) request_continuation(2, deferred_queue);
         return;
     }
     // Cells behind it go.
@@ -423,7 +459,7 @@ void PathNavigator::update(const NavUnit& unit, const PathWorld& world, PathQueu
     // last pathed on).
     if (unit.surfacing_sub && unit.layer != last_layer_) {
         last_layer_ = unit.layer;
-        request_continuation(2);
+        request_continuation(2, deferred_queue);
         return;
     }
     // Once every 7 ticks (its id's turn) it looks down the way to its
@@ -455,7 +491,7 @@ void PathNavigator::update(const NavUnit& unit, const PathWorld& world, PathQueu
         }
         if (repath_requested_) {
             repath_requested_ = false;
-            request_continuation(3);
+            request_continuation(3, deferred_queue);
             return;
         }
         // Making for its last cell with a unit standing there, it waits 10
@@ -471,7 +507,7 @@ void PathNavigator::update(const NavUnit& unit, const PathWorld& world, PathQueu
             retry_delay_ = 10;
             return;
         }
-        request_continuation(2);
+        request_continuation(2, deferred_queue);
     }
 }
 

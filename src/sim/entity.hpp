@@ -195,14 +195,17 @@ struct TextureScroller {
     void tick(const Vector3& position, const Quaternion& orientation, Scroll& start, Scroll& end);
 };
 
+struct BlipSnapshot; // forward decl (sim_state.hpp)
 struct BoneData; // forward decl
 class EntityRegistry; // forward decl for grid auto-notify
+class LineColliderGrid; // forward decl for inline spatial handle
+class SimState;         // forward decl for epoch notifications
 
 class Entity {
     friend struct StateIO; // snapshots (state_io.hpp)
 public:
     Entity() = default;
-    virtual ~Entity() = default;
+    virtual ~Entity();
 
     EntityId entity_id() const { return entity_id_; }
     void set_entity_id(EntityId id) { entity_id_ = id; }
@@ -233,6 +236,8 @@ public:
     // Transient blip/recon bookkeeping flags (rebuilt on StateIO::load in build_intel_grids).
     bool has_blip_cache() const { return has_blip_cache_; }
     void set_has_blip_cache(bool on) { has_blip_cache_ = on; }
+    BlipSnapshot* blip_slot() const { return blip_slot_; }
+    void set_blip_slot(BlipSnapshot* slot) { blip_slot_ = slot; }
     bool in_dirty_blips() const { return in_dirty_blips_; }
     void set_in_dirty_blips(bool on) { in_dirty_blips_ = on; }
     bool has_recon_entry() const { return has_recon_entry_; }
@@ -332,7 +337,13 @@ public:
     void clear_ambient_sounds() { ambient_sounds_.clear(); }
 
     const BoneData* bone_data() const { return bone_data_; }
-    void set_bone_data(const BoneData* bd) { bone_data_ = bd; }
+    void set_bone_data(const BoneData* bd) {
+        if (bone_data_ != bd) {
+            bone_data_ = bd;
+            on_bone_data_changed();
+        }
+    }
+    virtual void on_bone_data_changed() {}
     /// Moho's Entity::GetBoneLocalTransform: a bone of its mesh in its own frame, the rest bone
     /// inverted and its offset scaled; -1 is its collision box's centre; any other the identity.
     BonePose bone_local_transform(i32 bone) const;
@@ -342,7 +353,7 @@ public:
 
     // Targeting/reclaimable flags
     bool do_not_target() const { return do_not_target_; }
-    void set_do_not_target(bool b) { do_not_target_ = b; }
+    void set_do_not_target(bool b);
     bool reclaimable() const { return reclaimable_; }
     void set_reclaimable(bool b) { reclaimable_ = b; }
 
@@ -471,23 +482,12 @@ public:
     i32 parent_bone() const { return parent_bone_; }
     i32 attached_bone() const { return attached_bone_; }
     /// Moho's AttachTo, which wakes a parked entity.
-    void set_parent(EntityId pid, i32 pbone, i32 abone = -1) {
-        parent_entity_id_ = pid; parent_bone_ = pbone; attached_bone_ = abone;
-        followed_parent_snap_ = kNotFollowed; // attaching is a jump
-        wake();
-        if (registry_ && is_prop()) notify_prop_changed();
-    }
+    void set_parent(EntityId pid, i32 pbone, i32 abone = -1);
     /// The parent's snap serial when this entity last followed it: the
     /// entity jumps with its parent (see SimState::follow_parent).
     u32 followed_parent_snap() const { return followed_parent_snap_; }
     void set_followed_parent_snap(u32 s) { followed_parent_snap_ = s; }
-    void clear_parent() {
-        const bool had_parent = static_cast<bool>(parent_entity_id_);
-        parent_entity_id_ = EntityId();
-        parent_bone_ = -1;
-        attached_bone_ = -1;
-        if (had_parent && registry_ && is_prop()) notify_prop_changed();
-    }
+    void clear_parent();
     const Vector3& parent_offset() const { return parent_offset_; }
     void set_parent_offset(const Vector3& off) { parent_offset_ = off; }
 
@@ -513,10 +513,57 @@ public:
     void set_prop_cell(i32 cell) { prop_cell_ = cell; }
     CellLink& cell_link() { return cell_link_; }
     const CellLink& cell_link() const { return cell_link_; }
-    void set_registry(EntityRegistry* r) { registry_ = r; }
+
+    // Inline LineColliderGrid handle (managed by LineColliderGrid; avoids SlotMap probes on move).
+    const LineColliderGrid* line_grid_owner() const { return line_grid_owner_; }
+    u32 line_grid_gen() const { return line_grid_gen_; }
+    i32 line_grid_bucket() const { return line_grid_bucket_; }
+    u32 line_grid_slot() const { return line_grid_slot_; }
+    void set_line_grid_handle(const LineColliderGrid* owner, u32 gen, i32 bucket, u32 slot) {
+        line_grid_owner_ = owner;
+        line_grid_gen_ = gen;
+        line_grid_bucket_ = bucket;
+        line_grid_slot_ = slot;
+    }
+    void set_line_grid_slot(u32 slot) { line_grid_slot_ = slot; }
+    void clear_line_grid_handle() {
+        line_grid_owner_ = nullptr;
+        line_grid_gen_ = 0;
+        line_grid_bucket_ = -1;
+        line_grid_slot_ = 0;
+    }
+
+    bool ori_norm_fixed() const { return ori_norm_fixed_; }
+    void set_ori_norm_fixed(bool on) { ori_norm_fixed_ = on; }
+
+    // Cached rotated world AABB offsets relative to committed position_ (recomputed only when
+    // orientation_ or collision_shape_ changes; strictly const during parallel queries).
+    bool has_cached_world_aabb() const { return aabb_cache_valid_; }
+    bool has_reliable_world_aabb_y() const { return aabb_y_reliable_; }
+    bool cached_world_aabb(Vector3& out_min, Vector3& out_max) const {
+        if (!aabb_cache_valid_ || collision_shape_.type == CollisionShapeType::NONE) {
+            return false;
+        }
+        const f32 cx = position_.x + aabb_center_offset_.x;
+        const f32 cy = position_.y + aabb_center_offset_.y;
+        const f32 cz = position_.z + aabb_center_offset_.z;
+        out_min = {cx - aabb_half_extents_.x, cy - aabb_half_extents_.y, cz - aabb_half_extents_.z};
+        out_max = {cx + aabb_half_extents_.x, cy + aabb_half_extents_.y, cz + aabb_half_extents_.z};
+        return true;
+    }
+    bool cached_world_aabb_y(f32& out_min_y, f32& out_max_y) const {
+        if (!aabb_y_reliable_) return false;
+        const f32 cy = position_.y + aabb_center_offset_.y;
+        out_min_y = cy - aabb_half_extents_.y;
+        out_max_y = cy + aabb_half_extents_.y;
+        return true;
+    }
+
+    void set_registry(EntityRegistry* r);
     /// False once unregistered (the object may outlive that until the beat ends).
     bool in_registry() const { return registry_ != nullptr; }
     const EntityRegistry* registry() const { return registry_; }
+    SimState* sim_state() const { return sim_; }
     /// Its place in the order its registry took entities (the registry's
     /// to set): how the registry finds its slot in that order.
     u64 registry_seq() const { return registry_seq_; }
@@ -568,6 +615,7 @@ public:
 
 private:
     void notify_prop_changed();
+    void update_world_aabb_cache();
 
     EntityId entity_id_{};
     i32 army_ = -1;
@@ -589,17 +637,15 @@ private:
     f32 fraction_complete_ = 1.0f;
     f32 footprint_size_x_ = 0;
     f32 footprint_size_z_ = 0;
-    bool destroyed_ = false;
     InternedString blueprint_id_;
     int lua_table_ref_ = -2; // LUA_NOREF
     int lua_position_ref_ = -2;
     std::vector<AmbientSound> ambient_sounds_;
     const BoneData* bone_data_ = nullptr; // shared per-blueprint, not owned
-    bool do_not_target_ = false;
-    bool reclaimable_ = true;
     InternedString custom_name_;
-    u32 ui_refresh_requests_ = 0;
     InternedString strategic_underlay_;
+    u32 ui_refresh_requests_ = 0;
+    u32 mesh_changes_ = 0;
     f32 scale_x_ = 1.0f;
     f32 scale_y_ = 1.0f;
     f32 scale_z_ = 1.0f;
@@ -611,9 +657,6 @@ private:
     f32 shape_reach_ = 0; ///< collision_reach(collision_shape_)
     CollisionShape default_collision_shape_;
     InternedString mesh_override_;
-    u32 mesh_changes_ = 0;
-    bool unselectable_ = false;
-    bool is_wreckage_ = false;
     EntityId parent_entity_id_{};
     i32 parent_bone_ = -1;
     i32 attached_bone_ = -1;
@@ -622,14 +665,30 @@ private:
     i32 grid_cell_x_ = -1; // spatial grid cell, -1 = not in grid
     i32 grid_cell_z_ = -1;
     i32 prop_cell_ = -1;
-    CellLink cell_link_;                 // the registry's CollisionCells'
+    u32 line_grid_gen_ = 0; // transient inline LineColliderGrid handle
+    i32 line_grid_bucket_ = -1;
+    u32 line_grid_slot_ = 0;
+    CellLink cell_link_; // the registry's CollisionCells'
+    const LineColliderGrid* line_grid_owner_ = nullptr;
+    Vector3 aabb_center_offset_{};
+    Vector3 aabb_half_extents_{};
     EntityRegistry* registry_ = nullptr; // back-pointer for auto grid update
+    SimState* sim_ = nullptr;            // transient back-pointer resolved in set_registry()
+    BlipSnapshot* blip_slot_ = nullptr;  // transient direct pointer into SimState::blip_cache_
     u64 registry_seq_ = 0;               // see registry_seq
+    bool destroyed_ = false;
+    bool do_not_target_ = false;
+    bool reclaimable_ = true;
+    bool unselectable_ = false;
+    bool is_wreckage_ = false;
     bool in_dirty_coords_ = false;       // transient: queued in EntityRegistry::dirty_coords_
     bool has_blip_cache_ = false;        // transient: present in SimState::blip_cache_
     bool in_dirty_blips_ = false;        // transient: queued in EntityRegistry::dirty_blips_
     bool has_recon_entry_ = false;       // transient: present in SimState recon/blip maps
     bool recon_gone_queued_ = false;     // transient: already queued in gone_recon_entities_
+    bool aabb_cache_valid_ = false;      // transient: rotated world AABB offset cache valid
+    bool aabb_y_reliable_ = false;       // transient: unit quaternion + finite AABB extents
+    bool ori_norm_fixed_ = false;        // transient: pending_orientation_ is Moho-norm fixed point
     bool script_destroy_notified_ = false;
     bool script_owns_death_ = false;
     // CollisionBeam fields

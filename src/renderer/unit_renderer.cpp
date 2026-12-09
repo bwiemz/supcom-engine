@@ -74,6 +74,15 @@ u32 MeshBirths::tick(sim::EntityId id, u32 mesh_changes, u32 now) {
     return birth.tick;
 }
 
+std::optional<u32> MeshBirths::find(sim::EntityId id, u32 mesh_changes) const {
+    const auto it = std::lower_bound(births_.begin(), births_.end(), id,
+                                     [](const Birth& b, sim::EntityId v) { return b.id < v; });
+    if (it != births_.end() && it->id == id && it->mesh_changes == mesh_changes) {
+        return it->tick;
+    }
+    return std::nullopt;
+}
+
 void MeshBirths::finish() {
     // Out of order or asked twice (a ghost of a live entity): the first
     // answer stands.
@@ -338,6 +347,227 @@ static bool sorts_before(const MeshDrawGroup& a, const MeshDrawGroup& b) {
     return a.mesh->sort_order < b.mesh->sort_order;
 }
 
+static bool state_sorts_before(const MeshDrawGroup& a, const MeshDrawGroup& b) {
+    if (a.mesh->sort_order != b.mesh->sort_order) {
+        return a.mesh->sort_order < b.mesh->sort_order;
+    }
+    if (a.fading != b.fading) return !a.fading; // opaque strictly before blended
+    if (a.fading) return false;                 // preserve blended order via stable_sort
+    const u8 ta = static_cast<u8>(drawn_technique(a));
+    const u8 tb = static_cast<u8>(drawn_technique(b));
+    if (ta != tb) return ta < tb;
+    const std::less<VkDescriptorSet> ds_less;
+    if (a.texture_ds != b.texture_ds) return ds_less(a.texture_ds, b.texture_ds);
+    if (a.specteam_ds != b.specteam_ds) return ds_less(a.specteam_ds, b.specteam_ds);
+    return ds_less(a.normal_ds, b.normal_ds);
+}
+
+static f32 tile_min_lod_metric(const std::array<f32, 3>& bmin, const std::array<f32, 3>& bmax,
+                               const sim::Vector3& eye, const sim::Vector3& forward, f32 fov) {
+    const sim::Vector3 p{forward.x >= 0.0f ? bmin[0] : bmax[0],
+                         forward.y >= 0.0f ? bmin[1] : bmax[1],
+                         forward.z >= 0.0f ? bmin[2] : bmax[2]};
+    return renderer::lod_metric(p, eye, forward, fov) - 1e-3f;
+}
+
+std::optional<u32> UnitRenderer::find_static_prop_birth(sim::EntityId id, u32 mesh_changes) const {
+    const auto it =
+        std::lower_bound(static_prop_births_.begin(), static_prop_births_.end(), id,
+                         [](const StaticPropBirth& b, sim::EntityId v) { return b.id < v; });
+    if (it != static_prop_births_.end() && it->id == id && it->mesh_changes == mesh_changes &&
+        it->birth_tick != kUnborn) {
+        return it->birth_tick;
+    }
+    return std::nullopt;
+}
+
+void UnitRenderer::sync_static_prop_grid(const sim::WorldSnapshot* cur, MeshCache& mesh_cache,
+                                         lua_State* L, TextureCache* tex_cache, u32 now,
+                                         bool has_lod_metric) {
+    const sim::StaticPropTable* table = cur ? cur->static_props.get() : nullptr;
+    const u64 pr_gen = playable_rect_ ? playable_rect_->generation() : 0;
+    const i32 recon_focus = recon_ ? recon_->focus_army() : -2;
+    const bool playable_changed =
+        playable_rect_ != last_playable_rect_ || pr_gen != last_playable_rect_gen_;
+    const bool recon_changed = recon_focus != last_recon_focus_;
+
+    if (!table || table->entities.empty()) {
+        if (static_prop_grid_.table_ptr != nullptr) {
+            static_prop_grid_.clear();
+            static_prop_births_.clear();
+        }
+        last_playable_rect_ = playable_rect_;
+        last_playable_rect_gen_ = pr_gen;
+        last_recon_focus_ = recon_focus;
+        last_static_tick_ = now;
+        return;
+    }
+
+    const bool has_lua = L != nullptr;
+    const bool need_rebuild =
+        static_prop_grid_.table_ptr != static_cast<const void*>(table) ||
+        static_prop_grid_.table_gen != table->generation ||
+        static_prop_grid_.mesh_cache_ptr != &mesh_cache ||
+        (has_lua && !static_prop_grid_.had_lua) ||
+        (tex_cache != nullptr && static_prop_grid_.tex_cache_ptr != tex_cache);
+
+    if (need_rebuild) {
+        if (now < last_static_tick_) {
+            static_prop_births_.clear();
+        }
+        const auto& props = table->entities;
+        f32 min_x = props[0].position.x;
+        f32 max_x = min_x;
+        f32 min_z = props[0].position.z;
+        f32 max_z = min_z;
+        for (const sim::EntityRecord& e : props) {
+            min_x = std::min(min_x, e.position.x);
+            max_x = std::max(max_x, e.position.x);
+            min_z = std::min(min_z, e.position.z);
+            max_z = std::max(max_z, e.position.z);
+        }
+        const f32 origin_x = std::floor(min_x / kStaticPropTileSize) * kStaticPropTileSize;
+        const f32 origin_z = std::floor(min_z / kStaticPropTileSize) * kStaticPropTileSize;
+        const u32 gw = std::clamp<u32>(
+            static_cast<u32>(std::floor((max_x - origin_x) / kStaticPropTileSize)) + 1u, 1u, 256u);
+        const u32 gh = std::clamp<u32>(
+            static_cast<u32>(std::floor((max_z - origin_z) / kStaticPropTileSize)) + 1u, 1u, 256u);
+
+        static_prop_grid_.width = gw;
+        static_prop_grid_.height = gh;
+        static_prop_grid_.tiles.assign(static_cast<size_t>(gw) * gh, StaticPropTile{});
+        static_prop_grid_.non_empty.clear();
+        static_prop_grid_.entries.resize(props.size());
+
+        std::vector<StaticPropBirth> next_births;
+        next_births.reserve(props.size());
+        size_t old_cursor = 0;
+
+        for (size_t i = 0; i < props.size(); ++i) {
+            const sim::EntityRecord& e = props[i];
+            StaticPropEntry& entry = static_prop_grid_.entries[i];
+            entry = {};
+
+            f32 r = e.mesh_override.empty() ? 0.0f : mesh_cache.lod_reach(e.mesh_override, L);
+            if (r <= 0.0f && !e.blueprint_id.empty()) {
+                r = mesh_cache.lod_reach(e.blueprint_id, L);
+            }
+            entry.reach = r;
+            entry.bound_radius = std::max(e.scale_x * 2.0f, 2.0f);
+            if (tex_cache) {
+                prefetch(e.mesh_override, mesh_cache, *tex_cache, L);
+                prefetch(e.blueprint_id, mesh_cache, *tex_cache, L);
+            }
+
+            // Preserve birth tick from previous static-prop table or dynamic MeshBirths.
+            while (old_cursor < static_prop_births_.size() &&
+                   static_prop_births_[old_cursor].id < e.id) {
+                ++old_cursor;
+            }
+            u32 prev_birth = kUnborn;
+            if (old_cursor < static_prop_births_.size() &&
+                static_prop_births_[old_cursor].id == e.id &&
+                static_prop_births_[old_cursor].mesh_changes == e.mesh_changes) {
+                prev_birth = static_prop_births_[old_cursor].birth_tick;
+            } else if (const auto dyn = births_.find(e.id, e.mesh_changes)) {
+                prev_birth = *dyn;
+            }
+
+            const bool hidden = playable_rect_ && playable_rect_->hides(e.id);
+            const bool viz_never =
+                recon_ ? recon_->viz_never(e) : e.viz_to(0) == sim::VizMode::NEVER;
+            entry.hidden_by_playable = hidden;
+            if (!hidden && !viz_never && !has_lod_metric) {
+                entry.birth_tick = prev_birth != kUnborn ? prev_birth : now;
+                next_births.push_back({e.id, e.mesh_changes, entry.birth_tick});
+            } else {
+                entry.birth_tick = kUnborn;
+            }
+
+            const i32 raw_tx =
+                static_cast<i32>(std::floor((e.position.x - origin_x) / kStaticPropTileSize));
+            const i32 raw_tz =
+                static_cast<i32>(std::floor((e.position.z - origin_z) / kStaticPropTileSize));
+            const u32 tx = static_cast<u32>(std::clamp<i32>(raw_tx, 0, static_cast<i32>(gw) - 1));
+            const u32 tz = static_cast<u32>(std::clamp<i32>(raw_tz, 0, static_cast<i32>(gh) - 1));
+            const u32 tid = tz * gw + tx;
+            StaticPropTile& tile = static_prop_grid_.tiles[tid];
+            const bool first = tile.indices.empty();
+            if (first) static_prop_grid_.non_empty.push_back(tid);
+            tile.indices.push_back(static_cast<u32>(i));
+
+            const f32 rad = entry.bound_radius;
+            const std::array<f32, 3> cmin = {e.position.x - rad, e.position.y - rad,
+                                             e.position.z - rad};
+            const std::array<f32, 3> cmax = {e.position.x + rad, e.position.y + rad,
+                                             e.position.z + rad};
+            const std::array<f32, 3> pt = {e.position.x, e.position.y, e.position.z};
+            if (first) {
+                tile.cull_min = cmin;
+                tile.cull_max = cmax;
+                tile.pos_min = pt;
+                tile.pos_max = pt;
+            } else {
+                for (size_t k = 0; k < 3; ++k) {
+                    if (cmin[k] < tile.cull_min[k]) tile.cull_min[k] = cmin[k];
+                    if (cmax[k] > tile.cull_max[k]) tile.cull_max[k] = cmax[k];
+                    if (pt[k] < tile.pos_min[k]) tile.pos_min[k] = pt[k];
+                    if (pt[k] > tile.pos_max[k]) tile.pos_max[k] = pt[k];
+                }
+            }
+            // If reach <= 0 and a manually-registered mesh could still exist without Lua,
+            // treat tile max_reach as uncapped so tile LOD culling never falsely skips it.
+            const bool maybe_uncapped =
+                entry.reach <= 0.0f &&
+                (!has_lua ||
+                 (!e.mesh_override.empty() && mesh_cache.get_lod_set(e.mesh_override) != nullptr) ||
+                 (!e.blueprint_id.empty() && mesh_cache.get_lod_set(e.blueprint_id) != nullptr));
+            const f32 eff_reach =
+                maybe_uncapped ? std::numeric_limits<f32>::infinity() : entry.reach;
+            tile.max_reach = first ? eff_reach : std::max(tile.max_reach, eff_reach);
+        }
+
+        static_prop_births_.swap(next_births);
+        static_prop_grid_.table_ptr = static_cast<const void*>(table);
+        static_prop_grid_.table_gen = table->generation;
+        static_prop_grid_.mesh_cache_ptr = &mesh_cache;
+        static_prop_grid_.tex_cache_ptr = tex_cache;
+        static_prop_grid_.had_lua = has_lua;
+        static_prop_grid_.births_stamped = !has_lod_metric;
+        ++static_prop_grid_.rebuilds;
+        last_playable_rect_ = playable_rect_;
+        last_playable_rect_gen_ = pr_gen;
+        last_recon_focus_ = recon_focus;
+        last_static_tick_ = now;
+        return;
+    }
+
+    if (playable_changed || recon_changed ||
+        (!has_lod_metric && !static_prop_grid_.births_stamped)) {
+        const auto& props = table->entities;
+        static_prop_births_.clear();
+        static_prop_births_.reserve(props.size());
+        for (size_t i = 0; i < props.size(); ++i) {
+            const sim::EntityRecord& e = props[i];
+            StaticPropEntry& entry = static_prop_grid_.entries[i];
+            const bool hidden = playable_rect_ && playable_rect_->hides(e.id);
+            const bool viz_never =
+                recon_ ? recon_->viz_never(e) : e.viz_to(0) == sim::VizMode::NEVER;
+            entry.hidden_by_playable = hidden;
+            if (hidden || viz_never) {
+                entry.birth_tick = kUnborn;
+            } else if (!has_lod_metric) {
+                if (entry.birth_tick == kUnborn) entry.birth_tick = now;
+                static_prop_births_.push_back({e.id, e.mesh_changes, entry.birth_tick});
+            }
+        }
+        if (!has_lod_metric) static_prop_grid_.births_stamped = true;
+        last_playable_rect_ = playable_rect_;
+        last_playable_rect_gen_ = pr_gen;
+        last_recon_focus_ = recon_focus;
+    }
+}
+
 void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua_State* L,
                           TextureCache* tex_cache, const Camera* camera, const Frustum* frustum,
                           bool meshes_drawn, std::optional<f32> lod_metric) {
@@ -347,8 +577,89 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
     has_map_imager_ = false;
     mesh_instance_total_ = 0;
     cube_instance_count_ = 0;
+    last_static_tiles_visited_ = 0;
+    last_static_props_evaluated_ = 0;
 
     if (!cubes_[fi_].mapped || !meshes_[fi_].mapped) return;
+
+    const sim::WorldSnapshot* const cur = view.cur();
+    const u32 now = cur ? cur->tick : 0;
+    shader_time_ = static_cast<f32>(std::fmod(view.time(), static_cast<f64>(kShaderTimeWrap)));
+
+    const u64 pr_gen = playable_rect_ ? playable_rect_->generation() : 0;
+    const i32 recon_focus = recon_ ? recon_->focus_army() : -2;
+    const size_t recon_ghost_count = recon_ ? recon_->ghosts().size() : 0;
+    const bool playable_unchanged =
+        playable_rect_ == last_playable_rect_ && pr_gen == last_playable_rect_gen_;
+    const bool recon_unchanged =
+        recon_focus == last_recon_focus_ && recon_ghost_count == last_recon_ghost_count_;
+
+    // Keep StaticPropGrid (and static-prop birth ticks) synchronized in O(1)
+    // when StaticPropTable::generation and playable_rect_ are unchanged.
+    sync_static_prop_grid(cur, mesh_cache, L, tex_cache, now, lod_metric.has_value());
+
+    // Strategic zoom (!meshes_drawn): no mesh instances are emitted. Static props
+    // are already handled in O(1) above; skip dynamic reaches_/births_ maintenance
+    // entirely on repeated-tick frames when serial, playable_rect_, and recon are
+    // unchanged.
+    if (!meshes_drawn) {
+        const bool same_dynamic =
+            cur && cur->serial != 0 && cur->serial == last_dynamic_birth_serial_ && !lod_metric &&
+            playable_unchanged && recon_unchanged && (L != nullptr) == last_dynamic_had_lua_ &&
+            tex_cache == last_dynamic_tex_cache_;
+        if (same_dynamic) return;
+
+        const auto touch_dynamic = [&](const sim::EntityRecord& entity) {
+            CachedReach& cached = reaches_.at(entity.id);
+            const bool script_mesh = !entity.is_unit && !entity.is_prop && !entity.is_projectile;
+            if (script_mesh && entity.mesh_override.empty()) return;
+            if (cached.reach < 0.0f || cached.mesh_changes != entity.mesh_changes ||
+                cached.blueprint_id != entity.blueprint_id) {
+                f32 r = entity.mesh_override.empty()
+                            ? 0.0f
+                            : mesh_cache.lod_reach(entity.mesh_override, L);
+                if (r <= 0.0f && !script_mesh && !entity.blueprint_id.empty()) {
+                    r = mesh_cache.lod_reach(entity.blueprint_id, L);
+                }
+                if (cached.blueprint_id != entity.blueprint_id) cached.last_drawn = nullptr;
+                cached.mesh_changes = entity.mesh_changes;
+                cached.reach = r;
+                cached.blueprint_id = entity.blueprint_id;
+                if (tex_cache) {
+                    prefetch(entity.mesh_override, mesh_cache, *tex_cache, L);
+                    if (!script_mesh) prefetch(entity.blueprint_id, mesh_cache, *tex_cache, L);
+                }
+            }
+            if (lod_metric && cached.reach < *lod_metric) return;
+            if (playable_rect_ && playable_rect_->hides(entity.id)) return;
+            if (recon_ ? recon_->viz_never(entity) : entity.viz_to(0) == sim::VizMode::NEVER)
+                return;
+            if (!lod_metric) {
+                u32 fallback = now;
+                if (entity.is_prop) {
+                    if (const auto sb = find_static_prop_birth(entity.id, entity.mesh_changes)) {
+                        fallback = *sb;
+                    }
+                }
+                (void)births_.tick(entity.id, entity.mesh_changes, fallback);
+            }
+        };
+        if (cur) {
+            for (const sim::EntityRecord& entity : cur->entities) touch_dynamic(entity);
+        }
+        if (recon_) {
+            for (const sim::EntityRecord& ghost : recon_->ghosts()) touch_dynamic(ghost);
+        }
+        births_.finish();
+        reaches_.finish();
+        if (!lod_metric) {
+            last_dynamic_birth_serial_ = cur ? cur->serial : 0;
+            last_dynamic_had_lua_ = L != nullptr;
+            last_dynamic_tex_cache_ = tex_cache;
+            last_recon_ghost_count_ = recon_ghost_count;
+        }
+        return;
+    }
 
     cube_scratch_.clear();
     u32 mesh_count = 0;
@@ -376,7 +687,9 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
         size_t pos = hash_key(gpu, bucket) & mask;
         while (group_map_[pos].gen == group_map_gen_) {
             if (group_map_[pos].key == gpu && group_map_[pos].bucket == bucket) {
-                return group_pool_[group_map_[pos].group_index];
+                GroupData& existing = group_pool_[group_map_[pos].group_index];
+                if (first_entity < existing.first_entity) existing.first_entity = first_entity;
+                return existing;
             }
             pos = (pos + 1) & mask;
         }
@@ -412,8 +725,8 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
     // Precompute per-army colours and team_color_lookup rows once per frame.
     const f32 default_color_lookup = team_color_lookup(nullptr, game_colors_);
     army_lut_.clear();
-    if (const sim::WorldSnapshot* cur_snap = view.cur()) {
-        const auto& armies = cur_snap->armies;
+    if (cur) {
+        const auto& armies = cur->armies;
         army_lut_.resize(armies.size());
         for (size_t i = 0; i < armies.size(); ++i) {
             const sim::ArmyRecord& brain = armies[i];
@@ -441,11 +754,9 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
         const std::array<f32, 3> d = camera->direction();
         forward = {d[0], d[1], d[2]};
     }
-    const u32 now = view.cur() ? view.cur()->tick : 0;
-    shader_time_ = static_cast<f32>(std::fmod(view.time(), static_cast<f64>(kShaderTimeWrap)));
-    // One entity's mesh instance (or cube): the world's, then the player's
-    // remembered structures gone from it unseen (MaybeDead; M215d).
-    const auto draw = [&](const sim::EntityRecord& entity, bool is_static_prop) {
+    // Dynamic entities + remembered ghosts (stationary props are emitted via
+    // StaticPropGrid below without touching reaches_ or births_).
+    const auto draw_dynamic = [&](const sim::EntityRecord& entity) {
         // Kept while the entity has no mesh too: the LOD it last drew stands
         // in while the textures of the mesh it's given next load.
         CachedReach& cached = reaches_.at(entity.id);
@@ -488,17 +799,23 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
         // The entity's mesh instance, made when it appeared or changed mesh
         // (whether or not it is in view): its blueprint never changes, its
         // override's changes are counted.
-        const u32 birth = lod_metric ? 0 : births_.tick(entity.id, entity.mesh_changes, now);
-        // Strategic zoom draws none: the rest is wasted (24,000 instances
-        // in M223b's strategic scene)
-        if (!meshes_drawn) return;
+        u32 birth = 0;
+        if (!lod_metric) {
+            u32 fallback = now;
+            if (entity.is_prop) {
+                if (const auto sb = find_static_prop_birth(entity.id, entity.mesh_changes)) {
+                    fallback = *sb;
+                }
+            }
+            birth = births_.tick(entity.id, entity.mesh_changes, fallback);
+        }
 
         // What the player's intel doesn't show, it doesn't draw (M215a).
         const Sight sight = recon_ ? recon_->sight(entity) : Sight::Seen;
         if (!shows_mesh(sight)) return;
         const bool remembered = sight == Sight::Remembered;
 
-        const sim::Vector3 pos = is_static_prop ? entity.position : view.position(entity);
+        const sim::Vector3 pos = view.position(entity);
         // Another army's shield or script entity shows where the player's
         // army sees (shield.lua's SetVizToEnemies('Intel'), a script
         // entity's default; UserEntity::UpdateVisibility's CanSeePoint).
@@ -589,9 +906,7 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
                     std::max(5.0f, std::sqrt(rx * rx + ry * ry + rz * rz) * std::max({sx, sy, sz}));
                 if (!frustum->is_sphere_visible(pos.x, pos.y, pos.z, radius)) return;
             }
-            build_model_matrix(inst.model, pos,
-                               is_static_prop ? entity.orientation : view.orientation(entity), sx,
-                               sy, sz);
+            build_model_matrix(inst.model, pos, view.orientation(entity), sx, sy, sz);
             // A wreck has no team colour: a negative red tells the mesh
             // shaders to crumple it and draw it as FA's WreckagePS does.
             const bool wreck = entity.is_wreckage || gpu->wreckage;
@@ -653,7 +968,7 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
                 }
                 if (bc > MAX_BONES_PER_UNIT) bc = MAX_BONES_PER_UNIT;
                 gd.bones.push_back({remembered ? nullptr : &entity, bc, entity.hidden_bones, frozen,
-                                    remembered, is_static_prop});
+                                    remembered, false});
                 gd.bones_per_instance = std::max(gd.bones_per_instance, bc);
             } else {
                 gd.bones.push_back({});
@@ -669,16 +984,137 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
             cube_scratch_.push_back({pos.x, pos.y, pos.z, 2.0f, r, g, b, a});
         }
     };
-    view.for_each_entity_ordered_with_static(
-        [&](const sim::EntityRecord& entity, bool is_static_prop) {
-            draw(entity, is_static_prop);
-        });
-    if (recon_)
-        for (const sim::EntityRecord& ghost : recon_->ghosts()) draw(ghost, false);
+    if (cur) {
+        for (const sim::EntityRecord& entity : cur->entities) draw_dynamic(entity);
+    }
+    if (recon_) {
+        for (const sim::EntityRecord& ghost : recon_->ghosts()) draw_dynamic(ghost);
+    }
 
-    // Entities gone since the last update take their mesh instances with them.
+    // Dynamic entities gone since the last update take their mesh instances with them.
     births_.finish();
     reaches_.finish();
+    if (!lod_metric) {
+        last_dynamic_birth_serial_ = cur ? cur->serial : 0;
+        last_dynamic_had_lua_ = L != nullptr;
+        last_dynamic_tex_cache_ = tex_cache;
+        last_recon_ghost_count_ = recon_ghost_count;
+    }
+
+    // Stationary props: tile-culled via 64x64 StaticPropGrid, skipping tombstoned
+    // props without touching reaches_ or births_.
+    if (cur && cur->static_props && !static_prop_grid_.non_empty.empty()) {
+        const auto& props = cur->static_props->entities;
+        const bool has_tombstones = !cur->static_prop_tombstones.empty();
+        for (u32 tid : static_prop_grid_.non_empty) {
+            const StaticPropTile& tile = static_prop_grid_.tiles[tid];
+            if (frustum && !frustum->is_box_visible(tile.cull_min, tile.cull_max)) continue;
+            if (lod_metric && tile.max_reach < *lod_metric) continue;
+            if (!lod_metric && camera && tile.max_reach > 0.0f && std::isfinite(tile.max_reach) &&
+                tile_min_lod_metric(tile.pos_min, tile.pos_max, eye, forward, camera->fov()) >
+                    tile.max_reach) {
+                continue;
+            }
+            ++last_static_tiles_visited_;
+            for (u32 idx : tile.indices) {
+                const sim::EntityRecord& entity = props[idx];
+                if (has_tombstones && cur->is_static_prop_tombstoned(entity.id)) continue;
+                StaticPropEntry& entry = static_prop_grid_.entries[idx];
+                if (entry.hidden_by_playable) continue;
+                if (lod_metric && entry.reach < *lod_metric) continue;
+                if (recon_ ? recon_->viz_never(entity) : entity.viz_to(0) == sim::VizMode::NEVER)
+                    continue;
+                if (recon_ && !shows_mesh(recon_->sight(entity))) continue;
+
+                ++last_static_props_evaluated_;
+                const sim::Vector3& pos = entity.position;
+                if (frustum && !frustum->is_sphere_visible(pos.x, pos.y, pos.z, entry.bound_radius))
+                    continue;
+
+                f32 metric = lod_metric.value_or(0.0f);
+                if (camera && !lod_metric) {
+                    metric = renderer::lod_metric(pos, eye, forward, camera->fov());
+                    if (entry.reach > 0.0f && entry.reach < metric) continue;
+                }
+
+                const GPUMesh* gpu = nullptr;
+                f32 mesh_scale = 0.0f;
+                if (!entity.mesh_override.empty()) {
+                    gpu = mesh_cache.get_lod(entity.mesh_override, metric, L);
+                    if (gpu) mesh_scale = mesh_cache.blueprint_scale(entity.blueprint_id, L);
+                }
+                if (!gpu && !entity.blueprint_id.empty()) {
+                    gpu = mesh_cache.get_lod(entity.blueprint_id, metric, L);
+                    if (gpu) mesh_scale = gpu->uniform_scale;
+                }
+                if (!gpu) continue;
+                if (tex_cache && !textures_ready(*gpu, *tex_cache)) {
+                    if (!entry.last_drawn) continue;
+                    gpu = entry.last_drawn;
+                    mesh_scale = entry.last_drawn_scale;
+                } else {
+                    entry.last_drawn = gpu;
+                    entry.last_drawn_scale = mesh_scale;
+                }
+
+                MeshInstance inst{};
+                const f32 sx = entity.scale_x * mesh_scale;
+                const f32 sy = entity.scale_y * mesh_scale;
+                const f32 sz = entity.scale_z * mesh_scale;
+                build_model_matrix(inst.model, pos, entity.orientation, sx, sy, sz);
+                const bool wreck = entity.is_wreckage || gpu->wreckage;
+                if (wreck) {
+                    inst.r = -1.0f;
+                    inst.g = 0.0f;
+                    inst.b = 0.0f;
+                } else {
+                    inst.r = 1.0f;
+                    inst.g = -1.0f;
+                    inst.b = 1.0f;
+                }
+                inst.a = 1.0f;
+                const bool valid_army =
+                    entity.army >= 0 && static_cast<size_t>(entity.army) < army_lut_.size();
+                inst.color_lookup = valid_army
+                                        ? army_lut_[static_cast<size_t>(entity.army)].color_lookup
+                                        : default_color_lookup;
+                const u32 birth =
+                    lod_metric ? 0 : (entry.birth_tick != kUnborn ? entry.birth_tick : now);
+                inst.shader_time = std::fmod(static_cast<f32>(birth), kShaderTimeWrap);
+                if (mesh_parameter(gpu->technique) == MeshParameter::FractionHealth) {
+                    inst.parameter =
+                        entity.max_health > 0.0f ? entity.health / entity.max_health : 1.0f;
+                } else {
+                    inst.parameter = entity.fraction_complete;
+                }
+                if (gpu->scrolling) {
+                    const sim::Scroll scroll = view.scroll(entity);
+                    inst.scroll_u = scroll.u;
+                    inst.scroll_v = scroll.v;
+                }
+
+                const u8 bucket = static_cast<u8>(is_blended_technique(gpu->technique) ? 2 : 0);
+                GroupData& gd = get_or_add_group(bucket, gpu, entity.id);
+                gd.instances.push_back(inst);
+
+                if (entity.bone_count > 0) {
+                    u32 bc = entity.bone_count;
+                    if (entity.hidden_bones != 0) {
+                        const u32 min_hidden =
+                            64u - static_cast<u32>(std::countl_zero(entity.hidden_bones));
+                        bc = std::max(
+                            bc, std::max(static_cast<u32>(entity.skeleton_bones), min_hidden));
+                    }
+                    if (bc > MAX_BONES_PER_UNIT) bc = MAX_BONES_PER_UNIT;
+                    gd.bones.push_back({&entity, bc, entity.hidden_bones, nullptr, false, true});
+                    gd.bones_per_instance = std::max(gd.bones_per_instance, bc);
+                } else {
+                    gd.bones.push_back({});
+                }
+                mesh_count++;
+            }
+        }
+    }
 
     // The slot's buffers grow to hold the frame: its cubes, its mesh
     // instances and the build ghost's, and its groups' bones. What a buffer
@@ -725,7 +1161,6 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
     const u32 max_bone_entries = bones_[fi_].capacity;
     const u32 max_instances = meshes_[fi_].capacity;
 
-    const sim::WorldSnapshot* const cur = view.cur();
     const sim::WorldSnapshot* const prev = view.prev();
     const f32 alpha = view.alpha();
     const bool fast_prev = cur && prev && prev->serial != 0 &&
@@ -876,9 +1311,11 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
     mesh_instance_total_ = offset;
     // Moho draws its mesh batches by their blueprint's SortOrder, smallest
     // first (MeshBatchKeyLess; M211k): a shield's impacts (500), its fill
-    // (999), then the shield (1000). Stable: the opaque groups still come
-    // before the blended ones, whose SortOrder is the same.
-    std::stable_sort(mesh_groups_.begin(), mesh_groups_.end(), sorts_before);
+    // (999), then the shield (1000). Within equal SortOrder, opaque groups are
+    // state-sorted by (technique, albedo, specteam, normal) to minimize pipeline
+    // and descriptor binds while keeping blended groups strictly after opaque
+    // in stable entity order.
+    std::stable_sort(mesh_groups_.begin(), mesh_groups_.end(), state_sorts_before);
     rebuild_stage_buckets();
 }
 
@@ -1039,6 +1476,20 @@ void UnitRenderer::destroy(VkDevice device, VmaAllocator allocator) {
     group_map_gen_ = 0;
     army_lut_.clear();
     reaches_.clear(); // the next map's entities
+    // Preserve births_ and static_prop_births_ across clear_scene()/build_scene()
+    // lighting/terrain rebuilds on the same live sim (births_.finish() and
+    // sync_static_prop_grid()'s `now < last_static_tick_` clear stale entries on
+    // a new game).
+    static_prop_grid_.clear();
+    last_playable_rect_ = nullptr;
+    last_playable_rect_gen_ = ~0ull;
+    last_recon_focus_ = -2;
+    last_recon_ghost_count_ = 0;
+    last_dynamic_birth_serial_ = 0;
+    last_dynamic_tex_cache_ = nullptr;
+    last_dynamic_had_lua_ = false;
+    last_static_tiles_visited_ = 0;
+    last_static_props_evaluated_ = 0;
 }
 
 void UnitRenderer::dump(std::ostream& out) const {
