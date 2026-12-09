@@ -109,11 +109,12 @@ bool Unit::start_script_task(UnitCommand& cmd, lua_State* L) {
     lua_rawgeti(L, LUA_REGISTRYINDEX, lua_table_ref());
     lua_rawset(L, obj);
 
-    script_task_ = ScriptTaskRun{};
+    auto& st = ensure_structure_cold().script_task;
+    st = ScriptTaskRun{};
     cmd.task_serial = ++next_task_serial_;
-    script_task_.serial = cmd.task_serial;
+    st.serial = cmd.task_serial;
     lua_pushvalue(L, obj);
-    script_task_.object_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    st.object_ref = luaL_ref(L, LUA_REGISTRYINDEX);
 
     call_task(L, obj, "OnCreate", args);
     lua_settop(L, top);
@@ -122,7 +123,7 @@ bool Unit::start_script_task(UnitCommand& cmd, lua_State* L) {
 
 int Unit::tick_script_task(lua_State* L) {
     const int top = lua_gettop(L);
-    lua_rawgeti(L, LUA_REGISTRYINDEX, script_task_.object_ref);
+    lua_rawgeti(L, LUA_REGISTRYINDEX, structure_cold_->script_task.object_ref);
     const int obj = lua_gettop(L);
     // Through the object: a state machine's current state has its own
     lua_pushstring(L, "TaskTick");
@@ -147,9 +148,9 @@ int Unit::tick_script_task(lua_State* L) {
 
 void Unit::end_script_task(lua_State* L) {
     if (!has_script_task()) return;
-    const int ref = script_task_.object_ref;
+    const int ref = structure_cold_->script_task.object_ref;
     // Over before its OnDestroy runs, which may give orders or end the unit
-    script_task_ = ScriptTaskRun{};
+    structure_cold_->script_task = ScriptTaskRun{};
     if (!L) return;
     const int top = lua_gettop(L);
     lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
@@ -164,24 +165,25 @@ OrderStep Unit::order_script(UnitCommand& cmd, SimContext& ctx) {
         command_queue_.pop_front();
         return OrderStep::Next;
     }
-    if (!has_script_task() || script_task_.serial != cmd.task_serial) {
+    if (!has_script_task() || script_task_serial() != cmd.task_serial) {
         end_script_task(L); // (another order's: already gone from the front)
         if (!start_script_task(cmd, L)) return OrderStep::Gone;
     }
-    const u32 serial = script_task_.serial;
+    const u32 serial = script_task_serial();
     // Its order still at the front, and the task still its own (a script
     // may clear the queue, or end the task, under it)
     const auto still_running = [&] {
-        return has_script_task() && script_task_.serial == serial && !command_queue_.empty() &&
+        return has_script_task() && script_task_serial() == serial && !command_queue_.empty() &&
                command_queue_.front().task_serial == serial;
     };
     if (!still_running()) {
         end_script_task(L);
         return destroyed() || !in_registry() ? OrderStep::Gone : OrderStep::Next;
     }
-    if (script_task_.suspended) return OrderStep::Hold;
-    if (script_task_.wait > 0) {
-        --script_task_.wait;
+    auto& st = structure_cold_->script_task;
+    if (st.suspended) return OrderStep::Hold;
+    if (st.wait > 0) {
+        --st.wait;
         return OrderStep::Hold;
     }
 
@@ -194,12 +196,12 @@ OrderStep Unit::order_script(UnitCommand& cmd, SimContext& ctx) {
         }
         if (status == kTaskRepeat) continue;
         if (status == kTaskSuspend) {
-            script_task_.suspended = true;
+            structure_cold_->script_task.suspended = true;
             return OrderStep::Hold;
         }
         if (status > 0 || status == kTaskDelay) {
             // Wait (1) and Delay: next tick; n > 1: n - 1 ticks on
-            script_task_.wait = status > 1 ? static_cast<u32>(status - 2) : 0;
+            structure_cold_->script_task.wait = status > 1 ? static_cast<u32>(status - 2) : 0;
             return OrderStep::Hold;
         }
         // Done, Abort, or a code no task gives: the order ends

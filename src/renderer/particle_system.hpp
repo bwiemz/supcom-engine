@@ -1,16 +1,14 @@
 #pragma once
 
 #include "core/types.hpp"
+#include "renderer/effect_slots.hpp"
 #include "renderer/emitter_blueprint.hpp"
 #include "sim/entity.hpp"
 
 #include <array>
-#include <deque>
+#include <memory>
 #include <optional>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
-#include <memory>
 #include <vector>
 
 struct lua_State;
@@ -84,13 +82,34 @@ public:
 
     /// This frame's quads, in draw order.
     const std::vector<ParticleInstance>& instances() const { return instances_; }
+    /// Non-owning 8-byte reference to a blueprint's texture/ramp std::string
+    /// (zero per-group heap copies while preserving string comparisons).
+    struct StringRef {
+        const std::string* ptr = nullptr;
+        const std::string& str() const {
+            static const std::string kEmpty;
+            return ptr ? *ptr : kEmpty;
+        }
+        // NOLINTNEXTLINE(google-explicit-constructor)
+        operator const std::string&() const { return str(); }
+        bool empty() const { return str().empty(); }
+        friend bool operator==(const StringRef& a, const StringRef& b) {
+            return a.ptr == b.ptr || a.str() == b.str();
+        }
+        friend bool operator==(const StringRef& a, const std::string& b) { return a.str() == b; }
+        friend bool operator==(const StringRef& a, const char* b) { return a.str() == b; }
+    };
+
     /// Runs of instances that draw alike: a pass (under the water or not),
-    /// a blend, and textures (Moho's particle buckets, by SortOrder).
+    /// a blend, and textures (Moho's particle buckets, by SortOrder). The
+    /// texture names are `bp`'s (or an equal blueprint's), valid until the
+    /// next update.
     struct Group {
         bool under_water = false;
         i32 blendmode = 0;
         bool light = false;
-        std::string texture, ramp;
+        StringRef texture;
+        StringRef ramp;
         u32 offset = 0, count = 0;
         const EmitterBlueprintData* bp = nullptr;
     };
@@ -121,11 +140,20 @@ public:
 
     /// Whether effect `id` is an emitter or a light it draws (the overlay
     /// leaves those to it).
-    bool draws_effect(u32 id) const { return emitters_.count(id) > 0 || lights_.count(id) > 0; }
+    bool draws_effect(u32 id) const {
+        const Slots::Slot* s = effects_.find(id);
+        return s && (s->kind == Slots::Kind::Pooled || s->kind == Slots::Kind::Light);
+    }
     /// Whether effect `id` is an emitter it never made (CreateIfVisible and
     /// unseen, or left out at this fidelity) and so never draws: the overlay
     /// leaves those be too.
-    bool unmade(u32 id) const { return unmade_.count(id) > 0; }
+    bool unmade(u32 id) const { return effects_.is(id, Slots::Kind::Unmade); }
+    /// draws_effect(id) || unmade(id), in one lookup: the overlay leaves
+    /// effect `id` to this system.
+    bool claims(u32 id) const {
+        const Slots::Slot* s = effects_.find(id);
+        return s && s->kind != Slots::Kind::Unknown;
+    }
 
     u32 particle_count() const { return static_cast<u32>(particles_.size()); }
 
@@ -141,6 +169,8 @@ private:
         sim::Vector3 position;
         sim::Quaternion rotation;
     };
+    /// Frames an emitter keeps: its newest, and those a catch-up reaches back to.
+    static constexpr size_t kFramesKept = MAX_CATCHUP + 2;
     /// One emitter effect (CEfxEmitter).
     struct Emitter {
         const EmitterBlueprintData* bp = nullptr;
@@ -150,7 +180,7 @@ private:
         u32 overrides_serial = 0;      ///< the effect's, as last taken
         f32 tick_increment = 1.0f;     ///< TICKINCREMENT
         std::optional<f32> tick_count; ///< the TICKCOUNT a script last set
-        std::deque<Frame> frames; ///< its last frames, newest last
+        RecentRing<Frame, kFramesKept> frames; ///< its last frames, newest last
         sim::Vector3 offset;      ///< its POSITION params (OffsetEmitter)
         f32 scale = 1.0f;         ///< EFFECT_SCALE (ScaleEmitter)
         f32 clock = 0;            ///< TICKCOUNT
@@ -198,12 +228,12 @@ private:
     /// apart from the sim's and seeded alike each run, so frames reproduce.
     f32 random();
 
+    using Slots = EffectSlots<Emitter>;
+
     const ReconView* recon_ = nullptr;
-    std::unordered_map<u32, Emitter> emitters_;
-    std::unordered_set<u32> lights_;
-    std::unordered_set<u32> unknown_; ///< effects with no emitter blueprint
-    std::unordered_set<u32>
-        unmade_; ///< never made: unseen CreateIfVisible, or not at this fidelity
+    /// Every effect it has made something of (an emitter, a light) or
+    /// given up on (no blueprint, never made), each tick's gone swept.
+    Slots effects_;
     int fidelity_ = 2;
     bool record_drawn_ = true;
     // Declared before particles_/added_ so pooled blueprints outlive them on destruction.
@@ -216,8 +246,7 @@ private:
     std::vector<ParticleInstance> instances_;
     std::vector<Group> groups_;
     std::vector<Drawn> drawn_;
-    // The draw order's work and tick-cleanup scratch, kept between updates.
-    std::vector<u32> live_ids_;
+    // The draw order's work, kept between updates.
     std::vector<const EmitterBlueprintData*> order_blueprints_;
     std::vector<u32> bucket_starts_;
     std::vector<const Particle*> order_;

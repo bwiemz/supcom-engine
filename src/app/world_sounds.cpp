@@ -37,9 +37,14 @@ void add_loops(std::vector<audio::SoundManager::EntityLoop>& loops, const sim::E
     }
     const f32 radius = std::max({1.0f, e.footprint_size_x(), e.footprint_size_z()}) * 0.5f;
     const bool seen = in_view(at, radius);
-    for (const auto& a : e.ambient_sounds())
-        loops.push_back({entity_loop_key(e.entity_id(), a.name), a.bank, a.cue, a.lod_cutoff, at,
+    for (const auto& a : e.ambient_sounds()) {
+        const std::string& name = a.name;
+        const std::string& bank = a.bank;
+        const std::string& cue = a.cue;
+        const std::string& lod_cutoff = a.lod_cutoff;
+        loops.push_back({entity_loop_key(e.entity_id(), name), bank, cue, lod_cutoff, at,
                          underwater, seen, e.entity_id()});
+    }
 }
 
 } // namespace

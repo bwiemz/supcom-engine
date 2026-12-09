@@ -147,7 +147,9 @@ private:
                     std::vector<u32>& out_indices, bool sync_textures);
     void gather(const map::Terrain& terrain, const TerrainMesh& mesh, TextureCache& textures,
                 bool sync_textures);
-    void rebuild_decal_grid(const map::Terrain& terrain);
+    /// Brings the decal grid up to date: a rebuild after a compaction, else
+    /// only the decals appended since.
+    void sync_decal_grid(const map::Terrain& terrain);
     void sync_splat_grid(const map::Terrain& terrain);
     void upload_indices(u32 fi);
     void build_splats(const map::Terrain& terrain, const std::array<f32, 16>& view,
@@ -167,6 +169,7 @@ private:
     std::vector<u32> scratch_indices_;
     size_t dead_indices_ = 0;
     u32 gathered_generation_ = ~0u;
+    u32 gathered_erase_generation_ = ~0u;
     u64 index_base_version_ = 1;
     u64 index_compactions_total_ = 0;
     std::optional<u32> last_tick_;
@@ -177,11 +180,14 @@ private:
     std::vector<DecalDraw> decal_draws_;
 
     SpatialGrid decal_grid_;
-    u32 decal_grid_generation_ = ~0u;
+    u32 decal_grid_erase_gen_ = ~0u;
+    size_t decal_grid_count_ = 0;
+    bool decal_grid_valid_ = false;
     std::vector<u32> visible_decals_;
 
     SpatialGrid splat_grid_;
     u32 splat_grid_erase_gen_ = ~0u;
+    bool splat_grid_valid_ = false;
     size_t splat_grid_count_ = 0;
     std::vector<u32> visible_splats_;
     std::vector<CachedSplatTex> splat_tex_cache_;

@@ -23,6 +23,7 @@
 #include "sim/sim_random.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/shield.hpp"
+#include "sim/steering.hpp"
 #include "sim/unit.hpp"
 #include "sim/weapon.hpp"
 #include "support/tick_until.hpp"
@@ -2009,4 +2010,91 @@ TEST_CASE("LineColliderGrid matches brute-force segment_enters across sweeps", "
     corner_grid.add_or_update(*reg.find(corner));
     corner_grid.collect_along_segment_ids(0.0f, 0.0f, 512.0f, 512.0f, got_ids, true);
     CHECK(got_ids.empty());
+}
+
+TEST_CASE("Zero-fallback 4x4 compute_unit_collision_hits matches 32x32 grid across multi-hit, "
+          "large colliders, and same_order; cached_world_aabb matches collision_bounds",
+          "[collision]") {
+    osc::lua::LuaState state;
+    osc::sim::SimState sim{state.raw(), nullptr};
+    EntityRegistry& reg = sim.entity_registry();
+    reg.init_spatial_grid(512, 512);
+
+    const auto make_mover = [&](Vector3 pos, CollisionShape shape, u32 cmd_id, f32 yaw = 0.0f) {
+        auto u = std::make_unique<Unit>();
+        u->set_army(0);
+        u->set_position(pos);
+        u->set_orientation(osc::sim::euler_to_quat(yaw, 0.0f, 0.0f));
+        u->set_default_collision_shape(shape);
+        u->set_size_xz(shape.sx * 2.0f, shape.sz * 2.0f);
+        u->set_size_y(shape.sy * 2.0f);
+        u->set_max_speed(3.0f);
+        u->set_motion_type("RULEUMT_Land");
+        u->set_layer("Land");
+        u->set_motion_velocity({1.0f, 0.0f, 0.0f});
+        if (cmd_id != 0) {
+            osc::sim::UnitCommand cmd;
+            cmd.type = osc::sim::CommandType::Move;
+            cmd.command_id = cmd_id;
+            u->push_command(cmd, true);
+        }
+        const EntityId id = reg.register_entity(std::move(u));
+        return static_cast<Unit*>(reg.find(id));
+    };
+
+    Unit* owner = make_mover({100.0f, 0.0f, 100.0f}, box(1.0f, 1.0f, 1.0f), 42, 0.35f);
+    // Verify 1x QuatBasis cached_world_aabb matches collision_bounds() bit-for-bit.
+    {
+        Vector3 cmin{}, cmax{};
+        REQUIRE(owner->has_reliable_world_aabb_y());
+        REQUIRE(owner->cached_world_aabb(cmin, cmax));
+        const auto ref = osc::sim::collision_bounds(*owner);
+        REQUIRE(ref);
+        CHECK(cmin.x == ref->first.x);
+        CHECK(cmin.y == ref->first.y);
+        CHECK(cmin.z == ref->first.z);
+        CHECK(cmax.x == ref->second.x);
+        CHECK(cmax.y == ref->second.y);
+        CHECK(cmax.z == ref->second.z);
+    }
+
+    const auto assert_parity = [&] {
+        osc::sim::UnitCollisionHits fast_hits;
+        osc::sim::UnitCollisionHits grid_hits;
+        const bool ok_fast = osc::sim::compute_unit_collision_hits(sim, *owner, true, fast_hits);
+        const bool ok_grid = osc::sim::compute_unit_collision_hits(sim, *owner, false, grid_hits);
+        REQUIRE(ok_fast == ok_grid);
+        REQUIRE(fast_hits.size() == grid_hits.size());
+        REQUIRE(fast_hits.small_count == grid_hits.small_count);
+        for (size_t i = 0; i < fast_hits.small_count; ++i) {
+            CHECK(fast_hits.small[i].unit == grid_hits.small[i].unit);
+            CHECK(fast_hits.small[i].depth == grid_hits.small[i].depth);
+        }
+        for (size_t i = 0; i < fast_hits.extra.size(); ++i) {
+            CHECK(fast_hits.extra[i].unit == grid_hits.extra[i].unit);
+            CHECK(fast_hits.extra[i].depth == grid_hits.extra[i].depth);
+        }
+        return fast_hits.size();
+    };
+
+    // 0-hit case.
+    CHECK(assert_parity() == 0);
+
+    // 1-hit case.
+    make_mover({100.6f, 0.0f, 100.0f}, box(1.0f, 1.0f, 1.0f), 10);
+    CHECK(assert_parity() == 1);
+
+    // Multi-hit case (4 overlapping mobile units).
+    make_mover({99.4f, 0.0f, 100.2f}, box(1.0f, 1.0f, 1.0f), 11, 0.7f);
+    make_mover({100.1f, 0.0f, 100.7f}, box(1.0f, 1.0f, 1.0f), 12, -0.5f);
+    make_mover({100.2f, 0.0f, 99.3f}, box(1.0f, 1.0f, 1.0f), 13);
+    CHECK(assert_parity() == 4);
+
+    // Large collider (shape_reach > EntityRegistry::COLLIDER_REACH = 12).
+    make_mover({112.0f, 0.0f, 100.0f}, box(14.0f, 2.0f, 2.0f), 14);
+    CHECK(assert_parity() >= 5);
+
+    // Same-order unit short-circuits identically in fast & fallback paths.
+    make_mover({100.3f, 0.0f, 100.3f}, box(1.0f, 1.0f, 1.0f), 42);
+    assert_parity();
 }

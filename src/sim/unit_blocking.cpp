@@ -142,12 +142,19 @@ bool any_unit_touching(const SimState& sim, const Vector3& lo, const Vector3& hi
         if (!pre_filter(u)) return false;
         Vector3 bmin{};
         Vector3 bmax{};
+        const auto misses = [&] {
+            return lo.x > bmax.x || bmin.x > hi.x || lo.y > bmax.y || bmin.y > hi.y ||
+                   lo.z > bmax.z || bmin.z > hi.z;
+        };
+        // Most candidates miss: the cached world AABB (the same bounds collision_bounds_and_box
+        // computes, for an all-finite shape and orientation) turns them away before the
+        // quaternion products and the oriented box are built.
+        if (e.has_reliable_world_aabb_y() && e.cached_world_aabb(bmin, bmax) && misses())
+            return false;
         OrientedBox cand_box{};
         bool cand_is_box = false;
         if (!collision_bounds_and_box(e, bmin, bmax, cand_box, cand_is_box)) return false;
-        if (lo.x > bmax.x || bmin.x > hi.x || lo.y > bmax.y || bmin.y > hi.y || lo.z > bmax.z ||
-            bmin.z > hi.z)
-            return false;
+        if (misses()) return false;
         return post_filter(u, cand_box, cand_is_box);
     };
 
@@ -348,6 +355,7 @@ bool UnitBlockers::prepare_owner(EntityId unit_id, path::BlockerOwner& out) cons
     out.layer = ctx.layer;
     out.fp_size_x = ctx.fp_size_x;
     out.fp_size_z = ctx.fp_size_z;
+    out.size_x = unit->size_x();
     out.naval = ctx.naval;
     out.ignores_structures = ctx.ignores_structures;
     out.upgrading = ctx.upgrading;
@@ -378,10 +386,19 @@ bool UnitBlockers::unit_blocked_at(EntityId unit_id, f32 x, f32 z, i32 mode) con
     return unit_blocked_with_ctx(sim_, OwnerBlockCtx::make(*unit), cell, mode);
 }
 
-bool UnitBlockers::swept_blocked(EntityId unit_id, const path::WorldPoint& from,
-                                 const path::WorldPoint& to, i32 mode) const {
-    const Unit* unit = find_unit(sim_, unit_id);
-    if (!unit) return false;
+bool UnitBlockers::unit_blocked_at_prepared(const path::BlockerOwner& owner, f32 x, f32 z,
+                                            i32 mode) const {
+    if (!owner.owner) return false;
+    const path::Cell cell{
+        static_cast<i16>(std::lrint(x - static_cast<f32>(owner.fp_size_x) * 0.5f)),
+        static_cast<i16>(std::lrint(z - static_cast<f32>(owner.fp_size_z) * 0.5f))};
+    return unit_blocked_with_ctx(sim_, OwnerBlockCtx::from_prepared(owner), cell, mode);
+}
+
+namespace {
+
+bool swept_blocked_with_ctx(const SimState& sim, const OwnerBlockCtx& ctx, f32 size_x,
+                            const path::WorldPoint& from, const path::WorldPoint& to, i32 mode) {
     if (from.x == to.x && from.y == to.y && from.z == to.z) return false;
     // A box from centre to centre, 1.11 of the blueprint's SizeX wide.
     Vector3 dir{to.x - from.x, 0.0f, to.z - from.z};
@@ -393,7 +410,7 @@ bool UnitBlockers::swept_blocked(EntityId unit_id, const path::WorldPoint& from,
     box.axis[0] = {dir.z, 0.0f, -dir.x}; // a quarter turn about Y
     box.axis[1] = {0, 1, 0};
     box.axis[2] = dir;
-    box.extent[0] = unit->size_x() * 0.55555558f;
+    box.extent[0] = size_x * 0.55555558f;
     box.extent[1] = 1000.0f;
     box.extent[2] = flat * 0.5f;
     // The box's world bounds, each axis spanning its turned half-extents.
@@ -406,9 +423,8 @@ bool UnitBlockers::swept_blocked(EntityId unit_id, const path::WorldPoint& from,
                      box.centre.z - reach(&Vector3::z)};
     const Vector3 hi{box.centre.x + reach(&Vector3::x), box.centre.y + reach(&Vector3::y),
                      box.centre.z + reach(&Vector3::z)};
-    const OwnerBlockCtx ctx = OwnerBlockCtx::make(*unit);
     return any_unit_touching(
-        sim_, lo, hi,
+        sim, lo, hi,
         [&](const Unit& c) {
             const UnitLayer layer = c.layer_enum();
             if (layer == UnitLayer::Air || layer == UnitLayer::Sub) return false;
@@ -418,6 +434,54 @@ bool UnitBlockers::swept_blocked(EntityId unit_id, const path::WorldPoint& from,
             if (cand_is_box) return boxes_overlap(cand_box, box);
             return box_sphere_overlap(box, cand_box.centre, cand_box.extent[0]);
         });
+}
+
+} // namespace
+
+bool UnitBlockers::swept_blocked_prepared(const path::BlockerOwner& owner,
+                                          const path::WorldPoint& from, const path::WorldPoint& to,
+                                          i32 mode) const {
+    if (!owner.owner) return false;
+    return swept_blocked_with_ctx(sim_, OwnerBlockCtx::from_prepared(owner), owner.size_x, from, to,
+                                  mode);
+}
+
+bool UnitBlockers::swept_blocked(EntityId unit_id, const path::WorldPoint& from,
+                                 const path::WorldPoint& to, i32 mode) const {
+    const Unit* unit = find_unit(sim_, unit_id);
+    if (!unit) return false;
+    return swept_blocked_with_ctx(sim_, OwnerBlockCtx::make(*unit), unit->size_x(), from, to, mode);
+}
+
+u64 UnitBlockers::owner_fingerprint(EntityId unit_id) const {
+    const Unit* unit = find_unit(sim_, unit_id);
+    if (!unit) return 0;
+    const OwnerBlockCtx ctx = OwnerBlockCtx::make(*unit);
+    Fnv f;
+    f.mix(ctx.owner_id.key());
+    f.mix(static_cast<u32>(ctx.army));
+    f.mix(static_cast<u64>(static_cast<u8>(ctx.layer_enum)) |
+          (static_cast<u64>(ctx.fp_size_x) << 8) | (static_cast<u64>(ctx.fp_size_z) << 16) |
+          (static_cast<u64>(ctx.naval ? 1 : 0) << 24) |
+          (static_cast<u64>(ctx.ignores_structures ? 1 : 0) << 25) |
+          (static_cast<u64>(ctx.upgrading ? 1 : 0) << 26) |
+          (static_cast<u64>(unit->immobile() ? 1 : 0) << 27) |
+          (static_cast<u64>(unit->navigator().busy() ? 1 : 0) << 28) |
+          (static_cast<u64>(unit->is_air_unit() ? 1 : 0) << 29) |
+          (static_cast<u64>(static_cast<u8>(unit->motion_type_enum())) << 32));
+    if (ctx.layer_enum == UnitLayer::Custom && ctx.layer) {
+        for (const char ch : *ctx.layer) f.mix(static_cast<u8>(ch));
+    }
+    f.mix(ctx.awaited.key());
+    f.mix(ctx.formation);
+    f.mix(unit->guarded_unit_id().key());
+    f.mix_f32(unit->footprint_size_x());
+    f.mix_f32(unit->footprint_size_z());
+    f.mix_f32(unit->position().x);
+    f.mix_f32(unit->position().z);
+    f.mix_f32(unit->velocity().x);
+    f.mix_f32(unit->velocity().z);
+    return f.h;
 }
 
 } // namespace osc::sim

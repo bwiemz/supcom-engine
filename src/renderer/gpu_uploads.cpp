@@ -42,14 +42,38 @@ VkCommandBuffer GpuUploads::commands() {
     if (open_.cmd) {
         return open_.cmd;
     }
-    VkCommandBufferAllocateInfo ai{};
-    ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    ai.commandPool = pool_;
-    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    ai.commandBufferCount = 1;
-    if (vkAllocateCommandBuffers(device_, &ai, &open_.cmd) != VK_SUCCESS) {
-        open_.cmd = VK_NULL_HANDLE;
-        return VK_NULL_HANDLE;
+    if (!free_batches_.empty()) {
+        const PooledBatch pooled = free_batches_.back();
+        free_batches_.pop_back();
+        if (vkResetCommandBuffer(pooled.cmd, 0) == VK_SUCCESS &&
+            vkResetFences(device_, 1, &pooled.fence) == VK_SUCCESS) {
+            open_.cmd = pooled.cmd;
+            open_.fence = pooled.fence;
+            ++reused_batches_total_;
+        } else {
+            vkFreeCommandBuffers(device_, pool_, 1, &pooled.cmd);
+            vkDestroyFence(device_, pooled.fence, nullptr);
+        }
+    }
+    if (!open_.cmd) {
+        VkCommandBufferAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        ai.commandPool = pool_;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        if (vkAllocateCommandBuffers(device_, &ai, &open_.cmd) != VK_SUCCESS) {
+            open_.cmd = VK_NULL_HANDLE;
+            return VK_NULL_HANDLE;
+        }
+        VkFenceCreateInfo fence_ci{};
+        fence_ci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        if (vkCreateFence(device_, &fence_ci, nullptr, &open_.fence) != VK_SUCCESS) {
+            vkFreeCommandBuffers(device_, pool_, 1, &open_.cmd);
+            open_.cmd = VK_NULL_HANDLE;
+            open_.fence = VK_NULL_HANDLE;
+            return VK_NULL_HANDLE;
+        }
+        ++allocated_batches_total_;
     }
     VkCommandBufferBeginInfo begin{};
     begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -61,14 +85,11 @@ VkCommandBuffer GpuUploads::commands() {
 void GpuUploads::submit() {
     if (open_.cmd) {
         vkEndCommandBuffer(open_.cmd);
-        VkFenceCreateInfo fence_ci{};
-        fence_ci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
         VkSubmitInfo submit{};
         submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &open_.cmd;
-        if (vkCreateFence(device_, &fence_ci, nullptr, &open_.fence) == VK_SUCCESS &&
-            vkQueueSubmit(queue_, 1, &submit, open_.fence) == VK_SUCCESS) {
+        if (open_.fence && vkQueueSubmit(queue_, 1, &submit, open_.fence) == VK_SUCCESS) {
             in_flight_.push_back(std::move(open_));
         } else {
             spdlog::error("GpuUploads: {} uploads failed to submit", open_.staging.size());
@@ -92,6 +113,11 @@ void GpuUploads::finish() {
 void GpuUploads::destroy() {
     if (device_) {
         finish();
+        for (const PooledBatch& b : free_batches_) {
+            if (b.cmd) vkFreeCommandBuffers(device_, pool_, 1, &b.cmd);
+            if (b.fence) vkDestroyFence(device_, b.fence, nullptr);
+        }
+        free_batches_.clear();
     }
 }
 
@@ -108,6 +134,20 @@ void GpuUploads::release(Batch& batch) {
     batch = {};
 }
 
+void GpuUploads::recycle_or_release(Batch& batch) {
+    for (const AllocatedBuffer& b : batch.staging) {
+        vmaDestroyBuffer(allocator_, b.buffer, b.allocation);
+    }
+    batch.staging.clear();
+    if (batch.cmd && batch.fence && free_batches_.size() < kMaxPooledBatches) {
+        free_batches_.push_back({batch.cmd, batch.fence});
+        batch.cmd = VK_NULL_HANDLE;
+        batch.fence = VK_NULL_HANDLE;
+        return;
+    }
+    release(batch);
+}
+
 void GpuUploads::reclaim(bool wait) {
     std::vector<Batch> running;
     for (Batch& b : in_flight_) {
@@ -117,7 +157,7 @@ void GpuUploads::reclaim(bool wait) {
             running.push_back(std::move(b));
             continue;
         }
-        release(b);
+        recycle_or_release(b);
     }
     in_flight_ = std::move(running);
 }

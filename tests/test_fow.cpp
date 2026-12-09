@@ -368,3 +368,95 @@ TEST_CASE("S2a lazy update_pose and S7 shield_entities and Prop fall_settled par
     prop.step_fall(nullptr);
     CHECK(prop.has_motor());
 }
+
+TEST_CASE("W7-S6b parallel sync_intel with cross-army stealth and cloak fields matches serial",
+          "[fow][intel][pool][wave7]") {
+    struct PoolRestore {
+        ~PoolRestore() { osc::WorkerPool::instance().set_enabled(true); }
+    } restore;
+    osc::WorkerPool::instance().set_enabled(true);
+
+    const auto run_sim = [](bool force_serial) {
+        osc::sim::SimState sim(nullptr, nullptr);
+        sim.set_force_serial_recon(force_serial);
+        osc::map::Heightmap hm(256, 256, 1.0f / 128.0f, std::vector<osc::u16>(257 * 257, 1000));
+        sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 10.0f, true));
+        sim.build_pathfinding_grid();
+        sim.add_army("ARMY_1", "ARMY_1");
+        sim.add_army("ARMY_2", "ARMY_2");
+        sim.add_army("ARMY_3", "ARMY_3");
+        sim.set_fog_of_war("explored");
+        sim.set_victory_condition("sandbox");
+
+        // 48 moving units across 3 armies carrying Vision, Radar, Sonar, Omni, plus cross-army
+        // RadarStealthField, SonarStealthField, and CloakField (triggers parallel sync_intel > 32
+        // moves across multiple destination (target_army, target_layer) buckets).
+        std::vector<osc::sim::Unit*> units;
+        for (int i = 0; i < 48; ++i) {
+            auto u = std::make_unique<osc::sim::Unit>();
+            u->set_army(i % 3);
+            const int row = i / 12;
+            u->set_position({40.0f + static_cast<osc::f32>(i % 12) * 14.0f, 12.0f,
+                             40.0f + static_cast<osc::f32>(row) * 35.0f});
+            u->set_intel_radius("Vision", 24.0f);
+            u->enable_intel("Vision");
+            if (i % 4 == 0) {
+                u->set_intel_radius("Radar", 40.0f);
+                u->enable_intel("Radar");
+            }
+            if (i % 5 == 0) {
+                u->set_intel_radius("RadarStealthField", 28.0f);
+                u->enable_intel("RadarStealthField");
+            }
+            if (i % 7 == 0) {
+                u->set_intel_radius("SonarStealthField", 24.0f);
+                u->enable_intel("SonarStealthField");
+            }
+            if (i % 8 == 0) {
+                u->set_intel_radius("CloakField", 20.0f);
+                u->enable_intel("CloakField");
+            }
+            auto* raw = u.get();
+            sim.entity_registry().register_entity(std::move(u));
+            units.push_back(raw);
+        }
+        sim.entity_registry().advance_coords();
+        sim.tick(); // initial paint
+
+        // Move all 48 units far enough (> radius * 0.333) to trigger move_circle_world in parallel.
+        for (int step = 0; step < 3; ++step) {
+            for (size_t i = 0; i < units.size(); ++i) {
+                auto p = units[i]->position();
+                p.x += 12.0f;
+                p.z += (i % 2 == 0) ? 10.0f : -8.0f;
+                units[i]->set_position(p);
+                units[i]->place_now();
+            }
+            sim.tick();
+        }
+
+        const auto* grids = sim.intel_grids();
+        REQUIRE(grids != nullptr);
+        std::vector<std::vector<osc::i8>> dump;
+        std::vector<osc::u32> source_counts;
+        for (osc::u32 a = 0; a < grids->armies(); ++a) {
+            for (size_t l = 0; l < osc::map::kIntelLayers; ++l) {
+                const auto& g = grids->grid(a, static_cast<IntelLayer>(l));
+                dump.push_back(g.cells());
+                source_counts.push_back(g.active_sources());
+            }
+        }
+        // Army 0's Omni grid has zero sources; Vision and RadarCounter have > 0 sources.
+        CHECK_FALSE(grids->grid(0, IntelLayer::Omni).has_sources());
+        CHECK(grids->grid(0, IntelLayer::Vision).has_sources());
+        CHECK(grids->grid(0, IntelLayer::RadarCounter).has_sources());
+        CHECK(grids->grid(0, IntelLayer::VisionCounter).has_sources());
+        return std::tuple{std::move(dump), std::move(source_counts), sim.beat_checksum().total()};
+    };
+
+    const auto [s_dump, s_counts, s_cs] = run_sim(true);
+    const auto [p_dump, p_counts, p_cs] = run_sim(false);
+    CHECK(p_counts == s_counts);
+    CHECK(p_dump == s_dump);
+    CHECK(p_cs == s_cs);
+}

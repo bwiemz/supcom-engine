@@ -39,9 +39,6 @@ f32 length(const Vector3& a) {
     return std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z);
 }
 
-/// Points a trail keeps: its newest, and the ones before it that a
-/// catch-up can reach back to.
-constexpr size_t kPointsKept = TrailRenderer::MAX_CATCHUP + 2;
 /// Moho's look at a trail's intel: every fifth tick from its first.
 constexpr u32 kLookEvery = 5;
 /// CanSeeCam's sphere about the trail's point.
@@ -238,36 +235,38 @@ void TrailRenderer::advance(const sim::FrameView& view, const Vector3& eye, cons
     const bool same_tick = last_tick_ && tick == *last_tick_;
     const u32 steps = last_tick_ ? std::max(tick - *last_tick_, 1u) : 1;
     deferred_blueprints_ = false;
-    live_ids_.clear();
+    // One lookup a trail effect, stamped live; those the pass doesn't see
+    // are swept after it.
+    effects_.begin_pass();
     snap.for_each_trail_effect([&](const sim::EffectRecord& fx) {
         if (fx.type != sim::EffectType::TRAIL_EMITTER) return;
-        live_ids_.push_back(fx.id);
-        if (!fx.anchored || unknown_.count(fx.id) || unmade_.count(fx.id)) return;
-        auto it = emitters_.find(fx.id);
+        Slots::Slot* slot = effects_.find(fx.id);
+        if (slot) effects_.touch(*slot);
+        if (!fx.anchored || (slot && slot->kind != Slots::Kind::Pooled)) return;
         // A settled retry hydrates only deferred emitters. Existing ones
         // already processed this tick, including their emission clocks.
-        if (same_tick && it != emitters_.end()) return;
-        if (it == emitters_.end()) {
+        if (same_tick && slot) return;
+        Emitter* made = slot ? &effects_.pooled(*slot) : nullptr;
+        if (!made) {
             const TrailBlueprintData* bp = blueprints.get(fx.blueprint_path, L);
             if (!bp) {
-                if (RenderScriptScope::allowed()) unknown_.insert(fx.id);
+                if (RenderScriptScope::allowed()) effects_.add(fx.id, Slots::Kind::Unknown);
                 else deferred_blueprints_ = true;
                 return;
             }
             if (!fidelity_allows(bp->fidelity, fidelity_)) { // as the particles'
-                unmade_.insert(fx.id);
+                effects_.add(fx.id, Slots::Kind::Unmade);
                 return;
             }
             Emitter e;
             e.bp = bp;
             e.blueprint = &*names_.insert(fx.blueprint_path).first;
             e.first_tick = tick;
-            it = emitters_.emplace(fx.id, std::move(e)).first;
+            made = &effects_.add_pooled(fx.id, e);
         }
-        Emitter& e = it->second;
-        e.points.push_back({fx.anchor, tick});
-        if (e.points.size() > kPointsKept) e.points.pop_front();
-        if (e.points.size() < 2) return; // where it was, next tick
+        Emitter& e = *made;
+        e.points.push_back({fx.anchor, tick}); // the oldest past kPointsKept drops
+        if (e.points.size() < 2) return;       // where it was, next tick
         // A Lifetime ≥ 0 ends it that many ticks on (ProcessLifetime).
         if (e.bp->lifetime >= 0 && static_cast<f32>(tick - e.first_tick) >= e.bp->lifetime) return;
         if (!can_emit(e, view, tick, eye, frustum, recon)) {
@@ -290,17 +289,7 @@ void TrailRenderer::advance(const sim::FrameView& view, const Vector3& eye, cons
         emit(fx.id, e, e.points[n - 2], e.points[n - 1]);
     });
     // Trails gone from the world stop; their segments stay theirs.
-    if (!std::is_sorted(live_ids_.begin(), live_ids_.end())) {
-        std::sort(live_ids_.begin(), live_ids_.end());
-    }
-    const auto is_live = [this](u32 id) {
-        return std::binary_search(live_ids_.begin(), live_ids_.end(), id);
-    };
-    for (auto it = emitters_.begin(); it != emitters_.end();)
-        it = is_live(it->first) ? std::next(it) : emitters_.erase(it);
-    for (auto* set : {&unknown_, &unmade_})
-        for (auto it = set->begin(); it != set->end();)
-            it = is_live(*it) ? std::next(it) : set->erase(it);
+    effects_.sweep();
     last_tick_ = tick;
 }
 
@@ -446,16 +435,13 @@ void TrailRenderer::render(VkCommandBuffer cmd, const VkRect2D& area, const f32*
 }
 
 void TrailRenderer::clear() {
-    emitters_.clear();
-    unknown_.clear();
-    unmade_.clear();
+    effects_.clear();
     segments_.clear();
     names_.clear();
     last_tick_.reset();
     deferred_blueprints_ = false;
     groups_.clear();
     drawn_.clear();
-    live_ids_.clear();
     ribbons_.clear();
     tex_cache_scratch_.clear();
 }

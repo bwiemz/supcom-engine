@@ -12,7 +12,9 @@
 #include "sim/army_brain.hpp"
 #include "sim/decal.hpp"
 #include "sim/ieffect.hpp"
+#include "sim/manipulator.hpp"
 #include "sim/sim_state.hpp"
+#include "sim/unit.hpp"
 #include "sim/world_snapshot.hpp"
 
 extern "C" {
@@ -345,4 +347,111 @@ TEST_CASE("DecalSplatTable immutability, unsettled promotion, tombstone compacti
     CHECK(v == "Vision");
     CHECK(r != "Sonar");
     (void)id_splat;
+}
+
+TEST_CASE("Wave 7 R7e: O(delta) DecalSplatCache parity, sorted dynamic_fx after swap-pop, and "
+          "inline capture_recon",
+          "[sim][snapshot][wave7]") {
+    osc::lua::LuaState lua;
+    osc::sim::SimState sim(lua.raw(), nullptr);
+    sim.set_terrain(std::make_unique<osc::map::Terrain>(
+        osc::map::Heightmap(64, 64, 1.0f / 128.0f, std::vector<osc::u16>(65 * 65, 0)), 0.0f,
+        false));
+    (void)sim.add_army("ARMY_1", "ARMY_1");
+    (void)sim.add_army("ARMY_2", "ARMY_2");
+
+    // 1. Inline capture_recon reads Unit::recon_any_mask() & recon_vis_bits(a) directly.
+    auto u = std::make_unique<osc::sim::Unit>();
+    u->set_army(0);
+    u->set_position({16.0f, 0.0f, 16.0f});
+    u->set_recon_vis_bits(0, osc::sim::SimState::kReconLOS);
+    u->set_recon_vis_bits(1, osc::sim::SimState::kReconRadar);
+    const osc::sim::EntityId uid = sim.entity_registry().register_entity(std::move(u));
+
+    // 2. Non-decal effects undergo swap-and-pop in gc(); Capture::effects must still emit
+    //    out.effects sorted by ascending id (bit-exact splitmix64 particle RNG order).
+    std::vector<osc::u32> emitter_ids;
+    for (int i = 0; i < 10; ++i) {
+        auto* fx = sim.effect_registry().create();
+        fx->set_type(osc::sim::EffectType::EMITTER_AT_ENTITY);
+        fx->set_frame({static_cast<osc::f32>(i), 0.0f, 0.0f}, {});
+        emitter_ids.push_back(fx->id());
+    }
+    // Destroy early ids so swap-pop scrambles non_decal_effects_ internal order.
+    sim.effect_registry().find(emitter_ids[1])->mark_destroyed();
+    sim.effect_registry().find(emitter_ids[3])->mark_destroyed();
+    sim.effect_registry().gc();
+
+    // 3. Seed settled + unsettled decals and exercise O(delta) transitions + 512 compaction.
+    auto add_decal = [&](osc::u32 seen_by, bool splat) {
+        auto* fx = sim.effect_registry().create();
+        osc::sim::DecalSpec spec;
+        spec.splat = splat;
+        spec.type = splat ? osc::sim::DecalString("") : osc::sim::DecalString("Albedo");
+        spec.texture1 = osc::sim::DecalString("/textures/scorch.dds");
+        spec.position = {10.0f, 0.0f, 10.0f};
+        spec.size_x = 2.0f;
+        spec.size_z = 2.0f;
+        fx->set_type(splat ? osc::sim::EffectType::SPLAT : osc::sim::EffectType::DECAL);
+        fx->set_decal(sim.effect_registry().alloc_decal_spec(spec));
+        fx->set_seen_by(seen_by);
+        fx->set_created_tick(sim.tick_count());
+        return fx->id();
+    };
+
+    const osc::u32 d_settled = add_decal(0b11u, false);
+    const osc::u32 d_unsettled = add_decal(0b01u, false);
+
+    osc::sim::DecalSplatCache cache;
+    osc::sim::CaptureScratch scratch;
+    osc::sim::WorldSnapshot snap_delta;
+    osc::sim::WorldSnapshot snap_full;
+
+    const auto verify_parity = [&](osc::i32 focus_army) {
+        osc::sim::capture_world(sim, snap_delta, -1, cache, &scratch);
+        osc::sim::capture_world(sim, snap_full, -1);
+
+        // Non-decal dynamic effects must be strictly sorted by ascending id.
+        REQUIRE(snap_delta.effects.size() == 8);
+        for (size_t i = 1; i < snap_delta.effects.size(); ++i) {
+            CHECK(snap_delta.effects[i - 1].id < snap_delta.effects[i].id);
+        }
+
+        osc::renderer::RuntimeDecals rd_delta;
+        osc::renderer::RuntimeDecals rd_full;
+        rd_delta.update(snap_delta, focus_army);
+        rd_full.update(snap_full, focus_army);
+        REQUIRE(rd_delta.decals().size() == rd_full.decals().size());
+        for (size_t i = 0; i < rd_delta.decals().size(); ++i) {
+            CHECK(rd_delta.decals()[i].id == rd_full.decals()[i].id);
+        }
+        REQUIRE(rd_delta.splats().size() == rd_full.splats().size());
+        for (size_t i = 0; i < rd_delta.splats().size(); ++i) {
+            CHECK(rd_delta.splats()[i].id == rd_full.splats()[i].id);
+        }
+    };
+
+    verify_parity(1);
+    // Check inline capture_recon on uid: army 0 LOS + detected, army 1 radar detected only.
+    const osc::sim::EntityRecord* urec = snap_delta.find(uid);
+    REQUIRE(urec != nullptr);
+    CHECK(urec->los_now == 0b01u);
+    CHECK(urec->detected == 0b11u);
+
+    // Tick with delta mutation (d_unsettled becomes visible to army 1), then tombstone d_settled.
+    const osc::u64 gen0 = cache.table->generation;
+    sim.effect_registry().find(d_unsettled)->set_seen_by(0b11u);
+    verify_parity(1);
+    CHECK(cache.table->generation == gen0);
+
+    sim.effect_registry().find(d_settled)->mark_destroyed();
+    verify_parity(1);
+    CHECK(snap_delta.decal_tombstones.size() == 1);
+    CHECK(snap_delta.decal_tombstones[0] == d_settled);
+
+    // Trigger 512+ batch compaction via O(delta) path and verify exact parity.
+    for (int i = 0; i < 520; ++i) (void)add_decal(0b11u, true);
+    verify_parity(1);
+    CHECK(cache.table->generation > gen0);
+    CHECK(snap_delta.decal_tombstones.empty());
 }

@@ -133,10 +133,9 @@ f32 water_surface(const SimState* sim) {
     return terrain && terrain->has_water() ? terrain->water_elevation() : -10000.0f;
 }
 
-/// The categories a target answers to: a unit's or a projectile's.
+/// The categories a non-unit target answers to (a projectile's; units use `category_bits()`).
 const std::unordered_set<std::string>& target_categories(const Entity& target) {
     static const std::unordered_set<std::string> kNone;
-    if (target.is_unit()) return static_cast<const Unit&>(target).categories();
     if (target.is_projectile()) return static_cast<const Projectile&>(target).categories();
     return kNone;
 }
@@ -196,6 +195,21 @@ size_t shooter_count(Projectile& proj, const EntityRegistry& registry) {
                                   }),
                    shooters.end());
     return shooters.size();
+}
+
+/// Read-only count of live shooters for parallel speculation; sets `had_dead` when pruning would
+/// remove any entry so serial commit can perform the exact `proj.shooters` mutation.
+size_t shooter_count_ro(const Projectile& proj, const EntityRegistry& registry, bool& had_dead) {
+    size_t live = 0;
+    for (EntityId id : proj.shooters) {
+        const Entity* e = registry.find(id);
+        if (!e || e->destroyed() || (e->is_unit() && static_cast<const Unit*>(e)->is_dying())) {
+            had_dead = true;
+        } else {
+            ++live;
+        }
+    }
+    return live;
 }
 
 /// Its unit's head order is an attack under way, which gave its attacker a target (Moho's
@@ -303,6 +317,8 @@ u64 Weapon::query_digest() const {
     h = mix_u64(h, std::bit_cast<u32>(tracking_radius));
     h = mix_u64(h, std::bit_cast<u32>(heading_arc_center));
     h = mix_u64(h, std::bit_cast<u32>(heading_arc_range));
+    h = mix_u64(h, std::bit_cast<u32>(muzzle_velocity));
+    h = mix_u64(h, std::bit_cast<u32>(muzzle_velocity_reduce_distance));
     const u64 flags =
         static_cast<u64>(fire_target_layer_caps) | (static_cast<u64>(enabled) << 8) |
         (static_cast<u64>(ignore_if_disabled) << 9) |
@@ -310,7 +326,10 @@ u64 Weapon::query_digest() const {
         (static_cast<u64>(targets_projectiles) << 12) |
         (static_cast<u64>(above_water_targets_only) << 13) |
         (static_cast<u64>(below_water_targets_only) << 14) | (static_cast<u64>(turreted) << 15) |
-        (static_cast<u64>(slaved_to_body) << 16) |
+        (static_cast<u64>(slaved_to_body) << 16) | (static_cast<u64>(lead_target) << 17) |
+        (static_cast<u64>(need_compute_bomb_drop) << 18) |
+        (static_cast<u64>(above_water_fire_only) << 19) |
+        (static_cast<u64>(static_cast<u8>(ballistic_arc)) << 20) |
         (static_cast<u64>(static_cast<u32>(aim_bone)) << 32);
     h = mix_u64(h, flags);
     h = mix_u64(h, blacklist.size());
@@ -369,6 +388,19 @@ std::optional<Vector3> Weapon::target_point(const EntityRegistry& registry) cons
 
 bool Weapon::can_fire(const Unit& owner, const EntityRegistry& registry,
                       const SimState* sim) const {
+    if (const SpeculativePlan* plan = g_speculative_plan;
+        plan && plan->world_epoch && *plan->world_epoch == plan->snapshot_world_epoch &&
+        owner.owner_weapon_epoch() == plan->snapshot_owner_epoch &&
+        owner.owner_pose_epoch() == plan->snapshot_pose_epoch && target_entity_id &&
+        !counted_projectile && !targets_projectiles) {
+        for (size_t i = 0; i < plan->count; ++i) {
+            const SpeculativeTarget& entry = plan->entries[i];
+            if (entry.weapon == this && entry.has_can_fire &&
+                entry.can_fire_target == target_entity_id && entry.query_digest == query_digest()) {
+                return entry.can_fire_result;
+            }
+        }
+    }
     if (!enabled || !has_target() || owner.busy() || owner.is_stunned()) return false;
     // Moho's CanFire: an aircraft (Air.CanFly, which every RULEUMT_Air unit
     // has) fires only on the Air layer, landed or not; a unit that unpacks to
@@ -462,14 +494,17 @@ bool Weapon::call_script(lua_State* L, const char* method, const char* arg) cons
 }
 
 void Weapon::update(Unit& owner, EntityRegistry& registry, lua_State* L, const SimState* sim) {
-    fire_step(owner, registry, L, sim);
+    EntityId cached_target_id = target_entity_id;
+    const Entity* cached_target = cached_target_id ? registry.find(cached_target_id) : nullptr;
+    fire_step(owner, registry, L, sim, cached_target, cached_target_id);
     if (owner.destroyed() || owner.is_dying()) {
         return;
     }
-    acquire_step(owner, registry, L, sim);
+    acquire_step(owner, registry, L, sim, cached_target, cached_target_id);
 }
 
-void Weapon::fire_step(Unit& owner, EntityRegistry& registry, lua_State* L, const SimState* sim) {
+void Weapon::fire_step(Unit& owner, EntityRegistry& registry, lua_State* L, const SimState* sim,
+                       const Entity*& cached_target, EntityId& cached_target_id) {
     if (fire_clock > 0) {
         --fire_clock;
     }
@@ -478,22 +513,35 @@ void Weapon::fire_step(Unit& owner, EntityRegistry& registry, lua_State* L, cons
         return;
     }
     if (target_entity_id) {
-        const Entity* target = registry.find(target_entity_id);
+        if (target_entity_id != cached_target_id) {
+            cached_target_id = target_entity_id;
+            cached_target = registry.find(cached_target_id);
+        }
+        const Entity* target = cached_target;
         // CFireWeaponTask fires only at a target CAiTarget::HasTarget takes: no dying unit.
         if (!target || !can_attack(*target, sim) ||
             (target->is_unit() && static_cast<const Unit*>(target)->is_dying())) {
             return;
         }
     }
+    const u64 destroy_before = registry.destroy_epoch();
     if (L && fires_through_script()) {
         fire_scripted(owner, registry, L, sim);
+        if (registry.destroy_epoch() != destroy_before || target_entity_id != cached_target_id) {
+            cached_target_id = EntityId{};
+            cached_target = nullptr;
+        }
         return;
     }
     fire_direct(owner, registry, L, sim);
+    if (registry.destroy_epoch() != destroy_before || target_entity_id != cached_target_id) {
+        cached_target_id = EntityId{};
+        cached_target = nullptr;
+    }
 }
 
-void Weapon::acquire_step(Unit& owner, EntityRegistry& registry, lua_State* L,
-                          const SimState* sim) {
+void Weapon::acquire_step(Unit& owner, EntityRegistry& registry, lua_State* L, const SimState* sim,
+                          const Entity*& cached_target, EntityId& cached_target_id) {
     // What changed its target since its last step (its fire step, an order) changes the lists.
     sync_shooter(owner, registry);
     // Moho's CAcquireTargetTask forgets the targets ReTargetOnMiss gave up on a tick its unit
@@ -509,10 +557,15 @@ void Weapon::acquire_step(Unit& owner, EntityRegistry& registry, lua_State* L,
     // A target that is gone keeps its slot until the weapon next looks: Moho's weak pointer, an
     // entity target holding no entity. Nothing set it, so its script hears nothing of it.
     if (target_entity_id) {
-        const Entity* target = registry.find(target_entity_id);
-        if (!target || target->destroyed()) {
+        if (target_entity_id != cached_target_id) {
+            cached_target_id = target_entity_id;
+            cached_target = registry.find(cached_target_id);
+        }
+        if (!cached_target || cached_target->destroyed()) {
             target_entity_id = EntityId();
             target_held = true;
+            cached_target_id = EntityId{};
+            cached_target = nullptr;
         }
     }
     const TargetMark previous = target_mark();
@@ -522,16 +575,21 @@ void Weapon::acquire_step(Unit& owner, EntityRegistry& registry, lua_State* L,
     if (!blacklist.empty() && !(target_mark() == previous) && (has_target() || target_held)) {
         age_blacklist(registry);
     }
+    const u64 destroy_before = registry.destroy_epoch();
     if (L && fires_through_script()) {
         report_target_change(owner, L, previous);
         if (owner.destroyed() || owner.is_dying()) {
             return;
         }
     }
+    if (registry.destroy_epoch() != destroy_before || target_entity_id != cached_target_id) {
+        cached_target_id = target_entity_id;
+        cached_target = cached_target_id ? registry.find(cached_target_id) : nullptr;
+    }
     if (aim_spot_target != target_entity_id) {
         pick_aim_spot(registry, sim);
     }
-    update_aim(owner, registry, L);
+    update_aim_impl(owner, registry, L, cached_target);
 }
 
 void Weapon::fire_at_order(Unit& owner, EntityRegistry& registry, lua_State* L,
@@ -622,9 +680,17 @@ void Weapon::sync_shooter(const Unit& owner, EntityRegistry& registry) {
         Entity* e = id ? registry.find(id) : nullptr;
         return e && e->is_projectile() && !e->destroyed() ? static_cast<Projectile*>(e) : nullptr;
     };
-    if (Projectile* was = listed(shooter_of)) was->remove_shooter(owner.entity_id());
+    bool changed = false;
+    if (Projectile* was = listed(shooter_of)) {
+        was->remove_shooter(owner.entity_id());
+        changed = true;
+    }
     shooter_of = target_entity_id;
-    if (Projectile* now = listed(shooter_of)) now->add_shooter(owner.entity_id());
+    if (Projectile* now = listed(shooter_of)) {
+        now->add_shooter(owner.entity_id());
+        changed = true;
+    }
+    if (changed) registry.bump_proj_shooter_epoch();
 }
 
 void Weapon::note_impact(Unit& owner, bool missed, EntityRegistry& registry, const SimState* sim) {
@@ -1131,10 +1197,13 @@ void Weapon::update_targeting(Unit& owner, EntityRegistry& registry, const SimSt
             plan && plan->world_epoch && *plan->world_epoch == plan->snapshot_world_epoch &&
             owner.owner_weapon_epoch() == plan->snapshot_owner_epoch) {
             for (size_t i = 0; i < plan->count; ++i) {
-                if (plan->entries[i].weapon == this &&
-                    plan->entries[i].assumed_current_target == target_entity_id &&
-                    plan->entries[i].query_digest == query_digest()) {
-                    best_id = plan->entries[i].best_id;
+                const SpeculativeTarget& entry = plan->entries[i];
+                if (entry.weapon == this && entry.has_target_scan && !entry.is_projectile_scan &&
+                    (!entry.needs_pose_epoch ||
+                     owner.owner_pose_epoch() == plan->snapshot_pose_epoch) &&
+                    entry.assumed_current_target == target_entity_id &&
+                    entry.query_digest == query_digest()) {
+                    best_id = entry.best_id;
                     used_speculative = true;
                     break;
                 }
@@ -1199,13 +1268,13 @@ void Weapon::update_targeting(Unit& owner, EntityRegistry& registry, const SimSt
 
 size_t Weapon::speculate_unit_targets(const Unit& owner, const EntityRegistry& registry,
                                       const SimState* sim, SpeculativeTarget* out, size_t max_out) {
-    if (max_out == 0 || unpack_search_paused(owner) || owner.fire_state() == 1) {
+    if (max_out == 0 || owner.fire_state() == 1) {
         return 0;
     }
     const i32 owner_army = owner.army();
-    if (owner_army < 0 || (sim && static_cast<size_t>(owner_army) >= sim->army_count())) {
-        return 0;
-    }
+    const bool valid_army =
+        owner_army >= 0 && (!sim || static_cast<size_t>(owner_army) < sim->army_count());
+    const bool search_paused = unpack_search_paused(owner);
     const Weapon* primary = primary_weapon(owner);
     bool primary_holds_valid = false;
     if (primary && primary->has_target()) {
@@ -1224,91 +1293,210 @@ size_t Weapon::speculate_unit_targets(const Unit& owner, const EntityRegistry& r
     const bool owner_attacking = owner.attacking();
     const bool owner_unpack = owner.need_unpack();
     const bool owner_moved = owner.moved_last_tick();
-    const u32 enemy_mask = sim ? sim->enemy_army_mask(owner_army)
-                               : (static_cast<u32>(owner_army) < EntityRegistry::kTargetArmySlots
-                                      ? ~(u32{1} << static_cast<u32>(owner_army))
-                                      : ~u32{0});
+    const bool owner_has_aim = owner.has_aim_manipulator();
+    const u32 enemy_mask =
+        valid_army ? (sim ? sim->enemy_army_mask(owner_army)
+                          : (static_cast<u32>(owner_army) < EntityRegistry::kTargetArmySlots
+                                 ? ~(u32{1} << static_cast<u32>(owner_army))
+                                 : ~u32{0}))
+                   : 0u;
 
     thread_local std::vector<Entity*> candidates;
     size_t written = 0;
     for (const auto& wp : owner.weapons()) {
         if (written >= max_out) break;
         const Weapon& w = *wp;
-        if (!w.enabled || w.manual_fire || w.targets_projectiles || w.target_check_clock != 0) {
+        if (!w.enabled || w.manual_fire) {
             continue;
         }
-        if (primary && primary != &w && primary_holds_valid) {
-            if (w.stop_on_primary_weapon_busy &&
-                primary->can_attack_target_of(owner, *primary, registry, sim)) {
-                continue;
-            }
-            if (w.prefers_primary_weapon_target &&
-                w.can_attack_target_of(owner, *primary, registry, sim)) {
-                const std::optional<Vector3> at = primary->target_point(registry);
-                if (at && w.in_firing_range(owner, *at) && w.in_heading_arc(owner, *at) &&
-                    (w.max_height_diff <= 0 ||
-                     std::fabs(at->y - owner.position().y) <= w.max_height_diff)) {
-                    continue;
+        SpeculativeTarget rec{};
+        rec.weapon = &w;
+        rec.assumed_current_target = w.target_entity_id;
+        rec.query_digest = w.query_digest();
+        bool any_work = false;
+
+        // 1. Precompute read-only can_fire for unit-targeting weapons ready to fire this tick.
+        if (w.target_entity_id && !w.counted_projectile && !w.targets_projectiles &&
+            w.fire_clock <= 1) {
+            rec.has_can_fire = true;
+            rec.can_fire_target = w.target_entity_id;
+            rec.can_fire_result = w.can_fire(owner, registry, sim);
+            any_work = true;
+        }
+
+        // 2. Precompute target scan (both unit targets and projectile-intercept weapons).
+        EntityId predicted_target = w.target_entity_id;
+        bool predicted_ground = w.has_ground_target;
+        Vector3 predicted_ground_pos = w.ground_target;
+        if (w.target_check_clock == 0 && !search_paused && valid_army) {
+            if (w.targets_projectiles) {
+                bool keep_existing = false;
+                if (w.target_entity_id && !w.always_recheck_target) {
+                    if (const Entity* target = registry.find(w.target_entity_id);
+                        target && !target->destroyed() && w.can_attack(*target, sim)) {
+                        const Vector3& at = target->position();
+                        const f32 dx = at.x - owner.position().x;
+                        const f32 dz = at.z - owner.position().z;
+                        if (w.solution_status(owner, at, dx * dx + dz * dz) ==
+                            Solution::Available) {
+                            keep_existing = true;
+                        }
+                    }
+                }
+                if (!keep_existing) {
+                    bool had_dead_shooters = false;
+                    const Projectile* best =
+                        w.track_to_target(owner, registry, sim, &had_dead_shooters);
+                    if (!had_dead_shooters) {
+                        rec.has_target_scan = true;
+                        rec.is_projectile_scan = true;
+                        rec.best_id = best ? best->entity_id() : EntityId{};
+                        any_work = true;
+                        if (rec.best_id) {
+                            predicted_target = rec.best_id;
+                            predicted_ground = false;
+                        }
+                    }
+                }
+            } else {
+                bool skip_unit_scan = false;
+                if (primary && primary != &w && primary_holds_valid) {
+                    if (w.stop_on_primary_weapon_busy &&
+                        primary->can_attack_target_of(owner, *primary, registry, sim)) {
+                        skip_unit_scan = true;
+                    } else if (w.prefers_primary_weapon_target &&
+                               w.can_attack_target_of(owner, *primary, registry, sim)) {
+                        const std::optional<Vector3> at = primary->target_point(registry);
+                        if (at && w.in_firing_range(owner, *at) && w.in_heading_arc(owner, *at) &&
+                            (w.max_height_diff <= 0 ||
+                             std::fabs(at->y - owner.position().y) <= w.max_height_diff)) {
+                            skip_unit_scan = true;
+                        }
+                    }
+                }
+                const bool passing_over = w.retarget_cooldown != 0;
+                const bool ground_order = order && order->type == CommandType::Attack &&
+                                          !order->target_id && order->engaged &&
+                                          w.attacks_on_order() &&
+                                          w.can_attack_ground(order->target_pos, terrain);
+                if (!skip_unit_scan && !passing_over && ground_order &&
+                    (flier || w.in_firing_range(owner, order->target_pos))) {
+                    skip_unit_scan = true;
+                }
+                if (!skip_unit_scan && ordered && !passing_over) {
+                    const Entity* target = registry.find(ordered);
+                    if (target && (flier ? w.can_pick(owner, *target, sim)
+                                         : w.can_target(owner, *target, sim))) {
+                        skip_unit_scan = true;
+                    }
+                }
+                if (!skip_unit_scan && owner_attacking &&
+                    (owner_unpack ||
+                     (w.auto_initiate_attack_command && !owner.auto_initiate_allowed(registry)))) {
+                    skip_unit_scan = true;
+                }
+                EntityId assumed_current = w.target_entity_id;
+                if (!skip_unit_scan) {
+                    if (assumed_current) {
+                        const Entity* target = registry.find(assumed_current);
+                        if (!target || target->destroyed()) {
+                            assumed_current = EntityId();
+                        } else if (!w.can_target(owner, *target, sim) ||
+                                   (w.always_recheck_target &&
+                                    !known_to_army(owner, *target, sim))) {
+                            assumed_current = EntityId();
+                        } else if (!w.always_recheck_target) {
+                            skip_unit_scan = true;
+                        }
+                    } else if (w.has_ground_target && !w.always_recheck_target &&
+                               w.can_attack_ground(w.ground_target, terrain)) {
+                        const f32 dx = w.ground_target.x - owner.position().x;
+                        const f32 dz = w.ground_target.z - owner.position().z;
+                        if (w.solution_status(owner, w.ground_target, dx * dx + dz * dz) ==
+                            Solution::Available) {
+                            skip_unit_scan = true;
+                        }
+                    }
+                }
+                if (!skip_unit_scan) {
+                    const f32 reach = w.max_range * std::max(1.0f, w.tracking_radius);
+                    const bool ignore_blacklist = w.blacklist.empty() || owner_moved;
+                    const auto keep = [&](const Entity& e) {
+                        return w.passes_enemy_filters(owner, static_cast<const Unit&>(e), sim,
+                                                      registry, ignore_blacklist);
+                    };
+                    registry.units_in_radius_for_armies_into(
+                        owner.position().x, owner.position().z, reach, enemy_mask,
+                        /*include_overflow=*/true, candidates, keep);
+                    EntityId best_id{};
+                    if (const Entity* best = w.find_best_enemy_impl(
+                            owner, candidates, reach, w.turreted || w.slaved_to_body, sim, registry,
+                            /*may_target_checked=*/true, /*filters_checked=*/true,
+                            assumed_current)) {
+                        best_id = best->entity_id();
+                    }
+                    rec.assumed_current_target = assumed_current;
+                    rec.best_id = best_id;
+                    rec.has_target_scan = true;
+                    rec.is_projectile_scan = false;
+                    rec.needs_pose_epoch = w.heading_arc_range < 180.0f;
+                    any_work = true;
+                    if (best_id) {
+                        predicted_target = best_id;
+                        predicted_ground = false;
+                    }
                 }
             }
         }
-        const bool passing_over = w.retarget_cooldown != 0;
-        const bool ground_order = order && order->type == CommandType::Attack &&
-                                  !order->target_id && order->engaged && w.attacks_on_order() &&
-                                  w.can_attack_ground(order->target_pos, terrain);
-        if (!passing_over && ground_order &&
-            (flier || w.in_firing_range(owner, order->target_pos))) {
-            continue;
-        }
-        if (ordered && !passing_over) {
-            const Entity* target = registry.find(ordered);
-            if (target &&
-                (flier ? w.can_pick(owner, *target, sim) : w.can_target(owner, *target, sim))) {
-                continue;
-            }
-        }
-        if (owner_attacking && (owner_unpack || (w.auto_initiate_attack_command &&
-                                                 !owner.auto_initiate_allowed(registry)))) {
-            continue;
-        }
-        EntityId assumed_current = w.target_entity_id;
-        if (assumed_current) {
-            const Entity* target = registry.find(assumed_current);
-            if (!target || target->destroyed()) {
-                assumed_current = EntityId();
-            } else if (!w.can_target(owner, *target, sim) ||
-                       (w.always_recheck_target && !known_to_army(owner, *target, sim))) {
-                assumed_current = EntityId();
-            } else if (!w.always_recheck_target) {
-                continue;
-            }
-        } else if (w.has_ground_target && !w.always_recheck_target &&
-                   w.can_attack_ground(w.ground_target, terrain)) {
-            const f32 dx = w.ground_target.x - owner.position().x;
-            const f32 dz = w.ground_target.z - owner.position().z;
-            if (w.solution_status(owner, w.ground_target, dx * dx + dz * dz) ==
-                Solution::Available) {
-                continue;
+
+        // 3. Precompute read-only aim math for weapons with an aim manipulator and a known target.
+        // Require predicted_target == w.target_entity_id as well as w.aim_spot_target so
+        // w.current_aim_spot() matches the post-acquire aim spot bit-for-bit.
+        if (owner_has_aim && (predicted_target || predicted_ground) &&
+            (!predicted_target ||
+             (predicted_target == w.target_entity_id && predicted_target == w.aim_spot_target))) {
+            const Entity* aim_target = predicted_target ? registry.find(predicted_target) : nullptr;
+            if (aim_target || predicted_ground) {
+                const i32 bone = w.resolve_muzzle_bone(owner);
+                Vector3 from;
+                Vector3 forward;
+                if (bone >= 0) {
+                    const BonePose mp = owner.bone_world_transform(bone);
+                    from = mp.position;
+                    forward = quat_rotate(mp.rotation, Vector3{0.0f, 0.0f, 1.0f});
+                } else {
+                    from = owner.pending_position();
+                    forward = owner_facing(owner);
+                }
+                const Vector3 at = aim_target ? w.aim_point(*aim_target, owner, from, forward)
+                                              : predicted_ground_pos;
+                const f32 dx = at.x - from.x;
+                const f32 dz = at.z - from.z;
+                const f32 dist = std::sqrt(dx * dx + dz * dz);
+                rec.has_aim = true;
+                rec.aim_target_id = predicted_target;
+                rec.aim_spot = aim_target ? w.current_aim_spot() : -1;
+                rec.aim_is_ground = !aim_target && predicted_ground;
+                rec.aim_ground = predicted_ground_pos;
+                rec.aim_at = at;
+                if (w.ballistic_arc != Arc::None && !w.need_compute_bomb_drop) {
+                    rec.aim_has_elev = true;
+                    rec.aim_elev = w.launch_elevation(dist, at.y - from.y);
+                } else if (!w.lobs_falling_shots()) {
+                    rec.aim_has_elev = false;
+                } else if (const std::optional<f32> pitch = w.firing_pitch(dist, at.y - from.y)) {
+                    rec.aim_has_elev = true;
+                    rec.aim_elev = *pitch;
+                } else {
+                    rec.aim_unsolved = true;
+                }
+                any_work = true;
             }
         }
 
-        const f32 reach = w.max_range * std::max(1.0f, w.tracking_radius);
-        const bool ignore_blacklist = w.blacklist.empty() || owner_moved;
-        const auto keep = [&](const Entity& e) {
-            return w.passes_enemy_filters(owner, static_cast<const Unit&>(e), sim, registry,
-                                          ignore_blacklist);
-        };
-        registry.units_in_radius_for_armies_into(owner.position().x, owner.position().z, reach,
-                                                 enemy_mask, /*include_overflow=*/true, candidates,
-                                                 keep);
-        EntityId best_id{};
-        if (const Entity* best =
-                w.find_best_enemy_impl(owner, candidates, reach, w.turreted || w.slaved_to_body,
-                                       sim, registry, /*may_target_checked=*/true,
-                                       /*filters_checked=*/true, assumed_current)) {
-            best_id = best->entity_id();
+        if (any_work) {
+            out[written++] = rec;
         }
-        out[written++] = {&w, assumed_current, best_id, w.query_digest()};
     }
     return written;
 }
@@ -1330,6 +1518,24 @@ void Weapon::acquire_projectile(const Unit& owner, EntityRegistry& registry, con
         set_target_entity(EntityId());
         return;
     }
+    if (const SpeculativePlan* plan = g_speculative_plan;
+        plan && plan->world_epoch && *plan->world_epoch == plan->snapshot_world_epoch &&
+        plan->proj_epoch && *plan->proj_epoch == plan->snapshot_proj_epoch &&
+        registry.proj_shooter_epoch() == plan->snapshot_proj_shooter_epoch &&
+        owner.owner_weapon_epoch() == plan->snapshot_owner_epoch) {
+        for (size_t i = 0; i < plan->count; ++i) {
+            const SpeculativeTarget& entry = plan->entries[i];
+            if (entry.weapon == this && entry.has_target_scan && entry.is_projectile_scan &&
+                entry.query_digest == query_digest()) {
+                if (entry.best_id) {
+                    set_target_entity(entry.best_id);
+                    return;
+                }
+                if (!attack_ordered(owner)) set_target_entity(EntityId());
+                return;
+            }
+        }
+    }
     if (const Projectile* best = track_to_target(owner, registry, sim)) {
         set_target_entity(best->entity_id());
         return;
@@ -1337,8 +1543,8 @@ void Weapon::acquire_projectile(const Unit& owner, EntityRegistry& registry, con
     if (!attack_ordered(owner)) set_target_entity(EntityId());
 }
 
-Projectile* Weapon::track_to_target(const Unit& owner, EntityRegistry& registry,
-                                    const SimState* sim) const {
+Projectile* Weapon::track_to_target(const Unit& owner, const EntityRegistry& registry,
+                                    const SimState* sim, bool* had_dead_shooters) const {
     // CheckSilo: a silo weapon looks for nothing with no missile ready.
     if (counted_projectile && owner.silo_ammo(nuke_weapon) <= 0) return nullptr;
     if (owner.is_stunned() || owner.busy()) return nullptr;
@@ -1351,14 +1557,15 @@ Projectile* Weapon::track_to_target(const Unit& owner, EntityRegistry& registry,
     const bool hits_over = (fire_target_layer_caps & layer_to_bit("Air")) != 0;
     Projectile* best = nullptr;
     f32 best_dist2 = std::numeric_limits<f32>::infinity();
+    thread_local std::vector<Projectile*> projs;
+    registry.projectiles_in_radius_into(at.x, at.z, search, projs);
     // In id order: of two as near, the first is kept.
-    for (const EntityId id : registry.collect_in_radius(at.x, at.z, search)) {
-        Entity* e = registry.find(id);
-        if (!e || !e->is_projectile() || e->destroyed() || e->army() < 0 ||
+    for (Projectile* e : projs) {
+        if (!e || e->destroyed() || e->army() < 0 ||
             (sim ? !sim->is_enemy(owner.army(), e->army()) : e->army() == owner.army())) {
             continue;
         }
-        auto& proj = static_cast<Projectile&>(*e);
+        Projectile& proj = *e;
         const Vector3& pos = proj.position();
         if ((!hits_under && water >= pos.y) || (!hits_over && pos.y > water) ||
             !can_attack(proj, sim)) {
@@ -1367,8 +1574,11 @@ Projectile* Weapon::track_to_target(const Unit& owner, EntityRegistry& registry,
         const f32 dx = at.x - pos.x;
         const f32 dz = at.z - pos.z;
         const f32 dist2 = dx * dx + dz * dz;
+        const size_t current_shooters = had_dead_shooters
+                                            ? shooter_count_ro(proj, registry, *had_dead_shooters)
+                                            : shooter_count(proj, registry);
         if (solution_status(owner, pos, dist2) != Solution::Available ||
-            shooter_count(proj, registry) >= proj.desired_shooter_cap()) {
+            current_shooters >= proj.desired_shooter_cap()) {
             continue;
         }
         if (best_dist2 > dist2) {
@@ -1492,13 +1702,49 @@ const AimManipulator* Weapon::fire_control(const Unit& owner) const {
 
 void Weapon::update_aim(Unit& owner, EntityRegistry& registry, lua_State* L) {
     if (!owner.has_aim_manipulator()) return;
-
     const Entity* target = target_entity_id ? registry.find(target_entity_id) : nullptr;
+    update_aim_impl(owner, registry, L, target);
+}
+
+void Weapon::update_aim_impl(Unit& owner, EntityRegistry& /*registry*/, lua_State* L,
+                             const Entity* target) {
+    if (!owner.has_aim_manipulator()) return;
+
     const bool aiming = target || has_ground_target;
 
-    // Fast idle early-out: when no target is held and every matching aim controller is already
-    // cleared, avoid collecting arrays or mutating manipulators.
-    if (!aiming) {
+    // Refresh versioned inline aim manipulator cache on manipulator list changes.
+    const u32 mver = owner.manipulator_version();
+    if (cached_aims_manip_ver_ != mver) {
+        cached_aims_manip_ver_ = mver;
+        cached_aim_count_ = 0;
+        cached_aim_overflow_ = false;
+        for (const auto& m : owner.manipulators()) {
+            if (m->kind() != Manipulator::Kind::Aim || m->is_destroyed()) continue;
+            auto* aim = static_cast<AimManipulator*>(m.get());
+            if (aim->weapon_index() != weapon_index) continue;
+            if (cached_aim_count_ < cached_aims_.size()) {
+                cached_aims_[cached_aim_count_++] = aim;
+            } else {
+                cached_aim_overflow_ = true;
+                break;
+            }
+        }
+    }
+
+    if (!cached_aim_overflow_) {
+        if (cached_aim_count_ == 0) return;
+        if (!aiming) {
+            bool any_tracking = false;
+            for (u8 i = 0; i < cached_aim_count_; ++i) {
+                const AimManipulator* aim = cached_aims_[i];
+                if (!aim->is_destroyed() && aim->has_target()) {
+                    any_tracking = true;
+                    break;
+                }
+            }
+            if (!any_tracking) return;
+        }
+    } else if (!aiming) {
         bool any_tracking = false;
         for (const auto& m : owner.manipulators()) {
             if (m->kind() != Manipulator::Kind::Aim || m->is_destroyed()) continue;
@@ -1517,30 +1763,68 @@ void Weapon::update_aim(Unit& owner, EntityRegistry& registry, lua_State* L) {
     std::array<AimManipulator*, 8> inline_aims{};
     size_t inline_count = 0;
     std::vector<AimManipulator*> overflow_aims;
-    for (const auto& m : owner.manipulators()) {
-        if (m->kind() != Manipulator::Kind::Aim || m->is_destroyed()) continue;
-        auto* aim = static_cast<AimManipulator*>(m.get());
-        if (aim->weapon_index() != weapon_index) continue;
-        if (inline_count < inline_aims.size()) {
-            inline_aims[inline_count++] = aim;
-        } else {
-            if (overflow_aims.empty()) {
-                overflow_aims.assign(inline_aims.begin(), inline_aims.end());
+    if (!cached_aim_overflow_) {
+        for (u8 i = 0; i < cached_aim_count_; ++i) {
+            if (!cached_aims_[i]->is_destroyed()) {
+                inline_aims[inline_count++] = cached_aims_[i];
             }
-            overflow_aims.push_back(aim);
+        }
+    } else {
+        for (const auto& m : owner.manipulators()) {
+            if (m->kind() != Manipulator::Kind::Aim || m->is_destroyed()) continue;
+            auto* aim = static_cast<AimManipulator*>(m.get());
+            if (aim->weapon_index() != weapon_index) continue;
+            if (inline_count < inline_aims.size()) {
+                inline_aims[inline_count++] = aim;
+            } else {
+                if (overflow_aims.empty()) {
+                    overflow_aims.assign(inline_aims.begin(), inline_aims.end());
+                }
+                overflow_aims.push_back(aim);
+            }
         }
     }
     if (inline_count == 0) return;
     const std::span<AimManipulator*> aims =
         overflow_aims.empty() ? std::span<AimManipulator*>(inline_aims.data(), inline_count)
                               : std::span<AimManipulator*>(overflow_aims);
+
+    // Compute aim point and ballistic elevation ONCE per weapon (hoisted out of aims loop),
+    // reusing precomputed parallel math when epochs and target match.
     constexpr f32 kDegToRad = 3.14159265358979f / 180.0f;
-    const bool scripted = script_class && L;
-    const i32 bone = aiming ? resolve_muzzle_bone(owner) : -1;
-    for (AimManipulator* aim : aims) {
-        if (aim->is_destroyed()) continue;
-        const bool was_tracking = aim->has_target();
-        if (aiming) {
+    Vector3 at{};
+    bool has_elev = false;
+    f32 elev = 0.0f;
+    bool unsolved = false;
+    if (aiming) {
+        bool used_spec_aim = false;
+        if (const SpeculativePlan* plan = g_speculative_plan;
+            plan && plan->world_epoch && *plan->world_epoch == plan->snapshot_world_epoch &&
+            (!targets_projectiles ||
+             (plan->proj_epoch && *plan->proj_epoch == plan->snapshot_proj_epoch)) &&
+            owner.owner_weapon_epoch() == plan->snapshot_owner_epoch &&
+            owner.owner_pose_epoch() == plan->snapshot_pose_epoch) {
+            for (size_t i = 0; i < plan->count; ++i) {
+                const SpeculativeTarget& entry = plan->entries[i];
+                if (entry.weapon == this && entry.has_aim &&
+                    entry.aim_target_id == (target ? target_entity_id : EntityId{}) &&
+                    entry.aim_spot == (target ? current_aim_spot() : -1) &&
+                    entry.aim_is_ground == (!target && has_ground_target) &&
+                    (!entry.aim_is_ground || (entry.aim_ground.x == ground_target.x &&
+                                              entry.aim_ground.y == ground_target.y &&
+                                              entry.aim_ground.z == ground_target.z)) &&
+                    entry.query_digest == query_digest()) {
+                    at = entry.aim_at;
+                    has_elev = entry.aim_has_elev;
+                    elev = entry.aim_elev;
+                    unsolved = entry.aim_unsolved;
+                    used_spec_aim = true;
+                    break;
+                }
+            }
+        }
+        if (!used_spec_aim) {
+            const i32 bone = resolve_muzzle_bone(owner);
             Vector3 from;
             Vector3 forward;
             if (bone >= 0) {
@@ -1551,19 +1835,36 @@ void Weapon::update_aim(Unit& owner, EntityRegistry& registry, lua_State* L) {
                 from = owner.pending_position();
                 forward = owner_facing(owner);
             }
-            const Vector3 at = target ? aim_point(*target, owner, from, forward) : ground_target;
-            aim->set_target(at, firing_tolerance * kDegToRad);
+            at = target ? aim_point(*target, owner, from, forward) : ground_target;
             const f32 dx = at.x - from.x;
             const f32 dz = at.z - from.z;
             const f32 dist = std::sqrt(dx * dx + dz * dz);
             if (ballistic_arc != Arc::None && !need_compute_bomb_drop) {
-                aim->set_elevation(launch_elevation(dist, at.y - from.y));
+                has_elev = true;
+                elev = launch_elevation(dist, at.y - from.y);
             } else if (!lobs_falling_shots()) {
-                aim->set_elevation(std::nullopt);
+                has_elev = false;
             } else if (const std::optional<f32> pitch = firing_pitch(dist, at.y - from.y)) {
-                aim->set_elevation(pitch);
+                has_elev = true;
+                elev = *pitch;
             } else {
+                unsolved = true;
+            }
+        }
+    }
+
+    const bool scripted = script_class && L;
+    for (AimManipulator* aim : aims) {
+        if (aim->is_destroyed()) continue;
+        const bool was_tracking = aim->has_target();
+        if (aiming) {
+            aim->set_target(at, firing_tolerance * kDegToRad);
+            if (unsolved) {
                 aim->set_unsolved();
+            } else if (has_elev) {
+                aim->set_elevation(elev);
+            } else {
+                aim->set_elevation(std::nullopt);
             }
         } else {
             aim->clear_target();

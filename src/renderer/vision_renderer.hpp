@@ -76,8 +76,11 @@ public:
         circle_count_.fill(0);
         mask_recorded_.fill(false);
         mask_all_fogged_.fill(false);
-        mask_serial_.fill(0);
-        mask_army_.fill(-2);
+        frame_mask_slot_.fill(0);
+        active_mask_slot_ = 0;
+        active_serial_ = 0;
+        active_army_ = -2;
+        active_valid_ = false;
         circles_serial_ = 0;
         circles_army_ = -2;
         shared_source_ = nullptr;
@@ -126,7 +129,8 @@ public:
     }
     bool drawn() const { return drawn_; }
     bool mask_ready(u32 fi) const {
-        return fi < FRAMES_IN_FLIGHT && (mask_recorded_[fi] || shared_mask_[fi].ready);
+        return fi < FRAMES_IN_FLIGHT &&
+               (mask_recorded_[frame_mask_slot_[fi]] || shared_mask_[fi].ready);
     }
     u64 mask_records_total() const { return mask_records_total_; }
     u64 circle_uploads_total() const { return circle_uploads_total_; }
@@ -135,7 +139,7 @@ public:
     }
     u32 circle_capacity(u32 fi) const { return fi < FRAMES_IN_FLIGHT ? circle_cap_[fi] : 0; }
     VkImageView mask_view(u32 fi) const {
-        return fi < FRAMES_IN_FLIGHT ? mask_image_[fi].view : VK_NULL_HANDLE;
+        return fi < FRAMES_IN_FLIGHT ? mask_image_[frame_mask_slot_[fi]].view : VK_NULL_HANDLE;
     }
 
     void destroy(VkDevice device, VmaAllocator allocator);
@@ -183,8 +187,14 @@ private:
     std::array<f32, FRAMES_IN_FLIGHT> mask_aa_pad_{};
     std::array<bool, FRAMES_IN_FLIGHT> mask_recorded_{};
     std::array<bool, FRAMES_IN_FLIGHT> mask_all_fogged_{};
-    std::array<u64, FRAMES_IN_FLIGHT> mask_serial_{};
-    std::array<i32, FRAMES_IN_FLIGHT> mask_army_{-2, -2};
+    /// Ping-pong mask slot state: unchanged `(serial, army)` reuses `active_mask_slot_`
+    /// across both frames in flight (0 redundant uploads/passes); changes flip to
+    /// `active_mask_slot_ ^ 1` (WAR-safe while the prior frame still reads the old slot).
+    std::array<u32, FRAMES_IN_FLIGHT> frame_mask_slot_{0, 0};
+    u32 active_mask_slot_ = 0;
+    u64 active_serial_ = 0;
+    i32 active_army_ = -2;
+    bool active_valid_ = false;
     std::array<SharedMask, FRAMES_IN_FLIGHT> shared_mask_{};
     const VisionRenderer* shared_source_ = nullptr;
     u64 circles_serial_ = 0;

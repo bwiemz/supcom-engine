@@ -403,11 +403,13 @@ void UnitRenderer::sync_static_prop_grid(const sim::WorldSnapshot* cur, MeshCach
         return;
     }
 
+    const u64 mesh_lod_epoch = mesh_cache.lod_epoch();
     const bool has_lua = L != nullptr;
     const bool need_rebuild =
         static_prop_grid_.table_ptr != static_cast<const void*>(table) ||
         static_prop_grid_.table_gen != table->generation ||
         static_prop_grid_.mesh_cache_ptr != &mesh_cache ||
+        static_prop_grid_.mesh_lod_epoch != mesh_lod_epoch ||
         (has_lua && !static_prop_grid_.had_lua) ||
         (tex_cache != nullptr && static_prop_grid_.tex_cache_ptr != tex_cache);
 
@@ -531,6 +533,7 @@ void UnitRenderer::sync_static_prop_grid(const sim::WorldSnapshot* cur, MeshCach
         static_prop_grid_.table_ptr = static_cast<const void*>(table);
         static_prop_grid_.table_gen = table->generation;
         static_prop_grid_.mesh_cache_ptr = &mesh_cache;
+        static_prop_grid_.mesh_lod_epoch = mesh_lod_epoch;
         static_prop_grid_.tex_cache_ptr = tex_cache;
         static_prop_grid_.had_lua = has_lua;
         static_prop_grid_.births_stamped = !has_lod_metric;
@@ -614,7 +617,8 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
             const bool script_mesh = !entity.is_unit && !entity.is_prop && !entity.is_projectile;
             if (script_mesh && entity.mesh_override.empty()) return;
             if (cached.reach < 0.0f || cached.mesh_changes != entity.mesh_changes ||
-                cached.blueprint_id != entity.blueprint_id) {
+                cached.blueprint_id != entity.blueprint_id ||
+                cached.mesh_override != entity.mesh_override) {
                 f32 r = entity.mesh_override.empty()
                             ? 0.0f
                             : mesh_cache.lod_reach(entity.mesh_override, L);
@@ -625,6 +629,12 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
                 cached.mesh_changes = entity.mesh_changes;
                 cached.reach = r;
                 cached.blueprint_id = entity.blueprint_id;
+                cached.mesh_override = entity.mesh_override;
+                cached.override_lods = nullptr;
+                cached.bp_lods = nullptr;
+                cached.override_resolved = false;
+                cached.bp_resolved = false;
+                cached.lod_epoch = 0;
                 if (tex_cache) {
                     prefetch(entity.mesh_override, mesh_cache, *tex_cache, L);
                     if (!script_mesh) prefetch(entity.blueprint_id, mesh_cache, *tex_cache, L);
@@ -754,6 +764,7 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
         const std::array<f32, 3> d = camera->direction();
         forward = {d[0], d[1], d[2]};
     }
+    const u64 mesh_lod_epoch = mesh_cache.lod_epoch();
     // Dynamic entities + remembered ghosts (stationary props are emitted via
     // StaticPropGrid below without touching reaches_ or births_).
     const auto draw_dynamic = [&](const sim::EntityRecord& entity) {
@@ -767,7 +778,8 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
         // A mesh no LOD of which takes the metric shows nothing
         // (Mesh::ComputeLOD).
         if (cached.reach < 0.0f || cached.mesh_changes != entity.mesh_changes ||
-            cached.blueprint_id != entity.blueprint_id) {
+            cached.blueprint_id != entity.blueprint_id ||
+            cached.mesh_override != entity.mesh_override) {
             f32 r =
                 entity.mesh_override.empty() ? 0.0f : mesh_cache.lod_reach(entity.mesh_override, L);
             if (r <= 0.0f && !script_mesh && !entity.blueprint_id.empty()) {
@@ -779,6 +791,12 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
             cached.mesh_changes = entity.mesh_changes;
             cached.reach = r;
             cached.blueprint_id = entity.blueprint_id;
+            cached.mesh_override = entity.mesh_override;
+            cached.override_lods = nullptr;
+            cached.bp_lods = nullptr;
+            cached.override_resolved = false;
+            cached.bp_resolved = false;
+            cached.lod_epoch = 0;
             // Seen or not, as UserEntity::CreateMeshInstance loads it.
             if (tex_cache) {
                 prefetch(entity.mesh_override, mesh_cache, *tex_cache, L);
@@ -852,19 +870,44 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
         // Try mesh lookup (mesh_override from SetMesh takes priority). An
         // override is a mesh blueprint (a wreck, build or enhancement mesh),
         // which has no scale of its own: the entity's blueprint gives it.
+        if (cached.lod_epoch != mesh_lod_epoch || (!cached.lod_had_lua && L != nullptr)) {
+            if (cached.lod_epoch != 0 && cached.lod_epoch != mesh_lod_epoch) {
+                cached.last_drawn = nullptr;
+            }
+            cached.override_lods = nullptr;
+            cached.bp_lods = nullptr;
+            cached.override_scale = 0.0f;
+            cached.override_resolved = false;
+            cached.bp_resolved = false;
+            cached.lod_epoch = mesh_lod_epoch;
+            cached.lod_had_lua = L != nullptr;
+        }
         const GPUMesh* gpu = nullptr;
         f32 mesh_scale = 0.0f;
         if (!entity.mesh_override.empty()) {
-            gpu = mesh_cache.get_lod(entity.mesh_override, metric, L);
-            // A shield or script entity has no blueprint: its draw scale
-            // alone (M211k)
-            if (gpu)
-                mesh_scale =
-                    script_mesh ? 1.0f : mesh_cache.blueprint_scale(entity.blueprint_id, L);
+            if (!cached.override_resolved) {
+                cached.override_lods = mesh_cache.get_or_load_lod_set(entity.mesh_override, L);
+                // A shield or script entity has no blueprint: its draw scale
+                // alone (M211k)
+                cached.override_scale = (cached.override_lods && !script_mesh)
+                                            ? mesh_cache.blueprint_scale(entity.blueprint_id, L)
+                                            : 1.0f;
+                cached.override_resolved = true;
+            }
+            if (cached.override_lods) {
+                gpu = lod_at(*cached.override_lods, metric);
+                if (gpu) mesh_scale = cached.override_scale;
+            }
         }
         if (!gpu && !script_mesh && !entity.blueprint_id.empty()) {
-            gpu = mesh_cache.get_lod(entity.blueprint_id, metric, L);
-            if (gpu) mesh_scale = gpu->uniform_scale;
+            if (!cached.bp_resolved) {
+                cached.bp_lods = mesh_cache.get_or_load_lod_set(entity.blueprint_id, L);
+                cached.bp_resolved = true;
+            }
+            if (cached.bp_lods) {
+                gpu = lod_at(*cached.bp_lods, metric);
+                if (gpu) mesh_scale = gpu->uniform_scale;
+            }
         }
         if (gpu && tex_cache && !textures_ready(*gpu, *tex_cache)) {
             if (!cached.last_drawn) {
@@ -1040,12 +1083,28 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
                 const GPUMesh* gpu = nullptr;
                 f32 mesh_scale = 0.0f;
                 if (!entity.mesh_override.empty()) {
-                    gpu = mesh_cache.get_lod(entity.mesh_override, metric, L);
-                    if (gpu) mesh_scale = mesh_cache.blueprint_scale(entity.blueprint_id, L);
+                    if (!entry.override_resolved) {
+                        entry.override_lods =
+                            mesh_cache.get_or_load_lod_set(entity.mesh_override, L);
+                        entry.override_scale =
+                            entry.override_lods ? mesh_cache.blueprint_scale(entity.blueprint_id, L)
+                                                : 0.0f;
+                        entry.override_resolved = true;
+                    }
+                    if (entry.override_lods) {
+                        gpu = lod_at(*entry.override_lods, metric);
+                        if (gpu) mesh_scale = entry.override_scale;
+                    }
                 }
                 if (!gpu && !entity.blueprint_id.empty()) {
-                    gpu = mesh_cache.get_lod(entity.blueprint_id, metric, L);
-                    if (gpu) mesh_scale = gpu->uniform_scale;
+                    if (!entry.bp_resolved) {
+                        entry.bp_lods = mesh_cache.get_or_load_lod_set(entity.blueprint_id, L);
+                        entry.bp_resolved = true;
+                    }
+                    if (entry.bp_lods) {
+                        gpu = lod_at(*entry.bp_lods, metric);
+                        if (gpu) mesh_scale = gpu->uniform_scale;
+                    }
                 }
                 if (!gpu) continue;
                 if (tex_cache && !textures_ready(*gpu, *tex_cache)) {
@@ -1251,8 +1310,11 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
                             if (bc > 0) {
                                 const sim::EntityRecord* from_rec =
                                     ib.is_static_prop ? nullptr : resolve_prev(*ib.entity);
-                                const bool blend =
-                                    from_rec && from_rec->bone_count == ib.entity->bone_count;
+                                const bool same_pose =
+                                    from_rec && from_rec->pose_version != 0 &&
+                                    from_rec->pose_version == ib.entity->pose_version;
+                                const bool blend = !same_pose && from_rec &&
+                                                   from_rec->bone_count == ib.entity->bone_count;
                                 const size_t bytes =
                                     static_cast<size_t>(bc) * sizeof(sim::BoneMatrix);
                                 if (!blend) {

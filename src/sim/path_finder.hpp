@@ -11,7 +11,8 @@
 #include "sim/occupancy.hpp"
 #include "sim/path_search.hpp"
 
-#include <deque>
+#include <algorithm>
+#include <array>
 #include <vector>
 
 namespace osc::map {
@@ -58,13 +59,23 @@ public:
     /// One stands across the straight way from `from` to `to`.
     virtual bool swept_blocked(EntityId unit, const WorldPoint& from, const WorldPoint& to,
                                i32 mode) const = 0;
-    /// Optional hoisted owner context for repeated unit_blocked() calls during one A* search
-    /// (returns false for test mocks, which fall back to unit_blocked()).
+    /// Optional hoisted owner context for repeated unit_blocked() / swept_blocked() calls during
+    /// one A* search or PathNavigator::update() (returns false for test mocks, falling back).
     virtual bool prepare_owner(EntityId /*unit*/, BlockerOwner& /*out*/) const { return false; }
     virtual bool unit_blocked_prepared(const BlockerOwner& /*owner*/, Cell /*cell*/,
                                        i32 /*mode*/) const {
         return false;
     }
+    virtual bool unit_blocked_at_prepared(const BlockerOwner& owner, f32 x, f32 z, i32 mode) const {
+        return unit_blocked_at(owner.owner_id, x, z, mode);
+    }
+    virtual bool swept_blocked_prepared(const BlockerOwner& owner, const WorldPoint& from,
+                                        const WorldPoint& to, i32 mode) const {
+        return swept_blocked(owner.owner_id, from, to, mode);
+    }
+    /// Fingerprint of all owner-unit state read by MobileBlockers/outranks for blocker-aware
+    /// CrossArmyPathSpeculator validation (0 if unsupported).
+    virtual u64 owner_fingerprint(EntityId /*unit*/) const { return 0; }
     /// True if concurrent read-only queries from WorkerPool threads are safe.
     virtual bool thread_safe() const { return false; }
 };
@@ -142,33 +153,74 @@ public:
     bool in_bounds(Cell from, Cell to, f32& cost) const override;
     void on_path(bool reached, std::vector<Cell> cells) override;
     EntityId owner() const override { return world_.owner; }
+    PathFinder* as_path_finder() override { return this; }
     /// Its search's settings and last answer, for the sync checksum.
     void fingerprint(Fnv& f) const;
+
+    /// Inline 3-slot history ring (replaces std::deque<OccupancyRect>, saving 28 B inline and
+    /// ~576 B heap per unit while staying drop-in compatible with StateIO).
+    struct FixedHistory {
+        static constexpr size_t kCapacity = 3;
+        std::array<OccupancyRect, kCapacity> items{};
+        u8 count = 0;
+
+        size_t size() const noexcept { return count; }
+        bool empty() const noexcept { return count == 0; }
+        void clear() noexcept { count = 0; }
+        void resize(size_t n) noexcept {
+            const u8 clamped = static_cast<u8>(std::min(n, kCapacity));
+            for (u8 i = count; i < clamped; ++i) items[i] = OccupancyRect{};
+            count = clamped;
+        }
+        void pop_back() noexcept {
+            if (count > 0) --count;
+        }
+        void push_front(const OccupancyRect& r) noexcept {
+            const size_t keep = std::min<size_t>(count, kCapacity - 1);
+            for (size_t i = keep; i > 0; --i) items[i] = items[i - 1];
+            items[0] = r;
+            count = static_cast<u8>(keep + 1);
+        }
+        OccupancyRect* begin() noexcept { return items.data(); }
+        OccupancyRect* end() noexcept { return items.data() + count; }
+        const OccupancyRect* begin() const noexcept { return items.data(); }
+        const OccupancyRect* end() const noexcept { return items.data() + count; }
+    };
 
     /// The last search's answer, once it has one.
     bool has_result() const { return has_result_; }
     bool reached() const { return reached_; }
     const std::vector<Cell>& path() const { return path_; }
     bool goal_boundary_blocked() const { return goal_boundary_blocked_; }
-    const std::deque<OccupancyRect>& history() const { return history_; }
+    const FixedHistory& history() const { return history_; }
+
+    /// Fast interior check: true when all 8 neighbours of `(x, z)` are guaranteed `in_bounds`.
+    bool all_adjacent_in_bounds(i32 x, i32 z) const noexcept {
+        if (world_.use_whole_map || !inside_playable_) return true;
+        if (x < 1 || z < 1 || x >= 65535 || z >= 65535) return false;
+        const i64 pad = static_cast<i64>(max_span_) + 1;
+        const OccupancyRect& p = world_.playable;
+        return static_cast<i64>(p.x0) + pad <= x && x <= static_cast<i64>(p.x1) - pad &&
+               static_cast<i64>(p.z0) + pad <= z && z <= static_cast<i64>(p.z1) - pad;
+    }
 
 private:
     PathWorld world_;
-    blueprints::Footprint footprint_;
-    i32 class_ = -1;
-    bool on_water_ = false;
-    i32 max_span_ = 1;
-    NavGoal goal_;
-    bool goal_boundary_blocked_ = false;
-    SearchType type_ = SearchType::None;
-    Cell anchor_;
-    bool inside_playable_ = false;
-    bool has_occupancy_mask_ = false;
-    std::deque<OccupancyRect> history_; ///< newest first, at most 3
-    bool has_result_ = false;
-    bool reached_ = false;
     std::vector<Cell> path_;
     PathListener* listener_ = nullptr;
+    NavGoal goal_;
+    FixedHistory history_; ///< newest first, at most 3
+    blueprints::Footprint footprint_;
+    Cell anchor_;
+    i32 class_ = -1;
+    i32 max_span_ = 1;
+    SearchType type_ = SearchType::None;
+    bool on_water_ = false;
+    bool goal_boundary_blocked_ = false;
+    bool inside_playable_ = false;
+    bool has_occupancy_mask_ = false;
+    bool has_result_ = false;
+    bool reached_ = false;
 };
 
 } // namespace osc::sim::path

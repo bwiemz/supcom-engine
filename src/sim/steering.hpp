@@ -3,11 +3,14 @@
 #include "core/types.hpp"
 #include "sim/entity_id.hpp"
 
+#include <array>
+#include <optional>
 #include <vector>
 
 namespace osc::sim {
 
 class Entity;
+class EntityRegistry;
 class SimState;
 class Unit;
 struct Vector3;
@@ -62,5 +65,36 @@ std::vector<Entity*> units_meeting_sphere(SimState& sim, const Vector3& c, f32 r
 /// meets `b` (the other yields). The formation lead and priority order are
 /// left out, as M204 keeps neither.
 bool outranks(const Unit& a, const Unit& b);
+
+/// One unit a moving unit's box runs into, and how deep.
+struct UnitCollisionHit {
+    Unit* unit = nullptr;
+    f32 depth = 0.0f;
+};
+/// The units a unit's motion pushes this tick, in Moho's order (DoCollisionsFor's walk).
+struct UnitCollisionHits {
+    std::array<UnitCollisionHit, 16> small{};
+    size_t small_count = 0;
+    std::vector<UnitCollisionHit> extra;
+    void clear() {
+        small_count = 0;
+        extra.clear();
+    }
+    void add(const UnitCollisionHit& h) {
+        if (small_count < small.size()) small[small_count++] = h;
+        else extra.push_back(h);
+    }
+    size_t size() const { return small_count + extra.size(); }
+};
+/// Read-only first half of the unit-on-unit collision (safe on WorkerPool threads while nothing
+/// moves): false when `owner` collides with nothing this tick (not moving, airborne, ...);
+/// else `out` holds what it hits, in the order collide_units applies the pushes.
+bool compute_unit_collision_hits(const SimState& sim, const Unit& owner, bool allow_cells_fast_path,
+                                 UnitCollisionHits& out);
+/// Serial commit half of `compute_unit_collision_hits`: applies impulses in Moho's exact order.
+void apply_unit_collision_hits(SimState& sim, Unit& owner, const UnitCollisionHits& hits);
+/// A unit's place in EntityRegistry::any_unit_collider's unit_cells_ walk (cell in walk order,
+/// then slot), or none when the registry can't tell (then multi-hit collisions take the walk).
+std::optional<u64> unit_cell_order_key(const EntityRegistry& registry, const Entity& e);
 
 } // namespace osc::sim

@@ -405,9 +405,7 @@ bool push_entity_blueprint(lua_State* L, const sim::Entity* e) {
         auto& fslot = cache.fast[EntityBlueprintRefCache::fast_slot(key)];
         if (fslot.key == key) {
             if (fslot.lua_ref < 0) return false;
-            lua_rawgeti(L, LUA_REGISTRYINDEX, fslot.lua_ref);
-            if (lua_istable(L, -1)) return true;
-            lua_pop(L, 1);
+            if (lua_push_reg_table_fast(L, fslot.lua_ref)) return true;
             fslot = {};
             cache.refs.erase(key);
         }
@@ -416,12 +414,10 @@ bool push_entity_blueprint(lua_State* L, const sim::Entity* e) {
                 fslot = {key, -1};
                 return false;
             }
-            lua_rawgeti(L, LUA_REGISTRYINDEX, it->second);
-            if (lua_istable(L, -1)) {
+            if (lua_push_reg_table_fast(L, it->second)) {
                 fslot = {key, it->second};
                 return true;
             }
-            lua_pop(L, 1);
             cache.refs.erase(it);
         }
         const auto* entry = store->find(bp_id);

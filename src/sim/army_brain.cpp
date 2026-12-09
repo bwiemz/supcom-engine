@@ -164,11 +164,7 @@ f64 ArmyBrain::get_economy_trend(const std::string& resource_type) const {
 }
 
 f32 ArmyBrain::get_unit_cost_total(const EntityRegistry& registry) const {
-    f32 total = 0.0f;
-    registry.for_each_army_unit(index_, [&](const Unit& unit) {
-        if (!unit.destroyed() && !unit.is_dying()) total += unit.cap_cost();
-    });
-    return total;
+    return registry.army_unit_cost_total(index_);
 }
 
 bool ArmyBrain::is_build_restricted(std::string blueprint_id) const {
@@ -213,6 +209,7 @@ void ArmyBrain::sync_dense_alliances() {
 }
 
 void ArmyBrain::set_alliance(i32 other_army, Alliance alliance) {
+    const Alliance prev = get_alliance(other_army);
     alliances_[other_army] = alliance;
     if (other_army >= 0 && other_army < kDenseAlliances) {
         const u32 bit = u32{1} << static_cast<u32>(other_army);
@@ -224,6 +221,12 @@ void ArmyBrain::set_alliance(i32 other_army, Alliance alliance) {
         if (alliance == Alliance::Ally) ally_mask_ |= bit;
         else if (alliance == Alliance::Neutral) neutral_mask_ |= bit;
         else enemy_mask_ |= bit;
+    }
+    if (prev != alliance) {
+        if (alliance_epoch_ptr_) ++(*alliance_epoch_ptr_);
+        if (target_world_epoch_ptr_) ++(*target_world_epoch_ptr_);
+        if (proj_world_epoch_ptr_) ++(*proj_world_epoch_ptr_);
+        if (intel_world_epoch_ptr_) ++(*intel_world_epoch_ptr_);
     }
 }
 
@@ -241,9 +244,41 @@ Alliance ArmyBrain::get_alliance(i32 other_army) const {
     return Alliance::Enemy;
 }
 
+void ArmyBrain::ensure_cached_stats() {
+    if (cached_stats_valid_) return;
+    cached_stats_.unitcap_current = &stats_["UnitCap_Current"];
+    cached_stats_.unitcap_maxcap = &stats_["UnitCap_MaxCap"];
+    cached_stats_.total_produced_mass = &stats_["Economy_TotalProduced_Mass"];
+    cached_stats_.total_produced_energy = &stats_["Economy_TotalProduced_Energy"];
+    cached_stats_.total_consumed_mass = &stats_["Economy_TotalConsumed_Mass"];
+    cached_stats_.total_consumed_energy = &stats_["Economy_TotalConsumed_Energy"];
+    cached_stats_.income_mass = &stats_["Economy_Income_Mass"];
+    cached_stats_.income_energy = &stats_["Economy_Income_Energy"];
+    cached_stats_.output_mass = &stats_["Economy_Output_Mass"];
+    cached_stats_.output_energy = &stats_["Economy_Output_Energy"];
+    cached_stats_.shared_mass = &stats_["Economy_Shared_Mass"];
+    cached_stats_.shared_energy = &stats_["Economy_Shared_Energy"];
+    cached_stats_.accum_excess_mass = &stats_["Economy_AccumExcess_Mass"];
+    cached_stats_.accum_excess_energy = &stats_["Economy_AccumExcess_Energy"];
+    cached_stats_.ratio_mass = &stats_["Economy_Ratio_Mass"];
+    cached_stats_.ratio_energy = &stats_["Economy_Ratio_Energy"];
+    cached_stats_.stored_mass = &stats_["Economy_Stored_Mass"];
+    cached_stats_.stored_energy = &stats_["Economy_Stored_Energy"];
+    cached_stats_.max_storage_mass = &stats_["Economy_MaxStorage_Mass"];
+    cached_stats_.max_storage_energy = &stats_["Economy_MaxStorage_Energy"];
+    cached_stats_.peak_storage_mass = &stats_["Economy_PeakStorage_Mass"];
+    cached_stats_.peak_storage_energy = &stats_["Economy_PeakStorage_Energy"];
+    cached_stats_.reclaimed_mass = &stats_["Economy_Reclaimed_Mass"];
+    cached_stats_.reclaimed_energy = &stats_["Economy_Reclaimed_Energy"];
+    cached_stats_.trend_mass = &stats_["Economy_Trend_Mass"];
+    cached_stats_.trend_energy = &stats_["Economy_Trend_Energy"];
+    cached_stats_valid_ = true;
+}
+
 void ArmyBrain::update_unit_cap_stats(const EntityRegistry& registry) {
-    stats_["UnitCap_Current"] = static_cast<f64>(get_unit_cost_total(registry));
-    stats_["UnitCap_MaxCap"] = static_cast<f64>(unit_cap_);
+    ensure_cached_stats();
+    *cached_stats_.unitcap_current = static_cast<f64>(get_unit_cost_total(registry));
+    *cached_stats_.unitcap_maxcap = static_cast<f64>(unit_cap_);
 }
 
 void ArmyBrain::update_economy(EntityRegistry& registry, f64 dt,
@@ -276,8 +311,9 @@ void ArmyBrain::update_economy(EntityRegistry& registry, f64 dt,
         pooled.energy += short_of.energy;
         requests.push_back(&r);
     };
-    registry.for_each_army_unit(index_, [&](Unit& unit) {
-        if (unit.destroyed()) return;
+    for (Unit* up : registry.econ_army_units(index_)) {
+        Unit& unit = *up;
+        if (unit.destroyed() || !unit.has_economy()) continue;
         auto& econ = unit.economy();
         econ.ask_consumption(dt);
 
@@ -296,7 +332,7 @@ void ArmyBrain::update_economy(EntityRegistry& registry, f64 dt,
         pool(econ.silo_request);
         pool(econ.dock_repair_request);
         pool(econ.capture_request);
-    });
+    }
 
     // Its economy events' requests (M206d).
     for (EconRequest* r : std::exchange(requests_, {})) {
@@ -367,48 +403,49 @@ void ArmyBrain::update_economy(EntityRegistry& registry, f64 dt,
     // Moho's report of usage can hide): an energy stall's, never a mass
     // stall's, which grants energy-only requests from what is left
     if (g.dual < 1.0 || g.single < 1.0) {
-        registry.for_each_army_unit(index_, [&](Unit& unit) {
-            if (unit.destroyed()) return;
+        for (Unit* up : registry.econ_army_units(index_)) {
+            Unit& unit = *up;
+            if (unit.destroyed() || !unit.has_economy()) continue;
             auto& econ = unit.economy();
-            if (!econ.maintenance_active ||
-                econ.energy_maintenance_override <= 0.0) return;
-            if (g.of(0.0, econ.energy_maintenance_override) >= 1.0) return;
+            if (!econ.maintenance_active || econ.energy_maintenance_override <= 0.0) continue;
+            if (g.of(0.0, econ.energy_maintenance_override) >= 1.0) continue;
 
             bool stopped = disable_maintenance_intel(unit);
             stopped = turn_off_maintained_shield(unit, registry) || stopped;
             if (stopped) econ.maintenance_active = false;
-        });
+        }
     }
 
     // Moho's economy stats (the score reads them): totals produced and spent,
     // this tick's income and spending (Moho's are a tick's amounts, like its
     // other economy figures), and what full storage wasted.
-    stats_["Economy_TotalProduced_Mass"] += economy_.mass.income * dt;
-    stats_["Economy_TotalProduced_Energy"] += economy_.energy.income * dt;
-    stats_["Economy_TotalConsumed_Mass"] += consumed.mass;
-    stats_["Economy_TotalConsumed_Energy"] += consumed.energy;
-    stats_["Economy_Income_Mass"] = mass_income * dt;
-    stats_["Economy_Income_Energy"] = energy_income * dt;
-    stats_["Economy_Output_Mass"] = consumed.mass;
-    stats_["Economy_Output_Energy"] = consumed.energy;
-    stats_["Economy_Shared_Mass"] += shared.mass;
-    stats_["Economy_Shared_Energy"] += shared.energy;
-    stats_["Economy_AccumExcess_Mass"] += excess.mass;
-    stats_["Economy_AccumExcess_Energy"] += excess.energy;
-    stats_["Economy_Ratio_Mass"] = get_economy_stored_ratio("MASS");
-    stats_["Economy_Ratio_Energy"] = get_economy_stored_ratio("ENERGY");
-    stats_["Economy_Stored_Mass"] = economy_.mass.stored;
-    stats_["Economy_Stored_Energy"] = economy_.energy.stored;
-    stats_["Economy_MaxStorage_Mass"] = economy_.mass.max_storage;
-    stats_["Economy_MaxStorage_Energy"] = economy_.energy.max_storage;
-    f64& peak_mass = stats_["Economy_PeakStorage_Mass"];
+    ensure_cached_stats();
+    *cached_stats_.total_produced_mass += economy_.mass.income * dt;
+    *cached_stats_.total_produced_energy += economy_.energy.income * dt;
+    *cached_stats_.total_consumed_mass += consumed.mass;
+    *cached_stats_.total_consumed_energy += consumed.energy;
+    *cached_stats_.income_mass = mass_income * dt;
+    *cached_stats_.income_energy = energy_income * dt;
+    *cached_stats_.output_mass = consumed.mass;
+    *cached_stats_.output_energy = consumed.energy;
+    *cached_stats_.shared_mass += shared.mass;
+    *cached_stats_.shared_energy += shared.energy;
+    *cached_stats_.accum_excess_mass += excess.mass;
+    *cached_stats_.accum_excess_energy += excess.energy;
+    *cached_stats_.ratio_mass = get_economy_stored_ratio("MASS");
+    *cached_stats_.ratio_energy = get_economy_stored_ratio("ENERGY");
+    *cached_stats_.stored_mass = economy_.mass.stored;
+    *cached_stats_.stored_energy = economy_.energy.stored;
+    *cached_stats_.max_storage_mass = economy_.mass.max_storage;
+    *cached_stats_.max_storage_energy = economy_.energy.max_storage;
+    f64& peak_mass = *cached_stats_.peak_storage_mass;
     peak_mass = std::max(peak_mass, static_cast<f64>(economy_.mass.max_storage));
-    f64& peak_energy = stats_["Economy_PeakStorage_Energy"];
+    f64& peak_energy = *cached_stats_.peak_storage_energy;
     peak_energy = std::max(peak_energy, static_cast<f64>(economy_.energy.max_storage));
-    stats_["Economy_Reclaimed_Mass"] = economy_.mass.reclaimed;
-    stats_["Economy_Reclaimed_Energy"] = economy_.energy.reclaimed;
-    stats_["Economy_Trend_Mass"] = pending_mass - economy_.mass.requested;
-    stats_["Economy_Trend_Energy"] = pending_energy - economy_.energy.requested;
+    *cached_stats_.reclaimed_mass = economy_.mass.reclaimed;
+    *cached_stats_.reclaimed_energy = economy_.energy.reclaimed;
+    *cached_stats_.trend_mass = pending_mass - economy_.mass.requested;
+    *cached_stats_.trend_energy = pending_energy - economy_.energy.requested;
 }
 
 void ArmyBrain::add_blueprint_stat(const std::string& stat, const std::string& bp_id, f64 delta) {

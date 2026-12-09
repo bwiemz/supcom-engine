@@ -16,8 +16,10 @@
 #include "sim/weapon.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -77,7 +79,13 @@ void DecalSplatCache::clear() {
     generation = 0;
     last_sim = nullptr;
     last_tick = 0;
+    last_reload_epoch = 0;
+    last_change_seq = 0;
+    last_lookers = 0;
+    dead_count = 0;
     alive_scratch.clear();
+    tombstoned_ids.clear();
+    tracked_unsettled_ids.clear();
     pending_settled.clear();
 }
 
@@ -309,17 +317,22 @@ void capture_attached_emitter(const SimState& sim, const IEffect& fx, EffectReco
     r.beam_dir = beam_axis(*e, fx.bone_index());
 }
 
-/// Each army's recon of `u` (M215d): the sim's, the unit's layer, cloak,
-/// stealth and fields counted (M215g).
-void capture_recon(const SimState& sim, const Unit& u, EntityRecord& r) {
-    const auto* recon = sim.entity_recon(u.entity_id());
-    if (!recon) return;
+/// Each army's recon of `u` (M215d): read directly from `Unit`'s inline recon
+/// bitmasks (kept 100% synced with `SimState::prev_entity_vis_`, zero hash lookups).
+void capture_recon(const Unit& u, EntityRecord& r) {
     static_assert(SimState::MAX_VIS_ARMIES <= 32, "an army's recon is a bit of a u32");
-    for (u32 a = 0; a < SimState::MAX_VIS_ARMIES; ++a) {
-        const SimState::EntityVisSnapshot& f = (*recon)[a];
-        if (f.vision) r.los_now |= 1u << a;
-        if (f.any()) r.detected |= 1u << a;
+    u32 any_mask = u.recon_any_mask();
+    if (any_mask == 0) return;
+    r.detected = any_mask;
+    u32 los = 0;
+    while (any_mask != 0) {
+        const u32 a = static_cast<u32>(std::countr_zero(any_mask));
+        if ((u.recon_vis_bits(a) & SimState::kReconLOS) != 0) {
+            los |= (1u << a);
+        }
+        any_mask &= any_mask - 1u;
     }
+    r.los_now = los;
 }
 
 /// `r` as a new record. An entity's is plain memory (its names interned),
@@ -413,6 +426,15 @@ void capture_unit(const Unit& u, EntityRecord& r, SideLists& out) {
         if (count > 0) {
             r.bone_offset = offset;
             r.bone_count = count;
+            // W7-S1 hookup (Branch B exposes Unit::pose_serial()): auto-wires on merge,
+            // returning 0 standalone so UnitRenderer falls back to std::memcmp.
+            r.pose_version = [](const auto& unit) -> u32 {
+                if constexpr (requires { unit.pose_serial(); }) {
+                    return static_cast<u32>(unit.pose_serial());
+                } else {
+                    return 0u;
+                }
+            }(u);
         }
     }
 
@@ -912,7 +934,7 @@ void capture_world_impl(const SimState& sim, WorldSnapshot& out, i32 sight_army,
                 r.strategic_underlay = e.interned_strategic_underlay();
                 if (e.is_unit()) {
                     capture_unit(static_cast<const Unit&>(e), r, side);
-                    capture_recon(sim, static_cast<const Unit&>(e), r);
+                    capture_recon(static_cast<const Unit&>(e), r);
                 }
                 if (e.is_shield()) {
                     const auto& s = static_cast<const Shield&>(e);
@@ -1005,7 +1027,8 @@ void capture_world_impl(const SimState& sim, WorldSnapshot& out, i32 sight_army,
 
     {
         PROFILE_ZONE("Capture::effects");
-        const auto& all_effects = sim.effect_registry().all();
+        const IEffectRegistry& reg = sim.effect_registry();
+        const auto& non_decals = reg.non_decal_effects();
         std::vector<const IEffect*>& dynamic_fx = sc.dynamic_effects;
         dynamic_fx.clear();
 
@@ -1017,6 +1040,21 @@ void capture_world_impl(const SimState& sim, WorldSnapshot& out, i32 sight_army,
             decal_cache->last_sim = &sim;
             decal_cache->last_tick = sim.tick_count();
 
+            // Non-decal effects live in their own swap-and-pop list; collect live
+            // entries and sort by ascending id so ParticleSystem's splitmix64 RNG
+            // sequence stays 100% bit-exact across ticks.
+            dynamic_fx.reserve(non_decals.size());
+            for (const IEffect* fx : non_decals) {
+                if (!fx || fx->destroyed()) continue;
+                dynamic_fx.push_back(fx);
+            }
+            if (!std::is_sorted(
+                    dynamic_fx.begin(), dynamic_fx.end(),
+                    [](const IEffect* a, const IEffect* b) { return a->id() < b->id(); })) {
+                std::sort(dynamic_fx.begin(), dynamic_fx.end(),
+                          [](const IEffect* a, const IEffect* b) { return a->id() < b->id(); });
+            }
+
             u32 lookers = 0;
             for (size_t i = 0; i < sim.army_count() && i < 32; ++i) {
                 const ArmyBrain* brain = sim.army_at(i);
@@ -1025,46 +1063,116 @@ void capture_world_impl(const SimState& sim, WorldSnapshot& out, i32 sight_army,
             const u32 next_tick = sim.tick_count() + 1;
             const DecalSplatTable* cur_table = decal_cache->table.get();
             const size_t table_n = cur_table ? cur_table->entries.size() : 0;
-            decal_cache->alive_scratch.assign(table_n, 0);
             decal_cache->pending_settled.clear();
 
-            for (const IEffect* fx : all_effects) {
-                if (!fx || fx->destroyed()) continue;
-                const auto& dec = fx->decal();
-                if (!dec) {
-                    dynamic_fx.push_back(fx);
-                    continue;
-                }
-                u32 slot = 0;
-                if (cur_table && decal_cache->find_slot(fx->id(), slot)) {
-                    const DecalRecord& rec = cur_table->entries[slot];
-                    if (rec.decal.get() == dec.get() && rec.seen_by == fx->seen_by()) {
-                        decal_cache->alive_scratch[slot] = 1;
-                        continue;
+            const bool can_delta = cur_table != nullptr &&
+                                   decal_cache->last_reload_epoch == reg.decal_reload_epoch() &&
+                                   decal_cache->last_lookers == lookers &&
+                                   reg.has_decal_changes_since(decal_cache->last_change_seq);
+
+            if (can_delta) {
+                // O(decal_deltas + unsettled): apply only decal additions, mutations,
+                // and removals recorded since last_change_seq.
+                for (const IEffectRegistry::DecalChange& ch :
+                     reg.decal_changes_since(decal_cache->last_change_seq)) {
+                    u32 slot = 0;
+                    if (ch.removed) {
+                        if (decal_cache->find_slot(ch.id, slot) &&
+                            decal_cache->alive_scratch[slot] != 0) {
+                            decal_cache->alive_scratch[slot] = 0;
+                            ++decal_cache->dead_count;
+                            decal_cache->tombstoned_ids.push_back(ch.id);
+                        }
+                    } else {
+                        decal_cache->tracked_unsettled_ids.push_back(ch.id);
+                        if (decal_cache->find_slot(ch.id, slot) &&
+                            decal_cache->alive_scratch[slot] != 0) {
+                            const IEffect* fx = reg.find(ch.id);
+                            const DecalRecord& rec = cur_table->entries[slot];
+                            if (!fx || !fx->decal() || rec.decal.get() != fx->decal().get() ||
+                                rec.seen_by != fx->seen_by()) {
+                                decal_cache->alive_scratch[slot] = 0;
+                                ++decal_cache->dead_count;
+                                decal_cache->tombstoned_ids.push_back(ch.id);
+                            }
+                        }
                     }
-                    // Synthetic seen_by or spec mutation on a previously settled id:
-                    // leave slot unmarked (tombstoned) and emit in unsettled overlay.
                 }
-                const bool settled = decal_sight_settled(*dec, fx->seen_by(), fx->created_tick(),
-                                                         next_tick, lookers);
-                if (settled) {
-                    decal_cache->pending_settled.push_back({fx->id(), dec, fx->seen_by()});
-                } else {
-                    out.unsettled_decals.push_back({fx->id(), dec, fx->seen_by()});
+
+                auto& tracked = decal_cache->tracked_unsettled_ids;
+                if (tracked.size() > 1) {
+                    std::sort(tracked.begin(), tracked.end());
+                    tracked.erase(std::unique(tracked.begin(), tracked.end()), tracked.end());
+                }
+                size_t keep_n = 0;
+                for (const u32 id : tracked) {
+                    const IEffect* fx = reg.find(id);
+                    if (!fx || fx->destroyed()) continue;
+                    const auto& dec = fx->decal();
+                    if (!dec) continue;
+                    u32 slot = 0;
+                    if (decal_cache->find_slot(id, slot) && decal_cache->alive_scratch[slot] != 0) {
+                        const DecalRecord& rec = cur_table->entries[slot];
+                        if (rec.decal.get() == dec.get() && rec.seen_by == fx->seen_by()) {
+                            continue;
+                        }
+                        decal_cache->alive_scratch[slot] = 0;
+                        ++decal_cache->dead_count;
+                        decal_cache->tombstoned_ids.push_back(id);
+                    }
+                    const bool settled = decal_sight_settled(
+                        *dec, fx->seen_by(), fx->created_tick(), next_tick, lookers);
+                    if (settled) {
+                        decal_cache->pending_settled.push_back({id, dec, fx->seen_by()});
+                    } else {
+                        out.unsettled_decals.push_back({id, dec, fx->seen_by()});
+                    }
+                    tracked[keep_n++] = id;
+                }
+                tracked.resize(keep_n);
+            } else {
+                // Full decal resync (first tick, StateIO::load, lookers change, or log wrap):
+                // scans only decal_effects_, never non-decals.
+                decal_cache->alive_scratch.assign(table_n, 0);
+                decal_cache->tombstoned_ids.clear();
+                decal_cache->tracked_unsettled_ids.clear();
+                for (const IEffect* fx : reg.decal_effects()) {
+                    if (!fx || fx->destroyed()) continue;
+                    const auto& dec = fx->decal();
+                    if (!dec) continue;
+                    u32 slot = 0;
+                    if (cur_table && decal_cache->find_slot(fx->id(), slot)) {
+                        const DecalRecord& rec = cur_table->entries[slot];
+                        if (rec.decal.get() == dec.get() && rec.seen_by == fx->seen_by()) {
+                            decal_cache->alive_scratch[slot] = 1;
+                            continue;
+                        }
+                    }
+                    const bool settled = decal_sight_settled(
+                        *dec, fx->seen_by(), fx->created_tick(), next_tick, lookers);
+                    if (settled) {
+                        decal_cache->pending_settled.push_back({fx->id(), dec, fx->seen_by()});
+                    } else {
+                        out.unsettled_decals.push_back({fx->id(), dec, fx->seen_by()});
+                    }
+                    decal_cache->tracked_unsettled_ids.push_back(fx->id());
+                }
+                decal_cache->dead_count = 0;
+                for (size_t i = 0; i < table_n; ++i) {
+                    if (decal_cache->alive_scratch[i] == 0) {
+                        ++decal_cache->dead_count;
+                        decal_cache->tombstoned_ids.push_back(cur_table->entries[i].id);
+                    }
                 }
             }
 
-            size_t dead_count = 0;
-            for (size_t i = 0; i < table_n; ++i) {
-                if (decal_cache->alive_scratch[i] == 0) ++dead_count;
-            }
-            const bool rebuild =
-                (!cur_table && !decal_cache->pending_settled.empty()) ||
-                (dead_count + decal_cache->pending_settled.size() >= kDecalCompactThreshold);
+            const bool rebuild = (!cur_table && !decal_cache->pending_settled.empty()) ||
+                                 (decal_cache->dead_count + decal_cache->pending_settled.size() >=
+                                  kDecalCompactThreshold);
             if (rebuild) {
                 auto next_table = std::make_shared<DecalSplatTable>();
                 next_table->generation = ++decal_cache->generation;
-                next_table->entries.reserve(table_n - dead_count +
+                next_table->entries.reserve(table_n - decal_cache->dead_count +
                                             decal_cache->pending_settled.size());
                 if (cur_table) {
                     for (size_t i = 0; i < table_n; ++i) {
@@ -1085,16 +1193,25 @@ void capture_world_impl(const SimState& sim, WorldSnapshot& out, i32 sight_army,
                 }
                 decal_cache->table = std::move(next_table);
                 decal_cache->rebuild_index();
+                decal_cache->alive_scratch.assign(decal_cache->table->entries.size(), 1);
+                decal_cache->dead_count = 0;
+                decal_cache->tombstoned_ids.clear();
+                // Retain only still-unsettled ids; pending_settled are now in table.
+                decal_cache->tracked_unsettled_ids.clear();
+                decal_cache->tracked_unsettled_ids.reserve(out.unsettled_decals.size());
+                for (const DecalRecord& rec : out.unsettled_decals) {
+                    decal_cache->tracked_unsettled_ids.push_back(rec.id);
+                }
                 out.decal_table = decal_cache->table;
             } else {
                 out.decal_table = decal_cache->table;
-                if (dead_count > 0 && cur_table) {
-                    out.decal_tombstones.reserve(dead_count);
-                    for (size_t i = 0; i < table_n; ++i) {
-                        if (decal_cache->alive_scratch[i] == 0) {
-                            out.decal_tombstones.push_back(cur_table->entries[i].id);
-                        }
+                if (!decal_cache->tombstoned_ids.empty()) {
+                    if (!std::is_sorted(decal_cache->tombstoned_ids.begin(),
+                                        decal_cache->tombstoned_ids.end())) {
+                        std::sort(decal_cache->tombstoned_ids.begin(),
+                                  decal_cache->tombstoned_ids.end());
                     }
+                    out.decal_tombstones = decal_cache->tombstoned_ids;
                 }
                 // Newly settled decals waiting for the next batch compaction ride
                 // in unsettled_decals so they render immediately on this tick.
@@ -1111,11 +1228,25 @@ void capture_world_impl(const SimState& sim, WorldSnapshot& out, i32 sight_army,
                 std::sort(out.unsettled_decals.begin(), out.unsettled_decals.end(),
                           [](const DecalRecord& a, const DecalRecord& b) { return a.id < b.id; });
             }
+            decal_cache->last_reload_epoch = reg.decal_reload_epoch();
+            decal_cache->last_change_seq = reg.decal_change_seq();
+            decal_cache->last_lookers = lookers;
         } else {
-            dynamic_fx.reserve(all_effects.size());
-            for (const IEffect* fx : all_effects) {
+            const auto& decals = reg.decal_effects();
+            dynamic_fx.reserve(non_decals.size() + decals.size());
+            for (const IEffect* fx : non_decals) {
                 if (!fx || fx->destroyed()) continue;
                 dynamic_fx.push_back(fx);
+            }
+            for (const IEffect* fx : decals) {
+                if (!fx || fx->destroyed()) continue;
+                dynamic_fx.push_back(fx);
+            }
+            if (!std::is_sorted(
+                    dynamic_fx.begin(), dynamic_fx.end(),
+                    [](const IEffect* a, const IEffect* b) { return a->id() < b->id(); })) {
+                std::sort(dynamic_fx.begin(), dynamic_fx.end(),
+                          [](const IEffect* a, const IEffect* b) { return a->id() < b->id(); });
             }
         }
 

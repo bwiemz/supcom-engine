@@ -93,7 +93,7 @@ static bool lookup_blueprint_audio(lua_State* L, const sim::Entity* e,
                                    int sound_arg) {
     if (lua_type(L, sound_arg) != LUA_TSTRING) return false;
     if (!push_entity_blueprint(L, e)) return false;
-    lua_pushstring(L, "Audio");
+    lua_pushhostkey(L, LUA_HOSTKEY_AUDIO, "Audio");
     lua_rawget(L, -2);
     if (!lua_istable(L, -1)) { lua_pop(L, 2); return false; }
     lua_pushvalue(L, sound_arg);
@@ -145,6 +145,20 @@ static int unit_PlayUnitAmbientSound(lua_State* L) {
     }
     if (!lookup_blueprint_audio(L, e, 2)) { lua_pushboolean(L, 0); return 1; }
 
+    const char* bank_p = nullptr;
+    const char* cue_p = nullptr;
+    const char* lod_p = nullptr;
+    size_t bank_len = 0, cue_len = 0, lod_len = 0;
+    if (lua_read_sound_table(L, lua_gettop(L), &bank_p, &bank_len, &cue_p, &cue_len, &lod_p,
+                             &lod_len)) {
+        std::string bank(bank_p, bank_len);
+        std::string cue(cue_p, cue_len);
+        std::string lod = (lod_p && lod_len > 0) ? std::string(lod_p, lod_len) : std::string{};
+        lua_pop(L, 3);
+        e->set_ambient_sound(name, std::move(bank), std::move(cue), std::move(lod));
+        lua_pushboolean(L, 1);
+        return 1;
+    }
     std::string bank, cue, lod;
     const bool ok = extract_sound_table(L, lua_gettop(L), bank, cue, &lod);
     lua_pop(L, 3);
@@ -157,7 +171,7 @@ static int unit_PlayUnitAmbientSound(lua_State* L) {
 /// them without a name)
 static int unit_StopUnitAmbientSound(lua_State* L) {
     auto* e = check_entity(L);
-    if (e && !e->destroyed()) {
+    if (e && !e->destroyed() && !e->ambient_sounds().empty()) {
         if (lua_type(L, 2) == LUA_TSTRING) e->set_ambient_sound(lua_tostring(L, 2), {}, {});
         else e->clear_ambient_sounds();
     }
@@ -205,48 +219,19 @@ static int unit_GetCurrentLayer(lua_State* L) {
         lua_pushhostkey(L, LUA_HOSTKEY_LAYER_LAND, "Land");
         return 1;
     }
-    const std::string& layer = u->layer();
-    if (!layer.empty()) {
-        switch (layer[0]) {
-        case 'L':
-            if (layer == "Land") {
-                lua_pushhostkey(L, LUA_HOSTKEY_LAYER_LAND, "Land");
-                return 1;
-            }
-            break;
-        case 'A':
-            if (layer == "Air") {
-                lua_pushhostkey(L, LUA_HOSTKEY_LAYER_AIR, "Air");
-                return 1;
-            }
-            break;
-        case 'W':
-            if (layer == "Water") {
-                lua_pushhostkey(L, LUA_HOSTKEY_LAYER_WATER, "Water");
-                return 1;
-            }
-            break;
-        case 'S':
-            if (layer == "Seabed") {
-                lua_pushhostkey(L, LUA_HOSTKEY_LAYER_SEABED, "Seabed");
-                return 1;
-            }
-            if (layer == "Sub") {
-                lua_pushhostkey(L, LUA_HOSTKEY_LAYER_SUB, "Sub");
-                return 1;
-            }
-            break;
-        case 'O':
-            if (layer == "Orbit") {
-                lua_pushhostkey(L, LUA_HOSTKEY_LAYER_ORBIT, "Orbit");
-                return 1;
-            }
-            break;
-        default: break;
-        }
+    switch (u->layer_enum()) {
+    case sim::UnitLayer::Land: lua_pushhostkey(L, LUA_HOSTKEY_LAYER_LAND, "Land"); return 1;
+    case sim::UnitLayer::Air: lua_pushhostkey(L, LUA_HOSTKEY_LAYER_AIR, "Air"); return 1;
+    case sim::UnitLayer::Water: lua_pushhostkey(L, LUA_HOSTKEY_LAYER_WATER, "Water"); return 1;
+    case sim::UnitLayer::Seabed: lua_pushhostkey(L, LUA_HOSTKEY_LAYER_SEABED, "Seabed"); return 1;
+    case sim::UnitLayer::Sub: lua_pushhostkey(L, LUA_HOSTKEY_LAYER_SUB, "Sub"); return 1;
+    case sim::UnitLayer::Orbit: lua_pushhostkey(L, LUA_HOSTKEY_LAYER_ORBIT, "Orbit"); return 1;
+    default: {
+        const std::string& layer = u->layer();
+        lua_pushlstring(L, layer.data(), layer.size());
+        return 1;
     }
-    lua_pushlstring(L, layer.data(), layer.size());
-    return 1;
+    }
 }
 
 static int unit_IsBeingBuilt(lua_State* L) {
@@ -907,32 +892,34 @@ static int unit_SetStrategicUnderlay(lua_State* L) {
     return 0;
 }
 
-// unit:GetWeapon(index) — 1-based Lua index → 0-based C++
-static int unit_GetWeapon(lua_State* L) {
-    auto* unit = check_unit(L);
-    if (!unit) { lua_pushnil(L); return 1; }
-
-    i32 idx = static_cast<i32>(luaL_checknumber(L, 2)) - 1; // 1→0-based
-    auto* weapon = unit->get_weapon(idx);
-    if (!weapon) { lua_pushnil(L); return 1; }
+/// Push (creating if needed) the Lua table for `unit`'s 0-based weapon `idx`.
+/// When `unit_tbl > 0`, uses that stack slot directly as the unit table instead
+/// of fetching `registry[unit->lua_table_ref()]`. Returns false (pushing nothing)
+/// when `idx` is out of range.
+bool push_unit_weapon_fast(lua_State* L, sim::Unit* unit, int unit_tbl, i32 idx) {
+    auto* weapon = unit ? unit->get_weapon(idx) : nullptr;
+    if (!weapon) return false;
 
     // If weapon already has a Lua table, return it
     if (weapon->lua_table_ref >= 0) {
+        if (lua_push_reg_table_fast(L, weapon->lua_table_ref)) {
+            return true;
+        }
         lua_rawgeti(L, LUA_REGISTRYINDEX, weapon->lua_table_ref);
-        return 1;
+        return true;
     }
 
-    // Create weapon Lua table: {_c_object = weapon*, _c_unit = unit*, Label = "..."}
-    lua_newtable(L);
-    lua_pushstring(L, "_c_object");
+    // Create pre-sized weapon Lua table: {_c_object, _c_unit, Label, unit, ...}
+    lua_createtable(L, 0, 8);
+    sim::push_key(L, sim::LuaKey::CObject);
     lua_pushlightuserdata(L, weapon);
     lua_rawset(L, -3);
-    lua_pushstring(L, "_c_unit");
+    sim::push_key(L, sim::LuaKey::CUnit);
     lua_pushlightuserdata(L, unit);
     lua_rawset(L, -3);
     // FA accesses weapon.Label (property, not method) in Unit.OnCreate line 299
-    lua_pushstring(L, "Label");
-    lua_pushstring(L, weapon->label.c_str());
+    lua_pushhostkey(L, LUA_HOSTKEY_LABEL, "Label");
+    lua_pushlstring(L, weapon->label.data(), weapon->label.size());
     lua_rawset(L, -3);
 
     // Class: the unit's weapon class for this label (unit:GetWeaponClass,
@@ -943,18 +930,23 @@ static int unit_GetWeapon(lua_State* L) {
     const int wtable = lua_gettop(L);
     bool classed = false;
     if (unit->lua_table_ref() >= 0) {
-        lua_rawgeti(L, LUA_REGISTRYINDEX, unit->lua_table_ref());
-        const int utable = lua_gettop(L);
-        lua_pushstring(L, "GetWeaponClass");
+        int utable = unit_tbl;
+        if (utable <= 0) {
+            if (!lua_push_reg_table_fast(L, unit->lua_table_ref())) {
+                lua_rawgeti(L, LUA_REGISTRYINDEX, unit->lua_table_ref());
+            }
+            utable = lua_gettop(L);
+        }
+        lua_pushhostkey(L, LUA_HOSTKEY_GETWEAPONCLASS, "GetWeaponClass");
         lua_gettable(L, utable);
         if (lua_isfunction(L, -1)) {
             lua_pushvalue(L, utable);
-            lua_pushstring(L, weapon->label.c_str());
+            lua_pushlstring(L, weapon->label.data(), weapon->label.size());
             if (lua_pcall(L, 2, 1, 0) != 0) {
                 sim::log_script_warning(unit, "GetWeaponClass", lua_tostring(L, -1));
             } else if (lua_istable(L, -1)) {
                 lua_setmetatable(L, wtable);
-                lua_pushstring(L, "unit");
+                lua_pushhostkey(L, LUA_HOSTKEY_UNIT_FIELD, "unit");
                 lua_pushvalue(L, utable);
                 lua_rawset(L, wtable);
                 classed = true;
@@ -965,7 +957,7 @@ static int unit_GetWeapon(lua_State* L) {
 
     // Otherwise the shared engine-methods metatable.
     if (!classed) {
-        lua_pushstring(L, "__osc_weapon_mt");
+        lua_pushhostkey(L, LUA_HOSTKEY_OSC_WEAPON_MT, "__osc_weapon_mt");
         lua_rawget(L, LUA_REGISTRYINDEX);
         if (!lua_istable(L, -1)) {
             lua_pop(L, 1);
@@ -994,7 +986,7 @@ static int unit_GetWeapon(lua_State* L) {
             }
             lua_pop(L, 1);
             // Cache in registry
-            lua_pushstring(L, "__osc_weapon_mt");
+            lua_pushhostkey(L, LUA_HOSTKEY_OSC_WEAPON_MT, "__osc_weapon_mt");
             lua_pushvalue(L, mt_idx);
             lua_rawset(L, LUA_REGISTRYINDEX);
         }
@@ -1003,10 +995,28 @@ static int unit_GetWeapon(lua_State* L) {
 
     // Store Lua table ref on the weapon
     lua_pushvalue(L, -1);
-    weapon->lua_table_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    weapon->lua_table_ref = lua_ref_fast(L);
     weapon->script_class = classed;
+    return true;
+}
 
+// unit:GetWeapon(index) — 1-based Lua index → 0-based C++
+static int unit_GetWeapon(lua_State* L) {
+    auto* unit = check_unit(L);
+    if (!unit) { lua_pushnil(L); return 1; }
+
+    const i32 idx = static_cast<i32>(luaL_checknumber(L, 2)) - 1; // 1→0-based
+    if (!push_unit_weapon_fast(L, unit, 0, idx)) {
+        lua_pushnil(L);
+    }
     return 1;
+}
+
+bool is_stock_get_weapon_count(lua_CFunction fn) {
+    return fn == unit_GetWeaponCount;
+}
+bool is_stock_get_weapon(lua_CFunction fn) {
+    return fn == unit_GetWeapon;
 }
 
 // ====================================================================
@@ -1336,12 +1346,16 @@ static int unit_RemoveSpecifiedEnhancement(lua_State* L) {
 // a unit of no army, which no economy grants, works in full
 static int unit_GetResourceConsumed(lua_State* L) {
     auto* u = check_unit(L);
+    if (!u) {
+        lua_pushnumber(L, 0.0);
+        return 1;
+    }
     auto* sim = get_sim(L);
-    if (u && (!sim || !sim->get_army(u->army()))) {
+    if (!sim || !sim->get_army(u->army())) {
         lua_pushnumber(L, 1.0);
         return 1;
     }
-    lua_pushnumber(L, u ? u->economy().resource_consumed : 0.0);
+    lua_pushnumber(L, u->economy().resource_consumed);
     return 1;
 }
 

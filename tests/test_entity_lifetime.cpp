@@ -6,6 +6,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include "core/worker_pool.hpp"
 #include "map/heightmap.hpp"
 #include "map/pathfinding_grid.hpp"
 #include "map/terrain.hpp"
@@ -712,13 +713,14 @@ TEST_CASE("ProjectilePool keeps pointers stable across slabs and defers reuse un
 
 TEST_CASE("Unit hot/cold lazy sidecars and pooled Projectiles round-trip through StateIO",
           "[lifetime][savegame]") {
-    // Verify sizeof(Unit) reflects hot/cold splitting (down from 5,312 B to 4,256 B with
-    // libstdc++ after Wave 6 inline caches). MSVC's standard-library members are larger, so its
-    // Unit is ~4,400-4,432 B; each budget keeps comfortable headroom (88 B on libstdc++).
+    // Verify sizeof(Unit) reflects hot/cold splitting (down from 5,312 B -> 4,256 B -> 3,088 B
+    // with libstdc++ after Wave 7 Entity/Navigator/Unit cold sidecars and CategoryBits-only
+    // categories). MSVC's standard-library members are larger, so its Unit is ~3,232-3,256 B;
+    // each budget keeps comfortable headroom (88 B on libstdc++).
 #if defined(_MSC_VER)
-    CHECK(sizeof(Unit) <= 4512);
+    CHECK(sizeof(Unit) <= 3344);
 #else
-    CHECK(sizeof(Unit) <= 4344);
+    CHECK(sizeof(Unit) <= 3176);
 #endif
 
     LuaGuard g1;
@@ -744,6 +746,10 @@ TEST_CASE("Unit hot/cold lazy sidecars and pooled Projectiles round-trip through
     CHECK(u_def->adjacent_unit_ids().empty());
     CHECK(u_def->air_facing().x == 0.0f);
     CHECK(u_def->recoil_impulse().x == 0.0f);
+    CHECK_FALSE(u_def->has_economy());
+    CHECK(u_def->economy_ro().resource_consumed == 0.0);
+    CHECK(u_def->cargo_ids().empty());
+    CHECK(u_def->vert_event() == "Top");
     const osc::sim::EntityId def_id = sim.entity_registry().register_entity(std::move(u_def));
 
     // Fully populated cold-sidecar unit.
@@ -751,6 +757,15 @@ TEST_CASE("Unit hot/cold lazy sidecars and pooled Projectiles round-trip through
     u_full->set_army(0);
     u_full->set_position({24.0f, 0.0f, 24.0f});
     u_full->set_armor_type("Commander");
+    u_full->add_category("MOBILE");
+    u_full->add_category("TECH3");
+    // Lazy UnitEconomy
+    u_full->economy().production_mass = 12.5;
+    u_full->economy().production_active = true;
+    // TransportCold
+    u_full->add_cargo(def_id);
+    // VertEvent
+    u_full->set_vert_event("Hover", nullptr);
     // SiloCold
     u_full->give_nuke_silo_ammo(2);
     u_full->give_tactical_silo_ammo(5);
@@ -776,6 +791,12 @@ TEST_CASE("Unit hot/cold lazy sidecars and pooled Projectiles round-trip through
     // AirFlightCold
     u_full->set_air_velocity({3.0f, 0.0f, -2.0f});
     u_full->set_air_facing({1.0f, 0.0f, 0.0f});
+    {
+        osc::sim::AirCombatRules acr;
+        acr.winged = true;
+        acr.engage_distance = 65.0f;
+        u_full->set_air_combat_rules(acr);
+    }
     // MotionFxCold
     u_full->set_roll_physics(0.75f, 0.35f);
     u_full->add_recoil_impulse({1.0f, 0.0f, 2.0f});
@@ -815,10 +836,22 @@ TEST_CASE("Unit hot/cold lazy sidecars and pooled Projectiles round-trip through
     CHECK(r_def->nuke_silo_ammo() == 0);
     CHECK(r_def->enhancements().empty());
     CHECK(r_def->stats().empty());
+    CHECK_FALSE(r_def->has_economy());
+    CHECK(r_def->vert_event() == "Top");
 
     const auto* r_full = dynamic_cast<const Unit*>(restored.entity_registry().find(full_id));
     REQUIRE(r_full != nullptr);
     CHECK(r_full->armor_type() == "Commander");
+    CHECK(r_full->has_category("MOBILE"));
+    CHECK(r_full->has_category("TECH3"));
+    CHECK(r_full->categories().count("TECH3") == 1);
+    CHECK(r_full->has_economy());
+    CHECK(r_full->economy_ro().production_mass == 12.5);
+    CHECK(r_full->economy_ro().production_active);
+    CHECK(r_full->cargo_ids() == std::vector<osc::sim::EntityId>{def_id});
+    CHECK(r_full->vert_event() == "Hover");
+    CHECK(r_full->air_combat_rules().winged);
+    CHECK(r_full->air_combat_rules().engage_distance == 65.0f);
     CHECK(r_full->nuke_silo_ammo() == 2);
     CHECK(r_full->tactical_silo_ammo() == 5);
     CHECK(r_full->silo_build_count(true) == 1);
@@ -847,4 +880,168 @@ TEST_CASE("Unit hot/cold lazy sidecars and pooled Projectiles round-trip through
         CHECK(rp->velocity.x == 2.0f);
         CHECK(rp->damage_amount == 125.0f + static_cast<osc::f32>(i));
     }
+}
+
+TEST_CASE("W7-S2 parallel unit prepass, kinematics, and pure manipulators match forced-serial",
+          "[lifetime][pool][wave7]") {
+    struct PoolRestore {
+        ~PoolRestore() { osc::WorkerPool::instance().set_enabled(true); }
+    } restore;
+    osc::WorkerPool::instance().set_enabled(true);
+
+    // Shared bone skeleton (root, turret yaw, barrel pitch, spinner) for Aim/Rotate/Slide tests.
+    osc::sim::BoneData bd;
+    bd.bones.resize(4);
+    bd.bones[0].name = "root";
+    bd.bones[0].parent_index = -1;
+    bd.bones[1].name = "yaw";
+    bd.bones[1].parent_index = 0;
+    bd.bones[1].local_position = {0.0f, 1.0f, 0.0f};
+    bd.bones[1].world_position = {0.0f, 1.0f, 0.0f};
+    bd.bones[2].name = "pitch";
+    bd.bones[2].parent_index = 1;
+    bd.bones[2].local_position = {0.0f, 0.5f, 1.0f};
+    bd.bones[2].world_position = {0.0f, 1.5f, 1.0f};
+    bd.bones[3].name = "spinner";
+    bd.bones[3].parent_index = 0;
+    bd.bones[3].local_position = {0.0f, 2.0f, 0.0f};
+    bd.bones[3].world_position = {0.0f, 2.0f, 0.0f};
+
+    const auto run_sim = [&](bool force_serial) {
+        LuaGuard g;
+        SimState sim(g.L, nullptr);
+        sim.set_force_serial_units(force_serial);
+        // Sloped heightmap so ground_stance/snap_stance and air track_lift_ground vary spatially.
+        std::vector<osc::u16> heights(257 * 257, 1000);
+        for (size_t z = 0; z < 257; ++z) {
+            for (size_t x = 0; x < 257; ++x) {
+                heights[z * 257 + x] = static_cast<osc::u16>(1000 + ((x * 5 + z * 3) % 400));
+            }
+        }
+        osc::map::Heightmap hm(256, 256, 1.0f / 128.0f, std::move(heights));
+        sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 10.0f, true));
+        sim.build_pathfinding_grid();
+        sim.add_army("ARMY_1", "ARMY_1");
+        sim.add_army("ARMY_2", "ARMY_2");
+        sim.set_fog_of_war("none");
+        sim.set_victory_condition("sandbox");
+
+        // Props along the path of moving units to exercise prop broadphase/OBB hits & misses.
+        for (int i = 0; i < 8; ++i) {
+            auto prop = std::make_unique<osc::sim::Prop>();
+            prop->set_position({45.0f + static_cast<osc::f32>(i) * 16.0f, 10.0f, 40.0f});
+            prop->set_collision_shape(
+                {osc::sim::CollisionShapeType::BOX, 0.0f, 1.0f, 0.0f, 1.5f, 1.5f, 1.5f});
+            sim.entity_registry().register_entity(std::move(prop));
+        }
+
+        // Raised-platform structure.
+        {
+            auto plat = std::make_unique<Unit>();
+            plat->set_army(0);
+            plat->set_motion_type("RULEUMT_None");
+            plat->set_position({80.0f, 10.0f, 80.0f});
+            plat->set_collision_shape(
+                {osc::sim::CollisionShapeType::BOX, 0.0f, 1.0f, 0.0f, 6.0f, 2.0f, 6.0f});
+            plat->set_raised_platforms(
+                {-4.0f, -4.0f, 1.5f, 4.0f, -4.0f, 1.5f, -4.0f, 4.0f, 1.5f, 4.0f, 4.0f, 1.5f});
+            sim.entity_registry().register_entity(std::move(plat));
+        }
+
+        // 64 active units (> kUnitParallelThreshold = 32): ground coasting, surface-collision,
+        // flying aircraft, seabed unit (excluded from deferred manips), plus pure Rotate/Slide/Aim
+        // manipulators and an attached child shield on unit 0.
+        std::vector<Unit*> units;
+        for (int i = 0; i < 64; ++i) {
+            auto u = std::make_unique<Unit>();
+            u->set_army(i % 2);
+            u->set_bone_data(&bd);
+            u->set_size_xz(1.5f, 1.5f);
+            u->set_size_y(1.2f);
+            u->set_max_health(200.0f);
+            u->set_health(200.0f);
+            u->set_collision_shape(
+                {osc::sim::CollisionShapeType::BOX, 0.0f, 0.6f, 0.0f, 1.5f, 1.2f, 1.5f});
+            const int row = i / 16;
+            const osc::f32 x = 40.0f + static_cast<osc::f32>(i % 16) * 10.0f;
+            const osc::f32 z = 40.0f + static_cast<osc::f32>(row) * 18.0f;
+            if (i < 16) {
+                u->set_motion_type("RULEUMT_Air");
+                u->set_layer("Air");
+                u->set_air_class(true);
+                u->set_max_airspeed(18.0f);
+                u->set_position({x, 28.0f, z});
+            } else {
+                u->set_motion_type(i == 16 ? "RULEUMT_Amphibious" : "RULEUMT_Land");
+                u->set_layer(i == 16 ? "Seabed" : "Land");
+                u->set_max_speed(4.0f);
+                osc::sim::Unit::Drive d{};
+                d.max_accel = 3.0f;
+                d.max_brake = 2.0f;
+                u->set_drive(d);
+                u->set_position({x, 12.0f, z});
+                u->set_surface_collision(true);
+                if (i % 2 == 0) {
+                    u->add_impulse({0.25f, 0.0f, 0.1f}, false);
+                }
+            }
+
+            // Pure manipulators: Rotate + Slide + Aim (non-builder-arm).
+            auto rot = std::make_unique<osc::sim::RotateManipulator>();
+            rot->set_bone_index(3);
+            rot->set_axis('y');
+            rot->set_speed(120.0f);
+            rot->set_target_speed(120.0f);
+            u->add_manipulator(std::move(rot));
+
+            auto slide = std::make_unique<osc::sim::SlideManipulator>();
+            slide->set_bone_index(2);
+            slide->set_goal(0.0f, 0.25f, 0.5f);
+            slide->set_speed(2.0f);
+            u->add_manipulator(std::move(slide));
+
+            if (i % 3 == 0) {
+                auto aim = std::make_unique<osc::sim::AimManipulator>();
+                aim->set_yaw_bone(1);
+                aim->set_pitch_bone(2);
+                aim->set_firing_arc(-180.0f, 180.0f, 90.0f, -45.0f, 45.0f, 90.0f);
+                aim->set_target({120.0f, 15.0f, 120.0f}, 0.1f);
+                u->add_manipulator(std::move(aim));
+            }
+
+            auto* raw = u.get();
+            sim.entity_registry().register_entity(std::move(u));
+            units.push_back(raw);
+        }
+
+        // Attached child following unit[20]'s spinner bone (verifies on-demand parent flush).
+        auto child = std::make_unique<osc::sim::Shield>();
+        auto* child_raw = child.get();
+        sim.entity_registry().register_entity(std::move(child));
+        child_raw->set_parent(units[20]->entity_id(), 3);
+
+        sim.entity_registry().advance_coords();
+        std::vector<osc::u32> checksums;
+        for (int t = 0; t < 15; ++t) {
+            sim.tick();
+            checksums.push_back(sim.beat_checksum().total());
+        }
+        std::vector<osc::u32> pose_bits;
+        for (Unit* u : units) {
+            const auto wp = u->bone_world_position(2);
+            pose_bits.push_back(std::bit_cast<osc::u32>(wp.x));
+            pose_bits.push_back(std::bit_cast<osc::u32>(wp.y));
+            pose_bits.push_back(std::bit_cast<osc::u32>(wp.z));
+        }
+        const auto cp = child_raw->position();
+        pose_bits.push_back(std::bit_cast<osc::u32>(cp.x));
+        pose_bits.push_back(std::bit_cast<osc::u32>(cp.y));
+        pose_bits.push_back(std::bit_cast<osc::u32>(cp.z));
+        return std::tuple{std::move(checksums), std::move(pose_bits)};
+    };
+
+    const auto [s_csums, s_poses] = run_sim(true);
+    const auto [p_csums, p_poses] = run_sim(false);
+    CHECK(p_csums == s_csums);
+    CHECK(p_poses == s_poses);
 }

@@ -183,6 +183,8 @@ struct EntityRecord {
     Scroll scroll_start, scroll_end;
     u32 bone_offset = 0;  ///< into WorldSnapshot::bones
     u32 bone_count = 0;   ///< 0 = no animated pose
+    u32 pose_version =
+        0; ///< monotonic pose serial (0 = unknown; equal across ticks => identical bones)
     u64 hidden_bones = 0; ///< a unit's hidden bones (Unit:HideBone), bit i bone i, i < 64
 
     // Kind
@@ -438,7 +440,13 @@ struct DecalSplatCache {
     u64 generation = 0;
     const SimState* last_sim = nullptr;
     u32 last_tick = 0;
+    u64 last_reload_epoch = 0;
+    u64 last_change_seq = 0;
+    u32 last_lookers = 0;
+    size_t dead_count = 0;
     std::vector<u8> alive_scratch;
+    std::vector<u32> tombstoned_ids;
+    std::vector<u32> tracked_unsettled_ids;
     std::vector<DecalRecord> pending_settled;
 
     void clear();
@@ -753,7 +761,7 @@ struct IntelFlushRecord {
 /// for the audio side.
 struct SoundEventRecord {
     u32 tick = 0;
-    std::string bank, cue, lod_cutoff;
+    InternedPath bank, cue, lod_cutoff;
     Vector3 pos;
     bool underwater = false;
     EntityId entity_id{};

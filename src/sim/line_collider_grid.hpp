@@ -4,6 +4,7 @@
 #include "sim/entity_id.hpp"
 
 #include <cstddef>
+#include <utility>
 #include <vector>
 
 namespace osc::sim {
@@ -74,6 +75,35 @@ public:
     /// EntityRegistry::collect_line_colliders's canonical ordering).
     void collect_along_segment_ids(f32 x0, f32 z0, f32 x1, f32 z1, std::vector<EntityId>& out,
                                    bool sort = false) const;
+
+    /// W7-S4 exact delta recording for speculative projectile collision sweeps.
+    /// Enabled only during the projectile walk in `SimState::update_entities()`; zero overhead
+    /// otherwise. Records up to `kMaxDeltaEntries` removed IDs and added/moved/changed AABBs
+    /// before flagging overflow so unaffected projectiles keep their speculative sweep.
+    static constexpr size_t kMaxDeltaEntries = 64;
+    struct DeltaBox {
+        EntityId id{};
+        f32 min_x = 0.0f;
+        f32 min_y = 0.0f;
+        f32 min_z = 0.0f;
+        f32 max_x = 0.0f;
+        f32 max_y = 0.0f;
+        f32 max_z = 0.0f;
+    };
+
+    void begin_delta_recording();
+    void end_delta_recording() noexcept { record_deltas_ = false; }
+    bool recording_deltas() const noexcept { return record_deltas_; }
+    bool delta_overflowed() const noexcept { return delta_overflowed_; }
+    void note_delta_overflow() noexcept {
+        if (record_deltas_) delta_overflowed_ = true;
+    }
+    void record_removed(EntityId id);
+    void record_collider_changed(const Entity& entity);
+    bool delta_affects_segment(f32 min_x, f32 max_x, f32 min_y, f32 max_y, f32 min_z, f32 max_z,
+                               const std::pair<f32, EntityId>* hits, u8 hit_count,
+                               EntityId launcher_id, EntityId target_id,
+                               bool check_entity_collisions) const noexcept;
 
 private:
     static constexpr i32 kLargeBucket = -2;
@@ -151,6 +181,12 @@ private:
     std::vector<std::vector<CellEntry>> cells_;
     std::vector<LargeEntry> large_colliders_;
     SlotMap slot_map_;
+
+    // W7-S4 transient projectile delta log (active only during update_entities projectile walk).
+    bool record_deltas_ = false;
+    bool delta_overflowed_ = false;
+    std::vector<EntityId> delta_removed_;
+    std::vector<DeltaBox> delta_added_or_moved_;
 };
 
 } // namespace osc::sim

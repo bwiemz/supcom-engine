@@ -15,6 +15,7 @@
 #include "sim/path_search.hpp"
 #include "sim/path_tables.hpp"
 
+#include <algorithm>
 #include <array>
 #include <climits>
 #include <cstdlib>
@@ -834,5 +835,223 @@ TEST_CASE("CrossArmyPathSpeculator matches forced-serial bit-for-bit across hits
         REQUIRE(f_ser[i].has_result());
         CHECK(f_spec[i].reached() == f_ser[i].reached());
         CHECK(f_spec[i].path() == f_ser[i].path());
+    }
+}
+
+TEST_CASE("Separable 1D TerrainCapsCache::fill_rect and footprint_fits_at match map_caps across "
+          "non-multiple-of-64 widths and wide footprints",
+          "[path_search]") {
+    using osc::blueprints::Footprint;
+    using osc::sim::footprint_fits;
+    using osc::sim::footprint_rect;
+    using osc::sim::map_caps;
+    using osc::sim::OccupancyGrid;
+    using osc::sim::TerrainCapsCache;
+
+    const auto make_fp = [](u8 sx, u8 sz, u8 caps, f32 min_wd, f32 max_wd, f32 max_slope) {
+        Footprint fp;
+        fp.size_x = sx;
+        fp.size_z = sz;
+        fp.caps = caps;
+        fp.min_water_depth = min_wd;
+        fp.max_water_depth = max_wd;
+        fp.max_slope = max_slope;
+        return fp;
+    };
+
+    const std::array<Footprint, 5> fps = {
+        make_fp(2, 2, oc::kLand, 0.0f, 0.05f, 0.75f),
+        make_fp(4, 4, oc::kLand, 0.0f, 0.1f, 0.6f),
+        make_fp(5, 5, oc::kLand | oc::kSeabed, 0.0f, 100.0f, 0.75f),
+        make_fp(2, 5, oc::kLand | oc::kWater, 0.25f, 1.5f, 0.5f),
+        make_fp(6, 3, oc::kWater, 1.0f, 100.0f, 0.0f),
+    };
+
+    for (const u32 mw : {17u, 63u, 65u, 130u}) {
+        const u32 mh = (mw == 130u) ? 130u : 35u;
+        for (const f32 scale : {1.0f / 128.0f, 1.0f / 100.0f}) {
+            INFO("mw=" << mw << " mh=" << mh << " scale=" << scale);
+            std::vector<osc::u16> heights(static_cast<size_t>(mw + 1) * (mh + 1), 0);
+            for (u32 z = 0; z <= mh; ++z) {
+                for (u32 x = 0; x <= mw; ++x) {
+                    u32 raw = 1400;
+                    if (x < mw / 3) raw = 700 + x * 18;
+                    else if ((x + z) % 7 == 0) raw = 1520;
+                    heights[static_cast<size_t>(z) * (mw + 1) + x] = static_cast<osc::u16>(raw);
+                }
+            }
+            osc::map::Terrain terrain(osc::map::Heightmap(mw, mh, scale, std::move(heights)), 9.5f,
+                                      true);
+            std::vector<u8> types(static_cast<size_t>(mw) * mh, 1);
+            // Put blocking cells along interior, right border, and bottom border.
+            types[static_cast<size_t>(mh / 2) * mw + (mw / 2)] = 7;
+            types[static_cast<size_t>(mh - 1) * mw + (mw - 1)] = 7;
+            types[static_cast<size_t>(2) * mw + (mw - 1)] = 7;
+            terrain.set_terrain_types(std::move(types));
+            std::array<bool, 256> blocking{};
+            blocking[7] = true;
+            terrain.set_blocking_types(blocking);
+
+            OccupancyGrid grid(mw, mh);
+            grid.fill(oc::kLand, {4, 4, 7, 7}, true);
+            grid.fill(oc::kWater, {2, 2, 5, 5}, true);
+
+            TerrainCapsCache cache;
+            for (const Footprint& fp : fps) {
+                cache.prewarm(fp, terrain, &osc::WorkerPool::instance());
+            }
+            const auto check_all = [&] {
+                for (const Footprint& fp : fps) {
+                    for (i32 z = 0; z < static_cast<i32>(mh); ++z) {
+                        for (i32 x = 0; x < static_cast<i32>(mw); ++x) {
+                            REQUIRE(cache.lookup(fp, terrain, x, z) == map_caps(fp, terrain, x, z));
+                        }
+                    }
+                    const u32 mid_x = mw / 2;
+                    const u32 mid_z = mh / 2;
+                    const f32 wx = static_cast<f32>(mid_x) + 0.5f;
+                    const f32 wz = static_cast<f32>(mid_z) + 0.5f;
+                    const auto r = footprint_rect(fp, wx, wz);
+                    REQUIRE(cache.footprint_fits_at(fp, terrain, grid, wx, wz) ==
+                            footprint_fits(fp, terrain, grid, r.x0, r.z0));
+                }
+            };
+            check_all();
+            terrain.flatten(std::min<u32>(6, mw - 2), std::min<u32>(6, mh - 2), 4, 4, 12.0f);
+            cache.sync(terrain, &osc::WorkerPool::instance());
+            check_all();
+        }
+    }
+}
+
+TEST_CASE("Blocker-aware CrossArmyPathSpeculator commits disjoint searches bit-exact and misses "
+          "cleanly on overlapping or overflowed mutations",
+          "[path_search]") {
+    using osc::u64;
+    using osc::sim::path::CrossArmyPathSpeculator;
+    struct MockBlockers final : osc::sim::path::MobileBlockers {
+        std::vector<OccupancyRect> blocked_rects;
+        u64 owner_epoch = 1;
+
+        bool unit_blocked(osc::sim::EntityId, Cell c, i32) const override {
+            for (const OccupancyRect& r : blocked_rects) {
+                if (c.x >= r.x0 && c.x < r.x1 && c.z >= r.z0 && c.z < r.z1) return true;
+            }
+            return false;
+        }
+        bool unit_blocked_at(osc::sim::EntityId id, f32 x, f32 z, i32 mode) const override {
+            return unit_blocked(id, {static_cast<i32>(x), static_cast<i32>(z)}, mode);
+        }
+        bool swept_blocked(osc::sim::EntityId, const osc::sim::path::WorldPoint&,
+                           const osc::sim::path::WorldPoint&, i32) const override {
+            return false;
+        }
+        u64 owner_fingerprint(osc::sim::EntityId id) const override {
+            return id.key() ^ (owner_epoch * 0x9E3779B97F4A7C15ull);
+        }
+        bool thread_safe() const override { return true; }
+    };
+
+    const auto build_world = [] {
+        World w;
+        w.make_tables();
+        while (!w.tables->done()) w.tables->update_background(100000, nullptr);
+        return w;
+    };
+
+    World w_spec = build_world();
+    World w_ser = build_world();
+    MockBlockers blockers_spec;
+    MockBlockers blockers_ser;
+    // Initial mobile obstacle near army 0's start (cell 20,20) so blocker-aware searches detour.
+    blockers_spec.blocked_rects.push_back({24, 18, 26, 23});
+    blockers_ser.blocked_rects.push_back({24, 18, 26, 23});
+
+    std::array<PathQueue, 4> q_spec;
+    std::array<PathQueue, 4> q_ser;
+    std::array<PathFinder, 4> f_spec;
+    std::array<PathFinder, 4> f_ser;
+
+    const auto setup = [&](size_t i, SearchType type, Cell from, Cell to) {
+        const auto aim_one = [&](World& w, MockBlockers& b, PathFinder& pf) {
+            PathWorld pw = w.world();
+            pw.blockers = &b;
+            pw.owner = osc::sim::EntityId::of(static_cast<u32>(100 + i), 1);
+            pf.set_unit(w.classes[0], 0, false);
+            pf.set_goal({{to.x, to.z, to.x + 1, to.z + 1}, {}});
+            pf.prepare(pw, type, from, static_cast<f32>(from.x) + 0.5f,
+                       static_cast<f32>(from.z) + 0.5f);
+        };
+        aim_one(w_spec, blockers_spec, f_spec[i]);
+        aim_one(w_ser, blockers_ser, f_ser[i]);
+        q_spec[i].queue(f_spec[i]);
+        q_ser[i].queue(f_ser[i]);
+    };
+
+    // 4 spatially separated armies: 0/1/2 blocker-using Repath, 3 blocker-free None.
+    setup(0, SearchType::Repath, {20, 20}, {34, 20});   // untouched -> HIT
+    setup(1, SearchType::Repath, {20, 180}, {34, 180}); // disjoint rect logged -> HIT
+    setup(2, SearchType::Repath, {180, 20}, {194, 20}); // overlapping blocker added -> MISS
+    setup(3, SearchType::None, {180, 180}, {210, 210}); // blocker-free survives overflow -> HIT
+
+    CrossArmyPathSpeculator spec;
+    const std::array<CrossArmyPathSpeculator::Request, 4> reqs = {{
+        {&q_spec[0], 5000},
+        {&q_spec[1], 5000},
+        {&q_spec[2], 5000},
+        {&q_spec[3], 5000},
+    }};
+    spec.speculate(*w_spec.tables, w_spec.grid, reqs, &osc::WorkerPool::instance(),
+                   /*allow_blockers=*/true);
+
+    // Commit army 0 (untouched -> HIT).
+    {
+        i32 bs = 5000, bq = 5000;
+        spec.commit_or_work(0, q_spec[0], *w_spec.tables, w_spec.grid, bs,
+                            &osc::WorkerPool::instance());
+        q_ser[0].work(*w_ser.tables, bq, nullptr);
+        CHECK(bs == bq);
+        CHECK(f_spec[0].path() == f_ser[0].path());
+        CHECK(spec.hits() == 1);
+    }
+
+    // Mutate blocker far from army 1 (x=185, z=20 — right on army 2's path!) and log its rect.
+    blockers_spec.blocked_rects.push_back({185, 18, 187, 23});
+    blockers_ser.blocked_rects.push_back({185, 18, 187, 23});
+    spec.note_blocker_rect(185.0f, 18.0f, 187.0f, 23.0f);
+
+    // Army 1 is at z=180 (disjoint from [185..187]x[18..23]) -> MUST HIT!
+    {
+        i32 bs = 5000, bq = 5000;
+        spec.commit_or_work(1, q_spec[1], *w_spec.tables, w_spec.grid, bs,
+                            &osc::WorkerPool::instance());
+        q_ser[1].work(*w_ser.tables, bq, nullptr);
+        CHECK(bs == bq);
+        CHECK(f_spec[1].path() == f_ser[1].path());
+        CHECK(spec.hits() == 2);
+    }
+
+    // Army 2 overlaps [185..187]x[18..23] -> MUST MISS and re-run with new blocker!
+    {
+        i32 bs = 5000, bq = 5000;
+        spec.commit_or_work(2, q_spec[2], *w_spec.tables, w_spec.grid, bs,
+                            &osc::WorkerPool::instance());
+        q_ser[2].work(*w_ser.tables, bq, nullptr);
+        CHECK(bs == bq);
+        CHECK(f_spec[2].path() == f_ser[2].path());
+        CHECK(spec.misses() == 1);
+    }
+
+    // Global blocker invalidation must NOT invalidate blocker-free army 3 (SearchType::None)!
+    spec.invalidate_blockers();
+    {
+        i32 bs = 5000, bq = 5000;
+        spec.commit_or_work(3, q_spec[3], *w_spec.tables, w_spec.grid, bs,
+                            &osc::WorkerPool::instance());
+        q_ser[3].work(*w_ser.tables, bq, nullptr);
+        CHECK(bs == bq);
+        CHECK(f_spec[3].path() == f_ser[3].path());
+        CHECK(spec.hits() == 3);
+        CHECK(spec.misses() == 1);
     }
 }

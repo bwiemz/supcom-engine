@@ -239,6 +239,11 @@ public:
         handicap_ = h < 0.0 ? 0.0 : (h > 0.95 ? 0.95 : h);
     }
 
+    /// Invalidate cached `stats_` pointers (called after `StateIO::load` replaces `stats_`).
+    void invalidate_cached_stats() noexcept {
+        cached_stats_valid_ = false;
+        cached_stats_ = {};
+    }
     /// Moho's GetArmyUnitCostTotal: the CapCost of every unit the army has,
     /// unfinished ones too, but those already dying.
     f32 get_unit_cost_total(const EntityRegistry& registry) const;
@@ -247,6 +252,15 @@ public:
     // --- Alliance ---
     static constexpr i32 kDenseAlliances = 32;
     void set_alliance(i32 other_army, Alliance alliance);
+    /// Bind SimState epoch pointers so every alliance change (including one-way Lua bindings)
+    /// increments them in O(1) without scanning all armies.
+    void bind_alliance_epochs(u64* alliance_epoch, u64* target_world_epoch, u64* proj_world_epoch,
+                              u64* intel_world_epoch) noexcept {
+        alliance_epoch_ptr_ = alliance_epoch;
+        target_world_epoch_ptr_ = target_world_epoch;
+        proj_world_epoch_ptr_ = proj_world_epoch;
+        intel_world_epoch_ptr_ = intel_world_epoch;
+    }
     Alliance get_alliance(i32 other_army) const;
     bool is_ally(i32 other_army) const {
         if (static_cast<u32>(other_army) < static_cast<u32>(kDenseAlliances)) {
@@ -494,6 +508,10 @@ private:
     u32 ally_mask_ = 1u;
     u32 enemy_mask_ = ~1u;
     u32 neutral_mask_ = 0u;
+    u64* alliance_epoch_ptr_ = nullptr;
+    u64* target_world_epoch_ptr_ = nullptr;
+    u64* proj_world_epoch_ptr_ = nullptr;
+    u64* intel_world_epoch_ptr_ = nullptr;
     void rebuild_alliance_masks();
     void sync_dense_alliances();
     Vector3 start_position_;
@@ -511,6 +529,40 @@ private:
     std::set<std::string> restricted_blueprints_;
     std::unordered_map<std::string, f64> stats_;
     std::unordered_map<std::string, std::map<std::string, f64>> blueprint_stats_;
+
+    // Transient pointers into `stats_` (std::unordered_map guarantees reference stability
+    // across inserts/rehash); avoids 26 std::string hash lookups per army per tick.
+    struct CachedEconStats {
+        f64* unitcap_current = nullptr;
+        f64* unitcap_maxcap = nullptr;
+        f64* total_produced_mass = nullptr;
+        f64* total_produced_energy = nullptr;
+        f64* total_consumed_mass = nullptr;
+        f64* total_consumed_energy = nullptr;
+        f64* income_mass = nullptr;
+        f64* income_energy = nullptr;
+        f64* output_mass = nullptr;
+        f64* output_energy = nullptr;
+        f64* shared_mass = nullptr;
+        f64* shared_energy = nullptr;
+        f64* accum_excess_mass = nullptr;
+        f64* accum_excess_energy = nullptr;
+        f64* ratio_mass = nullptr;
+        f64* ratio_energy = nullptr;
+        f64* stored_mass = nullptr;
+        f64* stored_energy = nullptr;
+        f64* max_storage_mass = nullptr;
+        f64* max_storage_energy = nullptr;
+        f64* peak_storage_mass = nullptr;
+        f64* peak_storage_energy = nullptr;
+        f64* reclaimed_mass = nullptr;
+        f64* reclaimed_energy = nullptr;
+        f64* trend_mass = nullptr;
+        f64* trend_energy = nullptr;
+    };
+    CachedEconStats cached_stats_{};
+    bool cached_stats_valid_ = false;
+    void ensure_cached_stats();
 
     void add_blueprint_stat(const std::string& stat, const std::string& bp_id, f64 delta);
     void count_ready(const std::string& bp_id);

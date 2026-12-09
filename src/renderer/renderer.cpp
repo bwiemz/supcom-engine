@@ -3122,7 +3122,7 @@ void Renderer::draw_meshes(VkCommandBuffer cmd, u32 fi, const std::array<f32, 16
         const MeshTechnique technique = drawn_technique(group);
         if (strategic && technique != MeshTechnique::MapImager) continue;
 
-        // Elide redundant descriptor set binds when identical across adjacent groups.
+        // Elide redundant descriptor set binds and coalesce adjacent {2,3} / {5,6} pairs.
         VkDescriptorSet albedo_ds = group.texture_ds ? group.texture_ds : fallback_ds;
         if (albedo_ds && albedo_ds != bound_s0) {
             vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mesh_layout_, 0, 1,
@@ -3130,25 +3130,39 @@ void Renderer::draw_meshes(VkCommandBuffer cmd, u32 fi, const std::array<f32, 16
             bound_s0 = albedo_ds;
         }
         VkDescriptorSet spec_ds = group.specteam_ds ? group.specteam_ds : specteam_fallback;
-        if (spec_ds && spec_ds != bound_s2) {
+        VkDescriptorSet norm_ds = group.normal_ds ? group.normal_ds : normal_fallback;
+        const bool bind_s2 = spec_ds && spec_ds != bound_s2;
+        const bool bind_s3 = norm_ds && norm_ds != bound_s3;
+        if (bind_s2 && bind_s3) {
+            const std::array<VkDescriptorSet, 2> s23 = {spec_ds, norm_ds};
+            vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mesh_layout_, 2, 2,
+                                      s23.data(), 0, nullptr);
+            bound_s2 = spec_ds;
+            bound_s3 = norm_ds;
+        } else if (bind_s2) {
             vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mesh_layout_, 2, 1,
                                       &spec_ds, 0, nullptr);
             bound_s2 = spec_ds;
-        }
-        VkDescriptorSet norm_ds = group.normal_ds ? group.normal_ds : normal_fallback;
-        if (norm_ds && norm_ds != bound_s3) {
+        } else if (bind_s3) {
             vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mesh_layout_, 3, 1,
                                       &norm_ds, 0, nullptr);
             bound_s3 = norm_ds;
         }
         VkDescriptorSet lookup_ds = group.lookup_ds ? group.lookup_ds : specteam_fallback;
-        if (lookup_ds && lookup_ds != bound_s5) {
+        VkDescriptorSet secondary_ds = group.secondary_ds ? group.secondary_ds : specteam_fallback;
+        const bool bind_s5 = lookup_ds && lookup_ds != bound_s5;
+        const bool bind_s6 = secondary_ds && secondary_ds != bound_s6;
+        if (bind_s5 && bind_s6) {
+            const std::array<VkDescriptorSet, 2> s56 = {lookup_ds, secondary_ds};
+            vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mesh_layout_, 5, 2,
+                                      s56.data(), 0, nullptr);
+            bound_s5 = lookup_ds;
+            bound_s6 = secondary_ds;
+        } else if (bind_s5) {
             vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mesh_layout_, 5, 1,
                                       &lookup_ds, 0, nullptr);
             bound_s5 = lookup_ds;
-        }
-        VkDescriptorSet secondary_ds = group.secondary_ds ? group.secondary_ds : specteam_fallback;
-        if (secondary_ds && secondary_ds != bound_s6) {
+        } else if (bind_s6) {
             vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mesh_layout_, 6, 1,
                                       &secondary_ds, 0, nullptr);
             bound_s6 = secondary_ds;
@@ -4025,6 +4039,7 @@ void Renderer::update_view_effects(u32 fi, const std::array<f32, 16>& vp, const 
     }
 
     // Update strategic icons (zoom-dependent 2D icons replacing 3D meshes)
+    strategic_icon_renderer_.set_sync_textures(offscreen_ || record_dispatch_);
     strategic_icon_renderer_.update(view, *view_camera_, vp, selected_ids, texture_cache_,
                                     view_points()[0], view_points()[1], L, frame_dt_);
     if (primary) {

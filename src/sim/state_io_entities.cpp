@@ -20,7 +20,10 @@
 #include "sim/weapon.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
+#include <memory>
+#include <unordered_set>
 
 namespace osc::sim {
 
@@ -654,7 +657,9 @@ void StateIO::load(StateReader& r, CategoryExpr& c, int depth) {
 
 void StateIO::save(StateWriter& w, const Weapon& wp) {
     // target_priorities_version_, cached_muzzle_bd_, cached_muzzle_bone_idx_,
-    // cached_fire_control_, cached_fc_manip_ver_, cached_fc_label_: transient caches/versions.
+    // cached_fire_control_, cached_fc_manip_ver_, cached_fc_label_,
+    // cached_aims_manip_ver_, cached_aims_, cached_aim_count_, cached_aim_overflow_:
+    // transient caches/versions.
     w.tag("WEAP");
     w.str(wp.label);
     w.f32v(wp.max_range);
@@ -1253,7 +1258,7 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.f32v(u.max_speed_);
     w.f32v(u.health_band_);
     save(w, u.navigator_);
-    const UnitEconomy& ec = u.economy_;
+    const UnitEconomy& ec = u.economy_ro();
     w.f64v(ec.production_mass);
     w.f64v(ec.production_energy);
     w.f64v(ec.consumption_mass);
@@ -1285,18 +1290,19 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.f64v(ec.resource_consumed);
     w.f64v(ec.spent_mass);
     w.f64v(ec.spent_energy);
-    save_strings(w, u.categories_);
-    // category_bits_: interned from categories_ (the ids are this process's)
+    save_strings(w, u.categories());
+    // category_bits_: serialized via u.categories() (interned ids are process-local)
     w.size(u.command_queue_.size());
     for (const UnitCommand& c : u.command_queue_) save(w, c);
     w.size(u.weapons_.size());
     for (const auto& wp : u.weapons_) save(w, *wp);
-    w.size(u.rally_orders_.size());
-    for (const UnitCommand& c : u.rally_orders_) save(w, c);
+    const auto& rally = u.rally_orders();
+    w.size(rally.size());
+    for (const UnitCommand& c : rally) save(w, c);
     w.id(u.build_target_id_);
-    w.f64v(u.build_time_);
-    w.f64v(u.build_cost_mass_);
-    w.f64v(u.build_cost_energy_);
+    w.f64v(u.build_time());
+    w.f64v(u.build_cost_mass());
+    w.f64v(u.build_cost_energy());
     w.f32v(u.work_progress_);
     w.f32v(u.build_progress_seen_);
     w.id(u.reclaim_target_id_);
@@ -1386,10 +1392,13 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.f32v(u.air_threat_);
     w.f32v(u.sub_threat_);
     w.f32v(u.economy_threat_);
-    w.u32v(u.script_task_.serial);
-    w.i32v(u.script_task_.object_ref);
-    w.u32v(u.script_task_.wait);
-    w.b(u.script_task_.suspended);
+    const Unit::ScriptTaskRun default_st{};
+    const Unit::ScriptTaskRun& st_run =
+        u.structure_cold_ ? u.structure_cold_->script_task : default_st;
+    w.u32v(st_run.serial);
+    w.i32v(st_run.object_ref);
+    w.u32v(st_run.wait);
+    w.b(st_run.suspended);
     w.u32v(u.next_task_serial_);
     w.i32v(u.script_task_result_);
     const auto& enhancements = u.enhancements();
@@ -1412,9 +1421,9 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.u32v(u.build_command_id_);
     w.b(u.build_released_with_order_);
     w.b(u.build_repairs_);
-    w.str(u.build_order_);
+    w.str(u.build_order());
     w.i32v(u.assist_rolloff_wait_);
-    w.str(u.assist_pending_bp_);
+    w.str(u.assist_pending_bp());
     w.u32v(u.sacrifice_order_);
     {
         std::vector<std::string> sorted;
@@ -1477,27 +1486,30 @@ void StateIO::save(StateWriter& w, const Unit& u) {
             w.u32v(p.pass);
         }
     }
+    u.ensure_pose();
     w.size(u.manipulators_.size());
     for (const auto& m : u.manipulators_) save(w, *m);
     save_poses(w, u.pose_);
     save_poses(w, u.pose_locals_.local);
     save_bytes(w, u.pose_locals_.model_space);
-    // pose_order_, pose_locals_.changed, pose_bone_data_, pose_dirty_, pose_order_dirty_,
-    // has_builder_arm_, has_collision_detector_, has_slaver_, has_aim_manipulator_,
-    // has_always_active_pose_, painted_enabled_mask_, can_defer_pose_, owner_weapon_epoch_,
-    // manipulator_version_, pose_affected_mask_, recon_vis_:
+    // pose_order_, pose_locals_.changed, pose_bone_data_, pose_state_, pose_order_dirty_,
+    // pose_serial_, has_builder_arm_, has_collision_detector_, has_slaver_, has_aim_manipulator_,
+    // has_anim_manipulator_, has_always_active_pose_, painted_enabled_mask_, can_defer_pose_,
+    // in_manipulator_tick_, owner_weapon_epoch_, owner_pose_epoch_, manipulator_version_,
+    // pose_affected_mask_, recon_vis_, has_manual_fire_weapon_, manipulators_deferred_:
     // update_pose's scratch and manipulator/intel/recon transient caches rebuilt on load.
-    w.ids(u.cargo_ids_);
+    w.ids(u.cargo_ids());
     w.i32v(u.storage_slots_);
-    w.ids(u.stored_ids_);
+    w.ids(u.stored_ids());
     w.u32v(u.launch_index_);
-    w.ids(u.storage_reserved_);
+    w.ids(u.storage_reserved_ids());
     w.u32v(u.next_generic_);
     w.i32v(u.generic_overflow_);
     enum8(w, u.retrieve_phase_);
-    w.ids(u.retrieve_ids_);
+    w.ids(u.retrieve_ids());
     w.i32v(u.retrieve_wait_);
-    const Unit::CarrierLanding& l = u.landing_;
+    const Unit::CarrierLanding default_landing{};
+    const Unit::CarrierLanding& l = u.air_flight_ ? u.air_flight_->landing : default_landing;
     w.id(l.carrier);
     enum8(w, l.phase);
     w.vec3(l.place.point);
@@ -1523,9 +1535,10 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     // transport_slots_: made lazily from the skeleton; its layout_ is the
     // unit's, its points (class1_, class2_, class3_, class4_, special_,
     // generic_, launch_) follow from the skeleton, its slots are saved
-    w.b(u.transport_slots_ != nullptr);
-    if (u.transport_slots_) {
-        const auto& slots = u.transport_slots_->slots_;
+    const TransportSlots* tslots = u.built_transport_slots();
+    w.b(tslots != nullptr);
+    if (tslots) {
+        const auto& slots = tslots->slots_;
         w.size(slots.size());
         for (const TransportSlots::Slot& s : slots) {
             w.id(s.unit_id);
@@ -1562,11 +1575,11 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.u32v(u.teleport_snap_);
     w.b(u.overcharge_armed_);
     enum8(w, u.pickup_phase_);
-    w.ids(u.pickup_ids_);
-    w.ids(u.pickup_called_);
-    w.ids(u.load_requested_);
-    w.vec3(u.pickup_center_);
-    w.quat(u.pickup_facing_);
+    w.ids(u.pickup_ids());
+    w.ids(u.pickup_called());
+    w.ids(u.load_requested());
+    w.vec3(u.transport_cold_ ? u.transport_cold_->pickup_center : Vector3{});
+    w.quat(u.transport_cold_ ? u.transport_cold_->pickup_facing : Quaternion{});
     w.i32v(u.pickup_ticks_);
     w.f32v(u.transport_hover_height_);
     // Idle aircraft (item 6)
@@ -1581,22 +1594,27 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.i32v(il.reserved.z0);
     w.i32v(il.reserved.x1);
     w.i32v(il.reserved.z1);
-    w.b(u.order_reservation_.held);
-    w.u32v(u.order_reservation_.order);
-    w.i32v(u.order_reservation_.reserved.x0);
-    w.i32v(u.order_reservation_.reserved.z0);
-    w.i32v(u.order_reservation_.reserved.x1);
-    w.i32v(u.order_reservation_.reserved.z1);
-    w.b(u.land_goal_.held);
-    w.u32v(u.land_goal_.order);
-    w.vec3(u.land_goal_.asked);
-    w.vec3(u.land_goal_.at);
-    w.b(u.land_goal_.arrived);
+    const Unit::OrderReservation default_res{};
+    const Unit::OrderReservation& res =
+        u.structure_cold_ ? u.structure_cold_->order_reservation : default_res;
+    w.b(res.held);
+    w.u32v(res.order);
+    w.i32v(res.reserved.x0);
+    w.i32v(res.reserved.z0);
+    w.i32v(res.reserved.x1);
+    w.i32v(res.reserved.z1);
+    const Unit::LandGoal default_lg{};
+    const Unit::LandGoal& lg = u.structure_cold_ ? u.structure_cold_->land_goal : default_lg;
+    w.b(lg.held);
+    w.u32v(lg.order);
+    w.vec3(lg.asked);
+    w.vec3(lg.at);
+    w.b(lg.arrived);
     w.b(u.stepping_aside_);
     w.vec3(u.aside_goal_);
     w.i32v(u.beam_up_ticks_);
-    w.vec3(u.beam_from_);
-    w.quat(u.beam_from_orientation_);
+    w.vec3(u.transport_cold_ ? u.transport_cold_->beam_from : Vector3{});
+    w.quat(u.transport_cold_ ? u.transport_cold_->beam_from_orientation : Quaternion{});
     enum8(w, u.ferry_phase_);
     w.i32v(u.ferry_index_);
     w.b(u.ferry_leg_set_);
@@ -1622,13 +1640,13 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.b(u.holds_storage_);
     w.b(u.air_class_);
     w.i32v(u.docking_slots_);
-    const StagingRules& st = u.staging_rules_;
+    const StagingRules& st = u.staging_rules();
     w.f32v(st.refuel_multiplier);
     w.f32v(st.repair_amount);
     w.f32v(st.repair_energy);
     w.f32v(st.repair_mass);
     w.f32v(st.scan_radius);
-    const AirCombatRules& ar = u.air_combat_rules_;
+    const AirCombatRules& ar = u.air_combat_rules();
     w.b(ar.winged);
     for (const f32 v : {ar.min_airspeed, ar.combat_turn_speed, ar.tight_turn_multiplier,
                         ar.sustained_turn_threshold, ar.engage_distance, ar.break_off_trigger,
@@ -1648,7 +1666,7 @@ void StateIO::save(StateWriter& w, const Unit& u) {
           ar.circling_change_frequency, ar.bank_factor, ar.k_roll, ar.k_roll_damping})
         w.f32v(v);
     w.b(ar.bank_forward);
-    const AirCombatState& ac = u.air_combat_;
+    const AirCombatState& ac = u.air_combat();
     w.u8v(ac.state);
     w.u32v(ac.timeout_tick);
     w.i32v(ac.sustained_turn_ticks);
@@ -1684,7 +1702,7 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.vec3(fx.body_tilt);
     w.f32v(fx.roll_damping);
     w.f32v(fx.roll_stability);
-    w.str(u.vert_event_);
+    w.str(u.vert_event());
     enum8(w, u.motion_state_);
     w.vec3(u.tumble_torque_);
     w.vec3(u.velocity_);
@@ -1764,9 +1782,11 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.turned_in_place_ = r.b();
     u.layer_.set(r.str());
     u.motion_type_.set(r.str());
+    u.economy_.reset();
     u.silo_.reset();
     u.enhance_.reset();
     u.structure_cold_.reset();
+    u.transport_cold_.reset();
     u.rare_lua_.reset();
     u.air_flight_.reset();
     u.motion_fx_.reset();
@@ -1845,54 +1865,94 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.health_band_ = r.f32v();
     load(r, u.navigator_, sim, u.army());
     u.navigator_.set_sim_state(&sim);
-    UnitEconomy& ec = u.economy_;
-    ec.production_mass = r.f64v();
-    ec.production_energy = r.f64v();
-    ec.consumption_mass = r.f64v();
-    ec.consumption_energy = r.f64v();
-    ec.production_active = r.b();
-    ec.consumption_active = r.b();
-    ec.natural_producer = r.b();
-    ec.script_consumption_active = r.b();
-    ec.maintenance_active = r.b();
-    ec.energy_maintenance_override = r.f64v();
-    ec.storage_mass = r.f64v();
-    ec.storage_energy = r.f64v();
-    ec.reclaim_mass = r.f64v();
-    ec.reclaim_energy = r.f64v();
-    ec.produced_mass = r.f64v();
-    ec.produced_energy = r.f64v();
-    ec.reclaimed_mass = r.f64v();
-    ec.reclaimed_energy = r.f64v();
-    ec.silo_mass = r.f64v();
-    ec.silo_energy = r.f64v();
-    ec.dock_repair_mass = r.f64v();
-    ec.dock_repair_energy = r.f64v();
-    ec.capture_mass = r.f64v();
-    ec.capture_energy = r.f64v();
-    for (EconRequest* q : {&ec.silo_request, &ec.dock_repair_request, &ec.capture_request}) {
-        load(r, *q);
+    {
+        UnitEconomy ec{};
+        ec.production_mass = r.f64v();
+        ec.production_energy = r.f64v();
+        ec.consumption_mass = r.f64v();
+        ec.consumption_energy = r.f64v();
+        ec.production_active = r.b();
+        ec.consumption_active = r.b();
+        ec.natural_producer = r.b();
+        ec.script_consumption_active = r.b();
+        ec.maintenance_active = r.b();
+        ec.energy_maintenance_override = r.f64v();
+        ec.storage_mass = r.f64v();
+        ec.storage_energy = r.f64v();
+        ec.reclaim_mass = r.f64v();
+        ec.reclaim_energy = r.f64v();
+        ec.produced_mass = r.f64v();
+        ec.produced_energy = r.f64v();
+        ec.reclaimed_mass = r.f64v();
+        ec.reclaimed_energy = r.f64v();
+        ec.silo_mass = r.f64v();
+        ec.silo_energy = r.f64v();
+        ec.dock_repair_mass = r.f64v();
+        ec.dock_repair_energy = r.f64v();
+        ec.capture_mass = r.f64v();
+        ec.capture_energy = r.f64v();
+        for (EconRequest* q : {&ec.silo_request, &ec.dock_repair_request, &ec.capture_request}) {
+            load(r, *q);
+        }
+        load(r, ec.consumption_request);
+        ec.resource_consumed = r.f64v();
+        ec.spent_mass = r.f64v();
+        ec.spent_energy = r.f64v();
+        auto req_non_default = [](const EconRequest& q) {
+            return q.requested.mass != 0.0f || q.requested.energy != 0.0f ||
+                   q.granted.mass != 0.0f || q.granted.energy != 0.0f;
+        };
+        const bool ec_non_default =
+            ec.production_mass != 0.0 || ec.production_energy != 0.0 ||
+            ec.consumption_mass != 0.0 || ec.consumption_energy != 0.0 || ec.production_active ||
+            ec.consumption_active || ec.natural_producer || ec.script_consumption_active ||
+            ec.maintenance_active || ec.energy_maintenance_override != -1.0 ||
+            ec.storage_mass != 0.0 || ec.storage_energy != 0.0 || ec.reclaim_mass != 0.0 ||
+            ec.reclaim_energy != 0.0 || ec.produced_mass != 0.0 || ec.produced_energy != 0.0 ||
+            ec.reclaimed_mass != 0.0 || ec.reclaimed_energy != 0.0 || ec.silo_mass != 0.0 ||
+            ec.silo_energy != 0.0 || ec.dock_repair_mass != 0.0 || ec.dock_repair_energy != 0.0 ||
+            ec.capture_mass != 0.0 || ec.capture_energy != 0.0 ||
+            req_non_default(ec.silo_request) || req_non_default(ec.dock_repair_request) ||
+            req_non_default(ec.capture_request) || req_non_default(ec.consumption_request) ||
+            ec.resource_consumed != 0.0 || ec.spent_mass != 0.0 || ec.spent_energy != 0.0;
+        if (ec_non_default) {
+            u.economy_ = std::make_unique<UnitEconomy>(ec);
+        }
     }
-    load(r, ec.consumption_request);
-    ec.resource_consumed = r.f64v();
-    ec.spent_mass = r.f64v();
-    ec.spent_energy = r.f64v();
-    u.categories_ = load_strings<std::unordered_set<std::string>>(r);
-    u.category_bits_ = {};
-    for (const std::string& c : u.categories_) u.category_bits_.set(CategoryIds::intern(c));
+    {
+        auto cats = load_strings<std::unordered_set<std::string>>(r);
+        u.category_bits_ = {};
+        for (const std::string& c : cats) u.category_bits_.set(CategoryIds::intern(c));
+    }
     u.command_queue_.resize(r.size(8));
     for (UnitCommand& c : u.command_queue_) load(r, c);
     u.weapons_.resize(r.size(8));
+    u.has_manual_fire_weapon_ = false;
     for (auto& wp : u.weapons_) {
         wp = std::make_unique<Weapon>();
         load(r, *wp);
+        if (wp->manual_fire) u.has_manual_fire_weapon_ = true;
     }
-    u.rally_orders_.resize(r.size(8));
-    for (UnitCommand& c : u.rally_orders_) load(r, c);
+    {
+        const size_t ro_n = r.size(8);
+        if (ro_n > 0) {
+            auto& ro = u.ensure_structure_cold().rally_orders;
+            ro.resize(ro_n);
+            for (UnitCommand& c : ro) load(r, c);
+        }
+    }
     u.build_target_id_ = r.id();
-    u.build_time_ = r.f64v();
-    u.build_cost_mass_ = r.f64v();
-    u.build_cost_energy_ = r.f64v();
+    {
+        const f64 bt = r.f64v();
+        const f64 bcm = r.f64v();
+        const f64 bce = r.f64v();
+        if (bt != 0.0 || bcm != 0.0 || bce != 0.0) {
+            auto& sc = u.ensure_structure_cold();
+            sc.build_time = bt;
+            sc.build_cost_mass = bcm;
+            sc.build_cost_energy = bce;
+        }
+    }
     u.work_progress_ = r.f32v();
     u.build_progress_seen_ = r.f32v();
     u.reclaim_target_id_ = r.id();
@@ -1996,10 +2056,16 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.air_threat_ = r.f32v();
     u.sub_threat_ = r.f32v();
     u.economy_threat_ = r.f32v();
-    u.script_task_.serial = r.u32v();
-    u.script_task_.object_ref = r.i32v();
-    u.script_task_.wait = r.u32v();
-    u.script_task_.suspended = r.b();
+    {
+        Unit::ScriptTaskRun st{};
+        st.serial = r.u32v();
+        st.object_ref = r.i32v();
+        st.wait = r.u32v();
+        st.suspended = r.b();
+        if (st.serial != 0 || st.object_ref != -2 || st.wait != 0 || st.suspended) {
+            u.ensure_structure_cold().script_task = st;
+        }
+    }
     u.next_task_serial_ = r.u32v();
     u.script_task_result_ = r.i32v();
     {
@@ -2027,9 +2093,15 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.build_command_id_ = r.u32v();
     u.build_released_with_order_ = r.b();
     u.build_repairs_ = r.b();
-    u.build_order_ = r.str();
+    {
+        std::string bo = r.str();
+        if (!bo.empty()) u.ensure_structure_cold().build_order = std::move(bo);
+    }
     u.assist_rolloff_wait_ = r.i32v();
-    u.assist_pending_bp_ = r.str();
+    {
+        std::string apb = r.str();
+        if (!apb.empty()) u.ensure_structure_cold().assist_pending_bp = std::move(apb);
+    }
     u.sacrifice_order_ = r.u32v();
     {
         u.unit_state_bits_ = 0;
@@ -2094,29 +2166,49 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.pose_order_.clear();
     u.rebuild_manipulator_flags();
     u.pose_order_dirty_ = true;
-    u.pose_dirty_ = true;
+    u.pose_state_.store(Unit::kPoseDirty, std::memory_order_release);
+    u.pose_serial_ = 1;
     u.pose_bone_data_ = nullptr;
-    u.cargo_ids_ = r.ids();
+    {
+        auto cargo = r.ids();
+        if (!cargo.empty()) u.ensure_transport_cold().cargo_ids = std::move(cargo);
+    }
     u.storage_slots_ = r.i32v();
-    u.stored_ids_ = r.ids();
+    {
+        auto stored = r.ids();
+        if (!stored.empty()) u.ensure_transport_cold().stored_ids = std::move(stored);
+    }
     u.launch_index_ = r.u32v();
-    u.storage_reserved_ = r.ids();
+    {
+        auto sres = r.ids();
+        if (!sres.empty()) u.ensure_transport_cold().storage_reserved = std::move(sres);
+    }
     u.next_generic_ = r.u32v();
     u.generic_overflow_ = r.i32v();
     u.retrieve_phase_ = enum8<Unit::RetrievePhase>(r);
-    u.retrieve_ids_ = r.ids();
+    {
+        auto ret = r.ids();
+        if (!ret.empty()) u.ensure_transport_cold().retrieve_ids = std::move(ret);
+    }
     u.retrieve_wait_ = r.i32v();
-    Unit::CarrierLanding& l = u.landing_;
-    l.carrier = r.id();
-    l.phase = enum8<Unit::LandPhase>(r);
-    l.place.point = r.vec3();
-    l.place.heading = r.f32v();
-    l.place.height = r.f32v();
-    l.place.delay = r.i32v();
-    l.approach = r.vec3();
-    l.wait = r.i32v();
-    l.glided = r.b();
-    l.deck_set = r.b();
+    {
+        Unit::CarrierLanding l{};
+        l.carrier = r.id();
+        l.phase = enum8<Unit::LandPhase>(r);
+        l.place.point = r.vec3();
+        l.place.heading = r.f32v();
+        l.place.height = r.f32v();
+        l.place.delay = r.i32v();
+        l.approach = r.vec3();
+        l.wait = r.i32v();
+        l.glided = r.b();
+        l.deck_set = r.b();
+        if (l.carrier || l.phase != Unit::LandPhase::None || !is_zero_v3(l.place.point) ||
+            l.place.heading != 0.0f || l.place.height != 0.0f || l.place.delay != 0 ||
+            !is_zero_v3(l.approach) || l.wait != 0 || l.glided || l.deck_set) {
+            u.ensure_air_flight().landing = l;
+        }
+    }
     u.transport_id_ = r.id();
     u.speed_mult_ = r.f32v();
     u.transport_class_ = r.i32v();
@@ -2132,14 +2224,14 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     // Its skeleton, as creation gave it (the bone cache, by blueprint)
     if (auto* bones = sim.bone_cache())
         u.set_bone_data(bones->get(u.blueprint_id(), sim.lua_state()));
-    u.transport_slots_.reset();
     if (r.b()) {
         if (!u.bone_data()) {
             r.fail("a transport's slots, and no skeleton: " + u.blueprint_id());
             return;
         }
-        u.transport_slots_ = std::make_unique<TransportSlots>(*u.bone_data(), loaded_tl);
-        auto& slots = u.transport_slots_->slots_;
+        auto& tslots = u.ensure_transport_cold().transport_slots;
+        tslots = std::make_unique<TransportSlots>(*u.bone_data(), loaded_tl);
+        auto& slots = tslots->slots_;
         slots.resize(r.size(20));
         for (TransportSlots::Slot& s : slots) {
             s.unit_id = r.id();
@@ -2187,11 +2279,21 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.teleport_snap_ = r.u32v();
     u.overcharge_armed_ = r.b();
     u.pickup_phase_ = enum8<Unit::PickupPhase>(r);
-    u.pickup_ids_ = r.ids();
-    u.pickup_called_ = r.ids();
-    u.load_requested_ = r.ids();
-    u.pickup_center_ = r.vec3();
-    u.pickup_facing_ = r.quat();
+    {
+        auto pids = r.ids();
+        auto pcal = r.ids();
+        auto lreq = r.ids();
+        const Vector3 pc = r.vec3();
+        const Quaternion pf = r.quat();
+        if (!pids.empty() || !pcal.empty() || !lreq.empty() || !is_zero_v3(pc) || !is_id_quat(pf)) {
+            auto& tc = u.ensure_transport_cold();
+            tc.pickup_ids = std::move(pids);
+            tc.pickup_called = std::move(pcal);
+            tc.load_requested = std::move(lreq);
+            tc.pickup_center = pc;
+            tc.pickup_facing = pf;
+        }
+    }
     u.pickup_ticks_ = r.i32v();
     u.transport_hover_height_ = r.f32v();
     u.auto_land_time_ = r.f32v();
@@ -2212,22 +2314,42 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
             u.ensure_air_flight().idle_landing = std::move(il);
         }
     }
-    u.order_reservation_.held = r.b();
-    u.order_reservation_.order = r.u32v();
-    u.order_reservation_.reserved.x0 = r.i32v();
-    u.order_reservation_.reserved.z0 = r.i32v();
-    u.order_reservation_.reserved.x1 = r.i32v();
-    u.order_reservation_.reserved.z1 = r.i32v();
-    u.land_goal_.held = r.b();
-    u.land_goal_.order = r.u32v();
-    u.land_goal_.asked = r.vec3();
-    u.land_goal_.at = r.vec3();
-    u.land_goal_.arrived = r.b();
+    {
+        Unit::OrderReservation res{};
+        res.held = r.b();
+        res.order = r.u32v();
+        res.reserved.x0 = r.i32v();
+        res.reserved.z0 = r.i32v();
+        res.reserved.x1 = r.i32v();
+        res.reserved.z1 = r.i32v();
+        if (res.held || res.order != 0 || res.reserved.x0 != 0 || res.reserved.z0 != 0 ||
+            res.reserved.x1 != 0 || res.reserved.z1 != 0) {
+            u.ensure_structure_cold().order_reservation = res;
+        }
+    }
+    {
+        Unit::LandGoal lg{};
+        lg.held = r.b();
+        lg.order = r.u32v();
+        lg.asked = r.vec3();
+        lg.at = r.vec3();
+        lg.arrived = r.b();
+        if (lg.held || lg.order != 0 || !is_zero_v3(lg.asked) || !is_zero_v3(lg.at) || lg.arrived) {
+            u.ensure_structure_cold().land_goal = lg;
+        }
+    }
     u.stepping_aside_ = r.b();
     u.aside_goal_ = r.vec3();
     u.beam_up_ticks_ = r.i32v();
-    u.beam_from_ = r.vec3();
-    u.beam_from_orientation_ = r.quat();
+    {
+        const Vector3 bf = r.vec3();
+        const Quaternion bfo = r.quat();
+        if (!is_zero_v3(bf) || !is_id_quat(bfo)) {
+            auto& tc = u.ensure_transport_cold();
+            tc.beam_from = bf;
+            tc.beam_from_orientation = bfo;
+        }
+    }
     u.ferry_phase_ = enum8<Unit::FerryPhase>(r);
     u.ferry_index_ = r.i32v();
     u.ferry_leg_set_ = r.b();
@@ -2257,41 +2379,62 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.holds_storage_ = r.b();
     u.air_class_ = r.b();
     u.docking_slots_ = r.i32v();
-    StagingRules& st = u.staging_rules_;
-    st.refuel_multiplier = r.f32v();
-    st.repair_amount = r.f32v();
-    st.repair_energy = r.f32v();
-    st.repair_mass = r.f32v();
-    st.scan_radius = r.f32v();
-    AirCombatRules& ar = u.air_combat_rules_;
-    ar.winged = r.b();
-    for (f32* v : {&ar.min_airspeed, &ar.combat_turn_speed, &ar.tight_turn_multiplier,
-                   &ar.sustained_turn_threshold, &ar.engage_distance, &ar.break_off_trigger,
-                   &ar.break_off_distance})
-        *v = r.f32v();
-    ar.break_off_if_near_new_target = r.b();
-    for (f32* v : {&ar.random_break_off_distance_mult, &ar.random_min_change_combat_state_time,
-                   &ar.random_max_change_combat_state_time, &ar.predict_ahead_for_bomb_drop,
-                   &ar.attack_elevation, &ar.k_turn, &ar.k_turn_damping, &ar.k_move,
-                   &ar.k_move_damping, &ar.k_lift, &ar.k_lift_damping, &ar.lift_factor})
-        *v = r.f32v();
-    ar.hover_over_attack = r.b();
-    ar.circling_dir_change = r.b();
-    for (f32* v :
-         {&ar.circling_min_airspeed, &ar.circling_turn_mult, &ar.circling_radius_min,
-          &ar.circling_radius_max, &ar.circling_radius_vs_air_mult, &ar.circling_elevation_ratio,
-          &ar.circling_change_frequency, &ar.bank_factor, &ar.k_roll, &ar.k_roll_damping})
-        *v = r.f32v();
-    ar.bank_forward = r.b();
-    AirCombatState& ac = u.air_combat_;
-    ac.state = r.u8v();
-    ac.timeout_tick = r.u32v();
-    ac.sustained_turn_ticks = r.i32v();
-    ac.flying = r.b();
-    ac.circle_reverse = r.b();
-    ac.circle_elevation = r.f32v();
-    ac.circle_radius_ratio = r.f32v();
-    ac.circle_anchor = r.vec3();
+    {
+        StagingRules st{};
+        st.refuel_multiplier = r.f32v();
+        st.repair_amount = r.f32v();
+        st.repair_energy = r.f32v();
+        st.repair_mass = r.f32v();
+        st.scan_radius = r.f32v();
+        const StagingRules def_st{};
+        if (st.refuel_multiplier != def_st.refuel_multiplier ||
+            st.repair_amount != def_st.repair_amount || st.repair_energy != def_st.repair_energy ||
+            st.repair_mass != def_st.repair_mass || st.scan_radius != def_st.scan_radius) {
+            u.ensure_air_flight().staging_rules = st;
+        }
+    }
+    {
+        AirCombatRules ar{};
+        ar.winged = r.b();
+        for (f32* v : {&ar.min_airspeed, &ar.combat_turn_speed, &ar.tight_turn_multiplier,
+                       &ar.sustained_turn_threshold, &ar.engage_distance, &ar.break_off_trigger,
+                       &ar.break_off_distance})
+            *v = r.f32v();
+        ar.break_off_if_near_new_target = r.b();
+        for (f32* v : {&ar.random_break_off_distance_mult, &ar.random_min_change_combat_state_time,
+                       &ar.random_max_change_combat_state_time, &ar.predict_ahead_for_bomb_drop,
+                       &ar.attack_elevation, &ar.k_turn, &ar.k_turn_damping, &ar.k_move,
+                       &ar.k_move_damping, &ar.k_lift, &ar.k_lift_damping, &ar.lift_factor})
+            *v = r.f32v();
+        ar.hover_over_attack = r.b();
+        ar.circling_dir_change = r.b();
+        for (f32* v : {&ar.circling_min_airspeed, &ar.circling_turn_mult, &ar.circling_radius_min,
+                       &ar.circling_radius_max, &ar.circling_radius_vs_air_mult,
+                       &ar.circling_elevation_ratio, &ar.circling_change_frequency, &ar.bank_factor,
+                       &ar.k_roll, &ar.k_roll_damping})
+            *v = r.f32v();
+        ar.bank_forward = r.b();
+        const AirCombatRules def_ar{};
+        if (ar != def_ar) {
+            u.ensure_air_flight().air_combat_rules = ar;
+        }
+    }
+    {
+        AirCombatState ac{};
+        ac.state = r.u8v();
+        ac.timeout_tick = r.u32v();
+        ac.sustained_turn_ticks = r.i32v();
+        ac.flying = r.b();
+        ac.circle_reverse = r.b();
+        ac.circle_elevation = r.f32v();
+        ac.circle_radius_ratio = r.f32v();
+        ac.circle_anchor = r.vec3();
+        if (ac.state != 0 || ac.timeout_tick != 0 || ac.sustained_turn_ticks != 0 || ac.flying ||
+            ac.circle_reverse || ac.circle_elevation != 0.0f || ac.circle_radius_ratio != 1.0f ||
+            !is_zero_v3(ac.circle_anchor)) {
+            u.ensure_air_flight().air_combat = ac;
+        }
+    }
     u.heading_ = r.f32v();
     u.pitch_ = r.f32v();
     u.bank_angle_ = r.f32v();
@@ -2336,7 +2479,7 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
             fx.roll_stability = rs;
         }
     }
-    u.vert_event_ = r.str();
+    u.vert_event_ = Unit::parse_vert_event(r.str());
     u.motion_state_ = enum8<Unit::MotionState>(r);
     u.tumble_torque_ = r.vec3();
     u.velocity_ = r.vec3();
@@ -2408,11 +2551,14 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     // raised_platform_structures_dirty_, max_skirt_reach_, max_skirt_reach_dirty_,
     // target_grid_width_, target_grid_height_, target_cells_, target_army_counts_,
     // active_target_armies_mask_, target_grid_dirty_, army_units_, overflow_army_units_,
-    // army_units_dirty_, live_queue_command_refs_, live_queue_command_refs_dirty_,
+    // armed_army_units_, armed_overflow_army_units_, econ_units_, econ_army_units_,
+    // econ_overflow_army_units_, army_units_dirty_, army_unit_cost_total_, army_unit_cost_dirty_,
+    // proj_cells_,
+    // destroyed_this_tick_, live_queue_command_refs_, live_queue_command_refs_dirty_,
     // rally_units_, rally_units_dirty_, pending_kill_cleanup_, pending_kill_cleanup_dirty_,
     // storage_units_, storage_units_dirty_, jammer_units_, jammer_units_dirty_,
     // dirty_blips_, gone_recon_entities_, dirty_coords_, dirty_coords_batch_,
-    // dirty_coords_all_, dirty_coords_has_dead_)
+    // dirty_coords_all_, dirty_coords_has_dead_, destroy_epoch_, proj_shooter_epoch_)
     // and Unit's transient index / recon mask caches (intel_dirty_, recon_held_stamp_,
     // recon_any_mask_, recon_omni_mask_, los_ever_mask_, target_grid_cell_, target_grid_slot_,
     // target_grid_army_slot_, in_storage_index_)

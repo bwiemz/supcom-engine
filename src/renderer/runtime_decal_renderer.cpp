@@ -95,6 +95,26 @@ f32 effective_cutoff(f32 cutoff) {
     return cutoff <= 0.0f ? std::numeric_limits<f32>::infinity() : cutoff;
 }
 
+/// The strategic-zoom bypass before any grid is synced: true when no entry
+/// of a list can draw, judged from its conservative bounds (every LOD point
+/// within its XZ box and the terrain's height range, no cutoff above its
+/// largest). Whenever this holds the grid's own bypass would too (its box
+/// and cutoff lie within these), so skipping the grid changes nothing drawn.
+bool lod_bounds_bypass(const RuntimeDecals::LodBounds& b, const map::Terrain& terrain,
+                       const std::array<f32, 16>& view, const std::array<f32, 3>& eye,
+                       f32 half_width, bool inclusive) {
+    if (!b.any) return true;
+    if (!(half_width > 0.0f) || !std::isfinite(b.max_cutoff)) return false;
+    // Every LOD point's height is the terrain's somewhere: within its range
+    // (which only ever widens), padded against rounding.
+    constexpr f32 kPad = 1.0f;
+    const map::Heightmap& hm = terrain.heightmap();
+    const std::array<f32, 3> bmin = {b.min_x, hm.min_height() - kPad, b.min_z};
+    const std::array<f32, 3> bmax = {b.max_x, hm.max_height() + kPad, b.max_z};
+    const f32 metric = aabb_min_lod_metric(view, eye, half_width, bmin, bmax);
+    return inclusive ? metric >= b.max_cutoff : metric > b.max_cutoff;
+}
+
 } // namespace
 
 void RuntimeDecalRenderer::SpatialGrid::reset(u32 map_w, u32 map_h) {
@@ -209,6 +229,7 @@ void RuntimeDecalRenderer::clear() {
     scratch_indices_.clear();
     dead_indices_ = 0;
     gathered_generation_ = ~0u;
+    gathered_erase_generation_ = ~0u;
     ++index_base_version_;
     last_tick_.reset();
     last_terrain_ = nullptr;
@@ -221,10 +242,13 @@ void RuntimeDecalRenderer::clear() {
         index_slot_uploaded_[i] = 0;
     }
     decal_grid_.clear();
-    decal_grid_generation_ = ~0u;
+    decal_grid_erase_gen_ = ~0u;
+    decal_grid_count_ = 0;
+    decal_grid_valid_ = false;
     visible_decals_.clear();
     splat_grid_.clear();
     splat_grid_erase_gen_ = ~0u;
+    splat_grid_valid_ = false;
     splat_grid_count_ = 0;
     visible_splats_.clear();
     splat_tex_cache_.clear();
@@ -249,15 +273,18 @@ void RuntimeDecalRenderer::update(const sim::WorldSnapshot* snap, i32 focus_army
         indices_.clear();
         dead_indices_ = 0;
         gathered_generation_ = ~0u;
+        gathered_erase_generation_ = ~0u;
         ++index_base_version_;
         for (u32 i = 0; i < FRAMES_IN_FLIGHT; ++i) {
             index_slot_version_[i] = 0;
             index_slot_uploaded_[i] = 0;
         }
         decal_grid_.reset(terrain.map_width(), terrain.map_height());
-        decal_grid_generation_ = ~0u;
+        decal_grid_count_ = 0;
+        decal_grid_valid_ = false;
         splat_grid_.reset(terrain.map_width(), terrain.map_height());
         splat_grid_erase_gen_ = ~0u;
+        splat_grid_valid_ = false;
         splat_grid_count_ = 0;
         splat_tex_cache_.clear();
     }
@@ -274,19 +301,22 @@ void RuntimeDecalRenderer::update(const sim::WorldSnapshot* snap, i32 focus_army
     }
     upload_indices(fi);
 
-    if (decal_grid_generation_ != decals_.generation()) {
-        rebuild_decal_grid(terrain);
-        decal_grid_generation_ = decals_.generation();
-    }
-
-    // The decals: O(1) strategic-zoom bypass + 64x64 spatial tile culling,
-    // sorting surviving indices back into exact insertion order.
+    // The decals: O(1) strategic-zoom bypass (first from the list's own
+    // bounds, before the grid is touched: zoomed out, the grid is never
+    // synced, and catches up the first frame it is needed) + 64x64 spatial
+    // tile culling, sorting surviving indices back into exact insertion order.
     const auto& decals = decals_.decals();
-    const bool decals_bypassed =
-        !decal_grid_.has_any || !index_buf_[fi].buffer ||
-        (half_width > 0.0f && std::isfinite(decal_grid_.all_max_cutoff_lod) &&
-         aabb_min_lod_metric(view, eye, half_width, decal_grid_.all_lod_min,
-                             decal_grid_.all_lod_max) >= decal_grid_.all_max_cutoff_lod);
+    bool decals_bypassed =
+        !index_buf_[fi].buffer ||
+        lod_bounds_bypass(decals_.decal_lod_bounds(), terrain, view, eye, half_width, true);
+    if (!decals_bypassed) {
+        sync_decal_grid(terrain);
+        decals_bypassed =
+            !decal_grid_.has_any ||
+            (half_width > 0.0f && std::isfinite(decal_grid_.all_max_cutoff_lod) &&
+             aabb_min_lod_metric(view, eye, half_width, decal_grid_.all_lod_min,
+                                 decal_grid_.all_lod_max) >= decal_grid_.all_max_cutoff_lod);
+    }
     if (!decals_bypassed) {
         visible_decals_.clear();
         for (u32 tid : decal_grid_.non_empty) {
@@ -299,6 +329,7 @@ void RuntimeDecalRenderer::update(const sim::WorldSnapshot* snap, i32 focus_army
             }
             for (u32 idx : tile.indices) {
                 const RuntimeDecals::Decal& d = decals[idx];
+                if (d.expired) continue;
                 const Gathered& g = gathered_[idx];
                 if (graphics_fidelity == 0 && d.fidelity > 0) continue;
                 if (!frustum.is_sphere_visible(g.mid_x, g.ground_y, g.mid_z, g.radius + 64.0f))
@@ -387,11 +418,17 @@ void RuntimeDecalRenderer::gather(const map::Terrain& terrain, const TerrainMesh
                                   TextureCache& textures, bool sync_textures) {
     const auto& decals = decals_.decals();
     // Append-only fast path: existing decals remain an intact prefix, so only
-    // gather geometry and terrain indices for newly appended decals.
+    // gather geometry and terrain indices for newly appended decals. With no
+    // compaction since the last gather (expired decals stay in place as
+    // tombstones) the prefix is intact by construction; only after one is it
+    // checked entry by entry.
     bool prefix_matches = gathered_.size() <= decals.size();
-    for (size_t i = 0; prefix_matches && i < gathered_.size(); ++i) {
-        if (!same_decal_geometry(gathered_[i], decals[i])) prefix_matches = false;
+    if (prefix_matches && gathered_erase_generation_ != decals_.decal_erase_generation()) {
+        for (size_t i = 0; prefix_matches && i < gathered_.size(); ++i) {
+            if (!same_decal_geometry(gathered_[i], decals[i])) prefix_matches = false;
+        }
     }
+    gathered_erase_generation_ = decals_.decal_erase_generation();
     if (prefix_matches) {
         for (size_t i = gathered_.size(); i < decals.size(); ++i) {
             Gathered& g = gathered_.emplace_back();
@@ -458,27 +495,35 @@ void RuntimeDecalRenderer::gather(const map::Terrain& terrain, const TerrainMesh
     gathered_generation_ = decals_.generation();
 }
 
-void RuntimeDecalRenderer::rebuild_decal_grid(const map::Terrain& terrain) {
-    decal_grid_.reset(terrain.map_width(), terrain.map_height());
+void RuntimeDecalRenderer::sync_decal_grid(const map::Terrain& terrain) {
     const auto& decals = decals_.decals();
     const size_t n = std::min(decals.size(), gathered_.size());
-    for (size_t i = 0; i < n; ++i) {
+    const u32 erase_gen = decals_.decal_erase_generation();
+    if (!decal_grid_valid_ || erase_gen != decal_grid_erase_gen_ || n < decal_grid_count_) {
+        decal_grid_.reset(terrain.map_width(), terrain.map_height());
+        decal_grid_count_ = 0;
+        decal_grid_erase_gen_ = erase_gen;
+        decal_grid_valid_ = true;
+    }
+    for (size_t i = decal_grid_count_; i < n; ++i) {
         const Gathered& g = gathered_[i];
         if (g.index_count == 0) continue;
         decal_grid_.insert(static_cast<u32>(i), g.mid_x, g.ground_y, g.mid_z, g.radius + 64.0f,
                            g.mid_x, g.ground_y, g.mid_z, decals[i].info.cut_off_lod);
     }
+    decal_grid_count_ = n;
 }
 
 void RuntimeDecalRenderer::sync_splat_grid(const map::Terrain& terrain) {
     const auto& splats = decals_.splats();
     const u32 erase_gen = decals_.splat_erase_generation();
-    const bool full_rebuild =
-        erase_gen != splat_grid_erase_gen_ || splats.size() < splat_grid_count_;
+    const bool full_rebuild = !splat_grid_valid_ || erase_gen != splat_grid_erase_gen_ ||
+                              splats.size() < splat_grid_count_;
     if (full_rebuild) {
         splat_grid_.reset(terrain.map_width(), terrain.map_height());
         splat_grid_count_ = 0;
         splat_grid_erase_gen_ = erase_gen;
+        splat_grid_valid_ = true;
     }
     if (splat_tex_cache_.size() != splats.size()) {
         splat_tex_cache_.resize(splats.size());
@@ -550,8 +595,6 @@ void RuntimeDecalRenderer::build_splats(const map::Terrain& terrain,
     auto* out = static_cast<SplatVertex*>(splat_mapped_[fi]);
     if (!out || !splat_pipeline_) return;
 
-    sync_splat_grid(terrain);
-
     constexpr std::array<std::array<f32, 2>, 4> kLocal = {{{0, 0}, {1, 0}, {1, 1}, {0, 1}}};
     const u64 tex_epoch = textures.epoch();
     u32 budget = 0;
@@ -573,12 +616,19 @@ void RuntimeDecalRenderer::build_splats(const map::Terrain& terrain,
     // Runtime splats: O(1) strategic-zoom bypass + 64x64 spatial tile culling,
     // sorting surviving indices back into exact insertion order before applying
     // the kMaxSplats budget.
+    // Zoomed out, the grid is never synced (nor new splats placed) until a
+    // frame needs it.
     const auto& splats = decals_.splats();
-    const bool splats_bypassed =
-        !splat_grid_.has_any ||
-        (half_width > 0.0f && std::isfinite(splat_grid_.all_max_cutoff_lod) &&
-         aabb_min_lod_metric(view, eye, half_width, splat_grid_.all_lod_min,
-                             splat_grid_.all_lod_max) > splat_grid_.all_max_cutoff_lod);
+    bool splats_bypassed =
+        lod_bounds_bypass(decals_.splat_lod_bounds(), terrain, view, eye, half_width, false);
+    if (!splats_bypassed) {
+        sync_splat_grid(terrain);
+        splats_bypassed =
+            !splat_grid_.has_any ||
+            (half_width > 0.0f && std::isfinite(splat_grid_.all_max_cutoff_lod) &&
+             aabb_min_lod_metric(view, eye, half_width, splat_grid_.all_lod_min,
+                                 splat_grid_.all_lod_max) > splat_grid_.all_max_cutoff_lod);
+    }
     if (!splats_bypassed) {
         visible_splats_.clear();
         for (u32 tid : splat_grid_.non_empty) {
@@ -591,6 +641,7 @@ void RuntimeDecalRenderer::build_splats(const map::Terrain& terrain,
             }
             for (u32 idx : tile.indices) {
                 const RuntimeDecals::Decal& s = splats[idx];
+                if (s.expired) continue;
                 if (graphics_fidelity == 0 && s.fidelity > 0) continue;
                 const auto& corners = s.corners;
                 if (!frustum.is_sphere_visible(s.mid_x, corners[0][1], s.mid_z, s.radius + 64.0f))

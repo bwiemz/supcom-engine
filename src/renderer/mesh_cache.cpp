@@ -112,6 +112,9 @@ void MeshCache::init(VkDevice device, VmaAllocator allocator, GpuUploads& upload
     if (texture_epoch_ <= 1) {
         texture_epoch_ = next_texture_epoch();
     }
+    if (lod_epoch_ <= 1) {
+        lod_epoch_ = next_texture_epoch();
+    }
 }
 
 void MeshCache::invalidate_textures() {
@@ -177,11 +180,11 @@ void remap_vertex_bones(sim::SCMMesh& mesh, const std::vector<u8>& remap) {
     }
 }
 
-const GPUMesh* MeshCache::get_lod(InternedString blueprint_id, f32 metric, lua_State* L) {
+const LODSet* MeshCache::get_or_load_lod_set(InternedString blueprint_id, lua_State* L) {
     if (device_ == VK_NULL_HANDLE) return nullptr;
 
     if (auto it = lod_cache_.find(blueprint_id); it != lod_cache_.end()) {
-        return lod_at(it->second, metric);
+        return &it->second;
     }
 
     if (failed_.count(blueprint_id)) return nullptr;
@@ -192,8 +195,13 @@ const GPUMesh* MeshCache::get_lod(InternedString blueprint_id, f32 metric, lua_S
         return nullptr;
     }
 
-    // Recurse once now that lod_cache_ is populated
-    return get_lod(blueprint_id, metric, L);
+    auto it = lod_cache_.find(blueprint_id);
+    return it != lod_cache_.end() ? &it->second : nullptr;
+}
+
+const GPUMesh* MeshCache::get_lod(InternedString blueprint_id, f32 metric, lua_State* L) {
+    const LODSet* set = get_or_load_lod_set(blueprint_id, L);
+    return set ? lod_at(*set, metric) : nullptr;
 }
 
 const GPUMesh* MeshCache::get_lod(const std::string& blueprint_id, f32 metric, lua_State* L) {
@@ -932,6 +940,7 @@ void MeshCache::destroy(VkDevice device, VmaAllocator allocator) {
     scale_cache_.clear();
     forget_reaches();
     invalidate_textures();
+    lod_epoch_ = next_texture_epoch();
 }
 
 } // namespace osc::renderer

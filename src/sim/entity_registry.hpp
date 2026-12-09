@@ -15,7 +15,9 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
+#include <span>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
@@ -169,6 +171,45 @@ public:
     /// ids alone.
     std::array<u32, 16> family_counts() const;
 
+    /// Monotonic counter incremented on every unregister_entity() / clear(), allowing
+    /// loops that hold Entity* across callbacks to skip redundant find(id) checks.
+    u64 destroy_epoch() const noexcept { return destroy_epoch_; }
+
+    /// Monotonic counter incremented whenever a projectile's `shooters` list changes.
+    u64 proj_shooter_epoch() const noexcept { return proj_shooter_epoch_; }
+    void bump_proj_shooter_epoch() noexcept { ++proj_shooter_epoch_; }
+
+    /// Entity IDs marked destroyed since the last clear_destroyed_this_tick() call
+    /// (for O(destroyed) effect detachment in SimState::tick).
+    std::span<const EntityId> destroyed_this_tick() const noexcept { return destroyed_this_tick_; }
+    void clear_destroyed_this_tick() noexcept { destroyed_this_tick_.clear(); }
+
+    /// The unit's place in any_unit_collider's unit_cells_ walk:
+    /// (cell_index << 32) | slot in that cell, or std::nullopt if unindexed.
+    std::optional<u64> unit_cell_order_key(EntityId id) const;
+
+    /// Collect live non-destroyed projectiles within `radius` of (x, z) into `out` (cleared first),
+    /// sorted in ascending EntityId order (matching collect_in_radius).
+    void projectiles_in_radius_into(f32 x, f32 z, f32 radius, std::vector<Projectile*>& out) const;
+
+    /// Live armed (!weapons().empty()) units belonging to `army` (0 <= army < kIndexedArmies),
+    /// in canonical registration (creation) order.
+    const std::vector<Unit*>& armed_army_units(i32 army) const;
+    const std::vector<Unit*>& armed_overflow_army_units() const;
+    void note_unit_armed(Unit& unit) const;
+
+    /// Live units that have an allocated `UnitEconomy` sidecar, globally and per-army, in
+    /// canonical registration order (skips combat units without economy in
+    /// econ_zero/update_economy).
+    const std::vector<Unit*>& econ_units() const;
+    const std::vector<Unit*>& econ_army_units(i32 army) const;
+    void note_unit_has_economy(Unit& unit) const;
+
+    /// Cached Moho GetArmyUnitCostTotal for `army` (exact f32 sum in registration order,
+    /// recomputed only when a unit of `army` registers/dies/destroys/transfers/changes cap_cost).
+    f32 army_unit_cost_total(i32 army) const;
+    void note_army_unit_cost_dirty(i32 army) const noexcept;
+
     /// Free the entities unregistered since the last call. An unregistered
     /// entity leaves every lookup immediately but its memory lives until
     /// here: scripts routinely destroy a unit from inside one of its own
@@ -195,6 +236,7 @@ public:
     const CollisionCells& collision_cells() const { return cells_; }
     /// Prop-free 16u spatial grid for projectile and collision-beam line queries.
     const LineColliderGrid& line_colliders() const { return line_colliders_; }
+    LineColliderGrid& line_colliders_mut() { return line_colliders_; }
     /// Commit every entity's move, in id order (Moho's AdvanceCoords over its coordinate list).
     void advance_coords();
     /// Record an entity whose pending/last transform or velocity needs advance_coords().
@@ -708,6 +750,14 @@ private:
             const u32 idx = moho & 0xFFFFFu;
             return idx < gslots.size() ? &gslots[idx] : nullptr;
         }
+        const GridSlots* find_grid_slots(u32 moho) const noexcept {
+            if (prefix_to_bucket_.empty()) return nullptr;
+            const u16 bi = prefix_to_bucket_[moho >> 20];
+            if (bi == kNoBucket) return nullptr;
+            const auto& gslots = buckets_[bi].grid_slots;
+            const u32 idx = moho & 0xFFFFFu;
+            return idx < gslots.size() ? &gslots[idx] : nullptr;
+        }
 
         void clear_grid_slots() noexcept {
             for (auto& b : buckets_) {
@@ -851,6 +901,8 @@ private:
     std::deque<EntityId> deletion_queue_;
     std::vector<EntityId> walk_;
     UnregisterHook unregister_hook_;
+    u64 destroy_epoch_ = 0;
+    mutable std::vector<EntityId> destroyed_this_tick_;
 
     SimRandom default_random_;
     SimRandom* sim_random_ = &default_random_;
@@ -871,6 +923,7 @@ private:
         Entity* entity;
     };
     std::vector<std::vector<UnitRef>> unit_cells_;
+    std::vector<std::vector<UnitRef>> proj_cells_;
     u32 prop_grid_width_ = 0;
     u32 prop_grid_height_ = 0;
     std::vector<std::vector<UnitRef>> prop_cells_;
@@ -900,6 +953,7 @@ private:
     mutable bool command_holders_dirty_ = false;
     mutable u64 next_command_holder_version_ = 1;
     mutable u64 favors_water_epoch_ = 1;
+    u64 proj_shooter_epoch_ = 1;
     mutable std::unordered_map<EntityId, std::vector<Unit*>> captors_by_target_;
     mutable bool captors_dirty_ = false;
     mutable std::vector<Unit*> staging_platforms_;
@@ -910,7 +964,17 @@ private:
     mutable bool max_skirt_reach_dirty_ = false;
     mutable std::array<std::vector<Unit*>, kIndexedArmies> army_units_;
     mutable std::vector<Unit*> overflow_army_units_;
+    mutable std::array<std::vector<Unit*>, kIndexedArmies> armed_army_units_;
+    mutable std::vector<Unit*> armed_overflow_army_units_;
+    mutable std::vector<Unit*> econ_units_;
+    mutable std::array<std::vector<Unit*>, kIndexedArmies> econ_army_units_;
+    mutable std::vector<Unit*> econ_overflow_army_units_;
     mutable bool army_units_dirty_ = false;
+    mutable std::array<f32, kIndexedArmies> army_unit_cost_total_{};
+    mutable std::array<bool, kIndexedArmies> army_unit_cost_dirty_{
+        true, true, true, true, true, true, true, true, true, true, true,
+        true, true, true, true, true, true, true, true, true, true, true,
+        true, true, true, true, true, true, true, true, true, true};
     mutable std::unordered_map<u32, u32> live_queue_command_refs_;
     mutable bool live_queue_command_refs_dirty_ = false;
     mutable std::vector<Unit*> rally_units_;

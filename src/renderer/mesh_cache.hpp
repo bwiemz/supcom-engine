@@ -362,6 +362,10 @@ public:
     const LODSet* get_lod_set(InternedString blueprint_id) const;
     const LODSet* get_lod_set(const std::string& blueprint_id) const;
 
+    /// Returns the blueprint's LODSet, loading and caching it on first access.
+    /// Pointer stays stable across insertions until `destroy()` bumps `lod_epoch()`.
+    const LODSet* get_or_load_lod_set(InternedString blueprint_id, lua_State* L);
+
     /// An SCM file drawn with `albedo` by the shader `shader` (a UI world
     /// mesh's, MeshName's), loaded once. Null if it can't be.
     const GPUMesh* get_file(const std::string& scm_path, const std::string& albedo,
@@ -393,6 +397,9 @@ public:
     /// scene teardown or TextureCache rebuild to invalidate stale descriptors.
     u64 texture_epoch() const { return texture_epoch_; }
     void invalidate_textures();
+
+    /// Monotonic token guarding cached `const LODSet*` pointers across `destroy()`.
+    u64 lod_epoch() const { return lod_epoch_; }
 
     void destroy(VkDevice device, VmaAllocator allocator);
 
@@ -469,6 +476,7 @@ private:
     std::vector<LodFields> read_lods(const std::string& mesh_bp_id, lua_State* L);
     std::unordered_set<InternedString, InternedHash> failed_;
     u64 texture_epoch_ = 1;
+    u64 lod_epoch_ = 1;
 
     VkDevice device_ = VK_NULL_HANDLE;
     VmaAllocator allocator_ = VK_NULL_HANDLE;

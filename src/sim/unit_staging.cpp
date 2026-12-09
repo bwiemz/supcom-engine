@@ -221,7 +221,7 @@ OrderStep Unit::order_refuel(UnitCommand& cmd, SimContext& ctx) {
     static const CategoryName kCarrier{"CARRIER"};
     const bool carrier = pad->has_category(kCarrier);
     if (carrier && cmd.dock_phase == DockPhase::Reserve) {
-        if (landing_.phase == LandPhase::None) {
+        if (landing_phase() == static_cast<u32>(LandPhase::None)) {
             circle(*pad);
             if (still_waiting(cmd.dock_wait)) return OrderStep::Hold;
             if (!pad->transport_has_available_storage()) {
@@ -372,11 +372,13 @@ Unit::LandStep Unit::carrier_land_step(Unit& carrier, bool refuel, SimContext& c
     // once under way, needs it still taking units in.
     if (refuel) {
         if (!carrier.is_idle_state() || carrier.diving() || carrier.surfacing()) return fail();
-    } else if (landing_.phase != LandPhase::None && !carrier.has_unit_state("TransportLoading")) {
+    } else if (landing_phase() != static_cast<u32>(LandPhase::None) &&
+               !carrier.has_unit_state("TransportLoading")) {
         return fail();
     }
 
-    if (landing_.phase == LandPhase::None) {
+    auto& landing = ensure_air_flight().landing;
+    if (landing.phase == LandPhase::None) {
         // The landing begins: CUnitCarrierLand's constructor makes the
         // carrier its unit's focus (Unit::SetFocusEntity), and the script
         // hears OnAssignedFocusEntity before the task first looks for room.
@@ -391,62 +393,63 @@ Unit::LandStep Unit::carrier_land_step(Unit& carrier, bool refuel, SimContext& c
         }
         const std::optional<StoragePlace> place = carrier.reserve_storage(me);
         if (!place) return fail();
-        landing_ = {};
-        landing_.carrier = carrier.entity_id();
-        landing_.place = *place;
+        landing = {};
+        landing.carrier = carrier.entity_id();
+        landing.place = *place;
         const f32 standoff = static_cast<f32>(place->delay) + 20.0f;
-        landing_.approach = {place->point.x - dmath::sin(place->heading) * standoff, place->point.y,
-                             place->point.z - dmath::cos(place->heading) * standoff};
-        landing_.phase = LandPhase::Approach;
+        landing.approach = {place->point.x - dmath::sin(place->heading) * standoff, place->point.y,
+                            place->point.z - dmath::cos(place->heading) * standoff};
+        landing.phase = LandPhase::Approach;
         set_unit_state("TransportLoading", true);
         navigator_.abort_move();
         return LandStep::Landing;
     }
 
-    if (landing_.phase == LandPhase::Approach) {
+    if (landing.phase == LandPhase::Approach) {
         // In to the point it comes in from, down at the deck's height, facing
         // the way the place does.
-        if (!settle_over(landing_.approach, landing_.place.heading, landing_.glided, ctx)) {
+        if (!settle_over(landing.approach, landing.place.heading, landing.glided, ctx)) {
             return LandStep::Landing;
         }
-        landing_.phase = LandPhase::Hold;
+        landing.phase = LandPhase::Hold;
     }
 
-    if (landing_.phase == LandPhase::Hold) {
+    if (landing.phase == LandPhase::Hold) {
         // A carrier under water is waited for (Moho looks again 4 ticks
         // later); then the deck's height is fixed, and the unit waits its turn.
-        if (!landing_.deck_set) {
-            if (still_waiting(landing_.wait)) return LandStep::Landing;
+        if (!landing.deck_set) {
+            if (still_waiting(landing.wait)) return LandStep::Landing;
             if (carrier.layer() == "Sub" || carrier.layer() == "Seabed") {
-                landing_.wait = 4;
+                landing.wait = 4;
                 return LandStep::Landing;
             }
-            landing_.place.point.y = carrier.position().y + landing_.place.height;
-            landing_.deck_set = true;
-            landing_.wait = landing_.place.delay > 1 ? landing_.place.delay - 1 : 0;
+            landing.place.point.y = carrier.position().y + landing.place.height;
+            landing.deck_set = true;
+            landing.wait = landing.place.delay > 1 ? landing.place.delay - 1 : 0;
             return LandStep::Landing;
         }
-        if (still_waiting(landing_.wait)) return LandStep::Landing;
-        landing_.phase = LandPhase::Descend;
+        if (still_waiting(landing.wait)) return LandStep::Landing;
+        landing.phase = LandPhase::Descend;
     }
 
     // Descend: onto the place; there the carrier stores it.
-    if (!settle_over(landing_.place.point, landing_.place.heading, landing_.glided, ctx)) {
+    if (!settle_over(landing.place.point, landing.place.heading, landing.glided, ctx)) {
         return LandStep::Landing;
     }
     carrier.add_to_storage(*this, ctx.registry, ctx.L);
     if (destroyed() || !in_registry()) return LandStep::Failed;
     if (transport_id_ != carrier.entity_id()) return fail();
-    landing_ = {};
+    landing = {};
     set_unit_state("TransportLoading", false);
     return LandStep::Stored;
 }
 
 void Unit::abandon_landing(EntityRegistry& registry) {
-    if (landing_.phase != LandPhase::None)
-        if (Unit* carrier = live_unit(registry, landing_.carrier))
+    if (air_flight_ && air_flight_->landing.phase != LandPhase::None) {
+        if (Unit* carrier = live_unit(registry, air_flight_->landing.carrier))
             carrier->clear_storage_reservation(entity_id());
-    landing_ = {};
+        air_flight_->landing = {};
+    }
     set_unit_state("TransportLoading", false);
 }
 
@@ -523,21 +526,23 @@ OrderStep Unit::order_staging_load(UnitCommand& cmd, SimContext& ctx) {
         return OrderStep::Hold;
     }
     const EntityId me = entity_id();
-    std::erase_if(pickup_ids_, [&](EntityId id) {
-        const Unit* u = live_unit(ctx.registry, id);
-        if (u && u->transport_id() == me) {
+    if (transport_cold_) {
+        std::erase_if(transport_cold_->pickup_ids, [&](EntityId id) {
+            const Unit* u = live_unit(ctx.registry, id);
+            if (u && u->transport_id() == me) {
+                return true;
+            }
+            if (u && !u->is_dying() && !u->command_queue_.empty() &&
+                u->command_queue_.front().command_id == order_id) {
+                return false;
+            }
+            if (transport_cold_->transport_slots) {
+                transport_cold_->transport_slots->release(id);
+            }
             return true;
-        }
-        if (u && !u->is_dying() && !u->command_queue_.empty() &&
-            u->command_queue_.front().command_id == order_id) {
-            return false;
-        }
-        if (transport_slots_) {
-            transport_slots_->release(id);
-        }
-        return true;
-    });
-    if (!pickup_ids_.empty() || !cargo_ids_.empty()) {
+        });
+    }
+    if (!pickup_ids().empty() || !cargo_ids().empty()) {
         cmd.task_wait = kRefuelPollTicks;
         return OrderStep::Hold;
     }
@@ -685,7 +690,7 @@ Unit* Unit::find_platform(SimContext& ctx) {
         if (!pad.has_category(kStaging) || pad.is_dying() || pad.is_being_built()) continue;
         const f32 dx = position().x - pad.position().x;
         const f32 dz = position().z - pad.position().z;
-        if (std::sqrt(dx * dx + dz * dz) > pad.staging_rules_.scan_radius) continue;
+        if (std::sqrt(dx * dx + dz * dz) > pad.staging_rules().scan_radius) continue;
         if (sim && sim->has_playable_rect() &&
             (pad.position().x < sim->playable_x0() || pad.position().x > sim->playable_x1() ||
              pad.position().z < sim->playable_z0() || pad.position().z > sim->playable_z1()))
@@ -716,8 +721,10 @@ bool Unit::tick_fuel(f64 dt, SimContext& ctx, Unit* platform) {
     // The repair asks for resources only while the unit is docked and damaged.
     if (!platform) {
         dock_repair_asked_ = false;
-        economy_.dock_repair_mass = 0;
-        economy_.dock_repair_energy = 0;
+        if (economy_) {
+            economy_->dock_repair_mass = 0;
+            economy_->dock_repair_energy = 0;
+        }
     }
     if (fuel_ratio_ < 0 || fuel_use_time_ <= 0) return true;
     auto* L = ctx.L;
@@ -727,7 +734,7 @@ bool Unit::tick_fuel(f64 dt, SimContext& ctx, Unit* platform) {
         // Landed, or hovering, it refuels by itself (Moho's ProcessFuelLevels,
         // for the vertical events Bottom and Hover): kFuelTickScale again
         // where a platform's RefuelingMultiplier would be.
-        if (vert_event_ == "Bottom" || vert_event_ == "Hover") {
+        if (vert_event_ == VertEvent::Bottom || vert_event_ == VertEvent::Hover) {
             fuel_ratio_ = std::min(before + fuel_recharge_rate_ / fuel_use_time_ * kFuelTickScale *
                                                 kFuelTickScale,
                                    1.0f);
@@ -747,7 +754,7 @@ bool Unit::tick_fuel(f64 dt, SimContext& ctx, Unit* platform) {
         return true;
     }
 
-    const StagingRules& pad = platform->staging_rules_;
+    const StagingRules& pad = platform->staging_rules();
     const bool needs_repair = health() < max_health();
     if (!refuel_started_ && before < 1.0f) {
         refuel_started_ = true;
@@ -758,17 +765,20 @@ bool Unit::tick_fuel(f64 dt, SimContext& ctx, Unit* platform) {
         // Moho asks the army for the platform's RepairConsume* and heals
         // RefuelingRepairAmount / 10 whenever the request is met: each tick
         // the economy can afford it, the first tick only asking.
-        if (dock_repair_asked_ && take_grant(economy_.dock_repair_request, ctx)) {
+        auto& econ = economy();
+        if (dock_repair_asked_ && take_grant(econ.dock_repair_request, ctx)) {
             set_health(std::min(max_health(), health() + pad.repair_amount * kFuelTickScale));
         }
         refuel_started_ = true;
         dock_repair_asked_ = true;
-        economy_.dock_repair_energy = static_cast<f64>(pad.repair_energy) * 10.0;
-        economy_.dock_repair_mass = static_cast<f64>(pad.repair_mass) * 10.0;
+        econ.dock_repair_energy = static_cast<f64>(pad.repair_energy) * 10.0;
+        econ.dock_repair_mass = static_cast<f64>(pad.repair_mass) * 10.0;
     } else {
         dock_repair_asked_ = false;
-        economy_.dock_repair_energy = 0;
-        economy_.dock_repair_mass = 0;
+        if (economy_) {
+            economy_->dock_repair_energy = 0;
+            economy_->dock_repair_mass = 0;
+        }
     }
     if (refuel_started_ && before > kFullTank && !needs_repair) refuel_started_ = false;
     fuel_ratio_ = std::min(before + fuel_recharge_rate_ / fuel_use_time_ * kFuelTickScale *

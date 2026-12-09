@@ -237,8 +237,8 @@ void ParticleRenderer::update(const ParticleSystem& particles, TextureCache& tex
             texture = run.bp->cached_tex_ds;
             ramp = run.bp->cached_ramp_ds;
         } else {
-            texture = set_of(run.texture);
-            ramp = set_of(run.ramp);
+            texture = set_of(run.texture.str());
+            ramp = set_of(run.ramp.str());
             if (!texture || !ramp) continue;
             if (run.bp) {
                 run.bp->cached_tex_ds = texture;
@@ -261,6 +261,8 @@ void ParticleRenderer::render(VkCommandBuffer cmd, const VkRect2D& area, const f
     const VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &instance_buf_[fi].buffer, &offset);
     VkPipeline bound = VK_NULL_HANDLE;
+    VkDescriptorSet bound_tex = VK_NULL_HANDLE;
+    VkDescriptorSet bound_ramp = VK_NULL_HANDLE;
     for (const Group& g : groups_) {
         if (g.under_water != under_water || g.blendmode == kBlendRefract) continue;
         if (only_light && !g.light) continue;
@@ -278,9 +280,13 @@ void ParticleRenderer::render(VkCommandBuffer cmd, const VkRect2D& area, const f
                                 view_proj);
             bound = pipeline;
         }
-        const std::array<VkDescriptorSet, 2> sets = {g.texture, g.ramp};
-        vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0,
-                                  static_cast<u32>(sets.size()), sets.data(), 0, nullptr);
+        if (g.texture != bound_tex || g.ramp != bound_ramp) {
+            const std::array<VkDescriptorSet, 2> sets = {g.texture, g.ramp};
+            vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0,
+                                      static_cast<u32>(sets.size()), sets.data(), 0, nullptr);
+            bound_tex = g.texture;
+            bound_ramp = g.ramp;
+        }
         vkc::draw(cmd, 6, g.count, 0, g.offset);
     }
 }
@@ -317,11 +323,17 @@ void ParticleRenderer::render_refracting(VkCommandBuffer cmd, const VkRect2D& ar
     vkc::bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, refract_pipeline_);
     vkc::push_constants(cmd, refract_layout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(f32) * 16,
                         view_proj);
+    VkDescriptorSet bound_tex = VK_NULL_HANDLE;
+    VkDescriptorSet bound_ramp = VK_NULL_HANDLE;
     for (const Group& g : groups_) {
         if (g.blendmode != kBlendRefract) continue;
-        const std::array<VkDescriptorSet, 3> sets = {g.texture, g.ramp, background_set_};
-        vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, refract_layout_, 0,
-                                  static_cast<u32>(sets.size()), sets.data(), 0, nullptr);
+        if (g.texture != bound_tex || g.ramp != bound_ramp) {
+            const std::array<VkDescriptorSet, 3> sets = {g.texture, g.ramp, background_set_};
+            vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, refract_layout_, 0,
+                                      static_cast<u32>(sets.size()), sets.data(), 0, nullptr);
+            bound_tex = g.texture;
+            bound_ramp = g.ramp;
+        }
         vkc::draw(cmd, 6, g.count, 0, g.offset);
     }
 }

@@ -8,11 +8,13 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -223,11 +225,11 @@ public:
     /// A decal's or splat's record (M212c; null for other effects), shared
     /// with the snapshots: it never changes once made.
     const std::shared_ptr<const DecalSpec>& decal() const { return decal_; }
-    void set_decal(std::shared_ptr<const DecalSpec> spec) { decal_ = std::move(spec); }
+    inline void set_decal(std::shared_ptr<const DecalSpec> spec);
     /// The armies that see it (a bit per army; CDecalBuffer's flags): only
     /// ever set.
     u32 seen_by() const { return seen_by_; }
-    void set_seen_by(u32 armies) { seen_by_ = armies; }
+    inline void set_seen_by(u32 armies);
 
     /// Light particle specific fields.
     f32 light_size() const { return light_size_; }
@@ -297,7 +299,9 @@ private:
         rare_.reset();
         owner_ = nullptr;
         active_idx_ = kNoIndex;
+        attached_entity_ = EntityId{};
         attached_idx_ = kNoIndex;
+        in_decals_ = false;
         queued_for_gc_ = false;
     }
 
@@ -306,6 +310,7 @@ private:
     bool destroyed_ = false;
     bool has_emitter_blueprint_ = false;
     bool has_frame_ = false;
+    bool in_decals_ = false;     ///< transient: true when stored in owner_->decal_effects_
     bool queued_for_gc_ = false; ///< transient: already queued in owner_->pending_gc_
     InternedString blueprint_path_;
     EntityId entity_id_{};        // parent entity
@@ -335,8 +340,9 @@ private:
     std::unique_ptr<RareData> rare_; ///< cold params/curves/light textures (lazily allocated)
 
     IEffectRegistry* owner_ = nullptr; ///< transient back-pointer to owning registry
-    u32 active_idx_ = kNoIndex;        ///< transient index in owner_->effects_
-    u32 attached_idx_ = kNoIndex;      ///< transient index in owner_->attached_effects_
+    u32 active_idx_ = kNoIndex;        ///< transient index in non_decal_effects_ or decal_effects_
+    EntityId attached_entity_{};       ///< transient key in owner_->attached_by_entity_
+    u32 attached_idx_ = kNoIndex;      ///< transient index in owner_->attached_by_entity_[entity]
 };
 
 /// Registry that owns all IEffect instances in pointer-stable slabs.
@@ -379,14 +385,24 @@ public:
     IEffectRegistry(IEffectRegistry&&) = delete;
     IEffectRegistry& operator=(IEffectRegistry&&) = delete;
 
+    /// Monotonic delta event recorded whenever a decal/splat is added, mutated,
+    /// or destroyed so Capture::effects runs in O(dynamic + decal_deltas).
+    struct DecalChange {
+        u64 seq = 0;
+        u32 id = 0;
+        bool removed = false;
+    };
+
     /// Create a new IEffect with auto-incremented ID from the pointer-stable pool.
     IEffect* create() {
         IEffect* ptr = acquire_slot();
         ptr->set_id(next_id_++);
         ptr->owner_ = this;
-        ptr->active_idx_ = static_cast<u32>(effects_.size());
-        effects_.push_back(ptr);
+        ptr->in_decals_ = false;
+        ptr->active_idx_ = static_cast<u32>(non_decal_effects_.size());
+        non_decal_effects_.push_back(ptr);
         id_map_.insert(ptr->id(), ptr);
+        ++all_version_;
         return ptr;
     }
 
@@ -424,67 +440,176 @@ public:
         }
     }
 
-    /// Destroy the effects that follow an entity which is gone: its attached
-    /// emitters, trails and beams go with it, as in Moho. Only scans the compact
-    /// attached-effect watchlist (skips decals, splats, at-bone/at-entity emitters).
-    template <typename Gone> void destroy_detached(Gone gone) {
-        size_t i = 0;
-        while (i < attached_effects_.size()) {
-            IEffect* fx = attached_effects_[i];
-            if (!fx || !fx->wants_attached_tracking()) {
-                detach_from_watchlist_at(i);
-                continue;
-            }
-            if (gone(fx->entity_id())) {
-                detach_from_watchlist_at(i);
+    /// Destroy the effects attached to any entity in `destroyed_ids` in
+    /// O(destroyed_ids) via the per-entity attachment index.
+    void destroy_detached(std::span<const EntityId> destroyed_ids) {
+        if (attached_by_entity_.empty()) {
+            newly_attached_entities_.clear();
+            return;
+        }
+        for (const EntityId id : destroyed_ids) {
+            auto it = attached_by_entity_.find(id);
+            if (it == attached_by_entity_.end()) continue;
+            std::vector<IEffect*> list = std::move(it->second);
+            attached_by_entity_.erase(it);
+            for (IEffect* fx : list) {
+                if (!fx) continue;
+                fx->attached_entity_ = EntityId{};
+                fx->attached_idx_ = IEffect::kNoIndex;
                 fx->mark_destroyed();
-                continue;
             }
-            ++i;
+        }
+        newly_attached_entities_.clear();
+    }
+
+    /// Destroy effects attached to entities in `destroyed_ids` or newly attached this beat
+    /// whenever `gone(id)` returns true, in O(destroyed + newly_attached).
+    template <typename Gone>
+    void destroy_detached(std::span<const EntityId> destroyed_ids, Gone gone) {
+        if (attached_by_entity_.empty()) {
+            newly_attached_entities_.clear();
+            return;
+        }
+        const auto check_id = [&](EntityId id) {
+            auto it = attached_by_entity_.find(id);
+            if (it == attached_by_entity_.end() || !gone(id)) return;
+            std::vector<IEffect*> list = std::move(it->second);
+            attached_by_entity_.erase(it);
+            for (IEffect* fx : list) {
+                if (!fx) continue;
+                fx->attached_entity_ = EntityId{};
+                fx->attached_idx_ = IEffect::kNoIndex;
+                fx->mark_destroyed();
+            }
+        };
+        for (const EntityId id : destroyed_ids) check_id(id);
+        for (const EntityId id : newly_attached_entities_) check_id(id);
+        newly_attached_entities_.clear();
+    }
+
+    /// Destroy the effects that follow an entity which is gone: its attached
+    /// emitters, trails and beams go with it, as in Moho. Evaluates `gone`
+    /// once per unique attached entity via `attached_by_entity_`.
+    template <typename Gone>
+        requires(!std::convertible_to<Gone, std::span<const EntityId>>)
+    void destroy_detached(Gone gone) {
+        newly_attached_entities_.clear();
+        if (attached_by_entity_.empty()) return;
+        for (auto it = attached_by_entity_.begin(); it != attached_by_entity_.end();) {
+            if (gone(it->first)) {
+                std::vector<IEffect*> list = std::move(it->second);
+                it = attached_by_entity_.erase(it);
+                for (IEffect* fx : list) {
+                    if (!fx) continue;
+                    fx->attached_entity_ = EntityId{};
+                    fx->attached_idx_ = IEffect::kNoIndex;
+                    fx->mark_destroyed();
+                }
+            } else {
+                ++it;
+            }
         }
     }
 
     /// Free destroyed effects; `release(fx)` runs for each in deterministic
     /// ascending creation-id order strictly BEFORE the slot is recycled.
+    /// Non-decal effects are swap-and-popped in O(1) without shifting decals.
     template <typename Release> void gc(Release release) {
         if (pending_gc_.empty()) return;
         if (pending_gc_.size() > 1) {
             std::sort(pending_gc_.begin(), pending_gc_.end(),
                       [](const IEffect* a, const IEffect* b) { return a->id() < b->id(); });
         }
-        size_t min_idx = effects_.size();
+        size_t min_decal_idx = decal_effects_.size();
         for (IEffect* fx : pending_gc_) {
             if (!fx) continue;
             release(*fx);
             id_map_.erase(fx->id());
             remove_from_attached_watchlist(fx);
-            if (fx->active_idx_ < effects_.size()) {
-                effects_[fx->active_idx_] = nullptr;
-                if (fx->active_idx_ < min_idx) min_idx = fx->active_idx_;
+            if (fx->in_decals_) {
+                if (fx->active_idx_ < decal_effects_.size()) {
+                    decal_effects_[fx->active_idx_] = nullptr;
+                    if (fx->active_idx_ < min_decal_idx) min_decal_idx = fx->active_idx_;
+                }
+            } else if (fx->active_idx_ < non_decal_effects_.size()) {
+                const u32 idx = fx->active_idx_;
+                IEffect* last = non_decal_effects_.back();
+                non_decal_effects_[idx] = last;
+                if (last) last->active_idx_ = idx;
+                non_decal_effects_.pop_back();
             }
             fx->reset_for_reuse();
             free_slots_.push_back(fx);
         }
         pending_gc_.clear();
 
-        if (min_idx < effects_.size()) {
-            size_t write = min_idx;
-            for (size_t read = min_idx; read < effects_.size(); ++read) {
-                if (IEffect* live = effects_[read]) {
-                    effects_[write] = live;
+        if (min_decal_idx < decal_effects_.size()) {
+            size_t write = min_decal_idx;
+            for (size_t read = min_decal_idx; read < decal_effects_.size(); ++read) {
+                if (IEffect* live = decal_effects_[read]) {
+                    decal_effects_[write] = live;
                     live->active_idx_ = static_cast<u32>(write);
                     ++write;
                 }
             }
-            effects_.resize(write);
+            decal_effects_.resize(write);
         }
+        ++all_version_;
     }
     void gc() {
         gc([](IEffect&) {});
     }
 
-    const std::vector<IEffect*>& all() const { return effects_; }
-    size_t count() const { return effects_.size(); }
+    /// Live + pending-gc non-decal effects (unordered; O(1) swap-and-pop in gc()).
+    const std::vector<IEffect*>& non_decal_effects() const { return non_decal_effects_; }
+    /// Live + pending-gc decal/splat effects in strictly ascending creation-id order.
+    const std::vector<IEffect*>& decal_effects() const { return decal_effects_; }
+
+    /// Monotonic epoch bumped on StateIO::load (forces full decal snapshot resync).
+    u64 decal_reload_epoch() const { return decal_reload_epoch_; }
+    /// Monotonic sequence number of the latest decal add/mutate/remove event.
+    u64 decal_change_seq() const { return decal_change_seq_; }
+    /// True when every decal change strictly after `since_seq` is still retained in the log.
+    bool has_decal_changes_since(u64 since_seq) const {
+        return since_seq <= decal_change_seq_ &&
+               (since_seq == decal_change_seq_ || since_seq + 1 >= decal_log_min_seq_);
+    }
+    /// Contiguous slice of decal changes strictly after `since_seq` (requires
+    /// has_decal_changes_since).
+    std::span<const DecalChange> decal_changes_since(u64 since_seq) const {
+        if (since_seq >= decal_change_seq_ || decal_changes_.empty()) return {};
+        const size_t offset = static_cast<size_t>((since_seq + 1) - decal_log_min_seq_);
+        if (offset >= decal_changes_.size()) return {};
+        return std::span<const DecalChange>(decal_changes_.data() + offset,
+                                            decal_changes_.size() - offset);
+    }
+
+    /// All effects (non-decals + decals) merged in strictly ascending creation-id
+    /// order for wire-identical StateIO serialization and cold inspection.
+    std::vector<IEffect*> all_sorted_by_id() const {
+        std::vector<IEffect*> sorted_non_decals = non_decal_effects_;
+        if (!std::is_sorted(sorted_non_decals.begin(), sorted_non_decals.end(),
+                            [](const IEffect* a, const IEffect* b) { return a->id() < b->id(); })) {
+            std::sort(sorted_non_decals.begin(), sorted_non_decals.end(),
+                      [](const IEffect* a, const IEffect* b) { return a->id() < b->id(); });
+        }
+        std::vector<IEffect*> out;
+        out.reserve(sorted_non_decals.size() + decal_effects_.size());
+        std::merge(sorted_non_decals.begin(), sorted_non_decals.end(), decal_effects_.begin(),
+                   decal_effects_.end(), std::back_inserter(out),
+                   [](const IEffect* a, const IEffect* b) { return a->id() < b->id(); });
+        return out;
+    }
+
+    /// Lazily materialized sorted view of all effects (not used on hot sim/capture paths).
+    const std::vector<IEffect*>& all() const {
+        if (all_cache_version_ != all_version_) {
+            all_cache_ = all_sorted_by_id();
+            all_cache_version_ = all_version_;
+        }
+        return all_cache_;
+    }
+    size_t count() const { return non_decal_effects_.size() + decal_effects_.size(); }
 
     /// An emitter blueprint's Lifetime (ticks; none for a path that isn't
     /// an emitter blueprint), from `compute` the first time it is asked.
@@ -733,8 +858,16 @@ private:
     }
 
     void clear_for_load() {
-        effects_.clear();
-        attached_effects_.clear();
+        non_decal_effects_.clear();
+        decal_effects_.clear();
+        all_cache_.clear();
+        ++all_version_;
+        all_cache_version_ = 0;
+        decal_changes_.clear();
+        decal_log_min_seq_ = decal_change_seq_ + 1;
+        ++decal_reload_epoch_;
+        attached_by_entity_.clear();
+        newly_attached_entities_.clear();
         timed_heap_.clear();
         pending_gc_.clear();
         id_map_.clear();
@@ -757,11 +890,77 @@ private:
         return fx;
     }
 
+    void insert_into_decals_ordered(IEffect* fx) {
+        if (decal_effects_.empty() || decal_effects_.back()->id() < fx->id()) {
+            fx->active_idx_ = static_cast<u32>(decal_effects_.size());
+            decal_effects_.push_back(fx);
+        } else {
+            auto pos = std::lower_bound(decal_effects_.begin(), decal_effects_.end(), fx->id(),
+                                        [](const IEffect* e, u32 id) { return e->id() < id; });
+            const size_t idx = static_cast<size_t>(pos - decal_effects_.begin());
+            decal_effects_.insert(pos, fx);
+            for (size_t i = idx; i < decal_effects_.size(); ++i) {
+                decal_effects_[i]->active_idx_ = static_cast<u32>(i);
+            }
+        }
+        fx->in_decals_ = true;
+    }
+
+    void record_decal_change(u32 id, bool removed) {
+        const u64 seq = ++decal_change_seq_;
+        decal_changes_.push_back({seq, id, removed});
+        if (decal_changes_.size() >= 8192) {
+            decal_changes_.erase(decal_changes_.begin(), decal_changes_.begin() + 4096);
+            decal_log_min_seq_ = decal_changes_.front().seq;
+        }
+    }
+
+    void on_set_decal(IEffect* fx, bool had_decal, bool has_decal) {
+        if (has_decal && !had_decal) {
+            // Move from non_decal_effects_ (O(1) swap-and-pop) to ordered decal_effects_.
+            if (!fx->in_decals_ && fx->active_idx_ < non_decal_effects_.size()) {
+                const u32 idx = fx->active_idx_;
+                IEffect* last = non_decal_effects_.back();
+                non_decal_effects_[idx] = last;
+                if (last) last->active_idx_ = idx;
+                non_decal_effects_.pop_back();
+            }
+            insert_into_decals_ordered(fx);
+            if (!fx->destroyed()) record_decal_change(fx->id(), false);
+        } else if (has_decal && had_decal) {
+            if (!fx->destroyed()) record_decal_change(fx->id(), false);
+        } else if (!has_decal && had_decal) {
+            if (fx->in_decals_ && fx->active_idx_ < decal_effects_.size()) {
+                const size_t idx = fx->active_idx_;
+                decal_effects_.erase(decal_effects_.begin() + static_cast<std::ptrdiff_t>(idx));
+                for (size_t i = idx; i < decal_effects_.size(); ++i) {
+                    decal_effects_[i]->active_idx_ = static_cast<u32>(i);
+                }
+            }
+            fx->in_decals_ = false;
+            fx->active_idx_ = static_cast<u32>(non_decal_effects_.size());
+            non_decal_effects_.push_back(fx);
+            record_decal_change(fx->id(), true);
+        }
+    }
+
+    void on_set_seen_by(IEffect* fx) {
+        if (fx->in_decals_ && !fx->destroyed()) {
+            record_decal_change(fx->id(), false);
+        }
+    }
+
     void register_loaded(IEffect* fx) {
         fx->owner_ = this;
-        fx->active_idx_ = static_cast<u32>(effects_.size());
-        effects_.push_back(fx);
+        if (fx->decal()) {
+            insert_into_decals_ordered(fx);
+        } else {
+            fx->in_decals_ = false;
+            fx->active_idx_ = static_cast<u32>(non_decal_effects_.size());
+            non_decal_effects_.push_back(fx);
+        }
         id_map_.insert(fx->id(), fx);
+        ++all_version_;
         if (fx->destroyed()) {
             fx->queued_for_gc_ = true;
             pending_gc_.push_back(fx);
@@ -772,6 +971,10 @@ private:
     }
 
     void note_destroyed(IEffect* fx) {
+        if (fx->in_decals_) {
+            record_decal_change(fx->id(), true);
+        }
+        remove_from_attached_watchlist(fx);
         if (!fx->queued_for_gc_) {
             fx->queued_for_gc_ = true;
             pending_gc_.push_back(fx);
@@ -779,29 +982,34 @@ private:
     }
 
     void sync_attached(IEffect* fx) {
-        const bool want = fx->wants_attached_tracking();
-        if (want && fx->attached_idx_ == IEffect::kNoIndex) {
-            fx->attached_idx_ = static_cast<u32>(attached_effects_.size());
-            attached_effects_.push_back(fx);
-        } else if (!want && fx->attached_idx_ != IEffect::kNoIndex) {
-            remove_from_attached_watchlist(fx);
+        const EntityId target = fx->wants_attached_tracking() ? fx->entity_id() : EntityId{};
+        if (fx->attached_entity_ == target) return;
+        remove_from_attached_watchlist(fx);
+        if (target) {
+            auto& vec = attached_by_entity_[target];
+            if (vec.empty()) newly_attached_entities_.push_back(target);
+            fx->attached_entity_ = target;
+            fx->attached_idx_ = static_cast<u32>(vec.size());
+            vec.push_back(fx);
         }
     }
 
     void remove_from_attached_watchlist(IEffect* fx) {
-        const u32 idx = fx->attached_idx_;
-        if (idx == IEffect::kNoIndex) return;
-        detach_from_watchlist_at(idx);
-    }
-
-    void detach_from_watchlist_at(size_t idx) {
-        if (idx >= attached_effects_.size()) return;
-        IEffect* removed = attached_effects_[idx];
-        IEffect* last = attached_effects_.back();
-        attached_effects_[idx] = last;
-        if (last) last->attached_idx_ = static_cast<u32>(idx);
-        attached_effects_.pop_back();
-        if (removed) removed->attached_idx_ = IEffect::kNoIndex;
+        if (!fx->attached_entity_) return;
+        auto it = attached_by_entity_.find(fx->attached_entity_);
+        if (it != attached_by_entity_.end()) {
+            auto& vec = it->second;
+            const u32 idx = fx->attached_idx_;
+            if (idx < vec.size()) {
+                IEffect* last = vec.back();
+                vec[idx] = last;
+                if (last) last->attached_idx_ = idx;
+                vec.pop_back();
+            }
+            if (vec.empty()) attached_by_entity_.erase(it);
+        }
+        fx->attached_entity_ = EntityId{};
+        fx->attached_idx_ = IEffect::kNoIndex;
     }
 
     void enqueue_timed(IEffect* fx) {
@@ -814,9 +1022,19 @@ private:
 
     std::vector<std::unique_ptr<Chunk>> chunks_; ///< pointer-stable slab storage (transient pool)
     std::vector<IEffect*> free_slots_;           ///< recycled slab slots (transient pool)
-    std::vector<IEffect*> effects_;              ///< live + pending-gc effects in creation order
+    std::vector<IEffect*> non_decal_effects_;    ///< live + pending-gc non-decals (swap-and-pop)
+    std::vector<IEffect*> decal_effects_;        ///< live + pending-gc decals in ascending id order
+    mutable std::vector<IEffect*> all_cache_;    ///< lazy sorted view for cold all() callers
+    u64 all_version_ = 1;                        ///< transient cache version for all_cache_
+    mutable u64 all_cache_version_ = 0;          ///< transient cache version for all_cache_
+    std::vector<DecalChange> decal_changes_;     ///< transient decal delta log for Capture::effects
+    u64 decal_change_seq_ = 0;                   ///< transient latest sequence in decal_changes_
+    u64 decal_log_min_seq_ = 1;  ///< transient oldest retained sequence in decal_changes_
+    u64 decal_reload_epoch_ = 1; ///< transient epoch bumped on StateIO::load
     FlatIdMap id_map_;                           ///< lookup only; never iterated
-    std::vector<IEffect*> attached_effects_;     ///< transient watchlist for destroy_detached
+    std::unordered_map<EntityId, std::vector<IEffect*>>
+        attached_by_entity_; ///< transient per-entity index for destroy_detached
+    std::vector<EntityId> newly_attached_entities_; ///< transient entities newly attached this beat
     std::vector<TimedEntry> timed_heap_;         ///< transient min-heap for expire_timed
     std::vector<IEffect*> pending_gc_;           ///< transient queue of destroyed effects
     std::unordered_map<std::string, std::optional<f64>, SvHash, SvEqual>
@@ -868,6 +1086,19 @@ inline void IEffect::set_ends_at(f64 t) {
 inline void IEffect::end_after(f64 lifetime, f64 seconds_per_tick) {
     const f64 ticks = emitter_life_ticks(lifetime);
     set_ends_at(ticks >= 0 ? (static_cast<f64>(created_tick_) + ticks) * seconds_per_tick : -1.0);
+}
+
+inline void IEffect::set_decal(std::shared_ptr<const DecalSpec> spec) {
+    const bool had_decal = decal_ != nullptr;
+    const bool has_decal = spec != nullptr;
+    decal_ = std::move(spec);
+    if (owner_) owner_->on_set_decal(this, had_decal, has_decal);
+}
+
+inline void IEffect::set_seen_by(u32 armies) {
+    if (seen_by_ == armies) return;
+    seen_by_ = armies;
+    if (owner_) owner_->on_set_seen_by(this);
 }
 
 inline void IEffect::set_birth_time(f64 t) {

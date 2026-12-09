@@ -22,8 +22,8 @@ extern "C" {
 
 /* How many keys a state keeps (covers core sim/entity/category keys,
    ThreadManager keys _c_ref/_c_serial/__osc_thread_mt, UI layout keys
-   Left..Depth, and hot sim/effect/damage/sound/layer keys with room to grow). */
-#define LUA_HOSTKEYS	48
+   Left..Depth, and hot sim/unit/weapon/effect/damage/sound/layer keys). */
+#define LUA_HOSTKEYS	64
 
 LUA_API void  lua_sethostdata (lua_State *L, void *p);
 LUA_API void *lua_gethostdata (lua_State *L);
@@ -121,6 +121,26 @@ LUA_API unsigned int lua_read_ui_layout (lua_State *L, int idx,
 #define LUA_HOSTKEY_LAYER_ORBIT            32
 #define LUA_HOSTKEY_ONCREATE               33
 #define LUA_HOSTKEY_DESTROY                34
+#define LUA_HOSTKEY_ENTITYID               35
+#define LUA_HOSTKEY_ARMY                   36
+#define LUA_HOSTKEY_VETINSTIGATORS         37
+#define LUA_HOSTKEY_VETDAMAGE              38
+#define LUA_HOSTKEY_VETDAMAGETAKEN         39
+#define LUA_HOSTKEY_LAYER                  40
+#define LUA_HOSTKEY_UNITID                 41
+#define LUA_HOSTKEY_OWNER                  42
+#define LUA_HOSTKEY_ENTITY_ID_FIELD        43
+#define LUA_HOSTKEY_LABEL                  44
+#define LUA_HOSTKEY_UNIT_FIELD             45
+#define LUA_HOSTKEY_GETWEAPONCLASS         46
+#define LUA_HOSTKEY_GETWEAPONCOUNT         47
+#define LUA_HOSTKEY_GETWEAPON              48
+#define LUA_HOSTKEY_ONPRECREATE            49
+#define LUA_HOSTKEY_ONSTOPBEINGBUILT       50
+#define LUA_HOSTKEY_ONSTARTBEINGBUILT      51
+#define LUA_HOSTKEY_AUDIO                  52
+#define LUA_HOSTKEY_OSC_WEAPON_MT          53
+#define LUA_HOSTKEY_CALL                   54
 
 /* Direct Table* read of numeric `_c_effect_id` on table at `idx` (0 stack ops).
    Returns 1 and writes `*out_id` when present and numeric, else 0. */
@@ -209,6 +229,14 @@ LUA_API int lua_resume_thread_fast (lua_State *co, int *out_kind,
 /* Fast category-table check: returns `(const void *)hvalue(o)` if `idx` is a
    table whose metatable equals the registered category metatable, else NULL. */
 LUA_API const void *lua_category_table_ptr (lua_State *L, int idx);
+
+/* Fast registry ref allocation (100% compatible with luaL_ref(L, LUA_REGISTRYINDEX)):
+   pops the top stack value and returns its integer ref (or LUA_REFNIL if nil). */
+LUA_API int lua_ref_fast (lua_State *L);
+
+/* Fast registry[ref] table lookup: pushes registry[ref] and returns 1 when it
+   is a table; pushes nothing and returns 0 otherwise. */
+LUA_API int lua_push_reg_table_fast (lua_State *L, int ref);
 
 #ifdef __cplusplus
 }
