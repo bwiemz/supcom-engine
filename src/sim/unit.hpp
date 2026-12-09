@@ -608,6 +608,8 @@ f32 attack_angle_heading(f32 bearing, f32 heading, f32 attack_angle);
 /// before it: Moho's COORDS_Tilt. `q` unchanged for a zero normal.
 Quaternion tilt_to(const Quaternion& q, const Vector3& normal);
 
+struct UnitStepPrepass;
+
 class Unit : public Entity {
     friend struct StateIO; // snapshots (state_io.hpp)
 public:
@@ -1826,6 +1828,15 @@ public:
         f32 y;
         Quaternion orientation;
     };
+    using StepPrepass = UnitStepPrepass;
+    static void set_step_prepass(const UnitStepPrepass* prepass) noexcept;
+    static const UnitStepPrepass* active_step_prepass() noexcept;
+    /// Populate read-only terrain/layer/stance/air-lift probes for `this` into `out` (thread-safe).
+    void compute_step_terrain_prepass(const map::Terrain* terrain, bool moho_pathing,
+                                      UnitStepPrepass& out) const;
+    /// Whether this unit takes the stationary structure fast path (no motion/collision work).
+    bool is_stationary_step_fast_path() const noexcept;
+
     /// Its height with its centre at (x, z), and `facing` tilted to the
     /// ground under its box; normalized unless `normalize` is false (with Moho
     /// pathing its motion normalizes once, in MoveTo).
@@ -3709,5 +3720,47 @@ private:
 /// Whether a reclaim may start on `target` (Moho's Sim.cpp UNITCOMMAND_Reclaim
 /// check and CUnitReclaimTask).
 bool reclaim_target_valid(const Entity& target);
+
+/// W7-S2 Phase A: Pure read-only per-unit prepass computed on WorkerPool threads before
+/// serial SimState::step_entity commit (prop collision, raised platforms, terrain/layer/air
+/// lift probes, and ready-to-plug slot for Branch A W7-P4 unit collision hits).
+struct UnitStepPrepass {
+    const Unit* unit = nullptr;
+    const u64* terrain_epoch = nullptr;
+    u64 snapshot_terrain_epoch = 0;
+    Vector3 snapshot_pos{};
+    Quaternion snapshot_ori{};
+    Vector3 snapshot_pending_pos{};
+    Quaternion snapshot_pending_ori{};
+    Vector3 snapshot_motion_vel{};
+    Vector3 snapshot_vel{};
+    u8 snapshot_spatial_flags = 0;
+    f32 snapshot_foot_x = 0.0f;
+    f32 snapshot_foot_z = 0.0f;
+
+    bool has_prop_check = false;
+    bool prop_has_hit = false;
+
+    bool has_platform_check = false;
+    bool platform_overflow = false;
+    u8 platform_hit_count = 0;
+    std::array<EntityId, 4> platform_hits{};
+
+    bool has_layer_terrain = false;
+    f32 layer_terrain_height = 0.0f;
+    u8 terrain_type_value = 0;
+
+    bool has_ground_stance = false;
+    bool ground_stance_normalize = false;
+    EntityId ground_stance_platform{};
+    Unit::GroundStance ground_stance_result{};
+
+    bool has_air_lift = false;
+    bool air_fly_in_water = false;
+    f32 air_look_speed = 0.0f;
+    f32 air_look_height = 0.0f;
+    bool has_air_near = false;
+    f32 air_near_height = 0.0f;
+};
 
 } // namespace osc::sim

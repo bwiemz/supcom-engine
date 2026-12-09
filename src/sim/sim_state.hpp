@@ -60,6 +60,7 @@ namespace osc::sim {
 class LineColliderGrid;
 struct ProjectileBlueprintInfo;
 struct ProjectileSpeculativeStep;
+struct UnitStepPrepass;
 
 class AnimCache;
 class BoneCache;
@@ -454,6 +455,7 @@ public:
     void set_force_serial_orders(bool on) { force_serial_orders_ = on; }
     void set_force_serial_projectiles(bool on) { force_serial_projectiles_ = on; }
     void set_force_serial_recon(bool on) { force_serial_recon_ = on; }
+    void set_force_serial_units(bool on) { force_serial_units_ = on; }
 
     /// One beat, Moho's Sim::AdvanceBeat: its commands, its tick unless the game is paused or
     /// over, then the deletion queue, the effects, the Lua collection and the checksum.
@@ -1233,7 +1235,9 @@ private:
     Entity::Walk step_entity(Entity& e, bool attached, SimContext& ctx,
                              const ProjectileSpeculativeStep* proj_spec = nullptr,
                              const LineColliderGrid* line_grid = nullptr,
-                             bool proj_spec_delta_verified = false);
+                             bool proj_spec_delta_verified = false,
+                             const UnitStepPrepass* unit_prepass = nullptr,
+                             bool unit_spatial_valid = false, bool unit_prop_valid = false);
     /// What follows a unit separation or no-rush moved after the walk follows it again.
     void refollow_attached();
     struct Followed {
@@ -1527,12 +1531,14 @@ private:
     u32 gone_full_scan_mask_ = 0;
     bool blips_full_refresh_ = false;
 
-    // Precise world-mutation epochs for speculative parallel passes (S1, S3, S4, S5).
+    // Precise world-mutation epochs for speculative parallel passes (S1, S2, S3, S4, S5).
     u64 alliance_epoch_ = 1;
     u64 target_world_epoch_ = 1;
     u64 proj_world_epoch_ = 1;
     u64 intel_world_epoch_ = 1;
     u64 order_work_epoch_ = 1;
+    u64 unit_step_world_epoch_ = 1;
+    u64 terrain_epoch_ = 1;
 
     // S7: compact live shield index (ascending EntityId order, lazy rebuild).
     mutable std::vector<Entity*> shield_entities_;
@@ -1563,6 +1569,7 @@ private:
     bool force_serial_orders_ = false;
     bool force_serial_projectiles_ = false;
     bool force_serial_recon_ = false;
+    bool force_serial_units_ = false;
 
 public:
     // Build preview ghost (set by UI, consumed by renderer)

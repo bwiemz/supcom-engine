@@ -1670,6 +1670,109 @@ void Unit::bank_reclaim(ArmyBrain* army) {
     }
 }
 
+namespace {
+
+thread_local const Unit::StepPrepass* g_step_prepass = nullptr;
+
+inline bool unit_same_f32(f32 a, f32 b) noexcept {
+    return std::bit_cast<u32>(a) == std::bit_cast<u32>(b);
+}
+inline bool unit_same_vec3(const Vector3& a, const Vector3& b) noexcept {
+    return unit_same_f32(a.x, b.x) && unit_same_f32(a.y, b.y) && unit_same_f32(a.z, b.z);
+}
+inline bool unit_same_quat(const Quaternion& a, const Quaternion& b) noexcept {
+    return unit_same_f32(a.x, b.x) && unit_same_f32(a.y, b.y) && unit_same_f32(a.z, b.z) &&
+           unit_same_f32(a.w, b.w);
+}
+
+} // namespace
+
+void Unit::set_step_prepass(const StepPrepass* prepass) noexcept {
+    g_step_prepass = prepass;
+}
+
+const Unit::StepPrepass* Unit::active_step_prepass() noexcept {
+    return g_step_prepass;
+}
+
+bool Unit::is_stationary_step_fast_path() const noexcept {
+    return !is_mobile() && !can_fly() && !is_air_unit() && !is_being_built_ && !immobile_ &&
+           stun_ticks_ == 0 && !surface_collision_ && !motion_fx_ &&
+           (!structure_cold_ || structure_cold_->raised_platform_candidates.empty()) &&
+           fuel_ratio_ < 0.0f && vert_motion_ == VertMotion::None && !navigator_.busy() &&
+           !air_flight_ && !pushed_ && !is_hover() && drive_.turn_rate == 0.0f &&
+           drive_.turn_degrees == 0.0f && !slaved_turning_ && !turned_in_place_ &&
+           motion_horz_ == MotionHorz::Stopped && motion_turn_ == MotionTurn::Straight &&
+           motion_turn_next_ == MotionTurn::Straight && attack_facing_.x == 0.0f &&
+           attack_facing_.y == 0.0f && attack_facing_.z == 0.0f && motion_velocity_.x == 0.0f &&
+           motion_velocity_.y == 0.0f && motion_velocity_.z == 0.0f && tick_velocity_.x == 0.0f &&
+           tick_velocity_.y == 0.0f && tick_velocity_.z == 0.0f;
+}
+
+void Unit::compute_step_terrain_prepass(const map::Terrain* terrain, bool moho_pathing,
+                                        StepPrepass& out) const {
+    if (!terrain || dying_ || attached()) return;
+    const Vector3& pos = position();
+    const Quaternion& ori = orientation();
+    const Vector3& ppos = pending_position();
+    const Quaternion& pori = pending_orientation();
+    out.snapshot_pos = pos;
+    out.snapshot_ori = ori;
+    out.snapshot_pending_pos = ppos;
+    out.snapshot_pending_ori = pori;
+    out.snapshot_motion_vel = motion_velocity_;
+    out.snapshot_vel = velocity_;
+    out.snapshot_spatial_flags =
+        static_cast<u8>((surface_collision_ ? 1u : 0u) | (pushed_ ? 2u : 0u) |
+                        (dying_ ? 4u : 0u) | (is_being_built_ ? 8u : 0u) |
+                        ((static_cast<u8>(layer_.kind()) & 0x0Fu) << 4));
+    out.snapshot_foot_x = footprint().size_x;
+    out.snapshot_foot_z = footprint().size_z;
+
+    const Vector3& tv = tick_velocity_;
+    if (!is_air_unit() && !immobile_ && !is_stunned() &&
+        tv.x * tv.x + tv.y * tv.y + tv.z * tv.z > 0.000001f) {
+        out.has_layer_terrain = true;
+        out.layer_terrain_height = terrain->get_terrain_height(pos.x, pos.z);
+        if (!can_fly()) {
+            const auto cell = [](f32 v) {
+                return static_cast<f32>(static_cast<i16>(static_cast<i32>(std::lrint(v))));
+            };
+            out.terrain_type_value =
+                terrain->terrain_type(cell(pos.x - out.snapshot_foot_x * 0.5f),
+                                      cell(pos.z - out.snapshot_foot_z * 0.5f));
+        }
+    }
+
+    // Stationary/surface-collision ground stance probe (4-corner terrain height + normal + tilt).
+    if (!is_air_unit() && !can_fly() && !is_hover() && !immobile_ && !is_stunned() &&
+        surface_collision_ && !navigator_.busy()) {
+        out.has_ground_stance = true;
+        out.ground_stance_normalize = !moho_pathing;
+        out.ground_stance_platform =
+            structure_cold_ ? structure_cold_->raised_platform_id : EntityId{};
+        out.ground_stance_result =
+            ground_stance(terrain, ppos.x, ppos.z, pori, out.ground_stance_normalize);
+    }
+
+    // Flying aircraft look_ahead_for_max_terrain probe for track_lift_ground.
+    if (is_air_unit()) {
+        const f32 look_speed = max_airspeed_ * speed_mult_ * 5.0f;
+        const f32 look =
+            terrain->look_ahead_for_max_terrain(ppos.x, ppos.z, fly_in_water_, look_speed);
+        out.has_air_lift = true;
+        out.air_fly_in_water = fly_in_water_;
+        out.air_look_speed = look_speed;
+        out.air_look_height = look;
+        const f32 lift_factor = air_combat_rules().lift_factor;
+        if (std::max(look - ppos.y, 0.0f) > lift_factor && look_speed > 1.0f) {
+            out.has_air_near = true;
+            out.air_near_height =
+                terrain->look_ahead_for_max_terrain(ppos.x, ppos.z, fly_in_water_, look_speed * 0.5f);
+        }
+    }
+}
+
 void Unit::take_step(f64 dt, SimContext& ctx) {
     if (attached()) {
         take_attached_step(dt, ctx);
@@ -1716,17 +1819,7 @@ void Unit::take_step(f64 dt, SimContext& ctx) {
     // W7-S1 stationary structure fast path: idle unattached non-mobile finished structures with no
     // velocity, pending surface collision, raised platforms, fuel, dive, or motion fx skip the
     // full motion/hover/collision pipeline while preserving exact Moho state and callbacks.
-    if (!is_mobile() && !can_fly() && !is_air_unit() && !is_being_built_ && !immobile_ &&
-        stun_ticks_ == 0 && !surface_collision_ && !motion_fx_ &&
-        (!structure_cold_ || structure_cold_->raised_platform_candidates.empty()) &&
-        fuel_ratio_ < 0.0f && vert_motion_ == VertMotion::None && !navigator_.busy() &&
-        !air_flight_ && !pushed_ && !is_hover() && drive_.turn_rate == 0.0f &&
-        drive_.turn_degrees == 0.0f && !slaved_turning_ && !turned_in_place_ &&
-        motion_horz_ == MotionHorz::Stopped && motion_turn_ == MotionTurn::Straight &&
-        motion_turn_next_ == MotionTurn::Straight && attack_facing_.x == 0.0f &&
-        attack_facing_.y == 0.0f && attack_facing_.z == 0.0f && motion_velocity_.x == 0.0f &&
-        motion_velocity_.y == 0.0f && motion_velocity_.z == 0.0f && tick_velocity_.x == 0.0f &&
-        tick_velocity_.y == 0.0f && tick_velocity_.z == 0.0f) {
+    if (is_stationary_step_fast_path()) {
         drove_ = false;
         common_move_ = (ctx.sim && ctx.sim->moho_pathing()) ? CommonMove::Stood : CommonMove::None;
         target_speed_ = 0;
@@ -4002,12 +4095,26 @@ f32 Unit::track_lift_ground(const map::Terrain* terrain, f32 look_distance, u32 
     }
     const f32 lift_factor = air_combat_rules().lift_factor;
     const f32 look_speed = std::min(max_airspeed_ * speed_mult_ * 5.0f, look_distance);
-    const f32 look = terrain->look_ahead_for_max_terrain(pos.x, pos.z, fly_in_water_, look_speed);
+    f32 look = 0.0f;
+    bool used_prepass = false;
+    if (const StepPrepass* pre = g_step_prepass;
+        pre && pre->unit == this && pre->has_air_lift && pre->terrain_epoch &&
+        *pre->terrain_epoch == pre->snapshot_terrain_epoch &&
+        pre->air_fly_in_water == fly_in_water_ && unit_same_f32(pre->air_look_speed, look_speed) &&
+        unit_same_vec3(pre->snapshot_pending_pos, pos)) {
+        look = pre->air_look_height;
+        used_prepass = true;
+    } else {
+        look = terrain->look_ahead_for_max_terrain(pos.x, pos.z, fly_in_water_, look_speed);
+    }
     f32 factor = 1.0f;
     if (std::max(look - pos.y, 0.0f) > lift_factor && look_speed > 1.0f) {
         const f32 half = look_speed * 0.5f;
-        const f32 near =
-            terrain->look_ahead_for_max_terrain(pos.x, pos.z, fly_in_water_, half) * 1.5f;
+        const f32 near_raw =
+            (used_prepass && g_step_prepass->has_air_near)
+                ? g_step_prepass->air_near_height
+                : terrain->look_ahead_for_max_terrain(pos.x, pos.z, fly_in_water_, half);
+        const f32 near = near_raw * 1.5f;
         factor = rising_ground_slowdown(std::max(near - pos.y, 0.0f), half);
     }
     lift_ground_ = next_lift_ground(lift_ground_, look, lift_factor, dt, landing);
@@ -4637,6 +4744,17 @@ Unit::GroundStance Unit::ground_stance(const map::Terrain* terrain, f32 x, f32 z
     if (!terrain) {
         return {pending_position().y, facing};
     }
+    if (const StepPrepass* pre = g_step_prepass;
+        pre && pre->unit == this && pre->has_ground_stance && pre->terrain_epoch &&
+        *pre->terrain_epoch == pre->snapshot_terrain_epoch &&
+        pre->ground_stance_normalize == normalize &&
+        pre->ground_stance_platform ==
+            (structure_cold_ ? structure_cold_->raised_platform_id : EntityId{}) &&
+        unit_same_f32(pre->snapshot_pending_pos.x, x) &&
+        unit_same_f32(pre->snapshot_pending_pos.z, z) &&
+        unit_same_quat(pre->snapshot_pending_ori, facing)) {
+        return pre->ground_stance_result;
+    }
     if (!snaps_to_ground()) {
         const Unit* platform = raised_platform();
         const f32 ground =
@@ -4873,7 +4991,15 @@ void Unit::update_current_layer(const map::Terrain* terrain, lua_State* L) {
     }
     const Vector3& v = velocity_;
     const bool floats = is_hover() || motion_type_ == "RULEUMT_AmphibiousFloating";
-    const f32 ground = terrain->get_terrain_height(position().x, position().z);
+    f32 ground = 0.0f;
+    if (const StepPrepass* pre = g_step_prepass;
+        pre && pre->unit == this && pre->has_layer_terrain && pre->terrain_epoch &&
+        *pre->terrain_epoch == pre->snapshot_terrain_epoch &&
+        unit_same_vec3(pre->snapshot_pos, position())) {
+        ground = pre->layer_terrain_height;
+    } else {
+        ground = terrain->get_terrain_height(position().x, position().z);
+    }
     // A map without water has its surface far below.
     f32 surface = terrain->has_water() ? terrain->water_elevation() : -10000.0f;
     // A land footprint's water begins LayerChangeOffsetHeight from the surface.
@@ -4946,8 +5072,17 @@ void Unit::update_terrain_type(const map::Terrain* terrain, const Vector3& at, l
         return static_cast<f32>(static_cast<i16>(static_cast<i32>(std::lrint(v))));
     };
     const u8 was = terrain_type_;
-    terrain_type_ = terrain->terrain_type(cell(at.x - footprint().size_x * 0.5f),
-                                          cell(at.z - footprint().size_z * 0.5f));
+    if (const StepPrepass* pre = g_step_prepass;
+        pre && pre->unit == this && pre->has_layer_terrain && !can_fly() && pre->terrain_epoch &&
+        *pre->terrain_epoch == pre->snapshot_terrain_epoch &&
+        unit_same_vec3(pre->snapshot_pos, at) &&
+        unit_same_f32(pre->snapshot_foot_x, footprint().size_x) &&
+        unit_same_f32(pre->snapshot_foot_z, footprint().size_z)) {
+        terrain_type_ = pre->terrain_type_value;
+    } else {
+        terrain_type_ = terrain->terrain_type(cell(at.x - footprint().size_x * 0.5f),
+                                              cell(at.z - footprint().size_z * 0.5f));
+    }
     if (terrain_type_ == was || !L || lua_table_ref() < 0) return;
     // Its script's OnTerrainTypeChange(self, new, old) (CScriptObject's
     // RunScript_OnTerrainTypeChange), an error logged, not raised
