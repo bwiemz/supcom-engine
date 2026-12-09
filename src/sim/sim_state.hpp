@@ -419,7 +419,18 @@ public:
     u64 target_world_epoch() const { return target_world_epoch_; }
     void bump_target_world_epoch() { ++target_world_epoch_; }
     u64 proj_world_epoch() const { return proj_world_epoch_; }
-    void bump_proj_world_epoch() { ++proj_world_epoch_; }
+    void bump_proj_world_epoch() {
+        ++proj_world_epoch_;
+        entity_registry_.line_colliders_mut().note_delta_overflow();
+    }
+    void note_proj_collider_changed(const Entity& entity) {
+        ++proj_world_epoch_;
+        entity_registry_.line_colliders_mut().record_collider_changed(entity);
+    }
+    void note_proj_collider_removed(EntityId id) {
+        ++proj_world_epoch_;
+        entity_registry_.line_colliders_mut().record_removed(id);
+    }
     u64 intel_world_epoch() const { return intel_world_epoch_; }
     void bump_intel_world_epoch() { ++intel_world_epoch_; }
 
@@ -1219,7 +1230,8 @@ private:
     void follow_parent(Entity& e, const Entity& parent);
     Entity::Walk step_entity(Entity& e, bool attached, SimContext& ctx,
                              const ProjectileSpeculativeStep* proj_spec = nullptr,
-                             const LineColliderGrid* line_grid = nullptr);
+                             const LineColliderGrid* line_grid = nullptr,
+                             bool proj_spec_delta_verified = false);
     /// What follows a unit separation or no-rush moved after the walk follows it again.
     void refollow_attached();
     struct Followed {

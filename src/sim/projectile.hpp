@@ -38,6 +38,12 @@ struct ProjectileFlightInputs {
     f32 detonate_below_height = 0.0f;
     f32 detonate_above_override = -1.0f;
     f32 detonate_below_override = -1.0f;
+    Vector3 target_position;
+    Vector3 zig_zag_offset;
+    f32 max_zig_zag = 0.0f;
+    f32 zig_zag_freq = 0.0f;
+    i32 target_point = -1;
+    u32 zig_zag_next_tick = 0;
     EntityId launcher_id{};
     EntityId target_entity_id{};
     i32 army = -1;
@@ -46,8 +52,8 @@ struct ProjectileFlightInputs {
     bool exact_equals(const ProjectileFlightInputs& o) const;
 };
 
-/// Result of a pure read-only parallel ballistic flight + collision sweep for a
-/// non-tracking, unattached projectile (consumed serially in EntityId/walk order).
+/// Result of a pure read-only parallel flight + collision sweep for a ballistic or
+/// tracking, unattached projectile (consumed serially in EntityId/walk order).
 struct ProjectileSpeculativeStep {
     static constexpr size_t kMaxInlineHits = 4;
 
@@ -61,6 +67,12 @@ struct ProjectileSpeculativeStep {
     Vector3 next_pos;
     Quaternion next_facing;
     Vector3 next_angular_velocity;
+    Vector3 next_target_position;
+    bool next_has_target_position = false;
+    bool has_spec_target_entity = false;
+    Vector3 spec_target_pos;
+    bool spec_has_target_vel = false;
+    Vector3 spec_target_vel;
 
     f32 surface_t = 2.0f;
     const char* surface_type = nullptr;
@@ -69,6 +81,8 @@ struct ProjectileSpeculativeStep {
 
     Vector3 sweep_start;
     Vector3 sweep_end;
+    Vector3 sweep_min;
+    Vector3 sweep_max;
     f32 sweep_length = 1.0f;
     std::array<std::pair<f32, EntityId>, kMaxInlineHits> hits{};
     u8 hit_count = 0;
@@ -216,24 +230,33 @@ public:
     bool bounce_pending = false;
     Vector3 bounce_velocity;
 
-    /// Whether this projectile is eligible for a read-only parallel ballistic step.
+    /// Whether this projectile is eligible for a read-only parallel flight + collision prepass.
+    /// Excludes tracking ticks that would draw zig-zag RNG (serial preserves exact RNG order).
+    bool can_speculate_step(u32 tick) const {
+        if (destroyed() || impact_waiting() || bounce_pending || parent_entity_id()) return false;
+        if (tracking && max_zig_zag > 0.0f && zig_zag_freq > 0.0f && zig_zag_next_tick <= tick) {
+            return false;
+        }
+        return true;
+    }
     bool can_speculate_ballistic() const {
         return !destroyed() && !impact_waiting() && !tracking && !bounce_pending &&
                !parent_entity_id();
     }
 
-    /// Pure read-only ballistic flight + terrain/entity sweep + detonate-band prepass
+    /// Pure read-only ballistic/tracking flight + terrain/entity sweep + detonate-band prepass
     /// suitable for worker-thread execution before serial commit.
-    bool speculate_ballistic_step(f64 dt, const EntityRegistry& registry, const SimState* sim,
-                                  const map::Terrain* terrain, const LineColliderGrid* line_grid,
-                                  u64 snapshot_epoch, ProjectileSpeculativeStep& out) const;
+    bool speculate_step(f64 dt, u32 tick, const EntityRegistry& registry, const SimState* sim,
+                        const map::Terrain* terrain, const LineColliderGrid* line_grid,
+                        u64 snapshot_epoch, ProjectileSpeculativeStep& out) const;
 
     /// Its step, `tick` the sim's (Moho's MotionTick): the impact its last
     /// step found, else its move and the collision check.
     void update(f64 dt, EntityRegistry& registry, lua_State* L,
                 const map::Terrain* terrain = nullptr, u32 tick = 0,
                 const LineColliderGrid* line_grid = nullptr,
-                const ProjectileSpeculativeStep* spec = nullptr, u64 cur_proj_epoch = 0);
+                const ProjectileSpeculativeStep* spec = nullptr, u64 cur_proj_epoch = 0,
+                bool spec_delta_verified = false);
 
     /// At launch: whether it steers on at its last aim once its target is
     /// gone (keep_last_aim), from its target's layer.

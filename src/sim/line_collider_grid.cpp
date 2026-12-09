@@ -184,6 +184,7 @@ void LineColliderGrid::SlotMap::clear() {
 // --- LineColliderGrid ---
 
 void LineColliderGrid::init(u32 map_width, u32 map_height) {
+    note_delta_overflow();
     slot_map_.clear();
     large_colliders_.clear();
     cells_.clear();
@@ -196,6 +197,7 @@ void LineColliderGrid::init(u32 map_width, u32 map_height) {
 }
 
 void LineColliderGrid::clear() {
+    note_delta_overflow();
     slot_map_.clear();
     large_colliders_.clear();
     cells_.clear();
@@ -203,6 +205,88 @@ void LineColliderGrid::clear() {
     grid_width_ = 0;
     grid_height_ = 0;
     initialized_ = false;
+}
+
+void LineColliderGrid::begin_delta_recording() {
+    delta_removed_.clear();
+    delta_added_or_moved_.clear();
+    delta_overflowed_ = false;
+    record_deltas_ = true;
+}
+
+void LineColliderGrid::record_removed(EntityId id) {
+    if (!record_deltas_ || delta_overflowed_ || !id) return;
+    if (delta_removed_.size() >= kMaxDeltaEntries) {
+        delta_overflowed_ = true;
+        return;
+    }
+    delta_removed_.push_back(id);
+}
+
+void LineColliderGrid::record_collider_changed(const Entity& entity) {
+    if (!record_deltas_ || delta_overflowed_) return;
+    const EntityId id = entity.entity_id();
+    if (!id || entity.is_prop()) return;
+    if (delta_added_or_moved_.size() >= kMaxDeltaEntries) {
+        delta_overflowed_ = true;
+        return;
+    }
+    DeltaBox box{};
+    box.id = id;
+    Vector3 bmin{}, bmax{};
+    if (entity.has_reliable_world_aabb_y() && entity.cached_world_aabb(bmin, bmax) &&
+        std::isfinite(bmin.x) && std::isfinite(bmin.y) && std::isfinite(bmin.z) &&
+        std::isfinite(bmax.x) && std::isfinite(bmax.y) && std::isfinite(bmax.z)) {
+        const f32 pad_x = 1e-3f * (1.0f + (bmax.x - bmin.x)) + kCorridorEps;
+        const f32 pad_y = 1e-3f * (1.0f + (bmax.y - bmin.y)) + kCorridorEps;
+        const f32 pad_z = 1e-3f * (1.0f + (bmax.z - bmin.z)) + kCorridorEps;
+        box.min_x = bmin.x - pad_x;
+        box.min_y = bmin.y - pad_y;
+        box.min_z = bmin.z - pad_z;
+        box.max_x = bmax.x + pad_x;
+        box.max_y = bmax.y + pad_y;
+        box.max_z = bmax.z + pad_z;
+    } else {
+        const Vector3& pos = entity.position();
+        const f32 reach = entity.shape_reach();
+        if (!std::isfinite(pos.x) || !std::isfinite(pos.z) || !std::isfinite(reach)) {
+            delta_overflowed_ = true;
+            return;
+        }
+        const f32 r = std::max(reach, 0.0f) + kCorridorEps;
+        box.min_x = pos.x - r;
+        box.max_x = pos.x + r;
+        box.min_y = -std::numeric_limits<f32>::infinity();
+        box.max_y = std::numeric_limits<f32>::infinity();
+        box.min_z = pos.z - r;
+        box.max_z = pos.z + r;
+    }
+    delta_added_or_moved_.push_back(box);
+}
+
+bool LineColliderGrid::delta_affects_segment(f32 min_x, f32 max_x, f32 min_y, f32 max_y, f32 min_z,
+                                             f32 max_z, const std::pair<f32, EntityId>* hits,
+                                             u8 hit_count, EntityId launcher_id, EntityId target_id,
+                                             bool check_entity_collisions) const noexcept {
+    if (delta_overflowed_) return true;
+    for (EntityId rid : delta_removed_) {
+        if (rid == launcher_id || rid == target_id) return true;
+        for (u8 i = 0; i < hit_count; ++i) {
+            if (hits[i].second == rid) return true;
+        }
+    }
+    for (const DeltaBox& d : delta_added_or_moved_) {
+        if (d.id == launcher_id || d.id == target_id) return true;
+        for (u8 i = 0; i < hit_count; ++i) {
+            if (hits[i].second == d.id) return true;
+        }
+        if (check_entity_collisions &&
+            !(d.max_x < min_x || d.min_x > max_x || d.max_y < min_y || d.min_y > max_y ||
+              d.max_z < min_z || d.min_z > max_z)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 i32 LineColliderGrid::world_to_cell_x(f32 wx) const {
@@ -261,6 +345,7 @@ void LineColliderGrid::add_or_update(Entity& entity) {
         remove(entity);
         return;
     }
+    if (record_deltas_) record_collider_changed(entity);
     const Vector3& pos = entity.position();
     const f32 reach = entity.shape_reach();
     const f32 y_reach = (entity.has_reliable_world_aabb_y() && std::isfinite(reach))
@@ -347,6 +432,7 @@ void LineColliderGrid::add_or_update(Entity& entity) {
 
 void LineColliderGrid::update_position(Entity& entity) {
     if (!initialized_ || !is_indexable(entity)) return;
+    if (record_deltas_) record_collider_changed(entity);
     const Vector3& pos = entity.position();
 
     // Hot O(1) inline path: zero SlotMap lookup on both in-cell updates and cell hops.
@@ -411,6 +497,7 @@ void LineColliderGrid::remove(EntityId id) {
     i32 bucket = -1;
     u32 index = 0;
     if (!slot_map_.erase(id.key(), entity, bucket, index)) return;
+    if (record_deltas_) record_removed(id);
     if (bucket == kInlineBucket) {
         if (!entity || entity->line_grid_owner() != this || entity->line_grid_gen() != gen_) {
             return;

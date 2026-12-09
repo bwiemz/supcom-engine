@@ -126,16 +126,16 @@ SimState* SimState::from_registry(const EntityRegistry* reg) {
 void SimState::on_entity_registered(Entity& entity) {
     if (entity.is_unit()) {
         ++target_world_epoch_;
-        ++proj_world_epoch_;
+        note_proj_collider_changed(entity);
         ++intel_world_epoch_;
         units_by_army_dirty_ = true;
         raised_platforms_grid_dirty_ = true;
     } else if (entity.is_shield()) {
-        ++proj_world_epoch_;
+        note_proj_collider_changed(entity);
         shield_entities_dirty_ = true;
     } else if (!entity.is_prop()) {
         if (entity.collision_shape().type != CollisionShapeType::NONE) {
-            ++proj_world_epoch_;
+            note_proj_collider_changed(entity);
         }
     }
 }
@@ -143,16 +143,16 @@ void SimState::on_entity_registered(Entity& entity) {
 void SimState::on_entity_unlinking(Entity& entity) {
     if (entity.is_unit()) {
         ++target_world_epoch_;
-        ++proj_world_epoch_;
+        note_proj_collider_removed(entity.entity_id());
         ++intel_world_epoch_;
         units_by_army_dirty_ = true;
         raised_platforms_grid_dirty_ = true;
     } else if (entity.is_shield()) {
-        ++proj_world_epoch_;
+        note_proj_collider_removed(entity.entity_id());
         shield_entities_dirty_ = true;
     } else if (!entity.is_prop()) {
         if (entity.collision_shape().type != CollisionShapeType::NONE) {
-            ++proj_world_epoch_;
+            note_proj_collider_removed(entity.entity_id());
         }
     }
 }
@@ -160,16 +160,16 @@ void SimState::on_entity_unlinking(Entity& entity) {
 void SimState::on_entity_destroyed_flag(Entity& entity) {
     if (entity.is_unit()) {
         ++target_world_epoch_;
-        ++proj_world_epoch_;
+        note_proj_collider_removed(entity.entity_id());
         ++intel_world_epoch_;
         units_by_army_dirty_ = true;
         raised_platforms_grid_dirty_ = true;
     } else if (entity.is_shield()) {
-        ++proj_world_epoch_;
+        note_proj_collider_removed(entity.entity_id());
         shield_entities_dirty_ = true;
     } else if (!entity.is_prop()) {
         if (entity.collision_shape().type != CollisionShapeType::NONE) {
-            ++proj_world_epoch_;
+            note_proj_collider_removed(entity.entity_id());
         }
     }
 }
@@ -177,14 +177,14 @@ void SimState::on_entity_destroyed_flag(Entity& entity) {
 void SimState::on_entity_army_changed(Entity& entity) {
     if (entity.is_unit()) {
         ++target_world_epoch_;
-        ++proj_world_epoch_;
+        note_proj_collider_changed(entity);
         ++intel_world_epoch_;
         units_by_army_dirty_ = true;
     } else if (entity.is_shield()) {
-        ++proj_world_epoch_;
+        note_proj_collider_changed(entity);
     } else if (!entity.is_prop()) {
         if (entity.collision_shape().type != CollisionShapeType::NONE) {
-            ++proj_world_epoch_;
+            note_proj_collider_changed(entity);
         }
     }
 }
@@ -192,24 +192,24 @@ void SimState::on_entity_army_changed(Entity& entity) {
 void SimState::on_entity_shape_changed(Entity& entity) {
     if (entity.is_unit()) {
         ++target_world_epoch_;
-        ++proj_world_epoch_;
+        note_proj_collider_changed(entity);
         raised_platforms_grid_dirty_ = true;
     } else if (!entity.is_prop()) {
-        ++proj_world_epoch_;
+        note_proj_collider_changed(entity);
     }
 }
 
 void SimState::on_entity_coords_advanced(Entity& entity) {
     if (entity.is_unit()) {
         ++target_world_epoch_;
-        ++proj_world_epoch_;
+        note_proj_collider_changed(entity);
         ++intel_world_epoch_;
         raised_platforms_grid_dirty_ = true;
     } else if (entity.is_shield()) {
-        ++proj_world_epoch_;
+        note_proj_collider_changed(entity);
     } else if (!entity.is_prop()) {
         if (entity.collision_shape().type != CollisionShapeType::NONE) {
-            ++proj_world_epoch_;
+            note_proj_collider_changed(entity);
         }
     }
 }
@@ -1163,7 +1163,8 @@ void SimState::rebuild_raised_platform_grid(const std::vector<Unit*>& platforms)
 
 Entity::Walk SimState::step_entity(Entity& e, bool attached, SimContext& ctx,
                                    const ProjectileSpeculativeStep* proj_spec,
-                                   const LineColliderGrid* line_grid) {
+                                   const LineColliderGrid* line_grid,
+                                   bool proj_spec_delta_verified) {
     if (e.is_unit()) {
         auto& unit = static_cast<Unit&>(e);
         collide_with_props(unit, entity_registry_, L_, tick_count(), moho_pathing_);
@@ -1285,7 +1286,8 @@ Entity::Walk SimState::step_entity(Entity& e, bool attached, SimContext& ctx,
     }
     if (e.is_projectile()) {
         static_cast<Projectile&>(e).update(SECONDS_PER_TICK, entity_registry_, L_, terrain_.get(),
-                                           tick_count(), line_grid, proj_spec, proj_world_epoch_);
+                                           tick_count(), line_grid, proj_spec, proj_world_epoch_,
+                                           proj_spec_delta_verified);
         return Entity::Walk::Stepping;
     }
     if (e.is_collision_beam()) {
@@ -3942,13 +3944,19 @@ void SimState::update_entities() {
         ~ZoneResetGuard() { clear(); }
     } zone_guard;
 
-    // S4b: Lazy speculative parallel prepass for ballistic projectiles in `walk`.
-    // Triggered on the first eligible ballistic projectile (after earlier units in `walk`
-    // finish stepping) and re-speculated if an impact mutates `proj_world_epoch_`.
+    // W7-S4: Lazy speculative parallel prepass for ballistic & tracking projectiles in `walk`,
+    // with exact LineColliderGrid delta invalidation so local impacts do not invalidate the batch.
     const bool proj_pool_available = !force_serial_projectiles_ &&
                                      entity_registry_.grid_initialized() &&
                                      worker_pool().workers() > 0 && armies_.size() <= 32;
-    const LineColliderGrid* const line_grid = &entity_registry_.line_colliders();
+    LineColliderGrid* const line_grid_mut = &entity_registry_.line_colliders_mut();
+    const LineColliderGrid* const line_grid = line_grid_mut;
+    struct DeltaRecordGuard {
+        LineColliderGrid* grid = nullptr;
+        ~DeltaRecordGuard() {
+            if (grid) grid->end_delta_recording();
+        }
+    } delta_record_guard{line_grid_mut};
     struct SpecProjJob {
         size_t walk_idx = 0;
         const Projectile* proj = nullptr;
@@ -3963,11 +3971,14 @@ void SimState::update_entities() {
     constexpr size_t kProjRespecThreshold = 64;
     constexpr size_t kProjGrain = 16;
     constexpr u32 kProjMaxRespecs = 3;
+    constexpr u32 kProjQuietBeforeRespec = 16;
     bool proj_spec_attempted = false;
     bool proj_spec_active = false;
     u64 proj_spec_epoch = 0;
+    u64 proj_spec_alliance_epoch = 0;
     size_t proj_spec_walk_limit = 0;
     u32 proj_respec_count = 0;
+    u32 proj_quiet_since_mutation = 0;
 
     const auto dispatch_proj_spec = [&](size_t start_idx, size_t min_count) {
         proj_jobs.clear();
@@ -3976,11 +3987,12 @@ void SimState::update_entities() {
             const Entity* ce = entity_registry_.find(walk[j]);
             if (!ce || ce->walk() != Entity::Walk::Stepping || !ce->is_projectile()) continue;
             const auto* cp = static_cast<const Projectile*>(ce);
-            if (!cp->can_speculate_ballistic()) continue;
+            if (!cp->can_speculate_step(tick_count_)) continue;
             proj_jobs.push_back({j, cp});
         }
         if (proj_jobs.size() < min_count) {
             proj_spec_active = false;
+            line_grid_mut->end_delta_recording();
             return;
         }
         proj_steps.resize(proj_jobs.size());
@@ -3993,19 +4005,22 @@ void SimState::update_entities() {
             proj_slot_by_walk[proj_jobs[k].walk_idx] = static_cast<u32>(k);
         }
         proj_spec_epoch = proj_world_epoch_;
+        proj_spec_alliance_epoch = alliance_epoch_;
         proj_spec_walk_limit = limit;
         proj_spec_active = true;
+        proj_quiet_since_mutation = 0;
+        line_grid_mut->begin_delta_recording();
 
         const SpecProjJob* const jobs_data = proj_jobs.data();
         ProjectileSpeculativeStep* const steps_data = proj_steps.data();
         const u64 snap_epoch = proj_spec_epoch;
+        const u32 cur_tick = tick_count_;
         const map::Terrain* const terr = terrain_.get();
         PROFILE_ZONE("Sim::entities_projectiles_par");
         worker_pool().parallel_for(proj_jobs.size(), kProjGrain, [&](size_t lo, size_t hi) {
             for (size_t k = lo; k < hi; ++k) {
-                jobs_data[k].proj->speculate_ballistic_step(SECONDS_PER_TICK, entity_registry_,
-                                                            this, terr, line_grid, snap_epoch,
-                                                            steps_data[k]);
+                jobs_data[k].proj->speculate_step(SECONDS_PER_TICK, cur_tick, entity_registry_,
+                                                  this, terr, line_grid, snap_epoch, steps_data[k]);
             }
         });
     };
@@ -4056,29 +4071,59 @@ void SimState::update_entities() {
             zone_guard.switch_to(want, zone_name(want));
         }
         const ProjectileSpeculativeStep* proj_spec = nullptr;
+        bool proj_spec_delta_verified = false;
+        const u64 proj_epoch_before = proj_world_epoch_;
         if (e->is_projectile() && proj_pool_available) {
             const auto* p = static_cast<const Projectile*>(e);
-            if (p->can_speculate_ballistic()) {
+            if (p->can_speculate_step(tick_count_)) {
                 if (!proj_spec_attempted) {
                     proj_spec_attempted = true;
                     dispatch_proj_spec(i, kProjParallelThreshold);
-                } else if (proj_spec_active && proj_world_epoch_ != proj_spec_epoch &&
-                           proj_respec_count < kProjMaxRespecs) {
-                    ++proj_respec_count;
-                    dispatch_proj_spec(i, kProjRespecThreshold);
+                } else if (proj_spec_active && proj_world_epoch_ != proj_spec_epoch) {
+                    const bool delta_overflowed =
+                        (alliance_epoch_ != proj_spec_alliance_epoch) ||
+                        line_grid->delta_overflowed();
+                    if (delta_overflowed && proj_quiet_since_mutation >= kProjQuietBeforeRespec &&
+                        proj_respec_count < kProjMaxRespecs) {
+                        ++proj_respec_count;
+                        dispatch_proj_spec(i, kProjRespecThreshold);
+                    }
                 }
-                if (proj_spec_active && proj_world_epoch_ == proj_spec_epoch &&
-                    i < proj_spec_walk_limit) {
+                if (proj_spec_active && i < proj_spec_walk_limit) {
                     const u32 slot = proj_slot_by_walk[i];
                     if (slot != kNoProjSlot) {
-                        proj_spec = &proj_steps[slot];
+                        const ProjectileSpeculativeStep& cand = proj_steps[slot];
+                        if (proj_world_epoch_ == proj_spec_epoch) {
+                            proj_spec = &cand;
+                        } else if (alliance_epoch_ == proj_spec_alliance_epoch &&
+                                   !line_grid->delta_overflowed() && cand.valid) {
+                            const bool check_colliders =
+                                !cand.has_water_crossing && !cand.hits_overflowed &&
+                                ((cand.inputs.flags & 32u) != 0);
+                            if (!line_grid->delta_affects_segment(
+                                    cand.sweep_min.x, cand.sweep_max.x, cand.sweep_min.y,
+                                    cand.sweep_max.y, cand.sweep_min.z, cand.sweep_max.z,
+                                    cand.hits.data(), cand.hit_count, cand.inputs.launcher_id,
+                                    cand.inputs.target_entity_id, check_colliders)) {
+                                proj_spec = &cand;
+                                proj_spec_delta_verified = true;
+                            }
+                        }
                     }
                 }
             }
         }
         e->set_stepped_tick(tick_count_);
         const u64 destroy_epoch_before = entity_registry_.destroy_epoch();
-        const Entity::Walk next = step_entity(*e, parent != nullptr, ctx, proj_spec, line_grid);
+        const Entity::Walk next =
+            step_entity(*e, parent != nullptr, ctx, proj_spec, line_grid, proj_spec_delta_verified);
+        if (proj_spec_active) {
+            if (proj_world_epoch_ != proj_epoch_before) {
+                proj_quiet_since_mutation = 0;
+            } else {
+                ++proj_quiet_since_mutation;
+            }
+        }
         if (entity_registry_.destroy_epoch() != destroy_epoch_before) {
             e = entity_registry_.find(id);
             if (!e) {

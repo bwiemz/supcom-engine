@@ -223,6 +223,7 @@ public:
     const CollisionCells& collision_cells() const { return cells_; }
     /// Prop-free 16u spatial grid for projectile and collision-beam line queries.
     const LineColliderGrid& line_colliders() const { return line_colliders_; }
+    LineColliderGrid& line_colliders_mut() { return line_colliders_; }
     /// Commit every entity's move, in id order (Moho's AdvanceCoords over its coordinate list).
     void advance_coords();
     /// Record an entity whose pending/last transform or velocity needs advance_coords().

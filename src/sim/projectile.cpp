@@ -132,9 +132,13 @@ Vector3 lerp_vec3(const Vector3& a, const Vector3& b, f32 t) {
 
 bool ProjectileFlightInputs::exact_equals(const ProjectileFlightInputs& o) const {
     return flags == o.flags && army == o.army && launcher_id == o.launcher_id &&
-           target_entity_id == o.target_entity_id && same_vec3_bits(from, o.from) &&
+           target_entity_id == o.target_entity_id && target_point == o.target_point &&
+           zig_zag_next_tick == o.zig_zag_next_tick && same_vec3_bits(from, o.from) &&
            same_quat_bits(facing, o.facing) && same_vec3_bits(velocity, o.velocity) &&
            same_vec3_bits(angular_velocity, o.angular_velocity) &&
+           same_vec3_bits(target_position, o.target_position) &&
+           same_vec3_bits(zig_zag_offset, o.zig_zag_offset) &&
+           same_bits(max_zig_zag, o.max_zig_zag) && same_bits(zig_zag_freq, o.zig_zag_freq) &&
            same_bits(acceleration, o.acceleration) &&
            same_bits(ballistic_accel, o.ballistic_accel) && same_bits(max_speed, o.max_speed) &&
            same_bits(turn_rate, o.turn_rate) &&
@@ -158,13 +162,22 @@ ProjectileFlightInputs Projectile::capture_flight_inputs() const {
     in.detonate_below_height = detonate_below_height;
     in.detonate_above_override = detonate_above_override;
     in.detonate_below_override = detonate_below_override;
+    in.target_position = target_position;
+    in.zig_zag_offset = zig_zag_offset;
+    in.max_zig_zag = max_zig_zag;
+    in.zig_zag_freq = zig_zag_freq;
+    in.target_point = target_point;
+    in.zig_zag_next_tick = zig_zag_next_tick;
     in.launcher_id = launcher_id;
     in.target_entity_id = target_entity_id;
     in.army = army();
     in.flags = static_cast<u16>((velocity_align ? 1u : 0u) | (stay_upright ? 2u : 0u) |
                                 (stay_underwater ? 4u : 0u) | (in_water ? 8u : 0u) |
                                 (collide_surface ? 16u : 0u) | (collide_entity ? 32u : 0u) |
-                                (destroy_on_water ? 64u : 0u) | (ignores_ally ? 128u : 0u));
+                                (destroy_on_water ? 64u : 0u) | (ignores_ally ? 128u : 0u) |
+                                (tracking ? 256u : 0u) | (lead_target ? 512u : 0u) |
+                                (keep_last_aim ? 1024u : 0u) |
+                                (has_target_position ? 2048u : 0u));
     return in;
 }
 
@@ -186,22 +199,30 @@ void Projectile::set_lifetime(f32 seconds, u32 now) {
     lifetime_end = now + static_cast<u32>(std::llrintf(seconds * 10.0f));
 }
 
-bool Projectile::speculate_ballistic_step(f64 dt, const EntityRegistry& registry,
-                                          const SimState* sim, const map::Terrain* terrain,
-                                          const LineColliderGrid* line_grid, u64 snapshot_epoch,
-                                          ProjectileSpeculativeStep& out) const {
+bool Projectile::speculate_step(f64 dt, u32 tick, const EntityRegistry& registry,
+                                const SimState* sim, const map::Terrain* terrain,
+                                const LineColliderGrid* line_grid, u64 snapshot_epoch,
+                                ProjectileSpeculativeStep& out) const {
     out.valid = false;
-    if (!can_speculate_ballistic()) return false;
+    if (!can_speculate_step(tick)) return false;
     if (sim && sim->army_count() > 32) return false;
 
     out.inputs = capture_flight_inputs();
     out.snapshot_epoch = snapshot_epoch;
     out.assumed_enemy_mask = 0;
     out.checked_enemy_mask = false;
+    out.next_target_position = target_position;
+    out.next_has_target_position = has_target_position;
+    out.has_spec_target_entity = false;
+    out.spec_target_pos = {};
+    out.spec_has_target_vel = false;
+    out.spec_target_vel = {};
     out.surface_t = 2.0f;
     out.surface_type = nullptr;
     out.ground = false;
     out.has_water_crossing = false;
+    out.sweep_min = {};
+    out.sweep_max = {};
     out.hit_count = 0;
     out.hits_overflowed = false;
     out.has_detonate_band_result = false;
@@ -214,14 +235,107 @@ bool Projectile::speculate_ballistic_step(f64 dt, const EntityRegistry& registry
     Quaternion facing = pending_orientation();
     Vector3 ang_vel = angular_velocity;
 
-    vel.y += ballistic_accel * step;
-    const Vector3 ahead = forward_of(facing);
-    vel.x += ahead.x * acceleration * step;
-    vel.y += ahead.y * acceleration * step;
-    vel.z += ahead.z * acceleration * step;
-    if (velocity_align) {
-        facing = turned_toward(facing, vel, turn_rate * kTurnPerTick);
+    const auto thrust = [&] {
+        const Vector3 ahead = forward_of(facing);
+        vel.x += ahead.x * acceleration * step;
+        vel.y += ahead.y * acceleration * step;
+        vel.z += ahead.z * acceleration * step;
+    };
+
+    if (!tracking) {
+        vel.y += ballistic_accel * step;
+        thrust();
+        if (velocity_align) {
+            facing = turned_toward(facing, vel, turn_rate * kTurnPerTick);
+        }
+    } else {
+        // Pure read-only mirror of Projectile::steer (skipping OnLostTarget and RNG zig-zag ticks).
+        bool has_target = has_target_position;
+        Vector3 resolved_target_pos = target_position;
+        const Entity* target = nullptr;
+        if (target_entity_id) {
+            target = registry.find(target_entity_id);
+            if (!target || target->destroyed()) {
+                // Would invoke OnLostTarget Lua script; handle serially.
+                return false;
+            }
+            resolved_target_pos =
+                target->is_unit() ? static_cast<const Unit*>(target)->target_point(target_point)
+                                  : collision_centre(*target);
+            out.has_spec_target_entity = true;
+            out.spec_target_pos = resolved_target_pos;
+            out.next_target_position = resolved_target_pos;
+            out.next_has_target_position = true;
+            has_target = true;
+        }
+        if (!has_target) {
+            return false;
+        }
+        Vector3 aim = resolved_target_pos;
+        if (lead_target && max_speed > 0.0f && target) {
+            const Vector3 v = target->is_unit() ? static_cast<const Unit*>(target)->velocity()
+                              : target->is_projectile()
+                                  ? static_cast<const Projectile*>(target)->velocity
+                                  : Vector3{};
+            out.spec_has_target_vel = true;
+            out.spec_target_vel = v;
+            const Vector3 aim0 = aim;
+            const auto lead_from = [&](const Vector3& at) {
+                const f32 dx = from.x - at.x, dy = from.y - at.y, dz = from.z - at.z;
+                const f32 t = std::sqrt(dx * dx + dy * dy + dz * dz) / max_speed;
+                return Vector3{aim0.x + v.x * t, aim0.y + v.y * t, aim0.z + v.z * t};
+            };
+            aim = lead_from(lead_from(aim0));
+        }
+        const f32 water = water_line(terrain);
+        if (stay_underwater) aim.y = std::min(aim.y, water - 0.25f);
+        Vector3 toward{aim.x - from.x, aim.y - from.y, aim.z - from.z};
+        if (max_zig_zag > 0.0f && zig_zag_freq > 0.0f) {
+            // zig_zag_next_tick > tick guaranteed by can_speculate_step(tick).
+            const f32 dist =
+                std::sqrt(toward.x * toward.x + toward.y * toward.y + toward.z * toward.z);
+            const f32 blend = std::min(dist / max_zig_zag, 1.0f);
+            const Vector3 dir = dist > 0.0f
+                                    ? Vector3{toward.x / dist, toward.y / dist, toward.z / dist}
+                                    : Vector3{};
+            const f32 jx = from.x + dir.x * max_speed + zig_zag_offset.x * blend;
+            const f32 jz = from.z + dir.z * max_speed + zig_zag_offset.z * blend;
+            const f32 base_y = from.y + dir.y * max_speed;
+            f32 jy = base_y + zig_zag_offset.y * blend;
+            const f32 ground = (terrain ? terrain->get_terrain_height(jx, jz) : 0.0f) + 0.5f;
+            jy = std::max(jy, std::max(base_y, ground));
+            if (!stay_underwater) jy = std::max(jy, std::min(base_y, water + 0.5f));
+            toward = {jx - from.x, jy - from.y, jz - from.z};
+        }
+        facing = turned_toward(facing, toward, turn_rate * kTurnPerTick);
+        if (stay_underwater && in_water) {
+            const Vector3 ahead = forward_of(facing);
+            if (ahead.y > 0.0f) {
+                const f32 t = (water - from.y) / ahead.y;
+                if (t < 1.0f) {
+                    Vector3 clipped{ahead.x, ahead.y * t, ahead.z};
+                    const f32 len_sq =
+                        clipped.x * clipped.x + clipped.y * clipped.y + clipped.z * clipped.z;
+                    if (len_sq < 1.0e-6f && len_sq > 0.0f) {
+                        const f32 len = std::sqrt(len_sq);
+                        clipped = {clipped.x / len, clipped.y / len, clipped.z / len};
+                    }
+                    facing = coords_orient(clipped);
+                }
+            }
+        }
+        if (velocity_align) {
+            const Vector3 ahead = forward_of(facing);
+            const f32 len_sq = ahead.x * ahead.x + ahead.y * ahead.y + ahead.z * ahead.z;
+            const f32 along =
+                len_sq > 0.0f
+                    ? (vel.x * ahead.x + vel.y * ahead.y + vel.z * ahead.z) / len_sq
+                    : 0.0f;
+            vel = {ahead.x * along, ahead.y * along, ahead.z * along};
+        }
+        thrust();
     }
+
     if (max_speed != 0.0f) {
         const f32 speed = std::sqrt(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z);
         if (speed > max_speed) {
@@ -238,9 +352,10 @@ bool Projectile::speculate_ballistic_step(f64 dt, const EntityRegistry& registry
 
     const f32 spin_sq = ang_vel.x * ang_vel.x + ang_vel.y * ang_vel.y + ang_vel.z * ang_vel.z;
     if (spin_sq > 0.0f) {
-        if (velocity_align || stay_upright) {
+        if (velocity_align || tracking || stay_upright) {
             const f32 rate = std::sqrt(spin_sq);
-            ang_vel = velocity_align ? Vector3{0.0f, 0.0f, rate} : Vector3{0.0f, rate, 0.0f};
+            ang_vel =
+                velocity_align || tracking ? Vector3{0.0f, 0.0f, rate} : Vector3{0.0f, rate, 0.0f};
         }
         facing =
             spun(facing,
@@ -285,6 +400,8 @@ bool Projectile::speculate_ballistic_step(f64 dt, const EntityRegistry& registry
         const f32 seg_max_y = std::max(start.y, end.y);
         const f32 seg_min_z = std::min(start.z, end.z);
         const f32 seg_max_z = std::max(start.z, end.z);
+        out.sweep_min = {seg_min_x, seg_min_y, seg_min_z};
+        out.sweep_max = {seg_max_x, seg_max_y, seg_max_z};
 
         const bool passes_allies =
             ignores_ally && army() >= 0 && !(std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z) < 0.01f);
@@ -362,7 +479,8 @@ bool Projectile::speculate_ballistic_step(f64 dt, const EntityRegistry& registry
 
 void Projectile::update(f64 dt, EntityRegistry& registry, lua_State* L, const map::Terrain* terrain,
                         u32 tick, const LineColliderGrid* line_grid,
-                        const ProjectileSpeculativeStep* spec, u64 cur_proj_epoch) {
+                        const ProjectileSpeculativeStep* spec, u64 cur_proj_epoch,
+                        bool spec_delta_verified) {
     // Moho's MotionTick: a hit its last step found impacts now, in place of a step. Its Impact
     // (0x0069DEC0) only clears the impact after OnImpact: a shot its script spares steps on from
     // where it struck the next tick, as any other.
@@ -380,8 +498,9 @@ void Projectile::update(f64 dt, EntityRegistry& registry, lua_State* L, const ma
         launch_position = pending_position();
         launch_orientation = pending_orientation();
     }
-    if (spec && spec->valid && !tracking && !bounce_pending && !parent_entity_id() &&
-        spec->snapshot_epoch == cur_proj_epoch) {
+    if (spec && spec->valid && !bounce_pending && !parent_entity_id() &&
+        (spec_delta_verified || spec->snapshot_epoch == cur_proj_epoch) &&
+        !(tracking && max_zig_zag > 0.0f && zig_zag_freq > 0.0f && zig_zag_next_tick <= tick)) {
         bool enemy_mask_ok = true;
         if (spec->checked_enemy_mask) {
             u32 cur_mask = 0;
@@ -389,9 +508,38 @@ void Projectile::update(f64 dt, EntityRegistry& registry, lua_State* L, const ma
             enemy_mask_ok = fast_enemy_mask_for(sim_ptr, army(), cur_mask) &&
                             cur_mask == spec->assumed_enemy_mask;
         }
-        if (enemy_mask_ok && spec->inputs.exact_equals(capture_flight_inputs())) {
+        bool tracking_target_ok = true;
+        if (tracking && spec->has_spec_target_entity) {
+            const Entity* target = target_entity_id ? registry.find(target_entity_id) : nullptr;
+            if (!target || target->destroyed()) {
+                tracking_target_ok = false;
+            } else {
+                const Vector3 cur_pos =
+                    target->is_unit()
+                        ? static_cast<const Unit*>(target)->target_point(target_point)
+                        : collision_centre(*target);
+                if (!same_vec3_bits(cur_pos, spec->spec_target_pos)) {
+                    tracking_target_ok = false;
+                } else if (spec->spec_has_target_vel) {
+                    const Vector3 cur_vel =
+                        target->is_unit() ? static_cast<const Unit*>(target)->velocity()
+                        : target->is_projectile()
+                            ? static_cast<const Projectile*>(target)->velocity
+                            : Vector3{};
+                    if (!same_vec3_bits(cur_vel, spec->spec_target_vel)) {
+                        tracking_target_ok = false;
+                    }
+                }
+            }
+        }
+        if (enemy_mask_ok && tracking_target_ok &&
+            spec->inputs.exact_equals(capture_flight_inputs())) {
             const Vector3 from = pending_position();
             const Vector3 pos = spec->next_pos;
+            if (tracking && spec->has_spec_target_entity) {
+                target_position = spec->next_target_position;
+                has_target_position = spec->next_has_target_position;
+            }
             velocity = spec->next_velocity;
             angular_velocity = spec->next_angular_velocity;
             set_position(pos);
@@ -717,7 +865,7 @@ std::optional<Projectile::PathImpact> Projectile::collide(const Vector3& from,
         const auto change_layer = [&] {
             in_water = crossing == Crossing::Enter;
             if (SimState* s = sim_state()) {
-                s->bump_proj_world_epoch();
+                s->note_proj_collider_changed(*this);
                 s->bump_target_world_epoch();
             }
             return call_script(L, registry, in_water ? "OnEnterWater" : "OnExitWater");

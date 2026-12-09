@@ -740,7 +740,7 @@ void Unit::note_target_world_changed() {
 
 void Unit::note_proj_world_changed() {
     if (SimState* s = sim_state(); s && !s->destroying()) {
-        s->bump_proj_world_epoch();
+        s->note_proj_collider_changed(*this);
     }
 }
 
@@ -754,7 +754,7 @@ void Unit::on_layer_changed() {
     ++owner_weapon_epoch_;
     if (SimState* s = sim_state(); s && !s->destroying()) {
         s->bump_target_world_epoch();
-        s->bump_proj_world_epoch();
+        s->note_proj_collider_changed(*this);
         s->bump_intel_world_epoch();
     }
 }
