@@ -4,6 +4,7 @@
 #include "sim/category_expr.hpp"
 #include "sim/entity.hpp" // Vector3
 
+#include <array>
 #include <optional>
 #include <string>
 #include <vector>

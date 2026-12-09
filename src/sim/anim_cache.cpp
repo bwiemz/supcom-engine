@@ -4,6 +4,9 @@
 
 #include <spdlog/spdlog.h>
 
+#include <optional>
+#include <utility>
+
 namespace osc::sim {
 
 AnimCache::AnimCache(vfs::VirtualFileSystem* vfs) : vfs_(vfs) {}

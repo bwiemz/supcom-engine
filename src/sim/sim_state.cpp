@@ -56,6 +56,7 @@ extern "C" {
 #include <map>
 #include <unordered_set>
 #include <optional>
+#include <span>
 #include <utility>
 #include <variant>
 #include <vector>

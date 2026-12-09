@@ -38,6 +38,7 @@
 #include "ltable.h"
 #include "lzio.h"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <unordered_map>

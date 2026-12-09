@@ -20,7 +20,10 @@
 #include "sim/weapon.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
+#include <memory>
+#include <unordered_set>
 
 namespace osc::sim {
 

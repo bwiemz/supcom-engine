@@ -20,6 +20,8 @@
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 
+#include <algorithm>
+
 extern "C" {
 #include <lua.h>
 }

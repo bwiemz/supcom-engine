@@ -11,6 +11,7 @@
 
 #include <vulkan/vulkan.h>
 
+#include <array>
 #include <functional>
 #include <optional>
 #include <string>

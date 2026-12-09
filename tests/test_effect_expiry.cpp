@@ -8,6 +8,8 @@
 
 #include <array>
 #include <cmath>
+#include <span>
+#include <vector>
 
 using osc::sim::IEffectRegistry;
 

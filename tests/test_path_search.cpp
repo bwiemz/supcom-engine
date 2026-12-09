@@ -15,6 +15,7 @@
 #include "sim/path_search.hpp"
 #include "sim/path_tables.hpp"
 
+#include <algorithm>
 #include <array>
 #include <climits>
 #include <cstdlib>
