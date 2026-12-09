@@ -962,8 +962,9 @@ TEST_CASE("W7-S2 parallel unit prepass, kinematics, and pure manipulators match 
             u->set_health(200.0f);
             u->set_collision_shape(
                 {osc::sim::CollisionShapeType::BOX, 0.0f, 0.6f, 0.0f, 1.5f, 1.2f, 1.5f});
+            const int row = i / 16;
             const osc::f32 x = 40.0f + static_cast<osc::f32>(i % 16) * 10.0f;
-            const osc::f32 z = 40.0f + static_cast<osc::f32>(i / 16) * 18.0f;
+            const osc::f32 z = 40.0f + static_cast<osc::f32>(row) * 18.0f;
             if (i < 16) {
                 u->set_motion_type("RULEUMT_Air");
                 u->set_layer("Air");

@@ -395,8 +395,9 @@ TEST_CASE("W7-S6b parallel sync_intel with cross-army stealth and cloak fields m
         for (int i = 0; i < 48; ++i) {
             auto u = std::make_unique<osc::sim::Unit>();
             u->set_army(i % 3);
+            const int row = i / 12;
             u->set_position({40.0f + static_cast<osc::f32>(i % 12) * 14.0f, 12.0f,
-                             40.0f + static_cast<osc::f32>(i / 12) * 35.0f});
+                             40.0f + static_cast<osc::f32>(row) * 35.0f});
             u->set_intel_radius("Vision", 24.0f);
             u->enable_intel("Vision");
             if (i % 4 == 0) {

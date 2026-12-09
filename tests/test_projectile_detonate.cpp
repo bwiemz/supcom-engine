@@ -403,7 +403,8 @@ TEST_CASE("W7-S4 tracking projectiles and LineColliderGrid delta invalidation ma
             auto p = std::make_unique<Projectile>();
             p->set_army(0);
             const f32 z = 30.0f + static_cast<f32>(i % 16) * 10.0f;
-            p->set_position({45.0f + static_cast<f32>(i / 16) * 6.0f, 15.0f, z});
+            const int col = i / 16;
+            p->set_position({45.0f + static_cast<f32>(col) * 6.0f, 15.0f, z});
             p->velocity = {35.0f, 0.0f, 0.0f};
             p->acceleration = 5.0f;
             p->max_speed = 45.0f;
