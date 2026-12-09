@@ -1352,10 +1352,8 @@ LUA_API int lua_read_sound_table (lua_State *L, int idx,
 }
 
 
-/* Inline FREELIST_REF (1) / ARRAYSIZE_REF (2) allocation matching lauxlib.c's
-   luaL_ref(L, LUA_REGISTRYINDEX). Returns >= 3 on fast hit, or -2 (LUA_NOREF)
-   if the registry's sizes table has not been created yet so caller falls back
-   once to luaL_ref. */
+/* Inline FREELIST_REF (1) / Table::array_n allocation matching lauxlib.c's
+   luaL_ref(L, LUA_REGISTRYINDEX). Always returns a valid ref >= 3. */
 static int fast_registry_ref (lua_State *L, const TObject *val) {
   Table *reg = hvalue(registry(L));
   const TObject *fv = luaH_getnum(reg, 1 /* FREELIST_REF */);
@@ -1367,22 +1365,20 @@ static int fast_registry_ref (lua_State *L, const TObject *val) {
     return ref;
   }
   {
-    const TObject *sv = luaH_getnum(reg, 2 /* ARRAYSIZE_REF */);
-    if (ttistable(sv)) {
-      Table *sizes = hvalue(sv);
-      const TObject *sn =
-          sizes->lsizenode > 0 ? luaH_get(sizes, registry(L)) : &luaO_nilobject;
-      if (ttisnumber(sn)) {
-        int n = cast(int, nvalue(sn));
-        if (n < 2) n = 2;  /* RESERVED_REFS */
-        ref = n + 1;
-        setnvalue(luaH_set(L, sizes, registry(L)), lua_numfloat(cast(lua_Number, ref)));
-        setobj2t(luaH_setnum(L, reg, ref), val);
-        return ref;
+    int n = reg->array_n;
+    if (n < 0) {
+      n = 0;
+      while (n < reg->sizearray && !ttisnil(&reg->array[n])) n++;
+      if (n == reg->sizearray && reg->lsizenode > 0) {
+        while (!ttisnil(luaH_getnum(reg, n + 1))) n++;
       }
     }
+    if (n < 2) n = 2;  /* RESERVED_REFS */
+    ref = n + 1;
+    reg->array_n = ref;
+    setobj2t(luaH_setnum(L, reg, ref), val);
+    return ref;
   }
-  return -2;  /* LUA_NOREF: sizes not initialized yet */
 }
 
 
@@ -1650,6 +1646,37 @@ LUA_API const void *lua_category_table_ptr (lua_State *L, int idx) {
   }
   lua_unlock(L);
   return cast(const void *, t);
+}
+
+
+LUA_API int lua_ref_fast (lua_State *L) {
+  int ref;
+  lua_lock(L);
+  api_checknelems(L, 1);
+  if (ttisnil(L->top - 1)) {
+    L->top--;
+    lua_unlock(L);
+    return -1;  /* LUA_REFNIL */
+  }
+  ref = fast_registry_ref(L, L->top - 1);
+  L->top--;
+  lua_unlock(L);
+  return ref;
+}
+
+
+LUA_API int lua_push_reg_table_fast (lua_State *L, int ref) {
+  const TObject *v;
+  lua_lock(L);
+  v = luaH_getnum(hvalue(registry(L)), ref);
+  if (!ttistable(v)) {
+    lua_unlock(L);
+    return 0;
+  }
+  setobj2s(L->top, v);
+  api_incr_top(L);
+  lua_unlock(L);
+  return 1;
 }
 
 

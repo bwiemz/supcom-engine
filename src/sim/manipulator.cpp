@@ -45,6 +45,9 @@ void Manipulator::set_precedence(i32 p) {
 
 void Manipulator::set_enabled(bool e) {
     if (enabled_ != e) {
+        if (!e && kind_ == Kind::Anim && owner_) {
+            owner_->ensure_pose();
+        }
         enabled_ = e;
         if (owner_) {
             owner_->rebuild_manipulator_flags();
@@ -56,6 +59,9 @@ void Manipulator::set_enabled(bool e) {
 
 void Manipulator::mark_destroyed() {
     if (!destroyed_) {
+        if (kind_ == Kind::Anim && owner_) {
+            owner_->ensure_pose();
+        }
         destroyed_ = true;
         if (owner_) {
             owner_->mark_pose_order_dirty();
@@ -156,8 +162,10 @@ bool RotateManipulator::is_at_goal() const {
 void AnimManipulator::play_anim(const std::string& anim, bool loop,
                                  AnimCache* cache) {
     // Cross-fade from the bones as the current animation left them (only
-    // if one is playing with bone data).
+    // if one is playing with bone data). Materialize deferred poses first so
+    // `last_` reflects the latest animation tick.
     if (owner_ && !current_anim_.empty() && sca_data_ && blend_time_ > 0.0f) {
+        owner_->ensure_pose();
         blend_from_ = last_;
         blend_from_set_ = last_set_;
         blend_remaining_ = blend_time_;
@@ -167,32 +175,36 @@ void AnimManipulator::play_anim(const std::string& anim, bool loop,
         blend_remaining_ = 0.0f;
     }
 
-    current_anim_ = anim;
+    if (current_anim_ != anim) {
+        current_anim_ = anim;
+    }
     looping_ = loop;
     time_ = 0.0f;
     duration_ = 0.0f;
     sca_data_ = nullptr;
-    sca_to_scm_map_.clear();
-    scm_to_sca_map_.clear();
 
-    // Try to load SCA data
+    // Try to load SCA data and copy the cached SCA<->SCM bone index mapping
+    // (zero find_bone() hash lookups; reuses existing vector capacity).
     if (cache && !anim.empty()) {
         sca_data_ = cache->get(anim);
         if (sca_data_) {
             duration_ = sca_data_->duration;
-
-            // Build SCA bone → SCM bone index mapping
             auto* bd = owner_ ? owner_->bone_data() : nullptr;
             if (bd) {
-                sca_to_scm_map_.resize(sca_data_->num_bones, -1);
-                scm_to_sca_map_.assign(static_cast<size_t>(bd->bone_count()), -1);
-                for (u32 i = 0; i < sca_data_->num_bones; i++) {
-                    const i32 scm = bd->find_bone(sca_data_->bone_names[i]);
-                    sca_to_scm_map_[i] = scm;
-                    if (scm >= 0) scm_to_sca_map_[static_cast<size_t>(scm)] = static_cast<i32>(i);
-                }
+                const auto& bm = cache->bone_map(sca_data_, *bd);
+                sca_to_scm_map_.assign(bm.sca_to_scm.begin(), bm.sca_to_scm.end());
+                scm_to_sca_map_.assign(bm.scm_to_sca.begin(), bm.scm_to_sca.end());
+            } else {
+                sca_to_scm_map_.clear();
+                scm_to_sca_map_.clear();
             }
+        } else {
+            sca_to_scm_map_.clear();
+            scm_to_sca_map_.clear();
         }
+    } else {
+        sca_to_scm_map_.clear();
+        scm_to_sca_map_.clear();
     }
     update_signal();
     mark_owner_pose_dirty();

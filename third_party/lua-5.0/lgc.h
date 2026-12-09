@@ -52,6 +52,8 @@ void luaC_freeze_static_tree (lua_State *L, Table *t);
 void luaC_freezeclosure (lua_State *L, Closure *cl);
 void luaC_freezecode (lua_State *L);
 void luaC_frozenwrite (lua_State *L, Table *t);
+struct global_State;
+void luaC_freeparscratch (struct global_State *g);
 
 
 #endif

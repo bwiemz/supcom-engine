@@ -807,3 +807,86 @@ TEST_CASE("lpersist restores TABLE_HAS_CUNIT and single_sim_gen across L_EXACT a
     CHECK(gen_c2 == 42u);
     CHECK(cu_c2 == nullptr);
 }
+
+TEST_CASE("Table::array_n preserves Lua 5.0 getn/setn precedence and kVersion=2 snapshots",
+          "[lua_persist]") {
+    State a;
+    a.run(R"(
+        -- Sparse table with explicit setn
+        sparse = { [1] = 'a', [5] = 'e' }
+        table.setn(sparse, 5)
+        -- Explicit setn(0) on non-empty array
+        zeroed = { 10, 20, 30 }
+        table.setn(zeroed, 0)
+        -- Table with t.n field takes precedence over array_n
+        with_n = { 1, 2, n = 9 }
+        table.insert(with_n, 3)
+        -- Normal table.insert / table.remove updates array_n
+        grown = {}
+        table.insert(grown, 'x')
+        table.insert(grown, 'y')
+        table.insert(grown, 'z')
+        table.remove(grown, 2)
+        -- Negative setn clears array_n back to counting
+        reset_t = { 1, 2, 3 }
+        table.setn(reset_t, 10)
+        assert(table.getn(reset_t) == 10)
+        table.setn(reset_t, -1)
+        assert(table.getn(reset_t) == 3)
+    )");
+
+    // registry[2] (legacy ARRAYSIZE_REF sizes table) must NOT be created during normal ops.
+    lua_rawgeti(a.L, LUA_REGISTRYINDEX, 2);
+    CHECK(lua_isnil(a.L, -1));
+    lua_pop(a.L, 1);
+
+    // Save -> Load -> Save must preserve all getn values and match bit-for-bit.
+    const std::string first = persist(a);
+    // Saving must not mutate registry[2] in state a.
+    lua_rawgeti(a.L, LUA_REGISTRYINDEX, 2);
+    CHECK(lua_isnil(a.L, -1));
+    lua_pop(a.L, 1);
+
+    State b;
+    unpersist(b, first);
+
+    // registry[2] must be cleared after hydrating array_n, and re-persisting
+    // before mutating b's globals must match `first` bit-for-bit.
+    lua_rawgeti(b.L, LUA_REGISTRYINDEX, 2);
+    CHECK(lua_isnil(b.L, -1));
+    lua_pop(b.L, 1);
+
+    const std::string second = persist(b);
+    CHECK(second.size() == first.size());
+    CHECK((second == first));
+
+    CHECK(b.str("table.getn(sparse)") == "5");
+    CHECK(b.str("table.getn(zeroed)") == "0");
+    CHECK(b.str("table.getn(with_n)") == "10");
+    CHECK(b.str("with_n.n") == "10");
+    CHECK(b.str("table.getn(grown)") == "2");
+    CHECK(b.str("grown[1] .. grown[2]") == "xz");
+    CHECK(b.str("table.getn(reset_t)") == "3");
+
+    // Legacy kVersion=2 compatibility: a snapshot holding a weak-key sizes table
+    // in registry[2] hydrates Table::array_n and clears registry[2] on load.
+    State legacy;
+    legacy.run("t = { [1] = 1, [7] = 7 }");
+    lua_newtable(legacy.L);
+    lua_pushvalue(legacy.L, -1);
+    lua_setmetatable(legacy.L, -2);
+    lua_pushliteral(legacy.L, "__mode");
+    lua_pushliteral(legacy.L, "k");
+    lua_rawset(legacy.L, -3);
+    lua_getglobal(legacy.L, "t");
+    lua_pushnumber(legacy.L, 7);
+    lua_rawset(legacy.L, -3);
+    lua_rawseti(legacy.L, LUA_REGISTRYINDEX, 2);
+
+    State hydrated;
+    unpersist(hydrated, persist(legacy));
+    CHECK(hydrated.str("table.getn(t)") == "7");
+    lua_rawgeti(hydrated.L, LUA_REGISTRYINDEX, 2);
+    CHECK(lua_isnil(hydrated.L, -1));
+    lua_pop(hydrated.L, 1);
+}

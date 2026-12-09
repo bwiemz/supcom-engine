@@ -243,14 +243,72 @@ class Persister {
       if (objs_.size() == before) break;
     }
 
+    // Gather any reachable tables with Table::array_n >= 0 and project them
+    // into registry[2] (ARRAYSIZE_REF) on wire version 2 without mutating L_.
+    reg_tbl_ = hvalue(registry(L_));
+    for (GCObject *o : objs_) {
+      if (o->gch.tt == LUA_TTABLE && gcotoh(o)->array_n >= 0) {
+        array_n_tables_.push_back(gcotoh(o));
+      }
+    }
+    if (!array_n_tables_.empty()) {
+      const TObject *sv = luaH_getnum(reg_tbl_, kArraySizeRef);
+      if (ttistable(sv)) {
+        existing_sizes_tbl_ = hvalue(sv);
+        std::unordered_set<const Table *> override_set(array_n_tables_.begin(),
+                                                       array_n_tables_.end());
+        if (existing_sizes_tbl_->node != g_->dummynode) {
+          const int sz = sizenode(existing_sizes_tbl_);
+          for (int i = 0; i < sz; ++i) {
+            Node *n = gnode(existing_sizes_tbl_, i);
+            if (ttisnil(gval(n))) continue;
+            if (ttistable(gkey(n)) && override_set.count(hvalue(gkey(n))) != 0) continue;
+            merged_sizes_entries_.emplace_back(*gkey(n), *gval(n));
+          }
+        }
+        for (Table *t : array_n_tables_) {
+          TObject k, v;
+          sethvalue(&k, t);
+          setnvalue(&v, static_cast<lua_Number>(t->array_n));
+          merged_sizes_entries_.emplace_back(k, v);
+        }
+        sizes_lnhash_ = lnhash_for_count(merged_sizes_entries_.size());
+        if (existing_sizes_tbl_->node != g_->dummynode &&
+            existing_sizes_tbl_->lsizenode > sizes_lnhash_) {
+          sizes_lnhash_ = existing_sizes_tbl_->lsizenode;
+        }
+      } else if (ttisnil(sv)) {
+        has_synth_sizes_ = true;
+        synth_sizes_idx_ = static_cast<std::uint32_t>(objs_.size());
+        sizes_lnhash_ = lnhash_for_count(array_n_tables_.size());
+      }
+    }
+
     w_.raw(kMagic, sizeof kMagic);
     w_.u32(kVersion);
     w_.u32(static_cast<std::uint32_t>(sizeof(Instruction)));
     w_.u8(g_->lazysweep);
     w_.u8(g_->manualgc);
-    w_.u32(static_cast<std::uint32_t>(objs_.size()));
+    w_.u32(static_cast<std::uint32_t>(objs_.size() + (has_synth_sizes_ ? 1u : 0u)));
     for (GCObject *o : objs_) header(o);
+    if (has_synth_sizes_) {
+      w_.u8(K_TABLE);
+      w_.i32(0);
+      w_.u8(static_cast<std::uint8_t>(sizes_lnhash_ + 1));
+      w_.u8(0);
+    }
     for (GCObject *o : objs_) contents(o);
+    if (has_synth_sizes_) {
+      w_.u32(0);  // default metatable
+      w_.u8(L_INSERT);
+      w_.u32(static_cast<std::uint32_t>(array_n_tables_.size()));
+      for (Table *t : array_n_tables_) {
+        w_.u8(T_OBJECT);
+        w_.u32(index_.at(valtogco(t)));
+        w_.u8(T_NUMBER);
+        w_.num(static_cast<lua_Number>(t->array_n));
+      }
+    }
     if (!err_.empty()) return err_;
     value(registry(L_));
     value(gt(L_));
@@ -411,9 +469,13 @@ class Persister {
       }
       case LUA_TTABLE: {
         Table *h = gcotoh(o);
+        std::int32_t arr_sz = h->sizearray;
+        if (h == reg_tbl_ && has_synth_sizes_ && arr_sz < kArraySizeRef) arr_sz = kArraySizeRef;
+        std::uint8_t b = (h->node == g_->dummynode) ? 0 : static_cast<std::uint8_t>(h->lsizenode + 1);
+        if (h == existing_sizes_tbl_) b = static_cast<std::uint8_t>(sizes_lnhash_ + 1);
         w_.u8(K_TABLE);
-        w_.i32(h->sizearray);
-        w_.u8(h->node == g_->dummynode ? 0 : static_cast<std::uint8_t>(h->lsizenode + 1));
+        w_.i32(arr_sz);
+        w_.u8(b);
         w_.u8((h->marked & (1 << FROZENBIT)) ? F_FROZEN : 0);
         break;
       }
@@ -568,7 +630,28 @@ class Persister {
 
   void table(Table *h) {
     object(h->metatable != hvalue(defaultmeta(L_)) ? valtogco(h->metatable) : nullptr);
-    for (int i = 0; i < h->sizearray; ++i) value(&h->array[i]);
+    const int arr_sz = (h == reg_tbl_ && has_synth_sizes_ && h->sizearray < kArraySizeRef)
+                           ? kArraySizeRef
+                           : h->sizearray;
+    for (int i = 0; i < arr_sz; ++i) {
+      if (h == reg_tbl_ && has_synth_sizes_ && i == kArraySizeRef - 1) {
+        w_.u8(T_OBJECT);
+        w_.u32(synth_sizes_idx_);
+      } else if (i < h->sizearray) {
+        value(&h->array[i]);
+      } else {
+        w_.u8(T_NIL);
+      }
+    }
+    if (h == existing_sizes_tbl_) {
+      w_.u8(L_INSERT);
+      w_.u32(static_cast<std::uint32_t>(merged_sizes_entries_.size()));
+      for (const auto &[k, v] : merged_sizes_entries_) {
+        value(&k);
+        value(&v);
+      }
+      return;
+    }
     if (h->node == g_->dummynode) return;
     const int size = sizenode(h);
     bool exact = true;
@@ -630,6 +713,13 @@ class Persister {
     for (GCObject *u = th->openupval; u != nullptr; u = u->gch.next) object(u);
   }
 
+  static constexpr int kArraySizeRef = 2;
+  static std::uint8_t lnhash_for_count(std::size_t count) {
+    std::uint8_t l = 1;
+    while ((static_cast<std::size_t>(1) << l) < count + 1) ++l;
+    return l;
+  }
+
   lua_State *L_;
   global_State *g_;
   Writer w_;
@@ -640,6 +730,13 @@ class Persister {
   std::unordered_set<const GCObject *> strings_;
   std::unordered_map<const UpVal *, std::pair<std::uint32_t, std::int32_t>> open_;
   Table *io_meta_ = nullptr;
+  Table *reg_tbl_ = nullptr;
+  Table *existing_sizes_tbl_ = nullptr;
+  bool has_synth_sizes_ = false;
+  std::uint32_t synth_sizes_idx_ = 0;
+  std::uint8_t sizes_lnhash_ = 0;
+  std::vector<Table *> array_n_tables_;
+  std::vector<std::pair<TObject, TObject>> merged_sizes_entries_;
 };
 
 // ----------------------------------------------------------------- loading
@@ -728,6 +825,50 @@ class Unpersister {
     // stack is emptied: anything on it would keep the old heap alive.)
     setobj(registry(L_), &reg);
     setobj(gt(L_), &globals);
+    // Hydrate Table::array_n from registry[2] (legacy weak-key `sizes` tables
+    // and zero-wire-bump synthetic `sizes` tables) and clear registry[2].
+    {
+      constexpr int kArraySizeRef = 2;
+      Table *reg_h = hvalue(registry(L_));
+      const TObject *sv = luaH_getnum(reg_h, kArraySizeRef);
+      if (ttistable(sv)) {
+        Table *sizes = hvalue(sv);
+        bool any_remaining = false;
+        for (int i = 0; i < sizes->sizearray; ++i) {
+          if (!ttisnil(&sizes->array[i])) {
+            any_remaining = true;
+            break;
+          }
+        }
+        if (sizes->node != g_->dummynode) {
+          const int sz = sizenode(sizes);
+          for (int i = 0; i < sz; ++i) {
+            Node *n = gnode(sizes, i);
+            if (ttisnil(gval(n))) continue;
+            if (ttistable(gkey(n))) {
+              int val = -1;
+              if (ttisnumber(gval(n))) {
+                val = cast(int, nvalue(gval(n)));
+              } else if (ttisstring(gval(n))) {
+                lua_Number num = 0;
+                if (luaO_str2d(svalue(gval(n)), &num)) val = cast(int, num);
+              }
+              if (val >= 0) hvalue(gkey(n))->array_n = val;
+              setnilvalue(gval(n));
+              setttype(gkey(n), LUA_TNONE);
+            } else if (sizes->metatable == sizes && ttisstring(gkey(n)) &&
+                       std::strcmp(getstr(tsvalue(gkey(n))), "__mode") == 0) {
+              // Legacy luaL getsizes() self-metatable weak-key marker.
+            } else {
+              any_remaining = true;
+            }
+          }
+        }
+        if (!any_remaining) {
+          setnilvalue(cast(TObject *, sv));
+        }
+      }
+    }
     for (int i = 0; i <= NUM_TAGS; ++i) g_->mt[i] = mt[i];
     g_->vector_mt = vec_mt;
     g_->category_mt = cat_mt;

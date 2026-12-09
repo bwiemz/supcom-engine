@@ -4,6 +4,7 @@
 #include "sim/entity_registry.hpp"
 
 extern "C" {
+#include <lhost.h>
 #include <lua.h>
 }
 
@@ -11,6 +12,7 @@ extern "C" {
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdlib>
 
 namespace osc::sim {
@@ -134,7 +136,17 @@ void push_blueprint_script_class(lua_State* L, const std::string& bp_id, std::st
 }
 
 void push_entity_id(lua_State* L, EntityId id) {
-    lua_pushstring(L, id ? std::to_string(static_cast<i32>(id.moho())).c_str() : "-1");
+    if (!id) {
+        lua_pushlstring(L, "-1", 2);
+        return;
+    }
+    char buf[16];
+    const auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), static_cast<i32>(id.moho()));
+    if (ec == std::errc{}) {
+        lua_pushlstring(L, buf, static_cast<size_t>(ptr - buf));
+    } else {
+        lua_pushlstring(L, "-1", 2);
+    }
 }
 
 EntityId to_entity_id(lua_State* L, int idx, const EntityRegistry& registry) {
@@ -164,7 +176,7 @@ void push_new_script_object(lua_State* L, const char* kind) {
         return;
     }
     if (lua_getmetatable(L, cls)) {
-        lua_pushstring(L, "__call");
+        lua_pushhostkey(L, LUA_HOSTKEY_CALL, "__call");
         lua_gettable(L, -2);
         lua_remove(L, -2); // the class's metatable
         if (!lua_isnil(L, -1)) {
@@ -179,7 +191,7 @@ void push_new_script_object(lua_State* L, const char* kind) {
         }
         lua_pop(L, 1); // the error, the non-table, or nil
     }
-    lua_newtable(L);
+    lua_createtable(L, 0, 16);
     lua_pushvalue(L, cls);
     lua_setmetatable(L, -2);
     lua_remove(L, cls);

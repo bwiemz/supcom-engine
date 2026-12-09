@@ -1602,3 +1602,237 @@ TEST_CASE("Bounded intrusive small-object freelists and fused effect/projectile 
     (void)lua_sweepstep(L, 32);
     lua_close(L);
 }
+
+TEST_CASE("Parallel GC round 2 giant-table splitting and parallel weak clearing match serial",
+          "[lua_gc]") {
+    auto run_giant_gc = [](bool parallel) {
+        Lua lua;
+        lua_State* L = lua.L;
+        lua_setlazysweep(L, 1);
+        lua_setmanualgc(L, 1);
+
+        int gc_count = 0;
+        lua_sethostdata(L, &gc_count);
+        lua_register(L, "make_ud", [](lua_State* sL) -> int {
+            lua_newuserdata(sL, sizeof(int));
+            lua_pushvalue(sL, 1);
+            lua_setmetatable(sL, -2);
+            return 1;
+        });
+
+        auto& pool = osc::WorkerPool::instance();
+        const bool was_enabled = pool.enabled();
+        if (parallel) {
+            pool.set_enabled(true);
+            lua_setparallelfor(
+                L,
+                [](void* pool_ud, size_t count, size_t grain, lua_ParallelTaskFn task,
+                   void* task_ctx) {
+                    static_cast<osc::WorkerPool*>(pool_ud)->parallel_for(
+                        count, grain,
+                        [task, task_ctx](size_t lo, size_t hi) { task(task_ctx, lo, hi); });
+                },
+                &pool, 8);
+        }
+
+        const char* script = R"(
+            resuscitated_hits = 0
+            ud_mt = { __gc = function(u) resuscitated_hits = resuscitated_hits + 1 end }
+
+            -- Giant root table (>2048 array + >2048 hash) split in Wave 0, plus
+            -- a giant nested table split in Wave 1+.
+            giant_root = {}
+            giant_nested = {}
+            giant_root.nested = giant_nested
+            for i = 1, 2600 do
+                giant_root[i] = { id = i, tag = 'arr_' .. i }
+                giant_root['hk_' .. i] = { id = -i }
+                giant_nested[i] = { v = i * 2 }
+                giant_nested['nk_' .. i] = 'nv_' .. i
+            end
+
+            -- Giant weak-value, weak-key, and weak-kv tables (>2048 entries each)
+            wv = setmetatable({}, { __mode = 'v' })
+            wk = setmetatable({}, { __mode = 'k' })
+            wkv = setmetatable({}, { __mode = 'kv' })
+            keep_vals = {}
+            keep_keys = {}
+            for i = 1, 2500 do
+                local v = { i }
+                wv[i] = v
+                wv['s' .. i] = v
+                if i <= 250 then keep_vals[i] = v end
+
+                local k = { i }
+                wk[k] = 'val_' .. i
+                if i <= 200 then keep_keys[i] = k end
+
+                local k2 = { i }
+                local v2 = { i }
+                wkv[k2] = v2
+                if i <= 150 then
+                    keep_keys[1000 + i] = k2
+                    keep_vals[1000 + i] = v2
+                end
+            end
+            -- Weak-key entry whose userdata key has a __gc finalizer: must survive
+            -- until post-finalizer collection, matching Lua 5.0 semantics.
+            local fin_ud = make_ud(ud_mt)
+            wk[fin_ud] = 'ud_alive_for_finalizer'
+        )";
+        REQUIRE(lua.run(script).empty());
+
+        // Run 3 consecutive GC cycles to exercise reusable ParMarkScratch and
+        // ensure weak-table bits/disjointness hold across multiple cycles.
+        for (int round = 0; round < 3; ++round) {
+            lua.collect();
+            lua.sweep_all(1 << 20);
+        }
+
+        const char* verify = R"(
+            for i = 1, 2600 do
+                assert(giant_root[i].id == i and giant_root[i].tag == 'arr_' .. i)
+                assert(giant_root['hk_' .. i].id == -i)
+                assert(giant_nested[i].v == i * 2 and giant_nested['nk_' .. i] == 'nv_' .. i)
+            end
+            local wv_n, wk_n, wkv_n = 0, 0, 0
+            for k, v in pairs(wv) do wv_n = wv_n + 1 end
+            for k, v in pairs(wk) do wk_n = wk_n + 1 end
+            for k, v in pairs(wkv) do wkv_n = wkv_n + 1 end
+            result_summary = wv_n .. ':' .. wk_n .. ':' .. wkv_n .. ':' .. resuscitated_hits
+        )";
+        REQUIRE(lua.run(verify).empty());
+        lua_getglobal(L, "result_summary");
+        std::string summary = lua_tostring(L, -1) ? lua_tostring(L, -1) : "";
+        lua_pop(L, 1);
+
+        if (parallel) {
+            lua_setparallelfor(L, nullptr, nullptr, 0);
+            pool.set_enabled(was_enabled);
+        }
+        return summary;
+    };
+
+    const std::string serial = run_giant_gc(false);
+    const std::string parallel = run_giant_gc(true);
+    CHECK(serial == "500:200:150:1");
+    CHECK(parallel == serial);
+}
+
+TEST_CASE("VM hot-opcode fast paths preserve call/return/settable/gettable/tforloop/metatable "
+          "semantics",
+          "[lua_gc]") {
+    Lua lua;
+
+    const std::string err = lua.run(R"(
+        -- 1. Lua-to-Lua OP_CALL / OP_RETURN: nil-fill of omitted params + stale stack
+        local function dirty_stack()
+            local a, b, c, d, e, f = 11, 22, 33, 44, 55, 66
+            return a + b + c + d + e + f
+        end
+        local function check_nil_fill(x, y, z)
+            local loc1, loc2
+            assert(x == 7 and y == nil and z == nil and loc1 == nil and loc2 == nil)
+            return x, 8, 9
+        end
+        assert(dirty_stack() == 231)
+        local r1, r2, r3, r4 = check_nil_fill(7)
+        assert(r1 == 7 and r2 == 8 and r3 == 9 and r4 == nil)
+        -- Truncate extra arguments cleanly
+        local function one_arg(a) return a * 3 end
+        assert(one_arg(4, 99, 100, 101) == 12)
+        -- 0 results, 1 result, multi-ret into table constructor
+        local side = 0
+        local function multi(a, b) side = side + 1 return a + 1, b + 2, a + b end
+        multi(1, 2)
+        assert(side == 1)
+        local m1 = multi(10, 20)
+        assert(m1 == 11)
+        local mt_arr = { multi(3, 4) }
+        assert(mt_arr[1] == 4 and mt_arr[2] == 6 and mt_arr[3] == 7 and mt_arr[4] == nil)
+
+        -- 2. Open upvalue closing on Lua-to-Lua OP_RETURN
+        local function make_adder(base)
+            local x = base
+            local function inc(d)
+                x = x + d
+                return x
+            end
+            return inc
+        end
+        local f1 = make_adder(10)
+        local f2 = make_adder(100)
+        assert(f1(5) == 15 and f1(2) == 17 and f2(1) == 101 and f1(0) == 17)
+
+        -- 3. Deep recursion past BASIC_CI_SIZE + varargs + __call slow paths
+        local function fib(n)
+            if n <= 1 then return n end
+            return fib(n - 1) + fib(n - 2)
+        end
+        assert(fib(12) == 144)
+        local function vsum(...)
+            local s = 0
+            for i = 1, arg.n do s = s + arg[i] end
+            return s
+        end
+        assert(vsum(1, 2, 3, 4, 5) == 15)
+        local callable = setmetatable({ bias = 50 }, {
+            __call = function(self, x) return self.bias + x end,
+        })
+        assert(callable(7) == 57)
+
+        -- 4. Existing-slot OP_SETTABLE / OP_SETGLOBAL + index_cache & TABLE_NO_METATABLE_FIELD
+        g_hot = 1
+        g_hot = 2
+        assert(g_hot == 2)
+        local base_idx = { foo = 'old' }
+        local proto_mt = { __index = base_idx }
+        local inst = setmetatable({}, proto_mt)
+        assert(inst.foo == 'old')       -- populates index_cache + TABLE_IS_INDEX_TARGET
+        base_idx.foo = 'new'            -- must bump index_cache_epoch (not bypass!)
+        assert(inst.foo == 'new')
+
+        -- TABLE_NO_METATABLE_FIELD caching & invalidation on __metatable write
+        local pmt = { tag = 1 }
+        local pobj = setmetatable({}, pmt)
+        assert(getmetatable(pobj) == pmt)  -- sets TABLE_NO_METATABLE_FIELD
+        assert(getmetatable(pobj) == pmt)  -- cached hit
+        pmt.__metatable = 'locked'         -- must clear TABLE_NO_METATABLE_FIELD
+        assert(getmetatable(pobj) == 'locked')
+        local ok_sm = pcall(setmetatable, pobj, {})
+        assert(not ok_sm)
+
+        -- 5. OP_GETTABLE / OP_SETTABLE integer array fast path + edge keys + __newindex on hole
+        local ni_hits = 0
+        local arr_t = setmetatable({ 10, 20, nil, 40 }, {
+            __index = function(_, k) return 'idx_' .. tostring(k) end,
+            __newindex = function(t, k, v) ni_hits = ni_hits + 1 rawset(t, k, v) end,
+        })
+        assert(arr_t[1] == 10 and arr_t[2] == 20 and arr_t[4] == 40)
+        assert(arr_t[3] == 'idx_3' and arr_t[0] == 'idx_0' and arr_t[1.5] == 'idx_1.5')
+        assert(arr_t[1e20] == 'idx_' .. tostring(1e20))
+        arr_t[2] = 200                  -- existing non-nil array slot: no __newindex
+        assert(arr_t[2] == 200 and ni_hits == 0)
+        arr_t[3] = 300                  -- nil hole: MUST trigger __newindex
+        assert(arr_t[3] == 300 and ni_hits == 1)
+
+        -- 6. OP_TFORLOOP dense array-step + mixed hash/array + sparse holes
+        local mix = { 10, nil, 30, 40 }
+        mix.a = 100
+        mix.b = 200
+        local sum_k, sum_v, count = 0, 0, 0
+        for k, v in pairs(mix) do
+            count = count + 1
+            if type(k) == 'number' then sum_k = sum_k + k end
+            sum_v = sum_v + v
+        end
+        assert(count == 5 and sum_k == 8 and sum_v == 380)
+        -- Pure dense array (lsizenode == 0)
+        local dense = { 5, 6, 7, 8 }
+        local dsum = 0
+        for i, v in pairs(dense) do dsum = dsum + i * v end
+        assert(dsum == 1*5 + 2*6 + 3*7 + 4*8)
+    )");
+    INFO(err);
+    REQUIRE(err.empty());
+}

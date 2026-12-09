@@ -2954,16 +2954,16 @@ void select_units_by_category(lua_State* L, const std::string& expression,
     if (add) result = ih->selected();
     const sim::Unit* nearest_unit = nullptr;
     f32 nearest_distance = std::numeric_limits<f32>::infinity();
+    static const sim::CategoryName kEngineer{"ENGINEER"};
+    static const sim::CategoryName kCommand{"COMMAND"};
     sim->entity_registry().for_each_unit([&](sim::Entity& e) {
         const auto& u = static_cast<const sim::Unit&>(e);
         if (!renderer::selectable(u) || u.army() != ih->player_army()) return;
         const auto& p = u.position();
         if (view && !view->is_sphere_visible(p.x, p.y, p.z, 0.0f)) return;
         if (idle && (u.busy() || !u.command_queue().empty())) return;
-        if (!category.matches(u.categories())) return;
-        if (exclude_engineers &&
-            (u.categories().count("ENGINEER") != 0 || u.categories().count("COMMAND") != 0))
-            return;
+        if (!category.matches(u.category_bits())) return;
+        if (exclude_engineers && (u.has_category(kEngineer) || u.has_category(kCommand))) return;
         if (nearest) {
             const f32 dx = p.x - cursor.x, dy = p.y - cursor.y, dz = p.z - cursor.z;
             const f32 d = have_cursor ? std::sqrt(dx * dx + dy * dy + dz * dz) : 0.0f;

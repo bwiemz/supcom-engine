@@ -117,7 +117,7 @@ static int luaB_getmetatable (lua_State *L) {
     L->top++;
     return 1;  /* no metatable */
   }
-  if (mt->lsizenode > 0) {
+  if (mt->lsizenode > 0 && !(mt->extra_flags & TABLE_NO_METATABLE_FIELD)) {
     TString *mk = g->meta_key;
     const TObject *v;
     if (mk == NULL) mk = g->meta_key = luaS_newliteral(L, "__metatable");
@@ -127,6 +127,7 @@ static int luaB_getmetatable (lua_State *L) {
       L->top++;
       return 1;
     }
+    mt->extra_flags |= TABLE_NO_METATABLE_FIELD;
   }
   sethvalue(L->top, mt);
   L->top++;
@@ -139,11 +140,13 @@ static int luaB_setmetatable (lua_State *L) {
       (ttisnil(L->base + 1) || ttistable(L->base + 1))) {
     global_State *g = G(L);
     Table *mt = hvalue(L->base)->metatable;
-    if (mt != NULL && mt != hvalue(defaultmeta(L)) && mt->lsizenode > 0) {
+    if (mt != NULL && mt != hvalue(defaultmeta(L)) && mt->lsizenode > 0 &&
+        !(mt->extra_flags & TABLE_NO_METATABLE_FIELD)) {
       TString *mk = g->meta_key;
       if (mk == NULL) mk = g->meta_key = luaS_newliteral(L, "__metatable");
       if (!ttisnil(luaH_getstr(mt, mk)))
         luaL_error(L, "cannot change a protected metatable");
+      mt->extra_flags |= TABLE_NO_METATABLE_FIELD;
     }
     L->top = L->base + 2;
     lua_setmetatable(L, 1);

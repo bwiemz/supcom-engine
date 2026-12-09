@@ -301,3 +301,52 @@ TEST_CASE("An animation that fails to load fades the last one out", "[anim]") {
     unit.tick_manipulators(0.3f, nullptr);
     CHECK_THAT(static_cast<double>(unit.animated_bone_matrices()[0][12]), WithinAbs(0.0, 0.01));
 }
+
+TEST_CASE("AnimCache caches SCA-to-SCM bone maps, invalidates on inject, and blends deferred poses",
+          "[anim]") {
+    BoneData bd = make_one_bone();
+    Unit unit;
+    unit.set_bone_data(&bd);
+    unit.init_animated_bones();
+
+    AnimCache cache(nullptr);
+    cache.inject("/anim_a.sca", make_linear_sca({0, 0, 0}, {2, 0, 0}, 1.0f));
+    cache.inject("/anim_b.sca", make_linear_sca({0, 0, 0}, {0, 4, 0}, 1.0f));
+
+    const SCAData* sca_a = cache.get("/anim_a.sca");
+    REQUIRE(sca_a != nullptr);
+    const AnimBoneMap& bm1 = cache.bone_map(sca_a, bd);
+    const AnimBoneMap& bm2 = cache.bone_map(sca_a, bd);
+    CHECK(&bm1 == &bm2); // exact cached map reused
+    REQUIRE(bm1.sca_to_scm.size() == 1);
+    CHECK(bm1.sca_to_scm[0] == 0);
+    REQUIRE(bm1.scm_to_sca.size() == 1);
+    CHECK(bm1.scm_to_sca[0] == 0);
+
+    // Deferred pose materialization (W7-S1 hook): tick anim_a WITHOUT reading
+    // animated_bone_matrices(), then switch to anim_b with blend_time > 0.
+    // play_anim must call owner_->ensure_pose() so blend_from_ captures X=2.
+    auto& anim = add_animator(unit);
+    anim.set_blend_time(0.4f);
+    anim.play_anim("/anim_a.sca", false, &cache);
+    anim.set_rate(1.0f);
+    unit.tick_manipulators(1.0f, nullptr); // do NOT call animated_bone_matrices() here!
+
+    anim.play_anim("/anim_b.sca", false, &cache);
+    anim.set_rate(1.0f);
+    unit.tick_manipulators(0.2f, nullptr); // half-way through 0.4s blend: 50% of X=2 + 50% of Y=0.8
+    const auto mat = unit.animated_bone_matrices()[0];
+    CHECK_THAT(static_cast<double>(mat[12]), WithinAbs(1.0, 0.05));
+    CHECK_THAT(static_cast<double>(mat[13]), WithinAbs(0.4, 0.05));
+
+    // Re-injecting an SCA at the same path with an unmatched bone name must
+    // invalidate cached bone maps (no pointer ABA).
+    SCAData unmatched = make_linear_sca({0, 0, 0}, {1, 0, 0}, 1.0f);
+    unmatched.bone_names[0] = "nonexistent_bone";
+    cache.inject("/anim_a.sca", std::move(unmatched));
+    const SCAData* sca_a2 = cache.get("/anim_a.sca");
+    REQUIRE(sca_a2 != nullptr);
+    const AnimBoneMap& bm3 = cache.bone_map(sca_a2, bd);
+    REQUIRE(bm3.sca_to_scm.size() == 1);
+    CHECK(bm3.sca_to_scm[0] == -1);
+}

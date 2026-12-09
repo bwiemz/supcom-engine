@@ -137,6 +137,26 @@ static void callTM (lua_State *L, const TObject *f,
 static const TObject *luaV_getnotable (lua_State *L, const TObject *t,
                                        TObject *key, int loop);
 
+static inline const TObject *fast_getstr (const Table *t, const TString *key) {
+  const Node *n = &t->node[lmod(key->tsv.hash, sizenode(t))];
+  do {
+    if (ttisstring(gkey(n)) && tsvalue(gkey(n)) == key)
+      return gval(n);
+    n = n->next;
+  } while (n != NULL);
+  return &luaO_nilobject;
+}
+
+static inline TObject *fast_getstr_mut (Table *t, const TString *key) {
+  Node *n = &t->node[lmod(key->tsv.hash, sizenode(t))];
+  do {
+    if (ttisstring(gkey(n)) && tsvalue(gkey(n)) == key)
+      return gval(n);
+    n = n->next;
+  } while (n != NULL);
+  return NULL;
+}
+
 static inline unsigned int index_cache_slot (const Table *mt, const TString *key) {
   size_t h = (cast(size_t, mt) >> 6u) ^ (cast(size_t, key) >> 4u);
   h ^= h >> 11u;
@@ -196,7 +216,7 @@ static const TObject *luaV_index_str (lua_State *L, const TObject *t, TObject *k
       Table *idx_tbl = hvalue(tm);
       const TObject *v;
       idx_tbl->extra_flags |= TABLE_IS_INDEX_TARGET;
-      v = luaH_getstr(idx_tbl, ts);
+      v = fast_getstr(idx_tbl, ts);
       if (!ttisnil(v)) {
         index_cache_store(g, start_mt, ts, v);
         return v;
@@ -266,9 +286,31 @@ const TObject *luaV_gettable (lua_State *L, const TObject *t, TObject *key,
     luaG_runerror(L, "loop in gettable");
   if (ttistable(t)) {  /* `t' is a table? */
     Table *h = hvalue(t);
-    const TObject *v = luaH_get(h, key);  /* do a primitive get */
-    if (!ttisnil(v)) return v;
-    else return luaV_index(L, t, key, loop+1);
+    if (ttisstring(key)) {
+      TString *ts = tsvalue(key);
+      const TObject *v = fast_getstr(h, ts);
+      if (!ttisnil(v)) return v;
+      if (loop == 0) {
+        Table *mt = h->metatable;
+        if (mt == hvalue(defaultmeta(L)) || (mt->flags & (1u << TM_INDEX)))
+          return &luaO_nilobject;
+        {
+          global_State *g = G(L);
+          if (g->index_cache != NULL) {
+            IndexCacheEntry *e = &g->index_cache[index_cache_slot(mt, ts)];
+            if (e->epoch == g->index_cache_epoch && e->mt == mt && e->key == ts)
+              return &e->val;
+          }
+        }
+        return luaV_index_str(L, t, key);
+      }
+      return luaV_index(L, t, key, loop+1);
+    }
+    {
+      const TObject *v = luaH_get(h, key);  /* do a primitive get */
+      if (!ttisnil(v)) return v;
+      else return luaV_index(L, t, key, loop+1);
+    }
   }
   else return luaV_getnotable(L, t, key, loop+1);
 }
@@ -581,7 +623,7 @@ static void Arith (lua_State *L, StkId ra,
         TObject *rb = KBx(i); \
         const TObject *v; \
         lua_assert(ttisstring(rb) && ttistable(&cl->g)); \
-        v = luaH_getstr(hvalue(&cl->g), tsvalue(rb)); \
+        v = fast_getstr(hvalue(&cl->g), tsvalue(rb)); \
         if (!ttisnil(v)) { setobj2s(ra, v); } \
         else { \
           setobj2s(XRA(i), luaV_index(L, &cl->g, rb, 0)); \
@@ -596,7 +638,7 @@ static void Arith (lua_State *L, StkId ra,
           Table *_h = hvalue(rb); \
           if (ttisstring(rc)) { \
             TString *_ts = tsvalue(rc); \
-            const TObject *_v = luaH_getstr(_h, _ts); \
+            const TObject *_v = fast_getstr(_h, _ts); \
             if (!ttisnil(_v)) { setobj2s(ra, _v); } \
             else { \
               Table *_mt = _h->metatable; \
@@ -617,6 +659,25 @@ static void Arith (lua_State *L, StkId ra,
               } \
             } \
           } \
+          else if (ttisnumber(rc)) { \
+            lua_Number _n = nvalue(rc); \
+            if (_n >= 1.0 && _n <= cast(lua_Number, _h->sizearray)) { \
+              int _k = cast(int, _n); \
+              if (cast(lua_Number, _k) == _n) { \
+                const TObject *_v = &_h->array[_k - 1]; \
+                if (!ttisnil(_v)) { setobj2s(ra, _v); VMNEXT(); } \
+                setobj2s(XRA(i), luaV_index(L, rb, rc, 0)); \
+                VMSYNC(); \
+                VMNEXT(); \
+              } \
+            } \
+            { \
+              const TObject *_v = luaH_get(_h, rc); \
+              if (!ttisnil(_v)) { setobj2s(ra, _v); VMNEXT(); } \
+            } \
+            setobj2s(XRA(i), luaV_index(L, rb, rc, 0)); \
+            VMSYNC(); \
+          } \
           else { \
             const TObject *_v = luaH_get(_h, rc); \
             if (!ttisnil(_v)) { setobj2s(ra, _v); } \
@@ -633,8 +694,23 @@ static void Arith (lua_State *L, StkId ra,
         VMNEXT(); \
       } \
       VMCASE(OP_SETGLOBAL) { \
-        lua_assert(ttisstring(KBx(i)) && ttistable(&cl->g)); \
-        luaV_settable(L, &cl->g, KBx(i), ra); \
+        TObject *_kb = KBx(i); \
+        Table *_h = hvalue(&cl->g); \
+        global_State *_g = G(L); \
+        lua_assert(ttisstring(_kb) && ttistable(&cl->g)); \
+        if (!isfrozen(_h) && !(_h->extra_flags & TABLE_IS_INDEX_TARGET) && \
+            _h->metatable != _g->category_mt) { \
+          TString *_ts = tsvalue(_kb); \
+          TObject *_slot = fast_getstr_mut(_h, _ts); \
+          if (_slot != NULL && !ttisnil(_slot) && \
+              _g->cobj_key[1] != NULL && _ts != _g->cobj_key[1] && _ts != _g->cobj_key[2]) { \
+            _h->flags = 0; \
+            _h->extra_flags &= cast(lu_byte, ~TABLE_NO_METATABLE_FIELD); \
+            setobj2t(_slot, ra); \
+            VMNEXT(); \
+          } \
+        } \
+        luaV_settable(L, &cl->g, _kb, ra); \
         VMSYNC(); \
         VMNEXT(); \
       } \
@@ -644,7 +720,40 @@ static void Arith (lua_State *L, StkId ra,
         VMNEXT(); \
       } \
       VMCASE(OP_SETTABLE) { \
-        luaV_settable(L, ra, RKB(i), RKC(i)); \
+        TObject *_kb = RKB(i); \
+        TObject *_kc = RKC(i); \
+        if (ttistable(ra)) { \
+          Table *_h = hvalue(ra); \
+          global_State *_g = G(L); \
+          if (!isfrozen(_h) && !(_h->extra_flags & TABLE_IS_INDEX_TARGET) && \
+              _h->metatable != _g->category_mt) { \
+            if (ttisstring(_kb)) { \
+              TString *_ts = tsvalue(_kb); \
+              TObject *_slot = fast_getstr_mut(_h, _ts); \
+              if (_slot != NULL && !ttisnil(_slot) && \
+                  _g->cobj_key[1] != NULL && _ts != _g->cobj_key[1] && _ts != _g->cobj_key[2]) { \
+                _h->flags = 0; \
+                _h->extra_flags &= cast(lu_byte, ~TABLE_NO_METATABLE_FIELD); \
+                setobj2t(_slot, _kc); \
+                VMNEXT(); \
+              } \
+            } \
+            else if (ttisnumber(_kb)) { \
+              lua_Number _n = nvalue(_kb); \
+              if (_n >= 1.0 && _n <= cast(lua_Number, _h->sizearray)) { \
+                int _k = cast(int, _n); \
+                if (cast(lua_Number, _k) == _n) { \
+                  TObject *_slot = &_h->array[_k - 1]; \
+                  if (!ttisnil(_slot)) { \
+                    setobj2t(_slot, _kc); \
+                    VMNEXT(); \
+                  } \
+                } \
+              } \
+            } \
+          } \
+        } \
+        luaV_settable(L, ra, _kb, _kc); \
         VMSYNC(); \
         VMNEXT(); \
       } \
@@ -664,7 +773,7 @@ static void Arith (lua_State *L, StkId ra,
         if (ttistable(rb)) { \
           Table *_h = hvalue(rb); \
           TString *_ts = tsvalue(rc); \
-          const TObject *_v = luaH_getstr(_h, _ts); \
+          const TObject *_v = fast_getstr(_h, _ts); \
           if (!ttisnil(_v)) { setobj2s(ra, _v); } \
           else { \
             Table *_mt = _h->metatable; \
@@ -887,6 +996,33 @@ static void Arith (lua_State *L, StkId ra,
           if (L->hookmask & (LUA_MASKLINE | LUA_MASKCOUNT)) { VMSYNC(); } \
           VMNEXT(); \
         } \
+        else if (GET_OPCODE(i) == OP_CALL && isLfunction(ra) && L->hookmask == 0) { \
+          LClosure *_ncl = &clvalue(ra)->l; \
+          Proto *_p = _ncl->p; \
+          if (!_p->is_vararg && L->ci + 1 < L->end_ci && \
+              (L->stack_last - (ra + 1)) >= _p->maxstacksize) { \
+            CallInfo *_caller = L->ci; \
+            CallInfo *_ci = _caller + 1; \
+            StkId _nbase = ra + 1; \
+            StkId _ntop = _nbase + _p->maxstacksize; \
+            _caller->u.l.savedpc = pc; \
+            _caller->state = (CI_SAVEDPC | CI_CALLING); \
+            L->ci = _ci; \
+            _ci->base = _nbase; \
+            _ci->top = _ntop; \
+            _ci->u.l.savedpc = _p->code; \
+            _ci->u.l.pc = &pc; \
+            _ci->u.l.tailcalls = 0; \
+            _ci->state = CI_HASFRAME; \
+            while (L->top < _ntop) setnilvalue(L->top++); \
+            L->top = _ntop; \
+            cl = _ncl; \
+            k = _p->k; \
+            base = L->base = _nbase; \
+            pc = _p->code; \
+            VMNEXT(); \
+          } \
+        } \
         firstResult = luaD_precall(L, ra); \
         if (firstResult) { \
           if (firstResult > L->top) {  /* yield? */ \
@@ -942,6 +1078,35 @@ static void Arith (lua_State *L, StkId ra,
           lua_assert(ttisfunction(ci->base - 1) && (ci->state & CI_SAVEDPC)); \
           lua_assert(GET_OPCODE(*(ci->u.l.savedpc - 1)) == OP_CALL); \
           nresults = GETARG_C(*(ci->u.l.savedpc - 1)) - 1; \
+          if (L->hookmask == 0) { \
+            StkId _res = L->base - 1; \
+            StkId _fr = ra; \
+            L->ci = ci; \
+            base = L->base = ci->base; \
+            if (nresults == 1) { \
+              if (_fr < L->top) { setobjs2s(_res, _fr); } \
+              else { setnilvalue(_res); } \
+              L->top = ci->top; \
+            } \
+            else if (nresults == 0) { \
+              L->top = ci->top; \
+            } \
+            else { \
+              int _wanted = nresults; \
+              while (_wanted != 0 && _fr < L->top) { \
+                setobjs2s(_res++, _fr++); \
+                _wanted--; \
+              } \
+              while (_wanted-- > 0) setnilvalue(_res++); \
+              L->top = (nresults >= 0) ? ci->top : _res; \
+            } \
+            ci->u.l.pc = &pc; \
+            ci->state = CI_HASFRAME; \
+            pc = ci->u.l.savedpc; \
+            cl = &clvalue(base - 1)->l; \
+            k = cl->p->k; \
+            VMNEXT(); \
+          } \
           luaD_poscall(L, nresults, ra); \
           if (nresults >= 0) L->top = L->ci->top; \
           goto retentry; \
@@ -972,8 +1137,57 @@ static void Arith (lua_State *L, StkId ra,
         if (iscfunction(ra) && clvalue(ra)->c.f == G(L)->next_fn && \
             ttistable(ra + 1) && \
             !(L->hookmask & (LUA_MASKCALL | LUA_MASKRET))) { \
+          Table *_h = hvalue(ra + 1); \
+          const TObject *_ck = ra + 2; \
+          int _idx = -1; \
+          if (ttisnil(_ck)) { \
+            _idx = 0; \
+          } \
+          else if (ttisnumber(_ck)) { \
+            lua_Number _kn = nvalue(_ck); \
+            if (_kn >= 1.0 && _kn <= cast(lua_Number, _h->sizearray)) { \
+              int _ki = cast(int, _kn); \
+              if (cast(lua_Number, _ki) == _kn) { \
+                _idx = _ki; \
+              } \
+            } \
+          } \
+          if (_idx >= 0) { \
+            while (_idx < _h->sizearray) { \
+              if (!ttisnil(&_h->array[_idx])) { \
+                int _j; \
+                setnvalue(ra + 2, cast(lua_Number, _idx + 1)); \
+                if (nvar >= 2) setobj2s(ra + 3, &_h->array[_idx]); \
+                for (_j = 2; _j < nvar; _j++) setnilvalue(ra + 2 + _j); \
+                dojump(pc, GETARG_sBx(*pc) + 1); \
+                VMNEXT(); \
+              } \
+              _idx++; \
+            } \
+            if (_h->lsizenode > 0) { \
+              int _nsize = sizenode(_h); \
+              int _hi; \
+              for (_hi = 0; _hi < _nsize; _hi++) { \
+                Node *_n = &_h->node[_hi]; \
+                if (!ttisnil(gval(_n))) { \
+                  int _j; \
+                  setobj2s(ra + 2, gkey(_n)); \
+                  if (nvar >= 2) setobj2s(ra + 3, gval(_n)); \
+                  for (_j = 2; _j < nvar; _j++) setnilvalue(ra + 2 + _j); \
+                  dojump(pc, GETARG_sBx(*pc) + 1); \
+                  VMNEXT(); \
+                } \
+              } \
+            } \
+            { \
+              int _j; \
+              for (_j = 0; _j < nvar; _j++) setnilvalue(ra + 2 + _j); \
+              pc++; \
+              VMNEXT(); \
+            } \
+          } \
           setobjs2s(cb, ra + 2); \
-          if (luaH_next(L, hvalue(ra + 1), cb)) { \
+          if (luaH_next(L, _h, cb)) { \
             int _j; \
             setobjs2s(ra + 2, cb); \
             if (nvar >= 2) setobjs2s(ra + 3, cb + 1); \

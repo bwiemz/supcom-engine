@@ -498,12 +498,15 @@ void ThreadManager::resume_all(u32 current_tick) {
             continue;
         }
 
-        if (!need_hook && !timed && !lua_prof) {
+        if (!need_hook && !lua_prof) {
             // Fused L5 hot path: combines nargs, lua_resume, dead check, yield
-            // value extraction, and stack reset in one Lua boundary call.
+            // value extraction, and stack reset in one Lua boundary call (also
+            // active under --profile when lua_prof is off, wrapping timing around it).
             int kind = -1;
             int yield_ticks = 0;
             void* yield_waitable = nullptr;
+            const auto started =
+                timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             int status = 0;
             {
                 const i32 prev_slot = running_slot_;
@@ -511,6 +514,17 @@ void ThreadManager::resume_all(u32 current_tick) {
                 const ActiveThreadGuard guard(t.coroutine, this);
                 status = lua_resume_thread_fast(t.coroutine, &kind, &yield_ticks, &yield_waitable);
                 running_slot_ = prev_slot;
+            }
+            if (timed) {
+                const f64 ms = std::chrono::duration<f64, std::milli>(
+                                   std::chrono::steady_clock::now() - started)
+                                   .count();
+                if (ms > kSlowResumeMs) {
+                    const std::string src = format_source(fork_sites_[i]);
+                    spdlog::info(
+                        "Slow Lua thread: {:.1f} ms at tick {}, stopped at {}, forked at {}", ms,
+                        current_tick, where_in(t.coroutine), src.empty() ? "?" : src);
+                }
             }
             if (status == 0) {
                 if (kind == LUA_THREAD_DEAD) {
