@@ -58,6 +58,8 @@ class VirtualFileSystem;
 namespace osc::sim {
 
 class LineColliderGrid;
+struct UnitCollisionHits;
+struct UnitStepPrepass;
 struct ProjectileBlueprintInfo;
 struct ProjectileSpeculativeStep;
 
@@ -419,9 +421,25 @@ public:
     u64 target_world_epoch() const { return target_world_epoch_; }
     void bump_target_world_epoch() { ++target_world_epoch_; }
     u64 proj_world_epoch() const { return proj_world_epoch_; }
-    void bump_proj_world_epoch() { ++proj_world_epoch_; }
+    void bump_proj_world_epoch() {
+        ++proj_world_epoch_;
+        entity_registry_.line_colliders_mut().note_delta_overflow();
+    }
+    void note_proj_collider_changed(const Entity& entity) {
+        ++proj_world_epoch_;
+        entity_registry_.line_colliders_mut().record_collider_changed(entity);
+    }
+    void note_proj_collider_removed(EntityId id) {
+        ++proj_world_epoch_;
+        entity_registry_.line_colliders_mut().record_removed(id);
+    }
     u64 intel_world_epoch() const { return intel_world_epoch_; }
     void bump_intel_world_epoch() { ++intel_world_epoch_; }
+    u64 order_work_epoch() const { return order_work_epoch_; }
+    void bump_order_work_epoch() { ++order_work_epoch_; }
+    void bump_unit_step_world_epoch() { ++unit_step_world_epoch_; }
+    bool path_speculator_active() const noexcept { return path_speculator_.active(); }
+    void note_path_blocker_entity(const Entity& entity) noexcept;
 
     /// Lifecycle hooks invoked by Entity mutators (zero edits to EntityRegistry required).
     void on_entity_registered(Entity& entity);
@@ -441,6 +459,7 @@ public:
     void set_force_serial_orders(bool on) { force_serial_orders_ = on; }
     void set_force_serial_projectiles(bool on) { force_serial_projectiles_ = on; }
     void set_force_serial_recon(bool on) { force_serial_recon_ = on; }
+    void set_force_serial_units(bool on) { force_serial_units_ = on; }
 
     /// One beat, Moho's Sim::AdvanceBeat: its commands, its tick unless the game is paused or
     /// over, then the deletion queue, the effects, the Lua collection and the checksum.
@@ -1219,16 +1238,23 @@ private:
     void follow_parent(Entity& e, const Entity& parent);
     Entity::Walk step_entity(Entity& e, bool attached, SimContext& ctx,
                              const ProjectileSpeculativeStep* proj_spec = nullptr,
-                             const LineColliderGrid* line_grid = nullptr);
+                             const LineColliderGrid* line_grid = nullptr,
+                             bool proj_spec_delta_verified = false,
+                             const UnitStepPrepass* unit_prepass = nullptr,
+                             const UnitCollisionHits* unit_col_hits = nullptr,
+                             bool unit_spatial_valid = false, bool unit_prop_valid = false);
     /// What follows a unit separation or no-rush moved after the walk follows it again.
     void refollow_attached();
     struct Followed {
         EntityId id{};
         EntityId parent{};
+        Entity* e_ptr = nullptr;
+        const Entity* parent_ptr = nullptr;
         Vector3 at;
         Quaternion facing;
     };
     std::vector<Followed> followed_;
+    u64 follow_destroy_epoch_ = 0;
     /// Ground units that overlap are pushed apart (M203b): an idle unit
     /// makes way for a moving one, otherwise the smaller gives more, and a
     /// held one (SetImmobile) doesn't move. Submerged units meet only each
@@ -1291,7 +1317,7 @@ private:
     void refresh_one_blip(const Entity& e, BlipSnapshot* snaps);
     void refresh_one_blip(EntityId id, std::array<BlipSnapshot, MAX_VIS_ARMIES>& snaps);
     /// The units alive, by army, then id: the order Moho's ReconTick walks them in (EntId).
-    void fill_units_by_army(std::vector<EntityId>& out) const;
+    void fill_units_by_army(std::vector<std::pair<EntityId, Unit*>>& out) const;
     void recon_tick(u32 army);
     void forget_gone(u32 army);
     bool holds_blip(const Entity& e, u32 army) const;
@@ -1364,6 +1390,11 @@ private:
     std::unique_ptr<PathTables> path_tables_;
     /// Shared transient prepare_move search cache across navigating units.
     PrepareMoveCache prepare_move_cache_;
+    /// Transient cross-army path-queue speculator active during `tick_armies()`.
+    path::CrossArmyPathSpeculator path_speculator_;
+    /// Transient latch: run full predicate scan for `effect_registry_.destroy_detached` on the
+    /// first beat and immediately after `StateIO::load`, then O(destroyed) every beat thereafter.
+    bool effect_detached_full_scan_ = true;
     UnitBlockers unit_blockers_{*this};
     DebugCanvas debug_canvas_;           // see debug_canvas
     std::vector<DebugLine> debug_lines_; // see debug_canvas
@@ -1491,15 +1522,19 @@ private:
     // Entities that have blip objects in Lua (push_blip), in id order.
     std::set<EntityId> blip_objects_;
     // Transient recon/blip tracking scratch (rebuilt on StateIO::load in build_intel_grids).
-    std::vector<EntityId> recon_units_scratch_;
+    std::vector<std::pair<EntityId, Unit*>> recon_units_scratch_;
     u32 recon_held_stamp_ = 0;
     u32 gone_full_scan_mask_ = 0;
     bool blips_full_refresh_ = false;
 
-    // Precise world-mutation epochs for speculative parallel passes (S1, S3, S4, S5).
+    // Precise world-mutation epochs for speculative parallel passes (S1, S2, S3, S4, S5).
+    u64 alliance_epoch_ = 1;
     u64 target_world_epoch_ = 1;
     u64 proj_world_epoch_ = 1;
     u64 intel_world_epoch_ = 1;
+    u64 order_work_epoch_ = 1;
+    u64 unit_step_world_epoch_ = 1;
+    u64 terrain_epoch_ = 1;
 
     // S7: compact live shield index (ascending EntityId order, lazy rebuild).
     mutable std::vector<Entity*> shield_entities_;
@@ -1521,15 +1556,17 @@ private:
     mutable size_t raised_platform_cached_count_ = 0;
     mutable bool raised_platforms_grid_dirty_ = true;
 
-    // S5: dirty-tracked unit list in (army, EntityId) order for recon_tick.
+    // S5: dirty-tracked unit list in (army, EntityId) order for recon_tick (caches Unit* to skip
+    // find()).
     mutable bool units_by_army_dirty_ = true;
-    mutable std::vector<EntityId> units_by_army_cache_;
+    mutable std::vector<std::pair<EntityId, Unit*>> units_by_army_cache_;
 
     // Speculative-vs-forced-serial parity switches (tests only; false by default).
     bool force_serial_weapons_ = false;
     bool force_serial_orders_ = false;
     bool force_serial_projectiles_ = false;
     bool force_serial_recon_ = false;
+    bool force_serial_units_ = false;
 
 public:
     // Build preview ghost (set by UI, consumed by renderer)

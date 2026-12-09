@@ -24,73 +24,91 @@ void warm_terrain_lut(const map::Terrain& terrain) {
     }
 }
 
-u8 eval_multi_cell_caps(const blueprints::Footprint& fp, const map::Terrain::CellCaps* pow2_lut,
-                        const map::Terrain::CellCapsF32* f32_lut, f32 scale, f32 water,
-                        bool track_slope, i32 mw, i32 mh, i32 x0, i32 z0) noexcept {
-    const i32 sx = fp.size_x;
-    const i32 sz = fp.size_z;
-    const i32 x1 = x0 + sx;
-    const i32 z1 = z0 + sz;
-    if (x0 < 0 || z0 < 0 || x1 >= mw || z1 >= mh) return 0;
+// The caps a multi-cell footprint has at every corner of a band of rows, as map_caps() gives
+// them one by one, separably. A corner (x, z) reads the interior cells [x, x+sx) x [z, z+sz) for
+// the lowest and highest point and the steepest step, and blocks on any blocking cell of
+// [x, x+sx] x [z, z+sz] (its right and bottom borders too). min, max and OR are exact and
+// order-free (heights are never NaN; a +-0 tie cannot change a comparison), so one horizontal
+// pass over each row (sx cells) and one vertical pass over each column (sz rows) give the very
+// value the sx*sz scan did, for O(sx + sz) reads a corner instead of O(sx * sz).
+template <class T> struct SeparableScratch {
+    std::vector<T> lo, hi, st;             // horizontal pass, one entry per (input row, corner)
+    std::vector<u8> blk;                   // horizontal blocking over sx + 1 cells
+    std::vector<T> acc_lo, acc_hi, acc_st; // vertical accumulators, one output row
+    std::vector<u8> acc_blk;
+};
 
-    if (pow2_lut) {
-        // Fuse interior [x0..x1) x [z0..z1) blocking + height/slope scan, then check right/bottom
-        // border cells [x == x1] and [z == z1] for blocking (exact match to map_caps()).
-        u16 min_raw = std::numeric_limits<u16>::max();
-        u16 max_raw = 0;
-        u16 max_diff_raw = 0;
-        for (i32 qz = z0; qz < z1; ++qz) {
-            const size_t row = static_cast<size_t>(qz) * static_cast<size_t>(mw);
-            for (i32 qx = x0; qx < x1; ++qx) {
-                const map::Terrain::CellCaps& c = pow2_lut[row + static_cast<size_t>(qx)];
-                if (c.blocking != 0) return 0;
-                if (c.min_raw < min_raw) min_raw = c.min_raw;
-                if (c.max_raw > max_raw) max_raw = c.max_raw;
-                if (track_slope && c.max_diff_raw > max_diff_raw) max_diff_raw = c.max_diff_raw;
+/// Writes out[(z - z0) * (cx1 - cx0) + (x - cx0)] = map_caps(fp, x, z) for z in [z0, z1) and x
+/// in [cx0, cx1); 0 off the map. `lo_of`/`hi_of`/`st_of` read a cell's lowest/highest point and
+/// step, `finish(lo, hi, st)` turns the window's into caps.
+template <class Cell, class T, class LoOf, class HiOf, class StOf, class Finish>
+void separable_caps(const Cell* lut, i32 mw, i32 mh, i32 sx, i32 sz, i32 cx0, i32 cx1, i32 z0,
+                    i32 z1, T lo_init, T hi_init, T st_init, LoOf lo_of, HiOf hi_of, StOf st_of,
+                    Finish finish, SeparableScratch<T>& s, u8* out) {
+    const i32 w = cx1 - cx0;
+    std::fill_n(out, static_cast<size_t>(w) * static_cast<size_t>(z1 - z0), u8{0});
+    // A corner fits on the map only with x + sx < mw and z + sz < mh (map_caps' bounds).
+    const i32 vx1 = std::min(cx1, mw - sx);
+    const i32 vz1 = std::min(z1, mh - sz);
+    if (cx0 >= vx1 || z0 >= vz1) return;
+    const auto vw = static_cast<size_t>(vx1 - cx0);
+    const i32 in_rows = (vz1 - 1 + sz) - z0 + 1; // input rows z0 .. vz1 - 1 + sz
+    const size_t hn = static_cast<size_t>(in_rows) * vw;
+    s.lo.resize(hn);
+    s.hi.resize(hn);
+    s.st.resize(hn);
+    s.blk.resize(hn);
+    for (i32 r = 0; r < in_rows; ++r) {
+        const Cell* row = lut + static_cast<size_t>(z0 + r) * static_cast<size_t>(mw);
+        const size_t base = static_cast<size_t>(r) * vw;
+        for (size_t i = 0; i < vw; ++i) {
+            const Cell* c = row + static_cast<size_t>(cx0) + i;
+            T lo = lo_init;
+            T hi = hi_init;
+            T st = st_init;
+            u8 blk = 0;
+            for (i32 k = 0; k < sx; ++k) {
+                const T l = lo_of(c[k]);
+                const T h = hi_of(c[k]);
+                const T d = st_of(c[k]);
+                if (l < lo) lo = l;
+                if (hi < h) hi = h;
+                if (st < d) st = d;
+                blk |= static_cast<u8>(c[k].blocking != 0);
             }
-            if (pow2_lut[row + static_cast<size_t>(x1)].blocking != 0) return 0;
+            blk |= static_cast<u8>(c[sx].blocking != 0);
+            s.lo[base + i] = lo;
+            s.hi[base + i] = hi;
+            s.st[base + i] = st;
+            s.blk[base + i] = blk;
         }
-        const size_t bottom_row = static_cast<size_t>(z1) * static_cast<size_t>(mw);
-        for (i32 x = x0; x <= x1; ++x) {
-            if (pow2_lut[bottom_row + static_cast<size_t>(x)].blocking != 0) return 0;
+    }
+    s.acc_lo.resize(vw);
+    s.acc_hi.resize(vw);
+    s.acc_st.resize(vw);
+    s.acc_blk.resize(vw);
+    for (i32 z = z0; z < vz1; ++z) {
+        const auto r = static_cast<size_t>(z - z0);
+        std::copy_n(s.lo.data() + r * vw, vw, s.acc_lo.data());
+        std::copy_n(s.hi.data() + r * vw, vw, s.acc_hi.data());
+        std::copy_n(s.st.data() + r * vw, vw, s.acc_st.data());
+        std::copy_n(s.blk.data() + r * vw, vw, s.acc_blk.data());
+        for (i32 q = 1; q < sz; ++q) {
+            const size_t base = (r + static_cast<size_t>(q)) * vw;
+            for (size_t i = 0; i < vw; ++i) {
+                if (s.lo[base + i] < s.acc_lo[i]) s.acc_lo[i] = s.lo[base + i];
+                if (s.acc_hi[i] < s.hi[base + i]) s.acc_hi[i] = s.hi[base + i];
+                if (s.acc_st[i] < s.st[base + i]) s.acc_st[i] = s.st[base + i];
+                s.acc_blk[i] |= s.blk[base + i];
+            }
         }
-        const f32 lowest = static_cast<f32>(min_raw) * scale;
-        const f32 highest = static_cast<f32>(max_raw) * scale;
-        u8 caps = fp.caps;
-        if (fp.min_water_depth > water - highest) caps &= static_cast<u8>(~kWaterSubSeabed);
-        if (water - lowest > fp.max_water_depth) caps &= static_cast<u8>(~kLandSeabed);
-        if (track_slope && (caps & kLandSeabed) != 0) {
-            const f32 step = static_cast<f32>(max_diff_raw) * scale;
-            if (step > fp.max_slope) caps &= static_cast<u8>(~kLandSeabed);
+        const size_t bottom = (r + static_cast<size_t>(sz)) * vw;
+        u8* o = out + r * static_cast<size_t>(w);
+        for (size_t i = 0; i < vw; ++i) {
+            if ((s.acc_blk[i] | s.blk[bottom + i]) != 0) continue; // stays 0
+            o[i] = finish(s.acc_lo[i], s.acc_hi[i], s.acc_st[i]);
         }
-        return caps;
     }
-
-    f32 lowest = std::numeric_limits<f32>::infinity();
-    f32 highest = -std::numeric_limits<f32>::infinity();
-    f32 step = 0.0f;
-    for (i32 qz = z0; qz < z1; ++qz) {
-        const size_t row = static_cast<size_t>(qz) * static_cast<size_t>(mw);
-        for (i32 qx = x0; qx < x1; ++qx) {
-            const map::Terrain::CellCapsF32& c = f32_lut[row + static_cast<size_t>(qx)];
-            if (c.blocking != 0) return 0;
-            lowest = std::min(lowest, c.lowest);
-            highest = std::max(highest, c.highest);
-            if (track_slope) step = std::max(step, c.max_step);
-        }
-        if (f32_lut[row + static_cast<size_t>(x1)].blocking != 0) return 0;
-    }
-    const size_t bottom_row = static_cast<size_t>(z1) * static_cast<size_t>(mw);
-    for (i32 x = x0; x <= x1; ++x) {
-        if (f32_lut[bottom_row + static_cast<size_t>(x)].blocking != 0) return 0;
-    }
-    u8 caps = fp.caps;
-    if (fp.min_water_depth > water - highest) caps &= static_cast<u8>(~kWaterSubSeabed);
-    if (water - lowest > fp.max_water_depth) caps &= static_cast<u8>(~kLandSeabed);
-    if (track_slope && (caps & kLandSeabed) != 0 && step > fp.max_slope) {
-        caps &= static_cast<u8>(~kLandSeabed);
-    }
-    return caps;
 }
 
 } // namespace
@@ -117,22 +135,70 @@ void TerrainCapsCache::fill_rect(Entry& entry, const map::Terrain& terrain, i32 
     const u8 full_caps = entry.key.caps;
     const u8 land_only = entry.land_only_caps;
     u64* const bits = entry.bits.data();
+    const blueprints::Footprint fp = entry.fp;
+    const i32 sx = fp.size_x;
+    const i32 sz = fp.size_z;
+    const auto w = static_cast<size_t>(cx1 - cx0);
 
-    const auto fill_rows = [&](i32 r0, i32 r1) {
-        if (!two_bit) {
-            for (i32 z = r0; z < r1; ++z) {
-                const size_t row_base = static_cast<size_t>(z) * static_cast<size_t>(mw);
-                i32 x = cx0;
-                while (x < cx1) {
-                    const size_t idx0 = row_base + static_cast<size_t>(x);
+    // Caps of every corner of rows [r0, r1), in the same arithmetic as map_caps().
+    const auto band_caps = [&](i32 r0, i32 r1, u8* out, SeparableScratch<u16>& s16,
+                               SeparableScratch<f32>& s32) {
+        if (pow2_lut) {
+            separable_caps(
+                pow2_lut, mw, mh, sx, sz, cx0, cx1, r0, r1, std::numeric_limits<u16>::max(), u16{0},
+                u16{0}, [](const map::Terrain::CellCaps& c) { return c.min_raw; },
+                [](const map::Terrain::CellCaps& c) { return c.max_raw; },
+                [](const map::Terrain::CellCaps& c) { return c.max_diff_raw; },
+                [&](u16 min_raw, u16 max_raw, u16 max_diff_raw) {
+                    const f32 lowest = static_cast<f32>(min_raw) * scale;
+                    const f32 highest = static_cast<f32>(max_raw) * scale;
+                    u8 caps = fp.caps;
+                    if (fp.min_water_depth > water - highest)
+                        caps &= static_cast<u8>(~kWaterSubSeabed);
+                    if (water - lowest > fp.max_water_depth) caps &= static_cast<u8>(~kLandSeabed);
+                    if (track_slope && (caps & kLandSeabed) != 0) {
+                        const f32 step = static_cast<f32>(max_diff_raw) * scale;
+                        if (step > fp.max_slope) caps &= static_cast<u8>(~kLandSeabed);
+                    }
+                    return caps;
+                },
+                s16, out);
+            return;
+        }
+        separable_caps(
+            f32_lut, mw, mh, sx, sz, cx0, cx1, r0, r1, std::numeric_limits<f32>::infinity(),
+            -std::numeric_limits<f32>::infinity(), 0.0f,
+            [](const map::Terrain::CellCapsF32& c) { return c.lowest; },
+            [](const map::Terrain::CellCapsF32& c) { return c.highest; },
+            [](const map::Terrain::CellCapsF32& c) { return c.max_step; },
+            [&](f32 lowest, f32 highest, f32 step) {
+                u8 caps = fp.caps;
+                if (fp.min_water_depth > water - highest) caps &= static_cast<u8>(~kWaterSubSeabed);
+                if (water - lowest > fp.max_water_depth) caps &= static_cast<u8>(~kLandSeabed);
+                if (track_slope && (caps & kLandSeabed) != 0 && step > fp.max_slope) {
+                    caps &= static_cast<u8>(~kLandSeabed);
+                }
+                return caps;
+            },
+            s32, out);
+    };
+
+    // Packs the caps of rows [r0, r1) (row-major, `w` a row, from `caps`) into the entry's bits.
+    const auto pack_rows = [&](i32 r0, i32 r1, const u8* caps_rows) {
+        for (i32 z = r0; z < r1; ++z) {
+            const u8* row_caps = caps_rows + static_cast<size_t>(z - r0) * w;
+            const size_t row_base = static_cast<size_t>(z) * static_cast<size_t>(mw);
+            i32 x = cx0;
+            while (x < cx1) {
+                const size_t idx0 = row_base + static_cast<size_t>(x);
+                const u8* c = row_caps + static_cast<size_t>(x - cx0);
+                if (!two_bit) {
                     const size_t word = idx0 >> 6;
                     const u32 start_bit = static_cast<u32>(idx0 & 63u);
                     const i32 count = std::min(cx1 - x, static_cast<i32>(64u - start_bit));
                     u64 val = 0;
                     for (i32 k = 0; k < count; ++k) {
-                        const u8 caps = eval_multi_cell_caps(entry.fp, pow2_lut, f32_lut, scale,
-                                                             water, track_slope, mw, mh, x + k, z);
-                        val |= static_cast<u64>(caps != 0) << (start_bit + static_cast<u32>(k));
+                        val |= static_cast<u64>(c[k] != 0) << (start_bit + static_cast<u32>(k));
                     }
                     if (count == 64) {
                         bits[word] = val;
@@ -141,25 +207,16 @@ void TerrainCapsCache::fill_rect(Entry& entry, const map::Terrain& terrain, i32 
                         bits[word] = (bits[word] & ~mask) | val;
                     }
                     x += count;
-                }
-            }
-        } else {
-            for (i32 z = r0; z < r1; ++z) {
-                const size_t row_base = static_cast<size_t>(z) * static_cast<size_t>(mw);
-                i32 x = cx0;
-                while (x < cx1) {
-                    const size_t idx0 = row_base + static_cast<size_t>(x);
+                } else {
                     const size_t bit_pos0 = idx0 << 1;
                     const size_t word = bit_pos0 >> 6;
                     const u32 start_bit = static_cast<u32>(bit_pos0 & 63u);
                     const i32 count = std::min(cx1 - x, static_cast<i32>((64u - start_bit) >> 1));
                     u64 val = 0;
                     for (i32 k = 0; k < count; ++k) {
-                        const u8 caps = eval_multi_cell_caps(entry.fp, pow2_lut, f32_lut, scale,
-                                                             water, track_slope, mw, mh, x + k, z);
-                        const u64 code = caps == 0           ? 0ull
-                                         : caps == full_caps ? 3ull
-                                         : caps == land_only ? 1ull
+                        const u64 code = c[k] == 0           ? 0ull
+                                         : c[k] == full_caps ? 3ull
+                                         : c[k] == land_only ? 1ull
                                                              : 2ull;
                         val |= code << (start_bit + (static_cast<u32>(k) << 1));
                     }
@@ -173,6 +230,19 @@ void TerrainCapsCache::fill_rect(Entry& entry, const map::Terrain& terrain, i32 
                     x += count;
                 }
             }
+        }
+    };
+
+    const auto fill_rows = [&](i32 r0, i32 r1) {
+        // Rows go through the separable pass in chunks so the scratch stays cache-sized.
+        constexpr i32 kChunkRows = 32;
+        SeparableScratch<u16> s16;
+        SeparableScratch<f32> s32;
+        std::vector<u8> chunk(static_cast<size_t>(kChunkRows) * w);
+        for (i32 c0 = r0; c0 < r1; c0 += kChunkRows) {
+            const i32 c1 = std::min(r1, c0 + kChunkRows);
+            band_caps(c0, c1, chunk.data(), s16, s32);
+            pack_rows(c0, c1, chunk.data());
         }
     };
 
@@ -289,6 +359,13 @@ u8 TerrainCapsCache::lookup(const blueprints::Footprint& fp, const map::Terrain&
         return e->get(x0, z0);
     }
     return map_caps(fp, terrain, x0, z0);
+}
+
+u8 TerrainCapsCache::footprint_fits_at(const blueprints::Footprint& fp, const map::Terrain& terrain,
+                                       const OccupancyGrid& grid, f32 wx, f32 wz) const noexcept {
+    const OccupancyRect r = footprint_rect(fp, wx, wz);
+    const u8 caps = lookup(fp, terrain, r.x0, r.z0);
+    return footprint_fits(fp, terrain, grid, r.x0, r.z0, caps);
 }
 
 FootprintOccupation::FootprintOccupation(const blueprints::Footprint& fp,

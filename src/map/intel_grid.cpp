@@ -106,13 +106,14 @@ i32 IntelGrid::cell_z(f32 z) const {
 }
 
 bool IntelGrid::visible_cell(i32 gx, i32 gz) const {
-    if (gx < 0 || gz < 0 || static_cast<u32>(gx) >= width_ || static_cast<u32>(gz) >= height_)
+    if (active_sources_ == 0 || gx < 0 || gz < 0 || static_cast<u32>(gx) >= width_ ||
+        static_cast<u32>(gz) >= height_)
         return false;
     return count(static_cast<u32>(gx), static_cast<u32>(gz)) != 0;
 }
 
 bool IntelGrid::any_in(f32 x0, f32 z0, f32 x1, f32 z1) const {
-    if (cells_.empty()) return false;
+    if (active_sources_ == 0 || cells_.empty()) return false;
     const auto g = static_cast<f32>(cell_);
     // The rect in whole units (floored least corner, ceiled greatest), then
     // in cells (FloorDivToGridCell, CeilDivToGridCell).

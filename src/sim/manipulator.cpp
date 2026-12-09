@@ -25,6 +25,7 @@ void Manipulator::mark_owner_pose_dirty() {
 
 void Manipulator::set_bone_index(i32 b) {
     if (bone_index_ != b) {
+        if (owner_ && !owner_->in_manipulator_tick()) owner_->ensure_pose();
         bone_index_ = b;
         if (owner_) {
             owner_->rebuild_manipulator_flags();
@@ -35,6 +36,9 @@ void Manipulator::set_bone_index(i32 b) {
 
 void Manipulator::set_precedence(i32 p) {
     if (precedence_ != p) {
+        if (owner_ && !owner_->in_manipulator_tick()) {
+            owner_->ensure_pose();
+        }
         precedence_ = p;
         if (owner_) {
             owner_->mark_pose_order_dirty();
@@ -45,6 +49,9 @@ void Manipulator::set_precedence(i32 p) {
 
 void Manipulator::set_enabled(bool e) {
     if (enabled_ != e) {
+        if (owner_ && !owner_->in_manipulator_tick()) {
+            owner_->ensure_pose();
+        }
         enabled_ = e;
         if (owner_) {
             owner_->rebuild_manipulator_flags();
@@ -56,6 +63,9 @@ void Manipulator::set_enabled(bool e) {
 
 void Manipulator::mark_destroyed() {
     if (!destroyed_) {
+        if (owner_ && !owner_->in_manipulator_tick()) {
+            owner_->ensure_pose();
+        }
         destroyed_ = true;
         if (owner_) {
             owner_->mark_pose_order_dirty();
@@ -70,6 +80,7 @@ void Manipulator::mark_destroyed() {
 
 void RotateManipulator::set_axis(char a) {
     if (axis_ != a) {
+        if (owner_ && !owner_->in_manipulator_tick()) owner_->ensure_pose();
         axis_ = a;
         mark_owner_pose_dirty();
     }
@@ -77,6 +88,7 @@ void RotateManipulator::set_axis(char a) {
 
 void RotateManipulator::set_current_angle(f32 angle) {
     if (current_angle_ != angle) {
+        if (owner_ && !owner_->in_manipulator_tick()) owner_->ensure_pose();
         current_angle_ = angle;
         mark_owner_pose_dirty();
     }
@@ -156,7 +168,11 @@ bool RotateManipulator::is_at_goal() const {
 void AnimManipulator::play_anim(const std::string& anim, bool loop,
                                  AnimCache* cache) {
     // Cross-fade from the bones as the current animation left them (only
-    // if one is playing with bone data).
+    // if one is playing with bone data). Materialize deferred poses first so
+    // `last_` reflects the latest animation tick.
+    if (owner_ && !owner_->in_manipulator_tick()) {
+        owner_->ensure_pose();
+    }
     if (owner_ && !current_anim_.empty() && sca_data_ && blend_time_ > 0.0f) {
         blend_from_ = last_;
         blend_from_set_ = last_set_;
@@ -167,38 +183,43 @@ void AnimManipulator::play_anim(const std::string& anim, bool loop,
         blend_remaining_ = 0.0f;
     }
 
-    current_anim_ = anim;
+    if (current_anim_ != anim) {
+        current_anim_ = anim;
+    }
     looping_ = loop;
     time_ = 0.0f;
     duration_ = 0.0f;
     sca_data_ = nullptr;
-    sca_to_scm_map_.clear();
-    scm_to_sca_map_.clear();
 
-    // Try to load SCA data
+    // Try to load SCA data and copy the cached SCA<->SCM bone index mapping
+    // (zero find_bone() hash lookups; reuses existing vector capacity).
     if (cache && !anim.empty()) {
         sca_data_ = cache->get(anim);
         if (sca_data_) {
             duration_ = sca_data_->duration;
-
-            // Build SCA bone → SCM bone index mapping
             auto* bd = owner_ ? owner_->bone_data() : nullptr;
             if (bd) {
-                sca_to_scm_map_.resize(sca_data_->num_bones, -1);
-                scm_to_sca_map_.assign(static_cast<size_t>(bd->bone_count()), -1);
-                for (u32 i = 0; i < sca_data_->num_bones; i++) {
-                    const i32 scm = bd->find_bone(sca_data_->bone_names[i]);
-                    sca_to_scm_map_[i] = scm;
-                    if (scm >= 0) scm_to_sca_map_[static_cast<size_t>(scm)] = static_cast<i32>(i);
-                }
+                const auto& bm = cache->bone_map(sca_data_, *bd);
+                sca_to_scm_map_.assign(bm.sca_to_scm.begin(), bm.sca_to_scm.end());
+                scm_to_sca_map_.assign(bm.scm_to_sca.begin(), bm.scm_to_sca.end());
+            } else {
+                sca_to_scm_map_.clear();
+                scm_to_sca_map_.clear();
             }
+        } else {
+            sca_to_scm_map_.clear();
+            scm_to_sca_map_.clear();
         }
+    } else {
+        sca_to_scm_map_.clear();
+        scm_to_sca_map_.clear();
     }
     update_signal();
     mark_owner_pose_dirty();
 }
 
 void AnimManipulator::set_rate(f32 rate) {
+    if (owner_ && !owner_->in_manipulator_tick()) owner_->ensure_pose();
     rate_ = rate;
     update_signal();
     mark_owner_pose_dirty();
@@ -228,6 +249,9 @@ void AnimManipulator::set_animation_fraction(f32 frac) {
     if (!sca_data_) {
         return;
     }
+    if (owner_ && !owner_->in_manipulator_tick()) {
+        owner_->ensure_pose();
+    }
     if (looping_) {
         frac -= std::floor(frac);
     } else {
@@ -241,6 +265,9 @@ void AnimManipulator::set_animation_fraction(f32 frac) {
 void AnimManipulator::set_animation_time(f32 time) {
     if (!sca_data_) {
         return;
+    }
+    if (owner_ && !owner_->in_manipulator_tick()) {
+        owner_->ensure_pose();
     }
     time_ = looping_ ? wrap_time(time, duration_) : clamp_time(time, duration_);
     mark_owner_pose_dirty();
@@ -282,6 +309,9 @@ bool AnimManipulator::is_at_goal() const {
 }
 
 void AnimManipulator::set_bone_enabled(i32 scm_idx, bool enabled) {
+    if (owner_ && !owner_->in_manipulator_tick()) {
+        owner_->ensure_pose();
+    }
     if (enabled)
         disabled_bones_.erase(scm_idx);
     else
@@ -291,6 +321,9 @@ void AnimManipulator::set_bone_enabled(i32 scm_idx, bool enabled) {
 
 void AnimManipulator::set_blend_time(f32 seconds) {
     if (blend_time_ != seconds) {
+        if (owner_ && !owner_->in_manipulator_tick() && blend_remaining_ > 0.0f) {
+            owner_->ensure_pose();
+        }
         blend_time_ = seconds;
         if (blend_remaining_ > 0.0f) {
             mark_owner_pose_dirty();
@@ -586,6 +619,7 @@ Quaternion bone_model_rotation(const PoseLocals& pose, const BoneData& bd, i32 b
 } // namespace
 
 void ThrustManipulator::set_rest(const Vector3& rest) {
+    if (owner_ && !owner_->in_manipulator_tick()) owner_->ensure_pose();
     rest_ = rest;
     orientation_ = shortest_arc(rest_, {0.0f, 1.0f, 0.0f});
     mark_owner_pose_dirty();
@@ -593,6 +627,7 @@ void ThrustManipulator::set_rest(const Vector3& rest) {
 
 void ThrustManipulator::set_thrusting_param(const Vector3& cap_min, const Vector3& cap_max,
                                             f32 turn_force_mult, f32 turn_speed) {
+    if (owner_ && !owner_->in_manipulator_tick()) owner_->ensure_pose();
     cap_min_ = cap_min;
     cap_max_ = cap_max;
     turn_force_mult_ = turn_force_mult;
@@ -641,6 +676,7 @@ void ThrustManipulator::apply_pose(PoseLocals& pose) {
 
 void SlaverManipulator::set_slave_bone(i32 b) {
     if (slave_bone_ != b) {
+        if (owner_ && !owner_->in_manipulator_tick()) owner_->ensure_pose();
         slave_bone_ = b;
         mark_owner_pose_dirty();
     }
@@ -648,6 +684,7 @@ void SlaverManipulator::set_slave_bone(i32 b) {
 
 void SlaverManipulator::set_master_bone(i32 b) {
     if (master_bone_ != b) {
+        if (owner_ && !owner_->in_manipulator_tick()) owner_->ensure_pose();
         master_bone_ = b;
         mark_owner_pose_dirty();
     }
@@ -703,15 +740,19 @@ void AimManipulator::set_heading_pitch(f32 h, f32 p) {
     const f32 prev_h = heading_;
     const f32 prev_p = pitch_;
     const bool full_circle = yaw_max_ - yaw_min_ >= 2.0f * kPi - 1e-4f;
-    heading_ = full_circle ? wrap_angle(h) : std::clamp(h, yaw_min_, yaw_max_);
-    pitch_ = std::clamp(p, pitch_min_, pitch_max_);
-    if (heading_ != prev_h || pitch_ != prev_p) {
+    const f32 next_h = full_circle ? wrap_angle(h) : std::clamp(h, yaw_min_, yaw_max_);
+    const f32 next_p = std::clamp(p, pitch_min_, pitch_max_);
+    if (next_h != prev_h || next_p != prev_p) {
+        if (owner_ && !owner_->in_manipulator_tick()) owner_->ensure_pose();
+        heading_ = next_h;
+        pitch_ = next_p;
         mark_owner_pose_dirty();
     }
 }
 
 void AimManipulator::set_yaw_bone(i32 b) {
     if (yaw_bone_ != b) {
+        if (owner_ && !owner_->in_manipulator_tick()) owner_->ensure_pose();
         yaw_bone_ = b;
         mark_owner_pose_dirty();
     }
@@ -719,6 +760,7 @@ void AimManipulator::set_yaw_bone(i32 b) {
 
 void AimManipulator::set_pitch_bone(i32 b) {
     if (pitch_bone_ != b) {
+        if (owner_ && !owner_->in_manipulator_tick()) owner_->ensure_pose();
         pitch_bone_ = b;
         mark_owner_pose_dirty();
     }
@@ -726,6 +768,7 @@ void AimManipulator::set_pitch_bone(i32 b) {
 
 void AimManipulator::set_aims_straight_on_disable(bool b) {
     if (aims_straight_on_disable_ != b) {
+        if (owner_ && !owner_->in_manipulator_tick()) owner_->ensure_pose();
         aims_straight_on_disable_ = b;
         if (owner_) {
             owner_->rebuild_manipulator_flags();
@@ -737,6 +780,7 @@ void AimManipulator::set_aims_straight_on_disable(bool b) {
 
 void AimManipulator::set_builder_arm(bool b) {
     if (builder_arm_ != b) {
+        if (owner_ && !owner_->in_manipulator_tick()) owner_->ensure_pose();
         builder_arm_ = b;
         if (owner_) {
             owner_->rebuild_manipulator_flags();

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -43,6 +44,11 @@ struct FontAtlas {
     AllocatedImage image{};
     VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
     FontMetrics metrics{};
+    // GDI line metrics (ascent, descent) cached once on first UI draw against
+    // FontMetricsProvider, avoiding per-control string lowercasing & map lookups.
+    mutable f32 gdi_ascent = 0.0f;
+    mutable f32 gdi_descent = 0.0f;
+    mutable bool gdi_cached = false;
     std::unordered_map<u32, GlyphInfo> glyphs; // codepoint → glyph
     std::array<const GlyphInfo*, 128> ascii_glyphs{};
     const GlyphInfo* space_glyph = nullptr;
@@ -102,7 +108,7 @@ public:
     const FontAtlas* get(const std::string& family, i32 pointsize);
 
     bool loaded(const std::string& family, i32 pointsize) const {
-        return cache_.contains(make_key(family, pointsize));
+        return find_loaded(family, pointsize) != nullptr;
     }
 
     /// Get the metrics for a font (loads if needed).
@@ -115,11 +121,16 @@ public:
     void destroy(VkDevice device, VmaAllocator allocator);
 
 private:
-    std::string make_key(const std::string& family, i32 pointsize) const;
+    struct CacheEntry {
+        std::string family;
+        i32 pointsize = 0;
+        std::unique_ptr<FontAtlas> atlas;
+    };
+    const FontAtlas* find_loaded(const std::string& family, i32 pointsize) const;
     std::string resolve_font_path(const std::string& family) const;
     FontAtlas* load_font(const std::string& family, i32 pointsize);
 
-    std::unordered_map<std::string, std::unique_ptr<FontAtlas>> cache_;
+    std::vector<CacheEntry> cache_;
     std::unordered_map<std::string, std::vector<char>> ttf_data_cache_;
 
     VkDescriptorPool descriptor_pool_ = VK_NULL_HANDLE;

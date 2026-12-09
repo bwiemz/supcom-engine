@@ -966,6 +966,12 @@ void UIDispatch::update_controls(lua_State* L, UIControlRegistry& registry,
             guard.local.push_back(p);
     }
 
+    if (guard.local.empty()) return;
+
+    // Intern "OnFrame" once for the whole batch instead of hashing a C string per control.
+    lua_pushliteral(L, "OnFrame");
+    const int on_frame_key = lua_gettop(L);
+
     for (auto* ctrl : guard.local) {
         if (!ctrl || ctrl->destroyed() || ctrl->lua_table_ref() < 0) continue;
         if (!ctrl->needs_frame_update()) continue;
@@ -975,7 +981,7 @@ void UIDispatch::update_controls(lua_State* L, UIControlRegistry& registry,
         }
 
         lua_rawgeti(L, LUA_REGISTRYINDEX, ctrl->lua_table_ref());
-        lua_pushstring(L, "OnFrame");
+        lua_pushvalue(L, on_frame_key);
         lua_gettable(L, -2);
         if (lua_isfunction(L, -1)) {
             lua_pushvalue(L, -2); // self
@@ -997,6 +1003,7 @@ void UIDispatch::update_controls(lua_State* L, UIControlRegistry& registry,
             bitmap_frame(L, ctrl, dt);
         }
     }
+    lua_pop(L, 1); // on_frame_key
 }
 
 void UIDispatch::bitmap_frame(lua_State* L, UIControl* ctrl, f64 dt) {

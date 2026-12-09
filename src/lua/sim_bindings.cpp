@@ -57,15 +57,22 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <spdlog/spdlog.h>
 
 extern "C" {
+#include <lhost.h>
 #include <lua.h>
 #include <lauxlib.h>
 }
 
 namespace osc::lua {
+
+// Defined in lua/bindings/sim/unit.cpp for CreateUnitHPR weapon-creation fast path.
+bool is_stock_get_weapon_count(lua_CFunction fn);
+bool is_stock_get_weapon(lua_CFunction fn);
+bool push_unit_weapon_fast(lua_State* L, sim::Unit* unit, int unit_tbl, i32 idx);
 
 using sim::get_sim;
 
@@ -172,9 +179,9 @@ static int l_c_CreateEntity(lua_State* L) {
     // Its army is its spec's Owner's or Army, as Moho's cfunc__c_CreateEntityL reads them: a
     // Flare or DepthCharge lures only the other side's missiles and torpedoes.
     if (lua_istable(L, 2)) {
-        lua_pushstring(L, "Owner");
+        lua_pushhostkey(L, LUA_HOSTKEY_OWNER, "Owner");
         lua_gettable(L, 2);
-        lua_pushstring(L, "Army");
+        lua_pushhostkey(L, LUA_HOSTKEY_ARMY, "Army");
         lua_gettable(L, 2);
         const int owner = lua_gettop(L) - 1;
         const int army = lua_gettop(L);
@@ -204,13 +211,13 @@ static int l_c_CreateEntity(lua_State* L) {
     lua_pushlightuserdata(L, ent);
     lua_rawset(L, 1);
 
-    lua_pushstring(L, "_entity_id");
+    lua_pushhostkey(L, LUA_HOSTKEY_ENTITY_ID_FIELD, "_entity_id");
     sim::push_entity_key(L, id);
     lua_rawset(L, 1);
 
     // Store Lua table ref for reverse lookup
     lua_pushvalue(L, 1);
-    int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    int ref = lua_ref_fast(L);
     ent->set_lua_table_ref(ref);
 
     return 0;
@@ -239,9 +246,105 @@ static void push_generic_unit_class(lua_State* L) {
     }
 }
 
+/// Post-beat-1 transient cache mapping unit blueprint id -> Lua registry ref of
+/// its resolved class table (mirrors projectile_script.cpp; persistent refs live
+/// in LUA_REGISTRYINDEX["__osc_unit_mt_refs"] so save/load never leaks slots).
+struct UnitClassRefCache {
+    u64 sim_gen = 0;
+    const lua_State* main_lua = nullptr;
+    u64 frozen_write_epoch = 0;
+    u32 last_beat = 0;
+    std::unordered_map<std::string, int> refs;
+
+    void sync(lua_State* L, const sim::SimState* sim) {
+        const u64 gen = sim::SimState::sim_generation();
+        const lua_State* main_L = sim ? sim->lua_state() : nullptr;
+        const u64 fep = lua_frozenwriteepoch(L);
+        const u32 beat = sim ? sim->beat_count() : 0;
+        if (sim_gen != gen || main_lua != main_L || frozen_write_epoch != fep || beat < last_beat) {
+            refs.clear();
+            sim_gen = gen;
+            main_lua = main_L;
+            frozen_write_epoch = fep;
+        }
+        last_beat = beat;
+    }
+};
+
+static UnitClassRefCache& unit_class_ref_cache() {
+    static thread_local UnitClassRefCache cache;
+    return cache;
+}
+
+static void push_unit_layer_hostkey(lua_State* L, const sim::Unit& unit) {
+    switch (unit.layer_enum()) {
+    case sim::UnitLayer::Land: lua_pushhostkey(L, LUA_HOSTKEY_LAYER_LAND, "Land"); return;
+    case sim::UnitLayer::Air: lua_pushhostkey(L, LUA_HOSTKEY_LAYER_AIR, "Air"); return;
+    case sim::UnitLayer::Water: lua_pushhostkey(L, LUA_HOSTKEY_LAYER_WATER, "Water"); return;
+    case sim::UnitLayer::Seabed: lua_pushhostkey(L, LUA_HOSTKEY_LAYER_SEABED, "Seabed"); return;
+    case sim::UnitLayer::Sub: lua_pushhostkey(L, LUA_HOSTKEY_LAYER_SUB, "Sub"); return;
+    case sim::UnitLayer::Orbit: lua_pushhostkey(L, LUA_HOSTKEY_LAYER_ORBIT, "Orbit"); return;
+    default: {
+        const std::string& layer = unit.layer();
+        lua_pushlstring(L, layer.data(), layer.size());
+        return;
+    }
+    }
+}
+
 /// Push the Lua class for units of bp_id: its script class, else the
 /// generic Unit. Resolved once per blueprint (scripts load on first use).
-static void push_unit_class(lua_State* L, const char* bp_id) {
+static void push_unit_class(lua_State* L, const sim::SimState* sim, const std::string& bp_id) {
+    if (sim && sim->beat_count() >= 1) {
+        auto& cache = unit_class_ref_cache();
+        cache.sync(L, sim);
+        if (const auto it = cache.refs.find(bp_id); it != cache.refs.end()) {
+            if (lua_push_reg_table_fast(L, it->second)) {
+                return;
+            }
+            cache.refs.erase(it);
+        }
+        constexpr const char* kRefMapKey = "__osc_unit_mt_refs";
+        const int top = lua_gettop(L);
+        lua_pushstring(L, kRefMapKey);
+        lua_rawget(L, LUA_REGISTRYINDEX);
+        if (!lua_istable(L, -1)) {
+            lua_pop(L, 1);
+            lua_newtable(L);
+            lua_pushstring(L, kRefMapKey);
+            lua_pushvalue(L, -2);
+            lua_rawset(L, LUA_REGISTRYINDEX);
+        }
+        const int ref_map = lua_gettop(L);
+        lua_pushlstring(L, bp_id.data(), bp_id.size());
+        lua_rawget(L, ref_map);
+        int class_ref = LUA_NOREF;
+        if (lua_type(L, -1) == LUA_TNUMBER) {
+            class_ref = static_cast<int>(lua_tonumber(L, -1));
+        }
+        lua_pop(L, 1);
+        if (class_ref != LUA_NOREF && lua_push_reg_table_fast(L, class_ref)) {
+            lua_remove(L, ref_map);
+            cache.refs.emplace(bp_id, class_ref);
+            return;
+        }
+        sim::push_blueprint_script_class(L, bp_id, "_unit.bp", "__osc_unit_script_classes", "Unit");
+        if (!lua_istable(L, -1)) {
+            lua_pop(L, 1);
+            push_generic_unit_class(L);
+        }
+        if (lua_istable(L, -1)) {
+            lua_pushvalue(L, -1);
+            class_ref = lua_ref_fast(L);
+            lua_pushlstring(L, bp_id.data(), bp_id.size());
+            lua_pushnumber(L, static_cast<lua_Number>(class_ref));
+            lua_rawset(L, ref_map);
+            lua_remove(L, ref_map);
+            cache.refs.emplace(bp_id, class_ref);
+            return;
+        }
+        lua_settop(L, top);
+    }
     sim::push_blueprint_script_class(L, bp_id, "_unit.bp", "__osc_unit_script_classes", "Unit");
     if (!lua_istable(L, -1)) {
         lua_pop(L, 1);
@@ -290,7 +393,7 @@ static void tell_start_being_built(lua_State* L, sim::SimState& sim, sim::Entity
         return;
     }
     const auto& unit = *static_cast<const sim::Unit*>(made);
-    lua_pushstring(L, "OnStartBeingBuilt");
+    lua_pushhostkey(L, LUA_HOSTKEY_ONSTARTBEINGBUILT, "OnStartBeingBuilt");
     lua_gettable(L, tbl);
     if (!lua_isfunction(L, -1)) {
         lua_pop(L, 1);
@@ -299,11 +402,13 @@ static void tell_start_being_built(lua_State* L, sim::SimState& sim, sim::Entity
     lua_pushvalue(L, tbl);
     const auto* creator = sim.entity_registry().find(unit.creator_id());
     if (creator && creator->lua_table_ref() >= 0) {
-        lua_rawgeti(L, LUA_REGISTRYINDEX, creator->lua_table_ref());
+        if (!lua_push_reg_table_fast(L, creator->lua_table_ref())) {
+            lua_rawgeti(L, LUA_REGISTRYINDEX, creator->lua_table_ref());
+        }
     } else {
         lua_pushnil(L);
     }
-    lua_pushstring(L, unit.layer().c_str());
+    push_unit_layer_hostkey(L, unit);
     if (lua_pcall(L, 3, 0, 0) != 0) {
         spdlog::warn("Building OnStartBeingBuilt error: {}", lua_tostring(L, -1));
         lua_pop(L, 1);
@@ -458,7 +563,7 @@ static sim::EntityId create_unit_core(lua_State* L, const char* bp_id, int army,
     // Unit), as Moho makes it, so a class's __init runs -- FAF's ACUs and
     // SCUs name their gun there. (Props and projectiles skip the call: their
     // classes' __init and __post_init are empty in retail and FAF alike.)
-    push_unit_class(L, bp_id);
+    push_unit_class(L, sim, lower_id);
     sim::push_new_script_object(L, "Unit");
 
     // _c_object
@@ -472,40 +577,40 @@ static sim::EntityId create_unit_core(lua_State* L, const char* bp_id, int army,
     lua_rawset(L, -3);
 
     // Standard fields
-    lua_pushstring(L, "EntityId");
+    lua_pushhostkey(L, LUA_HOSTKEY_ENTITYID, "EntityId");
     sim::push_entity_id(L, id);
     lua_rawset(L, -3);
     sim::push_key(L, sim::LuaKey::CEntityId);
     sim::push_entity_key(L, id);
     lua_rawset(L, -3);
-    lua_pushstring(L, "Army");
+    lua_pushhostkey(L, LUA_HOSTKEY_ARMY, "Army");
     lua_pushnumber(L, army + 1);
     lua_rawset(L, -3);
 
     // Veterancy fields
-    lua_pushstring(L, "VetInstigators");
+    lua_pushhostkey(L, LUA_HOSTKEY_VETINSTIGATORS, "VetInstigators");
     lua_newtable(L);
     lua_rawset(L, -3);
-    lua_pushstring(L, "VetDamage");
+    lua_pushhostkey(L, LUA_HOSTKEY_VETDAMAGE, "VetDamage");
     lua_newtable(L);
     lua_rawset(L, -3);
-    lua_pushstring(L, "VetDamageTaken");
+    lua_pushhostkey(L, LUA_HOSTKEY_VETDAMAGETAKEN, "VetDamageTaken");
     lua_pushnumber(L, 0);
     lua_rawset(L, -3);
 
     // Layer
-    lua_pushstring(L, "Layer");
-    lua_pushstring(L, unit_ptr->layer().c_str());
+    lua_pushhostkey(L, LUA_HOSTKEY_LAYER, "Layer");
+    push_unit_layer_hostkey(L, *unit_ptr);
     lua_rawset(L, -3);
 
     // UnitId field (FA reads self.UnitId)
-    lua_pushstring(L, "UnitId");
-    lua_pushstring(L, bp_id);
+    lua_pushhostkey(L, LUA_HOSTKEY_UNITID, "UnitId");
+    lua_pushlstring(L, lower_id.data(), lower_id.size());
     lua_rawset(L, -3);
 
     // Store Lua table ref
     lua_pushvalue(L, -1);
-    int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    int ref = lua_ref_fast(L);
     unit_ptr->set_lua_table_ref(ref);
 
     // Air units: start at flight altitude
@@ -534,9 +639,40 @@ static sim::EntityId create_unit_core(lua_State* L, const char* bp_id, int army,
 /// initial silo ammo, and enters IdleState. Unit scripts then find their
 /// weapons by label in their own OnCreate.
 static void create_unit_weapons(lua_State* L, int unit_tbl, const char* what) {
-    lua_pushstring(L, "GetWeaponCount");
+    lua_pushhostkey(L, LUA_HOSTKEY_GETWEAPONCOUNT, "GetWeaponCount");
     lua_gettable(L, unit_tbl);
     if (!lua_isfunction(L, -1)) { lua_pop(L, 1); return; }
+
+    lua_pushhostkey(L, LUA_HOSTKEY_GETWEAPON, "GetWeapon");
+    lua_gettable(L, unit_tbl);
+    if (is_stock_get_weapon_count(lua_tocfunction(L, -2)) &&
+        is_stock_get_weapon(lua_tocfunction(L, -1))) {
+        lua_pop(L, 2);
+        auto* unit = check_unit(L, unit_tbl);
+        if (!unit) return;
+        const i32 count = unit->weapon_count();
+        for (i32 i = 0; i < count; ++i) {
+            if (!push_unit_weapon_fast(L, unit, unit_tbl, i)) {
+                continue;
+            }
+            const int weapon_tbl = lua_gettop(L);
+            lua_pushhostkey(L, LUA_HOSTKEY_ONCREATE, "OnCreate");
+            lua_gettable(L, weapon_tbl);
+            if (lua_isfunction(L, -1)) {
+                lua_pushvalue(L, weapon_tbl);
+                if (lua_pcall(L, 1, 0, 0) != 0) {
+                    spdlog::warn("{} weapon OnCreate error: {}", what, lua_tostring(L, -1));
+                    lua_pop(L, 1);
+                }
+            } else {
+                lua_pop(L, 1);
+            }
+            lua_settop(L, weapon_tbl - 1);
+        }
+        return;
+    }
+    lua_pop(L, 1); // pop GetWeapon; keep GetWeaponCount on top
+
     lua_pushvalue(L, unit_tbl);
     if (lua_pcall(L, 1, 1, 0) != 0) {
         spdlog::warn("{} GetWeaponCount error: {}", what, lua_tostring(L, -1));
@@ -546,7 +682,7 @@ static void create_unit_weapons(lua_State* L, int unit_tbl, const char* what) {
     const int count = static_cast<int>(lua_tonumber(L, -1));
     lua_pop(L, 1);
     for (int i = 1; i <= count; ++i) {
-        lua_pushstring(L, "GetWeapon");
+        lua_pushhostkey(L, LUA_HOSTKEY_GETWEAPON, "GetWeapon");
         lua_gettable(L, unit_tbl);
         lua_pushvalue(L, unit_tbl);
         lua_pushnumber(L, i);
@@ -557,7 +693,7 @@ static void create_unit_weapons(lua_State* L, int unit_tbl, const char* what) {
             continue;
         }
         const int weapon_tbl = lua_gettop(L);
-        lua_pushstring(L, "OnCreate");
+        lua_pushhostkey(L, LUA_HOSTKEY_ONCREATE, "OnCreate");
         lua_gettable(L, weapon_tbl);
         if (lua_isfunction(L, -1)) {
             lua_pushvalue(L, weapon_tbl);
@@ -691,7 +827,7 @@ static sim::EntityId spawn_complete_unit(lua_State* L, sim::SimState& sim, const
     tell_initial_auto_mode(L, sim, id, tbl);
 
     // OnPreCreate
-    lua_pushstring(L, "OnPreCreate");
+    lua_pushhostkey(L, LUA_HOSTKEY_ONPRECREATE, "OnPreCreate");
     lua_gettable(L, tbl);
     if (lua_isfunction(L, -1)) {
         lua_pushvalue(L, tbl);
@@ -709,7 +845,7 @@ static sim::EntityId spawn_complete_unit(lua_State* L, sim::SimState& sim, const
     set_up_initial_rally(sim, id);
 
     // OnCreate
-    lua_pushstring(L, "OnCreate");
+    lua_pushhostkey(L, LUA_HOSTKEY_ONCREATE, "OnCreate");
     lua_gettable(L, tbl);
     if (lua_isfunction(L, -1)) {
         lua_pushvalue(L, tbl);
@@ -731,12 +867,12 @@ static sim::EntityId spawn_complete_unit(lua_State* L, sim::SimState& sim, const
     }
     // OnStopBeingBuilt (only for pre-placed units), after its adjacency, as Moho's Unit ctor.
     if (unit_ptr && !unit_ptr->destroyed() && !unit_ptr->is_being_built()) {
-        lua_pushstring(L, "OnStopBeingBuilt");
+        lua_pushhostkey(L, LUA_HOSTKEY_ONSTOPBEINGBUILT, "OnStopBeingBuilt");
         lua_gettable(L, tbl);
         if (lua_isfunction(L, -1)) {
             lua_pushvalue(L, tbl);
             lua_pushnil(L);
-            lua_pushstring(L, unit_ptr->layer().c_str());
+            push_unit_layer_hostkey(L, *unit_ptr);
             if (lua_pcall(L, 3, 0, 0) != 0) {
                 spdlog::warn("Unit OnStopBeingBuilt error: {}", lua_tostring(L, -1));
                 lua_pop(L, 1);

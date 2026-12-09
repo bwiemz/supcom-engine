@@ -31,12 +31,18 @@ Unit* live_unit(EntityRegistry& registry, EntityId id) {
 } // namespace
 
 bool Unit::is_stored_unit(EntityId id) const {
-    return std::find(stored_ids_.begin(), stored_ids_.end(), id) != stored_ids_.end();
+    if (!transport_cold_) return false;
+    const auto& stored = transport_cold_->stored_ids;
+    return std::find(stored.begin(), stored.end(), id) != stored.end();
 }
 
 bool Unit::transport_has_available_storage() const {
     // Moho counts the places reserved for aircraft landing (M206s) as taken.
-    return static_cast<i32>(stored_ids_.size() + storage_reserved_.size()) < storage_slots_;
+    const size_t used =
+        transport_cold_
+            ? (transport_cold_->stored_ids.size() + transport_cold_->storage_reserved.size())
+            : 0u;
+    return static_cast<i32>(used) < storage_slots_;
 }
 
 std::optional<Unit::StoragePlace> Unit::reserve_storage(EntityId unit_id) {
@@ -45,9 +51,9 @@ std::optional<Unit::StoragePlace> Unit::reserve_storage(EntityId unit_id) {
     const TransportSlots* slots = transport_slots();
     const std::vector<i32> points = slots ? slots->generic_bones() : std::vector<i32>{};
     if (points.empty()) return std::nullopt;
-    if (std::find(storage_reserved_.begin(), storage_reserved_.end(), unit_id) ==
-        storage_reserved_.end())
-        storage_reserved_.push_back(unit_id);
+    auto& reserved = ensure_transport_cold().storage_reserved;
+    if (std::find(reserved.begin(), reserved.end(), unit_id) == reserved.end())
+        reserved.push_back(unit_id);
     const i32 bone = points[next_generic_ % points.size()];
     StoragePlace place;
     place.point = bone_world_position(bone);
@@ -64,9 +70,9 @@ std::optional<Unit::StoragePlace> Unit::reserve_storage(EntityId unit_id) {
 }
 
 void Unit::clear_storage_reservation(EntityId unit_id) {
-    storage_reserved_.erase(
-        std::remove(storage_reserved_.begin(), storage_reserved_.end(), unit_id),
-        storage_reserved_.end());
+    if (!transport_cold_) return;
+    auto& reserved = transport_cold_->storage_reserved;
+    reserved.erase(std::remove(reserved.begin(), reserved.end(), unit_id), reserved.end());
 }
 
 void Unit::reset_storage_reservation() {
@@ -89,7 +95,7 @@ void Unit::add_to_storage(Unit& unit, EntityRegistry& registry, lua_State* L) {
     unit.ground_speed_ = 0;
     unit.hang_from(*this);
     unit.note_snap();
-    stored_ids_.push_back(id);
+    ensure_transport_cold().stored_ids.push_back(id);
 }
 
 void Unit::remove_from_storage(Unit& unit, EntityRegistry& registry, lua_State* L,
@@ -131,11 +137,13 @@ void Unit::remove_from_storage(Unit& unit, EntityRegistry& registry, lua_State* 
 }
 
 void Unit::forget_stored(EntityId id) {
-    stored_ids_.erase(std::remove(stored_ids_.begin(), stored_ids_.end(), id), stored_ids_.end());
+    if (!transport_cold_) return;
+    auto& stored = transport_cold_->stored_ids;
+    stored.erase(std::remove(stored.begin(), stored.end(), id), stored.end());
 }
 
 bool Unit::launches_on_unload() const {
-    return !stored_ids_.empty() && has_category("CARRIER") &&
+    return transport_cold_ && !transport_cold_->stored_ids.empty() && has_category("CARRIER") &&
            (has_category("AIRSTAGINGPLATFORM") || has_category("PODSTAGINGPLATFORM"));
 }
 
@@ -146,7 +154,7 @@ OrderStep Unit::order_carrier_launch(UnitCommand& cmd, SimContext& ctx) {
     // one every few ticks. (Moho gives them a ground Guard there; units here
     // have no ground guard, so they move to it.)
     if (cmd.launch_wait < 0) {
-        for (EntityId id : stored_ids_) {
+        for (EntityId id : stored_ids()) {
             if (cmd.unload_ids.empty() ||
                 std::find(cmd.unload_ids.begin(), cmd.unload_ids.end(), id) != cmd.unload_ids.end())
                 cmd.launch_queue.push_back(id);
@@ -199,7 +207,8 @@ OrderStep Unit::order_carrier_retrieve(UnitCommand& cmd, SimContext& ctx) {
     if (retrieve_phase_ == RetrievePhase::None) {
         // The units ordered aboard (the order's other units): the army's with
         // this load order onto this carrier that aren't aboard something.
-        retrieve_ids_.clear();
+        auto& rids = ensure_transport_cold().retrieve_ids;
+        rids.clear();
         registry.for_each_unit([&](Entity& e) {
             if (e.destroyed() || !e.is_unit() || e.army() != army() || e.entity_id() == me) return;
             const auto& u = static_cast<const Unit&>(e);
@@ -213,7 +222,7 @@ OrderStep Unit::order_carrier_retrieve(UnitCommand& cmd, SimContext& ctx) {
                                 (c.type == CommandType::TransportReverseLoad &&
                                  c.target_id == u.entity_id()));
                     }))
-                retrieve_ids_.push_back(u.entity_id());
+                rids.push_back(u.entity_id());
         });
         call_lua_method(ctx.L, "OnStartTransportLoading");
         if (destroyed() || !in_registry()) return OrderStep::Gone;
@@ -227,7 +236,7 @@ OrderStep Unit::order_carrier_retrieve(UnitCommand& cmd, SimContext& ctx) {
     if (retrieve_phase_ == RetrievePhase::Gather) {
         // Until each of them has this order in hand; then a submerged carrier
         // surfaces, and any other stops.
-        for (const EntityId id : retrieve_ids_) {
+        for (const EntityId id : retrieve_ids()) {
             const Entity* e = registry.find(id);
             const auto* u =
                 e && !e->destroyed() && e->is_unit() ? static_cast<const Unit*>(e) : nullptr;
@@ -260,13 +269,16 @@ OrderStep Unit::order_carrier_retrieve(UnitCommand& cmd, SimContext& ctx) {
         --retrieve_wait_;
         if (retrieve_wait_ > 0) return OrderStep::Hold;
     }
-    std::erase_if(retrieve_ids_, [&](EntityId id) {
-        const Entity* e = registry.find(id);
-        const auto* u =
-            e && !e->destroyed() && e->is_unit() ? static_cast<const Unit*>(e) : nullptr;
-        return !u || u->is_dying() || !u->has_unit_state("TransportLoading") || !u->lands_on(me);
-    });
-    if (retrieve_ids_.empty()) return ends(true);
+    if (transport_cold_) {
+        std::erase_if(transport_cold_->retrieve_ids, [&](EntityId id) {
+            const Entity* e = registry.find(id);
+            const auto* u =
+                e && !e->destroyed() && e->is_unit() ? static_cast<const Unit*>(e) : nullptr;
+            return !u || u->is_dying() || !u->has_unit_state("TransportLoading") ||
+                   !u->lands_on(me);
+        });
+    }
+    if (retrieve_ids().empty()) return ends(true);
     retrieve_wait_ = 9;
     return OrderStep::Hold;
 }
@@ -274,7 +286,9 @@ OrderStep Unit::order_carrier_retrieve(UnitCommand& cmd, SimContext& ctx) {
 void Unit::end_retrieve(bool complete, SimContext& ctx) {
     retrieve_phase_ = RetrievePhase::None;
     retrieve_wait_ = 0;
-    const std::vector<EntityId> left = std::exchange(retrieve_ids_, {});
+    const std::vector<EntityId> left = transport_cold_
+                                           ? std::exchange(transport_cold_->retrieve_ids, {})
+                                           : std::vector<EntityId>{};
     call_lua_method(ctx.L, "OnStopTransportLoading");
     if (destroyed() || !in_registry()) return;
     reset_storage_reservation();

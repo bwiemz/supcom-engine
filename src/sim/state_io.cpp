@@ -457,7 +457,8 @@ void StateIO::save(StateWriter& w, const SimState& sim) {
     save(w, sim.entity_registry_);
     // bounded_props_: made again from the props, in id order, as Moho's load
     save(w, sim.thread_manager_);
-    // blueprint_store_: the host's; projectile_info_: a cache; followed_: the entity walk's own
+    // blueprint_store_: the host's; projectile_info_: a cache; followed_, follow_destroy_epoch_:
+    // the entity walk's own transient follow state (cleared on load)
     w.ids(sim.ferry_beacons_);
     // checksum_trace_header_: the host's; beat_checksum_, beat_checksum_beat_,
     // beat_checksum_valid_: a memo
@@ -635,11 +636,13 @@ void StateIO::save(StateWriter& w, const SimState& sim) {
     w.b(sim.has_playable_rect_);
     // placement_rules_: a cache; s_sim_generation_: the process's;
     // destroying_, target_world_epoch_, proj_world_epoch_, intel_world_epoch_,
-    // shield_entities_, shield_entities_dirty_, raised_platform_boxes_, raised_platform_cells_,
+    // order_work_epoch_, unit_step_world_epoch_, terrain_epoch_, shield_entities_,
+    // shield_entities_dirty_, raised_platform_boxes_, raised_platform_cells_,
     // raised_platform_grid_w_, raised_platform_grid_h_, raised_platform_cached_count_,
     // raised_platforms_grid_dirty_, units_by_army_dirty_, units_by_army_cache_,
     // force_serial_weapons_, force_serial_orders_, force_serial_projectiles_,
-    // force_serial_recon_: transient caches/epochs/test-knobs rebuilt in build_intel_grids.
+    // force_serial_recon_, force_serial_units_, path_speculator_, effect_detached_full_scan_:
+    // transient caches/epochs/test-knobs.
     save_by_id(w, sim.prev_entity_vis_, [&](const auto& snaps) {
         for (const SimState::EntityVisSnapshot& s : snaps) {
             w.b(s.vision);
@@ -690,6 +693,7 @@ void StateIO::load(StateReader& r, SimState& sim) {
     clear_projectile_physics_cache();
     sim.prepare_move_cache_.clear();
     load(r, sim.entity_registry_, sim);
+    sim.follow_destroy_epoch_ = 0;
     sim.bounded_props_.clear();
     sim.entity_registry_.for_each([&](Entity& e) {
         if (!e.is_prop()) {
@@ -788,7 +792,8 @@ void StateIO::load(StateReader& r, SimState& sim) {
     // units.
     sim.entity_registry_.for_each_unit([&](Entity& e) {
         const auto& u = static_cast<Unit&>(e);
-        for (const OccupancyRect& rr : {u.idle_landing().reserved, u.order_reservation_.reserved}) {
+        for (const OccupancyRect& rr :
+             {u.idle_landing().reserved, u.order_reservation().reserved}) {
             if (rr.x1 > rr.x0 && rr.z1 > rr.z0) {
                 sim.occupancy_.reserve(rr, true);
             }
@@ -842,7 +847,17 @@ void StateIO::load(StateReader& r, SimState& sim) {
         if (fx && !fx->destroyed() && fx->decal()) sim.unsettled_decals_.push_back(fx->id());
     load(r, sim.economy_events_);
     if (r.size(64) != sim.armies_.size()) return r.fail("another count of armies");
-    for (auto& a : sim.armies_) load(r, *a, sim);
+    for (auto& a : sim.armies_) {
+        load(r, *a, sim);
+        // ArmyBrain transient epoch bindings & cached stat pointers (alliance_epoch_ptr_,
+        // target_world_epoch_ptr_, proj_world_epoch_ptr_, intel_world_epoch_ptr_,
+        // cached_stats_, cached_stats_valid_; SimState::alliance_epoch_;
+        // InfluenceMap::structure_entries_, InfluenceMap::structures_dirty_).
+        a->bind_alliance_epochs(&sim.alliance_epoch_, &sim.target_world_epoch_,
+                                &sim.proj_world_epoch_, &sim.intel_world_epoch_);
+        a->invalidate_cached_stats();
+        if (InfluenceMap* infl = a->influence_map()) infl->invalidate_structure_entries();
+    }
     sim.tick_count_ = r.u32v();
     sim.beat_count_ = r.u32v();
     sim.game_time_ = sim.tick_count_ * SimState::SECONDS_PER_TICK;
@@ -973,6 +988,8 @@ void StateIO::load(StateReader& r, SimState& sim) {
     rng.gaussian_ = r.f32v();
     rng.has_gaussian_ = r.b();
     load_path_maps(r, sim);
+    sim.path_speculator_.reset();
+    sim.effect_detached_full_scan_ = true;
 }
 
 // ------------------------------------------------------------- Snapshot

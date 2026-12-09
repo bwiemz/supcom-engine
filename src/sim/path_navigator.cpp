@@ -127,19 +127,31 @@ void PathNavigator::set_current(f32 x, f32 z) {
     current_ = {static_cast<i16>(at.x0), static_cast<i16>(at.z0)};
 }
 
-bool PathNavigator::can_occupy(Cell from, Cell to) const {
+const BlockerOwner* PathNavigator::resolve_blocker_owner(NavQueryCtx* ctx) const {
+    if (!ctx || !world_.blockers) return nullptr;
+    if (!ctx->blocker_tried) {
+        ctx->blocker_tried = true;
+        ctx->has_blocker_owner = world_.blockers->prepare_owner(world_.owner, ctx->blocker_owner);
+    }
+    return ctx->has_blocker_owner ? &ctx->blocker_owner : nullptr;
+}
+
+bool PathNavigator::can_occupy(Cell from, Cell to, const NavQueryCtx* ctx) const {
     if (!world_.terrain || !world_.grid) return false;
     // A longer step can't be answered by one cell: sweep it.
     if (manhattan(from, to) > 1)
         return cell_step_clear(footprint_, on_water_, *world_.terrain, *world_.grid, from, to,
                                world_.caps_cache);
-    u8 caps = world_.caps_cache ? world_.caps_cache->lookup(footprint_, *world_.terrain, to.x, to.z)
-                                : map_caps(footprint_, *world_.terrain, to.x, to.z);
+    u8 caps = (ctx && ctx->caps_entry)
+                  ? static_cast<const TerrainCapsCache::Entry*>(ctx->caps_entry)->get(to.x, to.z)
+                  : (world_.caps_cache
+                         ? world_.caps_cache->lookup(footprint_, *world_.terrain, to.x, to.z)
+                         : map_caps(footprint_, *world_.terrain, to.x, to.z));
     if (on_water_) caps = static_cast<u8>(caps & ~blueprints::occupancy::kSub);
     return footprint_fits(footprint_, *world_.terrain, *world_.grid, to.x, to.z, caps) != 0;
 }
 
-bool PathNavigator::can_transition(Cell from, Cell to) const {
+bool PathNavigator::can_transition(Cell from, Cell to, NavQueryCtx* ctx) const {
     if (!world_.grid) return false;
     // Moho's CanPathCellTransition, which asks only about mobile units
     // (PathTransitionBlocked; the extended probe minds them all): on the
@@ -147,15 +159,20 @@ bool PathNavigator::can_transition(Cell from, Cell to) const {
     // the two cells' centres.
     if (!world_.blockers) return true;
     const i32 mode = extended_probe_ ? 2 : 1;
-    if (from == to) return !world_.blockers->unit_blocked(world_.owner, from, mode);
+    const BlockerOwner* owner = resolve_blocker_owner(ctx);
+    if (from == to) {
+        return owner ? !world_.blockers->unit_blocked_prepared(*owner, from, mode)
+                     : !world_.blockers->unit_blocked(world_.owner, from, mode);
+    }
     const f32 hx = static_cast<f32>(footprint_.size_x) * 0.5f;
     const f32 hz = static_cast<f32>(footprint_.size_z) * 0.5f;
     const WorldPoint a{static_cast<f32>(from.x) + hx, 0.0f, static_cast<f32>(from.z) + hz};
     const WorldPoint b{static_cast<f32>(to.x) + hx, 0.0f, static_cast<f32>(to.z) + hz};
-    return !world_.blockers->swept_blocked(world_.owner, a, b, mode);
+    return owner ? !world_.blockers->swept_blocked_prepared(*owner, a, b, mode)
+                 : !world_.blockers->swept_blocked(world_.owner, a, b, mode);
 }
 
-bool PathNavigator::can_reach_from_current(Cell to) const {
+bool PathNavigator::can_reach_from_current(Cell to, NavQueryCtx* ctx) const {
     // Moho's CanReachCellFromCurrent: no mobile unit across the way from
     // where the unit stands to the cell's centre (on the ground there: the
     // seabed for a footprint that takes it or on a dry map, else the
@@ -167,15 +184,20 @@ bool PathNavigator::can_reach_from_current(Cell to) const {
         const f32 ground = t.get_terrain_height(x, z);
         const bool seabed = (footprint_.caps & blueprints::occupancy::kSeabed) != 0;
         const f32 y = seabed || !t.has_water() ? ground : std::max(t.water_elevation(), ground);
-        if (world_.blockers->swept_blocked(world_.owner, {unit_.x, unit_.y, unit_.z}, {x, y, z},
-                                           extended_probe_ ? 2 : 1))
-            return false;
+        const i32 mode = extended_probe_ ? 2 : 1;
+        const WorldPoint from{unit_.x, unit_.y, unit_.z};
+        const WorldPoint dest{x, y, z};
+        const BlockerOwner* owner = resolve_blocker_owner(ctx);
+        const bool blocked = owner
+                                 ? world_.blockers->swept_blocked_prepared(*owner, from, dest, mode)
+                                 : world_.blockers->swept_blocked(world_.owner, from, dest, mode);
+        if (blocked) return false;
     }
-    return can_transition(to, to);
+    return can_transition(to, to, ctx);
 }
 
-bool PathNavigator::update_forward_probe() {
-    forward_probe_ = can_occupy(current_, current_) && can_reach_from_current(current_);
+bool PathNavigator::update_forward_probe(NavQueryCtx* ctx) {
+    forward_probe_ = can_occupy(current_, current_, ctx) && can_reach_from_current(current_, ctx);
     return forward_probe_;
 }
 
@@ -223,13 +245,13 @@ i32 PathNavigator::consume_prefix(i32 count) {
     return updated;
 }
 
-i32 PathNavigator::direct_prefix_span() {
+i32 PathNavigator::direct_prefix_span(NavQueryCtx* ctx) {
     if (path_empty()) return 0;
     if (current_ == path_at(0) && path_size() > 1) consume_prefix(1);
     if (path_empty()) return 0;
     const Cell first = path_at(0);
     if (std::abs(first.x - current_.x) > 1 || std::abs(first.z - current_.z) > 1 ||
-        !can_occupy(current_, first) || !can_reach_from_current(first))
+        !can_occupy(current_, first, ctx) || !can_reach_from_current(first, ctx))
         return 0;
     // The run of cells on, in the first step's direction, it can reach.
     const i32 hx = first.x - current_.x;
@@ -240,7 +262,7 @@ i32 PathNavigator::direct_prefix_span() {
         const Cell prev = path_at(i - 1);
         const Cell cell = path_at(i);
         if (cell.x - prev.x != hx || cell.z - prev.z != hz) break;
-        if (!can_occupy(current_, cell) || !can_reach_from_current(cell)) break;
+        if (!can_occupy(current_, cell, ctx) || !can_reach_from_current(cell, ctx)) break;
         best = static_cast<i32>(i);
     }
     return best;
@@ -255,8 +277,8 @@ void PathNavigator::set_target_point(i32 index) {
     target_within_one_cell_ = manhattan(current_, target_) <= 1;
 }
 
-bool PathNavigator::try_advance_target_point() {
-    const i32 first = forward_probe_ ? std::max(0, direct_prefix_span()) : 0;
+bool PathNavigator::try_advance_target_point(NavQueryCtx* ctx) {
+    const i32 first = forward_probe_ ? std::max(0, direct_prefix_span(ctx)) : 0;
     const auto size = static_cast<i32>(path_size());
     if (size <= 0) return false;
     // The farthest of the next ten (or the straight run) under 50 cells off
@@ -269,9 +291,9 @@ bool PathNavigator::try_advance_target_point() {
         const Cell cand = path_at(static_cast<size_t>(i));
         if (i != first && cell_distance(current_, cand) >= world_.personal_pos_max_distance)
             continue;
-        const bool occupy = can_occupy(current_, cand);
-        const bool clear = manhattan(current_, cand) > 1 ? can_reach_from_current(cand)
-                                                         : can_transition(cand, cand);
+        const bool occupy = can_occupy(current_, cand, ctx);
+        const bool clear = manhattan(current_, cand) > 1 ? can_reach_from_current(cand, ctx)
+                                                         : can_transition(cand, cand, ctx);
         if (occupy && clear) {
             forward_probe_ = true;
             selected = i;
@@ -295,7 +317,8 @@ bool PathNavigator::try_advance_target_point() {
     // clears the extended probe, 0x005B6512; faf-re's text has the target
     // cell, and clears the within-one-cell flag SetTargetPoint just set.)
     if (selected == 0 && furthest > first && path_size() > 1 &&
-        !can_transition(path_at(0), path_at(1)) && cell_distance(current_, path_at(0)) < 10.0f) {
+        !can_transition(path_at(0), path_at(1), ctx) &&
+        cell_distance(current_, path_at(0)) < 10.0f) {
         consume_prefix(1);
         return false;
     }
@@ -307,13 +330,16 @@ bool PathNavigator::try_advance_target_point() {
     return false;
 }
 
-bool PathNavigator::way_ahead_blocked(f32 dist) const {
+bool PathNavigator::way_ahead_blocked(f32 dist, NavQueryCtx* ctx) const {
     // Only from ground it fits now (OCCUPY_FootprintFits, its map caps).
     if (!world_.terrain || !world_.grid) return false;
     const u8 caps =
-        world_.caps_cache
-            ? world_.caps_cache->lookup(footprint_, *world_.terrain, current_.x, current_.z)
-            : map_caps(footprint_, *world_.terrain, current_.x, current_.z);
+        (ctx && ctx->caps_entry)
+            ? static_cast<const TerrainCapsCache::Entry*>(ctx->caps_entry)
+                  ->get(current_.x, current_.z)
+            : (world_.caps_cache
+                   ? world_.caps_cache->lookup(footprint_, *world_.terrain, current_.x, current_.z)
+                   : map_caps(footprint_, *world_.terrain, current_.x, current_.z));
     if (footprint_fits(footprint_, *world_.terrain, *world_.grid, current_.x, current_.z, caps) ==
         0)
         return false;
@@ -323,7 +349,7 @@ bool PathNavigator::way_ahead_blocked(f32 dist) const {
     const Cell ahead = dist > reach ? cell_toward(current_, target_, reach) : target_;
     // Ground it won't fit on the way, or a unit there: it asks again. One
     // that turns wider than it turns fast asks again every 10 ticks anyway.
-    if (!can_occupy(current_, ahead) || !can_transition(current_, ahead)) return true;
+    if (!can_occupy(current_, ahead, ctx) || !can_transition(current_, ahead, ctx)) return true;
     return unit_.turns_wide && unit_.tick > last_repath_tick_ + 10;
 }
 
@@ -337,7 +363,7 @@ void PathNavigator::queue_search(SearchType type, bool* deferred_queue) {
     finder_.listen(this);
 }
 
-void PathNavigator::request_path(i32 mode, bool* deferred_queue) {
+void PathNavigator::request_path(i32 mode, bool* deferred_queue, NavQueryCtx* ctx) {
     request_mode_ = mode;
     last_blocked_cell_ = 0;
     retry_delay_ = 0;
@@ -348,10 +374,10 @@ void PathNavigator::request_path(i32 mode, bool* deferred_queue) {
     queue_search(search_type(mode), deferred_queue);
     state_ = State::Searching;
     target_within_one_cell_ = false;
-    update_forward_probe();
+    update_forward_probe(ctx);
 }
 
-void PathNavigator::request_continuation(i32 mode, bool* deferred_queue) {
+void PathNavigator::request_continuation(i32 mode, bool* deferred_queue, NavQueryCtx* ctx) {
     if (path_empty()) {
         reset();
         return;
@@ -368,12 +394,12 @@ void PathNavigator::request_continuation(i32 mode, bool* deferred_queue) {
     // it can. (The binary, 0x005B5781; faf-re's text stops at a unit.)
     while (path_size() > 1) {
         const Cell first = path_at(0);
-        if (can_occupy(first, first) && can_transition(first, first) &&
+        if (can_occupy(first, first, ctx) && can_transition(first, first, ctx) &&
             manhattan(first, current_) > 1)
             break;
         consume_prefix(1);
     }
-    update_forward_probe();
+    update_forward_probe(ctx);
     if (unit_.attacking) mode = 3;
     if (mode == 3) extended_probe_ = true;
     target_within_one_cell_ = false;
@@ -385,7 +411,7 @@ void PathNavigator::request_continuation(i32 mode, bool* deferred_queue) {
     retry_delay_ = 0;
 }
 
-bool PathNavigator::may_stop(f32 x, f32 z) const {
+bool PathNavigator::may_stop(f32 x, f32 z, bool moved, bool immobile) const {
     if (state_ == State::Idle || state_ == State::Failed) return true;
     if (request_countdown_ > 0) return false;
     const OccupancyRect at = footprint_rect(footprint_, x, z);
@@ -395,7 +421,11 @@ bool PathNavigator::may_stop(f32 x, f32 z) const {
         return path_empty() || (path_size() == 1 && cur == path_at(0));
     }
     if (state_ != State::HasPath && state_ != State::FollowingLeader) return false;
-    return path_empty() || cur == path_back() || no_progress_ticks_ >= 30;
+    // update_impl's stop on no progress needs the count past 30 after this tick's step, which
+    // resets it to 0 for a unit that moved or is immobile. Also guard paths with <= 2 cells left
+    // where try_advance_target_point() + request_continuation() can consume to empty -> Idle.
+    const bool no_progress_stop = no_progress_ticks_ >= 30 && !moved && !immobile;
+    return path_size() <= 2 || cur == path_back() || no_progress_stop;
 }
 
 bool PathNavigator::update_deferred(const NavUnit& unit, const PathWorld& world, PathQueue& queue) {
@@ -414,13 +444,17 @@ void PathNavigator::update_impl(const NavUnit& unit, const PathWorld& world, Pat
     world_ = world;
     queue_ = &queue;
     set_current(unit.x, unit.z);
+    NavQueryCtx qctx{};
+    if (world_.caps_cache && world_.terrain) {
+        qctx.caps_entry = world_.caps_cache->find_entry(footprint_, *world_.terrain);
+    }
     if (request_countdown_ > 0) {
-        if (--request_countdown_ == 0) request_path(request_mode_, deferred_queue);
+        if (--request_countdown_ == 0) request_path(request_mode_, deferred_queue, &qctx);
         target_ = current_;
         return;
     }
     if (retry_delay_ > 0) {
-        if (--retry_delay_ == 0) request_continuation(2, deferred_queue);
+        if (--retry_delay_ == 0) request_continuation(2, deferred_queue, &qctx);
         return;
     }
     // Cells behind it go.
@@ -428,7 +462,7 @@ void PathNavigator::update_impl(const NavUnit& unit, const PathWorld& world, Pat
         const Cell first = path_at(0);
         const Cell second = path_at(1);
         if (cell_distance(current_, first) < cell_distance(current_, second) ||
-            !can_reach_from_current(second))
+            !can_reach_from_current(second, &qctx))
             break;
         consume_prefix(1);
     }
@@ -459,7 +493,7 @@ void PathNavigator::update_impl(const NavUnit& unit, const PathWorld& world, Pat
     // last pathed on).
     if (unit.surfacing_sub && unit.layer != last_layer_) {
         last_layer_ = unit.layer;
-        request_continuation(2, deferred_queue);
+        request_continuation(2, deferred_queue, &qctx);
         return;
     }
     // Once every 7 ticks (its id's turn) it looks down the way to its
@@ -467,7 +501,7 @@ void PathNavigator::update_impl(const NavUnit& unit, const PathWorld& world, Pat
     bool repath = repath_requested_;
     const f32 dist = cell_distance(current_, target_);
     if (current_ != target_ && !target_within_one_cell_ && !repath &&
-        unit.tick % 7 == unit.probe_bucket && way_ahead_blocked(dist))
+        unit.tick % 7 == unit.probe_bucket && way_ahead_blocked(dist, &qctx))
         repath = true;
     if (!unit.moved && !unit.immobile) ++no_progress_ticks_;
     else no_progress_ticks_ = 0;
@@ -476,7 +510,7 @@ void PathNavigator::update_impl(const NavUnit& unit, const PathWorld& world, Pat
     if (repath_threshold_ >= dist || repath || no_progress_ticks_ > 30) {
         last_repath_tick_ = unit.tick;
         const Cell aimed = target_; // as it was before the advance
-        if (try_advance_target_point()) {
+        if (try_advance_target_point(&qctx)) {
             repath_threshold_ = cell_distance(current_, target_) * 0.5f;
             repath_requested_ = false;
             return;
@@ -491,7 +525,7 @@ void PathNavigator::update_impl(const NavUnit& unit, const PathWorld& world, Pat
         }
         if (repath_requested_) {
             repath_requested_ = false;
-            request_continuation(3, deferred_queue);
+            request_continuation(3, deferred_queue, &qctx);
             return;
         }
         // Making for its last cell with a unit standing there, it waits 10
@@ -500,14 +534,19 @@ void PathNavigator::update_impl(const NavUnit& unit, const PathWorld& world, Pat
         // text has the unit's own cell, which never gets this far), and
         // passes it as a world point, as is.
         if (!path_empty() && aimed == path_back() && !unit.waiting_for_transport &&
-            world_.blockers &&
-            world_.blockers->unit_blocked_at(world_.owner,
-                                             static_cast<f32>(static_cast<u16>(aimed.x)),
-                                             static_cast<f32>(static_cast<u16>(aimed.z)), 1)) {
-            retry_delay_ = 10;
-            return;
+            world_.blockers) {
+            const f32 ax = static_cast<f32>(static_cast<u16>(aimed.x));
+            const f32 az = static_cast<f32>(static_cast<u16>(aimed.z));
+            const BlockerOwner* owner = resolve_blocker_owner(&qctx);
+            const bool blocked = owner
+                                     ? world_.blockers->unit_blocked_at_prepared(*owner, ax, az, 1)
+                                     : world_.blockers->unit_blocked_at(world_.owner, ax, az, 1);
+            if (blocked) {
+                retry_delay_ = 10;
+                return;
+            }
         }
-        request_continuation(2, deferred_queue);
+        request_continuation(2, deferred_queue, &qctx);
     }
 }
 

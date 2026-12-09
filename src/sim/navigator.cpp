@@ -463,25 +463,41 @@ void Navigator::navigate(Unit& unit, PrepareMoveCache* cache) {
 
 void navigate_units_parallel(SimState& sim, const std::vector<EntityId>& ids,
                              PrepareMoveCache& cache, WorkerPool* pool) {
-    constexpr size_t kParallelThreshold = 64;
-    constexpr size_t kGrain = 16;
+    const EntityRegistry& reg = sim.entity_registry();
+    thread_local std::vector<Unit*> units;
+    units.clear();
+    units.reserve(ids.size());
+    for (const EntityId id : ids) {
+        Entity* e = reg.find(id);
+        if (!e || e->destroyed() || !e->is_unit()) continue;
+        units.push_back(static_cast<Unit*>(e));
+    }
+    // Entities are freed only after the tick's army phase, so the pointers outlive the pass (the
+    // parallel pre-scan always resolved them up front); destroyed ones are skipped as reached.
+    navigate_units_parallel(sim, std::span<Unit* const>(units.data(), units.size()), cache, pool);
+}
+
+void navigate_units_parallel(SimState& sim, std::span<Unit* const> units, PrepareMoveCache& cache,
+                             WorkerPool* pool) {
+    // Runs this short still go parallel: the pre-scan below keeps every unit that may stop out of
+    // them, so the runs stay long and each parallel_for carries enough work.
+    constexpr size_t kParallelThreshold = 16;
+    constexpr size_t kGrain = 8;
 
     PathTables* tables = sim.path_tables();
     const map::Terrain* map = sim.terrain();
-    const EntityRegistry& reg = sim.entity_registry();
+
+    const auto eligible = [](const Unit* unit) {
+        return unit && !unit->destroyed() && !unit->is_dying() && !unit->is_being_built() &&
+               !unit->is_air_unit() && !unit->transport_id();
+    };
 
     const bool can_parallel = pool && pool->workers() > 0 && tables && map && !sim.steer_log() &&
-                              ids.size() >= kParallelThreshold;
+                              units.size() >= kParallelThreshold;
     if (!can_parallel) {
-        for (const EntityId id : ids) {
-            Entity* e = reg.find(id);
-            if (!e || e->destroyed() || !e->is_unit()) continue;
-            auto& unit = *static_cast<Unit*>(e);
-            if (unit.is_dying() || unit.is_being_built() || unit.is_air_unit() ||
-                unit.transport_id()) {
-                continue;
-            }
-            unit.navigator().navigate(unit, &cache);
+        for (Unit* unit : units) {
+            if (!eligible(unit)) continue;
+            unit->navigator().navigate(*unit, &cache);
         }
         return;
     }
@@ -497,25 +513,21 @@ void navigate_units_parallel(SimState& sim, const std::vector<EntityId>& ids,
     thread_local std::vector<Item> items;
     thread_local std::vector<Navigator::ParallelNavResult> results;
     items.clear();
-    items.reserve(ids.size());
+    items.reserve(units.size());
 
-    for (const EntityId id : ids) {
-        Entity* e = reg.find(id);
-        if (!e || e->destroyed() || !e->is_unit()) continue;
-        auto* unit = static_cast<Unit*>(e);
-        if (unit->is_dying() || unit->is_being_built() || unit->is_air_unit() ||
-            unit->transport_id()) {
-            continue;
-        }
+    for (Unit* unit : units) {
+        if (!eligible(unit)) continue;
         Navigator& nav = unit->navigator();
-        if (!nav.moho_active()) continue;
+        if (!nav.moho_pending() && !nav.moho_active()) continue;
         ArmyBrain* army = sim.get_army(unit->army());
         const Vector3& pos = unit->position();
         // Treat pending goal transitions, non-busy units, or units that may stop (flipping
         // busy() or calling steer_stop/check_moho) as serial barriers so zero mutations occur
-        // before earlier barriers and parallel runs are 100% independent.
+        // before earlier barriers and parallel runs are 100% independent. Whether it moved is
+        // read here exactly as navigate_moho_deferred() will read it (nothing between moves it).
         const bool barrier =
-            !army || nav.moho_pending() || !nav.busy() || nav.moho_path().may_stop(pos.x, pos.z);
+            !army || nav.moho_pending() || !nav.busy() ||
+            nav.moho_path().may_stop(pos.x, pos.z, nav.moved_since_navigate(pos), unit->immobile());
         if (!barrier) {
             tables->prewarm_caps(unit->footprint(), pool);
         }
@@ -661,9 +673,18 @@ f32 nav_spline_height(const void* raw, f32 x, f32 z) {
     return c.clamp_water && c.water_elevation > ground ? c.water_elevation : ground;
 }
 
+u8 nav_footprint_fits_at(const SimState& sim, const blueprints::Footprint& fp, f32 x, f32 z) {
+    if (const PathTables* tables = sim.path_tables()) {
+        if (const map::Terrain* t = sim.terrain()) {
+            return tables->caps_cache().footprint_fits_at(fp, *t, sim.occupancy(), x, z);
+        }
+    }
+    return sim.footprint_fits_at(fp, x, z);
+}
+
 bool nav_spline_wont_fit(const void* raw, f32 x, f32 z) {
     const auto& c = *static_cast<const NavigatorSplineCtx*>(raw);
-    return c.sim->footprint_fits_at(c.unit->footprint(), x, z) == 0;
+    return nav_footprint_fits_at(*c.sim, c.unit->footprint(), x, z) == 0;
 }
 
 bool nav_spline_blocked(const void* raw, f32 x, f32 z) {
@@ -784,8 +805,8 @@ void Navigator::drive_spline(Unit& unit, f32 max_speed, f64 dt, const map::Terra
                                                                 : Unit::MotionTurn::Turn;
     // A step onto ground it won't fit leaves it where it was (CalcMoveCommon), and
     // its steering asks for the way afresh.
-    if (moho_active_ && sim_ && sim_->footprint_fits_at(unit.footprint(), pos.x, pos.z) == 0 &&
-        sim_->footprint_fits_at(unit.footprint(), from.x, from.z) != 0) {
+    if (moho_active_ && sim_ && nav_footprint_fits_at(*sim_, unit.footprint(), pos.x, pos.z) == 0 &&
+        nav_footprint_fits_at(*sim_, unit.footprint(), from.x, from.z) != 0) {
         // It stays, its velocity gone, and is pushed back toward where it was
         // (CalcMoveCommon: AddImpulse at a hundredth of its top speed).
         unit.set_motion_velocity({});
@@ -848,8 +869,9 @@ bool Navigator::drive(Unit& unit, f32 max_speed, f64 dt, const map::Terrain* ter
     // Moho's CUnitMotion refuses a move onto ground the unit won't fit (it
     // did where it was).
     const auto refused = [&](const Vector3& to) {
-        return moho_active_ && sim_ && sim_->footprint_fits_at(unit.footprint(), to.x, to.z) == 0 &&
-               sim_->footprint_fits_at(unit.footprint(), from.x, from.z) != 0;
+        return moho_active_ && sim_ &&
+               nav_footprint_fits_at(*sim_, unit.footprint(), to.x, to.z) == 0 &&
+               nav_footprint_fits_at(*sim_, unit.footprint(), from.x, from.z) != 0;
     };
 
     // Held still (a weapon unpacking, a teleport): it keeps its orders.
@@ -1079,9 +1101,9 @@ bool Navigator::drive(Unit& unit, f32 max_speed, f64 dt, const map::Terrain* ter
         } else if (gear_ == Gear::Reverse) {
             const f32 reach = std::max(unit.size_x(), unit.size_z()) + braking;
             const bool blocked =
-                sim_ &&
-                sim_->footprint_fits_at(unit.footprint(), pos.x - osc::dmath::sin(heading) * reach,
-                                        pos.z - osc::dmath::cos(heading) * reach) == 0;
+                sim_ && nav_footprint_fits_at(*sim_, unit.footprint(),
+                                              pos.x - osc::dmath::sin(heading) * reach,
+                                              pos.z - osc::dmath::cos(heading) * reach) == 0;
             const bool keep =
                 backup_ ? braking <= left
                         : osc::dmath::cos(wrap_angle(osc::dmath::atan2(rx, rz) - heading)) <= 0.15f;

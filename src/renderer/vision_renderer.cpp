@@ -862,8 +862,12 @@ void VisionRenderer::update(const std::vector<RangeRing>& circles, u32 fi, u64 s
     shared_source_ = nullptr;
     if (fi < FRAMES_IN_FLIGHT) shared_mask_[fi] = {};
     drawn_ = true;
-    if (fi < FRAMES_IN_FLIGHT && serial != 0 && mask_recorded_[fi] && mask_serial_[fi] == serial &&
-        mask_army_[fi] == army) {
+    // Ping-pong reuse: if the active mask slot already holds this exact (serial, army),
+    // both frames in flight safely sample that SHADER_READ_ONLY_OPTIMAL mask image with
+    // zero circle re-uploads and zero duplicate 1024x1024 fog mask passes.
+    if (fi < FRAMES_IN_FLIGHT && serial != 0 && active_valid_ && active_serial_ == serial &&
+        active_army_ == army && mask_recorded_[active_mask_slot_]) {
+        frame_mask_slot_[fi] = active_mask_slot_;
         return;
     }
     if (serial == 0 || circles_serial_ != serial || circles_army_ != army) {
@@ -878,9 +882,17 @@ void VisionRenderer::update(const std::vector<RangeRing>& circles, u32 fi, u64 s
     }
     if (fi >= FRAMES_IN_FLIGHT) return;
 
-    mask_recorded_[fi] = false;
-    mask_serial_[fi] = serial;
-    mask_army_[fi] = army;
+    // Flip to the idle mask slot whenever the current active slot has already been
+    // recorded (and may still be read by the other in-flight frame).
+    const u32 slot = (active_valid_ && mask_recorded_[active_mask_slot_]) ? (active_mask_slot_ ^ 1u)
+                                                                          : active_mask_slot_;
+    active_mask_slot_ = slot;
+    active_serial_ = serial;
+    active_army_ = army;
+    active_valid_ = true;
+    frame_mask_slot_[fi] = slot;
+    mask_recorded_[slot] = false;
+
     const u32 count = static_cast<u32>(circles_.size());
     if (count > 0) {
         (void)ensure_circle_capacity(fi, count);
@@ -909,27 +921,28 @@ void VisionRenderer::update(const std::vector<RangeRing>& circles, u32 fi, u64 s
         max_z = std::max(max_z, c.z + c.outer);
     }
     if (!any) {
-        mask_all_fogged_[fi] = true;
-        mask_bounds_[fi] = {0.0f, 0.0f, 1.0f, 1.0f};
-        mask_aa_pad_[fi] = 0.0f;
+        mask_all_fogged_[slot] = true;
+        mask_bounds_[slot] = {0.0f, 0.0f, 1.0f, 1.0f};
+        mask_aa_pad_[slot] = 0.0f;
         return;
     }
-    mask_all_fogged_[fi] = false;
+    mask_all_fogged_[slot] = false;
     const f32 span = std::max({max_x - min_x, max_z - min_z, 1.0f});
     const f32 pad = 4.0f * span / static_cast<f32>(kMaskSize - 8);
     const f32 full_span = span + 2.0f * pad;
     const f32 cx = 0.5f * (min_x + max_x);
     const f32 cz = 0.5f * (min_z + max_z);
     const f32 inv_span = 1.0f / full_span;
-    mask_bounds_[fi] = {cx - 0.5f * full_span, cz - 0.5f * full_span, inv_span, inv_span};
-    mask_aa_pad_[fi] = 1.5f * full_span / static_cast<f32>(kMaskSize);
+    mask_bounds_[slot] = {cx - 0.5f * full_span, cz - 0.5f * full_span, inv_span, inv_span};
+    mask_aa_pad_[slot] = 1.5f * full_span / static_cast<f32>(kMaskSize);
 }
 
 VisionRenderer::SharedMask VisionRenderer::shared_mask(u32 fi) const {
     if (fi >= FRAMES_IN_FLIGHT) return {};
     if (shared_mask_[fi].ready) return shared_mask_[fi];
-    return {mask_ds_[fi], mask_bounds_[fi], mask_all_fogged_[fi],
-            drawn_ && mask_recorded_[fi] && mask_ds_[fi] != VK_NULL_HANDLE};
+    const u32 slot = frame_mask_slot_[fi];
+    return {mask_ds_[slot], mask_bounds_[slot], mask_all_fogged_[slot],
+            drawn_ && mask_recorded_[slot] && mask_ds_[slot] != VK_NULL_HANDLE};
 }
 
 void VisionRenderer::use_shared_mask(const VisionRenderer& source, u32 fi) {
@@ -941,31 +954,33 @@ void VisionRenderer::use_shared_mask(const VisionRenderer& source, u32 fi) {
 }
 
 void VisionRenderer::record_mask(VkCommandBuffer cmd, u32 fi) {
-    if (!drawn_ || fi >= FRAMES_IN_FLIGHT || !mask_pass_ || !mask_fb_[fi] || !mask_draw_pipeline_) {
+    if (!drawn_ || fi >= FRAMES_IN_FLIGHT || !mask_pass_ || !mask_draw_pipeline_) {
         return;
     }
-    if (mask_recorded_[fi]) return; // unchanged (serial, army) slot already rasterized
+    const u32 slot = frame_mask_slot_[fi];
+    if (!mask_fb_[slot]) return;
+    if (mask_recorded_[slot]) return; // unchanged (serial, army) slot already rasterized
 
     VkClearValue clear{};
     clear.color = {{0.0f, 0.0f, 0.0f, 0.0f}};
     VkRenderPassBeginInfo begin{};
     begin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     begin.renderPass = mask_pass_;
-    begin.framebuffer = mask_fb_[fi];
+    begin.framebuffer = mask_fb_[slot];
     begin.renderArea = {{0, 0}, {kMaskSize, kMaskSize}};
     begin.clearValueCount = 1;
     begin.pClearValues = &clear;
     vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
 
-    if (!mask_all_fogged_[fi] && circle_count_[fi] > 0 && circle_buf_[fi].buffer) {
+    if (!mask_all_fogged_[slot] && circle_count_[fi] > 0 && circle_buf_[fi].buffer) {
         const VkRect2D area{{0, 0}, {kMaskSize, kMaskSize}};
         vkc::set_area(cmd, area);
         MaskDrawPush push{};
-        push.origin[0] = mask_bounds_[fi][0];
-        push.origin[1] = mask_bounds_[fi][1];
-        push.inv_size[0] = mask_bounds_[fi][2];
-        push.inv_size[1] = mask_bounds_[fi][3];
-        push.aa_pad = mask_aa_pad_[fi];
+        push.origin[0] = mask_bounds_[slot][0];
+        push.origin[1] = mask_bounds_[slot][1];
+        push.inv_size[0] = mask_bounds_[slot][2];
+        push.inv_size[1] = mask_bounds_[slot][3];
+        push.aa_pad = mask_aa_pad_[slot];
 
         vkc::bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, mask_draw_pipeline_);
         vkc::push_constants(cmd, mask_draw_layout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push),
@@ -977,7 +992,7 @@ void VisionRenderer::record_mask(VkCommandBuffer cmd, u32 fi) {
     }
 
     vkCmdEndRenderPass(cmd);
-    mask_recorded_[fi] = true;
+    mask_recorded_[slot] = true;
     ++mask_records_total_;
 }
 
@@ -986,11 +1001,13 @@ void VisionRenderer::render(VkCommandBuffer cmd, const VkRect2D& area, const f32
     if (!drawn_ || fi >= FRAMES_IN_FLIGHT) return;
 
     // 2D R8 mask path (shared from world VisionRenderer or locally recorded).
+    const u32 slot = frame_mask_slot_[fi];
     const bool use_shared = shared_mask_[fi].ready && shared_mask_[fi].ds != VK_NULL_HANDLE;
-    VkDescriptorSet active_ds = use_shared ? shared_mask_[fi].ds : mask_ds_[fi];
-    const auto& active_bounds = use_shared ? shared_mask_[fi].bounds : mask_bounds_[fi];
-    const bool active_all_fogged = use_shared ? shared_mask_[fi].all_fogged : mask_all_fogged_[fi];
-    if ((use_shared || mask_recorded_[fi]) && mask_ortho_pipeline_ && active_ds) {
+    VkDescriptorSet active_ds = use_shared ? shared_mask_[fi].ds : mask_ds_[slot];
+    const auto& active_bounds = use_shared ? shared_mask_[fi].bounds : mask_bounds_[slot];
+    const bool active_all_fogged =
+        use_shared ? shared_mask_[fi].all_fogged : mask_all_fogged_[slot];
+    if ((use_shared || mask_recorded_[slot]) && mask_ortho_pipeline_ && active_ds) {
         OrthoApplyPush push{};
         if (!active_all_fogged) {
             if (!mat4_invert(view_proj, push.inv_view_proj)) return;
@@ -1049,9 +1066,10 @@ void VisionRenderer::render(VkCommandBuffer cmd, const VkRect2D& area, const f32
 void VisionRenderer::render_with_depth(VkCommandBuffer cmd, VkImageView scene_color_view,
                                        u32 target_w, u32 target_h, const VkRect2D& area,
                                        const f32* view_proj, u32 fi) {
-    if (!drawn_ || fi >= FRAMES_IN_FLIGHT || !mask_recorded_[fi] || !depth_apply_pipeline_ ||
-        !depth_apply_pass_ || !depth_ds_[fi] || !scene_color_view || target_w == 0 ||
-        target_h == 0) {
+    if (!drawn_ || fi >= FRAMES_IN_FLIGHT) return;
+    const u32 slot = frame_mask_slot_[fi];
+    if (!mask_recorded_[slot] || !depth_apply_pipeline_ || !depth_apply_pass_ || !depth_ds_[slot] ||
+        !scene_color_view || target_w == 0 || target_h == 0) {
         return;
     }
 
@@ -1076,16 +1094,16 @@ void VisionRenderer::render_with_depth(VkCommandBuffer cmd, VkImageView scene_co
     }
 
     DepthApplyPush push{};
-    if (!mask_all_fogged_[fi]) {
+    if (!mask_all_fogged_[slot]) {
         if (!mat4_invert(view_proj, push.inv_view_proj)) return;
     }
     push.area[0] = static_cast<f32>(area.offset.x);
     push.area[1] = static_cast<f32>(area.offset.y);
     push.area[2] = static_cast<f32>(area.extent.width);
     push.area[3] = static_cast<f32>(area.extent.height);
-    std::memcpy(push.mask_bounds, mask_bounds_[fi].data(), sizeof(push.mask_bounds));
+    std::memcpy(push.mask_bounds, mask_bounds_[slot].data(), sizeof(push.mask_bounds));
     push.fog_alpha = kFogAlpha;
-    push.all_fogged = mask_all_fogged_[fi] ? 1u : 0u;
+    push.all_fogged = mask_all_fogged_[slot] ? 1u : 0u;
 
     VkRenderPassBeginInfo begin{};
     begin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -1097,7 +1115,7 @@ void VisionRenderer::render_with_depth(VkCommandBuffer cmd, VkImageView scene_co
     vkc::set_area(cmd, area);
     vkc::bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, depth_apply_pipeline_);
     vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, depth_apply_layout_, 0, 1,
-                              &depth_ds_[fi], 0, nullptr);
+                              &depth_ds_[slot], 0, nullptr);
     vkc::push_constants(cmd, depth_apply_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push),
                         &push);
     vkc::draw(cmd, 3, 1, 0, 0);
@@ -1162,8 +1180,11 @@ void VisionRenderer::destroy(VkDevice device, VmaAllocator allocator) {
     circle_count_.fill(0);
     mask_recorded_.fill(false);
     mask_all_fogged_.fill(false);
-    mask_serial_.fill(0);
-    mask_army_.fill(-2);
+    frame_mask_slot_.fill(0);
+    active_mask_slot_ = 0;
+    active_serial_ = 0;
+    active_army_ = -2;
+    active_valid_ = false;
     shared_mask_.fill({});
     shared_source_ = nullptr;
     circles_serial_ = 0;

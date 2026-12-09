@@ -32,6 +32,7 @@ struct StateIO;
 namespace osc::sim::path {
 
 class ClusterMap;
+class PathFinder;
 class PathQueue;
 
 /// Hoisted owner invariants for MobileBlockers::unit_blocked_prepared(), kept on the stack
@@ -44,6 +45,7 @@ struct BlockerOwner {
     const std::string* layer = nullptr;
     u8 fp_size_x = 1;
     u8 fp_size_z = 1;
+    f32 size_x = 0.0f;
     bool naval = false;
     bool ignores_structures = false;
     bool upgrading = false;
@@ -51,11 +53,27 @@ struct BlockerOwner {
     u64 formation = 0;
 };
 
-/// Per-run hoisted traversal context (TerrainCapsCache entry + BlockerOwner).
+/// Per-run hoisted traversal context (TerrainCapsCache entry + BlockerOwner + optional
+/// blocker query bounding box for CrossArmyPathSpeculator validation).
 struct TraverseCache {
     const void* caps_entry = nullptr;
     BlockerOwner blocker_owner{};
     bool has_blocker_owner = false;
+    bool track_query_bounds = false;
+    mutable bool queried_blockers = false;
+    mutable i32 q_min_x = 0x7FFFFFFF;
+    mutable i32 q_min_z = 0x7FFFFFFF;
+    mutable i32 q_max_x = -0x7FFFFFFF;
+    mutable i32 q_max_z = -0x7FFFFFFF;
+
+    void note_blocker_cell(i32 x, i32 z, i32 span) const noexcept {
+        if (!track_query_bounds) return;
+        queried_blockers = true;
+        if (x < q_min_x) q_min_x = x;
+        if (z < q_min_z) q_min_z = z;
+        if (x + span > q_max_x) q_max_x = x + span;
+        if (z + span > q_max_z) q_max_z = z + span;
+    }
 };
 
 /// Moho's SOCellPos: a footprint's corner cell.
@@ -113,6 +131,9 @@ public:
     virtual void on_path(bool reached, std::vector<Cell> cells) = 0;
     /// The unit it searches for, by id (0: none); the sync checksum's.
     virtual EntityId owner() const { return {}; }
+    /// This traveler as the (final) PathFinder, or null: lets a search call its tests directly
+    /// instead of through the vtable, several times an expansion.
+    virtual PathFinder* as_path_finder() { return nullptr; }
 
 private:
     friend class PathQueue;
@@ -212,6 +233,9 @@ public:
     /// Expand from `budget`, building the clusters it reads from it too,
     /// until it ends or the budget is spent (Moho's WorkOnce).
     Step run(PathTables& tables, i32& budget);
+    /// Same, optionally recording the union bounding box of cells queried against
+    /// `MobileBlockers` (returns empty rect with x0 >= x1 if none were queried).
+    Step run(PathTables& tables, i32& budget, OccupancyRect* out_blocker_bounds);
     /// Hand `t` the path to the goal or the nearest cell (FinishQuery).
     void finish(bool reached);
 
@@ -232,20 +256,31 @@ private:
 
     u32 find_or_create(Cell c);
     void note_candidate(Cell c, f32 estimate);
-    Step expand(Cell c, ClusterMap& map, i32& budget, const TraverseCache& cache,
-                std::vector<Neighbour>& out);
-    bool collect(Cell c, ClusterMap& map, i32& budget, const TraverseCache& cache,
-                 std::vector<Neighbour>& out);
-    bool add_adjacent(Cell c, const ClusterMap& map, const TraverseCache& cache,
+    template <class T> void relax_neighbour(T& t, u32 cur, f32 cur_cost, Cell to, f32 edge_cost);
+    // The search over a traveler of type T: PathFinder (final, so its tests are direct calls) or
+    // any Traveler through the vtable. Defined and instantiated in path_search.cpp only.
+    template <class T>
+    Step run_impl(T& t, PathTables& tables, i32& budget, OccupancyRect* out_blocker_bounds);
+    template <class T>
+    void expand_adjacent_inline(T& t, u32 cur, f32 cur_cost, Cell c, const ClusterMap& map,
+                                const TraverseCache& cache);
+    template <class T>
+    void expand_cluster_edges_inline(T& t, u32 cur, f32 cur_cost, Cell c, u32 level,
+                                     const ClusterMap& map);
+    template <class T>
+    bool collect_buffered(T& t, Cell c, ClusterMap& map, i32& budget, const TraverseCache& cache,
+                          std::vector<Neighbour>& out);
+    template <class T>
+    bool add_adjacent(T& t, Cell c, const ClusterMap& map, const TraverseCache& cache,
                       std::vector<Neighbour>& out);
-    bool add_cluster_edges(Cell c, u32 level, ClusterMap& map, i32& budget,
+    template <class T>
+    bool add_cluster_edges(T& t, Cell c, u32 level, ClusterMap& map, i32& budget,
                            std::vector<Neighbour>& out);
 
     Traveler* traveler_ = nullptr;
     std::vector<Node> nodes_;
     CellIndex index_; ///< packed cell -> node (lookup only)
     OpenHeap open_;
-    std::vector<Neighbour> neighbours_; ///< reusable scratch for expand()
     Cell closest_;
     f32 closest_distance_ = 0;
     i32 expand_count_ = 0;
@@ -321,6 +356,12 @@ private:
     void push_back_pending(Traveler& t);
     void unlink_pending(Traveler& t);
     void work_serial_step(PathTables& tables, i32& budget, WorkerPool* pool);
+    /// A finished search's expansions into the running average below.
+    void note_search_size(u32 expansions);
+    /// How many searches a parallel batch should start with `budget` left: the average search
+    /// size says how many could finish within it (+1 for the one that runs it out); the rest
+    /// would be thrown away. `limit` when nothing has finished yet.
+    size_t batch_slots(i32 budget, size_t limit) const;
 
     Traveler* head_ = nullptr;
     Traveler* tail_ = nullptr;
@@ -330,14 +371,18 @@ private:
     u64 expansions_done_ = 0;
 };
 
-/// Speculative cross-army parallel runner for SearchType::None (blocker-free) searches.
+/// Speculative cross-army parallel runner for head/in-flight path searches.
 ///
 /// Before `SimState::tick_armies()` loops over armies 0..N-1, call `speculate(...)` to run
-/// eligible armies' in-flight or head SearchType::None searches in parallel across `WorkerPool`.
+/// eligible armies' in-flight or head searches in parallel across `WorkerPool`. When
+/// `allow_blockers` is true, blocker-using searches (`SearchType::Initial`/`Repath`/`Leader`)
+/// are speculated too, recording the union bounding box of cells queried against
+/// `MobileBlockers`; the caller must log any mobile-blocker mutation during `tick_armies()` via
+/// `note_blocker_rect()` or `invalidate_blockers()`.
 /// As the army loop reaches army `index`, call `commit_or_work(...)`: if terrain, occupancy,
-/// queue head/in-flight identity, and traveler input fingerprint all match, the completed or
-/// paused `PathSearch` is move-swapped in O(1) with zero copy and 100% bit-exact parity;
-/// otherwise it falls back seamlessly to `queue.work(...)`.
+/// blocker bounds (when used), queue head/in-flight identity, and traveler input fingerprint
+/// all match, the completed or paused `PathSearch` is move-swapped in O(1) with zero copy and
+/// 100% bit-exact parity; otherwise it falls back seamlessly to `queue.work(...)`.
 class CrossArmyPathSpeculator {
 public:
     struct Request {
@@ -346,19 +391,39 @@ public:
     };
 
     void speculate(PathTables& tables, const OccupancyGrid& grid, std::span<const Request> armies,
-                   WorkerPool* pool);
+                   WorkerPool* pool, bool allow_blockers = false);
+
+    /// Record a localized mobile-blocker mutation covering world XZ `[min_x, max_x] x [min_z,
+    /// max_z]`. Non-finite bounds or > kMaxBlockerRects entries overflow to
+    /// `invalidate_blockers()`.
+    void note_blocker_rect(f32 min_x, f32 min_z, f32 max_x, f32 max_z) noexcept;
+    /// Invalidate all speculated slots that queried `MobileBlockers` (blocker-free slots stay
+    /// valid).
+    void invalidate_blockers() noexcept { blockers_overflowed_ = true; }
 
     void commit_or_work(size_t army_index, PathQueue& queue, PathTables& tables,
                         const OccupancyGrid& grid, i32& budget, WorkerPool* pool);
 
     void reset();
+    bool active() const noexcept { return valid_; }
     u64 hits() const { return hits_; }
     u64 misses() const { return misses_; }
 
 private:
+    static constexpr size_t kMaxBlockerRects = 64;
+    struct BlockerRect {
+        f32 min_x = 0.0f;
+        f32 min_z = 0.0f;
+        f32 max_x = 0.0f;
+        f32 max_z = 0.0f;
+    };
+
+    bool blocker_bounds_mutated(const OccupancyRect& q) const noexcept;
+
     struct Slot {
         bool active = false;
         bool was_inflight = false;
+        bool uses_blockers = false;
         PathQueue* queue = nullptr;
         Traveler* traveler = nullptr;
         EntityId owner_id{};
@@ -367,12 +432,16 @@ private:
         size_t start_nodes = 0;
         i32 start_budget = 0;
         i32 budget_after = 0;
+        OccupancyRect blocker_bounds{};
         PathSearch::Step step = PathSearch::Step::Continue;
         PathSearch search;
     };
 
     std::vector<Slot> slots_;
     std::vector<size_t> active_indices_;
+    BlockerRect blocker_rects_[kMaxBlockerRects]{};
+    size_t blocker_rect_count_ = 0;
+    bool blockers_overflowed_ = false;
     u64 terrain_stamp_ = 0;
     u64 occupancy_stamp_ = 0;
     bool valid_ = false;

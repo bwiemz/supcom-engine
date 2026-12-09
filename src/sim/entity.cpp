@@ -63,24 +63,44 @@ void Entity::update_world_aabb_cache() {
         return;
     }
     const Quaternion& q = orientation_;
-    const Vector3 offset = quat_rotate(q, {s.cx, s.cy, s.cz});
+    const auto reliable = [&q](const Vector3& offset, const Vector3& half) {
+        const f32 len2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+        return std::isfinite(len2) && std::abs(len2 - 1.0f) <= 1e-4f && std::isfinite(offset.x) &&
+               std::isfinite(offset.y) && std::isfinite(offset.z) && std::isfinite(half.x) &&
+               std::isfinite(half.y) && std::isfinite(half.z) && half.x >= 0.0f && half.y >= 0.0f &&
+               half.z >= 0.0f;
+    };
+    // The quaternion's products once (QuatBasis, quat_rotate's very operations): with every
+    // value finite its rotate_x/y/z differ from quat_rotate's only in zeros' signs, which the
+    // abs() below drops.
+    const QuatBasis qb(q);
+    Vector3 offset = qb.rotate({s.cx, s.cy, s.cz});
     Vector3 half{s.sx, s.sx, s.sx};
     if (s.type == CollisionShapeType::BOX) {
+        const Vector3 ax = qb.rotate_x(s.sx);
+        const Vector3 ay = qb.rotate_y(s.sy);
+        const Vector3 az = qb.rotate_z(s.sz);
+        half = {std::abs(ax.x) + std::abs(ay.x) + std::abs(az.x),
+                std::abs(ax.y) + std::abs(ay.y) + std::abs(az.y),
+                std::abs(ax.z) + std::abs(ay.z) + std::abs(az.z)};
+    }
+    bool ok = reliable(offset, half);
+    if (!ok && s.type == CollisionShapeType::BOX) {
+        // A broken orientation or shape (an infinity, a NaN): the four full rotations, so even
+        // the unreliable values are bit for bit what they always were.
+        offset = quat_rotate(q, {s.cx, s.cy, s.cz});
         const Vector3 ax = quat_rotate(q, {s.sx, 0.0f, 0.0f});
         const Vector3 ay = quat_rotate(q, {0.0f, s.sy, 0.0f});
         const Vector3 az = quat_rotate(q, {0.0f, 0.0f, s.sz});
         half = {std::abs(ax.x) + std::abs(ay.x) + std::abs(az.x),
                 std::abs(ax.y) + std::abs(ay.y) + std::abs(az.y),
                 std::abs(ax.z) + std::abs(ay.z) + std::abs(az.z)};
+        ok = reliable(offset, half);
     }
     aabb_center_offset_ = offset;
     aabb_half_extents_ = half;
     aabb_cache_valid_ = true;
-    const f32 len2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
-    aabb_y_reliable_ = std::isfinite(len2) && std::abs(len2 - 1.0f) <= 1e-4f &&
-                       std::isfinite(offset.x) && std::isfinite(offset.y) &&
-                       std::isfinite(offset.z) && std::isfinite(half.x) && std::isfinite(half.y) &&
-                       std::isfinite(half.z) && half.x >= 0.0f && half.y >= 0.0f && half.z >= 0.0f;
+    aabb_y_reliable_ = ok;
 }
 
 void Entity::set_do_not_target(bool b) {

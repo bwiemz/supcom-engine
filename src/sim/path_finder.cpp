@@ -131,7 +131,9 @@ bool PathFinder::should_search_rect(const OccupancyRect& r) const {
 }
 
 void PathFinder::prepare_traverse_cache(const PathTables& tables, TraverseCache& out) const {
+    const bool track = out.track_query_bounds;
     out = {};
+    out.track_query_bounds = track;
     if (has_occupancy_mask_ && world_.terrain) {
         out.caps_entry = tables.caps_cache().find_entry(footprint_, *world_.terrain);
     }
@@ -153,6 +155,7 @@ bool PathFinder::can_traverse_fast(Cell c, const TraverseCache& cache) const {
     }
     // A first search never minds mobile units; a leader's minds them all.
     if (type_ == SearchType::None || !world_.blockers) return true;
+    cache.note_blocker_cell(c.x, c.z, max_span_);
     const i32 mode = type_ == SearchType::Leader ? 2 : 1;
     if (cache.has_blocker_owner) {
         return !world_.blockers->unit_blocked_prepared(cache.blocker_owner, c, mode);
@@ -220,6 +223,11 @@ u64 PathFinder::spec_fingerprint() const {
     f.mix(pack_cell(anchor_));
     f.mix(history_.size());
     for (const OccupancyRect& r : history_) mix_rect(f, r);
+    if (uses_blockers()) {
+        f.mix(reinterpret_cast<uintptr_t>(world_.blockers));
+        f.mix(world_.owner.key());
+        f.mix(world_.blockers->owner_fingerprint(world_.owner));
+    }
     return f.h;
 }
 

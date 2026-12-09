@@ -11,6 +11,7 @@
 
 #include <vulkan/vulkan.h>
 
+#include <array>
 #include <functional>
 #include <optional>
 #include <string>
@@ -184,6 +185,10 @@ private:
     VkDescriptorSet resolve_control_texture(const ui::UIControl* ctrl, const std::string& path,
                                             TextureCache& tex_cache);
 
+    /// Epoch-guarded UIControl* -> 6-slot 8-piece border descriptor lookup.
+    std::array<VkDescriptorSet, 6> resolve_border_textures(const ui::UIControl* ctrl,
+                                                           TextureCache& tex_cache);
+
     VmaAllocator allocator_ = VK_NULL_HANDLE;
     AllocatedBuffer instance_buf_[FRAMES_IN_FLIGHT] = {};
     void* instance_mapped_[FRAMES_IN_FLIGHT] = {};
@@ -233,7 +238,13 @@ private:
         VkDescriptorSet ds = VK_NULL_HANDLE;
         u32 last_seen_frame = 0;
     };
+    struct CachedBorderTex {
+        std::array<std::string, 6> paths;
+        std::array<VkDescriptorSet, 6> ds{};
+        u32 last_seen_frame = 0;
+    };
     std::unordered_map<const ui::UIControl*, CachedControlTex> ctrl_tex_cache_;
+    std::unordered_map<const ui::UIControl*, CachedBorderTex> border_tex_cache_;
     const TextureCache* ctrl_tex_owner_ = nullptr;
     u64 ctrl_tex_epoch_ = 0;
     u32 ctrl_tex_frame_ = 0;

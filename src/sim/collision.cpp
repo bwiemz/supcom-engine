@@ -138,66 +138,6 @@ std::optional<f32> segment_enters(const CollisionShape& shape, const Vector3& po
     return enter;
 }
 
-namespace {
-
-/// Precomputed quaternion products matching `quat_rotate()` (`entity.hpp`) operation-for-operation
-/// so fused bounds/OBB transforms are 0-ULP bit-identical while computing products once instead
-/// of 4x-8x per candidate.
-struct QuatBasis {
-    f32 m00, m01, m02; // (t8+t10), (t6-t4), (t3+t7)
-    f32 m10, m11, m12; // (t4+t6), (t5+t10), (t9-t2)
-    f32 m20, m21, m22; // (t7-t3), (t2+t9), (t5+t8)
-
-    explicit QuatBasis(const Quaternion& q) {
-        const f32 t2 = q.w * q.x;
-        const f32 t3 = q.w * q.y;
-        const f32 t4 = q.w * q.z;
-        const f32 t5 = -q.x * q.x;
-        const f32 t6 = q.x * q.y;
-        const f32 t7 = q.x * q.z;
-        const f32 t8 = -q.y * q.y;
-        const f32 t9 = q.y * q.z;
-        const f32 t10 = -q.z * q.z;
-        m00 = t8 + t10;
-        m01 = t6 - t4;
-        m02 = t3 + t7;
-        m10 = t4 + t6;
-        m11 = t5 + t10;
-        m12 = t9 - t2;
-        m20 = t7 - t3;
-        m21 = t2 + t9;
-        m22 = t5 + t8;
-    }
-
-    Vector3 rotate(const Vector3& v) const {
-        return {
-            2.0f * (m00 * v.x + m01 * v.y + m02 * v.z) + v.x,
-            2.0f * (m10 * v.x + m11 * v.y + m12 * v.z) + v.y,
-            2.0f * (m20 * v.x + m21 * v.y + m22 * v.z) + v.z,
-        };
-    }
-
-    /// Exact match to `quat_rotate(q, {sx, 0, 0})`, `{0, sy, 0}`, `{0, 0, sz}`.
-    /// Zero lanes keep `+ 0.0f` so IEEE-754 `-0.0f` canonicalizes to `+0.0f` identically to
-    /// `quat_rotate()` (e.g., `dmath::atan2(±0.0f, -1.0f)` in `Prop::whack`).
-    Vector3 rotate_x(f32 sx) const {
-        return {2.0f * (m00 * sx) + sx, 2.0f * (m10 * sx) + 0.0f, 2.0f * (m20 * sx) + 0.0f};
-    }
-    Vector3 rotate_y(f32 sy) const {
-        return {2.0f * (m01 * sy) + 0.0f, 2.0f * (m11 * sy) + sy, 2.0f * (m21 * sy) + 0.0f};
-    }
-    Vector3 rotate_z(f32 sz) const {
-        return {2.0f * (m02 * sz) + 0.0f, 2.0f * (m12 * sz) + 0.0f, 2.0f * (m22 * sz) + sz};
-    }
-
-    /// Exact match to `quat_rotate(q, {1, 0, 0})`, `{0, 1, 0}`, `{0, 0, 1}`.
-    Vector3 axis_x() const { return {2.0f * m00 + 1.0f, 2.0f * m10 + 0.0f, 2.0f * m20 + 0.0f}; }
-    Vector3 axis_y() const { return {2.0f * m01 + 0.0f, 2.0f * m11 + 1.0f, 2.0f * m21 + 0.0f}; }
-    Vector3 axis_z() const { return {2.0f * m02 + 0.0f, 2.0f * m12 + 0.0f, 2.0f * m22 + 1.0f}; }
-};
-
-} // namespace
-
 Vector3 collision_centre(const Entity& e) {
     const CollisionShape& s = e.collision_shape();
     const Vector3& p = e.position();

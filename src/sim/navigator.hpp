@@ -7,6 +7,7 @@
 #include "sim/prepare_move.hpp"
 
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -79,6 +80,10 @@ public:
 
     /// Internal helpers for `navigate_units_parallel()` (strictly single-unit state).
     bool moho_pending() const { return moho_pending_; }
+    /// Whether `pos` differs from where the unit was at its last navigate (NavUnit::moved).
+    bool moved_since_navigate(const Vector3& pos) const {
+        return pos.x != last_pos_.x || pos.y != last_pos_.y || pos.z != last_pos_.z;
+    }
     struct ParallelNavResult {
         bool need_queue = false;
         bool has_path = false;
@@ -246,84 +251,77 @@ private:
                        const Vector3& current_pos, const std::string& layer, f32 draft,
                        bool amphibious);
 
-    SimState* sim_ = nullptr;
-    Vector3 goal_;
-    Status status_ = Status::Idle;
-    bool ended_ = false;
-    bool speed_through_goal_ = false;
-    Vector3 air_hold_{};
-    bool air_hold_set_ = false;
-    std::vector<Vector3> waypoints_;
-    size_t waypoint_index_ = 0;
-    // Progress toward the goal, for arriving in a crowd (see CROWD_TICKS).
-    f32 best_dist_ = 1e30f;
-    int stalled_ = 0;
-
-    // Steering (M203c).
-    Collision collision_;
-    i32 next_check_ = 0;
-    bool sidestep_ = false;     ///< a sidestep point is on the path
-    size_t sidestep_index_ = 0; ///< its index; passed, the sidestep is done
-    int hold_ticks_ = 0;        ///< stopping, then this many ticks still
-    EntityId held_for_{};       ///< the unit it stops for
-
     /// Moho's spline states (faf-re CAiPathSpline::Generate's PPS_7, PPS_4, PPS_5,
     /// PPS_6 and PPS_3): backing up, for a unit that doesn't rotate on the spot,
     /// and braking to stop on its goal.
     enum class Gear : u8 { Forward, BrakeForward, Reverse, BrakeReverse, Stop };
-    Gear gear_ = Gear::Forward;
-    bool backup_ = false; ///< reversing tail first to a goal close behind (doBackup)
-    /// The waypoint its gear was chosen for; a new one, or a new move, chooses again.
-    Vector3 gear_target_{};
-    bool gear_fresh_ = true;
     /// A sidestep point is reached, not passed near.
     static constexpr f32 SIDESTEP_TOLERANCE = 0.25f;
+    static constexpr f32 ARRIVAL_TOLERANCE = 0.5f;
+    static constexpr f32 WAYPOINT_TOLERANCE = 1.5f;
 
-    // Moho pathing (roadmap item 4c-2c).
+    // 8-byte aligned sub-objects and handles first to eliminate internal alignment padding.
+    SimState* sim_ = nullptr;
     path::PathNavigator moho_;
-    bool moho_pending_ = false; ///< a goal set, taken up by the next navigate()
-    bool moho_active_ = false;  ///< following moho_
-    // Moho's spline (docs/plans/2026-10-22-moho-spline-port-design.md).
     path::Spline spline_;
-    bool has_spline_ = false;       ///< Moho's mPath
-    bool waypoint_refresh_ = false; ///< mNeedsWaypointRefresh
-    Vector3 steer_dest_{};          ///< mDestination
-    bool steer_dest_set_ = false;
+    std::vector<Vector3> waypoints_;
+    std::string moho_layer_;
+    std::unique_ptr<PrepareMoveMemo> prepare_memo_;
+    size_t waypoint_index_ = 0;
+    size_t sidestep_index_ = 0; ///< its index; passed, the sidestep is done
+    Collision collision_;
+    EntityId held_for_{}; ///< the unit it stops for
+
+    // 4-byte aligned vectors / scalars.
+    Vector3 goal_;
+    Vector3 air_hold_{};
+    Vector3 gear_target_{};
+    Vector3 steer_dest_{};     ///< mDestination
     Vector3 avoid_target_{};   ///< mCollisionAvoidTarget
     path::Node motion_node_{}; ///< CUnitMotion's mNextWaypoint
+    Vector3 last_pos_{};       ///< where it was last update (Moho's last transform)
+    Vector3 failed_goal_;
+    Vector3 failed_from_;
+    OccupancyRect moho_square_{};
+    path::Cell moho_waypoint_cell_{-32768, -32768};
+    f32 best_dist_ = 1e30f;
+    f32 moho_draft_ = 0;
+    int stalled_ = 0;
+    i32 next_check_ = 0;
+    int hold_ticks_ = 0; ///< stopping, then this many ticks still
+    int suppressed_requests_ = 0;
+
+    // 1-byte flags/enums packed contiguously at the tail.
+    Status status_ = Status::Idle;
+    Gear gear_ = Gear::Forward;
+    bool ended_ = false;
+    bool speed_through_goal_ = false;
+    bool air_hold_set_ = false;
+    bool sidestep_ = false;         ///< a sidestep point is on the path
+    bool backup_ = false;           ///< reversing tail first to a goal close behind (doBackup)
+    bool gear_fresh_ = true;        ///< waypoint its gear was chosen for
+    bool moho_pending_ = false;     ///< a goal set, taken up by the next navigate()
+    bool moho_active_ = false;      ///< following moho_
+    bool has_spline_ = false;       ///< Moho's mPath
+    bool waypoint_refresh_ = false; ///< mNeedsWaypointRefresh
+    bool steer_dest_set_ = false;
     bool motion_node_set_ = false;
     bool drove_moho_ = false;
     bool motion_node_stops_ = false;
-    bool steer_paused_ = false; ///< mPausedForStateTransition
-    /// Its target is outside the goal: driven through at speed, not stopped
-    /// on (Moho's IAiSteering::UseTopSpeed).
-    bool through_target_ = false;
-    /// The target cell its waypoint was last set from.
-    path::Cell moho_waypoint_cell_{-32768, -32768};
-    Vector3 last_pos_{}; ///< where it was last update (Moho's last transform)
-    // What a goal was set with, for the grid pathfinder should the unit
-    // have no footprint class.
-    std::string moho_layer_;
-    f32 moho_draft_ = 0;
+    bool steer_paused_ = false;   ///< mPausedForStateTransition
+    bool through_target_ = false; ///< Moho's IAiSteering::UseTopSpeed
     bool moho_amphibious_ = false;
-    OccupancyRect moho_square_{};
     bool moho_square_set_ = false;
-    /// Fallback per-unit prepare_move search cache, allocated lazily only when navigate()
-    /// is called without a shared PrepareMoveCache.
-    std::unique_ptr<PrepareMoveMemo> prepare_memo_;
-
-    // Memo of the last outright path failure (see FAILED_PATH_RETRY_CALLS).
     bool has_failed_request_ = false;
-    Vector3 failed_goal_;
-    Vector3 failed_from_;
-    int suppressed_requests_ = 0;
-    static constexpr f32 ARRIVAL_TOLERANCE = 0.5f;
-    static constexpr f32 WAYPOINT_TOLERANCE = 1.5f;
 };
 
 /// 3-phase parallel `SimState::navigate_units()` helper (bit-exact to serial `Navigator::navigate`
 /// in canonical `ids` order; `pool == nullptr` forces strictly serial execution).
 void navigate_units_parallel(SimState& sim, const std::vector<EntityId>& ids,
                              PrepareMoveCache& cache, WorkerPool* pool);
+/// The same over units already resolved (in canonical order; null or destroyed ones skipped),
+/// sparing a registry lookup per unit.
+void navigate_units_parallel(SimState& sim, std::span<Unit* const> units, PrepareMoveCache& cache,
+                             WorkerPool* pool);
 
 } // namespace osc::sim

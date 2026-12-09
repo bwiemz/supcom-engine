@@ -1212,3 +1212,109 @@ TEST_CASE("Wave 5 hot sim bindings: cached GetBlueprint, CreateProjectile, Damag
     CHECK_FALSE(sim.sound_requests()[0].underwater);
     (void)u2;
 }
+
+TEST_CASE("CreateUnitHPR caches post-beat-1 unit classes, fuses stock weapon creation, and honors "
+          "modded GetWeapon overrides",
+          "[lua]") {
+    LuaState state;
+    lua_State* L = state.raw();
+    osc::blueprints::BlueprintStore store(L);
+    osc::sim::SimState sim(L, &store);
+    osc::lua::register_moho_bindings(state, sim);
+    osc::lua::register_sim_bindings(state, sim);
+    sim.add_army("ARMY_1", "ARMY_1");
+
+    REQUIRE(state
+                .do_string(R"(
+        _bp_stock = {
+            BlueprintId = 'uel_stock',
+            Defense = { MaxHealth = 100 },
+            Weapon = { { Label = 'MainGun', Damage = 10, MaxRadius = 20, RateOfFire = 1 } },
+        }
+        _bp_mod = {
+            BlueprintId = 'uel_mod',
+            Defense = { MaxHealth = 100 },
+            Weapon = { { Label = 'ModGun', Damage = 10, MaxRadius = 20, RateOfFire = 1 } },
+        }
+    )")
+                .ok());
+    lua_getglobal(L, "_bp_stock");
+    store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+    lua_pop(L, 1);
+    lua_getglobal(L, "_bp_mod");
+    store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+    lua_pop(L, 1);
+    store.expose_to_lua(L);
+
+    // Build stock and modded unit classes in __osc_unit_script_classes.
+    REQUIRE(state
+                .do_string(R"(
+        stock_weapon_oncreate = 0
+        mod_gwc_calls = 0
+        mod_gw_calls = 0
+        mod_weapon_oncreate = 0
+
+        StockWeaponCls = {}
+        StockWeaponCls.__index = StockWeaponCls
+        function StockWeaponCls:OnCreate() stock_weapon_oncreate = stock_weapon_oncreate + 1 end
+
+        StockUnitCls = setmetatable({}, {
+            __index = function(_, k)
+                local v = moho.unit_methods[k]
+                if v ~= nil then return v end
+                return moho.entity_methods[k]
+            end,
+        })
+        StockUnitCls.__index = StockUnitCls
+        function StockUnitCls:GetWeaponClass(label) return StockWeaponCls end
+
+        ModUnitCls = setmetatable({}, { __index = moho.unit_methods })
+        ModUnitCls.__index = ModUnitCls
+        function ModUnitCls:GetWeaponCount()
+            mod_gwc_calls = mod_gwc_calls + 1
+            return 1
+        end
+        function ModUnitCls:GetWeapon(idx)
+            mod_gw_calls = mod_gw_calls + 1
+            return { OnCreate = function() mod_weapon_oncreate = mod_weapon_oncreate + 1 end }
+        end
+    )")
+                .ok());
+
+    lua_pushstring(L, "__osc_unit_script_classes");
+    lua_newtable(L);
+    lua_pushstring(L, "uel_stock");
+    lua_getglobal(L, "StockUnitCls");
+    lua_rawset(L, -3);
+    lua_pushstring(L, "uel_mod");
+    lua_getglobal(L, "ModUnitCls");
+    lua_rawset(L, -3);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+
+    // Advance past beat 1 so UnitClassRefCache activates.
+    sim.tick();
+    sim.tick();
+    REQUIRE(sim.beat_count() >= 1);
+
+    const auto res = state.do_string(R"(
+        local s1 = CreateUnitHPR('uel_stock', 1, 10, 0, 10, 0, 0, 0)
+        local s2 = CreateUnitHPR('uel_stock', 1, 15, 0, 10, 0, 0, 0)
+        assert(s1 ~= nil and s2 ~= nil)
+        assert(s1.UnitId == 'uel_stock' and s2.UnitId == 'uel_stock')
+        assert(s1.Layer == 'Land' and s1:GetCurrentLayer() == 'Land')
+        assert(stock_weapon_oncreate == 2)
+        assert(s1:GetWeapon(1).Label == 'MainGun' and s1:GetWeapon(1).unit == s1)
+
+        -- SetAmbientSound nil fast-exit and active set/clear
+        s1:SetAmbientSound(nil, nil)
+        s1:SetAmbientSound({ Bank = 'B', Cue = 'C', LodCutoff = 'L' }, nil)
+        s1:SetAmbientSound(nil, nil)
+
+        -- Modded unit overriding GetWeaponCount/GetWeapon must bypass C++ weapon fast path
+        local m1 = CreateUnitHPR('uel_mod', 1, 20, 0, 10, 0, 0, 0)
+        assert(m1 ~= nil)
+        assert(mod_gwc_calls == 1 and mod_gw_calls == 1 and mod_weapon_oncreate == 1)
+    )");
+    INFO((res.ok() ? std::string() : res.error().message));
+    REQUIRE(res.ok());
+}

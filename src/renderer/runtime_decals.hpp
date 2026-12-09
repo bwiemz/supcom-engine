@@ -1,13 +1,14 @@
 #pragma once
 
 #include "core/types.hpp"
+#include "renderer/effect_slots.hpp"
 #include "map/terrain.hpp"
 
 #include <array>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace osc::sim {
@@ -42,6 +43,10 @@ public:
         u32 remove_tick = 0; ///< fades once the tick passes it; 0: never
         bool live = true;    ///< still in the sim and seen (not removed)
         u32 fidelity = 1;    ///< its fidelity: 0 draws at graphics fidelity 0 too (M212h)
+        /// Faded to nothing: a tombstone kept in place (so every index into
+        /// decals()/splats() stays valid) until the list is compacted, once
+        /// a quarter of it is dead. Never drawn.
+        bool expired = false;
         /// A splat's corners on the terrain (CWldSplat::UpdateVertices) and
         /// its bounds, worked out the first frame it is drawn: it never
         /// moves, nor does the terrain under it (FlattenMapRect is a no-op;
@@ -66,48 +71,91 @@ public:
     void update(const sim::WorldSnapshot& snap, i32 focus_army);
     void clear();
 
-    /// The decals (not splats), in the order they came.
+    /// The decals (not splats), in the order they came; expired tombstones
+    /// stay in place until compaction.
     const std::vector<Decal>& decals() const { return decals_; }
-    /// The splats, in the order they came.
+    /// The splats, in the order they came (tombstones as decals()).
     const std::vector<Decal>& splats() const { return splats_; }
-    /// Changes whenever a decal (not a splat) comes or goes, so the
-    /// renderer knows to gather their triangles again.
+    /// Changes whenever a decal (not a splat) comes or the list is
+    /// compacted, so the renderer knows to gather their triangles again.
     u32 generation() const { return generation_; }
-    /// Changes whenever a splat comes or goes, so the renderer knows to
-    /// update its splat spatial grid.
+    /// Changes only when decals are compacted away or cleared: between two
+    /// equal values decals() only grew at its tail.
+    u32 decal_erase_generation() const { return decal_erase_generation_; }
+    /// Changes whenever a splat comes or the list is compacted.
     u32 splat_generation() const { return splat_generation_; }
-    /// Changes only when splats are erased or cleared (not on append-only growth).
+    /// Changes only when splats are compacted away or cleared (not on
+    /// append-only growth).
     u32 splat_erase_generation() const { return splat_erase_generation_; }
-    /// Largest cutoff LOD among live decals / splats (for O(1) strategic bypass).
-    f32 max_decal_cutoff_lod() const { return max_decal_cutoff_lod_; }
-    f32 max_splat_cutoff_lod() const { return max_splat_cutoff_lod_; }
+    /// Tombstones in decals() / splats() awaiting compaction.
+    size_t dead_decals() const { return dead_decals_; }
+    size_t dead_splats() const { return dead_splats_; }
+
+    /// Conservative bounds over every entry of a list (tombstones too) for
+    /// the renderer's strategic-zoom bypass before it syncs its grids: the
+    /// XZ box of their LOD points (a decal's footprint middle, a splat's
+    /// first corner) and the largest effective cutoff (one <= 0 never cuts
+    /// off: infinity). Only grow until the list is compacted.
+    struct LodBounds {
+        bool any = false;
+        f32 min_x = 0.0f, min_z = 0.0f, max_x = 0.0f, max_z = 0.0f;
+        f32 max_cutoff = 0.0f;
+        void add(f32 x, f32 z, f32 cutoff);
+    };
+    const LodBounds& decal_lod_bounds() const { return decal_bounds_; }
+    const LodBounds& splat_lod_bounds() const { return splat_bounds_; }
+
+    /// A list is compacted once dead * kCompactDenominator >= its size.
+    static constexpr size_t kCompactDenominator = 4;
 
 private:
-    void add_spec(u32 id, const sim::DecalSpec& spec);
+    /// Where a taken effect's entry is: kSplatBit | an index into splats_,
+    /// an index into decals_, or none (dropped for an unknown type, or
+    /// faded away while the effect lives on); and the full pass that last
+    /// saw it.
+    static constexpr u32 kNoSlot = ~0u;
+    static constexpr u32 kSplatBit = 0x80000000u;
+    struct Taken {
+        u32 slot = kNoSlot;
+        u32 stamp = 0;
+    };
+
+    /// Adds a decal or splat; its slot (Taken's encoding), or none when
+    /// its type is unknown.
+    u32 add_spec(u32 id, const sim::DecalSpec& spec);
+    /// Marks the entry at `slot` removed (no longer live): it fades from now.
+    void mark_removed(u32 slot);
+    /// Grows `bounds` by `d`'s LOD point and cutoff.
+    static void add_lod_point(const Decal& d, LodBounds& bounds);
     void fade(u32 tick);
-    void recompute_decal_max_lod();
-    void recompute_splat_max_lod();
+    void compact(bool splats);
 
     std::vector<Decal> decals_;
     std::vector<Decal> splats_;
+    /// Indices of the entries (not yet expired) with a removal tick: the
+    /// only ones a fade can touch.
+    std::vector<u32> timed_decals_;
+    std::vector<u32> timed_splats_;
+    size_t dead_decals_ = 0;
+    size_t dead_splats_ = 0;
     /// The effects taken (added, or dropped for an unknown type) and live:
     /// those the last update saw.
-    std::unordered_set<u32> taken_;
-    std::unordered_set<u32> next_taken_;
+    FlatIdMap<Taken> taken_;
+    u32 merge_stamp_ = 0;
     std::vector<u32> prev_tombstones_;
     std::vector<u32> prev_unsettled_seen_;
     std::vector<u32> cur_unsettled_seen_;
     std::vector<u32> new_tombstones_;
-    std::vector<u32> removed_scratch_;
     u64 last_table_gen_ = 0;
     bool split_active_ = false;
     std::optional<u32> last_tick_;
     i32 last_focus_ = -1;
     u32 generation_ = 0;
+    u32 decal_erase_generation_ = 0;
     u32 splat_generation_ = 0;
     u32 splat_erase_generation_ = 0;
-    f32 max_decal_cutoff_lod_ = 0.0f;
-    f32 max_splat_cutoff_lod_ = 0.0f;
+    LodBounds decal_bounds_;
+    LodBounds splat_bounds_;
     u32 earliest_decal_fade_tick_ = ~0u;
     u32 earliest_splat_fade_tick_ = ~0u;
 };

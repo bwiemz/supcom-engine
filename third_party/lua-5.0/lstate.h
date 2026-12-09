@@ -169,6 +169,7 @@ typedef struct global_State {
   lua_ParallelForFn parallel_for;
   void *parallel_ud;
   int parallel_workers;
+  void *gc_par_scratch;  /* reusable parallel mark/weak-clear scratch buffers */
   Mbuffer buff;  /* temporary buffer for string concatentation */
   lu_mem GCthreshold;
   lu_mem nblocks;  /* number of `bytes' currently allocated */

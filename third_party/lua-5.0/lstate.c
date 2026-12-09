@@ -161,6 +161,7 @@ static void drain_thread_pools (global_State *g) {
     free(g->index_cache);
     g->index_cache = NULL;
   }
+  luaC_freeparscratch(g);
 }
 
 
@@ -203,6 +204,7 @@ static void f_luaopen (lua_State *L, void *ud) {
   g->parallel_for = NULL;
   g->parallel_ud = NULL;
   g->parallel_workers = 0;
+  g->gc_par_scratch = NULL;
   memset(g->mt, 0, sizeof(g->mt));  /* LuaPlus: init per-type metatables */
   g->hostdata = NULL;
   memset(g->hostkey, 0, sizeof(g->hostkey));

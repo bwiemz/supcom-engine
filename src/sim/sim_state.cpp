@@ -56,6 +56,7 @@ extern "C" {
 #include <map>
 #include <unordered_set>
 #include <optional>
+#include <span>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -123,19 +124,53 @@ SimState* SimState::from_registry(const EntityRegistry* reg) {
     return it != g_registry_to_sim.end() ? it->second : nullptr;
 }
 
+void SimState::note_path_blocker_entity(const Entity& entity) noexcept {
+    if (!path_speculator_.active() || !entity.is_unit()) return;
+    Vector3 bmin{};
+    Vector3 bmax{};
+    if (!entity.cached_world_aabb(bmin, bmax) || !std::isfinite(bmin.x) || !std::isfinite(bmin.z) ||
+        !std::isfinite(bmax.x) || !std::isfinite(bmax.z)) {
+        path_speculator_.invalidate_blockers();
+        return;
+    }
+    f32 min_x = bmin.x - 1.0f;
+    f32 min_z = bmin.z - 1.0f;
+    f32 max_x = bmax.x + 1.0f;
+    f32 max_z = bmax.z + 1.0f;
+    const Vector3& lp = entity.last_position();
+    const Vector3& p = entity.position();
+    if (lp.x != p.x || lp.z != p.z) {
+        const f32 r = entity.shape_reach() + 1.0f;
+        if (!std::isfinite(lp.x) || !std::isfinite(lp.z) || !std::isfinite(r)) {
+            path_speculator_.invalidate_blockers();
+            return;
+        }
+        min_x = std::min(min_x, lp.x - r);
+        min_z = std::min(min_z, lp.z - r);
+        max_x = std::max(max_x, lp.x + r);
+        max_z = std::max(max_z, lp.z + r);
+    }
+    path_speculator_.note_blocker_rect(min_x, min_z, max_x, max_z);
+}
+
 void SimState::on_entity_registered(Entity& entity) {
     if (entity.is_unit()) {
         ++target_world_epoch_;
-        ++proj_world_epoch_;
+        note_proj_collider_changed(entity);
         ++intel_world_epoch_;
+        ++order_work_epoch_;
+        ++unit_step_world_epoch_;
         units_by_army_dirty_ = true;
         raised_platforms_grid_dirty_ = true;
+        note_path_blocker_entity(entity);
     } else if (entity.is_shield()) {
-        ++proj_world_epoch_;
+        note_proj_collider_changed(entity);
         shield_entities_dirty_ = true;
-    } else if (!entity.is_prop()) {
+    } else if (entity.is_prop()) {
+        ++order_work_epoch_;
+    } else {
         if (entity.collision_shape().type != CollisionShapeType::NONE) {
-            ++proj_world_epoch_;
+            note_proj_collider_changed(entity);
         }
     }
 }
@@ -143,16 +178,21 @@ void SimState::on_entity_registered(Entity& entity) {
 void SimState::on_entity_unlinking(Entity& entity) {
     if (entity.is_unit()) {
         ++target_world_epoch_;
-        ++proj_world_epoch_;
+        note_proj_collider_removed(entity.entity_id());
         ++intel_world_epoch_;
+        ++order_work_epoch_;
+        ++unit_step_world_epoch_;
         units_by_army_dirty_ = true;
         raised_platforms_grid_dirty_ = true;
+        note_path_blocker_entity(entity);
     } else if (entity.is_shield()) {
-        ++proj_world_epoch_;
+        note_proj_collider_removed(entity.entity_id());
         shield_entities_dirty_ = true;
-    } else if (!entity.is_prop()) {
+    } else if (entity.is_prop()) {
+        ++order_work_epoch_;
+    } else {
         if (entity.collision_shape().type != CollisionShapeType::NONE) {
-            ++proj_world_epoch_;
+            note_proj_collider_removed(entity.entity_id());
         }
     }
 }
@@ -160,16 +200,21 @@ void SimState::on_entity_unlinking(Entity& entity) {
 void SimState::on_entity_destroyed_flag(Entity& entity) {
     if (entity.is_unit()) {
         ++target_world_epoch_;
-        ++proj_world_epoch_;
+        note_proj_collider_removed(entity.entity_id());
         ++intel_world_epoch_;
+        ++order_work_epoch_;
+        ++unit_step_world_epoch_;
         units_by_army_dirty_ = true;
         raised_platforms_grid_dirty_ = true;
+        note_path_blocker_entity(entity);
     } else if (entity.is_shield()) {
-        ++proj_world_epoch_;
+        note_proj_collider_removed(entity.entity_id());
         shield_entities_dirty_ = true;
-    } else if (!entity.is_prop()) {
+    } else if (entity.is_prop()) {
+        ++order_work_epoch_;
+    } else {
         if (entity.collision_shape().type != CollisionShapeType::NONE) {
-            ++proj_world_epoch_;
+            note_proj_collider_removed(entity.entity_id());
         }
     }
 }
@@ -177,14 +222,16 @@ void SimState::on_entity_destroyed_flag(Entity& entity) {
 void SimState::on_entity_army_changed(Entity& entity) {
     if (entity.is_unit()) {
         ++target_world_epoch_;
-        ++proj_world_epoch_;
+        note_proj_collider_changed(entity);
         ++intel_world_epoch_;
+        ++unit_step_world_epoch_;
         units_by_army_dirty_ = true;
+        if (path_speculator_.active()) path_speculator_.invalidate_blockers();
     } else if (entity.is_shield()) {
-        ++proj_world_epoch_;
+        note_proj_collider_changed(entity);
     } else if (!entity.is_prop()) {
         if (entity.collision_shape().type != CollisionShapeType::NONE) {
-            ++proj_world_epoch_;
+            note_proj_collider_changed(entity);
         }
     }
 }
@@ -192,24 +239,32 @@ void SimState::on_entity_army_changed(Entity& entity) {
 void SimState::on_entity_shape_changed(Entity& entity) {
     if (entity.is_unit()) {
         ++target_world_epoch_;
-        ++proj_world_epoch_;
+        note_proj_collider_changed(entity);
+        ++unit_step_world_epoch_;
         raised_platforms_grid_dirty_ = true;
+        if (path_speculator_.active()) path_speculator_.invalidate_blockers();
     } else if (!entity.is_prop()) {
-        ++proj_world_epoch_;
+        note_proj_collider_changed(entity);
+    } else {
+        ++order_work_epoch_;
     }
 }
 
 void SimState::on_entity_coords_advanced(Entity& entity) {
     if (entity.is_unit()) {
         ++target_world_epoch_;
-        ++proj_world_epoch_;
+        note_proj_collider_changed(entity);
         ++intel_world_epoch_;
+        ++unit_step_world_epoch_;
         raised_platforms_grid_dirty_ = true;
+        note_path_blocker_entity(entity);
     } else if (entity.is_shield()) {
-        ++proj_world_epoch_;
-    } else if (!entity.is_prop()) {
+        note_proj_collider_changed(entity);
+    } else if (entity.is_prop()) {
+        ++order_work_epoch_;
+    } else {
         if (entity.collision_shape().type != CollisionShapeType::NONE) {
-            ++proj_world_epoch_;
+            note_proj_collider_changed(entity);
         }
     }
 }
@@ -327,6 +382,9 @@ OccupancyRect SimState::move_bounds(i32 army, bool whole_map_if_allowed) {
 
 u8 SimState::footprint_fits_at(const blueprints::Footprint& fp, f32 wx, f32 wz) const {
     if (!terrain_) return 0;
+    if (path_tables_) {
+        return path_tables_->caps_cache().footprint_fits_at(fp, *terrain_, occupancy_, wx, wz);
+    }
     const OccupancyRect r = footprint_rect(fp, wx, wz);
     return footprint_fits(fp, *terrain_, occupancy_, r.x0, r.z0);
 }
@@ -969,16 +1027,21 @@ void SimState::follow_parent(Entity& e, const Entity& parent) {
 }
 
 void SimState::refollow_attached() {
+    if (followed_.empty()) return;
+    const bool pointers_valid = entity_registry_.destroy_epoch() == follow_destroy_epoch_;
     for (const Followed& f : followed_) {
-        Entity* e = entity_registry_.find(f.id);
-        const Entity* parent = entity_registry_.find(f.parent);
-        if (!e || !parent || attach_parent(*e) != parent) {
+        Entity* e = pointers_valid ? f.e_ptr : entity_registry_.find(f.id);
+        const Entity* parent = pointers_valid ? f.parent_ptr : entity_registry_.find(f.parent);
+        if (!e || !parent) {
             continue;
         }
         const Vector3& p = parent->pending_position();
         const Quaternion& q = parent->pending_orientation();
         if (p.x == f.at.x && p.y == f.at.y && p.z == f.at.z && q.x == f.facing.x &&
             q.y == f.facing.y && q.z == f.facing.z && q.w == f.facing.w) {
+            continue;
+        }
+        if (attach_parent(*e) != parent) {
             continue;
         }
         if (e->is_collision_beam()) {
@@ -1103,129 +1166,162 @@ void SimState::rebuild_raised_platform_grid(const std::vector<Unit*>& platforms)
 
 Entity::Walk SimState::step_entity(Entity& e, bool attached, SimContext& ctx,
                                    const ProjectileSpeculativeStep* proj_spec,
-                                   const LineColliderGrid* line_grid) {
+                                   const LineColliderGrid* line_grid, bool proj_spec_delta_verified,
+                                   const Unit::StepPrepass* unit_prepass,
+                                   const UnitCollisionHits* unit_col_hits, bool unit_spatial_valid,
+                                   bool unit_prop_valid) {
     if (e.is_unit()) {
         auto& unit = static_cast<Unit&>(e);
-        collide_with_props(unit, entity_registry_, L_, tick_count(), moho_pathing_);
-        const auto& platforms = entity_registry_.raised_platform_structures();
-        if (platforms.empty()) {
-            if (!unit.raised_platform_candidates().empty() && unit.has_motion() &&
-                !unit.is_being_built()) {
+        if (!(unit_prepass && unit_prop_valid && unit_prepass->has_prop_check &&
+              !unit_prepass->prop_has_hit)) {
+            collide_with_props(unit, entity_registry_, L_, tick_count(), moho_pathing_);
+        }
+        if (unit_prepass && unit_spatial_valid && unit_prepass->has_platform_check &&
+            !unit_prepass->platform_overflow) {
+            if (unit_prepass->platform_hit_count > 0) {
+                std::vector<EntityId> met(unit_prepass->platform_hits.begin(),
+                                          unit_prepass->platform_hits.begin() +
+                                              unit_prepass->platform_hit_count);
+                unit.set_raised_platform_candidates(std::move(met));
+            } else if (!unit.raised_platform_candidates().empty()) {
+                unit.set_raised_platform_candidates({});
+            }
+        } else {
+            const auto& platforms = entity_registry_.raised_platform_structures();
+            if (platforms.empty()) {
+                if (!unit.raised_platform_candidates().empty() && unit.has_motion() &&
+                    !unit.is_being_built()) {
+                    const Vector3& ov = unit.motion_velocity();
+                    if (ov.x * ov.x + ov.y * ov.y + ov.z * ov.z > 0.000001f ||
+                        unit.surface_collision()) {
+                        unit.set_raised_platform_candidates({});
+                    }
+                }
+            } else if (unit.has_motion() && !unit.is_being_built()) {
                 const Vector3& ov = unit.motion_velocity();
                 if (ov.x * ov.x + ov.y * ov.y + ov.z * ov.z > 0.000001f ||
                     unit.surface_collision()) {
-                    unit.set_raised_platform_candidates({});
-                }
-            }
-        } else if (unit.has_motion() && !unit.is_being_built()) {
-            const Vector3& ov = unit.motion_velocity();
-            if (ov.x * ov.x + ov.y * ov.y + ov.z * ov.z > 0.000001f || unit.surface_collision()) {
-                if (raised_platforms_grid_dirty_ ||
-                    raised_platform_cached_count_ != platforms.size()) {
-                    rebuild_raised_platform_grid(platforms);
-                }
-                bool may_hit = false;
-                if (!raised_platform_boxes_.empty() && unit.layer_enum() != UnitLayer::Air &&
-                    unit.layer_enum() != UnitLayer::Sub && !unit.is_dying() &&
-                    !unit.parent_entity_id() && !unit.can_fly() && !unit.pushed()) {
-                    const Vector3& up = unit.position();
-                    if (!unit.has_reliable_world_aabb_y() || !std::isfinite(up.x) ||
-                        !std::isfinite(up.z)) {
-                        may_hit = true;
-                    } else {
-                        // Conservative upper bound on reach_x / reach_z for any unit quaternion.
-                        const f32 u_reach =
-                            unit.size_x() * 0.5f + unit.size_y() + unit.size_z() * 0.5f + 0.01f;
-                        constexpr f32 kInvCell = 1.0f / 32.0f;
-                        const auto clamp_cell = [](f32 w, u32 limit) -> u32 {
-                            if (w <= 0.0f) return 0u;
-                            const f32 c = std::floor(w * kInvCell);
-                            if (c >= static_cast<f32>(limit - 1u)) return limit - 1u;
-                            return static_cast<u32>(c);
-                        };
-                        const u32 cx0 = clamp_cell(up.x - u_reach, raised_platform_grid_w_);
-                        const u32 cx1 = clamp_cell(up.x + u_reach, raised_platform_grid_w_);
-                        const u32 cz0 = clamp_cell(up.z - u_reach, raised_platform_grid_h_);
-                        const u32 cz1 = clamp_cell(up.z + u_reach, raised_platform_grid_h_);
-                        for (u32 cz = cz0; cz <= cz1 && !may_hit; ++cz) {
-                            const size_t row = static_cast<size_t>(cz) * raised_platform_grid_w_;
-                            for (u32 cx = cx0; cx <= cx1; ++cx) {
-                                const size_t idx = row + cx;
-                                if ((raised_platform_cells_[idx >> 6] & (u64{1} << (idx & 63u))) !=
-                                    0) {
-                                    may_hit = true;
-                                    break;
+                    if (raised_platforms_grid_dirty_ ||
+                        raised_platform_cached_count_ != platforms.size()) {
+                        rebuild_raised_platform_grid(platforms);
+                    }
+                    bool may_hit = false;
+                    if (!raised_platform_boxes_.empty() && unit.layer_enum() != UnitLayer::Air &&
+                        unit.layer_enum() != UnitLayer::Sub && !unit.is_dying() &&
+                        !unit.parent_entity_id() && !unit.can_fly() && !unit.pushed()) {
+                        const Vector3& up = unit.position();
+                        if (!unit.has_reliable_world_aabb_y() || !std::isfinite(up.x) ||
+                            !std::isfinite(up.z)) {
+                            may_hit = true;
+                        } else {
+                            // Conservative upper bound on reach_x / reach_z for any unit
+                            // quaternion.
+                            const f32 u_reach =
+                                unit.size_x() * 0.5f + unit.size_y() + unit.size_z() * 0.5f + 0.01f;
+                            constexpr f32 kInvCell = 1.0f / 32.0f;
+                            const auto clamp_cell = [](f32 w, u32 limit) -> u32 {
+                                if (w <= 0.0f) return 0u;
+                                const f32 c = std::floor(w * kInvCell);
+                                if (c >= static_cast<f32>(limit - 1u)) return limit - 1u;
+                                return static_cast<u32>(c);
+                            };
+                            const u32 cx0 = clamp_cell(up.x - u_reach, raised_platform_grid_w_);
+                            const u32 cx1 = clamp_cell(up.x + u_reach, raised_platform_grid_w_);
+                            const u32 cz0 = clamp_cell(up.z - u_reach, raised_platform_grid_h_);
+                            const u32 cz1 = clamp_cell(up.z + u_reach, raised_platform_grid_h_);
+                            for (u32 cz = cz0; cz <= cz1 && !may_hit; ++cz) {
+                                const size_t row =
+                                    static_cast<size_t>(cz) * raised_platform_grid_w_;
+                                for (u32 cx = cx0; cx <= cx1; ++cx) {
+                                    const size_t idx = row + cx;
+                                    if ((raised_platform_cells_[idx >> 6] &
+                                         (u64{1} << (idx & 63u))) != 0) {
+                                        may_hit = true;
+                                        break;
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                if (!may_hit) {
-                    if (!unit.raised_platform_candidates().empty()) {
-                        unit.set_raised_platform_candidates({});
-                    }
-                } else {
-                    std::vector<EntityId> met;
-                    const OrientedBox box =
-                        oriented_box(unit.position(), unit.orientation(),
-                                     {unit.size_x() * 0.5f, unit.size_y(), unit.size_z() * 0.5f});
-                    f32 reach_x = 0.0f;
-                    f32 reach_z = 0.0f;
-                    for (int i = 0; i < 3; ++i) {
-                        reach_x += std::abs(box.axis[i].x) * box.extent[i];
-                        reach_z += std::abs(box.axis[i].z) * box.extent[i];
-                    }
-                    const f32 qmin_x = box.centre.x - reach_x;
-                    const f32 qmax_x = box.centre.x + reach_x;
-                    const f32 qmin_z = box.centre.z - reach_z;
-                    const f32 qmax_z = box.centre.z + reach_z;
-                    for (const RaisedPlatformBox& pb : raised_platform_boxes_) {
-                        if (pb.unit == &unit || pb.max_x < qmin_x || pb.min_x > qmax_x ||
-                            pb.max_z < qmin_z || pb.min_z > qmax_z) {
-                            continue;
+                    if (!may_hit) {
+                        if (!unit.raised_platform_candidates().empty()) {
+                            unit.set_raised_platform_candidates({});
                         }
-                        if (pb.unit->destroyed() ||
-                            pb.unit->collision_shape().type == CollisionShapeType::NONE) {
-                            continue;
+                    } else {
+                        std::vector<EntityId> met;
+                        const OrientedBox box = oriented_box(
+                            unit.position(), unit.orientation(),
+                            {unit.size_x() * 0.5f, unit.size_y(), unit.size_z() * 0.5f});
+                        f32 reach_x = 0.0f;
+                        f32 reach_z = 0.0f;
+                        for (int i = 0; i < 3; ++i) {
+                            reach_x += std::abs(box.axis[i].x) * box.extent[i];
+                            reach_z += std::abs(box.axis[i].z) * box.extent[i];
                         }
-                        const auto shape = collision_box(*pb.unit);
-                        if (shape && box_contact(*shape, box)) {
-                            met.push_back(pb.unit->entity_id());
+                        const f32 qmin_x = box.centre.x - reach_x;
+                        const f32 qmax_x = box.centre.x + reach_x;
+                        const f32 qmin_z = box.centre.z - reach_z;
+                        const f32 qmax_z = box.centre.z + reach_z;
+                        for (const RaisedPlatformBox& pb : raised_platform_boxes_) {
+                            if (pb.unit == &unit || pb.max_x < qmin_x || pb.min_x > qmax_x ||
+                                pb.max_z < qmin_z || pb.min_z > qmax_z) {
+                                continue;
+                            }
+                            if (pb.unit->destroyed() ||
+                                pb.unit->collision_shape().type == CollisionShapeType::NONE) {
+                                continue;
+                            }
+                            const auto shape = collision_box(*pb.unit);
+                            if (shape && box_contact(*shape, box)) {
+                                met.push_back(pb.unit->entity_id());
+                            }
                         }
-                    }
-                    // When two or more raised-platform structures overlap the same unit (e.g. an
-                    // in-place upgrading factory at identical coordinates),
-                    // Unit::find_raised_platform breaks exact distance ties by first-seen order in
-                    // unit_cells_. Re-collect via any_unit_collider in that rare case for bit-exact
-                    // parity.
-                    if (met.size() > 1) {
-                        met.clear();
-                        entity_registry_.any_unit_collider(
-                            qmin_x, qmin_z, qmax_x, qmax_z, [&](const Entity& ce) {
-                                if (&ce == &unit || ce.destroyed() || !ce.is_unit()) return false;
-                                const auto& cu = static_cast<const Unit&>(ce);
-                                if (cu.is_mobile() || !cu.has_raised_platforms()) return false;
-                                const auto shape = collision_box(ce);
-                                if (shape && box_contact(*shape, box)) {
-                                    met.push_back(ce.entity_id());
-                                }
-                                return false;
-                            });
-                    }
-                    if (!met.empty() || !unit.raised_platform_candidates().empty()) {
-                        unit.set_raised_platform_candidates(std::move(met));
+                        // When two or more raised-platform structures overlap the same unit,
+                        // re-collect via any_unit_collider for exact tie-break order.
+                        if (met.size() > 1) {
+                            met.clear();
+                            entity_registry_.any_unit_collider(
+                                qmin_x, qmin_z, qmax_x, qmax_z, [&](const Entity& ce) {
+                                    if (&ce == &unit || ce.destroyed() || !ce.is_unit())
+                                        return false;
+                                    const auto& cu = static_cast<const Unit&>(ce);
+                                    if (cu.is_mobile() || !cu.has_raised_platforms()) return false;
+                                    const auto shape = collision_box(ce);
+                                    if (shape && box_contact(*shape, box)) {
+                                        met.push_back(ce.entity_id());
+                                    }
+                                    return false;
+                                });
+                        }
+                        if (!met.empty() || !unit.raised_platform_candidates().empty()) {
+                            unit.set_raised_platform_candidates(std::move(met));
+                        }
                     }
                 }
             }
         }
-        if (moho_pathing_) collide_units(*this, unit);
+        if (moho_pathing_) {
+            if (unit_prop_valid && unit_prepass && unit_prepass->has_unit_collision) {
+                if (unit_prepass->unit_collision_nonempty && unit_col_hits) {
+                    apply_unit_collision_hits(*this, unit, *unit_col_hits);
+                }
+            } else {
+                collide_units(*this, unit);
+            }
+        }
+        struct StepPrepassGuard {
+            ~StepPrepassGuard() { Unit::set_step_prepass(nullptr); }
+        } prepass_guard;
+        Unit::set_step_prepass(unit_prepass);
         unit.update(SECONDS_PER_TICK, ctx);
+        Unit::set_step_prepass(nullptr);
         unit.note_queue_head();
         return Entity::Walk::Stepping;
     }
     if (e.is_projectile()) {
         static_cast<Projectile&>(e).update(SECONDS_PER_TICK, entity_registry_, L_, terrain_.get(),
-                                           tick_count(), line_grid, proj_spec, proj_world_epoch_);
+                                           tick_count(), line_grid, proj_spec, proj_world_epoch_,
+                                           proj_spec_delta_verified);
         return Entity::Walk::Stepping;
     }
     if (e.is_collision_beam()) {
@@ -1383,6 +1479,7 @@ bool SimState::is_valid_teleport_destination(
 }
 
 void SimState::set_terrain(std::unique_ptr<map::Terrain> terrain) {
+    ++terrain_epoch_;
     path_tables_.reset(); // they read the old map (build_pathfinding_grid makes new)
     prepare_move_cache_.clear();
     terrain_ = std::move(terrain);
@@ -1403,6 +1500,8 @@ bool SimState::flatten_map_rect(i32 x, i32 z, i32 size_x, i32 size_z, f32 elevat
     }
     ++target_world_epoch_;
     ++proj_world_epoch_;
+    ++terrain_epoch_;
+    ++unit_step_world_epoch_;
     entity_registry_.note_favors_water_changed();
     const i32 lo_x = std::max(0, x - 1);
     const i32 lo_z = std::max(0, z - 1);
@@ -1494,6 +1593,8 @@ ArmyBrain& SimState::add_army(const std::string& name,
     brain->set_index(static_cast<i32>(armies_.size()));
     brain->set_name(name);
     brain->set_nickname(nickname);
+    brain->bind_alliance_epochs(&alliance_epoch_, &target_world_epoch_, &proj_world_epoch_,
+                                &intel_world_epoch_);
     armies_.push_back(std::move(brain));
     generate_army_start(*armies_.back());
     return *armies_.back();
@@ -1527,6 +1628,8 @@ void SimState::set_alliance(i32 army1, i32 army2, Alliance alliance) {
     if (auto* a2 = get_army(army2)) a2->set_alliance(army1, alliance);
     ++target_world_epoch_;
     ++proj_world_epoch_;
+    ++terrain_epoch_;
+    ++unit_step_world_epoch_;
     ++intel_world_epoch_;
 }
 
@@ -1659,6 +1762,8 @@ void SimState::sync_unit_recon_masks() {
 void SimState::build_intel_grids() {
     ++target_world_epoch_;
     ++proj_world_epoch_;
+    ++terrain_epoch_;
+    ++unit_step_world_epoch_;
     ++intel_world_epoch_;
     shield_entities_dirty_ = true;
     units_by_army_dirty_ = true;
@@ -3003,9 +3108,9 @@ void SimState::advance_tick() {
     // Paused beats never enter advance_tick, so their last report remains available.
     {
         PROFILE_ZONE("Sim::econ_zero");
-        entity_registry_.for_each_unit([](Entity& e) {
-            auto& unit = static_cast<Unit&>(e);
-            if (!unit.destroyed() && !unit.is_dying()) {
+        for (Unit* up : entity_registry_.econ_units()) {
+            Unit& unit = *up;
+            if (!unit.destroyed() && !unit.is_dying() && unit.has_economy()) {
                 auto& economy = unit.economy();
                 economy.produced_mass = 0;
                 economy.produced_energy = 0;
@@ -3014,7 +3119,7 @@ void SimState::advance_tick() {
                 economy.spent_mass = 0;
                 economy.spent_energy = 0;
             }
-        });
+        }
     }
     // Each army's tick begins by destroying its spent platoons (Moho's CArmyImpl::OnTick).
     {
@@ -3090,10 +3195,18 @@ void SimState::end_beat(bool ticked) {
     // VFX: expire timed effects (decals, splats) and garbage collect destroyed ones
     {
         PROFILE_ZONE("Sim::vfx_gc");
-        effect_registry_.destroy_detached([&](EntityId id) {
+        const auto is_entity_gone = [&](EntityId id) {
             const Entity* e = entity_registry_.find(id);
             return !e || e->destroyed();
-        });
+        };
+        if (effect_detached_full_scan_) {
+            effect_registry_.destroy_detached(is_entity_gone);
+            effect_detached_full_scan_ = false;
+        } else {
+            effect_registry_.destroy_detached(entity_registry_.destroyed_this_tick(),
+                                              is_entity_gone);
+        }
+        entity_registry_.clear_destroyed_this_tick();
         effect_registry_.expire_timed(game_time_);
         effect_registry_.gc([&](IEffect& fx) {
             if (L_ && fx.lua_table_ref() >= 0)
@@ -3221,12 +3334,13 @@ void SimState::count_held_storage() {
     }
     for (const Unit* unit : entity_registry_.storage_units()) {
         const i32 army = unit->army();
-        if (unit->destroyed() || !unit->holds_storage() || army < 0 ||
+        if (unit->destroyed() || !unit->holds_storage() || !unit->has_economy() || army < 0 ||
             static_cast<size_t>(army) >= n) {
             continue;
         }
-        held[static_cast<size_t>(army)].first += unit->economy().storage_mass;
-        held[static_cast<size_t>(army)].second += unit->economy().storage_energy;
+        const auto& ec = unit->economy_ro();
+        held[static_cast<size_t>(army)].first += ec.storage_mass;
+        held[static_cast<size_t>(army)].second += ec.storage_energy;
     }
     for (size_t i = 0; i < n; ++i) {
         armies_[i]->count_storage(held[i].first, held[i].second);
@@ -3382,12 +3496,20 @@ void SimState::tick_armies() {
     const size_t n = armies_.size();
     tick_army_units_.resize(n + 1);
     for (auto& v : tick_army_units_) v.clear();
+    thread_local std::vector<std::vector<Unit*>> tick_army_ptrs;
+    tick_army_ptrs.resize(n + 1);
+    for (auto& v : tick_army_ptrs) v.clear();
     if (n <= EntityRegistry::kIndexedArmies) {
         for (size_t i = 0; i < n; ++i) {
             const auto& list = entity_registry_.army_units(static_cast<i32>(i));
             auto& out = tick_army_units_[i];
+            auto& out_ptrs = tick_army_ptrs[i];
             out.reserve(list.size());
-            for (const Unit* u : list) out.push_back(u->entity_id());
+            out_ptrs.reserve(list.size());
+            for (Unit* u : list) {
+                out.push_back(u->entity_id());
+                out_ptrs.push_back(u);
+            }
         }
         const auto& overflow = entity_registry_.overflow_army_units();
         bool any_unlisted = !overflow.empty();
@@ -3395,7 +3517,7 @@ void SimState::tick_armies() {
             any_unlisted = !entity_registry_.army_units(static_cast<i32>(a)).empty();
         }
         if (any_unlisted) {
-            std::vector<const Unit*> unlisted(overflow.begin(), overflow.end());
+            std::vector<Unit*> unlisted(overflow.begin(), overflow.end());
             for (size_t a = n; a < EntityRegistry::kIndexedArmies; ++a) {
                 const auto& extra = entity_registry_.army_units(static_cast<i32>(a));
                 unlisted.insert(unlisted.end(), extra.begin(), extra.end());
@@ -3406,34 +3528,60 @@ void SimState::tick_armies() {
                 });
             }
             auto& out = tick_army_units_[n];
+            auto& out_ptrs = tick_army_ptrs[n];
             out.reserve(unlisted.size());
-            for (const Unit* u : unlisted) out.push_back(u->entity_id());
+            out_ptrs.reserve(unlisted.size());
+            for (Unit* u : unlisted) {
+                out.push_back(u->entity_id());
+                out_ptrs.push_back(u);
+            }
         }
     } else {
         entity_registry_.for_each_unit([&](Entity& e) {
             const i32 army = e.army();
-            const bool listed = army >= 0 && static_cast<size_t>(army) < n;
-            tick_army_units_[listed ? static_cast<size_t>(army) : n].push_back(e.entity_id());
+            const size_t slot =
+                (army >= 0 && static_cast<size_t>(army) < n) ? static_cast<size_t>(army) : n;
+            tick_army_units_[slot].push_back(e.entity_id());
+            tick_army_ptrs[slot].push_back(static_cast<Unit*>(&e));
         });
     }
-    thread_local path::CrossArmyPathSpeculator path_speculator;
     if (path_tables_ && n >= 2 && worker_pool().workers() > 0) {
         thread_local std::vector<path::CrossArmyPathSpeculator::Request> spec_reqs;
         spec_reqs.resize(n);
         for (size_t a = 0; a < n; ++a) {
             spec_reqs[a] = {&armies_[a]->path_queue(), path::kArmyPathBudget};
         }
-        path_speculator.speculate(*path_tables_, occupancy_, spec_reqs, &worker_pool());
+        path_speculator_.speculate(*path_tables_, occupancy_, spec_reqs, &worker_pool(),
+                                   /*allow_blockers=*/true);
     }
+    thread_local std::vector<Unit*> nav_ptrs;
+    thread_local std::vector<u8> nav_busy_before;
     for (size_t index = 0; index < tick_army_units_.size(); ++index) {
         const std::vector<EntityId>& units = tick_army_units_[index];
+        const std::vector<Unit*>& army_ptrs = tick_army_ptrs[index];
+        const bool track_blockers = path_speculator_.active();
+        if (track_blockers) {
+            nav_busy_before.resize(army_ptrs.size());
+            for (size_t k = 0; k < army_ptrs.size(); ++k) {
+                const Unit* u = army_ptrs[k];
+                nav_busy_before[k] =
+                    (u && u->in_registry() && !u->destroyed() && u->navigator().busy()) ? 1u : 0u;
+            }
+        }
         if (index < n) {
             tick_army_economy(index);
         }
         if (moho_pathing_) {
             {
                 PROFILE_ZONE("Sim::armies_nav");
-                navigate_units(units);
+                nav_ptrs.clear();
+                nav_ptrs.reserve(army_ptrs.size());
+                for (Unit* u : army_ptrs) {
+                    if (u && u->in_registry() && !u->destroyed()) nav_ptrs.push_back(u);
+                }
+                navigate_units_parallel(*this,
+                                        std::span<Unit* const>(nav_ptrs.data(), nav_ptrs.size()),
+                                        prepare_move_cache_, &worker_pool());
             }
             {
                 PROFILE_ZONE("Sim::armies_steer");
@@ -3441,15 +3589,36 @@ void SimState::tick_armies() {
             }
         }
         SimContext ctx = sim_context();
-        tick_army_weapons(units, ctx);
+        if (index < n && index < EntityRegistry::kIndexedArmies) {
+            const auto& armed = entity_registry_.armed_army_units(static_cast<i32>(index));
+            if (!armed.empty()) {
+                thread_local std::vector<EntityId> armed_ids;
+                armed_ids.clear();
+                armed_ids.reserve(armed.size());
+                for (const Unit* u : armed) armed_ids.push_back(u->entity_id());
+                tick_army_weapons(armed_ids, ctx);
+            }
+        } else {
+            tick_army_weapons(units, ctx);
+        }
+        if (track_blockers && path_speculator_.active()) {
+            for (size_t k = 0; k < army_ptrs.size(); ++k) {
+                const Unit* u = army_ptrs[k];
+                const u8 after =
+                    (u && u->in_registry() && !u->destroyed() && u->navigator().busy()) ? 1u : 0u;
+                if (after != nav_busy_before[k] && u) {
+                    note_path_blocker_entity(*u);
+                }
+            }
+        }
         if (path_tables_ && index < n) {
             PROFILE_ZONE("Sim::armies_path_queue");
             i32 budget = path::kArmyPathBudget;
-            path_speculator.commit_or_work(index, armies_[index]->path_queue(), *path_tables_,
-                                           occupancy_, budget, &worker_pool());
+            path_speculator_.commit_or_work(index, armies_[index]->path_queue(), *path_tables_,
+                                            occupancy_, budget, &worker_pool());
         }
     }
-    path_speculator.reset();
+    path_speculator_.reset();
 }
 
 void SimState::tick_army_weapons(const std::vector<EntityId>& units, SimContext& ctx) {
@@ -3461,6 +3630,7 @@ void SimState::tick_army_weapons(const std::vector<EntityId>& units, SimContext&
     constexpr size_t kGrain = 32;
     constexpr size_t kRespecThreshold = 64;
     constexpr u32 kMaxRespecs = 4;
+    constexpr u32 kWeaponQuietBeforeRespec = 16;
 
     const bool pool_available = !force_serial_weapons_ && entity_registry_.grid_initialized() &&
                                 worker_pool().workers() > 0 && units.size() >= kParallelThreshold;
@@ -3483,6 +3653,7 @@ void SimState::tick_army_weapons(const std::vector<EntityId>& units, SimContext&
         u32 plan_cap = 0;
         u32 plan_count = 0;
         u32 owner_epoch = 0;
+        u32 pose_epoch = 0;
         u64 plan_epoch = 0;
     };
     thread_local std::vector<Unit*> resolved_units;
@@ -3508,14 +3679,17 @@ void SimState::tick_army_weapons(const std::vector<EntityId>& units, SimContext&
             continue;
         }
         u32 ready_weapons = 0;
+        const bool has_aim = u->has_aim_manipulator();
         for (const auto& w : u->weapons()) {
-            if (w->enabled && !w->manual_fire && !w->targets_projectiles &&
-                w->target_check_clock == 0) {
+            if (!w->enabled || w->manual_fire) continue;
+            if (w->target_check_clock == 0 ||
+                (w->has_target() && (w->fire_clock <= 1 || has_aim))) {
                 ++ready_weapons;
             }
         }
         if (ready_weapons > 0) {
-            eligible.push_back({idx, u, total_slots, ready_weapons, 0, u->owner_weapon_epoch(), 0});
+            eligible.push_back({idx, u, total_slots, ready_weapons, 0, u->owner_weapon_epoch(),
+                                u->owner_pose_epoch(), 0});
             total_slots += ready_weapons;
         }
     }
@@ -3569,7 +3743,8 @@ void SimState::tick_army_weapons(const std::vector<EntityId>& units, SimContext&
     };
 
     u64 snapshot_epoch = target_world_epoch_;
-    u64 snapshot_alliance = alliance_digest();
+    u64 snapshot_proj_epoch = proj_world_epoch_;
+    u64 snapshot_proj_shooter_epoch = entity_registry_.proj_shooter_epoch();
     speculate_range(0, eligible.size(), snapshot_epoch);
 
     struct PlanResetGuard {
@@ -3579,11 +3754,9 @@ void SimState::tick_army_weapons(const std::vector<EntityId>& units, SimContext&
     PROFILE_ZONE("Sim::armies_weapons_commit");
     size_t elig_cursor = 0;
     u32 respec_count = 0;
+    u32 quiet_since_mutation = 0;
     for (size_t idx = 0; idx < units.size(); ++idx) {
-        if (const u64 cur_alliance = alliance_digest(); cur_alliance != snapshot_alliance) {
-            ++target_world_epoch_;
-            snapshot_alliance = cur_alliance;
-        }
+        const u64 epoch_before = target_world_epoch_;
         Unit* u = nullptr;
         if (target_world_epoch_ == setup_epoch) {
             u = resolved_units[idx];
@@ -3603,8 +3776,9 @@ void SimState::tick_army_weapons(const std::vector<EntityId>& units, SimContext&
 
         // If a prior unit's Lua callback actually mutated targeting world state (unit death,
         // spawn, warp, cloak, alliance, etc. — NOT normal projectile/effect spawns), re-speculate
-        // the remaining eligible slice in parallel.
-        if (target_world_epoch_ != snapshot_epoch && respec_count < kMaxRespecs &&
+        // the remaining eligible slice in parallel once mutations settle for a quiet window.
+        if (target_world_epoch_ != snapshot_epoch &&
+            quiet_since_mutation >= kWeaponQuietBeforeRespec && respec_count < kMaxRespecs &&
             elig_cursor < eligible.size() && eligible[elig_cursor].unit_idx == idx &&
             eligible.size() - elig_cursor >= kRespecThreshold) {
             const size_t remaining = eligible.size() - elig_cursor;
@@ -3618,11 +3792,15 @@ void SimState::tick_army_weapons(const std::vector<EntityId>& units, SimContext&
                     const auto* cu = static_cast<const Unit*>(ce);
                     eligible[j].unit = cu;
                     eligible[j].owner_epoch = cu->owner_weapon_epoch();
+                    eligible[j].pose_epoch = cu->owner_pose_epoch();
                 } else {
                     eligible[j].unit = nullptr;
                 }
             }
             snapshot_epoch = target_world_epoch_;
+            snapshot_proj_epoch = proj_world_epoch_;
+            snapshot_proj_shooter_epoch = entity_registry_.proj_shooter_epoch();
+            quiet_since_mutation = 0;
             ++respec_count;
             speculate_range(elig_cursor, elig_cursor + remaining, snapshot_epoch);
         }
@@ -3630,6 +3808,9 @@ void SimState::tick_army_weapons(const std::vector<EntityId>& units, SimContext&
         Weapon::SpeculativePlan plan{};
         plan.world_epoch = &target_world_epoch_;
         plan.snapshot_world_epoch = snapshot_epoch;
+        plan.proj_epoch = &proj_world_epoch_;
+        plan.snapshot_proj_epoch = snapshot_proj_epoch;
+        plan.snapshot_proj_shooter_epoch = snapshot_proj_shooter_epoch;
         if (elig_cursor < eligible.size() && eligible[elig_cursor].unit_idx == idx) {
             if (target_world_epoch_ == snapshot_epoch &&
                 eligible[elig_cursor].plan_epoch == snapshot_epoch &&
@@ -3637,11 +3818,17 @@ void SimState::tick_army_weapons(const std::vector<EntityId>& units, SimContext&
                 plan.entries = plans_buf.data() + eligible[elig_cursor].plan_offset;
                 plan.count = eligible[elig_cursor].plan_count;
                 plan.snapshot_owner_epoch = eligible[elig_cursor].owner_epoch;
+                plan.snapshot_pose_epoch = eligible[elig_cursor].pose_epoch;
             }
             ++elig_cursor;
         }
         Weapon::set_speculative_plan(&plan);
         u->tick_weapons(ctx);
+        if (target_world_epoch_ == epoch_before) {
+            if (target_world_epoch_ != snapshot_epoch) ++quiet_since_mutation;
+        } else {
+            quiet_since_mutation = 0;
+        }
     }
     Weapon::set_speculative_plan(nullptr);
 }
@@ -3658,6 +3845,7 @@ void SimState::tick_unit_orders() {
     constexpr size_t kGrain = 16;
     constexpr size_t kRespecThreshold = 64;
     constexpr u32 kMaxRespecs = 4;
+    constexpr u32 kOrderQuietBeforeRespec = 16;
 
     const bool pool_available =
         !force_serial_orders_ && entity_registry_.grid_initialized() && worker_pool().workers() > 0;
@@ -3674,6 +3862,7 @@ void SimState::tick_unit_orders() {
         thread_local std::vector<EligibleOrderUnit> eligible;
         eligible.clear();
 
+        static const CategoryName kPatrolHelper{"PATROLHELPER"};
         entity_registry_.for_each_unit([&](Entity& e) {
             if (e.destroyed()) return;
             const auto& u = static_cast<const Unit&>(e);
@@ -3689,7 +3878,8 @@ void SimState::tick_unit_orders() {
                                !u.has_silo_assist();
             if (!patrol && !guard) return;
             const Weapon* w = u.scan_weapon();
-            if (!w || (w->ignore_if_disabled && !w->enabled)) return;
+            const bool has_weapon = w && !(w->ignore_if_disabled && !w->enabled);
+            if (!has_weapon && !(patrol && u.has_category(kPatrolHelper))) return;
             const i32 own_army = u.army();
             if (own_army < 0 || static_cast<size_t>(own_army) >= army_count()) return;
             eligible.push_back({u.registry_seq(), u.entity_id(), &u, {}, false, 0});
@@ -3723,7 +3913,7 @@ void SimState::tick_unit_orders() {
             };
 
             u64 snapshot_epoch = target_world_epoch_;
-            u64 snapshot_alliance = alliance_digest();
+            u64 snapshot_work_epoch = order_work_epoch_;
             speculate_slice(0, eligible.size(), snapshot_epoch);
 
             struct OrderPlanResetGuard {
@@ -3732,20 +3922,20 @@ void SimState::tick_unit_orders() {
 
             size_t elig_cursor = 0;
             u32 respec_count = 0;
+            u32 quiet_since_mutation = 0;
             entity_registry_.for_each_unit_including_new([&](Entity& e) {
                 if (e.destroyed()) return;
+                const u64 epoch_before = target_world_epoch_;
                 auto* unit = static_cast<Unit*>(&e);
+                const bool was_repairing = unit->is_repairing();
                 const u64 seq = unit->registry_seq();
                 while (elig_cursor < eligible.size() && eligible[elig_cursor].seq < seq) {
                     ++elig_cursor;
                 }
                 if (elig_cursor < eligible.size() && eligible[elig_cursor].seq == seq) {
-                    if (const u64 cur_alliance = alliance_digest();
-                        cur_alliance != snapshot_alliance) {
-                        ++target_world_epoch_;
-                        snapshot_alliance = cur_alliance;
-                    }
-                    if (target_world_epoch_ != snapshot_epoch && respec_count < kMaxRespecs &&
+                    if (target_world_epoch_ != snapshot_epoch &&
+                        quiet_since_mutation >= kOrderQuietBeforeRespec &&
+                        respec_count < kMaxRespecs &&
                         eligible.size() - elig_cursor >= kRespecThreshold) {
                         thread_local std::vector<Entity*> warm;
                         entity_registry_.units_in_radius_for_armies_into(
@@ -3758,6 +3948,8 @@ void SimState::tick_unit_orders() {
                                                    : nullptr;
                         }
                         snapshot_epoch = target_world_epoch_;
+                        snapshot_work_epoch = order_work_epoch_;
+                        quiet_since_mutation = 0;
                         ++respec_count;
                         speculate_slice(elig_cursor, eligible.size(), snapshot_epoch);
                     }
@@ -3768,6 +3960,8 @@ void SimState::tick_unit_orders() {
                         plan.entry = &eligible[elig_cursor].scan;
                         plan.world_epoch = &target_world_epoch_;
                         plan.snapshot_world_epoch = snapshot_epoch;
+                        plan.work_epoch = &order_work_epoch_;
+                        plan.snapshot_work_epoch = snapshot_work_epoch;
                     }
                     ++elig_cursor;
                     Unit::set_speculative_order_plan(plan.entry ? &plan : nullptr);
@@ -3776,8 +3970,16 @@ void SimState::tick_unit_orders() {
                 } else {
                     unit->tick_commands(SECONDS_PER_TICK, ctx);
                 }
+                if (!unit->destroyed() && (was_repairing || unit->is_repairing())) {
+                    ++order_work_epoch_;
+                }
                 if (!unit->destroyed() && unit->has_reclaim_activity()) {
                     unit->bank_reclaim(get_army(unit->army()));
+                }
+                if (target_world_epoch_ != epoch_before) {
+                    quiet_since_mutation = 0;
+                } else if (target_world_epoch_ != snapshot_epoch) {
+                    ++quiet_since_mutation;
                 }
             });
             return;
@@ -3822,7 +4024,7 @@ void SimState::update_entities() {
     thread_local std::vector<EntityId> walked_scratch;
     walked_scratch.clear();
     walked_scratch.reserve(walk.size());
-    thread_local std::vector<std::pair<EntityId, size_t>> put_back_scratch;
+    thread_local std::unordered_map<EntityId, size_t> put_back_scratch;
     put_back_scratch.clear();
 
     enum class StepZone : u8 { None, Unit, Projectile, Beam, Shield, Prop, Other };
@@ -3855,13 +4057,256 @@ void SimState::update_entities() {
         ~ZoneResetGuard() { clear(); }
     } zone_guard;
 
-    // S4b: Lazy speculative parallel prepass for ballistic projectiles in `walk`.
-    // Triggered on the first eligible ballistic projectile (after earlier units in `walk`
-    // finish stepping) and re-speculated if an impact mutates `proj_world_epoch_`.
+    // W7-S2 Phase A: Lazy read-only parallel prepass for active stepping units in `walk`
+    // (prop collision broadphase/OBB, raised-platform broadphase/OBB, terrain/layer/stance/air
+    // lift probes, plus ready-to-plug hook point for Branch A's compute_unit_collision_hits).
+    const bool unit_pool_available =
+        !force_serial_units_ && entity_registry_.grid_initialized() && worker_pool().workers() > 0;
+    struct SpecUnitJob {
+        size_t walk_idx = 0;
+        const Unit* unit = nullptr;
+    };
+    thread_local std::vector<SpecUnitJob> unit_jobs;
+    thread_local std::vector<Unit::StepPrepass> unit_prepasses;
+    thread_local std::vector<UnitCollisionHits> unit_col_hits;
+    thread_local std::vector<u32> unit_slot_by_walk;
+    unit_jobs.clear();
+    unit_prepasses.clear();
+    unit_col_hits.clear();
+    constexpr u32 kNoUnitSlot = ~u32{0};
+    constexpr size_t kUnitParallelThreshold = 32;
+    constexpr size_t kUnitRespecThreshold = 64;
+    constexpr size_t kUnitGrain = 16;
+    constexpr u32 kUnitMaxRespecs = 3;
+    constexpr u32 kUnitQuietBeforeRespec = 16;
+    bool unit_spec_attempted = false;
+    bool unit_spec_active = false;
+    u64 unit_spec_world_epoch = 0;
+    u64 unit_spec_prop_epoch = 0;
+    u64 unit_spec_terrain_epoch = 0;
+    size_t unit_spec_walk_limit = 0;
+    u32 unit_respec_count = 0;
+    u32 unit_quiet_since_mutation = 0;
+
+    const auto dispatch_unit_spec = [&](size_t start_idx, size_t min_count) {
+        unit_jobs.clear();
+        const size_t limit = walk.size();
+        for (size_t j = start_idx; j < limit; ++j) {
+            const Entity* ce = entity_registry_.find(walk[j]);
+            if (!ce || ce->walk() != Entity::Walk::Stepping || !ce->is_unit()) continue;
+            const auto* cu = static_cast<const Unit*>(ce);
+            if (cu->destroyed() || cu->is_dying() || cu->parent_entity_id() || cu->transport_id() ||
+                cu->is_stationary_step_fast_path()) {
+                continue;
+            }
+            unit_jobs.push_back({j, cu});
+        }
+        if (unit_jobs.size() < min_count) {
+            unit_spec_active = false;
+            return;
+        }
+        // Pre-warm lazy raised-platform index before concurrent worker reads.
+        const auto& platforms = entity_registry_.raised_platform_structures();
+        const bool has_platforms = !platforms.empty();
+        if (has_platforms &&
+            (raised_platforms_grid_dirty_ || raised_platform_cached_count_ != platforms.size())) {
+            rebuild_raised_platform_grid(platforms);
+        }
+
+        unit_prepasses.resize(unit_jobs.size());
+        if (unit_col_hits.size() < unit_jobs.size()) {
+            unit_col_hits.resize(unit_jobs.size());
+        }
+        if (unit_slot_by_walk.size() < limit) {
+            unit_slot_by_walk.resize(limit, kNoUnitSlot);
+        }
+        std::fill(unit_slot_by_walk.begin() + static_cast<ptrdiff_t>(start_idx),
+                  unit_slot_by_walk.begin() + static_cast<ptrdiff_t>(limit), kNoUnitSlot);
+        for (size_t k = 0; k < unit_jobs.size(); ++k) {
+            unit_slot_by_walk[unit_jobs[k].walk_idx] = static_cast<u32>(k);
+        }
+        unit_spec_world_epoch = unit_step_world_epoch_;
+        unit_spec_prop_epoch = order_work_epoch_;
+        unit_spec_terrain_epoch = terrain_epoch_;
+        unit_spec_walk_limit = limit;
+        unit_spec_active = true;
+        unit_quiet_since_mutation = 0;
+
+        const SpecUnitJob* const jobs_data = unit_jobs.data();
+        Unit::StepPrepass* const pre_data = unit_prepasses.data();
+        UnitCollisionHits* const col_hits_data = unit_col_hits.data();
+        const map::Terrain* const terr = terrain_.get();
+        const u32 cur_tick = tick_count_;
+        const bool moho = moho_pathing_;
+        const bool has_lua = L_ != nullptr;
+        const u64 snap_terr_epoch = unit_spec_terrain_epoch;
+        const u64* const terr_epoch_ptr = &terrain_epoch_;
+        static const CategoryName kNaval{"NAVAL"};
+
+        PROFILE_ZONE("Sim::entities_units_par");
+        worker_pool().parallel_for(unit_jobs.size(), kUnitGrain, [&](size_t lo, size_t hi) {
+            thread_local std::vector<Entity*> scratch_near;
+            for (size_t k = lo; k < hi; ++k) {
+                const Unit& u = *jobs_data[k].unit;
+                Unit::StepPrepass& out = pre_data[k];
+                out = {};
+                out.unit = &u;
+                out.terrain_epoch = terr_epoch_ptr;
+                out.snapshot_terrain_epoch = snap_terr_epoch;
+
+                // 1. Prop collision read-only broadphase + OBB contact (moho_id % 5 == tick % 5).
+                if (has_lua && EntityRegistry::moho_id(u.entity_id()) % 5 == cur_tick % 5 &&
+                    u.size_x() * u.size_z() > 0.2f && !u.is_dying() && !u.is_being_built() &&
+                    !u.can_fly() && !u.transport_id() && !u.parent_entity_id() &&
+                    u.layer_enum() != UnitLayer::Air && u.layer_enum() != UnitLayer::Sub &&
+                    !u.has_category(kNaval) && !u.destroyed()) {
+                    bool prop_moving = false;
+                    if (moho) {
+                        if (u.has_motion() && !u.pushed()) {
+                            const Vector3& mv = u.motion_velocity();
+                            prop_moving = (mv.x * mv.x + mv.y * mv.y + mv.z * mv.z > 0.000001f) ||
+                                          u.surface_collision();
+                        }
+                    } else {
+                        const Vector3& v = u.velocity();
+                        prop_moving = (v.x * v.x + v.y * v.y + v.z * v.z) * 0.01f > 1e-6f;
+                    }
+                    if (prop_moving) {
+                        out.has_prop_check = true;
+                        const OrientedBox box =
+                            oriented_box(u.position(), u.orientation(),
+                                         {u.size_x() * 0.5f, u.size_y(), u.size_z() * 0.5f});
+                        f32 rx = 0.0f;
+                        f32 rz = 0.0f;
+                        for (size_t ax = 0; ax < 3; ++ax) {
+                            rx += std::abs(box.axis[ax].x) * box.extent[ax];
+                            rz += std::abs(box.axis[ax].z) * box.extent[ax];
+                        }
+                        entity_registry_.props_touching(box.centre.x - rx, box.centre.z - rz,
+                                                        box.centre.x + rx, box.centre.z + rz,
+                                                        scratch_near);
+                        for (const Entity* pe : scratch_near) {
+                            if (pe->destroyed()) continue;
+                            const auto shape = collision_box(*pe);
+                            if (shape && box_contact(*shape, box)) {
+                                out.prop_has_hit = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // 2. Raised-platform read-only spatial bitset + OBB contact.
+                if (u.has_motion() && !u.is_being_built()) {
+                    const Vector3& ov = u.motion_velocity();
+                    if (ov.x * ov.x + ov.y * ov.y + ov.z * ov.z > 0.000001f ||
+                        u.surface_collision()) {
+                        out.has_platform_check = true;
+                        if (has_platforms && !raised_platform_boxes_.empty() &&
+                            u.layer_enum() != UnitLayer::Air && u.layer_enum() != UnitLayer::Sub &&
+                            !u.is_dying() && !u.parent_entity_id() && !u.can_fly() && !u.pushed()) {
+                            const Vector3& up = u.position();
+                            bool may_hit = false;
+                            if (!u.has_reliable_world_aabb_y() || !std::isfinite(up.x) ||
+                                !std::isfinite(up.z)) {
+                                may_hit = true;
+                            } else {
+                                const f32 u_reach =
+                                    u.size_x() * 0.5f + u.size_y() + u.size_z() * 0.5f + 0.01f;
+                                constexpr f32 kInvCell = 1.0f / 32.0f;
+                                const auto clamp_cell = [](f32 w, u32 lim) -> u32 {
+                                    if (w <= 0.0f) return 0u;
+                                    const f32 c = std::floor(w * kInvCell);
+                                    if (c >= static_cast<f32>(lim - 1u)) return lim - 1u;
+                                    return static_cast<u32>(c);
+                                };
+                                const u32 cx0 = clamp_cell(up.x - u_reach, raised_platform_grid_w_);
+                                const u32 cx1 = clamp_cell(up.x + u_reach, raised_platform_grid_w_);
+                                const u32 cz0 = clamp_cell(up.z - u_reach, raised_platform_grid_h_);
+                                const u32 cz1 = clamp_cell(up.z + u_reach, raised_platform_grid_h_);
+                                for (u32 cz = cz0; cz <= cz1 && !may_hit; ++cz) {
+                                    const size_t row =
+                                        static_cast<size_t>(cz) * raised_platform_grid_w_;
+                                    for (u32 cx = cx0; cx <= cx1; ++cx) {
+                                        const size_t idx = row + cx;
+                                        if ((raised_platform_cells_[idx >> 6] &
+                                             (u64{1} << (idx & 63u))) != 0) {
+                                            may_hit = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (may_hit) {
+                                const OrientedBox box = oriented_box(
+                                    u.position(), u.orientation(),
+                                    {u.size_x() * 0.5f, u.size_y(), u.size_z() * 0.5f});
+                                f32 rx = 0.0f;
+                                f32 rz = 0.0f;
+                                for (int ax = 0; ax < 3; ++ax) {
+                                    rx += std::abs(box.axis[ax].x) * box.extent[ax];
+                                    rz += std::abs(box.axis[ax].z) * box.extent[ax];
+                                }
+                                const f32 qmin_x = box.centre.x - rx;
+                                const f32 qmax_x = box.centre.x + rx;
+                                const f32 qmin_z = box.centre.z - rz;
+                                const f32 qmax_z = box.centre.z + rz;
+                                for (const RaisedPlatformBox& pb : raised_platform_boxes_) {
+                                    if (pb.unit == &u || pb.max_x < qmin_x || pb.min_x > qmax_x ||
+                                        pb.max_z < qmin_z || pb.min_z > qmax_z) {
+                                        continue;
+                                    }
+                                    if (pb.unit->destroyed() || pb.unit->collision_shape().type ==
+                                                                    CollisionShapeType::NONE) {
+                                        continue;
+                                    }
+                                    const auto shape = collision_box(*pb.unit);
+                                    if (shape && box_contact(*shape, box)) {
+                                        if (out.platform_hit_count < out.platform_hits.size()) {
+                                            out.platform_hits[out.platform_hit_count++] =
+                                                pb.unit->entity_id();
+                                        } else {
+                                            out.platform_overflow = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                // Multi-hit tie-break uses canonical unit_cells_ walk in serial.
+                                if (out.platform_hit_count > 1) {
+                                    out.platform_overflow = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Unit-on-unit collision read-only broadphase + OBB contact (W7-P4).
+                if (moho) {
+                    out.has_unit_collision = true;
+                    out.unit_collision_nonempty =
+                        compute_unit_collision_hits(*this, u, true, col_hits_data[k]) &&
+                        col_hits_data[k].size() > 0;
+                }
+
+                // 4. Terrain/layer/ground_stance/air track_lift_ground read-only probes.
+                u.compute_step_terrain_prepass(terr, moho, out);
+            }
+        });
+    };
+
+    // W7-S4: Lazy speculative parallel prepass for ballistic & tracking projectiles in `walk`,
+    // with exact LineColliderGrid delta invalidation so local impacts do not invalidate the batch.
     const bool proj_pool_available = !force_serial_projectiles_ &&
                                      entity_registry_.grid_initialized() &&
                                      worker_pool().workers() > 0 && armies_.size() <= 32;
-    const LineColliderGrid* const line_grid = &entity_registry_.line_colliders();
+    LineColliderGrid* const line_grid_mut = &entity_registry_.line_colliders_mut();
+    const LineColliderGrid* const line_grid = line_grid_mut;
+    struct DeltaRecordGuard {
+        LineColliderGrid* grid = nullptr;
+        ~DeltaRecordGuard() {
+            if (grid) grid->end_delta_recording();
+        }
+    } delta_record_guard{line_grid_mut};
     struct SpecProjJob {
         size_t walk_idx = 0;
         const Projectile* proj = nullptr;
@@ -3876,11 +4321,14 @@ void SimState::update_entities() {
     constexpr size_t kProjRespecThreshold = 64;
     constexpr size_t kProjGrain = 16;
     constexpr u32 kProjMaxRespecs = 3;
+    constexpr u32 kProjQuietBeforeRespec = 16;
     bool proj_spec_attempted = false;
     bool proj_spec_active = false;
     u64 proj_spec_epoch = 0;
+    u64 proj_spec_alliance_epoch = 0;
     size_t proj_spec_walk_limit = 0;
     u32 proj_respec_count = 0;
+    u32 proj_quiet_since_mutation = 0;
 
     const auto dispatch_proj_spec = [&](size_t start_idx, size_t min_count) {
         proj_jobs.clear();
@@ -3889,11 +4337,12 @@ void SimState::update_entities() {
             const Entity* ce = entity_registry_.find(walk[j]);
             if (!ce || ce->walk() != Entity::Walk::Stepping || !ce->is_projectile()) continue;
             const auto* cp = static_cast<const Projectile*>(ce);
-            if (!cp->can_speculate_ballistic()) continue;
+            if (!cp->can_speculate_step(tick_count_)) continue;
             proj_jobs.push_back({j, cp});
         }
         if (proj_jobs.size() < min_count) {
             proj_spec_active = false;
+            line_grid_mut->end_delta_recording();
             return;
         }
         proj_steps.resize(proj_jobs.size());
@@ -3906,22 +4355,66 @@ void SimState::update_entities() {
             proj_slot_by_walk[proj_jobs[k].walk_idx] = static_cast<u32>(k);
         }
         proj_spec_epoch = proj_world_epoch_;
+        proj_spec_alliance_epoch = alliance_epoch_;
         proj_spec_walk_limit = limit;
         proj_spec_active = true;
+        proj_quiet_since_mutation = 0;
+        line_grid_mut->begin_delta_recording();
 
         const SpecProjJob* const jobs_data = proj_jobs.data();
         ProjectileSpeculativeStep* const steps_data = proj_steps.data();
         const u64 snap_epoch = proj_spec_epoch;
+        const u32 cur_tick = tick_count_;
         const map::Terrain* const terr = terrain_.get();
         PROFILE_ZONE("Sim::entities_projectiles_par");
         worker_pool().parallel_for(proj_jobs.size(), kProjGrain, [&](size_t lo, size_t hi) {
             for (size_t k = lo; k < hi; ++k) {
-                jobs_data[k].proj->speculate_ballistic_step(SECONDS_PER_TICK, entity_registry_,
-                                                            this, terr, line_grid, snap_epoch,
-                                                            steps_data[k]);
+                jobs_data[k].proj->speculate_step(SECONDS_PER_TICK, cur_tick, entity_registry_,
+                                                  this, terr, line_grid, snap_epoch, steps_data[k]);
             }
         });
     };
+
+    // W7-S2 Phase B: Deferred parallel disjoint pure manipulator batch (flushed before the first
+    // non-unit in `walk`, before `follow_parent` if a parent unit was deferred, and at end of
+    // walk).
+    thread_local std::vector<Unit*> deferred_manip_units;
+    deferred_manip_units.clear();
+    const bool enable_deferred_manips = !force_serial_units_ && worker_pool().workers() > 0;
+    const auto flush_deferred_manips = [&]() {
+        if (deferred_manip_units.empty()) return;
+        const size_t n = deferred_manip_units.size();
+        Unit** const units_data = deferred_manip_units.data();
+        const f32 dt = static_cast<f32>(SECONDS_PER_TICK);
+        if (n >= 32 && enable_deferred_manips) {
+            PROFILE_ZONE("Sim::entities_manips_par");
+            worker_pool().parallel_for(n, 16, [units_data, dt](size_t lo, size_t hi) {
+                for (size_t k = lo; k < hi; ++k) {
+                    units_data[k]->run_deferred_pure_manipulators(dt);
+                }
+            });
+        } else {
+            for (size_t k = 0; k < n; ++k) {
+                units_data[k]->run_deferred_pure_manipulators(dt);
+            }
+        }
+        deferred_manip_units.clear();
+    };
+    struct DeferredManipGuard {
+        std::vector<Unit*>* sink = nullptr;
+        ~DeferredManipGuard() {
+            Unit::set_deferred_manip_sink(nullptr);
+            if (sink) {
+                for (Unit* u : *sink) {
+                    if (u) u->run_deferred_pure_manipulators(static_cast<f32>(SECONDS_PER_TICK));
+                }
+                sink->clear();
+            }
+        }
+    } deferred_manip_guard{&deferred_manip_units};
+    if (enable_deferred_manips) {
+        Unit::set_deferred_manip_sink(&deferred_manip_units);
+    }
 
     size_t last_step = 0;
     for (size_t i = 0; i < walk.size(); ++i) {
@@ -3940,11 +4433,10 @@ void SimState::update_entities() {
         // the frame; a wait no step has ended since the last (a cycle) is let go.
         if (parent && parent->walk() == Entity::Walk::Stepping &&
             parent->stepped_tick() != tick_count_ && parent->stepped_tick() == e->stepped_tick()) {
-            auto again = std::find_if(put_back_scratch.begin(), put_back_scratch.end(),
-                                      [id](const auto& p) { return p.first == id; });
+            auto again = put_back_scratch.find(id);
             if (again == put_back_scratch.end() || again->second < last_step) {
                 if (again == put_back_scratch.end()) {
-                    put_back_scratch.emplace_back(id, i);
+                    put_back_scratch.emplace(id, i);
                 } else {
                     again->second = i;
                 }
@@ -3954,11 +4446,20 @@ void SimState::update_entities() {
         }
         last_step = i;
         if (parent) {
-            followed_.push_back({id, parent->entity_id(), parent->pending_position(),
+            if (parent->is_unit()) {
+                auto* pu = static_cast<Unit*>(parent);
+                if (pu->manipulators_deferred()) {
+                    pu->run_deferred_pure_manipulators(static_cast<f32>(SECONDS_PER_TICK));
+                }
+            }
+            followed_.push_back({id, parent->entity_id(), e, parent, parent->pending_position(),
                                  parent->pending_orientation()});
             if (!e->is_collision_beam()) {
                 follow_parent(*e, *parent);
             }
+        }
+        if (!e->is_unit() && !deferred_manip_units.empty()) {
+            flush_deferred_manips();
         }
         if (profiling) {
             StepZone want = StepZone::Other;
@@ -3969,32 +4470,124 @@ void SimState::update_entities() {
             else if (e->is_prop()) want = StepZone::Prop;
             zone_guard.switch_to(want, zone_name(want));
         }
+        const Unit::StepPrepass* unit_prepass = nullptr;
+        const UnitCollisionHits* unit_col_hit_ptr = nullptr;
+        bool unit_spatial_valid = false;
+        bool unit_prop_valid = false;
+        const u64 unit_epoch_before = unit_step_world_epoch_;
+        if (e->is_unit() && unit_pool_available) {
+            const auto* u = static_cast<const Unit*>(e);
+            if (!u->destroyed() && !u->is_dying() && !u->parent_entity_id() && !u->transport_id() &&
+                !u->is_stationary_step_fast_path()) {
+                if (!unit_spec_attempted) {
+                    unit_spec_attempted = true;
+                    dispatch_unit_spec(i, kUnitParallelThreshold);
+                } else if (unit_spec_active && unit_step_world_epoch_ != unit_spec_world_epoch &&
+                           unit_quiet_since_mutation >= kUnitQuietBeforeRespec &&
+                           unit_respec_count < kUnitMaxRespecs) {
+                    ++unit_respec_count;
+                    dispatch_unit_spec(i, kUnitRespecThreshold);
+                }
+                if (unit_spec_active && i < unit_spec_walk_limit) {
+                    const u32 slot = unit_slot_by_walk[i];
+                    if (slot != kNoUnitSlot) {
+                        const UnitStepPrepass& cand = unit_prepasses[slot];
+                        const auto eq_f32 = [](f32 a, f32 b) {
+                            return std::bit_cast<u32>(a) == std::bit_cast<u32>(b);
+                        };
+                        const auto eq_v3 = [&](const Vector3& a, const Vector3& b) {
+                            return eq_f32(a.x, b.x) && eq_f32(a.y, b.y) && eq_f32(a.z, b.z);
+                        };
+                        const auto eq_q = [&](const Quaternion& a, const Quaternion& b) {
+                            return eq_f32(a.x, b.x) && eq_f32(a.y, b.y) && eq_f32(a.z, b.z) &&
+                                   eq_f32(a.w, b.w);
+                        };
+                        const u8 cur_flags = static_cast<u8>(
+                            (u->surface_collision() ? 1u : 0u) | (u->pushed() ? 2u : 0u) |
+                            (u->is_dying() ? 4u : 0u) | (u->is_being_built() ? 8u : 0u) |
+                            ((static_cast<u8>(u->layer_enum()) & 0x0Fu) << 4));
+                        const bool inputs_unchanged =
+                            cand.unit == u && cur_flags == cand.snapshot_spatial_flags &&
+                            eq_v3(u->position(), cand.snapshot_pos) &&
+                            eq_q(u->orientation(), cand.snapshot_ori) &&
+                            eq_v3(u->motion_velocity(), cand.snapshot_motion_vel) &&
+                            eq_v3(u->velocity(), cand.snapshot_vel);
+                        unit_prepass = &cand;
+                        unit_col_hit_ptr = &unit_col_hits[slot];
+                        unit_spatial_valid =
+                            inputs_unchanged && (unit_step_world_epoch_ == unit_spec_world_epoch);
+                        unit_prop_valid =
+                            unit_spatial_valid && (order_work_epoch_ == unit_spec_prop_epoch);
+                    }
+                }
+            }
+        }
         const ProjectileSpeculativeStep* proj_spec = nullptr;
+        bool proj_spec_delta_verified = false;
+        const u64 proj_epoch_before = proj_world_epoch_;
         if (e->is_projectile() && proj_pool_available) {
             const auto* p = static_cast<const Projectile*>(e);
-            if (p->can_speculate_ballistic()) {
+            if (p->can_speculate_step(tick_count_)) {
                 if (!proj_spec_attempted) {
                     proj_spec_attempted = true;
                     dispatch_proj_spec(i, kProjParallelThreshold);
-                } else if (proj_spec_active && proj_world_epoch_ != proj_spec_epoch &&
-                           proj_respec_count < kProjMaxRespecs) {
-                    ++proj_respec_count;
-                    dispatch_proj_spec(i, kProjRespecThreshold);
+                } else if (proj_spec_active && proj_world_epoch_ != proj_spec_epoch) {
+                    const bool delta_overflowed = (alliance_epoch_ != proj_spec_alliance_epoch) ||
+                                                  line_grid->delta_overflowed();
+                    if (delta_overflowed && proj_quiet_since_mutation >= kProjQuietBeforeRespec &&
+                        proj_respec_count < kProjMaxRespecs) {
+                        ++proj_respec_count;
+                        dispatch_proj_spec(i, kProjRespecThreshold);
+                    }
                 }
-                if (proj_spec_active && proj_world_epoch_ == proj_spec_epoch &&
-                    i < proj_spec_walk_limit) {
+                if (proj_spec_active && i < proj_spec_walk_limit) {
                     const u32 slot = proj_slot_by_walk[i];
                     if (slot != kNoProjSlot) {
-                        proj_spec = &proj_steps[slot];
+                        const ProjectileSpeculativeStep& cand = proj_steps[slot];
+                        if (proj_world_epoch_ == proj_spec_epoch) {
+                            proj_spec = &cand;
+                        } else if (alliance_epoch_ == proj_spec_alliance_epoch &&
+                                   !line_grid->delta_overflowed() && cand.valid) {
+                            const bool check_colliders = !cand.has_water_crossing &&
+                                                         !cand.hits_overflowed &&
+                                                         ((cand.inputs.flags & 32u) != 0);
+                            if (!line_grid->delta_affects_segment(
+                                    cand.sweep_min.x, cand.sweep_max.x, cand.sweep_min.y,
+                                    cand.sweep_max.y, cand.sweep_min.z, cand.sweep_max.z,
+                                    cand.hits.data(), cand.hit_count, cand.inputs.launcher_id,
+                                    cand.inputs.target_entity_id, check_colliders)) {
+                                proj_spec = &cand;
+                                proj_spec_delta_verified = true;
+                            }
+                        }
                     }
                 }
             }
         }
         e->set_stepped_tick(tick_count_);
-        const Entity::Walk next = step_entity(*e, parent != nullptr, ctx, proj_spec, line_grid);
-        e = entity_registry_.find(id);
-        if (!e) {
-            continue;
+        const u64 destroy_epoch_before = entity_registry_.destroy_epoch();
+        const Entity::Walk next =
+            step_entity(*e, parent != nullptr, ctx, proj_spec, line_grid, proj_spec_delta_verified,
+                        unit_prepass, unit_col_hit_ptr, unit_spatial_valid, unit_prop_valid);
+        if (unit_spec_active) {
+            if (unit_step_world_epoch_ != unit_epoch_before) {
+                unit_quiet_since_mutation = 0;
+            } else {
+                ++unit_quiet_since_mutation;
+            }
+        }
+        if (proj_spec_active) {
+            if (proj_world_epoch_ != proj_epoch_before) {
+                proj_quiet_since_mutation = 0;
+            } else {
+                ++proj_quiet_since_mutation;
+            }
+        }
+        if (entity_registry_.destroy_epoch() != destroy_epoch_before) {
+            e = entity_registry_.find(id);
+            if (!e) {
+                continue;
+            }
         }
         if (next == Entity::Walk::Stepping) {
             walked_scratch.push_back(id);
@@ -4002,6 +4595,9 @@ void SimState::update_entities() {
             e->set_walk(next);
         }
     }
+    Unit::set_deferred_manip_sink(nullptr);
+    flush_deferred_manips();
+    follow_destroy_epoch_ = entity_registry_.destroy_epoch();
     zone_guard.clear();
     walk.swap(walked_scratch);
     walked_scratch.clear();
@@ -4209,8 +4805,8 @@ void SimState::feed_influence_map() {
     // A dead structure's entry goes once the army sees where it stood, or
     // it was an ally's; a mobile unit's fades out instead.
     std::vector<EntityId> gone;
-    map->for_each_entry([&](const InfluenceMap::EntryView& v) {
-        if (v.mobile || is_fake_blip(v.id) || alive(entity_registry_.find(v.id))) {
+    map->for_each_structure_entry([&](const InfluenceMap::EntryView& v) {
+        if (is_fake_blip(v.id) || alive(entity_registry_.find(v.id))) {
             return;
         }
         if (is_ally(owner, v.source_army) || (recon_at(v.position, a) & kReconLOS) != 0)
@@ -4408,6 +5004,40 @@ void SimState::sync_intel() {
         rec.last_pos = pos;
     };
 
+    // W7-S6b: Batch moving-unit IntelGrid::move_circle_world updates partitioned strictly by
+    // destination (target_army, target_layer) so cross-army Stealth/Cloak fields and per-army
+    // Vision/Radar/Sonar/Omni grids execute in parallel with zero write-write races.
+    struct PendingIntelMove {
+        f32 from_x = 0.0f;
+        f32 from_z = 0.0f;
+        f32 to_x = 0.0f;
+        f32 to_z = 0.0f;
+        u32 radius = 0;
+    };
+    const size_t total_buckets = static_cast<size_t>(armies) * map::kIntelLayers;
+    thread_local std::vector<std::vector<PendingIntelMove>> move_buckets;
+    if (move_buckets.size() < total_buckets) move_buckets.resize(total_buckets);
+    for (size_t b = 0; b < total_buckets; ++b) move_buckets[b].clear();
+    size_t pending_move_count = 0;
+    const auto queue_intel_move = [&](i32 src_army, IntelSource source, const Vector3& from,
+                                      const Vector3& to, u32 radius) {
+        if (!intel_grids_ || src_army < 0 || radius == 0) return;
+        ++intel_world_epoch_;
+        const size_t layer_idx = static_cast<size_t>(intel_source_layer(source));
+        if (intel_source_is_field(source)) {
+            for (u32 dst = 0; dst < armies; ++dst) {
+                if (dst == static_cast<u32>(src_army)) continue;
+                move_buckets[static_cast<size_t>(dst) * map::kIntelLayers + layer_idx].push_back(
+                    {from.x, from.z, to.x, to.z, radius});
+                ++pending_move_count;
+            }
+        } else if (static_cast<u32>(src_army) < armies) {
+            move_buckets[static_cast<size_t>(src_army) * map::kIntelLayers + layer_idx].push_back(
+                {from.x, from.z, to.x, to.z, radius});
+            ++pending_move_count;
+        }
+    };
+
     // Each live unit keeps its PaintedIntel inline (zero map lookups); stationary units whose
     // painting intel did not change take an O(1) skip, and moving units with unchanged switches
     // iterate only their active source bitmask (typically 1 bit: Vision).
@@ -4453,7 +5083,7 @@ void SimState::sync_intel() {
                     if (update || stopped) {
                         h.last_tick = tick;
                         if (pos.x != h.pos.x || pos.y != h.pos.y || pos.z != h.pos.z) {
-                            paint_intel_move(army, static_cast<IntelSource>(s), h.pos, pos,
+                            queue_intel_move(army, static_cast<IntelSource>(s), h.pos, pos,
                                              h.radius);
                             h.pos = pos;
                         }
@@ -4494,6 +5124,39 @@ void SimState::sync_intel() {
         sync_enabled_mask(unit);
         unit.clear_intel_dirty();
     });
+
+    if (pending_move_count > 0) {
+        thread_local std::vector<size_t> active_buckets;
+        active_buckets.clear();
+        for (size_t b = 0; b < total_buckets; ++b) {
+            if (!move_buckets[b].empty()) active_buckets.push_back(b);
+        }
+        const size_t* const active_data = active_buckets.data();
+        const auto* const buckets_data = move_buckets.data();
+        map::IntelGrids* const grids = intel_grids_.get();
+        const auto apply_bucket = [buckets_data, grids](size_t b) {
+            const u32 dst_army = static_cast<u32>(b / map::kIntelLayers);
+            const auto dst_layer = static_cast<map::IntelLayer>(b % map::kIntelLayers);
+            map::IntelGrid& grid = grids->grid(dst_army, dst_layer);
+            for (const PendingIntelMove& mv : buckets_data[b]) {
+                grid.move_circle_world(mv.from_x, mv.from_z, mv.to_x, mv.to_z, mv.radius);
+            }
+        };
+        if (!force_serial_recon_ && worker_pool().workers() > 0 && pending_move_count >= 32 &&
+            active_buckets.size() > 1) {
+            PROFILE_ZONE("Sim::sync_intel_par");
+            worker_pool().parallel_for(active_buckets.size(), 1,
+                                       [active_data, &apply_bucket](size_t lo, size_t hi) {
+                                           for (size_t k = lo; k < hi; ++k) {
+                                               apply_bucket(active_data[k]);
+                                           }
+                                       });
+        } else {
+            for (size_t b : active_buckets) {
+                apply_bucket(b);
+            }
+        }
+    }
     // Script entities' intel (VizMarkers), forgotten once the entity is gone.
     if (!entity_intel_.empty()) {
         const auto wanted_of = [](const auto& intel) {
@@ -4919,13 +5582,16 @@ void SimState::recon_tick(u32 army) {
         samples_data = samples.data();
     }
 
+    const u64 initial_destroy_epoch = entity_registry_.destroy_epoch();
     const auto sample_range = [&](size_t begin_idx, size_t end_idx) {
         PROFILE_ZONE("Sim::visibility_recon_par");
         const size_t n = end_idx - begin_idx;
+        const bool pointers_valid = entity_registry_.destroy_epoch() == initial_destroy_epoch;
         worker_pool().parallel_for(n, kReconGrain, [&](size_t lo, size_t hi) {
             for (size_t k = lo; k < hi; ++k) {
                 const size_t idx = begin_idx + k;
-                Entity* e = entity_registry_.find(recon_units_scratch_[idx]);
+                Entity* e = pointers_valid ? static_cast<Entity*>(recon_units_scratch_[idx].second)
+                                           : entity_registry_.find(recon_units_scratch_[idx].first);
                 if (!e || e->destroyed()) {
                     samples_data[idx] = {nullptr, 0};
                     continue;
@@ -4936,7 +5602,6 @@ void SimState::recon_tick(u32 army) {
     };
 
     u64 snapshot_epoch = intel_world_epoch_;
-    u64 snapshot_alliance = alliance_digest();
     size_t sample_end = 0;
     if (pool_available) {
         sample_range(0, count);
@@ -4947,7 +5612,7 @@ void SimState::recon_tick(u32 army) {
     u32 respec_count = 0;
     size_t quiet_since_mutation = 0;
     for (size_t idx = 0; idx < count; ++idx) {
-        const EntityId id = recon_units_scratch_[idx];
+        const EntityId id = recon_units_scratch_[idx].first;
         Entity* e = nullptr;
         u8 f = 0;
         if (pool_available && intel_world_epoch_ == snapshot_epoch && idx < sample_end) {
@@ -4968,7 +5633,9 @@ void SimState::recon_tick(u32 army) {
                 if (!e) continue;
                 f = samples[idx].flags;
             } else {
-                e = entity_registry_.find(id);
+                e = (entity_registry_.destroy_epoch() == initial_destroy_epoch)
+                        ? static_cast<Entity*>(recon_units_scratch_[idx].second)
+                        : entity_registry_.find(id);
                 if (!e || e->destroyed()) {
                     continue;
                 }
@@ -5024,10 +5691,6 @@ void SimState::recon_tick(u32 army) {
             if (had) {
                 u.set_recon_held_stamp(held_stamp);
                 fire(id, was, now);
-                if (const u64 cur_alliance = alliance_digest(); cur_alliance != snapshot_alliance) {
-                    ++intel_world_epoch_;
-                    snapshot_alliance = cur_alliance;
-                }
             }
         } else {
             const EntityVisSnapshot now{(now_bits & kReconLOS) != 0, (now_bits & kReconRadar) != 0,
@@ -5045,10 +5708,6 @@ void SimState::recon_tick(u32 army) {
             }
             if (had) {
                 fire(id, was, now);
-                if (const u64 cur_alliance = alliance_digest(); cur_alliance != snapshot_alliance) {
-                    ++intel_world_epoch_;
-                    snapshot_alliance = cur_alliance;
-                }
             }
         }
         if (intel_world_epoch_ == epoch_before) {
@@ -5117,45 +5776,52 @@ Vector3 SimState::jam_offset(const Unit& u) {
 }
 
 // UpdateBlips keeps a jammer's fakes only where its army held the jammer's blip before this tick.
-void SimState::fill_units_by_army(std::vector<EntityId>& out) const {
+void SimState::fill_units_by_army(std::vector<std::pair<EntityId, Unit*>>& out) const {
     if (units_by_army_dirty_) {
         units_by_army_cache_.clear();
         const auto& overflow = entity_registry_.overflow_army_units();
         if (!overflow.empty()) {
-            std::vector<std::pair<i32, EntityId>> neg;
-            for (const Unit* u : overflow) {
+            std::vector<std::tuple<i32, EntityId, Unit*>> neg;
+            for (Unit* u : overflow) {
                 if (!u->destroyed() && u->army() < 0) {
-                    neg.emplace_back(u->army(), u->entity_id());
+                    neg.emplace_back(u->army(), u->entity_id(), u);
                 }
             }
-            std::sort(neg.begin(), neg.end());
-            for (const auto& [owner, id] : neg) {
-                units_by_army_cache_.push_back(id);
+            std::sort(neg.begin(), neg.end(), [](const auto& a, const auto& b) {
+                if (std::get<0>(a) != std::get<0>(b)) return std::get<0>(a) < std::get<0>(b);
+                return std::get<1>(a) < std::get<1>(b);
+            });
+            for (const auto& [owner, id, u] : neg) {
+                units_by_army_cache_.emplace_back(id, u);
             }
         }
         for (u32 a = 0; a < static_cast<u32>(EntityRegistry::kIndexedArmies); ++a) {
             const auto& units = entity_registry_.army_units(a);
             if (units.empty()) continue;
             const size_t start = units_by_army_cache_.size();
-            for (const Unit* u : units) {
+            for (Unit* u : units) {
                 if (!u->destroyed()) {
-                    units_by_army_cache_.push_back(u->entity_id());
+                    units_by_army_cache_.emplace_back(u->entity_id(), u);
                 }
             }
             std::sort(units_by_army_cache_.begin() + static_cast<std::ptrdiff_t>(start),
-                      units_by_army_cache_.end());
+                      units_by_army_cache_.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
         }
         if (!overflow.empty()) {
-            std::vector<std::pair<i32, EntityId>> hi;
-            for (const Unit* u : overflow) {
+            std::vector<std::tuple<i32, EntityId, Unit*>> hi;
+            for (Unit* u : overflow) {
                 if (!u->destroyed() &&
                     u->army() >= static_cast<i32>(EntityRegistry::kIndexedArmies)) {
-                    hi.emplace_back(u->army(), u->entity_id());
+                    hi.emplace_back(u->army(), u->entity_id(), u);
                 }
             }
-            std::sort(hi.begin(), hi.end());
-            for (const auto& [owner, id] : hi) {
-                units_by_army_cache_.push_back(id);
+            std::sort(hi.begin(), hi.end(), [](const auto& a, const auto& b) {
+                if (std::get<0>(a) != std::get<0>(b)) return std::get<0>(a) < std::get<0>(b);
+                return std::get<1>(a) < std::get<1>(b);
+            });
+            for (const auto& [owner, id, u] : hi) {
+                units_by_army_cache_.emplace_back(id, u);
             }
         }
         units_by_army_dirty_ = false;

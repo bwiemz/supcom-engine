@@ -74,7 +74,7 @@ static int luaB_setn (lua_State *L) {
 static int luaB_tinsert (lua_State *L) {
   int v = lua_gettop(L);  /* number of arguments */
   if (v == 2 && ttistable(L->base)) {
-    /* Fast path for 2-arg append table.insert(t, val): single t.n / sizes
+    /* Fast path for 2-arg append table.insert(t, val): single t.n / array_n
        probe + direct luaH_setnum instead of double getn/setn + C API calls. */
     TObject *tobj = L->base;
     Table *h = hvalue(tobj);
@@ -82,10 +82,11 @@ static int luaB_tinsert (lua_State *L) {
     TString *nk = g->n_key;
     int pos = -1;
     int has_field_n = 0;
-    if (nk == NULL) nk = g->n_key = luaS_newliteral(L, "n");
     if (h->lsizenode > 0) {
-      const TObject *nv = luaH_getstr(h, nk);
+      const TObject *nv;
       TObject tmp;
+      if (nk == NULL) nk = g->n_key = luaS_newliteral(L, "n");
+      nv = luaH_getstr(h, nk);
       if (ttisnumber(nv)) {
         int cur = cast(int, nvalue(nv));
         if (cur >= 0) { pos = cur + 1; has_field_n = 1; }
@@ -102,33 +103,20 @@ static int luaB_tinsert (lua_State *L) {
       setobj2t(luaH_setnum(L, h, pos), L->base + 1);
       return 0;
     }
-    {
-      const TObject *sv = luaH_getnum(hvalue(registry(L)), 2 /* ARRAYSIZE_REF */);
-      if (ttistable(sv)) {
-        Table *sizes = hvalue(sv);
-        const TObject *sn = sizes->lsizenode > 0 ? luaH_get(sizes, tobj) : &luaO_nilobject;
-        TObject tmp;
-        if (ttisnumber(sn)) {
-          int cur = cast(int, nvalue(sn));
-          if (cur >= 0) pos = cur + 1;
-        }
-        else if ((sn = luaV_tonumber(sn, &tmp)) != NULL) {
-          int cur = cast(int, nvalue(sn));
-          if (cur >= 0) pos = cur + 1;
-        }
-        if (pos < 0) {
-          int n = 0;
-          while (n < h->sizearray && !ttisnil(&h->array[n])) n++;
-          if (n == h->sizearray && h->lsizenode > 0) {
-            while (!ttisnil(luaH_getnum(h, n + 1))) n++;
-          }
-          pos = n + 1;
-        }
-        setnvalue(luaH_set(L, sizes, tobj), lua_numfloat(cast(lua_Number, pos)));
-        setobj2t(luaH_setnum(L, h, pos), L->base + 1);
-        return 0;
-      }
+    if (h->array_n >= 0) {
+      pos = h->array_n + 1;
     }
+    else {
+      int n = 0;
+      while (n < h->sizearray && !ttisnil(&h->array[n])) n++;
+      if (n == h->sizearray && h->lsizenode > 0) {
+        while (!ttisnil(luaH_getnum(h, n + 1))) n++;
+      }
+      pos = n + 1;
+    }
+    h->array_n = pos;
+    setobj2t(luaH_setnum(L, h, pos), L->base + 1);
+    return 0;
   }
   {
     int n = aux_getn(L, 1) + 1;

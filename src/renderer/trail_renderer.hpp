@@ -1,16 +1,15 @@
 #pragma once
 
 #include "core/types.hpp"
+#include "renderer/effect_slots.hpp"
 #include "renderer/vk_types.hpp"
 #include "sim/entity.hpp"
 
 #include <vulkan/vulkan.h>
 
 #include <array>
-#include <deque>
 #include <optional>
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -84,10 +83,15 @@ public:
 
     /// Whether effect `id` is a trail it draws (one with a blueprint): the
     /// overlay leaves those to it.
-    bool draws_effect(u32 id) const { return emitters_.count(id) > 0; }
+    bool draws_effect(u32 id) const { return effects_.is(id, Slots::Kind::Pooled); }
     /// Whether effect `id` is a trail its blueprint leaves out at this
     /// fidelity, never made: the overlay leaves those be too.
-    bool unmade(u32 id) const { return unmade_.count(id) > 0; }
+    bool unmade(u32 id) const { return effects_.is(id, Slots::Kind::Unmade); }
+    /// draws_effect(id) || unmade(id), in one lookup.
+    bool claims(u32 id) const {
+        const Slots::Slot* s = effects_.find(id);
+        return s && (s->kind == Slots::Kind::Pooled || s->kind == Slots::Kind::Unmade);
+    }
     /// graphics_Fidelity (0 low, 1 medium, 2 high), as the particles take it.
     void set_fidelity(int fidelity) { fidelity_ = fidelity; }
 
@@ -101,11 +105,14 @@ private:
         sim::Vector3 pos;
         u32 tick = 0;
     };
+    /// Points a trail keeps: its newest, and the ones before it that a
+    /// catch-up can reach back to.
+    static constexpr size_t kPointsKept = MAX_CATCHUP + 2;
     /// One trail effect's emitter (CEfxTrailEmitter).
     struct Emitter {
         const TrailBlueprintData* bp = nullptr;
         const std::string* blueprint = nullptr;
-        std::deque<Point> points;      ///< its last points, newest last
+        RecentRing<Point, kPointsKept> points; ///< its last points, newest last
         u32 first_tick = 0;            ///< when it appeared
         u32 missed = 0;                ///< ticks it didn't emit (mTrailLength)
         bool created = false;          ///< it has emitted (so has a last direction)
@@ -155,9 +162,11 @@ private:
     AllocatedBuffer vertex_buf_[FRAMES_IN_FLIGHT] = {};
     void* vertex_mapped_[FRAMES_IN_FLIGHT] = {};
 
-    std::unordered_map<u32, Emitter> emitters_;
-    std::unordered_set<u32> unknown_;       ///< trail effects without a readable blueprint
-    std::unordered_set<u32> unmade_;        ///< trails left out at the fidelity they came at
+    using Slots = EffectSlots<Emitter>;
+    /// Every trail effect made (pooled), without a readable blueprint
+    /// (Unknown), or left out at the fidelity it came at (Unmade); each
+    /// tick's gone swept.
+    Slots effects_;
     int fidelity_ = 2;
     bool record_drawn_ = true;
     std::unordered_set<std::string> names_; ///< blueprint paths the segments point at
@@ -166,7 +175,6 @@ private:
     bool deferred_blueprints_ = false; ///< retry cold effects even while paused
     std::vector<Group> groups_;
     std::vector<Drawn> drawn_;
-    std::vector<u32> live_ids_;
     std::vector<Ribbon> ribbons_;
     std::vector<
         std::pair<const TrailBlueprintData*, std::pair<const GPUTexture*, const GPUTexture*>>>

@@ -409,6 +409,7 @@ Table *luaH_new (lua_State *L, int narray, int lnhash) {
   /* temporary values (kept only if some malloc fails) */
   t->array = NULL;
   t->sizearray = 0;
+  t->array_n = -1;
   t->lsizenode = 0;
   t->node = NULL;
   setarrayvector(L, t, narray);
@@ -640,6 +641,7 @@ TObject *luaH_set (lua_State *L, Table *t, const TObject *key) {
   }
   const TObject *p = luaH_get(t, key);
   t->flags = 0;
+  t->extra_flags &= cast(lu_byte, ~TABLE_NO_METATABLE_FIELD);
   if (p != &luaO_nilobject)
     return cast(TObject *, p);
   else {

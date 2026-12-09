@@ -4,8 +4,10 @@
 #include "sim/entity_registry.hpp"
 
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <utility>
 
 #include <fmt/format.h>
@@ -104,6 +106,177 @@ void push_item(lua_State* L, const EngineStats::Item& item) {
     lua_rawset(L, -3);
 }
 
+struct PublishKeys {
+    int name;
+    int value;
+    int type;
+    int children;
+    int blueprints;
+    int type_integer;
+    int type_float;
+    int type_string;
+};
+
+bool lua_string_equals(lua_State* L, int idx, std::string_view expected) {
+    if (lua_type(L, idx) != LUA_TSTRING) return false;
+    const size_t len = lua_strlen(L, idx);
+    if (len != expected.size()) return false;
+    if (len == 0) return true;
+    const char* s = lua_tostring(L, idx);
+    return s != nullptr && std::memcmp(s, expected.data(), len) == 0;
+}
+
+/// Update an existing __EngineStats Lua table tree in place to avoid allocating
+/// ~25 tables and strings every frame on ui_L. Returns false if any script
+/// replaced/clobbered a table or the shape shrank so publish() rebuilds cleanly.
+bool update_item_in_place(lua_State* L, int tbl_idx, const EngineStats::Item& item, bool is_root,
+                          const PublishKeys& keys) {
+    lua_pushvalue(L, keys.name);
+    lua_rawget(L, tbl_idx);
+    const bool same_name = lua_string_equals(L, -1, item.name);
+    lua_pop(L, 1);
+    if (!same_name) return false;
+
+    switch (item.type) {
+    case EngineStats::Item::Type::Integer:
+        lua_pushvalue(L, keys.value);
+        lua_pushnumber(L, item.integer);
+        lua_rawset(L, tbl_idx);
+        lua_pushvalue(L, keys.type);
+        lua_pushvalue(L, keys.type_integer);
+        lua_rawset(L, tbl_idx);
+        break;
+    case EngineStats::Item::Type::Float:
+        lua_pushvalue(L, keys.value);
+        lua_pushnumber(L, item.number);
+        lua_rawset(L, tbl_idx);
+        lua_pushvalue(L, keys.type);
+        lua_pushvalue(L, keys.type_float);
+        lua_rawset(L, tbl_idx);
+        break;
+    case EngineStats::Item::Type::String:
+        lua_pushvalue(L, keys.value);
+        lua_rawget(L, tbl_idx);
+        if (item.text.empty()) {
+            const bool was_nil = lua_isnil(L, -1);
+            lua_pop(L, 1);
+            if (!was_nil) {
+                lua_pushvalue(L, keys.value);
+                lua_pushnil(L);
+                lua_rawset(L, tbl_idx);
+            }
+        } else {
+            const bool same_val = lua_string_equals(L, -1, item.text);
+            lua_pop(L, 1);
+            if (!same_val) {
+                lua_pushvalue(L, keys.value);
+                lua_pushlstring(L, item.text.data(), item.text.size());
+                lua_rawset(L, tbl_idx);
+            }
+        }
+        lua_pushvalue(L, keys.type);
+        lua_pushvalue(L, keys.type_string);
+        lua_rawset(L, tbl_idx);
+        break;
+    case EngineStats::Item::Type::None:
+        lua_pushvalue(L, keys.value);
+        lua_rawget(L, tbl_idx);
+        if (!lua_isnil(L, -1)) {
+            lua_pop(L, 1);
+            lua_pushvalue(L, keys.value);
+            lua_pushnil(L);
+            lua_rawset(L, tbl_idx);
+        } else {
+            lua_pop(L, 1);
+        }
+        lua_pushvalue(L, keys.type);
+        lua_rawget(L, tbl_idx);
+        if (!lua_isnil(L, -1)) {
+            lua_pop(L, 1);
+            lua_pushvalue(L, keys.type);
+            lua_pushnil(L);
+            lua_rawset(L, tbl_idx);
+        } else {
+            lua_pop(L, 1);
+        }
+        break;
+    }
+
+    if (!item.blueprints.empty()) return false;
+    lua_pushvalue(L, keys.blueprints);
+    lua_rawget(L, tbl_idx);
+    const bool bp_nil = lua_isnil(L, -1);
+    lua_pop(L, 1);
+    if (!bp_nil) return false;
+
+    lua_pushvalue(L, keys.children);
+    lua_rawget(L, tbl_idx);
+    if (item.children.empty()) {
+        if (is_root) {
+            if (!lua_istable(L, -1)) {
+                lua_pop(L, 1);
+                return false;
+            }
+            const int existing_n = luaL_getn(L, -1);
+            lua_rawgeti(L, -1, 1);
+            const bool first_nil = lua_isnil(L, -1);
+            lua_pop(L, 2);
+            return existing_n == 0 && first_nil;
+        }
+        const bool ch_nil = lua_isnil(L, -1);
+        lua_pop(L, 1);
+        return ch_nil;
+    }
+
+    if (!lua_istable(L, -1)) {
+        const bool was_nil = lua_isnil(L, -1);
+        lua_pop(L, 1);
+        if (is_root || !was_nil) return false;
+        // A leaf gained its first dynamic child: attach a new Children table.
+        lua_pushvalue(L, keys.children);
+        lua_newtable(L);
+        int n = 0;
+        for (const auto& c : item.children) {
+            push_item(L, *c);
+            lua_rawseti(L, -2, ++n);
+        }
+        luaL_setn(L, -1, n);
+        lua_rawset(L, tbl_idx);
+        return true;
+    }
+
+    const int children_idx = lua_gettop(L);
+    const int target_n = static_cast<int>(item.children.size());
+    const int existing_n = luaL_getn(L, children_idx);
+    if (existing_n > target_n) {
+        lua_pop(L, 1);
+        return false;
+    }
+    for (int i = 0; i < target_n; ++i) {
+        lua_rawgeti(L, children_idx, i + 1);
+        if (lua_istable(L, -1)) {
+            if (!update_item_in_place(L, lua_gettop(L), *item.children[static_cast<size_t>(i)],
+                                      false, keys)) {
+                lua_pop(L, 2);
+                return false;
+            }
+            lua_pop(L, 1);
+        } else if (lua_isnil(L, -1)) {
+            lua_pop(L, 1);
+            push_item(L, *item.children[static_cast<size_t>(i)]);
+            lua_rawseti(L, children_idx, i + 1);
+        } else {
+            lua_pop(L, 2);
+            return false;
+        }
+    }
+    if (existing_n != target_n) {
+        luaL_setn(L, children_idx, target_n);
+    }
+    lua_pop(L, 1);
+    return true;
+}
+
 } // namespace
 
 EngineStats::Item& EngineStats::item(std::string_view path) {
@@ -154,7 +327,29 @@ void EngineStats::push(lua_State* L) const {
 }
 
 void EngineStats::publish(lua_State* L) const {
-    lua_pushstring(L, "__EngineStats");
+    const int base_top = lua_gettop(L);
+    lua_pushliteral(L, "__EngineStats");
+    lua_rawget(L, LUA_GLOBALSINDEX);
+    if (lua_istable(L, -1)) {
+        const int root_idx = lua_gettop(L);
+        lua_pushliteral(L, "Name");
+        lua_pushliteral(L, "Value");
+        lua_pushliteral(L, "Type");
+        lua_pushliteral(L, "Children");
+        lua_pushliteral(L, "Blueprints");
+        lua_pushliteral(L, "Integer");
+        lua_pushliteral(L, "Float");
+        lua_pushliteral(L, "String");
+        const PublishKeys keys{root_idx + 1, root_idx + 2, root_idx + 3, root_idx + 4,
+                               root_idx + 5, root_idx + 6, root_idx + 7, root_idx + 8};
+        const bool updated = update_item_in_place(L, root_idx, root_, true, keys);
+        lua_settop(L, base_top);
+        if (updated) return;
+    } else {
+        lua_settop(L, base_top);
+    }
+
+    lua_pushliteral(L, "__EngineStats");
     push(L);
     lua_rawset(L, LUA_GLOBALSINDEX);
 }
@@ -166,6 +361,18 @@ void EngineStats::note_frame(f32 frame_seconds) {
 }
 
 void EngineStats::note_memory() {
+    using Clock = std::chrono::steady_clock;
+    static const EngineStats* last_owner = nullptr;
+    static Clock::time_point last_sample{};
+    const Clock::time_point now = Clock::now();
+    // Throttle /proc/self/statm polling to ~4 Hz once this instance has populated Heap_*.
+    if (last_owner == this && find("Heap_Reserved") != nullptr &&
+        (now - last_sample) < std::chrono::milliseconds(250)) {
+        return;
+    }
+    last_owner = this;
+    last_sample = now;
+
     const platform::MemoryUsage usage = platform::memory_usage();
     const auto reserved = static_cast<i64>(usage.address_space);
     const auto resident = static_cast<i64>(usage.resident);

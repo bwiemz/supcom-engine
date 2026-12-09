@@ -73,7 +73,11 @@ public:
     bool update_deferred(const NavUnit& unit, const PathWorld& world, PathQueue& queue);
     /// Conservative O(1) pre-check: true if `update()` for this unit at `(x, z)` could end in
     /// `State::Idle` or `State::Failed` (causing `Navigator::busy()` to flip or `steer_stop()`).
-    bool may_stop(f32 x, f32 z) const;
+    /// `moved` and `immobile` are the NavUnit's: a unit that moved (or may not) restarts its
+    /// no-progress count, so that count alone can't stop it this tick.
+    bool may_stop(f32 x, f32 z, bool moved, bool immobile) const;
+    /// The same not knowing whether it moved.
+    bool may_stop(f32 x, f32 z) const { return may_stop(x, z, false, false); }
     /// Steering found the way blocked (Moho's CAiNavigatorLand::Func1, which
     /// CAiSteeringImpl calls once a unit pushed back off a cell it won't fit
     /// settles): the next update asks the way to its next cell afresh.
@@ -110,21 +114,32 @@ public:
     void on_path_event(bool reached, const std::vector<Cell>& cells) override;
 
 private:
+    /// Stack-local per-update hoisted blocker owner and TerrainCapsCache entry (0 bytes on
+    /// PathNavigator, never persists across ticks).
+    struct NavQueryCtx {
+        BlockerOwner blocker_owner{};
+        const void* caps_entry = nullptr;
+        bool has_blocker_owner = false;
+        bool blocker_tried = false;
+    };
+
+    const BlockerOwner* resolve_blocker_owner(NavQueryCtx* ctx) const;
+
     // Moho's helpers (CAiPathNavigator.cpp's file-local functions).
-    bool can_occupy(Cell from, Cell to) const;
-    bool can_transition(Cell from, Cell to) const;
-    bool can_reach_from_current(Cell to) const;
-    bool update_forward_probe();
-    i32 direct_prefix_span();
+    bool can_occupy(Cell from, Cell to, const NavQueryCtx* ctx = nullptr) const;
+    bool can_transition(Cell from, Cell to, NavQueryCtx* ctx = nullptr) const;
+    bool can_reach_from_current(Cell to, NavQueryCtx* ctx = nullptr) const;
+    bool update_forward_probe(NavQueryCtx* ctx = nullptr);
+    i32 direct_prefix_span(NavQueryCtx* ctx = nullptr);
     i32 consume_prefix(i32 count);
     void set_current(f32 x, f32 z);
     void set_target_point(i32 index);
-    bool try_advance_target_point();
+    bool try_advance_target_point(NavQueryCtx* ctx = nullptr);
     /// The look down the way to its target, `dist` cells off, it takes once
     /// every 7 ticks: whether it should ask for the way again.
-    bool way_ahead_blocked(f32 dist) const;
-    void request_path(i32 mode, bool* deferred_queue = nullptr);
-    void request_continuation(i32 mode, bool* deferred_queue = nullptr);
+    bool way_ahead_blocked(f32 dist, NavQueryCtx* ctx = nullptr) const;
+    void request_path(i32 mode, bool* deferred_queue = nullptr, NavQueryCtx* ctx = nullptr);
+    void request_continuation(i32 mode, bool* deferred_queue = nullptr, NavQueryCtx* ctx = nullptr);
     void queue_search(SearchType type, bool* deferred_queue = nullptr);
     void update_impl(const NavUnit& unit, const PathWorld& world, PathQueue& queue,
                      bool* deferred_queue);
@@ -140,18 +155,13 @@ private:
     void prepend_cells(const Cell* data, size_t count);
 
     PathFinder finder_;
-    blueprints::Footprint footprint_;
-    bool on_water_ = false;
-    // The world, queue and unit of the last update: an answer can come
-    // between updates, and may ask again.
     PathWorld world_;
-    PathQueue* queue_ = nullptr;
-    NavUnit unit_;
-
-    State state_ = State::Idle;
-    NavGoal goal_;
     std::vector<Cell> path_;
+    PathQueue* queue_ = nullptr;
     size_t path_head_ = 0;
+    NavUnit unit_;
+    NavGoal goal_;
+    blueprints::Footprint footprint_;
     Cell current_;
     Cell target_;
     u32 last_blocked_cell_ = 0; ///< packed; 0 none
@@ -163,14 +173,16 @@ private:
     f32 repath_threshold_ = std::numeric_limits<f32>::infinity();
     u32 last_repath_tick_ = 0; ///< Moho's mLastRepathTick
     i32 no_progress_ticks_ = 0;
+    i32 request_mode_ = 0;
+    i32 request_countdown_ = 0;
+    State state_ = State::Idle;
+    bool on_water_ = false;
     bool forward_probe_ = false;
     bool repath_requested_ = false;
     bool extended_probe_ = false;
     bool target_within_one_cell_ = false;
     bool pathfinding_ = false;
     bool goal_problem_ = false;
-    i32 request_mode_ = 0;
-    i32 request_countdown_ = 0;
 };
 
 } // namespace osc::sim::path

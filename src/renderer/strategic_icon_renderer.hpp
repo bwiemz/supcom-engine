@@ -172,6 +172,7 @@ public:
     const std::vector<u32>& team_palette() const { return team_palette_; }
     /// UI_RenProjectileIcons
     void set_projectile_icons(bool on) { projectile_icons_on_ = on; }
+    void set_sync_textures(bool sync) { sync_textures_ = sync; }
     bool projectile_icons_on() const { return projectile_icons_on_; }
     /// UI_RenProjectileGlow
     void set_projectile_glow(bool on) { projectile_glow_ = on; }
@@ -323,6 +324,7 @@ private:
     std::unordered_map<std::string, UnderlayEntry> underlay_textures_;
     std::unordered_map<const std::string*, UnderlayEntry*> interned_underlays_;
     bool generic_loaded_ = false;
+    bool sync_textures_ = true;
     std::string generic_structure_, generic_land_, generic_naval_, generic_air_, pause_, stunned_;
     const GPUTexture* generic_structure_tex_ = nullptr;
     const GPUTexture* generic_land_tex_ = nullptr;

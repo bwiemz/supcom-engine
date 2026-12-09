@@ -86,14 +86,17 @@ public:
 private:
     static u64 next_stamp();
 
-    bool any(const std::vector<u8>& cells, const OccupancyRect& r) const;
-    void set(std::vector<u8>& cells, const OccupancyRect& r, bool occupied);
+    bool any(const std::vector<u64>& cells, const OccupancyRect& r) const;
+    void set(std::vector<u64>& cells, const OccupancyRect& r, bool occupied);
 
+    // One bit a cell, each row starting on a fresh word: cell (x, z) is bit x & 63 of word
+    // z * words_per_row_ + x / 64 (a sixty-fourth of a byte grid's memory).
     u32 width_ = 0;
     u32 height_ = 0;
-    std::vector<u8> ground_;
-    std::vector<u8> water_;
-    std::vector<u8> reserved_;
+    u32 words_per_row_ = 0;
+    std::vector<u64> ground_;
+    std::vector<u64> water_;
+    std::vector<u64> reserved_;
     u64 stamp_ = next_stamp();
     RectChangeLog changes_{stamp_};
 };

@@ -116,11 +116,30 @@ static int entity_PlaySound(lua_State* L) {
 static int entity_SetAmbientSound(lua_State* L) {
     auto* e = check_entity(L);
     if (!e || e->destroyed()) return 0;
+    if (!lua_istable(L, 2) && !lua_istable(L, 3) && e->ambient_sounds().empty()) {
+        return 0;
+    }
     const char* slots[2] = {"__ambient", "__rumble"};
     for (int i = 0; i < 2; ++i) {
-        std::string bank, cue, lod;
-        if (!extract_sound_table(L, 2 + i, bank, cue, &lod)) cue.clear();
-        e->set_ambient_sound(slots[i], std::move(bank), std::move(cue), std::move(lod));
+        const int arg = 2 + i;
+        if (!lua_istable(L, arg)) {
+            if (e->ambient_sound(slots[i])) {
+                e->set_ambient_sound(slots[i], {}, {}, {});
+            }
+            continue;
+        }
+        const char* bank_p = nullptr;
+        const char* cue_p = nullptr;
+        const char* lod_p = nullptr;
+        size_t bank_len = 0, cue_len = 0, lod_len = 0;
+        if (lua_read_sound_table(L, arg, &bank_p, &bank_len, &cue_p, &cue_len, &lod_p, &lod_len)) {
+            e->set_ambient_sound(slots[i], std::string(bank_p, bank_len),
+                                 std::string(cue_p, cue_len), std::string(lod_p, lod_len));
+        } else {
+            std::string bank, cue, lod;
+            if (!extract_sound_table(L, arg, bank, cue, &lod)) cue.clear();
+            e->set_ambient_sound(slots[i], std::move(bank), std::move(cue), std::move(lod));
+        }
     }
     return 0;
 }

@@ -37,6 +37,7 @@ Registry& registry() {
 struct LocalCache {
     u32 synced_count = 0;
     std::unordered_map<std::string, u32, NameHash, std::equal_to<>> ids;
+    std::vector<std::string> names;
 };
 
 LocalCache& local_cache() {
@@ -46,8 +47,12 @@ LocalCache& local_cache() {
 
 void sync_local_locked(const Registry& r, LocalCache& local) {
     const u32 total = static_cast<u32>(r.names_by_id.size());
+    if (local.names.size() < total) {
+        local.names.reserve(total);
+    }
     while (local.synced_count < total) {
         const u32 id = local.synced_count++;
+        local.names.push_back(r.names_by_id[id]);
         local.ids.emplace(r.names_by_id[id], id);
     }
 }
@@ -68,6 +73,7 @@ u32 CategoryIds::intern(std::string_view name) {
     const u32 id = static_cast<u32>(r.names_by_id.size());
     r.names_by_id.emplace_back(name);
     r.ids.emplace(r.names_by_id.back(), id);
+    local.names.push_back(r.names_by_id.back());
     local.ids.emplace(r.names_by_id.back(), id);
     local.synced_count = id + 1;
     r.count.store(id + 1, std::memory_order_release);
@@ -89,6 +95,21 @@ std::optional<u32> CategoryIds::find(std::string_view name) {
     const auto it = local.ids.find(name);
     if (it == local.ids.end()) return std::nullopt;
     return it->second;
+}
+
+std::string_view CategoryIds::name(u32 id) {
+    auto& local = local_cache();
+    if (id < local.names.size()) {
+        return local.names[id];
+    }
+    auto& r = registry();
+    const u32 global_count = r.count.load(std::memory_order_acquire);
+    if (id >= global_count) {
+        return {};
+    }
+    const std::lock_guard lock(r.mutex);
+    sync_local_locked(r, local);
+    return id < local.names.size() ? std::string_view(local.names[id]) : std::string_view{};
 }
 
 u32 CategoryIds::count() noexcept {

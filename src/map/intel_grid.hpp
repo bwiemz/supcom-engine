@@ -32,11 +32,21 @@ public:
     /// Paint, or rub out, a circle of `radius` world units about (x, z)
     /// (AddCircle/SubtractCircle: the radius in whole cells, rounded down).
     void add_circle(f32 x, f32 z, u32 radius) {
-        raster_cells(cell_x(x), cell_z(z), radius / cell_, 1);
+        const u32 rc = radius / cell_;
+        if (rc == 0 || cells_.empty()) return;
+        ++active_sources_;
+        raster_cells(cell_x(x), cell_z(z), rc, 1);
     }
     void sub_circle(f32 x, f32 z, u32 radius) {
-        raster_cells(cell_x(x), cell_z(z), radius / cell_, -1);
+        const u32 rc = radius / cell_;
+        if (rc == 0 || cells_.empty()) return;
+        if (active_sources_ > 0) --active_sources_;
+        raster_cells(cell_x(x), cell_z(z), rc, -1);
     }
+    /// Whether at least one non-zero-radius source is currently painted on this grid.
+    /// Allows recon queries to skip empty radar/sonar/omni/counter layers in O(1).
+    bool has_sources() const noexcept { return active_sources_ != 0; }
+    u32 active_sources() const noexcept { return active_sources_; }
     /// Move a painted circle of `radius_cells` from cell (old_gx, old_gz) to
     /// (new_gx, new_gz) by updating only the non-overlapping crescent cells;
     /// bit-identical to sub_circle + add_circle under wrapping 8-bit counts.
@@ -52,7 +62,10 @@ public:
     /// Whether the cell's count isn't 0; off the grid, no.
     bool visible_cell(i32 gx, i32 gz) const;
     /// Whether the cell under (x, z) is sensed (CIntelGrid::IsVisible).
-    bool visible(f32 x, f32 z) const { return visible_cell(cell_x(x), cell_z(z)); }
+    bool visible(f32 x, f32 z) const {
+        if (active_sources_ == 0) return false;
+        return visible_cell(cell_x(x), cell_z(z));
+    }
     /// Whether any cell of the world rectangle from (floor x0, floor z0) to
     /// (ceil x1, ceil z1) has a count above 0 (IsVisible of a rect: its
     /// corners in whole units, then cells from the floored least to the
@@ -72,6 +85,7 @@ private:
     u32 cell_ = 1;
     u32 width_ = 0;
     u32 height_ = 0;
+    u32 active_sources_ = 0;
     std::vector<i8> cells_;
 };
 

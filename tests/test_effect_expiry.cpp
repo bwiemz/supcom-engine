@@ -4,8 +4,12 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "sim/ieffect.hpp"
+#include "sim/state_io.hpp"
 
+#include <array>
 #include <cmath>
+#include <span>
+#include <vector>
 
 using osc::sim::IEffectRegistry;
 
@@ -333,5 +337,106 @@ TEST_CASE("DecalString, aliasing DecalSlab pool, and TString* effect caches stay
         CHECK(s.texture1 == "/textures/decals/scorch.dds");
         CHECK(s.size_x == static_cast<osc::f32>(i + 1));
         CHECK(s.position.z == static_cast<osc::f32>(i * 2));
+    }
+}
+
+TEST_CASE("Wave 7 R7e+W7-S6a: non_decal swap-pop, id-sorted GC, attached_by_entity span, delta "
+          "log, and StateIO roundtrip",
+          "[effects][wave7]") {
+    using osc::sim::DecalSpec;
+    using osc::sim::DecalString;
+    using osc::sim::EffectType;
+    using osc::sim::EntityId;
+    using osc::sim::IEffect;
+    using osc::sim::StateIO;
+    using osc::sim::StateReader;
+    using osc::sim::StateWriter;
+
+    IEffectRegistry reg;
+    const EntityId e1 = EntityId::of(10, 1);
+    const EntityId e2 = EntityId::of(20, 1);
+    const EntityId e3 = EntityId::of(30, 1);
+
+    // Interleave decals and non-decal effects.
+    std::vector<IEffect*> emitters;
+    std::vector<IEffect*> decals;
+    for (int i = 0; i < 12; ++i) {
+        IEffect* fx = reg.create();
+        if (i % 3 == 0) {
+            DecalSpec spec;
+            spec.type = DecalString("Albedo");
+            spec.texture1 = DecalString("/tex/scorch.dds");
+            fx->set_type(EffectType::DECAL);
+            fx->set_decal(reg.alloc_decal_spec(spec));
+            decals.push_back(fx);
+        } else {
+            fx->set_type(EffectType::ATTACHED_EMITTER);
+            fx->set_entity_id(i % 2 == 0 ? e1 : e2);
+            emitters.push_back(fx);
+        }
+    }
+    REQUIRE(reg.decal_effects().size() == 4);
+    REQUIRE(reg.non_decal_effects().size() == 8);
+    CHECK(reg.count() == 12);
+
+    // 1. O(destroyed) span destroy_detached destroys only e1's attached effects.
+    const std::array<EntityId, 2> destroyed_entities = {e1, e3};
+    reg.destroy_detached(std::span<const EntityId>(destroyed_entities));
+    for (IEffect* fx : emitters) {
+        if (fx->entity_id() == e1) CHECK(fx->destroyed());
+        else CHECK_FALSE(fx->destroyed());
+    }
+
+    // 2. gc() invokes release() in strictly ascending creation-id order, swap-pops non_decals,
+    //    and leaves decal_effects_ untouched in ascending id order.
+    std::vector<osc::u32> released;
+    reg.gc([&](IEffect& fx) { released.push_back(fx.id()); });
+    REQUIRE(released.size() == 4);
+    for (size_t i = 1; i < released.size(); ++i) CHECK(released[i - 1] < released[i]);
+    CHECK(reg.non_decal_effects().size() == 4);
+    CHECK(reg.decal_effects().size() == 4);
+    for (size_t i = 1; i < reg.decal_effects().size(); ++i) {
+        CHECK(reg.decal_effects()[i - 1]->id() < reg.decal_effects()[i]->id());
+    }
+
+    // 3. Decal delta log captures seen_by mutation and destroy.
+    const osc::u64 seq0 = reg.decal_change_seq();
+    decals[1]->set_seen_by(0b11u);
+    decals[2]->mark_destroyed();
+    REQUIRE(reg.has_decal_changes_since(seq0));
+    const auto changes = reg.decal_changes_since(seq0);
+    REQUIRE(changes.size() == 2);
+    CHECK(changes[0].id == decals[1]->id());
+    CHECK_FALSE(changes[0].removed);
+    CHECK(changes[1].id == decals[2]->id());
+    CHECK(changes[1].removed);
+
+    // 4. all_sorted_by_id() & StateIO roundtrip preserve exact ascending order + bump reload epoch.
+    const std::vector<IEffect*> before_sorted = reg.all_sorted_by_id();
+    REQUIRE(before_sorted.size() == reg.count());
+    for (size_t i = 1; i < before_sorted.size(); ++i) {
+        CHECK(before_sorted[i - 1]->id() < before_sorted[i]->id());
+    }
+
+    std::vector<osc::u8> bytes;
+    {
+        StateWriter w(bytes);
+        StateIO::save(w, reg);
+    }
+    IEffectRegistry loaded;
+    const osc::u64 epoch_before = loaded.decal_reload_epoch();
+    {
+        StateReader r(bytes);
+        StateIO::load(r, loaded);
+        REQUIRE(r.ok());
+    }
+    CHECK(loaded.decal_reload_epoch() > epoch_before);
+    const std::vector<IEffect*> after_sorted = loaded.all_sorted_by_id();
+    REQUIRE(after_sorted.size() == before_sorted.size());
+    for (size_t i = 0; i < after_sorted.size(); ++i) {
+        CHECK(after_sorted[i]->id() == before_sorted[i]->id());
+        CHECK(after_sorted[i]->type() == before_sorted[i]->type());
+        CHECK(after_sorted[i]->destroyed() == before_sorted[i]->destroyed());
+        CHECK((after_sorted[i]->decal() != nullptr) == (before_sorted[i]->decal() != nullptr));
     }
 }

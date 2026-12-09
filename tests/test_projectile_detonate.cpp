@@ -347,3 +347,152 @@ TEST_CASE("S4b speculative parallel ballistic projectiles match forced-serial bi
     CHECK(p_checks == s_checks);
     CHECK(p_csums == s_csums);
 }
+
+TEST_CASE("W7-S4 tracking projectiles and LineColliderGrid delta invalidation match serial",
+          "[projectile][pool][wave7]") {
+    struct PoolRestore {
+        ~PoolRestore() { osc::WorkerPool::instance().set_enabled(true); }
+    } restore;
+    osc::WorkerPool::instance().set_enabled(true);
+
+    struct LuaGuard {
+        lua_State* L = lua_open();
+        ~LuaGuard() { lua_close(L); }
+    };
+
+    struct DeltaCtx {
+        osc::sim::SimState* sim = nullptr;
+        osc::sim::Unit* moved_target = nullptr;
+        osc::sim::Unit* doomed_target = nullptr;
+        osc::sim::Unit* layer_target = nullptr;
+        int triggers = 0;
+    };
+
+    const auto run_sim = [](bool force_serial) {
+        LuaGuard g;
+        osc::sim::SimState sim(g.L, nullptr);
+        sim.set_force_serial_projectiles(force_serial);
+        osc::map::Heightmap hm(256, 256, 1.0f / 128.0f, std::vector<osc::u16>(257 * 257, 1000));
+        sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 10.0f, true));
+        sim.build_pathfinding_grid();
+        sim.add_army("ARMY_1", "ARMY_1");
+        sim.add_army("ARMY_2", "ARMY_2");
+        sim.set_fog_of_war("none");
+        sim.set_victory_condition("sandbox");
+
+        std::vector<osc::sim::Unit*> targets;
+        for (int i = 0; i < 16; ++i) {
+            auto u = std::make_unique<osc::sim::Unit>();
+            u->set_army(1);
+            u->set_position({120.0f + static_cast<f32>(i % 4) * 18.0f, 14.0f,
+                             30.0f + static_cast<f32>(i) * 10.0f});
+            u->set_collision_shape(
+                {osc::sim::CollisionShapeType::BOX, 0.0f, 1.0f, 0.0f, 2.0f, 2.0f, 2.0f});
+            u->set_max_health(100.0f);
+            u->set_health(100.0f);
+            auto* raw = u.get();
+            sim.entity_registry().register_entity(std::move(u));
+            targets.push_back(raw);
+        }
+
+        // Mix 48 tracking projectiles (lead-target, zig-zag, ground-tracking, underwater torpedo)
+        // and 32 ballistic projectiles so both paths run in the parallel prepass while mid-walk
+        // OnCollisionCheck mutates colliders (delta invalidation without overflow).
+        std::vector<Projectile*> shots;
+        for (int i = 0; i < 80; ++i) {
+            auto p = std::make_unique<Projectile>();
+            p->set_army(0);
+            const f32 z = 30.0f + static_cast<f32>(i % 16) * 10.0f;
+            const int col = i / 16;
+            p->set_position({45.0f + static_cast<f32>(col) * 6.0f, 15.0f, z});
+            p->velocity = {35.0f, 0.0f, 0.0f};
+            p->acceleration = 5.0f;
+            p->max_speed = 45.0f;
+            p->velocity_align = true;
+            if (i < 48) {
+                p->tracking = true;
+                p->turn_rate = 180.0f;
+                p->lead_target = (i % 2 == 0);
+                if (i % 6 == 0) {
+                    p->has_target_position = true;
+                    p->target_position = {140.0f, 14.0f, z};
+                    p->max_zig_zag = 4.0f;
+                    p->zig_zag_freq = 0.3f;
+                    p->zig_zag_next_tick = static_cast<osc::u32>(i % 4);
+                } else if (i % 6 == 1) {
+                    p->set_position({45.0f, 8.0f, z});
+                    p->in_water = true;
+                    p->stay_underwater = true;
+                    p->target_entity_id = targets[static_cast<size_t>(i % 16)]->entity_id();
+                } else {
+                    p->target_entity_id = targets[static_cast<size_t>(i % 16)]->entity_id();
+                }
+            } else {
+                p->ballistic_accel = -4.9f;
+            }
+            auto* raw = p.get();
+            sim.entity_registry().register_entity(std::move(p));
+            shots.push_back(raw);
+        }
+
+        // First shot collides with targets[0] and mutates 3 colliders mid-walk + spawns a new
+        // unit right in front of shot[48] to exercise delta_affects_segment (add, move, remove,
+        // layer change) without overflowing kMaxDeltaEntries.
+        shots[0]->set_position({118.0f, 14.5f, 30.0f});
+        DeltaCtx dctx{&sim, targets[4], targets[7], targets[9], 0};
+        lua_pushlightuserdata(g.L, &dctx);
+        lua_pushcclosure(
+            g.L,
+            [](lua_State* L) -> int {
+                auto* c = static_cast<DeltaCtx*>(lua_touserdata(L, lua_upvalueindex(1)));
+                ++c->triggers;
+                if (c->triggers == 1) {
+                    if (c->moved_target) {
+                        c->moved_target->set_position({150.0f, 14.0f, 70.0f});
+                        c->moved_target->place_now();
+                    }
+                    if (c->doomed_target) {
+                        c->doomed_target->mark_destroyed();
+                    }
+                    if (c->layer_target) {
+                        c->layer_target->set_layer("Air");
+                    }
+                    auto blocker = std::make_unique<osc::sim::Unit>();
+                    blocker->set_army(1);
+                    blocker->set_position({64.0f, 15.0f, 30.0f});
+                    blocker->set_collision_shape(
+                        {osc::sim::CollisionShapeType::BOX, 0.0f, 0.0f, 0.0f, 4.0f, 4.0f, 4.0f});
+                    blocker->set_max_health(100.0f);
+                    blocker->set_health(100.0f);
+                    c->sim->entity_registry().register_entity(std::move(blocker));
+                }
+                lua_pushboolean(L, 0);
+                return 1;
+            },
+            1);
+        lua_newtable(g.L);
+        lua_pushstring(g.L, "OnCollisionCheck");
+        lua_pushvalue(g.L, -3);
+        lua_rawset(g.L, -3);
+        const int target_ref = luaL_ref(g.L, LUA_REGISTRYINDEX);
+        lua_pop(g.L, 1);
+        targets[0]->set_lua_table_ref(target_ref);
+
+        lua_newtable(g.L);
+        shots[0]->set_lua_table_ref(luaL_ref(g.L, LUA_REGISTRYINDEX));
+
+        sim.entity_registry().advance_coords();
+        std::vector<osc::u32> checksums;
+        for (int t = 0; t < 15; ++t) {
+            sim.tick();
+            checksums.push_back(sim.beat_checksum().total());
+        }
+        return std::tuple{dctx.triggers, std::move(checksums)};
+    };
+
+    const auto [s_triggers, s_csums] = run_sim(true);
+    const auto [p_triggers, p_csums] = run_sim(false);
+    CHECK(s_triggers > 0);
+    CHECK(p_triggers == s_triggers);
+    CHECK(p_csums == s_csums);
+}

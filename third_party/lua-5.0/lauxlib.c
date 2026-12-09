@@ -268,22 +268,6 @@ static int checkint (lua_State *L, int topop) {
 }
 
 
-static void getsizes (lua_State *L) {
-  lua_rawgeti(L, LUA_REGISTRYINDEX, ARRAYSIZE_REF);
-  if (lua_isnil(L, -1)) {  /* no `size' table? */
-    lua_pop(L, 1);  /* remove nil */
-    lua_newtable(L);  /* create it */
-    lua_pushvalue(L, -1);  /* `size' will be its own metatable */
-    lua_setmetatable(L, -2);
-    lua_pushliteral(L, "__mode");
-    lua_pushliteral(L, "k");
-    lua_rawset(L, -3);  /* metatable(N).__mode = "k" */
-    lua_pushvalue(L, -1);
-    lua_rawseti(L, LUA_REGISTRYINDEX, ARRAYSIZE_REF);  /* store in */
-  }
-}
-
-
 static int obj_checkint (const TObject *v) {
   TObject tmp;
   int n;
@@ -299,37 +283,40 @@ static int obj_checkint (const TObject *v) {
 }
 
 
-static Table *getsizes_table (lua_State *L) {
-  const TObject *sv = luaH_getnum(hvalue(registry(L)), ARRAYSIZE_REF);
-  if (ttistable(sv)) return hvalue(sv);
-  getsizes(L);
-  lua_pop(L, 1);
-  sv = luaH_getnum(hvalue(registry(L)), ARRAYSIZE_REF);
-  return ttistable(sv) ? hvalue(sv) : NULL;
+static Table *resolve_array_table (lua_State *L, int t) {
+  if (t > 0) {
+    TObject *o = L->base + (t - 1);
+    return (o < L->top && ttistable(o)) ? hvalue(o) : NULL;
+  }
+  if (t == LUA_REGISTRYINDEX) return hvalue(registry(L));
+  if (t == LUA_GLOBALSINDEX) return hvalue(gt(L));
+  return NULL;
 }
 
 
 void luaL_setn (lua_State *L, int t, int n) {
+  Table *h;
   t = abs_index(L, t);
-  if (t > 0 && L->base + (t - 1) < L->top && ttistable(L->base + (t - 1))) {
-    TObject *tobj = L->base + (t - 1);
-    Table *h = hvalue(tobj);
+  h = resolve_array_table(L, t);
+  if (h == NULL) {
+    lua_pushvalue(L, t);
+    if (ttistable(L->top - 1)) h = hvalue(L->top - 1);
+    lua_pop(L, 1);
+  }
+  if (h != NULL) {
     global_State *g = G(L);
-    TString *nk = g->n_key;
-    if (nk == NULL) nk = g->n_key = luaS_newliteral(L, "n");
-    if (h->lsizenode > 0 && obj_checkint(luaH_getstr(h, nk)) >= 0) {
-      TObject kobj;
-      setsvalue(&kobj, nk);
-      setnvalue(luaH_set(L, h, &kobj), lua_numfloat(cast(lua_Number, n)));
-      return;
-    }
-    {
-      Table *sizes = getsizes_table(L);
-      if (sizes != NULL) {
-        setnvalue(luaH_set(L, sizes, tobj), lua_numfloat(cast(lua_Number, n)));
+    if (h->lsizenode > 0) {
+      TString *nk = g->n_key;
+      if (nk == NULL) nk = g->n_key = luaS_newliteral(L, "n");
+      if (obj_checkint(luaH_getstr(h, nk)) >= 0) {
+        TObject kobj;
+        setsvalue(&kobj, nk);
+        setnvalue(luaH_set(L, h, &kobj), lua_numfloat(cast(lua_Number, n)));
         return;
       }
     }
+    h->array_n = (n >= 0) ? n : -1;
+    return;
   }
   lua_pushliteral(L, "n");
   lua_rawget(L, t);
@@ -338,34 +325,27 @@ void luaL_setn (lua_State *L, int t, int n) {
     lua_pushnumber(L, (lua_Number)n);
     lua_rawset(L, t);
   }
-  else {  /* use `sizes' */
-    getsizes(L);
-    lua_pushvalue(L, t);
-    lua_pushnumber(L, (lua_Number)n);
-    lua_rawset(L, -3);  /* sizes[t] = n */
-    lua_pop(L, 1);  /* remove `sizes' */
-  }
 }
 
 
 int luaL_getn (lua_State *L, int t) {
+  Table *h;
   int n;
   t = abs_index(L, t);
-  if (t > 0 && L->base + (t - 1) < L->top && ttistable(L->base + (t - 1))) {
-    TObject *tobj = L->base + (t - 1);
-    Table *h = hvalue(tobj);
+  h = resolve_array_table(L, t);
+  if (h == NULL) {
+    lua_pushvalue(L, t);
+    if (ttistable(L->top - 1)) h = hvalue(L->top - 1);
+    lua_pop(L, 1);
+  }
+  if (h != NULL) {
     global_State *g = G(L);
     if (h->lsizenode > 0) {
       TString *nk = g->n_key;
       if (nk == NULL) nk = g->n_key = luaS_newliteral(L, "n");
       if ((n = obj_checkint(luaH_getstr(h, nk))) >= 0) return n;
     }
-    {
-      Table *sizes = getsizes_table(L);
-      if (sizes != NULL && sizes->lsizenode > 0) {
-        if ((n = obj_checkint(luaH_get(sizes, tobj))) >= 0) return n;
-      }
-    }
+    if (h->array_n >= 0) return h->array_n;
     n = 0;
     while (n < h->sizearray && !ttisnil(&h->array[n])) n++;
     if (n == h->sizearray && h->lsizenode > 0) {
@@ -376,10 +356,6 @@ int luaL_getn (lua_State *L, int t) {
   lua_pushliteral(L, "n");  /* try t.n */
   lua_rawget(L, t);
   if ((n = checkint(L, 1)) >= 0) return n;
-  getsizes(L);  /* else try sizes[t] */
-  lua_pushvalue(L, t);
-  lua_rawget(L, -2);
-  if ((n = checkint(L, 2)) >= 0) return n;
   for (n = 1; ; n++) {  /* else must count elements */
     lua_rawgeti(L, t, n);
     if (lua_isnil(L, -1)) break;

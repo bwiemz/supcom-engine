@@ -4,6 +4,7 @@
 #include "sim/category_expr.hpp"
 #include "sim/entity.hpp" // Vector3
 
+#include <array>
 #include <optional>
 #include <string>
 #include <vector>
@@ -306,22 +307,39 @@ public:
     /// (EntityRegistry::units_in_radius_if): fewer to sort, and the same pick.
     static bool may_target(const Unit& owner, const Unit& enemy, const SimState* sim);
 
-    /// Speculative per-weapon target search result computed on a worker thread before serial
-    /// commit. Consumed in O(1) inside update_targeting only when `assumed_current_target` matches
-    /// the weapon's target_entity_id at search time and no world mutation occurred since the
-    /// parallel snapshot.
+    /// Speculative per-weapon target search, fire-readiness, and aim math computed on a worker
+    /// thread before serial commit. Consumed in O(1) only when epochs and weapon state match.
     struct SpeculativeTarget {
         const Weapon* weapon = nullptr;
         EntityId assumed_current_target{};
         EntityId best_id{};
         u64 query_digest = 0;
+        bool has_target_scan = false;
+        bool is_projectile_scan = false;
+        bool needs_pose_epoch = false;
+        bool has_can_fire = false;
+        bool can_fire_result = false;
+        EntityId can_fire_target{};
+        bool has_aim = false;
+        bool aim_has_elev = false;
+        bool aim_unsolved = false;
+        bool aim_is_ground = false;
+        i32 aim_spot = -2;
+        EntityId aim_target_id{};
+        Vector3 aim_ground{};
+        Vector3 aim_at{};
+        f32 aim_elev = 0.0f;
     };
     struct SpeculativePlan {
         const SpeculativeTarget* entries = nullptr;
         size_t count = 0;
         const u64* world_epoch = nullptr;
         u64 snapshot_world_epoch = 0;
+        const u64* proj_epoch = nullptr;
+        u64 snapshot_proj_epoch = 0;
+        u64 snapshot_proj_shooter_epoch = 0;
         u32 snapshot_owner_epoch = 0;
+        u32 snapshot_pose_epoch = 0;
         u64* legacy_mutation_epoch = nullptr;
     };
     /// Compute speculative unit-target spatial searches for all eligible weapons on `owner`
@@ -455,10 +473,14 @@ private:
     /// Available solution: within MaxRadius, outside MinRadius, in its heading arc and height)
     /// and that has fewer units shooting at it than its DesiredShooterCap. TrackingRadius only
     /// widens the search, so it takes nothing more.
-    Projectile* track_to_target(const Unit& owner, EntityRegistry& registry,
-                                const SimState* sim) const;
-    void fire_step(Unit& owner, EntityRegistry& registry, lua_State* L, const SimState* sim);
-    void acquire_step(Unit& owner, EntityRegistry& registry, lua_State* L, const SimState* sim);
+    Projectile* track_to_target(const Unit& owner, const EntityRegistry& registry,
+                                const SimState* sim, bool* had_dead_shooters = nullptr) const;
+    void fire_step(Unit& owner, EntityRegistry& registry, lua_State* L, const SimState* sim,
+                   const Entity*& cached_target, EntityId& cached_target_id);
+    void acquire_step(Unit& owner, EntityRegistry& registry, lua_State* L, const SimState* sim,
+                      const Entity*& cached_target, EntityId& cached_target_id);
+    void update_aim_impl(Unit& owner, EntityRegistry& registry, lua_State* L,
+                         const Entity* cached_target);
     /// Tell the script of a change from `previous` as Moho's UnitWeapon::SetTarget does:
     /// OnGotTarget for a target after none, OnLostTarget (a manual weapon's OnHaltFire first) for
     /// none after a target, nothing for one target after another. False if the script killed
@@ -493,6 +515,10 @@ private:
     mutable const AimManipulator* cached_fire_control_ = nullptr;
     mutable u32 cached_fc_manip_ver_ = 0;
     mutable std::string cached_fc_label_;
+    mutable u32 cached_aims_manip_ver_ = 0;
+    mutable std::array<AimManipulator*, 2> cached_aims_{};
+    mutable u8 cached_aim_count_ = 0;
+    mutable bool cached_aim_overflow_ = false;
 };
 
 /// Moho's UserUnit::CanAttackTarget

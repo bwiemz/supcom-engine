@@ -3,6 +3,7 @@
 
 #include "app/app_internal.hpp"
 #include "core/test_status.hpp"
+#include "lua/engine_stats.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
 #include "renderer/command_feedback.hpp"
@@ -2389,4 +2390,74 @@ TEST_CASE("UIRenderer grows instance buffers past MAX_UI_QUADS and fuses WorldVi
     CHECK(views[0].y == 0.0f);
     CHECK(views[0].w == 256.0f);
     CHECK(views[0].h == 256.0f);
+}
+
+TEST_CASE("Wave 7 R7d: EngineStats::publish reuses Lua tables in place, updates luaL_setn on new "
+          "children, and recovers if clobbered",
+          "[ui][stats][wave7]") {
+    osc::lua::EngineStats stats;
+    stats.set_float("Frame_Time", 16.5f);
+    stats.set_float("Frame_FPS", 60.0f);
+    stats.set_string("Heap_Total", "128.0M");
+    stats.set_int("EntityCount_Unit", 10);
+
+    osc::lua::LuaState lua;
+    stats.publish(lua.raw());
+    REQUIRE(lua.do_string(R"(
+        saved_root = __EngineStats
+        saved_frame = __EngineStats.Children[1]
+        saved_time = saved_frame.Children[1]
+        saved_heap = __EngineStats.Children[2]
+        saved_ec = __EngineStats.Children[3]
+        assert(saved_time.Value == 16.5)
+        assert(table.getn(saved_ec.Children) == 1)
+    )")
+                .ok());
+
+    // 1. Updating values in place preserves exact Lua table identities (zero table allocs).
+    stats.set_float("Frame_Time", 12.25f);
+    stats.set_string("Heap_Total", "128.0M");
+    stats.set_int("EntityCount_Unit", 42);
+    stats.publish(lua.raw());
+    REQUIRE(lua.do_string(R"(
+        assert(__EngineStats == saved_root, 'root reused')
+        assert(__EngineStats.Children[1] == saved_frame, 'frame reused')
+        assert(__EngineStats.Children[1].Children[1] == saved_time, 'time reused')
+        assert(__EngineStats.Children[1].Children[1].Value == 12.25)
+        assert(__EngineStats.Children[2] == saved_heap, 'heap reused')
+        assert(__EngineStats.Children[2].Children[1].Value == '128.0M')
+        assert(__EngineStats.Children[3] == saved_ec, 'entity count reused')
+        assert(__EngineStats.Children[3].Children[1].Value == 42)
+    )")
+                .ok());
+
+    // 2. Appending a new dynamic child updates table.getn via luaL_setn while keeping parent.
+    stats.set_int("EntityCount_Projectile", 7);
+    stats.publish(lua.raw());
+    REQUIRE(lua.do_string(R"(
+        assert(__EngineStats == saved_root)
+        assert(__EngineStats.Children[3] == saved_ec)
+        assert(table.getn(__EngineStats.Children[3].Children) == 2)
+        assert(__EngineStats.Children[3].Children[2].Name == 'Projectile')
+        assert(__EngineStats.Children[3].Children[2].Value == 7)
+    )")
+                .ok());
+
+    // 3. If a UI script clobbers __EngineStats or Children, publish falls back to a clean rebuild.
+    REQUIRE(lua.do_string("__EngineStats.Children = 'corrupted'").ok());
+    stats.publish(lua.raw());
+    REQUIRE(lua.do_string(R"(
+        assert(type(__EngineStats.Children) == 'table')
+        assert(table.getn(__EngineStats.Children) == 3)
+        assert(__EngineStats.Children[3].Children[2].Value == 7)
+    )")
+                .ok());
+
+    REQUIRE(lua.do_string("__EngineStats = 12345").ok());
+    stats.publish(lua.raw());
+    REQUIRE(lua.do_string(R"(
+        assert(type(__EngineStats) == 'table' and __EngineStats.Name == 'Root')
+        assert(table.getn(__EngineStats.Children) == 3)
+    )")
+                .ok());
 }

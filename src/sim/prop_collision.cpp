@@ -86,14 +86,21 @@ void collide_with_props(Unit& unit, EntityRegistry& registry, lua_State* L, u32 
         oriented_box(unit.position(), unit.orientation(),
                      {unit.size_x() * 0.5f, unit.size_y(), unit.size_z() * 0.5f});
     f32 reach_x = 0;
+    f32 reach_y = 0;
     f32 reach_z = 0;
     for (size_t i = 0; i < 3; ++i) {
         reach_x += std::abs(box.axis[i].x) * box.extent[i];
+        reach_y += std::abs(box.axis[i].y) * box.extent[i];
         reach_z += std::abs(box.axis[i].z) * box.extent[i];
     }
+    const f32 lo_x = box.centre.x - reach_x;
+    const f32 lo_y = box.centre.y - reach_y;
+    const f32 lo_z = box.centre.z - reach_z;
+    const f32 hi_x = box.centre.x + reach_x;
+    const f32 hi_y = box.centre.y + reach_y;
+    const f32 hi_z = box.centre.z + reach_z;
     thread_local std::vector<Entity*> scratch_near;
-    registry.props_touching(box.centre.x - reach_x, box.centre.z - reach_z, box.centre.x + reach_x,
-                            box.centre.z + reach_z, scratch_near);
+    registry.props_touching(lo_x, lo_z, hi_x, hi_z, scratch_near);
     const size_t count = scratch_near.size();
     if (count == 0) return;
     // Snapshot candidates into stack storage (or a local vector only when >16) before invoking
@@ -112,6 +119,13 @@ void collide_with_props(Unit& unit, EntityRegistry& registry, lua_State* L, u32 
         Entity* e = near_ptr[i];
         if (e->destroyed()) {
             continue;
+        }
+        Vector3 pmin, pmax;
+        if (e->has_reliable_world_aabb_y() && e->cached_world_aabb(pmin, pmax)) {
+            if (pmax.x < lo_x - 1e-4f || pmin.x > hi_x + 1e-4f || pmax.y < lo_y - 1e-4f ||
+                pmin.y > hi_y + 1e-4f || pmax.z < lo_z - 1e-4f || pmin.z > hi_z + 1e-4f) {
+                continue;
+            }
         }
         const auto shape = collision_box(*e);
         if (!shape) {

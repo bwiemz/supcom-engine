@@ -71,7 +71,7 @@ Vector3 Unit::air_body_offset() const {
 
 bool Unit::hovers_instead_of_landing() const {
     return transport_hover_height_ > 0.0f &&
-           (has_unit_state("TransportLoading") || !cargo_ids_.empty());
+           (has_unit_state("TransportLoading") || !cargo_ids().empty());
 }
 
 void Unit::set_motion_state(MotionState next, lua_State* L) {

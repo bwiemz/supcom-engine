@@ -124,8 +124,13 @@ void FontCache::init(VkDevice device, VmaAllocator allocator, GpuUploads& upload
     vkCreateDescriptorPool(device_, &pool_ci, nullptr, &descriptor_pool_);
 }
 
-std::string FontCache::make_key(const std::string& family, i32 pointsize) const {
-    return family + ":" + std::to_string(pointsize);
+const FontAtlas* FontCache::find_loaded(const std::string& family, i32 pointsize) const {
+    for (const CacheEntry& entry : cache_) {
+        if (entry.pointsize == pointsize && entry.family == family) {
+            return entry.atlas.get();
+        }
+    }
+    return nullptr;
 }
 
 std::string FontCache::resolve_font_path(const std::string& family) const {
@@ -366,9 +371,8 @@ FontAtlas* FontCache::load_font(const std::string& family, i32 pointsize) {
         }
     }
 
-    std::string key = make_key(family, pointsize);
     auto* ptr = atlas.get();
-    cache_[key] = std::move(atlas);
+    cache_.push_back({family, pointsize, std::move(atlas)});
 
     spdlog::debug("FontCache: loaded {} {}pt ({} glyphs, {}x{} atlas)",
                   family, pointsize,
@@ -378,9 +382,7 @@ FontAtlas* FontCache::load_font(const std::string& family, i32 pointsize) {
 }
 
 const FontAtlas* FontCache::get(const std::string& family, i32 pointsize) {
-    std::string key = make_key(family, pointsize);
-    auto it = cache_.find(key);
-    if (it != cache_.end()) return it->second.get();
+    if (const FontAtlas* cached = find_loaded(family, pointsize)) return cached;
     return load_font(family, pointsize);
 }
 
@@ -413,11 +415,10 @@ void FontCache::destroy(VkDevice device, VmaAllocator allocator) {
     if (uploads_) {
         uploads_->finish();
     }
-    for (auto& [key, atlas] : cache_) {
-        if (atlas->image.view)
-            vkDestroyImageView(device, atlas->image.view, nullptr);
-        if (atlas->image.image)
-            vmaDestroyImage(allocator, atlas->image.image, atlas->image.allocation);
+    for (auto& entry : cache_) {
+        if (entry.atlas->image.view) vkDestroyImageView(device, entry.atlas->image.view, nullptr);
+        if (entry.atlas->image.image)
+            vmaDestroyImage(allocator, entry.atlas->image.image, entry.atlas->image.allocation);
     }
     cache_.clear();
     ttf_data_cache_.clear();

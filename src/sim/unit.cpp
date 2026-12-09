@@ -128,13 +128,38 @@ void MotionTypeField::set(std::string_view s) {
     }
 }
 
+Unit::TransportCold::TransportCold() = default;
+Unit::TransportCold::~TransportCold() = default;
+
+Unit::TransportCold& Unit::ensure_transport_cold() {
+    if (!transport_cold_) transport_cold_ = std::make_unique<TransportCold>();
+    return *transport_cold_;
+}
+
+Unit::VertEvent Unit::parse_vert_event(std::string_view s) noexcept {
+    if (s == "Bottom") return VertEvent::Bottom;
+    if (s == "Hover") return VertEvent::Hover;
+    if (s == "Up") return VertEvent::Up;
+    if (s == "Down") return VertEvent::Down;
+    return VertEvent::Top;
+}
+
+const std::string& Unit::vert_event_name(VertEvent e) noexcept {
+    static const std::array<std::string, 5> kNames = {"Top", "Bottom", "Hover", "Up", "Down"};
+    const auto idx = static_cast<size_t>(e);
+    return idx < kNames.size() ? kNames[idx] : kNames[0];
+}
+
+const std::string& Unit::vert_event() const {
+    return vert_event_name(vert_event_);
+}
+
 void Unit::add_weapon(std::unique_ptr<Weapon> w) {
-    if (can_defer_pose_) {
-        ensure_pose();
-        can_defer_pose_ = false;
-        pose_affected_mask_ = ~u64{0};
-    }
+    if (w && w->manual_fire) has_manual_fire_weapon_ = true;
     weapons_.push_back(std::move(w));
+    if (weapons_.size() == 1 && registry()) {
+        registry()->note_unit_armed(*this);
+    }
     ++owner_weapon_epoch_;
 }
 
@@ -251,7 +276,7 @@ void Unit::clear_commands(const char*) {
     abort_move();
 }
 
-void Unit::note_queue_head() {
+void Unit::note_queue_head_impl() {
     const auto head = command_queue_.empty()
                           ? std::nullopt
                           : std::optional{std::pair{command_queue_.front().command_id,
@@ -428,10 +453,12 @@ void Unit::remove_command(u32 id, SimContext& ctx) {
         std::find_if(command_queue_.begin(), command_queue_.end(),
                      [&](const UnitCommand& c) { return c.command_id == id && !c.from_guard; });
     if (it == command_queue_.end()) {
-        rally_orders_.erase(
-            std::remove_if(rally_orders_.begin(), rally_orders_.end(),
-                           [&](const UnitCommand& c) { return c.command_id == id; }),
-            rally_orders_.end());
+        if (structure_cold_) {
+            auto& ro = structure_cold_->rally_orders;
+            ro.erase(std::remove_if(ro.begin(), ro.end(),
+                                    [&](const UnitCommand& c) { return c.command_id == id; }),
+                     ro.end());
+        }
         return;
     }
     const bool heads = std::all_of(command_queue_.begin(), it, [&](const UnitCommand& c) {
@@ -609,6 +636,7 @@ f32 Unit::skirt_reach() const {
 
 void Unit::on_command_added(const UnitCommand& cmd, bool front_changed) {
     ++owner_weapon_epoch_;
+    if (front_changed) note_unit_step_and_blocker_changed();
     if (destroyed()) return;
     const EntityRegistry* reg = registry();
     if (!reg) return;
@@ -627,6 +655,7 @@ void Unit::on_command_added(const UnitCommand& cmd, bool front_changed) {
 
 void Unit::on_command_removed(u32 cmd_id, CommandType type, bool front_changed) {
     ++owner_weapon_epoch_;
+    if (front_changed) note_unit_step_and_blocker_changed();
     if (destroyed()) return;
     const EntityRegistry* reg = registry();
     if (!reg) return;
@@ -643,6 +672,7 @@ void Unit::on_command_removed(u32 cmd_id, CommandType type, bool front_changed) 
 
 void Unit::on_commands_clearing() {
     ++owner_weapon_epoch_;
+    note_unit_step_and_blocker_changed();
     if (destroyed()) return;
     const EntityRegistry* reg = registry();
     if (!reg) return;
@@ -684,6 +714,7 @@ void Unit::on_category_added(u32 cat_id) {
 }
 
 void Unit::note_command_edited() {
+    note_unit_step_and_blocker_changed();
     if (const EntityRegistry* reg = registry()) {
         reg->note_favors_water_changed();
     }
@@ -709,12 +740,15 @@ void Unit::note_raised_platforms_changed() {
 void Unit::note_target_world_changed() {
     if (SimState* s = sim_state(); s && !s->destroying()) {
         s->bump_target_world_epoch();
+        if (s->path_speculator_active()) {
+            s->note_path_blocker_entity(*this);
+        }
     }
 }
 
 void Unit::note_proj_world_changed() {
     if (SimState* s = sim_state(); s && !s->destroying()) {
-        s->bump_proj_world_epoch();
+        s->note_proj_collider_changed(*this);
     }
 }
 
@@ -724,12 +758,43 @@ void Unit::note_intel_world_changed() {
     }
 }
 
+void Unit::note_order_work_changed() {
+    if (SimState* s = sim_state(); s && !s->destroying()) {
+        s->bump_order_work_epoch();
+    }
+}
+
+void Unit::note_unit_step_and_blocker_changed() {
+    if (SimState* s = sim_state(); s && !s->destroying()) {
+        s->bump_unit_step_world_epoch();
+        if (s->path_speculator_active()) {
+            s->note_path_blocker_entity(*this);
+        }
+    }
+}
+
+void Unit::on_economy_allocated() {
+    if (const EntityRegistry* reg = registry()) {
+        reg->note_unit_has_economy(*this);
+    }
+}
+
+void Unit::on_cap_cost_changed() {
+    if (const EntityRegistry* reg = registry()) {
+        reg->note_army_unit_cost_dirty(army());
+    }
+}
+
 void Unit::on_layer_changed() {
     ++owner_weapon_epoch_;
     if (SimState* s = sim_state(); s && !s->destroying()) {
         s->bump_target_world_epoch();
-        s->bump_proj_world_epoch();
+        s->note_proj_collider_changed(*this);
         s->bump_intel_world_epoch();
+        s->bump_unit_step_world_epoch();
+        if (s->path_speculator_active()) {
+            s->note_path_blocker_entity(*this);
+        }
     }
 }
 
@@ -915,6 +980,10 @@ void Unit::begin_dying() {
         s->bump_target_world_epoch();
         s->bump_proj_world_epoch();
         s->bump_intel_world_epoch();
+        s->bump_unit_step_world_epoch();
+        if (s->path_speculator_active()) {
+            s->note_path_blocker_entity(*this);
+        }
     }
     if (const EntityRegistry* reg = registry()) {
         reg->note_unit_began_dying(*this);
@@ -928,21 +997,25 @@ void Unit::begin_dying() {
         }
     }
     set_do_not_target(true);
-    economy_.consumption_mass = 0;
-    economy_.consumption_energy = 0;
-    economy_.consumption_active = false;
-    economy_.production_mass = 0;
-    economy_.production_energy = 0;
-    economy_.production_active = false;
-    economy_.reclaim_mass = 0;
-    economy_.reclaim_energy = 0;
-    economy_.capture_mass = 0;
-    economy_.capture_energy = 0;
+    if (economy_) {
+        economy_->consumption_mass = 0;
+        economy_->consumption_energy = 0;
+        economy_->consumption_active = false;
+        economy_->production_mass = 0;
+        economy_->production_energy = 0;
+        economy_->production_active = false;
+        economy_->reclaim_mass = 0;
+        economy_->reclaim_energy = 0;
+        economy_->capture_mass = 0;
+        economy_->capture_energy = 0;
+    }
     // Its missile under way, and a repair on a staging platform (M206r),
     // stop asking for resources.
     abandon_silo_build();
-    economy_.dock_repair_mass = 0;
-    economy_.dock_repair_energy = 0;
+    if (economy_) {
+        economy_->dock_repair_mass = 0;
+        economy_->dock_repair_energy = 0;
+    }
     dock_repair_asked_ = false;
     refuel_started_ = false;
 }
@@ -1213,7 +1286,8 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
     if (!attack_task_ && !teleporting_ && !overcharge_armed_ &&
         (unit_state_bits_ & kGoneTaskStateMask) == 0 && sacrifice_order_ == 0 &&
         !has_script_task() && retrieve_phase_ == RetrievePhase::None &&
-        landing_.phase == LandPhase::None && !factory_assist_build_ && assist_pending_bp_.empty() &&
+        (!air_flight_ || air_flight_->landing.phase == LandPhase::None) && !factory_assist_build_ &&
+        (!structure_cold_ || structure_cold_->assist_pending_bp.empty()) &&
         !(build_target_id_ && build_released_with_order_) && !is_reclaiming() && !is_repairing() &&
         !is_capturing()) {
         return true;
@@ -1282,11 +1356,11 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
         }
         head = command_queue_.empty() ? nullptr : &command_queue_.front(); // scripts ran
     }
-    if (landing_.phase != LandPhase::None &&
+    if (air_flight_ && air_flight_->landing.phase != LandPhase::None &&
         !(head && (head->type == CommandType::TransportLoad || head->type == CommandType::Dock) &&
-          head->target_id == landing_.carrier) &&
+          head->target_id == air_flight_->landing.carrier) &&
         !(head && head->type == CommandType::TransportReverseLoad &&
-          head->assigned_id == landing_.carrier)) {
+          head->assigned_id == air_flight_->landing.carrier)) {
         abandon_landing(ctx.registry);
     }
     if (has_unit_state(UnitState::LandingOnPlatform) &&
@@ -1304,7 +1378,8 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
     }
     // A factory whose guard order went while it built for the guarded
     // factory drops that unit (M206h).
-    if ((factory_assist_build_ || !assist_pending_bp_.empty()) &&
+    if ((factory_assist_build_ ||
+         (structure_cold_ && !structure_cold_->assist_pending_bp.empty())) &&
         !(head && head->type == CommandType::Guard)) {
         end_guard_build(ctx.registry, ctx.L);
         if (destroyed() || !in_registry()) {
@@ -1423,26 +1498,21 @@ void Unit::tick_commands(f64 dt, SimContext& ctx) {
         (u64{1} << static_cast<u8>(UnitState::LandingOnPlatform)) |
         (u64{1} << static_cast<u8>(UnitState::Refueling));
     if (command_queue_.empty() && pickup_phase_ == PickupPhase::None && beam_up_ticks_ == 0 &&
-        !transport_slots_ && storage_reserved_.empty() && !transport_id_ &&
-        !(can_fly() && lifts_off_) && !has_builder_arm() && !order_reservation_.held &&
-        !air_combat_.flying && air_combat_.state == 0 && !attack_task_ && !teleporting_ &&
-        !overcharge_armed_ && (unit_state_bits_ & kIdleGoneStateMask) == 0 &&
-        sacrifice_order_ == 0 && !has_script_task() && retrieve_phase_ == RetrievePhase::None &&
-        landing_.phase == LandPhase::None && !factory_assist_build_ && assist_pending_bp_.empty() &&
+        (!transport_cold_ ||
+         (!transport_cold_->transport_slots && transport_cold_->storage_reserved.empty())) &&
+        !transport_id_ && !(can_fly() && lifts_off_) && !has_builder_arm() &&
+        (!structure_cold_ || (!structure_cold_->order_reservation.held &&
+                              structure_cold_->assist_pending_bp.empty())) &&
+        (!air_flight_ || (!air_flight_->air_combat.flying && air_flight_->air_combat.state == 0 &&
+                          air_flight_->landing.phase == LandPhase::None)) &&
+        !attack_task_ && !teleporting_ && !overcharge_armed_ &&
+        (unit_state_bits_ & kIdleGoneStateMask) == 0 && sacrifice_order_ == 0 &&
+        !has_script_task() && retrieve_phase_ == RetrievePhase::None && !factory_assist_build_ &&
         !build_target_id_ && !repair_target_id_ && !reclaim_target_id_ && !capture_target_id_ &&
-        !stepping_aside_ && !silo_assist_id_) {
-        bool any_manual_fire = false;
-        for (const auto& w : weapons_) {
-            if (w->manual_fire) {
-                any_manual_fire = true;
-                break;
-            }
-        }
-        if (!any_manual_fire) {
-            arm_awaited_ = false;
-            silo_assist_renewed_ = false;
-            return;
-        }
+        !stepping_aside_ && !silo_assist_id_ && !has_manual_fire_weapon_) {
+        arm_awaited_ = false;
+        silo_assist_renewed_ = false;
+        return;
     }
     auto& registry = ctx.registry;
 
@@ -1450,11 +1520,12 @@ void Unit::tick_commands(f64 dt, SimContext& ctx) {
         return;
     }
 
-    if (transport_slots_ && !transport_slots_->slots().empty()) {
+    if (transport_cold_ && transport_cold_->transport_slots &&
+        !transport_cold_->transport_slots->slots().empty()) {
         release_stale_slots(registry);
     }
-    if (!storage_reserved_.empty()) {
-        std::erase_if(storage_reserved_, [&](EntityId id) {
+    if (transport_cold_ && !transport_cold_->storage_reserved.empty()) {
+        std::erase_if(transport_cold_->storage_reserved, [&](EntityId id) {
             const Entity* e = registry.find(id);
             const auto* u =
                 e && !e->destroyed() && e->is_unit() ? static_cast<const Unit*>(e) : nullptr;
@@ -1486,7 +1557,7 @@ void Unit::tick_commands(f64 dt, SimContext& ctx) {
 
     // Its work goes at what its consumption request was granted last tick
     // (Moho's ResourceConsumed)
-    f32 econ_eff = static_cast<f32>(economy_.resource_consumed);
+    f32 econ_eff = static_cast<f32>(economy_ro().resource_consumed);
     // (A unit of no army has no economy to ask: it works in full.)
     if (!ctx.sim || !ctx.sim->get_army(army())) econ_eff = 1.0f;
 
@@ -1563,38 +1634,50 @@ void Unit::update(f64 dt, SimContext& ctx) {
 }
 
 void Unit::manage_resources(ArmyBrain* army) {
+    if (!economy_) {
+        holds_storage_ = false;
+        if (in_storage_index_) {
+            in_storage_index_ = false;
+            if (const EntityRegistry* reg = registry()) {
+                reg->note_storage_unit_changed(*this, false);
+            }
+        }
+        return;
+    }
     constexpr f64 dt = SimState::SECONDS_PER_TICK;
-    economy_.ask_consumption(dt);
-    EconRequest& request = economy_.consumption_request;
+    economy_->ask_consumption(dt);
+    EconRequest& request = economy_->consumption_request;
     const f32 rate = request.limiting_rate();
-    const bool asking = economy_.asking();
-    economy_.resource_consumed = asking ? rate : 0.0;
+    const bool asking = economy_->asking();
+    economy_->resource_consumed = asking ? rate : 0.0;
     if (asking) {
-        economy_.spend(
+        economy_->spend(
             request.withdraw({request.requested.mass * rate, request.requested.energy * rate}), dt);
     }
     holds_storage_ = producing();
     const bool want_storage =
-        holds_storage_ && (economy_.storage_mass != 0.0 || economy_.storage_energy != 0.0);
+        holds_storage_ && (economy_->storage_mass != 0.0 || economy_->storage_energy != 0.0);
     if (want_storage != in_storage_index_) {
         in_storage_index_ = want_storage;
         if (const EntityRegistry* reg = registry()) {
             reg->note_storage_unit_changed(*this, want_storage);
         }
     }
-    economy_.produced_mass = 0;
-    economy_.produced_energy = 0;
+    economy_->produced_mass = 0;
+    economy_->produced_energy = 0;
     if (holds_storage_ && army) {
-        const f64 share = economy_.natural_producer ? 1.0 : rate;
-        economy_.produced_mass = economy_.production_mass * share;
-        economy_.produced_energy = economy_.production_energy * share;
-        army->bank_pending(economy_.produced_mass, economy_.produced_energy);
+        const f64 share = economy_->natural_producer ? 1.0 : rate;
+        economy_->produced_mass = economy_->production_mass * share;
+        economy_->produced_energy = economy_->production_energy * share;
+        army->bank_pending(economy_->produced_mass, economy_->produced_energy);
     }
 }
 
 void Unit::set_consumption_active(bool on, ArmyBrain* army) {
-    economy_.consumption_active = on;
-    const EconValue& held = economy_.consumption_request.granted;
+    if (!economy_ && !on) return;
+    auto& ec = economy();
+    ec.consumption_active = on;
+    const EconValue& held = ec.consumption_request.granted;
     if (!on && army && (held.mass > 0.0f || held.energy > 0.0f)) {
         constexpr f64 dt = SimState::SECONDS_PER_TICK;
         army->bank(held.mass / dt, held.energy / dt);
@@ -1603,10 +1686,196 @@ void Unit::set_consumption_active(bool on, ArmyBrain* army) {
 
 void Unit::bank_reclaim(ArmyBrain* army) {
     const bool banks = !std::exchange(reclaim_held_, false) && army && reclaim_wait_ == 0;
-    economy_.reclaimed_mass = banks ? economy_.reclaim_mass : 0;
-    economy_.reclaimed_energy = banks ? economy_.reclaim_energy : 0;
-    if (army && (economy_.reclaimed_mass != 0.0 || economy_.reclaimed_energy != 0.0)) {
-        army->bank_reclaim(economy_.reclaimed_mass, economy_.reclaimed_energy);
+    if (!economy_) return;
+    economy_->reclaimed_mass = banks ? economy_->reclaim_mass : 0;
+    economy_->reclaimed_energy = banks ? economy_->reclaim_energy : 0;
+    if (army && (economy_->reclaimed_mass != 0.0 || economy_->reclaimed_energy != 0.0)) {
+        army->bank_reclaim(economy_->reclaimed_mass, economy_->reclaimed_energy);
+    }
+}
+
+namespace {
+
+thread_local const Unit::StepPrepass* g_step_prepass = nullptr;
+thread_local std::vector<Unit*>* g_deferred_manip_sink = nullptr;
+
+inline bool unit_same_f32(f32 a, f32 b) noexcept {
+    return std::bit_cast<u32>(a) == std::bit_cast<u32>(b);
+}
+inline bool unit_same_vec3(const Vector3& a, const Vector3& b) noexcept {
+    return unit_same_f32(a.x, b.x) && unit_same_f32(a.y, b.y) && unit_same_f32(a.z, b.z);
+}
+inline bool unit_same_quat(const Quaternion& a, const Quaternion& b) noexcept {
+    return unit_same_f32(a.x, b.x) && unit_same_f32(a.y, b.y) && unit_same_f32(a.z, b.z) &&
+           unit_same_f32(a.w, b.w);
+}
+
+} // namespace
+
+void Unit::set_step_prepass(const StepPrepass* prepass) noexcept {
+    g_step_prepass = prepass;
+}
+
+const Unit::StepPrepass* Unit::active_step_prepass() noexcept {
+    return g_step_prepass;
+}
+
+void Unit::set_deferred_manip_sink(std::vector<Unit*>* sink) noexcept {
+    g_deferred_manip_sink = sink;
+}
+
+bool Unit::can_defer_pure_manipulators() const noexcept {
+    if (manipulators_.empty() || dying_ || destroyed() || parent_entity_id() ||
+        !children().empty() || transport_id() || layer_.kind() == UnitLayer::Seabed ||
+        has_builder_arm_ || has_collision_detector_ || has_slaver_ || has_always_active_pose_) {
+        return false;
+    }
+    for (const auto& m : manipulators_) {
+        if (m->is_destroyed() || m->has_waiting_thread()) return false;
+        const Manipulator::Kind k = m->kind();
+        if (k == Manipulator::Kind::BoneEntity || k == Manipulator::Kind::Thrust ||
+            k == Manipulator::Kind::Slaver || k == Manipulator::Kind::CollisionDetector) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void Unit::run_deferred_pure_manipulators(f32 dt) {
+    if (!manipulators_deferred_) return;
+    manipulators_deferred_ = false;
+    if (destroyed() || manipulators_.empty()) return;
+
+    if (can_defer_pose_ && has_aim_manipulator_) {
+        for (const auto& m : manipulators_) {
+            if (!m->is_destroyed() && m->kind() == Manipulator::Kind::Aim && m->enabled()) {
+                const auto* aim = static_cast<const AimManipulator*>(m.get());
+                if (!aim->builder_arm() && aim->has_target()) {
+                    ensure_pose();
+                    break;
+                }
+            }
+        }
+    }
+
+    in_manipulator_tick_ = true;
+    for (size_t i = 0; i < manipulators_.size(); ++i) {
+        Manipulator* m = manipulators_[i].get();
+        const bool aims_straight =
+            m->kind() == Manipulator::Kind::Aim &&
+            static_cast<const AimManipulator*>(m)->aims_straight_on_disable();
+        if (m->is_destroyed() || !(m->enabled() || aims_straight)) continue;
+        m->tick(dt);
+    }
+    in_manipulator_tick_ = false;
+    if (pose_state_.load(std::memory_order_acquire) == kPosePendingNextTick) {
+        pose_state_.store(kPoseDirty, std::memory_order_release);
+    }
+    if (!can_defer_pose_) {
+        update_pose();
+    }
+}
+
+bool Unit::is_stationary_step_fast_path() const noexcept {
+    return !is_mobile() && !can_fly() && !is_air_unit() && !is_being_built_ && !immobile_ &&
+           stun_ticks_ == 0 && !surface_collision_ && !motion_fx_ &&
+           (!structure_cold_ || structure_cold_->raised_platform_candidates.empty()) &&
+           fuel_ratio_ < 0.0f && vert_motion_ == VertMotion::None && !navigator_.busy() &&
+           !air_flight_ && !pushed_ && !is_hover() && drive_.turn_rate == 0.0f &&
+           drive_.turn_degrees == 0.0f && !slaved_turning_ && !turned_in_place_ &&
+           motion_horz_ == MotionHorz::Stopped && motion_turn_ == MotionTurn::Straight &&
+           motion_turn_next_ == MotionTurn::Straight && attack_facing_.x == 0.0f &&
+           attack_facing_.y == 0.0f && attack_facing_.z == 0.0f && motion_velocity_.x == 0.0f &&
+           motion_velocity_.y == 0.0f && motion_velocity_.z == 0.0f && tick_velocity_.x == 0.0f &&
+           tick_velocity_.y == 0.0f && tick_velocity_.z == 0.0f;
+}
+
+void Unit::compute_step_terrain_prepass(const map::Terrain* terrain, bool moho_pathing,
+                                        StepPrepass& out) const {
+    if (!terrain || dying_ || attached()) return;
+    const Vector3& pos = position();
+    const Quaternion& ori = orientation();
+    const Vector3& ppos = pending_position();
+    const Quaternion& pori = pending_orientation();
+    out.snapshot_pos = pos;
+    out.snapshot_ori = ori;
+    out.snapshot_pending_pos = ppos;
+    out.snapshot_pending_ori = pori;
+    out.snapshot_motion_vel = motion_velocity_;
+    out.snapshot_vel = velocity_;
+    out.snapshot_spatial_flags = static_cast<u8>(
+        (surface_collision_ ? 1u : 0u) | (pushed_ ? 2u : 0u) | (dying_ ? 4u : 0u) |
+        (is_being_built_ ? 8u : 0u) | ((static_cast<u8>(layer_.kind()) & 0x0Fu) << 4));
+    out.snapshot_foot_x = footprint().size_x;
+    out.snapshot_foot_z = footprint().size_z;
+
+    const Vector3& tv = tick_velocity_;
+    if (!is_air_unit() && !immobile_ && !is_stunned() &&
+        tv.x * tv.x + tv.y * tv.y + tv.z * tv.z > 0.000001f) {
+        out.has_layer_terrain = true;
+        out.layer_terrain_height = terrain->get_terrain_height(pos.x, pos.z);
+        if (!can_fly()) {
+            const auto cell = [](f32 v) {
+                return static_cast<f32>(static_cast<i16>(static_cast<i32>(std::lrint(v))));
+            };
+            out.terrain_type_value = terrain->terrain_type(
+                cell(pos.x - out.snapshot_foot_x * 0.5f), cell(pos.z - out.snapshot_foot_z * 0.5f));
+        }
+    }
+
+    // Stationary/surface-collision ground stance probe (4-corner terrain height + normal + tilt).
+    if (!is_air_unit() && !can_fly() && !is_hover() && !immobile_ && !is_stunned() &&
+        surface_collision_ && !navigator_.busy()) {
+        out.has_ground_stance = true;
+        out.ground_stance_normalize = !moho_pathing;
+        out.ground_stance_platform =
+            structure_cold_ ? structure_cold_->raised_platform_id : EntityId{};
+        out.ground_stance_result =
+            ground_stance(terrain, ppos.x, ppos.z, pori, out.ground_stance_normalize);
+    }
+
+    // W7-S2 Phase B: Pure read-only kinematics prepass for coast_moho (applied strictly serially).
+    if (moho_pathing && has_motion() && !is_air_unit() && !can_fly() && !is_hover() &&
+        !parent_entity_id() && !immobile_ && !is_stunned() && !navigator_.busy() &&
+        !turned_in_place_) {
+        const Vector3& v0 = motion_velocity_;
+        if (v0.x * v0.x + v0.y * v0.y + v0.z * v0.z >= 0.000001f) {
+            const Vector3 v = braked(v0);
+            Vector3 p = ppos;
+            p.x += v.x;
+            p.z += v.z;
+            const Vector3 mpos{p.x, p.y + v.y, p.z};
+            const f32 heading = quat_yaw(pori);
+            const f32 gspeed =
+                (v.x * osc::dmath::sin(heading) + v.z * osc::dmath::cos(heading)) * 10.0f;
+            const GroundStance stance = ground_stance(terrain, p.x, p.z, pori, false);
+            p.y = stance.y;
+            out.has_coast_moho = true;
+            out.coast_accel_mult = accel_mult_;
+            out.coast_platform = structure_cold_ ? structure_cold_->raised_platform_id : EntityId{};
+            out.coast_next_vel = v;
+            out.coast_next_pos = p;
+            out.coast_next_ori = stance.orientation;
+            out.coast_next_motion_pos = mpos;
+            out.coast_next_ground_speed = gspeed;
+        }
+    }
+
+    // Flying aircraft look_ahead_for_max_terrain probe for track_lift_ground.
+    if (is_air_unit()) {
+        const f32 look_speed = max_airspeed_ * speed_mult_ * 5.0f;
+        const f32 look =
+            terrain->look_ahead_for_max_terrain(ppos.x, ppos.z, fly_in_water_, look_speed);
+        out.has_air_lift = true;
+        out.air_fly_in_water = fly_in_water_;
+        out.air_look_speed = look_speed;
+        out.air_look_height = look;
+        const f32 lift_factor = air_combat_rules().lift_factor;
+        if (std::max(look - ppos.y, 0.0f) > lift_factor && look_speed > 1.0f) {
+            out.has_air_near = true;
+            out.air_near_height = terrain->look_ahead_for_max_terrain(ppos.x, ppos.z, fly_in_water_,
+                                                                      look_speed * 0.5f);
+        }
     }
 }
 
@@ -1652,6 +1921,27 @@ void Unit::take_step(f64 dt, SimContext& ctx) {
     }
     if (stun_ticks_ > 0) {
         --stun_ticks_;
+    }
+    // W7-S1 stationary structure fast path: idle unattached non-mobile finished structures with no
+    // velocity, pending surface collision, raised platforms, fuel, dive, or motion fx skip the
+    // full motion/hover/collision pipeline while preserving exact Moho state and callbacks.
+    if (is_stationary_step_fast_path()) {
+        drove_ = false;
+        common_move_ = (ctx.sim && ctx.sim->moho_pathing()) ? CommonMove::Stood : CommonMove::None;
+        target_speed_ = 0;
+        motion_accel_ = {};
+        ground_speed_ = 0;
+        if (ctx.sim) {
+            ctx.sim->step_economy_events(*this);
+            if (!in_registry()) {
+                return;
+            }
+        }
+        tick_manipulators(static_cast<f32>(dt), ctx.L);
+        if (in_registry()) {
+            tick_upkeep(dt, ctx);
+        }
+        return;
     }
     drove_ = false;
     common_move_ = CommonMove::None;
@@ -1938,7 +2228,8 @@ bool Unit::motion_tick(f64 dt, SimContext& ctx) {
         fly_unflown_tick(dt, ctx);
     }
 
-    if (is_air_unit() && vert_event_ == "Hover" && current_altitude_ > transport_hover_height_) {
+    if (is_air_unit() && vert_event_ == VertEvent::Hover &&
+        current_altitude_ > transport_hover_height_) {
         set_unit_state("MovingUp", true);
         set_vert_event("Up", L);
         if (!in_registry()) {
@@ -1959,7 +2250,7 @@ void Unit::tick_silo(f64 dt, SimContext& ctx) {
         return;
     }
     // A missile asks through a request of its own (Moho's CAiSiloBuildImpl).
-    update_silo(dt, take_grant(economy_.silo_request, ctx) ? 1.0f : 0.0f, ctx.L);
+    update_silo(dt, take_grant(economy().silo_request, ctx) ? 1.0f : 0.0f, ctx.L);
 }
 
 bool Unit::take_grant(EconRequest& request, const SimContext& ctx) {
@@ -1968,7 +2259,7 @@ bool Unit::take_grant(EconRequest& request, const SimContext& ctx) {
     }
     const std::optional<EconValue> taken = request.take();
     if (taken) {
-        economy_.spend(*taken, SimState::SECONDS_PER_TICK);
+        economy().spend(*taken, SimState::SECONDS_PER_TICK);
     }
     return taken.has_value();
 }
@@ -2072,6 +2363,7 @@ Unit::BuildStart Unit::start_build(const UnitCommand& cmd, EntityRegistry& regis
         static_cast<Unit*>(target)->set_unit_state("BeingUpgraded", true);
     }
 
+    auto& sc = ensure_structure_cold();
     // Use the created unit's canonical blueprint id, including for AI orders.
     if (blueprints::push_blueprint(L, target->blueprint_id())) {
         lua_pushstring(L, "Economy");
@@ -2079,17 +2371,17 @@ Unit::BuildStart Unit::start_build(const UnitCommand& cmd, EntityRegistry& regis
         if (lua_istable(L, -1)) {
             lua_pushstring(L, "BuildTime");
             lua_gettable(L, -2);
-            if (lua_isnumber(L, -1)) build_time_ = lua_tonumber(L, -1);
+            if (lua_isnumber(L, -1)) sc.build_time = lua_tonumber(L, -1);
             lua_pop(L, 1);
 
             lua_pushstring(L, "BuildCostMass");
             lua_gettable(L, -2);
-            if (lua_isnumber(L, -1)) build_cost_mass_ = lua_tonumber(L, -1);
+            if (lua_isnumber(L, -1)) sc.build_cost_mass = lua_tonumber(L, -1);
             lua_pop(L, 1);
 
             lua_pushstring(L, "BuildCostEnergy");
             lua_gettable(L, -2);
-            if (lua_isnumber(L, -1)) build_cost_energy_ = lua_tonumber(L, -1);
+            if (lua_isnumber(L, -1)) sc.build_cost_energy = lua_tonumber(L, -1);
             lua_pop(L, 1);
         }
         lua_pop(L, 2); // Economy, the blueprint
@@ -2097,16 +2389,16 @@ Unit::BuildStart Unit::start_build(const UnitCommand& cmd, EntityRegistry& regis
 
     spdlog::info("start_build: entity #{} building {} (target #{}), "
                  "BuildTime={:.0f} BuildRate={:.1f} CostMass={:.0f} CostEnergy={:.0f}",
-                 entity_id(), cmd.blueprint_id, build_target_id_,
-                 build_time_, build_rate_, build_cost_mass_, build_cost_energy_);
+                 entity_id(), cmd.blueprint_id, build_target_id_, sc.build_time, build_rate_,
+                 sc.build_cost_mass, sc.build_cost_energy);
 
     // Set economy drain on builder
-    if (build_time_ > 0 && build_rate_ > 0) {
-        economy_.consumption_mass =
-            build_cost_mass_ * static_cast<f64>(build_rate_) / build_time_;
-        economy_.consumption_energy =
-            build_cost_energy_ * static_cast<f64>(build_rate_) / build_time_;
-        economy_.consumption_active = true;
+    if (sc.build_time > 0 && build_rate_ > 0) {
+        auto& ec = economy();
+        ec.consumption_mass = sc.build_cost_mass * static_cast<f64>(build_rate_) / sc.build_time;
+        ec.consumption_energy =
+            sc.build_cost_energy * static_cast<f64>(build_rate_) / sc.build_time;
+        ec.consumption_active = true;
     }
 
     // UnitBeingBuilt / UnitBuildOrder on the builder are the scripts' own
@@ -2121,7 +2413,7 @@ Unit::BuildStart Unit::start_build(const UnitCommand& cmd, EntityRegistry& regis
     const char* order_str = "FactoryBuild";
     if (cmd.type == CommandType::BuildMobile) order_str = "MobileBuild";
     else if (upgrade) order_str = "Upgrade";
-    build_order_ = order_str;
+    sc.build_order = order_str;
 
     // The new unit is the builder's focus (CBuildTaskHelper::SetFocus): its
     // script hears OnAssignedFocusEntity just before OnStartBuild. An upgrade
@@ -2167,9 +2459,10 @@ bool Unit::progress_build(f64 dt, EntityRegistry& registry, lua_State* L,
         return false;
     }
 
+    const f64 bt = build_time();
     // A helper with no build rate does none of the work, so it leaves the
     // completion to a builder that does, and holds as a paused one would.
-    const bool idle_helper = build_rate_ <= 0 && build_repairs_ && build_time_ > 0;
+    const bool idle_helper = build_rate_ <= 0 && build_repairs_ && bt > 0;
 
     // Guard: if an assister already pushed fraction to 1.0 this tick
     if (target->fraction_complete() >= 1.0f) {
@@ -2192,12 +2485,12 @@ bool Unit::progress_build(f64 dt, EntityRegistry& registry, lua_State* L,
         return !destroyed() && in_registry();
     }
 
-    if (build_time_ <= 0 || build_rate_ <= 0) {
+    if (bt <= 0 || build_rate_ <= 0) {
         fail_build(registry, L);
         return false;
     }
 
-    f32 progress_rate = build_rate_ / static_cast<f32>(build_time_);
+    f32 progress_rate = build_rate_ / static_cast<f32>(bt);
     static_cast<Unit*>(target)->materialize(progress_rate * static_cast<f32>(dt) * efficiency);
     work_progress_ = target->fraction_complete();
     const EntityId target_id = target->entity_id();
@@ -2222,18 +2515,23 @@ void Unit::finish_build(EntityRegistry& registry, lua_State* L, bool success,
     // Retire the task before any script can clear or replace the builder's
     // orders. Keep its target and callback name locally for completion.
     const EntityId target_id = std::exchange(build_target_id_, EntityId());
-    const std::string order = std::exchange(build_order_, std::string());
+    std::string order;
+    if (structure_cold_) {
+        order = std::exchange(structure_cold_->build_order, std::string());
+        structure_cold_->build_time = 0;
+        structure_cold_->build_cost_mass = 0;
+        structure_cold_->build_cost_energy = 0;
+    }
     build_command_id_ = 0;
     build_released_with_order_ = false;
     if (std::exchange(build_repairs_, false)) {
         set_unit_state("Repairing", false);
     }
-    economy_.consumption_mass = 0;
-    economy_.consumption_energy = 0;
-    economy_.consumption_active = false;
-    build_time_ = 0;
-    build_cost_mass_ = 0;
-    build_cost_energy_ = 0;
+    if (economy_) {
+        economy_->consumption_mass = 0;
+        economy_->consumption_energy = 0;
+        economy_->consumption_active = false;
+    }
     work_progress_ = 0.0f;
 
     if (success && target_id) {
@@ -2391,18 +2689,23 @@ void Unit::call_build_callback(lua_State* L, const char* method, Entity* target,
 
 void Unit::stop_assisting(lua_State* L, EntityRegistry* registry) {
     const EntityId target_id = std::exchange(build_target_id_, EntityId());
-    const std::string order = std::exchange(build_order_, std::string());
+    std::string order;
+    if (structure_cold_) {
+        order = std::exchange(structure_cold_->build_order, std::string());
+        structure_cold_->build_time = 0;
+        structure_cold_->build_cost_mass = 0;
+        structure_cold_->build_cost_energy = 0;
+    }
     build_command_id_ = 0;
     build_released_with_order_ = false;
     if (std::exchange(build_repairs_, false)) {
         set_unit_state("Repairing", false);
     }
-    economy_.consumption_mass = 0;
-    economy_.consumption_energy = 0;
-    economy_.consumption_active = false;
-    build_time_ = 0;
-    build_cost_mass_ = 0;
-    build_cost_energy_ = 0;
+    if (economy_) {
+        economy_->consumption_mass = 0;
+        economy_->consumption_energy = 0;
+        economy_->consumption_active = false;
+    }
     work_progress_ = 0.0f;
     // A callback may clear the queue again or begin a new task.
     if (L && registry && target_id) {
@@ -2412,12 +2715,13 @@ void Unit::stop_assisting(lua_State* L, EntityRegistry* registry) {
 }
 
 void Unit::fail_build(EntityRegistry& registry, lua_State* L) {
-    if (build_order_ == "MobileBuild" || build_order_ == "Repair") {
+    const std::string& bo = build_order();
+    if (bo == "MobileBuild" || bo == "Repair") {
         release_build(L, registry);
         return;
     }
     const int frame_ref = lua_ref_of(registry, build_target_id_);
-    const std::string order = build_order_;
+    const std::string order = bo;
     finish_build(registry, L, false);
     tell_build_failed(*this, L, frame_ref, order.c_str());
 }
@@ -2475,7 +2779,7 @@ void Unit::seen_while_paused(lua_State* L, f32 fraction) {
 }
 
 void Unit::release_build(lua_State* L, EntityRegistry& registry) {
-    const bool mobile = build_order_ == "MobileBuild";
+    const bool mobile = build_order() == "MobileBuild";
     stop_assisting(L, &registry);
     if (mobile && !destroyed()) {
         call_lua_method(L, "OnFailedToBuild");
@@ -2486,7 +2790,8 @@ bool Unit::progress_build_assist(f64 dt, EntityRegistry& registry, lua_State* L,
     auto* target = registry.find(build_target_id_);
     if (!target || target->destroyed() || !target->is_unit()) return false;
 
-    if (build_time_ <= 0) return false;
+    const f64 bt = build_time();
+    if (bt <= 0) return false;
 
     if (target->fraction_complete() >= 1.0f)
         return false;
@@ -2501,7 +2806,7 @@ bool Unit::progress_build_assist(f64 dt, EntityRegistry& registry, lua_State* L,
         return true;
     }
 
-    f32 progress_rate = build_rate_ / static_cast<f32>(build_time_);
+    f32 progress_rate = build_rate_ / static_cast<f32>(bt);
     static_cast<Unit*>(target)->materialize(progress_rate * static_cast<f32>(dt) * efficiency);
     work_progress_ = target->fraction_complete();
     report_build_progress(L, registry, target->entity_id());
@@ -2528,8 +2833,10 @@ void Unit::stop_reclaiming(lua_State* L, EntityRegistry* registry) {
     if (L && registry && reclaim_target_id_) {
         call_lua_method_with_entity(L, "OnStopReclaim", registry->find(reclaim_target_id_));
     }
-    economy_.reclaim_mass = 0;
-    economy_.reclaim_energy = 0;
+    if (economy_) {
+        economy_->reclaim_mass = 0;
+        economy_->reclaim_energy = 0;
+    }
     if (reclaim_target_id_) {
         work_progress_ = 0.0f;
     }
@@ -2709,14 +3016,14 @@ bool Unit::progress_reclaim(f64 dt, EntityRegistry& registry, lua_State* L) {
             return true;
         }
         // Moho's AwardReclaimedResources banks the share Materialize took.
-        if (step > 0.0f) {
+        if (step > 0.0f && economy_) {
             const f64 share = static_cast<f64>(was) / static_cast<f64>(step);
-            economy_.reclaim_mass *= share;
-            economy_.reclaim_energy *= share;
+            economy_->reclaim_mass *= share;
+            economy_->reclaim_energy *= share;
         }
-    } else {
-        economy_.reclaim_mass = 0;
-        economy_.reclaim_energy = 0;
+    } else if (economy_) {
+        economy_->reclaim_mass = 0;
+        economy_->reclaim_energy = 0;
     }
     // A unit under construction reclaimed to nothing isn't ended by the task (CUnitReclaimTask's
     // Complete, Steam 0x62687E-0x626B4F): its own decay check (Unit::decay, Moho's Unit tick)
@@ -2915,11 +3222,14 @@ bool Unit::start_repair(const UnitCommand& cmd, EntityRegistry& registry,
     sc.repair_inherits_work = enhancing;
 
     // Set economy consumption (same formula as build)
-    economy_.consumption_mass =
-        sc.repair_cost_mass * static_cast<f64>(build_rate_) / sc.repair_build_time;
-    economy_.consumption_energy =
-        sc.repair_cost_energy * static_cast<f64>(build_rate_) / sc.repair_build_time;
-    economy_.consumption_active = true;
+    {
+        auto& ec = economy();
+        ec.consumption_mass =
+            sc.repair_cost_mass * static_cast<f64>(build_rate_) / sc.repair_build_time;
+        ec.consumption_energy =
+            sc.repair_cost_energy * static_cast<f64>(build_rate_) / sc.repair_build_time;
+        ec.consumption_active = true;
+    }
 
     spdlog::info("start_repair: entity #{} repairing #{} "
                  "(BuildTime={:.0f} BuildRate={:.1f})",
@@ -3073,9 +3383,11 @@ void Unit::stop_repairing(lua_State* L, EntityRegistry& registry) {
     }
 
     // Clear economy drain
-    economy_.consumption_mass = 0;
-    economy_.consumption_energy = 0;
-    economy_.consumption_active = false;
+    if (economy_) {
+        economy_->consumption_mass = 0;
+        economy_->consumption_energy = 0;
+        economy_->consumption_active = false;
+    }
     // Moho's CUnitRepairTask clears Repairing as it ends, whoever set it
     // (FAF's Unit.OnStartRepair sets it from Lua)
     set_unit_state("Repairing", false);
@@ -3231,10 +3543,13 @@ bool Unit::start_capture(const UnitCommand& cmd, EntityRegistry& registry, lua_S
     work_progress_ = 0.0f;
     const f32 energy_rate = costs->energy / static_cast<f32>(capture_ticks_);
     const f32 mass_rate = costs->mass / static_cast<f32>(capture_ticks_);
-    economy_.capture_energy = energy_rate / SimState::SECONDS_PER_TICK;
-    economy_.capture_mass = mass_rate / SimState::SECONDS_PER_TICK;
-    economy_.capture_request = {};
-    economy_.capture_request.ask(mass_rate, energy_rate);
+    {
+        auto& ec = economy();
+        ec.capture_energy = energy_rate / SimState::SECONDS_PER_TICK;
+        ec.capture_mass = mass_rate / SimState::SECONDS_PER_TICK;
+        ec.capture_request = {};
+        ec.capture_request.ask(mass_rate, energy_rate);
+    }
     set_capture_target_id(target_id);
     ++target_unit->captor_count_;
     target_unit->note_target_world_changed();
@@ -3301,8 +3616,10 @@ void Unit::stop_capturing(lua_State* L, EntityRegistry& registry) {
     set_capture_target_id(EntityId());
     capture_ticks_ = 0;
     capture_progress_ = 0;
-    economy_.capture_energy = 0;
-    economy_.capture_mass = 0;
+    if (economy_) {
+        economy_->capture_energy = 0;
+        economy_->capture_mass = 0;
+    }
     work_progress_ = 0.0f;
     if (!target_id) return;
 
@@ -3419,11 +3736,14 @@ bool Unit::start_enhance(const UnitCommand& cmd, lua_State* L,
     work_progress_ = 0.0f;
 
     // Set economy drain
-    economy_.consumption_mass =
-        enh_cost_mass * static_cast<f64>(build_rate_) / enh.enhance_build_time;
-    economy_.consumption_energy =
-        enh_cost_energy * static_cast<f64>(build_rate_) / enh.enhance_build_time;
-    economy_.consumption_active = true;
+    {
+        auto& ec = economy();
+        ec.consumption_mass =
+            enh_cost_mass * static_cast<f64>(build_rate_) / enh.enhance_build_time;
+        ec.consumption_energy =
+            enh_cost_energy * static_cast<f64>(build_rate_) / enh.enhance_build_time;
+        ec.consumption_active = true;
+    }
     set_unit_state("Upgrading", true);
 
     // Call self:OnWorkBegin(enhancement_name)
@@ -3440,9 +3760,11 @@ bool Unit::start_enhance(const UnitCommand& cmd, lua_State* L,
                 lua_pop(L, 1);
                 lua_pop(L, 1); // self_tbl
                 // Cancel on error
-                economy_.consumption_mass = 0;
-                economy_.consumption_energy = 0;
-                economy_.consumption_active = false;
+                if (economy_) {
+                    economy_->consumption_mass = 0;
+                    economy_->consumption_energy = 0;
+                    economy_->consumption_active = false;
+                }
                 set_unit_state("Upgrading", false);
                 enh.enhance_build_time = 0;
                 enh.enhance_name.clear();
@@ -3497,9 +3819,11 @@ void Unit::finish_enhance(lua_State* L) {
     work_progress_ = 1.0f;
 
     // Clear economy drain
-    economy_.consumption_mass = 0;
-    economy_.consumption_energy = 0;
-    economy_.consumption_active = false;
+    if (economy_) {
+        economy_->consumption_mass = 0;
+        economy_->consumption_energy = 0;
+        economy_->consumption_active = false;
+    }
 
     // Call self:OnWorkEnd(enhancement_name)
     if (lua_table_ref() >= 0) {
@@ -3553,9 +3877,11 @@ void Unit::cancel_enhance(lua_State* L) {
     }
 
     // Clear economy drain
-    economy_.consumption_mass = 0;
-    economy_.consumption_energy = 0;
-    economy_.consumption_active = false;
+    if (economy_) {
+        economy_->consumption_mass = 0;
+        economy_->consumption_energy = 0;
+        economy_->consumption_active = false;
+    }
 
     enhancing_ = false;
     set_unit_state("Upgrading", false);
@@ -3774,12 +4100,13 @@ const std::unordered_map<std::string, IntelState>& Unit::intel_states() const {
 // ---------------------------------------------------------------------------
 
 TransportSlots* Unit::transport_slots() {
-    if (!transport_slots_ && bone_data()) {
+    if ((!transport_cold_ || !transport_cold_->transport_slots) && bone_data()) {
         const TransportLayout layout =
             structure_cold_ ? structure_cold_->transport_layout : TransportLayout{};
-        transport_slots_ = std::make_unique<TransportSlots>(*bone_data(), layout);
+        ensure_transport_cold().transport_slots =
+            std::make_unique<TransportSlots>(*bone_data(), layout);
     }
-    return transport_slots_.get();
+    return transport_cold_ ? transport_cold_->transport_slots.get() : nullptr;
 }
 
 bool Unit::transport_can_carry(const Unit& cargo) {
@@ -3799,7 +4126,7 @@ bool Unit::has_transport_ai() const {
 bool Unit::transport_has_space_for(const Unit& cargo) {
     if (const TransportSlots* slots = transport_slots(); slots && slots->has_points())
         return slots->has_space_for(cargo.transport_class());
-    return transport_capacity_ <= 0 || static_cast<i32>(cargo_ids_.size()) < transport_capacity_;
+    return transport_capacity_ <= 0 || static_cast<i32>(cargo_ids().size()) < transport_capacity_;
 }
 
 i32 Unit::transport_attach_bone() const {
@@ -3821,7 +4148,7 @@ void Unit::warp(const map::Terrain* terrain, const Vector3& at, lua_State* L) {
             vert_motion_ = VertMotion::None;
             set_unit_state("MovingDown", false);
             set_unit_state("MovingUp", false);
-            vert_event_ = "Top";
+            vert_event_ = VertEvent::Top;
         }
         if (std::strcmp(layer, "Sub") == 0) {
             start_submerged();
@@ -3870,14 +4197,28 @@ f32 Unit::track_lift_ground(const map::Terrain* terrain, f32 look_distance, u32 
         lift_ground_ = terrain->get_surface_height(pos.x, pos.z);
         lift_ground_set_ = true;
     }
-    const f32 lift_factor = air_combat_rules_.lift_factor;
+    const f32 lift_factor = air_combat_rules().lift_factor;
     const f32 look_speed = std::min(max_airspeed_ * speed_mult_ * 5.0f, look_distance);
-    const f32 look = terrain->look_ahead_for_max_terrain(pos.x, pos.z, fly_in_water_, look_speed);
+    f32 look = 0.0f;
+    bool used_prepass = false;
+    if (const StepPrepass* pre = g_step_prepass;
+        pre && pre->unit == this && pre->has_air_lift && pre->terrain_epoch &&
+        *pre->terrain_epoch == pre->snapshot_terrain_epoch &&
+        pre->air_fly_in_water == fly_in_water_ && unit_same_f32(pre->air_look_speed, look_speed) &&
+        unit_same_vec3(pre->snapshot_pending_pos, pos)) {
+        look = pre->air_look_height;
+        used_prepass = true;
+    } else {
+        look = terrain->look_ahead_for_max_terrain(pos.x, pos.z, fly_in_water_, look_speed);
+    }
     f32 factor = 1.0f;
     if (std::max(look - pos.y, 0.0f) > lift_factor && look_speed > 1.0f) {
         const f32 half = look_speed * 0.5f;
-        const f32 near =
-            terrain->look_ahead_for_max_terrain(pos.x, pos.z, fly_in_water_, half) * 1.5f;
+        const f32 near_raw =
+            (used_prepass && g_step_prepass->has_air_near)
+                ? g_step_prepass->air_near_height
+                : terrain->look_ahead_for_max_terrain(pos.x, pos.z, fly_in_water_, half);
+        const f32 near = near_raw * 1.5f;
         factor = rising_ground_slowdown(std::max(near - pos.y, 0.0f), half);
     }
     lift_ground_ = next_lift_ground(lift_ground_, look, lift_factor, dt, landing);
@@ -3891,7 +4232,7 @@ f32 Unit::lift_steer(f32 want, bool winged, const map::Terrain* terrain) const {
     const Vector3 pos = pending_position();
     const Quaternion q = pending_orientation();
     const f32 up_y = 1.0f - 2.0f * (q.x * q.x + q.z * q.z);
-    return winged_lift(want, up_y, air_combat_rules_.lift_factor, elevation_target_ * 0.5f,
+    return winged_lift(want, up_y, air_combat_rules().lift_factor, elevation_target_ * 0.5f,
                        pos.y - air_floor(terrain, pos.x, pos.z));
 }
 
@@ -3921,11 +4262,12 @@ f32 Unit::transport_load_factor(const EntityRegistry& registry) const {
     // FAF's patched exe has CalcTransportLoadFactor answer 1: a loaded
     // transport flies as an empty one (FA-Binary-Patches
     // hooks/RemoveTransportLoadFactor.cpp)
-    if (registry.faf_exe() || cargo_ids_.empty() || own <= 0.0f) {
+    if (registry.faf_exe() || !transport_cold_ || transport_cold_->cargo_ids.empty() ||
+        own <= 0.0f) {
         return 1.0f;
     }
     f32 carried = 0.0f;
-    for (const EntityId id : cargo_ids_) {
+    for (const EntityId id : transport_cold_->cargo_ids) {
         const Entity* e = registry.find(id);
         if (e && e->is_unit()) {
             carried += static_cast<const Unit*>(e)->load_metric();
@@ -3957,30 +4299,33 @@ void Unit::hang_from(const Unit& transport) {
 }
 
 void Unit::release_stale_slots(const EntityRegistry& registry) {
+    if (!transport_cold_ || !transport_cold_->transport_slots) return;
+    auto& tc = *transport_cold_;
     std::vector<EntityId> stale;
-    for (const TransportSlots::Slot& slot : transport_slots_->slots()) {
+    for (const TransportSlots::Slot& slot : tc.transport_slots->slots()) {
         const Entity* e = registry.find(slot.unit_id);
         const auto* u =
             e && !e->destroyed() && e->is_unit() ? static_cast<const Unit*>(e) : nullptr;
         const bool aboard =
             u && u->transport_id() == entity_id() &&
-            std::find(cargo_ids_.begin(), cargo_ids_.end(), slot.unit_id) != cargo_ids_.end();
+            std::find(tc.cargo_ids.begin(), tc.cargo_ids.end(), slot.unit_id) != tc.cargo_ids.end();
         // A unit given a slot for the pickup keeps it while it still comes (M206m).
-        const bool coming =
-            u && !u->is_dying() &&
-            ((u->calls_transport(entity_id()) && std::find(pickup_ids_.begin(), pickup_ids_.end(),
-                                                           slot.unit_id) != pickup_ids_.end()) ||
-             u->docks_at(entity_id())); // an aircraft on its way to dock (M206r)
+        const bool coming = u && !u->is_dying() &&
+                            ((u->calls_transport(entity_id()) &&
+                              std::find(tc.pickup_ids.begin(), tc.pickup_ids.end(), slot.unit_id) !=
+                                  tc.pickup_ids.end()) ||
+                             u->docks_at(entity_id())); // an aircraft on its way to dock (M206r)
         if (!aboard && !coming) stale.push_back(slot.unit_id);
     }
     for (const EntityId id : stale) {
-        transport_slots_->release(id);
+        tc.transport_slots->release(id);
     }
 }
 
 void Unit::remove_cargo(EntityId id) {
-    cargo_ids_.erase(std::remove(cargo_ids_.begin(), cargo_ids_.end(), id),
-                     cargo_ids_.end());
+    if (!transport_cold_) return;
+    auto& c = transport_cold_->cargo_ids;
+    c.erase(std::remove(c.begin(), c.end(), id), c.end());
 }
 
 void Unit::attach_to_transport(Unit* transport, EntityRegistry& registry,
@@ -4058,11 +4403,13 @@ void Unit::detach_cargo(std::vector<EntityId> ids, EntityRegistry& registry, lua
     // Taken off the cargo list first (safety against modification during
     // Lua callbacks), in cargo order.
     std::vector<EntityId> snapshot;
-    std::erase_if(cargo_ids_, [&](EntityId id) {
-        if (std::find(ids.begin(), ids.end(), id) == ids.end()) return false;
-        snapshot.push_back(id);
-        return true;
-    });
+    if (transport_cold_) {
+        std::erase_if(transport_cold_->cargo_ids, [&](EntityId id) {
+            if (std::find(ids.begin(), ids.end(), id) == ids.end()) return false;
+            snapshot.push_back(id);
+            return true;
+        });
+    }
 
     const bool staging = is_staging_platform();
     for (EntityId cargo_id : snapshot) {
@@ -4077,11 +4424,11 @@ void Unit::detach_cargo(std::vector<EntityId> ids, EntityRegistry& registry, lua
         // Set down where it hangs, level, its slot given up (M206l); a
         // transport without slots drops it at its origin.
         std::string bone_name = "Attachpoint";
-        const TransportSlots::Slot* slot =
-            transport_slots_ ? transport_slots_->slot_of(cargo_id) : nullptr;
+        TransportSlots* slots = transport_cold_ ? transport_cold_->transport_slots.get() : nullptr;
+        const TransportSlots::Slot* slot = slots ? slots->slot_of(cargo_id) : nullptr;
         if (slot) {
             bone_name = bone_data()->bones[static_cast<size_t>(slot->bone)].name;
-            transport_slots_->release(cargo_id);
+            slots->release(cargo_id);
         } else {
             cargo->set_position(pending_position());
         }
@@ -4315,6 +4662,24 @@ bool Unit::coast_moho(const map::Terrain* terrain) {
         }
         return false;
     }
+    if (terrain && !is_hover()) {
+        if (const StepPrepass* pre = g_step_prepass;
+            pre && pre->unit == this && pre->has_coast_moho && pre->terrain_epoch &&
+            *pre->terrain_epoch == pre->snapshot_terrain_epoch && !turned_in_place_ &&
+            unit_same_f32(pre->coast_accel_mult, accel_mult_) &&
+            pre->coast_platform ==
+                (structure_cold_ ? structure_cold_->raised_platform_id : EntityId{}) &&
+            unit_same_vec3(pre->snapshot_motion_vel, v) &&
+            unit_same_vec3(pre->snapshot_pending_pos, pending_position()) &&
+            unit_same_quat(pre->snapshot_pending_ori, pending_orientation())) {
+            motion_velocity_ = pre->coast_next_vel;
+            motion_pos_ = pre->coast_next_motion_pos;
+            ground_speed_ = pre->coast_next_ground_speed;
+            set_position(pre->coast_next_pos);
+            set_orientation(pre->coast_next_ori);
+            return true;
+        }
+    }
     v = braked(v);
     motion_velocity_ = v;
     Vector3 p = pending_position();
@@ -4498,6 +4863,17 @@ Unit::GroundStance Unit::ground_stance(const map::Terrain* terrain, f32 x, f32 z
                                        const Quaternion& facing, bool normalize) const {
     if (!terrain) {
         return {pending_position().y, facing};
+    }
+    if (const StepPrepass* pre = g_step_prepass;
+        pre && pre->unit == this && pre->has_ground_stance && pre->terrain_epoch &&
+        *pre->terrain_epoch == pre->snapshot_terrain_epoch &&
+        pre->ground_stance_normalize == normalize &&
+        pre->ground_stance_platform ==
+            (structure_cold_ ? structure_cold_->raised_platform_id : EntityId{}) &&
+        unit_same_f32(pre->snapshot_pending_pos.x, x) &&
+        unit_same_f32(pre->snapshot_pending_pos.z, z) &&
+        unit_same_quat(pre->snapshot_pending_ori, facing)) {
+        return pre->ground_stance_result;
     }
     if (!snaps_to_ground()) {
         const Unit* platform = raised_platform();
@@ -4735,7 +5111,15 @@ void Unit::update_current_layer(const map::Terrain* terrain, lua_State* L) {
     }
     const Vector3& v = velocity_;
     const bool floats = is_hover() || motion_type_ == "RULEUMT_AmphibiousFloating";
-    const f32 ground = terrain->get_terrain_height(position().x, position().z);
+    f32 ground = 0.0f;
+    if (const StepPrepass* pre = g_step_prepass;
+        pre && pre->unit == this && pre->has_layer_terrain && pre->terrain_epoch &&
+        *pre->terrain_epoch == pre->snapshot_terrain_epoch &&
+        unit_same_vec3(pre->snapshot_pos, position())) {
+        ground = pre->layer_terrain_height;
+    } else {
+        ground = terrain->get_terrain_height(position().x, position().z);
+    }
     // A map without water has its surface far below.
     f32 surface = terrain->has_water() ? terrain->water_elevation() : -10000.0f;
     // A land footprint's water begins LayerChangeOffsetHeight from the surface.
@@ -4808,8 +5192,17 @@ void Unit::update_terrain_type(const map::Terrain* terrain, const Vector3& at, l
         return static_cast<f32>(static_cast<i16>(static_cast<i32>(std::lrint(v))));
     };
     const u8 was = terrain_type_;
-    terrain_type_ = terrain->terrain_type(cell(at.x - footprint().size_x * 0.5f),
-                                          cell(at.z - footprint().size_z * 0.5f));
+    if (const StepPrepass* pre = g_step_prepass;
+        pre && pre->unit == this && pre->has_layer_terrain && !can_fly() && pre->terrain_epoch &&
+        *pre->terrain_epoch == pre->snapshot_terrain_epoch &&
+        unit_same_vec3(pre->snapshot_pos, at) &&
+        unit_same_f32(pre->snapshot_foot_x, footprint().size_x) &&
+        unit_same_f32(pre->snapshot_foot_z, footprint().size_z)) {
+        terrain_type_ = pre->terrain_type_value;
+    } else {
+        terrain_type_ = terrain->terrain_type(cell(at.x - footprint().size_x * 0.5f),
+                                              cell(at.z - footprint().size_z * 0.5f));
+    }
     if (terrain_type_ == was || !L || lua_table_ref() < 0) return;
     // Its script's OnTerrainTypeChange(self, new, old) (CScriptObject's
     // RunScript_OnTerrainTypeChange), an error logged, not raised
@@ -4842,22 +5235,26 @@ void Unit::free_landing_reservation(SimState& sim) {
 
 void Unit::reserve_for_order(u32 order, const Vector3& place, SimState* sim) {
     free_order_reservation(sim);
-    order_reservation_ = {true, order, footprint_rect(footprint(), place.x, place.z)};
+    auto& res = ensure_structure_cold().order_reservation;
+    res = {true, order, footprint_rect(footprint(), place.x, place.z)};
     if (sim) {
-        sim->reserve_ground(order_reservation_.reserved, true);
+        sim->reserve_ground(res.reserved, true);
     }
 }
 
 void Unit::free_order_reservation(SimState* sim) {
-    const OccupancyRect& r = order_reservation_.reserved;
+    if (!structure_cold_) return;
+    const OccupancyRect& r = structure_cold_->order_reservation.reserved;
     if (sim && r.x1 > r.x0 && r.z1 > r.z0) {
         sim->reserve_ground(r, false);
     }
-    order_reservation_ = {};
+    structure_cold_->order_reservation = {};
 }
 
 const OccupancyRect& Unit::reserved_ground() const {
-    if (order_reservation_.held) return order_reservation_.reserved;
+    if (structure_cold_ && structure_cold_->order_reservation.held) {
+        return structure_cold_->order_reservation.reserved;
+    }
     static const OccupancyRect kEmpty{};
     return air_flight_ ? air_flight_->idle_landing.reserved : kEmpty;
 }
@@ -4893,14 +5290,15 @@ bool Unit::tick_work_circling(f64 dt, SimContext& ctx, bool flown) {
     if (flown) {
         return false;
     }
+    const bool flying_combat = air_flight_ && air_flight_->air_combat.flying;
     CircleAround around;
-    around.center = air_combat_.flying ? air_combat_.circle_anchor : pending_position();
+    around.center = flying_combat ? air_flight_->air_combat.circle_anchor : pending_position();
     if (is_building() || is_repairing()) {
         const Entity* focus =
             ctx.registry.find(is_building() ? build_target_id_ : repair_target_id_);
         if (focus && !focus->destroyed()) around.center = focus->position();
     }
-    around.move_goal = air_combat_.flying ? air_combat_.circle_anchor : pending_position();
+    around.move_goal = flying_combat ? air_flight_->air_combat.circle_anchor : pending_position();
     fly_circling(*this, around, *ctx.sim, ctx.terrain, static_cast<f32>(dt));
     return true;
 }
@@ -4976,7 +5374,7 @@ bool Unit::tick_idle_landing(f64 dt, SimContext& ctx, bool flown) {
         if (wait <= 0 || now <= land.idle_since + static_cast<u32>(wait)) {
             return hold();
         }
-        if (transport_hover_height_ > 0 && !cargo_ids_.empty()) {
+        if (transport_hover_height_ > 0 && transport_cold_ && !transport_cold_->cargo_ids.empty()) {
             hover_low(dt, ctx);
             return true;
         }
@@ -5077,9 +5475,10 @@ void Unit::rest_air_body() {
 }
 
 void Unit::set_vert_event(const char* event, lua_State* L) {
-    if (vert_event_ == event) return;
-    const std::string old = vert_event_;
-    vert_event_ = event;
+    const VertEvent next = parse_vert_event(event);
+    if (vert_event_ == next) return;
+    const std::string& old = vert_event_name(vert_event_);
+    vert_event_ = next;
     if (!L || lua_table_ref() < 0) return;
     lua_rawgeti(L, LUA_REGISTRYINDEX, lua_table_ref());
     const int tbl = lua_gettop(L);
@@ -5404,7 +5803,10 @@ void Unit::call_lua_method_with_entity(lua_State* L, const char* method_name,
 // ---------------------------------------------------------------------------
 
 Manipulator* Unit::add_manipulator(std::unique_ptr<Manipulator> m) {
-    if (can_defer_pose_) {
+    if (manipulators_deferred_) {
+        run_deferred_pure_manipulators(static_cast<f32>(SimState::SECONDS_PER_TICK));
+    }
+    if (can_defer_pose_ && !in_manipulator_tick_) {
         ensure_pose();
     }
     m->set_owner(this);
@@ -5412,20 +5814,28 @@ Manipulator* Unit::add_manipulator(std::unique_ptr<Manipulator> m) {
     manipulators_.push_back(std::move(m));
     rebuild_manipulator_flags();
     pose_order_dirty_ = true;
-    pose_dirty_ = true;
+    pose_state_.store((!in_manipulator_tick_ && can_defer_pose_) ? kPosePendingNextTick
+                                                                 : kPoseDirty,
+                      std::memory_order_release);
     return raw;
 }
 
 void Unit::on_bone_data_changed() {
     rebuild_manipulator_flags();
+    pose_order_dirty_ = true;
+    pose_state_.store(kPoseDirty, std::memory_order_release);
 }
 
 void Unit::rebuild_manipulator_flags() {
     ++manipulator_version_;
+    // W7-S1 + Branch C L7.4: AnimManipulator ensure_pose() hooks are active, so idle units with
+    // only an AnimManipulator defer pose recomputation until render capture or Lua bone reads.
+    static constexpr bool kDeferAnimManipulator = true;
     has_builder_arm_ = false;
     has_collision_detector_ = false;
     has_slaver_ = false;
     has_aim_manipulator_ = false;
+    has_anim_manipulator_ = false;
     has_always_active_pose_ = false;
     bool has_non_simple_pose = false;
     u64 direct_mask = 0;
@@ -5446,54 +5856,44 @@ void Unit::rebuild_manipulator_flags() {
         case Manipulator::Kind::CollisionDetector: has_collision_detector_ = true; break;
         case Manipulator::Kind::Slaver: has_slaver_ = true; break;
         case Manipulator::Kind::BoneEntity:
-        case Manipulator::Kind::Thrust:
-            if (m->enabled()) {
-                has_always_active_pose_ = true;
-            }
-            break;
+        case Manipulator::Kind::Thrust: has_always_active_pose_ = true; break;
         case Manipulator::Kind::Rotate:
-        case Manipulator::Kind::Slide:
-            if (m->enabled()) {
-                const i32 bi = m->bone_index();
-                if (bi >= 0 && bi < 64) {
-                    direct_mask |= (u64{1} << bi);
-                } else if (bi >= 64) {
-                    has_non_simple_pose = true;
-                }
-            }
-            break;
-        case Manipulator::Kind::FootPlant: break;
-        default:
-            if (m->enabled()) {
+        case Manipulator::Kind::Slide: {
+            const i32 bi = m->bone_index();
+            if (bi >= 0 && bi < 64) {
+                direct_mask |= (u64{1} << bi);
+            } else if (bi >= 64) {
                 has_non_simple_pose = true;
             }
             break;
+        }
+        case Manipulator::Kind::Anim:
+            has_anim_manipulator_ = true;
+            if constexpr (!kDeferAnimManipulator) {
+                has_non_simple_pose = true;
+            }
+            break;
+        case Manipulator::Kind::FootPlant: break;
+        default: has_non_simple_pose = true; break;
         }
     }
     const BoneData* bd = bone_data();
     can_defer_pose_ = false;
     pose_affected_mask_ = ~u64{0};
     if (!has_builder_arm_ && !has_collision_detector_ && !has_always_active_pose_ && !has_slaver_ &&
-        !has_aim_manipulator_ && !has_non_simple_pose && weapons_.empty() && children().empty() &&
-        bd && bd->bones.size() <= 64) {
-        u64 affected = direct_mask;
-        for (size_t i = 0; i < bd->bones.size(); ++i) {
-            const i32 p = bd->bones[i].parent_index;
-            if (p >= 0 && static_cast<size_t>(p) < i && ((affected >> p) & 1ull) != 0) {
-                affected |= (u64{1} << i);
+        !has_non_simple_pose && bd) {
+        can_defer_pose_ = true;
+        if (!has_aim_manipulator_ && !has_anim_manipulator_ && bd->bones.size() <= 64) {
+            u64 affected = direct_mask;
+            for (size_t i = 0; i < bd->bones.size(); ++i) {
+                const i32 p = bd->bones[i].parent_index;
+                if (p >= 0 && static_cast<size_t>(p) < i && ((affected >> p) & 1ull) != 0) {
+                    affected |= (u64{1} << i);
+                }
             }
-        }
-        bool touches_target = false;
-        for (const i32 tb : bd->target_bones) {
-            if (tb >= 0 && static_cast<size_t>(tb) < bd->bones.size() &&
-                ((affected >> tb) & 1ull) != 0) {
-                touches_target = true;
-                break;
-            }
-        }
-        if (!touches_target) {
-            can_defer_pose_ = true;
             pose_affected_mask_ = affected;
+        } else {
+            pose_affected_mask_ = ~u64{0};
         }
     }
 }
@@ -5517,12 +5917,13 @@ void detach_manipulator_table(lua_State* L, Manipulator& m) {
 } // namespace
 
 void Unit::release_manipulators(lua_State* L) {
+    manipulators_deferred_ = false;
     for (auto& m : manipulators_) detach_manipulator_table(L, *m);
     manipulators_.clear();
     pose_order_.clear();
     rebuild_manipulator_flags();
     pose_order_dirty_ = true;
-    pose_dirty_ = true;
+    pose_state_.store(kPoseDirty, std::memory_order_release);
 }
 
 void Unit::release_weapon_scripts(lua_State* L, bool run_on_destroy) {
@@ -5566,15 +5967,21 @@ void Unit::release_weapon_scripts(lua_State* L, bool run_on_destroy) {
 }
 
 void Unit::remove_manipulator(Manipulator* m) {
+    if (manipulators_deferred_) {
+        run_deferred_pure_manipulators(static_cast<f32>(SimState::SECONDS_PER_TICK));
+    }
     for (auto it = manipulators_.begin(); it != manipulators_.end(); ++it) {
         if (it->get() == m) {
+            if (can_defer_pose_ && !in_manipulator_tick_) ensure_pose();
             manipulators_.erase(it);
             if (manipulators_.empty()) {
                 pose_order_.clear();
             }
             rebuild_manipulator_flags();
             pose_order_dirty_ = true;
-            pose_dirty_ = true;
+            pose_state_.store((!in_manipulator_tick_ && can_defer_pose_) ? kPosePendingNextTick
+                                                                         : kPoseDirty,
+                              std::memory_order_release);
             return;
         }
     }
@@ -5682,16 +6089,50 @@ void wake_waiting_thread(Manipulator& m, lua_State* L) {
 
 void Unit::tick_manipulators(f32 dt, lua_State* L) {
     if (manipulators_.empty()) {
-        if (!pose_.empty()) pose_.clear();
+        if (!pose_.empty()) {
+            pose_.clear();
+            ++pose_serial_;
+        }
         pose_order_.clear();
-        pose_dirty_ = false;
         pose_order_dirty_ = false;
         pose_bone_data_ = bone_data();
+        pose_state_.store(kPoseClean, std::memory_order_release);
         return;
+    }
+
+    // W7-S2 Phase B: Defer pure, self-contained, non-Seabed manipulators to the post-unit-walk
+    // parallel batch (disjoint per-unit m->tick(dt) + !can_defer_pose_ update_pose()).
+    if (g_deferred_manip_sink && can_defer_pure_manipulators()) {
+        manipulators_deferred_ = true;
+        g_deferred_manip_sink->push_back(this);
+        return;
+    }
+
+    // If any enabled AimManipulator is actively tracking a target or any manipulator may wake a
+    // waiting Lua thread while pose was deferred from T-1, materialize the exact T-1 pose BEFORE
+    // any manipulator ticks this tick, and suppress mid-loop re-materialization so later
+    // manipulators and resumed threads see the exact T-1 pose (matching Moho's post-tick
+    // UpdatePose timing).
+    if (can_defer_pose_) {
+        for (const auto& m : manipulators_) {
+            if (m->is_destroyed()) continue;
+            if (m->has_waiting_thread()) {
+                ensure_pose();
+                break;
+            }
+            if (has_aim_manipulator_ && m->kind() == Manipulator::Kind::Aim && m->enabled()) {
+                const auto* aim = static_cast<const AimManipulator*>(m.get());
+                if (!aim->builder_arm() && aim->has_target()) {
+                    ensure_pose();
+                    break;
+                }
+            }
+        }
     }
 
     // By index: a tick may wake script threads, and nothing here may assume
     // the vector is left untouched.
+    in_manipulator_tick_ = true;
     for (size_t i = 0; i < manipulators_.size(); ++i) {
         Manipulator* m = manipulators_[i].get();
         if (m->is_destroyed() || !(m->enabled() || aims_straight_while_disabled(*m))) continue;
@@ -5700,6 +6141,7 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
             wake_waiting_thread(*m, L);
         }
     }
+    in_manipulator_tick_ = false;
     // Free destroyed manipulators, detaching their Lua tables first.
     bool any_destroyed = false;
     for (auto& m : manipulators_) {
@@ -5717,9 +6159,11 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
         }
         rebuild_manipulator_flags();
         pose_order_dirty_ = true;
-        pose_dirty_ = true;
+        pose_state_.store(kPoseDirty, std::memory_order_release);
+    } else if (pose_state_.load(std::memory_order_acquire) == kPosePendingNextTick) {
+        pose_state_.store(kPoseDirty, std::memory_order_release);
     }
-    if (!can_defer_pose_ || !weapons_.empty() || !children().empty()) {
+    if (!can_defer_pose_) {
         update_pose();
     }
     // Moho's CBuilderArmManipulator turns in the pose being built, and tells
@@ -5834,28 +6278,62 @@ void Unit::check_collision_detectors(lua_State* L) {
 }
 
 bool Unit::bone_affected_by_deferred_pose(i32 bone) const {
-    if (!can_defer_pose_) return true;
+    if (!can_defer_pose_ || has_anim_manipulator_ || has_aim_manipulator_) return true;
     if (bone < 0 || bone >= 64) return true;
     return ((pose_affected_mask_ >> bone) & 1ull) != 0;
 }
 
 void Unit::ensure_pose() const {
-    if (can_defer_pose_ && (pose_dirty_ || pose_order_dirty_ || pose_bone_data_ != bone_data())) {
-        update_pose();
+    if (!can_defer_pose_) return;
+    u8 st = pose_state_.load(std::memory_order_acquire);
+    if (st == kPoseClean || st == kPosePendingNextTick) return;
+    for (;;) {
+        if (st == kPoseDirty) {
+            if (pose_state_.compare_exchange_strong(st, kPoseComputing, std::memory_order_acq_rel,
+                                                    std::memory_order_acquire)) {
+                update_pose_locked();
+                pose_state_.store(kPoseClean, std::memory_order_release);
+                return;
+            }
+        } else if (st == kPoseComputing) {
+            st = pose_state_.load(std::memory_order_acquire);
+        } else {
+            return;
+        }
     }
 }
 
 void Unit::update_pose() const {
+    const bool dirty = pose_state_.load(std::memory_order_acquire) != kPoseClean;
     const BoneData* bd = bone_data();
     if (!bd || manipulators_.empty()) {
-        pose_.clear();
+        if (!pose_.empty()) {
+            pose_.clear();
+            ++pose_serial_;
+        }
         pose_order_.clear();
-        pose_dirty_ = false;
         pose_order_dirty_ = false;
         pose_bone_data_ = bd;
+        pose_state_.store(kPoseClean, std::memory_order_release);
         return;
     }
-    if (!pose_dirty_ && !pose_order_dirty_ && !has_always_active_pose_ && pose_bone_data_ == bd) {
+    if (!dirty && !pose_order_dirty_ && !has_always_active_pose_ && pose_bone_data_ == bd) {
+        return;
+    }
+    update_pose_locked();
+    pose_state_.store(kPoseClean, std::memory_order_release);
+}
+
+void Unit::update_pose_locked() const {
+    const BoneData* bd = bone_data();
+    if (!bd || manipulators_.empty()) {
+        if (!pose_.empty()) {
+            pose_.clear();
+            ++pose_serial_;
+        }
+        pose_order_.clear();
+        pose_order_dirty_ = false;
+        pose_bone_data_ = bd;
         return;
     }
     const size_t count = bd->bones.size();
@@ -5880,10 +6358,12 @@ void Unit::update_pose() const {
                          });
         pose_order_dirty_ = false;
     }
-    pose_dirty_ = false;
     pose_bone_data_ = bd;
     if (order.empty() && !has_slaver_) {
-        pose_.clear();
+        if (!pose_.empty()) {
+            pose_.clear();
+            ++pose_serial_;
+        }
         return;
     }
     PoseLocals& locals = pose_locals_;
@@ -5901,7 +6381,10 @@ void Unit::update_pose() const {
         }
     }
     if (!locals.changed) {
-        pose_.clear(); // the bind pose
+        if (!pose_.empty()) {
+            pose_.clear(); // the bind pose
+            ++pose_serial_;
+        }
         return;
     }
     // Bones are stored parents first (see the SCM parser).
@@ -5912,6 +6395,7 @@ void Unit::update_pose() const {
                        ? locals.local[i]
                        : pose_compose(pose_[static_cast<size_t>(parent)], locals.local[i]);
     }
+    ++pose_serial_;
 }
 
 u32 Unit::append_skinning_matrices(std::vector<std::array<f32, 16>>& out) const {
@@ -5959,7 +6443,8 @@ u32 Unit::animated_bone_count() const {
 BonePose Unit::bone_pose(i32 bone) const {
     const BoneData* bd = bone_data();
     if (!bd || !bd->is_valid(bone)) return {};
-    if (can_defer_pose_ && (pose_dirty_ || pose_order_dirty_ || pose_bone_data_ != bd)) {
+    if (can_defer_pose_ && !in_manipulator_tick_ &&
+        pose_state_.load(std::memory_order_acquire) == kPoseDirty) {
         if (bone_affected_by_deferred_pose(bone)) {
             ensure_pose();
         } else {
@@ -6009,7 +6494,8 @@ BonePose Unit::bone_world_transform(i32 bone) const {
 
 BonePose Unit::posed_bone(const BoneData& bd, i32 bone) const {
     bool use_posed = true;
-    if (can_defer_pose_ && (pose_dirty_ || pose_order_dirty_ || pose_bone_data_ != &bd)) {
+    if (can_defer_pose_ && !in_manipulator_tick_ &&
+        pose_state_.load(std::memory_order_acquire) == kPoseDirty) {
         if (bone_affected_by_deferred_pose(bone)) {
             ensure_pose();
         } else {
@@ -6254,8 +6740,10 @@ void Unit::update_silo(f64 dt, f32 efficiency, lua_State* L) {
             return;
         }
         if (paused_ || build_rate_ <= 0) {
-            economy_.silo_energy = 0;
-            economy_.silo_mass = 0;
+            if (economy_) {
+                economy_->silo_energy = 0;
+                economy_->silo_mass = 0;
+            }
             return;
         }
         s.silo_build.progress =
@@ -6281,17 +6769,20 @@ void Unit::update_silo(f64 dt, f32 efficiency, lua_State* L) {
     // the unit's build rate, as adjacency adjusts it (the engine asks the
     // unit's script for its EnergyBuildAdjMod and MassBuildAdjMod).
     const f64 per_second = static_cast<f64>(build_rate_) / silo_->silo_build.build_time;
-    economy_.silo_energy = silo_->silo_build.energy *
-                           script_number(L, *this, "GetEnergyBuildAdjMod", 1.0) * per_second;
-    economy_.silo_mass =
+    auto& ec = economy();
+    ec.silo_energy = silo_->silo_build.energy *
+                     script_number(L, *this, "GetEnergyBuildAdjMod", 1.0) * per_second;
+    ec.silo_mass =
         silo_->silo_build.mass * script_number(L, *this, "GetMassBuildAdjMod", 1.0) * per_second;
 }
 
 void Unit::abandon_silo_build() {
     if (!silo_building()) return;
     silo_->silo_build = {};
-    economy_.silo_energy = 0;
-    economy_.silo_mass = 0;
+    if (economy_) {
+        economy_->silo_energy = 0;
+        economy_->silo_mass = 0;
+    }
     set_unit_state("SiloBuildingAmmo", false);
     if (!is_building() && !enhancing_) work_progress_ = 0;
 }
@@ -6354,9 +6845,11 @@ void Unit::end_silo_assist(lua_State* L, EntityRegistry& registry) {
     const EntityId silo = std::exchange(silo_assist_id_, EntityId());
     aim_builder_arms(nullptr, L);
     if (!is_building() && !is_reclaiming() && !is_repairing() && !is_capturing() && !enhancing_) {
-        economy_.consumption_energy = 0;
-        economy_.consumption_mass = 0;
-        economy_.consumption_active = false;
+        if (economy_) {
+            economy_->consumption_energy = 0;
+            economy_->consumption_mass = 0;
+            economy_->consumption_active = false;
+        }
         work_progress_ = 0;
     }
     set_unit_state("Repairing", false);
@@ -6422,7 +6915,7 @@ void Unit::destroy_all_manipulators() {
     pose_order_.clear();
     rebuild_manipulator_flags();
     pose_order_dirty_ = true;
-    pose_dirty_ = true;
+    pose_state_.store(kPoseDirty, std::memory_order_release);
 }
 
 } // namespace osc::sim

@@ -114,80 +114,10 @@ struct DedupGuard {
 
 } // namespace
 
-void CollisionCells::EntityIndex::rehash(size_t new_cap) {
-    std::vector<Slot> old = std::move(slots);
-    slots.assign(new_cap, Slot{});
-    const size_t mask = new_cap - 1;
-    count = 0;
-    used = 0;
-    const Entity* tomb = tombstone();
-    for (const Slot& s : old) {
-        if (s.key == nullptr || s.key == tomb) continue;
-        size_t idx = hash_ptr(s.key) & mask;
-        while (slots[idx].key != nullptr) idx = (idx + 1) & mask;
-        slots[idx] = s;
-        ++count;
-        ++used;
-    }
-}
-
-void CollisionCells::EntityIndex::set(const Entity* key, u32 first_node) {
-    if (slots.empty()) {
-        rehash(256);
-    } else if ((used + 1) * 10 >= slots.size() * 7) {
-        const size_t target = (count + 1) * 2 >= slots.size() ? slots.size() * 2 : slots.size();
-        rehash(target);
-    }
-    const size_t mask = slots.size() - 1;
-    const Entity* tomb = tombstone();
-    size_t first_tomb = slots.size();
-    size_t idx = hash_ptr(key) & mask;
-    for (;; idx = (idx + 1) & mask) {
-        Slot& s = slots[idx];
-        if (s.key == key) {
-            s.first_node = first_node;
-            return;
-        }
-        if (s.key == tomb) {
-            if (first_tomb == slots.size()) first_tomb = idx;
-            continue;
-        }
-        if (s.key == nullptr) {
-            if (first_tomb != slots.size()) {
-                slots[first_tomb] = {key, first_node};
-            } else {
-                s = {key, first_node};
-                ++used;
-            }
-            ++count;
-            return;
-        }
-    }
-}
-
-u32 CollisionCells::EntityIndex::take(const Entity* key) {
-    if (slots.empty() || count == 0) return kNil;
-    const size_t mask = slots.size() - 1;
-    const Entity* tomb = tombstone();
-    size_t idx = hash_ptr(key) & mask;
-    for (;; idx = (idx + 1) & mask) {
-        Slot& s = slots[idx];
-        if (s.key == nullptr) return kNil;
-        if (s.key == key) {
-            const u32 result = s.first_node;
-            s.key = tomb;
-            s.first_node = kNil;
-            --count;
-            return result;
-        }
-    }
-}
-
 void CollisionCells::BucketPool::init(size_t cells) {
     head.assign(cells, kNil);
     nodes.clear();
     free_head = kNil;
-    by_entity.clear();
     unindexed.clear();
 }
 
@@ -195,7 +125,6 @@ void CollisionCells::BucketPool::clear() {
     std::fill(head.begin(), head.end(), kNil);
     nodes.clear();
     free_head = kNil;
-    by_entity.clear();
     unindexed.clear();
 }
 
@@ -248,7 +177,17 @@ std::optional<CollisionCells::Rect> CollisionCells::cells_of(const Entity& e, bo
     f32 min_z = 0.0f;
     f32 max_x = 0.0f;
     f32 max_z = 0.0f;
-    if (!collision_bounds_xz(e, min_x, min_z, max_x, max_z)) {
+    Vector3 lo;
+    Vector3 hi;
+    if (e.has_reliable_world_aabb_y() && e.cached_world_aabb(lo, hi)) {
+        // The cached offsets give collision_bounds_xz()'s very values (same products, same
+        // order; the half-extents' zero signs vanish under abs) for a shape and orientation
+        // that are all finite, which a reliable cache is.
+        min_x = lo.x;
+        min_z = lo.z;
+        max_x = hi.x;
+        max_z = hi.z;
+    } else if (!collision_bounds_xz(e, min_x, min_z, max_x, max_z)) {
         finite = true;
         return std::nullopt;
     }
@@ -307,9 +246,7 @@ void CollisionCells::add(Entity& e, bool finite) {
             ent_head = idx;
         }
     }
-    if (ent_head != kNil) {
-        pool.by_entity.set(&e, ent_head);
-    }
+    e.cell_link().mark = ent_head;
 }
 
 void CollisionCells::remove(Entity& e) {
@@ -327,7 +264,8 @@ void CollisionCells::remove(Entity& e) {
             }
         }
     }
-    u32 idx = pool.by_entity.take(&e);
+    u32 idx = e.cell_link().mark;
+    e.cell_link().mark = kNil;
     while (idx != kNil) {
         Node& n = pool.nodes[idx];
         const u32 next_ent = n.ent_next;

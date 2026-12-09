@@ -141,6 +141,18 @@ public:
         bool mobile = false;
         f32 strength = 0;
     };
+    /// Each non-mobile (structure) entry, in global ascending unit id order.
+    /// Avoids scanning or sorting mobile entries in `SimState::feed_influence_map()`.
+    template <typename F> void for_each_structure_entry(F&& fn) const {
+        ensure_structure_entries();
+        for (const auto& [id, cell_idx] : structure_entries_) {
+            const Entry* e = cells_[static_cast<size_t>(cell_idx)].entries.find(id);
+            if (e) {
+                fn(EntryView{id, e->source_army, e->position, e->source.mobile, e->strength});
+            }
+        }
+    }
+    void invalidate_structure_entries() const noexcept { structures_dirty_ = true; }
     /// Each entry, in global ascending unit id order.
     template <typename F> void for_each_entry(F&& fn) const {
         if (entry_cells_.size() == 0) return;
@@ -363,6 +375,9 @@ private:
     };
 
     void insert(EntityId id, i32 source_army, const Vector3& pos, const ThreatSource& source);
+    void ensure_structure_entries() const;
+    void track_structure_add(EntityId id, i32 cell) const;
+    void track_structure_remove(EntityId id) const;
     const Cell* cell_at(i32 x, i32 z) const;
 
     i32 grid_ = 32;
@@ -370,6 +385,9 @@ private:
     i32 height_ = 0;
     std::vector<Cell> cells_;
     FlatEntryIndex entry_cells_; ///< unit id -> its entry's cell
+    // Transient sorted list of non-mobile entries (rebuilt lazily on StateIO::load).
+    mutable std::vector<std::pair<EntityId, i32>> structure_entries_;
+    mutable bool structures_dirty_ = true;
 };
 
 } // namespace osc::sim
