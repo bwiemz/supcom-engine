@@ -57,12 +57,11 @@ class VirtualFileSystem;
 
 namespace osc::sim {
 
-struct LineColliderGrid;
+class LineColliderGrid;
 struct UnitCollisionHits;
 struct UnitStepPrepass;
 struct ProjectileBlueprintInfo;
 struct ProjectileSpeculativeStep;
-struct UnitStepPrepass;
 
 class AnimCache;
 class BoneCache;
