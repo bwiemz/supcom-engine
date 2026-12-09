@@ -536,6 +536,7 @@ struct AirCombatRules {
     f32 circling_elevation_ratio = 0.25f;   ///< x attack_elevation: its height's wobble
     f32 circling_change_frequency = 2.0f;   ///< seconds, to twice that, between changes
     f32 bank_factor = 0.5f;                 ///< how far it leans into a change of speed
+    bool operator==(const AirCombatRules&) const = default;
 };
 
 /// Its attack run under way: Moho's CUnitMotion combat state.
@@ -687,7 +688,9 @@ public:
         ++owner_weapon_epoch_;
         note_target_world_changed();
     }
-    bool producing() const { return economy_.production_active && !is_being_built_ && !dying_; }
+    bool producing() const {
+        return economy_ && economy_->production_active && !is_being_built_ && !dying_;
+    }
     /// Whether its last step kept its storage in its army's (Moho's CEconStorage).
     bool holds_storage() const { return holds_storage_; }
     bool in_storage_index() const { return in_storage_index_; }
@@ -701,9 +704,20 @@ public:
     const Navigator& navigator() const { return navigator_; }
     bool is_moving() const { return navigator_.is_moving(); }
 
-    // Economy
-    UnitEconomy& economy() { return economy_; }
-    const UnitEconomy& economy() const { return economy_; }
+    // Economy (lazy cold sidecar: strictly read-only const accessors never allocate!)
+    bool has_economy() const noexcept { return economy_ != nullptr; }
+    static const UnitEconomy& empty_economy() noexcept {
+        static const UnitEconomy kEmpty{};
+        return kEmpty;
+    }
+    const UnitEconomy& economy_ro() const noexcept {
+        return economy_ ? *economy_ : empty_economy();
+    }
+    UnitEconomy& economy() {
+        if (!economy_) economy_ = std::make_unique<UnitEconomy>();
+        return *economy_;
+    }
+    const UnitEconomy& economy() const noexcept { return economy_ro(); }
 
     // Weapons
     void add_weapon(std::unique_ptr<Weapon> w);
@@ -714,23 +728,27 @@ public:
         return weapons_;
     }
 
-    // Categories (cached from the blueprint at creation time; see
-    // collect_blueprint_categories)
-    const std::unordered_set<std::string>& categories() const {
-        return categories_;
+    // Categories (stored compactly as CategoryBits; reconstructed as strings only on cold paths)
+    std::unordered_set<std::string> categories() const {
+        std::unordered_set<std::string> out;
+        category_bits_.for_each_id([&](u32 id) {
+            const std::string_view n = CategoryIds::name(id);
+            if (!n.empty()) out.emplace(n);
+        });
+        return out;
     }
     /// The same categories as ids, for compiled category tests
     /// (lua::CategoryMatcher).
     const CategoryBits& category_bits() const { return category_bits_; }
-    bool has_category(const std::string& cat) const {
-        return categories_.count(cat) > 0;
+    bool has_category(std::string_view cat) const {
+        const auto id = CategoryIds::find(cat);
+        return id.has_value() && category_bits_.test(*id);
     }
     bool has_category(CategoryName cat) const { return category_bits_.test(cat.id); }
-    void add_category(std::string cat) {
+    void add_category(std::string_view cat) {
         const u32 id = CategoryIds::intern(cat);
         const bool added = !category_bits_.test(id);
         category_bits_.set(id);
-        categories_.insert(std::move(cat));
         if (added) on_category_added(id);
     }
 
@@ -758,12 +776,17 @@ public:
         static const CategoryName kCqueMov{"CQUEMOV"};
         return has_category(kFactory) || has_category(kCqueMov);
     }
-    const std::vector<UnitCommand>& rally_orders() const { return rally_orders_; }
+    const std::vector<UnitCommand>& rally_orders() const {
+        static const std::vector<UnitCommand> kEmpty;
+        return structure_cold_ ? structure_cold_->rally_orders : kEmpty;
+    }
     void add_rally_order(const UnitCommand& cmd) {
-        rally_orders_.push_back(cmd);
+        ensure_structure_cold().rally_orders.push_back(cmd);
         note_rally_unit_changed();
     }
-    void clear_rally_orders() { rally_orders_.clear(); }
+    void clear_rally_orders() {
+        if (structure_cold_) structure_cold_->rally_orders.clear();
+    }
     /// Moho's BuilderSetUpInitialRally: a factory with no rally orders is given its blueprint's
     /// initial rally, unless the no-rush radius holds it. Only the sim's own steps may call it.
     void set_up_initial_rally(lua_State* L, SimState* sim);
@@ -790,16 +813,34 @@ public:
     /// (M206h): the guard order runs it, and cancels it when it ends.
     bool factory_assist_build() const { return factory_assist_build_; }
     i32 assist_rolloff_wait() const { return assist_rolloff_wait_; }
-    const std::string& assist_pending_bp() const { return assist_pending_bp_; }
+    const std::string& assist_pending_bp() const {
+        static const std::string kEmpty;
+        return structure_cold_ ? structure_cold_->assist_pending_bp : kEmpty;
+    }
+    const std::string& build_order() const {
+        static const std::string kEmpty;
+        return structure_cold_ ? structure_cold_->build_order : kEmpty;
+    }
     /// The sacrifice order whose OnStartSacrifice has run (0: none).
     u32 sacrifice_order() const { return sacrifice_order_; }
 
-    f64 build_time() const { return build_time_; }
-    void set_build_time(f64 t) { build_time_ = t; }
-    f64 build_cost_mass() const { return build_cost_mass_; }
-    void set_build_cost_mass(f64 c) { build_cost_mass_ = c; }
-    f64 build_cost_energy() const { return build_cost_energy_; }
-    void set_build_cost_energy(f64 c) { build_cost_energy_ = c; }
+    f64 build_time() const { return structure_cold_ ? structure_cold_->build_time : 0.0; }
+    void set_build_time(f64 t) {
+        if (!structure_cold_ && t == 0.0) return;
+        ensure_structure_cold().build_time = t;
+    }
+    f64 build_cost_mass() const { return structure_cold_ ? structure_cold_->build_cost_mass : 0.0; }
+    void set_build_cost_mass(f64 c) {
+        if (!structure_cold_ && c == 0.0) return;
+        ensure_structure_cold().build_cost_mass = c;
+    }
+    f64 build_cost_energy() const {
+        return structure_cold_ ? structure_cold_->build_cost_energy : 0.0;
+    }
+    void set_build_cost_energy(f64 c) {
+        if (!structure_cold_ && c == 0.0) return;
+        ensure_structure_cold().build_cost_energy = c;
+    }
 
     // Work progress (generic — used by build, upgrade, capture, etc.)
     f32 work_progress() const { return work_progress_; }
@@ -1110,9 +1151,11 @@ public:
                 out.push_back(&c);
             }
         }
-        for (UnitCommand& c : rally_orders_) {
-            if (c.command_id == id) {
-                out.push_back(&c);
+        if (structure_cold_) {
+            for (UnitCommand& c : structure_cold_->rally_orders) {
+                if (c.command_id == id) {
+                    out.push_back(&c);
+                }
             }
         }
         if (!out.empty()) {
@@ -1144,8 +1187,10 @@ public:
     const Weapon* scan_weapon() const;
     bool has_silo_assist() const { return static_cast<bool>(silo_assist_id_); }
     bool has_reclaim_activity() const {
-        return reclaim_held_ || economy_.reclaim_mass != 0.0 || economy_.reclaim_energy != 0.0 ||
-               economy_.reclaimed_mass != 0.0 || economy_.reclaimed_energy != 0.0;
+        if (reclaim_held_) return true;
+        if (!economy_) return false;
+        return economy_->reclaim_mass != 0.0 || economy_->reclaim_energy != 0.0 ||
+               economy_->reclaimed_mass != 0.0 || economy_->reclaimed_energy != 0.0;
     }
 
     /// Moho's attacker stage, in its army's step of CArmyImpl::OnTick.
@@ -1504,10 +1549,18 @@ public:
     void set_shield_ratio(f32 r) { shield_ratio_ = r; }
 
     // Transport system
-    const std::vector<EntityId>& cargo_ids() const { return cargo_ids_; }
-    void add_cargo(EntityId id) { cargo_ids_.push_back(id); }
+    static const std::vector<EntityId>& empty_id_vec() noexcept {
+        static const std::vector<EntityId> kEmpty;
+        return kEmpty;
+    }
+    const std::vector<EntityId>& cargo_ids() const {
+        return transport_cold_ ? transport_cold_->cargo_ids : empty_id_vec();
+    }
+    void add_cargo(EntityId id) { ensure_transport_cold().cargo_ids.push_back(id); }
     void remove_cargo(EntityId id);
-    void clear_cargo() { cargo_ids_.clear(); }
+    void clear_cargo() {
+        if (transport_cold_) transport_cold_->cargo_ids.clear();
+    }
 
     EntityId transport_id() const { return transport_id_; }
     void set_transport_id(EntityId id) {
@@ -1604,13 +1657,13 @@ public:
     void start_submerged() {
         set_layer("Sub");
         sub_elevation_ = elevation_target_;
-        vert_event_ = "Bottom";
+        vert_event_ = VertEvent::Bottom;
     }
     /// Whether it is on its way down or up (Moho's MovingDown/MovingUp).
     bool diving() const { return vert_motion_ == VertMotion::Down; }
     bool surfacing() const { return vert_motion_ == VertMotion::Up; }
-    /// Its vertical motion event: Top, Down, Bottom or Up.
-    const std::string& vert_event() const { return vert_event_; }
+    /// Its vertical motion event: Top, Down, Bottom, Up or Hover.
+    const std::string& vert_event() const;
     /// A new vertical motion event, told to the script (when `L` is given)
     /// as OnMotionVertEventChange(new, old).
     void set_vert_event(const char* event, lua_State* L);
@@ -2079,12 +2132,25 @@ public:
     void set_air_class(bool air_class) { air_class_ = air_class; }
     bool air_class() const { return air_class_; }
     /// A staging platform's refuelling and repair (M206r).
-    void set_staging_rules(const StagingRules& rules) { staging_rules_ = rules; }
-    const AirCombatRules& air_combat_rules() const { return air_combat_rules_; }
-    void set_air_combat_rules(const AirCombatRules& rules) { air_combat_rules_ = rules; }
-    AirCombatState& air_combat() { return air_combat_; }
-    const AirCombatState& air_combat() const { return air_combat_; }
-    const StagingRules& staging_rules() const { return staging_rules_; }
+    void set_staging_rules(const StagingRules& rules) {
+        ensure_air_flight().staging_rules = rules;
+    }
+    const AirCombatRules& air_combat_rules() const {
+        static const AirCombatRules kDefault{};
+        return air_flight_ ? air_flight_->air_combat_rules : kDefault;
+    }
+    void set_air_combat_rules(const AirCombatRules& rules) {
+        ensure_air_flight().air_combat_rules = rules;
+    }
+    AirCombatState& air_combat() { return ensure_air_flight().air_combat; }
+    const AirCombatState& air_combat() const {
+        static const AirCombatState kDefault{};
+        return air_flight_ ? air_flight_->air_combat : kDefault;
+    }
+    const StagingRules& staging_rules() const {
+        static const StagingRules kDefault{};
+        return air_flight_ ? air_flight_->staging_rules : kDefault;
+    }
     /// Transport.DockingSlots: how many aircraft the UI's Dock sends to it.
     void set_docking_slots(i32 n) { docking_slots_ = n; }
     i32 docking_slots() const { return docking_slots_; }
@@ -2129,7 +2195,9 @@ public:
     /// its skeleton the first time they are asked for; null without one.
     TransportSlots* transport_slots();
     /// The slots, if they have been built.
-    const TransportSlots* built_transport_slots() const { return transport_slots_.get(); }
+    const TransportSlots* built_transport_slots() const {
+        return transport_cold_ ? transport_cold_->transport_slots.get() : nullptr;
+    }
     /// Whether this transport has room for `cargo` now: a free slot of its
     /// class, or, for a transport without attach points, fewer units aboard
     /// than its Class1Capacity (0: no limit).
@@ -2173,9 +2241,15 @@ public:
         u32 order = 0;
         OccupancyRect reserved{};
     };
-    const OrderReservation& order_reservation() const { return order_reservation_; }
+    const OrderReservation& order_reservation() const {
+        static const OrderReservation kEmpty{};
+        return structure_cold_ ? structure_cold_->order_reservation : kEmpty;
+    }
     /// For tests: its reservation as given (none taken or freed).
-    void set_order_reservation(const OrderReservation& a) { order_reservation_ = a; }
+    void set_order_reservation(const OrderReservation& a) {
+        if (!structure_cold_ && !a.held && a.order == 0) return;
+        ensure_structure_cold().order_reservation = a;
+    }
     /// Unit::ReserveOgridRect: its footprint's cells at `place`, for `order`.
     void reserve_for_order(u32 order, const Vector3& place, SimState* sim);
     /// Its reservation goes; with no sim, only its record.
@@ -2185,9 +2259,15 @@ public:
     const OccupancyRect& reserved_ground() const;
     /// A transport's pickup (M206m): the units given slots, not yet aboard;
     /// whether it is at their centre; the ticks it has waited there.
-    const std::vector<EntityId>& pickup_ids() const { return pickup_ids_; }
-    const std::vector<EntityId>& pickup_called() const { return pickup_called_; }
-    const std::vector<EntityId>& load_requested() const { return load_requested_; }
+    const std::vector<EntityId>& pickup_ids() const {
+        return transport_cold_ ? transport_cold_->pickup_ids : empty_id_vec();
+    }
+    const std::vector<EntityId>& pickup_called() const {
+        return transport_cold_ ? transport_cold_->pickup_called : empty_id_vec();
+    }
+    const std::vector<EntityId>& load_requested() const {
+        return transport_cold_ ? transport_cold_->load_requested : empty_id_vec();
+    }
     bool pickup_ready() const { return pickup_phase_ == PickupPhase::Waiting; }
     bool pickup_running() const { return pickup_phase_ != PickupPhase::None; }
     i32 pickup_ticks() const { return pickup_ticks_; }
@@ -2220,7 +2300,9 @@ public:
     // to the carrier, so it neither moves nor fights.
     void set_storage_slots(i32 n) { storage_slots_ = n; }
     i32 storage_slots() const { return storage_slots_; }
-    const std::vector<EntityId>& stored_ids() const { return stored_ids_; }
+    const std::vector<EntityId>& stored_ids() const {
+        return transport_cold_ ? transport_cold_->stored_ids : empty_id_vec();
+    }
     bool is_stored_unit(EntityId id) const;
     /// Whether another unit fits in storage (Transport.StorageSlots).
     bool transport_has_available_storage() const;
@@ -2249,24 +2331,37 @@ public:
     void clear_storage_reservation(EntityId unit_id);
     /// The round robin starts over (Moho's TransportResetReservation).
     void reset_storage_reservation();
-    const std::vector<EntityId>& storage_reserved_ids() const { return storage_reserved_; }
+    const std::vector<EntityId>& storage_reserved_ids() const {
+        return transport_cold_ ? transport_cold_->storage_reserved : empty_id_vec();
+    }
     /// The round robin's next point and wait (for the checksum).
     u32 next_storage_point() const { return next_generic_; }
     i32 storage_overflow() const { return generic_overflow_; }
     /// A carrier's retrieve under way: its phase (0: none), the units it
     /// waits for, its wait (for the checksum).
     u32 retrieve_phase() const { return static_cast<u32>(retrieve_phase_); }
-    const std::vector<EntityId>& retrieve_ids() const { return retrieve_ids_; }
+    const std::vector<EntityId>& retrieve_ids() const {
+        return transport_cold_ ? transport_cold_->retrieve_ids : empty_id_vec();
+    }
     i32 retrieve_wait() const { return retrieve_wait_; }
     /// A landing under way (for the checksum): phase (0: none) and wait.
-    u32 landing_phase() const { return static_cast<u32>(landing_.phase); }
-    i32 landing_wait() const { return landing_.wait; }
+    u32 landing_phase() const {
+        return air_flight_ ? static_cast<u32>(air_flight_->landing.phase) : 0u;
+    }
+    i32 landing_wait() const { return air_flight_ ? air_flight_->landing.wait : 0; }
     /// A landing's place and the point it comes in from.
-    const StoragePlace& landing_place() const { return landing_.place; }
-    const Vector3& landing_approach() const { return landing_.approach; }
+    const StoragePlace& landing_place() const {
+        static const StoragePlace kEmpty{};
+        return air_flight_ ? air_flight_->landing.place : kEmpty;
+    }
+    const Vector3& landing_approach() const {
+        static const Vector3 kZero{};
+        return air_flight_ ? air_flight_->landing.approach : kZero;
+    }
     /// Whether this unit is landing on that carrier (M206s).
     bool lands_on(EntityId carrier_id) const {
-        return landing_.phase != LandPhase::None && landing_.carrier == carrier_id;
+        return air_flight_ && air_flight_->landing.phase != LandPhase::None &&
+               air_flight_->landing.carrier == carrier_id;
     }
     /// Whether an unload order launches this carrier's stored units rather
     /// than dropping cargo: a CARRIER that is an air (or pod) staging
@@ -2396,8 +2491,12 @@ public:
     /// A Script order's Lua task (Moho's CUnitScriptTask, M206w): whether one
     /// runs, and its end -- OnDestroy runs and its object goes -- when its
     /// order is gone, done, or the unit dies or is destroyed.
-    bool has_script_task() const { return script_task_.object_ref >= 0; }
-    u32 script_task_serial() const { return script_task_.serial; }
+    bool has_script_task() const {
+        return structure_cold_ && structure_cold_->script_task.object_ref >= 0;
+    }
+    u32 script_task_serial() const {
+        return structure_cold_ ? structure_cold_->script_task.serial : 0u;
+    }
     void end_script_task(lua_State* L);
     /// The last AI result a task of the unit's gave (SetAIResult; 0 unknown).
     i32 script_task_result() const { return script_task_result_; }
@@ -3071,6 +3170,10 @@ private:
     enum class FerryPhase : u8 { Load, Out, Unload, Back };
     /// Diving and surfacing (M206o).
     enum class VertMotion : u8 { None, Down, Up };
+    /// Vertical motion event (1 byte vs 32 B std::string).
+    enum class VertEvent : u8 { Top = 0, Bottom = 1, Hover = 2, Up = 3, Down = 4 };
+    static VertEvent parse_vert_event(std::string_view s) noexcept;
+    static const std::string& vert_event_name(VertEvent e) noexcept;
 
     /// The running Script order's task (M206w).
     struct ScriptTaskRun {
@@ -3120,10 +3223,36 @@ private:
         std::vector<EntityId> raised_platform_candidates;
         EntityId raised_platform_id{};
         TransportLayout transport_layout;
+        std::vector<UnitCommand> rally_orders;
+        std::string build_order;
+        std::string assist_pending_bp;
+        f64 build_time = 0;
+        f64 build_cost_mass = 0;
+        f64 build_cost_energy = 0;
         f64 repair_build_time = 0;
         f64 repair_cost_mass = 0;
         f64 repair_cost_energy = 0;
         bool repair_inherits_work = false;
+        OrderReservation order_reservation;
+        LandGoal land_goal;
+        ScriptTaskRun script_task;
+    };
+    /// Cold transport/carrier/pickup state (out-of-line ctor/dtor for incomplete TransportSlots).
+    struct TransportCold {
+        TransportCold();
+        ~TransportCold();
+        std::vector<EntityId> cargo_ids;
+        std::vector<EntityId> stored_ids;
+        std::vector<EntityId> storage_reserved;
+        std::vector<EntityId> retrieve_ids;
+        std::vector<EntityId> pickup_ids;
+        std::vector<EntityId> pickup_called;
+        std::vector<EntityId> load_requested;
+        std::unique_ptr<TransportSlots> transport_slots;
+        Vector3 pickup_center{};
+        Quaternion pickup_facing{};
+        Vector3 beam_from{};
+        Quaternion beam_from_orientation{};
     };
     /// Cold rarely-used Lua state (stats, hidden bones, custom mod caps/states/intel).
     struct RareLuaCold {
@@ -3137,10 +3266,14 @@ private:
         std::unique_ptr<std::unordered_set<std::string>> custom_command_caps;
         std::unique_ptr<std::unordered_set<std::string>> original_custom_command_caps;
     };
-    /// Cold aircraft flight/idle-landing state: allocated lazily for aircraft.
+    /// Cold aircraft flight/combat/staging/landing state: allocated lazily for aircraft/carriers.
     struct AirFlightCold {
         AirCourse course;
         IdleLanding idle_landing;
+        StagingRules staging_rules;
+        AirCombatRules air_combat_rules;
+        AirCombatState air_combat;
+        CarrierLanding landing;
         Vector3 air_dv{};
         Vector3 air_facing{};
     };
@@ -3187,6 +3320,7 @@ private:
         if (!motion_fx_) motion_fx_ = std::make_unique<MotionFxCold>();
         return *motion_fx_;
     }
+    TransportCold& ensure_transport_cold();
 
     /// Thin wrapper over std::deque<UnitCommand> that keeps EntityRegistry's
     /// transient command-holder index synchronized across every queue mutation.
@@ -3396,10 +3530,6 @@ private:
     Vector3 air_spin_{};
     Vector3 aside_goal_{};
     Vector3 tumble_torque_{};
-    Vector3 pickup_center_{};
-    Quaternion pickup_facing_{};
-    Vector3 beam_from_{};
-    Quaternion beam_from_orientation_{};
     u32 lift_tick_ = 0;
     u32 build_command_id_ = 0;
     u32 sacrifice_order_ = 0;
@@ -3437,6 +3567,7 @@ private:
     PickupPhase pickup_phase_ = PickupPhase::None;
     FerryPhase ferry_phase_ = FerryPhase::Load;
     VertMotion vert_motion_ = VertMotion::None;
+    VertEvent vert_event_ = VertEvent::Top;
     MotionState motion_state_ = MotionState::None;
     // Densely packed 1-byte boolean flags (eliminates ~200 B of inter-field alignment padding).
     bool dying_ = false;
@@ -3511,47 +3642,25 @@ private:
     std::array<u64, 2> recon_vis_{0, 0};
 
     // --- Large inline subsystems & 8-byte aligned containers ---
-    f64 build_time_ = 0;        // target's Economy.BuildTime
-    f64 build_cost_mass_ = 0;   // target's Economy.BuildCostMass
-    f64 build_cost_energy_ = 0; // target's Economy.BuildCostEnergy
     Navigator navigator_;
-    UnitEconomy economy_;
     PaintedIntel painted_intel_{};
     blueprints::UnitFootprints footprints_;
     Drive drive_;
     HoverPhysics hover_physics_;
     LifeBar life_bar_;
-    StagingRules staging_rules_;
-    AirCombatRules air_combat_rules_;
-    AirCombatState air_combat_;
-    CarrierLanding landing_;
-    OrderReservation order_reservation_;
-    LandGoal land_goal_;
-    ScriptTaskRun script_task_;
     std::optional<std::pair<u32, CommandType>> noted_head_;
-    std::unordered_set<std::string> categories_;
-    std::vector<UnitCommand> rally_orders_; // see rally_orders()
     std::vector<std::unique_ptr<Manipulator>> manipulators_;
     mutable std::vector<BonePose> pose_; // empty: the bind pose
     mutable std::vector<Manipulator*> pose_order_;
     mutable PoseLocals pose_locals_;
     mutable const BoneData* pose_bone_data_ = nullptr;
-    std::vector<EntityId> cargo_ids_;
-    std::vector<EntityId> stored_ids_;
-    std::vector<EntityId> storage_reserved_;
-    std::vector<EntityId> retrieve_ids_;
-    std::vector<EntityId> pickup_ids_;
-    std::vector<EntityId> pickup_called_;
-    std::vector<EntityId> load_requested_;
-    std::unique_ptr<TransportSlots> transport_slots_;
-    std::string build_order_;
-    std::string assist_pending_bp_;
-    std::string vert_event_ = "Top";
 
     // --- Lazily-allocated cold sidecars (nullptr on standard mobile combat units) ---
+    std::unique_ptr<UnitEconomy> economy_;
     std::unique_ptr<SiloCold> silo_;
     std::unique_ptr<EnhanceCold> enhance_;
     std::unique_ptr<StructureCold> structure_cold_;
+    std::unique_ptr<TransportCold> transport_cold_;
     mutable std::unique_ptr<RareLuaCold> rare_lua_;
     std::unique_ptr<AirFlightCold> air_flight_;
     std::unique_ptr<MotionFxCold> motion_fx_;

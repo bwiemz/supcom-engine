@@ -132,9 +132,10 @@ OrderStep Unit::order_assist_transport(UnitCommand& cmd, SimContext& ctx) {
                     finish_pickup(false, L);
                     return destroyed() || !in_registry() ? OrderStep::Gone : OrderStep::Next;
                 }
-                load_requested_.clear();
+                auto& lr = ensure_transport_cold().load_requested;
+                lr.clear();
                 for (const Unit* u : pickups) {
-                    load_requested_.push_back(u->entity_id());
+                    lr.push_back(u->entity_id());
                 }
                 cmd.assist_phase = AssistPhase::LoadPreparing;
                 return OrderStep::Hold;
@@ -146,7 +147,7 @@ OrderStep Unit::order_assist_transport(UnitCommand& cmd, SimContext& ctx) {
             }
             // None left to pick up: set down what it carries, else go to the
             // goal (TASKSTATE_Starting, TASKSTATE_Processing).
-            if (cargo_ids_.empty()) {
+            if (cargo_ids().empty()) {
                 cmd.assist_phase = AssistPhase::Finishing;
                 // Its own pickups' stops are not the move's failure.
                 if (aborted_command_ == order_id) aborted_command_ = 0;
@@ -158,7 +159,10 @@ OrderStep Unit::order_assist_transport(UnitCommand& cmd, SimContext& ctx) {
         case AssistPhase::LoadPreparing: {
             // CUnitLoadUnits::DoTask, on the load's first tick.
             std::vector<Unit*> pickups;
-            for (const EntityId id : std::exchange(load_requested_, {})) {
+            const std::vector<EntityId> requested =
+                transport_cold_ ? std::exchange(transport_cold_->load_requested, {})
+                                : std::vector<EntityId>{};
+            for (const EntityId id : requested) {
                 Entity* e = ctx.registry.find(id);
                 if (e && e->is_unit()) {
                     pickups.push_back(static_cast<Unit*>(e));
@@ -181,7 +185,7 @@ OrderStep Unit::order_assist_transport(UnitCommand& cmd, SimContext& ctx) {
                 return destroyed() || !in_registry() ? OrderStep::Gone : OrderStep::Next;
             }
             // Each taken unit's AssignedTransportRef.
-            for (const EntityId id : pickup_ids_) {
+            for (const EntityId id : pickup_ids()) {
                 Entity* e = ctx.registry.find(id);
                 if (!e || e->destroyed() || !e->is_unit()) {
                     continue;
@@ -191,7 +195,7 @@ OrderStep Unit::order_assist_transport(UnitCommand& cmd, SimContext& ctx) {
                     q.front().assigned_id = me;
                 }
             }
-            if (pickup_ids_.empty()) {
+            if (pickup_ids().empty()) {
                 finish_pickup(false, L);
                 cmd.assist_phase = AssistPhase::Waiting;
                 return destroyed() || !in_registry() ? OrderStep::Gone : OrderStep::Hold;
@@ -310,7 +314,7 @@ void Unit::end_assist_move(SimContext& ctx) {
     // ~CUnitAssistMoveTask: UNITSTATE_AssistMoving goes, and what it still
     // carries loses its orders.
     set_unit_state("AssistMoving", false);
-    const std::vector<EntityId> aboard = cargo_ids_;
+    const std::vector<EntityId> aboard = cargo_ids();
     for (const EntityId id : aboard) {
         Entity* e = ctx.registry.find(id);
         if (!e || e->destroyed() || !e->is_unit()) continue;

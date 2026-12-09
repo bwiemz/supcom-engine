@@ -3005,7 +3005,7 @@ void SimState::advance_tick() {
         PROFILE_ZONE("Sim::econ_zero");
         entity_registry_.for_each_unit([](Entity& e) {
             auto& unit = static_cast<Unit&>(e);
-            if (!unit.destroyed() && !unit.is_dying()) {
+            if (!unit.destroyed() && !unit.is_dying() && unit.has_economy()) {
                 auto& economy = unit.economy();
                 economy.produced_mass = 0;
                 economy.produced_energy = 0;
@@ -3221,12 +3221,13 @@ void SimState::count_held_storage() {
     }
     for (const Unit* unit : entity_registry_.storage_units()) {
         const i32 army = unit->army();
-        if (unit->destroyed() || !unit->holds_storage() || army < 0 ||
+        if (unit->destroyed() || !unit->holds_storage() || !unit->has_economy() || army < 0 ||
             static_cast<size_t>(army) >= n) {
             continue;
         }
-        held[static_cast<size_t>(army)].first += unit->economy().storage_mass;
-        held[static_cast<size_t>(army)].second += unit->economy().storage_energy;
+        const auto& ec = unit->economy_ro();
+        held[static_cast<size_t>(army)].first += ec.storage_mass;
+        held[static_cast<size_t>(army)].second += ec.storage_energy;
     }
     for (size_t i = 0; i < n; ++i) {
         armies_[i]->count_storage(held[i].first, held[i].second);

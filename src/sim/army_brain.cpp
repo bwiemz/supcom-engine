@@ -277,7 +277,7 @@ void ArmyBrain::update_economy(EntityRegistry& registry, f64 dt,
         requests.push_back(&r);
     };
     registry.for_each_army_unit(index_, [&](Unit& unit) {
-        if (unit.destroyed()) return;
+        if (unit.destroyed() || !unit.has_economy()) return;
         auto& econ = unit.economy();
         econ.ask_consumption(dt);
 
@@ -368,7 +368,7 @@ void ArmyBrain::update_economy(EntityRegistry& registry, f64 dt,
     // stall's, which grants energy-only requests from what is left
     if (g.dual < 1.0 || g.single < 1.0) {
         registry.for_each_army_unit(index_, [&](Unit& unit) {
-            if (unit.destroyed()) return;
+            if (unit.destroyed() || !unit.has_economy()) return;
             auto& econ = unit.economy();
             if (!econ.maintenance_active ||
                 econ.energy_maintenance_override <= 0.0) return;

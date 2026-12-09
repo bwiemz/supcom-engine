@@ -2,6 +2,7 @@
 
 #include "core/types.hpp"
 
+#include <bit>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -21,6 +22,8 @@ public:
     /// The id of `name` if some entity has had it, else nothing (a category
     /// nobody has matches no one).
     static std::optional<u32> find(std::string_view name);
+    /// The interned name for `id` (empty view if out of range).
+    static std::string_view name(u32 id);
     /// Number of interned category ids so far (monotonically non-decreasing).
     static u32 count() noexcept;
 };
@@ -52,6 +55,16 @@ public:
         return true;
     }
     void clear() noexcept { words_.clear(); }
+    template <typename Fn> void for_each_id(Fn&& fn) const {
+        for (size_t wi = 0; wi < words_.size(); ++wi) {
+            u64 w = words_[wi];
+            while (w != 0) {
+                const u32 bit = static_cast<u32>(std::countr_zero(w));
+                fn(static_cast<u32>(wi * 64 + bit));
+                w &= (w - 1);
+            }
+        }
+    }
 
 private:
     std::vector<u64> words_;

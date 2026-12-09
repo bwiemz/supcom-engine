@@ -133,10 +133,9 @@ f32 water_surface(const SimState* sim) {
     return terrain && terrain->has_water() ? terrain->water_elevation() : -10000.0f;
 }
 
-/// The categories a target answers to: a unit's or a projectile's.
+/// The categories a non-unit target answers to (a projectile's; units use `category_bits()`).
 const std::unordered_set<std::string>& target_categories(const Entity& target) {
     static const std::unordered_set<std::string> kNone;
-    if (target.is_unit()) return static_cast<const Unit&>(target).categories();
     if (target.is_projectile()) return static_cast<const Projectile&>(target).categories();
     return kNone;
 }

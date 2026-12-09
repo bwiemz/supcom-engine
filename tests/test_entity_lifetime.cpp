@@ -712,13 +712,14 @@ TEST_CASE("ProjectilePool keeps pointers stable across slabs and defers reuse un
 
 TEST_CASE("Unit hot/cold lazy sidecars and pooled Projectiles round-trip through StateIO",
           "[lifetime][savegame]") {
-    // Verify sizeof(Unit) reflects hot/cold splitting (down from 5,312 B to 4,256 B with
-    // libstdc++ after Wave 6 inline caches). MSVC's standard-library members are larger, so its
-    // Unit is ~4,400-4,432 B; each budget keeps comfortable headroom (88 B on libstdc++).
+    // Verify sizeof(Unit) reflects hot/cold splitting (down from 5,312 B -> 4,256 B -> 3,272 B
+    // with libstdc++ after Wave 7 cold sidecars and CategoryBits-only categories). MSVC's
+    // standard-library members are larger, so its Unit is ~3,416-3,440 B; each budget keeps
+    // comfortable headroom (88 B on libstdc++).
 #if defined(_MSC_VER)
-    CHECK(sizeof(Unit) <= 4512);
+    CHECK(sizeof(Unit) <= 3528);
 #else
-    CHECK(sizeof(Unit) <= 4344);
+    CHECK(sizeof(Unit) <= 3360);
 #endif
 
     LuaGuard g1;
@@ -744,6 +745,10 @@ TEST_CASE("Unit hot/cold lazy sidecars and pooled Projectiles round-trip through
     CHECK(u_def->adjacent_unit_ids().empty());
     CHECK(u_def->air_facing().x == 0.0f);
     CHECK(u_def->recoil_impulse().x == 0.0f);
+    CHECK_FALSE(u_def->has_economy());
+    CHECK(u_def->economy_ro().resource_consumed == 0.0);
+    CHECK(u_def->cargo_ids().empty());
+    CHECK(u_def->vert_event() == "Top");
     const osc::sim::EntityId def_id = sim.entity_registry().register_entity(std::move(u_def));
 
     // Fully populated cold-sidecar unit.
@@ -751,6 +756,15 @@ TEST_CASE("Unit hot/cold lazy sidecars and pooled Projectiles round-trip through
     u_full->set_army(0);
     u_full->set_position({24.0f, 0.0f, 24.0f});
     u_full->set_armor_type("Commander");
+    u_full->add_category("MOBILE");
+    u_full->add_category("TECH3");
+    // Lazy UnitEconomy
+    u_full->economy().production_mass = 12.5;
+    u_full->economy().production_active = true;
+    // TransportCold
+    u_full->add_cargo(def_id);
+    // VertEvent
+    u_full->set_vert_event("Hover", nullptr);
     // SiloCold
     u_full->give_nuke_silo_ammo(2);
     u_full->give_tactical_silo_ammo(5);
@@ -776,6 +790,12 @@ TEST_CASE("Unit hot/cold lazy sidecars and pooled Projectiles round-trip through
     // AirFlightCold
     u_full->set_air_velocity({3.0f, 0.0f, -2.0f});
     u_full->set_air_facing({1.0f, 0.0f, 0.0f});
+    {
+        osc::sim::AirCombatRules acr;
+        acr.winged = true;
+        acr.engage_distance = 65.0f;
+        u_full->set_air_combat_rules(acr);
+    }
     // MotionFxCold
     u_full->set_roll_physics(0.75f, 0.35f);
     u_full->add_recoil_impulse({1.0f, 0.0f, 2.0f});
@@ -815,10 +835,22 @@ TEST_CASE("Unit hot/cold lazy sidecars and pooled Projectiles round-trip through
     CHECK(r_def->nuke_silo_ammo() == 0);
     CHECK(r_def->enhancements().empty());
     CHECK(r_def->stats().empty());
+    CHECK_FALSE(r_def->has_economy());
+    CHECK(r_def->vert_event() == "Top");
 
     const auto* r_full = dynamic_cast<const Unit*>(restored.entity_registry().find(full_id));
     REQUIRE(r_full != nullptr);
     CHECK(r_full->armor_type() == "Commander");
+    CHECK(r_full->has_category("MOBILE"));
+    CHECK(r_full->has_category("TECH3"));
+    CHECK(r_full->categories().count("TECH3") == 1);
+    CHECK(r_full->has_economy());
+    CHECK(r_full->economy_ro().production_mass == 12.5);
+    CHECK(r_full->economy_ro().production_active);
+    CHECK(r_full->cargo_ids() == std::vector<osc::sim::EntityId>{def_id});
+    CHECK(r_full->vert_event() == "Hover");
+    CHECK(r_full->air_combat_rules().winged);
+    CHECK(r_full->air_combat_rules().engage_distance == 65.0f);
     CHECK(r_full->nuke_silo_ammo() == 2);
     CHECK(r_full->tactical_silo_ammo() == 5);
     CHECK(r_full->silo_build_count(true) == 1);

@@ -612,13 +612,16 @@ Vector3 Unit::guard_anchor_place(const Unit& guarded, SimContext& ctx) const {
 }
 
 bool Unit::tick_orders(f64 dt, SimContext& ctx, f32 econ_eff) {
-    if (command_queue_.empty() && !order_reservation_.held && !has_builder_arm() &&
-        !air_combat_.flying && air_combat_.state == 0 && !attack_task_) {
+    if (command_queue_.empty() &&
+        (!structure_cold_ || !structure_cold_->order_reservation.held) && !has_builder_arm() &&
+        (!air_flight_ || (!air_flight_->air_combat.flying && air_flight_->air_combat.state == 0)) &&
+        !attack_task_) {
         arm_awaited_ = false;
         return true;
     }
-    if (order_reservation_.held &&
-        (command_queue_.empty() || command_queue_.front().command_id != order_reservation_.order)) {
+    if (structure_cold_ && structure_cold_->order_reservation.held &&
+        (command_queue_.empty() ||
+         command_queue_.front().command_id != structure_cold_->order_reservation.order)) {
         free_order_reservation(ctx.sim);
     }
     const bool awaited = std::exchange(arm_awaited_, false);
@@ -634,7 +637,7 @@ bool Unit::tick_orders(f64 dt, SimContext& ctx, f32 econ_eff) {
     // state once the aircraft has no target to attack.
     // So does a hovering aircraft's circling, which goes on while it works
     // (Moho's hover orientation zeroes the circling's timeout).
-    if (air_combat_.flying || air_combat_.state != 0) {
+    if (air_flight_ && (air_flight_->air_combat.flying || air_flight_->air_combat.state != 0)) {
         const bool running =
             (!command_queue_.empty() && command_queue_.front().type == CommandType::Attack &&
              command_queue_.front().engaged) ||
@@ -963,9 +966,11 @@ Vector3 Unit::land_goal(const Vector3& goal, SimContext& ctx) {
         return goal;
     }
     const u32 order = command_queue_.front().command_id;
-    if (land_goal_.held && land_goal_.order == order && land_goal_.asked.x == goal.x &&
-        land_goal_.asked.z == goal.z) {
-        return land_goal_.at;
+    if (structure_cold_ && structure_cold_->land_goal.held &&
+        structure_cold_->land_goal.order == order &&
+        structure_cold_->land_goal.asked.x == goal.x &&
+        structure_cold_->land_goal.asked.z == goal.z) {
+        return structure_cold_->land_goal.at;
     }
     Vector3 at = air_target(goal, ctx.terrain);
     if (ctx.sim && ctx.terrain) {
@@ -973,24 +978,26 @@ Vector3 Unit::land_goal(const Vector3& goal, SimContext& ctx) {
                      nullptr, {true, ctx.sim});
         reserve_for_order(order, at, ctx.sim);
     }
-    land_goal_ = {true, order, goal, at, false};
+    ensure_structure_cold().land_goal = {true, order, goal, at, false};
     return at;
 }
 
 void Unit::end_land_goal(SimState* sim, bool forget) {
-    if (land_goal_.held && order_reservation_.held &&
-        order_reservation_.order == land_goal_.order) {
+    if (structure_cold_ && structure_cold_->land_goal.held &&
+        structure_cold_->order_reservation.held &&
+        structure_cold_->order_reservation.order == structure_cold_->land_goal.order) {
         free_order_reservation(sim);
     }
-    land_goal_.arrived = true;
     if (forget) {
-        land_goal_ = {};
+        if (structure_cold_) structure_cold_->land_goal = {};
+    } else {
+        ensure_structure_cold().land_goal.arrived = true;
     }
 }
 
 bool Unit::reach_land_goal(const Vector3& goal, SimContext& ctx) {
     const Vector3 at = land_goal(goal, ctx);
-    if (land_goal_.arrived) {
+    if (structure_cold_ && structure_cold_->land_goal.arrived) {
         return true;
     }
     const Vector3 heading = navigator_.goal();
@@ -1230,8 +1237,8 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
     // reach or its EngageDistance, makes its runs: Moho's attack task hands
     // the target to the attacker and CalcMoveAir flies the combat tactics
     // from then on. It never parks at range.
-    if (air_combat_rules_.winged && layer_enum() == UnitLayer::Air && ctx.sim) {
-        const f32 engage_distance = air_combat_rules_.engage_distance;
+    if (air_combat_rules().winged && layer_enum() == UnitLayer::Air && ctx.sim) {
+        const f32 engage_distance = air_combat_rules().engage_distance;
         if (!cmd.engaged && (in_reach || dist2 < engage_distance * engage_distance)) {
             ask_attacker();
             if (!engage(cmd, ctx.L)) {
@@ -1248,7 +1255,7 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
     // circles its target point (Moho's CalcCirclingOrientation, at
     // GetTargetPosGun) at its target weapon's reach, facing it.
     if (circles(*this) && ctx.sim) {
-        const f32 engage_distance = air_combat_rules_.engage_distance;
+        const f32 engage_distance = air_combat_rules().engage_distance;
         if (!cmd.engaged && (in_reach || dist2 < engage_distance * engage_distance)) {
             ask_attacker();
             if (!engage(cmd, ctx.L)) {
@@ -1436,8 +1443,8 @@ OrderStep Unit::order_attack_ground(UnitCommand& cmd, SimContext& ctx) {
     // A winged aircraft flies at the point and, within its weapon's reach or
     // its EngageDistance, makes its runs over it. With no weapon that can
     // hit it, the order ends there (the attacker can't attack it).
-    if (air_combat_rules_.winged && layer_enum() == UnitLayer::Air && ctx.sim) {
-        const f32 engage_distance = air_combat_rules_.engage_distance;
+    if (air_combat_rules().winged && layer_enum() == UnitLayer::Air && ctx.sim) {
+        const f32 engage_distance = air_combat_rules().engage_distance;
         const bool reached = (weapon && weapon->in_firing_range(*this, at)) ||
                              dist2 < engage_distance * engage_distance;
         if (!cmd.engaged && reached) {
@@ -1458,7 +1465,7 @@ OrderStep Unit::order_attack_ground(UnitCommand& cmd, SimContext& ctx) {
     // A hovering aircraft, handed the point alike, circles it at its
     // weapon's reach (with none, StartTurnDistance's circle).
     if (circles(*this) && ctx.sim) {
-        const f32 engage_distance = air_combat_rules_.engage_distance;
+        const f32 engage_distance = air_combat_rules().engage_distance;
         if (!cmd.engaged &&
             ((weapon && weapon->in_firing_range(*this, at)) ||
              dist2 < engage_distance * engage_distance) &&
@@ -2076,8 +2083,10 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, f64 dt, SimContext& ctx) {
             return OrderStep::Gone;
         }
 
-        economy_.reclaim_mass = 0;
-        economy_.reclaim_energy = 0;
+        if (economy_) {
+            economy_->reclaim_mass = 0;
+            economy_->reclaim_energy = 0;
+        }
 
         spdlog::info("Reclaim start: entity #{} reclaiming #{} "
                      "(mass={:.0f}, energy={:.0f}, time={:.1f}s)",
@@ -2097,8 +2106,9 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, f64 dt, SimContext& ctx) {
             if (reclaimed) {
                 const ReclaimCosts costs =
                     reclaim_costs(L, *this, *reclaimed, static_cast<f64>(build_rate_));
-                economy_.reclaim_mass = costs.mass * static_cast<f64>(reclaim_rate_);
-                economy_.reclaim_energy = costs.energy * static_cast<f64>(reclaim_rate_);
+                auto& ec = economy();
+                ec.reclaim_mass = costs.mass * static_cast<f64>(reclaim_rate_);
+                ec.reclaim_energy = costs.energy * static_cast<f64>(reclaim_rate_);
             }
             set_unit_state(UnitState::Reclaiming, true);
             // (after its script's GetReclaimCosts, as the task's Processing state)
@@ -2331,9 +2341,12 @@ OrderStep Unit::order_silo_assist(UnitCommand& cmd, f64 dt, SimContext& ctx, f32
     }
     const SiloBuild& missile = silo.silo_build();
     const f64 per_second = static_cast<f64>(build_rate_) / missile.build_time;
-    economy_.consumption_energy = missile.energy * per_second;
-    economy_.consumption_mass = missile.mass * per_second;
-    economy_.consumption_active = true;
+    {
+        auto& ec = economy();
+        ec.consumption_energy = missile.energy * per_second;
+        ec.consumption_mass = missile.mass * per_second;
+        ec.consumption_active = true;
+    }
     silo.assist_silo_build(build_rate_, dt, econ_eff);
     work_progress_ = silo.work_progress();
     return OrderStep::Hold;
@@ -2374,15 +2387,19 @@ OrderStep Unit::order_repair_construction(UnitCommand& cmd, f64 dt, SimContext& 
         build_command_id_ = cmd.command_id;
         build_released_with_order_ = true;
         build_repairs_ = true;
-        build_order_ = "Repair";
-        build_time_ = costs.time;
-        build_cost_mass_ = costs.mass;
-        build_cost_energy_ = costs.energy;
+        auto& sc = ensure_structure_cold();
+        sc.build_order = "Repair";
+        sc.build_time = costs.time;
+        sc.build_cost_mass = costs.mass;
+        sc.build_cost_energy = costs.energy;
         work_progress_ = target.fraction_complete();
         build_progress_seen_ = 0.0f;
-        economy_.consumption_mass = costs.mass * static_cast<f64>(build_rate_) / costs.time;
-        economy_.consumption_energy = costs.energy * static_cast<f64>(build_rate_) / costs.time;
-        economy_.consumption_active = true;
+        {
+            auto& ec = economy();
+            ec.consumption_mass = costs.mass * static_cast<f64>(build_rate_) / costs.time;
+            ec.consumption_energy = costs.energy * static_cast<f64>(build_rate_) / costs.time;
+            ec.consumption_active = true;
+        }
         // CBuildTaskHelper::SetFocus: the focus, OnAssignedFocusEntity, then
         // OnStartBuild
         notify_focus_assigned(ctx.L);
@@ -2495,12 +2512,12 @@ OrderStep Unit::order_capture(UnitCommand& cmd, f64 /*dt*/, SimContext& ctx) {
         abort_move();
     }
     // TASKSTATE_Processing, and _Complete once its progress is done
-    if (!progress_capture(registry, L, take_grant(economy_.capture_request, ctx))) return end();
+    if (!progress_capture(registry, L, take_grant(economy().capture_request, ctx))) return end();
     return OrderStep::Hold;
 }
 
 void Unit::end_guard_build(EntityRegistry& registry, lua_State* L) {
-    assist_pending_bp_.clear();
+    if (structure_cold_) structure_cold_->assist_pending_bp.clear();
     if (factory_assist_build_) {
         factory_assist_build_ = false;
         assist_rolloff_wait_ = 0;
@@ -2526,7 +2543,7 @@ Vector3 initial_rally_point(const Unit& u, lua_State* L) {
 } // namespace
 
 void Unit::set_up_initial_rally(lua_State* L, SimState* sim) {
-    if (!rally_orders_.empty() || !keeps_rally_orders()) {
+    if ((structure_cold_ && !structure_cold_->rally_orders.empty()) || !keeps_rally_orders()) {
         return;
     }
     UnitCommand rally;
@@ -2545,26 +2562,29 @@ void Unit::validate_rally_orders(SimContext& ctx) {
     if (!keeps_rally_orders()) {
         return;
     }
-    std::erase_if(rally_orders_, [&](const UnitCommand& order) {
-        if (order.type != CommandType::TransportLoad && order.type != CommandType::WaitForFerry) {
-            return false;
-        }
-        const Entity* e = ctx.registry.find(order.target_id);
-        const auto* target =
-            e && e->is_unit() && !e->destroyed() ? static_cast<const Unit*>(e) : nullptr;
-        static const CategoryName kFerryBeacon{"FERRYBEACON"};
-        static const CategoryName kTransportation{"TRANSPORTATION"};
-        static const CategoryName kAirStaging{"AIRSTAGINGPLATFORM"};
-        return !target ||
-               !(target->has_category(kFerryBeacon) || target->has_category(kTransportation) ||
-                 target->has_category(kAirStaging));
-    });
+    if (structure_cold_) {
+        std::erase_if(structure_cold_->rally_orders, [&](const UnitCommand& order) {
+            if (order.type != CommandType::TransportLoad &&
+                order.type != CommandType::WaitForFerry) {
+                return false;
+            }
+            const Entity* e = ctx.registry.find(order.target_id);
+            const auto* target =
+                e && e->is_unit() && !e->destroyed() ? static_cast<const Unit*>(e) : nullptr;
+            static const CategoryName kFerryBeacon{"FERRYBEACON"};
+            static const CategoryName kTransportation{"TRANSPORTATION"};
+            static const CategoryName kAirStaging{"AIRSTAGINGPLATFORM"};
+            return !target ||
+                   !(target->has_category(kFerryBeacon) || target->has_category(kTransportation) ||
+                     target->has_category(kAirStaging));
+        });
+    }
     set_up_initial_rally(ctx.L, ctx.sim);
 }
 
 bool Unit::rally_point(lua_State* L, Vector3& out) const {
-    if (!rally_orders_.empty()) {
-        out = rally_orders_.front().target_pos;
+    if (structure_cold_ && !structure_cold_->rally_orders.empty()) {
+        out = structure_cold_->rally_orders.front().target_pos;
         return true;
     }
     if (!keeps_rally_orders()) return false;
@@ -2839,7 +2859,8 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
         if (effective_speed() <= 0 || (flies_winged_on_guard(*this) && ctx.sim)) {
             cmd.guard_prepared = true;
         } else {
-            if (!order_reservation_.held || order_reservation_.order != cmd.command_id) {
+            if (!structure_cold_ || !structure_cold_->order_reservation.held ||
+                structure_cold_->order_reservation.order != cmd.command_id) {
                 const Vector3 place = guard_anchor_place(*target_unit, ctx);
                 reserve_for_order(cmd.command_id, place, ctx.sim);
                 set_path_goal(place, ctx);
@@ -3020,19 +3041,21 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
                     build_command_id_ = cmd.command_id;
                     build_released_with_order_ = true;
                     build_repairs_ = true;
-                    build_order_ = "Repair";
-                    build_time_ = target_unit->build_time();
-                    build_cost_mass_ = target_unit->build_cost_mass();
-                    build_cost_energy_ = target_unit->build_cost_energy();
+                    auto& sc = ensure_structure_cold();
+                    sc.build_order = "Repair";
+                    sc.build_time = target_unit->build_time();
+                    sc.build_cost_mass = target_unit->build_cost_mass();
+                    sc.build_cost_energy = target_unit->build_cost_energy();
                     work_progress_ = guarded_build->fraction_complete();
                     build_progress_seen_ = 0.0f;
 
-                    if (build_time_ > 0 && build_rate_ > 0) {
-                        economy_.consumption_mass =
-                            build_cost_mass_ * static_cast<f64>(build_rate_) / build_time_;
-                        economy_.consumption_energy =
-                            build_cost_energy_ * static_cast<f64>(build_rate_) / build_time_;
-                        economy_.consumption_active = true;
+                    if (sc.build_time > 0 && build_rate_ > 0) {
+                        auto& ec = economy();
+                        ec.consumption_mass =
+                            sc.build_cost_mass * static_cast<f64>(build_rate_) / sc.build_time;
+                        ec.consumption_energy =
+                            sc.build_cost_energy * static_cast<f64>(build_rate_) / sc.build_time;
+                        ec.consumption_active = true;
                     }
 
                     spdlog::info("Guard assist: entity #{} assisting #{} "
@@ -3040,7 +3063,7 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
                                  entity_id(), cmd.target_id, target_build_id);
                     notify_focus_assigned(ctx.L); // CBuildTaskHelper::SetFocus
                     call_build_callback(ctx.L, "OnStartBuild", registry.find(target_build_id),
-                                        build_order_.c_str());
+                                        sc.build_order.c_str());
                     if (destroyed() || !in_registry()) {
                         return OrderStep::Gone;
                     }
@@ -3159,9 +3182,10 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
             if (silo_assist_id_ == cmd.target_id && !paused_) {
                 const SiloBuild& missile = target_unit->silo_build();
                 const f64 per_second = static_cast<f64>(build_rate_) / missile.build_time;
-                economy_.consumption_energy = missile.energy * per_second;
-                economy_.consumption_mass = missile.mass * per_second;
-                economy_.consumption_active = true;
+                auto& ec = economy();
+                ec.consumption_energy = missile.energy * per_second;
+                ec.consumption_mass = missile.mass * per_second;
+                ec.consumption_active = true;
                 target_unit->assist_silo_build(build_rate_, dt, econ_eff);
             }
         }
@@ -3520,19 +3544,19 @@ OrderStep Unit::guard_factory_queue(UnitCommand& cmd, Unit& target_unit, f64 dt,
         command_queue_.push_front(std::move(order));
         return OrderStep::Next;
     }
-    if (!assist_pending_bp_.empty()) {
+    if (structure_cold_ && !structure_cold_->assist_pending_bp.empty()) {
         if (waits_out_task(cmd) || waits_paused(cmd)) {
             return OrderStep::Hold;
         }
         UnitCommand build;
         build.type = CommandType::BuildFactory;
-        build.blueprint_id = assist_pending_bp_;
+        build.blueprint_id = structure_cold_->assist_pending_bp;
         const u32 guard_id = cmd.command_id;
         const BuildStart started = start_build(build, registry, L);
         if (started == BuildStart::AtCap) {
             return hold_for_unit_cap(guard_id);
         }
-        assist_pending_bp_.clear();
+        if (structure_cold_) structure_cold_->assist_pending_bp.clear();
         factory_assist_build_ = started == BuildStart::Started;
         if (factory_assist_build_) {
             build_command_id_ = guard_id;
@@ -3573,7 +3597,7 @@ OrderStep Unit::guard_factory_queue(UnitCommand& cmd, Unit& target_unit, f64 dt,
             queue.push_back(std::move(round));
         }
         if (waits_paused(cmd)) {
-            assist_pending_bp_ = build.blueprint_id;
+            ensure_structure_cold().assist_pending_bp = build.blueprint_id;
             break;
         }
         const u32 guard_id = cmd.command_id; // cmd may go with the scripts' changes
@@ -3856,7 +3880,7 @@ OrderStep Unit::order_transport_pickup(UnitCommand& cmd, SimContext& ctx) {
         if (!begin_pickup(wanted, true, L)) {
             return OrderStep::Gone;
         }
-        if (pickup_ids_.empty()) {
+        if (!transport_cold_ || transport_cold_->pickup_ids.empty()) {
             finish_pickup(false, L);
             if (destroyed() || !in_registry()) {
                 return OrderStep::Gone;
@@ -3885,7 +3909,7 @@ OrderStep Unit::order_transport_pickup(UnitCommand& cmd, SimContext& ctx) {
         });
         if (holding) return OrderStep::Hold;
         if (!begin_pickup(wanted, true, L)) return OrderStep::Gone;
-        if (pickup_ids_.empty()) {
+        if (!transport_cold_ || transport_cold_->pickup_ids.empty()) {
             finish_pickup(false, L);
             if (destroyed() || !in_registry()) return OrderStep::Gone;
             return finish_order();
@@ -3922,7 +3946,7 @@ bool Unit::begin_pickup(const std::vector<Unit*>& wanted, bool announce_full, lu
     });
     TransportSlots* slots = transport_slots();
     const bool slotted = slots && slots->has_points();
-    i32 room = transport_capacity_ > 0 ? transport_capacity_ - static_cast<i32>(cargo_ids_.size())
+    i32 room = transport_capacity_ > 0 ? transport_capacity_ - static_cast<i32>(cargo_ids().size())
                                        : std::numeric_limits<i32>::max();
     Vector3 centre{0.0f, 0.0f, 0.0f};
     bool full = false;
@@ -3936,7 +3960,7 @@ bool Unit::begin_pickup(const std::vector<Unit*>& wanted, bool announce_full, lu
             full = true;
             continue;
         }
-        pickup_ids_.push_back(c.unit->entity_id());
+        ensure_transport_cold().pickup_ids.push_back(c.unit->entity_id());
         centre = {centre.x + c.unit->position().x, centre.y + c.unit->position().y,
                   centre.z + c.unit->position().z};
     }
@@ -3944,15 +3968,16 @@ bool Unit::begin_pickup(const std::vector<Unit*>& wanted, bool announce_full, lu
         call_lua_method(L, "OnTransportFull");
         if (destroyed() || !in_registry()) return false;
     }
-    if (pickup_ids_.empty()) {
+    if (!transport_cold_ || transport_cold_->pickup_ids.empty()) {
         return true;
     }
-    const f32 inv = 1.0f / static_cast<f32>(pickup_ids_.size());
-    pickup_center_ = {centre.x * inv, centre.y * inv, centre.z * inv};
+    auto& tc = *transport_cold_;
+    const f32 inv = 1.0f / static_cast<f32>(tc.pickup_ids.size());
+    tc.pickup_center = {centre.x * inv, centre.y * inv, centre.z * inv};
     // It faces from where it is toward the centre (TransportAddPickupUnits).
-    const f32 fx = pickup_center_.x - position().x;
-    const f32 fz = pickup_center_.z - position().z;
-    pickup_facing_ =
+    const f32 fx = tc.pickup_center.x - position().x;
+    const f32 fz = tc.pickup_center.z - position().z;
+    tc.pickup_facing =
         fx * fx + fz * fz > 1e-6f ? euler_to_quat(dmath::atan2(fx, fz), 0, 0) : orientation();
     if (is_air_unit()) {
         call_lua_method(L, "OnTransportOrdered");
@@ -3960,7 +3985,7 @@ bool Unit::begin_pickup(const std::vector<Unit*>& wanted, bool announce_full, lu
         pickup_phase_ = PickupPhase::Flying;
     } else {
         abort_move();
-        pickup_center_ = position();
+        tc.pickup_center = position();
         pickup_phase_ = PickupPhase::Waiting;
     }
     return true;
@@ -3970,8 +3995,9 @@ Unit::PickupStep Unit::pickup_step(SimContext& ctx) {
     auto& registry = ctx.registry;
     auto* L = ctx.L;
     const EntityId me = entity_id();
+    auto& tc = ensure_transport_cold();
     if (pickup_phase_ == PickupPhase::Flying) {
-        if (!reach_land_goal(pickup_center_, ctx)) {
+        if (!reach_land_goal(tc.pickup_center, ctx)) {
             return PickupStep::Running;
         }
         end_land_goal(ctx.sim, true);
@@ -3996,7 +4022,7 @@ Unit::PickupStep Unit::pickup_step(SimContext& ctx) {
     ++pickup_ticks_;
     // TransportRemovePickupUnit: on boarding or ~CUnitCallTransport; one that
     // never called stays till the 300-tick wait runs out.
-    std::erase_if(pickup_ids_, [&](EntityId id) {
+    std::erase_if(tc.pickup_ids, [&](EntityId id) {
         const Entity* e = registry.find(id);
         const auto* u =
             e && !e->destroyed() && e->is_unit() ? static_cast<const Unit*>(e) : nullptr;
@@ -4004,11 +4030,12 @@ Unit::PickupStep Unit::pickup_step(SimContext& ctx) {
             return true;
         }
         const bool called =
-            std::find(pickup_called_.begin(), pickup_called_.end(), id) != pickup_called_.end();
+            std::find(tc.pickup_called.begin(), tc.pickup_called.end(), id) !=
+            tc.pickup_called.end();
         if (u && !u->is_dying()) {
             if (u->calls_transport(me)) {
                 if (!called) {
-                    pickup_called_.push_back(id);
+                    tc.pickup_called.push_back(id);
                 }
                 return false;
             }
@@ -4016,10 +4043,10 @@ Unit::PickupStep Unit::pickup_step(SimContext& ctx) {
                 return false;
             }
         }
-        if (transport_slots_) transport_slots_->release(id);
+        if (tc.transport_slots) tc.transport_slots->release(id);
         return true;
     });
-    if (!pickup_ids_.empty() && pickup_ticks_ <= kPickupTimeoutTicks) {
+    if (!tc.pickup_ids.empty() && pickup_ticks_ <= kPickupTimeoutTicks) {
         return hover();
     }
     finish_pickup(pickup_ticks_ <= kPickupTimeoutTicks, L);
@@ -4030,13 +4057,15 @@ Unit::PickupStep Unit::pickup_step(SimContext& ctx) {
 void Unit::finish_pickup(bool completed, lua_State* L) {
     // Units that never came give their slots up (Moho removes them at the
     // timeout).
-    if (transport_slots_) {
-        for (const EntityId id : pickup_ids_) {
-            transport_slots_->release(id);
+    if (transport_cold_) {
+        if (transport_cold_->transport_slots) {
+            for (const EntityId id : transport_cold_->pickup_ids) {
+                transport_cold_->transport_slots->release(id);
+            }
         }
+        transport_cold_->pickup_ids.clear();
+        transport_cold_->pickup_called.clear();
     }
-    pickup_ids_.clear();
-    pickup_called_.clear();
     pickup_phase_ = PickupPhase::None;
     pickup_ticks_ = 0;
     call_lua_method(L, "OnStopTransportLoading");
@@ -4151,7 +4180,7 @@ OrderStep Unit::order_call_transport(UnitCommand& cmd, SimContext& ctx) {
         return OrderStep::Hold;
     }
     // A unit the transport gave no slot is left behind (TransportIsUnitAssignedForPickup).
-    const auto& assigned = transport->pickup_ids_;
+    const auto& assigned = transport->pickup_ids();
     if (std::find(assigned.begin(), assigned.end(), me) == assigned.end()) return end();
     cmd.started = true;
 
@@ -4184,10 +4213,11 @@ OrderStep Unit::order_call_transport(UnitCommand& cmd, SimContext& ctx) {
         const Quaternion bone_facing =
             slot ? transport->bone_world_rotation(slot->bone) : transport->orientation();
         const Vector3 to{bone_at.x, bone_at.y - size_y_, bone_at.z};
-        set_position({beam_from_.x + (to.x - beam_from_.x) * blend,
-                      beam_from_.y + (to.y - beam_from_.y) * blend,
-                      beam_from_.z + (to.z - beam_from_.z) * blend});
-        set_orientation(blend_orientation(beam_from_orientation_, bone_facing, blend));
+        const auto& tc = ensure_transport_cold();
+        set_position({tc.beam_from.x + (to.x - tc.beam_from.x) * blend,
+                      tc.beam_from.y + (to.y - tc.beam_from.y) * blend,
+                      tc.beam_from.z + (to.z - tc.beam_from.z) * blend});
+        set_orientation(blend_orientation(tc.beam_from_orientation, bone_facing, blend));
         // CUnitCallTransport::TaskTick: SetPendingTransform, then AdvanceCoords.
         advance_coords();
         --beam_up_ticks_;
@@ -4205,12 +4235,16 @@ OrderStep Unit::order_call_transport(UnitCommand& cmd, SimContext& ctx) {
     if (!transport->pickup_ready()) {
         // Wait about the centre, twice its bone's offset out
         // (TransportGetPickupUnitPos).
-        Vector3 wait = transport->pickup_center_;
+        Vector3 wait = transport->transport_cold_ ? transport->transport_cold_->pickup_center
+                                                  : Vector3{};
         if (slot && transport->bone_data()) {
             const Vector3 model = transport->bone_pose(slot->bone).position;
             const f32 scale = transport->bone_data()->model_scale;
-            const Vector3 offset = quat_rotate(transport->pickup_facing_,
-                                               {model.x * scale, model.y * scale, model.z * scale});
+            const Quaternion pf = transport->transport_cold_
+                                      ? transport->transport_cold_->pickup_facing
+                                      : Quaternion{};
+            const Vector3 offset = quat_rotate(
+                pf, {model.x * scale, model.y * scale, model.z * scale});
             wait = {wait.x + offset.x * 2.0f, wait.y, wait.z + offset.z * 2.0f};
         }
         walk_to(wait);
@@ -4227,8 +4261,11 @@ OrderStep Unit::order_call_transport(UnitCommand& cmd, SimContext& ctx) {
     }
     abort_move();
     ground_speed_ = 0;
-    beam_from_ = position();
-    beam_from_orientation_ = orientation();
+    {
+        auto& tc = ensure_transport_cold();
+        tc.beam_from = position();
+        tc.beam_from_orientation = orientation();
+    }
     beam_up_ticks_ = kBeamUpTicks;
     call_with_entity_and_number(L, *this, "OnStartTransportBeamUp", *transport,
                                 slot ? static_cast<f64>(slot->bone) : -1.0);
@@ -4260,9 +4297,10 @@ OrderStep Unit::order_transport_unload(UnitCommand& cmd, SimContext& ctx) {
 }
 
 bool Unit::cargo_aboard(const std::vector<EntityId>& ids) const {
-    if (ids.empty()) return !cargo_ids_.empty();
+    const auto& cargo = cargo_ids();
+    if (ids.empty()) return !cargo.empty();
     return std::any_of(ids.begin(), ids.end(), [&](EntityId id) {
-        return std::find(cargo_ids_.begin(), cargo_ids_.end(), id) != cargo_ids_.end();
+        return std::find(cargo.begin(), cargo.end(), id) != cargo.end();
     });
 }
 
@@ -4310,8 +4348,9 @@ OrderStep Unit::order_staging_release(UnitCommand& cmd, SimContext& ctx) {
     // the head.
     const u32 order_id = cmd.command_id;
     std::vector<EntityId> released;
-    for (const EntityId id : cmd.unload_ids.empty() ? cargo_ids_ : cmd.unload_ids) {
-        if (std::find(cargo_ids_.begin(), cargo_ids_.end(), id) != cargo_ids_.end())
+    const auto& cargo = cargo_ids();
+    for (const EntityId id : cmd.unload_ids.empty() ? cargo : cmd.unload_ids) {
+        if (std::find(cargo.begin(), cargo.end(), id) != cargo.end())
             released.push_back(id);
     }
     UnitCommand move;
@@ -4338,15 +4377,16 @@ OrderStep Unit::order_staging_release(UnitCommand& cmd, SimContext& ctx) {
 }
 
 bool Unit::unload_step(SimContext& ctx, const std::vector<EntityId>& ids) {
-    if (is_air_unit() && vert_event_ != "Hover") {
+    if (is_air_unit() && vert_event_ != VertEvent::Hover) {
         set_course({.kind = AirCourse::Kind::HoverLow});
         return false;
     }
     // Those whose footprint fits the ground where they hang; the rest stay
     // aboard (Moho's TransportDetachUnit asks FitsAt of an aircraft's cargo).
     std::vector<EntityId> down;
-    for (const EntityId id : ids.empty() ? cargo_ids_ : ids) {
-        if (std::find(cargo_ids_.begin(), cargo_ids_.end(), id) == cargo_ids_.end()) continue;
+    const auto& cargo = cargo_ids();
+    for (const EntityId id : ids.empty() ? cargo : ids) {
+        if (std::find(cargo.begin(), cargo.end(), id) == cargo.end()) continue;
         const Entity* e = ctx.registry.find(id);
         if (!e || e->destroyed() || !e->is_unit()) continue;
         const auto& cargo = static_cast<const Unit&>(*e);
@@ -4719,7 +4759,7 @@ OrderStep Unit::order_ferry(UnitCommand& cmd, SimContext& ctx) {
         });
         i32 room = trial ? std::numeric_limits<i32>::max()
                    : transport_capacity() > 0
-                       ? transport_capacity() - static_cast<i32>(cargo_ids_.size()) - boarding
+                       ? transport_capacity() - static_cast<i32>(cargo_ids().size()) - boarding
                        : std::numeric_limits<i32>::max();
         if (room > 0) {
             registry.for_each_army_unit(army(), [&](Unit& u) {
@@ -4742,7 +4782,7 @@ OrderStep Unit::order_ferry(UnitCommand& cmd, SimContext& ctx) {
                 ++boarding;
             });
         }
-        if (boarding == 0 && !cargo_ids_.empty()) {
+        if (boarding == 0 && !cargo_ids().empty()) {
             end_land_goal(ctx.sim, true);
             ferry_phase_ = FerryPhase::Out;
             ferry_index_ = 1;
@@ -4766,14 +4806,14 @@ OrderStep Unit::order_ferry(UnitCommand& cmd, SimContext& ctx) {
         const Vector3 drop = point(route - 1);
         if (is_air_unit()) {
             // Its unload (IssueUnloadAtRoutePoint) is a CUnitUnloadUnits.
-            if (!cargo_ids_.empty() && !reach_land_goal(drop, ctx)) {
+            if (!cargo_ids().empty() && !reach_land_goal(drop, ctx)) {
                 return OrderStep::Hold;
             }
         } else {
             constexpr f32 unload_range = 5.0f;
             const f32 udx = drop.x - position().x;
             const f32 udz = drop.z - position().z;
-            if (udx * udx + udz * udz > unload_range * unload_range && !cargo_ids_.empty()) {
+            if (udx * udx + udz * udz > unload_range * unload_range && !cargo_ids().empty()) {
                 ferry_fly(ctx, drop);
                 return OrderStep::Hold;
             }
