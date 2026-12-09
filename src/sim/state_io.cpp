@@ -845,7 +845,13 @@ void StateIO::load(StateReader& r, SimState& sim) {
         if (fx && !fx->destroyed() && fx->decal()) sim.unsettled_decals_.push_back(fx->id());
     load(r, sim.economy_events_);
     if (r.size(64) != sim.armies_.size()) return r.fail("another count of armies");
-    for (auto& a : sim.armies_) load(r, *a, sim);
+    for (auto& a : sim.armies_) {
+        load(r, *a, sim);
+        // ArmyBrain transient epoch bindings (alliance_epoch_ptr_, target_world_epoch_ptr_,
+        // proj_world_epoch_ptr_, intel_world_epoch_ptr_; SimState::alliance_epoch_).
+        a->bind_alliance_epochs(&sim.alliance_epoch_, &sim.target_world_epoch_,
+                                &sim.proj_world_epoch_, &sim.intel_world_epoch_);
+    }
     sim.tick_count_ = r.u32v();
     sim.beat_count_ = r.u32v();
     sim.game_time_ = sim.tick_count_ * SimState::SECONDS_PER_TICK;

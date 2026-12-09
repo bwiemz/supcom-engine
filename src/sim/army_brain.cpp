@@ -213,6 +213,7 @@ void ArmyBrain::sync_dense_alliances() {
 }
 
 void ArmyBrain::set_alliance(i32 other_army, Alliance alliance) {
+    const Alliance prev = get_alliance(other_army);
     alliances_[other_army] = alliance;
     if (other_army >= 0 && other_army < kDenseAlliances) {
         const u32 bit = u32{1} << static_cast<u32>(other_army);
@@ -224,6 +225,12 @@ void ArmyBrain::set_alliance(i32 other_army, Alliance alliance) {
         if (alliance == Alliance::Ally) ally_mask_ |= bit;
         else if (alliance == Alliance::Neutral) neutral_mask_ |= bit;
         else enemy_mask_ |= bit;
+    }
+    if (prev != alliance) {
+        if (alliance_epoch_ptr_) ++(*alliance_epoch_ptr_);
+        if (target_world_epoch_ptr_) ++(*target_world_epoch_ptr_);
+        if (proj_world_epoch_ptr_) ++(*proj_world_epoch_ptr_);
+        if (intel_world_epoch_ptr_) ++(*intel_world_epoch_ptr_);
     }
 }
 

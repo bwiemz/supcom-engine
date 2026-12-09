@@ -156,6 +156,9 @@ const std::string& Unit::vert_event() const {
 
 void Unit::add_weapon(std::unique_ptr<Weapon> w) {
     weapons_.push_back(std::move(w));
+    if (weapons_.size() == 1 && registry()) {
+        registry()->note_unit_armed(*this);
+    }
     ++owner_weapon_epoch_;
 }
 

@@ -723,6 +723,7 @@ public:
     // Weapons
     void add_weapon(std::unique_ptr<Weapon> w);
     u32 owner_weapon_epoch() const { return owner_weapon_epoch_; }
+    u32 owner_pose_epoch() const { return owner_pose_epoch_; }
     void bump_owner_weapon_epoch() { ++owner_weapon_epoch_; }
     Weapon* get_weapon(i32 index);
     const std::vector<std::unique_ptr<Weapon>>& weapons() const {
@@ -2422,13 +2423,13 @@ public:
     void tick_manipulators(f32 dt, lua_State* L);
     void mark_pose_dirty() {
         pose_state_.store(kPoseDirty, std::memory_order_release);
-        ++owner_weapon_epoch_;
+        ++owner_pose_epoch_;
         if (layer_.kind() == UnitLayer::Seabed) note_target_world_changed();
     }
     void mark_pose_order_dirty() {
         pose_order_dirty_ = true;
         pose_state_.store(kPoseDirty, std::memory_order_release);
-        ++owner_weapon_epoch_;
+        ++owner_pose_epoch_;
     }
     void rebuild_manipulator_flags();
     void on_bone_data_changed() override;
@@ -3650,6 +3651,7 @@ private:
     bool in_manipulator_tick_ = false;
     mutable u32 pose_serial_ = 1;
     u32 owner_weapon_epoch_ = 1;
+    u32 owner_pose_epoch_ = 1;
     u32 manipulator_version_ = 1;
     u64 pose_affected_mask_ = ~u64{0};
     std::array<u64, 2> recon_vis_{0, 0};

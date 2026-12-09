@@ -1514,6 +1514,7 @@ private:
     bool blips_full_refresh_ = false;
 
     // Precise world-mutation epochs for speculative parallel passes (S1, S3, S4, S5).
+    u64 alliance_epoch_ = 1;
     u64 target_world_epoch_ = 1;
     u64 proj_world_epoch_ = 1;
     u64 intel_world_epoch_ = 1;

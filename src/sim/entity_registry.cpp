@@ -384,8 +384,10 @@ EntityId EntityRegistry::register_entity(EntityPtr entity) {
             const i32 a = u.army();
             if (a >= 0 && static_cast<size_t>(a) < kIndexedArmies) {
                 army_units_[static_cast<size_t>(a)].push_back(&u);
+                if (!u.weapons().empty()) armed_army_units_[static_cast<size_t>(a)].push_back(&u);
             } else {
                 overflow_army_units_.push_back(&u);
+                if (!u.weapons().empty()) armed_overflow_army_units_.push_back(&u);
             }
         }
         if (!rally_units_dirty_ && (u.keeps_rally_orders() || !u.rally_orders().empty())) {
@@ -395,8 +397,9 @@ EntityId EntityRegistry::register_entity(EntityPtr entity) {
             pending_kill_cleanup_.push_back(id);
         }
         if (!storage_units_dirty_) {
-            const bool want_storage = u.holds_storage() && (u.economy().storage_mass != 0.0 ||
-                                                            u.economy().storage_energy != 0.0);
+            const bool want_storage = u.holds_storage() && u.has_economy() &&
+                                      (u.economy_ro().storage_mass != 0.0 ||
+                                       u.economy_ro().storage_energy != 0.0);
             u.set_in_storage_index(want_storage);
             if (want_storage) {
                 storage_units_.push_back(&u);
@@ -491,6 +494,15 @@ void EntityRegistry::unregister_entity(EntityId id) {
             if (it != bucket.end() && *it == &u) {
                 bucket.erase(it);
             }
+            auto& armed_bucket = (a >= 0 && static_cast<size_t>(a) < kIndexedArmies)
+                                     ? armed_army_units_[static_cast<size_t>(a)]
+                                     : armed_overflow_army_units_;
+            const auto ait =
+                std::lower_bound(armed_bucket.begin(), armed_bucket.end(), seq,
+                                 [](const Unit* p, u64 s) { return p->registry_seq() < s; });
+            if (ait != armed_bucket.end() && *ait == &u) {
+                armed_bucket.erase(ait);
+            }
         }
         if (!rally_units_dirty_ && !rally_units_.empty()) {
             const auto it =
@@ -561,6 +573,7 @@ void EntityRegistry::destroy(Entity& entity) {
     }
     entity.mark_destroyed();
     deletion_queue_.push_back(entity.entity_id());
+    destroyed_this_tick_.push_back(entity.entity_id());
 }
 
 void EntityRegistry::note_entity_marked_destroyed(Entity& entity) const {
@@ -644,6 +657,7 @@ void EntityRegistry::init_spatial_grid(u32 map_width, u32 map_height) {
     for_each([](Entity& e) { e.set_grid_cell(-1, -1); });
     grid_cells_.clear();
     unit_cells_.clear();
+    proj_cells_.clear();
     live_by_moho_.clear_grid_slots();
 
     grid_width_ = (map_width + CELL_SIZE - 1) / CELL_SIZE;
@@ -652,6 +666,7 @@ void EntityRegistry::init_spatial_grid(u32 map_width, u32 map_height) {
     if (grid_height_ == 0) grid_height_ = 1;
     grid_cells_.resize(static_cast<size_t>(grid_width_) * grid_height_);
     unit_cells_.resize(grid_cells_.size());
+    proj_cells_.resize(grid_cells_.size());
     prop_cells_.clear();
     prop_grid_width_ = std::max(1u, (map_width + PROP_CELL_SIZE - 1) / PROP_CELL_SIZE);
     prop_grid_height_ = std::max(1u, (map_height + PROP_CELL_SIZE - 1) / PROP_CELL_SIZE);
@@ -709,6 +724,9 @@ void EntityRegistry::grid_insert(Entity& entity, i32 cx, i32 cz) {
     if (entity.is_unit()) {
         unit_slot = static_cast<u32>(unit_cells_[i].size());
         unit_cells_[i].push_back({id, &entity});
+    } else if (entity.is_projectile()) {
+        unit_slot = static_cast<u32>(proj_cells_[i].size());
+        proj_cells_[i].push_back({id, &entity});
     }
     live_by_moho_.set_grid_slots(id.moho(), grid_slot, unit_slot);
 }
@@ -740,26 +758,28 @@ void EntityRegistry::grid_remove(const Entity& entity, i32 cx, i32 cz) {
         }
         if (gs) gs->grid = MohoIdTable::kNoSlot;
     }
-    if (!entity.is_unit()) return;
-    auto& units = unit_cells_[i];
-    if (gs && gs->unit < units.size() && units[gs->unit].id == id) {
+    const bool is_u = entity.is_unit();
+    const bool is_p = !is_u && entity.is_projectile();
+    if (!is_u && !is_p) return;
+    auto& typed_cells = is_u ? unit_cells_[i] : proj_cells_[i];
+    if (gs && gs->unit < typed_cells.size() && typed_cells[gs->unit].id == id) {
         const u32 idx = gs->unit;
         gs->unit = MohoIdTable::kNoSlot;
-        const UnitRef moved = units.back();
-        units[idx] = moved;
-        units.pop_back();
-        if (idx < units.size()) {
+        const UnitRef moved = typed_cells.back();
+        typed_cells[idx] = moved;
+        typed_cells.pop_back();
+        if (idx < typed_cells.size()) {
             if (auto* ms = live_by_moho_.find_grid_slots(moved.id.moho())) ms->unit = idx;
         }
     } else {
-        auto u =
-            std::find_if(units.begin(), units.end(), [&](const UnitRef& r) { return r.id == id; });
-        if (u != units.end()) {
-            const u32 idx = static_cast<u32>(u - units.begin());
-            const UnitRef moved = units.back();
+        auto u = std::find_if(typed_cells.begin(), typed_cells.end(),
+                              [&](const UnitRef& r) { return r.id == id; });
+        if (u != typed_cells.end()) {
+            const u32 idx = static_cast<u32>(u - typed_cells.begin());
+            const UnitRef moved = typed_cells.back();
             *u = moved;
-            units.pop_back();
-            if (idx < units.size()) {
+            typed_cells.pop_back();
+            if (idx < typed_cells.size()) {
                 if (auto* ms = live_by_moho_.find_grid_slots(moved.id.moho())) ms->unit = idx;
             }
         }
@@ -875,6 +895,26 @@ void EntityRegistry::notify_army_changed(Entity& entity, i32 old_army, i32 new_a
                                  [](const Unit* p, u64 s) { return p->registry_seq() < s; });
             if (new_it == new_bucket.end() || *new_it != &u) {
                 new_bucket.insert(new_it, &u);
+            }
+            if (!u.weapons().empty()) {
+                auto& old_ab = (old_army >= 0 && static_cast<size_t>(old_army) < kIndexedArmies)
+                                   ? armed_army_units_[static_cast<size_t>(old_army)]
+                                   : armed_overflow_army_units_;
+                auto& new_ab = (new_army >= 0 && static_cast<size_t>(new_army) < kIndexedArmies)
+                                   ? armed_army_units_[static_cast<size_t>(new_army)]
+                                   : armed_overflow_army_units_;
+                const auto oit =
+                    std::lower_bound(old_ab.begin(), old_ab.end(), seq,
+                                     [](const Unit* p, u64 s) { return p->registry_seq() < s; });
+                if (oit != old_ab.end() && *oit == &u) {
+                    old_ab.erase(oit);
+                }
+                const auto nit =
+                    std::lower_bound(new_ab.begin(), new_ab.end(), seq,
+                                     [](const Unit* p, u64 s) { return p->registry_seq() < s; });
+                if (nit == new_ab.end() || *nit != &u) {
+                    new_ab.insert(nit, &u);
+                }
             }
         }
     }
@@ -1481,7 +1521,10 @@ void EntityRegistry::invalidate_unit_indexes() const {
     target_grid_dirty_ = true;
     for (auto& v : army_units_) v.clear();
     overflow_army_units_.clear();
+    for (auto& v : armed_army_units_) v.clear();
+    armed_overflow_army_units_.clear();
     army_units_dirty_ = true;
+    destroyed_this_tick_.clear();
     live_queue_command_refs_.clear();
     live_queue_command_refs_dirty_ = true;
     rally_units_.clear();
@@ -1779,6 +1822,8 @@ void EntityRegistry::ensure_army_units() const {
     if (!army_units_dirty_) return;
     for (auto& v : army_units_) v.clear();
     overflow_army_units_.clear();
+    for (auto& v : armed_army_units_) v.clear();
+    armed_overflow_army_units_.clear();
     army_units_dirty_ = false;
     for (const Slot& slot : unit_order_) {
         if (!slot.entity) continue;
@@ -1786,8 +1831,10 @@ void EntityRegistry::ensure_army_units() const {
         const i32 a = u.army();
         if (a >= 0 && static_cast<size_t>(a) < kIndexedArmies) {
             army_units_[static_cast<size_t>(a)].push_back(&u);
+            if (!u.weapons().empty()) armed_army_units_[static_cast<size_t>(a)].push_back(&u);
         } else {
             overflow_army_units_.push_back(&u);
+            if (!u.weapons().empty()) armed_overflow_army_units_.push_back(&u);
         }
     }
 }
@@ -1799,6 +1846,87 @@ const std::vector<Unit*>& EntityRegistry::army_units(i32 army) const {
         return army_units_[static_cast<size_t>(army)];
     }
     return kEmpty;
+}
+
+const std::vector<Unit*>& EntityRegistry::armed_army_units(i32 army) const {
+    ensure_army_units();
+    static const std::vector<Unit*> kEmpty;
+    if (army >= 0 && static_cast<size_t>(army) < kIndexedArmies) {
+        return armed_army_units_[static_cast<size_t>(army)];
+    }
+    return kEmpty;
+}
+
+const std::vector<Unit*>& EntityRegistry::armed_overflow_army_units() const {
+    ensure_army_units();
+    return armed_overflow_army_units_;
+}
+
+void EntityRegistry::note_unit_armed(Unit& unit) const {
+    if (army_units_dirty_ || !unit.in_registry()) return;
+    const i32 a = unit.army();
+    auto& bucket = (a >= 0 && static_cast<size_t>(a) < kIndexedArmies)
+                       ? armed_army_units_[static_cast<size_t>(a)]
+                       : armed_overflow_army_units_;
+    const u64 seq = unit.registry_seq();
+    const auto it = std::lower_bound(bucket.begin(), bucket.end(), seq,
+                                     [](const Unit* p, u64 s) { return p->registry_seq() < s; });
+    if (it == bucket.end() || *it != &unit) {
+        bucket.insert(it, &unit);
+    }
+}
+
+std::optional<u64> EntityRegistry::unit_cell_order_key(EntityId id) const {
+    if (!grid_initialized_) return std::nullopt;
+    const Entity* e = find(id);
+    if (!e || !e->is_unit()) return std::nullopt;
+    const i32 cx = e->grid_cell_x();
+    const i32 cz = e->grid_cell_z();
+    if (cx < 0 || cz < 0) return std::nullopt;
+    const MohoIdTable::GridSlots* gs = live_by_moho_.find_grid_slots(id.moho());
+    if (!gs || gs->unit == MohoIdTable::kNoSlot) return std::nullopt;
+    return (static_cast<u64>(cell_index(cx, cz)) << 32) | static_cast<u64>(gs->unit);
+}
+
+void EntityRegistry::projectiles_in_radius_into(f32 x, f32 z, f32 radius,
+                                                std::vector<Projectile*>& out) const {
+    out.clear();
+    const f32 r2 = radius * radius;
+    if (!grid_initialized_) {
+        for_each_non_prop([&](Entity& e) {
+            if (!e.is_projectile() || e.destroyed()) return;
+            const f32 dx = e.position().x - x;
+            const f32 dz = e.position().z - z;
+            if (dx * dx + dz * dz <= r2) {
+                out.push_back(static_cast<Projectile*>(&e));
+            }
+        });
+        std::sort(out.begin(), out.end(), [](const Projectile* a, const Projectile* b) {
+            return a->entity_id() < b->entity_id();
+        });
+        return;
+    }
+    i32 cx_min, cz_min, cx_max, cz_max;
+    world_to_cell(x - radius, z - radius, cx_min, cz_min);
+    world_to_cell(x + radius, z + radius, cx_max, cz_max);
+    for (i32 cz = cz_min; cz <= cz_max; ++cz) {
+        for (i32 cx = cx_min; cx <= cx_max; ++cx) {
+            for (const UnitRef& ref : proj_cells_[cell_index(cx, cz)]) {
+                Entity* e = ref.entity;
+                if (e->destroyed()) continue;
+                const f32 dx = e->position().x - x;
+                const f32 dz = e->position().z - z;
+                if (dx * dx + dz * dz <= r2) {
+                    out.push_back(static_cast<Projectile*>(e));
+                }
+            }
+        }
+    }
+    if (out.size() > 1) {
+        std::sort(out.begin(), out.end(), [](const Projectile* a, const Projectile* b) {
+            return a->entity_id() < b->entity_id();
+        });
+    }
 }
 
 i32 EntityRegistry::unit_army(const Unit& u) {

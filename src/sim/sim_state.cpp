@@ -1554,6 +1554,8 @@ ArmyBrain& SimState::add_army(const std::string& name,
     brain->set_index(static_cast<i32>(armies_.size()));
     brain->set_name(name);
     brain->set_nickname(nickname);
+    brain->bind_alliance_epochs(&alliance_epoch_, &target_world_epoch_, &proj_world_epoch_,
+                                &intel_world_epoch_);
     armies_.push_back(std::move(brain));
     generate_army_start(*armies_.back());
     return *armies_.back();
@@ -3154,6 +3156,7 @@ void SimState::end_beat(bool ticked) {
             const Entity* e = entity_registry_.find(id);
             return !e || e->destroyed();
         });
+        entity_registry_.clear_destroyed_this_tick();
         effect_registry_.expire_timed(game_time_);
         effect_registry_.gc([&](IEffect& fx) {
             if (L_ && fx.lua_table_ref() >= 0)
@@ -3502,7 +3505,18 @@ void SimState::tick_armies() {
             }
         }
         SimContext ctx = sim_context();
-        tick_army_weapons(units, ctx);
+        if (index < n && index < EntityRegistry::kIndexedArmies) {
+            const auto& armed = entity_registry_.armed_army_units(static_cast<i32>(index));
+            if (!armed.empty()) {
+                thread_local std::vector<EntityId> armed_ids;
+                armed_ids.clear();
+                armed_ids.reserve(armed.size());
+                for (const Unit* u : armed) armed_ids.push_back(u->entity_id());
+                tick_army_weapons(armed_ids, ctx);
+            }
+        } else {
+            tick_army_weapons(units, ctx);
+        }
         if (path_tables_ && index < n) {
             PROFILE_ZONE("Sim::armies_path_queue");
             i32 budget = path::kArmyPathBudget;
@@ -3522,6 +3536,7 @@ void SimState::tick_army_weapons(const std::vector<EntityId>& units, SimContext&
     constexpr size_t kGrain = 32;
     constexpr size_t kRespecThreshold = 64;
     constexpr u32 kMaxRespecs = 4;
+    constexpr u32 kWeaponQuietBeforeRespec = 16;
 
     const bool pool_available = !force_serial_weapons_ && entity_registry_.grid_initialized() &&
                                 worker_pool().workers() > 0 && units.size() >= kParallelThreshold;
@@ -3544,6 +3559,7 @@ void SimState::tick_army_weapons(const std::vector<EntityId>& units, SimContext&
         u32 plan_cap = 0;
         u32 plan_count = 0;
         u32 owner_epoch = 0;
+        u32 pose_epoch = 0;
         u64 plan_epoch = 0;
     };
     thread_local std::vector<Unit*> resolved_units;
@@ -3569,14 +3585,17 @@ void SimState::tick_army_weapons(const std::vector<EntityId>& units, SimContext&
             continue;
         }
         u32 ready_weapons = 0;
+        const bool has_aim = u->has_aim_manipulator();
         for (const auto& w : u->weapons()) {
-            if (w->enabled && !w->manual_fire && !w->targets_projectiles &&
-                w->target_check_clock == 0) {
+            if (!w->enabled || w->manual_fire) continue;
+            if (w->target_check_clock == 0 ||
+                (w->has_target() && (w->fire_clock <= 1 || has_aim))) {
                 ++ready_weapons;
             }
         }
         if (ready_weapons > 0) {
-            eligible.push_back({idx, u, total_slots, ready_weapons, 0, u->owner_weapon_epoch(), 0});
+            eligible.push_back({idx, u, total_slots, ready_weapons, 0, u->owner_weapon_epoch(),
+                                u->owner_pose_epoch(), 0});
             total_slots += ready_weapons;
         }
     }
@@ -3630,7 +3649,8 @@ void SimState::tick_army_weapons(const std::vector<EntityId>& units, SimContext&
     };
 
     u64 snapshot_epoch = target_world_epoch_;
-    u64 snapshot_alliance = alliance_digest();
+    u64 snapshot_proj_epoch = proj_world_epoch_;
+    u64 snapshot_proj_shooter_epoch = entity_registry_.proj_shooter_epoch();
     speculate_range(0, eligible.size(), snapshot_epoch);
 
     struct PlanResetGuard {
@@ -3640,11 +3660,9 @@ void SimState::tick_army_weapons(const std::vector<EntityId>& units, SimContext&
     PROFILE_ZONE("Sim::armies_weapons_commit");
     size_t elig_cursor = 0;
     u32 respec_count = 0;
+    u32 quiet_since_mutation = 0;
     for (size_t idx = 0; idx < units.size(); ++idx) {
-        if (const u64 cur_alliance = alliance_digest(); cur_alliance != snapshot_alliance) {
-            ++target_world_epoch_;
-            snapshot_alliance = cur_alliance;
-        }
+        const u64 epoch_before = target_world_epoch_;
         Unit* u = nullptr;
         if (target_world_epoch_ == setup_epoch) {
             u = resolved_units[idx];
@@ -3664,8 +3682,9 @@ void SimState::tick_army_weapons(const std::vector<EntityId>& units, SimContext&
 
         // If a prior unit's Lua callback actually mutated targeting world state (unit death,
         // spawn, warp, cloak, alliance, etc. — NOT normal projectile/effect spawns), re-speculate
-        // the remaining eligible slice in parallel.
-        if (target_world_epoch_ != snapshot_epoch && respec_count < kMaxRespecs &&
+        // the remaining eligible slice in parallel once mutations settle for a quiet window.
+        if (target_world_epoch_ != snapshot_epoch &&
+            quiet_since_mutation >= kWeaponQuietBeforeRespec && respec_count < kMaxRespecs &&
             elig_cursor < eligible.size() && eligible[elig_cursor].unit_idx == idx &&
             eligible.size() - elig_cursor >= kRespecThreshold) {
             const size_t remaining = eligible.size() - elig_cursor;
@@ -3679,11 +3698,15 @@ void SimState::tick_army_weapons(const std::vector<EntityId>& units, SimContext&
                     const auto* cu = static_cast<const Unit*>(ce);
                     eligible[j].unit = cu;
                     eligible[j].owner_epoch = cu->owner_weapon_epoch();
+                    eligible[j].pose_epoch = cu->owner_pose_epoch();
                 } else {
                     eligible[j].unit = nullptr;
                 }
             }
             snapshot_epoch = target_world_epoch_;
+            snapshot_proj_epoch = proj_world_epoch_;
+            snapshot_proj_shooter_epoch = entity_registry_.proj_shooter_epoch();
+            quiet_since_mutation = 0;
             ++respec_count;
             speculate_range(elig_cursor, elig_cursor + remaining, snapshot_epoch);
         }
@@ -3691,6 +3714,9 @@ void SimState::tick_army_weapons(const std::vector<EntityId>& units, SimContext&
         Weapon::SpeculativePlan plan{};
         plan.world_epoch = &target_world_epoch_;
         plan.snapshot_world_epoch = snapshot_epoch;
+        plan.proj_epoch = &proj_world_epoch_;
+        plan.snapshot_proj_epoch = snapshot_proj_epoch;
+        plan.snapshot_proj_shooter_epoch = snapshot_proj_shooter_epoch;
         if (elig_cursor < eligible.size() && eligible[elig_cursor].unit_idx == idx) {
             if (target_world_epoch_ == snapshot_epoch &&
                 eligible[elig_cursor].plan_epoch == snapshot_epoch &&
@@ -3698,11 +3724,17 @@ void SimState::tick_army_weapons(const std::vector<EntityId>& units, SimContext&
                 plan.entries = plans_buf.data() + eligible[elig_cursor].plan_offset;
                 plan.count = eligible[elig_cursor].plan_count;
                 plan.snapshot_owner_epoch = eligible[elig_cursor].owner_epoch;
+                plan.snapshot_pose_epoch = eligible[elig_cursor].pose_epoch;
             }
             ++elig_cursor;
         }
         Weapon::set_speculative_plan(&plan);
         u->tick_weapons(ctx);
+        if (target_world_epoch_ == epoch_before) {
+            if (target_world_epoch_ != snapshot_epoch) ++quiet_since_mutation;
+        } else {
+            quiet_since_mutation = 0;
+        }
     }
     Weapon::set_speculative_plan(nullptr);
 }
@@ -3784,7 +3816,6 @@ void SimState::tick_unit_orders() {
             };
 
             u64 snapshot_epoch = target_world_epoch_;
-            u64 snapshot_alliance = alliance_digest();
             speculate_slice(0, eligible.size(), snapshot_epoch);
 
             struct OrderPlanResetGuard {
@@ -3801,11 +3832,6 @@ void SimState::tick_unit_orders() {
                     ++elig_cursor;
                 }
                 if (elig_cursor < eligible.size() && eligible[elig_cursor].seq == seq) {
-                    if (const u64 cur_alliance = alliance_digest();
-                        cur_alliance != snapshot_alliance) {
-                        ++target_world_epoch_;
-                        snapshot_alliance = cur_alliance;
-                    }
                     if (target_world_epoch_ != snapshot_epoch && respec_count < kMaxRespecs &&
                         eligible.size() - elig_cursor >= kRespecThreshold) {
                         thread_local std::vector<Entity*> warm;
@@ -5003,7 +5029,6 @@ void SimState::recon_tick(u32 army) {
     };
 
     u64 snapshot_epoch = intel_world_epoch_;
-    u64 snapshot_alliance = alliance_digest();
     size_t sample_end = 0;
     if (pool_available) {
         sample_range(0, count);
@@ -5091,10 +5116,6 @@ void SimState::recon_tick(u32 army) {
             if (had) {
                 u.set_recon_held_stamp(held_stamp);
                 fire(id, was, now);
-                if (const u64 cur_alliance = alliance_digest(); cur_alliance != snapshot_alliance) {
-                    ++intel_world_epoch_;
-                    snapshot_alliance = cur_alliance;
-                }
             }
         } else {
             const EntityVisSnapshot now{(now_bits & kReconLOS) != 0, (now_bits & kReconRadar) != 0,
@@ -5112,10 +5133,6 @@ void SimState::recon_tick(u32 army) {
             }
             if (had) {
                 fire(id, was, now);
-                if (const u64 cur_alliance = alliance_digest(); cur_alliance != snapshot_alliance) {
-                    ++intel_world_epoch_;
-                    snapshot_alliance = cur_alliance;
-                }
             }
         }
         if (intel_world_epoch_ == epoch_before) {
