@@ -169,6 +169,10 @@ public:
     /// ids alone.
     std::array<u32, 16> family_counts() const;
 
+    /// Monotonic counter incremented on every unregister_entity() / clear(), allowing
+    /// loops that hold Entity* across callbacks to skip redundant find(id) checks.
+    u64 destroy_epoch() const noexcept { return destroy_epoch_; }
+
     /// Free the entities unregistered since the last call. An unregistered
     /// entity leaves every lookup immediately but its memory lives until
     /// here: scripts routinely destroy a unit from inside one of its own
@@ -851,6 +855,7 @@ private:
     std::deque<EntityId> deletion_queue_;
     std::vector<EntityId> walk_;
     UnregisterHook unregister_hook_;
+    u64 destroy_epoch_ = 0;
 
     SimRandom default_random_;
     SimRandom* sim_random_ = &default_random_;

@@ -1225,10 +1225,27 @@ private:
     struct Followed {
         EntityId id{};
         EntityId parent{};
+        Entity* e_ptr = nullptr;
+        const Entity* parent_ptr = nullptr;
         Vector3 at;
         Quaternion facing;
     };
     std::vector<Followed> followed_;
+    u64 follow_destroy_epoch_ = 0;
+    struct FollowCache {
+        EntityId parent_id{};
+        const BoneData* parent_bones = nullptr;
+        const BoneData* child_bones = nullptr;
+        i32 parent_bone = -1;
+        i32 attached_bone = -1;
+        u32 parent_pose_serial = 0;
+        Vector3 parent_offset{};
+        Vector3 parent_pos{};
+        Quaternion parent_rot{};
+        Vector3 out_pos{};
+        Quaternion out_rot{};
+    };
+    std::unordered_map<EntityId, FollowCache> follow_cache_;
     /// Ground units that overlap are pushed apart (M203b): an idle unit
     /// makes way for a moving one, otherwise the smaller gives more, and a
     /// held one (SetImmobile) doesn't move. Submerged units meet only each

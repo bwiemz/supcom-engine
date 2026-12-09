@@ -457,7 +457,8 @@ void StateIO::save(StateWriter& w, const SimState& sim) {
     save(w, sim.entity_registry_);
     // bounded_props_: made again from the props, in id order, as Moho's load
     save(w, sim.thread_manager_);
-    // blueprint_store_: the host's; projectile_info_: a cache; followed_: the entity walk's own
+    // blueprint_store_: the host's; projectile_info_: a cache; followed_, follow_destroy_epoch_,
+    // follow_cache_: the entity walk's own transient follow cache (cleared on load)
     w.ids(sim.ferry_beacons_);
     // checksum_trace_header_: the host's; beat_checksum_, beat_checksum_beat_,
     // beat_checksum_valid_: a memo
@@ -690,6 +691,8 @@ void StateIO::load(StateReader& r, SimState& sim) {
     clear_projectile_physics_cache();
     sim.prepare_move_cache_.clear();
     load(r, sim.entity_registry_, sim);
+    sim.follow_cache_.clear();
+    sim.follow_destroy_epoch_ = 0;
     sim.bounded_props_.clear();
     sim.entity_registry_.for_each([&](Entity& e) {
         if (!e.is_prop()) {

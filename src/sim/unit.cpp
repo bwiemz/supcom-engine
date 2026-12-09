@@ -155,11 +155,6 @@ const std::string& Unit::vert_event() const {
 }
 
 void Unit::add_weapon(std::unique_ptr<Weapon> w) {
-    if (can_defer_pose_) {
-        ensure_pose();
-        can_defer_pose_ = false;
-        pose_affected_mask_ = ~u64{0};
-    }
     weapons_.push_back(std::move(w));
     ++owner_weapon_epoch_;
 }
@@ -1704,6 +1699,37 @@ void Unit::take_step(f64 dt, SimContext& ctx) {
     }
     if (stun_ticks_ > 0) {
         --stun_ticks_;
+    }
+    // W7-S1 stationary structure fast path: idle unattached non-mobile finished structures with no
+    // velocity, pending surface collision, raised platforms, fuel, dive, or motion fx skip the
+    // full motion/hover/collision pipeline while preserving exact Moho state and callbacks.
+    if (!is_mobile() && !can_fly() && !is_air_unit() && !is_being_built_ && !immobile_ &&
+        stun_ticks_ == 0 && !surface_collision_ && !motion_fx_ &&
+        (!structure_cold_ || structure_cold_->raised_platform_candidates.empty()) &&
+        fuel_ratio_ < 0.0f && vert_motion_ == VertMotion::None && !navigator_.busy() &&
+        !air_flight_ && !pushed_ && !is_hover() && drive_.turn_rate == 0.0f &&
+        drive_.turn_degrees == 0.0f && !slaved_turning_ && !turned_in_place_ &&
+        motion_horz_ == MotionHorz::Stopped && motion_turn_ == MotionTurn::Straight &&
+        motion_turn_next_ == MotionTurn::Straight && attack_facing_.x == 0.0f &&
+        attack_facing_.y == 0.0f && attack_facing_.z == 0.0f && motion_velocity_.x == 0.0f &&
+        motion_velocity_.y == 0.0f && motion_velocity_.z == 0.0f && tick_velocity_.x == 0.0f &&
+        tick_velocity_.y == 0.0f && tick_velocity_.z == 0.0f) {
+        drove_ = false;
+        common_move_ = (ctx.sim && ctx.sim->moho_pathing()) ? CommonMove::Stood : CommonMove::None;
+        target_speed_ = 0;
+        motion_accel_ = {};
+        ground_speed_ = 0;
+        if (ctx.sim) {
+            ctx.sim->step_economy_events(*this);
+            if (!in_registry()) {
+                return;
+            }
+        }
+        tick_manipulators(static_cast<f32>(dt), ctx.L);
+        if (in_registry()) {
+            tick_upkeep(dt, ctx);
+        }
+        return;
     }
     drove_ = false;
     common_move_ = CommonMove::None;
@@ -5517,20 +5543,26 @@ Manipulator* Unit::add_manipulator(std::unique_ptr<Manipulator> m) {
     manipulators_.push_back(std::move(m));
     rebuild_manipulator_flags();
     pose_order_dirty_ = true;
-    pose_dirty_ = true;
+    pose_state_.store(kPoseDirty, std::memory_order_release);
     return raw;
 }
 
 void Unit::on_bone_data_changed() {
     rebuild_manipulator_flags();
+    pose_order_dirty_ = true;
+    pose_state_.store(kPoseDirty, std::memory_order_release);
 }
 
 void Unit::rebuild_manipulator_flags() {
     ++manipulator_version_;
+    // W7-S1 integration hookup: flip to true at Wave 7 merge once Branch C's manipulator.cpp
+    // AnimManipulator ensure_pose() hooks land.
+    static constexpr bool kDeferAnimManipulator = false;
     has_builder_arm_ = false;
     has_collision_detector_ = false;
     has_slaver_ = false;
     has_aim_manipulator_ = false;
+    has_anim_manipulator_ = false;
     has_always_active_pose_ = false;
     bool has_non_simple_pose = false;
     u64 direct_mask = 0;
@@ -5552,26 +5584,27 @@ void Unit::rebuild_manipulator_flags() {
         case Manipulator::Kind::Slaver: has_slaver_ = true; break;
         case Manipulator::Kind::BoneEntity:
         case Manipulator::Kind::Thrust:
-            if (m->enabled()) {
-                has_always_active_pose_ = true;
-            }
+            has_always_active_pose_ = true;
             break;
         case Manipulator::Kind::Rotate:
-        case Manipulator::Kind::Slide:
-            if (m->enabled()) {
-                const i32 bi = m->bone_index();
-                if (bi >= 0 && bi < 64) {
-                    direct_mask |= (u64{1} << bi);
-                } else if (bi >= 64) {
-                    has_non_simple_pose = true;
-                }
+        case Manipulator::Kind::Slide: {
+            const i32 bi = m->bone_index();
+            if (bi >= 0 && bi < 64) {
+                direct_mask |= (u64{1} << bi);
+            } else if (bi >= 64) {
+                has_non_simple_pose = true;
+            }
+            break;
+        }
+        case Manipulator::Kind::Anim:
+            has_anim_manipulator_ = true;
+            if constexpr (!kDeferAnimManipulator) {
+                has_non_simple_pose = true;
             }
             break;
         case Manipulator::Kind::FootPlant: break;
         default:
-            if (m->enabled()) {
-                has_non_simple_pose = true;
-            }
+            has_non_simple_pose = true;
             break;
         }
     }
@@ -5579,26 +5612,19 @@ void Unit::rebuild_manipulator_flags() {
     can_defer_pose_ = false;
     pose_affected_mask_ = ~u64{0};
     if (!has_builder_arm_ && !has_collision_detector_ && !has_always_active_pose_ && !has_slaver_ &&
-        !has_aim_manipulator_ && !has_non_simple_pose && weapons_.empty() && children().empty() &&
-        bd && bd->bones.size() <= 64) {
-        u64 affected = direct_mask;
-        for (size_t i = 0; i < bd->bones.size(); ++i) {
-            const i32 p = bd->bones[i].parent_index;
-            if (p >= 0 && static_cast<size_t>(p) < i && ((affected >> p) & 1ull) != 0) {
-                affected |= (u64{1} << i);
+        !has_non_simple_pose && bd) {
+        can_defer_pose_ = true;
+        if (!has_aim_manipulator_ && !has_anim_manipulator_ && bd->bones.size() <= 64) {
+            u64 affected = direct_mask;
+            for (size_t i = 0; i < bd->bones.size(); ++i) {
+                const i32 p = bd->bones[i].parent_index;
+                if (p >= 0 && static_cast<size_t>(p) < i && ((affected >> p) & 1ull) != 0) {
+                    affected |= (u64{1} << i);
+                }
             }
-        }
-        bool touches_target = false;
-        for (const i32 tb : bd->target_bones) {
-            if (tb >= 0 && static_cast<size_t>(tb) < bd->bones.size() &&
-                ((affected >> tb) & 1ull) != 0) {
-                touches_target = true;
-                break;
-            }
-        }
-        if (!touches_target) {
-            can_defer_pose_ = true;
             pose_affected_mask_ = affected;
+        } else {
+            pose_affected_mask_ = ~u64{0};
         }
     }
 }
@@ -5627,7 +5653,7 @@ void Unit::release_manipulators(lua_State* L) {
     pose_order_.clear();
     rebuild_manipulator_flags();
     pose_order_dirty_ = true;
-    pose_dirty_ = true;
+    pose_state_.store(kPoseDirty, std::memory_order_release);
 }
 
 void Unit::release_weapon_scripts(lua_State* L, bool run_on_destroy) {
@@ -5679,7 +5705,7 @@ void Unit::remove_manipulator(Manipulator* m) {
             }
             rebuild_manipulator_flags();
             pose_order_dirty_ = true;
-            pose_dirty_ = true;
+            pose_state_.store(kPoseDirty, std::memory_order_release);
             return;
         }
     }
@@ -5787,16 +5813,38 @@ void wake_waiting_thread(Manipulator& m, lua_State* L) {
 
 void Unit::tick_manipulators(f32 dt, lua_State* L) {
     if (manipulators_.empty()) {
-        if (!pose_.empty()) pose_.clear();
+        if (!pose_.empty()) {
+            pose_.clear();
+            ++pose_serial_;
+        }
         pose_order_.clear();
-        pose_dirty_ = false;
         pose_order_dirty_ = false;
         pose_bone_data_ = bone_data();
+        pose_state_.store(kPoseClean, std::memory_order_release);
         return;
+    }
+
+    // If any enabled AimManipulator is actively tracking a target while pose was deferred from
+    // the previous tick, materialize the exact T-1 pose BEFORE any manipulator ticks this tick,
+    // and suppress mid-loop re-materialization so later manipulators in the same tick see the
+    // exact T-1 pose (matching Moho's post-tick UpdatePose timing).
+    bool suppress_mid_tick_pose = false;
+    if (can_defer_pose_ && has_aim_manipulator_) {
+        for (const auto& m : manipulators_) {
+            if (!m->is_destroyed() && m->kind() == Manipulator::Kind::Aim && m->enabled()) {
+                const auto* aim = static_cast<const AimManipulator*>(m.get());
+                if (!aim->builder_arm() && aim->has_target()) {
+                    ensure_pose();
+                    suppress_mid_tick_pose = true;
+                    break;
+                }
+            }
+        }
     }
 
     // By index: a tick may wake script threads, and nothing here may assume
     // the vector is left untouched.
+    in_manipulator_tick_ = suppress_mid_tick_pose;
     for (size_t i = 0; i < manipulators_.size(); ++i) {
         Manipulator* m = manipulators_[i].get();
         if (m->is_destroyed() || !(m->enabled() || aims_straight_while_disabled(*m))) continue;
@@ -5805,6 +5853,7 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
             wake_waiting_thread(*m, L);
         }
     }
+    in_manipulator_tick_ = false;
     // Free destroyed manipulators, detaching their Lua tables first.
     bool any_destroyed = false;
     for (auto& m : manipulators_) {
@@ -5822,9 +5871,9 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
         }
         rebuild_manipulator_flags();
         pose_order_dirty_ = true;
-        pose_dirty_ = true;
+        pose_state_.store(kPoseDirty, std::memory_order_release);
     }
-    if (!can_defer_pose_ || !weapons_.empty() || !children().empty()) {
+    if (!can_defer_pose_) {
         update_pose();
     }
     // Moho's CBuilderArmManipulator turns in the pose being built, and tells
@@ -5939,28 +5988,62 @@ void Unit::check_collision_detectors(lua_State* L) {
 }
 
 bool Unit::bone_affected_by_deferred_pose(i32 bone) const {
-    if (!can_defer_pose_) return true;
+    if (!can_defer_pose_ || has_anim_manipulator_ || has_aim_manipulator_) return true;
     if (bone < 0 || bone >= 64) return true;
     return ((pose_affected_mask_ >> bone) & 1ull) != 0;
 }
 
 void Unit::ensure_pose() const {
-    if (can_defer_pose_ && (pose_dirty_ || pose_order_dirty_ || pose_bone_data_ != bone_data())) {
-        update_pose();
+    if (!can_defer_pose_) return;
+    u8 st = pose_state_.load(std::memory_order_acquire);
+    if (st == kPoseClean) return;
+    for (;;) {
+        if (st == kPoseDirty) {
+            if (pose_state_.compare_exchange_strong(st, kPoseComputing, std::memory_order_acq_rel,
+                                                    std::memory_order_acquire)) {
+                update_pose_locked();
+                pose_state_.store(kPoseClean, std::memory_order_release);
+                return;
+            }
+        } else if (st == kPoseComputing) {
+            st = pose_state_.load(std::memory_order_acquire);
+        } else {
+            return;
+        }
     }
 }
 
 void Unit::update_pose() const {
+    const bool dirty = pose_state_.load(std::memory_order_acquire) != kPoseClean;
     const BoneData* bd = bone_data();
     if (!bd || manipulators_.empty()) {
-        pose_.clear();
+        if (!pose_.empty()) {
+            pose_.clear();
+            ++pose_serial_;
+        }
         pose_order_.clear();
-        pose_dirty_ = false;
         pose_order_dirty_ = false;
         pose_bone_data_ = bd;
+        pose_state_.store(kPoseClean, std::memory_order_release);
         return;
     }
-    if (!pose_dirty_ && !pose_order_dirty_ && !has_always_active_pose_ && pose_bone_data_ == bd) {
+    if (!dirty && !pose_order_dirty_ && !has_always_active_pose_ && pose_bone_data_ == bd) {
+        return;
+    }
+    update_pose_locked();
+    pose_state_.store(kPoseClean, std::memory_order_release);
+}
+
+void Unit::update_pose_locked() const {
+    const BoneData* bd = bone_data();
+    if (!bd || manipulators_.empty()) {
+        if (!pose_.empty()) {
+            pose_.clear();
+            ++pose_serial_;
+        }
+        pose_order_.clear();
+        pose_order_dirty_ = false;
+        pose_bone_data_ = bd;
         return;
     }
     const size_t count = bd->bones.size();
@@ -5985,10 +6068,12 @@ void Unit::update_pose() const {
                          });
         pose_order_dirty_ = false;
     }
-    pose_dirty_ = false;
     pose_bone_data_ = bd;
     if (order.empty() && !has_slaver_) {
-        pose_.clear();
+        if (!pose_.empty()) {
+            pose_.clear();
+            ++pose_serial_;
+        }
         return;
     }
     PoseLocals& locals = pose_locals_;
@@ -6006,7 +6091,10 @@ void Unit::update_pose() const {
         }
     }
     if (!locals.changed) {
-        pose_.clear(); // the bind pose
+        if (!pose_.empty()) {
+            pose_.clear(); // the bind pose
+            ++pose_serial_;
+        }
         return;
     }
     // Bones are stored parents first (see the SCM parser).
@@ -6017,6 +6105,7 @@ void Unit::update_pose() const {
                        ? locals.local[i]
                        : pose_compose(pose_[static_cast<size_t>(parent)], locals.local[i]);
     }
+    ++pose_serial_;
 }
 
 u32 Unit::append_skinning_matrices(std::vector<std::array<f32, 16>>& out) const {
@@ -6064,7 +6153,8 @@ u32 Unit::animated_bone_count() const {
 BonePose Unit::bone_pose(i32 bone) const {
     const BoneData* bd = bone_data();
     if (!bd || !bd->is_valid(bone)) return {};
-    if (can_defer_pose_ && (pose_dirty_ || pose_order_dirty_ || pose_bone_data_ != bd)) {
+    if (can_defer_pose_ && !in_manipulator_tick_ &&
+        pose_state_.load(std::memory_order_acquire) != kPoseClean) {
         if (bone_affected_by_deferred_pose(bone)) {
             ensure_pose();
         } else {
@@ -6114,7 +6204,8 @@ BonePose Unit::bone_world_transform(i32 bone) const {
 
 BonePose Unit::posed_bone(const BoneData& bd, i32 bone) const {
     bool use_posed = true;
-    if (can_defer_pose_ && (pose_dirty_ || pose_order_dirty_ || pose_bone_data_ != &bd)) {
+    if (can_defer_pose_ && !in_manipulator_tick_ &&
+        pose_state_.load(std::memory_order_acquire) != kPoseClean) {
         if (bone_affected_by_deferred_pose(bone)) {
             ensure_pose();
         } else {
@@ -6534,7 +6625,7 @@ void Unit::destroy_all_manipulators() {
     pose_order_.clear();
     rebuild_manipulator_flags();
     pose_order_dirty_ = true;
-    pose_dirty_ = true;
+    pose_state_.store(kPoseDirty, std::memory_order_release);
 }
 
 } // namespace osc::sim

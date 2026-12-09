@@ -1481,15 +1481,17 @@ void StateIO::save(StateWriter& w, const Unit& u) {
             w.u32v(p.pass);
         }
     }
+    u.ensure_pose();
     w.size(u.manipulators_.size());
     for (const auto& m : u.manipulators_) save(w, *m);
     save_poses(w, u.pose_);
     save_poses(w, u.pose_locals_.local);
     save_bytes(w, u.pose_locals_.model_space);
-    // pose_order_, pose_locals_.changed, pose_bone_data_, pose_dirty_, pose_order_dirty_,
-    // has_builder_arm_, has_collision_detector_, has_slaver_, has_aim_manipulator_,
-    // has_always_active_pose_, painted_enabled_mask_, can_defer_pose_, owner_weapon_epoch_,
-    // manipulator_version_, pose_affected_mask_, recon_vis_:
+    // pose_order_, pose_locals_.changed, pose_bone_data_, pose_state_, pose_order_dirty_,
+    // pose_serial_, has_builder_arm_, has_collision_detector_, has_slaver_, has_aim_manipulator_,
+    // has_anim_manipulator_, has_always_active_pose_, painted_enabled_mask_, can_defer_pose_,
+    // in_manipulator_tick_, owner_weapon_epoch_, manipulator_version_, pose_affected_mask_,
+    // recon_vis_:
     // update_pose's scratch and manipulator/intel/recon transient caches rebuilt on load.
     w.ids(u.cargo_ids());
     w.i32v(u.storage_slots_);
@@ -2158,7 +2160,8 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.pose_order_.clear();
     u.rebuild_manipulator_flags();
     u.pose_order_dirty_ = true;
-    u.pose_dirty_ = true;
+    u.pose_state_.store(Unit::kPoseDirty, std::memory_order_release);
+    u.pose_serial_ = 1;
     u.pose_bone_data_ = nullptr;
     {
         auto cargo = r.ids();
@@ -2546,7 +2549,7 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     // rally_units_, rally_units_dirty_, pending_kill_cleanup_, pending_kill_cleanup_dirty_,
     // storage_units_, storage_units_dirty_, jammer_units_, jammer_units_dirty_,
     // dirty_blips_, gone_recon_entities_, dirty_coords_, dirty_coords_batch_,
-    // dirty_coords_all_, dirty_coords_has_dead_)
+    // dirty_coords_all_, dirty_coords_has_dead_, destroy_epoch_)
     // and Unit's transient index / recon mask caches (intel_dirty_, recon_held_stamp_,
     // recon_any_mask_, recon_omni_mask_, los_ever_mask_, target_grid_cell_, target_grid_slot_,
     // target_grid_army_slot_, in_storage_index_)

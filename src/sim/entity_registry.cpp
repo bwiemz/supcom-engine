@@ -546,6 +546,7 @@ void EntityRegistry::unregister_entity(EntityId id) {
         dirty_coords_has_dead_ = true;
     }
     entity->set_registry(nullptr);
+    ++destroy_epoch_;
     Entity& ref = *entity;
     graveyard_.push_back(std::move(entity)); // freed by collect_garbage()
     if (unregister_hook_) unregister_hook_(ref);

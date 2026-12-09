@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <deque>
 #include <memory>
@@ -2394,9 +2395,13 @@ public:
     }
 
     // Animated bone matrices (computed lazily on demand / snapshot capture from pose_)
-    /// Materialize any deferred bone pose updates. Must only be called on SimThread or on
-    /// disjoint Unit instances (e.g. inside Capture::entities strictly before Capture::effects).
+    /// Lock-free universal deferred-pose materialization (thread-safe for concurrent readers).
     void ensure_pose() const;
+    u32 pose_serial() const { return pose_serial_; }
+    bool is_bone_pose_dirty(i32 bone) const {
+        return can_defer_pose_ && pose_state_.load(std::memory_order_acquire) != kPoseClean &&
+               bone_affected_by_deferred_pose(bone);
+    }
     const std::vector<BonePose>& pose() const {
         ensure_pose();
         return pose_;
@@ -2416,12 +2421,13 @@ public:
     void remove_manipulator(Manipulator* m);
     void tick_manipulators(f32 dt, lua_State* L);
     void mark_pose_dirty() {
-        pose_dirty_ = true;
+        pose_state_.store(kPoseDirty, std::memory_order_release);
         ++owner_weapon_epoch_;
         if (layer_.kind() == UnitLayer::Seabed) note_target_world_changed();
     }
     void mark_pose_order_dirty() {
         pose_order_dirty_ = true;
+        pose_state_.store(kPoseDirty, std::memory_order_release);
         ++owner_weapon_epoch_;
     }
     void rebuild_manipulator_flags();
@@ -3129,6 +3135,7 @@ private:
     /// lean into a dive and its rock (add_recoil_impulse).
     Vector3 dive_lean_normal(f32 diving_speed);
     void update_pose() const;
+    void update_pose_locked() const;
     /// CAniPoseBone::GetCompositeTransform: a bone composed down from our transform.
     BonePose posed_bone(const BoneData& bd, i32 bone) const;
     BonePose posed_bone_impl(const BoneData& bd, i32 bone, bool use_posed) const;
@@ -3628,14 +3635,20 @@ private:
     bool has_painted_intel_ = false;
     u8 painted_enabled_mask_ = 0;
     bool intel_dirty_ = true;
-    mutable bool pose_dirty_ = true;
+    static constexpr u8 kPoseClean = 0;
+    static constexpr u8 kPoseDirty = 1;
+    static constexpr u8 kPoseComputing = 2;
+    mutable std::atomic<u8> pose_state_{kPoseDirty};
     mutable bool pose_order_dirty_ = true;
     bool has_builder_arm_ = false;
     bool has_collision_detector_ = false;
     bool has_slaver_ = false;
     bool has_aim_manipulator_ = false;
+    bool has_anim_manipulator_ = false;
     bool has_always_active_pose_ = false;
     bool can_defer_pose_ = false;
+    bool in_manipulator_tick_ = false;
+    mutable u32 pose_serial_ = 1;
     u32 owner_weapon_epoch_ = 1;
     u32 manipulator_version_ = 1;
     u64 pose_affected_mask_ = ~u64{0};
