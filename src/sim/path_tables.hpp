@@ -117,6 +117,9 @@ public:
     /// Strictly read-only `map_caps()` lookup; falls back to stateless `map_caps()` on miss.
     u8 lookup(const blueprints::Footprint& fp, const map::Terrain& terrain, i32 x0,
               i32 z0) const noexcept;
+    /// Strictly read-only `footprint_fits` at world `(wx, wz)` routed through this cache.
+    u8 footprint_fits_at(const blueprints::Footprint& fp, const map::Terrain& terrain,
+                         const OccupancyGrid& grid, f32 wx, f32 wz) const noexcept;
 
     u64 terrain_stamp() const noexcept { return terrain_stamp_; }
     size_t entry_count() const noexcept { return entries_.size(); }

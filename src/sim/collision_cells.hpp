@@ -107,37 +107,10 @@ private:
         u32 ent_next = kNil; ///< next node belonging to the same Entity
     };
 
-    /// Open-addressed Entity* -> head of entity's node chain for O(1) unlink/relink even
-    /// when hundreds of units stack in one 4x4 cell. Never iterated during queries.
-    struct EntityIndex {
-        struct Slot {
-            const Entity* key = nullptr;
-            u32 first_node = kNil;
-        };
-        static const Entity* tombstone() {
-            alignas(16) static constexpr unsigned char kSentinel = 0;
-            return reinterpret_cast<const Entity*>(&kSentinel);
-        }
-
-        std::vector<Slot> slots;
-        u32 count = 0;
-        u32 used = 0;
-
-        void clear() {
-            slots.clear();
-            count = 0;
-            used = 0;
-        }
-        void set(const Entity* key, u32 first_node);
-        u32 take(const Entity* key);
-        void rehash(size_t new_cap);
-    };
-
     struct BucketPool {
         std::vector<u32> head;
         std::vector<Node> nodes;
         u32 free_head = kNil;
-        EntityIndex by_entity;
         std::vector<const Entity*> unindexed;
 
         void init(size_t cells);

@@ -25,10 +25,26 @@ OccupancyRect footprint_rect(const blueprints::Footprint& fp, f32 wx, f32 wz) {
     return {x0, z0, x0 + fp.size_x, z0 + fp.size_z};
 }
 
+namespace {
+
+/// The bits of word `word` (cells 64 * word .. 64 * word + 63 of a row) that lie in [lo, hi).
+/// Every shift stays below 64.
+constexpr u64 row_word_mask(i32 lo, i32 hi, i32 word) {
+    const i32 base = word * 64;
+    const i32 a = std::clamp(lo - base, 0, 64);
+    const i32 b = std::clamp(hi - base, 0, 64);
+    if (a >= b) return 0;
+    const u64 below_b = b == 64 ? ~0ull : (1ull << static_cast<u32>(b)) - 1ull;
+    return below_b & (~0ull << static_cast<u32>(a));
+}
+
+} // namespace
+
 OccupancyGrid::OccupancyGrid(u32 width, u32 height)
-    : width_(width), height_(height), ground_(static_cast<size_t>(width) * height, 0),
-      water_(static_cast<size_t>(width) * height, 0),
-      reserved_(static_cast<size_t>(width) * height, 0) {}
+    : width_(width), height_(height), words_per_row_((width + 63u) / 64u),
+      ground_(static_cast<size_t>(words_per_row_) * height, 0),
+      water_(static_cast<size_t>(words_per_row_) * height, 0),
+      reserved_(static_cast<size_t>(words_per_row_) * height, 0) {}
 
 bool OccupancyGrid::reserved_any(const OccupancyRect& r, const OccupancyRect& own) const {
     // Moho's IsRectOccupied reads the bits within the map only.
@@ -36,26 +52,31 @@ bool OccupancyGrid::reserved_any(const OccupancyRect& r, const OccupancyRect& ow
     const i32 z0 = std::max(r.z0, 0);
     const i32 x1 = std::min(r.x1, static_cast<i32>(width_));
     const i32 z1 = std::min(r.z1, static_cast<i32>(height_));
+    if (x0 >= x1) return false;
+    const i32 w0 = x0 >> 6;
+    const i32 w1 = (x1 - 1) >> 6;
     for (i32 z = z0; z < z1; ++z) {
-        for (i32 x = x0; x < x1; ++x) {
-            if (x >= own.x0 && x < own.x1 && z >= own.z0 && z < own.z1) {
-                continue;
-            }
-            if (reserved_[static_cast<size_t>(z) * width_ + static_cast<size_t>(x)] != 0) {
-                return true;
-            }
+        const bool own_row = z >= own.z0 && z < own.z1;
+        const u64* row = reserved_.data() + static_cast<size_t>(z) * words_per_row_;
+        for (i32 w = w0; w <= w1; ++w) {
+            u64 mask = row_word_mask(x0, x1, w);
+            if (own_row) mask &= ~row_word_mask(own.x0, own.x1, w);
+            if ((row[w] & mask) != 0) return true;
         }
     }
     return false;
 }
 
-bool OccupancyGrid::any(const std::vector<u8>& cells, const OccupancyRect& r) const {
+bool OccupancyGrid::any(const std::vector<u64>& cells, const OccupancyRect& r) const {
     if (r.x0 < 0 || r.z0 < 0 || r.x1 > static_cast<i32>(width_) || r.z1 > static_cast<i32>(height_))
         return true;
+    if (r.x0 >= r.x1) return false;
+    const i32 w0 = r.x0 >> 6;
+    const i32 w1 = (r.x1 - 1) >> 6;
     for (i32 z = r.z0; z < r.z1; ++z) {
-        const size_t row = static_cast<size_t>(z) * width_;
-        for (i32 x = r.x0; x < r.x1; ++x)
-            if (cells[row + static_cast<size_t>(x)] != 0) return true;
+        const u64* row = cells.data() + static_cast<size_t>(z) * words_per_row_;
+        for (i32 w = w0; w <= w1; ++w)
+            if ((row[w] & row_word_mask(r.x0, r.x1, w)) != 0) return true;
     }
     return false;
 }
@@ -65,14 +86,20 @@ u64 OccupancyGrid::next_stamp() {
     return ++next;
 }
 
-void OccupancyGrid::set(std::vector<u8>& cells, const OccupancyRect& r, bool occupied) {
+void OccupancyGrid::set(std::vector<u64>& cells, const OccupancyRect& r, bool occupied) {
     const i32 x0 = std::max(r.x0, 0);
     const i32 z0 = std::max(r.z0, 0);
     const i32 x1 = std::min(r.x1, static_cast<i32>(width_));
     const i32 z1 = std::min(r.z1, static_cast<i32>(height_));
+    if (x0 >= x1) return;
+    const i32 w0 = x0 >> 6;
+    const i32 w1 = (x1 - 1) >> 6;
     for (i32 z = z0; z < z1; ++z) {
-        const size_t row = static_cast<size_t>(z) * width_;
-        for (i32 x = x0; x < x1; ++x) cells[row + static_cast<size_t>(x)] = occupied ? 1 : 0;
+        u64* row = cells.data() + static_cast<size_t>(z) * words_per_row_;
+        for (i32 w = w0; w <= w1; ++w) {
+            const u64 mask = row_word_mask(x0, x1, w);
+            row[w] = occupied ? (row[w] | mask) : (row[w] & ~mask);
+        }
     }
 }
 

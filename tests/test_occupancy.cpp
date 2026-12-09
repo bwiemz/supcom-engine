@@ -907,3 +907,108 @@ TEST_CASE("Terrain 1x1 map_caps LUT and fused multi-cell map_caps match direct c
     REQUIRE(np2.flatten(10, 10, 3, 3, 7.25f));
     verify_all(np2);
 }
+
+TEST_CASE("Bit-packed OccupancyGrid matches byte reference across narrow, word-boundary, and wide "
+          "widths",
+          "[occupancy]") {
+    for (const osc::u32 width : {1u, 7u, 63u, 64u, 65u, 128u, 129u, 257u}) {
+        const osc::u32 height = 10u;
+        INFO("width=" << width);
+        OccupancyGrid grid(width, height);
+        std::vector<u8> ref_g(static_cast<size_t>(width) * height, 0);
+        std::vector<u8> ref_w(static_cast<size_t>(width) * height, 0);
+        std::vector<u8> ref_r(static_cast<size_t>(width) * height, 0);
+
+        const auto ref_set = [&](std::vector<u8>& buf, const OccupancyRect& r, bool on) {
+            const osc::i32 x0 = std::max(r.x0, 0);
+            const osc::i32 z0 = std::max(r.z0, 0);
+            const osc::i32 x1 = std::min(r.x1, static_cast<osc::i32>(width));
+            const osc::i32 z1 = std::min(r.z1, static_cast<osc::i32>(height));
+            for (osc::i32 z = z0; z < z1; ++z)
+                for (osc::i32 x = x0; x < x1; ++x)
+                    buf[static_cast<size_t>(z) * width + static_cast<size_t>(x)] = on ? 1 : 0;
+        };
+        const auto ref_any = [&](const std::vector<u8>& buf, const OccupancyRect& r) {
+            if (r.x0 < 0 || r.z0 < 0 || r.x1 > static_cast<osc::i32>(width) ||
+                r.z1 > static_cast<osc::i32>(height))
+                return true;
+            for (osc::i32 z = r.z0; z < r.z1; ++z)
+                for (osc::i32 x = r.x0; x < r.x1; ++x)
+                    if (buf[static_cast<size_t>(z) * width + static_cast<size_t>(x)] != 0)
+                        return true;
+            return false;
+        };
+        const auto ref_res = [&](const OccupancyRect& r, const OccupancyRect& own) {
+            const osc::i32 x0 = std::max(r.x0, 0);
+            const osc::i32 z0 = std::max(r.z0, 0);
+            const osc::i32 x1 = std::min(r.x1, static_cast<osc::i32>(width));
+            const osc::i32 z1 = std::min(r.z1, static_cast<osc::i32>(height));
+            for (osc::i32 z = z0; z < z1; ++z) {
+                for (osc::i32 x = x0; x < x1; ++x) {
+                    if (x >= own.x0 && x < own.x1 && z >= own.z0 && z < own.z1) continue;
+                    if (ref_r[static_cast<size_t>(z) * width + static_cast<size_t>(x)] != 0)
+                        return true;
+                }
+            }
+            return false;
+        };
+
+        const std::vector<OccupancyRect> ops = {
+            {0, 0, 1, 1},
+            {static_cast<osc::i32>(width) - 1, 1, static_cast<osc::i32>(width), 2},
+            {0, 2, static_cast<osc::i32>(width), 3},
+            {60, 3, 68, 5},
+            {63, 4, 65, 6},
+            {64, 5, 128, 7},
+            {10, 6, 150, 8},
+            {-2, 7, 3, 9},
+            {static_cast<osc::i32>(width) - 2, 8, static_cast<osc::i32>(width) + 3, 10},
+        };
+        for (size_t i = 0; i < ops.size(); ++i) {
+            const u8 caps =
+                (i % 3 == 0) ? oc::kLand : (i % 3 == 1 ? oc::kWater : (oc::kLand | oc::kWater));
+            grid.fill(caps, ops[i], true);
+            if ((caps & oc::kLand) != 0) ref_set(ref_g, ops[i], true);
+            if ((caps & oc::kWater) != 0) ref_set(ref_w, ops[i], true);
+            grid.reserve(ops[i], true);
+            ref_set(ref_r, ops[i], true);
+        }
+        // Clear a straddling sub-rect across word boundary.
+        const OccupancyRect clear_r{62, 2, 66, 7};
+        grid.fill(oc::kLand | oc::kWater, clear_r, false);
+        ref_set(ref_g, clear_r, false);
+        ref_set(ref_w, clear_r, false);
+        grid.reserve(clear_r, false);
+        ref_set(ref_r, clear_r, false);
+
+        const std::vector<OccupancyRect> queries = {
+            {0, 0, 0, 0},
+            {-1, 0, 1, 1},
+            {0, 0, static_cast<osc::i32>(width) + 1, 1},
+            {0, 0, 1, 1},
+            {0, 2, static_cast<osc::i32>(width), 3},
+            {60, 2, 68, 7},
+            {62, 2, 66, 7},
+            {63, 3, 65, 5},
+            {64, 5, 128, 7},
+            {0, 0, static_cast<osc::i32>(width), static_cast<osc::i32>(height)},
+        };
+        for (const OccupancyRect& q : queries) {
+            REQUIRE(grid.ground_any(q) == ref_any(ref_g, q));
+            REQUIRE(grid.water_any(q) == ref_any(ref_w, q));
+            REQUIRE(grid.reserved_any(q) == ref_res(q, {}));
+            for (const OccupancyRect& own :
+                 {OccupancyRect{60, 2, 68, 6}, OccupancyRect{0, 0, 64, 5},
+                  OccupancyRect{64, 5, 129, 8}}) {
+                REQUIRE(grid.reserved_any(q, own) == ref_res(q, own));
+            }
+        }
+        for (osc::i32 z = 0; z < static_cast<osc::i32>(height); ++z) {
+            for (osc::i32 x = 0; x < static_cast<osc::i32>(width); ++x) {
+                const size_t idx = static_cast<size_t>(z) * width + static_cast<size_t>(x);
+                REQUIRE(grid.ground_at(x, z) == (ref_g[idx] != 0));
+                REQUIRE(grid.water_at(x, z) == (ref_w[idx] != 0));
+            }
+        }
+    }
+}

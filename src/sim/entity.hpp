@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -49,6 +50,62 @@ inline Vector3 quat_rotate(const Quaternion& q, const Vector3& v) {
         2.0f * ((t7 -  t3) * v.x + (t2 +  t9) * v.y + (t5 + t8) * v.z) + v.z
     };
 }
+
+/// Precomputed quaternion products matching `quat_rotate()` (`entity.hpp`) operation-for-operation
+/// so fused bounds/OBB transforms are 0-ULP bit-identical while computing products once instead
+/// of 4x-8x per candidate.
+struct QuatBasis {
+    f32 m00, m01, m02; // (t8+t10), (t6-t4), (t3+t7)
+    f32 m10, m11, m12; // (t4+t6), (t5+t10), (t9-t2)
+    f32 m20, m21, m22; // (t7-t3), (t2+t9), (t5+t8)
+
+    explicit QuatBasis(const Quaternion& q) {
+        const f32 t2 = q.w * q.x;
+        const f32 t3 = q.w * q.y;
+        const f32 t4 = q.w * q.z;
+        const f32 t5 = -q.x * q.x;
+        const f32 t6 = q.x * q.y;
+        const f32 t7 = q.x * q.z;
+        const f32 t8 = -q.y * q.y;
+        const f32 t9 = q.y * q.z;
+        const f32 t10 = -q.z * q.z;
+        m00 = t8 + t10;
+        m01 = t6 - t4;
+        m02 = t3 + t7;
+        m10 = t4 + t6;
+        m11 = t5 + t10;
+        m12 = t9 - t2;
+        m20 = t7 - t3;
+        m21 = t2 + t9;
+        m22 = t5 + t8;
+    }
+
+    Vector3 rotate(const Vector3& v) const {
+        return {
+            2.0f * (m00 * v.x + m01 * v.y + m02 * v.z) + v.x,
+            2.0f * (m10 * v.x + m11 * v.y + m12 * v.z) + v.y,
+            2.0f * (m20 * v.x + m21 * v.y + m22 * v.z) + v.z,
+        };
+    }
+
+    /// Exact match to `quat_rotate(q, {sx, 0, 0})`, `{0, sy, 0}`, `{0, 0, sz}`.
+    /// Zero lanes keep `+ 0.0f` so IEEE-754 `-0.0f` canonicalizes to `+0.0f` identically to
+    /// `quat_rotate()` (e.g., `dmath::atan2(±0.0f, -1.0f)` in `Prop::whack`).
+    Vector3 rotate_x(f32 sx) const {
+        return {2.0f * (m00 * sx) + sx, 2.0f * (m10 * sx) + 0.0f, 2.0f * (m20 * sx) + 0.0f};
+    }
+    Vector3 rotate_y(f32 sy) const {
+        return {2.0f * (m01 * sy) + 0.0f, 2.0f * (m11 * sy) + sy, 2.0f * (m21 * sy) + 0.0f};
+    }
+    Vector3 rotate_z(f32 sz) const {
+        return {2.0f * (m02 * sz) + 0.0f, 2.0f * (m12 * sz) + 0.0f, 2.0f * (m22 * sz) + sz};
+    }
+
+    /// Exact match to `quat_rotate(q, {1, 0, 0})`, `{0, 1, 0}`, `{0, 0, 1}`.
+    Vector3 axis_x() const { return {2.0f * m00 + 1.0f, 2.0f * m10 + 0.0f, 2.0f * m20 + 0.0f}; }
+    Vector3 axis_y() const { return {2.0f * m01 + 0.0f, 2.0f * m11 + 1.0f, 2.0f * m21 + 0.0f}; }
+    Vector3 axis_z() const { return {2.0f * m02 + 0.0f, 2.0f * m12 + 0.0f, 2.0f * m22 + 1.0f}; }
+};
 
 /// A quaternion made unit length as Moho's NormalizeQuatInPlace (0x004EDAA0): the squares
 /// summed w, x, y, z, each lane times the inverse length; all zero below 1e-6 (or NaN).
@@ -154,7 +211,9 @@ struct CellLink {
     u16 x = 0, z = 0; ///< the first cell across and down
     u16 w = 0, h = 0; ///< the cells across and down from it: none if either is 0
     u64 seq = 0;      ///< the link's order (later links are higher), 0 if unlinked
-    u64 mark = 0;     ///< the last gather that took it (one takes each entity once)
+    /// First node of this entity's chain in its CollisionCells pool (kNil when none;
+    /// repurposed from the obsolete gather mark, never serialized).
+    u32 mark = 0xFFFFFFFFu;
 };
 
 /// Attachment child record.
@@ -602,7 +661,37 @@ public:
     BeamSetup& beam_setup() { return beam_setup_; }
     const BeamSetup& beam_setup() const { return beam_setup_; }
 
-    const std::optional<TextureScroller>& scroller() const { return scroller_; }
+    /// Out-of-line optional storage (8 bytes inline vs sizeof(T)), drop-in compatible with
+    /// std::optional's observer/emplace/reset interface. All const reads are strictly read-only.
+    template <class T> class HeapOptional {
+    public:
+        HeapOptional() = default;
+        HeapOptional(const HeapOptional& o)
+            : ptr_(o.ptr_ ? std::make_unique<T>(*o.ptr_) : nullptr) {}
+        HeapOptional& operator=(const HeapOptional& o) {
+            if (this != &o) ptr_ = o.ptr_ ? std::make_unique<T>(*o.ptr_) : nullptr;
+            return *this;
+        }
+        HeapOptional(HeapOptional&&) noexcept = default;
+        HeapOptional& operator=(HeapOptional&&) noexcept = default;
+
+        bool has_value() const noexcept { return ptr_ != nullptr; }
+        explicit operator bool() const noexcept { return ptr_ != nullptr; }
+        T& operator*() noexcept { return *ptr_; }
+        const T& operator*() const noexcept { return *ptr_; }
+        T* operator->() noexcept { return ptr_.get(); }
+        const T* operator->() const noexcept { return ptr_.get(); }
+        void reset() noexcept { ptr_.reset(); }
+        template <class... Args> T& emplace(Args&&... args) {
+            ptr_ = std::make_unique<T>(std::forward<Args>(args)...);
+            return *ptr_;
+        }
+
+    private:
+        std::unique_ptr<T> ptr_;
+    };
+
+    const HeapOptional<TextureScroller>& scroller() const { return scroller_; }
     void change_scroller(const ScrollerSpec& spec);
     void tick_scroller() {
         if (scroller_) {
@@ -617,22 +706,58 @@ private:
     void notify_prop_changed();
     void update_world_aabb_cache();
 
-    EntityId entity_id_{};
-    i32 army_ = -1;
-    Vector3 position_;
-    Quaternion orientation_;
+    // --- Cache Line 0 (0..64 B): vptr + hot spatial/identity core ---
+    EntityId entity_id_{};         // 8 B (off 8)
+    Vector3 position_;             // 12 B (off 16)
+    i32 army_ = -1;                // 4 B (off 28)
+    Quaternion orientation_;       // 16 B (off 32)
+    Vector3 aabb_center_offset_{}; // 12 B (off 48)
+    f32 shape_reach_ = 0;          // 4 B (off 60) ///< collision_reach(collision_shape_)
+
+    // --- Cache Line 1 (64..128 B): hot collision AABB + shape + 4x4 cell link ---
+    Vector3 aabb_half_extents_{};    // 12 B (off 64)
+    CollisionShape collision_shape_; // 28 B (off 76)
+    CellLink cell_link_;             // 24 B (off 104) // the registry's CollisionCells'
+
+    // --- Cache Line 2 (128..192 B): registry/sim handles + hot spatial flags ---
+    EntityRegistry* registry_ = nullptr; // 8 B (off 128) // back-pointer for auto grid update
+    SimState* sim_ = nullptr;            // 8 B (off 136) // transient back-pointer
+    u64 registry_seq_ = 0;               // 8 B (off 144) // see registry_seq
+    EntityId parent_entity_id_{};        // 8 B (off 152)
+    f32 health_ = 0;                     // 4 B (off 160)
+    f32 max_health_ = 0;                 // 4 B (off 164)
+    i32 grid_cell_x_ = -1;               // 4 B (off 168) // spatial grid cell, -1 = not in grid
+    i32 grid_cell_z_ = -1;               // 4 B (off 172)
+    i32 prop_cell_ = -1;                 // 4 B (off 176)
+    bool destroyed_ = false;             // 1 B (off 180)
+    bool do_not_target_ = false;         // 1 B (off 181)
+    bool aabb_cache_valid_ = false;      // 1 B (off 182) // transient: world AABB cache valid
+    bool aabb_y_reliable_ = false;       // 1 B (off 183) // transient: unit quat + finite extents
+    bool in_dirty_coords_ = false;       // 1 B (off 184) // transient: queued in dirty_coords_
+    bool has_blip_cache_ = false;        // 1 B (off 185) // transient: present in blip_cache_
+    bool in_dirty_blips_ = false;        // 1 B (off 186) // transient: queued in dirty_blips_
+    bool has_recon_entry_ = false;       // 1 B (off 187) // transient: present in recon maps
+    bool recon_gone_queued_ = false; // 1 B (off 188) // transient: queued in gone_recon_entities_
+    bool ori_norm_fixed_ = false;    // 1 B (off 189) // transient: Moho-norm fixed point
+    bool placed_ = false;            // 1 B (off 190)
+    Walk walk_ = Walk::Stepping;     // 1 B (off 191)
+
+    // --- Cold / transform-history / attachment / beam / scroller fields ---
     Vector3 pending_position_;
     Quaternion pending_orientation_;
     Vector3 last_position_;
     Quaternion last_orientation_;
-    bool placed_ = false;
-    Walk walk_ = Walk::Stepping;
+    const LineColliderGrid* line_grid_owner_ = nullptr;
+    const BoneData* bone_data_ = nullptr; // shared per-blueprint, not owned
+    BlipSnapshot* blip_slot_ = nullptr;   // transient direct pointer into SimState::blip_cache_
+    HeapOptional<TextureScroller> scroller_;
+    std::vector<AmbientSound> ambient_sounds_;
+    std::vector<ChildAttachment> children_;
+    EntityId beam_launcher_id_{};
     u32 stepped_tick_ = 0;
     u32 snap_serial_ = 0;
     static constexpr u32 kNotFollowed = ~0u;
     u32 followed_parent_snap_ = kNotFollowed;
-    f32 health_ = 0;
-    f32 max_health_ = 0;
     f32 regen_rate_ = 0;
     f32 fraction_complete_ = 1.0f;
     f32 footprint_size_x_ = 0;
@@ -640,67 +765,38 @@ private:
     InternedString blueprint_id_;
     int lua_table_ref_ = -2; // LUA_NOREF
     int lua_position_ref_ = -2;
-    std::vector<AmbientSound> ambient_sounds_;
-    const BoneData* bone_data_ = nullptr; // shared per-blueprint, not owned
     InternedString custom_name_;
     InternedString strategic_underlay_;
+    InternedString mesh_override_;
     u32 ui_refresh_requests_ = 0;
     u32 mesh_changes_ = 0;
     f32 scale_x_ = 1.0f;
     f32 scale_y_ = 1.0f;
     f32 scale_z_ = 1.0f;
+    CollisionShape default_collision_shape_;
+    i32 parent_bone_ = -1;
+    i32 attached_bone_ = -1;
+    Vector3 parent_offset_;
+    u32 line_grid_gen_ = 0; // transient inline LineColliderGrid handle
+    i32 line_grid_bucket_ = -1;
+    u32 line_grid_slot_ = 0;
+    // CollisionBeam fields
+    Vector3 beam_endpoint_;
+    int beam_fx_ref_ = -2; // LUA_NOREF — stored IEffect Lua table ref
+    BeamSetup beam_setup_;
+    Scroll scroll_start_;
+    Scroll scroll_end_;
     VizMode viz_allies_ = VizMode::INTEL;
     VizMode viz_enemies_ = VizMode::INTEL;
     VizMode viz_focus_player_ = VizMode::ALWAYS;
     VizMode viz_neutrals_ = VizMode::INTEL;
-    CollisionShape collision_shape_;
-    f32 shape_reach_ = 0; ///< collision_reach(collision_shape_)
-    CollisionShape default_collision_shape_;
-    InternedString mesh_override_;
-    EntityId parent_entity_id_{};
-    i32 parent_bone_ = -1;
-    i32 attached_bone_ = -1;
-    Vector3 parent_offset_;
-    std::vector<ChildAttachment> children_;
-    i32 grid_cell_x_ = -1; // spatial grid cell, -1 = not in grid
-    i32 grid_cell_z_ = -1;
-    i32 prop_cell_ = -1;
-    u32 line_grid_gen_ = 0; // transient inline LineColliderGrid handle
-    i32 line_grid_bucket_ = -1;
-    u32 line_grid_slot_ = 0;
-    CellLink cell_link_; // the registry's CollisionCells'
-    const LineColliderGrid* line_grid_owner_ = nullptr;
-    Vector3 aabb_center_offset_{};
-    Vector3 aabb_half_extents_{};
-    EntityRegistry* registry_ = nullptr; // back-pointer for auto grid update
-    SimState* sim_ = nullptr;            // transient back-pointer resolved in set_registry()
-    BlipSnapshot* blip_slot_ = nullptr;  // transient direct pointer into SimState::blip_cache_
-    u64 registry_seq_ = 0;               // see registry_seq
-    bool destroyed_ = false;
-    bool do_not_target_ = false;
     bool reclaimable_ = true;
     bool unselectable_ = false;
     bool is_wreckage_ = false;
-    bool in_dirty_coords_ = false;       // transient: queued in EntityRegistry::dirty_coords_
-    bool has_blip_cache_ = false;        // transient: present in SimState::blip_cache_
-    bool in_dirty_blips_ = false;        // transient: queued in EntityRegistry::dirty_blips_
-    bool has_recon_entry_ = false;       // transient: present in SimState recon/blip maps
-    bool recon_gone_queued_ = false;     // transient: already queued in gone_recon_entities_
-    bool aabb_cache_valid_ = false;      // transient: rotated world AABB offset cache valid
-    bool aabb_y_reliable_ = false;       // transient: unit quaternion + finite AABB extents
-    bool ori_norm_fixed_ = false;        // transient: pending_orientation_ is Moho-norm fixed point
     bool script_destroy_notified_ = false;
     bool script_owns_death_ = false;
-    // CollisionBeam fields
     bool is_collision_beam_ = false;
     bool beam_enabled_ = false;
-    Vector3 beam_endpoint_;
-    EntityId beam_launcher_id_{};
-    int beam_fx_ref_ = -2; // LUA_NOREF — stored IEffect Lua table ref
-    BeamSetup beam_setup_;
-    std::optional<TextureScroller> scroller_;
-    Scroll scroll_start_;
-    Scroll scroll_end_;
 };
 
 } // namespace osc::sim

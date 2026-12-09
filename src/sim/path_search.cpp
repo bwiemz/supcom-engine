@@ -3,11 +3,14 @@
 #include "core/worker_pool.hpp"
 #include "map/terrain.hpp"
 #include "sim/path_clusters.hpp"
+#include "sim/path_finder.hpp"
 #include "sim/path_tables.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <limits>
+#include <type_traits>
 
 namespace osc::sim::path {
 
@@ -28,6 +31,24 @@ i32 wide(i32 v) {
 /// And stores a cell as 16 bits signed.
 Cell narrow(i32 x, i32 z) {
     return {static_cast<i16>(x), static_cast<i16>(z)};
+}
+
+/// Per-queue exponential average of finished searches' expansions (transient scheduling hint
+/// on the main sim thread; never game state or serialized).
+std::vector<std::pair<const PathQueue*, f32>>& queue_ewma_table() {
+    thread_local std::vector<std::pair<const PathQueue*, f32>> table;
+    return table;
+}
+
+void erase_queue_ewma(const PathQueue* q) {
+    auto& table = queue_ewma_table();
+    for (size_t i = 0; i < table.size(); ++i) {
+        if (table[i].first == q) {
+            table[i] = table.back();
+            table.pop_back();
+            return;
+        }
+    }
 }
 
 } // namespace
@@ -89,28 +110,44 @@ void OpenHeap::swap(size_t a, size_t b) {
     index_by_handle_[static_cast<size_t>(entries_[b].handle)] = static_cast<i32>(b);
 }
 
+// The sifts carry the moving entry in hand and write it (and its handle's index) once where it
+// stops, rather than swapping at each level: the same comparisons in the same order, so the
+// same final entries and indices as a swap at each step.
 void OpenHeap::sift_up(size_t i) {
+    if (i == 0) return;
+    const Entry moving = entries_[i];
     while (i != 0) {
         const size_t parent = (i - 1) / 2;
-        if (entries_[i].priority > entries_[parent].priority) break;
-        swap(parent, i);
+        if (moving.priority > entries_[parent].priority) break;
+        entries_[i] = entries_[parent];
+        index_by_handle_[static_cast<size_t>(entries_[i].handle)] = static_cast<i32>(i);
         i = parent;
     }
+    entries_[i] = moving;
+    index_by_handle_[static_cast<size_t>(moving.handle)] = static_cast<i32>(i);
 }
 
 void OpenHeap::sift_down(size_t i, size_t count) {
+    if (2 * i + 1 >= count) return;
+    const Entry moving = entries_[i];
     for (;;) {
         const size_t left = 2 * i + 1;
         if (left >= count) break;
         size_t smallest = i;
-        if (entries_[i].priority > entries_[left].priority) smallest = left;
+        f32 smallest_priority = moving.priority;
+        if (smallest_priority > entries_[left].priority) {
+            smallest = left;
+            smallest_priority = entries_[left].priority;
+        }
         const size_t right = left + 1;
-        if (right < count && entries_[smallest].priority > entries_[right].priority)
-            smallest = right;
+        if (right < count && smallest_priority > entries_[right].priority) smallest = right;
         if (smallest == i) break;
-        swap(i, smallest);
+        entries_[i] = entries_[smallest];
+        index_by_handle_[static_cast<size_t>(entries_[i].handle)] = static_cast<i32>(i);
         i = smallest;
     }
+    entries_[i] = moving;
+    index_by_handle_[static_cast<size_t>(moving.handle)] = static_cast<i32>(i);
 }
 
 u32* CellIndex::slot_of(u32 key, bool& found) {
@@ -214,99 +251,248 @@ void PathSearch::begin(Traveler& t) {
 }
 
 PathSearch::Step PathSearch::run(PathTables& tables, i32& budget) {
+    return run(tables, budget, nullptr);
+}
+
+PathSearch::Step PathSearch::run(PathTables& tables, i32& budget,
+                                 OccupancyRect* out_blocker_bounds) {
+    if (out_blocker_bounds) *out_blocker_bounds = {};
     if (!traveler_) return Step::Continue;
-    const i32 cls = traveler_->footprint_class();
+    if (PathFinder* finder = traveler_->as_path_finder()) {
+        return run_impl(*finder, tables, budget, out_blocker_bounds);
+    }
+    return run_impl(*traveler_, tables, budget, out_blocker_bounds);
+}
+
+template <class T>
+void PathSearch::relax_neighbour(T& t, u32 cur, f32 cur_cost, Cell to, f32 edge_cost) {
+    const u32 idx = find_or_create(to);
+    const f32 reached = cur_cost + edge_cost;
+    Node& node = nodes_[idx];
+    if (node.state == State::Unvisited) {
+        node.state = State::Open;
+        const f32 estimate = t.heuristic(to);
+        note_candidate(to, estimate);
+        node.estimate = estimate;
+        node.parent = static_cast<i32>(cur);
+        node.cost = reached;
+        node.handle = open_.push(reached + estimate, idx);
+    } else if (node.state == State::Open && node.cost > reached) {
+        node.parent = static_cast<i32>(cur);
+        node.cost = reached;
+        open_.update(node.handle, node.estimate + reached);
+    }
+    // Closed: never opened again.
+}
+
+template <class T>
+PathSearch::Step PathSearch::run_impl(T& t, PathTables& tables, i32& budget,
+                                      OccupancyRect* out_blocker_bounds) {
+    const i32 cls = t.footprint_class();
     if (cls < 0 || static_cast<size_t>(cls) >= tables.size()) return Step::PathCapExceeded;
     ClusterMap& map = tables.map(static_cast<size_t>(cls));
     TraverseCache cache{};
-    traveler_->prepare_traverse_cache(tables, cache);
+    cache.track_query_bounds = out_blocker_bounds != nullptr;
+    t.prepare_traverse_cache(tables, cache);
+    struct BoundsFlusher {
+        const TraverseCache& cache;
+        OccupancyRect* out;
+        ~BoundsFlusher() {
+            if (out && cache.queried_blockers) {
+                *out = {cache.q_min_x, cache.q_min_z, cache.q_max_x, cache.q_max_z};
+            }
+        }
+    } flusher{cache, out_blocker_bounds};
+
+    std::vector<Neighbour> buffered;
     while (!open_.empty()) {
         const u32 cur = open_.top();
-        neighbours_.clear();
-        const Step step = expand(nodes_[cur].cell, map, budget, cache, neighbours_);
-        if (step != Step::Continue) return step;
-        nodes_[cur].state = State::Closed;
-        open_.pop();
-        for (const Neighbour& nb : neighbours_) {
-            const u32 idx = find_or_create(nb.cell);
-            const f32 reached = nodes_[cur].cost + nb.cost;
-            Node& node = nodes_[idx];
-            if (node.state == State::Unvisited) {
-                node.state = State::Open;
-                const f32 estimate = traveler_->heuristic(nb.cell);
-                note_candidate(nb.cell, estimate);
-                node.estimate = estimate;
-                node.parent = static_cast<i32>(cur);
-                node.cost = reached;
-                node.handle = open_.push(reached + estimate, idx);
-            } else if (node.state == State::Open && node.cost > reached) {
-                node.parent = static_cast<i32>(cur);
-                node.cost = reached;
-                open_.update(node.handle, node.estimate + reached);
+        const Cell c = nodes_[cur].cell;
+        const f32 cur_cost = nodes_[cur].cost;
+        // The budget is spent before the goal test: reaching the goal on the
+        // last unit still costs it.
+        --budget;
+        ++expand_count_;
+        if (budget <= 0) return Step::BudgetExhausted;
+        if (t.is_goal(c)) {
+            closest_ = c;
+            return Step::GoalReached;
+        }
+        if (expand_count_ > pathcap_) return Step::PathCapExceeded;
+
+        const i32 x = wide(c.x);
+        const i32 z = wide(c.z);
+        i32 level =
+            t.should_search_rect(map.cluster_rect(x, z, 0)) ? 0 : static_cast<i32>(kClusterLevels);
+        if (level == 0) {
+            // Level 0 never spends cluster budget, so close, pop, and relax directly inline.
+            nodes_[cur].state = State::Closed;
+            open_.pop();
+            expand_adjacent_inline(t, cur, cur_cost, c, map, cache);
+        } else if (map.done()) {
+            // All clusters built: work_on_cluster never fails, so relax every level inline.
+            nodes_[cur].state = State::Closed;
+            open_.pop();
+            for (; level >= 0; --level) {
+                const i32 mask = kClusterSize[static_cast<size_t>(level)] - 1;
+                if ((x & mask) != 0 && (z & mask) != 0) continue; // not on its grid
+                if (level == 0) {
+                    expand_adjacent_inline(t, cur, cur_cost, c, map, cache);
+                } else {
+                    expand_cluster_edges_inline(t, cur, cur_cost, c, static_cast<u32>(level), map);
+                }
+                if (level > 0 &&
+                    !t.should_search_rect(map.cluster_rect(x, z, static_cast<u32>(level)))) {
+                    break;
+                }
             }
-            // Closed: never opened again.
+        } else {
+            // Rare fallback while clusters are still building: collect first so BudgetExhausted
+            // inside work_on_cluster leaves `cur` open and zero neighbours relaxed.
+            buffered.clear();
+            if (!collect_buffered(t, c, map, budget, cache, buffered)) {
+                return Step::BudgetExhausted;
+            }
+            nodes_[cur].state = State::Closed;
+            open_.pop();
+            for (const Neighbour& nb : buffered) {
+                relax_neighbour(t, cur, cur_cost, nb.cell, nb.cost);
+            }
         }
     }
     return Step::Continue;
 }
 
-PathSearch::Step PathSearch::expand(Cell c, ClusterMap& map, i32& budget,
-                                    const TraverseCache& cache, std::vector<Neighbour>& out) {
-    // The budget is spent before the goal test: reaching the goal on the
-    // last unit still costs it.
-    --budget;
-    ++expand_count_;
-    if (budget <= 0) return Step::BudgetExhausted;
-    if (traveler_->is_goal(c)) {
-        closest_ = c;
-        return Step::GoalReached;
+template <class T>
+void PathSearch::expand_adjacent_inline(T& t, u32 cur, f32 cur_cost, Cell c, const ClusterMap& map,
+                                        const TraverseCache& cache) {
+    const i32 cx = wide(c.x);
+    const i32 cz = wide(c.z);
+    // Inside an L1 cluster (2 <= (coord & (kClusterSize[1]-1)) <= kClusterSize[1]-2), all 8
+    // neighbours map to the exact same L1 cluster_rect as (cx, cz).
+    constexpr i32 kL1Mask = kClusterSize[1] - 1;
+    const bool l1_interior = (cx & kL1Mask) >= 2 && (cx & kL1Mask) <= kL1Mask - 1 &&
+                             (cz & kL1Mask) >= 2 && (cz & kL1Mask) <= kL1Mask - 1;
+    if (l1_interior && !t.should_search_rect(map.cluster_rect(cx, cz, 1))) {
+        return;
     }
-    if (expand_count_ > pathcap_) return Step::PathCapExceeded;
-    return collect(c, map, budget, cache, out) ? Step::Continue : Step::BudgetExhausted;
+    bool skip_bounds = false;
+    if constexpr (std::is_same_v<T, PathFinder>) {
+        skip_bounds = t.all_adjacent_in_bounds(cx, cz);
+    }
+    u32 taken = 0;
+    for (size_t step = 0; step < 8; ++step) {
+        if ((taken & kStepGate[step]) != kStepGate[step]) continue;
+        const i32 x = cx + kStepX[step];
+        const i32 z = cz + kStepZ[step];
+        if (!l1_interior && !t.should_search_rect(map.cluster_rect(x, z, 1))) continue;
+        const Cell to = narrow(x, z);
+        if (!t.can_traverse_fast(to, cache)) continue;
+        f32 cost = kStepCost[step];
+        if (!skip_bounds && !t.in_bounds(c, to, cost)) continue;
+        taken |= 1U << step;
+        relax_neighbour(t, cur, cur_cost, to, cost);
+    }
 }
 
-bool PathSearch::collect(Cell c, ClusterMap& map, i32& budget, const TraverseCache& cache,
-                         std::vector<Neighbour>& out) {
+template <class T>
+void PathSearch::expand_cluster_edges_inline(T& t, u32 cur, f32 cur_cost, Cell c, u32 level,
+                                             const ClusterMap& map) {
+    const i32 shift = kClusterShift[level];
+    const i32 x = wide(c.x);
+    const i32 z = wide(c.z);
+    const OccupancyRect clusters = map.cluster_index_rect(x, z, level);
+    for (i32 cx = clusters.x0; cx < clusters.x1; ++cx) {
+        const i32 ox = cx << shift;
+        for (i32 cz = clusters.z0; cz < clusters.z1; ++cz) {
+            const i32 oz = cz << shift;
+            const Cluster* held = map.cluster(level, cx, cz);
+            if (!held) continue;
+            const Cluster& cl = *held;
+            const u32 from = cl.find_node(static_cast<u8>(x - ox), static_cast<u8>(z - oz));
+            if (from == cl.nodes.size()) continue;
+            const ClusterNode from_node = cl.nodes[from];
+            if (cl.adj_offset.size() == cl.nodes.size() + 1) {
+                const u32 edge_begin = cl.adj_offset[from];
+                const u32 edge_end = cl.adj_offset[from + 1];
+                for (u32 e = edge_begin; e < edge_end; ++e) {
+                    const Cluster::AdjEdge edge = cl.adj_edges[e];
+                    const ClusterNode to_node = cl.nodes[edge.to];
+                    const Cell cand = narrow(ox + to_node.x, oz + to_node.z);
+                    if (level != kClusterLevels &&
+                        !t.should_search_rect(map.cluster_rect(cand.x, cand.z, level + 1)))
+                        continue;
+                    f32 cost = dequantize_edge_cost(
+                        edge.bucket, octile_distance(static_cast<i32>(to_node.x) - from_node.x,
+                                                     static_cast<i32>(to_node.z) - from_node.z));
+                    if (!t.in_bounds(c, cand, cost)) continue;
+                    relax_neighbour(t, cur, cur_cost, cand, cost);
+                }
+            } else {
+                const auto n = static_cast<u32>(cl.nodes.size());
+                for (u32 to = 0; to < n; ++to) {
+                    if (to == from) continue;
+                    const i8 bucket = cl.edge(from, to);
+                    if (bucket < 0) continue;
+                    const ClusterNode to_node = cl.nodes[to];
+                    const Cell cand = narrow(ox + to_node.x, oz + to_node.z);
+                    if (level != kClusterLevels &&
+                        !t.should_search_rect(map.cluster_rect(cand.x, cand.z, level + 1)))
+                        continue;
+                    f32 cost = dequantize_edge_cost(
+                        bucket, octile_distance(static_cast<i32>(to_node.x) - from_node.x,
+                                                static_cast<i32>(to_node.z) - from_node.z));
+                    if (!t.in_bounds(c, cand, cost)) continue;
+                    relax_neighbour(t, cur, cur_cost, cand, cost);
+                }
+            }
+        }
+    }
+}
+
+template <class T>
+bool PathSearch::collect_buffered(T& t, Cell c, ClusterMap& map, i32& budget,
+                                  const TraverseCache& cache, std::vector<Neighbour>& out) {
     const i32 x = wide(c.x);
     const i32 z = wide(c.z);
     // Near enough to search cell by cell, or from the top of the
     // hierarchy down, as long as the cluster around it is wanted.
-    i32 level = traveler_->should_search_rect(map.cluster_rect(x, z, 0))
-                    ? 0
-                    : static_cast<i32>(kClusterLevels);
+    i32 level =
+        t.should_search_rect(map.cluster_rect(x, z, 0)) ? 0 : static_cast<i32>(kClusterLevels);
     for (; level >= 0; --level) {
         const i32 mask = kClusterSize[static_cast<size_t>(level)] - 1;
         if ((x & mask) != 0 && (z & mask) != 0) continue; // not on its grid
         const bool ok = level == 0
-                            ? add_adjacent(c, map, cache, out)
-                            : add_cluster_edges(c, static_cast<u32>(level), map, budget, out);
+                            ? add_adjacent(t, c, map, cache, out)
+                            : add_cluster_edges(t, c, static_cast<u32>(level), map, budget, out);
         if (!ok) return false;
-        if (level > 0 &&
-            !traveler_->should_search_rect(map.cluster_rect(x, z, static_cast<u32>(level))))
+        if (level > 0 && !t.should_search_rect(map.cluster_rect(x, z, static_cast<u32>(level))))
             return true;
     }
     return true;
 }
 
-bool PathSearch::add_adjacent(Cell c, const ClusterMap& map, const TraverseCache& cache,
+template <class T>
+bool PathSearch::add_adjacent(T& t, Cell c, const ClusterMap& map, const TraverseCache& cache,
                               std::vector<Neighbour>& out) {
     u32 taken = 0;
     for (size_t step = 0; step < 8; ++step) {
         if ((taken & kStepGate[step]) != kStepGate[step]) continue;
         const i32 x = wide(c.x) + kStepX[step];
         const i32 z = wide(c.z) + kStepZ[step];
-        if (!traveler_->should_search_rect(map.cluster_rect(x, z, 1))) continue;
+        if (!t.should_search_rect(map.cluster_rect(x, z, 1))) continue;
         const Cell to = narrow(x, z);
-        if (!traveler_->can_traverse_fast(to, cache)) continue;
+        if (!t.can_traverse_fast(to, cache)) continue;
         f32 cost = kStepCost[step];
-        if (!traveler_->in_bounds(c, to, cost)) continue;
+        if (!t.in_bounds(c, to, cost)) continue;
         out.push_back({to, cost});
         taken |= 1U << step;
     }
     return true;
 }
 
-bool PathSearch::add_cluster_edges(Cell c, u32 level, ClusterMap& map, i32& budget,
+template <class T>
+bool PathSearch::add_cluster_edges(T& t, Cell c, u32 level, ClusterMap& map, i32& budget,
                                    std::vector<Neighbour>& out) {
     const i32 shift = kClusterShift[level];
     const i32 x = wide(c.x);
@@ -332,12 +518,12 @@ bool PathSearch::add_cluster_edges(Cell c, u32 level, ClusterMap& map, i32& budg
                     const Cell cand = narrow(ox + to_node.x, oz + to_node.z);
                     // Below the top, only into a parent cluster still wanted.
                     if (level != kClusterLevels &&
-                        !traveler_->should_search_rect(map.cluster_rect(cand.x, cand.z, level + 1)))
+                        !t.should_search_rect(map.cluster_rect(cand.x, cand.z, level + 1)))
                         continue;
                     f32 cost = dequantize_edge_cost(
                         edge.bucket, octile_distance(static_cast<i32>(to_node.x) - from_node.x,
                                                      static_cast<i32>(to_node.z) - from_node.z));
-                    if (!traveler_->in_bounds(c, cand, cost)) continue;
+                    if (!t.in_bounds(c, cand, cost)) continue;
                     out.push_back({cand, cost});
                 }
             } else {
@@ -350,12 +536,12 @@ bool PathSearch::add_cluster_edges(Cell c, u32 level, ClusterMap& map, i32& budg
                     const Cell cand = narrow(ox + to_node.x, oz + to_node.z);
                     // Below the top, only into a parent cluster still wanted.
                     if (level != kClusterLevels &&
-                        !traveler_->should_search_rect(map.cluster_rect(cand.x, cand.z, level + 1)))
+                        !t.should_search_rect(map.cluster_rect(cand.x, cand.z, level + 1)))
                         continue;
                     f32 cost = dequantize_edge_cost(
                         bucket, octile_distance(static_cast<i32>(to_node.x) - from_node.x,
                                                 static_cast<i32>(to_node.z) - from_node.z));
-                    if (!traveler_->in_bounds(c, cand, cost)) continue;
+                    if (!t.in_bounds(c, cand, cost)) continue;
                     out.push_back({cand, cost});
                 }
             }
@@ -409,6 +595,7 @@ PathQueue::~PathQueue() {
     tail_ = nullptr;
     pending_count_ = 0;
     if (Traveler* t = search_.traveler()) t->queue_ = nullptr;
+    erase_queue_ewma(this);
 }
 
 void PathQueue::push_back_pending(Traveler& t) {
@@ -452,6 +639,33 @@ bool PathQueue::queued(const Traveler& t) const {
     return t.queue_ == this;
 }
 
+void PathQueue::note_search_size(u32 expansions) {
+    const auto e = static_cast<f32>(expansions);
+    auto& table = queue_ewma_table();
+    for (auto& entry : table) {
+        if (entry.first == this) {
+            entry.second = entry.second <= 0.0f ? e : entry.second * 0.75f + e * 0.25f;
+            return;
+        }
+    }
+    table.emplace_back(this, e);
+}
+
+size_t PathQueue::batch_slots(i32 budget, size_t limit) const {
+    if (budget <= 0) return limit;
+    f32 avg = 0.0f;
+    for (const auto& entry : queue_ewma_table()) {
+        if (entry.first == this) {
+            avg = entry.second;
+            break;
+        }
+    }
+    if (avg < 1.0f) return limit;
+    const f32 fit = static_cast<f32>(budget) / avg;
+    if (fit >= static_cast<f32>(limit)) return limit;
+    return std::min(limit, static_cast<size_t>(fit) + 1);
+}
+
 void PathQueue::work_serial_step(PathTables& tables, i32& budget, WorkerPool* pool) {
     if (!search_.traveler()) {
         if (!head_) return;
@@ -469,6 +683,7 @@ void PathQueue::work_serial_step(PathTables& tables, i32& budget, WorkerPool* po
     if (step != PathSearch::Step::BudgetExhausted) {
         ++searches_done_;
         expansions_done_ += search_.expansions();
+        note_search_size(search_.expansions());
         // Off the queue before it hears: hearing, it may queue again.
         search_.traveler()->queue_ = nullptr;
         search_.finish(step == PathSearch::Step::GoalReached);
@@ -491,7 +706,10 @@ void PathQueue::work(PathTables& tables, i32& budget, WorkerPool* pool) {
     while (budget > 0) {
         if (!search_.traveler() && !head_) return;
         if (pool && pool->workers() > 0 && tables.done()) {
-            const size_t limit = std::min<size_t>(pool->workers(), kMaxParallelBatch);
+            // Only as many slots as the budget can finish: a batch whose first search runs the
+            // budget out throws every other slot's work away.
+            const size_t limit =
+                batch_slots(budget, std::min<size_t>(pool->workers(), kMaxParallelBatch));
             std::array<Traveler*, kMaxParallelBatch> batch_travelers{};
             size_t batch_count = 0;
             bool use_inflight = false;
@@ -554,6 +772,7 @@ void PathQueue::work(PathTables& tables, i32& budget, WorkerPool* pool) {
                         }
                         ++searches_done_;
                         expansions_done_ += search_.expansions();
+                        note_search_size(search_.expansions());
                         search_.traveler()->queue_ = nullptr;
                         search_.finish(results[0].step == PathSearch::Step::GoalReached);
                         continue;
@@ -568,6 +787,7 @@ void PathQueue::work(PathTables& tables, i32& budget, WorkerPool* pool) {
                         budget -= used;
                         ++searches_done_;
                         expansions_done_ += scratch_searches[k].expansions();
+                        note_search_size(scratch_searches[k].expansions());
                         t->queue_ = nullptr;
                         // Swap into search_ before finish() so q.search() retains the exact last
                         // completed search state (nodes(), expansions()) just like serial mode.
@@ -607,16 +827,48 @@ void PathQueue::fingerprint(Fnv& f) const {
 void CrossArmyPathSpeculator::reset() {
     for (Slot& s : slots_) {
         s.active = false;
+        s.uses_blockers = false;
         s.queue = nullptr;
         s.traveler = nullptr;
+        s.blocker_bounds = {};
         s.search.drop();
     }
     active_indices_.clear();
+    blocker_rect_count_ = 0;
+    blockers_overflowed_ = false;
     valid_ = false;
 }
 
+void CrossArmyPathSpeculator::note_blocker_rect(f32 min_x, f32 min_z, f32 max_x,
+                                                f32 max_z) noexcept {
+    if (!valid_ || blockers_overflowed_) return;
+    if (!std::isfinite(min_x) || !std::isfinite(min_z) || !std::isfinite(max_x) ||
+        !std::isfinite(max_z) || blocker_rect_count_ >= kMaxBlockerRects) {
+        blockers_overflowed_ = true;
+        return;
+    }
+    blocker_rects_[blocker_rect_count_++] = {min_x, min_z, max_x, max_z};
+}
+
+bool CrossArmyPathSpeculator::blocker_bounds_mutated(const OccupancyRect& q) const noexcept {
+    if (q.x0 >= q.x1 || q.z0 >= q.z1) return false;
+    if (blockers_overflowed_) return true;
+    const f32 qx0 = static_cast<f32>(q.x0);
+    const f32 qz0 = static_cast<f32>(q.z0);
+    const f32 qx1 = static_cast<f32>(q.x1);
+    const f32 qz1 = static_cast<f32>(q.z1);
+    for (size_t i = 0; i < blocker_rect_count_; ++i) {
+        const BlockerRect& r = blocker_rects_[i];
+        if (!(r.min_x > qx1 || qx0 > r.max_x || r.min_z > qz1 || qz0 > r.max_z)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void CrossArmyPathSpeculator::speculate(PathTables& tables, const OccupancyGrid& grid,
-                                        std::span<const Request> armies, WorkerPool* pool) {
+                                        std::span<const Request> armies, WorkerPool* pool,
+                                        bool allow_blockers) {
     reset();
     if (!pool || pool->workers() == 0 || !tables.done() || armies.size() < 2) return;
     tables.sync_caps(pool);
@@ -634,15 +886,16 @@ void CrossArmyPathSpeculator::speculate(PathTables& tables, const OccupancyGrid&
         Traveler* t = q->search_.traveler();
         const bool was_inflight = t != nullptr;
         if (!t) t = q->head_;
-        // Strictly speculate SearchType::None (blocker-free) searches so prior armies'
-        // navigate/steer/weapon passes cannot invalidate MobileBlockers queries.
-        if (!t || t->uses_blockers() || !t->parallel_safe()) continue;
+        if (!t || !t->parallel_safe()) continue;
+        const bool uses_blockers = t->uses_blockers();
+        if (uses_blockers && !allow_blockers) continue;
         if (const blueprints::Footprint* fp = t->prewarm_footprint()) {
             tables.prewarm_caps(*fp, pool);
         }
         Slot& slot = slots_[i];
         slot.active = true;
         slot.was_inflight = was_inflight;
+        slot.uses_blockers = uses_blockers;
         slot.queue = q;
         slot.traveler = t;
         slot.owner_id = t->owner();
@@ -651,6 +904,7 @@ void CrossArmyPathSpeculator::speculate(PathTables& tables, const OccupancyGrid&
         slot.start_nodes = was_inflight ? q->search_.nodes().size() : 0;
         slot.start_budget = budget;
         slot.budget_after = budget;
+        slot.blocker_bounds = {};
         slot.step = PathSearch::Step::Continue;
         if (was_inflight) {
             slot.search = q->search_;
@@ -669,7 +923,8 @@ void CrossArmyPathSpeculator::speculate(PathTables& tables, const OccupancyGrid&
         for (size_t k = lo; k < hi; ++k) {
             Slot& slot = slots_[active_indices_[k]];
             i32 b = slot.start_budget;
-            slot.step = slot.search.run(tables, b);
+            slot.step =
+                slot.search.run(tables, b, slot.uses_blockers ? &slot.blocker_bounds : nullptr);
             slot.budget_after = b;
         }
     });
@@ -689,7 +944,9 @@ void CrossArmyPathSpeculator::commit_or_work(size_t army_index, PathQueue& queue
                        queue.search_.expansions() == slot.start_expansions &&
                        queue.search_.nodes().size() == slot.start_nodes)
                     : (queue.search_.traveler() == nullptr && queue.head_ == slot.traveler);
-            const bool match = slot.queue == &queue && tables.done() &&
+            const bool blockers_ok =
+                !slot.uses_blockers || !blocker_bounds_mutated(slot.blocker_bounds);
+            const bool match = slot.queue == &queue && tables.done() && blockers_ok &&
                                tables.terrain().stamp() == terrain_stamp_ &&
                                grid.stamp() == occupancy_stamp_ && budget == slot.start_budget &&
                                queue_matches && slot.traveler->owner() == slot.owner_id &&
@@ -703,6 +960,7 @@ void CrossArmyPathSpeculator::commit_or_work(size_t army_index, PathQueue& queue
                 if (slot.step != PathSearch::Step::BudgetExhausted) {
                     ++queue.searches_done_;
                     queue.expansions_done_ += queue.search_.expansions();
+                    queue.note_search_size(queue.search_.expansions());
                     queue.search_.traveler()->queue_ = nullptr;
                     queue.search_.finish(slot.step == PathSearch::Step::GoalReached);
                 }
