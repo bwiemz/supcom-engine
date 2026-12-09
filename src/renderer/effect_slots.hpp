@@ -16,8 +16,7 @@ namespace osc::renderer {
 /// backward shift (no tombstones). The renderer's per-effect bookkeeping
 /// (particles, trails, runtime decals) looks ids up here every tick in place
 /// of node-based hash containers.
-template <typename V>
-class FlatIdMap {
+template <typename V> class FlatIdMap {
 public:
     struct Entry {
         u32 id = 0;
@@ -84,8 +83,7 @@ public:
 
     /// Keeps only the entries `keep(id, value&)` returns true for (one pass
     /// over the table, then the survivors placed afresh).
-    template <typename F>
-    void retain(F&& keep) {
+    template <typename F> void retain(F&& keep) {
         scratch_.clear();
         for (Entry& e : slots_)
             if (e.used && keep(e.id, e.value)) scratch_.push_back(e);
@@ -131,8 +129,7 @@ private:
 
 /// A fixed ring of the last N values pushed, oldest first: an emitter's
 /// recent frames without a deque's allocations.
-template <typename T, size_t N>
-class RecentRing {
+template <typename T, size_t N> class RecentRing {
     static_assert(N > 0 && N < 256);
 
 public:
@@ -163,8 +160,7 @@ private:
 /// the slots that have one. Both lists are swap-removed, so a sweep of the
 /// effects gone from the world costs only them; nothing here is ordered (a
 /// caller that needs an order sorts by id).
-template <typename Payload>
-class EffectSlots {
+template <typename Payload> class EffectSlots {
 public:
     /// What the system made of an effect.
     enum class Kind : u8 {

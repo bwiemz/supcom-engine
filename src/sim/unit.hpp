@@ -1501,7 +1501,11 @@ public:
 
     // Immobile flag (set during enhancement)
     bool immobile() const { return immobile_; }
-    void set_immobile(bool b) { immobile_ = b; }
+    void set_immobile(bool b) {
+        if (immobile_ == b) return;
+        immobile_ = b;
+        note_unit_step_and_blocker_changed();
+    }
 
     // Unit states (bitmask for known EUnitState names + lazy fallback for custom mod states)
     bool has_unit_state(UnitState s) const {
@@ -1539,6 +1543,10 @@ public:
             unit_state_bits_ = next;
             ++owner_weapon_epoch_;
             if (s == UnitState::BeingReclaimed) note_order_work_changed();
+            if (s == UnitState::Attacking || s == UnitState::Upgrading ||
+                s == UnitState::Attached) {
+                note_unit_step_and_blocker_changed();
+            }
         }
     }
     void set_unit_state(std::string_view state, bool v) {
@@ -3156,6 +3164,7 @@ private:
     void note_proj_world_changed();
     void note_intel_world_changed();
     void note_order_work_changed();
+    void note_unit_step_and_blocker_changed();
     void on_layer_changed();
     void on_economy_allocated();
     void on_cap_cost_changed();
@@ -3746,6 +3755,9 @@ struct UnitStepPrepass {
 
     bool has_prop_check = false;
     bool prop_has_hit = false;
+
+    bool has_unit_collision = false;
+    bool unit_collision_nonempty = false;
 
     bool has_platform_check = false;
     bool platform_overflow = false;

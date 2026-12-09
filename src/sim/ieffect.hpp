@@ -443,7 +443,10 @@ public:
     /// Destroy the effects attached to any entity in `destroyed_ids` in
     /// O(destroyed_ids) via the per-entity attachment index.
     void destroy_detached(std::span<const EntityId> destroyed_ids) {
-        if (attached_by_entity_.empty()) return;
+        if (attached_by_entity_.empty()) {
+            newly_attached_entities_.clear();
+            return;
+        }
         for (const EntityId id : destroyed_ids) {
             auto it = attached_by_entity_.find(id);
             if (it == attached_by_entity_.end()) continue;
@@ -456,6 +459,32 @@ public:
                 fx->mark_destroyed();
             }
         }
+        newly_attached_entities_.clear();
+    }
+
+    /// Destroy effects attached to entities in `destroyed_ids` or newly attached this beat
+    /// whenever `gone(id)` returns true, in O(destroyed + newly_attached).
+    template <typename Gone>
+    void destroy_detached(std::span<const EntityId> destroyed_ids, Gone gone) {
+        if (attached_by_entity_.empty()) {
+            newly_attached_entities_.clear();
+            return;
+        }
+        const auto check_id = [&](EntityId id) {
+            auto it = attached_by_entity_.find(id);
+            if (it == attached_by_entity_.end() || !gone(id)) return;
+            std::vector<IEffect*> list = std::move(it->second);
+            attached_by_entity_.erase(it);
+            for (IEffect* fx : list) {
+                if (!fx) continue;
+                fx->attached_entity_ = EntityId{};
+                fx->attached_idx_ = IEffect::kNoIndex;
+                fx->mark_destroyed();
+            }
+        };
+        for (const EntityId id : destroyed_ids) check_id(id);
+        for (const EntityId id : newly_attached_entities_) check_id(id);
+        newly_attached_entities_.clear();
     }
 
     /// Destroy the effects that follow an entity which is gone: its attached
@@ -464,6 +493,7 @@ public:
     template <typename Gone>
         requires(!std::convertible_to<Gone, std::span<const EntityId>>)
     void destroy_detached(Gone gone) {
+        newly_attached_entities_.clear();
         if (attached_by_entity_.empty()) return;
         for (auto it = attached_by_entity_.begin(); it != attached_by_entity_.end();) {
             if (gone(it->first)) {
@@ -837,6 +867,7 @@ private:
         decal_log_min_seq_ = decal_change_seq_ + 1;
         ++decal_reload_epoch_;
         attached_by_entity_.clear();
+        newly_attached_entities_.clear();
         timed_heap_.clear();
         pending_gc_.clear();
         id_map_.clear();
@@ -956,6 +987,7 @@ private:
         remove_from_attached_watchlist(fx);
         if (target) {
             auto& vec = attached_by_entity_[target];
+            if (vec.empty()) newly_attached_entities_.push_back(target);
             fx->attached_entity_ = target;
             fx->attached_idx_ = static_cast<u32>(vec.size());
             vec.push_back(fx);
@@ -1002,6 +1034,7 @@ private:
     FlatIdMap id_map_;                           ///< lookup only; never iterated
     std::unordered_map<EntityId, std::vector<IEffect*>>
         attached_by_entity_; ///< transient per-entity index for destroy_detached
+    std::vector<EntityId> newly_attached_entities_; ///< transient entities newly attached this beat
     std::vector<TimedEntry> timed_heap_;         ///< transient min-heap for expire_timed
     std::vector<IEffect*> pending_gc_;           ///< transient queue of destroyed effects
     std::unordered_map<std::string, std::optional<f64>, SvHash, SvEqual>

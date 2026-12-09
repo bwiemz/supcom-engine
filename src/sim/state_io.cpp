@@ -641,7 +641,8 @@ void StateIO::save(StateWriter& w, const SimState& sim) {
     // raised_platform_grid_w_, raised_platform_grid_h_, raised_platform_cached_count_,
     // raised_platforms_grid_dirty_, units_by_army_dirty_, units_by_army_cache_,
     // force_serial_weapons_, force_serial_orders_, force_serial_projectiles_,
-    // force_serial_recon_, force_serial_units_: transient caches/epochs/test-knobs.
+    // force_serial_recon_, force_serial_units_, path_speculator_, effect_detached_full_scan_:
+    // transient caches/epochs/test-knobs.
     save_by_id(w, sim.prev_entity_vis_, [&](const auto& snaps) {
         for (const SimState::EntityVisSnapshot& s : snaps) {
             w.b(s.vision);
@@ -988,6 +989,8 @@ void StateIO::load(StateReader& r, SimState& sim) {
     rng.gaussian_ = r.f32v();
     rng.has_gaussian_ = r.b();
     load_path_maps(r, sim);
+    sim.path_speculator_.reset();
+    sim.effect_detached_full_scan_ = true;
 }
 
 // ------------------------------------------------------------- Snapshot

@@ -547,8 +547,9 @@ void StateIO::save(StateWriter& w, const IEffectRegistry& fx) {
     }
     // chunks_, free_slots_, non_decal_effects_, decal_effects_, all_cache_, all_version_,
     // all_cache_version_, decal_changes_, decal_change_seq_, decal_log_min_seq_,
-    // decal_reload_epoch_, id_map_, attached_by_entity_, timed_heap_, pending_gc_,
-    // current_decal_slab_: pool storage and derived indices rebuilt from saved effects on load.
+    // decal_reload_epoch_, id_map_, attached_by_entity_, newly_attached_entities_, timed_heap_,
+    // pending_gc_, current_decal_slab_: pool storage and derived indices rebuilt from saved effects
+    // on load.
     // lifetime_by_blueprint_, effect_bp_cache_, ts_bp_cache_, ts_bp_cache_epoch_,
     // ts_decal_str_cache_, ts_decal_str_epoch_, bp_cache_store_tag_, bp_cache_store_count_: caches
     w.u32v(fx.next_id_);

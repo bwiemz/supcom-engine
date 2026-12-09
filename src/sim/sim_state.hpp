@@ -57,7 +57,9 @@ class VirtualFileSystem;
 
 namespace osc::sim {
 
-class LineColliderGrid;
+struct LineColliderGrid;
+struct UnitCollisionHits;
+struct UnitStepPrepass;
 struct ProjectileBlueprintInfo;
 struct ProjectileSpeculativeStep;
 struct UnitStepPrepass;
@@ -436,6 +438,9 @@ public:
     void bump_intel_world_epoch() { ++intel_world_epoch_; }
     u64 order_work_epoch() const { return order_work_epoch_; }
     void bump_order_work_epoch() { ++order_work_epoch_; }
+    void bump_unit_step_world_epoch() { ++unit_step_world_epoch_; }
+    bool path_speculator_active() const noexcept { return path_speculator_.active(); }
+    void note_path_blocker_entity(const Entity& entity) noexcept;
 
     /// Lifecycle hooks invoked by Entity mutators (zero edits to EntityRegistry required).
     void on_entity_registered(Entity& entity);
@@ -1237,6 +1242,7 @@ private:
                              const LineColliderGrid* line_grid = nullptr,
                              bool proj_spec_delta_verified = false,
                              const UnitStepPrepass* unit_prepass = nullptr,
+                             const UnitCollisionHits* unit_col_hits = nullptr,
                              bool unit_spatial_valid = false, bool unit_prop_valid = false);
     /// What follows a unit separation or no-rush moved after the walk follows it again.
     void refollow_attached();
@@ -1399,6 +1405,11 @@ private:
     std::unique_ptr<PathTables> path_tables_;
     /// Shared transient prepare_move search cache across navigating units.
     PrepareMoveCache prepare_move_cache_;
+    /// Transient cross-army path-queue speculator active during `tick_armies()`.
+    path::CrossArmyPathSpeculator path_speculator_;
+    /// Transient latch: run full predicate scan for `effect_registry_.destroy_detached` on the
+    /// first beat and immediately after `StateIO::load`, then O(destroyed) every beat thereafter.
+    bool effect_detached_full_scan_ = true;
     UnitBlockers unit_blockers_{*this};
     DebugCanvas debug_canvas_;           // see debug_canvas
     std::vector<DebugLine> debug_lines_; // see debug_canvas

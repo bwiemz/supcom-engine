@@ -636,6 +636,7 @@ f32 Unit::skirt_reach() const {
 
 void Unit::on_command_added(const UnitCommand& cmd, bool front_changed) {
     ++owner_weapon_epoch_;
+    if (front_changed) note_unit_step_and_blocker_changed();
     if (destroyed()) return;
     const EntityRegistry* reg = registry();
     if (!reg) return;
@@ -654,6 +655,7 @@ void Unit::on_command_added(const UnitCommand& cmd, bool front_changed) {
 
 void Unit::on_command_removed(u32 cmd_id, CommandType type, bool front_changed) {
     ++owner_weapon_epoch_;
+    if (front_changed) note_unit_step_and_blocker_changed();
     if (destroyed()) return;
     const EntityRegistry* reg = registry();
     if (!reg) return;
@@ -670,6 +672,7 @@ void Unit::on_command_removed(u32 cmd_id, CommandType type, bool front_changed) 
 
 void Unit::on_commands_clearing() {
     ++owner_weapon_epoch_;
+    note_unit_step_and_blocker_changed();
     if (destroyed()) return;
     const EntityRegistry* reg = registry();
     if (!reg) return;
@@ -711,6 +714,7 @@ void Unit::on_category_added(u32 cat_id) {
 }
 
 void Unit::note_command_edited() {
+    note_unit_step_and_blocker_changed();
     if (const EntityRegistry* reg = registry()) {
         reg->note_favors_water_changed();
     }
@@ -736,6 +740,9 @@ void Unit::note_raised_platforms_changed() {
 void Unit::note_target_world_changed() {
     if (SimState* s = sim_state(); s && !s->destroying()) {
         s->bump_target_world_epoch();
+        if (s->path_speculator_active()) {
+            s->note_path_blocker_entity(*this);
+        }
     }
 }
 
@@ -754,6 +761,15 @@ void Unit::note_intel_world_changed() {
 void Unit::note_order_work_changed() {
     if (SimState* s = sim_state(); s && !s->destroying()) {
         s->bump_order_work_epoch();
+    }
+}
+
+void Unit::note_unit_step_and_blocker_changed() {
+    if (SimState* s = sim_state(); s && !s->destroying()) {
+        s->bump_unit_step_world_epoch();
+        if (s->path_speculator_active()) {
+            s->note_path_blocker_entity(*this);
+        }
     }
 }
 
@@ -960,6 +976,10 @@ void Unit::begin_dying() {
         s->bump_target_world_epoch();
         s->bump_proj_world_epoch();
         s->bump_intel_world_epoch();
+        s->bump_unit_step_world_epoch();
+        if (s->path_speculator_active()) {
+            s->note_path_blocker_entity(*this);
+        }
     }
     if (const EntityRegistry* reg = registry()) {
         reg->note_unit_began_dying(*this);
@@ -5801,9 +5821,9 @@ void Unit::on_bone_data_changed() {
 
 void Unit::rebuild_manipulator_flags() {
     ++manipulator_version_;
-    // W7-S1 integration hookup: flip to true at Wave 7 merge once Branch C's manipulator.cpp
-    // AnimManipulator ensure_pose() hooks land.
-    static constexpr bool kDeferAnimManipulator = false;
+    // W7-S1 + Branch C L7.4: AnimManipulator ensure_pose() hooks are active, so idle units with
+    // only an AnimManipulator defer pose recomputation until render capture or Lua bone reads.
+    static constexpr bool kDeferAnimManipulator = true;
     has_builder_arm_ = false;
     has_collision_detector_ = false;
     has_slaver_ = false;

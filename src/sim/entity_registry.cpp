@@ -585,6 +585,7 @@ void EntityRegistry::unregister_entity(EntityId id) {
         dirty_coords_has_dead_ = true;
     }
     entity->set_registry(nullptr);
+    destroyed_this_tick_.push_back(id);
     ++destroy_epoch_;
     Entity& ref = *entity;
     graveyard_.push_back(std::move(entity)); // freed by collect_garbage()
@@ -604,6 +605,7 @@ void EntityRegistry::destroy(Entity& entity) {
 }
 
 void EntityRegistry::note_entity_marked_destroyed(Entity& entity) const {
+    destroyed_this_tick_.push_back(entity.entity_id());
     if (entity.is_prop()) {
         note_prop_removed(static_cast<const Prop&>(entity));
         return;

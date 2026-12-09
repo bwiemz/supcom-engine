@@ -123,6 +123,35 @@ SimState* SimState::from_registry(const EntityRegistry* reg) {
     return it != g_registry_to_sim.end() ? it->second : nullptr;
 }
 
+void SimState::note_path_blocker_entity(const Entity& entity) noexcept {
+    if (!path_speculator_.active() || !entity.is_unit()) return;
+    Vector3 bmin{};
+    Vector3 bmax{};
+    if (!entity.cached_world_aabb(bmin, bmax) || !std::isfinite(bmin.x) || !std::isfinite(bmin.z) ||
+        !std::isfinite(bmax.x) || !std::isfinite(bmax.z)) {
+        path_speculator_.invalidate_blockers();
+        return;
+    }
+    f32 min_x = bmin.x - 1.0f;
+    f32 min_z = bmin.z - 1.0f;
+    f32 max_x = bmax.x + 1.0f;
+    f32 max_z = bmax.z + 1.0f;
+    const Vector3& lp = entity.last_position();
+    const Vector3& p = entity.position();
+    if (lp.x != p.x || lp.z != p.z) {
+        const f32 r = entity.shape_reach() + 1.0f;
+        if (!std::isfinite(lp.x) || !std::isfinite(lp.z) || !std::isfinite(r)) {
+            path_speculator_.invalidate_blockers();
+            return;
+        }
+        min_x = std::min(min_x, lp.x - r);
+        min_z = std::min(min_z, lp.z - r);
+        max_x = std::max(max_x, lp.x + r);
+        max_z = std::max(max_z, lp.z + r);
+    }
+    path_speculator_.note_blocker_rect(min_x, min_z, max_x, max_z);
+}
+
 void SimState::on_entity_registered(Entity& entity) {
     if (entity.is_unit()) {
         ++target_world_epoch_;
@@ -132,6 +161,7 @@ void SimState::on_entity_registered(Entity& entity) {
         ++unit_step_world_epoch_;
         units_by_army_dirty_ = true;
         raised_platforms_grid_dirty_ = true;
+        note_path_blocker_entity(entity);
     } else if (entity.is_shield()) {
         note_proj_collider_changed(entity);
         shield_entities_dirty_ = true;
@@ -153,6 +183,7 @@ void SimState::on_entity_unlinking(Entity& entity) {
         ++unit_step_world_epoch_;
         units_by_army_dirty_ = true;
         raised_platforms_grid_dirty_ = true;
+        note_path_blocker_entity(entity);
     } else if (entity.is_shield()) {
         note_proj_collider_removed(entity.entity_id());
         shield_entities_dirty_ = true;
@@ -174,6 +205,7 @@ void SimState::on_entity_destroyed_flag(Entity& entity) {
         ++unit_step_world_epoch_;
         units_by_army_dirty_ = true;
         raised_platforms_grid_dirty_ = true;
+        note_path_blocker_entity(entity);
     } else if (entity.is_shield()) {
         note_proj_collider_removed(entity.entity_id());
         shield_entities_dirty_ = true;
@@ -193,6 +225,7 @@ void SimState::on_entity_army_changed(Entity& entity) {
         ++intel_world_epoch_;
         ++unit_step_world_epoch_;
         units_by_army_dirty_ = true;
+        if (path_speculator_.active()) path_speculator_.invalidate_blockers();
     } else if (entity.is_shield()) {
         note_proj_collider_changed(entity);
     } else if (!entity.is_prop()) {
@@ -208,6 +241,7 @@ void SimState::on_entity_shape_changed(Entity& entity) {
         note_proj_collider_changed(entity);
         ++unit_step_world_epoch_;
         raised_platforms_grid_dirty_ = true;
+        if (path_speculator_.active()) path_speculator_.invalidate_blockers();
     } else if (!entity.is_prop()) {
         note_proj_collider_changed(entity);
     } else {
@@ -222,6 +256,7 @@ void SimState::on_entity_coords_advanced(Entity& entity) {
         ++intel_world_epoch_;
         ++unit_step_world_epoch_;
         raised_platforms_grid_dirty_ = true;
+        note_path_blocker_entity(entity);
     } else if (entity.is_shield()) {
         note_proj_collider_changed(entity);
     } else if (entity.is_prop()) {
@@ -346,6 +381,9 @@ OccupancyRect SimState::move_bounds(i32 army, bool whole_map_if_allowed) {
 
 u8 SimState::footprint_fits_at(const blueprints::Footprint& fp, f32 wx, f32 wz) const {
     if (!terrain_) return 0;
+    if (path_tables_) {
+        return path_tables_->caps_cache().footprint_fits_at(fp, *terrain_, occupancy_, wx, wz);
+    }
     const OccupancyRect r = footprint_rect(fp, wx, wz);
     return footprint_fits(fp, *terrain_, occupancy_, r.x0, r.z0);
 }
@@ -1182,7 +1220,8 @@ void SimState::rebuild_raised_platform_grid(const std::vector<Unit*>& platforms)
 Entity::Walk SimState::step_entity(Entity& e, bool attached, SimContext& ctx,
                                    const ProjectileSpeculativeStep* proj_spec,
                                    const LineColliderGrid* line_grid, bool proj_spec_delta_verified,
-                                   const Unit::StepPrepass* unit_prepass, bool unit_spatial_valid,
+                                   const Unit::StepPrepass* unit_prepass,
+                                   const UnitCollisionHits* unit_col_hits, bool unit_spatial_valid,
                                    bool unit_prop_valid) {
     if (e.is_unit()) {
         auto& unit = static_cast<Unit&>(e);
@@ -1314,9 +1353,15 @@ Entity::Walk SimState::step_entity(Entity& e, bool attached, SimContext& ctx,
                 }
             }
         }
-        // Wave 7 merge hookup (Branch A W7-P4): when `compute_unit_collision_hits` is wired into
-        // `Unit::StepPrepass`, apply precomputed collision pushes here when `unit_spatial_valid`.
-        if (moho_pathing_) collide_units(*this, unit);
+        if (moho_pathing_) {
+            if (unit_prop_valid && unit_prepass && unit_prepass->has_unit_collision) {
+                if (unit_prepass->unit_collision_nonempty && unit_col_hits) {
+                    apply_unit_collision_hits(*this, unit, *unit_col_hits);
+                }
+            } else {
+                collide_units(*this, unit);
+            }
+        }
         struct StepPrepassGuard {
             ~StepPrepassGuard() { Unit::set_step_prepass(nullptr); }
         } prepass_guard;
@@ -3203,10 +3248,17 @@ void SimState::end_beat(bool ticked) {
     // VFX: expire timed effects (decals, splats) and garbage collect destroyed ones
     {
         PROFILE_ZONE("Sim::vfx_gc");
-        effect_registry_.destroy_detached([&](EntityId id) {
+        const auto is_entity_gone = [&](EntityId id) {
             const Entity* e = entity_registry_.find(id);
             return !e || e->destroyed();
-        });
+        };
+        if (effect_detached_full_scan_) {
+            effect_registry_.destroy_detached(is_entity_gone);
+            effect_detached_full_scan_ = false;
+        } else {
+            effect_registry_.destroy_detached(entity_registry_.destroyed_this_tick(),
+                                              is_entity_gone);
+        }
         entity_registry_.clear_destroyed_this_tick();
         effect_registry_.expire_timed(game_time_);
         effect_registry_.gc([&](IEffect& fx) {
@@ -3497,12 +3549,20 @@ void SimState::tick_armies() {
     const size_t n = armies_.size();
     tick_army_units_.resize(n + 1);
     for (auto& v : tick_army_units_) v.clear();
+    thread_local std::vector<std::vector<Unit*>> tick_army_ptrs;
+    tick_army_ptrs.resize(n + 1);
+    for (auto& v : tick_army_ptrs) v.clear();
     if (n <= EntityRegistry::kIndexedArmies) {
         for (size_t i = 0; i < n; ++i) {
             const auto& list = entity_registry_.army_units(static_cast<i32>(i));
             auto& out = tick_army_units_[i];
+            auto& out_ptrs = tick_army_ptrs[i];
             out.reserve(list.size());
-            for (const Unit* u : list) out.push_back(u->entity_id());
+            out_ptrs.reserve(list.size());
+            for (Unit* u : list) {
+                out.push_back(u->entity_id());
+                out_ptrs.push_back(u);
+            }
         }
         const auto& overflow = entity_registry_.overflow_army_units();
         bool any_unlisted = !overflow.empty();
@@ -3510,7 +3570,7 @@ void SimState::tick_armies() {
             any_unlisted = !entity_registry_.army_units(static_cast<i32>(a)).empty();
         }
         if (any_unlisted) {
-            std::vector<const Unit*> unlisted(overflow.begin(), overflow.end());
+            std::vector<Unit*> unlisted(overflow.begin(), overflow.end());
             for (size_t a = n; a < EntityRegistry::kIndexedArmies; ++a) {
                 const auto& extra = entity_registry_.army_units(static_cast<i32>(a));
                 unlisted.insert(unlisted.end(), extra.begin(), extra.end());
@@ -3521,34 +3581,60 @@ void SimState::tick_armies() {
                 });
             }
             auto& out = tick_army_units_[n];
+            auto& out_ptrs = tick_army_ptrs[n];
             out.reserve(unlisted.size());
-            for (const Unit* u : unlisted) out.push_back(u->entity_id());
+            out_ptrs.reserve(unlisted.size());
+            for (Unit* u : unlisted) {
+                out.push_back(u->entity_id());
+                out_ptrs.push_back(u);
+            }
         }
     } else {
         entity_registry_.for_each_unit([&](Entity& e) {
             const i32 army = e.army();
-            const bool listed = army >= 0 && static_cast<size_t>(army) < n;
-            tick_army_units_[listed ? static_cast<size_t>(army) : n].push_back(e.entity_id());
+            const size_t slot =
+                (army >= 0 && static_cast<size_t>(army) < n) ? static_cast<size_t>(army) : n;
+            tick_army_units_[slot].push_back(e.entity_id());
+            tick_army_ptrs[slot].push_back(static_cast<Unit*>(&e));
         });
     }
-    thread_local path::CrossArmyPathSpeculator path_speculator;
     if (path_tables_ && n >= 2 && worker_pool().workers() > 0) {
         thread_local std::vector<path::CrossArmyPathSpeculator::Request> spec_reqs;
         spec_reqs.resize(n);
         for (size_t a = 0; a < n; ++a) {
             spec_reqs[a] = {&armies_[a]->path_queue(), path::kArmyPathBudget};
         }
-        path_speculator.speculate(*path_tables_, occupancy_, spec_reqs, &worker_pool());
+        path_speculator_.speculate(*path_tables_, occupancy_, spec_reqs, &worker_pool(),
+                                   /*allow_blockers=*/true);
     }
+    thread_local std::vector<Unit*> nav_ptrs;
+    thread_local std::vector<u8> nav_busy_before;
     for (size_t index = 0; index < tick_army_units_.size(); ++index) {
         const std::vector<EntityId>& units = tick_army_units_[index];
+        const std::vector<Unit*>& army_ptrs = tick_army_ptrs[index];
+        const bool track_blockers = path_speculator_.active();
+        if (track_blockers) {
+            nav_busy_before.resize(army_ptrs.size());
+            for (size_t k = 0; k < army_ptrs.size(); ++k) {
+                const Unit* u = army_ptrs[k];
+                nav_busy_before[k] =
+                    (u && u->in_registry() && !u->destroyed() && u->navigator().busy()) ? 1u : 0u;
+            }
+        }
         if (index < n) {
             tick_army_economy(index);
         }
         if (moho_pathing_) {
             {
                 PROFILE_ZONE("Sim::armies_nav");
-                navigate_units(units);
+                nav_ptrs.clear();
+                nav_ptrs.reserve(army_ptrs.size());
+                for (Unit* u : army_ptrs) {
+                    if (u && u->in_registry() && !u->destroyed()) nav_ptrs.push_back(u);
+                }
+                navigate_units_parallel(*this,
+                                        std::span<Unit* const>(nav_ptrs.data(), nav_ptrs.size()),
+                                        prepare_move_cache_, &worker_pool());
             }
             {
                 PROFILE_ZONE("Sim::armies_steer");
@@ -3568,14 +3654,24 @@ void SimState::tick_armies() {
         } else {
             tick_army_weapons(units, ctx);
         }
+        if (track_blockers && path_speculator_.active()) {
+            for (size_t k = 0; k < army_ptrs.size(); ++k) {
+                const Unit* u = army_ptrs[k];
+                const u8 after =
+                    (u && u->in_registry() && !u->destroyed() && u->navigator().busy()) ? 1u : 0u;
+                if (after != nav_busy_before[k] && u) {
+                    note_path_blocker_entity(*u);
+                }
+            }
+        }
         if (path_tables_ && index < n) {
             PROFILE_ZONE("Sim::armies_path_queue");
             i32 budget = path::kArmyPathBudget;
-            path_speculator.commit_or_work(index, armies_[index]->path_queue(), *path_tables_,
-                                           occupancy_, budget, &worker_pool());
+            path_speculator_.commit_or_work(index, armies_[index]->path_queue(), *path_tables_,
+                                            occupancy_, budget, &worker_pool());
         }
     }
-    path_speculator.reset();
+    path_speculator_.reset();
 }
 
 void SimState::tick_army_weapons(const std::vector<EntityId>& units, SimContext& ctx) {
@@ -4025,9 +4121,11 @@ void SimState::update_entities() {
     };
     thread_local std::vector<SpecUnitJob> unit_jobs;
     thread_local std::vector<Unit::StepPrepass> unit_prepasses;
+    thread_local std::vector<UnitCollisionHits> unit_col_hits;
     thread_local std::vector<u32> unit_slot_by_walk;
     unit_jobs.clear();
     unit_prepasses.clear();
+    unit_col_hits.clear();
     constexpr u32 kNoUnitSlot = ~u32{0};
     constexpr size_t kUnitParallelThreshold = 32;
     constexpr size_t kUnitRespecThreshold = 64;
@@ -4069,6 +4167,9 @@ void SimState::update_entities() {
         }
 
         unit_prepasses.resize(unit_jobs.size());
+        if (unit_col_hits.size() < unit_jobs.size()) {
+            unit_col_hits.resize(unit_jobs.size());
+        }
         if (unit_slot_by_walk.size() < limit) {
             unit_slot_by_walk.resize(limit, kNoUnitSlot);
         }
@@ -4086,6 +4187,7 @@ void SimState::update_entities() {
 
         const SpecUnitJob* const jobs_data = unit_jobs.data();
         Unit::StepPrepass* const pre_data = unit_prepasses.data();
+        UnitCollisionHits* const col_hits_data = unit_col_hits.data();
         const map::Terrain* const terr = terrain_.get();
         const u32 cur_tick = tick_count_;
         const bool moho = moho_pathing_;
@@ -4231,7 +4333,15 @@ void SimState::update_entities() {
                     }
                 }
 
-                // 3. Terrain/layer/ground_stance/air track_lift_ground read-only probes.
+                // 3. Unit-on-unit collision read-only broadphase + OBB contact (W7-P4).
+                if (moho) {
+                    out.has_unit_collision = true;
+                    out.unit_collision_nonempty =
+                        compute_unit_collision_hits(*this, u, true, col_hits_data[k]) &&
+                        col_hits_data[k].size() > 0;
+                }
+
+                // 4. Terrain/layer/ground_stance/air track_lift_ground read-only probes.
                 u.compute_step_terrain_prepass(terr, moho, out);
             }
         });
@@ -4414,6 +4524,7 @@ void SimState::update_entities() {
             zone_guard.switch_to(want, zone_name(want));
         }
         const Unit::StepPrepass* unit_prepass = nullptr;
+        const UnitCollisionHits* unit_col_hit_ptr = nullptr;
         bool unit_spatial_valid = false;
         bool unit_prop_valid = false;
         const u64 unit_epoch_before = unit_step_world_epoch_;
@@ -4455,6 +4566,7 @@ void SimState::update_entities() {
                             eq_v3(u->motion_velocity(), cand.snapshot_motion_vel) &&
                             eq_v3(u->velocity(), cand.snapshot_vel);
                         unit_prepass = &cand;
+                        unit_col_hit_ptr = &unit_col_hits[slot];
                         unit_spatial_valid =
                             inputs_unchanged && (unit_step_world_epoch_ == unit_spec_world_epoch);
                         unit_prop_valid =
@@ -4509,7 +4621,7 @@ void SimState::update_entities() {
         const u64 destroy_epoch_before = entity_registry_.destroy_epoch();
         const Entity::Walk next =
             step_entity(*e, parent != nullptr, ctx, proj_spec, line_grid, proj_spec_delta_verified,
-                        unit_prepass, unit_spatial_valid, unit_prop_valid);
+                        unit_prepass, unit_col_hit_ptr, unit_spatial_valid, unit_prop_valid);
         if (unit_spec_active) {
             if (unit_step_world_epoch_ != unit_epoch_before) {
                 unit_quiet_since_mutation = 0;

@@ -738,12 +738,8 @@ void resolve_moho(SimState& sim, Unit& owner) {
 
 } // namespace
 
-std::optional<u64> unit_cell_order_key(const EntityRegistry& /*registry*/, const Entity& /*e*/) {
-    // HOOKUP (integration, once EntityRegistry exposes it): the unit's place in
-    // any_unit_collider's unit_cells_ walk, (cell index in walk order << 32) | slot in that
-    // cell, i.e. `return registry.unit_cell_order_key(e.entity_id());`. Until then no key, and
-    // a collision with several hits takes any_unit_collider itself, as before.
-    return std::nullopt;
+std::optional<u64> unit_cell_order_key(const EntityRegistry& registry, const Entity& e) {
+    return registry.unit_cell_order_key(e.entity_id());
 }
 
 /// Moho's unit half of CUnitMotion::ProcessSurfaceCollisionFromLastMove and
@@ -948,20 +944,13 @@ bool compute_unit_collision_hits(const SimState& sim, const Unit& owner, bool al
     return true;
 }
 
-namespace {
-
-/// Moho's unit half of CUnitMotion::ProcessSurfaceCollisionFromLastMove and
-/// Sim::DoCollisionsFor (FAF 0x00597CD0): the units its box overlaps are pushed apart,
-/// the push shared by their masses.
-void collide_moho_units(SimState& sim, Unit& owner, bool allow_cells_fast_path) {
-    thread_local UnitCollisionHits hits;
-    if (!compute_unit_collision_hits(sim, owner, allow_cells_fast_path, hits)) return;
+void apply_unit_collision_hits(SimState& sim, Unit& owner, const UnitCollisionHits& hits) {
     using Hit = UnitCollisionHit;
     const auto& small_hits = hits.small;
     const size_t small_count = hits.small_count;
     const auto& extra_hits = hits.extra;
-    const Vector3& ov = owner.motion_velocity();
     if (small_count == 0) return;
+    const Vector3& ov = owner.motion_velocity();
     const f32 owner_mass = owner.load_metric();
     const f32 speed = std::sqrt(ov.x * ov.x + ov.y * ov.y + ov.z * ov.z);
     const f32 approach = std::min(owner.max_speed() * 0.1f, speed);
@@ -988,6 +977,17 @@ void collide_moho_units(SimState& sim, Unit& owner, bool allow_cells_fast_path) 
     };
     for (size_t i = 0; i < small_count; ++i) apply_hit(small_hits[i]);
     for (const Hit& hit : extra_hits) apply_hit(hit);
+}
+
+namespace {
+
+/// Moho's unit half of CUnitMotion::ProcessSurfaceCollisionFromLastMove and
+/// Sim::DoCollisionsFor (FAF 0x00597CD0): the units its box overlaps are pushed apart,
+/// the push shared by their masses.
+void collide_moho_units(SimState& sim, Unit& owner, bool allow_cells_fast_path) {
+    thread_local UnitCollisionHits hits;
+    if (!compute_unit_collision_hits(sim, owner, allow_cells_fast_path, hits)) return;
+    apply_unit_collision_hits(sim, owner, hits);
 }
 
 /// ProcessSplineMovement's mPausedForStateTransition: held still, the steering stops and

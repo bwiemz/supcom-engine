@@ -91,6 +91,8 @@ struct UnitCollisionHits {
 /// else `out` holds what it hits, in the order collide_units applies the pushes.
 bool compute_unit_collision_hits(const SimState& sim, const Unit& owner, bool allow_cells_fast_path,
                                  UnitCollisionHits& out);
+/// Serial commit half of `compute_unit_collision_hits`: applies impulses in Moho's exact order.
+void apply_unit_collision_hits(SimState& sim, Unit& owner, const UnitCollisionHits& hits);
 /// A unit's place in EntityRegistry::any_unit_collider's unit_cells_ walk (cell in walk order,
 /// then slot), or none when the registry can't tell (then multi-hit collisions take the walk).
 std::optional<u64> unit_cell_order_key(const EntityRegistry& registry, const Entity& e);
