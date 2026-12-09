@@ -433,6 +433,8 @@ public:
     }
     u64 intel_world_epoch() const { return intel_world_epoch_; }
     void bump_intel_world_epoch() { ++intel_world_epoch_; }
+    u64 order_work_epoch() const { return order_work_epoch_; }
+    void bump_order_work_epoch() { ++order_work_epoch_; }
 
     /// Lifecycle hooks invoked by Entity mutators (zero edits to EntityRegistry required).
     void on_entity_registered(Entity& entity);
@@ -1320,7 +1322,7 @@ private:
     void refresh_one_blip(const Entity& e, BlipSnapshot* snaps);
     void refresh_one_blip(EntityId id, std::array<BlipSnapshot, MAX_VIS_ARMIES>& snaps);
     /// The units alive, by army, then id: the order Moho's ReconTick walks them in (EntId).
-    void fill_units_by_army(std::vector<EntityId>& out) const;
+    void fill_units_by_army(std::vector<std::pair<EntityId, Unit*>>& out) const;
     void recon_tick(u32 army);
     void forget_gone(u32 army);
     bool holds_blip(const Entity& e, u32 army) const;
@@ -1520,7 +1522,7 @@ private:
     // Entities that have blip objects in Lua (push_blip), in id order.
     std::set<EntityId> blip_objects_;
     // Transient recon/blip tracking scratch (rebuilt on StateIO::load in build_intel_grids).
-    std::vector<EntityId> recon_units_scratch_;
+    std::vector<std::pair<EntityId, Unit*>> recon_units_scratch_;
     u32 recon_held_stamp_ = 0;
     u32 gone_full_scan_mask_ = 0;
     bool blips_full_refresh_ = false;
@@ -1530,6 +1532,7 @@ private:
     u64 target_world_epoch_ = 1;
     u64 proj_world_epoch_ = 1;
     u64 intel_world_epoch_ = 1;
+    u64 order_work_epoch_ = 1;
 
     // S7: compact live shield index (ascending EntityId order, lazy rebuild).
     mutable std::vector<Entity*> shield_entities_;
@@ -1551,9 +1554,9 @@ private:
     mutable size_t raised_platform_cached_count_ = 0;
     mutable bool raised_platforms_grid_dirty_ = true;
 
-    // S5: dirty-tracked unit list in (army, EntityId) order for recon_tick.
+    // S5: dirty-tracked unit list in (army, EntityId) order for recon_tick (caches Unit* to skip find()).
     mutable bool units_by_army_dirty_ = true;
-    mutable std::vector<EntityId> units_by_army_cache_;
+    mutable std::vector<std::pair<EntityId, Unit*>> units_by_army_cache_;
 
     // Speculative-vs-forced-serial parity switches (tests only; false by default).
     bool force_serial_weapons_ = false;

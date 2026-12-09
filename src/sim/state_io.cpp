@@ -636,11 +636,11 @@ void StateIO::save(StateWriter& w, const SimState& sim) {
     w.b(sim.has_playable_rect_);
     // placement_rules_: a cache; s_sim_generation_: the process's;
     // destroying_, target_world_epoch_, proj_world_epoch_, intel_world_epoch_,
-    // shield_entities_, shield_entities_dirty_, raised_platform_boxes_, raised_platform_cells_,
-    // raised_platform_grid_w_, raised_platform_grid_h_, raised_platform_cached_count_,
-    // raised_platforms_grid_dirty_, units_by_army_dirty_, units_by_army_cache_,
-    // force_serial_weapons_, force_serial_orders_, force_serial_projectiles_,
-    // force_serial_recon_: transient caches/epochs/test-knobs rebuilt in build_intel_grids.
+    // order_work_epoch_, shield_entities_, shield_entities_dirty_, raised_platform_boxes_,
+    // raised_platform_cells_, raised_platform_grid_w_, raised_platform_grid_h_,
+    // raised_platform_cached_count_, raised_platforms_grid_dirty_, units_by_army_dirty_,
+    // units_by_army_cache_, force_serial_weapons_, force_serial_orders_,
+    // force_serial_projectiles_, force_serial_recon_: transient caches/epochs/test-knobs.
     save_by_id(w, sim.prev_entity_vis_, [&](const auto& snaps) {
         for (const SimState::EntityVisSnapshot& s : snaps) {
             w.b(s.vision);
@@ -847,10 +847,14 @@ void StateIO::load(StateReader& r, SimState& sim) {
     if (r.size(64) != sim.armies_.size()) return r.fail("another count of armies");
     for (auto& a : sim.armies_) {
         load(r, *a, sim);
-        // ArmyBrain transient epoch bindings (alliance_epoch_ptr_, target_world_epoch_ptr_,
-        // proj_world_epoch_ptr_, intel_world_epoch_ptr_; SimState::alliance_epoch_).
+        // ArmyBrain transient epoch bindings & cached stat pointers (alliance_epoch_ptr_,
+        // target_world_epoch_ptr_, proj_world_epoch_ptr_, intel_world_epoch_ptr_,
+        // cached_stats_, cached_stats_valid_; SimState::alliance_epoch_;
+        // InfluenceMap::structure_entries_, InfluenceMap::structures_dirty_).
         a->bind_alliance_epochs(&sim.alliance_epoch_, &sim.target_world_epoch_,
                                 &sim.proj_world_epoch_, &sim.intel_world_epoch_);
+        a->invalidate_cached_stats();
+        if (InfluenceMap* infl = a->influence_map()) infl->invalidate_structure_entries();
     }
     sim.tick_count_ = r.u32v();
     sim.beat_count_ = r.u32v();

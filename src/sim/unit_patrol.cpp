@@ -116,42 +116,123 @@ bool Unit::speculate_order_scan(const EntityRegistry& registry, const SimState& 
         return false;
     }
     const Weapon* weapon = scan_weapon();
-    if (!weapon || (weapon->ignore_if_disabled && !weapon->enabled)) {
+    const bool can_enemy_scan = weapon && !(weapon->ignore_if_disabled && !weapon->enabled);
+    static const CategoryName kPatrolHelper{"PATROLHELPER"};
+    static const CategoryName kCommand{"COMMAND"};
+    static const CategoryName kSubcommander{"SUBCOMMANDER"};
+    static const CategoryName kSacuBehavior{"SACU_BEHAVIOR"};
+    static const CategoryName kReclaim{"RECLAIM"};
+    static const CategoryName kReclaimable{"RECLAIMABLE"};
+    const bool in_formation = cmd.type == CommandType::AggressiveMove || !cmd.formation.empty();
+    const bool can_work_scan =
+        is_patrol && has_category(kPatrolHelper) &&
+        !(in_formation && (has_category(kCommand) || has_category(kSubcommander) ||
+                           has_category(kSacuBehavior)));
+    if (!can_enemy_scan && !can_work_scan) {
         return false;
     }
     const i32 own_army = army();
     if (own_army < 0 || static_cast<size_t>(own_army) >= sim.army_count()) {
         return false;
     }
-    const u32 enemy_mask = sim.enemy_army_mask(own_army);
-    const f32 radius = guard_scan_radius();
-    thread_local std::vector<Entity*> candidates;
-    Entity* best = nullptr;
-    if (is_patrol) {
-        const PatrolBox box = patrol_box(*this, cmd);
-        const auto keep = [&](const Entity& e) {
-            return box.in_bounds(e.position()) && box.contains(e.position()) &&
-                   weapon->passes_enemy_filters(*this, static_cast<const Unit&>(e), &sim, registry);
-        };
-        registry.units_in_radius_for_armies_into(position().x, position().z, std::fabs(radius),
-                                                 enemy_mask, /*include_overflow=*/true, candidates,
-                                                 keep);
-        best = weapon->find_best_enemy_filtered(*this, candidates, radius, false, &sim, registry);
-    } else {
-        const auto keep = [&](const Entity& e) {
-            return weapon->passes_enemy_filters(*this, static_cast<const Unit&>(e), &sim, registry);
-        };
-        registry.units_in_radius_for_armies_into(position().x, position().z, radius, enemy_mask,
-                                                 /*include_overflow=*/true, candidates, keep);
-        best = weapon->find_best_enemy_filtered(*this, candidates, radius, false, &sim, registry);
+    out = {};
+    out.unit = this;
+    out.command_id = cmd.command_id;
+    out.owner_epoch = owner_weapon_epoch();
+    out.is_patrol = is_patrol;
+
+    if (can_enemy_scan) {
+        const u32 enemy_mask = sim.enemy_army_mask(own_army);
+        const f32 radius = guard_scan_radius();
+        thread_local std::vector<Entity*> candidates;
+        Entity* best = nullptr;
+        if (is_patrol) {
+            const PatrolBox box = patrol_box(*this, cmd);
+            const auto keep = [&](const Entity& e) {
+                return box.in_bounds(e.position()) && box.contains(e.position()) &&
+                       weapon->passes_enemy_filters(*this, static_cast<const Unit&>(e), &sim,
+                                                    registry);
+            };
+            registry.units_in_radius_for_armies_into(position().x, position().z, std::fabs(radius),
+                                                     enemy_mask, /*include_overflow=*/true,
+                                                     candidates, keep);
+            best =
+                weapon->find_best_enemy_filtered(*this, candidates, radius, false, &sim, registry);
+        } else {
+            const auto keep = [&](const Entity& e) {
+                return weapon->passes_enemy_filters(*this, static_cast<const Unit&>(e), &sim,
+                                                    registry);
+            };
+            registry.units_in_radius_for_armies_into(position().x, position().z, radius, enemy_mask,
+                                                     /*include_overflow=*/true, candidates, keep);
+            best =
+                weapon->find_best_enemy_filtered(*this, candidates, radius, false, &sim, registry);
+        }
+        out.has_enemy_scan = true;
+        out.weapon_digest = weapon->query_digest();
+        out.best_id = best ? best->entity_id() : EntityId{};
     }
-    out = {this,
-           cmd.command_id,
-           owner_weapon_epoch(),
-           weapon->query_digest(),
-           best ? best->entity_id() : EntityId{},
-           is_patrol};
-    return true;
+
+    if (can_work_scan && !out.best_id) {
+        const ArmyBrain* brain = sim.army_at(static_cast<size_t>(own_army));
+        const bool energy_full = brain && nearly_full(brain->economy().energy);
+        const bool mass_full = brain && nearly_full(brain->economy().mass);
+        const bool reclaims = has_category(kReclaim);
+        const PatrolBox box = patrol_box(*this, cmd);
+        Entity* best = nullptr;
+        f32 best_dist2 = 0.0f;
+        box.for_each(registry, !reclaims, [&](Entity& entity) {
+            Entity* e = &entity;
+            const EntityId id = e->entity_id();
+            if (!box.contains(e->position())) return;
+            f32 weight = 1.0f;
+            if (!e->is_unit() || static_cast<const Unit&>(*e).is_dying()) {
+                if (!e->is_prop() || !reclaims) return;
+                const auto& prop = static_cast<const Prop&>(*e);
+                if (!prop.reclaimable_category) return;
+                if ((energy_full || mass_full) && (energy_full || prop.reclaim_energy_max <= 0) &&
+                    (mass_full || prop.reclaim_mass_max <= 0)) {
+                    return;
+                }
+                const auto& claimed = cmd.patrol_claimed;
+                if (std::find(claimed.begin(), claimed.end(), id) != claimed.end()) return;
+            } else {
+                const auto& other = static_cast<const Unit&>(*e);
+                if (&other == this || other.velocity().x != 0 || other.velocity().y != 0 ||
+                    other.velocity().z != 0 || other.is_air_unit() ||
+                    sim.is_neutral(own_army, other.army())) {
+                    return;
+                }
+                if (sim.is_enemy(own_army, other.army())) {
+                    if (!other.has_category(kReclaimable)) return;
+                    weight = 0.5f;
+                } else {
+                    if (!energy_full || !mass_full || other.health() >= other.max_health() * 0.9f ||
+                        other.has_unit_state(UnitState::BeingReclaimed)) {
+                        return;
+                    }
+                    weight = 2.0f;
+                }
+            }
+            if (off_map(sim, e->position(), 1.0f) || sim.outside_no_rush(own_army, e->position())) {
+                return;
+            }
+            const f32 dx = position().x - e->position().x;
+            const f32 dy = position().y - e->position().y;
+            const f32 dz = position().z - e->position().z;
+            const f32 dist2 = (dx * dx + dy * dy + dz * dz) * weight;
+            if (!best || dist2 < best_dist2 || (dist2 == best_dist2 && id < best->entity_id())) {
+                best = e;
+                best_dist2 = dist2;
+            }
+        });
+        out.has_work_scan = true;
+        out.best_work_id = best ? best->entity_id() : EntityId{};
+        out.work_energy_full = energy_full;
+        out.work_mass_full = mass_full;
+        out.work_claimed_size = static_cast<u32>(cmd.patrol_claimed.size());
+    }
+    return out.has_enemy_scan || out.has_work_scan;
 }
 
 const Weapon* Unit::scan_weapon() const {
@@ -226,7 +307,8 @@ Entity* Unit::find_patrol_target(const UnitCommand& cmd, SimContext& ctx) {
     if (const SpeculativeOrderPlan* plan = g_speculative_order_plan;
         plan && plan->entry && plan->world_epoch &&
         *plan->world_epoch == plan->snapshot_world_epoch && plan->entry->unit == this &&
-        plan->entry->is_patrol && plan->entry->command_id == cmd.command_id &&
+        plan->entry->has_enemy_scan && plan->entry->is_patrol &&
+        plan->entry->command_id == cmd.command_id &&
         owner_weapon_epoch() == plan->entry->owner_epoch &&
         weapon->query_digest() == plan->entry->weapon_digest) {
         return plan->entry->best_id ? ctx.registry.find(plan->entry->best_id) : nullptr;
@@ -269,6 +351,16 @@ Entity* Unit::find_patrol_work(const UnitCommand& cmd, SimContext& ctx) {
     const ArmyBrain* brain = army() >= 0 ? sim->army_at(static_cast<size_t>(army())) : nullptr;
     const bool energy_full = brain && nearly_full(brain->economy().energy);
     const bool mass_full = brain && nearly_full(brain->economy().mass);
+    if (const SpeculativeOrderPlan* plan = g_speculative_order_plan;
+        plan && plan->entry && plan->world_epoch && plan->work_epoch &&
+        *plan->world_epoch == plan->snapshot_world_epoch &&
+        *plan->work_epoch == plan->snapshot_work_epoch && plan->entry->unit == this &&
+        plan->entry->has_work_scan && plan->entry->command_id == cmd.command_id &&
+        owner_weapon_epoch() == plan->entry->owner_epoch &&
+        plan->entry->work_energy_full == energy_full && plan->entry->work_mass_full == mass_full &&
+        plan->entry->work_claimed_size == cmd.patrol_claimed.size()) {
+        return plan->entry->best_work_id ? ctx.registry.find(plan->entry->best_work_id) : nullptr;
+    }
     const bool reclaims = has_category(kReclaim);
     const PatrolBox box = patrol_box(*this, cmd);
     // The nearest (weighted), ties to the lowest id: Moho's walk in id order

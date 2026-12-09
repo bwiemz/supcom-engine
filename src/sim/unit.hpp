@@ -629,7 +629,12 @@ public:
     /// General.CapCost: what the unit counts against its army's unit cap
     /// (walls 0.1; drones, build bots and satellites 0).
     f32 cap_cost() const { return cap_cost_; }
-    void set_cap_cost(f32 c) { cap_cost_ = c; }
+    void set_cap_cost(f32 c) {
+        if (cap_cost_ != c) {
+            cap_cost_ = c;
+            on_cap_cost_changed();
+        }
+    }
     /// AI.GuardScanRadius: how far off its route a patrol takes on work,
     /// and how far from itself a guard takes on enemies.
     f32 guard_scan_radius() const { return guard_scan_radius_; }
@@ -715,7 +720,10 @@ public:
         return economy_ ? *economy_ : empty_economy();
     }
     UnitEconomy& economy() {
-        if (!economy_) economy_ = std::make_unique<UnitEconomy>();
+        if (!economy_) {
+            economy_ = std::make_unique<UnitEconomy>();
+            on_economy_allocated();
+        }
         return *economy_;
     }
     const UnitEconomy& economy() const noexcept { return economy_ro(); }
@@ -1124,7 +1132,10 @@ public:
     void abort_move();
     /// Moho's CUnitCommandQueue::NeedsUIRefresh: a head order of these types
     /// taken off the queue sets the unit's UI refresh flag.
-    void note_queue_head();
+    void note_queue_head() {
+        if (noted_head_ || !command_queue_.empty()) note_queue_head_impl();
+    }
+    void note_queue_head_impl();
     /// Moho's ClearCommandQueue: the head order's task ends with it, its callbacks now.
     /// `issued`: the order UNIT_IssueCommand clears the queue for.
     void clear_commands(SimContext& ctx, std::optional<CommandType> issued = std::nullopt);
@@ -1166,19 +1177,28 @@ public:
         return out;
     }
 
-    /// Speculative parallel patrol/guard enemy scan computed before serial Sim::orders commit.
+    /// Speculative parallel patrol/guard enemy & PATROLHELPER work scan computed before serial
+    /// Sim::orders commit.
     struct SpeculativeOrderScan {
         const Unit* unit = nullptr;
         u32 command_id = 0;
         u32 owner_epoch = 0;
         u64 weapon_digest = 0;
         EntityId best_id{};
+        EntityId best_work_id{};
+        u32 work_claimed_size = 0;
         bool is_patrol = false;
+        bool has_enemy_scan = false;
+        bool has_work_scan = false;
+        bool work_energy_full = false;
+        bool work_mass_full = false;
     };
     struct SpeculativeOrderPlan {
         const SpeculativeOrderScan* entry = nullptr;
         const u64* world_epoch = nullptr;
         u64 snapshot_world_epoch = 0;
+        const u64* work_epoch = nullptr;
+        u64 snapshot_work_epoch = 0;
     };
     static void set_speculative_order_plan(const SpeculativeOrderPlan* plan);
     static const SpeculativeOrderPlan* speculative_order_plan();
@@ -1516,6 +1536,7 @@ public:
         if (next != unit_state_bits_) {
             unit_state_bits_ = next;
             ++owner_weapon_epoch_;
+            if (s == UnitState::BeingReclaimed) note_order_work_changed();
         }
     }
     void set_unit_state(std::string_view state, bool v) {
@@ -3119,7 +3140,10 @@ private:
     void note_target_world_changed();
     void note_proj_world_changed();
     void note_intel_world_changed();
+    void note_order_work_changed();
     void on_layer_changed();
+    void on_economy_allocated();
+    void on_cap_cost_changed();
     void normalize_pending_orientation();
     bool bone_affected_by_deferred_pose(i32 bone) const;
     void note_motion_type_changed();
@@ -3623,6 +3647,7 @@ private:
     bool build_repairs_ = false;
     bool silo_assist_renewed_ = false;
     bool teleporting_ = false;
+    bool has_manual_fire_weapon_ = false; // transient: cached from weapons_ (rebuilt on StateIO::load)
     bool ferry_leg_set_ = false;
     bool refuel_started_ = false;
     bool dock_repair_asked_ = false;

@@ -1493,7 +1493,7 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     // pose_serial_, has_builder_arm_, has_collision_detector_, has_slaver_, has_aim_manipulator_,
     // has_anim_manipulator_, has_always_active_pose_, painted_enabled_mask_, can_defer_pose_,
     // in_manipulator_tick_, owner_weapon_epoch_, owner_pose_epoch_, manipulator_version_,
-    // pose_affected_mask_, recon_vis_:
+    // pose_affected_mask_, recon_vis_, has_manual_fire_weapon_:
     // update_pose's scratch and manipulator/intel/recon transient caches rebuilt on load.
     w.ids(u.cargo_ids());
     w.i32v(u.storage_slots_);
@@ -1925,9 +1925,11 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.command_queue_.resize(r.size(8));
     for (UnitCommand& c : u.command_queue_) load(r, c);
     u.weapons_.resize(r.size(8));
+    u.has_manual_fire_weapon_ = false;
     for (auto& wp : u.weapons_) {
         wp = std::make_unique<Weapon>();
         load(r, *wp);
+        if (wp->manual_fire) u.has_manual_fire_weapon_ = true;
     }
     {
         const size_t ro_n = r.size(8);
@@ -2547,7 +2549,9 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     // raised_platform_structures_dirty_, max_skirt_reach_, max_skirt_reach_dirty_,
     // target_grid_width_, target_grid_height_, target_cells_, target_army_counts_,
     // active_target_armies_mask_, target_grid_dirty_, army_units_, overflow_army_units_,
-    // armed_army_units_, armed_overflow_army_units_, army_units_dirty_, proj_cells_,
+    // armed_army_units_, armed_overflow_army_units_, econ_units_, econ_army_units_,
+    // econ_overflow_army_units_, army_units_dirty_, army_unit_cost_total_, army_unit_cost_dirty_,
+    // proj_cells_,
     // destroyed_this_tick_, live_queue_command_refs_, live_queue_command_refs_dirty_,
     // rally_units_, rally_units_dirty_, pending_kill_cleanup_, pending_kill_cleanup_dirty_,
     // storage_units_, storage_units_dirty_, jammer_units_, jammer_units_dirty_,

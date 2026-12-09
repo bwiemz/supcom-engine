@@ -155,6 +155,7 @@ const std::string& Unit::vert_event() const {
 }
 
 void Unit::add_weapon(std::unique_ptr<Weapon> w) {
+    if (w && w->manual_fire) has_manual_fire_weapon_ = true;
     weapons_.push_back(std::move(w));
     if (weapons_.size() == 1 && registry()) {
         registry()->note_unit_armed(*this);
@@ -275,7 +276,7 @@ void Unit::clear_commands(const char*) {
     abort_move();
 }
 
-void Unit::note_queue_head() {
+void Unit::note_queue_head_impl() {
     const auto head = command_queue_.empty()
                           ? std::nullopt
                           : std::optional{std::pair{command_queue_.front().command_id,
@@ -747,6 +748,24 @@ void Unit::note_proj_world_changed() {
 void Unit::note_intel_world_changed() {
     if (SimState* s = sim_state(); s && !s->destroying()) {
         s->bump_intel_world_epoch();
+    }
+}
+
+void Unit::note_order_work_changed() {
+    if (SimState* s = sim_state(); s && !s->destroying()) {
+        s->bump_order_work_epoch();
+    }
+}
+
+void Unit::on_economy_allocated() {
+    if (const EntityRegistry* reg = registry()) {
+        reg->note_unit_has_economy(*this);
+    }
+}
+
+void Unit::on_cap_cost_changed() {
+    if (const EntityRegistry* reg = registry()) {
+        reg->note_army_unit_cost_dirty(army());
     }
 }
 
@@ -1466,19 +1485,10 @@ void Unit::tick_commands(f64 dt, SimContext& ctx) {
         (unit_state_bits_ & kIdleGoneStateMask) == 0 && sacrifice_order_ == 0 &&
         !has_script_task() && retrieve_phase_ == RetrievePhase::None && !factory_assist_build_ &&
         !build_target_id_ && !repair_target_id_ && !reclaim_target_id_ && !capture_target_id_ &&
-        !stepping_aside_ && !silo_assist_id_) {
-        bool any_manual_fire = false;
-        for (const auto& w : weapons_) {
-            if (w->manual_fire) {
-                any_manual_fire = true;
-                break;
-            }
-        }
-        if (!any_manual_fire) {
-            arm_awaited_ = false;
-            silo_assist_renewed_ = false;
-            return;
-        }
+        !stepping_aside_ && !silo_assist_id_ && !has_manual_fire_weapon_) {
+        arm_awaited_ = false;
+        silo_assist_renewed_ = false;
+        return;
     }
     auto& registry = ctx.registry;
 

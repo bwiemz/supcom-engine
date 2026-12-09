@@ -128,12 +128,15 @@ void SimState::on_entity_registered(Entity& entity) {
         ++target_world_epoch_;
         note_proj_collider_changed(entity);
         ++intel_world_epoch_;
+        ++order_work_epoch_;
         units_by_army_dirty_ = true;
         raised_platforms_grid_dirty_ = true;
     } else if (entity.is_shield()) {
         note_proj_collider_changed(entity);
         shield_entities_dirty_ = true;
-    } else if (!entity.is_prop()) {
+    } else if (entity.is_prop()) {
+        ++order_work_epoch_;
+    } else {
         if (entity.collision_shape().type != CollisionShapeType::NONE) {
             note_proj_collider_changed(entity);
         }
@@ -145,12 +148,15 @@ void SimState::on_entity_unlinking(Entity& entity) {
         ++target_world_epoch_;
         note_proj_collider_removed(entity.entity_id());
         ++intel_world_epoch_;
+        ++order_work_epoch_;
         units_by_army_dirty_ = true;
         raised_platforms_grid_dirty_ = true;
     } else if (entity.is_shield()) {
         note_proj_collider_removed(entity.entity_id());
         shield_entities_dirty_ = true;
-    } else if (!entity.is_prop()) {
+    } else if (entity.is_prop()) {
+        ++order_work_epoch_;
+    } else {
         if (entity.collision_shape().type != CollisionShapeType::NONE) {
             note_proj_collider_removed(entity.entity_id());
         }
@@ -162,12 +168,15 @@ void SimState::on_entity_destroyed_flag(Entity& entity) {
         ++target_world_epoch_;
         note_proj_collider_removed(entity.entity_id());
         ++intel_world_epoch_;
+        ++order_work_epoch_;
         units_by_army_dirty_ = true;
         raised_platforms_grid_dirty_ = true;
     } else if (entity.is_shield()) {
         note_proj_collider_removed(entity.entity_id());
         shield_entities_dirty_ = true;
-    } else if (!entity.is_prop()) {
+    } else if (entity.is_prop()) {
+        ++order_work_epoch_;
+    } else {
         if (entity.collision_shape().type != CollisionShapeType::NONE) {
             note_proj_collider_removed(entity.entity_id());
         }
@@ -3067,8 +3076,8 @@ void SimState::advance_tick() {
     // Paused beats never enter advance_tick, so their last report remains available.
     {
         PROFILE_ZONE("Sim::econ_zero");
-        entity_registry_.for_each_unit([](Entity& e) {
-            auto& unit = static_cast<Unit&>(e);
+        for (Unit* up : entity_registry_.econ_units()) {
+            Unit& unit = *up;
             if (!unit.destroyed() && !unit.is_dying() && unit.has_economy()) {
                 auto& economy = unit.economy();
                 economy.produced_mass = 0;
@@ -3078,7 +3087,7 @@ void SimState::advance_tick() {
                 economy.spent_mass = 0;
                 economy.spent_energy = 0;
             }
-        });
+        }
     }
     // Each army's tick begins by destroying its spent platoons (Moho's CArmyImpl::OnTick).
     {
@@ -3753,6 +3762,7 @@ void SimState::tick_unit_orders() {
     constexpr size_t kGrain = 16;
     constexpr size_t kRespecThreshold = 64;
     constexpr u32 kMaxRespecs = 4;
+    constexpr u32 kOrderQuietBeforeRespec = 16;
 
     const bool pool_available =
         !force_serial_orders_ && entity_registry_.grid_initialized() && worker_pool().workers() > 0;
@@ -3769,6 +3779,7 @@ void SimState::tick_unit_orders() {
         thread_local std::vector<EligibleOrderUnit> eligible;
         eligible.clear();
 
+        static const CategoryName kPatrolHelper{"PATROLHELPER"};
         entity_registry_.for_each_unit([&](Entity& e) {
             if (e.destroyed()) return;
             const auto& u = static_cast<const Unit&>(e);
@@ -3784,7 +3795,8 @@ void SimState::tick_unit_orders() {
                                !u.has_silo_assist();
             if (!patrol && !guard) return;
             const Weapon* w = u.scan_weapon();
-            if (!w || (w->ignore_if_disabled && !w->enabled)) return;
+            const bool has_weapon = w && !(w->ignore_if_disabled && !w->enabled);
+            if (!has_weapon && !(patrol && u.has_category(kPatrolHelper))) return;
             const i32 own_army = u.army();
             if (own_army < 0 || static_cast<size_t>(own_army) >= army_count()) return;
             eligible.push_back({u.registry_seq(), u.entity_id(), &u, {}, false, 0});
@@ -3818,6 +3830,7 @@ void SimState::tick_unit_orders() {
             };
 
             u64 snapshot_epoch = target_world_epoch_;
+            u64 snapshot_work_epoch = order_work_epoch_;
             speculate_slice(0, eligible.size(), snapshot_epoch);
 
             struct OrderPlanResetGuard {
@@ -3826,15 +3839,20 @@ void SimState::tick_unit_orders() {
 
             size_t elig_cursor = 0;
             u32 respec_count = 0;
+            u32 quiet_since_mutation = 0;
             entity_registry_.for_each_unit_including_new([&](Entity& e) {
                 if (e.destroyed()) return;
+                const u64 epoch_before = target_world_epoch_;
                 auto* unit = static_cast<Unit*>(&e);
+                const bool was_repairing = unit->is_repairing();
                 const u64 seq = unit->registry_seq();
                 while (elig_cursor < eligible.size() && eligible[elig_cursor].seq < seq) {
                     ++elig_cursor;
                 }
                 if (elig_cursor < eligible.size() && eligible[elig_cursor].seq == seq) {
-                    if (target_world_epoch_ != snapshot_epoch && respec_count < kMaxRespecs &&
+                    if (target_world_epoch_ != snapshot_epoch &&
+                        quiet_since_mutation >= kOrderQuietBeforeRespec &&
+                        respec_count < kMaxRespecs &&
                         eligible.size() - elig_cursor >= kRespecThreshold) {
                         thread_local std::vector<Entity*> warm;
                         entity_registry_.units_in_radius_for_armies_into(
@@ -3847,6 +3865,8 @@ void SimState::tick_unit_orders() {
                                                    : nullptr;
                         }
                         snapshot_epoch = target_world_epoch_;
+                        snapshot_work_epoch = order_work_epoch_;
+                        quiet_since_mutation = 0;
                         ++respec_count;
                         speculate_slice(elig_cursor, eligible.size(), snapshot_epoch);
                     }
@@ -3857,6 +3877,8 @@ void SimState::tick_unit_orders() {
                         plan.entry = &eligible[elig_cursor].scan;
                         plan.world_epoch = &target_world_epoch_;
                         plan.snapshot_world_epoch = snapshot_epoch;
+                        plan.work_epoch = &order_work_epoch_;
+                        plan.snapshot_work_epoch = snapshot_work_epoch;
                     }
                     ++elig_cursor;
                     Unit::set_speculative_order_plan(plan.entry ? &plan : nullptr);
@@ -3865,8 +3887,16 @@ void SimState::tick_unit_orders() {
                 } else {
                     unit->tick_commands(SECONDS_PER_TICK, ctx);
                 }
+                if (!unit->destroyed() && (was_repairing || unit->is_repairing())) {
+                    ++order_work_epoch_;
+                }
                 if (!unit->destroyed() && unit->has_reclaim_activity()) {
                     unit->bank_reclaim(get_army(unit->army()));
+                }
+                if (target_world_epoch_ != epoch_before) {
+                    quiet_since_mutation = 0;
+                } else if (target_world_epoch_ != snapshot_epoch) {
+                    ++quiet_since_mutation;
                 }
             });
             return;
@@ -4347,8 +4377,8 @@ void SimState::feed_influence_map() {
     // A dead structure's entry goes once the army sees where it stood, or
     // it was an ally's; a mobile unit's fades out instead.
     std::vector<EntityId> gone;
-    map->for_each_entry([&](const InfluenceMap::EntryView& v) {
-        if (v.mobile || is_fake_blip(v.id) || alive(entity_registry_.find(v.id))) {
+    map->for_each_structure_entry([&](const InfluenceMap::EntryView& v) {
+        if (is_fake_blip(v.id) || alive(entity_registry_.find(v.id))) {
             return;
         }
         if (is_ally(owner, v.source_army) || (recon_at(v.position, a) & kReconLOS) != 0)
@@ -4546,6 +4576,40 @@ void SimState::sync_intel() {
         rec.last_pos = pos;
     };
 
+    // W7-S6b: Batch moving-unit IntelGrid::move_circle_world updates partitioned strictly by
+    // destination (target_army, target_layer) so cross-army Stealth/Cloak fields and per-army
+    // Vision/Radar/Sonar/Omni grids execute in parallel with zero write-write races.
+    struct PendingIntelMove {
+        f32 from_x = 0.0f;
+        f32 from_z = 0.0f;
+        f32 to_x = 0.0f;
+        f32 to_z = 0.0f;
+        u32 radius = 0;
+    };
+    const size_t total_buckets = static_cast<size_t>(armies) * map::kIntelLayers;
+    thread_local std::vector<std::vector<PendingIntelMove>> move_buckets;
+    if (move_buckets.size() < total_buckets) move_buckets.resize(total_buckets);
+    for (size_t b = 0; b < total_buckets; ++b) move_buckets[b].clear();
+    size_t pending_move_count = 0;
+    const auto queue_intel_move = [&](i32 src_army, IntelSource source, const Vector3& from,
+                                      const Vector3& to, u32 radius) {
+        if (!intel_grids_ || src_army < 0 || radius == 0) return;
+        ++intel_world_epoch_;
+        const size_t layer_idx = static_cast<size_t>(intel_source_layer(source));
+        if (intel_source_is_field(source)) {
+            for (u32 dst = 0; dst < armies; ++dst) {
+                if (dst == static_cast<u32>(src_army)) continue;
+                move_buckets[static_cast<size_t>(dst) * map::kIntelLayers + layer_idx].push_back(
+                    {from.x, from.z, to.x, to.z, radius});
+                ++pending_move_count;
+            }
+        } else if (static_cast<u32>(src_army) < armies) {
+            move_buckets[static_cast<size_t>(src_army) * map::kIntelLayers + layer_idx].push_back(
+                {from.x, from.z, to.x, to.z, radius});
+            ++pending_move_count;
+        }
+    };
+
     // Each live unit keeps its PaintedIntel inline (zero map lookups); stationary units whose
     // painting intel did not change take an O(1) skip, and moving units with unchanged switches
     // iterate only their active source bitmask (typically 1 bit: Vision).
@@ -4591,7 +4655,7 @@ void SimState::sync_intel() {
                     if (update || stopped) {
                         h.last_tick = tick;
                         if (pos.x != h.pos.x || pos.y != h.pos.y || pos.z != h.pos.z) {
-                            paint_intel_move(army, static_cast<IntelSource>(s), h.pos, pos,
+                            queue_intel_move(army, static_cast<IntelSource>(s), h.pos, pos,
                                              h.radius);
                             h.pos = pos;
                         }
@@ -4632,6 +4696,39 @@ void SimState::sync_intel() {
         sync_enabled_mask(unit);
         unit.clear_intel_dirty();
     });
+
+    if (pending_move_count > 0) {
+        thread_local std::vector<size_t> active_buckets;
+        active_buckets.clear();
+        for (size_t b = 0; b < total_buckets; ++b) {
+            if (!move_buckets[b].empty()) active_buckets.push_back(b);
+        }
+        const size_t* const active_data = active_buckets.data();
+        const auto* const buckets_data = move_buckets.data();
+        map::IntelGrids* const grids = intel_grids_.get();
+        const auto apply_bucket = [buckets_data, grids](size_t b) {
+            const u32 dst_army = static_cast<u32>(b / map::kIntelLayers);
+            const auto dst_layer = static_cast<map::IntelLayer>(b % map::kIntelLayers);
+            map::IntelGrid& grid = grids->grid(dst_army, dst_layer);
+            for (const PendingIntelMove& mv : buckets_data[b]) {
+                grid.move_circle_world(mv.from_x, mv.from_z, mv.to_x, mv.to_z, mv.radius);
+            }
+        };
+        if (!force_serial_recon_ && worker_pool().workers() > 0 && pending_move_count >= 32 &&
+            active_buckets.size() > 1) {
+            PROFILE_ZONE("Sim::sync_intel_par");
+            worker_pool().parallel_for(active_buckets.size(), 1,
+                                       [active_data, &apply_bucket](size_t lo, size_t hi) {
+                                           for (size_t k = lo; k < hi; ++k) {
+                                               apply_bucket(active_data[k]);
+                                           }
+                                       });
+        } else {
+            for (size_t b : active_buckets) {
+                apply_bucket(b);
+            }
+        }
+    }
     // Script entities' intel (VizMarkers), forgotten once the entity is gone.
     if (!entity_intel_.empty()) {
         const auto wanted_of = [](const auto& intel) {
@@ -5057,13 +5154,17 @@ void SimState::recon_tick(u32 army) {
         samples_data = samples.data();
     }
 
+    const u64 initial_destroy_epoch = entity_registry_.destroy_epoch();
     const auto sample_range = [&](size_t begin_idx, size_t end_idx) {
         PROFILE_ZONE("Sim::visibility_recon_par");
         const size_t n = end_idx - begin_idx;
+        const bool pointers_valid = entity_registry_.destroy_epoch() == initial_destroy_epoch;
         worker_pool().parallel_for(n, kReconGrain, [&](size_t lo, size_t hi) {
             for (size_t k = lo; k < hi; ++k) {
                 const size_t idx = begin_idx + k;
-                Entity* e = entity_registry_.find(recon_units_scratch_[idx]);
+                Entity* e = pointers_valid
+                                ? static_cast<Entity*>(recon_units_scratch_[idx].second)
+                                : entity_registry_.find(recon_units_scratch_[idx].first);
                 if (!e || e->destroyed()) {
                     samples_data[idx] = {nullptr, 0};
                     continue;
@@ -5084,7 +5185,7 @@ void SimState::recon_tick(u32 army) {
     u32 respec_count = 0;
     size_t quiet_since_mutation = 0;
     for (size_t idx = 0; idx < count; ++idx) {
-        const EntityId id = recon_units_scratch_[idx];
+        const EntityId id = recon_units_scratch_[idx].first;
         Entity* e = nullptr;
         u8 f = 0;
         if (pool_available && intel_world_epoch_ == snapshot_epoch && idx < sample_end) {
@@ -5105,7 +5206,9 @@ void SimState::recon_tick(u32 army) {
                 if (!e) continue;
                 f = samples[idx].flags;
             } else {
-                e = entity_registry_.find(id);
+                e = (entity_registry_.destroy_epoch() == initial_destroy_epoch)
+                        ? static_cast<Entity*>(recon_units_scratch_[idx].second)
+                        : entity_registry_.find(id);
                 if (!e || e->destroyed()) {
                     continue;
                 }
@@ -5246,45 +5349,52 @@ Vector3 SimState::jam_offset(const Unit& u) {
 }
 
 // UpdateBlips keeps a jammer's fakes only where its army held the jammer's blip before this tick.
-void SimState::fill_units_by_army(std::vector<EntityId>& out) const {
+void SimState::fill_units_by_army(std::vector<std::pair<EntityId, Unit*>>& out) const {
     if (units_by_army_dirty_) {
         units_by_army_cache_.clear();
         const auto& overflow = entity_registry_.overflow_army_units();
         if (!overflow.empty()) {
-            std::vector<std::pair<i32, EntityId>> neg;
-            for (const Unit* u : overflow) {
+            std::vector<std::tuple<i32, EntityId, Unit*>> neg;
+            for (Unit* u : overflow) {
                 if (!u->destroyed() && u->army() < 0) {
-                    neg.emplace_back(u->army(), u->entity_id());
+                    neg.emplace_back(u->army(), u->entity_id(), u);
                 }
             }
-            std::sort(neg.begin(), neg.end());
-            for (const auto& [owner, id] : neg) {
-                units_by_army_cache_.push_back(id);
+            std::sort(neg.begin(), neg.end(), [](const auto& a, const auto& b) {
+                if (std::get<0>(a) != std::get<0>(b)) return std::get<0>(a) < std::get<0>(b);
+                return std::get<1>(a) < std::get<1>(b);
+            });
+            for (const auto& [owner, id, u] : neg) {
+                units_by_army_cache_.emplace_back(id, u);
             }
         }
         for (u32 a = 0; a < static_cast<u32>(EntityRegistry::kIndexedArmies); ++a) {
             const auto& units = entity_registry_.army_units(a);
             if (units.empty()) continue;
             const size_t start = units_by_army_cache_.size();
-            for (const Unit* u : units) {
+            for (Unit* u : units) {
                 if (!u->destroyed()) {
-                    units_by_army_cache_.push_back(u->entity_id());
+                    units_by_army_cache_.emplace_back(u->entity_id(), u);
                 }
             }
             std::sort(units_by_army_cache_.begin() + static_cast<std::ptrdiff_t>(start),
-                      units_by_army_cache_.end());
+                      units_by_army_cache_.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
         }
         if (!overflow.empty()) {
-            std::vector<std::pair<i32, EntityId>> hi;
-            for (const Unit* u : overflow) {
+            std::vector<std::tuple<i32, EntityId, Unit*>> hi;
+            for (Unit* u : overflow) {
                 if (!u->destroyed() &&
                     u->army() >= static_cast<i32>(EntityRegistry::kIndexedArmies)) {
-                    hi.emplace_back(u->army(), u->entity_id());
+                    hi.emplace_back(u->army(), u->entity_id(), u);
                 }
             }
-            std::sort(hi.begin(), hi.end());
-            for (const auto& [owner, id] : hi) {
-                units_by_army_cache_.push_back(id);
+            std::sort(hi.begin(), hi.end(), [](const auto& a, const auto& b) {
+                if (std::get<0>(a) != std::get<0>(b)) return std::get<0>(a) < std::get<0>(b);
+                return std::get<1>(a) < std::get<1>(b);
+            });
+            for (const auto& [owner, id, u] : hi) {
+                units_by_army_cache_.emplace_back(id, u);
             }
         }
         units_by_army_dirty_ = false;

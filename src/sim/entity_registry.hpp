@@ -197,6 +197,17 @@ public:
     const std::vector<Unit*>& armed_overflow_army_units() const;
     void note_unit_armed(Unit& unit) const;
 
+    /// Live units that have an allocated `UnitEconomy` sidecar, globally and per-army, in
+    /// canonical registration order (skips combat units without economy in econ_zero/update_economy).
+    const std::vector<Unit*>& econ_units() const;
+    const std::vector<Unit*>& econ_army_units(i32 army) const;
+    void note_unit_has_economy(Unit& unit) const;
+
+    /// Cached Moho GetArmyUnitCostTotal for `army` (exact f32 sum in registration order,
+    /// recomputed only when a unit of `army` registers/dies/destroys/transfers/changes cap_cost).
+    f32 army_unit_cost_total(i32 army) const;
+    void note_army_unit_cost_dirty(i32 army) const noexcept;
+
     /// Free the entities unregistered since the last call. An unregistered
     /// entity leaves every lookup immediately but its memory lives until
     /// here: scripts routinely destroy a unit from inside one of its own
@@ -953,7 +964,16 @@ private:
     mutable std::vector<Unit*> overflow_army_units_;
     mutable std::array<std::vector<Unit*>, kIndexedArmies> armed_army_units_;
     mutable std::vector<Unit*> armed_overflow_army_units_;
+    mutable std::vector<Unit*> econ_units_;
+    mutable std::array<std::vector<Unit*>, kIndexedArmies> econ_army_units_;
+    mutable std::vector<Unit*> econ_overflow_army_units_;
     mutable bool army_units_dirty_ = false;
+    mutable std::array<f32, kIndexedArmies> army_unit_cost_total_{};
+    mutable std::array<bool, kIndexedArmies> army_unit_cost_dirty_{
+        true, true, true, true, true, true, true, true,
+        true, true, true, true, true, true, true, true,
+        true, true, true, true, true, true, true, true,
+        true, true, true, true, true, true, true, true};
     mutable std::unordered_map<u32, u32> live_queue_command_refs_;
     mutable bool live_queue_command_refs_dirty_ = false;
     mutable std::vector<Unit*> rally_units_;

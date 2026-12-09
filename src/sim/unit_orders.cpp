@@ -2695,7 +2695,8 @@ std::optional<OrderStep> Unit::guard_look(UnitCommand& cmd, const Unit* guarded,
     if (const SpeculativeOrderPlan* plan = speculative_order_plan();
         plan && plan->entry && plan->world_epoch &&
         *plan->world_epoch == plan->snapshot_world_epoch && plan->entry->unit == this &&
-        !plan->entry->is_patrol && plan->entry->command_id == cmd.command_id &&
+        plan->entry->has_enemy_scan && !plan->entry->is_patrol &&
+        plan->entry->command_id == cmd.command_id &&
         owner_weapon_epoch() == plan->entry->owner_epoch &&
         weapon->query_digest() == plan->entry->weapon_digest) {
         enemy = plan->entry->best_id ? ctx.registry.find(plan->entry->best_id) : nullptr;

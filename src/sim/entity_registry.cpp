@@ -385,11 +385,20 @@ EntityId EntityRegistry::register_entity(EntityPtr entity) {
             if (a >= 0 && static_cast<size_t>(a) < kIndexedArmies) {
                 army_units_[static_cast<size_t>(a)].push_back(&u);
                 if (!u.weapons().empty()) armed_army_units_[static_cast<size_t>(a)].push_back(&u);
+                if (u.has_economy()) {
+                    econ_units_.push_back(&u);
+                    econ_army_units_[static_cast<size_t>(a)].push_back(&u);
+                }
             } else {
                 overflow_army_units_.push_back(&u);
                 if (!u.weapons().empty()) armed_overflow_army_units_.push_back(&u);
+                if (u.has_economy()) {
+                    econ_units_.push_back(&u);
+                    econ_overflow_army_units_.push_back(&u);
+                }
             }
         }
+        note_army_unit_cost_dirty(u.army());
         if (!rally_units_dirty_ && (u.keeps_rally_orders() || !u.rally_orders().empty())) {
             rally_units_.push_back(&u);
         }
@@ -503,7 +512,25 @@ void EntityRegistry::unregister_entity(EntityId id) {
             if (ait != armed_bucket.end() && *ait == &u) {
                 armed_bucket.erase(ait);
             }
+            if (u.has_economy()) {
+                const auto eit =
+                    std::lower_bound(econ_units_.begin(), econ_units_.end(), seq,
+                                     [](const Unit* p, u64 s) { return p->registry_seq() < s; });
+                if (eit != econ_units_.end() && *eit == &u) {
+                    econ_units_.erase(eit);
+                }
+                auto& econ_bucket = (a >= 0 && static_cast<size_t>(a) < kIndexedArmies)
+                                        ? econ_army_units_[static_cast<size_t>(a)]
+                                        : econ_overflow_army_units_;
+                const auto ebit =
+                    std::lower_bound(econ_bucket.begin(), econ_bucket.end(), seq,
+                                     [](const Unit* p, u64 s) { return p->registry_seq() < s; });
+                if (ebit != econ_bucket.end() && *ebit == &u) {
+                    econ_bucket.erase(ebit);
+                }
+            }
         }
+        note_army_unit_cost_dirty(u.army());
         if (!rally_units_dirty_ && !rally_units_.empty()) {
             const auto it =
                 std::lower_bound(rally_units_.begin(), rally_units_.end(), seq,
@@ -583,6 +610,7 @@ void EntityRegistry::note_entity_marked_destroyed(Entity& entity) const {
     }
     if (!entity.is_unit()) return;
     auto& u = static_cast<Unit&>(entity);
+    note_army_unit_cost_dirty(u.army());
     if (!command_holders_dirty_) {
         for (const UnitCommand& c : u.command_queue()) {
             index_remove_command(u, c.command_id, c.type);
@@ -916,8 +944,30 @@ void EntityRegistry::notify_army_changed(Entity& entity, i32 old_army, i32 new_a
                     new_ab.insert(nit, &u);
                 }
             }
+            if (u.has_economy()) {
+                auto& old_eb = (old_army >= 0 && static_cast<size_t>(old_army) < kIndexedArmies)
+                                   ? econ_army_units_[static_cast<size_t>(old_army)]
+                                   : econ_overflow_army_units_;
+                auto& new_eb = (new_army >= 0 && static_cast<size_t>(new_army) < kIndexedArmies)
+                                   ? econ_army_units_[static_cast<size_t>(new_army)]
+                                   : econ_overflow_army_units_;
+                const auto oit =
+                    std::lower_bound(old_eb.begin(), old_eb.end(), seq,
+                                     [](const Unit* p, u64 s) { return p->registry_seq() < s; });
+                if (oit != old_eb.end() && *oit == &u) {
+                    old_eb.erase(oit);
+                }
+                const auto nit =
+                    std::lower_bound(new_eb.begin(), new_eb.end(), seq,
+                                     [](const Unit* p, u64 s) { return p->registry_seq() < s; });
+                if (nit == new_eb.end() || *nit != &u) {
+                    new_eb.insert(nit, &u);
+                }
+            }
         }
     }
+    note_army_unit_cost_dirty(old_army);
+    note_army_unit_cost_dirty(new_army);
 }
 
 u8 EntityRegistry::target_army_slot(i32 army) {
@@ -1523,7 +1573,11 @@ void EntityRegistry::invalidate_unit_indexes() const {
     overflow_army_units_.clear();
     for (auto& v : armed_army_units_) v.clear();
     armed_overflow_army_units_.clear();
+    econ_units_.clear();
+    for (auto& v : econ_army_units_) v.clear();
+    econ_overflow_army_units_.clear();
     army_units_dirty_ = true;
+    army_unit_cost_dirty_.fill(true);
     destroyed_this_tick_.clear();
     live_queue_command_refs_.clear();
     live_queue_command_refs_dirty_ = true;
@@ -1824,17 +1878,24 @@ void EntityRegistry::ensure_army_units() const {
     overflow_army_units_.clear();
     for (auto& v : armed_army_units_) v.clear();
     armed_overflow_army_units_.clear();
+    econ_units_.clear();
+    for (auto& v : econ_army_units_) v.clear();
+    econ_overflow_army_units_.clear();
     army_units_dirty_ = false;
     for (const Slot& slot : unit_order_) {
         if (!slot.entity) continue;
         auto& u = static_cast<Unit&>(*slot.entity);
         const i32 a = u.army();
+        const bool has_econ = u.has_economy();
+        if (has_econ) econ_units_.push_back(&u);
         if (a >= 0 && static_cast<size_t>(a) < kIndexedArmies) {
             army_units_[static_cast<size_t>(a)].push_back(&u);
             if (!u.weapons().empty()) armed_army_units_[static_cast<size_t>(a)].push_back(&u);
+            if (has_econ) econ_army_units_[static_cast<size_t>(a)].push_back(&u);
         } else {
             overflow_army_units_.push_back(&u);
             if (!u.weapons().empty()) armed_overflow_army_units_.push_back(&u);
+            if (has_econ) econ_overflow_army_units_.push_back(&u);
         }
     }
 }
@@ -1873,6 +1934,70 @@ void EntityRegistry::note_unit_armed(Unit& unit) const {
                                      [](const Unit* p, u64 s) { return p->registry_seq() < s; });
     if (it == bucket.end() || *it != &unit) {
         bucket.insert(it, &unit);
+    }
+}
+
+const std::vector<Unit*>& EntityRegistry::econ_units() const {
+    ensure_army_units();
+    return econ_units_;
+}
+
+const std::vector<Unit*>& EntityRegistry::econ_army_units(i32 army) const {
+    ensure_army_units();
+    if (army >= 0 && static_cast<size_t>(army) < kIndexedArmies) {
+        return econ_army_units_[static_cast<size_t>(army)];
+    }
+    static thread_local std::vector<Unit*> overflow_filtered;
+    overflow_filtered.clear();
+    for (Unit* u : econ_overflow_army_units_) {
+        if (u->army() == army) overflow_filtered.push_back(u);
+    }
+    return overflow_filtered;
+}
+
+void EntityRegistry::note_unit_has_economy(Unit& unit) const {
+    if (army_units_dirty_ || !unit.in_registry()) return;
+    const u64 seq = unit.registry_seq();
+    const auto eit = std::lower_bound(econ_units_.begin(), econ_units_.end(), seq,
+                                      [](const Unit* p, u64 s) { return p->registry_seq() < s; });
+    if (eit == econ_units_.end() || *eit != &unit) {
+        econ_units_.insert(eit, &unit);
+    }
+    const i32 a = unit.army();
+    auto& bucket = (a >= 0 && static_cast<size_t>(a) < kIndexedArmies)
+                       ? econ_army_units_[static_cast<size_t>(a)]
+                       : econ_overflow_army_units_;
+    const auto bit = std::lower_bound(bucket.begin(), bucket.end(), seq,
+                                      [](const Unit* p, u64 s) { return p->registry_seq() < s; });
+    if (bit == bucket.end() || *bit != &unit) {
+        bucket.insert(bit, &unit);
+    }
+}
+
+f32 EntityRegistry::army_unit_cost_total(i32 army) const {
+    if (army >= 0 && static_cast<size_t>(army) < kIndexedArmies) {
+        const auto idx = static_cast<size_t>(army);
+        if (!army_unit_cost_dirty_[idx]) {
+            return army_unit_cost_total_[idx];
+        }
+        f32 total = 0.0f;
+        for (const Unit* u : army_units(army)) {
+            if (!u->destroyed() && !u->is_dying()) total += u->cap_cost();
+        }
+        army_unit_cost_total_[idx] = total;
+        army_unit_cost_dirty_[idx] = false;
+        return total;
+    }
+    f32 total = 0.0f;
+    for_each_army_unit(army, [&](const Unit& unit) {
+        if (!unit.destroyed() && !unit.is_dying()) total += unit.cap_cost();
+    });
+    return total;
+}
+
+void EntityRegistry::note_army_unit_cost_dirty(i32 army) const noexcept {
+    if (army >= 0 && static_cast<size_t>(army) < kIndexedArmies) {
+        army_unit_cost_dirty_[static_cast<size_t>(army)] = true;
     }
 }
 
@@ -2002,6 +2127,7 @@ void EntityRegistry::note_rally_unit_changed(Unit& unit) const {
 }
 
 void EntityRegistry::note_unit_began_dying(Unit& unit) const {
+    note_army_unit_cost_dirty(unit.army());
     if (!live_queue_command_refs_dirty_ && !unit.destroyed()) {
         for (const UnitCommand& c : unit.command_queue()) {
             index_remove_live_command_ref(c.command_id);
@@ -2035,8 +2161,9 @@ void EntityRegistry::ensure_storage_units() const {
     for (const Slot& slot : unit_order_) {
         if (!slot.entity) continue;
         auto& u = static_cast<Unit&>(*slot.entity);
-        const bool want = u.holds_storage() &&
-                          (u.economy().storage_mass != 0.0 || u.economy().storage_energy != 0.0);
+        const bool want = u.holds_storage() && u.has_economy() &&
+                          (u.economy_ro().storage_mass != 0.0 ||
+                           u.economy_ro().storage_energy != 0.0);
         u.set_in_storage_index(want);
         if (want) {
             storage_units_.push_back(&u);

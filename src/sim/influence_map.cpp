@@ -99,6 +99,41 @@ CellRect InfluenceMap::cells_in(f32 x0, f32 z0, f32 x1, f32 z1) const {
             static_cast<i32>(x1) / grid_, static_cast<i32>(z1) / grid_};
 }
 
+void InfluenceMap::ensure_structure_entries() const {
+    if (!structures_dirty_) return;
+    structure_entries_.clear();
+    structures_dirty_ = false;
+    for (size_t c = 0; c < cells_.size(); ++c) {
+        for (const auto& [id, e] : cells_[c].entries) {
+            if (!e.source.mobile) {
+                structure_entries_.emplace_back(id, static_cast<i32>(c));
+            }
+        }
+    }
+    std::sort(structure_entries_.begin(), structure_entries_.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+}
+
+void InfluenceMap::track_structure_add(EntityId id, i32 cell) const {
+    if (structures_dirty_) return;
+    const auto it = std::lower_bound(structure_entries_.begin(), structure_entries_.end(), id,
+                                     [](const auto& a, EntityId k) { return a.first < k; });
+    if (it != structure_entries_.end() && it->first == id) {
+        it->second = cell;
+    } else {
+        structure_entries_.emplace(it, id, cell);
+    }
+}
+
+void InfluenceMap::track_structure_remove(EntityId id) const {
+    if (structures_dirty_) return;
+    const auto it = std::lower_bound(structure_entries_.begin(), structure_entries_.end(), id,
+                                     [](const auto& a, EntityId k) { return a.first < k; });
+    if (it != structure_entries_.end() && it->first == id) {
+        structure_entries_.erase(it);
+    }
+}
+
 void InfluenceMap::insert(EntityId id, i32 source_army, const Vector3& pos,
                           const ThreatSource& source) {
     if (cells_.empty()) return;
@@ -111,6 +146,7 @@ void InfluenceMap::insert(EntityId id, i32 source_army, const Vector3& pos,
     entry.decay_ticks = kFreshTicks;
     cells_[static_cast<size_t>(cell)].entries[id] = entry;
     entry_cells_[id] = cell;
+    if (!source.mobile) track_structure_add(id, cell);
 }
 
 void InfluenceMap::report(EntityId id, i32 source_army, const Vector3& pos,
@@ -138,6 +174,7 @@ void InfluenceMap::report(EntityId id, i32 source_army, const Vector3& pos,
     entry.decay = source.mobile ? kMobileDecay : 0.0f;
     entry.decay_ticks = kFreshTicks;
     cells_[static_cast<size_t>(next_cell)].entries[id] = entry;
+    if (!source.mobile) track_structure_add(id, next_cell);
 }
 
 void InfluenceMap::remove(EntityId id) {
@@ -145,6 +182,7 @@ void InfluenceMap::remove(EntityId id) {
     if (!known) return;
     cells_[static_cast<size_t>(*known)].entries.erase(id);
     entry_cells_.erase(id);
+    track_structure_remove(id);
 }
 
 f32 InfluenceMap::strength(EntityId id) const {
@@ -176,6 +214,7 @@ void InfluenceMap::update(const std::function<bool(i32 army)>& allied_or_self,
             if (entry.decay_ticks == 0) entry.strength = decay_lane(entry.strength, entry.decay);
             if (entry.strength <= 0.0f) {
                 entry_cells_.erase(id);
+                if (!entry.source.mobile) track_structure_remove(id);
                 continue;
             }
             // What the army knows now of an enemy's unit that still exists:
