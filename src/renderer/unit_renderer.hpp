@@ -338,8 +338,16 @@ private:
         u32 mesh_changes = 0;
         f32 reach = -1.0f; ///< below 0: not read
         InternedString blueprint_id;
+        InternedString mesh_override;
         const GPUMesh* last_drawn = nullptr;
         f32 last_drawn_scale = 0.0f;
+        const LODSet* override_lods = nullptr;
+        const LODSet* bp_lods = nullptr;
+        f32 override_scale = 0.0f;
+        u64 lod_epoch = 0;
+        bool override_resolved = false;
+        bool bp_resolved = false;
+        bool lod_had_lua = false;
     };
     EntityCache<CachedReach> reaches_;
 
@@ -359,6 +367,11 @@ private:
         u32 birth_tick = kUnborn;
         const GPUMesh* last_drawn = nullptr;
         f32 last_drawn_scale = 0.0f;
+        const LODSet* override_lods = nullptr;
+        const LODSet* bp_lods = nullptr;
+        f32 override_scale = 0.0f;
+        bool override_resolved = false;
+        bool bp_resolved = false;
         bool hidden_by_playable = false;
     };
     struct StaticPropTile {
@@ -373,6 +386,7 @@ private:
         const void* table_ptr = nullptr;
         u64 table_gen = ~0ull;
         const MeshCache* mesh_cache_ptr = nullptr;
+        u64 mesh_lod_epoch = 0;
         const TextureCache* tex_cache_ptr = nullptr;
         bool had_lua = false;
         bool births_stamped = false;
@@ -387,6 +401,7 @@ private:
             table_ptr = nullptr;
             table_gen = ~0ull;
             mesh_cache_ptr = nullptr;
+            mesh_lod_epoch = 0;
             tex_cache_ptr = nullptr;
             had_lua = false;
             births_stamped = false;

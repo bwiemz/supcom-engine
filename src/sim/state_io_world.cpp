@@ -478,12 +478,13 @@ void StateIO::load(StateReader& r, ArmyBrain& a, SimState& sim) {
 
 void StateIO::save(StateWriter& w, const IEffectRegistry& fx) {
     w.tag("EFCT");
-    w.size(fx.effects_.size());
+    const std::vector<IEffect*> sorted = fx.all_sorted_by_id();
+    w.size(sorted.size());
     static const std::unordered_map<std::string, f64> kEmptyParams;
     static const std::array<f32, 26> kEmptyEmitterParams{};
     static const std::vector<IEffect::EmitterCurveOp> kEmptyCurveOps;
     static const std::string kEmptyStr;
-    for (const auto* e : fx.effects_) {
+    for (const auto* e : sorted) {
         w.u32v(e->id_);
         enum8(w, e->type_);
         w.str(e->blueprint_path_.str());
@@ -540,11 +541,14 @@ void StateIO::save(StateWriter& w, const IEffectRegistry& fx) {
         w.f32v(e->light_duration_);
         w.str(rare ? rare->glow_texture : kEmptyStr);
         w.str(rare ? rare->ramp_texture : kEmptyStr);
-        // owner_, active_idx_, attached_idx_, queued_for_gc_: transient registry indices
+        // owner_, active_idx_, attached_entity_, attached_idx_, in_decals_, queued_for_gc_:
+        // transient registry indices
         // thickness_, length_: derived from rare_->params on load
     }
-    // chunks_, free_slots_, id_map_, attached_effects_, timed_heap_, pending_gc_,
-    // current_decal_slab_: pool storage and derived indices rebuilt from effects_ on load.
+    // chunks_, free_slots_, non_decal_effects_, decal_effects_, all_cache_, all_version_,
+    // all_cache_version_, decal_changes_, decal_change_seq_, decal_log_min_seq_,
+    // decal_reload_epoch_, id_map_, attached_by_entity_, timed_heap_, pending_gc_,
+    // current_decal_slab_: pool storage and derived indices rebuilt from saved effects on load.
     // lifetime_by_blueprint_, effect_bp_cache_, ts_bp_cache_, ts_bp_cache_epoch_,
     // ts_decal_str_cache_, ts_decal_str_epoch_, bp_cache_store_tag_, bp_cache_store_count_: caches
     w.u32v(fx.next_id_);
@@ -554,7 +558,6 @@ void StateIO::load(StateReader& r, IEffectRegistry& fx) {
     r.tag("EFCT");
     fx.clear_for_load();
     const size_t n = r.size(64);
-    fx.effects_.reserve(n);
     fx.id_map_.reserve(n);
     for (size_t i = 0; i < n && r.ok(); ++i) {
         IEffect* e = fx.alloc_slot_for_load();

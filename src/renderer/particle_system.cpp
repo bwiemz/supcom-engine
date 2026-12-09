@@ -74,8 +74,6 @@ Quaternion nlerp(const Quaternion& a, const Quaternion& b, f32 t) {
     return r;
 }
 
-/// Frames an emitter keeps: its newest, and those a catch-up reaches back to.
-constexpr size_t kFramesKept = ParticleSystem::MAX_CATCHUP + 2;
 /// Moho's look at an emitter's intel: every fifth tick from its first.
 constexpr u32 kLookEvery = 5;
 /// CanSeeCam's sphere about the emitter.
@@ -111,10 +109,7 @@ f32 ParticleSystem::random() {
 }
 
 void ParticleSystem::clear() {
-    emitters_.clear();
-    lights_.clear();
-    unknown_.clear();
-    unmade_.clear();
+    effects_.clear();
     particles_.clear();
     added_.clear();
     light_blueprints_.clear();
@@ -123,7 +118,6 @@ void ParticleSystem::clear() {
     instances_.clear();
     groups_.clear();
     drawn_.clear();
-    live_ids_.clear();
 }
 
 void ParticleSystem::add_wave(const WaveParticle& wave) {
@@ -143,9 +137,13 @@ void ParticleSystem::add_wave(const WaveParticle& wave) {
 
 std::vector<ParticleSystem::EmitterView> ParticleSystem::emitters() const {
     std::vector<EmitterView> out;
-    out.reserve(emitters_.size());
-    for (const auto& [id, e] : emitters_)
-        out.push_back({id, e.bp->blueprint_id, e.position, e.clock, e.missed, e.seen});
+    const std::vector<Emitter>& pool = effects_.pool();
+    out.reserve(pool.size());
+    for (size_t i = 0; i < pool.size(); ++i) {
+        const Emitter& e = pool[i];
+        out.push_back(
+            {effects_.pool_id(i), e.bp->blueprint_id, e.position, e.clock, e.missed, e.seen});
+    }
     std::sort(out.begin(), out.end(),
               [](const EmitterView& a, const EmitterView& b) { return a.effect_id < b.effect_id; });
     return out;
@@ -273,7 +271,7 @@ void ParticleSystem::emit(u32 id, Emitter& e, u32 ticks, u32 now_tick,
         // Born `cursor` into its tick, on the render clock (where the
         // emitter's frame of tick k shows at time k + 1).
         p.born = static_cast<f64>(now_tick) - static_cast<f64>(ticks) + static_cast<f64>(cursor);
-        particles_.push_back(p);
+        particles_.push_back(std::move(p));
     }
 }
 
@@ -299,10 +297,10 @@ void ParticleSystem::make_light(const sim::EffectRecord& fx, const sim::FrameVie
     const Vector3& at = fx.frame_position;
     if (fx.type == sim::EffectType::LIGHT_PARTICLE_INTEL && recon_ &&
         !recon_->sees_at(view, -1, at.x, at.z)) {
-        unmade_.insert(fx.id);
+        effects_.add(fx.id, Slots::Kind::Unmade);
         return;
     }
-    lights_.insert(fx.id);
+    effects_.add(fx.id, Slots::Kind::Light);
     if (particles_.size() >= MAX_PARTICLES) {
         return;
     }
@@ -386,35 +384,38 @@ void ParticleSystem::advance(const sim::FrameView& view, const Vector3& eye, con
     const bool same_tick = last_tick_ && tick == *last_tick_;
     const u32 steps = last_tick_ ? std::max(tick - *last_tick_, 1u) : 1;
     deferred_blueprints_ = false;
-    live_ids_.clear();
+    // One lookup an effect: what this system made of it (if anything),
+    // stamped live; those the pass doesn't see are swept after it.
+    effects_.begin_pass();
     snap.for_each_emitter_effect([&](const sim::EffectRecord& fx) {
         if (!fx.framed) return;
-        live_ids_.push_back(fx.id);
-        if (unknown_.count(fx.id) || unmade_.count(fx.id)) return;
+        Slots::Slot* slot = effects_.find(fx.id);
+        if (slot) {
+            effects_.touch(*slot);
+            if (slot->kind != Slots::Kind::Pooled) return; // a light, unknown or unmade
+        }
         if (fx.type == sim::EffectType::LIGHT_PARTICLE ||
             fx.type == sim::EffectType::LIGHT_PARTICLE_INTEL) {
-            if (!lights_.count(fx.id)) {
-                make_light(fx, view, tick);
-            }
+            if (!slot) make_light(fx, view, tick);
             return;
         }
-        auto it = emitters_.find(fx.id);
         // A settled retry hydrates only deferred emitters. Existing ones
         // already processed this tick, including their emission clocks.
-        if (same_tick && it != emitters_.end()) return;
+        if (same_tick && slot) return;
         const Frame frame{fx.frame_position, fx.frame_rotation};
         const Vector3 offset{fx.offset_x, fx.offset_y, fx.offset_z};
-        if (it == emitters_.end()) {
+        Emitter* made = slot ? &effects_.pooled(*slot) : nullptr;
+        if (!made) {
             const EmitterBlueprintData* bp = blueprints.get(fx.blueprint_path, L);
             if (!bp) {
-                if (RenderScriptScope::allowed()) unknown_.insert(fx.id);
+                if (RenderScriptScope::allowed()) effects_.add(fx.id, Slots::Kind::Unknown);
                 else deferred_blueprints_ = true;
                 return;
             }
             // One its blueprint leaves out at this fidelity: Moho makes it
             // and destroys it at once (IsBlueprintEnabledForCurrentFidelity).
             if (!fidelity_allows(bp->fidelity, fidelity_)) {
-                unmade_.insert(fx.id);
+                effects_.add(fx.id, Slots::Kind::Unmade);
                 return;
             }
             Emitter e;
@@ -424,18 +425,17 @@ void ParticleSystem::advance(const sim::FrameView& view, const Vector3& eye, con
             e.position = add(frame.position, sim::quat_rotate(frame.rotation, offset));
             // CreateIfVisible: one the player couldn't see made never is.
             if (e.bp->create_if_visible && !can_see(e, view, tick, eye, frustum)) {
-                unmade_.insert(fx.id);
+                effects_.add(fx.id, Slots::Kind::Unmade);
                 return;
             }
-            it = emitters_.emplace(fx.id, std::move(e)).first;
+            made = &effects_.add_pooled(fx.id, std::move(e));
         }
-        Emitter& e = it->second;
+        Emitter& e = *made;
         if (fx.overrides_serial != e.overrides_serial) {
             if (const EmitterBlueprintData* base = blueprints.get(fx.blueprint_path, L))
                 apply_overrides(e, fx, *base);
         }
-        e.frames.push_back(frame);
-        if (e.frames.size() > kFramesKept) e.frames.pop_front();
+        e.frames.push_back(frame); // the oldest past kFramesKept drops
         e.offset = offset;
         e.scale = fx.scale;
         // An EmitIfVisible emitter is placed afresh every third tick, where
@@ -462,17 +462,7 @@ void ParticleSystem::advance(const sim::FrameView& view, const Vector3& eye, con
         e.clock += e.tick_increment;
     });
     // Emitters gone from the world stop; their particles live on.
-    if (!std::is_sorted(live_ids_.begin(), live_ids_.end())) {
-        std::sort(live_ids_.begin(), live_ids_.end());
-    }
-    const auto is_live = [this](u32 id) {
-        return std::binary_search(live_ids_.begin(), live_ids_.end(), id);
-    };
-    for (auto it = emitters_.begin(); it != emitters_.end();)
-        it = is_live(it->first) ? std::next(it) : emitters_.erase(it);
-    for (auto* set : {&lights_, &unknown_, &unmade_})
-        for (auto it = set->begin(); it != set->end();)
-            it = is_live(*it) ? std::next(it) : set->erase(it);
+    effects_.sweep();
     last_tick_ = tick;
 }
 
@@ -651,13 +641,24 @@ void ParticleSystem::update(const sim::FrameView& view, const Camera& camera,
             inst.ramp[1] = p.ramp_selection;
             const auto offset = static_cast<u32>(instances_.size());
             instances_.push_back(inst);
-            const bool same =
-                !groups_.empty() && groups_.back().under_water == under &&
-                groups_.back().blendmode == bp.blendmode && groups_.back().light == bp.light &&
-                groups_.back().texture == bp.texture && groups_.back().ramp == bp.ramp_texture;
+            // Most quads follow one of their own blueprint's: the same
+            // group, known without comparing its names.
+            bool same = false;
+            if (!groups_.empty()) {
+                const Group& g = groups_.back();
+                same = g.bp == &bp || (g.under_water == under && g.blendmode == bp.blendmode &&
+                                       g.light == bp.light && g.texture == bp.texture &&
+                                       g.ramp == bp.ramp_texture);
+            }
             if (!same) {
-                groups_.push_back(
-                    {under, bp.blendmode, bp.light, bp.texture, bp.ramp_texture, offset, 0, &bp});
+                groups_.push_back({under,
+                                   bp.blendmode,
+                                   bp.light,
+                                   {&bp.texture},
+                                   {&bp.ramp_texture},
+                                   offset,
+                                   0,
+                                   &bp});
             }
             ++groups_.back().count;
         }

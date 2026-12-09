@@ -1014,20 +1014,31 @@ TEST_CASE("Shared single 1024x1024 fog mask and unchanged-serial skip across wor
     for (int f = 0; f < 6; ++f) {
         r.render(osc::sim::FrameView(&snap, &snap, 1.0f), events, nullptr, nullptr);
     }
-    // Single shared mask: minimap_vision records 0 times, world_vision records once per slot (2).
+    // Single shared ping-pong mask: minimap_vision records 0 times, world_vision records once
+    // across all 6 frames at serial 100 (reusing active_mask_slot_ across FRAMES_IN_FLIGHT=2).
     CHECK(r.minimap_vision().mask_records_total() == 0);
     CHECK(r.minimap_vision().drawn());
     CHECK(r.minimap_vision().circles().size() == 4);
-    CHECK(r.world_vision().mask_records_total() == 2);
-    CHECK(r.world_vision().circle_uploads_total() == 2);
+    CHECK(r.world_vision().mask_records_total() == 1);
+    CHECK(r.world_vision().circle_uploads_total() == 1);
 
-    // Advancing serial to 101 re-records each slot once and then skips again.
+    // Advancing serial to 101 flips active_mask_slot_ once and skips subsequent frames.
     snap.tick = 2;
     snap.serial = 101;
     for (int f = 0; f < 4; ++f) {
         r.render(osc::sim::FrameView(&snap, &snap, 1.0f), events, nullptr, nullptr);
     }
     CHECK(r.minimap_vision().mask_records_total() == 0);
+    CHECK(r.world_vision().mask_records_total() == 2);
+    CHECK(r.world_vision().circle_uploads_total() == 2);
+
+    // Consecutive serial flips across alternating fi stay WAR-free with 0 validation errors.
+    snap.tick = 3;
+    snap.serial = 102;
+    r.render(osc::sim::FrameView(&snap, &snap, 1.0f), events, nullptr, nullptr);
+    snap.tick = 4;
+    snap.serial = 103;
+    r.render(osc::sim::FrameView(&snap, &snap, 1.0f), events, nullptr, nullptr);
     CHECK(r.world_vision().mask_records_total() == 4);
     CHECK(r.world_vision().circle_uploads_total() == 4);
     CHECK(osc::renderer::Renderer::validation_error_count() == val_before);
@@ -1116,4 +1127,229 @@ TEST_CASE("MinimapRenderer icon cache hits on unchanged serial and invalidates o
     selected.insert(u.id);
     minimap.paint(view, cam, r.texture_cache(), 0, 0, 100, 100, 128, 128, &selected, lua.raw(), q3);
     CHECK(minimap.icon_cache_misses() == misses_after_warm + 2);
+}
+
+TEST_CASE("Wave 7 R7a: tombstoned RuntimeDecals compaction and lazy spatial grid zoom-in sync",
+          "[renderer][runtime_decals][wave7]") {
+    if (!osc::test::vulkan_device()) SKIP("no Vulkan device");
+
+    auto files = std::make_unique<osc::test::MemoryMount>();
+    files->add("/textures/w7_decal.dds", white_dds());
+    files->add("/textures/w7_splat.dds", white_dds());
+    osc::vfs::VirtualFileSystem vfs;
+    vfs.mount("/", std::move(files));
+
+    constexpr osc::u32 kSize = 32;
+    std::vector<osc::u16> heights((kSize + 1) * (kSize + 1), 0);
+    osc::map::Terrain terrain(osc::map::Heightmap(kSize, kSize, 1.0f / 128.0f, std::move(heights)),
+                              0.0f, false);
+
+    osc::renderer::Renderer r;
+    REQUIRE(r.init(64, 64, "w7_r7a_decals", /*offscreen=*/true));
+    r.init_ui_caches(&vfs);
+    r.build_scene(&terrain, nullptr, {}, &vfs, nullptr);
+    r.set_decals_enabled(true);
+    r.set_player_army(0);
+    r.camera().set_input_enabled(false);
+    r.camera().set_target(16.0f, 16.0f);
+
+    osc::sim::WorldSnapshot snap;
+    osc::sim::WorldEvents events;
+    const auto render_snap = [&](osc::u32 tick) {
+        snap.tick = tick;
+        r.render(osc::sim::FrameView(&snap, &snap, 1.0f), events, nullptr, nullptr);
+    };
+    const auto add_decal = [&](osc::u32 id, bool splat, osc::f32 x, osc::f32 z) {
+        auto spec = std::make_shared<osc::sim::DecalSpec>();
+        spec->splat = splat;
+        spec->type = splat ? "" : "Albedo";
+        spec->texture1 = splat ? "/textures/w7_splat.dds" : "/textures/w7_decal.dds";
+        spec->position = {x, 0.0f, z};
+        spec->size_x = 3.0f;
+        spec->size_z = 3.0f;
+        spec->lod = 40.0f;
+        osc::sim::EffectRecord& rec = snap.effects.emplace_back();
+        rec.id = id;
+        rec.type = splat ? osc::sim::EffectType::SPLAT : osc::sim::EffectType::DECAL;
+        rec.decal = std::move(spec);
+        rec.seen_by = 1u;
+    };
+    const auto remove_decal = [&](osc::u32 id) {
+        std::erase_if(snap.effects,
+                      [id](const osc::sim::EffectRecord& rec) { return rec.id == id; });
+    };
+
+    for (osc::u32 i = 0; i < 8; ++i) {
+        add_decal(10 + i, false, 8.0f + static_cast<osc::f32>(i) * 2.0f, 14.0f);
+        add_decal(100 + i, true, 8.0f + static_cast<osc::f32>(i) * 2.0f, 18.0f);
+    }
+
+    // 1. Strategic zoom bypass: grids stay unsynced (splats remain unplaced) while zoomed out.
+    r.camera().set_eye_distance(500.0f);
+    render_snap(1);
+    CHECK(r.runtime_decals().decal_draws().empty());
+    CHECK(r.runtime_decals().splat_count() == 0);
+    REQUIRE(r.runtime_decals().decals().splats().size() == 8);
+    CHECK_FALSE(r.runtime_decals().decals().splats()[0].placed);
+
+    // 2. Expiring 1 of 8 decals/splats tombstones in place (< 25% threshold, zero compaction).
+    const osc::u32 decal_erase_gen_0 = r.runtime_decals().decals().decal_erase_generation();
+    const osc::u32 splat_erase_gen_0 = r.runtime_decals().decals().splat_erase_generation();
+    remove_decal(12);
+    remove_decal(102);
+    for (osc::u32 t = 2; t <= 42; ++t) render_snap(t);
+    CHECK(r.runtime_decals().decals().decals().size() == 8);
+    CHECK(r.runtime_decals().decals().dead_decals() == 1);
+    CHECK(r.runtime_decals().decals().decal_erase_generation() == decal_erase_gen_0);
+    CHECK(r.runtime_decals().decals().splats().size() == 8);
+    CHECK(r.runtime_decals().decals().dead_splats() == 1);
+    CHECK(r.runtime_decals().decals().splat_erase_generation() == splat_erase_gen_0);
+
+    // 3. Zooming in syncs both deferred grids on frame 1 and skips expired tombstones.
+    r.camera().set_eye_distance(16.0f);
+    render_snap(43);
+    r.texture_cache().wait_reads();
+    render_snap(43);
+    CHECK(r.runtime_decals().decal_draws().size() == 7);
+    CHECK(r.runtime_decals().splat_count() == 7);
+    CHECK(r.runtime_decals().decals().splats()[0].placed);
+
+    // 4. Expiring a second decal (2/8 == 25%) triggers amortized compaction cleanly.
+    remove_decal(14);
+    for (osc::u32 t = 44; t <= 52; ++t) render_snap(t);
+    CHECK(r.runtime_decals().decals().decals().size() == 6);
+    CHECK(r.runtime_decals().decals().dead_decals() == 0);
+    CHECK(r.runtime_decals().decals().decal_erase_generation() != decal_erase_gen_0);
+    CHECK(r.runtime_decals().decal_draws().size() == 6);
+}
+
+TEST_CASE("Wave 7 R7c/R7f: MeshCache LODSet epoch cache, pose_version skip, and GpuUploads pool",
+          "[renderer][unit_renderer][gpu_uploads][wave7]") {
+    if (!osc::test::vulkan_device()) SKIP("no Vulkan device");
+
+    auto files = std::make_unique<osc::test::MemoryMount>();
+    files->add("/textures/white.dds", white_dds());
+    files->add("/textures/pool_a.dds", white_dds());
+    files->add("/textures/pool_b.dds", white_dds());
+    files->add("/textures/pool_c.dds", white_dds());
+    files->add("/meshes/tri.scm", triangle_scm());
+    osc::vfs::VirtualFileSystem vfs;
+    vfs.mount("/", std::move(files));
+
+    osc::lua::LuaState lua;
+    osc::blueprints::BlueprintStore store(lua.raw());
+    lua.set_blueprint_store(&store);
+    osc::lua::register_blueprint_store_bindings(lua);
+    REQUIRE(lua.do_string(R"(
+        __blueprints = {}
+        local mbp = {
+            BlueprintId = '/meshes/w7_mesh',
+            Source = '/meshes/w7_mesh',
+            LODs = { { MeshName = '/meshes/tri.scm', AlbedoName = '/textures/white.dds',
+                       ShaderName = 'Unit', LODCutoff = 500 } },
+        }
+        RegisterMeshBlueprint(mbp)
+        __blueprints['/meshes/w7_mesh'] = mbp
+        local ubp = {
+            BlueprintId = 'w7_unit',
+            Source = '/units/w7_unit/w7_unit_unit.bp',
+            Display = { MeshBlueprint = '/meshes/w7_mesh', UniformScale = 1.0 },
+        }
+        RegisterUnitBlueprint(ubp)
+        __blueprints['w7_unit'] = ubp
+    )")
+                .ok());
+
+    constexpr osc::u32 kSize = 16;
+    std::vector<osc::u16> heights((kSize + 1) * (kSize + 1), 0);
+    osc::map::Terrain terrain(osc::map::Heightmap(kSize, kSize, 1.0f / 128.0f, std::move(heights)),
+                              0.0f, false);
+
+    osc::renderer::Renderer r;
+    REQUIRE(r.init(64, 64, "w7_r7cf", /*offscreen=*/true));
+    r.init_ui_caches(&vfs);
+    r.build_scene(&terrain, &store, {"w7_unit"}, &vfs, lua.raw());
+    r.camera().set_input_enabled(false);
+    r.camera().set_target(8.0f, 8.0f);
+    r.camera().set_eye_distance(20.0f);
+
+    // 1. MeshCache::get_or_load_lod_set returns stable LODSet* and tracks lod_epoch().
+    osc::renderer::MeshCache& mc = r.mesh_cache();
+    const osc::u64 epoch0 = mc.lod_epoch();
+    const osc::renderer::LODSet* s1 =
+        mc.get_or_load_lod_set(osc::InternedString("w7_unit"), lua.raw());
+    const osc::renderer::LODSet* s2 =
+        mc.get_or_load_lod_set(osc::InternedString("w7_unit"), lua.raw());
+    REQUIRE(s1 != nullptr);
+    CHECK(s1 == s2);
+    CHECK(mc.lod_epoch() == epoch0);
+
+    // 2. EntityRecord::pose_version skips bone interpolation when non-zero & equal across ticks.
+    osc::sim::WorldSnapshot prev;
+    osc::sim::WorldSnapshot cur;
+    osc::sim::WorldEvents events;
+    prev.tick = 1;
+    cur.tick = 2;
+    prev.armies.resize(1);
+    prev.armies[0].valid = true;
+    cur.armies = prev.armies;
+
+    osc::sim::BoneMatrix m_prev{};
+    osc::sim::BoneMatrix m_cur{};
+    osc::sim::BoneMatrix m_mid{};
+    m_prev[0] = m_prev[5] = m_prev[10] = m_prev[15] = 1.0f;
+    m_cur[0] = m_cur[5] = m_cur[10] = m_cur[15] = 1.0f;
+    m_mid[0] = m_mid[5] = m_mid[10] = m_mid[15] = 1.0f;
+    m_prev[12] = 10.0f;
+    m_cur[12] = 30.0f;
+    m_mid[12] = 20.0f;
+    prev.bones.push_back(m_prev);
+    cur.bones.push_back(m_cur);
+
+    osc::sim::EntityRecord u_prev;
+    u_prev.id = osc::sim::EntityId::of(1, 1);
+    u_prev.is_unit = true;
+    u_prev.army = 0;
+    u_prev.blueprint_id = osc::InternedString("w7_unit");
+    u_prev.position = {8.0f, 0.0f, 8.0f};
+    u_prev.bone_offset = 0;
+    u_prev.bone_count = 1;
+    u_prev.pose_version = 77;
+    osc::sim::EntityRecord u_cur = u_prev;
+    prev.entities.push_back(u_prev);
+    cur.entities.push_back(u_cur);
+    cur.previous.push_back(0);
+
+    // Same non-zero pose_version -> skips prev blend and writes cur matrix (tx = 30.0f) directly.
+    r.render(osc::sim::FrameView(&prev, &cur, 0.5f), events, nullptr, lua.raw());
+    REQUIRE(r.unit_renderer().mesh_groups().size() == 1);
+    {
+        std::ostringstream dump;
+        r.unit_renderer().dump(dump);
+        const std::string want_cur = fmt::format("bones 1 {:016x}", bone_pose_digest({m_cur}));
+        INFO(dump.str());
+        CHECK(dump.str().find(want_cur) != std::string::npos);
+    }
+
+    // Different pose_version -> blends prev (10.0f) and cur (30.0f) at alpha=0.5 -> 20.0f.
+    cur.entities[0].pose_version = 78;
+    r.render(osc::sim::FrameView(&prev, &cur, 0.5f), events, nullptr, lua.raw());
+    {
+        std::ostringstream dump;
+        r.unit_renderer().dump(dump);
+        const std::string want_mid = fmt::format("bones 1 {:016x}", bone_pose_digest({m_mid}));
+        INFO(dump.str());
+        CHECK(dump.str().find(want_mid) != std::string::npos);
+    }
+
+    // 3. GpuUploads pools {VkCommandBuffer, VkFence} batches across sequential frame uploads.
+    const osc::u64 alloc_before = r.gpu_uploads().allocated_batches_total();
+    const osc::u64 reused_before = r.gpu_uploads().reused_batches_total();
+    for (const char* path :
+         {"/textures/pool_a.dds", "/textures/pool_b.dds", "/textures/pool_c.dds"}) {
+        REQUIRE(r.texture_cache().get_blocking(path) != nullptr);
+        r.render(osc::sim::FrameView(&cur, &cur, 1.0f), events, nullptr, lua.raw());
+    }
+    CHECK(r.gpu_uploads().reused_batches_total() >= reused_before + 2);
+    CHECK(r.gpu_uploads().allocated_batches_total() <= alloc_before + 1);
 }

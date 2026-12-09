@@ -1268,7 +1268,8 @@ void StrategicIconRenderer::projectile_marks(const sim::FrameView& view, lua_Sta
             if (!projectile_icons_on_) {
                 return;
             }
-            tex = tex_cache.get_blocking(bp.projectile_icon);
+            tex = sync_textures_ ? tex_cache.get_blocking(bp.projectile_icon)
+                                 : tex_cache.get(bp.projectile_icon);
             if (!tex || tex->width == 0) {
                 return;
             }

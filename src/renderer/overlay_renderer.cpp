@@ -413,12 +413,12 @@ void OverlayRenderer::add_unit_overlays(const sim::FrameView& view, const sim::W
     view.for_each_unit([&](const sim::EntityRecord& entity) {
         if (quad_count_ >= MAX_OVERLAY_QUADS) return;
         if (!entity.is_unit) return;
-        if (recon_ && recon_->sight(entity) != Sight::Seen) return;
 
         auto pos = view.position(entity);
 
-        // Frustum cull
+        // Frustum cull before recon intel lookup so off-screen units skip sight().
         if (frustum && !frustum->is_sphere_visible(pos.x, pos.y, pos.z, 10.0f)) return;
+        if (recon_ && recon_->sight(entity) != Sight::Seen) return;
 
         // Project unit position to screen
         f32 sx, sy;
@@ -578,18 +578,26 @@ void OverlayRenderer::add_effect_particles(const sim::FrameView& view,
 
         auto type = fx_ptr->type;
 
-        // Skip decals/splats (handled by decal renderer)
-        if (type == sim::EffectType::DECAL || type == sim::EffectType::SPLAT) continue;
-        // And beams the beam renderer draws as FA does (M214a).
-        if (beams_ && beams_->drew_effect(fx_ptr->id)) continue;
-        // And trails the trail renderer draws, or left out at this
-        // fidelity (M214b).
-        if (trails_ && (trails_->draws_effect(fx_ptr->id) || trails_->unmade(fx_ptr->id))) continue;
-        // And emitters and lights the particle system draws (M214c).
-        // (One it never made, CreateIfVisible or left out at this
-        // fidelity, shows nothing at all.)
-        if (particles_ && (particles_->draws_effect(fx_ptr->id) || particles_->unmade(fx_ptr->id)))
-            continue;
+        // Dispatch directly by effect type so each effect checks at most its owning renderer.
+        switch (type) {
+        case sim::EffectType::DECAL:
+        case sim::EffectType::SPLAT: continue;
+        case sim::EffectType::BEAM_EMITTER:
+        case sim::EffectType::ATTACHED_BEAM:
+        case sim::EffectType::BEAM_ENTITY_TO_ENTITY:
+            if (beams_ && beams_->drew_effect(fx_ptr->id)) continue;
+            break;
+        case sim::EffectType::TRAIL_EMITTER:
+            if (trails_ && trails_->claims(fx_ptr->id)) continue;
+            break;
+        case sim::EffectType::EMITTER_AT_ENTITY:
+        case sim::EffectType::EMITTER_AT_BONE:
+        case sim::EffectType::ATTACHED_EMITTER:
+        case sim::EffectType::LIGHT_PARTICLE:
+        case sim::EffectType::LIGHT_PARTICLE_INTEL:
+            if (particles_ && particles_->claims(fx_ptr->id)) continue;
+            break;
+        }
 
         // Resolve effect world position from parent entity + offset
         f32 wx = fx_ptr->offset_x;

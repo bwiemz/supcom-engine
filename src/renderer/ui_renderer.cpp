@@ -135,9 +135,15 @@ struct FontLine {
 };
 
 FontLine font_line(const ui::UIControl& ctrl, const FontAtlas& atlas) {
+    if (atlas.gdi_cached) {
+        return {atlas.gdi_ascent, atlas.gdi_descent};
+    }
     auto& fonts = ui::FontMetricsProvider::instance();
     ui::FontMetricsProvider::Metrics m{};
     if (fonts.get_metrics(ctrl.font_family(), ctrl.font_pointsize(), m)) {
+        atlas.gdi_ascent = m.ascent;
+        atlas.gdi_descent = m.descent;
+        atlas.gdi_cached = true;
         return {m.ascent, m.descent};
     }
     return {atlas.metrics.ascent, atlas.metrics.descent};
@@ -175,6 +181,7 @@ VkDescriptorSet UIRenderer::resolve_control_texture(const ui::UIControl* ctrl,
     const u64 ep = tex_cache.epoch();
     if (ctrl_tex_owner_ != &tex_cache || ctrl_tex_epoch_ != ep) {
         ctrl_tex_cache_.clear();
+        border_tex_cache_.clear();
         ctrl_tex_owner_ = &tex_cache;
         ctrl_tex_epoch_ = ep;
     }
@@ -193,6 +200,38 @@ VkDescriptorSet UIRenderer::resolve_control_texture(const ui::UIControl* ctrl,
         ctrl_tex_cache_.emplace(ctrl, CachedControlTex{path, tex->descriptor_set, ctrl_tex_frame_});
     }
     return tex->descriptor_set;
+}
+
+std::array<VkDescriptorSet, 6> UIRenderer::resolve_border_textures(const ui::UIControl* ctrl,
+                                                                   TextureCache& tex_cache) {
+    const u64 ep = tex_cache.epoch();
+    if (ctrl_tex_owner_ != &tex_cache || ctrl_tex_epoch_ != ep) {
+        ctrl_tex_cache_.clear();
+        border_tex_cache_.clear();
+        ctrl_tex_owner_ = &tex_cache;
+        ctrl_tex_epoch_ = ep;
+    }
+    const std::array<const std::string*, 6> want = {
+        &ctrl->border_tex_ul(), &ctrl->border_tex_ur(),    &ctrl->border_tex_ll(),
+        &ctrl->border_tex_lr(), &ctrl->border_tex_horiz(), &ctrl->border_tex_vert(),
+    };
+    CachedBorderTex& entry = border_tex_cache_[ctrl];
+    entry.last_seen_frame = ctrl_tex_frame_;
+    for (size_t i = 0; i < 6; ++i) {
+        const std::string& path = *want[i];
+        if (path.empty()) {
+            entry.paths[i].clear();
+            entry.ds[i] = VK_NULL_HANDLE;
+            continue;
+        }
+        if (entry.ds[i] != VK_NULL_HANDLE && entry.paths[i] == path) {
+            continue;
+        }
+        const GPUTexture* tex = tex_cache.get(path);
+        entry.paths[i] = path;
+        entry.ds[i] = tex ? tex->descriptor_set : VK_NULL_HANDLE;
+    }
+    return entry.ds;
 }
 
 void UIRenderer::emit_text_quads(ui::UIControl* ctrl, FontCache& font_cache,
@@ -675,14 +714,13 @@ void UIRenderer::collect_control(lua_State* L, ui::UIControl* ctrl,
                 f32 alpha = ctrl->alpha();
                 f32 white[4] = {1.0f, 1.0f, 1.0f, alpha};
                 f32 full_uv[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+                const std::array<VkDescriptorSet, 6> border_ds =
+                    resolve_border_textures(ctrl, tex_cache);
 
-                auto emit_border_quad = [&](const std::string& tex_path, f32 qx, f32 qy, f32 qw,
-                                            f32 qh) {
-                    if (tex_path.empty()) return;
-                    const GPUTexture* tex = tex_cache.get(tex_path);
-                    if (!tex) return;
+                auto emit_border_quad = [&](VkDescriptorSet ds, f32 qx, f32 qy, f32 qw, f32 qh) {
+                    if (ds == VK_NULL_HANDLE) return;
                     QuadEntry q{};
-                    q.texture_ds = tex->descriptor_set;
+                    q.texture_ds = ds;
                     q.clip = parent_clip;
                     q.depth = depth - 0.001f; // border behind content
                     q.inst.rect[0] = qx;
@@ -699,16 +737,17 @@ void UIRenderer::collect_control(lua_State* L, ui::UIControl* ctrl,
                 if (inner_w < 0) inner_w = 0;
                 if (inner_h < 0) inner_h = 0;
 
-                // Corners
-                emit_border_quad(ctrl->border_tex_ul(), left,              top,               bw, bh);
-                emit_border_quad(ctrl->border_tex_ur(), left + bw + inner_w, top,             bw, bh);
-                emit_border_quad(ctrl->border_tex_ll(), left,              top + bh + inner_h, bw, bh);
-                emit_border_quad(ctrl->border_tex_lr(), left + bw + inner_w, top + bh + inner_h, bw, bh);
-                // Edges
-                emit_border_quad(ctrl->border_tex_horiz(), left + bw, top,               inner_w, bh); // top
-                emit_border_quad(ctrl->border_tex_horiz(), left + bw, top + bh + inner_h, inner_w, bh); // bottom
-                emit_border_quad(ctrl->border_tex_vert(),  left,      top + bh,           bw, inner_h); // left
-                emit_border_quad(ctrl->border_tex_vert(),  left + bw + inner_w, top + bh, bw, inner_h); // right
+                // Corners (ul, ur, ll, lr)
+                emit_border_quad(border_ds[0], left, top, bw, bh);
+                emit_border_quad(border_ds[1], left + bw + inner_w, top, bw, bh);
+                emit_border_quad(border_ds[2], left, top + bh + inner_h, bw, bh);
+                emit_border_quad(border_ds[3], left + bw + inner_w, top + bh + inner_h, bw, bh);
+                // Edges (horiz, vert)
+                emit_border_quad(border_ds[4], left + bw, top, inner_w, bh); // top
+                emit_border_quad(border_ds[4], left + bw, top + bh + inner_h, inner_w,
+                                 bh);                                        // bottom
+                emit_border_quad(border_ds[5], left, top + bh, bw, inner_h); // left
+                emit_border_quad(border_ds[5], left + bw + inner_w, top + bh, bw, inner_h); // right
             }
         }
 
@@ -816,11 +855,18 @@ void UIRenderer::collect_ui(lua_State* L, const ui::UIControlRegistry& /*registr
     has_staged_movies_ = false;
     has_staged_ui_ = true;
     ++ctrl_tex_frame_;
-    if (ctrl_tex_frame_ % 128 == 0 && !ctrl_tex_cache_.empty()) {
+    if (ctrl_tex_frame_ % 128 == 0) {
         const u32 cur_frame = ctrl_tex_frame_;
-        std::erase_if(ctrl_tex_cache_, [cur_frame](const auto& kv) {
-            return cur_frame - kv.second.last_seen_frame > 128;
-        });
+        if (!ctrl_tex_cache_.empty()) {
+            std::erase_if(ctrl_tex_cache_, [cur_frame](const auto& kv) {
+                return cur_frame - kv.second.last_seen_frame > 128;
+            });
+        }
+        if (!border_tex_cache_.empty()) {
+            std::erase_if(border_tex_cache_, [cur_frame](const auto& kv) {
+                return cur_frame - kv.second.last_seen_frame > 128;
+            });
+        }
     }
 
     // Collect into staged_quads_ while keeping `quads_` intact (so an early
@@ -1081,8 +1127,9 @@ void UIRenderer::render(VkCommandBuffer cmd, VkPipelineLayout layout,
     VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &instance_buf_[fi_].buffer, &offset);
 
-    // Track current scissor to avoid redundant state changes
+    // Track current scissor and descriptor set to avoid redundant state changes
     ClipRect current_scissor{-1, -1, -1, -1};
+    VkDescriptorSet bound_ds = VK_NULL_HANDLE;
 
     // Draw each group
     for (const auto& group : groups_) {
@@ -1099,8 +1146,11 @@ void UIRenderer::render(VkCommandBuffer cmd, VkPipelineLayout layout,
             current_scissor = group.clip;
         }
 
-        vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
-                                  &group.texture_ds, 0, nullptr);
+        if (group.texture_ds != bound_ds) {
+            vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1,
+                                      &group.texture_ds, 0, nullptr);
+            bound_ds = group.texture_ds;
+        }
         // 6 vertices per quad (2 triangles), N instances
         vkc::draw(cmd, 6, group.instance_count, 0, group.instance_offset);
     }
@@ -1177,6 +1227,7 @@ void UIRenderer::destroy(VkDevice device, VmaAllocator allocator) {
     has_staged_ui_ = false;
     has_staged_movies_ = false;
     ctrl_tex_cache_.clear();
+    border_tex_cache_.clear();
     ctrl_tex_owner_ = nullptr;
     ctrl_tex_epoch_ = 0;
     ctrl_tex_frame_ = 0;

@@ -217,6 +217,8 @@ public:
 
     /// Access texture cache (for MapPreview uploads).
     TextureCache& texture_cache() { return texture_cache_; }
+    MeshCache& mesh_cache() { return mesh_cache_; }
+    const GpuUploads& gpu_uploads() const { return uploads_; }
     const FontCache& font_cache() const { return font_cache_; }
     FontCache& font_cache() { return font_cache_; }
 
