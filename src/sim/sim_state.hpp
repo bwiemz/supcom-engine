@@ -1006,6 +1006,8 @@ public:
     void track_decal(u32 effect_id) { unsettled_decals_.push_back(effect_id); }
     /// Track `effect_id` only if future ticks can still change its visibility mask.
     void track_decal_if_unsettled(u32 effect_id, const DecalSpec& spec, u32 seen_by);
+    /// Combined non-virtual decal_sight() + track_decal_if_unsettled() for hot CreateSplatOnBone.
+    u32 init_decal_sight(u32 effect_id, const DecalSpec& spec);
     IEffectRegistry& effect_registry() { return effect_registry_; }
     const IEffectRegistry& effect_registry() const { return effect_registry_; }
 

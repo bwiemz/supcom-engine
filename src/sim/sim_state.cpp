@@ -1712,6 +1712,35 @@ void SimState::track_decal_if_unsettled(u32 effect_id, const DecalSpec& spec, u3
     }
 }
 
+u32 SimState::init_decal_sight(u32 effect_id, const DecalSpec& spec) {
+    const size_t count = armies_.size();
+    u32 seen = 0;
+    u32 lookers = 0;
+    for (size_t i = 0; i < count && i < 32; ++i) {
+        if (armies_[i] && !armies_[i]->is_civilian()) lookers |= (u32{1} << i);
+    }
+    if (spec.splat && spec.army >= 0 && static_cast<size_t>(spec.army) < count &&
+        armies_[static_cast<size_t>(spec.army)]) {
+        const size_t src = static_cast<size_t>(spec.army);
+        const ArmyBrain& src_brain = *armies_[src];
+        if (!src_brain.is_civilian()) {
+            // Non-civilian splat: visible to all armies immediately and permanently settled.
+            seen = count >= 32 ? ~u32{0} : ((u32{1} << count) - 1u);
+            return seen;
+        }
+        // Civilian splat: visible to allies of source army.
+        for (size_t i = 0; i < count && i < 32; ++i) {
+            if (src_brain.is_ally(static_cast<i32>(i))) seen |= (u32{1} << i);
+        }
+    } else {
+        seen = decal_sight_at_creation(spec, SimDecalArmies(*this));
+    }
+    if (!decal_sight_settled(spec, seen, tick_count_, tick_count_ + 1, lookers)) {
+        unsettled_decals_.push_back(effect_id);
+    }
+    return seen;
+}
+
 void SimState::update_decal_sight() {
     if (unsettled_decals_.empty()) return;
     const SimDecalArmies armies(*this);

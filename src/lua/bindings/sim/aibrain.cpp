@@ -612,8 +612,8 @@ static int brain_GetUnitsAroundPoint(lua_State* L) {
             if (!(dx * dx + dz * dz < r2)) return false;
             const auto& unit = static_cast<const sim::Unit&>(e);
             if (unit.lua_table_ref() < 0) return false;
-            if (!around_point(*sim, army, unit, alliance)) return false;
-            return !category || category->matches(unit.category_bits());
+            if (category && !category->matches(unit.category_bits())) return false;
+            return around_point(*sim, army, unit, alliance);
         });
 
     osc_createtable(L, static_cast<int>(scratch.size()), 0);
@@ -1151,8 +1151,8 @@ static int brain_GetNumUnitsAroundPoint(lua_State* L) {
                 const f32 dx = unit.position().x - px;
                 const f32 dz = unit.position().z - pz;
                 if (dx * dx + dz * dz < r2 && unit.lua_table_ref() >= 0 &&
-                    around_point(*sim, army, unit, alliance) &&
-                    (!category || category->matches(unit.category_bits()))) {
+                    (!category || category->matches(unit.category_bits())) &&
+                    around_point(*sim, army, unit, alliance)) {
                     ++count;
                 }
                 return true;

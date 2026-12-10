@@ -651,27 +651,57 @@ static int platoon_FindClosestUnit(lua_State* L) {
     if (!brain) { lua_pushnil(L); return 1; }
     i32 my_army = brain->index();
 
+    // Precompute matching army bitmask once (and whether armies >= kTargetArmySlots can match).
+    u32 army_mask = 0;
+    const size_t army_count = sim->army_count();
+    const size_t indexed_n = std::min<size_t>(army_count, sim::EntityRegistry::kTargetArmySlots);
+    for (size_t a = 0; a < indexed_n; ++a) {
+        if (alliance_with(*sim, my_army, static_cast<i32>(a)) == alliance) {
+            army_mask |= u32{1} << static_cast<u32>(a);
+        }
+    }
+    if (alliance == 0 && indexed_n < sim::EntityRegistry::kTargetArmySlots) {
+        for (size_t a = indexed_n; a < sim::EntityRegistry::kTargetArmySlots; ++a) {
+            if (static_cast<i32>(a) != my_army) {
+                army_mask |= u32{1} << static_cast<u32>(a);
+            }
+        }
+    }
+    bool include_overflow = (army_count > sim::EntityRegistry::kTargetArmySlots) || (alliance == 0);
+
     f32 best_dist = 1e30f;
+    u64 best_seq = ~u64{0};
     sim::Entity* best = nullptr;
 
-    sim->entity_registry().for_each_unit([&](const sim::Entity& e) {
-        if (!e.is_unit() || e.destroyed()) return;
-        auto* unit = static_cast<const sim::Unit*>(&e);
-
-        // Filter by team relationship (Moho's GetAllianceWith == alliance)
-        if (alliance_with(*sim, my_army, unit->army()) != alliance) return;
-
-        // Filter by category
-        if (category && !category->matches(unit->category_bits())) return;
-
-        f32 dx = unit->position().x - center.x;
-        f32 dz = unit->position().z - center.z;
-        f32 dist = dx * dx + dz * dz;
-        if (dist < best_dist) {
-            best_dist = dist;
-            best = const_cast<sim::Entity*>(&e);
+    f32 prev_r2 = -1.0f;
+    const auto consider = [&](const sim::Unit& unit) -> bool {
+        if (unit.destroyed()) return true;
+        const f32 dx = unit.position().x - center.x;
+        const f32 dz = unit.position().z - center.z;
+        const f32 dist = dx * dx + dz * dz;
+        if (dist <= prev_r2 || dist > best_dist) return true;
+        if (static_cast<size_t>(unit.army()) >= sim::EntityRegistry::kTargetArmySlots &&
+            alliance_with(*sim, my_army, unit.army()) != alliance) {
+            return true;
         }
-    });
+        if (category && !category->matches(unit.category_bits())) return true;
+        if (dist < best_dist || unit.registry_seq() < best_seq) {
+            best_dist = dist;
+            best_seq = unit.registry_seq();
+            best = const_cast<sim::Unit*>(&unit);
+        }
+        return true;
+    };
+
+    // Expanding-radius search on the per-army spatial target grid; guaranteed exact because
+    // once best_dist <= r*r (and exact ties break by registration seq), no unit outside r can win.
+    const f32 radii[] = {64.0f, 256.0f, 1e6f};
+    for (const f32 r : radii) {
+        sim->entity_registry().for_each_unit_in_radius_for_armies(center.x, center.z, r, army_mask,
+                                                                  include_overflow, consider);
+        if (best && best_dist <= r * r) break;
+        prev_r2 = r * r;
+    }
 
     if (best && best->lua_table_ref() >= 0) {
         lua_rawgeti(L, LUA_REGISTRYINDEX, best->lua_table_ref());
@@ -713,25 +743,45 @@ static int platoon_FindPrioritizedUnit(lua_State* L) {
     if (!brain) { lua_pushnil(L); return 1; }
     i32 my_army = brain->index();
 
-    auto ids = sim->entity_registry().collect_in_radius(px, pz, radius);
+    u32 army_mask = 0;
+    const size_t army_count = sim->army_count();
+    const size_t indexed_n = std::min<size_t>(army_count, sim::EntityRegistry::kTargetArmySlots);
+    for (size_t a = 0; a < indexed_n; ++a) {
+        if (alliance_with(*sim, my_army, static_cast<i32>(a)) == alliance) {
+            army_mask |= u32{1} << static_cast<u32>(a);
+        }
+    }
+    if (alliance == 0 && indexed_n < sim::EntityRegistry::kTargetArmySlots) {
+        for (size_t a = indexed_n; a < sim::EntityRegistry::kTargetArmySlots; ++a) {
+            if (static_cast<i32>(a) != my_army) {
+                army_mask |= u32{1} << static_cast<u32>(a);
+            }
+        }
+    }
+    const bool include_overflow =
+        (army_count > sim::EntityRegistry::kTargetArmySlots) || (alliance == 0);
 
     f32 best_dist = 1e30f;
     sim::Entity* best = nullptr;
 
-    for (sim::EntityId eid : ids) {
-        auto* entity = sim->entity_registry().find(eid);
-        if (!entity || !entity->is_unit() || entity->destroyed()) continue;
-        auto* unit = static_cast<sim::Unit*>(entity);
-
-        if (alliance_with(*sim, my_army, unit->army()) != alliance) continue;
-
-        f32 dx = unit->position().x - px;
-        f32 dz = unit->position().z - pz;
-        f32 dist = dx * dx + dz * dz;
-        if (dist < best_dist) {
-            best_dist = dist;
-            best = entity;
-        }
+    if (radius >= 0.0f) {
+        sim->entity_registry().for_each_unit_in_radius_for_armies(
+            px, pz, radius, army_mask, include_overflow, [&](const sim::Unit& unit) {
+                if (unit.destroyed()) return true;
+                if (static_cast<size_t>(unit.army()) >= sim::EntityRegistry::kTargetArmySlots &&
+                    alliance_with(*sim, my_army, unit.army()) != alliance) {
+                    return true;
+                }
+                const f32 dx = unit.position().x - px;
+                const f32 dz = unit.position().z - pz;
+                const f32 dist = dx * dx + dz * dz;
+                if (dist < best_dist ||
+                    (dist == best_dist && best && unit.entity_id() < best->entity_id())) {
+                    best_dist = dist;
+                    best = const_cast<sim::Unit*>(&unit);
+                }
+                return true;
+            });
     }
 
     if (best && best->lua_table_ref() >= 0) {
