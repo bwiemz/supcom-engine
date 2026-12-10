@@ -183,10 +183,9 @@ public:
     struct StateSlot {
         const blueprints::BlueprintStore* store = nullptr;
         const lua_State* store_L = nullptr;
-        size_t total_count = 0;
+        u64 store_epoch = 0;
         u32 sim_gen = 0;
         bool has_sim = false;
-        bool any_unregistered = false;
         BlueprintCategoryIndex index;
     };
 
@@ -197,12 +196,12 @@ public:
         const SimState* sim = get_sim(L);
         const bool has_sim = sim != nullptr;
         const u32 sim_gen = has_sim ? SimState::sim_generation() : 0;
-        const size_t total = store->total_count();
+        const u64 store_epoch = store->mutation_epoch();
         const lua_State* store_L = store->lua_state();
 
         const bool valid = slot.store == store && slot.store_L == store_L &&
-                           slot.total_count == total && slot.has_sim == has_sim &&
-                           slot.sim_gen == sim_gen && !slot.any_unregistered;
+                           slot.store_epoch == store_epoch && slot.has_sim == has_sim &&
+                           slot.sim_gen == sim_gen;
         if (!valid) {
             rebuild(slot, L, *store, has_sim, sim_gen);
         }
@@ -278,7 +277,6 @@ private:
         idx.build_info_.clear();
         idx.build_info_ready_ = false;
         idx.unit_count_ = 0;
-        slot.any_unregistered = false;
 
         using blueprints::BlueprintType;
         const int top = lua_gettop(L);
@@ -289,11 +287,7 @@ private:
                 idx.entries_.reserve(all.size());
             }
             for (const auto* entry : all) {
-                if (!entry) continue;
-                if (entry->lua_ref < 0) {
-                    slot.any_unregistered = true;
-                    continue;
-                }
+                if (!entry || entry->lua_ref < 0) continue;
                 if (idx.entries_.size() >= 65535) break;
                 const u16 bit_idx = static_cast<u16>(idx.entries_.size());
                 BlueprintCategoryEntry out;
@@ -318,7 +312,7 @@ private:
 
         slot.store = &store;
         slot.store_L = store.lua_state();
-        slot.total_count = store.total_count();
+        slot.store_epoch = store.mutation_epoch();
         slot.has_sim = has_sim;
         slot.sim_gen = sim_gen;
 

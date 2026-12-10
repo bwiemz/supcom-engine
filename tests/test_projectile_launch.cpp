@@ -226,3 +226,13 @@ TEST_CASE("A destroyed projectile does not step or fire OnEnterWater", "[project
     w.sim.tick();
     REQUIRE(w.state.do_string("assert(enter_water_calls == 0)").ok());
 }
+
+TEST_CASE("A destroyed entity awaiting end-of-tick cleanup can still spawn projectiles",
+          "[projectile][launch]") {
+    Launch w;
+    REQUIRE(w.state.do_string("EM.Destroy(tank)").ok());
+    const Projectile& p1 = w.shot("EM.CreateProjectile(tank, '/spark', 0, 0, 0, 1, 0, 0)");
+    CHECK(p1.velocity.x > 0.0f);
+    const Projectile& p2 = w.shot("EM.CreateProjectileAtBone(tank, '/debris', 0)");
+    CHECK(p2.velocity.y > 0.0f);
+}
