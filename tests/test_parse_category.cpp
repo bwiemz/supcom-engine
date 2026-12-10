@@ -97,11 +97,17 @@ TEST_CASE("ParseEntityCategory gives one category per string while it's held", "
     CategoryWorld w;
     REQUIRE(w.state
                 .do_string(R"(
+        if type(categories.COMMAND) ~= 'userdata' then error('simple category must be userdata') end
         local a = ParseEntityCategory('MASSEXTRACTION TECH3, MASSEXTRACTION TECH2')
+        if type(a) ~= 'userdata' then error('parsed category must be userdata') end
         local b = ParseEntityCategory('MASSEXTRACTION TECH3, MASSEXTRACTION TECH2')
         if a ~= b then error('parsed twice') end
-        -- it combines as any category does
+        -- it combines as any category does and remains userdata
         local c = a + categories.COMMAND
+        if type(c) ~= 'userdata' then error('compound category must be userdata') end
+        if type(categories.LAND - categories.COMMAND) ~= 'userdata' then error('sub userdata') end
+        if type(categories.LAND * categories.TECH1) ~= 'userdata' then error('mul userdata') end
+        if tostring(categories.COMMAND) ~= 'COMMAND' then error('tostring simple') end
         if not EntityCategoryContains(c, 'acu') or not EntityCategoryContains(c, 'mex2') then
             error('combined')
         end

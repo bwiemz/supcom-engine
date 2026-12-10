@@ -2087,9 +2087,9 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, f64 dt, SimContext& ctx) {
             economy_->reclaim_energy = 0;
         }
 
-        spdlog::info("Reclaim start: entity #{} reclaiming #{} "
-                     "(mass={:.0f}, energy={:.0f}, time={:.1f}s)",
-                     entity_id(), cmd.target_id, costs.mass, costs.energy, costs.time);
+        spdlog::debug("Reclaim start: entity #{} reclaiming #{} "
+                      "(mass={:.0f}, energy={:.0f}, time={:.1f}s)",
+                      entity_id(), cmd.target_id, costs.mass, costs.energy, costs.time);
     }
 
     // FAF's patched exe holds a paused unit's reclaim of a prop: no progress

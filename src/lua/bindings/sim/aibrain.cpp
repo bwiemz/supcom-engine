@@ -117,7 +117,7 @@ static int brain_GetArmyIndex(lua_State* L) {
 static int brain_NumCurrentlyBuilding(lua_State* L) {
     auto* brain = check_brain(L);
     auto* sim = get_sim(L);
-    if (!brain || !sim || !lua_istable(L, 2) || !lua_istable(L, 3)) {
+    if (!brain || !sim || !is_category_arg(L, 2) || !is_category_arg(L, 3)) {
         lua_pushnumber(L, 0);
         return 1;
     }
@@ -319,8 +319,8 @@ static int brain_GetCurrentUnits(lua_State* L) {
     auto* sim = get_sim(L);
     if (!brain || !sim) { lua_pushnumber(L, 0); return 1; }
 
-    // Optional category filter (arg 2 — Lua category expression table)
-    if (lua_istable(L, 2)) {
+    // Optional category filter (arg 2 — EntityCategory userdata or legacy table)
+    if (is_category_arg(L, 2)) {
         const osc::lua::CategoryMatcher category(L, 2);
         i32 count = 0;
         sim->entity_registry().for_each_army_unit(brain->index(), [&](const sim::Unit& u) {
@@ -374,7 +374,7 @@ static int brain_GetListOfUnits(lua_State* L) {
     int cat_idx = 0;
     int top = lua_gettop(L);
     for (int i = 2; i <= top; i++) {
-        if (lua_istable(L, i)) {
+        if (is_category_arg(L, i)) {
             cat_idx = i;
             break;
         }
@@ -539,10 +539,21 @@ static int brain_GetUnitsAroundPoint(lua_State* L) {
         return 1;
     }
 
-    // Find category arg: first table arg after self (may be arg 2 or 3).
+    // Find category arg: first category arg after self (may be arg 2 or 3).
     int cat_arg = 0;
     for (int i = 2; i <= lua_gettop(L); i++) {
-        if (lua_istable(L, i)) { cat_arg = i; break; }
+        if (is_category_userdata(L, i)) {
+            cat_arg = i;
+            break;
+        }
+    }
+    if (cat_arg == 0) {
+        for (int i = 2; i <= lua_gettop(L); i++) {
+            if (lua_istable(L, i)) {
+                cat_arg = i;
+                break;
+            }
+        }
     }
     bool has_category = (cat_arg > 0);
     const std::optional<osc::lua::CategoryMatcher> category =
@@ -648,7 +659,7 @@ static int brain_GetBlueprintStat(lua_State* L) {
     auto* sim = get_sim(L);
     const auto* store = sim ? sim->blueprint_store() : nullptr;
     f64 total = 0.0;
-    if (per_bp && lua_istable(L, 3)) {
+    if (per_bp && is_category_arg(L, 3)) {
         if (const auto* index = sim::get_blueprint_category_index(L, store)) {
             const CategoryMatcher category(L, 3);
             for (const auto& [bp_id, value] : *per_bp) {
@@ -1075,10 +1086,21 @@ static int brain_GetNumUnitsAroundPoint(lua_State* L) {
         return 1;
     }
 
-    // Find category arg: first table arg after self
+    // Find category arg: first category arg after self
     int cat_arg = 0;
     for (int i = 2; i <= lua_gettop(L); i++) {
-        if (lua_istable(L, i)) { cat_arg = i; break; }
+        if (is_category_userdata(L, i)) {
+            cat_arg = i;
+            break;
+        }
+    }
+    if (cat_arg == 0) {
+        for (int i = 2; i <= lua_gettop(L); i++) {
+            if (lua_istable(L, i)) {
+                cat_arg = i;
+                break;
+            }
+        }
     }
     bool has_category = (cat_arg > 0);
     const std::optional<osc::lua::CategoryMatcher> category =
@@ -1749,8 +1771,8 @@ static int brain_MakePlatoon(lua_State* L) {
         lua_pop(L, 1);
     }
 
-    spdlog::info("MakePlatoon: id={} army={} name='{}' plan='{}'",
-                 platoon->platoon_id(), brain->index(), name, plan);
+    spdlog::debug("MakePlatoon: id={} army={} name='{}' plan='{}'", platoon->platoon_id(),
+                  brain->index(), name, plan);
 
     // Return the Lua table
     lua_pushvalue(L, plat_tbl);
@@ -2089,7 +2111,7 @@ static int brain_IsAnyEngineerBuilding(lua_State* L) {
     auto* sim = get_sim(L);
     if (!brain || !sim) { lua_pushboolean(L, 0); return 1; }
 
-    int cat_idx = lua_istable(L, 2) ? 2 : 0;
+    int cat_idx = is_category_arg(L, 2) ? 2 : 0;
     const std::optional<osc::lua::CategoryMatcher> category =
         cat_idx > 0 ? std::optional<osc::lua::CategoryMatcher>(std::in_place, L, cat_idx)
                     : std::nullopt;
@@ -2190,7 +2212,7 @@ static int brain_SetArmyStatsTrigger(lua_State* L) {
     t.name = luaL_checkstring(L, 3);
     t.compare = luaL_checkstring(L, 4);
     t.value = luaL_checknumber(L, 5);
-    if (lua_istable(L, 6)) {
+    if (is_category_arg(L, 6)) {
         t.blueprints = unit_blueprints_in(L, 6);
     }
     if (!brain->add_stat_trigger(std::move(t))) {
@@ -2391,7 +2413,7 @@ static int brain_PickBestAttackVector(lua_State* L) {
                                           : lua_tostring(L, 5));
     if (n == 7)
         spdlog::warn("CAiBrain::PickBestAttackVector: Expected 6 or 8 arguments, got 7 instead.");
-    const bool has_category = lua_istable(L, 6);
+    const bool has_category = is_category_arg(L, 6);
     const osc::lua::CategoryMatcher category(L, 6);
     int scorer = 0;
     if (n == 8) {

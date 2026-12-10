@@ -66,6 +66,20 @@ std::optional<int> App::boot_engine() {
         spdlog::error("Init failed: {}", init_result.error().message);
         return 1;
     }
+    // Mount /preferences for FAF Blueprints.lua (PreGameData) when running an
+    // interactive game or given an explicit --prefs path, without exposing user
+    // preferences to deterministic headless/flow tests.
+    {
+        std::filesystem::path prefs_file = parse_string_arg(argc, argv, "--prefs", "");
+        if (prefs_file.empty() && opt.interactive && !opt.scripted_window) {
+            prefs_file = osc::platform::known_folder(osc::platform::KnownFolder::Config) /
+                         "opensupcom" / "Game.prefs";
+        }
+        std::error_code ec;
+        if (!prefs_file.empty() && std::filesystem::is_regular_file(prefs_file, ec)) {
+            osc::lua::mount_path(vfs, prefs_file.parent_path(), "/preferences");
+        }
+    }
     // The sound banks the init file mounted at /sounds: FA's, and any mod's
     // or map's it mounted there too
     sound.load_banks(vfs);

@@ -292,8 +292,12 @@ if(OSC_BUILD_TESTS)
                          ${CMAKE_BINARY_DIR} $<CONFIG> ${PROJECT_VERSION})
         add_test(NAME arch.bench_self_test
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/bench.py --self-test)
+        add_test(NAME arch.survival_bench_self_test
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/faf_survival_bench.py
+                         --self-test)
         set_tests_properties(arch.version arch.version_self_test arch.install
-                             arch.bench_self_test PROPERTIES LABELS "arch" TIMEOUT 120)
+                             arch.bench_self_test arch.survival_bench_self_test
+                             PROPERTIES LABELS "arch" TIMEOUT 120)
     endif()
 endif()
 

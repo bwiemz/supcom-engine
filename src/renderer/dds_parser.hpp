@@ -32,6 +32,9 @@ struct DDSTexture {
     /// An alpha-only texture (D3D's A8): an R8 image, whose view reads it as
     /// (0, 0, 0, R) as D3D samples A8.
     bool alpha_only = false;
+    /// Backing storage when parse_dds expands a format Vulkan doesn't natively
+    /// sample (e.g. 24-bit uncompressed RGB/BGR expanded to 32-bit RGBA/BGRA).
+    std::vector<char> owned_pixels;
 };
 
 /// Parse a DDS file (BC1/BC2/BC3 compressed).

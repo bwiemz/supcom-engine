@@ -65,12 +65,19 @@ struct DecalString {
     friend bool operator==(const DecalString& a, const char* b) noexcept { return a.value == b; }
 };
 
+/// A decal's bounds on the ground (ProjectDecalToBoundsXZ): the extent of
+/// its footprint.
+struct DecalBounds {
+    f32 min_x = 0, min_z = 0, max_x = 0, max_z = 0;
+};
+
 /// A decal or splat a script made (Moho's SDecalInfo; M212c): CreateDecal,
 /// CreateSplat and CreateSplatOnBone. Placed by its corner, as the map's
 /// decals are: its footprint runs from `position` along its turned x and z
 /// axes, `size_x` by `size_z`.
 struct DecalSpec {
     bool splat = false;
+    bool has_bounds = false;
     DecalString type;     ///< CreateDecal's type name ("Albedo", ...); empty for a splat
     DecalString texture1; ///< as the script named them (the renderer resolves them)
     DecalString texture2;
@@ -81,6 +88,7 @@ struct DecalSpec {
     u32 remove_tick = 0; ///< the tick it goes at; 0: never
     i32 army = -1;       ///< 0-based; none out of range
     u32 fidelity = 1;
+    DecalBounds cached_bounds{}; ///< cached `decal_bounds`, valid when `has_bounds`
 };
 
 /// A heading as Moho turns one into a transform (BuildHeadingTransform):
@@ -96,11 +104,6 @@ Quaternion heading_quaternion(f32 heading);
 DecalSpec make_decal_spec(const Vector3& centre, const Quaternion& orientation, f32 size_x,
                           f32 size_z, f32 duration, u32 tick);
 
-/// A decal's bounds on the ground (ProjectDecalToBoundsXZ): the extent of
-/// its footprint.
-struct DecalBounds {
-    f32 min_x = 0, min_z = 0, max_x = 0, max_z = 0;
-};
 DecalBounds decal_bounds(const DecalSpec& spec);
 
 /// The armies as the decals' sight rules see them (CDecalBuffer).

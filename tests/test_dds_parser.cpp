@@ -145,3 +145,49 @@ TEST_CASE("A DDS mip count past a full chain stops at 1x1", "[dds]") {
     REQUIRE(wide);
     CHECK(wide->mip_count == 4);
 }
+
+TEST_CASE("A 24-bit uncompressed RGB/BGR DDS expands to 32-bit with opaque alpha", "[dds]") {
+    // 2x2 + 1x1 mips = 5 pixels * 3 bytes = 15 bytes payload
+    std::vector<char> d(128 + 15, 0);
+    const auto put = [&](size_t offset, u32 v) { std::memcpy(d.data() + offset, &v, 4); };
+    std::memcpy(d.data(), "DDS ", 4);
+    put(4, 124);
+    put(12, 2); // height
+    put(16, 2); // width
+    put(28, 2); // mip count
+    put(76, 32);
+    put(80, 0x40);        // DDPF_RGB
+    put(88, 24);          // 24 bpp
+    put(92, 0x00FF0000);  // R mask (BGR byte order)
+    put(96, 0x0000FF00);  // G mask
+    put(100, 0x000000FF); // B mask
+    // Pixel 0 of mip 0: B=10, G=20, R=30
+    d[128 + 0] = 10;
+    d[128 + 1] = 20;
+    d[128 + 2] = 30;
+    // Pixel 0 of mip 1 (at 128 + 12): B=40, G=50, R=60
+    d[128 + 12] = 40;
+    d[128 + 13] = 50;
+    d[128 + 14] = 60;
+
+    const auto bgr = parse_dds(d);
+    REQUIRE(bgr);
+    CHECK(bgr->format == VK_FORMAT_B8G8R8A8_UNORM);
+    CHECK(bgr->mip_count == 2);
+    REQUIRE(bgr->mips.size() == 2);
+    CHECK(bgr->mips[0].size == 2u * 2u * 4u);
+    CHECK(static_cast<unsigned char>(bgr->mips[0].data[0]) == 10);
+    CHECK(static_cast<unsigned char>(bgr->mips[0].data[1]) == 20);
+    CHECK(static_cast<unsigned char>(bgr->mips[0].data[2]) == 30);
+    CHECK(static_cast<unsigned char>(bgr->mips[0].data[3]) == 255);
+    CHECK(bgr->mips[1].size == 4u);
+    CHECK(static_cast<unsigned char>(bgr->mips[1].data[0]) == 40);
+    CHECK(static_cast<unsigned char>(bgr->mips[1].data[3]) == 255);
+
+    // RGB byte order (R=0x000000FF, B=0x00FF0000) selects R8G8B8A8_UNORM.
+    put(92, 0x000000FF);
+    put(100, 0x00FF0000);
+    const auto rgb = parse_dds(d);
+    REQUIRE(rgb);
+    CHECK(rgb->format == VK_FORMAT_R8G8B8A8_UNORM);
+}
