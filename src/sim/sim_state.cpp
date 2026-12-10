@@ -1,4 +1,5 @@
 #include "sim/sim_state.hpp"
+#include "sim/air_combat.hpp"
 #include "sim/lua_sim.hpp"
 #include "sim/fnv.hpp"
 #include "sim/lua_profile.hpp"
@@ -329,6 +330,7 @@ void SimState::occupy_ground(EntityId id, GroundOccupant occupant) {
 void SimState::occupy_ground_again(EntityId id) {
     const auto it = ground_occupants_.find(id);
     if (it == ground_occupants_.end()) return;
+    ++occupancy_epoch_;
     for (const OccupancyRect& r : it->second.rects) {
         occupancy_.fill(it->second.caps, r, true);
         // Moho's ExecuteOccupy dirties the clusters even for no caps.
@@ -337,6 +339,7 @@ void SimState::occupy_ground_again(EntityId id) {
 }
 
 void SimState::occupy_cells(u8 caps, const OccupancyRect& r, bool occupied) {
+    ++occupancy_epoch_;
     occupancy_.fill(caps, r, occupied);
     if (path_tables_) {
         path_tables_->dirty(r);
@@ -346,6 +349,7 @@ void SimState::occupy_cells(u8 caps, const OccupancyRect& r, bool occupied) {
 void SimState::release_ground(EntityId id) {
     const auto it = ground_occupants_.find(id);
     if (it == ground_occupants_.end()) return;
+    ++occupancy_epoch_;
     const GroundOccupant gone = std::move(it->second);
     ground_occupants_.erase(it);
     for (const OccupancyRect& r : gone.rects) {
@@ -362,6 +366,7 @@ void SimState::release_ground(const Unit& unit) {
 void SimState::release_ground(EntityId id, const OccupancyRect& cells) {
     const auto it = ground_occupants_.find(id);
     if (it == ground_occupants_.end()) return;
+    ++occupancy_epoch_;
     const u8 caps = it->second.caps;
     ground_occupants_.erase(it);
     occupancy_.fill(caps, cells, false);
@@ -1218,151 +1223,155 @@ Entity::Walk SimState::step_entity(Entity& e, bool attached, SimContext& ctx,
                                    const LineColliderGrid* line_grid, bool proj_spec_delta_verified,
                                    const Unit::StepPrepass* unit_prepass,
                                    const UnitCollisionHits* unit_col_hits, bool unit_spatial_valid,
-                                   bool unit_prop_valid) {
+                                   bool unit_prop_valid, bool unit_stationary_fast) {
     if (e.is_unit()) {
         auto& unit = static_cast<Unit&>(e);
-        if (!(unit_prepass && unit_prop_valid && unit_prepass->has_prop_check &&
-              !unit_prepass->prop_has_hit)) {
-            collide_with_props(unit, entity_registry_, L_, tick_count(), moho_pathing_);
-        }
-        if (unit_prepass && unit_spatial_valid && unit_prepass->has_platform_check &&
-            !unit_prepass->platform_overflow) {
-            if (unit_prepass->platform_hit_count > 0) {
-                std::vector<EntityId> met(unit_prepass->platform_hits.begin(),
-                                          unit_prepass->platform_hits.begin() +
-                                              unit_prepass->platform_hit_count);
-                unit.set_raised_platform_candidates(std::move(met));
-            } else if (!unit.raised_platform_candidates().empty()) {
-                unit.set_raised_platform_candidates({});
+        if (!unit_stationary_fast) {
+            if (!(unit_prepass && unit_prop_valid && unit_prepass->has_prop_check &&
+                  !unit_prepass->prop_has_hit)) {
+                collide_with_props(unit, entity_registry_, L_, tick_count(), moho_pathing_);
             }
-        } else {
-            const auto& platforms = entity_registry_.raised_platform_structures();
-            if (platforms.empty()) {
-                if (!unit.raised_platform_candidates().empty() && unit.has_motion() &&
-                    !unit.is_being_built()) {
+            if (unit_prepass && unit_spatial_valid && unit_prepass->has_platform_check &&
+                !unit_prepass->platform_overflow) {
+                if (unit_prepass->platform_hit_count > 0) {
+                    std::vector<EntityId> met(unit_prepass->platform_hits.begin(),
+                                              unit_prepass->platform_hits.begin() +
+                                                  unit_prepass->platform_hit_count);
+                    unit.set_raised_platform_candidates(std::move(met));
+                } else if (!unit.raised_platform_candidates().empty()) {
+                    unit.set_raised_platform_candidates({});
+                }
+            } else {
+                const auto& platforms = entity_registry_.raised_platform_structures();
+                if (platforms.empty()) {
+                    if (!unit.raised_platform_candidates().empty() && unit.has_motion() &&
+                        !unit.is_being_built()) {
+                        const Vector3& ov = unit.motion_velocity();
+                        if (ov.x * ov.x + ov.y * ov.y + ov.z * ov.z > 0.000001f ||
+                            unit.surface_collision()) {
+                            unit.set_raised_platform_candidates({});
+                        }
+                    }
+                } else if (unit.has_motion() && !unit.is_being_built()) {
                     const Vector3& ov = unit.motion_velocity();
                     if (ov.x * ov.x + ov.y * ov.y + ov.z * ov.z > 0.000001f ||
                         unit.surface_collision()) {
-                        unit.set_raised_platform_candidates({});
-                    }
-                }
-            } else if (unit.has_motion() && !unit.is_being_built()) {
-                const Vector3& ov = unit.motion_velocity();
-                if (ov.x * ov.x + ov.y * ov.y + ov.z * ov.z > 0.000001f ||
-                    unit.surface_collision()) {
-                    if (raised_platforms_grid_dirty_ ||
-                        raised_platform_cached_count_ != platforms.size()) {
-                        rebuild_raised_platform_grid(platforms);
-                    }
-                    bool may_hit = false;
-                    if (!raised_platform_boxes_.empty() && unit.layer_enum() != UnitLayer::Air &&
-                        unit.layer_enum() != UnitLayer::Sub && !unit.is_dying() &&
-                        !unit.parent_entity_id() && !unit.can_fly() && !unit.pushed()) {
-                        const Vector3& up = unit.position();
-                        if (!unit.has_reliable_world_aabb_y() || !std::isfinite(up.x) ||
-                            !std::isfinite(up.z)) {
-                            may_hit = true;
-                        } else {
-                            // Conservative upper bound on reach_x / reach_z for any unit
-                            // quaternion.
-                            const f32 u_reach =
-                                unit.size_x() * 0.5f + unit.size_y() + unit.size_z() * 0.5f + 0.01f;
-                            constexpr f32 kInvCell = 1.0f / 32.0f;
-                            const auto clamp_cell = [](f32 w, u32 limit) -> u32 {
-                                if (w <= 0.0f) return 0u;
-                                const f32 c = std::floor(w * kInvCell);
-                                if (c >= static_cast<f32>(limit - 1u)) return limit - 1u;
-                                return static_cast<u32>(c);
-                            };
-                            const u32 cx0 = clamp_cell(up.x - u_reach, raised_platform_grid_w_);
-                            const u32 cx1 = clamp_cell(up.x + u_reach, raised_platform_grid_w_);
-                            const u32 cz0 = clamp_cell(up.z - u_reach, raised_platform_grid_h_);
-                            const u32 cz1 = clamp_cell(up.z + u_reach, raised_platform_grid_h_);
-                            for (u32 cz = cz0; cz <= cz1 && !may_hit; ++cz) {
-                                const size_t row =
-                                    static_cast<size_t>(cz) * raised_platform_grid_w_;
-                                for (u32 cx = cx0; cx <= cx1; ++cx) {
-                                    const size_t idx = row + cx;
-                                    if ((raised_platform_cells_[idx >> 6] &
-                                         (u64{1} << (idx & 63u))) != 0) {
-                                        may_hit = true;
-                                        break;
+                        if (raised_platforms_grid_dirty_ ||
+                            raised_platform_cached_count_ != platforms.size()) {
+                            rebuild_raised_platform_grid(platforms);
+                        }
+                        bool may_hit = false;
+                        if (!raised_platform_boxes_.empty() &&
+                            unit.layer_enum() != UnitLayer::Air &&
+                            unit.layer_enum() != UnitLayer::Sub && !unit.is_dying() &&
+                            !unit.parent_entity_id() && !unit.can_fly() && !unit.pushed()) {
+                            const Vector3& up = unit.position();
+                            if (!unit.has_reliable_world_aabb_y() || !std::isfinite(up.x) ||
+                                !std::isfinite(up.z)) {
+                                may_hit = true;
+                            } else {
+                                // Conservative upper bound on reach_x / reach_z for any unit
+                                // quaternion.
+                                const f32 u_reach = unit.size_x() * 0.5f + unit.size_y() +
+                                                    unit.size_z() * 0.5f + 0.01f;
+                                constexpr f32 kInvCell = 1.0f / 32.0f;
+                                const auto clamp_cell = [](f32 w, u32 limit) -> u32 {
+                                    if (w <= 0.0f) return 0u;
+                                    const f32 c = std::floor(w * kInvCell);
+                                    if (c >= static_cast<f32>(limit - 1u)) return limit - 1u;
+                                    return static_cast<u32>(c);
+                                };
+                                const u32 cx0 = clamp_cell(up.x - u_reach, raised_platform_grid_w_);
+                                const u32 cx1 = clamp_cell(up.x + u_reach, raised_platform_grid_w_);
+                                const u32 cz0 = clamp_cell(up.z - u_reach, raised_platform_grid_h_);
+                                const u32 cz1 = clamp_cell(up.z + u_reach, raised_platform_grid_h_);
+                                for (u32 cz = cz0; cz <= cz1 && !may_hit; ++cz) {
+                                    const size_t row =
+                                        static_cast<size_t>(cz) * raised_platform_grid_w_;
+                                    for (u32 cx = cx0; cx <= cx1; ++cx) {
+                                        const size_t idx = row + cx;
+                                        if ((raised_platform_cells_[idx >> 6u] &
+                                             (u64{1} << (idx & 63u))) != 0) {
+                                            may_hit = true;
+                                            break;
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    if (!may_hit) {
-                        if (!unit.raised_platform_candidates().empty()) {
-                            unit.set_raised_platform_candidates({});
-                        }
-                    } else {
-                        std::vector<EntityId> met;
-                        const OrientedBox box = oriented_box(
-                            unit.position(), unit.orientation(),
-                            {unit.size_x() * 0.5f, unit.size_y(), unit.size_z() * 0.5f});
-                        f32 reach_x = 0.0f;
-                        f32 reach_z = 0.0f;
-                        for (int i = 0; i < 3; ++i) {
-                            reach_x += std::abs(box.axis[i].x) * box.extent[i];
-                            reach_z += std::abs(box.axis[i].z) * box.extent[i];
-                        }
-                        const f32 qmin_x = box.centre.x - reach_x;
-                        const f32 qmax_x = box.centre.x + reach_x;
-                        const f32 qmin_z = box.centre.z - reach_z;
-                        const f32 qmax_z = box.centre.z + reach_z;
-                        for (const RaisedPlatformBox& pb : raised_platform_boxes_) {
-                            if (pb.unit == &unit || pb.max_x < qmin_x || pb.min_x > qmax_x ||
-                                pb.max_z < qmin_z || pb.min_z > qmax_z) {
-                                continue;
+                        if (!may_hit) {
+                            if (!unit.raised_platform_candidates().empty()) {
+                                unit.set_raised_platform_candidates({});
                             }
-                            if (pb.unit->destroyed() ||
-                                pb.unit->collision_shape().type == CollisionShapeType::NONE) {
-                                continue;
+                        } else {
+                            std::vector<EntityId> met;
+                            const OrientedBox box = oriented_box(
+                                unit.position(), unit.orientation(),
+                                {unit.size_x() * 0.5f, unit.size_y(), unit.size_z() * 0.5f});
+                            f32 reach_x = 0.0f;
+                            f32 reach_z = 0.0f;
+                            for (int i = 0; i < 3; ++i) {
+                                reach_x += std::abs(box.axis[i].x) * box.extent[i];
+                                reach_z += std::abs(box.axis[i].z) * box.extent[i];
                             }
-                            const auto shape = collision_box(*pb.unit);
-                            if (shape && box_contact(*shape, box)) {
-                                met.push_back(pb.unit->entity_id());
+                            const f32 qmin_x = box.centre.x - reach_x;
+                            const f32 qmax_x = box.centre.x + reach_x;
+                            const f32 qmin_z = box.centre.z - reach_z;
+                            const f32 qmax_z = box.centre.z + reach_z;
+                            for (const RaisedPlatformBox& pb : raised_platform_boxes_) {
+                                if (pb.unit == &unit || pb.max_x < qmin_x || pb.min_x > qmax_x ||
+                                    pb.max_z < qmin_z || pb.min_z > qmax_z) {
+                                    continue;
+                                }
+                                if (pb.unit->destroyed() ||
+                                    pb.unit->collision_shape().type == CollisionShapeType::NONE) {
+                                    continue;
+                                }
+                                const auto shape = collision_box(*pb.unit);
+                                if (shape && box_contact(*shape, box)) {
+                                    met.push_back(pb.unit->entity_id());
+                                }
                             }
-                        }
-                        // When two or more raised-platform structures overlap the same unit,
-                        // re-collect via any_unit_collider for exact tie-break order.
-                        if (met.size() > 1) {
-                            met.clear();
-                            entity_registry_.any_unit_collider(
-                                qmin_x, qmin_z, qmax_x, qmax_z, [&](const Entity& ce) {
-                                    if (&ce == &unit || ce.destroyed() || !ce.is_unit())
+                            // When two or more raised-platform structures overlap the same unit,
+                            // re-collect via any_unit_collider for exact tie-break order.
+                            if (met.size() > 1) {
+                                met.clear();
+                                entity_registry_.any_unit_collider(
+                                    qmin_x, qmin_z, qmax_x, qmax_z, [&](const Entity& ce) {
+                                        if (&ce == &unit || ce.destroyed() || !ce.is_unit())
+                                            return false;
+                                        const auto& cu = static_cast<const Unit&>(ce);
+                                        if (cu.is_mobile() || !cu.has_raised_platforms())
+                                            return false;
+                                        const auto shape = collision_box(ce);
+                                        if (shape && box_contact(*shape, box)) {
+                                            met.push_back(ce.entity_id());
+                                        }
                                         return false;
-                                    const auto& cu = static_cast<const Unit&>(ce);
-                                    if (cu.is_mobile() || !cu.has_raised_platforms()) return false;
-                                    const auto shape = collision_box(ce);
-                                    if (shape && box_contact(*shape, box)) {
-                                        met.push_back(ce.entity_id());
-                                    }
-                                    return false;
-                                });
-                        }
-                        if (!met.empty() || !unit.raised_platform_candidates().empty()) {
-                            unit.set_raised_platform_candidates(std::move(met));
+                                    });
+                            }
+                            if (!met.empty() || !unit.raised_platform_candidates().empty()) {
+                                unit.set_raised_platform_candidates(std::move(met));
+                            }
                         }
                     }
                 }
             }
-        }
-        if (moho_pathing_) {
-            if (unit_prop_valid && unit_prepass && unit_prepass->has_unit_collision) {
-                if (unit_prepass->unit_collision_nonempty && unit_col_hits) {
-                    apply_unit_collision_hits(*this, unit, *unit_col_hits);
+            if (moho_pathing_) {
+                if (unit_prop_valid && unit_prepass && unit_prepass->has_unit_collision) {
+                    if (unit_prepass->unit_collision_nonempty && unit_col_hits) {
+                        apply_unit_collision_hits(*this, unit, *unit_col_hits);
+                    }
+                } else {
+                    collide_units(*this, unit);
                 }
-            } else {
-                collide_units(*this, unit);
             }
         }
         struct StepPrepassGuard {
             ~StepPrepassGuard() { Unit::set_step_prepass(nullptr); }
         } prepass_guard;
         Unit::set_step_prepass(unit_prepass);
-        unit.update(SECONDS_PER_TICK, ctx);
+        unit.update(SECONDS_PER_TICK, ctx, unit_stationary_fast);
         Unit::set_step_prepass(nullptr);
         unit.note_queue_head();
         return Entity::Walk::Stepping;
@@ -1530,6 +1539,7 @@ bool SimState::is_valid_teleport_destination(
 
 void SimState::set_terrain(std::unique_ptr<map::Terrain> terrain) {
     ++terrain_epoch_;
+    ++occupancy_epoch_;
     path_tables_.reset(); // they read the old map (build_pathfinding_grid makes new)
     prepare_move_cache_.clear();
     terrain_ = std::move(terrain);
@@ -3745,7 +3755,7 @@ void SimState::request_economy_events(size_t index) {
     });
 }
 
-void SimState::step_economy_events(Unit& unit) {
+void SimState::step_economy_events_impl(Unit& unit) {
     const auto first = std::lower_bound(
         stepping_events_.begin(), stepping_events_.end(), unit.entity_id(),
         [](const std::pair<EntityId, EconomyEvent*>& p, EntityId id) { return p.first < id; });
@@ -4400,6 +4410,7 @@ void SimState::update_entities() {
     };
     thread_local std::vector<SpecUnitJob> unit_jobs;
     thread_local std::vector<Unit::StepPrepass> unit_prepasses;
+    thread_local std::vector<AirStepPrepass> unit_air_prepasses;
     thread_local std::vector<UnitCollisionHits> unit_col_hits;
     thread_local std::vector<u32> unit_slot_by_walk;
     unit_jobs.clear();
@@ -4446,6 +4457,9 @@ void SimState::update_entities() {
         }
 
         unit_prepasses.resize(unit_jobs.size());
+        if (unit_air_prepasses.size() < unit_jobs.size()) {
+            unit_air_prepasses.resize(unit_jobs.size());
+        }
         if (unit_col_hits.size() < unit_jobs.size()) {
             unit_col_hits.resize(unit_jobs.size());
         }
@@ -4460,12 +4474,15 @@ void SimState::update_entities() {
         unit_spec_world_epoch = unit_step_world_epoch_;
         unit_spec_prop_epoch = order_work_epoch_;
         unit_spec_terrain_epoch = terrain_epoch_;
+        const u64 snap_occ_epoch = occupancy_epoch_;
+        const u64* const occ_epoch_ptr = &occupancy_epoch_;
         unit_spec_walk_limit = limit;
         unit_spec_active = true;
         unit_quiet_since_mutation = 0;
 
         const SpecUnitJob* const jobs_data = unit_jobs.data();
         Unit::StepPrepass* const pre_data = unit_prepasses.data();
+        AirStepPrepass* const air_pre_data = unit_air_prepasses.data();
         UnitCollisionHits* const col_hits_data = unit_col_hits.data();
         const map::Terrain* const terr = terrain_.get();
         const u32 cur_tick = tick_count_;
@@ -4485,6 +4502,8 @@ void SimState::update_entities() {
                 out.unit = &u;
                 out.terrain_epoch = terr_epoch_ptr;
                 out.snapshot_terrain_epoch = snap_terr_epoch;
+                out.occupancy_epoch = occ_epoch_ptr;
+                out.snapshot_occupancy_epoch = snap_occ_epoch;
 
                 // 1. Prop collision read-only broadphase + OBB contact (moho_id % 5 == tick % 5).
                 if (has_lua && EntityRegistry::moho_id(u.entity_id()) % 5 == cur_tick % 5 &&
@@ -4561,7 +4580,7 @@ void SimState::update_entities() {
                                         static_cast<size_t>(cz) * raised_platform_grid_w_;
                                     for (u32 cx = cx0; cx <= cx1; ++cx) {
                                         const size_t idx = row + cx;
-                                        if ((raised_platform_cells_[idx >> 6] &
+                                        if ((raised_platform_cells_[idx >> 6u] &
                                              (u64{1} << (idx & 63u))) != 0) {
                                             may_hit = true;
                                             break;
@@ -4620,8 +4639,23 @@ void SimState::update_entities() {
                         col_hits_data[k].size() > 0;
                 }
 
-                // 4. Terrain/layer/ground_stance/air track_lift_ground read-only probes.
+                // 4. W9-P5: Full read-only air flight kinematics prepass (NavAir, Winged, non-RNG
+                // Circle/Run) before terrain probes so redundant look_ahead_for_max_terrain skips.
+                if (u.is_air_unit()) {
+                    if (compute_air_step_prepass(u, *this, terr, static_cast<f32>(SECONDS_PER_TICK),
+                                                 air_pre_data[k])) {
+                        out.air_step = &air_pre_data[k];
+                    }
+                }
+
+                // 5. Terrain/layer/ground_stance/air track_lift_ground/coast_moho read-only probes.
                 u.compute_step_terrain_prepass(terr, moho, out);
+
+                // 6. W9-P6: Read-only Navigator::drive_spline kinematics + ground_stance prepass.
+                if (moho && terr && !u.is_air_unit() && !u.is_hover() &&
+                    u.navigator().has_motion_node()) {
+                    u.navigator().compute_drive_spline_prepass(u, SECONDS_PER_TICK, terr, out);
+                }
             }
         });
     };
@@ -4780,7 +4814,10 @@ void SimState::update_entities() {
         if (parent) {
             if (parent->is_unit()) {
                 auto* pu = static_cast<Unit*>(parent);
-                if (pu->manipulators_deferred()) {
+                if (pu->manipulators_deferred() &&
+                    (e->is_collision_beam() ||
+                     (e->parent_bone() >= 0 &&
+                      pu->bone_affected_by_manipulators(e->parent_bone())))) {
                     pu->run_deferred_pure_manipulators(static_cast<f32>(SECONDS_PER_TICK));
                 }
             }
@@ -4790,7 +4827,11 @@ void SimState::update_entities() {
                 follow_parent(*e, *parent);
             }
         }
-        if (!e->is_unit() && !deferred_manip_units.empty()) {
+        // Only projectiles and collision beams can run Lua callbacks or inspect arbitrary
+        // units' manipulators during step_entity; shields, props, and attached effects do not,
+        // so keeping deferred_manip_units alive across them lets Sim::entities_manips_par batch
+        // across all units in `walk`.
+        if ((e->is_projectile() || e->is_collision_beam()) && !deferred_manip_units.empty()) {
             flush_deferred_manips();
         }
         if (profiling) {
@@ -4806,11 +4847,12 @@ void SimState::update_entities() {
         const UnitCollisionHits* unit_col_hit_ptr = nullptr;
         bool unit_spatial_valid = false;
         bool unit_prop_valid = false;
+        const bool unit_stationary_fast =
+            e->is_unit() && static_cast<const Unit*>(e)->is_stationary_step_fast_path();
         const u64 unit_epoch_before = unit_step_world_epoch_;
-        if (e->is_unit() && unit_pool_available) {
+        if (e->is_unit() && unit_pool_available && !unit_stationary_fast) {
             const auto* u = static_cast<const Unit*>(e);
-            if (!u->destroyed() && !u->is_dying() && !u->parent_entity_id() && !u->transport_id() &&
-                !u->is_stationary_step_fast_path()) {
+            if (!u->destroyed() && !u->is_dying() && !u->parent_entity_id() && !u->transport_id()) {
                 if (!unit_spec_attempted) {
                     unit_spec_attempted = true;
                     dispatch_unit_spec(i, kUnitParallelThreshold);
@@ -4900,7 +4942,8 @@ void SimState::update_entities() {
         const u64 destroy_epoch_before = entity_registry_.destroy_epoch();
         const Entity::Walk next =
             step_entity(*e, parent != nullptr, ctx, proj_spec, line_grid, proj_spec_delta_verified,
-                        unit_prepass, unit_col_hit_ptr, unit_spatial_valid, unit_prop_valid);
+                        unit_prepass, unit_col_hit_ptr, unit_spatial_valid, unit_prop_valid,
+                        unit_stationary_fast);
         if (unit_spec_active) {
             if (unit_step_world_epoch_ != unit_epoch_before) {
                 unit_quiet_since_mutation = 0;

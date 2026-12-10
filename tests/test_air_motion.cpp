@@ -1186,3 +1186,93 @@ TEST_CASE("Staging platform index preserves unit_order_ tie-breaking across add_
     CHECK(l_plane->command_queue().front().type == osc::sim::CommandType::Dock);
     CHECK(l_plane->command_queue().front().target_id == early.entity_id());
 }
+
+TEST_CASE("Wave 9: parallel air flight prepass matches serial bit-for-bit across NavAir, Winged, "
+          "Circle, and Run",
+          "[air_motion][parallel]") {
+    const auto run_sim = [&](bool force_serial) {
+        World w(true);
+        w.sim.set_force_serial_units(force_serial);
+        // Enemy targets on ground and in air for Attack Run and Circle exercises.
+        Unit& enemy_ground = w.make("tank", 190.0f, 128.0f, 2);
+        Unit& enemy_air = w.make("gunship", 180.0f, 150.0f, 2);
+        World::move(enemy_air, 120.0f, 170.0f);
+
+        // Guarded friendly anchor so hovering gunships fly winged on guard.
+        Unit& anchor = w.make("tank", 90.0f, 128.0f, 1);
+
+        // 48 aircraft (> kUnitParallelThreshold = 32): mix of NavAir, Winged-guard, Circle, Run.
+        std::vector<Unit*> planes;
+        for (int i = 0; i < 48; ++i) {
+            const f32 x = 25.0f + static_cast<f32>(i % 12) * 8.0f;
+            const int row = i / 12;
+            const f32 z = 40.0f + static_cast<f32>(row) * 28.0f;
+            const int kind = i % 4;
+            Unit& a = w.make((kind == 0 || kind == 3) ? "uea0102" : "gunship", x, z, 1);
+            if (kind == 0) {
+                // NavAir straight move with multi-waypoint queue.
+                World::move(a, 210.0f, z + 15.0f, true);
+                World::move(a, 230.0f, z + 35.0f, false);
+            } else if (kind == 1) {
+                // Hovering gunship guarding a unit -> AirCourse::Kind::Winged.
+                osc::sim::UnitCommand guard;
+                guard.type = osc::sim::CommandType::Guard;
+                guard.target_id = anchor.entity_id();
+                a.push_command(guard, true);
+            } else if (kind == 2) {
+                // Hovering gunship attacking ground target -> AirCourse::Kind::Circle.
+                auto gun = std::make_unique<osc::sim::Weapon>();
+                gun->target_priorities = {osc::sim::parse_category_list("ALLUNITS")};
+                gun->max_range = 35.0f;
+                gun->damage = 1.0f;
+                gun->fire_clock = 10000;
+                a.add_weapon(std::move(gun));
+                osc::sim::UnitCommand atk;
+                atk.type = osc::sim::CommandType::Attack;
+                atk.target_id = enemy_ground.entity_id();
+                a.push_command(atk, true);
+            } else {
+                // Winged fighter attacking air/ground target -> AirCourse::Kind::Run.
+                auto gun = std::make_unique<osc::sim::Weapon>();
+                gun->target_priorities = {osc::sim::parse_category_list("ALLUNITS")};
+                gun->max_range = 35.0f;
+                gun->damage = 1.0f;
+                gun->fire_clock = 10000;
+                a.add_weapon(std::move(gun));
+                osc::sim::UnitCommand atk;
+                atk.type = osc::sim::CommandType::Attack;
+                atk.target_id = (i % 8 == 3) ? enemy_air.entity_id() : enemy_ground.entity_id();
+                a.push_command(atk, true);
+            }
+            planes.push_back(&a);
+        }
+
+        std::vector<osc::u32> csums;
+        for (int t = 0; t < 30; ++t) {
+            w.sim.tick();
+            csums.push_back(w.sim.beat_checksum().total());
+        }
+        std::vector<osc::u32> bits_out;
+        for (const Unit* a : planes) {
+            const auto& p = a->position();
+            const auto& q = a->orientation();
+            const auto& v = a->air_velocity();
+            bits_out.push_back(std::bit_cast<osc::u32>(p.x));
+            bits_out.push_back(std::bit_cast<osc::u32>(p.y));
+            bits_out.push_back(std::bit_cast<osc::u32>(p.z));
+            bits_out.push_back(std::bit_cast<osc::u32>(q.x));
+            bits_out.push_back(std::bit_cast<osc::u32>(q.y));
+            bits_out.push_back(std::bit_cast<osc::u32>(q.z));
+            bits_out.push_back(std::bit_cast<osc::u32>(q.w));
+            bits_out.push_back(std::bit_cast<osc::u32>(v.x));
+            bits_out.push_back(std::bit_cast<osc::u32>(v.z));
+            bits_out.push_back(std::bit_cast<osc::u32>(a->current_airspeed()));
+        }
+        return std::tuple{std::move(csums), std::move(bits_out)};
+    };
+
+    const auto [s_csums, s_bits] = run_sim(true);
+    const auto [p_csums, p_bits] = run_sim(false);
+    CHECK(p_csums == s_csums);
+    CHECK(p_bits == s_bits);
+}

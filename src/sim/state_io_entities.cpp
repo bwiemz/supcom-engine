@@ -1495,10 +1495,11 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     save_bytes(w, u.pose_locals_.model_space);
     // pose_order_, pose_locals_.changed, pose_bone_data_, pose_state_, pose_order_dirty_,
     // pose_serial_, has_builder_arm_, has_collision_detector_, has_slaver_, has_aim_manipulator_,
-    // has_anim_manipulator_, has_always_active_pose_, painted_enabled_mask_, can_defer_pose_,
-    // in_manipulator_tick_, owner_weapon_epoch_, owner_pose_epoch_, manipulator_version_,
-    // pose_affected_mask_, recon_vis_, has_manual_fire_weapon_, manipulators_deferred_:
-    // update_pose's scratch and manipulator/intel/recon transient caches rebuilt on load.
+    // has_anim_manipulator_, has_always_active_pose_, has_external_manip_, painted_enabled_mask_,
+    // can_defer_pose_, in_manipulator_tick_, owner_weapon_epoch_, owner_pose_epoch_,
+    // manipulator_version_, pose_affected_mask_, recon_vis_, has_manual_fire_weapon_,
+    // manipulators_deferred_: update_pose's scratch and manipulator/intel/recon transient caches
+    // rebuilt on load.
     w.ids(u.cargo_ids());
     w.i32v(u.storage_slots_);
     w.ids(u.stored_ids());

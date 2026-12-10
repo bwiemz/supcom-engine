@@ -1024,6 +1024,7 @@ void Unit::kill_cleanup(lua_State* L) {
     needs_kill_cleanup_ = false;
     release_weapon_scripts(L);
     weapons_.clear();
+    has_manual_fire_weapon_ = false;
     auto_attack_target_ = EntityId();
     clear_commands();
     navigator_.abort_move();
@@ -1141,6 +1142,16 @@ void Unit::set_course(const AirCourse& course) {
 }
 
 bool Unit::step_course(f64 dt, SimContext& ctx) {
+    if (const StepPrepass* pre = active_step_prepass();
+        pre && pre->unit == this && pre->air_step &&
+        pre->air_step->kind != AirStepPrepass::Kind::None && ctx.sim && pre->terrain_epoch &&
+        *pre->terrain_epoch == pre->snapshot_terrain_epoch) {
+        if (apply_air_step_prepass(*this, *ctx.sim, *pre->air_step)) {
+            if (air_flight_) air_flight_->course = {};
+            nav_requested_ = false;
+            return true;
+        }
+    }
     if (!air_flight_ || air_flight_->course.kind == AirCourse::Kind::None) {
         return nav_step(dt, ctx.terrain);
     }
@@ -1625,10 +1636,14 @@ void Unit::advance_coords() {
     velocity_ = {moved.x * per_second, moved.y * per_second, moved.z * per_second};
 }
 
-void Unit::update(f64 dt, SimContext& ctx) {
-    take_step(dt, ctx);
+void Unit::update(f64 dt, SimContext& ctx, bool known_stationary) {
+    take_step(dt, ctx, known_stationary);
     if (in_registry()) {
-        manage_resources(ctx.sim ? ctx.sim->get_army(army()) : nullptr);
+        if (economy_ || in_storage_index_) {
+            manage_resources(ctx.sim ? ctx.sim->get_army(army()) : nullptr);
+        } else {
+            holds_storage_ = false;
+        }
         validate_rally_orders(ctx);
     }
 }
@@ -1725,18 +1740,17 @@ void Unit::set_deferred_manip_sink(std::vector<Unit*>* sink) noexcept {
 }
 
 bool Unit::can_defer_pure_manipulators() const noexcept {
-    if (manipulators_.empty() || dying_ || destroyed() || parent_entity_id() ||
-        !children().empty() || transport_id() || layer_.kind() == UnitLayer::Seabed ||
-        has_builder_arm_ || has_collision_detector_ || has_slaver_ || has_always_active_pose_) {
+    // Non-deferrable manipulator kinds (BoneEntity, Storage, CollisionDetector, BuilderArm)
+    // are pre-cached in rebuild_manipulator_flags(). Thrust and Slaver manipulators are purely
+    // per-unit and run both tick() and update_pose() in parallel via
+    // run_deferred_pure_manipulators. Attached children that depend on a manipulator-driven bone
+    // flush this unit on demand.
+    if (manipulators_.empty() || dying_ || destroyed() || parent_entity_id() || transport_id() ||
+        has_builder_arm_ || has_collision_detector_ || has_external_manip_) {
         return false;
     }
     for (const auto& m : manipulators_) {
         if (m->is_destroyed() || m->has_waiting_thread()) return false;
-        const Manipulator::Kind k = m->kind();
-        if (k == Manipulator::Kind::BoneEntity || k == Manipulator::Kind::Thrust ||
-            k == Manipulator::Kind::Slaver || k == Manipulator::Kind::CollisionDetector) {
-            return false;
-        }
     }
     return true;
 }
@@ -1777,17 +1791,40 @@ void Unit::run_deferred_pure_manipulators(f32 dt) {
 }
 
 bool Unit::is_stationary_step_fast_path() const noexcept {
-    return !is_mobile() && !can_fly() && !is_air_unit() && !is_being_built_ && !immobile_ &&
-           stun_ticks_ == 0 && !surface_collision_ && !motion_fx_ &&
-           (!structure_cold_ || structure_cold_->raised_platform_candidates.empty()) &&
-           fuel_ratio_ < 0.0f && vert_motion_ == VertMotion::None && !navigator_.busy() &&
-           !air_flight_ && !pushed_ && !is_hover() && drive_.turn_rate == 0.0f &&
-           drive_.turn_degrees == 0.0f && !slaved_turning_ && !turned_in_place_ &&
-           motion_horz_ == MotionHorz::Stopped && motion_turn_ == MotionTurn::Straight &&
-           motion_turn_next_ == MotionTurn::Straight && attack_facing_.x == 0.0f &&
-           attack_facing_.y == 0.0f && attack_facing_.z == 0.0f && motion_velocity_.x == 0.0f &&
-           motion_velocity_.y == 0.0f && motion_velocity_.z == 0.0f && tick_velocity_.x == 0.0f &&
-           tick_velocity_.y == 0.0f && tick_velocity_.z == 0.0f;
+    if (can_fly() || is_air_unit() || is_hover() || is_being_built_ || immobile_ || dying_ ||
+        destroyed() || is_crashing() || parent_entity_id() || transport_id() || stun_ticks_ != 0 ||
+        beam_up_ticks_ != 0 || motion_state_ != MotionState::None || surface_collision_ ||
+        pushed_ || fuel_ratio_ >= 0.0f || vert_motion_ != VertMotion::None ||
+        sub_elevation_ != 0.0f || navigator_.busy() || navigator_.has_motion_node() ||
+        nav_requested_ || slaved_turning_ || turned_in_place_ ||
+        motion_horz_ != MotionHorz::Stopped || motion_turn_ != MotionTurn::Straight ||
+        motion_turn_next_ != MotionTurn::Straight || ground_speed_ != 0.0f) {
+        return false;
+    }
+    if (motion_fx_ && (motion_fx_->layer_transition_ticks != 0.0f ||
+                       motion_fx_->dive_lean.x * motion_fx_->dive_lean.x +
+                               motion_fx_->dive_lean.z * motion_fx_->dive_lean.z >
+                           0.000001f)) {
+        return false;
+    }
+    if (air_flight_ && (air_flight_->course.kind != AirCourse::Kind::None ||
+                        air_flight_->landing.phase != LandPhase::None)) {
+        return false;
+    }
+    if (structure_cold_ && (!structure_cold_->raised_platform_candidates.empty() ||
+                            structure_cold_->raised_platform_id)) {
+        return false;
+    }
+    if (attack_facing_.x != 0.0f || attack_facing_.y != 0.0f || attack_facing_.z != 0.0f ||
+        motion_velocity_.x != 0.0f || motion_velocity_.y != 0.0f || motion_velocity_.z != 0.0f ||
+        tick_velocity_.x != 0.0f || tick_velocity_.y != 0.0f || tick_velocity_.z != 0.0f ||
+        velocity_.x != 0.0f || velocity_.y != 0.0f || velocity_.z != 0.0f) {
+        return false;
+    }
+    for (const auto& w : weapons_) {
+        if (w->slaved_to_body && w->has_target()) return false;
+    }
+    return !is_mobile() || on_valid_layer();
 }
 
 void Unit::compute_step_terrain_prepass(const map::Terrain* terrain, bool moho_pathing,
@@ -1861,8 +1898,9 @@ void Unit::compute_step_terrain_prepass(const map::Terrain* terrain, bool moho_p
         }
     }
 
-    // Flying aircraft look_ahead_for_max_terrain probe for track_lift_ground.
-    if (is_air_unit()) {
+    // Flying aircraft look_ahead_for_max_terrain probe for track_lift_ground (skip when W9-P5
+    // full air step prepass already computed the entire flight step).
+    if (is_air_unit() && (!out.air_step || out.air_step->kind == AirStepPrepass::Kind::None)) {
         const f32 look_speed = max_airspeed_ * speed_mult_ * 5.0f;
         const f32 look =
             terrain->look_ahead_for_max_terrain(ppos.x, ppos.z, fly_in_water_, look_speed);
@@ -1879,58 +1917,69 @@ void Unit::compute_step_terrain_prepass(const map::Terrain* terrain, bool moho_p
     }
 }
 
-void Unit::take_step(f64 dt, SimContext& ctx) {
-    if (attached()) {
-        take_attached_step(dt, ctx);
-        return;
-    }
-    if (dying_) {
-        // Moho's Unit::MotionTick runs on for a dead unit: the stun counts down, then its motion.
-        if (stun_ticks_ > 0) {
-            --stun_ticks_;
+void Unit::take_step(f64 dt, SimContext& ctx, bool known_stationary) {
+    if (!known_stationary) {
+        if (attached()) {
+            take_attached_step(dt, ctx);
+            return;
         }
-        if (ctx.sim) {
-            step_dead_motion(ctx.terrain, ctx.sim->random(), ctx.L, ctx.sim);
-            if (in_registry() && motion_state_ == MotionState::None) {
-                tick_hover(ctx.terrain, ctx.sim->tick_count(), ctx.sim->random(),
-                           ctx.sim->moho_pathing(), surface_collision_);
-                if (!can_fly() && !is_being_built_) {
-                    raise_motion_horz(MotionHorz::Stopped, ctx.L);
+        if (dying_) {
+            // Moho's Unit::MotionTick runs on for a dead unit: the stun counts down, then its
+            // motion.
+            if (stun_ticks_ > 0) {
+                --stun_ticks_;
+            }
+            if (ctx.sim) {
+                step_dead_motion(ctx.terrain, ctx.sim->random(), ctx.L, ctx.sim);
+                if (in_registry() && motion_state_ == MotionState::None) {
+                    tick_hover(ctx.terrain, ctx.sim->tick_count(), ctx.sim->random(),
+                               ctx.sim->moho_pathing(), surface_collision_);
+                    if (!can_fly() && !is_being_built_) {
+                        raise_motion_horz(MotionHorz::Stopped, ctx.L);
+                    }
                 }
             }
+            if (ctx.sim && in_registry()) {
+                ctx.sim->step_economy_events(*this);
+            }
+            if (in_registry()) {
+                tick_manipulators(static_cast<f32>(dt), ctx.L);
+            }
+            if (ctx.sim && ctx.sim->moho_pathing() && !can_fly()) {
+                set_motion_step(motion_velocity_);
+            }
+            return;
         }
-        if (ctx.sim && in_registry()) {
-            ctx.sim->step_economy_events(*this);
-        }
-        if (in_registry()) {
-            tick_manipulators(static_cast<f32>(dt), ctx.L);
-        }
-        if (ctx.sim && ctx.sim->moho_pathing() && !can_fly()) {
-            set_motion_step(motion_velocity_);
-        }
-        return;
     }
-    report_health_band(ctx.L);
+    const bool health_changed = report_health_band(ctx.L);
     if (!in_registry()) {
         return;
     }
     // Moho's Unit::MotionTick: SiloTick, the stun countdown, then CUnitMotion::MotionTick.
-    tick_silo(dt, ctx);
+    const bool silo_ran = tick_silo(dt, ctx);
     if (!in_registry() || dying_) {
         return;
     }
-    if (stun_ticks_ > 0) {
+    if (!known_stationary && stun_ticks_ > 0) {
         --stun_ticks_;
     }
-    // W7-S1 stationary structure fast path: idle unattached non-mobile finished structures with no
-    // velocity, pending surface collision, raised platforms, fuel, dive, or motion fx skip the
-    // full motion/hover/collision pipeline while preserving exact Moho state and callbacks.
-    if (is_stationary_step_fast_path()) {
+    // W7-S1 + W9 stationary fast path: idle unattached finished structures and idle ground/naval
+    // mobile units on a valid layer with zero velocity/steering/slaved weapons skip the full
+    // motion/hover/collision pipeline while preserving exact Moho state and callbacks.
+    const bool stationary =
+        (known_stationary && !health_changed && !silo_ran) || is_stationary_step_fast_path();
+    if (stationary) {
         drove_ = false;
         common_move_ = (ctx.sim && ctx.sim->moho_pathing()) ? CommonMove::Stood : CommonMove::None;
         target_speed_ = 0;
         motion_accel_ = {};
         ground_speed_ = 0;
+        navigator_.set_ended(false);
+        motion_pos_ = pending_position();
+        motion_step_ = {};
+        if (is_mobile() && ctx.sim && ctx.sim->moho_pathing()) {
+            normalize_pending_orientation();
+        }
         if (ctx.sim) {
             ctx.sim->step_economy_events(*this);
             if (!in_registry()) {
@@ -2244,13 +2293,14 @@ bool Unit::motion_tick(f64 dt, SimContext& ctx) {
     return true;
 }
 
-void Unit::tick_silo(f64 dt, SimContext& ctx) {
+bool Unit::tick_silo_impl(f64 dt, SimContext& ctx) {
     if (is_being_built() ||
         !(silo_building() || (silo_ && !silo_->silo_orders.empty()) || auto_mode_)) {
-        return;
+        return false;
     }
     // A missile asks through a request of its own (Moho's CAiSiloBuildImpl).
     update_silo(dt, take_grant(economy().silo_request, ctx) ? 1.0f : 0.0f, ctx.L);
+    return true;
 }
 
 bool Unit::take_grant(EconRequest& request, const SimContext& ctx) {
@@ -4229,6 +4279,33 @@ f32 Unit::track_lift_ground(const map::Terrain* terrain, f32 look_distance, u32 
     return factor;
 }
 
+f32 Unit::track_lift_ground_readonly(const map::Terrain* terrain, f32 look_distance, f32 dt,
+                                     bool landing, f32& out_lift_ground,
+                                     bool& out_lift_ground_set) const {
+    out_lift_ground = lift_ground_;
+    out_lift_ground_set = lift_ground_set_;
+    if (!terrain) {
+        return 1.0f;
+    }
+    const Vector3 pos = pending_position();
+    if (!out_lift_ground_set) {
+        out_lift_ground = terrain->get_surface_height(pos.x, pos.z);
+        out_lift_ground_set = true;
+    }
+    const f32 lift_factor = air_combat_rules().lift_factor;
+    const f32 look_speed = std::min(max_airspeed_ * speed_mult_ * 5.0f, look_distance);
+    const f32 look = terrain->look_ahead_for_max_terrain(pos.x, pos.z, fly_in_water_, look_speed);
+    f32 factor = 1.0f;
+    if (std::max(look - pos.y, 0.0f) > lift_factor && look_speed > 1.0f) {
+        const f32 half = look_speed * 0.5f;
+        const f32 near_raw = terrain->look_ahead_for_max_terrain(pos.x, pos.z, fly_in_water_, half);
+        const f32 near = near_raw * 1.5f;
+        factor = rising_ground_slowdown(std::max(near - pos.y, 0.0f), half);
+    }
+    out_lift_ground = next_lift_ground(out_lift_ground, look, lift_factor, dt, landing);
+    return factor;
+}
+
 f32 Unit::lift_steer(f32 want, bool winged, const map::Terrain* terrain) const {
     if (!winged) {
         return want;
@@ -5748,24 +5825,24 @@ void Unit::notify_focus_assigned(lua_State* L) {
     }
 }
 
-void Unit::report_health_band(lua_State* L) {
+bool Unit::report_health_band_impl(lua_State* L) {
     const f32 band = max_health() > 0
                          ? std::floor(std::clamp(health() / max_health(), 0.0f, 1.0f) * 4.0f) / 4.0f
                          : 1.0f;
     if (band == health_band_) {
-        return;
+        return false;
     }
     const f32 old = health_band_;
     health_band_ = band;
     if (is_being_built() || !L || lua_table_ref() < 0) {
-        return;
+        return false;
     }
     lua_rawgeti(L, LUA_REGISTRYINDEX, lua_table_ref());
     lua_pushstring(L, "OnHealthChanged");
     lua_gettable(L, -2);
     if (!lua_isfunction(L, -1)) {
         lua_pop(L, 2);
-        return;
+        return false;
     }
     lua_pushvalue(L, -2);
     lua_pushnumber(L, band);
@@ -5775,6 +5852,7 @@ void Unit::report_health_band(lua_State* L) {
         lua_pop(L, 1);
     }
     lua_pop(L, 1);
+    return true;
 }
 
 void Unit::call_lua_method_with_entity(lua_State* L, const char* method_name,
@@ -5840,6 +5918,7 @@ void Unit::rebuild_manipulator_flags() {
     has_aim_manipulator_ = false;
     has_anim_manipulator_ = false;
     has_always_active_pose_ = false;
+    has_external_manip_ = false;
     bool has_non_simple_pose = false;
     u64 direct_mask = 0;
     for (const auto& m : manipulators_) {
@@ -5853,12 +5932,28 @@ void Unit::rebuild_manipulator_flags() {
                 if (aim->enabled() || aim->aims_straight_on_disable()) {
                     has_always_active_pose_ = true;
                 }
+            } else {
+                const i32 yb = aim->yaw_bone();
+                const i32 pb = aim->pitch_bone();
+                if (yb >= 0 && yb < 64) {
+                    direct_mask |= (u64{1} << static_cast<unsigned>(yb));
+                } else if (yb >= 64) {
+                    has_non_simple_pose = true;
+                }
+                if (pb >= 0 && pb < 64) {
+                    direct_mask |= (u64{1} << static_cast<unsigned>(pb));
+                } else if (pb >= 64) {
+                    has_non_simple_pose = true;
+                }
             }
             break;
         }
         case Manipulator::Kind::CollisionDetector: has_collision_detector_ = true; break;
         case Manipulator::Kind::Slaver: has_slaver_ = true; break;
         case Manipulator::Kind::BoneEntity:
+            has_always_active_pose_ = true;
+            has_external_manip_ = true;
+            break;
         case Manipulator::Kind::Thrust: has_always_active_pose_ = true; break;
         case Manipulator::Kind::Rotate:
         case Manipulator::Kind::Slide: {
@@ -5877,7 +5972,10 @@ void Unit::rebuild_manipulator_flags() {
             }
             break;
         case Manipulator::Kind::FootPlant: break;
-        default: has_non_simple_pose = true; break;
+        default:
+            has_non_simple_pose = true;
+            has_external_manip_ = true;
+            break;
         }
     }
     const BoneData* bd = bone_data();
@@ -5886,7 +5984,7 @@ void Unit::rebuild_manipulator_flags() {
     if (!has_builder_arm_ && !has_collision_detector_ && !has_always_active_pose_ && !has_slaver_ &&
         !has_non_simple_pose && bd) {
         can_defer_pose_ = true;
-        if (!has_aim_manipulator_ && !has_anim_manipulator_ && bd->bones.size() <= 64) {
+        if (!has_anim_manipulator_ && bd->bones.size() <= 64) {
             u64 affected = direct_mask;
             for (size_t i = 0; i < bd->bones.size(); ++i) {
                 const i32 p = bd->bones[i].parent_index;
@@ -6281,12 +6379,16 @@ void Unit::check_collision_detectors(lua_State* L) {
 }
 
 bool Unit::bone_affected_by_deferred_pose(i32 bone) const {
-    if (!can_defer_pose_ || has_anim_manipulator_ || has_aim_manipulator_) return true;
+    if (!can_defer_pose_ || has_anim_manipulator_) return true;
     if (bone < 0 || bone >= 64) return true;
     return ((pose_affected_mask_ >> bone) & 1ull) != 0;
 }
 
 void Unit::ensure_pose() const {
+    if (manipulators_deferred_) {
+        const_cast<Unit*>(this)->run_deferred_pure_manipulators(
+            static_cast<f32>(SimState::SECONDS_PER_TICK));
+    }
     if (!can_defer_pose_) return;
     u8 st = pose_state_.load(std::memory_order_acquire);
     if (st == kPoseClean || st == kPosePendingNextTick) return;
@@ -6446,6 +6548,10 @@ u32 Unit::animated_bone_count() const {
 BonePose Unit::bone_pose(i32 bone) const {
     const BoneData* bd = bone_data();
     if (!bd || !bd->is_valid(bone)) return {};
+    if (manipulators_deferred_ && bone_affected_by_manipulators(bone)) {
+        const_cast<Unit*>(this)->run_deferred_pure_manipulators(
+            static_cast<f32>(SimState::SECONDS_PER_TICK));
+    }
     if (can_defer_pose_ && !in_manipulator_tick_ &&
         pose_state_.load(std::memory_order_acquire) == kPoseDirty) {
         if (bone_affected_by_deferred_pose(bone)) {
@@ -6496,6 +6602,10 @@ BonePose Unit::bone_world_transform(i32 bone) const {
 }
 
 BonePose Unit::posed_bone(const BoneData& bd, i32 bone) const {
+    if (manipulators_deferred_ && bone_affected_by_manipulators(bone)) {
+        const_cast<Unit*>(this)->run_deferred_pure_manipulators(
+            static_cast<f32>(SimState::SECONDS_PER_TICK));
+    }
     bool use_posed = true;
     if (can_defer_pose_ && !in_manipulator_tick_ &&
         pose_state_.load(std::memory_order_acquire) == kPoseDirty) {
