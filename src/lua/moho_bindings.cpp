@@ -3428,7 +3428,8 @@ static int l_IN_ClearKeyMap(lua_State* L) {
 /// Returns an array of blueprint IDs whose categories match the given category expression.
 static int l_ui_EntityCategoryGetUnitList(lua_State* L) {
     auto* store = lua::LuaState::get_blueprint_store(L);
-    const auto* index = lua_istable(L, 1) ? sim::get_blueprint_category_index(L, store) : nullptr;
+    const auto* index =
+        osc::lua::is_category_arg(L, 1) ? sim::get_blueprint_category_index(L, store) : nullptr;
     if (!index) {
         lua_newtable(L);
         return 1;
@@ -3486,7 +3487,7 @@ static int ui_category_filter(lua_State* L, bool keep_matches) {
     int result = lua_gettop(L);
     int out_idx = 1;
 
-    if (!lua_istable(L, 1) || !lua_istable(L, 2)) return 1;
+    if (!osc::lua::is_category_arg(L, 1) || !lua_istable(L, 2)) return 1;
 
     const auto* bp_index =
         sim::get_blueprint_category_index(L, lua::LuaState::get_blueprint_store(L));
@@ -3514,7 +3515,7 @@ static int l_ui_EntityCategoryContains(lua_State* L) {
         return arg_count_error(L, "See if a unit category contains this unit", 2, lua_gettop(L));
     if (!session_active(L)) return luaL_error(L, "EntityCategoryContains: no session loaded");
     bool matches = false;
-    if (lua_istable(L, 1)) {
+    if (osc::lua::is_category_arg(L, 1)) {
         const auto* bp_index =
             sim::get_blueprint_category_index(L, lua::LuaState::get_blueprint_store(L));
         const osc::lua::CategoryMatcher category(L, 1);

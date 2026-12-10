@@ -1,5 +1,6 @@
 #include "sim/sim_state.hpp"
 
+#include "core/worker_pool.hpp"
 #include "map/terrain.hpp"
 #include "sim/fnv.hpp"
 #include "sim/manipulator.hpp"
@@ -675,84 +676,130 @@ u32 SimState::ChecksumParts::total() const {
 SimState::ChecksumParts SimState::checksum_parts() const {
     ChecksumParts parts;
     parts.rng = sim_random_.digest();
-
-    Fnv armies;
-    armies.mix(tick_count_);
-    for (const auto& a : armies_) mix_army(armies, *a);
-    // The jammers' fakes each army holds, only where any: their places
-    // about their jammers and which it knows fake (a known fake adds no
-    // threat to its influence map).
-    if (!jam_offsets_.empty()) {
-        armies.mix(0x4a414d5300000000ull | jam_offsets_.size()); // "JAMS"
-        for (const auto& [key, offsets] : jam_offsets_) {
-            armies.mix(key);
-            for (const Vector3& o : offsets) mix_vec(armies, o);
-            const auto known = jam_known_.find(key);
-            armies.mix(known == jam_known_.end() ? 0 : known->second);
-            const auto sensed = jam_sensed_.find(key);
-            armies.mix(sensed == jam_sensed_.end() ? 0 : sensed->second);
-        }
-    }
-    parts.armies = armies.h;
-
-    // The registry walks in id order.
-    Fnv entities, units, orders, navigation, weapons, projectiles, shields;
-    UnitScratch scratch;
-    entity_registry_.for_each([&](const Entity& e) {
-        mix_entity(entities, e);
-        if (e.is_projectile()) mix_projectile(projectiles, static_cast<const Projectile&>(e));
-        if (e.is_shield()) {
-            shields.mix(e.entity_id());
-            shields.mix(static_cast<const Shield&>(e).is_on ? 1u : 0u);
-        }
-        if (!e.is_unit()) return;
-        const auto& u = static_cast<const Unit&>(e);
-        mix_unit_settings(units, u);
-        mix_unit_flight(units, u);
-        mix_unit_script_state(units, u, scratch);
-        mix_unit_work(units, u);
-        mix_orders(orders, u);
-        mix_navigation(navigation, u, moho_pathing_);
-        weapons.mix(e.entity_id());
-        for (const auto& w : u.weapons()) mix_weapon(weapons, *w);
-    });
-    // What the registry keeps beside its entities: the next link's order,
-    // the walk's order and the id pools (who gets which id next)
-    entity_registry_.fingerprint(entities);
-    // Each army's searches, waiting and in flight, and each footprint
-    // class's dirty clusters: Moho pathing's, only with it on (the tables'
-    // background work runs either way, but only its searches read them).
-    if (moho_pathing_ && path_tables_) {
-        navigation.mix(0x5041544800000000ull); // "PATH"
-        for (const auto& a : armies_) a->path_queue().fingerprint(navigation);
-        path_tables_->fingerprint(navigation);
-    }
-    parts.entities = entities.h;
-    parts.units = units.h;
-    parts.orders = orders.h;
-    parts.navigation = navigation.h;
-    parts.weapons = weapons.h;
-    parts.projectiles = projectiles.h;
-    parts.shields = shields.h;
-
-    Fnv events;
-    economy_events_.for_each([&](const EconomyEvent& evt) {
-        events.mix(evt.unit_id());
-        events.mix_f32(static_cast<f32>(evt.progress()));
-        events.mix((evt.is_done() ? 1u : 0u) | (evt.is_cancelled() ? 2u : 0u));
-    });
-    parts.economy_events = events.h;
-
-    Fnv threads;
-    thread_manager_.for_each_live([&](u64 serial, i32 wake) {
-        threads.mix(serial);
-        threads.mix(static_cast<u64>(static_cast<u32>(wake)));
-    });
-    parts.threads = threads.h;
-
-    // The ground: two games whose heights differ anywhere (a flattening, a
-    // load that restored it otherwise) differ here, away from any unit.
     parts.terrain = terrain_ ? terrain_->heightmap().digest() : 0;
+
+    auto compute_armies_and_aux = [&]() {
+        Fnv armies;
+        armies.mix(tick_count_);
+        for (const auto& a : armies_) mix_army(armies, *a);
+        // The jammers' fakes each army holds, only where any: their places
+        // about their jammers and which it knows fake (a known fake adds no
+        // threat to its influence map).
+        if (!jam_offsets_.empty()) {
+            armies.mix(0x4a414d5300000000ull | jam_offsets_.size()); // "JAMS"
+            for (const auto& [key, offsets] : jam_offsets_) {
+                armies.mix(key);
+                for (const Vector3& o : offsets) mix_vec(armies, o);
+                const auto known = jam_known_.find(key);
+                armies.mix(known == jam_known_.end() ? 0 : known->second);
+                const auto sensed = jam_sensed_.find(key);
+                armies.mix(sensed == jam_sensed_.end() ? 0 : sensed->second);
+            }
+        }
+        parts.armies = armies.h;
+
+        Fnv events;
+        economy_events_.for_each([&](const EconomyEvent& evt) {
+            events.mix(evt.unit_id());
+            events.mix_f32(static_cast<f32>(evt.progress()));
+            events.mix((evt.is_done() ? 1u : 0u) | (evt.is_cancelled() ? 2u : 0u));
+        });
+        parts.economy_events = events.h;
+
+        Fnv threads;
+        thread_manager_.for_each_live([&](u64 serial, i32 wake) {
+            threads.mix(serial);
+            threads.mix(static_cast<u64>(static_cast<u32>(wake)));
+        });
+        parts.threads = threads.h;
+    };
+
+    auto compute_entities_proj_shields = [&]() {
+        Fnv entities, projectiles, shields;
+        entity_registry_.for_each_readonly([&](const Entity& e) {
+            mix_entity(entities, e);
+            if (e.is_projectile()) mix_projectile(projectiles, static_cast<const Projectile&>(e));
+            if (e.is_shield()) {
+                shields.mix(e.entity_id());
+                shields.mix(static_cast<const Shield&>(e).is_on ? 1u : 0u);
+            }
+        });
+        // What the registry keeps beside its entities: the next link's order,
+        // the walk's order and the id pools (who gets which id next)
+        entity_registry_.fingerprint(entities);
+        parts.entities = entities.h;
+        parts.projectiles = projectiles.h;
+        parts.shields = shields.h;
+    };
+
+    auto compute_units = [&]() {
+        Fnv units;
+        UnitScratch scratch;
+        entity_registry_.for_each_unit_readonly([&](const Entity& e) {
+            const auto& u = static_cast<const Unit&>(e);
+            mix_unit_settings(units, u);
+            mix_unit_flight(units, u);
+            mix_unit_script_state(units, u, scratch);
+            mix_unit_work(units, u);
+        });
+        parts.units = units.h;
+    };
+
+    auto compute_orders = [&]() {
+        Fnv orders;
+        entity_registry_.for_each_unit_readonly([&](const Entity& e) {
+            mix_orders(orders, static_cast<const Unit&>(e));
+        });
+        parts.orders = orders.h;
+    };
+
+    auto compute_navigation = [&]() {
+        Fnv navigation;
+        entity_registry_.for_each_unit_readonly([&](const Entity& e) {
+            mix_navigation(navigation, static_cast<const Unit&>(e), moho_pathing_);
+        });
+        // Each army's searches, waiting and in flight, and each footprint
+        // class's dirty clusters: Moho pathing's, only with it on (the tables'
+        // background work runs either way, but only its searches read them).
+        if (moho_pathing_ && path_tables_) {
+            navigation.mix(0x5041544800000000ull); // "PATH"
+            for (const auto& a : armies_) a->path_queue().fingerprint(navigation);
+            path_tables_->fingerprint(navigation);
+        }
+        parts.navigation = navigation.h;
+    };
+
+    auto compute_weapons = [&]() {
+        Fnv weapons;
+        entity_registry_.for_each_unit_readonly([&](const Entity& e) {
+            const auto& u = static_cast<const Unit&>(e);
+            weapons.mix(e.entity_id());
+            for (const auto& w : u.weapons()) mix_weapon(weapons, *w);
+        });
+        parts.weapons = weapons.h;
+    };
+
+    if (entity_registry_.count() >= 512 && WorkerPool::instance().workers() > 0) {
+        WorkerPool::instance().parallel_for(6, 1, [&](size_t lo, size_t hi) {
+            for (size_t task = lo; task < hi; ++task) {
+                switch (task) {
+                case 0: compute_units(); break;
+                case 1: compute_entities_proj_shields(); break;
+                case 2: compute_navigation(); break;
+                case 3: compute_orders(); break;
+                case 4: compute_weapons(); break;
+                case 5: compute_armies_and_aux(); break;
+                }
+            }
+        });
+    } else {
+        compute_armies_and_aux();
+        compute_entities_proj_shields();
+        compute_units();
+        compute_orders();
+        compute_navigation();
+        compute_weapons();
+    }
     return parts;
 }
 

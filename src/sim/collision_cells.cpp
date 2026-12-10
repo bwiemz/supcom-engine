@@ -221,6 +221,7 @@ void CollisionCells::add(Entity& e, bool finite) {
     // Rows step by the width; a cell past the map's edge wraps through the
     // mask, as Moho's index does. Head-inserting into each cell's doubly-linked
     // list maintains exact Moho TDatList LIFO order (last linked first).
+    const u32 single_bit = (l.w == 1 && l.h == 1) ? kSingleCellBit : 0u;
     u32 ent_head = kNil;
     u32 row = static_cast<u32>(l.x) + (static_cast<u32>(l.z) << shift_);
     for (u32 j = 0; j < l.h; ++j, row += static_cast<u32>(width_)) {
@@ -237,7 +238,7 @@ void CollisionCells::add(Entity& e, bool finite) {
             const u32 old_head = pool.head[cell];
             Node& n = pool.nodes[idx];
             n.entity = &e;
-            n.cell = cell;
+            n.cell = cell | single_bit;
             n.prev = kNil;
             n.next = old_head;
             n.ent_next = ent_head;
@@ -270,7 +271,7 @@ void CollisionCells::remove(Entity& e) {
         Node& n = pool.nodes[idx];
         const u32 next_ent = n.ent_next;
         if (n.prev != kNil) pool.nodes[n.prev].next = n.next;
-        else pool.head[n.cell] = n.next;
+        else pool.head[n.cell & ~kSingleCellBit] = n.next;
         if (n.next != kNil) pool.nodes[n.next].prev = n.prev;
         n.entity = nullptr;
         n.prev = kNil;
@@ -366,11 +367,14 @@ bool CollisionCells::for_each_in_rect_impl(const Rect& r, bool units, bool props
         return table->insert(e);
     };
 
+    const bool no_wrap = (static_cast<u32>(width_) == (1u << shift_)) &&
+                         (static_cast<u32>(width_) * static_cast<u32>(height_) - 1u == last_index_);
+
     const auto walk_pool = [&](const BucketPool& pool, u32 index) -> bool {
         for (u32 idx = pool.head[index]; idx != kNil;) {
             const Node& n = pool.nodes[idx];
             idx = n.next;
-            if (!mark_new(n.entity)) continue;
+            if ((!no_wrap || (n.cell & kSingleCellBit) == 0) && !mark_new(n.entity)) continue;
             if (visit(*n.entity, ctx)) return true;
         }
         return false;

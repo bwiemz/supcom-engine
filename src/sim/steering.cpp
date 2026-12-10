@@ -1,3 +1,6 @@
+#include "core/profiler.hpp"
+#include "core/worker_pool.hpp"
+#include "map/terrain.hpp"
 #include "sim/steering.hpp"
 
 #include "blueprints/footprint.hpp"
@@ -360,10 +363,15 @@ void predict_view(Unit& rec, const UnitObb2D& rec_obb, const RecView& rec_path, 
                          : other.velocity();
             other_at = p;
         }
+        const bool has_col = nav.has_collision();
+        if (has_col && nav.collision().tick == now + step) {
+            if (!(distance_sq(rec_at, nav.collision().at) > distance_sq(rec_at, other_at))) {
+                return;
+            }
+        }
         if (will_collide_obb(rec_obb, rec_at, rec_vel, other_obb, other_at, other_vel,
                              ignore_braking)) {
-            const f32 held =
-                nav.has_collision() ? distance_sq(rec_at, nav.collision().at) : 9999.0f;
+            const f32 held = has_col ? distance_sq(rec_at, nav.collision().at) : 9999.0f;
             if (held > distance_sq(rec_at, other_at)) {
                 nav.set_collision({other.entity_id(), now + step, other_at, 1});
             }
@@ -542,6 +550,11 @@ void for_each_unit_meeting_sphere(SimState& sim, const Vector3& c, f32 r, PreFil
                 } else if (r <= 3.0f && d2_xz + dy * dy > lim * lim) {
                     return;
                 }
+                const f32 accept_r = r - reach;
+                if (accept_r > 0.0f && d2_xz + dy * dy <= accept_r * accept_r) {
+                    visit(e);
+                    return;
+                }
             }
             const OrientedBox box = *collision_box(e);
             Vector3 half{};
@@ -579,9 +592,511 @@ void for_each_unit_meeting_sphere(SimState& sim, const Vector3& c, f32 r, PreFil
     }
 }
 
+struct SteerEntry {
+    static constexpr u32 kSingleCell = 1u << 0;
+    static constexpr u32 kBox = 1u << 1;
+    static constexpr u32 kSphere = 1u << 2;
+    static constexpr u32 kReliableAabb = 1u << 3;
+    static constexpr u32 kImmobileOrUpgrading = 1u << 4;
+    static constexpr u32 kNaval = 1u << 5;
+    static constexpr u32 kIgnoresStructures = 1u << 6;
+    static constexpr u32 kGroundedFlier = 1u << 7;
+    static constexpr u32 kFootprintFlagsZero = 1u << 8;
+    static constexpr u32 kCanFly = 1u << 9;
+    static constexpr u32 kBusy = 1u << 10;
+
+    Unit* unit = nullptr;
+    f32 px = 0, py = 0, pz = 0;
+    f32 aabb_lo_x = 0, aabb_lo_y = 0, aabb_lo_z = 0;
+    f32 aabb_hi_x = 0, aabb_hi_y = 0, aabb_hi_z = 0;
+    f32 reach = -1.0f;
+    f32 fwd_x = 0, fwd_z = 0;
+    UnitObb2D obb{};
+    f32 footprint = 0;
+    i32 army = -1;
+    UnitLayer layer_enum = UnitLayer::Land;
+    u32 flags = 0;
+    EntityId entity_id{};
+    EntityId creator_id{};
+    EntityId awaited{};
+    EntityId guarded{};
+};
+
+struct OwnerRankCtx {
+    bool immobile_or_upgrading = false;
+    bool naval = false;
+    bool ignores_structures = false;
+    bool grounded_flier = false;
+    bool has_awaited = false;
+    bool is_moving = false;
+    f32 fp_size = 0;
+    f32 px = 0, pz = 0;
+    f32 fwd_x = 0, fwd_z = 0;
+    EntityId entity_id{};
+    EntityId guarded_id{};
+
+    static OwnerRankCtx make(const Unit& u) {
+        const V2 f = forward(u);
+        return {
+            u.immobile() || u.has_unit_state(UnitState::Upgrading),
+            u.is_naval(),
+            (u.footprint().flags & blueprints::kFootprintIgnoreStructures) != 0,
+            can_fly(u) && !u.is_air_unit(),
+            static_cast<bool>(awaited_transport(u)),
+            moving(u),
+            footprint(u),
+            u.position().x,
+            u.position().z,
+            f.x,
+            f.z,
+            u.entity_id(),
+            guarded(u),
+        };
+    }
+};
+
+inline bool ignored_entry(const OwnerIgnoreCtx& o, const SteerEntry& e) {
+    if (e.unit == o.owner) return true;
+    if (e.layer_enum != o.layer_enum ||
+        (o.layer_enum == UnitLayer::Custom && e.unit->layer() != *o.layer) ||
+        (o.naval && (e.flags & SteerEntry::kNaval) == 0))
+        return true;
+    if (o.ignores_structures && (e.flags & SteerEntry::kFootprintFlagsZero) != 0) return true;
+    if (o.upgrading && e.creator_id == o.owner_id) return true;
+    return o.awaited && o.awaited == e.awaited;
+}
+
+inline bool outranks_entry(const SteerEntry& a, const OwnerRankCtx& b) {
+    if ((a.flags & SteerEntry::kImmobileOrUpgrading) != 0) return true;
+    if (b.immobile_or_upgrading) return false;
+    const bool a_naval = (a.flags & SteerEntry::kNaval) != 0;
+    if (a_naval != b.naval) return a_naval;
+    const bool a_ignores = (a.flags & SteerEntry::kIgnoresStructures) != 0;
+    if (a_ignores != b.ignores_structures) return a_ignores;
+    if ((a.flags & SteerEntry::kGroundedFlier) != 0) return true;
+    if (b.grounded_flier) return false;
+    if (a.awaited && !b.has_awaited) return true;
+    if (a.guarded == b.entity_id) return false;
+    if (b.guarded_id == a.entity_id) return true;
+    const bool a_moving = (a.flags & SteerEntry::kBusy) != 0;
+    if (a_moving != b.is_moving) return !a_moving;
+    if (a.footprint != b.fp_size) return a.footprint > b.fp_size;
+    // more_in_line(b, a): a1 = b (owner), a2 = a (candidate) — exact sqrt-free fast path
+    // with bit-identical normalized() fallback only near zero/tie boundaries.
+    const f32 dx = a.px - b.px;
+    const f32 dz = a.pz - b.pz;
+    const f32 len2 = dx * dx + dz * dz;
+    if (len2 > 1e-12f) {
+        const f32 raw_a = -dx * a.fwd_x - dz * a.fwd_z;
+        const f32 raw_b = dx * b.fwd_x + dz * b.fwd_z;
+        if (raw_a > 0.0f || raw_b > 0.0f) {
+            const f32 diff = raw_a - raw_b;
+            const f32 tol = 1e-5f * (std::abs(raw_a) + std::abs(raw_b));
+            if (diff < -tol) return true;
+            if (diff > tol) return false;
+            const V2 b_to_a = normalized({dx, dz});
+            const V2 a_to_b{-b_to_a.x, -b_to_a.z};
+            const f32 a_align = dot(a_to_b, {a.fwd_x, a.fwd_z});
+            const f32 b_align = dot(b_to_a, {b.fwd_x, b.fwd_z});
+            if (!(a_align <= 0 && b_align <= 0)) return a_align <= b_align;
+        } else if (!(raw_a < 0.0f && raw_b < 0.0f)) {
+            const V2 b_to_a = normalized({dx, dz});
+            const V2 a_to_b{-b_to_a.x, -b_to_a.z};
+            const f32 a_align = dot(a_to_b, {a.fwd_x, a.fwd_z});
+            const f32 b_align = dot(b_to_a, {b.fwd_x, b.fwd_z});
+            if (!(a_align <= 0 && b_align <= 0)) return a_align <= b_align;
+        }
+    }
+    return a.entity_id < b.entity_id;
+}
+
+struct MultiCellDedup {
+    struct Slot {
+        const Unit* key = nullptr;
+        u32 gen = 0;
+    };
+    std::vector<Slot> slots;
+    u32 mask = 0;
+    u32 gen = 1;
+    u32 used = 0;
+
+    static size_t hash_unit(const Unit* p) {
+        auto v = static_cast<u64>(reinterpret_cast<uintptr_t>(p));
+        v >>= 4;
+        v ^= v >> 30;
+        v *= 0xbf58476d1ce4e5b9ULL;
+        v ^= v >> 27;
+        v *= 0x94d049bb133111ebULL;
+        return static_cast<size_t>(v ^ (v >> 31));
+    }
+    void ensure_cap(u32 cap) {
+        if (slots.size() >= cap) return;
+        std::vector<Slot> next(cap);
+        const u32 nmask = cap - 1;
+        for (const Slot& s : slots) {
+            if (s.gen != gen) continue;
+            size_t idx = hash_unit(s.key) & nmask;
+            while (next[idx].gen == gen) idx = (idx + 1) & nmask;
+            next[idx] = s;
+        }
+        slots.swap(next);
+        mask = nmask;
+    }
+    void reset() {
+        used = 0;
+        if (slots.empty()) {
+            slots.resize(64);
+            mask = 63;
+            gen = 1;
+            return;
+        }
+        if (++gen == 0) {
+            for (Slot& s : slots) s.gen = 0;
+            gen = 1;
+        }
+    }
+    bool insert(const Unit* key) {
+        if ((used + 1) * 2 > slots.size()) ensure_cap(static_cast<u32>(slots.size() * 2));
+        size_t idx = hash_unit(key) & mask;
+        while (slots[idx].gen == gen) {
+            if (slots[idx].key == key) return false;
+            idx = (idx + 1) & mask;
+        }
+        slots[idx] = {key, gen};
+        ++used;
+        return true;
+    }
+};
+
+/// Per-steer_units read-only flat grid of steerable mobile units in exact Moho CollisionCells
+/// LIFO order, precomputing forward(), UnitObb2D, cached_world_aabb, reach, and rank flags once
+/// per army steering pass instead of recomputing per neighbor across thousands of check_moho calls.
+struct SteerGrid {
+    i32 width = 0;
+    i32 height = 0;
+    i32 shift = 0;
+    u32 last_index = 0;
+    bool no_wrap = false;
+    struct CellSpan {
+        u32 begin = 0;
+        u32 count = 0;
+    };
+    struct RawRef {
+        Unit* unit = nullptr;
+        bool single_cell = false;
+    };
+    std::vector<CellSpan> cells;
+    std::vector<u32> non_empty_cells;
+    std::vector<RawRef> raw_refs;
+    std::vector<SteerEntry> tmp_entries;
+    std::vector<SteerEntry> entries;
+
+    void build(const CollisionCells& cc) {
+        PROFILE_ZONE("Steer::build_grid");
+        const auto v = cc.unit_cell_view();
+        width = v.width;
+        height = v.height;
+        shift = v.shift;
+        last_index = v.last_index;
+        no_wrap = v.no_wrap;
+        if (cells.size() != v.cell_count) {
+            cells.assign(v.cell_count, {0, 0});
+        } else {
+            for (const u32 c : non_empty_cells) cells[c] = {0, 0};
+        }
+        non_empty_cells.clear();
+        raw_refs.clear();
+        for (u32 c = 0; c < static_cast<u32>(v.cell_count); ++c) {
+            u32 idx = v.head[c];
+            if (idx == CollisionCells::kNil) continue;
+            const u32 start = static_cast<u32>(raw_refs.size());
+            while (idx != CollisionCells::kNil) {
+                const auto& n = v.nodes[idx];
+                idx = n.next;
+                raw_refs.push_back({static_cast<Unit*>(n.entity),
+                                    (n.cell & CollisionCells::kSingleCellBit) != 0});
+            }
+            cells[c] = {start, static_cast<u32>(raw_refs.size()) - start};
+            non_empty_cells.push_back(c);
+        }
+
+        const size_t raw_n = raw_refs.size();
+        tmp_entries.resize(raw_n);
+        const RawRef* const raw_ptr = raw_refs.data();
+        SteerEntry* const tmp_ptr = tmp_entries.data();
+        auto fill_range = [raw_ptr, tmp_ptr](size_t lo, size_t hi) {
+            for (size_t k = lo; k < hi; ++k) {
+                const RawRef& ref = raw_ptr[k];
+                Unit& u = *ref.unit;
+                if (!steers(u) || !u.is_mobile() || u.has_unit_state(UnitState::Attached)) {
+                    tmp_ptr[k].unit = nullptr;
+                    continue;
+                }
+                const bool cf = can_fly(u);
+                if (cf && (u.is_air_unit() || u.transport_capacity() > 0)) {
+                    tmp_ptr[k].unit = nullptr;
+                    continue;
+                }
+                const CollisionShape& shape = u.collision_shape();
+                if (shape.type != CollisionShapeType::BOX &&
+                    shape.type != CollisionShapeType::SPHERE) {
+                    tmp_ptr[k].unit = nullptr;
+                    continue;
+                }
+                SteerEntry& e = tmp_ptr[k];
+                e.unit = &u;
+                const Vector3& pos = u.position();
+                e.px = pos.x;
+                e.py = pos.y;
+                e.pz = pos.z;
+                u32 fl = ref.single_cell ? SteerEntry::kSingleCell : 0u;
+                if (shape.type == CollisionShapeType::BOX) {
+                    fl |= SteerEntry::kBox;
+                    Vector3 lo_b, hi_b;
+                    if (u.has_reliable_world_aabb_y() && u.cached_world_aabb(lo_b, hi_b)) {
+                        fl |= SteerEntry::kReliableAabb;
+                        e.aabb_lo_x = lo_b.x;
+                        e.aabb_lo_y = lo_b.y;
+                        e.aabb_lo_z = lo_b.z;
+                        e.aabb_hi_x = hi_b.x;
+                        e.aabb_hi_y = hi_b.y;
+                        e.aabb_hi_z = hi_b.z;
+                    }
+                    const Quaternion& q = u.orientation();
+                    const f32 norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+                    const f32 r_val = u.shape_reach() * 1.01f + 0.01f;
+                    e.reach =
+                        (std::abs(norm - 1.0f) <= 1e-3f && r_val >= 0.0f) ? r_val : -1.0f;
+                } else {
+                    fl |= SteerEntry::kSphere;
+                    e.reach = -1.0f;
+                }
+                if (u.immobile() || u.has_unit_state(UnitState::Upgrading))
+                    fl |= SteerEntry::kImmobileOrUpgrading;
+                if (u.is_naval()) fl |= SteerEntry::kNaval;
+                const u8 fp_flags = u.footprint().flags;
+                if ((fp_flags & blueprints::kFootprintIgnoreStructures) != 0)
+                    fl |= SteerEntry::kIgnoresStructures;
+                if (fp_flags == 0) fl |= SteerEntry::kFootprintFlagsZero;
+                if (cf) {
+                    fl |= SteerEntry::kCanFly;
+                    if (!u.is_air_unit()) fl |= SteerEntry::kGroundedFlier;
+                }
+                if (u.navigator().busy()) fl |= SteerEntry::kBusy;
+                e.flags = fl;
+                const V2 fwd = forward(u);
+                e.fwd_x = fwd.x;
+                e.fwd_z = fwd.z;
+                e.obb = UnitObb2D::make(u);
+                e.footprint = footprint(u);
+                e.army = u.army();
+                e.layer_enum = u.layer_enum();
+                e.entity_id = u.entity_id();
+                e.creator_id = u.creator_id();
+                e.awaited = awaited_transport(u);
+                e.guarded = guarded(u);
+            }
+        };
+        if (raw_n >= 256 && WorkerPool::instance().workers() > 0) {
+            WorkerPool::instance().parallel_for(raw_n, 64, fill_range);
+        } else {
+            fill_range(0, raw_n);
+        }
+
+        entries.clear();
+        entries.reserve(raw_n);
+        for (const u32 c : non_empty_cells) {
+            const CellSpan sp = cells[c];
+            const u32 out_begin = static_cast<u32>(entries.size());
+            for (u32 k = sp.begin; k < sp.begin + sp.count; ++k) {
+                if (tmp_ptr[k].unit) entries.push_back(tmp_ptr[k]);
+            }
+            cells[c] = {out_begin, static_cast<u32>(entries.size()) - out_begin};
+        }
+    }
+
+    /// True if the 7x7 cell neighborhood (+-12..16 world units) around `pos` contains at least
+    /// 2 steerable entries (i.e. another steerable unit could trigger a tick==now collision).
+    bool cell_crowded(const Vector3& pos) const {
+        if (width <= 0 || height <= 0) return false;
+        const i32 cx = std::clamp(static_cast<i32>(std::floor(pos.x)) >> 2, 0, width - 1);
+        const i32 cz = std::clamp(static_cast<i32>(std::floor(pos.z)) >> 2, 0, height - 1);
+        const i32 x0 = std::max(0, cx - 3);
+        const i32 x1 = std::min(width - 1, cx + 3);
+        const i32 z0 = std::max(0, cz - 3);
+        const i32 z1 = std::min(height - 1, cz + 3);
+        u32 total = 0;
+        const CellSpan* const cell_ptr = cells.data();
+        for (i32 z = z0; z <= z1; ++z) {
+            const u32 row = static_cast<u32>(z) << shift;
+            for (i32 x = x0; x <= x1; ++x) {
+                total += cell_ptr[(row + static_cast<u32>(x)) & last_index].count;
+                if (total >= 2) return true;
+            }
+        }
+        return false;
+    }
+
+    template <typename Visit>
+    void for_each_meeting_sphere(const Vector3& c, f32 r, const OwnerIgnoreCtx& owner_ctx,
+                                 Visit&& visit) const {
+        const CollisionCells::Rect rect = CollisionCells::box_rect(c.x - r, c.z - r, c.x + r, c.z + r);
+        const i32 x_count = std::min(static_cast<i32>(rect.w), width - static_cast<i32>(rect.x));
+        const i32 z_count = std::min(height - static_cast<i32>(rect.z), static_cast<i32>(rect.h));
+        if (x_count <= 0 || z_count <= 0) return;
+
+        const f32 inner = r * 0.70700002f;
+        const f32 r_slack = r + 1e-3f;
+        const f32 r_slack_sq = r_slack * r_slack;
+        const f32 in_slack = inner + 1e-3f;
+        const f32 in_safe = inner - 1e-3f;
+        const bool has_inner = r > 3.0f;
+
+        constexpr u32 kSmallCap = 16;
+        std::array<const Unit*, kSmallCap> small_seen{};
+        u32 small_count = 0;
+        MultiCellDedup* table = nullptr;
+        const auto mark_new = [&](const Unit* u) -> bool {
+            if (!table) {
+                for (u32 k = 0; k < small_count; ++k) {
+                    if (small_seen[k] == u) return false;
+                }
+                if (small_count < kSmallCap) {
+                    small_seen[small_count++] = u;
+                    return true;
+                }
+                thread_local MultiCellDedup tls_dedup;
+                table = &tls_dedup;
+                table->reset();
+                for (u32 k = 0; k < small_count; ++k) table->insert(small_seen[k]);
+            }
+            return table->insert(u);
+        };
+
+        const CellSpan* const cell_ptr = cells.data();
+        const SteerEntry* const ent_ptr = entries.data();
+        u32 row = static_cast<u32>(rect.x) + (static_cast<u32>(rect.z) << shift);
+        for (i32 j = 0; j < z_count; ++j, row += static_cast<u32>(width)) {
+            for (i32 i = 0; i < x_count; ++i) {
+                const u32 index = (row + static_cast<u32>(i)) & last_index;
+                const CellSpan sp = cell_ptr[index];
+                if (sp.count == 0) continue;
+                const SteerEntry* const end = ent_ptr + sp.begin + sp.count;
+                for (const SteerEntry* ep = ent_ptr + sp.begin; ep < end; ++ep) {
+                    const SteerEntry& e = *ep;
+                    if ((!no_wrap || (e.flags & SteerEntry::kSingleCell) == 0) &&
+                        !mark_new(e.unit)) {
+                        continue;
+                    }
+                    if (ignored_entry(owner_ctx, e)) continue;
+                    const u32 entry_idx = static_cast<u32>(ep - ent_ptr);
+                    if ((e.flags & SteerEntry::kBox) != 0) {
+                        if ((e.flags & SteerEntry::kReliableAabb) != 0) {
+                            const f32 lim_x =
+                                std::max(0.0f, std::max(e.aabb_lo_x - c.x, c.x - e.aabb_hi_x));
+                            const f32 lim_y =
+                                std::max(0.0f, std::max(e.aabb_lo_y - c.y, c.y - e.aabb_hi_y));
+                            const f32 lim_z =
+                                std::max(0.0f, std::max(e.aabb_lo_z - c.z, c.z - e.aabb_hi_z));
+                            if (lim_x * lim_x + lim_y * lim_y + lim_z * lim_z > r_slack_sq &&
+                                (!has_inner || lim_x > in_slack || lim_y > in_slack ||
+                                 lim_z > in_slack)) {
+                                continue;
+                            }
+                            if (has_inner && c.x - in_safe < e.aabb_hi_x &&
+                                e.aabb_lo_x < c.x + in_safe && c.y - in_safe < e.aabb_hi_y &&
+                                e.aabb_lo_y < c.y + in_safe && c.z - in_safe < e.aabb_hi_z &&
+                                e.aabb_lo_z < c.z + in_safe) {
+                                visit(e, entry_idx);
+                                continue;
+                            }
+                        }
+                        if (e.reach >= 0.0f) {
+                            const f32 dx = e.px - c.x;
+                            const f32 dy = e.py - c.y;
+                            const f32 dz = e.pz - c.z;
+                            const f32 lim = r + e.reach;
+                            if (std::abs(dx) > lim || std::abs(dy) > lim || std::abs(dz) > lim)
+                                continue;
+                            const f32 d2_xz = dx * dx + dz * dz;
+                            if (d2_xz > lim * lim) {
+                                const f32 in_lim = inner + e.reach;
+                                if (!has_inner || std::abs(dx) > in_lim || std::abs(dz) > in_lim ||
+                                    std::abs(dy) > in_lim) {
+                                    continue;
+                                }
+                            } else if (!has_inner && d2_xz + dy * dy > lim * lim) {
+                                continue;
+                            }
+                            const f32 accept_r = r - e.reach;
+                            if (accept_r > 0.0f && d2_xz + dy * dy <= accept_r * accept_r) {
+                                visit(e, entry_idx);
+                                continue;
+                            }
+                        }
+                        const OrientedBox box = *collision_box(*e.unit);
+                        Vector3 half{};
+                        for (int ax = 0; ax < 3; ++ax) {
+                            half.x += std::abs(box.axis[ax].x) * box.extent[ax];
+                            half.y += std::abs(box.axis[ax].y) * box.extent[ax];
+                            half.z += std::abs(box.axis[ax].z) * box.extent[ax];
+                        }
+                        const Vector3 lo{box.centre.x - half.x, box.centre.y - half.y,
+                                         box.centre.z - half.z};
+                        const Vector3 hi{box.centre.x + half.x, box.centre.y + half.y,
+                                         box.centre.z + half.z};
+                        const bool meets = box_sphere_overlap(box, c, r);
+                        const bool in_inner = has_inner && !(c.x - inner > hi.x) &&
+                                              !(lo.x > c.x + inner) && !(c.y - inner > hi.y) &&
+                                              !(lo.y > c.y + inner) && !(c.z - inner > hi.z) &&
+                                              !(lo.z > c.z + inner);
+                        if (in_inner || meets) visit(e, entry_idx);
+                    } else if ((e.flags & SteerEntry::kSphere) != 0) {
+                        const CollisionShape& shape = e.unit->collision_shape();
+                        const Vector3 at = collision_centre(*e.unit);
+                        const Vector3 lo{at.x - shape.sx, at.y - shape.sx, at.z - shape.sx};
+                        const Vector3 hi{at.x + shape.sx, at.y + shape.sx, at.z + shape.sx};
+                        const f32 dx = at.x - c.x, dy = at.y - c.y, dz = at.z - c.z;
+                        const bool meets =
+                            dx * dx + dy * dy + dz * dz <= (r + shape.sx) * (r + shape.sx);
+                        const bool in_inner = has_inner && !(c.x - inner > hi.x) &&
+                                              !(lo.x > c.x + inner) && !(c.y - inner > hi.y) &&
+                                              !(lo.y > c.y + inner) && !(c.z - inner > hi.z) &&
+                                              !(lo.z > c.z + inner);
+                        if (in_inner || meets) visit(e, entry_idx);
+                    }
+                }
+            }
+        }
+    }
+};
+
 struct SteeringScratch {
-    std::vector<Unit*> preferred;
-    std::vector<Unit*> deferred;
+    struct Entry {
+        Unit* unit;
+        UnitObb2D obb;
+    };
+    std::vector<Entry> preferred;
+    std::vector<Entry> deferred;
+};
+
+struct PreSteerSlot {
+    static constexpr u32 kDeferredBit = 0x80000000u;
+    Unit* owner = nullptr;
+    bool has_spline_plan = false;
+    bool has_spline = false;
+    bool carry_on = false;
+    bool want_stop_cands = false;
+    bool has_stop_cands = false;
+    path::PathType type = path::PathType::Normal;
+    Vector3 dest{};
+    path::Spline spline{};
+    bool has_cands = false;
+    f32 radius = 0.0f;
+    f32 stop_radius = 0.0f;
+    size_t existing_nodes = 0;
+    std::vector<u32> cands;      ///< packed `entry_idx | (is_deferred ? kDeferredBit : 0)`
+    std::vector<u32> stop_cands; ///< secondary nodes==0 gather when pushed unit stops & also replans
 };
 
 } // namespace
@@ -598,7 +1113,8 @@ namespace {
 /// Moho's CheckCollisions on the units' splines: the units near `owner` it would
 /// meet, predicted for whichever of the two yields (CollectCollisionCandidates: the
 /// ones it steers round first, then those of its army that yield to it).
-void check_moho(SimState& sim, Unit& owner) {
+void check_moho(SimState& sim, Unit& owner, PreSteerSlot* pre = nullptr,
+                const SteerGrid* grid = nullptr) {
     Navigator& nav = owner.navigator();
     nav.clear_collision();
     if (owner.layer() == "Sub") return;
@@ -610,35 +1126,130 @@ void check_moho(SimState& sim, Unit& owner) {
     const f32 radius =
         nodes * top * kTick + (a > 0 ? top * top / (a * 2.0f) : 0.0f) + larger_size(owner);
     const OwnerIgnoreCtx owner_ctx = OwnerIgnoreCtx::make(owner);
+    const Vector3 owner_at0 = owner_path.empty() ? owner.position() : owner_path.at(0);
+    const auto first_pos_of = [](const Unit& u) -> Vector3 {
+        const SplineView sv = spline_view(u);
+        return sv.empty() ? u.position() : sv.at(0);
+    };
     thread_local SteeringScratch scratch;
     scratch.preferred.clear();
     scratch.deferred.clear();
 
-    for_each_unit_meeting_sphere(
-        sim, owner.position(), radius,
-        [&](const Entity& e) {
-            const auto& c = static_cast<const Unit&>(e);
-            if (ignored_fast(owner_ctx, c)) return false;
+    const std::vector<u32>* pre_cands = nullptr;
+    if (grid && pre) {
+        if (pre->has_cands && pre->radius == radius) pre_cands = &pre->cands;
+        else if (pre->has_stop_cands && pre->stop_radius == radius) pre_cands = &pre->stop_cands;
+    }
+    if (pre_cands) {
+        const SteerEntry* const ent_ptr = grid->entries.data();
+        for (const u32 packed : *pre_cands) {
+            const SteerEntry& e = ent_ptr[packed & ~PreSteerSlot::kDeferredBit];
+            const bool is_def = (packed & PreSteerSlot::kDeferredBit) != 0;
+            Unit& c = *e.unit;
             const Navigator& cn = c.navigator();
-            return !(cn.has_spline() && cn.spline().type() == path::PathType::Sidestep);
-        },
-        [&](Entity& e) {
-            auto& c = static_cast<Unit&>(e);
-            if (c.army() == owner_ctx.army && !outranks(c, owner)) {
-                scratch.deferred.push_back(&c);
-                return;
+            const bool has_sp = cn.has_spline();
+            if (has_sp && cn.spline().type() == path::PathType::Sidestep) continue;
+            if (is_def) {
+                if (cn.has_collision() && cn.collision().tick == now &&
+                    cn.collision().other != owner_ctx.owner_id) {
+                    const Vector3 c_at0 = first_pos_of(c);
+                    if (!(distance_sq(c_at0, cn.collision().at) > distance_sq(c_at0, owner_at0))) {
+                        continue;
+                    }
+                }
+                UnitObb2D obb = e.obb;
+                obb.per = has_sp ? kTick : kStep * kTick;
+                scratch.deferred.push_back({&c, obb});
+            } else {
+                if (!has_sp && (e.flags & SteerEntry::kCanFly) == 0) continue;
+                UnitObb2D obb = e.obb;
+                obb.per = has_sp ? kTick : kStep * kTick;
+                scratch.preferred.push_back({&c, obb});
             }
-            if (!c.navigator().has_spline() && !can_fly(c)) return;
-            scratch.preferred.push_back(&c);
-        });
+        }
+    } else if (grid) {
+        const OwnerRankCtx owner_rank = OwnerRankCtx::make(owner);
+        grid->for_each_meeting_sphere(
+            owner.position(), radius, owner_ctx, [&](const SteerEntry& e, u32) {
+                Unit& c = *e.unit;
+                const Navigator& cn = c.navigator();
+                const bool has_sp = cn.has_spline();
+                if (has_sp && cn.spline().type() == path::PathType::Sidestep) return;
+                if (e.army == owner_ctx.army && !outranks_entry(e, owner_rank)) {
+                    if (cn.has_collision() && cn.collision().tick == now &&
+                        cn.collision().other != owner_ctx.owner_id) {
+                        const Vector3 c_at0 = first_pos_of(c);
+                        if (!(distance_sq(c_at0, cn.collision().at) >
+                              distance_sq(c_at0, owner_at0))) {
+                            return;
+                        }
+                    }
+                    UnitObb2D obb = e.obb;
+                    obb.per = has_sp ? kTick : kStep * kTick;
+                    scratch.deferred.push_back({&c, obb});
+                    return;
+                }
+                if (!has_sp && (e.flags & SteerEntry::kCanFly) == 0) return;
+                UnitObb2D obb = e.obb;
+                obb.per = has_sp ? kTick : kStep * kTick;
+                scratch.preferred.push_back({&c, obb});
+            });
+    } else {
+        for_each_unit_meeting_sphere(
+            sim, owner.position(), radius,
+            [&](const Entity& e) {
+                const auto& c = static_cast<const Unit&>(e);
+                if (ignored_fast(owner_ctx, c)) return false;
+                const Navigator& cn = c.navigator();
+                return !(cn.has_spline() && cn.spline().type() == path::PathType::Sidestep);
+            },
+            [&](Entity& e) {
+                auto& c = static_cast<Unit&>(e);
+                if (c.army() == owner_ctx.army && !outranks(c, owner)) {
+                    const Navigator& cn = c.navigator();
+                    if (cn.has_collision() && cn.collision().tick == now &&
+                        cn.collision().other != owner_ctx.owner_id) {
+                        const Vector3 c_at0 = first_pos_of(c);
+                        if (!(distance_sq(c_at0, cn.collision().at) >
+                              distance_sq(c_at0, owner_at0))) {
+                            return;
+                        }
+                    }
+                    scratch.deferred.push_back({&c, UnitObb2D::make(c)});
+                    return;
+                }
+                if (!c.navigator().has_spline() && !can_fly(c)) return;
+                scratch.preferred.push_back({&c, UnitObb2D::make(c)});
+            });
+    }
 
     if (scratch.preferred.empty() && scratch.deferred.empty()) return;
     const UnitObb2D owner_obb = UnitObb2D::make(owner);
-    for (Unit* c : scratch.preferred) {
-        predict_view(owner, owner_obb, owner_path, *c, UnitObb2D::make(*c), spline_view(*c), now);
+    {
+        bool owner_has_col0 = false;
+        f32 owner_held0 = 9999.0f;
+        EntityId owner_col_other{};
+        for (const auto& entry : scratch.preferred) {
+            Unit* c = entry.unit;
+            if (owner_has_col0 && owner_col_other != c->entity_id()) {
+                const Vector3 c_at0 = first_pos_of(*c);
+                if (!(owner_held0 > distance_sq(owner_at0, c_at0))) {
+                    continue;
+                }
+            }
+            predict_view(owner, owner_obb, owner_path, *c, entry.obb, spline_view(*c), now);
+            if (nav.has_collision() && nav.collision().tick == now) {
+                owner_has_col0 = true;
+                owner_col_other = nav.collision().other;
+                owner_held0 = distance_sq(owner_at0, nav.collision().at);
+            }
+        }
     }
-    for (Unit* c : scratch.deferred) {
-        predict_view(*c, UnitObb2D::make(*c), spline_view(*c), owner, owner_obb, owner_path, now);
+    {
+        for (const auto& entry : scratch.deferred) {
+            Unit* c = entry.unit;
+            predict_view(*c, entry.obb, spline_view(*c), owner, owner_obb, owner_path, now);
+        }
     }
 }
 
@@ -990,15 +1601,28 @@ void collide_moho_units(SimState& sim, Unit& owner, bool allow_cells_fast_path) 
     apply_unit_collision_hits(sim, owner, hits);
 }
 
+void steer_stop_impl(SimState& sim, Unit& u, PreSteerSlot* pre = nullptr,
+                     const SteerGrid* grid = nullptr) {
+    Navigator& nav = u.navigator();
+    if (nav.has_spline()) {
+        const bool remaining = !nav.spline().empty();
+        nav.spline_stop();
+        if (remaining) {
+            check_moho(sim, u, pre, grid);
+        }
+    }
+    u.stop_motion(nav.through_target());
+}
+
 /// ProcessSplineMovement's mPausedForStateTransition: held still, the steering stops and
 /// does nothing more till let go. True while paused.
-bool pause_steering(SimState& sim, Unit& u, path::PathType type) {
+bool pause_steering(SimState& sim, Unit& u, path::PathType type, const SteerGrid* grid = nullptr) {
     Navigator& nav = u.navigator();
     const bool held = u.immobile() || u.is_stunned();
     if (!nav.steer_paused()) {
         if (held) {
             nav.set_steer_paused(true);
-            steer_stop(sim, u);
+            steer_stop_impl(sim, u, nullptr, grid);
         }
         return held;
     }
@@ -1007,7 +1631,7 @@ bool pause_steering(SimState& sim, Unit& u, path::PathType type) {
     }
     if (const Vector3* dest = nav.steer_destination()) {
         nav.spline_generate(u, *dest, type, false);
-        check_moho(sim, u);
+        check_moho(sim, u, nullptr, grid);
     }
     nav.set_steer_paused(false);
     return false;
@@ -1015,13 +1639,23 @@ bool pause_steering(SimState& sim, Unit& u, path::PathType type) {
 
 /// Moho's CAiSteeringImpl::Execute on a unit's spline, in its army's phase: the spline
 /// made and checked, its meetings resolved, and the next node handed to its motion.
-void steer_moho(SimState& sim, Unit& u) {
+void steer_moho(SimState& sim, Unit& u, PreSteerSlot* pre = nullptr,
+                const SteerGrid* grid = nullptr) {
     Navigator& nav = u.navigator();
     const i32 now = static_cast<i32>(sim.tick_count());
     const auto mode = [&] {
         return nav.through_target() ? path::PathType::TopSpeed : path::PathType::Normal;
     };
-    const auto stop = [&] { steer_stop(sim, u); };
+    const auto stop = [&] { steer_stop_impl(sim, u, pre, grid); };
+    const auto generate = [&](const Vector3& target, path::PathType type, bool carry_on) {
+        if (pre && pre->has_spline && pre->carry_on == carry_on && pre->type == type &&
+            pre->dest.x == target.x && pre->dest.y == target.y && pre->dest.z == target.z) {
+            nav.adopt_spline(std::move(pre->spline));
+            pre->has_spline = false;
+        } else {
+            nav.spline_generate(u, target, type, carry_on);
+        }
+    };
     // ProcessSplineMovement.
     const auto process = [&] {
         const Vector3* dest = nav.steer_destination();
@@ -1037,8 +1671,8 @@ void steer_moho(SimState& sim, Unit& u) {
                     u.set_in_state_transition(false);
                     nav.moho_path().request_repath();
                     if (dest) {
-                        nav.spline_generate(u, *dest, mode(), false);
-                        check_moho(sim, u);
+                        generate(*dest, mode(), false);
+                        check_moho(sim, u, pre, grid);
                     }
                 }
             }
@@ -1047,10 +1681,10 @@ void steer_moho(SimState& sim, Unit& u) {
                 stop();
                 return;
             }
-            nav.spline_generate(u, *dest, mode(), true);
-            check_moho(sim, u);
+            generate(*dest, mode(), true);
+            check_moho(sim, u, pre, grid);
         }
-        if (pause_steering(sim, u, mode())) {
+        if (pause_steering(sim, u, mode(), grid)) {
             return;
         }
         const Navigator::Collision col = nav.collision();
@@ -1062,10 +1696,10 @@ void steer_moho(SimState& sim, Unit& u) {
             if (after.type == 0) {
                 if (dest) {
                     if (!nav.has_spline() || nav.spline().empty()) {
-                        nav.spline_generate(u, *dest, mode(), false);
+                        generate(*dest, mode(), false);
                         u.set_motion_target(*dest);
                     }
-                    check_moho(sim, u);
+                    check_moho(sim, u, pre, grid);
                 }
             } else if (after.type == 2) {
                 const Vector3 to = nav.avoid_target();
@@ -1086,8 +1720,8 @@ void steer_moho(SimState& sim, Unit& u) {
             nav.set_steer_destination(*wp);
             if (!Navigator::unit_at(u, *wp)) {
                 u.set_motion_target(*wp);
-                nav.spline_generate(u, *wp, mode(), false);
-                check_moho(sim, u);
+                generate(*wp, mode(), false);
+                check_moho(sim, u, pre, grid);
                 process();
             }
         }
@@ -1270,40 +1904,241 @@ bool outranks(const Unit& a, const Unit& b) {
     return a.entity_id() < b.entity_id();
 }
 
+namespace {
+
+void steer_one_unit(SimState& sim, Unit& u, i32 now, PathCache& cache,
+                    PreSteerSlot* pre = nullptr, const SteerGrid* grid = nullptr) {
+    Navigator& nav = u.navigator();
+    if (sim.moho_pathing() && (nav.moho_active() || nav.has_spline())) {
+        if (steers_moho(u)) {
+            steer_moho(sim, u, pre, grid);
+        }
+        return;
+    }
+    // Moho's steering ticks every unit, a still one too (CAiSteeringImpl::OnTick): one
+    // pushed settles once slower than a hundredth of its top speed a tick
+    // (ProcessSplineMovement), and meets what it runs into again.
+    const bool pushed = sim.moho_pathing() && steers(u) && u.pushed();
+    if (pushed) {
+        const Vector3& v = u.motion_velocity();
+        if (u.max_speed() * 0.01f > std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z)) {
+            u.set_pushed(false);
+            u.set_in_state_transition(false);
+        }
+    }
+    if (sim.moho_pathing() && steers_moho(u)) {
+        pause_steering(sim, u, path::PathType::Normal, grid);
+    }
+    if (pushed) {
+        return;
+    }
+    if (!steers(u) || !nav.is_moving() || nav.holding() || nav.sidestepping()) return;
+    if (nav.has_collision() && now >= nav.collision().tick) resolve(sim, u, now, cache);
+    else if (now >= nav.next_check()) check(sim, u, now, cache);
+}
+
+} // namespace
+
+void steer_units(SimState& sim, std::span<Unit* const> units) {
+    const i32 now = static_cast<i32>(sim.tick_count());
+    PathCache cache;
+
+    // Flat per-army read-only steering grid + parallel broadphase/spline pre-pass:
+    // builds a compact contiguous cache of steerable units in exact Moho CollisionCells LIFO
+    // order (precomputing forward(), UnitObb2D, world AABB, reach, and rank flags once) so
+    // check_moho never chases scattered 2 KB Units or recomputes atan2/sin/cos per neighbor.
+    thread_local SteerGrid steer_grid;
+    thread_local std::vector<PreSteerSlot> pre_slots;
+    thread_local std::vector<i32> unit_to_slot;
+    const SteerGrid* grid_ptr = nullptr;
+    bool use_pre = false;
+    if (sim.moho_pathing() && units.size() >= 64 &&
+        sim.entity_registry().collision_cells().initialized()) {
+        size_t moho_count = 0;
+        for (Unit* u : units) {
+            if (!u || !u->in_registry() || u->destroyed()) continue;
+            const Navigator& nav = u->navigator();
+            if ((nav.moho_active() || nav.has_spline()) && steers_moho(*u)) ++moho_count;
+        }
+        if (moho_count >= 128) {
+            steer_grid.build(sim.entity_registry().collision_cells());
+            grid_ptr = &steer_grid;
+        }
+        if (grid_ptr && WorkerPool::instance().workers() > 0) {
+            unit_to_slot.assign(units.size(), -1);
+            size_t job_count = 0;
+            for (size_t i = 0; i < units.size(); ++i) {
+                Unit* u = units[i];
+                if (!u || !u->in_registry() || u->destroyed()) continue;
+                const Navigator& nav = u->navigator();
+                if (!(nav.moho_active() || nav.has_spline()) || !steers_moho(*u)) continue;
+                const path::PathType mode =
+                    nav.through_target() ? path::PathType::TopSpeed : path::PathType::Normal;
+                const Vector3* dest = nav.steer_destination();
+                bool need_job = false;
+                bool has_spline_plan = false;
+                bool carry_on = false;
+                bool want_stop_cands = false;
+                Vector3 plan_dest{};
+                size_t existing_nodes = 0;
+
+                const bool wp_refresh =
+                    nav.waypoint_refresh() && nav.waypoint() && !Navigator::unit_at(*u, *nav.waypoint());
+                if (u->pushed()) {
+                    const Vector3& v = u->motion_velocity();
+                    const bool settling =
+                        (u->max_speed() * 0.01f > std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z)) &&
+                        u->in_state_transition() && dest != nullptr;
+                    const bool will_stop = nav.has_spline() && !nav.spline().empty();
+                    if (settling) {
+                        need_job = true;
+                        has_spline_plan = true;
+                        carry_on = false;
+                        plan_dest = *dest;
+                        want_stop_cands = will_stop;
+                    } else if (wp_refresh) {
+                        need_job = true;
+                        has_spline_plan = true;
+                        carry_on = false;
+                        plan_dest = *nav.waypoint();
+                        want_stop_cands = will_stop;
+                    } else if (will_stop) {
+                        need_job = true;
+                        has_spline_plan = false;
+                        existing_nodes = 0; // matches steer_stop_impl() after nav.spline_stop()
+                    }
+                } else if (nav.has_spline() && nav.spline().at_end()) {
+                    if (dest && !Navigator::unit_at(*u, *dest)) {
+                        need_job = true;
+                        has_spline_plan = true;
+                        carry_on = true;
+                        plan_dest = *dest;
+                    } else if (wp_refresh) {
+                        need_job = true;
+                        has_spline_plan = true;
+                        carry_on = false;
+                        plan_dest = *nav.waypoint();
+                        want_stop_cands = !nav.spline().empty();
+                    } else if (!nav.spline().empty()) {
+                        need_job = true;
+                        has_spline_plan = false;
+                        existing_nodes = 0;
+                    }
+                } else if (wp_refresh) {
+                    need_job = true;
+                    has_spline_plan = true;
+                    carry_on = false;
+                    plan_dest = *nav.waypoint();
+                } else if (nav.collision().type == 1 && now >= nav.collision().tick) {
+                    if (nav.has_spline() && !nav.spline().empty()) {
+                        need_job = true;
+                        has_spline_plan = false;
+                        existing_nodes = nav.spline().nodes().size();
+                    } else if (dest) {
+                        need_job = true;
+                        has_spline_plan = true;
+                        carry_on = false;
+                        plan_dest = *dest;
+                    }
+                } else if (nav.has_spline() && !nav.spline().empty() &&
+                           grid_ptr->cell_crowded(u->position())) {
+                    // Crowded spline unit may receive a tick==now collision from an earlier
+                    // unit during this army's pass; pre-gather its candidates in parallel.
+                    need_job = true;
+                    has_spline_plan = false;
+                    existing_nodes = nav.spline().nodes().size();
+                }
+                if (!need_job) continue;
+
+                if (job_count >= pre_slots.size()) pre_slots.emplace_back();
+                PreSteerSlot& s = pre_slots[job_count];
+                s.owner = u;
+                s.has_spline_plan = has_spline_plan;
+                s.has_spline = false;
+                s.carry_on = carry_on;
+                s.want_stop_cands = want_stop_cands;
+                s.has_stop_cands = false;
+                s.type = mode;
+                s.dest = plan_dest;
+                s.has_cands = false;
+                s.radius = 0.0f;
+                s.stop_radius = 0.0f;
+                s.existing_nodes = existing_nodes;
+                s.cands.clear();
+                s.stop_cands.clear();
+                unit_to_slot[i] = static_cast<i32>(job_count);
+                ++job_count;
+            }
+            if (job_count >= 16) {
+                PROFILE_ZONE("Steer::par_prepass");
+                use_pre = true;
+                if (const map::Terrain* t = sim.terrain()) {
+                    (void)t->cell_caps_lut();
+                }
+                PreSteerSlot* const slots_ptr = pre_slots.data();
+                const SteerGrid* const g_ptr = grid_ptr;
+                WorkerPool::instance().parallel_for(job_count, 8, [&](size_t lo, size_t hi) {
+                    for (size_t k = lo; k < hi; ++k) {
+                        PreSteerSlot& s = slots_ptr[k];
+                        Unit& owner = *s.owner;
+                        size_t nodes_n = s.existing_nodes;
+                        if (s.has_spline_plan) {
+                            s.spline = owner.navigator().compute_spline_readonly(
+                                owner, s.dest, s.type, s.carry_on);
+                            s.has_spline = true;
+                            nodes_n = s.spline.nodes().size();
+                        }
+                        if (owner.layer() == "Sub") continue;
+                        const f32 top = owner.max_speed();
+                        const f32 a = owner.drive().max_accel;
+                        const f32 base_r =
+                            (a > 0 ? top * top / (a * 2.0f) : 0.0f) + larger_size(owner);
+                        const f32 radius = static_cast<f32>(nodes_n) * top * kTick + base_r;
+                        s.radius = radius;
+                        const OwnerIgnoreCtx owner_ctx = OwnerIgnoreCtx::make(owner);
+                        const OwnerRankCtx owner_rank = OwnerRankCtx::make(owner);
+                        g_ptr->for_each_meeting_sphere(
+                            owner.position(), radius, owner_ctx,
+                            [&](const SteerEntry& e, u32 entry_idx) {
+                                const bool is_def = (e.army == owner_ctx.army &&
+                                                     !outranks_entry(e, owner_rank));
+                                s.cands.push_back(entry_idx |
+                                                  (is_def ? PreSteerSlot::kDeferredBit : 0u));
+                            });
+                        s.has_cands = true;
+                        if (s.want_stop_cands && base_r != radius) {
+                            s.stop_radius = base_r;
+                            g_ptr->for_each_meeting_sphere(
+                                owner.position(), base_r, owner_ctx,
+                                [&](const SteerEntry& e, u32 entry_idx) {
+                                    const bool is_def = (e.army == owner_ctx.army &&
+                                                         !outranks_entry(e, owner_rank));
+                                    s.stop_cands.push_back(entry_idx |
+                                                           (is_def ? PreSteerSlot::kDeferredBit : 0u));
+                                });
+                            s.has_stop_cands = true;
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    for (size_t i = 0; i < units.size(); ++i) {
+        Unit* u = units[i];
+        if (!u || !u->in_registry() || u->destroyed()) continue;
+        PreSteerSlot* pre = (use_pre && unit_to_slot[i] >= 0) ? &pre_slots[unit_to_slot[i]] : nullptr;
+        steer_one_unit(sim, *u, now, cache, pre, grid_ptr);
+    }
+}
+
 void steer_units(SimState& sim, const std::vector<EntityId>& ids) {
     const i32 now = static_cast<i32>(sim.tick_count());
     PathCache cache;
     for (const EntityId id : ids) {
         Entity* e = sim.entity_registry().find(id);
         if (!e || e->destroyed() || !e->is_unit()) continue;
-        auto& u = static_cast<Unit&>(*e);
-        Navigator& nav = u.navigator();
-        if (sim.moho_pathing() && (nav.moho_active() || nav.has_spline())) {
-            if (steers_moho(u)) {
-                steer_moho(sim, u);
-            }
-            continue;
-        }
-        // Moho's steering ticks every unit, a still one too (CAiSteeringImpl::OnTick): one
-        // pushed settles once slower than a hundredth of its top speed a tick
-        // (ProcessSplineMovement), and meets what it runs into again.
-        const bool pushed = sim.moho_pathing() && steers(u) && u.pushed();
-        if (pushed) {
-            const Vector3& v = u.motion_velocity();
-            if (u.max_speed() * 0.01f > std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z)) {
-                u.set_pushed(false);
-                u.set_in_state_transition(false);
-            }
-        }
-        if (sim.moho_pathing() && steers_moho(u)) {
-            pause_steering(sim, u, path::PathType::Normal);
-        }
-        if (pushed) {
-            continue;
-        }
-        if (!steers(u) || !nav.is_moving() || nav.holding() || nav.sidestepping()) continue;
-        if (nav.has_collision() && now >= nav.collision().tick) resolve(sim, u, now, cache);
-        else if (now >= nav.next_check()) check(sim, u, now, cache);
+        steer_one_unit(sim, static_cast<Unit&>(*e), now, cache);
     }
 }
 
@@ -1352,15 +2187,7 @@ void note_platform_candidates(SimState& sim, Unit& owner) {
 }
 
 void steer_stop(SimState& sim, Unit& u) {
-    Navigator& nav = u.navigator();
-    if (nav.has_spline()) {
-        const bool remaining = !nav.spline().empty();
-        nav.spline_stop();
-        if (remaining) {
-            check_moho(sim, u);
-        }
-    }
-    u.stop_motion(nav.through_target());
+    steer_stop_impl(sim, u, nullptr, nullptr);
 }
 
 void steer_no_waypoints(SimState& sim, Unit& u) {

@@ -883,6 +883,8 @@ void StateIO::load(StateReader& r, SimState& sim) {
             src.radius = r.f32v();
             src.enabled = r.b();
         }
+        // Transient sync_intel() caches (dirty, cached_wanted, painted_hint) stay default-initialized
+        // and are rebuilt lazily on the next sync_intel() pass.
     }
     if (!load_id_pool(r, sim.sim_command_ids_)) {
         return r.fail("the sim's order id pool");

@@ -1,6 +1,7 @@
 #include "lua/category_utils.hpp"
 
 #include "sim/blueprint_categories.hpp"
+#include "sim/category_expr.hpp"
 #include "sim/lua_keys.hpp"
 
 extern "C" {
@@ -265,6 +266,39 @@ int compile_node(CategoryMatcher::Compiled& out, lua_State* L, int idx, int dept
     return self;
 }
 
+int compile_expr_node(CategoryMatcher::Compiled& out, const sim::CategoryExpr& expr) {
+    using Kind = CategoryMatcher::Compiled::Kind;
+    using Op = sim::CategoryExpr::Op;
+    switch (expr.op()) {
+    case Op::None: return out.add(Kind::Never);
+    case Op::All: return out.add(Kind::AllUnits, "ALLPROJECTILES");
+    case Op::Name: return out.add(Kind::Name, expr.category_name());
+    case Op::Union:
+    case Op::Intersection:
+    case Op::Difference: {
+        const Kind k = expr.op() == Op::Union          ? Kind::Union
+                       : expr.op() == Op::Intersection ? Kind::Intersection
+                                                       : Kind::Difference;
+        const int self = out.add(k);
+        const auto& ops = expr.operands();
+        const int left = ops.size() > 0 ? compile_expr_node(out, ops[0]) : out.add(Kind::Never);
+        const int right = ops.size() > 1 ? compile_expr_node(out, ops[1]) : out.add(Kind::Never);
+        out.nodes[static_cast<size_t>(self)].left = left;
+        out.nodes[static_cast<size_t>(self)].right = right;
+        return self;
+    }
+    }
+    return out.add(Kind::Never);
+}
+
+std::shared_ptr<const CategoryMatcher::Compiled>
+compile_from_expr(const sim::CategoryExpr& expr) {
+    auto compiled = std::make_shared<CategoryMatcher::Compiled>();
+    compiled->resolved_cat_count = sim::CategoryIds::count();
+    compiled->root = compile_expr_node(*compiled, expr);
+    return compiled;
+}
+
 std::shared_ptr<const CategoryMatcher::Compiled>
 compile_fresh(lua_State* L, int idx, const void* expected_mt, bool& all_category_mt) {
     auto compiled = std::make_shared<CategoryMatcher::Compiled>();
@@ -312,6 +346,14 @@ void invalidate_category_matcher_cache(lua_State* L) {
     cache->cat_write_epoch = current_cat_write_epoch(L);
 }
 
+bool is_category_userdata(lua_State* L, int idx) {
+    return sim::category_userdata_at(L, idx) != nullptr;
+}
+
+bool is_category_arg(lua_State* L, int idx) {
+    return sim::category_userdata_at(L, idx) != nullptr || lua_istable(L, idx);
+}
+
 CategoryMatcher::CategoryMatcher(lua_State* L, int cat_idx) {
     if (cat_idx < 0 && cat_idx > LUA_REGISTRYINDEX) cat_idx = lua_gettop(L) + cat_idx + 1;
 
@@ -327,6 +369,44 @@ CategoryMatcher::CategoryMatcher(lua_State* L, int cat_idx) {
             }
         }
     }
+
+    if (const auto* ud = sim::category_userdata_at(L, cat_idx)) {
+        if (cache) {
+            const u64 gc_ep = current_gc_epoch(L);
+            const u64 cw_ep = current_cat_write_epoch(L);
+            if (cw_ep != cache->cat_write_epoch) {
+                cache->category_mt_ptr = lookup_registry_category_mt(L);
+                cache->clear_entries();
+                cache->gc_epoch = gc_ep;
+                cache->cat_write_epoch = cw_ep;
+            } else if (gc_ep != cache->gc_epoch || cache->entries.size() > 4096) {
+                cache->clear_entries();
+                cache->gc_epoch = gc_ep;
+            }
+            const void* ptr = ud;
+            const size_t fidx = StateCategoryCache::fast_slot(ptr);
+            auto& fslot = cache->fast[fidx];
+            if (fslot.ptr == ptr && fslot.compiled != nullptr) {
+                ptr_ = fslot.compiled;
+                return;
+            }
+            if (const auto it = cache->entries.find(ptr); it != cache->entries.end()) {
+                fslot = {ptr, it->second.get()};
+                ptr_ = it->second.get();
+                return;
+            }
+            auto compiled = compile_from_expr(sim::decode_category_userdata(*ud));
+            const Compiled* raw = compiled.get();
+            cache->entries.emplace(ptr, std::move(compiled));
+            fslot = {ptr, raw};
+            ptr_ = raw;
+            return;
+        }
+        owned_ = compile_from_expr(sim::decode_category_userdata(*ud));
+        ptr_ = owned_.get();
+        return;
+    }
+
     if (cache) {
         const void* ptr = lua_category_table_ptr(L, cat_idx);
         if (ptr) {

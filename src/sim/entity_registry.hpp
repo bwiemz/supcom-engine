@@ -397,6 +397,22 @@ public:
             if (Entity* e = order_[i].entity) fn(*e);
     }
 
+    /// Thread-safe read-only walk over live entities in id order (does not touch
+    /// `walking_`). Safe to call concurrently from worker threads during read-only
+    /// phases such as `SimState::checksum_parts()`.
+    template <typename F> void for_each_readonly(F&& fn) const {
+        const size_t n = order_.size();
+        for (size_t i = 0; i < n; ++i)
+            if (const Entity* e = order_[i].entity) fn(*e);
+    }
+
+    /// Thread-safe read-only walk over live units in id order.
+    template <typename F> void for_each_unit_readonly(F&& fn) const {
+        const size_t n = unit_order_.size();
+        for (size_t i = 0; i < n; ++i)
+            if (const Entity* e = unit_order_[i].entity) fn(*e);
+    }
+
     /// Iterate the units alone, in id order, with for_each's guarantees. Most
     /// of a map's entities are props, which every per-tick unit walk (economy,
     /// intel, the AI's queries) would otherwise step over.

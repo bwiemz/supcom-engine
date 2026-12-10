@@ -225,7 +225,7 @@ int uu_IsInCategory(lua_State* L) {
         sim::collect_blueprint_categories(L, lua_gettop(L), categories);
         lua_pop(L, 1);
         if (lua_type(L, 2) == LUA_TSTRING) in = categories.count(lua_tostring(L, 2)) > 0;
-        else if (lua_istable(L, 2)) in = unit_matches_category(L, 2, categories);
+        else if (is_category_arg(L, 2)) in = unit_matches_category(L, 2, categories);
     }
     lua_pushboolean(L, in ? 1 : 0);
     return 1;

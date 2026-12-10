@@ -83,6 +83,7 @@ std::optional<DDSTexture> parse_dds(const std::vector<char>& file_data) {
     u32 bytes_per_block = 0;
     bool compressed = false;
     bool alpha_only = false;
+    bool expand_24bpp = false;
 
     if (pf_flags & DDPF_FOURCC) {
         compressed = true;
@@ -123,10 +124,17 @@ std::optional<DDSTexture> parse_dds(const std::vector<char>& file_data) {
             }
             bytes_per_block = 4; // bytes per pixel
         } else if (bpp == 24) {
-            // 24-bit RGB — we'll need to expand to RGBA during upload
-            // For now, treat as unsupported and handle it later
-            spdlog::debug("DDS: 24-bit RGB not yet supported");
-            return std::nullopt;
+            // 24-bit uncompressed RGB/BGR (e.g. custom map normal maps): expand to
+            // 32-bit BGRA/RGBA with alpha = 255 since Vulkan lacks 24-bit R8G8B8 formats.
+            u32 r_mask = read_u32(raw, OFF_RBITMASK);
+            u32 b_mask = read_u32(raw, OFF_BBITMASK);
+            expand_24bpp = true;
+            if (r_mask == 0x00FF0000 && b_mask == 0x000000FF) {
+                format = VK_FORMAT_B8G8R8A8_UNORM;
+            } else {
+                format = VK_FORMAT_R8G8B8A8_UNORM;
+            }
+            bytes_per_block = 3; // source bytes per pixel
         } else if (bpp == 8) {
             format = VK_FORMAT_R8_UNORM;
             bytes_per_block = 1;
@@ -178,6 +186,24 @@ std::optional<DDSTexture> parse_dds(const std::vector<char>& file_data) {
     tex.alpha_only = alpha_only;
     tex.mips.reserve(static_cast<size_t>(mip_count) * tex.faces);
 
+    if (expand_24bpp) {
+        u64 total_rgba_bytes = 0;
+        for (u32 face = 0; face < tex.faces; ++face) {
+            u32 mw = width;
+            u32 mh = height;
+            for (u32 i = 0; i < mip_count; ++i) {
+                total_rgba_bytes += static_cast<u64>(mw) * mh * 4;
+                mw = std::max(1u, mw / 2);
+                mh = std::max(1u, mh / 2);
+            }
+        }
+        if (total_rgba_bytes > 512ULL * 1024 * 1024) {
+            spdlog::debug("DDS: 24bpp expanded size {} exceeds limit", total_rgba_bytes);
+            return std::nullopt;
+        }
+        tex.owned_pixels.reserve(static_cast<size_t>(total_rgba_bytes));
+    }
+
     size_t offset = HEADER_SIZE;
     for (u32 face = 0; face < tex.faces; ++face) {
         u32 mw = width;
@@ -206,10 +232,26 @@ std::optional<DDSTexture> parse_dds(const std::vector<char>& file_data) {
             }
 
             DDSMipLevel level;
-            level.data = raw + offset;
             level.width = mw;
             level.height = mh;
-            level.size = static_cast<u32>(mip_size); // < 4 GiB: it fit the file
+            if (expand_24bpp) {
+                const size_t pixels = static_cast<size_t>(mw) * mh;
+                const size_t dst_off = tex.owned_pixels.size();
+                tex.owned_pixels.resize(dst_off + pixels * 4);
+                const char* src = raw + offset;
+                char* dst = tex.owned_pixels.data() + dst_off;
+                for (size_t p = 0; p < pixels; ++p) {
+                    dst[p * 4 + 0] = src[p * 3 + 0];
+                    dst[p * 4 + 1] = src[p * 3 + 1];
+                    dst[p * 4 + 2] = src[p * 3 + 2];
+                    dst[p * 4 + 3] = static_cast<char>(0xFF);
+                }
+                level.data = tex.owned_pixels.data() + dst_off;
+                level.size = static_cast<u32>(pixels * 4);
+            } else {
+                level.data = raw + offset;
+                level.size = static_cast<u32>(mip_size); // < 4 GiB: it fit the file
+            }
             tex.mips.push_back(level);
 
             offset += static_cast<size_t>(mip_size);

@@ -638,7 +638,7 @@ static int platoon_FindClosestUnit(lua_State* L) {
     if (alliance < 0) return luaL_error(L, "Invalid enum value %s", ally_status);
     // arg 4 = isUnit (boolean, ignored — we only have units)
     // arg 5 = category (Lua table)
-    int cat_idx = lua_istable(L, 5) ? 5 : 0;
+    int cat_idx = is_category_arg(L, 5) ? 5 : 0;
     const std::optional<osc::lua::CategoryMatcher> category =
         cat_idx > 0 ? std::optional<osc::lua::CategoryMatcher>(std::in_place, L, cat_idx)
                     : std::nullopt;
@@ -839,7 +839,7 @@ static int platoon_UseFerryBeacon(lua_State* L) {
     auto* platoon = check_platoon(L);
     auto* sim = get_sim(L);
     auto* beacon = check_entity(L, 3);
-    if (!platoon || !sim || !lua_istable(L, 2) || !beacon || beacon->destroyed() ||
+    if (!platoon || !sim || !is_category_arg(L, 2) || !beacon || beacon->destroyed() ||
         !beacon->is_unit())
         return 0;
     const CategoryMatcher category(L, 2);
@@ -870,7 +870,7 @@ static int platoon_CalculatePlatoonThreat(lua_State* L) {
     }
 
     const char* threat_type = lua_isstring(L, 2) ? lua_tostring(L, 2) : "Overall";
-    int cat_idx = lua_istable(L, 3) ? 3 : 0;
+    int cat_idx = is_category_arg(L, 3) ? 3 : 0;
     const std::optional<osc::lua::CategoryMatcher> category =
         cat_idx > 0 ? std::optional<osc::lua::CategoryMatcher>(std::in_place, L, cat_idx)
                     : std::nullopt;
@@ -901,7 +901,7 @@ static int platoon_CalculatePlatoonThreatAroundPosition(lua_State* L) {
     }
 
     const char* threat_type = lua_isstring(L, 2) ? lua_tostring(L, 2) : "Overall";
-    int cat_idx = lua_istable(L, 3) ? 3 : 0;
+    int cat_idx = is_category_arg(L, 3) ? 3 : 0;
     const std::optional<osc::lua::CategoryMatcher> category =
         cat_idx > 0 ? std::optional<osc::lua::CategoryMatcher>(std::in_place, L, cat_idx)
                     : std::nullopt;
@@ -1260,7 +1260,7 @@ static int platoon_FormPlatoon(lua_State* L) {
         lua_pop(L, 1);
     }
 
-    spdlog::info("FormPlatoon: id={} army={} plan='{}' units={}",
+    spdlog::debug("FormPlatoon: id={} army={} plan='{}' units={}",
                  new_platoon->platoon_id(), brain->index(), plan,
                  new_platoon->unit_ids().size());
 

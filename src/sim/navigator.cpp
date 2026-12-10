@@ -732,6 +732,23 @@ void Navigator::spline_generate(const Unit& unit, const Vector3& to, path::PathT
     has_spline_ = true;
 }
 
+path::Spline Navigator::compute_spline_readonly(const Unit& unit, const Vector3& to,
+                                                path::PathType type, bool carry_on) const {
+    path::Spline out = carry_on ? spline_ : path::Spline{};
+    NavigatorSplineCtx ctx;
+    path::SplineWorld world;
+    make_spline_world(ctx, world, sim_, unit, true);
+    out.generate(spline_unit(unit), spline_pose(unit), to, type, carry_on, unit_at(unit, to),
+                 world);
+    return out;
+}
+
+void Navigator::adopt_spline(path::Spline&& s) {
+    collision_ = {};
+    spline_ = std::move(s);
+    has_spline_ = true;
+}
+
 void Navigator::spline_brake(const Unit& unit, int mode) {
     collision_ = {};
     NavigatorSplineCtx ctx;

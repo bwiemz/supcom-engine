@@ -1433,39 +1433,47 @@ static int l_GetTerrainTypeOffset(lua_State* L) {
 // ====================================================================
 
 // Category metatable — supports __add (union), __sub (difference),
-// __mul (intersection) for combining categories into compound trees.
-static int category_compound(lua_State* L, const char* op) {
-    osc_createtable(L, 0, 3);
-    sim::push_key(L, sim::LuaKey::Op);
-    lua_pushstring(L, op);
-    lua_rawset(L, -3);
-    sim::push_key(L, sim::LuaKey::Left);
-    lua_pushvalue(L, 1);
-    lua_rawset(L, -3);
-    sim::push_key(L, sim::LuaKey::Right);
-    lua_pushvalue(L, 2);
-    lua_rawset(L, -3);
-    // Apply category metatable so further chaining works
-    lua_pushstring(L, "osc_category_mt");
-    lua_rawget(L, LUA_REGISTRYINDEX);
-    lua_setmetatable(L, -2);
+// __mul (intersection) for combining categories into EntityCategory userdata.
+static int category_compound(lua_State* L, sim::CategoryExpr::Op op) {
+    sim::CategoryExpr left = sim::compile_category(L, 1);
+    sim::CategoryExpr right = sim::compile_category(L, 2);
+    sim::push_category_userdata(L, sim::CategoryExpr::combine(op, std::move(left), std::move(right)));
     evict_cached_category_matcher(L, lua_topointer(L, -1));
     return 1;
 }
 
 static int category_add(lua_State* L) {
-    return category_compound(L, "union");
+    return category_compound(L, sim::CategoryExpr::Op::Union);
 }
 
 static int category_sub(lua_State* L) {
-    return category_compound(L, "difference");
+    return category_compound(L, sim::CategoryExpr::Op::Difference);
 }
 
 static int category_mul(lua_State* L) {
-    return category_compound(L, "intersection");
+    return category_compound(L, sim::CategoryExpr::Op::Intersection);
 }
 
 static int category_tostring(lua_State* L) {
+    if (const auto* hdr = sim::category_userdata_at(L, 1)) {
+        if (hdr->payload_size >= 1) {
+            const u8* p = hdr->payload();
+            const auto op = static_cast<sim::CategoryExpr::Op>(p[0]);
+            if (op == sim::CategoryExpr::Op::Name && hdr->payload_size >= 3) {
+                const u16 len = static_cast<u16>(p[1] | (static_cast<u16>(p[2]) << 8u));
+                if (3u + len <= hdr->payload_size) {
+                    lua_pushlstring(L, reinterpret_cast<const char*>(p + 3), len);
+                    return 1;
+                }
+            }
+            if (op == sim::CategoryExpr::Op::All) {
+                lua_pushstring(L, "ALLUNITS");
+                return 1;
+            }
+        }
+        lua_pushstring(L, "EntityCategory");
+        return 1;
+    }
     if (lua_istable(L, 1)) {
         sim::rawget_key(L, 1, sim::LuaKey::Name);
         if (lua_isstring(L, -1)) return 1;
@@ -1475,7 +1483,7 @@ static int category_tostring(lua_State* L) {
     return 1;
 }
 
-// categories.__index: lazy-create category objects on demand
+// categories.__index: lazy-create EntityCategory userdata on demand
 static int categories_index(lua_State* L) {
     const char* name = lua_tostring(L, 2);
     if (!name) {
@@ -1483,16 +1491,7 @@ static int categories_index(lua_State* L) {
         return 1;
     }
 
-    // Create a category object table
-    osc_createtable(L, 0, 1);
-    sim::push_key(L, sim::LuaKey::Name);
-    lua_pushstring(L, name);
-    lua_rawset(L, -3);
-
-    // Set category metatable (with __add, __sub, __tostring)
-    lua_pushstring(L, "osc_category_mt");
-    lua_rawget(L, LUA_REGISTRYINDEX);
-    lua_setmetatable(L, -2);
+    sim::push_category_userdata(L, sim::CategoryExpr::name(name));
     evict_cached_category_matcher(L, lua_topointer(L, -1));
 
     // Cache it in the categories table
@@ -2930,9 +2929,10 @@ static sim::IEffect* make_decal_effect(sim::SimState& sim, sim::EffectType type,
     fx->set_created_tick(sim.tick_count());
     if (spec.remove_tick != 0)
         fx->set_ends_at(static_cast<f64>(spec.remove_tick) * sim::SimState::SECONDS_PER_TICK);
-    fx->set_seen_by(sim.decal_sight(spec));
+    const u32 seen = sim.decal_sight(spec);
+    fx->set_seen_by(seen);
     fx->set_decal(reg.alloc_decal_spec(spec));
-    sim.track_decal(fx->id());
+    sim.track_decal_if_unsettled(fx->id(), spec, seen);
     return fx;
 }
 
@@ -3610,7 +3610,7 @@ static std::optional<bool> category_test(lua_State* L, int idx,
 
 // EntityCategoryCount(category, units_table) -> number
 static int l_EntityCategoryCount(lua_State* L) {
-    if (!lua_istable(L, 1) || !lua_istable(L, 2)) {
+    if (!osc::lua::is_category_arg(L, 1) || !lua_istable(L, 2)) {
         lua_pushnumber(L, 0);
         return 1;
     }
@@ -3634,8 +3634,8 @@ static int l_GetUnitBlueprintByName(lua_State* L) {
 
 // EntityCategoryContains(category, entity or blueprint id) -> bool
 static int l_EntityCategoryContains(lua_State* L) {
-    const bool match =
-        lua_istable(L, 1) && category_test(L, 2, osc::lua::CategoryMatcher(L, 1)).value_or(false);
+    const bool match = osc::lua::is_category_arg(L, 1) &&
+                       category_test(L, 2, osc::lua::CategoryMatcher(L, 1)).value_or(false);
     lua_pushboolean(L, match ? 1 : 0);
     return 1;
 }
@@ -3649,7 +3649,7 @@ static int category_filter(lua_State* L, bool keep_matches) {
     int result = lua_gettop(L);
     int out_idx = 1;
 
-    if (!lua_istable(L, 1) || !lua_istable(L, 2)) return 1;
+    if (!osc::lua::is_category_arg(L, 1) || !lua_istable(L, 2)) return 1;
 
     const osc::lua::CategoryMatcher category(L, 1);
     for (int i = 1; ; i++) {
@@ -3686,7 +3686,7 @@ static int l_EntityCategoryEmpty(lua_State* L) {
     if (lua_gettop(L) != 1) {
         return arg_count_error(L, "Test for an empty category", 1, lua_gettop(L));
     }
-    if (!lua_istable(L, 1)) {
+    if (!osc::lua::is_category_arg(L, 1)) {
         return arg_type_error(L, 1, "EntityCategory");
     }
     auto* store = LuaState::get_blueprint_store(L);
@@ -3706,7 +3706,8 @@ static int l_EntityCategoryEmpty(lua_State* L) {
 static int l_EntityCategoryGetUnitList(lua_State* L) {
     auto* sim = get_sim(L);
     auto* store = sim ? sim->blueprint_store() : nullptr;
-    const auto* index = lua_istable(L, 1) ? sim::get_blueprint_category_index(L, store) : nullptr;
+    const auto* index =
+        osc::lua::is_category_arg(L, 1) ? sim::get_blueprint_category_index(L, store) : nullptr;
     if (!index) {
         lua_newtable(L);
         return 1;
@@ -3768,42 +3769,28 @@ static void restrict_army_builds(lua_State* L, bool restrict) {
     });
 }
 
-// Helper: create a simple category table with __name and metatable
+// Helper: create a simple EntityCategory userdata
 static void push_simple_category(lua_State* L, const char* name) {
-    osc_createtable(L, 0, 1);
-    sim::push_key(L, sim::LuaKey::Name);
-    lua_pushstring(L, name);
-    lua_rawset(L, -3);
-    lua_pushstring(L, "osc_category_mt");
-    lua_rawget(L, LUA_REGISTRYINDEX);
-    lua_setmetatable(L, -2);
+    sim::push_category_userdata(L, sim::CategoryExpr::name(name));
     evict_cached_category_matcher(L, lua_topointer(L, -1));
 }
 
 /// A category that matches nothing (a parse that named no known word)
 static void push_empty_category(lua_State* L) {
-    lua_newtable(L);
-    lua_pushstring(L, "osc_category_mt");
-    lua_rawget(L, LUA_REGISTRYINDEX);
-    lua_setmetatable(L, -2);
+    sim::push_category_userdata(L, sim::CategoryExpr{});
     evict_cached_category_matcher(L, lua_topointer(L, -1));
 }
 
 /// The two categories on top of the stack combined by `op`, in their place
 static void combine_categories(lua_State* L, const char* op) {
-    osc_createtable(L, 0, 3);
-    sim::push_key(L, sim::LuaKey::Op);
-    lua_pushstring(L, op);
-    lua_rawset(L, -3);
-    sim::push_key(L, sim::LuaKey::Left);
-    lua_pushvalue(L, -4);
-    lua_rawset(L, -3);
-    sim::push_key(L, sim::LuaKey::Right);
-    lua_pushvalue(L, -3);
-    lua_rawset(L, -3);
-    lua_pushstring(L, "osc_category_mt");
-    lua_rawget(L, LUA_REGISTRYINDEX);
-    lua_setmetatable(L, -2);
+    const sim::CategoryExpr::Op kind =
+        std::string_view(op) == "union"          ? sim::CategoryExpr::Op::Union
+        : std::string_view(op) == "intersection" ? sim::CategoryExpr::Op::Intersection
+        : std::string_view(op) == "difference"   ? sim::CategoryExpr::Op::Difference
+                                                 : sim::CategoryExpr::Op::None;
+    sim::CategoryExpr left = sim::compile_category(L, -2);
+    sim::CategoryExpr right = sim::compile_category(L, -1);
+    sim::push_category_userdata(L, sim::CategoryExpr::combine(kind, std::move(left), std::move(right)));
     evict_cached_category_matcher(L, lua_topointer(L, -1));
     lua_replace(L, -3); // the node where the left one was
     lua_pop(L, 1);      // and the right one gone
@@ -3875,7 +3862,7 @@ static int l_ParseEntityCategory(lua_State* L) {
     const int cache = lua_gettop(L);
     lua_pushstring(L, raw);
     lua_rawget(L, cache);
-    if (lua_istable(L, -1)) return 1;
+    if (osc::lua::is_category_arg(L, -1)) return 1;
     lua_pop(L, 1);
 
     push_category_words(L);
@@ -6032,7 +6019,7 @@ static int l_CreateShield(lua_State* L) {
     // Store shield entity ID on owner unit for O(1) lookup
     owner->set_shield_entity_id(id);
 
-    spdlog::info("_c_CreateShield: entity #{} for owner #{} (army {}), size={:.1f}, maxHP={:.0f}",
+    spdlog::debug("_c_CreateShield: entity #{} for owner #{} (army {}), size={:.1f}, maxHP={:.0f}",
                  id, owner->entity_id(), owner->army(), size, max_hp);
 
     // NOTE: Do NOT call OnCreate from here! Entity.__post_init (inherited by Shield)
@@ -6201,7 +6188,7 @@ static int l_IssueTransportUnload(lua_State* L) {
 // With no such cargo aboard, no order is given.
 static int l_IssueTransportUnloadSpecific(lua_State* L) {
     auto* sim = get_sim(L);
-    if (!sim || !lua_istable(L, 2)) return 0;
+    if (!sim || !osc::lua::is_category_arg(L, 2)) return 0;
     sim::UnitCommand cmd;
     cmd.type = sim::CommandType::TransportUnload;
     cmd.target_pos = extract_position(L, 3);
