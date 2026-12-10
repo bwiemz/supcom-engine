@@ -231,3 +231,40 @@ TEST_CASE("Live command refcount drops dying units, keeps rally orders, and stor
     CHECK(w.sim.entity_registry().storage_units().empty());
     CHECK(w.sim.get_army(0)->economy().mass.max_storage == 0.0f);
 }
+
+TEST_CASE(
+    "Event-driven command GC releases cleared, rally-dropped, and orphan commands identically",
+    "[command_ids]") {
+    World w;
+    Unit& f = w.factory(0.0f);
+    Unit& u = w.walker(10.0f);
+    REQUIRE(f.rally_orders().size() == 1);
+    const osc::u32 rally_id = f.rally_orders().front().command_id;
+
+    // First tick runs the initial full scan and populates prev_rally_held_; subsequent ticks
+    // exercise the event-driven fast path.
+    w.ticks(1);
+
+    // 1. Cleared queue command is released via EntityRegistry::released_command_ids_.
+    const osc::u32 move_id = w.move(u);
+    REQUIRE(move_id != rally_id);
+    w.ticks(1);
+    u.clear_commands();
+    w.ticks(static_cast<int>(IdPool::kHeldUpdates));
+    CHECK(w.move(u) == move_id);
+    u.clear_commands();
+    w.ticks(static_cast<int>(IdPool::kHeldUpdates));
+
+    // 2. Dropped factory rally order is detected via the prev_rally_held_ diff.
+    f.clear_rally_orders();
+    w.ticks(static_cast<int>(IdPool::kHeldUpdates));
+    CHECK(w.move(u) == rally_id);
+    u.clear_commands();
+    w.ticks(static_cast<int>(IdPool::kHeldUpdates));
+
+    // 3. Command created and dropped within the same tick is caught via pending_command_checks_.
+    const osc::u32 same_tick_id = w.move(u);
+    u.clear_commands();
+    w.ticks(static_cast<int>(IdPool::kHeldUpdates));
+    CHECK(w.move(u) == same_tick_id);
+}

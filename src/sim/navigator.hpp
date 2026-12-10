@@ -144,8 +144,16 @@ public:
     };
     const Collision& collision() const { return collision_; }
     bool has_collision() const { return static_cast<bool>(collision_.other); }
-    void set_collision(const Collision& c) { collision_ = c; }
-    void clear_collision() { collision_ = {}; }
+    void set_collision(const Collision& c) {
+        collision_ = c;
+        steer_epoch_ += 2;
+    }
+    void clear_collision() {
+        collision_ = {};
+        steer_epoch_ += 2;
+    }
+    u32 steer_epoch() const { return steer_epoch_; }
+    u32 spline_epoch() const { return spline_epoch_; }
     /// The tick its next check is due (0: now). A new path is checked at
     /// once, then again as the path ahead runs out.
     i32 next_check() const { return next_check_; }
@@ -297,6 +305,8 @@ private:
     i32 next_check_ = 0;
     int hold_ticks_ = 0; ///< stopping, then this many ticks still
     int suppressed_requests_ = 0;
+    u32 steer_epoch_ = 0; ///< transient mutation epoch (spline + collision) for parallel check_moho
+    u32 spline_epoch_ = 0; ///< transient mutation epoch (spline only) for parallel check_moho
 
     // 1-byte flags/enums packed contiguously at the tail.
     Status status_ = Status::Idle;

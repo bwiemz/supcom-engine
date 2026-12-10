@@ -811,7 +811,9 @@ void SimState::run_deletion_queue() {
 u32 SimState::take_sim_command_id() {
     const u32 serial = sim_command_ids_.take();
     sim_commands_.insert(serial);
-    return 0x80000000u | serial;
+    const u32 id = 0x80000000u | serial;
+    pending_command_checks_.push_back(id);
+    return id;
 }
 
 void SimState::number_command(UnitCommand& command) {
@@ -819,12 +821,16 @@ void SimState::number_command(UnitCommand& command) {
         command.command_id = take_sim_command_id();
     } else if ((command.command_id & 0xFF000000u) != 0x80000000u) {
         player_commands_.insert(command.command_id);
+        pending_command_checks_.push_back(command.command_id);
     }
     command.serial = next_command_serial_++;
 }
 
 void SimState::delete_unheld_commands() {
     if (sim_commands_.empty() && player_commands_.empty()) {
+        pending_command_checks_.clear();
+        prev_rally_held_.clear();
+        entity_registry_.clear_released_command_ids();
         sim_command_ids_.update();
         return;
     }
@@ -850,15 +856,58 @@ void SimState::delete_unheld_commands() {
         return !rally_held_scratch_.empty() &&
                std::binary_search(rally_held_scratch_.begin(), rally_held_scratch_.end(), cmd_id);
     };
-    for (auto it = sim_commands_.begin(); it != sim_commands_.end();) {
-        if (is_held(0x80000000u | *it)) {
-            ++it;
-            continue;
+    if (command_gc_full_scan_ || entity_registry_.live_queue_command_refs_dirty()) {
+        command_gc_full_scan_ = false;
+        pending_command_checks_.clear();
+        entity_registry_.clear_released_command_ids();
+        for (auto it = sim_commands_.begin(); it != sim_commands_.end();) {
+            if (is_held(0x80000000u | *it)) {
+                ++it;
+                continue;
+            }
+            sim_command_ids_.give_back(*it);
+            it = sim_commands_.erase(it);
         }
-        sim_command_ids_.give_back(*it);
-        it = sim_commands_.erase(it);
+        std::erase_if(player_commands_, [&](u32 id) { return !is_held(id); });
+        prev_rally_held_ = rally_held_scratch_;
+        sim_command_ids_.update();
+        return;
     }
-    std::erase_if(player_commands_, [&](u32 id) { return !is_held(id); });
+
+    // Event-driven fast path: only commands created, released from a unit's live queue,
+    // or dropped from factory rally orders since last tick can become unheld.
+    entity_registry_.take_released_command_ids(pending_command_checks_);
+    if (!prev_rally_held_.empty()) {
+        size_t i = 0;
+        size_t j = 0;
+        while (i < prev_rally_held_.size()) {
+            const u32 old_id = prev_rally_held_[i];
+            while (j < rally_held_scratch_.size() && rally_held_scratch_[j] < old_id) ++j;
+            if (j >= rally_held_scratch_.size() || rally_held_scratch_[j] != old_id) {
+                pending_command_checks_.push_back(old_id);
+            }
+            ++i;
+        }
+    }
+    prev_rally_held_ = rally_held_scratch_;
+    if (!pending_command_checks_.empty()) {
+        std::sort(pending_command_checks_.begin(), pending_command_checks_.end());
+        pending_command_checks_.erase(
+            std::unique(pending_command_checks_.begin(), pending_command_checks_.end()),
+            pending_command_checks_.end());
+        for (const u32 cmd_id : pending_command_checks_) {
+            if (is_held(cmd_id)) continue;
+            if ((cmd_id & 0xFF000000u) == 0x80000000u) {
+                const u32 serial = cmd_id & ~0x80000000u;
+                if (sim_commands_.erase(serial) > 0) {
+                    sim_command_ids_.give_back(serial);
+                }
+            } else {
+                player_commands_.erase(cmd_id);
+            }
+        }
+        pending_command_checks_.clear();
+    }
     sim_command_ids_.update();
 }
 

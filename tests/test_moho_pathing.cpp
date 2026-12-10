@@ -1306,3 +1306,52 @@ TEST_CASE("collide_units 4x4 CollisionCells fast path matches collide_units_via_
         REQUIRE(w_fast.sim.compute_sync_checksum() == w_grid.sim.compute_sync_checksum());
     }
 }
+
+TEST_CASE("Parallel Steer::par_prepass narrowphase and cached SteerGrid steer_stop match serial "
+          "bit-for-bit",
+          "[moho_pathing]") {
+    struct PoolRestore {
+        ~PoolRestore() { osc::WorkerPool::instance().set_enabled(true); }
+    } restore;
+
+    const auto run_crossing = [](bool parallel) -> std::vector<osc::u32> {
+        osc::WorkerPool::instance().set_enabled(parallel);
+        World w(true);
+        // Spawn 140 tanks (>= 64 for Steer::par_prepass narrowphase and >= 128 for steer_stop
+        // SteerGrid sharing) in two opposing 7x10 blocks crossing head-on so preferred, deferred,
+        // resolve_moho, and steer_stop paths all execute densely.
+        std::vector<Unit*> units;
+        units.reserve(140);
+        for (int row = 0; row < 7; ++row) {
+            for (int col = 0; col < 10; ++col) {
+                Unit* a = w.make("tank", 20.5f + static_cast<f32>(col) * 3.0f,
+                                 25.5f + static_cast<f32>(row) * 3.0f);
+                World::move(*a, 90.5f - static_cast<f32>(col) * 3.0f,
+                            85.5f - static_cast<f32>(row) * 3.0f);
+                units.push_back(a);
+
+                Unit* b = w.make("tank", 90.5f - static_cast<f32>(col) * 3.0f,
+                                 85.5f - static_cast<f32>(row) * 3.0f);
+                World::move(*b, 20.5f + static_cast<f32>(col) * 3.0f,
+                            25.5f + static_cast<f32>(row) * 3.0f);
+                units.push_back(b);
+            }
+        }
+        REQUIRE(w.sim.entity_registry().count() >= 140);
+        std::vector<osc::u32> checksums;
+        checksums.reserve(60);
+        for (int t = 0; t < 60; ++t) {
+            w.sim.tick();
+            checksums.push_back(w.sim.compute_sync_checksum());
+        }
+        return checksums;
+    };
+
+    const std::vector<osc::u32> par_cs = run_crossing(true);
+    const std::vector<osc::u32> ser_cs = run_crossing(false);
+    REQUIRE(par_cs.size() == ser_cs.size());
+    for (size_t t = 0; t < par_cs.size(); ++t) {
+        INFO("tick " << t);
+        REQUIRE(par_cs[t] == ser_cs[t]);
+    }
+}

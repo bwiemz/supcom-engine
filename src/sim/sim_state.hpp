@@ -1486,6 +1486,10 @@ private:
     IdPool sim_command_ids_;
     std::set<u32> sim_commands_; ///< the serials of the sim's orders still held
     std::set<u32> player_commands_; ///< the ids of the players' orders still held
+    std::vector<u32>
+        pending_command_checks_;       ///< transient: command ids created/released since last GC
+    std::vector<u32> prev_rally_held_; ///< transient: sorted rally command ids from last tick
+    bool command_gc_full_scan_ = true; ///< transient: force full scan once after init/load
     u32 next_command_serial_ = 1;
     u32 issuing_source_ = 0;
     u32 player_commands_issued_ = 0;
