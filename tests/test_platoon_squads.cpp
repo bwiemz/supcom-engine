@@ -343,3 +343,95 @@ TEST_CASE("ArmyBrain::UnitPlatoonIndex handles multi-platoon ownership identical
     CHECK_FALSE(p3->has_unit(eid(77)));
     CHECK(brain.find_unit_platoon(eid(77)) == nullptr);
 }
+
+TEST_CASE("Platoon category queries and template formation accept EntityCategory userdata",
+          "[sim][platoon][category]") {
+    std::vector<osc::u16> heights(65 * 65, 1280);
+    osc::map::Heightmap hm(64, 64, 1.0f / 128.0f, std::move(heights));
+    auto terrain = std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false);
+
+    osc::lua::LuaState state;
+    osc::blueprints::BlueprintStore store{state.raw()};
+    osc::sim::SimState sim{state.raw(), &store};
+    osc::lua::register_moho_bindings(state, sim);
+    osc::lua::register_sim_bindings(state, sim);
+    sim.set_terrain(std::move(terrain));
+    sim.add_army("ARMY_1", "ARMY_1");
+
+    lua_State* L = state.raw();
+    const char* bps[] = {
+        "return {BlueprintId = 'mex1', Categories = {'STRUCTURE', 'MASSEXTRACTION', 'TECH1'},"
+        " Defense = {MaxHealth = 100}, SizeX = 1, SizeY = 1, SizeZ = 1,"
+        " Footprint = {SizeX = 1, SizeZ = 1}, Physics = {MotionType = 'RULEUMT_None'}}",
+        "return {BlueprintId = 'fac1', Categories = {'STRUCTURE', 'FACTORY', 'LAND', 'TECH1'},"
+        " Defense = {MaxHealth = 500}, SizeX = 2, SizeY = 1, SizeZ = 2,"
+        " Footprint = {SizeX = 2, SizeZ = 2}, Physics = {MotionType = 'RULEUMT_None'}}",
+    };
+    for (const char* bp : bps) {
+        REQUIRE(state.do_string(bp).ok());
+        store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+        lua_pop(L, 1);
+    }
+    store.expose_to_lua(L);
+    REQUIRE(state
+                .do_string("Plain = setmetatable({}, {__index = moho.unit_methods})"
+                           " Plain.__index = Plain")
+                .ok());
+    lua_pushstring(L, "__osc_unit_script_classes");
+    lua_newtable(L);
+    for (const char* id : {"mex1", "fac1"}) {
+        lua_pushstring(L, id);
+        lua_getglobal(L, "Plain");
+        lua_rawset(L, -3);
+    }
+    lua_rawset(L, LUA_REGISTRYINDEX);
+
+    lua_newtable(L);
+    lua_pushstring(L, "_c_object");
+    lua_pushlightuserdata(L, sim.get_army(0));
+    lua_rawset(L, -3);
+    lua_newtable(L);
+    lua_pushstring(L, "__index");
+    lua_getglobal(L, "moho");
+    lua_pushstring(L, "aibrain_methods");
+    lua_rawget(L, -2);
+    lua_remove(L, -2);
+    lua_rawset(L, -3);
+    lua_setmetatable(L, -2);
+    lua_pushvalue(L, -1);
+    sim.get_army(0)->set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
+    lua_setglobal(L, "brain");
+    lua_settop(L, 0);
+
+    const auto ran = state.do_string(R"(
+        pool = brain:MakePlatoon('ArmyPool', '')
+        pool:UniquelyNamePlatoon('ArmyPool')
+        CreateUnit('mex1', 1, 10, 10, 10)
+        CreateUnit('mex1', 1, 50, 10, 50)
+        CreateUnit('fac1', 1, 12, 10, 12)
+
+        local mex_t1 = categories.MASSEXTRACTION * categories.TECH1
+        local fac_t1 = categories.FACTORY * categories.LAND * categories.TECH1
+        assert(type(mex_t1) == 'userdata', 'expected EntityCategory userdata')
+        assert(pool:PlatoonCategoryCount(mex_t1) == 2)
+        assert(pool:PlatoonCategoryCount(fac_t1) == 1)
+        assert(pool:PlatoonCategoryCountAroundPosition(mex_t1, {10, 10, 10}, 10) == 1)
+        assert(pool:PlatoonCategoryCountAroundPosition(mex_t1, {10, 10, 10}, 100) == 2)
+
+        local mex_tmpl = {'T1MexUpgrade', 'UnitUpgradeAI', {mex_t1, 1, 1, 'support', 'none'}}
+        local fac_tmpl = {'T1FacUpgrade', 'UnitUpgradeAI', {fac_t1, 1, 1, 'support', 'none'}}
+        assert(pool:CanFormPlatoon(mex_tmpl, 1, {10, 10, 10}, 100) == true)
+        assert(pool:CanFormPlatoon(fac_tmpl, 1, {10, 10, 10}, 100) == true)
+
+        local p_mex = pool:FormPlatoon(mex_tmpl, 1, {10, 10, 10}, 100)
+        assert(p_mex ~= nil and table.getn(p_mex:GetPlatoonUnits()) == 1)
+        assert(pool:PlatoonCategoryCount(mex_t1) == 1)
+
+        local p_fac = pool:FormPlatoon(fac_tmpl, 1, {10, 10, 10}, 100)
+        assert(p_fac ~= nil and table.getn(p_fac:GetPlatoonUnits()) == 1)
+        assert(pool:PlatoonCategoryCount(fac_t1) == 0)
+        assert(pool:CanFormPlatoon(fac_tmpl, 1, {10, 10, 10}, 100) == false)
+    )");
+    INFO((ran.ok() ? std::string() : ran.error().message));
+    REQUIRE(ran.ok());
+}
