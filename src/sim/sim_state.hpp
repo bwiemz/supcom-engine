@@ -446,6 +446,7 @@ public:
     u64 intel_world_epoch() const { return intel_world_epoch_; }
     void bump_intel_world_epoch() { ++intel_world_epoch_; }
     u64 order_work_epoch() const { return order_work_epoch_; }
+    u64 occupancy_epoch() const { return occupancy_epoch_; }
     void bump_order_work_epoch() { ++order_work_epoch_; }
     void bump_unit_step_world_epoch() { ++unit_step_world_epoch_; }
     bool path_speculator_active() const noexcept { return path_speculator_.active(); }
@@ -1014,7 +1015,11 @@ public:
     // Economy event registry
     EconomyEventRegistry& economy_events() { return economy_events_; }
     /// Moho's CEconomyEvent::ProcessTick, in its unit's stage-A step.
-    void step_economy_events(Unit& unit);
+    void step_economy_events(Unit& unit) {
+        if (stepping_events_.empty()) return;
+        step_economy_events_impl(unit);
+    }
+    void step_economy_events_impl(Unit& unit);
 
     // Resource deposits
     void add_resource_deposit(const ResourceDeposit& d) { resource_deposits_.push_back(d); }
@@ -1256,7 +1261,8 @@ private:
                              bool proj_spec_delta_verified = false,
                              const UnitStepPrepass* unit_prepass = nullptr,
                              const UnitCollisionHits* unit_col_hits = nullptr,
-                             bool unit_spatial_valid = false, bool unit_prop_valid = false);
+                             bool unit_spatial_valid = false, bool unit_prop_valid = false,
+                             bool unit_stationary_fast = false);
     /// What follows a unit separation or no-rush moved after the walk follows it again.
     void refollow_attached();
     struct Followed {
@@ -1547,6 +1553,7 @@ private:
     u64 proj_world_epoch_ = 1;
     u64 intel_world_epoch_ = 1;
     u64 order_work_epoch_ = 1;
+    u64 occupancy_epoch_ = 1;
     u64 unit_step_world_epoch_ = 1;
     u64 terrain_epoch_ = 1;
 

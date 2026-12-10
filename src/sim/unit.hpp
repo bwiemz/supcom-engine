@@ -608,6 +608,7 @@ f32 attack_angle_heading(f32 bearing, f32 heading, f32 attack_angle);
 /// before it: Moho's COORDS_Tilt. `q` unchanged for a zero normal.
 Quaternion tilt_to(const Quaternion& q, const Vector3& normal);
 
+struct AirStepPrepass;
 struct UnitStepPrepass;
 
 class Unit : public Entity {
@@ -805,7 +806,11 @@ public:
     void set_up_initial_rally(lua_State* L, SimState* sim);
     /// Moho's BuilderValidateFactoryCommandQueue, at the end of its motion tick: a rally order to
     /// board what can no longer carry is dropped, and an empty list is set up again.
-    void validate_rally_orders(SimContext& ctx);
+    void validate_rally_orders(SimContext& ctx) {
+        if (!keeps_rally_orders()) return;
+        validate_rally_orders_impl(ctx);
+    }
+    void validate_rally_orders_impl(SimContext& ctx);
     /// Where the first rally order goes (unit:GetRallyPoint), without
     /// changing anything: the initial rally's point if there are none yet.
     /// False for a unit that keeps none. `L` is the sim's Lua state, whose
@@ -1223,7 +1228,7 @@ public:
     /// Moho's stage B: its IAiCommandDispatchImpl and the order's task.
     void tick_commands(f64 dt, SimContext& ctx);
     /// Moho's stage A: Unit::MotionTick.
-    void update(f64 dt, SimContext& ctx);
+    void update(f64 dt, SimContext& ctx, bool known_stationary = false);
     /// Moho's Unit::HandleResourceManagement, the end of its stage-A step.
     void manage_resources(ArmyBrain* army);
     /// Moho's Unit::SetConsumptionActive: each call that stops it banks the
@@ -1241,8 +1246,15 @@ public:
     /// and FAF's are empty). Clearing the focus calls nothing.
     void notify_focus_assigned(lua_State* L);
     /// OnHealthChanged(new, old) when its health falls into another quarter,
-    /// as Moho reports it: each value the quarter it is in, rounded down
-    void report_health_band(lua_State* L);
+    /// as Moho reports it: each value the quarter it is in, rounded down.
+    /// Returns true if the health band changed (may have run Lua).
+    bool report_health_band(lua_State* L) {
+        if ((max_health() <= 0.0f || health() >= max_health()) && health_band_ == 1.0f) {
+            return false;
+        }
+        return report_health_band_impl(L);
+    }
+    bool report_health_band_impl(lua_State* L);
     void call_lua_method_with_entity(lua_State* L, const char* method_name,
                                       Entity* arg_entity);
 
@@ -1732,8 +1744,23 @@ public:
     /// ground puts on its speed.
     f32 track_lift_ground(const map::Terrain* terrain, f32 look_distance, u32 tick, f32 dt,
                           bool landing = false);
+    /// Read-only counterpart of `track_lift_ground` for parallel air kinematics prepass.
+    f32 track_lift_ground_readonly(const map::Terrain* terrain, f32 look_distance, f32 dt,
+                                   bool landing, f32& out_lift_ground,
+                                   bool& out_lift_ground_set) const;
     f32 lift_ground() const { return lift_ground_; }
+    bool lift_ground_set() const { return lift_ground_set_; }
+    void apply_lift_ground_state(u32 tick, f32 ground, bool set) {
+        lift_tick_ = tick;
+        lift_ground_ = ground;
+        lift_ground_set_ = set;
+    }
     u32 next_lift_tick() const { return lift_tick_ + 1; }
+    bool nav_requested() const { return nav_requested_; }
+    const AirCourse& air_course() const {
+        static const AirCourse kNone{};
+        return air_flight_ ? air_flight_->course : kNone;
+    }
     /// The climb ComputeAirControl steers toward: `want`, or for a winged aircraft what its
     /// wings give of it (CalcWingedLift).
     f32 lift_steer(f32 want, bool winged, const map::Terrain* terrain) const;
@@ -1844,13 +1871,17 @@ public:
     /// Populate read-only terrain/layer/stance/air-lift probes for `this` into `out` (thread-safe).
     void compute_step_terrain_prepass(const map::Terrain* terrain, bool moho_pathing,
                                       UnitStepPrepass& out) const;
-    /// Whether this unit takes the stationary structure fast path (no motion/collision work).
+    /// Whether this unit takes the stationary fast path (no motion/collision work; covers both
+    /// idle structures and idle ground/naval mobile units on a valid layer).
     bool is_stationary_step_fast_path() const noexcept;
 
-    /// W7-S2 Phase B: Thread-local collector for deferred parallel disjoint pure manipulator ticks.
+    /// W7-S2 Phase B / W9: Thread-local collector for deferred parallel pure manipulator ticks.
     static void set_deferred_manip_sink(std::vector<Unit*>* sink) noexcept;
     bool can_defer_pure_manipulators() const noexcept;
     bool manipulators_deferred() const noexcept { return manipulators_deferred_; }
+    bool bone_affected_by_manipulators(i32 bone) const noexcept {
+        return !can_defer_pose_ || bone_affected_by_deferred_pose(bone);
+    }
     void run_deferred_pure_manipulators(f32 dt);
 
     /// Its height with its centre at (x, z), and `facing` tilted to the
@@ -2182,7 +2213,14 @@ public:
     void set_air_class(bool air_class) { air_class_ = air_class; }
     bool air_class() const { return air_class_; }
     /// A staging platform's refuelling and repair (M206r).
-    void set_staging_rules(const StagingRules& rules) { ensure_air_flight().staging_rules = rules; }
+    void set_staging_rules(const StagingRules& rules) {
+        if (!air_flight_ && rules.refuel_multiplier == 1.0f && rules.repair_amount == 20.0f &&
+            rules.repair_energy == 2.0f && rules.repair_mass == 0.5f &&
+            rules.scan_radius == 300.0f) {
+            return;
+        }
+        ensure_air_flight().staging_rules = rules;
+    }
     const AirCombatRules& air_combat_rules() const {
         static const AirCombatRules kDefault{};
         return air_flight_ ? air_flight_->air_combat_rules : kDefault;
@@ -2844,8 +2882,12 @@ private:
     void begin_layer_transition(const Vector3& to, const Quaternion& to_facing);
     /// Moho's CUnitMotion::TransitionBetweenLayers: one tick of the blend.
     void transition_between_layers();
-    void take_step(f64 dt, SimContext& ctx);
-    void tick_silo(f64 dt, SimContext& ctx);
+    void take_step(f64 dt, SimContext& ctx, bool known_stationary = false);
+    bool tick_silo(f64 dt, SimContext& ctx) {
+        if (is_being_built_ || (!silo_ && !auto_mode_)) return false;
+        return tick_silo_impl(dt, ctx);
+    }
+    bool tick_silo_impl(f64 dt, SimContext& ctx);
     bool take_grant(EconRequest& request, const SimContext& ctx);
     void tick_upkeep(f64 dt, SimContext& ctx);
     void end_silo_assist(lua_State* L, EntityRegistry& registry);
@@ -3706,6 +3748,7 @@ private:
     bool has_aim_manipulator_ = false;
     bool has_anim_manipulator_ = false;
     bool has_always_active_pose_ = false;
+    bool has_external_manip_ = false;
     bool can_defer_pose_ = false;
     bool in_manipulator_tick_ = false;
     mutable u32 pose_serial_ = 1;
@@ -3751,6 +3794,8 @@ struct UnitStepPrepass {
     const Unit* unit = nullptr;
     const u64* terrain_epoch = nullptr;
     u64 snapshot_terrain_epoch = 0;
+    const u64* occupancy_epoch = nullptr;
+    u64 snapshot_occupancy_epoch = 0;
     Vector3 snapshot_pos{};
     Quaternion snapshot_ori{};
     Vector3 snapshot_pending_pos{};
@@ -3797,6 +3842,27 @@ struct UnitStepPrepass {
     Quaternion coast_next_ori{};
     Vector3 coast_next_motion_pos{};
     f32 coast_next_ground_speed = 0.0f;
+
+    // W9-P6: Pure read-only kinematics prepass for Navigator::drive_spline (applied serially).
+    bool has_drive_spline = false;
+    bool drive_refused = false;
+    bool drive_through_target = false;
+    bool drive_has_steer_dest = false;
+    bool drive_near_target = false;
+    Unit::MotionTurn drive_turning = Unit::MotionTurn::Straight;
+    EntityId drive_platform{};
+    path::Node drive_node{};
+    Vector3 drive_steer_dest{};
+    f32 drive_ground_speed = 0.0f;
+    f32 drive_turn_mult = 1.0f;
+    f32 drive_eff_speed = 0.0f;
+    Vector3 drive_pos{};
+    Quaternion drive_facing{};
+    Quaternion drive_refused_ori{};
+    f32 drive_speed = 0.0f;
+
+    // W9-P5: Pure read-only flight kinematics prepass for aircraft (points into SimState scratch).
+    const AirStepPrepass* air_step = nullptr;
 };
 
 } // namespace osc::sim

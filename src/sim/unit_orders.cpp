@@ -2557,10 +2557,7 @@ void Unit::set_up_initial_rally(lua_State* L, SimState* sim) {
     add_rally_order(rally);
 }
 
-void Unit::validate_rally_orders(SimContext& ctx) {
-    if (!keeps_rally_orders()) {
-        return;
-    }
+void Unit::validate_rally_orders_impl(SimContext& ctx) {
     if (structure_cold_) {
         std::erase_if(structure_cold_->rally_orders, [&](const UnitCommand& order) {
             if (order.type != CommandType::TransportLoad &&

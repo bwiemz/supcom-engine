@@ -774,11 +774,134 @@ void Navigator::advance_motion_node() {
     if (node) motion_node_ = *node;
 }
 
+void Navigator::compute_drive_spline_prepass(const Unit& unit, f64 dt, const map::Terrain* terrain,
+                                             UnitStepPrepass& out) const {
+    if (!motion_node_set_ || unit.pushed() || unit.is_hover() || unit.is_air_unit() ||
+        unit.can_fly() || unit.immobile() || unit.is_stunned() || unit.in_layer_transition() ||
+        !terrain) {
+        return;
+    }
+    const auto step = static_cast<f32>(dt);
+    const Unit::Drive& d = unit.drive();
+    Vector3 pos = unit.pending_position();
+    const Vector3 from = pos;
+    const f32 heading_from = quat_yaw(unit.pending_orientation());
+    const path::Node* node = &motion_node_;
+
+    pos.x = node->position.x;
+    pos.z = node->position.z;
+    const f32 heading = osc::dmath::atan2(node->direction.x, node->direction.z);
+    const Quaternion level = coords_orient_moho(node->direction);
+    const Unit::GroundStance stance = unit.ground_stance(terrain, pos.x, pos.z, level, false);
+    pos.y = stance.y;
+    Quaternion facing = stance.orientation;
+    if (sim_) pos = sim_->clamp_to_playable(pos, unit.army());
+
+    const f32 turn = std::abs(wrap_angle(heading - heading_from));
+    f32 max_turn = d.turn_rate * unit.turn_mult() * step;
+    if (d.turn_radius > 0)
+        max_turn = std::max(max_turn, std::abs(unit.ground_speed()) * step * unit.turn_mult() /
+                                          d.turn_radius);
+    const Unit::MotionTurn turning = turn < 1e-3f               ? Unit::MotionTurn::Straight
+                                     : turn >= max_turn * 0.99f ? Unit::MotionTurn::SharpTurn
+                                                                : Unit::MotionTurn::Turn;
+
+    const bool refused = moho_active_ && sim_ &&
+                         nav_footprint_fits_at(*sim_, unit.footprint(), pos.x, pos.z) == 0 &&
+                         nav_footprint_fits_at(*sim_, unit.footprint(), from.x, from.z) != 0;
+
+    out.has_drive_spline = true;
+    out.drive_refused = refused;
+    out.drive_through_target = through_target_;
+    const Vector3* dest = steer_destination();
+    out.drive_has_steer_dest = dest != nullptr;
+    out.drive_steer_dest = dest ? *dest : Vector3{};
+    out.drive_turning = turning;
+    const Unit* rp = unit.raised_platform();
+    out.drive_platform = rp ? rp->entity_id() : EntityId{};
+    out.drive_node = motion_node_;
+    out.drive_ground_speed = unit.ground_speed();
+    out.drive_turn_mult = unit.turn_mult();
+    out.drive_eff_speed = unit.effective_speed();
+    out.drive_pos = pos;
+    out.drive_facing = facing;
+    if (refused) {
+        out.drive_refused_ori =
+            unit.ground_stance(terrain, from.x, from.z, level, false).orientation;
+        out.drive_speed = 0.0f;
+        out.drive_near_target = false;
+    } else {
+        out.drive_speed = ((pos.x - from.x) * osc::dmath::sin(heading) +
+                           (pos.z - from.z) * osc::dmath::cos(heading)) /
+                          step;
+        const f32 tx = dest ? dest->x - pos.x : 0.0f;
+        const f32 tz = dest ? dest->z - pos.z : 0.0f;
+        const f32 second = out.drive_eff_speed;
+        out.drive_near_target = !through_target_ && second * second > tx * tx + tz * tz;
+    }
+}
+
 void Navigator::drive_spline(Unit& unit, f32 max_speed, f64 dt, const map::Terrain* terrain) {
     // No node handed over, or pushed: undriven, it coasts on its velocity (CalcMoveCommon's
     // branch for no node or mIsBeingPushed; Unit::coast_moho).
     // The node stays the motion's till its steering hands over the next (mNextWaypoint).
     if (!motion_node_set_ || unit.pushed()) return;
+    if (const UnitStepPrepass* pre = Unit::active_step_prepass();
+        pre && pre->unit == &unit && pre->has_drive_spline && terrain && !unit.is_hover() &&
+        pre->terrain_epoch && *pre->terrain_epoch == pre->snapshot_terrain_epoch &&
+        pre->occupancy_epoch && *pre->occupancy_epoch == pre->snapshot_occupancy_epoch) {
+        const auto same_f = [](f32 a, f32 b) {
+            return std::bit_cast<u32>(a) == std::bit_cast<u32>(b);
+        };
+        const auto same_v = [&](const Vector3& a, const Vector3& b) {
+            return same_f(a.x, b.x) && same_f(a.y, b.y) && same_f(a.z, b.z);
+        };
+        const auto same_q = [&](const Quaternion& a, const Quaternion& b) {
+            return same_f(a.x, b.x) && same_f(a.y, b.y) && same_f(a.z, b.z) && same_f(a.w, b.w);
+        };
+        const Unit* rp = unit.raised_platform();
+        const EntityId rp_id = rp ? rp->entity_id() : EntityId{};
+        const Vector3* dest = steer_destination();
+        if (rp_id == pre->drive_platform && pre->drive_through_target == through_target_ &&
+            pre->drive_has_steer_dest == (dest != nullptr) &&
+            (!dest || same_v(*dest, pre->drive_steer_dest)) &&
+            same_v(unit.pending_position(), pre->snapshot_pending_pos) &&
+            same_q(unit.pending_orientation(), pre->snapshot_pending_ori) &&
+            same_v(motion_node_.position, pre->drive_node.position) &&
+            same_v(motion_node_.direction, pre->drive_node.direction) &&
+            same_f(unit.ground_speed(), pre->drive_ground_speed) &&
+            same_f(unit.turn_mult(), pre->drive_turn_mult) &&
+            same_f(unit.effective_speed(), pre->drive_eff_speed)) {
+            if (pre->drive_refused) {
+                const Vector3 from = unit.pending_position();
+                unit.set_motion_velocity({});
+                unit.set_motion_accel({});
+                unit.set_motion_pos(from);
+                const f32 bx = from.x - pre->drive_pos.x;
+                const f32 bz = from.z - pre->drive_pos.z;
+                const f32 blen = std::sqrt(bx * bx + bz * bz);
+                if (!unit.pushed() && blen > 0) {
+                    const f32 scale = unit.nav_speed() * 0.010000001f / blen;
+                    unit.add_impulse({bx * scale, 0, bz * scale}, true);
+                }
+                unit.set_orientation(pre->drive_refused_ori);
+                unit.note_drive(0, 0, max_speed, pre->drive_turning);
+                return;
+            }
+            unit.set_position(pre->drive_pos);
+            unit.set_orientation(pre->drive_facing);
+            const Vector3& was = unit.motion_pos();
+            const Vector3 moved{motion_node_.position.x - was.x, motion_node_.position.y - was.y,
+                                motion_node_.position.z - was.z};
+            const Vector3& before = unit.motion_velocity();
+            unit.set_motion_accel({moved.x - before.x, moved.y - before.y, moved.z - before.z});
+            unit.set_motion_velocity(moved);
+            unit.set_motion_pos(motion_node_.position);
+            unit.note_drive(pre->drive_speed, pre->drive_near_target ? 0.0f : max_speed, max_speed,
+                            pre->drive_turning);
+            return;
+        }
+    }
     const auto step = static_cast<f32>(dt);
     const Unit::Drive& d = unit.drive();
     Vector3 pos = unit.pending_position();

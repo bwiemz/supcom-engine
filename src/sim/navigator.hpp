@@ -26,6 +26,7 @@ class ArmyBrain;
 class PathTables;
 class SimState;
 class Unit;
+struct UnitStepPrepass;
 
 class Navigator {
     friend struct StateIO; // snapshots (state_io.hpp)
@@ -60,6 +61,22 @@ public:
     /// The waypoint it drives at now, while it has one.
     const Vector3* waypoint() const {
         return waypoint_index_ < waypoints_.size() ? &waypoints_[waypoint_index_] : nullptr;
+    }
+    const std::vector<Vector3>& waypoints() const { return waypoints_; }
+    size_t waypoint_index() const { return waypoint_index_; }
+    /// Commit waypoint progression computed by W9-P5 parallel air flight prepass.
+    void apply_air_prepass(const Vector3& wp, bool arrived_final, bool clear_wps, bool inc_wp) {
+        air_hold_ = wp;
+        air_hold_set_ = true;
+        if (arrived_final) {
+            status_ = Status::Idle;
+            if (clear_wps) {
+                waypoints_.clear();
+                waypoint_index_ = 0;
+            }
+        } else if (inc_wp) {
+            ++waypoint_index_;
+        }
     }
     Status status() const { return status_; }
     /// True only while following a path. False while waiting for one, so the
@@ -186,6 +203,10 @@ public:
     const path::Spline& spline() const { return spline_; }
     /// The motion holds a node to stand on (CUnitMotion::IsMoving on the ground).
     bool has_motion_node() const { return motion_node_set_; }
+    const path::Node& motion_node() const { return motion_node_; }
+    /// W9-P6: Read-only parallel prepass for Navigator::drive_spline().
+    void compute_drive_spline_prepass(const Unit& unit, f64 dt, const map::Terrain* terrain,
+                                      UnitStepPrepass& out) const;
     /// The node it holds brakes it to a stop (ProcessCommonMotionState's PPS_1 waypoint).
     bool motion_node_stops() const { return motion_node_set_ && motion_node_stops_; }
     /// UpdateMotionPathPointers: hand the motion the spline's next node, and move on.

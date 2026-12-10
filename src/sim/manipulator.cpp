@@ -754,6 +754,7 @@ void AimManipulator::set_yaw_bone(i32 b) {
     if (yaw_bone_ != b) {
         if (owner_ && !owner_->in_manipulator_tick()) owner_->ensure_pose();
         yaw_bone_ = b;
+        if (owner_) owner_->rebuild_manipulator_flags();
         mark_owner_pose_dirty();
     }
 }
@@ -762,6 +763,7 @@ void AimManipulator::set_pitch_bone(i32 b) {
     if (pitch_bone_ != b) {
         if (owner_ && !owner_->in_manipulator_tick()) owner_->ensure_pose();
         pitch_bone_ = b;
+        if (owner_) owner_->rebuild_manipulator_flags();
         mark_owner_pose_dirty();
     }
 }

@@ -159,4 +159,74 @@ CirclingSteer circling_steer(const CirclingInput& in, const map::Terrain* terrai
 void fly_circling(Unit& unit, const CircleAround& around, SimState& sim,
                   const map::Terrain* terrain, f32 dt);
 
+/// W9-P5: Pure read-only parallel prepass for aircraft flight kinematics in
+/// `Sim::entities_units_par`. Bit-exact to serial `Unit::step_course` / `Navigator::update_air` /
+/// `fly_winged_to` / non-RNG `fly_circling` & `fly_attack_run`.
+struct AirStepPrepass {
+    enum class Kind : u8 { None = 0, NavAir = 1, Winged = 2, Circle = 3, Run = 4 };
+
+    Kind kind = Kind::None;
+    bool set_cannot_land_false = false;
+    bool set_air_facing = false;
+    bool set_making_attack_run = false;
+    bool making_attack_run = false;
+    bool nav_speed_through = false;
+    bool nav_arrived_final = false;
+    bool nav_clear_wps = false;
+    bool nav_inc_wp = false;
+
+    // Input snapshot for bit-exact serial validation.
+    u32 snapshot_tick = 0;
+    u32 snapshot_state_mask = 0;
+    bool snapshot_lift_ground_set = false;
+    bool snapshot_air_hold_set = false;
+    bool snapshot_speed_through = false;
+    bool snapshot_target_in_air = false;
+    bool snapshot_target_mobile = false;
+    f32 snapshot_lift_ground = 0.0f;
+    f32 snapshot_speed_mult = 1.0f;
+    f32 snapshot_turn_mult = 1.0f;
+    f32 snapshot_max_airspeed = 0.0f;
+    f32 snapshot_elevation_target = 0.0f;
+    f32 snapshot_target_heading = 0.0f;
+    f32 snapshot_target_elevation = 0.0f;
+    Vector3 snapshot_pos{};
+    Quaternion snapshot_ori{};
+    Vector3 snapshot_air_vel{};
+    Vector3 snapshot_air_spin{};
+    f32 snapshot_lift_vel = 0.0f;
+    Vector3 snapshot_air_dv{};
+    Vector3 snapshot_air_facing{};
+    Vector3 snapshot_air_hold{};
+    Vector3 snapshot_goal{};
+    EntityId snapshot_target_id{};
+    Vector3 snapshot_target_pos{};
+    Vector3 snapshot_target_vel{};
+    size_t snapshot_wp_index = 0;
+    size_t snapshot_wp_count = 0;
+    AirCombatState snapshot_combat{};
+    CircleAround snapshot_circle{};
+
+    // Outputs to commit serially.
+    u32 next_lift_tick = 0;
+    f32 next_lift_ground = 0.0f;
+    bool next_lift_ground_set = false;
+    Vector3 new_air_facing{};
+    Vector3 next_air_vel{};
+    Vector3 next_air_spin{};
+    Quaternion next_ori{};
+    f32 next_lift_vel = 0.0f;
+    f32 next_altitude = 0.0f;
+    Vector3 next_pos{};
+    f32 next_airspeed = 0.0f;
+    AirCombatState next_combat{};
+};
+
+/// Compute read-only aircraft step prepass into `out`. Returns true if `out` is valid.
+bool compute_air_step_prepass(const Unit& unit, const SimState& sim, const map::Terrain* terrain,
+                              f32 dt, AirStepPrepass& out);
+
+/// Validate and commit a precomputed `AirStepPrepass` on `unit`. Returns true if committed.
+bool apply_air_step_prepass(Unit& unit, SimState& sim, const AirStepPrepass& pre);
+
 } // namespace osc::sim
