@@ -40,6 +40,8 @@ public:
     /// (w == 0 || h == 0), so spatial callers that expect every live unit in its cells
     /// can fall back cleanly.
     bool has_unindexed_units() const { return !units_.unindexed.empty(); }
+    /// Units whose collision bounds were non-finite or zero-extent (outside cells).
+    const std::vector<const Entity*>& unindexed_units() const { return units_.unindexed; }
     /// Empty every cell, keeping their size (a snapshot's load refills them).
     void clear();
 
@@ -96,17 +98,43 @@ public:
     /// counting from `count`.
     void restore(std::vector<Entity*> entities, u64 count);
 
-private:
     static constexpr u32 kNil = 0xFFFFFFFFu;
+    static constexpr u32 kSingleCellBit = 0x80000000u;
 
     struct Node {
         Entity* entity = nullptr;
-        u32 cell = 0;        ///< cell index in `head`
+        u32 cell = 0;        ///< cell index in `head` (MSB = kSingleCellBit when l.w==1 && l.h==1)
         u32 prev = kNil;     ///< previous node in cell's LIFO list
         u32 next = kNil;     ///< next node in cell's LIFO list (or free list)
         u32 ent_next = kNil; ///< next node belonging to the same Entity
     };
 
+    /// Read-only direct view of the unit cell pool for hot read-only spatial caches (e.g.
+    /// steering).
+    struct UnitCellView {
+        i32 width = 0;
+        i32 height = 0;
+        i32 shift = 0;
+        u32 last_index = 0;
+        bool no_wrap = false;
+        const u32* head = nullptr;
+        const Node* nodes = nullptr;
+        size_t cell_count = 0;
+    };
+    UnitCellView unit_cell_view() const {
+        const bool nw = initialized() && (static_cast<u32>(width_) == (1u << shift_)) &&
+                        (static_cast<u32>(width_) * static_cast<u32>(height_) - 1u == last_index_);
+        return {width_,
+                height_,
+                shift_,
+                last_index_,
+                nw,
+                units_.head.data(),
+                units_.nodes.data(),
+                units_.head.size()};
+    }
+
+private:
     struct BucketPool {
         std::vector<u32> head;
         std::vector<Node> nodes;

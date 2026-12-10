@@ -160,6 +160,7 @@ public:
     // steering pass (steering.cpp) drives it, the motion step stands the unit on
     // the node it hands over.
     /// The navigator set a new waypoint (SetWaypoints' mNeedsWaypointRefresh), taken once.
+    bool waypoint_refresh() const { return waypoint_refresh_; }
     bool take_waypoint_refresh() { return std::exchange(waypoint_refresh_, false); }
     /// mDestination: the waypoint it steers for, set as it takes a new one.
     const Vector3* steer_destination() const { return steer_dest_set_ ? &steer_dest_ : nullptr; }
@@ -171,6 +172,12 @@ public:
     bool through_target() const { return through_target_; }
     /// UpdatePath: a new spline toward `to`; `carry_on` from the last one's continuation.
     void spline_generate(const Unit& unit, const Vector3& to, path::PathType type, bool carry_on);
+    /// Thread-safe read-only spline generation into a caller-owned `path::Spline`
+    /// (for parallel steering pre-pass; does not mutate `this` or `unit`).
+    path::Spline compute_spline_readonly(const Unit& unit, const Vector3& to, path::PathType type,
+                                         bool carry_on) const;
+    /// Adopt a spline built by `compute_spline_readonly` with the exact same inputs.
+    void adopt_spline(path::Spline&& s);
     /// UpdatePath(4) / Update(3): brake to a stop where it goes.
     void spline_brake(const Unit& unit, int mode);
     /// Stop: no spline, and no node to stand on.

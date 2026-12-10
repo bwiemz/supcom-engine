@@ -156,8 +156,8 @@ bool build_blocked_by_lobby_rules(const Unit& builder, const UnitCommand& cmd,
     // (The unit cap is no rule of the order's: the unit's making checks it,
     // and the builder waits it out -- start_build, kTaskRetryTicks.)
     if (brain->is_build_restricted(cmd.blueprint_id)) {
-        spdlog::info("Build blocked: army {} restricted blueprint {}", builder.army(),
-                     cmd.blueprint_id);
+        spdlog::debug("Build blocked: army {} restricted blueprint {}", builder.army(),
+                      cmd.blueprint_id);
         return true;
     }
 
@@ -2087,9 +2087,9 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, f64 dt, SimContext& ctx) {
             economy_->reclaim_energy = 0;
         }
 
-        spdlog::info("Reclaim start: entity #{} reclaiming #{} "
-                     "(mass={:.0f}, energy={:.0f}, time={:.1f}s)",
-                     entity_id(), cmd.target_id, costs.mass, costs.energy, costs.time);
+        spdlog::debug("Reclaim start: entity #{} reclaiming #{} "
+                      "(mass={:.0f}, energy={:.0f}, time={:.1f}s)",
+                      entity_id(), cmd.target_id, costs.mass, costs.energy, costs.time);
     }
 
     // FAF's patched exe holds a paused unit's reclaim of a prop: no progress

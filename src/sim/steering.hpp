@@ -5,6 +5,7 @@
 
 #include <array>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace osc::sim {
@@ -26,6 +27,7 @@ struct Vector3;
 /// same.
 void steer_ground_units(SimState& sim);
 void steer_units(SimState& sim, const std::vector<EntityId>& ids);
+void steer_units(SimState& sim, std::span<Unit* const> units);
 
 /// The formation a unit moves in, as a key (0: none): Moho's
 /// mInfoCache.mFormationLayer (Unit::GetFormation, kept only for a form

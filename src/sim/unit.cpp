@@ -2387,10 +2387,10 @@ Unit::BuildStart Unit::start_build(const UnitCommand& cmd, EntityRegistry& regis
         lua_pop(L, 2); // Economy, the blueprint
     }
 
-    spdlog::info("start_build: entity #{} building {} (target #{}), "
-                 "BuildTime={:.0f} BuildRate={:.1f} CostMass={:.0f} CostEnergy={:.0f}",
-                 entity_id(), cmd.blueprint_id, build_target_id_, sc.build_time, build_rate_,
-                 sc.build_cost_mass, sc.build_cost_energy);
+    spdlog::debug("start_build: entity #{} building {} (target #{}), "
+                  "BuildTime={:.0f} BuildRate={:.1f} CostMass={:.0f} CostEnergy={:.0f}",
+                  entity_id(), cmd.blueprint_id, build_target_id_, sc.build_time, build_rate_,
+                  sc.build_cost_mass, sc.build_cost_energy);
 
     // Set economy drain on builder
     if (sc.build_time > 0 && build_rate_ > 0) {
@@ -2549,8 +2549,8 @@ void Unit::finish_build(EntityRegistry& registry, lua_State* L, bool success,
             target_unit->set_unit_state("BeingUpgraded", false);
             target_unit->set_fraction_complete(1.0f);
 
-            spdlog::info("finish_build: entity #{} completed building target #{}", entity_id(),
-                         target_id);
+            spdlog::debug("finish_build: entity #{} completed building target #{}", entity_id(),
+                          target_id);
 
             // Call target:OnStopBeingBuilt(builder, layer)
             if (target->lua_table_ref() >= 0) {
@@ -3034,8 +3034,8 @@ bool Unit::progress_reclaim(f64 dt, EntityRegistry& registry, lua_State* L) {
     }
     // The task ends the tick after its target goes (CUnitReclaimTask::TaskTick).
     call_on_reclaimed(reclaim_target_id_, registry, L);
-    spdlog::info("Reclaim complete: entity #{} finished reclaiming #{}", entity_id(),
-                 reclaim_target_id_);
+    spdlog::debug("Reclaim complete: entity #{} finished reclaiming #{}", entity_id(),
+                  reclaim_target_id_);
     return true;
 }
 
@@ -3231,9 +3231,9 @@ bool Unit::start_repair(const UnitCommand& cmd, EntityRegistry& registry,
         ec.consumption_active = true;
     }
 
-    spdlog::info("start_repair: entity #{} repairing #{} "
-                 "(BuildTime={:.0f} BuildRate={:.1f})",
-                 entity_id(), cmd.target_id, sc.repair_build_time, build_rate_);
+    spdlog::debug("start_repair: entity #{} repairing #{} "
+                  "(BuildTime={:.0f} BuildRate={:.1f})",
+                  entity_id(), cmd.target_id, sc.repair_build_time, build_rate_);
 
     {
         const Vector3 at = target->position();
@@ -3362,8 +3362,8 @@ bool Unit::progress_repair(f64 dt, EntityRegistry& registry, lua_State* L,
     if ((new_health >= target->max_health() &&
          (!bubble || bubble->health() >= bubble->max_health())) ||
         repair_inherits_work()) {
-        spdlog::info("repair complete: entity #{} finished repairing #{}",
-                     entity_id(), repair_target_id_);
+        spdlog::debug("repair complete: entity #{} finished repairing #{}", entity_id(),
+                      repair_target_id_);
         stop_repairing(L, registry);
         return false; // repair done
     }

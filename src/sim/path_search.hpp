@@ -10,6 +10,7 @@
 #include "sim/fnv.hpp"
 #include "sim/occupancy.hpp" // OccupancyRect
 
+#include <array>
 #include <span>
 #include <string>
 #include <utility>
@@ -65,6 +66,16 @@ struct TraverseCache {
     mutable i32 q_min_z = 0x7FFFFFFF;
     mutable i32 q_max_x = -0x7FFFFFFF;
     mutable i32 q_max_z = -0x7FFFFFFF;
+
+    /// Stack-resident 256-slot direct-mapped memo for PathFinder::can_traverse_fast() within a
+    /// single PathSearch::run_impl() call (state: 0 = empty, 1 = blocked, 2 = passable).
+    static constexpr u32 kMemoSize = 256;
+    static constexpr u32 kMemoMask = kMemoSize - 1;
+    struct MemoSlot {
+        u32 key = 0;
+        u8 state = 0;
+    };
+    mutable std::array<MemoSlot, kMemoSize> memo{};
 
     void note_blocker_cell(i32 x, i32 z, i32 span) const noexcept {
         if (!track_query_bounds) return;

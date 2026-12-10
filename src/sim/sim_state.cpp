@@ -1521,7 +1521,8 @@ bool SimState::flatten_map_rect(i32 x, i32 z, i32 size_x, i32 size_z, f32 elevat
     const OrientedBox box =
         oriented_box({mid_x, 0.0f, mid_z}, Quaternion{}, {reach_x, 100.0f, reach_z});
     std::vector<EntityId> warped;
-    entity_registry_.for_each_unit([&](Entity& e) {
+    const auto visit_unit = [&](Entity& e) {
+        if (!e.is_unit()) return;
         auto& unit = static_cast<Unit&>(e);
         if (unit.destroyed() || unit.is_dying()) {
             return;
@@ -1541,7 +1542,27 @@ bool SimState::flatten_map_rect(i32 x, i32 z, i32 size_x, i32 size_z, f32 elevat
             p.y = unit.ground_y(terrain_.get(), p.x, p.z);
             unit.set_position(p);
         }
-    });
+    };
+    const CollisionCells& cells = entity_registry_.collision_cells();
+    if (cells.initialized()) {
+        // Query only units whose collision bounds overlap the flattened box,
+        // plus the tiny list of unindexed units (avoids an O(N) full-registry
+        // walk across 17k-32k units on every TerrainUtils FlattenMapRect call).
+        cells.for_each_in_rect(CollisionCells::box_rect(mid_x - reach_x, mid_z - reach_z,
+                                                        mid_x + reach_x, mid_z + reach_z),
+                               true, false, false, visit_unit);
+        for (const Entity* ce : cells.unindexed_units()) {
+            if (ce) {
+                if (Entity* e = entity_registry_.find(ce->entity_id())) visit_unit(*e);
+            }
+        }
+        if (warped.size() > 1) {
+            std::sort(warped.begin(), warped.end());
+            warped.erase(std::unique(warped.begin(), warped.end()), warped.end());
+        }
+    } else {
+        entity_registry_.for_each_unit(visit_unit);
+    }
     for (const EntityId id : warped) {
         auto* unit = static_cast<Unit*>(entity_registry_.find(id));
         if (unit && !unit->destroyed()) {
@@ -1652,14 +1673,30 @@ public:
         return sim_.is_ally(static_cast<i32>(army), static_cast<i32>(other));
     }
     bool detects(size_t observer, const DecalBounds& rect, f32 y) const override {
-        return (sim_.recon_in(rect.min_x, rect.min_z, rect.max_x, rect.max_z, y,
-                              static_cast<u32>(observer)) &
-                SimState::kReconLOS) != 0;
+        return sim_.los_in(rect.min_x, rect.min_z, rect.max_x, rect.max_z, y,
+                           static_cast<u32>(observer));
     }
 
 private:
     const SimState& sim_;
 };
+
+inline bool any_in_vision_mask(const u8* mask, u32 width, u32 height, u32 cell, f32 x0, f32 z0,
+                               f32 x1, f32 z1) {
+    const auto g = static_cast<f32>(cell);
+    const auto lo = [&](f32 w) { return static_cast<i64>(std::floor(std::floor(w) / g)); };
+    const auto hi = [&](f32 w) { return static_cast<i64>(std::ceil(std::ceil(w) / g)); };
+    const i64 gx0 = std::max<i64>(0, lo(x0));
+    const i64 gz0 = std::max<i64>(0, lo(z0));
+    const i64 gx1 = std::min<i64>(width, hi(x1));
+    const i64 gz1 = std::min<i64>(height, hi(z1));
+    for (i64 z = gz0; z < gz1; ++z) {
+        const u8* row = mask + static_cast<size_t>(z) * width;
+        for (i64 x = gx0; x < gx1; ++x)
+            if (row[static_cast<size_t>(x)] != 0) return true;
+    }
+    return false;
+}
 
 } // namespace
 
@@ -1667,18 +1704,253 @@ u32 SimState::decal_sight(const DecalSpec& spec) const {
     return decal_sight_at_creation(spec, SimDecalArmies(*this));
 }
 
-void SimState::update_decal_sight() {
+void SimState::track_decal_if_unsettled(u32 effect_id, const DecalSpec& spec, u32 seen_by) {
     const SimDecalArmies armies(*this);
     const u32 lookers = decal_sight_lookers(armies);
+    if (!decal_sight_settled(spec, seen_by, tick_count_, tick_count_ + 1, lookers)) {
+        unsettled_decals_.push_back(effect_id);
+    }
+}
+
+u32 SimState::init_decal_sight(u32 effect_id, const DecalSpec& spec) {
+    const size_t count = armies_.size();
+    u32 seen = 0;
+    u32 lookers = 0;
+    for (size_t i = 0; i < count && i < 32; ++i) {
+        if (armies_[i] && !armies_[i]->is_civilian()) lookers |= (u32{1} << i);
+    }
+    if (spec.splat && spec.army >= 0 && static_cast<size_t>(spec.army) < count &&
+        armies_[static_cast<size_t>(spec.army)]) {
+        const size_t src = static_cast<size_t>(spec.army);
+        const ArmyBrain& src_brain = *armies_[src];
+        if (!src_brain.is_civilian()) {
+            // Non-civilian splat: visible to all armies immediately and permanently settled.
+            seen = count >= 32 ? ~u32{0} : ((u32{1} << count) - 1u);
+            return seen;
+        }
+        // Civilian splat: visible to allies of source army.
+        for (size_t i = 0; i < count && i < 32; ++i) {
+            if (src_brain.is_ally(static_cast<i32>(i))) seen |= (u32{1} << i);
+        }
+    } else {
+        seen = decal_sight_at_creation(spec, SimDecalArmies(*this));
+    }
+    if (!decal_sight_settled(spec, seen, tick_count_, tick_count_ + 1, lookers)) {
+        unsettled_decals_.push_back(effect_id);
+    }
+    return seen;
+}
+
+void SimState::update_decal_sight() {
+    if (unsettled_decals_.empty()) return;
+    const SimDecalArmies armies(*this);
+    const u32 lookers = decal_sight_lookers(armies);
+    const size_t n = unsettled_decals_.size();
+    const u32 cur_tick = tick_count_;
+    const u32 next_tick = cur_tick + 1;
+    const size_t count = army_count();
+    const size_t turn = count > 0 ? (cur_tick % count) : 0;
+    const bool turn_can_look =
+        count > 0 && turn < 32 && armies.exists(turn) && !armies.civilian(turn);
+
+    if (!turn_can_look) {
+        // Seen masks cannot change on a civilian/invalid turn; only drop expired splats.
+        size_t kept = 0;
+        for (const u32 id : unsettled_decals_) {
+            IEffect* fx = effect_registry_.find(id);
+            if (!fx || !fx->decal()) continue;
+            if (!decal_sight_settled(*fx->decal(), fx->seen_by(), fx->created_tick(), next_tick,
+                                     lookers))
+                unsettled_decals_[kept++] = id;
+        }
+        unsettled_decals_.resize(kept);
+        return;
+    }
+
+    const u32 turn_bit = u32{1} << turn;
+    u32 reveal_mask = 0;
+    u32 valid_source_mask = 0;
+    u32 allied_source_mask = 0;
+    for (size_t j = 0; j < count; ++j) {
+        if (!armies.exists(j)) continue;
+        if (j < 32) {
+            const u32 b = u32{1} << j;
+            valid_source_mask |= b;
+            if (armies.allied(j, turn)) reveal_mask |= b;
+            if (armies.allied(turn, j)) allied_source_mask |= b;
+        }
+    }
+
+    const bool has_grids = intel_grids_ && turn < intel_grids_->armies();
+    const bool fog = has_grids ? intel_grids_->fog_of_war() : false;
+    const f32 water_y = water_surface();
+    const u32 sharers = has_grids ? intel_sharers(static_cast<u32>(turn)) : 0u;
+    const u32 grid_armies = has_grids ? intel_grids_->armies() : 0u;
+
+    std::array<const map::IntelGrid*, 32> vision_grids{};
+    std::array<const map::IntelGrid*, 32> water_grids{};
+    std::array<const map::IntelGrid*, 32> omni_grids{};
+    size_t n_vision = 0;
+    size_t n_water = 0;
+    size_t n_omni = 0;
+    const map::IntelGrid* vc_grid = nullptr;
+    bool has_vc = false;
+
+    if (has_grids) {
+        vc_grid = &intel_grids_->grid(static_cast<u32>(turn), map::IntelLayer::VisionCounter);
+        has_vc = vc_grid->has_sources();
+        for (u32 a = 0; a < grid_armies && a < 32; ++a) {
+            if ((sharers >> a & 1u) == 0) continue;
+            if (fog) {
+                const auto& vg = intel_grids_->grid(a, map::IntelLayer::Vision);
+                if (vg.has_sources() && !vg.empty()) vision_grids[n_vision++] = &vg;
+                const auto& wg = intel_grids_->grid(a, map::IntelLayer::Water);
+                if (wg.has_sources() && !wg.empty()) water_grids[n_water++] = &wg;
+            }
+            if (has_vc) {
+                const auto& og = intel_grids_->grid(a, map::IntelLayer::Omni);
+                if (og.has_sources() && !og.empty()) omni_grids[n_omni++] = &og;
+            }
+        }
+    }
+
+    // For large unsettled decal sets shared across multiple allies, flatten all active
+    // Vision grids into a single L2-resident boolean mask (1 byte/cell) so each splat
+    // check performs 1 lookup instead of up to 16 grids.
+    thread_local std::vector<u8> combined_vision;
+    const u8* cv_ptr = nullptr;
+    u32 cv_w = 0;
+    u32 cv_h = 0;
+    u32 cv_cell = 1;
+    if (has_grids && fog && n_vision > 1 && n >= 256) {
+        const auto& g0 = *vision_grids[0];
+        const size_t cv_size = g0.cells().size();
+        bool same_dims = cv_size > 0;
+        for (size_t gi = 1; gi < n_vision && same_dims; ++gi) {
+            const auto& g = *vision_grids[gi];
+            if (g.cells().size() != cv_size || g.width() != g0.width() ||
+                g.height() != g0.height() || g.cell_size() != g0.cell_size()) {
+                same_dims = false;
+            }
+        }
+        if (same_dims) {
+            combined_vision.assign(cv_size, 0);
+            u8* dst = combined_vision.data();
+            for (size_t gi = 0; gi < n_vision; ++gi) {
+                const i8* src = vision_grids[gi]->cells().data();
+                for (size_t k = 0; k < cv_size; ++k) {
+                    dst[k] |= static_cast<u8>(src[k] > 0);
+                }
+            }
+            cv_ptr = dst;
+            cv_w = g0.width();
+            cv_h = g0.height();
+            cv_cell = g0.cell_size();
+        }
+    }
+
+    const auto fast_detects = [&](const DecalBounds& rect, f32 y) -> bool {
+        if (!has_grids) return false;
+        const bool below = water_y > y;
+        bool has_los = !fog;
+        if (fog) {
+            if (!below) {
+                if (cv_ptr) {
+                    has_los = any_in_vision_mask(cv_ptr, cv_w, cv_h, cv_cell, rect.min_x,
+                                                 rect.min_z, rect.max_x, rect.max_z);
+                } else {
+                    for (size_t gi = 0; gi < n_vision; ++gi) {
+                        if (vision_grids[gi]->any_in(rect.min_x, rect.min_z, rect.max_x,
+                                                     rect.max_z)) {
+                            has_los = true;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for (size_t gi = 0; gi < n_water; ++gi) {
+                    if (water_grids[gi]->any_in(rect.min_x, rect.min_z, rect.max_x, rect.max_z)) {
+                        has_los = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!has_los) return false;
+        if (!has_vc || !vc_grid->any_in(rect.min_x, rect.min_z, rect.max_x, rect.max_z))
+            return true;
+        for (size_t gi = 0; gi < n_omni; ++gi) {
+            if (omni_grids[gi]->any_in(rect.min_x, rect.min_z, rect.max_x, rect.max_z)) return true;
+        }
+        return false;
+    };
+
+    const auto eval_effect = [&](const DecalSpec& spec, u32 seen_by, u32 created) -> u32 {
+        if ((seen_by & turn_bit) != 0) return seen_by;
+        const bool new_splat = spec.remove_tick != 0 && created + 10 > cur_tick;
+        if (spec.splat && !new_splat) return seen_by;
+        if (spec.army >= 0 && static_cast<size_t>(spec.army) < count) {
+            const size_t src = static_cast<size_t>(spec.army);
+            const bool src_exists =
+                (src < 32) ? ((valid_source_mask >> src & 1u) != 0) : armies.exists(src);
+            if (src_exists) {
+                const bool src_allied =
+                    (src < 32) ? ((allied_source_mask >> src & 1u) != 0) : armies.allied(turn, src);
+                if (!src_allied) {
+                    const DecalBounds rect =
+                        spec.has_bounds ? spec.cached_bounds : decal_bounds(spec);
+                    if (!fast_detects(rect, spec.position.y)) return seen_by;
+                }
+            }
+        }
+        return seen_by | reveal_mask;
+    };
+
+    if (n >= 1024 && worker_pool().workers() > 0) {
+        struct DecalTickResult {
+            IEffect* fx = nullptr;
+            u32 updated = 0;
+            u8 keep = 0;
+        };
+        thread_local std::vector<DecalTickResult> results;
+        results.resize(n);
+        const u32* const ids_ptr = unsettled_decals_.data();
+        DecalTickResult* const res_ptr = results.data();
+        worker_pool().parallel_for(n, 256, [&](size_t lo, size_t hi) {
+            for (size_t i = lo; i < hi; ++i) {
+                IEffect* fx = effect_registry_.find(ids_ptr[i]);
+                if (!fx || !fx->decal()) {
+                    res_ptr[i] = {};
+                    continue;
+                }
+                const DecalSpec& spec = *fx->decal();
+                const u32 created = fx->created_tick();
+                const u32 updated = eval_effect(spec, fx->seen_by(), created);
+                const u8 keep =
+                    decal_sight_settled(spec, updated, created, next_tick, lookers) ? 0u : 1u;
+                res_ptr[i] = {fx, updated, keep};
+            }
+        });
+        size_t kept = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const DecalTickResult& r = results[i];
+            if (!r.fx) continue;
+            if (r.updated != r.fx->seen_by()) r.fx->set_seen_by(r.updated);
+            if (r.keep) unsettled_decals_[kept++] = unsettled_decals_[i];
+        }
+        unsettled_decals_.resize(kept);
+        return;
+    }
+
     size_t kept = 0;
     for (const u32 id : unsettled_decals_) {
         IEffect* fx = effect_registry_.find(id);
         if (!fx || !fx->decal()) continue; // gone
-        fx->set_seen_by(decal_sight_on_tick(*fx->decal(), fx->seen_by(), fx->created_tick(),
-                                            tick_count_, armies));
-        // Kept while the next tick's look can still change it.
-        if (!decal_sight_settled(*fx->decal(), fx->seen_by(), fx->created_tick(), tick_count_ + 1,
-                                 lookers))
+        const DecalSpec& spec = *fx->decal();
+        const u32 created = fx->created_tick();
+        const u32 updated = eval_effect(spec, fx->seen_by(), created);
+        if (updated != fx->seen_by()) fx->set_seen_by(updated);
+        if (!decal_sight_settled(spec, updated, created, next_tick, lookers))
             unsettled_decals_[kept++] = id;
     }
     unsettled_decals_.resize(kept);
@@ -3082,7 +3354,10 @@ void SimState::tick() {
             lua_setlazysweep(L_, 1);
             lua_setmanualgc(L_, 1);
         }
-        lua_sweepstep(L_, LUA_SWEEP_SLICE);
+        {
+            PROFILE_ZONE("Sim::lua_sweep");
+            lua_sweepstep(L_, LUA_SWEEP_SLICE);
+        }
     }
 
     // Moho's command stream applies a beat's commands as it decodes them, before ++mCurTick.
@@ -3147,10 +3422,16 @@ void SimState::advance_tick() {
     sweep_ferry_beacons();
 
     // "No Rush": pin units that strayed beyond their confinement radius.
-    refollow_attached();
+    {
+        PROFILE_ZONE("Sim::refollow");
+        refollow_attached();
+    }
 
     update_visibility();
-    update_decal_sight();
+    {
+        PROFILE_ZONE("Sim::decal_sight");
+        update_decal_sight();
+    }
     {
         PROFILE_ZONE("Sim::influence_feed");
         feed_influence_map();
@@ -3245,6 +3526,7 @@ void SimState::end_beat(bool ticked) {
         beat_observer_(*this);
     }
     if (checksum_trace_ || recording_) {
+        PROFILE_ZONE("Sim::checksum");
         const ChecksumParts& parts = beat_checksum();
         if (checksum_trace_) {
             if (!checksum_trace_header_) {
@@ -3585,7 +3867,7 @@ void SimState::tick_armies() {
             }
             {
                 PROFILE_ZONE("Sim::armies_steer");
-                steer_units(*this, units);
+                steer_units(*this, std::span<Unit* const>(army_ptrs.data(), army_ptrs.size()));
             }
         }
         SimContext ctx = sim_context();
@@ -5158,6 +5440,7 @@ void SimState::sync_intel() {
         }
     }
     // Script entities' intel (VizMarkers), forgotten once the entity is gone.
+    size_t visited_painted = 0;
     if (!entity_intel_.empty()) {
         const auto wanted_of = [](const auto& intel) {
             Wanted wanted{};
@@ -5172,35 +5455,67 @@ void SimState::sync_intel() {
                 it = entity_intel_.erase(it);
                 continue;
             }
-            if (e->is_unit()) {
+            EntityIntel& ei = it->second;
+            if (!e->is_unit()) {
+                if (!ei.dirty && ei.painted_hint != nullptr) {
+                    PaintedIntel& rec = *ei.painted_hint;
+                    const Vector3& pos = e->position();
+                    if (rec.army == ei.army && !rec.moved && pos.x == rec.last_pos.x &&
+                        pos.y == rec.last_pos.y && pos.z == rec.last_pos.z) {
+                        rec.pass = pass;
+                        ++visited_painted;
+                        ++it;
+                        continue;
+                    }
+                    track_record(rec, false, ei.army, pos, ei.cached_wanted);
+                    ++visited_painted;
+                    ++it;
+                    continue;
+                }
+                if (ei.dirty) {
+                    ei.cached_wanted = wanted_of(ei.sources);
+                    ei.dirty = false;
+                }
+                bool fresh = false;
+                PaintedIntel* rec_ptr = ei.painted_hint;
+                if (!rec_ptr) {
+                    auto [pit, inserted] = painted_intel_.try_emplace(it->first);
+                    rec_ptr = &pit->second;
+                    ei.painted_hint = rec_ptr;
+                    fresh = inserted;
+                }
+                track_record(*rec_ptr, fresh, ei.army, e->position(), ei.cached_wanted);
+                ++visited_painted;
+            } else {
+                if (ei.dirty) {
+                    ei.cached_wanted = wanted_of(ei.sources);
+                    ei.dirty = false;
+                }
                 auto& u = static_cast<Unit&>(*e);
                 const bool fresh = !u.has_painted_intel();
                 if (fresh) {
                     u.painted_intel() = PaintedIntel{};
                     u.set_has_painted_intel(true);
                 }
-                track_record(u.painted_intel(), fresh, it->second.army, e->position(),
-                             wanted_of(it->second.sources));
+                track_record(u.painted_intel(), fresh, ei.army, e->position(), ei.cached_wanted);
                 sync_enabled_mask(u);
-            } else {
-                auto [pit, fresh] = painted_intel_.try_emplace(it->first);
-                track_record(pit->second, fresh, it->second.army, e->position(),
-                             wanted_of(it->second.sources));
             }
             ++it;
         }
     }
     // What is gone (departed units moved here on unregister + gone VizMarkers) takes its intel
-    // with it.
-    for (auto it = painted_intel_.begin(); it != painted_intel_.end();) {
-        if (it->second.pass == pass) {
-            ++it;
-            continue;
+    // with it. Skip the full map walk in O(1) when every entry was visited above.
+    if (visited_painted != painted_intel_.size()) {
+        for (auto it = painted_intel_.begin(); it != painted_intel_.end();) {
+            if (it->second.pass == pass) {
+                ++it;
+                continue;
+            }
+            for (size_t s = 0; s < kIntelSources; ++s)
+                if (const IntelHandle& h = it->second.handles[s]; h.enabled)
+                    paint_intel(it->second.army, static_cast<IntelSource>(s), h.pos, h.radius, -1);
+            it = painted_intel_.erase(it);
         }
-        for (size_t s = 0; s < kIntelSources; ++s)
-            if (const IntelHandle& h = it->second.handles[s]; h.enabled)
-                paint_intel(it->second.army, static_cast<IntelSource>(s), h.pos, h.radius, -1);
-        it = painted_intel_.erase(it);
     }
 }
 
@@ -5315,6 +5630,32 @@ u8 SimState::recon_in(f32 x0, f32 z0, f32 x1, f32 z1, f32 y, u32 viewer) const {
     if (any(viewer, map::IntelLayer::SonarCounter)) f &= static_cast<u8>(~kReconSonar);
     if (any(viewer, map::IntelLayer::VisionCounter)) f &= static_cast<u8>(~kReconLOS);
     return f;
+}
+
+bool SimState::los_in(f32 x0, f32 z0, f32 x1, f32 z1, f32 y, u32 viewer) const {
+    if (!intel_grids_ || viewer >= intel_grids_->armies()) return false;
+    const bool below = water_surface() > y;
+    const bool fog = intel_grids_->fog_of_war();
+    const u32 sharers = intel_sharers(viewer);
+    bool has_los = !fog;
+    if (fog) {
+        const auto layer = below ? map::IntelLayer::Water : map::IntelLayer::Vision;
+        for (u32 a = 0; a < intel_grids_->armies(); ++a) {
+            if ((sharers >> a & 1u) == 0) continue;
+            if (intel_grids_->grid(a, layer).any_in(x0, z0, x1, z1)) {
+                has_los = true;
+                break;
+            }
+        }
+    }
+    if (!has_los) return false;
+    const auto& vc = intel_grids_->grid(viewer, map::IntelLayer::VisionCounter);
+    if (!vc.has_sources() || !vc.any_in(x0, z0, x1, z1)) return true;
+    for (u32 a = 0; a < intel_grids_->armies(); ++a) {
+        if ((sharers >> a & 1u) == 0) continue;
+        if (intel_grids_->grid(a, map::IntelLayer::Omni).any_in(x0, z0, x1, z1)) return true;
+    }
+    return false;
 }
 
 void SimState::update_visibility() {

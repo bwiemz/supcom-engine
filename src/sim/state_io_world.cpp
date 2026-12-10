@@ -610,6 +610,8 @@ void StateIO::load(StateReader& r, IEffectRegistry& fx) {
             d.remove_tick = r.u32v();
             d.army = r.i32v();
             d.fidelity = r.u32v();
+            d.cached_bounds = decal_bounds(d);
+            d.has_bounds = true;
             e->decal_ = fx.alloc_decal_spec(d);
         }
         e->seen_by_ = r.u32v();

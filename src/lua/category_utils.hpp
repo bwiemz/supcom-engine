@@ -66,7 +66,14 @@ void evict_cached_category_matcher(lua_State* L, const void* table_ptr);
 /// Clear all cached compiled `CategoryMatcher` entries for `L`'s global Lua state.
 void invalidate_category_matcher_cache(lua_State* L);
 
-/// Check whether a unit's categories match a Lua category table (compiled
+/// Returns true if the Lua value at `idx` is an EntityCategory userdata.
+bool is_category_userdata(lua_State* L, int idx);
+
+/// Returns true if the Lua value at `idx` is an EntityCategory userdata or a
+/// legacy category expression table (e.g. unit-test `{__name = "LAND"}` literals).
+bool is_category_arg(lua_State* L, int idx);
+
+/// Check whether a unit's categories match a Lua category value (compiled
 /// for this one test: in a loop over units, compile a CategoryMatcher once).
 bool unit_matches_category(lua_State* L, int cat_idx,
                            const std::unordered_set<std::string>& unit_cats);

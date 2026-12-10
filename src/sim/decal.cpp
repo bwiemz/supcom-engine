@@ -24,7 +24,8 @@ u32 army_bit(size_t index) {
 /// detect the decal's bounds.
 bool visible_to(const DecalSpec& spec, size_t source, size_t observer, const DecalArmies& armies) {
     if (armies.allied(observer, source)) return true;
-    return armies.detects(observer, decal_bounds(spec), spec.position.y);
+    return armies.detects(observer, spec.has_bounds ? spec.cached_bounds : decal_bounds(spec),
+                          spec.position.y);
 }
 
 /// The source army, if the spec names one that exists.
@@ -53,6 +54,8 @@ DecalSpec make_decal_spec(const Vector3& centre, const Quaternion& orientation, 
     spec.size_x = size_x;
     spec.size_z = size_z;
     if (duration > 0.0f) spec.remove_tick = tick + static_cast<u32>(std::floor(duration * 10.0f));
+    spec.cached_bounds = decal_bounds(spec);
+    spec.has_bounds = true;
     return spec;
 }
 
@@ -99,8 +102,9 @@ u32 decal_sight_lookers(const DecalArmies& armies) {
 
 bool decal_sight_settled(const DecalSpec& spec, u32 seen_by, u32 created_tick, u32 tick,
                          u32 lookers) {
+    if ((seen_by & lookers) == lookers) return true;
     if (spec.splat) return !(spec.remove_tick != 0 && created_tick + 10 > tick);
-    return (seen_by & lookers) == lookers;
+    return false;
 }
 
 u32 decal_sight_on_tick(const DecalSpec& spec, u32 seen_by, u32 created_tick, u32 tick,

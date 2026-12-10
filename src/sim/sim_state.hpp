@@ -308,8 +308,16 @@ public:
         };
         i32 army = -1; ///< 0-based
         std::map<std::string, Source> sources;
+        // Transient sync_intel() caches (not serialized; invalidated on mutation/reload).
+        bool dirty = true;
+        std::array<std::pair<bool, u32>, kIntelSources> cached_wanted{};
+        PaintedIntel* painted_hint = nullptr;
     };
-    EntityIntel& entity_intel(EntityId id) { return entity_intel_[id]; }
+    EntityIntel& entity_intel(EntityId id) {
+        EntityIntel& ei = entity_intel_[id];
+        ei.dirty = true;
+        return ei;
+    }
     const EntityIntel* find_entity_intel(EntityId id) const {
         const auto it = entity_intel_.find(id);
         return it != entity_intel_.end() ? &it->second : nullptr;
@@ -342,6 +350,8 @@ public:
     /// ... of any part of a world rectangle at height `y` (GetReconFlagsForRect;
     /// a decal's bounds).
     u8 recon_in(f32 x0, f32 z0, f32 x1, f32 z1, f32 y, u32 viewer) const;
+    /// Fast exact `(recon_in(...) & kReconLOS) != 0` query for decal sight checks.
+    bool los_in(f32 x0, f32 z0, f32 x1, f32 z1, f32 y, u32 viewer) const;
     /// The armies whose grids army `viewer` reads: its own, and every army
     /// that calls it an ally (a bit each).
     u32 intel_sharers(u32 viewer) const;
@@ -994,6 +1004,10 @@ public:
     /// A decal or splat effect just made: update_decal_sight looks at it
     /// until its sight can't change any more.
     void track_decal(u32 effect_id) { unsettled_decals_.push_back(effect_id); }
+    /// Track `effect_id` only if future ticks can still change its visibility mask.
+    void track_decal_if_unsettled(u32 effect_id, const DecalSpec& spec, u32 seen_by);
+    /// Combined non-virtual decal_sight() + track_decal_if_unsettled() for hot CreateSplatOnBone.
+    u32 init_decal_sight(u32 effect_id, const DecalSpec& spec);
     IEffectRegistry& effect_registry() { return effect_registry_; }
     const IEffectRegistry& effect_registry() const { return effect_registry_; }
 

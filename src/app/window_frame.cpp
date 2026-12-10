@@ -344,6 +344,11 @@ void App::Window::pace_play_for(std::chrono::high_resolution_clock::time_point s
     // wait is spun, so the frame ends on time)
     if (opt.play_for <= 0) return;
     const auto frame_end = started + std::chrono::microseconds(16667);
+    const auto sleep_until = frame_end - std::chrono::milliseconds(1);
+    const auto now = std::chrono::high_resolution_clock::now();
+    if (now < sleep_until) {
+        std::this_thread::sleep_until(sleep_until);
+    }
     while (std::chrono::high_resolution_clock::now() < frame_end) std::this_thread::yield();
 }
 
