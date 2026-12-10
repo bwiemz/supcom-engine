@@ -574,6 +574,7 @@ void StateIO::save(StateWriter& w, const Navigator& n) {
     w.b(n.drove_moho_);
     w.u8v(n.collision_.type);
     w.b(n.steer_paused_);
+    // steer_epoch_, spline_epoch_: transient mutation epochs for parallel check_moho validation.
 }
 
 void StateIO::load(StateReader& r, Navigator& n, SimState& sim, i32 army) {
@@ -2554,7 +2555,8 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     // armed_army_units_, armed_overflow_army_units_, econ_units_, econ_army_units_,
     // econ_overflow_army_units_, army_units_dirty_, army_unit_cost_total_, army_unit_cost_dirty_,
     // proj_cells_,
-    // destroyed_this_tick_, live_queue_command_refs_, live_queue_command_refs_dirty_,
+    // destroyed_this_tick_, live_queue_command_refs_, released_command_ids_,
+    // live_queue_command_refs_dirty_,
     // rally_units_, rally_units_dirty_, pending_kill_cleanup_, pending_kill_cleanup_dirty_,
     // storage_units_, storage_units_dirty_, jammer_units_, jammer_units_dirty_,
     // dirty_blips_, gone_recon_entities_, dirty_coords_, dirty_coords_batch_,

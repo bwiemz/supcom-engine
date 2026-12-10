@@ -321,15 +321,70 @@ const std::vector<Vector3>& cached_path(PathCache& cache, const Unit& u) {
     return it->second;
 }
 
-/// Moho's PredictCollisionForSteerings: walk `rec`'s path and `other`'s
-/// together, every third node, and record in `rec`'s navigator the first
-/// meeting nearer than the one it holds.
+/// Pure read-only first OBB meeting between `rec` and `other`, independent of `rec`'s held
+/// collision so `preferred` candidates can be evaluated in parallel and combined per-candidate
+/// in canonical order with bit-exact Moho tie-breaking.
+struct FirstCollisionHit {
+    bool has_hit = false;
+    i32 tick = 0;
+    Vector3 at{};
+    Vector3 owner_at{};
+    f32 dist_sq = 0.0f;
+};
+
 template <typename RecView, typename OtherView>
-void predict_view(Unit& rec, const UnitObb2D& rec_obb, const RecView& rec_path, const Unit& other,
-                  const UnitObb2D& other_obb, const OtherView& other_path, i32 now) {
-    if (rec_path.empty() && other_path.empty()) return;
-    Navigator& nav = rec.navigator();
-    if (nav.collision().other == other.entity_id()) nav.clear_collision();
+FirstCollisionHit first_collision_readonly(const Unit& rec, const UnitObb2D& rec_obb,
+                                           const RecView& rec_path, const Unit& other,
+                                           const UnitObb2D& other_obb, const OtherView& other_path,
+                                           i32 now) {
+    if (rec_path.empty() && other_path.empty()) return {};
+    const bool ignore_braking = same_formation_layer(rec, other);
+    Vector3 rec_at = rec.position();
+    Vector3 other_at = other.position();
+    Vector3 rec_vel = rec.velocity();
+    Vector3 other_vel = other.velocity();
+    const f32 rec_per = rec_obb.per;
+    const f32 other_per = other_obb.per;
+    const int rec_size = static_cast<int>(rec_path.size());
+    const int other_size = static_cast<int>(other_path.size());
+    for (int step = 0;; step += kStep) {
+        if (rec_size > 0) {
+            if (step >= rec_size) return {};
+            const Vector3& p = rec_path.at(static_cast<size_t>(step));
+            rec_vel = step > 0 ? Vector3{(p.x - rec_at.x) / rec_per, (p.y - rec_at.y) / rec_per,
+                                         (p.z - rec_at.z) / rec_per}
+                               : rec.velocity();
+            rec_at = p;
+        }
+        if (other_size > 0) {
+            if (step >= other_size) return {};
+            const Vector3& p = other_path.at(static_cast<size_t>(step));
+            other_vel =
+                step > 0 ? Vector3{(p.x - other_at.x) / other_per, (p.y - other_at.y) / other_per,
+                                   (p.z - other_at.z) / other_per}
+                         : other.velocity();
+            other_at = p;
+        }
+        if (will_collide_obb(rec_obb, rec_at, rec_vel, other_obb, other_at, other_vel,
+                             ignore_braking)) {
+            return {true, now + step, other_at, rec_at, distance_sq(rec_at, other_at)};
+        }
+        if (rec_size == 0 && other_size == 0) return {};
+    }
+}
+
+/// Pure read-only PredictCollisionForSteerings into `rec_col`; returns true if `rec_col` changed.
+template <typename RecView, typename OtherView>
+bool predict_collision_readonly(const Unit& rec, const UnitObb2D& rec_obb, const RecView& rec_path,
+                                const Unit& other, const UnitObb2D& other_obb,
+                                const OtherView& other_path, i32 now,
+                                Navigator::Collision& rec_col) {
+    if (rec_path.empty() && other_path.empty()) return false;
+    bool mutated = false;
+    if (rec_col.other == other.entity_id()) {
+        rec_col = {};
+        mutated = true;
+    }
     const bool ignore_braking = same_formation_layer(rec, other);
     Vector3 rec_at = rec.position();
     Vector3 other_at = other.position();
@@ -346,9 +401,9 @@ void predict_view(Unit& rec, const UnitObb2D& rec_obb, const RecView& rec_path, 
     const int rec_size = static_cast<int>(rec_path.size());
     const int other_size = static_cast<int>(other_path.size());
     for (int step = 0;; step += kStep) {
-        if (nav.has_collision() && nav.collision().tick < now + step) return;
+        if (rec_col.other && rec_col.tick < now + step) return mutated;
         if (rec_size > 0) {
-            if (step >= rec_size) return;
+            if (step >= rec_size) return mutated;
             const Vector3& p = rec_path.at(static_cast<size_t>(step));
             rec_vel = step > 0 ? Vector3{(p.x - rec_at.x) / rec_per, (p.y - rec_at.y) / rec_per,
                                          (p.z - rec_at.z) / rec_per}
@@ -356,7 +411,7 @@ void predict_view(Unit& rec, const UnitObb2D& rec_obb, const RecView& rec_path, 
             rec_at = p;
         }
         if (other_size > 0) {
-            if (step >= other_size) return;
+            if (step >= other_size) return mutated;
             const Vector3& p = other_path.at(static_cast<size_t>(step));
             other_vel =
                 step > 0 ? Vector3{(p.x - other_at.x) / other_per, (p.y - other_at.y) / other_per,
@@ -364,21 +419,37 @@ void predict_view(Unit& rec, const UnitObb2D& rec_obb, const RecView& rec_path, 
                          : other.velocity();
             other_at = p;
         }
-        const bool has_col = nav.has_collision();
-        if (has_col && nav.collision().tick == now + step) {
-            if (!(distance_sq(rec_at, nav.collision().at) > distance_sq(rec_at, other_at))) {
-                return;
+        const bool has_col = static_cast<bool>(rec_col.other);
+        if (has_col && rec_col.tick == now + step) {
+            if (!(distance_sq(rec_at, rec_col.at) > distance_sq(rec_at, other_at))) {
+                return mutated;
             }
         }
         if (will_collide_obb(rec_obb, rec_at, rec_vel, other_obb, other_at, other_vel,
                              ignore_braking)) {
-            const f32 held = has_col ? distance_sq(rec_at, nav.collision().at) : 9999.0f;
+            const f32 held = has_col ? distance_sq(rec_at, rec_col.at) : 9999.0f;
             if (held > distance_sq(rec_at, other_at)) {
-                nav.set_collision({other.entity_id(), now + step, other_at, 1});
+                rec_col = {other.entity_id(), now + step, other_at, 1};
+                mutated = true;
             }
-            return;
+            return mutated;
         }
-        if (rec_size == 0 && other_size == 0) return;
+        if (rec_size == 0 && other_size == 0) return mutated;
+    }
+}
+
+/// Moho's PredictCollisionForSteerings: walk `rec`'s path and `other`'s
+/// together, every third node, and record in `rec`'s navigator the first
+/// meeting nearer than the one it holds.
+template <typename RecView, typename OtherView>
+void predict_view(Unit& rec, const UnitObb2D& rec_obb, const RecView& rec_path, const Unit& other,
+                  const UnitObb2D& other_obb, const OtherView& other_path, i32 now) {
+    Navigator& nav = rec.navigator();
+    Navigator::Collision col = nav.collision();
+    if (predict_collision_readonly(rec, rec_obb, rec_path, other, other_obb, other_path, now,
+                                   col)) {
+        if (!col.other) nav.clear_collision();
+        else nav.set_collision(col);
     }
 }
 
@@ -1096,8 +1167,21 @@ struct SteeringScratch {
 
 struct PreSteerSlot {
     static constexpr u32 kDeferredBit = 0x80000000u;
+    struct PrefPre {
+        u32 entry_idx = 0;
+        u32 spline_epoch = 0;
+        FirstCollisionHit hit{};
+    };
+    struct DefPre {
+        u32 entry_idx = 0;
+        u32 steer_epoch = 0;
+        bool mutated = false;
+        Navigator::Collision col{};
+    };
     Unit* owner = nullptr;
+    u32 owner_unit_idx = 0;
     bool has_spline_plan = false;
+    bool run_narrow = false;
     bool has_spline = false;
     bool carry_on = false;
     bool want_stop_cands = false;
@@ -1112,7 +1196,42 @@ struct PreSteerSlot {
     std::vector<u32> cands; ///< packed `entry_idx | (is_deferred ? kDeferredBit : 0)`
     std::vector<u32>
         stop_cands; ///< secondary nodes==0 gather when pushed unit stops & also replans
+    // Parallel check_moho narrowphase results (validated per-candidate by
+    // spline_epoch/steer_epoch, including +1 after-advance prediction for earlier same-army units).
+    bool has_narrow = false;
+    bool narrow_ready = false;
+    bool narrow_owner_has_spline = false;
+    u32 narrow_owner_spline_epoch = 0;
+    u32 expected_owner_spline_epoch = 0;
+    size_t narrow_owner_nodes = 0;
+    std::vector<PrefPre> pref_pre;
+    std::vector<DefPre> def_pre;
 };
+
+SteerGrid& tls_steer_grid() {
+    thread_local SteerGrid grid;
+    return grid;
+}
+
+const SteerGrid* ensure_steer_grid(SimState& sim, bool allow_build) {
+    if (!sim.moho_pathing() || !sim.entity_registry().collision_cells().initialized()) {
+        return nullptr;
+    }
+    SteerGrid& grid = tls_steer_grid();
+    const auto& cc = sim.entity_registry().collision_cells();
+    const u64 cur_sim_gen = SimState::sim_generation();
+    const u64 cur_units_epoch = cc.units_epoch();
+    const u64 cur_destroy_epoch = sim.entity_registry().destroy_epoch();
+    const size_t cur_destroyed_count = sim.entity_registry().destroyed_this_tick().size();
+    if (grid.matches(&sim, cur_sim_gen, sim.tick_count(), cur_units_epoch, cur_destroy_epoch,
+                     cur_destroyed_count)) {
+        return &grid;
+    }
+    if (!allow_build) return nullptr;
+    grid.build(cc, &sim, cur_sim_gen, sim.tick_count(), cur_units_epoch, cur_destroy_epoch,
+               cur_destroyed_count);
+    return &grid;
+}
 
 } // namespace
 
@@ -1151,9 +1270,87 @@ void check_moho(SimState& sim, Unit& owner, PreSteerSlot* pre = nullptr,
     scratch.deferred.clear();
 
     const std::vector<u32>* pre_cands = nullptr;
+    bool use_primary_pre = false;
     if (grid && pre) {
-        if (pre->has_cands && pre->radius == radius) pre_cands = &pre->cands;
-        else if (pre->has_stop_cands && pre->stop_radius == radius) pre_cands = &pre->stop_cands;
+        if (pre->has_cands && pre->radius == radius) {
+            pre_cands = &pre->cands;
+            use_primary_pre = true;
+        } else if (pre->has_stop_cands && pre->stop_radius == radius) {
+            pre_cands = &pre->stop_cands;
+        }
+    }
+    if (use_primary_pre && pre->has_narrow && pre->narrow_ready &&
+        pre->narrow_owner_has_spline == nav.has_spline() &&
+        pre->narrow_owner_nodes == owner_path.size() &&
+        pre->narrow_owner_spline_epoch == nav.spline_epoch()) {
+        const SteerEntry* const ent_ptr = grid->entries.data();
+        const UnitObb2D owner_obb = UnitObb2D::make(owner);
+        Navigator::Collision best_col{};
+        bool owner_has_col0 = false;
+        f32 owner_held0 = 9999.0f;
+        EntityId owner_col_other{};
+        for (const auto& pp : pre->pref_pre) {
+            const SteerEntry& e = ent_ptr[pp.entry_idx];
+            Unit& c = *e.unit;
+            const Navigator& cn = c.navigator();
+            if (cn.spline_epoch() == pp.spline_epoch) {
+                if (pp.hit.has_hit && (!best_col.other || pp.hit.tick <= best_col.tick)) {
+                    const f32 held =
+                        best_col.other ? distance_sq(pp.hit.owner_at, best_col.at) : 9999.0f;
+                    if (held > pp.hit.dist_sq) {
+                        best_col = {c.entity_id(), pp.hit.tick, pp.hit.at, 1};
+                        if (best_col.tick == now) {
+                            owner_has_col0 = true;
+                            owner_col_other = best_col.other;
+                            owner_held0 = distance_sq(owner_at0, best_col.at);
+                        }
+                    }
+                }
+                continue;
+            }
+            const bool has_sp = cn.has_spline();
+            if (has_sp && cn.spline().type() == path::PathType::Sidestep) continue;
+            if (!has_sp && (e.flags & SteerEntry::kCanFly) == 0) continue;
+            if (owner_has_col0 && owner_col_other != c.entity_id()) {
+                const Vector3 c_at0 = first_pos_of(c);
+                if (!(owner_held0 > distance_sq(owner_at0, c_at0))) continue;
+            }
+            UnitObb2D obb = e.obb;
+            obb.per = has_sp ? kTick : kStep * kTick;
+            predict_collision_readonly(owner, owner_obb, owner_path, c, obb, spline_view(c), now,
+                                       best_col);
+            if (best_col.other && best_col.tick == now) {
+                owner_has_col0 = true;
+                owner_col_other = best_col.other;
+                owner_held0 = distance_sq(owner_at0, best_col.at);
+            }
+        }
+        if (best_col.other) nav.set_collision(best_col);
+        for (const auto& dp : pre->def_pre) {
+            const SteerEntry& e = ent_ptr[dp.entry_idx];
+            Unit& c = *e.unit;
+            Navigator& cn = c.navigator();
+            if (cn.steer_epoch() == dp.steer_epoch) {
+                if (dp.mutated) {
+                    if (!dp.col.other) cn.clear_collision();
+                    else cn.set_collision(dp.col);
+                }
+                continue;
+            }
+            const bool has_sp = cn.has_spline();
+            if (has_sp && cn.spline().type() == path::PathType::Sidestep) continue;
+            if (cn.has_collision() && cn.collision().tick == now &&
+                cn.collision().other != owner_ctx.owner_id) {
+                const Vector3 c_at0 = first_pos_of(c);
+                if (!(distance_sq(c_at0, cn.collision().at) > distance_sq(c_at0, owner_at0))) {
+                    continue;
+                }
+            }
+            UnitObb2D obb = e.obb;
+            obb.per = has_sp ? kTick : kStep * kTick;
+            predict_view(c, obb, spline_view(c), owner, owner_obb, owner_path, now);
+        }
+        return;
     }
     if (pre_cands) {
         const SteerEntry* const ent_ptr = grid->entries.data();
@@ -1621,7 +1818,13 @@ void steer_stop_impl(SimState& sim, Unit& u, PreSteerSlot* pre = nullptr,
     Navigator& nav = u.navigator();
     if (nav.has_spline()) {
         const bool remaining = !nav.spline().empty();
+        const bool match_pre = pre && pre->has_narrow && !pre->narrow_owner_has_spline &&
+                               nav.spline_epoch() == pre->expected_owner_spline_epoch;
         nav.spline_stop();
+        if (match_pre) {
+            pre->narrow_owner_spline_epoch = nav.spline_epoch();
+            pre->narrow_ready = true;
+        }
         if (remaining) {
             check_moho(sim, u, pre, grid);
         }
@@ -1667,6 +1870,10 @@ void steer_moho(SimState& sim, Unit& u, PreSteerSlot* pre = nullptr,
             pre->dest.x == target.x && pre->dest.y == target.y && pre->dest.z == target.z) {
             nav.adopt_spline(std::move(pre->spline));
             pre->has_spline = false;
+            if (pre->has_narrow && pre->narrow_owner_has_spline) {
+                pre->narrow_owner_spline_epoch = nav.spline_epoch();
+                pre->narrow_ready = true;
+            }
         } else {
             nav.spline_generate(u, target, type, carry_on);
         }
@@ -1958,27 +2165,17 @@ void steer_units(SimState& sim, std::span<Unit* const> units) {
     const i32 now = static_cast<i32>(sim.tick_count());
     PathCache cache;
 
-    // Flat per-army read-only steering grid + parallel broadphase/spline pre-pass:
+    // Flat per-army read-only steering grid + parallel broadphase/spline/narrowphase pre-pass:
     // builds a compact contiguous cache of steerable units in exact Moho CollisionCells LIFO
     // order (precomputing forward(), UnitObb2D, world AABB, reach, and rank flags once) so
     // check_moho never chases scattered 2 KB Units or recomputes atan2/sin/cos per neighbor.
-    thread_local SteerGrid steer_grid;
     thread_local std::vector<PreSteerSlot> pre_slots;
     thread_local std::vector<i32> unit_to_slot;
     const SteerGrid* grid_ptr = nullptr;
     bool use_pre = false;
     if (sim.moho_pathing() && sim.entity_registry().collision_cells().initialized()) {
-        const auto& cc = sim.entity_registry().collision_cells();
-        const u64 cur_sim_gen = SimState::sim_generation();
-        const u64 cur_units_epoch = cc.units_epoch();
-        const u64 cur_destroy_epoch = sim.entity_registry().destroy_epoch();
-        const size_t cur_destroyed_count = sim.entity_registry().destroyed_this_tick().size();
-        const bool grid_fresh =
-            steer_grid.matches(&sim, cur_sim_gen, sim.tick_count(), cur_units_epoch,
-                               cur_destroy_epoch, cur_destroyed_count);
-        if (grid_fresh) {
-            grid_ptr = &steer_grid;
-        } else if (units.size() >= 64) {
+        grid_ptr = ensure_steer_grid(sim, false);
+        if (!grid_ptr && units.size() >= 64) {
             size_t moho_count = 0;
             for (Unit* u : units) {
                 if (!u || !u->in_registry() || u->destroyed()) continue;
@@ -1986,9 +2183,7 @@ void steer_units(SimState& sim, std::span<Unit* const> units) {
                 if ((nav.moho_active() || nav.has_spline()) && steers_moho(*u)) ++moho_count;
             }
             if (moho_count >= 128) {
-                steer_grid.build(cc, &sim, cur_sim_gen, sim.tick_count(), cur_units_epoch,
-                                 cur_destroy_epoch, cur_destroyed_count);
-                grid_ptr = &steer_grid;
+                grid_ptr = ensure_steer_grid(sim, true);
             }
         }
         if (grid_ptr && units.size() >= 16 && WorkerPool::instance().workers() > 0) {
@@ -2080,7 +2275,10 @@ void steer_units(SimState& sim, std::span<Unit* const> units) {
                 if (job_count >= pre_slots.size()) pre_slots.emplace_back();
                 PreSteerSlot& s = pre_slots[job_count];
                 s.owner = u;
+                s.owner_unit_idx = static_cast<u32>(i);
                 s.has_spline_plan = has_spline_plan;
+                s.run_narrow =
+                    has_spline_plan || (nav.collision().type == 1 && now >= nav.collision().tick);
                 s.has_spline = false;
                 s.carry_on = carry_on;
                 s.want_stop_cands = want_stop_cands;
@@ -2093,6 +2291,10 @@ void steer_units(SimState& sim, std::span<Unit* const> units) {
                 s.existing_nodes = existing_nodes;
                 s.cands.clear();
                 s.stop_cands.clear();
+                s.has_narrow = false;
+                s.narrow_ready = false;
+                s.pref_pre.clear();
+                s.def_pre.clear();
                 unit_to_slot[i] = static_cast<i32>(job_count);
                 ++job_count;
             }
@@ -2102,6 +2304,29 @@ void steer_units(SimState& sim, std::span<Unit* const> units) {
                 if (const map::Terrain* t = sim.terrain()) {
                     (void)t->cell_caps_lut();
                 }
+                // Dense lookup from unit Moho serial (`moho() & 0xFFFFFu`) to position in `units`
+                // so parallel narrowphase can predict the +1 advance_motion_node() shift of
+                // earlier same-army neighbors (whose spline_epoch/steer_epoch will bump by +1).
+                thread_local std::vector<i32> ent_order;
+                u32 max_idx = 0;
+                for (Unit* u : units) {
+                    if (u && u->in_registry() && !u->destroyed()) {
+                        max_idx = std::max(max_idx, u->entity_id().moho() & 0xFFFFFu);
+                    }
+                }
+                if (ent_order.size() <= max_idx) {
+                    ent_order.resize(static_cast<size_t>(max_idx) + 1, -1);
+                }
+                for (size_t i = 0; i < units.size(); ++i) {
+                    Unit* u = units[i];
+                    if (u && u->in_registry() && !u->destroyed()) {
+                        ent_order[u->entity_id().moho() & 0xFFFFFu] = static_cast<i32>(i);
+                    }
+                }
+                Unit* const* const units_ptr = units.data();
+                const i32* const ent_order_ptr = ent_order.data();
+                const size_t ent_order_n = ent_order.size();
+                const i32* const unit_to_slot_ptr = unit_to_slot.data();
                 PreSteerSlot* const slots_ptr = pre_slots.data();
                 const SteerGrid* const g_ptr = grid_ptr;
                 WorkerPool::instance().parallel_for(job_count, 8, [&](size_t lo, size_t hi) {
@@ -2133,6 +2358,90 @@ void steer_units(SimState& sim, std::span<Unit* const> units) {
                                                   (is_def ? PreSteerSlot::kDeferredBit : 0u));
                             });
                         s.has_cands = true;
+                        // Speculatively evaluate check_moho's narrowphase in parallel only for
+                        // units scheduled to run check_moho (spline plans or due resolutions);
+                        // serial commit validates each candidate independently via epoch (+1 for
+                        // earlier same-army neighbors expected to call advance_motion_node()).
+                        if (s.run_narrow && !s.cands.empty()) {
+                            const bool will_have_spline = s.has_spline || s.existing_nodes > 0;
+                            SplineView owner_view{};
+                            if (s.has_spline) {
+                                const auto& nds = s.spline.nodes();
+                                owner_view = {nds.data(), nds.size()};
+                            } else if (s.existing_nodes > 0) {
+                                owner_view = spline_view(owner);
+                            }
+                            UnitObb2D owner_obb = UnitObb2D::make(owner);
+                            owner_obb.per = will_have_spline ? kTick : kStep * kTick;
+                            const Vector3 owner_at0 =
+                                owner_view.empty() ? owner.position() : owner_view.at(0);
+                            const SteerEntry* const ent_ptr = g_ptr->entries.data();
+                            for (const u32 packed : s.cands) {
+                                const u32 eidx = packed & ~PreSteerSlot::kDeferredBit;
+                                const bool is_def = (packed & PreSteerSlot::kDeferredBit) != 0;
+                                const SteerEntry& e = ent_ptr[eidx];
+                                const Unit& c = *e.unit;
+                                const Navigator& cn = c.navigator();
+                                const bool has_sp = cn.has_spline();
+                                const u32 c_ent_idx = e.entity_id.moho() & 0xFFFFFu;
+                                const i32 raw_ord =
+                                    (e.army == owner_ctx.army && c_ent_idx < ent_order_n)
+                                        ? ent_order_ptr[c_ent_idx]
+                                        : -1;
+                                const i32 c_ord =
+                                    (raw_ord >= 0 && units_ptr[raw_ord] == e.unit) ? raw_ord : -1;
+                                const bool expect_adv =
+                                    c_ord >= 0 && static_cast<u32>(c_ord) < s.owner_unit_idx &&
+                                    has_sp && !cn.spline().at_end() && !c.pushed() &&
+                                    (unit_to_slot_ptr[c_ord] < 0 ||
+                                     !slots_ptr[unit_to_slot_ptr[c_ord]].has_spline_plan);
+                                SplineView cv = spline_view(c);
+                                if (expect_adv && cv.count > 0) {
+                                    cv = {cv.data + 1, cv.count - 1};
+                                }
+                                if (!is_def) {
+                                    const u32 exp_epoch =
+                                        cn.spline_epoch() + (expect_adv ? 1u : 0u);
+                                    FirstCollisionHit hit{};
+                                    if (!(has_sp &&
+                                          cn.spline().type() == path::PathType::Sidestep) &&
+                                        (has_sp || (e.flags & SteerEntry::kCanFly) != 0)) {
+                                        UnitObb2D obb = e.obb;
+                                        obb.per = has_sp ? kTick : kStep * kTick;
+                                        hit = first_collision_readonly(owner, owner_obb, owner_view,
+                                                                       c, obb, cv, now);
+                                    }
+                                    s.pref_pre.push_back({eidx, exp_epoch, hit});
+                                } else {
+                                    const u32 exp_epoch = cn.steer_epoch() + (expect_adv ? 1u : 0u);
+                                    bool mutated = false;
+                                    Navigator::Collision c_col = cn.collision();
+                                    bool skip =
+                                        has_sp && cn.spline().type() == path::PathType::Sidestep;
+                                    if (!skip && cn.has_collision() && cn.collision().tick == now &&
+                                        cn.collision().other != owner_ctx.owner_id) {
+                                        const Vector3 c_at0 = cv.empty() ? c.position() : cv.at(0);
+                                        if (!(distance_sq(c_at0, cn.collision().at) >
+                                              distance_sq(c_at0, owner_at0))) {
+                                            skip = true;
+                                        }
+                                    }
+                                    if (!skip) {
+                                        UnitObb2D obb = e.obb;
+                                        obb.per = has_sp ? kTick : kStep * kTick;
+                                        mutated = predict_collision_readonly(
+                                            c, obb, cv, owner, owner_obb, owner_view, now, c_col);
+                                    }
+                                    s.def_pre.push_back({eidx, exp_epoch, mutated, c_col});
+                                }
+                            }
+                            s.has_narrow = true;
+                            s.narrow_ready = !s.has_spline && s.existing_nodes > 0;
+                            s.narrow_owner_has_spline = will_have_spline;
+                            s.expected_owner_spline_epoch = owner.navigator().spline_epoch();
+                            s.narrow_owner_spline_epoch = s.expected_owner_spline_epoch;
+                            s.narrow_owner_nodes = owner_view.size();
+                        }
                         if (s.want_stop_cands && base_r != radius) {
                             s.stop_radius = base_r;
                             g_ptr->for_each_meeting_sphere(
@@ -2147,6 +2456,11 @@ void steer_units(SimState& sim, std::span<Unit* const> units) {
                         }
                     }
                 });
+                for (Unit* u : units) {
+                    if (u && u->in_registry() && !u->destroyed()) {
+                        ent_order[u->entity_id().moho() & 0xFFFFFu] = -1;
+                    }
+                }
             }
         }
     }
@@ -2215,7 +2529,8 @@ void note_platform_candidates(SimState& sim, Unit& owner) {
 }
 
 void steer_stop(SimState& sim, Unit& u) {
-    steer_stop_impl(sim, u, nullptr, nullptr);
+    const SteerGrid* grid = ensure_steer_grid(sim, sim.entity_registry().count() >= 128);
+    steer_stop_impl(sim, u, nullptr, grid);
 }
 
 void steer_no_waypoints(SimState& sim, Unit& u) {
