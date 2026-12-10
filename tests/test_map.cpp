@@ -106,6 +106,26 @@ TEST_CASE("The map's water ratio samples as Moho's does", "[map]") {
     CHECK(Terrain(hm, 0.0f, true).water_ratio() == 0.0f); // level with it isn't under
     CHECK(Terrain(Heightmap(8, 8, 1.0f, std::vector<u16>(81, 0)), 50.0f, true).water_ratio() ==
           0.0f); // too small to sample
+
+    // Cached water_ratio must stay bit-exact across flatten(), set_flattenings(), and
+    // copy_deformations_from().
+    Terrain t(hm, 50.0f, true);
+    REQUIRE_THAT(t.water_ratio(), WithinAbs(0.5, 1e-6)); // primes cache (18 of 36 samples)
+    // Raise sample (8, 8) above water -> 17 of 36
+    t.flatten(7, 7, 2, 2, 100.0f);
+    CHECK(t.water_ratio() == Terrain(t.heightmap(), 50.0f, true).water_ratio());
+    CHECK_THAT(t.water_ratio(), WithinAbs(17.0 / 36.0, 1e-6));
+    // Flatten between sample points (no 8*i, 8*k hit) -> unchanged
+    t.flatten(1, 1, 3, 3, 0.0f);
+    CHECK(t.water_ratio() == Terrain(t.heightmap(), 50.0f, true).water_ratio());
+    // Lower dry samples (32, 8) and (32, 16) below water -> 19 of 36
+    t.flatten(32, 8, 1, 9, 0.0f);
+    CHECK(t.water_ratio() == Terrain(t.heightmap(), 50.0f, true).water_ratio());
+    CHECK_THAT(t.water_ratio(), WithinAbs(19.0 / 36.0, 1e-6));
+    // Clearing flattenings restores the original ratio
+    t.set_flattenings({});
+    CHECK(t.water_ratio() == Terrain(hm, 50.0f, true).water_ratio());
+    CHECK_THAT(t.water_ratio(), WithinAbs(0.5, 1e-6));
 }
 
 namespace {

@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include "blueprints/blueprint_store.hpp"
 #include "sim/blueprint_categories.hpp"
 
 extern "C" {
@@ -65,4 +66,47 @@ TEST_CASE("the blueprint's own id is one of its categories", "[categories]") {
           std::unordered_set<std::string>{"LAND", "uel0201"});
     CHECK(categories_of("{ BlueprintId = 7, Categories = { 'LAND' } }") ==
           std::unordered_set<std::string>{"LAND"});
+}
+
+TEST_CASE("BlueprintCategoryIndex stays cached when rebind leaves unregistered blueprints",
+          "[categories]") {
+    LuaGuard g;
+    osc::blueprints::BlueprintStore store{g.L};
+
+    const auto reg = [&](const char* src) {
+        const std::string chunk = std::string("return ") + src;
+        REQUIRE(luaL_loadbuffer(g.L, chunk.data(), chunk.size(), "bp") == 0);
+        REQUIRE(lua_pcall(g.L, 0, 1, 0) == 0);
+        store.register_blueprint(g.L, osc::blueprints::BlueprintType::Unit, lua_gettop(g.L));
+        lua_pop(g.L, 1);
+    };
+
+    // Simulate lobby -> modded match reload: old front-end blueprint stays in store
+    // with lua_ref == -1 after rebind, while only modded/active blueprints re-register.
+    reg("{ BlueprintId = 'stale_lobby_unit', Categories = { 'LAND' } }");
+    reg("{ BlueprintId = 'uel0201', Categories = { 'LAND', 'TECH1' } }");
+    store.rebind(g.L);
+    reg("{ BlueprintId = 'uel0201', Categories = { 'LAND', 'TECH1' } }");
+    REQUIRE(store.total_count() == 2);
+    REQUIRE(store.registered_count() == 1);
+
+    const auto* first = osc::sim::get_blueprint_category_index(g.L, &store);
+    REQUIRE(first != nullptr);
+    const osc::u64 v1 = first->version();
+    CHECK(first->find("uel0201") != nullptr);
+    CHECK(first->find("stale_lobby_unit") == nullptr);
+
+    // Repeated lookups must hit the cache rather than rebuilding every call.
+    const auto* second = osc::sim::get_blueprint_category_index(g.L, &store);
+    REQUIRE(second == first);
+    CHECK(second->version() == v1);
+
+    // Registering a new blueprint bumps the store epoch and refreshes the cache.
+    reg("{ BlueprintId = 'uel0202', Categories = { 'LAND', 'TECH2' } }");
+    const auto* third = osc::sim::get_blueprint_category_index(g.L, &store);
+    REQUIRE(third != nullptr);
+    CHECK(third->version() > v1);
+    CHECK(third->find("uel0202") != nullptr);
+
+    osc::sim::invalidate_blueprint_category_index(g.L);
 }

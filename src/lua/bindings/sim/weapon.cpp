@@ -270,7 +270,11 @@ static int weapon_CreateProjectile(lua_State* L) {
     const unsigned int flags = lua_get_cobject(L, 1, &c_obj, nullptr, &c_unit);
     auto* w = (flags & LUA_COBJECT_OBJ) ? static_cast<sim::Weapon*>(c_obj) : nullptr;
     auto* unit = (flags & LUA_COBJECT_CUNIT) ? static_cast<sim::Unit*>(c_unit) : nullptr;
-    if (!w || !unit || unit->destroyed()) { lua_pushnil(L); return 1; }
+    // Allow firing during the unit's death tick while it awaits end-of-tick deletion.
+    if (!w || !unit) {
+        lua_pushnil(L);
+        return 1;
+    }
 
     auto* sim = get_sim(L);
     if (!sim) { lua_pushnil(L); return 1; }

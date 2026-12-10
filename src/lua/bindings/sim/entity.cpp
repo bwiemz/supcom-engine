@@ -845,7 +845,13 @@ static void aim_projectile(sim::Projectile& p, const sim::Vector3& dir, f32 spee
 // (GetRandomInitialSpeed): retail's death sparks, fire and plumes fly up and out.
 static int entity_CreateProjectile(lua_State* L) {
     auto* e = check_entity(L);
-    if (!e || e->destroyed()) { lua_pushnil(L); return 1; }
+    // Moho allows spawning projectiles from an entity marked destroyed awaiting
+    // end-of-tick deletion (e.g. OnImpact scripts calling self:Destroy() before
+    // spawning secondary effect projectiles).
+    if (!e) {
+        lua_pushnil(L);
+        return 1;
+    }
 
     auto* sim = get_sim(L);
     if (!sim) { lua_pushnil(L); return 1; }
@@ -892,7 +898,11 @@ static int entity_CreateProjectile(lua_State* L) {
 // unit's parts this way, up and out (DebrisBoneAttach*).
 static int entity_CreateProjectileAtBone(lua_State* L) {
     auto* e = check_entity(L);
-    if (!e || e->destroyed()) { lua_pushnil(L); return 1; }
+    // Retail and mods toss debris/effects from destroyed units during death ticks.
+    if (!e) {
+        lua_pushnil(L);
+        return 1;
+    }
 
     auto* sim = get_sim(L);
     if (!sim) { lua_pushnil(L); return 1; }
