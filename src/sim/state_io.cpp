@@ -642,7 +642,8 @@ void StateIO::save(StateWriter& w, const SimState& sim) {
     // raised_platform_grid_w_, raised_platform_grid_h_, raised_platform_cached_count_,
     // raised_platforms_grid_dirty_, units_by_army_dirty_, units_by_army_cache_,
     // force_serial_weapons_, force_serial_orders_, force_serial_projectiles_,
-    // force_serial_recon_, force_serial_units_, path_speculator_, effect_detached_full_scan_:
+    // force_serial_recon_, force_serial_units_, path_speculator_, effect_detached_full_scan_,
+    // pending_command_checks_, prev_rally_held_, command_gc_full_scan_:
     // transient caches/epochs/test-knobs.
     save_by_id(w, sim.prev_entity_vis_, [&](const auto& snaps) {
         for (const SimState::EntityVisSnapshot& s : snaps) {
@@ -894,6 +895,9 @@ void StateIO::load(StateReader& r, SimState& sim) {
     sim.sim_commands_ = std::set<u32>(held.begin(), held.end());
     const std::vector<u32> players = load_ids(r);
     sim.player_commands_ = std::set<u32>(players.begin(), players.end());
+    sim.pending_command_checks_.clear();
+    sim.prev_rally_held_.clear();
+    sim.command_gc_full_scan_ = true;
     sim.next_command_serial_ = r.u32v();
     sim.player_commands_issued_ = r.u32v();
     sim.game_ended_ = r.b();

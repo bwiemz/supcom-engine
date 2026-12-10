@@ -1600,6 +1600,7 @@ void EntityRegistry::invalidate_unit_indexes() const {
     army_unit_cost_dirty_.fill(true);
     destroyed_this_tick_.clear();
     live_queue_command_refs_.clear();
+    released_command_ids_.clear();
     live_queue_command_refs_dirty_ = true;
     rally_units_.clear();
     rally_units_dirty_ = true;
@@ -2086,6 +2087,7 @@ const std::vector<Unit*>& EntityRegistry::overflow_army_units() const {
 void EntityRegistry::ensure_live_queue_command_refs() const {
     if (!live_queue_command_refs_dirty_) return;
     live_queue_command_refs_.clear();
+    released_command_ids_.clear();
     live_queue_command_refs_dirty_ = false;
     for (const Slot& slot : unit_order_) {
         if (!slot.entity || slot.entity->destroyed()) continue;
@@ -2106,6 +2108,7 @@ void EntityRegistry::index_remove_live_command_ref(u32 command_id) const {
     if (it == live_queue_command_refs_.end()) return;
     if (--it->second == 0) {
         live_queue_command_refs_.erase(it);
+        released_command_ids_.push_back(command_id);
     }
 }
 

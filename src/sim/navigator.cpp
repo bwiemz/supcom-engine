@@ -155,6 +155,7 @@ void Navigator::reset_steering() {
     hold_ticks_ = 0;
     held_for_ = EntityId();
     gear_fresh_ = true; // its next target chooses its gear again
+    steer_epoch_ += 2;
 }
 
 void Navigator::path_ahead(const Vector3& from, f32 speed, f32 top_speed, f32 accel, int nodes,
@@ -562,7 +563,6 @@ void navigate_units_parallel(SimState& sim, std::span<Unit* const> units, Prepar
                     *run_items[k].unit, *run_items[k].army, *tables, *map);
             }
         });
-        // Canonical serial commit in exact `ids` order (queue pushes + status_).
         for (size_t k = 0; k < count; ++k) {
             Navigator& nav = run_items[k].unit->navigator();
             if (run_results[k].need_queue) {
@@ -730,6 +730,8 @@ void Navigator::spline_generate(const Unit& unit, const Vector3& to, path::PathT
     spline_.generate(spline_unit(unit), spline_pose(unit), to, type, carry_on, unit_at(unit, to),
                      world);
     has_spline_ = true;
+    spline_epoch_ += 2;
+    steer_epoch_ += 2;
 }
 
 path::Spline Navigator::compute_spline_readonly(const Unit& unit, const Vector3& to,
@@ -747,6 +749,8 @@ void Navigator::adopt_spline(path::Spline&& s) {
     collision_ = {};
     spline_ = std::move(s);
     has_spline_ = true;
+    spline_epoch_ += 2;
+    steer_epoch_ += 2;
 }
 
 void Navigator::spline_brake(const Unit& unit, int mode) {
@@ -756,6 +760,8 @@ void Navigator::spline_brake(const Unit& unit, int mode) {
     make_spline_world(ctx, world, sim_, unit, false);
     spline_.brake(spline_unit(unit), spline_pose(unit), mode, world);
     has_spline_ = true;
+    spline_epoch_ += 2;
+    steer_epoch_ += 2;
 }
 
 void Navigator::spline_stop() {
@@ -764,6 +770,8 @@ void Navigator::spline_stop() {
     motion_node_set_ = false;
     avoid_target_ = {};
     collision_ = {};
+    spline_epoch_ += 2;
+    steer_epoch_ += 2;
 }
 
 void Navigator::advance_motion_node() {
@@ -772,6 +780,8 @@ void Navigator::advance_motion_node() {
     motion_node_set_ = node != nullptr;
     motion_node_stops_ = spline_.braking_forward() && !spline_.empty();
     if (node) motion_node_ = *node;
+    ++spline_epoch_;
+    ++steer_epoch_;
 }
 
 void Navigator::drive_spline(Unit& unit, f32 max_speed, f64 dt, const map::Terrain* terrain) {

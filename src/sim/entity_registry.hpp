@@ -554,6 +554,13 @@ public:
     /// Whether any live (!destroyed() && !is_dying()) unit holds `command_id` in its
     /// command_queue_ (O(1) refcount lookup; excludes rally_orders_).
     bool has_live_queue_command(u32 command_id) const;
+    bool live_queue_command_refs_dirty() const { return live_queue_command_refs_dirty_; }
+    void take_released_command_ids(std::vector<u32>& out) const {
+        if (released_command_ids_.empty()) return;
+        out.insert(out.end(), released_command_ids_.begin(), released_command_ids_.end());
+        released_command_ids_.clear();
+    }
+    void clear_released_command_ids() const { released_command_ids_.clear(); }
     /// Registered units eligible to hold rally orders (factories or any unit with rally orders).
     const std::vector<Unit*>& rally_units() const;
     void note_rally_unit_changed(Unit& unit) const;
@@ -992,6 +999,7 @@ private:
         true, true, true, true, true, true, true, true, true, true, true,
         true, true, true, true, true, true, true, true, true, true};
     mutable std::unordered_map<u32, u32> live_queue_command_refs_;
+    mutable std::vector<u32> released_command_ids_;
     mutable bool live_queue_command_refs_dirty_ = false;
     mutable std::vector<Unit*> rally_units_;
     mutable bool rally_units_dirty_ = false;

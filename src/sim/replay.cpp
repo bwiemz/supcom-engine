@@ -85,7 +85,7 @@ bool ReplayPlayback::check(const SimState& sim) {
     }
     const u64 i = beat - replay_.checksum_from;
     if (i >= replay_.checksums.size()) return true; // past the recording
-    if (sim.compute_sync_checksum() == replay_.checksums[i]) return true;
+    if (sim.beat_checksum().total() == replay_.checksums[i]) return true;
     diverged_at_ = beat;
     return false;
 }
