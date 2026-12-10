@@ -1319,10 +1319,11 @@ Entity::Walk SimState::step_entity(Entity& e, bool attached, SimContext& ctx,
         return Entity::Walk::Stepping;
     }
     if (e.is_projectile()) {
+        if (e.destroyed()) return Entity::Walk::Done;
         static_cast<Projectile&>(e).update(SECONDS_PER_TICK, entity_registry_, L_, terrain_.get(),
                                            tick_count(), line_grid, proj_spec, proj_world_epoch_,
                                            proj_spec_delta_verified);
-        return Entity::Walk::Stepping;
+        return e.destroyed() ? Entity::Walk::Done : Entity::Walk::Stepping;
     }
     if (e.is_collision_beam()) {
         return step_collision_beam(*this, L_, e) ? Entity::Walk::Stepping : Entity::Walk::Done;

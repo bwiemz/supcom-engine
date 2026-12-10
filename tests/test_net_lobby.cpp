@@ -998,11 +998,20 @@ TEST_CASE("A lobby's game has the speed its lobby set; players change it, observ
     osc::lua::pump_speed_changes(w.state.raw());
     REQUIRE(w.run("assert(table.getn(__heard) == 1 and __heard[1] == '1:3', __heard[1])"));
 
-    // An observer's isn't (Moho's WLD_CanAdjustSimRate)
+    // An observer's isn't while another client plays a human army (Moho's WLD_CanAdjustSimRate)
     osc::lua::mp_net_state().source_armies[osc::lua::mp_net_state().local_source] = -1;
     REQUIRE(w.run(R"(
         SetGameSpeed(8)
         assert(GetGameSpeed() == 3, 'an observer asked')
+    )"));
+
+    // When no client controls an army (an all-AI match watched by observers),
+    // adjustable speed works for the observer too.
+    for (osc::i32& army : osc::lua::mp_net_state().source_armies) army = -1;
+    REQUIRE(w.run(R"(
+        SetGameSpeed(8)
+        assert(GetGameSpeed() == 8, GetGameSpeed())
+        assert(GetSimRate() == 8, GetSimRate())
     )"));
 }
 

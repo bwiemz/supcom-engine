@@ -11,6 +11,7 @@
 #include "sim/unit.hpp"
 
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <memory>
 #include <thread>
@@ -391,4 +392,44 @@ TEST_CASE("for_each_in_rect and gather_into spill past inline dedup and allow re
     }
     for (auto& th : threads) th.join();
     CHECK(all_ok.load());
+}
+
+TEST_CASE("UnitCellView occupancy bitmap and units_epoch track cell changes", "[collision_cells]") {
+    EntityRegistry reg;
+    reg.init_spatial_grid(512, 512);
+    const auto& cells = reg.collision_cells();
+    const auto count_bits = [&] {
+        const auto v = cells.unit_cell_view();
+        size_t n = 0;
+        for (size_t w = 0; w < v.non_empty_word_count; ++w) {
+            n += static_cast<size_t>(std::popcount(v.non_empty_bits[w]));
+        }
+        return n;
+    };
+    CHECK(count_bits() == 0);
+    const osc::u64 ep0 = cells.units_epoch();
+
+    const EntityId a = add_unit(reg, {10, 0, 10}, box(0.5f, 0.5f));
+    const osc::u64 ep1 = cells.units_epoch();
+    CHECK(ep1 > ep0);
+    CHECK(count_bits() == 1);
+
+    // Second unit in the same cell keeps occupancy bit count at 1 while bumping epoch.
+    const EntityId b = add_unit(reg, {10.2f, 0, 10.2f}, box(0.5f, 0.5f));
+    const osc::u64 ep2 = cells.units_epoch();
+    CHECK(ep2 > ep1);
+    CHECK(count_bits() == 1);
+
+    // Moving unit `a` to a different cell sets the new bit while keeping the old bit (b still
+    // there).
+    reg.find(a)->set_position({102, 0, 102});
+    reg.advance_coords();
+    CHECK(cells.units_epoch() > ep2);
+    CHECK(count_bits() == 2);
+
+    // Removing both units clears all occupancy bits.
+    reg.unregister_entity(a);
+    reg.unregister_entity(b);
+    reg.collect_garbage();
+    CHECK(count_bits() == 0);
 }

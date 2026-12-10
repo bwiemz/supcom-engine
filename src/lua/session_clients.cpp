@@ -379,10 +379,15 @@ bool session_is_paused(lua_State* L, bool& paused) {
 
 bool session_request_speed(i32 rate) {
     if (!session_is_multiplayer()) return false;
-    // A player may, an observer not (Moho's WLD_CanAdjustSimRate); the
-    // lockstep takes it only if the lobby made the speed adjustable
+    // A player may, an observer in a game with human players may not
+    // (Moho's WLD_CanAdjustSimRate). When no client controls an army (an
+    // all-AI match watched by observers), let observers adjust speed; the
+    // lockstep still takes it only if the lobby made the speed adjustable.
     const auto& mp = mp_net_state();
-    if (mp.session && mp.local_army() >= 0) mp.session->request_speed(rate);
+    if (!mp.session) return true;
+    const bool any_human_player = std::any_of(mp.source_armies.begin(), mp.source_armies.end(),
+                                              [](i32 army) { return army >= 0; });
+    if (mp.local_army() >= 0 || !any_human_player) mp.session->request_speed(rate);
     return true;
 }
 

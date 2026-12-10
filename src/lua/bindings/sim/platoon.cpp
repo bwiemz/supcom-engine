@@ -119,7 +119,7 @@ static int platoon_GetFactionIndex(lua_State* L) {
 static int platoon_count_matching(lua_State* L, bool around) {
     auto* platoon = check_platoon(L);
     auto* sim = get_sim(L);
-    if (!platoon || !sim || !lua_istable(L, 2)) {
+    if (!platoon || !sim || !is_category_arg(L, 2)) {
         lua_pushnumber(L, 0);
         return 1;
     }
@@ -1002,7 +1002,7 @@ class SquadFilter {
 public:
     SquadFilter(lua_State* L, int idx) {
         if (lua_type(L, idx) == LUA_TSTRING) bp_id_ = lua_tostring(L, idx);
-        else if (lua_istable(L, idx)) category_.emplace(L, idx);
+        else if (is_category_arg(L, idx)) category_.emplace(L, idx);
     }
 
     /// A blueprint id or a category (other squads are skipped).

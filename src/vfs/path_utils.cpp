@@ -40,6 +40,10 @@ std::optional<fs::path> find_entry_ci(const fs::path& dir, std::string_view name
 } // namespace
 
 bool wildcard_match(std::string_view pattern, std::string_view name) {
+    // Win32 FindFirstFile / Moho glob semantics: "*.*" matches every entry,
+    // including extensionless files and folders (FAF's init_faf.lua scans mods
+    // with `io.dir(dir .. '/*.*')`).
+    if (pattern == "*.*") return true;
     // Iterative matcher with single-star backtracking: O(|p| * |n|) worst case.
     size_t p = 0;
     size_t n = 0;

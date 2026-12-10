@@ -19,6 +19,7 @@
 #include "app/ui_clicks.hpp"
 #include "app/window_mode.hpp"
 #include "app/world_sounds.hpp"
+#include "core/fixed_step.hpp"
 #include "core/frame_times.hpp"
 #include "lua/factory_queue.hpp"
 #include "renderer/input_handler.hpp"
@@ -119,10 +120,10 @@ private:
     void drive_scripted_mouse();
     /// The UI's frame: the camera's input, events, the networks, the UI's
     /// threads and beats.
-    void update_ui(double dt);
+    void update_ui(double dt, double ui_wall_dt);
     /// Its scripts' part: the UI's clock, its threads, OnBeat and the beat
     /// functions.
-    void run_ui_scripts(double dt);
+    void run_ui_scripts(double dt, double ui_wall_dt);
     /// Clicks and keys on this frame's world: the focus army, selection
     /// and orders.
     void update_input(double dt, const sim::FrameView& frame_view);
@@ -318,6 +319,9 @@ private:
     /// A sim job's run time and ticks (the sim thread's, read once collected).
     double job_ms = 0;
     u32 job_ticks = 0;
+    double sim_tick_ms_ema = 0.0;
+    osc::SkippedFrameDelta skipped_ui_dt;
+    osc::SkippedFrameDelta skipped_ui_wall_dt;
     /// The ticks' run time, into perf_stretch: `ticks` run in `ms`.
     void time_ticks(double ms, u32 ticks);
     /// Every ten seconds of a game's frames, a `perf` record in the match

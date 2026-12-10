@@ -4358,8 +4358,8 @@ void Unit::attach_to_transport(Unit* transport, EntityRegistry& registry,
     hang_from(*transport);
     note_snap();
 
-    spdlog::info("Transport: entity #{} loaded onto transport #{}",
-                 entity_id(), transport->entity_id());
+    spdlog::debug("Transport: entity #{} loaded onto transport #{}", entity_id(),
+                  transport->entity_id());
 
     // Lua callback: transport:OnTransportAttach(bone, cargo)
     // FA Lua chains to cargo:OnAttachedToTransport internally
@@ -4443,8 +4443,7 @@ void Unit::detach_cargo(std::vector<EntityId> ids, EntityRegistry& registry, lua
         }
         cargo->note_snap();
 
-        spdlog::info("Transport: entity #{} unloaded from transport #{}",
-                     cargo_id, entity_id());
+        spdlog::debug("Transport: entity #{} unloaded from transport #{}", cargo_id, entity_id());
 
         // Lua callback: transport:OnTransportDetach(bone, cargo)
         // FA Lua chains to cargo:OnDetachedFromTransport internally
@@ -6757,8 +6756,8 @@ void Unit::update_silo(f64 dt, f32 efficiency, lua_State* L) {
             const bool nuke = s.silo_build.nuke;
             end_silo_build(L);
             give_silo_ammo(nuke, 1);
-            spdlog::info("Silo: {} #{} built a {} missile ({} stored)", unit_id_, entity_id(),
-                         nuke ? "nuclear" : "tactical", silo_ammo(nuke));
+            spdlog::debug("Silo: {} #{} built a {} missile ({} stored)", unit_id_, entity_id(),
+                          nuke ? "nuclear" : "tactical", silo_ammo(nuke));
             if (silo_ && !silo_->silo_orders.empty() && silo_->silo_orders.front() == nuke)
                 silo_->silo_orders.pop_front();
             return;

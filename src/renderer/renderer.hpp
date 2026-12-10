@@ -681,9 +681,11 @@ public:
 private:
     /// The frame's step: the one run_ui_frame took, else the clock's.
     f32 take_frame_dt();
+    f32 consume_ui_dt(f32 raw_dt);
     bool scripts_suspended_ = false;
     bool ui_ran_early_ = false; ///< run_ui_frame ran this frame
     f32 early_dt_ = 0.0f;       ///< the step it took
+    f32 ui_dt_accum_ = 0.0f;    ///< elapsed time across skipped UI frames
     bool frame_prepared_ = false;
     bool ui_collected_this_frame_ = false;
     bool main_world_view_resources_ = true;

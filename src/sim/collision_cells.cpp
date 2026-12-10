@@ -116,6 +116,7 @@ struct DedupGuard {
 
 void CollisionCells::BucketPool::init(size_t cells) {
     head.assign(cells, kNil);
+    non_empty_bits.assign((cells + 63u) >> 6, 0ull);
     nodes.clear();
     free_head = kNil;
     unindexed.clear();
@@ -123,6 +124,7 @@ void CollisionCells::BucketPool::init(size_t cells) {
 
 void CollisionCells::BucketPool::clear() {
     std::fill(head.begin(), head.end(), kNil);
+    std::fill(non_empty_bits.begin(), non_empty_bits.end(), 0ull);
     nodes.clear();
     free_head = kNil;
     unindexed.clear();
@@ -137,12 +139,14 @@ void CollisionCells::init(u32 width, u32 height) {
     units_.init(cells);
     props_.init(cells);
     others_.init(cells);
+    ++units_epoch_;
 }
 
 void CollisionCells::clear() {
     units_.clear();
     props_.clear();
     others_.clear();
+    ++units_epoch_;
 }
 
 CollisionCells::Rect CollisionCells::query_rect(f32 x0, f32 z0, f32 x1, f32 z1) {
@@ -243,11 +247,13 @@ void CollisionCells::add(Entity& e, bool finite) {
             n.next = old_head;
             n.ent_next = ent_head;
             if (old_head != kNil) pool.nodes[old_head].prev = idx;
+            else pool.non_empty_bits[cell >> 6u] |= (1ull << (cell & 63u));
             pool.head[cell] = idx;
             ent_head = idx;
         }
     }
     e.cell_link().mark = ent_head;
+    if (e.is_unit()) ++units_epoch_;
 }
 
 void CollisionCells::remove(Entity& e) {
@@ -270,8 +276,12 @@ void CollisionCells::remove(Entity& e) {
     while (idx != kNil) {
         Node& n = pool.nodes[idx];
         const u32 next_ent = n.ent_next;
+        const u32 c_idx = n.cell & ~kSingleCellBit;
         if (n.prev != kNil) pool.nodes[n.prev].next = n.next;
-        else pool.head[n.cell & ~kSingleCellBit] = n.next;
+        else {
+            pool.head[c_idx] = n.next;
+            if (n.next == kNil) pool.non_empty_bits[c_idx >> 6u] &= ~(1ull << (c_idx & 63u));
+        }
         if (n.next != kNil) pool.nodes[n.next].prev = n.prev;
         n.entity = nullptr;
         n.prev = kNil;
@@ -280,6 +290,7 @@ void CollisionCells::remove(Entity& e) {
         pool.free_head = idx;
         idx = next_ent;
     }
+    if (e.is_unit()) ++units_epoch_;
 }
 
 void CollisionCells::link(Entity& e) {
@@ -298,6 +309,7 @@ void CollisionCells::link(Entity& e) {
         // RelinkTo: only relink when cells change (preserving exact l.seq). Keep unindexed
         // tracking consistent if a unit transitions between finite and non-finite bounds.
         if (e.is_unit()) {
+            ++units_epoch_;
             const bool needs_unindexed = !finite || r.w == 0 || r.h == 0;
             auto& u = units_.unindexed;
             const auto it = std::find(u.begin(), u.end(), &e);

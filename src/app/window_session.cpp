@@ -199,7 +199,7 @@ void App::Window::loading_frame(double dt, std::chrono::high_resolution_clock::t
     // The window's events (resized, closed; the UI's input, which the draw
     // dispatches), the UI's scripts, and the loading screen drawn
     renderer.poll_events(dt);
-    run_ui_scripts(dt);
+    run_ui_scripts(dt, wall_dt);
     renderer.render_ui_only(ui_lua_state.raw(), &ui_registry);
     if (loading_screen)
         loading_screen->loading_frame_drawn(ui_registry, loading->stage == Loading::Stage::Restore);
