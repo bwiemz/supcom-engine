@@ -2388,9 +2388,9 @@ Unit::BuildStart Unit::start_build(const UnitCommand& cmd, EntityRegistry& regis
     }
 
     spdlog::debug("start_build: entity #{} building {} (target #{}), "
-                 "BuildTime={:.0f} BuildRate={:.1f} CostMass={:.0f} CostEnergy={:.0f}",
-                 entity_id(), cmd.blueprint_id, build_target_id_, sc.build_time, build_rate_,
-                 sc.build_cost_mass, sc.build_cost_energy);
+                  "BuildTime={:.0f} BuildRate={:.1f} CostMass={:.0f} CostEnergy={:.0f}",
+                  entity_id(), cmd.blueprint_id, build_target_id_, sc.build_time, build_rate_,
+                  sc.build_cost_mass, sc.build_cost_energy);
 
     // Set economy drain on builder
     if (sc.build_time > 0 && build_rate_ > 0) {
@@ -2550,7 +2550,7 @@ void Unit::finish_build(EntityRegistry& registry, lua_State* L, bool success,
             target_unit->set_fraction_complete(1.0f);
 
             spdlog::debug("finish_build: entity #{} completed building target #{}", entity_id(),
-                         target_id);
+                          target_id);
 
             // Call target:OnStopBeingBuilt(builder, layer)
             if (target->lua_table_ref() >= 0) {
@@ -3035,7 +3035,7 @@ bool Unit::progress_reclaim(f64 dt, EntityRegistry& registry, lua_State* L) {
     // The task ends the tick after its target goes (CUnitReclaimTask::TaskTick).
     call_on_reclaimed(reclaim_target_id_, registry, L);
     spdlog::debug("Reclaim complete: entity #{} finished reclaiming #{}", entity_id(),
-                 reclaim_target_id_);
+                  reclaim_target_id_);
     return true;
 }
 

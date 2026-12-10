@@ -1260,9 +1260,8 @@ static int platoon_FormPlatoon(lua_State* L) {
         lua_pop(L, 1);
     }
 
-    spdlog::debug("FormPlatoon: id={} army={} plan='{}' units={}",
-                 new_platoon->platoon_id(), brain->index(), plan,
-                 new_platoon->unit_ids().size());
+    spdlog::debug("FormPlatoon: id={} army={} plan='{}' units={}", new_platoon->platoon_id(),
+                  brain->index(), plan, new_platoon->unit_ids().size());
 
     // Return the platoon table (defensive push matching brain_MakePlatoon pattern)
     lua_pushvalue(L, plat_tbl);

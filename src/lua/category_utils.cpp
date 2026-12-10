@@ -291,8 +291,7 @@ int compile_expr_node(CategoryMatcher::Compiled& out, const sim::CategoryExpr& e
     return out.add(Kind::Never);
 }
 
-std::shared_ptr<const CategoryMatcher::Compiled>
-compile_from_expr(const sim::CategoryExpr& expr) {
+std::shared_ptr<const CategoryMatcher::Compiled> compile_from_expr(const sim::CategoryExpr& expr) {
     auto compiled = std::make_shared<CategoryMatcher::Compiled>();
     compiled->resolved_cat_count = sim::CategoryIds::count();
     compiled->root = compile_expr_node(*compiled, expr);

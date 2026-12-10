@@ -542,11 +542,17 @@ static int brain_GetUnitsAroundPoint(lua_State* L) {
     // Find category arg: first category arg after self (may be arg 2 or 3).
     int cat_arg = 0;
     for (int i = 2; i <= lua_gettop(L); i++) {
-        if (is_category_userdata(L, i)) { cat_arg = i; break; }
+        if (is_category_userdata(L, i)) {
+            cat_arg = i;
+            break;
+        }
     }
     if (cat_arg == 0) {
         for (int i = 2; i <= lua_gettop(L); i++) {
-            if (lua_istable(L, i)) { cat_arg = i; break; }
+            if (lua_istable(L, i)) {
+                cat_arg = i;
+                break;
+            }
         }
     }
     bool has_category = (cat_arg > 0);
@@ -1083,11 +1089,17 @@ static int brain_GetNumUnitsAroundPoint(lua_State* L) {
     // Find category arg: first category arg after self
     int cat_arg = 0;
     for (int i = 2; i <= lua_gettop(L); i++) {
-        if (is_category_userdata(L, i)) { cat_arg = i; break; }
+        if (is_category_userdata(L, i)) {
+            cat_arg = i;
+            break;
+        }
     }
     if (cat_arg == 0) {
         for (int i = 2; i <= lua_gettop(L); i++) {
-            if (lua_istable(L, i)) { cat_arg = i; break; }
+            if (lua_istable(L, i)) {
+                cat_arg = i;
+                break;
+            }
         }
     }
     bool has_category = (cat_arg > 0);
@@ -1759,8 +1771,8 @@ static int brain_MakePlatoon(lua_State* L) {
         lua_pop(L, 1);
     }
 
-    spdlog::debug("MakePlatoon: id={} army={} name='{}' plan='{}'",
-                 platoon->platoon_id(), brain->index(), name, plan);
+    spdlog::debug("MakePlatoon: id={} army={} name='{}' plan='{}'", platoon->platoon_id(),
+                  brain->index(), name, plan);
 
     // Return the Lua table
     lua_pushvalue(L, plat_tbl);

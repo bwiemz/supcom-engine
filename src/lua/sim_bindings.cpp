@@ -1437,7 +1437,8 @@ static int l_GetTerrainTypeOffset(lua_State* L) {
 static int category_compound(lua_State* L, sim::CategoryExpr::Op op) {
     sim::CategoryExpr left = sim::compile_category(L, 1);
     sim::CategoryExpr right = sim::compile_category(L, 2);
-    sim::push_category_userdata(L, sim::CategoryExpr::combine(op, std::move(left), std::move(right)));
+    sim::push_category_userdata(L,
+                                sim::CategoryExpr::combine(op, std::move(left), std::move(right)));
     evict_cached_category_matcher(L, lua_topointer(L, -1));
     return 1;
 }
@@ -3790,7 +3791,8 @@ static void combine_categories(lua_State* L, const char* op) {
                                                  : sim::CategoryExpr::Op::None;
     sim::CategoryExpr left = sim::compile_category(L, -2);
     sim::CategoryExpr right = sim::compile_category(L, -1);
-    sim::push_category_userdata(L, sim::CategoryExpr::combine(kind, std::move(left), std::move(right)));
+    sim::push_category_userdata(
+        L, sim::CategoryExpr::combine(kind, std::move(left), std::move(right)));
     evict_cached_category_matcher(L, lua_topointer(L, -1));
     lua_replace(L, -3); // the node where the left one was
     lua_pop(L, 1);      // and the right one gone
@@ -6020,7 +6022,7 @@ static int l_CreateShield(lua_State* L) {
     owner->set_shield_entity_id(id);
 
     spdlog::debug("_c_CreateShield: entity #{} for owner #{} (army {}), size={:.1f}, maxHP={:.0f}",
-                 id, owner->entity_id(), owner->army(), size, max_hp);
+                  id, owner->entity_id(), owner->army(), size, max_hp);
 
     // NOTE: Do NOT call OnCreate from here! Entity.__post_init (inherited by Shield)
     // calls self:OnCreate(spec) after __init returns. Calling it here too would

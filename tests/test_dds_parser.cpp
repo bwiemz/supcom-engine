@@ -152,15 +152,15 @@ TEST_CASE("A 24-bit uncompressed RGB/BGR DDS expands to 32-bit with opaque alpha
     const auto put = [&](size_t offset, u32 v) { std::memcpy(d.data() + offset, &v, 4); };
     std::memcpy(d.data(), "DDS ", 4);
     put(4, 124);
-    put(12, 2);   // height
-    put(16, 2);   // width
-    put(28, 2);   // mip count
+    put(12, 2); // height
+    put(16, 2); // width
+    put(28, 2); // mip count
     put(76, 32);
-    put(80, 0x40);       // DDPF_RGB
-    put(88, 24);         // 24 bpp
-    put(92, 0x00FF0000); // R mask (BGR byte order)
-    put(96, 0x0000FF00); // G mask
-    put(100, 0x000000FF);// B mask
+    put(80, 0x40);        // DDPF_RGB
+    put(88, 24);          // 24 bpp
+    put(92, 0x00FF0000);  // R mask (BGR byte order)
+    put(96, 0x0000FF00);  // G mask
+    put(100, 0x000000FF); // B mask
     // Pixel 0 of mip 0: B=10, G=20, R=30
     d[128 + 0] = 10;
     d[128 + 1] = 20;

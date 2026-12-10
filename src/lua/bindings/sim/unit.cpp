@@ -1884,7 +1884,10 @@ static int unit_IsInCategory(lua_State* L) {
         lua_pushboolean(L, u->has_category(lua_tostring(L, 2)) ? 1 : 0);
         return 1;
     }
-    if (!is_category_arg(L, 2)) { lua_pushboolean(L, 0); return 1; }
+    if (!is_category_arg(L, 2)) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
     const osc::lua::CategoryMatcher category(L, 2);
     lua_pushboolean(L, category.matches(u->category_bits()) ? 1 : 0);
     return 1;

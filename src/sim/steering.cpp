@@ -813,8 +813,8 @@ struct SteerGrid {
             while (idx != CollisionCells::kNil) {
                 const auto& n = v.nodes[idx];
                 idx = n.next;
-                raw_refs.push_back({static_cast<Unit*>(n.entity),
-                                    (n.cell & CollisionCells::kSingleCellBit) != 0});
+                raw_refs.push_back(
+                    {static_cast<Unit*>(n.entity), (n.cell & CollisionCells::kSingleCellBit) != 0});
             }
             cells[c] = {start, static_cast<u32>(raw_refs.size()) - start};
             non_empty_cells.push_back(c);
@@ -865,8 +865,7 @@ struct SteerGrid {
                     const Quaternion& q = u.orientation();
                     const f32 norm = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
                     const f32 r_val = u.shape_reach() * 1.01f + 0.01f;
-                    e.reach =
-                        (std::abs(norm - 1.0f) <= 1e-3f && r_val >= 0.0f) ? r_val : -1.0f;
+                    e.reach = (std::abs(norm - 1.0f) <= 1e-3f && r_val >= 0.0f) ? r_val : -1.0f;
                 } else {
                     fl |= SteerEntry::kSphere;
                     e.reach = -1.0f;
@@ -940,7 +939,8 @@ struct SteerGrid {
     template <typename Visit>
     void for_each_meeting_sphere(const Vector3& c, f32 r, const OwnerIgnoreCtx& owner_ctx,
                                  Visit&& visit) const {
-        const CollisionCells::Rect rect = CollisionCells::box_rect(c.x - r, c.z - r, c.x + r, c.z + r);
+        const CollisionCells::Rect rect =
+            CollisionCells::box_rect(c.x - r, c.z - r, c.x + r, c.z + r);
         const i32 x_count = std::min(static_cast<i32>(rect.w), width - static_cast<i32>(rect.x));
         const i32 z_count = std::min(height - static_cast<i32>(rect.z), static_cast<i32>(rect.h));
         if (x_count <= 0 || z_count <= 0) return;
@@ -1095,8 +1095,9 @@ struct PreSteerSlot {
     f32 radius = 0.0f;
     f32 stop_radius = 0.0f;
     size_t existing_nodes = 0;
-    std::vector<u32> cands;      ///< packed `entry_idx | (is_deferred ? kDeferredBit : 0)`
-    std::vector<u32> stop_cands; ///< secondary nodes==0 gather when pushed unit stops & also replans
+    std::vector<u32> cands; ///< packed `entry_idx | (is_deferred ? kDeferredBit : 0)`
+    std::vector<u32>
+        stop_cands; ///< secondary nodes==0 gather when pushed unit stops & also replans
 };
 
 } // namespace
@@ -1906,8 +1907,8 @@ bool outranks(const Unit& a, const Unit& b) {
 
 namespace {
 
-void steer_one_unit(SimState& sim, Unit& u, i32 now, PathCache& cache,
-                    PreSteerSlot* pre = nullptr, const SteerGrid* grid = nullptr) {
+void steer_one_unit(SimState& sim, Unit& u, i32 now, PathCache& cache, PreSteerSlot* pre = nullptr,
+                    const SteerGrid* grid = nullptr) {
     Navigator& nav = u.navigator();
     if (sim.moho_pathing() && (nav.moho_active() || nav.has_spline())) {
         if (steers_moho(u)) {
@@ -1982,8 +1983,8 @@ void steer_units(SimState& sim, std::span<Unit* const> units) {
                 Vector3 plan_dest{};
                 size_t existing_nodes = 0;
 
-                const bool wp_refresh =
-                    nav.waypoint_refresh() && nav.waypoint() && !Navigator::unit_at(*u, *nav.waypoint());
+                const bool wp_refresh = nav.waypoint_refresh() && nav.waypoint() &&
+                                        !Navigator::unit_at(*u, *nav.waypoint());
                 if (u->pushed()) {
                     const Vector3& v = u->motion_velocity();
                     const bool settling =
@@ -2100,8 +2101,8 @@ void steer_units(SimState& sim, std::span<Unit* const> units) {
                         g_ptr->for_each_meeting_sphere(
                             owner.position(), radius, owner_ctx,
                             [&](const SteerEntry& e, u32 entry_idx) {
-                                const bool is_def = (e.army == owner_ctx.army &&
-                                                     !outranks_entry(e, owner_rank));
+                                const bool is_def =
+                                    (e.army == owner_ctx.army && !outranks_entry(e, owner_rank));
                                 s.cands.push_back(entry_idx |
                                                   (is_def ? PreSteerSlot::kDeferredBit : 0u));
                             });
@@ -2113,8 +2114,8 @@ void steer_units(SimState& sim, std::span<Unit* const> units) {
                                 [&](const SteerEntry& e, u32 entry_idx) {
                                     const bool is_def = (e.army == owner_ctx.army &&
                                                          !outranks_entry(e, owner_rank));
-                                    s.stop_cands.push_back(entry_idx |
-                                                           (is_def ? PreSteerSlot::kDeferredBit : 0u));
+                                    s.stop_cands.push_back(
+                                        entry_idx | (is_def ? PreSteerSlot::kDeferredBit : 0u));
                                 });
                             s.has_stop_cands = true;
                         }
@@ -2127,7 +2128,8 @@ void steer_units(SimState& sim, std::span<Unit* const> units) {
     for (size_t i = 0; i < units.size(); ++i) {
         Unit* u = units[i];
         if (!u || !u->in_registry() || u->destroyed()) continue;
-        PreSteerSlot* pre = (use_pre && unit_to_slot[i] >= 0) ? &pre_slots[unit_to_slot[i]] : nullptr;
+        PreSteerSlot* pre =
+            (use_pre && unit_to_slot[i] >= 0) ? &pre_slots[unit_to_slot[i]] : nullptr;
         steer_one_unit(sim, *u, now, cache, pre, grid_ptr);
     }
 }

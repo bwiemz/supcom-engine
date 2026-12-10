@@ -747,9 +747,8 @@ SimState::ChecksumParts SimState::checksum_parts() const {
 
     auto compute_orders = [&]() {
         Fnv orders;
-        entity_registry_.for_each_unit_readonly([&](const Entity& e) {
-            mix_orders(orders, static_cast<const Unit&>(e));
-        });
+        entity_registry_.for_each_unit_readonly(
+            [&](const Entity& e) { mix_orders(orders, static_cast<const Unit&>(e)); });
         parts.orders = orders.h;
     };
 

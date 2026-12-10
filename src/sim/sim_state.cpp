@@ -1548,10 +1548,9 @@ bool SimState::flatten_map_rect(i32 x, i32 z, i32 size_x, i32 size_z, f32 elevat
         // Query only units whose collision bounds overlap the flattened box,
         // plus the tiny list of unindexed units (avoids an O(N) full-registry
         // walk across 17k-32k units on every TerrainUtils FlattenMapRect call).
-        cells.for_each_in_rect(
-            CollisionCells::box_rect(mid_x - reach_x, mid_z - reach_z, mid_x + reach_x,
-                                     mid_z + reach_z),
-            true, false, false, visit_unit);
+        cells.for_each_in_rect(CollisionCells::box_rect(mid_x - reach_x, mid_z - reach_z,
+                                                        mid_x + reach_x, mid_z + reach_z),
+                               true, false, false, visit_unit);
         for (const Entity* ce : cells.unindexed_units()) {
             if (ce) {
                 if (Entity* e = entity_registry_.find(ce->entity_id())) visit_unit(*e);

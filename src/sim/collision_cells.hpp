@@ -109,7 +109,8 @@ public:
         u32 ent_next = kNil; ///< next node belonging to the same Entity
     };
 
-    /// Read-only direct view of the unit cell pool for hot read-only spatial caches (e.g. steering).
+    /// Read-only direct view of the unit cell pool for hot read-only spatial caches (e.g.
+    /// steering).
     struct UnitCellView {
         i32 width = 0;
         i32 height = 0;
