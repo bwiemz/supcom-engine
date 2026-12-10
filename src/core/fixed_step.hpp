@@ -33,4 +33,35 @@ inline int session_ticks(double& accumulator, bool& one_tick, double frame_dt, d
     return consume_fixed_steps(accumulator, frame_dt, step, max_steps);
 }
 
+/// Cap ticks queued per sim-thread job so UI scripts, clicks, and animations
+/// stay responsive when heavy late-game ticks are sped up past real time.
+inline int adaptive_sim_batch(double tick_ms, int max_steps, double budget_ms = 20.0) {
+    if (max_steps <= 1) return std::max(max_steps, 0);
+    if (tick_ms <= 0.0 || budget_ms <= 0.0) return max_steps;
+    const int fit = static_cast<int>(budget_ms / tick_ms);
+    return std::clamp(fit, 1, max_steps);
+}
+
+/// Accumulates frame delta across skipped UI frames (draw_while_ticking) so
+/// UI animations (OnFrame) and clocks run at real-time speed when the sim
+/// thread is busy across multiple render frames.
+struct SkippedFrameDelta {
+    double accum = 0.0;
+
+    void add(double dt, double cap = 0.5) {
+        if (dt > 0.0 && dt < 1.0) {
+            accum = std::min(accum + dt, cap);
+        }
+    }
+
+    double consume(double dt, double cap = 0.5) {
+        const double step = (dt > 0.0 && dt < 1.0) ? dt : 0.0;
+        const double total = std::min(step + accum, cap);
+        accum = 0.0;
+        return total;
+    }
+
+    void reset() { accum = 0.0; }
+};
+
 } // namespace osc

@@ -124,7 +124,9 @@ bool App::Window::frame() {
 
     {
         PROFILE_ZONE("Frame::ui");
-        update_ui(dt);
+        const double ui_dt = skipped_ui_dt.consume(dt);
+        const double ui_wall_dt = skipped_ui_wall_dt.consume(wall_dt);
+        update_ui(ui_dt, ui_wall_dt);
     }
 
     if (sim_state) {
@@ -179,6 +181,8 @@ void App::Window::draw_while_ticking(double dt,
                                      std::chrono::high_resolution_clock::time_point started) {
     count_fps(dt);
     count_game_frame();
+    skipped_ui_dt.add(dt);
+    skipped_ui_wall_dt.add(wall_dt);
     // The window's events (its callbacks only queue the UI's, for the next
     // full frame) and the camera's keys and mouse
     renderer.poll_events(dt);
@@ -261,7 +265,9 @@ void App::Window::time_ticks(double ms, u32 ticks) {
     }
     perf_stretch.tick_ms += ms;
     perf_stretch.ticks_timed += ticks;
-    perf_stretch.tick_ms_worst = std::max(perf_stretch.tick_ms_worst, ms / ticks);
+    const double per_tick = ms / static_cast<double>(ticks);
+    perf_stretch.tick_ms_worst = std::max(perf_stretch.tick_ms_worst, per_tick);
+    sim_tick_ms_ema = sim_tick_ms_ema <= 0.0 ? per_tick : sim_tick_ms_ema * 0.7 + per_tick * 0.3;
     job_ms = 0;
     job_ticks = 0;
 }
@@ -597,6 +603,9 @@ osc::u32 App::Window::collect_sim() {
 
 void App::Window::quiesce_sim() {
     if (sim_thread && sim_thread->busy()) collect_sim();
+    skipped_ui_dt.reset();
+    skipped_ui_wall_dt.reset();
+    sim_tick_ms_ema = 0.0;
 }
 
 osc::u32 App::Window::settled_tick() const {
@@ -617,13 +626,15 @@ void App::Window::start_sim(double dt) {
     sim_held = sim_state->paused() || sim_state->game_over();
     const double sim_dt = sim_held ? dt : dt * game_state_mgr.speed();
     if (fixed_step()) world_interp.one_tick_next = false;
+    const bool uncapped_sim = (opt.fast_match_ticks > 0) || app.bench.has_value();
     if (osc::lua::mp_net_state().active()) {
         // A lockstep game's rounds, as advance_sim paces them
         auto* session = osc::lua::mp_net_state().session.get();
         if (game_state_mgr.sim_rate() != session->speed())
             game_state_mgr.set_sim_rate(session->speed());
+        const int max_rounds = uncapped_sim ? 4 : osc::adaptive_sim_batch(sim_tick_ms_ema, 4);
         const int rounds = osc::session_ticks(sim_accumulator, world_interp.one_tick_next, sim_dt,
-                                              sim::SimState::SECONDS_PER_TICK, 4);
+                                              sim::SimState::SECONDS_PER_TICK, max_rounds);
         if (rounds == 0) return;
         osc::lua::watch_lua_state(sim_lua_state ? sim_lua_state->raw() : nullptr, sim_thread->id());
         sim_state->set_ticking_elsewhere(true);
@@ -646,8 +657,9 @@ void App::Window::start_sim(double dt) {
         });
         return;
     }
+    const int max_ticks = uncapped_sim ? 8 : osc::adaptive_sim_batch(sim_tick_ms_ema, 8);
     const int ticks = osc::session_ticks(sim_accumulator, world_interp.one_tick_next, sim_dt,
-                                         osc::sim::SimState::SECONDS_PER_TICK, 8);
+                                         osc::sim::SimState::SECONDS_PER_TICK, max_ticks);
     if (ticks == 0) return;
     osc::lua::watch_lua_state(sim_lua_state ? sim_lua_state->raw() : nullptr, sim_thread->id());
     sim_state->set_ticking_elsewhere(true);
@@ -782,7 +794,7 @@ void App::Window::drive_scripted_mouse() {
     renderer.set_scripted_pointer(scripted_mouse->pointer());
 }
 
-void App::Window::update_ui(double dt) {
+void App::Window::update_ui(double dt, double ui_wall_dt) {
     // OnFirstUpdate — fire once after first sim tick
     if (!first_update_fired && sim_state && sim_state->tick_count() > 0) {
         osc::core::call_on_first_update(ui_lua_state.raw());
@@ -854,13 +866,13 @@ void App::Window::update_ui(double dt) {
     // every UI tick, the front end's too)
     osc::lua::update_engine_stats(ui_lua_state.raw(), wall_dt, sim_state.get());
 
-    run_ui_scripts(dt);
+    run_ui_scripts(dt, ui_wall_dt);
 }
 
-void App::Window::run_ui_scripts(double dt) {
+void App::Window::run_ui_scripts(double dt, double ui_wall_dt) {
     // Resume UI coroutines
     ++ui_frame_count;
-    osc::lua::advance_ui_clock(ui_lua_state.raw(), wall_dt);
+    osc::lua::advance_ui_clock(ui_lua_state.raw(), ui_wall_dt);
     ui_thread_manager.resume_all(ui_frame_count);
 
     // OnBeat — UI heartbeat each frame

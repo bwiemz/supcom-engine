@@ -3058,9 +3058,9 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
                         ec.consumption_active = true;
                     }
 
-                    spdlog::info("Guard assist: entity #{} assisting #{} "
-                                 "building target #{}",
-                                 entity_id(), cmd.target_id, target_build_id);
+                    spdlog::debug("Guard assist: entity #{} assisting #{} "
+                                  "building target #{}",
+                                  entity_id(), cmd.target_id, target_build_id);
                     notify_focus_assigned(ctx.L); // CBuildTaskHelper::SetFocus
                     call_build_callback(ctx.L, "OnStartBuild", registry.find(target_build_id),
                                         sc.build_order.c_str());
