@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <ostream>
 #include <unordered_map>
@@ -597,13 +598,10 @@ struct SteerEntry {
     static constexpr u32 kBox = 1u << 1;
     static constexpr u32 kSphere = 1u << 2;
     static constexpr u32 kReliableAabb = 1u << 3;
-    static constexpr u32 kImmobileOrUpgrading = 1u << 4;
-    static constexpr u32 kNaval = 1u << 5;
-    static constexpr u32 kIgnoresStructures = 1u << 6;
-    static constexpr u32 kGroundedFlier = 1u << 7;
-    static constexpr u32 kFootprintFlagsZero = 1u << 8;
-    static constexpr u32 kCanFly = 1u << 9;
-    static constexpr u32 kBusy = 1u << 10;
+    static constexpr u32 kNaval = 1u << 5u;
+    static constexpr u32 kIgnoresStructures = 1u << 6u;
+    static constexpr u32 kFootprintFlagsZero = 1u << 8u;
+    static constexpr u32 kCanFly = 1u << 9u;
 
     Unit* unit = nullptr;
     f32 px = 0, py = 0, pz = 0;
@@ -618,8 +616,6 @@ struct SteerEntry {
     u32 flags = 0;
     EntityId entity_id{};
     EntityId creator_id{};
-    EntityId awaited{};
-    EntityId guarded{};
 };
 
 struct OwnerRankCtx {
@@ -663,22 +659,23 @@ inline bool ignored_entry(const OwnerIgnoreCtx& o, const SteerEntry& e) {
         return true;
     if (o.ignores_structures && (e.flags & SteerEntry::kFootprintFlagsZero) != 0) return true;
     if (o.upgrading && e.creator_id == o.owner_id) return true;
-    return o.awaited && o.awaited == e.awaited;
+    return o.awaited && o.awaited == awaited_transport(*e.unit);
 }
 
 inline bool outranks_entry(const SteerEntry& a, const OwnerRankCtx& b) {
-    if ((a.flags & SteerEntry::kImmobileOrUpgrading) != 0) return true;
+    const Unit& au = *a.unit;
+    if (au.immobile() || au.has_unit_state(UnitState::Upgrading)) return true;
     if (b.immobile_or_upgrading) return false;
     const bool a_naval = (a.flags & SteerEntry::kNaval) != 0;
     if (a_naval != b.naval) return a_naval;
     const bool a_ignores = (a.flags & SteerEntry::kIgnoresStructures) != 0;
     if (a_ignores != b.ignores_structures) return a_ignores;
-    if ((a.flags & SteerEntry::kGroundedFlier) != 0) return true;
+    if ((a.flags & SteerEntry::kCanFly) != 0 && !au.is_air_unit()) return true;
     if (b.grounded_flier) return false;
-    if (a.awaited && !b.has_awaited) return true;
-    if (a.guarded == b.entity_id) return false;
+    if (awaited_transport(au) && !b.has_awaited) return true;
+    if (guarded(au) == b.entity_id) return false;
     if (b.guarded_id == a.entity_id) return true;
-    const bool a_moving = (a.flags & SteerEntry::kBusy) != 0;
+    const bool a_moving = moving(au);
     if (a_moving != b.is_moving) return !a_moving;
     if (a.footprint != b.fp_size) return a.footprint > b.fp_size;
     // more_in_line(b, a): a1 = b (owner), a2 = a (candidate) — exact sqrt-free fast path
@@ -768,10 +765,17 @@ struct MultiCellDedup {
     }
 };
 
-/// Per-steer_units read-only flat grid of steerable mobile units in exact Moho CollisionCells
-/// LIFO order, precomputing forward(), UnitObb2D, cached_world_aabb, reach, and rank flags once
-/// per army steering pass instead of recomputing per neighbor across thousands of check_moho calls.
+/// Per-tick read-only flat grid of steerable mobile units in exact Moho CollisionCells LIFO order,
+/// shared across all armies on the same tick whenever CollisionCells and destroy counts are
+/// unchanged. Uses CollisionCells' occupancy bitmap to skip empty cells and writes directly into
+/// `entries` with no temporary staging copy.
 struct SteerGrid {
+    const SimState* built_sim = nullptr;
+    u64 built_sim_gen = 0;
+    u32 built_tick = ~0u;
+    u64 built_units_epoch = 0;
+    u64 built_destroy_epoch = 0;
+    size_t built_destroyed_count = 0;
     i32 width = 0;
     i32 height = 0;
     i32 shift = 0;
@@ -783,16 +787,30 @@ struct SteerGrid {
     };
     struct RawRef {
         Unit* unit = nullptr;
-        bool single_cell = false;
+        u8 flags = 0; ///< bit0: single_cell, bit1: can_fly, bit2: is_box
     };
     std::vector<CellSpan> cells;
     std::vector<u32> non_empty_cells;
     std::vector<RawRef> raw_refs;
-    std::vector<SteerEntry> tmp_entries;
     std::vector<SteerEntry> entries;
 
-    void build(const CollisionCells& cc) {
+    bool matches(const SimState* sim, u64 sim_gen, u32 tick, u64 units_epoch, u64 destroy_epoch,
+                 size_t destroyed_count) const noexcept {
+        return built_sim == sim && built_sim_gen == sim_gen && built_tick == tick &&
+               built_units_epoch == units_epoch && built_destroy_epoch == destroy_epoch &&
+               built_destroyed_count == destroyed_count && width > 0 && height > 0;
+    }
+
+    void build(const CollisionCells& cc, const SimState* sim, u64 sim_gen, u32 tick,
+               u64 units_epoch, u64 destroy_epoch, size_t destroyed_count) {
         PROFILE_ZONE("Steer::build_grid");
+        built_sim = sim;
+        built_sim_gen = sim_gen;
+        built_tick = tick;
+        built_units_epoch = units_epoch;
+        built_destroy_epoch = destroy_epoch;
+        built_destroyed_count = destroyed_count;
+
         const auto v = cc.unit_cell_view();
         width = v.width;
         height = v.height;
@@ -806,51 +824,55 @@ struct SteerGrid {
         }
         non_empty_cells.clear();
         raw_refs.clear();
-        for (u32 c = 0; c < static_cast<u32>(v.cell_count); ++c) {
-            u32 idx = v.head[c];
-            if (idx == CollisionCells::kNil) continue;
-            const u32 start = static_cast<u32>(raw_refs.size());
-            while (idx != CollisionCells::kNil) {
-                const auto& n = v.nodes[idx];
-                idx = n.next;
-                raw_refs.push_back(
-                    {static_cast<Unit*>(n.entity), (n.cell & CollisionCells::kSingleCellBit) != 0});
+        for (size_t w = 0; w < v.non_empty_word_count; ++w) {
+            u64 bits = v.non_empty_bits[w];
+            while (bits != 0) {
+                const u32 bit = static_cast<u32>(std::countr_zero(bits));
+                bits &= bits - 1;
+                const u32 c = static_cast<u32>(w << 6u) + bit;
+                u32 idx = v.head[c];
+                if (idx == CollisionCells::kNil) continue;
+                const u32 start = static_cast<u32>(raw_refs.size());
+                while (idx != CollisionCells::kNil) {
+                    const auto& n = v.nodes[idx];
+                    idx = n.next;
+                    auto* u = static_cast<Unit*>(n.entity);
+                    if (!steers(*u) || !u->is_mobile() || u->has_unit_state(UnitState::Attached)) {
+                        continue;
+                    }
+                    const bool cf = can_fly(*u);
+                    if (cf && (u->is_air_unit() || u->transport_capacity() > 0)) continue;
+                    const CollisionShapeType st = u->collision_shape().type;
+                    if (st != CollisionShapeType::BOX && st != CollisionShapeType::SPHERE) continue;
+                    const u8 rfl =
+                        static_cast<u8>(((n.cell & CollisionCells::kSingleCellBit) != 0 ? 1u : 0u) |
+                                        (cf ? 2u : 0u) | (st == CollisionShapeType::BOX ? 4u : 0u));
+                    raw_refs.push_back({u, rfl});
+                }
+                const u32 cnt = static_cast<u32>(raw_refs.size()) - start;
+                if (cnt > 0) {
+                    cells[c] = {start, cnt};
+                    non_empty_cells.push_back(c);
+                }
             }
-            cells[c] = {start, static_cast<u32>(raw_refs.size()) - start};
-            non_empty_cells.push_back(c);
         }
 
         const size_t raw_n = raw_refs.size();
-        tmp_entries.resize(raw_n);
+        entries.resize(raw_n);
         const RawRef* const raw_ptr = raw_refs.data();
-        SteerEntry* const tmp_ptr = tmp_entries.data();
-        auto fill_range = [raw_ptr, tmp_ptr](size_t lo, size_t hi) {
+        SteerEntry* const out_ptr = entries.data();
+        auto fill_range = [raw_ptr, out_ptr](size_t lo, size_t hi) {
             for (size_t k = lo; k < hi; ++k) {
                 const RawRef& ref = raw_ptr[k];
                 Unit& u = *ref.unit;
-                if (!steers(u) || !u.is_mobile() || u.has_unit_state(UnitState::Attached)) {
-                    tmp_ptr[k].unit = nullptr;
-                    continue;
-                }
-                const bool cf = can_fly(u);
-                if (cf && (u.is_air_unit() || u.transport_capacity() > 0)) {
-                    tmp_ptr[k].unit = nullptr;
-                    continue;
-                }
-                const CollisionShape& shape = u.collision_shape();
-                if (shape.type != CollisionShapeType::BOX &&
-                    shape.type != CollisionShapeType::SPHERE) {
-                    tmp_ptr[k].unit = nullptr;
-                    continue;
-                }
-                SteerEntry& e = tmp_ptr[k];
+                SteerEntry& e = out_ptr[k];
                 e.unit = &u;
                 const Vector3& pos = u.position();
                 e.px = pos.x;
                 e.py = pos.y;
                 e.pz = pos.z;
-                u32 fl = ref.single_cell ? SteerEntry::kSingleCell : 0u;
-                if (shape.type == CollisionShapeType::BOX) {
+                u32 fl = (ref.flags & 1u) != 0 ? SteerEntry::kSingleCell : 0u;
+                if ((ref.flags & 4u) != 0) {
                     fl |= SteerEntry::kBox;
                     Vector3 lo_b, hi_b;
                     if (u.has_reliable_world_aabb_y() && u.cached_world_aabb(lo_b, hi_b)) {
@@ -870,18 +892,12 @@ struct SteerGrid {
                     fl |= SteerEntry::kSphere;
                     e.reach = -1.0f;
                 }
-                if (u.immobile() || u.has_unit_state(UnitState::Upgrading))
-                    fl |= SteerEntry::kImmobileOrUpgrading;
                 if (u.is_naval()) fl |= SteerEntry::kNaval;
                 const u8 fp_flags = u.footprint().flags;
                 if ((fp_flags & blueprints::kFootprintIgnoreStructures) != 0)
                     fl |= SteerEntry::kIgnoresStructures;
                 if (fp_flags == 0) fl |= SteerEntry::kFootprintFlagsZero;
-                if (cf) {
-                    fl |= SteerEntry::kCanFly;
-                    if (!u.is_air_unit()) fl |= SteerEntry::kGroundedFlier;
-                }
-                if (u.navigator().busy()) fl |= SteerEntry::kBusy;
+                if ((ref.flags & 2u) != 0) fl |= SteerEntry::kCanFly;
                 e.flags = fl;
                 const V2 fwd = forward(u);
                 e.fwd_x = fwd.x;
@@ -892,25 +908,12 @@ struct SteerGrid {
                 e.layer_enum = u.layer_enum();
                 e.entity_id = u.entity_id();
                 e.creator_id = u.creator_id();
-                e.awaited = awaited_transport(u);
-                e.guarded = guarded(u);
             }
         };
         if (raw_n >= 256 && WorkerPool::instance().workers() > 0) {
             WorkerPool::instance().parallel_for(raw_n, 64, fill_range);
         } else {
             fill_range(0, raw_n);
-        }
-
-        entries.clear();
-        entries.reserve(raw_n);
-        for (const u32 c : non_empty_cells) {
-            const CellSpan sp = cells[c];
-            const u32 out_begin = static_cast<u32>(entries.size());
-            for (u32 k = sp.begin; k < sp.begin + sp.count; ++k) {
-                if (tmp_ptr[k].unit) entries.push_back(tmp_ptr[k]);
-            }
-            cells[c] = {out_begin, static_cast<u32>(entries.size()) - out_begin};
         }
     }
 
@@ -973,6 +976,17 @@ struct SteerGrid {
             return table->insert(u);
         };
 
+        const auto emit = [&](const SteerEntry& e, u32 entry_idx) {
+            // Live-check flags that an earlier army's weapon scripts on this tick could have
+            // flipped without moving the unit in CollisionCells.
+            const Unit& u = *e.unit;
+            if (u.destroyed() || u.is_dying() || u.has_unit_state(UnitState::Attached) ||
+                u.transport_id() || u.parent_entity_id()) {
+                return;
+            }
+            visit(e, entry_idx);
+        };
+
         const CellSpan* const cell_ptr = cells.data();
         const SteerEntry* const ent_ptr = entries.data();
         u32 row = static_cast<u32>(rect.x) + (static_cast<u32>(rect.z) << shift);
@@ -1007,7 +1021,7 @@ struct SteerGrid {
                                 e.aabb_lo_x < c.x + in_safe && c.y - in_safe < e.aabb_hi_y &&
                                 e.aabb_lo_y < c.y + in_safe && c.z - in_safe < e.aabb_hi_z &&
                                 e.aabb_lo_z < c.z + in_safe) {
-                                visit(e, entry_idx);
+                                emit(e, entry_idx);
                                 continue;
                             }
                         }
@@ -1030,7 +1044,7 @@ struct SteerGrid {
                             }
                             const f32 accept_r = r - e.reach;
                             if (accept_r > 0.0f && d2_xz + dy * dy <= accept_r * accept_r) {
-                                visit(e, entry_idx);
+                                emit(e, entry_idx);
                                 continue;
                             }
                         }
@@ -1050,7 +1064,7 @@ struct SteerGrid {
                                               !(lo.x > c.x + inner) && !(c.y - inner > hi.y) &&
                                               !(lo.y > c.y + inner) && !(c.z - inner > hi.z) &&
                                               !(lo.z > c.z + inner);
-                        if (in_inner || meets) visit(e, entry_idx);
+                        if (in_inner || meets) emit(e, entry_idx);
                     } else if ((e.flags & SteerEntry::kSphere) != 0) {
                         const CollisionShape& shape = e.unit->collision_shape();
                         const Vector3 at = collision_centre(*e.unit);
@@ -1063,7 +1077,7 @@ struct SteerGrid {
                                               !(lo.x > c.x + inner) && !(c.y - inner > hi.y) &&
                                               !(lo.y > c.y + inner) && !(c.z - inner > hi.z) &&
                                               !(lo.z > c.z + inner);
-                        if (in_inner || meets) visit(e, entry_idx);
+                        if (in_inner || meets) emit(e, entry_idx);
                     }
                 }
             }
@@ -1953,19 +1967,31 @@ void steer_units(SimState& sim, std::span<Unit* const> units) {
     thread_local std::vector<i32> unit_to_slot;
     const SteerGrid* grid_ptr = nullptr;
     bool use_pre = false;
-    if (sim.moho_pathing() && units.size() >= 64 &&
-        sim.entity_registry().collision_cells().initialized()) {
-        size_t moho_count = 0;
-        for (Unit* u : units) {
-            if (!u || !u->in_registry() || u->destroyed()) continue;
-            const Navigator& nav = u->navigator();
-            if ((nav.moho_active() || nav.has_spline()) && steers_moho(*u)) ++moho_count;
-        }
-        if (moho_count >= 128) {
-            steer_grid.build(sim.entity_registry().collision_cells());
+    if (sim.moho_pathing() && sim.entity_registry().collision_cells().initialized()) {
+        const auto& cc = sim.entity_registry().collision_cells();
+        const u64 cur_sim_gen = SimState::sim_generation();
+        const u64 cur_units_epoch = cc.units_epoch();
+        const u64 cur_destroy_epoch = sim.entity_registry().destroy_epoch();
+        const size_t cur_destroyed_count = sim.entity_registry().destroyed_this_tick().size();
+        const bool grid_fresh =
+            steer_grid.matches(&sim, cur_sim_gen, sim.tick_count(), cur_units_epoch,
+                               cur_destroy_epoch, cur_destroyed_count);
+        if (grid_fresh) {
             grid_ptr = &steer_grid;
+        } else if (units.size() >= 64) {
+            size_t moho_count = 0;
+            for (Unit* u : units) {
+                if (!u || !u->in_registry() || u->destroyed()) continue;
+                const Navigator& nav = u->navigator();
+                if ((nav.moho_active() || nav.has_spline()) && steers_moho(*u)) ++moho_count;
+            }
+            if (moho_count >= 128) {
+                steer_grid.build(cc, &sim, cur_sim_gen, sim.tick_count(), cur_units_epoch,
+                                 cur_destroy_epoch, cur_destroyed_count);
+                grid_ptr = &steer_grid;
+            }
         }
-        if (grid_ptr && WorkerPool::instance().workers() > 0) {
+        if (grid_ptr && units.size() >= 16 && WorkerPool::instance().workers() > 0) {
             unit_to_slot.assign(units.size(), -1);
             size_t job_count = 0;
             for (size_t i = 0; i < units.size(); ++i) {

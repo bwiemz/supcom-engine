@@ -181,3 +181,48 @@ TEST_CASE("A projectile made at a bone leaves by its blueprint's direction times
     CHECK(length(still.velocity) == Approx(4.0f));
     CHECK(still.velocity.y == Approx(0.0f).margin(1e-5));
 }
+
+TEST_CASE("CreateChildProjectile succeeds on a destroyed parent awaiting deletion",
+          "[projectile][launch]") {
+    Launch w;
+    // FAF split missiles call base OnDamage/OnImpact (which calls self:Destroy()) before
+    // calling self:CreateChildProjectile(...) on the same tick.
+    const auto res = w.state.do_string(
+        "local PM = moho.projectile_methods\n"
+        "parent = EM.CreateProjectile(tank, '/plain', 0, 0, 0, 1, 0, 0)\n"
+        "EM.Destroy(parent)\n"
+        "assert(EM.BeenDestroyed(parent))\n"
+        "child = PM.CreateChildProjectile(parent, '/still')\n"
+        "assert(child ~= nil, 'CreateChildProjectile returned nil on destroyed parent')\n"
+        "assert(not EM.BeenDestroyed(child))\n");
+    INFO((res.ok() ? std::string() : res.error().message));
+    REQUIRE(res.ok());
+    // After end-of-tick deletion frees the parent, CreateChildProjectile safely returns nil.
+    w.sim.tick();
+    const auto after = w.state.do_string("local PM = moho.projectile_methods\n"
+                                         "after = PM.CreateChildProjectile(parent, '/still')\n"
+                                         "assert(after == nil)\n");
+    INFO((after.ok() ? std::string() : after.error().message));
+    REQUIRE(after.ok());
+}
+
+TEST_CASE("A destroyed projectile does not step or fire OnEnterWater", "[projectile][launch]") {
+    Launch w;
+    // Set up water at elevation 12 (above tank at y=10, projectile launched above at y=14 moving
+    // down).
+    std::vector<osc::u16> heights(static_cast<size_t>(65) * 65, 640); // ground at y=5
+    osc::map::Heightmap hm(64, 64, 1.0f / 128.0f, std::move(heights));
+    w.sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 12.0f, true));
+
+    const auto res = w.state.do_string(
+        "local PM = moho.projectile_methods\n"
+        "enter_water_calls = 0\n"
+        "local p = EM.CreateProjectile(tank, '/still', 0, 4, 0, 0, -1, 0)\n"
+        "PM.SetVelocity(p, 0, -50, 0)\n"
+        "p.OnEnterWater = function(self) enter_water_calls = enter_water_calls + 1 end\n"
+        "EM.Destroy(p)\n");
+    INFO((res.ok() ? std::string() : res.error().message));
+    REQUIRE(res.ok());
+    w.sim.tick();
+    REQUIRE(w.state.do_string("assert(enter_water_calls == 0)").ok());
+}

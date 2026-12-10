@@ -2321,11 +2321,10 @@ void Renderer::prepare_live_and_ui(const sim::FrameView& view, sim::WorldEvents&
 
         if (ui_registry) {
             PROFILE_ZONE("Render::ui_update");
-            const f32 dt = frame_dt_;
+            const f32 dt = ui_ran_early_ ? frame_dt_ : consume_ui_dt(frame_dt_);
             total_time_ += dt;
             if (!ui_ran_early_ && L) {
-                if (dt > 0.0f && dt < 1.0f)
-                    ui_dispatch_.update_controls(L, *ui_registry, static_cast<f64>(dt));
+                if (dt > 0.0f) ui_dispatch_.update_controls(L, *ui_registry, static_cast<f64>(dt));
                 ui_dispatch_.dispatch_events(L, *ui_registry);
             }
             // Finalize async texture uploads (GpuUploads-only; independent of slot fi)
@@ -3532,8 +3531,9 @@ void Renderer::render_ui_only(lua_State* L, ui::UIControlRegistry* ui_registry) 
     // frames staged for the copy below.
     if (ui_registry && L) {
         if (!ui_ran_early_) {
-            if (frame_dt_ > 0.0f && frame_dt_ < 1.0f)
-                ui_dispatch_.update_controls(L, *ui_registry, static_cast<f64>(frame_dt_));
+            const f32 ui_dt = consume_ui_dt(frame_dt_);
+            if (ui_dt > 0.0f)
+                ui_dispatch_.update_controls(L, *ui_registry, static_cast<f64>(ui_dt));
             ui_dispatch_.dispatch_events(L, *ui_registry);
         }
         ui_ran_early_ = false;
@@ -3689,11 +3689,21 @@ f32 Renderer::take_frame_dt() {
     return dt;
 }
 
+f32 Renderer::consume_ui_dt(f32 raw_dt) {
+    const f32 step = (raw_dt > 0.0f && raw_dt < 1.0f) ? raw_dt : 0.0f;
+    const f32 total = std::min(step + ui_dt_accum_, 0.5f);
+    ui_dt_accum_ = 0.0f;
+    return total;
+}
+
 void Renderer::skip_ui_frame() {
     scripts_suspended_ = true;
     ui_ran_early_ = false;
     early_dt_ = take_frame_dt();
     ui_ran_early_ = true;
+    if (early_dt_ > 0.0f && early_dt_ < 1.0f) {
+        ui_dt_accum_ = std::min(ui_dt_accum_ + early_dt_, 0.5f);
+    }
 }
 
 void Renderer::run_ui_frame(lua_State* L, ui::UIControlRegistry* ui_registry) {
@@ -3701,9 +3711,9 @@ void Renderer::run_ui_frame(lua_State* L, ui::UIControlRegistry* ui_registry) {
     ui_ran_early_ = false;
     early_dt_ = take_frame_dt();
     ui_ran_early_ = true;
+    const f32 ui_dt = consume_ui_dt(early_dt_);
     if (!ui_registry || !L) return;
-    if (early_dt_ > 0.0f && early_dt_ < 1.0f)
-        ui_dispatch_.update_controls(L, *ui_registry, static_cast<f64>(early_dt_));
+    if (ui_dt > 0.0f) ui_dispatch_.update_controls(L, *ui_registry, static_cast<f64>(ui_dt));
     ui_dispatch_.dispatch_events(L, *ui_registry);
 }
 

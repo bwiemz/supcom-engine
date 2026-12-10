@@ -120,7 +120,11 @@ public:
         const u32* head = nullptr;
         const Node* nodes = nullptr;
         size_t cell_count = 0;
+        const u64* non_empty_bits = nullptr;
+        size_t non_empty_word_count = 0;
+        u64 units_epoch = 0;
     };
+    u64 units_epoch() const noexcept { return units_epoch_; }
     UnitCellView unit_cell_view() const {
         const bool nw = initialized() && (static_cast<u32>(width_) == (1u << shift_)) &&
                         (static_cast<u32>(width_) * static_cast<u32>(height_) - 1u == last_index_);
@@ -131,12 +135,16 @@ public:
                 nw,
                 units_.head.data(),
                 units_.nodes.data(),
-                units_.head.size()};
+                units_.head.size(),
+                units_.non_empty_bits.data(),
+                units_.non_empty_bits.size(),
+                units_epoch_};
     }
 
 private:
     struct BucketPool {
         std::vector<u32> head;
+        std::vector<u64> non_empty_bits;
         std::vector<Node> nodes;
         u32 free_head = kNil;
         std::vector<const Entity*> unindexed;
@@ -153,6 +161,7 @@ private:
     BucketPool props_;
     BucketPool others_;
     u64 seq_ = 0;
+    u64 units_epoch_ = 0;
 
     /// The cells `e`'s collision box covers now, none without a shape. Sets `finite` to
     /// whether all four world-space XZ bounds were finite.

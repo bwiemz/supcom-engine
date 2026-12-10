@@ -442,7 +442,13 @@ static int proj_StayUnderwater(lua_State* L) {
 
 static int proj_CreateChildProjectile(lua_State* L) {
     auto* parent = check_projectile(L);
-    if (!parent || parent->destroyed()) { lua_pushnil(L); return 1; }
+    // Moho allows spawning child projectiles from a parent queued for deletion
+    // in the same tick (e.g. FAF split missiles calling OnSplit after OnDamage
+    // or OnImpact called self:Destroy()).
+    if (!parent) {
+        lua_pushnil(L);
+        return 1;
+    }
 
     auto* sim = get_sim(L);
     if (!sim) { lua_pushnil(L); return 1; }
