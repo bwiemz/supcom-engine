@@ -281,7 +281,7 @@ int compile_expr_node(CategoryMatcher::Compiled& out, const sim::CategoryExpr& e
                                                        : Kind::Difference;
         const int self = out.add(k);
         const auto& ops = expr.operands();
-        const int left = ops.size() > 0 ? compile_expr_node(out, ops[0]) : out.add(Kind::Never);
+        const int left = !ops.empty() ? compile_expr_node(out, ops[0]) : out.add(Kind::Never);
         const int right = ops.size() > 1 ? compile_expr_node(out, ops[1]) : out.add(Kind::Never);
         out.nodes[static_cast<size_t>(self)].left = left;
         out.nodes[static_cast<size_t>(self)].right = right;
