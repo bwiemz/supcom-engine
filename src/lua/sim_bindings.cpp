@@ -2930,10 +2930,9 @@ static sim::IEffect* make_decal_effect(sim::SimState& sim, sim::EffectType type,
     fx->set_created_tick(sim.tick_count());
     if (spec.remove_tick != 0)
         fx->set_ends_at(static_cast<f64>(spec.remove_tick) * sim::SimState::SECONDS_PER_TICK);
-    const u32 seen = sim.decal_sight(spec);
+    const u32 seen = sim.init_decal_sight(fx->id(), spec);
     fx->set_seen_by(seen);
     fx->set_decal(reg.alloc_decal_spec(spec));
-    sim.track_decal_if_unsettled(fx->id(), spec, seen);
     return fx;
 }
 

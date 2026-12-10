@@ -3231,9 +3231,9 @@ bool Unit::start_repair(const UnitCommand& cmd, EntityRegistry& registry,
         ec.consumption_active = true;
     }
 
-    spdlog::info("start_repair: entity #{} repairing #{} "
-                 "(BuildTime={:.0f} BuildRate={:.1f})",
-                 entity_id(), cmd.target_id, sc.repair_build_time, build_rate_);
+    spdlog::debug("start_repair: entity #{} repairing #{} "
+                  "(BuildTime={:.0f} BuildRate={:.1f})",
+                  entity_id(), cmd.target_id, sc.repair_build_time, build_rate_);
 
     {
         const Vector3 at = target->position();
@@ -3362,8 +3362,8 @@ bool Unit::progress_repair(f64 dt, EntityRegistry& registry, lua_State* L,
     if ((new_health >= target->max_health() &&
          (!bubble || bubble->health() >= bubble->max_health())) ||
         repair_inherits_work()) {
-        spdlog::info("repair complete: entity #{} finished repairing #{}",
-                     entity_id(), repair_target_id_);
+        spdlog::debug("repair complete: entity #{} finished repairing #{}", entity_id(),
+                      repair_target_id_);
         stop_repairing(L, registry);
         return false; // repair done
     }

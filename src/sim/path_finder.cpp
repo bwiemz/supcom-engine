@@ -143,6 +143,13 @@ void PathFinder::prepare_traverse_cache(const PathTables& tables, TraverseCache&
 }
 
 bool PathFinder::can_traverse_fast(Cell c, const TraverseCache& cache) const {
+    const u32 key = pack_cell(c);
+    const u32 slot_idx = ((key * 2654435761u) >> 24) & TraverseCache::kMemoMask;
+    const auto& slot = cache.memo[slot_idx];
+    if (slot.state != 0 && slot.key == key) {
+        return slot.state == 2;
+    }
+    bool ok = true;
     if (has_occupancy_mask_ && world_.terrain && world_.grid) {
         u8 caps = cache.caps_entry
                       ? static_cast<const TerrainCapsCache::Entry*>(cache.caps_entry)->get(c.x, c.z)
@@ -151,16 +158,18 @@ bool PathFinder::can_traverse_fast(Cell c, const TraverseCache& cache) const {
                              : map_caps(footprint_, *world_.terrain, c.x, c.z));
         if (on_water_) caps = static_cast<u8>(caps & ~blueprints::occupancy::kSub);
         if (footprint_fits(footprint_, *world_.terrain, *world_.grid, c.x, c.z, caps) == 0)
-            return false;
+            ok = false;
     }
     // A first search never minds mobile units; a leader's minds them all.
-    if (type_ == SearchType::None || !world_.blockers) return true;
-    cache.note_blocker_cell(c.x, c.z, max_span_);
-    const i32 mode = type_ == SearchType::Leader ? 2 : 1;
-    if (cache.has_blocker_owner) {
-        return !world_.blockers->unit_blocked_prepared(cache.blocker_owner, c, mode);
+    if (ok && type_ != SearchType::None && world_.blockers) {
+        cache.note_blocker_cell(c.x, c.z, max_span_);
+        const i32 mode = type_ == SearchType::Leader ? 2 : 1;
+        ok = cache.has_blocker_owner
+                 ? !world_.blockers->unit_blocked_prepared(cache.blocker_owner, c, mode)
+                 : !world_.blockers->unit_blocked(world_.owner, c, mode);
     }
-    return !world_.blockers->unit_blocked(world_.owner, c, mode);
+    cache.memo[slot_idx] = {key, ok ? u8{2} : u8{1}};
+    return ok;
 }
 
 bool PathFinder::can_traverse(Cell c) const {

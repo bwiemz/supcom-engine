@@ -156,8 +156,8 @@ bool build_blocked_by_lobby_rules(const Unit& builder, const UnitCommand& cmd,
     // (The unit cap is no rule of the order's: the unit's making checks it,
     // and the builder waits it out -- start_build, kTaskRetryTicks.)
     if (brain->is_build_restricted(cmd.blueprint_id)) {
-        spdlog::info("Build blocked: army {} restricted blueprint {}", builder.army(),
-                     cmd.blueprint_id);
+        spdlog::debug("Build blocked: army {} restricted blueprint {}", builder.army(),
+                      cmd.blueprint_id);
         return true;
     }
 

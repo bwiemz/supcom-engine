@@ -251,13 +251,28 @@ void mix_unit_script_state(Fnv& units, const Unit& u, UnitScratch& scratch) {
         mix_vec(units, u.attack_facing());
     }
     // Its statistics (KILLS and the rest its scripts keep), by name.
-    if (!u.stats().empty()) {
-        scratch.stats.assign(u.stats().begin(), u.stats().end());
-        std::sort(scratch.stats.begin(), scratch.stats.end());
-        units.mix(0x5354415400000000ull | scratch.stats.size()); // "STAT"
-        for (const auto& [name, value] : scratch.stats) {
+    if (const auto& st = u.stats(); !st.empty()) {
+        const size_t n = st.size();
+        units.mix(0x5354415400000000ull | n); // "STAT"
+        if (n == 1) {
+            const auto& [name, value] = *st.begin();
             mix_str(units, name);
             units.mix(std::bit_cast<u64>(value));
+        } else if (n == 2) {
+            auto it0 = st.begin();
+            auto it1 = std::next(it0);
+            if (it1->first < it0->first) std::swap(it0, it1);
+            mix_str(units, it0->first);
+            units.mix(std::bit_cast<u64>(it0->second));
+            mix_str(units, it1->first);
+            units.mix(std::bit_cast<u64>(it1->second));
+        } else {
+            scratch.stats.assign(st.begin(), st.end());
+            std::sort(scratch.stats.begin(), scratch.stats.end());
+            for (const auto& [name, value] : scratch.stats) {
+                mix_str(units, name);
+                units.mix(std::bit_cast<u64>(value));
+            }
         }
     }
     // Its named states (Moving, Busy...), in strict ASCII lexicographical order.

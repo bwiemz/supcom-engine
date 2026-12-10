@@ -1253,7 +1253,25 @@ void EntityRegistry::for_each_unit_in_radius_for_armies_impl(f32 x, f32 z, f32 r
     i32 cz_max = 0;
     target_world_to_cell(x - radius, z - radius, cx_min, cz_min);
     target_world_to_cell(x + radius, z + radius, cx_max, cz_max);
+    const size_t rect_cells =
+        static_cast<size_t>(cx_max - cx_min + 1) * static_cast<size_t>(cz_max - cz_min + 1);
     const auto scan_slot = [&](u32 slot) -> bool {
+        // When an army has far fewer live units than cells in the query rectangle (e.g.
+        // large-radius GetNumUnitsAroundPoint across 16 allied AI bases), scan its compact
+        // per-army unit list directly instead of walking thousands of empty grid buckets.
+        if (!army_units_dirty_ && slot < kIndexedArmies &&
+            static_cast<size_t>(target_army_counts_[slot]) * 2 < rect_cells) {
+            const auto& list = army_units_[slot];
+            for (const Unit* u : list) {
+                if (!u || u->destroyed()) continue;
+                const f32 dx = u->position().x - x;
+                const f32 dz = u->position().z - z;
+                if (dx * dx + dz * dz <= r2 && !visit(*u, ctx)) {
+                    return false;
+                }
+            }
+            return true;
+        }
         const auto& grid = target_cells_[slot];
         for (i32 cz = cz_min; cz <= cz_max; ++cz) {
             const size_t row = static_cast<size_t>(cz) * target_grid_width_;

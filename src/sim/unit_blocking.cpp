@@ -138,19 +138,18 @@ template <typename PreFilter, typename PostFilter>
 bool any_unit_touching(const SimState& sim, const Vector3& lo, const Vector3& hi,
                        PreFilter&& pre_filter, PostFilter&& post_filter) {
     const auto check_bounds_and_post = [&](const Entity& e) -> bool {
-        const auto& u = static_cast<const Unit&>(e);
-        if (!pre_filter(u)) return false;
         Vector3 bmin{};
         Vector3 bmax{};
         const auto misses = [&] {
             return lo.x > bmax.x || bmin.x > hi.x || lo.y > bmax.y || bmin.y > hi.y ||
                    lo.z > bmax.z || bmin.z > hi.z;
         };
-        // Most candidates miss: the cached world AABB (the same bounds collision_bounds_and_box
-        // computes, for an all-finite shape and orientation) turns them away before the
-        // quaternion products and the oriented box are built.
+        // Reject non-overlapping units via their cached world AABB BEFORE running pre_filter
+        // (which calls is_source_unit_fast -> outranks -> atan2/sin/cos/sqrt on dense clumps).
         if (e.has_reliable_world_aabb_y() && e.cached_world_aabb(bmin, bmax) && misses())
             return false;
+        const auto& u = static_cast<const Unit&>(e);
+        if (!pre_filter(u)) return false;
         OrientedBox cand_box{};
         bool cand_is_box = false;
         if (!collision_bounds_and_box(e, bmin, bmax, cand_box, cand_is_box)) return false;
