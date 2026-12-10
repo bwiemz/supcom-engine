@@ -2552,9 +2552,21 @@ void Unit::finish_build(EntityRegistry& registry, lua_State* L, bool success,
             spdlog::debug("finish_build: entity #{} completed building target #{}", entity_id(),
                           target_id);
 
+            // Fire adjacency callbacks before OnStopBeingBuilt (matching pre-placed units
+            // in sim_bindings.cpp and Moho's completion order) so upgrading structures that
+            // destroy their predecessor inside OnStopBeingBuilt already have AdjacentUnits
+            // initialized when drop_adjacency runs OnNotAdjacentTo.
+            if (auto* sim = get_sim(L)) {
+                target_unit->fire_adjacency_callbacks(*sim, L);
+            }
+            target = registry.find(target_id);
+            target_unit = (target && !target->destroyed() && target->is_unit())
+                              ? static_cast<Unit*>(target)
+                              : nullptr;
+
             // Call target:OnStopBeingBuilt(builder, layer)
-            if (target->lua_table_ref() >= 0) {
-                lua_rawgeti(L, LUA_REGISTRYINDEX, target->lua_table_ref());
+            if (target_unit && target_unit->lua_table_ref() >= 0) {
+                lua_rawgeti(L, LUA_REGISTRYINDEX, target_unit->lua_table_ref());
                 int target_tbl = lua_gettop(L);
                 lua_pushstring(L, "OnStopBeingBuilt");
                 lua_gettable(L, target_tbl);
@@ -2599,14 +2611,6 @@ void Unit::finish_build(EntityRegistry& registry, lua_State* L, bool success,
         if (target && !target->destroyed() && target->is_unit()) {
             auto* sim = get_sim(L);
             if (sim) sim->occupy_footprint(*static_cast<Unit*>(target));
-        }
-
-        // Fire adjacency callbacks for newly completed structure
-        target = registry.find(target_id);
-        if (target && !target->destroyed() && target->is_unit()) {
-            if (auto* sim = get_sim(L)) {
-                static_cast<Unit*>(target)->fire_adjacency_callbacks(*sim, L);
-            }
         }
 
         // Auto-add completed unit to its army's ArmyPool platoon.

@@ -89,7 +89,40 @@ std::optional<Flattening> Terrain::flatten(i32 x, i32 z, i32 size_x, i32 size_z,
     if (x >= f.x1 || z >= f.z1) {
         return std::nullopt;
     }
+    const auto water_buckets = [](u32 vertices) {
+        return static_cast<i32>((vertices - 1u) >> 3u) - 1;
+    };
+    const i32 water_cols = water_buckets(heightmap_.grid_width()) - 1;
+    const i32 water_rows = water_buckets(heightmap_.grid_height()) - 1;
+    const bool update_water =
+        water_ratio_valid_ && water_cols > 0 && water_rows > 0 && f.x1 > 8 && f.z1 > 8;
+    const i32 wi0 = update_water ? std::max(1, (f.x0 + 7) / 8) : 1;
+    const i32 wi1 = update_water ? std::min(water_cols, (f.x1 - 1) / 8) : 0;
+    const i32 wk0 = update_water ? std::max(1, (f.z0 + 7) / 8) : 1;
+    const i32 wk1 = update_water ? std::min(water_rows, (f.z1 - 1) / 8) : 0;
+    const f32 water_level = has_water_ ? water_elevation_ : -10000.0f;
+    const bool has_water_samples = update_water && wi0 <= wi1 && wk0 <= wk1;
+    if (has_water_samples) {
+        for (i32 i = wi0; i <= wi1; ++i) {
+            for (i32 k = wk0; k <= wk1; ++k) {
+                if (water_level >
+                    heightmap_.get_height_at_grid(static_cast<u32>(8 * i), static_cast<u32>(8 * k)))
+                    --water_ratio_under_;
+            }
+        }
+    }
     heightmap_.set_rect(f.x0, f.z0, f.x1, f.z1, elevation);
+    if (has_water_samples) {
+        for (i32 i = wi0; i <= wi1; ++i) {
+            for (i32 k = wk0; k <= wk1; ++k) {
+                if (water_level >
+                    heightmap_.get_height_at_grid(static_cast<u32>(8 * i), static_cast<u32>(8 * k)))
+                    ++water_ratio_under_;
+            }
+        }
+        water_ratio_cached_ =
+            static_cast<f32>(water_ratio_under_) / static_cast<f32>(water_cols * water_rows);
+    }
     flattenings_.push_back(f);
     stamp_ = next_stamp();
     // The points set, and a point either side for the cells they corner.
@@ -204,12 +237,18 @@ void Terrain::update_cell_lut_rect(i32 x0, i32 z0, i32 x1, i32 z1) const {
 }
 
 f32 Terrain::water_ratio() const {
+    if (water_ratio_valid_) return water_ratio_cached_;
     // Moho's CalculateMapWaterRatio: with W heightfield vertices across, the
     // columns 8, 16, ... up to 8 * (((W - 1) >> 3) - 2), likewise the rows.
     const auto buckets = [](u32 vertices) { return static_cast<i32>((vertices - 1) >> 3) - 1; };
     const i32 columns = buckets(heightmap_.grid_width()) - 1;
     const i32 rows = buckets(heightmap_.grid_height()) - 1;
-    if (columns <= 0 || rows <= 0) return 0.0f; // too small to sample (Moho: 0/0)
+    if (columns <= 0 || rows <= 0) {
+        water_ratio_under_ = 0;
+        water_ratio_cached_ = 0.0f;
+        water_ratio_valid_ = true;
+        return 0.0f; // too small to sample (Moho: 0/0)
+    }
     const f32 water = has_water_ ? water_elevation_ : -10000.0f;
     u32 under = 0;
     for (i32 i = 1; i <= columns; ++i)
@@ -217,7 +256,10 @@ f32 Terrain::water_ratio() const {
             if (water >
                 heightmap_.get_height_at_grid(static_cast<u32>(8 * i), static_cast<u32>(8 * k)))
                 ++under;
-    return static_cast<f32>(under) / static_cast<f32>(columns * rows);
+    water_ratio_under_ = under;
+    water_ratio_cached_ = static_cast<f32>(under) / static_cast<f32>(columns * rows);
+    water_ratio_valid_ = true;
+    return water_ratio_cached_;
 }
 
 void Terrain::set_strata(std::vector<StratumInfo> strata,

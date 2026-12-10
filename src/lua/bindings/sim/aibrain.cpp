@@ -1411,6 +1411,25 @@ static int brain_FindPlaceToBuild(lua_State* L) {
     }
     lua_rawgeti(L, 4, best_group);
     lua_rawgeti(L, -1, best_entry);
+    // Normalize 2-element {x, z} mod template entries to {x, z, 0} so callers
+    // indexing [3] (e.g. FAF aiutilities.lua:3526) never hit nil arithmetic.
+    lua_rawgeti(L, -1, 3);
+    const bool has_third = !lua_isnil(L, -1);
+    lua_pop(L, 1);
+    if (!has_third) {
+        lua_rawgeti(L, -1, 1);
+        const lua_Number rx = lua_tonumber(L, -1);
+        lua_rawgeti(L, -2, 2);
+        const lua_Number rz = lua_tonumber(L, -1);
+        lua_pop(L, 2);
+        lua_newtable(L);
+        lua_pushnumber(L, rx);
+        lua_rawseti(L, -2, 1);
+        lua_pushnumber(L, rz);
+        lua_rawseti(L, -2, 2);
+        lua_pushnumber(L, 0);
+        lua_rawseti(L, -2, 3);
+    }
     return 1;
 }
 

@@ -233,6 +233,7 @@ private:
         stamp_ = next_stamp();
         changes_.forget_all(stamp_);
         cell_lut_valid_ = false;
+        water_ratio_valid_ = false;
     }
     void rebuild_cell_lut() const;
     void update_cell_lut_rect(i32 x0, i32 z0, i32 x1, i32 z1) const;
@@ -264,6 +265,9 @@ private:
     mutable bool cell_lut_valid_ = false;
     mutable std::vector<CellCaps> cell_lut_;
     mutable std::vector<CellCapsF32> cell_lut_f32_;
+    mutable bool water_ratio_valid_ = false;
+    mutable u32 water_ratio_under_ = 0;
+    mutable f32 water_ratio_cached_ = 0.0f;
 };
 
 } // namespace osc::map

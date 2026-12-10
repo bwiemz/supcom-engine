@@ -132,6 +132,7 @@ void BlueprintStore::register_blueprint(lua_State* L, BlueprintType type,
     }
 
     blueprints_[id] = std::move(entry);
+    ++mutation_epoch_;
 }
 
 const BlueprintEntry* BlueprintStore::find(std::string_view id) const {
@@ -246,6 +247,7 @@ void BlueprintStore::copy_lua_tables(lua_State* L) {
         entry.lua_ref = luaL_ref(L, LUA_REGISTRYINDEX);
         lua_pop(L, 1);
     }
+    ++mutation_epoch_;
 }
 
 void BlueprintStore::expose_to_lua(lua_State* L) const {
@@ -273,6 +275,7 @@ void BlueprintStore::rebind(lua_State* new_L) {
     }
     // The reload runs /lua/footprints.lua again: its classes come anew.
     footprint_classes_.clear();
+    ++mutation_epoch_;
     if (new_L)
         spdlog::info("BlueprintStore rebound to new Lua state ({} blueprints, refs cleared)",
                      blueprints_.size());

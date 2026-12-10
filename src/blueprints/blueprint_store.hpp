@@ -73,6 +73,11 @@ public:
     /// The Lua state its tables are in (null between games).
     lua_State* lua_state() const { return L_; }
 
+    /// Monotonically incremented whenever entries or their Lua refs change
+    /// (register_blueprint, copy_lua_tables, rebind). Downstream caches use
+    /// this instead of polling for unregistered entries left over from rebind.
+    u64 mutation_epoch() const { return mutation_epoch_; }
+
     /// Push the Lua table for a blueprint onto the stack.
     /// Uses the main lua_State (L_). For coroutine safety, use the overload
     /// that takes an explicit lua_State*.
@@ -130,6 +135,7 @@ public:
 
 private:
     lua_State* L_;
+    u64 mutation_epoch_ = 1;
     std::unordered_map<std::string, BlueprintEntry> blueprints_;
     std::vector<NamedFootprint> footprint_classes_;
     std::function<bool(const std::string&)> file_exists_;

@@ -839,3 +839,19 @@ TEST_CASE("Unregistering a non-dying skirted factory re-reserves overlapping lar
         (void)b;
     }
 }
+
+TEST_CASE("FindPlaceToBuild normalizes 2-element {x, z} template entries to {x, z, 0}",
+          "[brain][build]") {
+    World w;
+    REQUIRE(w.lua
+                .do_string("tpl2 = {{{'OscSite'}, {30, 40}}}\n"
+                           "loc2 = moho.aibrain_methods.FindPlaceToBuild(\n"
+                           "    brain, 'OscSite', 'ueb1101', tpl2, false, nil, nil, 30, 40)\n"
+                           "tpl3 = {{{'OscSite'}, {30, 40, 90}}}\n"
+                           "loc3 = moho.aibrain_methods.FindPlaceToBuild(\n"
+                           "    brain, 'OscSite', 'ueb1101', tpl3, false, nil, nil, 30, 40)")
+                .ok());
+    CHECK(w.answer("loc2 ~= nil and loc2[1] == 30 and loc2[2] == 40 and loc2[3] == 0 "
+                   "and tpl2[1][2][3] == nil") == "true");
+    CHECK(w.answer("rawequal(loc3, tpl3[1][2]) and loc3[3] == 90") == "true");
+}
