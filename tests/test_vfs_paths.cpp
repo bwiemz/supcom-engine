@@ -53,6 +53,7 @@ TEST_CASE("wildcard_match is case-insensitive with * and ?", "[vfs][paths]") {
     CHECK(wildcard_match("*.scd", "LOC_US.SCD"));
     CHECK(wildcard_match("*", "anything"));
     CHECK(wildcard_match("*.*", "a.b"));
+    CHECK(wildcard_match("*.*", "BlackOpsFAF-Unleashed"));
     CHECK(wildcard_match("a?c", "ABC"));
     CHECK(wildcard_match("*_unit.bp", "uel0001_unit.bp"));
     CHECK(wildcard_match("*mid*", "xxMIDyy"));
@@ -109,6 +110,14 @@ TEST_CASE("expand_glob lists matches sorted case-insensitively", "[vfs][paths]")
     CHECK(matches[3].filename() == "units.scd");
 
     CHECK(expand_glob(tmp.path / "missing" / "*.scd").empty());
+
+    // Win32 "*.*" matches extensionless folders too (FAF init_faf.lua scans mods with "/*.*").
+    fs::create_directories(tmp.path / "mods" / "BlackOpsFAF-Unleashed");
+    fs::create_directories(tmp.path / "mods" / "TotalMayhem");
+    auto mods = expand_glob(tmp.path / "mods" / "*.*");
+    REQUIRE(mods.size() == 2);
+    CHECK(mods[0].filename() == "BlackOpsFAF-Unleashed");
+    CHECK(mods[1].filename() == "TotalMayhem");
 }
 
 TEST_CASE("DirectoryMount resolves virtual paths case-insensitively", "[vfs][paths]") {
