@@ -261,6 +261,8 @@ public:
     void set_yaw_bone(i32 b);
     void set_pitch_bone(i32 b);
     void set_muzzle_bone(i32 b) { muzzle_bone_ = b; }
+    i32 yaw_bone() const { return yaw_bone_; }
+    i32 pitch_bone() const { return pitch_bone_; }
 
     /// The weapon (index within its unit) this controller aims for, and the
     /// label it was created with (OnStartTracking's argument, SetFireControl's).

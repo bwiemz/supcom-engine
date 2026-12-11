@@ -7,22 +7,32 @@
 #include "sim/sim_state.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 
 namespace osc::sim {
 
 namespace {
 
-/// ComputeAirControl's step toward `force`, `lift` and `axes`, integrated as CalcMoveAir does:
-/// the body set at the collision box's centre, then the unit put back under it.
-void air_control(Unit& unit, const Vector3& force, f32 lift, f32 damping, const AirAxes& axes,
-                 bool winged, f32 turn_mult, f32 turn_add, SimState* sim,
-                 const map::Terrain* terrain, f32 dt) {
+struct AirControlOut {
+    Vector3 next_air_vel{};
+    Vector3 next_air_spin{};
+    Quaternion next_ori{};
+    f32 next_lift_vel = 0.0f;
+    f32 next_altitude = 0.0f;
+    Vector3 next_pos{};
+    f32 next_airspeed = 0.0f;
+};
+
+AirControlOut compute_air_control(const Unit& unit, const Vector3& force, f32 lift, f32 damping,
+                                  const AirAxes& axes, bool winged, f32 turn_mult, f32 turn_add,
+                                  const SimState* sim, const map::Terrain* terrain, f32 dt) {
     const AirCombatRules& r = unit.air_combat_rules();
     const EntityRegistry* registry = sim ? &sim->entity_registry() : nullptr;
     const f32 inv_load = 1.0f / (registry ? unit.transport_load_factor(*registry) : 1.0f);
     const Vector3 pos = unit.pending_position();
-    const Vector3 lever = unit.air_body_offset();
+    const Vector3 bone_pos = unit.bone_local_transform(-1).position;
+    const Vector3 lever = mult_quad_vec(unit.pending_orientation(), bone_pos);
     PhysBody body;
     body.mass = unit.body_mass();
     body.centre = {lever.x + pos.x, lever.y + pos.y, lever.z + pos.z};
@@ -46,24 +56,42 @@ void air_control(Unit& unit, const Vector3& force, f32 lift, f32 damping, const 
     const f32 half = dt * 0.5f;
     const f32 floor_here = unit.air_floor(terrain, pos.x + (body.velocity.x + was.x) * half,
                                           pos.z + (body.velocity.z + was.z) * half);
-    unit.set_air_velocity({body.velocity.x, 0.0f, body.velocity.z});
-    unit.set_air_spin(body.impulse);
-    unit.set_flight_orientation(body.orientation);
-    const Vector3 turned = unit.air_body_offset();
+    const Vector3 turned = mult_quad_vec(body.orientation, bone_pos);
     Vector3 next{body.centre.x - turned.x, body.centre.y - turned.y, body.centre.z - turned.z};
     f32 lift_velocity = body.velocity.y;
     if (pos.y + (body.velocity.y + was.y) * half < floor_here) {
         lift_velocity = std::max(lift_velocity, 0.0f);
         next.y = floor_here + (lever.y - turned.y);
     }
-    unit.set_lift_velocity(lift_velocity);
-    unit.set_current_altitude(next.y - floor_here);
+    const f32 altitude = next.y - floor_here;
     if (sim) {
         next = sim->clamp_to_playable(next, unit.army());
     }
-    unit.set_position(next);
-    unit.set_current_airspeed(
-        std::sqrt(body.velocity.x * body.velocity.x + body.velocity.z * body.velocity.z));
+    return {
+        {body.velocity.x, 0.0f, body.velocity.z},
+        body.impulse,
+        body.orientation,
+        lift_velocity,
+        altitude,
+        next,
+        std::sqrt(body.velocity.x * body.velocity.x + body.velocity.z * body.velocity.z),
+    };
+}
+
+/// ComputeAirControl's step toward `force`, `lift` and `axes`, integrated as CalcMoveAir does:
+/// the body set at the collision box's centre, then the unit put back under it.
+void air_control(Unit& unit, const Vector3& force, f32 lift, f32 damping, const AirAxes& axes,
+                 bool winged, f32 turn_mult, f32 turn_add, SimState* sim,
+                 const map::Terrain* terrain, f32 dt) {
+    const AirControlOut out = compute_air_control(unit, force, lift, damping, axes, winged,
+                                                  turn_mult, turn_add, sim, terrain, dt);
+    unit.set_air_velocity(out.next_air_vel);
+    unit.set_air_spin(out.next_air_spin);
+    unit.set_flight_orientation(out.next_ori);
+    unit.set_lift_velocity(out.next_lift_vel);
+    unit.set_current_altitude(out.next_altitude);
+    unit.set_position(out.next_pos);
+    unit.set_current_airspeed(out.next_airspeed);
 }
 
 Vector3 flat_nose(const Unit& unit) {
@@ -595,6 +623,708 @@ void fly_circling(Unit& unit, const CircleAround& around, SimState& sim,
                    elevation > 0.0f ? w.height / elevation : 1.0f, steer.toward);
     air_control(unit, steer.velocity, steer.velocity.y, damping, axes, false, r.circling_turn_mult,
                 0.0f, &sim, terrain, dt);
+}
+
+namespace {
+
+inline bool air_same_f32(f32 a, f32 b) noexcept {
+    return std::bit_cast<u32>(a) == std::bit_cast<u32>(b);
+}
+inline bool air_same_v3(const Vector3& a, const Vector3& b) noexcept {
+    return air_same_f32(a.x, b.x) && air_same_f32(a.y, b.y) && air_same_f32(a.z, b.z);
+}
+inline bool air_same_q(const Quaternion& a, const Quaternion& b) noexcept {
+    return air_same_f32(a.x, b.x) && air_same_f32(a.y, b.y) && air_same_f32(a.z, b.z) &&
+           air_same_f32(a.w, b.w);
+}
+
+u32 air_state_bits(const Unit& u) noexcept {
+    return (u.has_unit_state(UnitState::MovingDown) ? 1u : 0u) |
+           (u.has_unit_state(UnitState::ForceSpeedThrough) ? 2u : 0u) |
+           (u.has_unit_state(UnitState::CannotFindPlaceToLand) ? 4u : 0u) |
+           (u.has_unit_state(UnitState::Ferrying) ? 8u : 0u) |
+           (u.has_unit_state(UnitState::Refueling) ? 16u : 0u) |
+           (u.has_unit_state(UnitState::MakingAttackRun) ? 32u : 0u);
+}
+
+bool compute_speed_through_readonly(const Unit& u) {
+    if (u.has_unit_state(UnitState::Refueling)) {
+        return u.navigator().speed_through_goal();
+    }
+    const auto busy = [](CommandType type) {
+        return type == CommandType::Move || type == CommandType::Attack ||
+               type == CommandType::Patrol || type == CommandType::Guard;
+    };
+    bool through = u.has_unit_state(UnitState::ForceSpeedThrough) ||
+                   u.has_unit_state(UnitState::CannotFindPlaceToLand);
+    const auto& q = u.command_queue();
+    if (!through && !q.empty()) {
+        const UnitCommand& current = q.front();
+        static const CategoryName kExperimental{"EXPERIMENTAL"};
+        if (current.type == CommandType::Guard && u.can_fly() &&
+            !u.has_unit_state(UnitState::Ferrying) && !u.has_category(kExperimental)) {
+            through = true;
+        } else {
+            through = q.size() > 1 && busy(current.type) && busy(q[1].type);
+        }
+    }
+    return through;
+}
+
+AirWant compute_air_want_readonly(const Unit& unit, const AirMove& move,
+                                  const map::Terrain* terrain, f32 dt, f32& out_lift_ground,
+                                  bool& out_lift_ground_set) {
+    const Vector3 pos = unit.pending_position();
+    const f32 top = unit.max_airspeed() * unit.speed_mult();
+    AirWant w;
+    w.want = {move.target.x - pos.x, 0.0f, move.target.z - pos.z};
+    w.dist = std::sqrt(w.want.x * w.want.x + w.want.z * w.want.z);
+    set_length(w.want, move.top_speed ? top : std::min(w.dist, top));
+    w.raw = w.want;
+    const f32 slow = unit.track_lift_ground_readonly(terrain, w.dist, dt, move.landing,
+                                                     out_lift_ground, out_lift_ground_set);
+    w.want.x *= slow;
+    w.want.z *= slow;
+    w.height = pos.y - unit.air_floor(terrain, pos.x, pos.z);
+    w.want.y = out_lift_ground + move.elevation - pos.y;
+    if (move.landing && w.want.y < 0.0f) {
+        static const CategoryName kTransportation{"TRANSPORTATION"};
+        w.want.y = unit.has_category(kTransportation) ? std::min(w.want.y, -3.0f)
+                                                      : std::min(w.want.y * 0.5f, -0.25f);
+    }
+    if (!(move.landing && move.elevation == 0.0f) && move.elevation > 0.0f &&
+        w.height < move.elevation * 0.5f) {
+        const Vector3 v0 = unit.air_velocity();
+        const f32 lv = unit.lift_velocity();
+        if (top * 0.08f > std::sqrt(v0.x * v0.x + lv * lv + v0.z * v0.z)) {
+            const f32 ratio = std::min(w.height / move.elevation, 1.0f);
+            w.want.x *= ratio;
+            w.want.z *= ratio;
+        }
+    }
+    return w;
+}
+
+void compute_air_move_into(const Unit& unit, const AirMove& move, const Vector3& eff_air_facing,
+                           const SimState& sim, const map::Terrain* terrain, f32 dt,
+                           AirStepPrepass& out) {
+    const AirCombatRules& r = unit.air_combat_rules();
+    const f32 top = unit.max_airspeed() * unit.speed_mult();
+    out.next_lift_tick = sim.tick_count();
+    const AirWant w = compute_air_want_readonly(unit, move, terrain, dt, out.next_lift_ground,
+                                                out.next_lift_ground_set);
+    const Vector3& want = w.want;
+    const Vector3& raw = w.raw;
+    const f32 dist = w.dist;
+    const f32 height = w.height;
+    out.set_cannot_land_false = dist > unit.start_turn_distance();
+
+    const Quaternion body = unit.pending_orientation();
+    const Vector3 nose = flat_nose(unit);
+    const f32 nx = nose.x;
+    const f32 nz = nose.z;
+    const f32 want_len = std::sqrt(want.x * want.x + want.y * want.y + want.z * want.z);
+    const f32 start_turn = unit.start_turn_distance();
+    Vector3 facing = raw;
+    if (dist <= start_turn) {
+        const Vector3& f = eff_air_facing;
+        const f32 len = std::sqrt(f.x * f.x + f.y * f.y + f.z * f.z);
+        facing = len > 0.0f ? Vector3{f.x / len, f.y / len, f.z / len} : nose;
+    }
+    Vector3 force{want.x, 0.0f, want.z};
+    AirAxes axes;
+    const bool winged = r.winged || move.winged;
+    if (winged) {
+        const f32 limited = std::min(std::sqrt(want.x * want.x + want.z * want.z), top);
+        const bool near = start_turn > limited;
+        const auto& queue = unit.command_queue();
+        const bool guarding = !queue.empty() && queue.front().type == CommandType::Guard;
+        Vector3 selected = facing;
+        if (!near || guarding) {
+            selected = want_len > 0.0f
+                           ? Vector3{want.x / want_len, want.y / want_len, want.z / want_len}
+                           : Vector3{};
+            const f32 align = want_len > 0.0f ? (want.x * nx + want.z * nz) / want_len : 0.0f;
+            f32 scale = align > 0.5f ? align : 0.5f;
+            if (guarding && near) {
+                scale = std::min(scale, std::min(limited / start_turn, 0.5f));
+            }
+            force = {nx * limited * scale, 0.0f, nz * limited * scale};
+        }
+        const f32 elevation = unit.elevation_target();
+        const f32 lean = unit.has_unit_state(UnitState::MovingDown) && elevation > 0.0f
+                             ? height / elevation
+                             : 1.0f;
+        axes = winged_axes(nose, selected, limited, start_turn,
+                           unit.turn_rate_rad() * unit.turn_mult(), r.bank_factor, lean);
+    } else {
+        const f32 elevation = unit.elevation_target();
+        axes = hover_axes(body, unit.air_dv(), r.bank_factor, r.bank_forward,
+                          elevation > 0.0f ? height / elevation : 1.0f, facing);
+    }
+
+    static const CategoryName kTargetChaser{"TARGETCHASER"};
+    const f32 damping = unit.has_category(kTargetChaser)
+                            ? 1.0f
+                            : air_move_damping(want_len, top, r.k_move, r.k_move_damping);
+    const AirControlOut ctrl = compute_air_control(unit, force, want.y, damping, axes, winged, 1.0f,
+                                                   0.0f, &sim, terrain, dt);
+    out.next_air_vel = ctrl.next_air_vel;
+    out.next_air_spin = ctrl.next_air_spin;
+    out.next_ori = ctrl.next_ori;
+    out.next_lift_vel = ctrl.next_lift_vel;
+    out.next_altitude = ctrl.next_altitude;
+    out.next_pos = ctrl.next_pos;
+    out.next_airspeed = ctrl.next_airspeed;
+}
+
+/// Mirror of `air_tactics` that returns false whenever any RNG draw would be needed.
+bool air_tactics_no_rng(AirCombatState& st, const AirCombatRules& r, const AirTacticsInput& in) {
+    using M = AirCombatMode;
+    const auto prev = static_cast<M>(st.state);
+    const f32 dx = in.target.x - in.position.x;
+    const f32 dy = in.target.y - in.position.y;
+    const f32 dz = in.target.z - in.position.z;
+    const f32 horz = std::sqrt(dx * dx + dz * dz);
+    const f32 dist = std::sqrt(horz * horz + dy * dy);
+    const f32 hx = osc::dmath::sin(in.heading);
+    const f32 hz = osc::dmath::cos(in.heading);
+
+    if (prev == M::ReturnToMap && !in.in_map_by_5) return true;
+    const f32 hdot = horz > 0.0f ? (dx * hx + dz * hz) / horz : 0.0f;
+    const bool aligned = hdot > (prev == M::CombatTurn ? 0.0f : 0.866f);
+    if (in.target_in_air && !in.in_map) {
+        st.state = static_cast<u8>(M::ReturnToMap);
+        return true;
+    }
+    if ((prev == M::Combat && in.break_off_trigger > dist) ||
+        (r.break_off_if_near_new_target && prev == M::None && in.break_off_distance > horz) ||
+        (prev == M::NormalTurn && hdot < 0.0f) ||
+        st.sustained_turn_ticks >
+            static_cast<i32>(std::floor(r.sustained_turn_threshold * 10.0f))) {
+        // break_off() draws RNG when hi > lo; defer to serial for exact RNG stream.
+        return false;
+    }
+    const bool timeout_active = st.timeout_tick >= in.tick;
+    if (timeout_active && (!aligned || prev == M::BreakOff)) return true;
+    if (!aligned) {
+        bool roll = true;
+        if (prev == M::NormalTurn) {
+            const f32 dot3 = dist > 0.0f ? (dx * hx + dz * hz) / dist : 0.0f;
+            if (dot3 >= 0.0f) roll = false;
+        }
+        if (roll) {
+            return false; // draws RNG
+        }
+        return true;
+    }
+    st.state = static_cast<u8>(M::Combat);
+    if (in.target_in_air && in.target_moved &&
+        osc::dmath::sin(in.target_heading) * hx + osc::dmath::cos(in.target_heading) * hz > 0.0f)
+        st.state = static_cast<u8>(M::NormalTurn);
+    return true;
+}
+
+} // namespace
+
+bool compute_air_step_prepass(const Unit& unit, const SimState& sim, const map::Terrain* terrain,
+                              f32 dt, AirStepPrepass& out) {
+    out.kind = AirStepPrepass::Kind::None;
+    if (!unit.is_air_unit() || unit.is_dying() || unit.is_being_built() || unit.destroyed() ||
+        unit.parent_entity_id() || unit.transport_id() || unit.immobile() || unit.is_stunned() ||
+        unit.in_layer_transition() || !unit.cargo_ids().empty()) {
+        return false;
+    }
+    // Avoid speculating if fuel could run out this tick and trigger Lua OnRunOutOfFuel.
+    if (unit.fuel_ratio() >= 0.0f && unit.fuel_use_time() > 0.0f &&
+        unit.fuel_ratio() <= 1.0f / (unit.fuel_use_time() * 10.0f) + 1e-4f) {
+        return false;
+    }
+
+    const AirCourse& course = unit.air_course();
+    out.snapshot_tick = sim.tick_count();
+    out.snapshot_state_mask = air_state_bits(unit);
+    out.snapshot_lift_ground_set = unit.lift_ground_set();
+    out.snapshot_lift_ground = unit.lift_ground();
+    out.snapshot_speed_mult = unit.speed_mult();
+    out.snapshot_turn_mult = unit.turn_mult();
+    out.snapshot_max_airspeed = unit.max_airspeed();
+    out.snapshot_elevation_target = unit.elevation_target();
+    out.snapshot_pos = unit.pending_position();
+    out.snapshot_ori = unit.pending_orientation();
+    out.snapshot_air_vel = unit.air_velocity();
+    out.snapshot_air_spin = unit.air_spin();
+    out.snapshot_lift_vel = unit.lift_velocity();
+    out.snapshot_air_dv = unit.air_dv();
+    out.snapshot_air_facing = unit.air_facing();
+    out.set_cannot_land_false = false;
+    out.set_air_facing = false;
+    out.set_making_attack_run = false;
+    out.making_attack_run = false;
+
+    if (course.kind == AirCourse::Kind::None) {
+        const Navigator& nav = unit.navigator();
+        if (!unit.nav_requested() || !nav.busy() ||
+            nav.status() == Navigator::Status::WaitingForPath) {
+            return false;
+        }
+        const auto& wps = nav.waypoints();
+        const size_t wi = nav.waypoint_index();
+        if (wps.empty() || wi >= wps.size()) {
+            return false;
+        }
+        const Vector3 wp = wps[wi];
+        const bool is_final = (wi == wps.size() - 1);
+        const bool speed_through = compute_speed_through_readonly(unit);
+        out.snapshot_wp_index = wi;
+        out.snapshot_wp_count = wps.size();
+        out.snapshot_goal = wp;
+        out.snapshot_speed_through = nav.speed_through_goal();
+        const Vector3* hold = nav.air_hold();
+        out.snapshot_air_hold_set = hold != nullptr;
+        out.snapshot_air_hold = hold ? *hold : Vector3{};
+        out.nav_speed_through = speed_through;
+
+        Vector3 eff_facing = out.snapshot_air_facing;
+        if (!hold || hold->x != wp.x || hold->z != wp.z) {
+            const f32 fx = wp.x - out.snapshot_pos.x;
+            const f32 fz = wp.z - out.snapshot_pos.z;
+            const f32 far = std::sqrt(fx * fx + fz * fz);
+            if (far > unit.start_turn_distance()) {
+                eff_facing = {fx / far, 0.0f, fz / far};
+                out.set_air_facing = true;
+                out.new_air_facing = eff_facing;
+            }
+        }
+        AirMove move;
+        move.target = wp;
+        move.elevation = out.snapshot_elevation_target;
+        move.top_speed = speed_through || !is_final;
+        compute_air_move_into(unit, move, eff_facing, sim, terrain, dt, out);
+
+        const f32 dist2 = (wp.x - out.next_pos.x) * (wp.x - out.next_pos.x) +
+                          (wp.z - out.next_pos.z) * (wp.z - out.next_pos.z);
+        f32 tolerance = 0.25f;
+        if (!is_final) {
+            tolerance = 1.5f; // Navigator::WAYPOINT_TOLERANCE
+        } else if (speed_through) {
+            const AirCombatRules& r = unit.air_combat_rules();
+            tolerance = std::max(tolerance, out.snapshot_max_airspeed * out.snapshot_speed_mult *
+                                                (r.winged ? 1.0f : 0.25f));
+        }
+        out.nav_arrived_final = false;
+        out.nav_clear_wps = false;
+        out.nav_inc_wp = false;
+        if (dist2 <= tolerance * tolerance) {
+            if (is_final) {
+                out.nav_arrived_final = true;
+                out.nav_clear_wps = !speed_through;
+            } else {
+                out.nav_inc_wp = true;
+            }
+        }
+        out.kind = AirStepPrepass::Kind::NavAir;
+        return true;
+    }
+
+    if (course.kind == AirCourse::Kind::Winged) {
+        out.snapshot_goal = course.at;
+        AirMove move;
+        move.target = course.at;
+        move.elevation = out.snapshot_elevation_target;
+        move.winged = true;
+        compute_air_move_into(unit, move, out.snapshot_air_facing, sim, terrain, dt, out);
+        out.kind = AirStepPrepass::Kind::Winged;
+        return true;
+    }
+
+    if (course.kind == AirCourse::Kind::Circle) {
+        AirCombatState st = unit.air_combat();
+        if (sim.tick_count() > st.timeout_tick) {
+            return false; // circling_draws will draw RNG
+        }
+        out.snapshot_combat = st;
+        out.snapshot_circle = course.around;
+        if (!st.flying) {
+            st.flying = true;
+            st.circle_anchor = out.snapshot_pos;
+        }
+        const AirCombatRules& r = unit.air_combat_rules();
+        const CircleAround& around = course.around;
+        f32 radius = unit.start_turn_distance() * st.circle_radius_ratio;
+        if (around.weapon_radius > 0.0f) {
+            radius = around.weapon_radius * st.circle_radius_ratio;
+            if (around.target_in_air) {
+                radius *= r.circling_radius_vs_air_mult;
+            }
+        }
+        CirclingInput in;
+        in.position = out.snapshot_pos;
+        in.center = around.center;
+        in.radius = radius;
+        in.min_airspeed = r.circling_min_airspeed;
+        in.max_airspeed = out.snapshot_max_airspeed;
+        in.height = r.attack_elevation + st.circle_elevation;
+        in.reverse = st.circle_reverse;
+        in.fly_in_water = unit.fly_in_water();
+
+        AirMove move;
+        move.target = around.move_goal;
+        move.elevation = out.snapshot_elevation_target;
+        move.top_speed = around.top_speed;
+        out.next_lift_tick = sim.tick_count();
+        const AirWant w = compute_air_want_readonly(unit, move, terrain, dt, out.next_lift_ground,
+                                                    out.next_lift_ground_set);
+        const CirclingSteer steer = circling_steer(in, terrain);
+        const f32 top = out.snapshot_max_airspeed * out.snapshot_speed_mult;
+        static const CategoryName kTargetChaser{"TARGETCHASER"};
+        const f32 want_len =
+            std::sqrt(w.want.x * w.want.x + w.want.y * w.want.y + w.want.z * w.want.z);
+        const f32 damping = unit.has_category(kTargetChaser)
+                                ? 1.0f
+                                : air_move_damping(want_len, top, r.k_move, r.k_move_damping);
+        const AirAxes axes = hover_axes(
+            out.snapshot_ori, out.snapshot_air_dv, r.bank_factor, r.bank_forward,
+            out.snapshot_elevation_target > 0.0f ? w.height / out.snapshot_elevation_target : 1.0f,
+            steer.toward);
+        const AirControlOut ctrl =
+            compute_air_control(unit, steer.velocity, steer.velocity.y, damping, axes, false,
+                                r.circling_turn_mult, 0.0f, &sim, terrain, dt);
+        out.next_air_vel = ctrl.next_air_vel;
+        out.next_air_spin = ctrl.next_air_spin;
+        out.next_ori = ctrl.next_ori;
+        out.next_lift_vel = ctrl.next_lift_vel;
+        out.next_altitude = ctrl.next_altitude;
+        out.next_pos = ctrl.next_pos;
+        out.next_airspeed = ctrl.next_airspeed;
+        out.next_combat = st;
+        out.kind = AirStepPrepass::Kind::Circle;
+        return true;
+    }
+
+    if (course.kind == AirCourse::Kind::Run) {
+        using M = AirCombatMode;
+        const Entity* target = nullptr;
+        Vector3 at = course.at;
+        if (course.target_id) {
+            target = sim.entity_registry().find(course.target_id);
+            if (!target || target->destroyed()) return false;
+            at = target->position();
+        }
+        const Unit* target_unit =
+            target && target->is_unit() ? static_cast<const Unit*>(target) : nullptr;
+        AirCombatState st = unit.air_combat();
+        out.snapshot_combat = st;
+        out.snapshot_target_id = course.target_id;
+        out.snapshot_target_pos = at;
+        out.snapshot_target_in_air = target_unit && target_unit->layer_enum() == UnitLayer::Air;
+        out.snapshot_target_mobile = target_unit && target_unit->is_mobile();
+        out.snapshot_target_vel = target_unit ? target_unit->velocity() : Vector3{};
+        out.snapshot_target_heading = target_unit ? target_unit->heading() : 0.0f;
+        out.snapshot_target_elevation = target_unit ? target_unit->elevation_target() : 0.0f;
+
+        const AirCombatRules& r = unit.air_combat_rules();
+        const Vector3 pos = out.snapshot_pos;
+        const f32 to_x = at.x - pos.x;
+        const f32 to_z = at.z - pos.z;
+        out.next_lift_tick = sim.tick_count();
+        (void)unit.track_lift_ground_readonly(terrain, std::sqrt(to_x * to_x + to_z * to_z), dt,
+                                              false, out.next_lift_ground,
+                                              out.next_lift_ground_set);
+        st.flying = true;
+
+        AirTacticsInput in;
+        in.position = pos;
+        in.heading = unit.heading();
+        in.target = at;
+        in.target_in_air = out.snapshot_target_in_air;
+        if (target_unit) {
+            const Vector3& v = out.snapshot_target_vel;
+            in.target_moved = v.x != 0.0f || v.y != 0.0f || v.z != 0.0f;
+            in.target_heading = out.snapshot_target_heading;
+        }
+        in.in_map = in_map(sim, pos, 0.0f);
+        in.in_map_by_5 = in_map(sim, pos, 5.0f);
+        in.tick = sim.tick_count();
+        in.max_airspeed = out.snapshot_max_airspeed * out.snapshot_speed_mult;
+        in.break_off_trigger = r.break_off_trigger * unit.break_off_trigger_mult();
+        in.break_off_distance = r.break_off_distance * unit.break_off_distance_mult();
+        if (!air_tactics_no_rng(st, r, in)) {
+            return false;
+        }
+        const auto mode = static_cast<M>(st.state);
+
+        const Vector3 nose = flat_nose(unit);
+        const f32 top = in.max_airspeed;
+        const f32 dist = std::sqrt((in.target.x - pos.x) * (in.target.x - pos.x) +
+                                   (in.target.y - pos.y) * (in.target.y - pos.y) +
+                                   (in.target.z - pos.z) * (in.target.z - pos.z));
+        Vector3 want{in.target.x - pos.x, 0.0f, in.target.z - pos.z};
+        f32 length = top;
+        bool do_set_length = true;
+        switch (mode) {
+        case M::Combat:
+        case M::NormalTurn:
+            if (target_unit && out.snapshot_target_mobile) {
+                const f32 ahead = r.predict_ahead_for_bomb_drop > 0.0f && !in.target_in_air
+                                      ? r.predict_ahead_for_bomb_drop
+                                      : 1.0f;
+                const Vector3 aim{at.x + out.snapshot_target_vel.x * ahead, at.y,
+                                  at.z + out.snapshot_target_vel.z * ahead};
+                want = {aim.x - pos.x, 0.0f, aim.z - pos.z};
+            }
+            if (mode == M::NormalTurn && in.target_in_air && in.target_moved) {
+                length = std::max(r.min_airspeed, dist);
+            }
+            break;
+        case M::CombatTurn:
+        case M::CombatTurnB:
+            length = r.min_airspeed;
+            ++st.sustained_turn_ticks;
+            break;
+        case M::Realign: ++st.sustained_turn_ticks; break;
+        case M::BreakOff:
+            want = {nose.x * top, 0.0f, nose.z * top};
+            do_set_length = false;
+            st.sustained_turn_ticks = 0;
+            break;
+        case M::ReturnToMap:
+            if (sim.has_playable_rect()) {
+                want = {(sim.playable_x0() + sim.playable_x1()) * 0.5f - pos.x, 0.0f,
+                        (sim.playable_z0() + sim.playable_z1()) * 0.5f - pos.z};
+            } else {
+                want = {};
+            }
+            st.sustained_turn_ticks = 0;
+            break;
+        case M::None: length = std::min(std::sqrt(want.x * want.x + want.z * want.z), top); break;
+        }
+
+        const f32 floor_there = unit.air_floor(terrain, pos.x + want.x, pos.z + want.z);
+        const f32 altitude =
+            in.target_in_air && target_unit
+                ? std::max(out.snapshot_target_elevation, 0.5f * out.snapshot_elevation_target) +
+                      floor_there
+                : (mode == M::Combat ? r.attack_elevation : out.snapshot_elevation_target) +
+                      floor_there;
+        want.y = altitude - pos.y;
+        if (do_set_length) {
+            const f32 len = std::sqrt(want.x * want.x + want.y * want.y + want.z * want.z);
+            if (len > 0.0f) {
+                want = {want.x * length / len, want.y * length / len, want.z * length / len};
+            }
+        }
+
+        const f32 want_len = std::sqrt(want.x * want.x + want.y * want.y + want.z * want.z);
+        const Vector3 selected =
+            want_len > 0.0f ? Vector3{want.x / want_len, want.y / want_len, want.z / want_len}
+                            : nose;
+        const f32 limited = std::min(std::sqrt(want.x * want.x + want.z * want.z), top);
+        f32 thrust = limited;
+        if (static_cast<u8>(mode) <= static_cast<u8>(M::NormalTurn)) {
+            const f32 align = selected.x * nose.x + selected.z * nose.z;
+            thrust *= align > 0.5f ? align : 0.5f;
+        }
+        const Vector3 force{nose.x * thrust, 0.0f, nose.z * thrust};
+        const f32 elevation = out.snapshot_elevation_target;
+        const f32 height = pos.y - unit.air_floor(terrain, pos.x, pos.z);
+        const f32 lean = unit.has_unit_state(UnitState::MovingDown) && elevation > 0.0f
+                             ? height / elevation
+                             : 1.0f;
+        const f32 turn_speed =
+            (mode == M::CombatTurn ? r.combat_turn_speed : unit.turn_rate_rad()) *
+            out.snapshot_turn_mult;
+        const AirAxes axes = winged_axes(nose, selected, limited, unit.start_turn_distance(),
+                                         turn_speed, r.bank_factor, lean, mode == M::NormalTurn);
+        f32 turn_add = 0.0f;
+        if (mode == M::Combat || mode == M::NormalTurn) {
+            turn_add = axes.wing_blend;
+        } else if (mode == M::CombatTurn) {
+            turn_add = r.tight_turn_multiplier * axes.wing_blend;
+        }
+        static const CategoryName kTargetChaser{"TARGETCHASER"};
+        const f32 damping = unit.has_category(kTargetChaser)
+                                ? 1.0f
+                                : air_move_damping(want_len, top, r.k_move, r.k_move_damping);
+        const AirControlOut ctrl = compute_air_control(unit, force, want.y, damping, axes, true,
+                                                       1.0f, turn_add, &sim, terrain, dt);
+        out.next_air_vel = ctrl.next_air_vel;
+        out.next_air_spin = ctrl.next_air_spin;
+        out.next_ori = ctrl.next_ori;
+        out.next_lift_vel = ctrl.next_lift_vel;
+        out.next_altitude = ctrl.next_altitude;
+        out.next_pos = ctrl.next_pos;
+        out.next_airspeed = ctrl.next_airspeed;
+        out.next_combat = st;
+        out.set_making_attack_run = true;
+        out.making_attack_run = mode == M::Combat || mode == M::NormalTurn || mode == M::BreakOff;
+        out.kind = AirStepPrepass::Kind::Run;
+        return true;
+    }
+
+    return false;
+}
+
+bool apply_air_step_prepass(Unit& unit, SimState& sim, const AirStepPrepass& pre) {
+    if (pre.kind == AirStepPrepass::Kind::None || !unit.is_air_unit() || unit.transport_id() ||
+        unit.is_dying() || unit.is_being_built() || unit.destroyed() || !unit.cargo_ids().empty() ||
+        pre.snapshot_tick != sim.tick_count() || pre.snapshot_state_mask != air_state_bits(unit) ||
+        pre.snapshot_lift_ground_set != unit.lift_ground_set() ||
+        !air_same_f32(pre.snapshot_lift_ground, unit.lift_ground()) ||
+        !air_same_f32(pre.snapshot_speed_mult, unit.speed_mult()) ||
+        !air_same_f32(pre.snapshot_turn_mult, unit.turn_mult()) ||
+        !air_same_f32(pre.snapshot_max_airspeed, unit.max_airspeed()) ||
+        !air_same_f32(pre.snapshot_elevation_target, unit.elevation_target()) ||
+        !air_same_v3(pre.snapshot_pos, unit.pending_position()) ||
+        !air_same_q(pre.snapshot_ori, unit.pending_orientation()) ||
+        !air_same_v3(pre.snapshot_air_vel, unit.air_velocity()) ||
+        !air_same_v3(pre.snapshot_air_spin, unit.air_spin()) ||
+        !air_same_f32(pre.snapshot_lift_vel, unit.lift_velocity()) ||
+        !air_same_v3(pre.snapshot_air_dv, unit.air_dv()) ||
+        !air_same_v3(pre.snapshot_air_facing, unit.air_facing())) {
+        return false;
+    }
+
+    const AirCourse& course = unit.air_course();
+    if (pre.kind == AirStepPrepass::Kind::NavAir) {
+        if (course.kind != AirCourse::Kind::None || !unit.nav_requested()) return false;
+        const Navigator& nav = unit.navigator();
+        if (!nav.busy() || nav.status() == Navigator::Status::WaitingForPath ||
+            nav.waypoint_index() != pre.snapshot_wp_index ||
+            nav.waypoints().size() != pre.snapshot_wp_count ||
+            nav.speed_through_goal() != pre.snapshot_speed_through ||
+            !air_same_v3(nav.waypoints()[pre.snapshot_wp_index], pre.snapshot_goal)) {
+            return false;
+        }
+        const Vector3* hold = nav.air_hold();
+        if ((hold != nullptr) != pre.snapshot_air_hold_set ||
+            (hold && !air_same_v3(*hold, pre.snapshot_air_hold))) {
+            return false;
+        }
+        unit.navigator().set_ended(false);
+        if (!unit.has_unit_state(UnitState::Refueling)) {
+            unit.navigator().set_speed_through_goal(pre.nav_speed_through);
+        }
+        if (pre.set_air_facing) {
+            unit.set_air_facing(pre.new_air_facing);
+        }
+        unit.apply_lift_ground_state(pre.next_lift_tick, pre.next_lift_ground,
+                                     pre.next_lift_ground_set);
+        if (pre.set_cannot_land_false) {
+            unit.set_unit_state(UnitState::CannotFindPlaceToLand, false);
+        }
+        unit.set_air_velocity(pre.next_air_vel);
+        unit.set_air_spin(pre.next_air_spin);
+        unit.set_flight_orientation(pre.next_ori);
+        unit.set_lift_velocity(pre.next_lift_vel);
+        unit.set_current_altitude(pre.next_altitude);
+        unit.set_position(pre.next_pos);
+        unit.set_current_airspeed(pre.next_airspeed);
+        unit.navigator().apply_air_prepass(pre.snapshot_goal, pre.nav_arrived_final,
+                                           pre.nav_clear_wps, pre.nav_inc_wp);
+        unit.navigator().set_ended(!unit.navigator().busy());
+        return true;
+    }
+
+    if (pre.kind == AirStepPrepass::Kind::Winged) {
+        if (course.kind != AirCourse::Kind::Winged || !air_same_v3(course.at, pre.snapshot_goal)) {
+            return false;
+        }
+        unit.navigator().set_ended(false);
+        unit.air_combat().flying = true;
+        unit.apply_lift_ground_state(pre.next_lift_tick, pre.next_lift_ground,
+                                     pre.next_lift_ground_set);
+        if (pre.set_cannot_land_false) {
+            unit.set_unit_state(UnitState::CannotFindPlaceToLand, false);
+        }
+        unit.set_air_velocity(pre.next_air_vel);
+        unit.set_air_spin(pre.next_air_spin);
+        unit.set_flight_orientation(pre.next_ori);
+        unit.set_lift_velocity(pre.next_lift_vel);
+        unit.set_current_altitude(pre.next_altitude);
+        unit.set_position(pre.next_pos);
+        unit.set_current_airspeed(pre.next_airspeed);
+        return true;
+    }
+
+    if (pre.kind == AirStepPrepass::Kind::Circle) {
+        if (course.kind != AirCourse::Kind::Circle) return false;
+        const AirCombatState& cur_st = unit.air_combat();
+        if (cur_st.state != pre.snapshot_combat.state ||
+            cur_st.flying != pre.snapshot_combat.flying ||
+            cur_st.timeout_tick != pre.snapshot_combat.timeout_tick ||
+            cur_st.circle_reverse != pre.snapshot_combat.circle_reverse ||
+            !air_same_f32(cur_st.circle_elevation, pre.snapshot_combat.circle_elevation) ||
+            !air_same_f32(cur_st.circle_radius_ratio, pre.snapshot_combat.circle_radius_ratio) ||
+            !air_same_v3(course.around.center, pre.snapshot_circle.center) ||
+            !air_same_v3(course.around.move_goal, pre.snapshot_circle.move_goal) ||
+            !air_same_f32(course.around.weapon_radius, pre.snapshot_circle.weapon_radius) ||
+            course.around.target_in_air != pre.snapshot_circle.target_in_air ||
+            course.around.top_speed != pre.snapshot_circle.top_speed) {
+            return false;
+        }
+        unit.navigator().set_ended(false);
+        unit.air_combat() = pre.next_combat;
+        unit.apply_lift_ground_state(pre.next_lift_tick, pre.next_lift_ground,
+                                     pre.next_lift_ground_set);
+        unit.set_air_velocity(pre.next_air_vel);
+        unit.set_air_spin(pre.next_air_spin);
+        unit.set_flight_orientation(pre.next_ori);
+        unit.set_lift_velocity(pre.next_lift_vel);
+        unit.set_current_altitude(pre.next_altitude);
+        unit.set_position(pre.next_pos);
+        unit.set_current_airspeed(pre.next_airspeed);
+        return true;
+    }
+
+    if (pre.kind == AirStepPrepass::Kind::Run) {
+        if (course.kind != AirCourse::Kind::Run || course.target_id != pre.snapshot_target_id) {
+            return false;
+        }
+        const AirCombatState& cur_st = unit.air_combat();
+        if (cur_st.state != pre.snapshot_combat.state ||
+            cur_st.flying != pre.snapshot_combat.flying ||
+            cur_st.timeout_tick != pre.snapshot_combat.timeout_tick ||
+            cur_st.sustained_turn_ticks != pre.snapshot_combat.sustained_turn_ticks) {
+            return false;
+        }
+        if (course.target_id) {
+            const Entity* target = sim.entity_registry().find(course.target_id);
+            if (!target || target->destroyed() ||
+                !air_same_v3(target->position(), pre.snapshot_target_pos)) {
+                return false;
+            }
+            const Unit* tu = target->is_unit() ? static_cast<const Unit*>(target) : nullptr;
+            if ((tu && tu->layer_enum() == UnitLayer::Air) != pre.snapshot_target_in_air ||
+                (tu && tu->is_mobile()) != pre.snapshot_target_mobile) {
+                return false;
+            }
+            if (tu && (!air_same_v3(tu->velocity(), pre.snapshot_target_vel) ||
+                       !air_same_f32(tu->heading(), pre.snapshot_target_heading) ||
+                       !air_same_f32(tu->elevation_target(), pre.snapshot_target_elevation))) {
+                return false;
+            }
+        } else if (!air_same_v3(course.at, pre.snapshot_target_pos)) {
+            return false;
+        }
+        unit.navigator().set_ended(false);
+        unit.air_combat() = pre.next_combat;
+        unit.apply_lift_ground_state(pre.next_lift_tick, pre.next_lift_ground,
+                                     pre.next_lift_ground_set);
+        unit.set_air_velocity(pre.next_air_vel);
+        unit.set_air_spin(pre.next_air_spin);
+        unit.set_flight_orientation(pre.next_ori);
+        unit.set_lift_velocity(pre.next_lift_vel);
+        unit.set_current_altitude(pre.next_altitude);
+        unit.set_position(pre.next_pos);
+        unit.set_current_airspeed(pre.next_airspeed);
+        if (pre.set_making_attack_run) {
+            unit.set_unit_state(UnitState::MakingAttackRun, pre.making_attack_run);
+        }
+        return true;
+    }
+
+    return false;
 }
 
 } // namespace osc::sim

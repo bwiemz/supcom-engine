@@ -1045,3 +1045,196 @@ TEST_CASE("W7-S2 parallel unit prepass, kinematics, and pure manipulators match 
     CHECK(p_csums == s_csums);
     CHECK(p_poses == s_poses);
 }
+
+TEST_CASE("Wave 9: deferred Thrust/Slaver/Seabed manipulators and interleaved shields match "
+          "serial bit-for-bit",
+          "[sim][parallel][manipulators]") {
+    osc::sim::BoneData bd;
+    bd.model_scale = 1.0f;
+    bd.bones.resize(4);
+    bd.bones[0].name = "root";
+    bd.bones[0].parent_index = -1;
+    bd.bones[1].name = "yaw";
+    bd.bones[1].parent_index = 0;
+    bd.bones[1].local_position = {0.0f, 1.0f, 0.0f};
+    bd.bones[1].world_position = {0.0f, 1.0f, 0.0f};
+    bd.bones[2].name = "pitch";
+    bd.bones[2].parent_index = 1;
+    bd.bones[2].local_position = {0.0f, 0.5f, 1.0f};
+    bd.bones[2].world_position = {0.0f, 1.5f, 1.0f};
+    bd.bones[3].name = "thruster";
+    bd.bones[3].parent_index = 0;
+    bd.bones[3].local_position = {0.0f, 0.2f, -1.0f};
+    bd.bones[3].world_position = {0.0f, 0.2f, -1.0f};
+
+    const auto run_sim = [&](bool force_serial) {
+        LuaGuard g;
+        SimState sim(g.L, nullptr);
+        sim.set_force_serial_units(force_serial);
+        std::vector<osc::u16> heights(129 * 129, 1000);
+        osc::map::Heightmap hm(128, 128, 1.0f / 128.0f, std::move(heights));
+        sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 10.0f, true));
+        sim.build_pathfinding_grid();
+        sim.add_army("ARMY_1", "ARMY_1");
+        sim.set_fog_of_war("none");
+        sim.set_victory_condition("sandbox");
+
+        std::vector<Unit*> units;
+        std::vector<osc::sim::Shield*> shields;
+        for (int i = 0; i < 48; ++i) {
+            auto u = std::make_unique<Unit>();
+            u->set_army(0);
+            u->set_bone_data(&bd);
+            u->set_size_xz(1.5f, 1.5f);
+            u->set_size_y(1.2f);
+            u->set_max_health(200.0f);
+            u->set_health(200.0f);
+            const osc::f32 x = 20.0f + static_cast<osc::f32>(i % 12) * 8.0f;
+            const int row = i / 12;
+            const osc::f32 z = 20.0f + static_cast<osc::f32>(row) * 8.0f;
+            if (i % 4 == 0) {
+                u->set_motion_type("RULEUMT_Air");
+                u->set_layer("Air");
+                u->set_air_class(true);
+                u->set_max_airspeed(16.0f);
+                u->set_position({x, 22.0f, z});
+                auto thr = std::make_unique<osc::sim::ThrustManipulator>();
+                thr->set_bone_index(3);
+                thr->set_rest({0.0f, 0.0f, 1.0f});
+                u->add_manipulator(std::move(thr));
+                CHECK(u->can_defer_pure_manipulators());
+            } else if (i % 4 == 1) {
+                u->set_motion_type("RULEUMT_Land");
+                u->set_layer("Land");
+                u->set_position({x, 10.0f, z});
+                auto rot = std::make_unique<osc::sim::RotateManipulator>();
+                rot->set_bone_index(1);
+                rot->set_axis('y');
+                rot->set_speed(90.0f);
+                rot->set_target_speed(90.0f);
+                u->add_manipulator(std::move(rot));
+                auto slv = std::make_unique<osc::sim::SlaverManipulator>();
+                slv->set_master_bone(1);
+                slv->set_slave_bone(3);
+                slv->set_max_rate(180.0f);
+                u->add_manipulator(std::move(slv));
+                CHECK(u->can_defer_pure_manipulators());
+            } else if (i % 4 == 2) {
+                u->set_motion_type("RULEUMT_Amphibious");
+                u->set_layer("Seabed");
+                u->set_position({x, 8.0f, z});
+                auto aim = std::make_unique<osc::sim::AimManipulator>();
+                aim->set_yaw_bone(1);
+                aim->set_pitch_bone(2);
+                aim->set_firing_arc(-180.0f, 180.0f, 90.0f, -45.0f, 45.0f, 90.0f);
+                aim->set_target({100.0f, 12.0f, 100.0f}, 0.1f);
+                u->add_manipulator(std::move(aim));
+                CHECK(u->can_defer_pure_manipulators());
+                CHECK_FALSE(u->bone_affected_by_manipulators(0));
+                CHECK(u->bone_affected_by_manipulators(1));
+                CHECK(u->bone_affected_by_manipulators(2));
+            } else {
+                u->set_motion_type("RULEUMT_Land");
+                u->set_layer("Land");
+                u->set_position({x, 10.0f, z});
+                auto aim = std::make_unique<osc::sim::AimManipulator>();
+                aim->set_yaw_bone(1);
+                aim->set_pitch_bone(2);
+                aim->set_firing_arc(-180.0f, 180.0f, 120.0f, -45.0f, 45.0f, 120.0f);
+                aim->set_target({90.0f, 14.0f, 90.0f}, 0.1f);
+                u->add_manipulator(std::move(aim));
+                CHECK(u->can_defer_pure_manipulators());
+            }
+            Unit* raw = u.get();
+            sim.entity_registry().register_entity(std::move(u));
+            units.push_back(raw);
+
+            // Interleave shields right after each unit: bone 0 (unaffected by Aim) and bone 3
+            // (affected by Thrust/Slaver, exercising on-demand flush).
+            auto sh = std::make_unique<osc::sim::Shield>();
+            osc::sim::Shield* sh_raw = sh.get();
+            sim.entity_registry().register_entity(std::move(sh));
+            sh_raw->set_parent(raw->entity_id(), (i % 2 == 0) ? 0 : 3);
+            shields.push_back(sh_raw);
+        }
+
+        sim.entity_registry().advance_coords();
+        std::vector<osc::u32> csums;
+        for (int t = 0; t < 15; ++t) {
+            sim.tick();
+            csums.push_back(sim.beat_checksum().total());
+        }
+        std::vector<osc::u32> bits_out;
+        for (Unit* u : units) {
+            for (int b : {0, 2, 3}) {
+                const auto wp = u->bone_world_position(b);
+                bits_out.push_back(std::bit_cast<osc::u32>(wp.x));
+                bits_out.push_back(std::bit_cast<osc::u32>(wp.y));
+                bits_out.push_back(std::bit_cast<osc::u32>(wp.z));
+            }
+        }
+        for (osc::sim::Shield* s : shields) {
+            const auto sp = s->position();
+            bits_out.push_back(std::bit_cast<osc::u32>(sp.x));
+            bits_out.push_back(std::bit_cast<osc::u32>(sp.y));
+            bits_out.push_back(std::bit_cast<osc::u32>(sp.z));
+        }
+        return std::tuple{std::move(csums), std::move(bits_out)};
+    };
+
+    const auto [s_csums, s_bits] = run_sim(true);
+    const auto [p_csums, p_bits] = run_sim(false);
+    CHECK(p_csums == s_csums);
+    CHECK(p_bits == s_bits);
+}
+
+TEST_CASE("Wave 9: stationary mobile fast path settles cleanly and exits on slaved weapon or "
+          "impulse",
+          "[sim][unit]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    std::vector<osc::u16> heights(65 * 65, 1000);
+    osc::map::Heightmap hm(64, 64, 1.0f / 128.0f, std::move(heights));
+    sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 2.0f, true));
+    sim.build_pathfinding_grid();
+    sim.add_army("ARMY_1", "ARMY_1");
+    sim.add_army("ARMY_2", "ARMY_2");
+    sim.set_fog_of_war("none");
+    sim.set_victory_condition("sandbox");
+
+    auto owned = std::make_unique<Unit>();
+    Unit* u = owned.get();
+    u->set_army(0);
+    u->set_motion_type("RULEUMT_Land");
+    u->set_layer("Land");
+    u->set_max_speed(3.0f);
+    u->set_max_health(100.0f);
+    u->set_health(100.0f);
+    u->set_position({20.0f, 7.8125f, 20.0f});
+    // Default StagingRules must not allocate air_flight_ or block the stationary fast path.
+    u->set_staging_rules(osc::sim::StagingRules{});
+    auto w = std::make_unique<osc::sim::Weapon>();
+    w->slaved_to_body = true;
+    w->slaved_arc_range = 10.0f;
+    w->max_range = 30.0f;
+    osc::sim::Weapon* w_raw = w.get();
+    u->add_weapon(std::move(w));
+    sim.entity_registry().register_entity(std::move(owned));
+
+    // Tick 1 settles initial surface_collision_ = true; afterwards unit enters stationary fast
+    // path.
+    sim.tick();
+    sim.tick();
+    CHECK(u->is_stationary_step_fast_path());
+
+    // Acquiring a target on a slaved weapon immediately exits the stationary fast path.
+    w_raw->ground_target = {40.0f, 7.8125f, 20.0f};
+    w_raw->has_ground_target = true;
+    CHECK_FALSE(u->is_stationary_step_fast_path());
+    w_raw->has_ground_target = false;
+    CHECK(u->is_stationary_step_fast_path());
+
+    // An impulse also immediately exits the stationary fast path.
+    u->add_impulse({0.5f, 0.0f, 0.0f}, false);
+    CHECK_FALSE(u->is_stationary_step_fast_path());
+}
