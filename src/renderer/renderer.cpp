@@ -1862,6 +1862,8 @@ void Renderer::clear_scene() {
         terrain_tex_ds_pool_ = VK_NULL_HANDLE;
         terrain_tex_ds_ = VK_NULL_HANDLE;
     }
+    terrain_tex_views_.fill(VK_NULL_HANDLE);
+    terrain_upper_view_ = VK_NULL_HANDLE;
 
     stored_decals_.clear();
     decal_frames_.clear();
@@ -2001,7 +2003,7 @@ void Renderer::build_scene(const map::Terrain* terrain, blueprints::BlueprintSto
     if (vfs && store) {
         if (!caches_initialized_) {
             texture_cache_.init(device_, allocator_, uploads_, texture_ds_layout_, texture_sampler_,
-                                vfs);
+                                vfs, ui_sampler_);
             font_cache_.init(device_, allocator_, uploads_, texture_ds_layout_, ui_sampler_, vfs);
             caches_initialized_ = true;
         }
@@ -4876,7 +4878,8 @@ u32 Renderer::mesh_instance_count() const {
 void Renderer::init_ui_caches(vfs::VirtualFileSystem* vfs) {
     if (vfs) vfs_ = vfs;
     if (caches_initialized_ || !vfs) return;
-    texture_cache_.init(device_, allocator_, uploads_, texture_ds_layout_, texture_sampler_, vfs);
+    texture_cache_.init(device_, allocator_, uploads_, texture_ds_layout_, texture_sampler_, vfs,
+                        ui_sampler_);
     font_cache_.init(device_, allocator_, uploads_, texture_ds_layout_, ui_sampler_, vfs);
     caches_initialized_ = true;
     spdlog::info("UI caches initialized (texture + font)");

@@ -36,7 +36,8 @@ struct GPUTexture {
 class TextureCache {
 public:
     void init(VkDevice device, VmaAllocator allocator, GpuUploads& uploads,
-              VkDescriptorSetLayout ds_layout, VkSampler sampler, vfs::VirtualFileSystem* vfs);
+              VkDescriptorSetLayout ds_layout, VkSampler sampler, vfs::VirtualFileSystem* vfs,
+              VkSampler external_sampler = VK_NULL_HANDLE);
 
     /// Get or lazily load a GPU texture for a VFS path.
     /// Returns nullptr if the texture is still loading or cannot be loaded.
@@ -77,17 +78,13 @@ public:
                                     u32 texel_bytes, u32 width, u32 height);
 
     /// A descriptor set drawing `view` (shader-readable) with the cache's
-    /// sampler, for a texture made elsewhere (a movie's). It stays in the
-    /// cache's pool until the cache is destroyed.
+    /// external/UI sampler, for a texture made elsewhere (a movie or icon atlas).
+    /// It stays in the cache's pool until the cache is destroyed.
     VkDescriptorSet make_descriptor(VkImageView view) {
-        VkDescriptorSet ds = allocate_and_write_descriptor(view);
-        if (ds && view) {
-            external_descriptors_.push_back({ds, view});
-        }
-        return ds;
+        return allocate_and_write_descriptor(view, external_sampler_);
     }
 
-    /// Replace the sampler used by all cached and future texture descriptor sets.
+    /// Replace the sampler used by all cached and future 3D texture descriptor sets.
     /// Caller must ensure the device is idle before updating live descriptors.
     void set_sampler(VkSampler sampler);
 
@@ -130,7 +127,8 @@ private:
     GPUTexture pixel_texture(const std::array<u8, 4>& rgba);
     void create_cube_fallback();
     void drop(AllocatedImage& image);
-    VkDescriptorSet allocate_and_write_descriptor(VkImageView view);
+    VkDescriptorSet allocate_and_write_descriptor(VkImageView view,
+                                                  VkSampler sampler = VK_NULL_HANDLE);
 
     const GPUTexture* finalize_load(const std::string& path,
                                     const std::vector<char>& file_data);
@@ -163,7 +161,7 @@ private:
     bool create_descriptor_pool();
     VkDescriptorSetLayout ds_layout_ = VK_NULL_HANDLE;
     VkSampler sampler_ = VK_NULL_HANDLE;
-    std::vector<std::pair<VkDescriptorSet, VkImageView>> external_descriptors_;
+    VkSampler external_sampler_ = VK_NULL_HANDLE;
 
     VkDevice device_ = VK_NULL_HANDLE;
     VmaAllocator allocator_ = VK_NULL_HANDLE;

@@ -19,12 +19,13 @@ constexpr const char* kFailsToLoad = "/textures/engine/b_fails_to_load.dds";
 
 void TextureCache::init(VkDevice device, VmaAllocator allocator, GpuUploads& uploads,
                         VkDescriptorSetLayout ds_layout, VkSampler sampler,
-                        vfs::VirtualFileSystem* vfs) {
+                        vfs::VirtualFileSystem* vfs, VkSampler external_sampler) {
     device_ = device;
     allocator_ = allocator;
     uploads_ = &uploads;
     ds_layout_ = ds_layout;
     sampler_ = sampler;
+    external_sampler_ = external_sampler ? external_sampler : sampler;
     vfs_ = vfs;
 
     if (!create_descriptor_pool()) return;
@@ -198,7 +199,7 @@ bool TextureCache::create_descriptor_pool() {
     return true;
 }
 
-VkDescriptorSet TextureCache::allocate_and_write_descriptor(VkImageView view) {
+VkDescriptorSet TextureCache::allocate_and_write_descriptor(VkImageView view, VkSampler sampler) {
     // A long game can load more textures than one pool holds. Move to a fresh
     // pool before this one would overflow, keeping the full one alive for its
     // sets. (Before, allocation failed and the texture drew as nothing.)
@@ -226,7 +227,7 @@ VkDescriptorSet TextureCache::allocate_and_write_descriptor(VkImageView view) {
     }
 
     VkDescriptorImageInfo img_info{};
-    img_info.sampler = sampler_;
+    img_info.sampler = sampler ? sampler : sampler_;
     img_info.imageView = view;
     img_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
@@ -268,9 +269,6 @@ void TextureCache::set_sampler(VkSampler sampler) {
     rewrite(normal_fallback_.descriptor_set, normal_fallback_.image.view);
     for (const auto& [path, gpu] : cache_) {
         if (gpu) rewrite(gpu->descriptor_set, gpu->image.view);
-    }
-    for (const auto& [ds, view] : external_descriptors_) {
-        rewrite(ds, view);
     }
 }
 
@@ -582,7 +580,6 @@ void TextureCache::destroy(VkDevice device, VmaAllocator allocator) {
             vmaDestroyImage(allocator, gpu->image.image, gpu->image.allocation);
     }
     cache_.clear();
-    external_descriptors_.clear();
     failed_.clear();
     ++epoch_;
     for (auto& [path, cube] : cubes_) {
