@@ -861,7 +861,7 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
         // mesh's last cutoff nothing draws; a unit without a mesh, its cube.
         f32 metric = lod_metric.value_or(0.0f);
         if (camera && !lod_metric) {
-            metric = renderer::lod_metric(pos, eye, forward, camera->fov());
+            metric = renderer::lod_metric(pos, eye, forward, camera->fov()) * lod_metric_scale_;
             if (cached.reach > 0.0f && cached.reach < metric) {
                 return;
             }
@@ -1054,7 +1054,8 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
             if (frustum && !frustum->is_box_visible(tile.cull_min, tile.cull_max)) continue;
             if (lod_metric && tile.max_reach < *lod_metric) continue;
             if (!lod_metric && camera && tile.max_reach > 0.0f && std::isfinite(tile.max_reach) &&
-                tile_min_lod_metric(tile.pos_min, tile.pos_max, eye, forward, camera->fov()) >
+                tile_min_lod_metric(tile.pos_min, tile.pos_max, eye, forward, camera->fov()) *
+                        lod_metric_scale_ >
                     tile.max_reach) {
                 continue;
             }
@@ -1076,7 +1077,8 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
 
                 f32 metric = lod_metric.value_or(0.0f);
                 if (camera && !lod_metric) {
-                    metric = renderer::lod_metric(pos, eye, forward, camera->fov());
+                    metric =
+                        renderer::lod_metric(pos, eye, forward, camera->fov()) * lod_metric_scale_;
                     if (entry.reach > 0.0f && entry.reach < metric) continue;
                 }
 

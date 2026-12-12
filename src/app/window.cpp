@@ -332,6 +332,9 @@ void App::Window::publish_window_objects() {
                                 : std::string(kDefaultAdapterMode));
     publish_fidelity_options(uL);
     app.held_convars.replay(console, uL);
+    if (opt.ultra_visuals) {
+        renderer.set_ultra_visuals(true);
+    }
 }
 
 std::optional<int> App::Window::open_replay() {

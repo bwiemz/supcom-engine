@@ -9,6 +9,7 @@
 #include "ui/console.hpp"
 #include "ui/keymap.hpp"
 #include "ui/ui_control.hpp"
+#include "ui/ui_dispatch.hpp"
 
 #include <GLFW/glfw3.h>
 
@@ -287,4 +288,71 @@ TEST_CASE("ConTextMatches lists the console's names starting with the text", "[u
                           "assert(table.getn(m) == 1 and m[1] == 'WLD_GameSpeed') "
                           "assert(table.getn(ConTextMatches('')) == 0)")
                 .ok());
+}
+
+TEST_CASE("UIDispatch: grave/tilde opens console without paired CHAR closing it", "[ui][console]") {
+    osc::lua::LuaState lua;
+    osc::sim::SimState sim(lua.raw(), nullptr);
+    osc::ui::UIControlRegistry registry;
+    osc::lua::register_moho_bindings(lua, sim);
+    osc::lua::register_ui_bindings(lua, registry);
+
+    osc::ui::KeyMapRegistry keymap;
+    osc::ui::UIDispatch dispatch;
+    lua_State* L = lua.raw();
+    lua_pushstring(L, "__osc_keymap_registry");
+    lua_pushlightuserdata(L, &keymap);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+
+    // Mirror FA's uimain.lua:ToggleConsole() + console.lua's Edit control whose
+    // OnCharPressed(96) closes the console and drops keyboard focus.
+    REQUIRE(lua.do_string(R"(
+        console_open = false
+        console_edit = setmetatable({}, { __index = moho.edit_methods })
+        InternalCreateEdit(console_edit, GetFrame(0))
+        console_edit.OnCharPressed = function(self, charcode)
+            if charcode == 96 then
+                moho.control_methods.AbandonKeyboardFocus(self)
+                console_open = false
+                return true
+            end
+            return false
+        end
+        function import(path)
+            if path == '/lua/ui/uimain.lua' then
+                return {
+                    ToggleConsole = function()
+                        console_open = not console_open
+                        if console_open then
+                            console_edit:AcquireFocus()
+                        else
+                            moho.control_methods.AbandonKeyboardFocus(console_edit)
+                        end
+                    end
+                }
+            end
+            return {}
+        end
+    )")
+                .ok());
+
+    // First grave keypress: GLFW sends KEY_DOWN(96) followed by CHAR(96) in the same frame.
+    dispatch.on_key(GLFW_KEY_GRAVE_ACCENT, GLFW_PRESS, 0);
+    dispatch.on_char(96);
+    dispatch.dispatch_events(L, registry);
+    CHECK(lua.do_string("assert(console_open == true)").ok());
+    CHECK(registry.keyboard_focus() != nullptr);
+
+    // Typing after opening works normally.
+    dispatch.on_key(GLFW_KEY_A, GLFW_PRESS, 0);
+    dispatch.on_char('a');
+    dispatch.dispatch_events(L, registry);
+    CHECK(lua.do_string("assert(console_edit:GetText() == 'a')").ok());
+
+    // Second grave keypress while focused closes the console via OnCharPressed(96).
+    dispatch.on_key(GLFW_KEY_GRAVE_ACCENT, GLFW_PRESS, 0);
+    dispatch.on_char(96);
+    dispatch.dispatch_events(L, registry);
+    CHECK(lua.do_string("assert(console_open == false)").ok());
+    CHECK(registry.keyboard_focus() == nullptr);
 }

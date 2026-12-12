@@ -3,6 +3,7 @@
 
 #include "map/heightmap.hpp"
 #include "renderer/camera.hpp"
+#include "renderer/renderer.hpp"
 #include "renderer/shadow_camera.hpp"
 
 #include <algorithm>
@@ -241,4 +242,72 @@ TEST_CASE("shadow_camera: a camera looking down the light takes the fixed up", "
         CHECK(std::abs(b[0] - a[0]) < 1e-3f);
         CHECK(std::abs(b[1] - a[1]) > 0.01f);
     }
+}
+
+TEST_CASE("shadow_camera: extended ren_ShadowLOD keeps shadows at higher zoom", "[shadow_camera]") {
+    const map::Heightmap h = mound_map();
+    const HeightBounds bounds(h);
+    const Camera mid_cam = camera_at(h, 128.0f, 128.0f, 300.0f, Camera::kPi);
+    ShadowView mid = view_of(mid_cam, {0.3f, 0.8f, 0.5f});
+    // Default ren_ShadowLOD (250) turns off at zoom 300.
+    CHECK_FALSE(shadow_camera(mid, bounds));
+    // Extended Ultra shadow LOD (650) keeps shadows at zoom 300 and stops past 650.
+    mid.shadow_lod = 650.0f;
+    CHECK(shadow_camera(mid, bounds));
+    ShadowView far = mid;
+    far.zoom = 700.0f;
+    CHECK_FALSE(shadow_camera(far, bounds));
+}
+
+TEST_CASE("Renderer: Ultra visual fidelity preset and shadow size sanitization",
+          "[renderer][visual_fidelity]") {
+    // Retail parity defaults
+    Renderer::VideoOptions opts{};
+    CHECK(opts.shadow_map_size == kShadowSize);
+    CHECK_THAT(opts.shadow_lod, WithinAbs(kShadowLod, 1e-4f));
+    CHECK_THAT(opts.anisotropy, WithinAbs(8.0f, 1e-4f));
+    CHECK_THAT(opts.mip_lod_bias, WithinAbs(0.0f, 1e-4f));
+    CHECK_THAT(opts.lod_scale, WithinAbs(1.0f, 1e-4f));
+    CHECK_THAT(opts.camera_lod_scale, WithinAbs(1.0f, 1e-4f));
+    CHECK_THAT(opts.vfx_lod_scale, WithinAbs(1.0f, 1e-4f));
+    CHECK_FALSE(opts.fxaa);
+    CHECK_FALSE(opts.ultra_visuals);
+
+    // Shadow map size sanitization
+    CHECK(Renderer::sanitize_shadow_map_size(128u, 4096u) == 512u);
+    CHECK(Renderer::sanitize_shadow_map_size(1024u, 4096u) == 1024u);
+    CHECK(Renderer::sanitize_shadow_map_size(2000u, 4096u) == 2048u);
+    CHECK(Renderer::sanitize_shadow_map_size(4096u, 4096u) == 4096u);
+    CHECK(Renderer::sanitize_shadow_map_size(8192u, 4096u) == 4096u);
+    CHECK(Renderer::sanitize_shadow_map_size(4096u, 2048u) == 2048u);
+
+    // Enable Ultra on a 4K / 16x capable GPU
+    Renderer::apply_ultra_visuals_preset(opts, true, 16.0f, 4096u);
+    CHECK(opts.ultra_visuals);
+    CHECK(opts.graphics_fidelity == Renderer::kFidelitySupported);
+    CHECK(opts.shadow_fidelity == Renderer::kShadowFidelitySupported);
+    CHECK(opts.shadow_map_size == 4096u);
+    CHECK_THAT(opts.shadow_lod, WithinAbs(650.0f, 1e-4f));
+    CHECK_THAT(opts.anisotropy, WithinAbs(16.0f, 1e-4f));
+    CHECK_THAT(opts.mip_lod_bias, WithinAbs(-0.5f, 1e-4f));
+    CHECK_THAT(opts.lod_scale, WithinAbs(2.5f, 1e-4f));
+    CHECK_THAT(opts.vfx_lod_scale, WithinAbs(2.5f, 1e-4f));
+    CHECK(opts.fxaa);
+
+    // Respect lower GPU limits
+    Renderer::apply_ultra_visuals_preset(opts, true, 4.0f, 2048u);
+    CHECK(opts.shadow_map_size == 2048u);
+    CHECK_THAT(opts.anisotropy, WithinAbs(4.0f, 1e-4f));
+
+    // Disable Ultra restores retail defaults
+    Renderer::apply_ultra_visuals_preset(opts, false, 16.0f, 4096u);
+    CHECK_FALSE(opts.ultra_visuals);
+    CHECK(opts.shadow_fidelity == 3);
+    CHECK(opts.shadow_map_size == kShadowSize);
+    CHECK_THAT(opts.shadow_lod, WithinAbs(kShadowLod, 1e-4f));
+    CHECK_THAT(opts.anisotropy, WithinAbs(8.0f, 1e-4f));
+    CHECK_THAT(opts.mip_lod_bias, WithinAbs(0.0f, 1e-4f));
+    CHECK_THAT(opts.lod_scale, WithinAbs(1.0f, 1e-4f));
+    CHECK_THAT(opts.vfx_lod_scale, WithinAbs(1.0f, 1e-4f));
+    CHECK_FALSE(opts.fxaa);
 }

@@ -191,7 +191,7 @@ bool TrailRenderer::can_emit(Emitter& e, const sim::FrameView& view, u32 tick, c
     if (!e.bp->emit_if_visible) return true;
     const Vector3& p = e.points.back().pos;
     // Past its LODCutoff, or out of view: no look at its intel either.
-    if ((e.bp->lod_cutoff > 0 && length(sub(p, eye)) > e.bp->lod_cutoff) ||
+    if ((e.bp->lod_cutoff > 0 && length(sub(p, eye)) > e.bp->lod_cutoff * lod_cutoff_scale_) ||
         (frustum && !frustum->is_sphere_visible(p.x, p.y, p.z, kViewRadius))) {
         e.first_look.reset();
         return false;

@@ -21,9 +21,11 @@ extern "C" {
 #include <lua.h>
 }
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <climits>
+#include <cmath>
 #include <cstdlib>
 #include <functional>
 #include <optional>
@@ -207,7 +209,8 @@ void publish_fidelity_options(lua_State* uL) {
         "    {text = '<LOC _High>', key = 2}}}, 1)\n"
         "logic.SetCustomData('shadow_quality', {states = {\n"
         "    {text = '<LOC _Off>', key = 0}, {text = '<LOC _Low>', key = 1},\n"
-        "    {text = '<LOC _Medium>', key = 2}, {text = '<LOC _High>', key = 3}}}, 1)\n"
+        "    {text = '<LOC _Medium>', key = 2}, {text = '<LOC _High>', key = 3},\n"
+        "    {text = '<LOC _Ultra>Ultra', key = 4}}}, 1)\n"
         "logic.SetCustomData('antialiasing', {states = {\n"
         "    {text = '<LOC OPTIONS_0029>Off', key = 0}}}, 0)\n",
         "publishing the fidelity options");
@@ -436,7 +439,53 @@ void register_option_commands(ui::Console& console, HeldConVars& held,
         [](Renderer& r) { return r.video_options().camera_scale_lod; },
         [](Renderer& r, f32 v) { r.video_options().camera_scale_lod = v; });
 
+    // Optional Ultra visual fidelity convars (defaults preserve retail parity).
+    const auto video_float = [&](const char* name, f32 Renderer::VideoOptions::* field) {
+        renderer_var<f32>(
+            console, held, name, Renderer::VideoOptions{}.*field,
+            [field](Renderer& r) { return r.video_options().*field; },
+            [field](Renderer& r, f32 v) { r.video_options().*field = v; });
+    };
+    video_float("ren_ShadowLOD", &Renderer::VideoOptions::shadow_lod);
+    video_float("ren_ShadowCoeff", &Renderer::VideoOptions::shadow_coeff);
+    video_float("ren_ShadowBias", &Renderer::VideoOptions::shadow_bias);
+    video_float("ren_Anisotropy", &Renderer::VideoOptions::anisotropy);
+    video_float("ren_MipLodBias", &Renderer::VideoOptions::mip_lod_bias);
+    video_float("ren_LODScale", &Renderer::VideoOptions::lod_scale);
+    video_float("ren_VfxLODScale", &Renderer::VideoOptions::vfx_lod_scale);
+    video_bool("ren_FXAA", &Renderer::VideoOptions::fxaa);
+    renderer_var<int>(
+        console, held, "ren_ShadowSize", static_cast<int>(Renderer::VideoOptions{}.shadow_map_size),
+        [](Renderer& r) { return static_cast<int>(r.video_options().shadow_map_size); },
+        [](Renderer& r, int v) {
+            r.video_options().shadow_map_size = Renderer::sanitize_shadow_map_size(
+                v > 0 ? static_cast<u32>(v) : 512u, r.max_image_dim());
+        });
+    renderer_var<bool>(
+        console, held, "ren_UltraVisuals", Renderer::VideoOptions{}.ultra_visuals,
+        [](Renderer& r) { return r.video_options().ultra_visuals; },
+        [](Renderer& r, bool v) { r.set_ultra_visuals(v); });
+
     using Args = std::vector<std::string>;
+    // cam_SetLOD <camera_name> <scale>: Moho/FAF camera LOD multiplier (e.g.
+    // FAF's Extreme LOD sets `cam_SetLOD WorldCamera 0.70`).
+    console.add("cam_SetLOD", [&held](lua_State* L, const Args& args) {
+        if (args.size() < 2 || args.size() > 3) {
+            return;
+        }
+        const std::string& val_str = args.back();
+        char* end = nullptr;
+        const f32 scale = std::strtof(val_str.c_str(), &end);
+        if (end == val_str.c_str() || !std::isfinite(scale)) {
+            return;
+        }
+        const f32 clamped = std::clamp(scale, 0.1f, 4.0f);
+        if (Renderer* r = renderer_of(L)) {
+            r->video_options().camera_lod_scale = clamped;
+        } else {
+            held.hold(args[0], args.size() == 3 ? (args[1] + " " + args[2]) : args[1]);
+        }
+    });
     // SC_AntiAliasingSamples <packed>: kept (no multisampling yet)
     console.add("SC_AntiAliasingSamples", [&held](lua_State* L, const Args& args) {
         if (args.size() != 2) {

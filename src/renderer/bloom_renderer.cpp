@@ -206,12 +206,12 @@ void BloomRenderer::create_pipelines(VkRenderPass present_pass,
                          .set_descriptor_set_layout(texture_layout)
                          .build(device_, pass_, &blur_layout_);
 
-    // Composite pipeline (blend scene + bloom onto swapchain)
+    // Composite pipeline (blend scene + bloom + optional FXAA onto swapchain)
     composite_pipeline_ = PipelineBuilder()
                               .set_shaders(bright_v, comp_f)
                               .set_depth_test(false, false)
                               .set_cull_mode(VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE)
-                              .set_push_constant(4, VK_SHADER_STAGE_FRAGMENT_BIT)
+                              .set_push_constant(8, VK_SHADER_STAGE_FRAGMENT_BIT)
                               .set_descriptor_set_layout(texture_layout) // set 0: scene
                               .add_descriptor_set_layout(texture_layout) // set 1: bloom
                               .build(device_, present_pass, &composite_layout_);
@@ -289,12 +289,14 @@ void BloomRenderer::record(VkCommandBuffer cmd, f32 copy_scale, f32 add, f32 ker
     }
 }
 
-void BloomRenderer::composite(VkCommandBuffer cmd, bool with_bloom) const {
+void BloomRenderer::composite(VkCommandBuffer cmd, bool with_bloom, bool with_fxaa) const {
     if (!composite_pipeline_) return;
-    const f32 strength = with_bloom ? 1.0f : 0.0f;
+    const struct {
+        f32 strength;
+        f32 fxaa;
+    } pc = {with_bloom ? 1.0f : 0.0f, with_fxaa ? 1.0f : 0.0f};
     vkc::bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, composite_pipeline_);
-    vkc::push_constants(cmd, composite_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(strength),
-                        &strength);
+    vkc::push_constants(cmd, composite_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
     vkc::bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, composite_layout_, 0, 1,
                               &scene_ds_, 0, nullptr);
     // Without bloom its input adds nothing (strength 0), but must still be

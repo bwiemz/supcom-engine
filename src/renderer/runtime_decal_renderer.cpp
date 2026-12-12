@@ -262,7 +262,8 @@ void RuntimeDecalRenderer::update(const sim::WorldSnapshot* snap, i32 focus_army
                                   const std::array<f32, 16>& view, const std::array<f32, 3>& eye,
                                   f32 half_width, const Frustum& frustum, TextureCache& textures,
                                   u32 fi, int graphics_fidelity, const ui::UserDecals* user_decals,
-                                  bool sync_textures) {
+                                  bool sync_textures, f32 lod_metric_scale) {
+    half_width *= std::clamp(lod_metric_scale, 0.05f, 8.0f);
     decal_draws_.clear();
     runs_.clear();
     splat_count_ = 0;

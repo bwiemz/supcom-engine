@@ -191,6 +191,10 @@ private:
     f32 thumb_grab_ = 0;              ///< where along its thumb it was taken
     UIControl* mouseover_list_ = nullptr; ///< the ItemList told of a row under the mouse
     i32 mouseover_row_ = -1;              ///< that row
+    /// True right after an unfocused KEY_DOWN acquired keyboard focus (e.g. `~`
+    /// opening the console), so GLFW's paired CHAR for that same key press is
+    /// not immediately delivered to the newly focused Edit control.
+    bool swallow_next_char_ = false;
     std::unordered_map<std::string, std::optional<AlphaMask>> alpha_masks_;
     std::vector<UIControl*> frame_snapshot_; ///< scratch reused by update_controls
 };

@@ -711,3 +711,52 @@ TEST_CASE("ParticleSystem frustum culling, DrawMode skips, and record_drawn gate
               &near_frustum, osc::renderer::ParticleSystem::DrawMode::All);
     CHECK(ps.instances().size() == 3);
 }
+
+TEST_CASE("ParticleSystem: lod_cutoff_scale extends emitter emission distance",
+          "[renderer][emitter]") {
+    osc::lua::LuaState lua;
+    osc::test::EffectBlueprints blueprints(lua);
+    blueprints.add("/effects/Emitters/lod_test_emit.bp",
+                   "EmitterBlueprint {\n"
+                   "    Lifetime = -1, InterpolateEmission = false,\n"
+                   "    EmitIfVisible = true, SnapToWaterline = false,\n"
+                   "    LODCutoff = 40,\n"
+                   "    LifetimeCurve = { Keys = { { x = 0, y = 20, z = 0 } } },\n"
+                   "    EmitRateCurve = { Keys = { { x = 0, y = 2, z = 0 } } },\n"
+                   "    SizeCurve = { Keys = { { x = 0, y = 1, z = 0 } } },\n"
+                   "}\n");
+
+    osc::renderer::EmitterBlueprintCache cache;
+    cache.set_blueprints(blueprints.store());
+
+    osc::renderer::Camera camera;
+    camera.init(512.0f, 512.0f);
+    camera.set_target(50.0f, 50.0f);
+    camera.set_eye_distance(80.0f); // eye is ~80 units from target (> LODCutoff 40)
+
+    osc::sim::WorldSnapshot snap1;
+    snap1.tick = 1;
+    osc::sim::EffectRecord em;
+    em.id = 100;
+    em.type = osc::sim::EffectType::EMITTER_AT_ENTITY;
+    em.blueprint_path = "/effects/Emitters/lod_test_emit.bp";
+    em.framed = true;
+    em.frame_position = {50.0f, 0.0f, 50.0f};
+    snap1.effects = {em};
+
+    osc::sim::WorldSnapshot snap2 = snap1;
+    snap2.tick = 2;
+
+    // Default lod_cutoff_scale = 1.0: distance ~80 > 40 -> nothing emitted.
+    osc::renderer::ParticleSystem ps_default;
+    ps_default.update(osc::sim::FrameView(&snap1, &snap1, 1.0f), camera, nullptr, cache, lua.raw(),
+                      nullptr);
+    CHECK(ps_default.particle_count() == 0);
+
+    // Ultra lod_cutoff_scale = 2.5: effective cutoff = 100 > ~80 -> emits particles.
+    osc::renderer::ParticleSystem ps_ultra;
+    ps_ultra.set_lod_cutoff_scale(2.5f);
+    ps_ultra.update(osc::sim::FrameView(&snap1, &snap2, 1.0f), camera, nullptr, cache, lua.raw(),
+                    nullptr);
+    CHECK(ps_ultra.particle_count() > 0);
+}

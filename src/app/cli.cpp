@@ -239,6 +239,8 @@ void print_usage() {
               << "  --collect-logs [zip]  Zip the logs, crash reports and settings for a bug\n"
               << "                     report, and exit\n"
               << "  --simulate-crash   Crash on purpose, to check crash reports\n"
+              << "  --ultra-visuals    Enable optional Ultra visual fidelity preset (4K soft shadows,\n"
+              << "                     16x anisotropy, extended LOD/VFX distances, and FXAA)\n"
               << "  --version          Print the version and exit\n"
               << "  --help             Show this help message\n";
     // clang-format on
@@ -514,6 +516,13 @@ std::optional<Options> parse_options(int argc, char* argv[], const TestRequest& 
     o.no_fog = parse_flag(argc, argv, "--no-fog");
     o.legacy_hud = parse_flag(argc, argv, "--legacy-hud");
     o.no_decals = parse_flag(argc, argv, "--no-decals");
+    o.ultra_visuals = parse_flag(argc, argv, "--ultra-visuals");
+    if (!o.ultra_visuals) {
+        if (const char* env = std::getenv("OSC_ULTRA_VISUALS")) {
+            o.ultra_visuals =
+                (env[0] == '1' || env[0] == 't' || env[0] == 'T' || env[0] == 'y' || env[0] == 'Y');
+        }
+    }
     o.profile_enabled = parse_flag(argc, argv, "--profile");
     o.profile_frames = parse_flag(argc, argv, "--profile-frames");
     if (o.profile_frames) o.profile_enabled = true;

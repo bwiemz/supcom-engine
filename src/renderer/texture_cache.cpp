@@ -19,12 +19,13 @@ constexpr const char* kFailsToLoad = "/textures/engine/b_fails_to_load.dds";
 
 void TextureCache::init(VkDevice device, VmaAllocator allocator, GpuUploads& uploads,
                         VkDescriptorSetLayout ds_layout, VkSampler sampler,
-                        vfs::VirtualFileSystem* vfs) {
+                        vfs::VirtualFileSystem* vfs, VkSampler external_sampler) {
     device_ = device;
     allocator_ = allocator;
     uploads_ = &uploads;
     ds_layout_ = ds_layout;
     sampler_ = sampler;
+    external_sampler_ = external_sampler ? external_sampler : sampler;
     vfs_ = vfs;
 
     if (!create_descriptor_pool()) return;
@@ -198,7 +199,7 @@ bool TextureCache::create_descriptor_pool() {
     return true;
 }
 
-VkDescriptorSet TextureCache::allocate_and_write_descriptor(VkImageView view) {
+VkDescriptorSet TextureCache::allocate_and_write_descriptor(VkImageView view, VkSampler sampler) {
     // A long game can load more textures than one pool holds. Move to a fresh
     // pool before this one would overflow, keeping the full one alive for its
     // sets. (Before, allocation failed and the texture drew as nothing.)
@@ -226,7 +227,7 @@ VkDescriptorSet TextureCache::allocate_and_write_descriptor(VkImageView view) {
     }
 
     VkDescriptorImageInfo img_info{};
-    img_info.sampler = sampler_;
+    img_info.sampler = sampler ? sampler : sampler_;
     img_info.imageView = view;
     img_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
@@ -240,6 +241,35 @@ VkDescriptorSet TextureCache::allocate_and_write_descriptor(VkImageView view) {
 
     vkc::update_descriptor_sets(device_, 1, &write, 0, nullptr);
     return ds;
+}
+
+void TextureCache::set_sampler(VkSampler sampler) {
+    sampler_ = sampler;
+    if (!device_ || !sampler_) return;
+
+    auto rewrite = [&](VkDescriptorSet ds, VkImageView view) {
+        if (!ds || !view) return;
+        VkDescriptorImageInfo img_info{};
+        img_info.sampler = sampler_;
+        img_info.imageView = view;
+        img_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+        VkWriteDescriptorSet write{};
+        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        write.dstSet = ds;
+        write.dstBinding = 0;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        write.pImageInfo = &img_info;
+        vkc::update_descriptor_sets(device_, 1, &write, 0, nullptr);
+    };
+
+    rewrite(fallback_.descriptor_set, fallback_.image.view);
+    rewrite(specteam_fallback_.descriptor_set, specteam_fallback_.image.view);
+    rewrite(normal_fallback_.descriptor_set, normal_fallback_.image.view);
+    for (const auto& [path, gpu] : cache_) {
+        if (gpu) rewrite(gpu->descriptor_set, gpu->image.view);
+    }
 }
 
 const GPUTexture* TextureCache::get_raw(const std::string& key,

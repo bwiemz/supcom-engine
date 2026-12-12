@@ -54,6 +54,9 @@ public:
     /// graphics_Fidelity (0 low, 1 medium, 2 high): an emitter whose
     /// blueprint leaves it out is never made, as Moho destroys it on making.
     void set_fidelity(int fidelity) { fidelity_ = fidelity; }
+    /// Multiplier on emitter blueprint `lod_cutoff` (1.0 = retail parity).
+    void set_lod_cutoff_scale(f32 scale) { lod_cutoff_scale_ = std::clamp(scale, 0.25f, 16.0f); }
+    f32 lod_cutoff_scale() const { return lod_cutoff_scale_; }
 
     /// A particle from outside an emitter: a shoreline wave (M213c). It
     /// joins at the next update, born at that frame's render time, as
@@ -235,6 +238,7 @@ private:
     /// given up on (no blueprint, never made), each tick's gone swept.
     Slots effects_;
     int fidelity_ = 2;
+    f32 lod_cutoff_scale_ = 1.0f;
     bool record_drawn_ = true;
     // Declared before particles_/added_ so pooled blueprints outlive them on destruction.
     std::vector<std::unique_ptr<EmitterBlueprintData>> light_blueprints_;

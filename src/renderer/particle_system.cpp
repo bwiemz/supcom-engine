@@ -152,7 +152,7 @@ std::vector<ParticleSystem::EmitterView> ParticleSystem::emitters() const {
 bool ParticleSystem::can_see(Emitter& e, const sim::FrameView& view, u32 tick, const Vector3& eye,
                              const Frustum* frustum) const {
     const Vector3& p = e.position;
-    if ((e.bp->lod_cutoff > 0 && length(sub(p, eye)) > e.bp->lod_cutoff) ||
+    if ((e.bp->lod_cutoff > 0 && length(sub(p, eye)) > e.bp->lod_cutoff * lod_cutoff_scale_) ||
         (frustum && !frustum->is_sphere_visible(p.x, p.y, p.z, kViewRadius))) {
         e.first_look.reset();
         return false;

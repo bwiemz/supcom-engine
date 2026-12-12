@@ -647,13 +647,26 @@ void UIDispatch::dispatch_events(lua_State* L, UIControlRegistry& registry) {
         if (ev.type == UIEventType::KEY_DOWN ||
             ev.type == UIEventType::KEY_UP ||
             ev.type == UIEventType::CHAR) {
+            if (ev.type == UIEventType::CHAR) {
+                if (swallow_next_char_) {
+                    swallow_next_char_ = false;
+                    continue;
+                }
+            } else {
+                swallow_next_char_ = false;
+            }
             if (auto* focus = registry.keyboard_focus()) {
                 if (!edit_event(L, registry, focus, ev) && !fire_handle_event(L, focus, ev) &&
                     !focus->destroyed()) {
                     item_list_key(L, focus, ev);
                 }
             } else if (auto* capture = registry.input_capture()) fire_handle_event(L, capture, ev);
-            else if (ev.type == UIEventType::KEY_DOWN) handle_key(L, ev);
+            else if (ev.type == UIEventType::KEY_DOWN) {
+                handle_key(L, ev);
+                if (registry.keyboard_focus() != nullptr) {
+                    swallow_next_char_ = true;
+                }
+            }
             continue;
         }
 

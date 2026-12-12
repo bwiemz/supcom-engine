@@ -69,6 +69,9 @@ struct Launch {
         add(osc::blueprints::BlueprintType::Projectile,
             "{BlueprintId = '/still', Physics = {DirectionY = 0, DirectionXRange = 0,"
             " DirectionZRange = 0, InitialSpeed = 4}}");
+        add(osc::blueprints::BlueprintType::Projectile,
+            "{BlueprintId = '/homing', Physics = {TrackTarget = true, DirectionY = 0,"
+            " DirectionXRange = 0, DirectionZRange = 0, InitialSpeed = 50}}");
         store.expose_to_lua(L);
         REQUIRE(state
                     .do_string("Plain = setmetatable({}, {__index = moho.unit_methods})"
@@ -206,25 +209,45 @@ TEST_CASE("CreateChildProjectile succeeds on a destroyed parent awaiting deletio
     REQUIRE(after.ok());
 }
 
-TEST_CASE("A destroyed projectile does not step or fire OnEnterWater", "[projectile][launch]") {
-    Launch w;
-    // Set up water at elevation 12 (above tank at y=10, projectile launched above at y=14 moving
-    // down).
-    std::vector<osc::u16> heights(static_cast<size_t>(65) * 65, 640); // ground at y=5
+namespace {
+
+/// Water at 12 over ground at 5, the tank standing in it at 10
+void flood(Launch& w) {
+    std::vector<osc::u16> heights(static_cast<size_t>(65) * 65, 640);
     osc::map::Heightmap hm(64, 64, 1.0f / 128.0f, std::move(heights));
     w.sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 12.0f, true));
+}
 
-    const auto res = w.state.do_string(
-        "local PM = moho.projectile_methods\n"
-        "enter_water_calls = 0\n"
-        "local p = EM.CreateProjectile(tank, '/still', 0, 4, 0, 0, -1, 0)\n"
-        "PM.SetVelocity(p, 0, -50, 0)\n"
-        "p.OnEnterWater = function(self) enter_water_calls = enter_water_calls + 1 end\n"
-        "EM.Destroy(p)\n");
+void run(Launch& w, const char* lua) {
+    const auto res = w.state.do_string(lua);
     INFO((res.ok() ? std::string() : res.error().message));
     REQUIRE(res.ok());
+}
+
+} // namespace
+
+TEST_CASE("A projectile its script destroys steps on until it is gone", "[projectile][launch]") {
+    Launch w;
+    flood(w);
+    run(w, "local PM = moho.projectile_methods\n"
+           "enter_water_calls = 0\n"
+           "local p = EM.CreateProjectile(tank, '/still', 0, 4, 0, 0, -1, 0)\n"
+           "PM.SetVelocity(p, 0, -50, 0)\n"
+           "p.OnEnterWater = function(self) enter_water_calls = enter_water_calls + 1 end\n"
+           "EM.Destroy(p)\n");
     w.sim.tick();
-    REQUIRE(w.state.do_string("assert(enter_water_calls == 0)").ok());
+    run(w, "assert(enter_water_calls == 1, enter_water_calls)");
+}
+
+TEST_CASE("A tracking projectile made with nothing to track never steps", "[projectile][launch]") {
+    Launch w;
+    flood(w);
+    run(w, "enter_water_calls = 0\n"
+           "local p = EM.CreateProjectile(tank, '/homing', 0, 4, 0, 0, -1, 0)\n"
+           "assert(EM.BeenDestroyed(p))\n"
+           "p.OnEnterWater = function(self) enter_water_calls = enter_water_calls + 1 end\n");
+    w.sim.tick();
+    run(w, "assert(enter_water_calls == 0, enter_water_calls)");
 }
 
 TEST_CASE("A destroyed entity awaiting end-of-tick cleanup can still spawn projectiles",
