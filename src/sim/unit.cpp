@@ -1081,8 +1081,8 @@ void Unit::update_speed_through() {
     if (!through && !command_queue_.empty()) {
         const UnitCommand& current = command_queue_.front();
         static const CategoryName kExperimental{"EXPERIMENTAL"};
-        if (current.type == CommandType::Guard && can_fly() &&
-            !has_unit_state(UnitState::Ferrying) && !has_category(kExperimental)) {
+        if (guarding() && can_fly() && !has_unit_state(UnitState::Ferrying) &&
+            !has_category(kExperimental)) {
             through = true;
         } else {
             through =
