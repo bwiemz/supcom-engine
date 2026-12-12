@@ -166,6 +166,21 @@ struct SpinStep {
 SpinStep integrate_angular_impulse(const Quaternion& body, const Vector3& impulse,
                                    const Vector3& inv_inertia, const Vector3& torque, f32 dt);
 
+/// `p` in the frame of orientation `q` at `t`, through Moho's VTransform matrix.
+Vector3 transform_point_moho(const Quaternion& q, const Vector3& t, const Vector3& p);
+
+/// SPhysBody::GetImpulse: the angular velocity, in world axes.
+Vector3 world_spin(const PhysBody& body);
+
+/// A point of a body at or under the ground, and the ground's height under it.
+struct GroundContact {
+    Vector3 at{};
+    f32 ground = 0.0f;
+};
+
+/// SPhysBody::ApplyGroundCollisionResponse.
+void ground_response(PhysBody& body, const GroundContact* contacts, u32 count);
+
 /// CalcMoveAir's tumble for an aircraft killed in flight: each axis' draw is in +-h, h the
 /// axis' inverse inertia clamped to [0.25, 4] (a NaN to 0.25).
 Vector3 tumble_range(const Vector3& inv_inertia);

@@ -795,6 +795,7 @@ TEST_CASE("Unit hot/cold lazy sidecars and pooled Projectiles round-trip through
         osc::sim::AirCombatRules acr;
         acr.winged = true;
         acr.engage_distance = 65.0f;
+        acr.ground_collision_offset = 1.6f;
         u_full->set_air_combat_rules(acr);
     }
     // MotionFxCold
@@ -852,6 +853,7 @@ TEST_CASE("Unit hot/cold lazy sidecars and pooled Projectiles round-trip through
     CHECK(r_full->vert_event() == "Hover");
     CHECK(r_full->air_combat_rules().winged);
     CHECK(r_full->air_combat_rules().engage_distance == 65.0f);
+    CHECK(r_full->air_combat_rules().ground_collision_offset == 1.6f);
     CHECK(r_full->nuke_silo_ammo() == 2);
     CHECK(r_full->tactical_silo_ammo() == 5);
     CHECK(r_full->silo_build_count(true) == 1);

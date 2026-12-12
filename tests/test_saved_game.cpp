@@ -682,7 +682,7 @@ TEST_CASE("A game loaded from a save saves again with its whole history", "[save
     CHECK(again.game.commands.size() == a.recorded_replay().commands.size());
 }
 
-TEST_CASE("Sim snapshot v140 explicitly rejects legacy v139 snapshots even under current "
+TEST_CASE("Sim snapshot v142 explicitly rejects legacy v139 snapshots even under current "
           "SavedGame header and build ID",
           "[savegame][save]") {
     const auto read_u32_le = [](const std::vector<osc::u8>& buf, size_t off) {
@@ -694,7 +694,7 @@ TEST_CASE("Sim snapshot v140 explicitly rejects legacy v139 snapshots even under
         std::memcpy(buf.data() + off, &v, sizeof v);
     };
     // Mirrors sim_snapshot.cpp's trailing integrity hash so the OSCSNAP1 container stays valid
-    // when we downgrade the embedded OSCSIM01 version from 140 to 139.
+    // when we downgrade the embedded OSCSIM01 version from 142 to 139.
     const auto snapshot_hash = [](const osc::u8* p, size_t n) {
         osc::u64 h = 0xcbf29ce484222325ull;
         size_t i = 0;
@@ -719,7 +719,7 @@ TEST_CASE("Sim snapshot v140 explicitly rejects legacy v139 snapshots even under
     std::vector<osc::u8> state_bytes = osc::sim::save_sim_state(src);
     REQUIRE(state_bytes.size() >= 12);
     REQUIRE(std::memcmp(state_bytes.data(), "OSCSIM01", 8) == 0);
-    REQUIRE(read_u32_le(state_bytes, 8) == 140u);
+    REQUIRE(read_u32_le(state_bytes, 8) == 142u);
 
     std::vector<osc::u8> v139_bytes = state_bytes;
     write_u32_le(v139_bytes, 8, 139u);
@@ -749,7 +749,7 @@ TEST_CASE("Sim snapshot v140 explicitly rejects legacy v139 snapshots even under
     REQUIRE(it != save.snapshot.end());
     const size_t sim_off = static_cast<size_t>(it - save.snapshot.begin());
     REQUIRE(sim_off + 12 <= save.snapshot.size() - sizeof(osc::u64));
-    REQUIRE(read_u32_le(save.snapshot, sim_off + 8) == 140u);
+    REQUIRE(read_u32_le(save.snapshot, sim_off + 8) == 142u);
 
     write_u32_le(save.snapshot, sim_off + 8, 139u);
     const size_t body_len = save.snapshot.size() - sizeof(osc::u64);

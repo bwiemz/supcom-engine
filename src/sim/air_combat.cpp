@@ -7,10 +7,59 @@
 #include "sim/sim_state.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 
 namespace osc::sim {
+
+bool ground_collision(const Unit& unit, PhysBody& body, const Vector3& turned, f32 height,
+                      const map::Terrain& terrain) {
+    const f32 size = unit.size_z() > unit.size_x() ? unit.size_z() : unit.size_x();
+    if (height > size * 2.0f) {
+        return false;
+    }
+    struct Probe {
+        Vector3 at;
+        f32 reach = 0.0f;
+    };
+    std::array<Probe, 8> probes{};
+    u32 count = 0;
+    const CollisionShape& shape = unit.collision_shape();
+    if (shape.type == CollisionShapeType::BOX) {
+        const f32 x[2] = {shape.cx - shape.sx, shape.cx + shape.sx};
+        const f32 y[2] = {shape.cy - shape.sy, shape.cy + shape.sy};
+        const f32 z[2] = {shape.cz - shape.sz, shape.cz + shape.sz};
+        for (u32 i = 0; i < 8; ++i) {
+            probes[i] = {{x[i & 1], y[(i >> 1) & 1], z[i >> 2]}, 0.0f};
+        }
+        count = 8;
+    } else if (shape.type == CollisionShapeType::SPHERE) {
+        probes[0] = {{shape.cx, shape.cy, shape.cz}, shape.sx};
+        count = 1;
+    }
+    const Vector3 origin{body.centre.x - turned.x, body.centre.y - turned.y,
+                         body.centre.z - turned.z};
+    const f32 water = terrain.has_water() ? terrain.water_elevation() : -10000.0f;
+    const f32 offset = unit.air_combat_rules().ground_collision_offset;
+    std::array<GroundContact, 8> contacts{};
+    u32 touching = 0;
+    bool wet = false;
+    for (u32 i = 0; i < count; ++i) {
+        const Vector3 at = transform_point_moho(body.orientation, origin, probes[i].at);
+        const f32 ground = terrain.get_terrain_height(at.x, at.z);
+        if ((probes[i].reach + ground) - offset >= at.y) {
+            contacts[touching++] = {at, ground};
+        }
+        if (!unit.fly_in_water() && water >= at.y) {
+            wet = true;
+        }
+    }
+    if (touching > 0) {
+        ground_response(body, contacts.data(), touching);
+    }
+    return touching > 0 || wet;
+}
 
 namespace {
 
@@ -22,6 +71,7 @@ struct AirControlOut {
     f32 next_altitude = 0.0f;
     Vector3 next_pos{};
     f32 next_airspeed = 0.0f;
+    bool touched = false;
 };
 
 AirControlOut compute_air_control(const Unit& unit, const Vector3& force, f32 lift, f32 damping,
@@ -57,9 +107,16 @@ AirControlOut compute_air_control(const Unit& unit, const Vector3& force, f32 li
     const f32 floor_here = unit.air_floor(terrain, pos.x + (body.velocity.x + was.x) * half,
                                           pos.z + (body.velocity.z + was.z) * half);
     const Vector3 turned = mult_quad_vec(body.orientation, bone_pos);
+    const bool collides = terrain && !(sim && sim->faf_exe()) &&
+                          unit.collision_shape().type != CollisionShapeType::NONE;
+    bool touched = false;
+    if (collides) {
+        touched = ground_collision(unit, body, turned,
+                                   pos.y - unit.air_floor(terrain, pos.x, pos.z), *terrain);
+    }
     Vector3 next{body.centre.x - turned.x, body.centre.y - turned.y, body.centre.z - turned.z};
     f32 lift_velocity = body.velocity.y;
-    if (pos.y + (body.velocity.y + was.y) * half < floor_here) {
+    if (!collides && pos.y + (body.velocity.y + was.y) * half < floor_here) {
         lift_velocity = std::max(lift_velocity, 0.0f);
         next.y = floor_here + (lever.y - turned.y);
     }
@@ -75,12 +132,13 @@ AirControlOut compute_air_control(const Unit& unit, const Vector3& force, f32 li
         altitude,
         next,
         std::sqrt(body.velocity.x * body.velocity.x + body.velocity.z * body.velocity.z),
+        touched,
     };
 }
 
 /// ComputeAirControl's step toward `force`, `lift` and `axes`, integrated as CalcMoveAir does:
 /// the body set at the collision box's centre, then the unit put back under it.
-void air_control(Unit& unit, const Vector3& force, f32 lift, f32 damping, const AirAxes& axes,
+bool air_control(Unit& unit, const Vector3& force, f32 lift, f32 damping, const AirAxes& axes,
                  bool winged, f32 turn_mult, f32 turn_add, SimState* sim,
                  const map::Terrain* terrain, f32 dt) {
     const AirControlOut out = compute_air_control(unit, force, lift, damping, axes, winged,
@@ -92,6 +150,7 @@ void air_control(Unit& unit, const Vector3& force, f32 lift, f32 damping, const 
     unit.set_current_altitude(out.next_altitude);
     unit.set_position(out.next_pos);
     unit.set_current_airspeed(out.next_airspeed);
+    return out.touched;
 }
 
 Vector3 flat_nose(const Unit& unit) {
@@ -455,7 +514,7 @@ void fly_winged_to(Unit& unit, const Vector3& goal, SimState& sim, const map::Te
     fly_air_move(unit, move, &sim, terrain, dt);
 }
 
-void fly_air_move(Unit& unit, const AirMove& move, SimState* sim, const map::Terrain* terrain,
+bool fly_air_move(Unit& unit, const AirMove& move, SimState* sim, const map::Terrain* terrain,
                   f32 dt) {
     const AirCombatRules& r = unit.air_combat_rules();
     const f32 top = unit.max_airspeed() * unit.speed_mult();
@@ -515,7 +574,7 @@ void fly_air_move(Unit& unit, const AirMove& move, SimState* sim, const map::Ter
     const f32 damping = unit.has_category(kTargetChaser)
                             ? 1.0f
                             : air_move_damping(want_len, top, r.k_move, r.k_move_damping);
-    air_control(unit, force, want.y, damping, axes, winged, 1.0f, 0.0f, sim, terrain, dt);
+    return air_control(unit, force, want.y, damping, axes, winged, 1.0f, 0.0f, sim, terrain, dt);
 }
 
 void circling_draws(AirCombatState& st, const AirCombatRules& r, f32 attack_elevation, u32 tick,
@@ -632,6 +691,10 @@ inline bool air_same_f32(f32 a, f32 b) noexcept {
 }
 inline bool air_same_v3(const Vector3& a, const Vector3& b) noexcept {
     return air_same_f32(a.x, b.x) && air_same_f32(a.y, b.y) && air_same_f32(a.z, b.z);
+}
+inline bool air_same_shape(const CollisionShape& a, const CollisionShape& b) noexcept {
+    return a.type == b.type && air_same_v3({a.cx, a.cy, a.cz}, {b.cx, b.cy, b.cz}) &&
+           air_same_v3({a.sx, a.sy, a.sz}, {b.sx, b.sy, b.sz});
 }
 inline bool air_same_q(const Quaternion& a, const Quaternion& b) noexcept {
     return air_same_f32(a.x, b.x) && air_same_f32(a.y, b.y) && air_same_f32(a.z, b.z) &&
@@ -857,6 +920,7 @@ bool compute_air_step_prepass(const Unit& unit, const SimState& sim, const map::
     out.snapshot_lift_vel = unit.lift_velocity();
     out.snapshot_air_dv = unit.air_dv();
     out.snapshot_air_facing = unit.air_facing();
+    out.snapshot_shape = unit.collision_shape();
     out.set_cannot_land_false = false;
     out.set_air_facing = false;
     out.set_making_attack_run = false;
@@ -1181,7 +1245,8 @@ bool apply_air_step_prepass(Unit& unit, SimState& sim, const AirStepPrepass& pre
         !air_same_v3(pre.snapshot_air_spin, unit.air_spin()) ||
         !air_same_f32(pre.snapshot_lift_vel, unit.lift_velocity()) ||
         !air_same_v3(pre.snapshot_air_dv, unit.air_dv()) ||
-        !air_same_v3(pre.snapshot_air_facing, unit.air_facing())) {
+        !air_same_v3(pre.snapshot_air_facing, unit.air_facing()) ||
+        !air_same_shape(pre.snapshot_shape, unit.collision_shape())) {
         return false;
     }
 

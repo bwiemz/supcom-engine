@@ -537,6 +537,7 @@ struct AirCombatRules {
     f32 circling_elevation_ratio = 0.25f;   ///< x attack_elevation: its height's wobble
     f32 circling_change_frequency = 2.0f;   ///< seconds, to twice that, between changes
     f32 bank_factor = 0.5f;                 ///< how far it leans into a change of speed
+    f32 ground_collision_offset = 0.0f;     ///< Physics.GroundCollisionOffset
     bool operator==(const AirCombatRules&) const = default;
 };
 
@@ -3116,8 +3117,9 @@ private:
     /// that is loading or has cargo aboard.
     bool hovers_instead_of_landing() const;
     /// CalcMoveAir's dead aircraft: on the Air layer, Ballistic, its tumble drawn, one free fall
-    /// step of its flight body under gravity.
-    void start_fall(SimRandom& random, lua_State* L);
+    /// step of its flight body under gravity, then its ground collision.
+    void start_fall(const map::Terrain* terrain, SimRandom& random, lua_State* L,
+                    const SimState* sim);
     /// CalcMoveBallistic: a tick's fall under gravity, turned by its tumble, to where it meets
     /// the ground or the water.
     void fall(const map::Terrain* terrain, lua_State* L, SimState* sim);

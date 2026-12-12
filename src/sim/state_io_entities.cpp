@@ -1662,10 +1662,10 @@ void StateIO::save(StateWriter& w, const Unit& u) {
         w.f32v(v);
     w.b(ar.hover_over_attack);
     w.b(ar.circling_dir_change);
-    for (const f32 v :
-         {ar.circling_min_airspeed, ar.circling_turn_mult, ar.circling_radius_min,
-          ar.circling_radius_max, ar.circling_radius_vs_air_mult, ar.circling_elevation_ratio,
-          ar.circling_change_frequency, ar.bank_factor, ar.k_roll, ar.k_roll_damping})
+    for (const f32 v : {ar.circling_min_airspeed, ar.circling_turn_mult, ar.circling_radius_min,
+                        ar.circling_radius_max, ar.circling_radius_vs_air_mult,
+                        ar.circling_elevation_ratio, ar.circling_change_frequency, ar.bank_factor,
+                        ar.k_roll, ar.k_roll_damping, ar.ground_collision_offset})
         w.f32v(v);
     w.b(ar.bank_forward);
     const AirCombatState& ac = u.air_combat();
@@ -2413,7 +2413,7 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
         for (f32* v : {&ar.circling_min_airspeed, &ar.circling_turn_mult, &ar.circling_radius_min,
                        &ar.circling_radius_max, &ar.circling_radius_vs_air_mult,
                        &ar.circling_elevation_ratio, &ar.circling_change_frequency, &ar.bank_factor,
-                       &ar.k_roll, &ar.k_roll_damping})
+                       &ar.k_roll, &ar.k_roll_damping, &ar.ground_collision_offset})
             *v = r.f32v();
         ar.bank_forward = r.b();
         const AirCombatRules def_ar{};

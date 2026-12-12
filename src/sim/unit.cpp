@@ -2026,7 +2026,7 @@ void Unit::take_step(f64 dt, SimContext& ctx, bool known_stationary) {
         }
     } else if (!can_fly() && (immobile_ || is_stunned())) {
         set_motion_step(motion_velocity_);
-    } else if (snap_serial() == snaps) {
+    } else if (!can_fly() && snap_serial() == snaps) {
         const Vector3& to = pending_position();
         set_motion_step({to.x - from.x, to.y - from.y, to.z - from.z});
     }
@@ -5411,7 +5411,9 @@ bool Unit::tick_idle_landing(f64 dt, SimContext& ctx, bool flown) {
             return false;
         }
     }
-    if (!is_air_unit()) {
+    const bool touched_down = air_flight_ && air_flight_->idle_landing.descending &&
+                              layer_ == air_flight_->idle_landing.layer;
+    if (!is_air_unit() && !touched_down) {
         return false;
     }
     if (!command_queue_.empty() || navigator_.busy()) {
@@ -5504,14 +5506,16 @@ bool Unit::tick_idle_landing(f64 dt, SimContext& ctx, bool flown) {
         return false;
     }
     const bool over = dx * dx + dz * dz < 0.25f;
-    if (over && pos.y - air_floor(ctx.terrain, pos.x, pos.z) < 0.1f) {
+    if (over && (touched_down || pos.y - air_floor(ctx.terrain, pos.x, pos.z) < 0.1f)) {
         free_landing_reservation(sim);
         land.descending = false;
         current_altitude_ = 0;
         current_airspeed_ = 0;
         rest_air_body();
         set_unit_state("MovingDown", false);
-        set_layer_with_callback(land.layer, L);
+        if (layer_ != land.layer) {
+            set_layer_with_callback(land.layer, L);
+        }
         if (!in_registry()) {
             return true;
         }
@@ -5522,7 +5526,12 @@ bool Unit::tick_idle_landing(f64 dt, SimContext& ctx, bool flown) {
     move.target = aim;
     move.elevation = over ? 0.0f : elevation_target_ * 0.5f;
     move.landing = true;
-    fly_air_move(*this, move, &sim, ctx.terrain, static_cast<f32>(dt));
+    const bool touched = fly_air_move(*this, move, &sim, ctx.terrain, static_cast<f32>(dt));
+    if (touched && over) {
+        set_layer_with_callback(land.layer, L);
+    } else if (touched_down) {
+        set_layer_with_callback("Air", L);
+    }
     return true;
 }
 
