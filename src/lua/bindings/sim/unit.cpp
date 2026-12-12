@@ -270,13 +270,13 @@ static int unit_IsUnitState(lua_State* L) {
             // before it has a path.
             result = u->navigator().busy();
         } else if (std::strcmp(state, "BeingBuilt") == 0) result = u->is_being_built();
-        else if (std::strcmp(state, "Guarding") == 0)
-            result = u->guard_order() != nullptr; // fighting for it too
-        else if (std::strcmp(state, "Busy") == 0)
+        else if (std::strcmp(state, "Guarding") == 0) {
+            result = u->guarding(); // fighting for it too
+        } else if (std::strcmp(state, "Busy") == 0) {
             result = u->busy();
-        else if (std::strcmp(state, "BlockCommandQueue") == 0)
+        } else if (std::strcmp(state, "BlockCommandQueue") == 0) {
             result = u->block_command_queue();
-        else if (std::strcmp(state, "Upgrading") == 0) {
+        } else if (std::strcmp(state, "Upgrading") == 0) {
             result = u->upgrades();
         } else if (std::strcmp(state, "Patrolling") == 0) {
             // An attack-move is a patrol task too (Moho's Patrolling state)

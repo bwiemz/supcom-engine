@@ -830,6 +830,8 @@ TEST_CASE("Only a hovering aircraft guarding with nothing to do flies winged: no
 
     Unit& d = *w.make("drone", 30.0f, 80.0f);
     guard(d, charge);
+    CHECK_FALSE(osc::sim::flies_winged_on_guard(d));
+    w.tick(d);
     CHECK(osc::sim::flies_winged_on_guard(d));
     d.set_repair_target_id(charge.entity_id());
     CHECK_FALSE(osc::sim::flies_winged_on_guard(d)); // repairing: it hovers, circling
@@ -1125,6 +1127,46 @@ TEST_CASE("A hovering guard waiting for its work turns its nose toward heading 0
         CHECK(d.position().y == 13.0f);
     }
     CHECK_FALSE(d.is_repairing());
+}
+
+TEST_CASE("A drone a script makes mid-tick takes its first step before its guard begins: it keeps "
+          "its heading, not Guarding, its speed-through off, and turns from its next tick",
+          "[air_circling]") {
+    World w;
+    w.sim.tick();
+    REQUIRE(w.state
+                .do_string("wall = CreateUnitHPR('wall', 1, 72.5, 10, 62.5, 0, 0, 0)"
+                           " ForkThread(function()"
+                           "   d = CreateUnit('buildbot', 1, 64, 13, 64, 0, -0.230198, 0, 0.973144,"
+                           "                  'Air')"
+                           "   IssueGuard({d}, wall)"
+                           "   guarding_at_once = d:IsUnitState('Guarding')"
+                           " end)")
+                .ok());
+    made_at(w, "wall", 62.5f)->set_health(100.0f);
+    lua_State* L = w.state.raw();
+    const auto guarding_now = [&] {
+        REQUIRE(w.state.do_string("guarding_now = d:IsUnitState('Guarding')").ok());
+        lua_getglobal(L, "guarding_now");
+        const bool on = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+        return on;
+    };
+    w.sim.tick();
+    Unit& d = *made_at(w, "buildbot", 64.0f);
+    lua_getglobal(L, "guarding_at_once");
+    CHECK_FALSE(lua_toboolean(L, -1));
+    lua_pop(L, 1);
+    INFO("heading after its first step " << osc::sim::quat_yaw(d.orientation()));
+    CHECK(std::abs(osc::sim::quat_yaw(d.orientation()) + 0.46456f) < 1e-4f);
+    CHECK_FALSE(guarding_now());
+    CHECK_FALSE(osc::sim::flies_winged_on_guard(d));
+    CHECK_FALSE(d.navigator().speed_through_goal());
+    d.set_builder_on_target(false);
+    w.sim.tick();
+    CHECK(guarding_now());
+    CHECK(osc::sim::flies_winged_on_guard(d));
+    CHECK(osc::sim::quat_yaw(d.orientation()) > -0.46356f);
 }
 
 TEST_CASE("A flier moves its collision box's centre by its velocity and stands that far from it "

@@ -1127,6 +1127,11 @@ public:
             return nullptr;
         return &command_queue_[i];
     }
+    /// Moho's UNITSTATE_Guarding: set by CUnitGuardTask's constructor, as its order begins.
+    bool guarding() const {
+        const UnitCommand* guard = guard_order();
+        return guard && guard->begun;
+    }
     void push_command(const UnitCommand& cmd, bool clear_existing);
     /// Moho's InsertCommandToQueue at FindCommandIndex(cmd.insert_before), or
     /// nothing. Ahead of a head under way its task runs on, and Moho's
