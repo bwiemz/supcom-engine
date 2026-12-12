@@ -149,7 +149,7 @@ void StateIO::save(StateWriter& w, const path::PathFinder& f) {
     w.b(f.on_water_);
     w.i32v(f.max_span_);
     save_goal(w, f.goal_);
-    w.b(f.goal_boundary_blocked_);
+    w.b(f.goal_fits_);
     w.u8v(static_cast<u8>(f.type_));
     save_cell(w, f.anchor_);
     w.b(f.inside_playable_);
@@ -170,7 +170,7 @@ void StateIO::load(StateReader& r, path::PathFinder& f, const SimState& sim,
     f.on_water_ = r.b();
     f.max_span_ = r.i32v();
     f.goal_ = load_goal(r);
-    f.goal_boundary_blocked_ = r.b();
+    f.goal_fits_ = r.b();
     f.type_ = static_cast<path::SearchType>(r.u8v());
     f.anchor_ = load_cell(r);
     f.inside_playable_ = r.b();

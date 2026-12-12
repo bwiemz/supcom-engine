@@ -253,6 +253,17 @@ i32 default_pathcap(u32 extent) {
     return 20000;
 }
 
+/// CAiPathFinder::GetPathcap's choice by its blueprint's motion type.
+i32 unit_pathcap(const ArmyBrain& army, const Unit& unit, const map::Terrain& map) {
+    using Layer = ArmyBrain::PathLayer;
+    const MotionType motion = unit.motion_type_enum();
+    const Layer layer = motion == MotionType::Land    ? Layer::Land
+                        : motion == MotionType::Water ? Layer::Sea
+                                                      : Layer::Both;
+    return army.pathcap(layer).value_or(
+        default_pathcap(std::max(map.map_width(), map.map_height())));
+}
+
 } // namespace
 
 void Navigator::set_speed_through_goal(bool b) {
@@ -293,7 +304,7 @@ Navigator::ParallelNavResult Navigator::navigate_moho_deferred(Unit& unit, ArmyB
     nav.surfacing_sub = unit.motion_type_enum() == MotionType::SurfacingSub;
     const OccupancyRect playable = sim_->move_bounds(unit.army(), false);
     path::PathWorld world{&map, &sim_->occupancy(), playable, army.use_whole_map(),
-                          default_pathcap(std::max(map.map_width(), map.map_height()))};
+                          unit_pathcap(army, unit, map)};
     world.blockers = &sim_->unit_blockers();
     world.owner = unit.entity_id();
     world.personal_pos_max_distance = sim_->navigator_personal_pos_max_distance();
@@ -413,7 +424,7 @@ void Navigator::navigate(Unit& unit, PrepareMoveCache* cache) {
     nav.surfacing_sub = unit.motion_type_enum() == MotionType::SurfacingSub;
     const OccupancyRect playable = sim_->move_bounds(unit.army(), false);
     path::PathWorld world{map, &sim_->occupancy(), playable, army->use_whole_map(),
-                          default_pathcap(std::max(map->map_width(), map->map_height()))};
+                          unit_pathcap(*army, unit, *map)};
     world.blockers = &sim_->unit_blockers();
     world.owner = unit.entity_id();
     world.personal_pos_max_distance = sim_->navigator_personal_pos_max_distance();

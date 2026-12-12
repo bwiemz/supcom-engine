@@ -67,6 +67,20 @@ double option_as_number(const GameOptionValue& value) {
     }
     return 0.0;
 }
+
+std::optional<f32> scenario_number(lua_State* L, int info, const std::string& key) {
+    if (!lua_istable(L, info)) {
+        return std::nullopt;
+    }
+    lua_pushstring(L, key.c_str());
+    lua_rawget(L, info);
+    std::optional<f32> value;
+    if (lua_isnumber(L, -1)) {
+        value = static_cast<f32>(lua_tonumber(L, -1));
+    }
+    lua_pop(L, 1);
+    return value;
+}
 } // namespace
 
 void apply_game_options_to_sim(const GameOptionsConfig& options,
@@ -117,19 +131,7 @@ void apply_no_rush_scenario(lua_State* L, sim::SimState& sim) {
     lua_pushstring(L, "ScenarioInfo");
     lua_rawget(L, LUA_GLOBALSINDEX);
     const int info = lua_gettop(L);
-    const auto number = [&](const std::string& key) -> std::optional<f32> {
-        if (!lua_istable(L, info)) {
-            return std::nullopt;
-        }
-        lua_pushstring(L, key.c_str());
-        lua_rawget(L, info);
-        std::optional<f32> value;
-        if (lua_isnumber(L, -1)) {
-            value = static_cast<f32>(lua_tonumber(L, -1));
-        }
-        lua_pop(L, 1);
-        return value;
-    };
+    const auto number = [&](const std::string& key) { return scenario_number(L, info, key); };
     sim.set_no_rush(sim.no_rush_seconds(), number("norushradius").value_or(100.0f));
     for (size_t i = 0; i < sim.army_count(); ++i) {
         sim::ArmyBrain* brain = sim.get_army(static_cast<i32>(i));
@@ -139,6 +141,34 @@ void apply_no_rush_scenario(lua_State* L, sim::SimState& sim) {
         const auto x = number("norushoffsetX_" + brain->name());
         const auto y = number("norushoffsetY_" + brain->name());
         brain->set_no_rush_offset(x && y ? sim::Vector3{*x, 0.0f, *y} : sim::Vector3{});
+    }
+    lua_settop(L, top);
+}
+
+void apply_path_capacity_scenario(lua_State* L, sim::SimState& sim) {
+    using Layer = sim::ArmyBrain::PathLayer;
+    const int top = lua_gettop(L);
+    lua_pushstring(L, "ScenarioInfo");
+    lua_rawget(L, LUA_GLOBALSINDEX);
+    const int info = lua_gettop(L);
+    const auto cap = [&](const char* key) -> std::optional<i32> {
+        const std::optional<f32> value = scenario_number(L, info, key);
+        if (!value) {
+            return std::nullopt;
+        }
+        return static_cast<i32>(*value);
+    };
+    const std::optional<i32> land = cap("pathcap_land");
+    const std::optional<i32> sea = cap("pathcap_sea");
+    const std::optional<i32> both = cap("pathcap_both");
+    for (size_t i = 0; i < sim.army_count(); ++i) {
+        sim::ArmyBrain* brain = sim.get_army(static_cast<i32>(i));
+        if (!brain) {
+            continue;
+        }
+        brain->set_pathcap(Layer::Land, land);
+        brain->set_pathcap(Layer::Sea, sea);
+        brain->set_pathcap(Layer::Both, both);
     }
     lua_settop(L, top);
 }
@@ -495,6 +525,7 @@ Result<void> SessionManager::start_session(LuaState& state,
         }
     }
     apply_no_rush_scenario(L, sim);
+    apply_path_capacity_scenario(L, sim);
 
     for (size_t i = 0; i < army_limit; i++) {
         const auto* left = slot_config_for_army(static_cast<int>(i));

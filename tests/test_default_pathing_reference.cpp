@@ -358,7 +358,7 @@ Scene crowd_scene(FitWatch& fits) {
         "crowd",
         900,
         150,
-        0xf5ccbc61u,
+        0x89c6332cu,
         [](Game& g) {
             make_crowd(g);
             order_crowd(g, 0);
@@ -394,7 +394,7 @@ Scene id_scene(IdHistory& history) {
         "id histories",
         kRefillBeat + 600,
         kCrowdBeat + 150,
-        0xec496acau,
+        0xf4ff4ed0u,
         [](Game&) {},
         [&history](Game& g, int t) {
             if (t < static_cast<int>(kSpent)) {
@@ -484,7 +484,7 @@ Scene stun_scene(StunWatch& watch) {
         "stun",
         600,
         kStunBeat + 10,
-        0x8160099au,
+        0x90cebc1bu,
         [](Game& g) {
             for (size_t c = 0; c < 2; ++c) {
                 for (size_t i = 0; i < kRow; ++i) {
@@ -566,7 +566,7 @@ Scene water_scene(WaterWatch& watch) {
         "water",
         900,
         200,
-        0x1133d1cfu,
+        0x5e01d8b9u,
         [](Game& g) {
             g.make("frigate", 1, 78.5f, 10.5f);
             g.make("frigate", 1, 84.5f, 14.5f);

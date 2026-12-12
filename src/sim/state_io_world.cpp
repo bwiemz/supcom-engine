@@ -302,6 +302,10 @@ void StateIO::save(StateWriter& w, const ArmyBrain& a, const SimState& sim) {
     }
     w.vec3(a.start_position_);
     w.vec3(a.no_rush_offset_);
+    for (const std::optional<i32>& cap : a.pathcaps_) {
+        w.b(cap.has_value());
+        w.i32v(cap.value_or(0));
+    }
     w.size(a.build_reservations_.size());
     for (const auto& [cell, reservation] : a.build_reservations_) {
         w.i32v(cell.first);
@@ -402,6 +406,11 @@ void StateIO::load(StateReader& r, ArmyBrain& a, SimState& sim) {
     a.sync_dense_alliances();
     a.start_position_ = r.vec3();
     a.no_rush_offset_ = r.vec3();
+    for (std::optional<i32>& cap : a.pathcaps_) {
+        const bool set = r.b();
+        const i32 value = r.i32v();
+        cap = set ? std::optional<i32>(value) : std::nullopt;
+    }
     a.build_reservations_.clear();
     const size_t reservations = r.size(16);
     for (size_t i = 0; i < reservations; ++i) {

@@ -353,8 +353,9 @@ bool PathNavigator::way_ahead_blocked(f32 dist, NavQueryCtx* ctx) const {
     return unit_.turns_wide && unit_.tick > last_repath_tick_ + 10;
 }
 
-void PathNavigator::queue_search(SearchType type, bool* deferred_queue) {
+void PathNavigator::queue_search(SearchType type, const NavGoal& goal, bool* deferred_queue) {
     finder_.prepare(world_, type, current_, unit_.x, unit_.z);
+    finder_.set_goal(goal);
     if (deferred_queue) {
         *deferred_queue = true;
     } else if (queue_) {
@@ -369,9 +370,8 @@ void PathNavigator::request_path(i32 mode, bool* deferred_queue, NavQueryCtx* ct
     retry_delay_ = 0;
     repath_requested_ = false;
     // (Moho's FAVORSWATER alt footprint choice is left to the unit.)
-    finder_.set_goal(goal_);
     pathfinding_ = true;
-    queue_search(search_type(mode), deferred_queue);
+    queue_search(search_type(mode), goal_, deferred_queue);
     state_ = State::Searching;
     target_within_one_cell_ = false;
     update_forward_probe(ctx);
@@ -405,8 +405,7 @@ void PathNavigator::request_continuation(i32 mode, bool* deferred_queue, NavQuer
     target_within_one_cell_ = false;
     if (path_empty()) return;
     // The way from here to its next cell.
-    finder_.set_goal(single_cell_goal(path_at(0)));
-    queue_search(search_type(mode), deferred_queue);
+    queue_search(search_type(mode), single_cell_goal(path_at(0)), deferred_queue);
     state_ = State::Continuing;
     retry_delay_ = 0;
 }

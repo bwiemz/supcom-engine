@@ -3,6 +3,7 @@
 // army queue, and CAiPathFinder's rules for one unit's search.
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "blueprints/footprint.hpp"
 #include "core/worker_pool.hpp"
@@ -52,6 +53,22 @@ std::unique_ptr<osc::map::Terrain> flat_terrain(u32 size) {
     std::vector<osc::u16> heights(static_cast<size_t>(size + 1) * (size + 1), 1280);
     osc::map::Heightmap hm(size, size, 1.0f / 128.0f, std::move(heights));
     return std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false);
+}
+
+/// A lake 5 deep over vertices [100, 200] each way, with an island over
+/// [140, 160]: no land unit reaches the island.
+std::unique_ptr<osc::map::Terrain> lake_terrain(u32 size) {
+    std::vector<osc::u16> heights(static_cast<size_t>(size + 1) * (size + 1), 1280);
+    for (u32 z = 100; z <= 200; ++z) {
+        for (u32 x = 100; x <= 200; ++x) {
+            const bool island = x >= 140 && x <= 160 && z >= 140 && z <= 160;
+            if (!island) {
+                heights[static_cast<size_t>(z) * (size + 1) + x] = 0;
+            }
+        }
+    }
+    osc::map::Heightmap hm(size, size, 1.0f / 128.0f, std::move(heights));
+    return std::make_unique<osc::map::Terrain>(std::move(hm), 5.0f, true);
 }
 
 NamedFootprint land_class(int size) {
@@ -379,19 +396,66 @@ TEST_CASE("A finder searches cell by cell round its start and its goal (or round
     pw.use_whole_map = true;
     b.prepare(pw, SearchType::None, {50, 50}, 51.5f, 51.5f);
     CHECK(b.in_bounds({50, 50}, {0, 50}, cost));
+}
 
-    // A goal's edge is walked as Moho walks it, through the line just past
-    // its rect: a 1x1 goal on the last cell whose span fits still counts as
-    // at the boundary.
+TEST_CASE("A goal whose edge the footprint fits on nowhere caps its search at 1000 expansions, "
+          "the edge walked through the line just past the rect, SUB not counting on water",
+          "[path_search]") {
+    World w;
+    w.grid.fill(oc::kLand, {30, 30, 32, 31}, true);
+    w.grid.fill(oc::kLand, {30, 31, 31, 32}, true);
     PathFinder e;
-    pw = w.world();
-    pw.playable = {0, 0, 64, 64};
-    e.set_unit(w.classes[0], 0, false);
-    e.prepare(pw, SearchType::None, {30, 30}, 30.5f, 30.5f);
-    e.set_goal({{62, 30, 63, 31}, {}});
-    CHECK_FALSE(e.goal_boundary_blocked());
-    e.set_goal({{63, 30, 64, 31}, {}});
-    CHECK(e.goal_boundary_blocked());
+    w.aim(e, 0, {10, 10}, {30, 30}, SearchType::None, 50);
+    CHECK(e.pathcap() == 50);
+    w.grid.fill(oc::kLand, {31, 31, 32, 32}, true);
+    e.set_goal({{30, 30, 31, 31}, {}});
+    CHECK(e.pathcap() == 1000);
+
+    const bool on_water = GENERATE(false, true);
+    w.terrain = lake_terrain(kMap);
+    NamedFootprint sub;
+    sub.name = "Sub";
+    sub.size_x = 1;
+    sub.size_z = 1;
+    sub.caps = oc::kSub;
+    sub.min_water_depth = 1.5f;
+    sub.max_water_depth = 100.0f;
+    PathFinder s;
+    s.set_unit(sub, 0, on_water);
+    s.prepare(w.world(50), SearchType::None, {110, 110}, 110.5f, 110.5f);
+    s.set_goal({{120, 120, 121, 121}, {}});
+    CHECK(s.pathcap() == (on_water ? 1000 : 50));
+}
+
+TEST_CASE("A search towards a goal its footprint fits nowhere on expands as far whatever the "
+          "army's pathcap; towards one it fits on, as far as the pathcap",
+          "[path_search]") {
+    const bool in_water = GENERATE(false, true);
+    World w;
+    w.terrain = lake_terrain(kMap);
+    w.make_tables();
+    const Cell goal = in_water ? Cell{120, 120} : Cell{150, 150};
+    std::vector<u32> expanded;
+    for (const i32 cap : {10, 100000}) {
+        PathQueue q;
+        PathFinder f;
+        w.aim(f, 0, {50, 50}, goal, SearchType::None, cap);
+        CHECK(f.pathcap() == (in_water ? 1000 : cap));
+        run(w, q, f);
+        REQUIRE(f.has_result());
+        CHECK_FALSE(f.reached());
+        CHECK_FALSE(f.path().empty());
+        expanded.push_back(q.search().expansions());
+    }
+    INFO("in water " << in_water << ": " << expanded[0] << ", " << expanded[1]);
+    if (in_water) {
+        CHECK(expanded[0] == expanded[1]);
+        CHECK(expanded[0] > 11);
+        CHECK(expanded[0] <= 1001);
+    } else {
+        CHECK(expanded[0] == 11);
+        CHECK(expanded[1] > 11);
+    }
 }
 
 TEST_CASE("A unit standing inside an obstacle searches without its footprint test, so it can "

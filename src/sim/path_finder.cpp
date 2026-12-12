@@ -47,23 +47,36 @@ void PathFinder::set_unit(const blueprints::Footprint& fp, i32 footprint_class, 
 
 void PathFinder::set_goal(const NavGoal& goal) {
     goal_ = goal;
-    goal_boundary_blocked_ = false;
+    if (!world_.terrain || !world_.grid) {
+        goal_fits_ = true;
+        return;
+    }
+    goal_fits_ = false;
     const OccupancyRect& r = goal.outer;
-    if (!strict(r)) return;
     // Its edge as Moho's SetGoal walks it: x0 to x1 and z0 to z1 both
     // inclusive, so the far line is the one just past the rect (whose
     // x1 and z1 are exclusive everywhere else). Kept as Moho has it.
     for (i32 x = r.x0; x <= r.x1; ++x) {
         for (i32 z = r.z0; z <= r.z1; ++z) {
-            if (x != r.x0 && x != r.x1 && z != r.z0 && z != r.z1) continue;
-            f32 cost = 0;
-            const Cell c{static_cast<i16>(x), static_cast<i16>(z)};
-            if (!in_bounds(c, c, cost)) {
-                goal_boundary_blocked_ = true;
+            if (x != r.x0 && x != r.x1 && z != r.z0 && z != r.z1) {
+                continue;
+            }
+            u8 caps = world_.caps_cache
+                          ? world_.caps_cache->lookup(footprint_, *world_.terrain, x, z)
+                          : map_caps(footprint_, *world_.terrain, x, z);
+            if (on_water_) {
+                caps = static_cast<u8>(caps & ~blueprints::occupancy::kSub);
+            }
+            if (footprint_fits(footprint_, *world_.terrain, *world_.grid, x, z, caps) != 0) {
+                goal_fits_ = true;
                 return;
             }
         }
     }
+}
+
+i32 PathFinder::pathcap() const {
+    return goal_fits_ ? world_.pathcap : kUnreachableSearchSteps;
 }
 
 void PathFinder::prepare(const PathWorld& world, SearchType type, Cell anchor, f32 x, f32 z) {
@@ -228,7 +241,8 @@ u64 PathFinder::spec_fingerprint() const {
     mix_rect(f, goal_.outer);
     mix_rect(f, goal_.inner);
     f.mix(static_cast<u64>(type_) | (static_cast<u64>(inside_playable_ ? 1 : 0) << 8) |
-          (static_cast<u64>(has_occupancy_mask_ ? 1 : 0) << 9));
+          (static_cast<u64>(has_occupancy_mask_ ? 1 : 0) << 9) |
+          (static_cast<u64>(goal_fits_ ? 1 : 0) << 10));
     f.mix(pack_cell(anchor_));
     f.mix(history_.size());
     for (const OccupancyRect& r : history_) mix_rect(f, r);
@@ -250,7 +264,7 @@ void PathFinder::fingerprint(Fnv& f) const {
     f.mix(static_cast<u64>(static_cast<u32>(max_span_)) << 1 | (on_water_ ? 1 : 0));
     mix_rect(f, goal_.outer);
     mix_rect(f, goal_.inner);
-    f.mix(static_cast<u64>(type_) | static_cast<u64>(goal_boundary_blocked_ ? 1 : 0) << 8 |
+    f.mix(static_cast<u64>(type_) | static_cast<u64>(goal_fits_ ? 1 : 0) << 8 |
           static_cast<u64>(inside_playable_ ? 1 : 0) << 9 |
           static_cast<u64>(has_occupancy_mask_ ? 1 : 0) << 10 |
           static_cast<u64>(has_result_ ? 1 : 0) << 11 | static_cast<u64>(reached_ ? 1 : 0) << 12 |
