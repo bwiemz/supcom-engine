@@ -186,7 +186,7 @@ OrderStep Unit::order_refuel(UnitCommand& cmd, SimContext& ctx) {
             command_queue_.pop_front();
         return OrderStep::Next;
     };
-    const auto gone = [&] { return destroyed() || !in_registry(); };
+    const auto gone = [&] { return order_step_ended(); };
     // Flying at the platform, through it rather than stopping on it (Moho's
     // SteerTowardPlatform with ForceSpeedThrough).
     const auto circle = [&](const Unit& pad) {
@@ -383,12 +383,16 @@ Unit::LandStep Unit::carrier_land_step(Unit& carrier, bool refuel, SimContext& c
         // carrier its unit's focus (Unit::SetFocusEntity), and the script
         // hears OnAssignedFocusEntity before the task first looks for room.
         notify_focus_assigned(ctx.L);
-        if (destroyed() || !in_registry()) return LandStep::Failed;
+        if (order_step_ended()) {
+            return LandStep::Failed;
+        }
         // A place in storage, and the point to come in from: 20 (and its
         // turn's wait) back from it, along the way it faces.
         if (!carrier.transport_has_available_storage()) {
             brain_hears(ctx, army(), "OnTransportFull");
-            if (destroyed() || !in_registry()) return LandStep::Failed;
+            if (order_step_ended()) {
+                return LandStep::Failed;
+            }
             return fail();
         }
         const std::optional<StoragePlace> place = carrier.reserve_storage(me);
@@ -437,7 +441,9 @@ Unit::LandStep Unit::carrier_land_step(Unit& carrier, bool refuel, SimContext& c
         return LandStep::Landing;
     }
     carrier.add_to_storage(*this, ctx.registry, ctx.L);
-    if (destroyed() || !in_registry()) return LandStep::Failed;
+    if (order_step_ended()) {
+        return LandStep::Failed;
+    }
     if (transport_id_ != carrier.entity_id()) return fail();
     landing = {};
     set_unit_state("TransportLoading", false);
@@ -485,7 +491,9 @@ OrderStep Unit::order_carrier_landing(UnitCommand& cmd, SimContext& ctx) {
         carrier->command_queue_.push_back(load);
     }
     const LandStep step = carrier_land_step(*carrier, false, ctx);
-    if (destroyed() || !in_registry()) return OrderStep::Gone;
+    if (order_step_ended()) {
+        return OrderStep::Gone;
+    }
     if (command_queue_.empty() || &command_queue_.front() != &cmd ||
         command_queue_.front().command_id != order_id)
         return OrderStep::Next;
@@ -496,7 +504,7 @@ OrderStep Unit::order_carrier_landing(UnitCommand& cmd, SimContext& ctx) {
 
 OrderStep Unit::order_staging_load(UnitCommand& cmd, SimContext& ctx) {
     const u32 order_id = cmd.command_id;
-    const auto gone = [&] { return destroyed() || !in_registry(); };
+    const auto gone = [&] { return order_step_ended(); };
     if (pickup_phase_ == PickupPhase::None) {
         set_unit_state("TransportLoading", true);
         call_lua_method(ctx.L, "OnStartTransportLoading");
@@ -560,7 +568,7 @@ OrderStep Unit::order_staging_load(UnitCommand& cmd, SimContext& ctx) {
 OrderStep Unit::order_call_staging(UnitCommand& cmd, SimContext& ctx) {
     auto& registry = ctx.registry;
     const u32 order_id = cmd.command_id;
-    const auto gone = [&] { return destroyed() || !in_registry(); };
+    const auto gone = [&] { return order_step_ended(); };
     const auto finish = [&] {
         set_unit_state("TransportLoading", false);
         set_unit_state("LandingOnPlatform", false);

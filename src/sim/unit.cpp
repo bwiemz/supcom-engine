@@ -1255,7 +1255,7 @@ bool Unit::end_gone_attack(lua_State* L) {
     attack_task_ = false;
     attack_task_order_ = 0;
     stop_attacker(L);
-    return !destroyed() && in_registry();
+    return !order_step_ended();
 }
 
 bool Unit::end_gone_loading(SimContext& ctx) {
@@ -1269,7 +1269,7 @@ bool Unit::end_gone_loading(SimContext& ctx) {
         !(reverse && head->target_id != entity_id()) &&
         !(assist && head->assist_phase == AssistPhase::Loading)) {
         finish_pickup(false, ctx.L);
-        if (destroyed() || !in_registry()) {
+        if (order_step_ended()) {
             return false;
         }
         head = command_queue_.empty() ? nullptr : &command_queue_.front(); // scripts ran
@@ -1280,7 +1280,7 @@ bool Unit::end_gone_loading(SimContext& ctx) {
           head->target_id == entity_id()) &&
         !(head && head->type == CommandType::AssistMove && head->assigned_id)) {
         abandon_beam_up(ctx.terrain, ctx.L);
-        if (destroyed() || !in_registry()) {
+        if (order_step_ended()) {
             return false;
         }
     }
@@ -1310,7 +1310,7 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
     // A teleport or an OverCharge whose order was taken away unfinished.
     if (teleporting_ || overcharge_armed_) {
         settle_interrupted_orders(ctx.L);
-        if (destroyed() || !in_registry()) {
+        if (order_step_ended()) {
             return false;
         }
     }
@@ -1334,7 +1334,7 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
         !(head && head->type == CommandType::AssistMove &&
           head->assist_phase != AssistPhase::Start)) {
         end_assist_move(ctx);
-        if (destroyed() || !in_registry()) {
+        if (order_step_ended()) {
             return false;
         }
         head = command_queue_.empty() ? nullptr : &command_queue_.front(); // scripts ran
@@ -1350,7 +1350,7 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
     if (has_script_task() &&
         !(head && head->type == CommandType::Script && head->task_serial == script_task_serial())) {
         end_script_task(ctx.L);
-        if (destroyed() || !in_registry()) {
+        if (order_step_ended()) {
             return false;
         }
         head = command_queue_.empty() ? nullptr : &command_queue_.front(); // scripts ran
@@ -1362,7 +1362,7 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
         !(head && head->type == CommandType::TransportReverseLoad &&
           head->target_id != entity_id())) {
         end_retrieve(false, ctx);
-        if (destroyed() || !in_registry()) {
+        if (order_step_ended()) {
             return false;
         }
         head = command_queue_.empty() ? nullptr : &command_queue_.front(); // scripts ran
@@ -1393,7 +1393,7 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
          (structure_cold_ && !structure_cold_->assist_pending_bp.empty())) &&
         !(head && head->type == CommandType::Guard)) {
         end_guard_build(ctx.registry, ctx.L);
-        if (destroyed() || !in_registry()) {
+        if (order_step_ended()) {
             return false;
         }
         head = command_queue_.empty() ? nullptr : &command_queue_.front(); // scripts ran
@@ -1406,7 +1406,7 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
     if (build_target_id_ && build_released_with_order_ &&
         !(head && head->command_id == build_command_id_)) {
         release_build(ctx.L, ctx.registry);
-        if (destroyed() || !in_registry()) {
+        if (order_step_ended()) {
             return false;
         }
         head = command_queue_.empty() ? nullptr : &command_queue_.front(); // scripts ran
@@ -1416,7 +1416,7 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
                    head->type == CommandType::Patrol || head->type == CommandType::AggressiveMove ||
                    (head->type == CommandType::BuildMobile && head->clearing_prop_id)))) {
         stop_reclaiming(ctx.L, &ctx.registry);
-        if (destroyed() || !in_registry()) {
+        if (order_step_ended()) {
             return false;
         }
         head = command_queue_.empty() ? nullptr : &command_queue_.front(); // scripts ran
@@ -1427,14 +1427,14 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
     if (is_repairing() &&
         !(head && (head->type == CommandType::Repair || head->type == CommandType::Guard))) {
         stop_repairing(ctx.L, ctx.registry);
-        if (destroyed() || !in_registry()) {
+        if (order_step_ended()) {
             return false;
         }
         head = command_queue_.empty() ? nullptr : &command_queue_.front(); // scripts ran
     }
     if (is_capturing() && !(head && head->type == CommandType::Capture)) {
         stop_capturing(ctx.L, ctx.registry);
-        if (destroyed() || !in_registry()) {
+        if (order_step_ended()) {
             return false;
         }
     }
@@ -1493,13 +1493,17 @@ void Unit::end_gone_orders(SimContext& ctx) {
 void Unit::tick_commands(f64 dt, SimContext& ctx) {
     nav_requested_ = false;
     if (air_flight_) air_flight_->course = {};
-    if (destroyed()) {
-        return;
-    }
     if (dying_) {
-        end_script_task(ctx.L);
+        if (!destroyed()) {
+            end_script_task(ctx.L);
+        }
         return;
     }
+    destroyed_before_orders_ = destroyed();
+    struct OrdersEnd {
+        bool& destroyed_before;
+        ~OrdersEnd() { destroyed_before = false; }
+    } orders_end{destroyed_before_orders_};
     // Single-branch idle fast path: structures and idle combat units with empty queues and no
     // active order/transport/builder/manual-fire state exit in O(1).
     static constexpr u64 kIdleGoneStateMask =
@@ -1561,7 +1565,7 @@ void Unit::tick_commands(f64 dt, SimContext& ctx) {
         !parent_entity_id() &&
         (layer_.kind() == UnitLayer::Land || layer_.kind() == UnitLayer::Water)) {
         take_off(ctx);
-        if (destroyed() || !in_registry()) {
+        if (order_step_ended()) {
             return;
         }
     }
@@ -1587,12 +1591,12 @@ void Unit::tick_commands(f64 dt, SimContext& ctx) {
         keep_stepping_aside();
         for (auto& weapon : weapons_) {
             if (!weapon->manual_fire) continue;
-            if (destroyed() || !in_registry() || dying_) {
+            if (order_step_ended() || dying_) {
                 return;
             }
             weapon->fire_at_order(*this, registry, ctx.L, ctx.sim);
         }
-        if (destroyed() || !in_registry()) {
+        if (order_step_ended()) {
             return;
         }
     }
@@ -2532,7 +2536,7 @@ bool Unit::progress_build(f64 dt, EntityRegistry& registry, lua_State* L,
         // A helper with no build rate isn't paused: Moho's UpdateWorkProgress runs on with
         // nothing consumed, and so still looks at the build
         report_build_progress(L, registry, target->entity_id());
-        return !destroyed() && in_registry();
+        return !order_step_ended();
     }
 
     if (bt <= 0 || build_rate_ <= 0) {
@@ -2545,7 +2549,9 @@ bool Unit::progress_build(f64 dt, EntityRegistry& registry, lua_State* L,
     work_progress_ = target->fraction_complete();
     const EntityId target_id = target->entity_id();
     report_build_progress(L, registry, target_id);
-    if (destroyed() || !in_registry()) return false;
+    if (order_step_ended()) {
+        return false;
+    }
     target = registry.find(target_id);
     if (!target || target->destroyed()) {
         fail_build(registry, L);
@@ -2835,7 +2841,7 @@ void Unit::seen_while_paused(lua_State* L, f32 fraction) {
 void Unit::release_build(lua_State* L, EntityRegistry& registry) {
     const bool mobile = build_order() == "MobileBuild";
     stop_assisting(L, &registry);
-    if (mobile && !destroyed()) {
+    if (mobile && !order_step_ended()) {
         call_lua_method(L, "OnFailedToBuild");
     }
 }
@@ -3121,7 +3127,7 @@ bool Unit::progress_reclaim_assist(f64 dt, EntityRegistry& registry, lua_State* 
             // unit is its focus each tick it wears it down.
             const EntityId target_id = reclaim_target_id_;
             notify_focus_assigned(L);
-            if (destroyed() || !in_registry() || reclaim_target_id_ != target_id) {
+            if (order_step_ended() || reclaim_target_id_ != target_id) {
                 return true;
             }
             target = registry.find(target_id);
@@ -3581,7 +3587,9 @@ bool Unit::start_capture(const UnitCommand& cmd, EntityRegistry& registry, lua_S
     }
     const std::optional<CaptureCosts> costs =
         capture_costs(L, *this, static_cast<const Unit&>(*target), registry);
-    if (destroyed() || !in_registry()) return false;
+    if (order_step_ended()) {
+        return false;
+    }
     if (!costs) {
         spdlog::warn("Failed to get valid capture costs from the target");
         return false;
@@ -3620,9 +3628,7 @@ bool Unit::start_capture(const UnitCommand& cmd, EntityRegistry& registry, lua_S
 
     // DoCallback(true): the target hears OnStartBeingCaptured, then the
     // captor OnStartCapture (each script may end the capture, or the unit)
-    const auto going = [&] {
-        return !destroyed() && in_registry() && capture_target_id_ == target_id;
-    };
+    const auto going = [&] { return !order_step_ended() && capture_target_id_ == target_id; };
     if (!going()) return false;
     target = registry.find(target_id);
     if (target && target->is_unit()) {
@@ -5347,7 +5353,9 @@ void Unit::take_off(SimContext& ctx) {
     }
     if (ctx.sim) free_landing_reservation(*ctx.sim);
     set_layer_with_callback("Air", ctx.L);
-    if (destroyed() || !in_registry()) return;
+    if (order_step_ended()) {
+        return;
+    }
     current_altitude_ = 0;
     set_unit_state("MovingDown", false);
     set_unit_state("MovingUp", true);
@@ -6920,7 +6928,7 @@ void Unit::stop_silo_build() {
 
 void Unit::run_stop(lua_State* L) {
     stop_attacker(L);
-    if (destroyed() || dying_) {
+    if (order_step_ended() || dying_) {
         return;
     }
     if (std::none_of(weapons_.begin(), weapons_.end(),
@@ -6930,7 +6938,7 @@ void Unit::run_stop(lua_State* L) {
     if (auto_mode_) {
         auto_mode_ = false;
         call_lua_method(L, "OnAutoModeOff");
-        if (destroyed()) {
+        if (order_step_ended()) {
             return;
         }
     }
@@ -6988,7 +6996,9 @@ void Unit::settle_interrupted_orders(lua_State* L) {
     if (teleporting_ && !(head && head->type == CommandType::Teleport && head->started)) {
         teleporting_ = false;
         call_lua_method(L, "OnFailedTeleport");
-        if (destroyed() || !in_registry()) return;
+        if (order_step_ended()) {
+            return;
+        }
         head = command_queue_.empty() ? nullptr : &command_queue_.front();
     }
     if (overcharge_armed_ &&

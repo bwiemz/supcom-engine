@@ -4265,10 +4265,10 @@ void SimState::tick_unit_orders() {
             u32 respec_count = 0;
             u32 quiet_since_mutation = 0;
             entity_registry_.for_each_unit_including_new([&](Entity& e) {
-                if (e.destroyed()) return;
                 const u64 epoch_before = target_world_epoch_;
                 auto* unit = static_cast<Unit*>(&e);
                 const bool was_repairing = unit->is_repairing();
+                const bool was_destroyed = unit->destroyed();
                 const u64 seq = unit->registry_seq();
                 while (elig_cursor < eligible.size() && eligible[elig_cursor].seq < seq) {
                     ++elig_cursor;
@@ -4311,10 +4311,11 @@ void SimState::tick_unit_orders() {
                 } else {
                     unit->tick_commands(SECONDS_PER_TICK, ctx);
                 }
-                if (!unit->destroyed() && (was_repairing || unit->is_repairing())) {
+                const bool ended = unit->destroyed() && !was_destroyed;
+                if (!ended && (was_repairing || unit->is_repairing())) {
                     ++order_work_epoch_;
                 }
-                if (!unit->destroyed() && unit->has_reclaim_activity()) {
+                if (!ended && unit->has_reclaim_activity()) {
                     unit->bank_reclaim(get_army(unit->army()));
                 }
                 if (target_world_epoch_ != epoch_before) {
@@ -4329,12 +4330,11 @@ void SimState::tick_unit_orders() {
 
     // CTaskStage::UserFrame runs its list to the end: a unit made during the stage runs in it too.
     entity_registry_.for_each_unit_including_new([&](Entity& e) {
-        if (e.destroyed()) {
-            return;
-        }
         auto* unit = static_cast<Unit*>(&e);
+        const bool was_destroyed = unit->destroyed();
         unit->tick_commands(SECONDS_PER_TICK, ctx);
-        if (!unit->destroyed() && unit->has_reclaim_activity()) {
+        const bool ended = unit->destroyed() && !was_destroyed;
+        if (!ended && unit->has_reclaim_activity()) {
             unit->bank_reclaim(get_army(unit->army()));
         }
     });
