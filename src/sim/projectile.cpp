@@ -479,10 +479,6 @@ void Projectile::update(f64 dt, EntityRegistry& registry, lua_State* L, const ma
                         u32 tick, const LineColliderGrid* line_grid,
                         const ProjectileSpeculativeStep* spec, u64 cur_proj_epoch,
                         bool spec_delta_verified) {
-    // Destroyed projectiles awaiting end-of-tick cleanup (including tracking shots
-    // destroyed before OnCreate for lacking a live target) must not step or fire
-    // water/impact callbacks.
-    if (destroyed()) return;
     // Moho's MotionTick: a hit its last step found impacts now, in place of a step. Its Impact
     // (0x0069DEC0) only clears the impact after OnImpact: a shot its script spares steps on from
     // where it struck the next tick, as any other.
@@ -863,7 +859,6 @@ std::optional<Projectile::PathImpact> Projectile::collide(const Vector3& from,
             }
         }
         const auto change_layer = [&] {
-            if (destroyed()) return false;
             in_water = crossing == Crossing::Enter;
             if (SimState* s = sim_state()) {
                 s->note_proj_collider_changed(*this);
