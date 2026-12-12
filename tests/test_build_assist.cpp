@@ -46,6 +46,16 @@ int is_repairing(lua_State* L) {
     return 1;
 }
 
+int destroy_unit(lua_State* L) {
+    auto* sim = static_cast<SimState*>(lua_touserdata(L, lua_upvalueindex(1)));
+    lua_pushstring(L, "_c_object");
+    lua_rawget(L, 1);
+    auto* unit = static_cast<osc::sim::Entity*>(lua_touserdata(L, -1));
+    lua_pop(L, 1);
+    sim->entity_registry().destroy(*unit);
+    return 0;
+}
+
 struct AssistSim {
     lua_State* L = lua_open();
     SimState sim{L, nullptr};
@@ -105,7 +115,7 @@ struct AssistSim {
         e.set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
     }
 
-    Unit* engineer(const char* name, osc::f32 x, bool engineer_category = true) {
+    Unit* engineer(const char* name, osc::f32 x, bool engineer_category = true, bool arm = true) {
         auto u = std::make_unique<Unit>();
         u->set_position({x, 0.0f, 20.0f});
         u->set_build_rate(10.0f);
@@ -114,10 +124,12 @@ struct AssistSim {
         if (engineer_category) {
             u->add_category("ENGINEER");
         }
-        auto arm = std::make_unique<AimManipulator>();
-        arm->set_builder_arm(true);
-        u->add_manipulator(std::move(arm));
-        u->set_builder_on_target(false);
+        if (arm) {
+            auto aim = std::make_unique<AimManipulator>();
+            aim->set_builder_arm(true);
+            u->add_manipulator(std::move(aim));
+            u->set_builder_on_target(false);
+        }
         Unit* raw = u.get();
         sim.entity_registry().register_entity(std::move(u));
         bind(*raw, name);
@@ -147,6 +159,29 @@ struct AssistSim {
         )";
         REQUIRE(luaL_loadbuffer(L, code.c_str(), code.size(), "rec") == 0);
         REQUIRE(lua_pcall(L, 0, 0, 0) == 0);
+    }
+
+    void destroys_on_stop_build(const Unit& builder, const Unit& bot) {
+        lua_pushlightuserdata(L, &sim);
+        lua_pushcclosure(L, destroy_unit, 1);
+        lua_setglobal(L, "DestroyUnit");
+        const std::string code = R"(
+            local stop = Builder.OnStopBuild
+            Builder.OnStopBuild = function(self, unit)
+                stop(self, unit)
+                if self.bot then
+                    table.insert(log, self.name .. ' destroys ' .. self.bot.name)
+                    DestroyUnit(self.bot)
+                end
+            end
+        )";
+        REQUIRE(luaL_loadbuffer(L, code.c_str(), code.size(), "bots") == 0);
+        REQUIRE(lua_pcall(L, 0, 0, 0) == 0);
+        lua_rawgeti(L, LUA_REGISTRYINDEX, builder.lua_table_ref());
+        lua_pushstring(L, "bot");
+        lua_rawgeti(L, LUA_REGISTRYINDEX, bot.lua_table_ref());
+        lua_rawset(L, -3);
+        lua_pop(L, 1);
     }
 
     std::string log() {
@@ -1152,4 +1187,78 @@ TEST_CASE("A repair of an enhancing unit adds to its WorkProgress at the repaire
     w.sim.tick();
     CHECK_FALSE(eng->is_repairing());
     CHECK(eng->command_queue().empty());
+}
+
+TEST_CASE("A build bot its builder's script destroys as the build is done ends its help in its own "
+          "step that tick",
+          "[build][assist][guard]") {
+    AssistSim w;
+    Unit* eng = w.engineer("eng", 16.0f);
+    Unit* bot = w.engineer("bot", 14.0f);
+    bot->set_build_rate(0.0f);
+    w.destroys_on_stop_build(*eng, *bot);
+    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
+    bot->push_command(order(CommandType::Guard, *w.site, 2), true);
+    tick_until([&] { w.sim.tick(); }, "the bot takes up the build", 40,
+               [&] { return bot->is_building(); });
+    w.log();
+    w.site->set_fraction_complete(0.995f);
+    w.sim.tick();
+    REQUIRE_FALSE(w.site->is_being_built());
+    CHECK(w.log() == "eng stop,eng destroys bot,bot stop");
+}
+
+TEST_CASE("A build bot its builder's script destroys as the builder leaves its build still keeps "
+          "the build from decaying that tick",
+          "[build][assist][guard]") {
+    AssistSim w;
+    Unit* eng = w.engineer("eng", 16.0f);
+    Unit* bot = w.engineer("bot", 14.0f);
+    bot->set_build_rate(0.0f);
+    w.destroys_on_stop_build(*eng, *bot);
+    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
+    bot->push_command(order(CommandType::Guard, *w.site, 2), true);
+    tick_until([&] { w.sim.tick(); }, "the bot takes up the build", 40,
+               [&] { return bot->is_building(); });
+    UnitCommand move;
+    move.type = CommandType::Move;
+    move.target_pos = {40.0f, 0.0f, 20.0f};
+    move.command_id = 3;
+    eng->push_command(move, true);
+    w.sim.tick();
+    REQUIRE_FALSE(eng->is_building());
+    REQUIRE(w.log().find("eng destroys bot") != std::string::npos);
+    CHECK(w.site->creation_tick() == w.sim.tick_count());
+}
+
+TEST_CASE("A guard's help with a build that is done ends in that step, though its ward begins "
+          "another build at once",
+          "[build][assist][guard]") {
+    AssistSim w;
+    auto next = std::make_unique<Unit>();
+    next->set_unit_id("site");
+    next->set_position({24.0f, 0.0f, 20.0f});
+    next->set_max_health(100.0f);
+    next->set_health(10.0f);
+    next->set_fraction_complete(0.1f);
+    next->set_is_being_built(true);
+    Unit* site2 = next.get();
+    w.sim.entity_registry().register_entity(std::move(next));
+    w.bind(*site2, nullptr);
+    Unit* eng = w.engineer("eng", 16.0f, true, false);
+    Unit* bot = w.engineer("bot", 14.0f);
+    bot->set_build_rate(0.0f);
+    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
+    eng->push_command(order(CommandType::Repair, *site2, 2), false);
+    bot->push_command(order(CommandType::Guard, *eng, 3), true);
+    tick_until([&] { w.sim.tick(); }, "the bot takes up the build", 40,
+               [&] { return bot->build_target_id() == w.site->entity_id(); });
+    w.log();
+    w.site->set_fraction_complete(0.995f);
+    w.sim.tick();
+    REQUIRE_FALSE(w.site->is_being_built());
+    REQUIRE(eng->build_target_id() == site2->entity_id());
+    CHECK_FALSE(bot->is_building());
+    CHECK_FALSE(bot->has_unit_state("Repairing"));
+    CHECK(w.log().find("bot stop") != std::string::npos);
 }

@@ -1118,6 +1118,11 @@ public:
         const UnitCommand* guard = guard_order();
         return guard ? guard->target_id : EntityId();
     }
+    /// A script it ran in its order step destroyed it, or it is gone. One destroyed before its
+    /// step still takes it: Moho's Entity::Destroy only queues it, its command thread runs on.
+    bool order_step_ended() const {
+        return !in_registry() || (destroyed() && !destroyed_before_orders_);
+    }
     /// The Guard it is carrying out: the head order, or the one beneath a
     /// fight it broke off for (null: it guards nothing).
     const UnitCommand* guard_order() const {
@@ -3701,6 +3706,7 @@ private:
     bool overcharge_armed_ = false;
     bool attack_task_ = false;
     bool nav_requested_ = false;
+    bool destroyed_before_orders_ = false;
     bool stepping_aside_ = false;
     bool drove_ = false;
     bool jostled_ = false;

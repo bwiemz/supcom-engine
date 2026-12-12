@@ -87,7 +87,9 @@ void Unit::add_to_storage(Unit& unit, EntityRegistry& registry, lua_State* L) {
     // untouchable), then it rides at the carrier's centre.
     const EntityId id = unit.entity_id();
     unit.call_lua_method_with_entity(L, "OnAddToStorage", this);
-    if (!live_unit(registry, id) || destroyed()) return;
+    if (!live_unit(registry, id) || order_step_ended()) {
+        return;
+    }
     clear_storage_reservation(id); // landed (M206s)
     unit.transport_id_ = entity_id();
     unit.set_unit_state("Attached", true);
@@ -183,7 +185,9 @@ OrderStep Unit::order_carrier_launch(UnitCommand& cmd, SimContext& ctx) {
         const UnitCommand* head = &cmd;
         if (Unit* u = live_unit(registry, id); u && is_stored_unit(id))
             remove_from_storage(*u, registry, ctx.L, ctx.terrain);
-        if (destroyed() || !in_registry()) return OrderStep::Gone;
+        if (order_step_ended()) {
+            return OrderStep::Gone;
+        }
         if (command_queue_.empty() || &command_queue_.front() != head) return OrderStep::Next;
     }
     if (!cmd.launch_queue.empty()) return OrderStep::Hold;
@@ -198,7 +202,9 @@ OrderStep Unit::order_carrier_retrieve(UnitCommand& cmd, SimContext& ctx) {
     const u32 order_id = cmd.command_id;
     const auto ends = [&](bool complete) {
         end_retrieve(complete, ctx);
-        if (destroyed() || !in_registry()) return OrderStep::Gone;
+        if (order_step_ended()) {
+            return OrderStep::Gone;
+        }
         if (!command_queue_.empty() && &command_queue_.front() == &cmd &&
             command_queue_.front().command_id == order_id)
             command_queue_.pop_front();
@@ -225,7 +231,9 @@ OrderStep Unit::order_carrier_retrieve(UnitCommand& cmd, SimContext& ctx) {
                 rids.push_back(u.entity_id());
         });
         call_lua_method(ctx.L, "OnStartTransportLoading");
-        if (destroyed() || !in_registry()) return OrderStep::Gone;
+        if (order_step_ended()) {
+            return OrderStep::Gone;
+        }
         if (command_queue_.empty() || &command_queue_.front() != &cmd) return OrderStep::Next;
         set_unit_state("TransportLoading", true);
         retrieve_phase_ = RetrievePhase::Gather;
@@ -248,7 +256,9 @@ OrderStep Unit::order_carrier_retrieve(UnitCommand& cmd, SimContext& ctx) {
         }
         if (motion_type_ == "RULEUMT_SurfacingSub" && layer_ == "Sub") {
             start_surfacing(ctx.L);
-            if (destroyed() || !in_registry()) return OrderStep::Gone;
+            if (order_step_ended()) {
+                return OrderStep::Gone;
+            }
             retrieve_phase_ = RetrievePhase::Surface;
             return OrderStep::Hold;
         }
@@ -290,7 +300,9 @@ void Unit::end_retrieve(bool complete, SimContext& ctx) {
                                            ? std::exchange(transport_cold_->retrieve_ids, {})
                                            : std::vector<EntityId>{};
     call_lua_method(ctx.L, "OnStopTransportLoading");
-    if (destroyed() || !in_registry()) return;
+    if (order_step_ended()) {
+        return;
+    }
     reset_storage_reservation();
     set_unit_state("TransportLoading", false);
     if (complete) return;
