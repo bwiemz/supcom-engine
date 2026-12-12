@@ -33,9 +33,10 @@ public:
     /// times across and down by `kernel_scale`.
     void record(VkCommandBuffer cmd, f32 copy_scale, f32 add, f32 kernel_scale,
                 int blur_count) const;
-    /// The scene onto the frame, with the bloom added when `with_bloom`, in
-    /// the frame's pass (its viewport set). Nothing without its pipeline.
-    void composite(VkCommandBuffer cmd, bool with_bloom) const;
+    /// The scene onto the frame, with the bloom added when `with_bloom` and
+    /// FXAA edge smoothing when `with_fxaa`, in the frame's pass (its viewport
+    /// set). Nothing without its pipeline.
+    void composite(VkCommandBuffer cmd, bool with_bloom, bool with_fxaa = false) const;
 
 private:
     VkDevice device_ = VK_NULL_HANDLE;
