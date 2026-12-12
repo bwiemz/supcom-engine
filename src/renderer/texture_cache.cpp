@@ -242,6 +242,38 @@ VkDescriptorSet TextureCache::allocate_and_write_descriptor(VkImageView view) {
     return ds;
 }
 
+void TextureCache::set_sampler(VkSampler sampler) {
+    sampler_ = sampler;
+    if (!device_ || !sampler_) return;
+
+    auto rewrite = [&](VkDescriptorSet ds, VkImageView view) {
+        if (!ds || !view) return;
+        VkDescriptorImageInfo img_info{};
+        img_info.sampler = sampler_;
+        img_info.imageView = view;
+        img_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+        VkWriteDescriptorSet write{};
+        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        write.dstSet = ds;
+        write.dstBinding = 0;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        write.pImageInfo = &img_info;
+        vkc::update_descriptor_sets(device_, 1, &write, 0, nullptr);
+    };
+
+    rewrite(fallback_.descriptor_set, fallback_.image.view);
+    rewrite(specteam_fallback_.descriptor_set, specteam_fallback_.image.view);
+    rewrite(normal_fallback_.descriptor_set, normal_fallback_.image.view);
+    for (const auto& [path, gpu] : cache_) {
+        if (gpu) rewrite(gpu->descriptor_set, gpu->image.view);
+    }
+    for (const auto& [ds, view] : external_descriptors_) {
+        rewrite(ds, view);
+    }
+}
+
 const GPUTexture* TextureCache::get_raw(const std::string& key,
                                         const std::vector<char>& raw_dds) {
     if (device_ == VK_NULL_HANDLE) return nullptr;
@@ -550,6 +582,7 @@ void TextureCache::destroy(VkDevice device, VmaAllocator allocator) {
             vmaDestroyImage(allocator, gpu->image.image, gpu->image.allocation);
     }
     cache_.clear();
+    external_descriptors_.clear();
     failed_.clear();
     ++epoch_;
     for (auto& [path, cube] : cubes_) {

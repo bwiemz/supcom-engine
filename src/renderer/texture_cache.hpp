@@ -80,8 +80,16 @@ public:
     /// sampler, for a texture made elsewhere (a movie's). It stays in the
     /// cache's pool until the cache is destroyed.
     VkDescriptorSet make_descriptor(VkImageView view) {
-        return allocate_and_write_descriptor(view);
+        VkDescriptorSet ds = allocate_and_write_descriptor(view);
+        if (ds && view) {
+            external_descriptors_.push_back({ds, view});
+        }
+        return ds;
     }
+
+    /// Replace the sampler used by all cached and future texture descriptor sets.
+    /// Caller must ensure the device is idle before updating live descriptors.
+    void set_sampler(VkSampler sampler);
 
     /// Descriptor set for the 1x1 white fallback texture.
     VkDescriptorSet fallback_descriptor() const { return fallback_.descriptor_set; }
@@ -155,6 +163,7 @@ private:
     bool create_descriptor_pool();
     VkDescriptorSetLayout ds_layout_ = VK_NULL_HANDLE;
     VkSampler sampler_ = VK_NULL_HANDLE;
+    std::vector<std::pair<VkDescriptorSet, VkImageView>> external_descriptors_;
 
     VkDevice device_ = VK_NULL_HANDLE;
     VmaAllocator allocator_ = VK_NULL_HANDLE;

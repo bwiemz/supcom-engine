@@ -411,6 +411,11 @@ bool Renderer::create_logical_device(const vkb::Instance& vkb_inst) {
     physical_device_ = vkb_phys.physical_device;
     spdlog::info("Vulkan GPU: {}", vkb_phys.name);
     device_name_ = vkb_phys.name;
+    VkPhysicalDeviceProperties phys_props{};
+    vkGetPhysicalDeviceProperties(physical_device_, &phys_props);
+    max_anisotropy_ = std::max(1.0f, phys_props.limits.maxSamplerAnisotropy);
+    max_mip_lod_bias_ = std::max(0.0f, phys_props.limits.maxSamplerLodBias);
+    max_image_dim_ = std::max(1024u, phys_props.limits.maxImageDimension2D);
 
     // Pipeline statistics, where the device has them: the render benchmark's
     // primitive and shader counts (M223b).
@@ -542,7 +547,10 @@ void Renderer::create_descriptor_layouts() {
 }
 
 void Renderer::create_samplers() {
-    // Texture sampler (trilinear, anisotropic, repeat wrap)
+    // 3D world texture sampler (trilinear, configurable anisotropy & mip bias, repeat wrap)
+    const f32 aniso = std::clamp(video_options_.anisotropy, 1.0f, max_anisotropy_);
+    const f32 max_bias = std::min(2.0f, max_mip_lod_bias_);
+    const f32 mip_bias = std::clamp(video_options_.mip_lod_bias, -max_bias, max_bias);
     VkSamplerCreateInfo sampler_ci{};
     sampler_ci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
     sampler_ci.magFilter = VK_FILTER_LINEAR;
@@ -551,10 +559,21 @@ void Renderer::create_samplers() {
     sampler_ci.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     sampler_ci.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     sampler_ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-    sampler_ci.anisotropyEnable = VK_TRUE;
-    sampler_ci.maxAnisotropy = 8.0f;
+    sampler_ci.mipLodBias = mip_bias;
+    sampler_ci.anisotropyEnable = aniso > 1.0f ? VK_TRUE : VK_FALSE;
+    sampler_ci.maxAnisotropy = aniso;
     sampler_ci.maxLod = 16.0f;
     VK_CHECK(vkCreateSampler(device_, &sampler_ci, nullptr, &texture_sampler_));
+    active_anisotropy_ = aniso;
+    active_mip_lod_bias_ = mip_bias;
+
+    // UI/bloom/cubemap sampler: unbiased trilinear repeat so UI fonts and post-process
+    // targets stay crisp and immune to 3D mip LOD bias changes.
+    sampler_ci.mipLodBias = 0.0f;
+    sampler_ci.anisotropyEnable = max_anisotropy_ > 1.0f ? VK_TRUE : VK_FALSE;
+    sampler_ci.maxAnisotropy = std::min(8.0f, max_anisotropy_);
+    VK_CHECK(vkCreateSampler(device_, &sampler_ci, nullptr, &ui_sampler_));
+
     // FA's lookup textures clamp (mesh.fx anisotropicSampler, insectSampler)
     sampler_ci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     sampler_ci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -841,7 +860,7 @@ void Renderer::create_framebuffers() {
 
 void Renderer::create_shadow_resources() {
     // Moho's shadow map (M210c): its targets, passes and blur.
-    shadow_map_.create(device_, allocator_, SHADOW_MAP_SIZE, texture_ds_layout_);
+    shadow_map_.create(device_, allocator_, effective_shadow_map_size(), texture_ds_layout_);
 
     // --- Light UBO (LightUboData, persistently mapped, per-frame for FIF safety) ---
     static_assert(sizeof(LightUboData) == 160, "LightUBO is std140: a mat4 and six vec4s");
@@ -914,48 +933,220 @@ void Renderer::create_shadow_resources() {
             alloc_info.descriptorSetCount = 1;
             alloc_info.pSetLayouts = &shadow_ds_layout_;
             VK_CHECK(vkAllocateDescriptorSets(device_, &alloc_info, &shadow_ds_[i]));
-
-            VkDescriptorImageInfo img_info{};
-            img_info.sampler = shadow_map_.point_sampler();
-            img_info.imageView = shadow_map_.map_view();
-            img_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            VkDescriptorImageInfo pcf_info = img_info;
-            pcf_info.sampler = shadow_map_.linear_sampler();
-            VkDescriptorImageInfo mask_info = pcf_info;
-            mask_info.imageView = shadow_map_.mask_view();
-
-            VkDescriptorBufferInfo buf_info{};
-            buf_info.buffer = light_ubo_[i].buffer;
-            buf_info.offset = 0;
-            buf_info.range = sizeof(LightUboData);
-
-            std::array<VkWriteDescriptorSet, 4> writes{};
-            writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[0].dstSet = shadow_ds_[i];
-            writes[0].dstBinding = 0;
-            writes[0].descriptorCount = 1;
-            writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            writes[0].pImageInfo = &img_info;
-
-            writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[1].dstSet = shadow_ds_[i];
-            writes[1].dstBinding = 1;
-            writes[1].descriptorCount = 1;
-            writes[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-            writes[1].pBufferInfo = &buf_info;
-            writes[2] = writes[0];
-            writes[2].dstBinding = 7;
-            writes[2].pImageInfo = &pcf_info;
-            writes[3] = writes[0];
-            writes[3].dstBinding = 8;
-            writes[3].pImageInfo = &mask_info;
-
-            vkc::update_descriptor_sets(device_, static_cast<u32>(writes.size()), writes.data(), 0,
-                                        nullptr);
         }
+        update_shadow_descriptors();
     }
 
     spdlog::info("Shadow resources created (the map, the light UBO, the lit shaders' sets)");
+}
+
+void Renderer::update_shadow_descriptors() {
+    if (!shadow_map_.ready()) return;
+    for (u32 i = 0; i < FRAMES_IN_FLIGHT; ++i) {
+        if (!shadow_ds_[i] || !light_ubo_[i].buffer) continue;
+        VkDescriptorImageInfo img_info{};
+        img_info.sampler = shadow_map_.point_sampler();
+        img_info.imageView = shadow_map_.map_view();
+        img_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        VkDescriptorImageInfo pcf_info = img_info;
+        pcf_info.sampler = shadow_map_.linear_sampler();
+        VkDescriptorImageInfo mask_info = pcf_info;
+        mask_info.imageView = shadow_map_.mask_view();
+
+        VkDescriptorBufferInfo buf_info{};
+        buf_info.buffer = light_ubo_[i].buffer;
+        buf_info.offset = 0;
+        buf_info.range = sizeof(LightUboData);
+
+        std::array<VkWriteDescriptorSet, 4> writes{};
+        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[0].dstSet = shadow_ds_[i];
+        writes[0].dstBinding = 0;
+        writes[0].descriptorCount = 1;
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[0].pImageInfo = &img_info;
+
+        writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[1].dstSet = shadow_ds_[i];
+        writes[1].dstBinding = 1;
+        writes[1].descriptorCount = 1;
+        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        writes[1].pBufferInfo = &buf_info;
+        writes[2] = writes[0];
+        writes[2].dstBinding = 7;
+        writes[2].pImageInfo = &pcf_info;
+        writes[3] = writes[0];
+        writes[3].dstBinding = 8;
+        writes[3].pImageInfo = &mask_info;
+
+        vkc::update_descriptor_sets(device_, static_cast<u32>(writes.size()), writes.data(), 0,
+                                    nullptr);
+    }
+}
+
+u32 Renderer::sanitize_shadow_map_size(u32 requested, u32 max_dim) {
+    const u32 hi = std::min(4096u, std::max(512u, max_dim));
+    const u32 clamped = std::clamp(requested, 512u, hi);
+    u32 best = 512u;
+    for (u32 cand = 512u; cand <= hi; cand *= 2u) {
+        if (std::abs(static_cast<i64>(cand) - static_cast<i64>(clamped)) <=
+            std::abs(static_cast<i64>(best) - static_cast<i64>(clamped))) {
+            best = cand;
+        }
+        if (cand > hi / 2u) break;
+    }
+    return best;
+}
+
+void Renderer::apply_ultra_visuals_preset(VideoOptions& opts, bool enable, f32 max_anisotropy,
+                                          u32 max_image_dim) {
+    if (enable) {
+        opts.ultra_visuals = true;
+        opts.graphics_fidelity = kFidelitySupported;
+        opts.shadow_fidelity = kShadowFidelitySupported;
+        opts.shadow_blur = true;
+        opts.shadow_map_size =
+            sanitize_shadow_map_size(max_image_dim >= 4096u ? 4096u : 2048u, max_image_dim);
+        opts.shadow_lod = 650.0f;
+        opts.shadow_coeff = 4.0f;
+        opts.shadow_bias = 0.003f;
+        opts.anisotropy = std::clamp(16.0f, 1.0f, std::max(1.0f, max_anisotropy));
+        opts.mip_lod_bias = -0.5f;
+        opts.lod_scale = 2.5f;
+        opts.vfx_lod_scale = 2.5f;
+        opts.fxaa = true;
+    } else {
+        opts.ultra_visuals = false;
+        opts.shadow_fidelity = 3;
+        opts.shadow_map_size = kShadowSize;
+        opts.shadow_lod = kShadowLod;
+        opts.shadow_coeff = kShadowCoeff;
+        opts.shadow_bias = kShadowBias;
+        opts.anisotropy = std::clamp(8.0f, 1.0f, std::max(1.0f, max_anisotropy));
+        opts.mip_lod_bias = 0.0f;
+        opts.lod_scale = 1.0f;
+        opts.vfx_lod_scale = 1.0f;
+        opts.fxaa = false;
+    }
+}
+
+void Renderer::set_ultra_visuals(bool enable) {
+    apply_ultra_visuals_preset(video_options_, enable, max_anisotropy_, max_image_dim_);
+}
+
+f32 Renderer::effective_lod_metric_scale() const {
+    const f32 cam_scale = std::clamp(video_options_.camera_lod_scale, 0.1f, 4.0f);
+    const f32 ren_scale = std::clamp(video_options_.lod_scale, 0.25f, 8.0f);
+    return std::clamp(cam_scale / ren_scale, 0.05f, 8.0f);
+}
+
+f32 Renderer::effective_vfx_lod_scale() const {
+    const f32 cam_scale = std::clamp(video_options_.camera_lod_scale, 0.1f, 4.0f);
+    const f32 vfx_scale = std::clamp(video_options_.vfx_lod_scale, 0.25f, 8.0f);
+    return std::clamp(vfx_scale / cam_scale, 0.25f, 16.0f);
+}
+
+u32 Renderer::effective_shadow_map_size() const {
+    if (video_options_.shadow_map_size != kShadowSize) {
+        return sanitize_shadow_map_size(video_options_.shadow_map_size, max_image_dim_);
+    }
+    if (shadow_fidelity() >= 4) {
+        return sanitize_shadow_map_size(2048u, max_image_dim_);
+    }
+    return kShadowSize;
+}
+
+void Renderer::update_terrain_samplers() {
+    if (!terrain_tex_ds_ || !texture_sampler_) return;
+    std::array<VkDescriptorImageInfo, 18> infos{};
+    std::array<VkWriteDescriptorSet, 18> writes{};
+    u32 count = 0;
+    for (u32 i = 2; i < 20; ++i) {
+        if (!terrain_tex_views_[i]) continue;
+        infos[count].sampler = texture_sampler_;
+        infos[count].imageView = terrain_tex_views_[i];
+        infos[count].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        writes[count].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[count].dstSet = terrain_tex_ds_;
+        writes[count].dstBinding = i;
+        writes[count].descriptorCount = 1;
+        writes[count].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[count].pImageInfo = &infos[count];
+        ++count;
+    }
+    if (count > 0) {
+        vkc::update_descriptor_sets(device_, count, writes.data(), 0, nullptr);
+    }
+    bind_unused_terrain_slot();
+    if (terrain_upper_view_) {
+        VkDescriptorImageInfo upper_info{};
+        upper_info.sampler = texture_sampler_;
+        upper_info.imageView = terrain_upper_view_;
+        upper_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        VkWriteDescriptorSet write{};
+        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        write.dstSet = terrain_tex_ds_;
+        write.dstBinding = 22;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        write.pImageInfo = &upper_info;
+        vkc::update_descriptor_sets(device_, 1, &write, 0, nullptr);
+    }
+}
+
+void Renderer::sync_dynamic_visual_resources() {
+    if (!device_) return;
+    const u32 desired_shadow = effective_shadow_map_size();
+    const bool need_shadow = shadow_map_.ready() && shadow_map_.size() != desired_shadow;
+
+    const f32 desired_aniso = std::clamp(video_options_.anisotropy, 1.0f, max_anisotropy_);
+    const f32 max_bias = std::min(2.0f, max_mip_lod_bias_);
+    const f32 desired_bias = std::clamp(video_options_.mip_lod_bias, -max_bias, max_bias);
+    const bool need_sampler = texture_sampler_ != VK_NULL_HANDLE &&
+                              (std::abs(desired_aniso - active_anisotropy_) > 0.01f ||
+                               std::abs(desired_bias - active_mip_lod_bias_) > 0.005f);
+
+    if (!need_shadow && !need_sampler) return;
+
+    vkDeviceWaitIdle(device_);
+
+    if (need_shadow) {
+        shadow_casters_.destroy();
+        shadow_map_.destroy();
+        shadow_map_.create(device_, allocator_, desired_shadow, texture_ds_layout_);
+        shadow_casters_.create(device_, shadow_map_.map_pass(), bone_ds_layout_,
+                               texture_ds_layout_);
+        update_shadow_descriptors();
+        spdlog::info("Shadow map resized to {}x{}", desired_shadow, desired_shadow);
+    }
+
+    if (need_sampler) {
+        VkSamplerCreateInfo sampler_ci{};
+        sampler_ci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        sampler_ci.magFilter = VK_FILTER_LINEAR;
+        sampler_ci.minFilter = VK_FILTER_LINEAR;
+        sampler_ci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+        sampler_ci.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        sampler_ci.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        sampler_ci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+        sampler_ci.mipLodBias = desired_bias;
+        sampler_ci.anisotropyEnable = desired_aniso > 1.0f ? VK_TRUE : VK_FALSE;
+        sampler_ci.maxAnisotropy = desired_aniso;
+        sampler_ci.maxLod = 16.0f;
+        VkSampler next_sampler = VK_NULL_HANDLE;
+        if (vkCreateSampler(device_, &sampler_ci, nullptr, &next_sampler) == VK_SUCCESS &&
+            next_sampler != VK_NULL_HANDLE) {
+            VkSampler old_sampler = texture_sampler_;
+            texture_sampler_ = next_sampler;
+            active_anisotropy_ = desired_aniso;
+            active_mip_lod_bias_ = desired_bias;
+            texture_cache_.set_sampler(texture_sampler_);
+            update_terrain_samplers();
+            if (old_sampler) vkDestroySampler(device_, old_sampler, nullptr);
+            spdlog::info("3D texture sampler updated (anisotropy={:.1f}x, mip_lod_bias={:.2f})",
+                         desired_aniso, desired_bias);
+        }
+    }
 }
 
 void Renderer::upload_lighting() {
@@ -999,6 +1190,8 @@ void Renderer::record_shadow_pass(u32 fi, const std::array<f32, 16>& view_proj) 
         sight.zoom = view_camera_->zoom();
         sight.sun = {lighting_.sun_direction[0], lighting_.sun_direction[1],
                      lighting_.sun_direction[2]};
+        sight.shadow_lod = std::clamp(video_options_.shadow_lod, 50.0f, 4000.0f);
+        sight.shadow_coeff = std::clamp(video_options_.shadow_coeff, 1.0f, 12.0f);
         light = shadow_camera(sight, *height_bounds_);
     }
     shadow_camera_valid_ = light.has_value();
@@ -1007,8 +1200,9 @@ void Renderer::record_shadow_pass(u32 fi, const std::array<f32, 16>& view_proj) 
     const std::array<f32, 16> light_vp = light ? *light : kIdentity;
     auto* ubo = static_cast<char*>(light_ubo_mapped_[fi]);
     std::memcpy(ubo, light_vp.data(), sizeof(f32) * 16);
-    const std::array<f32, 4> state = {shadow_camera_valid_ ? 1.0f : 0.0f, kShadowBias,
-                                      static_cast<f32>(SHADOW_MAP_SIZE), 0.0f};
+    const f32 bias = std::clamp(video_options_.shadow_bias, 0.0001f, 0.05f);
+    const std::array<f32, 4> state = {shadow_camera_valid_ ? 1.0f : 0.0f, bias,
+                                      static_cast<f32>(shadow_map_.size()), 0.0f};
     std::memcpy(ubo + offsetof(LightUboData, shadow), state.data(), sizeof(state));
 
     if (!light) {
@@ -1511,7 +1705,7 @@ void Renderer::create_frame_targets() {
     reflection_layout_ready_ = false;
 
     bloom_.create(device_, allocator_, w, h, frame_.scene_color().view, texture_ds_layout_,
-                  texture_sampler_);
+                  ui_sampler_);
 
     water_renderer_.set_frame_images(
         {.refraction = frame_.refraction().view, .reflection = frame_.reflection().view});
@@ -1577,14 +1771,15 @@ void Renderer::inject_feedback_blips(lua_State* L, const std::vector<WorldMeshDr
         }
         // Its one LOD, to a metric of 1000; CommandFeedbackVS grows it with
         // the metric so it reads the same size from afar.
-        const f32 lod = lod_metric(spec.position, eye, forward, view_camera_->fov());
+        const f32 raw_lod = lod_metric(spec.position, eye, forward, view_camera_->fov());
+        const f32 lod = raw_lod * effective_lod_metric_scale();
         if (lod > lod_cutoff) {
             return;
         }
         std::array<f32, 3> axes{scale, scale, scale};
         if (world && world->scale) axes = *world->scale;
         if (is_feedback_technique(mesh->technique)) {
-            const f32 grow = feedback_distance_scale(lod);
+            const f32 grow = feedback_distance_scale(raw_lod);
             for (f32& a : axes) a *= grow;
         }
         MeshInstance inst{};
@@ -1807,8 +2002,7 @@ void Renderer::build_scene(const map::Terrain* terrain, blueprints::BlueprintSto
         if (!caches_initialized_) {
             texture_cache_.init(device_, allocator_, uploads_, texture_ds_layout_, texture_sampler_,
                                 vfs);
-            font_cache_.init(device_, allocator_, uploads_, texture_ds_layout_, texture_sampler_,
-                             vfs);
+            font_cache_.init(device_, allocator_, uploads_, texture_ds_layout_, ui_sampler_, vfs);
             caches_initialized_ = true;
         }
         // Every scene's, not only the first's: a front end's caches
@@ -2055,6 +2249,7 @@ void Renderer::bind_terrain_strata(const map::Terrain& terrain,
     VK_CHECK(vkAllocateDescriptorSets(device_, &alloc_info, &terrain_tex_ds_));
 
     // Write all 20 image descriptors
+    terrain_tex_views_ = views;
     std::array<VkDescriptorImageInfo, 20> img_infos{};
     std::array<VkWriteDescriptorSet, 20> writes{};
     for (u32 i = 0; i < 20; i++) {
@@ -2078,9 +2273,10 @@ void Renderer::bind_terrain_strata(const map::Terrain& terrain,
         const GPUTexture* upper = strata.size() > 9 && !strata[9].albedo_path.empty()
                                       ? texture_cache_.get_blocking(strata[9].albedo_path)
                                       : nullptr;
+        terrain_upper_view_ = upper ? upper->image.view : zero_view;
         VkDescriptorImageInfo upper_info{};
         upper_info.sampler = texture_sampler_;
-        upper_info.imageView = upper ? upper->image.view : zero_view;
+        upper_info.imageView = terrain_upper_view_;
         upper_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         VkDescriptorBufferInfo strata_info{};
         strata_info.buffer = terrain_strata_ubo_.buffer;
@@ -2374,6 +2570,7 @@ void Renderer::render_snapshot(const sim::FrameView& view, const BuildGhost* gho
                                               : RenderScriptMode::SnapshotOnly);
 
     PROFILE_ZONE("Render::frame");
+    sync_dynamic_visual_resources();
     // Select current frame's sync objects
     u32 fi = frame_index_;
     const u32 other = (fi + 1) % FRAMES_IN_FLIGHT;
@@ -2503,8 +2700,8 @@ void Renderer::render_snapshot(const sim::FrameView& view, const BuildGhost* gho
     gpu_queries_.mark(cmd_, GpuFrameQueries::Pass::Composite);
     begin_swapchain_pass(fi, image_index);
 
-    // Composite fullscreen triangle — blend scene (+bloom) onto swapchain
-    bloom_.composite(cmd_, do_bloom);
+    // Composite fullscreen triangle — blend scene (+bloom, optional FXAA) onto swapchain
+    bloom_.composite(cmd_, do_bloom, video_options_.fxaa);
 
     record_screen_layers(layers);
 
@@ -3259,13 +3456,19 @@ void Renderer::draw_meshes(VkCommandBuffer cmd, u32 fi, const std::array<f32, 16
             mesh_pc.pass = pass;
             mesh_pc.lane = static_cast<u32>(lane);
             // Meshes take shadows above shadow fidelity 1, and not on the
-            // Low lane: one tap, or High's five at 3 with ren_ShadowBlur.
+            // Low lane: one tap, High's five at 3 with ren_ShadowBlur, or
+            // Ultra's 9-tap Gaussian PCF at shadow_Fidelity 4 / >1024 map.
             // With no light camera this frame, none (M210c).
             const int shadows = shadow_fidelity();
+            const bool ultra_pcf =
+                lane == 2 && video_options_.shadow_blur &&
+                (shadows >= 4 || (shadows >= 3 && shadow_map_.size() > kShadowSize));
             mesh_pc.shadow_mode =
                 lane == 0 || shadows <= 1 || !shadow_camera_valid_
                     ? 0u
-                    : (lane == 2 && shadows == 3 && video_options_.shadow_blur ? 2u : 1u);
+                    : (ultra_pcf
+                           ? 3u
+                           : (lane == 2 && shadows == 3 && video_options_.shadow_blur ? 2u : 1u));
             vkc::push_constants(cmd, mesh_layout_,
                                 VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                                 sizeof(mesh_pc), &mesh_pc);
@@ -3893,6 +4096,7 @@ void Renderer::update_view_units(u32 fi, const Frustum& frustum, const sim::Fram
             static_cast<u32>(formation_ghosts_.size()) +
             static_cast<u32>(feedback_blips_.blips().size()) +
             static_cast<u32>(world_meshes_.size()) + static_cast<u32>(border_meshes_.size()));
+        unit_renderer_.set_lod_metric_scale(effective_lod_metric_scale());
         unit_renderer_.update(view, mesh_cache_, L, &texture_cache_, view_camera_, &frustum,
                               meshes_drawn);
     }
@@ -3960,6 +4164,10 @@ void Renderer::update_view_effects(u32 fi, const std::array<f32, 16>& vp, const 
         cartographic_main_
             ? ParticleSystem::DrawMode::LightsOnly
             : (strategic ? ParticleSystem::DrawMode::None : ParticleSystem::DrawMode::All);
+    const f32 vfx_scale = effective_vfx_lod_scale();
+    beam_renderer_.set_lod_cutoff_scale(vfx_scale);
+    trail_renderer_.set_lod_cutoff_scale(vfx_scale);
+    particle_system_.set_lod_cutoff_scale(vfx_scale);
     // FA's beams, before the overlay, which leaves the ones drawn to them (M214a)
     beam_renderer_.update(view, *view_camera_, beam_bp_cache_, texture_cache_, L, &recon_,
                           unit_renderer_.shader_time(), fi);
@@ -4045,7 +4253,7 @@ void Renderer::update_view_effects(u32 fi, const std::array<f32, 16>& vp, const 
                                view_camera_->tan_half_fov_y(aspect) * aspect, frustum,
                                texture_cache_, fi, fidelity(),
                                frame_ui_registry_ ? &frame_ui_registry_->user_decals() : nullptr,
-                               offscreen_ || record_dispatch_);
+                               offscreen_ || record_dispatch_, effective_lod_metric_scale());
     }
 
     // Update strategic icons (zoom-dependent 2D icons replacing 3D meshes)
@@ -4537,15 +4745,16 @@ void Renderer::collect_frame_decals(const Frustum& frustum, f32 ticks) {
     const std::array<f32, 3> eye = {ex, ey, ez};
     const std::array<f32, 16> view = view_camera_->view();
     const u64 tex_epoch = texture_cache_.epoch();
+    const f32 lod_scale = effective_lod_metric_scale();
     // The map's decals are fidelity 1 (CWldTerrainDecal's load): the low
     // fidelity terrain draws none of them (M212h).
     for (const StoredDecal& sd : stored_decals_) {
         if (fidelity() == 0) break;
         const f32 ground = sd.ground_y;
         if (!frustum.is_sphere_visible(sd.mid_x, ground, sd.mid_z, sd.radius + 64.0f)) continue;
-        const f32 alpha =
-            decal_lod_alpha(sd.cut_off_lod, sd.near_cut_off_lod,
-                            decal_lod_metric(view, eye, half_width, sd.mid_x, ground, sd.mid_z));
+        const f32 alpha = decal_lod_alpha(
+            sd.cut_off_lod, sd.near_cut_off_lod,
+            decal_lod_metric(view, eye, half_width, sd.mid_x, ground, sd.mid_z) * lod_scale);
         if (alpha < 1.0f / 255.0f) continue;
         const bool static_ds = !sd.animated_albedo && !sd.animated_spec &&
                                sd.cached_tex_epoch == tex_epoch &&
@@ -4668,7 +4877,7 @@ void Renderer::init_ui_caches(vfs::VirtualFileSystem* vfs) {
     if (vfs) vfs_ = vfs;
     if (caches_initialized_ || !vfs) return;
     texture_cache_.init(device_, allocator_, uploads_, texture_ds_layout_, texture_sampler_, vfs);
-    font_cache_.init(device_, allocator_, uploads_, texture_ds_layout_, texture_sampler_, vfs);
+    font_cache_.init(device_, allocator_, uploads_, texture_ds_layout_, ui_sampler_, vfs);
     caches_initialized_ = true;
     spdlog::info("UI caches initialized (texture + font)");
 }
@@ -5131,7 +5340,7 @@ void Renderer::bind_mesh_environment(const map::ScmapEnvironment& environment) {
         std::array<VkWriteDescriptorSet, 6> writes{};
         for (u32 i = 0; i < 6; ++i) {
             const bool noise = i == 5; // binding 9; the others 2-6
-            infos[i].sampler = (i < 3 || noise) ? texture_sampler_ : lookup_sampler_;
+            infos[i].sampler = (i < 3 || noise) ? ui_sampler_ : lookup_sampler_;
             infos[i].imageView = i < 3 ? cubes[i] : (noise ? dissolve : lookups[i - 3]);
             infos[i].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -5763,6 +5972,7 @@ void Renderer::shutdown() {
 
     // Texture infrastructure
     if (texture_sampler_) vkDestroySampler(device_, texture_sampler_, nullptr);
+    if (ui_sampler_) vkDestroySampler(device_, ui_sampler_, nullptr);
     if (lookup_sampler_) vkDestroySampler(device_, lookup_sampler_, nullptr);
     if (texture_ds_layout_)
         vkDestroyDescriptorSetLayout(device_, texture_ds_layout_, nullptr);
