@@ -50,7 +50,8 @@ public:
                 const TerrainMesh& mesh, const std::array<f32, 16>& view,
                 const std::array<f32, 3>& eye, f32 half_width, const Frustum& frustum,
                 TextureCache& textures, u32 fi, int graphics_fidelity = 2,
-                const ui::UserDecals* user_decals = nullptr, bool sync_textures = false);
+                const ui::UserDecals* user_decals = nullptr, bool sync_textures = false,
+                f32 lod_metric_scale = 1.0f);
 
     /// A runtime decal this frame draws, over the terrain's vertices with
     /// index_buffer(), in its technique's pass.

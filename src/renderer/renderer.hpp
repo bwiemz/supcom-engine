@@ -501,9 +501,40 @@ public:
         int mip_skip_levels = 0;
         f32 camera_scale_lod = 1.0f;
         int antialiasing = 0;
+        // Optional Ultra / enhanced visual fidelity knobs (defaults preserve exact retail parity).
+        u32 shadow_map_size = kShadowSize; ///< ren_ShadowSize (512..4096, power-of-two)
+        f32 shadow_lod = kShadowLod;       ///< ren_ShadowLOD (max zoom distance for shadows)
+        f32 shadow_coeff = kShadowCoeff;   ///< ren_ShadowCoeff (shadow frustum depth multiplier)
+        f32 shadow_bias = kShadowBias;     ///< ren_ShadowBias (light-space depth bias)
+        f32 anisotropy = 8.0f;             ///< ren_Anisotropy (1..device max, up to 16x)
+        f32 mip_lod_bias = 0.0f;           ///< ren_MipLodBias (-2..2, negative sharpens textures)
+        f32 lod_scale = 1.0f;              ///< ren_LODScale (0.25..8, >1 keeps LOD0 farther out)
+        f32 camera_lod_scale = 1.0f;       ///< cam_SetLOD (<1 keeps LOD0 farther out, e.g. 0.70)
+        f32 vfx_lod_scale = 1.0f;   ///< ren_VfxLODScale (0.25..8, scales VFX cutoff distance)
+        bool fxaa = false;          ///< ren_FXAA (scene-pass FXAA before UI overlay)
+        bool ultra_visuals = false; ///< ren_UltraVisuals (one-switch Ultra visual preset)
     };
     VideoOptions& video_options() { return video_options_; }
     const VideoOptions& video_options() const { return video_options_; }
+    /// Clamp/round a requested shadow map edge length to a valid power-of-two in [512, min(4096,
+    /// max_dim)].
+    static u32 sanitize_shadow_map_size(u32 requested, u32 max_dim = 4096u);
+    /// Apply or reset the optional Ultra visual fidelity preset onto `opts`.
+    static void apply_ultra_visuals_preset(VideoOptions& opts, bool enable,
+                                           f32 max_anisotropy = 16.0f, u32 max_image_dim = 4096u);
+    /// Enable or disable the Ultra visual fidelity preset on this renderer.
+    void set_ultra_visuals(bool enable);
+    /// Effective perspective LOD metric multiplier (`camera_lod_scale / lod_scale`, 1.0 = retail).
+    f32 effective_lod_metric_scale() const;
+    /// Effective VFX cutoff distance multiplier (`vfx_lod_scale / camera_lod_scale`, 1.0 = retail).
+    f32 effective_vfx_lod_scale() const;
+    /// Effective shadow map edge resolution in pixels (1024 at retail defaults).
+    u32 effective_shadow_map_size() const;
+    /// Currently allocated shadow map resolution in pixels.
+    u32 active_shadow_map_size() const { return shadow_map_.size(); }
+    /// Active 3D texture sampler settings and GPU limits.
+    f32 max_anisotropy() const { return max_anisotropy_; }
+    u32 max_image_dim() const { return max_image_dim_; }
     /// The highest graphics fidelity the device draws (Moho's
     /// graphics_FidelitySupported: 2, High, wherever ps_2_a runs).
     static constexpr int kFidelitySupported = 2;
@@ -512,10 +543,11 @@ public:
     int fidelity() const {
         return std::clamp(video_options_.graphics_fidelity, 0, kFidelitySupported);
     }
-    /// shadow_Fidelity as Moho draws by it, clamped to 0 (none) through 3
-    /// (M211m): 0 casts nothing, 1 shades the terrain alone, 2 and 3 the
-    /// meshes too (one tap; High's five at 3 with ren_ShadowBlur).
-    static constexpr int kShadowFidelitySupported = 3;
+    /// shadow_Fidelity as Moho draws by it, clamped to 0 (none) through 4:
+    /// 0 casts nothing, 1 shades the terrain alone, 2 and 3 the meshes too
+    /// (one tap; High's five at 3 with ren_ShadowBlur), 4 Ultra (2K+ map and
+    /// 9-tap Gaussian PCF).
+    static constexpr int kShadowFidelitySupported = 4;
     int shadow_fidelity() const {
         return std::clamp(video_options_.shadow_fidelity, 0, kShadowFidelitySupported);
     }
@@ -1059,6 +1091,20 @@ private:
     // Texture infrastructure
     VkDescriptorSetLayout texture_ds_layout_ = VK_NULL_HANDLE;
     VkSampler texture_sampler_ = VK_NULL_HANDLE;
+    VkSampler ui_sampler_ = VK_NULL_HANDLE;
+    f32 max_anisotropy_ = 8.0f;
+    f32 max_mip_lod_bias_ = 2.0f;
+    u32 max_image_dim_ = 4096u;
+    f32 active_anisotropy_ = 8.0f;
+    f32 active_mip_lod_bias_ = 0.0f;
+    std::array<VkImageView, 20> terrain_tex_views_{};
+    VkImageView terrain_upper_view_ = VK_NULL_HANDLE;
+
+    /// Rebuild dynamic shadow map / 3D texture sampler when Ultra visual
+    /// options change at runtime.
+    void sync_dynamic_visual_resources();
+    void update_shadow_descriptors();
+    void update_terrain_samplers();
 
     // Bone SSBO infrastructure (set=1 for mesh pipeline, per-frame)
     VkDescriptorSetLayout bone_ds_layout_ = VK_NULL_HANDLE;

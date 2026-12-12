@@ -166,6 +166,11 @@ public:
                 const Frustum* frustum = nullptr, bool meshes_drawn = true,
                 std::optional<f32> lod_metric = std::nullopt);
 
+    /// Multiplier applied to perspective LOD metric (1.0 = retail parity;
+    /// smaller values keep LOD0 meshes and distant props visible farther out).
+    void set_lod_metric_scale(f32 scale) { lod_metric_scale_ = std::clamp(scale, 0.05f, 8.0f); }
+    f32 lod_metric_scale() const { return lod_metric_scale_; }
+
     void destroy(VkDevice device, VmaAllocator allocator);
 
     // --- Cube fallback accessors ---
@@ -271,6 +276,7 @@ private:
     void release(MappedBuffer& buffer);
 
     u32 fi_ = 0; // current frame index for double-buffering
+    f32 lod_metric_scale_ = 1.0f;
     VmaAllocator allocator_ = VK_NULL_HANDLE;
 
     // Cube fallback geometry

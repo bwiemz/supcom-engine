@@ -94,6 +94,9 @@ public:
     }
     /// graphics_Fidelity (0 low, 1 medium, 2 high), as the particles take it.
     void set_fidelity(int fidelity) { fidelity_ = fidelity; }
+    /// Multiplier on trail blueprint `lod_cutoff` (1.0 = retail parity).
+    void set_lod_cutoff_scale(f32 scale) { lod_cutoff_scale_ = std::clamp(scale, 0.25f, 16.0f); }
+    f32 lod_cutoff_scale() const { return lod_cutoff_scale_; }
 
     static constexpr u32 MAX_SEGMENTS = 16384;
     static constexpr u32 FRAMES_IN_FLIGHT = 2;
@@ -168,6 +171,7 @@ private:
     /// tick's gone swept.
     Slots effects_;
     int fidelity_ = 2;
+    f32 lod_cutoff_scale_ = 1.0f;
     bool record_drawn_ = true;
     std::unordered_set<std::string> names_; ///< blueprint paths the segments point at
     std::vector<Segment> segments_;
