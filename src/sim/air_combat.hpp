@@ -20,6 +20,7 @@ namespace osc::sim {
 
 class SimState;
 class SimRandom;
+struct PhysBody;
 
 /// Moho's EAirCombatState.
 enum class AirCombatMode : u8 {
@@ -113,9 +114,14 @@ struct AirMove {
     bool winged = false; ///< a hovering one's winged flight on guard
 };
 
-/// One tick of Moho's CalcMoveAir out of combat.
-void fly_air_move(Unit& unit, const AirMove& move, SimState* sim, const map::Terrain* terrain,
+/// One tick of Moho's CalcMoveAir out of combat; whether it met the ground (ground_collision).
+bool fly_air_move(Unit& unit, const AirMove& move, SimState* sim, const map::Terrain* terrain,
                   f32 dt);
+
+/// CUnitMotion::HandleGroundCollision, which retail's CalcMoveAir runs after its step and FAF's
+/// does not: whether `body` met the ground (and is pushed out) or, unless it flies in it, water.
+bool ground_collision(const Unit& unit, PhysBody& body, const Vector3& turned, f32 height,
+                      const map::Terrain& terrain);
 
 /// Moho's re-pick in CalcCirclingOrientation, once `tick` is past the
 /// state's timeout. In order, it draws:
@@ -206,6 +212,7 @@ struct AirStepPrepass {
     size_t snapshot_wp_count = 0;
     AirCombatState snapshot_combat{};
     CircleAround snapshot_circle{};
+    CollisionShape snapshot_shape{};
 
     // Outputs to commit serially.
     u32 next_lift_tick = 0;

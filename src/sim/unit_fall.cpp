@@ -11,6 +11,7 @@
 #include "core/dmath.hpp"
 #include "core/test_status.hpp"
 #include "map/terrain.hpp"
+#include "sim/air_combat.hpp"
 #include "sim/flight_math.hpp"
 #include "sim/projectile.hpp"
 #include "sim/sim_random.hpp"
@@ -123,10 +124,11 @@ void Unit::step_dead_motion(const map::Terrain* terrain, SimRandom& random, lua_
         set_orientation(quat_normalized_moho(pending_orientation()));
         return;
     }
-    start_fall(random, L);
+    start_fall(terrain, random, L, sim);
 }
 
-void Unit::start_fall(SimRandom& random, lua_State* L) {
+void Unit::start_fall(const map::Terrain* terrain, SimRandom& random, lua_State* L,
+                      const SimState* sim) {
     if (layer_ != "Air") {
         set_layer_with_callback("Air", L);
     }
@@ -150,10 +152,14 @@ void Unit::start_fall(SimRandom& random, lua_State* L) {
     body.velocity = {air_velocity_.x, lift_velocity_, air_velocity_.z};
     body.impulse = air_spin_;
     integrate_freefall(body, Vector3{}, Vector3{}, kBodyStep);
-    lift_velocity_ = body.velocity.y;
-    air_spin_ = body.impulse;
     set_flight_orientation(body.orientation);
     const Vector3 turned = air_body_offset();
+    if (terrain && !(sim && sim->faf_exe())) {
+        const Vector3& was = last_position();
+        ground_collision(*this, body, turned, was.y - air_floor(terrain, was.x, was.z), *terrain);
+    }
+    lift_velocity_ = body.velocity.y;
+    air_spin_ = body.impulse;
     set_position({body.centre.x - turned.x, body.centre.y - turned.y, body.centre.z - turned.z});
 }
 

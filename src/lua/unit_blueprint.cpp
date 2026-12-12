@@ -208,6 +208,7 @@ struct ParsedUnitBlueprint {
     std::optional<f32> accel_rate;
     sim::AirCombatRules air_combat_rules;
     std::optional<f32> attack_elevation;
+    f32 ground_collision_offset = 0.0f;
 
     // CommandCaps / ToggleCaps / SelectionPriority
     std::vector<const char*> command_caps;
@@ -1256,6 +1257,13 @@ static void parse_air_and_fuel(lua_State* L, int bp, ParsedUnitBlueprint& out) {
             out.attack_elevation = static_cast<f32>(lua_tonumber(L, -1));
         lua_pop(L, 1);
 
+        lua_pushstring(L, "GroundCollisionOffset");
+        lua_rawget(L, -2);
+        if (lua_type(L, -1) == LUA_TNUMBER) {
+            out.ground_collision_offset = static_cast<f32>(lua_tonumber(L, -1));
+        }
+        lua_pop(L, 1);
+
         lua_pushstring(L, "FuelUseTime");
         lua_rawget(L, -2);
         if (lua_isnumber(L, -1)) out.fuel_use_time = static_cast<f32>(lua_tonumber(L, -1));
@@ -1581,6 +1589,7 @@ static void apply_parsed_unit_blueprint(lua_State* L, const sim::SimState& sim,
         sim::AirCombatRules rules = unit.air_combat_rules();
         if (p.attack_elevation) rules.attack_elevation = *p.attack_elevation;
         if (rules.attack_elevation <= 0.0f) rules.attack_elevation = unit.elevation_target();
+        rules.ground_collision_offset = p.ground_collision_offset;
         if (unit.max_airspeed() <= 0 && unit.max_speed() > 0)
             unit.set_max_airspeed(unit.max_speed());
         if (unit.accel_rate() <= 0 && unit.max_airspeed() > 0)

@@ -66,6 +66,7 @@ add_executable(osc_tests
     test_path_spline.cpp
     test_moho_pathing.cpp
     test_air_landing.cpp
+    test_air_ground_collision.cpp
     test_air_lift.cpp
     test_air_motion.cpp
     test_ballistic_fall.cpp
