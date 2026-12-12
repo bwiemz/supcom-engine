@@ -170,7 +170,7 @@ std::optional<Box> HeightBounds::convex_intersection(const std::vector<Plane>& p
 
 std::optional<std::array<f32, 16>> shadow_camera(const ShadowView& view,
                                                  const HeightBounds& bounds) {
-    if (view.zoom > kShadowLod) return std::nullopt;
+    if (view.zoom > view.shadow_lod) return std::nullopt;
 
     // The camera's frustum, its far plane ren_ShadowCoeff x zoom past its
     // near plane: the near plane's distance inside, at most that.
@@ -178,7 +178,7 @@ std::optional<std::array<f32, 16>> shadow_camera(const ShadowView& view,
     std::vector<Plane> planes(frustum.begin(), frustum.end());
     const Plane& near_plane = planes[4];
     planes[5] = {-near_plane[0], -near_plane[1], -near_plane[2],
-                 kShadowCoeff * view.zoom - near_plane[3]};
+                 view.shadow_coeff * view.zoom - near_plane[3]};
     std::optional<Box> volume = bounds.convex_intersection(planes);
     if (!volume) return std::nullopt;
     volume->max[1] += kTopRaise;

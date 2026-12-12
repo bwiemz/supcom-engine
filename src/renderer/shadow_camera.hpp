@@ -76,6 +76,8 @@ struct ShadowView {
     std::array<f32, 3> forward{};
     f32 zoom = 0.0f;
     std::array<f32, 3> sun{};
+    f32 shadow_lod = kShadowLod;     ///< ren_ShadowLOD: no shadow camera past this zoom
+    f32 shadow_coeff = kShadowCoeff; ///< ren_ShadowCoeff: volume depth multiplier past near plane
 };
 
 /// Moho's Shadow::PrepareLightCamera: the light's view-projection

@@ -275,8 +275,8 @@ void BeamRenderer::update(const sim::FrameView& view, const Camera& camera,
         }
         if (recon && !recon->sees_beam(view, start, end)) return;
         // Past its LODCutoff (its nearer end), not drawn.
-        if (bp->lod_cutoff > 0 &&
-            std::min(length(sub(start, eye)), length(sub(end, eye))) > bp->lod_cutoff) {
+        if (bp->lod_cutoff > 0 && std::min(length(sub(start, eye)), length(sub(end, eye))) >
+                                      bp->lod_cutoff * lod_cutoff_scale_) {
             drawn_effects_.push_back(fx.id);
             if (fx.entity_id) {
                 drawn_entities_.push_back(fx.entity_id);

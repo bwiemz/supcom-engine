@@ -158,6 +158,7 @@ struct Options {
     bool no_fog = false;
     bool legacy_hud = false;
     bool no_decals = false;
+    bool ultra_visuals = false;
     bool profile_enabled = false;
     /// --profile-frames: the frames' zones only, the sim on its own thread
     bool profile_frames = false;

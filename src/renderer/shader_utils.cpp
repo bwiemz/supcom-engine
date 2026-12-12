@@ -1596,6 +1596,20 @@ float calcShadow(vec3 worldPos) {
     float bias = lightUbo.shadow.y;
     if (pc.shadowMode == 1u) return p.z > texture(shadowMap, uv).r + bias ? 0.0 : 1.0;
     float ts = 1.0 / lightUbo.shadow.z;
+    if (pc.shadowMode >= 3u) {
+        // Ultra 3x3 Gaussian-weighted PCF over the high-res shadow map.
+        const float weights[9] = float[](1.0, 2.0, 1.0, 2.0, 4.0, 2.0, 1.0, 2.0, 1.0);
+        float lit = 0.0;
+        int idx = 0;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                float d = texture(shadowPcf, uv + vec2(float(dx), float(dy)) * ts).r;
+                if (d + bias > p.z - 0.001) lit += weights[idx];
+                ++idx;
+            }
+        }
+        return lit / 16.0;
+    }
     float d[5];
     d[0] = texture(shadowPcf, uv + vec2(-0.5 * ts, 0.0)).r;
     d[1] = texture(shadowPcf, uv + vec2(0.0, -0.5 * ts)).r;
@@ -2903,10 +2917,55 @@ layout(set = 1, binding = 0) uniform sampler2D bloomTex;
 
 layout(push_constant) uniform PC {
     float bloomStrength; // 1 with bloom (FA's TFrameAdd adds one to one), 0 without
+    float fxaaEnabled;   // 0 off (exact retail composite), 1 FXAA on sceneTex
 } pc;
 
+float fxaaLuma(vec3 rgb) {
+    return dot(rgb, vec3(0.299, 0.587, 0.114));
+}
+
+vec3 sampleSceneFxaa(vec2 uv) {
+    vec2 rcpFrame = 1.0 / vec2(textureSize(sceneTex, 0));
+    vec3 rgbM = texture(sceneTex, uv).rgb;
+    if (pc.fxaaEnabled < 0.5) return rgbM;
+
+    vec3 rgbNW = texture(sceneTex, uv + vec2(-1.0, -1.0) * rcpFrame).rgb;
+    vec3 rgbNE = texture(sceneTex, uv + vec2( 1.0, -1.0) * rcpFrame).rgb;
+    vec3 rgbSW = texture(sceneTex, uv + vec2(-1.0,  1.0) * rcpFrame).rgb;
+    vec3 rgbSE = texture(sceneTex, uv + vec2( 1.0,  1.0) * rcpFrame).rgb;
+
+    float lumaM  = fxaaLuma(rgbM);
+    float lumaNW = fxaaLuma(rgbNW);
+    float lumaNE = fxaaLuma(rgbNE);
+    float lumaSW = fxaaLuma(rgbSW);
+    float lumaSE = fxaaLuma(rgbSE);
+
+    float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
+    float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
+    float lumaRange = lumaMax - lumaMin;
+    if (lumaRange < max(0.0312, lumaMax * 0.125)) return rgbM;
+
+    vec2 dir;
+    dir.x = -((lumaNW + lumaNE) - (lumaSW + lumaSE));
+    dir.y =  ((lumaNW + lumaSW) - (lumaNE + lumaSE));
+
+    float dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * (0.25 * (1.0 / 8.0)), 1.0 / 128.0);
+    float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
+    dir = clamp(dir * rcpDirMin, vec2(-8.0), vec2(8.0)) * rcpFrame;
+
+    vec3 rgbA = 0.5 * (
+        texture(sceneTex, uv + dir * (1.0 / 3.0 - 0.5)).rgb +
+        texture(sceneTex, uv + dir * (2.0 / 3.0 - 0.5)).rgb);
+    vec3 rgbB = rgbA * 0.5 + 0.25 * (
+        texture(sceneTex, uv + dir * -0.5).rgb +
+        texture(sceneTex, uv + dir *  0.5).rgb);
+
+    float lumaB = fxaaLuma(rgbB);
+    return (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;
+}
+
 void main() {
-    vec3 scene = texture(sceneTex, fragUV).rgb;
+    vec3 scene = sampleSceneFxaa(fragUV);
     vec3 bloom = texture(bloomTex, fragUV).rgb;
     outColor = vec4(scene + bloom * pc.bloomStrength, 1.0);
 }
