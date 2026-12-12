@@ -235,20 +235,14 @@ void create_projectile_object(lua_State* L, Projectile& proj, bool in_water, boo
 
     // Moho's Projectile constructor: one that tracks with no target to go
     // for (CAiTarget::HasTarget: none, or a dead or dying unit) is destroyed
-    // at once, before its OnCreate; its maker gets the handle, BeenDestroyed.
-    // A script creation passes no target; a weapon its own; a child its
-    // parent's.
+    // at once, before its OnCreate, and its motion task popped
+    // (PopOwnedTaskThreadTop): it never steps. Its maker gets the handle,
+    // BeenDestroyed. A script creation passes no target; a weapon its own; a
+    // child its parent's.
     if (proj.tracking && sim_of_registry &&
         !proj.has_live_target(sim_of_registry->entity_registry())) {
-        lua_pushhostkey(L, LUA_HOSTKEY_DESTROY, "Destroy");
-        lua_gettable(L, obj);
-        if (lua_isfunction(L, -1)) {
-            lua_pushvalue(L, obj);
-            if (lua_pcall(L, 1, 0, 0) != 0) {
-                spdlog::warn("Projectile {} Destroy error: {}", proj.blueprint_id(),
-                             lua_tostring(L, -1));
-            }
-        }
+        proj.set_walk(Entity::Walk::Done);
+        sim_of_registry->entity_registry().destroy(proj);
         lua_settop(L, push ? obj : top);
         return;
     }
