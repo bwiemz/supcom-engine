@@ -152,6 +152,10 @@ public:
     bool directional() const { return directional_; }
     void set_motion_scaled(bool on) { motion_scaled_ = on; }
     bool motion_scaled() const { return motion_scaled_; }
+    void set_overwrite_mode(bool on);
+    bool overwrite_mode() const { return overwrite_; }
+    void set_disable_on_signal(bool on);
+    bool disable_on_signal() const { return disable_on_signal_; }
     void set_animation_fraction(f32 frac);
     f32 animation_fraction() const { return duration_ > 0.0f ? time_ / duration_ : 0.0f; }
     f32 animation_duration() const { return duration_; }
@@ -169,8 +173,7 @@ public:
     void set_blend_time(f32 seconds);
     f32 blend_time() const { return blend_time_; }
 
-    /// Set the animated bones' transforms (relative to their parents) for
-    /// the current frame, cross-faded from the previous animation.
+    /// As Moho's CAnimationManipulator::ManipulatorUpdate.
     void apply_pose(PoseLocals& pose) override;
 
 private:
@@ -184,14 +187,15 @@ private:
     bool directional_ = false;
     bool motion_scaled_ = false;
     bool signaled_ = false;
+    bool overwrite_ = false;
+    bool disable_on_signal_ = false;
 
     const SCAData* sca_data_ = nullptr;
     std::vector<i32> sca_to_scm_map_;  // SCA bone → SCM bone index
-    std::vector<i32> scm_to_sca_map_;  // SCM bone → SCA bone index (-1: not animated)
     std::unordered_set<i32> disabled_bones_;  // SCM bone indices to skip
 
     // Cross-fade blending state
-    f32 blend_time_ = 0.2f;        // default cross-fade duration (seconds)
+    f32 blend_time_ = 0.0f;        // Moho's animator doesn't cross-fade; SetBlendTime opts in
     f32 blend_remaining_ = 0.0f;   // time left in current cross-fade (0 = no blend)
     // The transforms this animator set last (by SCM bone), and at a switch
     // of animation the ones it cross-fades from.
@@ -199,7 +203,6 @@ private:
     std::vector<u8> last_set_;
     std::vector<BonePose> blend_from_;
     std::vector<u8> blend_from_set_;
-    std::vector<BonePose> frame_world_; // scratch: the frame in model space
 };
 
 // ---------------------------------------------------------------------------

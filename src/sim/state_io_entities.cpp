@@ -902,10 +902,11 @@ void StateIO::save(StateWriter& w, const Manipulator& m) {
         w.b(x.directional_);
         w.b(x.motion_scaled_);
         w.b(x.signaled_);
+        w.b(x.overwrite_);
+        w.b(x.disable_on_signal_);
         // sca_data_: from the animation cache, if the play found it
         w.b(x.sca_data_ != nullptr);
         save_i32s(w, x.sca_to_scm_map_);
-        save_i32s(w, x.scm_to_sca_map_);
         save_i32_set(w, x.disabled_bones_);
         w.f32v(x.blend_time_);
         w.f32v(x.blend_remaining_);
@@ -913,7 +914,6 @@ void StateIO::save(StateWriter& w, const Manipulator& m) {
         save_bytes(w, x.last_set_);
         save_poses(w, x.blend_from_);
         save_bytes(w, x.blend_from_set_);
-        // frame_world_: scratch
         break;
     }
     case Manipulator::Kind::Slide: {
@@ -1054,12 +1054,13 @@ std::unique_ptr<Manipulator> StateIO::load_manipulator(StateReader& r, Unit& own
         x->directional_ = r.b();
         x->motion_scaled_ = r.b();
         x->signaled_ = r.b();
+        x->overwrite_ = r.b();
+        x->disable_on_signal_ = r.b();
         if (r.b()) {
             x->sca_data_ = sim.anim_cache() ? sim.anim_cache()->get(x->current_anim_) : nullptr;
             if (!x->sca_data_) r.fail("an animation that no longer loads: " + x->current_anim_);
         }
         x->sca_to_scm_map_ = load_i32s(r);
-        x->scm_to_sca_map_ = load_i32s(r);
         x->disabled_bones_ = load_i32_set(r);
         x->blend_time_ = r.f32v();
         x->blend_remaining_ = r.f32v();

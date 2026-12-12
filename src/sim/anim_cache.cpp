@@ -53,13 +53,8 @@ const AnimBoneMap& AnimCache::bone_map(const SCAData* sca, const BoneData& bones
     AnimBoneMap bm;
     if (sca) {
         bm.sca_to_scm.assign(sca->num_bones, -1);
-        bm.scm_to_sca.assign(static_cast<size_t>(bones.bone_count()), -1);
         for (u32 i = 0; i < sca->num_bones; ++i) {
-            const i32 scm = bones.find_bone(sca->bone_names[i]);
-            bm.sca_to_scm[i] = scm;
-            if (scm >= 0) {
-                bm.scm_to_sca[static_cast<size_t>(scm)] = static_cast<i32>(i);
-            }
+            bm.sca_to_scm[i] = bones.find_bone(sca->bone_names[i]);
         }
     }
     return bone_maps_.emplace(key, std::move(bm)).first->second;

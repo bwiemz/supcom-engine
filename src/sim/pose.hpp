@@ -108,6 +108,27 @@ inline Quaternion quat_nlerp(const Quaternion& a, const Quaternion& b, f32 t) {
     return {r.x * inv, r.y * inv, r.z * inv, r.w * inv};
 }
 
+/// Moho's QuatLERP, `from` at 0 and `to` at 1.
+inline Quaternion quat_lerp_moho(const Quaternion& from, const Quaternion& to, f32 amount) {
+    constexpr f32 kSame = 1.0e-6f;
+    if (std::fabs(from.x - to.x) <= kSame && std::fabs(from.y - to.y) <= kSame &&
+        std::fabs(from.z - to.z) <= kSame && std::fabs(from.w - to.w) <= kSame) {
+        return from;
+    }
+    if (!(amount < 1.0f)) {
+        amount = 1.0f;
+    }
+    if (amount < 0.0f) {
+        amount = 0.0f;
+    }
+    const f32 dot = from.w * to.w + from.x * to.x + from.y * to.y + from.z * to.z;
+    const f32 sign = dot < 0.0f ? -1.0f : 1.0f;
+    const f32 keep = 1.0f - amount;
+    return quat_normalized_moho(
+        {from.x * keep + amount * (sign * to.x), from.y * keep + amount * (sign * to.y),
+         from.z * keep + amount * (sign * to.z), from.w * keep + amount * (sign * to.w)});
+}
+
 inline Vector3 vec3_lerp(const Vector3& a, const Vector3& b, f32 t) {
     return {a.x + t * (b.x - a.x), a.y + t * (b.y - a.y), a.z + t * (b.z - a.z)};
 }

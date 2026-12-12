@@ -18,11 +18,13 @@ extern "C" {
 #include <lua.h>
 }
 
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <utility>
 
 using namespace osc;
 using namespace osc::sim;
@@ -84,6 +86,11 @@ SCAData root_slide() {
     sca.frames.push_back({0.0f, {{{0, 0, 0}, identity}}});
     sca.frames.push_back({1.0f, {{{1, 0, 0}, identity}}});
     return sca;
+}
+
+std::array<u32, 4> bits(const Quaternion& q) {
+    return {std::bit_cast<u32>(q.x), std::bit_cast<u32>(q.y), std::bit_cast<u32>(q.z),
+            std::bit_cast<u32>(q.w)};
 }
 
 void set_lua_handle(lua_State* L, const char* name, Entity& e) {
@@ -862,6 +869,184 @@ TEST_CASE("An animation plays on top of the manipulators before it", "[pose]") {
     CHECK_THAT(child.position.x, WithinAbs(1.0, 1e-5));
     const Vector3 forward = quat_rotate(child.rotation, {0, 0, 1});
     CHECK_THAT(forward.x, WithinAbs(1.0, 1e-5));
+}
+
+TEST_CASE("A build animation lays its stored key on its bone's rest, as Moho's", "[pose]") {
+    // URB0101's root: its rest rotation and its AnimationBuild key, both a hair off unit length.
+    const Quaternion stored{std::bit_cast<f32>(0x33b504f3u), 0.0f, 0.0f,
+                            std::bit_cast<f32>(0x3f7fffffu)};
+    // Retail's URL0105 is born facing so on URB0101's attach bone, turned either way.
+    const std::array<std::pair<f32, std::array<u32, 4>>, 2> spins{{
+        {90.0f, {0x347504f4u, 0x3f3504f4u, 0x347504f4u, 0x3f3504f4u}},
+        {-90.0f, {0x347504f4u, 0xbf3504f4u, 0xb47504f4u, 0x3f3504f4u}},
+    }};
+    for (const auto& [spin, born] : spins) {
+        BoneData bd = make_two_bones();
+        bd.bones[0].local_rotation = stored;
+        bd.bones[1].local_rotation = {std::bit_cast<f32>(0x34800000u), 0.0f, 0.0f, 1.0f};
+        Unit unit;
+        unit.set_bone_data(&bd);
+        unit.init_animated_bones();
+        SCAData sca = root_slide();
+        for (auto& frame : sca.frames) {
+            frame.bones[0] = {{0, 0, 0}, stored};
+        }
+        AnimCache cache(nullptr);
+        cache.inject("/build.sca", sca);
+        auto& rotator = static_cast<RotateManipulator&>(
+            *unit.add_manipulator(std::make_unique<RotateManipulator>()));
+        rotator.set_bone_index(1);
+        rotator.set_axis('y');
+        rotator.set_current_angle(spin);
+        auto& anim = static_cast<AnimManipulator&>(
+            *unit.add_manipulator(std::make_unique<AnimManipulator>()));
+        anim.play_anim("/build.sca", true, &cache);
+        unit.tick_manipulators(0.1f, nullptr);
+
+        CHECK(bits(quat_normalized_moho(unit.bone_world_transform(1).rotation)) == born);
+    }
+}
+
+TEST_CASE("An animator takes a key as stored within a thousandth of its frame, and blends "
+          "between them otherwise",
+          "[pose]") {
+    const Quaternion first{0.0f, 0.6f, 0.0f, 0.6f};
+    const Quaternion second{0.0f, 0.0f, 0.0f, 0.9f};
+    SCAData sca = root_slide();
+    sca.frames[0].bones[0].rotation = first;
+    sca.frames[1].bones[0].rotation = second;
+    AnimCache cache(nullptr);
+    cache.inject("/turn.sca", sca);
+    BoneData bd = make_two_bones();
+    Unit unit;
+    unit.set_bone_data(&bd);
+    unit.init_animated_bones();
+    auto& anim =
+        static_cast<AnimManipulator&>(*unit.add_manipulator(std::make_unique<AnimManipulator>()));
+    anim.play_anim("/turn.sca", false, &cache);
+    anim.set_rate(0.0f);
+    const auto at = [&](f32 time) {
+        anim.set_animation_time(time);
+        unit.tick_manipulators(0.1f, nullptr);
+        return unit.bone_pose(0).rotation;
+    };
+
+    CHECK(bits(at(0.0005f)) == bits(first));
+    CHECK(bits(at(0.9995f)) == bits(second));
+    const Quaternion halfway = at(0.5f);
+    const f32 length = std::sqrt(0.3f * 0.3f + 0.75f * 0.75f);
+    CHECK_THAT(halfway.y, WithinAbs(0.3f / length, 1e-6));
+    CHECK_THAT(halfway.w, WithinAbs(0.75f / length, 1e-6));
+}
+
+TEST_CASE("An animation's key is its bone's transform under the skeleton's parent, whatever "
+          "parent the animation names",
+          "[pose]") {
+    BoneData bd = make_two_bones();
+    Unit unit;
+    unit.set_bone_data(&bd);
+    unit.init_animated_bones();
+    SCAData sca = root_slide();
+    sca.num_bones = 2;
+    sca.bone_names.push_back("child");
+    sca.parent_indices.push_back(-1);
+    for (auto& frame : sca.frames) {
+        frame.bones.push_back({{0, 0, 1}, Quaternion{}});
+    }
+    AnimCache cache(nullptr);
+    cache.inject("/loose.sca", sca);
+    auto& anim =
+        static_cast<AnimManipulator&>(*unit.add_manipulator(std::make_unique<AnimManipulator>()));
+    anim.play_anim("/loose.sca", false, &cache);
+    unit.tick_manipulators(1.0f, nullptr);
+
+    const BonePose child = unit.bone_pose(1);
+    CHECK_THAT(child.position.x, WithinAbs(1.0, 1e-6));
+    CHECK_THAT(child.position.z, WithinAbs(1.0, 1e-6));
+}
+
+TEST_CASE("SetOverwriteMode sets an animator's keys as they are, over its bones' rest and the "
+          "manipulators before it",
+          "[pose][lua]") {
+    lua::LuaState lua;
+    SimState sim(lua.raw(), nullptr);
+    lua::register_sim_bindings(lua, sim);
+    lua::register_moho_bindings(lua, sim);
+    sim.set_anim_cache(std::make_unique<AnimCache>(nullptr));
+    const Quaternion key = quat_axis_angle('x', 0.5f);
+    SCAData sca = root_slide();
+    sca.num_bones = 2;
+    sca.bone_names.push_back("child");
+    sca.parent_indices.push_back(0);
+    for (auto& frame : sca.frames) {
+        frame.bones[0].position = {0, 0, 0};
+        frame.bones.push_back({{0, 2, 0}, key});
+    }
+    sim.anim_cache()->inject("/pose.sca", sca);
+    BoneData bd = make_two_bones();
+    const Quaternion rest = quat_axis_angle('z', 1.0f);
+    bd.bones[1].local_rotation = rest;
+    auto owned = std::make_unique<Unit>();
+    owned->set_bone_data(&bd);
+    owned->init_animated_bones();
+    Unit& unit = *owned;
+    sim.entity_registry().register_entity(std::move(owned));
+    lua_State* L = lua.raw();
+    set_lua_handle(L, "u", unit);
+    auto& rotator = static_cast<RotateManipulator&>(
+        *unit.add_manipulator(std::make_unique<RotateManipulator>()));
+    rotator.set_bone_index(1);
+    rotator.set_axis('y');
+    rotator.set_current_angle(30.0f);
+
+    REQUIRE(lua.do_string("a = CreateAnimator(u) a:PlayAnim('/pose.sca') a:SetOverwriteMode(true)")
+                .ok());
+    unit.tick_manipulators(0.1f, L);
+    BonePose child = unit.bone_pose(1);
+    CHECK(bits(child.rotation) == bits(key));
+    CHECK(child.position.y == 2.0f);
+
+    REQUIRE(lua.do_string("a:SetOverwriteMode(false)").ok());
+    unit.tick_manipulators(0.1f, L);
+    child = unit.bone_pose(1);
+    const Quaternion layered =
+        quat_multiply(quat_multiply(quat_multiply(rest, quat_axis_angle('y', 30.0f * 0.017453292f)),
+                                    quat_conjugate(rest)),
+                      key);
+    CHECK_THAT(child.rotation.x, WithinAbs(layered.x, 1e-6));
+    CHECK_THAT(child.rotation.y, WithinAbs(layered.y, 1e-6));
+    CHECK_THAT(child.rotation.z, WithinAbs(layered.z, 1e-6));
+    CHECK_THAT(child.rotation.w, WithinAbs(layered.w, 1e-6));
+}
+
+TEST_CASE("SetDisableOnSignal leaves an animator's bones alone once it is done", "[pose][lua]") {
+    for (const bool disable : {false, true}) {
+        lua::LuaState lua;
+        SimState sim(lua.raw(), nullptr);
+        lua::register_sim_bindings(lua, sim);
+        lua::register_moho_bindings(lua, sim);
+        sim.set_anim_cache(std::make_unique<AnimCache>(nullptr));
+        sim.anim_cache()->inject("/slide.sca", root_slide());
+        BoneData bd = make_two_bones();
+        auto owned = std::make_unique<Unit>();
+        owned->set_bone_data(&bd);
+        owned->init_animated_bones();
+        Unit& unit = *owned;
+        sim.entity_registry().register_entity(std::move(owned));
+        lua_State* L = lua.raw();
+        set_lua_handle(L, "u", unit);
+        REQUIRE(lua.do_string(disable ? "a = CreateAnimator(u) a:PlayAnim('/slide.sca') "
+                                        "a:SetDisableOnSignal(true)"
+                                      : "a = CreateAnimator(u) a:PlayAnim('/slide.sca')")
+                    .ok());
+
+        for (int i = 0; i < 9; ++i) {
+            unit.tick_manipulators(0.1f, L);
+        }
+        CHECK_THAT(unit.bone_pose(0).position.x, WithinAbs(0.9, 1e-5));
+        unit.tick_manipulators(0.1f, L);
+        CHECK_THAT(unit.bone_pose(0).position.x, WithinAbs(disable ? 0.0 : 1.0, 1e-5));
+    }
 }
 
 TEST_CASE("quat_axis_angle zero fast path is bit-exact for +0.0f and -0.0f", "[pose]") {

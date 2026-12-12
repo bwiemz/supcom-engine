@@ -682,8 +682,8 @@ TEST_CASE("A game loaded from a save saves again with its whole history", "[save
     CHECK(again.game.commands.size() == a.recorded_replay().commands.size());
 }
 
-TEST_CASE("Sim snapshot v140 explicitly rejects legacy v139 snapshots even under current "
-          "SavedGame header and build ID",
+TEST_CASE("A sim snapshot of the version before the current one is rejected even under the "
+          "current SavedGame header and build ID",
           "[savegame][save]") {
     const auto read_u32_le = [](const std::vector<osc::u8>& buf, size_t off) {
         osc::u32 v = 0;
@@ -694,7 +694,7 @@ TEST_CASE("Sim snapshot v140 explicitly rejects legacy v139 snapshots even under
         std::memcpy(buf.data() + off, &v, sizeof v);
     };
     // Mirrors sim_snapshot.cpp's trailing integrity hash so the OSCSNAP1 container stays valid
-    // when we downgrade the embedded OSCSIM01 version from 140 to 139.
+    // when we downgrade the embedded OSCSIM01 version by one.
     const auto snapshot_hash = [](const osc::u8* p, size_t n) {
         osc::u64 h = 0xcbf29ce484222325ull;
         size_t i = 0;
@@ -719,10 +719,11 @@ TEST_CASE("Sim snapshot v140 explicitly rejects legacy v139 snapshots even under
     std::vector<osc::u8> state_bytes = osc::sim::save_sim_state(src);
     REQUIRE(state_bytes.size() >= 12);
     REQUIRE(std::memcmp(state_bytes.data(), "OSCSIM01", 8) == 0);
-    REQUIRE(read_u32_le(state_bytes, 8) == 140u);
+    const osc::u32 current = read_u32_le(state_bytes, 8);
+    REQUIRE(current >= 140u);
 
-    std::vector<osc::u8> v139_bytes = state_bytes;
-    write_u32_le(v139_bytes, 8, 139u);
+    std::vector<osc::u8> older_bytes = state_bytes;
+    write_u32_le(older_bytes, 8, current - 1);
 
     LuaGuard gb;
     SimState target(gb.L, nullptr);
@@ -730,15 +731,15 @@ TEST_CASE("Sim snapshot v140 explicitly rejects legacy v139 snapshots even under
     setup(target);
     const osc::u32 checksum_before = target.compute_sync_checksum();
     const size_t entities_before = target.entity_registry().count();
-    const std::string err = osc::sim::load_sim_state(target, v139_bytes);
+    const std::string err = osc::sim::load_sim_state(target, older_bytes);
     CHECK(err == "a sim snapshot of another version");
     CHECK(target.tick_count() == 0);
     CHECK(target.entity_registry().count() == entities_before);
     CHECK(target.compute_sync_checksum() == checksum_before);
 
     // 2. Wrapped inside a SavedGame with current SavedGame::kVersion and current build_id():
-    // outer SavedGame deserialization and OSCSNAP1 hash pass, while load_sim_state rejects v139.
-    SavedGame save = osc::sim::save_game(src, "legacy-v139-embedded");
+    // outer SavedGame deserialization and OSCSNAP1 hash pass, while load_sim_state rejects it.
+    SavedGame save = osc::sim::save_game(src, "legacy-embedded");
     REQUIRE(save.version == SavedGame::kVersion);
     REQUIRE(save.build == osc::sim::build_id());
     REQUIRE(save.snapshot.size() > 16);
@@ -749,9 +750,9 @@ TEST_CASE("Sim snapshot v140 explicitly rejects legacy v139 snapshots even under
     REQUIRE(it != save.snapshot.end());
     const size_t sim_off = static_cast<size_t>(it - save.snapshot.begin());
     REQUIRE(sim_off + 12 <= save.snapshot.size() - sizeof(osc::u64));
-    REQUIRE(read_u32_le(save.snapshot, sim_off + 8) == 140u);
+    REQUIRE(read_u32_le(save.snapshot, sim_off + 8) == current);
 
-    write_u32_le(save.snapshot, sim_off + 8, 139u);
+    write_u32_le(save.snapshot, sim_off + 8, current - 1);
     const size_t body_len = save.snapshot.size() - sizeof(osc::u64);
     const osc::u64 new_hash = snapshot_hash(save.snapshot.data(), body_len);
     std::memcpy(save.snapshot.data() + body_len, &new_hash, sizeof new_hash);
