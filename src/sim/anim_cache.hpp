@@ -21,14 +21,13 @@ namespace osc::sim {
 struct BoneData;
 struct BoneInfo;
 
-/// Cached bidirectional bone index map between a parsed SCAData and a shared BoneData.
+/// Cached bone index map from a parsed SCAData's tracks to a shared BoneData's bones.
 struct AnimBoneMap {
     std::vector<i32> sca_to_scm;
-    std::vector<i32> scm_to_sca;
 };
 
 /// Lazy-loading animation cache keyed by VFS path.
-/// Parses .sca files on first access and caches both parsed data and SCA<->SCM bone maps.
+/// Parses .sca files on first access and caches both parsed data and SCA->SCM bone maps.
 class AnimCache {
 public:
     explicit AnimCache(vfs::VirtualFileSystem* vfs);
@@ -36,7 +35,7 @@ public:
     /// Get parsed SCA data for a VFS path. Returns nullptr on failure.
     const SCAData* get(std::string_view vfs_path);
 
-    /// Get or compute the cached SCA<->SCM bone index mapping for (sca, bones).
+    /// Get or compute the cached SCA->SCM bone index mapping for (sca, bones).
     const AnimBoneMap& bone_map(const SCAData* sca, const BoneData& bones);
 
     /// Inject pre-built SCA data for testing (no VFS read).

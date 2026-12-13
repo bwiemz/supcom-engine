@@ -4293,13 +4293,10 @@ OrderStep Unit::order_call_transport(UnitCommand& cmd, SimContext& ctx) {
         Vector3 wait =
             transport->transport_cold_ ? transport->transport_cold_->pickup_center : Vector3{};
         if (slot && transport->bone_data()) {
-            const Vector3 model = transport->bone_pose(slot->bone).position;
-            const f32 scale = transport->bone_data()->model_scale;
             const Quaternion pf = transport->transport_cold_
                                       ? transport->transport_cold_->pickup_facing
                                       : Quaternion{};
-            const Vector3 offset =
-                quat_rotate(pf, {model.x * scale, model.y * scale, model.z * scale});
+            const Vector3 offset = quat_rotate(pf, transport->bone_pose(slot->bone).position);
             wait = {wait.x + offset.x * 2.0f, wait.y, wait.z + offset.z * 2.0f};
         }
         walk_to(wait);

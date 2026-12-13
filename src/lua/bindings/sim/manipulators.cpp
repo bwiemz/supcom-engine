@@ -264,6 +264,24 @@ static int anim_SetDirectionalAnim(lua_State* L) {
     return 1;
 }
 
+static int anim_SetOverwriteMode(lua_State* L) {
+    auto* m = check_manip_base(L);
+    if (m) {
+        static_cast<sim::AnimManipulator*>(m)->set_overwrite_mode(lua_toboolean(L, 2) != 0);
+    }
+    lua_pushvalue(L, 1);
+    return 1;
+}
+
+static int anim_SetDisableOnSignal(lua_State* L) {
+    auto* m = check_manip_base(L);
+    if (m) {
+        static_cast<sim::AnimManipulator*>(m)->set_disable_on_signal(lua_toboolean(L, 2) != 0);
+    }
+    lua_pushvalue(L, 1);
+    return 1;
+}
+
 /// GetRate(): the animator's playback rate (1 until SetRate changes it).
 static int anim_GetRate(lua_State* L) {
     auto* m = check_manip_base(L);
@@ -513,6 +531,8 @@ const MethodEntry animation_manipulator_methods[] = {
     {"PlayAnim",                anim_PlayAnim},
     {"SetRate",                 anim_SetRate},
     {"SetDirectionalAnim",      anim_SetDirectionalAnim},
+    {"SetOverwriteMode",        anim_SetOverwriteMode},
+    {"SetDisableOnSignal",      anim_SetDisableOnSignal},
     {"GetRate",                 anim_GetRate},
     {"SetAnimationFraction",    anim_SetAnimationFraction},
     {"GetAnimationFraction",    anim_GetAnimationFraction},
