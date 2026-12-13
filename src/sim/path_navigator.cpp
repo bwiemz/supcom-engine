@@ -560,11 +560,13 @@ void PathNavigator::on_path_event(bool /*reached*/, const std::vector<Cell>& cel
             goal_problem_ = true;
             return;
         }
-        // Short of the goal: its centre goes on the end, if no unit holds it.
+        // Moho's CanOccupyTargetCell.
         if (!cell_in_goal(path_back())) {
             goal_problem_ = true;
             const Cell centre = goal_centre(goal_);
-            if (can_transition(centre, centre)) path_.push_back(centre);
+            if (can_occupy(centre, centre)) {
+                path_.push_back(centre);
+            }
         }
         search_fail_count_ = 0;
         retry_delay_ = 0;

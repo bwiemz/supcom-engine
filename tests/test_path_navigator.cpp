@@ -126,13 +126,14 @@ struct Walk {
     const path::MobileBlockers* blockers = nullptr;
     /// SetNavigatorPersonalPosMaxDistance's cells (Moho's 50)
     f32 personal = 50.0f;
+    i32 pathcap = 100000;
 
     PathWorld world() const {
         PathWorld w{terrain.get(),
                     &grid,
                     {0, 0, static_cast<i32>(kMap), static_cast<i32>(kMap)},
                     false,
-                    100000};
+                    pathcap};
         w.blockers = blockers;
         w.owner = EntityId::of(1, 1);
         w.personal_pos_max_distance = personal;
@@ -234,6 +235,31 @@ TEST_CASE("A navigator's search for a goal in water its land unit fits nowhere o
     w.step();
     REQUIRE(w.nav.state() == State::Searching);
     CHECK(w.nav.finder().pathcap() == (in_water ? 1000 : 100000));
+}
+
+TEST_CASE("A way that stops short of its goal ends on the goal's centre only if the unit could "
+          "stand there: in deep water or on a structure it stops on the way's last cell",
+          "[path_navigator]") {
+    enum class Centre { Water, Structure, Free };
+    const Centre centre = GENERATE(Centre::Water, Centre::Structure, Centre::Free);
+    Walk w;
+    Cell goal{100, 64};
+    if (centre == Centre::Water) {
+        w.terrain = lake_terrain(kMap);
+        goal = {85, 85};
+    } else if (centre == Centre::Structure) {
+        w.grid.fill(oc::kLand, {94, 58, 107, 71}, true);
+    } else {
+        w.pathcap = 12;
+    }
+    w.start(0, 20.5f, 64.5f, goal);
+    tick_until([&] { w.step(); }, "it has its way", 50,
+               [&] { return w.nav.state() == State::HasPath; });
+    REQUIRE(w.nav.goal_problem());
+    const Cell last = w.nav.path().back();
+    CHECK((last == goal) == (centre == Centre::Free));
+    w.run();
+    CHECK(w.nav.current() == (centre == Centre::Free ? goal : last));
 }
 
 TEST_CASE("A navigator asks its army, then takes its unit to the goal, cutting straight where "
