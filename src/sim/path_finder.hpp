@@ -122,8 +122,8 @@ public:
     /// its alt one), and whether it is on the Water layer (where SUB
     /// doesn't count).
     void set_unit(const blueprints::Footprint& fp, i32 footprint_class, bool on_water);
-    /// Moho's SetGoal: also whether the goal's edge leaves the playable
-    /// area. Uses the world's playable area as last prepared.
+    /// Moho's SetGoal: also whether its footprint fits on any cell of the
+    /// goal's edge, in the world as last prepared.
     void set_goal(const NavGoal& goal);
     /// Moho's QueueSearch, less the queueing: a search of `type` from
     /// `anchor` for the unit standing at (x, z). Its footprint test runs only
@@ -135,7 +135,7 @@ public:
     // Traveler
     i32 footprint_class() const override { return class_; }
     Cell anchor() const override { return anchor_; }
-    i32 pathcap() const override { return world_.pathcap; }
+    i32 pathcap() const override;
     f32 heuristic(Cell c) const override;
     bool is_goal(Cell c) const override;
     bool should_search_rect(const OccupancyRect& r) const override;
@@ -191,7 +191,7 @@ public:
     bool has_result() const { return has_result_; }
     bool reached() const { return reached_; }
     const std::vector<Cell>& path() const { return path_; }
-    bool goal_boundary_blocked() const { return goal_boundary_blocked_; }
+    bool goal_fits() const { return goal_fits_; }
     const FixedHistory& history() const { return history_; }
 
     /// Fast interior check: true when all 8 neighbours of `(x, z)` are guaranteed `in_bounds`.
@@ -216,7 +216,7 @@ private:
     i32 max_span_ = 1;
     SearchType type_ = SearchType::None;
     bool on_water_ = false;
-    bool goal_boundary_blocked_ = false;
+    bool goal_fits_ = false;
     bool inside_playable_ = false;
     bool has_occupancy_mask_ = false;
     bool has_result_ = false;

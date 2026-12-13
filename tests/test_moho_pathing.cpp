@@ -12,6 +12,7 @@
 #include "core/worker_pool.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
+#include "lua/session_manager.hpp"
 #include "lua/sim_bindings.hpp"
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
@@ -225,6 +226,52 @@ TEST_CASE("With Moho pathing a unit put above the ground drops onto it only if i
     }
     INFO(bp << " " << motion << " immobile " << immobile);
     CHECK(u.position().y == Catch::Approx(drops ? 10.0f : 13.0f));
+}
+
+TEST_CASE("With Moho pathing a unit's searches take the pathcap its scenario sets for its motion "
+          "type (ScenarioInfo.pathcap_land, _sea, _both), else the map's",
+          "[moho_pathing]") {
+    const auto [key, motion, expected] = GENERATE(
+        table<const char*, const char*, i32>({{"", "RULEUMT_Land", 500},
+                                              {"pathcap_land", "RULEUMT_Land", 300},
+                                              {"pathcap_sea", "RULEUMT_Land", 500},
+                                              {"pathcap_both", "RULEUMT_Land", 500},
+                                              {"pathcap_sea", "RULEUMT_Water", 300},
+                                              {"pathcap_both", "RULEUMT_Amphibious", 300},
+                                              {"pathcap_land", "RULEUMT_Amphibious", 500}}));
+    World w(true);
+    REQUIRE(w.state.do_string(std::string("ScenarioInfo = {") + (*key ? key : "unused") + " = 300}")
+                .ok());
+    osc::lua::apply_path_capacity_scenario(w.state.raw(), w.sim);
+    lua_settop(w.state.raw(), 0);
+    Unit& tank = *w.make("tank", 20.5f, 20.5f);
+    tank.set_motion_type(motion);
+    World::move(tank, 100.5f, 90.5f);
+    w.sim.tick();
+    w.sim.tick();
+    INFO(key << " " << motion);
+    REQUIRE(tank.navigator().moho_active());
+    CHECK(tank.navigator().moho_path().finder().pathcap() == expected);
+}
+
+TEST_CASE("With Moho pathing an army's pathcaps from its scenario survive a save and load",
+          "[moho_pathing]") {
+    using Layer = osc::sim::ArmyBrain::PathLayer;
+    World a(true);
+    REQUIRE(a.state.do_string("ScenarioInfo = {pathcap_sea = 700, pathcap_both = 1200.5}").ok());
+    osc::lua::apply_path_capacity_scenario(a.state.raw(), a.sim);
+    lua_settop(a.state.raw(), 0);
+    const osc::sim::SavedGame save = osc::sim::save_game(a.sim, "pathcaps");
+    REQUIRE_FALSE(save.snapshot.empty());
+
+    World b(true);
+    const std::string err = osc::sim::load_snapshot(b.sim, save.snapshot);
+    INFO(err);
+    REQUIRE(err.empty());
+    const osc::sim::ArmyBrain& army = *b.sim.get_army(0);
+    CHECK_FALSE(army.pathcap(Layer::Land).has_value());
+    CHECK(army.pathcap(Layer::Sea).value_or(-1) == 700);
+    CHECK(army.pathcap(Layer::Both).value_or(-1) == 1200);
 }
 
 TEST_CASE("With Moho pathing a tank's move asks its army, follows the cells and stops in its "

@@ -298,6 +298,14 @@ public:
     /// Its No Rush zone's centre off its start (Moho's mNoRushOffset).
     const Vector3& no_rush_offset() const { return no_rush_offset_; }
     void set_no_rush_offset(const Vector3& offset) { no_rush_offset_ = offset; }
+    /// Moho's PathCapacityLand/Sea/Both (ScenarioInfo.pathcap_land, _sea, _both), else the map's.
+    enum class PathLayer : u8 { Land, Sea, Both };
+    std::optional<i32> pathcap(PathLayer layer) const {
+        return pathcaps_[static_cast<size_t>(layer)];
+    }
+    void set_pathcap(PathLayer layer, std::optional<i32> cap) {
+        pathcaps_[static_cast<size_t>(layer)] = cap;
+    }
 
     // --- Current enemy ---
     i32 current_enemy_index() const { return current_enemy_index_; }
@@ -516,6 +524,7 @@ private:
     void sync_dense_alliances();
     Vector3 start_position_;
     Vector3 no_rush_offset_;
+    std::array<std::optional<i32>, 3> pathcaps_{};
     std::unique_ptr<InfluenceMap> influence_map_;
     i32 current_enemy_index_ = -1; // -1 = no current enemy
     std::vector<AttackVector> attack_vectors_;
