@@ -440,7 +440,9 @@ bool flies_winged_on_guard(const Unit& unit) {
     // UNITSTATE_Guarding lasts the guard task's life; an attack it breaks
     // off for is its own order here, at the head of the queue.
     const auto& queue = unit.command_queue();
-    if (queue.empty() || queue.front().type != CommandType::Guard) return false;
+    if (!unit.guarding() || queue.front().type != CommandType::Guard) {
+        return false;
+    }
     return !unit.is_building() && !unit.is_repairing() && !unit.has_unit_state("Ferrying") &&
            !unit.has_unit_state("Attacking");
 }
@@ -486,8 +488,7 @@ void fly_air_move(Unit& unit, const AirMove& move, SimState* sim, const map::Ter
     if (winged) {
         const f32 limited = std::min(std::sqrt(want.x * want.x + want.z * want.z), top);
         const bool near = start_turn > limited;
-        const auto& queue = unit.command_queue();
-        const bool guarding = !queue.empty() && queue.front().type == CommandType::Guard;
+        const bool guarding = unit.guarding();
         Vector3 selected = facing;
         if (!near || guarding) {
             selected = want_len > 0.0f
@@ -661,8 +662,8 @@ bool compute_speed_through_readonly(const Unit& u) {
     if (!through && !q.empty()) {
         const UnitCommand& current = q.front();
         static const CategoryName kExperimental{"EXPERIMENTAL"};
-        if (current.type == CommandType::Guard && u.can_fly() &&
-            !u.has_unit_state(UnitState::Ferrying) && !u.has_category(kExperimental)) {
+        if (u.guarding() && u.can_fly() && !u.has_unit_state(UnitState::Ferrying) &&
+            !u.has_category(kExperimental)) {
             through = true;
         } else {
             through = q.size() > 1 && busy(current.type) && busy(q[1].type);
@@ -737,8 +738,7 @@ void compute_air_move_into(const Unit& unit, const AirMove& move, const Vector3&
     if (winged) {
         const f32 limited = std::min(std::sqrt(want.x * want.x + want.z * want.z), top);
         const bool near = start_turn > limited;
-        const auto& queue = unit.command_queue();
-        const bool guarding = !queue.empty() && queue.front().type == CommandType::Guard;
+        const bool guarding = unit.guarding();
         Vector3 selected = facing;
         if (!near || guarding) {
             selected = want_len > 0.0f

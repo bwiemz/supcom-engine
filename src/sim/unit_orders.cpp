@@ -652,7 +652,9 @@ bool Unit::tick_orders(f64 dt, SimContext& ctx, f32 econ_eff) {
         note_queue_head();
         // Orders run script callbacks, which may destroy this unit (it stays
         // allocated until the beat ends, see EntityRegistry::collect_garbage).
-        if (destroyed() || !in_registry()) return false;
+        if (order_step_ended()) {
+            return false;
+        }
         if (!command_queue_.front().begun) {
             // Moho's IAiCommandDispatchImpl::Execute, on UNITSTATE_Attached or
             // UNITSTATE_BlockCommandQueue.
@@ -666,7 +668,9 @@ bool Unit::tick_orders(f64 dt, SimContext& ctx, f32 econ_eff) {
                 const u32 order = command_queue_.front().command_id;
                 const bool makes =
                     dispatch_makes_build_task(ctx.L, *this, command_queue_.front(), ctx);
-                if (destroyed() || !in_registry()) return false;
+                if (order_step_ended()) {
+                    return false;
+                }
                 if (command_queue_.empty() || command_queue_.front().command_id != order) {
                     continue;
                 }
@@ -767,7 +771,9 @@ void Unit::begin_order(UnitCommand& cmd, SimContext& ctx) {
     }
     for (size_t i = 0; i < weapons_.size(); ++i) {
         // A script may kill the unit, and with it its weapons.
-        if (destroyed() || is_dying()) return;
+        if (order_step_ended() || is_dying()) {
+            return;
+        }
         weapons_[i]->drop_target(L);
     }
 }
@@ -776,18 +782,18 @@ bool Unit::engage(UnitCommand& cmd, lua_State* L) {
     cmd.engaged = true;
     const UnitCommand* const order = &cmd;
     for (size_t i = 0; i < weapons_.size(); ++i) {
-        if (destroyed() || is_dying()) {
+        if (order_step_ended() || is_dying()) {
             return false;
         }
         weapons_[i]->drop_target(L);
         weapons_[i]->target_check_clock = 0;
         // A weapon that needs readying hears of the order's target at once
         // (UnitWeapon::NotifyOnGotTarget), before it takes it
-        if (weapons_[i]->need_prep && !destroyed() && !is_dying()) {
+        if (weapons_[i]->need_prep && !order_step_ended() && !is_dying()) {
             weapons_[i]->call_script(L, "OnGotTarget");
         }
     }
-    return !destroyed() && !is_dying() && !command_queue_.empty() &&
+    return !order_step_ended() && !is_dying() && !command_queue_.empty() &&
            &command_queue_.front() == order;
 }
 
@@ -890,7 +896,7 @@ OrderStep Unit::order_special_action(UnitCommand& cmd, SimContext& ctx) {
         }
         lua_settop(L, top);
     }
-    if (destroyed() || !in_registry()) {
+    if (order_step_ended()) {
         return OrderStep::Gone;
     }
     // The script may have changed the queue (Moho's dispatch then starts
@@ -935,7 +941,9 @@ OrderStep Unit::order_pause(lua_State* L) {
     const UnitCommand* head = &command_queue_.front();
     const u32 order_id = head->command_id;
     pause(L, !paused_);
-    if (destroyed() || !in_registry()) return OrderStep::Gone;
+    if (order_step_ended()) {
+        return OrderStep::Gone;
+    }
     if (!command_queue_.empty() && &command_queue_.front() == head &&
         command_queue_.front().command_id == order_id)
         command_queue_.pop_front();
@@ -1241,7 +1249,7 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
         if (!cmd.engaged && (in_reach || dist2 < engage_distance * engage_distance)) {
             ask_attacker();
             if (!engage(cmd, ctx.L)) {
-                return destroyed() ? OrderStep::Gone : OrderStep::Hold;
+                return order_step_ended() ? OrderStep::Gone : OrderStep::Hold;
             }
         }
         if (cmd.engaged) {
@@ -1258,7 +1266,7 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
         if (!cmd.engaged && (in_reach || dist2 < engage_distance * engage_distance)) {
             ask_attacker();
             if (!engage(cmd, ctx.L)) {
-                return destroyed() ? OrderStep::Gone : OrderStep::Hold;
+                return order_step_ended() ? OrderStep::Gone : OrderStep::Hold;
             }
         }
         if (cmd.engaged) {
@@ -1354,7 +1362,7 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
                 ask_attacker();
             }
             if (!engage(cmd, ctx.L)) {
-                return destroyed() ? OrderStep::Gone : OrderStep::Hold;
+                return order_step_ended() ? OrderStep::Gone : OrderStep::Hold;
             }
         }
         // Moho's AAS_6: while its target weapon passes over the target (ReTargetOnMiss), the
@@ -1452,7 +1460,7 @@ OrderStep Unit::order_attack_ground(UnitCommand& cmd, SimContext& ctx) {
                 return OrderStep::Next;
             }
             if (!engage(cmd, ctx.L)) {
-                return destroyed() ? OrderStep::Gone : OrderStep::Hold;
+                return order_step_ended() ? OrderStep::Gone : OrderStep::Hold;
             }
         }
         if (cmd.engaged) {
@@ -1469,7 +1477,7 @@ OrderStep Unit::order_attack_ground(UnitCommand& cmd, SimContext& ctx) {
             ((weapon && weapon->in_firing_range(*this, at)) ||
              dist2 < engage_distance * engage_distance) &&
             !engage(cmd, ctx.L)) {
-            return destroyed() ? OrderStep::Gone : OrderStep::Hold;
+            return order_step_ended() ? OrderStep::Gone : OrderStep::Hold;
         }
         if (cmd.engaged) {
             navigator_.abort_move();
@@ -1491,13 +1499,13 @@ OrderStep Unit::order_attack_ground(UnitCommand& cmd, SimContext& ctx) {
             return OrderStep::Next;
         }
         if (!cmd.engaged && !engage(cmd, ctx.L)) {
-            return destroyed() ? OrderStep::Gone : OrderStep::Hold;
+            return order_step_ended() ? OrderStep::Gone : OrderStep::Hold;
         }
         return OrderStep::Hold;
     }
     if (weapon && weapon->in_firing_range(*this, at)) {
         if (!cmd.engaged && !engage(cmd, ctx.L)) {
-            return destroyed() ? OrderStep::Gone : OrderStep::Hold;
+            return order_step_ended() ? OrderStep::Gone : OrderStep::Hold;
         }
         cmd.has_slot = false; // the formation dropped, as on a unit
         if (!can_fly()) {
@@ -1592,11 +1600,11 @@ OrderStep Unit::order_build_mobile(UnitCommand& cmd, f64 dt, SimContext& ctx, f3
             if (!meets_build_restriction(L, ctx.sim, cmd.blueprint_id, cmd.target_pos)) {
                 command_queue_.pop_front();
                 call_lua_method(L, "OnFailedToBuild");
-                return destroyed() || !in_registry() ? OrderStep::Gone : OrderStep::Next;
+                return order_step_ended() ? OrderStep::Gone : OrderStep::Next;
             }
             const BuildSiteProp site =
                 find_build_site_prop(L, registry, *this, cmd.blueprint_id, cmd.target_pos);
-            if (destroyed() || !in_registry()) {
+            if (order_step_ended()) {
                 return OrderStep::Gone;
             }
             if (site.reclaim_id) {
@@ -1657,7 +1665,7 @@ OrderStep Unit::order_build_mobile(UnitCommand& cmd, f64 dt, SimContext& ctx, f3
             if (!in_range()) {
                 command_queue_.pop_front();
                 call_lua_method(L, "OnFailedToBuild");
-                return destroyed() || !in_registry() ? OrderStep::Gone : OrderStep::Next;
+                return order_step_ended() ? OrderStep::Gone : OrderStep::Next;
             }
             end_approach(cmd);
             cmd.reached = true;
@@ -1666,7 +1674,7 @@ OrderStep Unit::order_build_mobile(UnitCommand& cmd, f64 dt, SimContext& ctx, f3
         {
             const Vector3 site = build_aim_point(L, ctx.terrain, cmd.blueprint_id, cmd.target_pos);
             aim_builder_arms(&site, L);
-            if (destroyed() || !in_registry()) {
+            if (order_step_ended()) {
                 return OrderStep::Gone;
             }
         }
@@ -1687,14 +1695,14 @@ OrderStep Unit::order_build_mobile(UnitCommand& cmd, f64 dt, SimContext& ctx, f3
         if (cmd.site_tries > kSiteTries) {
             command_queue_.pop_front();
             call_lua_method(L, "OnFailedToBuild");
-            return destroyed() || !in_registry() ? OrderStep::Gone : OrderStep::Next;
+            return order_step_ended() ? OrderStep::Gone : OrderStep::Next;
         }
         // Moho's TASKSTATE_Processing
         if (!find_build_site_frame(registry, cmd.blueprint_id, cmd.target_pos)) {
             if (build_site_taken(L, *ctx.sim, army(), cmd.blueprint_id, cmd.target_pos)) {
                 command_queue_.pop_front();
                 call_lua_method(L, "OnFailedToBuild");
-                return destroyed() || !in_registry() ? OrderStep::Gone : OrderStep::Next;
+                return order_step_ended() ? OrderStep::Gone : OrderStep::Next;
             }
             if (units_on_site(cmd, ctx)) {
                 return OrderStep::Hold;
@@ -1714,7 +1722,9 @@ OrderStep Unit::order_build_mobile(UnitCommand& cmd, f64 dt, SimContext& ctx, f3
                 command_queue_.pop_front();
             return OrderStep::Next;
         }
-        if (destroyed() || !in_registry()) return OrderStep::Gone;
+        if (order_step_ended()) {
+            return OrderStep::Gone;
+        }
         if (command_queue_.empty() || &command_queue_.front() != &cmd ||
             command_queue_.front().command_id != order_id)
             return OrderStep::Next;
@@ -1722,7 +1732,7 @@ OrderStep Unit::order_build_mobile(UnitCommand& cmd, f64 dt, SimContext& ctx, f3
             wreck && !wreck->destroyed()) {
             registry.destroy(*wreck);
         }
-        if (destroyed() || !in_registry()) {
+        if (order_step_ended()) {
             return OrderStep::Gone;
         }
         if (command_queue_.empty() || &command_queue_.front() != &cmd ||
@@ -1742,7 +1752,9 @@ OrderStep Unit::order_build_mobile(UnitCommand& cmd, f64 dt, SimContext& ctx, f3
         return OrderStep::Hold;
     }
     if (!progress_build(dt, registry, L, ctx.pathfinding_grid, econ_eff)) {
-        if (destroyed() || !in_registry()) return OrderStep::Gone;
+        if (order_step_ended()) {
+            return OrderStep::Gone;
+        }
         // Completion scripts may clear or replace the command referenced by cmd.
         if (!command_queue_.empty() && &command_queue_.front() == &cmd &&
             command_queue_.front().command_id == order_id)
@@ -1757,7 +1769,7 @@ OrderStep Unit::order_build_in_place(UnitCommand& cmd, f64 dt, SimContext& ctx, 
     auto* L = ctx.L;
     if (cmd.type == CommandType::BuildFactory && lost_work(cmd, ctx)) {
         remove_command(cmd.command_id, ctx);
-        return destroyed() || !in_registry() ? OrderStep::Gone : OrderStep::Next;
+        return order_step_ended() ? OrderStep::Gone : OrderStep::Next;
     }
     // A factory whose unit is done keeps the order while it rolls the unit
     // off (holds_for_rolloff), and only then goes on to its next.
@@ -1791,7 +1803,9 @@ OrderStep Unit::order_build_in_place(UnitCommand& cmd, f64 dt, SimContext& ctx, 
             return OrderStep::Next;
         }
         // OnAssignedFocusEntity and OnStartBuild may have taken the order
-        if (destroyed() || !in_registry()) return OrderStep::Gone;
+        if (order_step_ended()) {
+            return OrderStep::Gone;
+        }
         if (command_queue_.empty() || &command_queue_.front() != &cmd ||
             command_queue_.front().command_id != building)
             return OrderStep::Next;
@@ -2078,7 +2092,7 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, f64 dt, SimContext& ctx) {
         }
         reclaim_rate_ = static_cast<f32>(1.0 / costs.time);
         begin_reclaim(cmd.target_id, ctx.L, ctx.registry);
-        if (destroyed() || !in_registry()) {
+        if (order_step_ended()) {
             return OrderStep::Gone;
         }
 
@@ -2137,7 +2151,7 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, f64 dt, SimContext& ctx) {
         const u32 order_id = cmd.command_id;
         const EntityId reclaimed_id = cmd.target_id;
         notify_focus_assigned(L);
-        if (destroyed() || !in_registry()) {
+        if (order_step_ended()) {
             return OrderStep::Gone;
         }
         // The script may have changed the queue, or ended the target.
@@ -2156,7 +2170,7 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, f64 dt, SimContext& ctx) {
             return OrderStep::Hold;
         }
         const EntityId wreck_id = reclaim_into_wreck(cmd.target_id, registry, L);
-        if (destroyed() || !in_registry()) {
+        if (order_step_ended()) {
             return OrderStep::Gone;
         }
         auto* wreck = wreck_id ? registry.find(wreck_id) : nullptr;
@@ -2172,7 +2186,7 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, f64 dt, SimContext& ctx) {
         // The wreck is its focus now (SetFocusEntity on what
         // CreateWreckageProp returned).
         notify_focus_assigned(L);
-        if (destroyed() || !in_registry()) {
+        if (order_step_ended()) {
             return OrderStep::Gone;
         }
         return OrderStep::Hold;
@@ -2279,7 +2293,7 @@ OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ
         if (is_repairing()) stop_repairing(L, registry);
         const Vector3 at = rtarget->position();
         aim_builder_arms(&at, L);
-        if (destroyed() || !in_registry()) {
+        if (order_step_ended()) {
             return OrderStep::Gone;
         }
         if (turns_to_face(at) || awaits_arm() || waits_out_task(cmd) || waits_paused(cmd)) {
@@ -2307,7 +2321,7 @@ OrderStep Unit::order_silo_assist(UnitCommand& cmd, f64 dt, SimContext& ctx, f32
         }
         const Vector3 at = silo.position();
         aim_builder_arms(&at, ctx.L);
-        if (destroyed() || !in_registry()) {
+        if (order_step_ended()) {
             return OrderStep::Gone;
         }
         if (turns_to_face(at) || awaits_arm() || waits_out_task(cmd) || waits_paused(cmd)) {
@@ -2319,7 +2333,7 @@ OrderStep Unit::order_silo_assist(UnitCommand& cmd, f64 dt, SimContext& ctx, f32
         silo_assist_id_ = cmd.target_id;
         notify_focus_assigned(ctx.L);
         call_build_callback(ctx.L, "OnStartBuild", &silo, "Repair");
-        if (destroyed() || !in_registry()) {
+        if (order_step_ended()) {
             return OrderStep::Gone;
         }
         if (silo_assist_id_ != cmd.target_id) {
@@ -2375,7 +2389,7 @@ OrderStep Unit::order_repair_construction(UnitCommand& cmd, f64 dt, SimContext& 
         if (costs.time <= 0) return done();
         const Vector3 at = target.position();
         aim_builder_arms(&at, ctx.L);
-        if (destroyed() || !in_registry()) {
+        if (order_step_ended()) {
             return OrderStep::Gone;
         }
         if (turns_to_face(at) || awaits_arm() || (guarding ? task_waits : waits_out_task(cmd)) ||
@@ -2403,7 +2417,7 @@ OrderStep Unit::order_repair_construction(UnitCommand& cmd, f64 dt, SimContext& 
         // OnStartBuild
         notify_focus_assigned(ctx.L);
         call_build_callback(ctx.L, "OnStartBuild", registry.find(tid), "Repair");
-        if (destroyed() || !in_registry()) {
+        if (order_step_ended()) {
             return OrderStep::Gone;
         }
         if (build_repairs_ && build_target_id_ == tid) {
@@ -2413,7 +2427,9 @@ OrderStep Unit::order_repair_construction(UnitCommand& cmd, f64 dt, SimContext& 
     // It builds alongside any builder; whoever completes it finishes it
     // (OnStopBeingBuilt, once).
     if (progress_build(dt, registry, ctx.L, ctx.pathfinding_grid, econ_eff)) return OrderStep::Hold;
-    if (destroyed() || !in_registry()) return OrderStep::Gone;
+    if (order_step_ended()) {
+        return OrderStep::Gone;
+    }
     return done();
 }
 
@@ -2426,12 +2442,14 @@ OrderStep Unit::order_capture(UnitCommand& cmd, f64 /*dt*/, SimContext& ctx) {
     // Whether `cmd` is still this unit's head order: the scripts the task
     // runs may change the queue, or end the unit.
     const auto still_head = [&] {
-        return !destroyed() && in_registry() && !command_queue_.empty() &&
-               &command_queue_.front() == &cmd && command_queue_.front().command_id == order_id;
+        return !order_step_ended() && !command_queue_.empty() && &command_queue_.front() == &cmd &&
+               command_queue_.front().command_id == order_id;
     };
     // The task ends (TaskTick returns -1), and its order with it.
     const auto end = [&] {
-        if (destroyed() || !in_registry()) return OrderStep::Gone;
+        if (order_step_ended()) {
+            return OrderStep::Gone;
+        }
         if (still_head()) {
             end_approach(cmd);
             free_order_reservation(ctx.sim);
@@ -2496,16 +2514,18 @@ OrderStep Unit::order_capture(UnitCommand& cmd, f64 /*dt*/, SimContext& ctx) {
         if (is_capturing()) {
             stop_capturing(L, registry);
             if (!still_head()) {
-                return destroyed() || !in_registry() ? OrderStep::Gone : OrderStep::Next;
+                return order_step_ended() ? OrderStep::Gone : OrderStep::Next;
             }
         }
         // TASKSTATE_Starting
         if (!start_capture(cmd, registry, L)) return end();
         // Its scripts may have taken the order away: the task goes with it
         if (!still_head()) {
-            if (destroyed() || !in_registry()) return OrderStep::Gone;
+            if (order_step_ended()) {
+                return OrderStep::Gone;
+            }
             stop_capturing(L, registry);
-            return destroyed() || !in_registry() ? OrderStep::Gone : OrderStep::Next;
+            return order_step_ended() ? OrderStep::Gone : OrderStep::Next;
         }
     } else {
         abort_move();
@@ -2783,12 +2803,16 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
     if (!target || target->destroyed() || !target->is_unit()) {
         const u32 cmd_id = cmd.command_id;
         end_guard_build(registry, L); // scripts may run: `cmd` may be gone
-        if (destroyed() || !in_registry()) return OrderStep::Gone;
+        if (order_step_ended()) {
+            return OrderStep::Gone;
+        }
         if (rebuilder) {
             // Its repair of it goes with it: the Guard staying, nothing else
             // would stop it (end_gone_tasks keeps a guard's repair).
             if (is_repairing()) stop_repairing(L, registry);
-            if (destroyed() || !in_registry()) return OrderStep::Gone;
+            if (order_step_ended()) {
+                return OrderStep::Gone;
+            }
             if (command_queue_.empty() || command_queue_.front().command_id != cmd_id)
                 return OrderStep::Next;
             return order_guard_point(cmd, ctx);
@@ -2822,6 +2846,17 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
     const bool helps = helping();
     if (helps) {
         cmd.handout_wait = -1;
+    }
+    // Moho's repair task runs above the guard task, and ends once its build is done.
+    if (build_repairs_ && is_building()) {
+        const Entity* built = registry.find(build_target_id_);
+        if (built && !built->destroyed() && built->is_unit() &&
+            !static_cast<const Unit*>(built)->is_being_built()) {
+            stop_assisting(L, &registry);
+            if (order_step_ended()) {
+                return OrderStep::Gone;
+            }
+        }
     }
     const auto hands_out = [&] {
         if (cmd.handout_wait < 0) {
@@ -3030,7 +3065,7 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
                 if (is_building()) stop_assisting(ctx.L, &ctx.registry);
                 const Vector3 at = guarded_build->position();
                 aim_builder_arms(&at, ctx.L);
-                if (destroyed() || !in_registry()) {
+                if (order_step_ended()) {
                     return OrderStep::Gone;
                 }
                 if (!turns_to_face(at) && !awaits_arm() && !task_waits && !waits_paused(cmd)) {
@@ -3061,7 +3096,7 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
                     notify_focus_assigned(ctx.L); // CBuildTaskHelper::SetFocus
                     call_build_callback(ctx.L, "OnStartBuild", registry.find(target_build_id),
                                         sc.build_order.c_str());
-                    if (destroyed() || !in_registry()) {
+                    if (order_step_ended()) {
                         return OrderStep::Gone;
                     }
                     if (build_target_id_ == target_build_id) {
@@ -3073,7 +3108,9 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
             // Progress the build with our own build rate
             if (build_target_id_) {
                 const bool building_on = progress_build_assist(dt, registry, ctx.L, econ_eff);
-                if (destroyed() || !in_registry()) return OrderStep::Gone;
+                if (order_step_ended()) {
+                    return OrderStep::Gone;
+                }
                 if (!building_on) {
                     stop_assisting(ctx.L, &ctx.registry);
                 }
@@ -3095,7 +3132,7 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
                 if (is_reclaiming()) stop_reclaiming(ctx.L, &ctx.registry);
 
                 begin_reclaim(target_reclaim_id, ctx.L, ctx.registry);
-                if (destroyed() || !in_registry()) {
+                if (order_step_ended()) {
                     return OrderStep::Gone;
                 }
 
@@ -3119,7 +3156,9 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
                 const bool held = reclaim_held_by_pause(*this, guarded_reclaim, ctx);
                 const bool reclaiming_on =
                     progress_reclaim_assist(held ? 0.0 : dt, registry, ctx.L);
-                if (destroyed() || !in_registry()) return OrderStep::Gone; // its focus' script
+                if (order_step_ended()) {
+                    return OrderStep::Gone; // its focus' script
+                }
                 if (!reclaiming_on) {
                     stop_reclaiming(ctx.L, &ctx.registry);
                 }
@@ -3151,7 +3190,7 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
             if (silo_assist_id_ != cmd.target_id && !paused_) {
                 const Vector3 at = target_unit->position();
                 aim_builder_arms(&at, ctx.L);
-                if (destroyed() || !in_registry()) {
+                if (order_step_ended()) {
                     return OrderStep::Gone;
                 }
                 if (!turns_to_face(at) && !awaits_arm() && !task_waits) {
@@ -3161,7 +3200,7 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
                     silo_assist_id_ = cmd.target_id;
                     notify_focus_assigned(ctx.L);
                     call_build_callback(ctx.L, "OnStartBuild", target_unit, "Repair");
-                    if (destroyed() || !in_registry()) {
+                    if (order_step_ended()) {
                         return OrderStep::Gone;
                     }
                     if (silo_assist_id_ == cmd.target_id) {
@@ -3213,7 +3252,7 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
                     if (is_repairing()) stop_repairing(L, registry);
                     const Vector3 at = target->position();
                     aim_builder_arms(&at, L);
-                    if (destroyed() || !in_registry()) {
+                    if (order_step_ended()) {
                         return OrderStep::Gone;
                     }
                     if (!turns_to_face(at) && !awaits_arm() && !task_waits && !waits_paused(cmd)) {
@@ -3634,7 +3673,7 @@ OrderStep Unit::guard_factory_queue(UnitCommand& cmd, Unit& target_unit, f64 dt,
 OrderStep Unit::guard_follow(const Unit& target, bool working,
                              const std::optional<Vector3>& winged_goal, SimContext& ctx) {
     auto& registry = ctx.registry;
-    if (flies_winged_on_guard(*this) && ctx.sim && !destroyed() && in_registry()) {
+    if (flies_winged_on_guard(*this) && ctx.sim && !order_step_ended()) {
         const Entity* focus = is_reclaiming()  ? registry.find(reclaim_target_id_)
                               : is_capturing() ? registry.find(capture_target_id_)
                                                : nullptr;
@@ -3652,7 +3691,7 @@ OrderStep Unit::guard_follow(const Unit& target, bool working,
         set_course({.kind = AirCourse::Kind::Winged, .at = goal});
         return OrderStep::Hold;
     }
-    if (!working && !destroyed() && in_registry()) {
+    if (!working && !order_step_ended()) {
         static const CategoryName kEngineer{"ENGINEER"};
         const f32 follow = has_category(kEngineer) ? 2 * max_build_distance_ : 10.0f;
         const f32 gdx = target.position().x - position().x;
@@ -3690,7 +3729,9 @@ OrderStep Unit::order_dive(lua_State* L) {
             start_surfacing(L);
         else if (vert_motion_ == VertMotion::Up || layer_ == "Water") start_dive(L);
     }
-    if (destroyed() || !in_registry()) return OrderStep::Gone;
+    if (order_step_ended()) {
+        return OrderStep::Gone;
+    }
     if (!command_queue_.empty() && &command_queue_.front() == head &&
         command_queue_.front().command_id == order_id)
         command_queue_.pop_front();
@@ -3860,7 +3901,9 @@ OrderStep Unit::order_transport_pickup(UnitCommand& cmd, SimContext& ctx) {
     if (pickup_phase_ == PickupPhase::None) {
         set_unit_state(UnitState::TransportLoading, true);
         call_lua_method(L, "OnStartTransportLoading");
-        if (destroyed() || !in_registry()) return OrderStep::Gone;
+        if (order_step_ended()) {
+            return OrderStep::Gone;
+        }
         pickup_phase_ = PickupPhase::Holding;
         pickup_ticks_ = 0;
     }
@@ -3879,7 +3922,7 @@ OrderStep Unit::order_transport_pickup(UnitCommand& cmd, SimContext& ctx) {
         }
         if (!transport_cold_ || transport_cold_->pickup_ids.empty()) {
             finish_pickup(false, L);
-            if (destroyed() || !in_registry()) {
+            if (order_step_ended()) {
                 return OrderStep::Gone;
             }
             return finish_order();
@@ -3908,7 +3951,9 @@ OrderStep Unit::order_transport_pickup(UnitCommand& cmd, SimContext& ctx) {
         if (!begin_pickup(wanted, true, L)) return OrderStep::Gone;
         if (!transport_cold_ || transport_cold_->pickup_ids.empty()) {
             finish_pickup(false, L);
-            if (destroyed() || !in_registry()) return OrderStep::Gone;
+            if (order_step_ended()) {
+                return OrderStep::Gone;
+            }
             return finish_order();
         }
     }
@@ -3963,7 +4008,9 @@ bool Unit::begin_pickup(const std::vector<Unit*>& wanted, bool announce_full, lu
     }
     if (full && announce_full) {
         call_lua_method(L, "OnTransportFull");
-        if (destroyed() || !in_registry()) return false;
+        if (order_step_ended()) {
+            return false;
+        }
     }
     if (!transport_cold_ || transport_cold_->pickup_ids.empty()) {
         return true;
@@ -3978,7 +4025,9 @@ bool Unit::begin_pickup(const std::vector<Unit*>& wanted, bool announce_full, lu
         fx * fx + fz * fz > 1e-6f ? euler_to_quat(dmath::atan2(fx, fz), 0, 0) : orientation();
     if (is_air_unit()) {
         call_lua_method(L, "OnTransportOrdered");
-        if (destroyed() || !in_registry()) return false;
+        if (order_step_ended()) {
+            return false;
+        }
         pickup_phase_ = PickupPhase::Flying;
     } else {
         abort_move();
@@ -4046,7 +4095,9 @@ Unit::PickupStep Unit::pickup_step(SimContext& ctx) {
         return hover();
     }
     finish_pickup(pickup_ticks_ <= kPickupTimeoutTicks, L);
-    if (destroyed() || !in_registry()) return PickupStep::Gone;
+    if (order_step_ended()) {
+        return PickupStep::Gone;
+    }
     return PickupStep::Done;
 }
 
@@ -4066,7 +4117,9 @@ void Unit::finish_pickup(bool completed, lua_State* L) {
     pickup_ticks_ = 0;
     call_lua_method(L, "OnStopTransportLoading");
     set_unit_state(UnitState::TransportLoading, false);
-    if (!completed && !destroyed() && in_registry()) call_lua_method(L, "OnTransportAborted");
+    if (!completed && !order_step_ended()) {
+        call_lua_method(L, "OnTransportAborted");
+    }
 }
 
 void Unit::abandon_beam_up(const map::Terrain* terrain, lua_State* L) {
@@ -4098,7 +4151,7 @@ bool Unit::hover_low(f64 dt, SimContext& ctx) {
     if (current_altitude_ > transport_hover_height_) {
         set_unit_state(UnitState::MovingDown, true);
         set_vert_event("Down", ctx.L);
-        if (destroyed() || !in_registry()) {
+        if (order_step_ended()) {
             return false;
         }
     }
@@ -4108,7 +4161,7 @@ bool Unit::hover_low(f64 dt, SimContext& ctx) {
     }
     set_unit_state(UnitState::MovingDown, false);
     set_vert_event("Hover", ctx.L);
-    return !destroyed() && in_registry();
+    return !order_step_ended();
 }
 
 OrderStep Unit::order_call_transport(UnitCommand& cmd, SimContext& ctx) {
@@ -4127,7 +4180,9 @@ OrderStep Unit::order_call_transport(UnitCommand& cmd, SimContext& ctx) {
     const auto end = [&] {
         if (beam_up_ticks_ > 0) {
             abandon_beam_up(ctx.terrain, L);
-            if (destroyed() || !in_registry()) return OrderStep::Gone;
+            if (order_step_ended()) {
+                return OrderStep::Gone;
+            }
         }
         release_navigator(); // its walk to the transport ends with it
         return finish_order();
@@ -4189,7 +4244,9 @@ OrderStep Unit::order_call_transport(UnitCommand& cmd, SimContext& ctx) {
         if (beam_up_ticks_ <= 1) {
             beam_up_ticks_ = 0;
             call_lua_method(L, "OnStopTransportBeamUp");
-            if (destroyed() || !in_registry()) return OrderStep::Gone;
+            if (order_step_ended()) {
+                return OrderStep::Gone;
+            }
             if (transport->destroyed() || !transport->in_registry() || transport->is_dying()) {
                 // The transport went while the unit rose: it comes back down.
                 stand_on_ground(ctx.terrain, position(),
@@ -4199,7 +4256,9 @@ OrderStep Unit::order_call_transport(UnitCommand& cmd, SimContext& ctx) {
                 return finish_order();
             }
             attach_to_transport(transport, registry, L);
-            if (destroyed() || !in_registry()) return OrderStep::Gone;
+            if (order_step_ended()) {
+                return OrderStep::Gone;
+            }
             return finish_order();
         }
         // From where it stood to the bone, less its own height, easing in
@@ -4234,13 +4293,10 @@ OrderStep Unit::order_call_transport(UnitCommand& cmd, SimContext& ctx) {
         Vector3 wait =
             transport->transport_cold_ ? transport->transport_cold_->pickup_center : Vector3{};
         if (slot && transport->bone_data()) {
-            const Vector3 model = transport->bone_pose(slot->bone).position;
-            const f32 scale = transport->bone_data()->model_scale;
             const Quaternion pf = transport->transport_cold_
                                       ? transport->transport_cold_->pickup_facing
                                       : Quaternion{};
-            const Vector3 offset =
-                quat_rotate(pf, {model.x * scale, model.y * scale, model.z * scale});
+            const Vector3 offset = quat_rotate(pf, transport->bone_pose(slot->bone).position);
             wait = {wait.x + offset.x * 2.0f, wait.y, wait.z + offset.z * 2.0f};
         }
         walk_to(wait);
@@ -4265,7 +4321,9 @@ OrderStep Unit::order_call_transport(UnitCommand& cmd, SimContext& ctx) {
     beam_up_ticks_ = kBeamUpTicks;
     call_with_entity_and_number(L, *this, "OnStartTransportBeamUp", *transport,
                                 slot ? static_cast<f64>(slot->bone) : -1.0);
-    if (destroyed() || !in_registry()) return OrderStep::Gone;
+    if (order_step_ended()) {
+        return OrderStep::Gone;
+    }
     return OrderStep::Hold;
 }
 
@@ -4331,7 +4389,9 @@ Unit::UnloadStep Unit::unload_at(Vector3 at, const std::vector<EntityId>& ids, S
     if (!unload_step(ctx, ids)) {
         return UnloadStep::Holding;
     }
-    if (destroyed() || !in_registry()) return UnloadStep::Gone;
+    if (order_step_ended()) {
+        return UnloadStep::Gone;
+    }
     end_land_goal(ctx.sim, true);
     set_unit_state(UnitState::TransportUnloading, false);
     return UnloadStep::Done;
@@ -4352,7 +4412,9 @@ OrderStep Unit::order_staging_release(UnitCommand& cmd, SimContext& ctx) {
     move.type = CommandType::Move;
     move.target_pos = cmd.target_pos;
     detach_cargo(released, ctx.registry, ctx.L, ctx.terrain);
-    if (destroyed() || !in_registry()) return OrderStep::Gone;
+    if (order_step_ended()) {
+        return OrderStep::Gone;
+    }
     for (const EntityId id : released) {
         Entity* e = ctx.registry.find(id);
         if (!e || e->destroyed() || !e->is_unit()) continue;
@@ -4461,7 +4523,9 @@ OrderStep Unit::order_launch(UnitCommand& cmd, SimContext& ctx) {
             cmd.started = true;
             overcharge_armed_ = true;
             weapon->call_script(L, "OnEnableWeapon");
-            if (destroyed() || !in_registry()) return OrderStep::Gone;
+            if (order_step_ended()) {
+                return OrderStep::Gone;
+            }
         } else if (!overcharge) {
             // With no missile, the order asks the silo for one when
             // it is neither building one of the kind nor full (Moho's
@@ -4479,7 +4543,9 @@ OrderStep Unit::order_launch(UnitCommand& cmd, SimContext& ctx) {
             if (nuke && !cmd.started && silo_ammo(true) > 0) {
                 cmd.started = true;
                 call_lua_method(L, "OnNukeLaunched");
-                if (destroyed() || !in_registry()) return OrderStep::Gone;
+                if (order_step_ended()) {
+                    return OrderStep::Gone;
+                }
             }
         }
     }
@@ -4649,7 +4715,7 @@ OrderStep Unit::order_sacrifice(UnitCommand& cmd, SimContext& ctx) {
     sacrifice_order_ = 0;
     donate_sacrifice(*target, L);
     call_lua_method_with_entity(L, "OnStopSacrifice", target);
-    if (!destroyed() && in_registry()) {
+    if (!order_step_ended()) {
         destroy_through_script(registry, L);
     }
     return OrderStep::Gone;
@@ -4676,7 +4742,9 @@ OrderStep Unit::order_teleport(UnitCommand& cmd, lua_State* L) {
             command_queue_.pop_front();
             return OrderStep::Next;
         }
-        if (destroyed() || !in_registry()) return OrderStep::Gone;
+        if (order_step_ended()) {
+            return OrderStep::Gone;
+        }
         return OrderStep::Hold;
     }
     if (snap_serial() != teleport_snap_) {
@@ -4694,7 +4762,9 @@ OrderStep Unit::order_ferry(UnitCommand& cmd, SimContext& ctx) {
     // the last where it unloads; those between are waypoints, flown
     // out and back.
     const EntityId beacon_id = ferry_beacon(ctx, cmd);
-    if (destroyed() || !in_registry()) return OrderStep::Gone;
+    if (order_step_ended()) {
+        return OrderStep::Gone;
+    }
     if (!beacon_id) {
         command_queue_.pop_front();
         return OrderStep::Next;
@@ -4818,7 +4888,9 @@ OrderStep Unit::order_ferry(UnitCommand& cmd, SimContext& ctx) {
         if (!unload_step(ctx, {})) {
             return OrderStep::Hold;
         }
-        if (destroyed() || !in_registry()) return OrderStep::Gone;
+        if (order_step_ended()) {
+            return OrderStep::Gone;
+        }
         end_land_goal(ctx.sim, true);
         ferry_phase_ = FerryPhase::Back;
         ferry_index_ = route - 1;

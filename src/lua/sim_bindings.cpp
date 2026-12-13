@@ -3190,7 +3190,11 @@ static int l_CreateSlider(lua_State* L) {
 
     auto manip = std::make_unique<sim::SlideManipulator>();
     manip->set_bone_index(bone);
+    manip->set_owner(unit);
 
+    if (lua_gettop(L) >= 7) {
+        manip->set_world_units(lua_toboolean(L, 7) != 0);
+    }
     if (lua_type(L, 3) == LUA_TNUMBER &&
         lua_type(L, 4) == LUA_TNUMBER &&
         lua_type(L, 5) == LUA_TNUMBER) {
@@ -3200,9 +3204,6 @@ static int l_CreateSlider(lua_State* L) {
     }
     if (lua_type(L, 6) == LUA_TNUMBER) {
         manip->set_speed(static_cast<f32>(lua_tonumber(L, 6)));
-    }
-    if (lua_gettop(L) >= 7) {
-        manip->set_world_units(lua_toboolean(L, 7) != 0);
     }
 
     auto* raw = unit->add_manipulator(std::move(manip));

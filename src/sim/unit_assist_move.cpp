@@ -76,7 +76,7 @@ OrderStep Unit::order_assist_move(UnitCommand& cmd, SimContext& ctx) {
             if (!has_transport_ai()) {
                 command_queue_.pop_front();
                 end_assist_move(ctx);
-                return destroyed() || !in_registry() ? OrderStep::Gone : OrderStep::Next;
+                return order_step_ended() ? OrderStep::Gone : OrderStep::Next;
             }
             cmd.assist_phase = AssistPhase::Preparing;
         }
@@ -127,10 +127,12 @@ OrderStep Unit::order_assist_transport(UnitCommand& cmd, SimContext& ctx) {
                 // The load's constructor: TransportLoading, OnStartTransportLoading.
                 set_unit_state("TransportLoading", true);
                 call_lua_method(L, "OnStartTransportLoading");
-                if (destroyed() || !in_registry()) return OrderStep::Gone;
+                if (order_step_ended()) {
+                    return OrderStep::Gone;
+                }
                 if (!still_head()) {
                     finish_pickup(false, L);
-                    return destroyed() || !in_registry() ? OrderStep::Gone : OrderStep::Next;
+                    return order_step_ended() ? OrderStep::Gone : OrderStep::Next;
                 }
                 auto& lr = ensure_transport_cold().load_requested;
                 lr.clear();
@@ -182,7 +184,7 @@ OrderStep Unit::order_assist_transport(UnitCommand& cmd, SimContext& ctx) {
             }
             if (!still_head()) {
                 finish_pickup(false, L);
-                return destroyed() || !in_registry() ? OrderStep::Gone : OrderStep::Next;
+                return order_step_ended() ? OrderStep::Gone : OrderStep::Next;
             }
             // Each taken unit's AssignedTransportRef.
             for (const EntityId id : pickup_ids()) {
@@ -198,7 +200,7 @@ OrderStep Unit::order_assist_transport(UnitCommand& cmd, SimContext& ctx) {
             if (pickup_ids().empty()) {
                 finish_pickup(false, L);
                 cmd.assist_phase = AssistPhase::Waiting;
-                return destroyed() || !in_registry() ? OrderStep::Gone : OrderStep::Hold;
+                return order_step_ended() ? OrderStep::Gone : OrderStep::Hold;
             }
             // TASKSTATE_Waiting in the same tick (NewMoveTask).
             cmd.assist_phase = AssistPhase::Loading;
@@ -232,7 +234,7 @@ OrderStep Unit::order_assist_transport(UnitCommand& cmd, SimContext& ctx) {
             const OrderStep step = order_move(cmd, ctx);
             if (step != OrderStep::Next) return step;
             end_assist_move(ctx);
-            return destroyed() || !in_registry() ? OrderStep::Gone : OrderStep::Next;
+            return order_step_ended() ? OrderStep::Gone : OrderStep::Next;
         }
         }
     }
@@ -321,7 +323,9 @@ void Unit::end_assist_move(SimContext& ctx) {
         auto& cargo = static_cast<Unit&>(*e);
         if (cargo.is_dying()) continue;
         cargo.clear_commands(ctx);
-        if (destroyed() || !in_registry()) return;
+        if (order_step_ended()) {
+            return;
+        }
     }
 }
 

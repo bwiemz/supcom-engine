@@ -270,6 +270,7 @@ void test_unit_intel(TestContext& ctx) {
                             colour(near_icon), colour(far_icon)));
     }
 
+    shots.redraw_until_loaded();
     t.check(sight(near_id) == renderer::Sight::SeenBlip &&
                 near_brackets() == "selection_brackets_enemy.dds",
             fmt::format("Test 5b: hovered, the seen blip ({}) has brackets {}",

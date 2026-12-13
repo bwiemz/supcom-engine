@@ -76,7 +76,7 @@ endif()
 # Link-Time Optimization (LTO on GCC/MSVC, ThinLTO on Clang) for Release and
 # RelWithDebInfo. Targets that rely on -fno-strict-aliasing (osc_fdlibm) opt
 # out via INTERPROCEDURAL_OPTIMIZATION FALSE.
-option(OSC_LTO "Enable Link-Time Optimization (LTO/ThinLTO) for Release/RelWithDebInfo" ON)
+option(OSC_LTO "Enable Link-Time Optimization (LTO/ThinLTO) for Release/RelWithDebInfo" OFF)
 if(OSC_LTO AND NOT OSC_SANITIZE)
     include(CheckIPOSupported)
     check_ipo_supported(RESULT _osc_ipo_supported OUTPUT _osc_ipo_error)

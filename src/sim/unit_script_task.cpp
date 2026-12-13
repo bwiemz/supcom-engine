@@ -118,7 +118,7 @@ bool Unit::start_script_task(UnitCommand& cmd, lua_State* L) {
 
     call_task(L, obj, "OnCreate", args);
     lua_settop(L, top);
-    return !destroyed() && in_registry();
+    return !order_step_ended();
 }
 
 int Unit::tick_script_task(lua_State* L) {
@@ -178,7 +178,7 @@ OrderStep Unit::order_script(UnitCommand& cmd, SimContext& ctx) {
     };
     if (!still_running()) {
         end_script_task(L);
-        return destroyed() || !in_registry() ? OrderStep::Gone : OrderStep::Next;
+        return order_step_ended() ? OrderStep::Gone : OrderStep::Next;
     }
     auto& st = structure_cold_->script_task;
     if (st.suspended) return OrderStep::Hold;
@@ -189,10 +189,12 @@ OrderStep Unit::order_script(UnitCommand& cmd, SimContext& ctx) {
 
     for (int repeat = 0; repeat < kMaxRepeats; ++repeat) {
         const int status = tick_script_task(L);
-        if (destroyed() || !in_registry()) return OrderStep::Gone;
+        if (order_step_ended()) {
+            return OrderStep::Gone;
+        }
         if (!still_running()) {
             end_script_task(L);
-            return destroyed() || !in_registry() ? OrderStep::Gone : OrderStep::Next;
+            return order_step_ended() ? OrderStep::Gone : OrderStep::Next;
         }
         if (status == kTaskRepeat) continue;
         if (status == kTaskSuspend) {
@@ -206,7 +208,9 @@ OrderStep Unit::order_script(UnitCommand& cmd, SimContext& ctx) {
         }
         // Done, Abort, or a code no task gives: the order ends
         end_script_task(L);
-        if (destroyed() || !in_registry()) return OrderStep::Gone;
+        if (order_step_ended()) {
+            return OrderStep::Gone;
+        }
         if (!command_queue_.empty() && command_queue_.front().task_serial == serial)
             command_queue_.pop_front();
         return OrderStep::Next;

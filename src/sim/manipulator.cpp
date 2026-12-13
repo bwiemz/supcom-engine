@@ -191,7 +191,7 @@ void AnimManipulator::play_anim(const std::string& anim, bool loop,
     duration_ = 0.0f;
     sca_data_ = nullptr;
 
-    // Try to load SCA data and copy the cached SCA<->SCM bone index mapping
+    // Try to load SCA data and copy the cached SCA->SCM bone index mapping
     // (zero find_bone() hash lookups; reuses existing vector capacity).
     if (cache && !anim.empty()) {
         sca_data_ = cache->get(anim);
@@ -201,18 +201,14 @@ void AnimManipulator::play_anim(const std::string& anim, bool loop,
             if (bd) {
                 const auto& bm = cache->bone_map(sca_data_, *bd);
                 sca_to_scm_map_.assign(bm.sca_to_scm.begin(), bm.sca_to_scm.end());
-                scm_to_sca_map_.assign(bm.scm_to_sca.begin(), bm.scm_to_sca.end());
             } else {
                 sca_to_scm_map_.clear();
-                scm_to_sca_map_.clear();
             }
         } else {
             sca_to_scm_map_.clear();
-            scm_to_sca_map_.clear();
         }
     } else {
         sca_to_scm_map_.clear();
-        scm_to_sca_map_.clear();
     }
     update_signal();
     mark_owner_pose_dirty();
@@ -223,6 +219,26 @@ void AnimManipulator::set_rate(f32 rate) {
     rate_ = rate;
     update_signal();
     mark_owner_pose_dirty();
+}
+
+void AnimManipulator::set_overwrite_mode(bool on) {
+    if (overwrite_ != on) {
+        if (owner_ && !owner_->in_manipulator_tick()) {
+            owner_->ensure_pose();
+        }
+        overwrite_ = on;
+        mark_owner_pose_dirty();
+    }
+}
+
+void AnimManipulator::set_disable_on_signal(bool on) {
+    if (disable_on_signal_ != on) {
+        if (owner_ && !owner_->in_manipulator_tick()) {
+            owner_->ensure_pose();
+        }
+        disable_on_signal_ = on;
+        mark_owner_pose_dirty();
+    }
 }
 
 namespace {
@@ -338,8 +354,7 @@ bool AnimManipulator::is_bone_enabled(i32 scm_idx) const {
 void AnimManipulator::apply_pose(PoseLocals& pose) {
     const f32 from_weight =
         blend_remaining_ > 0.0f && blend_time_ > 0.0f ? blend_remaining_ / blend_time_ : 0.0f;
-    if (!sca_data_ || !owner_ || sca_data_->frames.empty() || !owner_->bone_data() ||
-        scm_to_sca_map_.size() != static_cast<size_t>(owner_->bone_data()->bone_count())) {
+    if (!sca_data_ || !owner_ || sca_data_->frames.empty() || !owner_->bone_data()) {
         // No animation to show (it failed to load): fade the bones the last
         // one held back to what lies beneath, rather than snap.
         for (size_t s = 0; s < blend_from_set_.size() && from_weight > 0.0f; ++s) {
@@ -351,9 +366,11 @@ void AnimManipulator::apply_pose(PoseLocals& pose) {
         }
         return;
     }
+    if (signaled_ && disable_on_signal_) {
+        return;
+    }
     const BoneData* bd = owner_->bone_data();
 
-    const u32 num_sca_bones = sca_data_->num_bones;
     const u32 num_frames = sca_data_->num_frames;
     const f32 frame_float =
         duration_ != 0.0f ? (static_cast<f32>(num_frames - 1) / duration_) * time_ : 0.0f;
@@ -363,53 +380,36 @@ void AnimManipulator::apply_pose(PoseLocals& pose) {
     const auto& fa = sca_data_->frames[frame_a];
     const auto& fb = sca_data_->frames[frame_b];
 
-    // The frame's bones in model space (SCA parents come first).
-    std::vector<BonePose>& world = frame_world_;
-    world.resize(num_sca_bones);
-    for (u32 i = 0; i < num_sca_bones; i++) {
-        const BonePose local{vec3_lerp(fa.bones[i].position, fb.bones[i].position, t),
-                             quat_nlerp(fa.bones[i].rotation, fb.bones[i].rotation, t)};
-        const i32 parent = sca_data_->parent_indices[i];
-        world[i] = parent < 0 || parent >= static_cast<i32>(num_sca_bones)
-                       ? local
-                       : pose_compose(world[static_cast<size_t>(parent)], local);
-    }
-
-    // Each animated bone relative to its SCM parent: that parent as this
-    // frame has it, or in bind pose when the animation doesn't move it.
-    // Other manipulators then turn the bones on top, and bones the
-    // animation leaves alone follow their animated parents. It plays on
-    // top of those before it: its change from the bind pose, as Moho's.
     const size_t bone_count = static_cast<size_t>(bd->bone_count());
     last_.resize(bone_count);
     last_set_.assign(bone_count, 0);
-    for (u32 i = 0; i < num_sca_bones; i++) {
-        const i32 scm = i < sca_to_scm_map_.size() ? sca_to_scm_map_[i] : -1;
+    for (u32 i = 0; i < sca_data_->num_bones && i < sca_to_scm_map_.size(); i++) {
+        const i32 scm = sca_to_scm_map_[i];
         if (scm < 0 || static_cast<size_t>(scm) >= bone_count || !is_bone_enabled(scm) ||
             !pose.valid(scm)) {
             continue;
         }
-        const i32 parent = bd->bones[static_cast<size_t>(scm)].parent_index;
-        BonePose parent_world;
-        if (parent >= 0 && static_cast<size_t>(parent) < bone_count) {
-            const i32 animated = scm_to_sca_map_[static_cast<size_t>(parent)];
-            parent_world = animated >= 0
-                               ? world[static_cast<size_t>(animated)]
-                               : BonePose{bd->bones[static_cast<size_t>(parent)].world_position,
-                                          bd->bones[static_cast<size_t>(parent)].world_rotation};
+        const SCABoneFrame& a = fa.bones[i];
+        const SCABoneFrame& b = fb.bones[i];
+        BonePose local{a.position, a.rotation};
+        if (!(0.001f > t)) {
+            if (!(0.001f > 1.0f - t)) {
+                local = {vec3_lerp(a.position, b.position, t),
+                         quat_lerp_moho(a.rotation, b.rotation, t)};
+            } else {
+                local = {b.position, b.rotation};
+            }
         }
-        BonePose local = pose_relative(parent_world, world[i]);
         const auto s_idx = static_cast<size_t>(scm);
-        const BoneInfo& rest = bd->bones[s_idx];
-        const Quaternion rest_inverse = quat_conjugate(rest.local_rotation);
-        const Vector3 moved = quat_rotate(rest_inverse, {local.position.x - rest.local_position.x,
-                                                         local.position.y - rest.local_position.y,
-                                                         local.position.z - rest.local_position.z});
-        const BonePose& below = pose.local[s_idx];
-        const Vector3 offset = quat_rotate(below.rotation, moved);
-        local = {
-            {below.position.x + offset.x, below.position.y + offset.y, below.position.z + offset.z},
-            quat_multiply(below.rotation, quat_multiply(rest_inverse, local.rotation))};
+        if (!overwrite_) {
+            const BoneInfo& rest = bd->bones[s_idx];
+            BonePose relative =
+                compose_moho(local, inverse_moho({rest.local_position, rest.local_rotation}));
+            relative.position = vec3_scaled(relative.position, bd->model_scale);
+            local = compose_moho(relative, pose.local[s_idx]);
+        } else {
+            local.position = vec3_scaled(local.position, bd->model_scale);
+        }
         if (from_weight > 0.0f && s_idx < blend_from_set_.size() && blend_from_set_[s_idx]) {
             local = {vec3_lerp(local.position, blend_from_[s_idx].position, from_weight),
                      quat_nlerp(local.rotation, blend_from_[s_idx].rotation, from_weight)};
@@ -426,6 +426,16 @@ void AnimManipulator::apply_pose(PoseLocals& pose) {
 
 void SlideManipulator::set_goal(f32 x, f32 y, f32 z) {
     goal_ = {x, y, z};
+    if (!world_units_ && owner_ && owner_->bone_data()) {
+        goal_ = vec3_scaled(goal_, owner_->bone_data()->model_scale);
+    }
+}
+
+void SlideManipulator::set_speed(f32 speed) {
+    speed_ = speed;
+    if (!world_units_ && owner_ && owner_->bone_data()) {
+        speed_ = owner_->bone_data()->model_scale * speed;
+    }
 }
 
 void SlideManipulator::tick(f32 dt) {
@@ -499,10 +509,10 @@ BonePose rest_frame_world(const Unit& unit, i32 bone) {
     BonePose parent;
     if (info.parent_index >= 0) parent = unit.bone_pose(info.parent_index);
     const Quaternion model_rot = quat_multiply(parent.rotation, info.local_rotation);
-    const Vector3 offset = quat_rotate(parent.rotation, info.local_position);
     const f32 s = unit.bone_data()->model_scale;
-    const Vector3 model_pos{(parent.position.x + offset.x) * s, (parent.position.y + offset.y) * s,
-                            (parent.position.z + offset.z) * s};
+    const Vector3 offset = quat_rotate(parent.rotation, vec3_scaled(info.local_position, s));
+    const Vector3 model_pos{parent.position.x + offset.x, parent.position.y + offset.y,
+                            parent.position.z + offset.z};
     const Vector3 world = quat_rotate(unit.pending_orientation(), model_pos);
     const Vector3& at = unit.pending_position();
     return {{at.x + world.x, at.y + world.y, at.z + world.z},
@@ -1095,12 +1105,9 @@ void BoneEntityManipulator::apply_pose(PoseLocals& pose) {
         return;
     }
     const BonePose world = target->bone_world_transform(target_bone_);
-    const BonePose model =
-        pose_relative({owner_->pending_position(), owner_->pending_orientation()}, world);
-    const BoneData* bd = owner_->bone_data();
-    const f32 s = bd && bd->model_scale > 0.0f ? bd->model_scale : 1.0f;
-    pose.set_model(bone_index_, {{model.position.x / s, model.position.y / s, model.position.z / s},
-                                 model.rotation});
+    pose.set_model(
+        bone_index_,
+        pose_relative({owner_->pending_position(), owner_->pending_orientation()}, world));
 }
 
 } // namespace osc::sim

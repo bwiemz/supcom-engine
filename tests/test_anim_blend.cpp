@@ -68,11 +68,27 @@ static AnimManipulator& add_animator(Unit& unit) {
 }
 
 // ---------------------------------------------------------------------------
-// Test 1: Default blend time is 0.2s
+// Test 1: No cross-fade unless SetBlendTime asks for one
 // ---------------------------------------------------------------------------
-TEST_CASE("AnimManipulator default blend time is 0.2s", "[anim]") {
-    AnimManipulator anim;
-    CHECK_THAT(anim.blend_time(), WithinAbs(0.2, 0.001));
+TEST_CASE("An animator switches animations at once unless SetBlendTime asks for a cross-fade",
+          "[anim]") {
+    BoneData bd = make_one_bone();
+    Unit unit;
+    unit.set_bone_data(&bd);
+    unit.init_animated_bones();
+    AnimCache cache(nullptr);
+    cache.inject("/anim_a.sca", make_linear_sca({0, 0, 0}, {1, 0, 0}, 1.0f));
+    cache.inject("/anim_b.sca", make_linear_sca({0, 0, 0}, {0, 2, 0}, 1.0f));
+
+    auto& anim = add_animator(unit);
+    anim.play_anim("/anim_a.sca", false, &cache);
+    unit.tick_manipulators(1.0f, nullptr);
+    anim.play_anim("/anim_b.sca", false, &cache);
+    unit.tick_manipulators(0.1f, nullptr);
+
+    const auto mat = unit.animated_bone_matrices()[0];
+    CHECK_THAT(static_cast<double>(mat[12]), WithinAbs(0.0, 1e-6));
+    CHECK_THAT(static_cast<double>(mat[13]), WithinAbs(0.2, 1e-6));
 }
 
 // ---------------------------------------------------------------------------
@@ -320,8 +336,6 @@ TEST_CASE("AnimCache caches SCA-to-SCM bone maps, invalidates on inject, and ble
     CHECK(&bm1 == &bm2); // exact cached map reused
     REQUIRE(bm1.sca_to_scm.size() == 1);
     CHECK(bm1.sca_to_scm[0] == 0);
-    REQUIRE(bm1.scm_to_sca.size() == 1);
-    CHECK(bm1.scm_to_sca[0] == 0);
 
     // Deferred pose materialization (W7-S1 hook): tick anim_a WITHOUT reading
     // animated_bone_matrices(), then switch to anim_b with blend_time > 0.
