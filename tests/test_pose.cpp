@@ -1049,6 +1049,96 @@ TEST_CASE("SetDisableOnSignal leaves an animator's bones alone once it is done",
     }
 }
 
+TEST_CASE("An animator scales a key's offset to its unit before laying it on the bone, as "
+          "Moho's pose holds its bones",
+          "[pose]") {
+    const std::array<std::pair<f32, u32>, 2> scales{{{1.0f, 0x3fb9999au}, {0.16f, 0x3e6d9168u}}};
+    for (const auto& [scale, z] : scales) {
+        BoneData bd = make_two_bones();
+        bd.model_scale = scale;
+        Unit unit;
+        unit.set_bone_data(&bd);
+        unit.init_animated_bones();
+        SCAData sca;
+        sca.num_frames = 2;
+        sca.num_bones = 1;
+        sca.duration = 1.0f;
+        sca.bone_names.push_back("child");
+        sca.parent_indices.push_back(-1);
+        sca.frames.push_back({0.0f, {{{0.0f, 0.0f, 1.45f}, Quaternion{}}}});
+        sca.frames.push_back({1.0f, {{{0.0f, 0.0f, 1.45f}, Quaternion{}}}});
+        AnimCache cache(nullptr);
+        cache.inject("/reach.sca", sca);
+        auto& anim = static_cast<AnimManipulator&>(
+            *unit.add_manipulator(std::make_unique<AnimManipulator>()));
+        anim.play_anim("/reach.sca", false, &cache);
+        unit.tick_manipulators(0.1f, nullptr);
+
+        CHECK(std::bit_cast<u32>(unit.bone_world_position(1).z) == z);
+        CHECK_THAT(unit.animated_bone_matrices()[1][14], WithinAbs(0.45, 1e-5));
+    }
+}
+
+TEST_CASE("A slider moves its bone in model units, or in world units when SetWorldUnits comes "
+          "before its goal",
+          "[pose][lua]") {
+    for (const f32 scale : {1.0f, 0.25f}) {
+        const auto slid = [scale](const std::string& script) {
+            lua::LuaState lua;
+            SimState sim(lua.raw(), nullptr);
+            lua::register_sim_bindings(lua, sim);
+            lua::register_moho_bindings(lua, sim);
+            BoneData bd = make_two_bones();
+            bd.model_scale = scale;
+            auto owned = std::make_unique<Unit>();
+            owned->set_bone_data(&bd);
+            owned->init_animated_bones();
+            Unit& unit = *owned;
+            sim.entity_registry().register_entity(std::move(owned));
+            set_lua_handle(lua.raw(), "u", unit);
+            REQUIRE(lua.do_string(script).ok());
+            unit.tick_manipulators(0.1f, lua.raw());
+            const Vector3 at = unit.bone_world_position(1);
+            CHECK_THAT(at.z, WithinAbs(scale, 1e-6));
+            return at.y;
+        };
+        for (const bool world : {false, true}) {
+            const std::string flag = world ? "true" : "false";
+            const f32 y = world ? 2.0f : 2.0f * scale;
+            CHECK_THAT(slid("s = CreateSlider(u, 'child') s:SetWorldUnits(" + flag +
+                            ") s:SetGoal(0, 2, 0) s:SetSpeed(-1)"),
+                       WithinAbs(y, 1e-6));
+            CHECK_THAT(slid("s = CreateSlider(u, 'child', 0, 2, 0, -1, " + flag + ")"),
+                       WithinAbs(y, 1e-6));
+        }
+        CHECK_THAT(slid("s = CreateSlider(u, 'child') s:SetGoal(0, 2, 0) s:SetSpeed(-1) "
+                        "s:SetWorldUnits(true)"),
+                   WithinAbs(2.0f * scale, 1e-6));
+    }
+}
+
+TEST_CASE("A storage manipulator moves its bone in world units, whatever its unit's scale",
+          "[pose]") {
+    for (const f32 scale : {1.0f, 0.25f}) {
+        lua::LuaState lua;
+        SimState sim(lua.raw(), nullptr);
+        sim.add_army("ARMY_1", "ARMY_1");
+        sim.get_army(0)->economy().mass.max_storage = 1000;
+        BoneData bd = make_two_bones();
+        bd.model_scale = scale;
+        Unit unit;
+        unit.set_army(0);
+        unit.set_bone_data(&bd);
+        unit.init_animated_bones();
+        auto& storage = static_cast<StorageManipulator&>(*unit.add_manipulator(
+            std::make_unique<StorageManipulator>(&sim, true, Vector3{0, 0, -0.3f}, Vector3{})));
+        storage.set_bone_index(1);
+        unit.tick_manipulators(0.1f, nullptr);
+
+        CHECK_THAT(unit.bone_world_position(1).z, WithinAbs(scale - 0.3f, 1e-6));
+    }
+}
+
 TEST_CASE("quat_axis_angle zero fast path is bit-exact for +0.0f and -0.0f", "[pose]") {
     for (const char axis : {'x', 'y', 'z'}) {
         for (const f32 angle : {0.0f, -0.0f}) {

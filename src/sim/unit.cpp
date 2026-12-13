@@ -4370,9 +4370,7 @@ void Unit::hang_from(const Unit& transport) {
     // Our AttachPoint bone, or our centre (Moho's bone -1: half our height up).
     Vector3 anchor{0.0f, size_y_ * 0.5f, 0.0f};
     if (bone_data() && bone_data()->is_valid(slot->unit_bone)) {
-        const Vector3 model = bone_pose(slot->unit_bone).position;
-        const f32 scale = bone_data()->model_scale;
-        anchor = {model.x * scale, model.y * scale, model.z * scale};
+        anchor = bone_pose(slot->unit_bone).position;
     }
     const Vector3 offset = quat_rotate(facing, anchor);
     set_position({at.x - offset.x, at.y - offset.y, at.z - offset.z});
@@ -6475,8 +6473,10 @@ void Unit::update_pose_locked() const {
     locals.changed = false;
     locals.local.resize(count);
     locals.model_space.assign(count, 0);
-    for (size_t i = 0; i < count; ++i)
-        locals.local[i] = {bd->bones[i].local_position, bd->bones[i].local_rotation};
+    for (size_t i = 0; i < count; ++i) {
+        locals.local[i] = {vec3_scaled(bd->bones[i].local_position, bd->model_scale),
+                           bd->bones[i].local_rotation};
+    }
     for (Manipulator* m : order) m->apply_pose(locals);
     if (has_slaver_) {
         for (const auto& m : manipulators_) {
@@ -6512,9 +6512,10 @@ u32 Unit::append_skinning_matrices(std::vector<std::array<f32, 16>>& out) const 
     const size_t count = pose_.size();
     const size_t start = out.size();
     out.resize(start + count);
+    const f32 unscale = bd->model_scale > 0.0f ? 1.0f / bd->model_scale : 1.0f;
     for (size_t i = 0; i < count; ++i) {
         f32 posed[16];
-        pose_to_mat4(posed, pose_[i]);
+        pose_to_mat4(posed, {vec3_scaled(pose_[i].position, unscale), pose_[i].rotation});
         mat4_multiply(out[start + i].data(), posed, bd->bones[i].inverse_bind_pose.data());
     }
     return static_cast<u32>(count);
@@ -6558,12 +6559,12 @@ BonePose Unit::bone_pose(i32 bone) const {
             ensure_pose();
         } else {
             const BoneInfo& info = bd->bones[static_cast<size_t>(bone)];
-            return {info.world_position, info.world_rotation};
+            return {vec3_scaled(info.world_position, bd->model_scale), info.world_rotation};
         }
     }
     if (static_cast<size_t>(bone) < pose_.size()) return pose_[static_cast<size_t>(bone)];
     const BoneInfo& info = bd->bones[static_cast<size_t>(bone)];
-    return {info.world_position, info.world_rotation};
+    return {vec3_scaled(info.world_position, bd->model_scale), info.world_rotation};
 }
 
 Vector3 Unit::bone_world_position(i32 bone) const {
@@ -6623,12 +6624,10 @@ BonePose Unit::posed_bone(const BoneData& bd, i32 bone) const {
 
 BonePose Unit::posed_bone_impl(const BoneData& bd, i32 bone, bool use_posed) const {
     const auto i = static_cast<size_t>(bone);
-    const BonePose rest = use_posed
-                              ? pose_locals_.local[i]
-                              : BonePose{bd.bones[i].local_position, bd.bones[i].local_rotation};
-    const f32 s = bd.model_scale;
-    const BonePose local{{rest.position.x * s, rest.position.y * s, rest.position.z * s},
-                         rest.rotation};
+    const BonePose local = use_posed
+                               ? pose_locals_.local[i]
+                               : BonePose{vec3_scaled(bd.bones[i].local_position, bd.model_scale),
+                                          bd.bones[i].local_rotation};
     const i32 parent = bd.bones[i].parent_index;
     const bool model_space =
         use_posed && i < pose_locals_.model_space.size() && pose_locals_.model_space[i] != 0;
@@ -6695,10 +6694,9 @@ Vector3 Unit::bone_world_point(i32 bone, const Vector3& local) const {
     const BoneData* bd = bone_data();
     if (bd && bd->is_valid(bone)) {
         const BonePose pose = bone_pose(bone);
-        const f32 s = bd->model_scale;
         const Vector3 turned = quat_rotate(pose.rotation, local);
-        model = {pose.position.x * s + turned.x, pose.position.y * s + turned.y,
-                 pose.position.z * s + turned.z};
+        model = {pose.position.x + turned.x, pose.position.y + turned.y,
+                 pose.position.z + turned.z};
     }
     const Vector3 offset = quat_rotate(pending_orientation(), model);
     const Vector3& at = pending_position();

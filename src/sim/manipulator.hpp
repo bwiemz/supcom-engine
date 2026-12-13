@@ -216,8 +216,9 @@ public:
     void tick(f32 dt) override;
     bool is_at_goal() const override;
 
+    /// In the unit's model units unless set_world_units came first, as Moho's.
     void set_goal(f32 x, f32 y, f32 z);
-    void set_speed(f32 speed) { speed_ = speed; }
+    void set_speed(f32 speed);
     void set_accel(f32 accel) { accel_ = accel; }
     void set_world_units(bool wu) { world_units_ = wu; }
 

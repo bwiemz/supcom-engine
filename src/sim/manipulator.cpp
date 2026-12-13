@@ -403,9 +403,12 @@ void AnimManipulator::apply_pose(PoseLocals& pose) {
         const auto s_idx = static_cast<size_t>(scm);
         if (!overwrite_) {
             const BoneInfo& rest = bd->bones[s_idx];
-            local = compose_moho(
-                compose_moho(local, inverse_moho({rest.local_position, rest.local_rotation})),
-                pose.local[s_idx]);
+            BonePose relative =
+                compose_moho(local, inverse_moho({rest.local_position, rest.local_rotation}));
+            relative.position = vec3_scaled(relative.position, bd->model_scale);
+            local = compose_moho(relative, pose.local[s_idx]);
+        } else {
+            local.position = vec3_scaled(local.position, bd->model_scale);
         }
         if (from_weight > 0.0f && s_idx < blend_from_set_.size() && blend_from_set_[s_idx]) {
             local = {vec3_lerp(local.position, blend_from_[s_idx].position, from_weight),
@@ -423,6 +426,16 @@ void AnimManipulator::apply_pose(PoseLocals& pose) {
 
 void SlideManipulator::set_goal(f32 x, f32 y, f32 z) {
     goal_ = {x, y, z};
+    if (!world_units_ && owner_ && owner_->bone_data()) {
+        goal_ = vec3_scaled(goal_, owner_->bone_data()->model_scale);
+    }
+}
+
+void SlideManipulator::set_speed(f32 speed) {
+    speed_ = speed;
+    if (!world_units_ && owner_ && owner_->bone_data()) {
+        speed_ = owner_->bone_data()->model_scale * speed;
+    }
 }
 
 void SlideManipulator::tick(f32 dt) {
@@ -496,10 +509,10 @@ BonePose rest_frame_world(const Unit& unit, i32 bone) {
     BonePose parent;
     if (info.parent_index >= 0) parent = unit.bone_pose(info.parent_index);
     const Quaternion model_rot = quat_multiply(parent.rotation, info.local_rotation);
-    const Vector3 offset = quat_rotate(parent.rotation, info.local_position);
     const f32 s = unit.bone_data()->model_scale;
-    const Vector3 model_pos{(parent.position.x + offset.x) * s, (parent.position.y + offset.y) * s,
-                            (parent.position.z + offset.z) * s};
+    const Vector3 offset = quat_rotate(parent.rotation, vec3_scaled(info.local_position, s));
+    const Vector3 model_pos{parent.position.x + offset.x, parent.position.y + offset.y,
+                            parent.position.z + offset.z};
     const Vector3 world = quat_rotate(unit.pending_orientation(), model_pos);
     const Vector3& at = unit.pending_position();
     return {{at.x + world.x, at.y + world.y, at.z + world.z},
@@ -1092,12 +1105,9 @@ void BoneEntityManipulator::apply_pose(PoseLocals& pose) {
         return;
     }
     const BonePose world = target->bone_world_transform(target_bone_);
-    const BonePose model =
-        pose_relative({owner_->pending_position(), owner_->pending_orientation()}, world);
-    const BoneData* bd = owner_->bone_data();
-    const f32 s = bd && bd->model_scale > 0.0f ? bd->model_scale : 1.0f;
-    pose.set_model(bone_index_, {{model.position.x / s, model.position.y / s, model.position.z / s},
-                                 model.rotation});
+    pose.set_model(
+        bone_index_,
+        pose_relative({owner_->pending_position(), owner_->pending_orientation()}, world));
 }
 
 } // namespace osc::sim

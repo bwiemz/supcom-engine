@@ -133,6 +133,10 @@ inline Vector3 vec3_lerp(const Vector3& a, const Vector3& b, f32 t) {
     return {a.x + t * (b.x - a.x), a.y + t * (b.y - a.y), a.z + t * (b.z - a.z)};
 }
 
+inline Vector3 vec3_scaled(const Vector3& v, f32 s) {
+    return {v.x * s, v.y * s, v.z * s};
+}
+
 /// Column-major 4x4 matrix of a rotation and a translation.
 inline void pose_to_mat4(f32* out, const BonePose& p) {
     const Quaternion& q = p.rotation;
@@ -168,7 +172,8 @@ inline void mat4_multiply(f32* c, const f32* a, const f32* b) {
 }
 
 /// A unit's bones as its manipulators leave them this tick: each bone's
-/// transform relative to its parent, starting from the bind pose. The
+/// transform relative to its parent, its offset at the unit's model scale as
+/// Moho's CAniPose holds it, starting from the bind pose. The
 /// manipulators apply in precedence order, each on top of those before: an
 /// animator sets its bones, rotators and aim controllers turn them, sliders
 /// move them along their own axes.
