@@ -459,6 +459,83 @@ SpinStep integrate_angular_impulse(const Quaternion& body, const Vector3& impuls
     return out;
 }
 
+namespace {
+
+struct Rotation {
+    f32 r[3][3];
+};
+
+Rotation rotation_moho(const Quaternion& q) {
+    const f32 x2 = q.x * 2.0f, y2 = q.y * 2.0f, z2 = q.z * 2.0f;
+    const f32 wx = q.w * x2, wy = q.w * y2, wz = q.w * z2;
+    const f32 xx = q.x * x2, xy = q.x * y2, xz = q.x * z2;
+    const f32 yy = q.y * y2, yz = q.y * z2, zz = q.z * z2;
+    return {{{1.0f - (zz + yy), xy - wz, xz + wy},
+             {xy + wz, 1.0f - (zz + xx), yz - wx},
+             {xz - wy, yz + wx, 1.0f - (yy + xx)}}};
+}
+
+} // namespace
+
+Vector3 transform_point_moho(const Quaternion& q, const Vector3& t, const Vector3& p) {
+    const Rotation m = rotation_moho(q);
+    return {((m.r[0][2] * p.z + m.r[0][1] * p.y) + m.r[0][0] * p.x) + t.x,
+            ((m.r[1][2] * p.z + m.r[1][1] * p.y) + m.r[1][0] * p.x) + t.y,
+            ((m.r[2][2] * p.z + m.r[2][1] * p.y) + m.r[2][0] * p.x) + t.z};
+}
+
+Vector3 world_spin(const PhysBody& body) {
+    const Rotation m = rotation_moho(body.orientation);
+    const Vector3& l = body.impulse;
+    const Vector3& inv = body.mass.inv_inertia;
+    const f32 a = inv.x * ((l.x * m.r[0][0] + l.y * m.r[1][0]) + l.z * m.r[2][0]);
+    const f32 b = inv.y * ((l.z * m.r[2][1] + l.y * m.r[1][1]) + l.x * m.r[0][1]);
+    const f32 c = inv.z * ((l.z * m.r[2][2] + l.y * m.r[1][2]) + l.x * m.r[0][2]);
+    return {(m.r[0][2] * c + m.r[0][1] * b) + a * m.r[0][0],
+            (m.r[1][2] * c + m.r[1][1] * b) + a * m.r[1][0],
+            (m.r[2][2] * c + m.r[2][1] * b) + a * m.r[2][0]};
+}
+
+void ground_response(PhysBody& body, const GroundContact* contacts, u32 count) {
+    const Vector3 spin = world_spin(body);
+    f32 depth = 0.0f;
+    Vector3 turn{};
+    Vector3 push{};
+    i32 moving = 0;
+    for (u32 i = 0; i < count; ++i) {
+        const GroundContact& c = contacts[i];
+        if (c.at.y > c.ground) {
+            continue;
+        }
+        const Vector3 r{c.at.x - body.centre.x, c.at.y - body.centre.y, c.at.z - body.centre.z};
+        if (c.ground - c.at.y > depth) {
+            depth = c.ground - c.at.y;
+        }
+        const Vector3 v{(spin.y * r.z - spin.z * r.y) + body.velocity.x,
+                        body.velocity.y + (spin.z * r.x - r.z * spin.x),
+                        body.velocity.z + (r.y * spin.x - spin.y * r.x)};
+        if (v.y >= 0.0f) {
+            continue;
+        }
+        push = {push.x - v.x, push.y - v.y, push.z - v.z};
+        turn = {turn.x - (v.z * r.y - v.y * r.z), turn.y - (r.z * v.x - v.z * r.x),
+                turn.z - (v.y * r.x - r.y * v.x)};
+        ++moving;
+    }
+    if (moving <= 0) {
+        return;
+    }
+    const f32 share = 1.0f / static_cast<f32>(moving);
+    const f32 k = body.mass.mass * share * 0.5f;
+    body.impulse = {(body.impulse.x + k * turn.x) * 0.9f, (body.impulse.y + turn.y * k) * 0.9f,
+                    (body.impulse.z + turn.z * k) * 0.9f};
+    const f32 half = share * 0.5f;
+    body.velocity = {(body.velocity.x + half * push.x) * 0.9f,
+                     (body.velocity.y + push.y * half) * 0.9f,
+                     (body.velocity.z + push.z * half) * 0.9f};
+    body.centre.y = depth + body.centre.y;
+}
+
 Vector3 tumble_range(const Vector3& inv_inertia) {
     // comiss against 4 then 0.25: a NaN passes the cap and is floored.
     const auto clamp_axis = [](f32 inverse) {

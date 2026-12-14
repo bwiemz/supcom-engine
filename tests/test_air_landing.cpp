@@ -537,9 +537,8 @@ TEST_CASE("An idle empty transport lands as any aircraft does", "[air_landing][t
     World w;
     Unit& ferry = *w.make("ferry", 40.0f, 40.0f);
     tick_until([&] { w.sim.tick(); }, "the transport lands", 300,
-               [&] { return !ferry.is_air_unit(); });
+               [&] { return ferry.vert_event() == "Bottom"; });
     CHECK(ferry.layer() == "Land");
-    CHECK(ferry.vert_event() == "Bottom");
 }
 
 TEST_CASE("Over deep water a TRANSPORTATION or CANLANDONWATER aircraft lands on the water; "

@@ -140,7 +140,7 @@ private:
     bool way_ahead_blocked(f32 dist, NavQueryCtx* ctx = nullptr) const;
     void request_path(i32 mode, bool* deferred_queue = nullptr, NavQueryCtx* ctx = nullptr);
     void request_continuation(i32 mode, bool* deferred_queue = nullptr, NavQueryCtx* ctx = nullptr);
-    void queue_search(SearchType type, bool* deferred_queue = nullptr);
+    void queue_search(SearchType type, const NavGoal& goal, bool* deferred_queue = nullptr);
     void update_impl(const NavUnit& unit, const PathWorld& world, PathQueue& queue,
                      bool* deferred_queue);
 

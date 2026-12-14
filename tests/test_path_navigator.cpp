@@ -3,6 +3,7 @@
 // navigator driving a stand-in unit from its army's queue to a goal.
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "blueprints/footprint.hpp"
 #include "map/heightmap.hpp"
@@ -68,6 +69,18 @@ std::unique_ptr<osc::map::Terrain> flat_terrain(u32 size) {
     return std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false);
 }
 
+/// A lake 5 deep over vertices [60, 110] each way.
+std::unique_ptr<osc::map::Terrain> lake_terrain(u32 size) {
+    std::vector<osc::u16> heights(static_cast<size_t>(size + 1) * (size + 1), 1280);
+    for (u32 z = 60; z <= 110; ++z) {
+        for (u32 x = 60; x <= 110; ++x) {
+            heights[static_cast<size_t>(z) * (size + 1) + x] = 0;
+        }
+    }
+    osc::map::Heightmap hm(size, size, 1.0f / 128.0f, std::move(heights));
+    return std::make_unique<osc::map::Terrain>(std::move(hm), 5.0f, true);
+}
+
 NamedFootprint land_class(int size) {
     NamedFootprint f;
     f.name = "Land";
@@ -113,13 +126,14 @@ struct Walk {
     const path::MobileBlockers* blockers = nullptr;
     /// SetNavigatorPersonalPosMaxDistance's cells (Moho's 50)
     f32 personal = 50.0f;
+    i32 pathcap = 100000;
 
     PathWorld world() const {
         PathWorld w{terrain.get(),
                     &grid,
                     {0, 0, static_cast<i32>(kMap), static_cast<i32>(kMap)},
                     false,
-                    100000};
+                    pathcap};
         w.blockers = blockers;
         w.owner = EntityId::of(1, 1);
         w.personal_pos_max_distance = personal;
@@ -209,6 +223,43 @@ TEST_CASE("A footprint sweep refuses a corner cut and a wall across the way", "[
     const NamedFootprint three = land_class(3);
     CHECK(path::cell_step_clear(one, false, *terrain, grid, {15, 31}, {25, 31}));
     CHECK_FALSE(path::cell_step_clear(three, false, *terrain, grid, {15, 29}, {25, 29}));
+}
+
+TEST_CASE("A navigator's search for a goal in water its land unit fits nowhere on is capped at "
+          "1000 expansions, one for a goal on land at its army's pathcap",
+          "[path_navigator]") {
+    const bool in_water = GENERATE(false, true);
+    Walk w;
+    w.terrain = lake_terrain(kMap);
+    w.start(0, 20.5f, 20.5f, in_water ? Cell{85, 85} : Cell{20, 100});
+    w.step();
+    REQUIRE(w.nav.state() == State::Searching);
+    CHECK(w.nav.finder().pathcap() == (in_water ? 1000 : 100000));
+}
+
+TEST_CASE("A way that stops short of its goal ends on the goal's centre only if the unit could "
+          "stand there: in deep water or on a structure it stops on the way's last cell",
+          "[path_navigator]") {
+    enum class Centre { Water, Structure, Free };
+    const Centre centre = GENERATE(Centre::Water, Centre::Structure, Centre::Free);
+    Walk w;
+    Cell goal{100, 64};
+    if (centre == Centre::Water) {
+        w.terrain = lake_terrain(kMap);
+        goal = {85, 85};
+    } else if (centre == Centre::Structure) {
+        w.grid.fill(oc::kLand, {94, 58, 107, 71}, true);
+    } else {
+        w.pathcap = 12;
+    }
+    w.start(0, 20.5f, 64.5f, goal);
+    tick_until([&] { w.step(); }, "it has its way", 50,
+               [&] { return w.nav.state() == State::HasPath; });
+    REQUIRE(w.nav.goal_problem());
+    const Cell last = w.nav.path().back();
+    CHECK((last == goal) == (centre == Centre::Free));
+    w.run();
+    CHECK(w.nav.current() == (centre == Centre::Free ? goal : last));
 }
 
 TEST_CASE("A navigator asks its army, then takes its unit to the goal, cutting straight where "

@@ -48,6 +48,8 @@ sim::GameSetup read_session_config(lua_State* L, int table_idx);
 /// ApplyNoRushScenarioOptions reads it: ScenarioInfo.norushradius (100 without
 /// one) and norushoffsetX_/norushoffsetY_<army> (both, or none).
 void apply_no_rush_scenario(lua_State* L, sim::SimState& sim);
+/// Moho's ApplyPathCapacityScenarioOptions.
+void apply_path_capacity_scenario(lua_State* L, sim::SimState& sim);
 void apply_config_to_brain(const ArmySlotConfig* cfg, sim::ArmyBrain* brain,
                            const sim::GameColors& colors);
 
