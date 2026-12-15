@@ -1767,18 +1767,6 @@ void Unit::run_deferred_pure_manipulators(f32 dt) {
     manipulators_deferred_ = false;
     if (destroyed() || manipulators_.empty()) return;
 
-    if (can_defer_pose_ && has_aim_manipulator_) {
-        for (const auto& m : manipulators_) {
-            if (!m->is_destroyed() && m->kind() == Manipulator::Kind::Aim && m->enabled()) {
-                const auto* aim = static_cast<const AimManipulator*>(m.get());
-                if (!aim->builder_arm() && aim->has_target()) {
-                    ensure_pose();
-                    break;
-                }
-            }
-        }
-    }
-
     in_manipulator_tick_ = true;
     for (size_t i = 0; i < manipulators_.size(); ++i) {
         Manipulator* m = manipulators_[i].get();
@@ -1792,9 +1780,17 @@ void Unit::run_deferred_pure_manipulators(f32 dt) {
     if (pose_state_.load(std::memory_order_acquire) == kPosePendingNextTick) {
         pose_state_.store(kPoseDirty, std::memory_order_release);
     }
-    if (!can_defer_pose_) {
+    if (!can_defer_pose_ || aims_in_pose()) {
         update_pose();
     }
+}
+
+bool Unit::aims_in_pose() const {
+    return has_aim_manipulator_ &&
+           std::any_of(manipulators_.begin(), manipulators_.end(), [](const auto& m) {
+               return m->kind() == Manipulator::Kind::Aim &&
+                      static_cast<const AimManipulator&>(*m).turns_in_pose();
+           });
 }
 
 bool Unit::is_stationary_step_fast_path() const noexcept {
@@ -6197,11 +6193,6 @@ bool aims_straight_while_disabled(const Manipulator& m) {
            static_cast<const AimManipulator&>(m).aims_straight_on_disable();
 }
 
-bool is_builder_arm(const Manipulator& m) {
-    return m.kind() == Manipulator::Kind::Aim &&
-           static_cast<const AimManipulator&>(m).builder_arm();
-}
-
 /// A thread waiting for `m` goes on once it is at its goal -- reached in this
 /// tick, or set so between ticks (an animator a script sets to rate 0, say).
 void wake_waiting_thread(Manipulator& m, lua_State* L) {
@@ -6244,24 +6235,15 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
         return;
     }
 
-    // If any enabled AimManipulator is actively tracking a target or any manipulator may wake a
-    // waiting Lua thread while pose was deferred from T-1, materialize the exact T-1 pose BEFORE
-    // any manipulator ticks this tick, and suppress mid-loop re-materialization so later
-    // manipulators and resumed threads see the exact T-1 pose (matching Moho's post-tick
-    // UpdatePose timing).
+    // If any manipulator may wake a waiting Lua thread while pose was deferred from T-1,
+    // materialize the exact T-1 pose BEFORE any manipulator ticks this tick, and suppress
+    // mid-loop re-materialization so later manipulators and resumed threads see the exact T-1
+    // pose (matching Moho's post-tick UpdatePose timing).
     if (can_defer_pose_) {
         for (const auto& m : manipulators_) {
-            if (m->is_destroyed()) continue;
-            if (m->has_waiting_thread()) {
+            if (!m->is_destroyed() && m->has_waiting_thread()) {
                 ensure_pose();
                 break;
-            }
-            if (has_aim_manipulator_ && m->kind() == Manipulator::Kind::Aim && m->enabled()) {
-                const auto* aim = static_cast<const AimManipulator*>(m.get());
-                if (!aim->builder_arm() && aim->has_target()) {
-                    ensure_pose();
-                    break;
-                }
             }
         }
     }
@@ -6273,7 +6255,7 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
         Manipulator* m = manipulators_[i].get();
         if (m->is_destroyed() || !(m->enabled() || aims_straight_while_disabled(*m))) continue;
         m->tick(dt);
-        if (!is_builder_arm(*m)) {
+        if (m->kind() != Manipulator::Kind::Aim) {
             wake_waiting_thread(*m, L);
         }
     }
@@ -6299,12 +6281,12 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
     } else if (pose_state_.load(std::memory_order_acquire) == kPosePendingNextTick) {
         pose_state_.store(kPoseDirty, std::memory_order_release);
     }
-    if (!can_defer_pose_) {
+    if (!can_defer_pose_ || aims_in_pose()) {
         update_pose();
     }
-    // Moho's CBuilderArmManipulator turns in the pose being built, and tells
-    // the builder and the scripts from there.
-    if (has_builder_arm_) {
+    // Moho's aim controllers turn in the pose being built, and tell the builder and the scripts
+    // from there.
+    if (has_aim_manipulator_) {
         for (size_t i = 0; i < manipulators_.size(); ++i) {
             Manipulator* m = manipulators_[i].get();
             if (m->kind() != Manipulator::Kind::Aim || m->is_destroyed()) {
@@ -6312,6 +6294,9 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
             }
             auto* arm = static_cast<AimManipulator*>(m);
             if (!arm->builder_arm()) {
+                if (arm->enabled() || arm->aims_straight_on_disable()) {
+                    wake_waiting_thread(*arm, L);
+                }
                 continue;
             }
             arm->note_pose();

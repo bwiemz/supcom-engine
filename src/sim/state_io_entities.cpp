@@ -956,6 +956,8 @@ void StateIO::save(StateWriter& w, const Manipulator& m) {
         w.vec3(x.aim_from_);
         w.b(x.yaw_only_on_target_);
         w.b(x.aims_straight_on_disable_);
+        w.b(x.pitch_led_);
+        // turns_in_pose_: within a tick; settled_: the next turn finds it again
         break;
     }
     case Manipulator::Kind::Slaver: {
@@ -1112,6 +1114,7 @@ std::unique_ptr<Manipulator> StateIO::load_manipulator(StateReader& r, Unit& own
         x->aim_from_ = r.vec3();
         x->yaw_only_on_target_ = r.b();
         x->aims_straight_on_disable_ = r.b();
+        x->pitch_led_ = r.b();
         m = std::move(x);
         break;
     }

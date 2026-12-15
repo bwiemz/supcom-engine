@@ -1859,6 +1859,7 @@ void Weapon::update_aim_impl(Unit& owner, EntityRegistry& /*registry*/, lua_Stat
         const bool was_tracking = aim->has_target();
         if (aiming) {
             aim->set_target(at, firing_tolerance * kDegToRad);
+            aim->note_pose();
             if (unsolved) {
                 aim->set_unsolved();
             } else if (has_elev) {

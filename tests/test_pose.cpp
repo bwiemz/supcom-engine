@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
+#include "core/dmath.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
 #include "lua/sim_bindings.hpp"
@@ -53,6 +54,14 @@ BoneData make_two_bones() {
     bd.name_to_index["root"] = 0;
     bd.name_to_index["child"] = 1;
     return bd;
+}
+
+AimManipulator& add_gun(Unit& unit, i32 yaw_bone, i32 pitch_bone) {
+    auto& aim =
+        static_cast<AimManipulator&>(*unit.add_manipulator(std::make_unique<AimManipulator>()));
+    aim.set_yaw_bone(yaw_bone);
+    aim.set_pitch_bone(pitch_bone);
+    return aim;
 }
 
 BoneData make_master_and_slave() {
@@ -721,6 +730,146 @@ TEST_CASE("An idle builder arm's pitch settles where Moho's fast arc cosine puts
     unit.tick_manipulators(0.1f, nullptr);
     CHECK(arm.heading() == 0.0f);
     CHECK(arm.pitch() == 6.75916672e-05f);
+}
+
+TEST_CASE("A turret with no target rests where Moho's fast arc cosine puts its pitch",
+          "[pose][aim]") {
+    struct Arc {
+        f32 centre;
+        f32 range;
+        f32 pitch;
+    };
+    // TurretPitch, TurretPitchRange: the commanders' guns and the Cybran tech 2 point defence
+    for (const Arc& arc :
+         {Arc{0.0f, 30.0f, 6.75916672e-05f}, Arc{10.0f, 55.0f, std::bit_cast<f32>(0x3aa31100u)}}) {
+        INFO("centre " << arc.centre);
+        BoneData bd = make_two_bones();
+        Unit unit;
+        unit.set_bone_data(&bd);
+        unit.init_animated_bones();
+        auto& aim = add_gun(unit, 0, 1);
+        aim.set_firing_arc(-180.0f, 180.0f, 90.0f, arc.centre - arc.range, arc.centre + arc.range,
+                           90.0f);
+        for (int i = 0; i < 2; ++i) {
+            unit.tick_manipulators(0.1f, nullptr);
+            CHECK(aim.heading() == 0.0f);
+            CHECK(aim.pitch() == arc.pitch);
+        }
+        const Quaternion barrel = unit.bone_world_rotation(1);
+        CHECK(barrel.x == osc::dmath::sin(-arc.pitch * 0.5f));
+        CHECK(barrel.w == osc::dmath::cos(-arc.pitch * 0.5f));
+    }
+}
+
+TEST_CASE("A turret points above a target below its arc's centre by what Moho's arc cosine is off",
+          "[pose][aim]") {
+    constexpr f32 kDeg = 0.0174532925f;
+    struct Case {
+        f32 centre;
+        f32 target;
+        f32 off;
+    };
+    // degrees
+    for (const Case& c :
+         {Case{0.0f, 0.0f, 0.004f}, Case{0.0f, 30.0f, 0.0f}, Case{0.0f, -30.0f, 0.868f},
+          Case{45.0f, 45.0f, 0.004f}, Case{45.0f, 0.0f, 2.911f}, Case{-30.0f, -45.0f, 0.157f}}) {
+        INFO("centre " << c.centre << ", target " << c.target);
+        BoneData bd = make_two_bones();
+        Unit unit;
+        unit.set_bone_data(&bd);
+        unit.init_animated_bones();
+        auto& aim = add_gun(unit, 0, 1);
+        aim.set_firing_arc(-180.0f, 180.0f, 360.0f, c.centre - 50.0f, c.centre + 50.0f, 360.0f);
+        aim.set_target({60.0f * std::cos(c.target * kDeg), 100.0f * std::sin(c.target * kDeg),
+                        80.0f * std::cos(c.target * kDeg)},
+                       0.1f * kDeg);
+        for (int i = 0; i < 5; ++i) {
+            unit.tick_manipulators(0.1f, nullptr);
+        }
+        CHECK(aim.on_target());
+        CHECK_THAT(aim.pitch(), WithinAbs((c.target + c.off) * kDeg, 0.005 * kDeg));
+        const Vector3 shot = unit.bone_world_forward(1);
+        CHECK_THAT(std::asin(shot.y), WithinAbs((c.target + c.off) * kDeg, 0.005 * kDeg));
+        CHECK_THAT(std::atan2(shot.x, shot.z), WithinAbs(std::atan2(0.6, 0.8), 1e-5));
+    }
+}
+
+TEST_CASE("A turret at the end of its arc is on target within its tolerance", "[pose][aim]") {
+    constexpr f32 kDeg = 0.0174532925f;
+    for (const f32 past : {1.0f, 3.0f}) {
+        for (const bool heading : {true, false}) {
+            INFO((heading ? "heading" : "pitch") << " past by " << past);
+            BoneData bd = make_two_bones();
+            Unit unit;
+            unit.set_bone_data(&bd);
+            unit.init_animated_bones();
+            auto& aim = add_gun(unit, 0, 1);
+            aim.set_firing_arc(-20.0f, 20.0f, 360.0f, -20.0f, 20.0f, 360.0f);
+            const f32 a = (20.0f + past) * kDeg;
+            const f32 out = 100.0f * std::sin(a);
+            aim.set_target(heading ? Vector3{out, 0.0f, 100.0f * std::cos(a)}
+                                   : Vector3{0.0f, out, 100.0f * std::cos(a)},
+                           2.0f * kDeg);
+            for (int i = 0; i < 3; ++i) {
+                unit.tick_manipulators(0.1f, nullptr);
+            }
+            CHECK_THAT(heading ? aim.heading() : aim.pitch(), WithinAbs(20.0f * kDeg, 1e-6));
+            CHECK(aim.on_target() == (past < 2.0f));
+        }
+    }
+}
+
+TEST_CASE("A turret aims from its muzzle in the last pose", "[pose][aim]") {
+    BoneData bd = make_two_bones();
+    BoneInfo muzzle;
+    muzzle.name = "muzzle";
+    muzzle.parent_index = 1;
+    muzzle.local_position = {10, 0, 0};
+    bd.bones.push_back(muzzle);
+    bd.name_to_index["muzzle"] = 2;
+    Unit unit;
+    unit.set_bone_data(&bd);
+    unit.init_animated_bones();
+    auto& aim = add_gun(unit, 1, -1);
+    aim.set_muzzle_bone(2);
+    aim.set_firing_arc(-180.0f, 180.0f, 3600.0f, -90.0f, 90.0f, 3600.0f);
+
+    aim.note_pose();
+    aim.set_target({10.0f, 0.0f, 101.0f}, 0.1f);
+    unit.tick_manipulators(0.1f, nullptr);
+    CHECK_THAT(aim.heading(), WithinAbs(0.0, 1e-6));
+
+    aim.set_target({20.0f, 0.0f, 11.0f}, 0.1f);
+    unit.tick_manipulators(0.1f, nullptr);
+    CHECK_THAT(aim.heading(), WithinAbs(0.78539816, 1e-6));
+}
+
+TEST_CASE("A turret of one bone resting on end pitches before it turns", "[pose][aim]") {
+    for (const bool on_end : {false, true}) {
+        INFO("on end " << on_end);
+        BoneData bd = make_two_bones();
+        bd.bones[1].local_rotation = quat_axis_angle('x', on_end ? -1.2f : 0.0f);
+        Unit unit;
+        unit.set_bone_data(&bd);
+        unit.init_animated_bones();
+        auto& aim = add_gun(unit, 1, 1);
+        aim.set_firing_arc(-180.0f, 180.0f, 1.0f, -90.0f, 90.0f, 1.0f);
+        aim.set_heading_pitch(0.5f, 0.25f);
+        const Quaternion heading = quat_axis_angle('y', 0.5f);
+        const Quaternion pitch = quat_axis_angle('x', -0.25f);
+        const Quaternion rest = bd.bones[1].local_rotation;
+        const auto turned = [&](const Quaternion& first, const Quaternion& second) {
+            const Quaternion want = quat_multiply(quat_multiply(rest, first), second);
+            const Quaternion got = unit.bone_world_rotation(1);
+            return std::fabs(std::fabs(want.x * got.x + want.y * got.y + want.z * got.z +
+                                       want.w * got.w) -
+                             1.0f) < 1e-5f;
+        };
+        aim.set_target({0.0f, 0.0f, 100.0f}, 0.1f);
+        unit.tick_manipulators(0.0f, nullptr);
+        CHECK(turned(heading, pitch) != on_end);
+        CHECK(turned(pitch, heading) == on_end);
+    }
 }
 
 TEST_CASE("CreateAnimator(unit, true) binds the animation's rate to the unit's motion",
