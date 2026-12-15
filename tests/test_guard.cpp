@@ -1253,9 +1253,11 @@ TEST_CASE("A guard of a point repairs the nearest damaged ally within its GuardS
     CHECK(task->target_id == hurt->entity_id());
 }
 
-TEST_CASE("A guard of a point lends an allied silo's missile its build power, as a repair Moho's "
-          "guard task hands out for it, until the missile is built",
+TEST_CASE("A guard of a silo, or of a point by it, lends its missile its build power, as a repair "
+          "Moho's guard task hands out for it, until the missile is built, the silo paused or not",
           "[guard][silo]") {
+    const bool guards_silo = GENERATE(true, false);
+    CAPTURE(guards_silo);
     LuaGuard g;
     run_lua(g.L, "__blueprints = { missile = { Economy = { BuildTime = 100000, "
                  "BuildCostEnergy = 1, BuildCostMass = 1 } } }");
@@ -1278,7 +1280,7 @@ TEST_CASE("A guard of a point lends an allied silo's missile its build power, as
     sim.tick();
     REQUIRE(silo->silo_building());
 
-    eng->push_command(guard(nullptr, 1, {50.0f, 0.0f, 50.0f}), true);
+    eng->push_command(guard(guards_silo ? silo : nullptr, 1, {50.0f, 0.0f, 50.0f}), true);
     tick_until([&] { sim.tick(); }, "the guard lends the silo its build power", 20,
                [&] { return eng->silo_assist_id() == silo->entity_id(); });
     const UnitCommand* task = handed_out(*eng);
@@ -1293,6 +1295,15 @@ TEST_CASE("A guard of a point lends an allied silo's missile its build power, as
     }
     CHECK(eng->silo_assist_id() == silo->entity_id());
     CHECK(silo->silo_build().progress - before > 2.0 * own_steps);
+
+    silo->set_paused(true);
+    const double paused = silo->silo_build().progress;
+    for (int i = 0; i < 5; ++i) {
+        sim.tick();
+        REQUIRE(eng->silo_assist_id() == silo->entity_id());
+    }
+    CHECK(std::abs(silo->silo_build().progress - paused - 5.0 * own_steps) < 1e-9);
+    CHECK(silo->work_progress() == static_cast<f32>(silo->silo_build().progress));
 
     silo->stop_silo_build();
     sim.tick();

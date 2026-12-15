@@ -6973,10 +6973,15 @@ void Unit::end_silo_assist(lua_State* L, EntityRegistry& registry) {
 }
 
 void Unit::assist_silo_build(f32 rate, f64 dt, f32 efficiency) {
-    if (!silo_building() || paused_) return;
-    silo_->silo_build.progress =
-        std::min(1.0, silo_->silo_build.progress +
-                          static_cast<f64>(rate) * dt / silo_->silo_build.build_time * efficiency);
+    if (!silo_building()) {
+        return;
+    }
+    const f64 step = static_cast<f64>(rate) * dt / silo_->silo_build.build_time * efficiency;
+    f64& progress = silo_->silo_build.progress;
+    progress = std::min(1.0, progress + step);
+    if (!is_building() && !enhancing_) {
+        work_progress_ = static_cast<f32>(progress);
+    }
 }
 
 Weapon* Unit::overcharge_weapon() const {

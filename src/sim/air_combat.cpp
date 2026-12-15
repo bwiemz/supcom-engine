@@ -508,8 +508,8 @@ bool flies_winged_on_guard(const Unit& unit) {
         !(helps && !(head.approached && unit.navigator().is_moving()))) {
         return false;
     }
-    return !unit.is_building() && !unit.is_repairing() && !unit.has_unit_state("Ferrying") &&
-           !unit.has_unit_state("Attacking");
+    return !unit.is_building() && !unit.is_repairing() && !unit.has_silo_assist() &&
+           !unit.has_unit_state("Ferrying") && !unit.has_unit_state("Attacking");
 }
 
 void fly_winged_to(Unit& unit, const Vector3& goal, SimState& sim, const map::Terrain* terrain,

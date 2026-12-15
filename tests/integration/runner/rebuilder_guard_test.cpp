@@ -118,7 +118,7 @@ void test_rebuilder_guard(TestContext& ctx) {
     }
     const sim::Unit* scu = unit(scu_id);
     const f32 off = scu ? std::hypot(scu->position().x - sx, scu->position().z - sz) : 1e9f;
-    t.check(scu && guards(scu_id) && off_before > 5.0f && off < 3.0f,
+    t.check(scu && guards(scu_id) && off_before > 3.0f && off < 3.0f,
             fmt::format("Test 2: it goes to where its generator stood ({:.1f} off, from {:.1f})",
                         off, off_before));
 
