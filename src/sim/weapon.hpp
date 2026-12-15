@@ -5,6 +5,7 @@
 #include "sim/entity.hpp" // Vector3
 
 #include <array>
+#include <atomic>
 #include <optional>
 #include <string>
 #include <vector>
@@ -333,7 +334,7 @@ public:
     struct SpeculativePlan {
         const SpeculativeTarget* entries = nullptr;
         size_t count = 0;
-        const u64* world_epoch = nullptr;
+        const std::atomic<u64>* world_epoch = nullptr;
         u64 snapshot_world_epoch = 0;
         const u64* proj_epoch = nullptr;
         u64 snapshot_proj_epoch = 0;

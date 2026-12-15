@@ -1190,6 +1190,51 @@ TEST_CASE("Wave 9: deferred Thrust/Slaver/Seabed manipulators and interleaved sh
     CHECK(p_bits == s_bits);
 }
 
+TEST_CASE("The target world's epoch counts every seabed unit posed, on the pool or not",
+          "[sim][parallel][manipulators]") {
+    osc::sim::BoneData bd;
+    bd.bones.resize(1);
+    bd.bones[0].parent_index = -1;
+    const auto epoch_after = [&](bool force_serial) {
+        LuaGuard g;
+        SimState sim(g.L, nullptr);
+        sim.set_force_serial_units(force_serial);
+        std::vector<osc::u16> heights(129 * 129, 1000);
+        osc::map::Heightmap hm(128, 128, 1.0f / 128.0f, std::move(heights));
+        sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 10.0f, true));
+        sim.build_pathfinding_grid();
+        sim.add_army("ARMY_1", "ARMY_1");
+        sim.set_fog_of_war("none");
+        sim.set_victory_condition("sandbox");
+        for (int i = 0; i < 512; ++i) {
+            const int row = i / 32;
+            auto u = std::make_unique<Unit>();
+            u->set_army(0);
+            u->set_bone_data(&bd);
+            u->set_max_health(200.0f);
+            u->set_health(200.0f);
+            u->set_motion_type("RULEUMT_Amphibious");
+            u->set_layer("Seabed");
+            u->set_position({4.0f + static_cast<osc::f32>(i % 32) * 3.5f, 7.8125f,
+                             4.0f + static_cast<osc::f32>(row) * 7.0f});
+            auto turn = std::make_unique<osc::sim::RotateManipulator>();
+            turn->set_bone_index(0);
+            turn->set_axis('y');
+            turn->set_speed(90.0f);
+            turn->set_target_speed(90.0f);
+            u->add_manipulator(std::move(turn));
+            sim.entity_registry().register_entity(std::move(u));
+        }
+        for (int t = 0; t < 60; ++t) {
+            sim.tick();
+        }
+        return sim.target_world_epoch();
+    };
+    const osc::u64 serial = epoch_after(true);
+    CHECK(serial > 512 * 60);
+    CHECK(epoch_after(false) == serial);
+}
+
 TEST_CASE("Wave 9: stationary mobile fast path settles cleanly and exits on slaved weapon or "
           "impulse",
           "[sim][unit]") {

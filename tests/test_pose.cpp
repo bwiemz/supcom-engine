@@ -19,12 +19,15 @@ extern "C" {
 }
 
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
+#include <vector>
 
 using namespace osc;
 using namespace osc::sim;
@@ -1340,4 +1343,72 @@ TEST_CASE("Weapon::update_aim handles more than 8 aim manipulators without skipp
         CHECK(aim->has_target());
         CHECK(aim->target().z == 50.0f);
     }
+}
+
+TEST_CASE("Threads that ask for a pose at once all read it whole", "[pose][parallel]") {
+    constexpr i32 kLast = 4095;
+    constexpr int kRounds = 300;
+    constexpr int kThreads = 4;
+    BoneData bd;
+    bd.bones.resize(kLast + 1);
+    bd.bones[0].parent_index = -1;
+    for (size_t i = 1; i < bd.bones.size(); ++i) {
+        bd.bones[i].parent_index = 0;
+        bd.bones[i].local_position = {0, 0, 1};
+        bd.bones[i].world_position = {0, 0, 1};
+    }
+    const auto spin = [&](Unit& unit) {
+        unit.set_bone_data(&bd);
+        auto turn = std::make_unique<RotateManipulator>();
+        turn->set_bone_index(0);
+        turn->set_axis('y');
+        turn->set_speed(90.0f);
+        turn->set_target_speed(90.0f);
+        unit.add_manipulator(std::move(turn));
+    };
+    const auto same = [](const Vector3& a, const Vector3& b) {
+        return a.x == b.x && a.y == b.y && a.z == b.z;
+    };
+    Unit shared;
+    Unit reference;
+    spin(shared);
+    spin(reference);
+
+    Vector3 in_model;
+    Vector3 in_world;
+    std::atomic<int> round{0};
+    std::atomic<int> finished{0};
+    std::atomic<int> torn{0};
+    std::vector<std::thread> readers;
+    readers.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        readers.emplace_back([&, t] {
+            for (int r = 1; r <= kRounds; ++r) {
+                while (round.load() < r) {
+                    std::this_thread::yield();
+                }
+                const bool whole = t % 2 == 0 ? same(shared.bone_pose(kLast).position, in_model)
+                                              : same(shared.bone_world_position(kLast), in_world);
+                if (!whole) {
+                    ++torn;
+                }
+                ++finished;
+            }
+        });
+    }
+    for (int r = 1; r <= kRounds; ++r) {
+        shared.tick_manipulators(0.1f, nullptr);
+        reference.tick_manipulators(0.1f, nullptr);
+        in_model = reference.bone_pose(kLast).position;
+        in_world = reference.bone_world_position(kLast);
+        finished = 0;
+        round = r;
+        while (finished.load() < kThreads) {
+            std::this_thread::yield();
+        }
+    }
+    for (std::thread& reader : readers) {
+        reader.join();
+    }
+    CHECK(torn.load() == 0);
 }
