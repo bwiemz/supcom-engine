@@ -193,7 +193,8 @@ constexpr u32 kVersion = 145; // 2: entities' wanted loops (M216b);
                               // 141: animators' overwrite and disable-on-signal modes
                               // 142: aircraft's GroundCollisionOffset
                               // 144: path finders' goal edge fit; armies' pathcaps
-                              // 145: which of an aim controller's turns came first
+                              // 145: which of an aim controller's turns came first, its dead
+                              //      or gone target
 
 
 // Past any game's ids (entities_ is indexed by id: a late game's runs to a

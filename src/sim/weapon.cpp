@@ -548,8 +548,12 @@ void Weapon::acquire_step(Unit& owner, EntityRegistry& registry, lua_State* L, c
         blacklist.clear();
     }
     // Moho's CAiAttackerImpl::CreateWeapon gives every weapon but a ManualFire one an acquire
-    // task, which waits while its weapon is disabled
-    if (!enabled || manual_fire) {
+    // task, which waits while its weapon is disabled; its controllers aim on
+    if (manual_fire) {
+        return;
+    }
+    if (!enabled) {
+        update_aim(owner, registry);
         return;
     }
     // A target that is gone keeps its slot until the weapon next looks: Moho's weak pointer, an
@@ -1703,7 +1707,11 @@ void Weapon::update_aim(Unit& owner, EntityRegistry& registry) {
 void Weapon::update_aim_impl(Unit& owner, const Entity* target) {
     if (!owner.has_aim_manipulator()) return;
 
-    const bool aiming = target || has_ground_target;
+    const bool dead =
+        target && (target->destroyed() ||
+                   (target->is_unit() && static_cast<const Unit*>(target)->is_dying()));
+    const bool aiming = (target && !dead) || has_ground_target;
+    const bool gone = !aiming && (target_entity_id || target_held);
 
     // Refresh versioned inline aim manipulator cache on manipulator list changes.
     const u32 mver = owner.manipulator_version();
@@ -1809,6 +1817,10 @@ void Weapon::update_aim_impl(Unit& owner, const Entity* target) {
     }
 
     each_aim([&](AimManipulator& aim) {
+        if (gone) {
+            aim.set_target_gone();
+            return;
+        }
         if (!aiming) {
             aim.clear_target();
             return;

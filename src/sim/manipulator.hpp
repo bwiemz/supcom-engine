@@ -282,8 +282,15 @@ public:
         target_ = world;
         tolerance_ = tolerance_radians;
         has_target_ = true;
+        target_gone_ = false;
     }
     void clear_target() { has_target_ = false; }
+    /// Its weapon keeps a target that is dead or gone (Moho's CAiTarget::HasTarget): it holds,
+    /// off target.
+    void set_target_gone() {
+        has_target_ = true;
+        target_gone_ = true;
+    }
     bool has_target() const { return has_target_; }
     const Vector3& target() const { return target_; }
     /// Its weapon's YawOnlyOnTarget: on target once the heading is, whatever
@@ -357,6 +364,7 @@ private:
     f32 tolerance_ = 0;
     i32 reset_ticks_ = 0; // mResetTime
     bool has_target_ = false;
+    bool target_gone_ = false;
     bool on_target_ = false;
     bool builder_arm_ = false;
     bool tracking_ = false;

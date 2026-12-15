@@ -949,6 +949,7 @@ void StateIO::save(StateWriter& w, const Manipulator& m) {
         w.f32v(x.tolerance_);
         w.i32v(x.reset_ticks_);
         w.b(x.has_target_);
+        w.b(x.target_gone_);
         w.b(x.on_target_);
         w.b(x.builder_arm_);
         w.b(x.tracking_);
@@ -1108,6 +1109,7 @@ std::unique_ptr<Manipulator> StateIO::load_manipulator(StateReader& r, Unit& own
         x->tolerance_ = r.f32v();
         x->reset_ticks_ = r.i32v();
         x->has_target_ = r.b();
+        x->target_gone_ = r.b();
         x->on_target_ = r.b();
         x->builder_arm_ = r.b();
         x->tracking_ = r.b();

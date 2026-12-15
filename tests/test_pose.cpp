@@ -64,6 +64,11 @@ AimManipulator& add_gun(Unit& unit, i32 yaw_bone, i32 pitch_bone) {
     return aim;
 }
 
+f32 unit_bone_heading(const Unit& unit, i32 bone) {
+    const Vector3 ahead = unit.bone_world_forward(bone);
+    return std::atan2(ahead.x, ahead.z);
+}
+
 BoneData make_master_and_slave() {
     BoneData bd;
     BoneInfo root;
@@ -989,6 +994,45 @@ TEST_CASE("A turret waits for the parallel batch only while its script has nothi
         CHECK(gun.tick(0) == "-Gun");
         CHECK(waits() != animated);
         CHECK(aim.on_target());
+    }
+}
+
+TEST_CASE("A stunned, unfinished or dying unit's turret stays as it is", "[pose][aim]") {
+    for (const std::string state : {"stunned", "unfinished", "dying"}) {
+        INFO(state);
+        TrackingGun gun;
+        auto& aim = gun.add_aim("Gun", 0, 1);
+        aim.set_reset_pose_ticks(3);
+        const auto put = [&](bool in) {
+            if (state == "stunned") {
+                gun.unit.set_stunned(in ? 100.0 : 0.0);
+            } else if (state == "unfinished") {
+                gun.unit.set_is_being_built(in);
+            } else if (in) {
+                gun.unit.begin_dying();
+            }
+        };
+        aim.set_target({100.0f, 100.0f, 100.0f}, 3.2f);
+        REQUIRE(gun.tick(2) == "+Gun");
+        const f32 heading = aim.heading();
+        const f32 pitch = aim.pitch();
+        put(true);
+        CHECK(gun.tick(5).empty());
+        CHECK(aim.heading() == heading);
+        CHECK(aim.pitch() == pitch);
+        CHECK(aim.on_target() == (state == "unfinished"));
+        CHECK(std::fabs(unit_bone_heading(gun.unit, 0) - heading) < 1e-6f);
+
+        aim.clear_target();
+        CHECK(gun.tick(5).empty());
+        CHECK(aim.heading() == heading);
+        put(false);
+        if (state != "dying") {
+            CHECK(gun.tick(3).empty());
+            CHECK(aim.heading() == heading);
+            gun.tick();
+            CHECK(aim.heading() < heading);
+        }
     }
 }
 

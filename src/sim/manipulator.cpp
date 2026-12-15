@@ -806,6 +806,9 @@ void AimManipulator::tick(f32 /*dt*/) {
         }
         return;
     }
+    if (unit && unit->is_being_built()) {
+        return;
+    }
     // Disabled (run only for AimsStraightOnDisable), it takes no target
     const bool tracks = has_target_ && enabled();
 
@@ -816,7 +819,8 @@ void AimManipulator::tick(f32 /*dt*/) {
         tracking_ = false;
         return;
     }
-    if (tracks) {
+    const bool still = unit->is_stunned() || unit->is_dying();
+    if (tracks && !still && !target_gone_) {
         reset_ticks_ = hold_ticks(*unit);
         settled_ = false;
         if (!unsolved_) {
@@ -827,12 +831,13 @@ void AimManipulator::tick(f32 /*dt*/) {
     }
     on_target_ = false;
     const bool led = pitch_led_;
-    if (tracks || reset_ticks_ > 0) {
-        if (!tracks) {
+    if (still || tracks || reset_ticks_ > 0) {
+        if (!still && !tracks) {
             --reset_ticks_;
         }
-        pitch_led_ = false;
         if (led) {
+            pitch_led_ = false;
+            settled_ = false;
             mark_owner_pose_dirty();
         }
         return;
@@ -1008,7 +1013,8 @@ bool AimManipulator::may_change_tracking() const {
         return tracking_;
     }
     const bool tracks = has_target_ && enabled();
-    if (tracks ? unsolved_ : reset_ticks_ > 0 || settled_) {
+    if (owner_->is_being_built() || owner_->is_stunned() ||
+        (tracks ? unsolved_ || target_gone_ : reset_ticks_ > 0 || settled_)) {
         return false;
     }
     Vector3 dir{0.0f, 0.0f, 1.0f};

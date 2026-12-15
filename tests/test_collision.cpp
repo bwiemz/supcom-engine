@@ -937,6 +937,59 @@ TEST_CASE("a straight weapon's turret holds, off target, where no arc reaches", 
     CHECK(t.fire_at({0, 0, 20}, 30) != nullptr);
 }
 
+TEST_CASE("a turret holds, off target, while its weapon keeps a dead target", "[collision]") {
+    Turret t(20);
+    t.aim->set_firing_arc(-180.0f, 180.0f, 90.0f, -90.0f, 90.0f, 90.0f);
+    t.aim->set_reset_pose_ticks(2);
+    t.gun.enabled = false;
+    const auto step = [&] {
+        t.gun.update(*t.owner, t.reg, t.lua.raw());
+        t.owner->tick_manipulators(0.1f, nullptr);
+    };
+    const EntityId foe_id = add_unit(t.reg, {20, 0, 0.5f}, box(1, 1, 1), 1);
+    t.gun.set_target_entity(foe_id);
+    step();
+    CHECK(t.aim->heading() == Approx(0.15707963f));
+
+    static_cast<Unit&>(*t.reg.find(foe_id)).begin_dying();
+    const f32 held = t.aim->heading();
+    for (int i = 0; i < 5; ++i) {
+        step();
+        CHECK(t.aim->heading() == held);
+        CHECK_FALSE(t.aim->on_target());
+    }
+    t.reg.unregister_entity(foe_id);
+    for (int i = 0; i < 5; ++i) {
+        step();
+        CHECK(t.aim->heading() == held);
+    }
+
+    t.gun.set_target_entity(EntityId());
+    for (int i = 0; i < 2; ++i) {
+        step();
+        CHECK(t.aim->heading() == held);
+    }
+    step();
+    CHECK(t.aim->heading() == 0.0f);
+}
+
+TEST_CASE("a disabled weapon's turret follows the target it keeps", "[collision]") {
+    Turret t(20);
+    const EntityId foe_id = add_unit(t.reg, {0, 0, 30.5f}, box(1, 1, 1), 1);
+    Unit& foe = static_cast<Unit&>(*t.reg.find(foe_id));
+    t.gun.set_target_entity(foe_id);
+    t.gun.enabled = false;
+    for (int i = 0; i < 20; ++i) {
+        if (i == 10) {
+            foe.set_position({30, 0, 0});
+            foe.place_now();
+        }
+        t.gun.update(*t.owner, t.reg, t.lua.raw());
+        t.owner->tick_manipulators(0.1f, nullptr);
+    }
+    CHECK(t.aim->heading() == Approx(1.5707963f).margin(1e-3));
+}
+
 TEST_CASE("a shot whose projectile gives no Lifetime lives Moho's 15 seconds", "[collision]") {
     osc::lua::LuaState lua;
     REQUIRE(lua.do_string("__blueprints = {bare = {Physics = {}},"
