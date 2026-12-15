@@ -2309,6 +2309,10 @@ OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ
         return order_silo_assist(cmd, dt, ctx, econ_eff, *static_cast<Unit*>(rtarget));
     }
 
+    if (build_target_id_ == cmd.target_id) {
+        retire_build();
+        repair_goes_on(static_cast<Unit&>(*rtarget), registry, L);
+    }
     // Start repair if not already repairing this target
     if (repair_target_id_ != cmd.target_id) {
         if (is_repairing()) stop_repairing(L, registry);
@@ -2387,15 +2391,11 @@ OrderStep Unit::order_silo_assist(UnitCommand& cmd, f64 dt, SimContext& ctx, f32
 }
 
 OrderStep Unit::order_repair_construction(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff,
-                                          Unit& target, bool task_waits) {
+                                          Unit& target) {
     auto& registry = ctx.registry;
     const u32 order_id = cmd.command_id;
     const EntityId tid = target.entity_id();
-    const bool guarding = cmd.type == CommandType::Guard;
     const auto done = [&] {
-        // A guard lends a construction task to its target; completing that
-        // work does not complete the standing guard order.
-        if (guarding) return OrderStep::Hold;
         if (!command_queue_.empty() && &command_queue_.front() == &cmd &&
             command_queue_.front().command_id == order_id)
             command_queue_.pop_front();
@@ -2413,8 +2413,7 @@ OrderStep Unit::order_repair_construction(UnitCommand& cmd, f64 dt, SimContext& 
         if (order_step_ended()) {
             return OrderStep::Gone;
         }
-        if (turns_to_face(at) || awaits_arm() || (guarding ? task_waits : waits_out_task(cmd)) ||
-            waits_paused(cmd)) {
+        if (turns_to_face(at) || awaits_arm() || waits_out_task(cmd) || waits_paused(cmd)) {
             return OrderStep::Hold;
         }
         build_target_id_ = tid;
@@ -2451,7 +2450,7 @@ OrderStep Unit::order_repair_construction(UnitCommand& cmd, f64 dt, SimContext& 
     if (order_step_ended()) {
         return OrderStep::Gone;
     }
-    return done();
+    return repair_target_id_ == tid ? OrderStep::Hold : done();
 }
 
 OrderStep Unit::order_capture(UnitCommand& cmd, f64 /*dt*/, SimContext& ctx) {
@@ -2828,12 +2827,6 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
             return OrderStep::Gone;
         }
         if (rebuilder) {
-            // Its repair of it goes with it: the Guard staying, nothing else
-            // would stop it (end_gone_tasks keeps a guard's repair).
-            if (is_repairing()) stop_repairing(L, registry);
-            if (order_step_ended()) {
-                return OrderStep::Gone;
-            }
             if (command_queue_.empty() || command_queue_.front().command_id != cmd_id)
                 return OrderStep::Next;
             return order_guard_point(cmd, ctx);
@@ -2850,7 +2843,7 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
     if (!is_mobile() && has_category(kFactory) && target_unit->has_category(kFactory))
         return guard_factory_queue(cmd, *target_unit, dt, ctx, econ_eff);
 
-    bool task_waits = waits_out_task(cmd);
+    const bool task_waits = waits_out_task(cmd);
     // Enemies near it come before helping (Moho's guard task looks for one
     // after factory assist, before build, reclaim and repair help).
     bool looks = false;
@@ -2861,23 +2854,10 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
 
     // Moho's guard task returns 7 (or 1) after handing out a task, which
     // first runs 6 ticks on (or the next tick).
-    const auto helping = [&] {
-        return is_building() || is_repairing() || is_reclaiming() || silo_assist_id_;
-    };
+    const auto helping = [&] { return is_reclaiming() || silo_assist_id_; };
     const bool helps = helping();
     if (helps) {
         cmd.handout_wait = -1;
-    }
-    // Moho's repair task runs above the guard task, and ends once its build is done.
-    if (build_repairs_ && is_building()) {
-        const Entity* built = registry.find(build_target_id_);
-        if (built && !built->destroyed() && built->is_unit() &&
-            !static_cast<const Unit*>(built)->is_being_built()) {
-            stop_assisting(L, &registry);
-            if (order_step_ended()) {
-                return OrderStep::Gone;
-            }
-        }
     }
     const auto hands_out = [&] {
         if (cmd.handout_wait < 0) {
@@ -2923,7 +2903,6 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
             }
             free_order_reservation(ctx.sim);
             cmd.guard_prepared = true;
-            cmd.handout_wait = 2;
             return OrderStep::Hold;
         }
     }
@@ -2933,17 +2912,10 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
         return take_up_guard_build(cmd, *target_unit, *build);
     }
 
-    // Help only within reach of the work (M206e): Moho's guard hands
-    // it to a repair or reclaim task. A build, a silo or a repair
-    // measures the gap to that unit's skirt (MaxBuildDistance to
-    // begin, twice that to go on; a factory's build begins at the
-    // factory's, as CUnitRepairTask takes its FACTORY creator); a
-    // reclaim, to its footprint. Out of reach, the unit walks just
-    // clear of the work, helping with nothing meanwhile.
     // Where a hovering aircraft flying its guard winged makes for (the work
     // it closes on, else what it guards): its one flight this tick, below.
     std::optional<Vector3> winged_goal;
-    const auto within_reach = [&](const Entity& work, bool skirt, bool helping) {
+    const auto within_reach = [&](const Entity& work, bool skirt) {
         f32 extent = footprint_extent(work);
         f32 half_x = work.footprint_size_x() * 0.5f;
         f32 half_z = work.footprint_size_z() * 0.5f;
@@ -2953,10 +2925,7 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
             half_x = wu.skirt_size_x() * 0.5f + 1;
             half_z = wu.skirt_size_z() * 0.5f + 1;
         }
-        const f32 limit = helping && skirt ? 2 * max_build_distance_ : max_build_distance_;
-        const bool attached = helping && skirt && work.is_unit() &&
-                              static_cast<const Unit&>(work).has_unit_state(UnitState::Attached);
-        if (attached || work_gap(*this, work.position(), extent) <= limit) {
+        if (work_gap(*this, work.position(), extent) <= max_build_distance_) {
             abort_move();
             return true;
         }
@@ -2979,16 +2948,6 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
         return false;
     };
     bool working = false;
-    // Who helps (Moho's guard dispatches repair and reclaim tasks): a
-    // unit that repairs helps builds, silos and repairs; one that
-    // reclaims, reclaims. Others (a tank guarding an engineer, a
-    // factory assisting a factory) only follow. A BuildRate sets the pace
-    // of that help, not whether it is given: Moho's build bots (BuildRate 0)
-    // take up their builder's build and add nothing to it.
-    // A REBUILDER doesn't take up a live unit it guards (Moho's
-    // RefreshGuardedUnitFromTarget), so it helps none of its work: a support
-    // commander guarding a factory doesn't build with it (probed
-    // 2026-10-13, `scu-assist`). It still repairs it.
     const bool repairs = has_category(kRepair);
     const auto needs_repair = [&] {
         return target_unit->health() < target_unit->max_health() ||
@@ -2996,158 +2955,17 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
                (!target_unit->is_paused() && target_unit->enhances());
     };
     const bool reclaims = has_category(kReclaim) && build_rate_ > 0 && !rebuilder;
-    Unit* const help = repairs ? guard_assist_candidate(*target_unit, ctx) : nullptr;
-    const Unit* candidate = help ? guard_repair_target(*help, registry) : nullptr;
-
-    // An unfinished ward needs construction, just as a direct Repair on
-    // it does. start_repair rejects unfinished units: trying it each tick
-    // only re-aimed the commander's arm and never advanced the factory.
-    if (repairs && target_unit->is_being_built()) {
-        if (is_repairing()) stop_repairing(L, registry);
-        if (is_reclaiming()) stop_reclaiming(L, &registry);
-        if (build_target_id_ != cmd.target_id && hands_out()) {
-            return held();
-        }
-        if (within_reach(*target_unit, true, build_target_id_ == cmd.target_id) &&
-            target_unit->holds_for_repair()) {
-            const u32 guard_id = cmd.command_id;
-            const OrderStep step =
-                order_repair_construction(cmd, dt, ctx, econ_eff, *target_unit, task_waits);
-            if (step == OrderStep::Hold && helps && !helping() && !task_waits &&
-                !command_queue_.empty() && command_queue_.front().command_id == guard_id) {
-                if (const auto ends =
-                        guard_runs(command_queue_.front(), *target_unit, looks, true, ctx)) {
-                    return *ends;
-                }
-            }
-            return step;
-        }
-        if (is_building()) {
-            stop_assisting(L, &registry);
-        }
-        return guard_follow(*target_unit, true, winged_goal, ctx);
-    }
-
-    // Assist: if target is building, contribute build power
-    const Entity* guarded_build = repairs && !rebuilder && !build && target_unit->is_building()
-                                      ? registry.find(target_unit->build_target_id())
-                                      : nullptr;
-    if (guarded_build && build_target_id_ != target_unit->build_target_id() &&
-        candidate != guarded_build) {
-        guarded_build = nullptr;
-    }
-    if (!guarded_build || guarded_build->destroyed()) {
-        cmd.approached = false;
-        cmd.prepared = false;
-    }
     const Entity* guarded_reclaim = reclaims && target_unit->is_reclaiming()
                                         ? registry.find(target_unit->reclaim_target_id())
                                         : nullptr;
-    if (guarded_build && !guarded_build->destroyed()) {
-        working = true;
-        EntityId target_build_id = target_unit->build_target_id();
-        const bool helping = build_target_id_ == target_build_id;
-        const bool factory_build = !helping && target_unit->has_category(kFactory);
-        if (!helping && hands_out()) {
-            return held();
-        }
-        const Entity& reach = factory_build ? *target_unit : *guarded_build;
-        // Moho's repair task for a structure factory's build sends a helper out
-        // of its reach to the build place, and begins when the move ends. A
-        // mobile factory moves, so its helper keeps chasing it.
-        bool walking = false;
-        if (factory_build && !target_unit->is_mobile() && effective_speed() > 0 &&
-            !(flies_winged_on_guard(*this) && ctx.sim)) {
-            if (!cmd.approached) {
-                cmd.approached = true;
-                cmd.prepared = work_gap(*this, target_unit->position(),
-                                        skirt_extent(*target_unit)) > max_build_distance_;
-                if (cmd.prepared) {
-                    Vector3 site = target_unit->position();
-                    snap_structure_center(site.x, site.z, target_unit->footprint_size_x(),
-                                          target_unit->footprint_size_z());
-                    set_path_goal(build_place(site, target_unit->skirt_size_x(),
-                                              target_unit->skirt_size_z(), ctx),
-                                  ctx);
-                }
-            }
-            if (cmd.prepared) {
-                walking = approach_update(ctx);
-                cmd.prepared = walking;
-            }
-        }
-        const bool holds = !guarded_build->is_unit() ||
-                           static_cast<const Unit&>(*guarded_build).holds_for_repair();
-        if (walking || !within_reach(reach, true, helping) || !holds) {
-            if (is_building()) {
-                stop_assisting(ctx.L, &ctx.registry);
-            }
-        } else {
-            if (build_target_id_ != target_build_id) {
-                // Switch to new assist target
-                if (is_building()) stop_assisting(ctx.L, &ctx.registry);
-                const Vector3 at = guarded_build->position();
-                aim_builder_arms(&at, ctx.L);
-                if (order_step_ended()) {
-                    return OrderStep::Gone;
-                }
-                if (!turns_to_face(at) && !awaits_arm() && !task_waits && !waits_paused(cmd)) {
-                    build_target_id_ = target_build_id;
-                    build_command_id_ = cmd.command_id;
-                    build_released_with_order_ = true;
-                    build_repairs_ = true;
-                    auto& sc = ensure_structure_cold();
-                    sc.build_order = "Repair";
-                    sc.build_time = target_unit->build_time();
-                    sc.build_cost_mass = target_unit->build_cost_mass();
-                    sc.build_cost_energy = target_unit->build_cost_energy();
-                    work_progress_ = guarded_build->fraction_complete();
-                    build_progress_seen_ = 0.0f;
-
-                    if (sc.build_time > 0 && build_rate_ > 0) {
-                        auto& ec = economy();
-                        ec.consumption_mass =
-                            sc.build_cost_mass * static_cast<f64>(build_rate_) / sc.build_time;
-                        ec.consumption_energy =
-                            sc.build_cost_energy * static_cast<f64>(build_rate_) / sc.build_time;
-                        ec.consumption_active = true;
-                    }
-
-                    spdlog::debug("Guard assist: entity #{} assisting #{} "
-                                  "building target #{}",
-                                  entity_id(), cmd.target_id, target_build_id);
-                    notify_focus_assigned(ctx.L); // CBuildTaskHelper::SetFocus
-                    call_build_callback(ctx.L, "OnStartBuild", registry.find(target_build_id),
-                                        sc.build_order.c_str());
-                    if (order_step_ended()) {
-                        return OrderStep::Gone;
-                    }
-                    if (build_target_id_ == target_build_id) {
-                        set_unit_state(UnitState::Repairing, true);
-                    }
-                }
-            }
-
-            // Progress the build with our own build rate
-            if (build_target_id_) {
-                const bool building_on = progress_build_assist(dt, registry, ctx.L, econ_eff);
-                if (order_step_ended()) {
-                    return OrderStep::Gone;
-                }
-                if (!building_on) {
-                    stop_assisting(ctx.L, &ctx.registry);
-                }
-            }
-        }
-    } else if (guarded_reclaim && !guarded_reclaim->destroyed() && guarded_reclaim->reclaimable()) {
+    if (guarded_reclaim && !guarded_reclaim->destroyed() && guarded_reclaim->reclaimable()) {
         // Assist reclaim: contribute reclaim power
         working = true;
-        if (is_building()) stop_assisting(ctx.L, &ctx.registry);
         EntityId target_reclaim_id = target_unit->reclaim_target_id();
         if (reclaim_target_id_ != target_reclaim_id && hands_out()) {
             return held();
         }
-        if (!within_reach(*guarded_reclaim, false, false)) {
+        if (!within_reach(*guarded_reclaim, false)) {
             if (is_reclaiming()) stop_reclaiming(ctx.L, &ctx.registry);
         } else {
             if (reclaim_target_id_ != target_reclaim_id) {
@@ -3194,19 +3012,11 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
         // for a SiloBuildingAmmo focus). A paused silo's helpers
         // wait, paying nothing; so do helpers out of reach.
         working = true;
-        if (is_building()) stop_assisting(ctx.L, &ctx.registry);
         if (is_reclaiming()) stop_reclaiming(ctx.L, &ctx.registry);
-        if (repair_target_id_ == cmd.target_id) {
-            stop_repairing(L, registry);
-            cmd.task_wait = 6;
-            cmd.handout_wait = 0;
-            cmd.patrol_scan = 0;
-            task_waits = true;
-        }
         if (silo_assist_id_ != cmd.target_id && !task_waits && hands_out()) {
             return held();
         }
-        if (within_reach(*target_unit, true, false) && target_unit->holds_for_repair()) {
+        if (within_reach(*target_unit, true) && target_unit->holds_for_repair()) {
             // Moho's repair task on it, begun unpaused: focus, OnStartBuild,
             // Repairing, and the silo's progress for its own (faf-re
             // CUnitRepairTask, CBuildTaskHelper)
@@ -3249,54 +3059,14 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
             }
         }
     } else {
-        // faf-re CUnitGuardTask::Execute returns 7: after the silo's missile the guard looks at
-        // once, then every 6 ticks, and a task it hands out first runs 6 ticks on
-        if (silo_assist_id_ == cmd.target_id && !target_unit->silo_building()) {
-            cmd.task_wait = needs_repair() ? 6 : 12;
-            cmd.handout_wait = 0;
-            cmd.patrol_scan = 0;
-            task_waits = true;
+        if (silo_assist_id_) {
+            end_silo_assist(L, registry);
+            if (order_step_ended()) {
+                return OrderStep::Gone;
+            }
         }
-        // Target not building/reclaiming — stop if we were
-        if (is_building()) stop_assisting(ctx.L, &ctx.registry);
-        if (is_reclaiming()) stop_reclaiming(ctx.L, &ctx.registry);
-
-        // Auto-repair: if target is damaged
-        if (repairs && needs_repair() && target_unit->holds_for_repair() &&
-            (repair_target_id_ == cmd.target_id || candidate == target_unit)) {
-            working = true;
-            if (repair_target_id_ != cmd.target_id && hands_out()) {
-                return held();
-            }
-            if (!within_reach(*target_unit, true, repair_target_id_ == cmd.target_id)) {
-                if (is_repairing()) stop_repairing(L, registry);
-            } else {
-                if (repair_target_id_ != cmd.target_id) {
-                    if (is_repairing()) stop_repairing(L, registry);
-                    const Vector3 at = target->position();
-                    aim_builder_arms(&at, L);
-                    if (order_step_ended()) {
-                        return OrderStep::Gone;
-                    }
-                    if (!turns_to_face(at) && !awaits_arm() && !task_waits && !waits_paused(cmd)) {
-                        UnitCommand repair_cmd;
-                        repair_cmd.type = CommandType::Repair;
-                        repair_cmd.target_id = cmd.target_id;
-                        repair_cmd.target_pos = target->position();
-                        start_repair(repair_cmd, registry, L);
-                    }
-                }
-                if (repair_target_id_) {
-                    progress_repair(dt, registry, L, econ_eff);
-                    if (!repair_target_id_ && target_unit->silo_building()) {
-                        cmd.task_wait = 6;
-                        cmd.handout_wait = 0;
-                        cmd.patrol_scan = 0;
-                    }
-                }
-            }
-        } else {
-            if (is_repairing()) stop_repairing(L, registry);
+        if (is_reclaiming()) {
+            stop_reclaiming(ctx.L, &ctx.registry);
         }
     }
 
@@ -3528,14 +3298,17 @@ bool Unit::guard_dispatch(UnitCommand& cmd, const Unit* ward, Unit& help, SimCon
     UnitCommand task;
     Unit* target = &help;
     if (allied) {
-        if (&help == ward ||
-            (ward && ward->is_building() && ward->build_target_id() == help.entity_id())) {
+        // A REBUILDER binds no structure it guards (RefreshGuardedUnitFromTarget): it repairs it,
+        // and helps none of its builds.
+        static const CategoryName kRebuilder{"REBUILDER"};
+        if (ward && &help != ward && has_category(kRebuilder) && ward->is_building() &&
+            ward->build_target_id() == help.entity_id()) {
             return false;
         }
         task.type = CommandType::Repair;
         if (help.health() >= help.max_health() && !help.enhances() &&
             !help.shield_needs_repair(ctx.registry, ctx.L)) {
-            if (help.is_paused() || !help.silo_building()) {
+            if (&help == ward || help.is_paused() || !help.silo_building()) {
                 return false;
             }
             task.silo_assist = true;

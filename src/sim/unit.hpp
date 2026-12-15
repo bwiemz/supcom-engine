@@ -1295,12 +1295,12 @@ public:
 
     /// Assist helpers (Guard command)
     void stop_assisting(lua_State* L = nullptr, EntityRegistry* registry = nullptr);
+    /// The build put down, no script told: its target and its order.
+    std::pair<EntityId, std::string> retire_build();
     /// A build that ends with its order, let go (faf-re ~CUnitMobileBuildTask,
     /// ~CUnitRepairTask): OnStopBuild, then OnFailedToBuild for a mobile build.
     void release_build(lua_State* L, EntityRegistry& registry);
     void call_build_callback(lua_State* L, const char* method, Entity* target, const char* order);
-    bool progress_build_assist(f64 dt, EntityRegistry& registry, lua_State* L,
-                               f32 efficiency = 1.0f);
     /// Moho's CBuildTaskHelper::UpdateWorkProgress, after a step of the build: when its fraction
     /// crosses a quarter, a half or three quarters since this builder last saw it (0 as its work
     /// on it begins), its script hears OnBuildProgress(unit, old, new) and the unit's
@@ -1347,6 +1347,11 @@ public:
         return structure_cold_ && structure_cold_->repair_inherits_work;
     }
     bool start_repair(const UnitCommand& cmd, EntityRegistry& registry, lua_State* L);
+    /// The repair of `target` under way, its costs asked for; false for one that takes no time.
+    bool take_on_repair(const Unit& target, lua_State* L);
+    /// Moho's CUnitRepairTask once its target is built: damaged still, it repairs that as the same
+    /// work, no script told.
+    bool repair_goes_on(Unit& target, EntityRegistry& registry, lua_State* L);
     bool progress_repair(f64 dt, EntityRegistry& registry, lua_State* L,
                           f32 efficiency = 1.0f);
     void stop_repairing(lua_State* L, EntityRegistry& registry);
@@ -3021,7 +3026,7 @@ private:
     /// it builds alongside any builder, and completes it if it gets there
     /// first.
     OrderStep order_repair_construction(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff,
-                                        Unit& target, bool task_waits = false);
+                                        Unit& target);
     /// The factory building `target`, or `target` itself.
     static const Unit* building_factory(const Unit& target, EntityRegistry& registry);
     static Unit* guard_repair_target(Unit& target, EntityRegistry& registry);
