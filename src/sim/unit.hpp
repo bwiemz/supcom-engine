@@ -3833,6 +3833,7 @@ struct UnitStepPrepass {
     u8 snapshot_spatial_flags = 0;
     f32 snapshot_foot_x = 0.0f;
     f32 snapshot_foot_z = 0.0f;
+    bool snapshot_snaps_to_ground = false;
 
     bool has_prop_check = false;
     bool prop_has_hit = false;
