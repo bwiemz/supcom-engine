@@ -547,6 +547,89 @@ TEST_CASE("A factory's footprint holds it up only by idle units: one with an ord
     }
 }
 
+TEST_CASE("A factory, a structure upgrading and a factory building for the one it guards drop a "
+          "frame killed or destroyed, keep their progress, and begin it anew 9 ticks on unless "
+          "stopped",
+          "[build][build_site]") {
+    const std::string builder = GENERATE(as<std::string>{}, "factory", "upgrade", "guard");
+    const bool killed = GENERATE(true, false);
+    const bool stopped = GENERATE(false, true);
+    CAPTURE(builder, killed, stopped);
+    Site s;
+    Unit* b = s.factory(80.5f, 50.5f);
+    UnitCommand c;
+    c.type = builder == "upgrade" ? CommandType::Upgrade : CommandType::BuildFactory;
+    c.blueprint_id = builder == "upgrade" ? "ueb0101" : "uel0201";
+    c.command_id = 1;
+    if (builder == "guard") {
+        Unit* ward = s.factory(100.5f, 50.5f);
+        ward->push_command(c, true);
+        c.command_id = 2;
+        ward->push_command(c, false);
+        UnitCommand guard;
+        guard.type = CommandType::Guard;
+        guard.target_id = ward->entity_id();
+        guard.target_pos = ward->position();
+        guard.command_id = 3;
+        b->push_command(guard, true);
+    } else {
+        b->push_command(c, true);
+    }
+    const auto builds = [&] { return static_cast<bool>(b->build_target_id()); };
+    tick_until([&] { s.sim.tick(); }, "the build begins", 20, builds);
+    const osc::sim::EntityId first = b->build_target_id();
+    auto* frame = static_cast<Unit*>(s.sim.entity_registry().find(first));
+    frame->set_fraction_complete(0.5f);
+    s.sim.tick();
+    const f32 progress = b->work_progress();
+    REQUIRE(progress >= 0.5f);
+    if (killed) {
+        frame->begin_dying();
+    } else {
+        s.sim.entity_registry().destroy(*frame);
+    }
+    CHECK(s.failed() == 0);
+    s.sim.tick();
+    CHECK(s.failed() == 1);
+    CHECK_FALSE(builds());
+    CHECK(b->command_queue().size() == 1);
+    CHECK(b->work_progress() == progress);
+    if (stopped) {
+        b->clear_commands();
+        s.sim.tick();
+        CHECK(b->work_progress() == 0.0f);
+        return;
+    }
+    const int ticks = tick_until([&] { s.sim.tick(); }, "it begins anew", 50, builds);
+    CHECK(ticks == 9);
+    CHECK(b->build_target_id() != first);
+    CHECK(s.failed() == 1);
+}
+
+TEST_CASE("A mobile builder whose frame is killed fails its order, a paused one at its next look 9 "
+          "ticks on, and the frame decays",
+          "[build][build_site]") {
+    const bool paused = GENERATE(false, true);
+    CAPTURE(paused);
+    Site s;
+    s.engineer->set_position({50.5f, 0.0f, 56.5f});
+    s.build("ueb1101", 50.0f, 52.0f, 1);
+    tick_until([&] { s.sim.tick(); }, "the frame stands", 50, [&] { return s.built(); });
+    auto* frame = static_cast<Unit*>(s.sim.entity_registry().find(s.built_id));
+    frame->set_fraction_complete(0.5f);
+    s.engineer->set_paused(paused);
+    s.sim.tick();
+    REQUIRE(s.engineer->build_target_id() == s.built_id);
+    frame->begin_dying();
+    const f32 fraction = frame->fraction_complete();
+    const int ticks =
+        tick_until([&] { s.sim.tick(); }, "the order fails", 20, [&] { return !s.ordered(); });
+    CHECK(ticks == (paused ? 9 : 1));
+    CHECK(s.failed() == 1);
+    s.sim.tick();
+    CHECK(frame->fraction_complete() < fraction);
+}
+
 TEST_CASE("A builder in reach on ground the occupancy grid holds walks to the place nearest it "
           "clear of the site's skirt grown by a cell, held for it until its order ends; on free "
           "ground it builds where it stands",

@@ -1299,8 +1299,8 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
         !has_script_task() && retrieve_phase_ == RetrievePhase::None &&
         (!air_flight_ || air_flight_->landing.phase == LandPhase::None) && !factory_assist_build_ &&
         (!structure_cold_ || structure_cold_->assist_pending_bp.empty()) &&
-        !(build_target_id_ && build_released_with_order_) && !is_reclaiming() && !is_repairing() &&
-        !is_capturing()) {
+        !(build_target_id_ && build_released_with_order_) && !awaits_rebuild() &&
+        !is_reclaiming() && !is_repairing() && !is_capturing()) {
         return true;
     }
     // An attack order taken away (cleared, replaced, removed): its task's end.
@@ -1410,6 +1410,9 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
             return false;
         }
         head = command_queue_.empty() ? nullptr : &command_queue_.front(); // scripts ran
+    }
+    if (awaits_rebuild() && !(head && head->command_id == build_command_id_)) {
+        drop_rebuild();
     }
     if (is_reclaiming() &&
         !(head && (head->type == CommandType::Reclaim || head->type == CommandType::Guard ||
@@ -1523,8 +1526,8 @@ void Unit::tick_commands(f64 dt, SimContext& ctx) {
         !attack_task_ && !teleporting_ && !overcharge_armed_ &&
         (unit_state_bits_ & kIdleGoneStateMask) == 0 && sacrifice_order_ == 0 &&
         !has_script_task() && retrieve_phase_ == RetrievePhase::None && !factory_assist_build_ &&
-        !build_target_id_ && !repair_target_id_ && !reclaim_target_id_ && !capture_target_id_ &&
-        !stepping_aside_ && !silo_assist_id_ && !has_manual_fire_weapon_) {
+        !build_target_id_ && !awaits_rebuild() && !repair_target_id_ && !reclaim_target_id_ &&
+        !capture_target_id_ && !stepping_aside_ && !silo_assist_id_ && !has_manual_fire_weapon_) {
         arm_awaited_ = false;
         silo_assist_renewed_ = false;
         return;
@@ -1928,30 +1931,7 @@ void Unit::take_step(f64 dt, SimContext& ctx, bool known_stationary) {
             return;
         }
         if (dying_) {
-            // Moho's Unit::MotionTick runs on for a dead unit: the stun counts down, then its
-            // motion.
-            if (stun_ticks_ > 0) {
-                --stun_ticks_;
-            }
-            if (ctx.sim) {
-                step_dead_motion(ctx.terrain, ctx.sim->random(), ctx.L, ctx.sim);
-                if (in_registry() && motion_state_ == MotionState::None) {
-                    tick_hover(ctx.terrain, ctx.sim->tick_count(), ctx.sim->random(),
-                               ctx.sim->moho_pathing(), surface_collision_);
-                    if (!can_fly() && !is_being_built_) {
-                        raise_motion_horz(MotionHorz::Stopped, ctx.L);
-                    }
-                }
-            }
-            if (ctx.sim && in_registry()) {
-                ctx.sim->step_economy_events(*this);
-            }
-            if (in_registry()) {
-                tick_manipulators(static_cast<f32>(dt), ctx.L);
-            }
-            if (ctx.sim && ctx.sim->moho_pathing() && !can_fly()) {
-                set_motion_step(motion_velocity_);
-            }
+            take_dead_step(dt, ctx);
             return;
         }
     }
@@ -1961,7 +1941,11 @@ void Unit::take_step(f64 dt, SimContext& ctx, bool known_stationary) {
     }
     // Moho's Unit::MotionTick: SiloTick, the stun countdown, then CUnitMotion::MotionTick.
     const bool silo_ran = tick_silo(dt, ctx);
-    if (!in_registry() || dying_) {
+    if (!in_registry()) {
+        return;
+    }
+    if (dying_) {
+        take_dead_step(dt, ctx);
         return;
     }
     if (!known_stationary && stun_ticks_ > 0) {
@@ -2055,6 +2039,35 @@ void Unit::take_step(f64 dt, SimContext& ctx, bool known_stationary) {
     }
 }
 
+void Unit::take_dead_step(f64 dt, SimContext& ctx) {
+    // Moho's Unit::MotionTick runs on for a dead unit.
+    if (stun_ticks_ > 0) {
+        --stun_ticks_;
+    }
+    if (ctx.sim) {
+        step_dead_motion(ctx.terrain, ctx.sim->random(), ctx.L, ctx.sim);
+        if (in_registry() && motion_state_ == MotionState::None) {
+            tick_hover(ctx.terrain, ctx.sim->tick_count(), ctx.sim->random(),
+                       ctx.sim->moho_pathing(), surface_collision_);
+            if (!can_fly() && !is_being_built_) {
+                raise_motion_horz(MotionHorz::Stopped, ctx.L);
+            }
+        }
+    }
+    if (ctx.sim && in_registry()) {
+        ctx.sim->step_economy_events(*this);
+    }
+    if (in_registry()) {
+        tick_manipulators(static_cast<f32>(dt), ctx.L);
+    }
+    if (ctx.sim && ctx.sim->moho_pathing() && !can_fly()) {
+        set_motion_step(motion_velocity_);
+    }
+    if (in_registry()) {
+        tick_upkeep(dt, ctx);
+    }
+}
+
 bool Unit::attached() const {
     if (transport_id_) {
         return true;
@@ -2094,7 +2107,7 @@ void Unit::take_attached_step(f64 dt, SimContext& ctx) {
         }
     }
     tick_manipulators(static_cast<f32>(dt), ctx.L);
-    if (!dying_ && in_registry()) {
+    if (in_registry()) {
         tick_upkeep(dt, ctx);
     }
 }
@@ -2158,7 +2171,7 @@ void Unit::materialize(f32 step) {
             set_fraction_complete(progressed);
         }
     }
-    set_health(std::min(max_health(), health() + max_health() * step));
+    adjust_health(max_health() * step);
 }
 
 bool Unit::motion_tick(f64 dt, SimContext& ctx) {
@@ -2319,15 +2332,13 @@ bool Unit::take_grant(EconRequest& request, const SimContext& ctx) {
 }
 
 void Unit::tick_upkeep(f64 dt, SimContext& ctx) {
-    auto* L = ctx.L;
-
-    // Per-tick health regeneration (base rate + veterancy buffs via SetRegenRate)
-    if (!is_being_built() && regen_rate() > 0 && !dying_ && health() < max_health()) {
-        f32 new_hp = std::min(max_health(), health() + regen_rate() * static_cast<f32>(dt));
-        set_health(new_hp);
-    } else if (is_being_built() && !dying_ && L && ctx.sim &&
+    if (!is_being_built()) {
+        if (regen_rate() > 0 && health() < max_health()) {
+            adjust_health(regen_rate() * static_cast<f32>(dt));
+        }
+    } else if (ctx.L && ctx.sim &&
                static_cast<i64>(ctx.sim->tick_count()) - static_cast<i64>(creation_tick_) > 1) {
-        decay(L);
+        decay(ctx.L);
     }
 }
 
@@ -2411,6 +2422,7 @@ Unit::BuildStart Unit::start_build(const UnitCommand& cmd, EntityRegistry& regis
     if (!target) {
         lua_pop(L, 2);
         build_target_id_ = EntityId();
+        build_command_id_ = 0;
         return BuildStart::Failed;
     }
     if (cmd.type == CommandType::Upgrade && target->is_unit()) {
@@ -2504,14 +2516,20 @@ Unit::BuildStart Unit::start_build(const UnitCommand& cmd, EntityRegistry& regis
     return BuildStart::Started;
 }
 
+bool Unit::build_target_good(const EntityRegistry& registry) const {
+    const Entity* target = registry.find(build_target_id_);
+    return target && !target->destroyed() && target->is_unit() &&
+           (build_repairs_ || !static_cast<const Unit*>(target)->is_dying());
+}
+
 bool Unit::progress_build(f64 dt, EntityRegistry& registry, lua_State* L,
                           map::PathfindingGrid* grid, f32 efficiency, bool* built) {
     if (built) *built = false;
-    auto* target = registry.find(build_target_id_);
-    if (!target || target->destroyed() || !target->is_unit()) {
+    if (!build_target_good(registry)) {
         fail_build(registry, L);
         return false;
     }
+    auto* target = registry.find(build_target_id_);
 
     const f64 bt = build_time();
     // A helper with no build rate does none of the work, so it leaves the
@@ -2554,8 +2572,7 @@ bool Unit::progress_build(f64 dt, EntityRegistry& registry, lua_State* L,
     }
     target = registry.find(target_id);
     if (!target || target->destroyed()) {
-        fail_build(registry, L);
-        return false;
+        return true;
     }
 
     if (work_progress_ >= 1.0f) {
@@ -2772,6 +2789,11 @@ void Unit::stop_assisting(lua_State* L, EntityRegistry* registry) {
         tell_stop_build(*this, L, lua_ref_of(*registry, target_id),
                         order.empty() ? nullptr : order.c_str());
     }
+}
+
+void Unit::drop_rebuild() {
+    build_command_id_ = 0;
+    work_progress_ = 0.0f;
 }
 
 void Unit::fail_build(EntityRegistry& registry, lua_State* L) {
@@ -3415,11 +3437,9 @@ bool Unit::progress_repair(f64 dt, EntityRegistry& registry, lua_State* L,
         }
     }
 
-    f32 new_health = std::min(target->max_health(),
-                              target->health() + heal_amount);
-    target->set_health(new_health);
+    target->adjust_health(heal_amount);
 
-    if ((new_health >= target->max_health() &&
+    if ((target->health() >= target->max_health() &&
          (!bubble || bubble->health() >= bubble->max_health())) ||
         repair_inherits_work()) {
         spdlog::debug("repair complete: entity #{} finished repairing #{}", entity_id(),

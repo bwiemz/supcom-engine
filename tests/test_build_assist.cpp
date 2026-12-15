@@ -354,6 +354,31 @@ TEST_CASE("A repair whose target is gone stops with nil for it, and fails nothin
     CHECK(w.log() == stopped);
 }
 
+TEST_CASE("A repair of a unit killed under it goes on: it builds the unit, gives it no health and "
+          "keeps it from decaying",
+          "[build][assist]") {
+    const bool unfinished = GENERATE(true, false);
+    CAPTURE(unfinished);
+    AssistSim w;
+    w.site->set_is_being_built(unfinished);
+    w.site->set_fraction_complete(unfinished ? 0.1f : 1.0f);
+    Unit* eng = w.engineer("eng", 16.0f);
+    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
+    const auto repairs = [&] { return eng->is_building() || eng->is_repairing(); };
+    tick_until([&] { w.sim.tick(); }, "the repair begins", 10, repairs);
+    w.site->begin_dying();
+    const osc::f32 health = w.site->health();
+    const osc::f32 fraction = w.site->fraction_complete();
+    for (int i = 0; i < 5; ++i) {
+        w.sim.tick();
+    }
+    CHECK(repairs());
+    CHECK(w.site->health() == health);
+    if (unfinished) {
+        CHECK(w.site->fraction_complete() > fraction);
+    }
+}
+
 TEST_CASE("A guard's help ends with OnStopBuild when what it guards is gone", "[build][assist]") {
     // An upgrade's end: the structure upgrading destroys itself once the
     // new one stands, and its helpers' guards go with it. Each helper's

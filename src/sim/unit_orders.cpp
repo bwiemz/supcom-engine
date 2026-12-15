@@ -1747,8 +1747,7 @@ OrderStep Unit::order_build_mobile(UnitCommand& cmd, f64 dt, SimContext& ctx, f3
     if (waits_out_task(cmd)) {
         return OrderStep::Hold;
     }
-    if (const Entity* site = registry.find(build_target_id_);
-        site && !site->destroyed() && waits_paused(cmd)) {
+    if (build_target_good(registry) && waits_paused(cmd)) {
         return OrderStep::Hold;
     }
     if (!progress_build(dt, registry, L, ctx.pathfinding_grid, econ_eff)) {
@@ -1761,6 +1760,21 @@ OrderStep Unit::order_build_mobile(UnitCommand& cmd, f64 dt, SimContext& ctx, f3
             command_queue_.pop_front();
         return OrderStep::Next;
     }
+    return OrderStep::Hold;
+}
+
+OrderStep Unit::retry_build(u32 order_id, EntityRegistry& registry, lua_State* L) {
+    const f32 progress = work_progress_;
+    fail_build(registry, L);
+    if (order_step_ended()) {
+        return OrderStep::Gone;
+    }
+    if (command_queue_.empty() || command_queue_.front().command_id != order_id) {
+        return OrderStep::Next;
+    }
+    command_queue_.front().task_wait = kTaskRetryTicks;
+    build_command_id_ = order_id;
+    work_progress_ = progress;
     return OrderStep::Hold;
 }
 
@@ -1812,6 +1826,9 @@ OrderStep Unit::order_build_in_place(UnitCommand& cmd, f64 dt, SimContext& ctx, 
     }
     bool built = false;
     const u32 order_id = cmd.command_id;
+    if (!build_target_good(registry)) {
+        return retry_build(order_id, registry, L);
+    }
     const EntityId target = build_target_id_;
     const bool factory_build = cmd.type == CommandType::BuildFactory; // not an upgrade
     if (!progress_build(dt, registry, L, ctx.pathfinding_grid, econ_eff, &built)) {
@@ -3553,6 +3570,10 @@ OrderStep Unit::guard_factory_queue(UnitCommand& cmd, Unit& target_unit, f64 dt,
             if (!holds_for_rolloff(assist_rolloff_wait_)) factory_assist_build_ = false;
             return OrderStep::Hold;
         }
+        if (!build_target_good(registry)) {
+            factory_assist_build_ = false;
+            return retry_build(cmd.command_id, registry, L);
+        }
         const EntityId built_id = build_target_id_;
         const EntityId guarded_id = cmd.target_id; // cmd may go with the scripts' changes
         bool built = false;
@@ -3563,6 +3584,34 @@ OrderStep Unit::guard_factory_queue(UnitCommand& cmd, Unit& target_unit, f64 dt,
             if (built) hand_over_rally_orders(built_id, guarded_id, ctx);
             if (built) assist_rolloff_wait_ = 1;
             else factory_assist_build_ = false; // failed: free again
+            if (structure_cold_) {
+                structure_cold_->assist_pending_bp.clear();
+            }
+        }
+        return OrderStep::Hold;
+    }
+    if (structure_cold_ && !structure_cold_->assist_pending_bp.empty()) {
+        if (waits_out_task(cmd) || waits_paused(cmd)) {
+            return OrderStep::Hold;
+        }
+        UnitCommand build;
+        build.type = CommandType::BuildFactory;
+        build.blueprint_id = structure_cold_->assist_pending_bp;
+        if (!unit_can_build(L, *this, build, ctx)) {
+            structure_cold_->assist_pending_bp.clear();
+            drop_rebuild();
+            return OrderStep::Hold;
+        }
+        const u32 guard_id = cmd.command_id;
+        const BuildStart started = start_build(build, registry, L);
+        if (started == BuildStart::AtCap) {
+            return hold_for_unit_cap(guard_id);
+        }
+        factory_assist_build_ = started == BuildStart::Started;
+        if (factory_assist_build_) {
+            build_command_id_ = guard_id;
+        } else if (structure_cold_) {
+            structure_cold_->assist_pending_bp.clear();
         }
         return OrderStep::Hold;
     }
@@ -3579,25 +3628,6 @@ OrderStep Unit::guard_factory_queue(UnitCommand& cmd, Unit& target_unit, f64 dt,
         // The erase may leave cmd (the guard) dangling: it is not used again.
         command_queue_.push_front(std::move(order));
         return OrderStep::Next;
-    }
-    if (structure_cold_ && !structure_cold_->assist_pending_bp.empty()) {
-        if (waits_out_task(cmd) || waits_paused(cmd)) {
-            return OrderStep::Hold;
-        }
-        UnitCommand build;
-        build.type = CommandType::BuildFactory;
-        build.blueprint_id = structure_cold_->assist_pending_bp;
-        const u32 guard_id = cmd.command_id;
-        const BuildStart started = start_build(build, registry, L);
-        if (started == BuildStart::AtCap) {
-            return hold_for_unit_cap(guard_id);
-        }
-        if (structure_cold_) structure_cold_->assist_pending_bp.clear();
-        factory_assist_build_ = started == BuildStart::Started;
-        if (factory_assist_build_) {
-            build_command_id_ = guard_id;
-        }
-        return OrderStep::Hold;
     }
     if (waits_out_task(cmd)) {
         return OrderStep::Hold;
@@ -3664,7 +3694,10 @@ OrderStep Unit::guard_factory_queue(UnitCommand& cmd, Unit& target_unit, f64 dt,
             return hold_for_unit_cap(guard_id);
         }
         factory_assist_build_ = started == BuildStart::Started;
-        if (factory_assist_build_) build_command_id_ = guard_id; // the guard's
+        if (factory_assist_build_) {
+            build_command_id_ = guard_id; // the guard's
+            ensure_structure_cold().assist_pending_bp = build.blueprint_id;
+        }
         break;
     }
     return OrderStep::Hold;
