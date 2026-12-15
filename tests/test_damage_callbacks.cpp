@@ -119,6 +119,23 @@ TEST_CASE("A blast deals a shield it meets what passes it, as it does the units,
     CHECK(w.check(std::string("assert(heard_as_text() == '") + expected + "', heard_as_text())"));
 }
 
+TEST_CASE("A shield has no blueprint", "[damage]") {
+    CallbackWorld w;
+    REQUIRE(w.check(R"(
+        shield = setmetatable({}, ShieldClass)
+        _c_CreateShield(shield, {Owner = tank('gen', 2, 100), Size = 20, ShieldMaxHealth = 1000})
+        assert(shield:GetBlueprint() == nil)
+    )"));
+    int shields = 0;
+    w.sim.entity_registry().for_each([&](const osc::sim::Entity& e) {
+        if (e.is_shield()) {
+            ++shields;
+            CHECK(e.blueprint_id().empty());
+        }
+    });
+    CHECK(shields == 1);
+}
+
 TEST_CASE("A blast's vector runs from its centre to what it hits, height and all", "[damage]") {
     const bool ring = GENERATE(false, true);
     CAPTURE(ring);

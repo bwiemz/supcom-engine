@@ -215,7 +215,8 @@ that:
     `CanFire` requires the fire control to be on target. With no target it
     returns to rest after `SetResetPoseTime`.
   - **Tracking:** the weapon gets `OnStartTracking(label)` and
-    `OnStopTracking(label)`. `TrackingRadius` widens target acquisition, but
+    `OnStopTracking(label)`. *Done (2026-12-15) as Moho's `CAimManipulator::Track`: as the heading
+    starts and stops turning.* `TrackingRadius` widens target acquisition, but
     firing still needs `MaxRadius`. `HeadingArcCenter`/`HeadingArcRange`
     filter targets by the unit's facing.
   - **Sim pose:** each tick a unit's bind-pose locals take its aim, rotator
