@@ -739,6 +739,10 @@ public:
     u32 owner_pose_epoch() const { return owner_pose_epoch_; }
     void bump_owner_weapon_epoch() { ++owner_weapon_epoch_; }
     Weapon* get_weapon(i32 index);
+    const Weapon* get_weapon(i32 index) const {
+        return index >= 0 && index < weapon_count() ? weapons_[static_cast<size_t>(index)].get()
+                                                    : nullptr;
+    }
     const std::vector<std::unique_ptr<Weapon>>& weapons() const {
         return weapons_;
     }
@@ -1901,6 +1905,9 @@ public:
     }
     void run_deferred_pure_manipulators(f32 dt);
     bool aims_in_pose() const;
+    /// Whether no other manipulator turns `aim`'s heading bone or one above it.
+    bool aims_alone(const AimManipulator& aim) const;
+    void report_tracking(lua_State* L);
 
     /// Its height with its centre at (x, z), and `facing` tilted to the
     /// ground under its box; normalized unless `normalize` is false (with Moho

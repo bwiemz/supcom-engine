@@ -301,9 +301,12 @@ public:
     void set_builder_arm(bool b);
     bool builder_arm() const { return builder_arm_; }
     bool turns_in_pose() const { return turns_in_pose_; }
+    void set_alone(bool b) { alone_ = b; }
+    /// It turned in its last step, as its weapon's or builder's script hears when that changes.
     bool tracking() const { return tracking_; }
-    /// A build arm's tracking before this tick's pose turned it.
-    bool was_tracking() const { return was_tracking_; }
+    bool tracking_untold() const { return tracking_ != told_tracking_; }
+    void set_tracking_told() { told_tracking_ = tracking_; }
+    bool may_change_tracking() const;
     /// Keep where its reference bone stands: it aims from there in its next turn, as Moho's from
     /// its actor's prior pose.
     void note_pose();
@@ -357,11 +360,12 @@ private:
     bool on_target_ = false;
     bool builder_arm_ = false;
     bool tracking_ = false;
-    bool was_tracking_ = false;
+    bool told_tracking_ = false;
     Vector3 aim_from_;
     bool yaw_only_on_target_ = false;
     bool aims_straight_on_disable_ = false;
     bool pitch_led_ = false; // its pitch turned their one bone before its heading
+    bool alone_ = false;
     bool turns_in_pose_ = false;
     bool settled_ = false;
 };

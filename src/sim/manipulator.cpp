@@ -889,15 +889,22 @@ f32 coords_pitch(const Vector3& v) {
     return root * poly - 1.5707964f;
 }
 
-/// A bone's composite turn in the pose being built, composed as VTransform::Compose.
-Quaternion composite_turn(const Unit& unit, const PoseLocals& pose, i32 bone) {
+/// A bone's composite turn, composed as VTransform::Compose, in the pose being built
+/// (`pose`), or with no manipulator's turn.
+Quaternion composite_turn(const Unit& unit, const PoseLocals* pose, i32 bone) {
     const auto i = static_cast<size_t>(bone);
-    const i32 parent = unit.bone_data()->bones[i].parent_index;
-    const bool model = i < pose.model_space.size() && pose.model_space[i] != 0;
+    const BoneInfo& info = unit.bone_data()->bones[i];
+    const i32 parent = info.parent_index;
+    const bool model = pose && i < pose->model_space.size() && pose->model_space[i] != 0;
     const Quaternion up = model || parent < 0 || static_cast<size_t>(parent) >= i
                               ? unit.pending_orientation()
                               : composite_turn(unit, pose, parent);
-    return compose_moho({{}, pose.local[i].rotation}, {{}, up}).rotation;
+    return compose_moho({{}, pose ? pose->local[i].rotation : info.local_rotation}, {{}, up})
+        .rotation;
+}
+
+Vector3 turned_back(const Quaternion& turn, const Vector3& dir) {
+    return mult_quad_vec({-turn.x, -turn.y, -turn.z, turn.w}, dir);
 }
 
 void turn_bone(PoseLocals& pose, i32 bone, const Quaternion& q) {
@@ -908,6 +915,9 @@ void turn_bone(PoseLocals& pose, i32 bone, const Quaternion& q) {
     b.rotation = quat_multiply_moho(b.rotation, q);
     pose.changed = true;
 }
+
+/// A weapon's controller turns by more than this a tick, or it isn't tracking.
+constexpr f32 kTurns = 0.001f;
 
 /// CAimManipulator's mUnknownBoolE1.
 bool rests_on_end(const BoneData& bd, i32 bone) {
@@ -974,15 +984,11 @@ bool AimManipulator::track(const Vector3& dir, bool ahead, PoseLocals* pose, f32
         if (!bd.is_valid(bone)) {
             continue;
         }
-        Vector3 local = dir;
-        if (!ahead) {
-            const Quaternion o = composite_turn(*owner_, *pose, bone);
-            local = mult_quad_vec({-o.x, -o.y, -o.z, o.w}, dir);
-        }
+        const Vector3 local = ahead ? dir : turned_back(composite_turn(*owner_, pose, bone), dir);
         const Lane l = lane(local, heading, slew_scale);
         (heading ? heading_ : pitch_) = l.angle;
         if (heading) {
-            turning = std::fabs(l.step) > (builder_arm_ ? 9.99999975e-06f : 0.001f);
+            turning = std::fabs(l.step) > (builder_arm_ ? 9.99999975e-06f : kTurns);
         }
         if (heading || !(yaw_only_on_target_ || builder_arm_)) {
             on_target =
@@ -994,6 +1000,25 @@ bool AimManipulator::track(const Vector3& dir, bool ahead, PoseLocals* pose, f32
     }
     tracking_ = turning;
     return on_target;
+}
+
+bool AimManipulator::may_change_tracking() const {
+    const BoneData* bd = owner_ ? owner_->bone_data() : nullptr;
+    if (!bd || !bd->is_valid(yaw_bone_)) {
+        return tracking_;
+    }
+    const bool tracks = has_target_ && enabled();
+    if (tracks ? unsolved_ : reset_ticks_ > 0 || settled_) {
+        return false;
+    }
+    Vector3 dir{0.0f, 0.0f, 1.0f};
+    if (tracks) {
+        if (!alone_ || (yaw_bone_ == pitch_bone_ && rests_on_end(*bd, yaw_bone_))) {
+            return true;
+        }
+        dir = turned_back(composite_turn(*owner_, nullptr, yaw_bone_), aim_direction(*owner_));
+    }
+    return (std::fabs(lane(dir, true, 1.0f).step) > kTurns) != tracking_;
 }
 
 void AimManipulator::turn_bones(PoseLocals& pose, bool heading) const {
@@ -1027,7 +1052,6 @@ void AimManipulator::note_pose() {
 }
 
 void AimManipulator::track_build_aim(PoseLocals& pose) {
-    was_tracking_ = tracking_;
     const Unit* unit = owner_;
     if (!unit || !unit->bone_data()) {
         return;

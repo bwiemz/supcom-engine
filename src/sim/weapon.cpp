@@ -14,12 +14,10 @@
 #include "sim/unit.hpp"
 
 #include <algorithm>
-#include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
 #include <limits>
-#include <span>
 #include <string_view>
 #include <spdlog/spdlog.h>
 
@@ -589,7 +587,7 @@ void Weapon::acquire_step(Unit& owner, EntityRegistry& registry, lua_State* L, c
     if (aim_spot_target != target_entity_id) {
         pick_aim_spot(registry, sim);
     }
-    update_aim_impl(owner, registry, L, cached_target);
+    update_aim_impl(owner, cached_target);
 }
 
 void Weapon::fire_at_order(Unit& owner, EntityRegistry& registry, lua_State* L,
@@ -602,10 +600,7 @@ void Weapon::fire_at_order(Unit& owner, EntityRegistry& registry, lua_State* L,
     if (aim_spot_target != target_entity_id) {
         pick_aim_spot(registry, sim);
     }
-    update_aim(owner, registry, L);
-    if (owner.destroyed() || owner.is_dying()) {
-        return;
-    }
+    update_aim(owner, registry);
     if (L && fires_through_script()) {
         if (report_target_change(owner, L, previous)) {
             fire_scripted(owner, registry, L, sim);
@@ -1700,14 +1695,12 @@ const AimManipulator* Weapon::fire_control(const Unit& owner) const {
     return found;
 }
 
-void Weapon::update_aim(Unit& owner, EntityRegistry& registry, lua_State* L) {
+void Weapon::update_aim(Unit& owner, EntityRegistry& registry) {
     if (!owner.has_aim_manipulator()) return;
-    const Entity* target = target_entity_id ? registry.find(target_entity_id) : nullptr;
-    update_aim_impl(owner, registry, L, target);
+    update_aim_impl(owner, target_entity_id ? registry.find(target_entity_id) : nullptr);
 }
 
-void Weapon::update_aim_impl(Unit& owner, EntityRegistry& /*registry*/, lua_State* L,
-                             const Entity* target) {
+void Weapon::update_aim_impl(Unit& owner, const Entity* target) {
     if (!owner.has_aim_manipulator()) return;
 
     const bool aiming = target || has_ground_target;
@@ -1731,63 +1724,25 @@ void Weapon::update_aim_impl(Unit& owner, EntityRegistry& /*registry*/, lua_Stat
         }
     }
 
-    if (!cached_aim_overflow_) {
-        if (cached_aim_count_ == 0) return;
-        if (!aiming) {
-            bool any_tracking = false;
+    const auto each_aim = [&](auto&& visit) {
+        if (!cached_aim_overflow_) {
             for (u8 i = 0; i < cached_aim_count_; ++i) {
-                const AimManipulator* aim = cached_aims_[i];
-                if (!aim->is_destroyed() && aim->has_target()) {
-                    any_tracking = true;
-                    break;
+                if (!cached_aims_[i]->is_destroyed()) {
+                    visit(*cached_aims_[i]);
                 }
             }
-            if (!any_tracking) return;
+            return;
         }
-    } else if (!aiming) {
-        bool any_tracking = false;
         for (const auto& m : owner.manipulators()) {
-            if (m->kind() != Manipulator::Kind::Aim || m->is_destroyed()) continue;
-            const auto* aim = static_cast<const AimManipulator*>(m.get());
-            if (aim->weapon_index() == weapon_index && aim->has_target()) {
-                any_tracking = true;
-                break;
-            }
-        }
-        if (!any_tracking) return;
-    }
-
-    // Collect first: a tracking callback may add manipulators (the vector
-    // may grow) or destroy them (they stay allocated until the unit's
-    // manipulators tick).
-    std::array<AimManipulator*, 8> inline_aims{};
-    size_t inline_count = 0;
-    std::vector<AimManipulator*> overflow_aims;
-    if (!cached_aim_overflow_) {
-        for (u8 i = 0; i < cached_aim_count_; ++i) {
-            if (!cached_aims_[i]->is_destroyed()) {
-                inline_aims[inline_count++] = cached_aims_[i];
-            }
-        }
-    } else {
-        for (const auto& m : owner.manipulators()) {
-            if (m->kind() != Manipulator::Kind::Aim || m->is_destroyed()) continue;
-            auto* aim = static_cast<AimManipulator*>(m.get());
-            if (aim->weapon_index() != weapon_index) continue;
-            if (inline_count < inline_aims.size()) {
-                inline_aims[inline_count++] = aim;
-            } else {
-                if (overflow_aims.empty()) {
-                    overflow_aims.assign(inline_aims.begin(), inline_aims.end());
+            if (m->kind() == Manipulator::Kind::Aim && !m->is_destroyed()) {
+                auto& aim = static_cast<AimManipulator&>(*m);
+                if (aim.weapon_index() == weapon_index) {
+                    visit(aim);
                 }
-                overflow_aims.push_back(aim);
             }
         }
-    }
-    if (inline_count == 0) return;
-    const std::span<AimManipulator*> aims =
-        overflow_aims.empty() ? std::span<AimManipulator*>(inline_aims.data(), inline_count)
-                              : std::span<AimManipulator*>(overflow_aims);
+    };
+    if (cached_aim_count_ == 0) return;
 
     // Compute aim point and ballistic elevation ONCE per weapon (hoisted out of aims loop),
     // reusing precomputed parallel math when epochs and target match.
@@ -1853,28 +1808,19 @@ void Weapon::update_aim_impl(Unit& owner, EntityRegistry& /*registry*/, lua_Stat
         }
     }
 
-    const bool scripted = script_class && L;
-    for (AimManipulator* aim : aims) {
-        if (aim->is_destroyed()) continue;
-        const bool was_tracking = aim->has_target();
-        if (aiming) {
-            aim->set_target(at, firing_tolerance * kDegToRad);
-            aim->note_pose();
-            if (unsolved) {
-                aim->set_unsolved();
-            } else if (has_elev) {
-                aim->set_elevation(elev);
-            } else {
-                aim->set_elevation(std::nullopt);
-            }
-        } else {
-            aim->clear_target();
+    each_aim([&](AimManipulator& aim) {
+        if (!aiming) {
+            aim.clear_target();
+            return;
         }
-        if (!scripted || was_tracking == aiming) continue;
-        const std::string label = aim->label(); // the callback may free the aim
-        call_script(L, aiming ? "OnStartTracking" : "OnStopTracking", label.c_str());
-        if (owner.destroyed() || owner.is_dying()) return;
-    }
+        aim.set_target(at, firing_tolerance * kDegToRad);
+        aim.note_pose();
+        if (unsolved) {
+            aim.set_unsolved();
+        } else {
+            aim.set_elevation(has_elev ? std::optional<f32>(elev) : std::nullopt);
+        }
+    });
 }
 
 bool Weapon::try_fire(Unit& owner, EntityRegistry& registry, lua_State* L, const SimState* sim) {

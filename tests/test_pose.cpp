@@ -872,6 +872,126 @@ TEST_CASE("A turret of one bone resting on end pitches before it turns", "[pose]
     }
 }
 
+namespace {
+
+struct TrackingGun {
+    lua_State* L = lua_open();
+    BoneData bd = make_two_bones();
+    Unit unit;
+
+    TrackingGun() {
+        const char* code =
+            "heard = ''"
+            " return {OnStartTracking = function(_, l) heard = heard .. '+' .. l end,"
+            " OnStopTracking = function(_, l) heard = heard .. '-' .. l end}";
+        REQUIRE(luaL_loadbuffer(L, code, std::strlen(code), "gun") == 0);
+        REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+        unit.set_bone_data(&bd);
+        unit.init_animated_bones();
+        auto gun = std::make_unique<Weapon>();
+        gun->weapon_index = 0;
+        gun->script_class = true;
+        gun->lua_table_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+        unit.add_weapon(std::move(gun));
+    }
+    ~TrackingGun() { lua_close(L); }
+    TrackingGun(const TrackingGun&) = delete;
+    TrackingGun& operator=(const TrackingGun&) = delete;
+
+    AimManipulator& add_aim(const char* label, i32 yaw_bone, i32 pitch_bone) {
+        auto& aim = add_gun(unit, yaw_bone, pitch_bone);
+        aim.set_weapon(0, label);
+        aim.set_firing_arc(-180.0f, 180.0f, 90.0f, -90.0f, 90.0f, 90.0f);
+        return aim;
+    }
+
+    std::string tick(int ticks = 1) {
+        for (int i = 0; i < ticks; ++i) {
+            unit.tick_manipulators(0.1f, L);
+        }
+        lua_getglobal(L, "heard");
+        std::string v = lua_tostring(L, -1);
+        lua_pop(L, 1);
+        lua_pushstring(L, "");
+        lua_setglobal(L, "heard");
+        return v;
+    }
+};
+
+} // namespace
+
+TEST_CASE("A weapon's script hears its turret start and stop turning", "[pose][aim]") {
+    TrackingGun gun;
+    auto& aim = gun.add_aim("Gun", 0, 1);
+    aim.set_reset_pose_ticks(3);
+    CHECK(gun.tick(2).empty());
+
+    aim.set_target({0.0f, 50.0f, 100.0f}, 0.1f);
+    CHECK(gun.tick(5).empty());
+    aim.set_target({100.0f, 0.0f, 100.0f}, 0.1f);
+    CHECK(gun.tick() == "+Gun");
+    CHECK(gun.tick(4).empty());
+    CHECK(gun.tick() == "-Gun");
+
+    aim.set_target({1000.0f, 0.0f, 1001.0f}, 0.1f); // a step of 0.0005
+    CHECK(gun.tick().empty());
+
+    aim.clear_target();
+    CHECK(gun.tick(3).empty());
+    CHECK(gun.tick() == "+Gun");
+    CHECK(gun.tick(4).empty());
+    CHECK(gun.tick() == "-Gun");
+}
+
+TEST_CASE("A weapon's script hears its turrets in the order they turn", "[pose][aim]") {
+    TrackingGun gun;
+    auto& arm = gun.add_aim("Arm", 1, -1);
+    arm.set_precedence(11);
+    auto& torso = gun.add_aim("Torso", 0, -1);
+    torso.set_precedence(10);
+    for (AimManipulator* aim : {&arm, &torso}) {
+        aim->set_target({100.0f, 0.0f, 0.0f}, 0.1f);
+    }
+    CHECK(gun.tick() == "+Torso+Arm");
+}
+
+TEST_CASE("A turret waits for the parallel batch only while its script has nothing to hear",
+          "[pose][aim]") {
+    for (const bool animated : {false, true}) {
+        INFO("animated " << animated);
+        TrackingGun gun;
+        auto& aim = gun.add_aim("Gun", 0, 1);
+        if (animated) {
+            gun.unit.add_manipulator(std::make_unique<AnimManipulator>());
+        }
+        std::vector<Unit*> deferred;
+        const auto waits = [&] {
+            deferred.clear();
+            Unit::set_deferred_manip_sink(&deferred);
+            gun.unit.tick_manipulators(0.1f, gun.L);
+            Unit::set_deferred_manip_sink(nullptr);
+            for (Unit* unit : deferred) {
+                unit->run_deferred_pure_manipulators(0.1f);
+            }
+            return !deferred.empty();
+        };
+        CHECK(waits());
+        aim.set_target({100.0f, 0.0f, 100.0f}, 0.1f);
+        CHECK_FALSE(waits());
+        CHECK(gun.tick(0) == "+Gun");
+        CHECK(waits() != animated);
+        CHECK_THAT(aim.heading(), WithinAbs(0.31415927, 1e-6));
+        for (int i = 0; i < 3; ++i) {
+            CHECK(waits() != animated);
+        }
+        CHECK(gun.tick(0).empty());
+        CHECK_FALSE(waits());
+        CHECK(gun.tick(0) == "-Gun");
+        CHECK(waits() != animated);
+        CHECK(aim.on_target());
+    }
+}
+
 TEST_CASE("CreateAnimator(unit, true) binds the animation's rate to the unit's motion",
           "[pose][lua]") {
     lua::LuaState lua;

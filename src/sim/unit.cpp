@@ -1758,6 +1758,16 @@ bool Unit::can_defer_pure_manipulators() const noexcept {
     }
     for (const auto& m : manipulators_) {
         if (m->is_destroyed() || m->has_waiting_thread()) return false;
+        // The deferred batch runs no script.
+        if (m->kind() == Manipulator::Kind::Aim) {
+            const auto& aim = static_cast<const AimManipulator&>(*m);
+            const Weapon* weapon = get_weapon(aim.weapon_index());
+            if (weapon && weapon->fires_through_script() &&
+                (aim.tracking_untold() || ((aim.enabled() || aim.aims_straight_on_disable()) &&
+                                           aim.may_change_tracking()))) {
+                return false;
+            }
+        }
     }
     return true;
 }
@@ -5938,6 +5948,39 @@ void Unit::on_bone_data_changed() {
     pose_state_.store(kPoseDirty, std::memory_order_release);
 }
 
+bool Unit::aims_alone(const AimManipulator& aim) const {
+    const BoneData* bd = bone_data();
+    if (!bd || !bd->is_valid(aim.yaw_bone())) {
+        return true;
+    }
+    const auto above = [&](i32 bone) {
+        for (i32 b = aim.yaw_bone(); b >= 0; b = bd->bones[static_cast<size_t>(b)].parent_index) {
+            if (b == bone) {
+                return true;
+            }
+        }
+        return false;
+    };
+    return std::none_of(manipulators_.begin(), manipulators_.end(), [&](const auto& m) {
+        if (m.get() == &aim || m->is_destroyed()) {
+            return false;
+        }
+        switch (m->kind()) {
+        case Manipulator::Kind::Anim: return true;
+        case Manipulator::Kind::Aim: {
+            const auto& other = static_cast<const AimManipulator&>(*m);
+            return above(other.yaw_bone()) || above(other.pitch_bone());
+        }
+        case Manipulator::Kind::Slaver:
+            return above(static_cast<const SlaverManipulator&>(*m).slave_bone());
+        case Manipulator::Kind::Rotate:
+        case Manipulator::Kind::Thrust:
+        case Manipulator::Kind::BoneEntity: return above(m->bone_index());
+        default: return false;
+        }
+    });
+}
+
 void Unit::rebuild_manipulator_flags() {
     ++manipulator_version_;
     // W7-S1 + Branch C L7.4: AnimManipulator ensure_pose() hooks are active, so idle units with
@@ -6007,6 +6050,12 @@ void Unit::rebuild_manipulator_flags() {
             has_non_simple_pose = true;
             has_external_manip_ = true;
             break;
+        }
+    }
+    for (const auto& m : manipulators_) {
+        if (m->kind() == Manipulator::Kind::Aim && !m->is_destroyed()) {
+            auto& aim = static_cast<AimManipulator&>(*m);
+            aim.set_alone(aims_alone(aim));
         }
     }
     const BoneData* bd = bone_data();
@@ -6287,6 +6336,7 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
     // Moho's aim controllers turn in the pose being built, and tell the builder and the scripts
     // from there.
     if (has_aim_manipulator_) {
+        report_tracking(L);
         for (size_t i = 0; i < manipulators_.size(); ++i) {
             Manipulator* m = manipulators_[i].get();
             if (m->kind() != Manipulator::Kind::Aim || m->is_destroyed()) {
@@ -6304,7 +6354,8 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
                 continue;
             }
             builder_on_target_ = arm->has_target() && arm->on_target();
-            if (arm->tracking() != arm->was_tracking() && L) {
+            if (arm->tracking_untold() && L) {
+                arm->set_tracking_told();
                 call_lua_method(L, arm->tracking() ? "OnStartBuilderTracking"
                                                    : "OnStopBuilderTracking");
             }
@@ -6315,6 +6366,38 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
     }
     if (has_collision_detector_) {
         check_collision_detectors(L);
+    }
+}
+
+void Unit::report_tracking(lua_State* L) {
+    struct Change {
+        i32 precedence;
+        i32 weapon;
+        std::string label;
+        bool tracking;
+    };
+    std::vector<Change> changes;
+    for (const auto& m : manipulators_) {
+        if (m->kind() != Manipulator::Kind::Aim || m->is_destroyed()) {
+            continue;
+        }
+        auto& aim = static_cast<AimManipulator&>(*m);
+        if (!aim.builder_arm() && aim.tracking_untold()) {
+            aim.set_tracking_told();
+            changes.push_back({aim.precedence(), aim.weapon_index(), aim.label(), aim.tracking()});
+        }
+    }
+    std::stable_sort(changes.begin(), changes.end(),
+                     [](const Change& a, const Change& b) { return a.precedence < b.precedence; });
+    for (const Change& c : changes) {
+        if (destroyed() || dying_) {
+            return;
+        }
+        const Weapon* weapon = get_weapon(c.weapon);
+        if (weapon && weapon->fires_through_script()) {
+            weapon->call_script(L, c.tracking ? "OnStartTracking" : "OnStopTracking",
+                                c.label.c_str());
+        }
     }
 }
 
