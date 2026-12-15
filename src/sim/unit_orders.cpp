@@ -2258,17 +2258,19 @@ OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ
         return OrderStep::Next;
     }
 
-    // Reach: the gap to its skirt within MaxBuildDistance to begin,
-    // twice that to go on (Moho's CUnitRepairTask). Out of reach, or where
-    // it doesn't fit, the unit walks to its place, and repairs from there or
-    // gives up.
+    // Reach: the gap to its skirt within MaxBuildDistance to begin, a guard's or
+    // after any walk to the factory building it; twice that to go on, unless it
+    // is Attached (Moho's CUnitRepairTask). Out of reach, or where it doesn't
+    // fit, the unit walks to its place, and repairs from there or gives up.
     {
         const auto& runit = static_cast<const Unit&>(*rtarget);
-        const Unit& reach = working ? runit : *guard_repair_reach(cmd, runit, registry);
-        const f32 gap = work_gap(*this, reach.position(), skirt_extent(reach));
+        const auto gap_to = [&](const Unit& u) {
+            return work_gap(*this, u.position(), skirt_extent(u));
+        };
         if (!working) {
+            const Unit& reach = cmd.from_guard ? *building_factory(runit, registry) : runit;
             if (!cmd.approached &&
-                (gap > max_build_distance_ ||
+                (gap_to(reach) > max_build_distance_ ||
                  (ctx.sim && ctx.terrain &&
                   ctx.sim->footprint_fits_at(footprint(), position().x, position().z) == 0))) {
                 if (effective_speed() <= 0) {
@@ -2284,12 +2286,14 @@ OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ
                 }
             }
             free_order_reservation(ctx.sim);
-            if (gap > max_build_distance_) {
+            if (cmd.approached &&
+                gap_to(*building_factory(runit, registry)) > max_build_distance_) {
                 let_go();
                 command_queue_.pop_front();
                 return OrderStep::Next;
             }
-        } else if (gap > 2 * max_build_distance_) {
+        } else if (gap_to(runit) > 2 * max_build_distance_ &&
+                   !runit.has_unit_state(UnitState::Attached)) {
             let_go();
             command_queue_.pop_front();
             return OrderStep::Next;
@@ -2950,7 +2954,9 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
             half_z = wu.skirt_size_z() * 0.5f + 1;
         }
         const f32 limit = helping && skirt ? 2 * max_build_distance_ : max_build_distance_;
-        if (work_gap(*this, work.position(), extent) <= limit) {
+        const bool attached = helping && skirt && work.is_unit() &&
+                              static_cast<const Unit&>(work).has_unit_state(UnitState::Attached);
+        if (attached || work_gap(*this, work.position(), extent) <= limit) {
             abort_move();
             return true;
         }
@@ -3425,10 +3431,8 @@ void Unit::hand_out_guard_task(UnitCommand& cmd, const Unit* ward, UnitCommand t
     command_queue_.push_front(std::move(task));
 }
 
-const Unit* Unit::guard_repair_reach(const UnitCommand& cmd, const Unit& target,
-                                     EntityRegistry& registry) {
-    // Moho's CUnitRepairTask, mGuardAssistMode
-    if (!cmd.from_guard || !target.is_being_built() || !target.creator_id()) {
+const Unit* Unit::building_factory(const Unit& target, EntityRegistry& registry) {
+    if (!target.is_being_built() || !target.creator_id()) {
         return &target;
     }
     const Entity* creator = registry.find(target.creator_id());

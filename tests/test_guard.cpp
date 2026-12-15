@@ -19,6 +19,7 @@
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
 #include "sim/weapon.hpp"
+#include "sim/work_range.hpp"
 #include "support/tick_until.hpp"
 
 extern "C" {
@@ -1334,4 +1335,61 @@ TEST_CASE("A repair a guard hands out for a unit a factory builds is in reach of
     tick_until([&] { sim.tick(); }, "the guard builds the factory's unit", 40,
                [&] { return eng->build_target_id() == unit->entity_id(); });
     CHECK(eng->position().x == 62.5f);
+}
+
+TEST_CASE("A repair whose walk ends short of a unit a factory builds begins in reach of the "
+          "factory, as Moho's repair task has it",
+          "[guard][assist]") {
+    const bool by_factory = GENERATE(true, false);
+    CAPTURE(by_factory);
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    const auto [factory, unit] = factory_at_work(sim, 50.5f, 50.5f, 50.5f, 50.5f);
+    if (!by_factory) {
+        unit->set_creator_id(still(sim, 0, 50.5f, 30.5f)->entity_id());
+    }
+    Unit* eng = engineer_of(sim, 68.5f, 50.5f);
+    UnitCommand repair = guard(unit, 1);
+    repair.type = CommandType::Repair;
+    eng->push_command(repair, true);
+    tick_until([&] { sim.tick(); }, "the engineer walks to it", 100,
+               [&] { return eng->position().x < 63.0f; });
+    eng->abort_move();
+    tick_until([&] { sim.tick(); }, "the repair begins or is given up", 20,
+               [&] { return eng->is_building() || eng->command_queue().empty(); });
+    CHECK(eng->is_building() == by_factory);
+}
+
+TEST_CASE("Help with a build, once begun, goes on within twice the helper's reach, and from any "
+          "distance while the unit hangs in its factory, as Moho's repair task has it",
+          "[guard][assist]") {
+    const bool by_guard = GENERATE(true, false);
+    const bool attached = GENERATE(true, false);
+    const f32 reaches = GENERATE(0.5f, 1.5f, 2.5f);
+    CAPTURE(by_guard, attached, reaches);
+    LuaGuard g;
+    run_lua(g.L, "__blueprints = { tank = { Economy = { BuildTime = 100000, BuildCostMass = 1, "
+                 "BuildCostEnergy = 1 } } }");
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    const auto [factory, unit] = factory_at_work(sim, 50.5f, 50.5f, 50.5f, 50.5f);
+    unit->set_unit_id("tank");
+    unit->set_unit_state("Attached", attached);
+    Unit* eng = engineer_of(sim, 50.5f, 42.5f);
+    UnitCommand help = guard(by_guard ? factory : unit, 1);
+    help.type = by_guard ? CommandType::Guard : CommandType::Repair;
+    eng->push_command(help, true);
+    tick_until([&] { sim.tick(); }, "the engineer starts helping", 240,
+               [&] { return eng->build_target_id() == unit->entity_id(); });
+
+    const f32 away = osc::sim::footprint_extent(*eng) + osc::sim::skirt_extent(*unit) +
+                     reaches * eng->max_build_distance();
+    eng->set_position({50.5f, 0.0f, 50.5f - away});
+    sim.tick();
+    const bool goes_on = attached || reaches < 2.0f;
+    for (int t = 0; t < (goes_on ? 20 : 1); ++t) {
+        sim.tick();
+        REQUIRE(eng->is_building() == goes_on);
+    }
 }

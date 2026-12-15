@@ -3022,8 +3022,8 @@ private:
     /// first.
     OrderStep order_repair_construction(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff,
                                         Unit& target, bool task_waits = false);
-    static const Unit* guard_repair_reach(const UnitCommand& cmd, const Unit& target,
-                                          EntityRegistry& registry);
+    /// The factory building `target`, or `target` itself.
+    static const Unit* building_factory(const Unit& target, EntityRegistry& registry);
     static Unit* guard_repair_target(Unit& target, EntityRegistry& registry);
     /// Moho's CUnitRepairTask with isSilo.
     OrderStep order_silo_assist(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff,
