@@ -337,3 +337,41 @@ TEST_CASE("Cached CategoryMatcher updates on late intern, handles invalidation, 
     CHECK(osc::lua::CategoryMatcher(L, -1).matches(air_bits));
     lua_pop(L, 1);
 }
+
+TEST_CASE("A category matcher outlives its entry in the cache", "[category]") {
+    osc::lua::LuaState state;
+    osc::sim::SimState sim(state.raw(), nullptr);
+    osc::lua::register_sim_bindings(state, sim);
+    lua_State* L = state.raw();
+    constexpr int kOthers = 5000;
+    REQUIRE(state
+                .do_string("held = categories.LAND others = {} for i = 1, " +
+                           std::to_string(kOthers) +
+                           " do others[i] = categories['OUTLIVED_' .. i] end")
+                .ok());
+    osc::sim::CategoryBits land;
+    land.set(osc::sim::CategoryIds::intern("LAND"));
+    lua_getglobal(L, "others");
+    lua_getglobal(L, "held");
+    const osc::lua::CategoryMatcher held(L, -1);
+    REQUIRE(held.matches(land));
+
+    SECTION("when another matcher overflows the cache") {
+        for (int i = 1; i <= kOthers; ++i) {
+            lua_rawgeti(L, -2, i);
+            const osc::lua::CategoryMatcher other(L, -1);
+            lua_pop(L, 1);
+            REQUIRE(held.matches(land));
+            REQUIRE_FALSE(other.matches(land));
+        }
+    }
+    SECTION("when the cache is invalidated") {
+        osc::lua::invalidate_category_matcher_cache(L);
+        CHECK(held.matches(land));
+    }
+    SECTION("when its entry is evicted") {
+        osc::lua::evict_cached_category_matcher(L, lua_topointer(L, -1));
+        CHECK(held.matches(land));
+    }
+    lua_pop(L, 2);
+}
