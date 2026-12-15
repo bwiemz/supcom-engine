@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <memory>
 #include <map>
 #include <optional>
@@ -254,8 +255,8 @@ public:
     void set_alliance(i32 other_army, Alliance alliance);
     /// Bind SimState epoch pointers so every alliance change (including one-way Lua bindings)
     /// increments them in O(1) without scanning all armies.
-    void bind_alliance_epochs(u64* alliance_epoch, u64* target_world_epoch, u64* proj_world_epoch,
-                              u64* intel_world_epoch) noexcept {
+    void bind_alliance_epochs(u64* alliance_epoch, std::atomic<u64>* target_world_epoch,
+                              u64* proj_world_epoch, u64* intel_world_epoch) noexcept {
         alliance_epoch_ptr_ = alliance_epoch;
         target_world_epoch_ptr_ = target_world_epoch;
         proj_world_epoch_ptr_ = proj_world_epoch;
@@ -517,7 +518,7 @@ private:
     u32 enemy_mask_ = ~1u;
     u32 neutral_mask_ = 0u;
     u64* alliance_epoch_ptr_ = nullptr;
-    u64* target_world_epoch_ptr_ = nullptr;
+    std::atomic<u64>* target_world_epoch_ptr_ = nullptr;
     u64* proj_world_epoch_ptr_ = nullptr;
     u64* intel_world_epoch_ptr_ = nullptr;
     void rebuild_alliance_masks();
