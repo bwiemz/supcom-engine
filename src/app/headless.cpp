@@ -18,6 +18,18 @@
 
 namespace osc::app {
 
+void enable_profiling() {
+    osc::Profiler::instance().set_enabled(true);
+    osc::sim::lua_profile::set_enabled(true);
+    spdlog::info("Performance profiling enabled");
+}
+
+void log_profile_summary() {
+    osc::Profiler::instance().log_summary();
+    osc::Profiler::instance().log_totals();
+    osc::sim::lua_profile::log_report(40);
+}
+
 bool App::after_headless_tick() {
     if (!check_catch_up()) {
         osc::test_status::fail("[FAIL] saved game: it did not play as it was saved");
@@ -198,11 +210,8 @@ int App::run_headless() {
         else osc::test_status::fail("[FAIL] --bench: cannot write {}", opt.bench_report);
     }
 
-    // Print profiling summary if enabled
     if (opt.profile_enabled) {
-        osc::Profiler::instance().log_summary();
-        osc::Profiler::instance().log_totals();
-        osc::sim::lua_profile::log_report(40);
+        log_profile_summary();
     }
 
     if (!opt.save_path.empty() && !save_written) {

@@ -4,7 +4,8 @@ Plays a game with `--record` (process A), then plays the recording with
 `--replay` (process B) and once more with `--no-workers` (process C), each
 writing `--checksum-trace`. B and C check every tick against the checksums
 recorded in the replay itself and exit non-zero on the first difference; their
-traces are also compared with A's by tools/checksum_diff.py.
+traces are also compared with A's by tools/checksum_diff.py. A last playback
+with `--profile` (process D) must match too, and print the profile's summary.
 The game should carry player input (`--scripted-orders`), so the replay's
 command stream, not only the seed and setup, has to be right.
 
@@ -80,6 +81,15 @@ def main(argv: list[str]) -> int:
             print(diff.stdout, end="")
             if diff.returncode != 0:
                 return diff.returncode
+
+        profiled = run([str(exe), "--replay", str(replay), "--profile"])
+        if profiled.returncode != 0 or not re.search(r"^REPLAY ok ", profiled.stdout, re.MULTILINE):
+            print(f"profiled playback failed: exit {profiled.returncode}")
+            return 1
+        for summary in ("Performance Profile Summary", "Profile totals:", "Sim::tick"):
+            if summary not in profiled.stdout:
+                print(f"profiled playback printed no {summary!r}")
+                return 1
         return 0
 
 

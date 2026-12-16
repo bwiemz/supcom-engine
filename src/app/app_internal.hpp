@@ -241,6 +241,8 @@ std::optional<sim::Replay> load_replay(const std::string& path);
 void issue_scripted_orders(sim::SimState& sim, u32 tick);
 void issue_order_before_save(sim::SimState& sim);
 int play_replay(sim::SimState& sim, const sim::Replay& replay);
+void enable_profiling();
+void log_profile_summary();
 u64 launch_seed(const std::string& seed_arg, bool reproducible);
 
 /// The world as it is drawn: the sim's last two beats, and how far the frame
