@@ -3,6 +3,7 @@
 
 #include "app/app_internal.hpp"
 #include "core/game_state.hpp"
+#include "core/worker_pool.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/special_files.hpp"
 #include "renderer/renderer.hpp"
@@ -236,8 +237,8 @@ int play_replay(osc::sim::SimState& sim, const osc::sim::Replay& replay) {
         }
     }
     spdlog::info("Replay: matched the recording at every beat");
-    std::printf("REPLAY ok ticks=%u checksum=%08x\n", sim.tick_count(),
-                sim.compute_sync_checksum());
+    std::printf("REPLAY ok ticks=%u checksum=%08x workers=%u\n", sim.tick_count(),
+                sim.compute_sync_checksum(), osc::WorkerPool::instance().workers());
     return 0;
 }
 

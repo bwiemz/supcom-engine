@@ -321,8 +321,12 @@ public:
     void set_health(f32 h) {
         const f32 clamped = std::max(0.0f, h);
         if (clamped == health_) return;
+        const bool was_worth_repairing = worth_repairing();
         health_ = clamped;
         if (registry_ && is_prop()) notify_prop_changed();
+        if (worth_repairing() != was_worth_repairing) {
+            note_worth_repairing_changed();
+        }
     }
     /// Moho's Entity::AdjustHealth: the NoDamage sim variable refuses a loss, a dead unit a gain.
     void adjust_health(f32 delta);
@@ -330,9 +334,14 @@ public:
     f32 max_health() const { return max_health_; }
     void set_max_health(f32 h) {
         if (h == max_health_) return;
+        const bool was_worth_repairing = worth_repairing();
         max_health_ = h;
         if (registry_ && is_prop()) notify_prop_changed();
+        if (worth_repairing() != was_worth_repairing) {
+            note_worth_repairing_changed();
+        }
     }
+    bool worth_repairing() const { return health_ < max_health_ * 0.9f; }
 
     f32 regen_rate() const { return regen_rate_; }
     void set_regen_rate(f32 r) { regen_rate_ = r; }
@@ -706,6 +715,7 @@ public:
 
 private:
     void notify_prop_changed();
+    void note_worth_repairing_changed();
     void update_world_aabb_cache();
 
     // --- Cache Line 0 (0..64 B): vptr + hot spatial/identity core ---

@@ -923,6 +923,7 @@ TEST_CASE("W7-S2 parallel unit prepass, kinematics, and pure manipulators match 
         osc::map::Heightmap hm(256, 256, 1.0f / 128.0f, std::move(heights));
         sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 10.0f, true));
         sim.build_pathfinding_grid();
+        sim.build_spatial_grid();
         sim.add_army("ARMY_1", "ARMY_1");
         sim.add_army("ARMY_2", "ARMY_2");
         sim.set_fog_of_war("none");
@@ -1077,6 +1078,7 @@ TEST_CASE("Wave 9: deferred Thrust/Slaver/Seabed manipulators and interleaved sh
         osc::map::Heightmap hm(128, 128, 1.0f / 128.0f, std::move(heights));
         sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 10.0f, true));
         sim.build_pathfinding_grid();
+        sim.build_spatial_grid();
         sim.add_army("ARMY_1", "ARMY_1");
         sim.set_fog_of_war("none");
         sim.set_victory_condition("sandbox");

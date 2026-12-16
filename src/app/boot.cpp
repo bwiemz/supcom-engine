@@ -730,6 +730,7 @@ void App::reset_ui_state(const std::string* game_mods, const std::vector<std::st
 
 std::optional<int> App::start() {
     spdlog::info("Dual Lua states initialized (sim_L + ui_L)");
+    osc::WorkerPool::instance().set_enabled(opt.workers);
 
     // Terrain query test
     if (sim_state && sim_state->terrain()) {
@@ -802,8 +803,6 @@ std::optional<int> App::start() {
             parse_string_arg(argc, argv, "--binding-baseline", ""),
             parse_string_arg(argc, argv, "--binding-moho-user", ""));
     }
-
-    osc::WorkerPool::instance().set_enabled(opt.workers);
 
     // Enable profiler if requested
     if (opt.profile_enabled) {

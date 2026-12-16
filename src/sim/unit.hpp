@@ -891,12 +891,19 @@ public:
         return command_queue_.empty() && !is_building() && !is_being_built() && !is_repairing() &&
                !is_capturing();
     }
-    void set_busy(bool b) { busy_ = b; }
+    void set_busy(bool b) {
+        if (busy_ == b) {
+            return;
+        }
+        busy_ = b;
+        ++owner_weapon_epoch_;
+    }
     /// Stunned for `seconds` (Moho's SetStunned: ten ticks a second, from
     /// now; a non-positive time ends it). A stunned unit's weapons don't
     /// fire (Moho's UnitWeapon::CanFire and Fire).
     void set_stunned(f64 seconds) {
         stun_ticks_ = seconds > 0 ? static_cast<i32>(std::min(seconds * 10.0, 1e9)) : 0;
+        ++owner_weapon_epoch_;
     }
     bool is_stunned() const { return stun_ticks_ > 0; }
     i32 stun_ticks() const { return stun_ticks_; }
@@ -1235,6 +1242,8 @@ public:
         u64 snapshot_world_epoch = 0;
         const u64* work_epoch = nullptr;
         u64 snapshot_work_epoch = 0;
+        const u64* repair_epoch = nullptr;
+        u64 snapshot_repair_epoch = 0;
     };
     static void set_speculative_order_plan(const SpeculativeOrderPlan* plan);
     static const SpeculativeOrderPlan* speculative_order_plan();
@@ -1443,24 +1452,28 @@ public:
         auto& s = ensure_silo();
         s.nuke_ammo += amount;
         if (s.nuke_ammo < 0) s.nuke_ammo = 0;
+        ++owner_weapon_epoch_;
     }
     void give_tactical_silo_ammo(i32 amount) {
         if (!silo_ && amount <= 0) return;
         auto& s = ensure_silo();
         s.tactical_ammo += amount;
         if (s.tactical_ammo < 0) s.tactical_ammo = 0;
+        ++owner_weapon_epoch_;
     }
     void remove_nuke_silo_ammo(i32 amount) {
         if (!silo_ && amount >= 0) return;
         auto& s = ensure_silo();
         s.nuke_ammo -= amount;
         if (s.nuke_ammo < 0) s.nuke_ammo = 0;
+        ++owner_weapon_epoch_;
     }
     void remove_tactical_silo_ammo(i32 amount) {
         if (!silo_ && amount >= 0) return;
         auto& s = ensure_silo();
         s.tactical_ammo -= amount;
         if (s.tactical_ammo < 0) s.tactical_ammo = 0;
+        ++owner_weapon_epoch_;
     }
     /// The same, by kind: nukes, or tactical missiles (anti-nukes' too).
     i32 silo_ammo(bool nuke) const { return nuke ? nuke_silo_ammo() : tactical_silo_ammo(); }
@@ -1553,6 +1566,7 @@ public:
     void set_immobile(bool b) {
         if (immobile_ == b) return;
         immobile_ = b;
+        ++owner_weapon_epoch_;
         note_unit_step_and_blocker_changed();
     }
 
@@ -1656,7 +1670,10 @@ public:
     bool is_loaded() const { return static_cast<bool>(transport_id_); }
 
     f32 speed_mult() const { return speed_mult_; }
-    void set_speed_mult(f32 m) { speed_mult_ = m; }
+    void set_speed_mult(f32 m) {
+        speed_mult_ = m;
+        ++owner_weapon_epoch_;
+    }
     f32 effective_speed() const { return max_speed_ * speed_mult_; }
     /// The speed it was last told to drive at: its own, or its formation's (Moho's
     /// mInfoCache.mFormationTopSpeed); its own before it is told.
@@ -1671,7 +1688,11 @@ public:
     void set_break_off_distance_mult(f32 m) { break_off_distance_mult_ = m; }
     f32 break_off_trigger_mult() const { return break_off_trigger_mult_; }
     void set_break_off_trigger_mult(f32 m) { break_off_trigger_mult_ = m; }
-    void reset_speed_and_accel() { speed_mult_ = 1.0f; accel_mult_ = 1.0f; turn_mult_ = 1.0f; }
+    void reset_speed_and_accel() {
+        set_speed_mult(1.0f);
+        accel_mult_ = 1.0f;
+        turn_mult_ = 1.0f;
+    }
 
     // Fuel system
     f32 fuel_ratio() const { return fuel_ratio_; }
@@ -3854,6 +3875,7 @@ struct UnitStepPrepass {
     u8 snapshot_spatial_flags = 0;
     f32 snapshot_foot_x = 0.0f;
     f32 snapshot_foot_z = 0.0f;
+    bool snapshot_snaps_to_ground = false;
 
     bool has_prop_check = false;
     bool prop_has_hit = false;

@@ -4255,6 +4255,7 @@ void SimState::tick_unit_orders() {
 
             u64 snapshot_epoch = target_world_epoch_;
             u64 snapshot_work_epoch = order_work_epoch_;
+            u64 snapshot_repair_epoch = repair_epoch_;
             speculate_slice(0, eligible.size(), snapshot_epoch);
 
             struct OrderPlanResetGuard {
@@ -4267,7 +4268,6 @@ void SimState::tick_unit_orders() {
             entity_registry_.for_each_unit_including_new([&](Entity& e) {
                 const u64 epoch_before = target_world_epoch_;
                 auto* unit = static_cast<Unit*>(&e);
-                const bool was_repairing = unit->is_repairing();
                 const bool was_destroyed = unit->destroyed();
                 const u64 seq = unit->registry_seq();
                 while (elig_cursor < eligible.size() && eligible[elig_cursor].seq < seq) {
@@ -4290,6 +4290,7 @@ void SimState::tick_unit_orders() {
                         }
                         snapshot_epoch = target_world_epoch_;
                         snapshot_work_epoch = order_work_epoch_;
+                        snapshot_repair_epoch = repair_epoch_;
                         quiet_since_mutation = 0;
                         ++respec_count;
                         speculate_slice(elig_cursor, eligible.size(), snapshot_epoch);
@@ -4303,6 +4304,8 @@ void SimState::tick_unit_orders() {
                         plan.snapshot_world_epoch = snapshot_epoch;
                         plan.work_epoch = &order_work_epoch_;
                         plan.snapshot_work_epoch = snapshot_work_epoch;
+                        plan.repair_epoch = &repair_epoch_;
+                        plan.snapshot_repair_epoch = snapshot_repair_epoch;
                     }
                     ++elig_cursor;
                     Unit::set_speculative_order_plan(plan.entry ? &plan : nullptr);
@@ -4312,9 +4315,6 @@ void SimState::tick_unit_orders() {
                     unit->tick_commands(SECONDS_PER_TICK, ctx);
                 }
                 const bool ended = unit->destroyed() && !was_destroyed;
-                if (!ended && (was_repairing || unit->is_repairing())) {
-                    ++order_work_epoch_;
-                }
                 if (!ended && unit->has_reclaim_activity()) {
                     unit->bank_reclaim(get_army(unit->army()));
                 }

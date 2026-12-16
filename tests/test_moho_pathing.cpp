@@ -147,6 +147,19 @@ struct World {
         return found;
     }
 
+    void add_blueprint(const char* id, const char* bp) {
+        lua_State* L = state.raw();
+        REQUIRE(state.do_string(std::string("return ") + bp).ok());
+        store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+        lua_pop(L, 1);
+        lua_pushstring(L, "__osc_unit_script_classes");
+        lua_rawget(L, LUA_REGISTRYINDEX);
+        lua_pushstring(L, id);
+        lua_getglobal(L, "Plain");
+        lua_rawset(L, -3);
+        lua_pop(L, 1);
+    }
+
     static void move(Unit& u, f32 x, f32 z) {
         osc::sim::UnitCommand cmd;
         cmd.type = osc::sim::CommandType::Move;
@@ -1354,51 +1367,111 @@ TEST_CASE("collide_units 4x4 CollisionCells fast path matches collide_units_via_
     }
 }
 
-TEST_CASE("Parallel Steer::par_prepass narrowphase and cached SteerGrid steer_stop match serial "
-          "bit-for-bit",
-          "[moho_pathing]") {
+namespace {
+
+std::vector<u32> checksums(bool with_pool, int ticks, const std::function<void(World&)>& play) {
     struct PoolRestore {
         ~PoolRestore() { osc::WorkerPool::instance().set_enabled(true); }
     } restore;
+    osc::WorkerPool::instance().set_enabled(with_pool);
+    World w(true);
+    w.sim.build_spatial_grid();
+    play(w);
+    std::vector<u32> sums;
+    sums.reserve(static_cast<size_t>(ticks));
+    for (int t = 0; t < ticks; ++t) {
+        w.sim.tick();
+        sums.push_back(w.sim.compute_sync_checksum());
+    }
+    return sums;
+}
 
-    const auto run_crossing = [](bool parallel) -> std::vector<osc::u32> {
-        osc::WorkerPool::instance().set_enabled(parallel);
-        World w(true);
-        // Spawn 140 tanks (>= 64 for Steer::par_prepass narrowphase and >= 128 for steer_stop
-        // SteerGrid sharing) in two opposing 7x10 blocks crossing head-on so preferred, deferred,
-        // resolve_moho, and steer_stop paths all execute densely.
-        std::vector<Unit*> units;
-        units.reserve(140);
-        for (int row = 0; row < 7; ++row) {
-            for (int col = 0; col < 10; ++col) {
-                Unit* a = w.make("tank", 20.5f + static_cast<f32>(col) * 3.0f,
-                                 25.5f + static_cast<f32>(row) * 3.0f);
-                World::move(*a, 90.5f - static_cast<f32>(col) * 3.0f,
-                            85.5f - static_cast<f32>(row) * 3.0f);
-                units.push_back(a);
+void same_with_and_without_the_pool(int ticks, const std::function<void(World&)>& play) {
+    const std::vector<u32> pool = checksums(true, ticks, play);
+    const std::vector<u32> serial = checksums(false, ticks, play);
+    const auto parted = std::mismatch(pool.begin(), pool.end(), serial.begin());
+    INFO("they part at tick " << (parted.first - pool.begin()) + 1);
+    CHECK(parted.first == pool.end());
+}
 
-                Unit* b = w.make("tank", 90.5f - static_cast<f32>(col) * 3.0f,
-                                 85.5f - static_cast<f32>(row) * 3.0f);
-                World::move(*b, 20.5f + static_cast<f32>(col) * 3.0f,
-                            25.5f + static_cast<f32>(row) * 3.0f);
-                units.push_back(b);
+void cross_two_blocks(World& w) {
+    for (int row = 0; row < 7; ++row) {
+        for (int col = 0; col < 10; ++col) {
+            const f32 x = static_cast<f32>(col) * 3.0f;
+            const f32 z = static_cast<f32>(row) * 3.0f;
+            World::move(*w.make("tank", 20.5f + x, 25.5f + z), 90.5f - x, 85.5f - z);
+            World::move(*w.make("tank", 90.5f - x, 85.5f - z), 20.5f + x, 25.5f + z);
+        }
+    }
+}
+
+} // namespace
+
+TEST_CASE("A crowd steers the same with the worker pool and without it",
+          "[moho_pathing][parallel]") {
+    same_with_and_without_the_pool(120, cross_two_blocks);
+}
+
+TEST_CASE("Floating units cross a shore the same with the worker pool and without it",
+          "[moho_pathing][parallel]") {
+    same_with_and_without_the_pool(200, [](World& w) {
+        std::vector<osc::u16> heights(static_cast<size_t>(kMap + 1) * (kMap + 1), 1280);
+        for (size_t z = 0; z <= kMap; ++z) {
+            for (size_t x = 0; x < 64; ++x) {
+                heights[z * (kMap + 1) + x] =
+                    x < 40 ? 0 : static_cast<osc::u16>((x - 40) * 1280 / 24);
             }
         }
-        REQUIRE(w.sim.entity_registry().count() >= 140);
-        std::vector<osc::u32> checksums;
-        checksums.reserve(60);
-        for (int t = 0; t < 60; ++t) {
-            w.sim.tick();
-            checksums.push_back(w.sim.compute_sync_checksum());
+        osc::map::Heightmap hm(kMap, kMap, 1.0f / 128.0f, std::move(heights));
+        w.sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 5.0f, true));
+        NamedFootprint floats = land_class(1, "WaterLand1x1");
+        floats.caps = oc::kLand | oc::kWater;
+        floats.max_water_depth = 1000.0f;
+        w.store.add_footprint_class(floats);
+        w.sim.build_pathfinding_grid();
+        w.add_blueprint("floater",
+                        "{BlueprintId = 'floater', Categories = {'LAND', 'MOBILE'},"
+                        " Defense = {MaxHealth = 100}, SizeX = 0.7, SizeY = 0.5, SizeZ = 0.9,"
+                        " Footprint = {SizeX = 1, SizeZ = 1},"
+                        " Physics = {MotionType = 'RULEUMT_AmphibiousFloating', MaxSpeed = 4,"
+                        "  MaxAcceleration = 4, MaxBrake = 4, TurnRate = 180, TurnRadius = 0}}");
+        for (int i = 0; i < 40; ++i) {
+            const f32 z = 4.5f + static_cast<f32>(i) * 3.0f;
+            World::move(*w.make("floater", i % 2 ? 70.5f : 36.5f, z), i % 2 ? 36.5f : 70.5f, z);
         }
-        return checksums;
-    };
+    });
+}
 
-    const std::vector<osc::u32> par_cs = run_crossing(true);
-    const std::vector<osc::u32> ser_cs = run_crossing(false);
-    REQUIRE(par_cs.size() == ser_cs.size());
-    for (size_t t = 0; t < par_cs.size(); ++t) {
-        INFO("tick " << t);
-        REQUIRE(par_cs[t] == ser_cs[t]);
+TEST_CASE("A spline made ahead for a goal its unit stands on leaves the next the same start",
+          "[moho_pathing][parallel]") {
+    const auto nodes = [](bool ahead) {
+        World w(true);
+        Unit& tank = *w.make("tank", 20.5f, 20.5f);
+        osc::sim::Navigator& nav = tank.navigator();
+        const auto go = [&](const osc::sim::Vector3& to, bool carry_on) {
+            const auto type = osc::sim::path::PathType::Normal;
+            if (ahead) {
+                nav.adopt_spline(nav.compute_spline_readonly(tank, to, type, carry_on));
+            } else {
+                nav.spline_generate(tank, to, type, carry_on);
+            }
+        };
+        go({90.5f, 10.0f, 20.5f}, false);
+        go(tank.position(), false);
+        go({90.5f, 10.0f, 60.5f}, true);
+        std::vector<osc::sim::Vector3> at;
+        for (const osc::sim::path::Node& n : nav.spline().nodes()) {
+            at.push_back(n.position);
+        }
+        return at;
+    };
+    const auto want = nodes(false);
+    const auto got = nodes(true);
+    REQUIRE_FALSE(want.empty());
+    REQUIRE(got.size() == want.size());
+    for (size_t i = 0; i < want.size(); ++i) {
+        CAPTURE(i);
+        CHECK(got[i].x == want[i].x);
+        CHECK(got[i].z == want[i].z);
     }
 }
