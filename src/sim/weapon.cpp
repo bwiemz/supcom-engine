@@ -1478,10 +1478,7 @@ size_t Weapon::speculate_unit_targets(const Unit& owner, const EntityRegistry& r
                 rec.aim_is_ground = !aim_target && predicted_ground;
                 rec.aim_ground = predicted_ground_pos;
                 rec.aim_at = at;
-                if (w.ballistic_arc != Arc::None && !w.need_compute_bomb_drop) {
-                    rec.aim_has_elev = true;
-                    rec.aim_elev = w.launch_elevation(dist, at.y - from.y);
-                } else if (!w.lobs_falling_shots()) {
+                if (!w.lobs()) {
                     rec.aim_has_elev = false;
                 } else if (const std::optional<f32> pitch = w.firing_pitch(dist, at.y - from.y)) {
                     rec.aim_has_elev = true;
@@ -1802,10 +1799,7 @@ void Weapon::update_aim_impl(Unit& owner, const Entity* target) {
             const f32 dx = at.x - from.x;
             const f32 dz = at.z - from.z;
             const f32 dist = std::sqrt(dx * dx + dz * dz);
-            if (ballistic_arc != Arc::None && !need_compute_bomb_drop) {
-                has_elev = true;
-                elev = launch_elevation(dist, at.y - from.y);
-            } else if (!lobs_falling_shots()) {
+            if (!lobs()) {
                 has_elev = false;
             } else if (const std::optional<f32> pitch = firing_pitch(dist, at.y - from.y)) {
                 has_elev = true;
@@ -1911,9 +1905,10 @@ std::optional<f32> Weapon::firing_pitch(f32 dist, f32 rise) const {
     return osc::dmath::atan2(ballistic_arc == Arc::High ? v2 + root : v2 - root, kGravity * dist);
 }
 
-bool Weapon::lobs_falling_shots() const {
-    return ballistic_arc == Arc::None && !need_compute_bomb_drop && projectile_physics &&
-           !projectile_physics->track_target && projectile_physics->use_gravity;
+bool Weapon::lobs() const {
+    return !need_compute_bomb_drop && (ballistic_arc != Arc::None ||
+                                       (projectile_physics && !projectile_physics->track_target &&
+                                        projectile_physics->use_gravity));
 }
 
 Vector3 Weapon::aim_point(const Entity& target, const Unit& owner, const Vector3& muzzle,
@@ -1997,7 +1992,7 @@ Projectile* Weapon::launch(Unit& owner, const Vector3& spawn_pos, const Entity* 
     std::optional<f32> pitch;
     if (arcs) {
         pitch = launch_elevation(dist, dy);
-    } else if (lobs_falling_shots()) {
+    } else if (lobs()) {
         pitch = firing_pitch(dist, dy);
     }
     Vector3 facing{};

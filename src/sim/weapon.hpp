@@ -494,9 +494,9 @@ private:
     void take_order_target(const Unit& owner, const EntityRegistry& registry);
     /// Hand the target to this weapon's aim controllers (or take it away).
     void update_aim(Unit& owner, EntityRegistry& registry);
-    /// No BallisticArc, but its shots fall and don't track: Moho's
-    /// CAimManipulator::Aim lobs them on the low arc.
-    bool lobs_falling_shots() const;
+    /// By its BallisticArc, or on the low arc when its shots fall and don't track (Moho's
+    /// CAimManipulator::Aim).
+    bool lobs() const;
     /// Internal find_best_enemy implementation; `filters_checked` skips pure filters already
     /// hoisted into the spatial-grid predicate (`update_targeting`), and `current_id` overrides
     /// `target_entity_id` for read-only speculative evaluation.

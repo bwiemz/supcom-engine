@@ -929,12 +929,17 @@ TEST_CASE("a straight weapon's turret pitches up to lob its falling shots", "[co
     CHECK(landed == Approx(30.0f).margin(0.05f));
 }
 
-TEST_CASE("a straight weapon's turret holds, off target, where no arc reaches", "[collision]") {
-    Turret t(15);
-    CHECK(t.fire_at({0, 25, 30}, 30) == nullptr);
-    CHECK_FALSE(t.aim->on_target());
-    CHECK(t.aim->pitch() == 0.0f);
-    CHECK(t.fire_at({0, 0, 20}, 30) != nullptr);
+TEST_CASE("a turret holds, off target, where no arc reaches", "[collision]") {
+    using Arc = osc::sim::Weapon::Arc;
+    for (const Arc arc : {Arc::None, Arc::Low, Arc::High}) {
+        INFO("arc " << static_cast<int>(arc));
+        Turret t(15);
+        t.gun.ballistic_arc = arc;
+        CHECK(t.fire_at({0, 25, 30}, 30) == nullptr);
+        CHECK_FALSE(t.aim->on_target());
+        CHECK(t.aim->pitch() == 0.0f);
+        CHECK(t.fire_at({0, 0, 20}, 30) != nullptr);
+    }
 }
 
 TEST_CASE("a turret holds, off target, while a near vertical barrel's lead runs away",
