@@ -5991,7 +5991,6 @@ static int l_CreateShield(lua_State* L) {
     auto shield = std::make_unique<sim::Shield>();
     shield->set_army(owner->army());
     shield->set_position(owner->position());
-    shield->set_blueprint_id("shield");
     shield->owner_id = owner->entity_id();
     shield->size = size;
     shield->shield_type = shield_type;

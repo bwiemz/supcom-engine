@@ -949,13 +949,16 @@ void StateIO::save(StateWriter& w, const Manipulator& m) {
         w.f32v(x.tolerance_);
         w.i32v(x.reset_ticks_);
         w.b(x.has_target_);
+        w.b(x.target_gone_);
         w.b(x.on_target_);
         w.b(x.builder_arm_);
         w.b(x.tracking_);
-        // was_tracking_: set and read within a tick
+        // told_tracking_: told within its tick; alone_: rebuild_manipulator_flags'
         w.vec3(x.aim_from_);
         w.b(x.yaw_only_on_target_);
         w.b(x.aims_straight_on_disable_);
+        w.b(x.pitch_led_);
+        // turns_in_pose_: within a tick; settled_: the next turn finds it again
         break;
     }
     case Manipulator::Kind::Slaver: {
@@ -1106,12 +1109,15 @@ std::unique_ptr<Manipulator> StateIO::load_manipulator(StateReader& r, Unit& own
         x->tolerance_ = r.f32v();
         x->reset_ticks_ = r.i32v();
         x->has_target_ = r.b();
+        x->target_gone_ = r.b();
         x->on_target_ = r.b();
         x->builder_arm_ = r.b();
         x->tracking_ = r.b();
+        x->told_tracking_ = x->tracking_;
         x->aim_from_ = r.vec3();
         x->yaw_only_on_target_ = r.b();
         x->aims_straight_on_disable_ = r.b();
+        x->pitch_led_ = r.b();
         m = std::move(x);
         break;
     }
