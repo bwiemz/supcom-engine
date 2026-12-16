@@ -1441,3 +1441,37 @@ TEST_CASE("Floating units cross a shore the same with the worker pool and withou
         }
     });
 }
+
+TEST_CASE("A spline made ahead for a goal its unit stands on leaves the next the same start",
+          "[moho_pathing][parallel]") {
+    const auto nodes = [](bool ahead) {
+        World w(true);
+        Unit& tank = *w.make("tank", 20.5f, 20.5f);
+        osc::sim::Navigator& nav = tank.navigator();
+        const auto go = [&](const osc::sim::Vector3& to, bool carry_on) {
+            const auto type = osc::sim::path::PathType::Normal;
+            if (ahead) {
+                nav.adopt_spline(nav.compute_spline_readonly(tank, to, type, carry_on));
+            } else {
+                nav.spline_generate(tank, to, type, carry_on);
+            }
+        };
+        go({90.5f, 10.0f, 20.5f}, false);
+        go(tank.position(), false);
+        go({90.5f, 10.0f, 60.5f}, true);
+        std::vector<osc::sim::Vector3> at;
+        for (const osc::sim::path::Node& n : nav.spline().nodes()) {
+            at.push_back(n.position);
+        }
+        return at;
+    };
+    const auto want = nodes(false);
+    const auto got = nodes(true);
+    REQUIRE_FALSE(want.empty());
+    REQUIRE(got.size() == want.size());
+    for (size_t i = 0; i < want.size(); ++i) {
+        CAPTURE(i);
+        CHECK(got[i].x == want[i].x);
+        CHECK(got[i].z == want[i].z);
+    }
+}

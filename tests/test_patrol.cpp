@@ -1,6 +1,8 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "blueprints/blueprint_store.hpp"
+#include "core/worker_pool.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
 #include "lua/sim_bindings.hpp"
@@ -2452,4 +2454,86 @@ TEST_CASE("S3 speculative parallel patrol and guard scans match forced-serial bi
         if (type == static_cast<int>(CommandType::Attack) && target) ++attacks;
     }
     CHECK(attacks >= 40);
+}
+
+TEST_CASE("A patrol repairs what is under nine tenths of its health when it looks, with the worker "
+          "pool and without it",
+          "[patrol][pool]") {
+    const bool serial = GENERATE(true, false);
+    CAPTURE(serial);
+    struct PoolRestore {
+        ~PoolRestore() { osc::WorkerPool::instance().set_enabled(true); }
+    } restore;
+    osc::WorkerPool::instance().set_enabled(true);
+
+    LuaGuard g;
+    lua_State* L = g.L;
+    const char* code = "__blueprints = {site = {Economy = {BuildTime = 100, BuildCostMass = 1,"
+                       " BuildCostEnergy = 1}}}";
+    REQUIRE(luaL_loadbuffer(L, code, std::strlen(code), "site") == 0);
+    REQUIRE(lua_pcall(L, 0, 0, 0) == 0);
+    SimState sim(L, nullptr);
+    sim.set_force_serial_orders(serial);
+    std::vector<osc::u16> heights(257 * 257, 0);
+    osc::map::Heightmap hm(256, 256, 1.0f / 128.0f, std::move(heights));
+    sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
+    sim.build_pathfinding_grid();
+    sim.build_spatial_grid();
+    two_armies(sim);
+    store(sim, 900.0, 900.0);
+
+    osc::blueprints::UnitFootprints footprints;
+    footprints.main.size_x = 1;
+    footprints.main.size_z = 1;
+    footprints.main.caps = osc::blueprints::occupancy::kLand;
+    constexpr int kPatrols = 40;
+    std::vector<Unit*> sites;
+    std::vector<Unit*> patrols;
+    for (int i = 0; i < kPatrols; ++i) {
+        const int row = i / 8;
+        const osc::f32 x = 20.0f + static_cast<osc::f32>(i % 8) * 28.0f;
+        const osc::f32 z = 20.0f + static_cast<osc::f32>(row) * 40.0f;
+        Unit* builder = walker(sim, x, z);
+        builder->set_build_rate(10.0f);
+        builder->set_max_build_distance(10.0f);
+        builder->set_footprints(footprints);
+        Unit* site = still(sim, 0, x + 4.0f, z);
+        site->set_unit_id("site");
+        site->set_is_being_built(true);
+        sites.push_back(site);
+        osc::sim::UnitCommand repair;
+        repair.type = CommandType::Repair;
+        repair.target_id = site->entity_id();
+        repair.target_pos = site->position();
+        repair.command_id = static_cast<osc::u32>(i + 1);
+        repair.serial = repair.command_id;
+        builder->push_command(repair, true);
+
+        Unit* eng = engineer(sim, x, z + 6.0f);
+        eng->set_guard_scan_radius(14.0f);
+        eng->push_command(patrol(x, z + 14.0f, static_cast<osc::u32>(i + 101)), true);
+        patrols.push_back(eng);
+    }
+    sim.entity_registry().advance_coords();
+    // A patrol looks every 6 ticks. At its second look its builder has the site in hand, and adds
+    // one point of health ahead of it.
+    for (int t = 0; t < 8; ++t) {
+        for (int i = 0; i < kPatrols; ++i) {
+            sites[i]->set_health(t < 4 ? 95.0f : i % 2 == 0 ? 89.5f : 80.0f);
+            sites[i]->set_fraction_complete(0.5f);
+        }
+        sim.tick();
+    }
+
+    std::vector<int> took;
+    std::vector<int> wanted;
+    for (int i = 0; i < kPatrols; ++i) {
+        if (patrols[i]->command_queue().front().from_patrol) {
+            took.push_back(i);
+        }
+        if (i % 2 == 1) {
+            wanted.push_back(i);
+        }
+    }
+    CHECK(took == wanted);
 }

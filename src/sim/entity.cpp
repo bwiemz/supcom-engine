@@ -117,6 +117,12 @@ void Entity::update_world_aabb_cache() {
     aabb_y_reliable_ = ok;
 }
 
+void Entity::note_worth_repairing_changed() {
+    if (is_unit() && sim_ && !sim_->destroying()) {
+        sim_->bump_repair_epoch();
+    }
+}
+
 void Entity::set_do_not_target(bool b) {
     if (do_not_target_ == b) return;
     do_not_target_ = b;

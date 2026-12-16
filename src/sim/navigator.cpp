@@ -747,7 +747,7 @@ void Navigator::spline_generate(const Unit& unit, const Vector3& to, path::PathT
 
 path::Spline Navigator::compute_spline_readonly(const Unit& unit, const Vector3& to,
                                                 path::PathType type, bool carry_on) const {
-    path::Spline out = carry_on ? spline_ : path::Spline{};
+    path::Spline out = spline_;
     NavigatorSplineCtx ctx;
     path::SplineWorld world;
     make_spline_world(ctx, world, sim_, unit, true);

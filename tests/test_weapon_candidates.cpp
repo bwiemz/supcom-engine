@@ -1,9 +1,11 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "core/worker_pool.hpp"
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
 #include "sim/manipulator.hpp"
+#include "sim/projectile.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
@@ -715,4 +717,149 @@ TEST_CASE("S1 speculative parallel weapon commit matches forced-serial across qu
     CHECK_FALSE(p_targets[12]);
     // Shooter #14's enemy became do_not_target mid-tick -> must not target enemy #14.
     CHECK(p_targets[14] == s_targets[14]);
+}
+
+TEST_CASE(
+    "What a weapon's script does to its unit counts for the unit's next weapon the same tick, "
+    "with the worker pool and without it",
+    "[weapon][targets][pool]") {
+    struct Case {
+        const char* name;
+        bool at_missiles;
+        void (*before)(Unit&, Weapon&);
+        void (*script)(Unit&);
+        bool acts;
+    };
+    const Case c = GENERATE(
+        Case{"nothing", false, nullptr, [](Unit&) {}, true},
+        Case{"busy", false, nullptr, [](Unit& u) { u.set_busy(true); }, false},
+        Case{"busy no more", false, [](Unit& u, Weapon&) { u.set_busy(true); },
+             [](Unit& u) { u.set_busy(false); }, true},
+        Case{"stunned", false, nullptr, [](Unit& u) { u.set_stunned(5.0); }, false},
+        Case{"stunned no more", false, [](Unit& u, Weapon&) { u.set_stunned(5.0); },
+             [](Unit& u) { u.set_stunned(0.0); }, true},
+        Case{"Immobile no more", false,
+             [](Unit& u, Weapon&) {
+                 u.set_need_unpack(true);
+                 u.set_immobile(true);
+             },
+             [](Unit& u) { u.set_immobile(false); }, false},
+        Case{"under way", false,
+             [](Unit& u, Weapon& w) {
+                 osc::sim::AirCombatRules air;
+                 air.winged = true;
+                 u.set_air_combat_rules(air);
+                 u.set_max_airspeed(10.0f);
+                 w.auto_initiate_attack_command = true;
+             },
+             [](Unit& u) { u.set_speed_mult(0.0f); }, true},
+        Case{"nothing, at missiles", true, nullptr, [](Unit&) {}, true},
+        Case{"busy, at missiles", true, nullptr, [](Unit& u) { u.set_busy(true); }, false},
+        Case{"its last missile gone", true,
+             [](Unit& u, Weapon& w) {
+                 w.counted_projectile = true;
+                 u.give_tactical_silo_ammo(1);
+             },
+             [](Unit& u) { u.remove_tactical_silo_ammo(1); }, false},
+        Case{"its first missile given", true, [](Unit&, Weapon& w) { w.counted_projectile = true; },
+             [](Unit& u) { u.give_tactical_silo_ammo(1); }, true});
+    const bool serial = GENERATE(true, false);
+    CAPTURE(c.name, serial);
+
+    struct PoolRestore {
+        ~PoolRestore() { osc::WorkerPool::instance().set_enabled(true); }
+    } restore;
+    osc::WorkerPool::instance().set_enabled(true);
+
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    sim.set_force_serial_weapons(serial);
+    std::vector<osc::u16> heights(257 * 257, 1000);
+    osc::map::Heightmap hm(256, 256, 1.0f / 128.0f, std::move(heights));
+    sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
+    sim.build_pathfinding_grid();
+    sim.build_spatial_grid();
+    sim.add_army("ARMY_1", "ARMY_1");
+    sim.add_army("ARMY_2", "ARMY_2");
+    sim.set_fog_of_war("none");
+    sim.set_victory_condition("sandbox");
+
+    struct Hook {
+        Unit* unit;
+        void (*script)(Unit&);
+    };
+    constexpr int kUnits = 40;
+    std::vector<Hook> hooks;
+    hooks.reserve(kUnits);
+    std::vector<Weapon*> seconds;
+    const auto scripted = [&](Weapon& w, Hook* hook) {
+        lua_newtable(g.L);
+        if (hook) {
+            lua_pushstring(g.L, "OnGotTarget");
+            lua_pushlightuserdata(g.L, hook);
+            lua_pushcclosure(
+                g.L,
+                [](lua_State* L) -> int {
+                    const auto* h = static_cast<Hook*>(lua_touserdata(L, lua_upvalueindex(1)));
+                    h->script(*h->unit);
+                    return 0;
+                },
+                1);
+            lua_rawset(g.L, -3);
+        }
+        w.lua_table_ref = luaL_ref(g.L, LUA_REGISTRYINDEX);
+        w.script_class = true;
+    };
+    for (int i = 0; i < kUnits; ++i) {
+        const int row = i / 8;
+        const f32 x = 24.0f + static_cast<f32>(i % 8) * 28.0f;
+        const f32 z = 24.0f + static_cast<f32>(row) * 28.0f;
+        Unit* u = unit(sim, 0, x, z);
+        Unit* enemy = unit(sim, 1, x + 10.0f, z);
+        hooks.push_back({u, c.script});
+        for (int n = 0; n < 2; ++n) {
+            auto w = std::make_unique<Weapon>();
+            w->max_range = 12.0f;
+            w->damage = 1.0f;
+            w->fire_clock = n == 0 ? 100000 : 1;
+            w->target_check_period = 100000;
+            w->target_priorities = {osc::sim::parse_category_list("ALLUNITS")};
+            u->add_weapon(std::move(w));
+        }
+        Weapon& first = *u->weapons()[0];
+        Weapon& second = *u->weapons()[1];
+        scripted(first, &hooks.back());
+        if (c.at_missiles) {
+            second.targets_projectiles = true;
+            auto p = std::make_unique<osc::sim::Projectile>();
+            p->set_army(1);
+            p->set_position({x, 30.0f, z + 5.0f});
+            p->lifetime_end = 1000000;
+            p->collide_entity = false;
+            p->collide_surface = false;
+            auto info = std::make_shared<osc::sim::ProjectileBlueprintInfo>();
+            info->desired_shooter_cap = 3;
+            p->set_blueprint_info(std::move(info));
+            sim.entity_registry().register_entity(std::move(p));
+        } else {
+            scripted(second, nullptr);
+            second.target_entity_id = enemy->entity_id();
+            second.target_check_clock = 100000;
+        }
+        if (c.before) {
+            c.before(*u, second);
+        }
+        seconds.push_back(&second);
+    }
+
+    sim.entity_registry().advance_coords();
+    sim.tick();
+
+    int acted = 0;
+    for (const Weapon* w : seconds) {
+        if (c.at_missiles ? static_cast<bool>(w->target_entity_id) : w->shots_at_target > 0) {
+            ++acted;
+        }
+    }
+    CHECK(acted == (c.acts ? kUnits : 0));
 }
