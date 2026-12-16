@@ -937,6 +937,48 @@ TEST_CASE("a straight weapon's turret holds, off target, where no arc reaches", 
     CHECK(t.fire_at({0, 0, 20}, 30) != nullptr);
 }
 
+TEST_CASE("a turret holds, off target, while a near vertical barrel's lead runs away",
+          "[collision]") {
+    using Arc = osc::sim::Weapon::Arc;
+    for (const Arc arc : {Arc::None, Arc::High}) {
+        INFO("arc " << static_cast<int>(arc));
+        Turret t(14);
+        t.gun.ballistic_arc = arc;
+        t.gun.enabled = false;
+        t.aim->set_firing_arc(-180.0f, 180.0f, 0.0f, -90.0f, 90.0f, 0.0f);
+        t.aim->set_heading_pitch(0.5f, 1.5706f);
+        t.owner->tick_manipulators(0.1f, nullptr);
+        t.aim->set_firing_arc(-180.0f, 180.0f, 180.0f, -90.0f, 90.0f, 180.0f);
+        const EntityId foe_id = add_unit(t.reg, {20, 0, 0.5f}, box(1, 1, 1), 1);
+        Unit& foe = static_cast<Unit&>(*t.reg.find(foe_id));
+        foe.set_velocity({0, 0, 4});
+        t.gun.set_target_entity(foe_id);
+        const auto barrel = t.owner->bone_data()->find_bone("barrel");
+        const Vector3 lead = t.gun.aim_point(foe, *t.owner, t.owner->bone_world_position(barrel),
+                                             t.owner->bone_world_forward(barrel));
+        REQUIRE_FALSE(std::isfinite(lead.z));
+
+        const auto step = [&] {
+            t.gun.update(*t.owner, t.reg, t.lua.raw());
+            t.owner->tick_manipulators(0.1f, nullptr);
+        };
+        for (int i = 0; i < 5; ++i) {
+            step();
+            CHECK(t.aim->heading() == 0.5f);
+            CHECK(t.aim->pitch() == 1.5706f);
+            CHECK_FALSE(t.aim->on_target());
+        }
+        CHECK(t.owner->bone_world_forward(barrel).y == Approx(1.0f));
+
+        foe.set_velocity({});
+        for (int i = 0; i < 15 && !t.aim->on_target(); ++i) {
+            step();
+        }
+        CHECK(t.aim->on_target());
+        CHECK(t.aim->heading() == Approx(std::atan2(20.0f, 0.5f)).margin(0.02));
+    }
+}
+
 TEST_CASE("a turret holds, off target, while its weapon keeps a dead target", "[collision]") {
     Turret t(20);
     t.aim->set_firing_arc(-180.0f, 180.0f, 90.0f, -90.0f, 90.0f, 90.0f);

@@ -24,6 +24,7 @@ extern "C" {
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -995,6 +996,38 @@ TEST_CASE("A turret waits for the parallel batch only while its script has nothi
         CHECK(waits() != animated);
         CHECK(aim.on_target());
     }
+}
+
+TEST_CASE("A turret with no direction to its target holds, and its script hears nothing",
+          "[pose][aim]") {
+    TrackingGun gun;
+    auto& aim = gun.add_aim("Gun", 0, 1);
+    aim.set_target({100.0f, 50.0f, 0.0f}, 3.2f);
+    REQUIRE(gun.tick(2) == "+Gun");
+    const f32 heading = aim.heading();
+    const f32 pitch = aim.pitch();
+
+    const f32 nan = std::numeric_limits<f32>::quiet_NaN();
+    aim.set_target({nan, 50.0f, 0.0f}, 3.2f);
+    aim.set_elevation(0.5f);
+    std::vector<Unit*> deferred;
+    Unit::set_deferred_manip_sink(&deferred);
+    gun.unit.tick_manipulators(0.1f, gun.L);
+    Unit::set_deferred_manip_sink(nullptr);
+    CHECK(deferred.size() == 1);
+    for (Unit* unit : deferred) {
+        unit->run_deferred_pure_manipulators(0.1f);
+    }
+    CHECK(gun.tick(3).empty());
+    CHECK(aim.heading() == heading);
+    CHECK(aim.pitch() == pitch);
+    CHECK_FALSE(aim.on_target());
+    CHECK_THAT(unit_bone_heading(gun.unit, 0), WithinAbs(heading, 1e-6));
+
+    aim.set_target({100.0f, 50.0f, 0.0f}, 3.2f);
+    aim.set_elevation(std::nullopt);
+    CHECK(gun.tick().empty());
+    CHECK(aim.heading() > heading);
 }
 
 TEST_CASE("A stunned, unfinished or dying unit's turret stays as it is", "[pose][aim]") {

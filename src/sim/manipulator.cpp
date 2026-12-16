@@ -854,6 +854,15 @@ void AimManipulator::tick(f32 /*dt*/) {
     }
 }
 
+namespace {
+
+/// Moho's CAimManipulator::Aim gives NaN for no direction, and its update then holds the turret.
+bool has_direction(const Vector3& dir) {
+    return !std::isnan(dir.x) && !std::isnan(dir.y) && !std::isnan(dir.z);
+}
+
+} // namespace
+
 void AimManipulator::apply_pose(PoseLocals& pose) {
     if (builder_arm_) {
         track_build_aim(pose);
@@ -861,8 +870,13 @@ void AimManipulator::apply_pose(PoseLocals& pose) {
     }
     if (turns_in_pose_) {
         turns_in_pose_ = false;
-        on_target_ = track(aim_direction(*owner_), false, &pose, 1.0f);
-        return;
+        const Vector3 dir = aim_direction(*owner_);
+        if (has_direction(dir)) {
+            on_target_ = track(dir, false, &pose, 1.0f);
+            return;
+        }
+        on_target_ = false;
+        pitch_led_ = false;
     }
     turn_bones(pose, !pitch_led_);
     turn_bones(pose, pitch_led_);
@@ -1023,6 +1037,9 @@ bool AimManipulator::may_change_tracking() const {
             return true;
         }
         dir = turned_back(composite_turn(*owner_, nullptr, yaw_bone_), aim_direction(*owner_));
+        if (!has_direction(dir)) {
+            return false;
+        }
     }
     return (std::fabs(lane(dir, true, 1.0f).step) > kTurns) != tracking_;
 }
