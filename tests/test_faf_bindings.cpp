@@ -566,21 +566,23 @@ TEST_CASE("Attack vectors score the candidate's units within 32, by cost or nonz
     }
 }
 
-TEST_CASE("An attack vector's scorer may query categories of its own", "[ai][attack-vectors]") {
+TEST_CASE("An attack vector's scorer may query categories and set up new vectors",
+          "[ai][attack-vectors]") {
     World w;
     set_up_attack_vectors(w, "BuildCostMass");
-    const std::string error = run(w.sim_lua, R"(
-        local function score()
-            collectgarbage()
-            EntityCategoryContains(categories.AIR, 'cheap')
+    const std::string scorer =
+        GENERATE("collectgarbage() EntityCategoryContains(categories.AIR, 'cheap')",
+                 "moho.aibrain_methods.SetUpAttackVectorsToArmy(brain, categories.AIR)");
+    const std::string code = "local function score() " + scorer + R"(
             return true
         end
         function import() return {Score = score} end
         local v = moho.aibrain_methods.PickBestAttackVector(brain, platoon, 'Attack', 'Enemy',
             'HighestValue', categories.ALLUNITS, '/scorer.lua', 'Score')
         assert(v and v.px == 100, v and v.px or 'nil')
-    )");
-    INFO(error);
+    )";
+    const std::string error = run(w.sim_lua, code.c_str());
+    INFO(scorer << ": " << error);
     CHECK(error.empty());
 }
 
