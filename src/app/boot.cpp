@@ -3,7 +3,6 @@
 
 #include "app/app_internal.hpp"
 #include "app/window_mode.hpp"
-#include "core/profiler.hpp"
 #include "core/worker_pool.hpp"
 #include "lua/match_records.hpp"
 #include "lua/net_lobby.hpp"
@@ -26,7 +25,6 @@
 #include "platform/paths.hpp"
 #include "sim/anim_cache.hpp"
 #include "sim/bone_cache.hpp"
-#include "sim/lua_profile.hpp"
 #include "sim/lua_sim.hpp"
 
 extern "C" {
@@ -787,7 +785,16 @@ std::optional<int> App::start() {
         if (!restore && (!g_record_path.empty() || opt.interactive || !opt.save_path.empty() ||
                          opt.save_to_load))
             sim_state->set_recording(true);
-        if (opt.replay_to_play) return play_replay(*sim_state, *opt.replay_to_play);
+        if (opt.replay_to_play) {
+            if (opt.profile_enabled) {
+                enable_profiling();
+            }
+            const int code = play_replay(*sim_state, *opt.replay_to_play);
+            if (opt.profile_enabled) {
+                log_profile_summary();
+            }
+            return code;
+        }
     }
 
     // Binding-coverage report (roadmap M184): runs on the fully booted sim and
@@ -804,11 +811,8 @@ std::optional<int> App::start() {
             parse_string_arg(argc, argv, "--binding-moho-user", ""));
     }
 
-    // Enable profiler if requested
     if (opt.profile_enabled) {
-        osc::Profiler::instance().set_enabled(true);
-        osc::sim::lua_profile::set_enabled(true);
-        spdlog::info("Performance profiling enabled");
+        enable_profiling();
     }
 
     publish_session_objects();

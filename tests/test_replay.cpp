@@ -4,6 +4,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "app/app_internal.hpp"
+#include "core/profiler.hpp"
 #include "sim/army_brain.hpp"
 #include "sim/command_codec.hpp"
 #include "sim/command_scheduler.hpp"
@@ -23,6 +24,7 @@ extern "C" {
 
 #include <limits>
 #include <memory>
+#include <string>
 #include <vector>
 
 using osc::sim::CommandType;
@@ -340,6 +342,46 @@ TEST_CASE("Playback checks every tick against the recording", "[replay][sync]") 
     REQUIRE(tampered.commands.size() == 2);
     tampered.commands[1].command.target_pos.x = 50.0f;
     CHECK(play(tampered) == tampered.commands[1].exec_beat);
+}
+
+TEST_CASE("Playing a replay with the profiler on profiles every beat", "[replay][profile]") {
+    Replay recorded;
+    {
+        LuaGuard g;
+        SimState a(g.L, nullptr);
+        setup(a);
+        a.set_recording(true);
+        for (int i = 0; i < 12; ++i) {
+            a.tick();
+        }
+        REQUIRE(Replay::deserialize(a.recorded_replay().serialize(), recorded));
+    }
+    REQUIRE(recorded.final_beat == 12);
+
+    auto& profiler = osc::Profiler::instance();
+    REQUIRE_FALSE(profiler.enabled());
+    LuaGuard g;
+    SimState b(g.L, nullptr);
+    setup(b);
+    const auto tick_zone = [&profiler] {
+        for (osc::u32 i = 0; i < profiler.zone_count(); ++i) {
+            if (std::string(profiler.zone_stats()[i].name) == "Sim::tick") {
+                return profiler.zone_stats()[i];
+            }
+        }
+        return osc::ProfileZoneStats{};
+    };
+    const osc::u32 frames_before = profiler.frame_count();
+    const osc::ProfileZoneStats before = tick_zone();
+    profiler.set_enabled(true);
+    const int code = osc::app::play_replay(b, recorded);
+    profiler.set_enabled(false);
+
+    CHECK(code == 0);
+    CHECK(profiler.frame_count() - frames_before == 12);
+    const osc::ProfileZoneStats after = tick_zone();
+    CHECK(after.total_calls - before.total_calls == 12);
+    CHECK(after.total_us > before.total_us);
 }
 
 TEST_CASE("A replay carries the game's setup", "[replay]") {
