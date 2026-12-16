@@ -2376,6 +2376,7 @@ TEST_CASE("S3 speculative parallel patrol and guard scans match forced-serial bi
         osc::map::Heightmap hm(256, 256, 1.0f / 128.0f, std::move(heights));
         sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
         sim.build_pathfinding_grid();
+        sim.build_spatial_grid();
         two_armies(sim);
         sim.set_fog_of_war("none");
         sim.set_victory_condition("sandbox");

@@ -1193,6 +1193,7 @@ TEST_CASE("Wave 9: parallel air flight prepass matches serial bit-for-bit across
     const auto run_sim = [&](bool force_serial) {
         World w(true);
         w.sim.set_force_serial_units(force_serial);
+        w.sim.build_spatial_grid();
         // Enemy targets on ground and in air for Attack Run and Circle exercises.
         Unit& enemy_ground = w.make("tank", 190.0f, 128.0f, 2);
         Unit& enemy_air = w.make("gunship", 180.0f, 150.0f, 2);

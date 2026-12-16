@@ -421,6 +421,7 @@ TEST_CASE("Speculative parallel weapon targeting matches serial bit-for-bit",
         osc::map::Heightmap hm(256, 256, 1.0f / 128.0f, std::move(heights));
         sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
         sim.build_pathfinding_grid();
+        sim.build_spatial_grid();
         sim.add_army("ARMY_1", "ARMY_1");
         sim.add_army("ARMY_2", "ARMY_2");
         sim.add_army("ARMY_3", "ARMY_3");
@@ -521,6 +522,7 @@ TEST_CASE("Speculative parallel weapon targeting falls back cleanly when Lua mut
         osc::map::Heightmap hm(256, 256, 1.0f / 128.0f, std::move(heights));
         sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
         sim.build_pathfinding_grid();
+        sim.build_spatial_grid();
         sim.add_army("ARMY_1", "ARMY_1");
         sim.add_army("ARMY_2", "ARMY_2");
         sim.set_fog_of_war("none");
@@ -621,6 +623,7 @@ TEST_CASE("S1 speculative parallel weapon commit matches forced-serial across qu
         osc::map::Heightmap hm(256, 256, 1.0f / 128.0f, std::move(heights));
         sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
         sim.build_pathfinding_grid();
+        sim.build_spatial_grid();
         sim.add_army("ARMY_1", "ARMY_1");
         sim.add_army("ARMY_2", "ARMY_2");
         sim.add_army("ARMY_3", "ARMY_3");
