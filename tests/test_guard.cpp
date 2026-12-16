@@ -7,6 +7,9 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include "blueprints/footprint.hpp"
+#include "lua/lua_state.hpp"
+#include "lua/moho_bindings.hpp"
+#include "lua/sim_bindings.hpp"
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
 #include "sim/army_brain.hpp"
@@ -32,6 +35,7 @@ extern "C" {
 #include <cstring>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using osc::f32;
@@ -943,6 +947,70 @@ TEST_CASE("An engineer's guard of a structure unfinished or upgrading as it bega
         sim.tick();
     }
     CHECK(eng->command_queue().empty() == ends);
+}
+
+TEST_CASE("An upgrade's new unit takes over the old one's guards, with the orders behind them",
+          "[guard][guard_abort]") {
+    const std::string role = GENERATE("ENGINEER", "TANK");
+    const bool factory = GENERATE(false, true);
+    const bool queued = GENERATE(false, true);
+    CAPTURE(role, factory, queued);
+    osc::lua::LuaState state;
+    SimState sim(state.raw(), nullptr);
+    osc::lua::register_moho_bindings(state, sim);
+    osc::lua::register_sim_bindings(state, sim);
+    run_lua(state.raw(), "__blueprints = { tank = { Economy = { BuildTime = 100000 } } }");
+    flat(sim);
+    Unit* from = still(sim, 0, 50.5f, 50.5f);
+    Unit* to = still(sim, 0, 50.5f, 50.5f);
+    for (const auto& [name, ward] : {std::pair{"from", from}, std::pair{"to", to}}) {
+        ward->set_unit_id("tank");
+        if (factory) {
+            ward->add_category("FACTORY");
+        }
+        lua_newtable(state.raw());
+        lua_pushstring(state.raw(), "_c_object");
+        lua_pushlightuserdata(state.raw(), ward);
+        lua_rawset(state.raw(), -3);
+        lua_setglobal(state.raw(), name);
+    }
+    from->set_health(50.0f);
+    from->set_unit_state("Upgrading", true);
+    std::vector<Unit*> guards;
+    for (const f32 z : {48.5f, 52.5f}) {
+        Unit* u = role == "ENGINEER" ? engineer_of(sim, 54.5f, z) : walker(sim, 0, 54.5f, z);
+        u->push_command(guard(from, 1), true);
+        if (queued) {
+            u->push_command(move_to(100.0f, 50.0f, 2), false);
+        }
+        guards.push_back(u);
+    }
+    for (int t = 0; t < 10; ++t) {
+        sim.tick();
+    }
+    for (const Unit* u : guards) {
+        REQUIRE(u->guarded_unit_id() == from->entity_id());
+    }
+
+    run_lua(state.raw(), "NotifyUpgrade(from, to)");
+    from->mark_destroyed();
+    for (int t = 0; t < 10; ++t) {
+        sim.tick();
+    }
+    for (const Unit* u : guards) {
+        CHECK(u->guarded_unit_id() == to->entity_id());
+        CHECK(u->command_queue().back().type == (queued ? CommandType::Move : CommandType::Guard));
+    }
+
+    to->set_health(to->max_health());
+    for (int t = 0; t < 30; ++t) {
+        sim.tick();
+    }
+    const bool ends = role == "ENGINEER" && (queued || !factory);
+    for (const Unit* u : guards) {
+        CHECK((u->guarded_unit_id() == to->entity_id()) == !ends);
+        CHECK(heads(*u, CommandType::Move, 2) == (ends && queued));
+    }
 }
 
 TEST_CASE("An engineer's guard with an order queued stays while its ward walks to a build the "

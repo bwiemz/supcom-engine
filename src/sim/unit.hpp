@@ -1149,6 +1149,20 @@ public:
     /// `cmd` at the back of the queue as it is (NotifyUpgrade's copy of an
     /// old unit's orders, a patrol's points in their order).
     void append_command(const UnitCommand& cmd) { command_queue_.push_back(cmd); }
+    /// Its Guard of `from`, if it carries one out, becomes one of `to`.
+    void retarget_guard(EntityId from, EntityId to) {
+        for (UnitCommand& cmd : command_queue_) {
+            if (!cmd.from_guard) {
+                if (cmd.type == CommandType::Guard && cmd.target_id == from) {
+                    cmd.target_id = to;
+                }
+                return;
+            }
+            if (cmd.leash_anchor_id == from) {
+                cmd.leash_anchor_id = to;
+            }
+        }
+    }
     void clear_commands(const char* source = "?");
     /// Moho's IAiNavigator::AbortMove (CAiNavigatorImpl, CAiNavigatorAir).
     void abort_move();
