@@ -116,8 +116,7 @@ TEST_CASE("A DDS's alpha mask reads its texels", "[ui][texture]") {
 // Its refusal comes before the mask is made: in a child whose address space
 // allows 64 MiB more than it has, the 512 MiB a 65536 x 65536 mask needs
 // would fail to allocate. (Linux; skipped elsewhere and under ASan, whose shadow
-// memory a limit on the address space breaks. Skipped, not left out, so every
-// build lists the same test cases: docs/current-state.md counts them.)
+// memory a limit on the address space breaks.)
 #if !defined(__linux__)
 #define OSC_TEXTURE_ALPHA_SKIP "the limit on the address space is Linux's"
 #elif defined(__SANITIZE_ADDRESS__)
