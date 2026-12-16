@@ -2987,6 +2987,8 @@ private:
     /// Whether Moho's guard task of `guarded` returns 7, not 1: its constructor
     /// set neither mDisableReactionState nor mDisableBestEnemySearch.
     bool guard_sleeps(const Unit* guarded) const;
+    /// Moho's RefreshGuardedUnitFromTarget: a REBUILDER binds no structure it guards.
+    bool guard_binds(const Unit& ward) const;
     /// A guard's fight (Moho's guard task, GetBestEnemy and its Starting
     /// state): going home after one, or, every 6 ticks, an enemy within its
     /// GuardScanRadius taken on as an Attack ahead of the guard. The step,

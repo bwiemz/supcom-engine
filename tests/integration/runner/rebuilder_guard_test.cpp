@@ -10,7 +10,7 @@
 // 2. The support commander goes to where its generator stood.
 // A support commander and an engineer guard a T1 land factory building tanks.
 // 3. The engineer builds with it; the support commander never does (Moho's
-//    guard task takes up no live unit a REBUILDER guards).
+//    guard task binds no structure a REBUILDER guards).
 //
 // Before, the support commander's Guard ended as the engineer's did, and it
 // built with the factory.

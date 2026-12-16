@@ -2648,14 +2648,17 @@ void Unit::hand_over_rally_orders(EntityId built_id, EntityId rally_id, SimConte
     }
 }
 
+bool Unit::guard_binds(const Unit& ward) const {
+    static const CategoryName kRebuilder{"REBUILDER"};
+    return ward.is_mobile() || !has_category(kRebuilder);
+}
+
 bool Unit::guard_sleeps(const Unit* guarded) const {
     static const CategoryName kEngineer{"ENGINEER"};
     static const CategoryName kFactory{"FACTORY"};
     static const CategoryName kNoFormation{"NOFORMATION"};
-    static const CategoryName kRebuilder{"REBUILDER"};
-    // A REBUILDER binds no structure it guards (RefreshGuardedUnitFromTarget).
     if (!guarded || has_category(kNoFormation) || !has_category(kEngineer) ||
-        (has_category(kRebuilder) && !guarded->is_mobile())) {
+        !guard_binds(*guarded)) {
         return true;
     }
     return !guarded->has_category(kEngineer) && !guarded->has_category(kFactory);
@@ -2941,7 +2944,7 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
         return false;
     };
     bool working = false;
-    const bool reclaims = has_category(kReclaim) && build_rate_ > 0 && !rebuilder;
+    const bool reclaims = has_category(kReclaim) && build_rate_ > 0 && guard_binds(*target_unit);
     const Entity* guarded_reclaim = reclaims && target_unit->is_reclaiming()
                                         ? registry.find(target_unit->reclaim_target_id())
                                         : nullptr;
@@ -3035,7 +3038,6 @@ std::optional<OrderStep> Unit::guard_runs(UnitCommand& cmd, Unit& ward, bool loo
 }
 
 bool Unit::guard_ward_unfinished(const UnitCommand& cmd, EntityRegistry& registry) const {
-    static const CategoryName kRebuilder{"REBUILDER"};
     static const CategoryName kFactory{"FACTORY"};
     static const CategoryName kShield{"SHIELD"};
     static const CategoryName kSilo{"SILO"};
@@ -3044,7 +3046,7 @@ bool Unit::guard_ward_unfinished(const UnitCommand& cmd, EntityRegistry& registr
         return false;
     }
     const auto& ward = static_cast<const Unit&>(*target);
-    if (!ward.is_mobile() && has_category(kRebuilder)) {
+    if (!guard_binds(ward)) {
         return false;
     }
     return (ward.is_being_built() || ward.upgrades()) && !ward.has_category(kFactory) &&
@@ -3224,18 +3226,15 @@ bool Unit::guard_dispatch(UnitCommand& cmd, const Unit* ward, Unit& help, SimCon
     UnitCommand task;
     Unit* target = &help;
     if (allied) {
-        // A REBUILDER binds no structure it guards (RefreshGuardedUnitFromTarget), so it helps
-        // none of its work.
-        static const CategoryName kRebuilder{"REBUILDER"};
-        const bool rebuilds = ward && has_category(kRebuilder);
-        if (rebuilds && &help != ward && ward->is_building() &&
+        const bool unbound = ward && !guard_binds(*ward);
+        if (unbound && &help != ward && ward->is_building() &&
             ward->build_target_id() == help.entity_id()) {
             return false;
         }
         task.type = CommandType::Repair;
         if (help.health() >= help.max_health() && !help.enhances() &&
             !help.shield_needs_repair(ctx.registry, ctx.L)) {
-            if (help.is_paused() || !help.silo_building() || (rebuilds && &help == ward)) {
+            if (help.is_paused() || !help.silo_building() || (unbound && &help == ward)) {
                 return false;
             }
             task.silo_assist = true;

@@ -681,6 +681,28 @@ TEST_CASE("A support commander guarding a factory doesn't walk up to it", "[guar
     }
 }
 
+TEST_CASE("A support commander helps build what a mobile unit it guards builds, not a structure",
+          "[guard][assist]") {
+    const bool mobile = GENERATE(false, true);
+    CAPTURE(mobile);
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    const auto [factory, unit] = factory_at_work(sim, 60.5f, 50.5f, 60.5f, 47.5f);
+    if (mobile) {
+        factory->set_motion_type("RULEUMT_Land");
+    }
+    Unit* scu = engineer_of(sim, 53.0f, 50.9f);
+    scu->add_category("REBUILDER");
+    scu->push_command(guard(factory, 1), true);
+    bool helped = false;
+    for (int t = 0; t < 80; ++t) {
+        sim.tick();
+        helped = helped || (scu->is_building() && scu->build_target_id() == unit->entity_id());
+    }
+    CHECK(helped == mobile);
+}
+
 TEST_CASE("A guard that is no engineer helps a factory at work from where it stands within reach",
           "[guard][assist]") {
     LuaGuard g;
