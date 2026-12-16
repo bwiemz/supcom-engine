@@ -54,10 +54,10 @@ TEST_CASE("A zone's self time leaves out the zones within it", "[profiler]") {
     CHECK(inner->total_calls == 2);
     // The outer zone's self time is its time less the inner zone's, exactly
     CHECK(outer->total_self_us == outer->total_us - inner->total_us);
-    // and about the 4 ms it spent itself (12 ms in the inner zone)
-    CHECK(outer->total_self_us >= 3'500.0);
-    CHECK(outer->total_self_us < 8'000.0);
+    // and not its whole time. Lower bounds only: a busy machine can stretch any zone.
     CHECK(inner->total_us >= 11'500.0);
+    CHECK(outer->total_self_us >= 3'500.0);
+    CHECK(outer->total_self_us < outer->total_us);
 }
 
 TEST_CASE("Off-thread profiler zones record concurrently without disturbing the owner's stack",

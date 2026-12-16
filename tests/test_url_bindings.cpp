@@ -19,10 +19,10 @@
 #ifndef _WIN32
 #include "platform/browser.hpp"
 
-#include <chrono>
+#include <cerrno>
 #include <cstdlib>
 #include <sstream>
-#include <thread>
+#include <unistd.h>
 #endif
 
 using osc::lua::url_scheme;
@@ -186,11 +186,10 @@ TEST_CASE("open_url hands the URL to the handler as one argument, with no shell"
     fs::create_directories(dir);
     const fs::path got = dir / "got.txt";
     // A stand-in handler on PATH (xdg-open; open on macOS) that records its
-    // arguments, one per line, then signals it is done.
+    // arguments, one per line.
     for (const char* name : {"xdg-open", "open"}) {
         const fs::path script = dir / name;
         std::ofstream(script) << "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '"
-                              << got.string() << ".tmp'\nmv '" << got.string() << ".tmp' '"
                               << got.string() << "'\n";
         fs::permissions(script, fs::perms::owner_all);
         REQUIRE(fs::is_regular_file(script));
@@ -211,10 +210,20 @@ TEST_CASE("open_url hands the URL to the handler as one argument, with no shell"
 
     // Shell syntax in the URL stays in the URL.
     const std::string url = "https://example.com/?a=1;touch${IFS}pwned&b=$(id)`id`";
-    REQUIRE(osc::platform::open_url(url));
+    // The handler inherits the write end: the read end ends when the handler
+    // and all it started have exited, at once if none was started.
+    int done[2];
+    REQUIRE(pipe(done) == 0);
+    const bool opened = osc::platform::open_url(url);
+    close(done[1]);
+    char byte = 0;
+    ssize_t n = 0;
+    do {
+        n = read(done[0], &byte, 1);
+    } while (n > 0 || (n < 0 && errno == EINTR));
+    close(done[0]);
+    REQUIRE(opened);
 
-    for (int i = 0; i < 200 && !fs::exists(got); ++i)
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     std::ifstream in(got);
     std::stringstream args;
     args << in.rdbuf();
