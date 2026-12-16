@@ -501,21 +501,19 @@ TEST_CASE("The Cursor stats hold the ground under the cursor", "[faf][stats]") {
     CHECK(error.empty());
 }
 
-TEST_CASE("Attack vectors score the candidate's units within 32, by cost or nonzero count",
-          "[ai][attack-vectors]") {
-    const bool energy_value = GENERATE(false, true);
-    World w;
+namespace {
+
+void set_up_attack_vectors(World& w, const char* resource) {
     osc::map::Heightmap heights(256, 256, 1.0f, std::vector<osc::u16>(257 * 257, 0));
     w.sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(heights), 0.0f, false));
     w.sim.add_army("ARMY_2", "ARMY_2");
     w.sim.set_fog_of_war("none");
     w.sim.set_victory_condition("sandbox");
-    REQUIRE(run(w.sim_lua, energy_value
-                               ? "__blueprints = {cheap = {Economy = {BuildCostMass = 10}},"
-                                 " valuable = {Economy = {BuildCostEnergy = 100}}}"
-                               : "__blueprints = {cheap = {Economy = {BuildCostMass = 10}},"
-                                 " valuable = {Economy = {BuildCostMass = 100}}}")
-                .empty());
+    REQUIRE(w.sim_lua
+                .do_string(std::string("__blueprints = {cheap = {Economy = {BuildCostMass = 10}},"
+                                       " valuable = {Economy = {") +
+                           resource + " = 100}}}")
+                .ok());
     const auto enemy = [&](const char* blueprint, float x) {
         auto unit = std::make_unique<osc::sim::Unit>();
         unit->set_blueprint_id(blueprint);
@@ -526,7 +524,9 @@ TEST_CASE("Attack vectors score the candidate's units within 32, by cost or nonz
     enemy("cheap", 15);
     enemy("cheap", 16);
     enemy("valuable", 105);
-    for (int tick = 0; tick < 12; ++tick) w.sim.tick();
+    for (int tick = 0; tick < 12; ++tick) {
+        w.sim.tick();
+    }
     auto* brain = w.sim.get_army(0);
     brain->set_current_enemy_index(1);
     // The squad is near the cheap pair. The valuable singleton is farther;
@@ -546,6 +546,14 @@ TEST_CASE("Attack vectors score the candidate's units within 32, by cost or nonz
     };
     expose("brain", brain);
     expose("platoon", platoon);
+}
+
+} // namespace
+
+TEST_CASE("Attack vectors score the candidate's units within 32, by cost or nonzero count",
+          "[ai][attack-vectors]") {
+    World w;
+    set_up_attack_vectors(w, GENERATE("BuildCostMass", "BuildCostEnergy"));
     for (const char* comparison : {"HighestValue", "LeastDefended"}) {
         const std::string code =
             std::string("local v = moho.aibrain_methods.PickBestAttackVector(brain, platoon,") +
@@ -556,6 +564,26 @@ TEST_CASE("Attack vectors score the candidate's units within 32, by cost or nonz
         INFO((result.ok() ? std::string() : result.error().message));
         CHECK(result.ok());
     }
+}
+
+TEST_CASE("An attack vector's scorer may query categories and set up new vectors",
+          "[ai][attack-vectors]") {
+    World w;
+    set_up_attack_vectors(w, "BuildCostMass");
+    const std::string scorer =
+        GENERATE("collectgarbage() EntityCategoryContains(categories.AIR, 'cheap')",
+                 "moho.aibrain_methods.SetUpAttackVectorsToArmy(brain, categories.AIR)");
+    const std::string code = "local function score() " + scorer + R"(
+            return true
+        end
+        function import() return {Score = score} end
+        local v = moho.aibrain_methods.PickBestAttackVector(brain, platoon, 'Attack', 'Enemy',
+            'HighestValue', categories.ALLUNITS, '/scorer.lua', 'Score')
+        assert(v and v.px == 100, v and v.px or 'nil')
+    )";
+    const std::string error = run(w.sim_lua, code.c_str());
+    INFO(scorer << ": " << error);
+    CHECK(error.empty());
 }
 
 TEST_CASE("IsOpponentAIRunning answers false under /noai, as Moho's", "[brain][noai]") {
