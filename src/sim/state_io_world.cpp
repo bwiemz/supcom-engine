@@ -284,8 +284,6 @@ void StateIO::save(StateWriter& w, const ArmyBrain& a, const SimState& sim) {
     w.f64v(a.extra_storage_energy_);
     w.f64v(a.pending_mass_);
     w.f64v(a.pending_energy_);
-    w.f64v(a.reclaim_mass_);
-    w.f64v(a.reclaim_energy_);
     w.f64v(a.bank_mass_);
     w.f64v(a.bank_energy_);
     {
@@ -393,8 +391,6 @@ void StateIO::load(StateReader& r, ArmyBrain& a, SimState& sim) {
     a.extra_storage_energy_ = r.f64v();
     a.pending_mass_ = r.f64v();
     a.pending_energy_ = r.f64v();
-    a.reclaim_mass_ = r.f64v();
-    a.reclaim_energy_ = r.f64v();
     a.bank_mass_ = r.f64v();
     a.bank_energy_ = r.f64v();
     a.alliances_.clear();

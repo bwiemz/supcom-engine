@@ -191,10 +191,10 @@ public:
         pending_mass_ += mass;
         pending_energy_ += energy;
     }
-    void bank_reclaim(f64 mass, f64 energy) {
+    void bank_reclaim(f64 mass, f64 energy, f64 dt) {
         bank(mass, energy);
-        reclaim_mass_ += mass;
-        reclaim_energy_ += energy;
+        economy_.mass.reclaimed += mass * dt;
+        economy_.energy.reclaimed += energy * dt;
     }
     void update_unit_cap_stats(const EntityRegistry& registry);
     /// A request beyond its units' own, for the next update_economy only: an
@@ -506,8 +506,6 @@ private:
     f64 extra_storage_energy_ = 0.0;
     f64 pending_mass_ = 0.0;
     f64 pending_energy_ = 0.0;
-    f64 reclaim_mass_ = 0.0;
-    f64 reclaim_energy_ = 0.0;
     f64 bank_mass_ = 0.0;
     f64 bank_energy_ = 0.0;
 
