@@ -1493,7 +1493,7 @@ bool EntityRegistry::any_unit_collider_impl(f32 x0, f32 z0, f32 x1, f32 z1,
     };
     if (!grid_initialized_) {
         bool hit = false;
-        for_each_unit([&](const Entity& e) {
+        for_each_unit_readonly([&](const Entity& e) {
             if (!hit && may_reach(e) && visit(e, ctx)) hit = true;
         });
         if (hit) return true;

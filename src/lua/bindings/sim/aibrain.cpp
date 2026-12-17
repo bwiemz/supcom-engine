@@ -2515,10 +2515,12 @@ static int brain_PickBestAttackVector(lua_State* L) {
         return std::pair<f32, f32>{sum, static_cast<f32>(units.size())};
     };
 
+    // A copy: the script's scorer may set up new vectors.
+    const std::vector<sim::ArmyBrain::AttackVector> vectors = brain->attack_vectors();
     const auto pick = [&](Compare how) -> std::pair<const sim::ArmyBrain::AttackVector*, f32> {
         const sim::ArmyBrain::AttackVector* best = nullptr;
         f32 best_score = -1.0f;
-        for (const auto& v : brain->attack_vectors()) {
+        for (const auto& v : vectors) {
             const sim::Vector3 at{v.position.x + v.direction.x, v.position.y + v.direction.y,
                                   v.position.z + v.direction.z};
             if (!fits(at) || !approves(at)) continue;
