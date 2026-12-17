@@ -288,11 +288,12 @@ bool skip_to_props(BinaryReader& r, i32 version_minor, u32 map_width, u32 map_he
             result.strata[i].normal_scale = r.read_f32();
         }
     } else {
+        // Five layers and the upper one, albedo and normal together
+        // (CWldTerrainRes::LoadTexturing)
         if (!r.has_remaining(4)) return false;
-        u32 strata_count = r.read_u32();
-        if (strata_count > 100) return false;
-        result.strata.resize(strata_count);
-        for (u32 i = 0; i < strata_count; i++) {
+        r.skip(4);
+        result.strata.resize(10);
+        for (const int i : {0, 1, 2, 3, 4, 9}) {
             result.strata[i].albedo_path = r.read_cstring();
             result.strata[i].normal_path = r.read_cstring();
             if (!r.has_remaining(8)) return false;
@@ -308,7 +309,10 @@ bool skip_to_props(BinaryReader& r, i32 version_minor, u32 map_width, u32 map_he
     // --- Decals ---
     if (!r.has_remaining(4)) return false;
     u32 decal_count = r.read_u32();
-    if (decal_count > 100000) return false;
+    constexpr size_t kLeastDecal = 5 * 4 + 12 * 4; // two empty paths
+    if (!r.has_remaining(decal_count * kLeastDecal)) {
+        return false;
+    }
     result.decals.reserve(decal_count);
     auto normalize_path = [](std::string& s) {
         for (char& c : s)
@@ -359,16 +363,16 @@ bool skip_to_props(BinaryReader& r, i32 version_minor, u32 map_width, u32 map_he
     // --- Decal groups ---
     if (!r.has_remaining(4)) return false;
     u32 decal_group_count = r.read_u32();
-    if (decal_group_count > 10000) return false;
     for (u32 i = 0; i < decal_group_count; i++) {
         if (!r.has_remaining(4)) return false;
         r.skip(4); // group id
         r.read_cstring(); // group name
         if (!r.has_remaining(4)) return false;
         u32 entry_count = r.read_u32();
-        if (entry_count > 100000) return false;
-        if (!r.has_remaining(entry_count * 4)) return false;
-        r.skip(entry_count * 4); // entry u32s
+        if (!r.has_remaining(size_t{entry_count} * 4)) {
+            return false;
+        }
+        r.skip(size_t{entry_count} * 4); // entry u32s
     }
 
     // --- Normal maps (width, height, count + length-prefixed DDS blobs) ---
@@ -385,41 +389,49 @@ bool skip_to_props(BinaryReader& r, i32 version_minor, u32 map_width, u32 map_he
         result.normal_maps.push_back(r.read_bytes(data_len));
     }
 
-    // --- Version <56: extra u32 ---
-    if (version_minor < 56) {
-        if (!r.has_remaining(4)) return false;
-        r.skip(4);
+    // --- Stratum masks (length-prefixed DDS): 1-4 and 5-8, before version 54 a
+    // counted list whose first serves both ---
+    const auto read_blob = [&r](std::vector<char>* out) {
+        if (!r.has_remaining(4)) {
+            return false;
+        }
+        const u32 len = r.read_u32();
+        if (!r.has_remaining(len)) {
+            return false;
+        }
+        if (out) {
+            *out = r.read_bytes(len);
+        } else {
+            r.skip(len);
+        }
+        return true;
+    };
+    if (version_minor >= 54) {
+        if (!read_blob(&result.blend_dds_0) || !read_blob(&result.blend_dds_1)) {
+            return false;
+        }
+    } else {
+        if (!r.has_remaining(4)) {
+            return false;
+        }
+        const u32 count = r.read_u32();
+        for (u32 i = 0; i < count; ++i) {
+            if (!read_blob(i == 0 ? &result.blend_dds_0 : nullptr)) {
+                return false;
+            }
+        }
+        result.blend_dds_1 = result.blend_dds_0;
     }
 
-    // --- Stratum 1-4 DDS (length-prefixed) ---
-    if (!r.has_remaining(4)) return false;
-    {
-        u32 len = r.read_u32();
-        if (!r.has_remaining(len)) return false;
-        result.blend_dds_0 = r.read_bytes(len);
+    // --- Water map sheets, counted ---
+    if (!r.has_remaining(4)) {
+        return false;
     }
-
-    // --- Version <56: extra u32 ---
-    if (version_minor < 56) {
-        if (!r.has_remaining(4)) return false;
-        r.skip(4);
-    }
-
-    // --- Stratum 5-8 DDS (length-prefixed) ---
-    if (!r.has_remaining(4)) return false;
-    {
-        u32 len = r.read_u32();
-        if (!r.has_remaining(len)) return false;
-        result.blend_dds_1 = r.read_bytes(len);
-    }
-
-    // --- Version >53: water brush DDS (u32 unknown + length-prefixed DDS) ---
-    if (version_minor > 53) {
-        if (!r.has_remaining(8)) return false;
-        r.skip(4); // unknown u32
-        u32 len = r.read_u32();
-        if (!r.has_remaining(len)) return false;
-        r.skip(len);
+    const u32 sheets = r.read_u32();
+    for (u32 i = 0; i < sheets; ++i) {
+        if (!read_blob(nullptr)) {
+            return false;
+        }
     }
 
     // --- Water maps: 3 × (map_width/2 × map_height/2) bytes ---
@@ -446,10 +458,10 @@ bool skip_to_props(BinaryReader& r, i32 version_minor, u32 map_width, u32 map_he
         result.terrain_types.assign(types.begin(), types.end());
     }
 
-    // --- Version <53: extra i16 ---
+    // --- Version <53: two strings Moho drops ---
     if (version_minor < 53) {
-        if (!r.has_remaining(2)) return false;
-        r.skip(2);
+        r.read_cstring();
+        r.read_cstring();
     }
 
     // --- The sky (from version 58), then the cartographic decals (59) ---
@@ -561,22 +573,29 @@ Result<ScmapData> parse_scmap(const std::vector<u8>& file_data) {
     // Format: null_byte + shader(cstr) + background(cstr) + sky(cstr)
     //         + int32 env_count + (name_cstr, file_cstr) * env_count
     if (!r.has_remaining(1)) return Error("SCMAP truncated before shader section");
-    r.skip(1); // unknown flag byte before shader strings
+    if (version_minor >= 54) {
+        r.skip(1); // unknown flag byte before shader strings
+    }
 
     ScmapEnvironment environment;
     environment.terrain_shader = r.read_cstring();
     environment.background = r.read_cstring();
     environment.sky_cubemap = r.read_cstring();
 
-    // Environment cubemaps: int32 count + (name, file) pairs per entry
-    if (!r.has_remaining(4)) return Error("SCMAP truncated before env cubemap count");
-    i32 env_cubemap_count = r.read_i32();
-    if (env_cubemap_count < 0 || env_cubemap_count > 128) {
-        return Error("SCMAP invalid env cubemap count: " + std::to_string(env_cubemap_count));
-    }
-    for (i32 i = 0; i < env_cubemap_count; i++) {
-        std::string name = r.read_cstring();
-        environment.cubemaps.emplace_back(std::move(name), r.read_cstring());
+    // Environment cubemaps: int32 count + (name, file) pairs per entry; the
+    // <default> one's file alone before version 55
+    if (version_minor < 55) {
+        environment.cubemaps.emplace_back("<default>", r.read_cstring());
+    } else {
+        if (!r.has_remaining(4)) return Error("SCMAP truncated before env cubemap count");
+        i32 env_cubemap_count = r.read_i32();
+        if (env_cubemap_count < 0 || env_cubemap_count > 128) {
+            return Error("SCMAP invalid env cubemap count: " + std::to_string(env_cubemap_count));
+        }
+        for (i32 i = 0; i < env_cubemap_count; i++) {
+            std::string name = r.read_cstring();
+            environment.cubemaps.emplace_back(std::move(name), r.read_cstring());
+        }
     }
 
     // Lighting: 23 floats (M210a)
@@ -654,13 +673,9 @@ Result<ScmapData> parse_scmap(const std::vector<u8>& file_data) {
         spdlog::warn("SCMAP: truncated before prop count");
         return result;
     }
-    u32 prop_count = r.read_u32();
-    if (prop_count > 100000) {
-        spdlog::warn("SCMAP: unreasonable prop count {} — skipping", prop_count);
-        return result;
-    }
-
-    result.props.reserve(prop_count);
+    const u32 prop_count = r.read_u32();
+    constexpr size_t kLeastProp = 1 + 15 * 4; // an empty path
+    result.props.reserve(std::min<size_t>(prop_count, r.remaining() / kLeastProp));
     for (u32 i = 0; i < prop_count; i++) {
         if (!r.has_remaining(1)) { // at minimum need a cstring
             spdlog::warn("SCMAP: truncated at prop {}/{}", i, prop_count);
