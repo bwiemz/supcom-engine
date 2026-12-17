@@ -246,6 +246,7 @@ TEST_CASE("S4b speculative parallel ballistic projectiles match forced-serial bi
         osc::map::Heightmap hm(256, 256, 1.0f / 128.0f, std::vector<osc::u16>(257 * 257, 1000));
         sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 10.0f, true));
         sim.build_pathfinding_grid();
+        sim.build_spatial_grid();
         sim.add_army("ARMY_1", "ARMY_1");
         sim.add_army("ARMY_2", "ARMY_2");
         sim.set_fog_of_war("none");
@@ -375,6 +376,7 @@ TEST_CASE("W7-S4 tracking projectiles and LineColliderGrid delta invalidation ma
         osc::map::Heightmap hm(256, 256, 1.0f / 128.0f, std::vector<osc::u16>(257 * 257, 1000));
         sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 10.0f, true));
         sim.build_pathfinding_grid();
+        sim.build_spatial_grid();
         sim.add_army("ARMY_1", "ARMY_1");
         sim.add_army("ARMY_2", "ARMY_2");
         sim.set_fog_of_war("none");

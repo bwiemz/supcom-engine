@@ -207,7 +207,7 @@ bool Unit::speculate_order_scan(const EntityRegistry& registry, const SimState& 
                     if (!other.has_category(kReclaimable)) return;
                     weight = 0.5f;
                 } else {
-                    if (!energy_full || !mass_full || other.health() >= other.max_health() * 0.9f ||
+                    if (!energy_full || !mass_full || !other.worth_repairing() ||
                         other.has_unit_state(UnitState::BeingReclaimed)) {
                         return;
                     }
@@ -354,7 +354,8 @@ Entity* Unit::find_patrol_work(const UnitCommand& cmd, SimContext& ctx) {
     if (const SpeculativeOrderPlan* plan = g_speculative_order_plan;
         plan && plan->entry && plan->world_epoch && plan->work_epoch &&
         *plan->world_epoch == plan->snapshot_world_epoch &&
-        *plan->work_epoch == plan->snapshot_work_epoch && plan->entry->unit == this &&
+        *plan->work_epoch == plan->snapshot_work_epoch && plan->repair_epoch &&
+        *plan->repair_epoch == plan->snapshot_repair_epoch && plan->entry->unit == this &&
         plan->entry->has_work_scan && plan->entry->command_id == cmd.command_id &&
         owner_weapon_epoch() == plan->entry->owner_epoch &&
         plan->entry->work_energy_full == energy_full && plan->entry->work_mass_full == mass_full &&
@@ -405,7 +406,7 @@ Entity* Unit::find_patrol_work(const UnitCommand& cmd, SimContext& ctx) {
                 }
                 weight = 0.5f;
             } else {
-                if (!energy_full || !mass_full || other.health() >= other.max_health() * 0.9f ||
+                if (!energy_full || !mass_full || !other.worth_repairing() ||
                     other.has_unit_state(UnitState::BeingReclaimed)) {
                     return;
                 }
