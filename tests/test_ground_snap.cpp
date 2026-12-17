@@ -303,17 +303,23 @@ TEST_CASE("A turret on a slope aims and lobs at a target on level ground", "[gro
     const Vector3 target{100.0f, kBase, 90.0f};
     aim.set_target(target, 0.01f);
     for (int t = 0; t < 30; ++t) {
+        aim.note_pose();
         tank->tick_manipulators(0.1f, nullptr);
     }
     CHECK(aim.on_target());
     const Vector3 from = tank->bone_world_position(1);
     const Vector3 to{target.x - from.x, target.y - from.y, target.z - from.z};
     const f32 len = std::sqrt(to.x * to.x + to.y * to.y + to.z * to.z);
-    check_vec(tank->bone_world_forward(1), to.x / len, to.y / len, to.z / len);
+    // Moho's fast arc cosine is this near above the arc's centre.
+    const Vector3 barrel_way = tank->bone_world_forward(1);
+    CHECK(barrel_way.x == Approx(to.x / len).margin(1e-4));
+    CHECK(barrel_way.y == Approx(to.y / len).margin(1e-4));
+    CHECK(barrel_way.z == Approx(to.z / len).margin(1e-4));
 
     const f32 elevation = 0.3f;
     aim.set_elevation(elevation);
     for (int t = 0; t < 30; ++t) {
+        aim.note_pose();
         tank->tick_manipulators(0.1f, nullptr);
     }
     CHECK(aim.on_target());

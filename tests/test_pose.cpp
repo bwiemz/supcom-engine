@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
+#include "core/dmath.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
 #include "lua/sim_bindings.hpp"
@@ -23,6 +24,7 @@ extern "C" {
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -53,6 +55,19 @@ BoneData make_two_bones() {
     bd.name_to_index["root"] = 0;
     bd.name_to_index["child"] = 1;
     return bd;
+}
+
+AimManipulator& add_gun(Unit& unit, i32 yaw_bone, i32 pitch_bone) {
+    auto& aim =
+        static_cast<AimManipulator&>(*unit.add_manipulator(std::make_unique<AimManipulator>()));
+    aim.set_yaw_bone(yaw_bone);
+    aim.set_pitch_bone(pitch_bone);
+    return aim;
+}
+
+f32 unit_bone_heading(const Unit& unit, i32 bone) {
+    const Vector3 ahead = unit.bone_world_forward(bone);
+    return std::atan2(ahead.x, ahead.z);
 }
 
 BoneData make_master_and_slave() {
@@ -334,7 +349,12 @@ TEST_CASE("A directional animation runs backward while its unit backs up", "[pos
     anim.tick(0.5f);
     REQUIRE_THAT(anim.animation_fraction(), WithinAbs(0.5, 1e-6));
 
-    unit.note_drive(-1.0f, -1.0f, 2.0f, Unit::MotionTurn::Straight);
+    const auto move_to = [&](f32 z) {
+        unit.set_position({0, 0, z});
+        unit.advance_coords();
+    };
+    unit.advance_coords();
+    move_to(-0.1f);
     anim.tick(0.25f); // backing up, but not directional: forward
     CHECK_THAT(anim.animation_fraction(), WithinAbs(0.75, 1e-6));
 
@@ -342,9 +362,15 @@ TEST_CASE("A directional animation runs backward while its unit backs up", "[pos
     anim.tick(0.25f); // now backward
     CHECK_THAT(anim.animation_fraction(), WithinAbs(0.5, 1e-6));
 
-    unit.note_drive(1.0f, 1.0f, 2.0f, Unit::MotionTurn::Straight);
+    move_to(0.1f);
     anim.tick(0.25f); // moving ahead again: forward
     CHECK_THAT(anim.animation_fraction(), WithinAbs(0.75, 1e-6));
+
+    unit.set_orientation(euler_to_quat(3.1415927f, 0, 0)); // ahead on the map is behind it now
+    unit.advance_coords();
+    move_to(0.3f);
+    anim.tick(0.25f);
+    CHECK_THAT(anim.animation_fraction(), WithinAbs(0.5, 1e-6));
 }
 
 TEST_CASE("A motion-scaled animation plays at its unit's speed over its MaxSpeed", "[pose]") {
@@ -357,8 +383,7 @@ TEST_CASE("A motion-scaled animation plays at its unit's speed over its MaxSpeed
     anim.set_motion_scaled(true);
     anim.play_anim("/slide.sca", true, &cache);
 
-    // The speed is the last tick's (Moho's animator reads the committed
-    // transforms).
+    // No motor: its speed is how far it was moved in the last tick.
     unit.advance_coords();
     unit.set_position({0.1f, 0, 0}); // a quarter of MaxSpeed
     unit.advance_coords();
@@ -378,6 +403,27 @@ TEST_CASE("A motion-scaled animation plays at its unit's speed over its MaxSpeed
     unit.advance_coords();
     anim.tick(0.1f);
     CHECK_THAT(anim.animation_fraction(), WithinAbs(0.15, 1e-6));
+}
+
+TEST_CASE("A walk is advanced by Moho's order of arithmetic", "[pose]") {
+    // Speed / MaxSpeed * 10 * rate * 0.1: a Cybran commander's numbers. By another order the clip
+    // comes round to exactly 0.
+    AnimCache cache(nullptr);
+    cache.inject("/slide.sca", root_slide());
+    Unit unit;
+    unit.set_max_speed(1.7f);
+    AnimManipulator anim;
+    anim.set_owner(&unit);
+    anim.set_motion_scaled(true);
+    anim.play_anim("/slide.sca", true, &cache);
+    anim.set_rate(1.7f);
+    unit.advance_coords();
+    for (int tick = 1; tick <= 20; ++tick) {
+        unit.set_position({tick % 2 == 1 ? 0.1f : 0.0f, 0, 0});
+        unit.advance_coords();
+        anim.tick(0.1f);
+    }
+    CHECK(anim.animation_fraction() == 2.38418579e-07f);
 }
 
 TEST_CASE("A yaw-only aim controller is on target by its heading, whatever its pitch",
@@ -721,6 +767,337 @@ TEST_CASE("An idle builder arm's pitch settles where Moho's fast arc cosine puts
     unit.tick_manipulators(0.1f, nullptr);
     CHECK(arm.heading() == 0.0f);
     CHECK(arm.pitch() == 6.75916672e-05f);
+}
+
+TEST_CASE("A turret with no target rests where Moho's fast arc cosine puts its pitch",
+          "[pose][aim]") {
+    struct Arc {
+        f32 centre;
+        f32 range;
+        f32 pitch;
+    };
+    // TurretPitch, TurretPitchRange: the commanders' guns and the Cybran tech 2 point defence
+    for (const Arc& arc :
+         {Arc{0.0f, 30.0f, 6.75916672e-05f}, Arc{10.0f, 55.0f, std::bit_cast<f32>(0x3aa31100u)}}) {
+        INFO("centre " << arc.centre);
+        BoneData bd = make_two_bones();
+        Unit unit;
+        unit.set_bone_data(&bd);
+        unit.init_animated_bones();
+        auto& aim = add_gun(unit, 0, 1);
+        aim.set_firing_arc(-180.0f, 180.0f, 90.0f, arc.centre - arc.range, arc.centre + arc.range,
+                           90.0f);
+        for (int i = 0; i < 2; ++i) {
+            unit.tick_manipulators(0.1f, nullptr);
+            CHECK(aim.heading() == 0.0f);
+            CHECK(aim.pitch() == arc.pitch);
+        }
+        const Quaternion barrel = unit.bone_world_rotation(1);
+        CHECK(barrel.x == osc::dmath::sin(-arc.pitch * 0.5f));
+        CHECK(barrel.w == osc::dmath::cos(-arc.pitch * 0.5f));
+    }
+}
+
+TEST_CASE("A turret points above a target below its arc's centre by what Moho's arc cosine is off",
+          "[pose][aim]") {
+    constexpr f32 kDeg = 0.0174532925f;
+    struct Case {
+        f32 centre;
+        f32 target;
+        f32 off;
+    };
+    // degrees
+    for (const Case& c :
+         {Case{0.0f, 0.0f, 0.004f}, Case{0.0f, 30.0f, 0.0f}, Case{0.0f, -30.0f, 0.868f},
+          Case{45.0f, 45.0f, 0.004f}, Case{45.0f, 0.0f, 2.911f}, Case{-30.0f, -45.0f, 0.157f}}) {
+        INFO("centre " << c.centre << ", target " << c.target);
+        BoneData bd = make_two_bones();
+        Unit unit;
+        unit.set_bone_data(&bd);
+        unit.init_animated_bones();
+        auto& aim = add_gun(unit, 0, 1);
+        aim.set_firing_arc(-180.0f, 180.0f, 360.0f, c.centre - 50.0f, c.centre + 50.0f, 360.0f);
+        aim.set_target({60.0f * std::cos(c.target * kDeg), 100.0f * std::sin(c.target * kDeg),
+                        80.0f * std::cos(c.target * kDeg)},
+                       0.1f * kDeg);
+        for (int i = 0; i < 5; ++i) {
+            unit.tick_manipulators(0.1f, nullptr);
+        }
+        CHECK(aim.on_target());
+        CHECK_THAT(aim.pitch(), WithinAbs((c.target + c.off) * kDeg, 0.005 * kDeg));
+        const Vector3 shot = unit.bone_world_forward(1);
+        CHECK_THAT(std::asin(shot.y), WithinAbs((c.target + c.off) * kDeg, 0.005 * kDeg));
+        CHECK_THAT(std::atan2(shot.x, shot.z), WithinAbs(std::atan2(0.6, 0.8), 1e-5));
+    }
+}
+
+TEST_CASE("A turret at the end of its arc is on target within its tolerance", "[pose][aim]") {
+    constexpr f32 kDeg = 0.0174532925f;
+    for (const f32 past : {1.0f, 3.0f}) {
+        for (const bool heading : {true, false}) {
+            INFO((heading ? "heading" : "pitch") << " past by " << past);
+            BoneData bd = make_two_bones();
+            Unit unit;
+            unit.set_bone_data(&bd);
+            unit.init_animated_bones();
+            auto& aim = add_gun(unit, 0, 1);
+            aim.set_firing_arc(-20.0f, 20.0f, 360.0f, -20.0f, 20.0f, 360.0f);
+            const f32 a = (20.0f + past) * kDeg;
+            const f32 out = 100.0f * std::sin(a);
+            aim.set_target(heading ? Vector3{out, 0.0f, 100.0f * std::cos(a)}
+                                   : Vector3{0.0f, out, 100.0f * std::cos(a)},
+                           2.0f * kDeg);
+            for (int i = 0; i < 3; ++i) {
+                unit.tick_manipulators(0.1f, nullptr);
+            }
+            CHECK_THAT(heading ? aim.heading() : aim.pitch(), WithinAbs(20.0f * kDeg, 1e-6));
+            CHECK(aim.on_target() == (past < 2.0f));
+        }
+    }
+}
+
+TEST_CASE("A turret aims from its muzzle in the last pose", "[pose][aim]") {
+    BoneData bd = make_two_bones();
+    BoneInfo muzzle;
+    muzzle.name = "muzzle";
+    muzzle.parent_index = 1;
+    muzzle.local_position = {10, 0, 0};
+    bd.bones.push_back(muzzle);
+    bd.name_to_index["muzzle"] = 2;
+    Unit unit;
+    unit.set_bone_data(&bd);
+    unit.init_animated_bones();
+    auto& aim = add_gun(unit, 1, -1);
+    aim.set_muzzle_bone(2);
+    aim.set_firing_arc(-180.0f, 180.0f, 3600.0f, -90.0f, 90.0f, 3600.0f);
+
+    aim.note_pose();
+    aim.set_target({10.0f, 0.0f, 101.0f}, 0.1f);
+    unit.tick_manipulators(0.1f, nullptr);
+    CHECK_THAT(aim.heading(), WithinAbs(0.0, 1e-6));
+
+    aim.set_target({20.0f, 0.0f, 11.0f}, 0.1f);
+    unit.tick_manipulators(0.1f, nullptr);
+    CHECK_THAT(aim.heading(), WithinAbs(0.78539816, 1e-6));
+}
+
+TEST_CASE("A turret of one bone resting on end pitches before it turns", "[pose][aim]") {
+    for (const bool on_end : {false, true}) {
+        INFO("on end " << on_end);
+        BoneData bd = make_two_bones();
+        bd.bones[1].local_rotation = quat_axis_angle('x', on_end ? -1.2f : 0.0f);
+        Unit unit;
+        unit.set_bone_data(&bd);
+        unit.init_animated_bones();
+        auto& aim = add_gun(unit, 1, 1);
+        aim.set_firing_arc(-180.0f, 180.0f, 1.0f, -90.0f, 90.0f, 1.0f);
+        aim.set_heading_pitch(0.5f, 0.25f);
+        const Quaternion heading = quat_axis_angle('y', 0.5f);
+        const Quaternion pitch = quat_axis_angle('x', -0.25f);
+        const Quaternion rest = bd.bones[1].local_rotation;
+        const auto turned = [&](const Quaternion& first, const Quaternion& second) {
+            const Quaternion want = quat_multiply(quat_multiply(rest, first), second);
+            const Quaternion got = unit.bone_world_rotation(1);
+            return std::fabs(std::fabs(want.x * got.x + want.y * got.y + want.z * got.z +
+                                       want.w * got.w) -
+                             1.0f) < 1e-5f;
+        };
+        aim.set_target({0.0f, 0.0f, 100.0f}, 0.1f);
+        unit.tick_manipulators(0.0f, nullptr);
+        CHECK(turned(heading, pitch) != on_end);
+        CHECK(turned(pitch, heading) == on_end);
+    }
+}
+
+namespace {
+
+struct TrackingGun {
+    lua_State* L = lua_open();
+    BoneData bd = make_two_bones();
+    Unit unit;
+
+    TrackingGun() {
+        const char* code =
+            "heard = ''"
+            " return {OnStartTracking = function(_, l) heard = heard .. '+' .. l end,"
+            " OnStopTracking = function(_, l) heard = heard .. '-' .. l end}";
+        REQUIRE(luaL_loadbuffer(L, code, std::strlen(code), "gun") == 0);
+        REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+        unit.set_bone_data(&bd);
+        unit.init_animated_bones();
+        auto gun = std::make_unique<Weapon>();
+        gun->weapon_index = 0;
+        gun->script_class = true;
+        gun->lua_table_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+        unit.add_weapon(std::move(gun));
+    }
+    ~TrackingGun() { lua_close(L); }
+    TrackingGun(const TrackingGun&) = delete;
+    TrackingGun& operator=(const TrackingGun&) = delete;
+
+    AimManipulator& add_aim(const char* label, i32 yaw_bone, i32 pitch_bone) {
+        auto& aim = add_gun(unit, yaw_bone, pitch_bone);
+        aim.set_weapon(0, label);
+        aim.set_firing_arc(-180.0f, 180.0f, 90.0f, -90.0f, 90.0f, 90.0f);
+        return aim;
+    }
+
+    std::string tick(int ticks = 1) {
+        for (int i = 0; i < ticks; ++i) {
+            unit.tick_manipulators(0.1f, L);
+        }
+        lua_getglobal(L, "heard");
+        std::string v = lua_tostring(L, -1);
+        lua_pop(L, 1);
+        lua_pushstring(L, "");
+        lua_setglobal(L, "heard");
+        return v;
+    }
+};
+
+} // namespace
+
+TEST_CASE("A weapon's script hears its turret start and stop turning", "[pose][aim]") {
+    TrackingGun gun;
+    auto& aim = gun.add_aim("Gun", 0, 1);
+    aim.set_reset_pose_ticks(3);
+    CHECK(gun.tick(2).empty());
+
+    aim.set_target({0.0f, 50.0f, 100.0f}, 0.1f);
+    CHECK(gun.tick(5).empty());
+    aim.set_target({100.0f, 0.0f, 100.0f}, 0.1f);
+    CHECK(gun.tick() == "+Gun");
+    CHECK(gun.tick(4).empty());
+    CHECK(gun.tick() == "-Gun");
+
+    aim.set_target({1000.0f, 0.0f, 1001.0f}, 0.1f); // a step of 0.0005
+    CHECK(gun.tick().empty());
+
+    aim.clear_target();
+    CHECK(gun.tick(3).empty());
+    CHECK(gun.tick() == "+Gun");
+    CHECK(gun.tick(4).empty());
+    CHECK(gun.tick() == "-Gun");
+}
+
+TEST_CASE("A weapon's script hears its turrets in the order they turn", "[pose][aim]") {
+    TrackingGun gun;
+    auto& arm = gun.add_aim("Arm", 1, -1);
+    arm.set_precedence(11);
+    auto& torso = gun.add_aim("Torso", 0, -1);
+    torso.set_precedence(10);
+    for (AimManipulator* aim : {&arm, &torso}) {
+        aim->set_target({100.0f, 0.0f, 0.0f}, 0.1f);
+    }
+    CHECK(gun.tick() == "+Torso+Arm");
+}
+
+TEST_CASE("A turret waits for the parallel batch only while its script has nothing to hear",
+          "[pose][aim]") {
+    for (const bool animated : {false, true}) {
+        INFO("animated " << animated);
+        TrackingGun gun;
+        auto& aim = gun.add_aim("Gun", 0, 1);
+        if (animated) {
+            gun.unit.add_manipulator(std::make_unique<AnimManipulator>());
+        }
+        std::vector<Unit*> deferred;
+        const auto waits = [&] {
+            deferred.clear();
+            Unit::set_deferred_manip_sink(&deferred);
+            gun.unit.tick_manipulators(0.1f, gun.L);
+            Unit::set_deferred_manip_sink(nullptr);
+            for (Unit* unit : deferred) {
+                unit->run_deferred_pure_manipulators(0.1f);
+            }
+            return !deferred.empty();
+        };
+        CHECK(waits());
+        aim.set_target({100.0f, 0.0f, 100.0f}, 0.1f);
+        CHECK_FALSE(waits());
+        CHECK(gun.tick(0) == "+Gun");
+        CHECK(waits() != animated);
+        CHECK_THAT(aim.heading(), WithinAbs(0.31415927, 1e-6));
+        for (int i = 0; i < 3; ++i) {
+            CHECK(waits() != animated);
+        }
+        CHECK(gun.tick(0).empty());
+        CHECK_FALSE(waits());
+        CHECK(gun.tick(0) == "-Gun");
+        CHECK(waits() != animated);
+        CHECK(aim.on_target());
+    }
+}
+
+TEST_CASE("A turret with no direction to its target holds, and its script hears nothing",
+          "[pose][aim]") {
+    TrackingGun gun;
+    auto& aim = gun.add_aim("Gun", 0, 1);
+    aim.set_target({100.0f, 50.0f, 0.0f}, 3.2f);
+    REQUIRE(gun.tick(2) == "+Gun");
+    const f32 heading = aim.heading();
+    const f32 pitch = aim.pitch();
+
+    const f32 nan = std::numeric_limits<f32>::quiet_NaN();
+    aim.set_target({nan, 50.0f, 0.0f}, 3.2f);
+    aim.set_elevation(0.5f);
+    std::vector<Unit*> deferred;
+    Unit::set_deferred_manip_sink(&deferred);
+    gun.unit.tick_manipulators(0.1f, gun.L);
+    Unit::set_deferred_manip_sink(nullptr);
+    CHECK(deferred.size() == 1);
+    for (Unit* unit : deferred) {
+        unit->run_deferred_pure_manipulators(0.1f);
+    }
+    CHECK(gun.tick(3).empty());
+    CHECK(aim.heading() == heading);
+    CHECK(aim.pitch() == pitch);
+    CHECK_FALSE(aim.on_target());
+    CHECK_THAT(unit_bone_heading(gun.unit, 0), WithinAbs(heading, 1e-6));
+
+    aim.set_target({100.0f, 50.0f, 0.0f}, 3.2f);
+    aim.set_elevation(std::nullopt);
+    CHECK(gun.tick().empty());
+    CHECK(aim.heading() > heading);
+}
+
+TEST_CASE("A stunned, unfinished or dying unit's turret stays as it is", "[pose][aim]") {
+    for (const std::string state : {"stunned", "unfinished", "dying"}) {
+        INFO(state);
+        TrackingGun gun;
+        auto& aim = gun.add_aim("Gun", 0, 1);
+        aim.set_reset_pose_ticks(3);
+        const auto put = [&](bool in) {
+            if (state == "stunned") {
+                gun.unit.set_stunned(in ? 100.0 : 0.0);
+            } else if (state == "unfinished") {
+                gun.unit.set_is_being_built(in);
+            } else if (in) {
+                gun.unit.begin_dying();
+            }
+        };
+        aim.set_target({100.0f, 100.0f, 100.0f}, 3.2f);
+        REQUIRE(gun.tick(2) == "+Gun");
+        const f32 heading = aim.heading();
+        const f32 pitch = aim.pitch();
+        put(true);
+        CHECK(gun.tick(5).empty());
+        CHECK(aim.heading() == heading);
+        CHECK(aim.pitch() == pitch);
+        CHECK(aim.on_target() == (state == "unfinished"));
+        CHECK(std::fabs(unit_bone_heading(gun.unit, 0) - heading) < 1e-6f);
+
+        aim.clear_target();
+        CHECK(gun.tick(5).empty());
+        CHECK(aim.heading() == heading);
+        put(false);
+        if (state != "dying") {
+            CHECK(gun.tick(3).empty());
+            CHECK(aim.heading() == heading);
+            gun.tick();
+            CHECK(aim.heading() < heading);
+        }
+    }
 }
 
 TEST_CASE("CreateAnimator(unit, true) binds the animation's rate to the unit's motion",

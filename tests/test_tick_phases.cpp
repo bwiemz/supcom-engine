@@ -751,6 +751,33 @@ TEST_CASE("An animator a motion event sets going plays in that tick's pose", "[t
     CHECK(w.number("played") == Catch::Approx(0.1f));
 }
 
+TEST_CASE("A walk goes by the step of its own tick and the turn of the one before",
+          "[tick-phases]") {
+    Phases w;
+    w.add_animation("/walk.sca");
+    Unit& tank = w.make("tank", "tank", 1, 100.0f, 100.0f);
+    REQUIRE(w.run("walk = CreateAnimator(tank, true):PlayAnim('/walk.sca', true)"));
+    Phases::drive_east(tank);
+    const auto same = [](const osc::sim::Quaternion& a, const osc::sim::Quaternion& b) {
+        return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w;
+    };
+    f32 played = 0.0f;
+    f32 fastest = 0.0f;
+    for (int tick = 0; tick < 12 && played < 0.9f; ++tick) {
+        CAPTURE(tick);
+        const bool turned = !same(tank.orientation(), tank.last_orientation());
+        w.sim.tick();
+        const osc::sim::Vector3& v = tank.tick_velocity();
+        const f32 step = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+        fastest = std::max(fastest, step);
+        const f32 scale = step * 10.0f / tank.max_speed();
+        played += 0.1f * (turned ? std::max(scale, 0.25f) : scale);
+        REQUIRE(w.run("played = walk:GetAnimationFraction()"));
+        CHECK(w.number("played") == Catch::Approx(std::fmod(played, 1.0f)).margin(1e-5));
+    }
+    CHECK(fastest > 0.0f);
+}
+
 TEST_CASE("An animator a silo's OnSiloBuildStart sets going plays in that tick's pose",
           "[tick-phases]") {
     Phases w;

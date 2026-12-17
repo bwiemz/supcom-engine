@@ -242,9 +242,9 @@ class AimManipulator : public Manipulator {
 public:
     AimManipulator() : Manipulator(Kind::Aim) {}
 
-    /// Turn heading and pitch toward the target at the arc's slew speeds,
-    /// within its limits; with no target, return to rest after the reset
-    /// time. On target within the tolerance the weapon gave.
+    /// Turn heading and pitch toward the target at the arc's slew speeds, within its limits, as
+    /// the pose is built; with no target, straight ahead after the reset time. On target within
+    /// the tolerance the weapon gave.
     void tick(f32 dt) override;
     bool is_at_goal() const override { return on_target_; }
     void apply_pose(PoseLocals& pose) override;
@@ -260,7 +260,7 @@ public:
     bool on_target() const { return on_target_; }
     /// SetResetPoseTime's, in ticks (0: its weapon's)
     void set_reset_pose_ticks(i32 t) { reset_pose_ticks_ = t; }
-    void set_aim_heading_offset(f32 o) { aim_heading_offset_ = o; }
+    void set_aim_heading_offset(f32 degrees);
 
     void set_yaw_bone(i32 b);
     void set_pitch_bone(i32 b);
@@ -282,8 +282,15 @@ public:
         target_ = world;
         tolerance_ = tolerance_radians;
         has_target_ = true;
+        target_gone_ = false;
     }
     void clear_target() { has_target_ = false; }
+    /// Its weapon keeps a target that is dead or gone (Moho's CAiTarget::HasTarget): it holds,
+    /// off target.
+    void set_target_gone() {
+        has_target_ = true;
+        target_gone_ = true;
+    }
     bool has_target() const { return has_target_; }
     const Vector3& target() const { return target_; }
     /// Its weapon's YawOnlyOnTarget: on target once the heading is, whatever
@@ -300,11 +307,15 @@ public:
     /// CreateBuilderArmController's: the unit's build orders aim it
     void set_builder_arm(bool b);
     bool builder_arm() const { return builder_arm_; }
+    bool turns_in_pose() const { return turns_in_pose_; }
+    void set_alone(bool b) { alone_ = b; }
+    /// It turned in its last step, as its weapon's or builder's script hears when that changes.
     bool tracking() const { return tracking_; }
-    /// A build arm's tracking before this tick's pose turned it.
-    bool was_tracking() const { return was_tracking_; }
-    /// A build arm keeps where the pose just built put its reference bone: it aims from there
-    /// next tick, as Moho's from its actor's prior pose.
+    bool tracking_untold() const { return tracking_ != told_tracking_; }
+    void set_tracking_told() { told_tracking_ = tracking_; }
+    bool may_change_tracking() const;
+    /// Keep where its reference bone stands: it aims from there in its next turn, as Moho's from
+    /// its actor's prior pose.
     void note_pose();
     /// A lobbing weapon's launch angle above the horizontal: the pitch to
     /// take instead of the straight line to the target (none: the line).
@@ -322,10 +333,18 @@ public:
 private:
     /// Moho's mResetTime as it tracks: SetResetPoseTime's, else its weapon's
     i32 hold_ticks(const Unit& unit) const;
-    /// Moho's CBuilderArmManipulator::TrackAimDirection, in the pose being built.
+    Vector3 aim_direction(const Unit& unit) const;
+    struct Lane {
+        f32 desired;
+        f32 step;
+        f32 angle;
+    };
+    Lane lane(const Vector3& dir, bool heading, f32 slew_scale) const;
+    /// Moho's CAimManipulator::Track and CBuilderArmManipulator::TrackAimDirection: turn toward
+    /// `dir`, in the world or (`ahead`) in the bones' own frames, and tell whether it is there.
+    bool track(const Vector3& dir, bool ahead, PoseLocals* pose, f32 slew_scale);
+    void turn_bones(PoseLocals& pose, bool heading) const;
     void track_build_aim(PoseLocals& pose);
-    /// CBuilderArmManipulator::UpdateTrackingAxis for the heading or the pitch.
-    u32 track_lane(PoseLocals& pose, const Vector3& dir, bool heading, bool world, f32 slew_scale);
 
     i32 yaw_bone_ = -1;
     i32 pitch_bone_ = -1;
@@ -338,20 +357,25 @@ private:
     f32 yaw_min_ = -3.14159265f, yaw_max_ = 3.14159265f, yaw_speed_ = 3.14159265f;
     f32 pitch_min_ = -1.5707963f, pitch_max_ = 1.5707963f, pitch_speed_ = 3.14159265f;
     i32 reset_pose_ticks_ = 0;
-    f32 aim_heading_offset_ = 0;
+    f32 aim_heading_offset_ = 0; // radians
     Vector3 target_;
     std::optional<f32> elevation_;
     bool unsolved_ = false;
     f32 tolerance_ = 0;
     i32 reset_ticks_ = 0; // mResetTime
     bool has_target_ = false;
+    bool target_gone_ = false;
     bool on_target_ = false;
     bool builder_arm_ = false;
     bool tracking_ = false;
-    bool was_tracking_ = false;
+    bool told_tracking_ = false;
     Vector3 aim_from_;
     bool yaw_only_on_target_ = false;
     bool aims_straight_on_disable_ = false;
+    bool pitch_led_ = false; // its pitch turned their one bone before its heading
+    bool alone_ = false;
+    bool turns_in_pose_ = false;
+    bool settled_ = false;
 };
 
 // ---------------------------------------------------------------------------
