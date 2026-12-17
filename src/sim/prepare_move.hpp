@@ -134,11 +134,11 @@ private:
 };
 
 /// A destination the unit's footprint won't fit, or that fails `tests`,
-/// moves to the nearest place that passes (nearest the unit), looked for in
-/// rings `step` cells apart (twice its larger side for 0), 900 places at
-/// most, each inside `bounds` by that side. With `exclude`, a place whose
-/// cell touches it is no place (Moho's skirt rect). False, `dest` untouched,
-/// if none.
+/// moves to the nearest place that passes (nearest the unit, the place at
+/// height 0), looked for in rings `step` cells apart (twice its larger side
+/// for 0), 900 places at most, each inside `bounds` by that side. With
+/// `exclude`, a place whose cell touches it is no place (Moho's skirt rect).
+/// False, `dest` untouched, if none.
 /// With `memo`, the search is kept there, and one asked again answers from it.
 bool prepare_move(const Unit& unit, const map::Terrain& map, const OccupancyGrid& grid,
                   const OccupancyRect& bounds, Vector3& dest, i32 step = 0,

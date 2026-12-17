@@ -27,6 +27,7 @@ extern "C" {
 }
 
 #include <array>
+#include <cmath>
 #include <memory>
 #include <string>
 #include <utility>
@@ -599,6 +600,36 @@ TEST_CASE("prepare_move's memo answers as a fresh search does, and searches agai
     osc::sim::prepare_move(*tank, *w.sim.terrain(), w.sim.occupancy(), bounds, dest, 0, nullptr,
                            {true}, &memo);
     CHECK_FALSE(memo.set);
+}
+
+TEST_CASE("prepare_move takes the place nearest the unit as Moho measures it: in three "
+          "dimensions, the place at height 0",
+          "[occupancy][prepare_move]") {
+    UnitWorld w;
+    REQUIRE(w.state.do_string("CreateUnit('tank', 1, 40.500003814697265625, 20, 50.5)").ok());
+    osc::sim::Unit* tank = nullptr;
+    w.sim.entity_registry().for_each_unit([&](osc::sim::Entity& e) {
+        if (e.blueprint_id() == "tank") {
+            tank = static_cast<osc::sim::Unit*>(&e);
+        }
+    });
+    REQUIRE(tank);
+    REQUIRE(tank->position().x == std::nextafter(40.5f, 41.0f));
+    REQUIRE(tank->position().y == 20.0f);
+    const OccupancyRect bounds = w.sim.move_bounds(0);
+    osc::sim::Vector3 dest{40.5f, 20.0f, 56.5f};
+    REQUIRE(osc::sim::prepare_move(*tank, *w.sim.terrain(), w.sim.occupancy(), bounds, dest));
+    CHECK(dest.x == 40.5f);
+    CHECK(dest.y == 20.0f);
+    CHECK(dest.z == 56.5f);
+    // The places west and east of the kept-out column are a hair apart from the tank, the same
+    // float once the height's 400 is added: the first tried, west, wins.
+    const osc::sim::MoveExclusion column{40.25f, 50.25f, 40.75f, 62.75f};
+    REQUIRE(osc::sim::prepare_move(*tank, *w.sim.terrain(), w.sim.occupancy(), bounds, dest, 1,
+                                   &column));
+    CHECK(dest.x == 39.5f);
+    CHECK(dest.y == 0.0f);
+    CHECK(dest.z == 55.5f);
 }
 
 TEST_CASE("A change log tells a region untouched only as far back as it remembers",

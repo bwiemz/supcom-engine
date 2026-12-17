@@ -567,6 +567,12 @@ bool heads_for(const Unit& u, f32 x, f32 z) {
     return u.navigator().busy() && goal.x == x && goal.z == z;
 }
 
+void stands_at(SimState& sim, f32 x, f32 z) {
+    still(sim, 0, x, z)
+        ->set_collision_shape(
+            {osc::sim::CollisionShapeType::BOX, 0.0f, 0.5f, 0.0f, 0.5f, 0.5f, 0.5f});
+}
+
 } // namespace
 
 TEST_CASE("A sacrifice walks to the place clear of its recipient's skirt, the skirt from the "
@@ -630,6 +636,47 @@ TEST_CASE("A guarding engineer walks up to an idle factory at once, to the neare
         sim.tick();
         REQUIRE_FALSE(eng->is_moving());
         REQUIRE_FALSE(eng->is_building());
+    }
+}
+
+TEST_CASE("A sacrifice's place and a guarding engineer's are no place another unit stands on",
+          "[guard]") {
+    const bool sacrifice = GENERATE(true, false);
+    const bool stands = GENERATE(false, true);
+    CAPTURE(sacrifice, stands);
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    Unit* eng = nullptr;
+    if (sacrifice) {
+        Unit* pgen = generator(sim, 30.0f, 30.0f);
+        pgen->set_health(50.0f);
+        if (stands) {
+            stands_at(sim, 28.5f, 30.5f);
+        }
+        eng = engineer_of(sim, 20.5f, 30.5f);
+        UnitCommand order;
+        order.type = CommandType::Sacrifice;
+        order.target_id = pgen->entity_id();
+        order.target_pos = pgen->position();
+        eng->push_command(order, true);
+    } else {
+        Unit* factory = idle_factory(sim, 60.5f, 50.5f);
+        if (stands) {
+            stands_at(sim, 66.5f, 56.5f);
+        }
+        eng = engineer_of(sim, 77.5f, 55.7f);
+        eng->push_command(guard(factory, 1), true);
+    }
+
+    sim.tick();
+    REQUIRE(eng->is_moving());
+    if (sacrifice) {
+        CHECK(eng->navigator().goal().x == 28.5f);
+        CHECK(eng->navigator().goal().z == (stands ? 28.5f : 30.5f));
+    } else {
+        CHECK(eng->navigator().goal().x == 66.5f);
+        CHECK(eng->navigator().goal().z == (stands ? 54.5f : 56.5f));
     }
 }
 
@@ -815,6 +862,32 @@ TEST_CASE("Back from its fight, an engineer guarding a building heads for its pl
     CHECK(acu->command_queue().front().guard_returning);
     tick_until([&] { sim.tick(); }, "it arrives", 200, [&] { return !acu->navigator().busy(); });
     CHECK(std::abs(acu->position().x - 32.5f) < 1.5f);
+}
+
+TEST_CASE("A support commander away from the place it keeps heads back to it, or to the nearest "
+          "place off a unit come to stand on it",
+          "[guard]") {
+    const bool stands = GENERATE(false, true);
+    CAPTURE(stands);
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    Unit* pgen = generator(sim, 30.5f, 30.5f);
+    sim.occupy_ground(pgen->entity_id(), {osc::blueprints::occupancy::kLand, {{30, 30, 31, 31}}});
+    Unit* scu = engineer_of(sim, 37.5f, 30.5f);
+    scu->add_category("REBUILDER");
+    scu->push_command(guard(pgen, 1), true);
+    sim.tick();
+    REQUIRE(heads_for(*scu, 32.5f, 30.5f));
+    tick_until([&] { sim.tick(); }, "the commander arrives", 120,
+               [&] { return !scu->navigator().busy(); });
+
+    scu->warp(sim.terrain(), {40.5f, 0.0f, 30.5f});
+    if (stands) {
+        stands_at(sim, 32.5f, 30.5f);
+    }
+    tick_until([&] { sim.tick(); }, "it walks back", 20, [&] { return scu->navigator().busy(); });
+    CHECK(heads_for(*scu, stands ? 34.5f : 32.5f, 30.5f));
 }
 
 TEST_CASE("An engineer by a building it guards, back from a fight, is never home on ground higher "

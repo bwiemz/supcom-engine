@@ -628,6 +628,24 @@ TEST_CASE("A reclaimer out of reach walks to the cell nearest it a cell clear of
     CHECK(dx * dx + dz * dz > 2.0f * 2.0f);
 }
 
+TEST_CASE("A reclaimer's place is no place another unit stands on", "[reclaim][approach]") {
+    const bool stands = GENERATE(false, true);
+    CAPTURE(stands);
+    ReclaimSim w;
+    Unit* eng = walk_to_tree(w).second;
+    if (stands) {
+        auto other = std::make_unique<Unit>();
+        other->set_position({18.5f, 0.0f, 18.5f});
+        other->set_collision_shape(
+            {osc::sim::CollisionShapeType::BOX, 0.0f, 0.5f, 0.0f, 0.5f, 0.5f, 0.5f});
+        w.sim.entity_registry().register_entity(std::move(other));
+    }
+    w.sim.tick();
+    REQUIRE(eng->navigator().busy());
+    CHECK(eng->navigator().goal().x == (stands ? 16.5f : 18.5f));
+    CHECK(eng->navigator().goal().z == 18.5f);
+}
+
 TEST_CASE("A reclaimer walks on to its place when its target goes on the way, and the order ends "
           "there",
           "[reclaim][approach]") {
