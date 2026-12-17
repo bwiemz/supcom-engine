@@ -1,4 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <catch2/generators/catch_generators_range.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include "map/heightmap.hpp"
@@ -545,12 +547,16 @@ std::vector<u8> build_test_scmap(u32 map_w, u32 map_h, f32 height_scale,
     }
 
     // Flag byte + shader/env strings + cubemap count
-    write_u8(0);                        // unknown flag byte
+    if (version >= 54) {
+        write_u8(0); // unknown flag byte
+    }
     write_cstring("TTerrainXP");        // terrain shader
     write_cstring("/textures/bg.dds");  // background texture
     write_cstring("/textures/sky.dds"); // sky cubemap
-    write_i32(1);                       // env cubemaps
-    write_cstring("<default>");
+    if (version >= 55) {
+        write_i32(1); // env cubemaps
+        write_cstring("<default>");
+    }
     write_cstring("/textures/envcube.dds");
 
     // 23 lighting floats, each distinct: 1.0, 1.1, ... 3.2
@@ -773,6 +779,136 @@ TEST_CASE("A wave count the file can't hold is refused", "[map]") {
     auto result = parse_scmap(bytes);
     REQUIRE(result.ok()); // the header still loads
     CHECK(result.value().waves.empty());
+}
+
+namespace {
+struct MapContents {
+    u32 decals = 0;
+    u32 groups = 0;
+    u32 entries = 0; ///< in each group
+    u32 props = 1;
+    i32 version = 56;
+};
+
+std::vector<u8> map_with(const MapContents& c) {
+    const std::vector<ScmapWaveGenerator> waves;
+    std::vector<u8> buf =
+        build_test_scmap(2, 2, 1.0f, std::vector<u16>(9, 100), true, 25.0f, &waves, c.version);
+    const auto words = [&](size_t n, u32 value = 0) {
+        for (size_t i = 0; i < n; ++i) {
+            for (int shift = 0; shift < 32; shift += 8) {
+                buf.push_back(static_cast<u8>(value >> shift));
+            }
+        }
+    };
+    const auto bytes = [&](size_t n) { buf.insert(buf.end(), n, u8{0}); };
+    const auto text = [&](const std::string& t) {
+        buf.insert(buf.end(), t.begin(), t.end());
+        buf.push_back(0);
+    };
+    const auto blob = [&](const std::string& t) {
+        words(1, static_cast<u32>(t.size()));
+        buf.insert(buf.end(), t.begin(), t.end());
+    };
+    if (c.version >= 56) {
+        words(6);
+    }
+    if (c.version >= 57) {
+        words(1);
+    }
+    if (c.version >= 54) {
+        for (const std::string kind : {"albedo", "normal"}) {
+            for (int i = 0; i < (kind == "albedo" ? 10 : 9); ++i) {
+                text(kind + std::to_string(i));
+                words(1);
+            }
+        }
+    } else {
+        text("tiles");
+        words(1, 6);
+        for (const char* i : {"0", "1", "2", "3", "4", "9"}) {
+            text(std::string("albedo") + i);
+            text(std::string("normal") + i);
+            words(2);
+        }
+    }
+    words(2);
+    words(1, c.decals);
+    words(c.decals * size_t{17});
+    words(1, c.groups);
+    for (u32 i = 0; i < c.groups; ++i) {
+        words(1, i);
+        bytes(1);
+        words(1, c.entries);
+        words(c.entries);
+    }
+    words(3); // no normal maps
+    if (c.version >= 54) {
+        blob("low");
+        blob("high");
+    } else {
+        words(1, 1);
+        blob("low");
+    }
+    words(1, 1);
+    blob("water");
+    bytes(3 + 4); // the water masks and the terrain types
+    if (c.version < 53) {
+        text("album");
+        text("normal");
+    }
+    words(1, c.props);
+    for (u32 i = 0; i < c.props; ++i) {
+        bytes(1);
+        words(15);
+    }
+    return buf;
+}
+} // namespace
+
+TEST_CASE("SCMAP parser reads a map however much stands on it", "[map]") {
+    const MapContents c =
+        GENERATE(MapContents{}, MapContents{.props = 100001}, MapContents{.decals = 100001},
+                 MapContents{.groups = 10001}, MapContents{.groups = 1, .entries = 100001});
+    CAPTURE(c.decals, c.groups, c.entries, c.props);
+    const auto result = parse_scmap(map_with(c));
+    REQUIRE(result.ok());
+    CHECK(result.value().props.size() == c.props);
+    CHECK(result.value().decals.size() == c.decals);
+    CHECK(result.value().read_whole);
+}
+
+TEST_CASE("SCMAP parser reads every version's layout", "[map]") {
+    const i32 version = GENERATE(range(51, 58));
+    CAPTURE(version);
+    const auto result = parse_scmap(map_with({.version = version}));
+    REQUIRE(result.ok());
+    const ScmapData& d = result.value();
+    CHECK(d.read_whole);
+    CHECK(d.props.size() == 1);
+    CHECK(d.environment.terrain_shader == "TTerrainXP");
+    REQUIRE(d.environment.cubemaps.size() == 1);
+    CHECK(d.environment.cubemaps[0].first == "<default>");
+    CHECK(d.environment.cubemaps[0].second == "/textures/envcube.dds");
+    REQUIRE(d.strata.size() == 10);
+    CHECK(d.strata[0].albedo_path == "albedo0");
+    CHECK(d.strata[4].normal_path == "normal4");
+    CHECK(d.strata[5].albedo_path == (version >= 54 ? "albedo5" : ""));
+    CHECK(d.strata[9].albedo_path == "albedo9");
+    CHECK(std::string(d.blend_dds_0.begin(), d.blend_dds_0.end()) == "low");
+    CHECK(std::string(d.blend_dds_1.begin(), d.blend_dds_1.end()) ==
+          (version >= 54 ? "high" : "low"));
+}
+
+TEST_CASE("A prop count the file can't hold gives the props it holds", "[map]") {
+    std::vector<u8> bytes = map_with({.props = 2});
+    const size_t at = bytes.size() - 2 * 61 - 4;
+    const u32 huge = 0xFFFFFFFF;
+    std::memcpy(bytes.data() + at, &huge, 4);
+    const auto result = parse_scmap(bytes);
+    REQUIRE(result.ok());
+    CHECK(result.value().props.size() == 2);
+    CHECK_FALSE(result.value().read_whole);
 }
 
 TEST_CASE("SCMAP parser gives an older map SetupHorizonAndCirrus's sky (M210b)", "[map]") {
