@@ -24,7 +24,6 @@ extern "C" {
 #include <bit>
 #include <cmath>
 #include <cstring>
-#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -1007,9 +1006,7 @@ TEST_CASE("A turret with no direction to its target holds, and its script hears 
     const f32 heading = aim.heading();
     const f32 pitch = aim.pitch();
 
-    const f32 nan = std::numeric_limits<f32>::quiet_NaN();
-    aim.set_target({nan, 50.0f, 0.0f}, 3.2f);
-    aim.set_elevation(0.5f);
+    aim.set_weapon_target(3.2f);
     std::vector<Unit*> deferred;
     Unit::set_deferred_manip_sink(&deferred);
     gun.unit.tick_manipulators(0.1f, gun.L);
@@ -1025,7 +1022,6 @@ TEST_CASE("A turret with no direction to its target holds, and its script hears 
     CHECK_THAT(unit_bone_heading(gun.unit, 0), WithinAbs(heading, 1e-6));
 
     aim.set_target({100.0f, 50.0f, 0.0f}, 3.2f);
-    aim.set_elevation(std::nullopt);
     CHECK(gun.tick().empty());
     CHECK(aim.heading() > heading);
 }
@@ -1576,6 +1572,43 @@ TEST_CASE("Manipulator::Kind and Unit capability flags stay synchronized across 
     CHECK_FALSE(u.has_aim_manipulator());
 }
 
+TEST_CASE("A snapshot keeps what a weapon and its turret aim by", "[pose][aim][save]") {
+    lua::LuaState lua;
+    SimState sim(lua.raw(), nullptr);
+    BoneData bd = make_two_bones();
+    auto owned = std::make_unique<Unit>();
+    Unit& u = *owned;
+    u.set_bone_data(&bd);
+    u.init_animated_bones();
+    u.add_weapon(std::make_unique<Weapon>());
+    const EntityId id = sim.entity_registry().register_entity(std::move(owned));
+    Weapon& gun = *u.get_weapon(0);
+    gun.set_target_ground({30.0f, 0.0f, 40.0f});
+    auto& aim = add_gun(u, 0, 1);
+    aim.set_weapon(0, "Gun");
+    aim.set_firing_arc(-180.0f, 180.0f, 90.0f, -90.0f, 90.0f, 90.0f);
+    aim.set_weapon_target(0.1f);
+    aim.note_pose();
+    u.tick_manipulators(0.1f, nullptr);
+    aim.note_pose();
+    REQUIRE(has_direction(gun.aiming_at));
+    REQUIRE(aim.aim_forward().x > 0.1f);
+
+    const auto bytes = save_sim_state(sim);
+    lua::LuaState lua2;
+    SimState loaded(lua2.raw(), nullptr);
+    REQUIRE(load_sim_state(loaded, bytes).empty());
+    auto* u2 = static_cast<Unit*>(loaded.entity_registry().find(id));
+    REQUIRE(u2 != nullptr);
+    REQUIRE(u2->manipulators().size() == 1);
+    const auto& aim2 = static_cast<const AimManipulator&>(*u2->manipulators()[0]);
+    CHECK(aim2.takes_direction());
+    CHECK(aim2.aim_from().x == aim.aim_from().x);
+    CHECK(aim2.aim_forward().x == aim.aim_forward().x);
+    CHECK(aim2.aim_forward().z == aim.aim_forward().z);
+    CHECK(u2->get_weapon(0)->aiming_at.x == gun.aiming_at.x);
+}
+
 TEST_CASE("Dirty-tracked pose_ updates on precedence, enable, aim, and slaver transitions",
           "[pose]") {
     BoneData bd = make_master_and_slave();
@@ -1686,8 +1719,7 @@ TEST_CASE("Weapon::update_aim handles more than 8 aim manipulators without skipp
     CHECK(wp->fire_control(u) == aims[9]);
     wp->update(u, sim.entity_registry(), nullptr, &sim);
     for (const AimManipulator* aim : aims) {
-        CHECK(aim->has_target());
-        CHECK(aim->target().z == 50.0f);
+        CHECK(aim->takes_direction());
     }
 }
 

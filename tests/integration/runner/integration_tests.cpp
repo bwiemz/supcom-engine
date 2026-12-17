@@ -8162,12 +8162,89 @@ void test_aim(TestContext& ctx) {
         end
     )");
 
+    lua_check("setup: turrets whose barrels aren't in line with their weapon's rack", R"(
+        local function spawn(bp, army, x, z)
+            return CreateUnitHPR(bp, army, x, GetTerrainHeight(x, z), z, 0, 0, 0)
+        end
+        __osc_aimers = {}
+        for i, bp in {'xel0209', 'uel0203', 'uel0303', 'ueb2301'} do
+            local x = 218 + 22 * i
+            local mark = spawn('ueb1101', 'ARMY_2', x, 832)
+            mark:SetCanTakeDamage(false)
+            local unit = spawn(bp, 'ARMY_1', x, 820)
+            IssueAttack({unit}, mark)
+            __osc_aimers[bp] = unit:GetEntityId()
+        end
+    )");
+    for (int tick = 0; tick < 80; ++tick) {
+        ctx.sim.tick();
+    }
+    struct Barrel {
+        const char* unit;
+        const char* muzzle;
+    };
+    // Guns with a BallisticArc whose shots don't fall, the two arms of one weapon, and a
+    // TurretBoneMuzzle that isn't the rack's muzzle.
+    for (const Barrel& barrel :
+         {Barrel{"xel0209", "Gun_Muzzle"}, Barrel{"uel0203", "Turret_Muzzle_01"},
+          Barrel{"uel0303", "Muzzle_R"}, Barrel{"uel0303", "Muzzle_L"},
+          Barrel{"ueb2301", "Turret_Muzzle02"}}) {
+        lua_State* L = ctx.lua_state.raw();
+        lua_pushstring(L, "__osc_aimers");
+        lua_rawget(L, LUA_GLOBALSINDEX);
+        lua_pushstring(L, barrel.unit);
+        lua_rawget(L, -2);
+        const auto* e = ctx.sim.entity_registry().find(
+            osc::sim::to_entity_id(L, -1, ctx.sim.entity_registry()));
+        lua_pop(L, 2);
+        const auto* unit = e && e->is_unit() ? static_cast<const osc::sim::Unit*>(e) : nullptr;
+        const osc::sim::Weapon* gun =
+            unit && !unit->weapons().empty() ? unit->weapons()[0].get() : nullptr;
+        const auto* mark = gun ? ctx.sim.entity_registry().find(gun->target_entity_id) : nullptr;
+        if (!mark || !mark->is_unit() || !gun->projectile_physics || !unit->bone_data()) {
+            fail++;
+            osc::test_status::fail("[FAIL] Test 9: {} has nothing to aim at", barrel.unit);
+            continue;
+        }
+        const osc::i32 bone = unit->bone_data()->find_bone(barrel.muzzle);
+        const osc::sim::Vector3 from = unit->bone_world_position(bone);
+        const osc::sim::Vector3 facing = unit->bone_world_forward(bone);
+        const osc::sim::Vector3 at =
+            static_cast<const osc::sim::Unit*>(mark)->target_point(gun->current_aim_spot());
+        const osc::f32 dx = at.x - from.x;
+        const osc::f32 rise = at.y - from.y;
+        const osc::f32 dz = at.z - from.z;
+        const osc::f32 dist = std::sqrt(dx * dx + dz * dz);
+        osc::f32 slope = rise / dist;
+        if (gun->projectile_physics->use_gravity) {
+            const osc::f32 g = osc::sim::Projectile::GRAVITY;
+            const osc::f32 v = gun->muzzle_speed_at(dist, nullptr);
+            const osc::f32 v2 = v * v;
+            slope =
+                (v2 - std::sqrt(v2 * v2 - g * (g * dist * dist + 2.0f * rise * v2))) / (g * dist);
+        }
+        constexpr osc::f32 kDegrees = 180.0f / 3.14159265f;
+        const osc::f32 heading = (std::atan2(facing.x, facing.z) - std::atan2(dx, dz)) * kDegrees;
+        const osc::f32 pitch = (std::asin(facing.y) - std::atan(slope)) * kDegrees;
+        const std::string what =
+            fmt::format("Test 9: {}'s {} points at its target from where it is: {:.3f} and {:.3f} "
+                        "degrees off",
+                        barrel.unit, barrel.muzzle, heading, pitch);
+        if (std::abs(heading) < 0.1f && std::abs(pitch) < 0.3f) {
+            pass++;
+            spdlog::info("[PASS] {}", what);
+        } else {
+            fail++;
+            osc::test_status::fail("[FAIL] {}", what);
+        }
+    }
+
     if (osc::test_status::failure_count() - fail == failures_before) {
         pass++;
-        spdlog::info("[PASS] Test 9: no script errors");
+        spdlog::info("[PASS] Test 10: no script errors");
     } else {
         fail++;
-        osc::test_status::fail("[FAIL] Test 9: script errors while aiming");
+        osc::test_status::fail("[FAIL] Test 10: script errors while aiming");
     }
     spdlog::info("Aim test: {}/{} passed", pass, pass + fail);
 }
@@ -8748,24 +8825,17 @@ void test_arc(TestContext& ctx) {
     // g d / v^2 = 0.75, so the arcs leave at 24.3 and 65.7 degrees.
     {
         osc::sim::Weapon w;
-        w.muzzle_velocity = 14;
-        w.ballistic_arc = osc::sim::Weapon::Arc::Low;
-        const osc::f32 low = w.launch_elevation(30, 0) * 180.0f / 3.14159265f;
-        w.ballistic_arc = osc::sim::Weapon::Arc::High;
-        const osc::f32 high = w.launch_elevation(30, 0) * 180.0f / 3.14159265f;
-        const osc::f32 beyond = w.launch_elevation(100, 0) * 180.0f / 3.14159265f;
-        // Right overhead: up for the high arc; for the low one, up to a
-        // target above and down onto one below.
-        const osc::f32 up = w.launch_elevation(0, 10) * 180.0f / 3.14159265f;
-        w.ballistic_arc = osc::sim::Weapon::Arc::Low;
-        const osc::f32 low_up = w.launch_elevation(0, 10) * 180.0f / 3.14159265f;
-        const osc::f32 low_down = w.launch_elevation(0, -10) * 180.0f / 3.14159265f;
-        check(std::abs(low - 24.3f) < 0.1f && std::abs(high - 65.7f) < 0.1f &&
-                  std::abs(beyond - 45.0f) < 0.01f && up == 90.0f && low_up == 90.0f &&
-                  low_down == -90.0f,
+        const auto degrees = [&](osc::sim::Weapon::Arc arc, osc::f32 dist) {
+            w.ballistic_arc = arc;
+            return w.firing_pitch(dist, 0, 14).value_or(0.0f) * 180.0f / 3.14159265f;
+        };
+        const osc::f32 low = degrees(osc::sim::Weapon::Arc::Low, 30);
+        const osc::f32 high = degrees(osc::sim::Weapon::Arc::High, 30);
+        const osc::f32 beyond = degrees(osc::sim::Weapon::Arc::High, 100);
+        check(std::abs(low - 24.3f) < 0.1f && std::abs(high - 65.7f) < 0.1f && beyond == 0.0f,
               fmt::format("Test 1: arcs at 14 u/s over 30 leave at {:.1f} and {:.1f} degrees; "
-                          "out of reach at {:.1f}; overhead at {:.0f} ({:.0f} and {:.0f} low)",
-                          low, high, beyond, up, low_up, low_down));
+                          "none reaches 100 ({:.1f})",
+                          low, high, beyond));
     }
 
     lua_check("setup: a Lobo shelling a target 25 away", R"(

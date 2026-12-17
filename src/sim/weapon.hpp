@@ -3,6 +3,7 @@
 #include "core/types.hpp"
 #include "sim/category_expr.hpp"
 #include "sim/entity.hpp" // Vector3
+#include "sim/pose.hpp"
 
 #include <array>
 #include <atomic>
@@ -41,8 +42,8 @@ public:
     /// x MaxRadius / MuzzleVelocity, else ProjectileLifetime; 0 leaves it.
     f32 projectile_lifetime = 0;
     f32 projectile_lifetime_multiplier = 0;
-    /// How a shot flies to its target (BallisticArc): straight, or on the
-    /// low or the high of the two arcs gravity allows at its muzzle velocity.
+    /// BallisticArc: High takes the high of the two arcs gravity allows at its muzzle velocity,
+    /// the others the low. Whether it lobs is its projectile's to say.
     enum class Arc : u8 { None, Low, High };
     Arc ballistic_arc = Arc::None;
     bool lead_target = true;                 ///< LeadTarget: aim where a moving target will be
@@ -50,7 +51,7 @@ public:
     /// MuzzleVelocityRandom: each shot's speed is MuzzleVelocity plus a
     /// normal draw times this (Moho's GetMuzzleVelocity).
     f32 muzzle_velocity_random = 0;
-    /// UseFiringSolutionInsteadOfAimBone: its shots leave along its aim, not
+    /// UseFiringSolutionInsteadOfAimBone: its shots leave along `aiming_at`, if it has one, not
     /// its muzzle bone (a mech's arm cannon, an AA gun whose barrel can't
     /// pitch as far as it shoots).
     bool use_firing_solution = false;
@@ -62,21 +63,24 @@ public:
     };
     std::optional<ProjectilePhysics> projectile_physics;
 
-    /// The launch angle above the horizontal for a shot `dist` away and
-    /// `rise` above: its arc's, at its muzzle velocity under gravity (45
-    /// degrees, the furthest, when out of reach).
-    f32 launch_elevation(f32 dist, f32 rise) const;
-    /// launch_elevation, but none out of reach (Moho's AI_CalculateFiringPitch).
-    std::optional<f32> firing_pitch(f32 dist, f32 rise) const;
+    /// The launch angle above the horizontal of the arc, high or low, through a point `dist` away
+    /// and `rise` above for a shot leaving at `speed`; none out of reach (Moho's
+    /// AI_CalculateFiringPitch).
+    std::optional<f32> firing_pitch(f32 dist, f32 rise, f32 speed) const;
     /// The speed a shot leaves at for a target `distance` away (Moho's
     /// RUnitBlueprintWeapon::GetMuzzleVelocity): MuzzleVelocity, plus a
     /// normal draw times MuzzleVelocityRandom when `rng` is given, slowed by
     /// sqrt(distance / MuzzleVelocityReduceDistance) within that distance.
     f32 muzzle_speed_at(f32 distance, SimRandom* rng) const;
-    /// Where to aim at `target` from a muzzle at `muzzle` facing
-    /// `muzzle_forward`: Moho's CAimManipulator::Aim.
+    /// Where to aim at `target` from a muzzle at `muzzle` facing `muzzle_forward` before its
+    /// unit's step.
     Vector3 aim_point(const Entity& target, const Unit& owner, const Vector3& muzzle,
                       const Vector3& muzzle_forward) const;
+    /// The way from that muzzle to `target`, or to its ground target with none, or up the arc that
+    /// falls onto it; NaN with neither or where no arc reaches (Moho's CAimManipulator::Aim).
+    Vector3 aim_direction(const Unit& owner, const Entity* target, const Vector3& muzzle,
+                          const Vector3& muzzle_forward) const;
+    void aim(AimManipulator& controller, const Unit& owner);
     bool fire_on_death = false;
     /// A Death weapon (a commander's explosion): never one a unit attacks
     /// with.
@@ -183,6 +187,8 @@ public:
     /// Shots since it last changed target (Moho's mShotsAtTarget): a
     /// ground attack gives way to the next order after AttackGroundTries.
     u32 shots_at_target = 0;
+    /// Moho's mAimingAt: the direction the last of its controllers to run turns to, NaN for none.
+    Vector3 aiming_at = kNoDirection;
     /// Where a manual weapon's last order sent it. Its script may fire after
     /// the order is gone (a launch cancelled once the silo is opening); the
     /// missile then goes there.
@@ -308,7 +314,7 @@ public:
     /// (EntityRegistry::units_in_radius_if): fewer to sort, and the same pick.
     static bool may_target(const Unit& owner, const Unit& enemy, const SimState* sim);
 
-    /// Speculative per-weapon target search, fire-readiness, and aim math computed on a worker
+    /// Speculative per-weapon target search and fire-readiness computed on a worker
     /// thread before serial commit. Consumed in O(1) only when epochs and weapon state match.
     struct SpeculativeTarget {
         const Weapon* weapon = nullptr;
@@ -321,15 +327,6 @@ public:
         bool has_can_fire = false;
         bool can_fire_result = false;
         EntityId can_fire_target{};
-        bool has_aim = false;
-        bool aim_has_elev = false;
-        bool aim_unsolved = false;
-        bool aim_is_ground = false;
-        i32 aim_spot = -2;
-        EntityId aim_target_id{};
-        Vector3 aim_ground{};
-        Vector3 aim_at{};
-        f32 aim_elev = 0.0f;
     };
     struct SpeculativePlan {
         const SpeculativeTarget* entries = nullptr;
@@ -492,11 +489,21 @@ private:
     /// A manual weapon's target: what its unit's launch order names, if the
     /// order is for this weapon; else none.
     void take_order_target(const Unit& owner, const EntityRegistry& registry);
-    /// Hand the target to this weapon's aim controllers (or take it away).
+    /// Tell this weapon's aim controllers whether they have a target.
     void update_aim(Unit& owner, EntityRegistry& registry);
-    /// By its BallisticArc, or on the low arc when its shots fall and don't track (Moho's
-    /// CAimManipulator::Aim).
-    bool lobs() const;
+    bool lobs() const {
+        return projectile_physics && !projectile_physics->track_target &&
+               projectile_physics->use_gravity;
+    }
+    struct Lead {
+        Vector3 at;
+        f32 speed;
+    };
+    Lead lead(const Entity& target, const Vector3& from, const Vector3& muzzle_forward) const;
+    /// Straight to `to`, or up the arc a shot leaving at `speed` falls onto it by.
+    Vector3 way(const Vector3& from, const Vector3& to, f32 speed) const;
+    /// Moho's GetTargetPosGun.
+    Vector3 point_on(const Entity& target) const;
     /// Internal find_best_enemy implementation; `filters_checked` skips pure filters already
     /// hoisted into the spatial-grid predicate (`update_targeting`), and `current_id` overrides
     /// `target_entity_id` for read-only speculative evaluation.

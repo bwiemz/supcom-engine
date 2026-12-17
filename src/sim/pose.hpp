@@ -4,6 +4,7 @@
 #include "sim/entity.hpp" // Vector3, Quaternion, quat helpers
 
 #include <cmath>
+#include <limits>
 #include <vector>
 
 namespace osc::sim {
@@ -135,6 +136,25 @@ inline Vector3 vec3_lerp(const Vector3& a, const Vector3& b, f32 t) {
 
 inline Vector3 vec3_scaled(const Vector3& v, f32 s) {
     return {v.x * s, v.y * s, v.z * s};
+}
+
+/// Moho's NormalizeVectorInto: zero unless the length is above zero.
+inline Vector3 unit_vector(const Vector3& v) {
+    const f32 length = std::sqrt((v.z * v.z + v.x * v.x) + v.y * v.y);
+    if (!(length > 0.0f)) {
+        return {};
+    }
+    const f32 inv = 1.0f / length;
+    return {v.x * inv, v.y * inv, v.z * inv};
+}
+
+/// Moho's InvalidAimVector.
+inline constexpr Vector3 kNoDirection{std::numeric_limits<f32>::quiet_NaN(),
+                                      std::numeric_limits<f32>::quiet_NaN(),
+                                      std::numeric_limits<f32>::quiet_NaN()};
+
+inline bool has_direction(const Vector3& dir) {
+    return !std::isnan(dir.x) && !std::isnan(dir.y) && !std::isnan(dir.z);
 }
 
 /// Column-major 4x4 matrix of a rotation and a translation.

@@ -758,6 +758,7 @@ void StateIO::save(StateWriter& w, const Weapon& wp) {
     }
     w.b(wp.target_held);
     w.id(wp.shooter_of);
+    w.vec3(wp.aiming_at);
 }
 
 void StateIO::load(StateReader& r, Weapon& wp) {
@@ -862,6 +863,7 @@ void StateIO::load(StateReader& r, Weapon& wp) {
     }
     wp.target_held = r.b();
     wp.shooter_of = r.id();
+    wp.aiming_at = r.vec3();
 }
 
 // ----------------------------------------------------------- Manipulators
@@ -943,22 +945,21 @@ void StateIO::save(StateWriter& w, const Manipulator& m) {
         w.i32v(x.reset_pose_ticks_);
         w.f32v(x.aim_heading_offset_);
         w.vec3(x.target_);
-        w.b(x.elevation_.has_value());
-        w.f32v(x.elevation_.value_or(0.0f));
-        w.b(x.unsolved_);
         w.f32v(x.tolerance_);
         w.i32v(x.reset_ticks_);
         w.b(x.has_target_);
         w.b(x.target_gone_);
+        w.b(x.weapon_aims_);
         w.b(x.on_target_);
         w.b(x.builder_arm_);
         w.b(x.tracking_);
         // told_tracking_: told within its tick; alone_: rebuild_manipulator_flags'
         w.vec3(x.aim_from_);
+        w.vec3(x.aim_forward_);
         w.b(x.yaw_only_on_target_);
         w.b(x.aims_straight_on_disable_);
         w.b(x.pitch_led_);
-        // turns_in_pose_: within a tick; settled_: the next turn finds it again
+        // direction_, turns_in_pose_: within a tick; settled_: the next turn finds it again
         break;
     }
     case Manipulator::Kind::Slaver: {
@@ -1102,19 +1103,17 @@ std::unique_ptr<Manipulator> StateIO::load_manipulator(StateReader& r, Unit& own
         x->reset_pose_ticks_ = r.i32v();
         x->aim_heading_offset_ = r.f32v();
         x->target_ = r.vec3();
-        const bool has_elevation = r.b();
-        const f32 elevation = r.f32v();
-        x->elevation_ = has_elevation ? std::optional<f32>(elevation) : std::nullopt;
-        x->unsolved_ = r.b();
         x->tolerance_ = r.f32v();
         x->reset_ticks_ = r.i32v();
         x->has_target_ = r.b();
         x->target_gone_ = r.b();
+        x->weapon_aims_ = r.b();
         x->on_target_ = r.b();
         x->builder_arm_ = r.b();
         x->tracking_ = r.b();
         x->told_tracking_ = x->tracking_;
         x->aim_from_ = r.vec3();
+        x->aim_forward_ = r.vec3();
         x->yaw_only_on_target_ = r.b();
         x->aims_straight_on_disable_ = r.b();
         x->pitch_led_ = r.b();
