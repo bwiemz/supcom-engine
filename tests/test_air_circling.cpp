@@ -5,6 +5,7 @@
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "blueprints/blueprint_store.hpp"
 #include "lua/lua_state.hpp"
@@ -774,6 +775,13 @@ TEST_CASE("A circling gunship given a move stops circling and flies it", "[air_c
 
 namespace {
 
+void begin_guard(Unit& u) {
+    osc::sim::UnitCommand cmd;
+    cmd.type = osc::sim::CommandType::Guard;
+    cmd.begun = true;
+    u.push_command(cmd, true);
+}
+
 void guard(Unit& u, const Unit& what) {
     osc::sim::UnitCommand cmd;
     cmd.type = osc::sim::CommandType::Guard;
@@ -816,6 +824,58 @@ TEST_CASE("A gunship guarding with nothing to do flies as a winged one: nose fir
     CHECK(g.air_combat().flying);
     CHECK(g.air_combat().state == 0);                  // no attack runs
     CHECK(g.air_combat().circle_radius_ratio == 1.0f); // never drew a circle
+}
+
+TEST_CASE("A drone born turned comes round to the bit as retail's does", "[air_circling]") {
+    struct Turn {
+        f32 y;
+        f32 w;
+    };
+    // Two newborn drones of retail's replays, tick by tick.
+    const std::vector<Turn> turns = GENERATE(std::vector<Turn>{{-0x1.547906p-5f, 0x1.ff8ecp-1f},
+                                                               {-0x1.10680cp-5f, 0x1.ffb786p-1f},
+                                                               {-0x1.7d6e48p-7f, 0x1.fff722p-1f},
+                                                               {0x1.df817p-7f, 0x1.fff1fap-1f},
+                                                               {0x1.1f1c34p-5f, 0x1.ffaf7cp-1f},
+                                                               {0x1.537e1ep-5f, 0x1.ff8f68p-1f},
+                                                               {0x1.002218p-5f, 0x1.ffbfeep-1f}},
+                                             std::vector<Turn>{{0x1.871162p-1f, 0x1.4a781ep-1f},
+                                                               {0x1.83be64p-1f, 0x1.4e5dp-1f},
+                                                               {0x1.7a3b14p-1f, 0x1.59167p-1f},
+                                                               {0x1.6b4376p-1f, 0x1.68cf48p-1f},
+                                                               {0x1.574a46p-1f, 0x1.7bdcecp-1f},
+                                                               {0x1.3ea39ap-1f, 0x1.90c406p-1f},
+                                                               {0x1.219cfcp-1f, 0x1.a637dap-1f},
+                                                               {0x1.008a08p-1f, 0x1.bb17ep-1f},
+                                                               {0x1.b793ccp-2f, 0x1.ce6cd2p-1f},
+                                                               {0x1.67916ep-2f, 0x1.df65bp-1f}});
+    World w;
+    Unit& d = *w.make("buildbot", 64.0f, 64.0f);
+    begin_guard(d);
+    d.set_orientation({0.0f, turns.front().y, 0.0f, turns.front().w});
+    const Vector3 low{64.0f, w.sim.terrain()->get_terrain_height(64.0f, 64.0f) + 1.0f, 64.0f};
+    for (size_t t = 1; t < turns.size(); ++t) {
+        d.set_position(low);
+        osc::sim::fly_winged_to(d, low, w.sim, w.sim.terrain(), 0.1f);
+        d.set_orientation(osc::sim::quat_normalized_moho(d.pending_orientation()));
+        CAPTURE(t);
+        CHECK(d.pending_orientation().y == turns[t].y);
+        CHECK(d.pending_orientation().w == turns[t].w);
+    }
+}
+
+TEST_CASE("An aircraft on guard near its goal thrusts by how far it is, half at the least",
+          "[air_circling]") {
+    const auto [away, thrust] =
+        GENERATE(table<f32, f32>({{6.0f, 1.0f}, {4.5f, 0.9f}, {4.0f, 0.8f}, {1.0f, 0.5f}}));
+    World w;
+    Unit& g = *w.make("gunship", 64.0f, 64.0f);
+    begin_guard(g);
+    g.set_position({64.0f, w.sim.terrain()->get_terrain_height(64.0f, 64.0f) + 10.0f, 64.0f});
+    const Vector3 at = g.pending_position();
+    osc::sim::fly_winged_to(g, {at.x, at.y, at.z + away}, w.sim, w.sim.terrain(), 0.1f);
+    CAPTURE(away);
+    CHECK(g.air_velocity().z == Catch::Approx(away * thrust * 0.8f * 0.1f));
 }
 
 TEST_CASE("Only a hovering aircraft guarding with nothing to do flies winged: not a winged one, "
