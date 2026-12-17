@@ -60,8 +60,8 @@ struct LuaGuard {
     LuaGuard& operator=(const LuaGuard&) = delete;
 };
 
-void flat(SimState& sim) {
-    std::vector<osc::u16> heights(129 * 129, 0);
+void flat(SimState& sim, f32 height = 0.0f) {
+    std::vector<osc::u16> heights(129 * 129, static_cast<osc::u16>(height * 128.0f));
     osc::map::Heightmap hm(128, 128, 1.0f / 128.0f, std::move(heights));
     sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
     sim.build_pathfinding_grid();
@@ -553,6 +553,20 @@ Unit* engineer_of(SimState& sim, f32 x, f32 z) {
     return eng;
 }
 
+/// A T1 power generator's shape (ueb1101): its skirt [x - 1, x + 1] by [z - 1, z + 1].
+Unit* generator(SimState& sim, f32 x, f32 z) {
+    Unit* pgen = still(sim, 0, x, z);
+    pgen->add_category("STRUCTURE");
+    pgen->set_footprint_size(1.0f, 1.0f);
+    pgen->set_skirt(2.0f, 2.0f, -0.5f, -0.5f);
+    return pgen;
+}
+
+bool heads_for(const Unit& u, f32 x, f32 z) {
+    const osc::sim::Vector3& goal = u.navigator().goal();
+    return u.navigator().busy() && goal.x == x && goal.z == z;
+}
+
 } // namespace
 
 TEST_CASE("A sacrifice walks to the place clear of its recipient's skirt, the skirt from the "
@@ -667,18 +681,204 @@ TEST_CASE("Engineers ordered together to guard a factory walk up to places apart
     CHECK(std::hypot(b.x - 60.5f, b.z - 50.5f) < 9.0f);
 }
 
-TEST_CASE("A support commander guarding a factory doesn't walk up to it", "[guard][assist]") {
+TEST_CASE("An engineer guarding an idle building from beyond twice its reach walks up to the "
+          "nearest place two cells from it and keeps that place; from within, it stays put",
+          "[guard]") {
     LuaGuard g;
     SimState sim(g.L, nullptr);
     flat(sim);
-    Unit* factory = idle_factory(sim, 60.5f, 50.5f);
-    Unit* scu = engineer_of(sim, 52.2f, 53.1f);
-    scu->add_category("REBUILDER");
-    scu->push_command(guard(factory, 1), true);
-    for (int t = 0; t < 20; ++t) {
+    const f32 x = GENERATE(50.5f, 39.5f);
+    const bool walks = x > 40.5f;
+    CAPTURE(x);
+    const Unit* pgen = generator(sim, 30.5f, 30.5f);
+    Unit* eng = engineer_of(sim, x, 30.5f);
+    eng->push_command(guard(pgen, 1), true);
+
+    sim.tick();
+    CHECK(heads_for(*eng, 32.5f, 30.5f) == walks);
+    for (int t = 0; t < 200; ++t) {
         sim.tick();
-        REQUIRE_FALSE(scu->is_moving());
     }
+    CHECK_FALSE(eng->navigator().busy());
+    CHECK(std::abs(eng->position().x - (walks ? 32.5f : x)) < 1.5f);
+    CHECK(eng->order_reservation().held == walks);
+    if (walks) {
+        CHECK(eng->order_reservation().reserved.x0 == 32);
+        CHECK(eng->order_reservation().reserved.z0 == 30);
+    }
+}
+
+TEST_CASE("Engineers ordered together to guard an idle building walk up to places apart",
+          "[guard]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    const Unit* pgen = generator(sim, 30.5f, 30.5f);
+    Unit* first = engineer_of(sim, 50.5f, 30.5f);
+    Unit* second = engineer_of(sim, 50.5f, 30.5f);
+    first->push_command(guard(pgen, 1), true);
+    second->push_command(guard(pgen, 2), true);
+
+    sim.tick();
+    CHECK(heads_for(*first, 32.5f, 30.5f));
+    CHECK((heads_for(*second, 32.5f, 28.5f) || heads_for(*second, 32.5f, 32.5f)));
+}
+
+TEST_CASE("An engineer whose ward moves heads for the place it took until the ward is twice its "
+          "reach from that place",
+          "[guard]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    Unit* ward = generator(sim, 30.5f, 30.5f);
+    ward->add_category("ENGINEER");
+    ward->set_motion_type("RULEUMT_Land");
+    Unit* eng = engineer_of(sim, 60.5f, 30.5f);
+    eng->push_command(guard(ward, 1), true);
+    const auto drive = [&] {
+        const osc::sim::Vector3& at = ward->position();
+        ward->set_position({at.x, at.y, at.z + 0.2f});
+        sim.tick();
+    };
+
+    for (int t = 0; t < 45; ++t) {
+        drive();
+        CAPTURE(t, eng->navigator().goal().x, eng->navigator().goal().z);
+        REQUIRE(heads_for(*eng, 32.5f, 30.5f));
+    }
+    for (int t = 0; t < 10; ++t) {
+        drive();
+    }
+    CHECK(eng->navigator().goal().z > 36.0f);
+}
+
+TEST_CASE("A support commander walks up to a building it guards from within twice its reach too, "
+          "and keeps its place once the building is gone",
+          "[guard]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    Unit* pgen = generator(sim, 30.5f, 30.5f);
+    sim.occupy_ground(pgen->entity_id(), {osc::blueprints::occupancy::kLand, {{30, 30, 31, 31}}});
+    Unit* scu = engineer_of(sim, 37.5f, 30.5f);
+    scu->add_category("REBUILDER");
+    scu->push_command(guard(pgen, 1), true);
+
+    sim.tick();
+    CHECK(heads_for(*scu, 32.5f, 30.5f));
+    tick_until([&] { sim.tick(); }, "the commander arrives", 120,
+               [&] { return !scu->navigator().busy(); });
+    CHECK(std::abs(scu->position().x - 32.5f) < 1.5f);
+
+    const osc::sim::Vector3 stood = scu->position();
+    pgen->mark_destroyed();
+    for (int t = 0; t < 30; ++t) {
+        sim.tick();
+    }
+    CHECK(scu->position().x == stood.x);
+    CHECK(scu->position().z == stood.z);
+    REQUIRE_FALSE(scu->command_queue().empty());
+    CHECK(scu->command_queue().front().type == CommandType::Guard);
+}
+
+TEST_CASE("A support commander with several buildings to guard walks up to the nearest",
+          "[guard]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    Unit* scu = engineer_of(sim, 50.5f, 50.5f);
+    scu->add_category("REBUILDER");
+    scu->push_command(guard(generator(sim, 20.5f, 50.5f), 1), true);
+    scu->push_command(guard(generator(sim, 65.5f, 50.5f), 2), false);
+
+    sim.tick();
+    CHECK(heads_for(*scu, 65.5f, 50.5f));
+}
+
+TEST_CASE("Back from its fight, an engineer guarding a building heads for its place by it",
+          "[guard]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    const Unit* pgen = generator(sim, 30.5f, 30.5f);
+    Unit* acu = armed(sim, 0, 33.5f, 30.5f);
+    stands_on_land(*acu);
+    acu->add_category("ENGINEER");
+    const Unit* enemy = still(sim, 1, 52.5f, 30.5f);
+    acu->push_command(guard(pgen, 1), true);
+    tick_until([&] { sim.tick(); }, "the guard is up to the enemy, in range", 120,
+               [&] { return fight(*acu) != nullptr && dist(*acu, *enemy) <= 5.5f; });
+
+    sim.entity_registry().unregister_entity(enemy->entity_id());
+    tick_until([&] { sim.tick(); }, "it heads for its place", 5,
+               [&] { return heads_for(*acu, 32.5f, 30.5f); });
+    CHECK(acu->command_queue().front().guard_returning);
+    tick_until([&] { sim.tick(); }, "it arrives", 200, [&] { return !acu->navigator().busy(); });
+    CHECK(std::abs(acu->position().x - 32.5f) < 1.5f);
+}
+
+TEST_CASE("An engineer by a building it guards, back from a fight, is never home on ground higher "
+          "than its home distance: it neither helps nor looks about again",
+          "[guard]") {
+    const f32 ground = GENERATE(5.0f, 20.0f);
+    const bool home = ground == 5.0f;
+    CAPTURE(ground);
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim, ground);
+    const auto on_ground = [&](Unit* u) {
+        u->set_position({u->position().x, ground, u->position().z});
+        return u;
+    };
+    Unit* pgen = on_ground(generator(sim, 30.5f, 30.5f));
+    pgen->set_unit_id("tank");
+    Unit* acu = on_ground(armed(sim, 0, 33.5f, 30.5f));
+    stands_on_land(*acu);
+    acu->add_category("ENGINEER");
+    acu->add_category("REPAIR");
+    acu->set_build_rate(5.0f);
+    acu->set_max_build_distance(10.0f);
+    const Unit* enemy = on_ground(still(sim, 1, 37.5f, 30.5f));
+    acu->push_command(guard(pgen, 1), true);
+    tick_until([&] { sim.tick(); }, "the guard takes on the enemy", 20,
+               [&] { return fight(*acu) != nullptr; });
+    sim.entity_registry().unregister_entity(enemy->entity_id());
+    for (int t = 0; t < 15; ++t) {
+        sim.tick();
+    }
+    REQUIRE(fight(*acu) == nullptr);
+
+    SECTION("a second enemy") {
+        on_ground(still(sim, 1, 37.5f, 30.5f));
+        for (int t = 0; t < 30; ++t) {
+            sim.tick();
+        }
+        CHECK((fight(*acu) != nullptr) == home);
+    }
+    SECTION("the building damaged") {
+        pgen->set_health(50.0f);
+        for (int t = 0; t < 30; ++t) {
+            sim.tick();
+        }
+        CHECK(acu->is_repairing() == home);
+    }
+}
+
+TEST_CASE("A guard's fight begins 6 ticks after the guard takes the enemy on", "[guard]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    const Unit* ward = still(sim, 0, 50.0f, 50.0f);
+    Unit* tank = armed(sim, 0, 55.0f, 50.0f);
+    still(sim, 1, 70.0f, 50.0f);
+    tank->push_command(guard(ward, 1), true);
+    tick_until([&] { sim.tick(); }, "the guard takes on the enemy", 20,
+               [&] { return fight(*tank) != nullptr; });
+    for (int t = 0; t < 6; ++t) {
+        CHECK_FALSE(tank->navigator().busy());
+        sim.tick();
+    }
+    CHECK(tank->navigator().busy());
 }
 
 TEST_CASE("A support commander helps build what a mobile unit it guards builds, not a structure",
@@ -821,7 +1021,8 @@ TEST_CASE("A guarding engineer that walked up to a mobile factory keeps chasing 
         const auto goal = eng->navigator().goal();
         INFO("tick " << t << " goal " << goal.x << "," << goal.z << " factory "
                      << factory->position().x);
-        REQUIRE(std::hypot(goal.x - factory->position().x, goal.z - factory->position().z) < 8.0f);
+        REQUIRE(std::hypot(goal.x - factory->position().x, goal.z - factory->position().z) <
+                2.0f * eng->max_build_distance() + 0.5f);
     }
     CHECK(factory->position().x > 79.0f);
     CHECK(eng->position().x > 65.0f);
@@ -1221,6 +1422,8 @@ TEST_CASE("A guard whose task runs every 6 ticks sets its goal following a movin
     Unit* guard_unit = every_tick ? engineer_of(sim, 40.0f, 50.0f) : walker(sim, 0, 40.0f, 50.0f);
     if (every_tick) {
         ward->add_category("ENGINEER");
+        ward->set_motion_type("RULEUMT_Land");
+        guard_unit->set_max_build_distance(1.0f);
     }
     ward->push_command(move_to(110.0f, 50.0f, 9), true);
     guard_unit->push_command(guard(ward, 1), true);

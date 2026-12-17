@@ -2869,9 +2869,19 @@ private:
     /// CUnitCaptureTask's place: nearest the unit clear of `target`'s skirt
     /// (PrepareMove(1)); an AIR unit's is the target's position.
     Vector3 capture_place(const Unit& target, SimContext& ctx) const;
-    /// Moho's EnsureReservedGuardMoveAnchorPosition: the place nearest `guarded`
-    /// clear of its skirt (PrepareMove(0)), else its position.
-    Vector3 guard_anchor_place(const Unit& guarded, SimContext& ctx) const;
+    /// Where a guard of `ward` stands: the place nearest it clear of its skirt
+    /// (Moho's EnsureReservedGuardMoveAnchorPosition); with none bound, the place nearest the
+    /// nearest of its queue's Guard targets (ResolveRebuilderGuardQueueAnchorPosition).
+    Vector3 guard_anchor_place(const Unit* ward, SimContext& ctx) const;
+    /// Whether a guard of `guarded` (null: of a point) has such a place: an ENGINEER of the
+    /// unit it guards, a REBUILDER of anything else.
+    bool guard_takes_place(const Unit* guarded) const;
+    /// The place of guard order `cmd`, found and reserved once.
+    const Vector3& guard_place(UnitCommand& cmd, const Unit* guarded, SimContext& ctx);
+    void leave_guard_place(UnitCommand& cmd, SimState* sim);
+    /// Moho's CUnitGuardTask::UpdateGuardFollowMoveGoal, for a guard with a place.
+    void set_guard_goal(UnitCommand& cmd, const Unit* guarded, SimContext& ctx);
+    void walk_to_guard_place(UnitCommand& cmd, const Unit* guarded, SimContext& ctx);
     /// An order that walked toward its target lets the navigator go when it
     /// ends before it got there (its target gone, taken or whole): Moho's
     /// task ends its move with it, so the unit isn't left Moving.
@@ -2989,6 +2999,8 @@ private:
     bool guard_sleeps(const Unit* guarded) const;
     /// Moho's RefreshGuardedUnitFromTarget: a REBUILDER binds no structure it guards.
     bool guard_binds(const Unit& ward) const;
+    /// What it guards if it binds it, else null.
+    const Unit* bound_ward(const Unit* guarded) const;
     /// A guard's fight (Moho's guard task, GetBestEnemy and its Starting
     /// state): going home after one, or, every 6 ticks, an enemy within its
     /// GuardScanRadius taken on as an Attack ahead of the guard. The step,
@@ -3065,11 +3077,10 @@ private:
     /// hovering aircraft flies as a winged one, never hanging still
     /// (flies_winged_on_guard): to `winged_goal` when its help set one, else
     /// round the wreck or unit it reclaims or captures (which don't make it
-    /// hover), else round `target`. Any other unit not `working` follows: an
-    /// engineer stays put within twice its MaxBuildDistance of `target`,
-    /// other units within 10; past that, it comes back to just clear of it.
-    /// Never ends: Hold.
-    OrderStep guard_follow(const Unit& target, bool working,
+    /// hover), else round `target`. Any other unit not `working` follows: to
+    /// its place, if it has one (set_guard_goal); else it stays put within 10
+    /// and past that comes back to just clear of `target`. Never ends: Hold.
+    OrderStep guard_follow(UnitCommand& cmd, const Unit& target, bool working,
                            const std::optional<Vector3>& winged_goal, SimContext& ctx);
     /// A guard order ends: a factory's assisted build (M206h) is cancelled,
     /// as a factory's build is when its order goes; an assist just stops.

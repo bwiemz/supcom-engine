@@ -601,14 +601,111 @@ Vector3 Unit::capture_place(const Unit& target, SimContext& ctx) const {
     return place;
 }
 
-Vector3 Unit::guard_anchor_place(const Unit& guarded, SimContext& ctx) const {
-    Vector3 place = guarded.position();
+Vector3 Unit::guard_anchor_place(const Unit* ward, SimContext& ctx) const {
+    MoveExclusion skirt;
+    Vector3 place = position();
+    if (ward) {
+        place = ward->position();
+        skirt = skirt_rect(*ward);
+    } else {
+        f32 nearest = std::numeric_limits<f32>::infinity();
+        for (const UnitCommand& order : command_queue_) {
+            if (order.type != CommandType::Guard) {
+                continue;
+            }
+            const Entity* target = order.target_id ? ctx.registry.find(order.target_id) : nullptr;
+            const Vector3 at =
+                target && !target->destroyed() ? target->position() : order.target_pos;
+            const f32 dx = at.x - position().x;
+            const f32 dz = at.z - position().z;
+            if (dx * dx + dz * dz < nearest) {
+                nearest = dx * dx + dz * dz;
+                place = at;
+            }
+        }
+    }
     if (ctx.sim && ctx.terrain) {
-        const MoveExclusion skirt = skirt_rect(guarded);
+        const Vector3 wanted = place;
         prepare_move(*this, *ctx.terrain, ctx.sim->occupancy(), ctx.sim->move_bounds(army()), place,
                      0, &skirt);
+        // Moho's PrepareMove gives a place of its ring the height 0
+        if (place.x != wanted.x || place.z != wanted.z) {
+            place.y = 0.0f;
+        }
     }
     return place;
+}
+
+bool Unit::guard_takes_place(const Unit* guarded) const {
+    static const CategoryName kEngineer{"ENGINEER"};
+    static const CategoryName kRebuilder{"REBUILDER"};
+    return has_category(bound_ward(guarded) ? kEngineer : kRebuilder);
+}
+
+const Vector3& Unit::guard_place(UnitCommand& cmd, const Unit* guarded, SimContext& ctx) {
+    if (!cmd.goal_prepared) {
+        cmd.prepared_goal = guard_anchor_place(bound_ward(guarded), ctx);
+        cmd.goal_prepared = true;
+        reserve_for_order(cmd.command_id, cmd.prepared_goal, ctx.sim);
+    }
+    return cmd.prepared_goal;
+}
+
+void Unit::leave_guard_place(UnitCommand& cmd, SimState* sim) {
+    if (cmd.goal_prepared) {
+        cmd.goal_prepared = false;
+        free_order_reservation(sim);
+    }
+}
+
+void Unit::set_guard_goal(UnitCommand& cmd, const Unit* guarded, SimContext& ctx) {
+    if (effective_speed() <= 0) {
+        return;
+    }
+    const Unit* ward = bound_ward(guarded);
+    if (ward) {
+        const bool from_place = cmd.goal_prepared && ward->moved_last_tick();
+        const Vector3& from = from_place ? cmd.prepared_goal : position();
+        const f32 dx = from.x - ward->position().x;
+        const f32 dz = from.z - ward->position().z;
+        if (std::sqrt(dx * dx + dz * dz) < 2 * max_build_distance_) {
+            return;
+        }
+        leave_guard_place(cmd, ctx.sim);
+    }
+    Vector3 goal = guard_place(cmd, guarded, ctx);
+    bool clamped = false;
+    if (ctx.sim && ctx.terrain) {
+        const MoveExclusion skirt = ward ? skirt_rect(*ward) : MoveExclusion{};
+        if (!prepare_move(*this, *ctx.terrain, ctx.sim->occupancy(), ctx.sim->move_bounds(army()),
+                          goal, 0, &skirt)) {
+            const OccupancyRect in = ctx.sim->move_bounds(army(), false);
+            goal.x = std::clamp(goal.x, static_cast<f32>(in.x0), static_cast<f32>(in.x1));
+            goal.z = std::clamp(goal.z, static_cast<f32>(in.z0), static_cast<f32>(in.z1));
+            clamped = true;
+        }
+    }
+    const OccupancyRect at = footprint_rect(footprint(), goal.x, goal.z);
+    const OccupancyRect own = footprint_rect(footprint(), position().x, position().z);
+    if (own.x0 >= at.x0 && own.x0 <= at.x0 + 1 && own.z0 >= at.z0 && own.z0 <= at.z0 + 1) {
+        return;
+    }
+    if (navigator_.busy()) {
+        const Vector3& heading = navigator_.goal();
+        const OccupancyRect to = footprint_rect(footprint(), heading.x, heading.z);
+        if (!navigator_.is_moving() || !ward || !ward->is_mobile() ||
+            (to.x0 == at.x0 && to.z0 == at.z0 && !clamped)) {
+            return;
+        }
+    }
+    set_path_goal(goal, ctx);
+}
+
+void Unit::walk_to_guard_place(UnitCommand& cmd, const Unit* guarded, SimContext& ctx) {
+    set_guard_goal(cmd, guarded, ctx);
+    if (navigator_.busy()) {
+        approach_update(ctx);
+    }
 }
 
 bool Unit::tick_orders(f64 dt, SimContext& ctx, f32 econ_eff) {
@@ -694,6 +791,7 @@ bool Unit::tick_orders(f64 dt, SimContext& ctx, f32 econ_eff) {
             return true;
         }
         const bool builds = front.type == CommandType::BuildMobile;
+        const bool for_guard = front.from_guard;
         const u32 order = front.command_id;
         // Its task's OnEvent wakes it, and the move task on top ends (CUnitMoveTask::Execute).
         if (std::exchange(front.end_walk, false)) {
@@ -703,6 +801,11 @@ bool Unit::tick_orders(f64 dt, SimContext& ctx, f32 econ_eff) {
         if (step == OrderStep::Gone) return false;
         if (builds && (command_queue_.empty() || command_queue_.front().command_id != order)) {
             aim_builder_arms(nullptr, ctx.L);
+        }
+        // ~CUnitMobileBuildTask
+        if (builds && for_guard && !command_queue_.empty() &&
+            command_queue_.front().type == CommandType::Guard) {
+            free_order_reservation(ctx.sim);
         }
         if (step == OrderStep::Hold) return true;
     }
@@ -2653,6 +2756,10 @@ bool Unit::guard_binds(const Unit& ward) const {
     return ward.is_mobile() || !has_category(kRebuilder);
 }
 
+const Unit* Unit::bound_ward(const Unit* guarded) const {
+    return guarded && guard_binds(*guarded) ? guarded : nullptr;
+}
+
 bool Unit::guard_sleeps(const Unit* guarded) const {
     static const CategoryName kEngineer{"ENGINEER"};
     static const CategoryName kFactory{"FACTORY"};
@@ -2689,18 +2796,31 @@ std::optional<OrderStep> Unit::guard_engage(UnitCommand& cmd, const Unit* guarde
     // Starting state: within its guarded unit's footprint and half its
     // GuardScanRadius of it, or of the point).
     if (cmd.guard_returning) {
-        const f32 size =
-            guarded ? std::max(guarded->footprint_size_x(), guarded->footprint_size_z()) : 1.0f;
+        if (cmd.patrol_scan > 0) {
+            --cmd.patrol_scan;
+            if (navigator_.busy()) {
+                approach_update(ctx);
+            }
+            return OrderStep::Hold;
+        }
+        cmd.patrol_scan = 5;
+        const bool takes_place = guard_takes_place(guarded);
+        const Vector3 from = takes_place ? guard_place(cmd, guarded, ctx) : ref;
+        const Unit* ward = bound_ward(guarded);
+        const f32 size = ward ? std::max(ward->footprint_size_x(), ward->footprint_size_z()) : 1.0f;
         const f32 home = size + 0.5f * guard_scan_radius_;
-        const f32 dx = position().x - ref.x;
-        const f32 dy = position().y - ref.y;
-        const f32 dz = position().z - ref.z;
+        const f32 dx = position().x - from.x;
+        const f32 dy = position().y - from.y;
+        const f32 dz = position().z - from.z;
         if (dx * dx + dy * dy + dz * dz > home * home) {
-            walk_to(ref, ctx);
+            if (takes_place) {
+                walk_to_guard_place(cmd, guarded, ctx);
+            } else {
+                walk_to(ref, ctx);
+            }
             return OrderStep::Hold;
         }
         cmd.guard_returning = false;
-        cmd.patrol_scan = 5; // this Execute returns 7: the next look is 6 ticks on
         return std::nullopt;
     }
     // It looks every 6 ticks (Moho's Execute returns 7), and not while it
@@ -2754,6 +2874,7 @@ std::optional<OrderStep> Unit::guard_look(UnitCommand& cmd, const Unit* guarded,
                                                  ctx.sim, ctx.registry);
     }
     if (!enemy) return std::nullopt;
+    leave_guard_place(cmd, ctx.sim);
     // Moho's SetEnemy: its attack task above the guard's, the fight
     // leashed to what it guards.
     UnitCommand attack;
@@ -2761,14 +2882,16 @@ std::optional<OrderStep> Unit::guard_look(UnitCommand& cmd, const Unit* guarded,
     attack.target_id = enemy->entity_id();
     attack.target_pos = enemy->position();
     ctx.sim->pick_target_point(attack);
-    attack.command_id = cmd.command_id;
-    attack.from_guard = true;
     attack.leash_anchor_id = guarded ? guarded->entity_id() : EntityId();
     attack.leash_anchor_pos = ref;
     cmd.guard_returning = true;
-    abort_move();
-    command_queue_.push_front(std::move(attack)); // cmd stays valid: a deque keeps references
-    return OrderStep::Next;
+    hand_out_guard_task(cmd, guarded, std::move(attack));
+    // An aircraft goes at once, as a patrol's does.
+    if (is_air_unit()) {
+        command_queue_.front().patrol_scan = 0;
+        return OrderStep::Next;
+    }
+    return OrderStep::Hold;
 }
 
 OrderStep Unit::order_guard_point(UnitCommand& cmd, SimContext& ctx) {
@@ -2794,6 +2917,14 @@ OrderStep Unit::order_guard_point(UnitCommand& cmd, SimContext& ctx) {
     if (flies_winged_on_guard(*this) && ctx.sim) {
         navigator_.abort_move();
         set_course({.kind = AirCourse::Kind::Winged, .at = cmd.target_pos});
+        return OrderStep::Hold;
+    }
+    if (guard_takes_place(nullptr)) {
+        if (looks) {
+            walk_to_guard_place(cmd, nullptr, ctx);
+        } else if (navigator_.busy()) {
+            nav_update();
+        }
         return OrderStep::Hold;
     }
     const f32 dx = cmd.target_pos.x - position().x;
@@ -2881,7 +3012,7 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
             }
             return OrderStep::Hold;
         }
-        return guard_follow(*target_unit, working_now, goal, ctx);
+        return guard_follow(cmd, *target_unit, working_now, goal, ctx);
     };
     const auto held = [&] {
         return cmd.handout_wait < 0 ? follows(false, std::nullopt) : OrderStep::Hold;
@@ -2894,11 +3025,8 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
         if (effective_speed() <= 0 || (flies_winged_on_guard(*this) && ctx.sim)) {
             cmd.guard_prepared = true;
         } else {
-            if (!structure_cold_ || !structure_cold_->order_reservation.held ||
-                structure_cold_->order_reservation.order != cmd.command_id) {
-                const Vector3 place = guard_anchor_place(*target_unit, ctx);
-                reserve_for_order(cmd.command_id, place, ctx.sim);
-                set_path_goal(place, ctx);
+            if (!cmd.goal_prepared) {
+                set_path_goal(guard_place(cmd, target_unit, ctx), ctx);
             }
             if (approach_update(ctx)) {
                 return OrderStep::Hold;
@@ -3111,6 +3239,7 @@ const UnitCommand* Unit::guard_build_to_take_up(const Unit& ward, SimContext& ct
 }
 
 OrderStep Unit::take_up_guard_build(UnitCommand& cmd, const Unit& ward, const UnitCommand& build) {
+    cmd.goal_prepared = false;
     UnitCommand own;
     own.type = CommandType::BuildMobile;
     own.blueprint_id = build.blueprint_id;
@@ -3406,7 +3535,7 @@ OrderStep Unit::guard_factory_queue(UnitCommand& cmd, Unit& target_unit, f64 dt,
     return OrderStep::Hold;
 }
 
-OrderStep Unit::guard_follow(const Unit& target, bool working,
+OrderStep Unit::guard_follow(UnitCommand& cmd, const Unit& target, bool working,
                              const std::optional<Vector3>& winged_goal, SimContext& ctx) {
     auto& registry = ctx.registry;
     if (flies_winged_on_guard(*this) && ctx.sim && !order_step_ended()) {
@@ -3428,11 +3557,14 @@ OrderStep Unit::guard_follow(const Unit& target, bool working,
         return OrderStep::Hold;
     }
     if (!working && !order_step_ended()) {
-        static const CategoryName kEngineer{"ENGINEER"};
-        const f32 follow = has_category(kEngineer) ? 2 * max_build_distance_ : 10.0f;
+        if (guard_takes_place(&target)) {
+            walk_to_guard_place(cmd, &target, ctx);
+            return OrderStep::Hold;
+        }
+        constexpr f32 kFollow = 10.0f;
         const f32 gdx = target.position().x - position().x;
         const f32 gdz = target.position().z - position().z;
-        if (gdx * gdx + gdz * gdz > follow * follow) {
+        if (gdx * gdx + gdz * gdz > kFollow * kFollow) {
             const Vector3 goal =
                 approach_point(*this, target.position(), target.skirt_size_x() * 0.5f,
                                target.skirt_size_z() * 0.5f);

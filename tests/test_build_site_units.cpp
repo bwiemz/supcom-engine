@@ -813,6 +813,30 @@ TEST_CASE("A guard's own build of its ward's building ends with the building, an
     CHECK(s.failed() == 0);
 }
 
+TEST_CASE("A guard that walked to a build it took up gives up the ground it reserved as the build "
+          "ends",
+          "[build][build_site][guard]") {
+    Site s;
+    s.engineer->add_category("ENGINEER");
+    s.engineer->set_position({50.5f, 0.0f, 56.5f});
+    Unit* g = guard_engineer(s, 64.5f, 56.5f, "uel0105");
+    s.build("ueb1101", 50.0f, 52.0f, 1);
+    g->push_command(guard_of(*s.engineer, 2), true);
+
+    tick_until([&] { s.sim.tick(); }, "both build the frame", 300,
+               [&] {
+                   return s.built() && s.engineer->build_target_id() == s.built_id &&
+                          g->build_target_id() == s.built_id;
+               });
+    CHECK(g->order_reservation().held);
+    static_cast<Unit*>(s.sim.entity_registry().find(s.built_id))->set_fraction_complete(1.0f);
+
+    s.sim.tick();
+    REQUIRE(g->command_queue().size() == 1);
+    CHECK(g->command_queue().front().type == CommandType::Guard);
+    CHECK_FALSE(g->order_reservation().held);
+}
+
 TEST_CASE("A mobile build takes up a frame begun on its site without waiting for its arm or "
           "its pause, and with none there waits for both",
           "[build][build_site][arm]") {
