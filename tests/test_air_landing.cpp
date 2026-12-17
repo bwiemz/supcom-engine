@@ -215,6 +215,23 @@ TEST_CASE("An idle aircraft lands a second after its orders run out: it reserves
     CHECK_FALSE(w.sim.occupancy().reserved_any(at));
 }
 
+TEST_CASE("An idle aircraft's place to land is no place another unit stands on", "[air_landing]") {
+    const bool stands = GENERATE(false, true);
+    CAPTURE(stands);
+    World w;
+    Unit& plane = *w.make("plane", 30.0f, 30.0f);
+    if (stands) {
+        Unit* tank = w.make("tank", 30.5f, 30.5f);
+        tank->set_collision_shape(
+            {osc::sim::CollisionShapeType::BOX, 0.0f, 0.5f, 0.0f, 0.5f, 0.5f, 0.5f});
+    }
+    tick_until([&] { w.sim.tick(); }, "the plane comes down", 300,
+               [&] { return plane.idle_landing().descending; });
+    const osc::sim::OccupancyRect& at = plane.idle_landing().reserved;
+    const bool on_tank = at.x0 <= 31 && at.x1 >= 30 && at.z0 <= 31 && at.z1 >= 30;
+    CHECK(on_tank == !stands);
+}
+
 TEST_CASE("Two aircraft idle at one spot land apart: the second keeps off the first's place",
           "[air_landing]") {
     World w;

@@ -5562,7 +5562,8 @@ bool Unit::tick_idle_landing(f64 dt, SimContext& ctx, bool flown) {
         if (gx * gx + gz * gz > start_turn_distance_ * start_turn_distance_) {
             return hold();
         }
-        if (!prepare_move(*this, *ctx.terrain, sim.occupancy(), sim.move_bounds(army()), target)) {
+        if (!prepare_move(*this, *ctx.terrain, sim.occupancy(), sim.move_bounds(army()), target, 0,
+                          nullptr, {true, &sim})) {
             land.idle_since = now; // and looks again later
             set_unit_state("CannotFindPlaceToLand", true);
             return hold();

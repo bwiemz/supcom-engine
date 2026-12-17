@@ -534,7 +534,7 @@ Vector3 Unit::build_place(const Vector3& site, const StructureSite& skirt, SimCo
     if (ctx.sim && ctx.terrain) {
         Vector3 place = site;
         if (prepare_move(*this, *ctx.terrain, ctx.sim->occupancy(), ctx.sim->move_bounds(army()),
-                         place, 1, &grown)) {
+                         place, 1, &grown, {true, ctx.sim})) {
             goal = place;
         }
     }
@@ -554,7 +554,7 @@ Vector3 Unit::reclaim_place(const Entity& target, SimContext& ctx) const {
     const auto z0 = static_cast<f32>(std::lrint(place.z - size_z * 0.5f));
     const MoveExclusion cells{x0, z0, x0 + size_x, z0 + size_z};
     prepare_move(*this, *ctx.terrain, ctx.sim->occupancy(), ctx.sim->move_bounds(army()), place, 1,
-                 &cells);
+                 &cells, {true, ctx.sim});
     return place;
 }
 
@@ -581,7 +581,7 @@ Vector3 Unit::repair_place(const Unit& target, SimContext& ctx) const {
     skirt.z1 += 1;
     Vector3 place = target.position();
     prepare_move(*this, *ctx.terrain, ctx.sim->occupancy(), ctx.sim->move_bounds(army()), place, 1,
-                 &skirt);
+                 &skirt, {true, ctx.sim});
     return place;
 }
 
@@ -597,7 +597,7 @@ Vector3 Unit::capture_place(const Unit& target, SimContext& ctx) const {
     const MoveExclusion skirt = skirt_rect(target);
     Vector3 place = target.position();
     prepare_move(*this, *ctx.terrain, ctx.sim->occupancy(), ctx.sim->move_bounds(army()), place, 1,
-                 &skirt);
+                 &skirt, {true, ctx.sim});
     return place;
 }
 
@@ -625,13 +625,8 @@ Vector3 Unit::guard_anchor_place(const Unit* ward, SimContext& ctx) const {
         }
     }
     if (ctx.sim && ctx.terrain) {
-        const Vector3 wanted = place;
         prepare_move(*this, *ctx.terrain, ctx.sim->occupancy(), ctx.sim->move_bounds(army()), place,
-                     0, &skirt);
-        // Moho's PrepareMove gives a place of its ring the height 0
-        if (place.x != wanted.x || place.z != wanted.z) {
-            place.y = 0.0f;
-        }
+                     0, &skirt, {true, ctx.sim});
     }
     return place;
 }
@@ -678,7 +673,7 @@ void Unit::set_guard_goal(UnitCommand& cmd, const Unit* guarded, SimContext& ctx
     if (ctx.sim && ctx.terrain) {
         const MoveExclusion skirt = ward ? skirt_rect(*ward) : MoveExclusion{};
         if (!prepare_move(*this, *ctx.terrain, ctx.sim->occupancy(), ctx.sim->move_bounds(army()),
-                          goal, 0, &skirt)) {
+                          goal, 0, &skirt, {true, ctx.sim})) {
             const OccupancyRect in = ctx.sim->move_bounds(army(), false);
             goal.x = std::clamp(goal.x, static_cast<f32>(in.x0), static_cast<f32>(in.x1));
             goal.z = std::clamp(goal.z, static_cast<f32>(in.z0), static_cast<f32>(in.z1));
@@ -4556,7 +4551,7 @@ OrderStep Unit::order_sacrifice(UnitCommand& cmd, SimContext& ctx) {
                 go_to->skirt_offset_z());
             const MoveExclusion skirt{site.x0, site.z0, site.x1, site.z1};
             if (prepare_move(*this, *ctx.terrain, ctx.sim->occupancy(),
-                             ctx.sim->move_bounds(army()), place, 1, &skirt)) {
+                             ctx.sim->move_bounds(army()), place, 1, &skirt, {true, ctx.sim})) {
                 goal = place;
             }
         }
