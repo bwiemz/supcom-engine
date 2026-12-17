@@ -26,6 +26,15 @@ Vector3 forward_of(const Quaternion& q) {
     return quat_rotate(q, Vector3{0.0f, 0.0f, 1.0f});
 }
 
+Vector3 normalized_moho(const Vector3& v) {
+    const f32 length = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+    if (!(length > 0.0f)) {
+        return {};
+    }
+    const f32 inv = 1.0f / length;
+    return {v.x * inv, v.y * inv, v.z * inv};
+}
+
 Quaternion coords_orient(const Vector3& dir) {
     f32 fx = dir.x, fy = dir.y, fz = dir.z;
     const f32 flen = std::sqrt(fx * fx + fy * fy + fz * fz);
@@ -242,11 +251,12 @@ f32 air_move_damping(f32 control, f32 top, f32 k_move, f32 k_move_damping) {
 namespace {
 
 f32 dot(const Vector3& a, const Vector3& b) {
-    return a.x * b.x + a.y * b.y + a.z * b.z;
+    return (a.y * b.y + a.z * b.z) + a.x * b.x;
 }
 
 Vector3 quarter_turn(const Vector3& v) {
-    return {v.z, v.y, -v.x};
+    constexpr f32 kHalfRoot2 = 0.70710677f;
+    return mult_quad_vec({0.0f, kHalfRoot2, 0.0f, kHalfRoot2}, v);
 }
 
 Quaternion conjugate(const Quaternion& q) {
@@ -255,15 +265,25 @@ Quaternion conjugate(const Quaternion& q) {
 
 } // namespace
 
+f32 winged_thrust(const Vector3& nose, const Vector3& wanted, f32 limited, f32 start_turn,
+                  bool guarding) {
+    const f32 aligned = std::max(dot(wanted, nose), 0.5f);
+    if (guarding && start_turn > limited) {
+        return std::min(aligned, std::max(limited / start_turn, 0.5f));
+    }
+    return aligned;
+}
+
 AirAxes winged_axes(const Vector3& nose, const Vector3& selected, f32 limited, f32 start_turn,
                     f32 turn_speed, f32 bank_factor, f32 elevation_scale, bool normal_turn) {
     constexpr f32 kPi = 3.1415927f;
     constexpr f32 kTwoPi = 6.2831855f;
     const bool near = start_turn > limited;
-    Vector3 planar{selected.x, 0.0f, selected.z};
-    normalize(planar);
-    const f32 sign = dot(quarter_turn(nose), selected) >= 0.0f ? 1.0f : -1.0f;
-    f32 delta = osc::dmath::atan2(planar.x, planar.z) - osc::dmath::atan2(nose.x, nose.z);
+    const Vector3 planar = normalized_moho({selected.x, 0.0f, selected.z});
+    const f32 sign = 0.0f > dot(quarter_turn(nose), selected) ? -1.0f : 1.0f;
+    const f32 goal = osc::dmath::atan2(planar.x, planar.z);
+    auto delta = static_cast<f32>(
+        goal - osc::dmath::atan2(static_cast<double>(nose.x), static_cast<double>(nose.z)));
     if (delta > kPi) {
         delta -= kTwoPi;
     } else if (delta < -kPi) {
@@ -271,28 +291,32 @@ AirAxes winged_axes(const Vector3& nose, const Vector3& selected, f32 limited, f
     }
     const f32 max_delta = turn_speed * 0.1f;
     delta = std::clamp(delta, -max_delta, max_delta);
-    const f32 turn = delta * 10.0f;
-    const f32 c = osc::dmath::cos(turn);
-    const f32 s = osc::dmath::sin(turn);
-    Vector3 turned{nose.x * c + nose.z * s, selected.y, nose.z * c - nose.x * s};
-    normalize(turned);
+    const f32 half = (delta * 10.0f) * 0.5f;
+    const f32 s = osc::dmath::sin(half);
+    Vector3 turned = mult_quad_vec({s * 0.0f, s, s * 0.0f, osc::dmath::cos(half)}, nose);
+    turned.y = selected.y;
+    wm3_normalize(turned);
     const f32 turn_scale = std::min(limited / start_turn, near ? 0.5f : 1.0f);
     f32 align = dot(planar, nose);
     if (normal_turn) {
-        const f32 sq = align * align;
-        align = sq * sq * sq * sq;
+        const f32 fourth = (align * align) * (align * align);
+        align = fourth * fourth;
         bank_factor *= 10.0f;
     }
     align = std::max(align, 0.0f);
-    const f32 bias = elevation_scale * (1.0f - align) * bank_factor * turn_scale * sign;
-    const f32 back = turned.y * turn_scale;
-    const Vector3 wing = quarter_turn(turned);
     AirAxes out;
-    out.up = {bias * wing.x - planar.x * back, wing.y * bias + 1.0f - planar.y * back,
-              bias * wing.z - planar.z * back};
-    normalize(out.up);
     out.nose = turned;
     out.wing_blend = 1.0f - align;
+    const f32 bias = elevation_scale * out.wing_blend * bank_factor * turn_scale * sign;
+    const f32 back = turned.y * turn_scale;
+    const Vector3 wing = quarter_turn(turned);
+    const Vector3 up{bias * wing.x - planar.x * back, wing.y * bias + 1.0f - planar.y * back,
+                     bias * wing.z - planar.z * back};
+    const f32 length = std::sqrt((up.z * up.z + up.y * up.y) + up.x * up.x);
+    if (length > 0.0f) {
+        const f32 inv = 1.0f / length;
+        out.up = {up.x * inv, up.y * inv, up.z * inv};
+    }
     return out;
 }
 
