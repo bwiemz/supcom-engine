@@ -349,7 +349,12 @@ TEST_CASE("A directional animation runs backward while its unit backs up", "[pos
     anim.tick(0.5f);
     REQUIRE_THAT(anim.animation_fraction(), WithinAbs(0.5, 1e-6));
 
-    unit.note_drive(-1.0f, -1.0f, 2.0f, Unit::MotionTurn::Straight);
+    const auto move_to = [&](f32 z) {
+        unit.set_position({0, 0, z});
+        unit.advance_coords();
+    };
+    unit.advance_coords();
+    move_to(-0.1f);
     anim.tick(0.25f); // backing up, but not directional: forward
     CHECK_THAT(anim.animation_fraction(), WithinAbs(0.75, 1e-6));
 
@@ -357,9 +362,15 @@ TEST_CASE("A directional animation runs backward while its unit backs up", "[pos
     anim.tick(0.25f); // now backward
     CHECK_THAT(anim.animation_fraction(), WithinAbs(0.5, 1e-6));
 
-    unit.note_drive(1.0f, 1.0f, 2.0f, Unit::MotionTurn::Straight);
+    move_to(0.1f);
     anim.tick(0.25f); // moving ahead again: forward
     CHECK_THAT(anim.animation_fraction(), WithinAbs(0.75, 1e-6));
+
+    unit.set_orientation(euler_to_quat(3.1415927f, 0, 0)); // ahead on the map is behind it now
+    unit.advance_coords();
+    move_to(0.3f);
+    anim.tick(0.25f);
+    CHECK_THAT(anim.animation_fraction(), WithinAbs(0.5, 1e-6));
 }
 
 TEST_CASE("A motion-scaled animation plays at its unit's speed over its MaxSpeed", "[pose]") {
@@ -372,8 +383,7 @@ TEST_CASE("A motion-scaled animation plays at its unit's speed over its MaxSpeed
     anim.set_motion_scaled(true);
     anim.play_anim("/slide.sca", true, &cache);
 
-    // The speed is the last tick's (Moho's animator reads the committed
-    // transforms).
+    // No motor: its speed is how far it was moved in the last tick.
     unit.advance_coords();
     unit.set_position({0.1f, 0, 0}); // a quarter of MaxSpeed
     unit.advance_coords();
@@ -393,6 +403,27 @@ TEST_CASE("A motion-scaled animation plays at its unit's speed over its MaxSpeed
     unit.advance_coords();
     anim.tick(0.1f);
     CHECK_THAT(anim.animation_fraction(), WithinAbs(0.15, 1e-6));
+}
+
+TEST_CASE("A walk is advanced by Moho's order of arithmetic", "[pose]") {
+    // Speed / MaxSpeed * 10 * rate * 0.1: a Cybran commander's numbers. By another order the clip
+    // comes round to exactly 0.
+    AnimCache cache(nullptr);
+    cache.inject("/slide.sca", root_slide());
+    Unit unit;
+    unit.set_max_speed(1.7f);
+    AnimManipulator anim;
+    anim.set_owner(&unit);
+    anim.set_motion_scaled(true);
+    anim.play_anim("/slide.sca", true, &cache);
+    anim.set_rate(1.7f);
+    unit.advance_coords();
+    for (int tick = 1; tick <= 20; ++tick) {
+        unit.set_position({tick % 2 == 1 ? 0.1f : 0.0f, 0, 0});
+        unit.advance_coords();
+        anim.tick(0.1f);
+    }
+    CHECK(anim.animation_fraction() == 2.38418579e-07f);
 }
 
 TEST_CASE("A yaw-only aim controller is on target by its heading, whatever its pitch",

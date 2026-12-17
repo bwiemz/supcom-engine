@@ -293,9 +293,9 @@ void AnimManipulator::tick(f32 dt) {
     const f32 prev_time = time_;
     const f32 prev_blend = blend_remaining_;
     if (sca_data_) {
-        f32 rate = directional_ && owner() && owner()->ground_speed() < 0 ? -rate_ : rate_;
+        f32 rate = directional_ && owner() && owner()->moves_backward() ? -rate_ : rate_;
         if (motion_scaled_ && owner()) {
-            rate *= owner()->anim_motion_scale(dt);
+            rate *= owner()->anim_motion_scale();
         }
         time_ += rate * dt;
         time_ = looping_ ? wrap_time(time_, duration_) : clamp_time(time_, duration_);
