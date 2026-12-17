@@ -825,6 +825,9 @@ public:
         build_repairs_ = false;
     }
     bool is_building() const { return static_cast<bool>(build_target_id_); }
+    /// A factory's or an upgrade's build between one that failed and the next try: Moho's task
+    /// keeps its unit state and work progress.
+    bool awaits_rebuild() const { return build_command_id_ != 0 && !build_target_id_; }
     /// Its build is help to an unfinished unit, which Moho's CUnitRepairTask
     /// runs: Repairing, not Building.
     bool build_repairs() const { return build_target_id_ && build_repairs_; }
@@ -1281,6 +1284,9 @@ public:
     bool progress_build(f64 dt, EntityRegistry& registry, lua_State* L,
                         map::PathfindingGrid* grid = nullptr, f32 efficiency = 1.0f,
                         bool* built = nullptr);
+    /// Moho's CBuildTaskHelper::IsGood: what it builds is there, and alive. A repair task asks
+    /// only whether it is there.
+    bool build_target_good(const EntityRegistry& registry) const;
     void finish_build(EntityRegistry& registry, lua_State* L, bool success,
                       map::PathfindingGrid* grid = nullptr);
     /// A build that ends unfinished, as its task ends in Moho (faf-re
@@ -2900,6 +2906,9 @@ private:
     /// Moho's CUnitMotion::TransitionBetweenLayers: one tick of the blend.
     void transition_between_layers();
     void take_step(f64 dt, SimContext& ctx, bool known_stationary = false);
+    void take_dead_step(f64 dt, SimContext& ctx);
+    OrderStep retry_build(u32 order_id, EntityRegistry& registry, lua_State* L);
+    void drop_rebuild();
     bool tick_silo(f64 dt, SimContext& ctx) {
         if (is_being_built_ || (!silo_ && !auto_mode_)) return false;
         return tick_silo_impl(dt, ctx);

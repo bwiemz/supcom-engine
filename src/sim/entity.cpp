@@ -5,7 +5,9 @@
 #include "sim/pose.hpp"
 #include "sim/prop.hpp"
 #include "sim/sim_state.hpp"
+#include "sim/unit.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 
@@ -33,6 +35,18 @@ Entity::~Entity() {
     if (sim_ && !sim_->destroying()) {
         sim_->on_entity_unlinking(*this);
     }
+}
+
+void Entity::adjust_health(f32 delta) {
+    if (delta == 0.0f) {
+        return;
+    }
+    const bool no_damage = sim_ && sim_->con_vars().no_damage;
+    const bool dead = is_unit() && static_cast<const Unit&>(*this).is_dying();
+    if ((no_damage && delta < 0.0f) || (dead && delta > 0.0f)) {
+        return;
+    }
+    set_health(std::min(health_ + delta, max_health_));
 }
 
 void Entity::set_registry(EntityRegistry* r) {

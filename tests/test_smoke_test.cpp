@@ -460,7 +460,9 @@ TEST_CASE("A factory starts its next unit the tick after one is built, or 9 tick
     CHECK(ticks == starts);
 }
 
-TEST_CASE("A repeating factory drops a build that fails", "[session][rules]") {
+TEST_CASE(
+    "A repeating factory whose frame is destroyed keeps its orders, Building, and begins it anew",
+    "[session][rules]") {
     BuildRuleHarness h;
     REQUIRE(h.state.do_string("local factory = CreateUnit('test_factory', 1, 0, 0, 0)\n"
                               "IssueBuildFactory({factory}, 'test_tank', 1)\n"
@@ -471,12 +473,18 @@ TEST_CASE("A repeating factory drops a build that fails", "[session][rules]") {
     h.sim.tick();
     REQUIRE(f->is_building());
 
-    // The tank on the factory's floor is destroyed: its order goes, and the
-    // factory moves on to the next.
     h.sim.entity_registry().find(f->build_target_id())->mark_destroyed();
     h.sim.tick();
-    CHECK(factory_orders(*f) == "test_experimental");
-    CHECK(f->is_building());
+    CHECK(factory_orders(*f) == "test_tank test_experimental");
+    CHECK_FALSE(f->is_building());
+    lua_rawgeti(h.state.raw(), LUA_REGISTRYINDEX, f->lua_table_ref());
+    lua_setglobal(h.state.raw(), "__osc_factory");
+    CHECK(h.state.do_string("if not moho.unit_methods.IsUnitState(__osc_factory, 'Building') then"
+                            " error('idle') end"));
+    const int ticks = tick_until([&] { h.sim.tick(); }, "the tank is begun anew", 50,
+                                 [&] { return f->is_building(); });
+    CHECK(ticks == 9);
+    CHECK(factory_orders(*f) == "test_tank test_experimental");
 }
 
 TEST_CASE("A raised factory order builds its count as one order, then goes", "[session][rules]") {
@@ -588,22 +596,23 @@ TEST_CASE("A factory's build under way ends unfinished a beat after its order go
     }
 }
 
-TEST_CASE("A raised factory order whose build fails goes whole", "[session][rules]") {
+TEST_CASE("A raised factory order whose frame is destroyed still makes its count",
+          "[session][rules]") {
     BuildRuleHarness h;
     REQUIRE(h.state.do_string("local factory = CreateUnit('test_factory', 1, 0, 0, 0)\n"
                               "IssueBuildFactory({factory}, 'test_tank', 1)\n"
                               "IssueBuildFactory({factory}, 'test_experimental', 1)\n"));
     osc::sim::Unit* f = find_factory(h);
     REQUIRE(f);
-    f->set_repeat_queue(true);
     f->increase_build_count(1, 2);
     h.sim.tick();
     REQUIRE(f->is_building());
-    // The tank on the factory's floor is destroyed: the order goes, its two
-    // still to make with it (Moho's dispatch removes a failed command).
     h.sim.entity_registry().find(f->build_target_id())->mark_destroyed();
     h.sim.tick();
-    CHECK(factory_orders(*f) == "test_experimental");
+    CHECK(factory_orders(*f) == "test_tank test_tank test_tank test_experimental");
+    tick_until([&] { h.sim.tick(); }, "the three tanks are built", 300,
+               [&] { return factory_orders(*f) == "test_experimental"; });
+    CHECK(finished_units(h) == 3);
 }
 
 TEST_CASE("A factory guarding a factory sends the order it takes round as the guarded one repeats",

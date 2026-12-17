@@ -262,6 +262,7 @@ static int unit_IsUnitState(lua_State* L) {
     if (u) {
         if (std::strcmp(state, "Building") == 0) {
             result = (u->is_building() && !u->build_repairs()) ||
+                     (u->awaits_rebuild() && !u->upgrades()) ||
                      (!u->command_queue().empty() &&
                       u->command_queue().front().type == sim::CommandType::BuildMobile &&
                       u->command_queue().front().building);

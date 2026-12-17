@@ -324,6 +324,8 @@ public:
         health_ = clamped;
         if (registry_ && is_prop()) notify_prop_changed();
     }
+    /// Moho's Entity::AdjustHealth: the NoDamage sim variable refuses a loss, a dead unit a gain.
+    void adjust_health(f32 delta);
 
     f32 max_health() const { return max_health_; }
     void set_max_health(f32 h) {

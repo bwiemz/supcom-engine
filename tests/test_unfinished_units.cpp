@@ -25,6 +25,7 @@ extern "C" {
 #include <lua.h>
 }
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -163,22 +164,59 @@ TEST_CASE("A living unit regenerates from any health and a dying one does not", 
     CHECK(u->health() == (dying ? health : health + 1.0f));
 }
 
-TEST_CASE("An unfinished unit no one builds decays from its second tick to OnDecayed",
+TEST_CASE("An unfinished unit no one builds decays from its second tick to OnDecayed, living or "
+          "dead, on its own or attached",
           "[sim][build]") {
+    struct Case {
+        const char* what;
+        osc::f32 health;
+        bool dead;
+    };
+    const Case c = GENERATE(Case{"living", 0.8f, false}, Case{"killed at no health", 0.0f, true},
+                            Case{"killed with health left", 0.8f, true});
+    const bool attached = GENERATE(false, true);
+    CAPTURE(c.what, attached);
     LuaGuard g;
     SimState sim(g.L, nullptr);
     flat(sim);
     sim.add_army("ARMY_1", "ARMY_1");
-    Unit* u = unfinished(sim, g.L, 0.8f);
+    Unit* u = unfinished(sim, g.L, c.health);
+    u->set_fraction_complete(0.5f);
+    if (attached) {
+        u->set_parent(walker(sim, 10.0f, 10.0f)->entity_id(), -1);
+    }
+    if (c.dead) {
+        u->begin_dying();
+    }
     sim.tick();
-    CHECK(u->health() == 0.8f);
-    sim.tick();
-    CHECK(u->health() == Catch::Approx(0.3f));
-    CHECK(u->fraction_complete() == Catch::Approx(0.003f));
+    CHECK(u->health() == c.health);
+    CHECK(u->fraction_complete() == 0.5f);
     CHECK(decayed(g.L) == 0);
     sim.tick();
+    const osc::f32 left = std::max(c.health - 0.5f, 0.0f);
+    CHECK(u->health() == Catch::Approx(left));
+    CHECK(u->fraction_complete() == Catch::Approx(0.495f));
+    CHECK(decayed(g.L) == (left == 0.0f ? 1 : 0));
+    sim.tick();
     CHECK(u->health() == 0.0f);
-    CHECK(decayed(g.L) == 1);
+    CHECK(u->fraction_complete() == Catch::Approx(0.49f));
+    CHECK(decayed(g.L) == (left == 0.0f ? 2 : 1));
+}
+
+TEST_CASE("Under NoDamage an unfinished unit no one builds loses its progress and no health",
+          "[sim][build]") {
+    const bool no_damage = GENERATE(false, true);
+    CAPTURE(no_damage);
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    sim.add_army("ARMY_1", "ARMY_1");
+    sim.con_vars().no_damage = no_damage;
+    Unit* u = unfinished(sim, g.L, 50.0f);
+    sim.tick();
+    sim.tick();
+    CHECK(u->fraction_complete() == Catch::Approx(0.495f));
+    CHECK(u->health() == Catch::Approx(no_damage ? 50.0f : 49.5f));
 }
 
 TEST_CASE("A repairer on an unfinished unit keeps it from decaying, paused too", "[sim][build]") {
