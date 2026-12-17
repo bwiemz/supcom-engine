@@ -747,7 +747,7 @@ void Navigator::spline_generate(const Unit& unit, const Vector3& to, path::PathT
 
 path::Spline Navigator::compute_spline_readonly(const Unit& unit, const Vector3& to,
                                                 path::PathType type, bool carry_on) const {
-    path::Spline out = carry_on ? spline_ : path::Spline{};
+    path::Spline out = spline_;
     NavigatorSplineCtx ctx;
     path::SplineWorld world;
     make_spline_world(ctx, world, sim_, unit, true);
@@ -883,7 +883,8 @@ void Navigator::drive_spline(Unit& unit, f32 max_speed, f64 dt, const map::Terra
         const Unit* rp = unit.raised_platform();
         const EntityId rp_id = rp ? rp->entity_id() : EntityId{};
         const Vector3* dest = steer_destination();
-        if (rp_id == pre->drive_platform && pre->drive_through_target == through_target_ &&
+        if (pre->snapshot_snaps_to_ground == unit.snaps_to_ground() &&
+            rp_id == pre->drive_platform && pre->drive_through_target == through_target_ &&
             pre->drive_has_steer_dest == (dest != nullptr) &&
             (!dest || same_v(*dest, pre->drive_steer_dest)) &&
             same_v(unit.pending_position(), pre->snapshot_pending_pos) &&
