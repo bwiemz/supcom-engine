@@ -7,7 +7,8 @@
 // repairs it; then both generators are destroyed.
 // 1. The engineer's Guard ends with its generator; the support commander's
 //    stays, and its repair stops.
-// 2. The support commander goes to where its generator stood.
+// 2. The support commander walks up to its generator, and keeps its place there
+//    once it is gone.
 // A support commander and an engineer guard a T1 land factory building tanks.
 // 3. The engineer builds with it; the support commander never does (Moho's
 //    guard task binds no structure a REBUILDER guards).
@@ -79,7 +80,9 @@ void test_rebuilder_guard(TestContext& ctx) {
         IssueGuard({__osc_rb_eng2}, __osc_rb_factory)
         __osc_rb_site = __osc_rb_pgen:GetPosition()
     )");
-    for (int i = 0; i < 60; ++i) ctx.sim.tick();
+    for (int i = 0; i < 100; ++i) {
+        ctx.sim.tick();
+    }
     run_lua(ctx, "__osc_rb_pgen:SetHealth(nil, __osc_rb_pgen:GetMaxHealth() * 0.5)");
     tick_until(ctx, "setup: the support commander repairs its damaged generator", 60,
                [&] { return unit(scu_id) && unit(scu_id)->is_repairing(); });
@@ -118,9 +121,10 @@ void test_rebuilder_guard(TestContext& ctx) {
     }
     const sim::Unit* scu = unit(scu_id);
     const f32 off = scu ? std::hypot(scu->position().x - sx, scu->position().z - sz) : 1e9f;
-    t.check(scu && guards(scu_id) && off_before > 3.0f && off < 3.0f,
-            fmt::format("Test 2: it goes to where its generator stood ({:.1f} off, from {:.1f})",
-                        off, off_before));
+    t.check(scu && guards(scu_id) && off_before < 4.0f && std::abs(off - off_before) < 0.5f,
+            fmt::format("Test 2: it walks up to its generator ({:.1f} off, from 12), and keeps its "
+                        "place once that is gone ({:.1f} off)",
+                        off_before, off));
 
     lua_check("Test 3: the engineer builds with the factory; the support commander never does",
               R"(

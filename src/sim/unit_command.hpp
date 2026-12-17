@@ -372,7 +372,8 @@ struct UnitCommand {
     Vector3 leash_anchor_pos;
     /// A factory-issued move that was the unit's last order as it started:
     /// the goal it settled on, and the target it settled it for (runtime
-    /// state; see Unit::begin_order).
+    /// state; see Unit::begin_order). A Guard's: its place by what it guards
+    /// (Unit::guard_place), kept once its reservation is freed.
     bool goal_prepared = false;
     Vector3 prepared_goal;
     Vector3 prepared_for;
