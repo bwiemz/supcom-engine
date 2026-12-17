@@ -8,6 +8,7 @@
 #include "sim/manipulator.hpp"
 #include "sim/sim_random.hpp"
 #include "sim/unit.hpp"
+#include "sim/weapon.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -303,17 +304,28 @@ TEST_CASE("A turret on a slope aims and lobs at a target on level ground", "[gro
     const Vector3 target{100.0f, kBase, 90.0f};
     aim.set_target(target, 0.01f);
     for (int t = 0; t < 30; ++t) {
+        aim.note_pose();
         tank->tick_manipulators(0.1f, nullptr);
     }
     CHECK(aim.on_target());
     const Vector3 from = tank->bone_world_position(1);
     const Vector3 to{target.x - from.x, target.y - from.y, target.z - from.z};
     const f32 len = std::sqrt(to.x * to.x + to.y * to.y + to.z * to.z);
-    check_vec(tank->bone_world_forward(1), to.x / len, to.y / len, to.z / len);
+    // Moho's fast arc cosine is this near above the arc's centre.
+    const Vector3 barrel_way = tank->bone_world_forward(1);
+    CHECK(barrel_way.x == Approx(to.x / len).margin(1e-4));
+    CHECK(barrel_way.y == Approx(to.y / len).margin(1e-4));
+    CHECK(barrel_way.z == Approx(to.z / len).margin(1e-4));
 
-    const f32 elevation = 0.3f;
-    aim.set_elevation(elevation);
+    tank->add_weapon(std::make_unique<osc::sim::Weapon>());
+    osc::sim::Weapon& gun = *tank->get_weapon(0);
+    gun.muzzle_velocity = 20.0f;
+    gun.projectile_physics = osc::sim::Weapon::ProjectilePhysics{};
+    gun.set_target_ground(target);
+    aim.set_weapon(0, "Gun");
+    aim.set_weapon_target(0.01f);
     for (int t = 0; t < 30; ++t) {
+        aim.note_pose();
         tank->tick_manipulators(0.1f, nullptr);
     }
     CHECK(aim.on_target());
@@ -321,6 +333,8 @@ TEST_CASE("A turret on a slope aims and lobs at a target on level ground", "[gro
     const f32 dx = target.x - at.x;
     const f32 dz = target.z - at.z;
     const f32 flat = std::sqrt(dx * dx + dz * dz);
+    const f32 elevation = gun.firing_pitch(flat, target.y - at.y, 20.0f).value_or(0.0f);
+    CHECK(elevation > 0.1f);
     const Vector3 lob = tank->bone_world_forward(1);
     CHECK(lob.x == Approx(dx / flat * std::cos(elevation)).margin(1e-3));
     CHECK(lob.y == Approx(std::sin(elevation)).margin(1e-3));

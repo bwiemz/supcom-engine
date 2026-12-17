@@ -93,6 +93,14 @@ Projectile* add_shot(EntityRegistry& reg, const Vector3& at, const Vector3& velo
     return static_cast<Projectile*>(reg.find(reg.register_entity(std::move(p))));
 }
 
+Projectile* add_flying(EntityRegistry& reg, const Vector3& at, const Vector3& move) {
+    Projectile* p = add_shot(reg, {at.x - move.x, at.y - move.y, at.z - move.z}, {});
+    p->place_now();
+    p->set_position(at);
+    p->advance_coords();
+    return p;
+}
+
 void fly(EntityRegistry& reg, Projectile& p) {
     p.update(0.1, reg, nullptr);
     reg.advance_coords();
@@ -497,20 +505,24 @@ TEST_CASE("a shield stops shots where they cross it, going out as coming in, as 
 TEST_CASE("a shot leaves along its muzzle unless its weapon fires along its solution",
           "[collision]") {
     // Moho's CreateProjectile: the launch is the muzzle bone's facing as the
-    // aim controller posed it; UseFiringSolutionInsteadOfAimBone uses the aim.
+    // aim controller posed it; UseFiringSolutionInsteadOfAimBone uses the aim, if it has one.
     EntityRegistry reg;
     const EntityId owner_id = add_unit(reg, {0, 0, 0}, box(1, 1, 1));
     auto& owner = static_cast<Unit&>(*reg.find(owner_id));
     osc::sim::Weapon w;
     w.muzzle_velocity = 30;
     w.max_range = 24;
-    // No target: its solution is along its facing (+z); its muzzle faces +x.
     const Quaternion muzzle = osc::sim::coords_orient_moho({1, 0, 0});
     const Projectile* along = w.launch(owner, {0, 0, 0}, nullptr, reg, nullptr, false, muzzle);
     REQUIRE(along);
     CHECK(along->velocity.x == Approx(30.0f));
     CHECK(along->velocity.z == Approx(0.0f).margin(1e-4));
     w.use_firing_solution = true;
+    const Projectile* unsolved = w.launch(owner, {0, 0, 0}, nullptr, reg, nullptr, false, muzzle);
+    REQUIRE(unsolved);
+    CHECK(unsolved->velocity.x == Approx(30.0f));
+    CHECK(unsolved->velocity.z == Approx(0.0f).margin(1e-4));
+    w.aiming_at = {0, 0, 1};
     const Projectile* solved = w.launch(owner, {0, 0, 0}, nullptr, reg, nullptr, false, muzzle);
     REQUIRE(solved);
     CHECK(solved->velocity.x == Approx(0.0f).margin(1e-4));
@@ -772,8 +784,6 @@ TEST_CASE("a shot's speed is MuzzleVelocity, randomised and slowed close in", "[
     CHECK(mean == Approx(30.0).epsilon(0.01));
     CHECK(std::sqrt(sum2 / kShots - mean * mean) == Approx(3.0).epsilon(0.08));
 
-    // 10 away within a ReduceDistance of 40: half the speed, and the
-    // barrel's arc is the slowed shell's.
     w.muzzle_velocity_random = 0;
     w.max_range = 10;
     w.muzzle_velocity_reduce_distance = 40;
@@ -781,10 +791,23 @@ TEST_CASE("a shot's speed is MuzzleVelocity, randomised and slowed close in", "[
     REQUIRE(close);
     CHECK(close->velocity.z == Approx(15.0f));
     CHECK(w.muzzle_speed_at(10.0f, nullptr) == Approx(15.0f));
-    w.ballistic_arc = osc::sim::Weapon::Arc::Low;
-    const f32 elevation = w.launch_elevation(10.0f, 0.0f);
-    // Level ground: sin(2 theta) = g d / v^2 at v = 15.
-    CHECK(std::sin(2.0f * elevation) == Approx(Projectile::GRAVITY * 10.0f / 225.0f).epsilon(1e-3));
+}
+
+TEST_CASE("a lob's angle is the low or the high arc's, and none out of reach", "[collision]") {
+    using Arc = osc::sim::Weapon::Arc;
+    osc::sim::Weapon w;
+    for (const Arc arc : {Arc::None, Arc::Low, Arc::High}) {
+        INFO("arc " << static_cast<int>(arc));
+        w.ballistic_arc = arc;
+        const std::optional<f32> pitch = w.firing_pitch(10.0f, 0.0f, 15.0f);
+        REQUIRE(pitch);
+        CHECK(std::sin(2.0f * *pitch) ==
+              Approx(Projectile::GRAVITY * 10.0f / 225.0f).epsilon(1e-3));
+        CHECK((*pitch > 0.7853981f) == (arc == Arc::High));
+        CHECK_FALSE(w.firing_pitch(50.0f, 0.0f, 15.0f));
+        CHECK_FALSE(w.firing_pitch(0.0f, 5.0f, 15.0f));
+        CHECK_FALSE(w.firing_pitch(10.0f, 0.0f, 0.0f));
+    }
 }
 
 TEST_CASE("a shot falls at Moho's gravity unless its blueprint says UseGravity = false",
@@ -850,7 +873,7 @@ struct Turret {
     EntityRegistry reg;
     Unit* owner = nullptr;
     osc::sim::AimManipulator* aim = nullptr;
-    osc::sim::Weapon gun;
+    osc::sim::Weapon* gun = nullptr;
 
     explicit Turret(f32 muzzle_velocity) {
         REQUIRE(lua.do_string("__blueprints = {['/shell'] = {Physics = {}}}").ok());
@@ -875,22 +898,24 @@ struct Turret {
         aim->set_yaw_bone(0);
         aim->set_pitch_bone(1);
         aim->set_firing_arc(-180.0f, 180.0f, 180.0f, -90.0f, 90.0f, 180.0f);
-        gun.label = "Gun";
-        gun.muzzle_bone_name = "barrel";
-        gun.max_range = 40;
-        gun.damage = 10;
-        gun.firing_tolerance = 1;
-        gun.always_recheck_target = false;
-        gun.muzzle_velocity = muzzle_velocity;
-        gun.projectile_bp_id = "/shell";
-        gun.projectile_physics = osc::sim::Weapon::ProjectilePhysics{};
+        owner->add_weapon(std::make_unique<osc::sim::Weapon>());
+        gun = owner->get_weapon(0);
+        gun->label = "Gun";
+        gun->muzzle_bone_name = "barrel";
+        gun->max_range = 40;
+        gun->damage = 10;
+        gun->firing_tolerance = 1;
+        gun->always_recheck_target = false;
+        gun->muzzle_velocity = muzzle_velocity;
+        gun->projectile_bp_id = "/shell";
+        gun->projectile_physics = osc::sim::Weapon::ProjectilePhysics{};
     }
 
     Projectile* fire_at(const Vector3& at, int ticks) {
-        gun.set_target_ground(at);
+        gun->set_target_ground(at);
         for (int tick = 0; tick < ticks; ++tick) {
-            gun.update(*owner, reg, lua.raw());
-            if (gun.fire_clock > 0) {
+            gun->update(*owner, reg, lua.raw());
+            if (gun->fire_clock > 0) {
                 break;
             }
             owner->tick_manipulators(0.1f, nullptr);
@@ -929,12 +954,220 @@ TEST_CASE("a straight weapon's turret pitches up to lob its falling shots", "[co
     CHECK(landed == Approx(30.0f).margin(0.05f));
 }
 
-TEST_CASE("a straight weapon's turret holds, off target, where no arc reaches", "[collision]") {
-    Turret t(15);
-    CHECK(t.fire_at({0, 25, 30}, 30) == nullptr);
-    CHECK_FALSE(t.aim->on_target());
-    CHECK(t.aim->pitch() == 0.0f);
-    CHECK(t.fire_at({0, 0, 20}, 30) != nullptr);
+TEST_CASE("a shot that doesn't fall is aimed and flies straight, whatever its BallisticArc",
+          "[collision]") {
+    using Arc = osc::sim::Weapon::Arc;
+    for (const Arc arc : {Arc::Low, Arc::High}) {
+        INFO("arc " << static_cast<int>(arc));
+        Turret t(20);
+        REQUIRE(t.lua.do_string("__blueprints['/bolt'] = {Physics = {UseGravity = false}}").ok());
+        t.gun->projectile_bp_id = "/bolt";
+        t.gun->projectile_physics->use_gravity = false;
+        t.gun->ballistic_arc = arc;
+        const Projectile* shot = t.fire_at({0, 1.5f, 30}, 30);
+        REQUIRE(shot);
+        CHECK(t.aim->pitch() == Approx(std::atan2(1.0f, 29.5f)).margin(1e-4));
+        CHECK(shot->ballistic_accel == 0.0f);
+    }
+}
+
+TEST_CASE("a lob is aimed at the speed for where its target is, not for where it is led to",
+          "[collision]") {
+    EntityRegistry reg;
+    const auto& owner = static_cast<const Unit&>(*reg.find(add_unit(reg, {0, 0, 0}, box(1, 1, 1))));
+    auto& target = static_cast<Unit&>(*reg.find(add_unit(reg, {0, 0, 20}, box(1, 1, 1), 1)));
+    osc::sim::Weapon w;
+    w.muzzle_velocity = 15;
+    w.muzzle_velocity_reduce_distance = 40;
+    w.projectile_physics = osc::sim::Weapon::ProjectilePhysics{};
+    const Vector3 muzzle{0, target.target_point(-1).y, 0};
+    const Vector3 ahead{0, 0, 1};
+
+    target.set_velocity({0, 0, 1});
+    const f32 led = w.aim_point(target, owner, muzzle, ahead).z;
+    CHECK(led > 22.0f);
+    const Vector3 way = w.aim_direction(owner, &target, muzzle, ahead);
+    const f32 v2 = 225.0f * 20.1f / 40.0f;
+    CHECK(std::sin(2.0f * std::asin(way.y)) ==
+          Approx(Projectile::GRAVITY * led / v2).epsilon(1e-3));
+
+    target.set_velocity({0, 0, 4});
+    CHECK_FALSE(osc::sim::has_direction(w.aim_direction(owner, &target, muzzle, ahead)));
+}
+
+TEST_CASE("a shot's speed goes by how far its target is, not by how far it is led", "[collision]") {
+    EntityRegistry reg;
+    auto& owner = static_cast<Unit&>(*reg.find(add_unit(reg, {0, 0, 0}, box(1, 1, 1))));
+    auto& target = static_cast<Unit&>(*reg.find(add_unit(reg, {0, 0, 20}, box(1, 1, 1), 1)));
+    target.set_velocity({0, 0, 5});
+    osc::sim::Weapon w;
+    w.muzzle_velocity = 20;
+    w.muzzle_velocity_reduce_distance = 40;
+    const Projectile* shot = w.launch(owner, {0, target.target_point(-1).y, 0}, &target, reg,
+                                      nullptr, false, Quaternion{});
+    REQUIRE(shot);
+    CHECK(shot->velocity.z == Approx(20.0f * std::sqrt(0.5f)));
+}
+
+TEST_CASE("a weapon's aim controllers each turn their own muzzle to the target, and its shot "
+          "leaves along the last one's aim",
+          "[collision]") {
+    osc::lua::LuaState lua;
+    osc::sim::BoneData bones;
+    const auto add_bone = [&](const char* name, osc::i32 parent, f32 x) {
+        osc::sim::BoneInfo bone;
+        bone.name = name;
+        bone.parent_index = parent;
+        bone.local_position = {x, 0, 0};
+        bone.world_position = {x, 0, 0};
+        bone.inverse_bind_pose = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -x, 0, 0, 1};
+        bones.name_to_index[name] = static_cast<osc::i32>(bones.bones.size());
+        bones.bones.push_back(bone);
+    };
+    add_bone("root", -1, 0);
+    add_bone("left", 0, -2);
+    add_bone("right", 0, 2);
+    EntityRegistry reg;
+    auto& owner = static_cast<Unit&>(*reg.find(add_unit(reg, {0, 0, 0}, box(1, 1, 1))));
+    owner.set_bone_data(&bones);
+    owner.init_animated_bones();
+    const auto add_arm = [&](const char* name, osc::i32 bone) {
+        auto* arm = static_cast<osc::sim::AimManipulator*>(
+            owner.add_manipulator(std::make_unique<osc::sim::AimManipulator>()));
+        arm->set_weapon(0, name);
+        arm->set_yaw_bone(bone);
+        arm->set_firing_arc(-180.0f, 180.0f, 180.0f, -90.0f, 90.0f, 180.0f);
+        return arm;
+    };
+    const auto* left = add_arm("Left", 1);
+    const auto* right = add_arm("Right", 2);
+    owner.add_weapon(std::make_unique<osc::sim::Weapon>());
+    osc::sim::Weapon& gun = *owner.get_weapon(0);
+    gun.muzzle_bone_name = "left";
+    gun.max_range = 40;
+    gun.muzzle_velocity = 20;
+    gun.use_firing_solution = true;
+    gun.enabled = false;
+    gun.set_target_ground({0, 0, 20});
+    for (int tick = 0; tick < 5; ++tick) {
+        gun.update(owner, reg, lua.raw());
+        owner.tick_manipulators(0.1f, nullptr);
+    }
+    CHECK(left->heading() == Approx(std::atan2(2.0f, 20.0f)).margin(1e-4));
+    CHECK(right->heading() == Approx(std::atan2(-2.0f, 20.0f)).margin(1e-4));
+
+    const Projectile* shot =
+        gun.launch(owner, {0, 0, 0}, nullptr, reg, nullptr, false, Quaternion{});
+    REQUIRE(shot);
+    CHECK(shot->velocity.x / shot->velocity.z == Approx(-0.1f).margin(1e-4));
+}
+
+TEST_CASE("a turret holds, off target, where no arc reaches", "[collision]") {
+    using Arc = osc::sim::Weapon::Arc;
+    for (const Arc arc : {Arc::None, Arc::Low, Arc::High}) {
+        INFO("arc " << static_cast<int>(arc));
+        Turret t(15);
+        t.gun->ballistic_arc = arc;
+        CHECK(t.fire_at({0, 25, 30}, 30) == nullptr);
+        CHECK_FALSE(t.aim->on_target());
+        CHECK(t.aim->pitch() == 0.0f);
+        CHECK(t.fire_at({0, 0, 20}, 30) != nullptr);
+    }
+}
+
+TEST_CASE("a turret holds, off target, while a near vertical barrel's lead runs away",
+          "[collision]") {
+    using Arc = osc::sim::Weapon::Arc;
+    for (const Arc arc : {Arc::None, Arc::High}) {
+        INFO("arc " << static_cast<int>(arc));
+        Turret t(14);
+        t.gun->ballistic_arc = arc;
+        t.gun->enabled = false;
+        t.aim->set_firing_arc(-180.0f, 180.0f, 0.0f, -90.0f, 90.0f, 0.0f);
+        t.aim->set_heading_pitch(0.5f, 1.5706f);
+        t.owner->tick_manipulators(0.1f, nullptr);
+        t.aim->set_firing_arc(-180.0f, 180.0f, 180.0f, -90.0f, 90.0f, 180.0f);
+        const EntityId foe_id = add_unit(t.reg, {20, 0, 0.5f}, box(1, 1, 1), 1);
+        Unit& foe = static_cast<Unit&>(*t.reg.find(foe_id));
+        foe.set_velocity({0, 0, 4});
+        t.gun->set_target_entity(foe_id);
+        const auto barrel = t.owner->bone_data()->find_bone("barrel");
+        const Vector3 lead = t.gun->aim_point(foe, *t.owner, t.owner->bone_world_position(barrel),
+                                              t.owner->bone_world_forward(barrel));
+        REQUIRE_FALSE(std::isfinite(lead.z));
+
+        const auto step = [&] {
+            t.gun->update(*t.owner, t.reg, t.lua.raw());
+            t.owner->tick_manipulators(0.1f, nullptr);
+        };
+        for (int i = 0; i < 5; ++i) {
+            step();
+            CHECK(t.aim->heading() == 0.5f);
+            CHECK(t.aim->pitch() == 1.5706f);
+            CHECK_FALSE(t.aim->on_target());
+        }
+        CHECK(t.owner->bone_world_forward(barrel).y == Approx(1.0f));
+
+        foe.set_velocity({});
+        for (int i = 0; i < 15 && !t.aim->on_target(); ++i) {
+            step();
+        }
+        CHECK(t.aim->on_target());
+        CHECK(t.aim->heading() == Approx(std::atan2(20.0f, 0.5f)).margin(0.02));
+    }
+}
+
+TEST_CASE("a turret holds, off target, while its weapon keeps a dead target", "[collision]") {
+    Turret t(20);
+    t.aim->set_firing_arc(-180.0f, 180.0f, 90.0f, -90.0f, 90.0f, 90.0f);
+    t.aim->set_reset_pose_ticks(2);
+    t.gun->enabled = false;
+    const auto step = [&] {
+        t.gun->update(*t.owner, t.reg, t.lua.raw());
+        t.owner->tick_manipulators(0.1f, nullptr);
+    };
+    const EntityId foe_id = add_unit(t.reg, {20, 0, 0.5f}, box(1, 1, 1), 1);
+    t.gun->set_target_entity(foe_id);
+    step();
+    CHECK(t.aim->heading() == Approx(0.15707963f));
+
+    static_cast<Unit&>(*t.reg.find(foe_id)).begin_dying();
+    const f32 held = t.aim->heading();
+    for (int i = 0; i < 5; ++i) {
+        step();
+        CHECK(t.aim->heading() == held);
+        CHECK_FALSE(t.aim->on_target());
+    }
+    t.reg.unregister_entity(foe_id);
+    for (int i = 0; i < 5; ++i) {
+        step();
+        CHECK(t.aim->heading() == held);
+    }
+
+    t.gun->set_target_entity(EntityId());
+    for (int i = 0; i < 2; ++i) {
+        step();
+        CHECK(t.aim->heading() == held);
+    }
+    step();
+    CHECK(t.aim->heading() == 0.0f);
+}
+
+TEST_CASE("a disabled weapon's turret follows the target it keeps", "[collision]") {
+    Turret t(20);
+    const EntityId foe_id = add_unit(t.reg, {0, 0, 30.5f}, box(1, 1, 1), 1);
+    Unit& foe = static_cast<Unit&>(*t.reg.find(foe_id));
+    t.gun->set_target_entity(foe_id);
+    t.gun->enabled = false;
+    for (int i = 0; i < 20; ++i) {
+        if (i == 10) {
+            foe.set_position({30, 0, 0});
+            foe.place_now();
+        }
+        t.gun->update(*t.owner, t.reg, t.lua.raw());
+        t.owner->tick_manipulators(0.1f, nullptr);
+    }
+    CHECK(t.aim->heading() == Approx(1.5707963f).margin(1e-3));
 }
 
 TEST_CASE("a shot whose projectile gives no Lifetime lives Moho's 15 seconds", "[collision]") {
@@ -1019,7 +1252,7 @@ TEST_CASE("a leading weapon aims where a missile will be", "[collision]") {
     EntityRegistry reg;
     const EntityId owner_id = add_unit(reg, {0, 0, 0}, box(1, 1, 1));
     const auto& owner = static_cast<const Unit&>(*reg.find(owner_id));
-    Projectile* missile = add_shot(reg, {40, 0, 0}, {0, 0, 10});
+    Projectile* missile = add_flying(reg, {40, 0, 0}, {0, 0, 1});
     osc::sim::Weapon w;
     w.muzzle_velocity = 100;
     const Vector3 ahead{0, 0, 1};
@@ -1029,11 +1262,32 @@ TEST_CASE("a leading weapon aims where a missile will be", "[collision]") {
     CHECK(w.aim_point(*missile, owner, owner.position(), ahead).z == Approx(4.6376f));
 }
 
+TEST_CASE("only FAF's exe doesn't lead a target that has made its step by another tick",
+          "[collision]") {
+    for (const bool faf : {false, true}) {
+        INFO("faf " << faf);
+        const u32 tick = 5;
+        EntityRegistry reg;
+        reg.set_tick_source(&tick);
+        reg.set_faf_exe(faf);
+        const auto& owner =
+            static_cast<const Unit&>(*reg.find(add_unit(reg, {0, 0, 0}, box(1, 1, 1))));
+        auto& target = static_cast<Unit&>(*reg.find(add_unit(reg, {0, 0, 30}, box(1, 1, 1), 1)));
+        target.set_velocity({0, 0, 10});
+        osc::sim::Weapon w;
+        w.lead_target = false;
+        CHECK(w.aim_point(target, owner, owner.position(), {0, 0, 1}).z == Approx(31.0f));
+        target.set_stepped_tick(tick);
+        CHECK(w.aim_point(target, owner, owner.position(), {0, 0, 1}).z ==
+              Approx(faf ? 30.0f : 31.0f));
+    }
+}
+
 TEST_CASE("a leading weapon aims at its target when no shot can meet it", "[collision]") {
     EntityRegistry reg;
     const EntityId owner_id = add_unit(reg, {0, 0, 0}, box(1, 1, 1));
     const auto& owner = static_cast<const Unit&>(*reg.find(owner_id));
-    Projectile* missile = add_shot(reg, {40, 0, 0}, {-10, 0, 0});
+    Projectile* missile = add_flying(reg, {40, 0, 0}, {-1, 0, 0});
     osc::sim::Weapon w;
     w.muzzle_velocity = 5;
     w.lead_target = true;
@@ -1046,7 +1300,7 @@ TEST_CASE("a weapon with no muzzle velocity, as a beam's, leads by nothing", "[c
     EntityRegistry reg;
     const EntityId owner_id = add_unit(reg, {0, 0, 0}, box(1, 1, 1));
     const auto& owner = static_cast<const Unit&>(*reg.find(owner_id));
-    Projectile* missile = add_shot(reg, {40, 0, 0}, {0, 0, 10});
+    Projectile* missile = add_flying(reg, {40, 0, 0}, {0, 0, 1});
     const osc::sim::Weapon w;
     CHECK(w.aim_point(*missile, owner, owner.position(), {0, 0, 1}).z == Approx(1.0f));
 }
@@ -1055,7 +1309,7 @@ TEST_CASE("a weapon firing tracking shots leads at their top speed", "[collision
     EntityRegistry reg;
     const EntityId owner_id = add_unit(reg, {0, 0, 0}, box(1, 1, 1));
     const auto& owner = static_cast<const Unit&>(*reg.find(owner_id));
-    Projectile* missile = add_shot(reg, {40, 0, 0}, {0, 0, 10});
+    Projectile* missile = add_flying(reg, {40, 0, 0}, {0, 0, 1});
     osc::sim::Weapon w;
     w.muzzle_velocity = 5;
     w.lead_target = true;

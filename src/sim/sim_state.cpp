@@ -4020,11 +4020,9 @@ void SimState::tick_army_weapons(const std::vector<EntityId>& units, SimContext&
             continue;
         }
         u32 ready_weapons = 0;
-        const bool has_aim = u->has_aim_manipulator();
         for (const auto& w : u->weapons()) {
             if (!w->enabled || w->manual_fire) continue;
-            if (w->target_check_clock == 0 ||
-                (w->has_target() && (w->fire_clock <= 1 || has_aim))) {
+            if (w->target_check_clock == 0 || (w->has_target() && w->fire_clock <= 1)) {
                 ++ready_weapons;
             }
         }

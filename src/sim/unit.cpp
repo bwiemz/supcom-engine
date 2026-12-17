@@ -1758,6 +1758,16 @@ bool Unit::can_defer_pure_manipulators() const noexcept {
     }
     for (const auto& m : manipulators_) {
         if (m->is_destroyed() || m->has_waiting_thread()) return false;
+        // The deferred batch runs no script.
+        if (m->kind() == Manipulator::Kind::Aim) {
+            const auto& aim = static_cast<const AimManipulator&>(*m);
+            const Weapon* weapon = get_weapon(aim.weapon_index());
+            if (weapon && weapon->fires_through_script() &&
+                (aim.tracking_untold() || ((aim.enabled() || aim.aims_straight_on_disable()) &&
+                                           aim.may_change_tracking()))) {
+                return false;
+            }
+        }
     }
     return true;
 }
@@ -1766,18 +1776,6 @@ void Unit::run_deferred_pure_manipulators(f32 dt) {
     if (!manipulators_deferred_) return;
     manipulators_deferred_ = false;
     if (destroyed() || manipulators_.empty()) return;
-
-    if (can_defer_pose_ && has_aim_manipulator_) {
-        for (const auto& m : manipulators_) {
-            if (!m->is_destroyed() && m->kind() == Manipulator::Kind::Aim && m->enabled()) {
-                const auto* aim = static_cast<const AimManipulator*>(m.get());
-                if (!aim->builder_arm() && aim->has_target()) {
-                    ensure_pose();
-                    break;
-                }
-            }
-        }
-    }
 
     in_manipulator_tick_ = true;
     for (size_t i = 0; i < manipulators_.size(); ++i) {
@@ -1792,9 +1790,17 @@ void Unit::run_deferred_pure_manipulators(f32 dt) {
     if (pose_state_.load(std::memory_order_acquire) == kPosePendingNextTick) {
         pose_state_.store(kPoseDirty, std::memory_order_release);
     }
-    if (!can_defer_pose_) {
+    if (!can_defer_pose_ || aims_in_pose()) {
         update_pose();
     }
+}
+
+bool Unit::aims_in_pose() const {
+    return has_aim_manipulator_ &&
+           std::any_of(manipulators_.begin(), manipulators_.end(), [](const auto& m) {
+               return m->kind() == Manipulator::Kind::Aim &&
+                      static_cast<const AimManipulator&>(*m).turns_in_pose();
+           });
 }
 
 bool Unit::is_stationary_step_fast_path() const noexcept {
@@ -5942,6 +5948,39 @@ void Unit::on_bone_data_changed() {
     pose_state_.store(kPoseDirty, std::memory_order_release);
 }
 
+bool Unit::aims_alone(const AimManipulator& aim) const {
+    const BoneData* bd = bone_data();
+    if (!bd || !bd->is_valid(aim.yaw_bone())) {
+        return true;
+    }
+    const auto above = [&](i32 bone) {
+        for (i32 b = aim.yaw_bone(); b >= 0; b = bd->bones[static_cast<size_t>(b)].parent_index) {
+            if (b == bone) {
+                return true;
+            }
+        }
+        return false;
+    };
+    return std::none_of(manipulators_.begin(), manipulators_.end(), [&](const auto& m) {
+        if (m.get() == &aim || m->is_destroyed()) {
+            return false;
+        }
+        switch (m->kind()) {
+        case Manipulator::Kind::Anim: return true;
+        case Manipulator::Kind::Aim: {
+            const auto& other = static_cast<const AimManipulator&>(*m);
+            return above(other.yaw_bone()) || above(other.pitch_bone());
+        }
+        case Manipulator::Kind::Slaver:
+            return above(static_cast<const SlaverManipulator&>(*m).slave_bone());
+        case Manipulator::Kind::Rotate:
+        case Manipulator::Kind::Thrust:
+        case Manipulator::Kind::BoneEntity: return above(m->bone_index());
+        default: return false;
+        }
+    });
+}
+
 void Unit::rebuild_manipulator_flags() {
     ++manipulator_version_;
     // W7-S1 + Branch C L7.4: AnimManipulator ensure_pose() hooks are active, so idle units with
@@ -6011,6 +6050,12 @@ void Unit::rebuild_manipulator_flags() {
             has_non_simple_pose = true;
             has_external_manip_ = true;
             break;
+        }
+    }
+    for (const auto& m : manipulators_) {
+        if (m->kind() == Manipulator::Kind::Aim && !m->is_destroyed()) {
+            auto& aim = static_cast<AimManipulator&>(*m);
+            aim.set_alone(aims_alone(aim));
         }
     }
     const BoneData* bd = bone_data();
@@ -6197,11 +6242,6 @@ bool aims_straight_while_disabled(const Manipulator& m) {
            static_cast<const AimManipulator&>(m).aims_straight_on_disable();
 }
 
-bool is_builder_arm(const Manipulator& m) {
-    return m.kind() == Manipulator::Kind::Aim &&
-           static_cast<const AimManipulator&>(m).builder_arm();
-}
-
 /// A thread waiting for `m` goes on once it is at its goal -- reached in this
 /// tick, or set so between ticks (an animator a script sets to rate 0, say).
 void wake_waiting_thread(Manipulator& m, lua_State* L) {
@@ -6236,6 +6276,10 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
         return;
     }
 
+    if (has_aim_manipulator_) {
+        aim_weapons();
+    }
+
     // W7-S2 Phase B: Defer pure, self-contained, non-Seabed manipulators to the post-unit-walk
     // parallel batch (disjoint per-unit m->tick(dt) + !can_defer_pose_ update_pose()).
     if (g_deferred_manip_sink && can_defer_pure_manipulators()) {
@@ -6244,24 +6288,15 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
         return;
     }
 
-    // If any enabled AimManipulator is actively tracking a target or any manipulator may wake a
-    // waiting Lua thread while pose was deferred from T-1, materialize the exact T-1 pose BEFORE
-    // any manipulator ticks this tick, and suppress mid-loop re-materialization so later
-    // manipulators and resumed threads see the exact T-1 pose (matching Moho's post-tick
-    // UpdatePose timing).
+    // If any manipulator may wake a waiting Lua thread while pose was deferred from T-1,
+    // materialize the exact T-1 pose BEFORE any manipulator ticks this tick, and suppress
+    // mid-loop re-materialization so later manipulators and resumed threads see the exact T-1
+    // pose (matching Moho's post-tick UpdatePose timing).
     if (can_defer_pose_) {
         for (const auto& m : manipulators_) {
-            if (m->is_destroyed()) continue;
-            if (m->has_waiting_thread()) {
+            if (!m->is_destroyed() && m->has_waiting_thread()) {
                 ensure_pose();
                 break;
-            }
-            if (has_aim_manipulator_ && m->kind() == Manipulator::Kind::Aim && m->enabled()) {
-                const auto* aim = static_cast<const AimManipulator*>(m.get());
-                if (!aim->builder_arm() && aim->has_target()) {
-                    ensure_pose();
-                    break;
-                }
             }
         }
     }
@@ -6273,7 +6308,7 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
         Manipulator* m = manipulators_[i].get();
         if (m->is_destroyed() || !(m->enabled() || aims_straight_while_disabled(*m))) continue;
         m->tick(dt);
-        if (!is_builder_arm(*m)) {
+        if (m->kind() != Manipulator::Kind::Aim) {
             wake_waiting_thread(*m, L);
         }
     }
@@ -6299,12 +6334,13 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
     } else if (pose_state_.load(std::memory_order_acquire) == kPosePendingNextTick) {
         pose_state_.store(kPoseDirty, std::memory_order_release);
     }
-    if (!can_defer_pose_) {
+    if (!can_defer_pose_ || aims_in_pose()) {
         update_pose();
     }
-    // Moho's CBuilderArmManipulator turns in the pose being built, and tells
-    // the builder and the scripts from there.
-    if (has_builder_arm_) {
+    // Moho's aim controllers turn in the pose being built, and tell the builder and the scripts
+    // from there.
+    if (has_aim_manipulator_) {
+        report_tracking(L);
         for (size_t i = 0; i < manipulators_.size(); ++i) {
             Manipulator* m = manipulators_[i].get();
             if (m->kind() != Manipulator::Kind::Aim || m->is_destroyed()) {
@@ -6312,6 +6348,9 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
             }
             auto* arm = static_cast<AimManipulator*>(m);
             if (!arm->builder_arm()) {
+                if (arm->enabled() || arm->aims_straight_on_disable()) {
+                    wake_waiting_thread(*arm, L);
+                }
                 continue;
             }
             arm->note_pose();
@@ -6319,7 +6358,8 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
                 continue;
             }
             builder_on_target_ = arm->has_target() && arm->on_target();
-            if (arm->tracking() != arm->was_tracking() && L) {
+            if (arm->tracking_untold() && L) {
+                arm->set_tracking_told();
                 call_lua_method(L, arm->tracking() ? "OnStartBuilderTracking"
                                                    : "OnStopBuilderTracking");
             }
@@ -6330,6 +6370,56 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
     }
     if (has_collision_detector_) {
         check_collision_detectors(L);
+    }
+}
+
+void Unit::aim_weapons() {
+    if (dying_ || is_stunned() || is_being_built()) {
+        return;
+    }
+    for (const auto& m : manipulators_) {
+        if (m->kind() != Manipulator::Kind::Aim || m->is_destroyed()) {
+            continue;
+        }
+        auto& aim = static_cast<AimManipulator&>(*m);
+        if (aim.builder_arm() || !(aim.enabled() || aim.aims_straight_on_disable())) {
+            continue;
+        }
+        if (Weapon* weapon = get_weapon(aim.weapon_index())) {
+            weapon->aim(aim, *this);
+        }
+    }
+}
+
+void Unit::report_tracking(lua_State* L) {
+    struct Change {
+        i32 precedence;
+        i32 weapon;
+        std::string label;
+        bool tracking;
+    };
+    std::vector<Change> changes;
+    for (const auto& m : manipulators_) {
+        if (m->kind() != Manipulator::Kind::Aim || m->is_destroyed()) {
+            continue;
+        }
+        auto& aim = static_cast<AimManipulator&>(*m);
+        if (!aim.builder_arm() && aim.tracking_untold()) {
+            aim.set_tracking_told();
+            changes.push_back({aim.precedence(), aim.weapon_index(), aim.label(), aim.tracking()});
+        }
+    }
+    std::stable_sort(changes.begin(), changes.end(),
+                     [](const Change& a, const Change& b) { return a.precedence < b.precedence; });
+    for (const Change& c : changes) {
+        if (destroyed() || dying_) {
+            return;
+        }
+        const Weapon* weapon = get_weapon(c.weapon);
+        if (weapon && weapon->fires_through_script()) {
+            weapon->call_script(L, c.tracking ? "OnStartTracking" : "OnStopTracking",
+                                c.label.c_str());
+        }
     }
 }
 
