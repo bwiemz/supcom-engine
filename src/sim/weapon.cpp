@@ -93,6 +93,39 @@ Vector3 owner_facing(const Unit& owner) {
     return quat_rotate(owner.pending_orientation(), Vector3{0.0f, 0.0f, 1.0f});
 }
 
+/// A sim's ticks count from 1.
+bool has_stepped(const Entity& e) {
+    const EntityRegistry* registry = e.registry();
+    return registry && e.stepped_tick() != 0 && e.stepped_tick() == registry->tick();
+}
+
+/// Moho's GetVelocity, a tick's.
+Vector3 velocity_now(const Entity& e) {
+    if (e.is_unit()) {
+        const auto& unit = static_cast<const Unit&>(e);
+        return has_stepped(e) ? unit.step_velocity() : unit.tick_velocity();
+    }
+    const Vector3& p = e.position();
+    const Vector3& was = e.last_position();
+    return {p.x - was.x, p.y - was.y, p.z - was.z};
+}
+
+Vector3 after_step(const Unit& owner, const Vector3& muzzle) {
+    if (!owner.is_mobile()) {
+        return muzzle;
+    }
+    const Vector3 v = velocity_now(owner);
+    return {muzzle.x + v.x, muzzle.y + v.y, muzzle.z + v.z};
+}
+
+f32 flat_distance(const Vector3& a, const Vector3& b) {
+    return std::sqrt((a.x - b.x) * (a.x - b.x) + (a.z - b.z) * (a.z - b.z));
+}
+
+bool is_gone(const Entity& target) {
+    return target.destroyed() || (target.is_unit() && static_cast<const Unit&>(target).is_dying());
+}
+
 bool has_omni_detection(const Unit& owner, const Entity& target, const SimState* sim) {
     if (!sim || owner.army() < 0) return false;
     if (target.is_unit()) {
@@ -1292,7 +1325,6 @@ size_t Weapon::speculate_unit_targets(const Unit& owner, const EntityRegistry& r
     const bool owner_attacking = owner.attacking();
     const bool owner_unpack = owner.need_unpack();
     const bool owner_moved = owner.moved_last_tick();
-    const bool owner_has_aim = owner.has_aim_manipulator();
     const u32 enemy_mask =
         valid_army ? (sim ? sim->enemy_army_mask(owner_army)
                           : (static_cast<u32>(owner_army) < EntityRegistry::kTargetArmySlots
@@ -1324,9 +1356,6 @@ size_t Weapon::speculate_unit_targets(const Unit& owner, const EntityRegistry& r
         }
 
         // 2. Precompute target scan (both unit targets and projectile-intercept weapons).
-        EntityId predicted_target = w.target_entity_id;
-        bool predicted_ground = w.has_ground_target;
-        Vector3 predicted_ground_pos = w.ground_target;
         if (w.target_check_clock == 0 && !search_paused && valid_army) {
             if (w.targets_projectiles) {
                 bool keep_existing = false;
@@ -1351,10 +1380,6 @@ size_t Weapon::speculate_unit_targets(const Unit& owner, const EntityRegistry& r
                         rec.is_projectile_scan = true;
                         rec.best_id = best ? best->entity_id() : EntityId{};
                         any_work = true;
-                        if (rec.best_id) {
-                            predicted_target = rec.best_id;
-                            predicted_ground = false;
-                        }
                     }
                 }
             } else {
@@ -1440,53 +1465,7 @@ size_t Weapon::speculate_unit_targets(const Unit& owner, const EntityRegistry& r
                     rec.is_projectile_scan = false;
                     rec.needs_pose_epoch = w.heading_arc_range < 180.0f;
                     any_work = true;
-                    if (best_id) {
-                        predicted_target = best_id;
-                        predicted_ground = false;
-                    }
                 }
-            }
-        }
-
-        // 3. Precompute read-only aim math for weapons with an aim manipulator and a known target.
-        // Require predicted_target == w.target_entity_id as well as w.aim_spot_target so
-        // w.current_aim_spot() matches the post-acquire aim spot bit-for-bit.
-        if (owner_has_aim && (predicted_target || predicted_ground) &&
-            (!predicted_target ||
-             (predicted_target == w.target_entity_id && predicted_target == w.aim_spot_target))) {
-            const Entity* aim_target = predicted_target ? registry.find(predicted_target) : nullptr;
-            if (aim_target || predicted_ground) {
-                const i32 bone = w.resolve_muzzle_bone(owner);
-                Vector3 from;
-                Vector3 forward;
-                if (bone >= 0) {
-                    const BonePose mp = owner.bone_world_transform(bone);
-                    from = mp.position;
-                    forward = quat_rotate(mp.rotation, Vector3{0.0f, 0.0f, 1.0f});
-                } else {
-                    from = owner.pending_position();
-                    forward = owner_facing(owner);
-                }
-                const Vector3 at = aim_target ? w.aim_point(*aim_target, owner, from, forward)
-                                              : predicted_ground_pos;
-                const f32 dx = at.x - from.x;
-                const f32 dz = at.z - from.z;
-                const f32 dist = std::sqrt(dx * dx + dz * dz);
-                rec.has_aim = true;
-                rec.aim_target_id = predicted_target;
-                rec.aim_spot = aim_target ? w.current_aim_spot() : -1;
-                rec.aim_is_ground = !aim_target && predicted_ground;
-                rec.aim_ground = predicted_ground_pos;
-                rec.aim_at = at;
-                if (!w.lobs()) {
-                    rec.aim_has_elev = false;
-                } else if (const std::optional<f32> pitch = w.firing_pitch(dist, at.y - from.y)) {
-                    rec.aim_has_elev = true;
-                    rec.aim_elev = *pitch;
-                } else {
-                    rec.aim_unsolved = true;
-                }
-                any_work = true;
             }
         }
 
@@ -1704,11 +1683,8 @@ void Weapon::update_aim(Unit& owner, EntityRegistry& registry) {
 void Weapon::update_aim_impl(Unit& owner, const Entity* target) {
     if (!owner.has_aim_manipulator()) return;
 
-    const bool dead =
-        target && (target->destroyed() ||
-                   (target->is_unit() && static_cast<const Unit*>(target)->is_dying()));
-    const bool aiming = (target && !dead) || has_ground_target;
-    const bool gone = !aiming && (target_entity_id || target_held);
+    const bool aiming = (target && !is_gone(*target)) || has_ground_target;
+    const bool lost = !aiming && (target_entity_id || target_held);
 
     // Refresh versioned inline aim manipulator cache on manipulator list changes.
     const u32 mver = owner.manipulator_version();
@@ -1749,69 +1725,9 @@ void Weapon::update_aim_impl(Unit& owner, const Entity* target) {
     };
     if (cached_aim_count_ == 0) return;
 
-    // Compute aim point and ballistic elevation ONCE per weapon (hoisted out of aims loop),
-    // reusing precomputed parallel math when epochs and target match.
     constexpr f32 kDegToRad = 3.14159265358979f / 180.0f;
-    Vector3 at{};
-    bool has_elev = false;
-    f32 elev = 0.0f;
-    bool unsolved = false;
-    if (aiming) {
-        bool used_spec_aim = false;
-        if (const SpeculativePlan* plan = g_speculative_plan;
-            plan && plan->world_epoch && *plan->world_epoch == plan->snapshot_world_epoch &&
-            (!targets_projectiles ||
-             (plan->proj_epoch && *plan->proj_epoch == plan->snapshot_proj_epoch)) &&
-            owner.owner_weapon_epoch() == plan->snapshot_owner_epoch &&
-            owner.owner_pose_epoch() == plan->snapshot_pose_epoch) {
-            for (size_t i = 0; i < plan->count; ++i) {
-                const SpeculativeTarget& entry = plan->entries[i];
-                if (entry.weapon == this && entry.has_aim &&
-                    entry.aim_target_id == (target ? target_entity_id : EntityId{}) &&
-                    entry.aim_spot == (target ? current_aim_spot() : -1) &&
-                    entry.aim_is_ground == (!target && has_ground_target) &&
-                    (!entry.aim_is_ground || (entry.aim_ground.x == ground_target.x &&
-                                              entry.aim_ground.y == ground_target.y &&
-                                              entry.aim_ground.z == ground_target.z)) &&
-                    entry.query_digest == query_digest()) {
-                    at = entry.aim_at;
-                    has_elev = entry.aim_has_elev;
-                    elev = entry.aim_elev;
-                    unsolved = entry.aim_unsolved;
-                    used_spec_aim = true;
-                    break;
-                }
-            }
-        }
-        if (!used_spec_aim) {
-            const i32 bone = resolve_muzzle_bone(owner);
-            Vector3 from;
-            Vector3 forward;
-            if (bone >= 0) {
-                const BonePose mp = owner.bone_world_transform(bone);
-                from = mp.position;
-                forward = quat_rotate(mp.rotation, Vector3{0.0f, 0.0f, 1.0f});
-            } else {
-                from = owner.pending_position();
-                forward = owner_facing(owner);
-            }
-            at = target ? aim_point(*target, owner, from, forward) : ground_target;
-            const f32 dx = at.x - from.x;
-            const f32 dz = at.z - from.z;
-            const f32 dist = std::sqrt(dx * dx + dz * dz);
-            if (!lobs()) {
-                has_elev = false;
-            } else if (const std::optional<f32> pitch = firing_pitch(dist, at.y - from.y)) {
-                has_elev = true;
-                elev = *pitch;
-            } else {
-                unsolved = true;
-            }
-        }
-    }
-
     each_aim([&](AimManipulator& aim) {
-        if (gone) {
+        if (lost) {
             aim.set_target_gone();
             return;
         }
@@ -1819,14 +1735,25 @@ void Weapon::update_aim_impl(Unit& owner, const Entity* target) {
             aim.clear_target();
             return;
         }
-        aim.set_target(at, firing_tolerance * kDegToRad);
+        aim.set_weapon_target(firing_tolerance * kDegToRad);
         aim.note_pose();
-        if (unsolved) {
-            aim.set_unsolved();
-        } else {
-            aim.set_elevation(has_elev ? std::optional<f32>(elev) : std::nullopt);
-        }
     });
+}
+
+void Weapon::aim(AimManipulator& controller, const Unit& owner) {
+    aiming_at = kNoDirection;
+    if (!controller.takes_direction()) {
+        return;
+    }
+    const EntityRegistry* registry = owner.registry();
+    const Entity* target =
+        target_entity_id && registry ? registry->find(target_entity_id) : nullptr;
+    if (target_entity_id && (!target || is_gone(*target))) {
+        controller.set_target_gone();
+        return;
+    }
+    aiming_at = aim_direction(owner, target, controller.aim_from(), controller.aim_forward());
+    controller.set_direction(aiming_at);
 }
 
 bool Weapon::try_fire(Unit& owner, EntityRegistry& registry, lua_State* L, const SimState* sim) {
@@ -1880,75 +1807,77 @@ f32 Weapon::muzzle_speed_at(f32 distance, SimRandom* rng) const {
     return speed;
 }
 
-f32 Weapon::launch_elevation(f32 dist, f32 rise) const {
-    return firing_pitch(dist, rise).value_or(kPi * 0.25f);
-}
-
-std::optional<f32> Weapon::firing_pitch(f32 dist, f32 rise) const {
-    // tan(theta) = (v^2 -+ sqrt(v^4 - g(g d^2 + 2 h v^2))) / (g d): the low
-    // and the high arc through a point `dist` away and `rise` above.
-    // Right overhead (or below) the arcs meet the vertical: up for the high
-    // arc or a target above, down onto one below for the low arc.
-    if (dist <= 0.001f) {
-        if (ballistic_arc == Arc::High || rise > 0) return kPi * 0.5f;
-        return rise < 0 ? -kPi * 0.5f : 0.0f;
-    }
-    // At the speed a shot that far leaves at (MuzzleVelocityReduceDistance
-    // slows it close in), so the barrel's arc is the shell's.
-    const f32 speed = muzzle_speed_at(std::sqrt(dist * dist + rise * rise), nullptr);
-    const f32 v2 = speed * speed;
-    const f32 disc = v2 * v2 - kGravity * (kGravity * dist * dist + 2.0f * rise * v2);
-    if (speed <= 0 || disc < 0) {
+std::optional<f32> Weapon::firing_pitch(f32 dist, f32 rise, f32 speed) const {
+    const f32 drop = ((dist * dist) * kGravity) / ((speed * speed) * 2.0f);
+    const f32 disc = (dist * dist) - ((rise + drop) * drop) * 4.0f;
+    if (!(dist > 0.0f) || !(disc >= 0.0f)) {
         return std::nullopt;
     }
     const f32 root = std::sqrt(disc);
-    return osc::dmath::atan2(ballistic_arc == Arc::High ? v2 + root : v2 - root, kGravity * dist);
+    const f32 rises = ballistic_arc == Arc::High ? root + dist : dist - root;
+    return osc::dmath::atan2(rises / (drop * 2.0f), 1.0f);
 }
 
-bool Weapon::lobs() const {
-    return !need_compute_bomb_drop && (ballistic_arc != Arc::None ||
-                                       (projectile_physics && !projectile_physics->track_target &&
-                                        projectile_physics->use_gravity));
+Vector3 Weapon::point_on(const Entity& target) const {
+    return target.is_unit() ? static_cast<const Unit&>(target).target_point(current_aim_spot())
+                            : collision_centre(target);
+}
+
+Weapon::Lead Weapon::lead(const Entity& target, const Vector3& from,
+                          const Vector3& muzzle_forward) const {
+    Vector3 at = point_on(target);
+    const Vector3 v = velocity_now(target);
+    // Moho adds this even to a target that has made its step; FAF's exe doesn't (Aim.hook)
+    const EntityRegistry* registry = target.registry();
+    if (!registry || !registry->faf_exe() || !has_stepped(target)) {
+        at = {at.x + v.x, at.y + v.y, at.z + v.z};
+    }
+    const f32 speed = muzzle_speed_at(flat_distance(from, at), nullptr);
+    if (!lead_target) {
+        return {at, speed};
+    }
+    const Vector3 per_second{v.x * 10.0f, v.y * 10.0f, v.z * 10.0f};
+    if (projectile_physics && projectile_physics->track_target) {
+        return {intercept_at_speed(at, per_second, projectile_physics->max_speed, from), speed};
+    }
+    if (lobs()) {
+        const f32 level =
+            std::sqrt(muzzle_forward.x * muzzle_forward.x + muzzle_forward.z * muzzle_forward.z);
+        return {intercept_across(at, per_second, level * speed, from), speed};
+    }
+    return {intercept_at_speed(at, per_second, speed, from), speed};
 }
 
 Vector3 Weapon::aim_point(const Entity& target, const Unit& owner, const Vector3& muzzle,
                           const Vector3& muzzle_forward) const {
-    constexpr f32 kTick = 0.1f;
-    Vector3 v{};
-    if (target.is_unit()) {
-        v = static_cast<const Unit&>(target).velocity();
-    } else if (target.is_projectile()) {
-        v = static_cast<const Projectile&>(target).velocity;
+    return lead(target, after_step(owner, muzzle), muzzle_forward).at;
+}
+
+Vector3 Weapon::way(const Vector3& from, const Vector3& to, f32 speed) const {
+    const Vector3 d{to.x - from.x, to.y - from.y, to.z - from.z};
+    if (!lobs()) {
+        return unit_vector(d);
     }
-    // On a unit, its target point (Moho's GetTargetPosGun); a projectile's
-    // middle.
-    const Vector3 centre = target.is_unit()
-                               ? static_cast<const Unit&>(target).target_point(current_aim_spot())
-                               : collision_centre(target);
-    const Vector3 at{centre.x + v.x * kTick, centre.y + v.y * kTick, centre.z + v.z * kTick};
-    if (!lead_target) {
-        return at;
+    const f32 flat = flat_distance(to, from);
+    const std::optional<f32> pitch = firing_pitch(flat, d.y, speed);
+    if (!pitch) {
+        return kNoDirection;
     }
-    Vector3 from = muzzle;
-    if (owner.is_mobile()) {
-        const Vector3& own = owner.velocity();
-        from = {from.x + own.x * kTick, from.y + own.y * kTick, from.z + own.z * kTick};
+    const f32 scale = osc::dmath::cos(*pitch) / flat;
+    return {d.x * scale, osc::dmath::sin(*pitch), d.z * scale};
+}
+
+Vector3 Weapon::aim_direction(const Unit& owner, const Entity* target, const Vector3& muzzle,
+                              const Vector3& muzzle_forward) const {
+    const Vector3 from = after_step(owner, muzzle);
+    if (target) {
+        const Lead aimed = lead(*target, from, muzzle_forward);
+        return way(from, aimed.at, aimed.speed);
     }
-    const f32 across =
-        std::sqrt((from.x - at.x) * (from.x - at.x) + (from.z - at.z) * (from.z - at.z));
-    f32 speed = muzzle_velocity;
-    if (muzzle_velocity_reduce_distance > across) {
-        speed = std::sqrt(across / muzzle_velocity_reduce_distance) * muzzle_velocity;
+    if (!has_ground_target) {
+        return kNoDirection;
     }
-    if (projectile_physics && projectile_physics->track_target) {
-        return intercept_at_speed(at, v, projectile_physics->max_speed, from);
-    }
-    if (projectile_physics && projectile_physics->use_gravity) {
-        const f32 level =
-            std::sqrt(muzzle_forward.x * muzzle_forward.x + muzzle_forward.z * muzzle_forward.z);
-        return intercept_across(at, v, level * speed, from);
-    }
-    return intercept_at_speed(at, v, speed, from);
+    return way(from, ground_target, muzzle_speed_at(flat_distance(from, ground_target), nullptr));
 }
 
 Projectile* Weapon::launch(Unit& owner, const Vector3& spawn_pos, const Entity* target,
@@ -1983,18 +1912,10 @@ Projectile* Weapon::launch(Unit& owner, const Vector3& spawn_pos, const Entity* 
     f32 dist = std::sqrt(dx * dx + dz * dz);
     if (dist < 0.001f) dist = 0.001f;
 
-    // Straight at it, or up an arc that falls onto it (bombs just drop). A
-    // silo weapon's missile leaves along its muzzle instead (a nuke rises
-    // from its silo) and steers itself onto its target: its blueprint's
-    // acceleration and turn rate and its script fly it.
+    // A silo weapon's missile leaves along its muzzle (a nuke rises from its
+    // silo) and steers itself onto its target: its blueprint's acceleration
+    // and turn rate and its script fly it.
     Vector3 vel;
-    const bool arcs = ballistic_arc != Arc::None && !need_compute_bomb_drop;
-    std::optional<f32> pitch;
-    if (arcs) {
-        pitch = launch_elevation(dist, dy);
-    } else if (lobs()) {
-        pitch = firing_pitch(dist, dy);
-    }
     Vector3 facing{};
     if (counted_projectile) {
         facing = muzzle_dir.value_or(Vector3{0.0f, 1.0f, 0.0f});
@@ -2002,22 +1923,16 @@ Projectile* Weapon::launch(Unit& owner, const Vector3& spawn_pos, const Entity* 
         facing = len > 0.001f ? Vector3{facing.x / len, facing.y / len, facing.z / len}
                               : Vector3{0.0f, 1.0f, 0.0f};
         vel = {facing.x * muzzle_velocity, facing.y * muzzle_velocity, facing.z * muzzle_velocity};
-    } else if (pitch) {
-        const f32 across = osc::dmath::cos(*pitch);
-        vel = {dx / dist * across, osc::dmath::sin(*pitch), dz / dist * across};
     } else if (need_compute_bomb_drop) {
         vel = {dx / dist * muzzle_velocity, 0.0f, dz / dist * muzzle_velocity};
-    } else {
-        const f32 span = std::sqrt(dist * dist + dy * dy);
-        vel = {dx / span, dy / span, dz / span};
     }
-    // Which way it leaves (Moho's CreateProjectile): above is its firing
-    // solution, but a shell leaves as its muzzle bone is turned, roll and all,
-    // as the aim controller has posed it -- a turret still turning, or one
-    // within its FiringTolerance, misses by as much -- unless its weapon fires
-    // along its solution (UseFiringSolutionInsteadOfAimBone) or it drops
-    // straight down (StraightDownOrdinance). FiringRandomness r then turns that
-    // facing by a pitch and a heading, drawn in that order, each N(0, r) degrees.
+    // Which way it leaves (Moho's CreateProjectile): as its muzzle bone is turned,
+    // roll and all, as the aim controller has posed it -- a turret still turning,
+    // or one within its FiringTolerance, misses by as much -- unless its weapon
+    // fires along its solution (UseFiringSolutionInsteadOfAimBone) or it drops
+    // straight down (StraightDownOrdinance); with no muzzle bone, at its target.
+    // FiringRandomness r then turns that facing by a pitch and a heading, drawn in
+    // that order, each N(0, r) degrees.
     Quaternion launch;
     if (counted_projectile) {
         const f32 across = std::sqrt(facing.x * facing.x + facing.z * facing.z);
@@ -2025,17 +1940,28 @@ Projectile* Weapon::launch(Unit& owner, const Vector3& spawn_pos, const Entity* 
                         : euler_to_quat(osc::dmath::atan2(facing.x, facing.z),
                                         osc::dmath::atan2(-facing.y, across), 0.0f);
     } else {
-        const f32 vl = std::sqrt(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z);
-        Vector3 dir = vl > 0.0f ? Vector3{vel.x / vl, vel.y / vl, vel.z / vl} : owner_facing(owner);
+        Vector3 dir = owner_facing(owner);
         bool along_muzzle = false;
+        const Vector3 m = muzzle_dir.value_or(Vector3{});
+        const f32 ml = std::sqrt(m.x * m.x + m.y * m.y + m.z * m.z);
         if (projectile_physics && projectile_physics->straight_down) {
             dir = {0.0f, -1.0f, 0.0f};
-        } else if (!use_firing_solution && muzzle_dir) {
-            const Vector3& m = *muzzle_dir;
-            const f32 ml = std::sqrt(m.x * m.x + m.y * m.y + m.z * m.z);
-            if (ml > 0.001f) {
-                dir = {m.x / ml, m.y / ml, m.z / ml};
-                along_muzzle = true;
+        } else if (use_firing_solution && has_direction(aiming_at)) {
+            dir = unit_vector(aiming_at);
+        } else if (ml > 0.001f) {
+            dir = {m.x / ml, m.y / ml, m.z / ml};
+            along_muzzle = true;
+        } else {
+            Vector3 to = vel;
+            if (!need_compute_bomb_drop) {
+                to = way(spawn_pos, aim, muzzle_speed_at(dist, nullptr));
+                if (!has_direction(to)) {
+                    to = {dx, dy, dz};
+                }
+            }
+            const f32 length = std::sqrt(to.x * to.x + to.y * to.y + to.z * to.z);
+            if (length > 0.0f) {
+                dir = {to.x / length, to.y / length, to.z / length};
             }
         }
         launch = along_muzzle ? *muzzle : coords_orient_moho(dir);
@@ -2091,9 +2017,12 @@ Projectile* Weapon::launch(Unit& owner, const Vector3& spawn_pos, const Entity* 
 
     const Projectile::BlueprintPhysics physics =
         proj->apply_blueprint_physics(L, &registry.sim_random());
-    // Moho draws MuzzleVelocityRandom after the projectile's own draws.
-    const f32 speed = muzzle_velocity != 0.0f ? muzzle_speed_at(std::sqrt(dist * dist + dy * dy),
-                                                                &registry.sim_random())
+    // Moho takes it from how far the target is now, not where it is led to, and draws
+    // MuzzleVelocityRandom after the projectile's own draws.
+    const Vector3 now = target ? point_on(*target) : aim;
+    const Vector3 off{spawn_pos.x - now.x, spawn_pos.y - now.y, spawn_pos.z - now.z};
+    const f32 away = std::sqrt((off.z * off.z + off.y * off.y) + off.x * off.x);
+    const f32 speed = muzzle_velocity != 0.0f ? muzzle_speed_at(away, &registry.sim_random())
                                               : physics.initial_speed;
     if (!counted_projectile && !need_compute_bomb_drop) {
         vel = {vel.x * speed, vel.y * speed, vel.z * speed};
@@ -2133,8 +2062,7 @@ Projectile* Weapon::launch(Unit& owner, const Vector3& spawn_pos, const Entity* 
     proj->set_orientation(launch);
     proj->arm_lost_target_aim(registry);
 
-    // An arc is gravity's: its shot falls whatever its blueprint says.
-    if (arcs || physics.use_gravity.value_or(true)) {
+    if (physics.use_gravity.value_or(true)) {
         proj->ballistic_accel = -kGravity;
     }
     proj->in_water = in_water;

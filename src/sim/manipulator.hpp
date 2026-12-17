@@ -7,7 +7,6 @@
 
 #include <array>
 #include <memory>
-#include <optional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -277,13 +276,23 @@ public:
     i32 weapon_index() const { return weapon_index_; }
     const std::string& label() const { return label_; }
 
-    /// The weapon's target (world position) and its FiringTolerance.
     void set_target(const Vector3& world, f32 tolerance_radians) {
         target_ = world;
         tolerance_ = tolerance_radians;
         has_target_ = true;
         target_gone_ = false;
+        weapon_aims_ = false;
     }
+    /// Weapon::aim gives it the direction as its unit steps.
+    void set_weapon_target(f32 tolerance_radians) {
+        set_target({}, tolerance_radians);
+        weapon_aims_ = true;
+        direction_ = kNoDirection;
+    }
+    bool takes_direction() const {
+        return weapon_aims_ && has_target_ && !target_gone_ && enabled();
+    }
+    void set_direction(const Vector3& dir) { direction_ = dir; }
     void clear_target() { has_target_ = false; }
     /// Its weapon keeps a target that is dead or gone (Moho's CAiTarget::HasTarget): it holds,
     /// off target.
@@ -314,21 +323,11 @@ public:
     bool tracking_untold() const { return tracking_ != told_tracking_; }
     void set_tracking_told() { told_tracking_ = tracking_; }
     bool may_change_tracking() const;
-    /// Keep where its reference bone stands: it aims from there in its next turn, as Moho's from
-    /// its actor's prior pose.
+    /// Keep where its reference bone stands and faces: it aims from there in its next turn, as
+    /// Moho's from its actor's prior pose.
     void note_pose();
-    /// A lobbing weapon's launch angle above the horizontal: the pitch to
-    /// take instead of the straight line to the target (none: the line).
-    void set_elevation(std::optional<f32> radians) {
-        elevation_ = radians;
-        unsolved_ = false;
-    }
-    /// No arc reaches the target: it holds, off target (Moho's
-    /// CAimManipulator::ManipulatorUpdate when Aim gives no direction).
-    void set_unsolved() {
-        elevation_.reset();
-        unsolved_ = true;
-    }
+    const Vector3& aim_from() const { return aim_from_; }
+    const Vector3& aim_forward() const { return aim_forward_; }
 
 private:
     /// Moho's mResetTime as it tracks: SetResetPoseTime's, else its weapon's
@@ -359,17 +358,18 @@ private:
     i32 reset_pose_ticks_ = 0;
     f32 aim_heading_offset_ = 0; // radians
     Vector3 target_;
-    std::optional<f32> elevation_;
-    bool unsolved_ = false;
+    Vector3 direction_ = kNoDirection;
     f32 tolerance_ = 0;
     i32 reset_ticks_ = 0; // mResetTime
     bool has_target_ = false;
     bool target_gone_ = false;
+    bool weapon_aims_ = false;
     bool on_target_ = false;
     bool builder_arm_ = false;
     bool tracking_ = false;
     bool told_tracking_ = false;
     Vector3 aim_from_;
+    Vector3 aim_forward_{0.0f, 0.0f, 1.0f};
     bool yaw_only_on_target_ = false;
     bool aims_straight_on_disable_ = false;
     bool pitch_led_ = false; // its pitch turned their one bone before its heading

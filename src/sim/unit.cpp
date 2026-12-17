@@ -6252,6 +6252,10 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
         return;
     }
 
+    if (has_aim_manipulator_) {
+        aim_weapons();
+    }
+
     // W7-S2 Phase B: Defer pure, self-contained, non-Seabed manipulators to the post-unit-walk
     // parallel batch (disjoint per-unit m->tick(dt) + !can_defer_pose_ update_pose()).
     if (g_deferred_manip_sink && can_defer_pure_manipulators()) {
@@ -6342,6 +6346,24 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
     }
     if (has_collision_detector_) {
         check_collision_detectors(L);
+    }
+}
+
+void Unit::aim_weapons() {
+    if (dying_ || is_stunned() || is_being_built()) {
+        return;
+    }
+    for (const auto& m : manipulators_) {
+        if (m->kind() != Manipulator::Kind::Aim || m->is_destroyed()) {
+            continue;
+        }
+        auto& aim = static_cast<AimManipulator&>(*m);
+        if (aim.builder_arm() || !(aim.enabled() || aim.aims_straight_on_disable())) {
+            continue;
+        }
+        if (Weapon* weapon = get_weapon(aim.weapon_index())) {
+            weapon->aim(aim, *this);
+        }
     }
 }
 

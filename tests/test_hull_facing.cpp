@@ -515,3 +515,51 @@ TEST_CASE("A turret on a turning hull fires along its aim", "[hull-facing][weapo
     }
     CHECK(shots_while_turning >= 5);
 }
+
+TEST_CASE("A turret leads a target that steps before its unit by one tick more",
+          "[hull-facing][weapons]") {
+    for (const bool older : {true, false}) {
+        INFO("older target " << older);
+        LuaGuard g;
+        SimState sim(g.L, nullptr);
+        flat(sim);
+        Unit* foe = older ? hull(sim, 30.0f, 84.0f) : nullptr;
+        Unit* u = hull(sim, 64.0f, 64.0f, "RULEUMT_None");
+        if (!foe) {
+            foe = hull(sim, 30.0f, 84.0f);
+        }
+        foe->set_army(1);
+        gun(*foe).enabled = false;
+        UnitCommand move;
+        move.type = CommandType::Move;
+        move.target_pos = {120.0f, 7.8f, 84.0f};
+        foe->push_command(move, true);
+
+        osc::sim::BoneData bones;
+        osc::sim::BoneInfo turret;
+        turret.name = "turret";
+        bones.bones.push_back(turret);
+        bones.name_to_index["turret"] = 0;
+        u->set_bone_data(&bones);
+        u->init_animated_bones();
+        auto* aim = static_cast<osc::sim::AimManipulator*>(
+            u->add_manipulator(std::make_unique<osc::sim::AimManipulator>()));
+        aim->set_weapon(0, "Gun");
+        aim->set_yaw_bone(0);
+        aim->set_firing_arc(-180.0f, 180.0f, 3600.0f, 0.0f, 0.0f, 0.0f);
+        gun(*u).enabled = false;
+        gun(*u).lead_target = false;
+        gun(*u).set_target_entity(foe->entity_id());
+
+        ticks(sim, 60);
+        REQUIRE(foe->tick_velocity().x > 0.4f);
+        for (int t = 0; t < 10; ++t) {
+            sim.tick();
+            const Vector3& at = foe->position();
+            const Vector3 more = older ? foe->tick_velocity() : Vector3{};
+            const f32 bearing =
+                osc::dmath::atan2(at.x + more.x - u->position().x, at.z + more.z - u->position().z);
+            CHECK(std::abs(aim->heading() - bearing) / kDeg < 0.1f);
+        }
+    }
+}

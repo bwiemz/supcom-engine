@@ -2,6 +2,7 @@
 #include "sim/anim_cache.hpp"
 #include "sim/army_brain.hpp"
 #include "sim/bone_data.hpp"
+#include "sim/flight_math.hpp"
 #include "sim/projectile.hpp"
 #include "sim/sca_parser.hpp"
 #include "sim/sim_state.hpp"
@@ -542,7 +543,7 @@ Vector3 normalized_or_zero(const Vector3& v) {
     return {v.x / len, v.y / len, v.z / len};
 }
 
-Quaternion shortest_arc(const Vector3& from, const Vector3& to) {
+Quaternion unit_arc(const Vector3& from, const Vector3& to) {
     const Vector3 half = normalized_or_zero({from.x + to.x, from.y + to.y, from.z + to.z});
     const f32 w = from.x * half.x + from.y * half.y + from.z * half.z;
     if (w == 0.0f) {
@@ -598,7 +599,7 @@ Quaternion bone_model_rotation(const PoseLocals& pose, const BoneData& bd, i32 b
 void ThrustManipulator::set_rest(const Vector3& rest) {
     if (owner_ && !owner_->in_manipulator_tick()) owner_->ensure_pose();
     rest_ = rest;
-    orientation_ = shortest_arc(rest_, {0.0f, 1.0f, 0.0f});
+    orientation_ = unit_arc(rest_, {0.0f, 1.0f, 0.0f});
     mark_owner_pose_dirty();
 }
 
@@ -632,7 +633,7 @@ Quaternion ThrustManipulator::turn_toward(const Vector3& local_force) {
     const Vector3 capped{std::min(cap_max_.x, std::max(cap_min_.x, local_force.x)),
                          std::min(cap_max_.y, std::max(cap_min_.y, local_force.y)),
                          std::min(cap_max_.z, std::max(cap_min_.z, local_force.z))};
-    turn_at_most(orientation_, shortest_arc(rest_, normalized_or_zero(capped)), turn_speed_);
+    turn_at_most(orientation_, unit_arc(rest_, normalized_or_zero(capped)), turn_speed_);
     return orientation_;
 }
 
@@ -823,7 +824,7 @@ void AimManipulator::tick(f32 /*dt*/) {
     if (tracks && !still && !target_gone_) {
         reset_ticks_ = hold_ticks(*unit);
         settled_ = false;
-        if (!unsolved_) {
+        if (has_direction(aim_direction(*unit))) {
             turns_in_pose_ = true;
             mark_owner_pose_dirty();
             return;
@@ -854,15 +855,6 @@ void AimManipulator::tick(f32 /*dt*/) {
     }
 }
 
-namespace {
-
-/// Moho's CAimManipulator::Aim gives NaN for no direction, and its update then holds the turret.
-bool has_direction(const Vector3& dir) {
-    return !std::isnan(dir.x) && !std::isnan(dir.y) && !std::isnan(dir.z);
-}
-
-} // namespace
-
 void AimManipulator::apply_pose(PoseLocals& pose) {
     if (builder_arm_) {
         track_build_aim(pose);
@@ -870,13 +862,8 @@ void AimManipulator::apply_pose(PoseLocals& pose) {
     }
     if (turns_in_pose_) {
         turns_in_pose_ = false;
-        const Vector3 dir = aim_direction(*owner_);
-        if (has_direction(dir)) {
-            on_target_ = track(dir, false, &pose, 1.0f);
-            return;
-        }
-        on_target_ = false;
-        pitch_led_ = false;
+        on_target_ = track(aim_direction(*owner_), false, &pose, 1.0f);
+        return;
     }
     turn_bones(pose, !pitch_led_);
     turn_bones(pose, pitch_led_);
@@ -945,15 +932,6 @@ bool rests_on_end(const BoneData& bd, i32 bone) {
     }
     const Quaternion& q = bd.bones[static_cast<size_t>(bone)].local_rotation;
     return std::fabs((q.z * q.y - q.x * q.w) * 2.0f) > 0.70700002f;
-}
-
-Vector3 unit_vector(const Vector3& v) {
-    const f32 length = std::sqrt((v.z * v.z + v.x * v.x) + v.y * v.y);
-    if (!(length > 0.0f)) {
-        return {};
-    }
-    const f32 inv = 1.0f / length;
-    return {v.x * inv, v.y * inv, v.z * inv};
 }
 
 } // namespace
@@ -1028,18 +1006,19 @@ bool AimManipulator::may_change_tracking() const {
     }
     const bool tracks = has_target_ && enabled();
     if (owner_->is_being_built() || owner_->is_stunned() ||
-        (tracks ? unsolved_ || target_gone_ : reset_ticks_ > 0 || settled_)) {
+        (tracks ? target_gone_ : reset_ticks_ > 0 || settled_)) {
         return false;
     }
     Vector3 dir{0.0f, 0.0f, 1.0f};
     if (tracks) {
-        if (!alone_ || (yaw_bone_ == pitch_bone_ && rests_on_end(*bd, yaw_bone_))) {
-            return true;
-        }
-        dir = turned_back(composite_turn(*owner_, nullptr, yaw_bone_), aim_direction(*owner_));
+        dir = aim_direction(*owner_);
         if (!has_direction(dir)) {
             return false;
         }
+        if (!alone_ || (yaw_bone_ == pitch_bone_ && rests_on_end(*bd, yaw_bone_))) {
+            return true;
+        }
+        dir = turned_back(composite_turn(*owner_, nullptr, yaw_bone_), dir);
     }
     return (std::fabs(lane(dir, true, 1.0f).step) > kTurns) != tracking_;
 }
@@ -1053,24 +1032,23 @@ void AimManipulator::turn_bones(PoseLocals& pose, bool heading) const {
 }
 
 Vector3 AimManipulator::aim_direction(const Unit& unit) const {
+    if (weapon_aims_) {
+        return direction_;
+    }
     Vector3 from = aim_from_;
     if (unit.is_mobile()) {
         const Vector3 v = unit.step_velocity();
         from = {from.x + v.x, from.y + v.y, from.z + v.z};
     }
-    const Vector3 way = sub(target_, from);
-    if (!elevation_) {
-        return unit_vector(way);
-    }
-    const f32 flat = std::sqrt(way.x * way.x + way.z * way.z);
-    const f32 across = flat > 0.0f ? osc::dmath::cos(*elevation_) / flat : 0.0f;
-    return {way.x * across, osc::dmath::sin(*elevation_), way.z * across};
+    return unit_vector(sub(target_, from));
 }
 
 void AimManipulator::note_pose() {
     if (const Unit* unit = owner_) {
-        aim_from_ = unit->bone_world_position(
+        const BonePose muzzle = unit->bone_world_transform(
             muzzle_bone_ >= 0 ? muzzle_bone_ : (pitch_bone_ >= 0 ? pitch_bone_ : yaw_bone_));
+        aim_from_ = muzzle.position;
+        aim_forward_ = forward_moho(muzzle.rotation);
     }
 }
 

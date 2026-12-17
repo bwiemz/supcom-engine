@@ -1948,6 +1948,9 @@ public:
     /// Whether no other manipulator turns `aim`'s heading bone or one above it.
     bool aims_alone(const AimManipulator& aim) const;
     void report_tracking(lua_State* L);
+    /// After its own motion, with the targets as they are by now, stepped already or not (Moho's
+    /// CAimManipulator::ManipulatorUpdate).
+    void aim_weapons();
 
     /// Its height with its centre at (x, z), and `facing` tilted to the
     /// ground under its box; normalized unless `normalize` is false (with Moho
