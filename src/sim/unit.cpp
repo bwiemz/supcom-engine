@@ -6214,16 +6214,19 @@ void Unit::aim_builder_arms(const Vector3* at, lua_State* L) {
     }
 }
 
-f32 Unit::anim_motion_scale(f32 dt) const {
-    if (max_speed_ <= 0 || dt <= 0) {
+bool Unit::moves_backward() const {
+    const Vector3& v = step_velocity();
+    const Vector3 ahead = forward_moho(orientation());
+    return v.y * ahead.y + v.z * ahead.z + v.x * ahead.x < 0.0f;
+}
+
+f32 Unit::anim_motion_scale() const {
+    if (max_speed_ <= 0) {
         return 1.0f;
     }
-    // Moho's CAnimationManipulator reads the committed transforms, which this tick's motion has
-    // not advanced yet.
-    const Vector3& p = position();
-    const Vector3& was = last_position();
-    const Vector3 d{p.x - was.x, p.y - was.y, p.z - was.z};
-    const f32 scale = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z) / dt / max_speed_;
+    const Vector3& v = step_velocity();
+    const f32 scale = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z) / max_speed_ * 10.0f;
+    // The turn is the last tick's: Moho compares the committed transforms.
     const Quaternion& q = orientation();
     const Quaternion& turned = last_orientation();
     if ((q.x != turned.x || q.y != turned.y || q.z != turned.z || q.w != turned.w) &&

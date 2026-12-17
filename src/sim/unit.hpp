@@ -2064,7 +2064,9 @@ public:
         return !is_air_unit();
     }
     /// Moho's CAnimationManipulator motion scaling (CreateAnimator(unit, true)).
-    f32 anim_motion_scale(f32 dt) const;
+    f32 anim_motion_scale() const;
+    /// Whether its step is against its facing.
+    bool moves_backward() const;
     void set_creator_id(EntityId id) { creator_id_ = id; }
     bool auto_overcharge() const { return auto_overcharge_; }
     void set_auto_overcharge(bool b) { auto_overcharge_ = b; }
