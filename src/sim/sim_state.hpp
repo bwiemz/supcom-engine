@@ -1553,7 +1553,7 @@ private:
 
     // Precise world-mutation epochs for speculative parallel passes (S1, S2, S3, S4, S5).
     u64 alliance_epoch_ = 1;
-    u64 target_world_epoch_ = 1;
+    std::atomic<u64> target_world_epoch_{1};
     u64 proj_world_epoch_ = 1;
     u64 intel_world_epoch_ = 1;
     u64 order_work_epoch_ = 1;

@@ -1217,7 +1217,7 @@ public:
     };
     struct SpeculativeOrderPlan {
         const SpeculativeOrderScan* entry = nullptr;
-        const u64* world_epoch = nullptr;
+        const std::atomic<u64>* world_epoch = nullptr;
         u64 snapshot_world_epoch = 0;
         const u64* work_epoch = nullptr;
         u64 snapshot_work_epoch = 0;
@@ -2501,9 +2501,15 @@ public:
     void ensure_pose() const;
     bool in_manipulator_tick() const noexcept { return in_manipulator_tick_; }
     u32 pose_serial() const { return pose_serial_; }
+    bool pose_awaited() const {
+        if (!can_defer_pose_) {
+            return false;
+        }
+        const u8 st = pose_state_.load(std::memory_order_acquire);
+        return st == kPoseDirty || st == kPoseComputing;
+    }
     bool is_bone_pose_dirty(i32 bone) const {
-        return can_defer_pose_ && pose_state_.load(std::memory_order_acquire) == kPoseDirty &&
-               bone_affected_by_deferred_pose(bone);
+        return pose_awaited() && bone_affected_by_deferred_pose(bone);
     }
     const std::vector<BonePose>& pose() const {
         ensure_pose();

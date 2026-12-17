@@ -6590,8 +6590,7 @@ BonePose Unit::bone_pose(i32 bone) const {
         const_cast<Unit*>(this)->run_deferred_pure_manipulators(
             static_cast<f32>(SimState::SECONDS_PER_TICK));
     }
-    if (can_defer_pose_ && !in_manipulator_tick_ &&
-        pose_state_.load(std::memory_order_acquire) == kPoseDirty) {
+    if (!in_manipulator_tick_ && pose_awaited()) {
         if (bone_affected_by_deferred_pose(bone)) {
             ensure_pose();
         } else {
@@ -6645,8 +6644,7 @@ BonePose Unit::posed_bone(const BoneData& bd, i32 bone) const {
             static_cast<f32>(SimState::SECONDS_PER_TICK));
     }
     bool use_posed = true;
-    if (can_defer_pose_ && !in_manipulator_tick_ &&
-        pose_state_.load(std::memory_order_acquire) == kPoseDirty) {
+    if (!in_manipulator_tick_ && pose_awaited()) {
         if (bone_affected_by_deferred_pose(bone)) {
             ensure_pose();
         } else {
