@@ -5585,15 +5585,12 @@ static sim::EntityId transfer_unit(lua_State* L, sim::SimState& sim, sim::Entity
     }
 
     // The old one is destroyed: a hand-over, not a loss. A structure's
-    // ground stays occupied by its replacement: the old one's claim goes
-    // without clearing it.
-    fresh = transferable_unit(sim, new_id);
-    if (fresh && !fresh->is_mobile()) {
-        sim.drop_ground_claim(unit_id);
+    // ground stays occupied by its replacement.
+    if (sim::Entity* old = registry.find(unit_id)) {
+        static_cast<sim::Unit*>(old)->set_transferred();
     }
     unit = transferable_unit(sim, unit_id);
     if (unit && unit->lua_table_ref() >= 0) {
-        unit->set_transferred();
         lua_pushcfunction(L, entity_Destroy);
         lua_rawgeti(L, LUA_REGISTRYINDEX, unit->lua_table_ref());
         if (lua_pcall(L, 1, 0, 0) != 0) {
