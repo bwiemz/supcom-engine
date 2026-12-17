@@ -607,6 +607,9 @@ int entity_Kill(lua_State* L) {
         if (sim) {
             sim->drop_adjacency(*unit);
             sim->detach_all_units(*unit, true);
+            sim::SimContext ctx = sim->sim_context();
+            ctx.L = L;
+            unit->end_work(ctx);
         }
         unit->clear_commands();
     }

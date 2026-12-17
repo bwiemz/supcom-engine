@@ -308,6 +308,7 @@ void Unit::note_queue_head_impl() {
 }
 
 void Unit::clear_commands(SimContext& ctx, std::optional<CommandType> issued) {
+    const bool unmade = mobile_build_unmade();
     const bool factory_build = building_factory_order();
     const bool upgrade = upgrading();
     if (!issued || issue_stops_move(*issued)) {
@@ -328,6 +329,9 @@ void Unit::clear_commands(SimContext& ctx, std::optional<CommandType> issued) {
         release_build(ctx.L, ctx.registry);
     }
     end_gone_orders(ctx);
+    if (unmade && !order_step_ended()) {
+        call_lua_method(ctx.L, "OnFailedToBuild");
+    }
 }
 
 namespace {
@@ -468,6 +472,7 @@ void Unit::remove_command(u32 id, SimContext& ctx) {
         command_queue_.erase(it);
         return;
     }
+    const bool unmade = mobile_build_unmade();
     while (command_queue_.front().from_guard) {
         command_queue_.pop_front();
     }
@@ -486,6 +491,9 @@ void Unit::remove_command(u32 id, SimContext& ctx) {
         cancel_enhance(L);
     }
     end_gone_orders(ctx);
+    if (unmade && !order_step_ended()) {
+        call_lua_method(L, "OnFailedToBuild");
+    }
 }
 
 std::optional<size_t> Unit::group_factory_build(int index) const {
@@ -536,7 +544,7 @@ void destroy_unfinished(EntityRegistry& registry, lua_State* L, EntityId target_
 
 // A target that's gone goes as nil (faf-re CScriptObject::OnStopBuild).
 void tell_stop_build(const Unit& builder, lua_State* L, int target_ref, const char* order) {
-    if (!L || builder.lua_table_ref() < 0) {
+    if (!L || builder.dead() || builder.lua_table_ref() < 0) {
         return;
     }
     const int top = lua_gettop(L);
@@ -561,7 +569,7 @@ void tell_stop_build(const Unit& builder, lua_State* L, int target_ref, const ch
 }
 
 void tell_build_failed(const Unit& builder, lua_State* L, int frame_ref, const char* order) {
-    if (builder.destroyed() || builder.lua_table_ref() < 0) {
+    if (builder.destroyed() || builder.dead() || builder.lua_table_ref() < 0) {
         return;
     }
     const int top = lua_gettop(L);
@@ -1424,11 +1432,10 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
         }
         head = command_queue_.empty() ? nullptr : &command_queue_.front(); // scripts ran
     }
-    // So does a repair (its order's, or a guard's help) and a capture:
-    // stopped or replaced, the unit had gone on Repairing or Capturing,
-    // never idle, its consumption paid each tick for no work.
-    if (is_repairing() &&
-        !(head && (head->type == CommandType::Repair || head->type == CommandType::Guard))) {
+    // So does a repair and a capture: stopped or replaced, the unit had
+    // gone on Repairing or Capturing, never idle, its consumption paid
+    // each tick for no work.
+    if (is_repairing() && !(head && head->type == CommandType::Repair)) {
         stop_repairing(ctx.L, ctx.registry);
         if (order_step_ended()) {
             return false;
@@ -2585,27 +2592,17 @@ bool Unit::progress_build(f64 dt, EntityRegistry& registry, lua_State* L,
 
 void Unit::finish_build(EntityRegistry& registry, lua_State* L, bool success,
                         map::PathfindingGrid* grid) {
+    const u32 command = build_command_id_;
+    const bool repairs = build_repairs_;
+    const f32 progress = work_progress_;
     // Retire the task before any script can clear or replace the builder's
     // orders. Keep its target and callback name locally for completion.
-    const EntityId target_id = std::exchange(build_target_id_, EntityId());
-    std::string order;
-    if (structure_cold_) {
-        order = std::exchange(structure_cold_->build_order, std::string());
-        structure_cold_->build_time = 0;
-        structure_cold_->build_cost_mass = 0;
-        structure_cold_->build_cost_energy = 0;
+    const auto [target_id, order] = retire_build();
+    const bool mobile = order == "MobileBuild";
+    if (mobile) {
+        mobile_build_ended_ = true;
+        work_progress_ = progress;
     }
-    build_command_id_ = 0;
-    build_released_with_order_ = false;
-    if (std::exchange(build_repairs_, false)) {
-        set_unit_state("Repairing", false);
-    }
-    if (economy_) {
-        economy_->consumption_mass = 0;
-        economy_->consumption_energy = 0;
-        economy_->consumption_active = false;
-    }
-    work_progress_ = 0.0f;
 
     if (success && target_id) {
         if (auto* sim = get_sim(L); sim && order == "Upgrade") {
@@ -2637,7 +2634,7 @@ void Unit::finish_build(EntityRegistry& registry, lua_State* L, bool success,
                               ? static_cast<Unit*>(target)
                               : nullptr;
 
-            // Call target:OnStopBeingBuilt(builder, layer)
+            // target:OnStopBeingBuilt(its creator, layer), as Moho's Unit::Materialize
             if (target_unit && target_unit->lua_table_ref() >= 0) {
                 lua_rawgeti(L, LUA_REGISTRYINDEX, target_unit->lua_table_ref());
                 int target_tbl = lua_gettop(L);
@@ -2645,8 +2642,9 @@ void Unit::finish_build(EntityRegistry& registry, lua_State* L, bool success,
                 lua_gettable(L, target_tbl);
                 if (lua_isfunction(L, -1)) {
                     lua_pushvalue(L, target_tbl); // self
-                    if (lua_table_ref() >= 0) {
-                        lua_rawgeti(L, LUA_REGISTRYINDEX, lua_table_ref());
+                    const int creator = lua_ref_of(registry, target_unit->creator_id());
+                    if (creator >= 0) {
+                        lua_rawgeti(L, LUA_REGISTRYINDEX, creator);
                     } else {
                         lua_pushnil(L);
                     }
@@ -2704,8 +2702,21 @@ void Unit::finish_build(EntityRegistry& registry, lua_State* L, bool success,
             }
         }
 
+        target = registry.find(target_id);
+        if (repairs && target && !target->destroyed() && !order_step_ended() &&
+            !command_queue_.empty() && command_queue_.front().command_id == command &&
+            command_queue_.front().type == CommandType::Repair &&
+            repair_goes_on(*static_cast<Unit*>(target), registry, L)) {
+            return;
+        }
+        if (mobile) {
+            leave_building_state();
+        }
         tell_stop_build(*this, L, lua_ref_of(registry, target_id),
                         order.empty() ? nullptr : order.c_str());
+        if (mobile) {
+            work_progress_ = 0.0f;
+        }
     } else if (target_id) {
         spdlog::debug("finish_build: entity #{} failed/cancelled build of target #{}", entity_id(),
                       target_id);
@@ -2719,7 +2730,7 @@ void Unit::finish_build(EntityRegistry& registry, lua_State* L, bool success,
         }
 
         // Call builder:OnFailedToBuild()
-        if (lua_table_ref() >= 0) {
+        if (lua_table_ref() >= 0 && !dead()) {
             lua_rawgeti(L, LUA_REGISTRYINDEX, lua_table_ref());
             int builder_tbl = lua_gettop(L);
             lua_pushstring(L, "OnFailedToBuild");
@@ -2764,7 +2775,7 @@ void Unit::call_build_callback(lua_State* L, const char* method, Entity* target,
     lua_pop(L, 1);
 }
 
-void Unit::stop_assisting(lua_State* L, EntityRegistry* registry) {
+std::pair<EntityId, std::string> Unit::retire_build() {
     const EntityId target_id = std::exchange(build_target_id_, EntityId());
     std::string order;
     if (structure_cold_) {
@@ -2784,6 +2795,11 @@ void Unit::stop_assisting(lua_State* L, EntityRegistry* registry) {
         economy_->consumption_active = false;
     }
     work_progress_ = 0.0f;
+    return {target_id, std::move(order)};
+}
+
+void Unit::stop_assisting(lua_State* L, EntityRegistry* registry) {
+    const auto [target_id, order] = retire_build();
     // A callback may clear the queue again or begin a new task.
     if (L && registry && target_id) {
         tell_stop_build(*this, L, lua_ref_of(*registry, target_id),
@@ -2860,40 +2876,78 @@ void Unit::seen_while_paused(lua_State* L, f32 fraction) {
     }
 }
 
-void Unit::release_build(lua_State* L, EntityRegistry& registry) {
-    const bool mobile = build_order() == "MobileBuild";
-    stop_assisting(L, &registry);
-    if (mobile && !order_step_ended()) {
-        call_lua_method(L, "OnFailedToBuild");
+void Unit::leave_building_state() {
+    if (!command_queue_.empty()) {
+        command_queue_.front().building = false;
     }
 }
 
-bool Unit::progress_build_assist(f64 dt, EntityRegistry& registry, lua_State* L, f32 efficiency) {
-    auto* target = registry.find(build_target_id_);
-    if (!target || target->destroyed() || !target->is_unit()) return false;
-
-    const f64 bt = build_time();
-    if (bt <= 0) return false;
-
-    if (target->fraction_complete() >= 1.0f)
-        return false;
-
-    if (paused_ || build_rate_ <= 0) {
-        work_progress_ = target->fraction_complete();
-        if (paused_) {
-            seen_while_paused(L, target->fraction_complete());
-        } else {
-            report_build_progress(L, registry, target->entity_id()); // nothing consumed
-        }
-        return true;
+void Unit::release_build(lua_State* L, EntityRegistry& registry) {
+    if (build_order() != "MobileBuild") {
+        stop_assisting(L, &registry);
+        return;
     }
+    // ~CUnitMobileBuildTask: Building goes before its scripts run, the work progress after.
+    const f32 progress = work_progress_;
+    const auto [target_id, order] = retire_build();
+    mobile_build_ended_ = true;
+    leave_building_state();
+    work_progress_ = progress;
+    if (target_id) {
+        tell_stop_build(*this, L, lua_ref_of(registry, target_id), order.c_str());
+    }
+    if (dead() || !order_step_ended()) {
+        call_lua_method(L, "OnFailedToBuild");
+    }
+    work_progress_ = 0.0f;
+}
 
-    f32 progress_rate = build_rate_ / static_cast<f32>(bt);
-    static_cast<Unit*>(target)->materialize(progress_rate * static_cast<f32>(dt) * efficiency);
-    work_progress_ = target->fraction_complete();
-    report_build_progress(L, registry, target->entity_id());
+bool Unit::mobile_build_unmade() const {
+    return !build_target_id_ && !mobile_build_ended_ && !command_queue_.empty() &&
+           command_queue_.front().type == CommandType::BuildMobile && command_queue_.front().begun;
+}
 
-    return work_progress_ < 1.0f;
+void Unit::end_work(SimContext& ctx) {
+    EntityRegistry& registry = ctx.registry;
+    lua_State* L = ctx.L;
+    const bool unmade = mobile_build_unmade();
+    if (is_reclaiming()) {
+        stop_reclaiming(L, &registry);
+    }
+    if (is_repairing()) {
+        stop_repairing(L, registry);
+    }
+    if (is_capturing()) {
+        stop_capturing(L, registry);
+    }
+    if (silo_assist_id_) {
+        end_silo_assist(L, registry);
+    }
+    if (build_target_id_ && !factory_assist_build_) {
+        if (build_order() == "Upgrade") {
+            cancel_upgrade(registry, L);
+        } else {
+            fail_build(registry, L);
+        }
+    }
+    end_guard_build(registry, L);
+    if (awaits_rebuild()) {
+        drop_rebuild();
+    }
+    if (unmade) {
+        release_navigator();
+        mobile_build_ended_ = true;
+        call_lua_method(L, "OnFailedToBuild");
+    }
+    if (is_enhancing()) {
+        cancel_enhance(L);
+    }
+    end_script_task(L);
+    aim_builder_arms(nullptr, L);
+    free_order_reservation(ctx.sim);
+    if (std::exchange(sacrifice_order_, 0) != 0) {
+        destroy_through_script(registry, L);
+    }
 }
 
 void Unit::begin_reclaim(EntityId target_id, lua_State* L, EntityRegistry& registry) {
@@ -3271,6 +3325,33 @@ bool Unit::upgrades() const {
            has_unit_state("Upgrading");
 }
 
+bool Unit::take_on_repair(const Unit& target, lua_State* L) {
+    const BuildEconomy costs = blueprint_build_economy(L, target.unit_id());
+    if (costs.time <= 0) {
+        return false;
+    }
+    auto& sc = ensure_structure_cold();
+    sc.repair_build_time = costs.time;
+    sc.repair_cost_mass = costs.mass;
+    sc.repair_cost_energy = costs.energy;
+    sc.repair_inherits_work = target.enhances();
+    repair_target_id_ = target.entity_id();
+    auto& ec = economy();
+    ec.consumption_mass = costs.mass * static_cast<f64>(build_rate_) / costs.time;
+    ec.consumption_energy = costs.energy * static_cast<f64>(build_rate_) / costs.time;
+    ec.consumption_active = true;
+    return true;
+}
+
+bool Unit::repair_goes_on(Unit& target, EntityRegistry& registry, lua_State* L) {
+    if ((target.health() >= target.max_health() && !target.shield_needs_repair(registry, L)) ||
+        !take_on_repair(target, L)) {
+        return false;
+    }
+    set_unit_state(UnitState::Repairing, true);
+    return true;
+}
+
 bool Unit::start_repair(const UnitCommand& cmd, EntityRegistry& registry,
                         lua_State* L) {
     auto* target = registry.find(cmd.target_id);
@@ -3279,43 +3360,18 @@ bool Unit::start_repair(const UnitCommand& cmd, EntityRegistry& registry,
 
     // Don't repair units that are being built (use build-assist instead)
     if (target_unit->is_being_built()) return false;
-    const bool enhancing = target_unit->enhances();
     if (target->health() >= target->max_health() &&
-        !target_unit->shield_needs_repair(registry, L) && !enhancing) {
+        !target_unit->shield_needs_repair(registry, L) && !target_unit->enhances()) {
         return false;
     }
 
-    // Its blueprint's BuildTime/BuildCostMass/BuildCostEnergy
-    const BuildEconomy costs = blueprint_build_economy(L, target_unit->unit_id());
-    if (costs.time <= 0) {
-        if (structure_cold_) {
-            structure_cold_->repair_build_time = costs.time;
-            structure_cold_->repair_cost_mass = costs.mass;
-            structure_cold_->repair_cost_energy = costs.energy;
-        }
+    if (!take_on_repair(*target_unit, L)) {
         return false;
-    }
-    auto& sc = ensure_structure_cold();
-    sc.repair_build_time = costs.time;
-    sc.repair_cost_mass = costs.mass;
-    sc.repair_cost_energy = costs.energy;
-
-    repair_target_id_ = cmd.target_id;
-    sc.repair_inherits_work = enhancing;
-
-    // Set economy consumption (same formula as build)
-    {
-        auto& ec = economy();
-        ec.consumption_mass =
-            sc.repair_cost_mass * static_cast<f64>(build_rate_) / sc.repair_build_time;
-        ec.consumption_energy =
-            sc.repair_cost_energy * static_cast<f64>(build_rate_) / sc.repair_build_time;
-        ec.consumption_active = true;
     }
 
     spdlog::debug("start_repair: entity #{} repairing #{} "
                   "(BuildTime={:.0f} BuildRate={:.1f})",
-                  entity_id(), cmd.target_id, sc.repair_build_time, build_rate_);
+                  entity_id(), cmd.target_id, structure_cold_->repair_build_time, build_rate_);
 
     {
         const Vector3 at = target->position();
@@ -7003,10 +7059,15 @@ void Unit::end_silo_assist(lua_State* L, EntityRegistry& registry) {
 }
 
 void Unit::assist_silo_build(f32 rate, f64 dt, f32 efficiency) {
-    if (!silo_building() || paused_) return;
-    silo_->silo_build.progress =
-        std::min(1.0, silo_->silo_build.progress +
-                          static_cast<f64>(rate) * dt / silo_->silo_build.build_time * efficiency);
+    if (!silo_building()) {
+        return;
+    }
+    const f64 step = static_cast<f64>(rate) * dt / silo_->silo_build.build_time * efficiency;
+    f64& progress = silo_->silo_build.progress;
+    progress = std::min(1.0, progress + step);
+    if (!is_building() && !enhancing_) {
+        work_progress_ = static_cast<f32>(progress);
+    }
 }
 
 Weapon* Unit::overcharge_weapon() const {

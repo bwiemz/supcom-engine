@@ -11356,6 +11356,9 @@ void test_missile(TestContext& ctx) {
     lua_check("setup: the waiting launch is cancelled, then a missile arrives; B is paused", R"(
         IssueClearCommands({__osc_c})
         if not __osc_b:IsUnitState('SiloBuildingAmmo') then error('B is not building') end
+        for _, e in __osc_engineers do
+            if not e:IsUnitState('Repairing') then error('an engineer does not help B') end
+        end
         __osc_b:SetPaused(true)
     )");
     // What was asked before the pause is paid on the tick after it.
@@ -11364,10 +11367,14 @@ void test_missile(TestContext& ctx) {
         __osc_paused = {progress = __osc_b:GetWorkProgress(), spent = __osc_consumed(__osc_b, 'Energy')}
     )");
     run(5);
-    lua_check("Test 9: a paused silo's missile waits, and its engineers pay nothing", R"(
-        if __osc_b:GetWorkProgress() ~= __osc_paused.progress then error('B went on building') end
+    lua_check("Test 9: a paused silo's missile goes on by its engineers alone, and they pay", R"(
+        local grown = __osc_b:GetWorkProgress() - __osc_paused.progress
+        local theirs = 5 * 0.1 * 4 * 5 / 2400
+        if math.abs(grown - theirs) > 1e-5 then
+            error(string.format('B made %g, its engineers make %g', grown, theirs))
+        end
         local spent = __osc_consumed(__osc_b, 'Energy') - __osc_paused.spent
-        if spent > 1e-6 then error('B and its engineers spent ' .. spent) end
+        if spent <= 0 then error('B and its engineers spent ' .. spent) end
     )");
     lua_check("setup: B resumes, its engineers paused; C gets its missile", R"(
         __osc_b:SetPaused(false)
@@ -11389,7 +11396,7 @@ void test_missile(TestContext& ctx) {
             e:SetPaused(false)
         end
     )");
-    tick_until([&] { run(1); }, "B's engineers, whose help B's pause ended, repair it again", 30,
+    tick_until([&] { run(1); }, "B's engineers repair it again", 30,
                [&] {
                    return lua_true(ctx.lua_state, R"(
                 (function()

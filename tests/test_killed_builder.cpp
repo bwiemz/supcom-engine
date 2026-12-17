@@ -1,0 +1,543 @@
+// A builder killed or destroyed at its work, as Moho's Unit::Kill (ClearCommandQueue) and ~Unit
+// delete its tasks.
+
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+
+#include "blueprints/blueprint_store.hpp"
+#include "blueprints/footprint.hpp"
+#include "lua/lua_state.hpp"
+#include "lua/moho_bindings.hpp"
+#include "lua/sim_bindings.hpp"
+#include "map/heightmap.hpp"
+#include "map/terrain.hpp"
+#include "sim/army_brain.hpp"
+#include "sim/manipulator.hpp"
+#include "sim/occupancy.hpp"
+#include "sim/prop.hpp"
+#include "sim/sim_state.hpp"
+#include "sim/unit.hpp"
+#include "sim/unit_command.hpp"
+#include "support/tick_until.hpp"
+
+extern "C" {
+#include <lauxlib.h>
+#include <lua.h>
+}
+
+#include <memory>
+#include <string>
+#include <vector>
+
+using osc::f32;
+using osc::sim::CommandType;
+using osc::sim::EntityId;
+using osc::sim::Unit;
+using osc::sim::UnitCommand;
+using osc::test::tick_until;
+
+namespace {
+
+struct World {
+    osc::lua::LuaState state;
+    osc::blueprints::BlueprintStore store{state.raw()};
+    osc::sim::SimState sim{state.raw(), &store};
+
+    World() {
+        osc::sim::GameSetup game;
+        game.scenario = "/maps/test/test_scenario.lua";
+        game.seed = 3;
+        osc::blueprints::NamedFootprint land;
+        land.name = "Vehicle1x1";
+        land.size_x = 1;
+        land.size_z = 1;
+        land.caps = osc::blueprints::occupancy::kLand;
+        land.max_water_depth = 0.05f;
+        land.max_slope = 0.75f;
+        store.add_footprint_class(land);
+        osc::lua::register_moho_bindings(state, sim);
+        osc::lua::register_sim_bindings(state, sim);
+        std::vector<osc::u16> heights(static_cast<size_t>(129) * 129, 1280);
+        osc::map::Heightmap hm(128, 128, 1.0f / 128.0f, std::move(heights));
+        sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
+        sim.build_pathfinding_grid();
+        sim.build_spatial_grid();
+        sim.add_army("ARMY_1", "ARMY_1");
+        sim.add_army("ARMY_2", "ARMY_2");
+        sim.set_fog_of_war("none");
+        sim.set_victory_condition("sandbox");
+        sim.set_game_setup(game);
+        sim.set_moho_pathing(true);
+        osc::sim::ArmyBrain& army = *sim.get_army(0);
+        army.set_extra_storage(1000.0, 1000.0);
+        army.set_stored_resources(1000.0, 1000.0);
+        lua_State* L = state.raw();
+        for (const char* bp : {
+                 "{BlueprintId = 'builder', Categories = {'LAND', 'MOBILE', 'ENGINEER', 'RECLAIM',"
+                 " 'REPAIR'}, Defense = {MaxHealth = 100}, SizeX = 0.6, SizeY = 0.5, SizeZ = 0.6,"
+                 " Footprint = {SizeX = 1, SizeZ = 1},"
+                 " Economy = {BuildRate = 10, MaxBuildDistance = 5, BuildableCategory = {'pgen'}},"
+                 " Physics = {MotionType = 'RULEUMT_Land', MaxSpeed = 2, MaxAcceleration = 2,"
+                 "  MaxBrake = 2, TurnRate = 180, TurnRadius = 0}}",
+                 "{BlueprintId = 'pgen', Categories = {'STRUCTURE'}, Defense = {MaxHealth = 100},"
+                 " SizeX = 1.6, SizeY = 1, SizeZ = 1.6, Footprint = {SizeX = 2, SizeZ = 2},"
+                 " Economy = {BuildTime = 50, BuildCostEnergy = 1, BuildCostMass = 1},"
+                 " Physics = {MotionType = 'RULEUMT_None'}}",
+                 "{BlueprintId = 'mex1', Categories = {'STRUCTURE'}, Defense = {MaxHealth = 100},"
+                 " Footprint = {SizeX = 2, SizeZ = 2}, General = {UpgradesTo = 'mex2'},"
+                 " Economy = {BuildRate = 10, BuildableCategory = {'mex2'}},"
+                 " Physics = {MotionType = 'RULEUMT_None',"
+                 "  BuildOnLayerCaps = {LAYER_Land = true}}}",
+                 "{BlueprintId = 'mex2', Categories = {'STRUCTURE'}, Defense = {MaxHealth = 100},"
+                 " Footprint = {SizeX = 2, SizeZ = 2}, General = {UpgradesFrom = 'mex1'},"
+                 " Economy = {BuildTime = 50, BuildCostMass = 1, BuildCostEnergy = 1},"
+                 " Physics = {MotionType = 'RULEUMT_None',"
+                 "  BuildOnLayerCaps = {LAYER_Land = true}}}",
+                 "{BlueprintId = 'fac', CategoriesHash = {STRUCTURE = true, FACTORY = true},"
+                 " Economy = {BuildRate = 10, BuildableCategory = {'MOBILE TECH1'}},"
+                 " Defense = {MaxHealth = 100}}",
+                 "{BlueprintId = 't1', CategoriesHash = {MOBILE = true, TECH1 = true},"
+                 " Economy = {BuildTime = 50, BuildCostMass = 1, BuildCostEnergy = 1},"
+                 " Defense = {MaxHealth = 10}}",
+             }) {
+            REQUIRE(state.do_string(std::string("return ") + bp).ok());
+            store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+            lua_pop(L, 1);
+        }
+        store.expose_to_lua(L);
+        run(R"(
+            Plain = setmetatable({}, {__index = moho.unit_methods})
+            Plain.__index = Plain
+            function Plain:CheckBuildRestriction(bp) return self:CanBuild(bp.BlueprintId) end
+            function Plain:GetReclaimCosts(target) return 100, 0, 30 end
+            function Plain:GetCaptureCosts(target) return 100, 10, 0 end
+            heard = ''
+            for _, name in ipairs({'OnStopBuild', 'OnFailedToBuild', 'OnFailedToBeBuilt',
+                                   'OnStopReclaim', 'OnFailedCapture', 'OnFailedBeingCaptured',
+                                   'OnStartSacrifice', 'OnKilled', 'OnDestroy'}) do
+                local what = name
+                Plain[what] = function(self)
+                    heard = heard .. (self.tag or 'frame') .. ' ' .. what .. '; '
+                end
+            end
+        )");
+        lua_pushstring(L, "__osc_unit_script_classes");
+        lua_newtable(L);
+        for (const char* id : {"builder", "pgen", "mex1", "mex2", "fac", "t1"}) {
+            lua_pushstring(L, id);
+            lua_getglobal(L, "Plain");
+            lua_rawset(L, -3);
+        }
+        lua_rawset(L, LUA_REGISTRYINDEX);
+        lua_settop(L, 0);
+    }
+
+    void run(const std::string& code) {
+        const auto r = state.do_string(code);
+        INFO((r.ok() ? std::string() : r.error().message));
+        REQUIRE(r.ok());
+    }
+
+    Unit& make(const std::string& tag, const std::string& bp, int army, f32 x, f32 z) {
+        run(tag + " = CreateUnit('" + bp + "', " + std::to_string(army) + ", " + std::to_string(x) +
+            ", 10, " + std::to_string(z) + ") " + tag + ".tag = '" + tag + "'");
+        lua_State* L = state.raw();
+        lua_getglobal(L, tag.c_str());
+        lua_pushstring(L, "_c_object");
+        lua_rawget(L, -2);
+        auto* u = static_cast<Unit*>(lua_touserdata(L, -1));
+        lua_settop(L, 0);
+        REQUIRE(u);
+        return *u;
+    }
+
+    EntityId tree(f32 x, f32 z) {
+        auto p = std::make_unique<osc::sim::Prop>();
+        p->set_position({x, 10.0f, z});
+        p->reclaimable_category = true;
+        p->reclaim_mass_max = 30.0f;
+        p->set_collision_shape(
+            {osc::sim::CollisionShapeType::BOX, 0.0f, 0.5f, 0.0f, 0.5f, 0.5f, 0.5f});
+        osc::sim::Prop* raw = p.get();
+        sim.entity_registry().register_entity(std::move(p));
+        lua_State* L = state.raw();
+        lua_newtable(L);
+        lua_pushstring(L, "_c_object");
+        lua_pushlightuserdata(L, raw);
+        lua_rawset(L, -3);
+        raw->set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
+        return raw->entity_id();
+    }
+
+    void order(Unit& u, CommandType type, const Unit& target) {
+        order(u, type, target.entity_id(), target.position());
+    }
+
+    void order(Unit& u, CommandType type, EntityId target, const osc::sim::Vector3& at) {
+        UnitCommand c;
+        c.type = type;
+        c.target_id = target;
+        c.target_pos = at;
+        sim.number_command(c);
+        u.push_command(c, false);
+    }
+
+    void order(Unit& u, CommandType type, const char* bp, f32 x, f32 z) {
+        UnitCommand c;
+        c.type = type;
+        c.blueprint_id = bp;
+        c.target_pos = {x, 10.0f, z};
+        sim.number_command(c);
+        u.push_command(c, false);
+    }
+
+    template <typename Done> void until(const char* what, Done&& done) {
+        tick_until([&] { sim.tick(); }, what, 120, done);
+        run("heard = ''");
+    }
+
+    std::string heard() {
+        lua_State* L = state.raw();
+        lua_getglobal(L, "heard");
+        std::string s = lua_tostring(L, -1);
+        lua_pop(L, 1);
+        return s;
+    }
+
+    const Unit* unit(EntityId id) const {
+        return static_cast<const Unit*>(sim.entity_registry().find(id));
+    }
+};
+
+bool holds_ground(const Unit& u) {
+    const osc::sim::OccupancyRect& r = u.reserved_ground();
+    return r.x1 > r.x0 && r.z1 > r.z0;
+}
+
+} // namespace
+
+TEST_CASE("An engineer killed at a build hears OnFailedToBuild before its OnKilled, and no "
+          "OnStopBuild; its building stays unfinished",
+          "[kill][build]") {
+    World w;
+    Unit& a = w.make("a", "builder", 1, 20.5f, 20.5f);
+    auto aim = std::make_unique<osc::sim::AimManipulator>();
+    aim->set_builder_arm(true);
+    const osc::sim::AimManipulator* arm = aim.get();
+    a.add_manipulator(std::move(aim));
+    w.order(a, CommandType::BuildMobile, "pgen", 24.0f, 20.0f);
+    w.until("the build begins", [&] { return a.is_building(); });
+    for (int t = 0; t < 5; ++t) {
+        w.sim.tick();
+    }
+    REQUIRE(a.work_progress() > 0.0f);
+    REQUIRE(arm->has_target());
+    const EntityId frame = a.build_target_id();
+
+    w.run("a:Kill()");
+    CHECK(w.heard() == "a OnFailedToBuild; a OnKilled; ");
+    CHECK_FALSE(a.is_building());
+    CHECK(a.work_progress() == 0.0f);
+    CHECK_FALSE(arm->has_target());
+    w.sim.tick();
+    CHECK(w.heard() == "a OnFailedToBuild; a OnKilled; ");
+    REQUIRE(w.unit(frame));
+    CHECK(w.unit(frame)->is_being_built());
+}
+
+TEST_CASE("An engineer killed before its build's unit is made hears OnFailedToBuild all the same",
+          "[kill][build]") {
+    World w;
+    Unit& a = w.make("a", "builder", 1, 20.5f, 20.5f);
+
+    SECTION("walking to the site: it gives up the place it reserved there") {
+        w.order(a, CommandType::BuildMobile, "pgen", 60.0f, 20.0f);
+        w.until("it sets out", [&] { return a.is_moving(); });
+        REQUIRE(holds_ground(a));
+        w.run("a:Kill()");
+        CHECK(w.heard() == "a OnFailedToBuild; a OnKilled; ");
+        CHECK_FALSE(holds_ground(a));
+    }
+    SECTION("reclaiming a tree off the site: the reclaim stops first") {
+        w.tree(24.0f, 20.0f);
+        w.order(a, CommandType::BuildMobile, "pgen", 24.0f, 20.0f);
+        w.until("it reclaims the tree", [&] { return a.is_reclaiming(); });
+        w.run("a:Kill()");
+        CHECK(w.heard() == "a OnStopReclaim; a OnFailedToBuild; a OnKilled; ");
+        CHECK_FALSE(a.is_reclaiming());
+    }
+    SECTION("but not with its order still in the queue behind another") {
+        w.order(a, CommandType::Move, EntityId(), {60.0f, 10.0f, 60.0f});
+        w.order(a, CommandType::BuildMobile, "pgen", 24.0f, 20.0f);
+        w.until("it sets out", [&] { return a.is_moving(); });
+        w.run("a:Kill()");
+        CHECK(w.heard() == "a OnKilled; ");
+    }
+}
+
+TEST_CASE("An engineer hears of its build's end neither Building nor Moving any more, its work "
+          "progress still what it was",
+          "[kill][build]") {
+    World w;
+    Unit& a = w.make("a", "builder", 1, 20.5f, 20.5f);
+    w.run(R"(
+        for _, name in ipairs({'OnStopBuild', 'OnFailedToBuild'}) do
+            local what = name
+            Plain[what] = function(self)
+                heard = heard .. what
+                for _, state in ipairs({'Building', 'Moving'}) do
+                    if self:IsUnitState(state) then heard = heard .. ' ' .. state end
+                end
+                heard = heard .. '; '
+                seen = self:GetWorkProgress()
+            end
+        end
+    )");
+    const auto builds = [&] {
+        w.order(a, CommandType::BuildMobile, "pgen", 24.0f, 20.0f);
+        w.until("the build is under way", [&] { return a.work_progress() > 0.1f; });
+    };
+
+    SECTION("killed on its way") {
+        w.order(a, CommandType::BuildMobile, "pgen", 60.0f, 20.0f);
+        w.until("it sets out", [&] { return a.is_moving(); });
+        w.run("a:Kill()");
+        CHECK(w.heard() == "OnFailedToBuild; a OnKilled; ");
+    }
+    SECTION("killed") {
+        builds();
+        w.run("before = a:GetWorkProgress() a:Kill() assert(seen == before)");
+        CHECK(w.heard() == "OnFailedToBuild; a OnKilled; ");
+    }
+    SECTION("stopped") {
+        builds();
+        w.run("before = a:GetWorkProgress() IssueClearCommands({a}) assert(seen == before)");
+        CHECK(w.heard() == "OnStopBuild; OnFailedToBuild; ");
+    }
+    SECTION("done") {
+        builds();
+        tick_until([&] { w.sim.tick(); }, "the building is done", 120,
+                   [&] { return !a.is_building(); });
+        w.run("assert(seen == 1)");
+        CHECK(w.heard() == "OnStopBuild; ");
+    }
+    CHECK(a.work_progress() == 0.0f);
+}
+
+TEST_CASE("An engineer whose script kills it as its build ends doesn't hear OnFailedToBuild",
+          "[kill][build]") {
+    World w;
+    Unit& a = w.make("a", "builder", 1, 20.5f, 20.5f);
+    w.run("function Plain:OnStopBuild() heard = heard .. 'stop; ' self:Kill() end");
+    w.order(a, CommandType::BuildMobile, "pgen", 24.0f, 20.0f);
+    tick_until([&] { w.sim.tick(); }, "the building is done", 120, [&] { return a.is_dying(); });
+    CHECK(w.heard() == "stop; a OnKilled; ");
+}
+
+TEST_CASE("A building killed as it upgrades takes the unfinished upgrade with it, and neither "
+          "hears of the build",
+          "[kill][upgrade]") {
+    World w;
+    Unit& a = w.make("a", "mex1", 1, 40.0f, 40.0f);
+    w.order(a, CommandType::Upgrade, "mex2", 40.0f, 40.0f);
+    w.until("the upgrade begins", [&] { return a.is_building(); });
+    const EntityId frame = a.build_target_id();
+
+    w.run("a:Kill()");
+    CHECK(w.heard() == "a OnKilled; ");
+    CHECK_FALSE(a.is_building());
+    REQUIRE(w.unit(frame));
+    CHECK(w.unit(frame)->destroyed());
+    w.sim.tick();
+    CHECK(w.heard() == "a OnKilled; frame OnDestroy; ");
+    CHECK_FALSE(w.unit(frame));
+    CHECK(w.sim.occupancy().ground_at(39, 39));
+}
+
+TEST_CASE("A factory killed at a build lets its unfinished unit go, and neither hears of it",
+          "[kill][build]") {
+    World w;
+    Unit& a = w.make("a", "fac", 1, 40.0f, 40.0f);
+    w.order(a, CommandType::BuildFactory, "t1", 40.0f, 40.0f);
+    w.until("the build begins", [&] { return a.is_building(); });
+    const EntityId frame = a.build_target_id();
+
+    w.run("a:Kill()");
+    CHECK(w.heard() == "a OnKilled; ");
+    CHECK_FALSE(a.is_building());
+    CHECK(a.work_progress() == 0.0f);
+    REQUIRE(w.unit(frame));
+    CHECK_FALSE(w.unit(frame)->destroyed());
+}
+
+TEST_CASE("An engineer killed as it helps a build or repairs stops Repairing and hears nothing",
+          "[kill][repair]") {
+    const bool unfinished = GENERATE(true, false);
+    CAPTURE(unfinished);
+    World w;
+    Unit& target = w.make("target", "pgen", 1, 24.0f, 20.0f);
+    target.set_health(50.0f);
+    if (unfinished) {
+        target.set_fraction_complete(0.5f);
+        target.set_is_being_built(true);
+    }
+    Unit& a = w.make("a", "builder", 1, 20.5f, 20.5f);
+    w.order(a, CommandType::Repair, target);
+    w.until("the repair begins", [&] { return a.is_building() || a.is_repairing(); });
+    REQUIRE(a.is_building() == unfinished);
+
+    w.run("a:Kill()");
+    CHECK(w.heard() == "a OnKilled; ");
+    CHECK_FALSE(a.is_building());
+    CHECK_FALSE(a.is_repairing());
+    CHECK_FALSE(a.has_unit_state("Repairing"));
+}
+
+TEST_CASE("An engineer killed as it reclaims hears OnStopReclaim before its OnKilled",
+          "[kill][reclaim]") {
+    World w;
+    const EntityId tree = w.tree(24.0f, 20.0f);
+    Unit& a = w.make("a", "builder", 1, 20.5f, 20.5f);
+    w.order(a, CommandType::Reclaim, tree, {24.0f, 10.0f, 20.0f});
+    w.until("the reclaim begins", [&] { return a.is_reclaiming(); });
+
+    w.run("a:Kill()");
+    CHECK(w.heard() == "a OnStopReclaim; a OnKilled; ");
+    CHECK_FALSE(a.is_reclaiming());
+}
+
+TEST_CASE("A captor killed loses its target before its OnKilled", "[kill][capture]") {
+    World w;
+    Unit& target = w.make("target", "pgen", 2, 24.0f, 20.0f);
+    Unit& a = w.make("a", "builder", 1, 20.5f, 20.5f);
+    w.order(a, CommandType::Capture, target);
+    w.until("the capture begins", [&] { return target.is_being_captured(); });
+
+    w.run("a:Kill()");
+    CHECK(w.heard() == "target OnFailedBeingCaptured; a OnFailedCapture; a OnKilled; ");
+    CHECK_FALSE(a.is_capturing());
+    CHECK_FALSE(target.is_being_captured());
+}
+
+TEST_CASE("An engineer killed as it begins a sacrifice is gone with the tick",
+          "[kill][sacrifice]") {
+    World w;
+    Unit& target = w.make("target", "pgen", 1, 24.0f, 20.0f);
+    target.set_health(50.0f);
+    Unit& a = w.make("a", "builder", 1, 20.5f, 20.5f);
+    const EntityId id = a.entity_id();
+    w.order(a, CommandType::Sacrifice, target);
+    tick_until([&] { w.sim.tick(); }, "the sacrifice begins", 120,
+               [&] { return w.heard() == "a OnStartSacrifice; "; });
+
+    w.run("heard = '' a:Kill()");
+    CHECK(a.destroyed());
+    w.sim.tick();
+    CHECK(w.heard() == "a OnKilled; a OnDestroy; ");
+    CHECK_FALSE(w.unit(id));
+    CHECK(target.health() == 50.0f);
+}
+
+TEST_CASE("A builder destroyed without a kill ends its work after its OnDestroy", "[kill][build]") {
+    World w;
+
+    SECTION("an engineer at a build") {
+        Unit& a = w.make("a", "builder", 1, 20.5f, 20.5f);
+        w.order(a, CommandType::BuildMobile, "pgen", 24.0f, 20.0f);
+        w.until("the build begins", [&] { return a.is_building(); });
+        const EntityId frame = a.build_target_id();
+        w.run("moho.entity_methods.Destroy(a)");
+        w.sim.tick();
+        CHECK(w.heard() == "a OnDestroy; a OnFailedToBuild; ");
+        REQUIRE(w.unit(frame));
+        CHECK_FALSE(w.unit(frame)->destroyed());
+    }
+    SECTION("a captor") {
+        Unit& target = w.make("target", "pgen", 2, 24.0f, 20.0f);
+        Unit& a = w.make("a", "builder", 1, 20.5f, 20.5f);
+        w.order(a, CommandType::Capture, target);
+        w.until("the capture begins", [&] { return target.is_being_captured(); });
+        w.run("moho.entity_methods.Destroy(a)");
+        w.sim.tick();
+        CHECK(w.heard() == "a OnDestroy; target OnFailedBeingCaptured; a OnFailedCapture; ");
+        CHECK_FALSE(target.is_being_captured());
+    }
+    SECTION("an upgrading building given to another army: the new one keeps its ground") {
+        Unit& a = w.make("a", "mex1", 1, 40.0f, 40.0f);
+        w.order(a, CommandType::Upgrade, "mex2", 40.0f, 40.0f);
+        w.until("the upgrade begins", [&] { return a.is_building(); });
+        const EntityId frame = a.build_target_id();
+        w.run("b = ChangeUnitArmy(a, 2) b.tag = 'b'");
+        for (int t = 0; t < 3; ++t) {
+            w.sim.tick();
+        }
+        CHECK_FALSE(w.unit(frame));
+        CHECK(w.heard() == "a OnDestroy; frame OnDestroy; ");
+        CHECK(w.sim.occupancy().ground_at(39, 39));
+    }
+    SECTION("an upgrading building: its unfinished upgrade goes a tick after it") {
+        Unit& a = w.make("a", "mex1", 1, 40.0f, 40.0f);
+        const EntityId id = a.entity_id();
+        w.order(a, CommandType::Upgrade, "mex2", 40.0f, 40.0f);
+        w.until("the upgrade begins", [&] { return a.is_building(); });
+        const EntityId frame = a.build_target_id();
+        w.run("moho.entity_methods.Destroy(a)");
+        w.sim.tick();
+        CHECK(w.heard() == "a OnDestroy; ");
+        CHECK_FALSE(w.unit(id));
+        REQUIRE(w.unit(frame));
+        CHECK(w.unit(frame)->destroyed());
+        w.sim.tick();
+        CHECK(w.heard() == "a OnDestroy; frame OnDestroy; ");
+        CHECK_FALSE(w.unit(frame));
+        CHECK_FALSE(w.sim.occupancy().ground_at(39, 39));
+    }
+}
+
+TEST_CASE("An engineer whose build order is taken away before its unit is made hears "
+          "OnFailedToBuild, once",
+          "[build]") {
+    World w;
+    Unit& a = w.make("a", "builder", 1, 20.5f, 20.5f);
+    const std::string way =
+        GENERATE("IssueClearCommands({a})", "a:Stop()", "a new order", "the order removed");
+    const bool clearing = GENERATE(false, true);
+    CAPTURE(way, clearing);
+    if (clearing) {
+        w.tree(24.0f, 20.0f);
+    }
+    w.order(a, CommandType::BuildMobile, "pgen", clearing ? 24.0f : 60.0f, 20.0f);
+    const auto under_way = [&] { return clearing ? a.is_reclaiming() : a.is_moving(); };
+    w.until("the order is under way", under_way);
+
+    if (way == "a new order") {
+        UnitCommand move;
+        move.type = CommandType::Move;
+        move.target_pos = {20.0f, 10.0f, 60.0f};
+        w.sim.route_command({a.entity_id()}, move, true);
+    } else if (way == "the order removed") {
+        osc::sim::SimContext ctx = w.sim.sim_context();
+        a.remove_command(a.command_queue().front().command_id, ctx);
+    } else {
+        w.run(way);
+    }
+    std::string told = "a OnFailedToBuild; ";
+    if (clearing) {
+        told = "a OnStopReclaim; " + told;
+    }
+    CHECK(w.heard() == told);
+    for (int t = 0; t < 3; ++t) {
+        w.sim.tick();
+    }
+    CHECK(w.heard() == told);
+}
+
+TEST_CASE("A build order taken away before it comes up fails nothing", "[build]") {
+    World w;
+    Unit& a = w.make("a", "builder", 1, 20.5f, 20.5f);
+    w.order(a, CommandType::Move, EntityId(), {60.0f, 10.0f, 60.0f});
+    w.order(a, CommandType::BuildMobile, "pgen", 24.0f, 20.0f);
+    w.until("it sets out", [&] { return a.is_moving(); });
+    w.run("IssueClearCommands({a})");
+    CHECK(w.heard().empty());
+}

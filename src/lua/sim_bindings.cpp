@@ -5585,15 +5585,12 @@ static sim::EntityId transfer_unit(lua_State* L, sim::SimState& sim, sim::Entity
     }
 
     // The old one is destroyed: a hand-over, not a loss. A structure's
-    // ground stays occupied by its replacement: the old one's claim goes
-    // without clearing it.
-    fresh = transferable_unit(sim, new_id);
-    if (fresh && !fresh->is_mobile()) {
-        sim.drop_ground_claim(unit_id);
+    // ground stays occupied by its replacement.
+    if (sim::Entity* old = registry.find(unit_id)) {
+        static_cast<sim::Unit*>(old)->set_transferred();
     }
     unit = transferable_unit(sim, unit_id);
     if (unit && unit->lua_table_ref() >= 0) {
-        unit->set_transferred();
         lua_pushcfunction(L, entity_Destroy);
         lua_rawgeti(L, LUA_REGISTRYINDEX, unit->lua_table_ref());
         if (lua_pcall(L, 1, 0, 0) != 0) {
@@ -5613,8 +5610,7 @@ static sim::EntityId transfer_unit(lua_State* L, sim::SimState& sim, sim::Entity
 /// 4. The repeat flag carries over, `to` told OnStartRepeatQueue or
 ///    OnStopRepeatQueue as it turns on or off.
 /// 5. `to` keeps `from`'s share of health.
-/// Units guarding `from` do not guard `to`: their orders name `from`, which
-/// dies right after (retail: they go idle as the upgrade finishes).
+/// 6. Units guarding `from` guard `to`.
 /// (Moho also queues the pair for the allies' UI; the engine's selection
 /// follows an upgrade on its own.)
 static int l_NotifyUpgrade(lua_State* L) {
@@ -5678,6 +5674,11 @@ static int l_NotifyUpgrade(lua_State* L) {
         const f32 health = to->max_health() * (from->health() / from->max_health());
         if (health != to->health()) to->set_health(health);
     }
+    sim->entity_registry().for_each_unit([&](sim::Entity& e) {
+        if (!e.destroyed() && e.is_unit()) {
+            static_cast<sim::Unit&>(e).retarget_guard(from_id, to_id);
+        }
+    });
     return 0;
 }
 

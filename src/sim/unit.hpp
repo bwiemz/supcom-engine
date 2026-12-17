@@ -1149,6 +1149,20 @@ public:
     /// `cmd` at the back of the queue as it is (NotifyUpgrade's copy of an
     /// old unit's orders, a patrol's points in their order).
     void append_command(const UnitCommand& cmd) { command_queue_.push_back(cmd); }
+    /// Its Guard of `from`, if it carries one out, becomes one of `to`.
+    void retarget_guard(EntityId from, EntityId to) {
+        for (UnitCommand& cmd : command_queue_) {
+            if (!cmd.from_guard) {
+                if (cmd.type == CommandType::Guard && cmd.target_id == from) {
+                    cmd.target_id = to;
+                }
+                return;
+            }
+            if (cmd.leash_anchor_id == from) {
+                cmd.leash_anchor_id = to;
+            }
+        }
+    }
     void clear_commands(const char* source = "?");
     /// Moho's IAiNavigator::AbortMove (CAiNavigatorImpl, CAiNavigatorAir).
     void abort_move();
@@ -1295,12 +1309,15 @@ public:
 
     /// Assist helpers (Guard command)
     void stop_assisting(lua_State* L = nullptr, EntityRegistry* registry = nullptr);
+    /// The build put down, no script told: its target and its order.
+    std::pair<EntityId, std::string> retire_build();
     /// A build that ends with its order, let go (faf-re ~CUnitMobileBuildTask,
     /// ~CUnitRepairTask): OnStopBuild, then OnFailedToBuild for a mobile build.
     void release_build(lua_State* L, EntityRegistry& registry);
+    void leave_building_state();
+    /// Moho's CUnitMobileBuildTask under way, its unit not made yet.
+    bool mobile_build_unmade() const;
     void call_build_callback(lua_State* L, const char* method, Entity* target, const char* order);
-    bool progress_build_assist(f64 dt, EntityRegistry& registry, lua_State* L,
-                               f32 efficiency = 1.0f);
     /// Moho's CBuildTaskHelper::UpdateWorkProgress, after a step of the build: when its fraction
     /// crosses a quarter, a half or three quarters since this builder last saw it (0 as its work
     /// on it begins), its script hears OnBuildProgress(unit, old, new) and the unit's
@@ -1347,6 +1364,11 @@ public:
         return structure_cold_ && structure_cold_->repair_inherits_work;
     }
     bool start_repair(const UnitCommand& cmd, EntityRegistry& registry, lua_State* L);
+    /// The repair of `target` under way, its costs asked for; false for one that takes no time.
+    bool take_on_repair(const Unit& target, lua_State* L);
+    /// Moho's CUnitRepairTask once its target is built: damaged still, it repairs that as the same
+    /// work, no script told.
+    bool repair_goes_on(Unit& target, EntityRegistry& registry, lua_State* L);
     bool progress_repair(f64 dt, EntityRegistry& registry, lua_State* L,
                           f32 efficiency = 1.0f);
     void stop_repairing(lua_State* L, EntityRegistry& registry);
@@ -2103,7 +2125,12 @@ public:
     /// economy or targeting, only its manipulators run. One killed in flight
     /// falls until it lands.
     bool is_dying() const { return dying_; }
+    /// Moho's mIsDead, set by Unit::Kill and Unit::OnDestroy.
+    bool dead() const { return dying_ || script_destroy_notified(); }
     void begin_dying();
+    /// The ends of the builders' tasks, which Moho deletes in Unit::Kill (ClearCommandQueue) and
+    /// in ~Unit. They tell a dead unit less than a living one: CBuildTaskHelper::OnStopBuild.
+    void end_work(SimContext& ctx);
     /// Moho's CUnitMotion::MotionTick for a dead unit, none while it is being built. An aircraft
     /// in flight, or a transport hovering instead of landing, neither stunned nor Immobile,
     /// starts to fall (CalcMoveAir); a falling one falls on (CalcMoveBallistic) until it meets
@@ -2968,6 +2995,8 @@ private:
     /// Whether Moho's guard task of `guarded` returns 7, not 1: its constructor
     /// set neither mDisableReactionState nor mDisableBestEnemySearch.
     bool guard_sleeps(const Unit* guarded) const;
+    /// Moho's RefreshGuardedUnitFromTarget: a REBUILDER binds no structure it guards.
+    bool guard_binds(const Unit& ward) const;
     /// A guard's fight (Moho's guard task, GetBestEnemy and its Starting
     /// state): going home after one, or, every 6 ticks, an enemy within its
     /// GuardScanRadius taken on as an Attack ahead of the guard. The step,
@@ -3021,9 +3050,9 @@ private:
     /// it builds alongside any builder, and completes it if it gets there
     /// first.
     OrderStep order_repair_construction(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff,
-                                        Unit& target, bool task_waits = false);
-    static const Unit* guard_repair_reach(const UnitCommand& cmd, const Unit& target,
-                                          EntityRegistry& registry);
+                                        Unit& target);
+    /// The factory building `target`, or `target` itself.
+    static const Unit* building_factory(const Unit& target, EntityRegistry& registry);
     static Unit* guard_repair_target(Unit& target, EntityRegistry& registry);
     /// Moho's CUnitRepairTask with isSilo.
     OrderStep order_silo_assist(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff,
@@ -3745,6 +3774,7 @@ private:
     bool enhancing_ = false;
     bool factory_assist_build_ = false;
     bool build_released_with_order_ = false;
+    bool mobile_build_ended_ = false;
     bool build_repairs_ = false;
     bool silo_assist_renewed_ = false;
     bool teleporting_ = false;
