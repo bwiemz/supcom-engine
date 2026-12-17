@@ -266,8 +266,8 @@ if(OSC_BUILD_TESTS)
         set_tests_properties(arch.retail_ref_self_test PROPERTIES LABELS "arch" TIMEOUT 60)
 
         # The docs' status numbers are this build's (tools/status_metrics.py):
-        # a change that adds tests updates docs/current-state.md with them.
-        # Not on Windows, whose build leaves out some POSIX-only tests.
+        # a change that moves one updates docs/current-state.md with it.
+        # Not on Windows, whose build registers fewer tests.
         if(UNIX)
             add_test(NAME arch.status_metrics
                      COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/status_metrics.py

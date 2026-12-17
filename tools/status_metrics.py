@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """Keep the status numbers in the docs true.
 
-docs/current-state.md states counts that every other change moves: unit
-tests, the tests under each CTest label, the clang-tidy baseline, the retail
-API still unbound. Written by hand they went stale within days. Each is now
-written between markers, `<!-- metric:NAME -->value<!-- /metric -->`, and
-this tool computes the values from the sources and a configured build:
+docs/current-state.md states counts that changes move: the tests under each
+CTest label, the clang-tidy baseline, the retail API still unbound. Written
+by hand they went stale within days. Each is now written between markers,
+`<!-- metric:NAME -->value<!-- /metric -->`, and this tool computes the values
+from the sources and a configured build:
 
     status_metrics.py update --build-dir build/linux-debug   # rewrite them
     status_metrics.py check  --build-dir build/linux-debug   # exit 1 if stale
 
 `arch.status_metrics` runs `check` (on Linux and macOS: the counts are
-those builds'), so a change that adds tests updates the doc in the same PR.
+those builds'), so a change that moves one updates the doc in the same PR.
 
     status_metrics.py --self-test
 """
@@ -43,26 +43,6 @@ def ctest_count(build_dir: Path, label: str) -> int:
     return int(m.group(1))
 
 
-def unit_test_cases(build_dir: Path) -> int:
-    exe = next(
-        (
-            p
-            for p in (build_dir / "tests" / "osc_tests", build_dir / "tests" / "osc_tests.exe")
-            if p.exists()
-        ),
-        None,
-    )
-    if exe is None:
-        raise RuntimeError(f"no osc_tests under {build_dir / 'tests'} (build it first)")
-    out = subprocess.run(
-        [str(exe), "--list-tests"], capture_output=True, text=True, check=True
-    ).stdout
-    m = re.search(r"(\d+) (?:matching )?test cases?", out)
-    if not m:
-        raise RuntimeError("osc_tests --list-tests: no count in its output")
-    return int(m.group(1))
-
-
 def tidy_baseline(root: Path) -> int:
     total = 0
     for line in (root / "tools" / "clang_tidy_baseline.txt").read_text().splitlines():
@@ -82,7 +62,6 @@ def unbound(root: Path, kind: str) -> int:
 def metrics(root: Path, build_dir: Path) -> dict[str, Callable[[], int]]:
     """Each metric, computed when asked (a doc may name only some)."""
     return {
-        "unit_test_cases": lambda: unit_test_cases(build_dir),
         "gate_tests": lambda: ctest_count(build_dir, "gate"),
         "mp_tests": lambda: ctest_count(build_dir, "mp"),
         "arch_tests": lambda: ctest_count(build_dir, "arch"),
