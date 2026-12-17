@@ -1424,7 +1424,8 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     // auto_attack_target_ isn't saved: a weapon sets it and the unit uses it
     // in the same update.
     // nav_requested_, nav_speed_ and course_ aren't saved: each update clears or sets them before
-    // they are read. Nor is destroyed_before_orders_, set for its order step alone.
+    // they are read. Nor are destroyed_before_orders_, set for its order step alone, and
+    // mobile_build_ended_, whose order goes in the step that sets it.
     w.u32v(u.build_command_id_);
     w.b(u.build_released_with_order_);
     w.b(u.build_repairs_);

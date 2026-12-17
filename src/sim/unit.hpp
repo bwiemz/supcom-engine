@@ -1327,6 +1327,9 @@ public:
     /// A build that ends with its order, let go (faf-re ~CUnitMobileBuildTask,
     /// ~CUnitRepairTask): OnStopBuild, then OnFailedToBuild for a mobile build.
     void release_build(lua_State* L, EntityRegistry& registry);
+    void leave_building_state();
+    /// Moho's CUnitMobileBuildTask under way, its unit not made yet.
+    bool mobile_build_unmade() const;
     void call_build_callback(lua_State* L, const char* method, Entity* target, const char* order);
     /// Moho's CBuildTaskHelper::UpdateWorkProgress, after a step of the build: when its fraction
     /// crosses a quarter, a half or three quarters since this builder last saw it (0 as its work
@@ -2160,7 +2163,12 @@ public:
     /// economy or targeting, only its manipulators run. One killed in flight
     /// falls until it lands.
     bool is_dying() const { return dying_; }
+    /// Moho's mIsDead, set by Unit::Kill and Unit::OnDestroy.
+    bool dead() const { return dying_ || script_destroy_notified(); }
     void begin_dying();
+    /// The ends of the builders' tasks, which Moho deletes in Unit::Kill (ClearCommandQueue) and
+    /// in ~Unit. They tell a dead unit less than a living one: CBuildTaskHelper::OnStopBuild.
+    void end_work(SimContext& ctx);
     /// Moho's CUnitMotion::MotionTick for a dead unit, none while it is being built. An aircraft
     /// in flight, or a transport hovering instead of landing, neither stunned nor Immobile,
     /// starts to fall (CalcMoveAir); a falling one falls on (CalcMoveBallistic) until it meets
@@ -3815,6 +3823,7 @@ private:
     bool enhancing_ = false;
     bool factory_assist_build_ = false;
     bool build_released_with_order_ = false;
+    bool mobile_build_ended_ = false;
     bool build_repairs_ = false;
     bool silo_assist_renewed_ = false;
     bool teleporting_ = false;

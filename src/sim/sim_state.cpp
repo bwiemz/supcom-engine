@@ -474,9 +474,6 @@ void SimState::on_destroy(Entity& entity) {
             const f32 scale = unit.footprint_size_x() > 0 ? unit.footprint_size_x() * 0.5f : 1.0f;
             add_death_event(pos.x, pos.y, pos.z, scale, unit.army());
         }
-        if (unit.is_capturing()) {
-            unit.stop_capturing(L_, entity_registry_);
-        }
     }
     notify_script_destroy(entity);
 }
@@ -635,6 +632,9 @@ void SimState::on_entity_unregistered(Entity& entity) {
     // and any place it reserved. Each frees its blueprint's footprint where
     // it stands now: a fallen tree's may be a cell off the one it took, and
     // a structure with OccupyRects frees its whole footprint.
+    if (entity.is_unit() && static_cast<const Unit&>(entity).transferred()) {
+        drop_ground_claim(entity.entity_id());
+    }
     const bool on_ground = ground_occupants_.count(entity.entity_id()) != 0;
     if (entity.is_unit()) {
         release_ground(static_cast<const Unit&>(entity));
@@ -788,12 +788,6 @@ void SimState::kill_cleanup() {
             if (!unit->needs_kill_cleanup()) {
                 continue;
             }
-            // Its orders go, and a capture task's end takes it off its
-            // target's count of captors (Moho's DoCallback(false)) now, not
-            // when its death ends
-            if (unit->is_capturing()) {
-                unit->stop_capturing(L_, entity_registry_);
-            }
             unit->kill_cleanup(L_);
         }
     }
@@ -807,7 +801,11 @@ void SimState::run_deletion_queue() {
             purged.push_back(id);
         }
     }
+    SimContext ctx = sim_context();
     for (const EntityId id : purged) {
+        if (Entity* e = entity_registry_.find(id); e && e->is_unit()) {
+            static_cast<Unit*>(e)->end_work(ctx);
+        }
         entity_registry_.unregister_entity(id);
     }
     entity_registry_.update_id_pools();

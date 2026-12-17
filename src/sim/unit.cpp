@@ -308,6 +308,7 @@ void Unit::note_queue_head_impl() {
 }
 
 void Unit::clear_commands(SimContext& ctx, std::optional<CommandType> issued) {
+    const bool unmade = mobile_build_unmade();
     const bool factory_build = building_factory_order();
     const bool upgrade = upgrading();
     if (!issued || issue_stops_move(*issued)) {
@@ -328,6 +329,9 @@ void Unit::clear_commands(SimContext& ctx, std::optional<CommandType> issued) {
         release_build(ctx.L, ctx.registry);
     }
     end_gone_orders(ctx);
+    if (unmade && !order_step_ended()) {
+        call_lua_method(ctx.L, "OnFailedToBuild");
+    }
 }
 
 namespace {
@@ -468,6 +472,7 @@ void Unit::remove_command(u32 id, SimContext& ctx) {
         command_queue_.erase(it);
         return;
     }
+    const bool unmade = mobile_build_unmade();
     while (command_queue_.front().from_guard) {
         command_queue_.pop_front();
     }
@@ -486,6 +491,9 @@ void Unit::remove_command(u32 id, SimContext& ctx) {
         cancel_enhance(L);
     }
     end_gone_orders(ctx);
+    if (unmade && !order_step_ended()) {
+        call_lua_method(L, "OnFailedToBuild");
+    }
 }
 
 std::optional<size_t> Unit::group_factory_build(int index) const {
@@ -536,7 +544,7 @@ void destroy_unfinished(EntityRegistry& registry, lua_State* L, EntityId target_
 
 // A target that's gone goes as nil (faf-re CScriptObject::OnStopBuild).
 void tell_stop_build(const Unit& builder, lua_State* L, int target_ref, const char* order) {
-    if (!L || builder.lua_table_ref() < 0) {
+    if (!L || builder.dead() || builder.lua_table_ref() < 0) {
         return;
     }
     const int top = lua_gettop(L);
@@ -561,7 +569,7 @@ void tell_stop_build(const Unit& builder, lua_State* L, int target_ref, const ch
 }
 
 void tell_build_failed(const Unit& builder, lua_State* L, int frame_ref, const char* order) {
-    if (builder.destroyed() || builder.lua_table_ref() < 0) {
+    if (builder.destroyed() || builder.dead() || builder.lua_table_ref() < 0) {
         return;
     }
     const int top = lua_gettop(L);
@@ -2594,9 +2602,15 @@ void Unit::finish_build(EntityRegistry& registry, lua_State* L, bool success,
                         map::PathfindingGrid* grid) {
     const u32 command = build_command_id_;
     const bool repairs = build_repairs_;
+    const f32 progress = work_progress_;
     // Retire the task before any script can clear or replace the builder's
     // orders. Keep its target and callback name locally for completion.
     const auto [target_id, order] = retire_build();
+    const bool mobile = order == "MobileBuild";
+    if (mobile) {
+        mobile_build_ended_ = true;
+        work_progress_ = progress;
+    }
 
     if (success && target_id) {
         if (auto* sim = get_sim(L); sim && order == "Upgrade") {
@@ -2703,8 +2717,14 @@ void Unit::finish_build(EntityRegistry& registry, lua_State* L, bool success,
             repair_goes_on(*static_cast<Unit*>(target), registry, L)) {
             return;
         }
+        if (mobile) {
+            leave_building_state();
+        }
         tell_stop_build(*this, L, lua_ref_of(registry, target_id),
                         order.empty() ? nullptr : order.c_str());
+        if (mobile) {
+            work_progress_ = 0.0f;
+        }
     } else if (target_id) {
         spdlog::debug("finish_build: entity #{} failed/cancelled build of target #{}", entity_id(),
                       target_id);
@@ -2718,7 +2738,7 @@ void Unit::finish_build(EntityRegistry& registry, lua_State* L, bool success,
         }
 
         // Call builder:OnFailedToBuild()
-        if (lua_table_ref() >= 0) {
+        if (lua_table_ref() >= 0 && !dead()) {
             lua_rawgeti(L, LUA_REGISTRYINDEX, lua_table_ref());
             int builder_tbl = lua_gettop(L);
             lua_pushstring(L, "OnFailedToBuild");
@@ -2864,11 +2884,77 @@ void Unit::seen_while_paused(lua_State* L, f32 fraction) {
     }
 }
 
+void Unit::leave_building_state() {
+    if (!command_queue_.empty()) {
+        command_queue_.front().building = false;
+    }
+}
+
 void Unit::release_build(lua_State* L, EntityRegistry& registry) {
-    const bool mobile = build_order() == "MobileBuild";
-    stop_assisting(L, &registry);
-    if (mobile && !order_step_ended()) {
+    if (build_order() != "MobileBuild") {
+        stop_assisting(L, &registry);
+        return;
+    }
+    // ~CUnitMobileBuildTask: Building goes before its scripts run, the work progress after.
+    const f32 progress = work_progress_;
+    const auto [target_id, order] = retire_build();
+    mobile_build_ended_ = true;
+    leave_building_state();
+    work_progress_ = progress;
+    if (target_id) {
+        tell_stop_build(*this, L, lua_ref_of(registry, target_id), order.c_str());
+    }
+    if (dead() || !order_step_ended()) {
         call_lua_method(L, "OnFailedToBuild");
+    }
+    work_progress_ = 0.0f;
+}
+
+bool Unit::mobile_build_unmade() const {
+    return !build_target_id_ && !mobile_build_ended_ && !command_queue_.empty() &&
+           command_queue_.front().type == CommandType::BuildMobile && command_queue_.front().begun;
+}
+
+void Unit::end_work(SimContext& ctx) {
+    EntityRegistry& registry = ctx.registry;
+    lua_State* L = ctx.L;
+    const bool unmade = mobile_build_unmade();
+    if (is_reclaiming()) {
+        stop_reclaiming(L, &registry);
+    }
+    if (is_repairing()) {
+        stop_repairing(L, registry);
+    }
+    if (is_capturing()) {
+        stop_capturing(L, registry);
+    }
+    if (silo_assist_id_) {
+        end_silo_assist(L, registry);
+    }
+    if (build_target_id_ && !factory_assist_build_) {
+        if (build_order() == "Upgrade") {
+            cancel_upgrade(registry, L);
+        } else {
+            fail_build(registry, L);
+        }
+    }
+    end_guard_build(registry, L);
+    if (awaits_rebuild()) {
+        drop_rebuild();
+    }
+    if (unmade) {
+        release_navigator();
+        mobile_build_ended_ = true;
+        call_lua_method(L, "OnFailedToBuild");
+    }
+    if (is_enhancing()) {
+        cancel_enhance(L);
+    }
+    end_script_task(L);
+    aim_builder_arms(nullptr, L);
+    free_order_reservation(ctx.sim);
+    if (std::exchange(sacrifice_order_, 0) != 0) {
+        destroy_through_script(registry, L);
     }
 }
 
