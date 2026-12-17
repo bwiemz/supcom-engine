@@ -1712,7 +1712,8 @@ void Unit::bank_reclaim(ArmyBrain* army) {
     economy_->reclaimed_mass = banks ? economy_->reclaim_mass : 0;
     economy_->reclaimed_energy = banks ? economy_->reclaim_energy : 0;
     if (army && (economy_->reclaimed_mass != 0.0 || economy_->reclaimed_energy != 0.0)) {
-        army->bank_reclaim(economy_->reclaimed_mass, economy_->reclaimed_energy);
+        army->bank_reclaim(economy_->reclaimed_mass, economy_->reclaimed_energy,
+                           SimState::SECONDS_PER_TICK);
     }
 }
 
