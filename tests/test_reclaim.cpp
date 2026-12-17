@@ -519,8 +519,23 @@ TEST_CASE("A damaged unit under construction is reclaimed from its health's shar
                [&] { return frame->fraction_complete() <= 0.0f; });
     // (no blueprint costs, so it never decays: it stays, at nothing, with no OnReclaimed)
     CHECK(w.log().empty());
-    w.sim.tick(); // the army takes in the last of it
     CHECK(w.sim.get_army(0)->economy().mass.reclaimed == Catch::Approx(22.5));
+}
+
+TEST_CASE("The army's reclaimed total has each step of a reclaim in that step's own tick",
+          "[reclaim][economy]") {
+    ReclaimSim w;
+    w.sim.add_army("ARMY_1", "ARMY_1");
+    Unit* eng = w.engineer(10.0f);
+    eng->set_army(0);
+    eng->push_command(order(CommandType::Reclaim, w.wreck->entity_id()), true);
+    const osc::f64& total = w.sim.get_army(0)->economy().mass.reclaimed;
+    tick_until([&] { w.sim.tick(); }, "the reclaim's first step", 10,
+               [&] { return eng->economy().reclaimed_mass > 0.0; });
+    for (int steps = 1; steps <= 3; ++steps) {
+        CHECK(total == Catch::Approx(steps * 3.0));
+        w.sim.tick();
+    }
 }
 
 TEST_CASE("A unit under construction reclaimed to nothing ends by its own decay, not as reclaimed",
