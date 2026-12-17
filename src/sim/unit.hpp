@@ -739,6 +739,10 @@ public:
     u32 owner_pose_epoch() const { return owner_pose_epoch_; }
     void bump_owner_weapon_epoch() { ++owner_weapon_epoch_; }
     Weapon* get_weapon(i32 index);
+    const Weapon* get_weapon(i32 index) const {
+        return index >= 0 && index < weapon_count() ? weapons_[static_cast<size_t>(index)].get()
+                                                    : nullptr;
+    }
     const std::vector<std::unique_ptr<Weapon>>& weapons() const {
         return weapons_;
     }
@@ -1900,6 +1904,10 @@ public:
         return !can_defer_pose_ || bone_affected_by_deferred_pose(bone);
     }
     void run_deferred_pure_manipulators(f32 dt);
+    bool aims_in_pose() const;
+    /// Whether no other manipulator turns `aim`'s heading bone or one above it.
+    bool aims_alone(const AimManipulator& aim) const;
+    void report_tracking(lua_State* L);
 
     /// Its height with its centre at (x, z), and `facing` tilted to the
     /// ground under its box; normalized unless `normalize` is false (with Moho
@@ -2017,6 +2025,10 @@ public:
     const Vector3& velocity() const { return velocity_; }
     /// Moho's Unit::GetVelocity: a tick's.
     const Vector3& tick_velocity() const { return tick_velocity_; }
+    /// The same asked in its own step: off the air layer the step its motion just took.
+    const Vector3& step_velocity() const {
+        return is_mobile() && layer_.kind() != UnitLayer::Air ? motion_step_ : tick_velocity_;
+    }
     void set_velocity(const Vector3& v) {
         velocity_ = v;
         tick_velocity_ = {v.x * 0.1f, v.y * 0.1f, v.z * 0.1f};

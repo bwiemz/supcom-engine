@@ -480,8 +480,7 @@ private:
                    const Entity*& cached_target, EntityId& cached_target_id);
     void acquire_step(Unit& owner, EntityRegistry& registry, lua_State* L, const SimState* sim,
                       const Entity*& cached_target, EntityId& cached_target_id);
-    void update_aim_impl(Unit& owner, EntityRegistry& registry, lua_State* L,
-                         const Entity* cached_target);
+    void update_aim_impl(Unit& owner, const Entity* cached_target);
     /// Tell the script of a change from `previous` as Moho's UnitWeapon::SetTarget does:
     /// OnGotTarget for a target after none, OnLostTarget (a manual weapon's OnHaltFire first) for
     /// none after a target, nothing for one target after another. False if the script killed
@@ -493,12 +492,11 @@ private:
     /// A manual weapon's target: what its unit's launch order names, if the
     /// order is for this weapon; else none.
     void take_order_target(const Unit& owner, const EntityRegistry& registry);
-    /// Hand the target to this weapon's aim controllers (or take it away),
-    /// telling the script OnStartTracking/OnStopTracking(label).
-    void update_aim(Unit& owner, EntityRegistry& registry, lua_State* L);
-    /// No BallisticArc, but its shots fall and don't track: Moho's
-    /// CAimManipulator::Aim lobs them on the low arc.
-    bool lobs_falling_shots() const;
+    /// Hand the target to this weapon's aim controllers (or take it away).
+    void update_aim(Unit& owner, EntityRegistry& registry);
+    /// By its BallisticArc, or on the low arc when its shots fall and don't track (Moho's
+    /// CAimManipulator::Aim).
+    bool lobs() const;
     /// Internal find_best_enemy implementation; `filters_checked` skips pure filters already
     /// hoisted into the spatial-grid predicate (`update_targeting`), and `current_id` overrides
     /// `target_entity_id` for read-only speculative evaluation.
