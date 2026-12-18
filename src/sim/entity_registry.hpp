@@ -132,12 +132,20 @@ public:
     const std::vector<EntityId>& walk() const { return walk_; }
     void wake(Entity& entity);
 
+    /// Moho's stage B, the units' order threads: the order units run their orders in. A unit
+    /// joins at the end when made, and again when an event wakes its staged thread.
+    const std::vector<EntityId>& orders() const { return orders_; }
+    Unit* orders_unit(size_t at) const;
+    void wake_orders(Unit& unit);
+    void set_orders_running(const Unit* unit) { orders_running_ = unit; }
+    void compact_orders();
+
     /// Into the sync checksum: the registry's own state that decides what
     /// comes next though no entity shows it.
     /// - The collision cells' link count. Each entity's link is mixed with
     ///   the entity, and the links' order is the order a rect query (and
     ///   crowd steering) finds entities in.
-    /// - The walk's order, as a snapshot keeps it.
+    /// - The walk's order, as a snapshot keeps it, and the units' order list.
     /// - The deletion queue.
     /// - Each id pool: its next serial, the serials free again, those held
     ///   by beat, and each serial's generation, which decide the next ids.
@@ -420,14 +428,6 @@ public:
         const Walking guard(walking_);
         const size_t n = unit_order_.size();
         for (size_t i = 0; i < n; ++i)
-            if (Entity* e = unit_order_[i].entity) fn(*e);
-    }
-
-    /// Iterate all live units in creation order, including units created during the walk
-    /// (CTaskStage::UserFrame semantics). Safe against unit registration/unregistration mid-walk.
-    template <typename F> void for_each_unit_including_new(F&& fn) const {
-        const Walking guard(walking_);
-        for (size_t i = 0; i < unit_order_.size(); ++i)
             if (Entity* e = unit_order_[i].entity) fn(*e);
     }
 
@@ -923,6 +923,8 @@ private:
     std::vector<EntityPtr> graveyard_; ///< see collect_garbage()
     std::deque<EntityId> deletion_queue_;
     std::vector<EntityId> walk_;
+    std::vector<EntityId> orders_;
+    const Unit* orders_running_ = nullptr;
     UnregisterHook unregister_hook_;
     u64 destroy_epoch_ = 0;
     mutable std::vector<EntityId> destroyed_this_tick_;

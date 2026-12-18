@@ -1,9 +1,10 @@
 """A recorded game plays back identically (CTest: data.replay_roundtrip).
 
 Plays a game with `--record` (process A), then plays the recording with
-`--replay` (process B), each writing `--checksum-trace`. B checks every tick
-against the checksums recorded in the replay itself and exits non-zero on the
-first difference; the two traces are also compared with tools/checksum_diff.py.
+`--replay` (process B) and once more with `--no-workers` (process C), each
+writing `--checksum-trace`. B and C check every tick against the checksums
+recorded in the replay itself and exit non-zero on the first difference; their
+traces are also compared with A's by tools/checksum_diff.py.
 The game should carry player input (`--scripted-orders`), so the replay's
 command stream, not only the seed and setup, has to be right.
 
@@ -59,18 +60,27 @@ def main(argv: list[str]) -> int:
             print("the replay holds no commands: the game had no player input")
             return 1
 
-        play = run([str(exe), "--replay", str(replay), "--checksum-trace", str(trace_b)])
         print(f"recorded {commands} commands over {beats} beats")
-        for line in play.stdout.splitlines():
-            if line.startswith("REPLAY"):
-                print(line)
-        if play.returncode != 0:
-            print(f"playback failed: exit {play.returncode}")
-            return 1
+        for flags in ([], ["--no-workers"]):
+            play = run(
+                [str(exe), "--replay", str(replay), "--checksum-trace", str(trace_b), *flags]
+            )
+            for line in play.stdout.splitlines():
+                if line.startswith("REPLAY"):
+                    print(line)
+            if play.returncode != 0:
+                print(f"playback {flags} failed: exit {play.returncode}")
+                return 1
+            workers = re.search(r"^REPLAY ok .* workers=(\d+)$", play.stdout, re.MULTILINE)
+            if not workers or (int(workers.group(1)) == 0) != bool(flags):
+                print(f"playback {flags} had the wrong number of workers")
+                return 1
 
-        diff = run([sys.executable, str(diff_tool), str(trace_a), str(trace_b)])
-        print(diff.stdout, end="")
-        return diff.returncode
+            diff = run([sys.executable, str(diff_tool), str(trace_a), str(trace_b)])
+            print(diff.stdout, end="")
+            if diff.returncode != 0:
+                return diff.returncode
+        return 0
 
 
 if __name__ == "__main__":

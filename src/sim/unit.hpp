@@ -891,12 +891,19 @@ public:
         return command_queue_.empty() && !is_building() && !is_being_built() && !is_repairing() &&
                !is_capturing();
     }
-    void set_busy(bool b) { busy_ = b; }
+    void set_busy(bool b) {
+        if (busy_ == b) {
+            return;
+        }
+        busy_ = b;
+        ++owner_weapon_epoch_;
+    }
     /// Stunned for `seconds` (Moho's SetStunned: ten ticks a second, from
     /// now; a non-positive time ends it). A stunned unit's weapons don't
     /// fire (Moho's UnitWeapon::CanFire and Fire).
     void set_stunned(f64 seconds) {
         stun_ticks_ = seconds > 0 ? static_cast<i32>(std::min(seconds * 10.0, 1e9)) : 0;
+        ++owner_weapon_epoch_;
     }
     bool is_stunned() const { return stun_ticks_ > 0; }
     i32 stun_ticks() const { return stun_ticks_; }
@@ -1149,9 +1156,31 @@ public:
     /// `cmd` at the back of the queue as it is (NotifyUpgrade's copy of an
     /// old unit's orders, a patrol's points in their order).
     void append_command(const UnitCommand& cmd) { command_queue_.push_back(cmd); }
+    /// Its Guard of `from`, if it carries one out, becomes one of `to`.
+    void retarget_guard(EntityId from, EntityId to) {
+        for (UnitCommand& cmd : command_queue_) {
+            if (!cmd.from_guard) {
+                if (cmd.type == CommandType::Guard && cmd.target_id == from) {
+                    cmd.target_id = to;
+                }
+                return;
+            }
+            if (cmd.leash_anchor_id == from) {
+                cmd.leash_anchor_id = to;
+            }
+        }
+    }
     void clear_commands(const char* source = "?");
     /// Moho's IAiNavigator::AbortMove (CAiNavigatorImpl, CAiNavigatorAir).
     void abort_move();
+    /// Its order thread off stage B while a move task waits (CTaskThread::Stage).
+    void stage_orders() { orders_staged_ = true; }
+    /// CTaskThread::Unstage: a staged order thread goes to the end of stage B.
+    void wake_orders();
+    bool orders_staged() const { return orders_staged_; }
+    void set_orders_staged(bool staged) { orders_staged_ = staged; }
+    u32 orders_at() const { return orders_at_; }
+    void set_orders_at(u32 at) { orders_at_ = at; }
     /// Moho's CUnitCommandQueue::NeedsUIRefresh: a head order of these types
     /// taken off the queue sets the unit's UI refresh flag.
     void note_queue_head() {
@@ -1221,6 +1250,8 @@ public:
         u64 snapshot_world_epoch = 0;
         const u64* work_epoch = nullptr;
         u64 snapshot_work_epoch = 0;
+        const u64* repair_epoch = nullptr;
+        u64 snapshot_repair_epoch = 0;
     };
     static void set_speculative_order_plan(const SpeculativeOrderPlan* plan);
     static const SpeculativeOrderPlan* speculative_order_plan();
@@ -1295,12 +1326,12 @@ public:
 
     /// Assist helpers (Guard command)
     void stop_assisting(lua_State* L = nullptr, EntityRegistry* registry = nullptr);
+    /// The build put down, no script told: its target and its order.
+    std::pair<EntityId, std::string> retire_build();
     /// A build that ends with its order, let go (faf-re ~CUnitMobileBuildTask,
     /// ~CUnitRepairTask): OnStopBuild, then OnFailedToBuild for a mobile build.
     void release_build(lua_State* L, EntityRegistry& registry);
     void call_build_callback(lua_State* L, const char* method, Entity* target, const char* order);
-    bool progress_build_assist(f64 dt, EntityRegistry& registry, lua_State* L,
-                               f32 efficiency = 1.0f);
     /// Moho's CBuildTaskHelper::UpdateWorkProgress, after a step of the build: when its fraction
     /// crosses a quarter, a half or three quarters since this builder last saw it (0 as its work
     /// on it begins), its script hears OnBuildProgress(unit, old, new) and the unit's
@@ -1347,6 +1378,11 @@ public:
         return structure_cold_ && structure_cold_->repair_inherits_work;
     }
     bool start_repair(const UnitCommand& cmd, EntityRegistry& registry, lua_State* L);
+    /// The repair of `target` under way, its costs asked for; false for one that takes no time.
+    bool take_on_repair(const Unit& target, lua_State* L);
+    /// Moho's CUnitRepairTask once its target is built: damaged still, it repairs that as the same
+    /// work, no script told.
+    bool repair_goes_on(Unit& target, EntityRegistry& registry, lua_State* L);
     bool progress_repair(f64 dt, EntityRegistry& registry, lua_State* L,
                           f32 efficiency = 1.0f);
     void stop_repairing(lua_State* L, EntityRegistry& registry);
@@ -1424,24 +1460,28 @@ public:
         auto& s = ensure_silo();
         s.nuke_ammo += amount;
         if (s.nuke_ammo < 0) s.nuke_ammo = 0;
+        ++owner_weapon_epoch_;
     }
     void give_tactical_silo_ammo(i32 amount) {
         if (!silo_ && amount <= 0) return;
         auto& s = ensure_silo();
         s.tactical_ammo += amount;
         if (s.tactical_ammo < 0) s.tactical_ammo = 0;
+        ++owner_weapon_epoch_;
     }
     void remove_nuke_silo_ammo(i32 amount) {
         if (!silo_ && amount >= 0) return;
         auto& s = ensure_silo();
         s.nuke_ammo -= amount;
         if (s.nuke_ammo < 0) s.nuke_ammo = 0;
+        ++owner_weapon_epoch_;
     }
     void remove_tactical_silo_ammo(i32 amount) {
         if (!silo_ && amount >= 0) return;
         auto& s = ensure_silo();
         s.tactical_ammo -= amount;
         if (s.tactical_ammo < 0) s.tactical_ammo = 0;
+        ++owner_weapon_epoch_;
     }
     /// The same, by kind: nukes, or tactical missiles (anti-nukes' too).
     i32 silo_ammo(bool nuke) const { return nuke ? nuke_silo_ammo() : tactical_silo_ammo(); }
@@ -1534,6 +1574,7 @@ public:
     void set_immobile(bool b) {
         if (immobile_ == b) return;
         immobile_ = b;
+        ++owner_weapon_epoch_;
         note_unit_step_and_blocker_changed();
     }
 
@@ -1637,7 +1678,10 @@ public:
     bool is_loaded() const { return static_cast<bool>(transport_id_); }
 
     f32 speed_mult() const { return speed_mult_; }
-    void set_speed_mult(f32 m) { speed_mult_ = m; }
+    void set_speed_mult(f32 m) {
+        speed_mult_ = m;
+        ++owner_weapon_epoch_;
+    }
     f32 effective_speed() const { return max_speed_ * speed_mult_; }
     /// The speed it was last told to drive at: its own, or its formation's (Moho's
     /// mInfoCache.mFormationTopSpeed); its own before it is told.
@@ -1652,7 +1696,11 @@ public:
     void set_break_off_distance_mult(f32 m) { break_off_distance_mult_ = m; }
     f32 break_off_trigger_mult() const { return break_off_trigger_mult_; }
     void set_break_off_trigger_mult(f32 m) { break_off_trigger_mult_ = m; }
-    void reset_speed_and_accel() { speed_mult_ = 1.0f; accel_mult_ = 1.0f; turn_mult_ = 1.0f; }
+    void reset_speed_and_accel() {
+        set_speed_mult(1.0f);
+        accel_mult_ = 1.0f;
+        turn_mult_ = 1.0f;
+    }
 
     // Fuel system
     f32 fuel_ratio() const { return fuel_ratio_; }
@@ -2850,9 +2898,19 @@ private:
     /// CUnitCaptureTask's place: nearest the unit clear of `target`'s skirt
     /// (PrepareMove(1)); an AIR unit's is the target's position.
     Vector3 capture_place(const Unit& target, SimContext& ctx) const;
-    /// Moho's EnsureReservedGuardMoveAnchorPosition: the place nearest `guarded`
-    /// clear of its skirt (PrepareMove(0)), else its position.
-    Vector3 guard_anchor_place(const Unit& guarded, SimContext& ctx) const;
+    /// Where a guard of `ward` stands: the place nearest it clear of its skirt
+    /// (Moho's EnsureReservedGuardMoveAnchorPosition); with none bound, the place nearest the
+    /// nearest of its queue's Guard targets (ResolveRebuilderGuardQueueAnchorPosition).
+    Vector3 guard_anchor_place(const Unit* ward, SimContext& ctx) const;
+    /// Whether a guard of `guarded` (null: of a point) has such a place: an ENGINEER of the
+    /// unit it guards, a REBUILDER of anything else.
+    bool guard_takes_place(const Unit* guarded) const;
+    /// The place of guard order `cmd`, found and reserved once.
+    const Vector3& guard_place(UnitCommand& cmd, const Unit* guarded, SimContext& ctx);
+    void leave_guard_place(UnitCommand& cmd, SimState* sim);
+    /// Moho's CUnitGuardTask::UpdateGuardFollowMoveGoal, for a guard with a place.
+    void set_guard_goal(UnitCommand& cmd, const Unit* guarded, SimContext& ctx);
+    void walk_to_guard_place(UnitCommand& cmd, const Unit* guarded, SimContext& ctx);
     /// An order that walked toward its target lets the navigator go when it
     /// ends before it got there (its target gone, taken or whole): Moho's
     /// task ends its move with it, so the unit isn't left Moving.
@@ -2968,6 +3026,10 @@ private:
     /// Whether Moho's guard task of `guarded` returns 7, not 1: its constructor
     /// set neither mDisableReactionState nor mDisableBestEnemySearch.
     bool guard_sleeps(const Unit* guarded) const;
+    /// Moho's RefreshGuardedUnitFromTarget: a REBUILDER binds no structure it guards.
+    bool guard_binds(const Unit& ward) const;
+    /// What it guards if it binds it, else null.
+    const Unit* bound_ward(const Unit* guarded) const;
     /// A guard's fight (Moho's guard task, GetBestEnemy and its Starting
     /// state): going home after one, or, every 6 ticks, an enemy within its
     /// GuardScanRadius taken on as an Attack ahead of the guard. The step,
@@ -3021,9 +3083,9 @@ private:
     /// it builds alongside any builder, and completes it if it gets there
     /// first.
     OrderStep order_repair_construction(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff,
-                                        Unit& target, bool task_waits = false);
-    static const Unit* guard_repair_reach(const UnitCommand& cmd, const Unit& target,
-                                          EntityRegistry& registry);
+                                        Unit& target);
+    /// The factory building `target`, or `target` itself.
+    static const Unit* building_factory(const Unit& target, EntityRegistry& registry);
     static Unit* guard_repair_target(Unit& target, EntityRegistry& registry);
     /// Moho's CUnitRepairTask with isSilo.
     OrderStep order_silo_assist(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff,
@@ -3044,11 +3106,10 @@ private:
     /// hovering aircraft flies as a winged one, never hanging still
     /// (flies_winged_on_guard): to `winged_goal` when its help set one, else
     /// round the wreck or unit it reclaims or captures (which don't make it
-    /// hover), else round `target`. Any other unit not `working` follows: an
-    /// engineer stays put within twice its MaxBuildDistance of `target`,
-    /// other units within 10; past that, it comes back to just clear of it.
-    /// Never ends: Hold.
-    OrderStep guard_follow(const Unit& target, bool working,
+    /// hover), else round `target`. Any other unit not `working` follows: to
+    /// its place, if it has one (set_guard_goal); else it stays put within 10
+    /// and past that comes back to just clear of `target`. Never ends: Hold.
+    OrderStep guard_follow(UnitCommand& cmd, const Unit& target, bool working,
                            const std::optional<Vector3>& winged_goal, SimContext& ctx);
     /// A guard order ends: a factory's assisted build (M206h) is cancelled,
     /// as a factory's build is when its order goes; an assist just stops.
@@ -3670,6 +3731,7 @@ private:
     u32 next_generic_ = 0;
     u32 teleport_snap_ = 0;
     u32 aborted_command_ = 0;
+    u32 orders_at_ = 0;
     u32 attack_task_order_ = 0;
     i32 script_task_result_ = 0;
     i32 assist_rolloff_wait_ = 0;
@@ -3710,6 +3772,7 @@ private:
     bool paused_ = false;
     bool busy_ = false;
     bool block_command_queue_ = false;
+    bool orders_staged_ = false;
     bool can_take_damage_ = true;
     bool can_be_killed_ = true;
     bool cloaked_ = false;
@@ -3833,6 +3896,7 @@ struct UnitStepPrepass {
     u8 snapshot_spatial_flags = 0;
     f32 snapshot_foot_x = 0.0f;
     f32 snapshot_foot_z = 0.0f;
+    bool snapshot_snaps_to_ground = false;
 
     bool has_prop_check = false;
     bool prop_has_hit = false;

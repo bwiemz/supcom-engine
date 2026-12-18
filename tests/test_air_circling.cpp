@@ -888,8 +888,8 @@ TEST_CASE("A game saved while a gunship flies its guard winged loads and goes on
     CHECK(loaded->position().z == g.position().z);
 }
 
-TEST_CASE("A drone guarding a hurt unit out of its reach flies winged to it, once a tick, then "
-          "repairs it hovering",
+TEST_CASE("A drone guarding a hurt unit out of its reach flies to it hovering, its walk a move "
+          "task's, once a tick, then repairs it",
           "[air_circling]") {
     World w;
     Unit& hurt = *w.make("tank", 90.0f, 64.0f);
@@ -902,6 +902,7 @@ TEST_CASE("A drone guarding a hurt unit out of its reach flies winged to it, onc
     // velocity and its body's turn, nothing more (a navigator's move as well would add to it)
     f32 fastest = 0.0f;
     f32 worst_extra = 0.0f;
+    int walked = 0;
     Vector3 last = d.position();
     Vector3 last_v = d.air_velocity();
     osc::sim::Quaternion last_q = d.orientation();
@@ -913,7 +914,9 @@ TEST_CASE("A drone guarding a hurt unit out of its reach flies winged to it, onc
             const f32 moved = std::hypot(p.x - last.x, p.z - last.z);
             fastest = std::max(fastest, moved * 10.0f);
             const Vector3& v = d.air_velocity();
-            if (d.air_combat().flying && !d.is_repairing()) {
+            if (d.navigator().is_moving()) {
+                ++walked;
+                REQUIRE_FALSE(osc::sim::flies_winged_on_guard(d));
                 const Vector3 lever = osc::sim::mult_quad_vec(last_q, centre);
                 const Vector3 turned = osc::sim::mult_quad_vec(d.orientation(), centre);
                 const f32 x = last.x + (v.x + last_v.x) * 0.05f + lever.x - turned.x;
@@ -927,6 +930,7 @@ TEST_CASE("A drone guarding a hurt unit out of its reach flies winged to it, onc
         "the drone starts repairing", 600, [&] { return d.is_repairing(); });
     INFO("ticks " << t << " fastest " << fastest << " worst extra " << worst_extra);
     CHECK(d.repair_target_id() == hurt.entity_id());
+    CHECK(walked > 0);
     CHECK(fastest <= 6.0f * 1.05f);
     CHECK(worst_extra < 0.01f);
     // At work it hovers, circling what it repairs (Moho: Repairing)
