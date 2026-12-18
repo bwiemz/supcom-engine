@@ -205,6 +205,7 @@ struct AirStepPrepass {
     Vector3 snapshot_air_facing{};
     Vector3 snapshot_air_hold{};
     Vector3 snapshot_goal{};
+    Vector3 snapshot_motion_target{};
     EntityId snapshot_target_id{};
     Vector3 snapshot_target_pos{};
     Vector3 snapshot_target_vel{};

@@ -4248,7 +4248,7 @@ void Unit::warp(const map::Terrain* terrain, const Vector3& at, lua_State* L) {
     }
     set_position(p);
     motion_pos_ = p;
-    motion_target_ = p;
+    set_motion_target(p);
     note_snap(); // a jump, not drawn sliding there
     place_now();
     // CUnitMotion::Warp advances its coords twice: no velocity is left to coast on.
@@ -4833,6 +4833,11 @@ bool Unit::brake_in_place(bool moho) {
                      motion_velocity_.z * osc::dmath::cos(heading)) *
                     10.0f;
     return true;
+}
+
+void Unit::set_motion_target(const Vector3& p) {
+    const SimState* sim = navigator_.sim_state();
+    motion_target_ = sim ? sim->keep_motion_target(p, army()) : p;
 }
 
 void Unit::stop_motion(bool through) {
