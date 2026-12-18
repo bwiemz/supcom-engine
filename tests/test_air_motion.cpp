@@ -1277,3 +1277,73 @@ TEST_CASE("Wave 9: parallel air flight prepass matches serial bit-for-bit across
     CHECK(p_csums == s_csums);
     CHECK(p_bits == s_bits);
 }
+
+TEST_CASE("An aircraft outside the playable area flies from where it is, not from the area's edge",
+          "[air_motion][playable]") {
+    const int kind = GENERATE(0, 1, 2);
+    INFO((kind == 0 ? "playable area" : kind == 1 ? "an army that ignores it" : "no area"));
+    World w;
+    Unit& g = w.make("gunship", 32.0f, 72.0f);
+    if (kind < 2) {
+        w.sim.set_playable_rect(0.0f, 0.0f, 64.0f, 64.0f);
+    }
+    w.sim.get_army(0)->set_use_whole_map(kind == 1);
+    g.set_position({32.0f, 20.0f, 72.0f});
+    g.set_current_altitude(10.0f);
+    World::move(g, 32.0f, 40.0f);
+    const osc::sim::Vector3 start = g.position();
+    tick_until([&] { w.sim.tick(); }, "the gunship moves", 30,
+               [&] { return g.position().x != start.x || g.position().z != start.z; });
+    CHECK(g.position().z > 70.0f);
+}
+
+TEST_CASE("An aircraft sent past the playable area's edge flies to the edge and its move ends "
+          "there, or flies on for an army that ignores the area",
+          "[air_motion][playable]") {
+    const bool whole_map = GENERATE(false, true);
+    const bool parallel = GENERATE(false, true);
+    INFO((whole_map ? "an army that ignores the area" : "playable area")
+         << (parallel ? ", in parallel" : ", serially"));
+    World w;
+    w.sim.set_force_serial_units(!parallel);
+    std::vector<Unit*> planes;
+    for (int i = 0; i < (parallel ? 40 : 1); ++i) {
+        const f32 x = 4.0f + static_cast<f32>(i % 20) * 3.0f;
+        const f32 z = i < 20 ? 40.0f : 30.0f;
+        Unit& g = w.make("gunship", x, z);
+        World::move(g, x, 100.0f);
+        planes.push_back(&g);
+    }
+    w.sim.set_playable_rect(0.0f, 0.0f, 64.0f, 64.0f);
+    w.sim.get_army(0)->set_use_whole_map(whole_map);
+    tick_until([&] { w.sim.tick(); }, "the moves end", 300,
+               [&] {
+                   return std::all_of(planes.begin(), planes.end(),
+                                      [](const Unit* g) { return g->command_queue().empty(); });
+               });
+    const f32 end = whole_map ? 100.0f : 64.0f;
+    for (const Unit* g : planes) {
+        CHECK(std::abs(g->position().z - end) <= 1.0f);
+    }
+}
+
+TEST_CASE("An aircraft fighting an aircraft turns back off the map, and off the playable area "
+          "unless its army ignores the area",
+          "[air_motion][playable]") {
+    const int kind = GENERATE(0, 1, 2);
+    INFO((kind == 0 ? "off the map" : kind == 1 ? "off the area" : "off the area it ignores"));
+    World w(true);
+    Unit& fighter = w.make("fighter", 32.0f, 128.0f);
+    Unit& foe = w.make("gunship", 60.0f, 128.0f, 2);
+    REQUIRE(foe.layer() == "Air");
+    if (kind > 0) {
+        w.sim.set_playable_rect(0.0f, 0.0f, 256.0f, 64.0f);
+    }
+    w.sim.get_army(0)->set_use_whole_map(kind == 2);
+    fighter.set_position(kind == 0 ? osc::sim::Vector3{-4.0f, 30.0f, 128.0f}
+                                   : osc::sim::Vector3{32.0f, 30.0f, 80.0f});
+    osc::sim::fly_attack_run(fighter, foe, w.sim, w.sim.terrain(), 0.1f);
+    const bool back =
+        fighter.air_combat().state == static_cast<osc::u8>(osc::sim::AirCombatMode::ReturnToMap);
+    CHECK(back == (kind != 2));
+}

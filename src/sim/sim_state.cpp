@@ -1474,7 +1474,17 @@ void SimState::set_no_rush(f32 seconds, f32 radius) {
 Vector3 SimState::clamp_to_playable(const Vector3& pos, i32 army) const {
     const ArmyBrain* brain = army >= 0 ? army_at(static_cast<size_t>(army)) : nullptr;
     if (!brain || !brain->use_whole_map()) return clamp_to_playable(pos);
-    if (!terrain_) return pos;
+    return clamp_to_map(pos);
+}
+
+Vector3 SimState::keep_motion_target(const Vector3& target, i32 army) const {
+    return has_playable_rect_ ? clamp_to_playable(target, army) : clamp_to_map(target);
+}
+
+Vector3 SimState::clamp_to_map(const Vector3& pos) const {
+    if (!terrain_) {
+        return pos;
+    }
     Vector3 clamped = pos;
     const auto width = static_cast<f32>(terrain_->map_width());
     const auto height = static_cast<f32>(terrain_->map_height());
@@ -5082,7 +5092,7 @@ void SimState::separate_ground_units() {
             p.y = stance.y;
             u.set_orientation(stance.orientation);
         }
-        u.set_position(clamp_to_playable(p, u.army()));
+        u.set_position(p);
         u.set_jostled(true);
     }
 }

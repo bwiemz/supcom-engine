@@ -2,6 +2,7 @@
 
 #include "core/dmath.hpp"
 #include "map/terrain.hpp"
+#include "sim/build_placement.hpp"
 #include "sim/flight_math.hpp"
 #include "sim/sim_random.hpp"
 #include "sim/sim_state.hpp"
@@ -121,9 +122,6 @@ AirControlOut compute_air_control(const Unit& unit, const Vector3& force, f32 li
         next.y = floor_here + (lever.y - turned.y);
     }
     const f32 altitude = next.y - floor_here;
-    if (sim) {
-        next = sim->clamp_to_playable(next, unit.army());
-    }
     return {
         {body.velocity.x, 0.0f, body.velocity.z},
         body.impulse,
@@ -215,10 +213,10 @@ i32 uniform(SimRandom& rng, i32 lo, i32 hi) {
 
 /// Whether `p` is in the playable area, `margin` inside its edge (the whole
 /// map counts when there is none).
-bool in_map(const SimState& sim, const Vector3& p, f32 margin) {
-    if (!sim.has_playable_rect()) return true;
-    return p.x >= sim.playable_x0() + margin && p.x <= sim.playable_x1() - margin &&
-           p.z >= sim.playable_z0() + margin && p.z <= sim.playable_z1() - margin;
+bool in_map(const SimState& sim, const Unit& unit, const Vector3& p, f32 margin) {
+    const ArmyBrain* brain =
+        unit.army() >= 0 ? sim.army_at(static_cast<size_t>(unit.army())) : nullptr;
+    return within_map(sim, p.x, p.z, margin, brain && brain->use_whole_map());
 }
 
 } // namespace
@@ -355,8 +353,8 @@ void fly_run(Unit& unit, const Entity* target, const Vector3& at, SimState& sim,
         in.target_moved = v.x != 0.0f || v.y != 0.0f || v.z != 0.0f;
         in.target_heading = target_unit->heading();
     }
-    in.in_map = in_map(sim, pos, 0.0f);
-    in.in_map_by_5 = in_map(sim, pos, 5.0f);
+    in.in_map = in_map(sim, unit, pos, 0.0f);
+    in.in_map_by_5 = in_map(sim, unit, pos, 5.0f);
     in.tick = sim.tick_count();
     in.max_airspeed = unit.max_airspeed() * unit.speed_mult();
     in.break_off_trigger = r.break_off_trigger * unit.break_off_trigger_mult();
@@ -915,12 +913,13 @@ bool compute_air_step_prepass(const Unit& unit, const SimState& sim, const map::
         if (wps.empty() || wi >= wps.size()) {
             return false;
         }
-        const Vector3 wp = wps[wi];
+        const Vector3 wp = sim.keep_motion_target(wps[wi], unit.army());
         const bool is_final = (wi == wps.size() - 1);
         const bool speed_through = compute_speed_through_readonly(unit);
         out.snapshot_wp_index = wi;
         out.snapshot_wp_count = wps.size();
-        out.snapshot_goal = wp;
+        out.snapshot_goal = wps[wi];
+        out.snapshot_motion_target = wp;
         out.snapshot_speed_through = nav.speed_through_goal();
         const Vector3* hold = nav.air_hold();
         out.snapshot_air_hold_set = hold != nullptr;
@@ -1085,8 +1084,8 @@ bool compute_air_step_prepass(const Unit& unit, const SimState& sim, const map::
             in.target_moved = v.x != 0.0f || v.y != 0.0f || v.z != 0.0f;
             in.target_heading = out.snapshot_target_heading;
         }
-        in.in_map = in_map(sim, pos, 0.0f);
-        in.in_map_by_5 = in_map(sim, pos, 5.0f);
+        in.in_map = in_map(sim, unit, pos, 0.0f);
+        in.in_map_by_5 = in_map(sim, unit, pos, 5.0f);
         in.tick = sim.tick_count();
         in.max_airspeed = out.snapshot_max_airspeed * out.snapshot_speed_mult;
         in.break_off_trigger = r.break_off_trigger * unit.break_off_trigger_mult();
@@ -1230,7 +1229,9 @@ bool apply_air_step_prepass(Unit& unit, SimState& sim, const AirStepPrepass& pre
             nav.waypoint_index() != pre.snapshot_wp_index ||
             nav.waypoints().size() != pre.snapshot_wp_count ||
             nav.speed_through_goal() != pre.snapshot_speed_through ||
-            !air_same_v3(nav.waypoints()[pre.snapshot_wp_index], pre.snapshot_goal)) {
+            !air_same_v3(nav.waypoints()[pre.snapshot_wp_index], pre.snapshot_goal) ||
+            !air_same_v3(sim.keep_motion_target(pre.snapshot_goal, unit.army()),
+                         pre.snapshot_motion_target)) {
             return false;
         }
         const Vector3* hold = nav.air_hold();
@@ -1257,7 +1258,7 @@ bool apply_air_step_prepass(Unit& unit, SimState& sim, const AirStepPrepass& pre
         unit.set_current_altitude(pre.next_altitude);
         unit.set_position(pre.next_pos);
         unit.set_current_airspeed(pre.next_airspeed);
-        unit.navigator().apply_air_prepass(pre.snapshot_goal, pre.nav_arrived_final,
+        unit.navigator().apply_air_prepass(pre.snapshot_motion_target, pre.nav_arrived_final,
                                            pre.nav_clear_wps, pre.nav_inc_wp);
         unit.navigator().set_ended(!unit.navigator().busy());
         return true;

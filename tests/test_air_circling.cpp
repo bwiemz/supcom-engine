@@ -1363,3 +1363,48 @@ TEST_CASE("A circling gunship with an order after its attack damps as one flying
     INFO("speed with the attack alone " << alone << ", with a move after " << then_moving);
     CHECK(then_moving > alone + 0.05f);
 }
+
+TEST_CASE("A hovering aircraft's guard and attack hand its flight a goal kept to the playable "
+          "area, or to the map for an army that ignores the area",
+          "[air_circling][playable]") {
+    const bool whole_map = GENERATE(false, true);
+    const int order = GENERATE(0, 1, 2, 3);
+    const char* const names[] = {"guarding a point", "guarding a unit", "attacking a unit",
+                                 "attacking the ground"};
+    INFO(names[order] << (whole_map ? ", an army that ignores the area" : ""));
+    World w;
+    w.foe();
+    Unit& g = *w.make("gunship", 64.0f, 56.0f);
+    World::arm(g, 40.0f);
+    const Vector3 there{64.0f, 10.0f, 90.0f};
+    if (order == 0) {
+        osc::sim::UnitCommand cmd;
+        cmd.type = osc::sim::CommandType::Guard;
+        cmd.target_pos = there;
+        g.push_command(cmd, true);
+    } else if (order == 1) {
+        Unit& charge = *w.make("plane", there.x, there.z);
+        charge.set_is_being_built(true);
+        guard(g, charge);
+    } else if (order == 2) {
+        World::attack(g, *w.make("tank", there.x, there.z, 2));
+    } else {
+        World::attack_ground(g, there);
+    }
+    w.sim.set_playable_rect(0.0f, 0.0f, 128.0f, 64.0f);
+    w.sim.get_army(0)->set_use_whole_map(whole_map);
+    w.tick(g);
+    tick_until([&] { w.tick(g); }, "the gunship engages", 100,
+               [&] { return order < 2 || engaged(g); });
+    osc::sim::SimContext ctx = w.sim.sim_context();
+    g.tick_commands(0.1, ctx);
+    const osc::sim::AirCourse& course = g.air_course();
+    REQUIRE(course.kind ==
+            (order < 2 ? osc::sim::AirCourse::Kind::Winged : osc::sim::AirCourse::Kind::Circle));
+    const Vector3 goal = order < 2 ? course.at : course.around.move_goal;
+    if (whole_map) {
+        CHECK(goal.z > 80.0f);
+    } else {
+        CHECK(goal.z == 64.0f);
+    }
+}

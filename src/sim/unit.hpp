@@ -1043,7 +1043,7 @@ public:
     void set_motion_accel(const Vector3& a) { motion_accel_ = a; }
     /// mTargetPosition: where its steering last sent it.
     const Vector3& motion_target() const { return motion_target_; }
-    void set_motion_target(const Vector3& p) { motion_target_ = p; }
+    void set_motion_target(const Vector3& p);
     /// CUnitMotion::Stop: its target where it stands, or 100 on along its velocity when it
     /// drives through its target (mAlwaysUseTopSpeed).
     void stop_motion(bool through);
