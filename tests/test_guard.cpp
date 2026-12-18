@@ -7,6 +7,9 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include "blueprints/footprint.hpp"
+#include "lua/lua_state.hpp"
+#include "lua/moho_bindings.hpp"
+#include "lua/sim_bindings.hpp"
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
 #include "sim/army_brain.hpp"
@@ -19,6 +22,7 @@
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
 #include "sim/weapon.hpp"
+#include "sim/work_range.hpp"
 #include "support/tick_until.hpp"
 
 extern "C" {
@@ -31,6 +35,7 @@ extern "C" {
 #include <cstring>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using osc::f32;
@@ -42,9 +47,17 @@ using osc::test::tick_until;
 
 namespace {
 
+void run_lua(lua_State* L, const char* code) {
+    REQUIRE(luaL_loadbuffer(L, code, std::strlen(code), "c") == 0);
+    REQUIRE(lua_pcall(L, 0, 0, 0) == 0);
+}
+
 struct LuaGuard {
     lua_State* L = lua_open();
+    LuaGuard() { run_lua(L, "__blueprints = { tank = { Economy = { BuildTime = 100000 } } }"); }
     ~LuaGuard() { lua_close(L); }
+    LuaGuard(const LuaGuard&) = delete;
+    LuaGuard& operator=(const LuaGuard&) = delete;
 };
 
 void flat(SimState& sim) {
@@ -71,6 +84,15 @@ Unit* walker(SimState& sim, int army, f32 x, f32 z, f32 speed = 5.0f) {
     auto* raw = u.get();
     sim.entity_registry().register_entity(std::move(u));
     return raw;
+}
+
+void stands_on_land(Unit& u) {
+    osc::blueprints::UnitFootprints footprints;
+    footprints.main.size_x = 1;
+    footprints.main.size_z = 1;
+    footprints.main.caps = osc::blueprints::occupancy::kLand;
+    u.set_footprint_size(1.0f, 1.0f);
+    u.set_footprints(footprints);
 }
 
 /// A walker with a gun of range 5 (no damage: what it shoots at lives).
@@ -313,11 +335,6 @@ int lua_ref_of(lua_State* L, const char* source) {
     return luaL_ref(L, LUA_REGISTRYINDEX);
 }
 
-void run_lua(lua_State* L, const char* code) {
-    REQUIRE(luaL_loadbuffer(L, code, std::strlen(code), "c") == 0);
-    REQUIRE(lua_pcall(L, 0, 0, 0) == 0);
-}
-
 } // namespace
 
 TEST_CASE("Engineers assisting a shield generator regenerate its bubble while it is on",
@@ -342,6 +359,7 @@ TEST_CASE("Engineers assisting a shield generator regenerate its bubble while it
     gen->set_focus_entity_id(bubble->entity_id());
 
     Unit* eng = walker(sim, 0, 53.0f, 50.0f);
+    stands_on_land(*eng);
     eng->add_category("ENGINEER");
     eng->add_category("REPAIR");
     eng->set_build_rate(5.0f);
@@ -398,6 +416,7 @@ TEST_CASE("On FAF's data an engineer repairing a damaged shield generator leaves
         gen->set_focus_entity_id(bubble->entity_id());
 
         Unit* eng = walker(sim, 0, 53.0f, 50.0f);
+        stands_on_land(*eng);
         eng->add_category("ENGINEER");
         eng->add_category("REPAIR");
         eng->set_build_rate(5.0f);
@@ -445,6 +464,7 @@ struct ShieldAssist {
         gen->set_focus_entity_id(bubble->entity_id());
 
         eng = walker(sim, 0, 53.0f, 50.0f);
+        stands_on_land(*eng);
         eng->add_category("ENGINEER");
         eng->add_category("REPAIR");
         eng->set_build_rate(5.0f);
@@ -502,6 +522,8 @@ Unit* build_unit(SimState& sim, Unit& factory, f32 x, f32 z) {
     unit->set_is_being_built(true);
     unit->set_fraction_complete(0.1f);
     unit->set_health(0.1f * unit->max_health());
+    unit->set_unit_id("tank");
+    unit->set_creator_id(factory.entity_id());
     factory.set_build_target_id(unit->entity_id());
     return unit;
 }
@@ -523,12 +545,7 @@ FactoryAtWork factory_at_work(SimState& sim, f32 x, f32 z, f32 unit_x, f32 unit_
 
 Unit* engineer_of(SimState& sim, f32 x, f32 z) {
     Unit* eng = walker(sim, 0, x, z, 1.9f);
-    eng->set_footprint_size(1.0f, 1.0f);
-    osc::blueprints::UnitFootprints footprints;
-    footprints.main.size_x = 1;
-    footprints.main.size_z = 1;
-    footprints.main.caps = osc::blueprints::occupancy::kLand;
-    eng->set_footprints(footprints);
+    stands_on_land(*eng);
     eng->add_category("ENGINEER");
     eng->add_category("REPAIR");
     eng->set_build_rate(5.0f);
@@ -664,6 +681,28 @@ TEST_CASE("A support commander guarding a factory doesn't walk up to it", "[guar
     }
 }
 
+TEST_CASE("A support commander helps build what a mobile unit it guards builds, not a structure",
+          "[guard][assist]") {
+    const bool mobile = GENERATE(false, true);
+    CAPTURE(mobile);
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    const auto [factory, unit] = factory_at_work(sim, 60.5f, 50.5f, 60.5f, 47.5f);
+    if (mobile) {
+        factory->set_motion_type("RULEUMT_Land");
+    }
+    Unit* scu = engineer_of(sim, 53.0f, 50.9f);
+    scu->add_category("REBUILDER");
+    scu->push_command(guard(factory, 1), true);
+    bool helped = false;
+    for (int t = 0; t < 80; ++t) {
+        sim.tick();
+        helped = helped || (scu->is_building() && scu->build_target_id() == unit->entity_id());
+    }
+    CHECK(helped == mobile);
+}
+
 TEST_CASE("A guard that is no engineer helps a factory at work from where it stands within reach",
           "[guard][assist]") {
     LuaGuard g;
@@ -671,7 +710,7 @@ TEST_CASE("A guard that is no engineer helps a factory at work from where it sta
     flat(sim);
     const auto [factory, unit] = factory_at_work(sim, 60.5f, 50.5f, 60.5f, 47.5f);
     Unit* bot = walker(sim, 0, 53.0f, 50.9f, 3.6f);
-    bot->set_footprint_size(1.0f, 1.0f);
+    stands_on_land(*bot);
     bot->add_category("REPAIR");
     bot->set_build_rate(1.0f);
     bot->set_max_build_distance(5.0f);
@@ -805,6 +844,7 @@ TEST_CASE("A guarding engineer displaced between a factory's builds walks back t
 
     factory->set_build_target_id({});
     first->set_is_being_built(false);
+    first->set_health(first->max_health());
     sim.tick();
     REQUIRE_FALSE(eng->is_building());
 
@@ -931,6 +971,70 @@ TEST_CASE("An engineer's guard of a structure unfinished or upgrading as it bega
     CHECK(eng->command_queue().empty() == ends);
 }
 
+TEST_CASE("An upgrade's new unit takes over the old one's guards, with the orders behind them",
+          "[guard][guard_abort]") {
+    const std::string role = GENERATE("ENGINEER", "TANK");
+    const bool factory = GENERATE(false, true);
+    const bool queued = GENERATE(false, true);
+    CAPTURE(role, factory, queued);
+    osc::lua::LuaState state;
+    SimState sim(state.raw(), nullptr);
+    osc::lua::register_moho_bindings(state, sim);
+    osc::lua::register_sim_bindings(state, sim);
+    run_lua(state.raw(), "__blueprints = { tank = { Economy = { BuildTime = 100000 } } }");
+    flat(sim);
+    Unit* from = still(sim, 0, 50.5f, 50.5f);
+    Unit* to = still(sim, 0, 50.5f, 50.5f);
+    for (const auto& [name, ward] : {std::pair{"from", from}, std::pair{"to", to}}) {
+        ward->set_unit_id("tank");
+        if (factory) {
+            ward->add_category("FACTORY");
+        }
+        lua_newtable(state.raw());
+        lua_pushstring(state.raw(), "_c_object");
+        lua_pushlightuserdata(state.raw(), ward);
+        lua_rawset(state.raw(), -3);
+        lua_setglobal(state.raw(), name);
+    }
+    from->set_health(50.0f);
+    from->set_unit_state("Upgrading", true);
+    std::vector<Unit*> guards;
+    for (const f32 z : {48.5f, 52.5f}) {
+        Unit* u = role == "ENGINEER" ? engineer_of(sim, 54.5f, z) : walker(sim, 0, 54.5f, z);
+        u->push_command(guard(from, 1), true);
+        if (queued) {
+            u->push_command(move_to(100.0f, 50.0f, 2), false);
+        }
+        guards.push_back(u);
+    }
+    for (int t = 0; t < 10; ++t) {
+        sim.tick();
+    }
+    for (const Unit* u : guards) {
+        REQUIRE(u->guarded_unit_id() == from->entity_id());
+    }
+
+    run_lua(state.raw(), "NotifyUpgrade(from, to)");
+    from->mark_destroyed();
+    for (int t = 0; t < 10; ++t) {
+        sim.tick();
+    }
+    for (const Unit* u : guards) {
+        CHECK(u->guarded_unit_id() == to->entity_id());
+        CHECK(u->command_queue().back().type == (queued ? CommandType::Move : CommandType::Guard));
+    }
+
+    to->set_health(to->max_health());
+    for (int t = 0; t < 30; ++t) {
+        sim.tick();
+    }
+    const bool ends = role == "ENGINEER" && (queued || !factory);
+    for (const Unit* u : guards) {
+        CHECK((u->guarded_unit_id() == to->entity_id()) == !ends);
+        CHECK(heads(*u, CommandType::Move, 2) == (ends && queued));
+    }
+}
+
 TEST_CASE("An engineer's guard with an order queued stays while its ward walks to a build the "
           "engineer can make, which it takes up, or needs fuel",
           "[guard][guard_abort]") {
@@ -994,7 +1098,7 @@ TEST_CASE("A guarding engineer with an order queued ends its guard the tick the 
                [&] { return eng->is_building(); });
     for (int t = 0; t < 5; ++t) {
         sim.tick();
-        REQUIRE(heads(*eng, CommandType::Guard, 1));
+        REQUIRE(eng->is_building());
     }
 
     factory->set_build_target_id({});
@@ -1061,6 +1165,7 @@ TEST_CASE("An armed guard takes on no enemy while a repair it handed out is yet 
     ward->set_unit_id("tank");
     ward->set_health(50.0f);
     Unit* eng = armed(sim, 0, 53.0f, 50.0f);
+    stands_on_land(*eng);
     eng->add_category("ENGINEER");
     eng->add_category("REPAIR");
     eng->set_build_rate(5.0f);
@@ -1238,9 +1343,11 @@ TEST_CASE("A guard of a point repairs the nearest damaged ally within its GuardS
     CHECK(task->target_id == hurt->entity_id());
 }
 
-TEST_CASE("A guard of a point lends an allied silo's missile its build power, as a repair Moho's "
-          "guard task hands out for it, until the missile is built",
+TEST_CASE("A guard of a silo, or of a point by it, lends its missile its build power, as a repair "
+          "Moho's guard task hands out for it, until the missile is built, the silo paused or not",
           "[guard][silo]") {
+    const bool guards_silo = GENERATE(true, false);
+    CAPTURE(guards_silo);
     LuaGuard g;
     run_lua(g.L, "__blueprints = { missile = { Economy = { BuildTime = 100000, "
                  "BuildCostEnergy = 1, BuildCostMass = 1 } } }");
@@ -1261,9 +1368,10 @@ TEST_CASE("A guard of a point lends an allied silo's missile its build power, as
     silo->add_weapon(std::move(launcher));
     silo->order_silo_build(true);
     sim.tick();
+    sim.tick();
     REQUIRE(silo->silo_building());
 
-    eng->push_command(guard(nullptr, 1, {50.0f, 0.0f, 50.0f}), true);
+    eng->push_command(guard(guards_silo ? silo : nullptr, 1, {50.0f, 0.0f, 50.0f}), true);
     tick_until([&] { sim.tick(); }, "the guard lends the silo its build power", 20,
                [&] { return eng->silo_assist_id() == silo->entity_id(); });
     const UnitCommand* task = handed_out(*eng);
@@ -1272,12 +1380,21 @@ TEST_CASE("A guard of a point lends an allied silo's missile its build power, as
     CHECK(task->target_id == silo->entity_id());
     CHECK(eng->has_unit_state("Repairing"));
     const double own_steps = 5 * 1.0 * 0.1 / 100000.0;
-    const double before = silo->silo_build().progress;
+    const double before = silo->silo_build().progress();
     for (int i = 0; i < 5; ++i) {
         sim.tick();
     }
     CHECK(eng->silo_assist_id() == silo->entity_id());
-    CHECK(silo->silo_build().progress - before > 2.0 * own_steps);
+    CHECK(silo->silo_build().progress() - before > 2.0 * own_steps);
+
+    silo->set_paused(true);
+    const double paused = silo->silo_build().progress();
+    for (int i = 0; i < 5; ++i) {
+        sim.tick();
+        REQUIRE(eng->silo_assist_id() == silo->entity_id());
+    }
+    CHECK(std::abs(silo->silo_build().progress() - paused - 5.0 * own_steps) < 1e-9);
+    CHECK(silo->work_progress() == static_cast<f32>(silo->silo_build().progress()));
 
     silo->stop_silo_build();
     sim.tick();
@@ -1299,7 +1416,6 @@ TEST_CASE("A guard of a damaged unit that upgrades, by its order or a script's s
     Unit* eng = engineer_of(sim, 53.0f, 50.0f);
     const auto [factory, upgrade] = factory_at_work(sim, 50.5f, 50.5f, 50.5f, 50.5f);
     factory->set_unit_id("tank");
-    upgrade->set_unit_id("tank");
     factory->set_health(50.0f);
     if (by_order) {
         UnitCommand up;
@@ -1327,11 +1443,63 @@ TEST_CASE("A repair a guard hands out for a unit a factory builds is in reach of
     Unit* eng = engineer_of(sim, 62.5f, 50.5f);
     eng->set_guard_scan_radius(20.0f);
     const auto [factory, unit] = factory_at_work(sim, 50.5f, 50.5f, 50.5f, 50.5f);
-    unit->set_unit_id("tank");
-    unit->set_creator_id(factory->entity_id());
     unit->set_collision_shape({osc::sim::CollisionShapeType::SPHERE, 0, 0, 0, 1, 1, 1});
     eng->push_command(guard(nullptr, 1, eng->position()), true);
     tick_until([&] { sim.tick(); }, "the guard builds the factory's unit", 40,
                [&] { return eng->build_target_id() == unit->entity_id(); });
     CHECK(eng->position().x == 62.5f);
+}
+
+TEST_CASE("A repair whose walk ends short of a unit a factory builds begins in reach of the "
+          "factory, as Moho's repair task has it",
+          "[guard][assist]") {
+    const bool by_factory = GENERATE(true, false);
+    CAPTURE(by_factory);
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    const auto [factory, unit] = factory_at_work(sim, 50.5f, 50.5f, 50.5f, 50.5f);
+    if (!by_factory) {
+        unit->set_creator_id(still(sim, 0, 50.5f, 30.5f)->entity_id());
+    }
+    Unit* eng = engineer_of(sim, 68.5f, 50.5f);
+    UnitCommand repair = guard(unit, 1);
+    repair.type = CommandType::Repair;
+    eng->push_command(repair, true);
+    tick_until([&] { sim.tick(); }, "the engineer walks to it", 100,
+               [&] { return eng->position().x < 63.0f; });
+    eng->abort_move();
+    tick_until([&] { sim.tick(); }, "the repair begins or is given up", 20,
+               [&] { return eng->is_building() || eng->command_queue().empty(); });
+    CHECK(eng->is_building() == by_factory);
+}
+
+TEST_CASE("Help with a build, once begun, goes on within twice the helper's reach, and from any "
+          "distance while the unit hangs in its factory, as Moho's repair task has it",
+          "[guard][assist]") {
+    const bool by_guard = GENERATE(true, false);
+    const bool attached = GENERATE(true, false);
+    const f32 reaches = GENERATE(0.5f, 1.5f, 2.5f);
+    CAPTURE(by_guard, attached, reaches);
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    const auto [factory, unit] = factory_at_work(sim, 50.5f, 50.5f, 50.5f, 50.5f);
+    unit->set_unit_state("Attached", attached);
+    Unit* eng = engineer_of(sim, 50.5f, 42.5f);
+    UnitCommand help = guard(by_guard ? factory : unit, 1);
+    help.type = by_guard ? CommandType::Guard : CommandType::Repair;
+    eng->push_command(help, true);
+    tick_until([&] { sim.tick(); }, "the engineer starts helping", 240,
+               [&] { return eng->build_target_id() == unit->entity_id(); });
+
+    const f32 away = osc::sim::footprint_extent(*eng) + osc::sim::skirt_extent(*unit) +
+                     reaches * eng->max_build_distance();
+    eng->set_position({50.5f, 0.0f, 50.5f - away});
+    sim.tick();
+    const bool goes_on = attached || reaches < 2.0f;
+    for (int t = 0; t < (goes_on ? 20 : 1); ++t) {
+        sim.tick();
+        REQUIRE(eng->is_building() == goes_on);
+    }
 }

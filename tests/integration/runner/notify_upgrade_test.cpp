@@ -11,8 +11,9 @@
 // 3. which stands in the old one's place in the platoon, in its squad;
 // 4. which repeats its queue, its script told OnStartRepeatQueue;
 // 5. at half its health;
-// 6. which the engineer does not guard: it is idle once the old factory is
-//    gone, as in retail.
+// 6. which the engineer guards from then on, going on with its damage;
+// 12. and once that is mended, with what it builds.
+// 13. The guard of an extractor ends with its upgrade.
 // While the upgrade runs, the guarding engineer and one told to repair the
 // unfinished T2 help it as Moho's CUnitRepairTask does (Repairing, not
 // Building), while one guarding an engineer that builds a structure builds
@@ -22,6 +23,7 @@
 // platoon slot, repeat flag, damage and guards.
 
 #include "integration_tests.hpp"
+#include "intel_probe.hpp"
 #include "tick_until.hpp"
 
 #include "core/test_status.hpp"
@@ -198,16 +200,39 @@ void test_notify_upgrade(TestContext& ctx) {
         local share = __up_t2:GetHealth() / __up_t2:GetMaxHealth()
         if math.abs(share - 0.5) > 0.01 then error('share ' .. share) end
     )");
-    check("Test 6: the engineer is idle once the old factory is gone", R"(
-        if __up_eng:GetGuardedUnit() then error('still guards') end
-        local n = table.getn(__up_eng:GetCommandQueue())
-        if n ~= 0 then error('queue ' .. n) end
+    check("Test 6: the engineer guards the new factory, and goes on with its damage", R"(
+        if __up_eng:GetGuardedUnit() ~= __up_t2 then error('guards another') end
+        if not __up_eng:IsUnitState('Repairing') then error('not Repairing') end
+        if __up_eng:GetFocusUnit() ~= __up_t2 then error('not at it') end
     )");
     check("Test 10: it was BeingUpgraded while built, and is no more", R"(
         if not __up_marked then error('never BeingUpgraded') end
         if __up_old_marked then error('the old factory was BeingUpgraded') end
         if __up_t2:IsUnitState('BeingUpgraded') then error('still BeingUpgraded') end
     )");
+    run_lua(ctx, "__up_t2:SetHealth(nil, __up_t2:GetMaxHealth() - 1)");
+    tick_until(ctx, "Test 12: the engineer helps the new factory's build", 100,
+               "__up_eng:GetFocusUnit() and __up_eng:GetFocusUnit():GetUnitId() == 'uel0201'");
+    check("Test 12: the engineer still guards the new factory", R"(
+        if __up_eng:GetGuardedUnit() ~= __up_t2 then error('guards another') end
+    )");
+
+    run_lua(ctx, R"(
+        GetArmyBrain('ARMY_1'):GiveResource('MASS', 50000)
+        local at = __up_t2:GetPosition()
+        local x, z = at[1], at[3] + 25
+        __up_mex = CreateUnitHPR('ueb1103', 'ARMY_1', x, GetTerrainHeight(x, z), z, 0, 0, 0)
+        __up_mex:SetBuildRate(400)
+        __up_mex_eng = CreateUnitHPR('uel0105', 'ARMY_1', x + 4, GetTerrainHeight(x + 4, z), z,
+                                     0, 0, 0)
+        IssueUpgrade({__up_mex}, 'ueb1202')
+        IssueGuard({__up_mex_eng}, __up_mex)
+    )");
+    tick_until(ctx, "the engineer guards the upgrading extractor", 50,
+               "__up_mex_eng:GetGuardedUnit() == __up_mex");
+    tick_until(ctx, "the extractor upgraded", 1500, "__up_mex:BeenDestroyed()");
+    tick_until(ctx, "Test 13: the extractor's guard ends, its upgrade done", 50,
+               "table.getn(__up_mex_eng:GetCommandQueue()) == 0");
 
     tick_until(ctx, "the engineer guarding a builder helps it", 1500, "__up_poll_build()");
     const auto states = [&](const char* name, const char* expect, const char* what) {

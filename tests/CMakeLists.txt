@@ -16,6 +16,7 @@ add_executable(osc_tests
     test_mod_check.cpp
     test_script_orders.cpp
     test_silo_blocks.cpp
+    test_silo_stages.cpp
     test_blueprint_categories.cpp
     test_category_expr.cpp
     test_scm_bones.cpp

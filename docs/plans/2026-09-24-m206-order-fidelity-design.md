@@ -74,7 +74,7 @@ These findings come from reading retail's `defaultweapons.lua`, `weapon.lua`, `U
   - **Auto mode:** keeps building while there is room.
   - **Which weapon:** the unit's first enabled counted weapon of the kind.
   - **Cost:** the projectile's cost, at the unit's build rate, drawn through the army's economy. A stall slows the build, and a paused unit's build waits.
-  - **Storage:** a build waits while the kind's storage is full.
+  - **Storage:** a build waits while the kind's storage is full. *Changed (2026-12-18): a build order past the kind's storage, its missiles and builds counted, is refused, as Moho's `SiloAddBuild`.*
   - **The script:** gets `OnSiloBuildStart` and `OnSiloBuildEnd`, and the unit is `SiloBuildingAmmo` meanwhile.
   - **Assist:** a guarding engineer adds its build rate, at its share of the cost.
   - **Stopping:** `StopSiloBuild` cancels the build and the builds ordered.
@@ -113,7 +113,7 @@ These findings come from reading retail's `defaultweapons.lua`, `weapon.lua`, `U
 - **Anti-missile weapons never took units:** the survey was wrong here. Each one's `TargetRestrictOnlyAllow` admits only missiles or torpedoes, and most also fire only at the air layer. So the engine needs nothing to keep them off units, only something to shoot (M206b).
 - **The stop paths have to cover the new request:** a silo's request lives beside the script-set consumption, so it has to go wherever that does.
   - A launcher killed mid-build lingers through its death animation, and kept charging its army until its request was cleared on dying.
-  - A paused silo's helpers kept paying until assisting required the silo to be running.
+  - A paused silo's helpers kept paying until assisting required the silo to be running. *Undone (2026-12-15): retail's go on paying, and the missile grows by their power alone.*
 
 ### M206b: missile defence
 

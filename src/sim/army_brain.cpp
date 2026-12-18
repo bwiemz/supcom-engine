@@ -326,7 +326,6 @@ void ArmyBrain::update_economy(EntityRegistry& registry, f64 dt,
         // consumption, a silo's missile under way (M206), a repair on a
         // staging platform (M206r), a capture
         pool(econ.consumption_request);
-        econ.silo_request.ask(econ.silo_mass * dt, econ.silo_energy * dt);
         econ.dock_repair_request.ask(econ.dock_repair_mass * dt, econ.dock_repair_energy * dt);
         econ.capture_request.ask(econ.capture_mass * dt, econ.capture_energy * dt);
         pool(econ.silo_request);
