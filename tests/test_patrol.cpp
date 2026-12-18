@@ -24,6 +24,7 @@
 #include "sim/unit_command.hpp"
 #include "sim/weapon.hpp"
 #include "support/builder.hpp"
+#include "support/target_bones.hpp"
 #include "support/tick_until.hpp"
 
 extern "C" {
@@ -717,6 +718,49 @@ TEST_CASE("A patrolling engineer reclaims a still enemy at half its distance's w
     eng->push_command(patrol(90.0f, 10.0f, 1), true);
     const auto seen = break_offs(sim, *eng, CommandType::Reclaim, 3);
     CHECK(seen == std::vector<EntityId>{enemy->entity_id()});
+}
+
+TEST_CASE("A patrol picks a target point on an enemy it breaks off to reclaim as it breaks off, "
+          "none on a prop or an ally it repairs",
+          "[patrol][targetpoints]") {
+    const osc::sim::BoneData bones = osc::test::two_target_bones();
+    for (const std::string work : {"enemy", "enemy without target bones", "prop", "ally"}) {
+        CAPTURE(work);
+        LuaGuard g;
+        SimState sim(g.L, nullptr);
+        flat(sim);
+        two_armies(sim);
+        sim.random().set_mt19937(true);
+        sim.random().seed(1);
+        Unit* eng = engineer(sim, 10.0f, 10.0f);
+        if (work == "prop") {
+            rock(sim, 36.0f, 10.0f, 1.0f, 0.0f);
+        } else {
+            Unit* u = still(sim, work == "ally" ? 0 : 1, 36.0f, 10.0f);
+            u->add_category("RECLAIMABLE");
+            if (work != "enemy without target bones") {
+                u->set_bone_data(&bones);
+            }
+            if (work == "ally") {
+                u->set_health(50.0f);
+                store(sim, 900.0, 900.0);
+            }
+        }
+        eng->push_command(patrol(90.0f, 10.0f, 1), true);
+        osc::u64 drawn = 0;
+        tick_until(
+            [&] {
+                drawn = sim.random().words_drawn();
+                sim.tick();
+            },
+            "the patrol breaks off", 12, [&] { return eng->command_queue().front().from_patrol; });
+        const osc::u64 picks = work == "enemy" ? 1 : 0;
+        CHECK(sim.random().words_drawn() - drawn == picks);
+        for (int t = 0; t < 10; ++t) {
+            sim.tick();
+        }
+        CHECK(sim.random().words_drawn() == picks);
+    }
 }
 
 TEST_CASE("A patrolling engineer repairs a damaged ally only with both stores nearly full",

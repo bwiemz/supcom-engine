@@ -28,6 +28,7 @@
 #include "sim/unit_command.hpp"
 #include "sim/weapon.hpp"
 #include "sim/world_snapshot.hpp"
+#include "support/target_bones.hpp"
 #include "support/tick_until.hpp"
 
 extern "C" {
@@ -2700,6 +2701,72 @@ TEST_CASE("A capture, a wait for a ferry and a carrier landing make their target
         CHECK(w.text("heard") == "focus 0 ");
         CHECK(eng.command_queue().empty());
     }
+}
+
+TEST_CASE("A capture picks a target point on its target before its script hears the focus; a "
+          "guard handing one out picks one more first, in the tick it hands it out",
+          "[tick-phases][focus][targetpoints]") {
+    const bool by_guard = GENERATE(false, true);
+    const bool boned = GENERATE(false, true);
+    CAPTURE(by_guard, boned);
+    const osc::sim::BoneData bones = osc::test::two_target_bones();
+    struct Draws {
+        osc::sim::SimRandom* rng = nullptr;
+        std::string seq;
+    } draws;
+    Phases w;
+    w.sim.random().set_mt19937(true);
+    w.sim.random().seed(1);
+    draws.rng = &w.sim.random();
+    w.sim.random().set_draw_hook(
+        +[](void* ctx, osc::u64) {
+            auto& d = *static_cast<Draws*>(ctx);
+            d.seq += d.rng->caller() ? 'l' : 'e';
+        },
+        &draws);
+    Unit& eng = w.make("eng", "eng", 1, 100.0f, 100.0f);
+    eng.set_build_rate(10.0f);
+    eng.set_max_build_distance(10.0f);
+    eng.add_category("REPAIR");
+    Unit& prize = w.make("prize", "t1", 2, 102.0f, 100.0f);
+    if (boned) {
+        prize.set_bone_data(&bones);
+    }
+    REQUIRE(w.run("heard = ''"
+                  " function Plain:OnAssignedFocusEntity()"
+                  "   heard = heard .. 'focus '"
+                  "   Random()"
+                  " end"));
+    UnitCommand first =
+        order(by_guard ? CommandType::Guard : CommandType::Capture, prize.entity_id());
+    first.command_id = 1;
+    if (by_guard) {
+        Unit& ward = w.make("ward", "eng", 1, 100.0f, 102.0f);
+        ward.set_focus_entity_id(prize.entity_id());
+        first.target_id = ward.entity_id();
+    }
+    eng.push_command(first, false);
+    bool ticked = false;
+    tick_until(
+        [&] {
+            draws.seq.clear();
+            w.sim.tick();
+            ticked = true;
+        },
+        "the capture is made", 10,
+        [&] {
+            const auto& q = eng.command_queue();
+            return ticked && !q.empty() && q.front().type == CommandType::Capture;
+        });
+    const std::string picks = boned ? (by_guard ? "ee" : "e") : "";
+    CHECK(draws.seq == picks + "l");
+    const std::string heard = w.text("heard");
+    CHECK_FALSE(heard.empty());
+    draws.seq.clear();
+    w.sim.tick();
+    w.sim.tick();
+    CHECK(draws.seq.empty());
+    CHECK(w.text("heard") == heard);
 }
 
 TEST_CASE("Units capturing one unit share the work: each tick paid adds its count of captors",

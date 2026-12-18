@@ -200,8 +200,8 @@ static int weapon_GetMinRadius(lua_State* L) {
     return 1;
 }
 
-// weapon:SetTargetEntity(unit): its target now if it can attack it, with an aim spot picked
-// on it at once if it is a new one (Moho's UnitWeapon::SetTarget).
+// weapon:SetTargetEntity(unit): its target now if it can attack it, a target point picked on
+// it (Moho's CAiTarget::UpdateTarget), then the aim's if it is a new one (UnitWeapon::SetTarget).
 static int weapon_SetTargetEntity(lua_State* L) {
     auto* w = check_weapon(L);
     if (!w) return 0;
@@ -211,6 +211,10 @@ static int weapon_SetTargetEntity(lua_State* L) {
         return 0;
     }
     const sim::Weapon::TargetMark previous = w->target_mark();
+    if (sim) {
+        const auto& unit = static_cast<const sim::Unit&>(*target);
+        (void)unit.pick_target_point(sim->entity_registry().sim_random());
+    }
     w->set_target_entity(target->entity_id());
     if (sim && w->aim_spot_target != w->target_entity_id) {
         w->pick_aim_spot(sim->entity_registry(), sim);

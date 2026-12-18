@@ -1283,6 +1283,10 @@ void Weapon::update_targeting(Unit& owner, EntityRegistry& registry, const SimSt
         }
         return;
     }
+    // Moho's CAiTarget::UpdateTarget picks a target point on what it found before SetTarget,
+    // which keeps the target it had or picks the aim's anew.
+    const auto& found = static_cast<const Unit&>(*registry.find(best_id));
+    (void)found.pick_target_point(registry.sim_random());
     // An idle aircraft's weapon with AutoInitiateAttackCommand makes the enemy it found its unit's
     // attack order, whether or not it had it already: Moho's CAcquireTargetTask::Execute (Steam
     // 0x5DF7E0) issues the order after each such search while CheckAutoInitiate passes. So a

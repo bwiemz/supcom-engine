@@ -846,9 +846,19 @@ void Unit::begin_order(UnitCommand& cmd, SimContext& ctx) {
     // OnAssignedFocusEntity as the order comes up, before the task's first
     // step (a capture's OnStartCapture). Any target still in the sim counts
     // (a weak pointer resolves until the deletion queue drains). The script
-    // may change the queue: `cmd` is not touched after it.
+    // may change the queue: `cmd` is not touched after it. A capture picks a
+    // target point on its target first (CAiTarget::UpdateTarget); a guard's
+    // is made as the guard hands it out (guard_dispatch).
+    if (cmd.type == CommandType::Capture && cmd.from_guard) {
+        return;
+    }
     if (cmd.type == CommandType::Capture || cmd.type == CommandType::WaitForFerry) {
-        if (cmd.target_id && registry() && registry()->find(cmd.target_id)) {
+        const Entity* target = cmd.target_id ? ctx.registry.find(cmd.target_id) : nullptr;
+        if (target) {
+            if (cmd.type == CommandType::Capture && target->is_unit()) {
+                (void)static_cast<const Unit*>(target)->pick_target_point(
+                    ctx.registry.sim_random());
+            }
             notify_focus_assigned(L);
         }
         return;
@@ -2081,6 +2091,7 @@ OrderStep Unit::order_patrol(UnitCommand& cmd, SimContext& ctx) {
         } else {
             order.type = CommandType::Reclaim;
             cmd.patrol_claimed.push_back(work->entity_id());
+            ctx.sim->pick_target_point(order);
         }
         return break_off(std::move(order));
     }
@@ -2902,7 +2913,7 @@ OrderStep Unit::order_guard_point(UnitCommand& cmd, SimContext& ctx) {
         if (Unit* help = guard_point_candidate(cmd.target_pos, ctx)) {
             abort_move();
             guard_dispatch(cmd, nullptr, *help, ctx);
-            return OrderStep::Hold;
+            return order_step_ended() ? OrderStep::Gone : OrderStep::Hold;
         }
     }
     if (looks && guard_ends_for_builder(cmd, nullptr, ctx)) {
@@ -2989,11 +3000,15 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
     if (helps) {
         cmd.handout_wait = -1;
     }
-    const auto hands_out = [&] {
+    const auto hands_out = [&](const Entity& work) {
         if (cmd.handout_wait < 0) {
             if (looks) {
                 cmd.handout_wait = guard_sleeps(target_unit) ? 6 : 1;
                 abort_move();
+                // CUnitGuardTask::IssueReclaimTaskForEntity
+                if (work.is_unit()) {
+                    (void)static_cast<const Unit&>(work).pick_target_point(registry.sim_random());
+                }
             }
             return true;
         }
@@ -3077,7 +3092,7 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
         // Assist reclaim: contribute reclaim power
         working = true;
         EntityId target_reclaim_id = target_unit->reclaim_target_id();
-        if (reclaim_target_id_ != target_reclaim_id && hands_out()) {
+        if (reclaim_target_id_ != target_reclaim_id && hands_out(*guarded_reclaim)) {
             return held();
         }
         if (!within_reach(*guarded_reclaim)) {
@@ -3151,7 +3166,10 @@ std::optional<OrderStep> Unit::guard_runs(UnitCommand& cmd, Unit& ward, bool loo
         static const CategoryName kRepair{"REPAIR"};
         abort_move();
         Unit* help = has_category(kRepair) ? guard_assist_candidate(ward, ctx) : nullptr;
-        if (!(help && guard_dispatch(cmd, &ward, *help, ctx)) && help_ended) {
+        if (help && guard_dispatch(cmd, &ward, *help, ctx)) {
+            return order_step_ended() ? OrderStep::Gone : OrderStep::Hold;
+        }
+        if (help_ended) {
             cmd.handout_wait = guard_sleeps(&ward) ? 6 : 1;
         }
         return OrderStep::Hold;
@@ -3374,6 +3392,13 @@ bool Unit::guard_dispatch(UnitCommand& cmd, const Unit* ward, Unit& help, SimCon
     task.target_id = target->entity_id();
     task.target_pos = target->position();
     hand_out_guard_task(cmd, ward, std::move(task));
+    if (!allied) {
+        // CUnitGuardTask::DispatchAssistOrCaptureTask picks a target point on it, then
+        // CUnitCaptureTask's constructor another before the script hears its focus.
+        (void)help.pick_target_point(ctx.registry.sim_random());
+        (void)help.pick_target_point(ctx.registry.sim_random());
+        notify_focus_assigned(ctx.L);
+    }
     return true;
 }
 
