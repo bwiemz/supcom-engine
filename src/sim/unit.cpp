@@ -655,7 +655,10 @@ void Unit::on_command_added(const UnitCommand& cmd, bool front_changed) {
 
 void Unit::on_command_removed(u32 cmd_id, CommandType type, bool front_changed) {
     ++owner_weapon_epoch_;
-    if (front_changed) note_unit_step_and_blocker_changed();
+    if (front_changed) {
+        note_unit_step_and_blocker_changed();
+        wake_orders();
+    }
     if (destroyed()) return;
     const EntityRegistry* reg = registry();
     if (!reg) return;
@@ -673,6 +676,7 @@ void Unit::on_command_removed(u32 cmd_id, CommandType type, bool front_changed) 
 void Unit::on_commands_clearing() {
     ++owner_weapon_epoch_;
     note_unit_step_and_blocker_changed();
+    wake_orders();
     if (destroyed()) return;
     const EntityRegistry* reg = registry();
     if (!reg) return;
@@ -1035,10 +1039,21 @@ void Unit::stop_air() {
     navigator_.set_air_hold(air_stop_point());
 }
 
+void Unit::wake_orders() {
+    if (EntityRegistry* reg = registry()) {
+        reg->wake_orders(*this);
+    } else {
+        orders_staged_ = false;
+    }
+}
+
 void Unit::abort_move() {
     aborted_command_ = !command_queue_.empty() && command_queue_.front().begun
                            ? command_queue_.front().command_id
                            : 0;
+    if (navigator_.busy()) {
+        wake_orders();
+    }
     if (is_air_unit()) {
         stop_air();
         return;
@@ -1117,10 +1132,16 @@ bool Unit::nav_step(f64 dt, const map::Terrain* terrain) {
         update_speed_through();
         navigator_.update_air(*this, dt, terrain);
         navigator_.set_ended(!navigator_.busy());
+        if (navigator_.ended()) {
+            wake_orders();
+        }
         return true;
     }
     navigator_.update(*this, nav_speed_, dt, terrain);
     navigator_.set_ended(!navigator_.busy());
+    if (navigator_.ended()) {
+        wake_orders();
+    }
 
     // A sub under the surface, or on its way, keeps its depth as it moves
     // (the ground navigator put it on the surface; see tick_dive).

@@ -1173,6 +1173,14 @@ public:
     void clear_commands(const char* source = "?");
     /// Moho's IAiNavigator::AbortMove (CAiNavigatorImpl, CAiNavigatorAir).
     void abort_move();
+    /// Its order thread off stage B while a move task waits (CTaskThread::Stage).
+    void stage_orders() { orders_staged_ = true; }
+    /// CTaskThread::Unstage: a staged order thread goes to the end of stage B.
+    void wake_orders();
+    bool orders_staged() const { return orders_staged_; }
+    void set_orders_staged(bool staged) { orders_staged_ = staged; }
+    u32 orders_at() const { return orders_at_; }
+    void set_orders_at(u32 at) { orders_at_ = at; }
     /// Moho's CUnitCommandQueue::NeedsUIRefresh: a head order of these types
     /// taken off the queue sets the unit's UI refresh flag.
     void note_queue_head() {
@@ -3723,6 +3731,7 @@ private:
     u32 next_generic_ = 0;
     u32 teleport_snap_ = 0;
     u32 aborted_command_ = 0;
+    u32 orders_at_ = 0;
     u32 attack_task_order_ = 0;
     i32 script_task_result_ = 0;
     i32 assist_rolloff_wait_ = 0;
@@ -3763,6 +3772,7 @@ private:
     bool paused_ = false;
     bool busy_ = false;
     bool block_command_queue_ = false;
+    bool orders_staged_ = false;
     bool can_take_damage_ = true;
     bool can_be_killed_ = true;
     bool cloaked_ = false;

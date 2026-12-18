@@ -26,7 +26,7 @@ namespace osc::sim {
 namespace {
 
 constexpr char kMagic[8] = {'O', 'S', 'C', 'S', 'I', 'M', '0', '1'};
-constexpr u32 kVersion = 144; // 2: entities' wanted loops (M216b);
+constexpr u32 kVersion = 149; // 2: entities' wanted loops (M216b);
                               // 3: emitter overrides (M214d);
                               // 4: jammers' fake blips (M215e); 5: intel handles (M215g);
                               // 6: weapons' lead physics;
@@ -193,6 +193,7 @@ constexpr u32 kVersion = 144; // 2: entities' wanted loops (M216b);
                               // 141: animators' overwrite and disable-on-signal modes
                               // 142: aircraft's GroundCollisionOffset
                               // 144: path finders' goal edge fit; armies' pathcaps
+                              // 149: the units' orders list (stage B) and their staged threads
 
 
 // Past any game's ids (entities_ is indexed by id: a late game's runs to a
@@ -302,6 +303,13 @@ void StateIO::save(StateWriter& w, const EntityRegistry& reg) {
         }
     }
     w.ids(walk);
+    std::vector<EntityId> orders;
+    for (size_t i = 0; i < reg.orders_.size(); ++i) {
+        if (reg.orders_unit(i)) {
+            orders.push_back(reg.orders_[i]);
+        }
+    }
+    w.ids(orders);
     // cells_: each entity's link order (its CellLink), and the count of
     // links made (seq_). The rest is rebuilt: width_, height_, shift_ and
     // last_index_ are the map's; units_, props_ and others_ follow from the
@@ -310,7 +318,7 @@ void StateIO::save(StateWriter& w, const EntityRegistry& reg) {
     w.u64v(reg.cells_.link_count());
     // default_random_, sim_random_: the sim's generator (SimState's); tick_: its tick count;
     // faf_exe_: the host's, as SimState's;
-    // walking_: no walk is under way between ticks; unregister_hook_: the
+    // walking_, orders_running_: no walk is under way between ticks; unregister_hook_: the
     // sim's; grid_initialized_, grid_width_, grid_height_, prop_grid_width_,
     // prop_grid_height_: the map's; line_colliders_: rebuilt from placed entities on load
 }
@@ -338,6 +346,8 @@ void StateIO::load(StateReader& r, EntityRegistry& reg, SimState& sim) {
     reg.graveyard_.clear();
     reg.deletion_queue_.clear();
     reg.walk_.clear();
+    reg.orders_.clear();
+    reg.orders_running_ = nullptr;
     reg.large_colliders_.clear();
     for (auto& cell : reg.grid_cells_) cell.clear();
     for (auto& cell : reg.unit_cells_) cell.clear();
@@ -443,6 +453,14 @@ void StateIO::load(StateReader& r, EntityRegistry& reg, SimState& sim) {
     const std::vector<EntityId> queued = r.ids();
     reg.deletion_queue_.assign(queued.begin(), queued.end());
     reg.walk_ = r.ids();
+    reg.orders_ = r.ids();
+    for (size_t i = 0; i < reg.orders_.size(); ++i) {
+        Entity* e = reg.find(reg.orders_[i]);
+        if (!e || !e->is_unit()) {
+            return r.fail("the units' orders list");
+        }
+        static_cast<Unit*>(e)->set_orders_at(static_cast<u32>(i));
+    }
     const u64 links = r.u64v();
     if (!r.ok()) return;
     std::vector<Entity*> linked;

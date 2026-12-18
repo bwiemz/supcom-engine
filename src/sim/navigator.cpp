@@ -347,6 +347,9 @@ void Navigator::navigate(Unit& unit, PrepareMoveCache* cache) {
             set_goal_grid(goal_, sim_ ? sim_->pathfinder() : nullptr, pos, moho_layer_, moho_draft_,
                           moho_amphibious_);
             ended_ = !busy();
+            if (ended_) {
+                unit.wake_orders();
+            }
             return;
         }
         // Moho's move goal: the cell the footprint would stand on there, the
@@ -392,6 +395,7 @@ void Navigator::navigate(Unit& unit, PrepareMoveCache* cache) {
         reset_moho();
         arrive();
         ended_ = true;
+        unit.wake_orders();
         return;
     }
     auto* pool = &WorkerPool::instance();
@@ -444,6 +448,7 @@ void Navigator::navigate(Unit& unit, PrepareMoveCache* cache) {
         reset_moho();
         arrive();
         ended_ = true;
+        unit.wake_orders();
         return;
     }
     // Then the steering, at the target: a new target replaces its waypoint

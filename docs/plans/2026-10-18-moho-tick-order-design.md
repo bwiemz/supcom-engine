@@ -88,6 +88,13 @@ Certainty tags:
   (an attached entity waiting for its parent).
 - Waking (`TaskResume`, an event signalled) moves a thread to the end of its stage's list (:573-581).
 
+*Woken threads at the end: done (2026-12-18) — fix/thread-order: stage B is a list of the units' order
+threads; a move task's (`NewMoveTask`) takes its thread off it, and the navigator's end, an abort, the queue
+cleared or its head removed, or a build, reclaim, repair, capture or sacrifice order moved put it back at the
+end, to run again in that frame if it is under way. A Lua thread `WaitFor`, `ResumeThread` or a setter's
+signal (a rotator's `SetGoal` and `SetTargetSpeed`, a slider's `SetGoal`, an animator's `PlayAnim` and
+`SetRate`) wakes goes to the end of the Lua stage's list; `ResumeThread` also ends a `WaitTicks`.*
+
 ### 1.4 What runs where [read]
 
 | Stage | Threads | Created at |

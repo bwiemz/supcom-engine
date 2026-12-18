@@ -144,6 +144,8 @@ private:
     void clear_ref_slot(int ref);
     i32 lookup_ref_slot(int ref) const;
     void mark_dead(size_t slot);
+    /// CTaskThread::Unstage: the thread joins its stage's list at the end.
+    void requeue(i32 slot, i32 wake_tick);
     void splice_pending();
     void cleanup_dead_threads();
     void rebuild_indices();

@@ -221,7 +221,7 @@ TEST_CASE("SuspendCurrentThread sleeps until ResumeThread, as SingleEvent waits"
     CHECK(state.do_string("assert(resumed == 1)"));
     CHECK(tm.active_count() == 0);
 
-    // A thread asleep on WaitTicks isn't suspended: ResumeThread leaves it
+    // ResumeThread ends a WaitTicks too: CLuaTask clears the thread's pending frames
     lua_settop(L, 0);
     lua_pushstring(L, "sleeper");
     lua_rawget(L, LUA_GLOBALSINDEX);
@@ -233,7 +233,7 @@ TEST_CASE("SuspendCurrentThread sleeps until ResumeThread, as SingleEvent waits"
     tm.resume_all(52);
     REQUIRE(state.do_string("ResumeThread(sleeping)"));
     tm.resume_all(53);
-    CHECK_FALSE(global_true(L, "sleeper_resumed"));
+    CHECK(global_true(L, "sleeper_resumed"));
     // Nor does a stale handle (another thread's serial) wake a suspended one
     lua_settop(L, 0);
     lua_pushstring(L, "waiter");
@@ -247,6 +247,79 @@ TEST_CASE("SuspendCurrentThread sleeps until ResumeThread, as SingleEvent waits"
     REQUIRE(state.do_string("ResumeThread(me)"));
     tm.resume_all(56);
     CHECK(state.do_string("assert(resumed == 2)"));
+}
+
+namespace {
+
+osc::sim::ThreadManager* g_manager = nullptr;
+osc::u32 g_tick = 0;
+
+/// Signal() -- g_wait's event is set as Moho's setters set it
+int signal(lua_State*) {
+    g_manager->wake(*g_wait, g_tick);
+    return 0;
+}
+
+std::string global_text(lua_State* L, const char* name) {
+    lua_pushstring(L, name);
+    lua_rawget(L, LUA_GLOBALSINDEX);
+    std::string v = lua_isstring(L, -1) ? lua_tostring(L, -1) : "";
+    lua_pop(L, 1);
+    return v;
+}
+
+} // namespace
+
+TEST_CASE("A thread WaitFor wakes between passes runs after the threads before it", "[threads]") {
+    osc::lua::LuaState state;
+    lua_State* L = state.raw();
+    osc::sim::ThreadManager tm(L);
+    TestWait wait;
+    g_wait = &wait;
+    lua_register(L, "Park", park);
+    lua_register(L, "Sleep", sleep_ticks);
+    REQUIRE(state.do_string(R"(
+        log = ''
+        function waiter() Park() log = log .. 'W' end
+        function ticker() while true do log = log .. 'T' Sleep(1) end end
+    )"));
+    fork(tm, L, "waiter");
+    fork(tm, L, "ticker");
+    tm.resume_all(1);
+    REQUIRE(wait.has_waiting_thread());
+    tm.wake(wait, 1);
+    tm.resume_all(2);
+    CHECK(global_text(L, "log") == "TTW");
+    g_wait = nullptr;
+}
+
+TEST_CASE("A thread another thread's signal wakes runs in that pass, after the rest", "[threads]") {
+    osc::lua::LuaState state;
+    lua_State* L = state.raw();
+    osc::sim::ThreadManager tm(L);
+    TestWait wait;
+    g_wait = &wait;
+    g_manager = &tm;
+    lua_register(L, "Park", park);
+    lua_register(L, "Sleep", sleep_ticks);
+    lua_register(L, "Signal", signal);
+    REQUIRE(state.do_string(R"(
+        log = ''
+        function waiter() Park() log = log .. 'W' end
+        function setter() Sleep(2) Signal() log = log .. 'S' end
+        function other() Sleep(2) log = log .. 'O' end
+    )"));
+    fork(tm, L, "waiter");
+    fork(tm, L, "setter");
+    fork(tm, L, "other");
+    g_tick = 1;
+    tm.resume_all(1);
+    REQUIRE(wait.has_waiting_thread());
+    g_tick = 2;
+    tm.resume_all(2);
+    CHECK(global_text(L, "log") == "SOW");
+    g_wait = nullptr;
+    g_manager = nullptr;
 }
 
 TEST_CASE("The UI's KillThread ends a thread its ForkThread made", "[threads][ui]") {

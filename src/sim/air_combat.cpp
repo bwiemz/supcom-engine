@@ -1294,6 +1294,9 @@ bool apply_air_step_prepass(Unit& unit, SimState& sim, const AirStepPrepass& pre
         unit.navigator().apply_air_prepass(pre.snapshot_goal, pre.nav_arrived_final,
                                            pre.nav_clear_wps, pre.nav_inc_wp);
         unit.navigator().set_ended(!unit.navigator().busy());
+        if (unit.navigator().ended()) {
+            unit.wake_orders();
+        }
         return true;
     }
 

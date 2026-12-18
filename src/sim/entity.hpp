@@ -633,6 +633,7 @@ public:
     /// False once unregistered (the object may outlive that until the beat ends).
     bool in_registry() const { return registry_ != nullptr; }
     const EntityRegistry* registry() const { return registry_; }
+    EntityRegistry* registry() { return registry_; }
     SimState* sim_state() const { return sim_; }
     /// Its place in the order its registry took entities (the registry's
     /// to set): how the registry finds its slot in that order.

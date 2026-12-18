@@ -285,6 +285,12 @@ void EntityRegistry::fingerprint(Fnv& f) const {
             f.mix(id);
         }
     }
+    f.mix(0x4f52445200000000ull); // "ORDR"
+    for (size_t i = 0; i < orders_.size(); ++i) {
+        if (orders_unit(i)) {
+            f.mix(orders_[i]);
+        }
+    }
     // Destroyed entities waiting for their OnDestroy: none between beats
     if (!deletion_queue_.empty()) {
         f.mix(0x44454c5100000000ull | deletion_queue_.size()); // "DELQ"
@@ -348,6 +354,10 @@ EntityId EntityRegistry::register_entity(EntityPtr entity) {
     }
     live_.insert(entity.get());
     walk_.push_back(id);
+    if (entity->is_unit()) {
+        static_cast<Unit&>(*entity).set_orders_at(static_cast<u32>(orders_.size()));
+        orders_.push_back(id);
+    }
     Entity* const made = entity.get();
     entities_.insert(id, std::move(entity));
     live_by_moho_[id.moho()] = id;
@@ -631,6 +641,38 @@ void EntityRegistry::wake(Entity& entity) {
     }
     entity.set_walk(Entity::Walk::Stepping);
     walk_.push_back(entity.entity_id());
+}
+
+Unit* EntityRegistry::orders_unit(size_t at) const {
+    Entity* e = find(orders_[at]);
+    if (!e || !e->is_unit()) {
+        return nullptr;
+    }
+    auto* unit = static_cast<Unit*>(e);
+    return unit->orders_at() == at ? unit : nullptr;
+}
+
+void EntityRegistry::wake_orders(Unit& unit) {
+    if (!unit.orders_staged()) {
+        return;
+    }
+    unit.set_orders_staged(false);
+    if (orders_running_ == &unit || find(unit.entity_id()) != &unit) {
+        return;
+    }
+    unit.set_orders_at(static_cast<u32>(orders_.size()));
+    orders_.push_back(unit.entity_id());
+}
+
+void EntityRegistry::compact_orders() {
+    size_t kept = 0;
+    for (size_t i = 0; i < orders_.size(); ++i) {
+        if (Unit* unit = orders_unit(i)) {
+            unit->set_orders_at(static_cast<u32>(kept));
+            orders_[kept++] = orders_[i];
+        }
+    }
+    orders_.resize(kept);
 }
 
 EntityId EntityRegistry::take_destroyed() {
