@@ -26,7 +26,7 @@ namespace osc::sim {
 namespace {
 
 constexpr char kMagic[8] = {'O', 'S', 'C', 'S', 'I', 'M', '0', '1'};
-constexpr u32 kVersion = 147; // 2: entities' wanted loops (M216b);
+constexpr u32 kVersion = 152; // 2: entities' wanted loops (M216b);
                               // 3: emitter overrides (M214d);
                               // 4: jammers' fake blips (M215e); 5: intel handles (M215g);
                               // 6: weapons' lead physics;
@@ -197,6 +197,8 @@ constexpr u32 kVersion = 147; // 2: entities' wanted loops (M216b);
                               //      or gone target
                               // 147: aim controllers' muzzle facing in the last pose and whose
                               //      target they have; the direction weapons aim in
+                              // 152: rotators' and sliders' signals, in Moho's units; sliders'
+                              //      acceleration and deceleration
 
 
 // Past any game's ids (entities_ is indexed by id: a late game's runs to a

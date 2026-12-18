@@ -158,7 +158,7 @@ TEST_CASE("A rotator turns its bone on top of the animation", "[pose]") {
     auto& rotator = static_cast<RotateManipulator&>(
         *unit.add_manipulator(std::make_unique<RotateManipulator>()));
     rotator.set_bone_index(1);
-    rotator.set_axis('y');
+    rotator.set_axis({0, 1, 0});
     rotator.set_current_angle(90.0f);
     unit.tick_manipulators(1.0f, nullptr);
 
@@ -704,7 +704,7 @@ TEST_CASE("A builder arm aims in its bone's frame as the manipulators before it 
     auto& rotator = static_cast<RotateManipulator&>(
         *unit.add_manipulator(std::make_unique<RotateManipulator>()));
     rotator.set_bone_index(1);
-    rotator.set_axis('y');
+    rotator.set_axis({0, 1, 0});
     rotator.set_current_angle(90.0f);
     rotator.set_precedence(0);
     auto& arm =
@@ -1156,7 +1156,7 @@ TEST_CASE("A slaved bone turns as its master has from its bind pose, a tick behi
     auto& rotator = static_cast<RotateManipulator&>(
         *unit.add_manipulator(std::make_unique<RotateManipulator>()));
     rotator.set_bone_index(1);
-    rotator.set_axis('y');
+    rotator.set_axis({0, 1, 0});
     rotator.set_current_angle(90.0f);
     rotator.set_precedence(10);
     auto& slaver = static_cast<SlaverManipulator&>(
@@ -1191,7 +1191,7 @@ TEST_CASE("SetMaxRate turns a slaved bone at most so many degrees a second", "[p
     auto& rotator = static_cast<RotateManipulator&>(
         *unit.add_manipulator(std::make_unique<RotateManipulator>()));
     rotator.set_bone_index(1);
-    rotator.set_axis('y');
+    rotator.set_axis({0, 1, 0});
     rotator.set_current_angle(90.0f);
     REQUIRE(lua.do_string("s = CreateSlaver(u, 'slave', 'master') "
                           "assert(s:SetMaxRate(200) == s)")
@@ -1233,7 +1233,7 @@ TEST_CASE("An animation plays on top of the manipulators before it", "[pose]") {
     auto& rotator = static_cast<RotateManipulator&>(
         *unit.add_manipulator(std::make_unique<RotateManipulator>()));
     rotator.set_bone_index(1);
-    rotator.set_axis('y');
+    rotator.set_axis({0, 1, 0});
     rotator.set_current_angle(90.0f);
     auto& anim =
         static_cast<AnimManipulator&>(*unit.add_manipulator(std::make_unique<AnimManipulator>()));
@@ -1272,7 +1272,7 @@ TEST_CASE("A build animation lays its stored key on its bone's rest, as Moho's",
         auto& rotator = static_cast<RotateManipulator&>(
             *unit.add_manipulator(std::make_unique<RotateManipulator>()));
         rotator.set_bone_index(1);
-        rotator.set_axis('y');
+        rotator.set_axis({0, 1, 0});
         rotator.set_current_angle(spin);
         auto& anim = static_cast<AnimManipulator&>(
             *unit.add_manipulator(std::make_unique<AnimManipulator>()));
@@ -1372,7 +1372,7 @@ TEST_CASE("SetOverwriteMode sets an animator's keys as they are, over its bones'
     auto& rotator = static_cast<RotateManipulator&>(
         *unit.add_manipulator(std::make_unique<RotateManipulator>()));
     rotator.set_bone_index(1);
-    rotator.set_axis('y');
+    rotator.set_axis({0, 1, 0});
     rotator.set_current_angle(30.0f);
 
     REQUIRE(lua.do_string("a = CreateAnimator(u) a:PlayAnim('/pose.sca') a:SetOverwriteMode(true)")
@@ -1493,6 +1493,69 @@ TEST_CASE("A slider moves its bone in model units, or in world units when SetWor
     }
 }
 
+namespace {
+
+std::vector<Vector3> child_after_each_tick(const std::string& script, int ticks) {
+    lua::LuaState lua;
+    SimState sim(lua.raw(), nullptr);
+    lua::register_sim_bindings(lua, sim);
+    lua::register_moho_bindings(lua, sim);
+    BoneData bd = make_two_bones();
+    auto owned = std::make_unique<Unit>();
+    owned->set_bone_data(&bd);
+    owned->init_animated_bones();
+    Unit& unit = *owned;
+    sim.entity_registry().register_entity(std::move(owned));
+    set_lua_handle(lua.raw(), "u", unit);
+    const auto ran = lua.do_string(script);
+    INFO((ran.ok() ? std::string() : ran.error().message));
+    REQUIRE(ran.ok());
+    std::vector<Vector3> at;
+    for (int t = 0; t < ticks; ++t) {
+        unit.tick_manipulators(0.1f, lua.raw());
+        at.push_back(unit.bone_world_position(1));
+    }
+    return at;
+}
+
+} // namespace
+
+TEST_CASE("A rotator turns about the signed axis its script names", "[pose][lua]") {
+    const auto minus_x = child_after_each_tick("CreateRotator(u, 'root', '-x', 90)", 1);
+    CHECK_THAT(minus_x[0].x, WithinAbs(0.0, 1e-5));
+    CHECK_THAT(minus_x[0].y, WithinAbs(1.0, 1e-5));
+    CHECK_THAT(minus_x[0].z, WithinAbs(0.0, 1e-5));
+
+    const auto plus_z = child_after_each_tick("CreateRotator(u, 'root', '+Z', 90)", 1);
+    CHECK_THAT(plus_z[0].x, WithinAbs(0.0, 1e-5));
+    CHECK_THAT(plus_z[0].z, WithinAbs(1.0, 1e-5));
+
+    const std::string bad_axis = "local made, err = pcall(CreateRotator, u, 'root', 'xy') "
+                                 "assert(not made and string.find(err, 'Invalid axis'), err)";
+    child_after_each_tick(bad_axis, 0);
+}
+
+TEST_CASE("A rotator made with a goal and no speed turns there in one step; a slider speeds up "
+          "and slows down as its script sets",
+          "[pose][lua]") {
+    const auto turned = child_after_each_tick("CreateRotator(u, 'root', 'y', 90)", 1);
+    CHECK_THAT(turned[0].x, WithinAbs(1.0, 1e-5));
+    CHECK_THAT(turned[0].z, WithinAbs(0.0, 1e-5));
+
+    const auto sped =
+        child_after_each_tick("CreateSlider(u, 'root', 0, 3, 0, 10, true):SetAcceleration(10)", 7);
+    const auto slowed = child_after_each_tick(
+        "CreateSlider(u, 'root', 0, 3, 0, 10, true):SetAcceleration(10):SetDeceleration(10)", 7);
+    const double accelerated[] = {0.1, 0.3, 0.6, 1.0, 1.5, 2.1, 2.8};
+    for (int t = 0; t < 7; ++t) {
+        CHECK_THAT(sped[t].y, WithinAbs(accelerated[t], 1e-4));
+    }
+    for (int t = 0; t < 6; ++t) {
+        CHECK_THAT(slowed[t].y, WithinAbs(accelerated[t], 1e-4));
+    }
+    CHECK_THAT(slowed[6].y, WithinAbs(2.6, 1e-4));
+}
+
 TEST_CASE("A storage manipulator moves its bone in world units, whatever its unit's scale",
           "[pose]") {
     for (const f32 scale : {1.0f, 0.25f}) {
@@ -1529,6 +1592,33 @@ TEST_CASE("quat_axis_angle zero fast path is bit-exact for +0.0f and -0.0f", "[p
             CHECK(std::bit_cast<u32>(q.z) == std::bit_cast<u32>(ref.z));
             CHECK(std::bit_cast<u32>(q.w) == std::bit_cast<u32>(ref.w));
         }
+    }
+}
+
+TEST_CASE("A rotator's quaternion is its signed axis times the half-angle sine", "[pose]") {
+    struct Case {
+        Vector3 axis;
+        f32 radians;
+        std::array<u32, 4> bits;
+    };
+    const Case cases[] = {
+        {{1, 0, 0}, -0.5235988f, {0xbe8483ee, 0x80000000, 0x80000000, 0x3f7746ea}},
+        {{0, 1, 0}, 2.0943952f, {0x00000000, 0x3f5db3d8, 0x00000000, 0x3effffff}},
+        {{0, 0, 1}, -1.7453293f, {0x80000000, 0x80000000, 0xbf441b7d, 0x3f248dbb}},
+        {{0, 1, 0}, 3.1415925f, {0x00000000, 0x3f800000, 0x00000000, 0x33a22169}},
+        {{0, 1, 0}, -3.1415925f, {0x80000000, 0xbf800000, 0x80000000, 0x33a22169}},
+        {{-1, 0, 0}, 0.7f, {0xbeaf904d, 0x00000000, 0x00000000, 0x3f707abb}},
+        {{0, -1, 0}, -0.7f, {0x80000000, 0x3eaf904d, 0x80000000, 0x3f707abb}},
+        {{1, 0, 0}, -0.0f, {0x80000000, 0x80000000, 0x80000000, 0x3f800000}},
+        {{0, 0, 1}, 0.0f, {0x00000000, 0x00000000, 0x00000000, 0x3f800000}},
+    };
+    for (const Case& c : cases) {
+        const Quaternion q = quat_euler_roll(c.axis, c.radians);
+        INFO(c.axis.x << ' ' << c.axis.y << ' ' << c.axis.z << ' ' << c.radians);
+        CHECK(std::bit_cast<u32>(q.x) == c.bits[0]);
+        CHECK(std::bit_cast<u32>(q.y) == c.bits[1]);
+        CHECK(std::bit_cast<u32>(q.z) == c.bits[2]);
+        CHECK(std::bit_cast<u32>(q.w) == c.bits[3]);
     }
 }
 
@@ -1649,7 +1739,7 @@ TEST_CASE("Dirty-tracked pose_ updates on precedence, enable, aim, and slaver tr
     auto& rot = static_cast<RotateManipulator&>(
         *unit.add_manipulator(std::make_unique<RotateManipulator>()));
     rot.set_bone_index(1);
-    rot.set_axis('y');
+    rot.set_axis({0, 1, 0});
     rot.set_goal(90.0f);
     rot.set_speed(900.0f);
     rot.set_precedence(10);
@@ -1770,7 +1860,7 @@ TEST_CASE("Threads that ask for a pose at once all read it whole", "[pose][paral
         unit.set_bone_data(&bd);
         auto turn = std::make_unique<RotateManipulator>();
         turn->set_bone_index(0);
-        turn->set_axis('y');
+        turn->set_axis({0, 1, 0});
         turn->set_speed(90.0f);
         turn->set_target_speed(90.0f);
         unit.add_manipulator(std::move(turn));

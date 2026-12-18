@@ -527,6 +527,11 @@ after none and `OnLostTarget` only for none after a target, as Moho's `UnitWeapo
 keeps the weapon's slot until its next look, which turns it to the next target unheard or drops it; under hold fire
 that look drops a target the weapon doesn't keep (`CAcquireTargetTask::Execute`).*
 
+*Rotator signals: done (2026-12-18) — fix/manip-signals: a rotator signals as Moho's `CRotateManipulator` decides it,
+in radians per tick: a free spin once its speed is its target speed, a goal reached exactly, a spin-down once it
+has slowed to a fifth of its target speed and turned home; a slider as Moho's `CSlideManipulator`, at its goal
+at once without a speed or with one not above zero, with `SetAcceleration` and `SetDeceleration`.*
+
 *Production scaled by the grant: done (2026-10-21) — fix/econ-limiting-rate-2: a unit asking the economy produces at
 its request's grant (Moho's `LimitingRate`), unless its blueprint is a `NaturalProducer`.*
 

@@ -372,10 +372,20 @@ static int slide_SetSpeed(lua_State* L) {
     return 1;
 }
 
-static int slide_SetAccel(lua_State* L) {
+static int slide_SetAcceleration(lua_State* L) {
     auto* m = check_manip_base(L);
     if (m) {
-        static_cast<sim::SlideManipulator*>(m)->set_accel(
+        static_cast<sim::SlideManipulator*>(m)->set_acceleration(
+            static_cast<f32>(lua_tonumber(L, 2)));
+    }
+    lua_pushvalue(L, 1);
+    return 1;
+}
+
+static int slide_SetDeceleration(lua_State* L) {
+    auto* m = check_manip_base(L);
+    if (m) {
+        static_cast<sim::SlideManipulator*>(m)->set_deceleration(
             static_cast<f32>(lua_tonumber(L, 2)));
     }
     lua_pushvalue(L, 1);
@@ -563,7 +573,8 @@ const MethodEntry rotate_manipulator_methods[] = {
 const MethodEntry slide_manipulator_methods[] = {
     {"SetGoal",                 slide_SetGoal},
     {"SetSpeed",                slide_SetSpeed},
-    {"SetAccel",                slide_SetAccel},
+    {"SetAcceleration",         slide_SetAcceleration},
+    {"SetDeceleration",         slide_SetDeceleration},
     {"SetWorldUnits",           slide_SetWorldUnits},
     {"BeenDestroyed",           slide_BeenDestroyed},
     {nullptr, nullptr},

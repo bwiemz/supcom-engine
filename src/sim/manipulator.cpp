@@ -9,10 +9,35 @@
 #include "sim/unit.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 
 namespace osc::sim {
+
+namespace {
+
+/// Moho's NormalizeAngleSignedRadians: the CRT's fmod maps a zero to +0.
+f32 signed_angle_moho(f64 a) {
+    constexpr f32 kPiF = 3.1415927f;
+    constexpr f32 kTwoPiF = 6.2831855f;
+    const f64 r = a == 0.0 ? 0.0 : std::fmod(a, static_cast<f64>(kTwoPiF));
+    const f32 wrapped = static_cast<f32>(r);
+    if (r < -kPiF) {
+        return wrapped + kTwoPiF;
+    }
+    if (wrapped > kPiF) {
+        return wrapped - kTwoPiF;
+    }
+    return wrapped;
+}
+
+constexpr f32 kDegreesToRadians = 0.017453292f;
+constexpr f32 kDegreesPerSecondToRadiansPerTick = 0.0017453292f;
+constexpr f32 kDegreesPerSecondSquaredToRadiansPerTick = 0.00017453294f;
+constexpr f32 kSlideRate = 0.1f;
+
+} // namespace
 
 // ---------------------------------------------------------------------------
 // Manipulator
@@ -79,86 +104,92 @@ void Manipulator::mark_destroyed() {
 // RotateManipulator
 // ---------------------------------------------------------------------------
 
-void RotateManipulator::set_axis(char a) {
-    if (axis_ != a) {
+void RotateManipulator::set_axis(const Vector3& a) {
+    if (axis_.x != a.x || axis_.y != a.y || axis_.z != a.z) {
         if (owner_ && !owner_->in_manipulator_tick()) owner_->ensure_pose();
         axis_ = a;
         mark_owner_pose_dirty();
     }
 }
 
-void RotateManipulator::set_current_angle(f32 angle) {
+void RotateManipulator::set_current_angle(f32 degrees) {
+    const f32 angle = degrees * kDegreesToRadians;
     if (current_angle_ != angle) {
-        if (owner_ && !owner_->in_manipulator_tick()) owner_->ensure_pose();
+        if (owner_ && !owner_->in_manipulator_tick()) {
+            owner_->ensure_pose();
+        }
         current_angle_ = angle;
         mark_owner_pose_dirty();
     }
 }
 
-void RotateManipulator::set_goal(f32 angle) {
-    goal_angle_ = angle;
+f32 RotateManipulator::current_angle() const {
+    return current_angle_ * 57.29578f;
+}
+
+void RotateManipulator::set_goal(f32 degrees) {
+    goal_angle_ = degrees * kDegreesToRadians;
     has_goal_ = true;
+    signaled_ = goal_angle_ == current_angle_;
 }
 
 void RotateManipulator::clear_goal() {
     has_goal_ = false;
 }
 
-void RotateManipulator::tick(f32 dt) {
+void RotateManipulator::set_speed(f32 degrees_per_second) {
+    speed_ = degrees_per_second * kDegreesPerSecondToRadiansPerTick;
+}
+
+void RotateManipulator::set_target_speed(f32 degrees_per_second) {
+    target_speed_ = degrees_per_second * kDegreesPerSecondToRadiansPerTick;
+    signaled_ = speed_ == target_speed_;
+}
+
+void RotateManipulator::set_accel(f32 degrees_per_second_squared) {
+    accel_ = degrees_per_second_squared * kDegreesPerSecondSquaredToRadiansPerTick;
+}
+
+// Moho's CRotateManipulator::ManipulatorUpdate
+void RotateManipulator::tick(f32 /*dt*/) {
     const f32 prev_angle = current_angle_;
-    if (has_goal_) {
-        // Goal mode: move current_angle toward goal_angle at speed_ deg/s
-        // using shortest-arc rotation
-        if (speed_ <= 0) return;
-        f32 diff = goal_angle_ - current_angle_;
-        // Normalize to [-180, 180] for shortest arc
-        while (diff > 180.0f)  diff -= 360.0f;
-        while (diff < -180.0f) diff += 360.0f;
-        if (std::abs(diff) < 0.01f) {
-            current_angle_ = goal_angle_;
+    f32 speed = speed_;
+    f32 angle = current_angle_;
+    bool signal = false;
+    if (spin_down_ && accel_ != 0.0f) {
+        const f32 slow = target_speed_ * 0.2f;
+        if (speed > slow) {
+            speed = accel_ > std::fabs(speed) ? slow : std::copysign(accel_, -speed) + speed;
+            angle = signed_angle_moho(angle + speed);
+        } else if (std::fabs(angle) <= slow) {
+            angle *= 0.5f;
+            speed = 0.0f;
+            signal = true;
         } else {
-            f32 step = speed_ * dt;
-            if (std::abs(diff) <= step) {
-                current_angle_ = goal_angle_;
-            } else {
-                current_angle_ += (diff > 0 ? step : -step);
-            }
+            angle = signed_angle_moho(angle + slow);
+        }
+    } else if (has_goal_) {
+        const f32 delta = signed_angle_moho(goal_angle_ - angle);
+        if (speed >= std::fabs(delta)) {
+            angle = goal_angle_;
+            signal = true;
+        } else {
+            angle = std::copysign(speed, delta) + angle;
         }
     } else {
-        // Continuous mode: accelerate current_speed toward target_speed
-        if (accel_ > 0 && current_speed_ != target_speed_) {
-            f32 diff = target_speed_ - current_speed_;
-            f32 step = accel_ * dt;
-            if (std::abs(diff) <= step) {
-                current_speed_ = target_speed_;
-            } else {
-                current_speed_ += (diff > 0 ? step : -step);
-            }
-        } else if (accel_ <= 0) {
-            // No acceleration — snap to target speed
-            current_speed_ = target_speed_;
+        if (accel_ != 0.0f && speed != target_speed_) {
+            const f32 diff = target_speed_ - speed;
+            speed = accel_ > std::fabs(diff) ? target_speed_ : std::copysign(accel_, diff) + speed;
         }
-        // Advance angle by current speed
-        current_angle_ += current_speed_ * dt;
-        // Keep angle in reasonable range to avoid float overflow
-        if (current_angle_ > 36000.0f || current_angle_ < -36000.0f) {
-            current_angle_ = std::fmod(current_angle_, 360.0f);
-        }
+        signal = target_speed_ == speed;
+        angle = signed_angle_moho(angle + speed);
     }
+    speed_ = speed;
+    current_angle_ = angle;
+    signaled_ = signal;
     if (current_angle_ != prev_angle) {
         mark_owner_pose_dirty();
     }
-}
-
-bool RotateManipulator::is_at_goal() const {
-    if (has_goal_) {
-        return std::abs(current_angle_ - goal_angle_) < 0.01f;
-    }
-    // Continuous mode: at goal when target_speed is 0 and we've stopped
-    if (spin_down_ && target_speed_ == 0 && std::abs(current_speed_) < 0.01f) {
-        return true;
-    }
-    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -430,51 +461,75 @@ void SlideManipulator::set_goal(f32 x, f32 y, f32 z) {
     if (!world_units_ && owner_ && owner_->bone_data()) {
         goal_ = vec3_scaled(goal_, owner_->bone_data()->model_scale);
     }
+    signaled_ = std::bit_cast<u32>(goal_.x) == std::bit_cast<u32>(current_.x) &&
+                std::bit_cast<u32>(goal_.y) == std::bit_cast<u32>(current_.y) &&
+                std::bit_cast<u32>(goal_.z) == std::bit_cast<u32>(current_.z);
 }
 
 void SlideManipulator::set_speed(f32 speed) {
-    speed_ = speed;
+    if (!(speed > 0.0f)) {
+        speed_ = -1.0f;
+        current_speed_ = 0.0f;
+        return;
+    }
+    speed_ = speed * kSlideRate;
     if (!world_units_ && owner_ && owner_->bone_data()) {
-        speed_ = owner_->bone_data()->model_scale * speed;
+        speed_ = owner_->bone_data()->model_scale * speed_;
     }
 }
 
-void SlideManipulator::tick(f32 dt) {
-    const Vector3 prev = current_;
-    // Moho's slider at a negative speed is at its goal at once (retail's
-    // build effects SetSpeed(-1), then WaitFor it)
-    if (speed_ < 0) {
-        current_ = goal_;
-    } else if (speed_ > 0) {
-        f32 dx = goal_.x - current_.x;
-        f32 dy = goal_.y - current_.y;
-        f32 dz = goal_.z - current_.z;
-        f32 dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+void SlideManipulator::set_acceleration(f32 acceleration) {
+    acceleration_ = (acceleration > 0.0f ? acceleration : 0.0f) * kSlideRate;
+}
 
-        if (dist < 0.001f) {
-            current_ = goal_;
+void SlideManipulator::set_deceleration(f32 deceleration) {
+    deceleration_ = (deceleration > 0.0f ? deceleration : 0.0f) * kSlideRate;
+}
+
+bool SlideManipulator::decelerates() const {
+    const f32 dx = goal_.x - current_.x;
+    const f32 dy = goal_.y - current_.y;
+    const f32 dz = goal_.z - current_.z;
+    const f32 remaining = std::sqrt((dx * dx + dz * dz) + dy * dy);
+    const f32 rate = deceleration_ * 10.0f;
+    const f32 speed = current_speed_ * 10.0f;
+    const f32 braking = rate > 0.0f ? (speed * speed) / (rate * 2.0f) : 0.0f;
+    return braking > remaining;
+}
+
+// Moho's CSlideManipulator::ManipulatorUpdate
+void SlideManipulator::tick(f32 /*dt*/) {
+    const Vector3 prev = current_;
+    const auto capped = [max = speed_](f32 speed) {
+        const f32 below = max > speed ? speed : max;
+        return 0.0f > below ? 0.0f : below;
+    };
+    f32 speed = current_speed_;
+    if (speed_ > 0.0f) {
+        if (deceleration_ > 0.0f && decelerates()) {
+            speed = capped(current_speed_ - deceleration_ * kSlideRate);
+        } else if (acceleration_ > 0.0f) {
+            speed = capped(acceleration_ * kSlideRate + current_speed_);
         } else {
-            f32 step = speed_ * dt;
-            if (step >= dist) {
-                current_ = goal_;
-            } else {
-                f32 ratio = step / dist;
-                current_.x += dx * ratio;
-                current_.y += dy * ratio;
-                current_.z += dz * ratio;
-            }
+            speed = speed_;
         }
+    }
+    Vector3 step{goal_.x - current_.x, goal_.y - current_.y, goal_.z - current_.z};
+    const f32 length_sq = step.x * step.x + step.y * step.y + step.z * step.z;
+    if (speed_ > 0.0f && !(speed * speed >= length_sq)) {
+        const f32 scale = speed / std::sqrt(length_sq);
+        current_ = {current_.x + step.x * scale, current_.y + step.y * scale,
+                    current_.z + step.z * scale};
+        current_speed_ = speed;
+        signaled_ = false;
+    } else {
+        current_ = goal_;
+        current_speed_ = 0.0f;
+        signaled_ = true;
     }
     if (current_.x != prev.x || current_.y != prev.y || current_.z != prev.z) {
         mark_owner_pose_dirty();
     }
-}
-
-bool SlideManipulator::is_at_goal() const {
-    f32 dx = goal_.x - current_.x;
-    f32 dy = goal_.y - current_.y;
-    f32 dz = goal_.z - current_.z;
-    return (dx * dx + dy * dy + dz * dz) < 0.001f * 0.001f;
 }
 
 // ---------------------------------------------------------------------------
@@ -500,7 +555,7 @@ Vector3 sub(const Vector3& a, const Vector3& b) {
 } // namespace
 
 void RotateManipulator::apply_pose(PoseLocals& pose) {
-    pose.rotate(bone_index_, quat_axis_angle(axis_, current_angle_ * kDegToRad));
+    pose.rotate(bone_index_, quat_euler_roll(axis_, current_angle_));
 }
 
 void SlideManipulator::apply_pose(PoseLocals& pose) {
@@ -870,21 +925,6 @@ void AimManipulator::apply_pose(PoseLocals& pose) {
 }
 
 namespace {
-
-/// Moho's NormalizeAngleSignedRadians: the CRT's fmod maps a zero to +0.
-f32 signed_angle_moho(f64 a) {
-    constexpr f32 kPiF = 3.1415927f;
-    constexpr f32 kTwoPiF = 6.2831855f;
-    const f64 r = a == 0.0 ? 0.0 : std::fmod(a, static_cast<f64>(kTwoPiF));
-    const f32 wrapped = static_cast<f32>(r);
-    if (r < -kPiF) {
-        return wrapped + kTwoPiF;
-    }
-    if (wrapped > kPiF) {
-        return wrapped - kTwoPiF;
-    }
-    return wrapped;
-}
 
 /// Moho's COORDS_Pitch(Vector3): the arc cosine by its fast polynomial, less pi/2.
 f32 coords_pitch(const Vector3& v) {

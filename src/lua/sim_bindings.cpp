@@ -3111,6 +3111,30 @@ void set_manip_metatable(lua_State* L, int table_idx, const char* cache_key,
     }
 }
 
+static bool parse_rotator_axis(const char* text, sim::Vector3& axis) {
+    if (*text == '+') {
+        ++text;
+    }
+    f32 sign = 1.0f;
+    if (*text == '-') {
+        sign = -1.0f;
+        ++text;
+    }
+    if (text[0] == '\0' || text[1] != '\0') {
+        return false;
+    }
+    axis = {0.0f, 0.0f, 0.0f};
+    switch (text[0]) {
+    case 'x':
+    case 'X': axis.x = sign; return true;
+    case 'y':
+    case 'Y': axis.y = sign; return true;
+    case 'z':
+    case 'Z': axis.z = sign; return true;
+    default: return false;
+    }
+}
+
 // ====================================================================
 // CreateRotator(unit, bone, axis, goal, speed [, accel [, targetSpeed]])
 // ====================================================================
@@ -3120,11 +3144,13 @@ static int l_CreateRotator(lua_State* L) {
 
     i32 bone = manip_resolve_bone(unit, L, 2);
 
-    char axis = 'y';
-    if (lua_type(L, 3) == LUA_TSTRING) {
-        const char* s = lua_tostring(L, 3);
-        if (s[0] == 'x' || s[0] == 'X') axis = 'x';
-        else if (s[0] == 'z' || s[0] == 'Z') axis = 'z';
+    const char* axis_text = luaL_checkstring(L, 3);
+    sim::Vector3 axis{};
+    if (!parse_rotator_axis(axis_text, axis)) {
+        return luaL_error(L,
+                          "CreateRotator: Invalid axis, should be \"[+|-]x\", \"[+|-]y\", or "
+                          "\"[+|-]z\" but got \"%s\".",
+                          axis_text);
     }
 
     auto manip = std::make_unique<sim::RotateManipulator>();
@@ -3134,6 +3160,7 @@ static int l_CreateRotator(lua_State* L) {
     // arg 4 = goal (nil for continuous), arg 5 = speed
     if (lua_type(L, 4) == LUA_TNUMBER) {
         manip->set_goal(static_cast<f32>(lua_tonumber(L, 4)));
+        manip->set_speed(std::numeric_limits<f32>::infinity());
     }
     if (lua_type(L, 5) == LUA_TNUMBER) {
         manip->set_speed(static_cast<f32>(lua_tonumber(L, 5)));
