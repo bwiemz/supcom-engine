@@ -53,11 +53,11 @@ void take_nearest(const Unit& unit, const std::vector<Vector3>& found, Vector3& 
     f32 best = std::numeric_limits<f32>::infinity();
     for (const Vector3& p : found) {
         const f32 dx = p.x - at.x;
+        const f32 dy = p.y - at.y;
         const f32 dz = p.z - at.z;
-        if (const f32 d = dx * dx + dz * dz; d < best) {
+        if (const f32 d = dx * dx + dy * dy + dz * dz; d < best) {
             best = d;
-            dest.x = p.x;
-            dest.z = p.z;
+            dest = p;
         }
     }
 }
@@ -172,7 +172,9 @@ bool search_prepare_move(const Unit& unit, const map::Terrain& map, const Occupa
                 const i32 z = static_cast<i16>(sz + rz * step);
                 const f32 wx = static_cast<f32>(x) + hx;
                 const f32 wz = static_cast<f32>(z) + hz;
-                if (valid(x, z, wx, wz)) found.push_back({wx, dest.y, wz});
+                if (valid(x, z, wx, wz)) {
+                    found.push_back({wx, 0.0f, wz});
+                }
             }
         }
         if (!found.empty()) break;

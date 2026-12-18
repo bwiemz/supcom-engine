@@ -1,5 +1,6 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "blueprints/footprint.hpp"
 #include "lua/lua_state.hpp"
@@ -227,11 +228,17 @@ TEST_CASE("A reclaimed unit wears down for nothing, then its wreck is reclaimed"
 
 TEST_CASE("A guard helps wear a reclaimed unit down and leaves the finish to the reclaimer",
           "[reclaim][guard]") {
+    const bool rebuilder = GENERATE(false, true);
+    CAPTURE(rebuilder);
     ReclaimSim w;
     Unit* eng = w.engineer(10.0f);
     Unit* helper = w.engineer(12.0f);
     eng->add_category("ENGINEER");
+    eng->set_motion_type("RULEUMT_Land");
     helper->add_category("ENGINEER");
+    if (rebuilder) {
+        helper->add_category("REBUILDER");
+    }
     const EntityId target_id = w.target->entity_id();
     eng->push_command(order(CommandType::Reclaim, target_id), true);
     helper->push_command(order(CommandType::Guard, eng->entity_id()), true);
@@ -619,6 +626,24 @@ TEST_CASE("A reclaimer out of reach walks to the cell nearest it a cell clear of
     const osc::f32 dx = eng->position().x - tree->position().x;
     const osc::f32 dz = eng->position().z - tree->position().z;
     CHECK(dx * dx + dz * dz > 2.0f * 2.0f);
+}
+
+TEST_CASE("A reclaimer's place is no place another unit stands on", "[reclaim][approach]") {
+    const bool stands = GENERATE(false, true);
+    CAPTURE(stands);
+    ReclaimSim w;
+    Unit* eng = walk_to_tree(w).second;
+    if (stands) {
+        auto other = std::make_unique<Unit>();
+        other->set_position({18.5f, 0.0f, 18.5f});
+        other->set_collision_shape(
+            {osc::sim::CollisionShapeType::BOX, 0.0f, 0.5f, 0.0f, 0.5f, 0.5f, 0.5f});
+        w.sim.entity_registry().register_entity(std::move(other));
+    }
+    w.sim.tick();
+    REQUIRE(eng->navigator().busy());
+    CHECK(eng->navigator().goal().x == (stands ? 16.5f : 18.5f));
+    CHECK(eng->navigator().goal().z == 18.5f);
 }
 
 TEST_CASE("A reclaimer walks on to its place when its target goes on the way, and the order ends "

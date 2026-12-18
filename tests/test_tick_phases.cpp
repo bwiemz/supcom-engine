@@ -2868,6 +2868,24 @@ TEST_CASE("Of two units sent to one target, the second keeps off the place the f
     CHECK(a.order_reservation().held == !repair);
 }
 
+TEST_CASE("A repairer's or a captor's place is no place another unit stands on",
+          "[tick-phases][approach]") {
+    const bool repair = GENERATE(true, false);
+    const bool stands = GENERATE(false, true);
+    CAPTURE(repair, stands);
+    WorkWalk walk(repair);
+    if (stands) {
+        Unit& other = walk.w.make("other", "tank", 1, walk.place_x(), 100.5f);
+        other.set_collision_shape(
+            {osc::sim::CollisionShapeType::BOX, 0.0f, 0.5f, 0.0f, 0.5f, 0.5f, 0.5f});
+    }
+    Unit& eng = walk.worker("eng", 100.5f);
+    walk.w.sim.tick();
+    REQUIRE(eng.navigator().busy());
+    CHECK(eng.navigator().goal().x == walk.place_x());
+    CHECK(eng.navigator().goal().z == (!stands ? 100.5f : repair ? 98.5f : 102.5f));
+}
+
 TEST_CASE("A repairer in reach that stands where it doesn't fit walks off first",
           "[tick-phases][approach]") {
     WorkWalk walk(true, 104.5f, 100.5f);
