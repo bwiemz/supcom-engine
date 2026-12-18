@@ -74,7 +74,7 @@ These findings come from reading retail's `defaultweapons.lua`, `weapon.lua`, `U
   - **Auto mode:** keeps building while there is room.
   - **Which weapon:** the unit's first enabled counted weapon of the kind.
   - **Cost:** the projectile's cost, at the unit's build rate, drawn through the army's economy. A stall slows the build, and a paused unit's build waits.
-  - **Storage:** a build waits while the kind's storage is full.
+  - **Storage:** a build waits while the kind's storage is full. *Changed (2026-12-18): a build order past the kind's storage, its missiles and builds counted, is refused, as Moho's `SiloAddBuild`.*
   - **The script:** gets `OnSiloBuildStart` and `OnSiloBuildEnd`, and the unit is `SiloBuildingAmmo` meanwhile.
   - **Assist:** a guarding engineer adds its build rate, at its share of the cost.
   - **Stopping:** `StopSiloBuild` cancels the build and the builds ordered.

@@ -423,8 +423,7 @@ struct UnitEconomy {
     f64 energy_maintenance_override = -1.0; // negative = not set
     f64 storage_mass = 0.0;
     f64 storage_energy = 0.0;
-    /// What the silo's missile under way asks per second (M206): the engine's
-    /// own request, beside the consumption the unit's script sets.
+    /// Moho's maintenance cost of the silo's missile under way, a second (M206).
     f64 silo_mass = 0.0;
     f64 silo_energy = 0.0;
     /// What its reclaim brings in per second, beside its own production
@@ -1473,23 +1472,32 @@ public:
 
     // Moho's silo (M206): it builds missiles for the unit's counted weapons,
     // one at a time, beside whatever else the unit is doing.
+    /// Moho's ESiloBuildStage.
+    enum class SiloStage : u8 { Idle, Prepare, Active, Finish };
     /// The missile under way: for which weapon, how far along, and what its
     /// projectile blueprint's Economy says it costs.
     struct SiloBuild {
-        i32 weapon = -1; ///< index into weapons(); -1: none under way
+        i32 weapon = -1;
         bool nuke = false;
-        f64 progress = 0; ///< 0 to 1
+        SiloStage stage = SiloStage::Idle;
+        f32 segments = 1.0f;
+        f32 laid = 0.0f;
+        EconValue segment_cost;
         f64 build_time = 0;
         f64 energy = 0;
         f64 mass = 0;
+        f32 progress() const { return laid / segments; }
     };
     const SiloBuild& silo_build() const {
         static const SiloBuild kEmpty{};
         return silo_ ? silo_->silo_build : kEmpty;
     }
-    bool silo_building() const { return silo_ && silo_->silo_build.weapon >= 0; }
-    /// A build of a missile of that kind, ordered (IssueSiloBuildNuke/Tactical).
-    void order_silo_build(bool nuke) { ensure_silo().silo_orders.push_back(nuke); }
+    bool silo_building() const {
+        return silo_ && (silo_->silo_build.stage == SiloStage::Active ||
+                         silo_->silo_build.stage == SiloStage::Finish);
+    }
+    /// Moho's SiloAddBuild (IssueSiloBuildNuke/Tactical).
+    bool order_silo_build(bool nuke);
     /// Builds of that kind ordered and not yet finished (the one under way
     /// included), as GetMissileInfo reports them.
     i32 silo_build_count(bool nuke) const;
@@ -1498,12 +1506,8 @@ public:
     Weapon* silo_weapon(bool nuke) const;
     /// That kind's storage: its silo weapon's MaxProjectileStorage (0 with none).
     i32 silo_max_storage(bool nuke) const;
-    /// Per tick: start the next missile (an ordered build, else in auto mode
-    /// one with room in its storage), advance the one under way at the
-    /// unit's build rate as the economy allows, and store it when done. A
-    /// paused unit's build waits. The script hears OnSiloBuildStart and
-    /// OnSiloBuildEnd, and the unit is SiloBuildingAmmo between them.
-    void update_silo(f64 dt, f32 efficiency, lua_State* L);
+    /// Moho's SiloTick; `billed`: its army pays for each segment.
+    void update_silo(lua_State* L, bool billed);
     /// StopSiloBuild: the missile under way is abandoned and the builds
     /// ordered are dropped.
     void stop_silo_build();
@@ -1518,7 +1522,6 @@ public:
     /// GiveNukeSiloAmmo(blocks, true), FAF's: the missile under way, else the
     /// next one, has `blocks` of its 10 * BuildTime / build rate done.
     void set_silo_blocks(i32 blocks);
-    i32 silo_blocks() const { return silo_ ? silo_->silo_blocks : 0; }
     /// An assisting engineer's build power, `rate`, on the missile under way.
     void assist_silo_build(f32 rate, f64 dt, f32 efficiency);
     /// The silo whose missile this unit's Guard helps build, else 0.
@@ -2928,11 +2931,11 @@ private:
     void take_dead_step(f64 dt, SimContext& ctx);
     OrderStep retry_build(u32 order_id, EntityRegistry& registry, lua_State* L);
     void drop_rebuild();
-    bool tick_silo(f64 dt, SimContext& ctx) {
+    bool tick_silo(SimContext& ctx) {
         if (is_being_built_ || (!silo_ && !auto_mode_)) return false;
-        return tick_silo_impl(dt, ctx);
+        return tick_silo_impl(ctx);
     }
-    bool tick_silo_impl(f64 dt, SimContext& ctx);
+    bool tick_silo_impl(SimContext& ctx);
     bool take_grant(EconRequest& request, const SimContext& ctx);
     void tick_upkeep(f64 dt, SimContext& ctx);
     void end_silo_assist(lua_State* L, EntityRegistry& registry);
@@ -3302,10 +3305,10 @@ private:
     /// state. The script hears nothing: it was not finished (the Yolona
     /// Oss's tells a cancel by the state going without OnSiloBuildEnd).
     void abandon_silo_build();
-    /// A finished missile: taken off the silo, then OnSiloBuildEnd and OnNukeArmed (before it
-    /// is stored, as in Moho's SiloTick).
-    void end_silo_build(lua_State* L);
-    f64 silo_blocks_progress(i32 blocks) const;
+    void prepare_silo_build(lua_State* L);
+    void lay_silo_segment(bool billed);
+    void finish_silo_build(lua_State* L);
+    void set_silo_upkeep(EconValue per_tick);
     void set_motion_step(const Vector3& step);
     void note_rally_unit_changed();
     void note_jammer_changed();
@@ -3358,7 +3361,6 @@ private:
         SiloBuild silo_build;
         i32 nuke_ammo = 0;
         i32 tactical_ammo = 0;
-        i32 silo_blocks = 0;
     };
     /// Cold enhancement state: allocated lazily only for units with enhancements (ACUs/sACUs).
     struct EnhanceCold {
