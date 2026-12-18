@@ -30,6 +30,15 @@ inline Quaternion quat_axis_angle(char axis, f32 radians) {
     }
 }
 
+/// Moho's EulerRollToQuat: a rotation of `radians` about a bone-local unit axis.
+inline Quaternion quat_euler_roll(const Vector3& axis, f32 radians) {
+    if (radians == 0.0f) {
+        return {axis.x * radians, axis.y * radians, axis.z * radians, 1.0f};
+    }
+    const f32 s = osc::dmath::sin(radians * 0.5f);
+    return {axis.x * s, axis.y * s, axis.z * s, osc::dmath::cos(radians * 0.5f)};
+}
+
 /// `local` placed under `parent`: the child's transform in the parent's space.
 inline BonePose pose_compose(const BonePose& parent, const BonePose& local) {
     const Vector3 offset = quat_rotate(parent.rotation, local.position);

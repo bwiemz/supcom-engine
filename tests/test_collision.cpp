@@ -433,7 +433,7 @@ TEST_CASE("a beam sits on its muzzle as Moho attaches it, bit for bit", "[collis
         auto& torso = static_cast<osc::sim::RotateManipulator&>(
             *unit.add_manipulator(std::make_unique<osc::sim::RotateManipulator>()));
         torso.set_bone_index(1);
-        torso.set_axis('y');
+        torso.set_axis({0, 1, 0});
         torso.set_current_angle(f(c.torso_degrees));
         unit.tick_manipulators(0.0f, nullptr);
         auto made = std::make_unique<osc::sim::Entity>();

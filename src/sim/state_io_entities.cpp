@@ -881,15 +881,15 @@ void StateIO::save(StateWriter& w, const Manipulator& m) {
     switch (kind) {
     case Manipulator::Kind::Rotate: {
         const auto& x = static_cast<const RotateManipulator&>(m);
-        w.u8v(static_cast<u8>(x.axis_));
+        w.vec3(x.axis_);
         w.f32v(x.current_angle_);
         w.f32v(x.goal_angle_);
         w.f32v(x.speed_);
         w.f32v(x.target_speed_);
         w.f32v(x.accel_);
-        w.f32v(x.current_speed_);
         w.b(x.has_goal_);
         w.b(x.spin_down_);
+        w.b(x.signaled_);
         break;
     }
     case Manipulator::Kind::Anim: {
@@ -921,8 +921,11 @@ void StateIO::save(StateWriter& w, const Manipulator& m) {
         w.vec3(x.current_);
         w.vec3(x.goal_);
         w.f32v(x.speed_);
-        w.f32v(x.accel_);
+        w.f32v(x.current_speed_);
+        w.f32v(x.acceleration_);
+        w.f32v(x.deceleration_);
         w.b(x.world_units_);
+        w.b(x.signaled_);
         break;
     }
     case Manipulator::Kind::Aim: {
@@ -1032,15 +1035,15 @@ std::unique_ptr<Manipulator> StateIO::load_manipulator(StateReader& r, Unit& own
     switch (kind) {
     case Manipulator::Kind::Rotate: {
         auto x = std::make_unique<RotateManipulator>();
-        x->axis_ = static_cast<char>(r.u8v());
+        x->axis_ = r.vec3();
         x->current_angle_ = r.f32v();
         x->goal_angle_ = r.f32v();
         x->speed_ = r.f32v();
         x->target_speed_ = r.f32v();
         x->accel_ = r.f32v();
-        x->current_speed_ = r.f32v();
         x->has_goal_ = r.b();
         x->spin_down_ = r.b();
+        x->signaled_ = r.b();
         m = std::move(x);
         break;
     }
@@ -1076,8 +1079,11 @@ std::unique_ptr<Manipulator> StateIO::load_manipulator(StateReader& r, Unit& own
         x->current_ = r.vec3();
         x->goal_ = r.vec3();
         x->speed_ = r.f32v();
-        x->accel_ = r.f32v();
+        x->current_speed_ = r.f32v();
+        x->acceleration_ = r.f32v();
+        x->deceleration_ = r.f32v();
         x->world_units_ = r.b();
+        x->signaled_ = r.b();
         m = std::move(x);
         break;
     }

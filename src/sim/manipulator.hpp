@@ -6,6 +6,7 @@
 #include "sim/waitable.hpp"
 
 #include <array>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -102,32 +103,32 @@ public:
     RotateManipulator() : Manipulator(Kind::Rotate) {}
 
     void tick(f32 dt) override;
-    bool is_at_goal() const override;
+    bool is_at_goal() const override { return signaled_; }
 
-    void set_axis(char a);
-    char axis() const { return axis_; }
+    void set_axis(const Vector3& a);
+    const Vector3& axis() const { return axis_; }
 
-    void set_goal(f32 angle);
+    void set_goal(f32 degrees);
     void clear_goal();
-    void set_speed(f32 speed) { speed_ = speed; }
-    void set_target_speed(f32 speed) { target_speed_ = speed; }
-    void set_accel(f32 accel) { accel_ = accel; }
-    void set_current_angle(f32 angle);
-    f32 current_angle() const { return current_angle_; }
+    void set_speed(f32 degrees_per_second);
+    void set_target_speed(f32 degrees_per_second);
+    void set_accel(f32 degrees_per_second_squared);
+    void set_current_angle(f32 degrees);
+    f32 current_angle() const;
     void set_spin_down(bool sd) { spin_down_ = sd; }
     bool has_goal() const { return has_goal_; }
     void apply_pose(PoseLocals& pose) override;
 
 private:
-    char axis_ = 'y';
-    f32 current_angle_ = 0;
-    f32 goal_angle_ = 0;
-    f32 speed_ = 0;           // max degrees/sec (for goal mode)
-    f32 target_speed_ = 0;    // continuous rotation target speed
-    f32 accel_ = 0;           // degrees/sec^2
-    f32 current_speed_ = 0;   // actual current speed (continuous mode)
+    Vector3 axis_{0, 1, 0};
+    f32 current_angle_ = 0; // radians
+    f32 goal_angle_ = 0;    // radians
+    f32 speed_ = 0;         // radians per tick
+    f32 target_speed_ = 0;  // radians per tick
+    f32 accel_ = 0;         // radians per tick per tick
     bool has_goal_ = false;
     bool spin_down_ = false;
+    bool signaled_ = true;
 };
 
 // ---------------------------------------------------------------------------
@@ -214,12 +215,13 @@ public:
     SlideManipulator() : Manipulator(Kind::Slide) {}
 
     void tick(f32 dt) override;
-    bool is_at_goal() const override;
+    bool is_at_goal() const override { return signaled_; }
 
     /// In the unit's model units unless set_world_units came first, as Moho's.
     void set_goal(f32 x, f32 y, f32 z);
     void set_speed(f32 speed);
-    void set_accel(f32 accel) { accel_ = accel; }
+    void set_acceleration(f32 acceleration);
+    void set_deceleration(f32 deceleration);
     void set_world_units(bool wu) { world_units_ = wu; }
 
     const Vector3& current() const { return current_; }
@@ -227,11 +229,16 @@ public:
     void apply_pose(PoseLocals& pose) override;
 
 private:
+    bool decelerates() const;
+
     Vector3 current_ = {0, 0, 0};
     Vector3 goal_ = {0, 0, 0};
-    f32 speed_ = 0;
-    f32 accel_ = 0;
+    f32 speed_ = std::numeric_limits<f32>::infinity(); // per tick
+    f32 current_speed_ = 0;
+    f32 acceleration_ = 0;
+    f32 deceleration_ = 0;
     bool world_units_ = false;
+    bool signaled_ = true;
 };
 
 // ---------------------------------------------------------------------------
