@@ -1190,6 +1190,9 @@ public:
     /// the whole map for an army that ignores it (M209,
     /// SetIgnorePlayableRect). No army (-1): the playable area.
     Vector3 clamp_to_playable(const Vector3& pos, i32 army) const;
+    /// `target` kept as Moho's CUnitMotion::SetTarget keeps a motion's target: to the
+    /// playable rect, else to the map.
+    Vector3 keep_motion_target(const Vector3& target, i32 army) const;
 
     bool is_valid_teleport_destination(const Unit& unit,
                                        const Vector3& destination) const;
@@ -1225,6 +1228,7 @@ private:
     /// order's units.
     bool reverse_load_taken(Unit& unit, const UnitCommand& order,
                             const std::vector<EntityId>& unit_ids);
+    Vector3 clamp_to_map(const Vector3& pos) const;
     /// `pos` kept to the playable area (clamp_to_playable(pos, army)'s
     /// case for an army that keeps to it).
     Vector3 clamp_to_playable(const Vector3& pos) const {

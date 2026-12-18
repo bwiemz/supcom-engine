@@ -816,7 +816,6 @@ void Navigator::compute_drive_spline_prepass(const Unit& unit, f64 dt, const map
     const Unit::GroundStance stance = unit.ground_stance(terrain, pos.x, pos.z, level, false);
     pos.y = stance.y;
     Quaternion facing = stance.orientation;
-    if (sim_) pos = sim_->clamp_to_playable(pos, unit.army());
 
     const f32 turn = std::abs(wrap_angle(heading - heading_from));
     f32 max_turn = d.turn_rate * unit.turn_mult() * step;
@@ -955,7 +954,6 @@ void Navigator::drive_spline(Unit& unit, f32 max_speed, f64 dt, const map::Terra
         pos.y = stance.y;
         facing = stance.orientation;
     }
-    if (sim_) pos = sim_->clamp_to_playable(pos, unit.army());
     const f32 turn = std::abs(wrap_angle(heading - heading_from));
     f32 max_turn = d.turn_rate * unit.turn_mult() * step;
     if (d.turn_radius > 0)
@@ -1056,7 +1054,6 @@ bool Navigator::drive(Unit& unit, f32 max_speed, f64 dt, const map::Terrain* ter
             pos.y = stance.y;
             facing = stance.orientation;
         }
-        if (sim_) pos = sim_->clamp_to_playable(pos, unit.army());
         // Braking near still, it stays put if refused, and isn't sent for a
         // fresh way: that strands more of a crowd's waiting units.
         if (refused(pos)) {
@@ -1239,7 +1236,6 @@ bool Navigator::drive(Unit& unit, f32 max_speed, f64 dt, const map::Terrain* ter
         pos.y = stance.y;
         facing = stance.orientation;
     }
-    if (sim_) pos = sim_->clamp_to_playable(pos, unit.army());
     // The spline's states step: braking forward it stops, then backs (PPS_4);
     // backing, it goes on till its nose has come round to its target (tail
     // first: till it is within its braking distance) or the ground behind it

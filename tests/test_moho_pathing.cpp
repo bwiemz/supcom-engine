@@ -1402,3 +1402,64 @@ TEST_CASE("Parallel Steer::par_prepass narrowphase and cached SteerGrid steer_st
         REQUIRE(par_cs[t] == ser_cs[t]);
     }
 }
+
+TEST_CASE("A tank outside the playable area drives from where it stands, not from the area's edge",
+          "[moho_pathing][playable]") {
+    const bool moho = GENERATE(true, false);
+    INFO((moho ? "Moho pathing" : "grid pathing"));
+    World w(moho);
+    w.sim.set_playable_rect(0.0f, 0.0f, 64.0f, 64.0f);
+    Unit& tank = *w.make("tank", 32.5f, 64.5f);
+    World::move(tank, 32.5f, 40.5f);
+    const osc::sim::Vector3 start = tank.position();
+    tick_until([&] { w.sim.tick(); }, "the tank moves", 60,
+               [&] { return tank.position().x != start.x || tank.position().z != start.z; });
+    CHECK(tank.position().z > 64.0f);
+}
+
+TEST_CASE("With Moho pathing off, a held tank outside the playable area brakes where it is",
+          "[moho_pathing][playable]") {
+    World w(false);
+    w.sim.set_playable_rect(0.0f, 0.0f, 64.0f, 64.0f);
+    Unit& tank = *w.make("tank", 32.5f, 60.5f);
+    World::move(tank, 32.5f, 20.5f);
+    for (int t = 0; t < 10; ++t) {
+        w.sim.tick();
+    }
+    REQUIRE(tank.navigator().is_moving());
+    const osc::sim::Vector3 at = tank.position();
+    tank.set_position({at.x, at.y, 70.5f});
+    tank.navigator().hold(5, EntityId());
+    w.sim.tick();
+    CHECK(tank.position().z > 64.0f);
+}
+
+TEST_CASE("With Moho pathing off, tanks pushed apart outside the playable area stay outside it",
+          "[moho_pathing][playable]") {
+    World w(false);
+    w.sim.set_playable_rect(0.0f, 0.0f, 64.0f, 64.0f);
+    Unit& a = *w.make("tank", 32.5f, 64.5f);
+    Unit& b = *w.make("tank", 32.75f, 64.5f);
+    w.sim.tick();
+    REQUIRE(b.position().x - a.position().x > 0.25f);
+    CHECK(a.position().z == 64.5f);
+    CHECK(b.position().z == 64.5f);
+}
+
+TEST_CASE("A unit's motion target is kept to the playable area, or to the map for an army that "
+          "ignores it",
+          "[moho_pathing][playable]") {
+    const bool whole_map = GENERATE(true, false);
+    INFO((whole_map ? "whole map" : "playable area"));
+    World w(true);
+    Unit& tank = *w.make("tank", 20.5f, 30.5f);
+    w.sim.get_army(0)->set_use_whole_map(whole_map);
+    tank.set_motion_target({-5.0f, 10.0f, 300.0f});
+    CHECK(tank.motion_target().x == 0.0f);
+    CHECK(tank.motion_target().z == 128.0f);
+    w.sim.set_playable_rect(8.0f, 8.0f, 64.0f, 64.0f);
+    tank.set_motion_target({-5.0f, 10.0f, 90.0f});
+    CHECK(tank.motion_target().x == (whole_map ? 0.0f : 8.0f));
+    CHECK(tank.motion_target().z == (whole_map ? 90.0f : 64.0f));
+    CHECK(tank.motion_target().y == 10.0f);
+}
