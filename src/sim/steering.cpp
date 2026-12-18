@@ -321,58 +321,6 @@ const std::vector<Vector3>& cached_path(PathCache& cache, const Unit& u) {
     return it->second;
 }
 
-/// Pure read-only first OBB meeting between `rec` and `other`, independent of `rec`'s held
-/// collision so `preferred` candidates can be evaluated in parallel and combined per-candidate
-/// in canonical order with bit-exact Moho tie-breaking.
-struct FirstCollisionHit {
-    bool has_hit = false;
-    i32 tick = 0;
-    Vector3 at{};
-    Vector3 owner_at{};
-    f32 dist_sq = 0.0f;
-};
-
-template <typename RecView, typename OtherView>
-FirstCollisionHit first_collision_readonly(const Unit& rec, const UnitObb2D& rec_obb,
-                                           const RecView& rec_path, const Unit& other,
-                                           const UnitObb2D& other_obb, const OtherView& other_path,
-                                           i32 now) {
-    if (rec_path.empty() && other_path.empty()) return {};
-    const bool ignore_braking = same_formation_layer(rec, other);
-    Vector3 rec_at = rec.position();
-    Vector3 other_at = other.position();
-    Vector3 rec_vel = rec.velocity();
-    Vector3 other_vel = other.velocity();
-    const f32 rec_per = rec_obb.per;
-    const f32 other_per = other_obb.per;
-    const int rec_size = static_cast<int>(rec_path.size());
-    const int other_size = static_cast<int>(other_path.size());
-    for (int step = 0;; step += kStep) {
-        if (rec_size > 0) {
-            if (step >= rec_size) return {};
-            const Vector3& p = rec_path.at(static_cast<size_t>(step));
-            rec_vel = step > 0 ? Vector3{(p.x - rec_at.x) / rec_per, (p.y - rec_at.y) / rec_per,
-                                         (p.z - rec_at.z) / rec_per}
-                               : rec.velocity();
-            rec_at = p;
-        }
-        if (other_size > 0) {
-            if (step >= other_size) return {};
-            const Vector3& p = other_path.at(static_cast<size_t>(step));
-            other_vel =
-                step > 0 ? Vector3{(p.x - other_at.x) / other_per, (p.y - other_at.y) / other_per,
-                                   (p.z - other_at.z) / other_per}
-                         : other.velocity();
-            other_at = p;
-        }
-        if (will_collide_obb(rec_obb, rec_at, rec_vel, other_obb, other_at, other_vel,
-                             ignore_braking)) {
-            return {true, now + step, other_at, rec_at, distance_sq(rec_at, other_at)};
-        }
-        if (rec_size == 0 && other_size == 0) return {};
-    }
-}
-
 /// Pure read-only PredictCollisionForSteerings into `rec_col`; returns true if `rec_col` changed.
 template <typename RecView, typename OtherView>
 bool predict_collision_readonly(const Unit& rec, const UnitObb2D& rec_obb, const RecView& rec_path,
@@ -436,6 +384,30 @@ bool predict_collision_readonly(const Unit& rec, const UnitObb2D& rec_obb, const
         }
         if (rec_size == 0 && other_size == 0) return mutated;
     }
+}
+
+/// The first meeting of `rec` with `other`, whatever collision `rec` already holds.
+struct FirstCollisionHit {
+    bool has_hit = false;
+    i32 tick = 0;
+    Vector3 at{};
+    Vector3 owner_at{};
+    f32 dist_sq = 0.0f;
+};
+
+template <typename RecView, typename OtherView>
+FirstCollisionHit first_collision_readonly(const Unit& rec, const UnitObb2D& rec_obb,
+                                           const RecView& rec_path, const Unit& other,
+                                           const UnitObb2D& other_obb, const OtherView& other_path,
+                                           i32 now) {
+    Navigator::Collision col{};
+    predict_collision_readonly(rec, rec_obb, rec_path, other, other_obb, other_path, now, col);
+    if (!col.other) {
+        return {};
+    }
+    const Vector3 rec_at =
+        rec_path.empty() ? rec.position() : rec_path.at(static_cast<size_t>(col.tick - now));
+    return {true, col.tick, col.at, rec_at, distance_sq(rec_at, col.at)};
 }
 
 /// Moho's PredictCollisionForSteerings: walk `rec`'s path and `other`'s

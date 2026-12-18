@@ -448,6 +448,7 @@ public:
     u64 order_work_epoch() const { return order_work_epoch_; }
     u64 occupancy_epoch() const { return occupancy_epoch_; }
     void bump_order_work_epoch() { ++order_work_epoch_; }
+    void bump_repair_epoch() { ++repair_epoch_; }
     void bump_unit_step_world_epoch() { ++unit_step_world_epoch_; }
     bool path_speculator_active() const noexcept { return path_speculator_.active(); }
     void note_path_blocker_entity(const Entity& entity) noexcept;
@@ -1557,6 +1558,7 @@ private:
     u64 proj_world_epoch_ = 1;
     u64 intel_world_epoch_ = 1;
     u64 order_work_epoch_ = 1;
+    u64 repair_epoch_ = 1;
     u64 occupancy_epoch_ = 1;
     u64 unit_step_world_epoch_ = 1;
     u64 terrain_epoch_ = 1;

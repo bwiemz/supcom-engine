@@ -1851,6 +1851,7 @@ void Unit::compute_step_terrain_prepass(const map::Terrain* terrain, bool moho_p
         (is_being_built_ ? 8u : 0u) | ((static_cast<u8>(layer_.kind()) & 0x0Fu) << 4));
     out.snapshot_foot_x = footprint().size_x;
     out.snapshot_foot_z = footprint().size_z;
+    out.snapshot_snaps_to_ground = snaps_to_ground();
 
     const Vector3& tv = tick_velocity_;
     if (!is_air_unit() && !immobile_ && !is_stunned() &&
@@ -4740,6 +4741,7 @@ bool Unit::coast_moho(const map::Terrain* terrain) {
         if (const StepPrepass* pre = g_step_prepass;
             pre && pre->unit == this && pre->has_coast_moho && pre->terrain_epoch &&
             *pre->terrain_epoch == pre->snapshot_terrain_epoch && !turned_in_place_ &&
+            pre->snapshot_snaps_to_ground == snaps_to_ground() &&
             unit_same_f32(pre->coast_accel_mult, accel_mult_) &&
             pre->coast_platform ==
                 (structure_cold_ ? structure_cold_->raised_platform_id : EntityId{}) &&
@@ -4942,6 +4944,7 @@ Unit::GroundStance Unit::ground_stance(const map::Terrain* terrain, f32 x, f32 z
         pre && pre->unit == this && pre->has_ground_stance && pre->terrain_epoch &&
         *pre->terrain_epoch == pre->snapshot_terrain_epoch &&
         pre->ground_stance_normalize == normalize &&
+        pre->snapshot_snaps_to_ground == snaps_to_ground() &&
         pre->ground_stance_platform ==
             (structure_cold_ ? structure_cold_->raised_platform_id : EntityId{}) &&
         unit_same_f32(pre->snapshot_pending_pos.x, x) &&
