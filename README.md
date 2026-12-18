@@ -24,7 +24,7 @@ The original Moho engine is closed-source, 32-bit, single-threaded, and increasi
 - **Skirmish against FA's AI**, on the retail game's data or on FAForever's. Steam's install is found on its own, and any other by its folder. Retail's own front end and lobby set the game up, and it plays through to the score screen.
 - **FA's own interface in the game:** the orders and construction panels, selection, the minimap, build templates, the key map and the console.
 - **The campaign:** from the operation select through the briefing, the operation and its score to the next briefing, and the tutorial and the outro.
-- **Multiplayer:** LAN games (find, host and join a lobby) and FAForever's client protocol (GPGNet), played in lockstep. Desyncs are detected, a dropped or slow player is handled, and chat, pause and game speed work. Windows and Linux players can play together.
+- **Multiplayer:** LAN games (find, host and join a lobby) and FAForever's client protocol (GPGNet), played in lockstep. Desyncs are detected, a dropped or slow player is handled, and chat, pause and game speed work. Windows, Linux and macOS players can play together.
 - **Saves and replays:** save a game and load it to play on, campaign saves included; record a game and play its replay back.
 - **Mods:** game and UI mods, hooks and the player's mods folder, loaded as the original engine loads them. `opensupcom --check-mods` reports what is broken in a mod, by file and line.
 - **The game's systems, as FA's scripts drive them:**
