@@ -1275,7 +1275,7 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
             around.center = target->is_unit()
                                 ? static_cast<const Unit*>(target)->target_point(cmd.target_point)
                                 : target->position();
-            around.move_goal = target->position();
+            around.move_goal = ctx.sim->keep_motion_target(target->position(), army());
             around.top_speed = navigator_.speed_through_goal();
             // (asked again: engage's scripts may have switched a weapon off)
             const Weapon* const circling = target_weapon(*this, *target, ctx.sim);
@@ -1483,7 +1483,7 @@ OrderStep Unit::order_attack_ground(UnitCommand& cmd, SimContext& ctx) {
             navigator_.abort_move();
             CircleAround around;
             around.center = at;
-            around.move_goal = at;
+            around.move_goal = ctx.sim->keep_motion_target(at, army());
             around.top_speed = navigator_.speed_through_goal();
             around.weapon_radius = weapon ? weapon->max_range : 0.0f;
             set_course({.kind = AirCourse::Kind::Circle, .around = around});
@@ -2786,7 +2786,8 @@ OrderStep Unit::order_guard_point(UnitCommand& cmd, SimContext& ctx) {
     // round its point rather than hanging still (flies_winged_on_guard).
     if (flies_winged_on_guard(*this) && ctx.sim) {
         navigator_.abort_move();
-        set_course({.kind = AirCourse::Kind::Winged, .at = cmd.target_pos});
+        set_course({.kind = AirCourse::Kind::Winged,
+                    .at = ctx.sim->keep_motion_target(cmd.target_pos, army())});
         return OrderStep::Hold;
     }
     const f32 dx = cmd.target_pos.x - position().x;
@@ -3721,7 +3722,8 @@ OrderStep Unit::guard_follow(const Unit& target, bool working,
                         : approach_point(*this, target.position(), target.skirt_size_x() * 0.5f,
                                          target.skirt_size_z() * 0.5f);
         navigator_.abort_move();
-        set_course({.kind = AirCourse::Kind::Winged, .at = goal});
+        set_course(
+            {.kind = AirCourse::Kind::Winged, .at = ctx.sim->keep_motion_target(goal, army())});
         return OrderStep::Hold;
     }
     if (!working && !order_step_ended()) {

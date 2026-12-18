@@ -1325,7 +1325,6 @@ bool Navigator::slide(Entity& entity, f32 max_speed, f64 dt, const map::Terrain*
                 pos.x = wp.x;
                 pos.z = wp.z;
                 if (terrain) pos.y = terrain->get_surface_height(pos.x, pos.z);
-                if (sim_) pos = sim_->clamp_to_playable(pos, entity.army());
                 entity.set_position(pos);
                 status_ = Status::Idle;
                 waypoints_.clear();
@@ -1346,7 +1345,6 @@ bool Navigator::slide(Entity& entity, f32 max_speed, f64 dt, const map::Terrain*
             step -= dist;
             if (is_final) {
                 if (terrain) pos.y = terrain->get_surface_height(pos.x, pos.z);
-                if (sim_) pos = sim_->clamp_to_playable(pos, entity.army());
                 entity.set_position(pos);
                 status_ = Status::Idle;
                 waypoints_.clear();
@@ -1368,7 +1366,6 @@ bool Navigator::slide(Entity& entity, f32 max_speed, f64 dt, const map::Terrain*
     // treat as arrived to avoid one-tick stale is_moving
     if (waypoint_index_ >= waypoints_.size()) {
         if (terrain) pos.y = terrain->get_surface_height(pos.x, pos.z);
-        if (sim_) pos = sim_->clamp_to_playable(pos, entity.army());
         entity.set_position(pos);
         status_ = Status::Idle;
         waypoints_.clear();
@@ -1380,7 +1377,6 @@ bool Navigator::slide(Entity& entity, f32 max_speed, f64 dt, const map::Terrain*
     if (terrain) {
         pos.y = terrain->get_surface_height(pos.x, pos.z);
     }
-    if (sim_) pos = sim_->clamp_to_playable(pos, entity.army());
     entity.set_position(pos);
     return true;
 }
@@ -1394,7 +1390,8 @@ bool Navigator::update_air(Unit& unit, f64 dt,
         return false;
     }
 
-    const Vector3 wp = waypoints_[waypoint_index_];
+    const Vector3 wp = sim_ ? sim_->keep_motion_target(waypoints_[waypoint_index_], unit.army())
+                            : waypoints_[waypoint_index_];
     const bool is_final = (waypoint_index_ == waypoints_.size() - 1);
     AirMove move;
     move.target = wp;
