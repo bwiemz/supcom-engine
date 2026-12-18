@@ -482,6 +482,104 @@ TEST_CASE("An IssuePause waits behind its unit's orders", "[tick-phases][command
     CHECK(tank.position().x > 125.0f);
 }
 
+namespace {
+
+std::vector<std::string> words(const std::string& text) {
+    std::istringstream in(text);
+    std::vector<std::string> out;
+    for (std::string word; in >> word;) {
+        out.push_back(word);
+    }
+    return out;
+}
+
+const char* const kNotePause =
+    "heard = ''"
+    " function Plain:OnPaused()"
+    "   heard = heard .. (self == mover and 'M' or 'S') .. GetGameTick() .. ' '"
+    "   if self == stayer and stop then stop() end"
+    " end"
+    " Plain.OnUnpaused = Plain.OnPaused";
+
+} // namespace
+
+// CUnitMoveTask takes its unit's order thread off stage B; the navigator's event puts it back
+// at the end (CTaskThread::Unstage).
+TEST_CASE("A unit whose move ends runs its orders after the units that didn't move",
+          "[tick-phases][commands]") {
+    Phases w;
+    Unit& mover = w.make("mover", "tank", 1, 100.0f, 100.0f);
+    Unit& stayer = w.make("stayer", "tank", 1, 100.0f, 120.0f);
+    mover.add_command_cap("RULEUCC_Pause");
+    stayer.add_command_cap("RULEUCC_Pause");
+    Phases::drive_east(mover);
+    REQUIRE(
+        w.run(std::string(kNotePause) +
+              " IssuePause({mover})"
+              " ForkThread(function() while true do IssuePause({stayer}) WaitTicks(1) end end)"));
+    tick_until([&] { w.sim.tick(); }, "the mover's move ends and it pauses", 300,
+               [&] { return mover.is_paused(); });
+    const auto heard = words(w.text("heard"));
+    REQUIRE(heard.size() >= 2);
+    const std::string& paused = heard.back();
+    REQUIRE(paused[0] == 'M');
+    CHECK(heard[heard.size() - 2] == "S" + paused.substr(1));
+}
+
+TEST_CASE("A walking unit another unit's order stops runs its orders again at the end of the pass",
+          "[tick-phases][commands]") {
+    const bool clears = GENERATE(true, false);
+    Phases w;
+    Unit& mover = w.make("mover", "tank", 1, 100.0f, 100.0f);
+    Unit& stayer = w.make("stayer", "tank", 1, 100.0f, 120.0f);
+    mover.add_command_cap("RULEUCC_Pause");
+    stayer.add_command_cap("RULEUCC_Pause");
+    Phases::drive_east(mover);
+    REQUIRE(w.run(std::string(kNotePause) +
+                  " IssueClearCommands({mover}) IssueMove({mover}, {130, 10, 100})" +
+                  (clears ? " function stop() IssueClearCommands({mover}) IssuePause({mover}) end"
+                          : " function stop() mover:GetNavigator():AbortMove() end"
+                            " IssuePause({mover})") +
+                  " IssuePause({stayer})"));
+    w.sim.tick();
+    w.sim.tick();
+    const auto heard = words(w.text("heard"));
+    REQUIRE(heard.size() == 2);
+    REQUIRE(heard[0][0] == 'S');
+    CHECK(heard[1] == "M" + heard[0].substr(1));
+}
+
+// A rotator's SetGoal and an animator's SetRate signal its event as they set it
+// (CTaskEvent::EventSetSignaled).
+TEST_CASE("A thread waiting for a manipulator a thread sets done runs in that pass, last",
+          "[tick-phases][threads]") {
+    const auto [made, set] =
+        GENERATE(std::pair{"CreateRotator(tank, 0, 'y', 90, 0)", "m:SetGoal(0)"},
+                 std::pair{"CreateAnimator(tank):PlayAnim('/walk.sca', true)", "m:SetRate(0)"});
+    Phases w;
+    w.add_animation("/walk.sca");
+    w.make("tank", "tank", 1, 100.0f, 100.0f);
+    REQUIRE(w.run(std::string("heard = '' m = ") + made +
+                  " ForkThread(function()"
+                  "   WaitFor(m) heard = heard .. 'W' .. GetGameTick() .. ' '"
+                  " end)"
+                  " ForkThread(function()"
+                  "   WaitTicks(2) " +
+                  set +
+                  " heard = heard .. 'S' .. GetGameTick() .. ' '"
+                  " end)"
+                  " ForkThread(function()"
+                  "   WaitTicks(2) heard = heard .. 'O' .. GetGameTick() .. ' '"
+                  " end)"));
+    tick_until([&] { w.sim.tick(); }, "the waiter goes on", 10,
+               [&] { return w.text("heard").find('W') != std::string::npos; });
+    const auto heard = words(w.text("heard"));
+    REQUIRE(heard.size() == 3);
+    CHECK(heard[0][0] == 'S');
+    CHECK(heard[1] == "O" + heard[0].substr(1));
+    CHECK(heard[2] == "W" + heard[0].substr(1));
+}
+
 TEST_CASE("Any unit takes an IssuePause; only one with RULEUCC_Pause or RULEUTC_GenericToggle "
           "pauses",
           "[tick-phases][commands]") {

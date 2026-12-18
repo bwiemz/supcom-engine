@@ -500,6 +500,7 @@ bool Unit::ferry_fly(SimContext& ctx, const Vector3& to, bool through) {
     if (!ferry_leg_set_ || std::abs(heading.x - to.x) > 1.0f || std::abs(heading.z - to.z) > 1.0f ||
         navigator_.status() == Navigator::Status::WaitingForPath) {
         set_path_goal(to, ctx);
+        stage_orders();
         ferry_leg_set_ = true;
     }
     const bool going = nav_update();
@@ -1120,6 +1121,7 @@ bool Unit::reach_land_goal(const Vector3& goal, SimContext& ctx) {
     if ((!navigator_.is_moving() && !navigator_.ended()) || heading.x != at.x ||
         heading.z != at.z) {
         set_path_goal(at, ctx);
+        stage_orders();
     }
     if (nav_update()) {
         return false;
@@ -1156,6 +1158,7 @@ OrderStep Unit::order_move(UnitCommand& cmd, SimContext& ctx) {
     if ((!navigator_.is_moving() && !navigator_.ended()) || navigator_.goal().x != goal.x ||
         navigator_.goal().z != goal.z) {
         set_path_goal(goal, ctx);
+        stage_orders();
     }
     if (!nav_update(cmd.speed_cap)) {
         if (cmd.goal_prepared) {
@@ -1760,6 +1763,7 @@ OrderStep Unit::order_build_mobile(UnitCommand& cmd, f64 dt, SimContext& ctx, f3
                     const Vector3 place = build_place(at, site, ctx);
                     reserve_for_order(cmd.command_id, place, ctx.sim);
                     set_path_goal(place, ctx);
+                    stage_orders();
                 }
             }
             // The task's first tick checks the site and sends the builder; it
@@ -2194,6 +2198,7 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, f64 dt, SimContext& ctx) {
                 }
                 cmd.approached = true;
                 set_path_goal(reclaim_place(*target, ctx), ctx);
+                stage_orders();
             }
             if (cmd.approached && approach_update(ctx)) {
                 return OrderStep::Hold;
@@ -2392,6 +2397,7 @@ OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ
                 const Vector3 place = repair_place(reach, ctx);
                 reserve_for_order(cmd.command_id, place, ctx.sim);
                 set_path_goal(place, ctx);
+                stage_orders();
                 if (approach_update(ctx)) {
                     return OrderStep::Hold;
                 }
@@ -2637,6 +2643,7 @@ OrderStep Unit::order_capture(UnitCommand& cmd, f64 /*dt*/, SimContext& ctx) {
                 reserve_for_order(cmd.command_id, place, ctx.sim);
             }
             set_path_goal(place, ctx);
+            stage_orders();
             if (approach_update(ctx)) return OrderStep::Hold;
         }
         if (gap > kCaptureHold) return fail();
@@ -3039,6 +3046,7 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
         } else {
             if (!cmd.goal_prepared) {
                 set_path_goal(guard_place(cmd, target_unit, ctx), ctx);
+                stage_orders();
             }
             if (approach_update(ctx)) {
                 return OrderStep::Hold;
@@ -3078,6 +3086,7 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
             if (!navigator_.is_moving() || std::abs(heading.x - goal.x) > 1.0f ||
                 std::abs(heading.z - goal.z) > 1.0f) {
                 set_path_goal(goal, ctx);
+                stage_orders();
             }
             nav_update();
         }
@@ -4175,6 +4184,7 @@ OrderStep Unit::order_call_transport(UnitCommand& cmd, SimContext& ctx) {
         if (!navigator_.is_moving() || std::abs(goal.x - at.x) > 1.0f ||
             std::abs(goal.z - at.z) > 1.0f) {
             set_path_goal(at, ctx);
+            stage_orders();
         }
         nav_update();
     };
@@ -4268,6 +4278,7 @@ Unit::UnloadStep Unit::unload_at(Vector3 at, const std::vector<EntityId>& ids, S
             if (!navigator_.is_moving() || navigator_.goal().x != at.x ||
                 navigator_.goal().z != at.z) {
                 set_path_goal(at, ctx);
+                stage_orders();
             }
             nav_update();
             return UnloadStep::Holding;
@@ -4582,6 +4593,7 @@ OrderStep Unit::order_sacrifice(UnitCommand& cmd, SimContext& ctx) {
             }
         }
         set_path_goal(goal, ctx);
+        stage_orders();
         return OrderStep::Hold;
     }
     if (!cmd.started) {
@@ -4852,6 +4864,7 @@ OrderStep Unit::order_wait_for_ferry(UnitCommand& cmd, SimContext& ctx) {
     }
     if (!navigator_.is_moving() && !navigator_.ended()) {
         set_path_goal(beacon->position(), ctx);
+        stage_orders();
     }
     if (!nav_update() && effective_speed() > 0 && navigator_.status() == Navigator::Status::Idle) {
         // As near as it gets.

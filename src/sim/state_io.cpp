@@ -197,6 +197,7 @@ constexpr u32 kVersion = 152; // 2: entities' wanted loops (M216b);
                               //      or gone target
                               // 147: aim controllers' muzzle facing in the last pose and whose
                               //      target they have; the direction weapons aim in
+                              // 149: the units' orders list (stage B) and their staged threads
                               // 151: silos' build stage, segments and segment cost
                               // 152: rotators' and sliders' signals, in Moho's units; sliders'
                               //      acceleration and deceleration
@@ -309,6 +310,13 @@ void StateIO::save(StateWriter& w, const EntityRegistry& reg) {
         }
     }
     w.ids(walk);
+    std::vector<EntityId> orders;
+    for (size_t i = 0; i < reg.orders_.size(); ++i) {
+        if (reg.orders_unit(i)) {
+            orders.push_back(reg.orders_[i]);
+        }
+    }
+    w.ids(orders);
     // cells_: each entity's link order (its CellLink), and the count of
     // links made (seq_). The rest is rebuilt: width_, height_, shift_ and
     // last_index_ are the map's; units_, props_ and others_ follow from the
@@ -317,7 +325,7 @@ void StateIO::save(StateWriter& w, const EntityRegistry& reg) {
     w.u64v(reg.cells_.link_count());
     // default_random_, sim_random_: the sim's generator (SimState's); tick_: its tick count;
     // faf_exe_: the host's, as SimState's;
-    // walking_: no walk is under way between ticks; unregister_hook_: the
+    // walking_, orders_running_: no walk is under way between ticks; unregister_hook_: the
     // sim's; grid_initialized_, grid_width_, grid_height_, prop_grid_width_,
     // prop_grid_height_: the map's; line_colliders_: rebuilt from placed entities on load
 }
@@ -345,6 +353,8 @@ void StateIO::load(StateReader& r, EntityRegistry& reg, SimState& sim) {
     reg.graveyard_.clear();
     reg.deletion_queue_.clear();
     reg.walk_.clear();
+    reg.orders_.clear();
+    reg.orders_running_ = nullptr;
     reg.large_colliders_.clear();
     for (auto& cell : reg.grid_cells_) cell.clear();
     for (auto& cell : reg.unit_cells_) cell.clear();
@@ -450,6 +460,14 @@ void StateIO::load(StateReader& r, EntityRegistry& reg, SimState& sim) {
     const std::vector<EntityId> queued = r.ids();
     reg.deletion_queue_.assign(queued.begin(), queued.end());
     reg.walk_ = r.ids();
+    reg.orders_ = r.ids();
+    for (size_t i = 0; i < reg.orders_.size(); ++i) {
+        Entity* e = reg.find(reg.orders_[i]);
+        if (!e || !e->is_unit()) {
+            return r.fail("the units' orders list");
+        }
+        static_cast<Unit*>(e)->set_orders_at(static_cast<u32>(i));
+    }
     const u64 links = r.u64v();
     if (!r.ok()) return;
     std::vector<Entity*> linked;

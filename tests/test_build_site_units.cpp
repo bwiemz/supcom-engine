@@ -787,6 +787,7 @@ TEST_CASE("A guard's own build of its ward's building ends with the building, an
     Site s;
     s.engineer->add_category("ENGINEER");
     s.engineer->set_position({50.5f, 0.0f, 56.5f});
+    s.engineer->place_now();
     Unit* g = guard_engineer(s, 53.5f, 56.5f, "uel0105");
     s.build("ueb1101", 50.0f, 52.0f, 1);
     g->push_command(guard_of(*s.engineer, 2), true);
@@ -878,6 +879,7 @@ TEST_CASE("A guard whose own work makes its ward's building whole takes the ward
     s.sim.get_army(0)->set_stored_resources(100000.0, 100000.0);
     s.engineer->add_category("ENGINEER");
     s.engineer->set_position({50.5f, 0.0f, 56.5f});
+    s.engineer->place_now();
     Unit* g = guard_engineer(s, 53.5f, 56.5f, "uel0105");
     s.build("ueb1101", 50.0f, 52.0f, 1);
     g->push_command(guard_of(*s.engineer, 2), true);

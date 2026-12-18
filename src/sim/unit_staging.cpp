@@ -119,6 +119,7 @@ bool Unit::settle_over(const Vector3& at, f32 heading, bool& glided, SimContext&
             if ((!navigator_.is_moving() && !navigator_.ended()) ||
                 std::abs(goal.x - at.x) > 1.0f || std::abs(goal.z - at.z) > 1.0f) {
                 set_path_goal(at, ctx);
+                stage_orders();
             }
             if (nav_update()) {
                 return false;

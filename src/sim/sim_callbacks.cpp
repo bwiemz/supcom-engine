@@ -233,6 +233,19 @@ bool retargetable(CommandType type) {
     }
 }
 
+// The tasks that wake their thread on their command's event (OnEvent(ECommandEvent)); a move's,
+// a guard's and a patrol's only take the new goal.
+bool wakes_on_retarget(CommandType type) {
+    switch (type) {
+    case CommandType::BuildMobile:
+    case CommandType::Reclaim:
+    case CommandType::Repair:
+    case CommandType::Capture:
+    case CommandType::Sacrifice: return true;
+    default: return false;
+    }
+}
+
 void forget_target(UnitCommand& c) {
     c.approached = false;
     c.site_cleared = false;
@@ -294,6 +307,9 @@ void set_command_target(SimState& sim, lua_State* L, const SimCallbackEntry& cb)
     }
     for (const auto& [u, c] : heads) {
         if (!u->destroyed()) {
+            if (c->begun && wakes_on_retarget(c->type)) {
+                u->wake_orders();
+            }
             u->end_moved_work(*c, L, sim.entity_registry());
         }
     }
