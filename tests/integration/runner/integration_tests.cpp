@@ -11165,8 +11165,9 @@ void test_missile(TestContext& ctx) {
         IssuePatrol({__osc_bait}, {700, 0, 260})
         IssuePatrol({__osc_bait}, {680, 0, 240})
     )");
-    run(1);
-    lua_check("Test 1: a silo build starts at once, beside the launch order waiting for it", R"(
+    run(2);
+    lua_check("Test 1: a silo build starts two ticks on, beside the launch order waiting for it",
+              R"(
         local info = __osc_a:GetMissileInfo()
         if not __osc_a:IsUnitState('SiloBuildingAmmo') then error('A is not building') end
         if info.tacticalSiloBuildCount ~= 1 or info.tacticalSiloStorageCount ~= 0 or
@@ -11280,10 +11281,10 @@ void test_missile(TestContext& ctx) {
     lua_check("Test 3: the missile took its build time and cost", R"(
         local b = __osc_a.__osc.builds[1]
         if not b.done then error('A never finished') end
-        -- 2400 build time at build rate 80: 30 s. It is laid a tick after the
-        -- build starts.
-        if b.done - b.start ~= 300 then error('A took ' .. (b.done - b.start) .. ' ticks') end
-        if math.abs(b.energy - 3600) > 1 or math.abs(b.mass - 180) > 0.1 then
+        -- 2400 build time at build rate 80: 300 segments, from the tick after the build starts,
+        -- and stored the tick after the last; its request is granted once more as it is stored.
+        if b.done - b.start ~= 301 then error('A took ' .. (b.done - b.start) .. ' ticks') end
+        if math.abs(b.energy - 3612) > 1 or math.abs(b.mass - 180.6) > 0.1 then
             error(string.format('A spent %g E and %g M', b.energy, b.mass))
         end
         if __osc_a:IsUnitState('SiloBuildingAmmo') then error('A is still building') end
@@ -11305,13 +11306,13 @@ void test_missile(TestContext& ctx) {
               R"(
         local b = __osc_b.__osc.builds[1]
         -- 80 + 4 x 5 build rate: 24 s, from when the engineers' arms are on B.
-        if b.done - b.start < 240 or b.done - b.start > 244 then error('B took ' .. (b.done - b.start) .. ' ticks') end
-        -- The missile's cost, and the engineers' grants that run ahead of
+        if b.done - b.start < 241 or b.done - b.start > 245 then error('B took ' .. (b.done - b.start) .. ' ticks') end
+        -- The missile's cost and a segment more, and the engineers' grants that run ahead of
         -- their work (Moho's ResourceConsumed: a grant is worked the tick
         -- after, and given back to the army if they stop first, which the
         -- spent-stat, as Moho's, doesn't take off): five ticks of their
         -- 4 x 0.75 E and 4 x 0.0375 M a tick, measured
-        if b.energy < 3599 or b.energy > 3615.5 or b.mass < 179.9 or b.mass > 180.8 then
+        if b.energy < 3611 or b.energy > 3627.5 or b.mass < 180.5 or b.mass > 181.4 then
             error(string.format('B and its engineers spent %g E and %g M', b.energy, b.mass))
         end
         for _, e in __osc_engineers do

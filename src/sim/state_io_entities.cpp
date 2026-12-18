@@ -1580,11 +1580,14 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     const Unit::SiloBuild& sb = u.silo_build();
     w.i32v(sb.weapon);
     w.b(sb.nuke);
-    w.f64v(sb.progress);
+    enum8(w, sb.stage);
+    w.f32v(sb.segments);
+    w.f32v(sb.laid);
+    w.f32v(sb.segment_cost.mass);
+    w.f32v(sb.segment_cost.energy);
     w.f64v(sb.build_time);
     w.f64v(sb.energy);
     w.f64v(sb.mass);
-    w.i32v(u.silo_blocks());
     w.id(u.silo_assist_id_); // (silo_assist_renewed_ isn't: a tick's update sets it afresh)
     w.b(u.teleporting_);
     w.u32v(u.teleport_snap_);
@@ -2273,20 +2276,25 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
         Unit::SiloBuild sb{};
         sb.weapon = r.i32v();
         sb.nuke = r.b();
-        sb.progress = r.f64v();
+        sb.stage = enum8<Unit::SiloStage>(r);
+        sb.segments = r.f32v();
+        sb.laid = r.f32v();
+        sb.segment_cost.mass = r.f32v();
+        sb.segment_cost.energy = r.f32v();
         sb.build_time = r.f64v();
         sb.energy = r.f64v();
         sb.mass = r.f64v();
-        const i32 blocks = r.i32v();
-        if (nuke_ammo != 0 || tac_ammo != 0 || !orders.empty() || sb.weapon != -1 || sb.nuke ||
-            sb.progress != 0.0 || sb.build_time != 0.0 || sb.energy != 0.0 || sb.mass != 0.0 ||
-            blocks != 0) {
+        const Unit::SiloBuild none{};
+        if (nuke_ammo != 0 || tac_ammo != 0 || !orders.empty() || sb.weapon != none.weapon ||
+            sb.nuke || sb.stage != none.stage || sb.segments != none.segments ||
+            sb.laid != none.laid || sb.segment_cost.mass != 0.0f ||
+            sb.segment_cost.energy != 0.0f || sb.build_time != 0.0 || sb.energy != 0.0 ||
+            sb.mass != 0.0) {
             auto& s = u.ensure_silo();
             s.nuke_ammo = nuke_ammo;
             s.tactical_ammo = tac_ammo;
             s.silo_orders = std::move(orders);
             s.silo_build = sb;
-            s.silo_blocks = blocks;
         }
     }
     u.silo_assist_id_ = r.id();

@@ -1955,7 +1955,7 @@ void Unit::take_step(f64 dt, SimContext& ctx, bool known_stationary) {
         return;
     }
     // Moho's Unit::MotionTick: SiloTick, the stun countdown, then CUnitMotion::MotionTick.
-    const bool silo_ran = tick_silo(dt, ctx);
+    const bool silo_ran = tick_silo(ctx);
     if (!in_registry()) {
         return;
     }
@@ -2097,7 +2097,7 @@ void Unit::take_attached_step(f64 dt, SimContext& ctx) {
         if (!in_registry()) {
             return;
         }
-        tick_silo(dt, ctx);
+        tick_silo(ctx);
         if (!in_registry()) {
             return;
         }
@@ -2325,13 +2325,12 @@ bool Unit::motion_tick(f64 dt, SimContext& ctx) {
     return true;
 }
 
-bool Unit::tick_silo_impl(f64 dt, SimContext& ctx) {
-    if (is_being_built() ||
-        !(silo_building() || (silo_ && !silo_->silo_orders.empty()) || auto_mode_)) {
+bool Unit::tick_silo_impl(SimContext& ctx) {
+    if (is_being_built() || !(auto_mode_ || (silo_ && (silo_->silo_build.stage != SiloStage::Idle ||
+                                                       !silo_->silo_orders.empty())))) {
         return false;
     }
-    // A missile asks through a request of its own (Moho's CAiSiloBuildImpl).
-    update_silo(dt, take_grant(economy().silo_request, ctx) ? 1.0f : 0.0f, ctx.L);
+    update_silo(ctx.L, ctx.sim && ctx.sim->get_army(army()));
     return true;
 }
 
@@ -6926,21 +6925,24 @@ void call_with_weapon(lua_State* L, const Unit& unit, const char* method, const 
     lua_settop(L, top);
 }
 
-/// self:method() on the unit's script as a number: `fallback` when it has no
-/// such method, answers no number or fails (its error logged, as Moho's
-/// RunScript logs it).
-f64 script_number(lua_State* L, const Unit& unit, const char* method, f64 fallback) {
-    if (!L || unit.lua_table_ref() < 0) return fallback;
+/// self:method() on the unit's script as a number, 0 if it fails (logged, as Moho's RunScript).
+f32 script_number(lua_State* L, const Unit& unit, const char* method, f32 unscripted) {
+    if (!L || unit.lua_table_ref() < 0) {
+        return unscripted;
+    }
     const int top = lua_gettop(L);
     lua_rawgeti(L, LUA_REGISTRYINDEX, unit.lua_table_ref());
     const int self = lua_gettop(L);
     lua_pushstring(L, method);
     lua_gettable(L, self);
-    f64 value = fallback;
+    f32 value = 0.0f;
     if (lua_isfunction(L, -1)) {
         lua_pushvalue(L, self);
-        if (lua_pcall(L, 1, 1, 0) != 0) log_script_warning(&unit, method, lua_tostring(L, -1));
-        else if (lua_type(L, -1) == LUA_TNUMBER) value = lua_tonumber(L, -1);
+        if (lua_pcall(L, 1, 1, 0) != 0) {
+            log_script_warning(&unit, method, lua_tostring(L, -1));
+        } else if (lua_type(L, -1) == LUA_TNUMBER) {
+            value = static_cast<f32>(lua_tonumber(L, -1));
+        }
     }
     lua_settop(L, top);
     return value;
@@ -6994,120 +6996,154 @@ i32 Unit::silo_build_count(bool nuke) const {
     return static_cast<i32>(std::count(silo_->silo_orders.begin(), silo_->silo_orders.end(), nuke));
 }
 
-void Unit::update_silo(f64 dt, f32 efficiency, lua_State* L) {
-    if (!silo_building()) {
-        // A paused unit starts nothing.
-        if (paused_) return;
-        // Ordered builds come first, oldest first (one for a kind the unit
-        // can't build is dropped); in auto mode, then, a kind with room.
-        if (silo_) {
-            while (!silo_->silo_orders.empty() && !silo_weapon(silo_->silo_orders.front()))
-                silo_->silo_orders.pop_front();
-        }
-        std::optional<bool> kind;
-        if (silo_ && !silo_->silo_orders.empty()) {
-            kind = silo_->silo_orders.front();
-        } else if (auto_mode_) {
-            for (const bool nuke : {true, false}) {
-                if (silo_weapon(nuke) && silo_ammo(nuke) < silo_max_storage(nuke)) {
-                    kind = nuke;
-                    break;
-                }
-            }
-        }
-        // A full storage waits for a missile to be fired.
-        if (!kind || silo_ammo(*kind) >= silo_max_storage(*kind)) return;
-        Weapon* weapon = silo_weapon(*kind);
-        const MissileCost cost = missile_cost(L, weapon->projectile_bp_id);
-        if (cost.build_time <= 0) {
-            // Nothing to build: its projectile has no Economy.
-            if (silo_ && !silo_->silo_orders.empty()) silo_->silo_orders.pop_front();
-            return;
-        }
-        auto& s = ensure_silo();
-        s.silo_build = {weapon->weapon_index, *kind, 0.0, cost.build_time, cost.energy, cost.mass};
-        s.silo_build.progress = silo_blocks_progress(std::exchange(s.silo_blocks, 0));
-        set_unit_state("SiloBuildingAmmo", true);
-        call_with_weapon(L, *this, "OnSiloBuildStart", *weapon);
-        if (!silo_building()) {
-            return;
-        }
-        // Its first block goes down next tick, once the economy has its
-        // request.
-    } else {
-        auto& s = *silo_;
-        // Its weapon switched off: the missile is abandoned (the builds
-        // ordered wait for a weapon; retail's scripts StopSiloBuild when an
-        // enhancement removes one).
-        const auto index = static_cast<size_t>(s.silo_build.weapon);
-        if (index >= weapons_.size() || !weapons_[index]->enabled) {
-            abandon_silo_build();
-            return;
-        }
-        if (paused_ || build_rate_ <= 0) {
-            if (economy_) {
-                economy_->silo_energy = 0;
-                economy_->silo_mass = 0;
-            }
-            return;
-        }
-        s.silo_build.progress =
-            std::min(1.0, s.silo_build.progress + static_cast<f64>(build_rate_) * dt /
-                                                      s.silo_build.build_time * efficiency);
-        if (!is_building() && !enhancing_) work_progress_ = static_cast<f32>(s.silo_build.progress);
-        // Done, allowing for the rounding of its blocks' sum.
-        if (s.silo_build.progress >= 1.0 - 1e-9) {
-            // Done (Moho's SiloTick, SBS_Finish): its script hears OnSiloBuildEnd and OnNukeArmed,
-            // then the missile goes into storage and the order it was for is met.
-            const bool nuke = s.silo_build.nuke;
-            end_silo_build(L);
-            give_silo_ammo(nuke, 1);
-            spdlog::debug("Silo: {} #{} built a {} missile ({} stored)", unit_id_, entity_id(),
-                          nuke ? "nuclear" : "tactical", silo_ammo(nuke));
-            if (silo_ && !silo_->silo_orders.empty() && silo_->silo_orders.front() == nuke)
-                silo_->silo_orders.pop_front();
-            return;
-        }
+bool Unit::order_silo_build(bool nuke) {
+    if (!silo_weapon(nuke) || silo_ammo(nuke) + silo_build_count(nuke) >= silo_max_storage(nuke)) {
+        return false;
     }
-    if (paused_ || build_rate_ <= 0 || !silo_) return;
-    // What it asks of the economy: the missile's cost over its build time at
-    // the unit's build rate, as adjacency adjusts it (the engine asks the
-    // unit's script for its EnergyBuildAdjMod and MassBuildAdjMod).
-    const f64 per_second = static_cast<f64>(build_rate_) / silo_->silo_build.build_time;
+    ensure_silo().silo_orders.push_back(nuke);
+    return true;
+}
+
+void Unit::update_silo(lua_State* L, bool billed) {
+    if (paused_) {
+        return;
+    }
+    switch (silo_ ? silo_->silo_build.stage : SiloStage::Idle) {
+    case SiloStage::Idle:
+        if (silo_ && !silo_->silo_orders.empty()) {
+            silo_->silo_build.stage = SiloStage::Prepare;
+        } else if (auto_mode_ && !order_silo_build(false)) {
+            order_silo_build(true);
+        }
+        return;
+    case SiloStage::Prepare: prepare_silo_build(L); return;
+    case SiloStage::Active: lay_silo_segment(billed); return;
+    case SiloStage::Finish: finish_silo_build(L); return;
+    }
+}
+
+void Unit::prepare_silo_build(lua_State* L) {
+    auto& s = *silo_;
+    SiloBuild& b = s.silo_build;
+    if (s.silo_orders.empty()) {
+        b.stage = SiloStage::Idle;
+        return;
+    }
+    const bool nuke = s.silo_orders.front();
+    Weapon* weapon = silo_weapon(nuke);
+    const MissileCost cost = weapon ? missile_cost(L, weapon->projectile_bp_id) : MissileCost{};
+    if (cost.build_time <= 0) {
+        s.silo_orders.pop_front();
+        b.stage = SiloStage::Idle;
+        return;
+    }
+    const f32 rate = std::max(0.1f, script_number(L, *this, "GetEconomyBuildRate", build_rate_));
+    const f32 energy_adj = script_number(L, *this, "GetEnergyBuildAdjMod", 1.0f);
+    const f32 mass_adj = script_number(L, *this, "GetMassBuildAdjMod", 1.0f);
+    b.weapon = weapon->weapon_index;
+    b.nuke = nuke;
+    b.build_time = cost.build_time;
+    b.energy = cost.energy;
+    b.mass = cost.mass;
+    b.segments = static_cast<f32>(cost.build_time) * 10.0f / rate;
+    b.segment_cost = {static_cast<f32>(cost.mass) * mass_adj / b.segments,
+                      static_cast<f32>(cost.energy) * energy_adj / b.segments};
+    economy().silo_request = EconRequest{b.segment_cost, {}};
+    b.stage = SiloStage::Active;
+    set_silo_upkeep(b.segment_cost);
+    set_unit_state("SiloBuildingAmmo", true);
+    call_with_weapon(L, *this, "OnSiloBuildStart", *weapon);
+}
+
+void Unit::lay_silo_segment(bool billed) {
+    SiloBuild& b = silo_->silo_build;
+    const std::optional<EconValue> paid =
+        billed ? economy().silo_request.take() : std::optional<EconValue>{EconValue{}};
+    if (paid) {
+        economy().spend(*paid, SimState::SECONDS_PER_TICK);
+        if (!is_building() && !enhancing_) {
+            work_progress_ = b.progress();
+        }
+        b.laid += 1.0f;
+    }
+    if (b.laid >= b.segments) {
+        b.stage = SiloStage::Finish;
+    }
+}
+
+void Unit::finish_silo_build(lua_State* L) {
+    auto& s = *silo_;
+    set_silo_upkeep({});
+    set_unit_state("SiloBuildingAmmo", false);
+    if (!is_building() && !enhancing_) {
+        work_progress_ = 0;
+    }
+    if (!s.silo_orders.empty()) {
+        const bool nuke = s.silo_orders.front();
+        const auto index = static_cast<size_t>(s.silo_build.weapon);
+        if (index < weapons_.size()) {
+            call_with_weapon(L, *this, "OnSiloBuildEnd", *weapons_[index]);
+            if (!in_registry()) {
+                return;
+            }
+            call_with_weapon(L, *this, "OnNukeArmed", *weapons_[index]);
+            if (!in_registry()) {
+                return;
+            }
+        }
+        give_silo_ammo(nuke, 1);
+        spdlog::debug("Silo: {} #{} built a {} missile ({} stored)", unit_id_, entity_id(),
+                      nuke ? "nuclear" : "tactical", silo_ammo(nuke));
+        if (!s.silo_orders.empty()) {
+            s.silo_orders.pop_front();
+        }
+        s.silo_build.laid = 0.0f;
+    }
+    s.silo_build.stage = SiloStage::Idle;
+}
+
+void Unit::set_silo_upkeep(EconValue per_tick) {
+    if (!economy_ && per_tick.mass == 0.0f && per_tick.energy == 0.0f) {
+        return;
+    }
     auto& ec = economy();
-    ec.silo_energy = silo_->silo_build.energy *
-                     script_number(L, *this, "GetEnergyBuildAdjMod", 1.0) * per_second;
-    ec.silo_mass =
-        silo_->silo_build.mass * script_number(L, *this, "GetMassBuildAdjMod", 1.0) * per_second;
+    ec.silo_mass = static_cast<f64>(per_tick.mass) / SimState::SECONDS_PER_TICK;
+    ec.silo_energy = static_cast<f64>(per_tick.energy) / SimState::SECONDS_PER_TICK;
 }
 
 void Unit::abandon_silo_build() {
-    if (!silo_building()) return;
-    silo_->silo_build = {};
-    if (economy_) {
-        economy_->silo_energy = 0;
-        economy_->silo_mass = 0;
+    if (!silo_) {
+        return;
     }
-    set_unit_state("SiloBuildingAmmo", false);
-    if (!is_building() && !enhancing_) work_progress_ = 0;
-}
-
-void Unit::end_silo_build(lua_State* L) {
-    if (!silo_building()) return;
-    const auto index = static_cast<size_t>(silo_->silo_build.weapon);
-    abandon_silo_build();
-    if (index >= weapons_.size()) return;
-    // For a missile of either kind (DispatchWeaponCallback): retail's OnNukeArmed has its brain
-    // announce it when the blueprint's Audio names a NukeArmed sound
-    call_with_weapon(L, *this, "OnSiloBuildEnd", *weapons_[index]);
-    call_with_weapon(L, *this, "OnNukeArmed", *weapons_[index]);
+    if (economy_) {
+        economy_->silo_request = {};
+    }
+    if (silo_building()) {
+        set_silo_upkeep({});
+        set_unit_state("SiloBuildingAmmo", false);
+        if (!is_building() && !enhancing_) {
+            work_progress_ = 0;
+        }
+    }
+    silo_->silo_build.stage = SiloStage::Idle;
+    silo_->silo_build.laid = 0.0f;
 }
 
 void Unit::stop_silo_build() {
-    if (!silo_) return;
+    if (!silo_) {
+        return;
+    }
+    SiloBuild& b = silo_->silo_build;
+    if (b.stage == SiloStage::Prepare || b.stage == SiloStage::Active) {
+        set_silo_upkeep({});
+    }
+    set_unit_state("SiloBuildingAmmo", false);
+    if (!is_building() && !enhancing_) {
+        work_progress_ = 0;
+    }
+    b.stage = SiloStage::Idle;
     silo_->silo_orders.clear();
-    silo_->silo_blocks = 0;
-    abandon_silo_build();
+    b.laid = 0.0f;
 }
 
 void Unit::run_stop(lua_State* L) {
@@ -7129,20 +7165,9 @@ void Unit::run_stop(lua_State* L) {
     stop_silo_build();
 }
 
-f64 Unit::silo_blocks_progress(i32 blocks) const {
-    if (!silo_) return 0.0;
-    const f64 blocks_total = 10.0 * silo_->silo_build.build_time / static_cast<f64>(build_rate_);
-    if (!(blocks_total > 0)) {
-        return 0.0;
-    }
-    return std::clamp(static_cast<f64>(blocks) / blocks_total, 0.0, 1.0);
-}
-
 void Unit::set_silo_blocks(i32 blocks) {
-    if (silo_building()) {
-        silo_->silo_build.progress = silo_blocks_progress(blocks);
-    } else if (silo_ || blocks != 0) {
-        ensure_silo().silo_blocks = blocks;
+    if (silo_ || blocks != 0) {
+        ensure_silo().silo_build.laid = static_cast<f32>(blocks);
     }
 }
 
@@ -7165,11 +7190,14 @@ void Unit::assist_silo_build(f32 rate, f64 dt, f32 efficiency) {
     if (!silo_building()) {
         return;
     }
-    const f64 step = static_cast<f64>(rate) * dt / silo_->silo_build.build_time * efficiency;
-    f64& progress = silo_->silo_build.progress;
-    progress = std::min(1.0, progress + step);
+    SiloBuild& b = silo_->silo_build;
+    const f64 step = static_cast<f64>(rate) * dt / b.build_time * efficiency;
+    b.laid = std::min(b.segments, b.laid + static_cast<f32>(step * b.segments));
     if (!is_building() && !enhancing_) {
-        work_progress_ = static_cast<f32>(progress);
+        work_progress_ = b.progress();
+    }
+    if (b.laid >= b.segments) {
+        b.stage = SiloStage::Finish;
     }
 }
 

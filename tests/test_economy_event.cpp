@@ -132,7 +132,7 @@ struct Stall : Armies {
 
     double done() const {
         switch (work) {
-        case Work::Silo: return worker->silo_build().progress;
+        case Work::Silo: return worker->silo_build().progress();
         case Work::Capture: return worker->work_progress();
         case Work::DockRepair: return worker->health();
         case Work::Event: return event->progress();
@@ -160,7 +160,7 @@ TEST_CASE("Silo builds, captures, dock repairs and economy events step only once
         }
     }
     if (share == 1.0) {
-        CHECK(steps == ticks - 1);
+        CHECK(steps == ticks - (work == Work::Silo ? 2 : 1));
     } else if (share > 0.5) {
         CHECK(steps > 0);
         CHECK(steps < ticks / 4);

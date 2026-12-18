@@ -4424,11 +4424,10 @@ OrderStep Unit::order_launch(UnitCommand& cmd, SimContext& ctx) {
             const bool nuke = cmd.type == CommandType::Nuke;
             if (silo_ammo(nuke) <= 0 && silo_build_count(nuke) == 0 &&
                 silo_ammo(nuke) < silo_max_storage(nuke)) {
-                if (!silo_weapon(nuke)) {
+                if (!order_silo_build(nuke)) {
                     command_queue_.pop_front();
                     return OrderStep::Next;
                 }
-                order_silo_build(nuke);
             }
             // A nuke's unit hears OnNukeLaunched as it fires.
             if (nuke && !cmd.started && silo_ammo(true) > 0) {

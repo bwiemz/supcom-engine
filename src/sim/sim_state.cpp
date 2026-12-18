@@ -2197,10 +2197,10 @@ namespace {
 /// which ignores it without a weapon to build for; its command queue never
 /// sees it. True if `cmd` was one.
 bool apply_silo_build(Unit& unit, const UnitCommand& cmd) {
-    if (cmd.type != CommandType::SiloBuildNuke && cmd.type != CommandType::SiloBuildTactical)
+    if (cmd.type != CommandType::SiloBuildNuke && cmd.type != CommandType::SiloBuildTactical) {
         return false;
-    const bool nuke = cmd.type == CommandType::SiloBuildNuke;
-    if (unit.silo_weapon(nuke)) unit.order_silo_build(nuke);
+    }
+    unit.order_silo_build(cmd.type == CommandType::SiloBuildNuke);
     return true;
 }
 

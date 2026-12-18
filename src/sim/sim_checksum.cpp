@@ -386,10 +386,11 @@ void mix_unit_work(Fnv& units, const Unit& u) {
     units.mix(static_cast<u64>(static_cast<u32>(u.nuke_silo_ammo())));
     units.mix(static_cast<u64>(static_cast<u32>(u.tactical_silo_ammo())));
     units.mix(static_cast<u64>(static_cast<u32>(u.silo_build().weapon)));
-    units.mix_f32(static_cast<f32>(u.silo_build().progress));
-    if (u.silo_blocks() != 0) {
-        units.mix(0x53424c4bu); // "SBLK"
-        units.mix(static_cast<u64>(static_cast<u32>(u.silo_blocks())));
+    units.mix_f32(u.silo_build().progress());
+    if (u.silo_build().stage != Unit::SiloStage::Idle) {
+        units.mix(0x5354474bu); // "STGK"
+        units.mix(static_cast<u64>(u.silo_build().stage));
+        units.mix_f32(u.silo_build().segments);
     }
     const auto& econ = u.economy();
     units.mix_f32(static_cast<f32>(econ.consumption_mass));

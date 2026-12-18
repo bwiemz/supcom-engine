@@ -767,9 +767,16 @@ TEST_CASE("Unit hot/cold lazy sidecars and pooled Projectiles round-trip through
     // VertEvent
     u_full->set_vert_event("Hover", nullptr);
     // SiloCold
+    {
+        auto launcher = std::make_unique<osc::sim::Weapon>();
+        launcher->counted_projectile = true;
+        launcher->nuke_weapon = true;
+        launcher->max_projectile_storage = 3;
+        u_full->add_weapon(std::move(launcher));
+    }
     u_full->give_nuke_silo_ammo(2);
     u_full->give_tactical_silo_ammo(5);
-    u_full->order_silo_build(true);
+    REQUIRE(u_full->order_silo_build(true));
     // EnhanceCold
     u_full->add_enhancement("LeftArm", "AdvancedCoolingUpgrade");
     // StructureCold

@@ -1644,6 +1644,7 @@ TEST_CASE("A guard of a silo, or of a point by it, lends its missile its build p
     silo->add_weapon(std::move(launcher));
     silo->order_silo_build(true);
     sim.tick();
+    sim.tick();
     REQUIRE(silo->silo_building());
 
     eng->push_command(guard(guards_silo ? silo : nullptr, 1, {50.0f, 0.0f, 50.0f}), true);
@@ -1655,21 +1656,21 @@ TEST_CASE("A guard of a silo, or of a point by it, lends its missile its build p
     CHECK(task->target_id == silo->entity_id());
     CHECK(eng->has_unit_state("Repairing"));
     const double own_steps = 5 * 1.0 * 0.1 / 100000.0;
-    const double before = silo->silo_build().progress;
+    const double before = silo->silo_build().progress();
     for (int i = 0; i < 5; ++i) {
         sim.tick();
     }
     CHECK(eng->silo_assist_id() == silo->entity_id());
-    CHECK(silo->silo_build().progress - before > 2.0 * own_steps);
+    CHECK(silo->silo_build().progress() - before > 2.0 * own_steps);
 
     silo->set_paused(true);
-    const double paused = silo->silo_build().progress;
+    const double paused = silo->silo_build().progress();
     for (int i = 0; i < 5; ++i) {
         sim.tick();
         REQUIRE(eng->silo_assist_id() == silo->entity_id());
     }
-    CHECK(std::abs(silo->silo_build().progress - paused - 5.0 * own_steps) < 1e-9);
-    CHECK(silo->work_progress() == static_cast<f32>(silo->silo_build().progress));
+    CHECK(std::abs(silo->silo_build().progress() - paused - 5.0 * own_steps) < 1e-9);
+    CHECK(silo->work_progress() == static_cast<f32>(silo->silo_build().progress()));
 
     silo->stop_silo_build();
     sim.tick();

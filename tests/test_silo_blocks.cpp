@@ -65,12 +65,13 @@ TEST_CASE("GiveNukeSiloAmmo(blocks, true) sets the missile's done blocks, not am
     REQUIRE(s.state.do_string("silo:GiveNukeSiloAmmo(1050, true)").ok());
     CHECK(s.silo->nuke_silo_ammo() == 0);
 
-    s.silo->update_silo(0.1, 1.0f, s.state.raw());
+    s.silo->update_silo(s.state.raw(), false);
+    s.silo->update_silo(s.state.raw(), false);
     REQUIRE(s.silo->silo_building());
-    CHECK(s.silo->silo_build().progress == Approx(0.35));
+    CHECK(s.silo->silo_build().progress() == Approx(0.35));
 
     REQUIRE(s.state.do_string("silo:GiveNukeSiloAmmo(1500, true)").ok());
-    CHECK(s.silo->silo_build().progress == Approx(0.5));
+    CHECK(s.silo->silo_build().progress() == Approx(0.5));
     CHECK(s.silo->nuke_silo_ammo() == 0);
 
     REQUIRE(s.state.do_string("silo:GiveNukeSiloAmmo(2)").ok());
@@ -90,7 +91,8 @@ TEST_CASE("A Stop turns a silo's auto mode off and drops its missile under way",
                 .ok());
     s.silo->set_auto_mode(true);
     s.silo->order_silo_build(true);
-    s.silo->update_silo(0.1, 1.0f, L);
+    s.silo->update_silo(L, false);
+    s.silo->update_silo(L, false);
     REQUIRE(s.silo->silo_building());
 
     osc::sim::UnitCommand stop;
@@ -111,25 +113,27 @@ TEST_CASE("A Stop turns a silo's auto mode off and drops its missile under way",
     lua_pop(L, 1);
 }
 
-TEST_CASE("A silo's build cost script that raises is reported, and its default stands", "[silo]") {
+TEST_CASE("A silo's build cost script that raises is reported, and counts as 0, as Moho's",
+          "[silo]") {
     SiloSim s;
     lua_State* L = s.state.raw();
     lua_getglobal(L, "silo");
     s.silo->set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
     REQUIRE(s.state
-                .do_string("function silo:GetEnergyBuildAdjMod() error('boom') end\n"
+                .do_string("function silo:GetEconomyBuildRate() return 1500 end\n"
+                           "function silo:GetEnergyBuildAdjMod() error('boom') end\n"
                            "function silo:GetMassBuildAdjMod() return 0.5 end")
                 .ok());
     s.silo->order_silo_build(true);
+    s.silo->update_silo(L, false);
     // Moho's RunScript logs the script's error (LogScriptWarning)
     osc::test::LogCapture log;
-    s.silo->update_silo(0.1, 1.0f, L);
+    s.silo->update_silo(L, false);
     REQUIRE(s.silo->silo_building());
     CHECK(log.count("Error running GetEnergyBuildAdjMod script in Entity ") == 1);
     CHECK(log.count("boom") == 1);
     CHECK(log.count("GetMassBuildAdjMod") == 0);
-    // Energy at the default (1), mass at the script's half
     const double per_second = 1500.0 / 450000.0;
-    CHECK(s.silo->economy().silo_energy == Approx(per_second));
+    CHECK(s.silo->economy().silo_energy == 0.0);
     CHECK(s.silo->economy().silo_mass == Approx(0.5 * per_second));
 }

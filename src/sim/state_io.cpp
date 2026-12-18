@@ -197,6 +197,7 @@ constexpr u32 kVersion = 152; // 2: entities' wanted loops (M216b);
                               //      or gone target
                               // 147: aim controllers' muzzle facing in the last pose and whose
                               //      target they have; the direction weapons aim in
+                              // 151: silos' build stage, segments and segment cost
                               // 152: rotators' and sliders' signals, in Moho's units; sliders'
                               //      acceleration and deceleration
 
