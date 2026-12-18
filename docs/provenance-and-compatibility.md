@@ -112,8 +112,8 @@ so a later reader can check the reasoning without the game's code.
 - **Lockstep games need the same build on every peer.** They must also have the same data
   and mods. Windows, Linux and macOS play together. CI plays Windows against Linux
   (`cross-os-play`), and `tools/cross_os_replay.py` compares them on real data. By hand, macOS's
-  sim agrees with both tick for tick, and it played a LAN game against Linux
-  ([20d20ba4](validation/2026-12-18-20d20ba4.md)).
+  sim agrees with both tick for tick, and it played LAN games against both
+  ([400805b7](validation/2026-12-18-400805b7.md)).
 - **The LAN lobby** is retail's `lobby.lua` on the engine's `CLobby`. It speaks OpenSupCom's
   wire format, so it plays with OpenSupCom peers, not with retail executables.
 - **FAF's client** can launch the engine over GPGNet, and its ICE adapter can relay a game
@@ -126,7 +126,7 @@ so a later reader can check the reasoning without the game's code.
   Release packages are a Windows zip and a Linux AppImage (M227).
 - **Supported:** macOS on Apple Silicon (arm64, macOS 14 or later). CI builds it and passes the data-free
   tests (the `macos-arm64` job). It plays with Windows and Linux builds, checked by hand, not in CI
-  ([20d20ba4](validation/2026-12-18-20d20ba4.md)). There is no macOS release package yet.
+  ([400805b7](validation/2026-12-18-400805b7.md)). There is no macOS release package yet.
 - **Not yet:** Intel Macs, and other architectures.
 
 ## Changing this policy
