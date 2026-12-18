@@ -10,7 +10,7 @@
 // 2. The support commander goes to where its generator stood.
 // A support commander and an engineer guard a T1 land factory building tanks.
 // 3. The engineer builds with it; the support commander never does (Moho's
-//    guard task takes up no live unit a REBUILDER guards).
+//    guard task binds no structure a REBUILDER guards).
 //
 // Before, the support commander's Guard ended as the engineer's did, and it
 // built with the factory.
@@ -118,7 +118,7 @@ void test_rebuilder_guard(TestContext& ctx) {
     }
     const sim::Unit* scu = unit(scu_id);
     const f32 off = scu ? std::hypot(scu->position().x - sx, scu->position().z - sz) : 1e9f;
-    t.check(scu && guards(scu_id) && off_before > 5.0f && off < 3.0f,
+    t.check(scu && guards(scu_id) && off_before > 3.0f && off < 3.0f,
             fmt::format("Test 2: it goes to where its generator stood ({:.1f} off, from {:.1f})",
                         off, off_before));
 

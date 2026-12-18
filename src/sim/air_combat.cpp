@@ -498,12 +498,18 @@ bool flies_winged_on_guard(const Unit& unit) {
         return false;
     // UNITSTATE_Guarding lasts the guard task's life; an attack it breaks
     // off for is its own order here, at the head of the queue.
-    const auto& queue = unit.command_queue();
-    if (!unit.guarding() || queue.front().type != CommandType::Guard) {
+    if (!unit.guarding()) {
         return false;
     }
-    return !unit.is_building() && !unit.is_repairing() && !unit.has_unit_state("Ferrying") &&
-           !unit.has_unit_state("Attacking");
+    const UnitCommand& head = unit.command_queue().front();
+    const bool helps = head.from_guard && head.type == CommandType::Repair;
+    // The walk to its work is a move task's, which makes it Moving.
+    if (head.type != CommandType::Guard &&
+        !(helps && !(head.approached && unit.navigator().is_moving()))) {
+        return false;
+    }
+    return !unit.is_building() && !unit.is_repairing() && !unit.has_silo_assist() &&
+           !unit.has_unit_state("Ferrying") && !unit.has_unit_state("Attacking");
 }
 
 void fly_winged_to(Unit& unit, const Vector3& goal, SimState& sim, const map::Terrain* terrain,

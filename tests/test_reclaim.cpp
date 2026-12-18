@@ -1,5 +1,6 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "blueprints/footprint.hpp"
 #include "lua/lua_state.hpp"
@@ -12,6 +13,7 @@
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
+#include "support/target_bones.hpp"
 #include "support/tick_until.hpp"
 
 extern "C" {
@@ -227,11 +229,17 @@ TEST_CASE("A reclaimed unit wears down for nothing, then its wreck is reclaimed"
 
 TEST_CASE("A guard helps wear a reclaimed unit down and leaves the finish to the reclaimer",
           "[reclaim][guard]") {
+    const bool rebuilder = GENERATE(false, true);
+    CAPTURE(rebuilder);
     ReclaimSim w;
     Unit* eng = w.engineer(10.0f);
     Unit* helper = w.engineer(12.0f);
     eng->add_category("ENGINEER");
+    eng->set_motion_type("RULEUMT_Land");
     helper->add_category("ENGINEER");
+    if (rebuilder) {
+        helper->add_category("REBUILDER");
+    }
     const EntityId target_id = w.target->entity_id();
     eng->push_command(order(CommandType::Reclaim, target_id), true);
     helper->push_command(order(CommandType::Guard, eng->entity_id()), true);
@@ -246,6 +254,36 @@ TEST_CASE("A guard helps wear a reclaimed unit down and leaves the finish to the
     CHECK(ticks < 5);
     CHECK(w.log() == "reclaimed,wreck 0");
     CHECK(eng->reclaim_target_id() == w.wreck->entity_id());
+}
+
+TEST_CASE("A guard picks a target point on the unit its ward reclaims as it takes up the work, "
+          "none on a prop",
+          "[reclaim][guard][targetpoints]") {
+    const std::string work = GENERATE("unit", "unit without target bones", "prop");
+    CAPTURE(work);
+    const osc::sim::BoneData bones = osc::test::two_target_bones();
+    ReclaimSim w;
+    w.run("function Reclaimer:GetReclaimCosts(target) return 10, 100, 50 end");
+    w.sim.random().set_mt19937(true);
+    w.sim.random().seed(1);
+    if (work == "unit") {
+        w.target->set_bone_data(&bones);
+    }
+    Unit* eng = w.engineer(10.0f);
+    Unit* helper = w.engineer(12.0f);
+    eng->add_category("ENGINEER");
+    helper->add_category("ENGINEER");
+    const EntityId target_id = work == "prop" ? w.wreck->entity_id() : w.target->entity_id();
+    eng->push_command(order(CommandType::Reclaim, target_id), true);
+    helper->push_command(order(CommandType::Guard, eng->entity_id()), true);
+    tick_until([&] { w.sim.tick(); }, "the guard takes up the work", 10,
+               [&] { return helper->reclaim_target_id() == target_id; });
+    const osc::u64 picks = work == "unit" ? 1 : 0;
+    CHECK(w.sim.random().words_drawn() == picks);
+    for (int t = 0; t < 5; ++t) {
+        w.sim.tick();
+    }
+    CHECK(w.sim.random().words_drawn() == picks);
 }
 
 TEST_CASE("A prop's reclaim takes it down from the second tick after it starts", "[reclaim]") {
