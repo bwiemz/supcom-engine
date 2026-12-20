@@ -1911,9 +1911,14 @@ public:
     Vector3 air_target(const Vector3& goal, const map::Terrain* terrain) const;
     /// Moho's CAiPathNavigator::RequestPath; an aircraft flies to
     /// air_target(goal), or with `chase` to `goal` itself, a mobile unit
-    /// followed (CAiNavigatorAir::SetDestUnit).
+    /// followed (CAiNavigatorAir::SetDestUnit). `anew`: Navigator::set_goal's.
     void set_path_goal(const Vector3& goal, const SimContext& ctx, bool chase = false,
-                       const OccupancyRect* square = nullptr);
+                       const OccupancyRect* square = nullptr, bool anew = false);
+    /// A task's SetGoal (NewMoveTask's among them).
+    void set_task_goal(const Vector3& goal, const SimContext& ctx,
+                       const OccupancyRect* square = nullptr) {
+        set_path_goal(goal, ctx, false, square, true);
+    }
     /// A goal Moho's SIM_TryToBuild hands its navigator, sending it off a
     /// build site (build_site_units.cpp): it walks there on no order, for as
     /// long as its navigator keeps that goal.

@@ -38,10 +38,11 @@ public:
 
     /// Set goal with A* pathfinding (preferred). With Moho pathing, `square` is the goal itself,
     /// the cells the move ends on (an attack task's SetWeaponGoal), and `pos` stands in for it
-    /// elsewhere.
+    /// elsewhere. `anew`: a task's CAiNavigatorLand::SetGoal, which searches again for the goal
+    /// it has while it steers; otherwise an order asking again for its goal, which is kept.
     void set_goal(const Vector3& pos, const map::Pathfinder* pathfinder, const Vector3& current_pos,
                   const std::string& layer, f32 draft = 0, bool amphibious = false,
-                  const OccupancyRect* square = nullptr);
+                  const OccupancyRect* square = nullptr, bool anew = false);
 
     /// Set goal with straight-line movement (legacy/fallback).
     void set_goal(const Vector3& pos);
@@ -340,6 +341,8 @@ private:
     bool gear_fresh_ = true;        ///< waypoint its gear was chosen for
     bool moho_pending_ = false;     ///< a goal set, taken up by the next navigate()
     bool moho_active_ = false;      ///< following moho_
+    bool moho_steering_ = false;    ///< mStatus Steering, else Thinking
+    bool moho_regoal_ = false;      ///< a task's SetGoal heard while it steers
     bool has_spline_ = false;       ///< Moho's mPath
     bool waypoint_refresh_ = false; ///< mNeedsWaypointRefresh
     bool steer_dest_set_ = false;
