@@ -1206,6 +1206,10 @@ public:
     /// Moho's build, repair, reclaim and capture tasks' OnEvent: the work a moved head order has
     /// under way ends, and a reclaim or capture runs OnAssignedFocusEntity for its new target.
     void end_moved_work(const UnitCommand& cmd, lua_State* L, EntityRegistry& registry);
+    /// A walk whose task hears `cmd` moved and takes its new place as its navigator's goal
+    /// (CUnitMoveTask::OnEvent, CUnitPatrolTask::OnEvent).
+    bool walks_for(const UnitCommand& cmd, const EntityRegistry& registry) const;
+    void walk_to_moved(UnitCommand& cmd, SimContext& ctx);
     /// The tasks of orders no longer at the head end (Moho's task destructors).
     void end_gone_orders(SimContext& ctx);
     std::vector<UnitCommand*> commands_with_id(u32 id) {
@@ -2937,6 +2941,8 @@ private:
     /// `dest` moved to a place the unit fits that no unit stands on or has
     /// reserved, which the order then reserves.
     void settle_factory_move(UnitCommand& cmd, Vector3 dest, SimContext& ctx);
+    Vector3 move_goal(UnitCommand& cmd, SimContext& ctx);
+    bool guard_walks_up(const UnitCommand& cmd, const Unit& ward) const;
     /// Moho's move task's goal for an aircraft's move onto the land layer
     /// (ShouldRecentreOnGoalCell): `goal`'s cell centre, settled as a factory
     /// move's and reserved for the order until end_land_goal.
