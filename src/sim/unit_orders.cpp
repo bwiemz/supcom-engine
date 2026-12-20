@@ -1142,19 +1142,7 @@ OrderStep Unit::order_move(UnitCommand& cmd, SimContext& ctx) {
         abort_move();
         return OrderStep::Next;
     }
-    // A settled goal whose order was moved (Moho's move task hears the
-    // command's event): its new cell's centre, settled again.
-    if (cmd.goal_prepared &&
-        (cmd.target_pos.x != cmd.prepared_for.x || cmd.target_pos.z != cmd.prepared_for.z)) {
-        const OccupancyRect cell = footprint_rect(footprint(), cmd.target_pos.x, cmd.target_pos.z);
-        Vector3 centre{static_cast<f32>(cell.x0 + cell.x1) * 0.5f, cmd.target_pos.y,
-                       static_cast<f32>(cell.z0 + cell.z1) * 0.5f};
-        if (ctx.terrain) {
-            centre.y = ctx.terrain->get_terrain_height(centre.x, centre.z);
-        }
-        settle_factory_move(cmd, centre, ctx);
-    }
-    const Vector3& goal = cmd.goal_prepared ? cmd.prepared_goal : cmd.target_pos;
+    const Vector3 goal = move_goal(cmd, ctx);
     if ((!navigator_.is_moving() && !navigator_.ended()) || navigator_.goal().x != goal.x ||
         navigator_.goal().z != goal.z) {
         set_path_goal(goal, ctx);
@@ -1170,6 +1158,53 @@ OrderStep Unit::order_move(UnitCommand& cmd, SimContext& ctx) {
         return OrderStep::Next;
     }
     return OrderStep::Hold; // Still moving
+}
+
+Vector3 Unit::move_goal(UnitCommand& cmd, SimContext& ctx) {
+    // A settled goal whose order was moved (Moho's move task hears the
+    // command's event): its new cell's centre, settled again.
+    if (cmd.goal_prepared &&
+        (cmd.target_pos.x != cmd.prepared_for.x || cmd.target_pos.z != cmd.prepared_for.z)) {
+        const OccupancyRect cell = footprint_rect(footprint(), cmd.target_pos.x, cmd.target_pos.z);
+        Vector3 centre{static_cast<f32>(cell.x0 + cell.x1) * 0.5f, cmd.target_pos.y,
+                       static_cast<f32>(cell.z0 + cell.z1) * 0.5f};
+        if (ctx.terrain) {
+            centre.y = ctx.terrain->get_terrain_height(centre.x, centre.z);
+        }
+        settle_factory_move(cmd, centre, ctx);
+    }
+    return cmd.goal_prepared ? cmd.prepared_goal : cmd.target_pos;
+}
+
+bool Unit::walks_for(const UnitCommand& cmd, const EntityRegistry& registry) const {
+    if (command_queue_.empty() || &command_queue_.front() != &cmd || !cmd.begun || !is_mobile()) {
+        return false;
+    }
+    switch (cmd.type) {
+    case CommandType::Move: return true;
+    case CommandType::Patrol:
+    case CommandType::AggressiveMove: return cmd.patrol_moving;
+    case CommandType::Sacrifice: return cmd.approached && !cmd.started && navigator_.busy();
+    case CommandType::Guard: {
+        const Entity* ward = cmd.target_id ? registry.find(cmd.target_id) : nullptr;
+        return ward && !ward->destroyed() && ward->is_unit() && cmd.goal_prepared &&
+               navigator_.busy() && guard_walks_up(cmd, static_cast<const Unit&>(*ward));
+    }
+    default: return walks_to_work(cmd);
+    }
+}
+
+void Unit::walk_to_moved(UnitCommand& cmd, SimContext& ctx) {
+    if (cmd.type == CommandType::Move) {
+        set_path_goal(move_goal(cmd, ctx), ctx);
+        return;
+    }
+    Vector3 to = cmd.target_pos;
+    if (const Entity* target = cmd.target_id ? ctx.registry.find(cmd.target_id) : nullptr) {
+        to = target->is_unit() ? static_cast<const Unit*>(target)->target_point(cmd.target_point)
+                               : target->position();
+    }
+    set_path_goal(to, ctx);
 }
 
 namespace {
@@ -2785,6 +2820,13 @@ bool Unit::guard_sleeps(const Unit* guarded) const {
     return !guarded->has_category(kEngineer) && !guarded->has_category(kFactory);
 }
 
+bool Unit::guard_walks_up(const UnitCommand& cmd, const Unit& ward) const {
+    static const CategoryName kEngineer{"ENGINEER"};
+    static const CategoryName kFactory{"FACTORY"};
+    return !cmd.guard_prepared && !guard_sleeps(&ward) && ward.has_category(kFactory) &&
+           !ward.has_category(kEngineer);
+}
+
 bool Unit::guard_reacts(const Unit* guarded) const {
     // A factory guarding a factory assists before it would ever look.
     return guard_sleeps(guarded) && scan_weapon() != nullptr;
@@ -2965,7 +3007,6 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
     // tools/moho_probes `rebuild`).
     static const CategoryName kRebuilder{"REBUILDER"};
     static const CategoryName kFactory{"FACTORY"};
-    static const CategoryName kEngineer{"ENGINEER"};
     static const CategoryName kReclaim{"RECLAIM"};
     const bool rebuilder = has_category(kRebuilder);
     auto* target = registry.find(cmd.target_id);
@@ -3039,8 +3080,7 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
 
     // Moho's guard task of an engineer guarding a factory starts Preparing:
     // it walks up to the factory, then waits a tick before it hands out.
-    if (!cmd.guard_prepared && !guard_sleeps(target_unit) && target_unit->has_category(kFactory) &&
-        !target_unit->has_category(kEngineer)) {
+    if (guard_walks_up(cmd, *target_unit)) {
         if (effective_speed() <= 0 || (flies_winged_on_guard(*this) && ctx.sim)) {
             cmd.guard_prepared = true;
         } else {

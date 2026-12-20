@@ -288,7 +288,9 @@ void set_command_target(SimState& sim, lua_State* L, const SimCallbackEntry& cb)
     }
     std::vector<SimState::CommandToRetarget> orders;
     std::vector<std::pair<Unit*, UnitCommand*>> heads;
-    for (const auto& [u, c] : orders_with_id(sim, static_cast<u32>(*command))) {
+    std::vector<std::pair<Unit*, UnitCommand*>> walks;
+    const auto id = static_cast<u32>(*command);
+    for (const auto& [u, c] : orders_with_id(sim, id)) {
         if (c->from_patrol || c->from_guard) {
             continue;
         }
@@ -296,6 +298,9 @@ void set_command_target(SimState& sim, lua_State* L, const SimCallbackEntry& cb)
         orders.push_back({u, c, front});
         if (front) {
             heads.emplace_back(u, c);
+        }
+        if (u->walks_for(*c, sim.entity_registry())) {
+            walks.emplace_back(u, c);
         }
     }
     std::optional<std::pair<f32, f32>> footprint;
@@ -311,6 +316,14 @@ void set_command_target(SimState& sim, lua_State* L, const SimCallbackEntry& cb)
                 u->wake_orders();
             }
             u->end_moved_work(*c, L, sim.entity_registry());
+        }
+    }
+    SimContext ctx = sim.sim_context();
+    ctx.L = L;
+    for (const auto& [u, c] : walks) {
+        if (!u->destroyed() && !u->command_queue().empty() && &u->command_queue().front() == c &&
+            c->command_id == id) {
+            u->walk_to_moved(*c, ctx);
         }
     }
 }

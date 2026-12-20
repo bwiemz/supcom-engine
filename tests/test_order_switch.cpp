@@ -28,6 +28,7 @@ extern "C" {
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 using osc::f32;
@@ -87,6 +88,18 @@ struct World {
                  " Footprint = {SizeX = 2, SizeZ = 2},"
                  " Economy = {BuildTime = 10, BuildCostEnergy = 1, BuildCostMass = 1},"
                  " Physics = {MotionType = 'RULEUMT_None'}}",
+                 "{BlueprintId = 'helper', Categories = {'LAND', 'MOBILE', 'ENGINEER', 'RECLAIM',"
+                 " 'REPAIR'}, Defense = {MaxHealth = 100}, SizeX = 0.6, SizeY = 0.5, SizeZ = 0.6,"
+                 " Footprint = {SizeX = 1, SizeZ = 1},"
+                 " General = {CommandCaps = {RULEUCC_Guard = true, RULEUCC_Sacrifice = true}},"
+                 " Economy = {BuildRate = 10, MaxBuildDistance = 5, BuildableCategory = {'pgen'}},"
+                 " Physics = {MotionType = 'RULEUMT_Land', MaxSpeed = 2, MaxAcceleration = 2,"
+                 "  MaxBrake = 2, TurnRate = 180, TurnRadius = 0}}",
+                 "{BlueprintId = 'yard', Categories = {'FACTORY', 'STRUCTURE'},"
+                 " Defense = {MaxHealth = 100}, SizeX = 4.2, SizeY = 0.6, SizeZ = 4.4,"
+                 " Footprint = {SizeX = 5, SizeZ = 5},"
+                 " Physics = {MotionType = 'RULEUMT_None', SkirtOffsetX = -1.5,"
+                 "  SkirtOffsetZ = -1.5, SkirtSizeX = 8, SkirtSizeZ = 8}}",
              }) {
             REQUIRE(state.do_string(std::string("return ") + bp).ok());
             store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
@@ -102,7 +115,7 @@ struct World {
                     .ok());
         lua_pushstring(L, "__osc_unit_script_classes");
         lua_newtable(L);
-        for (const char* id : {"walker", "builder", "pgen"}) {
+        for (const char* id : {"walker", "builder", "pgen", "helper", "yard"}) {
             lua_pushstring(L, id);
             lua_getglobal(L, "Plain");
             lua_rawset(L, -3);
@@ -181,6 +194,21 @@ std::vector<f32> steps(World& w, const Unit& u, int n) {
         out.push_back(w.step(u));
     }
     return out;
+}
+
+void move_order(World& w, const Unit& u, u32 command, f32 x, f32 z, EntityId target = {}) {
+    osc::sim::SimCallbackEntry cb;
+    cb.func_name = osc::sim::kSetCommandTargetCallback;
+    cb.args["Command"] = static_cast<double>(command);
+    if (target) {
+        cb.args["Target"] = static_cast<double>(target.key());
+    } else {
+        cb.args["X"] = static_cast<double>(x);
+        cb.args["Y"] = 0.0;
+        cb.args["Z"] = static_cast<double>(z);
+    }
+    cb.unit_ids = {u.entity_id()};
+    w.sim.submit_callback(cb);
 }
 
 std::string shown(const std::vector<f32>& s) {
@@ -483,4 +511,100 @@ TEST_CASE("A build under way moved elsewhere ends where it stands, its unit left
         CHECK_FALSE(building());
     }
     CHECK(static_cast<const Unit*>(w.sim.entity_registry().find(left))->is_being_built());
+}
+
+TEST_CASE("A unit on its way for an order moved elsewhere drops its path in the tick of the "
+          "edit, its navigator thinking from where it stands: on a move, a patrol leg, an "
+          "attack-move, a walk up to the factory it guards or to what it sacrifices to",
+          "[order-switch]") {
+    struct Case {
+        const char* what;
+        CommandType type;
+        const char* target;
+    };
+    const Case c = GENERATE(Case{"a move", CommandType::Move, nullptr},
+                            Case{"a patrol leg", CommandType::Patrol, nullptr},
+                            Case{"an attack-move", CommandType::AggressiveMove, nullptr},
+                            Case{"a guard of a factory", CommandType::Guard, "yard"},
+                            Case{"a sacrifice", CommandType::Sacrifice, "walker"});
+    CAPTURE(c.what);
+    World w;
+    Unit& b = *w.make("helper", 20.5f, 60.5f);
+    EntityId next;
+    if (c.target) {
+        Unit* to = w.make(c.target, 110.5f, 60.5f);
+        Unit* other = w.make(c.target, 40.5f, 110.5f);
+        if (c.type == CommandType::Sacrifice) {
+            to->set_health(50.0f);
+            other->set_health(50.0f);
+        }
+        next = other->entity_id();
+        w.issue(b, c.type, 110.5f, 60.5f, true, to->entity_id());
+    } else {
+        w.issue(b, c.type, 110.5f, 60.5f, true);
+    }
+    REQUIRE(w.cruise(b) > 0.19f);
+    REQUIRE(b.navigator().waypoint());
+    REQUIRE(b.navigator().waypoint()->x > b.position().x + 2.0f);
+    move_order(w, b, b.command_queue().front().command_id, 40.5f, 110.5f, next);
+    w.sim.tick();
+    const osc::sim::Vector3* heading = b.navigator().waypoint();
+    REQUIRE(heading);
+    INFO("at " << b.position().x << "," << b.position().z << ", heading for " << heading->x << ","
+               << heading->z);
+    CHECK(std::abs(heading->x - b.position().x) <= 0.5f);
+    CHECK(std::abs(heading->z - b.position().z) <= 0.5f);
+    osc::test::tick_until([&] { w.sim.tick(); }, "it heads for the new place", 3,
+                          [&] {
+                              heading = b.navigator().waypoint();
+                              return heading && heading->z > b.position().z + 1.0f;
+                          });
+}
+
+TEST_CASE("A unit whose walk to its work is moved in the tick it reaches the old place brakes a "
+          "node a tick along its spline, not stopping there",
+          "[order-switch]") {
+    struct Case {
+        const char* what;
+        CommandType type;
+    };
+    const Case c = GENERATE(Case{"a build", CommandType::BuildMobile},
+                            Case{"a reclaim", CommandType::Reclaim});
+    CAPTURE(c.what);
+    const auto start = [&](World& w) {
+        Unit& b = *w.make("helper", 20.5f, 60.5f);
+        EntityId target;
+        EntityId next;
+        if (c.type == CommandType::Reclaim) {
+            target = w.tree(40.0f, 60.0f)->entity_id();
+            next = w.tree(40.0f, 100.0f)->entity_id();
+        }
+        w.issue(b, c.type, 40.0f, 60.0f, true, target);
+        return std::pair<Unit*, EntityId>{&b, next};
+    };
+    int arrives = 0;
+    {
+        World w;
+        Unit& b = *start(w).first;
+        w.sim.tick();
+        REQUIRE(b.navigator().busy());
+        while (b.navigator().busy() && arrives < 400) {
+            w.sim.tick();
+            ++arrives;
+        }
+        REQUIRE(arrives < 400);
+    }
+    World w;
+    const auto [b, next] = start(w);
+    for (int t = 1; t < arrives; ++t) {
+        w.sim.tick();
+    }
+    const f32 before = w.step(*b);
+    REQUIRE(before > 0.1f);
+    REQUIRE(b->navigator().busy());
+    move_order(w, *b, b->command_queue().front().command_id, 40.0f, 100.0f, next);
+    const std::vector<f32> s = steps(w, *b, 2);
+    INFO(before << " then " << shown(s));
+    CHECK(std::abs(s[0] - (before - 0.02f)) < 1e-3f);
+    CHECK(std::abs(s[1] - (before - 0.04f)) < 1e-3f);
 }
