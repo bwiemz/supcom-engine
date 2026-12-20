@@ -112,23 +112,18 @@ static int proj_GetLauncher(lua_State* L) {
 static int proj_GetCurrentSpeed(lua_State* L) {
     auto* p = check_projectile(L);
     if (!p) { lua_pushnumber(L, 0); return 1; }
-    f32 speed = std::sqrt(p->velocity.x * p->velocity.x +
-                          p->velocity.y * p->velocity.y +
-                          p->velocity.z * p->velocity.z);
-    lua_pushnumber(L, speed);
+    const sim::Vector3 v = p->frame_velocity();
+    lua_pushnumber(L, std::sqrt((v.z * v.z + v.y * v.y) + v.x * v.x));
     return 1;
 }
 
-// GetVelocity(): its velocity per tick, as Moho's gives it -- SetVelocity
-// takes it per second. Retail's scripts rely on the scale: the Miasma shell
-// multiplies by 10 for its speed, and the split tactical missiles add a
-// spread of about 1 to it.
+// GetVelocity(): Moho's Entity::GetVelocity, per tick (SetVelocity takes it per second).
 static int proj_GetVelocity(lua_State* L) {
     auto* p = check_projectile(L);
-    const sim::Vector3 v = p ? p->velocity : sim::Vector3{};
-    lua_pushnumber(L, v.x * 0.1f);
-    lua_pushnumber(L, v.y * 0.1f);
-    lua_pushnumber(L, v.z * 0.1f);
+    const sim::Vector3 v = p ? p->frame_velocity() : sim::Vector3{};
+    lua_pushnumber(L, v.x);
+    lua_pushnumber(L, v.y);
+    lua_pushnumber(L, v.z);
     return 3;
 }
 

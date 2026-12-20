@@ -9,6 +9,7 @@
 #include "sim/entity_registry.hpp"
 #include "sim/flight_math.hpp"
 #include "sim/lua_sim.hpp"
+#include "sim/pose.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 #include "sim/weapon.hpp"
@@ -45,6 +46,11 @@ Quaternion spun(const Quaternion& o, const Quaternion& s) {
             s.y * o.w + s.x * o.z + o.y * s.w - s.z * o.x,
             s.z * o.w + s.y * o.x + o.z * s.w - s.x * o.y,
             s.w * o.w - s.x * o.x - s.y * o.y - s.z * o.z};
+}
+
+/// FAF's patch reads the exe's constant by 0.01, a bit above 0.01f.
+f32 sweep_beyond(const EntityRegistry& registry) {
+    return registry.faf_exe() ? std::bit_cast<f32>(0x3C23D70Bu) : 0.1f;
 }
 
 /// The water's height, or Moho's -10000 on a map without
@@ -381,16 +387,14 @@ bool Projectile::speculate_step(f64 dt, u32 tick, const EntityRegistry& registry
     }
 
     if (!out.has_water_crossing && collide_entity) {
-        const f32 kSweepBeyond = registry.faf_exe() ? 0.01f : 0.1f;
-        const f32 kSweepLength = 1.0f + 2.0f * kSweepBeyond;
+        const f32 kSweepBeyond = sweep_beyond(registry);
         const Vector3 d{pos.x - from.x, pos.y - from.y, pos.z - from.z};
         const Vector3 start{from.x - d.x * kSweepBeyond, from.y - d.y * kSweepBeyond,
                             from.z - d.z * kSweepBeyond};
         const Vector3 end{pos.x + d.x * kSweepBeyond, pos.y + d.y * kSweepBeyond,
                           pos.z + d.z * kSweepBeyond};
-        out.sweep_start = start;
-        out.sweep_end = end;
-        out.sweep_length = kSweepLength;
+        const f32 moved = segment3(from, pos).extent * 2.0f;
+        out.moved = moved;
 
         const f32 seg_min_x = std::min(start.x, end.x);
         const f32 seg_max_x = std::max(start.x, end.x);
@@ -431,11 +435,11 @@ bool Projectile::speculate_step(f64 dt, u32 tick, const EntityRegistry& registry
                                      seg_max_z)) {
                 return;
             }
-            const auto t =
-                segment_enters(e->collision_shape(), e->position(), e->orientation(), start, end);
-            if (t && *t * kSweepLength < out.surface_t) {
+            const auto contact =
+                line_contact(e->collision_shape(), e->position(), e->orientation(), start, end);
+            if (contact && (out.surface_t > 1.0f || out.surface_t * moved > contact->distance)) {
                 if (out.hit_count < ProjectileSpeculativeStep::kMaxInlineHits) {
-                    out.hits[out.hit_count++] = {*t, id};
+                    out.hits[out.hit_count++] = {contact->distance, id, contact->at};
                 } else {
                     out.hits_overflowed = true;
                 }
@@ -540,6 +544,7 @@ void Projectile::update(f64 dt, EntityRegistry& registry, lua_State* L, const ma
             angular_velocity = spec->next_angular_velocity;
             set_position(pos);
             set_orientation(spec->next_facing);
+            set_pending_velocity_scale(1.0f);
             if (scale_velocity.x != 0 || scale_velocity.y != 0 || scale_velocity.z != 0) {
                 const auto grown = [dt](f32 s, f32 v) {
                     return std::max(0.0f, s + v * static_cast<f32>(dt));
@@ -553,14 +558,13 @@ void Projectile::update(f64 dt, EntityRegistry& registry, lua_State* L, const ma
                 impact = collide(from, registry, L, terrain, line_grid);
             } else {
                 for (u8 i = 0; i < spec->hit_count; ++i) {
-                    const auto [t, id] = spec->hits[i];
-                    Entity* e = registry.find(id);
+                    const ProjectileLineHit& hit = spec->hits[i];
+                    Entity* e = registry.find(hit.id);
                     if (!e || e->destroyed()) continue;
                     if (!collision_allowed(L, registry, *e)) continue;
-                    e = registry.find(id);
+                    e = registry.find(hit.id);
                     if (!e || e->destroyed()) continue;
-                    impact = PathImpact{lerp_vec3(spec->sweep_start, spec->sweep_end, t),
-                                        t * spec->sweep_length, e, nullptr};
+                    impact = PathImpact{hit.at, hit.distance / spec->moved, e, nullptr};
                     break;
                 }
                 if (destroyed() || !in_registry()) return;
@@ -669,6 +673,7 @@ void Projectile::update(f64 dt, EntityRegistry& registry, lua_State* L, const ma
         pos.y = terrain->water_elevation() - 0.01f;
     set_position(pos);
     set_orientation(facing);
+    set_pending_velocity_scale(1.0f);
 
     // SetScaleVelocity: an effect that grows or shrinks as it flies.
     if (scale_velocity.x != 0 || scale_velocity.y != 0 || scale_velocity.z != 0) {
@@ -898,8 +903,7 @@ std::optional<Projectile::PathImpact> Projectile::collide(const Vector3& from,
     // Steam's exe 0x6A434E): a shot passes rocks, trees and wrecks unasked, and only a blast's
     // DamageArea reaches them.
     if (collide_entity) {
-        const f32 kSweepBeyond = registry.faf_exe() ? 0.01f : 0.1f;
-        const f32 kSweepLength = 1.0f + 2.0f * kSweepBeyond;
+        const f32 kSweepBeyond = sweep_beyond(registry);
         const Vector3 d{to.x - from.x, to.y - from.y, to.z - from.z};
         const Vector3 start{from.x - d.x * kSweepBeyond, from.y - d.y * kSweepBeyond,
                             from.z - d.z * kSweepBeyond};
@@ -934,9 +938,10 @@ std::optional<Projectile::PathImpact> Projectile::collide(const Vector3& from,
         // `hits` spans Lua `OnCollisionCheck` callbacks below, so keep it on the
         // stack (small-buffer fast path) with a local overflow vector for safety.
         constexpr size_t kInlineHits = 16;
-        std::array<std::pair<f32, EntityId>, kInlineHits> inline_hits;
+        std::array<ProjectileLineHit, kInlineHits> inline_hits;
         size_t inline_count = 0;
-        std::vector<std::pair<f32, EntityId>> overflow_hits;
+        std::vector<ProjectileLineHit> overflow_hits;
+        const f32 moved = segment3(from, to).extent * 2.0f;
 
         const auto test_candidate = [&](const Entity* e) {
             if (!e || e->destroyed()) return;
@@ -954,18 +959,19 @@ std::optional<Projectile::PathImpact> Projectile::collide(const Vector3& from,
                                      seg_max_z)) {
                 return;
             }
-            const auto t =
-                segment_enters(e->collision_shape(), e->position(), e->orientation(), start, end);
-            if (t && *t * kSweepLength < surface_t) {
+            const auto contact =
+                line_contact(e->collision_shape(), e->position(), e->orientation(), start, end);
+            if (contact && (surface_t > 1.0f || surface_t * moved > contact->distance)) {
+                const ProjectileLineHit hit{contact->distance, id, contact->at};
                 if (overflow_hits.empty() && inline_count < kInlineHits) {
-                    inline_hits[inline_count++] = {*t, id};
+                    inline_hits[inline_count++] = hit;
                 } else {
                     if (overflow_hits.empty()) {
                         overflow_hits.reserve(kInlineHits * 2);
                         overflow_hits.assign(inline_hits.begin(),
                                              inline_hits.begin() + inline_count);
                     }
-                    overflow_hits.emplace_back(*t, id);
+                    overflow_hits.push_back(hit);
                 }
             }
         };
@@ -993,13 +999,13 @@ std::optional<Projectile::PathImpact> Projectile::collide(const Vector3& from,
             std::sort(hit_begin, hit_begin + hit_count);
         }
         for (size_t i = 0; i < hit_count; ++i) {
-            const auto [t, id] = hit_begin[i];
-            Entity* e = registry.find(id);
+            const ProjectileLineHit hit = hit_begin[i];
+            Entity* e = registry.find(hit.id);
             if (!e || e->destroyed()) continue;
             if (!collision_allowed(L, registry, *e)) continue;
-            e = registry.find(id);
+            e = registry.find(hit.id);
             if (!e || e->destroyed()) continue;
-            return PathImpact{lerp_vec3(start, end, t), t * kSweepLength, e, nullptr};
+            return PathImpact{hit.at, hit.distance / moved, e, nullptr};
         }
     }
 
@@ -1052,6 +1058,7 @@ void Projectile::record_impact(const Vector3& at, f32 interpolation, const Entit
     // Moho's MotionTick: a hit of the ground (IMPACT_Terrain) counts, and one within its bounce
     // limit is no impact. Its velocity, damped, is reflected about the ground's normal there,
     // taken up next step, and it is set a twentieth of a unit back along the way it came.
+    f32 turn = interpolation;
     if (kind == "Terrain" && terrain && ground_hits++ < bounce_limit) {
         const Vector3 n = ground_normal(*terrain, at.x, at.z);
         const Vector3 d{velocity.x * bounce_damping, velocity.y * bounce_damping,
@@ -1061,14 +1068,46 @@ void Projectile::record_impact(const Vector3& at, f32 interpolation, const Entit
         bounce_pending = true;
         Vector3 back{-velocity.x, -velocity.y, -velocity.z};
         const f32 length = std::sqrt(back.x * back.x + back.y * back.y + back.z * back.z);
-        if (length > 0.0f) back = {back.x / length, back.y / length, back.z / length};
-        else back = {};
+        if (length > 0.0f) {
+            const f32 inverse = 1.0f / length;
+            back = {back.x * inverse, back.y * inverse, back.z * inverse};
+        } else {
+            back = {};
+        }
         set_position({at.x + back.x * 0.05f, at.y + back.y * 0.05f, at.z + back.z * 0.05f});
-        return;
+        interpolation *= 0.95f;
+        turn = -1.0f;
+    } else {
+        impact_interpolation = interpolation;
+        impact_entity_id = hit ? hit->entity_id() : EntityId();
+        impact_kind = kind;
     }
-    impact_interpolation = interpolation;
-    impact_entity_id = hit ? hit->entity_id() : EntityId();
-    impact_kind = kind;
+    set_orientation(quat_lerp_moho(orientation(), pending_orientation(), turn));
+    set_pending_velocity_scale(interpolation > 0.001f ? 1.0f / interpolation : 1000.0f);
+}
+
+Vector3 Projectile::frame_velocity() const {
+    const Vector3& now = position();
+    const Vector3& was = last_position();
+    return {(now.x - was.x) * velocity_scale, (now.y - was.y) * velocity_scale,
+            (now.z - was.z) * velocity_scale};
+}
+
+void Projectile::set_pending_velocity_scale(f32 scale) {
+    pending_velocity_scale = scale;
+    if (std::bit_cast<u32>(scale) != std::bit_cast<u32>(velocity_scale)) {
+        mark_coord_dirty();
+    }
+}
+
+void Projectile::advance_coords() {
+    Entity::advance_coords();
+    velocity_scale = pending_velocity_scale;
+}
+
+bool Projectile::needs_coord_advance() const {
+    return Entity::needs_coord_advance() ||
+           std::bit_cast<u32>(velocity_scale) != std::bit_cast<u32>(pending_velocity_scale);
 }
 
 bool Projectile::collision_allowed(lua_State* L, EntityRegistry& registry, Entity& other) {

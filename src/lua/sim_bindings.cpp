@@ -1282,6 +1282,7 @@ static int l_Warp(lua_State* L) {
             facing = {q[0], q[1], q[2], q[3]};
         }
         entity->set_orientation(facing);
+        entity->reset_velocity_scale();
         if (entity->is_unit()) {
             static_cast<sim::Unit*>(entity)->warp(sim->terrain(), v, L);
         } else {

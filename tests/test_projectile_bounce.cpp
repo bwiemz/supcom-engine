@@ -13,6 +13,7 @@
 #include "sim/projectile.hpp"
 #include "sim/sim_random.hpp"
 
+#include <bit>
 #include <memory>
 #include <string>
 #include <vector>
@@ -97,6 +98,29 @@ TEST_CASE("A projectile bounces off the ground as often as its limit, then impac
     const auto* gone = reg.find(id);
     CHECK((!gone || gone->destroyed()));
     CHECK(p->ground_hits == 3);
+}
+
+TEST_CASE("A bounce leaves a spinning shell facing as its step began, as Moho's MotionTick",
+          "[projectile][bounce]") {
+    osc::map::Heightmap hm(64, 64, 1.0f / 128.0f, std::vector<osc::u16>(65 * 65, 1000));
+    const osc::map::Terrain terrain(std::move(hm), 0.0f, false);
+    EntityRegistry reg;
+    reg.init_spatial_grid(64, 64);
+    auto shot = std::make_unique<Projectile>();
+    shot->set_position({20.0f, 9.0f, 20.0f});
+    shot->velocity = {10.0f, -20.0f, 0.0f};
+    shot->angular_velocity = {0.0f, 0.0f, 3.0f};
+    shot->bounce_limit = 1;
+    auto* p = static_cast<Projectile*>(reg.find(reg.register_entity(std::move(shot))));
+    const osc::sim::Quaternion was = p->orientation();
+    p->update(0.1, reg, nullptr, &terrain, 1);
+    REQUIRE(p->bounce_pending);
+    const osc::sim::Quaternion kept = osc::sim::quat_normalized_moho(was);
+    const osc::sim::Quaternion got = p->pending_orientation();
+    CHECK(std::bit_cast<osc::u32>(got.x) == std::bit_cast<osc::u32>(kept.x));
+    CHECK(std::bit_cast<osc::u32>(got.y) == std::bit_cast<osc::u32>(kept.y));
+    CHECK(std::bit_cast<osc::u32>(got.z) == std::bit_cast<osc::u32>(kept.z));
+    CHECK(std::bit_cast<osc::u32>(got.w) == std::bit_cast<osc::u32>(kept.w));
 }
 
 TEST_CASE("A ground hit is a Terrain impact where it crosses the ground, though its step ends over "

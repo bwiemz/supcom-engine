@@ -898,10 +898,7 @@ void capture_world_impl(const SimState& sim, WorldSnapshot& out, i32 sight_army,
                 r.snap_serial = e.snap_serial();
                 if (e.is_projectile()) {
                     const auto& p = static_cast<const Projectile&>(e);
-                    if (p.impact_waiting())
-                        r.step_scale = p.impact_interpolation > 0.001f
-                                           ? 1.0f / p.impact_interpolation
-                                           : 1000.0f;
+                    r.step_scale = p.velocity_scale;
                     if (p.launch_tick != 0 && p.launch_tick == sim.tick_count()) {
                         r.launched = true;
                         r.launch_position = p.launch_position;

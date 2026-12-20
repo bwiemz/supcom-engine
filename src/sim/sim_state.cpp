@@ -4952,10 +4952,15 @@ void SimState::update_entities() {
                             const bool check_colliders = !cand.has_water_crossing &&
                                                          !cand.hits_overflowed &&
                                                          ((cand.inputs.flags & 32u) != 0);
+                            std::array<EntityId, ProjectileSpeculativeStep::kMaxInlineHits>
+                                hit_ids{};
+                            for (u8 h = 0; h < cand.hit_count; ++h) {
+                                hit_ids[h] = cand.hits[h].id;
+                            }
                             if (!line_grid->delta_affects_segment(
                                     cand.sweep_min.x, cand.sweep_max.x, cand.sweep_min.y,
                                     cand.sweep_max.y, cand.sweep_min.z, cand.sweep_max.z,
-                                    cand.hits.data(), cand.hit_count, cand.inputs.launcher_id,
+                                    hit_ids.data(), cand.hit_count, cand.inputs.launcher_id,
                                     cand.inputs.target_entity_id, check_colliders)) {
                                 proj_spec = &cand;
                                 proj_spec_delta_verified = true;

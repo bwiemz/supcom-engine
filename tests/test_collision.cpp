@@ -17,6 +17,7 @@
 #include "sim/line_collider_grid.hpp"
 #include "sim/lua_sim.hpp"
 #include "sim/manipulator.hpp"
+#include "sim/pose.hpp"
 #include "sim/projectile.hpp"
 #include "sim/projectile_script.hpp"
 #include "sim/prop.hpp"
@@ -171,52 +172,55 @@ TEST_CASE("a blueprint's footprint is its own, else its size rounded up", "[coll
     CHECK(footprint("fp_none") == std::pair<f32, f32>{0.0f, 0.0f});
 }
 
-TEST_CASE("a segment enters a box where it crosses its face", "[collision]") {
+TEST_CASE("a line meets a box where it crosses its face", "[collision]") {
     const auto s = box(1, 1, 1);
     const Quaternion level{};
-    const auto t = osc::sim::segment_enters(s, {0, 0, 0}, level, {-3, 0, 0}, {1, 0, 0});
-    REQUIRE(t);
-    CHECK(*t == Approx(0.5f)); // x = -1 of -3..1
-    CHECK_FALSE(osc::sim::segment_enters(s, {0, 0, 0}, level, {-3, 2, 0}, {3, 2, 0}));
-    CHECK_FALSE(osc::sim::segment_enters(s, {0, 0, 0}, level, {-3, 0, 0}, {-2, 0, 0}));
+    const auto hit = osc::sim::line_contact(s, {0, 0, 0}, level, {-3, 0, 0}, {1, 0, 0});
+    REQUIRE(hit);
+    CHECK(hit->at.x == Approx(-1.0f));
+    CHECK(hit->distance == Approx(2.0f));
+    CHECK_FALSE(osc::sim::line_contact(s, {0, 0, 0}, level, {-3, 2, 0}, {3, 2, 0}));
+    CHECK_FALSE(osc::sim::line_contact(s, {0, 0, 0}, level, {-3, 0, 0}, {-2, 0, 0}));
     // Starting inside, it is met where it starts if it leaves before its end, and not at all if
     // it stays in (Moho's CColPrimitive_Box::CollideLine: Wild Magic's segment-box test, not
     // solid).
-    CHECK(osc::sim::segment_enters(s, {0, 0, 0}, level, {0, 0, 0}, {3, 0, 0}) == 0.0f);
-    CHECK_FALSE(osc::sim::segment_enters(s, {0, 0, 0}, level, {-0.5f, 0, 0}, {0.5f, 0, 0}));
+    const auto inside = osc::sim::line_contact(s, {0, 0, 0}, level, {0, 0, 0}, {3, 0, 0});
+    REQUIRE(inside);
+    CHECK(inside->distance == 0.0f);
+    CHECK_FALSE(osc::sim::line_contact(s, {0, 0, 0}, level, {-0.5f, 0, 0}, {0.5f, 0, 0}));
 }
 
 TEST_CASE("a box turns with its entity", "[collision]") {
     // Long along its own z, turned 90 degrees: long along the world's x.
     const auto s = box(0.25f, 1, 3);
     const Quaternion turned = osc::sim::euler_to_quat(3.14159265f * 0.5f, 0, 0);
-    const auto along_x =
-        osc::sim::segment_enters(s, {0, 0, 0}, turned, {2.5f, 0, -5}, {2.5f, 0, 5});
-    const auto along_z =
-        osc::sim::segment_enters(s, {0, 0, 0}, turned, {-5, 0, 2.5f}, {5, 0, 2.5f});
+    const auto along_x = osc::sim::line_contact(s, {0, 0, 0}, turned, {2.5f, 0, -5}, {2.5f, 0, 5});
+    const auto along_z = osc::sim::line_contact(s, {0, 0, 0}, turned, {-5, 0, 2.5f}, {5, 0, 2.5f});
     CHECK(along_x);
     CHECK_FALSE(along_z);
 }
 
-TEST_CASE("a segment enters a sphere at its surface", "[collision]") {
+TEST_CASE("a line meets a sphere at its surface", "[collision]") {
     const auto s = sphere(2);
     const Quaternion level{};
-    const auto t = osc::sim::segment_enters(s, {10, 0, 0}, level, {0, 0, 0}, {10, 0, 0});
-    REQUIRE(t);
-    CHECK(*t == Approx(0.8f));
-    CHECK_FALSE(osc::sim::segment_enters(s, {10, 0, 0}, level, {0, 3, 0}, {20, 3, 0}));
-    // Through it, both ends outside: where it comes in (x = 8 of 0..20).
-    const auto through = osc::sim::segment_enters(s, {10, 0, 0}, level, {0, 0, 0}, {20, 0, 0});
+    const auto hit = osc::sim::line_contact(s, {10, 0, 0}, level, {0, 0, 0}, {10, 0, 0});
+    REQUIRE(hit);
+    CHECK(hit->at.x == Approx(8.0f));
+    CHECK(hit->distance == Approx(8.0f));
+    CHECK_FALSE(osc::sim::line_contact(s, {10, 0, 0}, level, {0, 3, 0}, {20, 3, 0}));
+    // Through it, both ends outside: where it comes in.
+    const auto through = osc::sim::line_contact(s, {10, 0, 0}, level, {0, 0, 0}, {20, 0, 0});
     REQUIRE(through);
-    CHECK(*through == Approx(0.4f));
-    // Starting inside, it is met where it leaves (x = 12 of 10..20), and not at all if it stays
-    // in (Moho's CColPrimitive_Sphere::CollideLine: Wild Magic's FindSegment3Sphere3).
-    const auto out = osc::sim::segment_enters(s, {10, 0, 0}, level, {10, 0, 0}, {20, 0, 0});
+    CHECK(through->distance == Approx(8.0f));
+    // Starting inside, it is met where it leaves, and not at all if it stays in (Moho's
+    // CColPrimitive_Sphere::CollideLine: Wild Magic's FindSegment3Sphere3).
+    const auto out = osc::sim::line_contact(s, {10, 0, 0}, level, {10, 0, 0}, {20, 0, 0});
     REQUIRE(out);
-    CHECK(*out == Approx(0.2f));
-    CHECK_FALSE(osc::sim::segment_enters(s, {10, 0, 0}, level, {9, 0, 0}, {11, 0, 0}));
+    CHECK(out->at.x == Approx(12.0f));
+    CHECK(out->distance == Approx(2.0f));
+    CHECK_FALSE(osc::sim::line_contact(s, {10, 0, 0}, level, {9, 0, 0}, {11, 0, 0}));
     // Heading away, outside it.
-    CHECK_FALSE(osc::sim::segment_enters(s, {10, 0, 0}, level, {13, 0, 0}, {20, 0, 0}));
+    CHECK_FALSE(osc::sim::line_contact(s, {10, 0, 0}, level, {13, 0, 0}, {20, 0, 0}));
 }
 
 TEST_CASE("a shape's world box: a sphere's radius, a box as it is turned", "[collision]") {
@@ -2165,7 +2169,7 @@ TEST_CASE("LineColliderGrid skips props, catches boundary grazes, and updates in
     CHECK(ids.empty());
 }
 
-TEST_CASE("LineColliderGrid matches brute-force segment_enters across sweeps", "[collision]") {
+TEST_CASE("LineColliderGrid matches brute-force line_contact across sweeps", "[collision]") {
     using osc::sim::LineColliderGrid;
     EntityRegistry reg;
     LineColliderGrid grid;
@@ -2250,8 +2254,8 @@ TEST_CASE("LineColliderGrid matches brute-force segment_enters across sweeps", "
         const Vector3 to{sw.x1, 0.0f, sw.z1};
         for (const EntityId id : all_units) {
             const osc::sim::Entity* e = reg.find(id);
-            if (osc::sim::segment_enters(e->collision_shape(), e->position(), e->orientation(),
-                                         from, to)) {
+            if (osc::sim::line_contact(e->collision_shape(), e->position(), e->orientation(), from,
+                                       to)) {
                 CHECK(std::binary_search(got_ids.begin(), got_ids.end(), id));
             }
         }
@@ -2351,4 +2355,247 @@ TEST_CASE("Zero-fallback 4x4 compute_unit_collision_hits matches 32x32 grid acro
     // Same-order unit short-circuits identically in fast & fallback paths.
     make_mover({100.3f, 0.0f, 100.3f}, box(1.0f, 1.0f, 1.0f), 42);
     assert_parity();
+}
+
+namespace {
+
+struct ScriptedShot {
+    osc::lua::LuaState lua;
+    osc::sim::SimState sim{lua.raw(), nullptr};
+    Projectile* shot = nullptr;
+
+    ScriptedShot(const Vector3& at, const Vector3& velocity) {
+        osc::lua::register_sim_bindings(lua, sim);
+        osc::lua::register_moho_bindings(lua, sim);
+        REQUIRE(lua.do_string("__blueprints = {shell = {Physics = {}}}").ok());
+        sim.entity_registry().init_spatial_grid(512, 512);
+        auto p = std::make_unique<Projectile>();
+        p->set_blueprint_id("shell");
+        p->set_position(at);
+        p->velocity = velocity;
+        const EntityId id = sim.entity_registry().register_entity(std::move(p));
+        shot = static_cast<Projectile*>(sim.entity_registry().find(id));
+        osc::sim::create_projectile_object(lua.raw(), *shot, false, true);
+        lua_setglobal(lua.raw(), "shot");
+        lua_settop(lua.raw(), 0);
+    }
+
+    void step(u32 tick, const osc::map::Terrain* terrain = nullptr) {
+        shot->update(0.1, sim.entity_registry(), lua.raw(), terrain, tick);
+        sim.entity_registry().advance_coords();
+    }
+
+    Vector3 velocity() {
+        run_lua(lua.raw(), "vx, vy, vz = moho.projectile_methods.GetVelocity(shot)");
+        return {static_cast<f32>(global_number(lua.raw(), "vx")),
+                static_cast<f32>(global_number(lua.raw(), "vy")),
+                static_cast<f32>(global_number(lua.raw(), "vz"))};
+    }
+
+    f32 speed() {
+        run_lua(lua.raw(), "speed = moho.projectile_methods.GetCurrentSpeed(shot)");
+        return static_cast<f32>(global_number(lua.raw(), "speed"));
+    }
+};
+
+} // namespace
+
+TEST_CASE("a shot's GetVelocity and GetCurrentSpeed are its move over its last tick, none as "
+          "it is made, as Moho's Entity::GetVelocity",
+          "[collision][impact]") {
+    ScriptedShot s({0, 1, 10}, {100, 0, 0});
+    const Vector3 made = s.velocity();
+    CHECK(made.x == 0.0f);
+    CHECK(made.y == 0.0f);
+    CHECK(made.z == 0.0f);
+    CHECK(s.speed() == 0.0f);
+    s.step(1);
+    const Vector3 flying = s.velocity();
+    CHECK(flying.x == 10.0f);
+    CHECK(flying.y == 0.0f);
+    CHECK(flying.z == 0.0f);
+    CHECK(s.speed() == 10.0f);
+}
+
+TEST_CASE("a shot's velocity on the tick it strikes is its move over the part of its step it "
+          "made, as Moho's",
+          "[collision][impact]") {
+    ScriptedShot s({0, 1, 10}, {100, 0, 0});
+    add_unit(s.sim.entity_registry(), {25, 0, 10}, box(1, 1, 1, 1));
+    s.step(1);
+    s.step(2);
+    s.step(3);
+    REQUIRE(s.shot->impact_waiting());
+    CHECK(s.shot->impact_interpolation == 0.5f);
+    CHECK(s.shot->position().x == 24.0f);
+    CHECK(s.velocity().x == 8.0f);
+    CHECK(s.speed() == 8.0f);
+}
+
+TEST_CASE("a script's SetPosition, SetOrientation or Warp of a shot sets its velocity scale "
+          "back to 1, as Moho's",
+          "[collision][impact]") {
+    for (const char* move :
+         {"moho.entity_methods.SetPosition(shot, {30, 1, 10})",
+          "moho.entity_methods.SetOrientation(shot, {0, 0, 0, 1})", "Warp(shot, {30, 1, 10})"}) {
+        ScriptedShot s({0, 1, 10}, {100, 0, 0});
+        add_unit(s.sim.entity_registry(), {25, 0, 10}, box(1, 1, 1, 1));
+        s.step(1);
+        s.step(2);
+        s.step(3);
+        REQUIRE(s.shot->velocity_scale == 2.0f);
+        run_lua(s.lua.raw(), move);
+        s.sim.entity_registry().advance_coords();
+        CHECK(s.shot->velocity_scale == 1.0f);
+    }
+}
+
+TEST_CASE("a shot's line reaches a tenth of its step back, and on FAF's exe its constant by "
+          "0.01, as Moho's CheckCollision",
+          "[collision][impact]") {
+    for (const bool faf : {false, true}) {
+        ScriptedShot s({0, 1, 10}, {100, 0, 0});
+        s.sim.set_faf_exe(faf);
+        add_unit(s.sim.entity_registry(), {0.75f, 1, 10}, box(0.5f, 1, 1));
+        s.step(1);
+        REQUIRE(s.shot->impact_waiting());
+        CHECK(std::bit_cast<u32>(s.shot->impact_interpolation) ==
+              (faf ? 0x3d0f5c2au : 0x3e000000u));
+    }
+}
+
+TEST_CASE("a shot that strikes turns only as far along its step as it went, as Moho's "
+          "MotionTick",
+          "[collision][impact]") {
+    const auto spinning = [](EntityRegistry& reg) {
+        Projectile* p = add_shot(reg, {0, 1, 10}, {100, 0, 0});
+        p->angular_velocity = {0, 0, 3};
+        return p;
+    };
+    EntityRegistry open;
+    open.init_spatial_grid(512, 512);
+    Projectile* unhit = spinning(open);
+    EntityRegistry walled;
+    walled.init_spatial_grid(512, 512);
+    add_unit(walled, {25, 0, 10}, box(1, 1, 1, 1));
+    Projectile* struck = spinning(walled);
+    for (u32 tick = 1; tick <= 2; ++tick) {
+        unhit->update(0.1, open, nullptr, nullptr, tick);
+        open.advance_coords();
+        struck->update(0.1, walled, nullptr, nullptr, tick);
+        walled.advance_coords();
+    }
+    const Quaternion was = struck->orientation();
+    unhit->update(0.1, open, nullptr, nullptr, 3);
+    struck->update(0.1, walled, nullptr, nullptr, 3);
+    REQUIRE(struck->impact_waiting());
+    const Quaternion full = unhit->pending_orientation();
+    const Quaternion turned = osc::sim::quat_lerp_moho(was, full, struck->impact_interpolation);
+    const Quaternion got = struck->pending_orientation();
+    CHECK(bits(got.x) == bits(turned.x));
+    CHECK(bits(got.y) == bits(turned.y));
+    CHECK(bits(got.z) == bits(turned.z));
+    CHECK(bits(got.w) == bits(turned.w));
+    CHECK(bits(got.z) != bits(full.z));
+}
+
+TEST_CASE("a shot's velocity on the tick it bounces is its move over 0.95 of the part of its step "
+          "it made, as Moho's MotionTick",
+          "[collision][impact]") {
+    osc::map::Heightmap hm(64, 64, 1.0f / 128.0f, std::vector<osc::u16>(65 * 65, 1000));
+    const osc::map::Terrain terrain(std::move(hm), 0.0f, false);
+    ScriptedShot struck({20, 9, 20}, {0, -20, 0});
+    struck.shot->bounce_limit = 0;
+    struck.step(1, &terrain);
+    REQUIRE(struck.shot->impact_waiting());
+    const f32 part = struck.shot->impact_interpolation;
+    ScriptedShot bounced({20, 9, 20}, {0, -20, 0});
+    bounced.shot->bounce_limit = 1;
+    bounced.step(1, &terrain);
+    REQUIRE(bounced.shot->bounce_pending);
+    CHECK(bounced.shot->position().y == Approx(struck.shot->position().y + 0.05f));
+    CHECK(bounced.velocity().y == (bounced.shot->position().y - 9.0f) * (1.0f / (part * 0.95f)));
+}
+
+TEST_CASE("shots strike a turned box and a sphere where retail's do, at retail's velocity and "
+          "turn, bit for bit",
+          "[collision][impact]") {
+    // Retail 3599, SCMP_009: Strikers at (100, 100) and, with a sphere of 0.8 at 0.3, at
+    // (120, 100); Gauss shells, one spun by SetLocalAngularVelocity(1.3, 2.1, 0.7).
+    const auto f = [](u32 b) { return std::bit_cast<f32>(b); };
+    struct Shot {
+        u32 start[3];
+        Vector3 velocity;
+        Vector3 spin;
+        bool sphere;
+        u32 at[3];
+        u32 rot[4];
+        u32 vel[3];
+        u32 speed;
+    };
+    const Shot shots[] = {
+        {{0x42b96148, 0x40c2254d, 0x42c2b852},
+         {20, 0, 7.5f},
+         {},
+         false,
+         {0x42c73994, 0x40c2254d, 0x42c7e96e},
+         {0, 0x3f3504f3, 0, 0x3f3504f3},
+         {0x3fd262f9, 0, 0x3f1dc9c9},
+         0x3fe0b155},
+        {{0x42d76148, 0x40c039c8, 0x42cbdc29},
+         {-20, 0, -5},
+         {1.3f, 2.1f, 0.7f},
+         false,
+         {0x42c8e08d, 0x40c039c8, 0x42c83bfa},
+         {0x3e81cf7e, 0x3f64dc34, 0xbd9bc5c8, 0x3eb91e48},
+         {0xbfdcb981, 0, 0xbedcb9d9},
+         0x3fe3848f},
+        {{0x42e3428f, 0x409fd548, 0x42cb6b85},
+         {17.5f, 0, -5},
+         {},
+         true,
+         {0x42ee6f4d, 0x409fd548, 0x42c83a2a},
+         {0, 0x3f3504f3, 0, 0x3f3504f3},
+         {0x3f937e85, 0, 0xbea89115},
+         0x3f99657d},
+    };
+    for (const Shot& shot : shots) {
+        ScriptedShot s({f(shot.start[0]), f(shot.start[1]), f(shot.start[2])}, shot.velocity);
+        s.shot->set_orientation({0, f(0x3f3504f3), 0, f(0x3f3504f3)});
+        s.shot->place_now();
+        s.shot->angular_velocity = shot.spin;
+        auto striker = std::make_unique<Unit>();
+        if (shot.sphere) {
+            striker->set_position({120, f(0x409212b9), 100});
+            striker->set_orientation({f(0xbb7fffd3), 0, f(0x3b4662ef), f(0x3f7fff33)});
+            CollisionShape round = sphere(0.8f);
+            round.cy = 0.3f;
+            striker->set_default_collision_shape(round);
+        } else {
+            striker->set_position({100, f(0x40b98176), 100});
+            striker->set_orientation({f(0xbc05abbb), f(0x3e4b65bc), f(0xbc9405fd), f(0x3f7ad906)});
+            striker->set_default_collision_shape(
+                box(0.7f * 0.5f, 0.5f * 0.5f, 0.9f * 0.5f, 0.5f * 0.5f));
+        }
+        striker->set_army(1);
+        s.sim.entity_registry().register_entity(std::move(striker));
+        for (u32 tick = 1; tick <= 4 && !s.shot->impact_waiting(); ++tick) {
+            s.step(tick);
+        }
+        REQUIRE(s.shot->impact_waiting());
+        const Vector3& at = s.shot->position();
+        CHECK(bits(at.x) == shot.at[0]);
+        CHECK(bits(at.y) == shot.at[1]);
+        CHECK(bits(at.z) == shot.at[2]);
+        const Quaternion& rot = s.shot->orientation();
+        CHECK(bits(rot.x) == shot.rot[0]);
+        CHECK(bits(rot.y) == shot.rot[1]);
+        CHECK(bits(rot.z) == shot.rot[2]);
+        CHECK(bits(rot.w) == shot.rot[3]);
+        const Vector3 vel = s.velocity();
+        CHECK(bits(vel.x) == shot.vel[0]);
+        CHECK(bits(vel.y) == shot.vel[1]);
+        CHECK(bits(vel.z) == shot.vel[2]);
+        CHECK(bits(s.speed()) == shot.speed);
+    }
 }
