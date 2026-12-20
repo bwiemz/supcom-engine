@@ -23,13 +23,13 @@ namespace osc::sim {
 
 void Navigator::set_goal(const Vector3& pos, const map::Pathfinder* pathfinder,
                          const Vector3& current_pos, const std::string& layer, f32 draft,
-                         bool amphibious, const OccupancyRect* square) {
+                         bool amphibious, const OccupancyRect* square, bool anew) {
     ended_ = false;
     // Moho pathing: the goal is taken up by navigate() in the next army phase, where its
-    // footprint is to hand (Moho's SetGoal only sets it thinking). Asked again
-    // for the goal it already has, it carries on.
+    // footprint is to hand (Moho's SetGoal only sets it thinking).
     if (sim_ && sim_->moho_pathing() && sim_->path_tables() && layer != "Air") {
-        const bool same = moho_active_ && pos.x == goal_.x && pos.z == goal_.z &&
+        moho_regoal_ = moho_regoal_ || (anew && moho_active_ && moho_steering_);
+        const bool same = moho_active_ && !moho_regoal_ && pos.x == goal_.x && pos.z == goal_.z &&
                           (square != nullptr) == moho_square_set_;
         goal_ = pos;
         moho_square_set_ = square != nullptr;
@@ -226,6 +226,8 @@ void Navigator::reset_moho(bool keep_spline) {
     moho_.reset();
     moho_pending_ = false;
     moho_active_ = false;
+    moho_steering_ = false;
+    moho_regoal_ = false;
     through_target_ = false;
     moho_waypoint_cell_ = {-32768, -32768};
 }
@@ -268,8 +270,7 @@ i32 unit_pathcap(const ArmyBrain& army, const Unit& unit, const map::Terrain& ma
 
 void Navigator::set_speed_through_goal(bool b) {
     speed_through_goal_ = b;
-    if (moho_active_ && moho_waypoint_cell_ != path::Cell{-32768, -32768} &&
-        moho_.cell_in_goal(moho_waypoint_cell_)) {
+    if (moho_active_ && moho_steering_ && moho_.cell_in_goal(moho_waypoint_cell_)) {
         through_target_ = b;
     }
 }
@@ -316,8 +317,9 @@ Navigator::ParallelNavResult Navigator::navigate_moho_deferred(Unit& unit, ArmyB
     // Caller guarantees !may_stop(), so st is never Idle or Failed here.
     const path::Cell target = moho_.target();
     if (st != State::Thinking && (target != moho_waypoint_cell_ || waypoints_.empty())) {
-        const bool first = moho_waypoint_cell_ == path::Cell{-32768, -32768};
+        const bool first = !moho_steering_;
         moho_waypoint_cell_ = target;
+        moho_steering_ = true;
         waypoint_refresh_ = true;
         waypoints_.assign(1, Vector3{moho_.target_x(), pos.y, moho_.target_z()});
         waypoint_index_ = 0;
@@ -374,17 +376,21 @@ void Navigator::navigate(Unit& unit, PrepareMoveCache* cache) {
         // Moho's move task ends on the navigator's Failed; taken
         // for a new goal, it would search again, round and round. A move
         // that ended has cleared moho_active_.
-        const bool same = moho_active_ && moho_.goal().outer.x0 == at.x0 &&
+        const bool same = moho_active_ && !moho_regoal_ && moho_.goal().outer.x0 == at.x0 &&
                           moho_.goal().outer.z0 == at.z0 && moho_.goal().outer.x1 == at.x1 &&
                           moho_.goal().outer.z1 == at.z1;
+        moho_regoal_ = false;
         if (!same) {
             moho_.set_unit(fp, cls, unit.layer_enum() == UnitLayer::Water);
             moho_.set_goal(goal, pos.x, pos.z);
-            reset_steering();
+            // ApplyGoalAndStartPathing leaves a unit's steering as it is.
+            if (!moho_active_) {
+                reset_steering();
+                last_pos_ = pos;
+            }
             best_dist_ = 1e30f;
             stalled_ = 0;
-            moho_waypoint_cell_ = {-32768, -32768};
-            if (!moho_active_) last_pos_ = pos;
+            moho_steering_ = false;
         }
         moho_active_ = true;
     }
@@ -455,9 +461,10 @@ void Navigator::navigate(Unit& unit, PrepareMoveCache* cache) {
                                << " waypoints " << moho_.target_x() << ',' << moho_.target_z()
                                << " #" << EntityRegistry::moho_id(unit.entity_id()) << '\n';
         }
-        // CAiNavigatorLand::Execute's mStatus is Thinking till it hands its first waypoint.
-        const bool first = moho_waypoint_cell_ == path::Cell{-32768, -32768};
+        // CAiNavigatorLand::Execute's mStatus is Thinking from SetGoal till it hands a waypoint.
+        const bool first = !moho_steering_;
         moho_waypoint_cell_ = target;
+        moho_steering_ = true;
         // CAiSteeringImpl::DriveToNextWaypoint takes it after this tick's spline: its
         // destination, but no motion target when the unit is at it (Unit::IsAtPosition).
         waypoint_refresh_ = true;
@@ -1455,8 +1462,13 @@ void Navigator::fingerprint_gear(Fnv& f) const {
 void Navigator::fingerprint_moho(Fnv& f) const {
     f.mix(static_cast<u64>(moho_pending_ ? 1 : 0) | static_cast<u64>(moho_active_ ? 1 : 0) << 1 |
           static_cast<u64>(through_target_ ? 1 : 0) << 2 |
-          static_cast<u64>(moho_amphibious_ ? 1 : 0) << 3);
-    f.mix(path::pack_cell(moho_waypoint_cell_));
+          static_cast<u64>(moho_amphibious_ ? 1 : 0) << 3 |
+          static_cast<u64>(moho_regoal_ ? 1 : 0) << 4);
+    const path::Cell none{-32768, -32768};
+    f.mix(path::pack_cell(moho_steering_ ? moho_waypoint_cell_ : none));
+    if (!moho_steering_ && moho_waypoint_cell_ != none) {
+        f.mix(path::pack_cell(moho_waypoint_cell_));
+    }
     // Where it was last update decides whether it has moved since.
     f.mix_f32(last_pos_.x);
     f.mix_f32(last_pos_.y);

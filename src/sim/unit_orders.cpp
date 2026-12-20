@@ -406,7 +406,7 @@ Vector3 Unit::air_target(const Vector3& goal, const map::Terrain* terrain) const
 // footprint while it, and every FAVORSWATER unit given its order, are on
 // water and bound for water.
 void Unit::set_path_goal(const Vector3& goal, const SimContext& ctx, bool chase,
-                         const OccupancyRect* square) {
+                         const OccupancyRect* square, bool anew) {
     static const CategoryName kFavorsWater{"FAVORSWATER"};
     // CUnitMoveTask's constructor
     if (!is_air_unit()) {
@@ -481,7 +481,7 @@ void Unit::set_path_goal(const Vector3& goal, const SimContext& ctx, bool chase,
     }
     if (!uses_alt_footprint()) {
         navigator_.set_goal(goal, ctx.pathfinder, position(), layer_, naval_draft_,
-                            is_amphibious() || is_hover(), square);
+                            is_amphibious() || is_hover(), square, anew);
         if (is_air_unit() && !chase) {
             navigator_.set_air_target(air_target(goal, ctx.terrain));
         }
@@ -491,7 +491,7 @@ void Unit::set_path_goal(const Vector3& goal, const SimContext& ctx, bool chase,
     const bool afloat =
         (fp.caps & (blueprints::occupancy::kLand | blueprints::occupancy::kSeabed)) == 0;
     navigator_.set_goal(goal, ctx.pathfinder, position(), afloat ? std::string("Water") : layer_,
-                        std::max(naval_draft_, fp.min_water_depth), false, square);
+                        std::max(naval_draft_, fp.min_water_depth), false, square, anew);
 }
 
 bool Unit::ferry_fly(SimContext& ctx, const Vector3& to, bool through) {
@@ -698,7 +698,7 @@ void Unit::set_guard_goal(UnitCommand& cmd, const Unit* guarded, SimContext& ctx
             return;
         }
     }
-    set_path_goal(goal, ctx);
+    set_task_goal(goal, ctx);
 }
 
 void Unit::walk_to_guard_place(UnitCommand& cmd, const Unit* guarded, SimContext& ctx) {
@@ -831,6 +831,11 @@ void Unit::begin_order(UnitCommand& cmd, SimContext& ctx) {
         if (dest.x != 0 || dest.y != 0 || dest.z != 0) {
             settle_factory_move(cmd, dest, ctx);
         }
+    }
+    // The dispatch's NewMoveTask hands the move's goal to the navigator as the order comes up.
+    if (cmd.type == CommandType::Move && ctx.sim && ctx.sim->moho_pathing() &&
+        ctx.sim->path_tables() && !is_air_unit()) {
+        set_task_goal(cmd.goal_prepared ? cmd.prepared_goal : cmd.target_pos, ctx);
     }
     // Moho's command dispatch makes an attack order's task as the order comes up
     // (CUnitAttackTargetTask); its end stops the attacker (end_gone_attack).
@@ -1330,7 +1335,7 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
         if (too_close() && dist2 > 0) {
             const f32 dist = std::sqrt(dist2);
             const Vector3 at = target->position();
-            set_path_goal({at.x - dx / dist * guard_scan_radius_, at.y,
+            set_task_goal({at.x - dx / dist * guard_scan_radius_, at.y,
                            at.z - dz / dist * guard_scan_radius_},
                           ctx);
             nav_update();
@@ -1435,7 +1440,7 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
             const OccupancyRect square{x0, z0, x0 + side, z0 + side};
             goal.x = std::clamp(position().x, static_cast<f32>(x0), static_cast<f32>(x0 + side));
             goal.z = std::clamp(position().z, static_cast<f32>(z0), static_cast<f32>(z0 + side));
-            set_path_goal(goal, ctx, false, &square);
+            set_task_goal(goal, ctx, &square);
             nav_update();
             return;
         }
@@ -1753,7 +1758,7 @@ OrderStep Unit::order_build_mobile(UnitCommand& cmd, f64 dt, SimContext& ctx, f3
                     cmd.approached = true;
                     const Vector3 place = build_place(at, site, ctx);
                     reserve_for_order(cmd.command_id, place, ctx.sim);
-                    set_path_goal(place, ctx);
+                    set_task_goal(place, ctx);
                 }
             }
             // The task's first tick checks the site and sends the builder; it
@@ -2118,7 +2123,7 @@ OrderStep Unit::order_patrol(UnitCommand& cmd, SimContext& ctx) {
         return drive();
     }
     update_speed_through();
-    set_path_goal(cmd.target_pos, ctx);
+    set_task_goal(cmd.target_pos, ctx);
     cmd.patrol_moving = true;
     nav_update(cmd.speed_cap);
     return OrderStep::Hold;
@@ -2186,7 +2191,7 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, f64 dt, SimContext& ctx) {
                     return OrderStep::Next;
                 }
                 cmd.approached = true;
-                set_path_goal(reclaim_place(*target, ctx), ctx);
+                set_task_goal(reclaim_place(*target, ctx), ctx);
             }
             if (cmd.approached && approach_update(ctx)) {
                 return OrderStep::Hold;
@@ -2384,7 +2389,7 @@ OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ
                 cmd.approached = true;
                 const Vector3 place = repair_place(reach, ctx);
                 reserve_for_order(cmd.command_id, place, ctx.sim);
-                set_path_goal(place, ctx);
+                set_task_goal(place, ctx);
                 if (approach_update(ctx)) {
                     return OrderStep::Hold;
                 }
@@ -2629,7 +2634,7 @@ OrderStep Unit::order_capture(UnitCommand& cmd, f64 /*dt*/, SimContext& ctx) {
             if (!has_category(kAir)) {
                 reserve_for_order(cmd.command_id, place, ctx.sim);
             }
-            set_path_goal(place, ctx);
+            set_task_goal(place, ctx);
             if (approach_update(ctx)) return OrderStep::Hold;
         }
         if (gap > kCaptureHold) return fail();
@@ -3026,7 +3031,7 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
             cmd.guard_prepared = true;
         } else {
             if (!cmd.goal_prepared) {
-                set_path_goal(guard_place(cmd, target_unit, ctx), ctx);
+                set_task_goal(guard_place(cmd, target_unit, ctx), ctx);
             }
             if (approach_update(ctx)) {
                 return OrderStep::Hold;
@@ -4559,7 +4564,7 @@ OrderStep Unit::order_sacrifice(UnitCommand& cmd, SimContext& ctx) {
                 goal = place;
             }
         }
-        set_path_goal(goal, ctx);
+        set_task_goal(goal, ctx);
         return OrderStep::Hold;
     }
     if (!cmd.started) {

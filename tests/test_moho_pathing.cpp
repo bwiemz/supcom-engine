@@ -779,6 +779,112 @@ TEST_CASE("With Moho pathing off, an IssueMove from a Lua thread at tick T first
     CHECK(tank.position().z > 20.5f);
 }
 
+TEST_CASE("With Moho pathing a move given again to its cell the next tick, as its unit steers, "
+          "searches again and sets it off a tick later; given a third time, as it thinks, no later",
+          "[moho_pathing][tick-phases]") {
+    const auto sets_off = [](int times) {
+        World w(true);
+        Unit& tank = *w.make("tank", 20.5f, 20.5f);
+        for (int t = 0; t < 40; ++t) {
+            if (t < times) {
+                World::move(tank, 20.5f, 60.5f);
+            }
+            if (step_of(w, tank) > 0.0f) {
+                return t;
+            }
+        }
+        return -1;
+    };
+    const int once = sets_off(1);
+    REQUIRE(once > 0);
+    CHECK(sets_off(2) == once + 1);
+    CHECK(sets_off(3) == once + 1);
+}
+
+TEST_CASE("With Moho pathing a moving unit given a move to its goal's cell again searches again, "
+          "steering for its own cell, then ahead; an order asking again for its goal carries on",
+          "[moho_pathing]") {
+    const bool order = GENERATE(true, false);
+    INFO((order ? "a move order" : "asked again"));
+    World w(true);
+    Unit& tank = *w.make("tank", 20.5f, 20.5f);
+    World::move(tank, 20.5f, 100.5f);
+    for (int t = 0; t < 20; ++t) {
+        w.sim.tick();
+    }
+    REQUIRE(tank.navigator().is_moving());
+    if (order) {
+        World::move(tank, 20.5f, 100.5f);
+        w.sim.tick();
+    } else {
+        w.sim.tick();
+        const osc::sim::SimContext ctx = w.sim.sim_context();
+        tank.set_path_goal(tank.navigator().goal(), ctx);
+    }
+    const i32 at = cell_z(tank);
+    w.sim.tick();
+    REQUIRE(tank.navigator().waypoint());
+    if (order) {
+        CHECK(tank.navigator().waypoint()->z == static_cast<f32>(at) + 0.5f);
+        w.sim.tick();
+        REQUIRE(tank.navigator().waypoint());
+        CHECK(tank.navigator().waypoint()->z > static_cast<f32>(at) + 2.0f);
+    } else {
+        CHECK(tank.navigator().waypoint()->z > static_cast<f32>(at) + 2.0f);
+    }
+}
+
+TEST_CASE("With Moho pathing a navigator taking a new goal as its unit steers leaves its "
+          "steering's expected meeting as it is",
+          "[moho_pathing]") {
+    const f32 to_x = GENERATE(20.5f, 24.5f);
+    INFO("a move to " << to_x << ", 100.5");
+    World w(true);
+    Unit& tank = *w.make("tank", 20.5f, 20.5f);
+    const Unit& other = *w.make("tank", 100.5f, 100.5f);
+    World::move(tank, 20.5f, 100.5f);
+    for (int t = 0; t < 20; ++t) {
+        w.sim.tick();
+    }
+    REQUIRE(tank.navigator().is_moving());
+    World::move(tank, to_x, 100.5f);
+    w.sim.tick();
+    tank.navigator().set_collision(
+        {other.entity_id(), static_cast<i32>(w.sim.tick_count()) + 50, other.position(), 1});
+    tank.navigator().navigate(tank);
+    CHECK(tank.navigator().collision().type == 1);
+    CHECK(tank.navigator().collision().other == other.entity_id());
+}
+
+TEST_CASE("With Moho pathing an engineer walking up to a guard place it kept to the playable area "
+          "searches again, steering for its own cell, each time its guard sets the place again",
+          "[moho_pathing][guard]") {
+    World w(true);
+    const Unit& ward = *w.make("tank", 120.5f, 60.5f);
+    Unit& eng = *w.make("tank", 10.5f, 60.5f);
+    w.sim.set_playable_rect(0.0f, 0.0f, 64.0f, 128.0f);
+    eng.add_category("ENGINEER");
+    eng.set_max_build_distance(5.0f);
+    osc::sim::UnitCommand guard;
+    guard.type = osc::sim::CommandType::Guard;
+    guard.target_id = ward.entity_id();
+    guard.target_pos = ward.position();
+    eng.push_command(guard, true);
+    int own_cell = 0;
+    for (int t = 0; t < 40; ++t) {
+        const osc::sim::Vector3& pos = eng.position();
+        const i32 at = osc::sim::footprint_rect(eng.footprint(), pos.x, pos.z).x0;
+        w.sim.tick();
+        const osc::sim::Vector3* waypoint = eng.navigator().waypoint();
+        if (t >= 15 && waypoint && waypoint->x == static_cast<f32>(at) + 0.5f) {
+            ++own_cell;
+        }
+    }
+    REQUIRE(eng.navigator().is_moving());
+    REQUIRE(eng.navigator().goal().x == 64.0f);
+    CHECK(own_cell > 0);
+}
+
 TEST_CASE("With Moho pathing a two-point move chain slows for two ticks at the first point without "
           "stopping",
           "[moho_pathing][tick-phases]") {
