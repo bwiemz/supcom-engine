@@ -4491,7 +4491,7 @@ void test_armor(TestContext& ctx) {
             if not acu then WARN('Armor test 1: FAIL - no entity'); return end
             local hp_before = acu:GetHealth()
             -- Deal 100 Normal damage directly via Damage()
-            Damage(acu, acu, 100, nil, 'Normal')
+            Damage(nil, acu, 100, nil, 'Normal')
             local hp_after = acu:GetHealth()
             local lost = hp_before - hp_after
             if math.abs(lost - 100) < 1 then
@@ -4526,7 +4526,7 @@ void test_armor(TestContext& ctx) {
                 end
             end
             local expected = 1000 * (data_mult('Structure', 'Overcharge') or 1)
-            Damage(s, s, 1000, nil, 'Overcharge')
+            Damage(nil, s, 1000, nil, 'Overcharge')
             local hp_after = s:GetHealth()
             local lost = hp_before - hp_after
             if expected < 1000 and math.abs(lost - expected) < 1 then
@@ -4546,7 +4546,7 @@ void test_armor(TestContext& ctx) {
             if not acu then WARN('Armor test 3: FAIL - no entity'); return end
             acu:SetHealth(acu, acu:GetMaxHealth())
             local hp_before = acu:GetHealth()
-            Damage(acu, acu, 200, nil, 'BogusType')
+            Damage(nil, acu, 200, nil, 'BogusType')
             local hp_after = acu:GetHealth()
             local lost = hp_before - hp_after
             if math.abs(lost - 200) < 1 then
@@ -4567,10 +4567,10 @@ void test_armor(TestContext& ctx) {
             if not exp then WARN('Armor test 4: FAIL - no experimental'); return end
             exp:SetHealth(exp, exp:GetMaxHealth())
             local hp_before = exp:GetHealth()
-            Damage(exp, exp, 500, nil, 'ExperimentalFootfall')
+            Damage(nil, exp, 500, nil, 'ExperimentalFootfall')
             local hp_after = exp:GetHealth()
             local lost = hp_before - hp_after
-            Damage(exp, exp, 100, nil, 'Normal')
+            Damage(nil, exp, 100, nil, 'Normal')
             local normal = hp_after - exp:GetHealth()
             if lost < 1 and normal > 1 then
                 LOG('Armor test 4: PASS - ExperimentalFootfall blocked = ' .. lost)
