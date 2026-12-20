@@ -1706,15 +1706,17 @@ void Unit::set_consumption_active(bool on, ArmyBrain* army) {
     }
 }
 
-void Unit::bank_reclaim(ArmyBrain* army) {
-    const bool banks = !std::exchange(reclaim_held_, false) && army && reclaim_wait_ == 0;
-    if (!economy_) return;
-    economy_->reclaimed_mass = banks ? economy_->reclaim_mass : 0;
-    economy_->reclaimed_energy = banks ? economy_->reclaim_energy : 0;
-    if (army && (economy_->reclaimed_mass != 0.0 || economy_->reclaimed_energy != 0.0)) {
-        army->bank_reclaim(economy_->reclaimed_mass, economy_->reclaimed_energy,
-                           SimState::SECONDS_PER_TICK);
+void Unit::award_reclaim(ArmyBrain* army, f32 taken, f32 rate) {
+    if (!army || !economy_) {
+        return;
     }
+    const f32 share = taken / rate;
+    const f32 energy = economy_->reclaim_energy * share;
+    const f32 mass = economy_->reclaim_mass * share;
+    constexpr f64 dt = SimState::SECONDS_PER_TICK;
+    economy_->reclaimed_mass = mass / dt;
+    economy_->reclaimed_energy = energy / dt;
+    army->bank_reclaim(mass, energy, dt);
 }
 
 namespace {
@@ -2925,7 +2927,7 @@ void Unit::stop_reclaiming(lua_State* L, EntityRegistry* registry) {
     }
     set_unit_state("Reclaiming", false);
     reclaim_target_id_ = EntityId();
-    reclaim_rate_ = 0;
+    reclaim_time_ = 0;
     reclaim_wait_ = 0;
 }
 
@@ -2998,6 +3000,13 @@ bool Unit::reclaim_wears_down(const Entity& target) {
     return target.is_unit() && !static_cast<const Unit&>(target).is_being_built();
 }
 
+namespace {
+
+// FAF's StopReclaimWhenPaused: a paused reclaimer's task steps a prop by this, for nothing.
+constexpr f32 kHeldReclaimRate = 1e-8f;
+
+} // namespace
+
 void Unit::reclaim_from_health(Entity& target) {
     if (target.max_health() <= 0.0f) {
         return;
@@ -3029,7 +3038,7 @@ f32 Unit::reclaim_step(Entity& target, f32 amount) {
 }
 
 bool Unit::wear_down(Unit& target) const {
-    f32 delta = target.max_health() / std::max(1.0f, 10.0f / reclaim_rate_);
+    f32 delta = target.max_health() / reclaim_time_;
     if (target.regen_rate() > 0.0f) {
         delta += target.regen_rate() * 0.1f;
     }
@@ -3079,34 +3088,28 @@ EntityId Unit::reclaim_into_wreck(EntityId target_id, EntityRegistry& registry, 
     return wreck_id;
 }
 
-bool Unit::progress_reclaim(f64 dt, EntityRegistry& registry, lua_State* L) {
+bool Unit::progress_reclaim(bool held, ArmyBrain* army, EntityRegistry& registry, lua_State* L) {
     auto* target = registry.find(reclaim_target_id_);
     if (!target || target->destroyed() || !target->reclaimable()) {
         stop_reclaiming(L, &registry);
         return false;
     }
 
-    if (reclaim_rate_ <= 0) {
+    if (reclaim_time_ <= 0) {
         stop_reclaiming(L, &registry);
         return false;
     }
 
     if (const f32 was = target->fraction_complete(); was > 0.0f) {
-        const f32 step = reclaim_rate_ * static_cast<f32>(dt);
-        const f32 new_frac = reclaim_step(*target, step);
-        work_progress_ = 1.0f - new_frac;
-        if (new_frac > 0.0f) {
+        const f32 rate = held ? kHeldReclaimRate : 1.0f / reclaim_time_;
+        const f32 left = reclaim_step(*target, rate);
+        work_progress_ = 1.0f - left;
+        if (!held) {
+            award_reclaim(army, was - left, rate);
+        }
+        if (left > 0.0f) {
             return true;
         }
-        // Moho's AwardReclaimedResources banks the share Materialize took.
-        if (step > 0.0f && economy_) {
-            const f64 share = static_cast<f64>(was) / static_cast<f64>(step);
-            economy_->reclaim_mass *= share;
-            economy_->reclaim_energy *= share;
-        }
-    } else if (economy_) {
-        economy_->reclaim_mass = 0;
-        economy_->reclaim_energy = 0;
     }
     // A unit under construction reclaimed to nothing isn't ended by the task (CUnitReclaimTask's
     // Complete, Steam 0x62687E-0x626B4F): its own decay check (Unit::decay, Moho's Unit tick)
@@ -3122,18 +3125,23 @@ bool Unit::progress_reclaim(f64 dt, EntityRegistry& registry, lua_State* L) {
     return true;
 }
 
-bool Unit::progress_reclaim_assist(f64 dt, EntityRegistry& registry, lua_State* L) {
+bool Unit::progress_reclaim_assist(bool held, ArmyBrain* army, EntityRegistry& registry,
+                                   lua_State* L) {
     auto* target = registry.find(reclaim_target_id_);
     if (!target || target->destroyed())
         return false;
 
-    if (reclaim_rate_ <= 0)
+    if (reclaim_time_ <= 0) {
         return false;
+    }
 
     if (reclaim_wait_ > 0) {
         if (reclaim_wait_ == 2) {
             if (!reclaim_arm_ready(*target)) {
                 return true;
+            }
+            if (!price_reclaim(*target, L)) {
+                return false;
             }
             set_unit_state("Reclaiming", true);
             reclaim_from_health(*target);
@@ -3145,6 +3153,9 @@ bool Unit::progress_reclaim_assist(f64 dt, EntityRegistry& registry, lua_State* 
 
     if (reclaim_wears_down(*target)) {
         if (reclaim_arm_ready(*target)) {
+            if (!time_reclaim(*target, L)) {
+                return false;
+            }
             set_unit_state("Reclaiming", true);
             // Its reclaim task's Starting state, a guard's as anyone's: the
             // unit is its focus each tick it wears it down.
@@ -3164,13 +3175,19 @@ bool Unit::progress_reclaim_assist(f64 dt, EntityRegistry& registry, lua_State* 
         return true;
     }
 
-    if (target->fraction_complete() <= 0.0f)
+    const f32 was = target->fraction_complete();
+    if (was <= 0.0f) {
         return false;
+    }
 
-    const f32 new_frac = reclaim_step(*target, reclaim_rate_ * static_cast<f32>(dt));
-    work_progress_ = 1.0f - new_frac;
+    const f32 rate = held ? kHeldReclaimRate : 1.0f / reclaim_time_;
+    const f32 left = reclaim_step(*target, rate);
+    work_progress_ = 1.0f - left;
+    if (!held) {
+        award_reclaim(army, was - left, rate);
+    }
 
-    return new_frac > 0.0f;
+    return left > 0.0f;
 }
 
 BuildEconomy blueprint_build_economy(lua_State* L, const std::string& blueprint_id) {

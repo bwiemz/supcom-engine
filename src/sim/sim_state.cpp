@@ -4315,9 +4315,6 @@ void SimState::tick_unit_orders() {
                 if (!ended && (was_repairing || unit->is_repairing())) {
                     ++order_work_epoch_;
                 }
-                if (!ended && unit->has_reclaim_activity()) {
-                    unit->bank_reclaim(get_army(unit->army()));
-                }
                 if (target_world_epoch_ != epoch_before) {
                     quiet_since_mutation = 0;
                 } else if (target_world_epoch_ != snapshot_epoch) {
@@ -4331,12 +4328,7 @@ void SimState::tick_unit_orders() {
     // CTaskStage::UserFrame runs its list to the end: a unit made during the stage runs in it too.
     entity_registry_.for_each_unit_including_new([&](Entity& e) {
         auto* unit = static_cast<Unit*>(&e);
-        const bool was_destroyed = unit->destroyed();
         unit->tick_commands(SECONDS_PER_TICK, ctx);
-        const bool ended = unit->destroyed() && !was_destroyed;
-        if (!ended && unit->has_reclaim_activity()) {
-            unit->bank_reclaim(get_army(unit->army()));
-        }
     });
 }
 

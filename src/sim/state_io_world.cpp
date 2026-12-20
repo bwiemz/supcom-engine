@@ -86,7 +86,7 @@ void save_resource(StateWriter& w, const ResourceState& s) {
     w.f64v(s.income);
     w.f64v(s.requested);
     w.f32v(s.stored);
-    w.f64v(s.reclaimed);
+    w.f32v(s.reclaimed);
     w.f32v(s.max_storage);
 }
 ResourceState load_resource(StateReader& r) {
@@ -94,7 +94,7 @@ ResourceState load_resource(StateReader& r) {
     s.income = r.f64v();
     s.requested = r.f64v();
     s.stored = r.f32v();
-    s.reclaimed = r.f64v();
+    s.reclaimed = r.f32v();
     s.max_storage = r.f32v();
     return s;
 }

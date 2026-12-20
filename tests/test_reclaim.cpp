@@ -1,5 +1,6 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "blueprints/footprint.hpp"
 #include "lua/lua_state.hpp"
@@ -210,7 +211,7 @@ TEST_CASE("A reclaimed unit wears down for nothing, then its wreck is reclaimed"
         w.sim.tick();
         CHECK(w.target->health() == health);
         CHECK(w.target->fraction_complete() == 1.0f);
-        CHECK(eng->economy().reclaim_mass == 0.0);
+        CHECK(eng->economy().reclaim_mass == 0.0f);
         CHECK(w.log().empty());
     }
     w.sim.tick();
@@ -219,9 +220,9 @@ TEST_CASE("A reclaimed unit wears down for nothing, then its wreck is reclaimed"
     CHECK(eng->reclaim_target_id() == w.wreck->entity_id());
     REQUIRE_FALSE(eng->command_queue().empty());
     CHECK(eng->command_queue().front().target_id == w.wreck->entity_id());
-    CHECK(eng->economy().reclaim_mass == 0.0);
+    CHECK(eng->economy().reclaim_mass == 0.0f);
     w.sim.tick();
-    CHECK(eng->economy().reclaim_mass == 30.0);
+    CHECK(eng->economy().reclaim_mass == 3.0f);
     CHECK(w.wreck->fraction_complete() == 1.0f);
 }
 
@@ -255,10 +256,10 @@ TEST_CASE("A prop's reclaim takes it down from the second tick after it starts",
     w.sim.tick();
     CHECK(eng->reclaim_target_id() == w.wreck->entity_id());
     CHECK(w.wreck->fraction_complete() == 1.0f);
-    CHECK(eng->economy().reclaim_mass == 0.0);
+    CHECK(eng->economy().reclaim_mass == 0.0f);
     w.sim.tick();
     CHECK(w.wreck->fraction_complete() == 1.0f);
-    CHECK(eng->economy().reclaim_mass == 30.0);
+    CHECK(eng->economy().reclaim_mass == 3.0f);
     w.sim.tick();
     CHECK(w.wreck->fraction_complete() < 1.0f);
 }
@@ -344,6 +345,171 @@ TEST_CASE("A prop's reclaim banks the share it takes each tick, at least a tick'
     }
 }
 
+namespace {
+
+int reclaim_steps(ReclaimSim& w) {
+    const EntityId prop_id = w.wreck->entity_id();
+    int steps = 0;
+    osc::f32 was = w.wreck->fraction_complete();
+    const auto left = [&] {
+        const osc::sim::Entity* prop = w.sim.entity_registry().find(prop_id);
+        return prop && !prop->destroyed() ? prop->fraction_complete() : 0.0f;
+    };
+    tick_until(
+        [&] {
+            w.sim.tick();
+            if (left() != was) {
+                ++steps;
+                was = left();
+            }
+        },
+        "the prop is reclaimed", 100, [&] { return left() <= 0.0f; });
+    return steps;
+}
+
+} // namespace
+
+TEST_CASE("A prop's reclaim steps it by a tick's share of the reclaim time, and the army's "
+          "totals add each step's share of its costs in floats",
+          "[reclaim][economy]") {
+    struct Row {
+        const char* costs;
+        int steps;
+        osc::f32 energy;
+        osc::f32 mass;
+    };
+    const std::vector<Row> rows = {
+        {"1, 0, 30", 10, 0.0f, 30.0f},
+        {"1.1, 0, 11", 11, 0.0f, 11.0f},
+        {"3.1, 31, 0", 32, 31.0f, 0.0f},
+        {"0.7, 7, 0", 8, 6.99999952f, 0.0f},
+    };
+    for (const auto& row : rows) {
+        DYNAMIC_SECTION(row.costs) {
+            ReclaimSim w;
+            w.run(std::string("function Reclaimer:GetReclaimCosts(target) return ") + row.costs +
+                  " end");
+            w.sim.add_army("ARMY_1", "ARMY_1");
+            Unit* eng = w.engineer(10.0f);
+            eng->set_army(0);
+            eng->push_command(order(CommandType::Reclaim, w.wreck->entity_id()), true);
+            CHECK(reclaim_steps(w) == row.steps);
+            const osc::sim::EconomyState& totals = w.sim.get_army(0)->economy();
+            CHECK(totals.energy.reclaimed == row.energy);
+            CHECK(totals.mass.reclaimed == row.mass);
+        }
+    }
+}
+
+TEST_CASE("A reclaim steps at the rate of the costs it takes in as it begins to reclaim",
+          "[reclaim][economy]") {
+    ReclaimSim w;
+    w.run(R"(
+        seconds = 1
+        function Reclaimer:GetReclaimCosts(target) return seconds, 0, 10 end
+    )");
+    w.sim.add_army("ARMY_1", "ARMY_1");
+    Unit* eng = w.engineer(10.0f);
+    eng->set_army(0);
+    eng->push_command(order(CommandType::Reclaim, w.wreck->entity_id()), true);
+    w.sim.tick();
+    REQUIRE(eng->reclaim_target_id() == w.wreck->entity_id());
+    REQUIRE(w.wreck->fraction_complete() == 1.0f);
+    w.run("seconds = 2");
+    CHECK(reclaim_steps(w) == 20);
+    CHECK(w.sim.get_army(0)->economy().mass.reclaimed == Catch::Approx(10.0));
+}
+
+TEST_CASE("A reclaimer wears a unit down by the reclaim time its script gives that tick",
+          "[reclaim]") {
+    ReclaimSim w;
+    w.run(R"(
+        seconds = 1
+        function Reclaimer:GetReclaimCosts(target) return seconds, 100, 50 end
+    )");
+    Unit* eng = w.engineer(10.0f);
+    eng->push_command(order(CommandType::Reclaim, w.target->entity_id()), true);
+    w.sim.tick();
+    REQUIRE(w.target->health() == 90.0f);
+    w.run("seconds = 2");
+    w.sim.tick();
+    CHECK(w.target->health() == 85.0f);
+}
+
+TEST_CASE("A reclaim ends and takes in nothing when its script's costs fail or a prop's are "
+          "negative",
+          "[reclaim][economy]") {
+    struct Row {
+        const char* answer;
+        bool unit;
+        const char* heard;
+    };
+    const std::vector<Row> rows = {
+        {"return 1, -1, 10", false, "wreck reclaimed"},
+        {"return 1, 10, -1", false, "wreck reclaimed"},
+        {"return 1, 0", false, "wreck reclaimed"},
+        {"error('no costs')", false, "wreck reclaimed"},
+        {"return 1", true, ""},
+        {"error('no costs')", true, ""},
+    };
+    for (const auto& row : rows) {
+        DYNAMIC_SECTION(row.answer << (row.unit ? " of a unit" : " of a prop")) {
+            ReclaimSim w;
+            w.run(std::string("function Reclaimer:GetReclaimCosts(target) ") + row.answer +
+                  " end function wreck.OnReclaimed(self, by)"
+                  " table.insert(log, 'wreck reclaimed') end");
+            w.sim.add_army("ARMY_1", "ARMY_1");
+            Unit* eng = w.engineer(10.0f);
+            eng->set_army(0);
+            const EntityId id = row.unit ? w.target->entity_id() : w.wreck->entity_id();
+            eng->push_command(order(CommandType::Reclaim, id), true);
+            for (int i = 0; i < 5; ++i) {
+                w.sim.tick();
+            }
+            CHECK(eng->command_queue().empty());
+            CHECK_FALSE(eng->is_reclaiming());
+            CHECK(w.log() == row.heard);
+            const osc::sim::Entity* target = w.sim.entity_registry().find(id);
+            REQUIRE(target);
+            CHECK_FALSE(target->destroyed());
+            CHECK(target->fraction_complete() == 1.0f);
+            if (row.unit) {
+                CHECK(target->health() == 100.0f);
+            }
+            CHECK(w.sim.get_army(0)->economy().mass.reclaimed == 0.0f);
+            CHECK(w.sim.get_army(0)->economy().energy.reclaimed == 0.0f);
+        }
+    }
+}
+
+TEST_CASE("A guard helping reclaim a prop takes in the share it reclaims", "[reclaim][guard]") {
+    ReclaimSim w;
+    w.sim.add_army("ARMY_1", "ARMY_1");
+    Unit* eng = w.engineer(10.0f);
+    Unit* helper = w.engineer(12.0f);
+    for (Unit* u : {eng, helper}) {
+        u->add_category("ENGINEER");
+        u->set_army(0);
+    }
+    eng->push_command(order(CommandType::Reclaim, w.wreck->entity_id()), true);
+    helper->push_command(order(CommandType::Guard, eng->entity_id()), true);
+    CHECK(reclaim_steps(w) < 10);
+    CHECK(w.sim.get_army(0)->economy().mass.reclaimed == Catch::Approx(30.0));
+}
+
+TEST_CASE("A reclaimed unit wears down by its max health over the reclaim time in ticks",
+          "[reclaim]") {
+    const osc::f32 seconds = GENERATE(0.5f, 0.33f);
+    CAPTURE(seconds);
+    ReclaimSim w;
+    w.run("function Reclaimer:GetReclaimCosts(target) return " + std::to_string(seconds) +
+          ", 100, 50 end");
+    Unit* eng = w.engineer(10.0f);
+    eng->push_command(order(CommandType::Reclaim, w.target->entity_id()), true);
+    w.sim.tick();
+    CHECK(w.target->health() == 100.0f - 100.0f / (seconds * 10.0f));
+}
+
 TEST_CASE("A reclaim takes nothing while the reclaimer's arm is off its target", "[reclaim][arm]") {
     ReclaimSim w;
     Unit* eng = w.engineer(10.0f);
@@ -357,13 +523,13 @@ TEST_CASE("A reclaim takes nothing while the reclaimer's arm is off its target",
         w.sim.tick();
         CHECK(eng->reclaim_target_id() == w.wreck->entity_id());
         CHECK(w.wreck->fraction_complete() == 1.0f);
-        CHECK(eng->economy().reclaim_mass == 0.0);
+        CHECK(eng->economy().reclaim_mass == 0.0f);
     }
     raw->set_enabled(true);
     w.sim.tick();
     CHECK(w.wreck->fraction_complete() == 1.0f);
     w.sim.tick();
-    CHECK(eng->economy().reclaim_mass == 30.0);
+    CHECK(eng->economy().reclaim_mass == 3.0f);
     w.sim.tick();
     CHECK(w.wreck->fraction_complete() < 1.0f);
 }
@@ -376,33 +542,40 @@ TEST_CASE("A paused engineer reclaims a prop as an unpaused one", "[reclaim][pau
     w.sim.tick();
     CHECK(eng->reclaim_target_id() == w.wreck->entity_id());
     w.sim.tick();
-    CHECK(eng->economy().reclaim_mass == 30.0);
+    CHECK(eng->economy().reclaim_mass == 3.0f);
     w.sim.tick();
     CHECK(w.wreck->fraction_complete() < 1.0f);
 }
 
 TEST_CASE("On FAF's data a paused engineer's reclaim of a prop holds, as FAF's exe",
           "[reclaim][pause]") {
-    // FA-Binary-Patches section/StopReclaimWhenPaused.cpp: no progress and
-    // nothing banked while paused; the order is kept, and goes on unpaused
+    // FA-Binary-Patches section/StopReclaimWhenPaused.cpp
+    const osc::f32 start = GENERATE(1.0f, 0.2f);
+    CAPTURE(start);
     ReclaimSim w;
     w.sim.set_faf_exe(true);
     w.sim.add_army("ARMY_1", "ARMY_1"); // an army to bank in
+    w.wreck->set_fraction_complete(start);
     Unit* eng = w.engineer(10.0f);
     eng->set_army(0);
     eng->set_paused(true);
     eng->push_command(order(CommandType::Reclaim, w.wreck->entity_id()), true);
+    osc::f32 left = start;
     for (int i = 0; i < 5; ++i) {
         w.sim.tick();
+        if (i >= 2) {
+            left -= 1e-8f;
+        }
         CHECK(eng->reclaim_target_id() == w.wreck->entity_id());
-        CHECK(w.wreck->fraction_complete() == 1.0f);
+        CHECK(w.wreck->fraction_complete() == left);
         CHECK(eng->economy().reclaimed_mass == 0.0);
     }
+    CHECK(w.sim.get_army(0)->economy().mass.reclaimed == 0.0f);
     REQUIRE_FALSE(eng->command_queue().empty());
     eng->set_paused(false);
     w.sim.tick();
-    CHECK(w.wreck->fraction_complete() < 1.0f);
-    CHECK(eng->economy().reclaimed_mass == 30.0);
+    CHECK(w.wreck->fraction_complete() < left);
+    CHECK(eng->economy().reclaimed_mass > 0.0);
 }
 
 TEST_CASE("A reclaimer hears OnAssignedFocusEntity each tick it wears a unit down, and once "
@@ -522,7 +695,7 @@ TEST_CASE("The army's reclaimed total has each step of a reclaim in that step's 
     Unit* eng = w.engineer(10.0f);
     eng->set_army(0);
     eng->push_command(order(CommandType::Reclaim, w.wreck->entity_id()), true);
-    const osc::f64& total = w.sim.get_army(0)->economy().mass.reclaimed;
+    const osc::f32& total = w.sim.get_army(0)->economy().mass.reclaimed;
     tick_until([&] { w.sim.tick(); }, "the reclaim's first step", 10,
                [&] { return eng->economy().reclaimed_mass > 0.0; });
     for (int steps = 1; steps <= 3; ++steps) {

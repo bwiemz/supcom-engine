@@ -469,9 +469,9 @@ TEST_CASE("Banked production and reclaim reports survive a snapshot",
     econ.consumption_active = true;
     econ.consumption_energy = 10;
     econ.consumption_request.granted.energy = 0.25f;
-    econ.reclaim_mass = 2;
-    econ.reclaim_energy = 6;
-    u.bank_reclaim(a.get_army(0));
+    econ.reclaim_mass = 0.2f;
+    econ.reclaim_energy = 0.6f;
+    u.award_reclaim(a.get_army(0), 1.0f, 1.0f);
     u.manage_resources(a.get_army(0));
     // Saved after a callback changes the next tick's configured rates.
     econ.production_mass = 9;

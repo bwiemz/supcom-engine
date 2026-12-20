@@ -427,9 +427,10 @@ struct UnitEconomy {
     /// own request, beside the consumption the unit's script sets.
     f64 silo_mass = 0.0;
     f64 silo_energy = 0.0;
-    /// What its reclaim brings in per second, beside its own production
-    f64 reclaim_mass = 0.0;
-    f64 reclaim_energy = 0.0;
+    /// What a tick of its reclaim takes in at the full rate (Moho's
+    /// CUnitReclaimTask mReclaimPerSecond, a tick's despite its name)
+    f32 reclaim_mass = 0.0f;
+    f32 reclaim_energy = 0.0f;
     /// The per-second output actually credited at the last production and
     /// reclaim steps. Later script changes to the configured rates do not
     /// rewrite GetEconData's report for the beat already processed.
@@ -1230,12 +1231,6 @@ public:
     /// The weapon a guard or patrol looks for enemies with (Moho's GetPrimaryWeapon).
     const Weapon* scan_weapon() const;
     bool has_silo_assist() const { return static_cast<bool>(silo_assist_id_); }
-    bool has_reclaim_activity() const {
-        if (reclaim_held_) return true;
-        if (!economy_) return false;
-        return economy_->reclaim_mass != 0.0 || economy_->reclaim_energy != 0.0 ||
-               economy_->reclaimed_mass != 0.0 || economy_->reclaimed_energy != 0.0;
-    }
 
     /// Moho's attacker stage, in its army's step of CArmyImpl::OnTick.
     void tick_weapons(SimContext& ctx);
@@ -1248,9 +1243,9 @@ public:
     /// Moho's Unit::SetConsumptionActive: each call that stops it banks the
     /// request's grant as `army`'s next income, and the request keeps it.
     void set_consumption_active(bool on, ArmyBrain* army);
-    /// Moho's CUnitReclaimTask banks what it reclaims in its army (nothing
-    /// in a tick FAF's paused rule held it).
-    void bank_reclaim(ArmyBrain* army);
+    /// Moho's AwardReclaimedResources: the share of a tick's take that the
+    /// fraction `taken` is of `rate`, in floats, into `army`.
+    void award_reclaim(ArmyBrain* army, f32 taken, f32 rate);
 
     /// Lua callback helpers: call self:method() or self:method(entity)
     void call_lua_method(lua_State* L, const char* method_name);
@@ -1318,10 +1313,18 @@ public:
     void set_reclaim_wait(i32 ticks) { reclaim_wait_ = ticks; }
     void begin_reclaim(EntityId target_id, lua_State* L, EntityRegistry& registry);
     void stop_reclaiming(lua_State* L = nullptr, EntityRegistry* registry = nullptr);
-    bool progress_reclaim(f64 dt, EntityRegistry& registry, lua_State* L);
+    bool progress_reclaim(bool held, ArmyBrain* army, EntityRegistry& registry, lua_State* L);
     /// A guard's help with its guarded unit's reclaim. A unit it wears down
     /// is its focus each tick it does (OnAssignedFocusEntity, through `L`).
-    bool progress_reclaim_assist(f64 dt, EntityRegistry& registry, lua_State* L);
+    bool progress_reclaim_assist(bool held, ArmyBrain* army, EntityRegistry& registry,
+                                 lua_State* L);
+    /// Moho's CUnitReclaimTask Processing state: the time and the tick's take
+    /// from the reclaimer's GetReclaimCosts(target). False, the target told
+    /// OnReclaimed, when the call fails or a cost is negative.
+    bool price_reclaim(Entity& target, lua_State* L);
+    /// Its Starting state, each tick it wears a unit down: the time alone.
+    /// False when the call fails.
+    bool time_reclaim(const Entity& target, lua_State* L);
     static bool reclaim_wears_down(const Entity& target);
     /// Moho's CUnitReclaimTask as it starts reclaiming (its Processing state):
     /// a prop or a unit under construction is made no more complete than its
@@ -3014,7 +3017,7 @@ private:
     /// (Moho's EvaluatePatrolReclaimAttack), or null.
     Entity* find_patrol_work(const UnitCommand& cmd, SimContext& ctx);
     OrderStep order_reclaim(UnitCommand& cmd, f64 dt, SimContext& ctx);
-    OrderStep reclaim_work(UnitCommand& cmd, f64 dt, SimContext& ctx);
+    OrderStep reclaim_work(UnitCommand& cmd, SimContext& ctx);
     OrderStep order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff);
     OrderStep order_capture(UnitCommand& cmd, f64 dt, SimContext& ctx);
     /// A repair of a unit under construction (Moho's repair task builds it):
@@ -3608,7 +3611,7 @@ private:
     Vector3 attack_facing_{}; // a parked attack's or a build's facing; zero: none
     f32 work_progress_ = 0.0f;
     f32 build_progress_seen_ = 0.0f; // Moho's CBuildTaskHelper mFractionComplete
-    f32 reclaim_rate_ = 0;           // fraction_complete decrease per second
+    f32 reclaim_time_ = 0;           // Moho's reclaimTime: ticks to reclaim all of it
     i32 reclaim_wait_ = 0;
     i32 capture_ticks_ = 0;
     i32 capture_progress_ = 0;
@@ -3740,7 +3743,6 @@ private:
     bool need_to_face_target_to_build_ = false;
     bool builder_on_target_ = true;
     bool arm_awaited_ = false;
-    bool reclaim_held_ = false;
     bool capturable_ = true;
     bool enhancing_ = false;
     bool factory_assist_build_ = false;
