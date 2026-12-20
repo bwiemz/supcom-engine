@@ -1571,6 +1571,35 @@ static void call_ondamageby(lua_State* L, int target_idx, const sim::Entity* by)
     }
 }
 
+static void call_onextradamagedealt(lua_State* L, int target_idx, const char* dtype) {
+    lua_pushstring(L, "OnExtraDamageDealt");
+    lua_gettable(L, target_idx);
+    if (!lua_isfunction(L, -1)) {
+        lua_pop(L, 1);
+        return;
+    }
+    lua_pushvalue(L, target_idx);
+    lua_pushstring(L, dtype);
+    if (lua_pcall(L, 2, 0, 0) != 0) {
+        const char* err = lua_tostring(L, -1);
+        const std::string message =
+            std::string("OnExtraDamageDealt error: ") + (err ? err : "(unknown)");
+        spdlog::warn("{}", message);
+        if (test_status::count_lua_failures()) {
+            test_status::record_failure(message);
+        }
+        lua_pop(L, 1);
+    }
+}
+
+// Moho's SIM_DoDamagePoint: whom a hit without damageSelf spares.
+static const sim::Entity* damage_source(sim::SimState& sim, const sim::Entity* instigator) {
+    if (!instigator || !instigator->is_projectile()) {
+        return instigator;
+    }
+    return sim.entity_registry().find(static_cast<const sim::Projectile*>(instigator)->launcher_id);
+}
+
 // Damage(instigator, target, amount, damageType)
 // or: Damage(instigator, target, amount, vector, damageType)
 // FA canonical signature. Calls target:OnDamage(instigator, amount, vector, damageType).
@@ -1607,7 +1636,11 @@ static int l_Damage(lua_State* L) {
     if (target_e && target_e->is_unit() && static_cast<sim::Unit*>(target_e)->is_dying()) {
         return 0;
     }
+    if (target_e && sim && damage_source(*sim, extract_entity(L, 1)) == target_e) {
+        return 0;
+    }
     const sim::Entity* by = nullptr;
+    const char* extra_dtype = nullptr;
     if (target_e && target_e->is_unit() && sim) {
         auto* target_unit = static_cast<sim::Unit*>(target_e);
         // can_take_damage guard
@@ -1615,8 +1648,12 @@ static int l_Damage(lua_State* L) {
         const char* dtype = (dtype_idx <= orig_top && lua_type(L, dtype_idx) == LUA_TSTRING)
                                 ? lua_tostring(L, dtype_idx)
                                 : "Normal";
+        const f32 dealt = amount;
         amount *= sim->armor_definition().get_multiplier(target_unit->armor_type(), dtype);
         if (amount <= 0) return 0;
+        if (amount / dealt >= 2.0f) {
+            extra_dtype = dtype;
+        }
         // Track attacker
         if (auto* instigator = static_cast<sim::Entity*>(osc_rawget_cobject(L, 1))) {
             target_unit->set_last_attacker_id(instigator->entity_id());
@@ -1642,6 +1679,9 @@ static int l_Damage(lua_State* L) {
     }
 
     call_ondamageby(L, target_idx, by);
+    if (extra_dtype) {
+        call_onextradamagedealt(L, target_idx, extra_dtype);
+    }
 
     // Look up OnDamage method on the target
     lua_pushhostkey(L, LUA_HOSTKEY_ONDAMAGE, "OnDamage");
@@ -1721,6 +1761,7 @@ static bool call_ondamage(lua_State* L, int target_ref, int instigator_idx, f32 
     // Apply armor multiplier
     auto* e = static_cast<sim::Entity*>(osc_rawget_cobject(L, -1));
     const sim::Entity* by = nullptr;
+    const char* extra_dtype = nullptr;
     if (e && e->is_unit()) {
         auto* sim = get_sim(L);
         const char* dtype = pre_dtype ? pre_dtype
@@ -1729,7 +1770,11 @@ static bool call_ondamage(lua_State* L, int target_ref, int instigator_idx, f32 
                                 : "Normal";
         auto* u = static_cast<sim::Unit*>(e);
         if (sim) {
+            const f32 dealt = amount;
             amount *= sim->armor_definition().get_multiplier(u->armor_type(), dtype);
+            if (amount / dealt >= 2.0f) {
+                extra_dtype = dtype;
+            }
         }
         if (pre_instigator_id && sim) {
             by = sim->entity_registry().find(pre_instigator_id);
@@ -1742,6 +1787,9 @@ static bool call_ondamage(lua_State* L, int target_ref, int instigator_idx, f32 
     }
     if (amount <= 0) { lua_pop(L, 1); return true; }
     call_ondamageby(L, lua_gettop(L), by);
+    if (extra_dtype) {
+        call_onextradamagedealt(L, lua_gettop(L), extra_dtype);
+    }
 
     lua_pushhostkey(L, LUA_HOSTKEY_ONDAMAGE, "OnDamage");
     lua_gettable(L, -2);
@@ -1904,8 +1952,8 @@ struct BlastScratchGuard {
 /// (/lua/sim/DamageArea.lua) and retail's shields describe it:
 /// - It reaches what its radius touches by collision shape, all taking the
 ///   full amount.
-/// - Allies are spared unless damageFriendly, and the instigator unless
-///   damageSelf; NOSPLASHDAMAGE ones always.
+/// - Allies are spared unless damageFriendly, and the instigator (a shot's
+///   launcher) unless damageSelf; NOSPLASHDAMAGE ones always.
 /// - A shield the blast meets from outside, if it absorbs anything, takes what
 ///   it absorbs after the units (a ring's, nothing), and what is under it
 ///   takes only what its OnGetDamageAbsorption leaves.
@@ -1914,9 +1962,11 @@ static void deal_blast(lua_State* L, sim::SimState& sim, const Blast& blast) {
     const sim::Entity* instigator = extract_entity(L, 1);
     const sim::EntityId instigator_id = instigator ? instigator->entity_id() : sim::EntityId();
     const i32 instigator_army = instigator ? instigator->army() : -1;
+    const sim::Entity* source = damage_source(sim, instigator);
+    const sim::EntityId source_id = source ? source->entity_id() : sim::EntityId();
     const auto spared = [&](const sim::Entity& e) {
-        if (instigator_id && e.entity_id() == instigator_id) {
-            return !blast.self;
+        if (source_id && e.entity_id() == source_id && !blast.self) {
+            return true;
         }
         return !blast.friendly && instigator_army >= 0 && e.army() >= 0 &&
                sim.is_ally(instigator_army, e.army());

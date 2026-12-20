@@ -1971,10 +1971,6 @@ void Unit::take_step(f64 dt, SimContext& ctx, bool known_stationary) {
             return;
         }
     }
-    const bool health_changed = report_health_band(ctx.L);
-    if (!in_registry()) {
-        return;
-    }
     // Moho's Unit::MotionTick: SiloTick, the stun countdown, then CUnitMotion::MotionTick.
     const bool silo_ran = tick_silo(ctx);
     if (!in_registry()) {
@@ -1990,8 +1986,7 @@ void Unit::take_step(f64 dt, SimContext& ctx, bool known_stationary) {
     // W7-S1 + W9 stationary fast path: idle unattached finished structures and idle ground/naval
     // mobile units on a valid layer with zero velocity/steering/slaved weapons skip the full
     // motion/hover/collision pipeline while preserving exact Moho state and callbacks.
-    const bool stationary =
-        (known_stationary && !health_changed && !silo_ran) || is_stationary_step_fast_path();
+    const bool stationary = (known_stationary && !silo_ran) || is_stationary_step_fast_path();
     if (stationary) {
         drove_ = false;
         common_move_ = (ctx.sim && ctx.sim->moho_pathing()) ? CommonMove::Stood : CommonMove::None;
@@ -2114,10 +2109,6 @@ bool Unit::attached() const {
 void Unit::take_attached_step(f64 dt, SimContext& ctx) {
     // Moho's Unit::MotionTick on CUnitMotion's Attached state: no move of its own.
     if (!dying_) {
-        report_health_band(ctx.L);
-        if (!in_registry()) {
-            return;
-        }
         tick_silo(ctx);
         if (!in_registry()) {
             return;
@@ -5950,36 +5941,6 @@ void Unit::notify_focus_assigned(lua_State* L) {
     if (L) {
         call_lua_method(L, "OnAssignedFocusEntity");
     }
-}
-
-bool Unit::report_health_band_impl(lua_State* L) {
-    const f32 band = max_health() > 0
-                         ? std::floor(std::clamp(health() / max_health(), 0.0f, 1.0f) * 4.0f) / 4.0f
-                         : 1.0f;
-    if (band == health_band_) {
-        return false;
-    }
-    const f32 old = health_band_;
-    health_band_ = band;
-    if (is_being_built() || !L || lua_table_ref() < 0) {
-        return false;
-    }
-    lua_rawgeti(L, LUA_REGISTRYINDEX, lua_table_ref());
-    lua_pushstring(L, "OnHealthChanged");
-    lua_gettable(L, -2);
-    if (!lua_isfunction(L, -1)) {
-        lua_pop(L, 2);
-        return false;
-    }
-    lua_pushvalue(L, -2);
-    lua_pushnumber(L, band);
-    lua_pushnumber(L, old);
-    if (lua_pcall(L, 3, 0, 0) != 0) {
-        spdlog::warn("OnHealthChanged error: {}", lua_tostring(L, -1));
-        lua_pop(L, 1);
-    }
-    lua_pop(L, 1);
-    return true;
 }
 
 void Unit::call_lua_method_with_entity(lua_State* L, const char* method_name,

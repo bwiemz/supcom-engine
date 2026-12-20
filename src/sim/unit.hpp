@@ -1297,16 +1297,6 @@ public:
     /// entity: self:OnAssignedFocusEntity(), no other arguments (retail's
     /// and FAF's are empty). Clearing the focus calls nothing.
     void notify_focus_assigned(lua_State* L);
-    /// OnHealthChanged(new, old) when its health falls into another quarter,
-    /// as Moho reports it: each value the quarter it is in, rounded down.
-    /// Returns true if the health band changed (may have run Lua).
-    bool report_health_band(lua_State* L) {
-        if ((max_health() <= 0.0f || health() >= max_health()) && health_band_ == 1.0f) {
-            return false;
-        }
-        return report_health_band_impl(L);
-    }
-    bool report_health_band_impl(lua_State* L);
     void call_lua_method_with_entity(lua_State* L, const char* method_name,
                                       Entity* arg_entity);
 
@@ -3714,7 +3704,6 @@ private:
     f32 air_threat_ = 0;
     f32 sub_threat_ = 0;
     f32 economy_threat_ = 0;
-    f32 health_band_ = 1.0f;
     f32 layer_change_offset_ = -0.1f; // Physics.LayerChangeOffsetHeight (Moho's default)
     f32 layer_transition_duration_ = 0.0f;
     f32 naval_draft_ = 0; // abs(Physics.Elevation) for naval units

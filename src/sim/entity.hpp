@@ -320,16 +320,7 @@ public:
     u32 snap_serial() const { return snap_serial_; }
 
     f32 health() const { return health_; }
-    void set_health(f32 h) {
-        const f32 clamped = std::max(0.0f, h);
-        if (clamped == health_) return;
-        const bool was_worth_repairing = worth_repairing();
-        health_ = clamped;
-        if (registry_ && is_prop()) notify_prop_changed();
-        if (worth_repairing() != was_worth_repairing) {
-            note_worth_repairing_changed();
-        }
-    }
+    void set_health(f32 h);
     /// Moho's Entity::AdjustHealth: the NoDamage sim variable refuses a loss, a dead unit a gain.
     void adjust_health(f32 delta);
 
@@ -719,6 +710,7 @@ public:
 private:
     void notify_prop_changed();
     void note_worth_repairing_changed();
+    void report_health_quarter(f32 previous);
     void update_world_aabb_cache();
 
     // --- Cache Line 0 (0..64 B): vptr + hot spatial/identity core ---

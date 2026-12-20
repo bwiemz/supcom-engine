@@ -201,6 +201,7 @@ constexpr u32 kVersion = 158; // 2: entities' wanted loops (M216b);
                               // 151: silos' build stage, segments and segment cost
                               // 152: rotators' and sliders' signals, in Moho's units; sliders'
                               //      acceleration and deceleration
+                              // 156: no units' health quarter
                               // 158: projectiles' velocity scale (Moho's mCurImpactValue)
 
 

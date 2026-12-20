@@ -5,12 +5,15 @@
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
 #include "lua/sim_bindings.hpp"
+#include "sim/projectile.hpp"
 #include "sim/sim_state.hpp"
+#include "sim/unit.hpp"
 
 extern "C" {
 #include <lua.h>
 }
 
+#include <memory>
 #include <string>
 
 namespace {
@@ -33,6 +36,12 @@ struct CallbackWorld {
                     .ok());
         store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
         lua_pop(L, 1);
+        REQUIRE(state
+                    .do_string("return {BlueprintId = 'truck', Categories = {'LAND'},"
+                               " Defense = {MaxHealth = 164}}")
+                    .ok());
+        store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+        lua_pop(L, 1);
         store.expose_to_lua(L);
         REQUIRE(state
                     .do_string(R"(
@@ -46,8 +55,23 @@ struct CallbackWorld {
                     table.insert(heard, self.name .. ' ' .. amount)
                     vectors[self.name] = vector
                 end,
+                OnExtraDamageDealt = function(self, type)
+                    table.insert(heard, self.name .. ' extra ' .. type)
+                end,
             }, {__index = moho.unit_methods})
             Tank.__index = Tank
+            Truck = setmetatable({
+                OnDamage = function(self, instigator, amount)
+                    moho.entity_methods.AdjustHealth(self, instigator, -amount)
+                    if moho.entity_methods.GetHealth(self) <= 0 then
+                        table.insert(heard, self.name .. ' killed')
+                    end
+                end,
+                OnHealthChanged = function(self, new, old)
+                    table.insert(heard, self.name .. ' ' .. old .. '>' .. new)
+                end,
+            }, {__index = Tank})
+            Truck.__index = Truck
             ShieldClass = setmetatable({
                 OnGetDamageAbsorption = function(self, instigator, amount)
                     return math.min(self:GetHealth(), amount)
@@ -62,6 +86,11 @@ struct CallbackWorld {
                 u.name = name
                 return u
             end
+            function truck(name, army, x)
+                local u = CreateUnit('truck', army, x, 0, 100)
+                u.name = name
+                return u
+            end
             function heard_as_text()
                 return table.concat(heard, ', ')
             end
@@ -71,6 +100,9 @@ struct CallbackWorld {
         lua_newtable(L);
         lua_pushstring(L, "tank");
         lua_getglobal(L, "Tank");
+        lua_rawset(L, -3);
+        lua_pushstring(L, "truck");
+        lua_getglobal(L, "Truck");
         lua_rawset(L, -3);
         lua_rawset(L, LUA_REGISTRYINDEX);
     }
@@ -153,4 +185,104 @@ TEST_CASE("A blast's vector runs from its centre to what it hits, height and all
                 string.format('%g,%g,%g, not %g,%g,%g', v[1], v[2], v[3], want[1], want[2], want[3]))
         end
     )"));
+}
+
+TEST_CASE(
+    "A unit hears OnHealthChanged as its health enters another quarter, at once, the quarters "
+    "as Moho rounds them",
+    "[damage]") {
+    CallbackWorld w;
+    REQUIRE(w.check("attacker = tank('attacker', 1, 90) victim = truck('truck', 2, 100)"));
+    CHECK(w.check(R"(
+        Damage(attacker, {90, 0, 100}, victim, 100, 'Normal')
+        assert(heard_as_text() == 'truck by 1, truck 0.75>0.25', heard_as_text())
+        heard = {}
+        moho.entity_methods.SetHealth(victim, nil, 92)
+        moho.entity_methods.AdjustHealth(victim, nil, 31)
+        assert(heard_as_text() == 'truck 0.25>0.5, truck 0.5>0.75', heard_as_text())
+    )"));
+}
+
+TEST_CASE("A unit hears OnHealthChanged unfinished, and on the hit that kills it before it dies",
+          "[damage]") {
+    const bool unfinished = GENERATE(false, true);
+    CAPTURE(unfinished);
+    CallbackWorld w;
+    REQUIRE(w.check("attacker = tank('attacker', 1, 90) victim = truck('truck', 2, 100)"));
+    w.sim.entity_registry().for_each([&](osc::sim::Entity& e) {
+        if (e.is_unit() && e.blueprint_id() == "truck") {
+            static_cast<osc::sim::Unit&>(e).set_is_being_built(unfinished);
+        }
+    });
+    CHECK(w.check(R"(
+        Damage(attacker, {90, 0, 100}, victim, 200, 'Normal')
+        assert(heard_as_text() == 'truck by 1, truck 0.75>0, truck killed', heard_as_text())
+    )"));
+}
+
+TEST_CASE(
+    "A hit spares its instigator, or the launcher of a shot that instigates it, unless it may "
+    "hurt itself",
+    "[damage]") {
+    const bool area = GENERATE(false, true);
+    const bool shot = GENERATE(false, true);
+    CAPTURE(area, shot);
+    CallbackWorld w;
+    REQUIRE(w.check("victim = tank('victim', 1, 100) other = tank('other', 2, 101)"));
+    if (shot) {
+        osc::sim::EntityId launcher;
+        w.sim.entity_registry().for_each([&](osc::sim::Entity& e) {
+            if (e.is_unit() && e.position().x == 100.0f) {
+                launcher = e.entity_id();
+            }
+        });
+        auto owned = std::make_unique<osc::sim::Projectile>();
+        owned->launcher_id = launcher;
+        owned->set_army(0);
+        osc::sim::Projectile& p = *owned;
+        w.sim.entity_registry().register_entity(std::move(owned));
+        lua_State* L = w.state.raw();
+        lua_newtable(L);
+        lua_pushstring(L, "_c_object");
+        lua_pushlightuserdata(L, &p);
+        lua_rawset(L, -3);
+        lua_setglobal(L, "instigator");
+    } else {
+        REQUIRE(w.check("instigator = victim"));
+    }
+    if (area) {
+        REQUIRE(w.check("DamageArea(instigator, {100, 0, 100}, 3, 10, 'Normal', true, false)"));
+        CHECK(w.check("assert(heard_as_text() == 'other by 1, other 10', heard_as_text())"));
+        REQUIRE(w.check("heard = {} DamageArea(instigator, {100, 0, 100}, 3, 10, 'Normal', true, "
+                        "true)"));
+        CHECK(w.check("assert(heard_as_text() == 'victim by 1, victim 10, other by 1, other 10' or "
+                      "heard_as_text() == 'other by 1, other 10, victim by 1, victim 10', "
+                      "heard_as_text())"));
+    } else {
+        REQUIRE(w.check("Damage(instigator, {100, 0, 100}, victim, 10, 'Normal')"));
+        REQUIRE(w.check("Damage(instigator, {100, 0, 100}, other, 10, 'Normal')"));
+        CHECK(w.check("assert(heard_as_text() == 'other by 1, other 10', heard_as_text())"));
+    }
+}
+
+TEST_CASE("A blast that may hurt its instigator still spares it as an ally", "[damage]") {
+    CallbackWorld w;
+    REQUIRE(w.check("attacker = tank('attacker', 1, 100) tank('other', 2, 101)"));
+    REQUIRE(w.check("DamageArea(attacker, {100, 0, 100}, 3, 10, 'Normal', false, true)"));
+    CHECK(w.check("assert(heard_as_text() == 'other by 1, other 10', heard_as_text())"));
+}
+
+TEST_CASE("A unit its armour lets take at least double hears OnExtraDamageDealt before OnDamage",
+          "[damage]") {
+    const bool area = GENERATE(false, true);
+    const bool doubled = GENERATE(false, true);
+    CAPTURE(area, doubled);
+    CallbackWorld w;
+    REQUIRE(w.check("attacker = tank('attacker', 1, 90) victim = tank('victim', 2, 100)"));
+    REQUIRE(w.check(std::string("victim:AlterArmor('Searing', ") + (doubled ? "2" : "1.5") + ")"));
+    REQUIRE(w.check(area ? "DamageArea(attacker, {100, 0, 100}, 2, 10, 'Searing', false)"
+                         : "Damage(attacker, {90, 0, 100}, victim, 10, 'Searing')"));
+    const std::string expected =
+        doubled ? "victim by 1, victim extra Searing, victim 20" : "victim by 1, victim 15";
+    CHECK(w.check("assert(heard_as_text() == '" + expected + "', heard_as_text())"));
 }
