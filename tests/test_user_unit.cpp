@@ -382,12 +382,12 @@ TEST_CASE("GetEconData reports the production and reclaim banked this tick",
     econ.consumption_energy = 10;
     econ.natural_producer = natural;
     econ.consumption_request.granted.energy = static_cast<osc::f32>(grant);
-    econ.reclaim_mass = 2;
-    econ.reclaim_energy = 6;
-    u.bank_reclaim(w.sim.get_army(0));
+    econ.reclaim_mass = 0.5f;
+    econ.reclaim_energy = 2.0f;
+    u.award_reclaim(w.sim.get_army(0), 1.0f, 1.0f);
     u.manage_resources(w.sim.get_army(0));
-    const double mass = (natural ? 4 : 4 * grant) + 2;
-    const double energy = (natural ? 20 : 20 * grant) + 6;
+    const double mass = (natural ? 4 : 4 * grant) + 5;
+    const double energy = (natural ? 20 : 20 * grant) + 20;
 
     // A later script callback changes the next tick's rates and request.
     // It cannot change what this tick already credited to the army.
@@ -424,7 +424,7 @@ TEST_CASE("GetEconData reports the production and reclaim banked this tick",
     econ.production_active = false;
     econ.reclaim_mass = 0;
     econ.reclaim_energy = 0;
-    u.bank_reclaim(w.sim.get_army(0));
+    u.award_reclaim(w.sim.get_army(0), 1.0f, 1.0f);
     u.manage_resources(w.sim.get_army(0));
     osc::sim::capture_world(w.sim, snapshot);
     const auto* stopped = snapshot.find(w.id);

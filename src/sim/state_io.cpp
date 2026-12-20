@@ -202,6 +202,8 @@ constexpr u32 kVersion = 158; // 2: entities' wanted loops (M216b);
                               // 152: rotators' and sliders' signals, in Moho's units; sliders'
                               //      acceleration and deceleration
                               // 156: no units' health quarter
+                              // 157: reclaim's time in ticks, its take a tick and the armies'
+                              //      reclaimed totals in floats
                               // 158: projectiles' velocity scale (Moho's mCurImpactValue)
 
 

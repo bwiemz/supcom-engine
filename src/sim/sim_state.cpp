@@ -4195,14 +4195,9 @@ void SimState::tick_unit_orders() {
     constexpr u32 kOrderQuietBeforeRespec = 16;
 
     const auto run_orders = [&](Unit& unit) {
-        const bool was_destroyed = unit.destroyed();
         entity_registry_.set_orders_running(&unit);
         unit.tick_commands(SECONDS_PER_TICK, ctx);
         entity_registry_.set_orders_running(nullptr);
-        const bool ended = unit.destroyed() && !was_destroyed;
-        if (!ended && unit.has_reclaim_activity()) {
-            unit.bank_reclaim(get_army(unit.army()));
-        }
     };
 
     const bool pool_available =

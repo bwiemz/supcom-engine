@@ -222,11 +222,10 @@ bool dispatch_makes_build_task(lua_State* L, const Unit& builder, const UnitComm
 /// What reclaiming `target` takes and yields, as Moho asks the reclaimer's
 /// script: GetReclaimCosts(target) -> seconds, energy, mass (retail's Unit
 /// answers from a unit's build costs and asks a prop, whose Prop.lua answers
-/// from its blueprint's reclaim values and time multipliers). Without an
-/// answer: the values set on the target's table (MaxMassReclaim,
-/// MaxEnergyReclaim, TimeReclaim), with the time scaled as before.
-/// Moho's QueryReclaimCosts takes at least a tick.
-constexpr f64 kMinReclaimSeconds = 0.1;
+/// from its blueprint's reclaim values and time multipliers). None when the
+/// call fails or doesn't answer three values. A reclaimer without the method:
+/// the values set on the target's table (MaxMassReclaim, MaxEnergyReclaim,
+/// TimeReclaim), with the time scaled as before.
 
 struct ReclaimCosts {
     f64 time = 0;
@@ -234,8 +233,8 @@ struct ReclaimCosts {
     f64 mass = 0;
 };
 
-ReclaimCosts reclaim_costs(lua_State* L, const Unit& reclaimer, const Entity& target,
-                           f64 build_rate) {
+std::optional<ReclaimCosts> reclaim_costs(lua_State* L, const Unit& reclaimer, const Entity& target,
+                                          f64 build_rate) {
     ReclaimCosts costs;
     if (!L || target.lua_table_ref() < 0) return costs;
     const int top = lua_gettop(L);
@@ -247,14 +246,22 @@ ReclaimCosts reclaim_costs(lua_State* L, const Unit& reclaimer, const Entity& ta
         if (lua_isfunction(L, -1)) {
             lua_pushvalue(L, self);
             lua_rawgeti(L, LUA_REGISTRYINDEX, target.lua_table_ref());
-            if (lua_pcall(L, 2, 3, 0) == 0 && lua_isnumber(L, -3)) {
-                costs.time = std::max(lua_tonumber(L, -3), kMinReclaimSeconds);
-                costs.energy = std::fabs(lua_tonumber(L, -2));
-                costs.mass = std::fabs(lua_tonumber(L, -1));
+            if (lua_pcall(L, 2, LUA_MULTRET, 0) != 0) {
+                if (lua_isstring(L, -1)) {
+                    spdlog::warn("GetReclaimCosts error: {}", lua_tostring(L, -1));
+                }
                 lua_settop(L, top);
-                return costs;
+                return std::nullopt;
             }
-            if (lua_isstring(L, -1)) spdlog::warn("GetReclaimCosts error: {}", lua_tostring(L, -1));
+            if (lua_gettop(L) - self != 3) {
+                lua_settop(L, top);
+                return std::nullopt;
+            }
+            costs.time = lua_tonumber(L, -3);
+            costs.energy = lua_tonumber(L, -2);
+            costs.mass = lua_tonumber(L, -1);
+            lua_settop(L, top);
+            return costs;
         }
         lua_settop(L, top);
     }
@@ -272,10 +279,14 @@ ReclaimCosts reclaim_costs(lua_State* L, const Unit& reclaimer, const Entity& ta
     number("TimeReclaim", time_mult);
     lua_settop(L, top);
     if (build_rate > 0) {
-        costs.time = std::max(time_mult * std::max(costs.mass, costs.energy) / build_rate / 10.0,
-                              kMinReclaimSeconds);
+        costs.time = time_mult * std::max(costs.mass, costs.energy) / build_rate / 10.0;
     }
     return costs;
+}
+
+/// Moho's QueryReclaimCosts: the time in ticks, at least one.
+f32 reclaim_ticks(f64 seconds) {
+    return std::max(1.0f, static_cast<f32>(seconds * 10.0));
 }
 
 /// The weapon `unit` attacks `target` with: the first of its weapons, in
@@ -1723,7 +1734,7 @@ OrderStep Unit::order_build_mobile(UnitCommand& cmd, f64 dt, SimContext& ctx, f3
             reclaim.target_id = cmd.clearing_prop_id;
             reclaim.approached = cmd.clearing_approached;
             const u32 building = cmd.command_id;
-            const OrderStep step = reclaim_work(reclaim, dt, ctx);
+            const OrderStep step = reclaim_work(reclaim, ctx);
             if (step == OrderStep::Gone) {
                 return OrderStep::Gone;
             }
@@ -2188,15 +2199,47 @@ bool Unit::patrol_leg_reached(const UnitCommand& cmd, const EntityRegistry& regi
            z <= goal_z + 1 + grow;
 }
 
-OrderStep Unit::order_reclaim(UnitCommand& cmd, f64 dt, SimContext& ctx) {
-    const OrderStep step = reclaim_work(cmd, dt, ctx);
+OrderStep Unit::order_reclaim(UnitCommand& cmd, f64 /*dt*/, SimContext& ctx) {
+    const OrderStep step = reclaim_work(cmd, ctx);
     if (step == OrderStep::Next) {
         command_queue_.pop_front();
     }
     return step;
 }
 
-OrderStep Unit::reclaim_work(UnitCommand& cmd, f64 dt, SimContext& ctx) {
+bool Unit::price_reclaim(Entity& target, lua_State* L) {
+    const auto costs = reclaim_costs(L, *this, target, static_cast<f64>(build_rate_));
+    if (!costs) {
+        spdlog::warn("Failed to get valid reclaim costs from the target");
+        run_on_reclaimed(target, L);
+        return false;
+    }
+    reclaim_time_ = reclaim_ticks(costs->time);
+    const f32 energy = static_cast<f32>(costs->energy);
+    const f32 mass = static_cast<f32>(costs->mass);
+    if (!(energy >= 0.0f && mass >= 0.0f)) {
+        spdlog::warn("Invalid reclaim costs from the target");
+        run_on_reclaimed(target, L);
+        return false;
+    }
+    const f32 rate = 1.0f / reclaim_time_;
+    auto& ec = economy();
+    ec.reclaim_mass = mass * rate;
+    ec.reclaim_energy = energy * rate;
+    return true;
+}
+
+bool Unit::time_reclaim(const Entity& target, lua_State* L) {
+    const auto costs = reclaim_costs(L, *this, target, static_cast<f64>(build_rate_));
+    if (!costs) {
+        spdlog::warn("Failed to get valid reclaim costs from the target");
+        return false;
+    }
+    reclaim_time_ = reclaim_ticks(costs->time);
+    return true;
+}
+
+OrderStep Unit::reclaim_work(UnitCommand& cmd, SimContext& ctx) {
     auto& registry = ctx.registry;
     auto* L = ctx.L;
     // Moho's CUnitReclaimTask waits out the move task it sent before it
@@ -2253,11 +2296,9 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, f64 dt, SimContext& ctx) {
         end_approach(cmd);
         if (is_reclaiming()) stop_reclaiming(ctx.L, &ctx.registry);
 
-        const ReclaimCosts costs = reclaim_costs(L, *this, *target, static_cast<f64>(build_rate_));
-        if (costs.mass < 0 || costs.energy < 0 || build_rate_ <= 0) {
+        if (build_rate_ <= 0) {
             return OrderStep::Next;
         }
-        reclaim_rate_ = static_cast<f32>(1.0 / costs.time);
         begin_reclaim(cmd.target_id, ctx.L, ctx.registry);
         if (order_step_ended()) {
             return OrderStep::Gone;
@@ -2268,27 +2309,25 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, f64 dt, SimContext& ctx) {
             economy_->reclaim_energy = 0;
         }
 
-        spdlog::debug("Reclaim start: entity #{} reclaiming #{} "
-                      "(mass={:.0f}, energy={:.0f}, time={:.1f}s)",
-                      entity_id(), cmd.target_id, costs.mass, costs.energy, costs.time);
+        spdlog::debug("Reclaim start: entity #{} reclaiming #{}", entity_id(), cmd.target_id);
     }
 
-    // FAF's patched exe holds a paused unit's reclaim of a prop: no progress
-    // and nothing banked, the order kept (FA-Binary-Patches
+    // FAF's patched exe holds a paused unit's reclaim of a prop: nothing
+    // banked, the order kept (FA-Binary-Patches
     // section/StopReclaimWhenPaused.cpp, in CUnitReclaimTask::TaskTick).
-    reclaim_held_ = reclaim_held_by_pause(*this, registry.find(cmd.target_id), ctx);
+    const bool held = reclaim_held_by_pause(*this, registry.find(cmd.target_id), ctx);
     if (reclaim_wait_ > 0) {
         auto* reclaimed = registry.find(cmd.target_id);
         if (reclaim_wait_ == 2) {
             if (reclaimed && !reclaim_arm_ready(*reclaimed)) {
                 return OrderStep::Hold;
             }
-            if (reclaimed) {
-                const ReclaimCosts costs =
-                    reclaim_costs(L, *this, *reclaimed, static_cast<f64>(build_rate_));
-                auto& ec = economy();
-                ec.reclaim_mass = costs.mass * static_cast<f64>(reclaim_rate_);
-                ec.reclaim_energy = costs.energy * static_cast<f64>(reclaim_rate_);
+            if (reclaimed && !price_reclaim(*reclaimed, L)) {
+                if (order_step_ended()) {
+                    return OrderStep::Gone;
+                }
+                stop_reclaiming(L, &registry);
+                return OrderStep::Next;
             }
             set_unit_state(UnitState::Reclaiming, true);
             // (after its script's GetReclaimCosts, as the task's Processing state)
@@ -2308,6 +2347,10 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, f64 dt, SimContext& ctx) {
     if (reclaimed && reclaim_wears_down(*reclaimed)) {
         if (!reclaim_arm_ready(*reclaimed)) {
             return OrderStep::Hold;
+        }
+        if (!time_reclaim(*reclaimed, L)) {
+            stop_reclaiming(L, &registry);
+            return OrderStep::Next;
         }
         set_unit_state(UnitState::Reclaiming, true);
         // Each tick it wears the unit down, the task makes it its focus
@@ -2345,10 +2388,8 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, f64 dt, SimContext& ctx) {
             stop_reclaiming(L, &registry);
             return OrderStep::Next;
         }
-        const ReclaimCosts costs = reclaim_costs(L, *this, *wreck, static_cast<f64>(build_rate_));
         cmd.target_id = wreck_id;
         reclaim_target_id_ = wreck_id;
-        reclaim_rate_ = static_cast<f32>(1.0 / std::max(costs.time, kMinReclaimSeconds));
         reclaim_wait_ = 2;
         // The wreck is its focus now (SetFocusEntity on what
         // CreateWreckageProp returned).
@@ -2360,7 +2401,7 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, f64 dt, SimContext& ctx) {
     }
 
     // Progress reclaim
-    if (!progress_reclaim(reclaim_held_ ? 0.0 : dt, registry, L)) {
+    if (!progress_reclaim(held, ctx.sim ? ctx.sim->get_army(army()) : nullptr, registry, L)) {
         return OrderStep::Next;
     }
     return OrderStep::Hold;
@@ -3156,15 +3197,12 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
                     return OrderStep::Gone;
                 }
 
-                // Compute own reclaim rate based on own build_rate
-                // (assister contributes speed but NOT duplicate resources
-                //  — only the primary reclaimer sets production rates)
-                const ReclaimCosts costs =
+                const auto costs =
                     reclaim_costs(L, *this, *guarded_reclaim, static_cast<f64>(build_rate_));
-                if (std::max(costs.mass, costs.energy) > 0 && build_rate_ > 0) {
-                    reclaim_rate_ = static_cast<f32>(1.0 / costs.time);
+                if (costs && std::max(costs->mass, costs->energy) > 0 && build_rate_ > 0) {
+                    reclaim_time_ = reclaim_ticks(costs->time);
                 } else {
-                    reclaim_rate_ = 0;
+                    reclaim_time_ = 0;
                 }
 
                 spdlog::info("Guard reclaim assist: entity #{} "
@@ -3174,8 +3212,8 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
 
             if (reclaim_target_id_) {
                 const bool held = reclaim_held_by_pause(*this, guarded_reclaim, ctx);
-                const bool reclaiming_on =
-                    progress_reclaim_assist(held ? 0.0 : dt, registry, ctx.L);
+                const bool reclaiming_on = progress_reclaim_assist(
+                    held, ctx.sim ? ctx.sim->get_army(army()) : nullptr, registry, ctx.L);
                 if (order_step_ended()) {
                     return OrderStep::Gone; // its focus' script
                 }

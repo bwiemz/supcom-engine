@@ -1283,8 +1283,8 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.f64v(ec.energy_maintenance_override);
     w.f64v(ec.storage_mass);
     w.f64v(ec.storage_energy);
-    w.f64v(ec.reclaim_mass);
-    w.f64v(ec.reclaim_energy);
+    w.f32v(ec.reclaim_mass);
+    w.f32v(ec.reclaim_energy);
     w.f64v(ec.produced_mass);
     w.f64v(ec.produced_energy);
     w.f64v(ec.reclaimed_mass);
@@ -1318,11 +1318,10 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.f32v(u.work_progress_);
     w.f32v(u.build_progress_seen_);
     w.id(u.reclaim_target_id_);
-    w.f32v(u.reclaim_rate_);
+    w.f32v(u.reclaim_time_);
     w.i32v(u.reclaim_wait_);
     w.b(u.builder_on_target_);
     w.b(u.arm_awaited_);
-    // reclaim_held_: set by the tick's orders and taken by its bank, false between ticks
     w.id(u.repair_target_id_);
     w.f64v(u.structure_cold_ ? u.structure_cold_->repair_build_time : 0.0);
     w.f64v(u.structure_cold_ ? u.structure_cold_->repair_cost_mass : 0.0);
@@ -1897,8 +1896,8 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
         ec.energy_maintenance_override = r.f64v();
         ec.storage_mass = r.f64v();
         ec.storage_energy = r.f64v();
-        ec.reclaim_mass = r.f64v();
-        ec.reclaim_energy = r.f64v();
+        ec.reclaim_mass = r.f32v();
+        ec.reclaim_energy = r.f32v();
         ec.produced_mass = r.f64v();
         ec.produced_energy = r.f64v();
         ec.reclaimed_mass = r.f64v();
@@ -1974,7 +1973,7 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.work_progress_ = r.f32v();
     u.build_progress_seen_ = r.f32v();
     u.reclaim_target_id_ = r.id();
-    u.reclaim_rate_ = r.f32v();
+    u.reclaim_time_ = r.f32v();
     u.reclaim_wait_ = r.i32v();
     u.builder_on_target_ = r.b();
     u.arm_awaited_ = r.b();
