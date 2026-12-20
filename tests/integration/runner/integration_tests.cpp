@@ -8655,17 +8655,23 @@ void test_impact(TestContext& ctx) {
             error('at ' .. pos[1] .. ',' .. pos[2] .. ' from ' .. at[1] .. ',' .. at[2])
         end
         local vx, vy, vz = p:GetVelocity()
-        local speed = __blueprints[bp].Physics.InitialSpeed or 0
-        if speed <= 0 then error('no InitialSpeed on ' .. bp) end
-        if math.abs(p:GetCurrentSpeed() - speed) > 1e-2 then
-            error('speed ' .. p:GetCurrentSpeed() .. ', blueprint ' .. speed)
+        if vx ~= 0 or vy ~= 0 or vz ~= 0 or p:GetCurrentSpeed() ~= 0 then
+            error('moved ' .. vx .. ',' .. vy .. ',' .. vz .. ' as it was made')
         end
-        if vx <= 0 or math.abs(vy) > 1e-3 or math.abs(vz) > 1e-3 then
+        __osc_aimed = p
+    )");
+    ctx.sim.tick();
+    lua_check("Test 10b: a tick on, its GetVelocity is its move, +X at its InitialSpeed a tick", R"(
+        local p = __osc_aimed
+        local bp = '/projectiles/tdfgauss01/tdfgauss01_proj.bp'
+        local speed = __blueprints[bp].Physics.InitialSpeed or 0
+        if speed <= 0 then error('no InitialSpeed') end
+        local vx, vy, vz = p:GetVelocity()
+        if vx <= 0 or math.abs(vz) > 1e-3 then
             error('heading ' .. vx .. ',' .. vy .. ',' .. vz .. ', not +X')
         end
-        -- Per tick, as Moho's is: ten ticks of it are its speed.
-        if math.abs(vx * 10 - p:GetCurrentSpeed()) > 1e-2 then
-            error('GetVelocity ' .. vx .. ' per tick at speed ' .. p:GetCurrentSpeed())
+        if math.abs(p:GetCurrentSpeed() * 10 - speed) > 0.5 then
+            error('speed ' .. p:GetCurrentSpeed() .. ' a tick, blueprint ' .. speed)
         end
         p:Destroy()
     )");
@@ -8684,9 +8690,12 @@ void test_impact(TestContext& ctx) {
         local bp = '/projectiles/tdfgauss01/tdfgauss01_proj.bp'
         __osc_grow = __osc_tank:CreateProjectile(bp, 0, 30, 0, 0, 0, 1)
         __osc_grow:SetBallisticAcceleration(0) -- level: a fall would change its speed
-        __osc_grow_speed = __osc_grow:GetCurrentSpeed()
         __osc_grow:SetScaleVelocity(2)
         __osc_child = __osc_grow:CreateChildProjectile('/projectiles/tdfgauss02/tdfgauss02_proj.bp')
+    )");
+    ctx.sim.tick();
+    lua_check("setup: its speed a tick on", R"(
+        __osc_grow_speed = __osc_grow:GetCurrentSpeed()
     )");
     ctx.sim.tick();
     lua_check("Test 12: SetScaleVelocity grows it, and leaves its speed", R"(

@@ -217,17 +217,17 @@ void check_collision_beam(SimState& sim, lua_State* L, EntityId beam_id, bool be
         if (e->is_unit() && static_cast<const Unit*>(e)->transport_id()) {
             continue;
         }
-        const auto t =
-            segment_enters(e->collision_shape(), e->position(), e->orientation(), from, to);
-        if (t) {
+        const auto contact =
+            line_contact(e->collision_shape(), e->position(), e->orientation(), from, to);
+        if (contact) {
             if (overflow_hits.empty() && inline_count < kInlineHits) {
-                inline_hits[inline_count++] = {*t, id};
+                inline_hits[inline_count++] = {contact->distance, id};
             } else {
                 if (overflow_hits.empty()) {
                     overflow_hits.reserve(kInlineHits * 2);
                     overflow_hits.assign(inline_hits.begin(), inline_hits.begin() + inline_count);
                 }
-                overflow_hits.emplace_back(*t, id);
+                overflow_hits.emplace_back(contact->distance, id);
             }
         }
     }
@@ -240,7 +240,7 @@ void check_collision_beam(SimState& sim, lua_State* L, EntityId beam_id, bool be
     // The first that lets the weapon hit it (its script may say no: an ally
     // without CollideFriendly, a category on DoNotCollideList), then IgnoresAlly.
     EntityId hit_id{};
-    f32 hit_t = 0.0f;
+    f32 hit_distance = 0.0f;
     if (hit_count > 0) {
         // IgnoresAlly (Moho's UnitWeapon::GetClosestCollision, Steam's exe 0x006DD4C4): when its
         // weapon has it, a unit on the Air layer that isn't the enemy of the beam's unit doesn't
@@ -256,7 +256,7 @@ void check_collision_beam(SimState& sim, lua_State* L, EntityId beam_id, bool be
         }
         const int weapon = weapon_ref(registry, *beam);
         for (size_t i = 0; i < hit_count; ++i) {
-            const auto [t, id] = hit_begin[i];
+            const auto [distance, id] = hit_begin[i];
             const Entity* e = registry.find(id);
             if (!e || e->destroyed()) continue;
             const bool allowed = weapon_allowed(L, *e, weapon);
@@ -270,7 +270,7 @@ void check_collision_beam(SimState& sim, lua_State* L, EntityId beam_id, bool be
                 continue;
             }
             hit_id = id;
-            hit_t = t;
+            hit_distance = distance;
             break;
         }
     }
@@ -280,7 +280,7 @@ void check_collision_beam(SimState& sim, lua_State* L, EntityId beam_id, bool be
     // past its reach doesn't.
     f32 reached = reach;
     if (hit_id) {
-        reached = struck_reach(*registry.find(hit_id), from, hit_t * sweep);
+        reached = struck_reach(*registry.find(hit_id), from, hit_distance);
     }
     const char* type = nullptr;
     bool on_water = false;

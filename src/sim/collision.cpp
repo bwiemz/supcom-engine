@@ -1,5 +1,6 @@
 #include "sim/collision.hpp"
 #include "map/terrain.hpp"
+#include "sim/pose.hpp"
 
 extern "C" {
 #include <lua.h>
@@ -74,68 +75,99 @@ f32 collision_reach(const CollisionShape& shape) {
     return 0;
 }
 
-std::optional<f32> segment_enters(const CollisionShape& shape, const Vector3& position,
-                                  const Quaternion& orientation, const Vector3& from,
-                                  const Vector3& to) {
-    if (shape.type == CollisionShapeType::NONE) return std::nullopt;
-    // In the shape's own frame, centred on it.
-    Vector3 a = to_local(from, position, orientation);
-    Vector3 b = to_local(to, position, orientation);
-    a = {a.x - shape.cx, a.y - shape.cy, a.z - shape.cz};
-    b = {b.x - shape.cx, b.y - shape.cy, b.z - shape.cz};
-    const Vector3 d{b.x - a.x, b.y - a.y, b.z - a.z};
+Segment3 segment3(const Vector3& from, const Vector3& to) {
+    const Vector3 half{(to.x - from.x) * 0.5f, (to.y - from.y) * 0.5f, (to.z - from.z) * 0.5f};
+    const f32 extent = std::sqrt((half.y * half.y + half.z * half.z) + half.x * half.x);
+    Vector3 direction{};
+    if (extent > 0.0f) {
+        const f32 inverse = 1.0f / extent;
+        direction = {half.x * inverse, half.y * inverse, half.z * inverse};
+    }
+    return {{from.x + half.x, from.y + half.y, from.z + half.z}, direction, extent};
+}
+
+std::optional<LineContact> line_contact(const CollisionShape& shape, const Vector3& position,
+                                        const Quaternion& orientation, const Vector3& from,
+                                        const Vector3& to) {
+    if (shape.type == CollisionShapeType::NONE) {
+        return std::nullopt;
+    }
+    const Segment3 line = segment3(from, to);
+    const Vector3 offset = mult_quad_vec(orientation, {shape.cx, shape.cy, shape.cz});
+    const Vector3 centre{position.x + offset.x, position.y + offset.y, position.z + offset.z};
+    const Vector3 diff{line.origin.x - centre.x, line.origin.y - centre.y,
+                       line.origin.z - centre.z};
+    const Vector3& dir = line.direction;
+    f32 t = 0.0f;
 
     if (shape.type == CollisionShapeType::SPHERE) {
-        // Wild Magic's FindSegment3Sphere3 (Steam's exe 0x00A77360), which
-        // CColPrimitive_Sphere::CollideLine runs. Along the segment, |p|^2 - r^2
-        // is dd t^2 + 2 half_b t + c: `c` at its start, `end` at its end.
         const f32 r2 = shape.sx * shape.sx;
-        const f32 c = a.x * a.x + a.y * a.y + a.z * a.z - r2;
-        const f32 dd = d.x * d.x + d.y * d.y + d.z * d.z;
-        if (dd <= 0) return std::nullopt;
-        const f32 half_b = a.x * d.x + a.y * d.y + a.z * d.z;
-        const f32 disc = half_b * half_b - dd * c;
-        if (disc < 0) return std::nullopt; // passing by
-        const f32 end = dd + 2.0f * half_b + c;
-        if (c * end <= 0) {
-            // One end in, the other out: where it comes in, or where it goes out.
-            const f32 root = std::sqrt(disc);
-            return (c > 0 ? -half_b - root : -half_b + root) / dd;
+        const f32 a0 = ((diff.x * diff.x + diff.y * diff.y) + diff.z * diff.z) - r2;
+        const f32 a1 = (dir.x * diff.x + dir.y * diff.y) + dir.z * diff.z;
+        const f32 discr = a1 * a1 - a0;
+        if (discr < 0.0f) {
+            return std::nullopt;
         }
-        // Both ends out: where it comes in, if it passes through between them
-        // (where it grazes, within Wild Magic's 1e-6 of a tangent, per unit
-        // length squared). Both in: nothing.
-        if (!(c > 0 && half_b < 0 && -half_b < dd)) return std::nullopt;
-        if (disc < 1e-6f * dd) return -half_b / dd;
-        return (-half_b - std::sqrt(disc)) / dd;
+        const f32 tmp0 = line.extent * line.extent + a0;
+        const f32 tmp1 = (2.0f * a1) * line.extent;
+        const f32 qm = tmp0 - tmp1;
+        const f32 qp = tmp0 + tmp1;
+        if (static_cast<f64>(qm) * static_cast<f64>(qp) <= 0.0) {
+            const f32 root = std::sqrt(discr);
+            t = qm > 0.0f ? -a1 - root : -a1 + root;
+        } else if (qm > 0.0f && std::fabs(a1) < line.extent) {
+            t = discr >= 1e-6f ? -a1 - std::sqrt(discr) : -a1;
+        } else {
+            return std::nullopt;
+        }
+    } else {
+        const QuatBasis basis(orientation);
+        const Vector3 axes[3] = {basis.axis_x(), basis.axis_y(), basis.axis_z()};
+        const f32 extents[3] = {shape.sx, shape.sy, shape.sz};
+        f32 origin[3];
+        f32 along[3];
+        for (int i = 0; i < 3; ++i) {
+            origin[i] = (diff.x * axes[i].x + diff.y * axes[i].y) + diff.z * axes[i].z;
+            along[i] = (dir.x * axes[i].x + dir.y * axes[i].y) + dir.z * axes[i].z;
+        }
+        f32 t0 = -line.extent;
+        f32 t1 = line.extent;
+        const auto clip = [&](f32 denom, f32 numer) {
+            if (denom > 0.0f) {
+                if (numer > denom * t1) {
+                    return false;
+                }
+                if (numer > denom * t0) {
+                    t0 = numer / denom;
+                }
+                return true;
+            }
+            if (denom < 0.0f) {
+                if (numer > denom * t0) {
+                    return false;
+                }
+                if (numer > denom * t1) {
+                    t1 = numer / denom;
+                }
+                return true;
+            }
+            return !(numer > 0.0f);
+        };
+        bool kept = true;
+        for (int i = 0; i < 3 && kept; ++i) {
+            kept =
+                clip(along[i], -origin[i] - extents[i]) && clip(-along[i], origin[i] - extents[i]);
+        }
+        if (!kept || (t0 == -line.extent && t1 == line.extent)) {
+            return std::nullopt;
+        }
+        t = t0;
     }
 
-    // Box (Wild Magic's segment-box query, not solid, which
-    // CColPrimitive_Box::CollideLine runs): the slabs' overlap along the segment.
-    f32 enter = 0.0f;
-    f32 leave = 1.0f;
-    bool inside = true;
-    const f32 starts[3] = {a.x, a.y, a.z};
-    const f32 deltas[3] = {d.x, d.y, d.z};
-    const f32 halves[3] = {shape.sx, shape.sy, shape.sz};
-    for (int axis = 0; axis < 3; ++axis) {
-        const f32 s = starts[axis];
-        const f32 h = halves[axis];
-        if (s < -h || s > h) inside = false;
-        if (std::abs(deltas[axis]) < 1e-9f) {
-            if (s < -h || s > h) return std::nullopt;
-            continue;
-        }
-        f32 t0 = (-h - s) / deltas[axis];
-        f32 t1 = (h - s) / deltas[axis];
-        if (t0 > t1) std::swap(t0, t1);
-        enter = std::max(enter, t0);
-        leave = std::min(leave, t1);
-        if (enter > leave) return std::nullopt;
-    }
-    // Starting inside: met where it starts if it leaves before its end, else not at all.
-    if (inside) return leave < 1.0f ? std::optional<f32>(0.0f) : std::nullopt;
-    return enter;
+    const Vector3 at{line.origin.x + t * dir.x, line.origin.y + t * dir.y,
+                     line.origin.z + t * dir.z};
+    const Vector3 d{at.x - from.x, at.y - from.y, at.z - from.z};
+    return LineContact{at, std::sqrt((d.x * d.x + d.y * d.y) + d.z * d.z)};
 }
 
 Vector3 collision_centre(const Entity& e) {

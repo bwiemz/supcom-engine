@@ -289,6 +289,8 @@ public:
     virtual void advance_coords();
     /// Whether advance_coords() could change any state or notify the registry.
     virtual bool needs_coord_advance() const;
+    /// Moho's script-set pending transform: at a velocity scale of 1.
+    virtual void reset_velocity_scale() {}
     bool in_dirty_coords() const { return in_dirty_coords_; }
     void set_in_dirty_coords(bool dirty) { in_dirty_coords_ = dirty; }
     void mark_coord_dirty();

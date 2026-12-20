@@ -332,6 +332,7 @@ static int entity_SetPosition(lua_State* L) {
         // is committed at once and shown as a jump.
         e->set_orientation(e->orientation());
         e->set_position(v);
+        e->reset_velocity_scale();
         if (lua_toboolean(L, 3)) {
             e->note_snap();
             e->place_now();
@@ -380,6 +381,7 @@ static int entity_SetOrientation(lua_State* L) {
         lua_pop(L, 1);
         e->set_position(e->position());
         e->set_orientation(q);
+        e->reset_velocity_scale();
         if (lua_toboolean(L, 3)) {
             e->place_now();
         }

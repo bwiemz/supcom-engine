@@ -101,9 +101,8 @@ public:
     void record_removed(EntityId id);
     void record_collider_changed(const Entity& entity);
     bool delta_affects_segment(f32 min_x, f32 max_x, f32 min_y, f32 max_y, f32 min_z, f32 max_z,
-                               const std::pair<f32, EntityId>* hits, u8 hit_count,
-                               EntityId launcher_id, EntityId target_id,
-                               bool check_entity_collisions) const noexcept;
+                               const EntityId* hit_ids, u8 hit_count, EntityId launcher_id,
+                               EntityId target_id, bool check_entity_collisions) const noexcept;
 
 private:
     static constexpr i32 kLargeBucket = -2;

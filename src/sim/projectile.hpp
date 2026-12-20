@@ -52,6 +52,16 @@ struct ProjectileFlightInputs {
     bool exact_equals(const ProjectileFlightInputs& o) const;
 };
 
+struct ProjectileLineHit {
+    f32 distance = 0.0f;
+    EntityId id{};
+    Vector3 at;
+
+    friend bool operator<(const ProjectileLineHit& a, const ProjectileLineHit& b) {
+        return a.distance < b.distance || (a.distance == b.distance && a.id < b.id);
+    }
+};
+
 /// Result of a pure read-only parallel flight + collision sweep for a ballistic or
 /// tracking, unattached projectile (consumed serially in EntityId/walk order).
 struct ProjectileSpeculativeStep {
@@ -79,12 +89,10 @@ struct ProjectileSpeculativeStep {
     bool ground = false;
     bool has_water_crossing = false;
 
-    Vector3 sweep_start;
-    Vector3 sweep_end;
     Vector3 sweep_min;
     Vector3 sweep_max;
-    f32 sweep_length = 1.0f;
-    std::array<std::pair<f32, EntityId>, kMaxInlineHits> hits{};
+    f32 moved = 0.0f;
+    std::array<ProjectileLineHit, kMaxInlineHits> hits{};
     u8 hit_count = 0;
     bool hits_overflowed = false;
 
@@ -213,6 +221,14 @@ public:
     EntityId impact_entity_id{};
     std::string impact_kind;
     bool impact_waiting() const { return impact_interpolation >= 0.0f; }
+    /// Moho's mCurImpactValue and mPendingVelocityScale.
+    f32 velocity_scale = 1.0f;
+    f32 pending_velocity_scale = 1.0f;
+    /// Moho's Entity::GetVelocity, per tick.
+    Vector3 frame_velocity() const;
+    void advance_coords() override;
+    bool needs_coord_advance() const override;
+    void reset_velocity_scale() override { set_pending_velocity_scale(1.0f); }
     Vector3 launch_position;
     Quaternion launch_orientation;
     u32 launch_tick = 0;
@@ -333,6 +349,7 @@ private:
     }
     void record_impact(const Vector3& at, f32 interpolation, const Entity* hit, const char* type,
                        const map::Terrain* terrain);
+    void set_pending_velocity_scale(f32 scale);
     /// Whether its script and `other`'s both let them meet
     /// (OnCollisionCheck, each given the other).
     bool collision_allowed(lua_State* L, EntityRegistry& registry, Entity& other);

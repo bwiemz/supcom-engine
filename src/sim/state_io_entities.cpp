@@ -2624,6 +2624,8 @@ void StateIO::save(StateWriter& w, const Projectile& p) {
     w.f32v(p.impact_interpolation);
     w.id(p.impact_entity_id);
     w.str(p.impact_kind);
+    w.f32v(p.velocity_scale);
+    w.f32v(p.pending_velocity_scale);
     w.b(p.in_water);
     // info_: the sim's blueprint info, by blueprint (load_sim_state); launch_position,
     // launch_orientation, launch_tick: the display's, for the frame of its first step
@@ -2681,6 +2683,8 @@ void StateIO::load(StateReader& r, Projectile& p) {
     p.impact_interpolation = r.f32v();
     p.impact_entity_id = r.id();
     p.impact_kind = r.str();
+    p.velocity_scale = r.f32v();
+    p.pending_velocity_scale = r.f32v();
     p.in_water = r.b();
 }
 
