@@ -976,25 +976,6 @@ TEST_CASE("Each SetConsumptionActive(false) a Lua thread calls banks the request
     CHECK(w.number("income") == Catch::Approx(2.0 * calls));
 }
 
-TEST_CASE("Reclaim is banked in the order phase", "[tick-phases]") {
-    Phases w;
-    w.brain("brain", 0);
-    Unit& eng = w.make("eng", "tank", 1, 100.0f, 100.0f);
-    eng.economy().reclaim_mass = 10.0;
-    w.sim.tick();
-    REQUIRE(w.run(
-        "seen = {} killed = 0 ForkThread(function()"
-        "   killed = GetGameTick() eng:Kill()"
-        "   while true do WaitTicks(1) seen[GetGameTick()] = brain:GetEconomyIncome('MASS') end"
-        " end)"));
-    for (int t = 0; t < 3; ++t) {
-        w.sim.tick();
-    }
-    REQUIRE(w.number("killed") > 0);
-    REQUIRE(w.run("next = seen[killed + 1]"));
-    CHECK(w.number("next") == Catch::Approx(1.0));
-}
-
 TEST_CASE("A resource a Lua thread gives is income at the next economy, stored through it",
           "[tick-phases]") {
     Phases w;
@@ -1685,6 +1666,38 @@ void lua_handle(Phases& w, const char* global, osc::sim::Entity& e) {
 }
 
 } // namespace
+
+TEST_CASE("Reclaim is banked in the order phase", "[tick-phases]") {
+    Phases w;
+    w.brain("brain", 0);
+    Unit& eng = w.make("eng", "tank", 1, 100.0f, 100.0f);
+    eng.add_category("RECLAIM");
+    eng.set_build_rate(10.0f);
+    eng.set_max_build_distance(10.0f);
+    REQUIRE(w.run("function Plain:GetReclaimCosts() return 1, 0, 10 end"));
+    auto owned = std::make_unique<osc::sim::Prop>();
+    osc::sim::Prop& wreck = *owned;
+    wreck.set_position({102.0f, 10.0f, 100.0f});
+    wreck.reclaimable_category = true;
+    UnitCommand reclaim;
+    reclaim.type = CommandType::Reclaim;
+    reclaim.target_id = w.sim.entity_registry().register_entity(std::move(owned));
+    lua_handle(w, "wreck", wreck);
+    eng.push_command(reclaim, false);
+    tick_until([&] { w.sim.tick(); }, "the reclaim takes in mass", 20,
+               [&] { return w.sim.get_army(0)->economy().mass.reclaimed > 0.0f; });
+    REQUIRE(w.run(
+        "seen = {} killed = 0 ForkThread(function()"
+        "   killed = GetGameTick() eng:Kill()"
+        "   while true do WaitTicks(1) seen[GetGameTick()] = brain:GetEconomyIncome('MASS') end"
+        " end)"));
+    for (int t = 0; t < 3; ++t) {
+        w.sim.tick();
+    }
+    REQUIRE(w.number("killed") > 0);
+    REQUIRE(w.run("next = seen[killed + 1]"));
+    CHECK(w.number("next") == Catch::Approx(1.0));
+}
 
 TEST_CASE("A chain of attached entities follows its root the tick the root moves, whichever was "
           "made first",

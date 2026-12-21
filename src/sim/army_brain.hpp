@@ -63,7 +63,7 @@ struct ResourceState {
     f64 income = 0.0;
     f64 requested = 0.0;
     f32 stored = 0.0f;   ///< a float, as Moho's mTotals.mStored
-    f64 reclaimed = 0.0; ///< reclaim's total (Moho's mTotals.mReclaimed)
+    f32 reclaimed = 0.0f; ///< a float, as Moho's mTotals.mReclaimed
     f32 max_storage = 200.0f;
 };
 
@@ -191,10 +191,10 @@ public:
         pending_mass_ += mass;
         pending_energy_ += energy;
     }
-    void bank_reclaim(f64 mass, f64 energy) {
-        bank(mass, energy);
-        reclaim_mass_ += mass;
-        reclaim_energy_ += energy;
+    void bank_reclaim(f32 mass, f32 energy, f64 dt) {
+        bank(mass / dt, energy / dt);
+        economy_.mass.reclaimed += mass;
+        economy_.energy.reclaimed += energy;
     }
     void update_unit_cap_stats(const EntityRegistry& registry);
     /// A request beyond its units' own, for the next update_economy only: an
@@ -506,8 +506,6 @@ private:
     f64 extra_storage_energy_ = 0.0;
     f64 pending_mass_ = 0.0;
     f64 pending_energy_ = 0.0;
-    f64 reclaim_mass_ = 0.0;
-    f64 reclaim_energy_ = 0.0;
     f64 bank_mass_ = 0.0;
     f64 bank_energy_ = 0.0;
 
