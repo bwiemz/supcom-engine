@@ -56,11 +56,11 @@ struct Scene {
     Unit* enemy = nullptr;
     Weapon* weapon = nullptr;
     explicit Scene(const std::string& fog = "none", bool ridge = false,
-                   const char* enemy_motion = "RULEUMT_None") {
+                   const char* enemy_motion = "RULEUMT_None", f32 z = 64.0f) {
         std::vector<osc::u16> heights(129 * 129, 1000);
         if (ridge) {
-            for (int z = 0; z <= 128; ++z) {
-                heights[static_cast<size_t>(z) * 129 + 69] = 4000;
+            for (int row = 0; row <= 128; ++row) {
+                heights[static_cast<size_t>(row) * 129 + 69] = 4000;
             }
         }
         osc::map::Heightmap hm(128, 128, 1.0f / 128.0f, std::move(heights));
@@ -70,8 +70,8 @@ struct Scene {
         sim.add_army("ARMY_2", "ARMY_2");
         sim.set_fog_of_war(fog);
         sim.set_victory_condition("sandbox");
-        gun = unit(sim, 0, 64.0f, 64.0f);
-        enemy = unit(sim, 1, 74.0f, 64.0f, enemy_motion);
+        gun = unit(sim, 0, 64.0f, z);
+        enemy = unit(sim, 1, 74.0f, z, enemy_motion);
         auto w = std::make_unique<Weapon>();
         w->max_range = 20.0f;
         w->damage = 10.0f;
@@ -258,7 +258,7 @@ TEST_CASE("A weapon passes over an enemy the ground hides, unless WeaponTerrainB
     for (const bool ridge : {false, true}) {
         for (const bool test : {true, false}) {
             CAPTURE(ridge, test);
-            Scene s("none", ridge);
+            Scene s("none", ridge, "RULEUMT_None", 64.5f);
             s.sim.con_vars().weapon_terrain_blockage_test = test;
             CHECK(s.picks(s.enemy) == (!ridge || !test));
         }

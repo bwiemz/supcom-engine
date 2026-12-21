@@ -76,14 +76,8 @@ f32 collision_reach(const CollisionShape& shape) {
 }
 
 Segment3 segment3(const Vector3& from, const Vector3& to) {
-    const Vector3 half{(to.x - from.x) * 0.5f, (to.y - from.y) * 0.5f, (to.z - from.z) * 0.5f};
-    const f32 extent = std::sqrt((half.y * half.y + half.z * half.z) + half.x * half.x);
-    Vector3 direction{};
-    if (extent > 0.0f) {
-        const f32 inverse = 1.0f / extent;
-        direction = {half.x * inverse, half.y * inverse, half.z * inverse};
-    }
-    return {{from.x + half.x, from.y + half.y, from.z + half.z}, direction, extent};
+    const map::Segment s = map::segment(from.x, from.y, from.z, to.x, to.y, to.z);
+    return {{s.ox, s.oy, s.oz}, {s.dx, s.dy, s.dz}, s.extent};
 }
 
 std::optional<LineContact> line_contact(const CollisionShape& shape, const Vector3& position,

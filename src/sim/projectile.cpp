@@ -134,6 +134,28 @@ Vector3 lerp_vec3(const Vector3& a, const Vector3& b, f32 t) {
     return {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t};
 }
 
+/// Moho's CheckCollision finds no ground past the map's edge. FAF's exe carries the edge's height
+/// on outwards (FA-Binary-Patches section/Fixes/ProjectileMapEdgeCollision.cpp).
+std::optional<GroundHit> ground_hit(const map::Heightmap& ground, const Vector3& from,
+                                    const Vector3& to, bool faf) {
+    const map::Segment step = map::segment(from.x, from.y, from.z, to.x, to.y, to.z);
+    const f32 moved = step.extent * 2.0f;
+    if (const auto hit = ground.intersect(step)) {
+        return GroundHit{{hit->x, hit->y, hit->z}, hit->distance, hit->distance / moved};
+    }
+    if (!faf || (to.x >= 0.0f && to.z >= 0.0f && to.x <= static_cast<f32>(ground.map_width()) &&
+                 to.z <= static_cast<f32>(ground.map_height()))) {
+        return std::nullopt;
+    }
+    const f32 edge = ground.get_height(to.x, to.z);
+    if (!(edge > to.y)) {
+        return std::nullopt;
+    }
+    const f32 t = from.y > edge ? (from.y - edge) / (from.y - to.y) : 0.0f;
+    return GroundHit{
+        {(to.x - from.x) * t + from.x, edge, (to.z - from.z) * t + from.z}, t * moved, t};
+}
+
 } // namespace
 
 bool ProjectileFlightInputs::exact_equals(const ProjectileFlightInputs& o) const {
@@ -222,9 +244,7 @@ bool Projectile::speculate_step(f64 dt, u32 tick, const EntityRegistry& registry
     out.spec_target_pos = {};
     out.spec_has_target_vel = false;
     out.spec_target_vel = {};
-    out.surface_t = 2.0f;
-    out.surface_type = nullptr;
-    out.ground = false;
+    out.ground.reset();
     out.has_water_crossing = false;
     out.sweep_min = {};
     out.sweep_max = {};
@@ -379,10 +399,8 @@ bool Projectile::speculate_step(f64 dt, u32 tick, const EntityRegistry& registry
         const f32 water = terrain->water_elevation();
         if (terrain->has_water() && ((in_water && pos.y > water) || (!in_water && water > pos.y))) {
             out.has_water_crossing = true;
-        } else if (const auto t = terrain_crossing(*terrain, from, pos)) {
-            out.surface_t = *t;
-            out.surface_type = nullptr;
-            out.ground = true;
+        } else {
+            out.ground = ground_hit(terrain->heightmap(), from, pos, registry.faf_exe());
         }
     }
 
@@ -437,7 +455,7 @@ bool Projectile::speculate_step(f64 dt, u32 tick, const EntityRegistry& registry
             }
             const auto contact =
                 line_contact(e->collision_shape(), e->position(), e->orientation(), start, end);
-            if (contact && (out.surface_t > 1.0f || out.surface_t * moved > contact->distance)) {
+            if (contact && (!out.ground || out.ground->interpolation * moved > contact->distance)) {
                 if (out.hit_count < ProjectileSpeculativeStep::kMaxInlineHits) {
                     out.hits[out.hit_count++] = {contact->distance, id, contact->at};
                 } else {
@@ -568,13 +586,9 @@ void Projectile::update(f64 dt, EntityRegistry& registry, lua_State* L, const ma
                     break;
                 }
                 if (destroyed() || !in_registry()) return;
-                if (!impact && spec->surface_t <= 1.0f) {
-                    Vector3 at = lerp_vec3(from, pos, spec->surface_t);
-                    if (spec->surface_type && terrain) {
-                        at.y = terrain->water_elevation();
-                    }
-                    impact = PathImpact{at, spec->surface_t, nullptr,
-                                        spec->ground ? "Terrain" : spec->surface_type};
+                if (!impact && spec->ground) {
+                    impact = PathImpact{spec->ground->at, spec->ground->interpolation, nullptr,
+                                        "Terrain"};
                 }
             }
             if (destroyed() || !in_registry()) return;
@@ -848,9 +862,8 @@ std::optional<Projectile::PathImpact> Projectile::collide(const Vector3& from,
     // FAF's patched exe last, and not if the ground came first (FA-Binary-Patches
     // hooks/FixCollisions.cpp). A shell that DestroyOnWater ends where it crosses, as it goes
     // in (retail) or either way (FAF's); the ground, if nearer, instead.
-    f32 surface_t = 2.0f;
-    const char* surface_type = nullptr;
-    bool ground = false;
+    const f32 moved = segment3(from, to).extent * 2.0f;
+    std::optional<PathImpact> surface;
     if (terrain && collide_surface) {
         const bool faf = registry.faf_exe();
         const f32 water = terrain->water_elevation();
@@ -872,28 +885,33 @@ std::optional<Projectile::PathImpact> Projectile::collide(const Vector3& from,
             return call_script(L, registry, in_water ? "OnEnterWater" : "OnExitWater");
         };
         if (crossing != Crossing::None && !faf && !change_layer()) return std::nullopt;
-        // Along the step's line from where it was (0 when level with the water). One behind
-        // the step's start ends nothing: Moho's interpolation there, below 0, is no impact.
-        f32 water_t = 0.0f;
+        // Where the step's line from where it was meets the water's plane (where it was, if level
+        // with it). One behind the step's start ends nothing: Moho's interpolation there, below 0,
+        // is no impact.
+        f32 water_distance = 0.0f;
         if (crossing != Crossing::None) {
-            const f32 dy = to.y - from.y;
-            if (dy != 0.0f) water_t = (water - from.y) / dy;
-            if (destroy_on_water && (faf || crossing == Crossing::Enter) && water_t >= 0.0f) {
-                surface_t = water_t;
-                surface_type = "Water";
-                ground = false;
+            PathImpact met{from, 0.0f, nullptr, "Water"};
+            const Vector3 way = normalized_moho({to.x - from.x, to.y - from.y, to.z - from.z});
+            if (way.y != 0.0f) {
+                water_distance = (water - from.y) / way.y;
+                met.at = {from.x + way.x * water_distance, from.y + way.y * water_distance,
+                          from.z + way.z * water_distance};
+                met.interpolation = water_distance / moved;
+            }
+            if (destroy_on_water && (faf || crossing == Crossing::Enter) &&
+                met.interpolation >= 0.0f) {
+                surface = met;
             }
         }
         bool ground_first = false;
-        if (const auto t = terrain_crossing(*terrain, from, to);
-            t && (surface_t > 1.0f || *t < surface_t)) {
-            surface_t = *t;
-            surface_type = nullptr;
-            ground = true;
-            ground_first = !(*t > water_t);
+        if (const auto hit = ground_hit(terrain->heightmap(), from, to, faf);
+            hit && (!surface || surface->interpolation * moved > hit->distance)) {
+            surface = PathImpact{hit->at, hit->interpolation, nullptr, "Terrain"};
+            ground_first = !(hit->distance > water_distance);
         }
-        if (crossing != Crossing::None && faf && !ground_first && !change_layer())
+        if (crossing != Crossing::None && faf && !ground_first && !change_layer()) {
             return std::nullopt;
+        }
     }
 
     // What it meets on the way, nearest first, each asked again every tick. Retail's
@@ -941,7 +959,6 @@ std::optional<Projectile::PathImpact> Projectile::collide(const Vector3& from,
         std::array<ProjectileLineHit, kInlineHits> inline_hits;
         size_t inline_count = 0;
         std::vector<ProjectileLineHit> overflow_hits;
-        const f32 moved = segment3(from, to).extent * 2.0f;
 
         const auto test_candidate = [&](const Entity* e) {
             if (!e || e->destroyed()) return;
@@ -961,7 +978,7 @@ std::optional<Projectile::PathImpact> Projectile::collide(const Vector3& from,
             }
             const auto contact =
                 line_contact(e->collision_shape(), e->position(), e->orientation(), start, end);
-            if (contact && (surface_t > 1.0f || surface_t * moved > contact->distance)) {
+            if (contact && (!surface || surface->interpolation * moved > contact->distance)) {
                 const ProjectileLineHit hit{contact->distance, id, contact->at};
                 if (overflow_hits.empty() && inline_count < kInlineHits) {
                     inline_hits[inline_count++] = hit;
@@ -1009,14 +1026,7 @@ std::optional<Projectile::PathImpact> Projectile::collide(const Vector3& from,
         }
     }
 
-    if (surface_t > 1.0f) {
-        return std::nullopt;
-    }
-    Vector3 at = lerp_vec3(from, to, surface_t);
-    if (surface_type && terrain) {
-        at.y = terrain->water_elevation();
-    }
-    return PathImpact{at, surface_t, nullptr, ground ? "Terrain" : surface_type};
+    return surface;
 }
 
 std::optional<Projectile::PathImpact> Projectile::detonate_band(const Vector3& from,

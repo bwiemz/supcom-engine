@@ -193,11 +193,27 @@ TEST_CASE("A line meets the heightfield where Moho's intersection does", "[map]"
     CHECK_FALSE(flat.intersect(5, std::numeric_limits<f32>::quiet_NaN(), 5, 1, 0, 0, 0.0f, 10.0f));
 }
 
+TEST_CASE("A line over the ground along its cells' diagonal meets nothing", "[map]") {
+    const Heightmap flat = grid(64, 10, {{60, 3, 200}});
+    const f32 k = std::sqrt(0.5f);
+    CHECK_FALSE(flat.intersect(1.5f, 11, 14.5f, k, 0, k, 0.0f, 40.0f));
+    CHECK_FALSE(flat.intersect(4, 11, 2, -k, 0, -k, 0.0f, 40.0f));
+    CHECK_FALSE(terrain_blocks_shot(flat, 1.5f, 10, 14.5f, 21.5f, 10.5f, 34.5f, ShotArc::Straight));
+}
+
+TEST_CASE("A line exactly along a line of the grid leaves cells out, as Moho's walk does",
+          "[map]") {
+    const Heightmap post = grid(32, 0, {{5, 8, 100}});
+    CHECK_FALSE(post.intersect(0.5f, 5, 8, 1, 0, 0, 0.0f, 24.0f));
+    CHECK(post.intersect(0.5f, 5, 8.25f, 1, 0, 0, 0.0f, 24.0f));
+}
+
 namespace {
 
-// Verbatim original 1x1 DDA Heightmap::intersect oracle for bit-exact fuzz verification.
-std::optional<f32> intersect_reference_1x1(const Heightmap& hm, f32 px, f32 py, f32 pz, f32 dx,
-                                           f32 dy, f32 dz, f32 start, f32 end) {
+// Moho's triangle test in every cell a line crosses, one after another. `top` is the grid's
+// highest point.
+std::optional<f32> intersect_reference_1x1(const Heightmap& hm, f32 top, f32 px, f32 py, f32 pz,
+                                           f32 dx, f32 dy, f32 dz, f32 start, f32 end) {
     for (const f32 v : {px, py, pz, dx, dy, dz, start, end})
         if (!std::isfinite(v)) return std::nullopt;
     struct Pt {
@@ -207,7 +223,7 @@ std::optional<f32> intersect_reference_1x1(const Heightmap& hm, f32 px, f32 py, 
         return {p.x + d.x * t, p.y + d.y * t, p.z + d.z * t};
     };
     const auto dot = [](const Pt& a, const Pt& b) -> f32 {
-        return a.x * b.x + a.y * b.y + a.z * b.z;
+        return (a.z * b.z + a.y * b.y) + a.x * b.x;
     };
     const Pt pos{px, py, pz};
     const Pt dir{dx, dy, dz};
@@ -225,7 +241,7 @@ std::optional<f32> intersect_reference_1x1(const Heightmap& hm, f32 px, f32 py, 
         !clip(pz, dz, static_cast<f32>(hm.grid_height() - 1)))
         return std::nullopt;
     if (dy != 0.0f) {
-        const f32 t = (hm.max_height() - py) / dy;
+        const f32 t = (top - py) / dy;
         if (dy >= 0.0f) {
             if (t <= end) end = t;
         } else if (t > start) {
@@ -252,11 +268,15 @@ std::optional<f32> intersect_reference_1x1(const Heightmap& hm, f32 px, f32 py, 
             const f32 y01 = hm.get_height_at_grid(ux, uz + 1);
             normal = {y01 - y11, 1.0f, y00 - y01};
         }
-        const f32 inv_len = 1.0f / std::sqrt(dot(normal, normal));
+        const f32 inv_len =
+            1.0f / std::sqrt((normal.x * normal.x + normal.y * normal.y) + normal.z * normal.z);
         normal = {normal.x * inv_len, normal.y * inv_len, normal.z * inv_len};
-        const f32 plane = dot(normal, Pt{static_cast<f32>(x), y00, static_cast<f32>(z)});
+        const f32 plane =
+            (normal.z * static_cast<f32>(z) + normal.x * static_cast<f32>(x)) + normal.y * y00;
         if (dot(p1, normal) - plane < 0.0f) return from;
-        if (dot(p2, normal) - plane >= 0.0f) return std::nullopt;
+        if (!(dot(p2, normal) - plane < 0.0f)) {
+            return std::nullopt;
+        }
         return -((dot(pos, normal) - plane) / dot(dir, normal));
     };
     const auto cell = [&](i32 x, i32 z, f32 t0, f32 t1) -> std::optional<f32> {
@@ -369,6 +389,12 @@ TEST_CASE("Hierarchical Heightmap::intersect matches 1x1 DDA bit-for-bit across 
             const f32 fw = static_cast<f32>(sp.w);
             const f32 fh = static_cast<f32>(sp.h);
             const f32 mh = std::max(hm.max_height(), 1.0f);
+            f32 top = 0.0f;
+            for (u32 z = 0; z <= sp.h; ++z) {
+                for (u32 x = 0; x <= sp.w; ++x) {
+                    top = std::max(top, hm.get_height_at_grid(x, z));
+                }
+            }
             for (u32 i = 0; i < count; ++i) {
                 const u32 mode = i % 10;
                 f32 px = next_f(-4.0f, fw + 4.0f);
@@ -421,7 +447,8 @@ TEST_CASE("Hierarchical Heightmap::intersect matches 1x1 DDA bit-for-bit across 
                 }
 
                 const auto got = hm.intersect(px, py, pz, dx, dy, dz, start, end);
-                const auto ref = intersect_reference_1x1(hm, px, py, pz, dx, dy, dz, start, end);
+                const auto ref =
+                    intersect_reference_1x1(hm, top, px, py, pz, dx, dy, dz, start, end);
                 INFO("map=" << sp.w << "x" << sp.h << " scale=" << sp.scale << " cliffs="
                             << sp.cliffs << " max_h=" << hm.max_height() << " ray=" << i
                             << " mode=" << mode << " p=(" << px << "," << py << "," << pz << ") d=("
@@ -455,18 +482,18 @@ TEST_CASE("Terrain blocks a shot as CheckBlockingTerrain says", "[map]") {
 
     // Straight and low shots across it are blocked; a high arc (its peak 20
     // over the line) clears it; on flat ground nothing is.
-    CHECK(terrain_blocks_shot(ridge, 10, 0, 32, 50, 0, 32, ShotArc::Straight));
-    CHECK(terrain_blocks_shot(ridge, 10, 0, 32, 50, 0, 32, ShotArc::Low));
-    CHECK_FALSE(terrain_blocks_shot(ridge, 10, 0, 32, 50, 0, 32, ShotArc::High));
+    CHECK(terrain_blocks_shot(ridge, 10, 0, 32.5f, 50, 0, 32.5f, ShotArc::Straight));
+    CHECK(terrain_blocks_shot(ridge, 10, 0, 32.5f, 50, 0, 32.5f, ShotArc::Low));
+    CHECK_FALSE(terrain_blocks_shot(ridge, 10, 0, 32.5f, 50, 0, 32.5f, ShotArc::High));
     const Heightmap flat = grid(64, 0);
-    CHECK_FALSE(terrain_blocks_shot(flat, 10, 0, 32, 50, 0, 32, ShotArc::Straight));
-    CHECK_FALSE(terrain_blocks_shot(flat, 10, 0, 32, 50, 0, 32, ShotArc::Low));
+    CHECK_FALSE(terrain_blocks_shot(flat, 10, 0, 32.5f, 50, 0, 32.5f, ShotArc::Straight));
+    CHECK_FALSE(terrain_blocks_shot(flat, 10, 0, 32.5f, 50, 0, 32.5f, ShotArc::Low));
 
     // The start is lifted 1 and the end 0.5 above what is given.
     const Heightmap raised = grid(64, 10);
-    CHECK_FALSE(terrain_blocks_shot(raised, 10, 9.2f, 32, 50, 9.6f, 32, ShotArc::Straight));
-    CHECK(terrain_blocks_shot(raised, 10, 8.5f, 32, 50, 9.6f, 32, ShotArc::Straight));
-    CHECK(terrain_blocks_shot(raised, 10, 9.2f, 32, 50, 9.0f, 32, ShotArc::Straight));
+    CHECK_FALSE(terrain_blocks_shot(raised, 10, 9.2f, 32.5f, 50, 9.6f, 32.5f, ShotArc::Straight));
+    CHECK(terrain_blocks_shot(raised, 10, 8.5f, 32.5f, 50, 9.6f, 32.5f, ShotArc::Straight));
+    CHECK(terrain_blocks_shot(raised, 10, 9.2f, 32.5f, 50, 9.0f, 32.5f, ShotArc::Straight));
 
     // A shot of no length (once lifted) is never blocked, even underground.
     CHECK_FALSE(terrain_blocks_shot(raised, 10, -50, 32, 10, -49.5f, 32, ShotArc::Straight));

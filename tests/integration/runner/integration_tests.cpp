@@ -7989,9 +7989,9 @@ void test_aim(TestContext& ctx) {
         end
         -- A tank facing +Z, its target behind it: the turret turns 180 deg at
         -- 100 deg/s before the first shot.
-        __osc_tank = spawn('uel0201', 'ARMY_1', 220, 790)
+        __osc_tank = spawn('uel0201', 'ARMY_1', 220.5, 790)
         __osc_tank_id = __osc_tank:GetEntityId()
-        __osc_behind = spawn('ueb1101', 'ARMY_2', 220, 776)
+        __osc_behind = spawn('ueb1101', 'ARMY_2', 220.5, 776)
         __osc_events, __osc_shots, __osc_headings = {}, {}, {}
         local w = __osc_tank:GetWeapon(1)
         for _, event in {'OnStartTracking', 'OnStopTracking'} do

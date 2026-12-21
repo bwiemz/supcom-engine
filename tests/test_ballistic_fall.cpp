@@ -23,6 +23,7 @@ extern "C" {
 
 #include <cmath>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -245,6 +246,36 @@ TEST_CASE("A killed aircraft in flight falls by Moho's gravity and is Crashed on
     CHECK(u.position().z == at.z);
     CHECK(w.told() ==
           "state Ballistic None, layer Land Air, impact Terrain, state Crashed Ballistic");
+}
+
+TEST_CASE("A falling aircraft is set down where its step's line meets the ground, as Moho's",
+          "[ballistic]") {
+    for (const bool sea : {false, true}) {
+        CAPTURE(sea);
+        World w(sea);
+        Unit& u = w.make("gunship", 128.0f, 128.0f);
+        lift_off(w, u);
+        REQUIRE(w.run("made:Kill()").empty());
+        w.sim.tick();
+        REQUIRE(u.motion_state() == Unit::MotionState::Ballistic);
+        const Vector3 at = u.pending_position();
+        u.set_position({at.x + 0.37f, at.y, at.z - 0.21f});
+        std::optional<osc::map::SurfaceHit> met;
+        for (int i = 0; i < 200 && u.motion_state() == Unit::MotionState::Ballistic; ++i) {
+            const Vector3 was = u.last_position();
+            const Vector3 now = u.position();
+            const Vector3 v{now.x - was.x, now.y - was.y - 4.9f * 0x1.47ae16p-7f, now.z - was.z};
+            const Vector3 from = u.pending_position();
+            met = w.sim.terrain()->surface_intersect(osc::map::segment(
+                from.x, from.y, from.z, from.x + v.x, from.y + v.y, from.z + v.z));
+            w.sim.tick();
+        }
+        REQUIRE(u.motion_state() == Unit::MotionState::Crashed);
+        REQUIRE(met);
+        CHECK(u.pending_position().x == met->x);
+        CHECK(u.pending_position().y == met->y);
+        CHECK(u.pending_position().z == met->z);
+    }
 }
 
 TEST_CASE("A killed aircraft falling over the sea is Crashed on the water's surface",
