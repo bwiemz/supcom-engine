@@ -2637,6 +2637,9 @@ public:
     /// Turn the builder arms to `at`, or back with none; Moho's mobile build
     /// task calls OnPrepareArmToBuild as an arm takes its site
     void aim_builder_arms(const Vector3* at, lua_State* L);
+    /// At `target`'s bone -1, as Moho's CUnitRepairTask and CUnitCaptureTask do; FAF's exe
+    /// moves only target_point(-1).
+    void aim_builder_arms_at(const Unit& target, lua_State* L);
     /// Moho's IAiBuilder on-target latch: what its builder arms last said,
     /// true for a unit without one.
     bool builder_on_target() const { return builder_on_target_; }

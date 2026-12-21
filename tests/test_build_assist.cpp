@@ -1,12 +1,16 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <catch2/generators/catch_generators_range.hpp>
 
+#include "sim/army_brain.hpp"
+#include "sim/bone_data.hpp"
 #include "sim/lua_sim.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
+#include "sim/weapon.hpp"
 #include "support/tick_until.hpp"
 
 extern "C" {
@@ -16,6 +20,8 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <memory>
 #include <string>
 
@@ -212,6 +218,86 @@ const AimManipulator& arm_of(const Unit& u) {
     return static_cast<const AimManipulator&>(*u.manipulators().front());
 }
 
+struct ArmWork {
+    const char* name;
+    CommandType type;
+    bool under_construction;
+    bool silo_assist;
+    osc::f32 aim_y;
+};
+
+constexpr std::array kArmWorks = {
+    ArmWork{"repair", CommandType::Repair, false, false, 1.0f},
+    ArmWork{"construction", CommandType::Repair, true, false, 1.0f},
+    ArmWork{"silo", CommandType::Repair, false, true, 1.0f},
+    ArmWork{"capture", CommandType::Capture, false, false, 1.0f},
+    ArmWork{"reclaim", CommandType::Reclaim, false, false, 0.0f},
+};
+
+/// An engineer whose arm turns in a tick, its work 4 off: SizeY 2, its collision box 3 up.
+struct ArmScene {
+    osc::sim::BoneData bones;
+    AssistSim w;
+    Unit* eng = nullptr;
+    AimManipulator* arm = nullptr;
+
+    ArmScene(const ArmWork& work, bool faf_exe) {
+        for (const char* name : {"root", "torso", "barrel"}) {
+            osc::sim::BoneInfo bone;
+            bone.name = name;
+            bone.parent_index = static_cast<osc::i32>(bones.bones.size()) - 1;
+            bones.name_to_index[name] = static_cast<osc::i32>(bones.bones.size());
+            bones.bones.push_back(bone);
+        }
+        w.sim.set_faf_exe(faf_exe);
+        w.sim.set_victory_condition("sandbox");
+        w.sim.add_army("ARMY_1", "ARMY_1");
+        w.sim.add_army("ARMY_2", "ARMY_2");
+        w.sim.get_army(0)->set_extra_storage(100000.0, 100000.0);
+        w.sim.get_army(0)->set_stored_resources(100000.0, 100000.0);
+        run(w.L, "function Builder:GetReclaimCosts(target) return 2, 0, 0 end");
+        w.site->set_army(work.type == CommandType::Capture ? 1 : 0);
+        w.site->add_category("RECLAIMABLE");
+        w.site->set_size_y(2.0f);
+        osc::sim::CollisionShape box;
+        box.type = osc::sim::CollisionShapeType::BOX;
+        box.cy = 3.0f;
+        box.sx = box.sy = box.sz = 1.0f;
+        w.site->set_default_collision_shape(box);
+        if (!work.under_construction) {
+            w.site->set_is_being_built(false);
+            w.site->set_fraction_complete(1.0f);
+            w.site->set_health(50.0f);
+        }
+        if (work.silo_assist) {
+            run(w.L, "__blueprints.missile = {Economy = {BuildTime = 20, BuildCostEnergy = 1, "
+                     "BuildCostMass = 1}}");
+            w.site->set_build_rate(1.0f);
+            auto launcher = std::make_unique<osc::sim::Weapon>();
+            launcher->counted_projectile = true;
+            launcher->nuke_weapon = true;
+            launcher->max_projectile_storage = 5;
+            launcher->projectile_bp_id = "missile";
+            w.site->add_weapon(std::move(launcher));
+            w.site->order_silo_build(true);
+        }
+        eng = w.engineer("eng", 16.0f);
+        eng->set_army(0);
+        eng->set_bone_data(&bones);
+        eng->init_animated_bones();
+        arm = static_cast<AimManipulator*>(eng->manipulators().front().get());
+        arm->set_yaw_bone(1);
+        arm->set_pitch_bone(2);
+        arm->set_firing_arc(-180.0f, 180.0f, 7200.0f, -90.0f, 90.0f, 7200.0f);
+        w.sim.tick();
+        w.sim.tick();
+
+        UnitCommand cmd = order(work.type, *w.site, 1);
+        cmd.silo_assist = work.silo_assist;
+        eng->push_command(cmd, true);
+    }
+};
+
 } // namespace
 
 TEST_CASE("A repair of a unit under construction aims the arm and builds it as a repair",
@@ -397,6 +483,106 @@ TEST_CASE("A guard helping a build aims its arm at what it helps build", "[build
     }
     CHECK(helper->is_building());
     CHECK(arm_of(*helper).has_target());
+}
+
+TEST_CASE("A builder's arm points at the middle of the unit it repairs, helps build, helps arm or "
+          "captures, and at the foot of one it reclaims",
+          "[build][assist][arm]") {
+    const ArmWork work = GENERATE(from_range(kArmWorks));
+    const bool faf_exe = GENERATE(false, true);
+    CAPTURE(work.name, faf_exe);
+    ArmScene s(work, faf_exe);
+    s.w.sim.tick();
+    REQUIRE(s.arm->has_target());
+    CHECK(s.arm->heading() == Catch::Approx(1.5707963).margin(1e-3));
+    CHECK(s.arm->pitch() == Catch::Approx(std::atan2(work.aim_y, 4.0f)).margin(1e-3));
+}
+
+TEST_CASE("A builder's arm turns back in the tick its work ends", "[build][assist][arm]") {
+    const ArmWork work = GENERATE(from_range(kArmWorks));
+    CAPTURE(work.name);
+    ArmScene s(work, false);
+    s.w.sim.tick();
+    REQUIRE(s.arm->has_target());
+    tick_until([&] { s.w.sim.tick(); }, "the work ends", 400,
+               [&] { return s.eng->command_queue().empty(); });
+    CHECK_FALSE(s.arm->has_target());
+    CHECK(s.arm->heading() == 0.0f);
+    CHECK_FALSE(s.eng->builder_on_target());
+}
+
+TEST_CASE("A builder whose orders are cleared turns its arm back at once, its work begun or "
+          "waiting for the arm",
+          "[build][assist][arm]") {
+    const ArmWork work = GENERATE(from_range(kArmWorks));
+    const int ticks = GENERATE(1, 6);
+    CAPTURE(work.name, ticks);
+    ArmScene s(work, false);
+    for (int i = 0; i < ticks; ++i) {
+        s.w.sim.tick();
+    }
+    REQUIRE(s.arm->has_target());
+    osc::sim::SimContext ctx = s.w.sim.sim_context();
+    s.eng->clear_commands(ctx);
+    CHECK_FALSE(s.arm->has_target());
+    CHECK_FALSE(s.eng->has_unit_state("Repairing"));
+    CHECK_FALSE(s.eng->silo_assist_id());
+}
+
+TEST_CASE("A guard's arm turns back in the tick its help ends, its guard going on",
+          "[build][assist][guard][arm]") {
+    AssistSim w;
+    Unit* eng = w.engineer("eng", 16.0f);
+    Unit* helper = w.engineer("helper", 14.0f);
+    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
+    helper->push_command(order(CommandType::Guard, *eng, 2), true);
+    tick_until([&] { w.sim.tick(); }, "the guard helps", 20, [&] { return helper->is_building(); });
+    REQUIRE(arm_of(*helper).has_target());
+    tick_until([&] { w.sim.tick(); }, "the help ends", 200, [&] { return !helper->is_building(); });
+    CHECK_FALSE(arm_of(*helper).has_target());
+    REQUIRE_FALSE(helper->command_queue().empty());
+    CHECK(helper->command_queue().front().type == CommandType::Guard);
+}
+
+TEST_CASE("A repairer's script clears the work it took over as its repair, or its help with a "
+          "build or a missile, ends",
+          "[build][assist]") {
+    const ArmWork work = GENERATE(from_range(kArmWorks));
+    const bool cleared = GENERATE(false, true);
+    CAPTURE(work.name, cleared);
+    ArmScene s(work, false);
+    run(s.w.L, "function Builder:ClearWork() table.insert(log, self.name .. ' clears') end");
+    for (int i = 0; i < 6; ++i) {
+        s.w.sim.tick();
+    }
+    s.w.log();
+    if (cleared) {
+        osc::sim::SimContext ctx = s.w.sim.sim_context();
+        s.eng->clear_commands(ctx);
+    } else {
+        tick_until([&] { s.w.sim.tick(); }, "the work ends", 400,
+                   [&] { return s.eng->command_queue().empty(); });
+    }
+    CHECK(s.w.log() == (work.type == CommandType::Repair ? "eng clears,eng stop" : ""));
+}
+
+TEST_CASE("A captor's arm takes its target before its script gives the capture's costs",
+          "[build][arm]") {
+    AssistSim w;
+    run(w.L, "Builder.GetCaptureCosts = function(self) "
+             "table.insert(log, self.name .. ' costs') return 10, 10, 0 end "
+             "Builder.OnStartCapture = function(self) "
+             "table.insert(log, self.name .. ' start capture') end");
+    w.sim.add_army("ARMY_1", "ARMY_1");
+    w.sim.add_army("ARMY_2", "ARMY_2");
+    w.site->set_army(1);
+    w.site->set_is_being_built(false);
+    w.site->set_fraction_complete(1.0f);
+    Unit* eng = w.engineer("eng", 16.0f);
+    eng->set_army(0);
+    eng->push_command(order(CommandType::Capture, *w.site, 1), true);
+    w.sim.tick();
+    CHECK(w.log() == "eng arm,eng costs,eng start capture");
 }
 
 TEST_CASE("A repair of a unit under construction starts once the builder's arm is on it",

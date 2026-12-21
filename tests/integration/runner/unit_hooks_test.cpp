@@ -303,6 +303,20 @@ void test_unit_hooks(TestContext& ctx) {
         if __hooks_eng10:BeenDestroyed() then error('the engineer is gone') end
     )");
 
+    check("Test 13 setup", R"(
+        local p = __hooks_acu:GetPosition()
+        __hooks_eng13 = __hooks_make('ual0105', p[1] - __hooks_x0 + 3, p[3] - __hooks_z0)
+        IssueGuard({__hooks_eng13}, __hooks_acu)
+    )");
+    tick_until(ctx, "Test 13: the engineer helps the enhancement and takes over its work item", 100,
+               "__hooks_eng13.WorkItem ~= nil");
+    check("Test 13 clear", "IssueClearCommands({__hooks_eng13})");
+    tick_for(ctx, 1);
+    check("Test 13: the work item goes as the help ends", R"(
+        if __hooks_eng13.WorkItem then error('still working on the enhancement') end
+        if not __hooks_acu:IsUnitState('Enhancing') then error('the enhancement has ended') end
+    )");
+
     check("Test 11 setup", R"(
         __hooks_fac = __hooks_make('uab0101', 20, 75)
         IssueUpgrade({__hooks_fac}, 'uab0201')

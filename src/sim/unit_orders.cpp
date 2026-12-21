@@ -797,7 +797,9 @@ bool Unit::tick_orders(f64 dt, SimContext& ctx, f32 econ_eff) {
             --front.patrol_scan;
             return true;
         }
-        const bool builds = front.type == CommandType::BuildMobile;
+        const CommandType type = front.type;
+        const bool builds = type == CommandType::BuildMobile;
+        const bool aims_arm = builds || type == CommandType::Repair || type == CommandType::Capture;
         const bool for_guard = front.from_guard;
         const u32 order = front.command_id;
         // Its task's OnEvent wakes it, and the move task on top ends (CUnitMoveTask::Execute).
@@ -806,7 +808,8 @@ bool Unit::tick_orders(f64 dt, SimContext& ctx, f32 econ_eff) {
         }
         const OrderStep step = run_order(front, dt, ctx, econ_eff);
         if (step == OrderStep::Gone) return false;
-        if (builds && (command_queue_.empty() || command_queue_.front().command_id != order)) {
+        if (aims_arm && (command_queue_.empty() || command_queue_.front().command_id != order ||
+                         command_queue_.front().type != type)) {
             aim_builder_arms(nullptr, ctx.L);
         }
         // ~CUnitMobileBuildTask
@@ -2515,7 +2518,7 @@ OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ
     if (repair_target_id_ != cmd.target_id) {
         if (is_repairing()) stop_repairing(L, registry);
         const Vector3 at = rtarget->position();
-        aim_builder_arms(&at, L);
+        aim_builder_arms_at(static_cast<const Unit&>(*rtarget), L);
         if (order_step_ended()) {
             return OrderStep::Gone;
         }
@@ -2543,7 +2546,7 @@ OrderStep Unit::order_silo_assist(UnitCommand& cmd, f64 dt, SimContext& ctx, f32
             stop_repairing(ctx.L, ctx.registry);
         }
         const Vector3 at = silo.position();
-        aim_builder_arms(&at, ctx.L);
+        aim_builder_arms_at(silo, ctx.L);
         if (order_step_ended()) {
             return OrderStep::Gone;
         }
@@ -2607,7 +2610,7 @@ OrderStep Unit::order_repair_construction(UnitCommand& cmd, f64 dt, SimContext& 
         const BuildEconomy costs = blueprint_build_economy(ctx.L, target.unit_id());
         if (costs.time <= 0) return done();
         const Vector3 at = target.position();
-        aim_builder_arms(&at, ctx.L);
+        aim_builder_arms_at(target, ctx.L);
         if (order_step_ended()) {
             return OrderStep::Gone;
         }
