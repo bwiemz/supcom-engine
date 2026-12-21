@@ -15,7 +15,9 @@
 #include "sim/flight_math.hpp"
 #include "sim/sim_random.hpp"
 #include "sim/sim_state.hpp"
+#include "sim/state_io.hpp"
 #include "sim/unit.hpp"
+#include "sim/unit_command.hpp"
 
 extern "C" {
 #include <lua.h>
@@ -132,6 +134,10 @@ struct World {
         return out;
     }
 };
+
+bool same(const osc::sim::Quaternion& a, const osc::sim::Quaternion& b) {
+    return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w;
+}
 
 /// Fly `u` up to its height first: made on the ground, an aircraft rises on its own.
 void lift_off(World& w, Unit& u) {
@@ -317,6 +323,69 @@ TEST_CASE("A heavy aircraft's tumble turns it slower than a light one's", "[ball
     const Vector3 ht = osc::sim::to_body(heavy.pending_orientation(), heavy.tumble_torque());
     CHECK(std::abs(ht.y * heavy_inv.y) <= heavy_range.y + 1e-3f);
     CHECK(std::abs(lt.y * light_inv.y) <= light_range.y + 1e-3f);
+}
+
+TEST_CASE("A falling aircraft turns by its body's rotation, and has that normalized again",
+          "[ballistic]") {
+    World w;
+    Unit& u = w.make("gunship", 128.0f, 128.0f);
+    lift_off(w, u);
+    osc::sim::PhysBody body;
+    body.mass = u.body_mass();
+    body.orientation = u.orientation();
+    body.impulse = u.air_spin();
+    REQUIRE(w.run("made:Kill()").empty());
+    w.sim.tick();
+    REQUIRE(u.is_crashing());
+    osc::sim::integrate_freefall(body, {}, {}, 0.1f);
+    CHECK(same(u.orientation(), osc::sim::quat_normalized_moho(body.orientation)));
+
+    const auto bytes = osc::sim::save_sim_state(w.sim);
+    World loaded;
+    REQUIRE(osc::sim::load_sim_state(loaded.sim, bytes).empty());
+    auto* twin = static_cast<Unit*>(loaded.sim.entity_registry().find(u.entity_id()));
+    REQUIRE(twin != nullptr);
+    twin->set_lua_table_ref(-1); // the snapshot has no Lua heap
+
+    int apart = 0;
+    for (int t = 0; t < 200; ++t) {
+        w.sim.tick();
+        loaded.sim.tick();
+        CAPTURE(t);
+        const osc::sim::SpinStep spin = osc::sim::integrate_angular_impulse(
+            body.orientation, body.impulse, body.mass.inv_inertia, u.tumble_torque(), 0.1f);
+        body.orientation = spin.orientation;
+        body.impulse = spin.momentum;
+        const osc::sim::Quaternion once = osc::sim::quat_normalized_moho(body.orientation);
+        apart += same(once, body.orientation) ? 0 : 1;
+        CHECK(same(u.orientation(), once));
+        if (!u.is_crashing()) {
+            break;
+        }
+        CHECK(same(twin->orientation(), once));
+    }
+    CHECK(u.motion_state() == Unit::MotionState::Crashed);
+    CHECK(apart > 0);
+}
+
+TEST_CASE("A stunned aircraft killed in flight has its motion stop", "[ballistic]") {
+    World w;
+    Unit& u = w.make("gunship", 128.0f, 128.0f);
+    lift_off(w, u);
+    REQUIRE(w.run("function Flier:OnMotionHorzEventChange(new, old)"
+                  " table.insert(told, 'horz ' .. new) end")
+                .empty());
+    osc::sim::UnitCommand move;
+    move.type = osc::sim::CommandType::Move;
+    move.target_pos = {228.0f, 10.0f, 128.0f};
+    u.push_command(move, true);
+    for (int i = 0; i < 15; ++i) {
+        w.sim.tick();
+    }
+    REQUIRE(u.velocity().x > 1.0f);
+    REQUIRE(w.run("told = {} made:SetStunned(0.5) made:Kill()").empty());
+    w.sim.tick();
+    CHECK(w.told() == "horz Stopped");
 }
 
 TEST_CASE("A stunned aircraft killed in flight hangs until its stun runs out", "[ballistic]") {

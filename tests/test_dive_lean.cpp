@@ -165,10 +165,13 @@ TEST_CASE("A sub tips its nose up as it surfaces and down as it dives, then leve
     Sea w(moho);
     Unit* u = w.make("sub", 64.0f, 64.0f);
     REQUIRE(u->layer() == "Sub");
+    w.sim.tick();
+    CHECK(u->position().y == 3.5f);
 
     order(u, CommandType::Dive);
     const Swing up = watch(w, *u, 60);
     CHECK(u->layer() == "Water");
+    CHECK(u->position().y == 5.0f);
     CHECK(std::abs(up.high - 18.531f) < 0.01f);
     CHECK(up.low > -0.01f);
     CHECK(up.turn < 1e-4f);
@@ -295,4 +298,33 @@ TEST_CASE("A sub's dive holds while it is stunned or immobile, then goes on wher
     for (size_t t = from + 10; t < held_y.size(); ++t) {
         CHECK(held_y[t] == other_y[t - 9]);
     }
+}
+
+TEST_CASE("A sub killed as it dives goes on down as a living one does", "[dive]") {
+    const bool moho = GENERATE(false, true);
+    CAPTURE(moho);
+    Sea w(moho);
+    REQUIRE(w.state.do_string("function Plain:OnKilled() end").ok());
+    Unit* dead = w.make("sub", 30.0f, 40.0f);
+    Unit* other = w.make("sub", 64.0f, 64.0f);
+    order(dead, CommandType::Dive);
+    order(other, CommandType::Dive);
+    watch(w, *dead, 60);
+    REQUIRE(dead->layer() == "Water");
+    order(dead, CommandType::Dive);
+    order(other, CommandType::Dive);
+    watch(w, *dead, 5);
+    const f32 from = dead->position().y;
+    REQUIRE(from < 5.0f);
+    REQUIRE(from > 3.6f);
+    w.sim.kill_unit(*dead, "");
+    for (int t = 0; t < 60; ++t) {
+        w.sim.tick();
+        CAPTURE(t);
+        REQUIRE(dead->is_dying());
+        CHECK(dead->position().y == other->position().y);
+        CHECK(pitch_deg(*dead) == pitch_deg(*other));
+    }
+    CHECK(dead->position().y == 3.5f);
+    CHECK(dead->layer() == "Sub");
 }

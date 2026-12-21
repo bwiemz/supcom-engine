@@ -6,6 +6,7 @@
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
@@ -222,6 +223,57 @@ TEST_CASE("A unit's layer changes on the tick after the step that takes it over 
     sim.tick();
     CHECK(u->layer() == "Seabed");
     CHECK(changes() == 1);
+}
+
+TEST_CASE("A floating unit rides a quarter over the bed where the water is shallower than that",
+          "[seabed]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    lake(sim);
+    Unit* u = mover(sim, "RULEUMT_AmphibiousFloating", 70.0f, 64.0f);
+    u->set_max_speed(1.0f);
+    u->push_command(move_to({45.0f, 0.0f, 64.0f}), true);
+    tick_until([&] { sim.tick(); }, "the unit is on the water", 300,
+               [&] { return u->layer() == "Water"; });
+    int shallow = 0;
+    for (int t = 0; t < 40; ++t) {
+        sim.tick();
+        CAPTURE(t);
+        const Vector3& at = u->position();
+        const f32 over_bed = sim.terrain()->get_terrain_height(at.x, at.z) + 0.25f;
+        shallow += over_bed > kWater ? 1 : 0;
+        CHECK(at.y == std::max(over_bed, kWater));
+    }
+    CHECK(shallow > 0);
+    CHECK(u->position().y == kWater);
+}
+
+TEST_CASE("A unit killed as it steps over the shore still changes its layer", "[seabed]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    lake(sim);
+    const char* motion = GENERATE("RULEUMT_Amphibious", "RULEUMT_Hover");
+    CAPTURE(motion);
+    const char* code = "heard = '' return {"
+                       "OnLayerChange = function(self, new, old) heard = heard .. new .. old end}";
+    REQUIRE(luaL_loadbuffer(g.L, code, std::strlen(code), "mover") == 0);
+    REQUIRE(lua_pcall(g.L, 0, 1, 0) == 0);
+    Unit* u = mover(sim, motion, 70.0f, 64.0f);
+    u->set_lua_table_ref(luaL_ref(g.L, LUA_REGISTRYINDEX));
+    const auto under = [&] {
+        const Vector3& at = u->position();
+        return sim.terrain()->get_terrain_height(at.x, at.z) < kWater + u->layer_change_offset();
+    };
+    u->push_command(move_to({30.0f, 0.0f, 64.0f}), true);
+    tick_until([&] { sim.tick(); }, "the unit steps over the shore", 120, under);
+    REQUIRE(u->layer() == "Land");
+    u->begin_dying();
+    sim.tick();
+    const std::string on = std::string(motion) == "RULEUMT_Hover" ? "Water" : "Seabed";
+    CHECK(u->layer() == on);
+    lua_getglobal(g.L, "heard");
+    CHECK(std::string(lua_tostring(g.L, -1)) == on + "Land");
+    lua_pop(g.L, 1);
 }
 
 TEST_CASE("A floating unit settles onto the water over its LayerTransitionDuration",

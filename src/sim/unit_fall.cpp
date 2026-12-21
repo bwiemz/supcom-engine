@@ -115,9 +115,14 @@ void Unit::step_dead_motion(const map::Terrain* terrain, SimRandom& random, lua_
     case MotionState::Ballistic: fall(terrain, L, sim); return;
     case MotionState::None: break;
     }
+    if (!can_fly()) {
+        step_dead_on_surface(terrain, random, L, sim);
+        return;
+    }
     // MotionTick's flier: Immobile or stunned, it stays put; else CalcMoveAir, which lets a
     // dead one fall if it is in the air or would hover rather than land. A landed one stays.
-    if (!can_fly() || immobile() || stun_ticks_ > 0) {
+    if (immobile() || stun_ticks_ > 0) {
+        raise_motion_horz(MotionHorz::Stopped, L);
         return;
     }
     if (layer_ != "Air" && !hovers_instead_of_landing()) {
@@ -125,6 +130,42 @@ void Unit::step_dead_motion(const map::Terrain* terrain, SimRandom& random, lua_
         return;
     }
     start_fall(terrain, random, L, sim);
+}
+
+void Unit::step_dead_on_surface(const map::Terrain* terrain, SimRandom& random, lua_State* L,
+                                const SimState* sim) {
+    if (!has_motion()) {
+        return;
+    }
+    const bool moho = sim && sim->moho_pathing();
+    const bool held = immobile() || stun_ticks_ > 0;
+    if (!held) {
+        if (!update_ground_under(terrain, L)) {
+            return;
+        }
+        const bool meets = surface_collision_;
+        if (meets && snaps_to_ground()) {
+            find_raised_platform();
+        }
+        if (is_hover()) {
+            tick_hover(terrain, sim ? sim->tick_count() : 0, random, moho, meets);
+        } else if (!snaps_to_ground()) {
+            tick_dive(terrain, L, false, !moho);
+            if (!in_registry()) {
+                return;
+            }
+        } else if (meets) {
+            if (terrain) {
+                stand_on_ground(terrain, pending_position(), pending_orientation(), !moho);
+            }
+            surface_collision_ = false;
+        }
+    }
+    raise_motion_horz(MotionHorz::Stopped, L);
+    // MoveTo; a hover's is in its tick_hover. A held unit has one only while it crosses a shore.
+    if (moho && in_registry() && (held ? in_layer_transition() : !is_hover())) {
+        normalize_pending_orientation();
+    }
 }
 
 void Unit::start_fall(const map::Terrain* terrain, SimRandom& random, lua_State* L,
@@ -152,14 +193,15 @@ void Unit::start_fall(const map::Terrain* terrain, SimRandom& random, lua_State*
     body.velocity = {air_velocity_.x, lift_velocity_, air_velocity_.z};
     body.impulse = air_spin_;
     integrate_freefall(body, Vector3{}, Vector3{}, kBodyStep);
-    set_flight_orientation(body.orientation);
-    const Vector3 turned = air_body_offset();
+    const Vector3 turned = mult_quad_vec(body.orientation, bone_local_transform(-1).position);
     if (terrain && !(sim && sim->faf_exe())) {
         const Vector3& was = last_position();
         ground_collision(*this, body, turned, was.y - air_floor(terrain, was.x, was.z), *terrain);
     }
     lift_velocity_ = body.velocity.y;
     air_spin_ = body.impulse;
+    fall_orientation_ = body.orientation;
+    set_flight_orientation(quat_normalized_moho(body.orientation));
     set_position({body.centre.x - turned.x, body.centre.y - turned.y, body.centre.z - turned.z});
 }
 
@@ -173,11 +215,13 @@ void Unit::fall(const map::Terrain* terrain, lua_State* L, SimState* sim) {
     const Vector3 from = pending_position();
     const Vector3 to{from.x + velocity.x, from.y + velocity.y, from.z + velocity.z};
 
-    if (tumble_torque_.x != 0.0f || tumble_torque_.y != 0.0f || tumble_torque_.z != 0.0f) {
+    const bool tumbles =
+        tumble_torque_.x != 0.0f || tumble_torque_.y != 0.0f || tumble_torque_.z != 0.0f;
+    if (tumbles) {
         const SpinStep spin = integrate_angular_impulse(
-            pending_orientation(), air_spin_, body_mass().inv_inertia, tumble_torque_, kBodyStep);
+            fall_orientation_, air_spin_, body_mass().inv_inertia, tumble_torque_, kBodyStep);
         air_spin_ = spin.momentum;
-        set_flight_orientation(spin.orientation);
+        fall_orientation_ = spin.orientation;
     }
 
     // The step as a line from where it is: Moho's Segment3 from its two ends. An amphibious unit
@@ -220,6 +264,8 @@ void Unit::fall(const map::Terrain* terrain, lua_State* L, SimState* sim) {
         set_motion_state(MotionState::Crashed, L);
     }
     set_position(at);
+    set_flight_orientation(
+        quat_normalized_moho(tumbles ? fall_orientation_ : pending_orientation()));
 }
 
 } // namespace osc::sim

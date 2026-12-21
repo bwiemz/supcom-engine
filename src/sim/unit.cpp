@@ -2100,13 +2100,6 @@ void Unit::take_dead_step(f64 dt, SimContext& ctx) {
     }
     if (ctx.sim) {
         step_dead_motion(ctx.terrain, ctx.sim->random(), ctx.L, ctx.sim);
-        if (in_registry() && motion_state_ == MotionState::None) {
-            tick_hover(ctx.terrain, ctx.sim->tick_count(), ctx.sim->random(),
-                       ctx.sim->moho_pathing(), surface_collision_);
-            if (!can_fly() && !is_being_built_) {
-                raise_motion_horz(MotionHorz::Stopped, ctx.L);
-            }
-        }
     }
     if (ctx.sim && in_registry()) {
         ctx.sim->step_economy_events(*this);
@@ -2229,22 +2222,8 @@ bool Unit::motion_tick(f64 dt, SimContext& ctx) {
 
     // Moho's CUnitMotion::MotionTick: ProcessFuelLevels, the layer from the committed transform,
     // then CalcMove*.
-    if (!tick_fuel(dt, ctx, nullptr)) {
+    if (!tick_fuel(dt, ctx, nullptr) || !update_ground_under(ctx.terrain, L)) {
         return false;
-    }
-    update_current_layer(ctx.terrain, L);
-    if (!in_registry()) {
-        return false;
-    }
-    // ...and, on the same terms, the terrain type under it (Moho's Unit::UpdateTerrainType, after
-    // UpdateCurrentLayer, for a unit that can't fly)
-    const Vector3& tv = tick_velocity_;
-    if (!dying_ && !can_fly() && !immobile_ && !is_stunned() &&
-        tv.x * tv.x + tv.y * tv.y + tv.z * tv.z > 0.000001f) {
-        update_terrain_type(ctx.terrain, position(), L);
-        if (!in_registry()) {
-            return false;
-        }
     }
     // Crossing the shore, the tick is the blend's alone: Moho's CalcMoveCommon runs it before
     // anything else and returns, so the unit takes no step, coasts no way, and doesn't drown.
@@ -5323,11 +5302,24 @@ bool Unit::on_valid_layer() const {
     }
 }
 
+bool Unit::update_ground_under(const map::Terrain* terrain, lua_State* L) {
+    update_current_layer(terrain, L);
+    if (!in_registry()) {
+        return false;
+    }
+    const Vector3& tv = tick_velocity_;
+    if (!can_fly() && !immobile_ && !is_stunned() &&
+        tv.x * tv.x + tv.y * tv.y + tv.z * tv.z > 0.000001f) {
+        update_terrain_type(terrain, position(), L);
+    }
+    return in_registry();
+}
+
 void Unit::update_current_layer(const map::Terrain* terrain, lua_State* L) {
     // Run from the motion task, for a surface unit that moved last tick (its
     // velocity, per tick, over 0.001), not held still or stunned (faf-re
     // CUnitMotion::UpdateCurrentLayer).
-    if (!terrain || dying_ || is_air_unit() || immobile_ || is_stunned()) return;
+    if (!terrain || is_air_unit() || immobile_ || is_stunned()) return;
     const Vector3& tv = tick_velocity_;
     if (!(tv.x * tv.x + tv.y * tv.y + tv.z * tv.z > 0.000001f)) {
         return;
@@ -5749,7 +5741,7 @@ void Unit::start_surfacing(lua_State* L) {
 
 void Unit::tick_dive(const map::Terrain* terrain, lua_State* L, bool moved, bool normalize) {
     if (!terrain) return;
-    const f32 water = terrain->water_elevation();
+    const f32 water = terrain->has_water() ? terrain->water_elevation() : -10000.0f;
     bool dived = false;
     f32 speed = 0.0f;
     if (vert_motion_ != VertMotion::None) {
@@ -5763,14 +5755,17 @@ void Unit::tick_dive(const map::Terrain* terrain, lua_State* L, bool moved, bool
             set_unit_state("MovingUp", false);
         } else {
             dived = true;
-            const Vector3& at = pending_position();
+            const Vector3& at = position();
             const f32 floor =
                 std::min(0.0f, terrain->get_terrain_height(at.x, at.z) + 0.25f - water);
             limit = std::max(limit, floor);
             f32 phase = std::abs(sub_elevation_ / limit);
             if (phase > 0.5f) phase = 1.0f - phase;
             const f32 base = dive_surface_speed_ * 0.1f;
-            speed = std::max(base * 0.1f, osc::dmath::sin(phase * 3.1415927f) * base);
+            // The sine isn't rounded to a float before it is scaled (x87's fsin, then fmul).
+            const f64 arc = phase * 3.1415927f;
+            speed = std::max(base * 0.1f,
+                             static_cast<f32>(osc::dmath::sin(arc) * static_cast<f64>(base)));
             if (vert_motion_ == VertMotion::Up) {
                 sub_elevation_ = std::min(0.0f, sub_elevation_ + speed);
                 if (sub_elevation_ == 0.0f) {
@@ -5802,20 +5797,29 @@ void Unit::tick_dive(const map::Terrain* terrain, lua_State* L, bool moved, bool
             }
         }
     }
-    // Under the surface, or on its way: at its depth.
-    if (sub_elevation_ != 0.0f || vert_motion_ != VertMotion::None) {
-        Vector3 at = pending_position();
-        at.y = water + sub_elevation_;
-        set_position(at);
-    }
     const bool has_dive_lean =
         motion_fx_ && motion_fx_->dive_lean.x * motion_fx_->dive_lean.x +
                               motion_fx_->dive_lean.z * motion_fx_->dive_lean.z >
                           0.000001f;
-    if (!can_fly() && !snaps_to_ground() && (moved || dived || has_dive_lean)) {
-        const Quaternion tilted = tilt_to(pending_orientation(), dive_lean_normal(speed));
-        set_orientation(normalize ? quat_normalized(tilted) : tilted);
+    if (can_fly() || snaps_to_ground()) {
+        return;
     }
+    Vector3 at = pending_position();
+    if (!moved && !dived && !has_dive_lean) {
+        if (sub_elevation_ != 0.0f) {
+            at.y = water + sub_elevation_;
+            set_position(at);
+        }
+        return;
+    }
+    at.y = std::max(terrain->get_terrain_height(at.x, at.z) + 0.25f, water + sub_elevation_);
+    if (sub_elevation_ < 0.0f) {
+        at.y = std::min(at.y, water);
+        sub_elevation_ = at.y - water;
+    }
+    set_position(at);
+    const Quaternion tilted = tilt_to(pending_orientation(), dive_lean_normal(speed));
+    set_orientation(normalize ? quat_normalized(tilted) : tilted);
 }
 
 void Unit::add_recoil_impulse(const Vector3& impulse) {
