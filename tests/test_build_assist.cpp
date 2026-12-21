@@ -544,6 +544,28 @@ TEST_CASE("A guard's arm turns back in the tick its help ends, its guard going o
     CHECK(helper->command_queue().front().type == CommandType::Guard);
 }
 
+TEST_CASE("A repairer's script clears the work it took over as its repair, or its help with a "
+          "build or a missile, ends",
+          "[build][assist]") {
+    const ArmWork work = GENERATE(from_range(kArmWorks));
+    const bool cleared = GENERATE(false, true);
+    CAPTURE(work.name, cleared);
+    ArmScene s(work, false);
+    run(s.w.L, "function Builder:ClearWork() table.insert(log, self.name .. ' clears') end");
+    for (int i = 0; i < 6; ++i) {
+        s.w.sim.tick();
+    }
+    s.w.log();
+    if (cleared) {
+        osc::sim::SimContext ctx = s.w.sim.sim_context();
+        s.eng->clear_commands(ctx);
+    } else {
+        tick_until([&] { s.w.sim.tick(); }, "the work ends", 400,
+                   [&] { return s.eng->command_queue().empty(); });
+    }
+    CHECK(s.w.log() == (work.type == CommandType::Repair ? "eng clears,eng stop" : ""));
+}
+
 TEST_CASE("A captor's arm takes its target before its script gives the capture's costs",
           "[build][arm]") {
     AssistSim w;

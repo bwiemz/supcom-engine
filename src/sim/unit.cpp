@@ -550,6 +550,18 @@ void tell_stop_build(const Unit& builder, lua_State* L, int target_ref, const ch
     const int top = lua_gettop(L);
     lua_rawgeti(L, LUA_REGISTRYINDEX, builder.lua_table_ref());
     const int self = lua_gettop(L);
+    if (order && std::string_view(order) == "Repair") {
+        // ~CUnitRepairTask
+        lua_pushstring(L, "ClearWork");
+        lua_gettable(L, self);
+        if (lua_isfunction(L, -1)) {
+            lua_pushvalue(L, self);
+            if (lua_pcall(L, 1, 0, 0) != 0) {
+                spdlog::warn("ClearWork error: {}", lua_tostring(L, -1));
+            }
+        }
+        lua_settop(L, self);
+    }
     lua_pushstring(L, "OnStopBuild");
     lua_gettable(L, self);
     if (lua_isfunction(L, -1)) {
