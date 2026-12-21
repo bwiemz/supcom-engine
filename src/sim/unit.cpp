@@ -549,10 +549,11 @@ void tell_stop_build(const Unit& builder, lua_State* L, int target_ref, const ch
     }
     const int top = lua_gettop(L);
     lua_rawgeti(L, LUA_REGISTRYINDEX, builder.lua_table_ref());
+    const int self = lua_gettop(L);
     lua_pushstring(L, "OnStopBuild");
-    lua_gettable(L, -2);
+    lua_gettable(L, self);
     if (lua_isfunction(L, -1)) {
-        lua_pushvalue(L, -2);
+        lua_pushvalue(L, self);
         if (target_ref >= 0) {
             lua_rawgeti(L, LUA_REGISTRYINDEX, target_ref);
         } else {
@@ -1329,7 +1330,7 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
         (!air_flight_ || air_flight_->landing.phase == LandPhase::None) && !factory_assist_build_ &&
         (!structure_cold_ || structure_cold_->assist_pending_bp.empty()) &&
         !(build_target_id_ && build_released_with_order_) && !awaits_rebuild() &&
-        !is_reclaiming() && !is_repairing() && !is_capturing()) {
+        !is_reclaiming() && !is_repairing() && !is_capturing() && !silo_assist_id_) {
         return true;
     }
     // An attack order taken away (cleared, replaced, removed): its task's end.
@@ -1468,6 +1469,13 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
         if (order_step_ended()) {
             return false;
         }
+        head = command_queue_.empty() ? nullptr : &command_queue_.front(); // scripts ran
+    }
+    if (silo_assist_id_ && !(head && head->type == CommandType::Repair)) {
+        end_silo_assist(ctx.L, ctx.registry);
+        if (order_step_ended()) {
+            return false;
+        }
     }
     return true;
 }
@@ -1516,8 +1524,9 @@ void Unit::end_gone_orders(SimContext& ctx) {
         end_script_task(ctx.L);
         return;
     }
-    if (end_gone_loading(ctx) && !transport_id_) {
-        end_gone_tasks(ctx);
+    if (end_gone_loading(ctx) && !transport_id_ && end_gone_tasks(ctx) &&
+        (command_queue_.empty() || !command_queue_.front().begun)) {
+        aim_builder_arms(nullptr, ctx.L);
     }
 }
 
@@ -3001,6 +3010,7 @@ void Unit::stop_reclaiming(lua_State* L, EntityRegistry* registry) {
     reclaim_target_id_ = EntityId();
     reclaim_time_ = 0;
     reclaim_wait_ = 0;
+    aim_builder_arms(nullptr, L);
 }
 
 /// Helper: call OnReclaimed on target, then ensure it's marked destroyed.
@@ -3409,11 +3419,6 @@ bool Unit::start_repair(const UnitCommand& cmd, EntityRegistry& registry,
                   "(BuildTime={:.0f} BuildRate={:.1f})",
                   entity_id(), cmd.target_id, structure_cold_->repair_build_time, build_rate_);
 
-    {
-        const Vector3 at = target->position();
-        aim_builder_arms(&at, L);
-    }
-
     // The repaired unit is its focus (CBuildTaskHelper::SetFocus, from
     // CUnitRepairTask): OnAssignedFocusEntity, then OnStartBuild
     notify_focus_assigned(L);
@@ -3697,6 +3702,14 @@ bool Unit::start_capture(const UnitCommand& cmd, EntityRegistry& registry, lua_S
     if (!target || !target->is_unit() || static_cast<Unit*>(target)->is_being_built()) {
         return false;
     }
+    aim_builder_arms_at(static_cast<const Unit&>(*target), L);
+    if (order_step_ended()) {
+        return false;
+    }
+    target = registry.find(target_id);
+    if (!target || !target->is_unit()) {
+        return false;
+    }
     const std::optional<CaptureCosts> costs =
         capture_costs(L, *this, static_cast<const Unit&>(*target), registry);
     if (order_step_ended()) {
@@ -3732,11 +3745,6 @@ bool Unit::start_capture(const UnitCommand& cmd, EntityRegistry& registry, lua_S
                  "{} captor(s))",
                  entity_id(), target_id, capture_ticks_, costs->energy, costs->mass,
                  target_unit->captor_count_);
-
-    {
-        const Vector3 at = target->position();
-        aim_builder_arms(&at, L);
-    }
 
     // DoCallback(true): the target hears OnStartBeingCaptured, then the
     // captor OnStartCapture (each script may end the capture, or the unit)
@@ -6276,6 +6284,11 @@ void Unit::aim_builder_arms(const Vector3* at, lua_State* L) {
     if (at && L) {
         call_lua_method(L, "OnPrepareArmToBuild");
     }
+}
+
+void Unit::aim_builder_arms_at(const Unit& target, lua_State* L) {
+    const Vector3 at = target.bone_world_transform(-1).position;
+    aim_builder_arms(&at, L);
 }
 
 bool Unit::moves_backward() const {

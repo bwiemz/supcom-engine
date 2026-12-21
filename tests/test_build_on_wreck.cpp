@@ -229,6 +229,30 @@ TEST_CASE("A build's site is reclaimed from the tick after the order first runs,
     CHECK(built == 13);
 }
 
+TEST_CASE("A builder that has cleared its site turns its arm back, and builds once it is on the "
+          "site",
+          "[build][wreck][arm]") {
+    WreckSite w(R"(
+        __heard = ''
+        function Engineer:OnStopReclaim(target) __heard = __heard .. 'stop ' end
+    )");
+    w.prop(11.0f, 11.0f, "ueb1103", true);
+    auto made = std::make_unique<osc::sim::AimManipulator>();
+    made->set_builder_arm(true);
+    const auto* arm =
+        static_cast<osc::sim::AimManipulator*>(w.engineer->add_manipulator(std::move(made)));
+    w.build("uab1103");
+    tick_until([&] { w.sim.tick(); }, "the reclaim begins", 5, [&] { return arm->has_target(); });
+    tick_until([&] { w.sim.tick(); }, "the reclaim ends", 30,
+               [&] { return !w.engineer->reclaim_target_id(); });
+    CHECK_FALSE(arm->has_target());
+    w.sim.tick();
+    CHECK(arm->has_target());
+    CHECK_FALSE(w.built());
+    w.sim.tick();
+    CHECK(w.built());
+}
+
 TEST_CASE("A build stopped while it clears its site stops reclaiming", "[build][wreck]") {
     WreckSite w;
     w.prop(11.0f, 11.0f, "ueb1103", true);
