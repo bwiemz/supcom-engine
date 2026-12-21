@@ -1599,6 +1599,100 @@ TEST_CASE("a shot crossing into the water hears OnEnterWater first on retail's r
     }
 }
 
+TEST_CASE("a shell strikes the ground where retail's did, to the bit", "[collision]") {
+    std::vector<osc::u16> heights(1025 * 1025, 0);
+    heights[155 * 1025 + 850] = 3412;
+    heights[155 * 1025 + 851] = 3420;
+    heights[156 * 1025 + 850] = 3405;
+    heights[156 * 1025 + 851] = 3410;
+    heights[157 * 1025 + 850] = 3399;
+    heights[157 * 1025 + 851] = 3400;
+    const osc::map::Terrain terrain(
+        osc::map::Heightmap(1024, 1024, 1.0f / 128.0f, std::move(heights)), 17.5f, true);
+    for (const bool ahead : {false, true}) {
+        CAPTURE(ahead);
+        EntityRegistry reg;
+        reg.init_spatial_grid(1024, 1024);
+        Projectile* shell =
+            add_shot(reg, {850.779846f, 26.9218712f, 155.950012f}, {-8.2f, -14.6f, 11.9f});
+        osc::sim::ProjectileSpeculativeStep spec;
+        if (ahead) {
+            REQUIRE(shell->speculate_step(0.1, 1, reg, nullptr, &terrain, nullptr, 0, spec));
+        }
+        shell->update(0.1, reg, nullptr, &terrain, 1, nullptr, ahead ? &spec : nullptr, 0);
+        REQUIRE(shell->impact_waiting());
+        CHECK(shell->impact_kind == "Terrain");
+        CHECK(shell->pending_position().x == 850.604187f);
+        CHECK(shell->pending_position().y == 26.6091557f);
+        CHECK(shell->pending_position().z == 156.204895f);
+        shell->advance_coords();
+        CHECK(shell->frame_velocity().x == -0.820114851f);
+        CHECK(shell->frame_velocity().y == -1.46000147f);
+        CHECK(shell->frame_velocity().z == 1.1899929f);
+    }
+}
+
+TEST_CASE("a shell that DestroyOnWater ends where retail's met the water, to the bit",
+          "[collision]") {
+    const osc::map::Terrain terrain(
+        osc::map::Heightmap(512, 512, 1.0f / 128.0f, std::vector<osc::u16>(513 * 513, 512)), 17.5f,
+        true);
+    EntityRegistry reg;
+    reg.init_spatial_grid(512, 512);
+    Projectile* shot =
+        add_shot(reg, {380.600006f, 18.1200008f, 258.200012f}, {25.0f, -8.8f, 20.3f});
+    shot->destroy_on_water = true;
+    shot->update(0.1, reg, nullptr, &terrain, 1);
+    REQUIRE(shot->impact_waiting());
+    CHECK(shot->impact_kind == "Water");
+    CHECK(shot->pending_position().x == 382.361359f);
+    CHECK(shot->pending_position().y == 17.5f);
+    CHECK(shot->pending_position().z == 259.630249f);
+}
+
+TEST_CASE(
+    "a shot past the map's edge flies on under the edge's height on retail's exe, and strikes "
+    "it on FAF's",
+    "[collision]") {
+    for (const bool faf : {false, true}) {
+        for (const bool ahead : {false, true}) {
+            CAPTURE(faf, ahead);
+            const osc::map::Terrain terrain(
+                osc::map::Heightmap(64, 64, 1.0f / 128.0f, std::vector<osc::u16>(65 * 65, 1536)),
+                0.0f, false);
+            EntityRegistry reg;
+            reg.init_spatial_grid(64, 64);
+            reg.set_faf_exe(faf);
+            Projectile* shot = add_shot(reg, {63.5f, 13, 20}, {30, -20, 0});
+            osc::sim::ProjectileSpeculativeStep spec;
+            if (ahead) {
+                REQUIRE(shot->speculate_step(0.1, 1, reg, nullptr, &terrain, nullptr, 0, spec));
+            }
+            shot->update(0.1, reg, nullptr, &terrain, 1, nullptr, ahead ? &spec : nullptr, 0);
+            CHECK(shot->impact_waiting() == faf);
+            if (faf) {
+                CHECK(shot->impact_kind == "Terrain");
+                CHECK(shot->pending_position().x == Approx(65.0f));
+                CHECK(shot->pending_position().y == 12.0f);
+            }
+        }
+    }
+}
+
+TEST_CASE("a shot coming in from past the map's edge strikes the ground at the edge",
+          "[collision]") {
+    const osc::map::Terrain terrain(
+        osc::map::Heightmap(64, 64, 1.0f / 128.0f, std::vector<osc::u16>(65 * 65, 1536)), 0.0f,
+        false);
+    EntityRegistry reg;
+    reg.init_spatial_grid(64, 64);
+    Projectile* shot = add_shot(reg, {65.5f, 9, 20}, {-25, 0, 2});
+    shot->update(0.1, reg, nullptr, &terrain, 1);
+    REQUIRE(shot->impact_waiting());
+    CHECK(shot->impact_kind == "Terrain");
+    CHECK(shot->pending_position().x == Approx(64.0f));
+}
+
 TEST_CASE("SetCollision turns a projectile's surface and entity collision on or off together, as "
           "Moho's",
           "[collision]") {

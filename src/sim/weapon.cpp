@@ -175,13 +175,8 @@ bool ground_meets(const map::Heightmap& ground, const Vector3& from, const Vecto
     const f32 dx = to.x - from.x;
     const f32 dy = to.y - from.y;
     const f32 dz = to.z - from.z;
-    const f32 length = std::sqrt(dz * dz + dy * dy + dx * dx);
-    if (!(length > 0.0f)) {
-        return false;
-    }
-    return ground
-        .intersect(from.x, from.y, from.z, dx / length, dy / length, dz / length, 0.0f, length)
-        .has_value();
+    const auto hit = ground.intersect(map::segment(from.x, from.y, from.z, to.x, to.y, to.z));
+    return hit && std::sqrt((dz * dz + dy * dy) + dx * dx) >= hit->distance;
 }
 
 /// Moho's AI_TestForTerrainBlockage.

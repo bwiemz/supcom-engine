@@ -62,6 +62,13 @@ struct ProjectileLineHit {
     }
 };
 
+/// Where a step meets the ground: how far along it, and what part of it that is.
+struct GroundHit {
+    Vector3 at;
+    f32 distance = 0;
+    f32 interpolation = 0;
+};
+
 /// Result of a pure read-only parallel flight + collision sweep for a ballistic or
 /// tracking, unattached projectile (consumed serially in EntityId/walk order).
 struct ProjectileSpeculativeStep {
@@ -84,9 +91,7 @@ struct ProjectileSpeculativeStep {
     bool spec_has_target_vel = false;
     Vector3 spec_target_vel;
 
-    f32 surface_t = 2.0f;
-    const char* surface_type = nullptr;
-    bool ground = false;
+    std::optional<GroundHit> ground;
     bool has_water_crossing = false;
 
     Vector3 sweep_min;

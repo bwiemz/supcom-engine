@@ -182,16 +182,11 @@ void Unit::fall(const map::Terrain* terrain, lua_State* L, SimState* sim) {
 
     // The step as a line from where it is: Moho's Segment3 from its two ends. An amphibious unit
     // meets the ground alone; the rest the water too.
-    const Vector3 d{to.x - from.x, to.y - from.y, to.z - from.z};
-    const f32 length = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+    const map::Segment step = map::segment(from.x, from.y, from.z, to.x, to.y, to.z);
     const bool amphibious = motion_type_ == "RULEUMT_Amphibious";
-    std::optional<f32> hit;
-    if (terrain && length > 0.0f) {
-        const Vector3 dir{d.x / length, d.y / length, d.z / length};
-        hit = amphibious
-                  ? terrain->heightmap().intersect(from.x, from.y, from.z, dir.x, dir.y, dir.z,
-                                                   0.0f, length)
-                  : terrain->surface_intersect(from.x, from.y, from.z, dir.x, dir.y, dir.z, length);
+    std::optional<map::SurfaceHit> hit;
+    if (terrain) {
+        hit = amphibious ? terrain->heightmap().intersect(step) : terrain->surface_intersect(step);
     }
     const f32 water = terrain && terrain->has_water() ? terrain->water_elevation() : kNoWater;
     const std::string old_layer = layer_;
@@ -208,8 +203,7 @@ void Unit::fall(const map::Terrain* terrain, lua_State* L, SimState* sim) {
             new_layer = "Land";
         }
     } else {
-        const f32 t = *hit;
-        at = {from.x + d.x / length * t, from.y + d.y / length * t, from.z + d.z / length * t};
+        at = {hit->x, hit->y, hit->z};
         if (water >= at.y) {
             new_layer = amphibious ? "Seabed" : "Water";
         } else {

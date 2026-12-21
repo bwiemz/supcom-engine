@@ -74,6 +74,13 @@ std::optional<f32> Terrain::surface_intersect(f32 px, f32 py, f32 pz, f32 dx, f3
     return hit;
 }
 
+std::optional<SurfaceHit> Terrain::surface_intersect(const Segment& segment) const {
+    const CastLine line(segment);
+    const auto t =
+        surface_intersect(line.px, line.py, line.pz, line.dx, line.dy, line.dz, line.length);
+    return t ? std::optional(line.at(*t)) : std::nullopt;
+}
+
 f32 Terrain::look_ahead_for_max_terrain(f32 x, f32 z, bool fly_in_water, f32 look_ahead) const {
     const f32 ground = heightmap_.look_ahead_max(x, z, look_ahead);
     return fly_in_water ? ground : std::max(ground, water_elevation_);

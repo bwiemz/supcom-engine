@@ -36,7 +36,7 @@ void test_yaw_only(TestContext& ctx) {
                         terrain->water_elevation() - 8 &&
                     terrain->get_terrain_height(static_cast<f32>(x + 100), static_cast<f32>(z)) >
                         terrain->water_elevation() + 1) {
-                    sea = Spot{static_cast<f32>(x), static_cast<f32>(z)};
+                    sea = Spot{static_cast<f32>(x), static_cast<f32>(z) + 0.5f};
                 }
     }
     if (!sea) {
