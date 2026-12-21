@@ -701,7 +701,6 @@ TEST_CASE("With Moho pathing a formation of nine goes through the gap to its slo
         cmd.type = osc::sim::CommandType::Move;
         cmd.target_pos = slot(i);
         cmd.command_id = 77;
-        cmd.formation = "AttackFormation";
         cmd.formed = true;
         cmd.speed_cap = 4.0f;
         tanks[i]->push_command(cmd, true);

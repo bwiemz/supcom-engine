@@ -18,6 +18,7 @@ add_library(osc_sim STATIC
     emitter_params.cpp
     entity.cpp
     formation.cpp
+    formation_places.cpp
     manipulator.cpp
     platoon.cpp
     sca_parser.cpp

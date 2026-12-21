@@ -60,9 +60,9 @@ PatrolBox patrol_box(const Unit& unit, const UnitCommand& leg) {
     // from that patrol's point too (faf-re RecomputePatrolSearchBox).
     const auto& queue = unit.command_queue();
     const UnitCommand& last = queue.back();
-    const Vector3 to = leg.target_pos;
+    const Vector3 to = order_position(leg);
     const Vector3 from =
-        &last != &leg && last.type == CommandType::Patrol ? last.target_pos : leg.patrol_from;
+        &last != &leg && last.type == CommandType::Patrol ? order_position(last) : leg.patrol_from;
     PatrolBox box;
     const f32 dx = to.x - from.x;
     const f32 dz = to.z - from.z;
@@ -123,7 +123,7 @@ bool Unit::speculate_order_scan(const EntityRegistry& registry, const SimState& 
     static const CategoryName kSacuBehavior{"SACU_BEHAVIOR"};
     static const CategoryName kReclaim{"RECLAIM"};
     static const CategoryName kReclaimable{"RECLAIMABLE"};
-    const bool in_formation = cmd.type == CommandType::AggressiveMove || !cmd.formation.empty();
+    const bool in_formation = cmd.type == CommandType::AggressiveMove && !cmd.formed;
     const bool can_work_scan =
         is_patrol && has_category(kPatrolHelper) &&
         !(in_formation &&
@@ -341,9 +341,9 @@ Entity* Unit::find_patrol_work(const UnitCommand& cmd, SimContext& ctx) {
     if (!sim || !has_category(kPatrolHelper)) {
         return nullptr;
     }
-    // In formation (an attack-move always is: Moho makes its patrol task so)
+    // In formation, as Moho makes a plain attack-move's patrol task and not a formation's,
     // a commander or support commander leaves the helping to the others.
-    const bool in_formation = cmd.type == CommandType::AggressiveMove || !cmd.formation.empty();
+    const bool in_formation = cmd.type == CommandType::AggressiveMove && !cmd.formed;
     if (in_formation &&
         (has_category(kCommand) || has_category(kSubcommander) || has_category(kSacuBehavior))) {
         return nullptr;

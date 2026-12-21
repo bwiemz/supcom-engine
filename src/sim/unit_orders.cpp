@@ -431,7 +431,7 @@ void Unit::set_path_goal(const Vector3& goal, const SimContext& ctx, bool chase,
         };
         const auto destination = [&](const UnitCommand& c) {
             const Entity* target = c.target_id ? ctx.registry.find(c.target_id) : nullptr;
-            return target ? target->position() : c.target_pos;
+            return target ? target->position() : order_position(c);
         };
         using_alt_footprint_ = false;
         if (command_queue_.empty()) {
@@ -825,6 +825,15 @@ bool Unit::tick_orders(f64 dt, SimContext& ctx, f32 econ_eff) {
 void Unit::begin_order(UnitCommand& cmd, SimContext& ctx) {
     lua_State* L = ctx.L;
     cmd.begun = true;
+    if (takes_formation(cmd) && ctx.sim) {
+        const u32 order = cmd.command_id;
+        ctx.sim->join_formation(*this, cmd);
+        if (order_step_ended() || command_queue_.empty() ||
+            command_queue_.front().command_id != order) {
+            return;
+        }
+        take_formation_place(cmd, ctx, false);
+    }
     mobile_build_ended_ = false;
     // A move task hears only aborts made while it lives (~CUnitMoveTask unlinks its listener).
     aborted_command_ = 0;
@@ -846,7 +855,7 @@ void Unit::begin_order(UnitCommand& cmd, SimContext& ctx) {
     // The dispatch's NewMoveTask hands the move's goal to the navigator as the order comes up.
     if (cmd.type == CommandType::Move && ctx.sim && ctx.sim->moho_pathing() &&
         ctx.sim->path_tables() && !is_air_unit()) {
-        set_task_goal(cmd.goal_prepared ? cmd.prepared_goal : cmd.target_pos, ctx);
+        set_task_goal(move_goal(cmd, ctx), ctx);
     }
     // Moho's command dispatch makes an attack order's task as the order comes up
     // (CUnitAttackTargetTask); its end stops the attacker (end_gone_attack).
@@ -1098,6 +1107,26 @@ void Unit::settle_factory_move(UnitCommand& cmd, Vector3 dest, SimContext& ctx) 
     reserve_for_order(cmd.command_id, dest, ctx.sim);
 }
 
+void Unit::take_formation_place(UnitCommand& cmd, SimContext& ctx, bool under_way) {
+    const Formation* formation = ctx.sim->formation_of(cmd);
+    if (cmd.type == CommandType::Attack) {
+        if (cmd.form_attack && formation) {
+            const auto slot = formation->offsets.find(entity_id());
+            cmd.has_slot = slot != formation->offsets.end();
+            if (cmd.has_slot) {
+                cmd.slot_offset = {slot->second[0], 0.0f, slot->second[1]};
+            }
+        }
+        return;
+    }
+    const auto place = ctx.sim->formation_place(*this, cmd, under_way);
+    cmd.goal_prepared = place.has_value();
+    cmd.prepared_goal = place.value_or(cmd.target_pos);
+    cmd.prepared_for = cmd.target_pos;
+    cmd.speed_cap = formation && cmd.form_move ? formation->pace : 0;
+    ctx.registry.bump_command_version(cmd.command_id);
+}
+
 Vector3 Unit::land_goal(const Vector3& goal, SimContext& ctx) {
     if (command_queue_.empty()) {
         return goal;
@@ -1180,10 +1209,13 @@ OrderStep Unit::order_move(UnitCommand& cmd, SimContext& ctx) {
 }
 
 Vector3 Unit::move_goal(UnitCommand& cmd, SimContext& ctx) {
-    // A settled goal whose order was moved (Moho's move task hears the
-    // command's event): its new cell's centre, settled again.
-    if (cmd.goal_prepared &&
-        (cmd.target_pos.x != cmd.prepared_for.x || cmd.target_pos.z != cmd.prepared_for.z)) {
+    // An order moved (Moho's move task hears the command's event): its place in the formation
+    // there, or for a settled goal its new cell's centre, settled again.
+    const bool moved =
+        cmd.target_pos.x != cmd.prepared_for.x || cmd.target_pos.z != cmd.prepared_for.z;
+    if (cmd.goal_prepared && moved && !cmd.formation.empty() && ctx.sim) {
+        take_formation_place(cmd, ctx, true);
+    } else if (cmd.goal_prepared && moved) {
         const OccupancyRect cell = footprint_rect(footprint(), cmd.target_pos.x, cmd.target_pos.z);
         Vector3 centre{static_cast<f32>(cell.x0 + cell.x1) * 0.5f, cmd.target_pos.y,
                        static_cast<f32>(cell.z0 + cell.z1) * 0.5f};
@@ -1214,7 +1246,8 @@ bool Unit::walks_for(const UnitCommand& cmd, const EntityRegistry& registry) con
 }
 
 void Unit::walk_to_moved(UnitCommand& cmd, SimContext& ctx) {
-    if (cmd.type == CommandType::Move) {
+    if (cmd.type == CommandType::Move || cmd.type == CommandType::Patrol ||
+        cmd.type == CommandType::AggressiveMove) {
         set_path_goal(move_goal(cmd, ctx), ctx);
         return;
     }
@@ -2089,7 +2122,7 @@ OrderStep Unit::end_factory_build_order(UnitCommand& cmd) {
 OrderStep Unit::order_patrol(UnitCommand& cmd, SimContext& ctx) {
     const auto drive = [&] {
         if (navigator_.status() == Navigator::Status::WaitingForPath) {
-            set_path_goal(cmd.target_pos, ctx);
+            set_path_goal(move_goal(cmd, ctx), ctx);
         }
         nav_update(cmd.speed_cap);
         return OrderStep::Hold;
@@ -2183,7 +2216,7 @@ OrderStep Unit::order_patrol(UnitCommand& cmd, SimContext& ctx) {
         return drive();
     }
     update_speed_through();
-    set_task_goal(cmd.target_pos, ctx);
+    set_task_goal(move_goal(cmd, ctx), ctx);
     cmd.patrol_moving = true;
     nav_update(cmd.speed_cap);
     return OrderStep::Hold;
@@ -2199,8 +2232,9 @@ bool Unit::patrol_leg_reached(const UnitCommand& cmd, const EntityRegistry& regi
     const f32 top =
         can_fly() ? max_airspeed() * speed_mult() / transport_load_factor(registry) : nav_speed();
     const i32 grow = static_cast<i32>(std::ceil(top));
-    const i32 goal_x = cell(cmd.target_pos.x, fp.size_x);
-    const i32 goal_z = cell(cmd.target_pos.z, fp.size_z);
+    const Vector3& goal = order_position(cmd);
+    const i32 goal_x = cell(goal.x, fp.size_x);
+    const i32 goal_z = cell(goal.z, fp.size_z);
     const i32 x = cell(position().x, fp.size_x);
     const i32 z = cell(position().z, fp.size_z);
     return goal_x - grow <= x && x <= goal_x + 1 + grow && goal_z - grow <= z &&

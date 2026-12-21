@@ -60,10 +60,10 @@
 #include "lua/sim_sync.hpp"
 #include <algorithm>
 #include <cctype>
-#include <map>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -344,11 +344,11 @@ static bool no_formation(const std::string& name) {
 }
 
 // platoon:MoveToLocation(position, useTransports[, squad]),
-// AggressiveMoveToLocation(position[, squad]) and MoveToTarget(unit,
-// useTransports[, squad]): a move (an attack-move) for the squad's units, queued
-// after its current orders (retail's AI queues one per waypoint of the route
-// it chose, after a Stop). Units move in the formation they were assigned
-// (the platoon's override first), each group laid out in its slots (M204).
+// AggressiveMoveToLocation(position[, squad]), Patrol(position[, squad]) and
+// MoveToTarget(unit, useTransports[, squad]): an order for each squad in the
+// formation it was assigned, or one for the whole platoon in its override (M204),
+// queued after the units' own (retail's AI queues one per waypoint of the route
+// it chose, after a Stop). Returns the list of them.
 static int platoon_order_to(lua_State* L, sim::CommandType type, int squad_arg) {
     auto* platoon = check_platoon(L);
     auto* sim = get_sim(L);
@@ -369,33 +369,28 @@ static int platoon_order_to(lua_State* L, sim::CommandType type, int squad_arg) 
         }
     }
 
-    u32 cmd_id = 0;
     sim::UnitCommand cmd;
     cmd.type = type;
     cmd.target_pos = pos;
 
-    // One order per formation, in order of first appearance.
-    std::vector<std::pair<std::string, std::vector<sim::EntityId>>> groups;
-    for (sim::EntityId id : order_units(L, *sim, *platoon, squad_arg, 1, 5, true)) {
-        std::string formation = platoon->unit_formation(id);
-        if (no_formation(formation)) formation.clear();
-        auto it = std::find_if(groups.begin(), groups.end(),
-                               [&](const auto& g) { return g.first == formation; });
-        if (it == groups.end()) {
-            groups.emplace_back(formation, std::vector<sim::EntityId>{});
-            it = groups.end() - 1;
-        }
-        it->second.push_back(id);
+    const bool whole = !platoon->formation_override().empty();
+    std::map<int, std::vector<sim::EntityId>> groups;
+    for (const sim::EntityId id : order_units(L, *sim, *platoon, squad_arg, 1, 5, true)) {
+        groups[whole ? 0 : platoon->unit_squad_class(id)].push_back(id);
     }
-    for (auto& [formation, ids] : groups) {
+    lua_newtable(L);
+    int issued = 0;
+    for (const auto& [squad, ids] : groups) {
         sim::UnitCommand order = cmd;
-        order.formation = formation;
-        order.command_id = cmd_id;
-        if (const u32 issued = sim->route_command(ids, order, false); cmd_id == 0) {
-            cmd_id = issued;
+        order.formation = platoon->unit_formation(ids.front());
+        if (no_formation(order.formation)) {
+            order.formation.clear();
+        }
+        if (const u32 id = sim->route_command(ids, order, false)) {
+            lua_pushdouble(L, id);
+            lua_rawseti(L, -2, ++issued);
         }
     }
-    lua_pushdouble(L, cmd_id);
     return 1;
 }
 
@@ -407,36 +402,7 @@ static int platoon_AggressiveMoveToLocation(lua_State* L) {
 }
 
 static int platoon_Patrol(lua_State* L) {
-    auto* platoon = check_platoon(L);
-    auto* sim = get_sim(L);
-    if (!platoon || !sim || !lua_istable(L, 2)) {
-        lua_pushnil(L);
-        return 1;
-    }
-
-    sim::Vector3 pos{};
-    lua_rawgeti(L, 2, 1);
-    if (lua_isnumber(L, -1)) pos.x = static_cast<f32>(lua_tonumber(L, -1));
-    lua_pop(L, 1);
-    lua_rawgeti(L, 2, 2);
-    if (lua_isnumber(L, -1)) pos.y = static_cast<f32>(lua_tonumber(L, -1));
-    lua_pop(L, 1);
-    lua_rawgeti(L, 2, 3);
-    if (lua_isnumber(L, -1)) pos.z = static_cast<f32>(lua_tonumber(L, -1));
-    lua_pop(L, 1);
-
-    sim::UnitCommand cmd;
-    cmd.type = sim::CommandType::Patrol;
-    cmd.target_pos = pos;
-
-    for (sim::EntityId id : order_units(L, *sim, *platoon, 3, 1, 5, true)) {
-        if (cmd.serial == 0) {
-            sim->number_command(cmd);
-        }
-        static_cast<sim::Unit*>(sim->entity_registry().find(id))->push_command(cmd, false);
-    }
-    lua_pushdouble(L, cmd.command_id);
-    return 1;
+    return platoon_order_to(L, sim::CommandType::Patrol, 3);
 }
 
 static int platoon_AttackTarget(lua_State* L) {

@@ -1,10 +1,10 @@
 #include "sim/formation.hpp"
 
 #include "core/dmath.hpp"
+#include "core/moho_sort.hpp"
 #include "core/test_status.hpp"
-#include "map/terrain.hpp"
-#include "sim/entity_registry.hpp"
-#include "sim/unit.hpp"
+#include "sim/decal.hpp"
+#include "sim/pose.hpp"
 
 extern "C" {
 #include <lauxlib.h>
@@ -25,8 +25,10 @@ namespace osc::sim {
 namespace {
 
 struct Slot {
-    f32 x = 0, z = 0; ///< in the world
-    int cat_idx = -1; ///< dense unique category index, or -1 for nil (matches any unit)
+    f32 x = 0, z = 0;
+    f32 script_x = 0, script_z = 0;
+    f32 order = 0; ///< squared distance from the point ahead of the script's first slot
+    size_t cat_idx = 0;
 };
 
 struct SpatialCell {
@@ -132,115 +134,179 @@ std::vector<std::string> formation_scripts(lua_State* L, bool air) {
     return out;
 }
 
-std::vector<FormationSlot> plan_formation(lua_State* L, const EntityRegistry& registry,
-                                          const map::Terrain* terrain,
-                                          std::vector<EntityId> unit_ids,
-                                          const std::string& formation, const Vector3& target,
-                                          std::optional<f32> facing) {
-    std::sort(unit_ids.begin(), unit_ids.end());
-    unit_ids.erase(std::unique(unit_ids.begin(), unit_ids.end()), unit_ids.end());
-    std::vector<FormationMember> members;
-    for (const EntityId id : unit_ids) {
-        const Entity* e = registry.find(id);
-        if (e && !e->destroyed() && e->is_unit() && e->lua_table_ref() >= 0) {
-            members.push_back({id, e->army(), e->position(),
-                               std::max(e->footprint_size_x(), e->footprint_size_z()),
-                               e->blueprint_id()});
-        }
+bool has_formation_script(lua_State* L, const std::string& script) {
+    if (!L) {
+        return false;
     }
-    return plan_formation(
-        L, members,
-        [&](lua_State* state, const FormationMember& m) {
-            lua_rawgeti(state, LUA_REGISTRYINDEX, registry.find(m.id)->lua_table_ref());
-        },
-        terrain, formation, target, facing);
+    const int top = lua_gettop(L);
+    const bool has = push_formation_function(L, script);
+    lua_settop(L, top);
+    return has;
 }
 
-std::vector<FormationSlot> plan_formation(lua_State* L, const std::vector<FormationMember>& units,
-                                          const PushFormationMember& push,
-                                          const map::Terrain* terrain, const std::string& formation,
-                                          const Vector3& target, std::optional<f32> facing) {
-    std::vector<FormationSlot> out;
-    if (!L || units.size() < 2) {
-        return out;
-    }
+i32 formation_size(const blueprints::Footprint& footprint, bool air) {
+    return air ? (footprint.size_x + footprint.size_z) / 2
+               : std::max(footprint.size_x, footprint.size_z);
+}
 
-    const int top = lua_gettop(L);
-    if (!push_formation_function(L, formation)) return out;
-    lua_newtable(L);
-    for (size_t i = 0; i < units.size(); ++i) {
-        push(L, units[i]);
-        lua_rawseti(L, -2, static_cast<int>(i + 1));
+namespace {
+
+f32 wrap_angle(f32 angle) {
+    constexpr f32 kPi = 3.1415927f;
+    if (angle > kPi) {
+        return angle - 2.0f * kPi;
     }
+    return angle < -kPi ? angle + 2.0f * kPi : angle;
+}
+
+/// mOrientationChange: from the way the units face to the formation's, none at 108 degrees or more
+std::optional<Quaternion> turn_to(const Quaternion& facing,
+                                  const std::vector<const FormationMember*>& units) {
+    f32 fx = 0;
+    f32 fz = 0;
+    for (const FormationMember* u : units) {
+        const Quaternion& q = u->orientation;
+        fx += (q.x * q.z + q.w * q.y) * 2.0f;
+        fz += 1.0f - (q.x * q.x + q.y * q.y) * 2.0f;
+    }
+    const f32 inverse = 1.0f / static_cast<f32>(units.size());
+    fx = inverse * fx;
+    fz = fz * inverse;
+    const f32 yaw = dmath::atan2((facing.z * facing.x + facing.y * facing.w) * 2.0f,
+                                 1.0f - (facing.y * facing.y + facing.x * facing.x) * 2.0f);
+    const f32 turn = wrap_angle(static_cast<f32>(
+        static_cast<f64>(yaw) - dmath::atan2(static_cast<f64>(fx), static_cast<f64>(fz))));
+    if (!(std::abs(turn) < 1.8849558f)) {
+        return std::nullopt;
+    }
+    return heading_quaternion(turn);
+}
+
+/// Moho's CFormationInstance::RunScript, for the fliers or the rest
+void run_formation_script(lua_State* L, const std::vector<const FormationMember*>& units,
+                          const PushFormationMember& push, const std::string& script,
+                          const std::optional<Quaternion>& facing,
+                          const std::optional<Quaternion>& turn, i32 max_size, FormationPlan& out) {
+    const int top = lua_gettop(L);
+    if (!push_formation_function(L, script)) {
+        return;
+    }
+    // Moho fills the table with table.insert from 0; FAF's formation cache reads it so.
+    const size_t num_units = units.size();
+    lua_newtable(L);
+    for (size_t i = 0; i < num_units; ++i) {
+        push(L, *units[i]);
+        lua_rawseti(L, -2, static_cast<int>(i));
+    }
+    luaL_setn(L, -1, static_cast<int>(num_units));
     if (lua_pcall(L, 1, 1, 0) != 0 || !lua_istable(L, -1)) {
         if (lua_isstring(L, -1)) {
-            const std::string message = "Formation " + formation + " error: " + lua_tostring(L, -1);
+            const std::string message = "Formation " + script + " error: " + lua_tostring(L, -1);
             spdlog::warn("{}", message);
             if (test_status::count_lua_failures()) test_status::record_failure(message);
         }
         lua_settop(L, top);
-        return out;
+        return;
     }
     const int slots_table = lua_gettop(L);
 
-    // Facing: as ordered, else from the group's centre toward the target.
-    f32 cx = 0, cz = 0;
-    f32 widest = 1.0f;
-    for (const FormationMember& u : units) {
-        cx += u.position.x;
-        cz += u.position.z;
-        widest = std::max(widest, u.size);
-    }
-    cx /= static_cast<f32>(units.size());
-    cz /= static_cast<f32>(units.size());
-    f32 heading = 0;
-    if (facing) {
-        heading = *facing;
-    } else if (const f32 dx = target.x - cx, dz = target.z - cz; dx * dx + dz * dz > 1e-4f) {
-        heading = osc::dmath::atan2(dx, dz);
-    }
-    const f32 fx = osc::dmath::sin(heading), fz = osc::dmath::cos(heading); // forward
-    const f32 rx = -fz, rz = fx;                                            // across (x)
-    const f32 scale = widest + 2.0f;
-
     std::vector<Slot> slots;
+    bool turns = false;
     const int n = luaL_getn(L, slots_table);
     if (n > 0) slots.reserve(static_cast<size_t>(n));
-    // Hoist category pointer extraction once per slot (avoiding O(N^2) Lua reads).
-    std::unordered_map<const void*, int> cat_to_idx;
+    std::unordered_map<const void*, size_t> cat_to_idx;
     std::vector<int> cat_rep_slot; // 1-based slots_table index of first slot per category
+    const f32 spread = static_cast<f32>(max_size + 2);
     for (int i = 1; i <= n; ++i) {
         lua_rawgeti(L, slots_table, i);
-        if (lua_istable(L, -1)) {
-            lua_rawgeti(L, -1, 1);
-            const auto sx = static_cast<f32>(lua_tonumber(L, -1));
-            lua_rawgeti(L, -2, 2);
-            const auto sy = static_cast<f32>(lua_tonumber(L, -1));
-            lua_rawgeti(L, -3, 3);
-            int cat_idx = -1;
-            if (!lua_isnil(L, -1)) {
-                const void* cat_ptr = lua_topointer(L, -1);
-                const auto [it, inserted] =
-                    cat_to_idx.emplace(cat_ptr, static_cast<int>(cat_rep_slot.size()));
-                if (inserted) cat_rep_slot.push_back(i);
-                cat_idx = it->second;
-            }
-            lua_pop(L, 3);
-            slots.push_back({target.x + (rx * sx + fx * sy) * scale,
-                             target.z + (rz * sx + fz * sy) * scale, cat_idx});
+        const int entry = lua_gettop(L);
+        bool whole = lua_istable(L, entry);
+        for (int field = 1; whole && field <= 5; ++field) {
+            lua_rawgeti(L, entry, field);
+            whole = !lua_isnil(L, -1);
         }
-        lua_pop(L, 1);
+        if (whole) {
+            Slot slot;
+            slot.script_x = static_cast<f32>(lua_tonumber(L, entry + 1));
+            slot.script_z = static_cast<f32>(lua_tonumber(L, entry + 2));
+            const auto [it, inserted] =
+                cat_to_idx.emplace(lua_topointer(L, entry + 3), cat_rep_slot.size());
+            if (inserted) {
+                cat_rep_slot.push_back(i);
+            }
+            slot.cat_idx = it->second;
+            turns = lua_toboolean(L, entry + 5) != 0;
+            Vector3 at{slot.script_x, 0.0f, slot.script_z};
+            if (facing) {
+                at = mult_quad_vec(*facing, at);
+            }
+            slot.x = spread * at.x;
+            slot.z = at.z * spread;
+            slots.push_back(slot);
+        } else {
+            spdlog::warn("Formation {}: slot {} is not {{x, z, category, weight, rotate}}", script,
+                         i);
+        }
+        lua_settop(L, slots_table);
     }
+    if (slots.empty()) {
+        lua_settop(L, top);
+        return;
+    }
+
+    f32 mean_x = 0;
+    f32 mean_z = 0;
+    for (const FormationMember* u : units) {
+        mean_x += u->position.x;
+        mean_z += u->position.z;
+    }
+    const f32 inverse_units = 1.0f / static_cast<f32>(num_units);
+    mean_x *= inverse_units;
+    mean_z *= inverse_units;
+    std::vector<f32> unit_x(num_units);
+    std::vector<f32> unit_z(num_units);
+    for (size_t i = 0; i < num_units; ++i) {
+        Vector3 from{units[i]->position.x - mean_x, 0.0f, units[i]->position.z - mean_z};
+        if (turns && turn) {
+            from = mult_quad_vec(*turn, from);
+        }
+        unit_x[i] = mean_x + from.x;
+        unit_z[i] = from.z + mean_z;
+    }
+    constexpr f32 kInfinity = std::numeric_limits<f32>::infinity();
+    f32 low_x = kInfinity, high_x = -kInfinity, low_z = kInfinity, high_z = -kInfinity;
+    f32 sum_x = 0;
+    f32 sum_z = 0;
+    for (const Slot& slot : slots) {
+        sum_x += slot.x;
+        sum_z += slot.z;
+        low_x = std::min(low_x, slot.x);
+        high_x = std::max(high_x, slot.x);
+        low_z = std::min(low_z, slot.z);
+        high_z = std::max(high_z, slot.z);
+    }
+    const f32 inverse_slots = 1.0f / static_cast<f32>(slots.size());
+    const f32 centre_x = sum_x * inverse_slots;
+    const f32 centre_z = sum_z * inverse_slots;
+    const f32 extent = std::max(std::max(2.0f, high_x - low_x), std::max(2.0f, high_z - low_z));
+    const f32 ahead_x = slots.front().script_x;
+    const f32 ahead_z = extent + slots.front().script_z;
+    for (Slot& slot : slots) {
+        const f32 dx = slot.script_x - ahead_x;
+        const f32 dz = slot.script_z - ahead_z;
+        slot.order = dx * dx + dz * dz;
+    }
+    moho_sort::sort(slots.data(), slots.data() + slots.size(),
+                    [](const Slot& a, const Slot& b) { return a.order > b.order; });
 
     // Group units by blueprint_id so compatibility is evaluated at most once per
     // (category, blueprint) pair and spatial lookups run only on matching buckets.
-    const size_t num_units = units.size();
     std::unordered_map<std::string_view, u32> bp_to_idx;
     std::vector<BlueprintBucket> buckets;
     std::vector<u32> unit_bp(num_units, 0);
     for (size_t i = 0; i < num_units; ++i) {
         const auto [it, inserted] =
-            bp_to_idx.emplace(units[i].blueprint_id, static_cast<u32>(buckets.size()));
+            bp_to_idx.emplace(units[i]->blueprint_id, static_cast<u32>(buckets.size()));
         if (inserted) {
             BlueprintBucket b;
             b.rep_unit = i;
@@ -263,8 +329,8 @@ std::vector<FormationSlot> plan_formation(lua_State* L, const std::vector<Format
         if (b.flat.size() >= kGridThreshold) {
             finite_members.reserve(b.flat.size());
             for (const u32 idx : b.flat) {
-                const f32 ux = units[idx].position.x;
-                const f32 uz = units[idx].position.z;
+                const f32 ux = unit_x[idx];
+                const f32 uz = unit_z[idx];
                 if (std::isfinite(ux) && std::isfinite(uz)) {
                     b.min_x = std::min(b.min_x, ux);
                     b.max_x = std::max(b.max_x, ux);
@@ -317,8 +383,8 @@ std::vector<FormationSlot> plan_formation(lua_State* L, const std::vector<Format
                                    -std::numeric_limits<f32>::infinity());
 
         for (const u32 idx : finite_members) {
-            const f32 ux = units[idx].position.x;
-            const f32 uz = units[idx].position.z;
+            const f32 ux = unit_x[idx];
+            const f32 uz = unit_z[idx];
             const i32 cx =
                 b.gw > 1 ? std::clamp(
                                static_cast<i32>((static_cast<f64>(ux) - b.origin_x) * b.inv_cell_x),
@@ -375,16 +441,15 @@ std::vector<FormationSlot> plan_formation(lua_State* L, const std::vector<Format
     const size_t num_cats = cat_rep_slot.size();
     const size_t num_bps = buckets.size();
     std::vector<i8> cat_bp_fit(num_cats * num_bps, -1);
-    const auto bp_matches = [&](int cat_idx, size_t bp) -> bool {
-        if (cat_idx < 0) return true; // a slot without a category takes anyone
-        i8& cached = cat_bp_fit[static_cast<size_t>(cat_idx) * num_bps + bp];
+    const auto bp_matches = [&](size_t cat_idx, size_t bp) -> bool {
+        i8& cached = cat_bp_fit[cat_idx * num_bps + bp];
         if (cached >= 0) return cached != 0;
-        lua_rawgeti(L, slots_table, cat_rep_slot[static_cast<size_t>(cat_idx)]);
+        lua_rawgeti(L, slots_table, cat_rep_slot[cat_idx]);
         lua_rawgeti(L, -1, 3);
         lua_pushstring(L, "EntityCategoryContains");
         lua_rawget(L, LUA_GLOBALSINDEX);
         lua_pushvalue(L, -2);
-        push(L, units[buckets[bp].rep_unit]);
+        push(L, *units[buckets[bp].rep_unit]);
         const bool fit = lua_pcall(L, 2, 1, 0) == 0 && lua_toboolean(L, -1) != 0;
         lua_pop(L, 3); // result, category, slot table
         cached = fit ? 1 : 0;
@@ -407,19 +472,20 @@ std::vector<FormationSlot> plan_formation(lua_State* L, const std::vector<Format
     // Each slot in turn takes the nearest unassigned unit of its category (ties
     // to the lower index in `units`, matching Moho's linear scan).
     std::vector<bool> taken(num_units, false);
-    out.reserve(num_units);
     for (const Slot& slot : slots) {
+        const f32 x = (mean_x + slot.x) - centre_x;
+        const f32 z = (mean_z + slot.z) - centre_z;
         size_t best = num_units;
-        f32 best_d2 = std::numeric_limits<f32>::max();
-        const bool slot_finite = std::isfinite(slot.x) && std::isfinite(slot.z);
+        f32 best_dist = kInfinity;
+        const bool slot_finite = std::isfinite(x) && std::isfinite(z);
 
         const auto consider = [&](u32 idx) {
-            const f32 dx = units[idx].position.x - slot.x;
-            const f32 dz = units[idx].position.z - slot.z;
-            const f32 d2 = dx * dx + dz * dz;
-            if (d2 < best_d2 || (best < num_units && d2 == best_d2 && idx < best)) {
+            const f32 dx = x - unit_x[idx];
+            const f32 dz = z - unit_z[idx];
+            const f32 dist = std::sqrt(dz * dz + dx * dx);
+            if (dist < best_dist || (best < num_units && dist == best_dist && idx < best)) {
                 best = idx;
-                best_d2 = d2;
+                best_dist = dist;
             }
         };
 
@@ -438,21 +504,23 @@ std::vector<FormationSlot> plan_formation(lua_State* L, const std::vector<Format
             }
 
             // Conservative bucket-wide lower bound in IEEE-754 f32 arithmetic.
-            const f32 base_dx = axis_gap(slot.x, b.min_x, b.max_x);
-            const f32 base_dz = axis_gap(slot.z, b.min_z, b.max_z);
+            const f32 base_dx = axis_gap(x, b.min_x, b.max_x);
+            const f32 base_dz = axis_gap(z, b.min_z, b.max_z);
             const f32 base_dx2 = base_dx * base_dx;
             const f32 base_dz2 = base_dz * base_dz;
-            if (base_dx2 + base_dz2 > best_d2) continue;
+            if (std::sqrt(base_dx2 + base_dz2) > best_dist) {
+                continue;
+            }
 
             const i32 scx =
-                b.gw > 1 ? std::clamp(static_cast<i32>((static_cast<f64>(slot.x) - b.origin_x) *
-                                                       b.inv_cell_x),
-                                      0, b.gw - 1)
+                b.gw > 1 ? std::clamp(
+                               static_cast<i32>((static_cast<f64>(x) - b.origin_x) * b.inv_cell_x),
+                               0, b.gw - 1)
                          : 0;
             const i32 scz =
-                b.gh > 1 ? std::clamp(static_cast<i32>((static_cast<f64>(slot.z) - b.origin_z) *
-                                                       b.inv_cell_z),
-                                      0, b.gh - 1)
+                b.gh > 1 ? std::clamp(
+                               static_cast<i32>((static_cast<f64>(z) - b.origin_z) * b.inv_cell_z),
+                               0, b.gh - 1)
                          : 0;
             const i32 max_r = std::max({scx, b.gw - 1 - scx, scz, b.gh - 1 - scz});
 
@@ -461,9 +529,11 @@ std::vector<FormationSlot> plan_formation(lua_State* L, const std::vector<Format
                     b.cells[static_cast<size_t>(cz) * static_cast<size_t>(b.gw) +
                             static_cast<size_t>(cx)];
                 if (cell.members.empty()) return;
-                const f32 cdx = axis_gap(slot.x, cell.min_x, cell.max_x);
-                const f32 cdz = axis_gap(slot.z, cell.min_z, cell.max_z);
-                if (cdx * cdx + cdz * cdz > best_d2) return;
+                const f32 cdx = axis_gap(x, cell.min_x, cell.max_x);
+                const f32 cdz = axis_gap(z, cell.min_z, cell.max_z);
+                if (std::sqrt(cdx * cdx + cdz * cdz) > best_dist) {
+                    return;
+                }
                 for (const u32 idx : cell.members) consider(idx);
             };
 
@@ -475,7 +545,7 @@ std::vector<FormationSlot> plan_formation(lua_State* L, const std::vector<Format
                 if (scx - r >= 0) {
                     const f32 lim = b.prefix_max_x[static_cast<size_t>(scx - r)];
                     if (std::isfinite(lim)) {
-                        const f32 d = slot.x > lim ? slot.x - lim : 0.0f;
+                        const f32 d = x > lim ? x - lim : 0.0f;
                         ring_min_d2 = std::min(ring_min_d2, d * d + base_dz2);
                     }
                 }
@@ -483,14 +553,14 @@ std::vector<FormationSlot> plan_formation(lua_State* L, const std::vector<Format
                     const f32 lim =
                         b.suffix_min_x[static_cast<size_t>(scx) + static_cast<size_t>(r)];
                     if (std::isfinite(lim)) {
-                        const f32 d = slot.x < lim ? lim - slot.x : 0.0f;
+                        const f32 d = x < lim ? lim - x : 0.0f;
                         ring_min_d2 = std::min(ring_min_d2, d * d + base_dz2);
                     }
                 }
                 if (scz - r >= 0) {
                     const f32 lim = b.prefix_max_z[static_cast<size_t>(scz - r)];
                     if (std::isfinite(lim)) {
-                        const f32 d = slot.z > lim ? slot.z - lim : 0.0f;
+                        const f32 d = z > lim ? z - lim : 0.0f;
                         ring_min_d2 = std::min(ring_min_d2, base_dx2 + d * d);
                     }
                 }
@@ -498,11 +568,13 @@ std::vector<FormationSlot> plan_formation(lua_State* L, const std::vector<Format
                     const f32 lim =
                         b.suffix_min_z[static_cast<size_t>(scz) + static_cast<size_t>(r)];
                     if (std::isfinite(lim)) {
-                        const f32 d = slot.z < lim ? lim - slot.z : 0.0f;
+                        const f32 d = z < lim ? lim - z : 0.0f;
                         ring_min_d2 = std::min(ring_min_d2, base_dx2 + d * d);
                     }
                 }
-                if (ring_min_d2 > best_d2) break;
+                if (std::sqrt(ring_min_d2) > best_dist) {
+                    break;
+                }
 
                 const i32 x0 = std::max(scx - r, 0);
                 const i32 x1 = std::min(scx + r, b.gw - 1);
@@ -528,15 +600,53 @@ std::vector<FormationSlot> plan_formation(lua_State* L, const std::vector<Format
         if (best == num_units) continue;
         taken[best] = true;
         remove_unit(best);
-        const f32 y = terrain ? terrain->get_surface_height(slot.x, slot.z) : target.y;
-        out.push_back({units[best].id, {slot.x, y, slot.z}});
+        out.slots.push_back({units[best]->id, slot.x, slot.z});
     }
-    for (size_t i = 0; i < num_units; ++i)
-        if (!taken[i]) out.push_back({units[i].id, target});
+    for (size_t i = 0; i < num_units; ++i) {
+        if (!taken[i]) {
+            out.left_over.push_back(units[i]->id);
+        }
+    }
     lua_settop(L, top);
-    std::sort(out.begin(), out.end(),
+}
+
+} // namespace
+
+FormationPlan plan_formation(lua_State* L, const std::vector<FormationMember>& units,
+                             const PushFormationMember& push, const std::string& script,
+                             std::optional<f32> facing, i32& max_size) {
+    FormationPlan plan;
+    std::vector<const FormationMember*> all;
+    for (const FormationMember& u : units) {
+        if (std::isfinite(u.position.x) && std::isfinite(u.position.y) &&
+            std::isfinite(u.position.z)) {
+            all.push_back(&u);
+            max_size = std::max(max_size, u.size);
+        }
+    }
+    if (!L || all.empty()) {
+        return plan;
+    }
+    std::optional<Quaternion> orientation;
+    std::optional<Quaternion> turn;
+    if (facing) {
+        orientation = heading_quaternion(*facing);
+        turn = turn_to(*orientation, all);
+    }
+    for (const bool air : {false, true}) {
+        std::vector<const FormationMember*> layer;
+        for (const FormationMember* u : all) {
+            if (u->air == air) {
+                layer.push_back(u);
+            }
+        }
+        if (!layer.empty()) {
+            run_formation_script(L, layer, push, script, orientation, turn, max_size, plan);
+        }
+    }
+    std::sort(plan.slots.begin(), plan.slots.end(),
               [](const FormationSlot& a, const FormationSlot& b) { return a.unit_id < b.unit_id; });
-    return out;
+    return plan;
 }
 
 } // namespace osc::sim

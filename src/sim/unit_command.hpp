@@ -94,7 +94,7 @@ inline bool instant_order(CommandType type) {
 /// EUnitCommandType): the commandType GetCommandQueue and
 /// GetHighlightCommand report, which FAF's scripts compare
 /// (UnitQueueDataToCommand). `formed`: laid out in a formation (a FormMove,
-/// FormAttack or FormAggressiveMove).
+/// FormAttack, FormPatrol or FormAggressiveMove).
 inline int moho_command_number(CommandType type, bool formed) {
     switch (type) {
     case CommandType::Stop: return 1;
@@ -109,7 +109,7 @@ inline int moho_command_number(CommandType type, bool formed) {
     case CommandType::Tactical: return 13;
     case CommandType::Teleport: return 14;
     case CommandType::Guard: return 15;
-    case CommandType::Patrol: return 16;
+    case CommandType::Patrol: return formed ? 18 : 16;
     case CommandType::Ferry: return 17;
     case CommandType::Reclaim: return 19;
     case CommandType::Repair: return 20;
@@ -168,12 +168,13 @@ struct UnitCommand {
     /// Moho's CUnitCommand::mInstanceSerial: when the order was made, among all (0: not yet).
     u32 serial = 0;
     /// A group order's formation (a /lua/formations.lua function, e.g.
-    /// AttackFormation): the sim lays its units out in slots about the target
-    /// when it applies the order (M204). Empty: every unit to the target.
+    /// AttackFormation; see SimState::join_formation). Empty: every unit to
+    /// the target.
     std::string formation;
     /// The formation's facing, as IssueFormMove's degrees give it (south 0,
-    /// east 90: the engine's heading). Unset: from the group to the target.
-    /// For BuildMobile, the structure's angle as BuildStructure's place gives it.
+    /// east 90: the engine's heading). Unset: the script's slots as they are
+    /// (a platoon's order). For BuildMobile, the structure's angle as
+    /// BuildStructure's place gives it.
     bool has_facing = false;
     f32 facing = 0;
     /// The formation moves as one, at its slowest unit's pace (Moho's
@@ -181,11 +182,10 @@ struct UnitCommand {
     /// slot at its own pace.
     bool form_move = true;
     /// Held to this speed (a formation keeps its slowest unit's pace); 0:
-    /// the unit's own. Set when a formation order is laid out.
+    /// the unit's own. Set as the unit starts a formation order.
     f32 speed_cap = 0;
-    /// One slot of a formation order the sim laid out: its units share the
-    /// order's command_id, as Moho's share a formation instance, and so
-    /// move in one formation layer.
+    /// A formation order that moves as one (`form_move`): its units, which
+    /// share its command_id, move in one formation layer.
     bool formed = false;
     /// Moho's FormAttack (IssueFormAttack): the order keeps its formation,
     /// each unit heading for its slot about the target until a weapon can
@@ -193,8 +193,8 @@ struct UnitCommand {
     /// where a plain Attack's gives the order up (CUnitAttackTargetTask's
     /// byte +0x8D). A plain Attack given a formation (a platoon's) is not one.
     bool form_attack = false;
-    /// A formation attack's slot, as an offset from its target: the sim sets
-    /// it as it lays the order out, Moho's formation centred on the target.
+    /// A formation attack's slot, as an offset from its target: set as the
+    /// unit starts the order, Moho's formation centred on the target.
     /// Cleared once the unit's weapon can reach the target (Moho drops the
     /// formation then).
     bool has_slot = false;
@@ -370,10 +370,11 @@ struct UnitCommand {
     /// broke off). Runtime state.
     EntityId leash_anchor_id{};
     Vector3 leash_anchor_pos;
-    /// A factory-issued move that was the unit's last order as it started:
-    /// the goal it settled on, and the target it settled it for (runtime
-    /// state; see Unit::begin_order). A Guard's: its place by what it guards
-    /// (Unit::guard_place), kept once its reservation is freed.
+    /// A formation order's place for its unit, or the goal a factory-issued
+    /// move that was the unit's last order settled on, as it started, and the
+    /// target it was for (runtime state; see Unit::begin_order). A Guard's:
+    /// its place by what it guards (Unit::guard_place), kept once its
+    /// reservation is freed.
     bool goal_prepared = false;
     Vector3 prepared_goal;
     Vector3 prepared_for;
@@ -381,9 +382,8 @@ struct UnitCommand {
 
 /// Moho's UNITCOMMAND number of order `c` (see the CommandType overload): an
 /// unload of chosen cargo is TransportUnloadSpecificUnits. The engine has no
-/// order Moho numbers 9 (BuildAssist: a build helped is a Repair here), 18
-/// (FormPatrol: a Patrol), 26, 29 (AssistCommander: a Guard), 30, 31,
-/// 33, 37 or 38.
+/// order Moho numbers 9 (BuildAssist: a build helped is a Repair here), 26,
+/// 29 (AssistCommander: a Guard), 30, 31, 33, 37 or 38.
 inline int moho_command_number(const UnitCommand& c) {
     if (c.type == CommandType::TransportUnload && !c.unload_ids.empty()) return 25;
     return moho_command_number(c.type, c.formed || c.form_attack);

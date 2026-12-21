@@ -65,9 +65,7 @@ void update_cursor_stats(lua_State* L, const sim::Vector3& at);
 /// plan_formation in the UI state, over its UserUnits (CFormation::Finalize)
 std::vector<sim::FormationSlot> plan_ui_formation(lua_State* L,
                                                   const std::vector<sim::FormationMember>& units,
-                                                  const map::Terrain* terrain,
-                                                  const std::string& script, const sim::Vector3& at,
-                                                  f32 facing);
+                                                  const std::string& script, f32 facing);
 
 /// An order as Moho's BuildUserScriptCommandObject hands it to UI scripts.
 void push_user_command(lua_State* L, const renderer::IssuedCommand& c);

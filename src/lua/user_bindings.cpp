@@ -2590,15 +2590,15 @@ static int l_GetRolloverInfo(lua_State* L) {
 
 std::vector<sim::FormationSlot> plan_ui_formation(lua_State* L,
                                                   const std::vector<sim::FormationMember>& units,
-                                                  const map::Terrain* terrain,
-                                                  const std::string& script, const sim::Vector3& at,
-                                                  f32 facing) {
+                                                  const std::string& script, f32 facing) {
+    i32 max_size = 0;
     return sim::plan_formation(
-        L, units,
-        [](lua_State* state, const sim::FormationMember& u) {
-            push_user_unit(state, u.id, u.army);
-        },
-        terrain, script, at, facing);
+               L, units,
+               [](lua_State* state, const sim::FormationMember& u) {
+                   push_user_unit(state, u.id, u.army);
+               },
+               script, facing, max_size)
+        .slots;
 }
 
 void update_world_view_cursor(lua_State* L) {

@@ -625,6 +625,30 @@ void mix_orders(Fnv& orders, const Unit& u) {
     }
 }
 
+void mix_formation(Fnv& orders, u32 command, const Formation& formation) {
+    orders.mix(0x4c41594f00000000ull | command); // "LAYO"
+    mix_vec(orders, {formation.x, formation.pace, formation.z});
+    orders.mix(static_cast<u64>(formation.units.size()) << 32 |
+               static_cast<u32>(formation.max_size));
+    for (const EntityId id : formation.units) {
+        orders.mix(id);
+    }
+    for (const auto* spots : {&formation.offsets, &formation.places}) {
+        orders.mix(static_cast<u64>(spots->size()));
+        for (const auto& [id, at] : *spots) {
+            orders.mix(id);
+            orders.mix_f32(at[0]);
+            orders.mix_f32(at[1]);
+        }
+    }
+    orders.mix(static_cast<u64>(formation.taken.size()));
+    for (const Formation::Taken& t : formation.taken) {
+        orders.mix_f32(t.x);
+        orders.mix_f32(t.z);
+        orders.mix(static_cast<u64>(static_cast<u32>(t.size)));
+    }
+}
+
 /// A unit's movement: its navigator, velocity, heading and height, and
 /// Moho pathing's state when it is on.
 void mix_navigation(Fnv& navigation, const Unit& u, bool moho_pathing) {
@@ -765,6 +789,9 @@ SimState::ChecksumParts SimState::checksum_parts() const {
         Fnv orders;
         entity_registry_.for_each_unit_readonly(
             [&](const Entity& e) { mix_orders(orders, static_cast<const Unit&>(e)); });
+        for (const auto& [command, formation] : formations_) {
+            mix_formation(orders, command, formation);
+        }
         parts.orders = orders.h;
     };
 

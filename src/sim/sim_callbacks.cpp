@@ -575,19 +575,9 @@ bool SimState::retarget_command(const SimCallbackEntry& cb,
     if (order.type == CommandType::BuildMobile && footprint) {
         snap_structure_center(point.x, point.z, footprint->first, footprint->second);
     }
-    Vector3 mean{0.0f, 0.0f, 0.0f};
-    for (const auto& o : orders) {
-        mean.x += o.command->target_pos.x / static_cast<f32>(orders.size());
-        mean.z += o.command->target_pos.z / static_cast<f32>(orders.size());
-    }
     for (const auto& o : orders) {
         UnitCommand* c = o.command;
-        Vector3 to = point;
-        if (!c->formation.empty()) {
-            to.x = c->target_pos.x + point.x - mean.x;
-            to.z = c->target_pos.z + point.z - mean.z;
-        }
-        to = clamp_to_playable(to, o.unit->army());
+        Vector3 to = clamp_to_playable(point, o.unit->army());
         to.y = terrain() ? terrain()->get_surface_height(to.x, to.z) : 0.0f;
         c->end_walk = o.front && o.unit->walks_to_work(*c);
         c->target_pos = to;

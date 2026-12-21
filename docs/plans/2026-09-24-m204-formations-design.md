@@ -80,11 +80,20 @@ These findings come from reading retail's `formations.lua` and AI scripts, FAF's
   - `IssueFormAttack` and `IssueFormPatrol`;
   - the player's formation moves.
 
+**Laid out as Moho does. *Done (2026-12-21).*** Moho's `CFormationInstance` differs from the slices above:
+
+- **When:** the order's first unit to start it makes the formation, from where the group stands then. A queued order isn't laid out as it is given.
+- **The order keeps one target.** Each unit's place is the formation's own: the target plus its slot, and the middle of the cell there. A place that is off the map, doesn't fit the unit, or is taken goes to the next free cell around it.
+- **Two layers:** the fliers take a formation of their own, spread by the largest unit of the whole group.
+- **The facing:** a platoon's order has none, so its slots keep to the script's axes. It isn't the way the group travels.
+- **Who takes which slot:** the group is turned about its middle to the facing (unless that is 108 degrees or more, or the script's `rotate` is false) and the slots are laid about the same middle. The slots farthest from the front choose first, each the nearest unit of its category.
+- **Left over:** a unit the script gave no slot stays where it is.
+
 ### M204b: travelling in formation
 
 - **Row staggering:** rows start in `moveDelay` order.
 - **Formation on the move:** the group holds its shape along the path, turning at corners, and regroups after obstacles.
-- **Attack and patrol in formation:** `IssueFormAttack` and `IssueFormPatrol`.
+- **Attack and patrol in formation:** `IssueFormAttack` and `IssueFormPatrol`. *Done: the attack in #605, the patrol (2026-12-21) with a platoon's.*
 - **Player formation moves** once the world view has right-click drag (M217).
 
 ## Risks

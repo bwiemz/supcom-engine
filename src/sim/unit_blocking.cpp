@@ -223,9 +223,9 @@ bool has_transport(const Unit& u) {
     return u.has_command_cap(CommandCap::Transport) || u.has_category(kPodStaging);
 }
 
-} // namespace
-
-bool can_move_at(const SimState& sim, const Unit& unit, i32 x, i32 z) {
+/// COORDS_CanMoveAt, `passes` the units its caller ignores besides
+template <typename Passes>
+bool clear_of_units(const SimState& sim, const Unit& unit, i32 x, i32 z, Passes&& passes) {
     static const CategoryName kFerryBeacon{"FERRYBEACON"};
     static const CategoryName kPodStaging{"PODSTAGINGPLATFORM"};
     const blueprints::Footprint& fp = unit.footprint();
@@ -250,14 +250,34 @@ bool can_move_at(const SimState& sim, const Unit& unit, i32 x, i32 z) {
             }
             // A transport looking for a place minds no other unit moving, nor any
             // while it loads; another transport always counts.
-            if (carrier && !(has_transport(c) && !c.has_category(kPodStaging))) {
+            const bool transport = has_transport(c) && !c.has_category(kPodStaging);
+            if (carrier && !transport) {
                 if (moving_bits(c.velocity()) || transport_loading) {
                     return false;
                 }
             }
-            return !c.has_unit_state(UnitState::Attached);
+            return !passes(c, transport) && !c.has_unit_state(UnitState::Attached);
         },
         [](const Unit&, const OrientedBox&, bool) { return true; });
+}
+
+} // namespace
+
+bool can_move_at(const SimState& sim, const Unit& unit, i32 x, i32 z) {
+    return clear_of_units(sim, unit, x, z, [](const Unit&, bool) { return false; });
+}
+
+bool can_form_at(const SimState& sim, const Unit& unit, i32 x, i32 z, u32 formation) {
+    return clear_of_units(sim, unit, x, z, [&](const Unit& c, bool transport) {
+        if (!transport && moving_bits(c.velocity())) {
+            return true;
+        }
+        if (formation == 0 || c.command_queue().empty()) {
+            return false;
+        }
+        const UnitCommand& head = c.command_queue().front();
+        return head.formed && head.begun && head.command_id == formation;
+    });
 }
 
 bool boxes_overlap(const OrientedBox& a, const OrientedBox& b) {

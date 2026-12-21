@@ -158,9 +158,10 @@ TEST_CASE("An order's commandType is Moho's UNITCOMMAND number", "[faf][orders]"
         INFO(static_cast<int>(type));
         CHECK(osc::sim::moho_command_number(type, false) == number);
     }
-    // A formation's move, attack and attack-move
+    // A formation's move, attack, patrol and attack-move
     CHECK(osc::sim::moho_command_number(CommandType::Move, true) == 4);
     CHECK(osc::sim::moho_command_number(CommandType::Attack, true) == 11);
+    CHECK(osc::sim::moho_command_number(CommandType::Patrol, true) == 18);
     CHECK(osc::sim::moho_command_number(CommandType::AggressiveMove, true) == 36);
 
     // An order: laid out in a formation, a FormAttack, an unload of chosen
