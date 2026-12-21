@@ -164,6 +164,23 @@ TEST_CASE("A unit's script hears its terrain type change as it drives onto new g
     CHECK(heard(g.L) == "Sand<Default"); // once, on the tick after it crossed
 }
 
+TEST_CASE("A unit killed as it drives onto new ground still hears its terrain type change",
+          "[terrain-type]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    sands(sim, g.L);
+    Unit* u = tank(sim, g.L, 60.0f);
+    u->push_command(move_to({90.0f, 0.0f, 64.0f}), true);
+    const f32 corner = u->footprint().size_x * 0.5f;
+    tick_until([&] { sim.tick(); }, "the tank drives onto the sand", 100,
+               [&] { return u->position().x - corner >= 63.5f; });
+    REQUIRE(heard(g.L).empty());
+    u->begin_dying();
+    sim.tick();
+    CHECK(u->current_terrain_type() == 5);
+    CHECK(heard(g.L) == "Sand<Default");
+}
+
 TEST_CASE("A Warp looks at the terrain type where the unit lands", "[terrain-type]") {
     LuaGuard g;
     SimState sim(g.L, nullptr);

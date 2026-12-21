@@ -2064,6 +2064,9 @@ public:
     /// change calls its script's OnTerrainTypeChange(new, old), the two
     /// TerrainTypes.lua entries, old nil as it is made (none with `L` null).
     void update_terrain_type(const map::Terrain* terrain, const Vector3& at, lua_State* L);
+    /// update_current_layer, then update_terrain_type if it moved. False if a script took it out
+    /// of the game.
+    bool update_ground_under(const map::Terrain* terrain, lua_State* L);
     /// Moho's Unit::IsMobile: a blueprint that moves (a structure's
     /// MotionType is RULEUMT_None).
     bool is_mobile() const {
@@ -2186,7 +2189,7 @@ public:
     /// in flight, or a transport hovering instead of landing, neither stunned nor Immobile,
     /// starts to fall (CalcMoveAir); a falling one falls on (CalcMoveBallistic) until it meets
     /// the ground or the water, which tells its script (OnImpact, through `sim`) before it moves
-    /// there. Every draw is from `random`, the sim's stream.
+    /// there. Any other takes step_dead_on_surface. Every draw is from `random`, the sim's stream.
     void step_dead_motion(const map::Terrain* terrain, SimRandom& random, lua_State* L,
                           SimState* sim);
     bool needs_kill_cleanup() const { return needs_kill_cleanup_; }
@@ -3000,6 +3003,10 @@ private:
     void transition_between_layers();
     void take_step(f64 dt, SimContext& ctx, bool known_stationary = false);
     void take_dead_step(f64 dt, SimContext& ctx);
+    /// CalcMoveLand, CalcMoveHover or CalcMoveWater of a dead unit, none of them with
+    /// CalcMoveCommon's move, then MoveTo.
+    void step_dead_on_surface(const map::Terrain* terrain, SimRandom& random, lua_State* L,
+                              const SimState* sim);
     OrderStep retry_build(u32 order_id, EntityRegistry& registry, lua_State* L);
     void drop_rebuild();
     bool tick_silo(SimContext& ctx) {
@@ -3756,6 +3763,7 @@ private:
     Vector3 air_spin_{};
     Vector3 aside_goal_{};
     Vector3 tumble_torque_{};
+    Quaternion fall_orientation_{}; // of its SPhysBody, which MoveTo's normalizing doesn't reach
     u32 lift_tick_ = 0;
     u32 build_command_id_ = 0;
     u32 sacrifice_order_ = 0;

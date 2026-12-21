@@ -393,3 +393,50 @@ TEST_CASE("A hover pushed back off a step it won't fit leans away from the step"
     CHECK(lean < -0.005f);
     CHECK(lean > -0.12f);
 }
+
+TEST_CASE("A dead unit's rotation is normalized again every tick it isn't stunned",
+          "[hover-step]") {
+    const bool stunned = GENERATE(false, true);
+    CAPTURE(stunned);
+    World w(true);
+    REQUIRE(w.state.do_string("function Plain:OnKilled() end").ok());
+    Unit& u = w.make("walker", 60.5f, 60.5f);
+    w.sim.tick();
+    Quaternion q = u.orientation();
+    for (int i = 1; i < 1000 && same(osc::sim::quat_normalized_moho(q), q); ++i) {
+        q = osc::sim::euler_to_quat(0.01f * static_cast<f32>(i), 0.2f, 0.1f);
+    }
+    REQUIRE_FALSE(same(osc::sim::quat_normalized_moho(q), q));
+    u.set_orientation(q);
+    w.sim.kill_unit(u, "");
+    if (stunned) {
+        u.set_stunned(0.4);
+    }
+    for (int t = 0; t < 8; ++t) {
+        w.sim.tick();
+        CAPTURE(t);
+        REQUIRE(u.is_dying());
+        if (!stunned || t >= 3) {
+            q = osc::sim::quat_normalized_moho(q);
+        }
+        CHECK(same(u.orientation(), q));
+    }
+}
+
+TEST_CASE("A unit killed on the tick it is set down is put on the ground, once", "[hover-step]") {
+    World w(true);
+    REQUIRE(w.state.do_string("function Plain:OnKilled() end").ok());
+    Unit& u = w.make("walker", 60.5f, 60.5f);
+    w.sim.tick();
+    REQUIRE_FALSE(u.surface_collision());
+    const Vector3 at = u.position();
+    u.set_position({at.x, at.y + 3.0f, at.z});
+    u.set_surface_collision(true);
+    w.sim.kill_unit(u, "");
+    w.sim.tick();
+    CHECK(u.position().y == at.y);
+    CHECK_FALSE(u.surface_collision());
+    u.set_position({at.x, at.y + 3.0f, at.z});
+    w.sim.tick();
+    CHECK(u.position().y == at.y + 3.0f);
+}

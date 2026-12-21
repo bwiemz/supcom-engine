@@ -1725,6 +1725,7 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.str(u.vert_event());
     enum8(w, u.motion_state_);
     w.vec3(u.tumble_torque_);
+    w.quat(u.fall_orientation_);
     w.vec3(u.velocity_);
     w.vec3(u.tick_velocity_);
     // motion_step_: taken by the tick's commit, zero between ticks
@@ -2508,6 +2509,7 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.vert_event_ = Unit::parse_vert_event(r.str());
     u.motion_state_ = enum8<Unit::MotionState>(r);
     u.tumble_torque_ = r.vec3();
+    u.fall_orientation_ = r.quat();
     u.velocity_ = r.vec3();
     u.tick_velocity_ = r.vec3();
     u.creator_id_ = r.id();
