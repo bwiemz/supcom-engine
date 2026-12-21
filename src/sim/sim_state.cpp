@@ -14,7 +14,6 @@
 #include "sim/path_tables.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/platoon.hpp"
-#include "sim/formation.hpp"
 #include "sim/build_info.hpp"
 #include "sim/anim_cache.hpp"
 #include "sim/bone_cache.hpp"
@@ -872,6 +871,7 @@ void SimState::delete_unheld_commands() {
             it = sim_commands_.erase(it);
         }
         std::erase_if(player_commands_, [&](u32 id) { return !is_held(id); });
+        std::erase_if(formations_, [&](const auto& f) { return !is_held(f.first); });
         prev_rally_held_ = rally_held_scratch_;
         sim_command_ids_.update();
         return;
@@ -900,6 +900,7 @@ void SimState::delete_unheld_commands() {
             pending_command_checks_.end());
         for (const u32 cmd_id : pending_command_checks_) {
             if (is_held(cmd_id)) continue;
+            formations_.erase(cmd_id);
             if ((cmd_id & 0xFF000000u) == 0x80000000u) {
                 const u32 serial = cmd_id & ~0x80000000u;
                 if (sim_commands_.erase(serial) > 0) {
@@ -2240,30 +2241,28 @@ u32 SimState::route_command(const std::vector<EntityId>& unit_ids, const UnitCom
     const std::vector<EntityId> issue_ids = issued.type == CommandType::TransportReverseLoad
                                                 ? reverse_load_units(unit_ids, issued)
                                                 : unit_ids;
+    issued = with_formation(issue_ids, std::move(issued));
     bool queued = false;
     RepeatOrderBatch repeat_batch;
-    for (const auto& [uid, cmd] : expand_group_command(issue_ids, issued)) {
+    for (const EntityId uid : issue_ids) {
         auto* e = entity_registry_.find(uid);
         if (!e || e->destroyed() || !e->is_unit()) continue;
         auto* unit = static_cast<Unit*>(e);
-        if (cmd.type == CommandType::Stop && clear_existing) {
+        if (issued.type == CommandType::Stop && clear_existing) {
             stop_unit(*unit);
-        } else if (!apply_silo_build(*unit, cmd) &&
+        } else if (!apply_silo_build(*unit, issued) &&
                    issue_takes(*unit, issued, clear_existing, issue_ids, &repeat_batch)) {
             if (issued.type != CommandType::Stop && issued.serial == 0) {
                 number_command(issued);
             }
             if (clear_existing) {
                 SimContext ctx = sim_context();
-                unit->clear_commands(ctx, cmd.type);
+                unit->clear_commands(ctx, issued.type);
                 if (unit->destroyed()) {
                     continue;
                 }
             }
-            UnitCommand order = cmd;
-            order.command_id = issued.command_id;
-            order.serial = issued.serial;
-            unit->push_command(order, false);
+            unit->push_command(issued, false);
             queued = true;
         }
     }
@@ -2946,6 +2945,7 @@ void SimState::apply_factory_command(const std::vector<EntityId>& unit_ids,
                                      const UnitCommand& command, bool clear_existing) {
     UnitCommand rally = command;
     rally.factory = false;
+    rally.formation.clear();
     for (const EntityId id : unit_ids) {
         Entity* e = entity_registry_.find(id);
         if (!e || e->destroyed() || !e->is_unit()) continue;
@@ -2961,56 +2961,15 @@ void SimState::apply_factory_command(const std::vector<EntityId>& unit_ids,
     }
 }
 
-std::vector<std::pair<EntityId, UnitCommand>>
-SimState::expand_group_command(const std::vector<EntityId>& unit_ids,
-                               const UnitCommand& command) const {
-    std::vector<std::pair<EntityId, UnitCommand>> out;
+UnitCommand SimState::with_formation(const std::vector<EntityId>& unit_ids,
+                                     UnitCommand command) const {
     if (!command.formation.empty() &&
-        (command.type == CommandType::Move || command.type == CommandType::AggressiveMove)) {
-        const auto slots = plan_formation(
-            L_, entity_registry_, terrain_.get(), unit_ids, command.formation, command.target_pos,
-            command.has_facing ? std::optional<f32>(command.facing) : std::nullopt);
-        if (!slots.empty()) {
-            // The formation keeps its slowest surface unit's pace.
-            f32 pace = 0;
-            for (const auto& slot : slots) {
-                const auto* u = static_cast<const Unit*>(entity_registry_.find(slot.unit_id));
-                if (!u || u->is_air_unit() || u->effective_speed() <= 0) continue;
-                pace = pace > 0 ? std::min(pace, u->effective_speed()) : u->effective_speed();
-            }
-            for (const auto& slot : slots) {
-                UnitCommand cmd = command;
-                cmd.target_pos = slot.position;
-                cmd.formation.clear();
-                cmd.speed_cap = command.form_move ? pace : 0;
-                cmd.formed = command.form_move;
-                out.emplace_back(slot.unit_id, std::move(cmd));
-            }
-            return out;
-        }
+        (unit_ids.size() < 2 || !has_formation_script(L_, command.formation))) {
+        command.formation.clear();
     }
-    // A FormAttack's formation is centred on its target, a unit or a point
-    // (Moho's attack task sets the formation's coords there); each unit keeps
-    // its slot as an offset from it, so the slots follow a target that moves.
-    if (command.form_attack && !command.formation.empty() && command.type == CommandType::Attack) {
-        const auto slots = plan_formation(
-            L_, entity_registry_, terrain_.get(), unit_ids, command.formation, command.target_pos,
-            command.has_facing ? std::optional<f32>(command.facing) : std::nullopt);
-        if (!slots.empty()) {
-            for (const auto& slot : slots) {
-                UnitCommand cmd = command;
-                cmd.has_slot = true;
-                cmd.slot_offset = {slot.position.x - command.target_pos.x, 0.0f,
-                                   slot.position.z - command.target_pos.z};
-                out.emplace_back(slot.unit_id, std::move(cmd));
-            }
-            return out;
-        }
-    }
-    for (const EntityId id : unit_ids) {
-        out.emplace_back(id, command);
-    }
-    return out;
+    command.formed =
+        takes_formation(command) && command.form_move && command.type != CommandType::Attack;
+    return command;
 }
 
 void SimState::set_recording(bool on) {
@@ -3328,8 +3287,9 @@ void SimState::dispatch_due_commands() {
         const std::vector<EntityId> issue_ids = base.type == CommandType::TransportReverseLoad
                                                     ? reverse_load_units(sc.unit_ids, base)
                                                     : sc.unit_ids;
+        base = with_formation(issue_ids, std::move(base));
         RepeatOrderBatch repeat_batch;
-        for (auto& [uid, expanded] : expand_group_command(issue_ids, base)) {
+        for (const EntityId uid : issue_ids) {
             auto* e = entity_registry_.find(uid);
             if (!e || e->destroyed() || !e->is_unit()) continue;
             auto* unit = static_cast<Unit*>(e);
@@ -3338,9 +3298,8 @@ void SimState::dispatch_due_commands() {
                 continue;
             }
             if (apply_silo_build(*unit, sc.command)) continue;
-            UnitCommand cmd = std::move(expanded);
             // A new enhancement replaces one under way, as IssueEnhancement does.
-            if (cmd.type == CommandType::Enhance && unit->is_enhancing()) {
+            if (base.type == CommandType::Enhance && unit->is_enhancing()) {
                 unit->cancel_enhance(L_);
                 if (unit->destroyed()) continue;
             }
@@ -3354,17 +3313,15 @@ void SimState::dispatch_due_commands() {
             }
             if (sc.clear_existing) {
                 SimContext ctx = sim_context();
-                unit->clear_commands(ctx, cmd.type);
+                unit->clear_commands(ctx, base.type);
                 if (unit->destroyed()) {
                     continue;
                 }
             }
-            cmd.command_id = base.command_id;
-            cmd.serial = base.serial;
-            if (cmd.insert_before >> 24 == 0xFF) {
-                unit->push_command(cmd, false);
+            if (base.insert_before >> 24 == 0xFF) {
+                unit->push_command(base, false);
             } else {
-                unit->insert_command(std::move(cmd));
+                unit->insert_command(base);
             }
         }
     });

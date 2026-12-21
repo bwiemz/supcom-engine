@@ -9,6 +9,7 @@
 #include "sim/command_scheduler.hpp"
 #include "sim/economy_event.hpp"
 #include "sim/entity_registry.hpp"
+#include "sim/formation.hpp"
 #include "sim/id_pool.hpp"
 #include "sim/debug_canvas.hpp"
 #include "sim/ieffect.hpp"
@@ -733,12 +734,15 @@ public:
     /// transport call to a RALLYPOINT unit. The rule route_player_command
     /// routes by, and so the queue an order's anchor is read from.
     static bool joins_rally_orders(const Unit& unit, CommandType type);
-    /// What each unit of a group order gets: a formation order is laid out in
-    /// its slots, the group held to its slowest member's speed (M204); any
-    /// other order goes to every unit as it is. Done where the sim applies
-    /// the order, so every peer and replay computes the same.
-    std::vector<std::pair<EntityId, UnitCommand>>
-    expand_group_command(const std::vector<EntityId>& unit_ids, const UnitCommand& command) const;
+    /// CUnitCommand::Move, as `unit` starts `cmd`: the first of the order's units to do so lays
+    /// them out in its formation
+    void join_formation(const Unit& unit, const UnitCommand& cmd);
+    /// The formation `cmd`'s units share; none while only one unit has the order
+    const Formation* formation_of(const UnitCommand& cmd) const;
+    /// The middle of the cell `unit` has in `cmd`'s formation, its own without a slot; none
+    /// without a formation. `under_way`: the unit is in it, whose units leave it their places.
+    std::optional<Vector3> formation_place(const Unit& unit, const UnitCommand& cmd,
+                                           bool under_way);
     /// A factory command (Moho's UNIT_IssueFactoryCommand): each unit that
     /// keeps rally orders takes it, clearing them first when `clear_existing`.
     void apply_factory_command(const std::vector<EntityId>& unit_ids, const UnitCommand& command,
@@ -1204,6 +1208,11 @@ private:
     /// lets the unit's army send it: on the map (STIMap::IsWithin) and in its
     /// No Rush zone.
     bool target_allowed(const Unit& unit, const UnitCommand& command) const;
+    UnitCommand with_formation(const std::vector<EntityId>& unit_ids, UnitCommand command) const;
+    void lay_out(Formation& formation);
+    std::array<f32, 2> formation_free_place(Formation& formation, const Unit& unit,
+                                            const UnitCommand& cmd, std::array<f32, 2> at,
+                                            bool under_way);
     /// Per-issue batch cache for repeats_only_order (stack-local to route_command
     /// and dispatch_due_commands so re-entrant script issues never alias).
     struct RepeatOrderBatch {
@@ -1497,6 +1506,7 @@ private:
     IdPool sim_command_ids_;
     std::set<u32> sim_commands_; ///< the serials of the sim's orders still held
     std::set<u32> player_commands_; ///< the ids of the players' orders still held
+    std::map<u32, Formation> formations_; ///< by command id
     std::vector<u32>
         pending_command_checks_;       ///< transient: command ids created/released since last GC
     std::vector<u32> prev_rally_held_; ///< transient: sorted rally command ids from last tick
