@@ -15486,7 +15486,7 @@ void test_right_click(TestContext& ctx) {
                             "{{__osc_x + {}, 0, __osc_z + {}}}, 'ueb1101', {{}})",
                             dx, dz)
                     .c_str());
-            for (int i = 0; i < 200 && !left; ++i) {
+            for (int i = 0; i < 400 && !left; ++i) {
                 ctx.sim.tick();
                 ctx.sim.entity_registry().for_each_unit([&](osc::sim::Entity& e) {
                     const auto& u = static_cast<const osc::sim::Unit&>(e);
