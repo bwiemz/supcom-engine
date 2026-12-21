@@ -3036,6 +3036,8 @@ private:
     OrderStep order_attack(UnitCommand& cmd, SimContext& ctx);
     /// An Attack with no target unit: at a point on the ground.
     OrderStep order_attack_ground(UnitCommand& cmd, SimContext& ctx);
+    bool attack_completes(UnitCommand& cmd, bool taken, SimContext& ctx);
+    void face_attacked(UnitCommand& cmd, const Vector3& at);
     /// Reach the site, start the structure, build it.
     OrderStep order_build_mobile(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff);
     /// A factory's build, or an upgrade: started where the unit stands.

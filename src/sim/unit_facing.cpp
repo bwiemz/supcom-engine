@@ -183,7 +183,9 @@ void Unit::face_weapons_work(const EntityRegistry& registry, bool held) {
     // Driven along a path, it faces the path; a new goal overwrites a parked
     // attack's facing (Moho's SetTarget, mFormationVec).
     if (drove_) {
-        attack_facing_ = {};
+        if (navigator_.busy()) {
+            attack_facing_ = {};
+        }
         return;
     }
 
