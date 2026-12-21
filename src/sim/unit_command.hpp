@@ -245,8 +245,8 @@ struct UnitCommand {
     /// The attack has handed its target to the attacker (Moho's desired target): within a weapon's
     /// reach, or an aircraft's EngageDistance. Runtime state.
     bool engaged = false;
-    /// A parked attack's ticks until it next asks its unit to face its target
-    /// AttackAngle off (Moho's attack task returns 10). Runtime state.
+    /// The ticks until an attack in reach next runs Moho's TASKSTATE_Complete, which stops its
+    /// unit and faces its target AttackAngle off; zero: it sleeps. Runtime state.
     i32 facing_clock = 0;
     /// An attack on a unit too close to it backing off (Moho's attack task in its Starting state):
     /// 0, none; else the ticks until the task looks again, at 1. Runtime state.
@@ -270,9 +270,9 @@ struct UnitCommand {
     /// walk is sent, cleared when it ends, so a later move is not taken for
     /// it. An attack's task has passed Preparing and Waiting. Runtime state.
     bool prepared = false;
-    /// A mobile build's task has found its site in range (Moho's
-    /// TASKSTATE_Waiting) and turned to it (TASKSTATE_Starting): it looks at
-    /// neither again. Runtime state.
+    /// A mobile build's or a repair's task has found its target in range
+    /// (Moho's TASKSTATE_Waiting), and a mobile build's has turned to it
+    /// (TASKSTATE_Starting): it looks at neither again. Runtime state.
     bool reached = false;
     /// A mobile build's task has passed TASKSTATE_Waiting: Moho's UNITSTATE_Building, which
     /// only the task's end clears. Runtime state.

@@ -11,11 +11,13 @@
 #include "lua/sim_bindings.hpp"
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
+#include "sim/bone_data.hpp"
 #include "sim/prop.hpp"
 #include "sim/sim_callback_queue.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
+#include "sim/weapon.hpp"
 #include "support/tick_until.hpp"
 
 extern "C" {
@@ -48,7 +50,7 @@ struct World {
     osc::blueprints::BlueprintStore store{state.raw()};
     osc::sim::SimState sim{state.raw(), &store};
 
-    World() {
+    explicit World(u32 fall = 0) {
         osc::sim::GameSetup game;
         game.scenario = "/maps/test/test_scenario.lua";
         game.seed = 3;
@@ -63,11 +65,17 @@ struct World {
         osc::lua::register_moho_bindings(state, sim);
         osc::lua::register_sim_bindings(state, sim);
         std::vector<osc::u16> heights(static_cast<size_t>(kMap + 1) * (kMap + 1), 1280);
+        for (size_t i = 0; i < heights.size(); ++i) {
+            heights[i] = static_cast<osc::u16>(1280 + fall * (kMap - i % (kMap + 1)));
+        }
         osc::map::Heightmap hm(kMap, kMap, 1.0f / 128.0f, std::move(heights));
         sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
         sim.build_pathfinding_grid();
         sim.build_spatial_grid();
         sim.add_army("ARMY_1", "ARMY_1");
+        sim.add_army("ARMY_2", "ARMY_2");
+        sim.set_fog_of_war("none");
+        sim.set_victory_condition("sandbox");
         sim.set_game_setup(game);
         sim.set_moho_pathing(true);
         lua_State* L = state.raw();
@@ -89,12 +97,16 @@ struct World {
                  " Economy = {BuildTime = 10, BuildCostEnergy = 1, BuildCostMass = 1},"
                  " Physics = {MotionType = 'RULEUMT_None'}}",
                  "{BlueprintId = 'helper', Categories = {'LAND', 'MOBILE', 'ENGINEER', 'RECLAIM',"
-                 " 'REPAIR'}, Defense = {MaxHealth = 100}, SizeX = 0.6, SizeY = 0.5, SizeZ = 0.6,"
-                 " Footprint = {SizeX = 1, SizeZ = 1},"
-                 " General = {CommandCaps = {RULEUCC_Guard = true, RULEUCC_Sacrifice = true}},"
+                 " 'REPAIR', 'CAPTURE'}, Defense = {MaxHealth = 100}, SizeX = 0.6, SizeY = 0.5,"
+                 " SizeZ = 0.6, Footprint = {SizeX = 1, SizeZ = 1},"
+                 " General = {CommandCaps = {RULEUCC_Guard = true, RULEUCC_Sacrifice = true,"
+                 "  RULEUCC_CallTransport = true}},"
                  " Economy = {BuildRate = 10, MaxBuildDistance = 5, BuildableCategory = {'pgen'}},"
                  " Physics = {MotionType = 'RULEUMT_Land', MaxSpeed = 2, MaxAcceleration = 2,"
-                 "  MaxBrake = 2, TurnRate = 180, TurnRadius = 0}}",
+                 "  MaxBrake = 2, TurnRate = 180, TurnRadius = 0, StandUpright = true}}",
+                 "{BlueprintId = 'beacon', Categories = {'STRUCTURE', 'FERRYBEACON'},"
+                 " Defense = {MaxHealth = 100}, SizeX = 0.6, SizeY = 1, SizeZ = 0.6,"
+                 " Footprint = {SizeX = 1, SizeZ = 1}, Physics = {MotionType = 'RULEUMT_None'}}",
                  "{BlueprintId = 'yard', Categories = {'FACTORY', 'STRUCTURE'},"
                  " Defense = {MaxHealth = 100}, SizeX = 4.2, SizeY = 0.6, SizeZ = 4.4,"
                  " Footprint = {SizeX = 5, SizeZ = 5},"
@@ -111,11 +123,12 @@ struct World {
                                " Plain.__index = Plain"
                                " function Plain:CheckBuildRestriction(bp)"
                                " return self:CanBuild(bp.BlueprintId) end"
-                               " function Plain:GetReclaimCosts(target) return 1, 1, 1 end")
+                               " function Plain:GetReclaimCosts(target) return 1, 1, 1 end"
+                               " function Plain:GetCaptureCosts(target) return 100, 1, 1 end")
                     .ok());
         lua_pushstring(L, "__osc_unit_script_classes");
         lua_newtable(L);
-        for (const char* id : {"walker", "builder", "pgen", "helper", "yard"}) {
+        for (const char* id : {"walker", "builder", "pgen", "helper", "beacon", "yard"}) {
             lua_pushstring(L, id);
             lua_getglobal(L, "Plain");
             lua_rawset(L, -3);
@@ -124,10 +137,11 @@ struct World {
         lua_settop(L, 0);
     }
 
-    Unit* make(const char* bp, f32 x, f32 z) {
+    Unit* make(const char* bp, f32 x, f32 z, int army = 1) {
         REQUIRE(state
-                    .do_string("made = CreateUnit('" + std::string(bp) + "', 1, " +
-                               std::to_string(x) + ", 10, " + std::to_string(z) + ")")
+                    .do_string("made = CreateUnit('" + std::string(bp) + "', " +
+                               std::to_string(army) + ", " + std::to_string(x) + ", 10, " +
+                               std::to_string(z) + ")")
                     .ok());
         Unit* found = nullptr;
         sim.entity_registry().for_each_unit([&](osc::sim::Entity& e) {
@@ -170,6 +184,15 @@ struct World {
         sim.route_command({u.entity_id()}, cmd, clear);
     }
 
+    static osc::sim::Weapon& arm(Unit& u) {
+        auto gun = std::make_unique<osc::sim::Weapon>();
+        gun->target_priorities = {osc::sim::parse_category_list("ALLUNITS")};
+        gun->max_range = 30.0f;
+        gun->fire_clock = 1000000;
+        u.add_weapon(std::move(gun));
+        return *u.weapons().back();
+    }
+
     f32 step(const Unit& u) {
         const osc::sim::Vector3 was = u.position();
         sim.tick();
@@ -209,6 +232,14 @@ void move_order(World& w, const Unit& u, u32 command, f32 x, f32 z, EntityId tar
     }
     cb.unit_ids = {u.entity_id()};
     w.sim.submit_callback(cb);
+}
+
+f32 off_bow(const Unit& u, f32 x, f32 z) {
+    const osc::sim::Vector3 ahead =
+        osc::sim::quat_rotate(u.orientation(), osc::sim::Vector3{0.0f, 0.0f, 1.0f});
+    const f32 dx = x - u.position().x;
+    const f32 dz = z - u.position().z;
+    return std::acos((ahead.x * dx + ahead.z * dz) / std::sqrt(dx * dx + dz * dz)) * 57.29578f;
 }
 
 std::string shown(const std::vector<f32>& s) {
@@ -607,4 +638,163 @@ TEST_CASE("A unit whose walk to its work is moved in the tick it reaches the old
     INFO(before << " then " << shown(s));
     CHECK(std::abs(s[0] - (before - 0.02f)) < 1e-3f);
     CHECK(std::abs(s[1] - (before - 0.04f)) < 1e-3f);
+}
+
+TEST_CASE("A unit driving downhill given a repair in reach slows by its brake each tick",
+          "[order-switch]") {
+    const bool unfinished = GENERATE(false, true);
+    CAPTURE(unfinished);
+    World w(32);
+    Unit& b = *w.make("helper", 20.5f, 60.5f);
+    w.issue(b, CommandType::Move, 110.5f, 60.5f, true);
+    const f32 top = w.cruise(b);
+    REQUIRE(top > 0.19f);
+    Unit& hurt = *w.make("pgen", std::round(b.position().x) + 4.0f, 63.0f);
+    hurt.set_health(10.0f);
+    if (unfinished) {
+        hurt.set_is_being_built(true);
+        hurt.set_fraction_complete(0.1f);
+    }
+    w.issue(b, CommandType::Repair, hurt.position().x, hurt.position().z, true, hurt.entity_id());
+    const std::vector<f32> s = steps(w, b, 7);
+    INFO("cruise " << top << ", then " << shown(s));
+    for (size_t i = 1; i < s.size(); ++i) {
+        CAPTURE(i);
+        CHECK(std::abs(s[i - 1] - s[i] - 0.02f) < 1e-4f);
+    }
+}
+
+TEST_CASE("A moving unit whose order finds its target in reach brakes along one spline",
+          "[order-switch]") {
+    const std::string what =
+        GENERATE("repair", "help build", "capture", "help reclaim", "attack", "attack the ground",
+                 "launch a nuke", "launch a tactical missile", "wait for a ferry");
+    CAPTURE(what);
+    World w;
+    Unit& b = *w.make("helper", 20.5f, 60.5f);
+    osc::sim::Weapon& gun = World::arm(b);
+    w.issue(b, CommandType::Move, 110.5f, 60.5f, true);
+    REQUIRE(w.cruise(b) > 0.19f);
+    const f32 x = std::round(b.position().x) + 4.0f;
+    const auto order = [&](CommandType type, const Unit& target) {
+        w.issue(b, type, target.position().x, target.position().z, true, target.entity_id());
+    };
+    if (what == "repair" || what == "help build") {
+        Unit& hurt = *w.make("pgen", x, 63.0f);
+        hurt.set_health(10.0f);
+        if (what == "help build") {
+            hurt.set_is_being_built(true);
+            hurt.set_fraction_complete(0.1f);
+        }
+        order(CommandType::Repair, hurt);
+    } else if (what == "capture") {
+        order(CommandType::Capture, *w.make("pgen", x, 63.0f, 2));
+    } else if (what == "help reclaim") {
+        osc::sim::Prop* tree = w.tree(x, 63.0f);
+        Unit& ward = *w.make("helper", x + 0.5f, 65.5f);
+        w.issue(ward, CommandType::Reclaim, x, 63.0f, true, tree->entity_id());
+        osc::test::tick_until([&] { w.sim.tick(); }, "the ward reclaims", 20,
+                              [&] { return ward.is_reclaiming(); });
+        order(CommandType::Guard, ward);
+    } else if (what == "attack") {
+        order(CommandType::Attack, *w.make("pgen", x + 8.0f, 63.0f, 2));
+    } else if (what == "attack the ground") {
+        w.issue(b, CommandType::Attack, x + 8.0f, 63.0f, true);
+    } else if (what == "wait for a ferry") {
+        order(CommandType::WaitForFerry, *w.make("beacon", x - 2.5f, 63.5f));
+    } else {
+        gun.manual_fire = true;
+        gun.counted_projectile = true;
+        gun.nuke_weapon = what == "launch a nuke";
+        w.issue(b, gun.nuke_weapon ? CommandType::Nuke : CommandType::Tactical, x + 8.0f, 63.0f,
+                true);
+    }
+    w.sim.tick();
+    w.sim.tick();
+    REQUIRE(b.navigator().has_spline());
+    size_t at = b.navigator().spline().current();
+    for (int t = 0; t < 4; ++t) {
+        w.sim.tick();
+        CAPTURE(t);
+        REQUIRE(b.navigator().has_spline());
+        CHECK(b.navigator().spline().current() == at + 1);
+        at = b.navigator().spline().current();
+    }
+    REQUIRE_FALSE(b.command_queue().empty());
+    CHECK(b.command_queue().front().type != CommandType::Move);
+}
+
+TEST_CASE("A unit turns its AttackAngle off the point of the ground or of the unit it aims at",
+          "[order-switch]") {
+    const bool ground = GENERATE(true, false);
+    CAPTURE(ground);
+    osc::sim::BoneData bones;
+    bones.bones.resize(2);
+    bones.bones[1].parent_index = 0;
+    bones.bones[1].local_position = {0.0f, 0.0f, 8.0f};
+    bones.bones[1].world_position = {0.0f, 0.0f, 8.0f};
+    bones.target_bones = {1};
+    World w;
+    Unit& b = *w.make("helper", 20.5f, 60.5f);
+    b.set_attack_angle(60.0f);
+    World::arm(b);
+    EntityId foe;
+    if (!ground) {
+        Unit& tower = *w.make("pgen", 40.0f, 60.0f, 2);
+        tower.set_bone_data(&bones);
+        foe = tower.entity_id();
+    }
+    const f32 z = ground ? 60.0f : 68.0f;
+    w.issue(b, CommandType::Attack, 40.0f, 60.0f, true, foe);
+    osc::test::tick_until([&] { w.sim.tick(); }, "the point is 60 degrees off the bow", 40,
+                          [&] { return std::abs(off_bow(b, 40.0f, z) - 60.0f) < 2.0f; });
+}
+
+TEST_CASE("A unit back in reach of its target faces it off the bow as it stops", "[order-switch]") {
+    World w;
+    Unit& b = *w.make("helper", 20.5f, 60.5f);
+    b.set_attack_angle(60.0f);
+    World::arm(b);
+    Unit& foe = *w.make("walker", 40.5f, 60.5f, 2);
+    w.issue(b, CommandType::Attack, 40.5f, 60.5f, true, foe.entity_id());
+    osc::test::tick_until([&] { w.sim.tick(); }, "it faces its target", 20,
+                          [&] { return b.attack_facing().x != 0.0f; });
+    const auto put = [&](f32 x) {
+        foe.set_position({x, 10.0f, 60.5f});
+        foe.place_now();
+    };
+    put(100.5f);
+    osc::test::tick_until([&] { w.sim.tick(); }, "it goes after its target", 20,
+                          [&] { return b.navigator().is_moving() && b.attack_facing().x == 0.0f; });
+    put(40.5f);
+    osc::test::tick_until([&] { w.sim.tick(); }, "it stops", 3,
+                          [&] { return !b.navigator().is_moving(); });
+    CHECK(b.attack_facing().x != 0.0f);
+}
+
+TEST_CASE("A unit that comes in reach of what it attacks stops the tick after it takes the target",
+          "[order-switch]") {
+    const std::string what = GENERATE("a unit", "the ground", "a unit, with an overcharge");
+    CAPTURE(what);
+    World w;
+    Unit& b = *w.make("helper", 20.5f, 60.5f);
+    osc::sim::Weapon& gun = World::arm(b);
+    CommandType type = CommandType::Attack;
+    if (what == "a unit, with an overcharge") {
+        gun.manual_fire = true;
+        gun.overcharge = true;
+        type = CommandType::Overcharge;
+        b.add_command_cap("RULEUCC_Overcharge");
+    }
+    const EntityId foe =
+        what == "the ground" ? EntityId{} : w.make("pgen", 80.0f, 60.0f, 2)->entity_id();
+    w.issue(b, type, 80.0f, 60.0f, true, foe);
+    const auto taken = [&] {
+        const auto& queue = b.command_queue();
+        return !queue.empty() && (queue.front().engaged || queue.front().in_band);
+    };
+    osc::test::tick_until([&] { w.sim.tick(); }, "it takes the target", 300, taken);
+    CHECK(b.navigator().is_moving());
+    w.sim.tick();
+    CHECK_FALSE(b.navigator().is_moving());
 }

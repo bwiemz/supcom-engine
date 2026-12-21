@@ -1452,6 +1452,10 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
     // Move toward target: a FormAttack's unit toward its slot about it,
     // the formation centred on the target wherever it goes (Moho's
     // attack task, Update: SetCoords, GetAdjustedFormationPosition)
+    const auto target_aim = [&] {
+        return target->is_unit() ? static_cast<const Unit*>(target)->target_point(cmd.target_point)
+                                 : target->position();
+    };
     const auto close_in = [&](bool look_again) {
         Vector3 goal = target->position();
         if (cmd.has_slot) {
@@ -1471,9 +1475,7 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
         }
         // Moho's TaskTick, Processing: on the ground the goal stays while the navigator is busy,
         // till a mobile target is more than 10 off where it was when the goal was set
-        const Vector3 aim = target->is_unit()
-                                ? static_cast<const Unit*>(target)->target_point(cmd.target_point)
-                                : target->position();
+        const Vector3 aim = target_aim();
         if (cmd.approached && !look_again && navigator_.busy()) {
             const f32 ax = cmd.goal_aim.x - aim.x;
             const f32 ay = cmd.goal_aim.y - aim.y;
@@ -1507,6 +1509,7 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
         nav_update();
     };
     if (!in_reach && is_mobile()) {
+        cmd.facing_clock = 0;
         if (too_close()) {
             cmd.backoff_wait = 1;
             nav_update();
@@ -1520,7 +1523,8 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
         cmd.approached = true;
         // ...and its attacker is handed the target (UpdateAttacker's
         // SetDesiredTarget)
-        if (!cmd.engaged) {
+        const bool taken = !cmd.engaged;
+        if (taken) {
             if (is_mobile()) {
                 ask_attacker();
             }
@@ -1535,30 +1539,52 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
             return w && w->retarget_cooldown != 0;
         };
         if (is_mobile() && !can_fly() && passed_over()) {
+            cmd.facing_clock = 0;
             close_in(true);
             return OrderStep::Hold;
         }
-        // CUnitAttackTargetTask::TaskTick, Complete: AbortNavigation unless Air.CanFly.
         if (can_fly()) {
             close_in(false);
-        } else {
-            abort_move();
         }
-        // In reach, every 9 ticks it asks to face its target AttackAngle off
-        // the bow (Moho's attack task, Complete: SetFacing, return 10).
-        if (attack_angle_ > 0.0f) {
-            if (cmd.facing_clock <= 0) {
-                constexpr f32 kDegToRad = 3.14159265358979f / 180.0f;
-                const f32 heading = attack_angle_heading(
-                    osc::dmath::atan2(dx, dz), quat_yaw(orientation()), attack_angle_ * kDegToRad);
-                attack_facing_ = {osc::dmath::sin(heading), 0.0f, osc::dmath::cos(heading)};
-                cmd.facing_clock = 8;
-            } else {
-                --cmd.facing_clock;
-            }
+        if (attack_completes(cmd, taken, ctx) && attack_angle_ > 0.0f) {
+            face_attacked(cmd, target_aim());
         }
     }
     return OrderStep::Hold; // Stay on this command
+}
+
+// CUnitAttackTargetTask's Complete, the tick after its weapon's acquire task reports the target
+// (AAS_CanTarget): AbortNavigation unless Air.CanFly.
+bool Unit::attack_completes(UnitCommand& cmd, bool taken, SimContext& ctx) {
+    const bool drives = is_mobile() && !can_fly();
+    if (taken || (drives && navigator_.busy() && cmd.facing_clock == 0)) {
+        cmd.facing_clock = 1;
+        if (drives) {
+            approach_update(ctx);
+        }
+        return false;
+    }
+    if (cmd.facing_clock == 0) {
+        return false;
+    }
+    --cmd.facing_clock;
+    if (cmd.facing_clock > 0) {
+        return false;
+    }
+    if (drives) {
+        abort_move();
+    }
+    return true;
+}
+
+// With an AttackAngle, Complete then asks for that facing off the target (SetFacing), returning 10.
+void Unit::face_attacked(UnitCommand& cmd, const Vector3& at) {
+    constexpr f32 kDegToRad = 3.14159265358979f / 180.0f;
+    const f32 bearing = osc::dmath::atan2(at.x - position().x, at.z - position().z);
+    const f32 heading =
+        attack_angle_heading(bearing, quat_yaw(orientation()), attack_angle_ * kDegToRad);
+    attack_facing_ = {osc::dmath::sin(heading), 0.0f, osc::dmath::cos(heading)};
+    cmd.facing_clock = 9;
 }
 
 OrderStep Unit::order_attack_ground(UnitCommand& cmd, SimContext& ctx) {
@@ -1667,15 +1693,19 @@ OrderStep Unit::order_attack_ground(UnitCommand& cmd, SimContext& ctx) {
         return OrderStep::Hold;
     }
     if (weapon && weapon->in_firing_range(*this, at)) {
-        if (!cmd.engaged && !engage(cmd, ctx.L)) {
+        const bool taken = !cmd.engaged;
+        if (taken && !engage(cmd, ctx.L)) {
             return order_step_ended() ? OrderStep::Gone : OrderStep::Hold;
         }
         cmd.has_slot = false; // the formation dropped, as on a unit
         if (!can_fly()) {
-            abort_move();
+            if (attack_completes(cmd, taken, ctx) && attack_angle_ > 0.0f) {
+                face_attacked(cmd, at);
+            }
             return OrderStep::Hold;
         }
     }
+    cmd.facing_clock = 0;
     // Out of range, or in range if it can fly, it goes toward the point;
     // inside its weapon's minimum range it backs off GuardScanRadius from
     // the point (the task's Starting state). With no weapon that can hit
@@ -2435,7 +2465,7 @@ OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ
     }
     const bool working = repair_target_id_ == cmd.target_id || build_target_id_ == cmd.target_id ||
                          silo_assist_id_ == cmd.target_id;
-    if (cmd.approached && !working && approach_update(ctx)) {
+    if (cmd.approached && !cmd.reached && !working && approach_update(ctx)) {
         return OrderStep::Hold;
     }
     auto* rtarget = registry.find(cmd.target_id);
@@ -2464,7 +2494,7 @@ OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ
         const auto gap_to = [&](const Unit& u) {
             return work_gap(*this, u.position(), skirt_extent(u));
         };
-        if (!working) {
+        if (!working && !cmd.reached) {
             const Unit& reach = cmd.from_guard ? *building_factory(runit, registry) : runit;
             if (!cmd.approached &&
                 (gap_to(reach) > max_build_distance_ ||
@@ -2490,14 +2520,18 @@ OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ
                 command_queue_.pop_front();
                 return OrderStep::Next;
             }
-        } else if (gap_to(runit) > 2 * max_build_distance_ &&
+        } else if (working && gap_to(runit) > 2 * max_build_distance_ &&
                    !runit.has_unit_state(UnitState::Attached)) {
             let_go();
             command_queue_.pop_front();
             return OrderStep::Next;
         }
     }
-    abort_move();
+    // CUnitRepairTask::Execute, Waiting to Starting
+    if (!cmd.reached) {
+        cmd.reached = true;
+        abort_move();
+    }
 
     if (under_construction) {
         if (is_repairing()) stop_repairing(L, registry);
@@ -2729,7 +2763,7 @@ OrderStep Unit::order_capture(UnitCommand& cmd, f64 /*dt*/, SimContext& ctx) {
         }
         if (gap > kCaptureHold) return fail();
         if (target->destroyed() || tunit.is_dying()) return end();
-        abort_move();
+        end_approach(cmd);
         if (is_capturing()) {
             stop_capturing(L, registry);
             if (!still_head()) {
@@ -2746,8 +2780,6 @@ OrderStep Unit::order_capture(UnitCommand& cmd, f64 /*dt*/, SimContext& ctx) {
             stop_capturing(L, registry);
             return order_step_ended() ? OrderStep::Gone : OrderStep::Next;
         }
-    } else {
-        abort_move();
     }
     // TASKSTATE_Processing, and _Complete once its progress is done
     if (!progress_capture(registry, L, take_grant(economy().capture_request, ctx))) return end();
@@ -3156,7 +3188,7 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
         const f32 half_x = work.footprint_size_x() * 0.5f;
         const f32 half_z = work.footprint_size_z() * 0.5f;
         if (work_gap(*this, work.position(), extent) <= max_build_distance_) {
-            abort_move();
+            release_navigator();
             return true;
         }
         if (effective_speed() > 0) {
@@ -4471,8 +4503,9 @@ OrderStep Unit::order_launch(UnitCommand& cmd, SimContext& ctx) {
     const f32 dx = at.x - position().x;
     const f32 dz = at.z - position().z;
     const f32 dist2 = dx * dx + dz * dz;
-    cmd.in_band = dist2 >= weapon->min_range * weapon->min_range &&
-                  dist2 <= weapon->max_range * weapon->max_range;
+    const bool was_in_band =
+        std::exchange(cmd.in_band, dist2 >= weapon->min_range * weapon->min_range &&
+                                       dist2 <= weapon->max_range * weapon->max_range);
     // Too close: a launcher that can move backs off along the line
     // from its target through itself, to 1.1 x its minimum range
     // (Moho's CUnitFireAtTask); one that can't gives up.
@@ -4503,7 +4536,13 @@ OrderStep Unit::order_launch(UnitCommand& cmd, SimContext& ctx) {
         }
         nav_update();
     } else {
-        abort_move();
+        // CUnitFireAtTask's Preparing, once; CUnitAttackTargetTask's Complete, from the tick after
+        // it hands its weapon the target till that fires
+        if (overcharge ? was_in_band : !was_in_band) {
+            abort_move();
+        } else if (overcharge) {
+            nav_update();
+        }
         if (overcharge && !cmd.started) {
             cmd.started = true;
             overcharge_armed_ = true;
@@ -4941,7 +4980,7 @@ OrderStep Unit::order_wait_for_ferry(UnitCommand& cmd, SimContext& ctx) {
     const f32 bdz = beacon->position().z - position().z;
     if (has_unit_state(UnitState::WaitForFerry) ||
         bdx * bdx + bdz * bdz <= wait_range * wait_range) {
-        abort_move();
+        release_navigator();
         set_unit_state(UnitState::WaitForFerry, true);
         return OrderStep::Hold;
     }
