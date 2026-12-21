@@ -990,6 +990,27 @@ TEST_CASE("A commander on attack-move leaves the reclaiming to others; on patrol
     CHECK(break_offs(sim, *acu, CommandType::Reclaim, 300) == std::vector<EntityId>{stone});
 }
 
+TEST_CASE("A commander that patrols or attack-moves with a formation reclaims on the way",
+          "[patrol][attack-move][formation]") {
+    // Moho's dispatch makes these patrol tasks not mInFormation.
+    const CommandType type = GENERATE(CommandType::Patrol, CommandType::AggressiveMove);
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    two_armies(sim);
+    Unit* acu = engineer(sim, 10.0f, 10.0f);
+    acu->add_category("COMMAND");
+    const EntityId stone = rock(sim, 50.0f, 14.0f, 1.0f, 0.0f)->entity_id();
+    osc::sim::UnitCommand go;
+    go.type = type;
+    go.target_pos = {90.0f, 0.0f, 10.0f};
+    go.command_id = 1;
+    go.formation = "AttackFormation";
+    go.formed = true;
+    acu->push_command(go, true);
+    CHECK(break_offs(sim, *acu, CommandType::Reclaim, 300) == std::vector<EntityId>{stone});
+}
+
 TEST_CASE("A support commander on attack-move leaves the reclaiming to others, as retail's "
           "SUBCOMMANDER or FAF's SACU_BEHAVIOR",
           "[patrol][attack-move]") {
@@ -1559,9 +1580,9 @@ struct FormAttackWorld {
         osc::lua::register_sim_bindings(lua, sim);
         flat(sim);
         two_armies(sim);
-        const auto r = lua.do_string(
-            "function import(path) return { Line = function(units) return { { -1, 0 }, { 1, 0 } "
-            "} end } end");
+        const auto r = lua.do_string("function import(path) return { Line = function(units) return "
+                                     "{ { -1, 0, {}, 0, true }, { 1, 0, {}, 0, true } } end } end "
+                                     "function EntityCategoryContains() return true end");
         REQUIRE(r);
     }
     Unit* tank(osc::f32 x, osc::f32 z, osc::f32 range) {
@@ -1607,7 +1628,7 @@ TEST_CASE("IssueFormAttack lays its units out about the target, each heading for
     w.global("enemy", enemy);
     // Facing east (90): the formation lies across, north-south.
     w.run("if IssueFormAttack({a, b}, enemy, 'Line', 90) ~= nil then error('it returned') end");
-
+    w.sim.tick();
     for (const Unit* u : {a, b}) {
         REQUIRE(u->command_queue().size() == 1);
         const auto& cmd = u->command_queue().front();
@@ -1639,7 +1660,7 @@ TEST_CASE("A FormAttack in a formation the formations module lacks attacks witho
     // on a name it lacks (FA's strict modules); the formation is read raw,
     // and none is taken, as Moho takes an unknown one.
     FormAttackWorld w;
-    w.run("local formations = { Line = function(units) return { { -1, 0 }, { 1, 0 } } end }\n"
+    w.run("local formations = { Line = function() return {} end }\n"
           "setmetatable(formations, { __index = function(t, k) error('no ' .. k) end })\n"
           "function import(path) return formations end");
     Unit* a = w.tank(10.0f, 10.0f, 5.0f);
@@ -1663,16 +1684,18 @@ TEST_CASE("A FormAttack's unit drops its slot once its weapon reaches the target
     FormAttackWorld w;
     Unit* a = w.tank(10.0f, 10.0f, 30.0f);
     Unit* b = w.tank(10.0f, 14.0f, 30.0f);
-    const Unit* enemy = still(w.sim, 1, 30.0f, 12.0f);
+    const Unit* enemy = still(w.sim, 1, 50.0f, 12.0f);
     w.global("a", a);
     w.global("b", b);
     w.global("enemy", enemy);
     w.run("IssueFormAttack({a, b}, enemy, 'Line', 90)");
-    REQUIRE(a->command_queue().front().has_slot);
     w.sim.tick();
+    REQUIRE(a->command_queue().front().has_slot);
+    tick_until([&] { w.sim.tick(); }, "a drops its slot", 100,
+               [&] { return !a->command_queue().front().has_slot; });
     REQUIRE(a->command_queue().size() == 1);
     CHECK(a->command_queue().front().form_attack);
-    CHECK_FALSE(a->command_queue().front().has_slot);
+    CHECK(a->position().x > 15.0f);
 }
 
 TEST_CASE(
@@ -1689,7 +1712,6 @@ TEST_CASE(
     w.global("chaser", chaser);
     w.global("enemy", enemy);
     w.run("IssueFormAttack({a, chaser}, enemy, 'Line', 90)");
-    REQUIRE(chaser->command_queue().front().has_slot);
     for (int i = 0; i < 3; ++i) w.sim.tick();
     CHECK_FALSE(chaser->command_queue().front().has_slot);
     // the square's nearest part (Moho's SetWeaponGoal): side 5 about the target, from (10, 14)

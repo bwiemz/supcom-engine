@@ -26,7 +26,7 @@ namespace osc::sim {
 namespace {
 
 constexpr char kMagic[8] = {'O', 'S', 'C', 'S', 'I', 'M', '0', '1'};
-constexpr u32 kVersion = 160; // 2: entities' wanted loops (M216b);
+constexpr u32 kVersion = 161; // 2: entities' wanted loops (M216b);
                               // 3: emitter overrides (M214d);
                               // 4: jammers' fake blips (M215e); 5: intel handles (M215g);
                               // 6: weapons' lead physics;
@@ -208,6 +208,7 @@ constexpr u32 kVersion = 160; // 2: entities' wanted loops (M216b);
                               //      reclaimed totals in floats
                               // 158: projectiles' velocity scale (Moho's mCurImpactValue)
                               // 160: a falling aircraft's body orientation, apart from its own
+                              // 161: the orders' formations
 
 
 // Past any game's ids (entities_ is indexed by id: a late game's runs to a
@@ -221,6 +222,69 @@ template <typename E> void enum8(StateWriter& w, E e) {
 }
 template <typename E> E enum8(StateReader& r) {
     return static_cast<E>(r.u8v());
+}
+
+void save_spots(StateWriter& w, const std::map<EntityId, std::array<f32, 2>>& spots) {
+    w.size(spots.size());
+    for (const auto& [id, at] : spots) {
+        w.id(id);
+        w.f32v(at[0]);
+        w.f32v(at[1]);
+    }
+}
+
+std::map<EntityId, std::array<f32, 2>> load_spots(StateReader& r) {
+    std::map<EntityId, std::array<f32, 2>> spots;
+    const size_t n = r.size(16);
+    for (size_t i = 0; i < n; ++i) {
+        const EntityId id = r.id();
+        const f32 x = r.f32v();
+        spots[id] = {x, r.f32v()};
+    }
+    return spots;
+}
+
+void save_formation(StateWriter& w, const Formation& f) {
+    w.str(f.script);
+    w.b(f.facing.has_value());
+    w.f32v(f.facing.value_or(0.0f));
+    w.f32v(f.x);
+    w.f32v(f.z);
+    w.ids(f.units);
+    w.i32v(f.max_size);
+    save_spots(w, f.offsets);
+    save_spots(w, f.places);
+    w.size(f.taken.size());
+    for (const Formation::Taken& t : f.taken) {
+        w.f32v(t.x);
+        w.f32v(t.z);
+        w.i32v(t.size);
+    }
+    w.f32v(f.pace);
+}
+
+Formation load_formation(StateReader& r) {
+    Formation f;
+    f.script = r.str();
+    const bool faces = r.b();
+    const f32 facing = r.f32v();
+    if (faces) {
+        f.facing = facing;
+    }
+    f.x = r.f32v();
+    f.z = r.f32v();
+    f.units = r.ids();
+    f.max_size = r.i32v();
+    f.offsets = load_spots(r);
+    f.places = load_spots(r);
+    f.taken.resize(r.size(12));
+    for (Formation::Taken& t : f.taken) {
+        t.x = r.f32v();
+        t.z = r.f32v();
+        t.size = r.i32v();
+    }
+    f.pace = r.f32v();
+    return f;
 }
 
 void save_ids(StateWriter& w, const std::vector<u32>& ids) {
@@ -639,6 +703,11 @@ void StateIO::save(StateWriter& w, const SimState& sim) {
     save_id_pool(w, sim.sim_command_ids_);
     save_ids(w, std::vector<u32>(sim.sim_commands_.begin(), sim.sim_commands_.end()));
     save_ids(w, std::vector<u32>(sim.player_commands_.begin(), sim.player_commands_.end()));
+    w.size(sim.formations_.size());
+    for (const auto& [command, formation] : sim.formations_) {
+        w.u32v(command);
+        save_formation(w, formation);
+    }
     w.u32v(sim.next_command_serial_);
     w.u32v(sim.player_commands_issued_);
     w.b(sim.game_ended_);
@@ -934,6 +1003,12 @@ void StateIO::load(StateReader& r, SimState& sim) {
     sim.pending_command_checks_.clear();
     sim.prev_rally_held_.clear();
     sim.command_gc_full_scan_ = true;
+    sim.formations_.clear();
+    const size_t formations = r.size(45);
+    for (size_t i = 0; i < formations; ++i) {
+        const u32 command = r.u32v();
+        sim.formations_[command] = load_formation(r);
+    }
     sim.next_command_serial_ = r.u32v();
     sim.player_commands_issued_ = r.u32v();
     sim.game_ended_ = r.b();

@@ -1,6 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
-#include "core/dmath.hpp"
+#include "blueprints/footprint.hpp"
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
 #include "renderer/command_graph_renderer.hpp"
@@ -29,7 +29,6 @@ extern "C" {
 #include <array>
 #include <cmath>
 #include <cstring>
-#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -241,24 +240,6 @@ TEST_CASE("An order on a unit moves to another unit of the same army", "[order_e
     w.sim->submit_callback(cb);
     w.ticks(1);
     CHECK(a.command_queue().front().target_id == friend2.entity_id());
-}
-
-TEST_CASE("A moved formation order keeps its shape", "[order_edit]") {
-    World w;
-    Unit& a = w.walker(10, 10);
-    Unit& b = w.walker(20, 10);
-    UnitCommand c;
-    c.type = CommandType::Move;
-    c.command_id = 77;
-    c.formation = "GrowthFormation";
-    c.target_pos = {50, 0, 50};
-    a.push_command(c, true);
-    c.target_pos = {54, 0, 50};
-    b.push_command(c, true);
-    w.sim->run_sim_callback(retarget(77, {a.entity_id(), b.entity_id()}, 82, 30));
-    CHECK(a.command_queue().front().target_pos.x == 80.0f);
-    CHECK(b.command_queue().front().target_pos.x == 84.0f);
-    CHECK(b.command_queue().front().target_pos.z == 30.0f);
 }
 
 TEST_CASE("A moved build order snaps to its footprint, under way or not", "[order_edit]") {
@@ -977,35 +958,6 @@ TEST_CASE("A right click let go before the formation settles moves to the format
     CHECK_FALSE(c.form_move);
 }
 
-TEST_CASE("A Move given a formation sends each unit to its slot at its own pace",
-          "[order_edit][formation]") {
-    World w;
-    const char* code = R"(
-        local formations = {AttackFormation = function() return {{-1, 0}, {1, 0}} end}
-        function import() return formations end
-    )";
-    REQUIRE(luaL_loadbuffer(w.L, code, std::strlen(code), "formations") == 0);
-    REQUIRE(lua_pcall(w.L, 0, 0, 0) == 0);
-    Unit& a = w.walker(10, 10);
-    Unit& b = w.walker(14, 10);
-    for (Unit* u : {&a, &b}) {
-        lua_newtable(w.L);
-        u->set_lua_table_ref(luaL_ref(w.L, LUA_REGISTRYINDEX));
-    }
-    UnitCommand c;
-    c.type = CommandType::Move;
-    c.target_pos = {60, 0, 60};
-    c.formation = "AttackFormation";
-    c.form_move = false;
-    w.sim->route_command({a.entity_id(), b.entity_id()}, c, true);
-    const UnitCommand& ca = a.command_queue().front();
-    const UnitCommand& cb = b.command_queue().front();
-    CHECK(ca.target_pos.x != cb.target_pos.x);
-    CHECK(ca.speed_cap == 0.0f);
-    CHECK(cb.speed_cap == 0.0f);
-    CHECK_FALSE(ca.formed);
-}
-
 TEST_CASE("A left press in a drag formation takes the next script, from then on",
           "[order_edit][input][formation]") {
     World w;
@@ -1041,10 +993,15 @@ TEST_CASE("A settled drag formation shows each unit's ghost in its slot, facing 
     World w;
     Unit& a = w.walker(10, 10);
     Unit& b = w.walker(14, 10);
+    osc::blueprints::UnitFootprints footprints;
+    footprints.main.size_x = 1;
+    footprints.main.size_z = 1;
+    a.set_footprints(footprints);
+    b.set_footprints(footprints);
     lua_State* L = lua_open();
-    const std::string chunk =
-        "function import(path) return { Line = function(units) return { { -1, 0 }, { 1, 0 } } "
-        "end } end";
+    const std::string chunk = "function import(path) return { Line = function(units) return "
+                              "{ { -1, 0, {}, 0, true }, { 1, 0, {}, 0, true } } end } end "
+                              "function EntityCategoryContains() return true end";
     REQUIRE(luaL_loadbuffer(L, chunk.data(), chunk.size(), "formations") == 0);
     REQUIRE(lua_pcall(L, 0, 0, 0) == 0);
     osc::renderer::InputHandler input;
@@ -1053,14 +1010,15 @@ TEST_CASE("A settled drag formation shows each unit's ghost in its slot, facing 
     osc::renderer::CommandModeHooks hooks;
     hooks.formation_scripts = [](bool) { return std::vector<std::string>{"Line"}; };
     hooks.formation_slots = [&](const std::vector<osc::sim::FormationMember>& units,
-                                const std::string& script, const osc::sim::Vector3& at,
-                                osc::f32 facing) {
+                                const std::string& script, osc::f32 facing) {
+        osc::i32 max_size = 0;
         return osc::sim::plan_formation(
-            L, units,
-            [](lua_State* s, const osc::sim::FormationMember& u) {
-                osc::sim::push_entity_id(s, u.id);
-            },
-            nullptr, script, at, facing);
+                   L, units,
+                   [](lua_State* s, const osc::sim::FormationMember& u) {
+                       osc::sim::push_entity_id(s, u.id);
+                   },
+                   script, facing, max_size)
+            .slots;
     };
     input.set_command_mode_hooks(hooks);
     const auto sorted = [&](bool xs) {
@@ -1112,165 +1070,4 @@ TEST_CASE("Taking a guard off its queue takes the build it runs for the guard wi
     a.push_command(move, false);
     w.sim->run_sim_callback(removal(5, {a.entity_id()}));
     CHECK(ids_of(a) == std::vector<osc::u32>{6});
-}
-
-TEST_CASE("plan_formation matches brute-force assignment with ties, categories, and far targets",
-          "[formation]") {
-    lua_State* L = lua_open();
-    luaopen_base(L);
-    luaopen_table(L);
-    luaopen_math(L);
-    lua_settop(L, 0);
-    const std::string chunk = R"(
-        ecc_calls = 0
-        cat_tank = { kind = 'tank' }
-        cat_arty = { kind = 'arty' }
-        cat_both = { kind = 'both' }
-        function EntityCategoryContains(cat, unit)
-            ecc_calls = ecc_calls + 1
-            if cat.kind == 'tank' then return unit.bp == 'bp_tank' or unit.bp == 'bp_heavy' end
-            if cat.kind == 'arty' then return unit.bp == 'bp_arty' end
-            if cat.kind == 'both' then return unit.bp ~= 'bp_scout' end
-            return false
-        end
-        function import(path)
-            return {
-                Stress = function(units)
-                    local slots = {}
-                    local n = table.getn(units)
-                    -- Emit 240 slots mixing specific categories, overlapping categories, and nil wildcards
-                    -- (fewer than n so leftover units also exercise the target fallback).
-                    local count = n - 10
-                    for i = 1, count do
-                        local col = math.mod(i - 1, 20) - 10
-                        local row = -math.floor((i - 1) / 20)
-                        local cat = nil
-                        local m = math.mod(i, 4)
-                        if m == 1 then cat = cat_tank
-                        elseif m == 2 then cat = cat_arty
-                        elseif m == 3 then cat = cat_both
-                        end
-                        slots[i] = { col, row, cat }
-                    end
-                    return slots
-                end
-            }
-        end
-    )";
-    REQUIRE(luaL_loadbuffer(L, chunk.data(), chunk.size(), "formation_stress") == 0);
-    REQUIRE(lua_pcall(L, 0, 0, 0) == 0);
-
-    // 250 units across 4 blueprints, including intentional exact distance ties.
-    const std::array<std::string, 4> bps{"bp_tank", "bp_heavy", "bp_arty", "bp_scout"};
-    std::vector<osc::sim::FormationMember> units;
-    units.reserve(250);
-    osc::u32 seed = 0x12345678u;
-    auto next_f = [&] {
-        seed = seed * 1664525u + 1013904223u;
-        return static_cast<osc::f32>((seed >> 8) & 0xFFFFu) / 65535.0f;
-    };
-    for (int i = 0; i < 250; ++i) {
-        osc::sim::FormationMember m;
-        m.id = EntityId::of(static_cast<osc::u32>(i + 1), 1);
-        m.army = 0;
-        // Pairwise symmetric positions for indices 0..19 to force exact ties on slot distances.
-        if (i < 20) {
-            const int pair = i / 2;
-            const osc::f32 sign = (i % 2 == 0) ? -1.0f : 1.0f;
-            m.position = {100.0f + sign * static_cast<osc::f32>(pair + 1), 0.0f, 100.0f};
-        } else {
-            m.position = {40.0f + next_f() * 120.0f, 0.0f, 40.0f + next_f() * 120.0f};
-        }
-        m.size = (i % 7 == 0) ? 2.0f : 1.0f;
-        m.blueprint_id = bps[static_cast<size_t>(i % 4)];
-        units.push_back(m);
-    }
-
-    const auto push_unit = [](lua_State* s, const osc::sim::FormationMember& u) {
-        lua_newtable(s);
-        lua_pushstring(s, "bp");
-        lua_pushlstring(s, u.blueprint_id.data(), u.blueprint_id.size());
-        lua_rawset(s, -3);
-    };
-
-    // Brute-force reference reproducing the exact slot coordinates and O(N^2) selection order.
-    const auto reference = [&](const osc::sim::Vector3& target, osc::f32 heading) {
-        const osc::f32 fx = osc::dmath::sin(heading);
-        const osc::f32 fz = osc::dmath::cos(heading);
-        const osc::f32 rx = -fz;
-        const osc::f32 rz = fx;
-        osc::f32 widest = 1.0f;
-        for (const auto& u : units) widest = std::max(widest, u.size);
-        const osc::f32 scale = widest + 2.0f;
-
-        const auto matches = [&](int slot_1based, const std::string& bp) {
-            const int m = slot_1based % 4;
-            if (m == 1) return bp == "bp_tank" || bp == "bp_heavy";
-            if (m == 2) return bp == "bp_arty";
-            if (m == 3) return bp != "bp_scout";
-            return true;
-        };
-
-        std::vector<bool> taken(units.size(), false);
-        std::vector<osc::sim::FormationSlot> out;
-        const int count = static_cast<int>(units.size()) - 10;
-        for (int s = 1; s <= count; ++s) {
-            const int col = (s - 1) % 20 - 10;
-            const int row = (s - 1) / 20;
-            const osc::f32 sx = static_cast<osc::f32>(col);
-            const osc::f32 sy = -static_cast<osc::f32>(row);
-            const osc::f32 wx = target.x + (rx * sx + fx * sy) * scale;
-            const osc::f32 wz = target.z + (rz * sx + fz * sy) * scale;
-            size_t best = units.size();
-            osc::f32 best_d2 = std::numeric_limits<osc::f32>::max();
-            for (size_t i = 0; i < units.size(); ++i) {
-                if (taken[i]) continue;
-                const osc::f32 dx = units[i].position.x - wx;
-                const osc::f32 dz = units[i].position.z - wz;
-                const osc::f32 d2 = dx * dx + dz * dz;
-                if (d2 >= best_d2 || !matches(s, units[i].blueprint_id)) continue;
-                best = i;
-                best_d2 = d2;
-            }
-            if (best == units.size()) continue;
-            taken[best] = true;
-            out.push_back({units[best].id, {wx, target.y, wz}});
-        }
-        for (size_t i = 0; i < units.size(); ++i) {
-            if (!taken[i]) out.push_back({units[i].id, target});
-        }
-        std::sort(out.begin(), out.end(),
-                  [](const auto& a, const auto& b) { return a.unit_id < b.unit_id; });
-        return out;
-    };
-
-    // Test both an interior target (with symmetric ties) and a far-off target outside the bbox.
-    for (const osc::sim::Vector3 target :
-         {osc::sim::Vector3{100.0f, 5.0f, 100.0f}, osc::sim::Vector3{600.0f, 5.0f, 650.0f}}) {
-        lua_pushstring(L, "ecc_calls");
-        lua_pushnumber(L, 0);
-        lua_rawset(L, LUA_GLOBALSINDEX);
-
-        const osc::f32 heading = 0.0f;
-        const auto got =
-            osc::sim::plan_formation(L, units, push_unit, nullptr, "Stress", target, heading);
-        const auto expected = reference(target, heading);
-
-        REQUIRE(got.size() == expected.size());
-        for (size_t i = 0; i < got.size(); ++i) {
-            REQUIRE(got[i].unit_id == expected[i].unit_id);
-            REQUIRE(got[i].position.x == expected[i].position.x);
-            REQUIRE(got[i].position.y == expected[i].position.y);
-            REQUIRE(got[i].position.z == expected[i].position.z);
-        }
-
-        // EntityCategoryContains should run at most num_cats * num_bps (3 * 4 = 12) times.
-        lua_pushstring(L, "ecc_calls");
-        lua_rawget(L, LUA_GLOBALSINDEX);
-        const int calls = static_cast<int>(lua_tonumber(L, -1));
-        lua_pop(L, 1);
-        CHECK(calls <= 12);
-    }
-    CHECK(lua_gettop(L) == 0);
-    lua_close(L);
 }

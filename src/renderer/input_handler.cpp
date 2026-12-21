@@ -1400,15 +1400,22 @@ const std::vector<FormationGhost>& InputHandler::formation_ghosts(const sim::Sim
             static_cast<const sim::Unit*>(e)->is_being_built()) {
             continue;
         }
-        members.push_back({id, e->army(), view_.position(*e),
-                           std::max(e->footprint_size_x(), e->footprint_size_z()),
-                           e->blueprint_id()});
+        const auto& u = static_cast<const sim::Unit&>(*e);
+        members.push_back({id, u.army(), view_.position(u), view_.orientation(u),
+                           sim::formation_size(u.footprint(), u.can_fly()), u.can_fly(),
+                           u.blueprint_id()});
     }
-    for (const sim::FormationSlot& slot : mode_hooks_.formation_slots(
-             members, formation_->script, formation_->at, formation_->facing)) {
+    std::sort(members.begin(), members.end(),
+              [](const auto& a, const auto& b) { return a.id < b.id; });
+    for (const sim::FormationSlot& slot :
+         mode_hooks_.formation_slots(members, formation_->script, formation_->facing)) {
         const sim::Entity* e = sim.entity_registry().find(slot.unit_id);
         if (e) {
-            formation_ghosts_.push_back({e->blueprint_id(), slot.position, formation_->facing});
+            const f32 x = formation_->at.x + slot.x;
+            const f32 z = formation_->at.z + slot.z;
+            const f32 y =
+                sim.terrain() ? sim.terrain()->get_surface_height(x, z) : formation_->at.y;
+            formation_ghosts_.push_back({e->blueprint_id(), {x, y, z}, formation_->facing});
         }
     }
     return formation_ghosts_;

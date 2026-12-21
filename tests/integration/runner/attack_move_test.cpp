@@ -120,7 +120,8 @@ void test_attack_move(TestContext& ctx) {
         if (!u || u->command_queue().empty()) continue;
         const sim::UnitCommand& c = u->command_queue().front();
         if (c.type == sim::CommandType::AggressiveMove && c.speed_cap > 0) ++formed;
-        xs[i] = c.target_pos.x * 1000.0f + c.target_pos.z;
+        const sim::Vector3& at = sim::order_position(c);
+        xs[i] = at.x * 1000.0f + at.z;
     }
     const bool slots = xs[0] != xs[1] && xs[1] != xs[2] && xs[0] != xs[2];
     run_lua(ctx, fmt::format("local brain = GetArmyBrain('ARMY_1')\n"

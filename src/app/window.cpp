@@ -189,10 +189,8 @@ std::optional<int> App::Window::set_up() {
          [this](const std::string& bp) { return ui_blueprint_pick(ui_lua_state.raw(), bp); },
          [this](bool air) { return osc::sim::formation_scripts(ui_lua_state.raw(), air); },
          [this](const std::vector<osc::sim::FormationMember>& units, const std::string& script,
-                const osc::sim::Vector3& at, osc::f32 facing) {
-             return osc::lua::plan_ui_formation(ui_lua_state.raw(), units,
-                                                sim_state ? sim_state->terrain() : nullptr, script,
-                                                at, facing);
+                osc::f32 facing) {
+             return osc::lua::plan_ui_formation(ui_lua_state.raw(), units, script, facing);
          },
          [this] { return osc::core::ui_nis_mode(ui_lua_state.raw()); },
          [this](osc::f32 x, osc::f32 y, const char* text, const char* color, osc::f32 seconds,

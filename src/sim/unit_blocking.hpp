@@ -32,6 +32,9 @@ bool shape_overlaps_box(const Entity& e, const OrientedBox& box);
 /// barred): whether no unit stands where `unit`, its footprint's larger side
 /// square, would at cell (x, z).
 bool can_move_at(const SimState& sim, const Unit& unit, i32 x, i32 z);
+/// COORDS_CanMoveAt as a formation asks it for a unit's place: nor does a unit moving count, but a
+/// transport, nor one in the formation of order `formation` (0: none).
+bool can_form_at(const SimState& sim, const Unit& unit, i32 x, i32 z, u32 formation);
 
 /// Moho's func_IsSourceUnit: whether `owner` ignores `candidate` when it
 /// asks what is in its way. `mode` 1 plans: units that moved last tick

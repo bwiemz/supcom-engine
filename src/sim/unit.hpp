@@ -2973,6 +2973,9 @@ private:
     /// `dest` moved to a place the unit fits that no unit stands on or has
     /// reserved, which the order then reserves.
     void settle_factory_move(UnitCommand& cmd, Vector3 dest, SimContext& ctx);
+    /// The unit's place in its order's formation, or a FormAttack's slot about its target.
+    /// `under_way`: the order was moved with the formation formed.
+    void take_formation_place(UnitCommand& cmd, SimContext& ctx, bool under_way);
     Vector3 move_goal(UnitCommand& cmd, SimContext& ctx);
     bool guard_walks_up(const UnitCommand& cmd, const Unit& ward) const;
     /// Moho's move task's goal for an aircraft's move onto the land layer

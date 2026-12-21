@@ -95,6 +95,7 @@ add_executable(osc_tests
     test_damage.cpp
     test_coords_tilt.cpp
     test_flight.cpp
+    test_formation.cpp
     test_dmath.cpp
     test_cross_platform.cpp
     test_default_pathing_reference.cpp

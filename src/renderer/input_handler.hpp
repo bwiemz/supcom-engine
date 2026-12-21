@@ -160,8 +160,7 @@ struct CommandModeHooks {
     /// /lua/formations.lua's AirFormations for `air`, else SurfaceFormations
     std::function<std::vector<std::string>(bool air)> formation_scripts;
     std::function<std::vector<sim::FormationSlot>(const std::vector<sim::FormationMember>&,
-                                                  const std::string& script, const sim::Vector3& at,
-                                                  f32 facing)>
+                                                  const std::string& script, f32 facing)>
         formation_slots;
     /// gamemain.IsNISMode: a campaign's cinematic, which ends a formation drag
     std::function<bool()> nis_mode;
@@ -183,7 +182,8 @@ struct FormationDrag {
     bool settled() const { return wait <= 0; }
 };
 
-/// A unit's place in a settled drag formation (CWldSession::RenderMeshPreviews)
+/// A unit's place in a settled drag formation (CWldSession::RenderMeshPreviews); a unit its script
+/// gives no slot has none
 struct FormationGhost {
     std::string blueprint_id;
     sim::Vector3 position;
