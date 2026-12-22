@@ -371,6 +371,139 @@ TEST_CASE("A peer's frame carries only its own commands", "[lockstep]") {
     CHECK(unit->command_queue().size() == 1);
 }
 
+namespace {
+
+/// A frame message as `source` would send it: `commands` as they are, whoever
+/// and whenever they say they are for.
+std::vector<osc::u8> frame_message(osc::u32 source, osc::u32 frame,
+                                   const std::vector<osc::sim::ScheduledCommand>& commands = {}) {
+    std::vector<osc::u8> msg;
+    osc::sim::ByteWriter w(msg);
+    w.u8v(0); // a frame message
+    w.u32v(source);
+    w.u32v(frame);
+    w.u8v(0); // no checksum: its tick, and each domain's
+    w.u32v(0);
+    for (size_t i = 0; i < SimState::ChecksumParts::kCount; ++i) w.u64v(0);
+    w.u32v(static_cast<osc::u32>(commands.size()));
+    for (const auto& c : commands) osc::sim::write_command(w, c);
+    return msg;
+}
+
+} // namespace
+
+TEST_CASE("A peer speaks only for itself: a message counts only from the peer it names",
+          "[lockstep]") {
+    LuaGuard g;
+    SimState a(g.L, nullptr);
+    a.set_victory_condition("sandbox");
+    for (const char* army : {"ARMY_1", "ARMY_2", "ARMY_3"}) a.add_army(army, army);
+    const EntityId id = spawn_mover(a, 6.0f);
+    LoopbackHub hub;
+    LoopbackTransport ta(hub, hub.add_endpoint());
+    LoopbackTransport one(hub, hub.add_endpoint()); // write messages by hand
+    LoopbackTransport two(hub, hub.add_endpoint());
+    LockstepSession sa(a, ta, 0, {0, 1, 2});
+    sa.set_speed_option(0, true);
+    auto* unit = static_cast<Unit*>(a.entity_registry().find(id));
+
+    // Player 1 sends player 2's frame, with an order in player 2's name
+    sa.send_frame();
+    one.broadcast(frame_message(1, 1));
+    osc::sim::ScheduledCommand order;
+    order.exec_beat = 1;
+    order.source = 2;
+    order.command = move_to(100.0f, 0.0f);
+    order.unit_ids = {id};
+    one.broadcast(frame_message(2, 1, {order}));
+    // and asks for a speed in its name
+    std::vector<osc::u8> speed;
+    osc::sim::ByteWriter w(speed);
+    w.u8v(4);
+    for (const osc::u32 field : {2u, 1u, 9u}) w.u32v(field); // from, clock, speed
+    one.broadcast(speed);
+    sa.receive_and_advance();
+    CHECK(a.tick_count() == 0); // player 2 is still waited for
+    CHECK(sa.speed() == 0);
+    two.broadcast(frame_message(2, 1));
+    sa.receive_and_advance();
+    CHECK(a.tick_count() == 1);
+    CHECK(unit->command_queue().empty());
+
+    // Player 1 says that player 2 ejected this one; then player 2 says so
+    std::vector<osc::u8> report;
+    osc::sim::ByteWriter r(report);
+    r.u8v(1);
+    for (const osc::u32 field : {2u, 0u, 1u, 0u}) r.u32v(field); // from, about, frame, relayed
+    one.broadcast(report);
+    sa.receive_and_advance();
+    CHECK_FALSE(sa.ejected());
+    CHECK(sa.ejectors(0).empty());
+    two.broadcast(report);
+    sa.receive_and_advance();
+    CHECK(sa.ejected());
+}
+
+TEST_CASE("A peer's frames count once each, in order, and carry only that beat's commands",
+          "[lockstep]") {
+    LuaGuard g;
+    SimState a(g.L, nullptr);
+    const EntityId id = spawn_mover(a, 6.0f);
+    LoopbackHub hub;
+    LoopbackTransport ta(hub, hub.add_endpoint());
+    LoopbackTransport peer(hub, hub.add_endpoint()); // writes frames by hand
+    LockstepSession sa(a, ta, 0, {0, 1});
+    auto* unit = static_cast<Unit*>(a.entity_registry().find(id));
+    const auto order_at = [&](osc::u32 beat) {
+        osc::sim::ScheduledCommand c;
+        c.exec_beat = beat;
+        c.source = 1;
+        c.command = move_to(100.0f, 0.0f);
+        c.unit_ids = {id};
+        return c;
+    };
+    for (int i = 0; i < 5; ++i) sa.send_frame();
+
+    peer.broadcast(frame_message(1, 3)); // before its first two
+    sa.receive_and_advance();
+    CHECK(a.tick_count() == 0);
+    peer.broadcast(frame_message(1, 1, {order_at(4)})); // an order for a later beat
+    sa.receive_and_advance();
+    CHECK(a.tick_count() == 0);
+    peer.broadcast(frame_message(1, 1));
+    peer.broadcast(frame_message(1, 2));
+    sa.receive_and_advance();
+    CHECK(a.tick_count() == 2);
+    peer.broadcast(frame_message(1, 2, {order_at(2)})); // again, with an order more
+    peer.broadcast(frame_message(1, 3, {order_at(1)})); // an order for a beat gone by
+    sa.receive_and_advance();
+    CHECK(a.tick_count() == 2);
+    CHECK(a.command_scheduler().pending().empty());
+    peer.broadcast(frame_message(1, 3, {order_at(3)}));
+    sa.receive_and_advance();
+    CHECK(a.tick_count() == 3);
+    CHECK(unit->command_queue().size() == 1);
+}
+
+TEST_CASE("A game whose speed is fixed stays at it, whatever a peer asks (M218i)",
+          "[lockstep][speed]") {
+    LuaGuard g;
+    SimState a(g.L, nullptr);
+    LoopbackHub hub;
+    LoopbackTransport ta(hub, hub.add_endpoint());
+    LoopbackTransport peer(hub, hub.add_endpoint());
+    LockstepSession sa(a, ta, 0, {0, 1});
+    sa.set_speed_option(4, false);
+    std::vector<osc::u8> speed;
+    osc::sim::ByteWriter w(speed);
+    w.u8v(4);
+    for (const osc::u32 field : {1u, 1u, 50u}) w.u32v(field); // from, clock, speed
+    peer.broadcast(speed);
+    sa.receive_and_advance();
+    CHECK(sa.speed() == 4);
+    CHECK(sa.take_speed_changes().empty());
+}
+
 TEST_CASE("Only the game's sources are heard: not the engine's, nor one not playing",
           "[lockstep]") {
     LuaGuard g;
@@ -935,8 +1068,8 @@ TEST_CASE("A drop report fits one wire message, keeping the newest frames", "[lo
     REQUIRE(sa.eject(1));
     size_t largest = 0;
     for (const auto& msg : hub.drain(1)) {
-        CHECK(msg.size() <= osc::sim::kMaxWireMessage);
-        largest = std::max(largest, msg.size());
+        CHECK(msg.bytes.size() <= osc::sim::kMaxWireMessage);
+        largest = std::max(largest, msg.bytes.size());
     }
     CHECK(largest > crowd.size() * sizeof(osc::u64)); // the newest frame went
 }
@@ -975,7 +1108,7 @@ namespace {
 struct DelayedHub {
     osc::u32 now = 0;
     osc::u32 delay = 0;
-    std::vector<std::vector<std::pair<osc::u32, std::vector<osc::u8>>>> inboxes;
+    std::vector<std::vector<std::pair<osc::u32, osc::sim::NetMessage>>> inboxes; // due round
     int add_endpoint() {
         inboxes.emplace_back();
         return static_cast<int>(inboxes.size()) - 1;
@@ -988,11 +1121,12 @@ public:
     void broadcast(const std::vector<osc::u8>& msg) override {
         for (size_t i = 0; i < hub_.inboxes.size(); ++i)
             if (static_cast<int>(i) != id_)
-                hub_.inboxes[i].emplace_back(hub_.now + hub_.delay, msg);
+                hub_.inboxes[i].emplace_back(hub_.now + hub_.delay,
+                                             osc::sim::NetMessage{static_cast<osc::u32>(id_), msg});
     }
-    std::vector<std::vector<osc::u8>> receive() override {
+    std::vector<osc::sim::NetMessage> receive() override {
         auto& inbox = hub_.inboxes[static_cast<size_t>(id_)];
-        std::vector<std::vector<osc::u8>> out;
+        std::vector<osc::sim::NetMessage> out;
         auto due = std::stable_partition(inbox.begin(), inbox.end(),
                                          [&](const auto& m) { return m.first <= hub_.now; });
         for (auto it = inbox.begin(); it != due; ++it) out.push_back(std::move(it->second));
@@ -1039,7 +1173,7 @@ TEST_CASE("A peer runs at most two seconds of frames ahead of its sim (M218h)",
     const auto sent = hub.drain(1);
     CHECK(sent.size() == LockstepSession::kMaxLead);
     for (const auto& msg : sent) {
-        CHECK(msg[0] == 0);
+        CHECK(msg.bytes[0] == 0);
     }
     CHECK_FALSE(sa.has_dropped(1));
 }

@@ -2,6 +2,7 @@
 
 #include "sim/blueprint_categories.hpp"
 #include "sim/category_expr.hpp"
+#include "sim/category_holds.hpp"
 #include "sim/lua_keys.hpp"
 
 extern "C" {
@@ -21,17 +22,14 @@ extern "C" {
 namespace osc::lua {
 
 struct CategoryMatcher::Compiled {
-    enum class Kind : u8 { Never, Name, AllUnits, Union, Intersection, Difference };
+    using Op = sim::CategoryExpr::Op;
     struct Node {
-        Kind kind = Kind::Never;
-        std::string name;      // Name: the category; AllUnits: ALLPROJECTILES
+        Op op = Op::None;
+        std::string name;      // Name: the category; All: ALLPROJECTILES
         std::optional<u32> id; // its CategoryIds id, if anyone has it
-        int left = -1;
-        int right = -1;
     };
 
-    mutable std::vector<Node> nodes;
-    int root = 0;
+    mutable std::vector<Node> nodes; // each operand before its operator (CategoryExpr::terms)
     mutable u32 resolved_cat_count = 0;
     mutable bool has_unresolved_ids = false;
 
@@ -41,16 +39,18 @@ struct CategoryMatcher::Compiled {
     mutable size_t bp_unit_match_count = 0;
     mutable std::vector<u64> bp_unit_bits;
 
-    int add(Kind kind, std::string name = {}) {
+    static bool names(const Node& node) { return node.op == Op::Name || node.op == Op::All; }
+
+    void add(Op op, std::string name = {}) {
         Node node;
-        node.kind = kind;
-        if (kind == Kind::Name || kind == Kind::AllUnits) {
+        node.op = op;
+        if (op == Op::All) name = "ALLPROJECTILES"; // whose absence it tests
+        if (names(node)) {
             node.id = sim::CategoryIds::find(name);
             if (!node.id) has_unresolved_ids = true;
             node.name = std::move(name);
         }
         nodes.push_back(std::move(node));
-        return static_cast<int>(nodes.size()) - 1;
     }
 
     void resolve_missing_ids() const {
@@ -58,7 +58,7 @@ struct CategoryMatcher::Compiled {
         if (!has_unresolved_ids || current_count == resolved_cat_count) return;
         bool still_missing = false;
         for (Node& n : nodes) {
-            if ((n.kind == Kind::Name || n.kind == Kind::AllUnits) && !n.id) {
+            if (names(n) && !n.id) {
                 n.id = sim::CategoryIds::find(n.name);
                 if (!n.id) still_missing = true;
             }
@@ -67,31 +67,24 @@ struct CategoryMatcher::Compiled {
         resolved_cat_count = current_count;
     }
 
-    template <typename Has> bool test(int node, const Has& has) const {
-        const Node& n = nodes[static_cast<size_t>(node)];
-        switch (n.kind) {
-        case Kind::Never: return false;
-        case Kind::Name: return has(n);
-        case Kind::AllUnits: return !has(n);
-        case Kind::Union: return test(n.left, has) || test(n.right, has);
-        case Kind::Intersection: return test(n.left, has) && test(n.right, has);
-        case Kind::Difference: return test(n.left, has) && !test(n.right, has);
-        }
-        return false;
+    /// Whether the category holds what has the names `has` says.
+    template <typename Has> bool test(const Has& has) const {
+        return sim::category_holds(nodes,
+                                   [&](const Node& n) { return has(n) == (n.op == Op::Name); });
     }
 
     bool matches_bits(const sim::CategoryBits& cats, bool unit) const {
         resolve_missing_ids();
-        return test(root, [&](const Node& n) {
-            if (n.kind == Kind::AllUnits && !unit) return true;
+        return test([&](const Node& n) {
+            if (n.op == Op::All && !unit) return true;
             return n.id && cats.test(*n.id);
         });
     }
 
     bool matches_projectile_empty(const sim::CategoryBits& cats) const {
         resolve_missing_ids();
-        return test(root, [&](const Node& n) {
-            if (n.kind == Kind::AllUnits) return true;
+        return test([&](const Node& n) {
+            if (n.op == Op::All) return true;
             if (n.name == "ALLPROJECTILES") return true;
             return n.id && cats.test(*n.id);
         });
@@ -211,15 +204,15 @@ bool has_category_mt(lua_State* L, int idx, const void* mt_ptr) {
     return got == mt_ptr;
 }
 
-int compile_node(CategoryMatcher::Compiled& out, lua_State* L, int idx, int depth,
-                 const void* expected_mt, bool& all_category_mt) {
-    using Kind = CategoryMatcher::Compiled::Kind;
-    if (depth > 16) return out.add(Kind::Never); // guard against pathological nesting
+void compile_node(CategoryMatcher::Compiled& out, lua_State* L, int idx, int depth,
+                  const void* expected_mt, bool& all_category_mt) {
+    using Op = sim::CategoryExpr::Op;
+    if (depth > 16) return out.add(Op::None); // guard against pathological nesting
 
     // Normalise to absolute index before any stack manipulation
     if (idx < 0 && idx > LUA_REGISTRYINDEX) idx = lua_gettop(L) + idx + 1;
 
-    if (!lua_istable(L, idx)) return out.add(Kind::Never);
+    if (!lua_istable(L, idx)) return out.add(Op::None);
     if (all_category_mt && !has_category_mt(L, idx, expected_mt)) {
         all_category_mt = false;
     }
@@ -232,8 +225,8 @@ int compile_node(CategoryMatcher::Compiled& out, lua_State* L, int idx, int dept
         lua_pop(L, 1);
         // Every entity with categories but a projectile (whose set holds
         // ALLPROJECTILES).
-        if (name == "ALLUNITS") return out.add(Kind::AllUnits, "ALLPROJECTILES");
-        return out.add(Kind::Name, std::move(name));
+        if (name == "ALLUNITS") return out.add(Op::All);
+        return out.add(Op::Name, std::move(name));
     }
     lua_pop(L, 1);
 
@@ -241,60 +234,33 @@ int compile_node(CategoryMatcher::Compiled& out, lua_State* L, int idx, int dept
     sim::rawget_key(L, idx, sim::LuaKey::Op);
     if (!lua_isstring(L, -1)) {
         lua_pop(L, 1);
-        return out.add(Kind::Never);
+        return out.add(Op::None);
     }
     const char* raw_op = lua_tostring(L, -1);
-    const std::string_view op(raw_op ? raw_op : "", raw_op ? lua_strlen(L, -1) : 0);
-    const Kind kind = op == "union"          ? Kind::Union
-                      : op == "intersection" ? Kind::Intersection
-                      : op == "difference"   ? Kind::Difference
-                                             : Kind::Never;
+    const std::string_view name(raw_op ? raw_op : "", raw_op ? lua_strlen(L, -1) : 0);
+    const Op op = name == "union"          ? Op::Union
+                  : name == "intersection" ? Op::Intersection
+                  : name == "difference"   ? Op::Difference
+                                           : Op::None;
     lua_pop(L, 1);
-    if (kind == Kind::Never) return out.add(Kind::Never);
+    if (op == Op::None) return out.add(Op::None);
 
     sim::rawget_key(L, idx, sim::LuaKey::Left);
     const int left_idx = lua_gettop(L);
     sim::rawget_key(L, idx, sim::LuaKey::Right);
     const int right_idx = lua_gettop(L);
 
-    const int self = out.add(kind);
-    const int left = compile_node(out, L, left_idx, depth + 1, expected_mt, all_category_mt);
-    const int right = compile_node(out, L, right_idx, depth + 1, expected_mt, all_category_mt);
-    out.nodes[static_cast<size_t>(self)].left = left; // compile grew nodes
-    out.nodes[static_cast<size_t>(self)].right = right;
+    compile_node(out, L, left_idx, depth + 1, expected_mt, all_category_mt);
+    compile_node(out, L, right_idx, depth + 1, expected_mt, all_category_mt);
+    out.add(op);
     lua_pop(L, 2); // pop left + right
-    return self;
-}
-
-int compile_expr_node(CategoryMatcher::Compiled& out, const sim::CategoryExpr& expr) {
-    using Kind = CategoryMatcher::Compiled::Kind;
-    using Op = sim::CategoryExpr::Op;
-    switch (expr.op()) {
-    case Op::None: return out.add(Kind::Never);
-    case Op::All: return out.add(Kind::AllUnits, "ALLPROJECTILES");
-    case Op::Name: return out.add(Kind::Name, expr.category_name());
-    case Op::Union:
-    case Op::Intersection:
-    case Op::Difference: {
-        const Kind k = expr.op() == Op::Union          ? Kind::Union
-                       : expr.op() == Op::Intersection ? Kind::Intersection
-                                                       : Kind::Difference;
-        const int self = out.add(k);
-        const auto& ops = expr.operands();
-        const int left = !ops.empty() ? compile_expr_node(out, ops[0]) : out.add(Kind::Never);
-        const int right = ops.size() > 1 ? compile_expr_node(out, ops[1]) : out.add(Kind::Never);
-        out.nodes[static_cast<size_t>(self)].left = left;
-        out.nodes[static_cast<size_t>(self)].right = right;
-        return self;
-    }
-    }
-    return out.add(Kind::Never);
 }
 
 std::shared_ptr<const CategoryMatcher::Compiled> compile_from_expr(const sim::CategoryExpr& expr) {
     auto compiled = std::make_shared<CategoryMatcher::Compiled>();
     compiled->resolved_cat_count = sim::CategoryIds::count();
-    compiled->root = compile_expr_node(*compiled, expr);
+    compiled->nodes.reserve(expr.terms().size());
+    for (const sim::CategoryExpr::Term& term : expr.terms()) compiled->add(term.op, term.name);
     return compiled;
 }
 
@@ -302,7 +268,7 @@ std::shared_ptr<const CategoryMatcher::Compiled>
 compile_fresh(lua_State* L, int idx, const void* expected_mt, bool& all_category_mt) {
     auto compiled = std::make_shared<CategoryMatcher::Compiled>();
     compiled->resolved_cat_count = sim::CategoryIds::count();
-    compiled->root = compile_node(*compiled, L, idx, 0, expected_mt, all_category_mt);
+    compile_node(*compiled, L, idx, 0, expected_mt, all_category_mt);
     return compiled;
 }
 
@@ -447,10 +413,10 @@ bool CategoryMatcher::matches(const sim::CategoryBits& cats, bool unit) const {
 }
 
 bool CategoryMatcher::matches(const std::unordered_set<std::string>& cats, bool unit) const {
-    return compiled_->test(compiled_->root, [&](const Compiled::Node& n) {
+    return compiled_->test([&](const Compiled::Node& n) {
         // AllUnits tests that ALLPROJECTILES is absent: no other blueprint
         // than a unit's is in it.
-        if (n.kind == Compiled::Kind::AllUnits && !unit) return true;
+        if (n.op == Compiled::Op::All && !unit) return true;
         return cats.count(n.name) > 0;
     });
 }

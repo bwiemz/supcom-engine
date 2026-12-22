@@ -15,10 +15,23 @@ namespace osc::vfs {
 /// Overlay virtual file system. Mounts are searched in order
 /// (first-mounted-wins) to match the original engine's patching semantics:
 /// FAF mounts patch .nx2 files first, then base .scd files.
+///
+/// Files may be read on any thread while the mounts change: a read goes
+/// through the mounts there were when it began, which stay open for it.
 class VirtualFileSystem {
 public:
     /// Add a mount. Earlier mounts have higher priority.
     void mount(const std::string& mountpoint, std::unique_ptr<MountPoint> source);
+
+    struct Mount {
+        std::string mountpoint;
+        std::unique_ptr<MountPoint> source;
+    };
+    /// The init file's mounts, in its order. It runs again for each new Lua
+    /// state, and lists the same folders and archives: these take the place
+    /// (and so the priority) of the ones it gave before, whose archives close,
+    /// and other mounts stay before or after them as they were.
+    void set_init_mounts(std::vector<Mount> mounts);
 
     /// Read a file from the VFS.
     std::optional<std::vector<char>> read_file(std::string_view path) const;
@@ -48,7 +61,7 @@ public:
     std::optional<std::filesystem::path> disk_path(std::string_view path) const;
 
     /// Number of active mounts.
-    size_t mount_count() const { return mounts_.size(); }
+    size_t mount_count() const { return mounts()->size(); }
 
     /// Clear all mounts (hook directories are kept).
     void clear();
@@ -66,10 +79,20 @@ public:
 private:
     struct MountEntry {
         std::string mountpoint; // Normalized, e.g., "/" or "/maps/mymap"
-        std::unique_ptr<MountPoint> source;
+        std::shared_ptr<const MountPoint> source;
+        bool from_init = false; // set_init_mounts'
     };
+    using MountList = std::vector<MountEntry>;
 
-    std::vector<MountEntry> mounts_;
+    /// A list is never changed once here: a change puts a new one in its place.
+    struct Mounts {
+        std::mutex mutex;
+        std::shared_ptr<const MountList> list = std::make_shared<MountList>();
+    };
+    std::unique_ptr<Mounts> mounts_ = std::make_unique<Mounts>();
+    std::shared_ptr<const MountList> mounts() const;
+    /// Replace the list with what `change` makes of a copy.
+    template <typename Change> void change_mounts(const Change& change);
     std::vector<std::string> hook_dirs_;
 
     /// listed_file_exists' listings, by normalised directory (scripts load

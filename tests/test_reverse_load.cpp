@@ -287,3 +287,40 @@ TEST_CASE("A reverse load survives the codec and a save, its transport kept",
     CHECK(tank->awaited_transport() == t.entity_id());
     CHECK(loaded.sim.compute_sync_checksum() == w.sim.compute_sync_checksum());
 }
+
+TEST_CASE("A player's reverse load picks up only a unit that player commands",
+          "[transport][reverse-load]") {
+    World w;
+    Unit& t = w.transport(40.0f, 40.0f);
+    Unit& own = w.tank(60.0f, 40.0f);
+    Unit& theirs = w.tank(20.0f, 40.0f);
+    theirs.set_army(1);
+    w.sim.begin_command_sources();
+    w.sim.set_command_source(0, 0, true);
+    w.sim.set_command_source(1, 1, true);
+    w.move_far(theirs);
+    const auto pick_up = [&](const Unit& target) {
+        osc::sim::UnitCommand order;
+        order.type = CommandType::TransportReverseLoad;
+        order.target_id = target.entity_id();
+        order.target_pos = target.position();
+        w.sim.schedule_command(0, {t.entity_id()}, order, true);
+        w.apply();
+    };
+
+    pick_up(theirs);
+    CHECK(head(theirs) == 2); // its own player's move, as it was
+    CHECK(t.command_queue().empty());
+    CHECK_FALSE(t.pickup_running());
+    CHECK_FALSE(theirs.awaited_transport());
+
+    pick_up(own);
+    CHECK(head(own) == kReverseLoad);
+    CHECK(head(t) == kReverseLoad);
+    CHECK(own.awaited_transport() == t.entity_id());
+
+    // Its player isn't offered it, either
+    w.input.set_selected({t.entity_id()});
+    const auto issued = w.transport_click(theirs.position().x, theirs.position().z);
+    CHECK((!issued || issued->type != "TransportReverseLoadUnits"));
+}

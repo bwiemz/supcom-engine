@@ -244,6 +244,13 @@ bool mp_attach_session(osc::sim::SimState& sim) {
             s.army_sources[static_cast<size_t>(s.source_armies[source])] = static_cast<i32>(source);
     }
     if (sim.beat_count() == 0) remember_players(sim, s.clients);
+    // Each client's messages are its own source's (a resume may have reordered them)
+    if (s.lobby_game) {
+        std::map<u32, u32> sources;
+        for (u32 source = 0; source < s.clients.size(); ++source)
+            sources.emplace(s.clients[source].uid, source);
+        s.lobby_game->set_sources(std::move(sources));
+    }
     s.session = std::make_unique<osc::sim::LockstepSession>(sim, *s.lobby_transport, s.local_source,
                                                             s.all_sources);
     // Each source plays its army (the focus army it starts with). What it may

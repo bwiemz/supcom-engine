@@ -1973,7 +1973,9 @@ void InputHandler::transport_order(sim::SimState& sim, sim::UnitCommand& cmd, Is
         take_selection();
         return;
     }
-    if (target && target->has_command_cap("RULEUCC_CallTransport")) {
+    // Its own, as a right click's: the sim takes no other (dispatch_due_commands)
+    if (target && target->army() == player_army_ &&
+        target->has_command_cap("RULEUCC_CallTransport")) {
         cmd.type = sim::CommandType::TransportReverseLoad;
         out.type = "TransportReverseLoadUnits";
         take_selection();

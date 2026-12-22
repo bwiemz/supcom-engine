@@ -232,7 +232,7 @@ struct StateIO {
     static void save(StateWriter& w, const UnitCommand& c);
     static void load(StateReader& r, UnitCommand& c);
     static void save(StateWriter& w, const CategoryExpr& c);
-    static void load(StateReader& r, CategoryExpr& c, int depth = 0);
+    static void load(StateReader& r, CategoryExpr& c);
     /// A manipulator with its kind first; load makes one of that kind.
     static void save(StateWriter& w, const Manipulator& m);
     static std::unique_ptr<Manipulator> load_manipulator(StateReader& r, Unit& owner,

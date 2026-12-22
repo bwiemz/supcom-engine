@@ -2992,8 +2992,12 @@ void Unit::begin_reclaim(EntityId target_id, lua_State* L, EntityRegistry& regis
 }
 
 void Unit::stop_reclaiming(lua_State* L, EntityRegistry* registry) {
+    // A script that clears the orders as it hears of the stop would stop it again
+    if (ending_reclaim_) return;
     if (L && registry && reclaim_target_id_) {
+        ending_reclaim_ = true;
         call_lua_method_with_entity(L, "OnStopReclaim", registry->find(reclaim_target_id_));
+        ending_reclaim_ = false;
     }
     if (economy_) {
         economy_->reclaim_mass = 0;
@@ -3992,6 +3996,7 @@ bool Unit::progress_enhance(f64 dt, lua_State* L, f32 efficiency) {
 
 void Unit::finish_enhance(lua_State* L) {
     auto& enh = ensure_enhance();
+    ending_enhance_ = true; // done: a script that clears the orders doesn't cancel it
     work_progress_ = 1.0f;
 
     // Clear economy drain
@@ -4019,6 +4024,7 @@ void Unit::finish_enhance(lua_State* L) {
         }
         lua_pop(L, 1); // self_tbl
     }
+    ending_enhance_ = false;
 
     // Also add to the C++ enhancement map (slot read in start_enhance)
     if (!enh.enhance_slot.empty()) enh.enhancements[enh.enhance_slot] = enh.enhance_name;
@@ -4033,8 +4039,11 @@ void Unit::finish_enhance(lua_State* L) {
 }
 
 void Unit::cancel_enhance(lua_State* L) {
+    // A script that clears the orders as it hears of the end would cancel it again
+    if (ending_enhance_) return;
     // Call self:OnWorkFail(enhancement_name)
     if (lua_table_ref() >= 0 && enhance_ && !enhance_->enhance_name.empty()) {
+        ending_enhance_ = true;
         lua_rawgeti(L, LUA_REGISTRYINDEX, lua_table_ref());
         int self_tbl = lua_gettop(L);
         lua_pushstring(L, "OnWorkFail");
@@ -4050,6 +4059,7 @@ void Unit::cancel_enhance(lua_State* L) {
             lua_pop(L, 1);
         }
         lua_pop(L, 1); // self_tbl
+        ending_enhance_ = false;
     }
 
     // Clear economy drain
