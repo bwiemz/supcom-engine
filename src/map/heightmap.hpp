@@ -40,10 +40,9 @@ public:
     std::optional<SurfaceHit> intersect(const Segment& segment) const;
 
     /// The grid's highest point.
-    f32 max_height() const { return max_height_; }
-    /// Its lowest point: the floor of Moho's CHeightField tier box. As the highest, an edit
-    /// only ever moves it outward.
-    f32 min_height() const { return min_height_; }
+    f32 max_height() const;
+    /// Its lowest point: the floor of Moho's CHeightField tier box.
+    f32 min_height() const;
 
     /// STIMap::LookAheadForMaxTerrain without the water: the highest point of
     /// the CHeightField tier cell around (x, z) that the look-ahead picks.
@@ -79,12 +78,11 @@ private:
     };
     std::vector<Overwritten> overwritten_;
     void remember(i32 x0, i32 z0, i32 x1, i32 z1);
-    f32 max_height_ = 0.0f;
-    f32 min_height_ = 0.0f;
     u64 digest_ = 0;
     struct Tier {
         u32 width = 0;
         u32 height = 0;
+        std::vector<u16> min;
         std::vector<u16> max;
     };
     std::vector<Tier> tiers_;

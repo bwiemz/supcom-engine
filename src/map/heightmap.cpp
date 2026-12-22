@@ -16,11 +16,6 @@ Heightmap::Heightmap(u32 map_width, u32 map_height, f32 scale,
       data_(std::move(raw_data)) {
     assert(map_width >= 1 && map_height >= 1);
     assert(data_.size() == static_cast<size_t>(grid_width_) * grid_height_);
-    if (!data_.empty()) {
-        const auto [low, high] = std::minmax_element(data_.begin(), data_.end());
-        min_height_ = static_cast<f32>(*low) * scale_;
-        max_height_ = static_cast<f32>(*high) * scale_;
-    }
     const u32 largest = std::max(map_width, map_height);
     u32 count = 0;
     for (u32 v = largest > 1 ? largest - 1 : 0; v != 0; v >>= 1) {
@@ -33,6 +28,7 @@ Heightmap::Heightmap(u32 map_width, u32 map_height, f32 scale,
     for (u32 t = 0; t < count; ++t) {
         tiers_[t].width = ((map_width - 1) >> (t + 1)) + 1;
         tiers_[t].height = ((map_height - 1) >> (t + 1)) + 1;
+        tiers_[t].min.assign(static_cast<size_t>(tiers_[t].width) * tiers_[t].height, 0);
         tiers_[t].max.assign(static_cast<size_t>(tiers_[t].width) * tiers_[t].height, 0);
     }
     update_tiers(0, 0, static_cast<i32>(grid_width_), static_cast<i32>(grid_height_));
@@ -63,20 +59,24 @@ void Heightmap::update_tiers(i32 x0, i32 z0, i32 x1, i32 z1) {
         for (u32 z = static_cast<u32>(lz); z < std::min(static_cast<u32>(hz), tier.height); ++z) {
             for (u32 x = static_cast<u32>(lx); x < std::min(static_cast<u32>(hx), tier.width);
                  ++x) {
+                u16 bottom = 0xFFFF;
                 u16 top = 0;
                 if (below) {
                     for (u32 sz = 2 * z; sz < std::min(2 * z + 2, below->height); ++sz) {
                         for (u32 sx = 2 * x; sx < std::min(2 * x + 2, below->width); ++sx) {
+                            bottom = std::min(bottom, below->min[sz * below->width + sx]);
                             top = std::max(top, below->max[sz * below->width + sx]);
                         }
                     }
                 } else {
                     for (u32 sz = 2 * z; sz < std::min(2 * z + 3, grid_height_); ++sz) {
                         for (u32 sx = 2 * x; sx < std::min(2 * x + 3, grid_width_); ++sx) {
+                            bottom = std::min(bottom, data_[sz * grid_width_ + sx]);
                             top = std::max(top, data_[sz * grid_width_ + sx]);
                         }
                     }
                 }
+                tier.min[z * tier.width + x] = bottom;
                 tier.max[z * tier.width + x] = top;
             }
         }
@@ -111,10 +111,25 @@ f32 Heightmap::look_ahead_max(f32 x, f32 z, f32 look_ahead) const {
            scale_;
 }
 
+f32 Heightmap::max_height() const {
+    if (tiers_.empty()) {
+        return data_.empty() ? 0.0f : static_cast<f32>(*std::ranges::max_element(data_)) * scale_;
+    }
+    return static_cast<f32>(tiers_.back().max[0]) * scale_;
+}
+
+f32 Heightmap::min_height() const {
+    if (tiers_.empty()) {
+        return data_.empty() ? 0.0f : static_cast<f32>(*std::ranges::min_element(data_)) * scale_;
+    }
+    return static_cast<f32>(tiers_.back().min[0]) * scale_;
+}
+
 void Heightmap::set_rect(i32 x0, i32 z0, i32 x1, i32 z1, f32 elevation) {
+    // Moho's SetElevationRect clips x1 by the field's height too.
     x0 = std::max(x0, 0);
     z0 = std::max(z0, 0);
-    x1 = std::min(x1, static_cast<i32>(grid_width_));
+    x1 = std::min(x1, static_cast<i32>(grid_height_));
     z1 = std::min(z1, static_cast<i32>(grid_height_));
     if (x0 >= x1 || z0 >= z1) {
         return;
@@ -126,8 +141,6 @@ void Heightmap::set_rect(i32 x0, i32 z0, i32 x1, i32 z1, f32 elevation) {
         const size_t row = static_cast<size_t>(z) * grid_width_;
         for (i32 x = x0; x < x1; ++x) set_point(row + static_cast<size_t>(x), value);
     }
-    max_height_ = std::max(max_height_, static_cast<f32>(value) * scale_);
-    min_height_ = std::min(min_height_, static_cast<f32>(value) * scale_);
     update_tiers(x0, z0, x1, z1);
 }
 
@@ -150,8 +163,6 @@ void Heightmap::copy_rect(const Heightmap& from, i32 x0, i32 z0, i32 x1, i32 z1)
             set_point(i, from.data_[i]);
         }
     }
-    max_height_ = std::max(max_height_, from.max_height_);
-    min_height_ = std::min(min_height_, from.min_height_);
     update_tiers(x0, z0, x1, z1);
 }
 
@@ -178,9 +189,6 @@ void Heightmap::reset() {
         }
     }
     overwritten_ = {};
-    const auto [low, high] = std::minmax_element(data_.begin(), data_.end());
-    min_height_ = static_cast<f32>(*low) * scale_;
-    max_height_ = static_cast<f32>(*high) * scale_;
     update_tiers(0, 0, static_cast<i32>(grid_width_), static_cast<i32>(grid_height_));
     recompute_digest();
 }
