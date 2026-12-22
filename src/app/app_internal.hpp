@@ -501,6 +501,8 @@ private:
     std::string network_profile;
     std::mutex network_saves_mutex;
     std::vector<std::pair<std::string, bool>> network_save_notices; ///< name, worked
+    u32 remote_saves_written_ = 0;
+    u32 last_remote_save_tick_ = 0;
 
     /// FA's LastGame: the game just left, as recorded, in the current
     /// profile's replays -- when a new game starts, on the way back to the

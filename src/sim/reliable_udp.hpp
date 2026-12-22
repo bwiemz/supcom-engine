@@ -15,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -78,6 +79,8 @@ public:
     /// does); a hello unanswered this long fails.
     static constexpr i64 kLostMs = 10000;
     static constexpr i64 kConnectMs = 10000;
+    /// Maximum live streams kept at once (guards against spoofed Hello floods).
+    static constexpr size_t kMaxStreams = 1024;
 
     enum class State : u8 {
         Connecting, ///< a joiner's, saying hello
@@ -130,8 +133,14 @@ private:
     u32 next_id_ = 1;
     i64 now_ = 0;
     std::map<u32, std::unique_ptr<Stream>> streams_;
+    std::unordered_map<u64, u32> addr_to_stream_;
     std::vector<u32> accepted_;
 
+    static u64 addr_key(const UdpAddress& a) {
+        return (static_cast<u64>(a.ip) << 16) | static_cast<u64>(a.port);
+    }
+    void mark_closed(u32 id, Stream& s);
+    void reap_closed_streams();
     Stream* find(u32 id) const;
     Stream* by_address(const UdpAddress& a) const;
     void pump_locked(i64 now);

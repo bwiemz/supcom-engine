@@ -597,12 +597,17 @@ public:
     // --- A network game's save (OE-128) ---
     /// A save was asked for (kSaveGameCallback) in this tick: the game is
     /// saved as `name` once it ends (LockstepSession takes it).
-    void request_save(std::string name) { save_request_ = std::move(name); }
+    void request_save(std::string name, u32 source = kEngineSource) {
+        save_request_ = std::move(name);
+        save_request_source_ = source;
+    }
     std::optional<std::string> take_save_request() {
         std::optional<std::string> out = std::move(save_request_);
         save_request_.reset();
         return out;
     }
+    /// Command source that requested the most recent network save.
+    u32 last_save_request_source() const { return save_request_source_; }
 
     /// Paused: the source that paused (-1: not paused).
     i32 paused_by() const { return paused_by_; }
@@ -1481,6 +1486,7 @@ private:
     u32 post_loads_run_ = 0; ///< the host's count (post_loads_run), not game state
     /// A save asked for in this tick (request_save): taken between ticks.
     std::optional<std::string> save_request_;
+    u32 save_request_source_ = kEngineSource;
     std::atomic<bool> ticking_elsewhere_{false}; ///< the host's (set_ticking_elsewhere)
     f64 game_time_ = 0.0;
     CommandScheduler command_scheduler_;

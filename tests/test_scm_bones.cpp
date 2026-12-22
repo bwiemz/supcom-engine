@@ -2,6 +2,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "sim/pose.hpp"
+#include "sim/sca_parser.hpp"
 #include "sim/scm_parser.hpp"
 
 #include <array>
@@ -224,4 +225,51 @@ TEST_CASE("BoneData::find_bone matches ASCII case-insensitively with string_view
     // Non-null-terminated string_view slice into a larger buffer.
     const std::string buf = "xxxAttachPointyyy";
     CHECK(bd.find_bone(std::string_view(buf.data() + 3, 11)) == 7);
+}
+
+TEST_CASE("SCM and SCA parsers reject malformed indices, overflows, and break bone cycles",
+          "[scm][security]") {
+    // 1. SCM bone self-parent / cycle is broken to root (-1) instead of hanging walks
+    auto cyclic = scm_with({{"a", 0, 0, 0, 1, 0, 0, 0, 1}, {"b", 0, 0, 0, 1, 0, 0, 0, 0}});
+    const auto parsed_bones = osc::sim::parse_scm_bones(cyclic);
+    REQUIRE(parsed_bones.has_value());
+    REQUIRE(parsed_bones->bones.size() == 2);
+    CHECK(parsed_bones->bones[0].parent_index == -1);
+
+    // 2. SCM mesh rejects vertex indices >= vert_count
+    auto mesh_data = scm_with({{"root", 0, 0, 0, 1, 0, 0, 0, -1}});
+    const osc::u32 vert_offset = static_cast<osc::u32>(mesh_data.size());
+    mesh_data.resize(mesh_data.size() + 68, 0); // 1 vertex
+    const osc::u32 index_offset = static_cast<osc::u32>(mesh_data.size());
+    const std::array<osc::u16, 3> bad_indices = {0, 0, 99}; // 99 >= vert_count (1)
+    mesh_data.insert(mesh_data.end(), reinterpret_cast<const char*>(bad_indices.data()),
+                     reinterpret_cast<const char*>(bad_indices.data()) + sizeof(bad_indices));
+    const osc::u32 vert_count = 1;
+    const osc::u32 index_count = 3;
+    std::memcpy(mesh_data.data() + 16, &vert_offset, 4);
+    std::memcpy(mesh_data.data() + 24, &vert_count, 4);
+    std::memcpy(mesh_data.data() + 28, &index_offset, 4);
+    std::memcpy(mesh_data.data() + 32, &index_count, 4);
+    CHECK_FALSE(osc::sim::parse_scm_mesh(mesh_data).has_value());
+
+    // 3. SCA rejects out-of-bounds link_offset / anim_offset and bone-count overflow
+    std::vector<char> bad_sca(64, 0);
+    std::memcpy(bad_sca.data(), "ANIM", 4);
+    const osc::u32 ver = 5;
+    const osc::u32 frames = 1;
+    const osc::f32 dur = 1.0f;
+    const osc::u32 bones = 1;
+    const osc::u32 name_off = 36;
+    const osc::u32 link_off = 999999; // past EOF
+    const osc::u32 anim_off = 999999; // past EOF
+    const osc::u32 frame_sz = 36;
+    std::memcpy(bad_sca.data() + 4, &ver, 4);
+    std::memcpy(bad_sca.data() + 8, &frames, 4);
+    std::memcpy(bad_sca.data() + 12, &dur, 4);
+    std::memcpy(bad_sca.data() + 16, &bones, 4);
+    std::memcpy(bad_sca.data() + 20, &name_off, 4);
+    std::memcpy(bad_sca.data() + 24, &link_off, 4);
+    std::memcpy(bad_sca.data() + 28, &anim_off, 4);
+    std::memcpy(bad_sca.data() + 32, &frame_sz, 4);
+    CHECK_FALSE(osc::sim::parse_sca(bad_sca).has_value());
 }

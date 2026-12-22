@@ -6042,10 +6042,14 @@ bool Unit::aims_alone(const AimManipulator& aim) const {
         return true;
     }
     const auto above = [&](i32 bone) {
-        for (i32 b = aim.yaw_bone(); b >= 0; b = bd->bones[static_cast<size_t>(b)].parent_index) {
+        const size_t bone_count = bd->bones.size();
+        i32 b = aim.yaw_bone();
+        for (size_t steps = 0; b >= 0 && static_cast<size_t>(b) < bone_count && steps < bone_count;
+             ++steps) {
             if (b == bone) {
                 return true;
             }
+            b = bd->bones[static_cast<size_t>(b)].parent_index;
         }
         return false;
     };

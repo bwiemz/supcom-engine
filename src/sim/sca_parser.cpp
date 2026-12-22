@@ -1,6 +1,7 @@
 #include "sim/sca_parser.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #include <spdlog/spdlog.h>
@@ -15,7 +16,7 @@ public:
     BinaryReader(const char* data, size_t size)
         : data_(data), size_(size), pos_(0) {}
 
-    bool has_remaining(size_t bytes) const { return pos_ + bytes <= size_; }
+    bool has_remaining(size_t bytes) const { return pos_ <= size_ && bytes <= size_ - pos_; }
     size_t position() const { return pos_; }
     size_t size() const { return size_; }
 
@@ -105,13 +106,15 @@ std::optional<SCAData> parse_sca(const std::vector<char>& file_data) {
     u32 anim_offset = reader.read_u32();
     u32 frame_size = reader.read_u32();
 
-    if (num_frames == 0 || num_bones == 0) {
-        spdlog::debug("SCA: no frames ({}) or bones ({})", num_frames, num_bones);
+    static constexpr u32 kMaxScaBones = 4096;
+    if (num_frames == 0 || num_bones == 0 || num_bones > kMaxScaBones || !std::isfinite(duration)) {
+        spdlog::debug("SCA: invalid header (frames={}, bones={}, duration={})", num_frames,
+                      num_bones, duration);
         return std::nullopt;
     }
 
-    u32 expected_frame_size = num_bones * 28 + 8;
-    if (frame_size != expected_frame_size) {
+    const u64 expected_frame_size = static_cast<u64>(num_bones) * 28u + 8u;
+    if (static_cast<u64>(frame_size) != expected_frame_size) {
         spdlog::debug("SCA: frame_size {} != expected {} (bones={})",
                        frame_size, expected_frame_size, num_bones);
         return std::nullopt;
@@ -119,8 +122,10 @@ std::optional<SCAData> parse_sca(const std::vector<char>& file_data) {
 
     // --- NAME section: bone names ---
     // Find the NAME tag and read bone name strings
-    if (name_offset >= file_data.size()) {
-        spdlog::debug("SCA: name_offset {} beyond file size", name_offset);
+    if (name_offset >= file_data.size() || link_offset > file_data.size() ||
+        anim_offset > file_data.size()) {
+        spdlog::debug("SCA: section offset out of bounds (name={}, link={}, anim={}, size={})",
+                      name_offset, link_offset, anim_offset, file_data.size());
         return std::nullopt;
     }
 
@@ -171,7 +176,7 @@ std::optional<SCAData> parse_sca(const std::vector<char>& file_data) {
                 reader.skip(4);
             }
         }
-        if (!reader.has_remaining(num_bones * 4)) {
+        if (!reader.has_remaining(static_cast<size_t>(num_bones) * 4u)) {
             spdlog::debug("SCA: link section truncated");
             return std::nullopt;
         }
@@ -182,15 +187,16 @@ std::optional<SCAData> parse_sca(const std::vector<char>& file_data) {
 
         // --- DATA section: animation frames ---
         // Compute where frames start: total data - frames data = prefix
-        size_t total_data = file_data.size() - anim_offset;
-        size_t frames_data = static_cast<size_t>(num_frames) * frame_size;
-        if (frames_data > total_data) {
-            spdlog::debug("SCA: frame data exceeds file (need {}, have {})",
-                           frames_data, total_data);
+        const size_t total_data = file_data.size() - static_cast<size_t>(anim_offset);
+        if (static_cast<size_t>(num_frames) > total_data / static_cast<size_t>(frame_size)) {
+            spdlog::debug("SCA: frame data exceeds file (frames={}, frame_size={}, have {})",
+                          num_frames, frame_size, total_data);
             return std::nullopt;
         }
-        size_t prefix_size = total_data - frames_data;
-        size_t frames_start = anim_offset + prefix_size;
+        const size_t frames_data =
+            static_cast<size_t>(num_frames) * static_cast<size_t>(frame_size);
+        const size_t prefix_size = total_data - frames_data;
+        const size_t frames_start = static_cast<size_t>(anim_offset) + prefix_size;
 
         reader.seek(frames_start);
 

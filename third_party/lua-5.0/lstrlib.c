@@ -120,6 +120,7 @@ static int str_char (lua_State *L) {
 }
 
 
+#if 0 /* Disabled: binary bytecode loading is disallowed for script sandboxing. */
 static int writer (lua_State *L, const void* b, size_t size, void* B) {
   (void)L;
   luaL_addlstring((luaL_Buffer*) B, (const char *)b, size);
@@ -136,6 +137,7 @@ static int str_dump (lua_State *L) {
   luaL_pushresult(&b);
   return 1;
 }
+#endif
 
 
 
@@ -752,7 +754,6 @@ static const luaL_reg strlib[] = {
   {"rep", str_rep},
   {"byte", str_byte},
   {"format", str_format},
-  {"dump", str_dump},
   {"find", str_find},
   {"gfind", gfind},
   {"gsub", str_gsub},

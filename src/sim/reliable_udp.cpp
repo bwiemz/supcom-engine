@@ -169,6 +169,8 @@ struct ReliableUdp::Stream {
     bool ack_now = false;
     i64 ack_owed_since = -1;
 
+    bool accepted_pending = false;
+
     bool live() const { return state == State::Open || state == State::Closing; }
 };
 
@@ -212,13 +214,43 @@ u32 ReliableUdp::connect(const UdpAddress& to, i64 now) {
     s->started = now;
     s->last_heard = now;
     const u32 id = next_id_++;
+    addr_to_stream_[addr_key(to)] = id;
     streams_[id] = std::move(s);
     return id;
 }
 
 std::vector<u32> ReliableUdp::take_accepted() {
     const std::lock_guard lock(mu_);
-    return std::exchange(accepted_, {});
+    std::vector<u32> out = std::exchange(accepted_, {});
+    for (u32 id : out) {
+        if (Stream* s = find(id)) s->accepted_pending = false;
+    }
+    return out;
+}
+
+void ReliableUdp::mark_closed(u32 id, Stream& s) {
+    s.state = State::Closed;
+    const u64 key = addr_key(s.peer);
+    if (const auto it = addr_to_stream_.find(key);
+        it != addr_to_stream_.end() && it->second == id) {
+        addr_to_stream_.erase(it);
+    }
+}
+
+void ReliableUdp::reap_closed_streams() {
+    for (auto it = streams_.begin(); it != streams_.end();) {
+        const Stream& s = *it->second;
+        if (s.state == State::Closed && s.received.empty() && !s.accepted_pending) {
+            const u64 key = addr_key(s.peer);
+            if (const auto ait = addr_to_stream_.find(key);
+                ait != addr_to_stream_.end() && ait->second == it->first) {
+                addr_to_stream_.erase(ait);
+            }
+            it = streams_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 ReliableUdp::Stream* ReliableUdp::find(u32 id) const {
@@ -227,9 +259,10 @@ ReliableUdp::Stream* ReliableUdp::find(u32 id) const {
 }
 
 ReliableUdp::Stream* ReliableUdp::by_address(const UdpAddress& a) const {
-    for (const auto& [id, s] : streams_)
-        if (s->peer == a && s->state != State::Closed) return s.get();
-    return nullptr;
+    const auto ait = addr_to_stream_.find(addr_key(a));
+    if (ait == addr_to_stream_.end()) return nullptr;
+    Stream* s = find(ait->second);
+    return (s && s->state != State::Closed) ? s : nullptr;
 }
 
 void ReliableUdp::send_control(const Stream& s, u8 type) const {
@@ -242,21 +275,31 @@ void ReliableUdp::on_datagram(const UdpAddress& from, const std::vector<u8>& d) 
     if (d.size() < 6 || d[0] != kMagic) return; // not ours
     const u8 type = d[1];
     const u32 tag = get_u32(d, 2);
-    Stream* s = by_address(from);
+    const u64 from_key = addr_key(from);
+    const auto ait = addr_to_stream_.find(from_key);
+    const u32 s_id = ait != addr_to_stream_.end() ? ait->second : 0;
+    Stream* s = s_id ? find(s_id) : nullptr;
+    if (s && s->state == State::Closed) s = nullptr;
     if (type == kHello) {
         if (s && s->tag == tag) { // its hello again: the welcome was lost
             send_control(*s, kWelcome);
             return;
         }
         if (!listening_) return;
-        if (s) s->state = State::Closed; // the peer started over
+        if (s) mark_closed(s_id, *s); // the peer started over
+        if (streams_.size() >= kMaxStreams) {
+            reap_closed_streams();
+            if (streams_.size() >= kMaxStreams) return;
+        }
         auto fresh = std::make_unique<Stream>();
         fresh->peer = from;
         fresh->tag = tag;
         fresh->state = State::Open;
         fresh->started = fresh->last_heard = fresh->last_sent = now_;
+        fresh->accepted_pending = true;
         const u32 id = next_id_++;
         send_control(*fresh, kWelcome);
+        addr_to_stream_[from_key] = id;
         streams_[id] = std::move(fresh);
         accepted_.push_back(id);
         return;
@@ -295,7 +338,7 @@ void ReliableUdp::on_datagram(const UdpAddress& from, const std::vector<u8>& d) 
     case kAck:
         if (d.size() >= 10) acknowledge(get_u32(d, 6));
         return;
-    case kBye: s->state = State::Closed; return;
+    case kBye: mark_closed(s_id, *s); return;
     default: return;
     }
 }
@@ -361,7 +404,7 @@ void ReliableUdp::pump_locked(i64 now) {
         switch (s->state) {
         case State::Connecting:
             if (now - s->started > kConnectMs) {
-                s->state = State::Closed;
+                mark_closed(id, *s);
             } else if (s->last_hello < 0 || now - s->last_hello >= kHelloEveryMs) {
                 s->last_hello = now;
                 send_control(*s, kHello);
@@ -370,14 +413,16 @@ void ReliableUdp::pump_locked(i64 now) {
         case State::Open: flush(*s); break;
         case State::Closing:
             if (now - s->last_heard > kLostMs) {
-                s->state = State::Closed;
+                mark_closed(id, *s);
             } else {
                 flush(*s);
+                if (s->state == State::Closed) mark_closed(id, *s);
             }
             break;
         case State::Closed: break;
         }
     }
+    reap_closed_streams();
 }
 
 bool ReliableUdp::send(u32 id, const u8* data, size_t len) {
@@ -394,7 +439,12 @@ bool ReliableUdp::send(u32 id, const u8* data, size_t len) {
 std::vector<u8> ReliableUdp::take_received(u32 id) {
     const std::lock_guard lock(mu_);
     Stream* s = find(id);
-    return s ? std::exchange(s->received, {}) : std::vector<u8>{};
+    if (!s) return {};
+    std::vector<u8> out = std::exchange(s->received, {});
+    if (s->state == State::Closed && !s->accepted_pending) {
+        streams_.erase(id);
+    }
+    return out;
 }
 
 ReliableUdp::State ReliableUdp::state(u32 id) const {
@@ -414,7 +464,7 @@ void ReliableUdp::close(u32 id) {
     Stream* s = find(id);
     if (!s) return;
     if (s->state == State::Open) s->state = State::Closing;
-    else if (s->state == State::Connecting) s->state = State::Closed;
+    else if (s->state == State::Connecting) mark_closed(id, *s);
 }
 
 } // namespace osc::sim
