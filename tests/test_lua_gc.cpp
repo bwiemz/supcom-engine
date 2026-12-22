@@ -1344,12 +1344,16 @@ TEST_CASE("A closure keeps the locals it took from a dropped coroutine, marked i
             &pool, 4);
     }
 
+    // The parallel mark starts from the registry's slots, once there are enough
+    // of them: the script tables of units, in a game.
+    for (int i = 0; i < 4096; ++i) {
+        lua_newtable(L);
+        luaL_ref(L, LUA_REGISTRYINDEX);
+    }
     // Each closure's local is still on its coroutine's stack (an open upvalue)
     // when nothing but the closure holds either: a ForkThread'ed function that
     // handed out a callback, then was killed as it waited.
     REQUIRE(lua.run(R"(
-        live = {}
-        for i = 1, 2500 do live[i] = { id = i, child = { a = i } } end
         held = {}
         seen = setmetatable({}, { __mode = 'v' })
         for i = 1, 200 do
