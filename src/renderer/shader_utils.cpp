@@ -9,7 +9,9 @@ namespace osc::renderer {
 
 VkShaderModule compile_glsl(VkDevice device, const char* source,
                             const char* name, bool is_vertex) {
-    shaderc::Compiler compiler;
+    // One for the process: making a compiler builds glslang's symbol tables, which
+    // costs more than most of the shaders. It may be used from several threads.
+    static const shaderc::Compiler compiler;
     shaderc::CompileOptions options;
     options.SetTargetEnvironment(shaderc_target_env_vulkan,
                                 shaderc_env_version_vulkan_1_0);
