@@ -77,6 +77,30 @@
       }
     },
     {
+      "name": "linux-tsan",
+      "displayName": "Linux Debug + TSan (Ninja)",
+      "inherits": "linux-base",
+      "binaryDir": "${sourceDir}/build/linux-tsan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "OSC_SANITIZE": "thread",
+        "VCPKG_MANIFEST_FEATURES": ""
+      }
+    },
+    {
+      "name": "linux-fuzz",
+      "displayName": "Linux libFuzzer + ASan/UBSan (Ninja, Clang)",
+      "inherits": "linux-base",
+      "binaryDir": "${sourceDir}/build/linux-fuzz",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "OSC_BUILD_TESTS": "OFF",
+        "OSC_BUILD_FUZZERS": "ON",
+        "OSC_SANITIZE": "fuzzer-no-link;address;undefined",
+        "VCPKG_MANIFEST_FEATURES": ""
+      }
+    },
+    {
       "name": "macos-base",
       "hidden": true,
       "inherits": "vcpkg-base",
@@ -136,6 +160,14 @@
       "configurePreset": "linux-asan"
     },
     {
+      "name": "linux-tsan",
+      "configurePreset": "linux-tsan"
+    },
+    {
+      "name": "linux-fuzz",
+      "configurePreset": "linux-fuzz"
+    },
+    {
       "name": "macos-debug",
       "configurePreset": "macos-debug"
     },
@@ -162,6 +194,13 @@
     {
       "name": "linux-asan",
       "configurePreset": "linux-asan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-tsan",
+      "configurePreset": "linux-tsan",
       "output": {
         "outputOnFailure": true
       }
