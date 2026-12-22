@@ -11,10 +11,12 @@
 #include "sim/unit.hpp"
 #include "support/tick_until.hpp"
 
+#include <array>
 #include <bit>
 #include <cmath>
 #include <memory>
 #include <utility>
+#include <vector>
 
 using Catch::Approx;
 using osc::f32;
@@ -165,6 +167,89 @@ TEST_CASE("A velocity-aligned shot turns after its velocity at a tenth of TurnRa
     fly(reg, *still);
     CHECK(angle_between(osc::sim::forward_of(still->orientation()), {0, 0, 1}) ==
           Approx(0.0f).margin(1e-5));
+}
+
+TEST_CASE("A velocity-aligned shot turns as retail's, bit for bit", "[flight]") {
+    // Two of Inaino's fingers in retail 3599's /synclog, along the ground and rising: (w, x, y, z)
+    // a tick from their first traced one.
+    struct Case {
+        u32 start[4];
+        u32 velocity[3];
+        f32 fall;
+        std::vector<std::array<u32, 4>> rots;
+    };
+    const Case cases[] = {
+        {{0xbe9e377c, 0, 0x3f737872, 0},
+         {0xc10d1189, 0, 0xc1422a00},
+         0.0f,
+         {{0xbe9e377e, 0, 0x3f737872, 0},
+          {0xbe9e3781, 0, 0x3f737872, 0},
+          {0xbe9e3781, 0, 0x3f737874, 0},
+          {0xbe9e3784, 0, 0x3f737874, 0},
+          {0xbe9e3785, 0, 0x3f737874, 0},
+          {0xbe9e3785, 0, 0x3f737876, 0},
+          {0xbe9e3787, 0, 0x3f737876, 0},
+          {0xbe9e378a, 0, 0x3f737876, 0},
+          {0xbe9e3789, 0, 0x3f737878, 0},
+          {0xbe9e378d, 0, 0x3f73787a, 0},
+          {0xbe9e3791, 0, 0x3f73787c, 0},
+          {0xbe9e3796, 0, 0x3f73787b, 0},
+          {0xbe9e3795, 0, 0x3f73787d, 0},
+          {0xbe9e3798, 0, 0x3f73787d, 0}}},
+        {{0x3f4fd63d, 0xbefda0a1, 0xbe870f81, 0xbe24d12b},
+         {0xc0a83be4, 0x418b1bbe, 0x40e78de0},
+         -5.0f,
+         {{0x3f50978d, 0xbefb22b8, 0xbe878d1e, 0xbe2332a4},
+          {0x3f515ff7, 0xbef88423, 0xbe880f59, 0xbe217edf},
+          {0x3f522fc5, 0xbef5c29a, 0xbe889663, 0xbe1fb463},
+          {0x3f53073e, 0xbef2db96, 0xbe892265, 0xbe1dd191},
+          {0x3f53e6ad, 0xbeefcc73, 0xbe89b39a, 0xbe1bd4a3},
+          {0x3f54ce5e, 0xbeec9237, 0xbe8a4a29, 0xbe19bbb7},
+          {0x3f55be96, 0xbee929bd, 0xbe8ae641, 0xbe1784c1},
+          {0x3f56b791, 0xbee58f92, 0xbe8b880a, 0xbe152d83}}},
+    };
+    for (const Case& c : cases) {
+        EntityRegistry reg;
+        const auto bits = [](u32 b) { return std::bit_cast<f32>(b); };
+        Projectile* shot = add_shot(
+            reg, {0, 100, 0}, {bits(c.velocity[0]), bits(c.velocity[1]), bits(c.velocity[2])});
+        shot->set_orientation(
+            {bits(c.start[1]), bits(c.start[2]), bits(c.start[3]), bits(c.start[0])});
+        reg.advance_coords();
+        shot->velocity_align = true;
+        shot->turn_rate = 360;
+        shot->ballistic_accel = c.fall;
+        for (const auto& want : c.rots) {
+            fly(reg, *shot);
+            const Quaternion q = shot->orientation();
+            CHECK(std::bit_cast<u32>(q.w) == want[0]);
+            CHECK(std::bit_cast<u32>(q.x) == want[1]);
+            CHECK(std::bit_cast<u32>(q.y) == want[2]);
+            CHECK(std::bit_cast<u32>(q.z) == want[3]);
+        }
+    }
+}
+
+TEST_CASE("A shot whose velocity is opposite its facing swings round about Y as retail's",
+          "[flight]") {
+    // Retail 3599, a TDFGauss01 facing +Z sent at (0, 0, -5) with TurnRate 100: (y, w) a tick.
+    const u32 yw[][2] = {{0x3db27eb5, 0x3f7f069e}, {0x3e31d0d2, 0x3f7c1c5d},
+                         {0x3e8483ed, 0x3f7746eb}, {0x3eaf1d43, 0x3f708fb3},
+                         {0x3ed8616c, 0x3f6803cb}, {0x3f000000, 0x3f5db3d9},
+                         {0x3f12d5e8, 0x3f51b3f5}, {0x3f248dbb, 0x3f441b80}};
+    EntityRegistry reg;
+    Projectile* shot = add_shot(reg, {0, 50, 0}, {0, 0, 5});
+    shot->velocity = {0, 0, -5};
+    shot->velocity_align = true;
+    shot->turn_rate = 100;
+    for (const auto& want : yw) {
+        fly(reg, *shot);
+        const Quaternion q = shot->orientation();
+        CHECK(q.x == 0.0f);
+        CHECK(std::bit_cast<u32>(q.y) == want[0]);
+        CHECK(q.z == 0.0f);
+        CHECK(std::bit_cast<u32>(q.w) == want[1]);
+    }
 }
 
 TEST_CASE("A homing shot turns toward its target at a tenth of TurnRate a tick", "[flight]") {
