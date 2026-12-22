@@ -70,7 +70,9 @@ public:
     /// The most bytes a datagram carries; how many may be unacknowledged.
     static constexpr size_t kSegmentBytes = 1024;
     static constexpr u32 kWindow = 256;
-    /// Resending: the first wait, doubling to the most; a joiner's hello.
+    /// Resending: minimum adaptive wait, initial wait before RTT is measured,
+    /// doubling up to the cap; a joiner's hello.
+    static constexpr i64 kMinResendMs = 40;
     static constexpr i64 kFirstResendMs = 200;
     static constexpr i64 kMostResendMs = 2000;
     static constexpr i64 kHelloEveryMs = 250;
@@ -120,6 +122,8 @@ public:
     std::vector<u8> take_received(u32 id);
     State state(u32 id) const;
     UdpAddress address(u32 id) const;
+    /// Smoothed round-trip time in milliseconds, or 0 before the first sample.
+    i64 srtt_ms(u32 id) const;
     /// Close a stream: what was sent still goes, then goodbye.
     void close(u32 id);
 
