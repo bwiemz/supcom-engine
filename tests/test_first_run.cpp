@@ -356,3 +356,16 @@ TEST_CASE("A load that must restore refuses --load-by-replay", "[app][cli]") {
     CHECK(parses({"--lan-game-host", "--lan-game-resume", "saved"}));
     CHECK(parses({"--load-by-replay"}));
 }
+
+TEST_CASE("unknown_options reports unrecognized -- flags while accepting valid ones",
+          "[app][cli]") {
+    CommandLine good({"--ticks", "10", "--map", "scmp_009", "--no-fog", "--ultra-visuals",
+                      "/gpgnet", "127.0.0.1:5000"});
+    CHECK(osc::app::unknown_options(good.argc(), good.argv.data()).empty());
+
+    CommandLine bad({"--ticks", "10", "--bogus-flag", "--another-bad"});
+    const auto unk = osc::app::unknown_options(bad.argc(), bad.argv.data());
+    REQUIRE(unk.size() == 2);
+    CHECK(unk[0] == "--bogus-flag");
+    CHECK(unk[1] == "--another-bad");
+}

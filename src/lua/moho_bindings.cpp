@@ -145,12 +145,15 @@ sim::Unit* check_unit(lua_State* L, int idx) {
 }
 
 sim::Weapon* check_weapon(lua_State* L, int idx) {
-    return static_cast<sim::Weapon*>(osc_rawget_cobject(L, idx));
+    void* obj = osc_rawget_cobject(L, idx);
+    return sim::Weapon::is_live_instance(obj) ? static_cast<sim::Weapon*>(obj) : nullptr;
 }
 
 sim::Platoon* check_platoon(lua_State* L, int idx) {
-    auto* p = static_cast<sim::Platoon*>(osc_rawget_cobject(L, idx));
-    return (p && !p->destroyed()) ? p : nullptr;
+    void* obj = osc_rawget_cobject(L, idx);
+    if (!sim::Platoon::is_live_instance(obj)) return nullptr;
+    auto* p = static_cast<sim::Platoon*>(obj);
+    return !p->destroyed() ? p : nullptr;
 }
 
 audio::SoundManager* get_sound_mgr(lua_State* L) {

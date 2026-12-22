@@ -18,7 +18,9 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <string_view>
+#include <unordered_set>
 #include <spdlog/spdlog.h>
 
 extern "C" {
@@ -32,6 +34,28 @@ namespace {
 
 constexpr f32 kGravity = Projectile::GRAVITY;
 constexpr f32 kPi = 3.14159265358979f;
+
+struct LiveWeaponRegistry {
+    std::mutex mutex;
+    std::unordered_set<const void*> ptrs;
+};
+
+LiveWeaponRegistry& live_weapons() {
+    static LiveWeaponRegistry reg;
+    return reg;
+}
+
+void register_live_weapon(const void* p) {
+    auto& reg = live_weapons();
+    const std::lock_guard<std::mutex> lock(reg.mutex);
+    reg.ptrs.insert(p);
+}
+
+void unregister_live_weapon(const void* p) {
+    auto& reg = live_weapons();
+    const std::lock_guard<std::mutex> lock(reg.mutex);
+    reg.ptrs.erase(p);
+}
 
 // Moho's PredictInterceptPointConstantSpeed. Retail takes the lead term as
 // |v| d sin(pi/2 - cos), not |v| d cos; kept as retail has it.
@@ -2073,6 +2097,29 @@ Projectile* Weapon::launch(Unit& owner, const Vector3& spawn_pos, const Entity* 
     }
     if (proj_ptr) create_projectile_object(L, *proj_ptr, in_water, false);
     return proj_ptr;
+}
+
+LiveWeaponTrack::LiveWeaponTrack() {
+    register_live_weapon(this);
+}
+
+LiveWeaponTrack::LiveWeaponTrack(const LiveWeaponTrack&) {
+    register_live_weapon(this);
+}
+
+LiveWeaponTrack::LiveWeaponTrack(LiveWeaponTrack&&) noexcept {
+    register_live_weapon(this);
+}
+
+LiveWeaponTrack::~LiveWeaponTrack() {
+    unregister_live_weapon(this);
+}
+
+bool Weapon::is_live_instance(const void* ptr) {
+    if (!ptr) return false;
+    auto& reg = live_weapons();
+    const std::lock_guard<std::mutex> lock(reg.mutex);
+    return reg.ptrs.count(ptr) > 0;
 }
 
 } // namespace osc::sim

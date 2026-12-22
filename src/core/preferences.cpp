@@ -1,6 +1,7 @@
 #include "core/preferences.hpp"
 
 #include "core/lua_copy.hpp"
+#include "platform/paths.hpp"
 
 #include <spdlog/spdlog.h>
 
@@ -48,8 +49,9 @@ void push_segment(lua_State* L, std::string_view seg) {
 
 bool is_identifier(std::string_view s) {
     static const std::unordered_set<std::string_view> kKeywords = {
-        "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if", "in",
-        "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while"};
+        "and",    "break",    "continue", "do",   "else",  "elseif", "end", "false",
+        "for",    "function", "if",       "in",   "local", "nil",    "not", "or",
+        "repeat", "return",   "then",     "true", "until", "while"};
     if (s.empty() || (s[0] >= '0' && s[0] <= '9')) return false;
     const bool chars_ok = std::all_of(s.begin(), s.end(), [](char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
@@ -280,6 +282,7 @@ bool Preferences::save(const std::filesystem::path& path) const {
         out << writer.out;
         if (!out.flush()) return false;
     }
+    (void)osc::platform::sync_file_to_disk(tmp);
     std::filesystem::rename(tmp, path, ec);
     if (ec) {
         spdlog::warn("Preferences: cannot replace {}: {}", path.string(), ec.message());

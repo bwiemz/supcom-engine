@@ -4344,7 +4344,7 @@ static int l_VPerpDot(lua_State* L) {
 }
 
 static int l_MATH_IRound(lua_State* L) {
-    lua_pushnumber(L, std::round(lua_tonumber(L, 1)));
+    lua_pushnumber(L, std::nearbyint(lua_tonumber(L, 1)));
     return 1;
 }
 
@@ -4514,6 +4514,14 @@ static int l_STR_GetTokens(lua_State* L) {
     int idx = 1;
     std::string s(str);
     std::string d(delim);
+    if (d.empty()) {
+        if (!s.empty()) {
+            lua_pushnumber(L, 1);
+            lua_pushstring(L, s.c_str());
+            lua_rawset(L, -3);
+        }
+        return 1;
+    }
     size_t pos = 0;
     while ((pos = s.find(d)) != std::string::npos) {
         lua_pushnumber(L, idx++);

@@ -451,6 +451,7 @@ public:
     void bump_order_work_epoch() { ++order_work_epoch_; }
     void bump_repair_epoch() { ++repair_epoch_; }
     void bump_unit_step_world_epoch() { ++unit_step_world_epoch_; }
+    void bump_platform_world_epoch() { ++platform_world_epoch_; }
     bool path_speculator_active() const noexcept { return path_speculator_.active(); }
     void note_path_blocker_entity(const Entity& entity) noexcept;
 
@@ -1280,8 +1281,8 @@ private:
                              bool proj_spec_delta_verified = false,
                              const UnitStepPrepass* unit_prepass = nullptr,
                              const UnitCollisionHits* unit_col_hits = nullptr,
-                             bool unit_spatial_valid = false, bool unit_prop_valid = false,
-                             bool unit_stationary_fast = false);
+                             bool unit_spatial_valid = false, bool unit_platform_valid = false,
+                             bool unit_prop_valid = false, bool unit_stationary_fast = false);
     /// What follows a unit separation or no-rush moved after the walk follows it again.
     void refollow_attached();
     struct Followed {
@@ -1581,6 +1582,8 @@ private:
     u64 repair_epoch_ = 1;
     u64 occupancy_epoch_ = 1;
     u64 unit_step_world_epoch_ = 1;
+    u64 prop_world_epoch_ = 1;
+    u64 platform_world_epoch_ = 1;
     u64 terrain_epoch_ = 1;
 
     // S7: compact live shield index (ascending EntityId order, lazy rebuild).

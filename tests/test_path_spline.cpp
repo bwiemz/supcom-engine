@@ -253,3 +253,22 @@ TEST_CASE("SplineWorld function-pointer callbacks set node heights and handle bl
         CHECK(std::fabs(node.position.y - expected_y) < 1e-5f);
     }
 }
+
+TEST_CASE("Spline::brake terminates cleanly when accel_mult is zero", "[path][spline]") {
+    SplineUnit u;
+    u.max_speed = 4.0f;
+    u.top_speed = 4.0f;
+    u.max_accel = 2.0f;
+    u.max_brake = 2.0f;
+    u.accel_mult = 0.0f; // simulates SetAccMult(0)
+
+    Pose pose;
+    pose.position = {10.0f, 0.0f, 10.0f};
+    pose.forward = {0.0f, 0.0f, 1.0f};
+    pose.velocity = {0.0f, 0.0f, 0.4f};
+
+    Spline s;
+    s.brake(u, pose, 3, SplineWorld{});
+    REQUIRE_FALSE(s.nodes().empty());
+    CHECK(s.nodes().size() <= 512);
+}

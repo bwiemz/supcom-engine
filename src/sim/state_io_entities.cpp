@@ -877,8 +877,11 @@ void StateIO::save(StateWriter& w, const Manipulator& m) {
     const Manipulator::Kind kind = m.kind_;
     enum8(w, kind);
     // Waitable, then Manipulator (owner_: the unit loading it; kind_: written above)
-    w.i32v(m.waiting_thread_ref_);
-    w.u64v(m.waiting_thread_serial_);
+    w.size(m.waiters_.size());
+    for (const Waitable::Waiter& wt : m.waiters_) {
+        w.i32v(wt.ref);
+        w.u64v(wt.serial);
+    }
     w.i32v(m.bone_index_);
     w.i32v(m.precedence_);
     w.b(m.enabled_);
@@ -1032,8 +1035,15 @@ void StateIO::save(StateWriter& w, const Manipulator& m) {
 std::unique_ptr<Manipulator> StateIO::load_manipulator(StateReader& r, Unit& owner, SimState& sim) {
     r.tag("MANP");
     const auto kind = enum8<Manipulator::Kind>(r);
-    const int waiting_ref = r.i32v();
-    const u64 waiting_serial = r.u64v();
+    const size_t waiter_count = r.size(12);
+    std::vector<Waitable::Waiter> waiters;
+    waiters.reserve(waiter_count);
+    for (size_t wi = 0; wi < waiter_count && r.ok(); ++wi) {
+        Waitable::Waiter wt;
+        wt.ref = r.i32v();
+        wt.serial = r.u64v();
+        waiters.push_back(wt);
+    }
     const i32 bone = r.i32v();
     const i32 precedence = r.i32v();
     const bool enabled = r.b();
@@ -1194,8 +1204,7 @@ std::unique_ptr<Manipulator> StateIO::load_manipulator(StateReader& r, Unit& own
     }
     default: r.fail("a manipulator of an unknown kind"); return nullptr;
     }
-    m->waiting_thread_ref_ = waiting_ref;
-    m->waiting_thread_serial_ = waiting_serial;
+    m->waiters_ = std::move(waiters);
     m->owner_ = &owner;
     m->bone_index_ = bone;
     m->precedence_ = precedence;

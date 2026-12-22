@@ -232,7 +232,12 @@ static int control_SetParent(lua_State* L) {
 
 static int control_ClearChildren(lua_State* L) {
     auto* ctrl = check_control(L);
-    if (ctrl) ctrl->clear_children();
+    if (!ctrl || ctrl->destroyed()) return 0;
+    if (auto* reg = get_ui_registry(L)) {
+        destroy_children(L, reg, ctrl);
+    } else {
+        ctrl->clear_children();
+    }
     return 0;
 }
 

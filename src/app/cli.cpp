@@ -64,7 +64,20 @@ constexpr std::string_view kValueOptions[] = {
     "--entity-trace-ticks", "--rng-trace", "--rng-trace-ticks", "--gpgnet", "--lan-game-join",
     "--mp-port", "--lan-game-save", "--lan-game-resume", "--lan-game-quit-at",
     "--lan-game-self-destruct-at", "--render-dump", "--count-marks", "--mp-join", "--mp-frames",
-    "--mp-drop-at", "--mp-slow", "--mod", "--allow-lua-error"
+    "--mp-drop-at", "--mp-slow", "--mod", "--allow-lua-error", "--steer-log"
+};
+
+constexpr std::string_view kFlagOptions[] = {
+    "--help", "--version", "--print-install", "--collect-logs", "--check-mods", "--list-mods",
+    "--json", "--simulate-crash", "--ai-skirmish", "--auto-lobby", "--auto-skirmish",
+    "--builder-debug", "--campaign-flow-test", "--dump-threads", "--golden-update",
+    "--gpgnet-scripted", "--gpu-passes", "--grid-pathing", "--instrument", "--lan-game-host",
+    "--legacy-hud", "--load-by-replay", "--load-flow-test", "--loading-screen-test",
+    "--mods-flow-lobby", "--mods-flow-test", "--moho-random", "--mp-host", "--no-decals",
+    "--no-fog", "--no-sim-thread", "--no-workers", "--outro-flow-test", "--profile",
+    "--profile-frames", "--replay-flow-test", "--restart-flow-test", "--scripted-orders",
+    "--self-destruct-flow-test", "--tutorial-flow-test", "--ultra-visuals", "--noai",
+    "--windowed", "--window", "--size", "--fullscreen", "--maximize", "--position"
 };
 // clang-format on
 
@@ -103,6 +116,30 @@ const char* option_without_value(int argc, char* argv[]) {
     const std::string_view last = argv[argc - 1];
     const auto* found = std::find(std::begin(kValueOptions), std::end(kValueOptions), last);
     return found != std::end(kValueOptions) ? argv[argc - 1] : nullptr;
+}
+
+std::vector<std::string> unknown_options(int argc, char* argv[]) {
+    std::vector<std::string> unknown;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (std::find(std::begin(kValueOptions), std::end(kValueOptions), arg) !=
+            std::end(kValueOptions)) {
+            ++i; // skip its value
+            continue;
+        }
+        if (!arg.starts_with("--")) continue;
+        // Case-insensitive match covers Moho's --windowed / --noai aliases too.
+        const bool known_flag =
+            std::any_of(std::begin(kFlagOptions), std::end(kFlagOptions), [&](std::string_view f) {
+                return arg.size() == f.size() &&
+                       std::equal(arg.begin(), arg.end(), f.begin(), [](char a, char b) {
+                           return std::tolower(static_cast<unsigned char>(a)) ==
+                                  std::tolower(static_cast<unsigned char>(b));
+                       });
+            });
+        if (!known_flag) unknown.emplace_back(arg);
+    }
+    return unknown;
 }
 
 void print_usage() {
@@ -318,8 +355,18 @@ bool may_ask_player(const Options& opt) {
     return opt.interactive && !opt.scripted_window;
 }
 
-void open_run_log(const Options& opt) {
-    if (osc::log::file_open()) return;
+void open_run_log(const Options& opt, std::string_view explicit_log) {
+    const auto arm_crash_dir = [&](const fs::path& log_file) {
+        if (!may_ask_player(opt)) return;
+        const auto env = osc::platform::system_env();
+        osc::platform::set_crash_report_dir(osc::platform::engine_crash_dir(env),
+                                            std::string(osc::core::version_line()) +
+                                                "\nLog: " + log_file.string());
+    };
+    if (osc::log::file_open()) {
+        arm_crash_dir(explicit_log.empty() ? fs::path("opensupcom.log") : fs::path(explicit_log));
+        return;
+    }
     if (may_ask_player(opt)) {
         const auto env = osc::platform::system_env();
         const auto file = osc::platform::engine_log_file(env);
@@ -328,9 +375,7 @@ void open_run_log(const Options& opt) {
         osc::log::rotate(file, kKeptLogs);
         if (osc::log::open_file(file)) {
             spdlog::info("Log: {}", file.string());
-            osc::platform::set_crash_report_dir(osc::platform::engine_crash_dir(env),
-                                                std::string(osc::core::version_line()) +
-                                                    "\nLog: " + file.string());
+            arm_crash_dir(file);
             return;
         }
     }

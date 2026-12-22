@@ -26,189 +26,191 @@ namespace osc::sim {
 namespace {
 
 constexpr char kMagic[8] = {'O', 'S', 'C', 'S', 'I', 'M', '0', '1'};
-constexpr u32 kVersion = 161; // 2: entities' wanted loops (M216b);
-                              // 3: emitter overrides (M214d);
-                              // 4: jammers' fake blips (M215e); 5: intel handles (M215g);
-                              // 6: weapons' lead physics;
-                              // 7: unit cap costs, the army's cap exemption, build cap waits;
-                              // 8: the scripts' consumption flag; 9: winged attack runs;
-                              // 10: weapons' AutoInitiateAttackCommand;
-                              // 11: NeedUnpack, orders' begun flag;
-                              // 12: guards' fights and the GuardReturnRadius leash;
-                              // 13: weapons' and aim controllers' YawOnlyOnTarget;
-                              // 14: units' lifebars;
-                              // 15: weapons' ground attacks (AttackGroundTries);
-                              // 16: units' LayerChangeOffsetHeight;
-                              // 17: hull facing (SlavedToBody, AttackAngle);
-                              // 18: no engine veterancy XP;
-                              // 19: platoons' unique names and DisbandOnIdle,
-                              //     collision detectors' bone states;
-                              // 20: aim spots (target points), BelowWaterTargetsOnly;
-                              // 21: units' footprints (footprint classes);
-                              // 22: launch rules (MuzzleVelocityRandom,
-                              //     UseFiringSolutionInsteadOfAimBone, StraightDownOrdinance);
-                              // 23: the occupation grid's occupants;
-                              // 24: projectiles' flight (LeadTarget, zig-zag state,
-                              //     the lost-target aim latch);
-                              // 25: units' creation ticks (build templates' order);
-                              // 26: Moho pathing (the switch, navigators' path state,
-                              //     army path queues, path maps' dirty bits);
-                              // 27: idle aircraft landing (AutoLandTime, the landing);
-                              // 28: hovering aircraft's circling;
-                              // 29: mobile units in the way (moved last tick, path owners);
-                              // 30: formation orders' slots (formation layers);
-                              // 31: jammers' fakes known fake (latched);
-                              // 32: factory builds' counts (IncreaseBuildCountInQueue);
-                              // 33: callbacks' Args as Lua data;
-                              // 34: patrol legs' start;
-                              // 35: reclaims' ticks before their first share;
-                              // 36: silos' preset blocks (GiveNukeSiloAmmo(blocks, true));
-                              // 37: builders' arm on target, and orders waiting for it;
-                              // 38: builds' cleared sites, props being cleared and rebuilt wrecks;
-                              // 39-42: unpublished PR snapshot formats;
-                              // 43: combined batch format: player command ids, formation Move
-                              //     flags, repairing assists, builder tracking and facing, aircraft
-                              //     lift, velocity and spin, motion-scaled animators, prop fall and
-                              //     bounds, raised platforms, alt footprints, ground stance,
-                              //     pending factory assists and sacrifice waits;
-                              // 44: the order given to build callbacks;
-                              // 45: weapons' PrefersPrimaryWeaponTarget, StopOnPrimaryWeaponBusy;
-                              // 46: entities' texture scrollers;
-                              // 47: the heightfield's flattenings (FlattenMapRect);
-                              // 48: units' Elevation, hover lean and wobble;
-                              // 49: aircraft's blueprint Elevation, for RevertElevation;
-                              // 50: FormAttack orders and their slots;
-                              // 51: collision cells' link order (Moho's rect queries);
-                              // 52: the economy's grants (Moho's ProcessArmyEconomy);
-                              // 53: units' grants and ResourceConsumed (the request pipeline);
-                              // 54: mobile builds' prepared tick;
-                              // 55: experimental aircraft made on the ground;
-                              // 56: aim controllers with no arc to their target
-                              // 57: units' order a Warp aborted
-                              // 58: armies' command sources and the cheats option
-                              // 59: path navigators' last repath tick
-                              // 60: no CommonArmy economy pool
-                              // 61: attack orders' target points;
-                              // 62: slaved bones' turn toward their master and max rate;
-                              // 63: the silo a unit's Guard helps;
-                              // 64: navigators' move ended in the last motion step;
-                              // 65: every attack order engages in reach;
-                              // 66: armies' resource banks; units' held storage;
-                              // 67: projectiles' waiting impact and lifetime end tick;
-                              // 68: entities' pending and last transforms; no units' tick position;
-                              // 69: the deletion queue; units' kill cleanup due;
-                              // 70: the entity walk's order, entities' parked state and last step;
-                              //     no collision beam list
-                              // 71: which of each army's fakes it sensed at its last recon tick
-                              // 72: the beat count and a single step due; no resumed pause serial
-                              // 73: no units' crash landing latch
-                              // 74: projectiles an engine weapon fired
-                              // 75: units' NaturalProducer
-                              // 76: no team share option, share banks or resources' overflow
-                              // 77: units' last banked production and reclaim for GetEconData
-                              // 78: stats triggers' category blueprints
-                              // 79: armies' reclaim totals and pending production
-                              // 80: whole-tick requests' grants; economy events' ticks left
-                              // 81: units' consumption requests' grants and spending
-                              // 82: armies' stores and storage as floats
-                              // 83: a navigator's spline gear (backing up, Moho's PPS_4-PPS_7)
-                              // 84: a unit's MaxSteerForce; a navigator's Moho spline
-                              // 85: Moho's entity ids: the registry's id pools
-                              // 86: no units' damage shares
-                              // 87: a unit's shore crossing (LayerTransitionDuration)
-                              // 88: a weapon's NeedPrep
-                              // 89: a unit's terrain type (CurrentTerrainType)
-                              // 90: a weapon's and its aim controller's AimsStraightOnDisable
-                              // 91: a weapon's ReTargetOnMiss: its misses, cooldown, given-up
-                              //     targets and held target; a shot's listening weapon
-                              // 92: a builder's last seen build fraction (OnBuildProgress)
-                              // 93: a projectile's terrain bounces
-                              // 94: a projectile's detonate heights set apart from its
-                              //     blueprint's, and no burst arming
-                              // 95: no entities a projectile was turned away from (it asks
-                              //     again every tick)
-                              // 96: units' lean into a dive (Moho's CalcRollHack)
-                              // 97: aim controllers' reset pose in ticks; weapons' aim reset ticks
-                              // 98: a unit's motion state and its fall's tumble, not the
-                              //     invented crash's fields
-                              // 99: the sim console's variables (NoDamage, AI_RunOpponentAI)
-                              // 100: no projectile collision switch apart from its surface and
-                              //      entity ones (SetCollision sets both)
-                              // 101: brains' BuildStructure reservations
-                              // 102: entity ids as keys with their generation; the id pools'
-                              //      released serials, those still held, and generations
-                              // 103: a patrol leg's task runs and whether it has set out
-                              // 104: weapons' Turreted and aim bone; WeaponTerrainBlockageTest
-                              // 105: entities' GetPosition tables
-                              // 106: a hull's rock: its recoil impulse and tilt, roll damping
-                              //      and stability (Unit:RecoilImpulse)
-                              // 107: armies' showScore (SetArmyShowScore)
-                              // 108: units' motion target (CUnitMotion's mTargetPosition) and
-                              //      CalcMoveCommon result; a braking spline's PPS_1 nodes
-                              // 109: units' pose locals (each bone's local transform and
-                              //      model-space flag)
-                              // 110: the sim random's spare FRandGaussian draw
-                              // 111: guards' wait before the task they hand out, and
-                              //      an engineer's walk up to the factory it guards
-                              // 112: the place an engineer walking up to the factory it
-                              //      guards reserved
-                              // 113: projectiles lose their impacted flag (a shot its
-                              //      OnImpact spares flies on)
-                              // 114: captures counted in ticks, their mass rate, and a
-                              //      unit's count of captors (Moho's CaptorCount)
-                              // 115: projectiles' shooters as units, and the target each
-                              //      weapon's unit was last listed a shooter of
-                              // 116: weapons' and projectiles' IgnoresAlly
-                              // 117: an AssistMove's phase (Moho's CUnitAssistMoveTask)
-                              // 118: the attack order whose task runs (a unit's attacker
-                              //      stops as it ends)
-                              // 119: a mobile build's tries at a site units stand on, and
-                              //      units' walks off one (step_aside)
-                              // 120: a reclaim's wait for its Processing tick
-                              // 121: a mobile build's range and turn, looked at once
-                              // 122: factory-issued orders, a factory move's settled goal
-                              // 123: path navigators' PathFinding and ProblemGettingToGoal
-                              // 124: a transport's load till its first tick, and the units
-                              //      of its pickup that have called it
-                              // 125: a unit's deck and the units it may stand on
-                              // 126: an aircraft's goal on the land layer, settled and reserved
-                              // 127: an attack's back-off wait and its target's point at its
-                              //      last goal; a navigator's goal of cells
-                              // 129: where a build arm's reference bone stood in the last pose
-                              // 130: fliers' inertia tensors; their angular momentum
-                              //      with their mass, as SPhysBody's
-                              // 131: an order's place in its queue (Moho's mIndex)
-                              // 132: an animator's playhead in seconds, and its signal
-                              // 133: an order's walk to its moved target, ended at its
-                              //      next step
-                              // 134: a guard's unit unfinished as the guard began;
-                              //      a repair's inherited enhancement; a guard's silo help
-                              // 135: the sim's order ids from a pool (CCommandDB);
-                              //      orders' serials
-                              // 136: a unit's velocity a tick; TurnRate, TurnFacingRate in degrees
-                              // 137: a mobile build's Building state, kept as its site moves
-                              // 138: the players' orders not yet deleted; no lost work's beat
-                              // 139: weapons' IgnoreIfDisabled
-                              // 140: units' per-unit painted-intel cache
-                              // 141: animators' overwrite and disable-on-signal modes
-                              // 142: aircraft's GroundCollisionOffset
-                              // 144: path finders' goal edge fit; armies' pathcaps
-                              // 145: which of an aim controller's turns came first, its dead
-                              //      or gone target
-                              // 147: aim controllers' muzzle facing in the last pose and whose
-                              //      target they have; the direction weapons aim in
-                              // 149: the units' orders list (stage B) and their staged threads
-                              // 151: silos' build stage, segments and segment cost
-                              // 152: rotators' and sliders' signals, in Moho's units; sliders'
-                              //      acceleration and deceleration
-                              // 154: navigators' Thinking or Steering, and a goal set again
-                              //      while steering
-                              // 156: no units' health quarter
-                              // 157: reclaim's time in ticks, its take a tick and the armies'
-                              //      reclaimed totals in floats
-                              // 158: projectiles' velocity scale (Moho's mCurImpactValue)
-                              // 160: a falling aircraft's body orientation, apart from its own
-                              // 161: the orders' formations
+constexpr u32 kVersion =
+    162; // 2: entities' wanted loops (M216b);
+         // 162: Waitable multi-waiter list, Platoon per-squad target priorities;
+         // 3: emitter overrides (M214d);
+         // 4: jammers' fake blips (M215e); 5: intel handles (M215g);
+         // 6: weapons' lead physics;
+         // 7: unit cap costs, the army's cap exemption, build cap waits;
+         // 8: the scripts' consumption flag; 9: winged attack runs;
+         // 10: weapons' AutoInitiateAttackCommand;
+         // 11: NeedUnpack, orders' begun flag;
+         // 12: guards' fights and the GuardReturnRadius leash;
+         // 13: weapons' and aim controllers' YawOnlyOnTarget;
+         // 14: units' lifebars;
+         // 15: weapons' ground attacks (AttackGroundTries);
+         // 16: units' LayerChangeOffsetHeight;
+         // 17: hull facing (SlavedToBody, AttackAngle);
+         // 18: no engine veterancy XP;
+         // 19: platoons' unique names and DisbandOnIdle,
+         //     collision detectors' bone states;
+         // 20: aim spots (target points), BelowWaterTargetsOnly;
+         // 21: units' footprints (footprint classes);
+         // 22: launch rules (MuzzleVelocityRandom,
+         //     UseFiringSolutionInsteadOfAimBone, StraightDownOrdinance);
+         // 23: the occupation grid's occupants;
+         // 24: projectiles' flight (LeadTarget, zig-zag state,
+         //     the lost-target aim latch);
+         // 25: units' creation ticks (build templates' order);
+         // 26: Moho pathing (the switch, navigators' path state,
+         //     army path queues, path maps' dirty bits);
+         // 27: idle aircraft landing (AutoLandTime, the landing);
+         // 28: hovering aircraft's circling;
+         // 29: mobile units in the way (moved last tick, path owners);
+         // 30: formation orders' slots (formation layers);
+         // 31: jammers' fakes known fake (latched);
+         // 32: factory builds' counts (IncreaseBuildCountInQueue);
+         // 33: callbacks' Args as Lua data;
+         // 34: patrol legs' start;
+         // 35: reclaims' ticks before their first share;
+         // 36: silos' preset blocks (GiveNukeSiloAmmo(blocks, true));
+         // 37: builders' arm on target, and orders waiting for it;
+         // 38: builds' cleared sites, props being cleared and rebuilt wrecks;
+         // 39-42: unpublished PR snapshot formats;
+         // 43: combined batch format: player command ids, formation Move
+         //     flags, repairing assists, builder tracking and facing, aircraft
+         //     lift, velocity and spin, motion-scaled animators, prop fall and
+         //     bounds, raised platforms, alt footprints, ground stance,
+         //     pending factory assists and sacrifice waits;
+         // 44: the order given to build callbacks;
+         // 45: weapons' PrefersPrimaryWeaponTarget, StopOnPrimaryWeaponBusy;
+         // 46: entities' texture scrollers;
+         // 47: the heightfield's flattenings (FlattenMapRect);
+         // 48: units' Elevation, hover lean and wobble;
+         // 49: aircraft's blueprint Elevation, for RevertElevation;
+         // 50: FormAttack orders and their slots;
+         // 51: collision cells' link order (Moho's rect queries);
+         // 52: the economy's grants (Moho's ProcessArmyEconomy);
+         // 53: units' grants and ResourceConsumed (the request pipeline);
+         // 54: mobile builds' prepared tick;
+         // 55: experimental aircraft made on the ground;
+         // 56: aim controllers with no arc to their target
+         // 57: units' order a Warp aborted
+         // 58: armies' command sources and the cheats option
+         // 59: path navigators' last repath tick
+         // 60: no CommonArmy economy pool
+         // 61: attack orders' target points;
+         // 62: slaved bones' turn toward their master and max rate;
+         // 63: the silo a unit's Guard helps;
+         // 64: navigators' move ended in the last motion step;
+         // 65: every attack order engages in reach;
+         // 66: armies' resource banks; units' held storage;
+         // 67: projectiles' waiting impact and lifetime end tick;
+         // 68: entities' pending and last transforms; no units' tick position;
+         // 69: the deletion queue; units' kill cleanup due;
+         // 70: the entity walk's order, entities' parked state and last step;
+         //     no collision beam list
+         // 71: which of each army's fakes it sensed at its last recon tick
+         // 72: the beat count and a single step due; no resumed pause serial
+         // 73: no units' crash landing latch
+         // 74: projectiles an engine weapon fired
+         // 75: units' NaturalProducer
+         // 76: no team share option, share banks or resources' overflow
+         // 77: units' last banked production and reclaim for GetEconData
+         // 78: stats triggers' category blueprints
+         // 79: armies' reclaim totals and pending production
+         // 80: whole-tick requests' grants; economy events' ticks left
+         // 81: units' consumption requests' grants and spending
+         // 82: armies' stores and storage as floats
+         // 83: a navigator's spline gear (backing up, Moho's PPS_4-PPS_7)
+         // 84: a unit's MaxSteerForce; a navigator's Moho spline
+         // 85: Moho's entity ids: the registry's id pools
+         // 86: no units' damage shares
+         // 87: a unit's shore crossing (LayerTransitionDuration)
+         // 88: a weapon's NeedPrep
+         // 89: a unit's terrain type (CurrentTerrainType)
+         // 90: a weapon's and its aim controller's AimsStraightOnDisable
+         // 91: a weapon's ReTargetOnMiss: its misses, cooldown, given-up
+         //     targets and held target; a shot's listening weapon
+         // 92: a builder's last seen build fraction (OnBuildProgress)
+         // 93: a projectile's terrain bounces
+         // 94: a projectile's detonate heights set apart from its
+         //     blueprint's, and no burst arming
+         // 95: no entities a projectile was turned away from (it asks
+         //     again every tick)
+         // 96: units' lean into a dive (Moho's CalcRollHack)
+         // 97: aim controllers' reset pose in ticks; weapons' aim reset ticks
+         // 98: a unit's motion state and its fall's tumble, not the
+         //     invented crash's fields
+         // 99: the sim console's variables (NoDamage, AI_RunOpponentAI)
+         // 100: no projectile collision switch apart from its surface and
+         //      entity ones (SetCollision sets both)
+         // 101: brains' BuildStructure reservations
+         // 102: entity ids as keys with their generation; the id pools'
+         //      released serials, those still held, and generations
+         // 103: a patrol leg's task runs and whether it has set out
+         // 104: weapons' Turreted and aim bone; WeaponTerrainBlockageTest
+         // 105: entities' GetPosition tables
+         // 106: a hull's rock: its recoil impulse and tilt, roll damping
+         //      and stability (Unit:RecoilImpulse)
+         // 107: armies' showScore (SetArmyShowScore)
+         // 108: units' motion target (CUnitMotion's mTargetPosition) and
+         //      CalcMoveCommon result; a braking spline's PPS_1 nodes
+         // 109: units' pose locals (each bone's local transform and
+         //      model-space flag)
+         // 110: the sim random's spare FRandGaussian draw
+         // 111: guards' wait before the task they hand out, and
+         //      an engineer's walk up to the factory it guards
+         // 112: the place an engineer walking up to the factory it
+         //      guards reserved
+         // 113: projectiles lose their impacted flag (a shot its
+         //      OnImpact spares flies on)
+         // 114: captures counted in ticks, their mass rate, and a
+         //      unit's count of captors (Moho's CaptorCount)
+         // 115: projectiles' shooters as units, and the target each
+         //      weapon's unit was last listed a shooter of
+         // 116: weapons' and projectiles' IgnoresAlly
+         // 117: an AssistMove's phase (Moho's CUnitAssistMoveTask)
+         // 118: the attack order whose task runs (a unit's attacker
+         //      stops as it ends)
+         // 119: a mobile build's tries at a site units stand on, and
+         //      units' walks off one (step_aside)
+         // 120: a reclaim's wait for its Processing tick
+         // 121: a mobile build's range and turn, looked at once
+         // 122: factory-issued orders, a factory move's settled goal
+         // 123: path navigators' PathFinding and ProblemGettingToGoal
+         // 124: a transport's load till its first tick, and the units
+         //      of its pickup that have called it
+         // 125: a unit's deck and the units it may stand on
+         // 126: an aircraft's goal on the land layer, settled and reserved
+         // 127: an attack's back-off wait and its target's point at its
+         //      last goal; a navigator's goal of cells
+         // 129: where a build arm's reference bone stood in the last pose
+         // 130: fliers' inertia tensors; their angular momentum
+         //      with their mass, as SPhysBody's
+         // 131: an order's place in its queue (Moho's mIndex)
+         // 132: an animator's playhead in seconds, and its signal
+         // 133: an order's walk to its moved target, ended at its
+         //      next step
+         // 134: a guard's unit unfinished as the guard began;
+         //      a repair's inherited enhancement; a guard's silo help
+         // 135: the sim's order ids from a pool (CCommandDB);
+         //      orders' serials
+         // 136: a unit's velocity a tick; TurnRate, TurnFacingRate in degrees
+         // 137: a mobile build's Building state, kept as its site moves
+         // 138: the players' orders not yet deleted; no lost work's beat
+         // 139: weapons' IgnoreIfDisabled
+         // 140: units' per-unit painted-intel cache
+         // 141: animators' overwrite and disable-on-signal modes
+         // 142: aircraft's GroundCollisionOffset
+         // 144: path finders' goal edge fit; armies' pathcaps
+         // 145: which of an aim controller's turns came first, its dead
+         //      or gone target
+         // 147: aim controllers' muzzle facing in the last pose and whose
+         //      target they have; the direction weapons aim in
+         // 149: the units' orders list (stage B) and their staged threads
+         // 151: silos' build stage, segments and segment cost
+         // 152: rotators' and sliders' signals, in Moho's units; sliders'
+         //      acceleration and deceleration
+         // 154: navigators' Thinking or Steering, and a goal set again
+         //      while steering
+         // 156: no units' health quarter
+         // 157: reclaim's time in ticks, its take a tick and the armies'
+         //      reclaimed totals in floats
+         // 158: projectiles' velocity scale (Moho's mCurImpactValue)
+         // 160: a falling aircraft's body orientation, apart from its own
+         // 161: the orders' formations
 
 
 // Past any game's ids (entities_ is indexed by id: a late game's runs to a
@@ -742,6 +744,7 @@ void StateIO::save(StateWriter& w, const SimState& sim) {
     // placement_rules_: a cache; s_sim_generation_: the process's;
     // destroying_, target_world_epoch_, proj_world_epoch_, intel_world_epoch_,
     // order_work_epoch_, repair_epoch_, occupancy_epoch_, unit_step_world_epoch_,
+    // prop_world_epoch_, platform_world_epoch_,
     // terrain_epoch_, shield_entities_, shield_entities_dirty_, raised_platform_boxes_,
     // raised_platform_cells_,
     // raised_platform_grid_w_, raised_platform_grid_h_, raised_platform_cached_count_,
