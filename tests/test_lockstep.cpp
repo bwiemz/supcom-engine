@@ -1377,3 +1377,27 @@ TEST_CASE("Fixed-speed lockstep session ignores remote speed change messages (2.
     CHECK(sa.speed() == 0);
     CHECK(sa.take_speed_changes().empty());
 }
+
+TEST_CASE("Wave E: LockstepSession trims old checksum history to bounded window", "[lockstep]") {
+    LuaGuard ga, gb;
+    SimState a(ga.L, nullptr);
+    SimState b(gb.L, nullptr);
+    LoopbackHub hub;
+    LoopbackTransport ta(hub, hub.add_endpoint());
+    LoopbackTransport tb(hub, hub.add_endpoint());
+    LockstepSession sa(a, ta, 0, {0, 1});
+    LockstepSession sb(b, tb, 1, {0, 1});
+
+    for (osc::u32 r = 0; r < 220; ++r) {
+        sa.send_frame();
+        sb.send_frame();
+        sa.receive_and_advance();
+        sb.receive_and_advance();
+    }
+    REQUIRE(a.beat_count() == 220);
+    CHECK_FALSE(sa.desynced());
+    CHECK_FALSE(sb.desynced());
+    // History stays bounded near kKeepChecksumBeats instead of growing forever.
+    CHECK(sa.checksum_history_size() <= 2 * (LockstepSession::kKeepChecksumBeats + 4));
+    CHECK(sb.checksum_history_size() <= 2 * (LockstepSession::kKeepChecksumBeats + 4));
+}

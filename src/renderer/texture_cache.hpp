@@ -6,11 +6,14 @@
 #include <vulkan/vulkan.h>
 
 #include <array>
+#include <condition_variable>
 #include <cstddef>
-#include <future>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -35,6 +38,15 @@ struct GPUTexture {
 /// Each texture gets its own VkDescriptorSet (combined image sampler).
 class TextureCache {
 public:
+    /// Bounded async VFS reader pool size and per-frame GPU upload cap.
+    static constexpr u32 kAsyncWorkerCount = 4;
+    static constexpr u32 kFrameUploadBudget = 16;
+
+    TextureCache() = default;
+    ~TextureCache();
+    TextureCache(const TextureCache&) = delete;
+    TextureCache& operator=(const TextureCache&) = delete;
+
     void init(VkDevice device, VmaAllocator allocator, GpuUploads& uploads,
               VkDescriptorSetLayout ds_layout, VkSampler sampler, vfs::VirtualFileSystem* vfs,
               VkSampler external_sampler = VK_NULL_HANDLE);
@@ -59,8 +71,13 @@ public:
     /// Always synchronous (data already in memory).
     const GPUTexture* get_raw(const std::string& key, const std::vector<char>& raw_dds);
 
-    /// Call once per frame from the render loop.
-    void flush_uploads();
+    /// Call once per frame from the render loop. When `max_uploads > 0`, caps the
+    /// number of completed textures uploaded in one call to avoid frame hitches;
+    /// 0 uploads all completed loads immediately.
+    void flush_uploads(u32 max_uploads = 0);
+
+    /// Number of active async reader worker threads (bounded by kAsyncWorkerCount).
+    size_t worker_count() const { return workers_.size(); }
 
     /// Textures requested but not yet loaded.
     std::size_t loading() const { return pending_.size(); }
@@ -132,15 +149,25 @@ private:
 
     const GPUTexture* finalize_load(const std::string& path,
                                     const std::vector<char>& file_data);
+    void ensure_workers();
+    void stop_workers();
+    void worker_loop();
 
     std::unordered_map<std::string, std::unique_ptr<GPUTexture>> cache_;
     std::unordered_set<std::string> failed_;
 
-    struct AsyncLoad {
+    struct CompletedLoad {
         std::string path;
-        std::future<std::optional<std::vector<char>>> future;
+        std::optional<std::vector<char>> data;
     };
-    std::vector<AsyncLoad> async_loads_;
+    mutable std::mutex async_mu_;
+    mutable std::condition_variable queue_cv_;
+    mutable std::condition_variable done_cv_;
+    std::deque<std::string> read_queue_;
+    std::deque<CompletedLoad> completed_loads_;
+    size_t in_flight_reads_ = 0;
+    bool stop_workers_ = false;
+    std::vector<std::thread> workers_;
     std::unordered_set<std::string> pending_;
 
     std::unordered_map<std::string, AllocatedImage> cubes_;

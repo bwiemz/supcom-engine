@@ -106,9 +106,69 @@ std::vector<u8> build_wav(const WaveInfo& info, const std::vector<u8>& raw) {
 }
 
 WaveStream::WaveStream(std::vector<u8> header, const fs::path& file, u64 offset, u64 length)
-    : header_(std::move(header)), file_(file, std::ios::binary), offset_(offset), length_(length) {}
+    : header_(std::move(header)), file_(file, std::ios::binary), offset_(offset), length_(length),
+      ok_(file_.is_open()) {
+    if (ok_ && length_ > 0) {
+        ring_.resize(kRingSize);
+        reader_ = std::thread(&WaveStream::reader_loop, this);
+    }
+}
+
+WaveStream::~WaveStream() {
+    {
+        const std::lock_guard lock(mu_);
+        stop_ = true;
+    }
+    cv_reader_.notify_all();
+    cv_consumer_.notify_all();
+    if (reader_.joinable()) reader_.join();
+}
+
+void WaveStream::reader_loop() {
+    std::vector<u8> chunk(kReadChunk);
+    std::unique_lock lock(mu_);
+    while (!stop_) {
+        cv_reader_.wait(lock, [&] {
+            return stop_ || (!eof_ && read_at_ < length_ && kRingSize - ring_size_ >= kReadChunk);
+        });
+        if (stop_) break;
+
+        const u64 target = read_at_;
+        const size_t space = kRingSize - ring_size_;
+        const size_t want =
+            static_cast<size_t>(std::min<u64>({space, kReadChunk, length_ - target}));
+        if (want == 0) continue;
+
+        lock.unlock();
+        file_.clear();
+        file_.seekg(static_cast<std::streamoff>(offset_ + target));
+        file_.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(want));
+        const auto got = static_cast<size_t>(std::max<std::streamsize>(0, file_.gcount()));
+        lock.lock();
+
+        if (stop_) break;
+        // A seek moved the cursor while we were reading from disk: discard stale chunk.
+        if (read_at_ != target) continue;
+
+        if (got > 0) {
+            const size_t tail = (ring_head_ + ring_size_) % kRingSize;
+            const size_t first = std::min(got, kRingSize - tail);
+            std::copy_n(chunk.data(), first, ring_.data() + tail);
+            if (got > first) {
+                std::copy_n(chunk.data() + first, got - first, ring_.data());
+            }
+            ring_size_ += got;
+            read_at_ += got;
+        }
+        if (got < want || read_at_ >= length_) {
+            eof_ = true;
+        }
+        cv_consumer_.notify_all();
+    }
+}
 
 size_t WaveStream::read(void* out, size_t bytes) {
+    if (!ok_) return 0;
     auto* dst = static_cast<u8*>(out);
     size_t done = 0;
     while (done < bytes && pos_ < size()) {
@@ -120,14 +180,47 @@ size_t WaveStream::read(void* out, size_t bytes) {
             continue;
         }
         const u64 at = pos_ - header_.size();
-        const auto n = static_cast<size_t>(std::min<u64>(bytes - done, length_ - at));
-        file_.clear();
-        file_.seekg(static_cast<std::streamoff>(offset_ + at));
-        file_.read(reinterpret_cast<char*>(dst + done), static_cast<std::streamsize>(n));
-        const auto got = static_cast<size_t>(std::max<std::streamsize>(0, file_.gcount()));
-        done += got;
-        pos_ += got;
-        if (got < n) break; // the file ended early
+        const size_t need = static_cast<size_t>(std::min<u64>(bytes - done, length_ - at));
+        if (need == 0) break;
+
+        std::unique_lock lock(mu_);
+        // If the cursor is outside [buf_start_, buf_start_ + ring_size_), reset ring for reader.
+        if (at < buf_start_ || at > buf_start_ + ring_size_) {
+            ring_head_ = 0;
+            ring_size_ = 0;
+            buf_start_ = at;
+            read_at_ = at;
+            eof_ = false;
+            cv_reader_.notify_one();
+        } else if (at > buf_start_) {
+            const auto skip = static_cast<size_t>(at - buf_start_);
+            ring_head_ = (ring_head_ + skip) % kRingSize;
+            ring_size_ -= skip;
+            buf_start_ = at;
+            if (kRingSize - ring_size_ >= kReadChunk && !eof_) {
+                cv_reader_.notify_one();
+            }
+        }
+        if (ring_size_ == 0 && !eof_) {
+            cv_reader_.notify_one();
+            cv_consumer_.wait(lock, [&] { return stop_ || ring_size_ > 0 || eof_; });
+        }
+        if (ring_size_ == 0) break;
+
+        const size_t take = std::min(need, ring_size_);
+        const size_t first = std::min(take, kRingSize - ring_head_);
+        std::copy_n(ring_.data() + ring_head_, first, dst + done);
+        if (take > first) {
+            std::copy_n(ring_.data(), take - first, dst + done + first);
+        }
+        ring_head_ = (ring_head_ + take) % kRingSize;
+        ring_size_ -= take;
+        buf_start_ += take;
+        done += take;
+        pos_ += take;
+        if (kRingSize - ring_size_ >= kReadChunk && !eof_) {
+            cv_reader_.notify_one();
+        }
     }
     return done;
 }
@@ -138,6 +231,17 @@ void WaveStream::seek(i64 offset, Origin origin) {
     if (origin == Origin::Current) to = static_cast<i64>(pos_) + offset;
     else if (origin == Origin::End) to = end - (offset < 0 ? -offset : offset);
     pos_ = static_cast<u64>(std::clamp<i64>(to, 0, end));
+    if (!ok_ || length_ == 0) return;
+    const u64 sample_at = pos_ > header_.size() ? pos_ - header_.size() : 0;
+    const std::lock_guard lock(mu_);
+    if (sample_at < buf_start_ || sample_at > buf_start_ + ring_size_) {
+        ring_head_ = 0;
+        ring_size_ = 0;
+        buf_start_ = sample_at;
+        read_at_ = sample_at;
+        eof_ = false;
+        cv_reader_.notify_one();
+    }
 }
 
 } // namespace osc::audio

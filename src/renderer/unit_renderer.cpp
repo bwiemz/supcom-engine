@@ -1130,45 +1130,63 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
                     entry.last_drawn_scale = mesh_scale;
                 }
 
-                MeshInstance inst{};
-                const f32 sx = entity.scale_x * mesh_scale;
-                const f32 sy = entity.scale_y * mesh_scale;
-                const f32 sz = entity.scale_z * mesh_scale;
-                build_model_matrix(inst.model, pos, entity.orientation, sx, sy, sz);
-                const bool wreck = entity.is_wreckage || gpu->wreckage;
-                if (wreck) {
-                    inst.r = -1.0f;
-                    inst.g = 0.0f;
-                    inst.b = 0.0f;
-                } else {
-                    inst.r = 1.0f;
-                    inst.g = -1.0f;
-                    inst.b = 1.0f;
-                }
-                inst.a = 1.0f;
                 const bool valid_army =
                     entity.army >= 0 && static_cast<size_t>(entity.army) < army_lut_.size();
-                inst.color_lookup = valid_army
-                                        ? army_lut_[static_cast<size_t>(entity.army)].color_lookup
-                                        : default_color_lookup;
+                const f32 color_lookup =
+                    valid_army ? army_lut_[static_cast<size_t>(entity.army)].color_lookup
+                               : default_color_lookup;
                 const u32 birth =
                     lod_metric ? 0 : (entry.birth_tick != kUnborn ? entry.birth_tick : now);
-                inst.shader_time = std::fmod(static_cast<f32>(birth), kShaderTimeWrap);
-                if (mesh_parameter(gpu->technique) == MeshParameter::FractionHealth) {
-                    inst.parameter =
-                        entity.max_health > 0.0f ? entity.health / entity.max_health : 1.0f;
-                } else {
-                    inst.parameter = entity.fraction_complete;
-                }
-                if (gpu->scrolling) {
-                    const sim::Scroll scroll = view.scroll(entity);
-                    inst.scroll_u = scroll.u;
-                    inst.scroll_v = scroll.v;
-                }
+                const bool cacheable = !gpu->scrolling;
 
                 const u8 bucket = static_cast<u8>(is_blended_technique(gpu->technique) ? 2 : 0);
                 GroupData& gd = get_or_add_group(bucket, gpu, entity.id);
-                gd.instances.push_back(inst);
+                if (cacheable && entry.cached_valid && entry.cached_gpu == gpu &&
+                    entry.cached_scale == mesh_scale && entry.cached_color_lookup == color_lookup &&
+                    entry.cached_birth == birth) {
+                    gd.instances.push_back(entry.cached_inst);
+                    ++static_prop_inst_hits_;
+                } else {
+                    MeshInstance inst{};
+                    const f32 sx = entity.scale_x * mesh_scale;
+                    const f32 sy = entity.scale_y * mesh_scale;
+                    const f32 sz = entity.scale_z * mesh_scale;
+                    build_model_matrix(inst.model, pos, entity.orientation, sx, sy, sz);
+                    const bool wreck = entity.is_wreckage || gpu->wreckage;
+                    if (wreck) {
+                        inst.r = -1.0f;
+                        inst.g = 0.0f;
+                        inst.b = 0.0f;
+                    } else {
+                        inst.r = 1.0f;
+                        inst.g = -1.0f;
+                        inst.b = 1.0f;
+                    }
+                    inst.a = 1.0f;
+                    inst.color_lookup = color_lookup;
+                    inst.shader_time = std::fmod(static_cast<f32>(birth), kShaderTimeWrap);
+                    if (mesh_parameter(gpu->technique) == MeshParameter::FractionHealth) {
+                        inst.parameter =
+                            entity.max_health > 0.0f ? entity.health / entity.max_health : 1.0f;
+                    } else {
+                        inst.parameter = entity.fraction_complete;
+                    }
+                    if (gpu->scrolling) {
+                        const sim::Scroll scroll = view.scroll(entity);
+                        inst.scroll_u = scroll.u;
+                        inst.scroll_v = scroll.v;
+                    }
+                    if (cacheable) {
+                        entry.cached_inst = inst;
+                        entry.cached_gpu = gpu;
+                        entry.cached_scale = mesh_scale;
+                        entry.cached_color_lookup = color_lookup;
+                        entry.cached_birth = birth;
+                        entry.cached_valid = true;
+                    }
+                    gd.instances.push_back(inst);
+                    ++static_prop_inst_misses_;
+                }
 
                 if (entity.bone_count > 0) {
                     u32 bc = entity.bone_count;

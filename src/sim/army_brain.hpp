@@ -468,6 +468,19 @@ public:
     bool is_build_restricted(std::string blueprint_id) const;
     const std::set<std::string>& restricted_blueprints() const { return restricted_blueprints_; }
 
+    /// Free disbanded/destroyed platoons at end of tick after releasing their Lua handles.
+    template <typename ReleaseFn> void collect_garbage_platoons(ReleaseFn&& release) {
+        if (destroyed_platoons_ == 0) return;
+        std::erase_if(platoons_, [&](const std::unique_ptr<Platoon>& p) {
+            if (!p || p->destroyed()) {
+                if (p) release(*p);
+                return true;
+            }
+            return false;
+        });
+        destroyed_platoons_ = 0;
+    }
+
     // --- Color ---
     void set_color(u8 r, u8 g, u8 b) {
         color_r_ = r; color_g_ = g; color_b_ = b;
@@ -580,6 +593,7 @@ private:
     std::vector<Platoon*> live_platoons_;  // transient live platoons in creation order
     std::vector<Platoon*> named_platoons_; // transient live uniquely-named platoons
     Platoon* army_pool_ = nullptr;         // transient cached live "ArmyPool"
+    u32 destroyed_platoons_ = 0;           // transient count awaiting end-of-tick GC
     u32 next_platoon_id_ = 1;
     std::vector<StatTrigger> stat_triggers_;
     path::PathQueue path_queue_;

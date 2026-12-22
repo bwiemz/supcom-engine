@@ -1706,6 +1706,7 @@ ArmyBrain& SimState::add_army(const std::string& name,
     brain->bind_alliance_epochs(&alliance_epoch_, &target_world_epoch_, &proj_world_epoch_,
                                 &intel_world_epoch_);
     armies_.push_back(std::move(brain));
+    entity_registry_.set_active_recon_armies(static_cast<u32>(armies_.size()));
     generate_army_start(*armies_.back());
     return *armies_.back();
 }
@@ -3564,6 +3565,22 @@ void SimState::end_beat(bool ticked) {
             }
             release_script_handle(e);
         });
+        for (auto& army : armies_) {
+            army->collect_garbage_platoons([this](Platoon& p) {
+                const int ref = p.lua_table_ref();
+                if (L_ && ref >= 0) {
+                    lua_rawgeti(L_, LUA_REGISTRYINDEX, ref);
+                    if (lua_istable(L_, -1)) {
+                        lua_pushstring(L_, "_c_object");
+                        lua_pushlightuserdata(L_, nullptr);
+                        lua_rawset(L_, -3);
+                    }
+                    lua_pop(L_, 1);
+                    luaL_unref(L_, LUA_REGISTRYINDEX, ref);
+                }
+                p.set_lua_table_ref(LUA_NOREF);
+            });
+        }
     }
 
     if (beat_observer_) {
