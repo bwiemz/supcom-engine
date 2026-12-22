@@ -1,5 +1,5 @@
 // A builder killed or destroyed at its work, as Moho's Unit::Kill (ClearCommandQueue) and ~Unit
-// delete its tasks.
+// delete its tasks, and one whose script takes its order away as it hears of it.
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -77,6 +77,8 @@ struct World {
                  " 'REPAIR'}, Defense = {MaxHealth = 100}, SizeX = 0.6, SizeY = 0.5, SizeZ = 0.6,"
                  " Footprint = {SizeX = 1, SizeZ = 1},"
                  " Economy = {BuildRate = 10, MaxBuildDistance = 5, BuildableCategory = {'pgen'}},"
+                 " Enhancements = {Gun = {BuildTime = 5, BuildCostMass = 1, BuildCostEnergy = 1,"
+                 "  Slot = 'LCH'}},"
                  " Physics = {MotionType = 'RULEUMT_Land', MaxSpeed = 2, MaxAcceleration = 2,"
                  "  MaxBrake = 2, TurnRate = 180, TurnRadius = 0}}",
                  "{BlueprintId = 'pgen', Categories = {'STRUCTURE'}, Defense = {MaxHealth = 100},"
@@ -540,4 +542,92 @@ TEST_CASE("A build order taken away before it comes up fails nothing", "[build]"
     w.until("it sets out", [&] { return a.is_moving(); });
     w.run("IssueClearCommands({a})");
     CHECK(w.heard().empty());
+}
+
+namespace {
+
+/// What an engineer at (20, 20) is ordered to do, and the script that hears of it.
+struct ScriptedWork {
+    const char* hears;
+    CommandType type;
+};
+
+/// Gives `a` the work: a damaged neutral building or a tree within its reach, or its enhancement.
+void give(World& w, Unit& a, CommandType type) {
+    if (type == CommandType::Reclaim) {
+        w.order(a, type, w.tree(24.0f, 20.0f), {24.0f, 10.0f, 20.0f});
+    } else if (type == CommandType::Repair) {
+        w.sim.get_army(0)->set_alliance(1, osc::sim::Alliance::Neutral);
+        w.sim.get_army(1)->set_alliance(0, osc::sim::Alliance::Neutral);
+        Unit& hurt = w.make("b", "pgen", 2, 24.0f, 20.0f);
+        hurt.set_health(hurt.max_health() * 0.5f);
+        w.order(a, type, hurt);
+    } else {
+        w.order(a, type, "Gun", 0.0f, 0.0f);
+    }
+}
+
+} // namespace
+
+TEST_CASE("A script may clear its unit's orders, or give it others, as it hears of the work an "
+          "order does",
+          "[build][reclaim][enhance][orders]") {
+    World w;
+    const auto work = GENERATE(ScriptedWork{"OnStartBuild", CommandType::Repair},
+                               ScriptedWork{"OnStartReclaim", CommandType::Reclaim},
+                               ScriptedWork{"OnStopReclaim", CommandType::Reclaim},
+                               ScriptedWork{"OnWorkBegin", CommandType::Enhance},
+                               ScriptedWork{"OnWorkEnd", CommandType::Enhance});
+    const bool gives_another = GENERATE(false, true);
+    CAPTURE(work.hears, gives_another);
+    w.run("calls = 0\n"
+          "function Plain:GetReclaimCosts(target) return 1, 0, 30 end\n" // done within the test
+          "function Plain:" +
+          std::string(work.hears) +
+          "()\n"
+          "  calls = calls + 1\n"
+          "  IssueClearCommands({self})\n" +
+          (gives_another ? "  IssueMove({self}, {60, 10, 60})\n" : "") + "end");
+    const auto calls = [&] {
+        lua_getglobal(w.state.raw(), "calls");
+        const auto n = static_cast<int>(lua_tonumber(w.state.raw(), -1));
+        lua_pop(w.state.raw(), 1);
+        return n;
+    };
+    Unit& a = w.make("a", "builder", 1, 20.5f, 20.5f);
+    a.add_command_cap("RULEUCC_Move");
+    give(w, a, work.type);
+
+    tick_until([&] { w.sim.tick(); }, "the script hears of the work", 400,
+               [&] { return calls() > 0; });
+    for (int t = 0; t < 5; ++t) w.sim.tick();
+    // Heard once: the order went, and no other in its place
+    CHECK(calls() == 1);
+    CHECK_FALSE(a.is_enhancing());
+    CHECK_FALSE(a.is_reclaiming());
+    if (gives_another) {
+        REQUIRE(a.command_queue().size() == 1);
+        CHECK(a.command_queue().front().type == CommandType::Move);
+        CHECK(a.is_moving());
+    } else {
+        CHECK(a.command_queue().empty());
+    }
+}
+
+TEST_CASE("A script that gives its unit the same work each time it begins doesn't hold the tick up",
+          "[build][orders]") {
+    World w;
+    w.run("calls = 0\n"
+          "function Plain:OnStopBuild() end\n" // (not in `heard`, which would grow without end)
+          "function Plain:OnStartBuild(target)\n"
+          "  calls = calls + 1\n"
+          "  IssueClearCommands({self})\n"
+          "  IssueRepair({self}, target)\n"
+          "end");
+    Unit& a = w.make("a", "builder", 1, 20.5f, 20.5f);
+    a.add_command_cap("RULEUCC_Repair");
+    give(w, a, CommandType::Repair);
+    for (int t = 0; t < 40; ++t) w.sim.tick(); // returns: that is the test
+    w.run("assert(calls > 0)");
+    CHECK(a.command_queue().size() == 1);
 }

@@ -2881,36 +2881,22 @@ static std::vector<std::string> buildable_category_strings(lua_State* L,
     return out;
 }
 
-/// Push the category of what a selection can build: per unit the union of
-/// its BuildableCategory entries (each "A B" meaning A and B), across the
-/// selection the intersection -- the options every selected unit has. A
-/// selection that builds nothing gets a category no unit is in.
 /// A unit's buildable categories, and what it may not build
 struct UnitBuildable {
     std::vector<std::string> lists;
     sim::CategoryExpr restriction;
+    bool operator==(const UnitBuildable&) const = default;
 };
 
 static sim::CategoryExpr union_of_blueprints(const std::set<std::string>& ids) {
-    std::vector<sim::CategoryExpr> level;
-    level.reserve(ids.size());
+    sim::CategoryExpr all;
     for (const auto& id : ids) {
-        level.push_back(sim::CategoryExpr::name(id));
+        auto one = sim::CategoryExpr::name(id);
+        all = all.empty() ? std::move(one)
+                          : sim::CategoryExpr::combine(sim::CategoryExpr::Op::Union, std::move(all),
+                                                       std::move(one));
     }
-    while (level.size() > 1) {
-        std::vector<sim::CategoryExpr> next;
-        next.reserve((level.size() + 1) / 2);
-        for (size_t i = 0; i < level.size(); i += 2) {
-            if (i + 1 < level.size()) {
-                next.push_back(sim::CategoryExpr::combine(
-                    sim::CategoryExpr::Op::Union, std::move(level[i]), std::move(level[i + 1])));
-            } else {
-                next.push_back(std::move(level[i]));
-            }
-        }
-        level = std::move(next);
-    }
-    return level.empty() ? sim::CategoryExpr{} : std::move(level.front());
+    return all;
 }
 
 /// Moho's GetUnitCommandData: the blueprint's buildable categories, within
@@ -2936,112 +2922,36 @@ unit_build_restriction(sim::SimState& sim, const sim::Unit& unit,
                                       it->second);
 }
 
-/// Pushes a compiled category as a description the combine helper builds
-/// back: {op = 'all'}, {op = 'name', name = ...} or {op = '+' | '*' | '-',
-/// l = ..., r = ...}
-static void push_category_description(lua_State* L, const sim::CategoryExpr& c, int depth = 0) {
-    lua_newtable(L);
-    const auto field = [L](const char* key, const char* value) {
-        lua_pushstring(L, key);
-        lua_pushstring(L, value);
-        lua_rawset(L, -3);
-    };
-    using Op = sim::CategoryExpr::Op;
-    switch (c.op()) {
-    case Op::All: field("op", "all"); return;
-    case Op::Name:
-        field("op", "name");
-        field("name", c.category_name().c_str());
-        return;
-    case Op::Union:
-    case Op::Intersection:
-    case Op::Difference:
-        if (c.operands().size() == 2 && depth < 64) {
-            field("op", c.op() == Op::Union ? "+" : c.op() == Op::Intersection ? "*" : "-");
-            lua_pushstring(L, "l");
-            push_category_description(L, c.operands()[0], depth + 1);
-            lua_rawset(L, -3);
-            lua_pushstring(L, "r");
-            push_category_description(L, c.operands()[1], depth + 1);
-            lua_rawset(L, -3);
-            return;
-        }
-        break;
-    case Op::None: break;
-    }
-    field("op", "none");
-}
-
+/// Push the category of what a selection can build: per unit the union of
+/// its BuildableCategory entries (each "A B" meaning A and B), less its build
+/// restriction; across the selection the intersection -- the options every
+/// selected unit has. A selection that builds nothing gets a category no unit
+/// is in.
 static void push_buildable_category(lua_State* L, const std::vector<UnitBuildable>& per_unit) {
-    // Each unit's lists joined, less its build restriction; then what the
-    // selection all can build
-    static const char* kCombine =
-        "local function build(d)\n"
-        "  if d.op == 'all' then return categories.ALLUNITS end\n"
-        "  if d.op == 'name' then return ParseEntityCategory(d.name) end\n"
-        "  if d.op == 'none' then return nil end\n"
-        "  local a, b = build(d.l), build(d.r)\n"
-        "  if d.op == '+' then\n"
-        "    if not a then return b elseif not b then return a end\n"
-        "    return a + b\n"
-        "  end\n"
-        "  if d.op == '*' then\n"
-        "    if not a or not b then return nil end\n"
-        "    return a * b\n"
-        "  end\n"
-        "  if not a then return nil elseif not b then return a end\n"
-        "  return a - b\n"
-        "end\n"
-        "return function(lists, restrictions)\n"
-        "  local result\n"
-        "  for i = 1, table.getn(lists) do\n"
-        "    local u\n"
-        "    for j = 1, table.getn(lists[i]) do\n"
-        "      local c = ParseEntityCategory(lists[i][j])\n"
-        "      if u then u = u + c else u = c end\n"
-        "    end\n"
-        "    if not u then return categories.OSC_BUILDS_NOTHING end\n"
-        "    local restricted = restrictions[i] and build(restrictions[i])\n"
-        "    if restricted then u = u - restricted end\n"
-        "    if result then result = result * u else result = u end\n"
-        "  end\n"
-        "  return result or categories.OSC_BUILDS_NOTHING\n"
-        "end\n";
-    lua_pushstring(L, "__osc_buildable_combine");
-    lua_rawget(L, LUA_REGISTRYINDEX);
-    if (!lua_isfunction(L, -1)) {
-        lua_pop(L, 1);
-        if (luaL_loadbuffer(L, kCombine, std::strlen(kCombine), "=buildable") != 0 ||
-            lua_pcall(L, 0, 1, 0) != 0) {
-            spdlog::warn("buildable category helper: {}", lua_tostring(L, -1));
-            lua_pop(L, 1);
-            lua_newtable(L);
-            return;
+    using sim::CategoryExpr;
+    CategoryExpr result;
+    for (auto unit = per_unit.begin(); unit != per_unit.end(); ++unit) {
+        if (unit->lists.empty()) { // it builds nothing, so nothing is common to all
+            result = {};
+            break;
         }
-        lua_pushstring(L, "__osc_buildable_combine");
-        lua_pushvalue(L, -2);
-        lua_rawset(L, LUA_REGISTRYINDEX);
+        // One like another takes nothing more away
+        if (std::find(per_unit.begin(), unit, *unit) != unit) continue;
+        CategoryExpr builds = parse_entity_category(L, unit->lists.front());
+        for (size_t i = 1; i < unit->lists.size(); ++i)
+            builds = CategoryExpr::combine(CategoryExpr::Op::Union, std::move(builds),
+                                           parse_entity_category(L, unit->lists[i]));
+        if (!unit->restriction.empty())
+            builds = CategoryExpr::combine(CategoryExpr::Op::Difference, std::move(builds),
+                                           unit->restriction);
+        result = unit == per_unit.begin()
+                     ? std::move(builds)
+                     : CategoryExpr::combine(CategoryExpr::Op::Intersection, std::move(result),
+                                             std::move(builds));
     }
-    lua_newtable(L);
-    for (size_t i = 0; i < per_unit.size(); ++i) {
-        lua_newtable(L);
-        for (size_t j = 0; j < per_unit[i].lists.size(); ++j) {
-            lua_pushstring(L, per_unit[i].lists[j].c_str());
-            lua_rawseti(L, -2, static_cast<int>(j + 1));
-        }
-        lua_rawseti(L, -2, static_cast<int>(i + 1));
-    }
-    lua_newtable(L);
-    for (size_t i = 0; i < per_unit.size(); ++i) {
-        if (per_unit[i].restriction.empty()) continue;
-        push_category_description(L, per_unit[i].restriction);
-        lua_rawseti(L, -2, static_cast<int>(i + 1));
-    }
-    if (lua_pcall(L, 2, 1, 0) != 0) {
-        spdlog::warn("buildable category: {}", lua_tostring(L, -1));
-        lua_pop(L, 1);
-        lua_newtable(L);
-    }
+    sim::push_category_userdata(L,
+                                result.empty() ? CategoryExpr::name("OSC_BUILDS_NOTHING") : result);
+    evict_cached_category_matcher(L, lua_topointer(L, -1));
 }
 
 static int l_GetUnitCommandData(lua_State* L) {

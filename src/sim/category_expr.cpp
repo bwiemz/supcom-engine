@@ -1,66 +1,72 @@
 #include "sim/category_expr.hpp"
+#include "sim/category_holds.hpp"
 
 extern "C" {
 #include <lua.h>
 }
 
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <iterator>
 #include <utility>
 
 namespace osc::sim {
 
 CategoryExpr CategoryExpr::all() {
     CategoryExpr e;
-    e.op_ = Op::All;
+    e.terms_.push_back({Op::All, 0, {}});
     return e;
 }
 
 CategoryExpr CategoryExpr::name(std::string category) {
     if (category == "ALLUNITS") return all();
+    const u32 id = CategoryIds::intern(category);
     CategoryExpr e;
-    e.op_ = Op::Name;
-    e.id_ = CategoryIds::intern(category);
-    e.name_ = std::move(category);
+    e.terms_.push_back({Op::Name, id, std::move(category)});
     return e;
 }
 
 CategoryExpr CategoryExpr::combine(Op op, CategoryExpr left, CategoryExpr right) {
+    if (!combines(op)) return {};
+    std::vector<Term>& terms = left.terms_;
+    if (terms.empty()) terms.emplace_back(); // an operand that matches nothing
+    if (right.terms_.empty()) terms.emplace_back();
+    else
+        terms.insert(terms.end(), std::make_move_iterator(right.terms_.begin()),
+                     std::make_move_iterator(right.terms_.end()));
+    terms.push_back({op, 0, {}});
+    return left;
+}
+
+std::optional<CategoryExpr> CategoryExpr::from_terms(std::vector<Term> terms) {
+    size_t operands = 0;
+    for (const Term& term : terms) {
+        if (!combines(term.op)) ++operands;
+        else if (operands < 2) return std::nullopt;
+        else --operands;
+    }
+    if (operands != 1) return std::nullopt;
     CategoryExpr e;
-    e.op_ = op;
-    e.operands_.push_back(std::move(left));
-    e.operands_.push_back(std::move(right));
+    if (terms.size() > 1 || terms.front().op != Op::None) e.terms_ = std::move(terms);
     return e;
 }
 
 bool CategoryExpr::matches(const std::unordered_set<std::string>& categories) const {
-    switch (op_) {
-    case Op::None: return false;
-    // ALLUNITS: anything but a projectile (whose set holds ALLPROJECTILES).
-    case Op::All: return categories.count("ALLPROJECTILES") == 0;
-    case Op::Name: return categories.count(name_) > 0;
-    case Op::Union: return operands_[0].matches(categories) || operands_[1].matches(categories);
-    case Op::Intersection:
-        return operands_[0].matches(categories) && operands_[1].matches(categories);
-    case Op::Difference:
-        return operands_[0].matches(categories) && !operands_[1].matches(categories);
-    }
-    return false;
+    return category_holds(terms_, [&](const Term& term) {
+        // ALLUNITS: anything but a projectile (whose set holds ALLPROJECTILES).
+        return term.op == Op::All ? categories.count("ALLPROJECTILES") == 0
+                                  : categories.count(term.name) > 0;
+    });
 }
 
 bool CategoryExpr::matches(const CategoryBits& categories) const {
     static const CategoryName kAllProjectiles{"ALLPROJECTILES"};
-    switch (op_) {
-    case Op::None: return false;
-    case Op::All: return !categories.test(kAllProjectiles.id);
-    case Op::Name: return categories.test(id_);
-    case Op::Union: return operands_[0].matches(categories) || operands_[1].matches(categories);
-    case Op::Intersection:
-        return operands_[0].matches(categories) && operands_[1].matches(categories);
-    case Op::Difference:
-        return operands_[0].matches(categories) && !operands_[1].matches(categories);
-    }
-    return false;
+    return category_holds(terms_, [&](const Term& term) {
+        return term.op == Op::All ? !categories.test(kAllProjectiles.id) : categories.test(term.id);
+    });
 }
 
 namespace {
@@ -103,58 +109,38 @@ namespace {
 
 void encode_expr_bytes(const CategoryExpr& expr, std::vector<u8>& out) {
     using Op = CategoryExpr::Op;
-    out.push_back(static_cast<u8>(expr.op()));
-    switch (expr.op()) {
-    case Op::None:
-    case Op::All: break;
-    case Op::Name: {
-        const std::string& name = expr.category_name();
-        const u16 len = static_cast<u16>(std::min<size_t>(name.size(), 65535u));
+    if (expr.empty()) out.push_back(static_cast<u8>(Op::None));
+    for (const CategoryExpr::Term& term : expr.terms()) {
+        out.push_back(static_cast<u8>(term.op));
+        if (term.op != Op::Name) continue;
+        const u16 len = static_cast<u16>(std::min<size_t>(term.name.size(), 65535u));
         out.push_back(static_cast<u8>(len & 0xFFu));
         out.push_back(static_cast<u8>((len >> 8u) & 0xFFu));
-        out.insert(out.end(), name.begin(), name.begin() + len);
-        break;
-    }
-    case Op::Union:
-    case Op::Intersection:
-    case Op::Difference: {
-        const auto& ops = expr.operands();
-        if (ops.size() >= 2) {
-            encode_expr_bytes(ops[0], out);
-            encode_expr_bytes(ops[1], out);
-        } else {
-            out.push_back(static_cast<u8>(Op::None));
-            out.push_back(static_cast<u8>(Op::None));
-        }
-        break;
-    }
+        out.insert(out.end(), term.name.begin(), term.name.begin() + len);
     }
 }
 
-CategoryExpr decode_expr_bytes(const u8* data, size_t size, size_t& pos, int depth) {
-    if (depth > 32 || pos >= size) return {};
-    const auto op = static_cast<CategoryExpr::Op>(data[pos++]);
-    switch (op) {
-    case CategoryExpr::Op::None: return {};
-    case CategoryExpr::Op::All: return CategoryExpr::all();
-    case CategoryExpr::Op::Name: {
-        if (pos + 2 > size) return {};
-        const u16 len = static_cast<u16>(data[pos] | (static_cast<u16>(data[pos + 1]) << 8u));
-        pos += 2;
-        if (pos + len > size) return {};
-        std::string name(reinterpret_cast<const char*>(data + pos), len);
-        pos += len;
-        return CategoryExpr::name(std::move(name));
+/// Nothing when the bytes are not an expression's.
+std::optional<CategoryExpr> decode_expr_bytes(const u8* data, size_t size) {
+    using Op = CategoryExpr::Op;
+    std::vector<CategoryExpr::Term> terms;
+    size_t pos = 0;
+    while (pos < size) {
+        CategoryExpr::Term term;
+        if (data[pos] > static_cast<u8>(Op::Difference)) return std::nullopt;
+        term.op = static_cast<Op>(data[pos++]);
+        if (term.op == Op::Name) {
+            if (size - pos < 2) return std::nullopt;
+            const u16 len = static_cast<u16>(data[pos] | (static_cast<u16>(data[pos + 1]) << 8u));
+            pos += 2;
+            if (size - pos < len) return std::nullopt;
+            term.name.assign(reinterpret_cast<const char*>(data + pos), len);
+            term.id = CategoryIds::intern(term.name);
+            pos += len;
+        }
+        terms.push_back(std::move(term));
     }
-    case CategoryExpr::Op::Union:
-    case CategoryExpr::Op::Intersection:
-    case CategoryExpr::Op::Difference: {
-        CategoryExpr left = decode_expr_bytes(data, size, pos, depth + 1);
-        CategoryExpr right = decode_expr_bytes(data, size, pos, depth + 1);
-        return CategoryExpr::combine(op, std::move(left), std::move(right));
-    }
-    }
-    return {};
+    return CategoryExpr::from_terms(std::move(terms));
 }
 
 } // namespace
@@ -174,8 +160,13 @@ const CategoryUserdataHeader* category_userdata_at(lua_State* L, int index) {
 }
 
 CategoryExpr decode_category_userdata(const CategoryUserdataHeader& hdr) {
-    size_t pos = 0;
-    return decode_expr_bytes(hdr.payload(), hdr.payload_size, pos, 0);
+    std::optional<CategoryExpr> expr = decode_expr_bytes(hdr.payload(), hdr.payload_size);
+    if (!expr) {
+        spdlog::error("[category] a category's {} bytes are damaged: it matches nothing",
+                      hdr.payload_size);
+        return {};
+    }
+    return std::move(*expr);
 }
 
 void push_category_userdata(lua_State* L, const CategoryExpr& expr) {

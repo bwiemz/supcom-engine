@@ -90,3 +90,25 @@ TEST_CASE("Malformed lobby data decodes to nil (M218a)", "[lobby][wire]") {
     }
     CHECK(lua_gettop(L) == top); // nothing left behind
 }
+
+TEST_CASE("Lobby data with a table key no table can hold decodes to nil", "[lobby][wire]") {
+    osc::lua::LuaState state;
+    lua_State* L = state.raw();
+    const int top = lua_gettop(L);
+    // A pair whose key is a quiet NaN, alone and inside another table
+    const std::vector<osc::u8> pair = {4, 0, 0, 0, 0, 0, 0, 0, 0xF8, 0x7F, 3, 1, 5};
+    std::vector<osc::u8> nested = {4, 1, 1, 0, 0, 0, 'k'};
+    nested.insert(nested.end(), pair.begin(), pair.end());
+    nested.push_back(5);
+    for (const auto& b : {pair, nested}) {
+        CHECK_FALSE(osc::lua::push_lobby_value(L, b)); // (and no Lua error: none here is protected)
+        CHECK(lua_isnil(L, -1));
+        lua_pop(L, 1);
+        CHECK(lua_gettop(L) == top);
+    }
+    // As a value it travels
+    const std::vector<osc::u8> value = {4, 1, 1, 0, 0, 0, 'k', 0, 0, 0, 0, 0, 0, 0, 0xF8, 0x7F, 5};
+    CHECK(osc::lua::push_lobby_value(L, value));
+    CHECK(lua_istable(L, -1));
+    lua_pop(L, 1);
+}

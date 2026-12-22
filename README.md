@@ -70,7 +70,7 @@ cd supcom-engine
 **Linux**
 
 ```bash
-cmake --preset linux-debug          # or linux-release, linux-asan (ASan+UBSan)
+cmake --preset linux-debug          # or linux-release, linux-asan (ASan+UBSan), linux-tsan (TSan)
 cmake --build build/linux-debug
 # -> build/linux-debug/opensupcom, build/linux-debug/tests/osc_tests
 ```
@@ -99,17 +99,25 @@ them on a `v*` tag):
 
 ```bash
 # Linux: an AppImage (runs on glibc 2.35+, e.g. Ubuntu 22.04, SteamOS) and a tarball
-cmake --preset linux-release -DOSC_BUILD_TESTS=OFF -DOSC_STATIC_RUNTIME=ON
+cmake --preset linux-release -DOSC_BUILD_TESTS=OFF -DOSC_STATIC_RUNTIME=ON -DOSC_LTO=ON
 cmake --build build/linux-release --target opensupcom
 tools/package/appimage.sh build/linux-release dist
 (cd build/linux-release && cpack -G TGZ -B ../../dist)
 tools/package/check_linux_package.sh dist   # MAX_GLIBC=<yours> on a newer distro
 
 # Windows: a zip with the game, its DLLs and the Visual C++ runtime
-cmake --preset default -DOSC_BUILD_TESTS=OFF
+cmake --preset default -DOSC_BUILD_TESTS=OFF -DOSC_LTO=ON
 cmake --build build --config Release --target opensupcom
 cd build && cpack -G ZIP -C Release -B ../dist
 ```
+
+### Build options
+
+- **`-DOSC_LTO=ON`**: Link-Time Optimization (LTO on GCC/MSVC, ThinLTO on Clang) for `Release`/`RelWithDebInfo`. Enabled in release packages; `osc_fdlibm` automatically opts out to preserve IEEE determinism.
+- **`-DOSC_PGO_GENERATE=<dir>` / `-DOSC_PGO_USE=<path>`**: Two-pass Profile-Guided Optimization (mutually exclusive). Train on a representative workload (e.g. `tools/bench.py`) and rebuild with `-DOSC_PGO_USE` pointing at the collected profiles.
+- **`-DOSC_MIMALLOC=ON`**: Links `mimalloc` as the allocator override for `opensupcom` when available on the system or in vcpkg.
+- **`linux-tsan` preset** (`-DOSC_SANITIZE=thread`): Builds with ThreadSanitizer to check for data races across worker threads, network threads, and async loaders.
+- **`linux-fuzz` preset** (`-DOSC_BUILD_FUZZERS=ON`, Clang): Builds libFuzzer harnesses under `fuzz/` (`fuzz_sca`, `fuzz_scm`, `fuzz_dds`, `fuzz_scmap`, `fuzz_sfd`, `fuzz_wire`, `fuzz_lobby_wire`, `fuzz_reliable_udp`) with ASan/UBSan coverage instrumentation.
 
 ### Dependencies (managed by vcpkg)
 

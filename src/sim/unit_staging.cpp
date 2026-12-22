@@ -319,7 +319,7 @@ OrderStep Unit::order_refuel(UnitCommand& cmd, SimContext& ctx) {
         }
         pad->detach_cargo({entity_id()}, registry, ctx.L, ctx.terrain);
         if (gone()) return OrderStep::Gone;
-        if (command_queue_.empty() || &command_queue_.front() != &cmd) return OrderStep::Next;
+        if (!still_heads(cmd, order_id)) return OrderStep::Next;
         cmd.dock_phase = DockPhase::Lift;
         cmd.dock_wait = 0;
         return OrderStep::Hold;

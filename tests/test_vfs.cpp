@@ -4,10 +4,15 @@
 #include "vfs/zip_mount.hpp"
 #include "support/temp_path.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
+#include <memory>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 using namespace osc::vfs;
@@ -182,4 +187,83 @@ TEST_CASE("ZipMount handles 512+ byte entry names and rejects oversized uncompre
     }
 
     fs::remove_all(dir);
+}
+
+TEST_CASE("The init file's mounts are taken again in their place, not added", "[vfs]") {
+    namespace fs = std::filesystem;
+    const fs::path root = osc::test::unique_temp_path("osc_vfs_init_mounts");
+    const auto folder = [&](const char* name, const char* says) {
+        fs::create_directories(root / name);
+        std::ofstream(root / name / "who.txt") << says;
+        return std::make_unique<DirectoryMount>(root / name);
+    };
+    const auto reads = [](const VirtualFileSystem& vfs, const char* path) {
+        const auto data = vfs.read_file(path);
+        return data ? std::string(data->begin(), data->end()) : std::string("none");
+    };
+    const auto init = [&](std::initializer_list<const char*> names) {
+        std::vector<VirtualFileSystem::Mount> mounts;
+        for (const char* name : names) mounts.push_back({"/", folder(name, name)});
+        return mounts;
+    };
+
+    VirtualFileSystem vfs;
+    vfs.mount("/first", folder("first", "first"));
+    vfs.set_init_mounts(init({"patch", "game"}));
+    vfs.mount("/", folder("last", "last"));
+    vfs.mount("/prefs", folder("prefs", "prefs"));
+    REQUIRE(vfs.mount_count() == 5);
+    CHECK(reads(vfs, "/who.txt") == "patch");
+
+    // Again, for each Lua state made: as many mounts, the same ones first
+    for (int state = 0; state < 3; ++state) vfs.set_init_mounts(init({"patch", "game"}));
+    CHECK(vfs.mount_count() == 5);
+    CHECK(reads(vfs, "/who.txt") == "patch");
+    CHECK(reads(vfs, "/first/who.txt") == "first");
+    CHECK(reads(vfs, "/prefs/who.txt") == "prefs");
+
+    // What it lists now is what there is, before what was mounted after it
+    std::ofstream(root / "game" / "New.txt") << "new";
+    vfs.set_init_mounts(init({"game"}));
+    CHECK(vfs.mount_count() == 4);
+    CHECK(reads(vfs, "/who.txt") == "game");
+    CHECK(vfs.listed_file_exists("/", "/new.txt"));
+    vfs.set_init_mounts({});
+    CHECK(vfs.mount_count() == 3);
+    CHECK(reads(vfs, "/who.txt") == "last");
+    std::error_code ec;
+    fs::remove_all(root, ec);
+}
+
+TEST_CASE("Files are read as the mounts change under them", "[vfs][threads]") {
+    namespace fs = std::filesystem;
+    const fs::path root = osc::test::unique_temp_path("osc_vfs_swap");
+    fs::create_directories(root);
+    { std::ofstream(root / "a.txt") << "abc"; }
+    VirtualFileSystem vfs;
+    const auto remount = [&] {
+        std::vector<VirtualFileSystem::Mount> mounts;
+        mounts.push_back({"/", std::make_unique<DirectoryMount>(root)});
+        vfs.set_init_mounts(std::move(mounts));
+    };
+    remount();
+    std::atomic<bool> stop{false};
+    std::atomic<int> read{0};
+    std::atomic<int> missed{0};
+    std::vector<std::thread> readers;
+    readers.reserve(2);
+    for (int i = 0; i < 2; ++i)
+        readers.emplace_back([&] {
+            while (!stop) {
+                if (!vfs.read_file("/a.txt")) ++missed;
+                ++read;
+            }
+        });
+    for (int i = 0; i < 200 || read < 200; ++i) remount();
+    stop = true;
+    for (auto& t : readers) t.join();
+    CHECK(missed == 0);
+    CHECK(vfs.mount_count() == 1);
+    std::error_code ec;
+    fs::remove_all(root, ec);
 }

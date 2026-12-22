@@ -12,8 +12,11 @@
 #include "blueprints/blueprint_store.hpp"
 
 #include <algorithm>
+#include <memory>
 #include <span>
 #include <string>
+#include <utility>
+#include <vector>
 #include <spdlog/spdlog.h>
 
 extern "C" {
@@ -129,7 +132,10 @@ Result<void> InitLoader::execute_init(LuaState& state,
     return {};
 }
 
-bool mount_path(vfs::VirtualFileSystem& vfs, const fs::path& path, const std::string& mountpoint) {
+namespace {
+
+/// What `path` mounts: an archive or a folder. Null (logged) for anything else.
+std::unique_ptr<vfs::MountPoint> open_mount(const fs::path& path) {
     std::string ext_lower = path.extension().string();
     std::transform(ext_lower.begin(), ext_lower.end(), ext_lower.begin(),
                    [](unsigned char c) { return std::tolower(c); });
@@ -138,16 +144,23 @@ bool mount_path(vfs::VirtualFileSystem& vfs, const fs::path& path, const std::st
     if (ext_lower == ".scd" || ext_lower == ".nx2" || ext_lower == ".nx5" ||
         ext_lower == ".zip") {
         if (fs::is_regular_file(path, ec)) {
-            vfs.mount(mountpoint, std::make_unique<vfs::ZipMount>(path));
-            return true;
+            return std::make_unique<vfs::ZipMount>(path);
         }
     }
     if (fs::is_directory(path, ec)) {
-        vfs.mount(mountpoint, std::make_unique<vfs::DirectoryMount>(path));
-        return true;
+        return std::make_unique<vfs::DirectoryMount>(path);
     }
     spdlog::warn("Skipping unknown mount type: {}", path.string());
-    return false;
+    return nullptr;
+}
+
+} // namespace
+
+bool mount_path(vfs::VirtualFileSystem& vfs, const fs::path& path, const std::string& mountpoint) {
+    auto source = open_mount(path);
+    if (!source) return false;
+    vfs.mount(mountpoint, std::move(source));
+    return true;
 }
 
 void InitLoader::read_hook_table(lua_State* L, vfs::VirtualFileSystem& vfs) {
@@ -165,7 +178,7 @@ Result<void> InitLoader::build_vfs_from_path_table(
         return Error("'path' global is not a table after init.lua execution");
     }
 
-    int count = 0;
+    std::vector<vfs::VirtualFileSystem::Mount> mounts;
     // Iterate the array: path[1], path[2], ...
     for (int i = 1;; i++) {
         lua_rawgeti(L, -1, i);
@@ -203,7 +216,8 @@ Result<void> InitLoader::build_vfs_from_path_table(
                               dir_str);
             }
             for (const auto& dir_path : matches) {
-                if (mount_path(vfs, dir_path, mountpoint)) count++;
+                if (auto source = open_mount(dir_path))
+                    mounts.push_back({mountpoint, std::move(source)});
             }
         }
 
@@ -212,7 +226,8 @@ Result<void> InitLoader::build_vfs_from_path_table(
 
     lua_pop(L, 1); // pop path table
 
-    spdlog::info("VFS: {} mount points active", count);
+    spdlog::info("VFS: {} mount points active", mounts.size());
+    vfs.set_init_mounts(std::move(mounts));
     return {};
 }
 

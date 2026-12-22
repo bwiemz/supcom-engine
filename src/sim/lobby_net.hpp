@@ -14,8 +14,10 @@
 #include "sim/net_transport.hpp"
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace osc::sim {
@@ -105,8 +107,10 @@ public:
     /// A launched game's lockstep frames (M218c), apart from the scripts'
     /// data: to every other player (the host relays a client's).
     void send_game(const std::vector<u8>& payload);
-    /// The game frames poll() has read since the last call, in order.
-    std::vector<std::vector<u8>> take_game();
+    /// The game frames poll() has read since the last call, in order, each with
+    /// its sender's uid (the host knows a client by its connection, and says so
+    /// as it relays).
+    std::vector<NetMessage> take_game();
     /// The host, once the game starts: no more joins (the port stops
     /// listening, as Moho's connector goes to the game).
     void stop_joining();
@@ -153,7 +157,10 @@ public:
     /// `clock`: poll's monotonic milliseconds.
     LobbyGameTransport(std::unique_ptr<LobbyNet> net, std::function<i64()> clock);
     void broadcast(const std::vector<u8>& msg) override;
-    std::vector<std::vector<u8>> receive() override;
+    std::vector<NetMessage> receive() override;
+    /// The command source each player's uid plays: what any other sends is
+    /// dropped. Unset, a uid is its player's source.
+    void set_sources(std::map<u32, u32> sources) { sources_ = std::move(sources); }
     const LobbyNet& net() const { return *net_; }
 
     /// The game's messages outside the lockstep (chat, M218d): to one
@@ -172,6 +179,7 @@ public:
 private:
     std::unique_ptr<LobbyNet> net_;
     std::function<i64()> clock_;
+    std::map<u32, u32> sources_; ///< uid -> command source
     std::vector<LobbyEvent> data_;
     std::vector<u32> lost_;
 };

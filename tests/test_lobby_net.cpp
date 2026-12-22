@@ -269,9 +269,12 @@ namespace {
 
 using Frames = std::vector<std::vector<osc::u8>>;
 
-/// The game frames `side` has had, appended to `into`.
-void take(Side& side, Frames& into) {
-    for (auto& f : side.net.take_game()) into.push_back(std::move(f));
+/// The game frames `side` has had, appended to `into`; their senders to `from`.
+void take(Side& side, Frames& into, std::vector<osc::u32>& from) {
+    for (auto& f : side.net.take_game()) {
+        into.push_back(std::move(f.bytes));
+        from.push_back(f.sender);
+    }
 }
 
 } // namespace
@@ -294,10 +297,13 @@ TEST_CASE("A launched game's frames reach every other player, apart from the dat
     Frames at_host;
     Frames at_a;
     Frames at_b;
+    std::vector<osc::u32> to_host;
+    std::vector<osc::u32> to_a;
+    std::vector<osc::u32> to_b;
     REQUIRE(pump({&host, &a, &b}, [&] {
-        take(host, at_host);
-        take(a, at_a);
-        take(b, at_b);
+        take(host, at_host, to_host);
+        take(a, at_a, to_a);
+        take(b, at_b, to_b);
         return at_host.size() == 2 && at_a.size() == 1 && at_b.size() == 3;
     }));
     // A client's reach the host and, relayed, the other client, in order;
@@ -308,6 +314,11 @@ TEST_CASE("A launched game's frames reach every other player, apart from the dat
     const auto a2 = std::find(at_b.begin(), at_b.end(), bytes("a2"));
     CHECK(std::count(at_b.begin(), at_b.end(), bytes("h1")) == 1);
     CHECK((a1 != at_b.end() && a2 != at_b.end() && a1 < a2));
+    // Each comes with its sender's uid, the relayed ones' too
+    const osc::u32 alice = a.net.local_uid();
+    CHECK(to_host == std::vector<osc::u32>{alice, alice});
+    CHECK(to_a == std::vector<osc::u32>{0});
+    for (size_t i = 0; i < at_b.size(); ++i) CHECK(to_b[i] == (at_b[i] == bytes("h1") ? 0 : alice));
     // They aren't the scripts' data
     CHECK_FALSE(host.last(Kind::Data));
     CHECK_FALSE(a.last(Kind::Data));
@@ -335,10 +346,50 @@ TEST_CASE("Once the game starts the host takes no more joins (M218c)", "[lobby]"
     // Those joined play on
     a.net.send_game(bytes("go"));
     Frames at_host;
+    std::vector<osc::u32> to_host;
     REQUIRE(pump({&host, &a}, [&] {
-        take(host, at_host);
+        take(host, at_host, to_host);
         return at_host.size() == 1;
     }));
+}
+
+TEST_CASE("A game's messages come with their senders' sources, and no one's outside it",
+          "[lobby][lockstep]") {
+    g_transport = GENERATE(osc::sim::LobbyTransport::Tcp, osc::sim::LobbyTransport::Udp);
+    auto host = std::make_unique<LobbyNet>("Host", 8, g_transport);
+    REQUIRE(host->host(0, 1));
+    LobbyNet* lobby = host.get(); // polled here until the game's transport has it
+    Side plays("Plays");
+    Side watches("Watches"); // no part in the game
+    const auto poll_until = [&](const std::function<bool()>& done) {
+        const osc::i64 deadline = now_ms() + 2000;
+        while (now_ms() < deadline && !done()) {
+            for (LobbyNet* n : {lobby, &plays.net, &watches.net})
+                if (n) n->poll(now_ms());
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return done();
+    };
+    REQUIRE(plays.net.join("127.0.0.1", host->port()));
+    REQUIRE(poll_until([&] { return plays.net.joined(); }));
+    REQUIRE(watches.net.join("127.0.0.1", host->port()));
+    REQUIRE(poll_until([&] { return watches.net.joined(); }));
+
+    lobby = nullptr;
+    osc::sim::LobbyGameTransport game(std::move(host), now_ms);
+    game.set_sources({{0, 1}, {plays.net.local_uid(), 0}}); // not numbered as the lobby's
+    watches.net.send_game(bytes("w"));
+    watches.net.poll(now_ms());
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    plays.net.send_game(bytes("p"));
+    std::vector<osc::sim::NetMessage> got;
+    REQUIRE(poll_until([&] {
+        for (auto& m : game.receive()) got.push_back(std::move(m));
+        return !got.empty();
+    }));
+    REQUIRE(got.size() == 1);
+    CHECK(got[0].sender == 0);
+    CHECK(got[0].bytes == bytes("p"));
 }
 
 namespace {
@@ -541,8 +592,9 @@ TEST_CASE("Slow non-reading TCP client cannot block the host thread (2.5)", "[lo
     // Healthy peer Alice continues receiving game traffic uninterrupted.
     host.net.send_game(bytes("still-alive"));
     Frames at_alice;
+    std::vector<osc::u32> to_alice;
     REQUIRE(pump({&host, &alice}, [&] {
-        take(alice, at_alice);
+        take(alice, at_alice, to_alice);
         return !at_alice.empty();
     }));
     CHECK(at_alice.back() == bytes("still-alive"));

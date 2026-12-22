@@ -1461,14 +1461,15 @@ static int category_tostring(lua_State* L) {
         if (hdr->payload_size >= 1) {
             const u8* p = hdr->payload();
             const auto op = static_cast<sim::CategoryExpr::Op>(p[0]);
+            // (A combined one's bytes start with its first name)
             if (op == sim::CategoryExpr::Op::Name && hdr->payload_size >= 3) {
                 const u16 len = static_cast<u16>(p[1] | (static_cast<u16>(p[2]) << 8u));
-                if (3u + len <= hdr->payload_size) {
+                if (3u + len == hdr->payload_size) {
                     lua_pushlstring(L, reinterpret_cast<const char*>(p + 3), len);
                     return 1;
                 }
             }
-            if (op == sim::CategoryExpr::Op::All) {
+            if (op == sim::CategoryExpr::Op::All && hdr->payload_size == 1) {
                 lua_pushstring(L, "ALLUNITS");
                 return 1;
             }

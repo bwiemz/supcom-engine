@@ -6,6 +6,9 @@
 # before a tag needs it.
 name: Release
 
+permissions:
+  contents: read
+
 on:
   push:
     tags: ["v*"]
@@ -42,7 +45,7 @@ jobs:
       CC: gcc-13
       CXX: g++-13
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0 # git describe names the tag
 
@@ -67,7 +70,7 @@ jobs:
           shellcheck tools/package/*.sh
 
       - name: Restore vcpkg binary cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
           key: vcpkg-release-linux-g++-13-${{ hashFiles('vcpkg.json') }}-${{ env.VCPKG_COMMIT }}
@@ -83,7 +86,7 @@ jobs:
       - name: Configure
         run: >
           cmake --preset linux-release -DVCPKG_MANIFEST_FEATURES=
-          -DOSC_BUILD_TESTS=OFF -DOSC_STATIC_RUNTIME=ON
+          -DOSC_BUILD_TESTS=OFF -DOSC_STATIC_RUNTIME=ON -DOSC_LTO=ON
 
       - name: Build
         run: cmake --build build/linux-release --target opensupcom
@@ -98,7 +101,7 @@ jobs:
         run: |
           tools/package/check_linux_package.sh dist
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: opensupcom-linux
           path: |
@@ -110,7 +113,7 @@ jobs:
     name: windows-zip
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
@@ -124,7 +127,7 @@ jobs:
           fi
 
       - name: Restore vcpkg binary cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
           key: vcpkg-windows-${{ hashFiles('vcpkg.json') }}-${{ env.VCPKG_COMMIT }}
@@ -139,7 +142,7 @@ jobs:
           & "$env:VCPKG_ROOT\bootstrap-vcpkg.bat" -disableMetrics
 
       - name: Configure
-        run: cmake --preset default -DOSC_BUILD_TESTS=OFF
+        run: cmake --preset default -DOSC_BUILD_TESTS=OFF -DOSC_LTO=ON
 
       - name: Build
         run: cmake --build build --config Release --target opensupcom
@@ -160,7 +163,7 @@ jobs:
           "${exe}" --version | tee version.txt
           grep -Eq '^OpenSupCom [0-9]+\.[0-9]+\.[0-9]+ \(' version.txt
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: opensupcom-windows
           path: dist/*.zip
@@ -174,9 +177,9 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
@@ -193,5 +196,6 @@ jobs:
             on && /^## \[/ { exit }
             on { print }
           ' CHANGELOG.md > notes.md
+          (cd dist && sha256sum * > SHA256SUMS.txt)
           gh release create "${GITHUB_REF_NAME}" dist/* --draft \
             --title "OpenSupCom ${version}" --notes-file notes.md

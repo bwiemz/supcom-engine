@@ -3,6 +3,7 @@
 // clear as before -- whatever the collector skips or leaves for later.
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "core/worker_pool.hpp"
 
@@ -1320,6 +1321,70 @@ TEST_CASE("Parallel tick-70 GC mark matches serial reachability, weak clearing, 
     CHECK(serial[3] == 2500); // weak-kv kept live, cleared dead
     CHECK(serial[5] == 64);   // all 64 coroutines resumed intact
     CHECK(serial[6] == 2500); // all 2500 dead userdata finalized
+}
+
+TEST_CASE("A closure keeps the locals it took from a dropped coroutine, marked in parallel or not",
+          "[lua_gc]") {
+    const bool parallel = GENERATE(false, true);
+    CAPTURE(parallel);
+    Lua lua;
+    lua_State* L = lua.L;
+    lua_setmanualgc(L, 1);
+    auto& pool = osc::WorkerPool::instance();
+    const bool was_enabled = pool.enabled();
+    if (parallel) {
+        pool.set_enabled(true);
+        lua_setparallelfor(
+            L,
+            [](void* pool_ud, size_t count, size_t grain, lua_ParallelTaskFn task, void* task_ctx) {
+                static_cast<osc::WorkerPool*>(pool_ud)->parallel_for(
+                    count, grain,
+                    [task, task_ctx](size_t lo, size_t hi) { task(task_ctx, lo, hi); });
+            },
+            &pool, 4);
+    }
+
+    // The parallel mark starts from the registry's slots, once there are enough
+    // of them: the script tables of units, in a game.
+    for (int i = 0; i < 4096; ++i) {
+        lua_newtable(L);
+        luaL_ref(L, LUA_REGISTRYINDEX);
+    }
+    // Each closure's local is still on its coroutine's stack (an open upvalue)
+    // when nothing but the closure holds either: a ForkThread'ed function that
+    // handed out a callback, then was killed as it waited.
+    REQUIRE(lua.run(R"(
+        held = {}
+        seen = setmetatable({}, { __mode = 'v' })
+        for i = 1, 200 do
+            local co = coroutine.create(function()
+                local mine = { id = i }
+                seen[i] = mine
+                held[i] = function() return mine.id end
+                coroutine.yield()
+            end)
+            assert(coroutine.resume(co))
+        end
+    )")
+                .empty());
+    lua.collect();
+    // (Counted first: a value collected must not be read.)
+    const std::string collected = lua.run(R"(
+        kept = 0
+        for _ in pairs(seen) do kept = kept + 1 end
+        assert(kept == 200, 'collected with their closures alive: ' .. (200 - kept))
+    )");
+    INFO(collected);
+    REQUIRE(collected.empty());
+    // What replaces freed memory doesn't show through, and a second collection,
+    // with the coroutines gone, keeps them too
+    REQUIRE(lua.run(kGarbage).empty());
+    lua.collect();
+    CHECK(lua.run("for i = 1, 200 do assert(held[i]() == i) end").empty());
+    if (parallel) {
+        lua_setparallelfor(L, nullptr, nullptr, 0);
+        pool.set_enabled(was_enabled);
+    }
 }
 
 TEST_CASE("Metatable-index cache hits deep chains and invalidates on writes, setmetatable, and GC",

@@ -317,3 +317,8 @@ endif()
 if(OSC_BUILD_TESTS)
     osc_gate_tests_retail_only()
 endif()
+
+option(OSC_BUILD_FUZZERS "Build libFuzzer harnesses under fuzz/ (requires Clang)" OFF)
+if(OSC_BUILD_FUZZERS)
+    add_subdirectory(fuzz)
+endif()

@@ -88,6 +88,10 @@ void call_task(lua_State* L, int obj, const char* method, int arg) {
 
 bool Unit::start_script_task(UnitCommand& cmd, lua_State* L) {
     const int top = lua_gettop(L);
+    // Marked before any script runs: the task's class or its constructor may
+    // clear the queue, and `cmd` with it.
+    const u32 serial = ++next_task_serial_;
+    cmd.task_serial = serial;
     // The order's table (its TaskName names the class); none: an empty one
     if (!push_lua_bytes(L, cmd.script_args) || !lua_istable(L, -1)) {
         lua_settop(L, top);
@@ -111,8 +115,7 @@ bool Unit::start_script_task(UnitCommand& cmd, lua_State* L) {
 
     auto& st = ensure_structure_cold().script_task;
     st = ScriptTaskRun{};
-    cmd.task_serial = ++next_task_serial_;
-    st.serial = cmd.task_serial;
+    st.serial = serial;
     lua_pushvalue(L, obj);
     st.object_ref = luaL_ref(L, LUA_REGISTRYINDEX);
 
@@ -166,7 +169,10 @@ OrderStep Unit::order_script(UnitCommand& cmd, SimContext& ctx) {
         return OrderStep::Next;
     }
     if (!has_script_task() || script_task_serial() != cmd.task_serial) {
+        const u32 order_id = cmd.command_id;
         end_script_task(L); // (another order's: already gone from the front)
+        if (order_step_ended()) return OrderStep::Gone;
+        if (!still_heads(cmd, order_id)) return OrderStep::Next;
         if (!start_script_task(cmd, L)) return OrderStep::Gone;
     }
     const u32 serial = script_task_serial();

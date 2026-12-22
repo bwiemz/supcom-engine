@@ -1,8 +1,10 @@
 #include "vfs/virtual_file_system.hpp"
 
 #include <algorithm>
+#include <iterator>
 #include <set>
 #include <spdlog/spdlog.h>
+#include <utility>
 
 namespace osc::vfs {
 
@@ -95,7 +97,40 @@ std::optional<std::string> VirtualFileSystem::strip_mountpoint(
 void VirtualFileSystem::mount(const std::string& mountpoint, std::unique_ptr<MountPoint> source) {
     auto mp = normalize(mountpoint);
     spdlog::debug("VFS: mounting at '{}'", mp);
-    mounts_.push_back({std::move(mp), std::move(source)});
+    change_mounts([&](MountList& list) { list.push_back({std::move(mp), std::move(source)}); });
+}
+
+void VirtualFileSystem::set_init_mounts(std::vector<Mount> mounts) {
+    change_mounts([&](MountList& list) {
+        const auto from_init = [](const MountEntry& entry) { return entry.from_init; };
+        const auto first = std::find_if(list.begin(), list.end(), from_init);
+        const auto at = first - list.begin();
+        list.erase(std::remove_if(first, list.end(), from_init), list.end());
+        MountList entries;
+        entries.reserve(mounts.size());
+        for (Mount& mount : mounts) {
+            auto mp = normalize(mount.mountpoint);
+            spdlog::debug("VFS: mounting at '{}'", mp);
+            entries.push_back({std::move(mp), std::move(mount.source), true});
+        }
+        list.insert(list.begin() + at, std::make_move_iterator(entries.begin()),
+                    std::make_move_iterator(entries.end()));
+    });
+}
+
+std::shared_ptr<const VirtualFileSystem::MountList> VirtualFileSystem::mounts() const {
+    const std::lock_guard lock(mounts_->mutex);
+    return mounts_->list;
+}
+
+template <typename Change> void VirtualFileSystem::change_mounts(const Change& change) {
+    std::shared_ptr<const MountList> old; // its archives close after the lock
+    {
+        const std::lock_guard lock(mounts_->mutex);
+        auto list = std::make_shared<MountList>(*mounts_->list);
+        change(*list);
+        old = std::exchange(mounts_->list, std::move(list));
+    }
     drop_listings();
 }
 
@@ -123,10 +158,11 @@ bool VirtualFileSystem::listed_file_exists(std::string_view directory,
 std::optional<std::vector<char>> VirtualFileSystem::read_file(
     std::string_view path) const {
     auto norm = normalize(path);
+    const auto list = mounts();
 
     // Search mounts in order (first-mounted-wins) — FAF mounts patches
     // before base game content, so earlier mounts have higher priority.
-    for (const auto& entry : mounts_) {
+    for (const auto& entry : *list) {
         auto remainder = strip_mountpoint(norm, entry.mountpoint);
         if (remainder) {
             auto data = entry.source->read_file(*remainder);
@@ -139,8 +175,9 @@ std::optional<std::vector<char>> VirtualFileSystem::read_file(
 
 bool VirtualFileSystem::file_exists(std::string_view path) const {
     auto norm = normalize(path);
+    const auto list = mounts();
 
-    for (const auto& entry : mounts_) {
+    for (const auto& entry : *list) {
         auto remainder = strip_mountpoint(norm, entry.mountpoint);
         if (remainder && entry.source->file_exists(*remainder)) {
             return true;
@@ -153,11 +190,12 @@ bool VirtualFileSystem::file_exists(std::string_view path) const {
 std::vector<std::string> VirtualFileSystem::find_files(
     std::string_view directory, std::string_view pattern) const {
     auto norm_dir = normalize(directory);
+    const auto list = mounts();
     std::set<std::string> seen;
     std::vector<std::string> results;
 
     // Search all mounts; first-mounted entries take priority for dedup
-    for (const auto& entry : mounts_) {
+    for (const auto& entry : *list) {
         auto remainder = strip_mountpoint(norm_dir, entry.mountpoint);
         // A mount below the directory is in it whole: retail's init file
         // mounts each of the player's mods and maps at /mods/<name> and
@@ -188,8 +226,9 @@ std::vector<std::string> VirtualFileSystem::find_files(
 std::optional<FileInfo> VirtualFileSystem::get_file_info(
     std::string_view path) const {
     auto norm = normalize(path);
+    const auto list = mounts();
 
-    for (const auto& entry : mounts_) {
+    for (const auto& entry : *list) {
         auto remainder = strip_mountpoint(norm, entry.mountpoint);
         if (remainder) {
             auto info = entry.source->get_file_info(*remainder);
@@ -202,8 +241,9 @@ std::optional<FileInfo> VirtualFileSystem::get_file_info(
 
 std::optional<std::filesystem::path> VirtualFileSystem::disk_path(std::string_view path) const {
     auto norm = normalize(path);
+    const auto list = mounts();
 
-    for (const auto& entry : mounts_) {
+    for (const auto& entry : *list) {
         auto remainder = strip_mountpoint(norm, entry.mountpoint);
         if (remainder && entry.source->file_exists(*remainder)) {
             return entry.source->disk_path(*remainder);
@@ -214,8 +254,7 @@ std::optional<std::filesystem::path> VirtualFileSystem::disk_path(std::string_vi
 }
 
 void VirtualFileSystem::clear() {
-    mounts_.clear();
-    drop_listings();
+    change_mounts([](MountList& list) { list.clear(); });
 }
 
 void VirtualFileSystem::set_hook_dirs(const std::vector<std::string>& dirs) {

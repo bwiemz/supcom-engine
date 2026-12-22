@@ -479,14 +479,25 @@ TEST_CASE("LaunchGame starts the game over the lobby's connections (M218c)", "[l
     alice->broadcast({1, 2, 3});
     std::vector<std::vector<osc::u8>> at_host;
     std::vector<std::vector<osc::u8>> at_bob;
+    std::vector<osc::u32> senders;
+    const auto take = [&](osc::sim::INetTransport& at, std::vector<std::vector<osc::u8>>& frames) {
+        for (auto& m : at.receive()) {
+            senders.push_back(m.sender);
+            frames.push_back(std::move(m.bytes));
+        }
+    };
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     while (std::chrono::steady_clock::now() < deadline && (at_host.empty() || at_bob.empty())) {
-        for (auto& f : host->receive()) at_host.push_back(f);
-        for (auto& f : bob->receive()) at_bob.push_back(f);
+        take(*host, at_host);
+        take(*bob, at_bob);
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     CHECK(at_host == std::vector<std::vector<osc::u8>>{{1, 2, 3}});
     CHECK(at_bob == std::vector<std::vector<osc::u8>>{{1, 2, 3}});
+    // Each hears it as Alice's, the host by her connection and Bob by its word
+    REQUIRE(senders.size() == 2);
+    CHECK(senders[0] == senders[1]);
+    CHECK(senders[0] != 0); // the host's
 }
 
 TEST_CASE("A network lobby answers its local player's id inside GameLaunched, as Moho's CLobby "

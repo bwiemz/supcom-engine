@@ -3,7 +3,7 @@
 #include "core/types.hpp"
 #include "sim/category_set.hpp"
 
-#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -19,6 +19,11 @@ namespace osc::sim {
 /// ALLUNITS matches every set but a projectile's (which holds
 /// ALLPROJECTILES).
 ///
+/// Kept flat, each operand before its operator, so a category of any length
+/// is built, copied, saved and tested without recursion: scripts add to one
+/// in a loop, a term at a time, and Moho's (a bit per blueprint) has no
+/// limit on how many.
+///
 /// Moho copies categories when a script hands them over (FAF's
 /// SetWeaponPriorities reuses and clears its table right after calling
 /// SetTargetingPriorities), so compiling at that moment matches it.
@@ -26,34 +31,43 @@ class CategoryExpr {
     friend struct StateIO; // snapshots (state_io.hpp)
 public:
     enum class Op : unsigned char { None, All, Name, Union, Intersection, Difference };
+    static constexpr bool combines(Op op) {
+        return op == Op::Union || op == Op::Intersection || op == Op::Difference;
+    }
+
+    struct Term {
+        Op op = Op::None;
+        u32 id = 0;       ///< a Name's category, interned (CategoryIds): kept with name
+        std::string name; ///< a Name's category
+        bool operator==(const Term& other) const { return op == other.op && name == other.name; }
+    };
 
     CategoryExpr() = default;
     static CategoryExpr all();
     static CategoryExpr name(std::string category);
+    /// `left` and `right` joined by a set operation.
     static CategoryExpr combine(Op op, CategoryExpr left, CategoryExpr right);
+    /// The expression `terms` spell in postfix order; nothing if they are
+    /// not one expression.
+    static std::optional<CategoryExpr> from_terms(std::vector<Term> terms);
 
-    bool empty() const { return op_ == Op::None; }
+    bool empty() const { return terms_.empty(); }
     bool matches(const std::unordered_set<std::string>& categories) const;
     /// The same test against a unit's categories as ids (Unit::category_bits): a bit test per
     /// name rather than a string hash, for the hot paths (a weapon's target priorities).
     bool matches(const CategoryBits& categories) const;
 
-    Op op() const { return op_; }
-    /// A Name's category
-    const std::string& category_name() const { return name_; }
-    /// A set operation's two operands
-    const std::vector<CategoryExpr>& operands() const { return operands_; }
+    /// Its terms, each operand before its operator: A + B - C is A, B, +, C, -
+    const std::vector<Term>& terms() const { return terms_; }
+    bool operator==(const CategoryExpr&) const = default;
 
 private:
-    Op op_ = Op::None;
-    std::string name_;
-    u32 id_ = 0; ///< a Name's category, interned (CategoryIds): kept with name_
-    std::vector<CategoryExpr> operands_; // two, for the set operations
+    std::vector<Term> terms_;
 };
 
 /// Pure-POD header at the start of an EntityCategory Lua full userdata.
-/// Immediately followed inline by `payload_size` bytes of self-contained prefix
-/// bytecode encoding the `CategoryExpr` tree (zero heap pointers, zero __gc,
+/// Immediately followed inline by `payload_size` bytes of self-contained
+/// bytecode encoding the `CategoryExpr`'s terms (zero heap pointers, zero __gc,
 /// 100% bitwise-copyable across Lua state snapshots and processes).
 /// Making EntityCategory a real userdata (instead of a table) matches Moho's
 /// `type(categories.LAND) == 'userdata'` contract required by FAF's
