@@ -112,9 +112,10 @@ f32 Heightmap::look_ahead_max(f32 x, f32 z, f32 look_ahead) const {
 }
 
 void Heightmap::set_rect(i32 x0, i32 z0, i32 x1, i32 z1, f32 elevation) {
+    // Moho's SetElevationRect clips x1 by the field's height too.
     x0 = std::max(x0, 0);
     z0 = std::max(z0, 0);
-    x1 = std::min(x1, static_cast<i32>(grid_width_));
+    x1 = std::min(x1, static_cast<i32>(grid_height_));
     z1 = std::min(z1, static_cast<i32>(grid_height_));
     if (x0 >= x1 || z0 >= z1) {
         return;

@@ -27,17 +27,17 @@ namespace {
 
 constexpr f32 kScale = 1.0f / 128.0f;
 
-/// A 64 x 64 map sloping up eastwards, a unit of height each grid point.
-std::unique_ptr<osc::map::Terrain> slope() {
-    std::vector<osc::u16> heights(65 * 65);
-    for (int z = 0; z <= 64; ++z) {
-        for (int x = 0; x <= 64; ++x) {
-            heights[static_cast<size_t>(z) * 65 + static_cast<size_t>(x)] =
+/// A map sloping up eastwards, a unit of height each grid point.
+std::unique_ptr<osc::map::Terrain> slope(osc::u32 width = 64, osc::u32 height = 64) {
+    std::vector<osc::u16> heights(static_cast<size_t>(width + 1) * (height + 1));
+    for (osc::u32 z = 0; z <= height; ++z) {
+        for (osc::u32 x = 0; x <= width; ++x) {
+            heights[static_cast<size_t>(z) * (width + 1) + x] =
                 static_cast<osc::u16>(static_cast<f32>(x) / kScale);
         }
     }
-    return std::make_unique<osc::map::Terrain>(osc::map::Heightmap(64, 64, kScale, heights), 0.0f,
-                                               false);
+    return std::make_unique<osc::map::Terrain>(osc::map::Heightmap(width, height, kScale, heights),
+                                               0.0f, false);
 }
 
 /// A flat 64 x 64 seabed at height 0 under water 4 deep.
@@ -47,16 +47,18 @@ std::unique_ptr<osc::map::Terrain> sea() {
                                                true);
 }
 
-/// Level at 7900 units but for the corners of cell (10, 10): SCMP_013's of cell (223, 126), under
+/// Level at 7900 units but for the corners of cell (x, 10): SCMP_013's of cell (223, 126), under
 /// the first factory of 0908222118_Winter_Duel.
-std::unique_ptr<osc::map::Terrain> winter_duel_cell() {
-    std::vector<osc::u16> heights(65 * 65, 7900);
-    heights[10 * 65 + 10] = 7909;
-    heights[10 * 65 + 11] = 7915;
-    heights[11 * 65 + 10] = 7902;
-    heights[11 * 65 + 11] = 7911;
-    return std::make_unique<osc::map::Terrain>(osc::map::Heightmap(64, 64, kScale, heights), 0.0f,
-                                               false);
+std::unique_ptr<osc::map::Terrain> winter_duel_cell(osc::u32 x = 10, osc::u32 width = 64,
+                                                    osc::u32 height = 64) {
+    const size_t row = width + 1;
+    std::vector<osc::u16> heights(row * (height + 1), 7900);
+    heights[10 * row + x] = 7909;
+    heights[10 * row + x + 1] = 7915;
+    heights[11 * row + x] = 7902;
+    heights[11 * row + x + 1] = 7911;
+    return std::make_unique<osc::map::Terrain>(osc::map::Heightmap(width, height, kScale, heights),
+                                               0.0f, false);
 }
 
 struct World {
@@ -147,6 +149,37 @@ TEST_CASE("FlattenMapRect stops short of the map's last points and truncates to 
     CHECK(w.sim.terrain()->flattenings().size() == 1);
 }
 
+TEST_CASE("On a map wider than tall FlattenMapRect sets no point at or past the field's height",
+          "[terrain]") {
+    World w(slope(64, 32));
+    REQUIRE(w.state.do_string("FlattenMapRect(30, 10, 4, 2, 7.5)").ok());
+    for (int z = 10; z <= 12; ++z) {
+        for (int x = 30; x <= 34; ++x) {
+            INFO(x << ", " << z);
+            CHECK(w.height(x, z) == (x <= 32 ? 7.5f : static_cast<f32>(x)));
+        }
+    }
+    REQUIRE(w.state.do_string("FlattenMapRect(40, 10, 2, 2, 7.5)").ok());
+    for (int z = 10; z <= 12; ++z) {
+        for (int x = 40; x <= 42; ++x) {
+            INFO(x << ", " << z);
+            CHECK(w.height(x, z) == static_cast<f32>(x));
+        }
+    }
+    CHECK(w.sim.terrain()->get_terrain_height(41.5f, 11.5f) == 41.5f);
+    CHECK(w.sim.terrain()->flattenings().size() == 2);
+}
+
+TEST_CASE("On a map taller than wide FlattenMapRect stops short of the last column as on a square",
+          "[terrain]") {
+    World w(slope(32, 64));
+    REQUIRE(w.state.do_string("FlattenMapRect(30, 40, 4, 4, 3)").ok());
+    CHECK(w.height(30, 40) == 3.0f);
+    CHECK(w.height(31, 44) == 3.0f);
+    CHECK(w.height(32, 44) == 32.0f);
+    CHECK(w.height(31, 45) == 31.0f);
+}
+
 TEST_CASE("FlattenMapRect sets a land unit about the rect on the new ground on its next move",
           "[terrain]") {
     osc::sim::GameSetup game;
@@ -210,6 +243,22 @@ TEST_CASE("A structure flattening its skirt stands at its height cut to the heig
     REQUIRE(w.sim.terrain()->get_terrain_height(10.5f, 10.5f) == 61.791015625f);
     REQUIRE(w.state.do_string("CreateUnit('factory', 1, 10.5, 0, 10.5)").ok());
     CHECK(unit_y(w) == 61.7890625f); // retail's, 0x42772800
+}
+
+TEST_CASE("A structure past a wide map's height flattens nothing and stands on the ground there",
+          "[terrain]") {
+    World w(winter_duel_cell(40, 64, 32));
+    add_unit_type(w,
+                  "{BlueprintId = 'factory', Categories = {'STRUCTURE'},"
+                  " Defense = {MaxHealth = 100}, Footprint = {SizeX = 1, SizeZ = 1},"
+                  " SizeX = 1, SizeY = 1, SizeZ = 1, Physics = {MotionType = 'RULEUMT_None'}}",
+                  "setmetatable({OnCreate = function(self)"
+                  " FlattenMapRect(38, 8, 5, 5, moho.entity_methods.GetPosition(self)[2]) end},"
+                  " {__index = moho.unit_methods})");
+    REQUIRE(w.state.do_string("CreateUnit('factory', 1, 40.5, 0, 10.5)").ok());
+    CHECK(unit_y(w) == 61.791015625f);
+    CHECK(w.height(40, 10) == 7909.0f * kScale);
+    CHECK(w.height(41, 11) == 7911.0f * kScale);
 }
 
 TEST_CASE("A load restores the saved game's flattened ground over the boot's", "[terrain]") {
