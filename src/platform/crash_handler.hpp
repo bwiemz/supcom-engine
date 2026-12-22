@@ -23,6 +23,11 @@ namespace osc::platform {
 /// warnings and errors eagerly instead (see osc::log::init).
 void install_crash_handler();
 
+/// Install a per-thread alternate signal stack (POSIX) so stack overflows on
+/// background threads (sim thread, worker pool) still produce a crash report.
+/// Safe to call more than once per thread; no-op on Windows.
+void install_thread_crash_stack();
+
 /// Also write each crash's report into `dir` (M228b), as
 /// crash-<unix time>-<pid>.txt, headed by `header` (the build, the log's
 /// path). The folder is made now and the path kept, so the handler only

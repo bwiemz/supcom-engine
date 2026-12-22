@@ -24,7 +24,11 @@ bool DeferredFileSink::open(const std::filesystem::path& file) {
     const std::lock_guard<std::mutex> lock(mutex_);
     if (open_) return true;
     try {
+#ifdef SPDLOG_WCHAR_FILENAMES
+        file_.open(file.wstring(), /*truncate=*/true);
+#else
         file_.open(file.string(), /*truncate=*/true);
+#endif
     } catch (const spdlog::spdlog_ex&) {
         return false;
     }
@@ -85,9 +89,12 @@ bool file_open() {
 void rotate(const std::filesystem::path& file, int keep) {
     namespace fs = std::filesystem;
     const auto numbered = [&](int n) {
+        fs::path name = file.stem();
+        name += ".";
+        name += std::to_string(n);
+        name += file.extension();
         fs::path p = file;
-        p.replace_filename(file.stem().string() + "." + std::to_string(n) +
-                           file.extension().string());
+        p.replace_filename(name);
         return p;
     };
     std::error_code ec;

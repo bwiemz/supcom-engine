@@ -622,6 +622,8 @@ public:
     void on_framebuffer_resized() { swapchain_stale_ = true; }
     /// Whether the next frame rebuilds the swapchain (tests read it).
     bool swapchain_stale() const { return swapchain_stale_; }
+    /// True once Vulkan reports VK_ERROR_DEVICE_LOST; rendering halts cleanly.
+    bool device_lost() const { return device_lost_; }
     /// Whether the swapchain's size changed since the last call (the UI's
     /// root frame follows it).
     bool take_resized() {
@@ -753,6 +755,7 @@ private:
     std::optional<core::ScriptedPointer> scripted_pointer_;
     VkPresentModeKHR present_mode_ = VK_PRESENT_MODE_FIFO_KHR;
     bool swapchain_stale_ = false; ///< rebuild before the next frame
+    bool device_lost_ = false;     ///< Vulkan reported VK_ERROR_DEVICE_LOST
     bool resized_ = false;         ///< the swapchain's size changed
     AllocatedBuffer capture_buf_{};
     VkDeviceSize capture_buf_size_ = 0;
@@ -763,6 +766,7 @@ private:
     void create_framebuffers();
     void create_pipelines();
     void recreate_swapchain();
+    void note_device_lost(const char* where);
     /// Wait for frame slot `fi`'s last GPU work, then take the next
     /// swapchain image, each for at most a moment: false means skip this
     /// frame (the slot is untouched; the next frame tries it again).

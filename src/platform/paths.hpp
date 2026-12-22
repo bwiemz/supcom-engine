@@ -38,4 +38,8 @@ std::filesystem::path home_dir(const EnvLookup& env);
 std::filesystem::path known_folder(KnownFolder folder, const EnvLookup& env);
 std::filesystem::path known_folder(KnownFolder folder);
 
+/// Flush written file contents to stable storage (fsync / FlushFileBuffers).
+/// Returns true if the file was opened and synced without error.
+bool sync_file_to_disk(const std::filesystem::path& path);
+
 } // namespace osc::platform

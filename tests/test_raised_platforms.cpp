@@ -4,6 +4,7 @@
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
 #include "sim/manipulator.hpp"
+#include "sim/projectile.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
@@ -15,6 +16,7 @@ extern "C" {
 
 #include <memory>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -226,4 +228,76 @@ TEST_CASE("Overlapping raised-platform structures break ties in exact unit_cells
     sim.tick();
     REQUIRE(u->raised_platform() == f2);
     CHECK(u->ground_y(sim.terrain(), 64.0f, 64.5f) == Approx(kGround + 0.8f));
+}
+
+TEST_CASE("Workers on vs off match bit-for-bit when a factory dies mid-tick under a rolling unit",
+          "[platforms][determinism]") {
+    auto run_scene = [](bool force_serial) -> std::tuple<f32, osc::u64, bool> {
+        LuaGuard g;
+        SimState sim(g.L, nullptr);
+        sim.set_force_serial_units(force_serial);
+        flat(sim);
+        sim.add_army("ARMY_2", "ARMY_2");
+        sim.set_alliance(0, 1, osc::sim::Alliance::Enemy);
+        sim.set_alliance(1, 0, osc::sim::Alliance::Enemy);
+        sim.build_spatial_grid();
+        // Spawn enough active moving units first so decoy #0 triggers dispatch_unit_spec while
+        // the factory is still alive, before the killer projectile steps mid-tick.
+        for (int i = 0; i < 40; ++i) {
+            Unit* d = tank(sim, 20.0f + static_cast<f32>(i) * 1.5f, 20.0f);
+            UnitCommand m;
+            m.type = CommandType::Move;
+            m.target_pos = {20.0f + static_cast<f32>(i) * 1.5f, 0.0f, 35.0f};
+            d->push_command(m, true);
+        }
+        Unit* f = factory(sim, 64.0f, 64.0f);
+        f->set_army(0);
+        f->set_max_health(50.0f);
+        f->set_health(50.0f);
+        // Bind a minimal Damage global so Projectile::deal_engine_damage triggers f->begin_dying()
+        // mid-tick (leaving f alive-but-dying during u's step, the exact 1.7 race).
+        lua_pushlightuserdata(g.L, f);
+        lua_pushcclosure(
+            g.L,
+            [](lua_State* L) -> int {
+                auto* fac = static_cast<Unit*>(lua_touserdata(L, lua_upvalueindex(1)));
+                if (fac) fac->begin_dying();
+                return 0;
+            },
+            1);
+        lua_setglobal(g.L, "Damage");
+        // Projectile registered AFTER the decoys (so parallel prepass runs while f is alive)
+        // and BEFORE u (so it impacts and kills f mid-tick before u steps).
+        auto proj = std::make_unique<osc::sim::Projectile>();
+        proj->set_army(1);
+        proj->set_position({64.0f, kGround + 0.3f, 60.0f});
+        proj->velocity = {0.0f, 0.0f, 25.0f};
+        proj->ballistic_accel = 0.0f;
+        proj->damage_amount = 500.0f;
+        proj->engine_damage = true;
+        proj->collide_entity = true;
+        proj->collide_surface = false;
+        sim.entity_registry().register_entity(std::move(proj));
+
+        Unit* u = tank(sim, 64.0f, 64.5f);
+        u->set_army(0);
+        UnitCommand roll;
+        roll.type = CommandType::Move;
+        roll.target_pos = {74.0f, 0.0f, 64.5f};
+        u->push_command(roll, true);
+        sim.tick();
+        sim.tick();
+        sim.tick();
+        const f32 y = u->position().y;
+        const osc::u64 cs = sim.compute_sync_checksum();
+        const bool died = f->is_dying() || f->destroyed();
+        return {y, cs, died};
+    };
+
+    const auto [y_par, cs_par, died_par] = run_scene(false);
+    const auto [y_ser, cs_ser, died_ser] = run_scene(true);
+    CHECK(died_par);
+    CHECK(died_ser);
+    CHECK(y_par == y_ser);
+    CHECK(cs_par == cs_ser);
 }

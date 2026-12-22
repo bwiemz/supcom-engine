@@ -8,6 +8,7 @@
 #include "sim/scm_parser.hpp"
 
 #include <array>
+#include <cmath>
 #include <string>
 #include <optional>
 #include <unordered_map>
@@ -289,6 +290,14 @@ struct GPUMesh {
     u32 index_count = 0;
     f32 uniform_scale = 1.0f;
     sim::Vector3 bounds_min, bounds_max; ///< its vertices' box, unscaled
+    /// Local-space bounding sphere radius around the mesh origin (unscaled).
+    f32 local_bound_radius() const {
+        const auto reach = [](f32 lo, f32 hi) { return std::max(std::abs(lo), std::abs(hi)); };
+        const f32 rx = reach(bounds_min.x, bounds_max.x);
+        const f32 ry = reach(bounds_min.y, bounds_max.y);
+        const f32 rz = reach(bounds_min.z, bounds_max.z);
+        return std::sqrt(rx * rx + ry * ry + rz * rz);
+    }
     std::string texture_path;   // VFS path to albedo DDS (empty = no texture)
     std::string specteam_path;  // VFS path to SpecTeam DDS (empty = no team color mask)
     std::string normal_path;    // VFS path to normal map DDS (empty = no normal map)
@@ -327,6 +336,15 @@ struct LODEntry {
 /// A blueprint's LODs, in its order.
 struct LODSet {
     std::vector<LODEntry> lods;
+
+    /// Conservative local-space bounding radius across all LODs (unscaled).
+    f32 max_local_bound_radius() const {
+        f32 best = 0.0f;
+        for (const LODEntry& entry : lods) {
+            best = std::max(best, entry.mesh.local_bound_radius());
+        }
+        return best;
+    }
 };
 
 /// The LOD Mesh::ComputeLOD draws at `metric`: the first whose cutoff is 0

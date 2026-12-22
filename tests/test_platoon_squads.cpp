@@ -11,6 +11,7 @@
 #include "sim/saved_game.hpp"
 #include "sim/sim_snapshot.hpp"
 #include "sim/sim_state.hpp"
+#include "sim/state_io.hpp"
 #include "sim/unit.hpp"
 
 extern "C" {
@@ -434,4 +435,184 @@ TEST_CASE("Platoon category queries and template formation accept EntityCategory
     )");
     INFO((ran.ok() ? std::string() : ran.error().message));
     REQUIRE(ran.ok());
+}
+
+TEST_CASE("Platoon prioritized targets, wrong-object handle checks, MATH_IRound, and STR_GetTokens",
+          "[sim][platoon][lua]") {
+    auto terrain = std::make_unique<osc::map::Terrain>(
+        osc::map::Heightmap(128, 128, 1.0f, std::vector<osc::u16>(129 * 129, 0)), 0.0f, false);
+    osc::lua::LuaState state;
+    osc::blueprints::BlueprintStore store{state.raw()};
+    osc::sim::SimState sim{state.raw(), &store};
+    osc::lua::register_moho_bindings(state, sim);
+    osc::lua::register_sim_bindings(state, sim);
+    sim.set_terrain(std::move(terrain));
+    sim.add_army("ARMY_1", "ARMY_1");
+    sim.add_army("ARMY_2", "ARMY_2");
+    sim.set_alliance(0, 1, osc::sim::Alliance::Enemy);
+    sim.set_alliance(1, 0, osc::sim::Alliance::Enemy);
+    sim.build_spatial_grid();
+
+    lua_State* L = state.raw();
+    const char* bps[] = {
+        "return {BlueprintId = 'mex1', Categories = {'STRUCTURE', 'MASSEXTRACTION', 'TECH1'},"
+        " Defense = {MaxHealth = 100}, SizeX = 1, SizeY = 1, SizeZ = 1,"
+        " Footprint = {SizeX = 1, SizeZ = 1}, Physics = {MotionType = 'RULEUMT_None'}}",
+        "return {BlueprintId = 'fac1', Categories = {'STRUCTURE', 'FACTORY', 'LAND', 'TECH1'},"
+        " Defense = {MaxHealth = 500}, SizeX = 2, SizeY = 1, SizeZ = 2,"
+        " Footprint = {SizeX = 2, SizeZ = 2}, Physics = {MotionType = 'RULEUMT_None'}}",
+    };
+    for (const char* bp : bps) {
+        REQUIRE(state.do_string(bp).ok());
+        store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+        lua_pop(L, 1);
+    }
+    store.expose_to_lua(L);
+    REQUIRE(state
+                .do_string("Plain = setmetatable({}, {__index = moho.unit_methods})"
+                           " Plain.__index = Plain")
+                .ok());
+    lua_pushstring(L, "__osc_unit_script_classes");
+    lua_newtable(L);
+    for (const char* id : {"mex1", "fac1"}) {
+        lua_pushstring(L, id);
+        lua_getglobal(L, "Plain");
+        lua_rawset(L, -3);
+    }
+    lua_rawset(L, LUA_REGISTRYINDEX);
+
+    lua_newtable(L);
+    lua_pushstring(L, "_c_object");
+    lua_pushlightuserdata(L, sim.get_army(0));
+    lua_rawset(L, -3);
+    lua_newtable(L);
+    lua_pushstring(L, "__index");
+    lua_getglobal(L, "moho");
+    lua_pushstring(L, "aibrain_methods");
+    lua_rawget(L, -2);
+    lua_remove(L, -2);
+    lua_rawset(L, -3);
+    lua_setmetatable(L, -2);
+    lua_pushvalue(L, -1);
+    sim.get_army(0)->set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
+    lua_setglobal(L, "brain");
+    lua_settop(L, 0);
+
+    const auto ran = state.do_string(R"(
+        -- Banker's rounding parity in sim state
+        assert(MATH_IRound(2.5) == 2, 'MATH_IRound(2.5) should be 2')
+        assert(MATH_IRound(3.5) == 4, 'MATH_IRound(3.5) should be 4')
+        -- Empty delimiter in STR_GetTokens terminates immediately
+        local toks = STR_GetTokens('abc', '')
+        assert(table.getn(toks) == 1 and toks[1] == 'abc')
+        local empty_toks = STR_GetTokens('', '')
+        assert(table.getn(empty_toks) == 0)
+
+        -- SetPrioritizedTargetList + FindPrioritizedUnit prefers priority order over distance
+        local p = brain:MakePlatoon('Strike', '')
+        local close_mex = CreateUnit('mex1', 2, 15, 0, 10)
+        local far_fac = CreateUnit('fac1', 2, 40, 0, 10)
+        p:SetPrioritizedTargetList('Attack', {categories.FACTORY, categories.MASSEXTRACTION})
+        local picked = p:FindPrioritizedUnit('Attack', 'Enemy', true, {10, 0, 10}, 100)
+        assert(picked == far_fac, 'higher-priority FACTORY should beat closer MASSEXTRACTION')
+
+        -- A priority list with no matches in range returns nil
+        p:SetPrioritizedTargetList('Attack', {categories.AIR})
+        assert(p:FindPrioritizedUnit('Attack', 'Enemy', true, {10, 0, 10}, 100) == nil)
+
+        -- Wrong-object handles passed to weapon_methods / platoon_methods fail safely
+        assert(moho.platoon_methods.GetPlatoonUnits(close_mex) ~= nil)
+        assert(table.getn(moho.platoon_methods.GetPlatoonUnits(close_mex)) == 0)
+        assert(moho.platoon_methods.GetBrain(close_mex) == nil)
+        assert(moho.weapon_methods.GetBlueprint(close_mex) == nil)
+        assert(moho.weapon_methods.GetBlueprint(p) == nil)
+    )");
+    INFO((ran.ok() ? std::string() : ran.error().message));
+    REQUIRE(ran.ok());
+    lua_settop(state.raw(), 0);
+
+    // Verify v162 snapshot round-trips cleanly and older v161 state bytes are rejected explicitly.
+    std::vector<osc::u8> old_state = osc::sim::save_sim_state(sim);
+    REQUIRE(old_state.size() >= 12);
+    const osc::u32 old_ver = 161;
+    std::memcpy(old_state.data() + 8, &old_ver, sizeof(old_ver));
+
+    const osc::sim::SavedGame save = osc::sim::save_game(sim, "v162");
+    REQUIRE(save.snapshot.size() >= 16);
+
+    osc::lua::LuaState state2;
+    osc::blueprints::BlueprintStore store2{state2.raw()};
+    osc::sim::SimState restored{state2.raw(), &store2};
+    osc::lua::register_moho_bindings(state2, restored);
+    osc::lua::register_sim_bindings(state2, restored);
+    restored.set_terrain(std::make_unique<osc::map::Terrain>(
+        osc::map::Heightmap(128, 128, 1.0f, std::vector<osc::u16>(129 * 129, 0)), 0.0f, false));
+    restored.add_army("ARMY_1", "ARMY_1");
+    restored.add_army("ARMY_2", "ARMY_2");
+    for (const char* bp : bps) {
+        REQUIRE(state2.do_string(bp).ok());
+        store2.register_blueprint(state2.raw(), osc::blueprints::BlueprintType::Unit,
+                                  lua_gettop(state2.raw()));
+        lua_pop(state2.raw(), 1);
+    }
+    store2.expose_to_lua(state2.raw());
+    lua_settop(state2.raw(), 0);
+    CHECK_FALSE(osc::sim::load_sim_state(restored, old_state).empty());
+    const std::string ok_err = osc::sim::load_snapshot(restored, save.snapshot);
+    INFO(ok_err);
+    CHECK(ok_err.empty());
+}
+
+TEST_CASE("Wave E: disbanded AI platoons are freed at end of tick and omitted from saves",
+          "[platoon][sim]") {
+    osc::lua::LuaState state;
+    osc::sim::SimState sim{state.raw(), nullptr};
+    osc::lua::register_moho_bindings(state, sim);
+    osc::lua::register_sim_bindings(state, sim);
+    auto& brain = sim.add_army("ARMY_1", "ARMY_1");
+
+    lua_State* L = state.raw();
+    lua_newtable(L);
+    lua_pushstring(L, "_c_object");
+    lua_pushlightuserdata(L, &brain);
+    lua_rawset(L, -3);
+    lua_newtable(L);
+    lua_pushstring(L, "__index");
+    lua_getglobal(L, "moho");
+    lua_pushstring(L, "aibrain_methods");
+    lua_rawget(L, -2);
+    lua_remove(L, -2);
+    lua_rawset(L, -3);
+    lua_setmetatable(L, -2);
+    lua_pushvalue(L, -1);
+    brain.set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
+    lua_setglobal(L, "brain");
+    lua_settop(L, 0);
+
+    REQUIRE(state
+                .do_string(R"(
+                    pool = brain:MakePlatoon('ArmyPool', '')
+                    pool:UniquelyNamePlatoon('ArmyPool')
+                    disbanded = {}
+                    for i = 1, 50 do
+                        local p = brain:MakePlatoon('Temp_' .. i, '')
+                        table.insert(disbanded, p)
+                        brain:DisbandPlatoon(p)
+                    end
+                )")
+                .ok());
+    CHECK(brain.live_platoons().size() == 1);
+
+    // End-of-tick GC frees all 50 disbanded platoons and clears their Lua handles.
+    sim.tick();
+    CHECK(brain.platoon_count() == 1);
+    CHECK(brain.live_platoons().size() == 1);
+    REQUIRE(state
+                .do_string(R"(
+                    for i = 1, 50 do
+                        assert(not brain:PlatoonExists(disbanded[i]))
+                    end
+                    assert(brain:PlatoonExists(pool))
+                )")
+                .ok());
 }

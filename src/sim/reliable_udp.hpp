@@ -15,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -69,7 +70,9 @@ public:
     /// The most bytes a datagram carries; how many may be unacknowledged.
     static constexpr size_t kSegmentBytes = 1024;
     static constexpr u32 kWindow = 256;
-    /// Resending: the first wait, doubling to the most; a joiner's hello.
+    /// Resending: minimum adaptive wait, initial wait before RTT is measured,
+    /// doubling up to the cap; a joiner's hello.
+    static constexpr i64 kMinResendMs = 40;
     static constexpr i64 kFirstResendMs = 200;
     static constexpr i64 kMostResendMs = 2000;
     static constexpr i64 kHelloEveryMs = 250;
@@ -78,6 +81,8 @@ public:
     /// does); a hello unanswered this long fails.
     static constexpr i64 kLostMs = 10000;
     static constexpr i64 kConnectMs = 10000;
+    /// Maximum live streams kept at once (guards against spoofed Hello floods).
+    static constexpr size_t kMaxStreams = 1024;
 
     enum class State : u8 {
         Connecting, ///< a joiner's, saying hello
@@ -117,6 +122,8 @@ public:
     std::vector<u8> take_received(u32 id);
     State state(u32 id) const;
     UdpAddress address(u32 id) const;
+    /// Smoothed round-trip time in milliseconds, or 0 before the first sample.
+    i64 srtt_ms(u32 id) const;
     /// Close a stream: what was sent still goes, then goodbye.
     void close(u32 id);
 
@@ -130,8 +137,14 @@ private:
     u32 next_id_ = 1;
     i64 now_ = 0;
     std::map<u32, std::unique_ptr<Stream>> streams_;
+    std::unordered_map<u64, u32> addr_to_stream_;
     std::vector<u32> accepted_;
 
+    static u64 addr_key(const UdpAddress& a) {
+        return (static_cast<u64>(a.ip) << 16) | static_cast<u64>(a.port);
+    }
+    void mark_closed(u32 id, Stream& s);
+    void reap_closed_streams();
     Stream* find(u32 id) const;
     Stream* by_address(const UdpAddress& a) const;
     void pump_locked(i64 now);

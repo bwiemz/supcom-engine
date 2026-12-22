@@ -537,7 +537,7 @@ void ThreadManager::resume_all(u32 current_tick) {
                     }
                 } else if (kind == LUA_THREAD_YIELD_PTR) {
                     auto* waitable = static_cast<Waitable*>(yield_waitable);
-                    waitable->set_waiting_thread(t.lua_ref, t.serial);
+                    waitable->add_waiting_thread(t.lua_ref, t.serial);
                     wake_ticks_[i] = INT32_MAX;
                     continue;
                 } else {
@@ -630,7 +630,7 @@ void ThreadManager::resume_all(u32 current_tick) {
                         // WaitFor(waitable) — store thread ref on
                         // waitable, sleep until it completes
                         auto* waitable = static_cast<Waitable*>(lua_touserdata(t.coroutine, -1));
-                        waitable->set_waiting_thread(t.lua_ref, t.serial);
+                        waitable->add_waiting_thread(t.lua_ref, t.serial);
                         lua_settop(t.coroutine, 0);
                         wake_ticks_[i] = INT32_MAX;
                         continue;
@@ -697,15 +697,15 @@ size_t ThreadManager::active_count() const {
 }
 
 void ThreadManager::wake(Waitable& w, u32 current_tick) {
-    const int ref = w.waiting_thread_ref();
-    const u64 serial = w.waiting_thread_serial();
-    w.clear_waiting_thread();
-    const i32 slot = lookup_ref_slot(ref);
-    if (slot == kNoSlot) return;
-    const ThreadEntry& t = slot >= 0 ? threads_[static_cast<size_t>(slot)]
-                                     : pending_threads_[decode_pending_slot(slot)];
-    if (!t.dead && t.lua_ref == ref && t.serial == serial) {
-        requeue(slot, static_cast<i32>(current_tick));
+    const auto waiters = w.take_waiters();
+    for (const Waitable::Waiter& waiter : waiters) {
+        const i32 slot = lookup_ref_slot(waiter.ref);
+        if (slot == kNoSlot) continue;
+        const ThreadEntry& t = slot >= 0 ? threads_[static_cast<size_t>(slot)]
+                                         : pending_threads_[decode_pending_slot(slot)];
+        if (!t.dead && t.lua_ref == waiter.ref && t.serial == waiter.serial) {
+            requeue(slot, static_cast<i32>(current_tick));
+        }
     }
 }
 

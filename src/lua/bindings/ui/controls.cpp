@@ -232,7 +232,12 @@ static int control_SetParent(lua_State* L) {
 
 static int control_ClearChildren(lua_State* L) {
     auto* ctrl = check_control(L);
-    if (ctrl) ctrl->clear_children();
+    if (!ctrl || ctrl->destroyed()) return 0;
+    if (auto* reg = get_ui_registry(L)) {
+        destroy_children(L, reg, ctrl);
+    } else {
+        ctrl->clear_children();
+    }
     return 0;
 }
 
@@ -1025,6 +1030,16 @@ const MethodEntry ui_border_methods[] = {
 static int dragger_Destroy(lua_State* L) {
     auto* ctrl = check_control(L);
     if (!ctrl) return 0;
+    const int ref = ctrl->lua_table_ref();
+    if (ref >= 0) {
+        lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
+        lua_pushstring(L, "_c_object");
+        lua_pushlightuserdata(L, nullptr);
+        lua_rawset(L, -3);
+        lua_pop(L, 1);
+        ctrl->set_lua_table_ref(LUA_NOREF);
+        luaL_unref(L, LUA_REGISTRYINDEX, ref);
+    }
     ctrl->mark_destroyed();
     return 0;
 }

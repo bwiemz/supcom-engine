@@ -10,6 +10,7 @@
 #include "sim/manipulator.hpp"
 #include "sim/shield.hpp"
 #include "sim/sim_state.hpp"
+#include "sim/socket_platform.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
 
@@ -428,4 +429,122 @@ TEST_CASE("Three sims play in lockstep over the lobby's connections (M218c)", "[
     CHECK_FALSE((l0.desynced() || l1.desynced() || l2.desynced()));
     const auto* moved = static_cast<osc::sim::Unit*>(s1.entity_registry().find(id));
     CHECK(moved->position().x > 0.0f);
+}
+
+namespace {
+
+osc::sim::net::socket_t connect_raw_tcp(osc::u16 port) {
+    osc::sim::net::startup();
+    const osc::sim::net::socket_t s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s == osc::sim::net::kInvalidSocket) return osc::sim::net::kInvalidSocket;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (connect(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+        osc::sim::net::close_socket(s);
+        return osc::sim::net::kInvalidSocket;
+    }
+    return s;
+}
+
+std::vector<osc::u8> build_join_frame(const std::string& name) {
+    std::vector<osc::u8> msg;
+    msg.push_back(1); // Msg::Join
+    const osc::u32 len = static_cast<osc::u32>(name.size());
+    for (osc::u32 i = 0; i < 4; ++i) msg.push_back(static_cast<osc::u8>((len >> (8u * i)) & 0xFFu));
+    msg.insert(msg.end(), name.begin(), name.end());
+    msg.push_back(0); // has_uid = 0
+    for (int i = 0; i < 4; ++i) msg.push_back(0);
+    std::vector<osc::u8> framed;
+    osc::sim::net::frame_message(framed, msg);
+    return framed;
+}
+
+std::vector<osc::u8> build_game_frame(const std::string& payload) {
+    std::vector<osc::u8> msg;
+    msg.push_back(10);                            // Msg::Game
+    for (int i = 0; i < 4; ++i) msg.push_back(0); // from (ignored by host)
+    const osc::u32 len = static_cast<osc::u32>(payload.size());
+    for (osc::u32 i = 0; i < 4; ++i) msg.push_back(static_cast<osc::u8>((len >> (8u * i)) & 0xFFu));
+    msg.insert(msg.end(), payload.begin(), payload.end());
+    std::vector<osc::u8> framed;
+    osc::sim::net::frame_message(framed, msg);
+    return framed;
+}
+
+} // namespace
+
+TEST_CASE("Pending silent TCP connection cannot join after stop_joining (2.6)",
+          "[lobby][security]") {
+    g_transport = osc::sim::LobbyTransport::Tcp;
+    Side host("Host");
+    REQUIRE(host.net.host(0, 1));
+    Side alice("Alice");
+    REQUIRE(alice.net.join("127.0.0.1", host.net.port()));
+    REQUIRE(pump({&host, &alice}, [&] { return alice.net.joined(); }));
+
+    // Connect a raw TCP socket before launch, let the host accept it, and stay silent.
+    const osc::sim::net::socket_t lurker = connect_raw_tcp(host.net.port());
+    REQUIRE(lurker != osc::sim::net::kInvalidSocket);
+    host.net.poll(now_ms());
+
+    // Launch closes both the listener and all pending unjoined connections.
+    host.net.stop_joining();
+    REQUIRE(host.net.peers().size() == 1);
+
+    // Sending Join + Game afterwards must never admit the lurker or deliver game frames.
+    const auto join_msg = build_join_frame("Lurker");
+    const auto game_msg = build_game_frame("forged");
+    (void)osc::sim::net::send_all(lurker, join_msg.data(), join_msg.size());
+    (void)osc::sim::net::send_all(lurker, game_msg.data(), game_msg.size());
+    for (int i = 0; i < 10; ++i) {
+        host.net.poll(now_ms());
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    CHECK(host.net.peers().size() == 1);
+    CHECK(host.net.take_game().empty());
+    osc::sim::net::close_socket(lurker);
+}
+
+TEST_CASE("Slow non-reading TCP client cannot block the host thread (2.5)", "[lobby][security]") {
+    g_transport = osc::sim::LobbyTransport::Tcp;
+    Side host("Host");
+    REQUIRE(host.net.host(0, 1));
+    Side alice("Alice");
+    REQUIRE(alice.net.join("127.0.0.1", host.net.port()));
+    REQUIRE(pump({&host, &alice}, [&] { return alice.net.joined(); }));
+
+    // Connect a raw TCP client that completes Join and then never reads from its socket.
+    const osc::sim::net::socket_t staller = connect_raw_tcp(host.net.port());
+    REQUIRE(staller != osc::sim::net::kInvalidSocket);
+    const auto join_msg = build_join_frame("Staller");
+    REQUIRE(osc::sim::net::send_all(staller, join_msg.data(), join_msg.size()));
+    REQUIRE(pump({&host, &alice}, [&] { return host.net.peers().size() == 2; }));
+
+    // Flood 64 KiB messages from the host: non-blocking writes must return promptly
+    // and drop the stalled peer once its bounded outbound queue overflows.
+    const std::vector<osc::u8> payload(65536, 0x5Au);
+    const osc::i64 start = now_ms();
+    bool staller_dropped = false;
+    for (int i = 0; i < 200 && !staller_dropped; ++i) {
+        host.net.send_game(payload);
+        host.net.poll(now_ms());
+        alice.net.poll(now_ms());
+        (void)alice.net.take_game();
+        staller_dropped = (host.net.peers().size() == 1);
+    }
+    const osc::i64 elapsed = now_ms() - start;
+    CHECK(staller_dropped);
+    CHECK(elapsed < 2000);
+
+    // Healthy peer Alice continues receiving game traffic uninterrupted.
+    host.net.send_game(bytes("still-alive"));
+    Frames at_alice;
+    REQUIRE(pump({&host, &alice}, [&] {
+        take(alice, at_alice);
+        return !at_alice.empty();
+    }));
+    CHECK(at_alice.back() == bytes("still-alive"));
+    osc::sim::net::close_socket(staller);
 }

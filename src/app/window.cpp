@@ -520,8 +520,8 @@ std::optional<int> App::Window::start_flows() {
 }
 
 bool App::Window::running() const {
-    return !renderer.should_close() && !screenshot_done && !fast_match_done() &&
-           !(tests && tests->frames_done()) &&
+    return !renderer.should_close() && !renderer.device_lost() && !screenshot_done &&
+           !fast_match_done() && !(tests && tests->frames_done()) &&
            !(render_bench && (render_bench->done() || render_bench->gave_up())) &&
            !replay_flow_done && !load_flow_done && !(lan_game && lan_game->done()) &&
            !gpgnet_done && !(mods_flow && mods_flow->done()) &&

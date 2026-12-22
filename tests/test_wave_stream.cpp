@@ -93,3 +93,37 @@ TEST_CASE("Wave stream: a missing bank file doesn't open", "[audio][stream]") {
                             10);
     CHECK_FALSE(stream.ok());
 }
+
+TEST_CASE("Wave stream: background read-ahead ring handles large streams and random seeks",
+          "[audio][stream]") {
+    // Larger than the 256 KiB ring buffer so the background reader wraps multiple times.
+    constexpr size_t kBytes = 600 * 1024;
+    std::vector<u8> data(kBytes);
+    for (size_t i = 0; i < kBytes; ++i) {
+        data[i] = static_cast<u8>((i * 31u + (i >> 8u)) & 0xFFu);
+    }
+    const BankFile bank(data);
+    const auto info = pcm(static_cast<u32>(kBytes));
+    const std::vector<u8> whole = audio::build_wav(info, data);
+
+    WaveStream stream(audio::wav_header(info, info.data_length), bank.path, 100, data.size());
+    REQUIRE(stream.ok());
+
+    // Stream sequentially in irregular audio-callback-sized reads.
+    std::vector<u8> got;
+    got.reserve(whole.size());
+    std::vector<u8> buf(4093);
+    while (const size_t n = stream.read(buf.data(), buf.size())) {
+        got.insert(got.end(), buf.begin(), buf.begin() + static_cast<long>(n));
+    }
+    CHECK(got == whole);
+
+    // Random backward and forward seeks across the ring boundary match exact bytes.
+    for (u64 pos : {u64{0}, u64{17}, u64{128 * 1024}, u64{450 * 1024}, u64{whole.size() - 512}}) {
+        stream.seek(static_cast<i64>(pos), WaveStream::Origin::Start);
+        std::vector<u8> slice(512);
+        const size_t n = stream.read(slice.data(), slice.size());
+        REQUIRE(n == 512);
+        CHECK(std::equal(slice.begin(), slice.end(), whole.begin() + static_cast<long>(pos)));
+    }
+}

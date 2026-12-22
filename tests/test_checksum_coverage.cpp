@@ -13,6 +13,7 @@
 #include "sim/entity_registry.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/platoon.hpp"
+#include "sim/prop.hpp"
 #include "sim/saved_game.hpp"
 #include "sim/sim_snapshot.hpp"
 #include "sim/sim_state.hpp"
@@ -880,4 +881,73 @@ TEST_CASE("Gaussian spare cache flips only the rng checksum domain and survives 
         CHECK(changed_domains(a.checksum_parts(), b.checksum_parts()).empty());
         CHECK(a.compute_sync_checksum() == b.compute_sync_checksum());
     }
+}
+
+TEST_CASE("Wave E: chunked prop checksum stays bit-exact and skips clean buckets, and recon gone "
+          "skips unused armies",
+          "[sim][checksum]") {
+    LuaGuard ga, gb;
+    SimState a(ga.L, nullptr);
+    SimState b(gb.L, nullptr);
+    a.add_army("ARMY_1", "A1");
+    a.add_army("ARMY_2", "A2");
+    b.add_army("ARMY_1", "A1");
+    b.add_army("ARMY_2", "A2");
+
+    // 1. Only active armies receive gone_recon_entities_ entries (unused slots stay empty).
+    CHECK(a.entity_registry().active_recon_armies() == 2);
+    a.entity_registry().note_recon_entity_gone(osc::sim::EntityId::of(99, 1));
+    CHECK(a.entity_registry().take_gone_recon_entities(0).size() == 1);
+    CHECK(a.entity_registry().take_gone_recon_entities(1).size() == 1);
+    CHECK(a.entity_registry().take_gone_recon_entities(2).empty());
+    CHECK(a.entity_registry().take_gone_recon_entities(15).empty());
+
+    // 2. Spawn 600 props (3 buckets) identically in both sims.
+    std::vector<osc::sim::EntityId> ids_a, ids_b;
+    for (int i = 0; i < 600; ++i) {
+        auto pa = std::make_unique<osc::sim::Prop>();
+        pa->set_position({static_cast<osc::f32>(i), 0.0f, 10.0f});
+        pa->set_health(50.0f);
+        ids_a.push_back(a.entity_registry().register_entity(std::move(pa)));
+
+        auto pb = std::make_unique<osc::sim::Prop>();
+        pb->set_position({static_cast<osc::f32>(i), 0.0f, 10.0f});
+        pb->set_health(50.0f);
+        ids_b.push_back(b.entity_registry().register_entity(std::move(pb)));
+    }
+    REQUIRE(a.compute_sync_checksum() == b.compute_sync_checksum());
+
+    // Steady-state checksum with 0 prop mutations performs 0 prop bucket rehashes.
+    const osc::u64 rehashes_before = a.entity_registry().prop_checksum_rehashes();
+    CHECK(a.compute_sync_checksum() == b.compute_sync_checksum());
+    CHECK(a.entity_registry().prop_checksum_rehashes() == rehashes_before);
+
+    // Mutating one prop in bucket 1 dirties ONLY that single bucket and changes checksum.
+    a.entity_registry().find(ids_a[300])->set_health(25.0f);
+    CHECK(a.compute_sync_checksum() != b.compute_sync_checksum());
+    CHECK(a.entity_registry().prop_checksum_rehashes() == rehashes_before + 1);
+
+    // Matching mutation in b brings checksums back into exact agreement.
+    b.entity_registry().find(ids_b[300])->set_health(25.0f);
+    CHECK(a.compute_sync_checksum() == b.compute_sync_checksum());
+
+    // Deleting props, compacting the graveyard, and round-tripping through save/load keeps
+    // checksums bit-exact.
+    a.entity_registry().unregister_entity(ids_a[10]);
+    a.entity_registry().unregister_entity(ids_a[400]);
+    b.entity_registry().unregister_entity(ids_b[10]);
+    b.entity_registry().unregister_entity(ids_b[400]);
+    REQUIRE(a.compute_sync_checksum() == b.compute_sync_checksum());
+    a.entity_registry().collect_garbage();
+    b.entity_registry().collect_garbage();
+    REQUIRE(a.compute_sync_checksum() == b.compute_sync_checksum());
+
+    const osc::sim::SavedGame save = osc::sim::save_game(a, "prop-chunks");
+    REQUIRE_FALSE(save.snapshot.empty());
+    LuaGuard gc;
+    SimState restored(gc.L, nullptr);
+    restored.add_army("ARMY_1", "A1");
+    restored.add_army("ARMY_2", "A2");
+    REQUIRE(osc::sim::load_snapshot(restored, save.snapshot).empty());
+    CHECK(restored.compute_sync_checksum() == a.compute_sync_checksum());
 }

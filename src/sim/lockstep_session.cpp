@@ -67,6 +67,7 @@ bool LockstepSession::request_speed(i32 rate) {
 }
 
 void LockstepSession::apply_speed(u32 clock, u32 source, i32 rate) {
+    if (!adjustable_speed_) return;
     if (clock < speed_clock_ || (clock == speed_clock_ && source >= speed_requester_)) return;
     speed_clock_ = clock;
     speed_requester_ = source;
@@ -427,17 +428,26 @@ void LockstepSession::note_peer_checksum(u32 source, u32 beat, const Parts& part
     if (it != my_checksums_.end()) {
         compare_checksums(beat, source, it->second, parts);
     }
+    trim_checksums();
 }
 
 void LockstepSession::record_local_checksum(u32 beat, const Parts& parts) {
     my_checksums_[beat] = parts;
     auto it = peer_checksums_.find(beat);
-    if (it == peer_checksums_.end()) {
-        return;
+    if (it != peer_checksums_.end()) {
+        for (const auto& [source, theirs] : it->second) {
+            compare_checksums(beat, source, parts, theirs);
+        }
     }
-    for (const auto& [source, theirs] : it->second) {
-        compare_checksums(beat, source, parts, theirs);
-    }
+    trim_checksums();
+}
+
+void LockstepSession::trim_checksums() {
+    const u32 cur = sim_.beat_count();
+    if (cur <= kKeepChecksumBeats) return;
+    const u32 keep_from = cur - kKeepChecksumBeats;
+    std::erase_if(my_checksums_, [keep_from](const auto& kv) { return kv.first < keep_from; });
+    std::erase_if(peer_checksums_, [keep_from](const auto& kv) { return kv.first < keep_from; });
 }
 
 void LockstepSession::compare_checksums(u32 beat, u32 source, const Parts& mine,

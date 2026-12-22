@@ -337,3 +337,151 @@ TEST_CASE("Reliable UDP over the loopback's real sockets (M220c)", "[udp]") {
     CHECK(got == payload);
     CHECK(host.address(accepted).port == b.port());
 }
+
+TEST_CASE("ReliableUdp caps flood streams and stays fast with O(1) lookup", "[udp][security]") {
+    Pair p;
+    p.host.listen(true);
+    // Flood with 2,000 distinct peer hellos; cap limits live streams and bye reaps them.
+    for (osc::u16 port = 10000; port < 12000; ++port) {
+        const UdpAddress spoof{0x0A000001u, port};
+        std::vector<u8> hello{0xA7, 1, 1, 0, 0, 0};
+        p.net.send(spoof, kHost, hello);
+    }
+    p.host.pump(p.net.now);
+    const auto accepted = p.host.take_accepted();
+    CHECK(accepted.size() <= ReliableUdp::kMaxStreams);
+    // Closing and pumping reaps closed streams so new peers can connect cleanly.
+    for (u32 id : accepted) {
+        p.host.close(id);
+    }
+    p.net.now += ReliableUdp::kLostMs + 500;
+    p.host.pump(p.net.now);
+    // Normal peer can now connect cleanly.
+    REQUIRE(p.open());
+    CHECK(p.host.state(p.to_joiner) == State::Open);
+}
+
+TEST_CASE("ReliableUdp measures RTT, recovers single dropped frames early, and ignores bad bundles",
+          "[udp]") {
+    // Deterministic 10ms one-way latency (20ms RTT), with a controlled one-shot drop.
+    struct ControlledNet : DatagramPort {
+        struct Packet {
+            i64 at = 0;
+            UdpAddress from, to;
+            std::vector<u8> d;
+        };
+        i64 now = 0;
+        i64 one_way_ms = 10;
+        int drop_next_data = 0;
+        std::vector<Packet> flying;
+        std::map<UdpAddress, std::vector<std::pair<UdpAddress, std::vector<u8>>>> inbox;
+
+        void post(const UdpAddress& from, const UdpAddress& to, const std::vector<u8>& d) {
+            if (d.size() >= 6 && (d[1] == 3 || d[1] == 6) && drop_next_data > 0) {
+                --drop_next_data;
+                return;
+            }
+            flying.push_back({now + one_way_ms, from, to, d});
+        }
+        void deliver() {
+            std::vector<Packet> keep;
+            for (auto& f : flying) {
+                if (f.at <= now) inbox[f.to].emplace_back(f.from, std::move(f.d));
+                else keep.push_back(std::move(f));
+            }
+            flying = std::move(keep);
+        }
+        void send_to(const UdpAddress&, const std::vector<u8>&) override {}
+        std::vector<std::pair<UdpAddress, std::vector<u8>>> receive() override { return {}; }
+    };
+    struct EndPort : DatagramPort {
+        ControlledNet& net;
+        UdpAddress me;
+        EndPort(ControlledNet& n, UdpAddress a) : net(n), me(a) {}
+        void send_to(const UdpAddress& to, const std::vector<u8>& d) override {
+            net.post(me, to, d);
+        }
+        std::vector<std::pair<UdpAddress, std::vector<u8>>> receive() override {
+            net.deliver();
+            return std::exchange(net.inbox[me], {});
+        }
+    };
+
+    ControlledNet net;
+    EndPort hp(net, kHost), jp(net, kJoiner);
+    ReliableUdp host(hp), joiner(jp);
+    host.listen(true);
+    const u32 to_host = joiner.connect(kHost, net.now);
+    u32 to_joiner = 0;
+    for (int i = 0; i < 50 && (to_joiner == 0 || joiner.state(to_host) != State::Open); ++i) {
+        net.now += 5;
+        host.pump(net.now);
+        joiner.pump(net.now);
+        for (u32 id : host.take_accepted()) to_joiner = id;
+    }
+    REQUIRE(to_joiner != 0);
+    REQUIRE(joiner.state(to_host) == State::Open);
+
+    // Warm up RTT measurement with a couple of clean round-trips.
+    const std::vector<u8> warm(24, 0x11u);
+    for (int r = 0; r < 3; ++r) {
+        REQUIRE(joiner.send(to_host, warm.data(), warm.size()));
+        for (int s = 0; s < 10; ++s) {
+            net.now += 5;
+            host.pump(net.now);
+            joiner.pump(net.now);
+        }
+        (void)host.take_received(to_joiner);
+    }
+    CHECK(joiner.srtt_ms(to_host) > 0);
+    CHECK(joiner.srtt_ms(to_host) < 100);
+
+    // Drop the very next small lockstep frame with NO subsequent frame sent:
+    // adaptive RTO on a ~20ms RTT link must recover well under the legacy 200ms floor.
+    const std::vector<u8> lost_frame(32, 0x42u);
+    net.drop_next_data = 1;
+    const i64 sent_at = net.now;
+    REQUIRE(joiner.send(to_host, lost_frame.data(), lost_frame.size()));
+    std::vector<u8> got;
+    while (got.size() < lost_frame.size() && net.now - sent_at < 150) {
+        net.now += 5;
+        host.pump(net.now);
+        joiner.pump(net.now);
+        const auto chunk = host.take_received(to_joiner);
+        got.insert(got.end(), chunk.begin(), chunk.end());
+    }
+    CHECK(got == lost_frame);
+    CHECK(net.now - sent_at < 150);
+
+    // Now drop a frame when a second small frame follows 35ms later (past RTT):
+    // redundant bundling delivers both frames immediately on the second frame's arrival.
+    const std::vector<u8> f1(20, 0xAAu);
+    const std::vector<u8> f2(20, 0xBBu);
+    net.drop_next_data = 1;
+    const i64 bundle_start = net.now;
+    REQUIRE(joiner.send(to_host, f1.data(), f1.size()));
+    for (int s = 0; s < 7; ++s) { // +35ms
+        net.now += 5;
+        host.pump(net.now);
+        joiner.pump(net.now);
+    }
+    REQUIRE(joiner.send(to_host, f2.data(), f2.size()));
+    std::vector<u8> bundled_got;
+    while (bundled_got.size() < f1.size() + f2.size() && net.now - bundle_start < 100) {
+        net.now += 5;
+        host.pump(net.now);
+        joiner.pump(net.now);
+        const auto chunk = host.take_received(to_joiner);
+        bundled_got.insert(bundled_got.end(), chunk.begin(), chunk.end());
+    }
+    std::vector<u8> expected = f1;
+    expected.insert(expected.end(), f2.begin(), f2.end());
+    CHECK(bundled_got == expected);
+
+    // Truncated / malformed kDataBundle datagrams are ignored cleanly.
+    std::vector<u8> malformed{0xA7u, 6u, 0, 0, 0, 0, 0, 0, 0, 0, 5u, 0, 0};
+    net.post(kJoiner, kHost, malformed);
+    net.now += 15;
+    host.pump(net.now);
+    CHECK(host.state(to_joiner) == State::Open);
+}

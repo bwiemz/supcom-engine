@@ -760,3 +760,62 @@ TEST_CASE("ParticleSystem: lod_cutoff_scale extends emitter emission distance",
                     nullptr);
     CHECK(ps_ultra.particle_count() > 0);
 }
+
+TEST_CASE("ParticleSystem: expiring particles preserve draw order within a shared bucket",
+          "[renderer][emitter]") {
+    osc::lua::LuaState lua;
+    osc::test::EffectBlueprints blueprints(lua);
+    const auto add_bp = [&](const char* name, int lifetime) {
+        blueprints.add(std::string("/effects/Emitters/") + name + ".bp",
+                       "EmitterBlueprint {\n"
+                       "    Lifetime = 1, Repeattime = 10,\n"
+                       "    InterpolateEmission = false, EmitIfVisible = false,\n"
+                       "    SnapToWaterline = false,\n"
+                       "    Texture = '/textures/particles/shared_order.dds',\n"
+                       "    LifetimeCurve = { Keys = { { x = 0, y = " +
+                           std::to_string(lifetime) +
+                           ", z = 0 } } },\n"
+                           "    EmitRateCurve = { Keys = { { x = 0, y = 1, z = 0 } } },\n"
+                           "}\n");
+    };
+    add_bp("order_long", 20);
+    add_bp("order_short", 2);
+
+    osc::renderer::EmitterBlueprintCache cache;
+    cache.set_blueprints(blueprints.store());
+    osc::renderer::Camera camera;
+    osc::renderer::ParticleSystem ps;
+
+    const auto make_em = [](osc::u32 id, const char* path) {
+        osc::sim::EffectRecord fx;
+        fx.id = id;
+        fx.type = osc::sim::EffectType::EMITTER_AT_ENTITY;
+        fx.blueprint_path = path;
+        fx.framed = true;
+        fx.frame_position = {10, 5, 10};
+        return fx;
+    };
+
+    // Emit 4 particles in one bucket in order: 1 (long), 2 (short), 3 (long), 4 (long).
+    osc::sim::WorldSnapshot t1;
+    t1.tick = 1;
+    t1.effects = {make_em(1, "/effects/emitters/order_long.bp"),
+                  make_em(2, "/effects/emitters/order_short.bp"),
+                  make_em(3, "/effects/emitters/order_long.bp"),
+                  make_em(4, "/effects/emitters/order_long.bp")};
+    ps.update(osc::sim::FrameView(&t1, &t1, 0.5f), camera, nullptr, cache, lua.raw(), nullptr);
+    REQUIRE(ps.drawn().size() == 4);
+    CHECK(ps.drawn()[0].effect_id == 1);
+    CHECK(ps.drawn()[1].effect_id == 2);
+    CHECK(ps.drawn()[2].effect_id == 3);
+    CHECK(ps.drawn()[3].effect_id == 4);
+
+    // Advance past effect 2's lifetime; swap-remove would reorder [1, 4, 3].
+    // In-place compaction must keep surviving draw order strictly [1, 3, 4].
+    osc::sim::WorldSnapshot t5;
+    t5.tick = 5;
+    ps.update(osc::sim::FrameView(&t1, &t5, 0.5f), camera, nullptr, cache, lua.raw(), nullptr);
+    std::vector<osc::u32> order;
+    for (const auto& d : ps.drawn()) order.push_back(d.effect_id);
+    CHECK(order == std::vector<osc::u32>{1, 3, 4});
+}

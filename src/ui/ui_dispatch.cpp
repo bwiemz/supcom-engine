@@ -104,6 +104,14 @@ void UIDispatch::on_mouse_button(i32 button, i32 action, i32 mods, f64 now) {
 void UIDispatch::on_cursor_pos(f64 x, f64 y) {
     mouse_x_ = x;
     mouse_y_ = y;
+    // Coalesce consecutive mouse moves with identical button state so high-rate
+    // mice don't repeat full UI hit-testing multiple times in a single frame.
+    if (!pending_events_.empty() && pending_events_.back().type == UIEventType::MOUSE_MOTION &&
+        pending_events_.back().buttons == buttons_down_) {
+        pending_events_.back().mouse_x = x;
+        pending_events_.back().mouse_y = y;
+        return;
+    }
     UIEvent e;
     e.type = UIEventType::MOUSE_MOTION;
     e.mouse_x = x;
@@ -1224,6 +1232,15 @@ void UIDispatch::movie_frame(lua_State* L, UIControl* ctrl, f64 dt) {
     if (movie->subtitle() != ctrl->movie_subtitle()) {
         ctrl->set_movie_subtitle(movie->subtitle());
         run_script_text(L, ctrl, "OnSubtitle", ctrl->movie_subtitle());
+    }
+}
+
+void UIDispatch::prune_destroyed() {
+    if (hover_control_ && hover_control_->destroyed()) hover_control_ = nullptr;
+    if (thumb_drag_ && thumb_drag_->destroyed()) thumb_drag_ = nullptr;
+    if (mouseover_list_ && mouseover_list_->destroyed()) {
+        mouseover_list_ = nullptr;
+        mouseover_row_ = -1;
     }
 }
 

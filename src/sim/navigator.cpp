@@ -849,8 +849,7 @@ void Navigator::compute_drive_spline_prepass(const Unit& unit, f64 dt, const map
     out.drive_has_steer_dest = dest != nullptr;
     out.drive_steer_dest = dest ? *dest : Vector3{};
     out.drive_turning = turning;
-    const Unit* rp = unit.raised_platform();
-    out.drive_platform = rp ? rp->entity_id() : EntityId{};
+    out.drive_platform = unit.active_raised_platform_id();
     out.drive_node = motion_node_;
     out.drive_ground_speed = unit.ground_speed();
     out.drive_turn_mult = unit.turn_mult();
@@ -891,8 +890,7 @@ void Navigator::drive_spline(Unit& unit, f32 max_speed, f64 dt, const map::Terra
         const auto same_q = [&](const Quaternion& a, const Quaternion& b) {
             return same_f(a.x, b.x) && same_f(a.y, b.y) && same_f(a.z, b.z) && same_f(a.w, b.w);
         };
-        const Unit* rp = unit.raised_platform();
-        const EntityId rp_id = rp ? rp->entity_id() : EntityId{};
+        const EntityId rp_id = unit.active_raised_platform_id();
         const Vector3* dest = steer_destination();
         if (pre->snapshot_snaps_to_ground == unit.snaps_to_ground() &&
             rp_id == pre->drive_platform && pre->drive_through_target == through_target_ &&

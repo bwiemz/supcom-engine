@@ -110,3 +110,16 @@ TEST_CASE("A movie's subtitle is the one due on its clock, taken with its frame,
     CHECK(at(0.25).empty());
     CHECK_FALSE(m.finished());
 }
+
+TEST_CASE("SFD demuxer guards against PES packet length underflow", "[video][security]") {
+    // Malformed CRI container with PES packet_len=1 followed by PTS/DTS flag byte (0x30 -> +10)
+    // previously underflowed payload_len = packet_len - (hdr_pos - hdr_start).
+    const std::vector<u8> malformed = {
+        'C',  'R',  'I',  'D',  0x00, 0x00, 0x01, 0xE0, // video PES start code
+        0x00, 0x01, // packet_len = 1 (smaller than 10-byte PTS+DTS header)
+        0x30,       // PTS+DTS flag
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    const auto out = osc::video::demux_sfd(malformed.data(), malformed.size());
+    CHECK(out.empty());
+}

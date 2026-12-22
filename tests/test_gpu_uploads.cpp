@@ -38,6 +38,9 @@ extern "C" {
 #include <atomic>
 #include <bit>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -958,6 +961,12 @@ TEST_CASE("UnitRenderer StaticPropGrid tombstone filtering, playable_rect birth 
     REQUIRE(ur.mesh_groups()[0].instance_count == 1);
     // prop_b stayed kUnborn while hidden at tick 10, so its birth stamps tick 20 when revealed!
     CHECK(ur.mesh_instances()[ur.mesh_groups()[0].instance_offset].shader_time == 20.0f);
+    // Steady-state frame reuses cached static prop MeshInstance instead of rebuilding matrices.
+    const osc::u64 hits_before = ur.static_prop_instance_cache_hits();
+    const osc::u64 misses_before = ur.static_prop_instance_cache_misses();
+    r.render(osc::sim::FrameView(&snap, &snap, 1.0f), events, nullptr, lua.raw());
+    CHECK(ur.static_prop_instance_cache_hits() > hits_before);
+    CHECK(ur.static_prop_instance_cache_misses() == misses_before);
     (void)prop_b;
 
     // Strategic zoom (!meshes_drawn): evaluates zero static props and zero rebuilds.
@@ -1352,4 +1361,147 @@ TEST_CASE("Wave 7 R7c/R7f: MeshCache LODSet epoch cache, pose_version skip, and 
     }
     CHECK(r.gpu_uploads().reused_batches_total() >= reused_before + 2);
     CHECK(r.gpu_uploads().allocated_batches_total() <= alloc_before + 1);
+}
+
+TEST_CASE("Wave C: FontCache grows descriptor pools past 64 font sizes", "[renderer][font]") {
+    if (!osc::test::vulkan_device()) SKIP("no Vulkan device");
+
+    std::filesystem::path ttf;
+    for (const char* dir :
+         {"/usr/share/fonts", "/usr/local/share/fonts", "/System/Library/Fonts/Supplemental"}) {
+        std::error_code ec;
+        for (auto it = std::filesystem::recursive_directory_iterator(dir, ec);
+             !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+            const auto ext = it->path().extension().string();
+            if (ext == ".ttf" || ext == ".TTF") {
+                ttf = it->path();
+                break;
+            }
+        }
+        if (!ttf.empty()) break;
+    }
+    if (ttf.empty()) SKIP("no TrueType font installed");
+
+    std::ifstream in(ttf, std::ios::binary);
+    REQUIRE(in.good());
+    std::vector<char> ttf_bytes((std::istreambuf_iterator<char>(in)),
+                                std::istreambuf_iterator<char>());
+    REQUIRE(!ttf_bytes.empty());
+
+    auto files = std::make_unique<osc::test::MemoryMount>();
+    files->add("/fonts/arial.ttf", std::move(ttf_bytes));
+    osc::vfs::VirtualFileSystem vfs;
+    vfs.mount("/", std::move(files));
+
+    osc::renderer::Renderer r;
+    REQUIRE(r.init(64, 64, "wave_c_font_pools", /*offscreen=*/true));
+    r.init_ui_caches(&vfs);
+
+    // Previously a single 64-set pool silently failed after the 64th font size.
+    for (osc::i32 pt = 8; pt < 80; ++pt) {
+        CAPTURE(pt);
+        const osc::renderer::FontAtlas* atlas = r.font_cache().get("Arial", pt);
+        REQUIRE(atlas != nullptr);
+        CHECK(atlas->descriptor_set != VK_NULL_HANDLE);
+    }
+}
+
+TEST_CASE("Wave C: missile icon glow advances once per frame regardless of missile count",
+          "[renderer][icons]") {
+    if (!osc::test::vulkan_device()) SKIP("no Vulkan device");
+
+    auto files = std::make_unique<osc::test::MemoryMount>();
+    files->add("/textures/ui/missile.dds", white_dds());
+    osc::vfs::VirtualFileSystem vfs;
+    vfs.mount("/", std::move(files));
+
+    osc::lua::LuaState lua;
+    REQUIRE(lua.do_string(R"lua(
+        __blueprints = {
+            tactical_missile = {
+                Categories = { 'PROJECTILE' },
+                StrategicIconName = '/textures/ui/missile.dds',
+            },
+        }
+    )lua"));
+
+    osc::renderer::Renderer r;
+    REQUIRE(r.init(128, 128, "wave_c_missile_glow", /*offscreen=*/true));
+    r.init_ui_caches(&vfs);
+    REQUIRE(r.texture_cache().get_blocking("/textures/ui/missile.dds") != nullptr);
+
+    osc::renderer::Camera cam;
+    cam.init(512.0f, 512.0f);
+    cam.set_target(128.0f, 128.0f);
+    cam.set_eye_distance(200.0f);
+    const auto vp = cam.view_proj(1.0f);
+
+    const auto run_with_missiles = [&](osc::u32 count) {
+        osc::renderer::StrategicIconRenderer icons;
+        icons.build_atlas(r.texture_cache());
+        icons.set_projectile_icons(true);
+        icons.set_projectile_glow(true);
+        icons.set_sync_textures(true);
+
+        osc::sim::WorldSnapshot snap;
+        snap.tick = 1;
+        snap.armies.resize(1);
+        snap.armies[0].valid = true;
+        for (osc::u32 i = 0; i < count; ++i) {
+            osc::sim::EntityRecord p;
+            p.id = osc::sim::EntityId::of(100 + i, 1);
+            p.army = 0;
+            p.is_projectile = true;
+            p.blueprint_id = osc::InternedString("tactical_missile");
+            p.position = {120.0f + static_cast<osc::f32>(i), 5.0f, 128.0f};
+            snap.entities.push_back(p);
+        }
+        const osc::sim::FrameView view(&snap, &snap, 1.0f);
+        icons.update(view, cam, vp, nullptr, r.texture_cache(), 512, 512, lua.raw(), 0.1f);
+        REQUIRE(icons.projectile_icons().size() == count);
+        for (const auto& icon : icons.projectile_icons()) {
+            CHECK(icon.glow == icons.projectile_icons().front().glow);
+        }
+        return icons.glow_time();
+    };
+
+    const osc::f32 one_missile = run_with_missiles(1);
+    const osc::f32 ten_missiles = run_with_missiles(10);
+    CHECK(one_missile > 0.0f);
+    CHECK(one_missile == ten_missiles);
+}
+
+TEST_CASE("Wave E: TextureCache uses a bounded worker pool and respects per-frame upload budget",
+          "[renderer][textures]") {
+    if (!osc::test::vulkan_device()) SKIP("no Vulkan device");
+
+    auto files = std::make_unique<osc::test::MemoryMount>();
+    for (int i = 0; i < 20; ++i) {
+        files->add(fmt::format("/textures/wave_e_{}.dds", i), white_dds());
+    }
+    osc::vfs::VirtualFileSystem vfs;
+    vfs.mount("/", std::move(files));
+
+    osc::renderer::Renderer r;
+    REQUIRE(r.init(64, 64, "wave_e_tex_pool", /*offscreen=*/true));
+    r.init_ui_caches(&vfs);
+
+    auto& tc = r.texture_cache();
+    for (int i = 0; i < 20; ++i) {
+        CHECK(tc.get(fmt::format("/textures/wave_e_{}.dds", i)) == nullptr);
+    }
+    CHECK(tc.worker_count() == osc::renderer::TextureCache::kAsyncWorkerCount);
+    tc.wait_reads();
+    CHECK(tc.loading() == 20);
+
+    // Budgeted flush uploads at most 4 textures per call.
+    tc.flush_uploads(4);
+    CHECK(tc.loading() == 16);
+
+    // Unlimited flush drains the rest cleanly.
+    tc.flush_uploads();
+    CHECK(tc.loading() == 0);
+    for (int i = 0; i < 20; ++i) {
+        CHECK(tc.get(fmt::format("/textures/wave_e_{}.dds", i)) != nullptr);
+    }
 }

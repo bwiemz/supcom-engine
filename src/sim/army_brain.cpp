@@ -760,6 +760,7 @@ void ArmyBrain::on_platoon_unique_name_changed(Platoon* p) {
 
 void ArmyBrain::on_platoon_destroyed(Platoon* p) {
     if (!p) return;
+    ++destroyed_platoons_;
     for (EntityId id : p->unit_ids()) {
         unit_platoon_index_.erase_if_matches(id, p);
     }
@@ -781,11 +782,14 @@ void ArmyBrain::rebuild_platoon_indices() {
     live_platoons_.clear();
     named_platoons_.clear();
     army_pool_ = nullptr;
+    destroyed_platoons_ = 0;
     size_t total_units = 0;
     for (const auto& up : platoons_) {
         up->set_owner_brain(this);
         if (!up->destroyed()) {
             total_units += up->unit_ids().size();
+        } else {
+            ++destroyed_platoons_;
         }
     }
     if (total_units > 0) {

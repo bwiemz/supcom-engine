@@ -7,23 +7,34 @@ lockstep over the lobby's connections to tick 100 with no desync, each
 process as its own slot's army. Offscreen, each in a user folder of its
 own; any script error fails it.
 
+With --slow <host|joiner> that side, once its lobby is up, runs a quarter
+of the time (stopped and continued in turn, as a slow machine): its partner
+draws many more frames a tick than it does, and both must still play the
+game through.
+
 Usage:
-    lan_game.py <opensupcom> <port> [-- extra args for both...]
+    lan_game.py <opensupcom> <port> [--slow host|joiner] [-- extra args for both...]
 
 Exits 77 (skipped) when the game has no data to run on.
 """
 
 from __future__ import annotations
 
+import os
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 TIMEOUT_SECONDS = 600
 PARTNER_GRACE_SECONDS = 30
 SKIPPED = 77
+SLOW_FROM = "=== LAN game test"
+SLOW_RUN_SECONDS = 0.1
+SLOW_STOP_SECONDS = 0.3
 
 
 def report(name: str, log: Path, code: int | None) -> None:
@@ -60,12 +71,31 @@ def wait_for(procs: dict[str, subprocess.Popen[bytes]]) -> dict[str, int | None]
     return {name: proc.wait() for name, proc in procs.items()}
 
 
+def throttle(proc: subprocess.Popen[bytes], log: Path, done: threading.Event) -> None:
+    """Once `log` says its lobby is up, stop and continue `proc` in turn
+    until it exits or `done` is set."""
+    while SLOW_FROM not in log.read_text(errors="replace"):
+        if done.wait(0.5) or proc.poll() is not None:
+            return
+    try:
+        while not done.wait(SLOW_RUN_SECONDS) and proc.poll() is None:
+            os.kill(proc.pid, signal.SIGSTOP)
+            try:
+                time.sleep(SLOW_STOP_SECONDS)
+            finally:
+                os.kill(proc.pid, signal.SIGCONT)
+    except ProcessLookupError:
+        pass
+
+
 def main(argv: list[str]) -> int:
     if len(argv) < 2:
         print(__doc__, file=sys.stderr)
         return 2
     exe, port = argv[0], argv[1]
     extra = argv[argv.index("--") + 1 :] if "--" in argv else []
+    options = argv[2 : argv.index("--")] if "--" in argv else argv[2:]
+    slow = options[options.index("--slow") + 1] if "--slow" in options else None
     with tempfile.TemporaryDirectory(prefix="osc-lan-game-") as tmp:
         root = Path(tmp)
         runs = {
@@ -84,7 +114,17 @@ def main(argv: list[str]) -> int:
                     stdout=out,
                     stderr=subprocess.STDOUT,
                 )
+        done = threading.Event()
+        slowing = None
+        if slow is not None:
+            slowing = threading.Thread(
+                target=throttle, args=(procs[slow], logs[slow], done), daemon=True
+            )
+            slowing.start()
         codes = wait_for(procs)
+        done.set()
+        if slowing is not None:
+            slowing.join()
         if all(code == SKIPPED for code in codes.values()):
             print("no game data: skipped")
             return SKIPPED

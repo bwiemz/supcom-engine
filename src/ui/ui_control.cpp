@@ -71,6 +71,22 @@ void UIControl::set_movie_player(std::unique_ptr<video::MoviePlayer> m) {
     movie_player_ = std::move(m);
 }
 
+void UIControl::set_world_mesh(WorldMesh mesh) {
+    const bool had = world_mesh_.has_value();
+    world_mesh_ = std::move(mesh);
+    if (!had && registry_ && !destroyed_) {
+        registry_->on_world_mesh_changed(this, true);
+    }
+}
+
+void UIControl::clear_world_mesh() {
+    if (!world_mesh_.has_value()) return;
+    world_mesh_.reset();
+    if (registry_ && !destroyed_) {
+        registry_->on_world_mesh_changed(this, false);
+    }
+}
+
 // --- UIControl ---
 
 void UIControl::advance_caret_cycle(f32 dt) {
@@ -131,9 +147,21 @@ void UIControlRegistry::on_control_type_changed(UIControl* ctrl, UIControl::Cont
     }
 }
 
+void UIControlRegistry::on_world_mesh_changed(UIControl* ctrl, bool has_mesh) {
+    if (has_mesh) {
+        insert_sorted_by_id(world_meshes_, ctrl);
+    } else {
+        erase_sorted_by_id(world_meshes_, ctrl);
+    }
+}
+
 void UIControlRegistry::on_control_destroyed(UIControl* ctrl) {
+    if (live_count_ > 0) --live_count_;
     if (keyboard_focus_ == ctrl) {
         keyboard_focus_ = nullptr;
+    }
+    if (!input_capture_.empty()) {
+        std::erase(input_capture_, ctrl);
     }
     if (ctrl->needs_frame_update()) {
         erase_sorted_by_id(active_frame_controls_, ctrl);
@@ -141,9 +169,13 @@ void UIControlRegistry::on_control_destroyed(UIControl* ctrl) {
     if (ctrl->control_type() == UIControl::ControlType::Movie) {
         erase_sorted_by_id(movies_, ctrl);
     }
+    if (ctrl->world_mesh().has_value()) {
+        erase_sorted_by_id(world_meshes_, ctrl);
+    }
     if (auto* wv = dynamic_cast<WorldView*>(ctrl)) {
         erase_sorted_by_id(world_views_, wv);
     }
+    destroyed_ids_.push_back(ctrl->control_id());
 }
 
 u32 UIControlRegistry::create() {
@@ -152,6 +184,7 @@ u32 UIControlRegistry::create() {
     ctrl->set_control_id(id);
     ctrl->registry_ = this;
     controls_.push_back(std::move(ctrl));
+    ++live_count_;
     return id;
 }
 
@@ -162,15 +195,21 @@ u32 UIControlRegistry::add(std::unique_ptr<UIControl> ctrl) {
     UIControl* raw = ctrl.get();
     controls_.push_back(std::move(ctrl));
     if (!raw->destroyed()) {
+        ++live_count_;
         if (raw->needs_frame_update()) {
             insert_sorted_by_id(active_frame_controls_, raw);
         }
         if (raw->control_type() == UIControl::ControlType::Movie) {
             insert_sorted_by_id(movies_, raw);
         }
+        if (raw->world_mesh().has_value()) {
+            insert_sorted_by_id(world_meshes_, raw);
+        }
         if (auto* wv = dynamic_cast<WorldView*>(raw)) {
             insert_sorted_by_id(world_views_, wv);
         }
+    } else {
+        destroyed_ids_.push_back(id);
     }
     return id;
 }
@@ -205,6 +244,19 @@ void UIControlRegistry::destroy(u32 id) {
     }
 }
 
+void UIControlRegistry::collect_garbage() {
+    if (destroyed_ids_.empty()) return;
+    for (u32 id : destroyed_ids_) {
+        if (id >= 1 && id <= controls_.size()) {
+            auto& slot = controls_[id - 1];
+            if (slot && slot->control_id() == id && slot->destroyed()) {
+                slot.reset();
+            }
+        }
+    }
+    destroyed_ids_.clear();
+}
+
 void UIControlRegistry::push_input_capture(UIControl* c) {
     if (c) input_capture_.push_back(c);
 }
@@ -229,11 +281,7 @@ UIControl* UIControlRegistry::input_capture() {
 }
 
 u32 UIControlRegistry::count() const {
-    u32 n = 0;
-    for (auto& c : controls_) {
-        if (c && !c->destroyed()) n++;
-    }
-    return n;
+    return live_count_;
 }
 
 } // namespace osc::ui

@@ -44,11 +44,10 @@ void mix_army(Fnv& armies, const ArmyBrain& a) {
         armies.mix_f32(static_cast<f32>(res->income));
         armies.mix_f32(static_cast<f32>(res->requested));
     }
-    // Its platoons (their unique names, DisbandOnIdle and units decide
-    // which the next tick's cleanup destroys, and so which AI threads
-    // run on).
-    for (size_t i = 0; i < a.platoon_count(); ++i) {
-        const Platoon* p = a.platoon_at(i);
+    // Its live platoons in creation order (their unique names, DisbandOnIdle
+    // and units decide which the next tick's cleanup destroys, and so which AI
+    // threads run on).
+    for (const Platoon* p : a.live_platoons()) {
         if (!p || p->destroyed()) continue;
         armies.mix(p->platoon_id());
         mix_str(armies, p->unique_name());
@@ -756,7 +755,7 @@ SimState::ChecksumParts SimState::checksum_parts() const {
 
     auto compute_entities_proj_shields = [&]() {
         Fnv entities, projectiles, shields;
-        entity_registry_.for_each_readonly([&](const Entity& e) {
+        entity_registry_.for_each_non_prop_readonly([&](const Entity& e) {
             mix_entity(entities, e);
             if (e.is_projectile()) mix_projectile(projectiles, static_cast<const Projectile&>(e));
             if (e.is_shield()) {
@@ -764,6 +763,7 @@ SimState::ChecksumParts SimState::checksum_parts() const {
                 shields.mix(static_cast<const Shield&>(e).is_on ? 1u : 0u);
             }
         });
+        entity_registry_.mix_prop_checksums(entities, mix_entity);
         // What the registry keeps beside its entities: the next link's order,
         // the walk's order and the id pools (who gets which id next)
         entity_registry_.fingerprint(entities);

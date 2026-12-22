@@ -35,6 +35,7 @@
 #include "core/types.hpp"
 #include "sim/entity_id.hpp"
 
+#include <chrono>
 #include <optional>
 #include <string>
 
@@ -115,12 +116,14 @@ private:
     /// The game pauses, chats and changes its speed at the check, unless it
     /// saves or resumes: a pause's beats are part of a game (each beat's
     /// Sync runs EntityDB::Purge, which ages the id pools, as Moho's does),
-    /// and its length in beats is the frames the joiner waits, so a saved
-    /// game that paused could never be met by its resumed one.
+    /// and its length in beats varies with the network, so a saved game
+    /// that paused could never be met by its resumed one.
     bool plays_session_checks() const { return resume_.empty() && save_as_.empty(); }
     std::optional<u32> first_tick_; ///< the first tick seen in the game
 
     u32 frames_ = 0;
+    std::chrono::steady_clock::time_point started_at_;
+    std::chrono::steady_clock::time_point last_look_;
     bool joined_ = false;           ///< the joiner's JoinGame went out
     bool listening_ = false;        ///< the game's chat is heard
     bool left_ = false;             ///< the joiner left at quit_at_
@@ -128,9 +131,12 @@ private:
     std::optional<u32> eject_pressed_at_;
     bool saw_pause_ = false;        ///< the host's pause held here
     std::optional<u32> paused_tick_; ///< the tick the pause holds on
-    u32 paused_frames_ = 0;          ///< frames the joiner has seen it hold
-    u32 last_press_ = 0;            ///< the frame Launch was last pressed
+    u32 paused_beat_ = 0;
+    bool resume_sent_ = false;
+    std::optional<std::chrono::steady_clock::time_point> last_press_;
     std::optional<u32> checked_at_; ///< the frame the check ran
+    u32 last_tick_ = 0;
+    std::chrono::steady_clock::time_point last_tick_at_;
     std::optional<u32> over_at_;    ///< the frame the game reached its end
     bool done_ = false;
     std::string failure_;

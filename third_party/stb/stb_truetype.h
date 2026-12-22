@@ -1600,13 +1600,13 @@ static void stbtt_setvertex(stbtt_vertex *v, stbtt_uint8 type, stbtt_int32 x, st
    v->cy = (stbtt_int16) cy;
 }
 
-static int stbtt__GetGlyfOffset(const stbtt_fontinfo *info, int glyph_index)
+static int stbtt__GetGlyfRange(const stbtt_fontinfo *info, int glyph_index, int *g_end)
 {
    int g1,g2;
 
    STBTT_assert(!info->cff.size);
 
-   if (glyph_index >= info->numGlyphs) return -1; // glyph index out of range
+   if (glyph_index < 0 || glyph_index >= info->numGlyphs) return -1; // glyph index out of range
    if (info->indexToLocFormat >= 2)    return -1; // unknown index->glyph map format
 
    if (info->indexToLocFormat == 0) {
@@ -1617,7 +1617,14 @@ static int stbtt__GetGlyfOffset(const stbtt_fontinfo *info, int glyph_index)
       g2 = info->glyf + ttULONG (info->data + info->loca + glyph_index * 4 + 4);
    }
 
-   return g1==g2 ? -1 : g1; // if length is 0, return -1
+   if (g1 < info->glyf || g2 <= g1) return -1; // empty or invalid range
+   if (g_end) *g_end = g2;
+   return g1;
+}
+
+static int stbtt__GetGlyfOffset(const stbtt_fontinfo *info, int glyph_index)
+{
+   return stbtt__GetGlyfRange(info, glyph_index, NULL);
 }
 
 static int stbtt__GetGlyphInfoT2(const stbtt_fontinfo *info, int glyph_index, int *x0, int *y0, int *x1, int *y1);
@@ -1671,18 +1678,21 @@ static int stbtt__close_shape(stbtt_vertex *vertices, int num_vertices, int was_
    return num_vertices;
 }
 
-static int stbtt__GetGlyphShapeTT(const stbtt_fontinfo *info, int glyph_index, stbtt_vertex **pvertices)
+static int stbtt__GetGlyphShapeTT_depth(const stbtt_fontinfo *info, int glyph_index, stbtt_vertex **pvertices, int depth)
 {
    stbtt_int16 numberOfContours;
    stbtt_uint8 *endPtsOfContours;
    stbtt_uint8 *data = info->data;
    stbtt_vertex *vertices=0;
    int num_vertices=0;
-   int g = stbtt__GetGlyfOffset(info, glyph_index);
+   int g_end = 0;
+   int g = stbtt__GetGlyfRange(info, glyph_index, &g_end);
+   stbtt_uint8 *glyf_end;
 
    *pvertices = NULL;
 
-   if (g < 0) return 0;
+   if (g < 0 || depth > 16 || g_end - g < 10) return 0;
+   glyf_end = data + g_end;
 
    numberOfContours = ttSHORT(data + g);
 
@@ -1691,11 +1701,24 @@ static int stbtt__GetGlyphShapeTT(const stbtt_fontinfo *info, int glyph_index, s
       stbtt_int32 ins, i,j=0,m,n, next_move, was_off=0, off, start_off=0;
       stbtt_int32 x,y,cx,cy,sx,sy, scx,scy;
       stbtt_uint8 *points;
+      if (g_end - g < 10 + numberOfContours * 2 + 2)
+         return 0;
       endPtsOfContours = (data + g + 10);
       ins = ttUSHORT(data + g + 10 + numberOfContours * 2);
+      if (ins < 0 || g_end - g < 10 + numberOfContours * 2 + 2 + ins)
+         return 0;
       points = data + g + 10 + numberOfContours * 2 + 2 + ins;
 
+      // CVE-2026-18497: validate contour endpoints are monotonic and non-empty
+      for (i = 0; i < numberOfContours; ++i) {
+         stbtt_int32 end_pt = ttUSHORT(endPtsOfContours + i * 2);
+         if (i > 0 && end_pt < ttUSHORT(endPtsOfContours + (i - 1) * 2))
+            return 0;
+      }
+
       n = 1+ttUSHORT(endPtsOfContours + numberOfContours*2-2);
+      if (n <= 0)
+         return 0;
 
       m = n + 2*numberOfContours;  // a loose bound on how many vertices we might need
       vertices = (stbtt_vertex *) STBTT_malloc(m * sizeof(vertices[0]), info->userdata);
@@ -1715,9 +1738,18 @@ static int stbtt__GetGlyphShapeTT(const stbtt_fontinfo *info, int glyph_index, s
 
       for (i=0; i < n; ++i) {
          if (flagcount == 0) {
+            if (points >= glyf_end) {
+               STBTT_free(vertices, info->userdata);
+               return 0;
+            }
             flags = *points++;
-            if (flags & 8)
+            if (flags & 8) {
+               if (points >= glyf_end) {
+                  STBTT_free(vertices, info->userdata);
+                  return 0;
+               }
                flagcount = *points++;
+            }
          } else
             --flagcount;
          vertices[off+i].type = flags;
@@ -1728,10 +1760,18 @@ static int stbtt__GetGlyphShapeTT(const stbtt_fontinfo *info, int glyph_index, s
       for (i=0; i < n; ++i) {
          flags = vertices[off+i].type;
          if (flags & 2) {
+            if (points >= glyf_end) {
+               STBTT_free(vertices, info->userdata);
+               return 0;
+            }
             stbtt_int16 dx = *points++;
             x += (flags & 16) ? dx : -dx; // ???
          } else {
             if (!(flags & 16)) {
+               if (glyf_end - points < 2) {
+                  STBTT_free(vertices, info->userdata);
+                  return 0;
+               }
                x = x + (stbtt_int16) (points[0]*256 + points[1]);
                points += 2;
             }
@@ -1744,10 +1784,18 @@ static int stbtt__GetGlyphShapeTT(const stbtt_fontinfo *info, int glyph_index, s
       for (i=0; i < n; ++i) {
          flags = vertices[off+i].type;
          if (flags & 4) {
+            if (points >= glyf_end) {
+               STBTT_free(vertices, info->userdata);
+               return 0;
+            }
             stbtt_int16 dy = *points++;
             y += (flags & 32) ? dy : -dy; // ???
          } else {
             if (!(flags & 32)) {
+               if (glyf_end - points < 2) {
+                  STBTT_free(vertices, info->userdata);
+                  return 0;
+               }
                y = y + (stbtt_int16) (points[0]*256 + points[1]);
                points += 2;
             }
@@ -1767,6 +1815,11 @@ static int stbtt__GetGlyphShapeTT(const stbtt_fontinfo *info, int glyph_index, s
             if (i != 0)
                num_vertices = stbtt__close_shape(vertices, num_vertices, was_off, start_off, sx,sy,scx,scy,cx,cy);
 
+            if (j >= numberOfContours) {
+               STBTT_free(vertices, info->userdata);
+               return 0;
+            }
+
             // now start the new one
             start_off = !(flags & 1);
             if (start_off) {
@@ -1774,7 +1827,10 @@ static int stbtt__GetGlyphShapeTT(const stbtt_fontinfo *info, int glyph_index, s
                // where we can start, and we need to save some state for when we wraparound.
                scx = x;
                scy = y;
-               if (!(vertices[off+i+1].type & 1)) {
+               if (i + 1 >= n) {
+                  sx = x;
+                  sy = y;
+               } else if (!(vertices[off+i+1].type & 1)) {
                   // next point is also a curve point, so interpolate an on-point curve
                   sx = (x + (stbtt_int32) vertices[off+i+1].x) >> 1;
                   sy = (y + (stbtt_int32) vertices[off+i+1].y) >> 1;
@@ -1821,14 +1877,26 @@ static int stbtt__GetGlyphShapeTT(const stbtt_fontinfo *info, int glyph_index, s
          stbtt_vertex *comp_verts = 0, *tmp = 0;
          float mtx[6] = {1,0,0,1,0,0}, m, n;
 
+         if (glyf_end - comp < 4) {
+            if (vertices) STBTT_free(vertices, info->userdata);
+            return 0;
+         }
          flags = ttSHORT(comp); comp+=2;
          gidx = ttSHORT(comp); comp+=2;
 
          if (flags & 2) { // XY values
             if (flags & 1) { // shorts
+               if (glyf_end - comp < 4) {
+                  if (vertices) STBTT_free(vertices, info->userdata);
+                  return 0;
+               }
                mtx[4] = ttSHORT(comp); comp+=2;
                mtx[5] = ttSHORT(comp); comp+=2;
             } else {
+               if (glyf_end - comp < 2) {
+                  if (vertices) STBTT_free(vertices, info->userdata);
+                  return 0;
+               }
                mtx[4] = ttCHAR(comp); comp+=1;
                mtx[5] = ttCHAR(comp); comp+=1;
             }
@@ -1838,13 +1906,25 @@ static int stbtt__GetGlyphShapeTT(const stbtt_fontinfo *info, int glyph_index, s
             STBTT_assert(0);
          }
          if (flags & (1<<3)) { // WE_HAVE_A_SCALE
+            if (glyf_end - comp < 2) {
+               if (vertices) STBTT_free(vertices, info->userdata);
+               return 0;
+            }
             mtx[0] = mtx[3] = ttSHORT(comp)/16384.0f; comp+=2;
             mtx[1] = mtx[2] = 0;
          } else if (flags & (1<<6)) { // WE_HAVE_AN_X_AND_YSCALE
+            if (glyf_end - comp < 4) {
+               if (vertices) STBTT_free(vertices, info->userdata);
+               return 0;
+            }
             mtx[0] = ttSHORT(comp)/16384.0f; comp+=2;
             mtx[1] = mtx[2] = 0;
             mtx[3] = ttSHORT(comp)/16384.0f; comp+=2;
          } else if (flags & (1<<7)) { // WE_HAVE_A_TWO_BY_TWO
+            if (glyf_end - comp < 8) {
+               if (vertices) STBTT_free(vertices, info->userdata);
+               return 0;
+            }
             mtx[0] = ttSHORT(comp)/16384.0f; comp+=2;
             mtx[1] = ttSHORT(comp)/16384.0f; comp+=2;
             mtx[2] = ttSHORT(comp)/16384.0f; comp+=2;
@@ -1856,7 +1936,7 @@ static int stbtt__GetGlyphShapeTT(const stbtt_fontinfo *info, int glyph_index, s
          n = (float) STBTT_sqrt(mtx[2]*mtx[2] + mtx[3]*mtx[3]);
 
          // Get indexed glyph.
-         comp_num_verts = stbtt_GetGlyphShape(info, gidx, &comp_verts);
+         comp_num_verts = stbtt__GetGlyphShapeTT_depth(info, gidx, &comp_verts, depth + 1);
          if (comp_num_verts > 0) {
             // Transform vertices.
             for (i = 0; i < comp_num_verts; ++i) {
@@ -1892,6 +1972,11 @@ static int stbtt__GetGlyphShapeTT(const stbtt_fontinfo *info, int glyph_index, s
 
    *pvertices = vertices;
    return num_vertices;
+}
+
+static int stbtt__GetGlyphShapeTT(const stbtt_fontinfo *info, int glyph_index, stbtt_vertex **pvertices)
+{
+   return stbtt__GetGlyphShapeTT_depth(info, glyph_index, pvertices, 0);
 }
 
 typedef struct
