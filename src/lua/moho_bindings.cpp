@@ -668,19 +668,35 @@ static const MethodEntry ui_group_methods[] = {
 /// Helper: read DDS width/height from VFS file data.
 /// DDS header: bytes 12-15 = height, bytes 16-19 = width.
 std::pair<i32, i32> read_dds_dimensions(lua_State* L, const std::string& path) {
+    auto* reg = get_ui_registry(L);
+    if (reg) {
+        const auto& cache = reg->dds_dim_cache();
+        if (const auto it = cache.find(path); it != cache.end()) {
+            return it->second;
+        }
+    }
     auto* vfs = lua::LuaState::get_vfs(L);
     if (!vfs) return {0, 0};
     auto data = vfs->read_file(path);
-    if (!data || data->size() < 128) return {0, 0};
-    // Validate DDS magic "DDS " = 0x20534444
-    u32 magic;
-    std::memcpy(&magic, data->data(), 4);
-    if (magic != 0x20534444) return {0, 0};
-    u32 h_raw, w_raw;
-    std::memcpy(&h_raw, data->data() + 12, 4);
-    std::memcpy(&w_raw, data->data() + 16, 4);
-    if (h_raw > 65536 || w_raw > 65536) return {0, 0};
-    return {static_cast<i32>(w_raw), static_cast<i32>(h_raw)};
+    std::pair<i32, i32> result{0, 0};
+    if (data && data->size() >= 128) {
+        // Validate DDS magic "DDS " = 0x20534444
+        u32 magic = 0;
+        std::memcpy(&magic, data->data(), 4);
+        if (magic == 0x20534444u) {
+            u32 h_raw = 0;
+            u32 w_raw = 0;
+            std::memcpy(&h_raw, data->data() + 12, 4);
+            std::memcpy(&w_raw, data->data() + 16, 4);
+            if (h_raw <= 65536 && w_raw <= 65536) {
+                result = {static_cast<i32>(w_raw), static_cast<i32>(h_raw)};
+            }
+        }
+    }
+    if (reg) {
+        reg->dds_dim_cache().emplace(path, result);
+    }
+    return result;
 }
 
 std::pair<i32, i32> ui_texture_dimensions(lua_State* L, const std::string& path, i32 border) {

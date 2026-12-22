@@ -958,6 +958,12 @@ TEST_CASE("UnitRenderer StaticPropGrid tombstone filtering, playable_rect birth 
     REQUIRE(ur.mesh_groups()[0].instance_count == 1);
     // prop_b stayed kUnborn while hidden at tick 10, so its birth stamps tick 20 when revealed!
     CHECK(ur.mesh_instances()[ur.mesh_groups()[0].instance_offset].shader_time == 20.0f);
+    // Steady-state frame reuses cached static prop MeshInstance instead of rebuilding matrices.
+    const osc::u64 hits_before = ur.static_prop_instance_cache_hits();
+    const osc::u64 misses_before = ur.static_prop_instance_cache_misses();
+    r.render(osc::sim::FrameView(&snap, &snap, 1.0f), events, nullptr, lua.raw());
+    CHECK(ur.static_prop_instance_cache_hits() > hits_before);
+    CHECK(ur.static_prop_instance_cache_misses() == misses_before);
     (void)prop_b;
 
     // Strategic zoom (!meshes_drawn): evaluates zero static props and zero rebuilds.
@@ -1352,4 +1358,39 @@ TEST_CASE("Wave 7 R7c/R7f: MeshCache LODSet epoch cache, pose_version skip, and 
     }
     CHECK(r.gpu_uploads().reused_batches_total() >= reused_before + 2);
     CHECK(r.gpu_uploads().allocated_batches_total() <= alloc_before + 1);
+}
+
+TEST_CASE("Wave E: TextureCache uses a bounded worker pool and respects per-frame upload budget",
+          "[renderer][textures]") {
+    if (!osc::test::vulkan_device()) SKIP("no Vulkan device");
+
+    auto files = std::make_unique<osc::test::MemoryMount>();
+    for (int i = 0; i < 20; ++i) {
+        files->add(fmt::format("/textures/wave_e_{}.dds", i), white_dds());
+    }
+    osc::vfs::VirtualFileSystem vfs;
+    vfs.mount("/", std::move(files));
+
+    osc::renderer::Renderer r;
+    REQUIRE(r.init(64, 64, "wave_e_tex_pool", /*offscreen=*/true));
+    r.init_ui_caches(&vfs);
+
+    auto& tc = r.texture_cache();
+    for (int i = 0; i < 20; ++i) {
+        CHECK(tc.get(fmt::format("/textures/wave_e_{}.dds", i)) == nullptr);
+    }
+    CHECK(tc.worker_count() == osc::renderer::TextureCache::kAsyncWorkerCount);
+    tc.wait_reads();
+    CHECK(tc.loading() == 20);
+
+    // Budgeted flush uploads at most 4 textures per call.
+    tc.flush_uploads(4);
+    CHECK(tc.loading() == 16);
+
+    // Unlimited flush drains the rest cleanly.
+    tc.flush_uploads();
+    CHECK(tc.loading() == 0);
+    for (int i = 0; i < 20; ++i) {
+        CHECK(tc.get(fmt::format("/textures/wave_e_{}.dds", i)) != nullptr);
+    }
 }

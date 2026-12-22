@@ -357,10 +357,11 @@ void StateIO::save(StateWriter& w, const ArmyBrain& a, const SimState& sim) {
             }
         }
     }
-    w.size(a.platoons_.size());
-    for (const auto& p : a.platoons_) save(w, *p);
-    // unit_platoon_index_, live_platoons_, named_platoons_, army_pool_: derived from platoons_
-    // (restored by rebuild_platoon_indices on load).
+    // platoons_: serialize only live_platoons_ so disbanded platoons are not saved;
+    // unit_platoon_index_, live_platoons_, named_platoons_, army_pool_, destroyed_platoons_:
+    // derived/transient (restored by rebuild_platoon_indices on load).
+    w.size(a.live_platoons_.size());
+    for (const Platoon* p : a.live_platoons_) save(w, *p);
     w.u32v(a.next_platoon_id_);
     save(w, a.path_queue_, sim);
 }

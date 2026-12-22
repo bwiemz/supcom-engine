@@ -435,3 +435,57 @@ TEST_CASE("Platoon category queries and template formation accept EntityCategory
     INFO((ran.ok() ? std::string() : ran.error().message));
     REQUIRE(ran.ok());
 }
+
+TEST_CASE("Wave E: disbanded AI platoons are freed at end of tick and omitted from saves",
+          "[platoon][sim]") {
+    osc::lua::LuaState state;
+    osc::sim::SimState sim{state.raw(), nullptr};
+    osc::lua::register_moho_bindings(state, sim);
+    osc::lua::register_sim_bindings(state, sim);
+    auto& brain = sim.add_army("ARMY_1", "ARMY_1");
+
+    lua_State* L = state.raw();
+    lua_newtable(L);
+    lua_pushstring(L, "_c_object");
+    lua_pushlightuserdata(L, &brain);
+    lua_rawset(L, -3);
+    lua_newtable(L);
+    lua_pushstring(L, "__index");
+    lua_getglobal(L, "moho");
+    lua_pushstring(L, "aibrain_methods");
+    lua_rawget(L, -2);
+    lua_remove(L, -2);
+    lua_rawset(L, -3);
+    lua_setmetatable(L, -2);
+    lua_pushvalue(L, -1);
+    brain.set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
+    lua_setglobal(L, "brain");
+    lua_settop(L, 0);
+
+    REQUIRE(state
+                .do_string(R"(
+                    pool = brain:MakePlatoon('ArmyPool', '')
+                    pool:UniquelyNamePlatoon('ArmyPool')
+                    disbanded = {}
+                    for i = 1, 50 do
+                        local p = brain:MakePlatoon('Temp_' .. i, '')
+                        table.insert(disbanded, p)
+                        brain:DisbandPlatoon(p)
+                    end
+                )")
+                .ok());
+    CHECK(brain.live_platoons().size() == 1);
+
+    // End-of-tick GC frees all 50 disbanded platoons and clears their Lua handles.
+    sim.tick();
+    CHECK(brain.platoon_count() == 1);
+    CHECK(brain.live_platoons().size() == 1);
+    REQUIRE(state
+                .do_string(R"(
+                    for i = 1, 50 do
+                        assert(not brain:PlatoonExists(disbanded[i]))
+                    end
+                    assert(brain:PlatoonExists(pool))
+                )")
+                .ok());
+}

@@ -166,6 +166,10 @@ bool App::Window::frame() {
 
     pace_play_for(frame_started);
 
+    // Reclaim memory held by UI controls destroyed during this frame.
+    renderer.ui_dispatch().prune_destroyed();
+    ui_registry.collect_garbage();
+
     if (exit_requested()) {
         quiesce_sim();
         return false;

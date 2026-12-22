@@ -104,6 +104,14 @@ void UIDispatch::on_mouse_button(i32 button, i32 action, i32 mods, f64 now) {
 void UIDispatch::on_cursor_pos(f64 x, f64 y) {
     mouse_x_ = x;
     mouse_y_ = y;
+    // Coalesce consecutive mouse moves with identical button state so high-rate
+    // mice don't repeat full UI hit-testing multiple times in a single frame.
+    if (!pending_events_.empty() && pending_events_.back().type == UIEventType::MOUSE_MOTION &&
+        pending_events_.back().buttons == buttons_down_) {
+        pending_events_.back().mouse_x = x;
+        pending_events_.back().mouse_y = y;
+        return;
+    }
     UIEvent e;
     e.type = UIEventType::MOUSE_MOTION;
     e.mouse_x = x;

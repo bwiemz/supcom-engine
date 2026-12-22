@@ -2527,7 +2527,7 @@ void Renderer::prepare_live_and_ui(const sim::FrameView& view, sim::WorldEvents&
             }
             // Finalize async texture uploads (GpuUploads-only; independent of slot fi)
             // so newly decoded UI bitmaps are ready during CPU UI collection.
-            texture_cache_.flush_uploads();
+            texture_cache_.flush_uploads(TextureCache::kFrameUploadBudget);
             update_system_cursor(L);
             ui_renderer_.set_scale(ui_scale_);
             if (L) {
@@ -2608,7 +2608,7 @@ void Renderer::render_snapshot(const sim::FrameView& view, const BuildGhost* gho
     minimap_renderer_.begin_frame();
 
     // Finalize any async texture loads that completed since Phase A
-    texture_cache_.flush_uploads();
+    texture_cache_.flush_uploads(TextureCache::kFrameUploadBudget);
 
     // View-projection matrix (computed early for frustum culling)
     use_view(prepared_views_.front());
@@ -3725,7 +3725,7 @@ void Renderer::render_ui_only(lua_State* L, ui::UIControlRegistry* ui_registry) 
     ui_renderer_.set_frame_index(fi);
 
     // Flush pending texture uploads BEFORE starting the command buffer
-    texture_cache_.flush_uploads();
+    texture_cache_.flush_uploads(TextureCache::kFrameUploadBudget);
 
     // The frame's step, as render() takes it (fixed for scripted runs and
     // captures).

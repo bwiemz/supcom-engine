@@ -324,6 +324,11 @@ void Entity::set_orientation(const Quaternion& o) {
 
 void Entity::advance_coords() {
     placed_ = true;
+    const bool last_changed =
+        last_position_.x != position_.x || last_position_.y != position_.y ||
+        last_position_.z != position_.z || last_orientation_.x != orientation_.x ||
+        last_orientation_.y != orientation_.y || last_orientation_.z != orientation_.z ||
+        last_orientation_.w != orientation_.w;
     last_position_ = position_;
     last_orientation_ = orientation_;
     const bool moved = position_.x != pending_position_.x || position_.y != pending_position_.y ||
@@ -341,6 +346,8 @@ void Entity::advance_coords() {
         if (is_prop()) {
             notify_prop_changed();
         }
+    } else if (registry_ && last_changed && is_prop()) {
+        notify_prop_changed();
     }
     if ((moved || turned) && sim_ && !sim_->destroying()) {
         sim_->on_entity_coords_advanced(*this);

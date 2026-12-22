@@ -3,6 +3,7 @@
 #include "core/types.hpp"
 #include "sim/collision_cells.hpp"
 #include "sim/entity_id.hpp"
+#include "sim/fnv.hpp"
 #include "sim/id_pool.hpp"
 #include "sim/line_collider_grid.hpp"
 #include "sim/sim_random.hpp"
@@ -586,9 +587,33 @@ public:
 
     /// Per-army gone recon entity queues for SimState::forget_gone(army).
     static constexpr size_t kReconVisArmies = 16;
+    void set_active_recon_armies(u32 count) {
+        active_recon_armies_ = std::min<u32>(count, static_cast<u32>(kReconVisArmies));
+    }
+    u32 active_recon_armies() const { return active_recon_armies_; }
     void note_recon_entity_gone(EntityId id) const;
     std::vector<EntityId> take_gone_recon_entities(u32 army) const;
     void clear_gone_recon_entities(u32 army) const;
+
+    /// Incremental bucketed prop checksum (256 serials per bucket) so steady-state
+    /// ticks only re-hash prop buckets touched since the last beat_checksum().
+    template <typename MixFn> void mix_prop_checksums(Fnv& out, MixFn&& mix_entity_fn) const {
+        out.mix(0x50524f505343484bull); // "PROPSCHK"
+        for (PropChecksumBucket& b : prop_checksum_buckets_) {
+            if (b.props.empty()) continue;
+            if (b.dirty) {
+                Fnv bf;
+                for (const Entity* p : b.props) {
+                    mix_entity_fn(bf, *p);
+                }
+                b.hash = bf.h;
+                b.dirty = false;
+                ++prop_checksum_rehashes_;
+            }
+            out.mix(b.hash);
+        }
+    }
+    u64 prop_checksum_rehashes() const { return prop_checksum_rehashes_; }
 
     /// Clear and mark dirty all derived unit indexes (e.g. after StateIO::load).
     void invalidate_unit_indexes() const;
@@ -1013,6 +1038,18 @@ private:
     mutable bool jammer_units_dirty_ = false;
     mutable std::vector<EntityId> dirty_blips_;
     mutable std::array<std::vector<EntityId>, kReconVisArmies> gone_recon_entities_;
+    u32 active_recon_armies_ = static_cast<u32>(kReconVisArmies);
+    struct PropChecksumBucket {
+        std::vector<const Entity*> props;
+        u64 hash = 0;
+        bool dirty = true;
+    };
+    mutable std::vector<PropChecksumBucket> prop_checksum_buckets_;
+    mutable u64 prop_checksum_rehashes_ = 0;
+    void add_prop_checksum_entry(const Entity& e);
+    void remove_prop_checksum_entry(const Entity& e);
+    void mark_prop_checksum_dirty(const Entity& e) const;
+    void mark_all_prop_checksums_dirty() const;
     struct DirtyCoordEntry {
         u64 seq = 0;
         Entity* entity = nullptr;

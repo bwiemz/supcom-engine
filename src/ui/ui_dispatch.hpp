@@ -89,6 +89,7 @@ public:
         last_press_time_ = -1.0;
         ++flushes_;
     }
+    size_t pending_event_count() const { return pending_events_.size(); }
 
     /// The control currently under the mouse (for enter/exit tracking).
     UIControl* hover_control() const { return hover_control_; }
@@ -100,6 +101,16 @@ public:
         mouseover_list_ = nullptr;
         mouseover_row_ = -1;
         alpha_masks_.clear();
+    }
+    /// Clear cached raw pointers to any controls marked destroyed (call before
+    /// UIControlRegistry::collect_garbage()).
+    void prune_destroyed() {
+        if (hover_control_ && hover_control_->destroyed()) hover_control_ = nullptr;
+        if (thumb_drag_ && thumb_drag_->destroyed()) thumb_drag_ = nullptr;
+        if (mouseover_list_ && mouseover_list_->destroyed()) {
+            mouseover_list_ = nullptr;
+            mouseover_row_ = -1;
+        }
     }
 
     /// Current mouse position (updated by cursor pos callback).

@@ -340,8 +340,10 @@ void StateIO::save(StateWriter& w, const EntityRegistry& reg) {
     // projectile_pool_: transient chunked memory arena for pooled Projectiles (live state is in
     // entities_).
     // graveyard_ is empty between ticks, removed_slots_ is order_'s own.
-    // static_prop_gen_, static_props_cache_, dynamic_prop_ids_, static_prop_tombstones_:
-    // transient WorldSnapshot prop cache (reset and bumped on load).
+    // static_prop_gen_, static_props_cache_, dynamic_prop_ids_, static_prop_tombstones_,
+    // prop_checksum_buckets_, prop_checksum_rehashes_, active_recon_armies_:
+    // transient WorldSnapshot prop cache, incremental prop checksum buckets, and army count
+    // (reset and rebuilt on load).
     // next_seq_ and the slots' seqs only find a slot, so a load numbers the
     // entities afresh in order_'s order.
     std::vector<std::reference_wrapper<const Entity>> live;
@@ -417,6 +419,7 @@ void StateIO::load(StateReader& r, EntityRegistry& reg, SimState& sim) {
     reg.static_props_cache_.reset();
     reg.dynamic_prop_ids_.clear();
     reg.static_prop_tombstones_.clear();
+    reg.prop_checksum_buckets_.clear();
     reg.bump_static_prop_gen();
     reg.next_seq_ = 1;
     reg.id_pools_.clear();
@@ -498,8 +501,12 @@ void StateIO::load(StateReader& r, EntityRegistry& reg, SimState& sim) {
         e->set_registry_seq(seq);
         reg.order_.push_back({id, e.get(), seq});
         if (e->is_unit()) reg.unit_order_.push_back({id, e.get(), seq});
-        if (e->is_prop()) reg.prop_order_.push_back({id, e.get(), seq});
-        else reg.non_prop_order_.push_back({id, e.get(), seq});
+        if (e->is_prop()) {
+            reg.prop_order_.push_back({id, e.get(), seq});
+            reg.add_prop_checksum_entry(*e);
+        } else {
+            reg.non_prop_order_.push_back({id, e.get(), seq});
+        }
         reg.live_.insert(e.get());
         Entity& placed = *e;
         reg.entities_.insert(id, std::move(e));
@@ -1108,6 +1115,7 @@ void StateIO::load(StateReader& r, SimState& sim) {
     load_path_maps(r, sim);
     sim.path_speculator_.reset();
     sim.effect_detached_full_scan_ = true;
+    sim.entity_registry_.set_active_recon_armies(static_cast<u32>(sim.armies_.size()));
 }
 
 // ------------------------------------------------------------- Snapshot

@@ -93,8 +93,7 @@ void MovieTextures::prepare(const ui::UIControlRegistry& registry, u32 fi) {
     }
 
     std::unordered_set<const ui::UIControl*> seen;
-    for (const auto& ptr : registry.all()) {
-        const ui::UIControl* ctrl = ptr.get();
+    for (const ui::UIControl* ctrl : registry.movies()) {
         if (!ctrl || ctrl->destroyed()) continue;
         const video::MoviePlayer* movie = ctrl->movie_player();
         if (!movie || !movie->loaded()) continue;
