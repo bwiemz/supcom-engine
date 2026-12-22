@@ -51,7 +51,7 @@ Quaternion quat_from_axis_angle_moho(Vector3 axis_angle);
 
 /// QuatCrossAdd: the shortest rotation from `from` to `to` (neither need be
 /// unit length), by their half vector. Opposite directions give the half
-/// turn about `from`.
+/// turn about Y.
 Quaternion shortest_arc(Vector3 from, Vector3 to);
 
 /// RotateQuatByAngle: `q` (a rotation) cut to `angle` radians if it turns
