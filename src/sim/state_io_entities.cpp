@@ -1439,7 +1439,8 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     // in the same update.
     // nav_requested_, nav_speed_ and course_ aren't saved: each update clears or sets them before
     // they are read. Nor are destroyed_before_orders_, set for its order step alone, and
-    // mobile_build_ended_, whose order goes in the step that sets it.
+    // mobile_build_ended_, whose order goes in the step that sets it, or ending_reclaim_ and
+    // ending_enhance_, set only as the unit's script hears of the end.
     w.u32v(u.build_command_id_);
     w.b(u.build_released_with_order_);
     w.b(u.build_repairs_);
