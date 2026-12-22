@@ -454,6 +454,7 @@ void StateIO::save(StateWriter& w, const UnitCommand& c) {
     w.b(c.goal_prepared);
     w.vec3(c.prepared_goal);
     w.vec3(c.prepared_for);
+    w.id(c.blip);
 }
 
 void StateIO::load(StateReader& r, UnitCommand& c) {
@@ -532,6 +533,7 @@ void StateIO::load(StateReader& r, UnitCommand& c) {
     c.goal_prepared = r.b();
     c.prepared_goal = r.vec3();
     c.prepared_for = r.vec3();
+    c.blip = r.id();
 }
 
 // ------------------------------------------------------------- Navigator

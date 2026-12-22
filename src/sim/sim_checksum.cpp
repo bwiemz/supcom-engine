@@ -433,6 +433,10 @@ void mix_command(Fnv& orders, const UnitCommand& cmd, bool need_unpack) {
     mix_vec(orders, cmd.target_pos);
     orders.mix(cmd.command_id);
     mix_str(orders, cmd.blueprint_id);
+    if (cmd.blip) {
+        orders.mix(0x424c4950u); // "BLIP"
+        orders.mix(cmd.blip);
+    }
     orders.mix((cmd.launched ? 1u : 0u) | (cmd.started ? 2u : 0u) | (cmd.approached ? 4u : 0u) |
                (cmd.in_band ? 8u : 0u));
     orders.mix(cmd.beacon_id);

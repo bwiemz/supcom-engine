@@ -3231,3 +3231,115 @@ TEST_CASE("A repairer in reach that stands where it doesn't fit walks off first"
     CHECK(eng.navigator().goal().z == 100.5f);
     tick_until([&] { walk.w.sim.tick(); }, "it repairs", 100, [&] { return eng.is_repairing(); });
 }
+
+TEST_CASE("An order on a blip acts on its unit, in sight or only on radar",
+          "[tick-phases][recon][blip][commands]") {
+    const char* sense = GENERATE("Vision", "Radar");
+    Recon w(2);
+    w.eye("eye", 0, 100.0f, 100.0f, sense, 40.0f);
+    Unit& a = w.make("a", "tank", 1, 95.0f, 100.0f);
+    w.arm(a, nullptr);
+    Unit& t = w.make("t", "tank", 2, 130.0f, 100.0f);
+    Unit& other = w.make("o", "tank", 2, 130.0f, 105.0f);
+    w.tick_to(4);
+    const osc::sim::ReconBlip* blip = w.sim.blip_of(t, 0);
+    const osc::sim::ReconBlip* other_blip = w.sim.blip_of(other, 0);
+    REQUIRE(blip);
+    REQUIRE(other_blip);
+    REQUIRE((blip->flags[0] & osc::sim::SimState::kReconLOS) == (sense[0] == 'V' ? 1 : 0));
+    UnitCommand attack = order(CommandType::Attack, blip->id);
+    attack.command_id = 7;
+    w.sim.schedule_command(0, {a.entity_id()}, attack, true);
+    w.sim.tick();
+    REQUIRE_FALSE(a.command_queue().empty());
+    CHECK(a.command_queue().front().target_id == t.entity_id());
+    CHECK(a.command_queue().front().blip == blip->id);
+
+    osc::sim::SimCallbackEntry retarget = callback(osc::sim::kSetCommandTargetCallback);
+    retarget.args["Command"] = 7.0;
+    retarget.args["Target"] = static_cast<double>(other_blip->id.key());
+    retarget.unit_ids = {a.entity_id()};
+    w.sim.submit_callback(retarget);
+    w.sim.tick();
+    REQUIRE_FALSE(a.command_queue().empty());
+    CHECK(a.command_queue().front().target_id == other.entity_id());
+    CHECK(a.command_queue().front().blip == other_blip->id);
+}
+
+TEST_CASE("An attack on a blip whose unit is gone goes to the blip's place and ends there within "
+          "the attacker's reach",
+          "[tick-phases][recon][blip][commands]") {
+    const bool died_first = GENERATE(true, false);
+    Recon w(2);
+    w.eye("eye", 0, 100.0f, 100.0f, "Vision", 20.0f);
+    Unit& a = w.make("a", "tank", 1, 60.0f, 100.0f);
+    w.arm(a, nullptr);
+    REQUIRE(w.run("Plain.OnKilled = function(self) EM.Destroy(self) end"));
+    const osc::sim::EntityId target =
+        w.make("s", died_first ? "block" : "tank", 2, 110.0f, 100.0f).entity_id();
+    w.tick_to(5);
+    osc::sim::EntityId blip_id;
+    for (const auto& [id, b] : w.sim.recon_blips()) {
+        if (b.source == target) {
+            blip_id = id;
+        }
+    }
+    REQUIRE(blip_id);
+    if (died_first) {
+        REQUIRE(w.run("Warp(eye, {200, 10, 200})"));
+        w.tick_to(9);
+        REQUIRE(w.run("s:Kill()"));
+        w.tick_to(13);
+        REQUIRE(w.sim.find_blip(blip_id));
+        REQUIRE((w.sim.find_blip(blip_id)->flags[0] & osc::sim::SimState::kReconMaybeDead) != 0);
+    }
+    const osc::sim::Vector3 place = w.sim.find_blip(blip_id)->position;
+    w.sim.schedule_command(0, {a.entity_id()}, order(CommandType::Attack, blip_id), true);
+    w.sim.tick();
+    REQUIRE_FALSE(a.command_queue().empty());
+    if (!died_first) {
+        REQUIRE(w.run("s:Kill()"));
+        w.sim.tick();
+        REQUIRE_FALSE(a.command_queue().empty());
+    }
+    CHECK(a.command_queue().front().target_pos.x == place.x);
+    CHECK(a.command_queue().front().target_pos.z == place.z);
+    tick_until([&] { w.sim.tick(); }, "the attack ends", 600,
+               [&] { return a.command_queue().empty(); });
+    const f32 dx = a.position().x - place.x;
+    const f32 dz = a.position().z - place.z;
+    CHECK(dx * dx + dz * dz <= 30.0f * 30.0f);
+    CHECK(dx * dx + dz * dz > 25.0f * 25.0f);
+}
+
+TEST_CASE("An attack on a blip with an order after it lasts while the blip does, its unit dead, "
+          "and one on the unit ends as the unit dies",
+          "[tick-phases][recon][blip][commands]") {
+    const bool on_blip = GENERATE(true, false);
+    Recon w(2);
+    w.eye("eye", 0, 100.0f, 100.0f, "Vision", 20.0f);
+    Unit& a = w.make("a", "tank", 1, 60.0f, 100.0f);
+    w.arm(a, nullptr);
+    REQUIRE(w.run("Plain.OnKilled = function(self) EM.Destroy(self) end"));
+    Unit& t = w.make("t", "tank", 2, 110.0f, 100.0f);
+    w.tick_to(5);
+    const osc::sim::ReconBlip* blip = w.sim.blip_of(t, 0);
+    REQUIRE(blip);
+    const osc::sim::EntityId blip_id = blip->id;
+    w.sim.schedule_command(0, {a.entity_id()},
+                           order(CommandType::Attack, on_blip ? blip_id : t.entity_id()), true);
+    UnitCommand move = order(CommandType::Move, {});
+    move.target_pos = {60.0f, 0.0f, 140.0f};
+    w.sim.schedule_command(0, {a.entity_id()}, move, false);
+    w.sim.tick();
+    REQUIRE(a.command_queue().size() == 2);
+    REQUIRE(a.command_queue().front().type == CommandType::Attack);
+    REQUIRE(w.run("t:Kill()"));
+    w.sim.tick();
+    CHECK(a.command_queue().front().type == (on_blip ? CommandType::Attack : CommandType::Move));
+    tick_until([&] { w.sim.tick(); }, "the move is next", 10,
+               [&] { return a.command_queue().front().type == CommandType::Move; });
+    if (on_blip) {
+        CHECK_FALSE(w.sim.find_blip(blip_id));
+    }
+}
