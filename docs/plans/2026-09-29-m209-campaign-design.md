@@ -41,7 +41,7 @@ such as a lobby, a replay or a save: `opensupcom --map /maps/X1CA_001/X1CA_001_s
 | Blips | `unit:GetBlip(army)` | One object per unit and army, an instance of `/lua/sim/Blip.lua`'s `Blip`. Its destroy hooks are what objectives use. Its `OnDestroy` runs once its unit is gone. |
 | | `blip:BeenDestroyed()` | True once its unit is gone, since the blip goes with it. It had read a cache the sim clears as the unit dies, so it never turned true. |
 | | `unit:OnDetectedBy(army)` | Called when an army makes its first blip of a unit. Objectives and the experimental-detected voices hang off it. |
-| | `blip:GetEntityId()` | A `ReconBlip` is an Entity. The engine's blip is its unit as an army sees it, so the id is the unit's. Cinematics tracks units by it. |
+| | `blip:GetEntityId()` | A `ReconBlip` is an Entity. The engine's blip is its unit as an army sees it, so the id is the unit's. Cinematics tracks units by it. *Since 2026-12-22 the blip's own id, of Moho's blip pool.* |
 | Entities | `GetCollisionExtents()` | `{Min, Max}` of the collision shape's world bounding box, nil without a shape. Objective arrows sit on top of it. |
 | | `SetStrategicUnderlay(icon)` | An icon drawn under the unit's strategic icon, at its own colour, while the unit is identified: the objectives' rings. |
 | | `slider:BeenDestroyed()` | `CSlideManipulator`'s. Build effects check it. |
@@ -79,6 +79,9 @@ re-recorded once this merges.
     `OnDetectedBy` again, when it's found.
   - The engine keeps a dead-reckoning blip until the unit dies. That belongs with the rest
     of the recon tail (Phase F).
+  - *Done (2026-12-22): blips are Moho's `ReconBlip` entities, one per unit shared by the
+    armies holding it, with ids of their own pool; a mobile unit's goes when every sense
+    loses it, a structure's stays until its army sees the place.*
 - **Drawing:** the playable area's boundary (Moho's `BoundaryRenderer`) and the economy
   overlay.
 - **The campaign's front end:** operation select, briefings, progress and unlocks, and

@@ -2891,9 +2891,10 @@ public:
     bool intel_dirty() const { return intel_dirty_; }
     void clear_intel_dirty() { intel_dirty_ = false; }
 
-    // Transient stamp set by SimState::recon_tick for held blips (replaces std::set<EntityId>).
-    u32 recon_held_stamp() const { return recon_held_stamp_; }
-    void set_recon_held_stamp(u32 stamp) { recon_held_stamp_ = stamp; }
+    /// Moho's Unit::mReconBlips.
+    std::vector<EntityId>& recon_blips() { return recon_blips_; }
+    const std::vector<EntityId>& recon_blips() const { return recon_blips_; }
+
 
     // Transient recon masks mirrored from SimState::prev_entity_vis_ / los_ever_
     // (rebuilt on StateIO::load in SimState::build_intel_grids()).
@@ -3929,7 +3930,6 @@ private:
     EntityId ferry_for_{};      // the beacon the cycle runs from: a new route starts afresh
     u32 command_caps_bits_ = 0;
     u32 original_command_caps_bits_ = 0;
-    u32 recon_held_stamp_ = 0;
     u32 recon_omni_mask_ = 0;
     f32 speed_mult_ = 1.0f; // speed multiplier (reduced when carrying cargo)
     f32 shield_ratio_ = 0.0f;
@@ -3941,6 +3941,7 @@ private:
     Vector3 motion_accel_{};                      ///< CUnitMotion's mVector44
     u32 creation_tick_ = 0;                       // the tick it was made (Moho's mCreationTick)
     u32 jammer_blips_ = 0;                        // Intel.JammerBlips
+    std::vector<EntityId> recon_blips_;
     f32 jam_radius_min_ = 0, jam_radius_max_ = 0; // Intel.JamRadius
     f32 build_rate_ = 1.0f;
     f32 cap_cost_ = 1.0f;           // Moho's RUnitBlueprint default

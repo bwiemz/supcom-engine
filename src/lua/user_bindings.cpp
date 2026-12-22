@@ -831,7 +831,9 @@ static std::vector<sim::EntityId> read_entity_ids(lua_State* L, int idx) {
     }
     const auto one = [&](int at) {
         if (lua_isnumber(L, at)) {
-            ids.push_back(sim::to_entity_id(L, at, sim->entity_registry()));
+            const sim::EntityId id = sim::to_entity_id(L, at, sim->entity_registry());
+            const sim::ReconBlip* blip = sim->find_blip(id);
+            ids.push_back(blip ? blip->source : id);
         }
     };
     if (!lua_istable(L, idx)) {

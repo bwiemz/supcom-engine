@@ -278,6 +278,10 @@ EntityId EntityRegistry::reserve_id(const Entity& e) {
     else if (e.is_prop()) bits = 0x2FFu << 20;
     else if (e.is_shield()) bits = (source | 0x400u) << 20;
     else if (!e.is_unit()) bits = (source | 0x500u) << 20;
+    return reserve_id(bits);
+}
+
+EntityId EntityRegistry::reserve_id(u32 bits) {
     IdPool& pool = id_pools_[bits];
     for (;;) {
         const u32 moho = bits | pool.take();
@@ -298,6 +302,22 @@ EntityId EntityRegistry::reserve_id(const Entity& e) {
 
 EntityId EntityRegistry::live_id(u32 moho) const {
     return live_by_moho_.find_id(moho);
+}
+
+EntityId EntityRegistry::reserve_blip_id(i32 army) {
+    const u32 source = army >= 0 ? static_cast<u32>(army) & 0xFFu : 0xFFu;
+    const EntityId id = reserve_id((source | 0x300u) << 20);
+    live_by_moho_[id.moho()] = id;
+    return id;
+}
+
+void EntityRegistry::release_blip_id(EntityId id) {
+    const u32 moho = id.moho();
+    if (live_by_moho_.find_id(moho) != id) {
+        return;
+    }
+    live_by_moho_.erase(moho);
+    id_pools_[moho & 0xFFF00000u].give_back(moho & 0xFFFFFu);
 }
 
 void EntityRegistry::update_id_pools() {
@@ -1728,7 +1748,6 @@ void EntityRegistry::invalidate_unit_indexes() const {
     storage_units_dirty_ = true;
     jammer_units_.clear();
     jammer_units_dirty_ = true;
-    dirty_blips_.clear();
     for (auto& g : gone_recon_entities_) g.clear();
     dirty_coords_.clear();
     dirty_coords_batch_.clear();
@@ -2361,18 +2380,6 @@ void EntityRegistry::note_jammer_unit_changed(Unit& unit) const {
     } else if (!eligible && present) {
         jammer_units_.erase(it);
     }
-}
-
-void EntityRegistry::mark_blip_dirty(Entity& entity) const {
-    if (entity.in_dirty_blips()) return;
-    entity.set_in_dirty_blips(true);
-    dirty_blips_.push_back(entity.entity_id());
-}
-
-std::vector<EntityId> EntityRegistry::take_dirty_blips() const {
-    std::vector<EntityId> out;
-    out.swap(dirty_blips_);
-    return out;
 }
 
 void EntityRegistry::note_recon_entity_gone(EntityId id) const {

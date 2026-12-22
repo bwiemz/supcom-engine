@@ -415,8 +415,7 @@ Alliance alliance_with(const sim::SimState& sim, i32 army, i32 other) {
 }
 
 bool known_to(const sim::SimState& sim, i32 army, const sim::Unit& u) {
-    return u.army() == army ||
-           (army >= 0 && sim.get_blip_snapshot(u.entity_id(), static_cast<u32>(army)));
+    return u.army() == army || (army >= 0 && sim.blip_of(u, static_cast<u32>(army)));
 }
 
 /// faf-re func_GetUnitsAroundPoint's filter.

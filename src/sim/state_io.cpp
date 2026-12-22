@@ -27,7 +27,7 @@ namespace {
 
 constexpr char kMagic[8] = {'O', 'S', 'C', 'S', 'I', 'M', '0', '1'};
 constexpr u32 kVersion =
-    164; // 2: entities' wanted loops (M216b);
+    165; // 2: entities' wanted loops (M216b);
          // 162: Waitable multi-waiter list, Platoon per-squad target priorities;
          // 3: emitter overrides (M214d);
          // 4: jammers' fake blips (M215e); 5: intel handles (M215g);
@@ -213,6 +213,7 @@ constexpr u32 kVersion =
          // 161: the orders' formations
          // 163: categories as flat terms, not trees
          // 164: the enemies about each unit at its weapons' last look
+         // 165: recon blips as Moho's ReconBlip entities, ids of their own pool; units' blips
 
 
 // Past any game's ids (entities_ is indexed by id: a late game's runs to a
@@ -771,29 +772,31 @@ void StateIO::save(StateWriter& w, const SimState& sim) {
         }
     });
     save_by_id(w, sim.los_ever_, [&](u32 bits) { w.u32v(bits); });
-    w.size(sim.jam_offsets_.size()); // an ordered map: its own order
-    for (const auto& [key, offsets] : sim.jam_offsets_) {
-        w.u64v(key);
-        w.size(offsets.size());
-        for (const Vector3& o : offsets) w.vec3(o);
-        const auto known = sim.jam_known_.find(key);
-        w.u64v(known == sim.jam_known_.end() ? 0 : known->second);
-        const auto sensed = sim.jam_sensed_.find(key);
-        w.u64v(sensed == sim.jam_sensed_.end() ? 0 : sensed->second);
-    }
-    const BlipSnapshot no_blip;
-    save_by_id(w, sim.blip_cache_, [&](const auto& snaps) {
-        for (size_t a = 0; a < SimState::MAX_VIS_ARMIES; ++a) {
-            const BlipSnapshot& s = a < snaps.size() ? snaps[a] : no_blip;
-            w.vec3(s.last_known_position);
-            w.str(s.blueprint_id.str());
-            w.i32v(s.entity_army);
-            w.b(s.entity_dead);
-        }
-    });
-    w.size(sim.blip_objects_.size());
-    for (const EntityId id : sim.blip_objects_) {
+    w.size(sim.blips_.size());
+    for (const auto& [id, b] : sim.blips_) {
         w.id(id);
+        w.id(b.source);
+        w.i32v(b.army);
+        w.u64v(b.seq);
+        w.u8v(static_cast<u8>((b.fake ? 1 : 0) | (b.delete_when_stale ? 2 : 0) |
+                              (b.destroyed ? 4 : 0)));
+        w.u8v(b.layer);
+        w.vec3(b.jam_offset);
+        w.vec3(b.position);
+        w.vec3(b.last_position);
+        w.vec3(b.pending_position);
+        w.quat(b.orientation);
+        w.quat(b.pending_orientation);
+        w.str(b.blueprint_id);
+        w.u32v(b.in_use);
+        for (const u8 f : b.flags) {
+            w.u8v(f);
+        }
+        w.i32v(b.lua_ref);
+    }
+    w.u64v(sim.next_blip_seq_);
+    for (const std::vector<EntityId>& orphans : sim.orphans_) {
+        w.ids(orphans);
     }
     const SimRandom& rng = sim.sim_random_;
     w.u8v(static_cast<u8>((sim.moho_pathing_ ? 1 : 0) | (rng.mt_ ? 2 : 0)));
@@ -1074,38 +1077,38 @@ void StateIO::load(StateReader& r, SimState& sim) {
         const EntityId id = r.id();
         sim.los_ever_[id] = r.u32v();
     }
-    sim.jam_offsets_.clear();
-    sim.jam_known_.clear();
-    sim.jam_sensed_.clear();
-    const size_t jammed = r.size(28);
-    for (size_t i = 0; i < jammed && r.ok(); ++i) {
-        const u64 key = r.u64v();
-        auto& offsets = sim.jam_offsets_[key];
-        offsets.resize(r.size(12));
-        for (Vector3& o : offsets) o = r.vec3();
-        if (const u64 known = r.u64v(); known != 0) sim.jam_known_[key] = known;
-        if (const u64 sensed = r.u64v(); sensed != 0) {
-            sim.jam_sensed_[key] = sensed;
-        }
-    }
-    sim.blip_cache_.clear();
-    const size_t blips = r.size(8 + 21 * SimState::MAX_VIS_ARMIES);
+    sim.blips_.clear();
+    const size_t blips =
+        r.size(8 + 8 + 4 + 8 + 2 + 12 * 4 + 16 * 2 + 4 + 4 + ReconBlip::kArmies + 4);
     for (size_t i = 0; i < blips && r.ok(); ++i) {
-        BlipRow& snaps = sim.blip_cache_[r.id()];
-        snaps.widen(sim.blip_armies_);
-        BlipSnapshot past; // of an army the game doesn't have: none
-        for (size_t a = 0; a < SimState::MAX_VIS_ARMIES; ++a) {
-            BlipSnapshot& s = a < snaps.size() ? snaps[a] : past;
-            s.last_known_position = r.vec3();
-            s.blueprint_id = r.str();
-            s.entity_army = static_cast<i16>(r.i32v());
-            s.entity_dead = r.b();
+        const EntityId id = r.id();
+        ReconBlip& b = sim.blips_[id];
+        b.id = id;
+        b.source = r.id();
+        b.army = r.i32v();
+        b.seq = r.u64v();
+        const u8 bits = r.u8v();
+        b.fake = (bits & 1) != 0;
+        b.delete_when_stale = (bits & 2) != 0;
+        b.destroyed = (bits & 4) != 0;
+        b.layer = r.u8v();
+        b.jam_offset = r.vec3();
+        b.position = r.vec3();
+        b.last_position = r.vec3();
+        b.pending_position = r.vec3();
+        b.orientation = r.quat();
+        b.pending_orientation = r.quat();
+        b.blueprint_id = r.str();
+        b.in_use = r.u32v();
+        for (u8& f : b.flags) {
+            f = r.u8v();
         }
+        b.lua_ref = r.i32v();
+        sim.entity_registry_.live_by_moho_[id.moho()] = id;
     }
-    sim.blip_objects_.clear();
-    const size_t blip_objects = r.size(8);
-    for (size_t i = 0; i < blip_objects; ++i) {
-        sim.blip_objects_.insert(r.id());
+    sim.next_blip_seq_ = r.u64v();
+    for (std::vector<EntityId>& orphans : sim.orphans_) {
+        orphans = r.ids();
     }
     // The grids, from what is painted (the fog of war, the armies and the
     // painted intel all loaded by now)

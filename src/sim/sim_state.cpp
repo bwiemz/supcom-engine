@@ -816,10 +816,30 @@ void SimState::kill_cleanup() {
 
 void SimState::run_deletion_queue() {
     std::vector<EntityId> purged;
+    std::vector<EntityId> purged_blips;
     while (const EntityId id = entity_registry_.take_destroyed()) {
         if (Entity* e = entity_registry_.find(id)) {
             on_destroy(*e);
             purged.push_back(id);
+            continue;
+        }
+        const ReconBlip* blip = find_blip(id);
+        if (!blip) {
+            continue;
+        }
+        purged_blips.push_back(id);
+        if (L_ && blip->lua_ref >= 0) {
+            const int top = lua_gettop(L_);
+            lua_rawgeti(L_, LUA_REGISTRYINDEX, blip->lua_ref);
+            lua_pushstring(L_, "OnDestroy");
+            lua_gettable(L_, top + 1);
+            if (lua_isfunction(L_, -1)) {
+                lua_pushvalue(L_, top + 1);
+                if (lua_pcall(L_, 1, 0, 0) != 0) {
+                    spdlog::warn("Blip OnDestroy error: {}", lua_tostring(L_, -1));
+                }
+            }
+            lua_settop(L_, top);
         }
     }
     SimContext ctx = sim_context();
@@ -829,6 +849,7 @@ void SimState::run_deletion_queue() {
         }
         entity_registry_.unregister_entity(id);
     }
+    purge_blips(purged_blips);
     entity_registry_.update_id_pools();
 }
 
@@ -1709,7 +1730,6 @@ ArmyBrain& SimState::add_army(const std::string& name,
                                 &intel_world_epoch_);
     armies_.push_back(std::move(brain));
     entity_registry_.set_active_recon_armies(static_cast<u32>(armies_.size()));
-    widen_blips();
     generate_army_start(*armies_.back());
     return *armies_.back();
 }
@@ -2067,15 +2087,11 @@ bool SimState::is_neutral(i32 army1, i32 army2) const {
 void SimState::sync_unit_recon_masks() {
     static_assert(SimState::MAX_VIS_ARMIES == EntityRegistry::kReconVisArmies);
     entity_registry_.for_each([](Entity& e) {
-        e.set_has_blip_cache(false);
-        e.set_blip_slot(nullptr);
-        e.set_in_dirty_blips(false);
         e.set_has_recon_entry(false);
         e.set_recon_gone_queued(false);
     });
     entity_registry_.for_each_unit([&](Entity& e) {
         auto& u = static_cast<Unit&>(e);
-        u.set_recon_held_stamp(0);
         u.clear_recon_vis();
         u32 any_mask = 0;
         u32 omni_mask = 0;
@@ -2106,21 +2122,10 @@ void SimState::sync_unit_recon_masks() {
     };
     for (const auto& [id, _] : prev_entity_vis_) mark_recon(id);
     for (const auto& [id, _] : los_ever_) mark_recon(id);
-    for (const EntityId id : blip_objects_) mark_recon(id);
-    for (auto& [id, snaps] : blip_cache_) {
-        if (Entity* e = entity_registry_.find(id); e && !e->destroyed()) {
-            e->set_has_recon_entry(true);
-            e->set_has_blip_cache(true);
-            e->set_blip_slot(snaps.data());
-        }
-    }
-    (void)entity_registry_.take_dirty_blips();
     for (u32 a = 0; a < MAX_VIS_ARMIES; ++a) {
         entity_registry_.clear_gone_recon_entities(a);
     }
-    blips_full_refresh_ = !blip_cache_.empty();
-    const bool any_recon = !prev_entity_vis_.empty() || !blip_cache_.empty() ||
-                           !los_ever_.empty() || !blip_objects_.empty();
+    const bool any_recon = !prev_entity_vis_.empty() || !los_ever_.empty();
     gone_full_scan_mask_ = any_recon ? ((u32{1} << MAX_VIS_ARMIES) - 1u) : 0u;
 }
 
@@ -2163,35 +2168,38 @@ void SimState::build_spatial_grid() {
         terrain_->map_width(), terrain_->map_height());
 }
 
-// --- Blip cache helpers ---
-
-void SimState::widen_blips() {
-    const auto armies =
-        static_cast<u32>(std::min(army_count(), static_cast<size_t>(MAX_VIS_ARMIES)));
-    if (armies <= blip_armies_) return;
-    blip_armies_ = armies;
-    for (auto& [id, snaps] : blip_cache_) {
-        snaps.widen(armies);
-        if (Entity* e = entity_registry_.find(id); e && e->blip_slot()) {
-            e->set_blip_slot(snaps.data());
-        }
-    }
+const ReconBlip* SimState::find_blip(EntityId id) const {
+    const auto it = blips_.find(id);
+    return it != blips_.end() ? &it->second : nullptr;
 }
 
-const BlipSnapshot* SimState::get_blip_snapshot(EntityId entity_id, u32 army) const {
-    if (army >= blip_armies_) return nullptr;
-    if (const Entity* e = entity_registry_.find(entity_id)) {
-        if (const BlipSnapshot* snaps = e->blip_slot()) {
-            const BlipSnapshot& snap = snaps[army];
-            return snap.entity_army >= 0 ? &snap : nullptr;
+ReconBlip* SimState::blip_at(EntityId id) {
+    const auto it = blips_.find(id);
+    return it != blips_.end() ? &it->second : nullptr;
+}
+
+std::vector<EntityId> SimState::held_blips(const Unit& u, u32 army) const {
+    std::vector<EntityId> held;
+    for (const bool fake : {false, true}) {
+        for (const EntityId id : u.recon_blips()) {
+            const ReconBlip* b = find_blip(id);
+            if (b && b->fake == fake && b->used_by(army) &&
+                (b->flags[army] & kReconMaybeDead) == 0) {
+                held.push_back(id);
+            }
         }
-        if (!e->has_blip_cache()) return nullptr;
     }
-    auto it = blip_cache_.find(entity_id);
-    if (it == blip_cache_.end()) return nullptr;
-    const auto& snap = it->second[army];
-    // A snapshot is valid if entity_army has been set (>= 0)
-    return snap.entity_army >= 0 ? &snap : nullptr;
+    return held;
+}
+
+const ReconBlip* SimState::blip_of(const Unit& unit, u32 army) const {
+    for (const EntityId id : unit.recon_blips()) {
+        const ReconBlip* b = find_blip(id);
+        if (b && !b->fake && b->used_by(army) && (b->flags[army] & kReconMaybeDead) == 0) {
+            return b;
+        }
+    }
+    return nullptr;
 }
 
 u32 SimState::schedule_command(u32 source, const std::vector<EntityId>& unit_ids,
@@ -3539,6 +3547,7 @@ void SimState::advance_tick() {
     {
         PROFILE_ZONE("Sim::advance_coords");
         entity_registry_.advance_coords();
+        advance_blips();
     }
     // AdvanceBeat's roll of the debug canvas: this tick's drawing is the last tick's
     debug_lines_ = debug_canvas_.take();
@@ -5744,14 +5753,6 @@ bool SimState::has_omni_intel(const Unit& u, u32 army) const {
     return army < MAX_VIS_ARMIES && ((u.recon_omni_mask() >> army) & 1u) != 0;
 }
 
-bool SimState::has_any_intel(const Entity* entity, u32 req_army) const {
-    if (!entity || req_army >= MAX_VIS_ARMIES) return false;
-    if (entity->is_unit()) {
-        return ((static_cast<const Unit*>(entity)->recon_any_mask() >> req_army) & 1u) != 0;
-    }
-    return recon_flags(entity->entity_id(), req_army).any();
-}
-
 u8 SimState::recon_of(const Entity& e, const Vector3& pos, u32 viewer) const {
     return recon_detect(e, pos, viewer, intel_sharers(viewer));
 }
@@ -5842,91 +5843,31 @@ bool SimState::holds_blip(const Entity& e, u32 army) const {
     return recon_flags(e.entity_id(), army).any();
 }
 
-void SimState::refresh_one_blip(const Entity& e, BlipSnapshot* snaps) {
-    if (e.destroyed() || !snaps) {
-        return;
-    }
-    u32 held_mask = 0;
-    if (e.is_unit()) {
-        const auto& u = static_cast<const Unit&>(e);
-        held_mask = u.recon_any_mask();
-        if (!u.is_mobile()) {
-            held_mask |= u.los_ever_mask();
-        }
-    } else {
-        const auto vis = prev_entity_vis_.find(e.entity_id());
-        if (vis != prev_entity_vis_.end()) {
-            for (u32 a = 0; a < MAX_VIS_ARMIES; ++a) {
-                if (vis->second[a].any()) held_mask |= (u32{1} << a);
-            }
-        }
-    }
-    held_mask &= (u32{1} << blip_armies_) - 1u;
-    while (held_mask != 0) {
-        const u32 a = static_cast<u32>(std::countr_zero(held_mask));
-        held_mask &= held_mask - 1;
-        BlipSnapshot& snap = snaps[a];
-        if (snap.entity_army < 0) {
-            continue;
-        }
-        snap.last_known_position = e.pending_position();
-        if (snap.blueprint_id != e.interned_blueprint_id()) {
-            snap.blueprint_id = e.interned_blueprint_id();
-        }
-        snap.entity_army = e.army();
-    }
-}
-
-void SimState::refresh_one_blip(EntityId id, BlipRow& snaps) {
-    if (Entity* e = entity_registry_.find(id); e && !e->destroyed()) {
-        e->set_blip_slot(snaps.data());
-        refresh_one_blip(*e, snaps.data());
-    }
-}
-
-// Sim::RefreshBlips: every blip follows its source, whatever its army senses
-// (FR sim/ReconBlip.cpp:977).
+// ReconBlip::Refresh (FR sim/ReconBlip.cpp:1025).
 void SimState::refresh_blips() {
-    const std::vector<EntityId> dirty = entity_registry_.take_dirty_blips();
-    if (blips_full_refresh_) {
-        blips_full_refresh_ = false;
-        for (const EntityId id : dirty) {
-            if (Entity* e = entity_registry_.find(id)) {
-                e->set_in_dirty_blips(false);
-            }
-        }
-        for (auto& [id, snaps] : blip_cache_) {
-            refresh_one_blip(id, snaps);
-        }
-        return;
-    }
-    for (size_t i = 0; i < dirty.size(); ++i) {
-        if (i + 16 < dirty.size()) entity_registry_.prefetch_find(dirty[i + 16]);
-        if (i + 10 < dirty.size()) {
-            if (const Entity* ahead = entity_registry_.find(dirty[i + 10])) {
-                ahead->prefetch_head();
-                ahead->prefetch_blips();
-            }
-        }
-        if (i + 5 < dirty.size()) {
-            if (const Entity* ahead = entity_registry_.find(dirty[i + 5])) {
-                osc::prefetch(ahead->blip_slot(), 4);
-            }
-        }
-        const EntityId id = dirty[i];
-        Entity* e = entity_registry_.find(id);
-        if (e) {
-            e->set_in_dirty_blips(false);
-        }
-        if (!e || e->destroyed()) {
+    for (auto& [id, blip] : blips_) {
+        const Entity* source = entity_registry_.find(blip.source);
+        if (!source || source->destroyed()) {
             continue;
         }
-        if (BlipSnapshot* snaps = e->blip_slot()) {
-            refresh_one_blip(*e, snaps);
-        } else if (const auto it = blip_cache_.find(id); it != blip_cache_.end()) {
-            e->set_blip_slot(it->second.data());
-            refresh_one_blip(*e, it->second.data());
+        const Vector3& off = blip.jam_offset;
+        const Vector3& pending = source->pending_position();
+        const Vector3& now = source->position();
+        blip.pending_position = {pending.x + off.x, pending.y + off.y, pending.z + off.z};
+        blip.pending_orientation = source->pending_orientation();
+        blip.position = {now.x + off.x, now.y + off.y, now.z + off.z};
+        blip.orientation = source->orientation();
+        if (source->is_unit()) {
+            blip.layer = static_cast<u8>(static_cast<const Unit*>(source)->layer_enum());
         }
+    }
+}
+
+void SimState::advance_blips() {
+    for (auto& [id, blip] : blips_) {
+        blip.last_position = blip.position;
+        blip.position = blip.pending_position;
+        blip.orientation = blip.pending_orientation;
     }
 }
 
@@ -5952,24 +5893,6 @@ void SimState::forget_gone(u32 army) {
                                           [](const EntityVisSnapshot& f) { return f.any(); });
             it = held ? std::next(it) : prev_entity_vis_.erase(it);
         }
-        for (auto it = blip_cache_.begin(); it != blip_cache_.end();) {
-            if (!gone(it->first)) {
-                ++it;
-                continue;
-            }
-            it->second[army] = BlipSnapshot{};
-            const bool held = std::any_of(it->second.begin(), it->second.end(),
-                                          [](const BlipSnapshot& b) { return b.entity_army >= 0; });
-            if (!held) {
-                if (Entity* e = entity_registry_.find(it->first)) {
-                    e->set_has_blip_cache(false);
-                    e->set_blip_slot(nullptr);
-                }
-                it = blip_cache_.erase(it);
-            } else {
-                ++it;
-            }
-        }
         for (auto it = los_ever_.begin(); it != los_ever_.end();) {
             if (gone(it->first) && army < 32) {
                 if (Entity* e = entity_registry_.find(it->first); e && e->is_unit()) {
@@ -5979,16 +5902,10 @@ void SimState::forget_gone(u32 army) {
             }
             it = it->second == 0 ? los_ever_.erase(it) : std::next(it);
         }
-        destroy_gone_blips(army);
         return;
     }
 
-    const std::vector<EntityId> gone_ids = entity_registry_.take_gone_recon_entities(army);
-    if (gone_ids.empty()) {
-        return;
-    }
-    std::vector<EntityId> gone_blips;
-    for (const EntityId id : gone_ids) {
+    for (const EntityId id : entity_registry_.take_gone_recon_entities(army)) {
         if (!gone(id)) {
             continue;
         }
@@ -6000,18 +5917,8 @@ void SimState::forget_gone(u32 army) {
             it->second[army] = {};
             const bool held = std::any_of(it->second.begin(), it->second.end(),
                                           [](const EntityVisSnapshot& f) { return f.any(); });
-            if (!held) prev_entity_vis_.erase(it);
-        }
-        if (const auto it = blip_cache_.find(id); it != blip_cache_.end()) {
-            it->second[army] = BlipSnapshot{};
-            const bool held = std::any_of(it->second.begin(), it->second.end(),
-                                          [](const BlipSnapshot& b) { return b.entity_army >= 0; });
             if (!held) {
-                if (live_dead) {
-                    live_dead->set_has_blip_cache(false);
-                    live_dead->set_blip_slot(nullptr);
-                }
-                blip_cache_.erase(it);
+                prev_entity_vis_.erase(it);
             }
         }
         if (army < 32) {
@@ -6020,55 +5927,276 @@ void SimState::forget_gone(u32 army) {
                     static_cast<Unit*>(live_dead)->set_los_ever_army(army, false);
                 }
                 it->second &= ~(1u << army);
-                if (it->second == 0) los_ever_.erase(it);
+                if (it->second == 0) {
+                    los_ever_.erase(it);
+                }
             }
         }
-        if (L_ && !blip_objects_.empty() && blip_objects_.count(id) != 0) {
-            gone_blips.push_back(id);
-        }
-    }
-    if (!gone_blips.empty()) {
-        std::sort(gone_blips.begin(), gone_blips.end());
-        gone_blips.erase(std::unique(gone_blips.begin(), gone_blips.end()), gone_blips.end());
-        destroy_gone_blips_list(army, gone_blips);
     }
 }
 
-// CAiReconDBImpl::ReconTick (FR ai/CAiReconDBImpl.cpp:520): a held blip's changes in unit order,
-// then the new blips', each OnIntelChange before its OnDetectedBy (GenerateNewBlips).
+bool SimState::blip_place_seen(const ReconBlip& blip, u32 army) const {
+    if (blip.army >= 0 && is_ally(blip.army, static_cast<i32>(army))) {
+        return true;
+    }
+    if (!intel_grids_ || army >= intel_grids_->armies()) {
+        return false;
+    }
+    const Vector3& pos = blip.pending_position;
+    const Vector3 kept = clamp_to_playable(pos, static_cast<i32>(army));
+    if (kept.x != pos.x || kept.z != pos.z) {
+        return false;
+    }
+    if (blip.army == static_cast<i32>(army) || is_ally(static_cast<i32>(army), blip.army)) {
+        return true;
+    }
+    const auto layer = static_cast<UnitLayer>(blip.layer);
+    const bool below = layer == UnitLayer::Seabed || layer == UnitLayer::Sub;
+    const bool sonar = below || layer == UnitLayer::Water;
+    const u8 senses = recon_senses(pos, intel_sharers(army), below, sonar);
+    return (recon_counters(pos, army, senses, nullptr) & kReconLOS) != 0;
+}
+
+void SimState::check_intel_events(const ReconBlip& blip, u32 army, u8 was, u8 now) {
+    static constexpr std::pair<u8, const char*> kLanes[] = {{kReconLOS, "LOSNow"},
+                                                            {kReconRadar, "Radar"},
+                                                            {kReconSonar, "Sonar"},
+                                                            {kReconOmni, "Omni"}};
+    const u8 changed = was ^ now;
+    for (const auto& [lane, name] : kLanes) {
+        if ((changed & lane) != 0) {
+            fire_on_intel_change(blip, army, name, (now & lane) != 0);
+        }
+    }
+}
+
+void SimState::clear_blip(ReconBlip& blip, u32 army) {
+    const u8 was = blip.flags[army];
+    blip.in_use &= ~(u32{1} << army);
+    blip.flags[army] = 0;
+    check_intel_events(blip, army, was, 0);
+}
+
+void SimState::destroy_if_unused(ReconBlip& blip) {
+    if (blip.destroyed) {
+        return;
+    }
+    Entity* found = entity_registry_.find(blip.source);
+    Unit* source = found && found->is_unit() ? static_cast<Unit*>(found) : nullptr;
+    if ((source && !source->dead() && !blip.fake) || blip.in_use != 0) {
+        return;
+    }
+    if (source) {
+        std::erase(source->recon_blips(), blip.id);
+    }
+    blip.destroyed = true;
+    entity_registry_.queue_blip_deletion(blip.id);
+}
+
+void SimState::delete_blip(ReconBlip& blip, u32 army) {
+    clear_blip(blip, army);
+    destroy_if_unused(blip);
+}
+
+void SimState::delete_blips(const Unit& u, u32 army) {
+    for (const EntityId id : held_blips(u, army)) {
+        if (ReconBlip* blip = blip_at(id)) {
+            delete_blip(*blip, army);
+        }
+    }
+}
+
+bool SimState::fake_off_map(const Unit& jammer, const Vector3& pos, u32 army) const {
+    f32 x0 = 0, z0 = 0;
+    f32 x1 = terrain_ ? static_cast<f32>(terrain_->map_width()) : 1e9f;
+    f32 z1 = terrain_ ? static_cast<f32>(terrain_->map_height()) : 1e9f;
+    const ArmyBrain* brain = army_at(army);
+    if (has_playable_rect_ && !(brain && brain->use_whole_map())) {
+        x0 = std::max(x0, playable_x0_);
+        z0 = std::max(z0, playable_z0_);
+        x1 = std::min(x1, playable_x1_);
+        z1 = std::min(z1, playable_z1_);
+    }
+    const blueprints::Footprint& fp = jammer.footprint();
+    const auto inset = static_cast<f32>(std::max(fp.size_x, fp.size_z));
+    return !(pos.x >= x0 + inset && pos.x <= x1 - inset && pos.z >= z0 + inset &&
+             pos.z <= z1 - inset);
+}
+
+// CAiReconDBImpl::UpdateBlip (FR ai/CAiReconDBImpl.cpp:1721).
+void SimState::update_blip(ReconBlip& blip, const Unit* source, u32 army, u8 flags) {
+    if (army >= ReconBlip::kArmies) {
+        return;
+    }
+    const u8 was = blip.flags[army];
+    u8 now = static_cast<u8>(flags & kReconAll);
+    if (blip.fake) {
+        now = source ? recon_detect(*source, blip.position, army, intel_sharers(army)) : u8{0};
+    }
+    now |= static_cast<u8>(was & (kReconLOSEver | kReconKnownFake));
+    if ((now & kReconLOS) != 0 && source) {
+        now |= kReconLOSEver;
+        if (blip.fake) {
+            now |= kReconKnownFake;
+        }
+    }
+    if (blip.fake &&
+        ((now & kReconOmni) != 0 || !source || is_ally(static_cast<i32>(army), source->army()) ||
+         fake_off_map(*source, blip.position, army))) {
+        now |= kReconKnownFake;
+    }
+    blip.flags[army] = now;
+    check_intel_events(blip, army, was, now);
+}
+
+// CAiReconDBImpl::UpdateBlips (FR ai/CAiReconDBImpl.cpp:1848).
+void SimState::update_blips(Unit& u, u32 army, u8 flags, std::vector<NewBlip>& pending) {
+    const u32 required = active_jammer_blips(u);
+    u32 refreshed = 0;
+    for (const EntityId id : held_blips(u, army)) {
+        ReconBlip* blip = blip_at(id);
+        if (!blip) {
+            continue;
+        }
+        if (blip->fake && refreshed >= required) {
+            delete_blip(*blip, army);
+            continue;
+        }
+        update_blip(*blip, &u, army, flags);
+        if (blip->fake) {
+            ++refreshed;
+        }
+    }
+    for (; refreshed < required; ++refreshed) {
+        pending.push_back({u.entity_id(), true, flags, false, true});
+    }
+}
+
+// CAiReconDBImpl::FindOrCreateBlip (FR ai/CAiReconDBImpl.cpp:1209).
+ReconBlip& SimState::find_or_create_blip(Unit& u, u32 army, bool fake) {
+    for (const EntityId id : u.recon_blips()) {
+        ReconBlip* blip = blip_at(id);
+        if (blip && !blip->used_by(army) && blip->fake == fake) {
+            blip->in_use |= u32{1} << army;
+            return *blip;
+        }
+    }
+    ReconBlip made;
+    made.id = entity_registry_.reserve_blip_id(u.army());
+    made.source = u.entity_id();
+    made.army = u.army();
+    made.seq = next_blip_seq_++;
+    made.fake = fake;
+    made.delete_when_stale = u.is_mobile();
+    made.layer = static_cast<u8>(u.layer_enum());
+    made.blueprint_id = u.blueprint_id();
+    if (fake) {
+        made.jam_offset = jam_offset(u);
+    }
+    const Vector3& off = made.jam_offset;
+    const Vector3& pending = u.pending_position();
+    made.pending_position = {pending.x + off.x, pending.y + off.y, pending.z + off.z};
+    made.position = {u.position().x + off.x, u.position().y + off.y, u.position().z + off.z};
+    made.last_position = made.position;
+    made.pending_orientation = u.pending_orientation();
+    made.orientation = u.orientation();
+    made.in_use = u32{1} << army;
+    u.recon_blips().push_back(made.id);
+    const EntityId id = made.id;
+    return blips_.emplace(id, std::move(made)).first->second;
+}
+
+void SimState::confirm_orphans(u32 army) {
+    std::vector<EntityId>& orphans = orphans_[army];
+    for (size_t i = 0; i < orphans.size();) {
+        ReconBlip* blip = blip_at(orphans[i]);
+        if (blip && !blip_place_seen(*blip, army)) {
+            ++i;
+            continue;
+        }
+        orphans.erase(orphans.begin() + static_cast<std::ptrdiff_t>(i));
+        if (blip) {
+            clear_blip(*blip, army);
+            destroy_if_unused(*blip);
+        }
+    }
+}
+
+// ReconTick's pass over the blips whose unit is destroyed (FR ai/CAiReconDBImpl.cpp:800-840).
+void SimState::drop_gone_sources(u32 army) {
+    std::vector<ReconBlip*> gone;
+    for (auto& [id, blip] : blips_) {
+        if (blip.destroyed || !blip.used_by(army) || (blip.flags[army] & kReconMaybeDead) != 0) {
+            continue;
+        }
+        const Entity* source = entity_registry_.find(blip.source);
+        if (!source || source->destroyed()) {
+            gone.push_back(&blip);
+        }
+    }
+    std::sort(gone.begin(), gone.end(), [](const ReconBlip* a, const ReconBlip* b) {
+        if (a->source.moho() != b->source.moho()) {
+            return a->source.moho() < b->source.moho();
+        }
+        return a->fake != b->fake ? b->fake : a->seq < b->seq;
+    });
+    for (ReconBlip* blip : gone) {
+        if (blip->delete_when_stale || blip_place_seen(*blip, army)) {
+            clear_blip(*blip, army);
+            destroy_if_unused(*blip);
+        } else {
+            blip->flags[army] |= kReconMaybeDead;
+            orphans_[army].push_back(blip->id);
+        }
+    }
+}
+
+// CAiReconDBImpl::GenerateNewBlips (FR ai/CAiReconDBImpl.cpp:1178).
+void SimState::generate_new_blips(u32 army, const std::vector<NewBlip>& pending) {
+    const u32 bit = u32{1} << army;
+    for (const NewBlip& p : pending) {
+        Entity* e = entity_registry_.find(p.unit);
+        if (!e || e->destroyed() || !e->is_unit()) {
+            continue;
+        }
+        auto& u = static_cast<Unit&>(*e);
+        if (p.fresh) {
+            prev_entity_vis_[p.unit][army] = {
+                (p.flags & kReconLOS) != 0, (p.flags & kReconRadar) != 0,
+                (p.flags & kReconSonar) != 0, (p.flags & kReconOmni) != 0};
+            e->set_has_recon_entry(true);
+            u.set_recon_vis_bits(army, p.flags);
+            if ((p.flags & kReconLOS) != 0 && (u.los_ever_mask() & bit) == 0) {
+                u.set_los_ever_army(army, true);
+                los_ever_[p.unit] |= bit;
+            }
+        }
+        if (!p.blip) {
+            continue;
+        }
+        if (!p.fake) {
+            if (const ReconBlip* held = blip_of(u, army)) {
+                update_blip(*blip_at(held->id), &u, army, p.flags);
+                continue;
+            }
+        }
+        update_blip(find_or_create_blip(u, army, p.fake), &u, army, p.flags);
+        fire_on_detected_by(p.unit, army);
+    }
+}
+
+// CAiReconDBImpl::ReconTick (FR ai/CAiReconDBImpl.cpp:770-1000).
 void SimState::recon_tick(u32 army) {
     PROFILE_ZONE("Sim::visibility_recon");
     forget_gone(army);
+    confirm_orphans(army);
+    drop_gone_sources(army);
     const u32 sharers = intel_sharers(army);
     const u32 bit = 1u << army;
     fill_units_by_army(recon_units_scratch_);
-    ++recon_held_stamp_;
-    if (recon_held_stamp_ == 0) {
-        entity_registry_.for_each_unit(
-            [](Entity& e) { static_cast<Unit&>(e).set_recon_held_stamp(0); });
-        recon_held_stamp_ = 1;
-    }
-    const u32 held_stamp = recon_held_stamp_;
-    const auto fire = [&](EntityId id, const EntityVisSnapshot& was, const EntityVisSnapshot& now) {
-        if (was.vision != now.vision) {
-            fire_on_intel_change(id, army, "LOSNow", now.vision);
-        }
-        if (was.radar != now.radar) {
-            fire_on_intel_change(id, army, "Radar", now.radar);
-        }
-        if (was.sonar != now.sonar) {
-            fire_on_intel_change(id, army, "Sonar", now.sonar);
-        }
-        if (was.omni != now.omni) {
-            fire_on_intel_change(id, army, "Omni", now.omni);
-        }
-    };
-    struct Fresh {
-        EntityId id{};
-        u8 bits = 0;
-    };
-    thread_local std::vector<Fresh> fresh;
-    fresh.clear();
+    static const CategoryName kVisibleToRecon{"VISIBLETORECON"};
+    thread_local std::vector<NewBlip> pending;
+    pending.clear();
 
     struct ReconSample {
         Entity* entity = nullptr;
@@ -6125,7 +6253,9 @@ void SimState::recon_tick(u32 army) {
         u8 f = 0;
         if (pool_available && intel_world_epoch_ == snapshot_epoch && idx < sample_end) {
             e = samples[idx].entity;
-            if (!e) continue;
+            if (!e) {
+                continue;
+            }
             f = samples[idx].flags;
         } else {
             if (pool_available && intel_world_epoch_ != snapshot_epoch &&
@@ -6138,7 +6268,9 @@ void SimState::recon_tick(u32 army) {
                 sample_range(idx, count);
                 sample_end = count;
                 e = samples[idx].entity;
-                if (!e) continue;
+                if (!e) {
+                    continue;
+                }
                 f = samples[idx].flags;
             } else {
                 e = (entity_registry_.destroy_epoch() == initial_destroy_epoch)
@@ -6154,137 +6286,84 @@ void SimState::recon_tick(u32 army) {
         const u8 now_bits = static_cast<u8>(f & 0x0Fu);
         const bool own = e->army() == static_cast<i32>(army);
         const bool had = !own && holds_blip(*e, army);
-        if (!own && !had && now_bits != 0) {
-            fresh.push_back({id, now_bits});
-            if (intel_world_epoch_ != snapshot_epoch) ++quiet_since_mutation;
-            continue;
-        }
-        if (!own && !had) {
-            // Not owned, not previously holding a blip, and not detected now: skip creating an
-            // all-false prev_entity_vis_ entry.
-            if (intel_world_epoch_ != snapshot_epoch) ++quiet_since_mutation;
-            continue;
-        }
-        if (e->is_unit()) {
+        const bool fresh = !own && !had && now_bits != 0;
+        Unit* const blip_unit =
+            !own && e->is_unit() && static_cast<Unit*>(e)->has_category(kVisibleToRecon)
+                ? static_cast<Unit*>(e)
+                : nullptr;
+        if (fresh) {
+            pending.push_back({id, false, now_bits, true, blip_unit != nullptr});
+        } else if ((own || had) && e->is_unit()) {
             auto& u = static_cast<Unit&>(*e);
-            const u8 was_bits = u.recon_vis_bits(army);
-            if (now_bits == was_bits) {
-                // Fast path (~98%+ of units): inline visibility unchanged — zero hash lookups.
-                if ((now_bits & kReconLOS) != 0 && (u.los_ever_mask() & bit) == 0) {
-                    u.set_los_ever_army(army, true);
-                    los_ever_[id] |= bit;
-                }
-                if (had) {
-                    u.set_recon_held_stamp(held_stamp);
-                }
-                if (intel_world_epoch_ != snapshot_epoch) ++quiet_since_mutation;
-                continue;
+            if (now_bits != u.recon_vis_bits(army)) {
+                prev_entity_vis_[id][army] = {
+                    (now_bits & kReconLOS) != 0, (now_bits & kReconRadar) != 0,
+                    (now_bits & kReconSonar) != 0, (now_bits & kReconOmni) != 0};
+                e->set_has_recon_entry(true);
+                u.set_recon_vis_bits(army, now_bits);
             }
-            const EntityVisSnapshot was{(was_bits & kReconLOS) != 0, (was_bits & kReconRadar) != 0,
-                                        (was_bits & kReconSonar) != 0,
-                                        (was_bits & kReconOmni) != 0};
-            const EntityVisSnapshot now{(now_bits & kReconLOS) != 0, (now_bits & kReconRadar) != 0,
-                                        (now_bits & kReconSonar) != 0,
-                                        (now_bits & kReconOmni) != 0};
-            prev_entity_vis_[id][army] = now;
-            e->set_has_recon_entry(true);
-            if (e->has_blip_cache() && !e->in_dirty_blips() && was_bits == 0 && now_bits != 0) {
-                entity_registry_.mark_blip_dirty(*e);
-            }
-            u.set_recon_vis_bits(army, now_bits);
             if ((now_bits & kReconLOS) != 0 && (u.los_ever_mask() & bit) == 0) {
                 u.set_los_ever_army(army, true);
                 los_ever_[id] |= bit;
             }
-            if (had) {
-                u.set_recon_held_stamp(held_stamp);
-                fire(id, was, now);
-            }
-        } else {
-            const EntityVisSnapshot now{(now_bits & kReconLOS) != 0, (now_bits & kReconRadar) != 0,
-                                        (now_bits & kReconSonar) != 0,
-                                        (now_bits & kReconOmni) != 0};
-            EntityVisSnapshot& slot = prev_entity_vis_[id][army];
-            const EntityVisSnapshot was = slot;
-            slot = now;
+        } else if (own || had) {
+            prev_entity_vis_[id][army] = {
+                (now_bits & kReconLOS) != 0, (now_bits & kReconRadar) != 0,
+                (now_bits & kReconSonar) != 0, (now_bits & kReconOmni) != 0};
             e->set_has_recon_entry(true);
-            if (e->has_blip_cache() && !e->in_dirty_blips() && !was.any() && now.any()) {
-                entity_registry_.mark_blip_dirty(*e);
-            }
-            if (now.vision) {
+            if ((now_bits & kReconLOS) != 0) {
                 los_ever_[id] |= bit;
             }
-            if (had) {
-                fire(id, was, now);
+        }
+        if (blip_unit && !fresh) {
+            if (const ReconBlip* real = blip_of(*blip_unit, army)) {
+                if (now_bits != 0 ||
+                    ((real->flags[army] & kReconLOSEver) != 0 && !blip_unit->is_mobile())) {
+                    update_blips(*blip_unit, army, now_bits, pending);
+                } else {
+                    delete_blips(*blip_unit, army);
+                }
+            } else if (now_bits != 0) {
+                pending.push_back({id, false, now_bits, false, true});
             }
         }
         if (intel_world_epoch_ == epoch_before) {
-            if (intel_world_epoch_ != snapshot_epoch) ++quiet_since_mutation;
+            if (intel_world_epoch_ != snapshot_epoch) {
+                ++quiet_since_mutation;
+            }
         } else {
             quiet_since_mutation = 0;
         }
     }
-    for (const Fresh& f : fresh) {
-        Entity* e = entity_registry_.find(f.id);
-        if (!e || e->destroyed()) {
-            continue;
-        }
-        const EntityVisSnapshot now{(f.bits & kReconLOS) != 0, (f.bits & kReconRadar) != 0,
-                                    (f.bits & kReconSonar) != 0, (f.bits & kReconOmni) != 0};
-        prev_entity_vis_[f.id][army] = now;
-        e->set_has_recon_entry(true);
-        if (e->is_unit()) {
-            auto& u = static_cast<Unit&>(*e);
-            u.set_recon_vis_bits(army, f.bits);
-            if ((f.bits & kReconLOS) != 0 && (u.los_ever_mask() & bit) == 0) {
-                u.set_los_ever_army(army, true);
-                los_ever_[f.id] |= bit;
-            }
-        } else if (now.vision) {
-            los_ever_[f.id] |= bit;
-        }
-        BlipRow& snaps = blip_cache_[f.id];
-        snaps.widen(blip_armies_);
-        e->set_has_blip_cache(true);
-        e->set_blip_slot(snaps.data());
-        BlipSnapshot& snap = snaps[army];
-        const bool first = snap.entity_army < 0;
-        snap.last_known_position = e->pending_position();
-        snap.blueprint_id = e->interned_blueprint_id();
-        snap.entity_army = static_cast<i16>(e->army());
-        snap.entity_dead = false;
-        fire(f.id, EntityVisSnapshot{}, now);
-        if (first) {
-            fire_on_detected_by(f.id, army);
-        }
-    }
-    update_jam_blips(army);
+    generate_new_blips(army, pending);
 }
 
+// ReconBlip's ComputeJamOffset (FR sim/ReconBlip.cpp:148).
 Vector3 SimState::jam_offset(const Unit& u) {
-    // Moho's ComputeJamOffset: Min plus (Max - Min) times a 32-bit draw, in
-    // whole units, then a random fraction of that along a random heading.
-    // (Moho normalizes two Gaussian draws; a point drawn in the unit disc is
-    // as even in heading, and exact on every platform.)
     const auto lo = static_cast<u32>(std::max(0.0f, u.jam_radius_min()));
     const auto hi = static_cast<u32>(std::max(0.0f, u.jam_radius_max()));
-    const u32 range = hi > lo ? hi - lo : 0;
-    const u32 step = static_cast<u32>((static_cast<u64>(range) * sim_random_.next_u32()) >> 32);
-    const auto radius = static_cast<f32>(lo + step);
-    f32 x = 0;
-    f32 z = 0;
-    f32 len2 = 0;
-    do {
-        x = sim_random_.range(-1.0f, 1.0f);
-        z = sim_random_.range(-1.0f, 1.0f);
-        len2 = x * x + z * z;
-    } while (len2 > 1.0f || len2 < 1e-6f);
-    const f32 len = std::sqrt(len2);
-    const f32 reach = sim_random_.range(0.0f, 1.0f) * radius;
-    return {x / len * reach, 0.0f, z / len * reach};
+    const u32 step = static_cast<u32>((static_cast<u64>(hi - lo) * sim_random_.next_u32()) >> 32);
+    const auto radius = static_cast<f32>(static_cast<i32>(lo + step));
+    const f32 z = sim_random_.gaussian();
+    const f32 x = sim_random_.gaussian();
+    const f32 reach =
+        static_cast<f32>(static_cast<double>(sim_random_.next_u32()) * 0x1p-32) * radius;
+    const f32 length = std::sqrt(x * x + z * z);
+    if (!(length > 0.0f)) {
+        return {};
+    }
+    const f32 inverse = 1.0f / length;
+    return {x * inverse * reach, 0.0f, inverse * z * reach};
 }
 
-// UpdateBlips keeps a jammer's fakes only where its army held the jammer's blip before this tick.
+u32 SimState::active_jammer_blips(const Unit& u) const {
+    if (u.jammer_blips() == 0 || u.is_dying() || u.is_being_built() ||
+        !u.is_intel_enabled(UnitIntelType::Jammer)) {
+        return 0;
+    }
+    return u.jammer_blips();
+}
+
 void SimState::fill_units_by_army(std::vector<std::pair<EntityId, Unit*>>& out) const {
     if (units_by_army_dirty_) {
         units_by_army_cache_.clear();
@@ -6338,129 +6417,48 @@ void SimState::fill_units_by_army(std::vector<std::pair<EntityId, Unit*>>& out) 
     out = units_by_army_cache_;
 }
 
-void SimState::update_jam_blips(u32 army) {
-    const auto& jammers = entity_registry_.jammer_units();
-    if (jammers.empty()) {
-        if (!jam_offsets_.empty() || !jam_known_.empty() || !jam_sensed_.empty()) {
-            const auto dropped = [&](const auto& entry) { return (entry.first & 0xFF) == army; };
-            std::erase_if(jam_offsets_, dropped);
-            std::erase_if(jam_known_, dropped);
-            std::erase_if(jam_sensed_, dropped);
-        }
-        return;
-    }
-    std::vector<Unit*> active;
-    active.reserve(jammers.size());
-    const u32 stamp = recon_held_stamp_;
-    for (Unit* u : jammers) {
-        if (!u || u->destroyed() || u->jammer_blips() == 0 || u->is_dying() ||
-            u->is_being_built() || !u->is_intel_enabled(UnitIntelType::Jammer)) {
-            continue;
-        }
-        const i32 owner = u->army();
-        if (static_cast<i32>(army) == owner || is_ally(static_cast<i32>(army), owner)) {
-            continue;
-        }
-        if (u->recon_held_stamp() != stamp || !holds_blip(*u, army)) {
-            continue;
-        }
-        active.push_back(u);
-    }
-    std::sort(active.begin(), active.end(), [](const Unit* a, const Unit* b) {
-        return a->army() != b->army() ? a->army() < b->army() : a->entity_id() < b->entity_id();
-    });
-    std::set<u64> kept;
-    const u32 sharers = intel_sharers(army);
-    for (Unit* up : active) {
-        Unit& u = *up;
-        const u64 key = jam_key(u.entity_id(), army);
-        auto& offsets = jam_offsets_[key];
-        while (offsets.size() < u.jammer_blips()) {
-            offsets.push_back(jam_offset(u));
-        }
-        offsets.resize(u.jammer_blips());
-        kept.insert(key);
-        u64 known = jam_known_[key];
-        u64 sensed = 0;
-        for (size_t i = 0; i < offsets.size() && i < 64; ++i) {
-            const Vector3 at{u.position().x + offsets[i].x, u.position().y + offsets[i].y,
-                             u.position().z + offsets[i].z};
-            if (recon_detect(u, at, army, sharers) != 0) {
-                sensed |= u64{1} << i;
-            }
-            if (fake_known_now(u, at, army)) {
-                known |= u64{1} << i;
-            }
-        }
-        if (offsets.size() < 64) {
-            known &= (u64{1} << offsets.size()) - 1;
-        }
-        if (known == 0) {
-            jam_known_.erase(key);
-        } else {
-            jam_known_[key] = known;
-        }
-        if (sensed == 0) {
-            jam_sensed_.erase(key);
-        } else {
-            jam_sensed_[key] = sensed;
-        }
-    }
-    if (!jam_offsets_.empty() || !jam_known_.empty() || !jam_sensed_.empty()) {
-        const auto dropped = [&](const auto& entry) {
-            return (entry.first & 0xFF) == army && kept.count(entry.first) == 0;
-        };
-        std::erase_if(jam_offsets_, dropped);
-        std::erase_if(jam_known_, dropped);
-        std::erase_if(jam_sensed_, dropped);
-    }
-}
-
-bool SimState::fake_known_now(const Unit& jammer, const Vector3& pos, u32 army) const {
-    if ((recon_of(jammer, pos, army) & (kReconLOS | kReconOmni)) != 0) return true;
-    // Moho's IsWithinPlayableMapRadius: the map, and the playable area unless
-    // the army may use the whole map, each side inset by the jammer's larger
-    // footprint side.
-    f32 x0 = 0, z0 = 0;
-    f32 x1 = terrain_ ? static_cast<f32>(terrain_->map_width()) : 1e9f;
-    f32 z1 = terrain_ ? static_cast<f32>(terrain_->map_height()) : 1e9f;
-    const ArmyBrain* brain = army_at(army);
-    if (has_playable_rect_ && !(brain && brain->use_whole_map())) {
-        x0 = std::max(x0, playable_x0_);
-        z0 = std::max(z0, playable_z0_);
-        x1 = std::min(x1, playable_x1_);
-        z1 = std::min(z1, playable_z1_);
-    }
-    const blueprints::Footprint& fp = jammer.footprint(); // SFootprint's whole cells
-    const auto inset = static_cast<f32>(std::max(fp.size_x, fp.size_z));
-    return !(pos.x >= x0 + inset && pos.x <= x1 - inset && pos.z >= z0 + inset &&
-             pos.z <= z1 - inset);
-}
 
 std::vector<SimState::HeldFake> SimState::held_fakes(i32 viewer) const {
     std::vector<HeldFake> held;
-    if (!intel_grids_) return held;
-    for (const auto& [key, offsets] : jam_offsets_) {
-        const auto army = static_cast<u32>(key & 0xFF);
-        if (viewer >= 0 && army != static_cast<u32>(viewer)) continue;
-        const Entity* e = entity_registry_.find(EntityId(key >> 8));
-        if (!e || e->destroyed() || !e->is_unit()) continue;
-        const auto& u = static_cast<const Unit&>(*e);
-        for (size_t i = 0; i < offsets.size(); ++i) {
+    if (!intel_grids_) {
+        return held;
+    }
+    for (const auto& [id, blip] : blips_) {
+        if (!blip.fake || blip.destroyed) {
+            continue;
+        }
+        const Entity* e = entity_registry_.find(blip.source);
+        if (!e || e->destroyed() || !e->is_unit()) {
+            continue;
+        }
+        for (u32 a = 0; a < ReconBlip::kArmies; ++a) {
+            if (!blip.used_by(a) || (viewer >= 0 && a != static_cast<u32>(viewer))) {
+                continue;
+            }
             HeldFake f;
-            f.jammer = u.entity_id();
-            f.unit = &u;
-            f.viewer = army;
-            f.index = static_cast<u32>(i);
-            f.position = {u.position().x + offsets[i].x, u.position().y + offsets[i].y,
-                          u.position().z + offsets[i].z};
-            const auto sensed = jam_sensed_.find(key);
-            f.sensed = sensed != jam_sensed_.end() && i < 64 && ((sensed->second >> i) & 1) != 0;
-            const auto latched = jam_known_.find(key);
-            f.known_fake =
-                latched != jam_known_.end() && i < 64 && ((latched->second >> i) & 1) != 0;
+            f.jammer = blip.source;
+            f.blip = id;
+            f.unit = static_cast<const Unit*>(e);
+            f.viewer = a;
+            f.position = blip.position;
+            f.sensed = (blip.flags[a] & kReconAll) != 0;
+            f.known_fake = (blip.flags[a] & kReconKnownFake) != 0;
             held.push_back(f);
         }
+    }
+    std::sort(held.begin(), held.end(), [&](const HeldFake& a, const HeldFake& b) {
+        if (a.jammer != b.jammer) {
+            return a.jammer < b.jammer;
+        }
+        if (a.viewer != b.viewer) {
+            return a.viewer < b.viewer;
+        }
+        return find_blip(a.blip)->seq < find_blip(b.blip)->seq;
+    });
+    for (size_t i = 0; i < held.size(); ++i) {
+        const bool same =
+            i > 0 && held[i - 1].jammer == held[i].jammer && held[i - 1].viewer == held[i].viewer;
+        held[i].index = same ? held[i - 1].index + 1 : 0;
     }
     return held;
 }
@@ -6493,13 +6491,10 @@ void SimState::brain_hears(i32 army, const char* method) {
     lua_pop(L_, 1);
 }
 
-void SimState::fire_on_intel_change(EntityId entity_id, u32 army_idx, const char* recon_type,
+void SimState::fire_on_intel_change(const ReconBlip& blip, u32 army_idx, const char* recon_type,
                                     bool val) {
     auto* brain = get_army(static_cast<i32>(army_idx));
-    if (!brain || brain->lua_table_ref() < 0) return;
-
-    auto* entity = entity_registry_.find(entity_id);
-    if (!entity || entity->destroyed()) return;
+    if (!L_ || !brain || brain->lua_table_ref() < 0) return;
 
     lua_rawgeti(L_, LUA_REGISTRYINDEX, brain->lua_table_ref());
     int brain_tbl = lua_gettop(L_);
@@ -6513,8 +6508,7 @@ void SimState::fire_on_intel_change(EntityId entity_id, u32 army_idx, const char
 
     lua_pushvalue(L_, brain_tbl); // self (brain)
 
-    // The army's blip of the unit (push_blip)
-    push_blip(L_, entity->entity_id(), static_cast<i32>(army_idx));
+    push_blip(L_, blip.id);
 
     lua_pushstring(L_, recon_type);
     lua_pushboolean(L_, val ? 1 : 0);
@@ -6527,6 +6521,7 @@ void SimState::fire_on_intel_change(EntityId entity_id, u32 army_idx, const char
     lua_pop(L_, 1); // pop brain_tbl
 }
 
+// CAiReconDBImpl::ReconFlushBlipsInRect (FR ai/CAiReconDBImpl.cpp:2584), army by army.
 void SimState::flush_intel_in_rect(i32 x0, i32 z0, i32 x1, i32 z1) {
     ++intel_world_epoch_;
     const auto inside = [&](const Vector3& p) {
@@ -6534,47 +6529,57 @@ void SimState::flush_intel_in_rect(i32 x0, i32 z0, i32 x1, i32 z1) {
                p.z >= static_cast<f32>(z0) && p.z <= static_cast<f32>(z1);
     };
     IntelFlushEvent event{x0, z0, x1, z1, {}};
-    std::vector<EntityId> ids;
-    ids.reserve(blip_cache_.size());
-    for (const auto& entry : blip_cache_) ids.push_back(entry.first);
-    std::sort(ids.begin(), ids.end());
-    std::map<EntityId, u32> forgotten; // id -> armies
+    std::map<EntityId, u32> forgotten;
     const u32 n = static_cast<u32>(std::min(army_count(), static_cast<size_t>(MAX_VIS_ARMIES)));
-    // Army by army, as Moho flushes each army's recon in turn. Looked up
-    // afresh each time: OnIntelChange runs scripts.
     for (u32 a = 0; a < n; ++a) {
-        for (const EntityId id : ids) {
-            const auto it = blip_cache_.find(id);
-            if (it == blip_cache_.end()) continue;
-            BlipSnapshot& snap = it->second[a];
-            if (snap.entity_army < 0 || !inside(snap.last_known_position)) continue;
-            if (const auto* e = entity_registry_.find(id); e && e->is_unit()) {
-                const UnitLayer layer = static_cast<const Unit*>(e)->layer_enum();
-                if (layer == UnitLayer::Sub || layer == UnitLayer::None ||
-                    layer == UnitLayer::Empty) {
-                    continue;
+        std::vector<EntityId>& orphans = orphans_[a];
+        for (size_t i = 0; i < orphans.size();) {
+            ReconBlip* blip = blip_at(orphans[i]);
+            if (blip && !inside(blip->position)) {
+                ++i;
+                continue;
+            }
+            orphans.erase(orphans.begin() + static_cast<std::ptrdiff_t>(i));
+            if (blip) {
+                delete_blip(*blip, a);
+            }
+        }
+        std::vector<ReconBlip*> held;
+        for (auto& [id, blip] : blips_) {
+            if (blip.destroyed || !blip.used_by(a) || (blip.flags[a] & kReconMaybeDead) != 0 ||
+                !inside(blip.position)) {
+                continue;
+            }
+            if (entity_registry_.find(blip.source)) {
+                held.push_back(&blip);
+            }
+        }
+        std::sort(held.begin(), held.end(), [](const ReconBlip* l, const ReconBlip* r) {
+            if (l->source.moho() != r->source.moho()) {
+                return l->source.moho() < r->source.moho();
+            }
+            return l->fake != r->fake ? r->fake : l->seq < r->seq;
+        });
+        for (ReconBlip* blip : held) {
+            const EntityId source = blip->source;
+            if (!blip->fake) {
+                forgotten[source] |= 1u << a;
+                if (const auto vis = prev_entity_vis_.find(source); vis != prev_entity_vis_.end()) {
+                    vis->second[a] = EntityVisSnapshot{};
+                }
+                if (const auto ever = los_ever_.find(source); ever != los_ever_.end()) {
+                    ever->second &= ~(1u << a);
+                    if (ever->second == 0) {
+                        los_ever_.erase(ever);
+                    }
+                }
+                if (Entity* e = entity_registry_.find(source); e && e->is_unit()) {
+                    auto& u = static_cast<Unit&>(*e);
+                    u.set_recon_vis_bits(a, 0);
+                    u.set_los_ever_army(a, false);
                 }
             }
-            snap = BlipSnapshot{};
-            forgotten[id] |= 1u << a;
-            if (const auto ever = los_ever_.find(id); ever != los_ever_.end()) {
-                ever->second &= ~(1u << a);
-                if (ever->second == 0) los_ever_.erase(ever);
-            }
-            EntityVisSnapshot was;
-            if (const auto vis = prev_entity_vis_.find(id); vis != prev_entity_vis_.end()) {
-                was = vis->second[a];
-                vis->second[a] = EntityVisSnapshot{};
-            }
-            if (Entity* e = entity_registry_.find(id); e && e->is_unit()) {
-                auto& u = static_cast<Unit&>(*e);
-                u.set_recon_vis_bits(a, 0);
-                u.set_los_ever_army(a, false);
-            }
-            if (was.vision) fire_on_intel_change(id, a, "LOSNow", false);
-            if (was.radar) fire_on_intel_change(id, a, "Radar", false);
-            if (was.sonar) fire_on_intel_change(id, a, "Sonar", false);
-            if (was.omni) fire_on_intel_change(id, a, "Omni", false);
+            delete_blip(*blip, a);
         }
     }
     event.forgotten.assign(forgotten.begin(), forgotten.end());
@@ -6603,7 +6608,6 @@ void SimState::fire_on_detected_by(EntityId entity_id, u32 army_idx) {
 
 namespace {
 
-constexpr const char* kBlipsKey = "__osc_blips";
 constexpr const char* kBlipClassKey = "__osc_blip_class";
 
 /// Push the class blips are made of: /lua/sim/Blip.lua's Blip, as Moho's
@@ -6652,132 +6656,43 @@ void push_blip_class(lua_State* L) {
     lua_rawset(L, LUA_REGISTRYINDEX);
 }
 
-/// Push the registry's blip store (entity id -> army + 1 -> blip), made if
-/// missing.
-void push_blip_store(lua_State* L) {
-    lua_pushstring(L, kBlipsKey);
-    lua_rawget(L, LUA_REGISTRYINDEX);
-    if (lua_istable(L, -1)) return;
-    lua_pop(L, 1);
-    lua_newtable(L);
-    lua_pushstring(L, kBlipsKey);
-    lua_pushvalue(L, -2);
-    lua_rawset(L, LUA_REGISTRYINDEX);
-}
-
 } // namespace
 
-void SimState::push_blip(lua_State* L, EntityId entity_id, i32 army) {
-    const auto make = [&] {
-        push_blip_class(L);
-        push_new_script_object(L, "Blip");
-        const int blip = lua_gettop(L);
-        lua_pushstring(L, "_c_entity_id");
-        push_entity_key(L, entity_id);
-        lua_rawset(L, blip);
-        lua_pushstring(L, "_c_req_army");
-        lua_pushnumber(L, static_cast<lua_Number>(army));
-        lua_rawset(L, blip);
-    };
-    if (army < 0) {
-        make();
+void SimState::push_blip(lua_State* L, EntityId id) {
+    ReconBlip* blip = blip_at(id);
+    if (!blip) {
+        lua_pushnil(L);
         return;
     }
-    push_blip_store(L);
-    const int store = lua_gettop(L);
-    push_entity_key(L, entity_id);
-    lua_rawget(L, store);
-    if (!lua_istable(L, -1)) {
-        lua_pop(L, 1);
-        lua_newtable(L);
-        push_entity_key(L, entity_id);
-        lua_pushvalue(L, -2);
-        lua_rawset(L, store);
+    if (blip->lua_ref >= 0) {
+        lua_rawgeti(L, LUA_REGISTRYINDEX, blip->lua_ref);
+        return;
     }
-    const int per_entity = lua_gettop(L);
-    lua_rawgeti(L, per_entity, army + 1);
-    if (!lua_istable(L, -1)) {
-        lua_pop(L, 1);
-        make();
-        lua_pushvalue(L, -1);
-        lua_rawseti(L, per_entity, army + 1);
-        blip_objects_.insert(entity_id);
-        if (Entity* e = entity_registry_.find(entity_id); e && !e->destroyed()) {
-            e->set_has_recon_entry(true);
-        } else {
-            entity_registry_.note_recon_entity_gone(entity_id);
-        }
-    }
-    lua_replace(L, store);
-    lua_settop(L, store);
+    push_blip_class(L);
+    push_new_script_object(L, "Blip");
+    const int object = lua_gettop(L);
+    lua_pushstring(L, "_c_blip");
+    push_entity_key(L, blip->id);
+    lua_rawset(L, object);
+    lua_pushstring(L, "_c_entity_id");
+    push_entity_key(L, blip->source);
+    lua_rawset(L, object);
+    lua_pushvalue(L, object);
+    blip->lua_ref = luaL_ref(L, LUA_REGISTRYINDEX);
 }
 
-void SimState::destroy_gone_blips(u32 army) {
-    if (!L_ || blip_objects_.empty()) {
-        return;
-    }
-    std::vector<EntityId> gone;
-    for (const EntityId id : blip_objects_) {
-        const Entity* e = entity_registry_.find(id);
-        if (!e || e->destroyed()) {
-            gone.push_back(id);
+void SimState::purge_blips(const std::vector<EntityId>& ids) {
+    for (const EntityId id : ids) {
+        const auto it = blips_.find(id);
+        if (it == blips_.end()) {
+            continue;
         }
-    }
-    if (gone.empty()) {
-        return;
-    }
-    destroy_gone_blips_list(army, gone);
-}
-
-void SimState::destroy_gone_blips_list(u32 army, const std::vector<EntityId>& gone) {
-    if (!L_ || gone.empty()) {
-        return;
-    }
-    const u32 recon_armies = intel_grids_ ? intel_grids_->armies() : 0;
-    push_blip_store(L_);
-    const int store = lua_gettop(L_);
-    for (const EntityId id : gone) {
-        push_entity_key(L_, id);
-        lua_rawget(L_, store);
-        const int per_entity = lua_gettop(L_);
-        if (lua_istable(L_, per_entity)) {
-            for (u32 a = 0; a < MAX_VIS_ARMIES; ++a) {
-                if (a != army && a < recon_armies) {
-                    continue;
-                }
-                lua_rawgeti(L_, per_entity, static_cast<int>(a + 1));
-                const int blip = lua_gettop(L_);
-                if (lua_istable(L_, blip)) {
-                    // Forgotten first: a hook asking for it again doesn't get it back.
-                    lua_pushnil(L_);
-                    lua_rawseti(L_, per_entity, static_cast<int>(a + 1));
-                    lua_pushstring(L_, "_c_gone");
-                    lua_pushboolean(L_, 1);
-                    lua_rawset(L_, blip);
-                    lua_pushstring(L_, "OnDestroy");
-                    lua_gettable(L_, blip);
-                    if (lua_isfunction(L_, -1)) {
-                        lua_pushvalue(L_, blip);
-                        if (lua_pcall(L_, 1, 0, 0) != 0) {
-                            spdlog::warn("Blip OnDestroy error: {}", lua_tostring(L_, -1));
-                        }
-                    }
-                }
-                lua_settop(L_, per_entity);
-            }
-            lua_pushnil(L_);
-            if (lua_next(L_, per_entity) != 0) {
-                lua_settop(L_, store);
-                continue;
-            }
+        if (L_ && it->second.lua_ref >= 0) {
+            luaL_unref(L_, LUA_REGISTRYINDEX, it->second.lua_ref);
         }
-        blip_objects_.erase(id);
-        push_entity_key(L_, id);
-        lua_pushnil(L_);
-        lua_rawset(L_, store);
-        lua_settop(L_, store);
+        entity_registry_.release_blip_id(id);
+        blips_.erase(it);
     }
-    lua_pop(L_, 1);
 }
 
 namespace {

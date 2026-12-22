@@ -1077,12 +1077,16 @@ TEST_CASE("What an army remembers of a blip outlives a new army's coming, and a 
     tower->set_army(1);
     tower->set_layer("Land");
     tower->set_position({36.0f, 8.0f, 30.0f});
+    tower->add_category("VISIBLETORECON");
     const osc::sim::EntityId tower_id = orig.entity_registry().register_entity(std::move(tower));
+    const auto blip_of_tower = [tower_id](const SimState& sim, osc::u32 army) {
+        return sim.blip_of(static_cast<const Unit&>(*sim.entity_registry().find(tower_id)), army);
+    };
     for (int i = 0; i < 12; ++i) orig.tick();
-    const osc::sim::BlipSnapshot* seen = orig.get_blip_snapshot(tower_id, 0);
+    const osc::sim::ReconBlip* seen = blip_of_tower(orig, 0);
     REQUIRE(seen);
-    CHECK(seen->last_known_position.x == 36.0f);
-    CHECK(seen->entity_army == 1);
+    CHECK(seen->position.x == 36.0f);
+    CHECK(seen->army == 1);
 
     const std::vector<osc::u8> bytes = osc::sim::save_sim_state(orig);
     LuaGuard gb;
@@ -1093,11 +1097,11 @@ TEST_CASE("What an army remembers of a blip outlives a new army's coming, and a 
 
     orig.add_army("ARMY_3", "ARMY_3");
     for (SimState* sim : {&orig, &loaded}) {
-        seen = sim->get_blip_snapshot(tower_id, 0);
+        seen = blip_of_tower(*sim, 0);
         REQUIRE(seen);
-        CHECK(seen->last_known_position.x == 36.0f);
-        CHECK(seen->entity_army == 1);
-        CHECK(sim->get_blip_snapshot(tower_id, 900) == nullptr); // no such army
+        CHECK(seen->position.x == 36.0f);
+        CHECK(seen->army == 1);
+        CHECK(blip_of_tower(*sim, 900) == nullptr); // no such army
     }
-    CHECK(orig.get_blip_snapshot(tower_id, 2) == nullptr); // the new one has seen nothing
+    CHECK(blip_of_tower(orig, 2) == nullptr); // the new one has seen nothing
 }

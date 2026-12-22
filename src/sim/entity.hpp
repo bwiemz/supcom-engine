@@ -255,7 +255,6 @@ struct TextureScroller {
     void tick(const Vector3& position, const Quaternion& orientation, Scroll& start, Scroll& end);
 };
 
-struct BlipSnapshot; // forward decl (sim_state.hpp)
 struct BoneData; // forward decl
 class EntityRegistry; // forward decl for grid auto-notify
 class LineColliderGrid; // forward decl for inline spatial handle
@@ -295,13 +294,7 @@ public:
     bool in_dirty_coords() const { return in_dirty_coords_; }
     void set_in_dirty_coords(bool dirty) { in_dirty_coords_ = dirty; }
     void mark_coord_dirty();
-    // Transient blip/recon bookkeeping flags (rebuilt on StateIO::load in build_intel_grids).
-    bool has_blip_cache() const { return has_blip_cache_; }
-    void set_has_blip_cache(bool on) { has_blip_cache_ = on; }
-    BlipSnapshot* blip_slot() const { return blip_slot_; }
-    void set_blip_slot(BlipSnapshot* slot) { blip_slot_ = slot; }
-    bool in_dirty_blips() const { return in_dirty_blips_; }
-    void set_in_dirty_blips(bool on) { in_dirty_blips_ = on; }
+    // Transient recon bookkeeping flags (rebuilt on StateIO::load in build_intel_grids).
     bool has_recon_entry() const { return has_recon_entry_; }
     void set_has_recon_entry(bool on) { has_recon_entry_ = on; }
     bool recon_gone_queued() const { return recon_gone_queued_; }
@@ -715,10 +708,6 @@ public:
     void change_scroller(const ScrollerSpec& spec);
     /// Ask for what a pass reads of it (see the members' order), ahead of reaching it.
     void prefetch_head() const noexcept { osc::prefetch(this); }
-    void prefetch_blips() const noexcept {
-        osc::prefetch(&parent_entity_id_);
-        osc::prefetch(&blueprint_id_);
-    }
     void prefetch_move() const noexcept {
         osc::prefetch(&aabb_center_offset_);
         osc::prefetch(&parent_entity_id_);
@@ -795,12 +784,10 @@ private:
     u32 stepped_tick_ = 0;           // 4 B (off 176)
     u32 snap_serial_ = 0;            // 4 B (off 180)
     bool in_dirty_coords_ = false;   // 1 B (off 184) // transient: queued in dirty_coords_
-    bool has_blip_cache_ = false;    // 1 B (off 185) // transient: present in blip_cache_
-    bool in_dirty_blips_ = false;    // 1 B (off 186) // transient: queued in dirty_blips_
-    bool has_recon_entry_ = false;   // 1 B (off 187) // transient: present in recon maps
-    bool recon_gone_queued_ = false; // 1 B (off 188) // transient: queued in gone_recon_entities_
-    bool ori_norm_fixed_ = false;    // 1 B (off 189) // transient: Moho-norm fixed point
-    mutable bool arms_noted_ = false; // 1 B (off 190) // transient: see Unit::note_arms
+    bool has_recon_entry_ = false;   // 1 B (off 185) // transient: present in recon maps
+    bool recon_gone_queued_ = false; // 1 B (off 186) // transient: queued in gone_recon_entities_
+    bool ori_norm_fixed_ = false;    // 1 B (off 187) // transient: Moho-norm fixed point
+    mutable bool arms_noted_ = false; // 1 B (off 188) // transient: see Unit::note_arms
 
     // --- Cache Line 3 (192..256 B): 4x4 cell link + spatial grid + what a report reads ---
     CellLink cell_link_;                  // 24 B (off 192) // the registry's CollisionCells'
@@ -808,9 +795,8 @@ private:
     i32 grid_cell_z_ = -1;                // 4 B (off 220)
     InternedString blueprint_id_;         // 8 B (off 224)
     const BoneData* bone_data_ = nullptr; // 8 B (off 232) // shared per-blueprint, not owned
-    BlipSnapshot* blip_slot_ = nullptr;   // 8 B (off 240) // transient: into SimState::blip_cache_
-    f32 health_ = 0;                      // 4 B (off 248)
-    f32 max_health_ = 0;                  // 4 B (off 252)
+    f32 health_ = 0;                      // 4 B (off 240)
+    f32 max_health_ = 0;                  // 4 B (off 244)
 
     // --- Cache Line 4 (256..320 B) on ---
     SimState* sim_ = nullptr; // transient back-pointer

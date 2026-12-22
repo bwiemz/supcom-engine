@@ -203,9 +203,6 @@ void Entity::set_army(i32 a) {
     army_ = a;
     if (registry_) {
         registry_->notify_army_changed(*this, old_army, a);
-        if (has_blip_cache_ && !in_dirty_blips_) {
-            registry_->mark_blip_dirty(*this);
-        }
         if (is_prop()) {
             notify_prop_changed();
         }
@@ -219,13 +216,8 @@ void Entity::set_blueprint_id(std::string_view id) {
     const InternedString next(id);
     if (blueprint_id_ == next) return;
     blueprint_id_ = next;
-    if (registry_) {
-        if (has_blip_cache_ && !in_dirty_blips_) {
-            registry_->mark_blip_dirty(*this);
-        }
-        if (is_prop()) {
-            notify_prop_changed();
-        }
+    if (registry_ && is_prop()) {
+        notify_prop_changed();
     }
 }
 
@@ -277,9 +269,6 @@ void Entity::set_position(const Vector3& p) {
         if (pending_changed && is_prop()) {
             notify_prop_changed();
         }
-    }
-    if (pending_changed && registry_ && has_blip_cache_ && !in_dirty_blips_) {
-        registry_->mark_blip_dirty(*this);
     }
     if (pending_changed && sim_ && !sim_->destroying()) {
         if (is_unit()) {

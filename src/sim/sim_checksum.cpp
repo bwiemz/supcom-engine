@@ -721,18 +721,17 @@ SimState::ChecksumParts SimState::checksum_parts() const {
         Fnv armies;
         armies.mix(tick_count_);
         for (const auto& a : armies_) mix_army(armies, *a);
-        // The jammers' fakes each army holds, only where any: their places
-        // about their jammers and which it knows fake (a known fake adds no
-        // threat to its influence map).
-        if (!jam_offsets_.empty()) {
-            armies.mix(0x4a414d5300000000ull | jam_offsets_.size()); // "JAMS"
-            for (const auto& [key, offsets] : jam_offsets_) {
-                armies.mix(key);
-                for (const Vector3& o : offsets) mix_vec(armies, o);
-                const auto known = jam_known_.find(key);
-                armies.mix(known == jam_known_.end() ? 0 : known->second);
-                const auto sensed = jam_sensed_.find(key);
-                armies.mix(sensed == jam_sensed_.end() ? 0 : sensed->second);
+        if (!blips_.empty()) {
+            armies.mix(0x424c495000000000ull | blips_.size()); // "BLIP"
+            for (const auto& [id, blip] : blips_) {
+                armies.mix(id);
+                armies.mix(blip.source);
+                armies.mix((blip.fake ? 1u : 0u) | (blip.destroyed ? 2u : 0u));
+                mix_vec(armies, blip.jam_offset);
+                armies.mix(blip.in_use);
+                for (const u8 flags : blip.flags) {
+                    armies.mix(flags);
+                }
             }
         }
         parts.armies = armies.h;
