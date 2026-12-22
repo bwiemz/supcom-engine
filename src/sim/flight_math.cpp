@@ -7,21 +7,6 @@
 
 namespace osc::sim {
 
-namespace {
-
-/// Normalize in place; the length it had
-f32 normalize(Vector3& v) {
-    const f32 len = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
-    if (len > 0.0f) {
-        v.x /= len;
-        v.y /= len;
-        v.z /= len;
-    }
-    return len;
-}
-
-} // namespace
-
 Vector3 forward_of(const Quaternion& q) {
     return quat_rotate(q, Vector3{0.0f, 0.0f, 1.0f});
 }
@@ -185,34 +170,42 @@ Quaternion quat_from_axis_angle_moho(Vector3 axis_angle) {
 }
 
 Quaternion shortest_arc(Vector3 from, Vector3 to) {
-    normalize(from);
-    normalize(to);
+    wm3_normalize(from);
+    wm3_normalize(to);
     Vector3 half{to.x + from.x, from.y + to.y, from.z + to.z};
-    if (normalize(half) <= 0.0f) {
-        normalize(from);
-        return Quaternion{from.x, from.y, from.z, 0.0f};
+    if (!(wm3_normalize(half) > 0.0f)) {
+        return Quaternion{0.0f, 1.0f, 0.0f, 0.0f};
     }
     return Quaternion{(half.z * from.y) - (from.z * half.y), (from.z * half.x) - (half.z * from.x),
                       (half.y * from.x) - (from.y * half.x),
-                      (half.x * from.x) + (half.y * from.y) + (half.z * from.z)};
+                      ((half.z * from.z) + (from.y * half.y)) + (half.x * from.x)};
 }
 
 Quaternion cap_turn(Quaternion q, f32 angle) {
     constexpr f32 kHalfPi = 1.5707964f;
     const f32 half = std::fabs(angle * 0.5f);
-    if (half >= kHalfPi) return q;
+    if (half >= kHalfPi) {
+        return q;
+    }
     f32 s = osc::dmath::sin(half);
     const f32 axis_sq = (q.z * q.z) + (q.x * q.x) + (q.y * q.y);
-    if (axis_sq <= s * s) return q;
-    if (q.w < 0.0f) s = -0.0f - s;
+    if (!(axis_sq > s * s)) {
+        return q;
+    }
+    if (q.w < 0.0f) {
+        s = -0.0f - s;
+    }
     Vector3 axis{q.x, q.y, q.z};
-    normalize(axis);
+    wm3_normalize(axis);
     return Quaternion{axis.x * s, axis.y * s, axis.z * s, osc::dmath::cos(half)};
 }
 
 Quaternion turned_toward(const Quaternion& q, const Vector3& toward, f32 angle) {
-    const Quaternion turn = cap_turn(shortest_arc(forward_of(q), toward), angle);
-    return quat_multiply(turn, q);
+    const Quaternion d = cap_turn(shortest_arc(forward_moho(q), toward), angle);
+    return {((d.y * q.z + d.w * q.x) + d.x * q.w) - d.z * q.y,
+            ((d.y * q.w + d.z * q.x) + d.w * q.y) - d.x * q.z,
+            ((d.w * q.z + d.z * q.w) + d.x * q.y) - d.y * q.x,
+            ((d.w * q.w - d.x * q.x) - d.y * q.y) - d.z * q.z};
 }
 
 f32 winged_lift(f32 want, f32 up_y, f32 lift_factor, f32 half_elevation, f32 height) {
