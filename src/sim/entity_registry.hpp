@@ -197,10 +197,6 @@ public:
     std::span<const EntityId> destroyed_this_tick() const noexcept { return destroyed_this_tick_; }
     void clear_destroyed_this_tick() noexcept { destroyed_this_tick_.clear(); }
 
-    /// The unit's place in any_unit_collider's unit_cells_ walk:
-    /// (cell_index << 32) | slot in that cell, or std::nullopt if unindexed.
-    std::optional<u64> unit_cell_order_key(EntityId id) const;
-
     /// Collect live non-destroyed projectiles within `radius` of (x, z) into `out` (cleared first),
     /// sorted in ascending EntityId order (matching collect_in_radius).
     void projectiles_in_radius_into(f32 x, f32 z, f32 radius, std::vector<Projectile*>& out) const;
