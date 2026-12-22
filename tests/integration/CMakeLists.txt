@@ -703,6 +703,22 @@ if(Python3_Interpreter_FOUND)
         RESOURCE_LOCK lan_game
         SKIP_RETURN_CODE 77
         TIMEOUT 900)
+    # One side slow from its lobby on (stopped and continued in turn): the
+    # other draws many frames a tick, waits on it in the lobby and in the
+    # game, and both play the game through.
+    if(NOT WIN32)
+        add_test(NAME data.lan_game_slow_host
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/lan_game.py
+                         $<TARGET_FILE:opensupcom> 29744 --slow host)
+        add_test(NAME data.lan_game_slow_joiner
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/lan_game.py
+                         $<TARGET_FILE:opensupcom> 29745 --slow joiner)
+        set_tests_properties(data.lan_game_slow_host data.lan_game_slow_joiner PROPERTIES
+            LABELS "data;gate"
+            RESOURCE_LOCK lan_game
+            SKIP_RETURN_CODE 77
+            TIMEOUT 900)
+    endif()
     # OE-128: a network game saved and resumed together. A first lobby game
     # in which the host saves (every player writes their own copy), then a
     # second whose lobby resumes the save from each player's copy: both play
