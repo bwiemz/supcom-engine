@@ -119,10 +119,13 @@ Node *luaH_mainposition (const Table *t, const TObject *key) {
 */
 static int arrayindex (const TObject *key) {
   if (ttisnumber(key)) {
-    int k;
-    lua_number2int(k, (nvalue(key)));
-    if (cast(lua_Number, k) == nvalue(key) && k >= 1 && !toobig(k))
-      return k;
+    lua_Number n = nvalue(key);
+    if (n >= 1.0 && n <= 2147483647.0) {
+      int k;
+      lua_number2int(k, n);
+      if (cast(lua_Number, k) == n && k >= 1 && !toobig(k))
+        return k;
+    }
   }
   return -1;  /* `key' did not match some condition */
 }
@@ -566,10 +569,13 @@ const TObject *luaH_get (Table *t, const TObject *key) {
   switch (ttype(key)) {
     case LUA_TSTRING: return luaH_getstr(t, tsvalue(key));
     case LUA_TNUMBER: {
-      int k;
-      lua_number2int(k, (nvalue(key)));
-      if (cast(lua_Number, k) == nvalue(key))  /* is an integer index? */
-        return luaH_getnum(t, k);  /* use specialized version */
+      lua_Number n = nvalue(key);
+      if (n >= -2147483648.0 && n <= 2147483647.0) {
+        int k;
+        lua_number2int(k, n);
+        if (cast(lua_Number, k) == n)  /* is an integer index? */
+          return luaH_getnum(t, k);  /* use specialized version */
+      }
       /* else go through */
     }
     default: return luaH_getany(t, key);
