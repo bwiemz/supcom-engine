@@ -13,6 +13,7 @@
 #include "sim/entity_registry.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/platoon.hpp"
+#include "sim/prop.hpp"
 #include "sim/saved_game.hpp"
 #include "sim/sim_snapshot.hpp"
 #include "sim/sim_state.hpp"
@@ -930,14 +931,19 @@ TEST_CASE("Wave E: chunked prop checksum stays bit-exact and skips clean buckets
     b.entity_registry().find(ids_b[300])->set_health(25.0f);
     CHECK(a.compute_sync_checksum() == b.compute_sync_checksum());
 
-    // Deleting props and round-tripping through save/load keeps checksum bit-exact.
+    // Deleting props, compacting the graveyard, and round-tripping through save/load keeps
+    // checksums bit-exact.
     a.entity_registry().unregister_entity(ids_a[10]);
     a.entity_registry().unregister_entity(ids_a[400]);
     b.entity_registry().unregister_entity(ids_b[10]);
     b.entity_registry().unregister_entity(ids_b[400]);
     REQUIRE(a.compute_sync_checksum() == b.compute_sync_checksum());
+    a.entity_registry().collect_garbage();
+    b.entity_registry().collect_garbage();
+    REQUIRE(a.compute_sync_checksum() == b.compute_sync_checksum());
 
     const osc::sim::SavedGame save = osc::sim::save_game(a, "prop-chunks");
+    REQUIRE_FALSE(save.snapshot.empty());
     LuaGuard gc;
     SimState restored(gc.L, nullptr);
     restored.add_army("ARMY_1", "A1");

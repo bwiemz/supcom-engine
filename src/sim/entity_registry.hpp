@@ -422,6 +422,13 @@ public:
             if (const Entity* e = unit_order_[i].entity) fn(*e);
     }
 
+    /// Thread-safe read-only walk over live non-prop entities in id order.
+    template <typename F> void for_each_non_prop_readonly(F&& fn) const {
+        const size_t n = non_prop_order_.size();
+        for (size_t i = 0; i < n; ++i)
+            if (const Entity* e = non_prop_order_[i].entity) fn(*e);
+    }
+
     /// Iterate the units alone, in id order, with for_each's guarantees. Most
     /// of a map's entities are props, which every per-tick unit walk (economy,
     /// intel, the AI's queries) would otherwise step over.
@@ -598,9 +605,14 @@ public:
     /// Incremental bucketed prop checksum (256 serials per bucket) so steady-state
     /// ticks only re-hash prop buckets touched since the last beat_checksum().
     template <typename MixFn> void mix_prop_checksums(Fnv& out, MixFn&& mix_entity_fn) const {
-        out.mix(0x50524f505343484bull); // "PROPSCHK"
-        for (PropChecksumBucket& b : prop_checksum_buckets_) {
+        bool any = false;
+        for (size_t idx = 0; idx < prop_checksum_buckets_.size(); ++idx) {
+            PropChecksumBucket& b = prop_checksum_buckets_[idx];
             if (b.props.empty()) continue;
+            if (!any) {
+                out.mix(0x50524f505343484bull); // "PROPSCHK"
+                any = true;
+            }
             if (b.dirty) {
                 Fnv bf;
                 for (const Entity* p : b.props) {
@@ -610,6 +622,7 @@ public:
                 b.dirty = false;
                 ++prop_checksum_rehashes_;
             }
+            out.mix(static_cast<u64>(idx));
             out.mix(b.hash);
         }
     }

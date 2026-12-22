@@ -1235,4 +1235,13 @@ void UIDispatch::movie_frame(lua_State* L, UIControl* ctrl, f64 dt) {
     }
 }
 
+void UIDispatch::prune_destroyed() {
+    if (hover_control_ && hover_control_->destroyed()) hover_control_ = nullptr;
+    if (thumb_drag_ && thumb_drag_->destroyed()) thumb_drag_ = nullptr;
+    if (mouseover_list_ && mouseover_list_->destroyed()) {
+        mouseover_list_ = nullptr;
+        mouseover_row_ = -1;
+    }
+}
+
 } // namespace osc::ui

@@ -104,14 +104,7 @@ public:
     }
     /// Clear cached raw pointers to any controls marked destroyed (call before
     /// UIControlRegistry::collect_garbage()).
-    void prune_destroyed() {
-        if (hover_control_ && hover_control_->destroyed()) hover_control_ = nullptr;
-        if (thumb_drag_ && thumb_drag_->destroyed()) thumb_drag_ = nullptr;
-        if (mouseover_list_ && mouseover_list_->destroyed()) {
-            mouseover_list_ = nullptr;
-            mouseover_row_ = -1;
-        }
-    }
+    void prune_destroyed();
 
     /// Current mouse position (updated by cursor pos callback).
     f64 mouse_x() const { return mouse_x_; }

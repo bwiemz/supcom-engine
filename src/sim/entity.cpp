@@ -235,6 +235,9 @@ void Entity::mark_destroyed() {
         registry_->note_entity_marked_destroyed(*this);
     }
     destroyed_ = true;
+    if (registry_ && is_prop()) {
+        notify_prop_changed();
+    }
     if (registry_ && has_recon_entry_ && !recon_gone_queued_) {
         recon_gone_queued_ = true;
         registry_->note_recon_entity_gone(entity_id_);

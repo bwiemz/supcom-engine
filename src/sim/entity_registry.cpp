@@ -1702,7 +1702,7 @@ void EntityRegistry::invalidate_unit_indexes() const {
     static_props_cache_.reset();
     dynamic_prop_ids_.clear();
     static_prop_tombstones_.clear();
-    prop_checksum_buckets_.clear();
+    mark_all_prop_checksums_dirty();
     bump_static_prop_gen();
 }
 
