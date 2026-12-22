@@ -8,6 +8,7 @@
 #include <array>
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -29,6 +30,10 @@ class ByteReader;
 ///   2. receive_and_advance() — ingest peers' frames, then beat as far as allowed
 /// Each frame message also carries the sender's last beat's checksum, so
 /// a divergence between clients is detected (desynced()).
+///
+/// A peer speaks only for itself. A message counts only when the source it
+/// names is the one its connection belongs to (NetMessage::sender); a frame,
+/// only when it is that peer's next and its commands are for its beat.
 class LockstepSession {
 public:
     /// A sim past tick 0 is a saved game each player restored (OE-128): the
@@ -168,6 +173,7 @@ private:
     std::unordered_map<u32, std::map<u32, std::vector<ScheduledCommand>>> recent_frames_;
     std::map<u32, DropVote> drop_votes_;       // sources being dropped, by source
     u32 next_frame_ = 1;                       // frame currently accepting input
+    u32 first_frame_ = 1;                      // the session's, every peer's first
     std::function<void(const std::string&)> save_handler_;
     std::vector<ScheduledCommand> pending_;      // local commands for next_frame_
     using Parts = std::array<u64, SimState::ChecksumParts::kCount>;
@@ -179,6 +185,7 @@ private:
     bool desynced_ = false;
     std::vector<Desync> desyncs_;
     std::unordered_map<u32, u32> peer_confirmed_; // source -> last confirmed frame
+    std::set<u32> out_of_turn_;                   // sources logged for a frame out of turn
     std::vector<u32> dropped_;                    // sources already declared dropped
     std::vector<u32> newly_dropped_;              // drained by take_dropped()
     std::map<u32, std::vector<u32>> dropped_by_;  // a dropped source's reporters
@@ -205,8 +212,10 @@ private:
     bool participant(u32 source) const {
         return std::binary_search(all_sources_.begin(), all_sources_.end(), source);
     }
+    void take_frame(u32 sender, ByteReader& r);
+    void take_speed(u32 sender, ByteReader& r);
     void begin_drop(u32 source);
-    void take_drop_report(ByteReader& r);
+    void take_drop_report(u32 sender, ByteReader& r);
     void finalize_drops();
     void finalize_drop(u32 source, const DropVote& vote);
 

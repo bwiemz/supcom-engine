@@ -18,7 +18,7 @@ namespace osc::sim {
 LockstepSession::LockstepSession(SimState& sim, INetTransport& transport, u32 local_source,
                                  const std::vector<u32>& all_sources)
     : sim_(sim), transport_(transport), local_source_(local_source), all_sources_(all_sources),
-      next_frame_(sim.beat_count() + 1) {
+      next_frame_(sim.beat_count() + 1), first_frame_(next_frame_) {
     if (std::find(all_sources_.begin(), all_sources_.end(), local_source) == all_sources_.end())
         all_sources_.push_back(local_source);
     std::sort(all_sources_.begin(), all_sources_.end());
@@ -93,6 +93,17 @@ u32 scaled_rounds(u32 normal, i32 speed) {
 
 } // namespace
 
+namespace {
+
+/// Whether `c` is one a frame may carry: a peer orders only for itself, and
+/// only for its frame's beat (one for a beat already run would run on some
+/// peers and not on others). Any other is forged or corrupt.
+bool belongs(const ScheduledCommand& c, u32 source, u32 frame) {
+    return c.source == source && c.exec_beat == frame;
+}
+
+} // namespace
+
 u32 LockstepSession::lead_cap() const {
     return scaled_rounds(kMaxLead, speed_);
 }
@@ -154,62 +165,73 @@ void LockstepSession::send_frame() {
     ++next_frame_;
 }
 
+void LockstepSession::take_speed(u32 sender, ByteReader& r) {
+    const u32 source = r.u32v();
+    const u32 clock = r.u32v();
+    const auto rate = static_cast<i32>(r.u32v());
+    // (A fixed speed is fixed for every peer: request_speed)
+    if (r.ok() && adjustable_speed_ && source == sender && participant(source) &&
+        source != local_source_ && !has_dropped(source))
+        apply_speed(clock, source, rate);
+}
+
+void LockstepSession::take_frame(u32 sender, ByteReader& r) {
+    const u32 source = r.u32v();
+    // Only the game's sources play: a frame from any other (the engine's,
+    // whose callbacks defeat armies, among them) would gate the scheduler
+    // on a source that never confirms, and carry orders no player gave.
+    // A dropped or ejected source's late frames would re-gate the
+    // scheduler on it and move the last frame this peer reported
+    if (source != sender || !participant(source) || has_dropped(source) || ejecting(source) ||
+        source == local_source_) {
+        return;
+    }
+    const u32 frame = r.u32v();
+    // Its connection brings each frame once, in order. One again, or past
+    // others that never came, would confirm beats whose orders this peer
+    // hasn't, or add to one the others have run.
+    const auto held = peer_confirmed_.find(source);
+    if (frame != (held == peer_confirmed_.end() ? first_frame_ : held->second + 1)) {
+        if (out_of_turn_.insert(source).second) // (once: it may send any number)
+            spdlog::warn("[lockstep] peer source {} sent frame {} out of turn; ignored", source,
+                         frame);
+        return;
+    }
+    const u8 has_cs = r.u8v();
+    const u32 cs_beat = r.u32v();
+    Parts cs_parts{};
+    for (u64& part : cs_parts) part = r.u64v();
+    const u32 count = r.u32v();
+    // Parse the whole frame before applying any of it: a malformed frame
+    // must not leave half its commands scheduled.
+    std::vector<ScheduledCommand> commands;
+    for (u32 i = 0; i < count && r.ok(); ++i) {
+        ScheduledCommand c;
+        if (read_command(r, c) && belongs(c, source, frame)) commands.push_back(std::move(c));
+        else r.fail();
+    }
+    if (!r.ok()) return; // malformed frame — ignore
+    for (const auto& c : commands) sim_.command_scheduler().submit(c);
+    sim_.command_scheduler().confirm_frame(source, frame);
+    peer_confirmed_[source] = frame;
+    if (has_cs) {
+        note_peer_checksum(source, cs_beat, cs_parts);
+    }
+    // Kept to relay, should this peer drop before every survivor has it.
+    auto& kept = recent_frames_[source];
+    kept[frame] = std::move(commands);
+    while (!kept.empty() && kept.begin()->first + kRelayFrames < frame) kept.erase(kept.begin());
+}
+
 void LockstepSession::receive_and_advance() {
-    for (const auto& raw : transport_.receive()) {
-        ByteReader r(raw);
-        const u8 type = r.u8v();
-        if (type == kDropMessage) {
-            take_drop_report(r);
-            continue;
+    for (const NetMessage& message : transport_.receive()) {
+        ByteReader r(message.bytes);
+        switch (r.u8v()) {
+        case kFrameMessage: take_frame(message.sender, r); break;
+        case kDropMessage: take_drop_report(message.sender, r); break;
+        case kSpeedMessage: take_speed(message.sender, r); break;
+        default: break;
         }
-        if (type == kSpeedMessage) {
-            const u32 source = r.u32v();
-            const u32 clock = r.u32v();
-            const auto rate = static_cast<i32>(r.u32v());
-            if (r.ok() && participant(source) && source != local_source_ && !has_dropped(source))
-                apply_speed(clock, source, rate);
-            continue;
-        }
-        if (type != kFrameMessage) continue;
-        u32 source = r.u32v();
-        // Only the game's sources play: a frame from any other (the engine's,
-        // whose callbacks defeat armies, among them) would gate the scheduler
-        // on a source that never confirms, and carry orders no player gave.
-        // A dropped or ejected source's late frames would re-gate the
-        // scheduler on it and move the last frame this peer reported
-        if (!participant(source) || has_dropped(source) || ejecting(source) ||
-            source == local_source_) {
-            continue;
-        }
-        u32 frame = r.u32v();
-        u8 has_cs = r.u8v();
-        u32 cs_beat = r.u32v();
-        Parts cs_parts{};
-        for (u64& part : cs_parts) part = r.u64v();
-        u32 count = r.u32v();
-        // Parse the whole frame before applying any of it: a malformed frame
-        // must not leave half its commands scheduled.
-        std::vector<ScheduledCommand> commands;
-        for (u32 i = 0; i < count && r.ok(); ++i) {
-            ScheduledCommand c;
-            // A peer speaks only for itself: a command in its frame that
-            // claims another source is forged or corrupt.
-            if (read_command(r, c) && c.source == source) commands.push_back(std::move(c));
-            else r.fail();
-        }
-        if (!r.ok()) continue; // malformed frame — ignore
-        for (const auto& c : commands) sim_.command_scheduler().submit(c);
-        sim_.command_scheduler().confirm_frame(source, frame);
-        u32& pc = peer_confirmed_[source];
-        if (frame > pc) pc = frame;
-        if (has_cs) {
-            note_peer_checksum(source, cs_beat, cs_parts);
-        }
-        // Kept to relay, should this peer drop before every survivor has it.
-        auto& kept = recent_frames_[source];
-        kept[frame] = std::move(commands);
-        while (!kept.empty() && kept.begin()->first + kRelayFrames < frame)
-            kept.erase(kept.begin());
     }
 
     // Ejected, this peer's game is over: it neither ticks on nor drops the
@@ -280,7 +302,7 @@ void LockstepSession::begin_drop(u32 source) {
                  source, last);
 }
 
-void LockstepSession::take_drop_report(ByteReader& r) {
+void LockstepSession::take_drop_report(u32 sender, ByteReader& r) {
     const u32 reporter = r.u32v();
     const u32 source = r.u32v();
     const u32 last = r.u32v();
@@ -293,13 +315,13 @@ void LockstepSession::take_drop_report(ByteReader& r) {
         std::vector<ScheduledCommand> commands;
         for (u32 j = 0; j < count && r.ok(); ++j) {
             ScheduledCommand c;
-            if (read_command(r, c) && c.source == source) commands.push_back(std::move(c));
+            if (read_command(r, c) && belongs(c, source, frame)) commands.push_back(std::move(c));
             else r.fail();
         }
         relayed.emplace(frame, std::move(commands));
     }
-    if (!r.ok() || !participant(reporter) || !participant(source) || reporter == local_source_ ||
-        reporter == source)
+    if (!r.ok() || reporter != sender || !participant(reporter) || !participant(source) ||
+        reporter == local_source_ || reporter == source)
         return;
     if (source == local_source_) {
         if (!ejected_)

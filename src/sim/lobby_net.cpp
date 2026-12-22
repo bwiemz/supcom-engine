@@ -270,7 +270,7 @@ struct LobbyNet::Impl {
     i64 join_started = -1;
     std::vector<LobbyPeer> peers;
     std::vector<LobbyEvent> pending; ///< events from calls between polls
-    std::vector<std::vector<u8>> game_inbox; ///< game frames, for take_game
+    std::vector<NetMessage> game_inbox; ///< game frames, for take_game
 
     ~Impl() {
         for (Conn& c : conns) c.close();
@@ -445,8 +445,8 @@ void LobbyNet::send_game(const std::vector<u8>& payload) {
     else if (!impl_->conns.empty() && impl_->welcomed) impl_->conns.front().send(msg);
 }
 
-std::vector<std::vector<u8>> LobbyNet::take_game() {
-    std::vector<std::vector<u8>> frames;
+std::vector<NetMessage> LobbyNet::take_game() {
+    std::vector<NetMessage> frames;
     std::swap(frames, impl_->game_inbox);
     return frames;
 }
@@ -603,7 +603,7 @@ void LobbyNet::Impl::host_frame(Conn& c, const std::vector<u8>& f, i64 now,
         (void)r.u32v(); // as Data: the connection says who
         const auto payload = r.bytes();
         if (!payload || c.uid == kEveryone) return;
-        game_inbox.push_back(*payload);
+        game_inbox.push_back({c.uid, *payload});
         tell_others(c.uid, Writer(Msg::Game).u32v(c.uid).bytes(*payload).out());
         return;
     }
@@ -761,9 +761,9 @@ void LobbyNet::Impl::client_poll(i64 now, std::vector<LobbyEvent>& events) {
             break;
         }
         case Msg::Game: {
-            (void)r.u32v();
+            const auto from = r.u32v();
             const auto payload = r.bytes();
-            if (payload) game_inbox.push_back(*payload);
+            if (from && payload) game_inbox.push_back({*from, *payload});
             break;
         }
         case Msg::Ping: {
@@ -837,7 +837,7 @@ void LobbyGameTransport::broadcast(const std::vector<u8>& msg) {
     net_->send_game(msg);
 }
 
-std::vector<std::vector<u8>> LobbyGameTransport::receive() {
+std::vector<NetMessage> LobbyGameTransport::receive() {
     for (LobbyEvent& e : net_->poll(clock_())) {
         if (e.kind == LobbyEvent::Kind::PeerLeft) {
             spdlog::warn("[mp] {} (uid {}) left the game", e.name, e.uid);
@@ -851,7 +851,16 @@ std::vector<std::vector<u8>> LobbyGameTransport::receive() {
             data_.push_back(std::move(e));
         }
     }
-    return net_->take_game();
+    std::vector<NetMessage> messages = net_->take_game();
+    if (!sources_.empty()) {
+        std::erase_if(messages, [&](NetMessage& m) {
+            const auto source = sources_.find(m.sender);
+            if (source == sources_.end()) return true; // plays no part in this game
+            m.sender = source->second;
+            return false;
+        });
+    }
+    return messages;
 }
 
 std::vector<LobbyEvent> LobbyGameTransport::take_data() {
