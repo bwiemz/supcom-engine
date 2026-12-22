@@ -798,84 +798,20 @@ static int unit_GetCommandQueue(lua_State* L) {
     return 1;
 }
 
-// unit:GetBlip(armyIndex) → blip table or nil
-// Returns nil if the entity has never been seen by the requesting army.
-/// Push `req_army`'s blip of the entity (SimState::push_blip): the army's
-/// one blip object of it, its id and the army, no pointer to the unit (AI
-/// scripts keep blips after their unit is gone; every use resolves the id).
-static void push_blip_table(lua_State* L, sim::EntityId entity_id, osc::i32 req_army) {
-    if (auto* sim = get_sim(L)) {
-        sim->push_blip(L, entity_id, req_army);
-    } else {
-        lua_pushnil(L);
-    }
-}
-
+// Moho's ReconGetBlip: nil for the unit's own army.
 static int unit_GetBlip(lua_State* L) {
     auto* e = check_entity(L);
-
-    // Get requesting army (1-based Lua → 0-based C++)
-    int req_army = -1;
-    if (lua_isnumber(L, 2))
-        req_army = static_cast<int>(lua_tonumber(L, 2)) - 1;
-
-    // --- Case 1: entity alive and not destroyed ---
-    if (e && !e->destroyed()) {
-        // Own army always gets blip
-        if (req_army < 0 || req_army == e->army()) {
-            push_blip_table(L, e->entity_id(), req_army);
-            return 1;
-        }
-
-        auto* sim = get_sim(L);
-        auto ra = static_cast<osc::u32>(req_army);
-
-        // Check if army has any current intel or blip cache entry
-        if (sim && sim->intel_grids()) {
-            bool has_intel = sim->has_any_intel(e, ra);
-            // Blip cache entry means this entity was previously visible
-            // (dead-reckoning — blip methods return cached position)
-            bool has_cache = sim->get_blip_snapshot(e->entity_id(), ra) != nullptr;
-
-            if (has_intel || has_cache) {
-                // Return blip — blip methods handle dead-reckoning position
-                push_blip_table(L, e->entity_id(), req_army);
-                return 1;
-            }
-        }
-
-        lua_pushnil(L);
-        return 1;
-    }
-
-    // --- Case 2: entity destroyed — check blip cache for dead-reckoning ---
-    if (req_army < 0) { lua_pushnil(L); return 1; }
-
     auto* sim = get_sim(L);
-    if (!sim) {
+    const int army = lua_isnumber(L, 2) ? static_cast<int>(lua_tonumber(L, 2)) - 1 : -1;
+    const sim::ReconBlip* blip =
+        e && sim && e->is_unit() && army >= 0
+            ? sim->blip_of(*static_cast<sim::Unit*>(e), static_cast<osc::u32>(army))
+            : nullptr;
+    if (!blip) {
         lua_pushnil(L);
         return 1;
     }
-
-    // Read the entity's key from the Lua table (arg 1) since C++ entity is gone
-    sim::EntityId entity_id{};
-    if (lua_istable(L, 1)) {
-        lua_pushstring(L, "_c_entity_id");
-        lua_rawget(L, 1);
-        entity_id = sim::to_entity_key(L, -1);
-        lua_pop(L, 1);
-    }
-    if (!entity_id) {
-        lua_pushnil(L);
-        return 1;
-    }
-
-    auto* snap = sim->get_blip_snapshot(entity_id,
-                                         static_cast<osc::u32>(req_army));
-    if (!snap) { lua_pushnil(L); return 1; }
-
-    // Return dead-reckoning blip (no live entity pointer)
-    push_blip_table(L, entity_id, req_army);
+    sim->push_blip(L, blip->id);
     return 1;
 }
 

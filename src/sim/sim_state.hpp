@@ -129,35 +129,29 @@ struct CameraFollowEvent {
     f32 timeout = 1.0f;
 };
 
-/// Cached blip data for dead-reckoning (last-known position when entity
-/// leaves intel coverage, or entity destroyed while previously seen).
-struct BlipSnapshot {
-    Vector3 last_known_position;
-    i16 entity_army = -1; // 0-based
-    bool entity_dead = false;
-    InternedString blueprint_id;
-};
+/// Moho's ReconBlip: one per unit, shared by every army that holds it, and its jammer's fakes.
+struct ReconBlip {
+    static constexpr u32 kArmies = 16;
+    EntityId id{};
+    EntityId source{};
+    i32 army = -1;
+    u64 seq = 0;
+    bool fake = false;
+    bool delete_when_stale = false;
+    bool destroyed = false;
+    u8 layer = 0;
+    Vector3 jam_offset;
+    Vector3 position;
+    Vector3 last_position;
+    Vector3 pending_position;
+    Quaternion orientation;
+    Quaternion pending_orientation;
+    std::string blueprint_id;
+    u32 in_use = 0;
+    std::array<u8, kArmies> flags{};
+    int lua_ref = -2;
 
-/// What each army holds of one entity: a snapshot an army of the game.
-class BlipRow {
-public:
-    BlipSnapshot* data() noexcept { return at_.data(); }
-    size_t size() const noexcept { return at_.size(); }
-    BlipSnapshot& operator[](size_t army) { return at_[army]; }
-    const BlipSnapshot& operator[](size_t army) const { return at_[army]; }
-    auto begin() noexcept { return at_.begin(); }
-    auto end() noexcept { return at_.end(); }
-    auto begin() const noexcept { return at_.begin(); }
-    auto end() const noexcept { return at_.end(); }
-    /// Room for `armies`; what it holds stays, though not where it was.
-    void widen(size_t armies) {
-        if (armies <= at_.size()) return;
-        at_.reserve(armies);
-        at_.resize(armies);
-    }
-
-private:
-    std::vector<BlipSnapshot> at_;
+    bool used_by(u32 a) const { return a < kArmies && ((in_use >> a) & 1u) != 0; }
 };
 
 /// Lightweight context passed to a unit's phases each tick.
@@ -358,6 +352,9 @@ public:
         kReconSonar = 4,
         kReconOmni = 8,
         kReconAll = 15,
+        kReconLOSEver = 0x10,
+        kReconKnownFake = 0x20,
+        kReconMaybeDead = 0x40,
     };
     /// What army `viewer` senses now of entity `e` at `pos` (Moho's
     /// ReconCanDetect): nothing off the playable area; everything of its own
@@ -1155,42 +1152,30 @@ public:
         return armies_.empty() ? 0 : static_cast<u32>(tick_count_ % armies_.size());
     }
 
-    /// Jammers' fake blips (M215e), as Moho's recon keeps them: while an
-    /// enemy army senses a jammer (or remembers a jamming structure), it
-    /// holds the jammer's JammerBlips fakes, each at its own offset from the
-    /// jammer, drawn from the sim's stream when made (ReconBlip's jam
-    /// offset). Whether the army senses a fake, and knows it fake, is asked
-    /// where it falls (world_snapshot). Keyed by jam_key(unit, army).
-    const std::map<u64, std::vector<Vector3>>& jam_offsets() const { return jam_offsets_; }
-    static u64 jam_key(EntityId unit, u32 army) { return (unit.key() << 8) | army; }
+    const std::map<EntityId, ReconBlip>& recon_blips() const { return blips_; }
+    const ReconBlip* find_blip(EntityId id) const;
+    /// The blip army `army` holds of `unit` (Moho's ReconGetBlip), or null.
+    const ReconBlip* blip_of(const Unit& unit, u32 army) const;
 
     /// A fake blip an army holds, where it is now and what the army makes of
     /// it (Moho's CAiReconDBImpl::UpdateBlip for a fake).
     struct HeldFake {
         EntityId jammer{};          ///< the jamming unit
+        EntityId blip{};
         const Unit* unit = nullptr; ///< it, until the sim moves on
         u32 viewer = 0;             ///< the army holding it (0-based)
-        u32 index = 0;              ///< which of the jammer's JammerBlips
+        u32 index = 0;              ///< which of the jammer's fakes the army holds
         Vector3 position;
         bool sensed = false; ///< the army's sight, omni, radar or sonar reach it
-        /// RECON_KnownFake: in the army's sight or omni, or off the
-        /// playable area (inset by the jammer's footprint), now or ever
-        /// since the army took up the fake; the army can tell it from real
+        /// RECON_KnownFake: the army can tell it from real
         bool known_fake = false;
     };
     /// The fakes army `viewer` holds (every army's: -1), by jammer, army and
     /// index.
     std::vector<HeldFake> held_fakes(i32 viewer = -1) const;
-    /// Whether a fake of `jammer` at `pos` is known fake to `army` now (Moho's
-    /// UpdateBlip: its sight or omni there, or outside the playable area
-    /// inset by the jammer's larger footprint side; a fake once known stays
-    /// so while held, which held_fakes adds).
-    bool fake_known_now(const Unit& jammer, const Vector3& pos, u32 army) const;
-
-    bool ever_in_sight(EntityId id, u32 army) const {
-        const auto it = los_ever_.find(id);
-        return it != los_ever_.end() && army < 32 && ((it->second >> army) & 1u) != 0;
-    }
+    /// A fake of `jammer` at `pos` lies off the playable area inset by the
+    /// jammer's larger footprint side (UpdateBlip's STIMap::IsWithin).
+    bool fake_off_map(const Unit& jammer, const Vector3& pos, u32 army) const;
     /// Whether army `army`'s weapons may pick unit `u` (Moho's
     /// Unit::UpdateBlipsInRange keeps only what the army's recon database
     /// has a blip of): it senses it now, by any sense, its allies' included;
@@ -1366,28 +1351,40 @@ private:
     void request_economy_events(size_t index);
     void sweep_ferry_beacons();
     void tick_economy_events();
-    void fire_on_intel_change(EntityId entity_id, u32 army_idx, const char* recon_type, bool val);
-    /// unit:OnDetectedBy(army), 1-based: `army_idx` has just made its first
-    /// blip of the unit (Moho calls it as its recon makes the blip).
+    void fire_on_intel_change(const ReconBlip& blip, u32 army_idx, const char* recon_type,
+                              bool val);
     void fire_on_detected_by(EntityId entity_id, u32 army_idx);
-    /// Keep each jammer's fakes for each army that senses it (M215e).
-    void update_jam_blips(u32 army);
-    /// A fake's offset from jammer `u`: JamRadius's Min plus a share of
-    /// its range, then a random fraction of that along a random heading.
     Vector3 jam_offset(const Unit& u);
-    /// The blip objects of entities now gone: each one's OnDestroy (its
-    /// destroy hooks), in entity order, and forgotten.
-    void destroy_gone_blips(u32 army);
-    void destroy_gone_blips_list(u32 army, const std::vector<EntityId>& gone);
+    /// Moho's GetActiveJammerBlipCount.
+    u32 active_jammer_blips(const Unit& u) const;
+    struct NewBlip {
+        EntityId unit{};
+        bool fake = false;
+        u8 flags = 0;
+        bool fresh = false;
+        bool blip = true;
+    };
+    ReconBlip* blip_at(EntityId id);
+    std::vector<EntityId> held_blips(const Unit& u, u32 army) const;
+    ReconBlip& find_or_create_blip(Unit& u, u32 army, bool fake);
+    void update_blip(ReconBlip& blip, const Unit* source, u32 army, u8 flags);
+    void update_blips(Unit& u, u32 army, u8 flags, std::vector<NewBlip>& pending);
+    void clear_blip(ReconBlip& blip, u32 army);
+    void delete_blip(ReconBlip& blip, u32 army);
+    void delete_blips(const Unit& u, u32 army);
+    void destroy_if_unused(ReconBlip& blip);
+    void check_intel_events(const ReconBlip& blip, u32 army, u8 was, u8 now);
+    bool blip_place_seen(const ReconBlip& blip, u32 army) const;
+    void confirm_orphans(u32 army);
+    void drop_gone_sources(u32 army);
+    void generate_new_blips(u32 army, const std::vector<NewBlip>& pending);
     void refresh_blips();
-    void refresh_one_blip(const Entity& e, BlipSnapshot* snaps);
-    void refresh_one_blip(EntityId id, BlipRow& snaps);
+    void advance_blips();
+    void purge_blips(const std::vector<EntityId>& ids);
     /// Every unit in id order: `rest(unit)` for those `settled(unit)` is false for. That is asked
     /// on the workers when there are enough units, so it may write only what is that unit's own.
     template <typename Settled, typename Rest>
     void for_each_unsettled_unit(const Settled& settled, const Rest& rest);
-    /// Every row of blip_cache_ as wide as the game has armies.
-    void widen_blips();
     /// The units alive, by army, then id: the order Moho's ReconTick walks them in (EntId).
     void fill_units_by_army(std::vector<std::pair<EntityId, Unit*>>& out) const;
     void recon_tick(u32 army);
@@ -1395,8 +1392,6 @@ private:
     bool holds_blip(const Entity& e, u32 army) const;
     void sync_unit_recon_masks();
 
-    /// Whether army `army` sensed unit `id` at its last recon tick.
-    bool sensed_now(EntityId id, u32 army) const { return recon_flags(id, army).any(); }
     /// The intel each entity paints, brought up to date (Moho's handles:
     /// enable, disable, radius, moving and stopping) before the recon pass.
     void sync_intel();
@@ -1583,28 +1578,16 @@ private:
     std::unordered_map<EntityId, std::array<EntityVisSnapshot, MAX_VIS_ARMIES>> prev_entity_vis_;
 
     // Per entity, a bit per army that has ever had it in line of sight
-    // (see ever_in_sight). Looked up, never walked.
+    // (see los_ever). Looked up, never walked.
     std::unordered_map<EntityId, u32> los_ever_;
 
-    // Jammers' fake blips' offsets, by jam_key (see jam_offsets).
-    std::map<u64, std::vector<Vector3>> jam_offsets_;
-    /// Which of each jam_offsets_ entry's fakes its army has known fake:
-    /// a bit per fake, latched as Moho's UpdateBlip keeps RECON_KnownFake
-    /// (newFlags |= oldFlags & 0x30) until the fake goes.
-    std::map<u64, u64> jam_known_;
-    std::map<u64, u64> jam_sensed_;
-
-    // Dead-reckoning blip cache: per-entity per-army last-known data
-    std::unordered_map<EntityId, BlipRow> blip_cache_;
-    u32 blip_armies_ = 0; ///< how wide its rows are (transient)
-
-    // Entities that have blip objects in Lua (push_blip), in id order.
-    std::set<EntityId> blip_objects_;
+    std::map<EntityId, ReconBlip> blips_;
+    u64 next_blip_seq_ = 1;
+    /// CAiReconDBImpl::mTempBlips.
+    std::array<std::vector<EntityId>, MAX_VIS_ARMIES> orphans_;
     // Transient recon/blip tracking scratch (rebuilt on StateIO::load in build_intel_grids).
     std::vector<std::pair<EntityId, Unit*>> recon_units_scratch_;
-    u32 recon_held_stamp_ = 0;
     u32 gone_full_scan_mask_ = 0;
-    bool blips_full_refresh_ = false;
 
     // Precise world-mutation epochs for speculative parallel passes (S1, S2, S3, S4, S5).
     u64 alliance_epoch_ = 1;
@@ -1663,20 +1646,8 @@ public:
     f32 build_ghost_foot_x() const { return build_ghost_foot_x_; }
     f32 build_ghost_foot_z() const { return build_ghost_foot_z_; }
 
-    /// Look up cached blip snapshot for a specific entity+army pair.
-    const BlipSnapshot* get_blip_snapshot(EntityId entity_id, u32 army) const;
-
-    /// Push `army`'s blip of entity `entity_id` (armies 0-based): Moho's
-    /// ReconBlip, one Lua object per entity and army, made on first use as
-    /// an instance of /lua/sim/Blip.lua's Blip (the moho.blip_methods class
-    /// whose destroy hooks the campaign's objectives use; the bare methods
-    /// when that module won't load). It holds the entity's id and the army,
-    /// never a pointer. Once its entity is gone the sim calls its OnDestroy
-    /// and forgets it. A negative army's blip is a fresh one, kept nowhere.
-    void push_blip(lua_State* L, EntityId entity_id, i32 army);
-
-    /// Whether army `req_army`'s last recon tick sensed `entity` at all.
-    bool has_any_intel(const Entity* entity, u32 req_army) const;
+    /// A blip's Lua object, made on first use as /lua/sim/Blip.lua's Blip.
+    void push_blip(lua_State* L, EntityId id);
 };
 
 } // namespace osc::sim

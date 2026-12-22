@@ -81,169 +81,73 @@ extern "C" {
 
 namespace osc::lua {
 
-// ---------------------------------------------------------------------------
-// Blip methods — real implementations using visibility grid
-// ---------------------------------------------------------------------------
-
-// Helper: extract entity from blip table (same _c_object pattern as check_entity)
-/// Read _c_entity_id from blip table (arg 1).
-static sim::EntityId get_blip_entity_id(lua_State* L) {
-    if (!lua_istable(L, 1)) {
-        return sim::EntityId();
+static const sim::ReconBlip* check_blip(lua_State* L) {
+    auto* sim = get_sim(L);
+    if (!sim || !lua_istable(L, 1)) {
+        return nullptr;
     }
-    lua_pushstring(L, "_c_entity_id");
+    lua_pushstring(L, "_c_blip");
     lua_rawget(L, 1);
     const sim::EntityId id = sim::to_entity_key(L, -1);
     lua_pop(L, 1);
-    return id;
+    return id ? sim->find_blip(id) : nullptr;
 }
 
-/// The live entity behind a blip, or nullptr. Resolved by id: AI scripts
-/// keep blips across ticks, and the entity may be gone.
-static sim::Entity* check_blip_entity(lua_State* L) {
-    auto* sim = get_sim(L);
-    const sim::EntityId id = get_blip_entity_id(L);
-    if (!sim || !id) {
-        return nullptr;
+static bool blip_flag(lua_State* L, u8 flag) {
+    const sim::ReconBlip* blip = check_blip(L);
+    const i32 army = lua_isnumber(L, 2) ? static_cast<i32>(lua_tonumber(L, 2)) - 1 : -1;
+    if (!blip || army < 0 || static_cast<u32>(army) >= sim::ReconBlip::kArmies) {
+        return false;
     }
-    auto* e = sim->entity_registry().find(id);
-    return (e && !e->destroyed()) ? e : nullptr;
+    return (blip->flags[static_cast<size_t>(army)] & flag) != 0;
 }
-
-/// Read _c_req_army from blip table (arg 1). Returns 0-based army, -1 if absent.
-static i32 get_blip_req_army(lua_State* L) {
-    if (!lua_istable(L, 1)) return -1;
-    lua_pushstring(L, "_c_req_army");
-    lua_rawget(L, 1);
-    i32 army = lua_isnumber(L, -1) ? static_cast<i32>(lua_tonumber(L, -1)) : -1;
-    lua_pop(L, 1);
-    return army;
-}
-
-// --- Blip methods (dead-reckoning + stealth-aware) ---
 
 static int blip_GetPosition(lua_State* L) {
-    auto* e = check_blip_entity(L);
-    if (e && !e->destroyed()) {
-        // Entity alive — check if requesting army has current intel
-        i32 req_army = get_blip_req_army(L);
-        if (req_army >= 0 && req_army != e->army()) {
-            auto* sim = get_sim(L);
-            if (sim && sim->has_any_intel(e, static_cast<u32>(req_army))) {
-                push_vector3(L, e->position());
-            } else {
-                // Dead-reckoning: return cached position
-                sim::EntityId eid = e->entity_id();
-                auto* snap = sim ? sim->get_blip_snapshot(
-                    eid, static_cast<u32>(req_army)) : nullptr;
-                if (snap)
-                    push_vector3(L, snap->last_known_position);
-                else
-                    push_vector3(L, e->position()); // fallback
-            }
-        } else {
-            push_vector3(L, e->position()); // own army sees real position
-        }
-    } else {
-        // Entity destroyed — use blip cache
-        sim::EntityId eid = get_blip_entity_id(L);
-        i32 req_army = get_blip_req_army(L);
-        auto* sim = get_sim(L);
-        if (sim && req_army >= 0) {
-            auto* snap = sim->get_blip_snapshot(eid,
-                                                 static_cast<u32>(req_army));
-            if (snap)
-                push_vector3(L, snap->last_known_position);
-            else
-                push_vector3(L, {0, 0, 0});
-        } else {
-            push_vector3(L, {0, 0, 0});
-        }
-    }
+    const sim::ReconBlip* blip = check_blip(L);
+    push_vector3(L, blip ? blip->position : sim::Vector3{});
     return 1;
 }
 
-static sim::SimState::EntityVisSnapshot blip_recon(lua_State* L) {
-    auto* sim = get_sim(L);
-    const i32 army = lua_isnumber(L, 2) ? static_cast<i32>(lua_tonumber(L, 2)) - 1 : -1;
-    if (!sim || army < 0) {
-        return {};
-    }
-    return sim->recon_flags(get_blip_entity_id(L), static_cast<u32>(army));
-}
-
 static int blip_IsSeenNow(lua_State* L) {
-    lua_pushboolean(L, blip_recon(L).vision ? 1 : 0);
+    lua_pushboolean(L, blip_flag(L, sim::SimState::kReconLOS) ? 1 : 0);
     return 1;
 }
 
 static int blip_IsOnRadar(lua_State* L) {
-    lua_pushboolean(L, blip_recon(L).radar ? 1 : 0);
+    lua_pushboolean(L, blip_flag(L, sim::SimState::kReconRadar) ? 1 : 0);
     return 1;
 }
 
 static int blip_IsOnSonar(lua_State* L) {
-    lua_pushboolean(L, blip_recon(L).sonar ? 1 : 0);
+    lua_pushboolean(L, blip_flag(L, sim::SimState::kReconSonar) ? 1 : 0);
     return 1;
 }
 
 static int blip_IsOnOmni(lua_State* L) {
-    lua_pushboolean(L, blip_recon(L).omni ? 1 : 0);
+    lua_pushboolean(L, blip_flag(L, sim::SimState::kReconOmni) ? 1 : 0);
     return 1;
 }
 
 static int blip_IsSeenEver(lua_State* L) {
-    auto* e = check_blip_entity(L);
-    if (!e || e->destroyed()) {
-        // Destroyed entity — if we have a blip cache entry, it was seen
-        sim::EntityId eid = get_blip_entity_id(L);
-        i32 army = lua_isnumber(L, 2) ? static_cast<i32>(lua_tonumber(L, 2)) - 1
-                                      : -1;
-        auto* sim = get_sim(L);
-        if (sim && army >= 0) {
-            auto* snap = sim->get_blip_snapshot(eid, static_cast<u32>(army));
-            lua_pushboolean(L, snap ? 1 : 0);
-        } else {
-            lua_pushboolean(L, 0);
-        }
-        return 1;
-    }
-    i32 army = lua_isnumber(L, 2) ? static_cast<i32>(lua_tonumber(L, 2)) - 1
-                                  : -1;
-    auto* sim = get_sim(L);
-    // Moho's LOSEver: the army has had the unit itself in sight (not merely
-    // its ground), and no FlushIntelInRect has taken that since.
-    const bool ever =
-        sim && army >= 0 &&
-        (army == e->army() || sim->ever_in_sight(e->entity_id(), static_cast<u32>(army)));
-    lua_pushboolean(L, ever ? 1 : 0);
+    lua_pushboolean(L, blip_flag(L, sim::SimState::kReconLOSEver) ? 1 : 0);
     return 1;
 }
 
 static int blip_IsMaybeDead(lua_State* L) {
-    auto* e = check_blip_entity(L);
-    i32 army = lua_isnumber(L, 2) ? static_cast<i32>(lua_tonumber(L, 2)) - 1
-                                  : -1;
-    if (e && army >= 0 && army == e->army()) {
-        lua_pushboolean(L, 0); // own army always knows
-        return 1;
-    }
-    lua_pushboolean(L, blip_recon(L).any() ? 0 : 1);
+    lua_pushboolean(L, blip_flag(L, sim::SimState::kReconMaybeDead) ? 1 : 0);
     return 1;
 }
 
-// blip:IsKnownFake(army): Moho sets RECON_KnownFake on a jammer's fake
-// blips alone (M215e); a script's blip is a real unit's, never fake. The
-// engine had called a real jammer under omni known fake, and retail's AI
-// (platoon.lua) gave up attacking it.
 static int blip_IsKnownFake(lua_State* L) {
-    lua_pushboolean(L, 0);
+    lua_pushboolean(L, blip_flag(L, sim::SimState::kReconKnownFake) ? 1 : 0);
     return 1;
 }
 
 static int blip_GetSource(lua_State* L) {
-    auto* e = check_blip_entity(L);
-    if (!e || e->destroyed() || e->lua_table_ref() < 0) {
+    const sim::ReconBlip* blip = check_blip(L);
+    auto* sim = get_sim(L);
+    const sim::Entity* e = blip && sim ? sim->entity_registry().find(blip->source) : nullptr;
+    if (!e || e->lua_table_ref() < 0) {
         lua_pushnil(L);
         return 1;
     }
@@ -251,91 +155,44 @@ static int blip_GetSource(lua_State* L) {
     return 1;
 }
 
-/// GetEntityId(): a ReconBlip is an Entity in Moho, and scripts hand its id
-/// to the UI (Cinematics' camera tracks an enemy's unit by its blip). The
-/// engine's blip is its unit as an army sees it, so the id is the unit's,
-/// as Moho gives ids ("%d").
 static int blip_GetEntityId(lua_State* L) {
-    sim::push_entity_id(L, get_blip_entity_id(L));
+    lua_pushstring(L, "_c_blip");
+    lua_rawget(L, 1);
+    const sim::EntityId id = sim::to_entity_key(L, -1);
+    lua_pop(L, 1);
+    sim::push_entity_id(L, id);
     return 1;
 }
 
 static int blip_GetBlueprint(lua_State* L) {
-    auto* e = check_blip_entity(L);
-    std::string bp_id;
-    if (e && !e->destroyed()) {
-        bp_id = e->blueprint_id();
-    } else {
-        // Entity destroyed — use blip cache
-        sim::EntityId eid = get_blip_entity_id(L);
-        i32 req_army = get_blip_req_army(L);
-        auto* sim = get_sim(L);
-        if (sim && req_army >= 0) {
-            auto* snap = sim->get_blip_snapshot(eid,
-                                                 static_cast<u32>(req_army));
-            if (snap) bp_id = snap->blueprint_id;
-        }
+    const sim::ReconBlip* blip = check_blip(L);
+    if (!blip || !blueprints::push_blueprint(L, blip->blueprint_id)) {
+        lua_pushnil(L);
     }
-    if (!blueprints::push_blueprint(L, bp_id)) lua_pushnil(L);
     return 1;
 }
 
 static int blip_GetArmy(lua_State* L) {
-    auto* e = check_blip_entity(L);
-    if (e && !e->destroyed()) {
-        lua_pushnumber(L, e->army() >= 0 ? e->army() + 1 : -1);
-        return 1;
-    }
-    // Entity destroyed — use blip cache
-    sim::EntityId eid = get_blip_entity_id(L);
-    i32 req_army = get_blip_req_army(L);
-    auto* sim = get_sim(L);
-    if (sim && req_army >= 0) {
-        auto* snap = sim->get_blip_snapshot(eid, static_cast<u32>(req_army));
-        if (snap && snap->entity_army >= 0) {
-            lua_pushnumber(L, snap->entity_army + 1);
-            return 1;
-        }
-    }
-    lua_pushnumber(L, -1);
+    const sim::ReconBlip* blip = check_blip(L);
+    lua_pushnumber(L, blip && blip->army >= 0 ? blip->army + 1 : -1);
     return 1;
 }
 
 static int blip_GetAIBrain(lua_State* L) {
-    auto* e = check_blip_entity(L);
-    i32 army = -1;
-    if (e && !e->destroyed()) {
-        army = e->army();
-    } else {
-        sim::EntityId eid = get_blip_entity_id(L);
-        i32 req_army = get_blip_req_army(L);
-        auto* sim = get_sim(L);
-        if (sim && req_army >= 0) {
-            auto* snap = sim->get_blip_snapshot(eid,
-                                                 static_cast<u32>(req_army));
-            if (snap) army = snap->entity_army;
-        }
-    }
-    if (army < 0) { lua_pushnil(L); return 1; }
+    const sim::ReconBlip* blip = check_blip(L);
     auto* sim = get_sim(L);
-    if (!sim) { lua_pushnil(L); return 1; }
-    auto* brain = sim->get_army(army);
-    if (!brain || brain->lua_table_ref() < 0) { lua_pushnil(L); return 1; }
+    auto* brain = blip && sim && blip->army >= 0 ? sim->get_army(blip->army) : nullptr;
+    if (!brain || brain->lua_table_ref() < 0) {
+        lua_pushnil(L);
+        return 1;
+    }
     lua_rawgeti(L, LUA_REGISTRYINDEX, brain->lua_table_ref());
     return 1;
 }
 
-/// BeenDestroyed(): the blip goes with its unit (SimState::push_blip's
-/// objects, whose OnDestroy runs then), so it has once the unit has.
 static int blip_BeenDestroyed(lua_State* L) {
-    if (get_blip_req_army(L) >= 0) {
-        lua_pushstring(L, "_c_gone");
-        lua_rawget(L, 1);
-        lua_pushboolean(L, lua_toboolean(L, -1));
-        return 1;
-    }
-    const auto* e = check_blip_entity(L);
-    lua_pushboolean(L, e && !e->destroyed() ? 0 : 1);
+    const sim::ReconBlip* blip = check_blip(L);
+    lua_pushboolean(L, !blip || blip->destroyed ? 1 : 0);
     return 1;
 }
 

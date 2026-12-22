@@ -1274,16 +1274,12 @@ void test_combat(TestContext& ctx) {
             end
             LOG('Combat test: GetPlatoonsList OK')
 
-            -- 5) GetBlip
+            -- 5) GetBlip: an army holds no blip of its own units
             if readyBots[1] then
-                local blip = readyBots[1]:GetBlip(brain:GetArmyIndex())
-                if not blip then
-                    LOG('COMBAT TEST FAILED: GetBlip returned nil')
+                if readyBots[1]:GetBlip(brain:GetArmyIndex()) then
+                    LOG('COMBAT TEST FAILED: GetBlip gave a blip of an own unit')
                     return
                 end
-                local bpos = blip:GetPosition()
-                LOG('Combat test: GetBlip pos = (' ..
-                    string.format('%.0f, %.0f, %.0f', bpos[1], bpos[2], bpos[3]) .. ')')
                 LOG('Combat test: GetBlip OK')
             end
 
@@ -2953,12 +2949,11 @@ void test_fow(TestContext& ctx) {
                 LOG('FOW TEST 4 FAILED: GetBlip returned blip for unseen far enemy')
             end
 
-            -- Test 5: Own army always gets a blip for own units
-            local ownBlip = acu:GetBlip(myArmy)
-            if ownBlip then
-                LOG('FOW TEST 5 PASSED: own army GetBlip works')
+            -- Test 5: an army holds no blip of its own units
+            if acu:GetBlip(myArmy) == nil then
+                LOG('FOW TEST 5 PASSED: no blip of an own unit')
             else
-                LOG('FOW TEST 5 FAILED: own army GetBlip returned nil')
+                LOG('FOW TEST 5 FAILED: own army GetBlip returned a blip')
             end
 
             -- Test 6: Blip GetSource returns the entity table
@@ -2992,14 +2987,13 @@ void test_fow(TestContext& ctx) {
                 end
             end
 
-            -- Test 8b: a blip is an Entity in Moho: its id (Cinematics
-            -- hands it to the camera, which follows the unit)
+            -- Test 8b: a blip's id is of its unit's army's blip pool
             if blip1 then
-                if blip1:GetEntityId() == enemy:GetEntityId() then
+                local id = tonumber(blip1:GetEntityId())
+                if math.floor(id / 1048576) == 768 + enemy:GetArmy() - 1 then
                     LOG('FOW TEST 8b PASSED: GetEntityId=' .. blip1:GetEntityId())
                 else
-                    LOG('FOW TEST 8b FAILED: GetEntityId=' .. tostring(blip1:GetEntityId()) ..
-                        ' expected ' .. enemy:GetEntityId())
+                    LOG('FOW TEST 8b FAILED: GetEntityId=' .. tostring(blip1:GetEntityId()))
                 end
             end
 
@@ -3007,17 +3001,10 @@ void test_fow(TestContext& ctx) {
             -- (entity left our vision; no dead-reckoning yet)
             enemy:SetPosition({pos[1] + 500, pos[2], pos[3] + 500}, true)
             WaitTicks(cycle)
-            local blip3 = enemy:GetBlip(myArmy)
-            if blip3 then
-                -- With dead-reckoning (M34), blip persists at last known position
-                local maybe = blip3:IsMaybeDead(myArmy)
-                if maybe then
-                    LOG('FOW TEST 9 PASSED: dead-reckoning blip with IsMaybeDead=true')
-                else
-                    LOG('FOW TEST 9 FAILED: dead-reckoning blip but IsMaybeDead=false')
-                end
+            if enemy:GetBlip(myArmy) == nil and not blip1:BeenDestroyed() then
+                LOG('FOW TEST 9 PASSED: a mobile unit out of sight has no blip, which lives on')
             else
-                LOG('FOW TEST 9 FAILED: GetBlip returned nil (expected dead-reckoning blip)')
+                LOG('FOW TEST 9 FAILED: a blip held of a mobile unit out of sight')
             end
 
             -- Test 10: BeenDestroyed on blip
@@ -3065,8 +3052,13 @@ void test_fow(TestContext& ctx) {
             if sb and sb.AddDestroyHook then
                 sb:AddDestroyHook(function(b) destroyedWith = b end)
             end
-            scout:Destroy()
-            WaitTicks(cycle)
+            scout:Kill()
+            local waited = 0
+            while sb and not sb:BeenDestroyed() and waited < 300 do
+                WaitTicks(1)
+                waited = waited + 1
+            end
+            WaitTicks(1)
             if sb and destroyedWith == sb and sb:BeenDestroyed() then
                 LOG('FOW TEST 12b PASSED: the unit gone, its blip OnDestroy ran its hooks')
             else
@@ -3083,7 +3075,7 @@ void test_fow(TestContext& ctx) {
     }
 
     spdlog::info("Running FOW test ticks...");
-    tick_until(ctx, "the FOW thread runs its checks", 200, "__osc_fow_done");
+    tick_until(ctx, "the FOW thread runs its checks", 600, "__osc_fow_done");
 
     spdlog::info("FOW test: {} entities, {} threads",
                  ctx.sim.entity_registry().count(),
@@ -3136,12 +3128,11 @@ void test_los(TestContext& ctx) {
                 ' at (' .. string.format('%.0f', pos[1]) ..
                 ', ' .. string.format('%.0f', pos[3]) .. ')')
 
-            -- Test 4: Self-vision always works
-            local ownBlip = acu:GetBlip(myArmy)
-            if ownBlip then
-                LOG('LOS TEST 4 PASSED: self-vision works')
+            -- Test 4: Moho's ReconGetBlip gives an army no blip of its own unit
+            if acu:GetBlip(myArmy) == nil then
+                LOG('LOS TEST 4 PASSED: no blip of its own unit')
             else
-                LOG('LOS TEST 4 FAILED: self-vision broken')
+                LOG('LOS TEST 4 FAILED: a blip of its own unit')
             end
 
             -- Test 5: Probe terrain heights toward map center (ridge on Setons)
@@ -3439,37 +3430,31 @@ void test_jammer(TestContext& ctx) {
             -- Until the army's recon tick has lost it
             for k = 1, 2 * cycle do
                 WaitTicks(1)
-                local b = enemy:GetBlip(myArmy)
-                if not b or b:IsMaybeDead(myArmy) then break end
+                if not enemy:GetBlip(myArmy) then break end
             end
 
-            -- Test 3: Dead-reckoning position freeze. Moho's RefreshBlips keeps a
-            -- blip on its unit until its army's recon tick drops it (ReconBlip::Refresh).
-            local blip2 = enemy:GetBlip(myArmy)
-            if blip2 then
-                enemy:SetPosition({farX + 50, pos[2], farZ})
-                WaitTicks(cycle)
-                local bp2 = blip2:GetPosition()
-                local rp = enemy:GetPosition()
-                local dx_real = math.abs(bp2[1] - rp[1])
-                local dx_left = math.abs(bp2[1] - farX)
-                if dx_left < 5 and dx_real > 40 then
-                    LOG('JAMMER TEST 3 PASSED: dead-reckoning frozen where the recon lost it')
+            -- Test 3: Moho's DeleteBlips drops a lost mobile unit from the army; its blip
+            -- lives on with the unit and follows it (RefreshBlips).
+            if enemy:GetBlip(myArmy) == nil and blip1 and not blip1:BeenDestroyed() then
+                local bp2 = blip1:GetPosition()
+                local up = enemy:GetPosition()
+                if math.abs(bp2[1] - up[1]) < 1 and math.abs(bp2[3] - up[3]) < 1 then
+                    LOG('JAMMER TEST 3 PASSED: lost, the unit leaves the army, its blip follows it')
                 else
-                    LOG('JAMMER TEST 3 FAILED: blip pos x=' .. bp2[1] ..
-                        ' real x=' .. rp[1] .. ' lost at x=' .. farX)
+                    LOG('JAMMER TEST 3 FAILED: blip pos x=' .. bp2[1] .. ' z=' .. bp2[3] ..
+                        ' unit at x=' .. up[1] .. ' z=' .. up[3])
                 end
             else
-                LOG('JAMMER TEST 3 FAILED: GetBlip returned nil after move')
+                LOG('JAMMER TEST 3 FAILED: GetBlip ' .. tostring(enemy:GetBlip(myArmy)) ..
+                    ', blip destroyed ' .. tostring(blip1 and blip1:BeenDestroyed()))
             end
 
-            -- Test 4: IsMaybeDead is true when out of intel
-            if blip2 then
-                local maybe2 = blip2:IsMaybeDead(myArmy)
-                if maybe2 then
-                    LOG('JAMMER TEST 4 PASSED: IsMaybeDead=true when out of intel')
+            -- Test 4: the army's flags of a blip it no longer holds are clear
+            if blip1 then
+                if not blip1:IsMaybeDead(myArmy) and not blip1:IsSeenNow(myArmy) then
+                    LOG('JAMMER TEST 4 PASSED: no flags of the army that lost it')
                 else
-                    LOG('JAMMER TEST 4 FAILED: IsMaybeDead=false but unit is out of range')
+                    LOG('JAMMER TEST 4 FAILED: the army that lost it keeps its flags')
                 end
             end
 
@@ -17206,19 +17191,28 @@ void test_issue_handles(TestContext& ctx) {
         }
     };
 
-    lua_check("setup", R"(
-        function __osc_spawn(bp, army, x, z)
+    const auto spot = quiet_spot(ctx.sim);
+    if (!spot) {
+        fail++;
+        osc::test_status::fail("[FAIL] dry ground 60 from every unit");
+        return;
+    }
+    const std::string setup = fmt::format("__osc_x, __osc_z = {}, {}\n", spot->x, spot->z) + R"(
+        function __osc_spawn(bp, army, dx, dz)
+            local x, z = __osc_x + dx, __osc_z + dz
             return CreateUnitHPR(bp, army, x, GetTerrainHeight(x, z), z, 0, 0, 0)
         end
-        __osc_a = __osc_spawn('uel0201', 1, 300, 300)
-        __osc_b = __osc_spawn('uel0201', 1, 310, 300)
-        __osc_doomed = __osc_spawn('uel0201', 2, 600, 300)
+        __osc_a = __osc_spawn('uel0201', 1, 0, 0)
+        __osc_b = __osc_spawn('uel0201', 1, 10, 0)
+        __osc_doomed = __osc_spawn('uel0201', 2, 5, 12)
         __osc_doomed_id = __osc_doomed:GetEntityId()
-        __osc_blip = __osc_doomed:GetBlip(2)
-        if not __osc_blip then error('no blip') end
+        for _, u in {__osc_a, __osc_b, __osc_doomed} do u:SetFireState(1) end
         __osc_platoon = ArmyBrains[1]:MakePlatoon('issue handles', 'none')
         function __osc_queued(u) return table.getn(u:GetCommandQueue()) end
-    )");
+    )";
+    lua_check("setup", setup.c_str());
+    tick_until(ctx, "army 1 holds a blip of the doomed unit", 40, "__osc_doomed:GetBlip(1) ~= nil");
+    lua_check("the doomed unit's blip", "__osc_blip = __osc_doomed:GetBlip(1)");
     lua_check("one unit on its own takes the order", R"(
         IssueMove(__osc_a, {400, 0, 300})
         if __osc_queued(__osc_a) ~= 1 then error('queue ' .. __osc_queued(__osc_a)) end
@@ -17248,7 +17242,7 @@ void test_issue_handles(TestContext& ctx) {
             table.insert(__osc_intel_blips, blip)
             if original then return original(self, blip, recon, val) end
         end
-        __osc_spotted = __osc_spawn('uel0201', 2, 316, 300)
+        __osc_spotted = __osc_spawn('uel0201', 2, 16, 0)
         __osc_spotted_id = __osc_spotted:GetEntityId()
     )");
     tick_until(ctx, "army 1 hears OnIntelChange", 80, "table.getn(__osc_intel_blips) > 0");

@@ -76,7 +76,7 @@ struct Phases {
         sim.set_game_setup(game);
         lua_State* L = state.raw();
         for (const char* bp : {
-                 "{BlueprintId = 'tank', Categories = {'LAND', 'MOBILE'},"
+                 "{BlueprintId = 'tank', Categories = {'LAND', 'MOBILE', 'VISIBLETORECON'},"
                  " Defense = {MaxHealth = 100}, SizeX = 1, SizeZ = 1,"
                  " Footprint = {SizeX = 1, SizeZ = 1}, Physics = {MotionType = 'RULEUMT_Land', "
                  "MaxSpeed = 1}}",
@@ -100,7 +100,8 @@ struct Phases {
                  " Defense = {MaxHealth = 100}, SizeX = 1, SizeZ = 1,"
                  " Footprint = {SizeX = 1, SizeZ = 1}, Physics = {MotionType = 'RULEUMT_Land', "
                  "MaxSpeed = 1}, Economy = {BuildableCategory = {'fac'}}}",
-                 "{BlueprintId = 'block', CategoriesHash = {STRUCTURE = true},"
+                 "{BlueprintId = 'block',"
+                 " CategoriesHash = {STRUCTURE = true, VISIBLETORECON = true},"
                  " Footprint = {SizeX = 2, SizeZ = 2}, Physics = {MotionType = 'RULEUMT_None'},"
                  " Defense = {MaxHealth = 100}}",
                  "{BlueprintId = 'medic', Categories = {'LAND', 'MOBILE'},"
@@ -2283,6 +2284,138 @@ TEST_CASE("A unit destroyed in a tick lights its army's recon tick until it goes
     CHECK(w.ticks("reads") == expected);
     CHECK(w.ticks("gone") == std::vector<int>{forgotten});
     CHECK(w.number("lost") == static_cast<f32>(doomed + armies));
+}
+
+TEST_CASE("A unit's blip is one entity of its army's blip pool, which every army holding it shares "
+          "and its own army has none of",
+          "[tick-phases][recon][blip]") {
+    Recon w(3);
+    w.sim.set_alliance(1, 2, osc::sim::Alliance::Ally);
+    w.eye("eye", 0, 100.0f, 100.0f, "Vision", 20.0f);
+    w.make("t", "tank", 2, 105.0f, 100.0f);
+    w.tick_to(7);
+    CHECK(w.run("b = t:GetBlip(1)"
+                " assert(b, 'no blip') assert(b == t:GetBlip(3), 'not shared')"
+                " assert(t:GetBlip(2) == nil, 'its own army has one')"
+                " assert(b:IsSeenNow(1) and b:IsSeenNow(3))"
+                " assert(b:GetSource() == t and b:GetArmy() == 2)"
+                " local id = tonumber(b:GetEntityId())"
+                " assert(id == 806354944, tostring(id))"));
+}
+
+TEST_CASE("Blip ids go in the order an army's recon tick meets the units, and one given back is "
+          "taken again only 99 ticks on",
+          "[tick-phases][recon][blip]") {
+    Recon w(2);
+    w.eye("eye", 0, 100.0f, 100.0f, "Vision", 30.0f);
+    REQUIRE(w.run("Plain.OnKilled = function(self) EM.Destroy(self) end"));
+    w.make("ua", "tank", 2, 105.0f, 100.0f);
+    w.make("ub", "tank", 2, 100.0f, 105.0f);
+    w.make("uc", "tank", 2, 95.0f, 100.0f);
+    const auto serial = [&](const std::string& unit) {
+        REQUIRE(w.run("s = " + unit + ":GetBlip(1):GetEntityId()"));
+        return std::stoll(w.text("s")) - 806354944;
+    };
+    w.tick_to(4);
+    CHECK(serial("ua") == 0);
+    CHECK(serial("ub") == 1);
+    CHECK(serial("uc") == 2);
+    REQUIRE(w.run("ub:Kill()"));
+    w.tick_to(8);
+    w.make("ud", "tank", 2, 100.0f, 95.0f);
+    w.tick_to(12);
+    CHECK(serial("ud") == 3);
+    w.tick_to(120);
+    w.make("ue", "tank", 2, 104.0f, 104.0f);
+    w.tick_to(124);
+    CHECK(serial("ue") == 1);
+}
+
+TEST_CASE("A blip outlives its unit's leaving sight, and goes in the recon tick of the last army "
+          "that held it once the unit is dead",
+          "[tick-phases][recon][blip]") {
+    Recon w(3);
+    w.eye("e0", 0, 100.0f, 100.0f, "Vision", 20.0f);
+    w.eye("e2", 2, 110.0f, 100.0f, "Vision", 20.0f);
+    w.make("t", "tank", 2, 105.0f, 100.0f);
+    REQUIRE(w.run("Plain.OnKilled = function(self) EM.Destroy(self) end"));
+    w.tick_to(7);
+    REQUIRE(w.run("b = t:GetBlip(1) assert(b and b == t:GetBlip(3))"
+                  " Warp(t, {200, 10, 200})"));
+    w.tick_to(11);
+    CHECK(w.run("assert(t:GetBlip(1) == nil and t:GetBlip(3) == nil)"
+                " assert(not b:BeenDestroyed() and not b:IsSeenNow(1) and not b:IsSeenNow(3))"
+                " Warp(t, {105, 10, 100})"));
+    w.tick_to(15);
+    CHECK(w.run("assert(t:GetBlip(1) == b and t:GetBlip(3) == b)"));
+    const int doomed = w.turn_after(16, 1);
+    REQUIRE(w.run("ForkThread(function()"
+                  "   while GetGameTick() < " +
+                  std::to_string(doomed) +
+                  " do WaitTicks(1) end"
+                  "   t:Kill()"
+                  " end)"));
+    w.tick_to(doomed + 6);
+    CHECK(w.ticks("gone") == std::vector<int>{doomed + 2});
+    CHECK(w.run("assert(b:BeenDestroyed() and b:GetSource() == nil)"));
+}
+
+TEST_CASE("A structure's blip stays after it dies unseen, maybe dead, until its army sees the "
+          "place",
+          "[tick-phases][recon][blip]") {
+    Recon w(2);
+    w.eye("eye", 0, 100.0f, 100.0f, "Vision", 20.0f);
+    w.make("s", "block", 2, 110.0f, 100.0f);
+    REQUIRE(w.run("Plain.OnKilled = function(self) EM.Destroy(self) end"));
+    w.tick_to(5);
+    REQUIRE(w.run("b = s:GetBlip(1) assert(b and b:IsSeenNow(1) and b:IsSeenEver(1))"
+                  " Warp(eye, {200, 10, 200})"));
+    w.tick_to(9);
+    CHECK(w.run("assert(s:GetBlip(1) == b and not b:IsSeenNow(1) and b:IsSeenEver(1))"
+                " assert(not b:IsMaybeDead(1))"
+                " s:Kill()"));
+    w.tick_to(13);
+    CHECK(w.run("assert(not b:BeenDestroyed() and b:IsMaybeDead(1) and b:IsSeenEver(1))"
+                " Warp(eye, {100, 10, 100})"));
+    w.tick_to(17);
+    CHECK(w.run("assert(b:BeenDestroyed())"));
+}
+
+TEST_CASE("A unit without VISIBLETORECON is given no blip and hears no OnDetectedBy",
+          "[tick-phases][recon][blip]") {
+    Recon w(2);
+    w.eye("eye", 0, 100.0f, 100.0f, "Vision", 20.0f);
+    w.make("t", "tank", 2, 105.0f, 100.0f);
+    w.make("m", "medic", 2, 95.0f, 100.0f);
+    REQUIRE(w.run("met = {} Plain.OnDetectedBy = function(self, army)"
+                  "   table.insert(met, self == t and 't' or 'm')"
+                  " end"));
+    w.tick_to(5);
+    CHECK(w.run("assert(table.concat(met) == 't', table.concat(met))"
+                " assert(t:GetBlip(1) and m:GetBlip(1) == nil)"));
+}
+
+TEST_CASE("A jammer's fakes are shared by the armies holding its blip, and its allies know them "
+          "fake",
+          "[tick-phases][recon][blip]") {
+    Recon w(3);
+    w.sim.set_alliance(1, 2, osc::sim::Alliance::Ally);
+    w.eye("radar", 0, 100.0f, 100.0f, "Radar", 80.0f);
+    Unit& jammer = w.make("j", "tank", 2, 120.0f, 100.0f);
+    jammer.set_jammer(2, 5.0f, 10.0f);
+    jammer.add_intel("Jammer", 0.0f);
+    jammer.enable_intel("Jammer");
+    w.tick_to(10);
+    const auto enemy = w.sim.held_fakes(0);
+    const auto ally = w.sim.held_fakes(2);
+    REQUIRE(enemy.size() == 2);
+    REQUIRE(ally.size() == 2);
+    for (size_t i = 0; i < 2; ++i) {
+        CHECK_FALSE(enemy[i].known_fake);
+        CHECK(ally[i].known_fake);
+        CHECK(enemy[i].position.x == ally[i].position.x);
+        CHECK(enemy[i].position.z == ally[i].position.z);
+    }
 }
 
 namespace {
