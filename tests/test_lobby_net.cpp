@@ -355,7 +355,7 @@ TEST_CASE("Once the game starts the host takes no more joins (M218c)", "[lobby]"
 TEST_CASE("A game's messages come with their senders' sources, and no one's outside it",
           "[lobby][lockstep]") {
     g_transport = GENERATE(osc::sim::LobbyTransport::Tcp, osc::sim::LobbyTransport::Udp);
-    auto host = std::make_unique<LobbyNet>("Host", 8);
+    auto host = std::make_unique<LobbyNet>("Host", 8, g_transport);
     REQUIRE(host->host(0, 1));
     LobbyNet* lobby = host.get(); // polled here until the game's transport has it
     Side plays("Plays");

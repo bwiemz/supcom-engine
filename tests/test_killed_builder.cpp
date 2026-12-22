@@ -581,6 +581,7 @@ TEST_CASE("A script may clear its unit's orders, or give it others, as it hears 
     const bool gives_another = GENERATE(false, true);
     CAPTURE(work.hears, gives_another);
     w.run("calls = 0\n"
+          "function Plain:GetReclaimCosts(target) return 1, 0, 30 end\n" // done within the test
           "function Plain:" +
           std::string(work.hears) +
           "()\n"
@@ -594,6 +595,7 @@ TEST_CASE("A script may clear its unit's orders, or give it others, as it hears 
         return n;
     };
     Unit& a = w.make("a", "builder", 1, 20.5f, 20.5f);
+    a.add_command_cap("RULEUCC_Move");
     give(w, a, work.type);
 
     tick_until([&] { w.sim.tick(); }, "the script hears of the work", 400,
@@ -616,6 +618,7 @@ TEST_CASE("A script that gives its unit the same work each time it begins doesn'
           "[build][orders]") {
     World w;
     w.run("calls = 0\n"
+          "function Plain:OnStopBuild() end\n" // (not in `heard`, which would grow without end)
           "function Plain:OnStartBuild(target)\n"
           "  calls = calls + 1\n"
           "  IssueClearCommands({self})\n"

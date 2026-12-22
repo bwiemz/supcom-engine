@@ -5,12 +5,14 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "blueprints/blueprint_store.hpp"
+#include "core/game_state.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
 #include "lua/sim_bindings.hpp"
 #include "sim/blueprint_categories.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/sim_state.hpp"
+#include "sim/unit.hpp"
 #include "ui/ui_control.hpp"
 
 extern "C" {
@@ -240,11 +242,16 @@ TEST_CASE("Precomputed blueprint category bitsets stay exact across store growth
 }
 
 TEST_CASE("A selection of any size is offered what all its units can build", "[category][ui]") {
+    osc::GameStateManager game; // a game loading: a session, which the UI's tests ask for
+    game.transition_to(osc::GameState::LOADING, nullptr);
     CategoryWorld w;
     osc::ui::UIControlRegistry controls;
     osc::lua::register_ui_bindings(w.state, controls);
     w.sim.add_army("ARMY_1", "ARMY_1");
     lua_State* L = w.state.raw();
+    lua_pushstring(L, "__osc_game_state_mgr");
+    lua_pushlightuserdata(L, &game);
+    lua_rawset(L, LUA_REGISTRYINDEX);
     const auto run = [&](const std::string& code) {
         const auto r = w.state.do_string(code);
         INFO((r.ok() ? std::string() : r.error().message));
@@ -280,7 +287,13 @@ TEST_CASE("A selection of any size is offered what all its units can build", "[c
     CHECK(offered("{selection[2]}") == "mex1 mex2 mex3 ");
     CHECK(offered("selection") == "mex1 mex3 ");
     // Less what one of them may not build
-    run("selection[60]:AddBuildRestriction(categories.TECH3)");
+    run("return selection[60]");
+    lua_pushstring(L, "_c_object");
+    lua_rawget(L, -2);
+    auto* unit = static_cast<osc::sim::Unit*>(lua_touserdata(L, -1));
+    lua_pop(L, 2);
+    REQUIRE(unit);
+    unit->add_build_restriction(osc::sim::CategoryExpr::name("TECH3"));
     CHECK(offered("selection") == "mex1 ");
     // One that builds nothing leaves nothing
     run("table.insert(selection, CreateUnit('tank', 1, 10, 0, 10))");
