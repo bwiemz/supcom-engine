@@ -160,6 +160,9 @@ void SimState::on_entity_registered(Entity& entity) {
         ++intel_world_epoch_;
         ++order_work_epoch_;
         ++unit_step_world_epoch_;
+        if (static_cast<const Unit&>(entity).has_raised_platforms()) {
+            ++platform_world_epoch_;
+        }
         units_by_army_dirty_ = true;
         raised_platforms_grid_dirty_ = true;
         note_path_blocker_entity(entity);
@@ -168,6 +171,7 @@ void SimState::on_entity_registered(Entity& entity) {
         shield_entities_dirty_ = true;
     } else if (entity.is_prop()) {
         ++order_work_epoch_;
+        ++prop_world_epoch_;
     } else {
         if (entity.collision_shape().type != CollisionShapeType::NONE) {
             note_proj_collider_changed(entity);
@@ -182,6 +186,9 @@ void SimState::on_entity_unlinking(Entity& entity) {
         ++intel_world_epoch_;
         ++order_work_epoch_;
         ++unit_step_world_epoch_;
+        if (static_cast<const Unit&>(entity).has_raised_platforms()) {
+            ++platform_world_epoch_;
+        }
         units_by_army_dirty_ = true;
         raised_platforms_grid_dirty_ = true;
         note_path_blocker_entity(entity);
@@ -190,6 +197,7 @@ void SimState::on_entity_unlinking(Entity& entity) {
         shield_entities_dirty_ = true;
     } else if (entity.is_prop()) {
         ++order_work_epoch_;
+        ++prop_world_epoch_;
     } else {
         if (entity.collision_shape().type != CollisionShapeType::NONE) {
             note_proj_collider_removed(entity.entity_id());
@@ -204,6 +212,9 @@ void SimState::on_entity_destroyed_flag(Entity& entity) {
         ++intel_world_epoch_;
         ++order_work_epoch_;
         ++unit_step_world_epoch_;
+        if (static_cast<const Unit&>(entity).has_raised_platforms()) {
+            ++platform_world_epoch_;
+        }
         units_by_army_dirty_ = true;
         raised_platforms_grid_dirty_ = true;
         note_path_blocker_entity(entity);
@@ -212,6 +223,7 @@ void SimState::on_entity_destroyed_flag(Entity& entity) {
         shield_entities_dirty_ = true;
     } else if (entity.is_prop()) {
         ++order_work_epoch_;
+        ++prop_world_epoch_;
     } else {
         if (entity.collision_shape().type != CollisionShapeType::NONE) {
             note_proj_collider_removed(entity.entity_id());
@@ -241,12 +253,16 @@ void SimState::on_entity_shape_changed(Entity& entity) {
         ++target_world_epoch_;
         note_proj_collider_changed(entity);
         ++unit_step_world_epoch_;
+        if (static_cast<const Unit&>(entity).has_raised_platforms()) {
+            ++platform_world_epoch_;
+        }
         raised_platforms_grid_dirty_ = true;
         if (path_speculator_.active()) path_speculator_.invalidate_blockers();
     } else if (!entity.is_prop()) {
         note_proj_collider_changed(entity);
     } else {
         ++order_work_epoch_;
+        ++prop_world_epoch_;
     }
 }
 
@@ -256,12 +272,16 @@ void SimState::on_entity_coords_advanced(Entity& entity) {
         note_proj_collider_changed(entity);
         ++intel_world_epoch_;
         ++unit_step_world_epoch_;
+        if (static_cast<const Unit&>(entity).has_raised_platforms()) {
+            ++platform_world_epoch_;
+        }
         raised_platforms_grid_dirty_ = true;
         note_path_blocker_entity(entity);
     } else if (entity.is_shield()) {
         note_proj_collider_changed(entity);
     } else if (entity.is_prop()) {
         ++order_work_epoch_;
+        ++prop_world_epoch_;
     } else {
         if (entity.collision_shape().type != CollisionShapeType::NONE) {
             note_proj_collider_changed(entity);
@@ -1222,7 +1242,8 @@ Entity::Walk SimState::step_entity(Entity& e, bool attached, SimContext& ctx,
                                    const LineColliderGrid* line_grid, bool proj_spec_delta_verified,
                                    const Unit::StepPrepass* unit_prepass,
                                    const UnitCollisionHits* unit_col_hits, bool unit_spatial_valid,
-                                   bool unit_prop_valid, bool unit_stationary_fast) {
+                                   bool unit_platform_valid, bool unit_prop_valid,
+                                   bool unit_stationary_fast) {
     if (e.is_unit()) {
         auto& unit = static_cast<Unit&>(e);
         if (!unit_stationary_fast) {
@@ -1230,7 +1251,7 @@ Entity::Walk SimState::step_entity(Entity& e, bool attached, SimContext& ctx,
                   !unit_prepass->prop_has_hit)) {
                 collide_with_props(unit, entity_registry_, L_, tick_count(), moho_pathing_);
             }
-            if (unit_prepass && unit_spatial_valid && unit_prepass->has_platform_check &&
+            if (unit_prepass && unit_platform_valid && unit_prepass->has_platform_check &&
                 !unit_prepass->platform_overflow) {
                 if (unit_prepass->platform_hit_count > 0) {
                     std::vector<EntityId> met(unit_prepass->platform_hits.begin(),
@@ -1357,7 +1378,7 @@ Entity::Walk SimState::step_entity(Entity& e, bool attached, SimContext& ctx,
                 }
             }
             if (moho_pathing_) {
-                if (unit_prop_valid && unit_prepass && unit_prepass->has_unit_collision) {
+                if (unit_spatial_valid && unit_prepass && unit_prepass->has_unit_collision) {
                     if (unit_prepass->unit_collision_nonempty && unit_col_hits) {
                         apply_unit_collision_hits(*this, unit, *unit_col_hits);
                     }
@@ -4405,6 +4426,7 @@ void SimState::update_entities() {
     bool unit_spec_active = false;
     u64 unit_spec_world_epoch = 0;
     u64 unit_spec_prop_epoch = 0;
+    u64 unit_spec_platform_epoch = 0;
     u64 unit_spec_terrain_epoch = 0;
     size_t unit_spec_walk_limit = 0;
     u32 unit_respec_count = 0;
@@ -4451,7 +4473,8 @@ void SimState::update_entities() {
             unit_slot_by_walk[unit_jobs[k].walk_idx] = static_cast<u32>(k);
         }
         unit_spec_world_epoch = unit_step_world_epoch_;
-        unit_spec_prop_epoch = order_work_epoch_;
+        unit_spec_prop_epoch = prop_world_epoch_;
+        unit_spec_platform_epoch = platform_world_epoch_;
         unit_spec_terrain_epoch = terrain_epoch_;
         const u64 snap_occ_epoch = occupancy_epoch_;
         const u64* const occ_epoch_ptr = &occupancy_epoch_;
@@ -4825,6 +4848,7 @@ void SimState::update_entities() {
         const Unit::StepPrepass* unit_prepass = nullptr;
         const UnitCollisionHits* unit_col_hit_ptr = nullptr;
         bool unit_spatial_valid = false;
+        bool unit_platform_valid = false;
         bool unit_prop_valid = false;
         const bool unit_stationary_fast =
             e->is_unit() && static_cast<const Unit*>(e)->is_stationary_step_fast_path();
@@ -4869,8 +4893,10 @@ void SimState::update_entities() {
                         unit_col_hit_ptr = &unit_col_hits[slot];
                         unit_spatial_valid =
                             inputs_unchanged && (unit_step_world_epoch_ == unit_spec_world_epoch);
+                        unit_platform_valid =
+                            inputs_unchanged && (platform_world_epoch_ == unit_spec_platform_epoch);
                         unit_prop_valid =
-                            unit_spatial_valid && (order_work_epoch_ == unit_spec_prop_epoch);
+                            inputs_unchanged && (prop_world_epoch_ == unit_spec_prop_epoch);
                     }
                 }
             }
@@ -4926,8 +4952,8 @@ void SimState::update_entities() {
         const u64 destroy_epoch_before = entity_registry_.destroy_epoch();
         const Entity::Walk next =
             step_entity(*e, parent != nullptr, ctx, proj_spec, line_grid, proj_spec_delta_verified,
-                        unit_prepass, unit_col_hit_ptr, unit_spatial_valid, unit_prop_valid,
-                        unit_stationary_fast);
+                        unit_prepass, unit_col_hit_ptr, unit_spatial_valid, unit_platform_valid,
+                        unit_prop_valid, unit_stationary_fast);
         if (unit_spec_active) {
             if (unit_step_world_epoch_ != unit_epoch_before) {
                 unit_quiet_since_mutation = 0;

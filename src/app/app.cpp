@@ -48,8 +48,8 @@ int run(int argc, char* argv[], TestModes* tests) {
     // The log's file (M228b): --log's, or the integration runner's (its
     // working directory's), at once; the game's once its options say whose
     // game this is (open_run_log, below). Until then the lines are held.
-    if (const auto file = parse_string_arg(argc, argv, "--log", ""); !file.empty())
-        osc::log::open_file(file);
+    const auto explicit_log = parse_string_arg(argc, argv, "--log", "");
+    if (!explicit_log.empty()) osc::log::open_file(explicit_log);
     else if (tests) osc::log::open_file("opensupcom.log");
 
     auto config = parse_args(argc, argv, tests);
@@ -71,7 +71,12 @@ int run(int argc, char* argv[], TestModes* tests) {
 
     auto opt = parse_options(argc, argv, request);
     if (!opt) return 1;
-    open_run_log(*opt);
+    open_run_log(*opt, explicit_log);
+    if (!tests) {
+        for (const std::string& bad : unknown_options(argc, argv)) {
+            spdlog::warn("Unknown command-line option '{}'; ignored (run --help for options)", bad);
+        }
+    }
     if (parse_flag(argc, argv, "--simulate-crash")) {
         spdlog::warn("--simulate-crash: crashing on purpose");
         osc::platform::crash_for_test();

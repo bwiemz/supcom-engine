@@ -116,6 +116,8 @@ void install_crash_handler() {
     SetUnhandledExceptionFilter(unhandled_exception_filter);
 }
 
+void install_thread_crash_stack() {}
+
 void set_unwinder_for_test(UnwinderForTest /*unwinder*/) {} // (the filter walks no stack)
 
 void crash_for_test() {
@@ -299,16 +301,25 @@ void fatal_signal_handler(int sig, siginfo_t* info, void* context) {
 
 } // namespace
 
+void install_thread_crash_stack() {
+    thread_local bool installed = false;
+    if (installed) return;
+    installed = true;
+    // Dedicated per-thread alternate stack so a stack overflow on a worker
+    // or sim thread still has room to write its crash report.
+    thread_local char alt_stack[64 * 1024];
+    stack_t ss{};
+    ss.ss_sp = alt_stack;
+    ss.ss_size = sizeof(alt_stack);
+    sigaltstack(&ss, nullptr);
+}
+
 void install_crash_handler() {
     static std::atomic<bool> installed{false};
     if (installed.exchange(true)) return;
 
     // A stack overflow leaves no stack to run the handler on.
-    static char alt_stack[64 * 1024];
-    stack_t ss{};
-    ss.ss_sp = alt_stack;
-    ss.ss_size = sizeof(alt_stack);
-    sigaltstack(&ss, nullptr);
+    install_thread_crash_stack();
 
     // backtrace() may allocate the first time it runs (it loads the unwinder);
     // do that now rather than inside the handler.

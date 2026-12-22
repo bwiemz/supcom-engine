@@ -208,6 +208,8 @@ std::vector<std::string> check_mods_names(int argc, char* argv[]);
 /// An option that takes a value given last, with none after it, or null.
 /// parse_args and parse_options refuse such a command line, naming it.
 const char* option_without_value(int argc, char* argv[]);
+/// Returns any unrecognized `--...` options on the command line.
+std::vector<std::string> unknown_options(int argc, char* argv[]);
 /// The run's options, or null (logged) when an option lacks its value,
 /// the --replay or --load file can't be read, or --save can't be done.
 std::optional<Options> parse_options(int argc, char* argv[], const TestRequest& request);
@@ -219,7 +221,7 @@ bool may_ask_player(const Options& opt);
 /// a player's game logs to the State folder, the last five runs kept, and
 /// its crash reports go beside it; any other run logs to opensupcom.log
 /// in the working directory, as tests and scripts expect.
-void open_run_log(const Options& opt);
+void open_run_log(const Options& opt, std::string_view explicit_log = {});
 
 // session.cpp
 void attach_sound(lua::LuaState& sim_lua, sim::SimState& sim, audio::SoundManager* sound);

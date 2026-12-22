@@ -1,4 +1,5 @@
 #include "app/sim_thread.hpp"
+#include "platform/crash_handler.hpp"
 
 #include <utility>
 
@@ -43,6 +44,7 @@ bool SimThread::done() {
 }
 
 void SimThread::loop() {
+    osc::platform::install_thread_crash_stack();
     std::unique_lock<std::mutex> lock(mutex_);
     for (;;) {
         wake_.wait(lock, [this] { return stop_ || (running_ && job_); });

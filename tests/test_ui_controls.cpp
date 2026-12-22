@@ -2461,3 +2461,37 @@ TEST_CASE("Wave 7 R7d: EngineStats::publish reuses Lua tables in place, updates 
     )")
                 .ok());
 }
+
+TEST_CASE("ClearChildren destroys every child control and invokes OnDestroy", "[ui][lua]") {
+    osc::lua::LuaState lua;
+    osc::sim::SimState sim(lua.raw(), nullptr);
+    osc::ui::UIControlRegistry registry;
+    osc::lua::register_moho_bindings(lua, sim);
+    osc::lua::register_ui_bindings(lua, registry);
+
+    auto result = lua.do_string(R"(
+        destroyed_log = {}
+        local function group(parent, name)
+            local c = setmetatable({
+                OnDestroy = function(self) table.insert(destroyed_log, name) end
+            }, { __index = moho.control_methods })
+            InternalCreateGroup(c, parent)
+            return c
+        end
+        local frame = GetFrame(0)
+        local parent = group(frame, 'parent')
+        local child = group(parent, 'child')
+        local grand = group(child, 'grand')
+        parent:ClearChildren()
+        assert(table.concat(destroyed_log, ',') == 'grand,child', table.concat(destroyed_log, ','))
+        assert(child:GetParent() == nil)
+        assert(grand:GetParent() == nil)
+        assert(parent:GetParent() == frame)
+    )");
+    INFO((result.ok() ? std::string() : result.error().message));
+    CHECK(result.ok());
+    // Root = 1, parent = 2, child = 3, grand = 4
+    CHECK(registry.get(2) != nullptr);
+    CHECK(registry.get(3) == nullptr);
+    CHECK(registry.get(4) == nullptr);
+}

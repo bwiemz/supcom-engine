@@ -1,4 +1,5 @@
 #include "core/worker_pool.hpp"
+#include "platform/crash_handler.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -79,6 +80,7 @@ struct WorkerPool::Impl {
     }
 
     void worker() {
+        osc::platform::install_thread_crash_stack();
         u64 seen = 0;
         for (;;) {
             Job* mine = nullptr;

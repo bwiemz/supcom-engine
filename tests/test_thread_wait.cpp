@@ -693,3 +693,52 @@ TEST_CASE("Fused lua_fork_thread_fast and lua_resume_thread_fast preserve level-
     CHECK(tm.active_count() == 0);
     g_wait = nullptr;
 }
+
+TEST_CASE("Multiple threads waiting on the same Waitable all wake in FIFO order",
+          "[threads][wait]") {
+    osc::lua::LuaState state;
+    lua_State* L = state.raw();
+    osc::sim::ThreadManager tm(L);
+    tm.register_in_registry(L);
+
+    TestWait wait;
+    g_wait = &wait;
+    lua_register(L, "Park", park);
+    lua_register(L, "ForkThread", [](lua_State* s) {
+        lua_pushstring(s, "osc_thread_mgr");
+        lua_rawget(s, LUA_REGISTRYINDEX);
+        auto* m = static_cast<osc::sim::ThreadManager*>(lua_touserdata(s, -1));
+        lua_pop(s, 1);
+        return m->fork_thread(s);
+    });
+
+    REQUIRE(state.do_string(R"(
+        wake_order = {}
+        ForkThread(function()
+            Park()
+            table.insert(wake_order, 'first')
+        end)
+        ForkThread(function()
+            Park()
+            table.insert(wake_order, 'second')
+        end)
+        ForkThread(function()
+            Park()
+            table.insert(wake_order, 'third')
+        end)
+    )"));
+
+    tm.resume_all(1);
+    REQUIRE(wait.has_waiting_thread());
+    CHECK(wait.waiters().size() == 3);
+    CHECK(tm.active_count() == 3);
+
+    tm.wake(wait, 2);
+    CHECK_FALSE(wait.has_waiting_thread());
+    tm.resume_all(2);
+
+    REQUIRE(state.do_string("assert(table.concat(wake_order, ',') == 'first,second,third', "
+                            "table.concat(wake_order, ','))"));
+    CHECK(tm.active_count() == 0);
+    g_wait = nullptr;
+}

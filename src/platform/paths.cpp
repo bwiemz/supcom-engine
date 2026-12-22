@@ -9,6 +9,7 @@
 #include <windows.h>
 #include <shlobj.h>
 #else
+#include <fcntl.h>
 #include <pwd.h>
 #include <unistd.h>
 #endif
@@ -157,6 +158,23 @@ fs::path known_folder(KnownFolder folder, const EnvLookup& env) {
 
 fs::path known_folder(KnownFolder folder) {
     return known_folder(folder, system_env());
+}
+
+bool sync_file_to_disk(const std::filesystem::path& path) {
+#ifdef _WIN32
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    const BOOL ok = FlushFileBuffers(h);
+    CloseHandle(h);
+    return ok != 0;
+#else
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    const bool ok = (::fsync(fd) == 0);
+    ::close(fd);
+    return ok;
+#endif
 }
 
 } // namespace osc::platform

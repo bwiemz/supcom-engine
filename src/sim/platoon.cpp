@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <mutex>
+#include <unordered_set>
 
 namespace osc::sim {
 
@@ -21,7 +23,36 @@ inline size_t next_pow2(size_t n) {
     return cap;
 }
 
+struct LivePlatoonRegistry {
+    std::mutex mutex;
+    std::unordered_set<const void*> ptrs;
+};
+
+LivePlatoonRegistry& live_platoons() {
+    static LivePlatoonRegistry reg;
+    return reg;
+}
+
 } // namespace
+
+Platoon::Platoon() {
+    auto& reg = live_platoons();
+    const std::lock_guard<std::mutex> lock(reg.mutex);
+    reg.ptrs.insert(this);
+}
+
+Platoon::~Platoon() {
+    auto& reg = live_platoons();
+    const std::lock_guard<std::mutex> lock(reg.mutex);
+    reg.ptrs.erase(this);
+}
+
+bool Platoon::is_live_instance(const void* ptr) {
+    if (!ptr) return false;
+    auto& reg = live_platoons();
+    const std::lock_guard<std::mutex> lock(reg.mutex);
+    return reg.ptrs.count(ptr) > 0;
+}
 
 bool Platoon::FlatUnitSet::contains(EntityId id) const {
     if (slots.empty()) return false;

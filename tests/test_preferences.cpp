@@ -256,3 +256,19 @@ TEST_CASE("DebugFacilitiesEnabled answers the debug.enable_debug_facilities pref
     CHECK_FALSE(answer());
     CHECK_FALSE(ui.do_string("DebugFacilitiesEnabled(1)").ok());
 }
+
+TEST_CASE("Preferences quotes LuaPlus keyword 'continue' so saved files always reload",
+          "[preferences]") {
+    namespace fs = std::filesystem;
+    osc::core::Preferences prefs;
+    prefs.set_string("keymap.continue", "Pause");
+    prefs.set_int("profile.current", 1);
+
+    const fs::path file = osc::test::unique_temp_path("osc_test_continue", ".prefs");
+    REQUIRE(prefs.save(file));
+
+    osc::core::Preferences loaded;
+    REQUIRE(loaded.load(file));
+    CHECK(loaded.get_string("keymap.continue", "") == "Pause");
+    fs::remove(file);
+}

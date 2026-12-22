@@ -142,7 +142,7 @@ void StateIO::save(StateWriter& w, const Platoon& p) {
     }
     save_id_str(w, p.formation_map_);
     w.str(p.formation_override_);
-    w.i32v(p.priority_targets_ref_);
+    for (const int ref : p.squad_priority_refs_) w.i32v(ref);
     // unit_set_, owner_brain_: derived membership lookup and back-pointer rebuilt on load
 }
 
@@ -167,7 +167,7 @@ void StateIO::load(StateReader& r, Platoon& p) {
     }
     p.formation_map_ = load_id_str<std::unordered_map<EntityId, std::string>>(r);
     p.formation_override_ = r.str();
-    p.priority_targets_ref_ = r.i32v();
+    for (int& ref : p.squad_priority_refs_) ref = r.i32v();
     p.rebuild_caches();
 }
 
@@ -661,8 +661,11 @@ void StateIO::save(StateWriter& w, const EconomyEventRegistry& ev) {
     w.tag("ECEV");
     w.size(ev.events_.size());
     for (const auto& e : ev.events_) {
-        w.i32v(e->waiting_thread_ref_);
-        w.u64v(e->waiting_thread_serial_);
+        w.size(e->waiters_.size());
+        for (const Waitable::Waiter& wt : e->waiters_) {
+            w.i32v(wt.ref);
+            w.u64v(wt.serial);
+        }
         w.id(e->unit_id_);
         w.f64v(e->total_mass_);
         w.f64v(e->total_energy_);
@@ -681,15 +684,21 @@ void StateIO::load(StateReader& r, EconomyEventRegistry& ev) {
     ev.events_.clear();
     const size_t n = r.size(64);
     for (size_t i = 0; i < n && r.ok(); ++i) {
-        const int waiting_ref = r.i32v();
-        const u64 waiting_serial = r.u64v();
+        const size_t waiter_count = r.size(12);
+        std::vector<Waitable::Waiter> waiters;
+        waiters.reserve(waiter_count);
+        for (size_t wi = 0; wi < waiter_count && r.ok(); ++wi) {
+            Waitable::Waiter wt;
+            wt.ref = r.i32v();
+            wt.serial = r.u64v();
+            waiters.push_back(wt);
+        }
         const EntityId unit = r.id();
         const f64 mass = r.f64v();
         const f64 energy = r.f64v();
         const f64 duration = r.f64v();
         auto e = std::make_unique<EconomyEvent>(unit, mass, energy, duration);
-        e->waiting_thread_ref_ = waiting_ref;
-        e->waiting_thread_serial_ = waiting_serial;
+        e->waiters_ = std::move(waiters);
         e->remaining_ = r.i32v();
         load(r, e->request_);
         e->cancelled_ = r.b();
