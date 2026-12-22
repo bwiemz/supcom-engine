@@ -186,6 +186,8 @@ struct UnitCommand {
     bool patrol_moving = false;
     Vector3 target_pos;
     EntityId target_id{};       // entity ID for Attack/Guard
+    /// The recon blip the order names, as Moho's CAiTarget keeps it; target_id is then its unit.
+    EntityId blip{};
     std::string blueprint_id;   // for Build commands (empty for non-build)
     /// Moho's mIndex: the id of the queued order this one goes in before;
     /// with its top byte 0xFF, to the back.

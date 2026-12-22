@@ -1307,45 +1307,72 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
         return order_attack_ground(cmd, ctx);
     }
     auto* target = registry.find(cmd.target_id);
-    // faf-re CUnitAttackTargetTask::TaskTick, CAiTarget::HasTarget: a dying unit is no target.
-    const bool dead = target && target->is_unit() && static_cast<const Unit*>(target)->is_dying();
-    if (!target || target->destroyed() || (dead && command_queue_.size() >= 2)) {
-        if (cmd.engaged) end_attack_run(*this); // the run ends with its target
-        release_navigator();                    // and the chase
-        command_queue_.pop_front();
-        return OrderStep::Next;
-    }
-    // Check distance to target
-    f32 dx = target->position().x - position().x;
-    f32 dz = target->position().z - position().z;
-    f32 dist2 = dx * dx + dz * dz;
-    // Its longest weapon's range: only needed for dying targets or un-armed guard/patrol leashes.
-    f32 range2 = 0.0f;
-    if (dead || ((cmd.from_guard || cmd.from_patrol) && !cmd.leash_armed && !cmd.engaged)) {
+    const auto reach2 = [&] {
         f32 best_range = 0.0f;
         for (const auto& w : weapons_) {
             if (w->enabled && !w->fire_on_death && !w->manual_fire) {
                 best_range = std::max(best_range, w->max_range);
             }
         }
-        range2 = best_range * best_range;
+        return best_range * best_range;
+    };
+    const auto go_to_place = [&](const Vector3& at) {
+        const f32 px = at.x - position().x;
+        const f32 pz = at.z - position().z;
+        if (px * px + pz * pz <= reach2()) {
+            release_navigator();
+            command_queue_.pop_front();
+            return OrderStep::Next;
+        }
+        if (!navigator_.is_moving() || navigator_.goal().x != at.x || navigator_.goal().z != at.z) {
+            set_path_goal(at, ctx);
+        }
+        nav_update();
+        return OrderStep::Hold;
+    };
+    // faf-re CUnitAttackTargetTask::TaskTick, CAiTarget::HasTarget: a dying unit is no target.
+    const bool dead = target && target->is_unit() && static_cast<const Unit*>(target)->is_dying();
+    const bool gone = !target || target->destroyed();
+    // A blip is the target until it is gone, its unit dead or not (CAiTarget::NoTarget).
+    if (cmd.blip && (gone || dead)) {
+        const ReconBlip* blip = ctx.sim ? ctx.sim->find_blip(cmd.blip) : nullptr;
+        if (blip || command_queue_.size() < 2) {
+            if (cmd.engaged) {
+                end_attack_run(*this);
+                cmd.engaged = false;
+            }
+            if (blip) {
+                cmd.target_pos = blip->position;
+            }
+            return go_to_place(cmd.target_pos);
+        }
+    }
+    if (gone || (dead && command_queue_.size() >= 2)) {
+        if (cmd.engaged) end_attack_run(*this); // the run ends with its target
+        release_navigator();                    // and the chase
+        command_queue_.pop_front();
+        return OrderStep::Next;
+    }
+    if (cmd.blip) {
+        if (const ReconBlip* blip = ctx.sim ? ctx.sim->find_blip(cmd.blip) : nullptr) {
+            cmd.target_pos = blip->position;
+        }
+    }
+    // Check distance to target
+    f32 dx = target->position().x - position().x;
+    f32 dz = target->position().z - position().z;
+    f32 dist2 = dx * dx + dz * dz;
+    // Its longest weapon's range: only needed for un-armed guard/patrol leashes.
+    f32 range2 = 0.0f;
+    if ((cmd.from_guard || cmd.from_patrol) && !cmd.leash_armed && !cmd.engaged) {
+        range2 = reach2();
     }
     if (dead) {
         if (cmd.engaged) {
             end_attack_run(*this);
             cmd.engaged = false;
         }
-        if (dist2 <= range2) {
-            release_navigator();
-            command_queue_.pop_front();
-            return OrderStep::Next;
-        }
-        if (!navigator_.is_moving() || navigator_.goal().x != target->position().x ||
-            navigator_.goal().z != target->position().z) {
-            set_path_goal(target->position(), ctx);
-        }
-        nav_update();
-        return OrderStep::Hold;
+        return go_to_place(target->position());
     }
     // A guard's or patrol's fight goes only so far (Moho's acquire task,
     // CheckTargetGuardExempt): once the unit has come within reach of its

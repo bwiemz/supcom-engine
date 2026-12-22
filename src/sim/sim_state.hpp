@@ -727,6 +727,8 @@ public:
     /// units, whatever the order (Moho's CUnitCommand decodes its target with
     /// CAiTarget::UpdateTarget, which calls Unit::PickTargetPoint).
     void pick_target_point(UnitCommand& command);
+    /// An order naming a blip keeps it, aimed at its unit (CAiTarget::UpdateTarget).
+    void aim_at_blip(UnitCommand& command) const;
     /// Whether a live unit still has the command in its queue.
     bool command_queued(u32 command_id) const;
     /// Whether Moho's CUnitCommand still exists (IsCommandDone is its
@@ -1156,6 +1158,8 @@ public:
     const ReconBlip* find_blip(EntityId id) const;
     /// The blip army `army` holds of `unit` (Moho's ReconGetBlip), or null.
     const ReconBlip* blip_of(const Unit& unit, u32 army) const;
+    /// CAiTarget::GetEntity for a real blip: its unit while the unit is in the sim, else `id`.
+    EntityId blip_target(EntityId id) const;
 
     /// A fake blip an army holds, where it is now and what the army makes of
     /// it (Moho's CAiReconDBImpl::UpdateBlip for a fake).
