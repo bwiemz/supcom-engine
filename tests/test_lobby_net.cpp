@@ -357,12 +357,13 @@ TEST_CASE("A game's messages come with their senders' sources, and no one's outs
     g_transport = GENERATE(osc::sim::LobbyTransport::Tcp, osc::sim::LobbyTransport::Udp);
     auto host = std::make_unique<LobbyNet>("Host", 8);
     REQUIRE(host->host(0, 1));
+    LobbyNet* lobby = host.get(); // polled here until the game's transport has it
     Side plays("Plays");
     Side watches("Watches"); // no part in the game
     const auto poll_until = [&](const std::function<bool()>& done) {
         const osc::i64 deadline = now_ms() + 2000;
         while (now_ms() < deadline && !done()) {
-            for (LobbyNet* n : {host.get(), &plays.net, &watches.net})
+            for (LobbyNet* n : {lobby, &plays.net, &watches.net})
                 if (n) n->poll(now_ms());
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
@@ -373,6 +374,7 @@ TEST_CASE("A game's messages come with their senders' sources, and no one's outs
     REQUIRE(watches.net.join("127.0.0.1", host->port()));
     REQUIRE(poll_until([&] { return watches.net.joined(); }));
 
+    lobby = nullptr;
     osc::sim::LobbyGameTransport game(std::move(host), now_ms);
     game.set_sources({{0, 1}, {plays.net.local_uid(), 0}}); // not numbered as the lobby's
     watches.net.send_game(bytes("w"));

@@ -147,6 +147,7 @@ TEST_CASE("Files are read as the mounts change under them", "[vfs][threads]") {
     std::atomic<int> read{0};
     std::atomic<int> missed{0};
     std::vector<std::thread> readers;
+    readers.reserve(2);
     for (int i = 0; i < 2; ++i)
         readers.emplace_back([&] {
             while (!stop) {

@@ -785,6 +785,7 @@ TEST_CASE("Unit hot/cold lazy sidecars and pooled Projectiles round-trip through
         u_full->remove_build_restriction(osc::sim::CategoryExpr::name("TECH1"));
     }
     u_full->add_build_restriction(osc::sim::CategoryExpr::name("EXPERIMENTAL"));
+    const osc::sim::CategoryExpr restriction = u_full->build_restriction();
     u_full->add_adjacent(def_id);
     u_full->set_raised_platforms(
         {0.0f, 0.0f, 2.0f, 4.0f, 0.0f, 2.0f, 4.0f, 4.0f, 2.0f, 0.0f, 4.0f, 2.0f});
@@ -870,7 +871,7 @@ TEST_CASE("Unit hot/cold lazy sidecars and pooled Projectiles round-trip through
     CHECK(r_full->silo_build_count(true) == 1);
     CHECK(r_full->has_enhancement("AdvancedCoolingUpgrade"));
     CHECK_FALSE(r_full->build_restriction().empty());
-    CHECK(r_full->build_restriction() == u_full->build_restriction());
+    CHECK(r_full->build_restriction() == restriction);
     CHECK(r_full->build_restriction().matches({"NO0"}));
     CHECK_FALSE(r_full->build_restriction().matches({"NO0", "TECH1"}));
     CHECK(r_full->adjacent_unit_ids().count(def_id) == 1);

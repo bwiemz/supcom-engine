@@ -1365,16 +1365,18 @@ TEST_CASE("A closure keeps the locals it took from a dropped coroutine, marked i
                 .empty());
     lua.collect();
     // (Counted first: a value collected must not be read.)
-    REQUIRE(lua.run(R"(
+    const std::string collected = lua.run(R"(
         kept = 0
         for _ in pairs(seen) do kept = kept + 1 end
         assert(kept == 200, 'collected with their closures alive: ' .. (200 - kept))
-    )") == "");
+    )");
+    INFO(collected);
+    REQUIRE(collected.empty());
     // What replaces freed memory doesn't show through, and a second collection,
     // with the coroutines gone, keeps them too
     REQUIRE(lua.run(kGarbage).empty());
     lua.collect();
-    CHECK(lua.run("for i = 1, 200 do assert(held[i]() == i) end") == "");
+    CHECK(lua.run("for i = 1, 200 do assert(held[i]() == i) end").empty());
     if (parallel) {
         lua_setparallelfor(L, nullptr, nullptr, 0);
         pool.set_enabled(was_enabled);
