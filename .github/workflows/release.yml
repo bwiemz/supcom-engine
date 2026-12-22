@@ -154,7 +154,8 @@ jobs:
         shell: bash
         run: |
           mkdir unpacked
-          unzip -q dist/*.zip -d unpacked
+          # windows-2022 no longer ships unzip; PowerShell 7's Expand-Archive does the same.
+          pwsh -NoProfile -Command 'Expand-Archive -LiteralPath (Resolve-Path dist/*.zip).Path -DestinationPath unpacked'
           exe="$(ls unpacked/*/opensupcom.exe)"
           "${exe}" --version | tee version.txt
           grep -Eq '^OpenSupCom [0-9]+\.[0-9]+\.[0-9]+ \(' version.txt
