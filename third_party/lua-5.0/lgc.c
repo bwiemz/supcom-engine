@@ -752,10 +752,12 @@ static void par_traverseclosure (ParWorkerState *w, Closure *cl) {
     par_claim_nonstring(w, valtogco(cl->l.p));
     for (i = 0; i < cl->l.nupvalues; i++) {
       UpVal *u = cl->l.upvals[i];
+      /* The value first, marked or not, as the serial mark does: an open
+         upvalue is born marked (luaF_findupval), and nothing else reaches
+         its value once the stack it points into is a dropped coroutine's. */
+      par_markobject(w, u->v);
       if ((gc_atomic_load_byte(&u->marked) & 1u) == 0) {
-        if ((gc_atomic_fetch_or_byte(&u->marked, 1u) & 1u) == 0) {
-          par_markobject(w, u->v);
-        }
+        gc_atomic_fetch_or_byte(&u->marked, 1u);
       }
     }
   }
