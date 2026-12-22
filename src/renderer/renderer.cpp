@@ -2583,10 +2583,17 @@ void Renderer::render_snapshot(const sim::FrameView& view, const BuildGhost* gho
     {
         PROFILE_ZONE("Render::gpu_wait");
         const auto wait_start = std::chrono::steady_clock::now();
-        bool ready = begin_frame_slot(fi, image_index);
+        bool ready = !device_lost_;
+        // In split view, wait on the other frame slot BEFORE acquiring a new
+        // swapchain image so a timeout never leaves an acquired image unpresented.
         if (ready && (split_ || split_last_frame_)) {
-            ready = vkWaitForFences(device_, 1, &render_fence_[other], VK_TRUE, 100'000'000) ==
-                    VK_SUCCESS;
+            const VkResult other_res =
+                vkWaitForFences(device_, 1, &render_fence_[other], VK_TRUE, 100'000'000);
+            if (other_res == VK_ERROR_DEVICE_LOST) note_device_lost("split-view fence wait");
+            ready = (other_res == VK_SUCCESS);
+        }
+        if (ready) {
+            ready = begin_frame_slot(fi, image_index);
         }
         last_gpu_wait_ms_ =
             std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - wait_start)
@@ -4685,7 +4692,15 @@ void Renderer::submit_and_present(u32 fi, u32 image_index, bool world, bool capt
     submit.signalSemaphoreCount = 1;
     submit.pSignalSemaphores = &render_finished_[image_index];
     uploads_.submit();
-    VK_CHECK(vkQueueSubmit(graphics_queue_, 1, &submit, render_fence_[fi]));
+    const VkResult sub_res = vkQueueSubmit(graphics_queue_, 1, &submit, render_fence_[fi]);
+    if (sub_res == VK_ERROR_DEVICE_LOST) {
+        note_device_lost("vkQueueSubmit");
+        return;
+    }
+    if (sub_res != VK_SUCCESS) {
+        spdlog::error("vkQueueSubmit failed with VkResult {}", static_cast<i32>(sub_res));
+        return;
+    }
     if (world) {
         last_command_counts_ = take_command_counts();
         ++frame_sequence_;
@@ -4705,6 +4720,10 @@ void Renderer::submit_and_present(u32 fi, u32 image_index, bool world, bool capt
     if (capturing) deliver_capture();
     if (scene_capturing) deliver_scene_capture();
 
+    if (pres_result == VK_ERROR_DEVICE_LOST) {
+        note_device_lost("vkQueuePresentKHR");
+        return;
+    }
     if (pres_result == VK_ERROR_OUT_OF_DATE_KHR || pres_result == VK_SUBOPTIMAL_KHR) {
         recreate_swapchain();
     }
@@ -5831,7 +5850,14 @@ void Renderer::deliver_scene_capture() {
     callback(std::move(image));
 }
 
+void Renderer::note_device_lost(const char* where) {
+    if (device_lost_) return;
+    device_lost_ = true;
+    spdlog::error("Vulkan device lost (VK_ERROR_DEVICE_LOST) during {}; halting rendering", where);
+}
+
 bool Renderer::begin_frame_slot(u32 fi, u32& image_index) {
+    if (device_lost_) return false;
     // Never an endless wait: a window the compositor isn't showing (alt-tabbed
     // away on NVIDIA's Wayland driver, where FIFO presentation waits on the
     // compositor) can get no image back, nor its last frame's semaphore
@@ -5839,18 +5865,27 @@ bool Renderer::begin_frame_slot(u32 fi, u32& image_index) {
     // game's loop with it -- its input, its sim and a network game's
     // lockstep. A frame that can't start is skipped instead.
     constexpr u64 kWaitNs = 100'000'000; // 0.1 s
-    if (vkWaitForFences(device_, 1, &render_fence_[fi], VK_TRUE, kWaitNs) != VK_SUCCESS) {
+    const VkResult fence_res = vkWaitForFences(device_, 1, &render_fence_[fi], VK_TRUE, kWaitNs);
+    if (fence_res == VK_ERROR_DEVICE_LOST) {
+        note_device_lost("vkWaitForFences");
+        return false;
+    }
+    if (fence_res != VK_SUCCESS) {
         return false;
     }
     // The GPU's figures for the frame that last used this slot (M223b)
     gpu_queries_.collect(device_, fi);
 
-    // A resized window or a vsync change: a new swapchain first (M217h)
-    if (swapchain_stale_) recreate_swapchain();
-    if (swapchain_stale_) return false; // minimized: no surface to draw to
+    // A resized window, a vsync change, or a previously failed swapchain rebuild
+    if (swapchain_stale_ || swapchain_ == VK_NULL_HANDLE) recreate_swapchain();
+    if (device_lost_ || swapchain_stale_ || swapchain_ == VK_NULL_HANDLE) return false;
 
     const VkResult acquired = vkAcquireNextImageKHR(
         device_, swapchain_, kWaitNs, present_semaphore_[fi], VK_NULL_HANDLE, &image_index);
+    if (acquired == VK_ERROR_DEVICE_LOST) {
+        note_device_lost("vkAcquireNextImageKHR");
+        return false;
+    }
     if (acquired == VK_ERROR_OUT_OF_DATE_KHR) {
         recreate_swapchain();
         return false;
@@ -5859,6 +5894,7 @@ bool Renderer::begin_frame_slot(u32 fi, u32& image_index) {
 }
 
 void Renderer::recreate_swapchain() {
+    if (device_lost_) return;
     swapchain_stale_ = false;
     // A minimized window (a zero-sized framebuffer, on X11) has nothing to
     // draw to: keep the old swapchain and try again on a later frame,
@@ -5871,13 +5907,17 @@ void Renderer::recreate_swapchain() {
         return;
     }
 
-    vkDeviceWaitIdle(device_);
+    if (vkDeviceWaitIdle(device_) == VK_ERROR_DEVICE_LOST) {
+        note_device_lost("vkDeviceWaitIdle");
+        return;
+    }
 
     // Destroy the frame's targets (they depend on window size)
     vision_renderer_.set_depth_target(VK_FORMAT_UNDEFINED, VK_NULL_HANDLE);
     destroy_frame_targets();
 
-    // Destroy old framebuffers and depth image
+    // Destroy old framebuffers and depth image (null handles immediately to
+    // avoid double-free if swapchain recreation fails before rebuilding them)
     for (auto fb : framebuffers_)
         vkDestroyFramebuffer(device_, fb, nullptr);
     framebuffers_.clear();
@@ -5886,11 +5926,19 @@ void Renderer::recreate_swapchain() {
         vkDestroyImageView(device_, depth_only_view_, nullptr);
         depth_only_view_ = VK_NULL_HANDLE;
     }
-    vkDestroyImageView(device_, depth_image_.view, nullptr);
-    vmaDestroyImage(allocator_, depth_image_.image, depth_image_.allocation);
+    if (depth_image_.view) {
+        vkDestroyImageView(device_, depth_image_.view, nullptr);
+        depth_image_.view = VK_NULL_HANDLE;
+    }
+    if (depth_image_.image) {
+        vmaDestroyImage(allocator_, depth_image_.image, depth_image_.allocation);
+        depth_image_.image = VK_NULL_HANDLE;
+        depth_image_.allocation = VK_NULL_HANDLE;
+    }
 
     for (auto iv : swapchain_image_views_)
         vkDestroyImageView(device_, iv, nullptr);
+    swapchain_image_views_.clear();
 
     // Save old swapchain handle (create_swapchain overwrites swapchain_)
     VkSwapchainKHR old_sc = swapchain_;
@@ -5898,7 +5946,9 @@ void Renderer::recreate_swapchain() {
     // Recreate
     if (!create_swapchain(static_cast<u32>(w), static_cast<u32>(h))) {
         spdlog::error("recreate_swapchain: create_swapchain failed");
+        if (old_sc != VK_NULL_HANDLE) vkDestroySwapchainKHR(device_, old_sc, nullptr);
         swapchain_ = VK_NULL_HANDLE;
+        swapchain_stale_ = true;
         return;
     }
 
@@ -6088,15 +6138,26 @@ void Renderer::shutdown() {
         vkDestroyImageView(device_, depth_only_view_, nullptr);
         depth_only_view_ = VK_NULL_HANDLE;
     }
-    vkDestroyImageView(device_, depth_image_.view, nullptr);
-    vmaDestroyImage(allocator_, depth_image_.image, depth_image_.allocation);
+    if (depth_image_.view) {
+        vkDestroyImageView(device_, depth_image_.view, nullptr);
+        depth_image_.view = VK_NULL_HANDLE;
+    }
+    if (depth_image_.image) {
+        vmaDestroyImage(allocator_, depth_image_.image, depth_image_.allocation);
+        depth_image_.image = VK_NULL_HANDLE;
+        depth_image_.allocation = VK_NULL_HANDLE;
+    }
 
     // Swapchain image views
     for (auto iv : swapchain_image_views_)
         vkDestroyImageView(device_, iv, nullptr);
+    swapchain_image_views_.clear();
 
     // Swapchain
-    vkDestroySwapchainKHR(device_, swapchain_, nullptr);
+    if (swapchain_) {
+        vkDestroySwapchainKHR(device_, swapchain_, nullptr);
+        swapchain_ = VK_NULL_HANDLE;
+    }
 
     if (scene_capture_buf_.buffer) {
         vmaDestroyBuffer(allocator_, scene_capture_buf_.buffer, scene_capture_buf_.allocation);

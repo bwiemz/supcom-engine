@@ -496,19 +496,20 @@ void ParticleSystem::update(const sim::FrameView& view, const Camera& camera,
         particles_.push_back(std::move(p));
     }
     added_.clear();
-    // Swap-remove expired particles in O(dead) instead of shifting shared_ptrs;
-    // the bucket sort below orders all surviving particles into draw buckets.
-    for (size_t i = 0; i < particles_.size();) {
+    // Compact surviving particles in-place while preserving emission order so
+    // expiring particles never shuffle draw order within a blueprint bucket.
+    size_t write = 0;
+    for (size_t i = 0; i < particles_.size(); ++i) {
         const Particle& p = particles_[i];
         if (p.lifetime <= 0.0f || now >= p.born + static_cast<f64>(p.lifetime)) {
-            if (i + 1 != particles_.size()) {
-                particles_[i] = std::move(particles_.back());
-            }
-            particles_.pop_back();
-        } else {
-            ++i;
+            continue;
         }
+        if (write != i) {
+            particles_[write] = std::move(particles_[i]);
+        }
+        ++write;
     }
+    particles_.resize(write);
 
     if (draw_mode == DrawMode::None || particles_.empty()) return;
 

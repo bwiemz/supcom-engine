@@ -455,7 +455,24 @@ void UnitRenderer::sync_static_prop_grid(const sim::WorldSnapshot* cur, MeshCach
                 r = mesh_cache.lod_reach(e.blueprint_id, L);
             }
             entry.reach = r;
-            entry.bound_radius = std::max(e.scale_x * 2.0f, 2.0f);
+            const f32 max_scale =
+                std::max({std::abs(e.scale_x), std::abs(e.scale_y), std::abs(e.scale_z)});
+            f32 mesh_radius = 0.0f;
+            if (!e.mesh_override.empty()) {
+                if (const LODSet* set = mesh_cache.get_or_load_lod_set(e.mesh_override, L)) {
+                    const f32 bp_scale = e.blueprint_id.empty()
+                                             ? 1.0f
+                                             : mesh_cache.blueprint_scale(e.blueprint_id, L);
+                    mesh_radius = set->max_local_bound_radius() * bp_scale * max_scale;
+                }
+            }
+            if (mesh_radius <= 0.0f && !e.blueprint_id.empty()) {
+                if (const LODSet* set = mesh_cache.get_or_load_lod_set(e.blueprint_id, L)) {
+                    const f32 u_scale = set->lods.empty() ? 1.0f : set->lods[0].mesh.uniform_scale;
+                    mesh_radius = set->max_local_bound_radius() * u_scale * max_scale;
+                }
+            }
+            entry.bound_radius = std::max(std::max(max_scale * 2.0f, 2.0f), mesh_radius);
             if (tex_cache) {
                 prefetch(e.mesh_override, mesh_cache, *tex_cache, L);
                 prefetch(e.blueprint_id, mesh_cache, *tex_cache, L);
@@ -839,24 +856,6 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
         // entity's default; UserEntity::UpdateVisibility's CanSeePoint).
         if (script_mesh && recon_ && !recon_->sees_at(view, entity.army, pos.x, pos.z)) return;
 
-        // Frustum cull units, props and script meshes; a projectile once its
-        // mesh is known
-        if (frustum && !entity.is_projectile) {
-            f32 bound_radius = 5.0f;
-            if (entity.is_unit) {
-                bound_radius = std::max(entity.footprint_size_x * 1.5f, 5.0f);
-            } else if (entity.is_prop) {
-                bound_radius = std::max(entity.scale_x * 2.0f, 2.0f);
-            } else if (script_mesh) {
-                // Its draw scale times its mesh, a shield's sphere of
-                // radius 0.5; a unit's worth more for any other mesh
-                bound_radius = std::max({entity.scale_x, entity.scale_y, entity.scale_z}) + 5.0f;
-            }
-            if (!frustum->is_sphere_visible(pos.x, pos.y, pos.z, bound_radius)) {
-                return;
-            }
-        }
-
         // Moho's LOD metric: the view's width at the entity's depth. Past its
         // mesh's last cutoff nothing draws; a unit without a mesh, its cube.
         f32 metric = lod_metric.value_or(0.0f);
@@ -909,6 +908,29 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
                 if (gpu) mesh_scale = gpu->uniform_scale;
             }
         }
+        // Frustum cull using the real scaled mesh bounds when available (so large
+        // units, long ships, tall experimentals, and battleship wrecks never clip
+        // early at the screen edge), falling back to footprint/scale without a mesh.
+        if (frustum) {
+            const f32 ent_scale = std::max(
+                {std::abs(entity.scale_x), std::abs(entity.scale_y), std::abs(entity.scale_z)});
+            f32 bound_radius = 5.0f;
+            if (entity.is_unit) {
+                bound_radius = std::max(
+                    {entity.footprint_size_x * 1.5f, entity.footprint_size_z * 1.5f, 5.0f});
+            } else if (entity.is_prop) {
+                bound_radius = std::max(ent_scale * 2.0f, 2.0f);
+            } else if (script_mesh) {
+                bound_radius = ent_scale + 5.0f;
+            }
+            if (gpu) {
+                const f32 mesh_r = gpu->local_bound_radius() * std::abs(mesh_scale) * ent_scale;
+                bound_radius = std::max(bound_radius, mesh_r);
+            }
+            if (!frustum->is_sphere_visible(pos.x, pos.y, pos.z, bound_radius)) {
+                return;
+            }
+        }
         if (gpu && tex_cache && !textures_ready(*gpu, *tex_cache)) {
             if (!cached.last_drawn) {
                 return;
@@ -939,16 +961,6 @@ void UnitRenderer::update(const sim::FrameView& view, MeshCache& mesh_cache, lua
             f32 sx = entity.scale_x * mesh_scale;
             f32 sy = entity.scale_y * mesh_scale;
             f32 sz = entity.scale_z * mesh_scale;
-            // Bounded by its scaled mesh: the UEF nuke's dome spans tens of units.
-            if (frustum && entity.is_projectile) {
-                const auto reach = [](f32 lo, f32 hi) { return std::max(-lo, hi); };
-                const f32 rx = reach(gpu->bounds_min.x, gpu->bounds_max.x);
-                const f32 ry = reach(gpu->bounds_min.y, gpu->bounds_max.y);
-                const f32 rz = reach(gpu->bounds_min.z, gpu->bounds_max.z);
-                const f32 radius =
-                    std::max(5.0f, std::sqrt(rx * rx + ry * ry + rz * rz) * std::max({sx, sy, sz}));
-                if (!frustum->is_sphere_visible(pos.x, pos.y, pos.z, radius)) return;
-            }
             build_model_matrix(inst.model, pos, view.orientation(entity), sx, sy, sz);
             // A wreck has no team colour: a negative red tells the mesh
             // shaders to crumple it and draw it as FA's WreckagePS does.

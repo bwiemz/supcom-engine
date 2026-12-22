@@ -99,6 +99,54 @@ static AllocatedImage upload_r8_image(GpuUploads& uploads, VmaAllocator allocato
     return result;
 }
 
+VkDescriptorPool FontCache::create_descriptor_pool() {
+    VkDescriptorPoolSize pool_size{};
+    pool_size.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    pool_size.descriptorCount = kSetsPerPool;
+
+    VkDescriptorPoolCreateInfo pool_ci{};
+    pool_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pool_ci.maxSets = kSetsPerPool;
+    pool_ci.poolSizeCount = 1;
+    pool_ci.pPoolSizes = &pool_size;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    if (vkCreateDescriptorPool(device_, &pool_ci, nullptr, &pool) != VK_SUCCESS) {
+        spdlog::error("FontCache: failed to create descriptor pool");
+        return VK_NULL_HANDLE;
+    }
+    descriptor_pools_.push_back(pool);
+    sets_in_pool_ = 0;
+    return pool;
+}
+
+VkDescriptorSet FontCache::allocate_descriptor_set() {
+    if (!device_ || !ds_layout_) return VK_NULL_HANDLE;
+    if ((descriptor_pools_.empty() || sets_in_pool_ >= kSetsPerPool) && !create_descriptor_pool()) {
+        return VK_NULL_HANDLE;
+    }
+
+    VkDescriptorSet ds = VK_NULL_HANDLE;
+    VkDescriptorSetAllocateInfo ds_ai{};
+    ds_ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ds_ai.descriptorPool = descriptor_pools_.back();
+    ds_ai.descriptorSetCount = 1;
+    ds_ai.pSetLayouts = &ds_layout_;
+
+    VkResult res = vkAllocateDescriptorSets(device_, &ds_ai, &ds);
+    if (res == VK_ERROR_OUT_OF_POOL_MEMORY || res == VK_ERROR_FRAGMENTED_POOL) {
+        VkDescriptorPool fresh = create_descriptor_pool();
+        if (!fresh) return VK_NULL_HANDLE;
+        ds_ai.descriptorPool = fresh;
+        res = vkAllocateDescriptorSets(device_, &ds_ai, &ds);
+    }
+    if (res != VK_SUCCESS) {
+        spdlog::error("FontCache: vkAllocateDescriptorSets failed ({})", static_cast<i32>(res));
+        return VK_NULL_HANDLE;
+    }
+    ++sets_in_pool_;
+    return ds;
+}
+
 void FontCache::init(VkDevice device, VmaAllocator allocator, GpuUploads& uploads,
                      VkDescriptorSetLayout ds_layout, VkSampler sampler,
                      vfs::VirtualFileSystem* vfs) {
@@ -111,17 +159,7 @@ void FontCache::init(VkDevice device, VmaAllocator allocator, GpuUploads& upload
     // Without a device the cache still lays out glyphs (tests); no GPU upload.
     if (!device_) return;
 
-    // Create descriptor pool for font atlas textures (64 max fonts)
-    VkDescriptorPoolSize pool_size{};
-    pool_size.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    pool_size.descriptorCount = 64;
-
-    VkDescriptorPoolCreateInfo pool_ci{};
-    pool_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    pool_ci.maxSets = 64;
-    pool_ci.poolSizeCount = 1;
-    pool_ci.pPoolSizes = &pool_size;
-    vkCreateDescriptorPool(device_, &pool_ci, nullptr, &descriptor_pool_);
+    (void)create_descriptor_pool();
 }
 
 const FontAtlas* FontCache::find_loaded(const std::string& family, i32 pointsize) const {
@@ -346,28 +384,24 @@ FontAtlas* FontCache::load_font(const std::string& family, i32 pointsize) {
         atlas->image = upload_r8_image(*uploads_, allocator_, device_, bitmap.data(),
                                        atlas->atlas_width, atlas->atlas_height);
 
-        // Create descriptor set
-        if (atlas->image.view && descriptor_pool_) {
-            VkDescriptorSetAllocateInfo ds_ai{};
-            ds_ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-            ds_ai.descriptorPool = descriptor_pool_;
-            ds_ai.descriptorSetCount = 1;
-            ds_ai.pSetLayouts = &ds_layout_;
-            vkAllocateDescriptorSets(device_, &ds_ai, &atlas->descriptor_set);
+        // Create descriptor set (grows descriptor pools on demand past 64 sizes)
+        if (atlas->image.view) {
+            atlas->descriptor_set = allocate_descriptor_set();
+            if (atlas->descriptor_set) {
+                VkDescriptorImageInfo img_info{};
+                img_info.sampler = sampler_;
+                img_info.imageView = atlas->image.view;
+                img_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-            VkDescriptorImageInfo img_info{};
-            img_info.sampler = sampler_;
-            img_info.imageView = atlas->image.view;
-            img_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-
-            VkWriteDescriptorSet write{};
-            write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            write.dstSet = atlas->descriptor_set;
-            write.dstBinding = 0;
-            write.descriptorCount = 1;
-            write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            write.pImageInfo = &img_info;
-            vkc::update_descriptor_sets(device_, 1, &write, 0, nullptr);
+                VkWriteDescriptorSet write{};
+                write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                write.dstSet = atlas->descriptor_set;
+                write.dstBinding = 0;
+                write.descriptorCount = 1;
+                write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                write.pImageInfo = &img_info;
+                vkc::update_descriptor_sets(device_, 1, &write, 0, nullptr);
+            }
         }
     }
 
@@ -423,9 +457,11 @@ void FontCache::destroy(VkDevice device, VmaAllocator allocator) {
     cache_.clear();
     ttf_data_cache_.clear();
 
-    if (descriptor_pool_)
-        vkDestroyDescriptorPool(device, descriptor_pool_, nullptr);
-    descriptor_pool_ = VK_NULL_HANDLE;
+    for (VkDescriptorPool pool : descriptor_pools_) {
+        if (pool) vkDestroyDescriptorPool(device, pool, nullptr);
+    }
+    descriptor_pools_.clear();
+    sets_in_pool_ = 0;
 }
 
 } // namespace osc::renderer
