@@ -19,7 +19,7 @@ public:
     BinaryReader(const char* data, size_t size)
         : data_(data), size_(size), pos_(0) {}
 
-    bool has_remaining(size_t bytes) const { return pos_ + bytes <= size_; }
+    bool has_remaining(size_t bytes) const { return pos_ <= size_ && bytes <= size_ - pos_; }
     size_t position() const { return pos_; }
 
     u32 read_u32() {
@@ -160,9 +160,10 @@ std::optional<BoneData> parse_scm_bones(const std::vector<char>& file_data) {
     static constexpr size_t BONE_ENTRY_SIZE = 108;
     reader.seek(bone_offset);
 
-    if (!reader.has_remaining(bone_count * BONE_ENTRY_SIZE)) {
-        spdlog::debug("SCM: bone data truncated (need {} bytes from offset {})",
-                       bone_count * BONE_ENTRY_SIZE, bone_offset);
+    const size_t remaining_bones = file_data.size() - static_cast<size_t>(bone_offset);
+    if (static_cast<size_t>(bone_count) > remaining_bones / BONE_ENTRY_SIZE) {
+        spdlog::debug("SCM: bone data truncated (need {} bones from offset {}, file size {})",
+                      bone_count, bone_offset, file_data.size());
         return std::nullopt;
     }
 
@@ -214,6 +215,26 @@ std::optional<BoneData> parse_scm_bones(const std::vector<char>& file_data) {
         result.name_to_index[lower] = i;
     }
 
+    // Sanitize parent indices: out-of-range parents and self/cyclic parent
+    // chains are broken to -1 (root) so downstream walks (e.g. Unit::aims_alone)
+    // always terminate.
+    for (u32 i = 0; i < bone_count; i++) {
+        i32 p = result.bones[i].parent_index;
+        if (p < 0 || p >= static_cast<i32>(bone_count) || p == static_cast<i32>(i)) {
+            result.bones[i].parent_index = -1;
+        }
+    }
+    for (u32 i = 0; i < bone_count; i++) {
+        i32 cur = result.bones[i].parent_index;
+        for (u32 steps = 0; cur >= 0; ++steps) {
+            if (cur == static_cast<i32>(i) || steps >= bone_count) {
+                result.bones[i].parent_index = -1;
+                break;
+            }
+            cur = result.bones[static_cast<size_t>(cur)].parent_index;
+        }
+    }
+
     // Pre-compute world positions and rotations by walking parent chain.
     // Bones are stored such that parent_index < current index (parents come
     // first), so a single forward pass suffices.
@@ -241,8 +262,9 @@ std::optional<BoneData> parse_scm_bones(const std::vector<char>& file_data) {
     }
 
     static constexpr size_t kVertexSize = 68;
-    if (vert_count > 0 &&
-        vert_offset + static_cast<size_t>(vert_count) * kVertexSize <= file_data.size()) {
+    if (vert_count > 0 && static_cast<size_t>(vert_offset) <= file_data.size() &&
+        static_cast<size_t>(vert_count) <=
+            (file_data.size() - static_cast<size_t>(vert_offset)) / kVertexSize) {
         reader.seek(vert_offset);
         MeshBounds box;
         bool bones_boxed = true;
@@ -324,7 +346,9 @@ std::optional<SCMMesh> parse_scm_mesh(const std::vector<char>& file_data) {
     // (faf-re's SScmVertex; the files agree: the second vector is the faces'
     // normal, the third runs along u and the fourth along v).
     static constexpr size_t VERT_SIZE = 68;
-    if (vert_offset + static_cast<size_t>(vert_count) * VERT_SIZE > file_data.size()) {
+    if (static_cast<size_t>(vert_offset) > file_data.size() ||
+        static_cast<size_t>(vert_count) >
+            (file_data.size() - static_cast<size_t>(vert_offset)) / VERT_SIZE) {
         spdlog::debug("SCM mesh: vertex data truncated");
         return std::nullopt;
     }
@@ -374,7 +398,9 @@ std::optional<SCMMesh> parse_scm_mesh(const std::vector<char>& file_data) {
     // --- Indices (6 bytes per triangle = 3 × u16) ---
     // index_count is the total number of indices (not triangles)
     static constexpr size_t INDEX_SIZE = 2; // u16 per index
-    if (index_offset + static_cast<size_t>(index_count) * INDEX_SIZE > file_data.size()) {
+    if (static_cast<size_t>(index_offset) > file_data.size() ||
+        static_cast<size_t>(index_count) >
+            (file_data.size() - static_cast<size_t>(index_offset)) / INDEX_SIZE) {
         spdlog::debug("SCM mesh: index data truncated");
         return std::nullopt;
     }
@@ -386,6 +412,10 @@ std::optional<SCMMesh> parse_scm_mesh(const std::vector<char>& file_data) {
         u16 idx;
         std::memcpy(&idx, file_data.data() + reader.position(), 2);
         reader.skip(2);
+        if (static_cast<u32>(idx) >= vert_count) {
+            spdlog::debug("SCM mesh: index {} out of bounds (vert_count={})", idx, vert_count);
+            return std::nullopt;
+        }
         mesh.indices[i] = static_cast<u32>(idx);
     }
 

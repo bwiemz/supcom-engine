@@ -671,7 +671,7 @@ void StateIO::save(StateWriter& w, const SimState& sim) {
     // game_time_: tick_count_'s
     // post_loads_run_: the host's count of post-loads, not game state
     // stepping_events_: the economy events the entity walk steps, within it
-    // save_request_: a save asked for this tick, taken before the next
+    // save_request_, save_request_source_: a save asked for this tick, taken before the next
     // ticking_elsewhere_: the host's, whose thread runs the tick
 
     save(w, sim.command_scheduler_);

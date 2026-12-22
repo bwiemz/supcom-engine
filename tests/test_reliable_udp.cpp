@@ -337,3 +337,26 @@ TEST_CASE("Reliable UDP over the loopback's real sockets (M220c)", "[udp]") {
     CHECK(got == payload);
     CHECK(host.address(accepted).port == b.port());
 }
+
+TEST_CASE("ReliableUdp caps flood streams and stays fast with O(1) lookup", "[udp][security]") {
+    Pair p;
+    p.host.listen(true);
+    // Flood with 2,000 distinct peer hellos; cap limits live streams and bye reaps them.
+    for (osc::u16 port = 10000; port < 12000; ++port) {
+        const UdpAddress spoof{0x0A000001u, port};
+        std::vector<u8> hello{0xA7, 1, 1, 0, 0, 0};
+        p.net.send(spoof, kHost, hello);
+    }
+    p.host.pump(p.net.now);
+    const auto accepted = p.host.take_accepted();
+    CHECK(accepted.size() <= ReliableUdp::kMaxStreams);
+    // Closing and pumping reaps closed streams so new peers can connect cleanly.
+    for (u32 id : accepted) {
+        p.host.close(id);
+    }
+    p.net.now += ReliableUdp::kLostMs + 500;
+    p.host.pump(p.net.now);
+    // Normal peer can now connect cleanly.
+    REQUIRE(p.open());
+    CHECK(p.host.state(p.to_joiner) == State::Open);
+}

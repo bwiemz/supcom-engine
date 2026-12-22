@@ -544,6 +544,11 @@ void pump_session_chat(lua_State* L) {
         }
     }
     for (const Chat& chat : arrived) {
+        if (chat.bytes.size() > kMaxChatBytes) {
+            spdlog::warn("chat from {}: oversized ({} bytes, limit {}) — dropped", chat.sender,
+                         chat.bytes.size(), kMaxChatBytes);
+            continue;
+        }
         lua_pushstring(L, "ReceiveChat");
         lua_gettable(L, gamemain);
         if (!lua_isfunction(L, -1)) {
