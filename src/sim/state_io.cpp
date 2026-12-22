@@ -26,7 +26,7 @@ namespace osc::sim {
 namespace {
 
 constexpr char kMagic[8] = {'O', 'S', 'C', 'S', 'I', 'M', '0', '1'};
-constexpr u32 kVersion = 161; // 2: entities' wanted loops (M216b);
+constexpr u32 kVersion = 162; // 2: entities' wanted loops (M216b);
                               // 3: emitter overrides (M214d);
                               // 4: jammers' fake blips (M215e); 5: intel handles (M215g);
                               // 6: weapons' lead physics;
@@ -209,6 +209,7 @@ constexpr u32 kVersion = 161; // 2: entities' wanted loops (M216b);
                               // 158: projectiles' velocity scale (Moho's mCurImpactValue)
                               // 160: a falling aircraft's body orientation, apart from its own
                               // 161: the orders' formations
+                              // 162: categories as flat terms, not trees
 
 
 // Past any game's ids (entities_ is indexed by id: a late game's runs to a

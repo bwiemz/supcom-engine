@@ -11,6 +11,7 @@
 #include "sim/blueprint_categories.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/sim_state.hpp"
+#include "ui/ui_control.hpp"
 
 extern "C" {
 #include <lauxlib.h>
@@ -108,6 +109,9 @@ TEST_CASE("ParseEntityCategory gives one category per string while it's held", "
         if type(categories.LAND - categories.COMMAND) ~= 'userdata' then error('sub userdata') end
         if type(categories.LAND * categories.TECH1) ~= 'userdata' then error('mul userdata') end
         if tostring(categories.COMMAND) ~= 'COMMAND' then error('tostring simple') end
+        if tostring(categories.COMMAND + categories.LAND) == 'COMMAND' then
+            error('tostring compound')
+        end
         if not EntityCategoryContains(c, 'acu') or not EntityCategoryContains(c, 'mex2') then
             error('combined')
         end
@@ -233,4 +237,52 @@ TEST_CASE("Precomputed blueprint category bitsets stay exact across store growth
         CHECK(osc::sim::blueprint_builds(L, "nfac"));
         CHECK_FALSE(osc::sim::blueprint_builds(L, "boat"));
     }
+}
+
+TEST_CASE("A selection of any size is offered what all its units can build", "[category][ui]") {
+    CategoryWorld w;
+    osc::ui::UIControlRegistry controls;
+    osc::lua::register_ui_bindings(w.state, controls);
+    w.sim.add_army("ARMY_1", "ARMY_1");
+    lua_State* L = w.state.raw();
+    const auto run = [&](const std::string& code) {
+        const auto r = w.state.do_string(code);
+        INFO((r.ok() ? std::string() : r.error().message));
+        REQUIRE(r.ok());
+    };
+    // Engineers that build an extractor each of TECH1 and TECH3; the odd ones' blueprints TECH2 too
+    constexpr int kKinds = 40;
+    for (int i = 0; i < kKinds; ++i) {
+        run("return {BlueprintId = 'eng" + std::to_string(i) +
+            "', Categories = {'MOBILE'}, Economy = {BuildableCategory = "
+            "{'MASSEXTRACTION TECH1', 'MASSEXTRACTION TECH3', 'NOSUCHWORD'" +
+            (i % 2 == 1 ? ", 'MASSEXTRACTION TECH2'" : "") + "}}}");
+        w.store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+        lua_pop(L, 1);
+    }
+    w.store.expose_to_lua(L);
+    run("selection = {} for i = 0, 199 do table.insert(selection, CreateUnit('eng' .. "
+        "math.mod(i, " +
+        std::to_string(kKinds) + "), 1, 10, 0, 10)) end");
+    const auto offered = [&](const char* units) {
+        run(std::string("local _, _, builds = GetUnitCommandData(") + units +
+            ")\n"
+            "offers = ''\n"
+            "for _, id in {'mex1', 'mex2', 'mex3', 'tank', 'acu'} do\n"
+            "  if EntityCategoryContains(builds, id) then offers = offers .. id .. ' ' end\n"
+            "end");
+        lua_getglobal(L, "offers");
+        std::string out = lua_tostring(L, -1);
+        lua_pop(L, 1);
+        return out;
+    };
+    CHECK(offered("{selection[1]}") == "mex1 mex3 ");
+    CHECK(offered("{selection[2]}") == "mex1 mex2 mex3 ");
+    CHECK(offered("selection") == "mex1 mex3 ");
+    // Less what one of them may not build
+    run("selection[60]:AddBuildRestriction(categories.TECH3)");
+    CHECK(offered("selection") == "mex1 ");
+    // One that builds nothing leaves nothing
+    run("table.insert(selection, CreateUnit('tank', 1, 10, 0, 10))");
+    CHECK(offered("selection").empty());
 }

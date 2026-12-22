@@ -642,20 +642,26 @@ void StateIO::load(StateReader& r, Navigator& n, SimState& sim, i32 army) {
 // ------------------------------------------------------ Category rules
 
 void StateIO::save(StateWriter& w, const CategoryExpr& c) {
-    enum8(w, c.op_);
-    w.str(c.name_);
-    w.size(c.operands_.size());
-    for (const CategoryExpr& o : c.operands_) save(w, o);
+    w.size(c.terms_.size());
+    for (const CategoryExpr::Term& term : c.terms_) {
+        enum8(w, term.op);
+        w.str(term.name);
+    }
 }
 
-void StateIO::load(StateReader& r, CategoryExpr& c, int depth) {
-    if (depth > 64) return r.fail("a category rule nested too deep");
-    c.op_ = enum8<CategoryExpr::Op>(r);
-    c.name_ = r.str();
-    // id_: interned from name_ (the ids are this process's)
-    c.id_ = c.op_ == CategoryExpr::Op::Name ? CategoryIds::intern(c.name_) : 0;
-    c.operands_.resize(r.size(5));
-    for (CategoryExpr& o : c.operands_) load(r, o, depth + 1);
+void StateIO::load(StateReader& r, CategoryExpr& c) {
+    std::vector<CategoryExpr::Term> terms(r.size(5));
+    for (CategoryExpr::Term& term : terms) {
+        term.op = enum8<CategoryExpr::Op>(r);
+        term.name = r.str();
+        // The id: interned from the name (the ids are this process's)
+        if (term.op == CategoryExpr::Op::Name) term.id = CategoryIds::intern(term.name);
+    }
+    c = {};
+    if (terms.empty()) return;
+    std::optional<CategoryExpr> rule = CategoryExpr::from_terms(std::move(terms));
+    if (!rule) return r.fail("a malformed category rule");
+    c = std::move(*rule);
 }
 
 // ----------------------------------------------------------------- Weapon

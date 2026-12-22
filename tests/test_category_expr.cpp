@@ -115,3 +115,97 @@ TEST_CASE("A unit's category bits match as its category names do", "[category]")
     CHECK_FALSE(parse_category_list("NOBODYHASTHIS").matches(bits({"LAND"})));
     CHECK(parse_category_list("NOBODYHASTHIS2").matches(bits({"NOBODYHASTHIS2"})));
 }
+
+namespace {
+
+CategoryExpr joined(CategoryExpr::Op op, int first, int count) {
+    CategoryExpr all = CategoryExpr::name("MANY" + std::to_string(first));
+    for (int i = 1; i < count; ++i)
+        all = CategoryExpr::combine(op, std::move(all),
+                                    CategoryExpr::name("MANY" + std::to_string(first + i)));
+    return all;
+}
+
+/// `category` through the userdata scripts hold it in.
+CategoryExpr through_lua(const CategoryExpr& category) {
+    LuaGuard g;
+    lua_newtable(g.L); // the categories' metatable, which says what one is
+    lua_pushstring(g.L, "osc_category_mt");
+    lua_pushvalue(g.L, -2);
+    lua_rawset(g.L, LUA_REGISTRYINDEX);
+    osc::sim::push_category_userdata(g.L, category);
+    return compile_category(g.L, -1);
+}
+
+} // namespace
+
+TEST_CASE("A category of any number of names matches each of them", "[category]") {
+    using Op = CategoryExpr::Op;
+    for (const int count : {2, 33, 34, 60, 65, 1000}) {
+        CAPTURE(count);
+        const CategoryExpr any = through_lua(joined(Op::Union, 0, count));
+        int held = 0;
+        for (int i = 0; i < count; ++i) {
+            const std::string name = "MANY" + std::to_string(i);
+            held += any.matches(bits({name.c_str()})) && any.matches(Cats{name}) ? 1 : 0;
+        }
+        CHECK(held == count);
+        CHECK_FALSE(any.matches(bits({"LAND"})));
+        CHECK_FALSE(any.matches(Cats{"LAND"}));
+
+        // All of them, and all but one
+        const CategoryExpr all = through_lua(joined(Op::Intersection, 0, count));
+        CategoryBits unit;
+        for (int i = 1; i < count; ++i) unit.set(CategoryIds::intern("MANY" + std::to_string(i)));
+        CHECK_FALSE(all.matches(unit));
+        unit.set(CategoryIds::intern("MANY0"));
+        CHECK(all.matches(unit));
+    }
+}
+
+TEST_CASE("A category nests to any depth, on either side", "[category]") {
+    using Op = CategoryExpr::Op;
+    // IN - (IN - (IN - ... LAND)), and ((LAND - IN) + LAND) - IN ...
+    CategoryExpr right = CategoryExpr::name("LAND");
+    CategoryExpr left = CategoryExpr::name("LAND");
+    for (int i = 0; i < 200; ++i) {
+        right = CategoryExpr::combine(Op::Difference, CategoryExpr::name("IN"), std::move(right));
+        left = CategoryExpr::combine(i % 2 == 0 ? Op::Difference : Op::Union, std::move(left),
+                                     CategoryExpr::name(i % 2 == 0 ? "IN" : "LAND"));
+    }
+    right = through_lua(right);
+    left = through_lua(left);
+    CHECK(right.matches(bits({"IN", "LAND"}))); // an even number of takings away
+    CHECK_FALSE(right.matches(bits({"IN"})));
+    CHECK_FALSE(right.matches(bits({"LAND"})));
+    CHECK(left.matches(bits({"LAND"})));
+    CHECK(left.matches(bits({"IN", "LAND"}))); // LAND joined last
+    CHECK_FALSE(left.matches(bits({"IN"})));
+}
+
+TEST_CASE("Combining with a category that matches nothing keeps the rest", "[category]") {
+    using Op = CategoryExpr::Op;
+    const CategoryExpr land = CategoryExpr::name("LAND");
+    const auto with = [&](Op op, const CategoryExpr& a, const CategoryExpr& b) {
+        return through_lua(CategoryExpr::combine(op, a, b)).matches(bits({"LAND"}));
+    };
+    CHECK(with(Op::Union, land, {}));
+    CHECK(with(Op::Union, {}, land));
+    CHECK_FALSE(with(Op::Intersection, land, {}));
+    CHECK_FALSE(with(Op::Intersection, {}, land));
+    CHECK(with(Op::Difference, land, {}));
+    CHECK_FALSE(with(Op::Difference, {}, land));
+    CHECK(through_lua({}).empty());
+}
+
+TEST_CASE("Terms that aren't one category are refused", "[category]") {
+    using Op = CategoryExpr::Op;
+    using Term = CategoryExpr::Term;
+    const Term land{Op::Name, CategoryIds::intern("LAND"), "LAND"};
+    CHECK(CategoryExpr::from_terms({land}));
+    CHECK(CategoryExpr::from_terms({land, land, Term{Op::Union, 0, {}}}));
+    CHECK_FALSE(CategoryExpr::from_terms({}));
+    CHECK_FALSE(CategoryExpr::from_terms({land, land}));
+    CHECK_FALSE(CategoryExpr::from_terms({land, Term{Op::Union, 0, {}}}));
+    CHECK_FALSE(CategoryExpr::from_terms({Term{Op::Union, 0, {}}, land, land}));
+}
