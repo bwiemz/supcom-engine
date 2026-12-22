@@ -358,7 +358,7 @@ Scene crowd_scene(FitWatch& fits) {
         "crowd",
         900,
         150,
-        0xac14977du,
+        0x3c163beeu,
         [](Game& g) {
             make_crowd(g);
             order_crowd(g, 0);
@@ -394,7 +394,7 @@ Scene id_scene(IdHistory& history) {
         "id histories",
         kRefillBeat + 600,
         kCrowdBeat + 150,
-        0xa40fc96fu,
+        0xb712b85cu,
         [](Game&) {},
         [&history](Game& g, int t) {
             if (t < static_cast<int>(kSpent)) {
@@ -484,7 +484,7 @@ Scene stun_scene(StunWatch& watch) {
         "stun",
         600,
         kStunBeat + 10,
-        0x3502cd09u,
+        0x01a836a4u,
         [](Game& g) {
             for (size_t c = 0; c < 2; ++c) {
                 for (size_t i = 0; i < kRow; ++i) {

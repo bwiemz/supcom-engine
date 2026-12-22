@@ -2485,8 +2485,9 @@ public:
     void set_inertia_tensor(const Vector3& t) { inertia_tensor_ = t; }
     /// Its SPhysBody's mass and inverse inertia.
     BodyMass body_mass() const;
-    /// Size x density: a transport picks up the largest first (M206m).
-    f32 load_metric() const { return size_x_ * size_y_ * size_z_ * average_density_; }
+    /// Density x size, multiplied as Moho does: a transport picks up the largest first (M206m),
+    /// and units pushed apart share the push by it.
+    f32 load_metric() const { return average_density_ * size_z_ * size_y_ * size_x_; }
 
     /// The transport's attach points and who holds them (M206l), built from
     /// its skeleton the first time they are asked for; null without one.
@@ -4105,11 +4106,8 @@ struct UnitStepPrepass {
     f32 snapshot_foot_z = 0.0f;
     bool snapshot_snaps_to_ground = false;
 
-    bool has_prop_check = false;
-    bool prop_has_hit = false;
-
-    bool has_unit_collision = false;
-    bool unit_collision_nonempty = false;
+    bool has_surface_collision = false;
+    bool surface_collision_nonempty = false;
 
     bool has_platform_check = false;
     bool platform_overflow = false;
