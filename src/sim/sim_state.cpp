@@ -3247,6 +3247,17 @@ void SimState::dispatch_due_commands() {
             };
             commandable_only(sc.unit_ids);
             if (sc.callback) commandable_only(sc.callback->unit_ids);
+            // A reverse load is its target's order too (reverse_load_units): the
+            // unit picked up drops its own for it, so its player gives it.
+            if (!sc.callback && sc.command.type == CommandType::TransportReverseLoad) {
+                const Entity* target = entity_registry_.find(sc.command.target_id);
+                if (target && !okay_to_mess_with(target->army())) {
+                    spdlog::warn("[commands] source {} sent transports to pick up unit #{}, which "
+                                 "it can't command; ignored",
+                                 sc.source, sc.command.target_id);
+                    return;
+                }
+            }
         }
         // A recording keeps what the sim applies, where it applies it: local
         // and networked commands alike, in the beat they ran.
