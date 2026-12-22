@@ -1138,6 +1138,13 @@ public:
     bool order_step_ended() const {
         return !in_registry() || (destroyed() && !destroyed_before_orders_);
     }
+    /// Whether `cmd`, order `id` as its step began, is still the head order. The scripts a step
+    /// runs may clear the queue or give other orders: then `cmd` may be gone (only its address is
+    /// looked at), and another order may sit where it was (so its id is compared too).
+    bool still_heads(const UnitCommand& cmd, u32 id) const {
+        return !command_queue_.empty() && &command_queue_.front() == &cmd &&
+               command_queue_.front().command_id == id;
+    }
     /// The Guard it is carrying out: the head order, or the one beneath a
     /// fight it broke off for (null: it guards nothing).
     const UnitCommand* guard_order() const {
@@ -2953,6 +2960,11 @@ private:
     void end_approach(const UnitCommand& cmd) {
         if (cmd.approached) abort_move();
     }
+    /// `cmd`, order `id` as its step began, is done: it goes, unless a script took it away
+    /// already (still_heads) -- what heads the queue then is not its to remove.
+    void finish_order(const UnitCommand& cmd, u32 id) {
+        if (still_heads(cmd, id)) command_queue_.pop_front();
+    }
     /// An order ending before its tick's move (its target gone) lets go of
     /// the move it was making, if any: the head order's is the only one.
     void release_navigator() {
@@ -3616,6 +3628,7 @@ private:
             owner_->on_command_added(q_.front(), true);
         }
         void pop_front() {
+            if (q_.empty()) return;
             const u32 id = q_.front().command_id;
             const CommandType type = q_.front().type;
             q_.pop_front();
@@ -3832,6 +3845,8 @@ private:
     bool overcharge_armed_ = false;
     bool attack_task_ = false;
     bool nav_requested_ = false;
+    bool ending_reclaim_ = false; // stop_reclaiming is running its script
+    bool ending_enhance_ = false; // finish_enhance or cancel_enhance is running its script
     bool destroyed_before_orders_ = false;
     bool stepping_aside_ = false;
     bool drove_ = false;

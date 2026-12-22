@@ -182,13 +182,13 @@ OrderStep Unit::order_carrier_launch(UnitCommand& cmd, SimContext& ctx) {
         cmd.launch_queue.erase(cmd.launch_queue.begin());
         cmd.launch_wait = kLaunchInterval;
         // Scripts run: the order (and cmd with it) may be gone afterwards.
-        const UnitCommand* head = &cmd;
+        const u32 order_id = cmd.command_id;
         if (Unit* u = live_unit(registry, id); u && is_stored_unit(id))
             remove_from_storage(*u, registry, ctx.L, ctx.terrain);
         if (order_step_ended()) {
             return OrderStep::Gone;
         }
-        if (command_queue_.empty() || &command_queue_.front() != head) return OrderStep::Next;
+        if (!still_heads(cmd, order_id)) return OrderStep::Next;
     }
     if (!cmd.launch_queue.empty()) return OrderStep::Hold;
     set_unit_state("TransportUnloading", false);

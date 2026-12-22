@@ -312,6 +312,7 @@ EntityId Unit::ferry_beacon(SimContext& ctx, UnitCommand& head) {
         if (beacon && !beacon->destroyed()) return head.beacon_id;
         head.beacon_id = EntityId();
     }
+    const u32 order_id = head.command_id;
     // A transport of the army ferrying from here keeps one already: an order
     // given to several shares its beacon, as Moho's shared command does.
     EntityId shared{};
@@ -391,7 +392,9 @@ EntityId Unit::ferry_beacon(SimContext& ctx, UnitCommand& head) {
     if (!made) {
         return {};
     }
-    head.beacon_id = made;
+    if (still_heads(head, order_id)) { // (the beacon's scripts ran)
+        head.beacon_id = made;
+    }
     ctx.sim->track_ferry_beacon(made);
     // Its script hears the route set (no retail script listens).
     call_lua_method(L, "OnFerryPointSet");
@@ -715,6 +718,12 @@ void Unit::walk_to_guard_place(UnitCommand& cmd, const Unit* guarded, SimContext
     }
 }
 
+namespace {
+/// The orders a unit runs in one tick at most: a script that gives a new one each time an order
+/// starts or ends would otherwise keep the tick from ending.
+constexpr int kMaxOrderSteps = 1000;
+} // namespace
+
 bool Unit::tick_orders(f64 dt, SimContext& ctx, f32 econ_eff) {
     if (command_queue_.empty() && (!structure_cold_ || !structure_cold_->order_reservation.held) &&
         !has_builder_arm() &&
@@ -748,6 +757,7 @@ bool Unit::tick_orders(f64 dt, SimContext& ctx, f32 econ_eff) {
             circles_its_work() || flies_winged_on_guard(*this);
         if (!running) end_attack_run(*this);
     }
+    int steps = 0;
     while (!command_queue_.empty()) {
         // An attack order that ended (done or taken away) ends its task first; its weapons'
         // scripts may change the queue.
@@ -805,6 +815,11 @@ bool Unit::tick_orders(f64 dt, SimContext& ctx, f32 econ_eff) {
         // Its task's OnEvent wakes it, and the move task on top ends (CUnitMoveTask::Execute).
         if (std::exchange(front.end_walk, false)) {
             abort_move();
+        }
+        if (++steps > kMaxOrderSteps) {
+            spdlog::warn("unit #{}: {} orders ended in one tick; the rest wait for the next",
+                         entity_id(), kMaxOrderSteps);
+            return true;
         }
         const OrderStep step = run_order(front, dt, ctx, econ_eff);
         if (step == OrderStep::Gone) return false;
@@ -1804,12 +1819,11 @@ OrderStep Unit::order_build_mobile(UnitCommand& cmd, f64 dt, SimContext& ctx, f3
             reclaim.type = CommandType::Reclaim;
             reclaim.target_id = cmd.clearing_prop_id;
             reclaim.approached = cmd.clearing_approached;
-            const u32 building = cmd.command_id;
             const OrderStep step = reclaim_work(reclaim, ctx);
             if (step == OrderStep::Gone) {
                 return OrderStep::Gone;
             }
-            if (command_queue_.empty() || command_queue_.front().command_id != building) {
+            if (!still_heads(cmd, order_id)) {
                 return OrderStep::Next;
             }
             const bool done = step == OrderStep::Next;
@@ -1835,6 +1849,9 @@ OrderStep Unit::order_build_mobile(UnitCommand& cmd, f64 dt, SimContext& ctx, f3
                 find_build_site_prop(L, registry, *this, cmd.blueprint_id, cmd.target_pos);
             if (order_step_ended()) {
                 return OrderStep::Gone;
+            }
+            if (!still_heads(cmd, order_id)) {
+                return OrderStep::Next;
             }
             if (site.reclaim_id) {
                 cmd.clearing_prop_id = site.reclaim_id;
@@ -1906,6 +1923,9 @@ OrderStep Unit::order_build_mobile(UnitCommand& cmd, f64 dt, SimContext& ctx, f3
             aim_builder_arms(&site, L);
             if (order_step_ended()) {
                 return OrderStep::Gone;
+            }
+            if (!still_heads(cmd, order_id)) {
+                return OrderStep::Next;
             }
         }
         // Moho's TASKSTATE_Starting turns it to the site once.
@@ -2272,9 +2292,10 @@ bool Unit::patrol_leg_reached(const UnitCommand& cmd, const EntityRegistry& regi
 }
 
 OrderStep Unit::order_reclaim(UnitCommand& cmd, f64 /*dt*/, SimContext& ctx) {
+    const u32 order_id = cmd.command_id;
     const OrderStep step = reclaim_work(cmd, ctx);
     if (step == OrderStep::Next) {
-        command_queue_.pop_front();
+        finish_order(cmd, order_id);
     }
     return step;
 }
@@ -2314,22 +2335,29 @@ bool Unit::time_reclaim(const Entity& target, lua_State* L) {
 OrderStep Unit::reclaim_work(UnitCommand& cmd, SimContext& ctx) {
     auto& registry = ctx.registry;
     auto* L = ctx.L;
+    // `cmd` is the head order, or a build's own clearing of its site. The
+    // scripts this runs may take the head order away: then it is not touched.
+    const bool queued = !command_queue_.empty() && &command_queue_.front() == &cmd;
+    const u32 order_id = cmd.command_id;
+    const EntityId target_id = cmd.target_id;
+    const auto lost = [&] { return queued && !still_heads(cmd, order_id); };
+    const auto give_up = [&] {
+        if (is_reclaiming()) stop_reclaiming(L, &registry);
+        if (!lost()) end_approach(cmd);
+        return OrderStep::Next;
+    };
     // Moho's CUnitReclaimTask waits out the move task it sent before it
     // looks at its target again.
     if (cmd.approached && reclaim_target_id_ != cmd.target_id && approach_update(ctx)) {
         return OrderStep::Hold;
     }
     if (!cmd.target_id) {
-        if (is_reclaiming()) stop_reclaiming(ctx.L, &ctx.registry);
-        end_approach(cmd);
-        return OrderStep::Next;
+        return give_up();
     }
     auto* target = registry.find(cmd.target_id);
     if (!target || target->destroyed() || !target->reclaimable() ||
         (reclaim_target_id_ != cmd.target_id && !reclaim_target_valid(*target))) {
-        if (is_reclaiming()) stop_reclaiming(ctx.L, &ctx.registry);
-        end_approach(cmd);
-        return OrderStep::Next;
+        return give_up();
     }
 
     // Reach: the gap to its footprint within MaxBuildDistance (Moho's
@@ -2367,13 +2395,19 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, SimContext& ctx) {
     if (reclaim_target_id_ != cmd.target_id) {
         end_approach(cmd);
         if (is_reclaiming()) stop_reclaiming(ctx.L, &ctx.registry);
-
-        if (build_rate_ <= 0) {
-            return OrderStep::Next;
-        }
-        begin_reclaim(cmd.target_id, ctx.L, ctx.registry);
         if (order_step_ended()) {
             return OrderStep::Gone;
+        }
+
+        if (build_rate_ <= 0 || lost()) {
+            return OrderStep::Next;
+        }
+        begin_reclaim(target_id, ctx.L, ctx.registry);
+        if (order_step_ended()) {
+            return OrderStep::Gone;
+        }
+        if (lost()) {
+            return OrderStep::Next;
         }
 
         if (economy_) {
@@ -2381,7 +2415,7 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, SimContext& ctx) {
             economy_->reclaim_energy = 0;
         }
 
-        spdlog::debug("Reclaim start: entity #{} reclaiming #{}", entity_id(), cmd.target_id);
+        spdlog::debug("Reclaim start: entity #{} reclaiming #{}", entity_id(), target_id);
     }
 
     // FAF's patched exe holds a paused unit's reclaim of a prop: nothing
@@ -2399,6 +2433,12 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, SimContext& ctx) {
                     return OrderStep::Gone;
                 }
                 stop_reclaiming(L, &registry);
+                return OrderStep::Next;
+            }
+            if (order_step_ended()) {
+                return OrderStep::Gone;
+            }
+            if (lost()) {
                 return OrderStep::Next;
             }
             set_unit_state(UnitState::Reclaiming, true);
@@ -2424,36 +2464,40 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, SimContext& ctx) {
             stop_reclaiming(L, &registry);
             return OrderStep::Next;
         }
+        if (order_step_ended()) {
+            return OrderStep::Gone;
+        }
+        if (lost()) {
+            return OrderStep::Next;
+        }
         set_unit_state(UnitState::Reclaiming, true);
         // Each tick it wears the unit down, the task makes it its focus
         // (Unit::SetFocusEntity in CUnitReclaimTask's Starting state):
         // OnAssignedFocusEntity, before the unit loses its health.
-        // (`cmd` is the head order, or a build's own clearing of its site.)
-        const bool queued = !command_queue_.empty() && &command_queue_.front() == &cmd;
-        const u32 order_id = cmd.command_id;
-        const EntityId reclaimed_id = cmd.target_id;
         notify_focus_assigned(L);
         if (order_step_ended()) {
             return OrderStep::Gone;
         }
         // The script may have changed the queue, or ended the target.
-        if (queued && (command_queue_.empty() || &command_queue_.front() != &cmd ||
-                       cmd.command_id != order_id)) {
+        if (lost()) {
             return OrderStep::Hold;
         }
-        if (cmd.target_id != reclaimed_id) {
+        if (cmd.target_id != target_id) {
             return OrderStep::Hold;
         }
-        reclaimed = registry.find(reclaimed_id);
+        reclaimed = registry.find(target_id);
         if (!reclaimed || reclaimed->destroyed() || !reclaim_wears_down(*reclaimed)) {
             return OrderStep::Hold;
         }
         if (wear_down(static_cast<Unit&>(*reclaimed))) {
             return OrderStep::Hold;
         }
-        const EntityId wreck_id = reclaim_into_wreck(cmd.target_id, registry, L);
+        const EntityId wreck_id = reclaim_into_wreck(target_id, registry, L);
         if (order_step_ended()) {
             return OrderStep::Gone;
+        }
+        if (lost()) {
+            return OrderStep::Next;
         }
         auto* wreck = wreck_id ? registry.find(wreck_id) : nullptr;
         if (!wreck) {
@@ -2482,23 +2526,32 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, SimContext& ctx) {
 OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff) {
     auto& registry = ctx.registry;
     auto* L = ctx.L;
+    const u32 order_id = cmd.command_id;
+    const EntityId target_id = cmd.target_id;
+    // The scripts it runs may end the unit, or take its order away.
+    const auto done = [&] {
+        if (order_step_ended()) {
+            return OrderStep::Gone;
+        }
+        finish_order(cmd, order_id);
+        return OrderStep::Next;
+    };
     // Whatever work this order started on its target ends with it: a repair,
     // or the build of one under construction.
     const auto let_go = [&] {
         if (is_repairing()) stop_repairing(L, registry);
-        if (build_target_id_ && build_target_id_ == cmd.target_id) {
+        if (build_target_id_ && build_target_id_ == target_id) {
             stop_assisting(L, &registry);
         }
-        if (silo_assist_id_ && silo_assist_id_ == cmd.target_id) {
+        if (silo_assist_id_ && silo_assist_id_ == target_id) {
             end_silo_assist(L, registry);
         }
-        end_approach(cmd);
+        if (still_heads(cmd, order_id)) end_approach(cmd);
         free_order_reservation(ctx.sim);
+        return done();
     };
     if (!cmd.target_id) {
-        let_go();
-        command_queue_.pop_front();
-        return OrderStep::Next;
+        return let_go();
     }
     const bool working = repair_target_id_ == cmd.target_id || build_target_id_ == cmd.target_id ||
                          silo_assist_id_ == cmd.target_id;
@@ -2507,9 +2560,7 @@ OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ
     }
     auto* rtarget = registry.find(cmd.target_id);
     if (!rtarget || rtarget->destroyed() || !rtarget->is_unit()) {
-        let_go();
-        command_queue_.pop_front();
-        return OrderStep::Next;
+        return let_go();
     }
     // Already at full health? Done. (One under construction is built first.)
     const bool under_construction = static_cast<const Unit&>(*rtarget).is_being_built();
@@ -2517,9 +2568,10 @@ OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ
          !static_cast<Unit*>(rtarget)->shield_needs_repair(registry, L) &&
          !static_cast<const Unit&>(*rtarget).enhances()) ||
         !static_cast<const Unit&>(*rtarget).holds_for_repair()) {
-        let_go();
-        command_queue_.pop_front();
-        return OrderStep::Next;
+        return let_go();
+    }
+    if (order_step_ended() || !still_heads(cmd, order_id)) {
+        return done(); // (its shield's script was asked)
     }
 
     // Reach: the gap to its skirt within MaxBuildDistance to begin, a guard's or
@@ -2538,8 +2590,7 @@ OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ
                  (ctx.sim && ctx.terrain &&
                   ctx.sim->footprint_fits_at(footprint(), position().x, position().z) == 0))) {
                 if (effective_speed() <= 0) {
-                    command_queue_.pop_front();
-                    return OrderStep::Next;
+                    return done();
                 }
                 cmd.approached = true;
                 const Vector3 place = repair_place(reach, ctx);
@@ -2553,15 +2604,11 @@ OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ
             free_order_reservation(ctx.sim);
             if (cmd.approached &&
                 gap_to(*building_factory(runit, registry)) > max_build_distance_) {
-                let_go();
-                command_queue_.pop_front();
-                return OrderStep::Next;
+                return let_go();
             }
         } else if (working && gap_to(runit) > 2 * max_build_distance_ &&
                    !runit.has_unit_state(UnitState::Attached)) {
-            let_go();
-            command_queue_.pop_front();
-            return OrderStep::Next;
+            return let_go();
         }
     }
     // CUnitRepairTask::Execute, Waiting to Starting
@@ -2572,6 +2619,9 @@ OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ
 
     if (under_construction) {
         if (is_repairing()) stop_repairing(L, registry);
+        if (order_step_ended() || !still_heads(cmd, order_id)) {
+            return done();
+        }
         return order_repair_construction(cmd, dt, ctx, econ_eff, *static_cast<Unit*>(rtarget));
     }
     if (cmd.silo_assist) {
@@ -2583,63 +2633,69 @@ OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ
         repair_goes_on(static_cast<Unit&>(*rtarget), registry, L);
     }
     // Start repair if not already repairing this target
-    if (repair_target_id_ != cmd.target_id) {
+    if (repair_target_id_ != target_id) {
         if (is_repairing()) stop_repairing(L, registry);
         const Vector3 at = rtarget->position();
         aim_builder_arms_at(static_cast<const Unit&>(*rtarget), L);
-        if (order_step_ended()) {
-            return OrderStep::Gone;
+        if (order_step_ended() || !still_heads(cmd, order_id)) {
+            return done();
         }
         if (turns_to_face(at) || awaits_arm() || waits_out_task(cmd) || waits_paused(cmd)) {
             return OrderStep::Hold;
         }
         if (!start_repair(cmd, registry, L)) {
-            command_queue_.pop_front();
-            return OrderStep::Next;
+            return done();
         }
     }
 
     // Progress repair
     if (!progress_repair(dt, registry, L, econ_eff)) {
-        command_queue_.pop_front();
-        return OrderStep::Next;
+        return done();
     }
     return OrderStep::Hold;
 }
 
 OrderStep Unit::order_silo_assist(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff,
                                   Unit& silo) {
-    if (silo_assist_id_ != cmd.target_id) {
+    const u32 order_id = cmd.command_id;
+    const EntityId target_id = cmd.target_id;
+    // The scripts it runs may end the unit, or take its order away.
+    const auto done = [&] {
+        if (order_step_ended()) {
+            return OrderStep::Gone;
+        }
+        finish_order(cmd, order_id);
+        return OrderStep::Next;
+    };
+    if (silo_assist_id_ != target_id) {
         if (is_repairing()) {
             stop_repairing(ctx.L, ctx.registry);
         }
         const Vector3 at = silo.position();
         aim_builder_arms_at(silo, ctx.L);
-        if (order_step_ended()) {
-            return OrderStep::Gone;
+        if (order_step_ended() || !still_heads(cmd, order_id)) {
+            return done();
         }
         if (turns_to_face(at) || awaits_arm() || waits_out_task(cmd) || waits_paused(cmd)) {
             return OrderStep::Hold;
         }
         if (silo_assist_id_) {
             end_silo_assist(ctx.L, ctx.registry);
+            if (order_step_ended() || !still_heads(cmd, order_id)) {
+                return done();
+            }
         }
-        silo_assist_id_ = cmd.target_id;
+        silo_assist_id_ = target_id;
         notify_focus_assigned(ctx.L);
         call_build_callback(ctx.L, "OnStartBuild", &silo, "Repair");
-        if (order_step_ended()) {
-            return OrderStep::Gone;
-        }
-        if (silo_assist_id_ != cmd.target_id) {
-            command_queue_.pop_front();
-            return OrderStep::Next;
+        if (order_step_ended() || silo_assist_id_ != target_id) {
+            return done();
         }
         set_unit_state(UnitState::Repairing, true);
     }
     if (!paused_ && (silo.destroyed() || !silo.silo_building())) {
         end_silo_assist(ctx.L, ctx.registry);
-        command_queue_.pop_front();
-        return OrderStep::Next;
+        return done();
     }
     silo_assist_renewed_ = true;
     if (paused_) {
@@ -2665,9 +2721,7 @@ OrderStep Unit::order_repair_construction(UnitCommand& cmd, f64 dt, SimContext& 
     const u32 order_id = cmd.command_id;
     const EntityId tid = target.entity_id();
     const auto done = [&] {
-        if (!command_queue_.empty() && &command_queue_.front() == &cmd &&
-            command_queue_.front().command_id == order_id)
-            command_queue_.pop_front();
+        finish_order(cmd, order_id);
         return OrderStep::Next;
     };
     if (build_target_id_ != tid) {
@@ -2681,6 +2735,9 @@ OrderStep Unit::order_repair_construction(UnitCommand& cmd, f64 dt, SimContext& 
         aim_builder_arms_at(target, ctx.L);
         if (order_step_ended()) {
             return OrderStep::Gone;
+        }
+        if (!still_heads(cmd, order_id)) {
+            return OrderStep::Next;
         }
         if (turns_to_face(at) || awaits_arm() || waits_out_task(cmd) || waits_paused(cmd)) {
             return OrderStep::Hold;
@@ -3112,8 +3169,19 @@ OrderStep Unit::order_guard_point(UnitCommand& cmd, SimContext& ctx) {
 OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff) {
     auto& registry = ctx.registry;
     auto* L = ctx.L;
+    const u32 order_id = cmd.command_id;
+    // After its scripts, which may end the unit or take its order away: the
+    // step to end on, if so.
+    const auto lost = [&]() -> std::optional<OrderStep> {
+        if (order_step_ended()) return OrderStep::Gone;
+        if (!still_heads(cmd, order_id)) return OrderStep::Next;
+        return std::nullopt;
+    };
     if (!cmd.target_id) {
         end_guard_build(registry, L);
+        if (const auto step = lost()) {
+            return *step;
+        }
         return order_guard_point(cmd, ctx);
     }
     // A REBUILDER (the support commanders) guards a place more than a unit
@@ -3126,19 +3194,15 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
     const bool rebuilder = has_category(kRebuilder);
     auto* target = registry.find(cmd.target_id);
     if (!target || target->destroyed() || !target->is_unit()) {
-        const u32 cmd_id = cmd.command_id;
         end_guard_build(registry, L); // scripts may run: `cmd` may be gone
-        if (order_step_ended()) {
-            return OrderStep::Gone;
+        if (const auto step = lost()) {
+            return *step;
         }
         if (rebuilder) {
-            if (command_queue_.empty() || command_queue_.front().command_id != cmd_id)
-                return OrderStep::Next;
             return order_guard_point(cmd, ctx);
         }
         release_navigator(); // the walk to it ends too
-        if (!command_queue_.empty() && command_queue_.front().command_id == cmd_id)
-            command_queue_.pop_front();
+        command_queue_.pop_front();
         return OrderStep::Next;
     }
     auto* target_unit = static_cast<Unit*>(target);
@@ -3265,14 +3329,20 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
             if (reclaim_target_id_ != target_reclaim_id) {
                 // Switch to new reclaim target
                 if (is_reclaiming()) stop_reclaiming(ctx.L, &ctx.registry);
+                if (const auto step = lost()) {
+                    return *step;
+                }
 
                 begin_reclaim(target_reclaim_id, ctx.L, ctx.registry);
-                if (order_step_ended()) {
-                    return OrderStep::Gone;
+                if (const auto step = lost()) {
+                    return *step;
                 }
 
                 const auto costs =
                     reclaim_costs(L, *this, *guarded_reclaim, static_cast<f64>(build_rate_));
+                if (const auto step = lost()) {
+                    return *step;
+                }
                 if (costs && std::max(costs->mass, costs->energy) > 0 && build_rate_ > 0) {
                     reclaim_time_ = reclaim_ticks(costs->time);
                 } else {
@@ -3298,6 +3368,9 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
         }
     } else if (is_reclaiming()) {
         stop_reclaiming(ctx.L, &ctx.registry);
+    }
+    if (const auto step = lost()) {
+        return *step;
     }
 
     if (!working && !task_waits) {
@@ -3792,16 +3865,30 @@ OrderStep Unit::order_dive(lua_State* L) {
 
 OrderStep Unit::order_enhance(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff) {
     auto* L = ctx.L;
+    const u32 order_id = cmd.command_id;
+    // The scripts it runs may end the unit, or take its order away.
+    const auto done = [&] {
+        if (order_step_ended()) {
+            return OrderStep::Gone;
+        }
+        finish_order(cmd, order_id);
+        return OrderStep::Next;
+    };
     if (!enhancing_) {
         auto* store = ctx.sim ? ctx.sim->blueprint_store() : nullptr;
         if (!start_enhance(cmd, L, store)) {
-            command_queue_.pop_front();
-            return OrderStep::Next;
+            return done();
+        }
+        if (order_step_ended() || !still_heads(cmd, order_id)) {
+            // Cleared as it began: the enhancement ends as any cleared one does
+            if (!order_step_ended()) {
+                cancel_enhance(L);
+            }
+            return done();
         }
     }
     if (!progress_enhance(dt, L, econ_eff)) {
-        command_queue_.pop_front();
-        return OrderStep::Next;
+        return done();
     }
     return OrderStep::Hold;
 }
@@ -4822,12 +4909,13 @@ OrderStep Unit::order_ferry(UnitCommand& cmd, SimContext& ctx) {
     // which stay queued. The first is where it loads, at a beacon;
     // the last where it unloads; those between are waypoints, flown
     // out and back.
+    const u32 order_id = cmd.command_id;
     const EntityId beacon_id = ferry_beacon(ctx, cmd);
     if (order_step_ended()) {
         return OrderStep::Gone;
     }
-    if (!beacon_id) {
-        command_queue_.pop_front();
+    if (!beacon_id || !still_heads(cmd, order_id)) {
+        finish_order(cmd, order_id);
         return OrderStep::Next;
     }
     // A new route (Moho makes a new task for each order) starts from
@@ -4999,8 +5087,12 @@ OrderStep Unit::order_wait_for_ferry(UnitCommand& cmd, SimContext& ctx) {
             if (ldx * ldx + ldz * ldz <= load_range * load_range) {
                 abort_move();
                 set_unit_state(UnitState::WaitForFerry, false);
+                const u32 order_id = cmd.command_id;
                 attach_to_transport(ferry, registry, L);
-                command_queue_.pop_front();
+                if (order_step_ended()) {
+                    return OrderStep::Gone;
+                }
+                finish_order(cmd, order_id);
                 return OrderStep::Next;
             }
             const Vector3 heading = navigator_.goal();
