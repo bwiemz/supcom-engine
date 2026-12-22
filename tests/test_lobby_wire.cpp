@@ -112,3 +112,19 @@ TEST_CASE("Lobby data with a table key no table can hold decodes to nil", "[lobb
     CHECK(lua_istable(L, -1));
     lua_pop(L, 1);
 }
+
+TEST_CASE("Lobby data with infinity and out-of-int-range numeric keys round-trips cleanly",
+          "[lobby][wire]") {
+    osc::lua::LuaState state;
+    CHECK(round_trip(state, R"(
+        local inf = 1 / 0
+        value = {[inf] = 'pos_inf', [-inf] = 'neg_inf', [1e30] = 'big', [-1e30] = 'neg_big'}
+    )",
+                     R"(
+        local inf = 1 / 0
+        assert(copy[inf] == 'pos_inf')
+        assert(copy[-inf] == 'neg_inf')
+        assert(copy[1e30] == 'big')
+        assert(copy[-1e30] == 'neg_big')
+    )"));
+}
