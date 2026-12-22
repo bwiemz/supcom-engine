@@ -47,6 +47,14 @@ std::unique_ptr<osc::map::Terrain> sea() {
                                                true);
 }
 
+/// Level at height 10 but for a pit at (20, 20), 2 high, and a peak at (40, 40), 30 high.
+osc::map::Heightmap pit_and_peak() {
+    std::vector<osc::u16> heights(65 * 65, static_cast<osc::u16>(10.0f / kScale));
+    heights[20 * 65 + 20] = static_cast<osc::u16>(2.0f / kScale);
+    heights[40 * 65 + 40] = static_cast<osc::u16>(30.0f / kScale);
+    return {64, 64, kScale, heights};
+}
+
 /// Level at 7900 units but for the corners of cell (x, 10): SCMP_013's of cell (223, 126), under
 /// the first factory of 0908222118_Winter_Duel.
 std::unique_ptr<osc::map::Terrain> winter_duel_cell(osc::u32 x = 10, osc::u32 width = 64,
@@ -178,6 +186,37 @@ TEST_CASE("On a map taller than wide FlattenMapRect stops short of the last colu
     CHECK(w.height(31, 44) == 3.0f);
     CHECK(w.height(32, 44) == 32.0f);
     CHECK(w.height(31, 45) == 31.0f);
+}
+
+TEST_CASE("FlattenMapRect filling the lowest point raises the floor a fall past the ground ends on",
+          "[terrain]") {
+    World w(std::make_unique<osc::map::Terrain>(pit_and_peak(), 0.0f, false));
+    const osc::map::Terrain& terrain = *w.sim.terrain();
+    REQUIRE(terrain.heightmap().min_height() == 2.0f);
+    REQUIRE(w.state.do_string("FlattenMapRect(19, 19, 2, 2, 10)").ok());
+    CHECK(terrain.heightmap().min_height() == 10.0f);
+    const auto t = terrain.surface_intersect(-5.0f, 30.0f, 10.0f, 0.0f, -1.0f, 0.0f, 100.0f);
+    REQUIRE(t);
+    CHECK(*t == 20.0f);
+}
+
+TEST_CASE("FlattenMapRect levelling the highest point lowers the ground's top", "[terrain]") {
+    World w(std::make_unique<osc::map::Terrain>(pit_and_peak(), 0.0f, false));
+    const osc::map::Heightmap& ground = w.sim.terrain()->heightmap();
+    REQUIRE(ground.max_height() == 30.0f);
+    REQUIRE(w.state.do_string("FlattenMapRect(39, 39, 2, 2, 10)").ok());
+    CHECK(ground.max_height() == 10.0f);
+    CHECK(ground.min_height() == 2.0f);
+}
+
+TEST_CASE("Ground copied over other ground takes its lowest and highest points", "[terrain]") {
+    osc::map::Heightmap flattened = pit_and_peak();
+    flattened.set_rect(19, 19, 22, 22, 10.0f);
+    flattened.set_rect(39, 39, 42, 42, 10.0f);
+    osc::map::Heightmap drawn = pit_and_peak();
+    drawn.copy_rect(flattened, 0, 0, 65, 65);
+    CHECK(drawn.min_height() == 10.0f);
+    CHECK(drawn.max_height() == 10.0f);
 }
 
 TEST_CASE("FlattenMapRect sets a land unit about the rect on the new ground on its next move",
