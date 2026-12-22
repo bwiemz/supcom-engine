@@ -548,6 +548,8 @@ void StateIO::save(StateWriter& w, const Navigator& n) {
     save(w, n.moho_);
     w.b(n.moho_pending_);
     w.b(n.moho_active_);
+    w.b(n.moho_steering_);
+    w.b(n.moho_regoal_);
     w.b(n.through_target_);
     w.i32v(n.moho_waypoint_cell_.x);
     w.i32v(n.moho_waypoint_cell_.z);
@@ -608,6 +610,8 @@ void StateIO::load(StateReader& r, Navigator& n, SimState& sim, i32 army) {
     load(r, n.moho_, sim, army);
     n.moho_pending_ = r.b();
     n.moho_active_ = r.b();
+    n.moho_steering_ = r.b();
+    n.moho_regoal_ = r.b();
     n.through_target_ = r.b();
     n.moho_waypoint_cell_.x = r.i32v();
     n.moho_waypoint_cell_.z = r.i32v();
@@ -758,6 +762,7 @@ void StateIO::save(StateWriter& w, const Weapon& wp) {
     }
     w.b(wp.target_held);
     w.id(wp.shooter_of);
+    w.vec3(wp.aiming_at);
 }
 
 void StateIO::load(StateReader& r, Weapon& wp) {
@@ -862,6 +867,7 @@ void StateIO::load(StateReader& r, Weapon& wp) {
     }
     wp.target_held = r.b();
     wp.shooter_of = r.id();
+    wp.aiming_at = r.vec3();
 }
 
 // ----------------------------------------------------------- Manipulators
@@ -881,15 +887,15 @@ void StateIO::save(StateWriter& w, const Manipulator& m) {
     switch (kind) {
     case Manipulator::Kind::Rotate: {
         const auto& x = static_cast<const RotateManipulator&>(m);
-        w.u8v(static_cast<u8>(x.axis_));
+        w.vec3(x.axis_);
         w.f32v(x.current_angle_);
         w.f32v(x.goal_angle_);
         w.f32v(x.speed_);
         w.f32v(x.target_speed_);
         w.f32v(x.accel_);
-        w.f32v(x.current_speed_);
         w.b(x.has_goal_);
         w.b(x.spin_down_);
+        w.b(x.signaled_);
         break;
     }
     case Manipulator::Kind::Anim: {
@@ -921,8 +927,11 @@ void StateIO::save(StateWriter& w, const Manipulator& m) {
         w.vec3(x.current_);
         w.vec3(x.goal_);
         w.f32v(x.speed_);
-        w.f32v(x.accel_);
+        w.f32v(x.current_speed_);
+        w.f32v(x.acceleration_);
+        w.f32v(x.deceleration_);
         w.b(x.world_units_);
+        w.b(x.signaled_);
         break;
     }
     case Manipulator::Kind::Aim: {
@@ -943,19 +952,21 @@ void StateIO::save(StateWriter& w, const Manipulator& m) {
         w.i32v(x.reset_pose_ticks_);
         w.f32v(x.aim_heading_offset_);
         w.vec3(x.target_);
-        w.b(x.elevation_.has_value());
-        w.f32v(x.elevation_.value_or(0.0f));
-        w.b(x.unsolved_);
         w.f32v(x.tolerance_);
         w.i32v(x.reset_ticks_);
         w.b(x.has_target_);
+        w.b(x.target_gone_);
+        w.b(x.weapon_aims_);
         w.b(x.on_target_);
         w.b(x.builder_arm_);
         w.b(x.tracking_);
-        // was_tracking_: set and read within a tick
+        // told_tracking_: told within its tick; alone_: rebuild_manipulator_flags'
         w.vec3(x.aim_from_);
+        w.vec3(x.aim_forward_);
         w.b(x.yaw_only_on_target_);
         w.b(x.aims_straight_on_disable_);
+        w.b(x.pitch_led_);
+        // direction_, turns_in_pose_: within a tick; settled_: the next turn finds it again
         break;
     }
     case Manipulator::Kind::Slaver: {
@@ -1032,15 +1043,15 @@ std::unique_ptr<Manipulator> StateIO::load_manipulator(StateReader& r, Unit& own
     switch (kind) {
     case Manipulator::Kind::Rotate: {
         auto x = std::make_unique<RotateManipulator>();
-        x->axis_ = static_cast<char>(r.u8v());
+        x->axis_ = r.vec3();
         x->current_angle_ = r.f32v();
         x->goal_angle_ = r.f32v();
         x->speed_ = r.f32v();
         x->target_speed_ = r.f32v();
         x->accel_ = r.f32v();
-        x->current_speed_ = r.f32v();
         x->has_goal_ = r.b();
         x->spin_down_ = r.b();
+        x->signaled_ = r.b();
         m = std::move(x);
         break;
     }
@@ -1076,8 +1087,11 @@ std::unique_ptr<Manipulator> StateIO::load_manipulator(StateReader& r, Unit& own
         x->current_ = r.vec3();
         x->goal_ = r.vec3();
         x->speed_ = r.f32v();
-        x->accel_ = r.f32v();
+        x->current_speed_ = r.f32v();
+        x->acceleration_ = r.f32v();
+        x->deceleration_ = r.f32v();
         x->world_units_ = r.b();
+        x->signaled_ = r.b();
         m = std::move(x);
         break;
     }
@@ -1099,19 +1113,20 @@ std::unique_ptr<Manipulator> StateIO::load_manipulator(StateReader& r, Unit& own
         x->reset_pose_ticks_ = r.i32v();
         x->aim_heading_offset_ = r.f32v();
         x->target_ = r.vec3();
-        const bool has_elevation = r.b();
-        const f32 elevation = r.f32v();
-        x->elevation_ = has_elevation ? std::optional<f32>(elevation) : std::nullopt;
-        x->unsolved_ = r.b();
         x->tolerance_ = r.f32v();
         x->reset_ticks_ = r.i32v();
         x->has_target_ = r.b();
+        x->target_gone_ = r.b();
+        x->weapon_aims_ = r.b();
         x->on_target_ = r.b();
         x->builder_arm_ = r.b();
         x->tracking_ = r.b();
+        x->told_tracking_ = x->tracking_;
         x->aim_from_ = r.vec3();
+        x->aim_forward_ = r.vec3();
         x->yaw_only_on_target_ = r.b();
         x->aims_straight_on_disable_ = r.b();
+        x->pitch_led_ = r.b();
         m = std::move(x);
         break;
     }
@@ -1258,7 +1273,6 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.f32v(u.jam_radius_max_);
     w.b(u.is_being_built_);
     w.f32v(u.max_speed_);
-    w.f32v(u.health_band_);
     save(w, u.navigator_);
     const UnitEconomy& ec = u.economy_ro();
     w.f64v(ec.production_mass);
@@ -1273,8 +1287,8 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.f64v(ec.energy_maintenance_override);
     w.f64v(ec.storage_mass);
     w.f64v(ec.storage_energy);
-    w.f64v(ec.reclaim_mass);
-    w.f64v(ec.reclaim_energy);
+    w.f32v(ec.reclaim_mass);
+    w.f32v(ec.reclaim_energy);
     w.f64v(ec.produced_mass);
     w.f64v(ec.produced_energy);
     w.f64v(ec.reclaimed_mass);
@@ -1308,11 +1322,10 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.f32v(u.work_progress_);
     w.f32v(u.build_progress_seen_);
     w.id(u.reclaim_target_id_);
-    w.f32v(u.reclaim_rate_);
+    w.f32v(u.reclaim_time_);
     w.i32v(u.reclaim_wait_);
     w.b(u.builder_on_target_);
     w.b(u.arm_awaited_);
-    // reclaim_held_: set by the tick's orders and taken by its bank, false between ticks
     w.id(u.repair_target_id_);
     w.f64v(u.structure_cold_ ? u.structure_cold_->repair_build_time : 0.0);
     w.f64v(u.structure_cold_ ? u.structure_cold_->repair_cost_mass : 0.0);
@@ -1419,7 +1432,8 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     // auto_attack_target_ isn't saved: a weapon sets it and the unit uses it
     // in the same update.
     // nav_requested_, nav_speed_ and course_ aren't saved: each update clears or sets them before
-    // they are read. Nor is destroyed_before_orders_, set for its order step alone.
+    // they are read. Nor are destroyed_before_orders_, set for its order step alone, and
+    // mobile_build_ended_, whose order goes in the step that sets it.
     w.u32v(u.build_command_id_);
     w.b(u.build_released_with_order_);
     w.b(u.build_repairs_);
@@ -1568,11 +1582,14 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     const Unit::SiloBuild& sb = u.silo_build();
     w.i32v(sb.weapon);
     w.b(sb.nuke);
-    w.f64v(sb.progress);
+    enum8(w, sb.stage);
+    w.f32v(sb.segments);
+    w.f32v(sb.laid);
+    w.f32v(sb.segment_cost.mass);
+    w.f32v(sb.segment_cost.energy);
     w.f64v(sb.build_time);
     w.f64v(sb.energy);
     w.f64v(sb.mass);
-    w.i32v(u.silo_blocks());
     w.id(u.silo_assist_id_); // (silo_assist_renewed_ isn't: a tick's update sets it afresh)
     w.b(u.teleporting_);
     w.u32v(u.teleport_snap_);
@@ -1714,6 +1731,8 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.id(u.creator_id_);
     w.b(u.lifts_off_);
     w.u32v(u.aborted_command_);
+    // orders_at_: its place in the registry's orders, set as they load
+    w.b(u.orders_staged_);
     w.b(u.attack_task_);
     w.u32v(u.attack_task_order_);
     w.b(u.auto_overcharge_);
@@ -1865,7 +1884,6 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.jam_radius_max_ = r.f32v();
     u.is_being_built_ = r.b();
     u.max_speed_ = r.f32v();
-    u.health_band_ = r.f32v();
     load(r, u.navigator_, sim, u.army());
     u.navigator_.set_sim_state(&sim);
     {
@@ -1882,8 +1900,8 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
         ec.energy_maintenance_override = r.f64v();
         ec.storage_mass = r.f64v();
         ec.storage_energy = r.f64v();
-        ec.reclaim_mass = r.f64v();
-        ec.reclaim_energy = r.f64v();
+        ec.reclaim_mass = r.f32v();
+        ec.reclaim_energy = r.f32v();
         ec.produced_mass = r.f64v();
         ec.produced_energy = r.f64v();
         ec.reclaimed_mass = r.f64v();
@@ -1959,7 +1977,7 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.work_progress_ = r.f32v();
     u.build_progress_seen_ = r.f32v();
     u.reclaim_target_id_ = r.id();
-    u.reclaim_rate_ = r.f32v();
+    u.reclaim_time_ = r.f32v();
     u.reclaim_wait_ = r.i32v();
     u.builder_on_target_ = r.b();
     u.arm_awaited_ = r.b();
@@ -2261,20 +2279,25 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
         Unit::SiloBuild sb{};
         sb.weapon = r.i32v();
         sb.nuke = r.b();
-        sb.progress = r.f64v();
+        sb.stage = enum8<Unit::SiloStage>(r);
+        sb.segments = r.f32v();
+        sb.laid = r.f32v();
+        sb.segment_cost.mass = r.f32v();
+        sb.segment_cost.energy = r.f32v();
         sb.build_time = r.f64v();
         sb.energy = r.f64v();
         sb.mass = r.f64v();
-        const i32 blocks = r.i32v();
-        if (nuke_ammo != 0 || tac_ammo != 0 || !orders.empty() || sb.weapon != -1 || sb.nuke ||
-            sb.progress != 0.0 || sb.build_time != 0.0 || sb.energy != 0.0 || sb.mass != 0.0 ||
-            blocks != 0) {
+        const Unit::SiloBuild none{};
+        if (nuke_ammo != 0 || tac_ammo != 0 || !orders.empty() || sb.weapon != none.weapon ||
+            sb.nuke || sb.stage != none.stage || sb.segments != none.segments ||
+            sb.laid != none.laid || sb.segment_cost.mass != 0.0f ||
+            sb.segment_cost.energy != 0.0f || sb.build_time != 0.0 || sb.energy != 0.0 ||
+            sb.mass != 0.0) {
             auto& s = u.ensure_silo();
             s.nuke_ammo = nuke_ammo;
             s.tactical_ammo = tac_ammo;
             s.silo_orders = std::move(orders);
             s.silo_build = sb;
-            s.silo_blocks = blocks;
         }
     }
     u.silo_assist_id_ = r.id();
@@ -2490,6 +2513,7 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.creator_id_ = r.id();
     u.lifts_off_ = r.b();
     u.aborted_command_ = r.u32v();
+    u.orders_staged_ = r.b();
     u.attack_task_ = r.b();
     u.attack_task_order_ = r.u32v();
     u.auto_overcharge_ = r.b();
@@ -2624,6 +2648,8 @@ void StateIO::save(StateWriter& w, const Projectile& p) {
     w.f32v(p.impact_interpolation);
     w.id(p.impact_entity_id);
     w.str(p.impact_kind);
+    w.f32v(p.velocity_scale);
+    w.f32v(p.pending_velocity_scale);
     w.b(p.in_water);
     // info_: the sim's blueprint info, by blueprint (load_sim_state); launch_position,
     // launch_orientation, launch_tick: the display's, for the frame of its first step
@@ -2681,6 +2707,8 @@ void StateIO::load(StateReader& r, Projectile& p) {
     p.impact_interpolation = r.f32v();
     p.impact_entity_id = r.id();
     p.impact_kind = r.str();
+    p.velocity_scale = r.f32v();
+    p.pending_velocity_scale = r.f32v();
     p.in_water = r.b();
 }
 

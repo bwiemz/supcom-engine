@@ -231,9 +231,9 @@ TEST_CASE("GetRolloverInfo reports banked production and reclaim after a stall",
     economy.consumption_active = true;
     economy.consumption_energy = 10.0;
     economy.consumption_request.granted.energy = 0.25f;
-    economy.reclaim_mass = 2.0;
-    economy.reclaim_energy = 6.0;
-    producer->bank_reclaim(w.sim.get_army(0));
+    economy.reclaim_mass = 0.2f;
+    economy.reclaim_energy = 0.6f;
+    producer->award_reclaim(w.sim.get_army(0), 1.0f, 1.0f);
     producer->manage_resources(w.sim.get_army(0));
     // Late script changes apply to the next banking step.
     economy.production_mass = 100.0;

@@ -316,7 +316,7 @@ TEST_CASE("S2a lazy update_pose and S7 shield_entities and Prop fall_settled par
     u.set_bone_data(&bd);
     auto rot = std::make_unique<osc::sim::RotateManipulator>();
     rot->set_bone_index(2);
-    rot->set_axis('y');
+    rot->set_axis({0, 1, 0});
     rot->set_speed(90.0f);
     rot->set_target_speed(90.0f);
     u.add_manipulator(std::move(rot));

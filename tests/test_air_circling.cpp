@@ -5,6 +5,7 @@
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "blueprints/blueprint_store.hpp"
 #include "lua/lua_state.hpp"
@@ -774,6 +775,13 @@ TEST_CASE("A circling gunship given a move stops circling and flies it", "[air_c
 
 namespace {
 
+void begin_guard(Unit& u) {
+    osc::sim::UnitCommand cmd;
+    cmd.type = osc::sim::CommandType::Guard;
+    cmd.begun = true;
+    u.push_command(cmd, true);
+}
+
 void guard(Unit& u, const Unit& what) {
     osc::sim::UnitCommand cmd;
     cmd.type = osc::sim::CommandType::Guard;
@@ -816,6 +824,58 @@ TEST_CASE("A gunship guarding with nothing to do flies as a winged one: nose fir
     CHECK(g.air_combat().flying);
     CHECK(g.air_combat().state == 0);                  // no attack runs
     CHECK(g.air_combat().circle_radius_ratio == 1.0f); // never drew a circle
+}
+
+TEST_CASE("A drone born turned comes round to the bit as retail's does", "[air_circling]") {
+    struct Turn {
+        f32 y;
+        f32 w;
+    };
+    // Two newborn drones of retail's replays, tick by tick.
+    const std::vector<Turn> turns = GENERATE(std::vector<Turn>{{-0x1.547906p-5f, 0x1.ff8ecp-1f},
+                                                               {-0x1.10680cp-5f, 0x1.ffb786p-1f},
+                                                               {-0x1.7d6e48p-7f, 0x1.fff722p-1f},
+                                                               {0x1.df817p-7f, 0x1.fff1fap-1f},
+                                                               {0x1.1f1c34p-5f, 0x1.ffaf7cp-1f},
+                                                               {0x1.537e1ep-5f, 0x1.ff8f68p-1f},
+                                                               {0x1.002218p-5f, 0x1.ffbfeep-1f}},
+                                             std::vector<Turn>{{0x1.871162p-1f, 0x1.4a781ep-1f},
+                                                               {0x1.83be64p-1f, 0x1.4e5dp-1f},
+                                                               {0x1.7a3b14p-1f, 0x1.59167p-1f},
+                                                               {0x1.6b4376p-1f, 0x1.68cf48p-1f},
+                                                               {0x1.574a46p-1f, 0x1.7bdcecp-1f},
+                                                               {0x1.3ea39ap-1f, 0x1.90c406p-1f},
+                                                               {0x1.219cfcp-1f, 0x1.a637dap-1f},
+                                                               {0x1.008a08p-1f, 0x1.bb17ep-1f},
+                                                               {0x1.b793ccp-2f, 0x1.ce6cd2p-1f},
+                                                               {0x1.67916ep-2f, 0x1.df65bp-1f}});
+    World w;
+    Unit& d = *w.make("buildbot", 64.0f, 64.0f);
+    begin_guard(d);
+    d.set_orientation({0.0f, turns.front().y, 0.0f, turns.front().w});
+    const Vector3 low{64.0f, w.sim.terrain()->get_terrain_height(64.0f, 64.0f) + 1.0f, 64.0f};
+    for (size_t t = 1; t < turns.size(); ++t) {
+        d.set_position(low);
+        osc::sim::fly_winged_to(d, low, w.sim, w.sim.terrain(), 0.1f);
+        d.set_orientation(osc::sim::quat_normalized_moho(d.pending_orientation()));
+        CAPTURE(t);
+        CHECK(d.pending_orientation().y == turns[t].y);
+        CHECK(d.pending_orientation().w == turns[t].w);
+    }
+}
+
+TEST_CASE("An aircraft on guard near its goal thrusts by how far it is, half at the least",
+          "[air_circling]") {
+    const auto [away, thrust] =
+        GENERATE(table<f32, f32>({{6.0f, 1.0f}, {4.5f, 0.9f}, {4.0f, 0.8f}, {1.0f, 0.5f}}));
+    World w;
+    Unit& g = *w.make("gunship", 64.0f, 64.0f);
+    begin_guard(g);
+    g.set_position({64.0f, w.sim.terrain()->get_terrain_height(64.0f, 64.0f) + 10.0f, 64.0f});
+    const Vector3 at = g.pending_position();
+    osc::sim::fly_winged_to(g, {at.x, at.y, at.z + away}, w.sim, w.sim.terrain(), 0.1f);
+    CAPTURE(away);
+    CHECK(g.air_velocity().z == Catch::Approx(away * thrust * 0.8f * 0.1f));
 }
 
 TEST_CASE("Only a hovering aircraft guarding with nothing to do flies winged: not a winged one, "
@@ -888,8 +948,8 @@ TEST_CASE("A game saved while a gunship flies its guard winged loads and goes on
     CHECK(loaded->position().z == g.position().z);
 }
 
-TEST_CASE("A drone guarding a hurt unit out of its reach flies winged to it, once a tick, then "
-          "repairs it hovering",
+TEST_CASE("A drone guarding a hurt unit out of its reach flies to it hovering, its walk a move "
+          "task's, once a tick, then repairs it",
           "[air_circling]") {
     World w;
     Unit& hurt = *w.make("tank", 90.0f, 64.0f);
@@ -902,6 +962,7 @@ TEST_CASE("A drone guarding a hurt unit out of its reach flies winged to it, onc
     // velocity and its body's turn, nothing more (a navigator's move as well would add to it)
     f32 fastest = 0.0f;
     f32 worst_extra = 0.0f;
+    int walked = 0;
     Vector3 last = d.position();
     Vector3 last_v = d.air_velocity();
     osc::sim::Quaternion last_q = d.orientation();
@@ -913,7 +974,9 @@ TEST_CASE("A drone guarding a hurt unit out of its reach flies winged to it, onc
             const f32 moved = std::hypot(p.x - last.x, p.z - last.z);
             fastest = std::max(fastest, moved * 10.0f);
             const Vector3& v = d.air_velocity();
-            if (d.air_combat().flying && !d.is_repairing()) {
+            if (d.navigator().is_moving()) {
+                ++walked;
+                REQUIRE_FALSE(osc::sim::flies_winged_on_guard(d));
                 const Vector3 lever = osc::sim::mult_quad_vec(last_q, centre);
                 const Vector3 turned = osc::sim::mult_quad_vec(d.orientation(), centre);
                 const f32 x = last.x + (v.x + last_v.x) * 0.05f + lever.x - turned.x;
@@ -927,6 +990,7 @@ TEST_CASE("A drone guarding a hurt unit out of its reach flies winged to it, onc
         "the drone starts repairing", 600, [&] { return d.is_repairing(); });
     INFO("ticks " << t << " fastest " << fastest << " worst extra " << worst_extra);
     CHECK(d.repair_target_id() == hurt.entity_id());
+    CHECK(walked > 0);
     CHECK(fastest <= 6.0f * 1.05f);
     CHECK(worst_extra < 0.01f);
     // At work it hovers, circling what it repairs (Moho: Repairing)
@@ -1298,4 +1362,49 @@ TEST_CASE("A circling gunship with an order after its attack damps as one flying
     const f32 then_moving = circling(true);
     INFO("speed with the attack alone " << alone << ", with a move after " << then_moving);
     CHECK(then_moving > alone + 0.05f);
+}
+
+TEST_CASE("A hovering aircraft's guard and attack hand its flight a goal kept to the playable "
+          "area, or to the map for an army that ignores the area",
+          "[air_circling][playable]") {
+    const bool whole_map = GENERATE(false, true);
+    const int order = GENERATE(0, 1, 2, 3);
+    const char* const names[] = {"guarding a point", "guarding a unit", "attacking a unit",
+                                 "attacking the ground"};
+    INFO(names[order] << (whole_map ? ", an army that ignores the area" : ""));
+    World w;
+    w.foe();
+    Unit& g = *w.make("gunship", 64.0f, 56.0f);
+    World::arm(g, 40.0f);
+    const Vector3 there{64.0f, 10.0f, 90.0f};
+    if (order == 0) {
+        osc::sim::UnitCommand cmd;
+        cmd.type = osc::sim::CommandType::Guard;
+        cmd.target_pos = there;
+        g.push_command(cmd, true);
+    } else if (order == 1) {
+        Unit& charge = *w.make("plane", there.x, there.z);
+        charge.set_is_being_built(true);
+        guard(g, charge);
+    } else if (order == 2) {
+        World::attack(g, *w.make("tank", there.x, there.z, 2));
+    } else {
+        World::attack_ground(g, there);
+    }
+    w.sim.set_playable_rect(0.0f, 0.0f, 128.0f, 64.0f);
+    w.sim.get_army(0)->set_use_whole_map(whole_map);
+    w.tick(g);
+    tick_until([&] { w.tick(g); }, "the gunship engages", 100,
+               [&] { return order < 2 || engaged(g); });
+    osc::sim::SimContext ctx = w.sim.sim_context();
+    g.tick_commands(0.1, ctx);
+    const osc::sim::AirCourse& course = g.air_course();
+    REQUIRE(course.kind ==
+            (order < 2 ? osc::sim::AirCourse::Kind::Winged : osc::sim::AirCourse::Kind::Circle));
+    const Vector3 goal = order < 2 ? course.at : course.around.move_goal;
+    if (whole_map) {
+        CHECK(goal.z > 80.0f);
+    } else {
+        CHECK(goal.z == 64.0f);
+    }
 }

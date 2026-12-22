@@ -318,6 +318,22 @@ TEST_CASE("A structure next to a factory is placed and built as before, from off
     CHECK(stands_at(b, 40, 67));
 }
 
+TEST_CASE("A builder's place is no place another unit stands on", "[factory_move]") {
+    const bool stands = GENERATE(false, true);
+    CAPTURE(stands);
+    World w;
+    w.make("yard", 35.5f, 71.5f, "f");
+    if (stands) {
+        w.make("walker", 40.5f, 67.5f, "a");
+    }
+    Unit& b = *w.make("builder", 36.5f, 62.5f, "b");
+    REQUIRE(w.state.do_string("IssueBuildMobile({b}, {41, 0, 71}, 'pgen', {})").ok());
+    tick_until([&] { w.sim.tick(); }, "the builder sets out", 10,
+               [&] { return b.navigator().busy(); });
+    CHECK(b.navigator().goal().x == (stands ? 41.5f : 40.5f));
+    CHECK(b.navigator().goal().z == 67.5f);
+}
+
 TEST_CASE("An aircraft flies each goal at its cell's centre: a move's, a patrol leg's, a guard's "
           "and one set from Lua",
           "[factory_move]") {

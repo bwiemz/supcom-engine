@@ -77,6 +77,7 @@ public:
     /// lowest point or none at all meets the plane there. None if the segment meets nothing.
     std::optional<f32> surface_intersect(f32 px, f32 py, f32 pz, f32 dx, f32 dy, f32 dz,
                                          f32 length) const;
+    std::optional<SurfaceHit> surface_intersect(const Segment& segment) const;
 
     /// The share of the map under water, as Moho's brain:GetMapWaterRatio
     /// measures it: heightfield vertices every 8 units, the border ring

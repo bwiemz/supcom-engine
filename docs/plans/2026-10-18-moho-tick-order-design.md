@@ -88,6 +88,13 @@ Certainty tags:
   (an attached entity waiting for its parent).
 - Waking (`TaskResume`, an event signalled) moves a thread to the end of its stage's list (:573-581).
 
+*Woken threads at the end: done (2026-12-18) — fix/thread-order: stage B is a list of the units' order
+threads; a move task's (`NewMoveTask`) takes its thread off it, and the navigator's end, an abort, the queue
+cleared or its head removed, or a build, reclaim, repair, capture or sacrifice order moved put it back at the
+end, to run again in that frame if it is under way. A Lua thread `WaitFor`, `ResumeThread` or a setter's
+signal (a rotator's `SetGoal` and `SetTargetSpeed`, a slider's `SetGoal`, an animator's `PlayAnim` and
+`SetRate`) wakes goes to the end of the Lua stage's list; `ResumeThread` also ends a `WaitTicks`.*
+
 ### 1.4 What runs where [read]
 
 | Stage | Threads | Created at |
@@ -526,6 +533,11 @@ with allies by default; economy events not all-or-nothing.
 after none and `OnLostTarget` only for none after a target, as Moho's `UnitWeapon::SetTarget`; a target that is gone
 keeps the weapon's slot until its next look, which turns it to the next target unheard or drops it; under hold fire
 that look drops a target the weapon doesn't keep (`CAcquireTargetTask::Execute`).*
+
+*Rotator signals: done (2026-12-18) — fix/manip-signals: a rotator signals as Moho's `CRotateManipulator` decides it,
+in radians per tick: a free spin once its speed is its target speed, a goal reached exactly, a spin-down once it
+has slowed to a fifth of its target speed and turned home; a slider as Moho's `CSlideManipulator`, at its goal
+at once without a speed or with one not above zero, with `SetAcceleration` and `SetDeceleration`.*
 
 *Production scaled by the grant: done (2026-10-21) — fix/econ-limiting-rate-2: a unit asking the economy produces at
 its request's grant (Moho's `LimitingRate`), unless its blueprint is a `NaturalProducer`.*

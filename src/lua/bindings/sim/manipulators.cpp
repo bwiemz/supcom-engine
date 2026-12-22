@@ -84,6 +84,30 @@ namespace osc::lua {
 // Creates a projectile at entity position with optional velocity direction
 // --- Base manipulator methods ---
 
+static void wake_waiter(lua_State* L, sim::Manipulator& m) {
+    if (!m.has_waiting_thread()) {
+        return;
+    }
+    lua_pushstring(L, "osc_thread_mgr");
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    auto* mgr =
+        lua_isuserdata(L, -1) ? static_cast<sim::ThreadManager*>(lua_touserdata(L, -1)) : nullptr;
+    lua_pop(L, 1);
+    if (mgr) {
+        auto* ss = get_sim(L);
+        u32 tick = ss ? ss->tick_count() : 0;
+        mgr->wake(m, tick);
+    }
+    m.clear_waiting_thread();
+}
+
+// Moho's setters signal the manipulator's event as they set it (CTaskEvent::EventSetSignaled).
+static void signal_now(lua_State* L, sim::Manipulator* m) {
+    if (m && m->is_done()) {
+        wake_waiter(L, *m);
+    }
+}
+
 static int manip_Destroy(lua_State* L) {
     if (!lua_istable(L, 1)) return 0;
     // Its handle reads as gone at once (IsDestroyed), not only once its
@@ -96,21 +120,7 @@ static int manip_Destroy(lua_State* L) {
         // If a thread is WaitFor-ing on this manipulator, wake it so it
         // doesn't sleep forever at INT32_MAX.
         m->mark_destroyed();
-
-        if (m->has_waiting_thread()) {
-            lua_pushstring(L, "osc_thread_mgr");
-            lua_rawget(L, LUA_REGISTRYINDEX);
-            auto* mgr = lua_isuserdata(L, -1)
-                ? static_cast<sim::ThreadManager*>(lua_touserdata(L, -1))
-                : nullptr;
-            lua_pop(L, 1);
-            if (mgr) {
-                auto* ss = get_sim(L);
-                u32 tick = ss ? ss->tick_count() : 0;
-                mgr->wake(*m, tick);
-            }
-            m->clear_waiting_thread();
-        }
+        wake_waiter(L, *m);
     }
     return 0;
 }
@@ -156,6 +166,7 @@ static int rotate_SetGoal(lua_State* L) {
     if (m) {
         static_cast<sim::RotateManipulator*>(m)->set_goal(
             static_cast<f32>(lua_tonumber(L, 2)));
+        signal_now(L, m);
     }
     lua_pushvalue(L, 1);
     return 1;
@@ -216,6 +227,7 @@ static int rotate_SetTargetSpeed(lua_State* L) {
     if (m) {
         static_cast<sim::RotateManipulator*>(m)->set_target_speed(
             static_cast<f32>(lua_tonumber(L, 2)));
+        signal_now(L, m);
     }
     lua_pushvalue(L, 1); // setters return self for chaining
     return 1;
@@ -241,6 +253,7 @@ static int anim_PlayAnim(lua_State* L) {
         auto* sim = get_sim(L);
         auto* cache = sim ? sim->anim_cache() : nullptr;
         static_cast<sim::AnimManipulator*>(m)->play_anim(path, loop, cache);
+        signal_now(L, m);
     }
     lua_pushvalue(L, 1); // return self for chaining
     return 1;
@@ -251,6 +264,7 @@ static int anim_SetRate(lua_State* L) {
     if (m) {
         static_cast<sim::AnimManipulator*>(m)->set_rate(
             static_cast<f32>(lua_tonumber(L, 2)));
+        signal_now(L, m);
     }
     lua_pushvalue(L, 1);
     return 1;
@@ -357,6 +371,7 @@ static int slide_SetGoal(lua_State* L) {
             static_cast<f32>(lua_tonumber(L, 2)),
             static_cast<f32>(lua_tonumber(L, 3)),
             static_cast<f32>(lua_tonumber(L, 4)));
+        signal_now(L, m);
     }
     lua_pushvalue(L, 1);
     return 1;
@@ -372,10 +387,20 @@ static int slide_SetSpeed(lua_State* L) {
     return 1;
 }
 
-static int slide_SetAccel(lua_State* L) {
+static int slide_SetAcceleration(lua_State* L) {
     auto* m = check_manip_base(L);
     if (m) {
-        static_cast<sim::SlideManipulator*>(m)->set_accel(
+        static_cast<sim::SlideManipulator*>(m)->set_acceleration(
+            static_cast<f32>(lua_tonumber(L, 2)));
+    }
+    lua_pushvalue(L, 1);
+    return 1;
+}
+
+static int slide_SetDeceleration(lua_State* L) {
+    auto* m = check_manip_base(L);
+    if (m) {
+        static_cast<sim::SlideManipulator*>(m)->set_deceleration(
             static_cast<f32>(lua_tonumber(L, 2)));
     }
     lua_pushvalue(L, 1);
@@ -563,7 +588,8 @@ const MethodEntry rotate_manipulator_methods[] = {
 const MethodEntry slide_manipulator_methods[] = {
     {"SetGoal",                 slide_SetGoal},
     {"SetSpeed",                slide_SetSpeed},
-    {"SetAccel",                slide_SetAccel},
+    {"SetAcceleration",         slide_SetAcceleration},
+    {"SetDeceleration",         slide_SetDeceleration},
     {"SetWorldUnits",           slide_SetWorldUnits},
     {"BeenDestroyed",           slide_BeenDestroyed},
     {nullptr, nullptr},

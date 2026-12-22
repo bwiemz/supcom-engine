@@ -8,7 +8,7 @@
 #include <minizip/zip.h>
 
 #include <algorithm>
-#include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -201,44 +201,68 @@ TEST_CASE("find_files searches mounts below the directory too", "[vfs][paths]") 
 }
 
 TEST_CASE("ZipMount reads a file without searching the archive", "[vfs][zip]") {
-    // A search per read makes a read slower the more files the archive holds
-    auto seconds_per_read = [](int count) {
-        TempDir tmp;
-        const fs::path archive = tmp.path / "many.scd";
-        zipFile zip = zipOpen64(archive.string().c_str(), 0);
-        REQUIRE(zip);
-        for (int i = 0; i < count; ++i) {
-            const std::string name = "Textures/UI/file" + std::to_string(i) + ".dds";
-            const std::string body = "contents of " + std::to_string(i);
-            zip_fileinfo info{};
-            REQUIRE(zipOpenNewFileInZip64(zip, name.c_str(), &info, nullptr, 0, nullptr, 0, nullptr,
-                                          Z_DEFLATED, Z_DEFAULT_COMPRESSION, 0) == ZIP_OK);
-            REQUIRE(zipWriteInFileInZip(zip, body.data(), static_cast<unsigned>(body.size())) ==
-                    ZIP_OK);
-            REQUIRE(zipCloseFileInZip(zip) == ZIP_OK);
-        }
-        REQUIRE(zipClose(zip, nullptr) == ZIP_OK);
+    TempDir tmp;
+    const fs::path archive = tmp.path / "many.scd";
+    const int count = 500;
+    zipFile zip = zipOpen64(archive.string().c_str(), 0);
+    REQUIRE(zip);
+    for (int i = 0; i < count; ++i) {
+        const std::string name = "Textures/UI/file" + std::to_string(i) + ".dds";
+        const std::string body = "contents of " + std::to_string(i);
+        zip_fileinfo info{};
+        REQUIRE(zipOpenNewFileInZip64(zip, name.c_str(), &info, nullptr, 0, nullptr, 0, nullptr,
+                                      Z_DEFLATED, Z_DEFAULT_COMPRESSION, 0) == ZIP_OK);
+        REQUIRE(zipWriteInFileInZip(zip, body.data(), static_cast<unsigned>(body.size())) ==
+                ZIP_OK);
+        REQUIRE(zipCloseFileInZip(zip) == ZIP_OK);
+    }
+    REQUIRE(zipClose(zip, nullptr) == ZIP_OK);
 
-        ZipMount mount(archive);
-        int found = 0;
-        const auto start = std::chrono::steady_clock::now();
-        for (int i = 0; i < count; ++i) {
-            if (mount.read_file("/textures/ui/file" + std::to_string(i) + ".dds")) {
-                ++found;
+    ZipMount mount(archive);
+    for (int i = 0; i < count; ++i) {
+        const auto data = mount.read_file("/textures/ui/file" + std::to_string(i) + ".dds");
+        REQUIRE(data);
+        REQUIRE(std::string(data->begin(), data->end()) == "contents of " + std::to_string(i));
+    }
+    CHECK_FALSE(mount.read_file("/textures/ui/file" + std::to_string(count) + ".dds"));
+
+    // Once the mount has indexed the archive, every central directory entry
+    // but one loses its signature: a search through the directory fails.
+    const int kept = count / 2;
+    {
+        std::fstream file(archive, std::ios::in | std::ios::out | std::ios::binary);
+        REQUIRE(file);
+        auto read_le = [&](std::streamoff at, int bytes) {
+            unsigned char buf[4] = {};
+            file.seekg(at);
+            file.read(reinterpret_cast<char*>(buf), bytes);
+            std::uint32_t value = 0;
+            for (int b = bytes - 1; b >= 0; --b) {
+                value = (value << 8) | buf[b];
             }
-        }
-        const std::chrono::duration<double> took = std::chrono::steady_clock::now() - start;
-        REQUIRE(found == count);
-
+            return value;
+        };
+        file.seekg(0, std::ios::end);
+        const std::streamoff end_of_dir = static_cast<std::streamoff>(file.tellg()) - 22;
+        REQUIRE(read_le(end_of_dir, 4) == 0x06054b50);
+        REQUIRE(read_le(end_of_dir + 10, 2) == static_cast<std::uint32_t>(count));
+        std::streamoff at = read_le(end_of_dir + 16, 4);
         for (int i = 0; i < count; ++i) {
-            const auto data = mount.read_file("/textures/ui/file" + std::to_string(i) + ".dds");
-            REQUIRE(data);
-            REQUIRE(std::string(data->begin(), data->end()) == "contents of " + std::to_string(i));
+            REQUIRE(read_le(at, 4) == 0x02014b50);
+            const std::streamoff next =
+                at + 46 + read_le(at + 28, 2) + read_le(at + 30, 2) + read_le(at + 32, 2);
+            if (i != kept) {
+                file.seekp(at);
+                file.write("\0\0\0\0", 4);
+            }
+            at = next;
         }
-        CHECK_FALSE(mount.read_file("/textures/ui/file" + std::to_string(count) + ".dds"));
-        return took.count() / count;
-    };
-    const double few = seconds_per_read(500);
-    const double many = seconds_per_read(4000);
-    CHECK(many < few * 4);
+        REQUIRE(file.flush());
+    }
+
+    const auto data = mount.read_file("/textures/ui/file" + std::to_string(kept) + ".dds");
+    REQUIRE(data);
+    CHECK(std::string(data->begin(), data->end()) == "contents of " + std::to_string(kept));
+    // The broken entries are what the mount sees
+    CHECK_FALSE(mount.read_file("/textures/ui/file" + std::to_string(kept + 1) + ".dds"));
 }

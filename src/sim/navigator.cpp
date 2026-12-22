@@ -23,13 +23,13 @@ namespace osc::sim {
 
 void Navigator::set_goal(const Vector3& pos, const map::Pathfinder* pathfinder,
                          const Vector3& current_pos, const std::string& layer, f32 draft,
-                         bool amphibious, const OccupancyRect* square) {
+                         bool amphibious, const OccupancyRect* square, bool anew) {
     ended_ = false;
     // Moho pathing: the goal is taken up by navigate() in the next army phase, where its
-    // footprint is to hand (Moho's SetGoal only sets it thinking). Asked again
-    // for the goal it already has, it carries on.
+    // footprint is to hand (Moho's SetGoal only sets it thinking).
     if (sim_ && sim_->moho_pathing() && sim_->path_tables() && layer != "Air") {
-        const bool same = moho_active_ && pos.x == goal_.x && pos.z == goal_.z &&
+        moho_regoal_ = moho_regoal_ || (anew && moho_active_ && moho_steering_);
+        const bool same = moho_active_ && !moho_regoal_ && pos.x == goal_.x && pos.z == goal_.z &&
                           (square != nullptr) == moho_square_set_;
         goal_ = pos;
         moho_square_set_ = square != nullptr;
@@ -226,6 +226,8 @@ void Navigator::reset_moho(bool keep_spline) {
     moho_.reset();
     moho_pending_ = false;
     moho_active_ = false;
+    moho_steering_ = false;
+    moho_regoal_ = false;
     through_target_ = false;
     moho_waypoint_cell_ = {-32768, -32768};
 }
@@ -268,8 +270,7 @@ i32 unit_pathcap(const ArmyBrain& army, const Unit& unit, const map::Terrain& ma
 
 void Navigator::set_speed_through_goal(bool b) {
     speed_through_goal_ = b;
-    if (moho_active_ && moho_waypoint_cell_ != path::Cell{-32768, -32768} &&
-        moho_.cell_in_goal(moho_waypoint_cell_)) {
+    if (moho_active_ && moho_steering_ && moho_.cell_in_goal(moho_waypoint_cell_)) {
         through_target_ = b;
     }
 }
@@ -316,8 +317,9 @@ Navigator::ParallelNavResult Navigator::navigate_moho_deferred(Unit& unit, ArmyB
     // Caller guarantees !may_stop(), so st is never Idle or Failed here.
     const path::Cell target = moho_.target();
     if (st != State::Thinking && (target != moho_waypoint_cell_ || waypoints_.empty())) {
-        const bool first = moho_waypoint_cell_ == path::Cell{-32768, -32768};
+        const bool first = !moho_steering_;
         moho_waypoint_cell_ = target;
+        moho_steering_ = true;
         waypoint_refresh_ = true;
         waypoints_.assign(1, Vector3{moho_.target_x(), pos.y, moho_.target_z()});
         waypoint_index_ = 0;
@@ -347,6 +349,9 @@ void Navigator::navigate(Unit& unit, PrepareMoveCache* cache) {
             set_goal_grid(goal_, sim_ ? sim_->pathfinder() : nullptr, pos, moho_layer_, moho_draft_,
                           moho_amphibious_);
             ended_ = !busy();
+            if (ended_) {
+                unit.wake_orders();
+            }
             return;
         }
         // Moho's move goal: the cell the footprint would stand on there, the
@@ -374,17 +379,21 @@ void Navigator::navigate(Unit& unit, PrepareMoveCache* cache) {
         // Moho's move task ends on the navigator's Failed; taken
         // for a new goal, it would search again, round and round. A move
         // that ended has cleared moho_active_.
-        const bool same = moho_active_ && moho_.goal().outer.x0 == at.x0 &&
+        const bool same = moho_active_ && !moho_regoal_ && moho_.goal().outer.x0 == at.x0 &&
                           moho_.goal().outer.z0 == at.z0 && moho_.goal().outer.x1 == at.x1 &&
                           moho_.goal().outer.z1 == at.z1;
+        moho_regoal_ = false;
         if (!same) {
             moho_.set_unit(fp, cls, unit.layer_enum() == UnitLayer::Water);
             moho_.set_goal(goal, pos.x, pos.z);
-            reset_steering();
+            // ApplyGoalAndStartPathing leaves a unit's steering as it is.
+            if (!moho_active_) {
+                reset_steering();
+                last_pos_ = pos;
+            }
             best_dist_ = 1e30f;
             stalled_ = 0;
-            moho_waypoint_cell_ = {-32768, -32768};
-            if (!moho_active_) last_pos_ = pos;
+            moho_steering_ = false;
         }
         moho_active_ = true;
     }
@@ -392,6 +401,7 @@ void Navigator::navigate(Unit& unit, PrepareMoveCache* cache) {
         reset_moho();
         arrive();
         ended_ = true;
+        unit.wake_orders();
         return;
     }
     auto* pool = &WorkerPool::instance();
@@ -444,6 +454,7 @@ void Navigator::navigate(Unit& unit, PrepareMoveCache* cache) {
         reset_moho();
         arrive();
         ended_ = true;
+        unit.wake_orders();
         return;
     }
     // Then the steering, at the target: a new target replaces its waypoint
@@ -455,9 +466,10 @@ void Navigator::navigate(Unit& unit, PrepareMoveCache* cache) {
                                << " waypoints " << moho_.target_x() << ',' << moho_.target_z()
                                << " #" << EntityRegistry::moho_id(unit.entity_id()) << '\n';
         }
-        // CAiNavigatorLand::Execute's mStatus is Thinking till it hands its first waypoint.
-        const bool first = moho_waypoint_cell_ == path::Cell{-32768, -32768};
+        // CAiNavigatorLand::Execute's mStatus is Thinking from SetGoal till it hands a waypoint.
+        const bool first = !moho_steering_;
         moho_waypoint_cell_ = target;
+        moho_steering_ = true;
         // CAiSteeringImpl::DriveToNextWaypoint takes it after this tick's spline: its
         // destination, but no motion target when the unit is at it (Unit::IsAtPosition).
         waypoint_refresh_ = true;
@@ -747,7 +759,7 @@ void Navigator::spline_generate(const Unit& unit, const Vector3& to, path::PathT
 
 path::Spline Navigator::compute_spline_readonly(const Unit& unit, const Vector3& to,
                                                 path::PathType type, bool carry_on) const {
-    path::Spline out = carry_on ? spline_ : path::Spline{};
+    path::Spline out = spline_;
     NavigatorSplineCtx ctx;
     path::SplineWorld world;
     make_spline_world(ctx, world, sim_, unit, true);
@@ -816,7 +828,6 @@ void Navigator::compute_drive_spline_prepass(const Unit& unit, f64 dt, const map
     const Unit::GroundStance stance = unit.ground_stance(terrain, pos.x, pos.z, level, false);
     pos.y = stance.y;
     Quaternion facing = stance.orientation;
-    if (sim_) pos = sim_->clamp_to_playable(pos, unit.army());
 
     const f32 turn = std::abs(wrap_angle(heading - heading_from));
     f32 max_turn = d.turn_rate * unit.turn_mult() * step;
@@ -883,7 +894,8 @@ void Navigator::drive_spline(Unit& unit, f32 max_speed, f64 dt, const map::Terra
         const Unit* rp = unit.raised_platform();
         const EntityId rp_id = rp ? rp->entity_id() : EntityId{};
         const Vector3* dest = steer_destination();
-        if (rp_id == pre->drive_platform && pre->drive_through_target == through_target_ &&
+        if (pre->snapshot_snaps_to_ground == unit.snaps_to_ground() &&
+            rp_id == pre->drive_platform && pre->drive_through_target == through_target_ &&
             pre->drive_has_steer_dest == (dest != nullptr) &&
             (!dest || same_v(*dest, pre->drive_steer_dest)) &&
             same_v(unit.pending_position(), pre->snapshot_pending_pos) &&
@@ -955,7 +967,6 @@ void Navigator::drive_spline(Unit& unit, f32 max_speed, f64 dt, const map::Terra
         pos.y = stance.y;
         facing = stance.orientation;
     }
-    if (sim_) pos = sim_->clamp_to_playable(pos, unit.army());
     const f32 turn = std::abs(wrap_angle(heading - heading_from));
     f32 max_turn = d.turn_rate * unit.turn_mult() * step;
     if (d.turn_radius > 0)
@@ -1056,7 +1067,6 @@ bool Navigator::drive(Unit& unit, f32 max_speed, f64 dt, const map::Terrain* ter
             pos.y = stance.y;
             facing = stance.orientation;
         }
-        if (sim_) pos = sim_->clamp_to_playable(pos, unit.army());
         // Braking near still, it stays put if refused, and isn't sent for a
         // fresh way: that strands more of a crowd's waiting units.
         if (refused(pos)) {
@@ -1239,7 +1249,6 @@ bool Navigator::drive(Unit& unit, f32 max_speed, f64 dt, const map::Terrain* ter
         pos.y = stance.y;
         facing = stance.orientation;
     }
-    if (sim_) pos = sim_->clamp_to_playable(pos, unit.army());
     // The spline's states step: braking forward it stops, then backs (PPS_4);
     // backing, it goes on till its nose has come round to its target (tail
     // first: till it is within its braking distance) or the ground behind it
@@ -1329,7 +1338,6 @@ bool Navigator::slide(Entity& entity, f32 max_speed, f64 dt, const map::Terrain*
                 pos.x = wp.x;
                 pos.z = wp.z;
                 if (terrain) pos.y = terrain->get_surface_height(pos.x, pos.z);
-                if (sim_) pos = sim_->clamp_to_playable(pos, entity.army());
                 entity.set_position(pos);
                 status_ = Status::Idle;
                 waypoints_.clear();
@@ -1350,7 +1358,6 @@ bool Navigator::slide(Entity& entity, f32 max_speed, f64 dt, const map::Terrain*
             step -= dist;
             if (is_final) {
                 if (terrain) pos.y = terrain->get_surface_height(pos.x, pos.z);
-                if (sim_) pos = sim_->clamp_to_playable(pos, entity.army());
                 entity.set_position(pos);
                 status_ = Status::Idle;
                 waypoints_.clear();
@@ -1372,7 +1379,6 @@ bool Navigator::slide(Entity& entity, f32 max_speed, f64 dt, const map::Terrain*
     // treat as arrived to avoid one-tick stale is_moving
     if (waypoint_index_ >= waypoints_.size()) {
         if (terrain) pos.y = terrain->get_surface_height(pos.x, pos.z);
-        if (sim_) pos = sim_->clamp_to_playable(pos, entity.army());
         entity.set_position(pos);
         status_ = Status::Idle;
         waypoints_.clear();
@@ -1384,7 +1390,6 @@ bool Navigator::slide(Entity& entity, f32 max_speed, f64 dt, const map::Terrain*
     if (terrain) {
         pos.y = terrain->get_surface_height(pos.x, pos.z);
     }
-    if (sim_) pos = sim_->clamp_to_playable(pos, entity.army());
     entity.set_position(pos);
     return true;
 }
@@ -1398,7 +1403,8 @@ bool Navigator::update_air(Unit& unit, f64 dt,
         return false;
     }
 
-    const Vector3 wp = waypoints_[waypoint_index_];
+    const Vector3 wp = sim_ ? sim_->keep_motion_target(waypoints_[waypoint_index_], unit.army())
+                            : waypoints_[waypoint_index_];
     const bool is_final = (waypoint_index_ == waypoints_.size() - 1);
     AirMove move;
     move.target = wp;
@@ -1455,8 +1461,13 @@ void Navigator::fingerprint_gear(Fnv& f) const {
 void Navigator::fingerprint_moho(Fnv& f) const {
     f.mix(static_cast<u64>(moho_pending_ ? 1 : 0) | static_cast<u64>(moho_active_ ? 1 : 0) << 1 |
           static_cast<u64>(through_target_ ? 1 : 0) << 2 |
-          static_cast<u64>(moho_amphibious_ ? 1 : 0) << 3);
-    f.mix(path::pack_cell(moho_waypoint_cell_));
+          static_cast<u64>(moho_amphibious_ ? 1 : 0) << 3 |
+          static_cast<u64>(moho_regoal_ ? 1 : 0) << 4);
+    const path::Cell none{-32768, -32768};
+    f.mix(path::pack_cell(moho_steering_ ? moho_waypoint_cell_ : none));
+    if (!moho_steering_ && moho_waypoint_cell_ != none) {
+        f.mix(path::pack_cell(moho_waypoint_cell_));
+    }
     // Where it was last update decides whether it has moved since.
     f.mix_f32(last_pos_.x);
     f.mix_f32(last_pos_.y);

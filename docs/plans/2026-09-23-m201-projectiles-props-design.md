@@ -275,6 +275,10 @@ Projectiles and shields don't interact at all. `DamageArea` hits a shield like a
   straight weapons now fall (the Phalanx, the Usha-Ah's guns, the
   Megalith's), and 6 turreted ones whose projectiles already said
   `UseGravity = true` are now lobbed too.*
+  *Done (2026-12-17): its projectile alone says whether a weapon lobs, as in
+  Moho; `BallisticArc` only picks the high arc or the low. The 7 retail
+  weapons with a `LowArc` whose shots don't fall (the Riptide's and the
+  Sparky's guns among them) aim and fire straight.*
 - **Arcs need exact gravity.** A shell stepped with velocity-then-position
   lands short of the parabola its angle was solved for. The step now takes
   half a tick's gravity back, so a Lobo's high arc (65.7 degrees at 14 u/s
@@ -289,6 +293,9 @@ Projectiles and shields don't interact at all. `DamageArea` hits a shield like a
   the muzzle's level speed for a falling one, else at the muzzle velocity
   (cut by `MuzzleVelocityReduceDistance`), none when no shot can meet it.
   The launch speed is not cut yet.*
+  *Done (2026-12-17): the arc to the lead point is sought at the speed for
+  where the target is before the lead, and each of a weapon's aim
+  controllers solves it from its own muzzle, in its unit's step.*
 
 ### M201f: area damage and shields
 

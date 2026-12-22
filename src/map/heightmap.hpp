@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/types.hpp"
+#include "map/segment.hpp"
 
 #include <optional>
 #include <vector>
@@ -31,6 +32,7 @@ public:
     /// entered. t is in d's units; d need not be unit length.
     std::optional<f32> intersect(f32 px, f32 py, f32 pz, f32 dx, f32 dy, f32 dz, f32 start,
                                  f32 end) const;
+    std::optional<SurfaceHit> intersect(const Segment& segment) const;
 
     /// The grid's highest point.
     f32 max_height() const { return max_height_; }
@@ -75,6 +77,8 @@ private:
     };
     std::vector<Tier> tiers_;
 
+    /// The highest point of a cell of tier `tier`, 2^tier grid cells a side (0: a grid cell).
+    f32 tier_max(i32 tier, i32 x, i32 z) const;
     void update_tiers(i32 x0, i32 z0, i32 x1, i32 z1);
     /// Point `index` at raw height `raw`'s share of digest_.
     static u64 point_hash(size_t index, u16 raw);

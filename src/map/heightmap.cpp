@@ -1,7 +1,7 @@
 #include "map/heightmap.hpp"
 
 #include <algorithm>
-#include <array>
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <limits>
@@ -31,8 +31,8 @@ Heightmap::Heightmap(u32 map_width, u32 map_height, f32 scale,
     }
     tiers_.resize(count);
     for (u32 t = 0; t < count; ++t) {
-        tiers_[t].width = std::max(map_width >> (t + 1), 1u);
-        tiers_[t].height = std::max(map_height >> (t + 1), 1u);
+        tiers_[t].width = ((map_width - 1) >> (t + 1)) + 1;
+        tiers_[t].height = ((map_height - 1) >> (t + 1)) + 1;
         tiers_[t].max.assign(static_cast<size_t>(tiers_[t].width) * tiers_[t].height, 0);
     }
     update_tiers(0, 0, static_cast<i32>(grid_width_), static_cast<i32>(grid_height_));
@@ -206,47 +206,141 @@ Point along(const Point& p, const Point& d, f32 t) {
     return {p.x + d.x * t, p.y + d.y * t, p.z + d.z * t};
 }
 
+/// DoIntersectionLL/UR's sum of a product with a triangle's normal.
 f32 dot(const Point& a, const Point& b) {
-    return a.x * b.x + a.y * b.y + a.z * b.z;
+    return (a.z * b.z + a.y * b.y) + a.x * b.x;
 }
+
+struct Cell {
+    i32 x, z;
+};
+
+/// Moho's walk over the cells, `step` grid cells a side, that a line crosses in plan. It runs up
+/// both axes: one the line runs down is mirrored, and `cell` mirrors it back.
+class CellWalk {
+public:
+    CellWalk(i32 step, f32 x0, f32 z0, f32 x1, f32 z1)
+        : x_(x0, x1, step), z_(z0, z1, step), step_(step) {}
+
+    Cell cell() const { return {x_.edge ^ x_.mask, z_.edge ^ z_.mask}; }
+    bool past_end() const {
+        return static_cast<f32>(x_.edge) > x_.last || static_cast<f32>(z_.edge) > z_.last;
+    }
+
+    void advance() {
+        (z_.reach(step_) * x_.span > x_.reach(step_) * z_.span ? x_ : z_).edge += step_;
+    }
+    void retreat() { (z_.reach(0) * x_.span > x_.reach(0) * z_.span ? z_ : x_).edge -= step_; }
+
+    /// On to cells of `step` within the one it stands in. On a line that runs exactly along a
+    /// cell's side both tests below come out level and it leaves cells out, as Moho's does.
+    void refine(i32 step) {
+        if (x_.first >= static_cast<f32>(x_.edge) && z_.first >= static_cast<f32>(z_.edge)) {
+            step_ = step;
+            x_.start(step);
+            z_.start(step);
+            return;
+        }
+        while (step < step_) {
+            step_ >>= 1;
+            x_.mask >>= 1;
+            z_.mask >>= 1;
+            if (x_.reach(0) * z_.span >= z_.reach(step_) * x_.span) {
+                z_.edge += step_;
+            } else if (z_.reach(0) * x_.span >= x_.reach(step_) * z_.span) {
+                x_.edge += step_;
+            }
+        }
+    }
+
+private:
+    struct Axis {
+        f32 first, last, span;
+        i32 edge = 0;
+        i32 mask = 0;
+
+        Axis(f32 from, f32 to, i32 step)
+            : first(to >= from ? from : -from), last(to >= from ? to : -to), span(last - first),
+              mask(to >= from ? 0 : -step) {
+            start(step);
+        }
+        void start(i32 step) {
+            edge = static_cast<i32>(std::floor(first)) & -step;
+            mask = mask ? -step : 0;
+        }
+        f32 reach(i32 step) const { return static_cast<f32>(edge + step) - last; }
+    };
+    Axis x_, z_;
+    i32 step_;
+};
 
 } // namespace
 
+f32 Heightmap::tier_max(i32 tier, i32 x, i32 z) const {
+    if (tier <= 0) {
+        const auto ux = static_cast<u32>(x);
+        const auto uz = static_cast<u32>(z);
+        return std::max({get_height_at_grid(ux, uz), get_height_at_grid(ux + 1, uz),
+                         get_height_at_grid(ux, uz + 1), get_height_at_grid(ux + 1, uz + 1)});
+    }
+    const Tier& cells = tiers_[static_cast<size_t>(tier - 1)];
+    return static_cast<f32>(
+               cells.max[static_cast<size_t>(z) * cells.width + static_cast<size_t>(x)]) *
+           scale_;
+}
+
 std::optional<f32> Heightmap::intersect(f32 px, f32 py, f32 pz, f32 dx, f32 dy, f32 dz, f32 start,
                                         f32 end) const {
-    for (const f32 v : {px, py, pz, dx, dy, dz, start, end})
-        if (!std::isfinite(v)) return std::nullopt;
+    for (const f32 v : {px, py, pz, dx, dy, dz, start, end}) {
+        if (!std::isfinite(v)) {
+            return std::nullopt;
+        }
+    }
     const Point pos{px, py, pz};
     const Point dir{dx, dy, dz};
+    const i32 top_tier = static_cast<i32>(tiers_.size());
 
     // Clip the line to the grid, and to below its highest point
     // (CHeightField::ClipSegmentToWorld).
     const auto clip = [&](f32 p, f32 d, f32 hi) {
-        if (d == 0.0f) return p >= 0.0f && p <= hi;
+        if (d == 0.0f) {
+            return p >= 0.0f && p <= hi;
+        }
         const f32 t0 = (-1.0f / d) * p;
         const f32 t1 = (hi - p) / d;
-        const f32 near_t = t1 <= t0 ? t1 : t0;
-        const f32 far_t = t1 <= t0 ? t0 : t1;
-        if (near_t > start) start = near_t;
-        if (far_t <= end) end = far_t;
+        const f32 near_t = t1 > t0 ? t0 : t1;
+        const f32 far_t = t1 > t0 ? t1 : t0;
+        if (near_t > start) {
+            start = near_t;
+        }
+        if (!(far_t > end)) {
+            end = far_t;
+        }
         return true;
     };
     if (!clip(px, dx, static_cast<f32>(grid_width_ - 1)) ||
-        !clip(pz, dz, static_cast<f32>(grid_height_ - 1)))
+        !clip(pz, dz, static_cast<f32>(grid_height_ - 1))) {
         return std::nullopt;
+    }
     if (dy != 0.0f) {
-        const f32 t = (max_height_ - py) / dy;
-        if (dy >= 0.0f) {
-            if (t <= end) end = t;
-        } else if (t > start) {
-            start = t;
+        const f32 t = (tier_max(top_tier, 0, 0) - py) / dy;
+        if (dy < 0.0f) {
+            if (t > start) {
+                start = t;
+            }
+        } else if (!(t > end)) {
+            end = t;
         }
     }
-    if (end < start) return std::nullopt;
+    if (!(end >= start)) {
+        return std::nullopt;
+    }
 
     if (dx == 0.0f && dz == 0.0f) {
         const f32 t = (get_height(px, pz) - py) / dy;
-        if (t >= start && end >= t) return t;
+        if (t >= start && end >= t) {
+            return t;
+        }
         return std::nullopt;
     }
 
@@ -266,197 +360,101 @@ std::optional<f32> Heightmap::intersect(f32 px, f32 py, f32 pz, f32 dx, f32 dy, 
             const f32 y01 = get_height_at_grid(ux, uz + 1);
             normal = {y01 - y11, 1.0f, y00 - y01};
         }
-        const f32 inv_len = 1.0f / std::sqrt(dot(normal, normal));
+        const f32 inv_len =
+            1.0f / std::sqrt((normal.x * normal.x + normal.y * normal.y) + normal.z * normal.z);
         normal = {normal.x * inv_len, normal.y * inv_len, normal.z * inv_len};
-        const f32 plane = dot(normal, Point{static_cast<f32>(x), y00, static_cast<f32>(z)});
-        if (dot(p1, normal) - plane < 0.0f) return from;
-        if (dot(p2, normal) - plane >= 0.0f) return std::nullopt;
+        const f32 plane =
+            (normal.z * static_cast<f32>(z) + normal.x * static_cast<f32>(x)) + normal.y * y00;
+        if (dot(p1, normal) - plane < 0.0f) {
+            return from;
+        }
+        // A line along the cells' diagonal is split at no point (0 / 0): that is no hit.
+        if (!(dot(p2, normal) - plane < 0.0f)) {
+            return std::nullopt;
+        }
         return -((dot(pos, normal) - plane) / dot(dir, normal));
     };
 
     // The cell's stretch t0..t1: the triangles it crosses, in order
     // (DoIntersection's inner step).
-    const auto cell = [&](i32 x, i32 z, f32 t0, f32 t1) -> std::optional<f32> {
+    const auto cross_cell = [&](const Cell& c, f32 t0, f32 t1) -> std::optional<f32> {
         const Point p_start = along(pos, dir, t0);
         const Point p_end = along(pos, dir, t1);
-        const auto diag = static_cast<f32>(x - z);
+        const auto diag = static_cast<f32>(c.x - c.z);
         const f32 start_diag = p_start.x - p_start.z;
         const f32 end_diag = p_end.x - p_end.z;
-        const auto split = [&] {
-            return along(pos, dir, (diag - (pos.x - pos.z)) / (dir.x - dir.z));
-        };
-        if (diag <= start_diag) {
-            if (end_diag < diag) {
-                const Point s = split();
-                if (auto hit = triangle(true, x, z, p_start, s, t0)) return hit;
-                return triangle(false, x, z, s, p_end, t0);
-            }
-            return triangle(true, x, z, p_start, p_end, t0);
+        const bool upper = diag <= start_diag;
+        if (upper ? !(end_diag < diag) : !(diag <= end_diag)) {
+            return triangle(upper, c.x, c.z, p_start, p_end, t0);
         }
-        if (diag <= end_diag) {
-            const Point s = split();
-            if (auto hit = triangle(false, x, z, p_start, s, t0)) return hit;
-            return triangle(true, x, z, s, p_end, t0);
+        const Point split = along(pos, dir, (diag - (pos.x - pos.z)) / (dir.x - dir.z));
+        if (const auto hit = triangle(upper, c.x, c.z, p_start, split, t0)) {
+            return hit;
         }
-        return triangle(false, x, z, p_start, p_end, t0);
+        return triangle(!upper, c.x, c.z, split, p_end, t0);
     };
 
-    // Walk the cells the line crosses in order, skipping coarse max-height
-    // pyramid blocks (tiers_) that lie wholly below the line and rejecting
-    // leaf cells below the line before triangle plane tests. Every skipped
-    // block lands on the exact (x, z, t) the 1x1 DDA would reach.
-    const Point first = along(pos, dir, start);
-    auto x = static_cast<i32>(std::floor(first.x));
-    auto z = static_cast<i32>(std::floor(first.z));
-    const i32 step_x = dx > 0.0f ? 1 : (dx < 0.0f ? -1 : 0);
-    const i32 step_z = dz > 0.0f ? 1 : (dz < 0.0f ? -1 : 0);
-    const auto wall_tx = [&](i32 wx) {
-        return step_x == 0 ? end : (static_cast<f32>(wx) - px) / dx;
-    };
-    const auto wall_tz = [&](i32 wz) {
-        return step_z == 0 ? end : (static_cast<f32>(wz) - pz) / dz;
-    };
-    const auto next_x = [&] { return wall_tx(step_x > 0 ? x + 1 : x); };
-    const auto next_z = [&] { return wall_tz(step_z > 0 ? z + 1 : z); };
-    const auto last_x = static_cast<i32>(grid_width_) - 1;
-    const auto last_z = static_cast<i32>(grid_height_) - 1;
-    const u32 map_w = static_cast<u32>(last_x);
-    const u32 map_h = static_cast<u32>(last_z);
-
-    // Conservative height margin covering float32 rounding in normal/plane dot
-    // products and sub-ULP edge overshoots on steep cliffs.
-    // Guard against dx == dz (where cell()'s diagonal split divides by
-    // dir.x - dir.z == 0) so we preserve bit-identical results with the 1x1 DDA.
-    const bool can_skip = std::abs(dx - dz) > 1e-6f * std::max(std::abs(dx), std::abs(dz));
-    const f32 max_coord = static_cast<f32>(std::max(last_x, last_z));
-    const f32 height_span = std::max(max_height_ - min_height_, 1.0f);
-    const f32 eps = std::max(0.05f, 1e-5f * max_coord * height_span + 1e-4f * max_coord);
-
-    constexpr int kMaxPyramidTiers = 16;
-    const int top_tier = std::min<int>(static_cast<int>(tiers_.size()) - 1, kMaxPyramidTiers - 1);
-    std::array<f32, kMaxPyramidTiers> fail_until;
-    fail_until.fill(-std::numeric_limits<f32>::infinity());
-
-    f32 t = start;
+    // The cells it crosses, first of a tier as coarse as it is long: down a tier wherever it may
+    // meet the ground, and never up again.
+    const f32 cells = (end - start) * std::max(std::abs(dx), std::abs(dz)) * 2.0f;
+    i32 tier = std::clamp(static_cast<i32>(std::bit_width(static_cast<u32>(std::ceil(cells)))) - 1,
+                          0, top_tier);
+    CellWalk walk(1 << tier, px + dx * start, pz + dz * start, px + dx * end, pz + dz * end);
+    Cell at = walk.cell();
     while (true) {
-        if (can_skip && x >= 0 && x < last_x && z >= 0 && z < last_z) {
-            bool skipped = false;
-            for (int ti = top_tier; ti >= 0; --ti) {
-                if (t < fail_until[static_cast<size_t>(ti)]) continue;
-                const u32 shift = static_cast<u32>(ti + 1);
-                const u32 tx_idx = static_cast<u32>(x) >> shift;
-                const u32 tz_idx = static_cast<u32>(z) >> shift;
-                // Odd/non-power-of-two edge guard: tiers_[ti] only guarantees
-                // exact coverage over complete (1 << shift) blocks inside the map.
-                if (tx_idx >= (map_w >> shift) || tz_idx >= (map_h >> shift)) continue;
-
-                const i32 block = 1 << shift;
-                const i32 bx0 = static_cast<i32>(tx_idx << shift);
-                const i32 bx1 = bx0 + block;
-                const i32 bz0 = static_cast<i32>(tz_idx << shift);
-                const i32 bz1 = bz0 + block;
-                const f32 btx = wall_tx(step_x > 0 ? bx1 : bx0);
-                const f32 btz = wall_tz(step_z > 0 ? bz1 : bz0);
-                const f32 b_exit_t = std::min(btx, btz);
-                const bool b_last = b_exit_t >= end;
-                const f32 b_t1 = b_last ? end : b_exit_t;
-                if (b_t1 <= t) continue;
-
-                const Tier& tier = tiers_[static_cast<size_t>(ti)];
-                const f32 block_max =
-                    static_cast<f32>(tier.max[static_cast<size_t>(tz_idx) * tier.width + tx_idx]) *
-                    scale_;
-                const f32 y_min = std::min(py + dy * t, py + dy * b_t1);
-                if (y_min > block_max + eps) {
-                    if (b_last) return std::nullopt;
-                    t = b_t1;
-                    if (btx <= btz) {
-                        x = step_x > 0 ? bx1 : bx0 - 1;
-                        if (step_z > 0) {
-                            i32 nz =
-                                std::clamp(static_cast<i32>(std::floor(pz + dz * btx)), z, bz1 - 1);
-                            while (nz > z && wall_tz(nz) >= btx) --nz;
-                            while (nz + 1 < bz1 && wall_tz(nz + 1) < btx) ++nz;
-                            z = nz;
-                        } else if (step_z < 0) {
-                            i32 nz =
-                                std::clamp(static_cast<i32>(std::floor(pz + dz * btx)), bz0, z);
-                            while (nz < z && wall_tz(nz + 1) >= btx) ++nz;
-                            while (nz > bz0 && wall_tz(nz) < btx) --nz;
-                            z = nz;
-                        }
-                    } else {
-                        z = step_z > 0 ? bz1 : bz0 - 1;
-                        if (step_x > 0) {
-                            i32 nx =
-                                std::clamp(static_cast<i32>(std::floor(px + dx * btz)), x, bx1 - 1);
-                            while (nx > x && wall_tx(nx) > btz) --nx;
-                            while (nx + 1 < bx1 && wall_tx(nx + 1) <= btz) ++nx;
-                            x = nx;
-                        } else if (step_x < 0) {
-                            i32 nx =
-                                std::clamp(static_cast<i32>(std::floor(px + dx * btz)), bx0, x);
-                            while (nx < x && wall_tx(nx + 1) > btz) ++nx;
-                            while (nx > bx0 && wall_tx(nx) <= btz) --nx;
-                            x = nx;
-                        }
-                    }
-                    skipped = true;
-                    break;
+        walk.advance();
+        const bool last = walk.past_end();
+        Cell next = at;
+        f32 next_t = end;
+        if (!last) {
+            next = walk.cell();
+            next_t = next.x == at.x ? (static_cast<f32>(std::max(at.z, next.z)) - pz) / dz
+                                    : (static_cast<f32>(std::max(at.x, next.x)) - px) / dx;
+        }
+        if (at.x >= 0 && at.x < static_cast<i32>(map_width()) && at.z >= 0 &&
+            at.z < static_cast<i32>(map_height())) {
+            if (tier > 0) {
+                const f32 top = tier_max(tier, at.x >> tier, at.z >> tier);
+                if (top >= dy * start + py || top >= dy * next_t + py) {
+                    walk.retreat();
+                    --tier;
+                    walk.refine(1 << tier);
+                    at = walk.cell();
+                    continue;
                 }
-                fail_until[static_cast<size_t>(ti)] = b_t1;
-            }
-            if (skipped) continue;
-        }
-
-        const f32 tx = next_x();
-        const f32 tz = next_z();
-        const f32 exit_t = std::min(tx, tz);
-        const bool last = exit_t >= end;
-        const f32 t1 = last ? end : exit_t;
-        if (x >= 0 && x < last_x && z >= 0 && z < last_z) {
-            bool test_cell = !can_skip;
-            if (!test_cell) {
-                const u32 ux = static_cast<u32>(x);
-                const u32 uz = static_cast<u32>(z);
-                const size_t r0 = static_cast<size_t>(uz) * grid_width_ + ux;
-                const size_t r1 = r0 + grid_width_;
-                const u16 max_raw = std::max({data_[r0], data_[r0 + 1], data_[r1], data_[r1 + 1]});
-                const f32 cell_max = static_cast<f32>(max_raw) * scale_;
-                const f32 y_min = std::min(py + dy * t, py + dy * t1);
-                test_cell = y_min <= cell_max + eps;
-            }
-            if (test_cell) {
-                if (auto hit = cell(x, z, t, t1)) return hit;
+            } else if (const auto hit = cross_cell(at, start, next_t)) {
+                return hit;
             }
         }
-        if (last) return std::nullopt;
-        t = t1;
-        if (tx <= tz) {
-            x += step_x;
-        } else {
-            z += step_z;
+        if (last) {
+            return std::nullopt;
         }
+        at = next;
+        start = next_t;
     }
+}
+
+std::optional<SurfaceHit> Heightmap::intersect(const Segment& segment) const {
+    const CastLine line(segment);
+    const auto t =
+        intersect(line.px, line.py, line.pz, line.dx, line.dy, line.dz, 0.0f, line.length);
+    return t ? std::optional(line.at(*t)) : std::nullopt;
 }
 
 bool terrain_blocks_shot(const Heightmap& heightmap, f32 ax, f32 ay, f32 az, f32 bx, f32 by, f32 bz,
                          ShotArc arc) {
     ay += 1.0f;
     by += 0.5f;
-    // One chord: cast from its start, as far as it is long.
-    const auto blocked = [&](const Point& from, const Point& to) {
-        const Point v{to.x - from.x, to.y - from.y, to.z - from.z};
-        const f32 length = std::sqrt(v.x * v.x + v.z * v.z + v.y * v.y);
-        if (length == 0.0f) return false;
-        const f32 inv = 1.0f / length;
-        const auto hit = heightmap.intersect(from.x, from.y, from.z, v.x * inv, v.y * inv,
-                                             v.z * inv, 0.0f, length);
-        return hit && length >= *hit;
+    const auto hit = [&heightmap](const Point& from, const Point& to) {
+        return heightmap.intersect(segment(from.x, from.y, from.z, to.x, to.y, to.z));
     };
     const Point a{ax, ay, az};
     const Point b{bx, by, bz};
-    if (arc == ShotArc::Straight) return blocked(a, b);
+    if (arc == ShotArc::Straight) {
+        const Point v{b.x - a.x, b.y - a.y, b.z - a.z};
+        const auto met = hit(a, b);
+        return met && std::sqrt((v.z * v.z + v.y * v.y) + v.x * v.x) >= met->distance;
+    }
 
     // Four chords; each step adds its share of the half-sine's height.
     constexpr f32 kSteps[] = {0.707f, 0.293f, -0.293f, -0.707f};
@@ -469,7 +467,11 @@ bool terrain_blocks_shot(const Heightmap& heightmap, f32 ax, f32 ay, f32 az, f32
     for (const f32 step : kSteps) {
         current = {current.x + quarter.x, current.y + quarter.y, current.z + quarter.z};
         current.y += step * quarter_length * scale;
-        if (blocked(previous, current)) return true;
+        const Point v{current.x - previous.x, current.y - previous.y, current.z - previous.z};
+        const auto met = hit(previous, current);
+        if (met && std::sqrt((v.x * v.x + v.z * v.z) + v.y * v.y) >= met->distance) {
+            return true;
+        }
         previous = current;
     }
     return false;

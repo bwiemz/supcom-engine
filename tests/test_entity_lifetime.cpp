@@ -767,9 +767,16 @@ TEST_CASE("Unit hot/cold lazy sidecars and pooled Projectiles round-trip through
     // VertEvent
     u_full->set_vert_event("Hover", nullptr);
     // SiloCold
+    {
+        auto launcher = std::make_unique<osc::sim::Weapon>();
+        launcher->counted_projectile = true;
+        launcher->nuke_weapon = true;
+        launcher->max_projectile_storage = 3;
+        u_full->add_weapon(std::move(launcher));
+    }
     u_full->give_nuke_silo_ammo(2);
     u_full->give_tactical_silo_ammo(5);
-    u_full->order_silo_build(true);
+    REQUIRE(u_full->order_silo_build(true));
     // EnhanceCold
     u_full->add_enhancement("LeftArm", "AdvancedCoolingUpgrade");
     // StructureCold
@@ -923,6 +930,7 @@ TEST_CASE("W7-S2 parallel unit prepass, kinematics, and pure manipulators match 
         osc::map::Heightmap hm(256, 256, 1.0f / 128.0f, std::move(heights));
         sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 10.0f, true));
         sim.build_pathfinding_grid();
+        sim.build_spatial_grid();
         sim.add_army("ARMY_1", "ARMY_1");
         sim.add_army("ARMY_2", "ARMY_2");
         sim.set_fog_of_war("none");
@@ -991,7 +999,7 @@ TEST_CASE("W7-S2 parallel unit prepass, kinematics, and pure manipulators match 
             // Pure manipulators: Rotate + Slide + Aim (non-builder-arm).
             auto rot = std::make_unique<osc::sim::RotateManipulator>();
             rot->set_bone_index(3);
-            rot->set_axis('y');
+            rot->set_axis({0, 1, 0});
             rot->set_speed(120.0f);
             rot->set_target_speed(120.0f);
             u->add_manipulator(std::move(rot));
@@ -1077,6 +1085,7 @@ TEST_CASE("Wave 9: deferred Thrust/Slaver/Seabed manipulators and interleaved sh
         osc::map::Heightmap hm(128, 128, 1.0f / 128.0f, std::move(heights));
         sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 10.0f, true));
         sim.build_pathfinding_grid();
+        sim.build_spatial_grid();
         sim.add_army("ARMY_1", "ARMY_1");
         sim.set_fog_of_war("none");
         sim.set_victory_condition("sandbox");
@@ -1111,7 +1120,7 @@ TEST_CASE("Wave 9: deferred Thrust/Slaver/Seabed manipulators and interleaved sh
                 u->set_position({x, 10.0f, z});
                 auto rot = std::make_unique<osc::sim::RotateManipulator>();
                 rot->set_bone_index(1);
-                rot->set_axis('y');
+                rot->set_axis({0, 1, 0});
                 rot->set_speed(90.0f);
                 rot->set_target_speed(90.0f);
                 u->add_manipulator(std::move(rot));
@@ -1219,7 +1228,7 @@ TEST_CASE("The target world's epoch counts every seabed unit posed, on the pool 
                              4.0f + static_cast<osc::f32>(row) * 7.0f});
             auto turn = std::make_unique<osc::sim::RotateManipulator>();
             turn->set_bone_index(0);
-            turn->set_axis('y');
+            turn->set_axis({0, 1, 0});
             turn->set_speed(90.0f);
             turn->set_target_speed(90.0f);
             u->add_manipulator(std::move(turn));

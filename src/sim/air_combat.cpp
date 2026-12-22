@@ -2,6 +2,7 @@
 
 #include "core/dmath.hpp"
 #include "map/terrain.hpp"
+#include "sim/build_placement.hpp"
 #include "sim/flight_math.hpp"
 #include "sim/sim_random.hpp"
 #include "sim/sim_state.hpp"
@@ -121,9 +122,6 @@ AirControlOut compute_air_control(const Unit& unit, const Vector3& force, f32 li
         next.y = floor_here + (lever.y - turned.y);
     }
     const f32 altitude = next.y - floor_here;
-    if (sim) {
-        next = sim->clamp_to_playable(next, unit.army());
-    }
     return {
         {body.velocity.x, 0.0f, body.velocity.z},
         body.impulse,
@@ -154,13 +152,8 @@ bool air_control(Unit& unit, const Vector3& force, f32 lift, f32 damping, const 
 }
 
 Vector3 flat_nose(const Unit& unit) {
-    Vector3 nose = forward_of(unit.pending_orientation());
-    nose.y = 0.0f;
-    const f32 len = std::sqrt(nose.x * nose.x + nose.z * nose.z);
-    if (len > 0.0f) {
-        return {nose.x / len, 0.0f, nose.z / len};
-    }
-    return {osc::dmath::sin(unit.heading()), 0.0f, osc::dmath::cos(unit.heading())};
+    const Vector3 nose = forward_moho(unit.pending_orientation());
+    return normalized_moho({nose.x, 0.0f, nose.z});
 }
 
 /// VecSetLength: `v` scaled to `length`, unless it has none.
@@ -220,10 +213,10 @@ i32 uniform(SimRandom& rng, i32 lo, i32 hi) {
 
 /// Whether `p` is in the playable area, `margin` inside its edge (the whole
 /// map counts when there is none).
-bool in_map(const SimState& sim, const Vector3& p, f32 margin) {
-    if (!sim.has_playable_rect()) return true;
-    return p.x >= sim.playable_x0() + margin && p.x <= sim.playable_x1() - margin &&
-           p.z >= sim.playable_z0() + margin && p.z <= sim.playable_z1() - margin;
+bool in_map(const SimState& sim, const Unit& unit, const Vector3& p, f32 margin) {
+    const ArmyBrain* brain =
+        unit.army() >= 0 ? sim.army_at(static_cast<size_t>(unit.army())) : nullptr;
+    return within_map(sim, p.x, p.z, margin, brain && brain->use_whole_map());
 }
 
 } // namespace
@@ -360,8 +353,8 @@ void fly_run(Unit& unit, const Entity* target, const Vector3& at, SimState& sim,
         in.target_moved = v.x != 0.0f || v.y != 0.0f || v.z != 0.0f;
         in.target_heading = target_unit->heading();
     }
-    in.in_map = in_map(sim, pos, 0.0f);
-    in.in_map_by_5 = in_map(sim, pos, 5.0f);
+    in.in_map = in_map(sim, unit, pos, 0.0f);
+    in.in_map_by_5 = in_map(sim, unit, pos, 5.0f);
     in.tick = sim.tick_count();
     in.max_airspeed = unit.max_airspeed() * unit.speed_mult();
     in.break_off_trigger = r.break_off_trigger * unit.break_off_trigger_mult();
@@ -376,7 +369,7 @@ void fly_run(Unit& unit, const Entity* target, const Vector3& at, SimState& sim,
                                (in.target.z - pos.z) * (in.target.z - pos.z));
     Vector3 want{in.target.x - pos.x, 0.0f, in.target.z - pos.z};
     f32 length = top;
-    bool set_length = true;
+    bool do_set_length = true;
     switch (mode) {
     case M::Combat:
     case M::NormalTurn:
@@ -400,7 +393,7 @@ void fly_run(Unit& unit, const Entity* target, const Vector3& at, SimState& sim,
     case M::Realign: ++st.sustained_turn_ticks; break;
     case M::BreakOff:
         want = {nose.x * top, 0.0f, nose.z * top};
-        set_length = false;
+        do_set_length = false;
         st.sustained_turn_ticks = 0;
         break;
     case M::ReturnToMap:
@@ -423,23 +416,18 @@ void fly_run(Unit& unit, const Entity* target, const Vector3& at, SimState& sim,
                   floor_there
             : (mode == M::Combat ? r.attack_elevation : unit.elevation_target()) + floor_there;
     want.y = altitude - pos.y;
-    if (set_length) {
-        const f32 len = std::sqrt(want.x * want.x + want.y * want.y + want.z * want.z);
-        if (len > 0.0f) {
-            want = {want.x * length / len, want.y * length / len, want.z * length / len};
-        }
+    if (do_set_length) {
+        set_length(want, length);
     }
 
     const f32 want_len = std::sqrt(want.x * want.x + want.y * want.y + want.z * want.z);
-    const Vector3 selected =
-        want_len > 0.0f ? Vector3{want.x / want_len, want.y / want_len, want.z / want_len} : nose;
+    const Vector3 selected = normalized_moho(want);
     const f32 limited = std::min(std::sqrt(want.x * want.x + want.z * want.z), top);
-    f32 thrust = limited;
-    if (static_cast<u8>(mode) <= static_cast<u8>(M::NormalTurn)) {
-        const f32 align = selected.x * nose.x + selected.z * nose.z;
-        thrust *= align > 0.5f ? align : 0.5f;
-    }
-    const Vector3 force{nose.x * thrust, 0.0f, nose.z * thrust};
+    const f32 thrust =
+        static_cast<u8>(mode) <= static_cast<u8>(M::NormalTurn)
+            ? winged_thrust(nose, selected, limited, unit.start_turn_distance(), unit.guarding())
+            : 1.0f;
+    const Vector3 force{nose.x * limited * thrust, 0.0f, nose.z * limited * thrust};
     const f32 elevation = unit.elevation_target();
     const f32 height = pos.y - unit.air_floor(terrain, pos.x, pos.z);
     const f32 lean =
@@ -498,12 +486,18 @@ bool flies_winged_on_guard(const Unit& unit) {
         return false;
     // UNITSTATE_Guarding lasts the guard task's life; an attack it breaks
     // off for is its own order here, at the head of the queue.
-    const auto& queue = unit.command_queue();
-    if (!unit.guarding() || queue.front().type != CommandType::Guard) {
+    if (!unit.guarding()) {
         return false;
     }
-    return !unit.is_building() && !unit.is_repairing() && !unit.has_unit_state("Ferrying") &&
-           !unit.has_unit_state("Attacking");
+    const UnitCommand& head = unit.command_queue().front();
+    const bool helps = head.from_guard && head.type == CommandType::Repair;
+    // The walk to its work is a move task's, which makes it Moving.
+    if (head.type != CommandType::Guard &&
+        !(helps && !(head.approached && unit.navigator().is_moving()))) {
+        return false;
+    }
+    return !unit.is_building() && !unit.is_repairing() && !unit.has_silo_assist() &&
+           !unit.has_unit_state("Ferrying") && !unit.has_unit_state("Attacking");
 }
 
 void fly_winged_to(Unit& unit, const Vector3& goal, SimState& sim, const map::Terrain* terrain,
@@ -531,15 +525,12 @@ bool fly_air_move(Unit& unit, const AirMove& move, SimState* sim, const map::Ter
 
     const Quaternion body = unit.pending_orientation();
     const Vector3 nose = flat_nose(unit);
-    const f32 nx = nose.x;
-    const f32 nz = nose.z;
     const f32 want_len = std::sqrt(want.x * want.x + want.y * want.y + want.z * want.z);
     const f32 start_turn = unit.start_turn_distance();
     Vector3 facing = raw;
     if (dist <= start_turn) {
         const Vector3& f = unit.air_facing();
-        const f32 len = std::sqrt(f.x * f.x + f.y * f.y + f.z * f.z);
-        facing = len > 0.0f ? Vector3{f.x / len, f.y / len, f.z / len} : nose;
+        facing = f.x != 0.0f || f.y != 0.0f || f.z != 0.0f ? normalized_moho(f) : nose;
     }
     Vector3 force{want.x, 0.0f, want.z};
     AirAxes axes;
@@ -550,15 +541,9 @@ bool fly_air_move(Unit& unit, const AirMove& move, SimState* sim, const map::Ter
         const bool guarding = unit.guarding();
         Vector3 selected = facing;
         if (!near || guarding) {
-            selected = want_len > 0.0f
-                           ? Vector3{want.x / want_len, want.y / want_len, want.z / want_len}
-                           : Vector3{};
-            const f32 align = want_len > 0.0f ? (want.x * nx + want.z * nz) / want_len : 0.0f;
-            f32 scale = align > 0.5f ? align : 0.5f;
-            if (guarding && near) {
-                scale = std::min(scale, std::min(limited / start_turn, 0.5f));
-            }
-            force = {nx * limited * scale, 0.0f, nz * limited * scale};
+            selected = normalized_moho(want);
+            const f32 thrust = winged_thrust(nose, selected, limited, start_turn, guarding);
+            force = {nose.x * limited * thrust, 0.0f, nose.z * limited * thrust};
         }
         const f32 elevation = unit.elevation_target();
         const f32 lean =
@@ -785,15 +770,12 @@ void compute_air_move_into(const Unit& unit, const AirMove& move, const Vector3&
 
     const Quaternion body = unit.pending_orientation();
     const Vector3 nose = flat_nose(unit);
-    const f32 nx = nose.x;
-    const f32 nz = nose.z;
     const f32 want_len = std::sqrt(want.x * want.x + want.y * want.y + want.z * want.z);
     const f32 start_turn = unit.start_turn_distance();
     Vector3 facing = raw;
     if (dist <= start_turn) {
         const Vector3& f = eff_air_facing;
-        const f32 len = std::sqrt(f.x * f.x + f.y * f.y + f.z * f.z);
-        facing = len > 0.0f ? Vector3{f.x / len, f.y / len, f.z / len} : nose;
+        facing = f.x != 0.0f || f.y != 0.0f || f.z != 0.0f ? normalized_moho(f) : nose;
     }
     Vector3 force{want.x, 0.0f, want.z};
     AirAxes axes;
@@ -804,15 +786,9 @@ void compute_air_move_into(const Unit& unit, const AirMove& move, const Vector3&
         const bool guarding = unit.guarding();
         Vector3 selected = facing;
         if (!near || guarding) {
-            selected = want_len > 0.0f
-                           ? Vector3{want.x / want_len, want.y / want_len, want.z / want_len}
-                           : Vector3{};
-            const f32 align = want_len > 0.0f ? (want.x * nx + want.z * nz) / want_len : 0.0f;
-            f32 scale = align > 0.5f ? align : 0.5f;
-            if (guarding && near) {
-                scale = std::min(scale, std::min(limited / start_turn, 0.5f));
-            }
-            force = {nx * limited * scale, 0.0f, nz * limited * scale};
+            selected = normalized_moho(want);
+            const f32 thrust = winged_thrust(nose, selected, limited, start_turn, guarding);
+            force = {nose.x * limited * thrust, 0.0f, nose.z * limited * thrust};
         }
         const f32 elevation = unit.elevation_target();
         const f32 lean = unit.has_unit_state(UnitState::MovingDown) && elevation > 0.0f
@@ -937,12 +913,13 @@ bool compute_air_step_prepass(const Unit& unit, const SimState& sim, const map::
         if (wps.empty() || wi >= wps.size()) {
             return false;
         }
-        const Vector3 wp = wps[wi];
+        const Vector3 wp = sim.keep_motion_target(wps[wi], unit.army());
         const bool is_final = (wi == wps.size() - 1);
         const bool speed_through = compute_speed_through_readonly(unit);
         out.snapshot_wp_index = wi;
         out.snapshot_wp_count = wps.size();
-        out.snapshot_goal = wp;
+        out.snapshot_goal = wps[wi];
+        out.snapshot_motion_target = wp;
         out.snapshot_speed_through = nav.speed_through_goal();
         const Vector3* hold = nav.air_hold();
         out.snapshot_air_hold_set = hold != nullptr;
@@ -1107,8 +1084,8 @@ bool compute_air_step_prepass(const Unit& unit, const SimState& sim, const map::
             in.target_moved = v.x != 0.0f || v.y != 0.0f || v.z != 0.0f;
             in.target_heading = out.snapshot_target_heading;
         }
-        in.in_map = in_map(sim, pos, 0.0f);
-        in.in_map_by_5 = in_map(sim, pos, 5.0f);
+        in.in_map = in_map(sim, unit, pos, 0.0f);
+        in.in_map_by_5 = in_map(sim, unit, pos, 5.0f);
         in.tick = sim.tick_count();
         in.max_airspeed = out.snapshot_max_airspeed * out.snapshot_speed_mult;
         in.break_off_trigger = r.break_off_trigger * unit.break_off_trigger_mult();
@@ -1173,23 +1150,17 @@ bool compute_air_step_prepass(const Unit& unit, const SimState& sim, const map::
                       floor_there;
         want.y = altitude - pos.y;
         if (do_set_length) {
-            const f32 len = std::sqrt(want.x * want.x + want.y * want.y + want.z * want.z);
-            if (len > 0.0f) {
-                want = {want.x * length / len, want.y * length / len, want.z * length / len};
-            }
+            set_length(want, length);
         }
 
         const f32 want_len = std::sqrt(want.x * want.x + want.y * want.y + want.z * want.z);
-        const Vector3 selected =
-            want_len > 0.0f ? Vector3{want.x / want_len, want.y / want_len, want.z / want_len}
-                            : nose;
+        const Vector3 selected = normalized_moho(want);
         const f32 limited = std::min(std::sqrt(want.x * want.x + want.z * want.z), top);
-        f32 thrust = limited;
-        if (static_cast<u8>(mode) <= static_cast<u8>(M::NormalTurn)) {
-            const f32 align = selected.x * nose.x + selected.z * nose.z;
-            thrust *= align > 0.5f ? align : 0.5f;
-        }
-        const Vector3 force{nose.x * thrust, 0.0f, nose.z * thrust};
+        const f32 thrust = static_cast<u8>(mode) <= static_cast<u8>(M::NormalTurn)
+                               ? winged_thrust(nose, selected, limited, unit.start_turn_distance(),
+                                               unit.guarding())
+                               : 1.0f;
+        const Vector3 force{nose.x * limited * thrust, 0.0f, nose.z * limited * thrust};
         const f32 elevation = out.snapshot_elevation_target;
         const f32 height = pos.y - unit.air_floor(terrain, pos.x, pos.z);
         const f32 lean = unit.has_unit_state(UnitState::MovingDown) && elevation > 0.0f
@@ -1258,7 +1229,9 @@ bool apply_air_step_prepass(Unit& unit, SimState& sim, const AirStepPrepass& pre
             nav.waypoint_index() != pre.snapshot_wp_index ||
             nav.waypoints().size() != pre.snapshot_wp_count ||
             nav.speed_through_goal() != pre.snapshot_speed_through ||
-            !air_same_v3(nav.waypoints()[pre.snapshot_wp_index], pre.snapshot_goal)) {
+            !air_same_v3(nav.waypoints()[pre.snapshot_wp_index], pre.snapshot_goal) ||
+            !air_same_v3(sim.keep_motion_target(pre.snapshot_goal, unit.army()),
+                         pre.snapshot_motion_target)) {
             return false;
         }
         const Vector3* hold = nav.air_hold();
@@ -1285,9 +1258,12 @@ bool apply_air_step_prepass(Unit& unit, SimState& sim, const AirStepPrepass& pre
         unit.set_current_altitude(pre.next_altitude);
         unit.set_position(pre.next_pos);
         unit.set_current_airspeed(pre.next_airspeed);
-        unit.navigator().apply_air_prepass(pre.snapshot_goal, pre.nav_arrived_final,
+        unit.navigator().apply_air_prepass(pre.snapshot_motion_target, pre.nav_arrived_final,
                                            pre.nav_clear_wps, pre.nav_inc_wp);
         unit.navigator().set_ended(!unit.navigator().busy());
+        if (unit.navigator().ended()) {
+            unit.wake_orders();
+        }
         return true;
     }
 

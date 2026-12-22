@@ -147,6 +147,19 @@ struct World {
         return found;
     }
 
+    void add_blueprint(const char* id, const char* bp) {
+        lua_State* L = state.raw();
+        REQUIRE(state.do_string(std::string("return ") + bp).ok());
+        store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+        lua_pop(L, 1);
+        lua_pushstring(L, "__osc_unit_script_classes");
+        lua_rawget(L, LUA_REGISTRYINDEX);
+        lua_pushstring(L, id);
+        lua_getglobal(L, "Plain");
+        lua_rawset(L, -3);
+        lua_pop(L, 1);
+    }
+
     static void move(Unit& u, f32 x, f32 z) {
         osc::sim::UnitCommand cmd;
         cmd.type = osc::sim::CommandType::Move;
@@ -779,6 +792,112 @@ TEST_CASE("With Moho pathing off, an IssueMove from a Lua thread at tick T first
     CHECK(tank.position().z > 20.5f);
 }
 
+TEST_CASE("With Moho pathing a move given again to its cell the next tick, as its unit steers, "
+          "searches again and sets it off a tick later; given a third time, as it thinks, no later",
+          "[moho_pathing][tick-phases]") {
+    const auto sets_off = [](int times) {
+        World w(true);
+        Unit& tank = *w.make("tank", 20.5f, 20.5f);
+        for (int t = 0; t < 40; ++t) {
+            if (t < times) {
+                World::move(tank, 20.5f, 60.5f);
+            }
+            if (step_of(w, tank) > 0.0f) {
+                return t;
+            }
+        }
+        return -1;
+    };
+    const int once = sets_off(1);
+    REQUIRE(once > 0);
+    CHECK(sets_off(2) == once + 1);
+    CHECK(sets_off(3) == once + 1);
+}
+
+TEST_CASE("With Moho pathing a moving unit given a move to its goal's cell again searches again, "
+          "steering for its own cell, then ahead; an order asking again for its goal carries on",
+          "[moho_pathing]") {
+    const bool order = GENERATE(true, false);
+    INFO((order ? "a move order" : "asked again"));
+    World w(true);
+    Unit& tank = *w.make("tank", 20.5f, 20.5f);
+    World::move(tank, 20.5f, 100.5f);
+    for (int t = 0; t < 20; ++t) {
+        w.sim.tick();
+    }
+    REQUIRE(tank.navigator().is_moving());
+    if (order) {
+        World::move(tank, 20.5f, 100.5f);
+        w.sim.tick();
+    } else {
+        w.sim.tick();
+        const osc::sim::SimContext ctx = w.sim.sim_context();
+        tank.set_path_goal(tank.navigator().goal(), ctx);
+    }
+    const i32 at = cell_z(tank);
+    w.sim.tick();
+    REQUIRE(tank.navigator().waypoint());
+    if (order) {
+        CHECK(tank.navigator().waypoint()->z == static_cast<f32>(at) + 0.5f);
+        w.sim.tick();
+        REQUIRE(tank.navigator().waypoint());
+        CHECK(tank.navigator().waypoint()->z > static_cast<f32>(at) + 2.0f);
+    } else {
+        CHECK(tank.navigator().waypoint()->z > static_cast<f32>(at) + 2.0f);
+    }
+}
+
+TEST_CASE("With Moho pathing a navigator taking a new goal as its unit steers leaves its "
+          "steering's expected meeting as it is",
+          "[moho_pathing]") {
+    const f32 to_x = GENERATE(20.5f, 24.5f);
+    INFO("a move to " << to_x << ", 100.5");
+    World w(true);
+    Unit& tank = *w.make("tank", 20.5f, 20.5f);
+    const Unit& other = *w.make("tank", 100.5f, 100.5f);
+    World::move(tank, 20.5f, 100.5f);
+    for (int t = 0; t < 20; ++t) {
+        w.sim.tick();
+    }
+    REQUIRE(tank.navigator().is_moving());
+    World::move(tank, to_x, 100.5f);
+    w.sim.tick();
+    tank.navigator().set_collision(
+        {other.entity_id(), static_cast<i32>(w.sim.tick_count()) + 50, other.position(), 1});
+    tank.navigator().navigate(tank);
+    CHECK(tank.navigator().collision().type == 1);
+    CHECK(tank.navigator().collision().other == other.entity_id());
+}
+
+TEST_CASE("With Moho pathing an engineer walking up to a guard place it kept to the playable area "
+          "searches again, steering for its own cell, each time its guard sets the place again",
+          "[moho_pathing][guard]") {
+    World w(true);
+    const Unit& ward = *w.make("tank", 120.5f, 60.5f);
+    Unit& eng = *w.make("tank", 10.5f, 60.5f);
+    w.sim.set_playable_rect(0.0f, 0.0f, 64.0f, 128.0f);
+    eng.add_category("ENGINEER");
+    eng.set_max_build_distance(5.0f);
+    osc::sim::UnitCommand guard;
+    guard.type = osc::sim::CommandType::Guard;
+    guard.target_id = ward.entity_id();
+    guard.target_pos = ward.position();
+    eng.push_command(guard, true);
+    int own_cell = 0;
+    for (int t = 0; t < 40; ++t) {
+        const osc::sim::Vector3& pos = eng.position();
+        const i32 at = osc::sim::footprint_rect(eng.footprint(), pos.x, pos.z).x0;
+        w.sim.tick();
+        const osc::sim::Vector3* waypoint = eng.navigator().waypoint();
+        if (t >= 15 && waypoint && waypoint->x == static_cast<f32>(at) + 0.5f) {
+            ++own_cell;
+        }
+    }
+    REQUIRE(eng.navigator().is_moving());
+    REQUIRE(eng.navigator().goal().x == 64.0f);
+    CHECK(own_cell > 0);
+}
+
 TEST_CASE("With Moho pathing a two-point move chain slows for two ticks at the first point without "
           "stopping",
           "[moho_pathing][tick-phases]") {
@@ -1354,51 +1473,172 @@ TEST_CASE("collide_units 4x4 CollisionCells fast path matches collide_units_via_
     }
 }
 
-TEST_CASE("Parallel Steer::par_prepass narrowphase and cached SteerGrid steer_stop match serial "
-          "bit-for-bit",
-          "[moho_pathing]") {
+namespace {
+
+std::vector<u32> checksums(bool with_pool, int ticks, const std::function<void(World&)>& play) {
     struct PoolRestore {
         ~PoolRestore() { osc::WorkerPool::instance().set_enabled(true); }
     } restore;
+    osc::WorkerPool::instance().set_enabled(with_pool);
+    World w(true);
+    w.sim.build_spatial_grid();
+    play(w);
+    std::vector<u32> sums;
+    sums.reserve(static_cast<size_t>(ticks));
+    for (int t = 0; t < ticks; ++t) {
+        w.sim.tick();
+        sums.push_back(w.sim.compute_sync_checksum());
+    }
+    return sums;
+}
 
-    const auto run_crossing = [](bool parallel) -> std::vector<osc::u32> {
-        osc::WorkerPool::instance().set_enabled(parallel);
-        World w(true);
-        // Spawn 140 tanks (>= 64 for Steer::par_prepass narrowphase and >= 128 for steer_stop
-        // SteerGrid sharing) in two opposing 7x10 blocks crossing head-on so preferred, deferred,
-        // resolve_moho, and steer_stop paths all execute densely.
-        std::vector<Unit*> units;
-        units.reserve(140);
-        for (int row = 0; row < 7; ++row) {
-            for (int col = 0; col < 10; ++col) {
-                Unit* a = w.make("tank", 20.5f + static_cast<f32>(col) * 3.0f,
-                                 25.5f + static_cast<f32>(row) * 3.0f);
-                World::move(*a, 90.5f - static_cast<f32>(col) * 3.0f,
-                            85.5f - static_cast<f32>(row) * 3.0f);
-                units.push_back(a);
+void same_with_and_without_the_pool(int ticks, const std::function<void(World&)>& play) {
+    const std::vector<u32> pool = checksums(true, ticks, play);
+    const std::vector<u32> serial = checksums(false, ticks, play);
+    const auto parted = std::mismatch(pool.begin(), pool.end(), serial.begin());
+    INFO("they part at tick " << (parted.first - pool.begin()) + 1);
+    CHECK(parted.first == pool.end());
+}
 
-                Unit* b = w.make("tank", 90.5f - static_cast<f32>(col) * 3.0f,
-                                 85.5f - static_cast<f32>(row) * 3.0f);
-                World::move(*b, 20.5f + static_cast<f32>(col) * 3.0f,
-                            25.5f + static_cast<f32>(row) * 3.0f);
-                units.push_back(b);
+void cross_two_blocks(World& w) {
+    for (int row = 0; row < 7; ++row) {
+        for (int col = 0; col < 10; ++col) {
+            const f32 x = static_cast<f32>(col) * 3.0f;
+            const f32 z = static_cast<f32>(row) * 3.0f;
+            World::move(*w.make("tank", 20.5f + x, 25.5f + z), 90.5f - x, 85.5f - z);
+            World::move(*w.make("tank", 90.5f - x, 85.5f - z), 20.5f + x, 25.5f + z);
+        }
+    }
+}
+
+} // namespace
+
+TEST_CASE("A crowd steers the same with the worker pool and without it",
+          "[moho_pathing][parallel]") {
+    same_with_and_without_the_pool(120, cross_two_blocks);
+}
+
+TEST_CASE("Floating units cross a shore the same with the worker pool and without it",
+          "[moho_pathing][parallel]") {
+    same_with_and_without_the_pool(200, [](World& w) {
+        std::vector<osc::u16> heights(static_cast<size_t>(kMap + 1) * (kMap + 1), 1280);
+        for (size_t z = 0; z <= kMap; ++z) {
+            for (size_t x = 0; x < 64; ++x) {
+                heights[z * (kMap + 1) + x] =
+                    x < 40 ? 0 : static_cast<osc::u16>((x - 40) * 1280 / 24);
             }
         }
-        REQUIRE(w.sim.entity_registry().count() >= 140);
-        std::vector<osc::u32> checksums;
-        checksums.reserve(60);
-        for (int t = 0; t < 60; ++t) {
-            w.sim.tick();
-            checksums.push_back(w.sim.compute_sync_checksum());
+        osc::map::Heightmap hm(kMap, kMap, 1.0f / 128.0f, std::move(heights));
+        w.sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 5.0f, true));
+        NamedFootprint floats = land_class(1, "WaterLand1x1");
+        floats.caps = oc::kLand | oc::kWater;
+        floats.max_water_depth = 1000.0f;
+        w.store.add_footprint_class(floats);
+        w.sim.build_pathfinding_grid();
+        w.add_blueprint("floater",
+                        "{BlueprintId = 'floater', Categories = {'LAND', 'MOBILE'},"
+                        " Defense = {MaxHealth = 100}, SizeX = 0.7, SizeY = 0.5, SizeZ = 0.9,"
+                        " Footprint = {SizeX = 1, SizeZ = 1},"
+                        " Physics = {MotionType = 'RULEUMT_AmphibiousFloating', MaxSpeed = 4,"
+                        "  MaxAcceleration = 4, MaxBrake = 4, TurnRate = 180, TurnRadius = 0}}");
+        for (int i = 0; i < 40; ++i) {
+            const f32 z = 4.5f + static_cast<f32>(i) * 3.0f;
+            World::move(*w.make("floater", i % 2 ? 70.5f : 36.5f, z), i % 2 ? 36.5f : 70.5f, z);
         }
-        return checksums;
-    };
+    });
+}
 
-    const std::vector<osc::u32> par_cs = run_crossing(true);
-    const std::vector<osc::u32> ser_cs = run_crossing(false);
-    REQUIRE(par_cs.size() == ser_cs.size());
-    for (size_t t = 0; t < par_cs.size(); ++t) {
-        INFO("tick " << t);
-        REQUIRE(par_cs[t] == ser_cs[t]);
+TEST_CASE("A spline made ahead for a goal its unit stands on leaves the next the same start",
+          "[moho_pathing][parallel]") {
+    const auto nodes = [](bool ahead) {
+        World w(true);
+        Unit& tank = *w.make("tank", 20.5f, 20.5f);
+        osc::sim::Navigator& nav = tank.navigator();
+        const auto go = [&](const osc::sim::Vector3& to, bool carry_on) {
+            const auto type = osc::sim::path::PathType::Normal;
+            if (ahead) {
+                nav.adopt_spline(nav.compute_spline_readonly(tank, to, type, carry_on));
+            } else {
+                nav.spline_generate(tank, to, type, carry_on);
+            }
+        };
+        go({90.5f, 10.0f, 20.5f}, false);
+        go(tank.position(), false);
+        go({90.5f, 10.0f, 60.5f}, true);
+        std::vector<osc::sim::Vector3> at;
+        for (const osc::sim::path::Node& n : nav.spline().nodes()) {
+            at.push_back(n.position);
+        }
+        return at;
+    };
+    const auto want = nodes(false);
+    const auto got = nodes(true);
+    REQUIRE_FALSE(want.empty());
+    REQUIRE(got.size() == want.size());
+    for (size_t i = 0; i < want.size(); ++i) {
+        CAPTURE(i);
+        CHECK(got[i].x == want[i].x);
+        CHECK(got[i].z == want[i].z);
     }
+}
+
+TEST_CASE("A tank outside the playable area drives from where it stands, not from the area's edge",
+          "[moho_pathing][playable]") {
+    const bool moho = GENERATE(true, false);
+    INFO((moho ? "Moho pathing" : "grid pathing"));
+    World w(moho);
+    w.sim.set_playable_rect(0.0f, 0.0f, 64.0f, 64.0f);
+    Unit& tank = *w.make("tank", 32.5f, 64.5f);
+    World::move(tank, 32.5f, 40.5f);
+    const osc::sim::Vector3 start = tank.position();
+    tick_until([&] { w.sim.tick(); }, "the tank moves", 60,
+               [&] { return tank.position().x != start.x || tank.position().z != start.z; });
+    CHECK(tank.position().z > 64.0f);
+}
+
+TEST_CASE("With Moho pathing off, a held tank outside the playable area brakes where it is",
+          "[moho_pathing][playable]") {
+    World w(false);
+    w.sim.set_playable_rect(0.0f, 0.0f, 64.0f, 64.0f);
+    Unit& tank = *w.make("tank", 32.5f, 60.5f);
+    World::move(tank, 32.5f, 20.5f);
+    for (int t = 0; t < 10; ++t) {
+        w.sim.tick();
+    }
+    REQUIRE(tank.navigator().is_moving());
+    const osc::sim::Vector3 at = tank.position();
+    tank.set_position({at.x, at.y, 70.5f});
+    tank.navigator().hold(5, EntityId());
+    w.sim.tick();
+    CHECK(tank.position().z > 64.0f);
+}
+
+TEST_CASE("With Moho pathing off, tanks pushed apart outside the playable area stay outside it",
+          "[moho_pathing][playable]") {
+    World w(false);
+    w.sim.set_playable_rect(0.0f, 0.0f, 64.0f, 64.0f);
+    Unit& a = *w.make("tank", 32.5f, 64.5f);
+    Unit& b = *w.make("tank", 32.75f, 64.5f);
+    w.sim.tick();
+    REQUIRE(b.position().x - a.position().x > 0.25f);
+    CHECK(a.position().z == 64.5f);
+    CHECK(b.position().z == 64.5f);
+}
+
+TEST_CASE("A unit's motion target is kept to the playable area, or to the map for an army that "
+          "ignores it",
+          "[moho_pathing][playable]") {
+    const bool whole_map = GENERATE(true, false);
+    INFO((whole_map ? "whole map" : "playable area"));
+    World w(true);
+    Unit& tank = *w.make("tank", 20.5f, 30.5f);
+    w.sim.get_army(0)->set_use_whole_map(whole_map);
+    tank.set_motion_target({-5.0f, 10.0f, 300.0f});
+    CHECK(tank.motion_target().x == 0.0f);
+    CHECK(tank.motion_target().z == 128.0f);
+    w.sim.set_playable_rect(8.0f, 8.0f, 64.0f, 64.0f);
+    tank.set_motion_target({-5.0f, 10.0f, 90.0f});
+    CHECK(tank.motion_target().x == (whole_map ? 0.0f : 8.0f));
+    CHECK(tank.motion_target().z == (whole_map ? 90.0f : 64.0f));
+    CHECK(tank.motion_target().y == 10.0f);
 }

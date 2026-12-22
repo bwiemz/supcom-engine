@@ -42,7 +42,7 @@ namespace {
 void economy_tick(osc::sim::ArmyBrain& brain, osc::sim::EntityRegistry& registry, double dt) {
     registry.for_each_unit([&](osc::sim::Entity& e) {
         auto& unit = static_cast<osc::sim::Unit&>(e);
-        unit.bank_reclaim(&brain);
+        unit.award_reclaim(&brain, 1.0f, 1.0f);
         unit.manage_resources(&brain);
     });
     brain.update_economy(registry, dt);
@@ -170,7 +170,7 @@ TEST_CASE("The economy sets the stored, storage and peak storage stats each tick
 TEST_CASE("Economy_Reclaimed totals what reclaim brought in, and nothing else",
           "[army][stats][economy]") {
     const bool mass = GENERATE(true, false);
-    const double rate = GENERATE(0.0, 3.0, 25.0);
+    const osc::f32 take = GENERATE(0.0f, 0.25f, 2.5f);
     const std::string lane = mass ? "Mass" : "Energy";
     osc::sim::EntityRegistry registry;
     osc::sim::ArmyBrain brain;
@@ -180,7 +180,7 @@ TEST_CASE("Economy_Reclaimed totals what reclaim brought in, and nothing else",
     engineer->economy().production_active = true;
     engineer->economy().production_mass = 1.0;
     engineer->economy().production_energy = 20.0;
-    (mass ? engineer->economy().reclaim_mass : engineer->economy().reclaim_energy) = rate;
+    (mass ? engineer->economy().reclaim_mass : engineer->economy().reclaim_energy) = take;
     auto* e = engineer.get();
     registry.register_entity(std::move(engineer));
 
@@ -188,14 +188,14 @@ TEST_CASE("Economy_Reclaimed totals what reclaim brought in, and nothing else",
         brain.bank(5.0, 50.0);
         economy_tick(brain, registry, 0.1);
     }
-    CHECK(brain.get_stat("Economy_Reclaimed_" + lane) == Catch::Approx(rate).margin(1e-9));
+    CHECK(brain.get_stat("Economy_Reclaimed_" + lane) == take * 10.0f);
     CHECK(brain.get_stat(mass ? "Economy_Reclaimed_Energy" : "Economy_Reclaimed_Mass") == 0.0);
 
     e->stop_reclaiming();
     for (int i = 0; i < 10; ++i) {
         economy_tick(brain, registry, 0.1);
     }
-    CHECK(brain.get_stat("Economy_Reclaimed_" + lane) == Catch::Approx(rate).margin(1e-9));
+    CHECK(brain.get_stat("Economy_Reclaimed_" + lane) == take * 10.0f);
 }
 
 TEST_CASE("Economy_Trend is what the units produce less what the army asks, a second",
@@ -290,19 +290,19 @@ TEST_CASE("A reclaimer's own production stays beside its reclaim, and after it",
     acu->set_army(0);
     acu->economy().production_mass = 1.0;
     acu->economy().production_active = true;
-    acu->economy().reclaim_mass = 3.0;
+    acu->economy().reclaim_mass = 0.25f;
     auto* a = acu.get();
     registry.register_entity(std::move(acu));
 
     for (int i = 0; i < 10; ++i) {
         economy_tick(brain, registry, 0.1);
     }
-    CHECK(std::abs(brain.get_stat("Economy_TotalProduced_Mass") - 4.0) < 1e-9);
+    CHECK(std::abs(brain.get_stat("Economy_TotalProduced_Mass") - 3.5) < 1e-9);
 
     a->stop_reclaiming();
     CHECK(a->economy().production_mass == 1.0);
     CHECK(a->economy().production_active);
-    CHECK(a->economy().reclaim_mass == 0.0);
+    CHECK(a->economy().reclaim_mass == 0.0f);
 }
 
 TEST_CASE("A producer with a request produces at its grant, unless it is a natural producer",

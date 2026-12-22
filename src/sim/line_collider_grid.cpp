@@ -265,20 +265,20 @@ void LineColliderGrid::record_collider_changed(const Entity& entity) {
 }
 
 bool LineColliderGrid::delta_affects_segment(f32 min_x, f32 max_x, f32 min_y, f32 max_y, f32 min_z,
-                                             f32 max_z, const std::pair<f32, EntityId>* hits,
-                                             u8 hit_count, EntityId launcher_id, EntityId target_id,
+                                             f32 max_z, const EntityId* hit_ids, u8 hit_count,
+                                             EntityId launcher_id, EntityId target_id,
                                              bool check_entity_collisions) const noexcept {
     if (delta_overflowed_) return true;
     for (EntityId rid : delta_removed_) {
         if (rid == launcher_id || rid == target_id) return true;
         for (u8 i = 0; i < hit_count; ++i) {
-            if (hits[i].second == rid) return true;
+            if (hit_ids[i] == rid) return true;
         }
     }
     for (const DeltaBox& d : delta_added_or_moved_) {
         if (d.id == launcher_id || d.id == target_id) return true;
         for (u8 i = 0; i < hit_count; ++i) {
-            if (hits[i].second == d.id) return true;
+            if (hit_ids[i] == d.id) return true;
         }
         if (check_entity_collisions && !(d.max_x < min_x || d.min_x > max_x || d.max_y < min_y ||
                                          d.min_y > max_y || d.max_z < min_z || d.min_z > max_z)) {

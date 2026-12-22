@@ -16,6 +16,7 @@ add_executable(osc_tests
     test_mod_check.cpp
     test_script_orders.cpp
     test_silo_blocks.cpp
+    test_silo_stages.cpp
     test_blueprint_categories.cpp
     test_category_expr.cpp
     test_scm_bones.cpp
@@ -114,6 +115,7 @@ add_executable(osc_tests
     test_external_factory.cpp
     test_factory_move.cpp
     test_order_switch.cpp
+    test_killed_builder.cpp
     test_damage_callbacks.cpp
     test_profiler_self_time.cpp
     test_game_state_setup_ui.cpp

@@ -2,16 +2,42 @@
 #include "sim/anim_cache.hpp"
 #include "sim/army_brain.hpp"
 #include "sim/bone_data.hpp"
+#include "sim/flight_math.hpp"
 #include "sim/projectile.hpp"
 #include "sim/sca_parser.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 
 namespace osc::sim {
+
+namespace {
+
+/// Moho's NormalizeAngleSignedRadians: the CRT's fmod maps a zero to +0.
+f32 signed_angle_moho(f64 a) {
+    constexpr f32 kPiF = 3.1415927f;
+    constexpr f32 kTwoPiF = 6.2831855f;
+    const f64 r = a == 0.0 ? 0.0 : std::fmod(a, static_cast<f64>(kTwoPiF));
+    const f32 wrapped = static_cast<f32>(r);
+    if (r < -kPiF) {
+        return wrapped + kTwoPiF;
+    }
+    if (wrapped > kPiF) {
+        return wrapped - kTwoPiF;
+    }
+    return wrapped;
+}
+
+constexpr f32 kDegreesToRadians = 0.017453292f;
+constexpr f32 kDegreesPerSecondToRadiansPerTick = 0.0017453292f;
+constexpr f32 kDegreesPerSecondSquaredToRadiansPerTick = 0.00017453294f;
+constexpr f32 kSlideRate = 0.1f;
+
+} // namespace
 
 // ---------------------------------------------------------------------------
 // Manipulator
@@ -78,86 +104,92 @@ void Manipulator::mark_destroyed() {
 // RotateManipulator
 // ---------------------------------------------------------------------------
 
-void RotateManipulator::set_axis(char a) {
-    if (axis_ != a) {
+void RotateManipulator::set_axis(const Vector3& a) {
+    if (axis_.x != a.x || axis_.y != a.y || axis_.z != a.z) {
         if (owner_ && !owner_->in_manipulator_tick()) owner_->ensure_pose();
         axis_ = a;
         mark_owner_pose_dirty();
     }
 }
 
-void RotateManipulator::set_current_angle(f32 angle) {
+void RotateManipulator::set_current_angle(f32 degrees) {
+    const f32 angle = degrees * kDegreesToRadians;
     if (current_angle_ != angle) {
-        if (owner_ && !owner_->in_manipulator_tick()) owner_->ensure_pose();
+        if (owner_ && !owner_->in_manipulator_tick()) {
+            owner_->ensure_pose();
+        }
         current_angle_ = angle;
         mark_owner_pose_dirty();
     }
 }
 
-void RotateManipulator::set_goal(f32 angle) {
-    goal_angle_ = angle;
+f32 RotateManipulator::current_angle() const {
+    return current_angle_ * 57.29578f;
+}
+
+void RotateManipulator::set_goal(f32 degrees) {
+    goal_angle_ = degrees * kDegreesToRadians;
     has_goal_ = true;
+    signaled_ = goal_angle_ == current_angle_;
 }
 
 void RotateManipulator::clear_goal() {
     has_goal_ = false;
 }
 
-void RotateManipulator::tick(f32 dt) {
+void RotateManipulator::set_speed(f32 degrees_per_second) {
+    speed_ = degrees_per_second * kDegreesPerSecondToRadiansPerTick;
+}
+
+void RotateManipulator::set_target_speed(f32 degrees_per_second) {
+    target_speed_ = degrees_per_second * kDegreesPerSecondToRadiansPerTick;
+    signaled_ = speed_ == target_speed_;
+}
+
+void RotateManipulator::set_accel(f32 degrees_per_second_squared) {
+    accel_ = degrees_per_second_squared * kDegreesPerSecondSquaredToRadiansPerTick;
+}
+
+// Moho's CRotateManipulator::ManipulatorUpdate
+void RotateManipulator::tick(f32 /*dt*/) {
     const f32 prev_angle = current_angle_;
-    if (has_goal_) {
-        // Goal mode: move current_angle toward goal_angle at speed_ deg/s
-        // using shortest-arc rotation
-        if (speed_ <= 0) return;
-        f32 diff = goal_angle_ - current_angle_;
-        // Normalize to [-180, 180] for shortest arc
-        while (diff > 180.0f)  diff -= 360.0f;
-        while (diff < -180.0f) diff += 360.0f;
-        if (std::abs(diff) < 0.01f) {
-            current_angle_ = goal_angle_;
+    f32 speed = speed_;
+    f32 angle = current_angle_;
+    bool signal = false;
+    if (spin_down_ && accel_ != 0.0f) {
+        const f32 slow = target_speed_ * 0.2f;
+        if (speed > slow) {
+            speed = accel_ > std::fabs(speed) ? slow : std::copysign(accel_, -speed) + speed;
+            angle = signed_angle_moho(angle + speed);
+        } else if (std::fabs(angle) <= slow) {
+            angle *= 0.5f;
+            speed = 0.0f;
+            signal = true;
         } else {
-            f32 step = speed_ * dt;
-            if (std::abs(diff) <= step) {
-                current_angle_ = goal_angle_;
-            } else {
-                current_angle_ += (diff > 0 ? step : -step);
-            }
+            angle = signed_angle_moho(angle + slow);
+        }
+    } else if (has_goal_) {
+        const f32 delta = signed_angle_moho(goal_angle_ - angle);
+        if (speed >= std::fabs(delta)) {
+            angle = goal_angle_;
+            signal = true;
+        } else {
+            angle = std::copysign(speed, delta) + angle;
         }
     } else {
-        // Continuous mode: accelerate current_speed toward target_speed
-        if (accel_ > 0 && current_speed_ != target_speed_) {
-            f32 diff = target_speed_ - current_speed_;
-            f32 step = accel_ * dt;
-            if (std::abs(diff) <= step) {
-                current_speed_ = target_speed_;
-            } else {
-                current_speed_ += (diff > 0 ? step : -step);
-            }
-        } else if (accel_ <= 0) {
-            // No acceleration — snap to target speed
-            current_speed_ = target_speed_;
+        if (accel_ != 0.0f && speed != target_speed_) {
+            const f32 diff = target_speed_ - speed;
+            speed = accel_ > std::fabs(diff) ? target_speed_ : std::copysign(accel_, diff) + speed;
         }
-        // Advance angle by current speed
-        current_angle_ += current_speed_ * dt;
-        // Keep angle in reasonable range to avoid float overflow
-        if (current_angle_ > 36000.0f || current_angle_ < -36000.0f) {
-            current_angle_ = std::fmod(current_angle_, 360.0f);
-        }
+        signal = target_speed_ == speed;
+        angle = signed_angle_moho(angle + speed);
     }
+    speed_ = speed;
+    current_angle_ = angle;
+    signaled_ = signal;
     if (current_angle_ != prev_angle) {
         mark_owner_pose_dirty();
     }
-}
-
-bool RotateManipulator::is_at_goal() const {
-    if (has_goal_) {
-        return std::abs(current_angle_ - goal_angle_) < 0.01f;
-    }
-    // Continuous mode: at goal when target_speed is 0 and we've stopped
-    if (spin_down_ && target_speed_ == 0 && std::abs(current_speed_) < 0.01f) {
-        return true;
-    }
-    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -293,9 +325,9 @@ void AnimManipulator::tick(f32 dt) {
     const f32 prev_time = time_;
     const f32 prev_blend = blend_remaining_;
     if (sca_data_) {
-        f32 rate = directional_ && owner() && owner()->ground_speed() < 0 ? -rate_ : rate_;
+        f32 rate = directional_ && owner() && owner()->moves_backward() ? -rate_ : rate_;
         if (motion_scaled_ && owner()) {
-            rate *= owner()->anim_motion_scale(dt);
+            rate *= owner()->anim_motion_scale();
         }
         time_ += rate * dt;
         time_ = looping_ ? wrap_time(time_, duration_) : clamp_time(time_, duration_);
@@ -429,51 +461,75 @@ void SlideManipulator::set_goal(f32 x, f32 y, f32 z) {
     if (!world_units_ && owner_ && owner_->bone_data()) {
         goal_ = vec3_scaled(goal_, owner_->bone_data()->model_scale);
     }
+    signaled_ = std::bit_cast<u32>(goal_.x) == std::bit_cast<u32>(current_.x) &&
+                std::bit_cast<u32>(goal_.y) == std::bit_cast<u32>(current_.y) &&
+                std::bit_cast<u32>(goal_.z) == std::bit_cast<u32>(current_.z);
 }
 
 void SlideManipulator::set_speed(f32 speed) {
-    speed_ = speed;
+    if (!(speed > 0.0f)) {
+        speed_ = -1.0f;
+        current_speed_ = 0.0f;
+        return;
+    }
+    speed_ = speed * kSlideRate;
     if (!world_units_ && owner_ && owner_->bone_data()) {
-        speed_ = owner_->bone_data()->model_scale * speed;
+        speed_ = owner_->bone_data()->model_scale * speed_;
     }
 }
 
-void SlideManipulator::tick(f32 dt) {
-    const Vector3 prev = current_;
-    // Moho's slider at a negative speed is at its goal at once (retail's
-    // build effects SetSpeed(-1), then WaitFor it)
-    if (speed_ < 0) {
-        current_ = goal_;
-    } else if (speed_ > 0) {
-        f32 dx = goal_.x - current_.x;
-        f32 dy = goal_.y - current_.y;
-        f32 dz = goal_.z - current_.z;
-        f32 dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+void SlideManipulator::set_acceleration(f32 acceleration) {
+    acceleration_ = (acceleration > 0.0f ? acceleration : 0.0f) * kSlideRate;
+}
 
-        if (dist < 0.001f) {
-            current_ = goal_;
+void SlideManipulator::set_deceleration(f32 deceleration) {
+    deceleration_ = (deceleration > 0.0f ? deceleration : 0.0f) * kSlideRate;
+}
+
+bool SlideManipulator::decelerates() const {
+    const f32 dx = goal_.x - current_.x;
+    const f32 dy = goal_.y - current_.y;
+    const f32 dz = goal_.z - current_.z;
+    const f32 remaining = std::sqrt((dx * dx + dz * dz) + dy * dy);
+    const f32 rate = deceleration_ * 10.0f;
+    const f32 speed = current_speed_ * 10.0f;
+    const f32 braking = rate > 0.0f ? (speed * speed) / (rate * 2.0f) : 0.0f;
+    return braking > remaining;
+}
+
+// Moho's CSlideManipulator::ManipulatorUpdate
+void SlideManipulator::tick(f32 /*dt*/) {
+    const Vector3 prev = current_;
+    const auto capped = [max = speed_](f32 speed) {
+        const f32 below = max > speed ? speed : max;
+        return 0.0f > below ? 0.0f : below;
+    };
+    f32 speed = current_speed_;
+    if (speed_ > 0.0f) {
+        if (deceleration_ > 0.0f && decelerates()) {
+            speed = capped(current_speed_ - deceleration_ * kSlideRate);
+        } else if (acceleration_ > 0.0f) {
+            speed = capped(acceleration_ * kSlideRate + current_speed_);
         } else {
-            f32 step = speed_ * dt;
-            if (step >= dist) {
-                current_ = goal_;
-            } else {
-                f32 ratio = step / dist;
-                current_.x += dx * ratio;
-                current_.y += dy * ratio;
-                current_.z += dz * ratio;
-            }
+            speed = speed_;
         }
+    }
+    Vector3 step{goal_.x - current_.x, goal_.y - current_.y, goal_.z - current_.z};
+    const f32 length_sq = step.x * step.x + step.y * step.y + step.z * step.z;
+    if (speed_ > 0.0f && !(speed * speed >= length_sq)) {
+        const f32 scale = speed / std::sqrt(length_sq);
+        current_ = {current_.x + step.x * scale, current_.y + step.y * scale,
+                    current_.z + step.z * scale};
+        current_speed_ = speed;
+        signaled_ = false;
+    } else {
+        current_ = goal_;
+        current_speed_ = 0.0f;
+        signaled_ = true;
     }
     if (current_.x != prev.x || current_.y != prev.y || current_.z != prev.z) {
         mark_owner_pose_dirty();
     }
-}
-
-bool SlideManipulator::is_at_goal() const {
-    f32 dx = goal_.x - current_.x;
-    f32 dy = goal_.y - current_.y;
-    f32 dz = goal_.z - current_.z;
-    return (dx * dx + dy * dy + dz * dz) < 0.001f * 0.001f;
 }
 
 // ---------------------------------------------------------------------------
@@ -496,43 +552,10 @@ Vector3 sub(const Vector3& a, const Vector3& b) {
     return {a.x - b.x, a.y - b.y, a.z - b.z};
 }
 
-/// Move `value` toward `goal` by at most `step`.
-f32 approach(f32 value, f32 goal, f32 step) {
-    if (goal > value) return std::min(goal, value + step);
-    return std::max(goal, value - step);
-}
-
-/// A bone's rest frame in world space: its parent as currently posed,
-/// composed with the bone's own bind transform (so without its own delta).
-BonePose rest_frame_world(const Unit& unit, i32 bone) {
-    const BoneInfo& info = unit.bone_data()->bones[static_cast<size_t>(bone)];
-    BonePose parent;
-    if (info.parent_index >= 0) parent = unit.bone_pose(info.parent_index);
-    const Quaternion model_rot = quat_multiply(parent.rotation, info.local_rotation);
-    const f32 s = unit.bone_data()->model_scale;
-    const Vector3 offset = quat_rotate(parent.rotation, vec3_scaled(info.local_position, s));
-    const Vector3 model_pos{parent.position.x + offset.x, parent.position.y + offset.y,
-                            parent.position.z + offset.z};
-    const Vector3 world = quat_rotate(unit.pending_orientation(), model_pos);
-    const Vector3& at = unit.pending_position();
-    return {{at.x + world.x, at.y + world.y, at.z + world.z},
-            quat_multiply(unit.pending_orientation(), model_rot)};
-}
-
-bool descends_from(const BoneData& bd, i32 bone, i32 ancestor) {
-    for (i32 b = bd.bones[static_cast<size_t>(bone)].parent_index; b >= 0;
-         b = bd.bones[static_cast<size_t>(b)].parent_index) {
-        if (b == ancestor) {
-            return true;
-        }
-    }
-    return false;
-}
-
 } // namespace
 
 void RotateManipulator::apply_pose(PoseLocals& pose) {
-    pose.rotate(bone_index_, quat_axis_angle(axis_, current_angle_ * kDegToRad));
+    pose.rotate(bone_index_, quat_euler_roll(axis_, current_angle_));
 }
 
 void SlideManipulator::apply_pose(PoseLocals& pose) {
@@ -575,7 +598,7 @@ Vector3 normalized_or_zero(const Vector3& v) {
     return {v.x / len, v.y / len, v.z / len};
 }
 
-Quaternion shortest_arc(const Vector3& from, const Vector3& to) {
+Quaternion unit_arc(const Vector3& from, const Vector3& to) {
     const Vector3 half = normalized_or_zero({from.x + to.x, from.y + to.y, from.z + to.z});
     const f32 w = from.x * half.x + from.y * half.y + from.z * half.z;
     if (w == 0.0f) {
@@ -631,7 +654,7 @@ Quaternion bone_model_rotation(const PoseLocals& pose, const BoneData& bd, i32 b
 void ThrustManipulator::set_rest(const Vector3& rest) {
     if (owner_ && !owner_->in_manipulator_tick()) owner_->ensure_pose();
     rest_ = rest;
-    orientation_ = shortest_arc(rest_, {0.0f, 1.0f, 0.0f});
+    orientation_ = unit_arc(rest_, {0.0f, 1.0f, 0.0f});
     mark_owner_pose_dirty();
 }
 
@@ -665,7 +688,7 @@ Quaternion ThrustManipulator::turn_toward(const Vector3& local_force) {
     const Vector3 capped{std::min(cap_max_.x, std::max(cap_min_.x, local_force.x)),
                          std::min(cap_max_.y, std::max(cap_min_.y, local_force.y)),
                          std::min(cap_max_.z, std::max(cap_min_.z, local_force.z))};
-    turn_at_most(orientation_, shortest_arc(rest_, normalized_or_zero(capped)), turn_speed_);
+    turn_at_most(orientation_, unit_arc(rest_, normalized_or_zero(capped)), turn_speed_);
     return orientation_;
 }
 
@@ -744,6 +767,12 @@ void AimManipulator::set_firing_arc(f32 yaw_min, f32 yaw_max, f32 yaw_speed, f32
     pitch_min_ = pitch_min * kDegToRad;
     pitch_max_ = pitch_max * kDegToRad;
     pitch_speed_ = pitch_speed * kDegToRad;
+    settled_ = false;
+}
+
+void AimManipulator::set_aim_heading_offset(f32 degrees) {
+    aim_heading_offset_ = degrees * kDegToRad;
+    settled_ = false;
 }
 
 void AimManipulator::set_heading_pitch(f32 h, f32 p) {
@@ -756,6 +785,7 @@ void AimManipulator::set_heading_pitch(f32 h, f32 p) {
         if (owner_ && !owner_->in_manipulator_tick()) owner_->ensure_pose();
         heading_ = next_h;
         pitch_ = next_p;
+        settled_ = false;
         mark_owner_pose_dirty();
     }
 }
@@ -764,6 +794,7 @@ void AimManipulator::set_yaw_bone(i32 b) {
     if (yaw_bone_ != b) {
         if (owner_ && !owner_->in_manipulator_tick()) owner_->ensure_pose();
         yaw_bone_ = b;
+        settled_ = false;
         if (owner_) owner_->rebuild_manipulator_flags();
         mark_owner_pose_dirty();
     }
@@ -773,6 +804,7 @@ void AimManipulator::set_pitch_bone(i32 b) {
     if (pitch_bone_ != b) {
         if (owner_ && !owner_->in_manipulator_tick()) owner_->ensure_pose();
         pitch_bone_ = b;
+        settled_ = false;
         if (owner_) owner_->rebuild_manipulator_flags();
         mark_owner_pose_dirty();
     }
@@ -821,7 +853,8 @@ i32 AimManipulator::hold_ticks(const Unit& unit) const {
     return 1;
 }
 
-void AimManipulator::tick(f32 dt) {
+void AimManipulator::tick(f32 /*dt*/) {
+    turns_in_pose_ = false;
     const Unit* unit = owner_;
     if (builder_arm_) {
         if (!unit || !unit->bone_data()) {
@@ -829,110 +862,52 @@ void AimManipulator::tick(f32 dt) {
         }
         return;
     }
-    const bool bones = unit && unit->bone_data() && unit->bone_data()->is_valid(yaw_bone_);
-    const bool pitches = bones && unit->bone_data()->is_valid(pitch_bone_);
-    const bool full_circle = yaw_max_ - yaw_min_ >= 2.0f * kPi - 1e-4f;
-
+    if (unit && unit->is_being_built()) {
+        return;
+    }
     // Disabled (run only for AimsStraightOnDisable), it takes no target
     const bool tracks = has_target_ && enabled();
 
     // No bones to turn: nothing to wait for.
-    if (!bones) {
+    const BoneData* bd = unit ? unit->bone_data() : nullptr;
+    if (!bd || (!bd->is_valid(yaw_bone_) && !bd->is_valid(pitch_bone_))) {
         on_target_ = tracks;
         tracking_ = false;
         return;
     }
-    if (tracks && unsolved_) {
+    const bool still = unit->is_stunned() || unit->is_dying();
+    if (tracks && !still && !target_gone_) {
         reset_ticks_ = hold_ticks(*unit);
-        on_target_ = false;
+        settled_ = false;
+        if (has_direction(aim_direction(*unit))) {
+            turns_in_pose_ = true;
+            mark_owner_pose_dirty();
+            return;
+        }
+    }
+    on_target_ = false;
+    const bool led = pitch_led_;
+    if (still || tracks || reset_ticks_ > 0) {
+        if (!still && !tracks) {
+            --reset_ticks_;
+        }
+        if (led) {
+            pitch_led_ = false;
+            settled_ = false;
+            mark_owner_pose_dirty();
+        }
         return;
     }
-
-    f32 want_heading = 0;
-    f32 want_pitch = 0;
-    bool reachable = true;
-    if (tracks) {
-        reset_ticks_ = hold_ticks(*unit);
-        // The target in the yaw bone's rest frame: heading about its Y axis
-        // from its forward (+Z); pitch from the pitch bone, once turned.
-        const BonePose yaw = rest_frame_world(*unit, yaw_bone_);
-        const Quaternion to_local = quat_conjugate(yaw.rotation);
-        const Vector3& reference = yaw.position;
-        const auto elevated = [&](const Vector3& d) {
-            const f32 flat = std::sqrt(d.x * d.x + d.z * d.z);
-            if (!elevation_ || flat <= 0.0f) {
-                return d;
-            }
-            const f32 across = osc::dmath::cos(*elevation_) / flat;
-            return Vector3{d.x * across, osc::dmath::sin(*elevation_), d.z * across};
-        };
-        const Vector3 v = quat_rotate(to_local, elevated(sub(target_, reference)));
-        want_heading = osc::dmath::atan2(v.x, v.z);
-        const Vector3 from = pitches ? unit->bone_world_position(pitch_bone_) : yaw.position;
-        // Moho's CAimManipulator::CheckTracking: the pitch in the pitch bone's
-        // frame as the animation left it.
-        Quaternion barrel{};
-        if (pitches && descends_from(*unit->bone_data(), pitch_bone_, yaw_bone_)) {
-            const Quaternion yaw_posed = unit->bone_pose(yaw_bone_).rotation;
-            const Quaternion pitch_posed = unit->bone_pose(pitch_bone_).rotation;
-            barrel = quat_multiply(quat_multiply(quat_conjugate(yaw_posed), pitch_posed),
-                                   quat_axis_angle('x', pitch_));
-        }
-        const Vector3 w =
-            quat_rotate(quat_conjugate(barrel),
-                        quat_rotate(quat_axis_angle('y', -want_heading),
-                                    quat_rotate(to_local, elevated(sub(target_, from)))));
-        want_pitch = osc::dmath::atan2(w.y, std::sqrt(w.x * w.x + w.z * w.z));
-        if (!full_circle) {
-            // Measured about the arc's centre, so an arc across +-180 deg
-            // (a rear turret) still contains the headings it should.
-            const f32 centre = 0.5f * (yaw_min_ + yaw_max_);
-            want_heading = centre + wrap_angle(want_heading - centre);
-            reachable = want_heading >= yaw_min_ && want_heading <= yaw_max_;
-            want_heading = std::clamp(want_heading, yaw_min_, yaw_max_);
-        }
-        if (pitches) {
-            // YawOnlyOnTarget: the pitch is no part of being on target (Moho's
-            // CAimManipulator::CheckTracking skips the pitch lane's test).
-            if (!yaw_only_on_target_)
-                reachable = reachable && want_pitch >= pitch_min_ && want_pitch <= pitch_max_;
-            want_pitch = std::clamp(want_pitch, pitch_min_, pitch_max_);
-        }
-    } else {
-        // Hold the pose for the reset time, then return to rest.
-        on_target_ = false;
-        if (reset_ticks_ > 0) {
-            --reset_ticks_;
-            return;
-        }
-        want_heading = full_circle ? 0.0f : std::clamp(0.0f, yaw_min_, yaw_max_);
-        want_pitch = std::clamp(0.0f, pitch_min_, pitch_max_);
-        if (heading_ == want_heading && (!pitches || pitch_ == want_pitch)) {
-            return;
-        }
+    if (settled_) {
+        return;
     }
-
-    const f32 prev_h = heading_;
-    const f32 prev_p = pitch_;
-    const f32 heading_left =
-        full_circle ? wrap_angle(want_heading - heading_) : want_heading - heading_;
-    if (full_circle) {
-        heading_ = wrap_angle(heading_ + approach(0.0f, heading_left, yaw_speed_ * dt));
-    } else {
-        heading_ = approach(heading_, want_heading, yaw_speed_ * dt);
-    }
-    if (pitches) {
-        pitch_ = approach(pitch_, want_pitch, pitch_speed_ * dt);
-    }
-    if (heading_ != prev_h || pitch_ != prev_p) {
+    const f32 heading = heading_;
+    const f32 pitch = pitch_;
+    track({0.0f, 0.0f, 1.0f}, true, nullptr, 1.0f);
+    settled_ = heading_ == heading && pitch_ == pitch && pitch_led_ == led;
+    if (!settled_) {
         mark_owner_pose_dirty();
     }
-
-    if (!tracks) return;
-    const f32 heading_error =
-        std::fabs(full_circle ? wrap_angle(want_heading - heading_) : want_heading - heading_);
-    const f32 pitch_error = pitches && !yaw_only_on_target_ ? std::fabs(want_pitch - pitch_) : 0.0f;
-    on_target_ = reachable && heading_error <= tolerance_ && pitch_error <= tolerance_;
 }
 
 void AimManipulator::apply_pose(PoseLocals& pose) {
@@ -940,32 +915,16 @@ void AimManipulator::apply_pose(PoseLocals& pose) {
         track_build_aim(pose);
         return;
     }
-    if (yaw_bone_ < 0) return;
-    pose.rotate(yaw_bone_, quat_axis_angle('y', heading_));
-    // Pitch turns the barrel's forward (+Z) up: about local X, negated. On
-    // a single-bone turret it follows the yaw on the same bone.
-    if (pitch_bone_ >= 0) pose.rotate(pitch_bone_, quat_axis_angle('x', -pitch_));
+    if (turns_in_pose_) {
+        turns_in_pose_ = false;
+        on_target_ = track(aim_direction(*owner_), false, &pose, 1.0f);
+        return;
+    }
+    turn_bones(pose, !pitch_led_);
+    turn_bones(pose, pitch_led_);
 }
 
 namespace {
-
-constexpr u32 kOffTarget = 1;
-constexpr u32 kHeadingMoves = 2;
-
-/// Moho's NormalizeAngleSignedRadians: the CRT's fmod maps a zero to +0.
-f32 signed_angle_moho(f64 a) {
-    constexpr f32 kPiF = 3.1415927f;
-    constexpr f32 kTwoPiF = 6.2831855f;
-    const f64 r = a == 0.0 ? 0.0 : std::fmod(a, static_cast<f64>(kTwoPiF));
-    const f32 wrapped = static_cast<f32>(r);
-    if (r < -kPiF) {
-        return wrapped + kTwoPiF;
-    }
-    if (wrapped > kPiF) {
-        return wrapped - kTwoPiF;
-    }
-    return wrapped;
-}
 
 /// Moho's COORDS_Pitch(Vector3): the arc cosine by its fast polynomial, less pi/2.
 f32 coords_pitch(const Vector3& v) {
@@ -976,19 +935,26 @@ f32 coords_pitch(const Vector3& v) {
     return root * poly - 1.5707964f;
 }
 
-/// A bone's composite turn in the pose being built, composed as VTransform::Compose.
-Quaternion composite_turn(const Unit& unit, const PoseLocals& pose, i32 bone) {
+/// A bone's composite turn, composed as VTransform::Compose, in the pose being built
+/// (`pose`), or with no manipulator's turn.
+Quaternion composite_turn(const Unit& unit, const PoseLocals* pose, i32 bone) {
     const auto i = static_cast<size_t>(bone);
-    const i32 parent = unit.bone_data()->bones[i].parent_index;
-    const bool model = i < pose.model_space.size() && pose.model_space[i] != 0;
+    const BoneInfo& info = unit.bone_data()->bones[i];
+    const i32 parent = info.parent_index;
+    const bool model = pose && i < pose->model_space.size() && pose->model_space[i] != 0;
     const Quaternion up = model || parent < 0 || static_cast<size_t>(parent) >= i
                               ? unit.pending_orientation()
                               : composite_turn(unit, pose, parent);
-    return compose_moho({{}, pose.local[i].rotation}, {{}, up}).rotation;
+    return compose_moho({{}, pose ? pose->local[i].rotation : info.local_rotation}, {{}, up})
+        .rotation;
+}
+
+Vector3 turned_back(const Quaternion& turn, const Vector3& dir) {
+    return mult_quad_vec({-turn.x, -turn.y, -turn.z, turn.w}, dir);
 }
 
 void turn_bone(PoseLocals& pose, i32 bone, const Quaternion& q) {
-    if (q.x == 0 && q.y == 0 && q.z == 0 && q.w == 1) {
+    if (!pose.valid(bone) || (q.x == 0 && q.y == 0 && q.z == 0 && q.w == 1)) {
         return;
     }
     auto& b = pose.local[static_cast<size_t>(bone)];
@@ -996,29 +962,35 @@ void turn_bone(PoseLocals& pose, i32 bone, const Quaternion& q) {
     pose.changed = true;
 }
 
+/// A weapon's controller turns by more than this a tick, or it isn't tracking.
+constexpr f32 kTurns = 0.001f;
+
+/// CAimManipulator's mUnknownBoolE1.
+bool rests_on_end(const BoneData& bd, i32 bone) {
+    if (!bd.is_valid(bone)) {
+        return false;
+    }
+    const Quaternion& q = bd.bones[static_cast<size_t>(bone)].local_rotation;
+    return std::fabs((q.z * q.y - q.x * q.w) * 2.0f) > 0.70700002f;
+}
+
 } // namespace
 
-u32 AimManipulator::track_lane(PoseLocals& pose, const Vector3& dir, bool heading, bool world,
-                               f32 slew_scale) {
-    Vector3 t = dir;
-    if (!world) {
-        const Quaternion o = composite_turn(*owner_, pose, heading ? yaw_bone_ : pitch_bone_);
-        t = mult_quad_vec({-o.x, -o.y, -o.z, o.w}, dir);
-    }
+AimManipulator::Lane AimManipulator::lane(const Vector3& dir, bool heading, f32 slew_scale) const {
     const f32 lo = heading ? yaw_min_ : pitch_min_;
     const f32 hi = heading ? yaw_max_ : pitch_max_;
     const f32 centre = signed_angle_moho(static_cast<f32>((static_cast<f64>(lo) + hi) * 0.5));
     const f32 half_arc = static_cast<f32>(std::fabs(static_cast<f64>(hi) - lo) * 0.5);
     f32 desired;
     if (heading) {
-        desired = osc::dmath::atan2(t.x, t.z);
+        desired = osc::dmath::atan2(dir.x, dir.z) + aim_heading_offset_;
     } else {
         const f32 half = centre * 0.5f;
         const Vector3 p =
-            mult_quad_vec({osc::dmath::sin(half), 0.0f, 0.0f, osc::dmath::cos(half)}, t);
+            mult_quad_vec({osc::dmath::sin(half), 0.0f, 0.0f, osc::dmath::cos(half)}, dir);
         desired = centre - coords_pitch(p);
     }
-    f32& angle = heading ? heading_ : pitch_;
+    const f32 angle = heading ? heading_ : pitch_;
     f32 step;
     if (!(half_arc >= 3.1405928f)) {
         f32 c = signed_angle_moho(desired - centre);
@@ -1036,61 +1008,99 @@ u32 AimManipulator::track_lane(PoseLocals& pose, const Vector3& dir, bool headin
     if (std::fabs(step) > slew) {
         step = std::copysign(slew, step);
     }
-    angle = signed_angle_moho(step + angle);
-    u32 bits = 0;
-    if (heading) {
-        if (std::fabs(step) > 9.99999975e-06f) {
-            bits |= kHeadingMoves;
+    return {desired, step, signed_angle_moho(step + angle)};
+}
+
+bool AimManipulator::track(const Vector3& dir, bool ahead, PoseLocals* pose, f32 slew_scale) {
+    const BoneData& bd = *owner_->bone_data();
+    bool on_target = true;
+    bool turning = false;
+    pitch_led_ = !builder_arm_ && yaw_bone_ == pitch_bone_ && rests_on_end(bd, yaw_bone_);
+    for (const bool heading : {!pitch_led_, pitch_led_}) {
+        const i32 bone = heading ? yaw_bone_ : pitch_bone_;
+        if (!bd.is_valid(bone)) {
+            continue;
         }
-        if (std::fabs(signed_angle_moho(angle - desired)) > 0.261799395f) {
-            bits |= kOffTarget;
+        const Vector3 local = ahead ? dir : turned_back(composite_turn(*owner_, pose, bone), dir);
+        const Lane l = lane(local, heading, slew_scale);
+        (heading ? heading_ : pitch_) = l.angle;
+        if (heading) {
+            turning = std::fabs(l.step) > (builder_arm_ ? 9.99999975e-06f : kTurns);
+        }
+        if (heading || !(yaw_only_on_target_ || builder_arm_)) {
+            on_target =
+                on_target && !(std::fabs(signed_angle_moho(l.angle - l.desired)) > tolerance_);
+        }
+        if (pose) {
+            turn_bones(*pose, heading);
         }
     }
-    return bits;
+    tracking_ = turning;
+    return on_target;
+}
+
+bool AimManipulator::may_change_tracking() const {
+    const BoneData* bd = owner_ ? owner_->bone_data() : nullptr;
+    if (!bd || !bd->is_valid(yaw_bone_)) {
+        return tracking_;
+    }
+    const bool tracks = has_target_ && enabled();
+    if (owner_->is_being_built() || owner_->is_stunned() ||
+        (tracks ? target_gone_ : reset_ticks_ > 0 || settled_)) {
+        return false;
+    }
+    Vector3 dir{0.0f, 0.0f, 1.0f};
+    if (tracks) {
+        dir = aim_direction(*owner_);
+        if (!has_direction(dir)) {
+            return false;
+        }
+        if (!alone_ || (yaw_bone_ == pitch_bone_ && rests_on_end(*bd, yaw_bone_))) {
+            return true;
+        }
+        dir = turned_back(composite_turn(*owner_, nullptr, yaw_bone_), dir);
+    }
+    return (std::fabs(lane(dir, true, 1.0f).step) > kTurns) != tracking_;
+}
+
+void AimManipulator::turn_bones(PoseLocals& pose, bool heading) const {
+    const f32 half = heading ? heading_ * 0.5f : -pitch_ * 0.5f;
+    const f32 s = osc::dmath::sin(half);
+    const f32 c = osc::dmath::cos(half);
+    turn_bone(pose, heading ? yaw_bone_ : pitch_bone_,
+              heading ? Quaternion{0.0f, s, 0.0f, c} : Quaternion{s, 0.0f, 0.0f, c});
+}
+
+Vector3 AimManipulator::aim_direction(const Unit& unit) const {
+    if (weapon_aims_) {
+        return direction_;
+    }
+    Vector3 from = aim_from_;
+    if (unit.is_mobile()) {
+        const Vector3 v = unit.step_velocity();
+        from = {from.x + v.x, from.y + v.y, from.z + v.z};
+    }
+    return unit_vector(sub(target_, from));
 }
 
 void AimManipulator::note_pose() {
     if (const Unit* unit = owner_) {
-        aim_from_ = unit->bone_world_position(
+        const BonePose muzzle = unit->bone_world_transform(
             muzzle_bone_ >= 0 ? muzzle_bone_ : (pitch_bone_ >= 0 ? pitch_bone_ : yaw_bone_));
+        aim_from_ = muzzle.position;
+        aim_forward_ = forward_moho(muzzle.rotation);
     }
 }
 
 void AimManipulator::track_build_aim(PoseLocals& pose) {
-    was_tracking_ = tracking_;
     const Unit* unit = owner_;
     if (!unit || !unit->bone_data()) {
         return;
     }
-    const BoneData& bd = *unit->bone_data();
-    Vector3 dir{0.0f, 0.0f, 1.0f};
     if (has_target_) {
-        const f32 dx = target_.x - aim_from_.x;
-        const f32 dy = target_.y - aim_from_.y;
-        const f32 dz = target_.z - aim_from_.z;
-        const f32 length = std::sqrt((dz * dz + dx * dx) + dy * dy);
-        dir = {0.0f, 0.0f, 0.0f};
-        if (length > 0.0f) {
-            const f32 inv = 1.0f / length;
-            dir = {dx * inv, dy * inv, dz * inv};
-        }
-    }
-    const bool world = !has_target_;
-    const f32 slew_scale = has_target_ ? 1.0f : 0.25f;
-    u32 bits = 0;
-    if (bd.is_valid(yaw_bone_)) {
-        bits = track_lane(pose, dir, true, world, slew_scale);
-        const f32 half = heading_ * 0.5f;
-        turn_bone(pose, yaw_bone_, {0.0f, osc::dmath::sin(half), 0.0f, osc::dmath::cos(half)});
-    }
-    if (bd.is_valid(pitch_bone_)) {
-        bits |= track_lane(pose, dir, false, world, slew_scale);
-        const f32 half = -pitch_ * 0.5f;
-        turn_bone(pose, pitch_bone_, {osc::dmath::sin(half), 0.0f, 0.0f, osc::dmath::cos(half)});
-    }
-    tracking_ = (bits & kHeadingMoves) != 0;
-    if (has_target_) {
-        on_target_ = (bits & kOffTarget) == 0;
+        on_target_ = track(unit_vector(sub(target_, aim_from_)), false, &pose, 1.0f);
+    } else {
+        track({0.0f, 0.0f, 1.0f}, true, &pose, 0.25f);
     }
 }
 

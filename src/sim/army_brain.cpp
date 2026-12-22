@@ -287,8 +287,6 @@ void ArmyBrain::update_economy(EntityRegistry& registry, f64 dt,
     f64 energy_income = std::exchange(bank_energy_, 0.0);
     const f64 pending_mass = std::exchange(pending_mass_, 0.0);
     const f64 pending_energy = std::exchange(pending_energy_, 0.0);
-    economy_.mass.reclaimed += std::exchange(reclaim_mass_, 0.0) * dt;
-    economy_.energy.reclaimed += std::exchange(reclaim_energy_, 0.0) * dt;
     // The units' storage and GiveStorage's pair: an army has none of its
     // own (the original's starts with its commander's 4000 and 650)
     f64 held_mass = 0.0;
@@ -326,7 +324,6 @@ void ArmyBrain::update_economy(EntityRegistry& registry, f64 dt,
         // consumption, a silo's missile under way (M206), a repair on a
         // staging platform (M206r), a capture
         pool(econ.consumption_request);
-        econ.silo_request.ask(econ.silo_mass * dt, econ.silo_energy * dt);
         econ.dock_repair_request.ask(econ.dock_repair_mass * dt, econ.dock_repair_energy * dt);
         econ.capture_request.ask(econ.capture_mass * dt, econ.capture_energy * dt);
         pool(econ.silo_request);

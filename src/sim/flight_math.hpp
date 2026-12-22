@@ -23,6 +23,9 @@ Vector3 forward_moho(const Quaternion& q);
 /// inverse length.
 f32 wm3_normalize(Vector3& v);
 
+/// NormalizeVectorInto (0x0044F7E0): `v` times its inverse length, zero at length 0.
+Vector3 normalized_moho(const Vector3& v);
+
 /// COORDS_Orient (0x0050B480) bit for bit: Wm3's Normalize (times the inverse length)
 /// and func_MatrixToQuat (0x004EB3F0) on the rows right, up, forward.
 Quaternion coords_orient_moho(const Vector3& dir);
@@ -81,6 +84,11 @@ struct AirAxes {
     Vector3 nose{};
     f32 wing_blend = 0.0f;
 };
+
+/// CalcWingedOrientation's share of `limited` an aircraft thrusts along its nose: how far `nose`
+/// points to `wanted`, on guard within `start_turn` at most `limited` / `start_turn`; 0.5 or more.
+f32 winged_thrust(const Vector3& nose, const Vector3& wanted, f32 limited, f32 start_turn,
+                  bool guarding);
 
 /// CalcWingedOrientation: the nose `nose` turned toward `selected` by at most
 /// `turn_speed` x 0.1, ten times over, banked into the turn; in a NormalTurn

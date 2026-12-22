@@ -279,24 +279,20 @@ int ThreadManager::lua_resume_thread(lua_State* L) {
     const auto ref = static_cast<int>(lua_tonumber(L, -2));
     const auto serial = static_cast<u64>(lua_tonumber(L, -1));
     lua_pop(L, 2);
-    // The suspended thread runs again at the next resume (a thread not yet
-    // asleep is left be)
     const i32 slot = tm->lookup_ref_slot(ref);
     if (slot == kNoSlot) return 0;
-    if (slot >= 0) {
-        const auto idx = static_cast<size_t>(slot);
-        ThreadEntry& t = tm->threads_[idx];
-        if (!t.dead && t.lua_ref == ref && t.serial == serial && t.suspended) {
-            t.suspended = false;
-            tm->wake_ticks_[idx] = 0;
-        }
-    } else {
-        const size_t idx = decode_pending_slot(slot);
-        ThreadEntry& t = tm->pending_threads_[idx];
-        if (!t.dead && t.lua_ref == ref && t.serial == serial && t.suspended) {
-            t.suspended = false;
-            tm->pending_wake_ticks_[idx] = 0;
-        }
+    ThreadEntry& t = slot >= 0 ? tm->threads_[static_cast<size_t>(slot)]
+                               : tm->pending_threads_[decode_pending_slot(slot)];
+    i32& wake = slot >= 0 ? tm->wake_ticks_[static_cast<size_t>(slot)]
+                          : tm->pending_wake_ticks_[decode_pending_slot(slot)];
+    if (t.dead || t.lua_ref != ref || t.serial != serial) {
+        return 0;
+    }
+    if (t.suspended) {
+        t.suspended = false;
+        tm->requeue(slot, 0);
+    } else if (wake != INT32_MAX) {
+        wake = 0;
     }
     return 0;
 }
@@ -706,18 +702,39 @@ void ThreadManager::wake(Waitable& w, u32 current_tick) {
     w.clear_waiting_thread();
     const i32 slot = lookup_ref_slot(ref);
     if (slot == kNoSlot) return;
-    if (slot >= 0) {
-        const auto idx = static_cast<size_t>(slot);
-        const ThreadEntry& t = threads_[idx];
-        if (!t.dead && t.lua_ref == ref && t.serial == serial) {
-            wake_ticks_[idx] = static_cast<i32>(current_tick);
-        }
+    const ThreadEntry& t = slot >= 0 ? threads_[static_cast<size_t>(slot)]
+                                     : pending_threads_[decode_pending_slot(slot)];
+    if (!t.dead && t.lua_ref == ref && t.serial == serial) {
+        requeue(slot, static_cast<i32>(current_tick));
+    }
+}
+
+void ThreadManager::requeue(i32 slot, i32 wake_tick) {
+    const bool pending = slot < 0;
+    const size_t idx = pending ? decode_pending_slot(slot) : static_cast<size_t>(slot);
+    ThreadEntry& old = pending ? pending_threads_[idx] : threads_[idx];
+    const ThreadEntry moved = old;
+    const ForkSite site = pending ? pending_fork_sites_[idx] : fork_sites_[idx];
+    old.coroutine = nullptr;
+    old.lua_ref = -2;
+    old.wrapper_ref = -2;
+    old.dead = true;
+    if (pending) {
+        pending_wake_ticks_[idx] = INT32_MAX;
     } else {
-        const size_t idx = decode_pending_slot(slot);
-        const ThreadEntry& t = pending_threads_[idx];
-        if (!t.dead && t.lua_ref == ref && t.serial == serial) {
-            pending_wake_ticks_[idx] = static_cast<i32>(current_tick);
-        }
+        wake_ticks_[idx] = INT32_MAX;
+        ++dead_count_;
+    }
+    if (resuming_) {
+        pending_threads_.push_back(moved);
+        pending_wake_ticks_.push_back(wake_tick);
+        pending_fork_sites_.push_back(site);
+        set_ref_slot(moved.lua_ref, encode_pending_slot(pending_threads_.size() - 1));
+    } else {
+        threads_.push_back(moved);
+        wake_ticks_.push_back(wake_tick);
+        fork_sites_.push_back(site);
+        set_ref_slot(moved.lua_ref, static_cast<i32>(threads_.size() - 1));
     }
 }
 

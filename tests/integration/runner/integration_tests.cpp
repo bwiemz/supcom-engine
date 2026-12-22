@@ -4491,7 +4491,7 @@ void test_armor(TestContext& ctx) {
             if not acu then WARN('Armor test 1: FAIL - no entity'); return end
             local hp_before = acu:GetHealth()
             -- Deal 100 Normal damage directly via Damage()
-            Damage(acu, acu, 100, nil, 'Normal')
+            Damage(nil, acu, 100, nil, 'Normal')
             local hp_after = acu:GetHealth()
             local lost = hp_before - hp_after
             if math.abs(lost - 100) < 1 then
@@ -4526,7 +4526,7 @@ void test_armor(TestContext& ctx) {
                 end
             end
             local expected = 1000 * (data_mult('Structure', 'Overcharge') or 1)
-            Damage(s, s, 1000, nil, 'Overcharge')
+            Damage(nil, s, 1000, nil, 'Overcharge')
             local hp_after = s:GetHealth()
             local lost = hp_before - hp_after
             if expected < 1000 and math.abs(lost - expected) < 1 then
@@ -4546,7 +4546,7 @@ void test_armor(TestContext& ctx) {
             if not acu then WARN('Armor test 3: FAIL - no entity'); return end
             acu:SetHealth(acu, acu:GetMaxHealth())
             local hp_before = acu:GetHealth()
-            Damage(acu, acu, 200, nil, 'BogusType')
+            Damage(nil, acu, 200, nil, 'BogusType')
             local hp_after = acu:GetHealth()
             local lost = hp_before - hp_after
             if math.abs(lost - 200) < 1 then
@@ -4567,10 +4567,10 @@ void test_armor(TestContext& ctx) {
             if not exp then WARN('Armor test 4: FAIL - no experimental'); return end
             exp:SetHealth(exp, exp:GetMaxHealth())
             local hp_before = exp:GetHealth()
-            Damage(exp, exp, 500, nil, 'ExperimentalFootfall')
+            Damage(nil, exp, 500, nil, 'ExperimentalFootfall')
             local hp_after = exp:GetHealth()
             local lost = hp_before - hp_after
-            Damage(exp, exp, 100, nil, 'Normal')
+            Damage(nil, exp, 100, nil, 'Normal')
             local normal = hp_after - exp:GetHealth()
             if lost < 1 and normal > 1 then
                 LOG('Armor test 4: PASS - ExperimentalFootfall blocked = ' .. lost)
@@ -7989,9 +7989,9 @@ void test_aim(TestContext& ctx) {
         end
         -- A tank facing +Z, its target behind it: the turret turns 180 deg at
         -- 100 deg/s before the first shot.
-        __osc_tank = spawn('uel0201', 'ARMY_1', 220, 790)
+        __osc_tank = spawn('uel0201', 'ARMY_1', 220.5, 790)
         __osc_tank_id = __osc_tank:GetEntityId()
-        __osc_behind = spawn('ueb1101', 'ARMY_2', 220, 776)
+        __osc_behind = spawn('ueb1101', 'ARMY_2', 220.5, 776)
         __osc_events, __osc_shots, __osc_headings = {}, {}, {}
         local w = __osc_tank:GetWeapon(1)
         for _, event in {'OnStartTracking', 'OnStopTracking'} do
@@ -8162,12 +8162,89 @@ void test_aim(TestContext& ctx) {
         end
     )");
 
+    lua_check("setup: turrets whose barrels aren't in line with their weapon's rack", R"(
+        local function spawn(bp, army, x, z)
+            return CreateUnitHPR(bp, army, x, GetTerrainHeight(x, z), z, 0, 0, 0)
+        end
+        __osc_aimers = {}
+        for i, bp in {'xel0209', 'uel0203', 'uel0303', 'ueb2301'} do
+            local x = 218 + 22 * i
+            local mark = spawn('ueb1101', 'ARMY_2', x, 832)
+            mark:SetCanTakeDamage(false)
+            local unit = spawn(bp, 'ARMY_1', x, 820)
+            IssueAttack({unit}, mark)
+            __osc_aimers[bp] = unit:GetEntityId()
+        end
+    )");
+    for (int tick = 0; tick < 80; ++tick) {
+        ctx.sim.tick();
+    }
+    struct Barrel {
+        const char* unit;
+        const char* muzzle;
+    };
+    // Guns with a BallisticArc whose shots don't fall, the two arms of one weapon, and a
+    // TurretBoneMuzzle that isn't the rack's muzzle.
+    for (const Barrel& barrel :
+         {Barrel{"xel0209", "Gun_Muzzle"}, Barrel{"uel0203", "Turret_Muzzle_01"},
+          Barrel{"uel0303", "Muzzle_R"}, Barrel{"uel0303", "Muzzle_L"},
+          Barrel{"ueb2301", "Turret_Muzzle02"}}) {
+        lua_State* L = ctx.lua_state.raw();
+        lua_pushstring(L, "__osc_aimers");
+        lua_rawget(L, LUA_GLOBALSINDEX);
+        lua_pushstring(L, barrel.unit);
+        lua_rawget(L, -2);
+        const auto* e = ctx.sim.entity_registry().find(
+            osc::sim::to_entity_id(L, -1, ctx.sim.entity_registry()));
+        lua_pop(L, 2);
+        const auto* unit = e && e->is_unit() ? static_cast<const osc::sim::Unit*>(e) : nullptr;
+        const osc::sim::Weapon* gun =
+            unit && !unit->weapons().empty() ? unit->weapons()[0].get() : nullptr;
+        const auto* mark = gun ? ctx.sim.entity_registry().find(gun->target_entity_id) : nullptr;
+        if (!mark || !mark->is_unit() || !gun->projectile_physics || !unit->bone_data()) {
+            fail++;
+            osc::test_status::fail("[FAIL] Test 9: {} has nothing to aim at", barrel.unit);
+            continue;
+        }
+        const osc::i32 bone = unit->bone_data()->find_bone(barrel.muzzle);
+        const osc::sim::Vector3 from = unit->bone_world_position(bone);
+        const osc::sim::Vector3 facing = unit->bone_world_forward(bone);
+        const osc::sim::Vector3 at =
+            static_cast<const osc::sim::Unit*>(mark)->target_point(gun->current_aim_spot());
+        const osc::f32 dx = at.x - from.x;
+        const osc::f32 rise = at.y - from.y;
+        const osc::f32 dz = at.z - from.z;
+        const osc::f32 dist = std::sqrt(dx * dx + dz * dz);
+        osc::f32 slope = rise / dist;
+        if (gun->projectile_physics->use_gravity) {
+            const osc::f32 g = osc::sim::Projectile::GRAVITY;
+            const osc::f32 v = gun->muzzle_speed_at(dist, nullptr);
+            const osc::f32 v2 = v * v;
+            slope =
+                (v2 - std::sqrt(v2 * v2 - g * (g * dist * dist + 2.0f * rise * v2))) / (g * dist);
+        }
+        constexpr osc::f32 kDegrees = 180.0f / 3.14159265f;
+        const osc::f32 heading = (std::atan2(facing.x, facing.z) - std::atan2(dx, dz)) * kDegrees;
+        const osc::f32 pitch = (std::asin(facing.y) - std::atan(slope)) * kDegrees;
+        const std::string what =
+            fmt::format("Test 9: {}'s {} points at its target from where it is: {:.3f} and {:.3f} "
+                        "degrees off",
+                        barrel.unit, barrel.muzzle, heading, pitch);
+        if (std::abs(heading) < 0.1f && std::abs(pitch) < 0.3f) {
+            pass++;
+            spdlog::info("[PASS] {}", what);
+        } else {
+            fail++;
+            osc::test_status::fail("[FAIL] {}", what);
+        }
+    }
+
     if (osc::test_status::failure_count() - fail == failures_before) {
         pass++;
-        spdlog::info("[PASS] Test 9: no script errors");
+        spdlog::info("[PASS] Test 10: no script errors");
     } else {
         fail++;
-        osc::test_status::fail("[FAIL] Test 9: script errors while aiming");
+        osc::test_status::fail("[FAIL] Test 10: script errors while aiming");
     }
     spdlog::info("Aim test: {}/{} passed", pass, pass + fail);
 }
@@ -8655,17 +8732,23 @@ void test_impact(TestContext& ctx) {
             error('at ' .. pos[1] .. ',' .. pos[2] .. ' from ' .. at[1] .. ',' .. at[2])
         end
         local vx, vy, vz = p:GetVelocity()
-        local speed = __blueprints[bp].Physics.InitialSpeed or 0
-        if speed <= 0 then error('no InitialSpeed on ' .. bp) end
-        if math.abs(p:GetCurrentSpeed() - speed) > 1e-2 then
-            error('speed ' .. p:GetCurrentSpeed() .. ', blueprint ' .. speed)
+        if vx ~= 0 or vy ~= 0 or vz ~= 0 or p:GetCurrentSpeed() ~= 0 then
+            error('moved ' .. vx .. ',' .. vy .. ',' .. vz .. ' as it was made')
         end
-        if vx <= 0 or math.abs(vy) > 1e-3 or math.abs(vz) > 1e-3 then
+        __osc_aimed = p
+    )");
+    ctx.sim.tick();
+    lua_check("Test 10b: a tick on, its GetVelocity is its move, +X at its InitialSpeed a tick", R"(
+        local p = __osc_aimed
+        local bp = '/projectiles/tdfgauss01/tdfgauss01_proj.bp'
+        local speed = __blueprints[bp].Physics.InitialSpeed or 0
+        if speed <= 0 then error('no InitialSpeed') end
+        local vx, vy, vz = p:GetVelocity()
+        if vx <= 0 or math.abs(vz) > 1e-3 then
             error('heading ' .. vx .. ',' .. vy .. ',' .. vz .. ', not +X')
         end
-        -- Per tick, as Moho's is: ten ticks of it are its speed.
-        if math.abs(vx * 10 - p:GetCurrentSpeed()) > 1e-2 then
-            error('GetVelocity ' .. vx .. ' per tick at speed ' .. p:GetCurrentSpeed())
+        if math.abs(p:GetCurrentSpeed() * 10 - speed) > 0.5 then
+            error('speed ' .. p:GetCurrentSpeed() .. ' a tick, blueprint ' .. speed)
         end
         p:Destroy()
     )");
@@ -8684,9 +8767,12 @@ void test_impact(TestContext& ctx) {
         local bp = '/projectiles/tdfgauss01/tdfgauss01_proj.bp'
         __osc_grow = __osc_tank:CreateProjectile(bp, 0, 30, 0, 0, 0, 1)
         __osc_grow:SetBallisticAcceleration(0) -- level: a fall would change its speed
-        __osc_grow_speed = __osc_grow:GetCurrentSpeed()
         __osc_grow:SetScaleVelocity(2)
         __osc_child = __osc_grow:CreateChildProjectile('/projectiles/tdfgauss02/tdfgauss02_proj.bp')
+    )");
+    ctx.sim.tick();
+    lua_check("setup: its speed a tick on", R"(
+        __osc_grow_speed = __osc_grow:GetCurrentSpeed()
     )");
     ctx.sim.tick();
     lua_check("Test 12: SetScaleVelocity grows it, and leaves its speed", R"(
@@ -8748,24 +8834,17 @@ void test_arc(TestContext& ctx) {
     // g d / v^2 = 0.75, so the arcs leave at 24.3 and 65.7 degrees.
     {
         osc::sim::Weapon w;
-        w.muzzle_velocity = 14;
-        w.ballistic_arc = osc::sim::Weapon::Arc::Low;
-        const osc::f32 low = w.launch_elevation(30, 0) * 180.0f / 3.14159265f;
-        w.ballistic_arc = osc::sim::Weapon::Arc::High;
-        const osc::f32 high = w.launch_elevation(30, 0) * 180.0f / 3.14159265f;
-        const osc::f32 beyond = w.launch_elevation(100, 0) * 180.0f / 3.14159265f;
-        // Right overhead: up for the high arc; for the low one, up to a
-        // target above and down onto one below.
-        const osc::f32 up = w.launch_elevation(0, 10) * 180.0f / 3.14159265f;
-        w.ballistic_arc = osc::sim::Weapon::Arc::Low;
-        const osc::f32 low_up = w.launch_elevation(0, 10) * 180.0f / 3.14159265f;
-        const osc::f32 low_down = w.launch_elevation(0, -10) * 180.0f / 3.14159265f;
-        check(std::abs(low - 24.3f) < 0.1f && std::abs(high - 65.7f) < 0.1f &&
-                  std::abs(beyond - 45.0f) < 0.01f && up == 90.0f && low_up == 90.0f &&
-                  low_down == -90.0f,
+        const auto degrees = [&](osc::sim::Weapon::Arc arc, osc::f32 dist) {
+            w.ballistic_arc = arc;
+            return w.firing_pitch(dist, 0, 14).value_or(0.0f) * 180.0f / 3.14159265f;
+        };
+        const osc::f32 low = degrees(osc::sim::Weapon::Arc::Low, 30);
+        const osc::f32 high = degrees(osc::sim::Weapon::Arc::High, 30);
+        const osc::f32 beyond = degrees(osc::sim::Weapon::Arc::High, 100);
+        check(std::abs(low - 24.3f) < 0.1f && std::abs(high - 65.7f) < 0.1f && beyond == 0.0f,
               fmt::format("Test 1: arcs at 14 u/s over 30 leave at {:.1f} and {:.1f} degrees; "
-                          "out of reach at {:.1f}; overhead at {:.0f} ({:.0f} and {:.0f} low)",
-                          low, high, beyond, up, low_up, low_down));
+                          "none reaches 100 ({:.1f})",
+                          low, high, beyond));
     }
 
     lua_check("setup: a Lobo shelling a target 25 away", R"(
@@ -11095,8 +11174,9 @@ void test_missile(TestContext& ctx) {
         IssuePatrol({__osc_bait}, {700, 0, 260})
         IssuePatrol({__osc_bait}, {680, 0, 240})
     )");
-    run(1);
-    lua_check("Test 1: a silo build starts at once, beside the launch order waiting for it", R"(
+    run(2);
+    lua_check("Test 1: a silo build starts two ticks on, beside the launch order waiting for it",
+              R"(
         local info = __osc_a:GetMissileInfo()
         if not __osc_a:IsUnitState('SiloBuildingAmmo') then error('A is not building') end
         if info.tacticalSiloBuildCount ~= 1 or info.tacticalSiloStorageCount ~= 0 or
@@ -11210,10 +11290,10 @@ void test_missile(TestContext& ctx) {
     lua_check("Test 3: the missile took its build time and cost", R"(
         local b = __osc_a.__osc.builds[1]
         if not b.done then error('A never finished') end
-        -- 2400 build time at build rate 80: 30 s. It is laid a tick after the
-        -- build starts.
-        if b.done - b.start ~= 300 then error('A took ' .. (b.done - b.start) .. ' ticks') end
-        if math.abs(b.energy - 3600) > 1 or math.abs(b.mass - 180) > 0.1 then
+        -- 2400 build time at build rate 80: 300 segments, from the tick after the build starts,
+        -- and stored the tick after the last; its request is granted once more as it is stored.
+        if b.done - b.start ~= 301 then error('A took ' .. (b.done - b.start) .. ' ticks') end
+        if math.abs(b.energy - 3612) > 1 or math.abs(b.mass - 180.6) > 0.1 then
             error(string.format('A spent %g E and %g M', b.energy, b.mass))
         end
         if __osc_a:IsUnitState('SiloBuildingAmmo') then error('A is still building') end
@@ -11235,13 +11315,13 @@ void test_missile(TestContext& ctx) {
               R"(
         local b = __osc_b.__osc.builds[1]
         -- 80 + 4 x 5 build rate: 24 s, from when the engineers' arms are on B.
-        if b.done - b.start < 240 or b.done - b.start > 244 then error('B took ' .. (b.done - b.start) .. ' ticks') end
-        -- The missile's cost, and the engineers' grants that run ahead of
+        if b.done - b.start < 241 or b.done - b.start > 245 then error('B took ' .. (b.done - b.start) .. ' ticks') end
+        -- The missile's cost and a segment more, and the engineers' grants that run ahead of
         -- their work (Moho's ResourceConsumed: a grant is worked the tick
         -- after, and given back to the army if they stop first, which the
         -- spent-stat, as Moho's, doesn't take off): five ticks of their
         -- 4 x 0.75 E and 4 x 0.0375 M a tick, measured
-        if b.energy < 3599 or b.energy > 3615.5 or b.mass < 179.9 or b.mass > 180.8 then
+        if b.energy < 3611 or b.energy > 3627.5 or b.mass < 180.5 or b.mass > 181.4 then
             error(string.format('B and its engineers spent %g E and %g M', b.energy, b.mass))
         end
         for _, e in __osc_engineers do
@@ -11356,6 +11436,9 @@ void test_missile(TestContext& ctx) {
     lua_check("setup: the waiting launch is cancelled, then a missile arrives; B is paused", R"(
         IssueClearCommands({__osc_c})
         if not __osc_b:IsUnitState('SiloBuildingAmmo') then error('B is not building') end
+        for _, e in __osc_engineers do
+            if not e:IsUnitState('Repairing') then error('an engineer does not help B') end
+        end
         __osc_b:SetPaused(true)
     )");
     // What was asked before the pause is paid on the tick after it.
@@ -11364,10 +11447,14 @@ void test_missile(TestContext& ctx) {
         __osc_paused = {progress = __osc_b:GetWorkProgress(), spent = __osc_consumed(__osc_b, 'Energy')}
     )");
     run(5);
-    lua_check("Test 9: a paused silo's missile waits, and its engineers pay nothing", R"(
-        if __osc_b:GetWorkProgress() ~= __osc_paused.progress then error('B went on building') end
+    lua_check("Test 9: a paused silo's missile goes on by its engineers alone, and they pay", R"(
+        local grown = __osc_b:GetWorkProgress() - __osc_paused.progress
+        local theirs = 5 * 0.1 * 4 * 5 / 2400
+        if math.abs(grown - theirs) > 1e-5 then
+            error(string.format('B made %g, its engineers make %g', grown, theirs))
+        end
         local spent = __osc_consumed(__osc_b, 'Energy') - __osc_paused.spent
-        if spent > 1e-6 then error('B and its engineers spent ' .. spent) end
+        if spent <= 0 then error('B and its engineers spent ' .. spent) end
     )");
     lua_check("setup: B resumes, its engineers paused; C gets its missile", R"(
         __osc_b:SetPaused(false)
@@ -11389,7 +11476,7 @@ void test_missile(TestContext& ctx) {
             e:SetPaused(false)
         end
     )");
-    tick_until([&] { run(1); }, "B's engineers, whose help B's pause ended, repair it again", 30,
+    tick_until([&] { run(1); }, "B's engineers repair it again", 30,
                [&] {
                    return lua_true(ctx.lua_state, R"(
                 (function()

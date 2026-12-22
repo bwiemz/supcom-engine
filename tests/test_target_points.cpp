@@ -522,3 +522,100 @@ TEST_CASE("An order moved onto another unit picks that unit's target point; a pr
     CHECK(moved.target_id == target);
     CHECK((moved.target_point == 0 || moved.target_point == 1));
 }
+
+TEST_CASE("A weapon's search picks a target point on the enemy it finds, then its aim picks again",
+          "[targetpoints]") {
+    for (const bool boned : {true, false}) {
+        for (const bool recheck : {true, false}) {
+            CAPTURE(boned, recheck);
+            LuaGuard g;
+            SimState sim(g.L, nullptr);
+            std::vector<osc::u16> heights(129 * 129, 0);
+            osc::map::Heightmap hm(128, 128, 1.0f / 128.0f, std::move(heights));
+            sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
+            sim.build_pathfinding_grid();
+            two_armies(sim);
+            sim.random().set_mt19937(true);
+            sim.random().seed(1);
+            const BoneData bones = walker_bones(3.0f, 8.0f);
+            const auto standing = [&](int army, const Vector3& at, const BoneData* b) {
+                const EntityId id = add_unit(sim, army, at, b);
+                unit(sim, id).set_motion_type("RULEUMT_None");
+                unit(sim, id).set_max_health(100.0f);
+                unit(sim, id).set_health(100.0f);
+                return id;
+            };
+            const EntityId shooter = standing(0, {10, 0, 10}, nullptr);
+            const EntityId target = standing(1, {10, 0, 40}, boned ? &bones : nullptr);
+            auto gun = std::make_unique<Weapon>();
+            gun->target_priorities = {osc::sim::parse_category_list("ALLUNITS")};
+            gun->max_range = 40.0f;
+            gun->target_check_period = 1;
+            gun->always_recheck_target = recheck;
+            Weapon& w = *gun;
+            unit(sim, shooter).add_weapon(std::move(gun));
+            osc::sim::SimRandom twin;
+            twin.set_mt19937(true);
+            twin.seed(1);
+            (void)unit(sim, target).pick_target_point(twin);
+            const i32 aim = unit(sim, target).pick_target_point(twin);
+
+            w.fire_clock = 1000000;
+            auto before = sim.random().words_drawn();
+            sim.tick();
+            CHECK(sim.random().words_drawn() - before == (boned ? 2u : 0u));
+            REQUIRE(w.target_entity_id == target);
+            CHECK(w.current_aim_spot() == aim);
+
+            w.fire_clock = 1000000;
+            before = sim.random().words_drawn();
+            sim.tick();
+            CHECK(sim.random().words_drawn() - before == (boned && recheck ? 1u : 0u));
+            CHECK(w.target_entity_id == target);
+            CHECK(w.current_aim_spot() == aim);
+        }
+    }
+}
+
+TEST_CASE("SetTargetEntity picks a target point on its unit, then the aim's on a new target",
+          "[targetpoints][lua]") {
+    osc::lua::LuaState lua;
+    SimState sim(lua.raw(), nullptr);
+    osc::lua::register_sim_bindings(lua, sim);
+    osc::lua::register_moho_bindings(lua, sim);
+    two_armies(sim);
+    sim.random().set_mt19937(true);
+    sim.random().seed(1);
+    const BoneData bones = walker_bones(3.0f, 8.0f);
+    const EntityId target = add_unit(sim, 1, {0, 0, 30}, &bones);
+    const EntityId plain = add_unit(sim, 1, {5, 0, 30}, nullptr);
+    Weapon gun;
+    lua_State* L = lua.raw();
+    const auto handle = [&](const char* name, void* object) {
+        lua_newtable(L);
+        lua_pushstring(L, "_c_object");
+        lua_pushlightuserdata(L, object);
+        lua_rawset(L, -3);
+        lua_setglobal(L, name);
+    };
+    handle("gun", &gun);
+    handle("target", sim.entity_registry().find(target));
+    handle("plain", sim.entity_registry().find(plain));
+    osc::sim::SimRandom twin;
+    twin.set_mt19937(true);
+    twin.seed(1);
+    (void)unit(sim, target).pick_target_point(twin);
+    const i32 aim = unit(sim, target).pick_target_point(twin);
+    const auto drawn = [&](const char* call) {
+        const auto before = sim.random().words_drawn();
+        REQUIRE(lua.do_string(call).ok());
+        return sim.random().words_drawn() - before;
+    };
+
+    CHECK(drawn("moho.weapon_methods.SetTargetEntity(gun, target)") == 2);
+    CHECK(gun.current_aim_spot() == aim);
+    CHECK(drawn("moho.weapon_methods.SetTargetEntity(gun, target)") == 1);
+    CHECK(gun.current_aim_spot() == aim);
+    CHECK(drawn("moho.weapon_methods.SetTargetEntity(gun, plain)") == 0);
+    CHECK(gun.target_entity_id == plain);
+}

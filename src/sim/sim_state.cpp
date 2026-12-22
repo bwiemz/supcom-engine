@@ -474,9 +474,6 @@ void SimState::on_destroy(Entity& entity) {
             const f32 scale = unit.footprint_size_x() > 0 ? unit.footprint_size_x() * 0.5f : 1.0f;
             add_death_event(pos.x, pos.y, pos.z, scale, unit.army());
         }
-        if (unit.is_capturing()) {
-            unit.stop_capturing(L_, entity_registry_);
-        }
     }
     notify_script_destroy(entity);
 }
@@ -635,6 +632,9 @@ void SimState::on_entity_unregistered(Entity& entity) {
     // and any place it reserved. Each frees its blueprint's footprint where
     // it stands now: a fallen tree's may be a cell off the one it took, and
     // a structure with OccupyRects frees its whole footprint.
+    if (entity.is_unit() && static_cast<const Unit&>(entity).transferred()) {
+        drop_ground_claim(entity.entity_id());
+    }
     const bool on_ground = ground_occupants_.count(entity.entity_id()) != 0;
     if (entity.is_unit()) {
         release_ground(static_cast<const Unit&>(entity));
@@ -788,12 +788,6 @@ void SimState::kill_cleanup() {
             if (!unit->needs_kill_cleanup()) {
                 continue;
             }
-            // Its orders go, and a capture task's end takes it off its
-            // target's count of captors (Moho's DoCallback(false)) now, not
-            // when its death ends
-            if (unit->is_capturing()) {
-                unit->stop_capturing(L_, entity_registry_);
-            }
             unit->kill_cleanup(L_);
         }
     }
@@ -807,7 +801,11 @@ void SimState::run_deletion_queue() {
             purged.push_back(id);
         }
     }
+    SimContext ctx = sim_context();
     for (const EntityId id : purged) {
+        if (Entity* e = entity_registry_.find(id); e && e->is_unit()) {
+            static_cast<Unit*>(e)->end_work(ctx);
+        }
         entity_registry_.unregister_entity(id);
     }
     entity_registry_.update_id_pools();
@@ -1476,7 +1474,17 @@ void SimState::set_no_rush(f32 seconds, f32 radius) {
 Vector3 SimState::clamp_to_playable(const Vector3& pos, i32 army) const {
     const ArmyBrain* brain = army >= 0 ? army_at(static_cast<size_t>(army)) : nullptr;
     if (!brain || !brain->use_whole_map()) return clamp_to_playable(pos);
-    if (!terrain_) return pos;
+    return clamp_to_map(pos);
+}
+
+Vector3 SimState::keep_motion_target(const Vector3& target, i32 army) const {
+    return has_playable_rect_ ? clamp_to_playable(target, army) : clamp_to_map(target);
+}
+
+Vector3 SimState::clamp_to_map(const Vector3& pos) const {
+    if (!terrain_) {
+        return pos;
+    }
     Vector3 clamped = pos;
     const auto width = static_cast<f32>(terrain_->map_width());
     const auto height = static_cast<f32>(terrain_->map_height());
@@ -2189,10 +2197,10 @@ namespace {
 /// which ignores it without a weapon to build for; its command queue never
 /// sees it. True if `cmd` was one.
 bool apply_silo_build(Unit& unit, const UnitCommand& cmd) {
-    if (cmd.type != CommandType::SiloBuildNuke && cmd.type != CommandType::SiloBuildTactical)
+    if (cmd.type != CommandType::SiloBuildNuke && cmd.type != CommandType::SiloBuildTactical) {
         return false;
-    const bool nuke = cmd.type == CommandType::SiloBuildNuke;
-    if (unit.silo_weapon(nuke)) unit.order_silo_build(nuke);
+    }
+    unit.order_silo_build(cmd.type == CommandType::SiloBuildNuke);
     return true;
 }
 
@@ -4020,11 +4028,9 @@ void SimState::tick_army_weapons(const std::vector<EntityId>& units, SimContext&
             continue;
         }
         u32 ready_weapons = 0;
-        const bool has_aim = u->has_aim_manipulator();
         for (const auto& w : u->weapons()) {
             if (!w->enabled || w->manual_fire) continue;
-            if (w->target_check_clock == 0 ||
-                (w->has_target() && (w->fire_clock <= 1 || has_aim))) {
+            if (w->target_check_clock == 0 || (w->has_target() && w->fire_clock <= 1)) {
                 ++ready_weapons;
             }
         }
@@ -4188,12 +4194,18 @@ void SimState::tick_unit_orders() {
     constexpr u32 kMaxRespecs = 4;
     constexpr u32 kOrderQuietBeforeRespec = 16;
 
+    const auto run_orders = [&](Unit& unit) {
+        entity_registry_.set_orders_running(&unit);
+        unit.tick_commands(SECONDS_PER_TICK, ctx);
+        entity_registry_.set_orders_running(nullptr);
+    };
+
     const bool pool_available =
         !force_serial_orders_ && entity_registry_.grid_initialized() && worker_pool().workers() > 0;
 
     if (pool_available) {
         struct EligibleOrderUnit {
-            u64 seq = 0;
+            size_t at = 0;
             EntityId id{};
             const Unit* unit = nullptr;
             Unit::SpeculativeOrderScan scan{};
@@ -4204,27 +4216,42 @@ void SimState::tick_unit_orders() {
         eligible.clear();
 
         static const CategoryName kPatrolHelper{"PATROLHELPER"};
-        entity_registry_.for_each_unit([&](Entity& e) {
-            if (e.destroyed()) return;
-            const auto& u = static_cast<const Unit&>(e);
-            if (u.is_dying() || u.is_being_built() || u.transport_id()) return;
+        for (size_t at = 0; at < entity_registry_.orders().size(); ++at) {
+            const Unit* const listed = entity_registry_.orders_unit(at);
+            if (!listed || listed->destroyed()) {
+                continue;
+            }
+            const Unit& u = *listed;
+            if (u.is_dying() || u.is_being_built() || u.transport_id()) {
+                continue;
+            }
             const auto& q = u.command_queue();
-            if (q.empty()) return;
+            if (q.empty()) {
+                continue;
+            }
             const UnitCommand& front = q.front();
-            if (!front.begun || front.patrol_scan != 0) return;
+            if (!front.begun || front.patrol_scan != 0) {
+                continue;
+            }
             const bool patrol =
                 front.type == CommandType::Patrol || front.type == CommandType::AggressiveMove;
             const bool guard = front.type == CommandType::Guard && !front.guard_returning &&
                                !u.is_building() && !u.is_reclaiming() && !u.is_repairing() &&
                                !u.has_silo_assist();
-            if (!patrol && !guard) return;
+            if (!patrol && !guard) {
+                continue;
+            }
             const Weapon* w = u.scan_weapon();
             const bool has_weapon = w && !(w->ignore_if_disabled && !w->enabled);
-            if (!has_weapon && !(patrol && u.has_category(kPatrolHelper))) return;
+            if (!has_weapon && !(patrol && u.has_category(kPatrolHelper))) {
+                continue;
+            }
             const i32 own_army = u.army();
-            if (own_army < 0 || static_cast<size_t>(own_army) >= army_count()) return;
-            eligible.push_back({u.registry_seq(), u.entity_id(), &u, {}, false, 0});
-        });
+            if (own_army < 0 || static_cast<size_t>(own_army) >= army_count()) {
+                continue;
+            }
+            eligible.push_back({at, u.entity_id(), &u, {}, false, 0});
+        }
 
         if (eligible.size() >= kParallelThreshold) {
             // Pre-warm lazy mutable EntityRegistry indexes before parallel reads.
@@ -4255,6 +4282,7 @@ void SimState::tick_unit_orders() {
 
             u64 snapshot_epoch = target_world_epoch_;
             u64 snapshot_work_epoch = order_work_epoch_;
+            u64 snapshot_repair_epoch = repair_epoch_;
             speculate_slice(0, eligible.size(), snapshot_epoch);
 
             struct OrderPlanResetGuard {
@@ -4264,16 +4292,16 @@ void SimState::tick_unit_orders() {
             size_t elig_cursor = 0;
             u32 respec_count = 0;
             u32 quiet_since_mutation = 0;
-            entity_registry_.for_each_unit_including_new([&](Entity& e) {
+            for (size_t at = 0; at < entity_registry_.orders().size(); ++at) {
+                Unit* const unit = entity_registry_.orders_unit(at);
+                if (!unit) {
+                    continue;
+                }
                 const u64 epoch_before = target_world_epoch_;
-                auto* unit = static_cast<Unit*>(&e);
-                const bool was_repairing = unit->is_repairing();
-                const bool was_destroyed = unit->destroyed();
-                const u64 seq = unit->registry_seq();
-                while (elig_cursor < eligible.size() && eligible[elig_cursor].seq < seq) {
+                while (elig_cursor < eligible.size() && eligible[elig_cursor].at < at) {
                     ++elig_cursor;
                 }
-                if (elig_cursor < eligible.size() && eligible[elig_cursor].seq == seq) {
+                if (elig_cursor < eligible.size() && eligible[elig_cursor].at == at) {
                     if (target_world_epoch_ != snapshot_epoch &&
                         quiet_since_mutation >= kOrderQuietBeforeRespec &&
                         respec_count < kMaxRespecs &&
@@ -4290,6 +4318,7 @@ void SimState::tick_unit_orders() {
                         }
                         snapshot_epoch = target_world_epoch_;
                         snapshot_work_epoch = order_work_epoch_;
+                        snapshot_repair_epoch = repair_epoch_;
                         quiet_since_mutation = 0;
                         ++respec_count;
                         speculate_slice(elig_cursor, eligible.size(), snapshot_epoch);
@@ -4303,41 +4332,35 @@ void SimState::tick_unit_orders() {
                         plan.snapshot_world_epoch = snapshot_epoch;
                         plan.work_epoch = &order_work_epoch_;
                         plan.snapshot_work_epoch = snapshot_work_epoch;
+                        plan.repair_epoch = &repair_epoch_;
+                        plan.snapshot_repair_epoch = snapshot_repair_epoch;
                     }
                     ++elig_cursor;
                     Unit::set_speculative_order_plan(plan.entry ? &plan : nullptr);
-                    unit->tick_commands(SECONDS_PER_TICK, ctx);
+                    run_orders(*unit);
                     Unit::set_speculative_order_plan(nullptr);
                 } else {
-                    unit->tick_commands(SECONDS_PER_TICK, ctx);
-                }
-                const bool ended = unit->destroyed() && !was_destroyed;
-                if (!ended && (was_repairing || unit->is_repairing())) {
-                    ++order_work_epoch_;
-                }
-                if (!ended && unit->has_reclaim_activity()) {
-                    unit->bank_reclaim(get_army(unit->army()));
+                    run_orders(*unit);
                 }
                 if (target_world_epoch_ != epoch_before) {
                     quiet_since_mutation = 0;
                 } else if (target_world_epoch_ != snapshot_epoch) {
                     ++quiet_since_mutation;
                 }
-            });
+            }
+            entity_registry_.compact_orders();
             return;
         }
     }
 
-    // CTaskStage::UserFrame runs its list to the end: a unit made during the stage runs in it too.
-    entity_registry_.for_each_unit_including_new([&](Entity& e) {
-        auto* unit = static_cast<Unit*>(&e);
-        const bool was_destroyed = unit->destroyed();
-        unit->tick_commands(SECONDS_PER_TICK, ctx);
-        const bool ended = unit->destroyed() && !was_destroyed;
-        if (!ended && unit->has_reclaim_activity()) {
-            unit->bank_reclaim(get_army(unit->army()));
+    // CTaskStage::UserFrame runs its list to the end: a unit made during the stage runs in it
+    // too, and so does one woken during it, again if it ran before.
+    for (size_t at = 0; at < entity_registry_.orders().size(); ++at) {
+        if (Unit* const unit = entity_registry_.orders_unit(at)) {
+            run_orders(*unit);
         }
-    });
+    }
+    entity_registry_.compact_orders();
 }
 
 void SimState::update_entities() {
@@ -4924,10 +4947,15 @@ void SimState::update_entities() {
                             const bool check_colliders = !cand.has_water_crossing &&
                                                          !cand.hits_overflowed &&
                                                          ((cand.inputs.flags & 32u) != 0);
+                            std::array<EntityId, ProjectileSpeculativeStep::kMaxInlineHits>
+                                hit_ids{};
+                            for (u8 h = 0; h < cand.hit_count; ++h) {
+                                hit_ids[h] = cand.hits[h].id;
+                            }
                             if (!line_grid->delta_affects_segment(
                                     cand.sweep_min.x, cand.sweep_max.x, cand.sweep_min.y,
                                     cand.sweep_max.y, cand.sweep_min.z, cand.sweep_max.z,
-                                    cand.hits.data(), cand.hit_count, cand.inputs.launcher_id,
+                                    hit_ids.data(), cand.hit_count, cand.inputs.launcher_id,
                                     cand.inputs.target_entity_id, check_colliders)) {
                                 proj_spec = &cand;
                                 proj_spec_delta_verified = true;
@@ -5086,7 +5114,7 @@ void SimState::separate_ground_units() {
             p.y = stance.y;
             u.set_orientation(stance.orientation);
         }
-        u.set_position(clamp_to_playable(p, u.army()));
+        u.set_position(p);
         u.set_jostled(true);
     }
 }

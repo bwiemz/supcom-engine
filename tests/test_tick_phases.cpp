@@ -28,6 +28,7 @@
 #include "sim/unit_command.hpp"
 #include "sim/weapon.hpp"
 #include "sim/world_snapshot.hpp"
+#include "support/target_bones.hpp"
 #include "support/tick_until.hpp"
 
 extern "C" {
@@ -481,6 +482,104 @@ TEST_CASE("An IssuePause waits behind its unit's orders", "[tick-phases][command
     CHECK(tank.position().x > 125.0f);
 }
 
+namespace {
+
+std::vector<std::string> words(const std::string& text) {
+    std::istringstream in(text);
+    std::vector<std::string> out;
+    for (std::string word; in >> word;) {
+        out.push_back(word);
+    }
+    return out;
+}
+
+const char* const kNotePause =
+    "heard = ''"
+    " function Plain:OnPaused()"
+    "   heard = heard .. (self == mover and 'M' or 'S') .. GetGameTick() .. ' '"
+    "   if self == stayer and stop then stop() end"
+    " end"
+    " Plain.OnUnpaused = Plain.OnPaused";
+
+} // namespace
+
+// CUnitMoveTask takes its unit's order thread off stage B; the navigator's event puts it back
+// at the end (CTaskThread::Unstage).
+TEST_CASE("A unit whose move ends runs its orders after the units that didn't move",
+          "[tick-phases][commands]") {
+    Phases w;
+    Unit& mover = w.make("mover", "tank", 1, 100.0f, 100.0f);
+    Unit& stayer = w.make("stayer", "tank", 1, 100.0f, 120.0f);
+    mover.add_command_cap("RULEUCC_Pause");
+    stayer.add_command_cap("RULEUCC_Pause");
+    Phases::drive_east(mover);
+    REQUIRE(
+        w.run(std::string(kNotePause) +
+              " IssuePause({mover})"
+              " ForkThread(function() while true do IssuePause({stayer}) WaitTicks(1) end end)"));
+    tick_until([&] { w.sim.tick(); }, "the mover's move ends and it pauses", 300,
+               [&] { return mover.is_paused(); });
+    const auto heard = words(w.text("heard"));
+    REQUIRE(heard.size() >= 2);
+    const std::string& paused = heard.back();
+    REQUIRE(paused[0] == 'M');
+    CHECK(heard[heard.size() - 2] == "S" + paused.substr(1));
+}
+
+TEST_CASE("A walking unit another unit's order stops runs its orders again at the end of the pass",
+          "[tick-phases][commands]") {
+    const bool clears = GENERATE(true, false);
+    Phases w;
+    Unit& mover = w.make("mover", "tank", 1, 100.0f, 100.0f);
+    Unit& stayer = w.make("stayer", "tank", 1, 100.0f, 120.0f);
+    mover.add_command_cap("RULEUCC_Pause");
+    stayer.add_command_cap("RULEUCC_Pause");
+    Phases::drive_east(mover);
+    REQUIRE(w.run(std::string(kNotePause) +
+                  " IssueClearCommands({mover}) IssueMove({mover}, {130, 10, 100})" +
+                  (clears ? " function stop() IssueClearCommands({mover}) IssuePause({mover}) end"
+                          : " function stop() mover:GetNavigator():AbortMove() end"
+                            " IssuePause({mover})") +
+                  " IssuePause({stayer})"));
+    w.sim.tick();
+    w.sim.tick();
+    const auto heard = words(w.text("heard"));
+    REQUIRE(heard.size() == 2);
+    REQUIRE(heard[0][0] == 'S');
+    CHECK(heard[1] == "M" + heard[0].substr(1));
+}
+
+// A rotator's SetGoal and an animator's SetRate signal its event as they set it
+// (CTaskEvent::EventSetSignaled).
+TEST_CASE("A thread waiting for a manipulator a thread sets done runs in that pass, last",
+          "[tick-phases][threads]") {
+    const auto [made, set] =
+        GENERATE(std::pair{"CreateRotator(tank, 0, 'y', 90, 0)", "m:SetGoal(0)"},
+                 std::pair{"CreateAnimator(tank):PlayAnim('/walk.sca', true)", "m:SetRate(0)"});
+    Phases w;
+    w.add_animation("/walk.sca");
+    w.make("tank", "tank", 1, 100.0f, 100.0f);
+    REQUIRE(w.run(std::string("heard = '' m = ") + made +
+                  " ForkThread(function()"
+                  "   WaitFor(m) heard = heard .. 'W' .. GetGameTick() .. ' '"
+                  " end)"
+                  " ForkThread(function()"
+                  "   WaitTicks(2) " +
+                  set +
+                  " heard = heard .. 'S' .. GetGameTick() .. ' '"
+                  " end)"
+                  " ForkThread(function()"
+                  "   WaitTicks(2) heard = heard .. 'O' .. GetGameTick() .. ' '"
+                  " end)"));
+    tick_until([&] { w.sim.tick(); }, "the waiter goes on", 10,
+               [&] { return w.text("heard").find('W') != std::string::npos; });
+    const auto heard = words(w.text("heard"));
+    REQUIRE(heard.size() == 3);
+    CHECK(heard[0][0] == 'S');
+    CHECK(heard[1] == "O" + heard[0].substr(1));
+    CHECK(heard[2] == "W" + heard[0].substr(1));
+}
+
 TEST_CASE("Any unit takes an IssuePause; only one with RULEUCC_Pause or RULEUTC_GenericToggle "
           "pauses",
           "[tick-phases][commands]") {
@@ -751,6 +850,33 @@ TEST_CASE("An animator a motion event sets going plays in that tick's pose", "[t
     CHECK(w.number("played") == Catch::Approx(0.1f));
 }
 
+TEST_CASE("A walk goes by the step of its own tick and the turn of the one before",
+          "[tick-phases]") {
+    Phases w;
+    w.add_animation("/walk.sca");
+    Unit& tank = w.make("tank", "tank", 1, 100.0f, 100.0f);
+    REQUIRE(w.run("walk = CreateAnimator(tank, true):PlayAnim('/walk.sca', true)"));
+    Phases::drive_east(tank);
+    const auto same = [](const osc::sim::Quaternion& a, const osc::sim::Quaternion& b) {
+        return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w;
+    };
+    f32 played = 0.0f;
+    f32 fastest = 0.0f;
+    for (int tick = 0; tick < 12 && played < 0.9f; ++tick) {
+        CAPTURE(tick);
+        const bool turned = !same(tank.orientation(), tank.last_orientation());
+        w.sim.tick();
+        const osc::sim::Vector3& v = tank.tick_velocity();
+        const f32 step = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+        fastest = std::max(fastest, step);
+        const f32 scale = step * 10.0f / tank.max_speed();
+        played += 0.1f * (turned ? std::max(scale, 0.25f) : scale);
+        REQUIRE(w.run("played = walk:GetAnimationFraction()"));
+        CHECK(w.number("played") == Catch::Approx(std::fmod(played, 1.0f)).margin(1e-5));
+    }
+    CHECK(fastest > 0.0f);
+}
+
 TEST_CASE("An animator a silo's OnSiloBuildStart sets going plays in that tick's pose",
           "[tick-phases]") {
     Phases w;
@@ -974,25 +1100,6 @@ TEST_CASE("Each SetConsumptionActive(false) a Lua thread calls banks the request
     }
     REQUIRE(w.number("stopped") > 0);
     CHECK(w.number("income") == Catch::Approx(2.0 * calls));
-}
-
-TEST_CASE("Reclaim is banked in the order phase", "[tick-phases]") {
-    Phases w;
-    w.brain("brain", 0);
-    Unit& eng = w.make("eng", "tank", 1, 100.0f, 100.0f);
-    eng.economy().reclaim_mass = 10.0;
-    w.sim.tick();
-    REQUIRE(w.run(
-        "seen = {} killed = 0 ForkThread(function()"
-        "   killed = GetGameTick() eng:Kill()"
-        "   while true do WaitTicks(1) seen[GetGameTick()] = brain:GetEconomyIncome('MASS') end"
-        " end)"));
-    for (int t = 0; t < 3; ++t) {
-        w.sim.tick();
-    }
-    REQUIRE(w.number("killed") > 0);
-    REQUIRE(w.run("next = seen[killed + 1]"));
-    CHECK(w.number("next") == Catch::Approx(1.0));
 }
 
 TEST_CASE("A resource a Lua thread gives is income at the next economy, stored through it",
@@ -1685,6 +1792,38 @@ void lua_handle(Phases& w, const char* global, osc::sim::Entity& e) {
 }
 
 } // namespace
+
+TEST_CASE("Reclaim is banked in the order phase", "[tick-phases]") {
+    Phases w;
+    w.brain("brain", 0);
+    Unit& eng = w.make("eng", "tank", 1, 100.0f, 100.0f);
+    eng.add_category("RECLAIM");
+    eng.set_build_rate(10.0f);
+    eng.set_max_build_distance(10.0f);
+    REQUIRE(w.run("function Plain:GetReclaimCosts() return 1, 0, 10 end"));
+    auto owned = std::make_unique<osc::sim::Prop>();
+    osc::sim::Prop& wreck = *owned;
+    wreck.set_position({102.0f, 10.0f, 100.0f});
+    wreck.reclaimable_category = true;
+    UnitCommand reclaim;
+    reclaim.type = CommandType::Reclaim;
+    reclaim.target_id = w.sim.entity_registry().register_entity(std::move(owned));
+    lua_handle(w, "wreck", wreck);
+    eng.push_command(reclaim, false);
+    tick_until([&] { w.sim.tick(); }, "the reclaim takes in mass", 20,
+               [&] { return w.sim.get_army(0)->economy().mass.reclaimed > 0.0f; });
+    REQUIRE(w.run(
+        "seen = {} killed = 0 ForkThread(function()"
+        "   killed = GetGameTick() eng:Kill()"
+        "   while true do WaitTicks(1) seen[GetGameTick()] = brain:GetEconomyIncome('MASS') end"
+        " end)"));
+    for (int t = 0; t < 3; ++t) {
+        w.sim.tick();
+    }
+    REQUIRE(w.number("killed") > 0);
+    REQUIRE(w.run("next = seen[killed + 1]"));
+    CHECK(w.number("next") == Catch::Approx(1.0));
+}
 
 TEST_CASE("A chain of attached entities follows its root the tick the root moves, whichever was "
           "made first",
@@ -2675,6 +2814,72 @@ TEST_CASE("A capture, a wait for a ferry and a carrier landing make their target
     }
 }
 
+TEST_CASE("A capture picks a target point on its target before its script hears the focus; a "
+          "guard handing one out picks one more first, in the tick it hands it out",
+          "[tick-phases][focus][targetpoints]") {
+    const bool by_guard = GENERATE(false, true);
+    const bool boned = GENERATE(false, true);
+    CAPTURE(by_guard, boned);
+    const osc::sim::BoneData bones = osc::test::two_target_bones();
+    struct Draws {
+        osc::sim::SimRandom* rng = nullptr;
+        std::string seq;
+    } draws;
+    Phases w;
+    w.sim.random().set_mt19937(true);
+    w.sim.random().seed(1);
+    draws.rng = &w.sim.random();
+    w.sim.random().set_draw_hook(
+        +[](void* ctx, osc::u64) {
+            auto& d = *static_cast<Draws*>(ctx);
+            d.seq += d.rng->caller() ? 'l' : 'e';
+        },
+        &draws);
+    Unit& eng = w.make("eng", "eng", 1, 100.0f, 100.0f);
+    eng.set_build_rate(10.0f);
+    eng.set_max_build_distance(10.0f);
+    eng.add_category("REPAIR");
+    Unit& prize = w.make("prize", "t1", 2, 102.0f, 100.0f);
+    if (boned) {
+        prize.set_bone_data(&bones);
+    }
+    REQUIRE(w.run("heard = ''"
+                  " function Plain:OnAssignedFocusEntity()"
+                  "   heard = heard .. 'focus '"
+                  "   Random()"
+                  " end"));
+    UnitCommand first =
+        order(by_guard ? CommandType::Guard : CommandType::Capture, prize.entity_id());
+    first.command_id = 1;
+    if (by_guard) {
+        Unit& ward = w.make("ward", "eng", 1, 100.0f, 102.0f);
+        ward.set_focus_entity_id(prize.entity_id());
+        first.target_id = ward.entity_id();
+    }
+    eng.push_command(first, false);
+    bool ticked = false;
+    tick_until(
+        [&] {
+            draws.seq.clear();
+            w.sim.tick();
+            ticked = true;
+        },
+        "the capture is made", 10,
+        [&] {
+            const auto& q = eng.command_queue();
+            return ticked && !q.empty() && q.front().type == CommandType::Capture;
+        });
+    const std::string picks = boned ? (by_guard ? "ee" : "e") : "";
+    CHECK(draws.seq == picks + "l");
+    const std::string heard = w.text("heard");
+    CHECK_FALSE(heard.empty());
+    draws.seq.clear();
+    w.sim.tick();
+    w.sim.tick();
+    CHECK(draws.seq.empty());
+    CHECK(w.text("heard") == heard);
+}
+
 TEST_CASE("Units capturing one unit share the work: each tick paid adds its count of captors",
           "[tick-phases][capture]") {
     // Moho's CUnitCaptureTask (faf-re 0x006043E0): each captor's script gives
@@ -2752,17 +2957,13 @@ TEST_CASE("Units capturing one unit share the work: each tick paid adds its coun
         capture({&a, &b});
         for (int t = 0; t < 4; ++t) w.sim.tick();
         REQUIRE(w.run("b:Kill()"));
-        w.sim.tick();
         REQUIRE(b.is_dying());
         CHECK_FALSE(b.is_capturing());
+        CHECK(w.text("heard") == "T lost B 4; B failed T 4; ");
         CHECK(being_captured());
         tick_until([&] { w.sim.tick(); }, "the capture completes", 30, captured);
-        // Killed between ticks 4 and 5, it leaves the count in tick 5's kill
-        // cleanup, which comes after A's step: 10 of 20 done by two, the rest
-        // by A alone. B pays for its 4 ticks only (A for 15), and nothing is
-        // heard when its death ends.
-        CHECK(w.text("heard") == "T lost B 5; B failed T 5; A stop T 15; T captured A 15; ");
-        CHECK(army.economy().energy.stored == Catch::Approx(490.5));
+        CHECK(w.text("heard") == "T lost B 4; B failed T 4; A stop T 16; T captured A 16; ");
+        CHECK(army.economy().energy.stored == Catch::Approx(490.0));
     }
     SECTION("a target its script keeps loses its captor as the task ends") {
         REQUIRE(w.run("handover = false"));
@@ -2866,6 +3067,24 @@ TEST_CASE("Of two units sent to one target, the second keeps off the place the f
     CHECK(a.order_reservation().held);
     tick_until([&] { walk.w.sim.tick(); }, "the first works", 300, [&] { return walk.works(a); });
     CHECK(a.order_reservation().held == !repair);
+}
+
+TEST_CASE("A repairer's or a captor's place is no place another unit stands on",
+          "[tick-phases][approach]") {
+    const bool repair = GENERATE(true, false);
+    const bool stands = GENERATE(false, true);
+    CAPTURE(repair, stands);
+    WorkWalk walk(repair);
+    if (stands) {
+        Unit& other = walk.w.make("other", "tank", 1, walk.place_x(), 100.5f);
+        other.set_collision_shape(
+            {osc::sim::CollisionShapeType::BOX, 0.0f, 0.5f, 0.0f, 0.5f, 0.5f, 0.5f});
+    }
+    Unit& eng = walk.worker("eng", 100.5f);
+    walk.w.sim.tick();
+    REQUIRE(eng.navigator().busy());
+    CHECK(eng.navigator().goal().x == walk.place_x());
+    CHECK(eng.navigator().goal().z == (!stands ? 100.5f : repair ? 98.5f : 102.5f));
 }
 
 TEST_CASE("A repairer in reach that stands where it doesn't fit walks off first",

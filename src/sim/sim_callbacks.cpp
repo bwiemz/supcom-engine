@@ -233,6 +233,19 @@ bool retargetable(CommandType type) {
     }
 }
 
+// The tasks that wake their thread on their command's event (OnEvent(ECommandEvent)); a move's,
+// a guard's and a patrol's only take the new goal.
+bool wakes_on_retarget(CommandType type) {
+    switch (type) {
+    case CommandType::BuildMobile:
+    case CommandType::Reclaim:
+    case CommandType::Repair:
+    case CommandType::Capture:
+    case CommandType::Sacrifice: return true;
+    default: return false;
+    }
+}
+
 void forget_target(UnitCommand& c) {
     c.approached = false;
     c.site_cleared = false;
@@ -275,7 +288,9 @@ void set_command_target(SimState& sim, lua_State* L, const SimCallbackEntry& cb)
     }
     std::vector<SimState::CommandToRetarget> orders;
     std::vector<std::pair<Unit*, UnitCommand*>> heads;
-    for (const auto& [u, c] : orders_with_id(sim, static_cast<u32>(*command))) {
+    std::vector<std::pair<Unit*, UnitCommand*>> walks;
+    const auto id = static_cast<u32>(*command);
+    for (const auto& [u, c] : orders_with_id(sim, id)) {
         if (c->from_patrol || c->from_guard) {
             continue;
         }
@@ -283,6 +298,9 @@ void set_command_target(SimState& sim, lua_State* L, const SimCallbackEntry& cb)
         orders.push_back({u, c, front});
         if (front) {
             heads.emplace_back(u, c);
+        }
+        if (u->walks_for(*c, sim.entity_registry())) {
+            walks.emplace_back(u, c);
         }
     }
     std::optional<std::pair<f32, f32>> footprint;
@@ -294,7 +312,18 @@ void set_command_target(SimState& sim, lua_State* L, const SimCallbackEntry& cb)
     }
     for (const auto& [u, c] : heads) {
         if (!u->destroyed()) {
+            if (c->begun && wakes_on_retarget(c->type)) {
+                u->wake_orders();
+            }
             u->end_moved_work(*c, L, sim.entity_registry());
+        }
+    }
+    SimContext ctx = sim.sim_context();
+    ctx.L = L;
+    for (const auto& [u, c] : walks) {
+        if (!u->destroyed() && !u->command_queue().empty() && &u->command_queue().front() == c &&
+            c->command_id == id) {
+            u->walk_to_moved(*c, ctx);
         }
     }
 }

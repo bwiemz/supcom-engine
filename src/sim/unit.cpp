@@ -308,6 +308,7 @@ void Unit::note_queue_head_impl() {
 }
 
 void Unit::clear_commands(SimContext& ctx, std::optional<CommandType> issued) {
+    const bool unmade = mobile_build_unmade();
     const bool factory_build = building_factory_order();
     const bool upgrade = upgrading();
     if (!issued || issue_stops_move(*issued)) {
@@ -328,6 +329,9 @@ void Unit::clear_commands(SimContext& ctx, std::optional<CommandType> issued) {
         release_build(ctx.L, ctx.registry);
     }
     end_gone_orders(ctx);
+    if (unmade && !order_step_ended()) {
+        call_lua_method(ctx.L, "OnFailedToBuild");
+    }
 }
 
 namespace {
@@ -468,6 +472,7 @@ void Unit::remove_command(u32 id, SimContext& ctx) {
         command_queue_.erase(it);
         return;
     }
+    const bool unmade = mobile_build_unmade();
     while (command_queue_.front().from_guard) {
         command_queue_.pop_front();
     }
@@ -486,6 +491,9 @@ void Unit::remove_command(u32 id, SimContext& ctx) {
         cancel_enhance(L);
     }
     end_gone_orders(ctx);
+    if (unmade && !order_step_ended()) {
+        call_lua_method(L, "OnFailedToBuild");
+    }
 }
 
 std::optional<size_t> Unit::group_factory_build(int index) const {
@@ -536,15 +544,28 @@ void destroy_unfinished(EntityRegistry& registry, lua_State* L, EntityId target_
 
 // A target that's gone goes as nil (faf-re CScriptObject::OnStopBuild).
 void tell_stop_build(const Unit& builder, lua_State* L, int target_ref, const char* order) {
-    if (!L || builder.lua_table_ref() < 0) {
+    if (!L || builder.dead() || builder.lua_table_ref() < 0) {
         return;
     }
     const int top = lua_gettop(L);
     lua_rawgeti(L, LUA_REGISTRYINDEX, builder.lua_table_ref());
+    const int self = lua_gettop(L);
+    if (order && std::string_view(order) == "Repair") {
+        // ~CUnitRepairTask
+        lua_pushstring(L, "ClearWork");
+        lua_gettable(L, self);
+        if (lua_isfunction(L, -1)) {
+            lua_pushvalue(L, self);
+            if (lua_pcall(L, 1, 0, 0) != 0) {
+                spdlog::warn("ClearWork error: {}", lua_tostring(L, -1));
+            }
+        }
+        lua_settop(L, self);
+    }
     lua_pushstring(L, "OnStopBuild");
-    lua_gettable(L, -2);
+    lua_gettable(L, self);
     if (lua_isfunction(L, -1)) {
-        lua_pushvalue(L, -2);
+        lua_pushvalue(L, self);
         if (target_ref >= 0) {
             lua_rawgeti(L, LUA_REGISTRYINDEX, target_ref);
         } else {
@@ -561,7 +582,7 @@ void tell_stop_build(const Unit& builder, lua_State* L, int target_ref, const ch
 }
 
 void tell_build_failed(const Unit& builder, lua_State* L, int frame_ref, const char* order) {
-    if (builder.destroyed() || builder.lua_table_ref() < 0) {
+    if (builder.destroyed() || builder.dead() || builder.lua_table_ref() < 0) {
         return;
     }
     const int top = lua_gettop(L);
@@ -655,7 +676,10 @@ void Unit::on_command_added(const UnitCommand& cmd, bool front_changed) {
 
 void Unit::on_command_removed(u32 cmd_id, CommandType type, bool front_changed) {
     ++owner_weapon_epoch_;
-    if (front_changed) note_unit_step_and_blocker_changed();
+    if (front_changed) {
+        note_unit_step_and_blocker_changed();
+        wake_orders();
+    }
     if (destroyed()) return;
     const EntityRegistry* reg = registry();
     if (!reg) return;
@@ -673,6 +697,7 @@ void Unit::on_command_removed(u32 cmd_id, CommandType type, bool front_changed) 
 void Unit::on_commands_clearing() {
     ++owner_weapon_epoch_;
     note_unit_step_and_blocker_changed();
+    wake_orders();
     if (destroyed()) return;
     const EntityRegistry* reg = registry();
     if (!reg) return;
@@ -1035,10 +1060,21 @@ void Unit::stop_air() {
     navigator_.set_air_hold(air_stop_point());
 }
 
+void Unit::wake_orders() {
+    if (EntityRegistry* reg = registry()) {
+        reg->wake_orders(*this);
+    } else {
+        orders_staged_ = false;
+    }
+}
+
 void Unit::abort_move() {
     aborted_command_ = !command_queue_.empty() && command_queue_.front().begun
                            ? command_queue_.front().command_id
                            : 0;
+    if (navigator_.busy()) {
+        wake_orders();
+    }
     if (is_air_unit()) {
         stop_air();
         return;
@@ -1117,10 +1153,16 @@ bool Unit::nav_step(f64 dt, const map::Terrain* terrain) {
         update_speed_through();
         navigator_.update_air(*this, dt, terrain);
         navigator_.set_ended(!navigator_.busy());
+        if (navigator_.ended()) {
+            wake_orders();
+        }
         return true;
     }
     navigator_.update(*this, nav_speed_, dt, terrain);
     navigator_.set_ended(!navigator_.busy());
+    if (navigator_.ended()) {
+        wake_orders();
+    }
 
     // A sub under the surface, or on its way, keeps its depth as it moves
     // (the ground navigator put it on the surface; see tick_dive).
@@ -1300,7 +1342,7 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
         (!air_flight_ || air_flight_->landing.phase == LandPhase::None) && !factory_assist_build_ &&
         (!structure_cold_ || structure_cold_->assist_pending_bp.empty()) &&
         !(build_target_id_ && build_released_with_order_) && !awaits_rebuild() &&
-        !is_reclaiming() && !is_repairing() && !is_capturing()) {
+        !is_reclaiming() && !is_repairing() && !is_capturing() && !silo_assist_id_) {
         return true;
     }
     // An attack order taken away (cleared, replaced, removed): its task's end.
@@ -1424,11 +1466,10 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
         }
         head = command_queue_.empty() ? nullptr : &command_queue_.front(); // scripts ran
     }
-    // So does a repair (its order's, or a guard's help) and a capture:
-    // stopped or replaced, the unit had gone on Repairing or Capturing,
-    // never idle, its consumption paid each tick for no work.
-    if (is_repairing() &&
-        !(head && (head->type == CommandType::Repair || head->type == CommandType::Guard))) {
+    // So does a repair and a capture: stopped or replaced, the unit had
+    // gone on Repairing or Capturing, never idle, its consumption paid
+    // each tick for no work.
+    if (is_repairing() && !(head && head->type == CommandType::Repair)) {
         stop_repairing(ctx.L, ctx.registry);
         if (order_step_ended()) {
             return false;
@@ -1437,6 +1478,13 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
     }
     if (is_capturing() && !(head && head->type == CommandType::Capture)) {
         stop_capturing(ctx.L, ctx.registry);
+        if (order_step_ended()) {
+            return false;
+        }
+        head = command_queue_.empty() ? nullptr : &command_queue_.front(); // scripts ran
+    }
+    if (silo_assist_id_ && !(head && head->type == CommandType::Repair)) {
+        end_silo_assist(ctx.L, ctx.registry);
         if (order_step_ended()) {
             return false;
         }
@@ -1488,8 +1536,9 @@ void Unit::end_gone_orders(SimContext& ctx) {
         end_script_task(ctx.L);
         return;
     }
-    if (end_gone_loading(ctx) && !transport_id_) {
-        end_gone_tasks(ctx);
+    if (end_gone_loading(ctx) && !transport_id_ && end_gone_tasks(ctx) &&
+        (command_queue_.empty() || !command_queue_.front().begun)) {
+        aim_builder_arms(nullptr, ctx.L);
     }
 }
 
@@ -1706,14 +1755,17 @@ void Unit::set_consumption_active(bool on, ArmyBrain* army) {
     }
 }
 
-void Unit::bank_reclaim(ArmyBrain* army) {
-    const bool banks = !std::exchange(reclaim_held_, false) && army && reclaim_wait_ == 0;
-    if (!economy_) return;
-    economy_->reclaimed_mass = banks ? economy_->reclaim_mass : 0;
-    economy_->reclaimed_energy = banks ? economy_->reclaim_energy : 0;
-    if (army && (economy_->reclaimed_mass != 0.0 || economy_->reclaimed_energy != 0.0)) {
-        army->bank_reclaim(economy_->reclaimed_mass, economy_->reclaimed_energy);
+void Unit::award_reclaim(ArmyBrain* army, f32 taken, f32 rate) {
+    if (!army || !economy_) {
+        return;
     }
+    const f32 share = taken / rate;
+    const f32 energy = economy_->reclaim_energy * share;
+    const f32 mass = economy_->reclaim_mass * share;
+    constexpr f64 dt = SimState::SECONDS_PER_TICK;
+    economy_->reclaimed_mass = mass / dt;
+    economy_->reclaimed_energy = energy / dt;
+    army->bank_reclaim(mass, energy, dt);
 }
 
 namespace {
@@ -1758,6 +1810,16 @@ bool Unit::can_defer_pure_manipulators() const noexcept {
     }
     for (const auto& m : manipulators_) {
         if (m->is_destroyed() || m->has_waiting_thread()) return false;
+        // The deferred batch runs no script.
+        if (m->kind() == Manipulator::Kind::Aim) {
+            const auto& aim = static_cast<const AimManipulator&>(*m);
+            const Weapon* weapon = get_weapon(aim.weapon_index());
+            if (weapon && weapon->fires_through_script() &&
+                (aim.tracking_untold() || ((aim.enabled() || aim.aims_straight_on_disable()) &&
+                                           aim.may_change_tracking()))) {
+                return false;
+            }
+        }
     }
     return true;
 }
@@ -1766,18 +1828,6 @@ void Unit::run_deferred_pure_manipulators(f32 dt) {
     if (!manipulators_deferred_) return;
     manipulators_deferred_ = false;
     if (destroyed() || manipulators_.empty()) return;
-
-    if (can_defer_pose_ && has_aim_manipulator_) {
-        for (const auto& m : manipulators_) {
-            if (!m->is_destroyed() && m->kind() == Manipulator::Kind::Aim && m->enabled()) {
-                const auto* aim = static_cast<const AimManipulator*>(m.get());
-                if (!aim->builder_arm() && aim->has_target()) {
-                    ensure_pose();
-                    break;
-                }
-            }
-        }
-    }
 
     in_manipulator_tick_ = true;
     for (size_t i = 0; i < manipulators_.size(); ++i) {
@@ -1792,9 +1842,17 @@ void Unit::run_deferred_pure_manipulators(f32 dt) {
     if (pose_state_.load(std::memory_order_acquire) == kPosePendingNextTick) {
         pose_state_.store(kPoseDirty, std::memory_order_release);
     }
-    if (!can_defer_pose_) {
+    if (!can_defer_pose_ || aims_in_pose()) {
         update_pose();
     }
+}
+
+bool Unit::aims_in_pose() const {
+    return has_aim_manipulator_ &&
+           std::any_of(manipulators_.begin(), manipulators_.end(), [](const auto& m) {
+               return m->kind() == Manipulator::Kind::Aim &&
+                      static_cast<const AimManipulator&>(*m).turns_in_pose();
+           });
 }
 
 bool Unit::is_stationary_step_fast_path() const noexcept {
@@ -1852,6 +1910,7 @@ void Unit::compute_step_terrain_prepass(const map::Terrain* terrain, bool moho_p
         (is_being_built_ ? 8u : 0u) | ((static_cast<u8>(layer_.kind()) & 0x0Fu) << 4));
     out.snapshot_foot_x = footprint().size_x;
     out.snapshot_foot_z = footprint().size_z;
+    out.snapshot_snaps_to_ground = snaps_to_ground();
 
     const Vector3& tv = tick_velocity_;
     if (!is_air_unit() && !immobile_ && !is_stunned() &&
@@ -1935,12 +1994,8 @@ void Unit::take_step(f64 dt, SimContext& ctx, bool known_stationary) {
             return;
         }
     }
-    const bool health_changed = report_health_band(ctx.L);
-    if (!in_registry()) {
-        return;
-    }
     // Moho's Unit::MotionTick: SiloTick, the stun countdown, then CUnitMotion::MotionTick.
-    const bool silo_ran = tick_silo(dt, ctx);
+    const bool silo_ran = tick_silo(ctx);
     if (!in_registry()) {
         return;
     }
@@ -1954,8 +2009,7 @@ void Unit::take_step(f64 dt, SimContext& ctx, bool known_stationary) {
     // W7-S1 + W9 stationary fast path: idle unattached finished structures and idle ground/naval
     // mobile units on a valid layer with zero velocity/steering/slaved weapons skip the full
     // motion/hover/collision pipeline while preserving exact Moho state and callbacks.
-    const bool stationary =
-        (known_stationary && !health_changed && !silo_ran) || is_stationary_step_fast_path();
+    const bool stationary = (known_stationary && !silo_ran) || is_stationary_step_fast_path();
     if (stationary) {
         drove_ = false;
         common_move_ = (ctx.sim && ctx.sim->moho_pathing()) ? CommonMove::Stood : CommonMove::None;
@@ -2078,11 +2132,7 @@ bool Unit::attached() const {
 void Unit::take_attached_step(f64 dt, SimContext& ctx) {
     // Moho's Unit::MotionTick on CUnitMotion's Attached state: no move of its own.
     if (!dying_) {
-        report_health_band(ctx.L);
-        if (!in_registry()) {
-            return;
-        }
-        tick_silo(dt, ctx);
+        tick_silo(ctx);
         if (!in_registry()) {
             return;
         }
@@ -2310,13 +2360,12 @@ bool Unit::motion_tick(f64 dt, SimContext& ctx) {
     return true;
 }
 
-bool Unit::tick_silo_impl(f64 dt, SimContext& ctx) {
-    if (is_being_built() ||
-        !(silo_building() || (silo_ && !silo_->silo_orders.empty()) || auto_mode_)) {
+bool Unit::tick_silo_impl(SimContext& ctx) {
+    if (is_being_built() || !(auto_mode_ || (silo_ && (silo_->silo_build.stage != SiloStage::Idle ||
+                                                       !silo_->silo_orders.empty())))) {
         return false;
     }
-    // A missile asks through a request of its own (Moho's CAiSiloBuildImpl).
-    update_silo(dt, take_grant(economy().silo_request, ctx) ? 1.0f : 0.0f, ctx.L);
+    update_silo(ctx.L, ctx.sim && ctx.sim->get_army(army()));
     return true;
 }
 
@@ -2585,27 +2634,17 @@ bool Unit::progress_build(f64 dt, EntityRegistry& registry, lua_State* L,
 
 void Unit::finish_build(EntityRegistry& registry, lua_State* L, bool success,
                         map::PathfindingGrid* grid) {
+    const u32 command = build_command_id_;
+    const bool repairs = build_repairs_;
+    const f32 progress = work_progress_;
     // Retire the task before any script can clear or replace the builder's
     // orders. Keep its target and callback name locally for completion.
-    const EntityId target_id = std::exchange(build_target_id_, EntityId());
-    std::string order;
-    if (structure_cold_) {
-        order = std::exchange(structure_cold_->build_order, std::string());
-        structure_cold_->build_time = 0;
-        structure_cold_->build_cost_mass = 0;
-        structure_cold_->build_cost_energy = 0;
+    const auto [target_id, order] = retire_build();
+    const bool mobile = order == "MobileBuild";
+    if (mobile) {
+        mobile_build_ended_ = true;
+        work_progress_ = progress;
     }
-    build_command_id_ = 0;
-    build_released_with_order_ = false;
-    if (std::exchange(build_repairs_, false)) {
-        set_unit_state("Repairing", false);
-    }
-    if (economy_) {
-        economy_->consumption_mass = 0;
-        economy_->consumption_energy = 0;
-        economy_->consumption_active = false;
-    }
-    work_progress_ = 0.0f;
 
     if (success && target_id) {
         if (auto* sim = get_sim(L); sim && order == "Upgrade") {
@@ -2637,7 +2676,7 @@ void Unit::finish_build(EntityRegistry& registry, lua_State* L, bool success,
                               ? static_cast<Unit*>(target)
                               : nullptr;
 
-            // Call target:OnStopBeingBuilt(builder, layer)
+            // target:OnStopBeingBuilt(its creator, layer), as Moho's Unit::Materialize
             if (target_unit && target_unit->lua_table_ref() >= 0) {
                 lua_rawgeti(L, LUA_REGISTRYINDEX, target_unit->lua_table_ref());
                 int target_tbl = lua_gettop(L);
@@ -2645,8 +2684,9 @@ void Unit::finish_build(EntityRegistry& registry, lua_State* L, bool success,
                 lua_gettable(L, target_tbl);
                 if (lua_isfunction(L, -1)) {
                     lua_pushvalue(L, target_tbl); // self
-                    if (lua_table_ref() >= 0) {
-                        lua_rawgeti(L, LUA_REGISTRYINDEX, lua_table_ref());
+                    const int creator = lua_ref_of(registry, target_unit->creator_id());
+                    if (creator >= 0) {
+                        lua_rawgeti(L, LUA_REGISTRYINDEX, creator);
                     } else {
                         lua_pushnil(L);
                     }
@@ -2704,8 +2744,21 @@ void Unit::finish_build(EntityRegistry& registry, lua_State* L, bool success,
             }
         }
 
+        target = registry.find(target_id);
+        if (repairs && target && !target->destroyed() && !order_step_ended() &&
+            !command_queue_.empty() && command_queue_.front().command_id == command &&
+            command_queue_.front().type == CommandType::Repair &&
+            repair_goes_on(*static_cast<Unit*>(target), registry, L)) {
+            return;
+        }
+        if (mobile) {
+            leave_building_state();
+        }
         tell_stop_build(*this, L, lua_ref_of(registry, target_id),
                         order.empty() ? nullptr : order.c_str());
+        if (mobile) {
+            work_progress_ = 0.0f;
+        }
     } else if (target_id) {
         spdlog::debug("finish_build: entity #{} failed/cancelled build of target #{}", entity_id(),
                       target_id);
@@ -2719,7 +2772,7 @@ void Unit::finish_build(EntityRegistry& registry, lua_State* L, bool success,
         }
 
         // Call builder:OnFailedToBuild()
-        if (lua_table_ref() >= 0) {
+        if (lua_table_ref() >= 0 && !dead()) {
             lua_rawgeti(L, LUA_REGISTRYINDEX, lua_table_ref());
             int builder_tbl = lua_gettop(L);
             lua_pushstring(L, "OnFailedToBuild");
@@ -2764,7 +2817,7 @@ void Unit::call_build_callback(lua_State* L, const char* method, Entity* target,
     lua_pop(L, 1);
 }
 
-void Unit::stop_assisting(lua_State* L, EntityRegistry* registry) {
+std::pair<EntityId, std::string> Unit::retire_build() {
     const EntityId target_id = std::exchange(build_target_id_, EntityId());
     std::string order;
     if (structure_cold_) {
@@ -2784,6 +2837,11 @@ void Unit::stop_assisting(lua_State* L, EntityRegistry* registry) {
         economy_->consumption_active = false;
     }
     work_progress_ = 0.0f;
+    return {target_id, std::move(order)};
+}
+
+void Unit::stop_assisting(lua_State* L, EntityRegistry* registry) {
+    const auto [target_id, order] = retire_build();
     // A callback may clear the queue again or begin a new task.
     if (L && registry && target_id) {
         tell_stop_build(*this, L, lua_ref_of(*registry, target_id),
@@ -2860,40 +2918,78 @@ void Unit::seen_while_paused(lua_State* L, f32 fraction) {
     }
 }
 
-void Unit::release_build(lua_State* L, EntityRegistry& registry) {
-    const bool mobile = build_order() == "MobileBuild";
-    stop_assisting(L, &registry);
-    if (mobile && !order_step_ended()) {
-        call_lua_method(L, "OnFailedToBuild");
+void Unit::leave_building_state() {
+    if (!command_queue_.empty()) {
+        command_queue_.front().building = false;
     }
 }
 
-bool Unit::progress_build_assist(f64 dt, EntityRegistry& registry, lua_State* L, f32 efficiency) {
-    auto* target = registry.find(build_target_id_);
-    if (!target || target->destroyed() || !target->is_unit()) return false;
-
-    const f64 bt = build_time();
-    if (bt <= 0) return false;
-
-    if (target->fraction_complete() >= 1.0f)
-        return false;
-
-    if (paused_ || build_rate_ <= 0) {
-        work_progress_ = target->fraction_complete();
-        if (paused_) {
-            seen_while_paused(L, target->fraction_complete());
-        } else {
-            report_build_progress(L, registry, target->entity_id()); // nothing consumed
-        }
-        return true;
+void Unit::release_build(lua_State* L, EntityRegistry& registry) {
+    if (build_order() != "MobileBuild") {
+        stop_assisting(L, &registry);
+        return;
     }
+    // ~CUnitMobileBuildTask: Building goes before its scripts run, the work progress after.
+    const f32 progress = work_progress_;
+    const auto [target_id, order] = retire_build();
+    mobile_build_ended_ = true;
+    leave_building_state();
+    work_progress_ = progress;
+    if (target_id) {
+        tell_stop_build(*this, L, lua_ref_of(registry, target_id), order.c_str());
+    }
+    if (dead() || !order_step_ended()) {
+        call_lua_method(L, "OnFailedToBuild");
+    }
+    work_progress_ = 0.0f;
+}
 
-    f32 progress_rate = build_rate_ / static_cast<f32>(bt);
-    static_cast<Unit*>(target)->materialize(progress_rate * static_cast<f32>(dt) * efficiency);
-    work_progress_ = target->fraction_complete();
-    report_build_progress(L, registry, target->entity_id());
+bool Unit::mobile_build_unmade() const {
+    return !build_target_id_ && !mobile_build_ended_ && !command_queue_.empty() &&
+           command_queue_.front().type == CommandType::BuildMobile && command_queue_.front().begun;
+}
 
-    return work_progress_ < 1.0f;
+void Unit::end_work(SimContext& ctx) {
+    EntityRegistry& registry = ctx.registry;
+    lua_State* L = ctx.L;
+    const bool unmade = mobile_build_unmade();
+    if (is_reclaiming()) {
+        stop_reclaiming(L, &registry);
+    }
+    if (is_repairing()) {
+        stop_repairing(L, registry);
+    }
+    if (is_capturing()) {
+        stop_capturing(L, registry);
+    }
+    if (silo_assist_id_) {
+        end_silo_assist(L, registry);
+    }
+    if (build_target_id_ && !factory_assist_build_) {
+        if (build_order() == "Upgrade") {
+            cancel_upgrade(registry, L);
+        } else {
+            fail_build(registry, L);
+        }
+    }
+    end_guard_build(registry, L);
+    if (awaits_rebuild()) {
+        drop_rebuild();
+    }
+    if (unmade) {
+        release_navigator();
+        mobile_build_ended_ = true;
+        call_lua_method(L, "OnFailedToBuild");
+    }
+    if (is_enhancing()) {
+        cancel_enhance(L);
+    }
+    end_script_task(L);
+    aim_builder_arms(nullptr, L);
+    free_order_reservation(ctx.sim);
+    if (std::exchange(sacrifice_order_, 0) != 0) {
+        destroy_through_script(registry, L);
+    }
 }
 
 void Unit::begin_reclaim(EntityId target_id, lua_State* L, EntityRegistry& registry) {
@@ -2924,8 +3020,9 @@ void Unit::stop_reclaiming(lua_State* L, EntityRegistry* registry) {
     }
     set_unit_state("Reclaiming", false);
     reclaim_target_id_ = EntityId();
-    reclaim_rate_ = 0;
+    reclaim_time_ = 0;
     reclaim_wait_ = 0;
+    aim_builder_arms(nullptr, L);
 }
 
 /// Helper: call OnReclaimed on target, then ensure it's marked destroyed.
@@ -2997,6 +3094,13 @@ bool Unit::reclaim_wears_down(const Entity& target) {
     return target.is_unit() && !static_cast<const Unit&>(target).is_being_built();
 }
 
+namespace {
+
+// FAF's StopReclaimWhenPaused: a paused reclaimer's task steps a prop by this, for nothing.
+constexpr f32 kHeldReclaimRate = 1e-8f;
+
+} // namespace
+
 void Unit::reclaim_from_health(Entity& target) {
     if (target.max_health() <= 0.0f) {
         return;
@@ -3028,7 +3132,7 @@ f32 Unit::reclaim_step(Entity& target, f32 amount) {
 }
 
 bool Unit::wear_down(Unit& target) const {
-    f32 delta = target.max_health() / std::max(1.0f, 10.0f / reclaim_rate_);
+    f32 delta = target.max_health() / reclaim_time_;
     if (target.regen_rate() > 0.0f) {
         delta += target.regen_rate() * 0.1f;
     }
@@ -3078,34 +3182,28 @@ EntityId Unit::reclaim_into_wreck(EntityId target_id, EntityRegistry& registry, 
     return wreck_id;
 }
 
-bool Unit::progress_reclaim(f64 dt, EntityRegistry& registry, lua_State* L) {
+bool Unit::progress_reclaim(bool held, ArmyBrain* army, EntityRegistry& registry, lua_State* L) {
     auto* target = registry.find(reclaim_target_id_);
     if (!target || target->destroyed() || !target->reclaimable()) {
         stop_reclaiming(L, &registry);
         return false;
     }
 
-    if (reclaim_rate_ <= 0) {
+    if (reclaim_time_ <= 0) {
         stop_reclaiming(L, &registry);
         return false;
     }
 
     if (const f32 was = target->fraction_complete(); was > 0.0f) {
-        const f32 step = reclaim_rate_ * static_cast<f32>(dt);
-        const f32 new_frac = reclaim_step(*target, step);
-        work_progress_ = 1.0f - new_frac;
-        if (new_frac > 0.0f) {
+        const f32 rate = held ? kHeldReclaimRate : 1.0f / reclaim_time_;
+        const f32 left = reclaim_step(*target, rate);
+        work_progress_ = 1.0f - left;
+        if (!held) {
+            award_reclaim(army, was - left, rate);
+        }
+        if (left > 0.0f) {
             return true;
         }
-        // Moho's AwardReclaimedResources banks the share Materialize took.
-        if (step > 0.0f && economy_) {
-            const f64 share = static_cast<f64>(was) / static_cast<f64>(step);
-            economy_->reclaim_mass *= share;
-            economy_->reclaim_energy *= share;
-        }
-    } else if (economy_) {
-        economy_->reclaim_mass = 0;
-        economy_->reclaim_energy = 0;
     }
     // A unit under construction reclaimed to nothing isn't ended by the task (CUnitReclaimTask's
     // Complete, Steam 0x62687E-0x626B4F): its own decay check (Unit::decay, Moho's Unit tick)
@@ -3121,18 +3219,23 @@ bool Unit::progress_reclaim(f64 dt, EntityRegistry& registry, lua_State* L) {
     return true;
 }
 
-bool Unit::progress_reclaim_assist(f64 dt, EntityRegistry& registry, lua_State* L) {
+bool Unit::progress_reclaim_assist(bool held, ArmyBrain* army, EntityRegistry& registry,
+                                   lua_State* L) {
     auto* target = registry.find(reclaim_target_id_);
     if (!target || target->destroyed())
         return false;
 
-    if (reclaim_rate_ <= 0)
+    if (reclaim_time_ <= 0) {
         return false;
+    }
 
     if (reclaim_wait_ > 0) {
         if (reclaim_wait_ == 2) {
             if (!reclaim_arm_ready(*target)) {
                 return true;
+            }
+            if (!price_reclaim(*target, L)) {
+                return false;
             }
             set_unit_state("Reclaiming", true);
             reclaim_from_health(*target);
@@ -3144,6 +3247,9 @@ bool Unit::progress_reclaim_assist(f64 dt, EntityRegistry& registry, lua_State* 
 
     if (reclaim_wears_down(*target)) {
         if (reclaim_arm_ready(*target)) {
+            if (!time_reclaim(*target, L)) {
+                return false;
+            }
             set_unit_state("Reclaiming", true);
             // Its reclaim task's Starting state, a guard's as anyone's: the
             // unit is its focus each tick it wears it down.
@@ -3163,13 +3269,19 @@ bool Unit::progress_reclaim_assist(f64 dt, EntityRegistry& registry, lua_State* 
         return true;
     }
 
-    if (target->fraction_complete() <= 0.0f)
+    const f32 was = target->fraction_complete();
+    if (was <= 0.0f) {
         return false;
+    }
 
-    const f32 new_frac = reclaim_step(*target, reclaim_rate_ * static_cast<f32>(dt));
-    work_progress_ = 1.0f - new_frac;
+    const f32 rate = held ? kHeldReclaimRate : 1.0f / reclaim_time_;
+    const f32 left = reclaim_step(*target, rate);
+    work_progress_ = 1.0f - left;
+    if (!held) {
+        award_reclaim(army, was - left, rate);
+    }
 
-    return new_frac > 0.0f;
+    return left > 0.0f;
 }
 
 BuildEconomy blueprint_build_economy(lua_State* L, const std::string& blueprint_id) {
@@ -3271,6 +3383,33 @@ bool Unit::upgrades() const {
            has_unit_state("Upgrading");
 }
 
+bool Unit::take_on_repair(const Unit& target, lua_State* L) {
+    const BuildEconomy costs = blueprint_build_economy(L, target.unit_id());
+    if (costs.time <= 0) {
+        return false;
+    }
+    auto& sc = ensure_structure_cold();
+    sc.repair_build_time = costs.time;
+    sc.repair_cost_mass = costs.mass;
+    sc.repair_cost_energy = costs.energy;
+    sc.repair_inherits_work = target.enhances();
+    repair_target_id_ = target.entity_id();
+    auto& ec = economy();
+    ec.consumption_mass = costs.mass * static_cast<f64>(build_rate_) / costs.time;
+    ec.consumption_energy = costs.energy * static_cast<f64>(build_rate_) / costs.time;
+    ec.consumption_active = true;
+    return true;
+}
+
+bool Unit::repair_goes_on(Unit& target, EntityRegistry& registry, lua_State* L) {
+    if ((target.health() >= target.max_health() && !target.shield_needs_repair(registry, L)) ||
+        !take_on_repair(target, L)) {
+        return false;
+    }
+    set_unit_state(UnitState::Repairing, true);
+    return true;
+}
+
 bool Unit::start_repair(const UnitCommand& cmd, EntityRegistry& registry,
                         lua_State* L) {
     auto* target = registry.find(cmd.target_id);
@@ -3279,48 +3418,18 @@ bool Unit::start_repair(const UnitCommand& cmd, EntityRegistry& registry,
 
     // Don't repair units that are being built (use build-assist instead)
     if (target_unit->is_being_built()) return false;
-    const bool enhancing = target_unit->enhances();
     if (target->health() >= target->max_health() &&
-        !target_unit->shield_needs_repair(registry, L) && !enhancing) {
+        !target_unit->shield_needs_repair(registry, L) && !target_unit->enhances()) {
         return false;
     }
 
-    // Its blueprint's BuildTime/BuildCostMass/BuildCostEnergy
-    const BuildEconomy costs = blueprint_build_economy(L, target_unit->unit_id());
-    if (costs.time <= 0) {
-        if (structure_cold_) {
-            structure_cold_->repair_build_time = costs.time;
-            structure_cold_->repair_cost_mass = costs.mass;
-            structure_cold_->repair_cost_energy = costs.energy;
-        }
+    if (!take_on_repair(*target_unit, L)) {
         return false;
-    }
-    auto& sc = ensure_structure_cold();
-    sc.repair_build_time = costs.time;
-    sc.repair_cost_mass = costs.mass;
-    sc.repair_cost_energy = costs.energy;
-
-    repair_target_id_ = cmd.target_id;
-    sc.repair_inherits_work = enhancing;
-
-    // Set economy consumption (same formula as build)
-    {
-        auto& ec = economy();
-        ec.consumption_mass =
-            sc.repair_cost_mass * static_cast<f64>(build_rate_) / sc.repair_build_time;
-        ec.consumption_energy =
-            sc.repair_cost_energy * static_cast<f64>(build_rate_) / sc.repair_build_time;
-        ec.consumption_active = true;
     }
 
     spdlog::debug("start_repair: entity #{} repairing #{} "
                   "(BuildTime={:.0f} BuildRate={:.1f})",
-                  entity_id(), cmd.target_id, sc.repair_build_time, build_rate_);
-
-    {
-        const Vector3 at = target->position();
-        aim_builder_arms(&at, L);
-    }
+                  entity_id(), cmd.target_id, structure_cold_->repair_build_time, build_rate_);
 
     // The repaired unit is its focus (CBuildTaskHelper::SetFocus, from
     // CUnitRepairTask): OnAssignedFocusEntity, then OnStartBuild
@@ -3605,6 +3714,14 @@ bool Unit::start_capture(const UnitCommand& cmd, EntityRegistry& registry, lua_S
     if (!target || !target->is_unit() || static_cast<Unit*>(target)->is_being_built()) {
         return false;
     }
+    aim_builder_arms_at(static_cast<const Unit&>(*target), L);
+    if (order_step_ended()) {
+        return false;
+    }
+    target = registry.find(target_id);
+    if (!target || !target->is_unit()) {
+        return false;
+    }
     const std::optional<CaptureCosts> costs =
         capture_costs(L, *this, static_cast<const Unit&>(*target), registry);
     if (order_step_ended()) {
@@ -3640,11 +3757,6 @@ bool Unit::start_capture(const UnitCommand& cmd, EntityRegistry& registry, lua_S
                  "{} captor(s))",
                  entity_id(), target_id, capture_ticks_, costs->energy, costs->mass,
                  target_unit->captor_count_);
-
-    {
-        const Vector3 at = target->position();
-        aim_builder_arms(&at, L);
-    }
 
     // DoCallback(true): the target hears OnStartBeingCaptured, then the
     // captor OnStartCapture (each script may end the capture, or the unit)
@@ -4248,7 +4360,7 @@ void Unit::warp(const map::Terrain* terrain, const Vector3& at, lua_State* L) {
     }
     set_position(p);
     motion_pos_ = p;
-    motion_target_ = p;
+    set_motion_target(p);
     note_snap(); // a jump, not drawn sliding there
     place_now();
     // CUnitMotion::Warp advances its coords twice: no velocity is left to coast on.
@@ -4770,6 +4882,7 @@ bool Unit::coast_moho(const map::Terrain* terrain) {
         if (const StepPrepass* pre = g_step_prepass;
             pre && pre->unit == this && pre->has_coast_moho && pre->terrain_epoch &&
             *pre->terrain_epoch == pre->snapshot_terrain_epoch && !turned_in_place_ &&
+            pre->snapshot_snaps_to_ground == snaps_to_ground() &&
             unit_same_f32(pre->coast_accel_mult, accel_mult_) &&
             pre->coast_platform ==
                 (structure_cold_ ? structure_cold_->raised_platform_id : EntityId{}) &&
@@ -4833,6 +4946,11 @@ bool Unit::brake_in_place(bool moho) {
                      motion_velocity_.z * osc::dmath::cos(heading)) *
                     10.0f;
     return true;
+}
+
+void Unit::set_motion_target(const Vector3& p) {
+    const SimState* sim = navigator_.sim_state();
+    motion_target_ = sim ? sim->keep_motion_target(p, army()) : p;
 }
 
 void Unit::stop_motion(bool through) {
@@ -4972,6 +5090,7 @@ Unit::GroundStance Unit::ground_stance(const map::Terrain* terrain, f32 x, f32 z
         pre && pre->unit == this && pre->has_ground_stance && pre->terrain_epoch &&
         *pre->terrain_epoch == pre->snapshot_terrain_epoch &&
         pre->ground_stance_normalize == normalize &&
+        pre->snapshot_snaps_to_ground == snaps_to_ground() &&
         pre->ground_stance_platform ==
             (structure_cold_ ? structure_cold_->raised_platform_id : EntityId{}) &&
         unit_same_f32(pre->snapshot_pending_pos.x, x) &&
@@ -5496,7 +5615,8 @@ bool Unit::tick_idle_landing(f64 dt, SimContext& ctx, bool flown) {
         if (gx * gx + gz * gz > start_turn_distance_ * start_turn_distance_) {
             return hold();
         }
-        if (!prepare_move(*this, *ctx.terrain, sim.occupancy(), sim.move_bounds(army()), target)) {
+        if (!prepare_move(*this, *ctx.terrain, sim.occupancy(), sim.move_bounds(army()), target, 0,
+                          nullptr, {true, &sim})) {
             land.idle_since = now; // and looks again later
             set_unit_state("CannotFindPlaceToLand", true);
             return hold();
@@ -5860,36 +5980,6 @@ void Unit::notify_focus_assigned(lua_State* L) {
     }
 }
 
-bool Unit::report_health_band_impl(lua_State* L) {
-    const f32 band = max_health() > 0
-                         ? std::floor(std::clamp(health() / max_health(), 0.0f, 1.0f) * 4.0f) / 4.0f
-                         : 1.0f;
-    if (band == health_band_) {
-        return false;
-    }
-    const f32 old = health_band_;
-    health_band_ = band;
-    if (is_being_built() || !L || lua_table_ref() < 0) {
-        return false;
-    }
-    lua_rawgeti(L, LUA_REGISTRYINDEX, lua_table_ref());
-    lua_pushstring(L, "OnHealthChanged");
-    lua_gettable(L, -2);
-    if (!lua_isfunction(L, -1)) {
-        lua_pop(L, 2);
-        return false;
-    }
-    lua_pushvalue(L, -2);
-    lua_pushnumber(L, band);
-    lua_pushnumber(L, old);
-    if (lua_pcall(L, 3, 0, 0) != 0) {
-        spdlog::warn("OnHealthChanged error: {}", lua_tostring(L, -1));
-        lua_pop(L, 1);
-    }
-    lua_pop(L, 1);
-    return true;
-}
-
 void Unit::call_lua_method_with_entity(lua_State* L, const char* method_name,
                                         Entity* arg_entity) {
     if (lua_table_ref() < 0) return;
@@ -5940,6 +6030,39 @@ void Unit::on_bone_data_changed() {
     rebuild_manipulator_flags();
     pose_order_dirty_ = true;
     pose_state_.store(kPoseDirty, std::memory_order_release);
+}
+
+bool Unit::aims_alone(const AimManipulator& aim) const {
+    const BoneData* bd = bone_data();
+    if (!bd || !bd->is_valid(aim.yaw_bone())) {
+        return true;
+    }
+    const auto above = [&](i32 bone) {
+        for (i32 b = aim.yaw_bone(); b >= 0; b = bd->bones[static_cast<size_t>(b)].parent_index) {
+            if (b == bone) {
+                return true;
+            }
+        }
+        return false;
+    };
+    return std::none_of(manipulators_.begin(), manipulators_.end(), [&](const auto& m) {
+        if (m.get() == &aim || m->is_destroyed()) {
+            return false;
+        }
+        switch (m->kind()) {
+        case Manipulator::Kind::Anim: return true;
+        case Manipulator::Kind::Aim: {
+            const auto& other = static_cast<const AimManipulator&>(*m);
+            return above(other.yaw_bone()) || above(other.pitch_bone());
+        }
+        case Manipulator::Kind::Slaver:
+            return above(static_cast<const SlaverManipulator&>(*m).slave_bone());
+        case Manipulator::Kind::Rotate:
+        case Manipulator::Kind::Thrust:
+        case Manipulator::Kind::BoneEntity: return above(m->bone_index());
+        default: return false;
+        }
+    });
 }
 
 void Unit::rebuild_manipulator_flags() {
@@ -6011,6 +6134,12 @@ void Unit::rebuild_manipulator_flags() {
             has_non_simple_pose = true;
             has_external_manip_ = true;
             break;
+        }
+    }
+    for (const auto& m : manipulators_) {
+        if (m->kind() == Manipulator::Kind::Aim && !m->is_destroyed()) {
+            auto& aim = static_cast<AimManipulator&>(*m);
+            aim.set_alone(aims_alone(aim));
         }
     }
     const BoneData* bd = bone_data();
@@ -6169,16 +6298,24 @@ void Unit::aim_builder_arms(const Vector3* at, lua_State* L) {
     }
 }
 
-f32 Unit::anim_motion_scale(f32 dt) const {
-    if (max_speed_ <= 0 || dt <= 0) {
+void Unit::aim_builder_arms_at(const Unit& target, lua_State* L) {
+    const Vector3 at = target.bone_world_transform(-1).position;
+    aim_builder_arms(&at, L);
+}
+
+bool Unit::moves_backward() const {
+    const Vector3& v = step_velocity();
+    const Vector3 ahead = forward_moho(orientation());
+    return v.y * ahead.y + v.z * ahead.z + v.x * ahead.x < 0.0f;
+}
+
+f32 Unit::anim_motion_scale() const {
+    if (max_speed_ <= 0) {
         return 1.0f;
     }
-    // Moho's CAnimationManipulator reads the committed transforms, which this tick's motion has
-    // not advanced yet.
-    const Vector3& p = position();
-    const Vector3& was = last_position();
-    const Vector3 d{p.x - was.x, p.y - was.y, p.z - was.z};
-    const f32 scale = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z) / dt / max_speed_;
+    const Vector3& v = step_velocity();
+    const f32 scale = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z) / max_speed_ * 10.0f;
+    // The turn is the last tick's: Moho compares the committed transforms.
     const Quaternion& q = orientation();
     const Quaternion& turned = last_orientation();
     if ((q.x != turned.x || q.y != turned.y || q.z != turned.z || q.w != turned.w) &&
@@ -6195,11 +6332,6 @@ namespace {
 bool aims_straight_while_disabled(const Manipulator& m) {
     return m.kind() == Manipulator::Kind::Aim &&
            static_cast<const AimManipulator&>(m).aims_straight_on_disable();
-}
-
-bool is_builder_arm(const Manipulator& m) {
-    return m.kind() == Manipulator::Kind::Aim &&
-           static_cast<const AimManipulator&>(m).builder_arm();
 }
 
 /// A thread waiting for `m` goes on once it is at its goal -- reached in this
@@ -6236,6 +6368,10 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
         return;
     }
 
+    if (has_aim_manipulator_) {
+        aim_weapons();
+    }
+
     // W7-S2 Phase B: Defer pure, self-contained, non-Seabed manipulators to the post-unit-walk
     // parallel batch (disjoint per-unit m->tick(dt) + !can_defer_pose_ update_pose()).
     if (g_deferred_manip_sink && can_defer_pure_manipulators()) {
@@ -6244,24 +6380,15 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
         return;
     }
 
-    // If any enabled AimManipulator is actively tracking a target or any manipulator may wake a
-    // waiting Lua thread while pose was deferred from T-1, materialize the exact T-1 pose BEFORE
-    // any manipulator ticks this tick, and suppress mid-loop re-materialization so later
-    // manipulators and resumed threads see the exact T-1 pose (matching Moho's post-tick
-    // UpdatePose timing).
+    // If any manipulator may wake a waiting Lua thread while pose was deferred from T-1,
+    // materialize the exact T-1 pose BEFORE any manipulator ticks this tick, and suppress
+    // mid-loop re-materialization so later manipulators and resumed threads see the exact T-1
+    // pose (matching Moho's post-tick UpdatePose timing).
     if (can_defer_pose_) {
         for (const auto& m : manipulators_) {
-            if (m->is_destroyed()) continue;
-            if (m->has_waiting_thread()) {
+            if (!m->is_destroyed() && m->has_waiting_thread()) {
                 ensure_pose();
                 break;
-            }
-            if (has_aim_manipulator_ && m->kind() == Manipulator::Kind::Aim && m->enabled()) {
-                const auto* aim = static_cast<const AimManipulator*>(m.get());
-                if (!aim->builder_arm() && aim->has_target()) {
-                    ensure_pose();
-                    break;
-                }
             }
         }
     }
@@ -6273,7 +6400,7 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
         Manipulator* m = manipulators_[i].get();
         if (m->is_destroyed() || !(m->enabled() || aims_straight_while_disabled(*m))) continue;
         m->tick(dt);
-        if (!is_builder_arm(*m)) {
+        if (m->kind() != Manipulator::Kind::Aim) {
             wake_waiting_thread(*m, L);
         }
     }
@@ -6299,12 +6426,13 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
     } else if (pose_state_.load(std::memory_order_acquire) == kPosePendingNextTick) {
         pose_state_.store(kPoseDirty, std::memory_order_release);
     }
-    if (!can_defer_pose_) {
+    if (!can_defer_pose_ || aims_in_pose()) {
         update_pose();
     }
-    // Moho's CBuilderArmManipulator turns in the pose being built, and tells
-    // the builder and the scripts from there.
-    if (has_builder_arm_) {
+    // Moho's aim controllers turn in the pose being built, and tell the builder and the scripts
+    // from there.
+    if (has_aim_manipulator_) {
+        report_tracking(L);
         for (size_t i = 0; i < manipulators_.size(); ++i) {
             Manipulator* m = manipulators_[i].get();
             if (m->kind() != Manipulator::Kind::Aim || m->is_destroyed()) {
@@ -6312,6 +6440,9 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
             }
             auto* arm = static_cast<AimManipulator*>(m);
             if (!arm->builder_arm()) {
+                if (arm->enabled() || arm->aims_straight_on_disable()) {
+                    wake_waiting_thread(*arm, L);
+                }
                 continue;
             }
             arm->note_pose();
@@ -6319,7 +6450,8 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
                 continue;
             }
             builder_on_target_ = arm->has_target() && arm->on_target();
-            if (arm->tracking() != arm->was_tracking() && L) {
+            if (arm->tracking_untold() && L) {
+                arm->set_tracking_told();
                 call_lua_method(L, arm->tracking() ? "OnStartBuilderTracking"
                                                    : "OnStopBuilderTracking");
             }
@@ -6330,6 +6462,56 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
     }
     if (has_collision_detector_) {
         check_collision_detectors(L);
+    }
+}
+
+void Unit::aim_weapons() {
+    if (dying_ || is_stunned() || is_being_built()) {
+        return;
+    }
+    for (const auto& m : manipulators_) {
+        if (m->kind() != Manipulator::Kind::Aim || m->is_destroyed()) {
+            continue;
+        }
+        auto& aim = static_cast<AimManipulator&>(*m);
+        if (aim.builder_arm() || !(aim.enabled() || aim.aims_straight_on_disable())) {
+            continue;
+        }
+        if (Weapon* weapon = get_weapon(aim.weapon_index())) {
+            weapon->aim(aim, *this);
+        }
+    }
+}
+
+void Unit::report_tracking(lua_State* L) {
+    struct Change {
+        i32 precedence;
+        i32 weapon;
+        std::string label;
+        bool tracking;
+    };
+    std::vector<Change> changes;
+    for (const auto& m : manipulators_) {
+        if (m->kind() != Manipulator::Kind::Aim || m->is_destroyed()) {
+            continue;
+        }
+        auto& aim = static_cast<AimManipulator&>(*m);
+        if (!aim.builder_arm() && aim.tracking_untold()) {
+            aim.set_tracking_told();
+            changes.push_back({aim.precedence(), aim.weapon_index(), aim.label(), aim.tracking()});
+        }
+    }
+    std::stable_sort(changes.begin(), changes.end(),
+                     [](const Change& a, const Change& b) { return a.precedence < b.precedence; });
+    for (const Change& c : changes) {
+        if (destroyed() || dying_) {
+            return;
+        }
+        const Weapon* weapon = get_weapon(c.weapon);
+        if (weapon && weapon->fires_through_script()) {
+            weapon->call_script(L, c.tracking ? "OnStartTracking" : "OnStopTracking",
+                                c.label.c_str());
+        }
     }
 }
 
@@ -6767,21 +6949,24 @@ void call_with_weapon(lua_State* L, const Unit& unit, const char* method, const 
     lua_settop(L, top);
 }
 
-/// self:method() on the unit's script as a number: `fallback` when it has no
-/// such method, answers no number or fails (its error logged, as Moho's
-/// RunScript logs it).
-f64 script_number(lua_State* L, const Unit& unit, const char* method, f64 fallback) {
-    if (!L || unit.lua_table_ref() < 0) return fallback;
+/// self:method() on the unit's script as a number, 0 if it fails (logged, as Moho's RunScript).
+f32 script_number(lua_State* L, const Unit& unit, const char* method, f32 unscripted) {
+    if (!L || unit.lua_table_ref() < 0) {
+        return unscripted;
+    }
     const int top = lua_gettop(L);
     lua_rawgeti(L, LUA_REGISTRYINDEX, unit.lua_table_ref());
     const int self = lua_gettop(L);
     lua_pushstring(L, method);
     lua_gettable(L, self);
-    f64 value = fallback;
+    f32 value = 0.0f;
     if (lua_isfunction(L, -1)) {
         lua_pushvalue(L, self);
-        if (lua_pcall(L, 1, 1, 0) != 0) log_script_warning(&unit, method, lua_tostring(L, -1));
-        else if (lua_type(L, -1) == LUA_TNUMBER) value = lua_tonumber(L, -1);
+        if (lua_pcall(L, 1, 1, 0) != 0) {
+            log_script_warning(&unit, method, lua_tostring(L, -1));
+        } else if (lua_type(L, -1) == LUA_TNUMBER) {
+            value = static_cast<f32>(lua_tonumber(L, -1));
+        }
     }
     lua_settop(L, top);
     return value;
@@ -6835,120 +7020,154 @@ i32 Unit::silo_build_count(bool nuke) const {
     return static_cast<i32>(std::count(silo_->silo_orders.begin(), silo_->silo_orders.end(), nuke));
 }
 
-void Unit::update_silo(f64 dt, f32 efficiency, lua_State* L) {
-    if (!silo_building()) {
-        // A paused unit starts nothing.
-        if (paused_) return;
-        // Ordered builds come first, oldest first (one for a kind the unit
-        // can't build is dropped); in auto mode, then, a kind with room.
-        if (silo_) {
-            while (!silo_->silo_orders.empty() && !silo_weapon(silo_->silo_orders.front()))
-                silo_->silo_orders.pop_front();
-        }
-        std::optional<bool> kind;
-        if (silo_ && !silo_->silo_orders.empty()) {
-            kind = silo_->silo_orders.front();
-        } else if (auto_mode_) {
-            for (const bool nuke : {true, false}) {
-                if (silo_weapon(nuke) && silo_ammo(nuke) < silo_max_storage(nuke)) {
-                    kind = nuke;
-                    break;
-                }
-            }
-        }
-        // A full storage waits for a missile to be fired.
-        if (!kind || silo_ammo(*kind) >= silo_max_storage(*kind)) return;
-        Weapon* weapon = silo_weapon(*kind);
-        const MissileCost cost = missile_cost(L, weapon->projectile_bp_id);
-        if (cost.build_time <= 0) {
-            // Nothing to build: its projectile has no Economy.
-            if (silo_ && !silo_->silo_orders.empty()) silo_->silo_orders.pop_front();
-            return;
-        }
-        auto& s = ensure_silo();
-        s.silo_build = {weapon->weapon_index, *kind, 0.0, cost.build_time, cost.energy, cost.mass};
-        s.silo_build.progress = silo_blocks_progress(std::exchange(s.silo_blocks, 0));
-        set_unit_state("SiloBuildingAmmo", true);
-        call_with_weapon(L, *this, "OnSiloBuildStart", *weapon);
-        if (!silo_building()) {
-            return;
-        }
-        // Its first block goes down next tick, once the economy has its
-        // request.
-    } else {
-        auto& s = *silo_;
-        // Its weapon switched off: the missile is abandoned (the builds
-        // ordered wait for a weapon; retail's scripts StopSiloBuild when an
-        // enhancement removes one).
-        const auto index = static_cast<size_t>(s.silo_build.weapon);
-        if (index >= weapons_.size() || !weapons_[index]->enabled) {
-            abandon_silo_build();
-            return;
-        }
-        if (paused_ || build_rate_ <= 0) {
-            if (economy_) {
-                economy_->silo_energy = 0;
-                economy_->silo_mass = 0;
-            }
-            return;
-        }
-        s.silo_build.progress =
-            std::min(1.0, s.silo_build.progress + static_cast<f64>(build_rate_) * dt /
-                                                      s.silo_build.build_time * efficiency);
-        if (!is_building() && !enhancing_) work_progress_ = static_cast<f32>(s.silo_build.progress);
-        // Done, allowing for the rounding of its blocks' sum.
-        if (s.silo_build.progress >= 1.0 - 1e-9) {
-            // Done (Moho's SiloTick, SBS_Finish): its script hears OnSiloBuildEnd and OnNukeArmed,
-            // then the missile goes into storage and the order it was for is met.
-            const bool nuke = s.silo_build.nuke;
-            end_silo_build(L);
-            give_silo_ammo(nuke, 1);
-            spdlog::debug("Silo: {} #{} built a {} missile ({} stored)", unit_id_, entity_id(),
-                          nuke ? "nuclear" : "tactical", silo_ammo(nuke));
-            if (silo_ && !silo_->silo_orders.empty() && silo_->silo_orders.front() == nuke)
-                silo_->silo_orders.pop_front();
-            return;
-        }
+bool Unit::order_silo_build(bool nuke) {
+    if (!silo_weapon(nuke) || silo_ammo(nuke) + silo_build_count(nuke) >= silo_max_storage(nuke)) {
+        return false;
     }
-    if (paused_ || build_rate_ <= 0 || !silo_) return;
-    // What it asks of the economy: the missile's cost over its build time at
-    // the unit's build rate, as adjacency adjusts it (the engine asks the
-    // unit's script for its EnergyBuildAdjMod and MassBuildAdjMod).
-    const f64 per_second = static_cast<f64>(build_rate_) / silo_->silo_build.build_time;
+    ensure_silo().silo_orders.push_back(nuke);
+    return true;
+}
+
+void Unit::update_silo(lua_State* L, bool billed) {
+    if (paused_) {
+        return;
+    }
+    switch (silo_ ? silo_->silo_build.stage : SiloStage::Idle) {
+    case SiloStage::Idle:
+        if (silo_ && !silo_->silo_orders.empty()) {
+            silo_->silo_build.stage = SiloStage::Prepare;
+        } else if (auto_mode_ && !order_silo_build(false)) {
+            order_silo_build(true);
+        }
+        return;
+    case SiloStage::Prepare: prepare_silo_build(L); return;
+    case SiloStage::Active: lay_silo_segment(billed); return;
+    case SiloStage::Finish: finish_silo_build(L); return;
+    }
+}
+
+void Unit::prepare_silo_build(lua_State* L) {
+    auto& s = *silo_;
+    SiloBuild& b = s.silo_build;
+    if (s.silo_orders.empty()) {
+        b.stage = SiloStage::Idle;
+        return;
+    }
+    const bool nuke = s.silo_orders.front();
+    Weapon* weapon = silo_weapon(nuke);
+    const MissileCost cost = weapon ? missile_cost(L, weapon->projectile_bp_id) : MissileCost{};
+    if (cost.build_time <= 0) {
+        s.silo_orders.pop_front();
+        b.stage = SiloStage::Idle;
+        return;
+    }
+    const f32 rate = std::max(0.1f, script_number(L, *this, "GetEconomyBuildRate", build_rate_));
+    const f32 energy_adj = script_number(L, *this, "GetEnergyBuildAdjMod", 1.0f);
+    const f32 mass_adj = script_number(L, *this, "GetMassBuildAdjMod", 1.0f);
+    b.weapon = weapon->weapon_index;
+    b.nuke = nuke;
+    b.build_time = cost.build_time;
+    b.energy = cost.energy;
+    b.mass = cost.mass;
+    b.segments = static_cast<f32>(cost.build_time) * 10.0f / rate;
+    b.segment_cost = {static_cast<f32>(cost.mass) * mass_adj / b.segments,
+                      static_cast<f32>(cost.energy) * energy_adj / b.segments};
+    economy().silo_request = EconRequest{b.segment_cost, {}};
+    b.stage = SiloStage::Active;
+    set_silo_upkeep(b.segment_cost);
+    set_unit_state("SiloBuildingAmmo", true);
+    call_with_weapon(L, *this, "OnSiloBuildStart", *weapon);
+}
+
+void Unit::lay_silo_segment(bool billed) {
+    SiloBuild& b = silo_->silo_build;
+    const std::optional<EconValue> paid =
+        billed ? economy().silo_request.take() : std::optional<EconValue>{EconValue{}};
+    if (paid) {
+        economy().spend(*paid, SimState::SECONDS_PER_TICK);
+        if (!is_building() && !enhancing_) {
+            work_progress_ = b.progress();
+        }
+        b.laid += 1.0f;
+    }
+    if (b.laid >= b.segments) {
+        b.stage = SiloStage::Finish;
+    }
+}
+
+void Unit::finish_silo_build(lua_State* L) {
+    auto& s = *silo_;
+    set_silo_upkeep({});
+    set_unit_state("SiloBuildingAmmo", false);
+    if (!is_building() && !enhancing_) {
+        work_progress_ = 0;
+    }
+    if (!s.silo_orders.empty()) {
+        const bool nuke = s.silo_orders.front();
+        const auto index = static_cast<size_t>(s.silo_build.weapon);
+        if (index < weapons_.size()) {
+            call_with_weapon(L, *this, "OnSiloBuildEnd", *weapons_[index]);
+            if (!in_registry()) {
+                return;
+            }
+            call_with_weapon(L, *this, "OnNukeArmed", *weapons_[index]);
+            if (!in_registry()) {
+                return;
+            }
+        }
+        give_silo_ammo(nuke, 1);
+        spdlog::debug("Silo: {} #{} built a {} missile ({} stored)", unit_id_, entity_id(),
+                      nuke ? "nuclear" : "tactical", silo_ammo(nuke));
+        if (!s.silo_orders.empty()) {
+            s.silo_orders.pop_front();
+        }
+        s.silo_build.laid = 0.0f;
+    }
+    s.silo_build.stage = SiloStage::Idle;
+}
+
+void Unit::set_silo_upkeep(EconValue per_tick) {
+    if (!economy_ && per_tick.mass == 0.0f && per_tick.energy == 0.0f) {
+        return;
+    }
     auto& ec = economy();
-    ec.silo_energy = silo_->silo_build.energy *
-                     script_number(L, *this, "GetEnergyBuildAdjMod", 1.0) * per_second;
-    ec.silo_mass =
-        silo_->silo_build.mass * script_number(L, *this, "GetMassBuildAdjMod", 1.0) * per_second;
+    ec.silo_mass = static_cast<f64>(per_tick.mass) / SimState::SECONDS_PER_TICK;
+    ec.silo_energy = static_cast<f64>(per_tick.energy) / SimState::SECONDS_PER_TICK;
 }
 
 void Unit::abandon_silo_build() {
-    if (!silo_building()) return;
-    silo_->silo_build = {};
-    if (economy_) {
-        economy_->silo_energy = 0;
-        economy_->silo_mass = 0;
+    if (!silo_) {
+        return;
     }
-    set_unit_state("SiloBuildingAmmo", false);
-    if (!is_building() && !enhancing_) work_progress_ = 0;
-}
-
-void Unit::end_silo_build(lua_State* L) {
-    if (!silo_building()) return;
-    const auto index = static_cast<size_t>(silo_->silo_build.weapon);
-    abandon_silo_build();
-    if (index >= weapons_.size()) return;
-    // For a missile of either kind (DispatchWeaponCallback): retail's OnNukeArmed has its brain
-    // announce it when the blueprint's Audio names a NukeArmed sound
-    call_with_weapon(L, *this, "OnSiloBuildEnd", *weapons_[index]);
-    call_with_weapon(L, *this, "OnNukeArmed", *weapons_[index]);
+    if (economy_) {
+        economy_->silo_request = {};
+    }
+    if (silo_building()) {
+        set_silo_upkeep({});
+        set_unit_state("SiloBuildingAmmo", false);
+        if (!is_building() && !enhancing_) {
+            work_progress_ = 0;
+        }
+    }
+    silo_->silo_build.stage = SiloStage::Idle;
+    silo_->silo_build.laid = 0.0f;
 }
 
 void Unit::stop_silo_build() {
-    if (!silo_) return;
+    if (!silo_) {
+        return;
+    }
+    SiloBuild& b = silo_->silo_build;
+    if (b.stage == SiloStage::Prepare || b.stage == SiloStage::Active) {
+        set_silo_upkeep({});
+    }
+    set_unit_state("SiloBuildingAmmo", false);
+    if (!is_building() && !enhancing_) {
+        work_progress_ = 0;
+    }
+    b.stage = SiloStage::Idle;
     silo_->silo_orders.clear();
-    silo_->silo_blocks = 0;
-    abandon_silo_build();
+    b.laid = 0.0f;
 }
 
 void Unit::run_stop(lua_State* L) {
@@ -6970,20 +7189,9 @@ void Unit::run_stop(lua_State* L) {
     stop_silo_build();
 }
 
-f64 Unit::silo_blocks_progress(i32 blocks) const {
-    if (!silo_) return 0.0;
-    const f64 blocks_total = 10.0 * silo_->silo_build.build_time / static_cast<f64>(build_rate_);
-    if (!(blocks_total > 0)) {
-        return 0.0;
-    }
-    return std::clamp(static_cast<f64>(blocks) / blocks_total, 0.0, 1.0);
-}
-
 void Unit::set_silo_blocks(i32 blocks) {
-    if (silo_building()) {
-        silo_->silo_build.progress = silo_blocks_progress(blocks);
-    } else if (silo_ || blocks != 0) {
-        ensure_silo().silo_blocks = blocks;
+    if (silo_ || blocks != 0) {
+        ensure_silo().silo_build.laid = static_cast<f32>(blocks);
     }
 }
 
@@ -7003,10 +7211,18 @@ void Unit::end_silo_assist(lua_State* L, EntityRegistry& registry) {
 }
 
 void Unit::assist_silo_build(f32 rate, f64 dt, f32 efficiency) {
-    if (!silo_building() || paused_) return;
-    silo_->silo_build.progress =
-        std::min(1.0, silo_->silo_build.progress +
-                          static_cast<f64>(rate) * dt / silo_->silo_build.build_time * efficiency);
+    if (!silo_building()) {
+        return;
+    }
+    SiloBuild& b = silo_->silo_build;
+    const f64 step = static_cast<f64>(rate) * dt / b.build_time * efficiency;
+    b.laid = std::min(b.segments, b.laid + static_cast<f32>(step * b.segments));
+    if (!is_building() && !enhancing_) {
+        work_progress_ = b.progress();
+    }
+    if (b.laid >= b.segments) {
+        b.stage = SiloStage::Finish;
+    }
 }
 
 Weapon* Unit::overcharge_weapon() const {

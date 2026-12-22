@@ -222,11 +222,10 @@ bool dispatch_makes_build_task(lua_State* L, const Unit& builder, const UnitComm
 /// What reclaiming `target` takes and yields, as Moho asks the reclaimer's
 /// script: GetReclaimCosts(target) -> seconds, energy, mass (retail's Unit
 /// answers from a unit's build costs and asks a prop, whose Prop.lua answers
-/// from its blueprint's reclaim values and time multipliers). Without an
-/// answer: the values set on the target's table (MaxMassReclaim,
-/// MaxEnergyReclaim, TimeReclaim), with the time scaled as before.
-/// Moho's QueryReclaimCosts takes at least a tick.
-constexpr f64 kMinReclaimSeconds = 0.1;
+/// from its blueprint's reclaim values and time multipliers). None when the
+/// call fails or doesn't answer three values. A reclaimer without the method:
+/// the values set on the target's table (MaxMassReclaim, MaxEnergyReclaim,
+/// TimeReclaim), with the time scaled as before.
 
 struct ReclaimCosts {
     f64 time = 0;
@@ -234,8 +233,8 @@ struct ReclaimCosts {
     f64 mass = 0;
 };
 
-ReclaimCosts reclaim_costs(lua_State* L, const Unit& reclaimer, const Entity& target,
-                           f64 build_rate) {
+std::optional<ReclaimCosts> reclaim_costs(lua_State* L, const Unit& reclaimer, const Entity& target,
+                                          f64 build_rate) {
     ReclaimCosts costs;
     if (!L || target.lua_table_ref() < 0) return costs;
     const int top = lua_gettop(L);
@@ -247,14 +246,22 @@ ReclaimCosts reclaim_costs(lua_State* L, const Unit& reclaimer, const Entity& ta
         if (lua_isfunction(L, -1)) {
             lua_pushvalue(L, self);
             lua_rawgeti(L, LUA_REGISTRYINDEX, target.lua_table_ref());
-            if (lua_pcall(L, 2, 3, 0) == 0 && lua_isnumber(L, -3)) {
-                costs.time = std::max(lua_tonumber(L, -3), kMinReclaimSeconds);
-                costs.energy = std::fabs(lua_tonumber(L, -2));
-                costs.mass = std::fabs(lua_tonumber(L, -1));
+            if (lua_pcall(L, 2, LUA_MULTRET, 0) != 0) {
+                if (lua_isstring(L, -1)) {
+                    spdlog::warn("GetReclaimCosts error: {}", lua_tostring(L, -1));
+                }
                 lua_settop(L, top);
-                return costs;
+                return std::nullopt;
             }
-            if (lua_isstring(L, -1)) spdlog::warn("GetReclaimCosts error: {}", lua_tostring(L, -1));
+            if (lua_gettop(L) - self != 3) {
+                lua_settop(L, top);
+                return std::nullopt;
+            }
+            costs.time = lua_tonumber(L, -3);
+            costs.energy = lua_tonumber(L, -2);
+            costs.mass = lua_tonumber(L, -1);
+            lua_settop(L, top);
+            return costs;
         }
         lua_settop(L, top);
     }
@@ -272,10 +279,14 @@ ReclaimCosts reclaim_costs(lua_State* L, const Unit& reclaimer, const Entity& ta
     number("TimeReclaim", time_mult);
     lua_settop(L, top);
     if (build_rate > 0) {
-        costs.time = std::max(time_mult * std::max(costs.mass, costs.energy) / build_rate / 10.0,
-                              kMinReclaimSeconds);
+        costs.time = time_mult * std::max(costs.mass, costs.energy) / build_rate / 10.0;
     }
     return costs;
+}
+
+/// Moho's QueryReclaimCosts: the time in ticks, at least one.
+f32 reclaim_ticks(f64 seconds) {
+    return std::max(1.0f, static_cast<f32>(seconds * 10.0));
 }
 
 /// The weapon `unit` attacks `target` with: the first of its weapons, in
@@ -406,7 +417,7 @@ Vector3 Unit::air_target(const Vector3& goal, const map::Terrain* terrain) const
 // footprint while it, and every FAVORSWATER unit given its order, are on
 // water and bound for water.
 void Unit::set_path_goal(const Vector3& goal, const SimContext& ctx, bool chase,
-                         const OccupancyRect* square) {
+                         const OccupancyRect* square, bool anew) {
     static const CategoryName kFavorsWater{"FAVORSWATER"};
     // CUnitMoveTask's constructor
     if (!is_air_unit()) {
@@ -481,7 +492,7 @@ void Unit::set_path_goal(const Vector3& goal, const SimContext& ctx, bool chase,
     }
     if (!uses_alt_footprint()) {
         navigator_.set_goal(goal, ctx.pathfinder, position(), layer_, naval_draft_,
-                            is_amphibious() || is_hover(), square);
+                            is_amphibious() || is_hover(), square, anew);
         if (is_air_unit() && !chase) {
             navigator_.set_air_target(air_target(goal, ctx.terrain));
         }
@@ -491,7 +502,7 @@ void Unit::set_path_goal(const Vector3& goal, const SimContext& ctx, bool chase,
     const bool afloat =
         (fp.caps & (blueprints::occupancy::kLand | blueprints::occupancy::kSeabed)) == 0;
     navigator_.set_goal(goal, ctx.pathfinder, position(), afloat ? std::string("Water") : layer_,
-                        std::max(naval_draft_, fp.min_water_depth), false, square);
+                        std::max(naval_draft_, fp.min_water_depth), false, square, anew);
 }
 
 bool Unit::ferry_fly(SimContext& ctx, const Vector3& to, bool through) {
@@ -500,6 +511,7 @@ bool Unit::ferry_fly(SimContext& ctx, const Vector3& to, bool through) {
     if (!ferry_leg_set_ || std::abs(heading.x - to.x) > 1.0f || std::abs(heading.z - to.z) > 1.0f ||
         navigator_.status() == Navigator::Status::WaitingForPath) {
         set_path_goal(to, ctx);
+        stage_orders();
         ferry_leg_set_ = true;
     }
     const bool going = nav_update();
@@ -534,7 +546,7 @@ Vector3 Unit::build_place(const Vector3& site, const StructureSite& skirt, SimCo
     if (ctx.sim && ctx.terrain) {
         Vector3 place = site;
         if (prepare_move(*this, *ctx.terrain, ctx.sim->occupancy(), ctx.sim->move_bounds(army()),
-                         place, 1, &grown)) {
+                         place, 1, &grown, {true, ctx.sim})) {
             goal = place;
         }
     }
@@ -554,7 +566,7 @@ Vector3 Unit::reclaim_place(const Entity& target, SimContext& ctx) const {
     const auto z0 = static_cast<f32>(std::lrint(place.z - size_z * 0.5f));
     const MoveExclusion cells{x0, z0, x0 + size_x, z0 + size_z};
     prepare_move(*this, *ctx.terrain, ctx.sim->occupancy(), ctx.sim->move_bounds(army()), place, 1,
-                 &cells);
+                 &cells, {true, ctx.sim});
     return place;
 }
 
@@ -581,7 +593,7 @@ Vector3 Unit::repair_place(const Unit& target, SimContext& ctx) const {
     skirt.z1 += 1;
     Vector3 place = target.position();
     prepare_move(*this, *ctx.terrain, ctx.sim->occupancy(), ctx.sim->move_bounds(army()), place, 1,
-                 &skirt);
+                 &skirt, {true, ctx.sim});
     return place;
 }
 
@@ -597,18 +609,110 @@ Vector3 Unit::capture_place(const Unit& target, SimContext& ctx) const {
     const MoveExclusion skirt = skirt_rect(target);
     Vector3 place = target.position();
     prepare_move(*this, *ctx.terrain, ctx.sim->occupancy(), ctx.sim->move_bounds(army()), place, 1,
-                 &skirt);
+                 &skirt, {true, ctx.sim});
     return place;
 }
 
-Vector3 Unit::guard_anchor_place(const Unit& guarded, SimContext& ctx) const {
-    Vector3 place = guarded.position();
+Vector3 Unit::guard_anchor_place(const Unit* ward, SimContext& ctx) const {
+    MoveExclusion skirt;
+    Vector3 place = position();
+    if (ward) {
+        place = ward->position();
+        skirt = skirt_rect(*ward);
+    } else {
+        f32 nearest = std::numeric_limits<f32>::infinity();
+        for (const UnitCommand& order : command_queue_) {
+            if (order.type != CommandType::Guard) {
+                continue;
+            }
+            const Entity* target = order.target_id ? ctx.registry.find(order.target_id) : nullptr;
+            const Vector3 at =
+                target && !target->destroyed() ? target->position() : order.target_pos;
+            const f32 dx = at.x - position().x;
+            const f32 dz = at.z - position().z;
+            if (dx * dx + dz * dz < nearest) {
+                nearest = dx * dx + dz * dz;
+                place = at;
+            }
+        }
+    }
     if (ctx.sim && ctx.terrain) {
-        const MoveExclusion skirt = skirt_rect(guarded);
         prepare_move(*this, *ctx.terrain, ctx.sim->occupancy(), ctx.sim->move_bounds(army()), place,
-                     0, &skirt);
+                     0, &skirt, {true, ctx.sim});
     }
     return place;
+}
+
+bool Unit::guard_takes_place(const Unit* guarded) const {
+    static const CategoryName kEngineer{"ENGINEER"};
+    static const CategoryName kRebuilder{"REBUILDER"};
+    return has_category(bound_ward(guarded) ? kEngineer : kRebuilder);
+}
+
+const Vector3& Unit::guard_place(UnitCommand& cmd, const Unit* guarded, SimContext& ctx) {
+    if (!cmd.goal_prepared) {
+        cmd.prepared_goal = guard_anchor_place(bound_ward(guarded), ctx);
+        cmd.goal_prepared = true;
+        reserve_for_order(cmd.command_id, cmd.prepared_goal, ctx.sim);
+    }
+    return cmd.prepared_goal;
+}
+
+void Unit::leave_guard_place(UnitCommand& cmd, SimState* sim) {
+    if (cmd.goal_prepared) {
+        cmd.goal_prepared = false;
+        free_order_reservation(sim);
+    }
+}
+
+void Unit::set_guard_goal(UnitCommand& cmd, const Unit* guarded, SimContext& ctx) {
+    if (effective_speed() <= 0) {
+        return;
+    }
+    const Unit* ward = bound_ward(guarded);
+    if (ward) {
+        const bool from_place = cmd.goal_prepared && ward->moved_last_tick();
+        const Vector3& from = from_place ? cmd.prepared_goal : position();
+        const f32 dx = from.x - ward->position().x;
+        const f32 dz = from.z - ward->position().z;
+        if (std::sqrt(dx * dx + dz * dz) < 2 * max_build_distance_) {
+            return;
+        }
+        leave_guard_place(cmd, ctx.sim);
+    }
+    Vector3 goal = guard_place(cmd, guarded, ctx);
+    bool clamped = false;
+    if (ctx.sim && ctx.terrain) {
+        const MoveExclusion skirt = ward ? skirt_rect(*ward) : MoveExclusion{};
+        if (!prepare_move(*this, *ctx.terrain, ctx.sim->occupancy(), ctx.sim->move_bounds(army()),
+                          goal, 0, &skirt, {true, ctx.sim})) {
+            const OccupancyRect in = ctx.sim->move_bounds(army(), false);
+            goal.x = std::clamp(goal.x, static_cast<f32>(in.x0), static_cast<f32>(in.x1));
+            goal.z = std::clamp(goal.z, static_cast<f32>(in.z0), static_cast<f32>(in.z1));
+            clamped = true;
+        }
+    }
+    const OccupancyRect at = footprint_rect(footprint(), goal.x, goal.z);
+    const OccupancyRect own = footprint_rect(footprint(), position().x, position().z);
+    if (own.x0 >= at.x0 && own.x0 <= at.x0 + 1 && own.z0 >= at.z0 && own.z0 <= at.z0 + 1) {
+        return;
+    }
+    if (navigator_.busy()) {
+        const Vector3& heading = navigator_.goal();
+        const OccupancyRect to = footprint_rect(footprint(), heading.x, heading.z);
+        if (!navigator_.is_moving() || !ward || !ward->is_mobile() ||
+            (to.x0 == at.x0 && to.z0 == at.z0 && !clamped)) {
+            return;
+        }
+    }
+    set_task_goal(goal, ctx);
+}
+
+void Unit::walk_to_guard_place(UnitCommand& cmd, const Unit* guarded, SimContext& ctx) {
+    set_guard_goal(cmd, guarded, ctx);
+    if (navigator_.busy()) {
+        approach_update(ctx);
+    }
 }
 
 bool Unit::tick_orders(f64 dt, SimContext& ctx, f32 econ_eff) {
@@ -693,7 +797,10 @@ bool Unit::tick_orders(f64 dt, SimContext& ctx, f32 econ_eff) {
             --front.patrol_scan;
             return true;
         }
-        const bool builds = front.type == CommandType::BuildMobile;
+        const CommandType type = front.type;
+        const bool builds = type == CommandType::BuildMobile;
+        const bool aims_arm = builds || type == CommandType::Repair || type == CommandType::Capture;
+        const bool for_guard = front.from_guard;
         const u32 order = front.command_id;
         // Its task's OnEvent wakes it, and the move task on top ends (CUnitMoveTask::Execute).
         if (std::exchange(front.end_walk, false)) {
@@ -701,8 +808,14 @@ bool Unit::tick_orders(f64 dt, SimContext& ctx, f32 econ_eff) {
         }
         const OrderStep step = run_order(front, dt, ctx, econ_eff);
         if (step == OrderStep::Gone) return false;
-        if (builds && (command_queue_.empty() || command_queue_.front().command_id != order)) {
+        if (aims_arm && (command_queue_.empty() || command_queue_.front().command_id != order ||
+                         command_queue_.front().type != type)) {
             aim_builder_arms(nullptr, ctx.L);
+        }
+        // ~CUnitMobileBuildTask
+        if (builds && for_guard && !command_queue_.empty() &&
+            command_queue_.front().type == CommandType::Guard) {
+            free_order_reservation(ctx.sim);
         }
         if (step == OrderStep::Hold) return true;
     }
@@ -712,6 +825,7 @@ bool Unit::tick_orders(f64 dt, SimContext& ctx, f32 econ_eff) {
 void Unit::begin_order(UnitCommand& cmd, SimContext& ctx) {
     lua_State* L = ctx.L;
     cmd.begun = true;
+    mobile_build_ended_ = false;
     // A move task hears only aborts made while it lives (~CUnitMoveTask unlinks its listener).
     aborted_command_ = 0;
     // CUnitReclaimTask's constructor (CUnitReclaimTask.cpp:254-256)
@@ -728,6 +842,11 @@ void Unit::begin_order(UnitCommand& cmd, SimContext& ctx) {
         if (dest.x != 0 || dest.y != 0 || dest.z != 0) {
             settle_factory_move(cmd, dest, ctx);
         }
+    }
+    // The dispatch's NewMoveTask hands the move's goal to the navigator as the order comes up.
+    if (cmd.type == CommandType::Move && ctx.sim && ctx.sim->moho_pathing() &&
+        ctx.sim->path_tables() && !is_air_unit()) {
+        set_task_goal(cmd.goal_prepared ? cmd.prepared_goal : cmd.target_pos, ctx);
     }
     // Moho's command dispatch makes an attack order's task as the order comes up
     // (CUnitAttackTargetTask); its end stops the attacker (end_gone_attack).
@@ -747,9 +866,19 @@ void Unit::begin_order(UnitCommand& cmd, SimContext& ctx) {
     // OnAssignedFocusEntity as the order comes up, before the task's first
     // step (a capture's OnStartCapture). Any target still in the sim counts
     // (a weak pointer resolves until the deletion queue drains). The script
-    // may change the queue: `cmd` is not touched after it.
+    // may change the queue: `cmd` is not touched after it. A capture picks a
+    // target point on its target first (CAiTarget::UpdateTarget); a guard's
+    // is made as the guard hands it out (guard_dispatch).
+    if (cmd.type == CommandType::Capture && cmd.from_guard) {
+        return;
+    }
     if (cmd.type == CommandType::Capture || cmd.type == CommandType::WaitForFerry) {
-        if (cmd.target_id && registry() && registry()->find(cmd.target_id)) {
+        const Entity* target = cmd.target_id ? ctx.registry.find(cmd.target_id) : nullptr;
+        if (target) {
+            if (cmd.type == CommandType::Capture && target->is_unit()) {
+                (void)static_cast<const Unit*>(target)->pick_target_point(
+                    ctx.registry.sim_random());
+            }
             notify_focus_assigned(L);
         }
         return;
@@ -1011,6 +1140,7 @@ bool Unit::reach_land_goal(const Vector3& goal, SimContext& ctx) {
     if ((!navigator_.is_moving() && !navigator_.ended()) || heading.x != at.x ||
         heading.z != at.z) {
         set_path_goal(at, ctx);
+        stage_orders();
     }
     if (nav_update()) {
         return false;
@@ -1031,6 +1161,25 @@ OrderStep Unit::order_move(UnitCommand& cmd, SimContext& ctx) {
         abort_move();
         return OrderStep::Next;
     }
+    const Vector3 goal = move_goal(cmd, ctx);
+    if ((!navigator_.is_moving() && !navigator_.ended()) || navigator_.goal().x != goal.x ||
+        navigator_.goal().z != goal.z) {
+        set_path_goal(goal, ctx);
+        stage_orders();
+    }
+    if (!nav_update(cmd.speed_cap)) {
+        if (cmd.goal_prepared) {
+            free_order_reservation(ctx.sim);
+        }
+        command_queue_.pop_front();
+        // ~CUnitMoveTask: with no order being issued, ComputeNextCommandIsInstant holds.
+        abort_move();
+        return OrderStep::Next;
+    }
+    return OrderStep::Hold; // Still moving
+}
+
+Vector3 Unit::move_goal(UnitCommand& cmd, SimContext& ctx) {
     // A settled goal whose order was moved (Moho's move task hears the
     // command's event): its new cell's centre, settled again.
     if (cmd.goal_prepared &&
@@ -1043,21 +1192,38 @@ OrderStep Unit::order_move(UnitCommand& cmd, SimContext& ctx) {
         }
         settle_factory_move(cmd, centre, ctx);
     }
-    const Vector3& goal = cmd.goal_prepared ? cmd.prepared_goal : cmd.target_pos;
-    if ((!navigator_.is_moving() && !navigator_.ended()) || navigator_.goal().x != goal.x ||
-        navigator_.goal().z != goal.z) {
-        set_path_goal(goal, ctx);
+    return cmd.goal_prepared ? cmd.prepared_goal : cmd.target_pos;
+}
+
+bool Unit::walks_for(const UnitCommand& cmd, const EntityRegistry& registry) const {
+    if (command_queue_.empty() || &command_queue_.front() != &cmd || !cmd.begun || !is_mobile()) {
+        return false;
     }
-    if (!nav_update(cmd.speed_cap)) {
-        if (cmd.goal_prepared) {
-            free_order_reservation(ctx.sim);
-        }
-        command_queue_.pop_front();
-        // ~CUnitMoveTask: with no order being issued, ComputeNextCommandIsInstant holds.
-        abort_move();
-        return OrderStep::Next;
+    switch (cmd.type) {
+    case CommandType::Move: return true;
+    case CommandType::Patrol:
+    case CommandType::AggressiveMove: return cmd.patrol_moving;
+    case CommandType::Sacrifice: return cmd.approached && !cmd.started && navigator_.busy();
+    case CommandType::Guard: {
+        const Entity* ward = cmd.target_id ? registry.find(cmd.target_id) : nullptr;
+        return ward && !ward->destroyed() && ward->is_unit() && cmd.goal_prepared &&
+               navigator_.busy() && guard_walks_up(cmd, static_cast<const Unit&>(*ward));
     }
-    return OrderStep::Hold; // Still moving
+    default: return walks_to_work(cmd);
+    }
+}
+
+void Unit::walk_to_moved(UnitCommand& cmd, SimContext& ctx) {
+    if (cmd.type == CommandType::Move) {
+        set_path_goal(move_goal(cmd, ctx), ctx);
+        return;
+    }
+    Vector3 to = cmd.target_pos;
+    if (const Entity* target = cmd.target_id ? ctx.registry.find(cmd.target_id) : nullptr) {
+        to = target->is_unit() ? static_cast<const Unit*>(target)->target_point(cmd.target_point)
+                               : target->position();
+    }
+    set_path_goal(to, ctx);
 }
 
 namespace {
@@ -1227,7 +1393,7 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
         if (too_close() && dist2 > 0) {
             const f32 dist = std::sqrt(dist2);
             const Vector3 at = target->position();
-            set_path_goal({at.x - dx / dist * guard_scan_radius_, at.y,
+            set_task_goal({at.x - dx / dist * guard_scan_radius_, at.y,
                            at.z - dz / dist * guard_scan_radius_},
                           ctx);
             nav_update();
@@ -1275,7 +1441,7 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
             around.center = target->is_unit()
                                 ? static_cast<const Unit*>(target)->target_point(cmd.target_point)
                                 : target->position();
-            around.move_goal = target->position();
+            around.move_goal = ctx.sim->keep_motion_target(target->position(), army());
             around.top_speed = navigator_.speed_through_goal();
             // (asked again: engage's scripts may have switched a weapon off)
             const Weapon* const circling = target_weapon(*this, *target, ctx.sim);
@@ -1332,7 +1498,7 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
             const OccupancyRect square{x0, z0, x0 + side, z0 + side};
             goal.x = std::clamp(position().x, static_cast<f32>(x0), static_cast<f32>(x0 + side));
             goal.z = std::clamp(position().z, static_cast<f32>(z0), static_cast<f32>(z0 + side));
-            set_path_goal(goal, ctx, false, &square);
+            set_task_goal(goal, ctx, &square);
             nav_update();
             return;
         }
@@ -1483,7 +1649,7 @@ OrderStep Unit::order_attack_ground(UnitCommand& cmd, SimContext& ctx) {
             navigator_.abort_move();
             CircleAround around;
             around.center = at;
-            around.move_goal = at;
+            around.move_goal = ctx.sim->keep_motion_target(at, army());
             around.top_speed = navigator_.speed_through_goal();
             around.weapon_radius = weapon ? weapon->max_range : 0.0f;
             set_course({.kind = AirCourse::Kind::Circle, .around = around});
@@ -1576,7 +1742,7 @@ OrderStep Unit::order_build_mobile(UnitCommand& cmd, f64 dt, SimContext& ctx, f3
             reclaim.target_id = cmd.clearing_prop_id;
             reclaim.approached = cmd.clearing_approached;
             const u32 building = cmd.command_id;
-            const OrderStep step = reclaim_work(reclaim, dt, ctx);
+            const OrderStep step = reclaim_work(reclaim, ctx);
             if (step == OrderStep::Gone) {
                 return OrderStep::Gone;
             }
@@ -1650,7 +1816,8 @@ OrderStep Unit::order_build_mobile(UnitCommand& cmd, f64 dt, SimContext& ctx, f3
                     cmd.approached = true;
                     const Vector3 place = build_place(at, site, ctx);
                     reserve_for_order(cmd.command_id, place, ctx.sim);
-                    set_path_goal(place, ctx);
+                    set_task_goal(place, ctx);
+                    stage_orders();
                 }
             }
             // The task's first tick checks the site and sends the builder; it
@@ -1982,6 +2149,7 @@ OrderStep Unit::order_patrol(UnitCommand& cmd, SimContext& ctx) {
         } else {
             order.type = CommandType::Reclaim;
             cmd.patrol_claimed.push_back(work->entity_id());
+            ctx.sim->pick_target_point(order);
         }
         return break_off(std::move(order));
     }
@@ -2015,7 +2183,7 @@ OrderStep Unit::order_patrol(UnitCommand& cmd, SimContext& ctx) {
         return drive();
     }
     update_speed_through();
-    set_path_goal(cmd.target_pos, ctx);
+    set_task_goal(cmd.target_pos, ctx);
     cmd.patrol_moving = true;
     nav_update(cmd.speed_cap);
     return OrderStep::Hold;
@@ -2039,15 +2207,47 @@ bool Unit::patrol_leg_reached(const UnitCommand& cmd, const EntityRegistry& regi
            z <= goal_z + 1 + grow;
 }
 
-OrderStep Unit::order_reclaim(UnitCommand& cmd, f64 dt, SimContext& ctx) {
-    const OrderStep step = reclaim_work(cmd, dt, ctx);
+OrderStep Unit::order_reclaim(UnitCommand& cmd, f64 /*dt*/, SimContext& ctx) {
+    const OrderStep step = reclaim_work(cmd, ctx);
     if (step == OrderStep::Next) {
         command_queue_.pop_front();
     }
     return step;
 }
 
-OrderStep Unit::reclaim_work(UnitCommand& cmd, f64 dt, SimContext& ctx) {
+bool Unit::price_reclaim(Entity& target, lua_State* L) {
+    const auto costs = reclaim_costs(L, *this, target, static_cast<f64>(build_rate_));
+    if (!costs) {
+        spdlog::warn("Failed to get valid reclaim costs from the target");
+        run_on_reclaimed(target, L);
+        return false;
+    }
+    reclaim_time_ = reclaim_ticks(costs->time);
+    const f32 energy = static_cast<f32>(costs->energy);
+    const f32 mass = static_cast<f32>(costs->mass);
+    if (!(energy >= 0.0f && mass >= 0.0f)) {
+        spdlog::warn("Invalid reclaim costs from the target");
+        run_on_reclaimed(target, L);
+        return false;
+    }
+    const f32 rate = 1.0f / reclaim_time_;
+    auto& ec = economy();
+    ec.reclaim_mass = mass * rate;
+    ec.reclaim_energy = energy * rate;
+    return true;
+}
+
+bool Unit::time_reclaim(const Entity& target, lua_State* L) {
+    const auto costs = reclaim_costs(L, *this, target, static_cast<f64>(build_rate_));
+    if (!costs) {
+        spdlog::warn("Failed to get valid reclaim costs from the target");
+        return false;
+    }
+    reclaim_time_ = reclaim_ticks(costs->time);
+    return true;
+}
+
+OrderStep Unit::reclaim_work(UnitCommand& cmd, SimContext& ctx) {
     auto& registry = ctx.registry;
     auto* L = ctx.L;
     // Moho's CUnitReclaimTask waits out the move task it sent before it
@@ -2083,7 +2283,8 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, f64 dt, SimContext& ctx) {
                     return OrderStep::Next;
                 }
                 cmd.approached = true;
-                set_path_goal(reclaim_place(*target, ctx), ctx);
+                set_task_goal(reclaim_place(*target, ctx), ctx);
+                stage_orders();
             }
             if (cmd.approached && approach_update(ctx)) {
                 return OrderStep::Hold;
@@ -2103,11 +2304,9 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, f64 dt, SimContext& ctx) {
         end_approach(cmd);
         if (is_reclaiming()) stop_reclaiming(ctx.L, &ctx.registry);
 
-        const ReclaimCosts costs = reclaim_costs(L, *this, *target, static_cast<f64>(build_rate_));
-        if (costs.mass < 0 || costs.energy < 0 || build_rate_ <= 0) {
+        if (build_rate_ <= 0) {
             return OrderStep::Next;
         }
-        reclaim_rate_ = static_cast<f32>(1.0 / costs.time);
         begin_reclaim(cmd.target_id, ctx.L, ctx.registry);
         if (order_step_ended()) {
             return OrderStep::Gone;
@@ -2118,27 +2317,25 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, f64 dt, SimContext& ctx) {
             economy_->reclaim_energy = 0;
         }
 
-        spdlog::debug("Reclaim start: entity #{} reclaiming #{} "
-                      "(mass={:.0f}, energy={:.0f}, time={:.1f}s)",
-                      entity_id(), cmd.target_id, costs.mass, costs.energy, costs.time);
+        spdlog::debug("Reclaim start: entity #{} reclaiming #{}", entity_id(), cmd.target_id);
     }
 
-    // FAF's patched exe holds a paused unit's reclaim of a prop: no progress
-    // and nothing banked, the order kept (FA-Binary-Patches
+    // FAF's patched exe holds a paused unit's reclaim of a prop: nothing
+    // banked, the order kept (FA-Binary-Patches
     // section/StopReclaimWhenPaused.cpp, in CUnitReclaimTask::TaskTick).
-    reclaim_held_ = reclaim_held_by_pause(*this, registry.find(cmd.target_id), ctx);
+    const bool held = reclaim_held_by_pause(*this, registry.find(cmd.target_id), ctx);
     if (reclaim_wait_ > 0) {
         auto* reclaimed = registry.find(cmd.target_id);
         if (reclaim_wait_ == 2) {
             if (reclaimed && !reclaim_arm_ready(*reclaimed)) {
                 return OrderStep::Hold;
             }
-            if (reclaimed) {
-                const ReclaimCosts costs =
-                    reclaim_costs(L, *this, *reclaimed, static_cast<f64>(build_rate_));
-                auto& ec = economy();
-                ec.reclaim_mass = costs.mass * static_cast<f64>(reclaim_rate_);
-                ec.reclaim_energy = costs.energy * static_cast<f64>(reclaim_rate_);
+            if (reclaimed && !price_reclaim(*reclaimed, L)) {
+                if (order_step_ended()) {
+                    return OrderStep::Gone;
+                }
+                stop_reclaiming(L, &registry);
+                return OrderStep::Next;
             }
             set_unit_state(UnitState::Reclaiming, true);
             // (after its script's GetReclaimCosts, as the task's Processing state)
@@ -2158,6 +2355,10 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, f64 dt, SimContext& ctx) {
     if (reclaimed && reclaim_wears_down(*reclaimed)) {
         if (!reclaim_arm_ready(*reclaimed)) {
             return OrderStep::Hold;
+        }
+        if (!time_reclaim(*reclaimed, L)) {
+            stop_reclaiming(L, &registry);
+            return OrderStep::Next;
         }
         set_unit_state(UnitState::Reclaiming, true);
         // Each tick it wears the unit down, the task makes it its focus
@@ -2195,10 +2396,8 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, f64 dt, SimContext& ctx) {
             stop_reclaiming(L, &registry);
             return OrderStep::Next;
         }
-        const ReclaimCosts costs = reclaim_costs(L, *this, *wreck, static_cast<f64>(build_rate_));
         cmd.target_id = wreck_id;
         reclaim_target_id_ = wreck_id;
-        reclaim_rate_ = static_cast<f32>(1.0 / std::max(costs.time, kMinReclaimSeconds));
         reclaim_wait_ = 2;
         // The wreck is its focus now (SetFocusEntity on what
         // CreateWreckageProp returned).
@@ -2210,7 +2409,7 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, f64 dt, SimContext& ctx) {
     }
 
     // Progress reclaim
-    if (!progress_reclaim(reclaim_held_ ? 0.0 : dt, registry, L)) {
+    if (!progress_reclaim(held, ctx.sim ? ctx.sim->get_army(army()) : nullptr, registry, L)) {
         return OrderStep::Next;
     }
     return OrderStep::Hold;
@@ -2237,7 +2436,8 @@ OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ
         command_queue_.pop_front();
         return OrderStep::Next;
     }
-    const bool working = repair_target_id_ == cmd.target_id || build_target_id_ == cmd.target_id;
+    const bool working = repair_target_id_ == cmd.target_id || build_target_id_ == cmd.target_id ||
+                         silo_assist_id_ == cmd.target_id;
     if (cmd.approached && !working && approach_update(ctx)) {
         return OrderStep::Hold;
     }
@@ -2258,17 +2458,19 @@ OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ
         return OrderStep::Next;
     }
 
-    // Reach: the gap to its skirt within MaxBuildDistance to begin,
-    // twice that to go on (Moho's CUnitRepairTask). Out of reach, or where
-    // it doesn't fit, the unit walks to its place, and repairs from there or
-    // gives up.
+    // Reach: the gap to its skirt within MaxBuildDistance to begin, a guard's or
+    // after any walk to the factory building it; twice that to go on, unless it
+    // is Attached (Moho's CUnitRepairTask). Out of reach, or where it doesn't
+    // fit, the unit walks to its place, and repairs from there or gives up.
     {
         const auto& runit = static_cast<const Unit&>(*rtarget);
-        const Unit& reach = working ? runit : *guard_repair_reach(cmd, runit, registry);
-        const f32 gap = work_gap(*this, reach.position(), skirt_extent(reach));
+        const auto gap_to = [&](const Unit& u) {
+            return work_gap(*this, u.position(), skirt_extent(u));
+        };
         if (!working) {
+            const Unit& reach = cmd.from_guard ? *building_factory(runit, registry) : runit;
             if (!cmd.approached &&
-                (gap > max_build_distance_ ||
+                (gap_to(reach) > max_build_distance_ ||
                  (ctx.sim && ctx.terrain &&
                   ctx.sim->footprint_fits_at(footprint(), position().x, position().z) == 0))) {
                 if (effective_speed() <= 0) {
@@ -2278,18 +2480,21 @@ OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ
                 cmd.approached = true;
                 const Vector3 place = repair_place(reach, ctx);
                 reserve_for_order(cmd.command_id, place, ctx.sim);
-                set_path_goal(place, ctx);
+                set_task_goal(place, ctx);
+                stage_orders();
                 if (approach_update(ctx)) {
                     return OrderStep::Hold;
                 }
             }
             free_order_reservation(ctx.sim);
-            if (gap > max_build_distance_) {
+            if (cmd.approached &&
+                gap_to(*building_factory(runit, registry)) > max_build_distance_) {
                 let_go();
                 command_queue_.pop_front();
                 return OrderStep::Next;
             }
-        } else if (gap > 2 * max_build_distance_) {
+        } else if (gap_to(runit) > 2 * max_build_distance_ &&
+                   !runit.has_unit_state(UnitState::Attached)) {
             let_go();
             command_queue_.pop_front();
             return OrderStep::Next;
@@ -2305,11 +2510,15 @@ OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ
         return order_silo_assist(cmd, dt, ctx, econ_eff, *static_cast<Unit*>(rtarget));
     }
 
+    if (build_target_id_ == cmd.target_id) {
+        retire_build();
+        repair_goes_on(static_cast<Unit&>(*rtarget), registry, L);
+    }
     // Start repair if not already repairing this target
     if (repair_target_id_ != cmd.target_id) {
         if (is_repairing()) stop_repairing(L, registry);
         const Vector3 at = rtarget->position();
-        aim_builder_arms(&at, L);
+        aim_builder_arms_at(static_cast<const Unit&>(*rtarget), L);
         if (order_step_ended()) {
             return OrderStep::Gone;
         }
@@ -2337,7 +2546,7 @@ OrderStep Unit::order_silo_assist(UnitCommand& cmd, f64 dt, SimContext& ctx, f32
             stop_repairing(ctx.L, ctx.registry);
         }
         const Vector3 at = silo.position();
-        aim_builder_arms(&at, ctx.L);
+        aim_builder_arms_at(silo, ctx.L);
         if (order_step_ended()) {
             return OrderStep::Gone;
         }
@@ -2383,15 +2592,11 @@ OrderStep Unit::order_silo_assist(UnitCommand& cmd, f64 dt, SimContext& ctx, f32
 }
 
 OrderStep Unit::order_repair_construction(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff,
-                                          Unit& target, bool task_waits) {
+                                          Unit& target) {
     auto& registry = ctx.registry;
     const u32 order_id = cmd.command_id;
     const EntityId tid = target.entity_id();
-    const bool guarding = cmd.type == CommandType::Guard;
     const auto done = [&] {
-        // A guard lends a construction task to its target; completing that
-        // work does not complete the standing guard order.
-        if (guarding) return OrderStep::Hold;
         if (!command_queue_.empty() && &command_queue_.front() == &cmd &&
             command_queue_.front().command_id == order_id)
             command_queue_.pop_front();
@@ -2405,12 +2610,11 @@ OrderStep Unit::order_repair_construction(UnitCommand& cmd, f64 dt, SimContext& 
         const BuildEconomy costs = blueprint_build_economy(ctx.L, target.unit_id());
         if (costs.time <= 0) return done();
         const Vector3 at = target.position();
-        aim_builder_arms(&at, ctx.L);
+        aim_builder_arms_at(target, ctx.L);
         if (order_step_ended()) {
             return OrderStep::Gone;
         }
-        if (turns_to_face(at) || awaits_arm() || (guarding ? task_waits : waits_out_task(cmd)) ||
-            waits_paused(cmd)) {
+        if (turns_to_face(at) || awaits_arm() || waits_out_task(cmd) || waits_paused(cmd)) {
             return OrderStep::Hold;
         }
         build_target_id_ = tid;
@@ -2447,7 +2651,7 @@ OrderStep Unit::order_repair_construction(UnitCommand& cmd, f64 dt, SimContext& 
     if (order_step_ended()) {
         return OrderStep::Gone;
     }
-    return done();
+    return repair_target_id_ == tid ? OrderStep::Hold : done();
 }
 
 OrderStep Unit::order_capture(UnitCommand& cmd, f64 /*dt*/, SimContext& ctx) {
@@ -2522,7 +2726,8 @@ OrderStep Unit::order_capture(UnitCommand& cmd, f64 /*dt*/, SimContext& ctx) {
             if (!has_category(kAir)) {
                 reserve_for_order(cmd.command_id, place, ctx.sim);
             }
-            set_path_goal(place, ctx);
+            set_task_goal(place, ctx);
+            stage_orders();
             if (approach_update(ctx)) return OrderStep::Hold;
         }
         if (gap > kCaptureHold) return fail();
@@ -2644,17 +2849,31 @@ void Unit::hand_over_rally_orders(EntityId built_id, EntityId rally_id, SimConte
     }
 }
 
+bool Unit::guard_binds(const Unit& ward) const {
+    static const CategoryName kRebuilder{"REBUILDER"};
+    return ward.is_mobile() || !has_category(kRebuilder);
+}
+
+const Unit* Unit::bound_ward(const Unit* guarded) const {
+    return guarded && guard_binds(*guarded) ? guarded : nullptr;
+}
+
 bool Unit::guard_sleeps(const Unit* guarded) const {
     static const CategoryName kEngineer{"ENGINEER"};
     static const CategoryName kFactory{"FACTORY"};
     static const CategoryName kNoFormation{"NOFORMATION"};
-    static const CategoryName kRebuilder{"REBUILDER"};
-    // A REBUILDER binds no structure it guards (RefreshGuardedUnitFromTarget).
     if (!guarded || has_category(kNoFormation) || !has_category(kEngineer) ||
-        (has_category(kRebuilder) && !guarded->is_mobile())) {
+        !guard_binds(*guarded)) {
         return true;
     }
     return !guarded->has_category(kEngineer) && !guarded->has_category(kFactory);
+}
+
+bool Unit::guard_walks_up(const UnitCommand& cmd, const Unit& ward) const {
+    static const CategoryName kEngineer{"ENGINEER"};
+    static const CategoryName kFactory{"FACTORY"};
+    return !cmd.guard_prepared && !guard_sleeps(&ward) && ward.has_category(kFactory) &&
+           !ward.has_category(kEngineer);
 }
 
 bool Unit::guard_reacts(const Unit* guarded) const {
@@ -2682,23 +2901,36 @@ std::optional<OrderStep> Unit::guard_engage(UnitCommand& cmd, const Unit* guarde
     // Starting state: within its guarded unit's footprint and half its
     // GuardScanRadius of it, or of the point).
     if (cmd.guard_returning) {
-        const f32 size =
-            guarded ? std::max(guarded->footprint_size_x(), guarded->footprint_size_z()) : 1.0f;
+        if (cmd.patrol_scan > 0) {
+            --cmd.patrol_scan;
+            if (navigator_.busy()) {
+                approach_update(ctx);
+            }
+            return OrderStep::Hold;
+        }
+        cmd.patrol_scan = 5;
+        const bool takes_place = guard_takes_place(guarded);
+        const Vector3 from = takes_place ? guard_place(cmd, guarded, ctx) : ref;
+        const Unit* ward = bound_ward(guarded);
+        const f32 size = ward ? std::max(ward->footprint_size_x(), ward->footprint_size_z()) : 1.0f;
         const f32 home = size + 0.5f * guard_scan_radius_;
-        const f32 dx = position().x - ref.x;
-        const f32 dy = position().y - ref.y;
-        const f32 dz = position().z - ref.z;
+        const f32 dx = position().x - from.x;
+        const f32 dy = position().y - from.y;
+        const f32 dz = position().z - from.z;
         if (dx * dx + dy * dy + dz * dz > home * home) {
-            walk_to(ref, ctx);
+            if (takes_place) {
+                walk_to_guard_place(cmd, guarded, ctx);
+            } else {
+                walk_to(ref, ctx);
+            }
             return OrderStep::Hold;
         }
         cmd.guard_returning = false;
-        cmd.patrol_scan = 5; // this Execute returns 7: the next look is 6 ticks on
         return std::nullopt;
     }
     // It looks every 6 ticks (Moho's Execute returns 7), and not while it
     // helps: Moho's help is a task of its own above the guard's.
-    if (task_out || is_building() || is_reclaiming() || is_repairing() || silo_assist_id_) {
+    if (task_out || is_building() || is_reclaiming() || is_repairing()) {
         cmd.patrol_scan = 0;
         return std::nullopt;
     }
@@ -2747,6 +2979,7 @@ std::optional<OrderStep> Unit::guard_look(UnitCommand& cmd, const Unit* guarded,
                                                  ctx.sim, ctx.registry);
     }
     if (!enemy) return std::nullopt;
+    leave_guard_place(cmd, ctx.sim);
     // Moho's SetEnemy: its attack task above the guard's, the fight
     // leashed to what it guards.
     UnitCommand attack;
@@ -2754,14 +2987,16 @@ std::optional<OrderStep> Unit::guard_look(UnitCommand& cmd, const Unit* guarded,
     attack.target_id = enemy->entity_id();
     attack.target_pos = enemy->position();
     ctx.sim->pick_target_point(attack);
-    attack.command_id = cmd.command_id;
-    attack.from_guard = true;
     attack.leash_anchor_id = guarded ? guarded->entity_id() : EntityId();
     attack.leash_anchor_pos = ref;
     cmd.guard_returning = true;
-    abort_move();
-    command_queue_.push_front(std::move(attack)); // cmd stays valid: a deque keeps references
-    return OrderStep::Next;
+    hand_out_guard_task(cmd, guarded, std::move(attack));
+    // An aircraft goes at once, as a patrol's does.
+    if (is_air_unit()) {
+        command_queue_.front().patrol_scan = 0;
+        return OrderStep::Next;
+    }
+    return OrderStep::Hold;
 }
 
 OrderStep Unit::order_guard_point(UnitCommand& cmd, SimContext& ctx) {
@@ -2776,7 +3011,7 @@ OrderStep Unit::order_guard_point(UnitCommand& cmd, SimContext& ctx) {
         if (Unit* help = guard_point_candidate(cmd.target_pos, ctx)) {
             abort_move();
             guard_dispatch(cmd, nullptr, *help, ctx);
-            return OrderStep::Hold;
+            return order_step_ended() ? OrderStep::Gone : OrderStep::Hold;
         }
     }
     if (looks && guard_ends_for_builder(cmd, nullptr, ctx)) {
@@ -2786,7 +3021,16 @@ OrderStep Unit::order_guard_point(UnitCommand& cmd, SimContext& ctx) {
     // round its point rather than hanging still (flies_winged_on_guard).
     if (flies_winged_on_guard(*this) && ctx.sim) {
         navigator_.abort_move();
-        set_course({.kind = AirCourse::Kind::Winged, .at = cmd.target_pos});
+        set_course({.kind = AirCourse::Kind::Winged,
+                    .at = ctx.sim->keep_motion_target(cmd.target_pos, army())});
+        return OrderStep::Hold;
+    }
+    if (guard_takes_place(nullptr)) {
+        if (looks) {
+            walk_to_guard_place(cmd, nullptr, ctx);
+        } else if (navigator_.busy()) {
+            nav_update();
+        }
         return OrderStep::Hold;
     }
     const f32 dx = cmd.target_pos.x - position().x;
@@ -2812,8 +3056,6 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
     // tools/moho_probes `rebuild`).
     static const CategoryName kRebuilder{"REBUILDER"};
     static const CategoryName kFactory{"FACTORY"};
-    static const CategoryName kEngineer{"ENGINEER"};
-    static const CategoryName kRepair{"REPAIR"};
     static const CategoryName kReclaim{"RECLAIM"};
     const bool rebuilder = has_category(kRebuilder);
     auto* target = registry.find(cmd.target_id);
@@ -2824,12 +3066,6 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
             return OrderStep::Gone;
         }
         if (rebuilder) {
-            // Its repair of it goes with it: the Guard staying, nothing else
-            // would stop it (end_gone_tasks keeps a guard's repair).
-            if (is_repairing()) stop_repairing(L, registry);
-            if (order_step_ended()) {
-                return OrderStep::Gone;
-            }
             if (command_queue_.empty() || command_queue_.front().command_id != cmd_id)
                 return OrderStep::Next;
             return order_guard_point(cmd, ctx);
@@ -2846,7 +3082,7 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
     if (!is_mobile() && has_category(kFactory) && target_unit->has_category(kFactory))
         return guard_factory_queue(cmd, *target_unit, dt, ctx, econ_eff);
 
-    bool task_waits = waits_out_task(cmd);
+    const bool task_waits = waits_out_task(cmd);
     // Enemies near it come before helping (Moho's guard task looks for one
     // after factory assist, before build, reclaim and repair help).
     bool looks = false;
@@ -2857,29 +3093,19 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
 
     // Moho's guard task returns 7 (or 1) after handing out a task, which
     // first runs 6 ticks on (or the next tick).
-    const auto helping = [&] {
-        return is_building() || is_repairing() || is_reclaiming() || silo_assist_id_;
-    };
-    const bool helps = helping();
+    const bool helps = is_reclaiming();
     if (helps) {
         cmd.handout_wait = -1;
     }
-    // Moho's repair task runs above the guard task, and ends once its build is done.
-    if (build_repairs_ && is_building()) {
-        const Entity* built = registry.find(build_target_id_);
-        if (built && !built->destroyed() && built->is_unit() &&
-            !static_cast<const Unit*>(built)->is_being_built()) {
-            stop_assisting(L, &registry);
-            if (order_step_ended()) {
-                return OrderStep::Gone;
-            }
-        }
-    }
-    const auto hands_out = [&] {
+    const auto hands_out = [&](const Entity& work) {
         if (cmd.handout_wait < 0) {
             if (looks) {
                 cmd.handout_wait = guard_sleeps(target_unit) ? 6 : 1;
                 abort_move();
+                // CUnitGuardTask::IssueReclaimTaskForEntity
+                if (work.is_unit()) {
+                    (void)static_cast<const Unit&>(work).pick_target_point(registry.sim_random());
+                }
             }
             return true;
         }
@@ -2895,7 +3121,7 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
             }
             return OrderStep::Hold;
         }
-        return guard_follow(*target_unit, working_now, goal, ctx);
+        return guard_follow(cmd, *target_unit, working_now, goal, ctx);
     };
     const auto held = [&] {
         return cmd.handout_wait < 0 ? follows(false, std::nullopt) : OrderStep::Hold;
@@ -2903,23 +3129,19 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
 
     // Moho's guard task of an engineer guarding a factory starts Preparing:
     // it walks up to the factory, then waits a tick before it hands out.
-    if (!cmd.guard_prepared && !guard_sleeps(target_unit) && target_unit->has_category(kFactory) &&
-        !target_unit->has_category(kEngineer)) {
+    if (guard_walks_up(cmd, *target_unit)) {
         if (effective_speed() <= 0 || (flies_winged_on_guard(*this) && ctx.sim)) {
             cmd.guard_prepared = true;
         } else {
-            if (!structure_cold_ || !structure_cold_->order_reservation.held ||
-                structure_cold_->order_reservation.order != cmd.command_id) {
-                const Vector3 place = guard_anchor_place(*target_unit, ctx);
-                reserve_for_order(cmd.command_id, place, ctx.sim);
-                set_path_goal(place, ctx);
+            if (!cmd.goal_prepared) {
+                set_task_goal(guard_place(cmd, target_unit, ctx), ctx);
+                stage_orders();
             }
             if (approach_update(ctx)) {
                 return OrderStep::Hold;
             }
             free_order_reservation(ctx.sim);
             cmd.guard_prepared = true;
-            cmd.handout_wait = 2;
             return OrderStep::Hold;
         }
     }
@@ -2929,28 +3151,14 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
         return take_up_guard_build(cmd, *target_unit, *build);
     }
 
-    // Help only within reach of the work (M206e): Moho's guard hands
-    // it to a repair or reclaim task. A build, a silo or a repair
-    // measures the gap to that unit's skirt (MaxBuildDistance to
-    // begin, twice that to go on; a factory's build begins at the
-    // factory's, as CUnitRepairTask takes its FACTORY creator); a
-    // reclaim, to its footprint. Out of reach, the unit walks just
-    // clear of the work, helping with nothing meanwhile.
     // Where a hovering aircraft flying its guard winged makes for (the work
     // it closes on, else what it guards): its one flight this tick, below.
     std::optional<Vector3> winged_goal;
-    const auto within_reach = [&](const Entity& work, bool skirt, bool helping) {
-        f32 extent = footprint_extent(work);
-        f32 half_x = work.footprint_size_x() * 0.5f;
-        f32 half_z = work.footprint_size_z() * 0.5f;
-        if (skirt && work.is_unit()) {
-            const auto& wu = static_cast<const Unit&>(work);
-            extent = skirt_extent(wu);
-            half_x = wu.skirt_size_x() * 0.5f + 1;
-            half_z = wu.skirt_size_z() * 0.5f + 1;
-        }
-        const f32 limit = helping && skirt ? 2 * max_build_distance_ : max_build_distance_;
-        if (work_gap(*this, work.position(), extent) <= limit) {
+    const auto within_reach = [&](const Entity& work) {
+        const f32 extent = footprint_extent(work);
+        const f32 half_x = work.footprint_size_x() * 0.5f;
+        const f32 half_z = work.footprint_size_z() * 0.5f;
+        if (work_gap(*this, work.position(), extent) <= max_build_distance_) {
             abort_move();
             return true;
         }
@@ -2967,181 +3175,25 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
             if (!navigator_.is_moving() || std::abs(heading.x - goal.x) > 1.0f ||
                 std::abs(heading.z - goal.z) > 1.0f) {
                 set_path_goal(goal, ctx);
+                stage_orders();
             }
             nav_update();
         }
         return false;
     };
     bool working = false;
-    // Who helps (Moho's guard dispatches repair and reclaim tasks): a
-    // unit that repairs helps builds, silos and repairs; one that
-    // reclaims, reclaims. Others (a tank guarding an engineer, a
-    // factory assisting a factory) only follow. A BuildRate sets the pace
-    // of that help, not whether it is given: Moho's build bots (BuildRate 0)
-    // take up their builder's build and add nothing to it.
-    // A REBUILDER doesn't take up a live unit it guards (Moho's
-    // RefreshGuardedUnitFromTarget), so it helps none of its work: a support
-    // commander guarding a factory doesn't build with it (probed
-    // 2026-10-13, `scu-assist`). It still repairs it.
-    const bool repairs = has_category(kRepair);
-    const auto needs_repair = [&] {
-        return target_unit->health() < target_unit->max_health() ||
-               target_unit->shield_needs_repair(registry, L) ||
-               (!target_unit->is_paused() && target_unit->enhances());
-    };
-    const bool reclaims = has_category(kReclaim) && build_rate_ > 0 && !rebuilder;
-    Unit* const help = repairs ? guard_assist_candidate(*target_unit, ctx) : nullptr;
-    const Unit* candidate = help ? guard_repair_target(*help, registry) : nullptr;
-
-    // An unfinished ward needs construction, just as a direct Repair on
-    // it does. start_repair rejects unfinished units: trying it each tick
-    // only re-aimed the commander's arm and never advanced the factory.
-    if (repairs && target_unit->is_being_built()) {
-        if (is_repairing()) stop_repairing(L, registry);
-        if (is_reclaiming()) stop_reclaiming(L, &registry);
-        if (build_target_id_ != cmd.target_id && hands_out()) {
-            return held();
-        }
-        if (within_reach(*target_unit, true, build_target_id_ == cmd.target_id) &&
-            target_unit->holds_for_repair()) {
-            const u32 guard_id = cmd.command_id;
-            const OrderStep step =
-                order_repair_construction(cmd, dt, ctx, econ_eff, *target_unit, task_waits);
-            if (step == OrderStep::Hold && helps && !helping() && !task_waits &&
-                !command_queue_.empty() && command_queue_.front().command_id == guard_id) {
-                if (const auto ends =
-                        guard_runs(command_queue_.front(), *target_unit, looks, true, ctx)) {
-                    return *ends;
-                }
-            }
-            return step;
-        }
-        if (is_building()) {
-            stop_assisting(L, &registry);
-        }
-        return guard_follow(*target_unit, true, winged_goal, ctx);
-    }
-
-    // Assist: if target is building, contribute build power
-    const Entity* guarded_build = repairs && !rebuilder && !build && target_unit->is_building()
-                                      ? registry.find(target_unit->build_target_id())
-                                      : nullptr;
-    if (guarded_build && build_target_id_ != target_unit->build_target_id() &&
-        candidate != guarded_build) {
-        guarded_build = nullptr;
-    }
-    if (!guarded_build || guarded_build->destroyed()) {
-        cmd.approached = false;
-        cmd.prepared = false;
-    }
+    const bool reclaims = has_category(kReclaim) && build_rate_ > 0 && guard_binds(*target_unit);
     const Entity* guarded_reclaim = reclaims && target_unit->is_reclaiming()
                                         ? registry.find(target_unit->reclaim_target_id())
                                         : nullptr;
-    if (guarded_build && !guarded_build->destroyed()) {
-        working = true;
-        EntityId target_build_id = target_unit->build_target_id();
-        const bool helping = build_target_id_ == target_build_id;
-        const bool factory_build = !helping && target_unit->has_category(kFactory);
-        if (!helping && hands_out()) {
-            return held();
-        }
-        const Entity& reach = factory_build ? *target_unit : *guarded_build;
-        // Moho's repair task for a structure factory's build sends a helper out
-        // of its reach to the build place, and begins when the move ends. A
-        // mobile factory moves, so its helper keeps chasing it.
-        bool walking = false;
-        if (factory_build && !target_unit->is_mobile() && effective_speed() > 0 &&
-            !(flies_winged_on_guard(*this) && ctx.sim)) {
-            if (!cmd.approached) {
-                cmd.approached = true;
-                cmd.prepared = work_gap(*this, target_unit->position(),
-                                        skirt_extent(*target_unit)) > max_build_distance_;
-                if (cmd.prepared) {
-                    Vector3 site = target_unit->position();
-                    snap_structure_center(site.x, site.z, target_unit->footprint_size_x(),
-                                          target_unit->footprint_size_z());
-                    set_path_goal(build_place(site, target_unit->skirt_size_x(),
-                                              target_unit->skirt_size_z(), ctx),
-                                  ctx);
-                }
-            }
-            if (cmd.prepared) {
-                walking = approach_update(ctx);
-                cmd.prepared = walking;
-            }
-        }
-        const bool holds = !guarded_build->is_unit() ||
-                           static_cast<const Unit&>(*guarded_build).holds_for_repair();
-        if (walking || !within_reach(reach, true, helping) || !holds) {
-            if (is_building()) {
-                stop_assisting(ctx.L, &ctx.registry);
-            }
-        } else {
-            if (build_target_id_ != target_build_id) {
-                // Switch to new assist target
-                if (is_building()) stop_assisting(ctx.L, &ctx.registry);
-                const Vector3 at = guarded_build->position();
-                aim_builder_arms(&at, ctx.L);
-                if (order_step_ended()) {
-                    return OrderStep::Gone;
-                }
-                if (!turns_to_face(at) && !awaits_arm() && !task_waits && !waits_paused(cmd)) {
-                    build_target_id_ = target_build_id;
-                    build_command_id_ = cmd.command_id;
-                    build_released_with_order_ = true;
-                    build_repairs_ = true;
-                    auto& sc = ensure_structure_cold();
-                    sc.build_order = "Repair";
-                    sc.build_time = target_unit->build_time();
-                    sc.build_cost_mass = target_unit->build_cost_mass();
-                    sc.build_cost_energy = target_unit->build_cost_energy();
-                    work_progress_ = guarded_build->fraction_complete();
-                    build_progress_seen_ = 0.0f;
-
-                    if (sc.build_time > 0 && build_rate_ > 0) {
-                        auto& ec = economy();
-                        ec.consumption_mass =
-                            sc.build_cost_mass * static_cast<f64>(build_rate_) / sc.build_time;
-                        ec.consumption_energy =
-                            sc.build_cost_energy * static_cast<f64>(build_rate_) / sc.build_time;
-                        ec.consumption_active = true;
-                    }
-
-                    spdlog::debug("Guard assist: entity #{} assisting #{} "
-                                  "building target #{}",
-                                  entity_id(), cmd.target_id, target_build_id);
-                    notify_focus_assigned(ctx.L); // CBuildTaskHelper::SetFocus
-                    call_build_callback(ctx.L, "OnStartBuild", registry.find(target_build_id),
-                                        sc.build_order.c_str());
-                    if (order_step_ended()) {
-                        return OrderStep::Gone;
-                    }
-                    if (build_target_id_ == target_build_id) {
-                        set_unit_state(UnitState::Repairing, true);
-                    }
-                }
-            }
-
-            // Progress the build with our own build rate
-            if (build_target_id_) {
-                const bool building_on = progress_build_assist(dt, registry, ctx.L, econ_eff);
-                if (order_step_ended()) {
-                    return OrderStep::Gone;
-                }
-                if (!building_on) {
-                    stop_assisting(ctx.L, &ctx.registry);
-                }
-            }
-        }
-    } else if (guarded_reclaim && !guarded_reclaim->destroyed() && guarded_reclaim->reclaimable()) {
+    if (guarded_reclaim && !guarded_reclaim->destroyed() && guarded_reclaim->reclaimable()) {
         // Assist reclaim: contribute reclaim power
         working = true;
-        if (is_building()) stop_assisting(ctx.L, &ctx.registry);
         EntityId target_reclaim_id = target_unit->reclaim_target_id();
-        if (reclaim_target_id_ != target_reclaim_id && hands_out()) {
+        if (reclaim_target_id_ != target_reclaim_id && hands_out(*guarded_reclaim)) {
             return held();
         }
-        if (!within_reach(*guarded_reclaim, false, false)) {
+        if (!within_reach(*guarded_reclaim)) {
             if (is_reclaiming()) stop_reclaiming(ctx.L, &ctx.registry);
         } else {
             if (reclaim_target_id_ != target_reclaim_id) {
@@ -3153,15 +3205,12 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
                     return OrderStep::Gone;
                 }
 
-                // Compute own reclaim rate based on own build_rate
-                // (assister contributes speed but NOT duplicate resources
-                //  — only the primary reclaimer sets production rates)
-                const ReclaimCosts costs =
+                const auto costs =
                     reclaim_costs(L, *this, *guarded_reclaim, static_cast<f64>(build_rate_));
-                if (std::max(costs.mass, costs.energy) > 0 && build_rate_ > 0) {
-                    reclaim_rate_ = static_cast<f32>(1.0 / costs.time);
+                if (costs && std::max(costs->mass, costs->energy) > 0 && build_rate_ > 0) {
+                    reclaim_time_ = reclaim_ticks(costs->time);
                 } else {
-                    reclaim_rate_ = 0;
+                    reclaim_time_ = 0;
                 }
 
                 spdlog::info("Guard reclaim assist: entity #{} "
@@ -3171,8 +3220,8 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
 
             if (reclaim_target_id_) {
                 const bool held = reclaim_held_by_pause(*this, guarded_reclaim, ctx);
-                const bool reclaiming_on =
-                    progress_reclaim_assist(held ? 0.0 : dt, registry, ctx.L);
+                const bool reclaiming_on = progress_reclaim_assist(
+                    held, ctx.sim ? ctx.sim->get_army(army()) : nullptr, registry, ctx.L);
                 if (order_step_ended()) {
                     return OrderStep::Gone; // its focus' script
                 }
@@ -3181,123 +3230,14 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
                 }
             }
         }
-    } else if (repairs && !rebuilder && target_unit->silo_building() && !target_unit->is_paused() &&
-               (silo_assist_id_ == cmd.target_id || !needs_repair())) {
-        // Assist a silo's missile: this unit's build power on it, at
-        // its share of the cost (retail's UpdateConsumptionValues
-        // for a SiloBuildingAmmo focus). A paused silo's helpers
-        // wait, paying nothing; so do helpers out of reach.
-        working = true;
-        if (is_building()) stop_assisting(ctx.L, &ctx.registry);
-        if (is_reclaiming()) stop_reclaiming(ctx.L, &ctx.registry);
-        if (repair_target_id_ == cmd.target_id) {
-            stop_repairing(L, registry);
-            cmd.task_wait = 6;
-            cmd.handout_wait = 0;
-            cmd.patrol_scan = 0;
-            task_waits = true;
-        }
-        if (silo_assist_id_ != cmd.target_id && !task_waits && hands_out()) {
-            return held();
-        }
-        if (within_reach(*target_unit, true, false) && target_unit->holds_for_repair()) {
-            // Moho's repair task on it, begun unpaused: focus, OnStartBuild,
-            // Repairing, and the silo's progress for its own (faf-re
-            // CUnitRepairTask, CBuildTaskHelper)
-            if (silo_assist_id_ != cmd.target_id && !paused_) {
-                const Vector3 at = target_unit->position();
-                aim_builder_arms(&at, ctx.L);
-                if (order_step_ended()) {
-                    return OrderStep::Gone;
-                }
-                if (!turns_to_face(at) && !awaits_arm() && !task_waits) {
-                    if (silo_assist_id_) {
-                        end_silo_assist(ctx.L, registry);
-                    }
-                    silo_assist_id_ = cmd.target_id;
-                    notify_focus_assigned(ctx.L);
-                    call_build_callback(ctx.L, "OnStartBuild", target_unit, "Repair");
-                    if (order_step_ended()) {
-                        return OrderStep::Gone;
-                    }
-                    if (silo_assist_id_ == cmd.target_id) {
-                        set_unit_state(UnitState::Repairing, true);
-                    }
-                    if (target_unit->destroyed() || !target_unit->silo_building()) {
-                        return OrderStep::Hold;
-                    }
-                }
-            }
-            if (silo_assist_id_ == cmd.target_id) {
-                silo_assist_renewed_ = true;
-                work_progress_ = target_unit->work_progress();
-            }
-            if (silo_assist_id_ == cmd.target_id && !paused_) {
-                const SiloBuild& missile = target_unit->silo_build();
-                const f64 per_second = static_cast<f64>(build_rate_) / missile.build_time;
-                auto& ec = economy();
-                ec.consumption_energy = missile.energy * per_second;
-                ec.consumption_mass = missile.mass * per_second;
-                ec.consumption_active = true;
-                target_unit->assist_silo_build(build_rate_, dt, econ_eff);
-            }
-        }
-    } else {
-        // faf-re CUnitGuardTask::Execute returns 7: after the silo's missile the guard looks at
-        // once, then every 6 ticks, and a task it hands out first runs 6 ticks on
-        if (silo_assist_id_ == cmd.target_id && !target_unit->silo_building()) {
-            cmd.task_wait = needs_repair() ? 6 : 12;
-            cmd.handout_wait = 0;
-            cmd.patrol_scan = 0;
-            task_waits = true;
-        }
-        // Target not building/reclaiming — stop if we were
-        if (is_building()) stop_assisting(ctx.L, &ctx.registry);
-        if (is_reclaiming()) stop_reclaiming(ctx.L, &ctx.registry);
-
-        // Auto-repair: if target is damaged
-        if (repairs && needs_repair() && target_unit->holds_for_repair() &&
-            (repair_target_id_ == cmd.target_id || candidate == target_unit)) {
-            working = true;
-            if (repair_target_id_ != cmd.target_id && hands_out()) {
-                return held();
-            }
-            if (!within_reach(*target_unit, true, repair_target_id_ == cmd.target_id)) {
-                if (is_repairing()) stop_repairing(L, registry);
-            } else {
-                if (repair_target_id_ != cmd.target_id) {
-                    if (is_repairing()) stop_repairing(L, registry);
-                    const Vector3 at = target->position();
-                    aim_builder_arms(&at, L);
-                    if (order_step_ended()) {
-                        return OrderStep::Gone;
-                    }
-                    if (!turns_to_face(at) && !awaits_arm() && !task_waits && !waits_paused(cmd)) {
-                        UnitCommand repair_cmd;
-                        repair_cmd.type = CommandType::Repair;
-                        repair_cmd.target_id = cmd.target_id;
-                        repair_cmd.target_pos = target->position();
-                        start_repair(repair_cmd, registry, L);
-                    }
-                }
-                if (repair_target_id_) {
-                    progress_repair(dt, registry, L, econ_eff);
-                    if (!repair_target_id_ && target_unit->silo_building()) {
-                        cmd.task_wait = 6;
-                        cmd.handout_wait = 0;
-                        cmd.patrol_scan = 0;
-                    }
-                }
-            }
-        } else {
-            if (is_repairing()) stop_repairing(L, registry);
-        }
+    } else if (is_reclaiming()) {
+        stop_reclaiming(ctx.L, &ctx.registry);
     }
 
     if (!working && !task_waits) {
         cmd.handout_wait = -1;
     }
-    const bool help_ended = helps && !helping();
+    const bool help_ended = helps && !is_reclaiming();
     if (!task_waits && ((!working && looks) || help_ended)) {
         if (const auto step = guard_runs(cmd, *target_unit, looks, help_ended, ctx)) {
             return *step;
@@ -3321,7 +3261,10 @@ std::optional<OrderStep> Unit::guard_runs(UnitCommand& cmd, Unit& ward, bool loo
         static const CategoryName kRepair{"REPAIR"};
         abort_move();
         Unit* help = has_category(kRepair) ? guard_assist_candidate(ward, ctx) : nullptr;
-        if (!(help && guard_dispatch(cmd, &ward, *help, ctx)) && help_ended) {
+        if (help && guard_dispatch(cmd, &ward, *help, ctx)) {
+            return order_step_ended() ? OrderStep::Gone : OrderStep::Hold;
+        }
+        if (help_ended) {
             cmd.handout_wait = guard_sleeps(&ward) ? 6 : 1;
         }
         return OrderStep::Hold;
@@ -3333,7 +3276,6 @@ std::optional<OrderStep> Unit::guard_runs(UnitCommand& cmd, Unit& ward, bool loo
 }
 
 bool Unit::guard_ward_unfinished(const UnitCommand& cmd, EntityRegistry& registry) const {
-    static const CategoryName kRebuilder{"REBUILDER"};
     static const CategoryName kFactory{"FACTORY"};
     static const CategoryName kShield{"SHIELD"};
     static const CategoryName kSilo{"SILO"};
@@ -3342,7 +3284,7 @@ bool Unit::guard_ward_unfinished(const UnitCommand& cmd, EntityRegistry& registr
         return false;
     }
     const auto& ward = static_cast<const Unit&>(*target);
-    if (!ward.is_mobile() && has_category(kRebuilder)) {
+    if (!guard_binds(ward)) {
         return false;
     }
     return (ward.is_being_built() || ward.upgrades()) && !ward.has_category(kFactory) &&
@@ -3407,6 +3349,7 @@ const UnitCommand* Unit::guard_build_to_take_up(const Unit& ward, SimContext& ct
 }
 
 OrderStep Unit::take_up_guard_build(UnitCommand& cmd, const Unit& ward, const UnitCommand& build) {
+    cmd.goal_prepared = false;
     UnitCommand own;
     own.type = CommandType::BuildMobile;
     own.blueprint_id = build.blueprint_id;
@@ -3425,10 +3368,8 @@ void Unit::hand_out_guard_task(UnitCommand& cmd, const Unit* ward, UnitCommand t
     command_queue_.push_front(std::move(task));
 }
 
-const Unit* Unit::guard_repair_reach(const UnitCommand& cmd, const Unit& target,
-                                     EntityRegistry& registry) {
-    // Moho's CUnitRepairTask, mGuardAssistMode
-    if (!cmd.from_guard || !target.is_being_built() || !target.creator_id()) {
+const Unit* Unit::building_factory(const Unit& target, EntityRegistry& registry) {
+    if (!target.is_being_built() || !target.creator_id()) {
         return &target;
     }
     const Entity* creator = registry.find(target.creator_id());
@@ -3524,14 +3465,15 @@ bool Unit::guard_dispatch(UnitCommand& cmd, const Unit* ward, Unit& help, SimCon
     UnitCommand task;
     Unit* target = &help;
     if (allied) {
-        if (&help == ward ||
-            (ward && ward->is_building() && ward->build_target_id() == help.entity_id())) {
+        const bool unbound = ward && !guard_binds(*ward);
+        if (unbound && &help != ward && ward->is_building() &&
+            ward->build_target_id() == help.entity_id()) {
             return false;
         }
         task.type = CommandType::Repair;
         if (help.health() >= help.max_health() && !help.enhances() &&
             !help.shield_needs_repair(ctx.registry, ctx.L)) {
-            if (help.is_paused() || !help.silo_building()) {
+            if (help.is_paused() || !help.silo_building() || (unbound && &help == ward)) {
                 return false;
             }
             task.silo_assist = true;
@@ -3545,6 +3487,13 @@ bool Unit::guard_dispatch(UnitCommand& cmd, const Unit* ward, Unit& help, SimCon
     task.target_id = target->entity_id();
     task.target_pos = target->position();
     hand_out_guard_task(cmd, ward, std::move(task));
+    if (!allied) {
+        // CUnitGuardTask::DispatchAssistOrCaptureTask picks a target point on it, then
+        // CUnitCaptureTask's constructor another before the script hears its focus.
+        (void)help.pick_target_point(ctx.registry.sim_random());
+        (void)help.pick_target_point(ctx.registry.sim_random());
+        notify_focus_assigned(ctx.L);
+    }
     return true;
 }
 
@@ -3703,7 +3652,7 @@ OrderStep Unit::guard_factory_queue(UnitCommand& cmd, Unit& target_unit, f64 dt,
     return OrderStep::Hold;
 }
 
-OrderStep Unit::guard_follow(const Unit& target, bool working,
+OrderStep Unit::guard_follow(UnitCommand& cmd, const Unit& target, bool working,
                              const std::optional<Vector3>& winged_goal, SimContext& ctx) {
     auto& registry = ctx.registry;
     if (flies_winged_on_guard(*this) && ctx.sim && !order_step_ended()) {
@@ -3712,7 +3661,7 @@ OrderStep Unit::guard_follow(const Unit& target, bool working,
                                                : nullptr;
         const bool at_focus = focus && !focus->destroyed();
         // faf-re CUnitGuardTask::Execute: once it hands out help it no longer follows.
-        if (working && !winged_goal && !at_focus && !silo_assist_id_) {
+        if (working && !winged_goal && !at_focus) {
             return OrderStep::Hold;
         }
         const Vector3 goal =
@@ -3721,15 +3670,19 @@ OrderStep Unit::guard_follow(const Unit& target, bool working,
                         : approach_point(*this, target.position(), target.skirt_size_x() * 0.5f,
                                          target.skirt_size_z() * 0.5f);
         navigator_.abort_move();
-        set_course({.kind = AirCourse::Kind::Winged, .at = goal});
+        set_course(
+            {.kind = AirCourse::Kind::Winged, .at = ctx.sim->keep_motion_target(goal, army())});
         return OrderStep::Hold;
     }
     if (!working && !order_step_ended()) {
-        static const CategoryName kEngineer{"ENGINEER"};
-        const f32 follow = has_category(kEngineer) ? 2 * max_build_distance_ : 10.0f;
+        if (guard_takes_place(&target)) {
+            walk_to_guard_place(cmd, &target, ctx);
+            return OrderStep::Hold;
+        }
+        constexpr f32 kFollow = 10.0f;
         const f32 gdx = target.position().x - position().x;
         const f32 gdz = target.position().z - position().z;
-        if (gdx * gdx + gdz * gdz > follow * follow) {
+        if (gdx * gdx + gdz * gdz > kFollow * kFollow) {
             const Vector3 goal =
                 approach_point(*this, target.position(), target.skirt_size_x() * 0.5f,
                                target.skirt_size_z() * 0.5f);
@@ -4317,6 +4270,7 @@ OrderStep Unit::order_call_transport(UnitCommand& cmd, SimContext& ctx) {
         if (!navigator_.is_moving() || std::abs(goal.x - at.x) > 1.0f ||
             std::abs(goal.z - at.z) > 1.0f) {
             set_path_goal(at, ctx);
+            stage_orders();
         }
         nav_update();
     };
@@ -4410,6 +4364,7 @@ Unit::UnloadStep Unit::unload_at(Vector3 at, const std::vector<EntityId>& ids, S
             if (!navigator_.is_moving() || navigator_.goal().x != at.x ||
                 navigator_.goal().z != at.z) {
                 set_path_goal(at, ctx);
+                stage_orders();
             }
             nav_update();
             return UnloadStep::Holding;
@@ -4566,11 +4521,10 @@ OrderStep Unit::order_launch(UnitCommand& cmd, SimContext& ctx) {
             const bool nuke = cmd.type == CommandType::Nuke;
             if (silo_ammo(nuke) <= 0 && silo_build_count(nuke) == 0 &&
                 silo_ammo(nuke) < silo_max_storage(nuke)) {
-                if (!silo_weapon(nuke)) {
+                if (!order_silo_build(nuke)) {
                     command_queue_.pop_front();
                     return OrderStep::Next;
                 }
-                order_silo_build(nuke);
             }
             // A nuke's unit hears OnNukeLaunched as it fires.
             if (nuke && !cmd.started && silo_ammo(true) > 0) {
@@ -4720,11 +4674,12 @@ OrderStep Unit::order_sacrifice(UnitCommand& cmd, SimContext& ctx) {
                 go_to->skirt_offset_z());
             const MoveExclusion skirt{site.x0, site.z0, site.x1, site.z1};
             if (prepare_move(*this, *ctx.terrain, ctx.sim->occupancy(),
-                             ctx.sim->move_bounds(army()), place, 1, &skirt)) {
+                             ctx.sim->move_bounds(army()), place, 1, &skirt, {true, ctx.sim})) {
                 goal = place;
             }
         }
-        set_path_goal(goal, ctx);
+        set_task_goal(goal, ctx);
+        stage_orders();
         return OrderStep::Hold;
     }
     if (!cmd.started) {
@@ -4995,6 +4950,7 @@ OrderStep Unit::order_wait_for_ferry(UnitCommand& cmd, SimContext& ctx) {
     }
     if (!navigator_.is_moving() && !navigator_.ended()) {
         set_path_goal(beacon->position(), ctx);
+        stage_orders();
     }
     if (!nav_update() && effective_speed() > 0 && navigator_.status() == Navigator::Status::Idle) {
         // As near as it gets.

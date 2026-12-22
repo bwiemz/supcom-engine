@@ -6,8 +6,8 @@
 #include "sim/waitable.hpp"
 
 #include <array>
+#include <limits>
 #include <memory>
-#include <optional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -102,32 +102,32 @@ public:
     RotateManipulator() : Manipulator(Kind::Rotate) {}
 
     void tick(f32 dt) override;
-    bool is_at_goal() const override;
+    bool is_at_goal() const override { return signaled_; }
 
-    void set_axis(char a);
-    char axis() const { return axis_; }
+    void set_axis(const Vector3& a);
+    const Vector3& axis() const { return axis_; }
 
-    void set_goal(f32 angle);
+    void set_goal(f32 degrees);
     void clear_goal();
-    void set_speed(f32 speed) { speed_ = speed; }
-    void set_target_speed(f32 speed) { target_speed_ = speed; }
-    void set_accel(f32 accel) { accel_ = accel; }
-    void set_current_angle(f32 angle);
-    f32 current_angle() const { return current_angle_; }
+    void set_speed(f32 degrees_per_second);
+    void set_target_speed(f32 degrees_per_second);
+    void set_accel(f32 degrees_per_second_squared);
+    void set_current_angle(f32 degrees);
+    f32 current_angle() const;
     void set_spin_down(bool sd) { spin_down_ = sd; }
     bool has_goal() const { return has_goal_; }
     void apply_pose(PoseLocals& pose) override;
 
 private:
-    char axis_ = 'y';
-    f32 current_angle_ = 0;
-    f32 goal_angle_ = 0;
-    f32 speed_ = 0;           // max degrees/sec (for goal mode)
-    f32 target_speed_ = 0;    // continuous rotation target speed
-    f32 accel_ = 0;           // degrees/sec^2
-    f32 current_speed_ = 0;   // actual current speed (continuous mode)
+    Vector3 axis_{0, 1, 0};
+    f32 current_angle_ = 0; // radians
+    f32 goal_angle_ = 0;    // radians
+    f32 speed_ = 0;         // radians per tick
+    f32 target_speed_ = 0;  // radians per tick
+    f32 accel_ = 0;         // radians per tick per tick
     bool has_goal_ = false;
     bool spin_down_ = false;
+    bool signaled_ = true;
 };
 
 // ---------------------------------------------------------------------------
@@ -214,12 +214,13 @@ public:
     SlideManipulator() : Manipulator(Kind::Slide) {}
 
     void tick(f32 dt) override;
-    bool is_at_goal() const override;
+    bool is_at_goal() const override { return signaled_; }
 
     /// In the unit's model units unless set_world_units came first, as Moho's.
     void set_goal(f32 x, f32 y, f32 z);
     void set_speed(f32 speed);
-    void set_accel(f32 accel) { accel_ = accel; }
+    void set_acceleration(f32 acceleration);
+    void set_deceleration(f32 deceleration);
     void set_world_units(bool wu) { world_units_ = wu; }
 
     const Vector3& current() const { return current_; }
@@ -227,11 +228,16 @@ public:
     void apply_pose(PoseLocals& pose) override;
 
 private:
+    bool decelerates() const;
+
     Vector3 current_ = {0, 0, 0};
     Vector3 goal_ = {0, 0, 0};
-    f32 speed_ = 0;
-    f32 accel_ = 0;
+    f32 speed_ = std::numeric_limits<f32>::infinity(); // per tick
+    f32 current_speed_ = 0;
+    f32 acceleration_ = 0;
+    f32 deceleration_ = 0;
     bool world_units_ = false;
+    bool signaled_ = true;
 };
 
 // ---------------------------------------------------------------------------
@@ -242,9 +248,9 @@ class AimManipulator : public Manipulator {
 public:
     AimManipulator() : Manipulator(Kind::Aim) {}
 
-    /// Turn heading and pitch toward the target at the arc's slew speeds,
-    /// within its limits; with no target, return to rest after the reset
-    /// time. On target within the tolerance the weapon gave.
+    /// Turn heading and pitch toward the target at the arc's slew speeds, within its limits, as
+    /// the pose is built; with no target, straight ahead after the reset time. On target within
+    /// the tolerance the weapon gave.
     void tick(f32 dt) override;
     bool is_at_goal() const override { return on_target_; }
     void apply_pose(PoseLocals& pose) override;
@@ -260,7 +266,7 @@ public:
     bool on_target() const { return on_target_; }
     /// SetResetPoseTime's, in ticks (0: its weapon's)
     void set_reset_pose_ticks(i32 t) { reset_pose_ticks_ = t; }
-    void set_aim_heading_offset(f32 o) { aim_heading_offset_ = o; }
+    void set_aim_heading_offset(f32 degrees);
 
     void set_yaw_bone(i32 b);
     void set_pitch_bone(i32 b);
@@ -277,13 +283,30 @@ public:
     i32 weapon_index() const { return weapon_index_; }
     const std::string& label() const { return label_; }
 
-    /// The weapon's target (world position) and its FiringTolerance.
     void set_target(const Vector3& world, f32 tolerance_radians) {
         target_ = world;
         tolerance_ = tolerance_radians;
         has_target_ = true;
+        target_gone_ = false;
+        weapon_aims_ = false;
     }
+    /// Weapon::aim gives it the direction as its unit steps.
+    void set_weapon_target(f32 tolerance_radians) {
+        set_target({}, tolerance_radians);
+        weapon_aims_ = true;
+        direction_ = kNoDirection;
+    }
+    bool takes_direction() const {
+        return weapon_aims_ && has_target_ && !target_gone_ && enabled();
+    }
+    void set_direction(const Vector3& dir) { direction_ = dir; }
     void clear_target() { has_target_ = false; }
+    /// Its weapon keeps a target that is dead or gone (Moho's CAiTarget::HasTarget): it holds,
+    /// off target.
+    void set_target_gone() {
+        has_target_ = true;
+        target_gone_ = true;
+    }
     bool has_target() const { return has_target_; }
     const Vector3& target() const { return target_; }
     /// Its weapon's YawOnlyOnTarget: on target once the heading is, whatever
@@ -300,32 +323,34 @@ public:
     /// CreateBuilderArmController's: the unit's build orders aim it
     void set_builder_arm(bool b);
     bool builder_arm() const { return builder_arm_; }
+    bool turns_in_pose() const { return turns_in_pose_; }
+    void set_alone(bool b) { alone_ = b; }
+    /// It turned in its last step, as its weapon's or builder's script hears when that changes.
     bool tracking() const { return tracking_; }
-    /// A build arm's tracking before this tick's pose turned it.
-    bool was_tracking() const { return was_tracking_; }
-    /// A build arm keeps where the pose just built put its reference bone: it aims from there
-    /// next tick, as Moho's from its actor's prior pose.
+    bool tracking_untold() const { return tracking_ != told_tracking_; }
+    void set_tracking_told() { told_tracking_ = tracking_; }
+    bool may_change_tracking() const;
+    /// Keep where its reference bone stands and faces: it aims from there in its next turn, as
+    /// Moho's from its actor's prior pose.
     void note_pose();
-    /// A lobbing weapon's launch angle above the horizontal: the pitch to
-    /// take instead of the straight line to the target (none: the line).
-    void set_elevation(std::optional<f32> radians) {
-        elevation_ = radians;
-        unsolved_ = false;
-    }
-    /// No arc reaches the target: it holds, off target (Moho's
-    /// CAimManipulator::ManipulatorUpdate when Aim gives no direction).
-    void set_unsolved() {
-        elevation_.reset();
-        unsolved_ = true;
-    }
+    const Vector3& aim_from() const { return aim_from_; }
+    const Vector3& aim_forward() const { return aim_forward_; }
 
 private:
     /// Moho's mResetTime as it tracks: SetResetPoseTime's, else its weapon's
     i32 hold_ticks(const Unit& unit) const;
-    /// Moho's CBuilderArmManipulator::TrackAimDirection, in the pose being built.
+    Vector3 aim_direction(const Unit& unit) const;
+    struct Lane {
+        f32 desired;
+        f32 step;
+        f32 angle;
+    };
+    Lane lane(const Vector3& dir, bool heading, f32 slew_scale) const;
+    /// Moho's CAimManipulator::Track and CBuilderArmManipulator::TrackAimDirection: turn toward
+    /// `dir`, in the world or (`ahead`) in the bones' own frames, and tell whether it is there.
+    bool track(const Vector3& dir, bool ahead, PoseLocals* pose, f32 slew_scale);
+    void turn_bones(PoseLocals& pose, bool heading) const;
     void track_build_aim(PoseLocals& pose);
-    /// CBuilderArmManipulator::UpdateTrackingAxis for the heading or the pitch.
-    u32 track_lane(PoseLocals& pose, const Vector3& dir, bool heading, bool world, f32 slew_scale);
 
     i32 yaw_bone_ = -1;
     i32 pitch_bone_ = -1;
@@ -338,20 +363,26 @@ private:
     f32 yaw_min_ = -3.14159265f, yaw_max_ = 3.14159265f, yaw_speed_ = 3.14159265f;
     f32 pitch_min_ = -1.5707963f, pitch_max_ = 1.5707963f, pitch_speed_ = 3.14159265f;
     i32 reset_pose_ticks_ = 0;
-    f32 aim_heading_offset_ = 0;
+    f32 aim_heading_offset_ = 0; // radians
     Vector3 target_;
-    std::optional<f32> elevation_;
-    bool unsolved_ = false;
+    Vector3 direction_ = kNoDirection;
     f32 tolerance_ = 0;
     i32 reset_ticks_ = 0; // mResetTime
     bool has_target_ = false;
+    bool target_gone_ = false;
+    bool weapon_aims_ = false;
     bool on_target_ = false;
     bool builder_arm_ = false;
     bool tracking_ = false;
-    bool was_tracking_ = false;
+    bool told_tracking_ = false;
     Vector3 aim_from_;
+    Vector3 aim_forward_{0.0f, 0.0f, 1.0f};
     bool yaw_only_on_target_ = false;
     bool aims_straight_on_disable_ = false;
+    bool pitch_led_ = false; // its pitch turned their one bone before its heading
+    bool alone_ = false;
+    bool turns_in_pose_ = false;
+    bool settled_ = false;
 };
 
 // ---------------------------------------------------------------------------

@@ -332,6 +332,7 @@ static int entity_SetPosition(lua_State* L) {
         // is committed at once and shown as a jump.
         e->set_orientation(e->orientation());
         e->set_position(v);
+        e->reset_velocity_scale();
         if (lua_toboolean(L, 3)) {
             e->note_snap();
             e->place_now();
@@ -380,6 +381,7 @@ static int entity_SetOrientation(lua_State* L) {
         lua_pop(L, 1);
         e->set_position(e->position());
         e->set_orientation(q);
+        e->reset_velocity_scale();
         if (lua_toboolean(L, 3)) {
             e->place_now();
         }
@@ -607,6 +609,9 @@ int entity_Kill(lua_State* L) {
         if (sim) {
             sim->drop_adjacency(*unit);
             sim->detach_all_units(*unit, true);
+            sim::SimContext ctx = sim->sim_context();
+            ctx.L = L;
+            unit->end_work(ctx);
         }
         unit->clear_commands();
     }

@@ -1,4 +1,5 @@
 #include "sim/entity.hpp"
+#include "core/test_status.hpp"
 #include "sim/bone_data.hpp"
 #include "sim/collision.hpp"
 #include "sim/entity_registry.hpp"
@@ -7,9 +8,16 @@
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 
+extern "C" {
+#include <lua.h>
+}
+
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <string>
 
 namespace osc::sim {
 
@@ -35,6 +43,58 @@ Entity::~Entity() {
     if (sim_ && !sim_->destroying()) {
         sim_->on_entity_unlinking(*this);
     }
+}
+
+void Entity::set_health(f32 h) {
+    const f32 clamped = std::max(0.0f, h);
+    if (clamped == health_) {
+        return;
+    }
+    const f32 previous = health_;
+    const bool was_worth_repairing = worth_repairing();
+    health_ = clamped;
+    if (registry_ && is_prop()) {
+        notify_prop_changed();
+    }
+    if (worth_repairing() != was_worth_repairing) {
+        note_worth_repairing_changed();
+    }
+    report_health_quarter(previous);
+}
+
+void Entity::report_health_quarter(f32 previous) {
+    if (!(max_health_ > 0.0f) || !sim_ || lua_table_ref_ < 0) {
+        return;
+    }
+    // Moho's Entity::SetHealth scales by the inverse of the max, not by dividing
+    const f32 inverse = 1.0f / max_health_;
+    const f32 now = std::floor(inverse * health_ * 4.0f) * 0.25f;
+    const f32 was = std::floor(inverse * previous * 4.0f) * 0.25f;
+    lua_State* L = sim_->lua_state();
+    if (now == was || !L) {
+        return;
+    }
+    const int top = lua_gettop(L);
+    lua_rawgeti(L, LUA_REGISTRYINDEX, lua_table_ref_);
+    if (lua_istable(L, -1)) {
+        lua_pushstring(L, "OnHealthChanged");
+        lua_gettable(L, -2);
+        if (lua_isfunction(L, -1)) {
+            lua_pushvalue(L, top + 1);
+            lua_pushnumber(L, now);
+            lua_pushnumber(L, was);
+            if (lua_pcall(L, 3, 0, 0) != 0) {
+                const char* err = lua_tostring(L, -1);
+                const std::string message =
+                    std::string("OnHealthChanged error: ") + (err ? err : "(unknown)");
+                spdlog::warn("{}", message);
+                if (test_status::count_lua_failures()) {
+                    test_status::record_failure(message);
+                }
+            }
+        }
+    }
+    lua_settop(L, top);
 }
 
 void Entity::adjust_health(f32 delta) {
@@ -115,6 +175,12 @@ void Entity::update_world_aabb_cache() {
     aabb_half_extents_ = half;
     aabb_cache_valid_ = true;
     aabb_y_reliable_ = ok;
+}
+
+void Entity::note_worth_repairing_changed() {
+    if (is_unit() && sim_ && !sim_->destroying()) {
+        sim_->bump_repair_epoch();
+    }
 }
 
 void Entity::set_do_not_target(bool b) {

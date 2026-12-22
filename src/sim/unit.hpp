@@ -423,13 +423,13 @@ struct UnitEconomy {
     f64 energy_maintenance_override = -1.0; // negative = not set
     f64 storage_mass = 0.0;
     f64 storage_energy = 0.0;
-    /// What the silo's missile under way asks per second (M206): the engine's
-    /// own request, beside the consumption the unit's script sets.
+    /// Moho's maintenance cost of the silo's missile under way, a second (M206).
     f64 silo_mass = 0.0;
     f64 silo_energy = 0.0;
-    /// What its reclaim brings in per second, beside its own production
-    f64 reclaim_mass = 0.0;
-    f64 reclaim_energy = 0.0;
+    /// What a tick of its reclaim takes in at the full rate (Moho's
+    /// CUnitReclaimTask mReclaimPerSecond, a tick's despite its name)
+    f32 reclaim_mass = 0.0f;
+    f32 reclaim_energy = 0.0f;
     /// The per-second output actually credited at the last production and
     /// reclaim steps. Later script changes to the configured rates do not
     /// rewrite GetEconData's report for the beat already processed.
@@ -739,6 +739,10 @@ public:
     u32 owner_pose_epoch() const { return owner_pose_epoch_; }
     void bump_owner_weapon_epoch() { ++owner_weapon_epoch_; }
     Weapon* get_weapon(i32 index);
+    const Weapon* get_weapon(i32 index) const {
+        return index >= 0 && index < weapon_count() ? weapons_[static_cast<size_t>(index)].get()
+                                                    : nullptr;
+    }
     const std::vector<std::unique_ptr<Weapon>>& weapons() const {
         return weapons_;
     }
@@ -891,12 +895,19 @@ public:
         return command_queue_.empty() && !is_building() && !is_being_built() && !is_repairing() &&
                !is_capturing();
     }
-    void set_busy(bool b) { busy_ = b; }
+    void set_busy(bool b) {
+        if (busy_ == b) {
+            return;
+        }
+        busy_ = b;
+        ++owner_weapon_epoch_;
+    }
     /// Stunned for `seconds` (Moho's SetStunned: ten ticks a second, from
     /// now; a non-positive time ends it). A stunned unit's weapons don't
     /// fire (Moho's UnitWeapon::CanFire and Fire).
     void set_stunned(f64 seconds) {
         stun_ticks_ = seconds > 0 ? static_cast<i32>(std::min(seconds * 10.0, 1e9)) : 0;
+        ++owner_weapon_epoch_;
     }
     bool is_stunned() const { return stun_ticks_ > 0; }
     i32 stun_ticks() const { return stun_ticks_; }
@@ -1032,7 +1043,7 @@ public:
     void set_motion_accel(const Vector3& a) { motion_accel_ = a; }
     /// mTargetPosition: where its steering last sent it.
     const Vector3& motion_target() const { return motion_target_; }
-    void set_motion_target(const Vector3& p) { motion_target_ = p; }
+    void set_motion_target(const Vector3& p);
     /// CUnitMotion::Stop: its target where it stands, or 100 on along its velocity when it
     /// drives through its target (mAlwaysUseTopSpeed).
     void stop_motion(bool through);
@@ -1149,9 +1160,31 @@ public:
     /// `cmd` at the back of the queue as it is (NotifyUpgrade's copy of an
     /// old unit's orders, a patrol's points in their order).
     void append_command(const UnitCommand& cmd) { command_queue_.push_back(cmd); }
+    /// Its Guard of `from`, if it carries one out, becomes one of `to`.
+    void retarget_guard(EntityId from, EntityId to) {
+        for (UnitCommand& cmd : command_queue_) {
+            if (!cmd.from_guard) {
+                if (cmd.type == CommandType::Guard && cmd.target_id == from) {
+                    cmd.target_id = to;
+                }
+                return;
+            }
+            if (cmd.leash_anchor_id == from) {
+                cmd.leash_anchor_id = to;
+            }
+        }
+    }
     void clear_commands(const char* source = "?");
     /// Moho's IAiNavigator::AbortMove (CAiNavigatorImpl, CAiNavigatorAir).
     void abort_move();
+    /// Its order thread off stage B while a move task waits (CTaskThread::Stage).
+    void stage_orders() { orders_staged_ = true; }
+    /// CTaskThread::Unstage: a staged order thread goes to the end of stage B.
+    void wake_orders();
+    bool orders_staged() const { return orders_staged_; }
+    void set_orders_staged(bool staged) { orders_staged_ = staged; }
+    u32 orders_at() const { return orders_at_; }
+    void set_orders_at(u32 at) { orders_at_ = at; }
     /// Moho's CUnitCommandQueue::NeedsUIRefresh: a head order of these types
     /// taken off the queue sets the unit's UI refresh flag.
     void note_queue_head() {
@@ -1177,6 +1210,10 @@ public:
     /// Moho's build, repair, reclaim and capture tasks' OnEvent: the work a moved head order has
     /// under way ends, and a reclaim or capture runs OnAssignedFocusEntity for its new target.
     void end_moved_work(const UnitCommand& cmd, lua_State* L, EntityRegistry& registry);
+    /// A walk whose task hears `cmd` moved and takes its new place as its navigator's goal
+    /// (CUnitMoveTask::OnEvent, CUnitPatrolTask::OnEvent).
+    bool walks_for(const UnitCommand& cmd, const EntityRegistry& registry) const;
+    void walk_to_moved(UnitCommand& cmd, SimContext& ctx);
     /// The tasks of orders no longer at the head end (Moho's task destructors).
     void end_gone_orders(SimContext& ctx);
     std::vector<UnitCommand*> commands_with_id(u32 id) {
@@ -1221,6 +1258,8 @@ public:
         u64 snapshot_world_epoch = 0;
         const u64* work_epoch = nullptr;
         u64 snapshot_work_epoch = 0;
+        const u64* repair_epoch = nullptr;
+        u64 snapshot_repair_epoch = 0;
     };
     static void set_speculative_order_plan(const SpeculativeOrderPlan* plan);
     static const SpeculativeOrderPlan* speculative_order_plan();
@@ -1230,12 +1269,6 @@ public:
     /// The weapon a guard or patrol looks for enemies with (Moho's GetPrimaryWeapon).
     const Weapon* scan_weapon() const;
     bool has_silo_assist() const { return static_cast<bool>(silo_assist_id_); }
-    bool has_reclaim_activity() const {
-        if (reclaim_held_) return true;
-        if (!economy_) return false;
-        return economy_->reclaim_mass != 0.0 || economy_->reclaim_energy != 0.0 ||
-               economy_->reclaimed_mass != 0.0 || economy_->reclaimed_energy != 0.0;
-    }
 
     /// Moho's attacker stage, in its army's step of CArmyImpl::OnTick.
     void tick_weapons(SimContext& ctx);
@@ -1248,9 +1281,9 @@ public:
     /// Moho's Unit::SetConsumptionActive: each call that stops it banks the
     /// request's grant as `army`'s next income, and the request keeps it.
     void set_consumption_active(bool on, ArmyBrain* army);
-    /// Moho's CUnitReclaimTask banks what it reclaims in its army (nothing
-    /// in a tick FAF's paused rule held it).
-    void bank_reclaim(ArmyBrain* army);
+    /// Moho's AwardReclaimedResources: the share of a tick's take that the
+    /// fraction `taken` is of `rate`, in floats, into `army`.
+    void award_reclaim(ArmyBrain* army, f32 taken, f32 rate);
 
     /// Lua callback helpers: call self:method() or self:method(entity)
     void call_lua_method(lua_State* L, const char* method_name);
@@ -1259,16 +1292,6 @@ public:
     /// entity: self:OnAssignedFocusEntity(), no other arguments (retail's
     /// and FAF's are empty). Clearing the focus calls nothing.
     void notify_focus_assigned(lua_State* L);
-    /// OnHealthChanged(new, old) when its health falls into another quarter,
-    /// as Moho reports it: each value the quarter it is in, rounded down.
-    /// Returns true if the health band changed (may have run Lua).
-    bool report_health_band(lua_State* L) {
-        if ((max_health() <= 0.0f || health() >= max_health()) && health_band_ == 1.0f) {
-            return false;
-        }
-        return report_health_band_impl(L);
-    }
-    bool report_health_band_impl(lua_State* L);
     void call_lua_method_with_entity(lua_State* L, const char* method_name,
                                       Entity* arg_entity);
 
@@ -1295,12 +1318,15 @@ public:
 
     /// Assist helpers (Guard command)
     void stop_assisting(lua_State* L = nullptr, EntityRegistry* registry = nullptr);
+    /// The build put down, no script told: its target and its order.
+    std::pair<EntityId, std::string> retire_build();
     /// A build that ends with its order, let go (faf-re ~CUnitMobileBuildTask,
     /// ~CUnitRepairTask): OnStopBuild, then OnFailedToBuild for a mobile build.
     void release_build(lua_State* L, EntityRegistry& registry);
+    void leave_building_state();
+    /// Moho's CUnitMobileBuildTask under way, its unit not made yet.
+    bool mobile_build_unmade() const;
     void call_build_callback(lua_State* L, const char* method, Entity* target, const char* order);
-    bool progress_build_assist(f64 dt, EntityRegistry& registry, lua_State* L,
-                               f32 efficiency = 1.0f);
     /// Moho's CBuildTaskHelper::UpdateWorkProgress, after a step of the build: when its fraction
     /// crosses a quarter, a half or three quarters since this builder last saw it (0 as its work
     /// on it begins), its script hears OnBuildProgress(unit, old, new) and the unit's
@@ -1318,10 +1344,18 @@ public:
     void set_reclaim_wait(i32 ticks) { reclaim_wait_ = ticks; }
     void begin_reclaim(EntityId target_id, lua_State* L, EntityRegistry& registry);
     void stop_reclaiming(lua_State* L = nullptr, EntityRegistry* registry = nullptr);
-    bool progress_reclaim(f64 dt, EntityRegistry& registry, lua_State* L);
+    bool progress_reclaim(bool held, ArmyBrain* army, EntityRegistry& registry, lua_State* L);
     /// A guard's help with its guarded unit's reclaim. A unit it wears down
     /// is its focus each tick it does (OnAssignedFocusEntity, through `L`).
-    bool progress_reclaim_assist(f64 dt, EntityRegistry& registry, lua_State* L);
+    bool progress_reclaim_assist(bool held, ArmyBrain* army, EntityRegistry& registry,
+                                 lua_State* L);
+    /// Moho's CUnitReclaimTask Processing state: the time and the tick's take
+    /// from the reclaimer's GetReclaimCosts(target). False, the target told
+    /// OnReclaimed, when the call fails or a cost is negative.
+    bool price_reclaim(Entity& target, lua_State* L);
+    /// Its Starting state, each tick it wears a unit down: the time alone.
+    /// False when the call fails.
+    bool time_reclaim(const Entity& target, lua_State* L);
     static bool reclaim_wears_down(const Entity& target);
     /// Moho's CUnitReclaimTask as it starts reclaiming (its Processing state):
     /// a prop or a unit under construction is made no more complete than its
@@ -1347,6 +1381,11 @@ public:
         return structure_cold_ && structure_cold_->repair_inherits_work;
     }
     bool start_repair(const UnitCommand& cmd, EntityRegistry& registry, lua_State* L);
+    /// The repair of `target` under way, its costs asked for; false for one that takes no time.
+    bool take_on_repair(const Unit& target, lua_State* L);
+    /// Moho's CUnitRepairTask once its target is built: damaged still, it repairs that as the same
+    /// work, no script told.
+    bool repair_goes_on(Unit& target, EntityRegistry& registry, lua_State* L);
     bool progress_repair(f64 dt, EntityRegistry& registry, lua_State* L,
                           f32 efficiency = 1.0f);
     void stop_repairing(lua_State* L, EntityRegistry& registry);
@@ -1424,24 +1463,28 @@ public:
         auto& s = ensure_silo();
         s.nuke_ammo += amount;
         if (s.nuke_ammo < 0) s.nuke_ammo = 0;
+        ++owner_weapon_epoch_;
     }
     void give_tactical_silo_ammo(i32 amount) {
         if (!silo_ && amount <= 0) return;
         auto& s = ensure_silo();
         s.tactical_ammo += amount;
         if (s.tactical_ammo < 0) s.tactical_ammo = 0;
+        ++owner_weapon_epoch_;
     }
     void remove_nuke_silo_ammo(i32 amount) {
         if (!silo_ && amount >= 0) return;
         auto& s = ensure_silo();
         s.nuke_ammo -= amount;
         if (s.nuke_ammo < 0) s.nuke_ammo = 0;
+        ++owner_weapon_epoch_;
     }
     void remove_tactical_silo_ammo(i32 amount) {
         if (!silo_ && amount >= 0) return;
         auto& s = ensure_silo();
         s.tactical_ammo -= amount;
         if (s.tactical_ammo < 0) s.tactical_ammo = 0;
+        ++owner_weapon_epoch_;
     }
     /// The same, by kind: nukes, or tactical missiles (anti-nukes' too).
     i32 silo_ammo(bool nuke) const { return nuke ? nuke_silo_ammo() : tactical_silo_ammo(); }
@@ -1454,23 +1497,32 @@ public:
 
     // Moho's silo (M206): it builds missiles for the unit's counted weapons,
     // one at a time, beside whatever else the unit is doing.
+    /// Moho's ESiloBuildStage.
+    enum class SiloStage : u8 { Idle, Prepare, Active, Finish };
     /// The missile under way: for which weapon, how far along, and what its
     /// projectile blueprint's Economy says it costs.
     struct SiloBuild {
-        i32 weapon = -1; ///< index into weapons(); -1: none under way
+        i32 weapon = -1;
         bool nuke = false;
-        f64 progress = 0; ///< 0 to 1
+        SiloStage stage = SiloStage::Idle;
+        f32 segments = 1.0f;
+        f32 laid = 0.0f;
+        EconValue segment_cost;
         f64 build_time = 0;
         f64 energy = 0;
         f64 mass = 0;
+        f32 progress() const { return laid / segments; }
     };
     const SiloBuild& silo_build() const {
         static const SiloBuild kEmpty{};
         return silo_ ? silo_->silo_build : kEmpty;
     }
-    bool silo_building() const { return silo_ && silo_->silo_build.weapon >= 0; }
-    /// A build of a missile of that kind, ordered (IssueSiloBuildNuke/Tactical).
-    void order_silo_build(bool nuke) { ensure_silo().silo_orders.push_back(nuke); }
+    bool silo_building() const {
+        return silo_ && (silo_->silo_build.stage == SiloStage::Active ||
+                         silo_->silo_build.stage == SiloStage::Finish);
+    }
+    /// Moho's SiloAddBuild (IssueSiloBuildNuke/Tactical).
+    bool order_silo_build(bool nuke);
     /// Builds of that kind ordered and not yet finished (the one under way
     /// included), as GetMissileInfo reports them.
     i32 silo_build_count(bool nuke) const;
@@ -1479,12 +1531,8 @@ public:
     Weapon* silo_weapon(bool nuke) const;
     /// That kind's storage: its silo weapon's MaxProjectileStorage (0 with none).
     i32 silo_max_storage(bool nuke) const;
-    /// Per tick: start the next missile (an ordered build, else in auto mode
-    /// one with room in its storage), advance the one under way at the
-    /// unit's build rate as the economy allows, and store it when done. A
-    /// paused unit's build waits. The script hears OnSiloBuildStart and
-    /// OnSiloBuildEnd, and the unit is SiloBuildingAmmo between them.
-    void update_silo(f64 dt, f32 efficiency, lua_State* L);
+    /// Moho's SiloTick; `billed`: its army pays for each segment.
+    void update_silo(lua_State* L, bool billed);
     /// StopSiloBuild: the missile under way is abandoned and the builds
     /// ordered are dropped.
     void stop_silo_build();
@@ -1499,7 +1547,6 @@ public:
     /// GiveNukeSiloAmmo(blocks, true), FAF's: the missile under way, else the
     /// next one, has `blocks` of its 10 * BuildTime / build rate done.
     void set_silo_blocks(i32 blocks);
-    i32 silo_blocks() const { return silo_ ? silo_->silo_blocks : 0; }
     /// An assisting engineer's build power, `rate`, on the missile under way.
     void assist_silo_build(f32 rate, f64 dt, f32 efficiency);
     /// The silo whose missile this unit's Guard helps build, else 0.
@@ -1534,6 +1581,7 @@ public:
     void set_immobile(bool b) {
         if (immobile_ == b) return;
         immobile_ = b;
+        ++owner_weapon_epoch_;
         note_unit_step_and_blocker_changed();
     }
 
@@ -1637,7 +1685,10 @@ public:
     bool is_loaded() const { return static_cast<bool>(transport_id_); }
 
     f32 speed_mult() const { return speed_mult_; }
-    void set_speed_mult(f32 m) { speed_mult_ = m; }
+    void set_speed_mult(f32 m) {
+        speed_mult_ = m;
+        ++owner_weapon_epoch_;
+    }
     f32 effective_speed() const { return max_speed_ * speed_mult_; }
     /// The speed it was last told to drive at: its own, or its formation's (Moho's
     /// mInfoCache.mFormationTopSpeed); its own before it is told.
@@ -1652,7 +1703,11 @@ public:
     void set_break_off_distance_mult(f32 m) { break_off_distance_mult_ = m; }
     f32 break_off_trigger_mult() const { return break_off_trigger_mult_; }
     void set_break_off_trigger_mult(f32 m) { break_off_trigger_mult_ = m; }
-    void reset_speed_and_accel() { speed_mult_ = 1.0f; accel_mult_ = 1.0f; turn_mult_ = 1.0f; }
+    void reset_speed_and_accel() {
+        set_speed_mult(1.0f);
+        accel_mult_ = 1.0f;
+        turn_mult_ = 1.0f;
+    }
 
     // Fuel system
     f32 fuel_ratio() const { return fuel_ratio_; }
@@ -1856,9 +1911,14 @@ public:
     Vector3 air_target(const Vector3& goal, const map::Terrain* terrain) const;
     /// Moho's CAiPathNavigator::RequestPath; an aircraft flies to
     /// air_target(goal), or with `chase` to `goal` itself, a mobile unit
-    /// followed (CAiNavigatorAir::SetDestUnit).
+    /// followed (CAiNavigatorAir::SetDestUnit). `anew`: Navigator::set_goal's.
     void set_path_goal(const Vector3& goal, const SimContext& ctx, bool chase = false,
-                       const OccupancyRect* square = nullptr);
+                       const OccupancyRect* square = nullptr, bool anew = false);
+    /// A task's SetGoal (NewMoveTask's among them).
+    void set_task_goal(const Vector3& goal, const SimContext& ctx,
+                       const OccupancyRect* square = nullptr) {
+        set_path_goal(goal, ctx, false, square, true);
+    }
     /// A goal Moho's SIM_TryToBuild hands its navigator, sending it off a
     /// build site (build_site_units.cpp): it walks there on no order, for as
     /// long as its navigator keeps that goal.
@@ -1900,6 +1960,13 @@ public:
         return !can_defer_pose_ || bone_affected_by_deferred_pose(bone);
     }
     void run_deferred_pure_manipulators(f32 dt);
+    bool aims_in_pose() const;
+    /// Whether no other manipulator turns `aim`'s heading bone or one above it.
+    bool aims_alone(const AimManipulator& aim) const;
+    void report_tracking(lua_State* L);
+    /// After its own motion, with the targets as they are by now, stepped already or not (Moho's
+    /// CAimManipulator::ManipulatorUpdate).
+    void aim_weapons();
 
     /// Its height with its centre at (x, z), and `facing` tilted to the
     /// ground under its box; normalized unless `normalize` is false (with Moho
@@ -2017,6 +2084,10 @@ public:
     const Vector3& velocity() const { return velocity_; }
     /// Moho's Unit::GetVelocity: a tick's.
     const Vector3& tick_velocity() const { return tick_velocity_; }
+    /// The same asked in its own step: off the air layer the step its motion just took.
+    const Vector3& step_velocity() const {
+        return is_mobile() && layer_.kind() != UnitLayer::Air ? motion_step_ : tick_velocity_;
+    }
     void set_velocity(const Vector3& v) {
         velocity_ = v;
         tick_velocity_ = {v.x * 0.1f, v.y * 0.1f, v.z * 0.1f};
@@ -2052,7 +2123,9 @@ public:
         return !is_air_unit();
     }
     /// Moho's CAnimationManipulator motion scaling (CreateAnimator(unit, true)).
-    f32 anim_motion_scale(f32 dt) const;
+    f32 anim_motion_scale() const;
+    /// Whether its step is against its facing.
+    bool moves_backward() const;
     void set_creator_id(EntityId id) { creator_id_ = id; }
     bool auto_overcharge() const { return auto_overcharge_; }
     void set_auto_overcharge(bool b) { auto_overcharge_ = b; }
@@ -2103,7 +2176,12 @@ public:
     /// economy or targeting, only its manipulators run. One killed in flight
     /// falls until it lands.
     bool is_dying() const { return dying_; }
+    /// Moho's mIsDead, set by Unit::Kill and Unit::OnDestroy.
+    bool dead() const { return dying_ || script_destroy_notified(); }
     void begin_dying();
+    /// The ends of the builders' tasks, which Moho deletes in Unit::Kill (ClearCommandQueue) and
+    /// in ~Unit. They tell a dead unit less than a living one: CBuildTaskHelper::OnStopBuild.
+    void end_work(SimContext& ctx);
     /// Moho's CUnitMotion::MotionTick for a dead unit, none while it is being built. An aircraft
     /// in flight, or a transport hovering instead of landing, neither stunned nor Immobile,
     /// starts to fall (CalcMoveAir); a falling one falls on (CalcMoveBallistic) until it meets
@@ -2559,6 +2637,9 @@ public:
     /// Turn the builder arms to `at`, or back with none; Moho's mobile build
     /// task calls OnPrepareArmToBuild as an arm takes its site
     void aim_builder_arms(const Vector3* at, lua_State* L);
+    /// At `target`'s bone -1, as Moho's CUnitRepairTask and CUnitCaptureTask do; FAF's exe
+    /// moves only target_point(-1).
+    void aim_builder_arms_at(const Unit& target, lua_State* L);
     /// Moho's IAiBuilder on-target latch: what its builder arms last said,
     /// true for a unit without one.
     bool builder_on_target() const { return builder_on_target_; }
@@ -2850,9 +2931,19 @@ private:
     /// CUnitCaptureTask's place: nearest the unit clear of `target`'s skirt
     /// (PrepareMove(1)); an AIR unit's is the target's position.
     Vector3 capture_place(const Unit& target, SimContext& ctx) const;
-    /// Moho's EnsureReservedGuardMoveAnchorPosition: the place nearest `guarded`
-    /// clear of its skirt (PrepareMove(0)), else its position.
-    Vector3 guard_anchor_place(const Unit& guarded, SimContext& ctx) const;
+    /// Where a guard of `ward` stands: the place nearest it clear of its skirt
+    /// (Moho's EnsureReservedGuardMoveAnchorPosition); with none bound, the place nearest the
+    /// nearest of its queue's Guard targets (ResolveRebuilderGuardQueueAnchorPosition).
+    Vector3 guard_anchor_place(const Unit* ward, SimContext& ctx) const;
+    /// Whether a guard of `guarded` (null: of a point) has such a place: an ENGINEER of the
+    /// unit it guards, a REBUILDER of anything else.
+    bool guard_takes_place(const Unit* guarded) const;
+    /// The place of guard order `cmd`, found and reserved once.
+    const Vector3& guard_place(UnitCommand& cmd, const Unit* guarded, SimContext& ctx);
+    void leave_guard_place(UnitCommand& cmd, SimState* sim);
+    /// Moho's CUnitGuardTask::UpdateGuardFollowMoveGoal, for a guard with a place.
+    void set_guard_goal(UnitCommand& cmd, const Unit* guarded, SimContext& ctx);
+    void walk_to_guard_place(UnitCommand& cmd, const Unit* guarded, SimContext& ctx);
     /// An order that walked toward its target lets the navigator go when it
     /// ends before it got there (its target gone, taken or whole): Moho's
     /// task ends its move with it, so the unit isn't left Moving.
@@ -2879,6 +2970,8 @@ private:
     /// `dest` moved to a place the unit fits that no unit stands on or has
     /// reserved, which the order then reserves.
     void settle_factory_move(UnitCommand& cmd, Vector3 dest, SimContext& ctx);
+    Vector3 move_goal(UnitCommand& cmd, SimContext& ctx);
+    bool guard_walks_up(const UnitCommand& cmd, const Unit& ward) const;
     /// Moho's move task's goal for an aircraft's move onto the land layer
     /// (ShouldRecentreOnGoalCell): `goal`'s cell centre, settled as a factory
     /// move's and reserved for the order until end_land_goal.
@@ -2909,11 +3002,11 @@ private:
     void take_dead_step(f64 dt, SimContext& ctx);
     OrderStep retry_build(u32 order_id, EntityRegistry& registry, lua_State* L);
     void drop_rebuild();
-    bool tick_silo(f64 dt, SimContext& ctx) {
+    bool tick_silo(SimContext& ctx) {
         if (is_being_built_ || (!silo_ && !auto_mode_)) return false;
-        return tick_silo_impl(dt, ctx);
+        return tick_silo_impl(ctx);
     }
-    bool tick_silo_impl(f64 dt, SimContext& ctx);
+    bool tick_silo_impl(SimContext& ctx);
     bool take_grant(EconRequest& request, const SimContext& ctx);
     void tick_upkeep(f64 dt, SimContext& ctx);
     void end_silo_assist(lua_State* L, EntityRegistry& registry);
@@ -2968,6 +3061,10 @@ private:
     /// Whether Moho's guard task of `guarded` returns 7, not 1: its constructor
     /// set neither mDisableReactionState nor mDisableBestEnemySearch.
     bool guard_sleeps(const Unit* guarded) const;
+    /// Moho's RefreshGuardedUnitFromTarget: a REBUILDER binds no structure it guards.
+    bool guard_binds(const Unit& ward) const;
+    /// What it guards if it binds it, else null.
+    const Unit* bound_ward(const Unit* guarded) const;
     /// A guard's fight (Moho's guard task, GetBestEnemy and its Starting
     /// state): going home after one, or, every 6 ticks, an enemy within its
     /// GuardScanRadius taken on as an Attack ahead of the guard. The step,
@@ -3014,16 +3111,16 @@ private:
     /// (Moho's EvaluatePatrolReclaimAttack), or null.
     Entity* find_patrol_work(const UnitCommand& cmd, SimContext& ctx);
     OrderStep order_reclaim(UnitCommand& cmd, f64 dt, SimContext& ctx);
-    OrderStep reclaim_work(UnitCommand& cmd, f64 dt, SimContext& ctx);
+    OrderStep reclaim_work(UnitCommand& cmd, SimContext& ctx);
     OrderStep order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff);
     OrderStep order_capture(UnitCommand& cmd, f64 dt, SimContext& ctx);
     /// A repair of a unit under construction (Moho's repair task builds it):
     /// it builds alongside any builder, and completes it if it gets there
     /// first.
     OrderStep order_repair_construction(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff,
-                                        Unit& target, bool task_waits = false);
-    static const Unit* guard_repair_reach(const UnitCommand& cmd, const Unit& target,
-                                          EntityRegistry& registry);
+                                        Unit& target);
+    /// The factory building `target`, or `target` itself.
+    static const Unit* building_factory(const Unit& target, EntityRegistry& registry);
     static Unit* guard_repair_target(Unit& target, EntityRegistry& registry);
     /// Moho's CUnitRepairTask with isSilo.
     OrderStep order_silo_assist(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff,
@@ -3044,11 +3141,10 @@ private:
     /// hovering aircraft flies as a winged one, never hanging still
     /// (flies_winged_on_guard): to `winged_goal` when its help set one, else
     /// round the wreck or unit it reclaims or captures (which don't make it
-    /// hover), else round `target`. Any other unit not `working` follows: an
-    /// engineer stays put within twice its MaxBuildDistance of `target`,
-    /// other units within 10; past that, it comes back to just clear of it.
-    /// Never ends: Hold.
-    OrderStep guard_follow(const Unit& target, bool working,
+    /// hover), else round `target`. Any other unit not `working` follows: to
+    /// its place, if it has one (set_guard_goal); else it stays put within 10
+    /// and past that comes back to just clear of `target`. Never ends: Hold.
+    OrderStep guard_follow(UnitCommand& cmd, const Unit& target, bool working,
                            const std::optional<Vector3>& winged_goal, SimContext& ctx);
     /// A guard order ends: a factory's assisted build (M206h) is cancelled,
     /// as a factory's build is when its order goes; an assist just stops.
@@ -3281,10 +3377,10 @@ private:
     /// state. The script hears nothing: it was not finished (the Yolona
     /// Oss's tells a cancel by the state going without OnSiloBuildEnd).
     void abandon_silo_build();
-    /// A finished missile: taken off the silo, then OnSiloBuildEnd and OnNukeArmed (before it
-    /// is stored, as in Moho's SiloTick).
-    void end_silo_build(lua_State* L);
-    f64 silo_blocks_progress(i32 blocks) const;
+    void prepare_silo_build(lua_State* L);
+    void lay_silo_segment(bool billed);
+    void finish_silo_build(lua_State* L);
+    void set_silo_upkeep(EconValue per_tick);
     void set_motion_step(const Vector3& step);
     void note_rally_unit_changed();
     void note_jammer_changed();
@@ -3337,7 +3433,6 @@ private:
         SiloBuild silo_build;
         i32 nuke_ammo = 0;
         i32 tactical_ammo = 0;
-        i32 silo_blocks = 0;
     };
     /// Cold enhancement state: allocated lazily only for units with enhancements (ACUs/sACUs).
     struct EnhanceCold {
@@ -3608,7 +3703,7 @@ private:
     Vector3 attack_facing_{}; // a parked attack's or a build's facing; zero: none
     f32 work_progress_ = 0.0f;
     f32 build_progress_seen_ = 0.0f; // Moho's CBuildTaskHelper mFractionComplete
-    f32 reclaim_rate_ = 0;           // fraction_complete decrease per second
+    f32 reclaim_time_ = 0;           // Moho's reclaimTime: ticks to reclaim all of it
     i32 reclaim_wait_ = 0;
     i32 capture_ticks_ = 0;
     i32 capture_progress_ = 0;
@@ -3620,7 +3715,6 @@ private:
     f32 air_threat_ = 0;
     f32 sub_threat_ = 0;
     f32 economy_threat_ = 0;
-    f32 health_band_ = 1.0f;
     f32 layer_change_offset_ = -0.1f; // Physics.LayerChangeOffsetHeight (Moho's default)
     f32 layer_transition_duration_ = 0.0f;
     f32 naval_draft_ = 0; // abs(Physics.Elevation) for naval units
@@ -3670,6 +3764,7 @@ private:
     u32 next_generic_ = 0;
     u32 teleport_snap_ = 0;
     u32 aborted_command_ = 0;
+    u32 orders_at_ = 0;
     u32 attack_task_order_ = 0;
     i32 script_task_result_ = 0;
     i32 assist_rolloff_wait_ = 0;
@@ -3710,6 +3805,7 @@ private:
     bool paused_ = false;
     bool busy_ = false;
     bool block_command_queue_ = false;
+    bool orders_staged_ = false;
     bool can_take_damage_ = true;
     bool can_be_killed_ = true;
     bool cloaked_ = false;
@@ -3740,11 +3836,11 @@ private:
     bool need_to_face_target_to_build_ = false;
     bool builder_on_target_ = true;
     bool arm_awaited_ = false;
-    bool reclaim_held_ = false;
     bool capturable_ = true;
     bool enhancing_ = false;
     bool factory_assist_build_ = false;
     bool build_released_with_order_ = false;
+    bool mobile_build_ended_ = false;
     bool build_repairs_ = false;
     bool silo_assist_renewed_ = false;
     bool teleporting_ = false;
@@ -3833,6 +3929,7 @@ struct UnitStepPrepass {
     u8 snapshot_spatial_flags = 0;
     f32 snapshot_foot_x = 0.0f;
     f32 snapshot_foot_z = 0.0f;
+    bool snapshot_snaps_to_ground = false;
 
     bool has_prop_check = false;
     bool prop_has_hit = false;
