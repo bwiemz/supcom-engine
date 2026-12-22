@@ -67,6 +67,7 @@ bool LockstepSession::request_speed(i32 rate) {
 }
 
 void LockstepSession::apply_speed(u32 clock, u32 source, i32 rate) {
+    if (!adjustable_speed_) return;
     if (clock < speed_clock_ || (clock == speed_clock_ && source >= speed_requester_)) return;
     speed_clock_ = clock;
     speed_requester_ = source;

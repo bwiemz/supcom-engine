@@ -142,7 +142,10 @@ struct Conn {
     u32 stream = 0;
     UdpAddress to;
     std::vector<u8> rbuf;
+    std::vector<u8> wbuf;
+    size_t woff = 0;
     std::vector<std::vector<u8>> frames;
+    static constexpr size_t kMaxWriteQueue = 4 * 1024 * 1024;
     bool connecting = false;       ///< a client's non-blocking connect, not yet done
     u32 uid = LobbyNet::kEveryone; ///< the host's: not yet joined
     std::string name;
@@ -169,8 +172,38 @@ struct Conn {
         net::close_socket(fd);
         fd = kInvalidSocket;
         rbuf.clear();
+        wbuf.clear();
+        woff = 0;
     }
-    /// Send one message; closes the connection if it fails.
+    /// Non-blocking drain of queued TCP bytes; closes the connection on error.
+    bool flush_write() {
+        if (udp || fd == kInvalidSocket || connecting) return true;
+        while (woff < wbuf.size()) {
+            const size_t rem = wbuf.size() - woff;
+            const int chunk = static_cast<int>(std::min<size_t>(rem, 65536));
+            const int n = static_cast<int>(::send(
+                fd, reinterpret_cast<const char*>(wbuf.data() + woff), chunk, net::kSendFlags));
+            if (n > 0) {
+                woff += static_cast<size_t>(n);
+                continue;
+            }
+            if (n < 0 && net::would_block()) {
+                break;
+            }
+            close();
+            return false;
+        }
+        if (woff >= wbuf.size()) {
+            wbuf.clear();
+            woff = 0;
+        } else if (woff >= 65536 && woff * 2 >= wbuf.size()) {
+            wbuf.erase(wbuf.begin(), wbuf.begin() + static_cast<long>(woff));
+            woff = 0;
+        }
+        return true;
+    }
+    /// Send one message without blocking the frame thread; closes a peer whose
+    /// outbound queue overflows or whose socket errors.
     bool send(const std::vector<u8>& msg) {
         if (!open() || is_connecting()) return false;
         if (msg.size() > kMaxWireMessage) {
@@ -178,17 +211,35 @@ struct Conn {
                           msg.size(), kMaxWireMessage);
             return false;
         }
-        std::vector<u8> framed;
-        net::frame_message(framed, msg);
-        const bool sent = udp ? udp->send(stream, framed.data(), framed.size())
-                              : net::send_all(fd, framed.data(), framed.size());
-        if (!sent) {
+        if (udp) {
+            std::vector<u8> framed;
+            net::frame_message(framed, msg);
+            if (!udp->send(stream, framed.data(), framed.size())) {
+                close();
+                return false;
+            }
+            return true;
+        }
+        const size_t queued = wbuf.size() - woff;
+        if (queued + 4 + msg.size() > kMaxWriteQueue) {
+            spdlog::warn("[lobby] outbound write queue overflow ({} bytes) for peer {}; closing",
+                         queued + 4 + msg.size(), uid);
             close();
             return false;
         }
-        return true;
+        net::frame_message(wbuf, msg);
+        return flush_write();
     }
 };
+
+/// Drain queued outbound TCP bytes for every open non-connecting peer.
+void flush_all(std::vector<Conn*>& conns) {
+    for (Conn* c : conns) {
+        if (!c->udp && c->open() && !c->connecting && c->woff < c->wbuf.size()) {
+            c->flush_write();
+        }
+    }
+}
 
 /// Read whatever the open connections have, into their frames; a closed or
 /// misbehaving connection is closed.
@@ -227,6 +278,9 @@ void read_all(std::vector<Conn*>& conns) {
             u8 tmp[4096];
             const int n =
                 static_cast<int>(recv(c->fd, reinterpret_cast<char*>(tmp), sizeof(tmp), 0));
+            if (n < 0 && net::would_block()) {
+                continue;
+            }
             if (n <= 0) {
                 c->close();
                 continue;
@@ -257,6 +311,7 @@ struct LobbyNet::Impl {
     bool welcomed = false;
     bool done = false; ///< a client refused, kicked or cut off: nothing more comes
     bool join_said = false; ///< a client over UDP: its Join has gone
+    bool joining_closed = false; ///< host called stop_joining(): reject pending/late joins
     socket_t listen_fd = kInvalidSocket;
     /// Over UDP (M220c): the lobby's port, and the streams over it (they
     /// go first: the connections' streams say goodbye)
@@ -452,9 +507,24 @@ std::vector<std::vector<u8>> LobbyNet::take_game() {
 }
 
 void LobbyNet::stop_joining() {
+    impl_->joining_closed = true;
     net::close_socket(impl_->listen_fd);
     impl_->listen_fd = kInvalidSocket;
-    if (impl_->udp) impl_->udp->listen(false);
+    if (impl_->udp) {
+        impl_->udp->listen(false);
+        for (const u32 id : impl_->udp->take_accepted()) {
+            impl_->udp->close(id);
+        }
+    }
+    // Close any sockets/streams that connected before launch but never completed Join.
+    for (Conn& c : impl_->conns) {
+        if (c.uid == kEveryone) {
+            c.close();
+        }
+    }
+    impl_->conns.erase(std::remove_if(impl_->conns.begin(), impl_->conns.end(),
+                                      [](const Conn& c) { return !c.open(); }),
+                       impl_->conns.end());
 }
 
 std::vector<LobbyEvent> LobbyNet::poll(i64 now_ms) {
@@ -479,6 +549,7 @@ void LobbyNet::Impl::host_poll(i64 now, std::vector<LobbyEvent>& events) {
         if (select(static_cast<int>(listen_fd) + 1, &fds, nullptr, nullptr, &tv) <= 0) break;
         socket_t s = accept(listen_fd, nullptr, nullptr);
         if (s == kInvalidSocket) break;
+        net::set_blocking(s, false);
         net::configure_stream(s);
         Conn c;
         c.fd = s;
@@ -487,6 +558,10 @@ void LobbyNet::Impl::host_poll(i64 now, std::vector<LobbyEvent>& events) {
     }
     if (udp) {
         for (const u32 id : udp->take_accepted()) {
+            if (joining_closed) {
+                udp->close(id);
+                continue;
+            }
             Conn c;
             c.udp = udp.get();
             c.stream = id;
@@ -497,6 +572,7 @@ void LobbyNet::Impl::host_poll(i64 now, std::vector<LobbyEvent>& events) {
     std::vector<Conn*> open;
     open.reserve(conns.size());
     for (Conn& c : conns) open.push_back(&c);
+    flush_all(open);
     read_all(open);
     for (size_t i = 0; i < conns.size(); ++i) {
         std::vector<std::vector<u8>> frames;
@@ -525,6 +601,9 @@ void LobbyNet::Impl::host_poll(i64 now, std::vector<LobbyEvent>& events) {
         c.last_ping = now;
         c.send(Writer(Msg::Ping).u64v(static_cast<u64>(now)).out());
     }
+    open.clear();
+    for (Conn& c : conns) open.push_back(&c);
+    flush_all(open);
     for (LobbyPeer& p : peers)
         if (const Conn* c = conn_of(p.uid)) {
             p.last_heard_ms = c->last_heard;
@@ -539,6 +618,11 @@ void LobbyNet::Impl::host_frame(Conn& c, const std::vector<u8>& f, i64 now,
     if (!type) return;
     switch (static_cast<Msg>(*type)) {
     case Msg::Join: {
+        if (joining_closed) {
+            c.send(Writer(Msg::Rejected).str("GameStarted").out());
+            c.close();
+            return;
+        }
         const auto name = r.str();
         // The uid a matchmaking client gave the player, if it has one
         const auto has_uid = r.u8v();
@@ -671,7 +755,6 @@ void LobbyNet::Impl::client_poll(i64 now, std::vector<LobbyEvent>& events) {
                 host.close();
             } else {
                 host.connecting = false;
-                net::set_blocking(host.fd, true);
                 net::configure_stream(host.fd);
                 say_join();
             }
@@ -685,6 +768,7 @@ void LobbyNet::Impl::client_poll(i64 now, std::vector<LobbyEvent>& events) {
         if (host.connecting) return;
     }
     std::vector<Conn*> one{&host};
+    flush_all(one);
     read_all(one);
     std::vector<std::vector<u8>> frames;
     std::swap(frames, host.frames);
@@ -792,6 +876,7 @@ void LobbyNet::Impl::client_poll(i64 now, std::vector<LobbyEvent>& events) {
         host.last_ping = now;
         host.send(Writer(Msg::Ping).u64v(static_cast<u64>(now)).out());
     }
+    host.flush_write();
     // Everyone's messages come through the host: its ping and quiet are theirs
     for (LobbyPeer& p : peers) {
         p.last_heard_ms = host.last_heard;
