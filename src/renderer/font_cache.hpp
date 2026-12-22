@@ -129,11 +129,15 @@ private:
     const FontAtlas* find_loaded(const std::string& family, i32 pointsize) const;
     std::string resolve_font_path(const std::string& family) const;
     FontAtlas* load_font(const std::string& family, i32 pointsize);
+    VkDescriptorPool create_descriptor_pool();
+    VkDescriptorSet allocate_descriptor_set();
 
     std::vector<CacheEntry> cache_;
     std::unordered_map<std::string, std::vector<char>> ttf_data_cache_;
 
-    VkDescriptorPool descriptor_pool_ = VK_NULL_HANDLE;
+    static constexpr u32 kSetsPerPool = 64;
+    std::vector<VkDescriptorPool> descriptor_pools_;
+    u32 sets_in_pool_ = 0;
     VkDescriptorSetLayout ds_layout_ = VK_NULL_HANDLE;
     VkSampler sampler_ = VK_NULL_HANDLE;
 

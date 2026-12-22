@@ -1367,6 +1367,7 @@ bool StrategicIconRenderer::update(const sim::FrameView& view, const Camera& cam
             ++groups_.back().count;
             ++quad_count_;
         };
+        bool glow_advanced = false;
         const auto icon = [&](f32 x, f32 y, const std::string& path, const GPUTexture& tex) {
             ProjectileIcon out;
             const auto rect = projectile_icon_rect(x, y, tex, projectile_icon_scale_);
@@ -1377,8 +1378,11 @@ bool StrategicIconRenderer::update(const sim::FrameView& view, const Camera& cam
             out.path = path;
             out.ds = tex.descriptor_set;
             if (projectile_glow_) {
-                glow_time_ =
-                    glow_time_ <= kProjectileGlowPeriod ? glow_time_ + frame_seconds : 0.0f;
+                if (!glow_advanced) {
+                    glow_time_ =
+                        glow_time_ <= kProjectileGlowPeriod ? glow_time_ + frame_seconds : 0.0f;
+                    glow_advanced = true;
+                }
                 out.glow = projectile_icon_glow(glow_time_);
             }
             projectile_icons_.push_back(std::move(out));
