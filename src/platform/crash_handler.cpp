@@ -1,5 +1,6 @@
 #include "platform/crash_handler.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -302,16 +303,39 @@ void fatal_signal_handler(int sig, siginfo_t* info, void* context) {
 } // namespace
 
 void install_thread_crash_stack() {
-    thread_local bool installed = false;
-    if (installed) return;
-    installed = true;
+    struct ThreadAltStack {
+        std::array<char, 64 * 1024> buf{};
+        stack_t prev{};
+        bool active = false;
+
+        ThreadAltStack() {
+            // Preserve an existing active alternate stack (e.g. AddressSanitizer installs its own
+            // mmap-backed per-thread sigaltstack and munmaps it on thread exit).
+            stack_t cur{};
+            if (sigaltstack(nullptr, &cur) == 0 &&
+                (static_cast<unsigned>(cur.ss_flags) & static_cast<unsigned>(SS_DISABLE)) == 0u &&
+                cur.ss_sp != nullptr && cur.ss_size > 0) {
+                return;
+            }
+            stack_t ss{};
+            ss.ss_sp = buf.data();
+            ss.ss_size = buf.size();
+            if (sigaltstack(&ss, &prev) == 0) {
+                active = true;
+            }
+        }
+        ~ThreadAltStack() {
+            if (active) {
+                sigaltstack(&prev, nullptr);
+            }
+        }
+        ThreadAltStack(const ThreadAltStack&) = delete;
+        ThreadAltStack& operator=(const ThreadAltStack&) = delete;
+    };
     // Dedicated per-thread alternate stack so a stack overflow on a worker
     // or sim thread still has room to write its crash report.
-    thread_local char alt_stack[64 * 1024];
-    stack_t ss{};
-    ss.ss_sp = alt_stack;
-    ss.ss_size = sizeof(alt_stack);
-    sigaltstack(&ss, nullptr);
+    thread_local ThreadAltStack guard;
+    (void)guard;
 }
 
 void install_crash_handler() {
