@@ -234,3 +234,45 @@ TEST_CASE("open_url hands the URL to the handler as one argument, with no shell"
     CHECK_FALSE(pwned);
 }
 #endif
+
+TEST_CASE("The init file run again for another state gives the VFS the same mounts, once",
+          "[init][vfs]") {
+    namespace fs = std::filesystem;
+    std::random_device rd;
+    const fs::path dir = fs::temp_directory_path() /
+                         ("osc_mounts_init_" + std::to_string(rd()) + std::to_string(rd()));
+    fs::create_directories(dir / "bin");
+    fs::create_directories(dir / "data");
+    fs::create_directories(dir / "prefs");
+    const fs::path init = dir / "bin" / "init.lua";
+    std::ofstream(init) << "path = { { dir = InitFileDir .. '/../data', mountpoint = '/' },\n"
+                           "         { dir = InitFileDir, mountpoint = '/bin' } }\n";
+
+    osc::vfs::VirtualFileSystem vfs;
+    osc::lua::InitConfig config;
+    config.init_file = init;
+    config.fa_path = dir;
+    osc::lua::InitLoader loader;
+    {
+        osc::lua::LuaState state;
+        REQUIRE(loader.execute_init(state, config, vfs).ok());
+    }
+    CHECK(vfs.mount_count() == 2);
+    REQUIRE(osc::lua::mount_path(vfs, dir / "prefs", "/preferences"));
+    for (int game = 0; game < 3; ++game) {
+        osc::lua::LuaState state;
+        REQUIRE(loader.execute_init(state, config, vfs).ok());
+    }
+    CHECK(vfs.mount_count() == 3);
+    CHECK(vfs.file_exists("/bin/init.lua"));
+
+    // One that fails leaves them be
+    std::ofstream(init) << "error('no')";
+    {
+        osc::lua::LuaState state;
+        CHECK_FALSE(loader.execute_init(state, config, vfs).ok());
+    }
+    CHECK(vfs.mount_count() == 3);
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
