@@ -202,14 +202,10 @@ jobs:
           ASAN_OPTIONS: detect_leaks=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: |
-          for target in fuzz_sca fuzz_scm fuzz_dds fuzz_scmap fuzz_sfd fuzz_wire fuzz_reliable_udp; do
+          for target in fuzz_sca fuzz_scm fuzz_dds fuzz_scmap fuzz_sfd fuzz_wire fuzz_lobby_wire fuzz_reliable_udp; do
             echo "=== Fuzzing ${target} ==="
             "./build/linux-fuzz/fuzz/${target}" -max_total_time=10 -rss_limit_mb=2048
           done
-          # Verify fuzz_lobby_wire links and executes cleanly (expand to -max_total_time=10
-          # once lobby wire hardening PR #1204 lands on main).
-          echo "=== Smoke-checking fuzz_lobby_wire ==="
-          "./build/linux-fuzz/fuzz/fuzz_lobby_wire" -runs=1 -rss_limit_mb=2048
 
   windows:
     name: windows-msvc
