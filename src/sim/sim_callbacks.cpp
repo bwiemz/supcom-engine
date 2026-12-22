@@ -549,8 +549,9 @@ bool SimState::retarget_command(const SimCallbackEntry& cb,
     if (order.target_id) {
         const auto* target = number_in(cb, "Target", 1, 9007199254740991.0);
         const Entity* old = entity_registry_.find(order.target_id);
-        const Entity* to =
-            target ? entity_registry_.find(EntityId(static_cast<u64>(*target))) : nullptr;
+        const EntityId named = target ? EntityId(static_cast<u64>(*target)) : EntityId{};
+        const ReconBlip* blip = find_blip(named);
+        const Entity* to = target ? entity_registry_.find(blip_target(named)) : nullptr;
         if (!old || old->destroyed() || !to || to->destroyed() || to->army() != old->army() ||
             to->is_unit() != old->is_unit()) {
             return false;
@@ -560,7 +561,8 @@ bool SimState::retarget_command(const SimCallbackEntry& cb,
         for (const auto& o : orders) {
             o.command->end_walk = o.front && o.unit->walks_to_work(*o.command);
             o.command->target_id = to->entity_id();
-            o.command->target_pos = to->position();
+            o.command->blip = blip ? blip->id : EntityId{};
+            o.command->target_pos = blip ? blip->position : to->position();
             o.command->target_point = point;
             forget_target(*o.command);
         }

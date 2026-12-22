@@ -27,7 +27,7 @@ namespace {
 
 constexpr char kMagic[8] = {'O', 'S', 'C', 'S', 'I', 'M', '0', '1'};
 constexpr u32 kVersion =
-    165; // 2: entities' wanted loops (M216b);
+    166; // 2: entities' wanted loops (M216b);
          // 162: Waitable multi-waiter list, Platoon per-squad target priorities;
          // 3: emitter overrides (M214d);
          // 4: jammers' fake blips (M215e); 5: intel handles (M215g);
@@ -214,6 +214,7 @@ constexpr u32 kVersion =
          // 163: categories as flat terms, not trees
          // 164: the enemies about each unit at its weapons' last look
          // 165: recon blips as Moho's ReconBlip entities, ids of their own pool; units' blips
+         // 166: the blip an order names
 
 
 // Past any game's ids (entities_ is indexed by id: a late game's runs to a

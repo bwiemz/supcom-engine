@@ -2360,11 +2360,27 @@ bool has_transport_ai(const Unit& unit) {
 
 } // namespace
 
+EntityId SimState::blip_target(EntityId id) const {
+    const ReconBlip* blip = find_blip(id);
+    return blip && !blip->fake && entity_registry_.find(blip->source) ? blip->source : id;
+}
+
+void SimState::aim_at_blip(UnitCommand& command) const {
+    const ReconBlip* blip = find_blip(command.target_id);
+    if (!blip) {
+        return;
+    }
+    command.blip = blip->id;
+    command.target_id = blip_target(blip->id);
+    command.target_pos = blip->position;
+}
+
 void SimState::pick_target_point(UnitCommand& command) {
     if (!command.target_id) {
         return;
     }
-    const Entity* target = entity_registry_.find(command.target_id);
+    const ReconBlip* blip = find_blip(command.target_id);
+    const Entity* target = entity_registry_.find(blip ? blip->source : command.target_id);
     if (target && !target->destroyed() && target->is_unit()) {
         command.target_point = static_cast<const Unit*>(target)->pick_target_point(sim_random_);
     }
@@ -3336,6 +3352,7 @@ void SimState::dispatch_due_commands() {
             player_commands_issued_ =
                 std::max(player_commands_issued_, base.command_id & 0xFFFFFFu);
         }
+        aim_at_blip(base);
         if (base.factory) {
             apply_factory_command(sc.unit_ids, base, sc.clear_existing);
             return;
