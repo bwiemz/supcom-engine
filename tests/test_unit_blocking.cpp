@@ -491,7 +491,7 @@ TEST_CASE("UnitBlockers 4x4 cell lookup handles exact cell boundaries, unregiste
     CHECK_FALSE(w.blockers().unit_blocked(id, Cell{0, 54}, 2));
 }
 
-TEST_CASE("units_meeting_sphere catches r > 3 inner-box corners and collide_units short-circuits "
+TEST_CASE("units_meeting_sphere catches r > 3 inner-box corners and collide_surface short-circuits "
           "on same_order",
           "[unit_blocking]") {
     World w;
@@ -522,7 +522,7 @@ TEST_CASE("units_meeting_sphere catches r > 3 inner-box corners and collide_unit
     order(other1, osc::sim::CommandType::Move, 81, false);
     order(other2, osc::sim::CommandType::Move, 82, false);
     // Re-stack them after settling ticks (which separate overlapping units) so all three overlap
-    // owner's box at the moment collide_units() runs.
+    // owner's box at the moment collide_surface() runs.
     other1.set_position({30.6f, 10.0f, 30.5f});
     ally.set_position({30.55f, 10.0f, 30.5f});
     other2.set_position({30.4f, 10.0f, 30.5f});
@@ -534,7 +534,8 @@ TEST_CASE("units_meeting_sphere catches r > 3 inner-box corners and collide_unit
         u->set_motion_velocity({0.0f, 0.0f, 0.0f});
     }
     owner.set_motion_velocity({0.2f, 0.0f, 0.0f});
-    osc::sim::collide_units(w.sim, owner);
+    osc::sim::collide_surface(w.sim.entity_registry(), w.state.raw(), w.sim.random(), owner,
+                              w.sim.tick_count(), true);
 
     CHECK(other1.pushed());
     CHECK_FALSE(ally.pushed());

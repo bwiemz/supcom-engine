@@ -2141,18 +2141,6 @@ void EntityRegistry::note_army_unit_cost_dirty(i32 army) const noexcept {
     }
 }
 
-std::optional<u64> EntityRegistry::unit_cell_order_key(EntityId id) const {
-    if (!grid_initialized_) return std::nullopt;
-    const Entity* e = find(id);
-    if (!e || !e->is_unit()) return std::nullopt;
-    const i32 cx = e->grid_cell_x();
-    const i32 cz = e->grid_cell_z();
-    if (cx < 0 || cz < 0) return std::nullopt;
-    const MohoIdTable::GridSlots* gs = live_by_moho_.find_grid_slots(id.moho());
-    if (!gs || gs->unit == MohoIdTable::kNoSlot) return std::nullopt;
-    return (static_cast<u64>(cell_index(cx, cz)) << 32) | static_cast<u64>(gs->unit);
-}
-
 void EntityRegistry::projectiles_in_radius_into(f32 x, f32 z, f32 radius,
                                                 std::vector<Projectile*>& out) const {
     out.clear();

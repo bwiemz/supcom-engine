@@ -28,7 +28,6 @@
 #include "sim/entity.hpp"
 #include "sim/projectile.hpp"
 #include "sim/prop.hpp"
-#include "sim/prop_collision.hpp"
 #include "sim/script_class.hpp"
 #include "sim/shield.hpp"
 #include "sim/unit.hpp"
@@ -1243,16 +1242,12 @@ Entity::Walk SimState::step_entity(Entity& e, bool attached, SimContext& ctx,
                                    const ProjectileSpeculativeStep* proj_spec,
                                    const LineColliderGrid* line_grid, bool proj_spec_delta_verified,
                                    const Unit::StepPrepass* unit_prepass,
-                                   const UnitCollisionHits* unit_col_hits, bool unit_spatial_valid,
+                                   const SurfaceCollisionHits* col_hits, bool unit_spatial_valid,
                                    bool unit_platform_valid, bool unit_prop_valid,
                                    bool unit_stationary_fast) {
     if (e.is_unit()) {
         auto& unit = static_cast<Unit&>(e);
         if (!unit_stationary_fast) {
-            if (!(unit_prepass && unit_prop_valid && unit_prepass->has_prop_check &&
-                  !unit_prepass->prop_has_hit)) {
-                collide_with_props(unit, entity_registry_, L_, tick_count(), moho_pathing_);
-            }
             if (unit_prepass && unit_platform_valid && unit_prepass->has_platform_check &&
                 !unit_prepass->platform_overflow) {
                 if (unit_prepass->platform_hit_count > 0) {
@@ -1283,10 +1278,7 @@ Entity::Walk SimState::step_entity(Entity& e, bool attached, SimContext& ctx,
                             rebuild_raised_platform_grid(platforms);
                         }
                         bool may_hit = false;
-                        if (!raised_platform_boxes_.empty() &&
-                            unit.layer_enum() != UnitLayer::Air &&
-                            unit.layer_enum() != UnitLayer::Sub && !unit.is_dying() &&
-                            !unit.parent_entity_id() && !unit.can_fly() && !unit.pushed()) {
+                        if (!raised_platform_boxes_.empty() && !surface_collision_off(unit)) {
                             const Vector3& up = unit.position();
                             if (!unit.has_reliable_world_aabb_y() || !std::isfinite(up.x) ||
                                 !std::isfinite(up.z)) {
@@ -1355,22 +1347,26 @@ Entity::Walk SimState::step_entity(Entity& e, bool attached, SimContext& ctx,
                                 }
                             }
                             // When two or more raised-platform structures overlap the same unit,
-                            // re-collect via any_unit_collider for exact tie-break order.
-                            if (met.size() > 1) {
+                            // re-collect in the collision cells' order for the tie-break.
+                            const CollisionCells& cells = entity_registry_.collision_cells();
+                            if (met.size() > 1 && cells.initialized()) {
                                 met.clear();
-                                entity_registry_.any_unit_collider(
-                                    qmin_x, qmin_z, qmax_x, qmax_z, [&](const Entity& ce) {
-                                        if (&ce == &unit || ce.destroyed() || !ce.is_unit())
-                                            return false;
-                                        const auto& cu = static_cast<const Unit&>(ce);
-                                        if (cu.is_mobile() || !cu.has_raised_platforms())
-                                            return false;
-                                        const auto shape = collision_box(ce);
-                                        if (shape && box_contact(*shape, box)) {
-                                            met.push_back(ce.entity_id());
-                                        }
-                                        return false;
-                                    });
+                                const auto add = [&](const Entity& ce) {
+                                    if (&ce == &unit || ce.destroyed()) {
+                                        return;
+                                    }
+                                    const auto& cu = static_cast<const Unit&>(ce);
+                                    if (cu.is_mobile() || !cu.has_raised_platforms()) {
+                                        return;
+                                    }
+                                    const auto shape = collision_box(ce);
+                                    if (shape && box_contact(*shape, box)) {
+                                        met.push_back(ce.entity_id());
+                                    }
+                                };
+                                const CollisionCells::Rect rect =
+                                    CollisionCells::box_rect(qmin_x, qmin_z, qmax_x, qmax_z);
+                                cells.for_each_in_rect(rect, true, false, false, add);
                             }
                             if (!met.empty() || !unit.raised_platform_candidates().empty()) {
                                 unit.set_raised_platform_candidates(std::move(met));
@@ -1379,14 +1375,14 @@ Entity::Walk SimState::step_entity(Entity& e, bool attached, SimContext& ctx,
                     }
                 }
             }
-            if (moho_pathing_) {
-                if (unit_spatial_valid && unit_prepass && unit_prepass->has_unit_collision) {
-                    if (unit_prepass->unit_collision_nonempty && unit_col_hits) {
-                        apply_unit_collision_hits(*this, unit, *unit_col_hits);
-                    }
-                } else {
-                    collide_units(*this, unit);
+            if (unit_spatial_valid && unit_prop_valid && unit_prepass &&
+                unit_prepass->has_surface_collision) {
+                if (unit_prepass->surface_collision_nonempty && col_hits) {
+                    apply_surface_collision_hits(L_, sim_random_, unit, *col_hits);
                 }
+            } else {
+                collide_surface(entity_registry_, L_, sim_random_, unit, tick_count(),
+                                moho_pathing_);
             }
         }
         struct StepPrepassGuard {
@@ -4341,8 +4337,8 @@ void SimState::update_entities() {
     } zone_guard;
 
     // W7-S2 Phase A: Lazy read-only parallel prepass for active stepping units in `walk`
-    // (prop collision broadphase/OBB, raised-platform broadphase/OBB, terrain/layer/stance/air
-    // lift probes, plus ready-to-plug hook point for Branch A's compute_unit_collision_hits).
+    // (surface collision broadphase/OBB, raised-platform broadphase/OBB, terrain/layer/stance/air
+    // lift probes).
     const bool unit_pool_available =
         !force_serial_units_ && entity_registry_.grid_initialized() && worker_pool().workers() > 0;
     struct SpecUnitJob {
@@ -4353,7 +4349,7 @@ void SimState::update_entities() {
     thread_local std::vector<SpecUnitJob> unit_jobs;
     thread_local std::vector<Unit::StepPrepass> unit_prepasses;
     thread_local std::vector<AirStepPrepass> unit_air_prepasses;
-    thread_local std::vector<UnitCollisionHits> unit_col_hits;
+    thread_local std::vector<SurfaceCollisionHits> unit_col_hits;
     thread_local std::vector<u32> unit_slot_by_walk;
     unit_jobs.clear();
     unit_prepasses.clear();
@@ -4445,18 +4441,16 @@ void SimState::update_entities() {
         const SpecUnitJob* const jobs_data = unit_jobs.data();
         Unit::StepPrepass* const pre_data = unit_prepasses.data();
         AirStepPrepass* const air_pre_data = unit_air_prepasses.data();
-        UnitCollisionHits* const col_hits_data = unit_col_hits.data();
+        SurfaceCollisionHits* const col_hits_data = unit_col_hits.data();
         const map::Terrain* const terr = terrain_.get();
         const u32 cur_tick = tick_count_;
         const bool moho = moho_pathing_;
         const bool has_lua = L_ != nullptr;
         const u64 snap_terr_epoch = unit_spec_terrain_epoch;
         const u64* const terr_epoch_ptr = &terrain_epoch_;
-        static const CategoryName kNaval{"NAVAL"};
 
         PROFILE_ZONE("Sim::entities_units_par");
         worker_pool().parallel_for(unit_jobs.size(), kUnitGrain, [&](size_t lo, size_t hi) {
-            thread_local std::vector<Entity*> scratch_near;
             for (size_t k = lo; k < hi; ++k) {
                 const Unit& u = *jobs_data[k].unit;
                 Unit::StepPrepass& out = pre_data[k];
@@ -4467,47 +4461,12 @@ void SimState::update_entities() {
                 out.occupancy_epoch = occ_epoch_ptr;
                 out.snapshot_occupancy_epoch = snap_occ_epoch;
 
-                // 1. Prop collision read-only broadphase + OBB contact (moho_id % 5 == tick % 5).
-                if (has_lua && EntityRegistry::moho_id(u.entity_id()) % 5 == cur_tick % 5 &&
-                    u.size_x() * u.size_z() > 0.2f && !u.is_dying() && !u.is_being_built() &&
-                    !u.can_fly() && !u.transport_id() && !u.parent_entity_id() &&
-                    u.layer_enum() != UnitLayer::Air && u.layer_enum() != UnitLayer::Sub &&
-                    !u.has_category(kNaval) && !u.destroyed()) {
-                    bool prop_moving = false;
-                    if (moho) {
-                        if (u.has_motion() && !u.pushed()) {
-                            const Vector3& mv = u.motion_velocity();
-                            prop_moving = (mv.x * mv.x + mv.y * mv.y + mv.z * mv.z > 0.000001f) ||
-                                          u.surface_collision();
-                        }
-                    } else {
-                        const Vector3& v = u.velocity();
-                        prop_moving = (v.x * v.x + v.y * v.y + v.z * v.z) * 0.01f > 1e-6f;
-                    }
-                    if (prop_moving) {
-                        out.has_prop_check = true;
-                        const OrientedBox box =
-                            oriented_box(u.position(), u.orientation(),
-                                         {u.size_x() * 0.5f, u.size_y(), u.size_z() * 0.5f});
-                        f32 rx = 0.0f;
-                        f32 rz = 0.0f;
-                        for (size_t ax = 0; ax < 3; ++ax) {
-                            rx += std::abs(box.axis[ax].x) * box.extent[ax];
-                            rz += std::abs(box.axis[ax].z) * box.extent[ax];
-                        }
-                        entity_registry_.props_touching(box.centre.x - rx, box.centre.z - rz,
-                                                        box.centre.x + rx, box.centre.z + rz,
-                                                        scratch_near);
-                        for (const Entity* pe : scratch_near) {
-                            if (pe->destroyed()) continue;
-                            const auto shape = collision_box(*pe);
-                            if (shape && box_contact(*shape, box)) {
-                                out.prop_has_hit = true;
-                                break;
-                            }
-                        }
-                    }
-                }
+                // 1. Surface collisions read-only broadphase + OBB contact.
+                SurfaceCollisionHits& hits = col_hits_data[k];
+                const bool meets = compute_surface_collision_hits(entity_registry_, u, cur_tick,
+                                                                  moho, has_lua, hits);
+                out.has_surface_collision = true;
+                out.surface_collision_nonempty = meets && hits.size() > 0;
 
                 // 2. Raised-platform read-only spatial bitset + OBB contact.
                 if (u.has_motion() && !u.is_being_built()) {
@@ -4516,8 +4475,7 @@ void SimState::update_entities() {
                         u.surface_collision()) {
                         out.has_platform_check = true;
                         if (has_platforms && !raised_platform_boxes_.empty() &&
-                            u.layer_enum() != UnitLayer::Air && u.layer_enum() != UnitLayer::Sub &&
-                            !u.is_dying() && !u.parent_entity_id() && !u.can_fly() && !u.pushed()) {
+                            !surface_collision_off(u)) {
                             const Vector3& up = u.position();
                             bool may_hit = false;
                             if (!u.has_reliable_world_aabb_y() || !std::isfinite(up.x) ||
@@ -4593,15 +4551,7 @@ void SimState::update_entities() {
                     }
                 }
 
-                // 3. Unit-on-unit collision read-only broadphase + OBB contact (W7-P4).
-                if (moho) {
-                    out.has_unit_collision = true;
-                    out.unit_collision_nonempty =
-                        compute_unit_collision_hits(*this, u, true, col_hits_data[k]) &&
-                        col_hits_data[k].size() > 0;
-                }
-
-                // 4. W9-P5: Full read-only air flight kinematics prepass (NavAir, Winged, non-RNG
+                // 3. W9-P5: Full read-only air flight kinematics prepass (NavAir, Winged, non-RNG
                 // Circle/Run) before terrain probes so redundant look_ahead_for_max_terrain skips.
                 if (u.is_air_unit()) {
                     if (compute_air_step_prepass(u, *this, terr, static_cast<f32>(SECONDS_PER_TICK),
@@ -4610,10 +4560,10 @@ void SimState::update_entities() {
                     }
                 }
 
-                // 5. Terrain/layer/ground_stance/air track_lift_ground/coast_moho read-only probes.
+                // 4. Terrain/layer/ground_stance/air track_lift_ground/coast_moho read-only probes.
                 u.compute_step_terrain_prepass(terr, moho, out);
 
-                // 6. W9-P6: Read-only Navigator::drive_spline kinematics + ground_stance prepass.
+                // 5. W9-P6: Read-only Navigator::drive_spline kinematics + ground_stance prepass.
                 if (moho && terr && !u.is_air_unit() && !u.is_hover() &&
                     u.navigator().has_motion_node()) {
                     u.navigator().compute_drive_spline_prepass(u, SECONDS_PER_TICK, terr, out);
@@ -4830,7 +4780,7 @@ void SimState::update_entities() {
             zone_guard.switch_to(want, zone_name(want));
         }
         const Unit::StepPrepass* unit_prepass = nullptr;
-        const UnitCollisionHits* unit_col_hit_ptr = nullptr;
+        const SurfaceCollisionHits* unit_col_hit_ptr = nullptr;
         bool unit_spatial_valid = false;
         bool unit_platform_valid = false;
         bool unit_prop_valid = false;
@@ -4973,7 +4923,7 @@ void SimState::update_entities() {
     walk.swap(walked_scratch);
     walked_scratch.clear();
     stepping_events_.clear();
-    // With Moho pathing, units meet as Moho's motion has them (collide_units), which leaves
+    // With Moho pathing, units meet as Moho's motion has them (collide_surface), which leaves
     // submerged units be (ProcessSurfaceCollisionFromLastMove skips LAYER_Sub).
     if (!moho_pathing_) {
         separate_ground_units();

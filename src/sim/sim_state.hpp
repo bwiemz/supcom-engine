@@ -59,7 +59,7 @@ class VirtualFileSystem;
 namespace osc::sim {
 
 class LineColliderGrid;
-struct UnitCollisionHits;
+struct SurfaceCollisionHits;
 struct UnitStepPrepass;
 struct ProjectileBlueprintInfo;
 struct ProjectileSpeculativeStep;
@@ -1303,7 +1303,7 @@ private:
                              const LineColliderGrid* line_grid = nullptr,
                              bool proj_spec_delta_verified = false,
                              const UnitStepPrepass* unit_prepass = nullptr,
-                             const UnitCollisionHits* unit_col_hits = nullptr,
+                             const SurfaceCollisionHits* col_hits = nullptr,
                              bool unit_spatial_valid = false, bool unit_platform_valid = false,
                              bool unit_prop_valid = false, bool unit_stationary_fast = false);
     /// What follows a unit separation or no-rush moved after the walk follows it again.

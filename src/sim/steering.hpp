@@ -1,20 +1,21 @@
 #pragma once
 
 #include "core/types.hpp"
+#include "sim/entity.hpp"
 #include "sim/entity_id.hpp"
 
 #include <array>
-#include <optional>
 #include <span>
 #include <vector>
 
+struct lua_State;
+
 namespace osc::sim {
 
-class Entity;
 class EntityRegistry;
+class SimRandom;
 class SimState;
 class Unit;
-struct Vector3;
 
 /// The steering pass (M203c; Moho's CAiSteeringImpl). Each tick, before the
 /// units move, every ground unit on a path looks about two seconds ahead for
@@ -35,17 +36,6 @@ void steer_units(SimState& sim, std::span<Unit* const> units);
 /// is in its guarded unit's guard formation; one carrying out a slot of a
 /// formation order, in that order's.
 u64 formation_layer(const Unit& u);
-
-/// With Moho pathing, a ground unit's collisions with the units it overlaps, as
-/// Moho's motion meets them before it moves (Sim::DoCollisionsFor): each pushed
-/// apart by an impulse, shared by their masses.
-void collide_units(SimState& sim, Unit& u);
-
-/// Same as `collide_units`, forcing the 32x32 `any_unit_collider` scan path (for parity tests).
-void collide_units_via_grid(SimState& sim, Unit& u);
-
-/// Moho's CUnitMotion::ProcessSurfaceCollisionFromLastMove, its candidates half.
-void note_platform_candidates(SimState& sim, Unit& owner);
 
 /// With Moho pathing, CAiSteeringImpl::Stop: the unit off its spline, and with nodes left
 /// on it its meetings checked afresh, with it standing (which clears the neighbours' meetings
@@ -68,35 +58,43 @@ std::vector<Entity*> units_meeting_sphere(SimState& sim, const Vector3& c, f32 r
 /// left out, as M204 keeps neither.
 bool outranks(const Unit& a, const Unit& b);
 
-/// One unit a moving unit's box runs into, and how deep.
-struct UnitCollisionHit {
-    Unit* unit = nullptr;
+/// What a moving unit's box meets, a unit or a prop (Moho's CollisionResult).
+struct SurfaceCollisionHit {
+    Entity* entity = nullptr;
+    Vector3 normal{};
     f32 depth = 0.0f;
 };
-/// The units a unit's motion pushes this tick, in Moho's order (DoCollisionsFor's walk).
-struct UnitCollisionHits {
-    std::array<UnitCollisionHit, 4> small{};
+struct SurfaceCollisionHits {
+    std::array<SurfaceCollisionHit, 4> small{};
     size_t small_count = 0;
-    std::vector<UnitCollisionHit> extra;
+    std::vector<SurfaceCollisionHit> extra;
     void clear() {
         small_count = 0;
         extra.clear();
     }
-    void add(const UnitCollisionHit& h) {
-        if (small_count < small.size()) small[small_count++] = h;
-        else extra.push_back(h);
+    void add(const SurfaceCollisionHit& h) {
+        if (small_count < small.size()) {
+            small[small_count++] = h;
+        } else {
+            extra.push_back(h);
+        }
     }
     size_t size() const { return small_count + extra.size(); }
+    const SurfaceCollisionHit& operator[](size_t i) const {
+        return i < small_count ? small[i] : extra[i - small_count];
+    }
 };
-/// Read-only first half of the unit-on-unit collision (safe on WorkerPool threads while nothing
-/// moves): false when `owner` collides with nothing this tick (not moving, airborne, ...);
-/// else `out` holds what it hits, in the order collide_units applies the pushes.
-bool compute_unit_collision_hits(const SimState& sim, const Unit& owner, bool allow_cells_fast_path,
-                                 UnitCollisionHits& out);
-/// Serial commit half of `compute_unit_collision_hits`: applies impulses in Moho's exact order.
-void apply_unit_collision_hits(SimState& sim, Unit& owner, const UnitCollisionHits& hits);
-/// A unit's place in EntityRegistry::any_unit_collider's unit_cells_ walk (cell in walk order,
-/// then slot), or none when the registry can't tell (then multi-hit collisions take the walk).
-std::optional<u64> unit_cell_order_key(const EntityRegistry& registry, const Entity& e);
+/// CUnitMotion::ProcessSurfaceCollisionFromLastMove's gate: true when the unit meets nothing.
+bool surface_collision_off(const Unit& u);
+/// Read-only half, safe on WorkerPool threads: what `owner`'s box meets this tick, in the
+/// collision cells' order; false when it meets nothing.
+bool compute_surface_collision_hits(const EntityRegistry& registry, const Unit& owner, u32 tick,
+                                    bool moho_pathing, bool props, SurfaceCollisionHits& out);
+/// Sim::DoCollisionsFor over `hits`.
+void apply_surface_collision_hits(lua_State* L, SimRandom& random, Unit& owner,
+                                  const SurfaceCollisionHits& hits);
+/// Both halves.
+void collide_surface(EntityRegistry& registry, lua_State* L, SimRandom& random, Unit& owner,
+                     u32 tick, bool moho_pathing);
 
 } // namespace osc::sim
