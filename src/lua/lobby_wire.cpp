@@ -4,6 +4,7 @@ extern "C" {
 #include <lua.h>
 }
 
+#include <cmath>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -128,6 +129,11 @@ public:
                     lua_settop(L, t - 1);
                     return false;
                 }
+                // (lua_rawset raises on a NaN key, which no table holds)
+                if (lua_type(L, -2) == LUA_TNUMBER && std::isnan(lua_tonumber(L, -2))) {
+                    lua_settop(L, t - 1);
+                    return false;
+                }
                 // A nil key (a table key that couldn't travel) or value: skipped
                 if (lua_isnil(L, -2) || lua_isnil(L, -1)) lua_pop(L, 2);
                 else lua_rawset(L, t);
@@ -153,17 +159,27 @@ std::vector<u8> encode_lobby_value(lua_State* L, int idx) {
 }
 
 bool push_lobby_value(lua_State* L, const std::vector<u8>& bytes) {
-    Decoder d(bytes);
-    if (!d.value(L, 0)) {
-        lua_pushnil(L);
-        return false;
+    // Protected: the bytes are another player's, and most callers are outside
+    // any pcall, where a Lua error would end the process.
+    struct Decode {
+        const std::vector<u8>& bytes;
+        bool ok = false;
+    } decode{bytes};
+    const auto run = [](lua_State* S) -> int {
+        auto* d = static_cast<Decode*>(lua_touserdata(S, 1));
+        Decoder decoder(d->bytes);
+        d->ok = decoder.value(S, 0) && decoder.done();
+        return d->ok ? 1 : 0;
+    };
+    const int top = lua_gettop(L);
+    if (lua_checkstack(L, 2)) {
+        lua_pushcfunction(L, run);
+        lua_pushlightuserdata(L, &decode);
+        if (lua_pcall(L, 1, 1, 0) == 0 && decode.ok) return true;
+        lua_settop(L, top); // what it returned, or the error's message
     }
-    if (!d.done()) {
-        lua_pop(L, 1);
-        lua_pushnil(L);
-        return false;
-    }
-    return true;
+    lua_pushnil(L);
+    return false;
 }
 
 } // namespace osc::lua
