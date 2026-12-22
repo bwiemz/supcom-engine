@@ -10,6 +10,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace osc::ui {
@@ -366,6 +368,8 @@ public:
     };
     std::optional<WorldMesh>& world_mesh() { return world_mesh_; }
     const std::optional<WorldMesh>& world_mesh() const { return world_mesh_; }
+    void set_world_mesh(WorldMesh mesh);
+    void clear_world_mesh();
 
 private:
     friend class UIControlRegistry;
@@ -504,10 +508,14 @@ public:
     /// Get control by ID, nullptr if invalid.
     UIControl* get(u32 id);
 
-    /// Destroy a control by ID (marks destroyed, does not immediately free).
+    /// Destroy a control by ID (marks destroyed; call collect_garbage() at frame
+    /// end to reclaim memory once any active iteration finishes).
     void destroy(u32 id);
 
-    /// Get all live controls (for iteration / tests).
+    /// Free memory held by destroyed controls (leaving null slots for O(1) ID lookup).
+    void collect_garbage();
+
+    /// Get all controls (may contain null slots after collect_garbage()).
     const std::vector<std::unique_ptr<UIControl>>& all() const { return controls_; }
 
     /// Live controls with needs_frame_update() == true, in ascending control_id() order.
@@ -519,7 +527,14 @@ public:
     /// Live Movie controls, in ascending control_id() order.
     const std::vector<UIControl*>& movies() const { return movies_; }
 
-    /// Total live control count.
+    /// Live controls with an attached WorldMesh, in ascending control_id() order.
+    const std::vector<UIControl*>& world_meshes() const { return world_meshes_; }
+
+    /// Per-UI-session cache of VFS DDS texture dimensions (w, h) to avoid
+    /// re-reading and decompressing full DDS files on repeated Bitmap lookups.
+    std::unordered_map<std::string, std::pair<i32, i32>>& dds_dim_cache() { return dds_dim_cache_; }
+
+    /// Total live control count (O(1)).
     u32 count() const;
 
     /// The control that currently has keyboard focus.
@@ -558,14 +573,19 @@ private:
     void on_needs_frame_update_changed(UIControl* ctrl, bool needs);
     void on_control_type_changed(UIControl* ctrl, UIControl::ControlType old_type,
                                  UIControl::ControlType new_type);
+    void on_world_mesh_changed(UIControl* ctrl, bool has_mesh);
     void on_control_destroyed(UIControl* ctrl);
 
     std::vector<std::unique_ptr<UIControl>> controls_;
     std::vector<UIControl*> active_frame_controls_;
     std::vector<WorldView*> world_views_;
     std::vector<UIControl*> movies_;
+    std::vector<UIControl*> world_meshes_;
+    std::vector<u32> destroyed_ids_;
+    std::unordered_map<std::string, std::pair<i32, i32>> dds_dim_cache_;
     UserDecals user_decals_;
     u32 next_id_ = 1;
+    u32 live_count_ = 0;
     UIControl* keyboard_focus_ = nullptr;
     bool focus_blocks_key_down_ = true;
     std::vector<UIControl*> input_capture_;

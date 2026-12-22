@@ -1,9 +1,11 @@
 #include <catch2/catch_test_macros.hpp>
 #include "vfs/virtual_file_system.hpp"
 #include "vfs/directory_mount.hpp"
+#include "vfs/zip_mount.hpp"
 #include "support/temp_path.hpp"
 
 #include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -83,6 +85,108 @@ TEST_CASE("a listed folder answers as the mounts do, and a new mount lists it ag
     CHECK_FALSE(vfs.listed_file_exists("/mods/a/hook", "/mods/a/hook/lua/sim/unit.lua"));
     fs::remove_all(a);
     fs::remove_all(b);
+}
+
+TEST_CASE("ZipMount handles 512+ byte entry names and rejects oversized uncompressed claims",
+          "[vfs][security]") {
+    namespace fs = std::filesystem;
+    auto push_u16 = [](std::vector<uint8_t>& out, uint16_t v) {
+        const uint32_t u = v;
+        out.push_back(static_cast<uint8_t>(u & 0xffu));
+        out.push_back(static_cast<uint8_t>((u >> 8u) & 0xffu));
+    };
+    auto push_u32 = [](std::vector<uint8_t>& out, uint32_t v) {
+        out.push_back(static_cast<uint8_t>(v & 0xffu));
+        out.push_back(static_cast<uint8_t>((v >> 8u) & 0xffu));
+        out.push_back(static_cast<uint8_t>((v >> 16u) & 0xffu));
+        out.push_back(static_cast<uint8_t>((v >> 24u) & 0xffu));
+    };
+    auto make_zip = [&](const std::string& name, uint32_t claimed_uncomp_size) {
+        std::vector<uint8_t> buf;
+        const auto name_len = static_cast<uint16_t>(name.size());
+        // Local file header
+        push_u32(buf, 0x04034b50u);
+        push_u16(buf, 20);
+        push_u16(buf, 0);
+        push_u16(buf, 0); // store
+        push_u16(buf, 0);
+        push_u16(buf, 0);
+        push_u32(buf, 0); // crc32
+        push_u32(buf, 0); // comp size
+        push_u32(buf, claimed_uncomp_size);
+        push_u16(buf, name_len);
+        push_u16(buf, 0);
+        buf.insert(buf.end(), name.begin(), name.end());
+
+        const auto cd_offset = static_cast<uint32_t>(buf.size());
+        // Central directory header
+        push_u32(buf, 0x02014b50u);
+        push_u16(buf, 20);
+        push_u16(buf, 20);
+        push_u16(buf, 0);
+        push_u16(buf, 0); // store
+        push_u16(buf, 0);
+        push_u16(buf, 0);
+        push_u32(buf, 0);
+        push_u32(buf, 0);
+        push_u32(buf, claimed_uncomp_size);
+        push_u16(buf, name_len);
+        push_u16(buf, 0);
+        push_u16(buf, 0);
+        push_u16(buf, 0);
+        push_u16(buf, 0);
+        push_u32(buf, 0);
+        push_u32(buf, 0); // local header offset
+        buf.insert(buf.end(), name.begin(), name.end());
+
+        const auto cd_size = static_cast<uint32_t>(buf.size()) - cd_offset;
+        // End of central directory
+        push_u32(buf, 0x06054b50u);
+        push_u16(buf, 0);
+        push_u16(buf, 0);
+        push_u16(buf, 1);
+        push_u16(buf, 1);
+        push_u32(buf, cd_size);
+        push_u32(buf, cd_offset);
+        push_u16(buf, 0);
+        return buf;
+    };
+
+    const fs::path dir = osc::test::unique_temp_path("osc_zip_security_test");
+    fs::create_directories(dir);
+
+    // 1. Entry name >= 512 bytes (previously caused OOB read in stack 512-byte buffer)
+    const std::string long_name = std::string(600, 'a') + ".txt";
+    const fs::path long_zip = dir / "long_name.zip";
+    {
+        auto bytes = make_zip(long_name, 0);
+        std::ofstream out(long_zip, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+    }
+    {
+        ZipMount mount(long_zip);
+        CHECK(mount.file_exists("/" + long_name));
+        auto content = mount.read_file("/" + long_name);
+        REQUIRE(content.has_value());
+        CHECK(content->empty());
+    }
+
+    // 2. Entry claiming 4 GB uncompressed size is rejected safely without OOM
+    const fs::path bomb_zip = dir / "bomb.zip";
+    {
+        auto bytes = make_zip("bomb.bin", 0xFFFFFFFFu);
+        std::ofstream out(bomb_zip, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+    }
+    {
+        ZipMount mount(bomb_zip);
+        CHECK(mount.file_exists("/bomb.bin"));
+        CHECK_FALSE(mount.read_file("/bomb.bin").has_value());
+    }
+
+    fs::remove_all(dir);
 }
 
 TEST_CASE("The init file's mounts are taken again in their place, not added", "[vfs]") {

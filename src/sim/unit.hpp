@@ -2033,6 +2033,8 @@ public:
     f32 raised_platform_height(f32 x, f32 z) const;
     /// The deck it stands on (Moho's mRaisedPlatformUnit), as last found.
     const Unit* raised_platform() const;
+    /// EntityId of the raised platform if alive and not dying, else empty.
+    EntityId active_raised_platform_id() const;
     /// Moho's mRaisedPlatformCandidates: the units its box met as its motion ticked.
     const std::vector<EntityId>& raised_platform_candidates() const {
         static const std::vector<EntityId> kEmpty;

@@ -662,8 +662,12 @@ void SimState::run_sim_callback(const SimCallbackEntry& cb) {
     else if (cb.func_name == kPostLoadCallback) post_load(*this, L);
     else if (cb.func_name == kSaveGameCallback) {
         const auto name = cb.args.find("Name");
-        if (name != cb.args.end() && std::holds_alternative<std::string>(name->second))
-            request_save(std::get<std::string>(name->second));
+        if (name != cb.args.end() && std::holds_alternative<std::string>(name->second)) {
+            const auto& s = std::get<std::string>(name->second);
+            if (!s.empty() && s.size() <= 64) {
+                request_save(s, current_command_source());
+            }
+        }
     } else if (cb.func_name == kSetCommandTargetCallback) set_command_target(*this, L, cb);
     else if (cb.func_name == kRemoveCommandCallback) remove_command(*this, L, cb);
     else if (cb.func_name == kSetCommandTypeCallback) set_command_type(*this, cb);

@@ -451,6 +451,7 @@ public:
     void bump_order_work_epoch() { ++order_work_epoch_; }
     void bump_repair_epoch() { ++repair_epoch_; }
     void bump_unit_step_world_epoch() { ++unit_step_world_epoch_; }
+    void bump_platform_world_epoch() { ++platform_world_epoch_; }
     bool path_speculator_active() const noexcept { return path_speculator_.active(); }
     void note_path_blocker_entity(const Entity& entity) noexcept;
 
@@ -597,12 +598,17 @@ public:
     // --- A network game's save (OE-128) ---
     /// A save was asked for (kSaveGameCallback) in this tick: the game is
     /// saved as `name` once it ends (LockstepSession takes it).
-    void request_save(std::string name) { save_request_ = std::move(name); }
+    void request_save(std::string name, u32 source = kEngineSource) {
+        save_request_ = std::move(name);
+        save_request_source_ = source;
+    }
     std::optional<std::string> take_save_request() {
         std::optional<std::string> out = std::move(save_request_);
         save_request_.reset();
         return out;
     }
+    /// Command source that requested the most recent network save.
+    u32 last_save_request_source() const { return save_request_source_; }
 
     /// Paused: the source that paused (-1: not paused).
     i32 paused_by() const { return paused_by_; }
@@ -1275,8 +1281,8 @@ private:
                              bool proj_spec_delta_verified = false,
                              const UnitStepPrepass* unit_prepass = nullptr,
                              const UnitCollisionHits* unit_col_hits = nullptr,
-                             bool unit_spatial_valid = false, bool unit_prop_valid = false,
-                             bool unit_stationary_fast = false);
+                             bool unit_spatial_valid = false, bool unit_platform_valid = false,
+                             bool unit_prop_valid = false, bool unit_stationary_fast = false);
     /// What follows a unit separation or no-rush moved after the walk follows it again.
     void refollow_attached();
     struct Followed {
@@ -1481,6 +1487,7 @@ private:
     u32 post_loads_run_ = 0; ///< the host's count (post_loads_run), not game state
     /// A save asked for in this tick (request_save): taken between ticks.
     std::optional<std::string> save_request_;
+    u32 save_request_source_ = kEngineSource;
     std::atomic<bool> ticking_elsewhere_{false}; ///< the host's (set_ticking_elsewhere)
     f64 game_time_ = 0.0;
     CommandScheduler command_scheduler_;
@@ -1575,6 +1582,8 @@ private:
     u64 repair_epoch_ = 1;
     u64 occupancy_epoch_ = 1;
     u64 unit_step_world_epoch_ = 1;
+    u64 prop_world_epoch_ = 1;
+    u64 platform_world_epoch_ = 1;
     u64 terrain_epoch_ = 1;
 
     // S7: compact live shield index (ascending EntityId order, lazy rebuild).

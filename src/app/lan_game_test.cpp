@@ -7,8 +7,10 @@
 #include "lua/net_lobby.hpp"
 #include "lua/special_files.hpp"
 #include "sim/army_brain.hpp"
+#include "sim/command_scheduler.hpp"
 #include "sim/lockstep_session.hpp"
 #include "sim/saved_game.hpp"
+#include "sim/sim_callback_queue.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/socket_platform.hpp"
 #include "sim/unit.hpp"
@@ -21,26 +23,31 @@ extern "C" {
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <utility>
+#include <variant>
 
 namespace osc::app {
 
 namespace {
 
-/// Frames the flow may take in all before it counts as stuck.
-constexpr u32 kMaxFrames = 30000;
-/// Frames the joiner leaves the host's pause before resuming it.
-constexpr u32 kResumeAfterFrames = 60;
-/// Frames the joiner waits for its host to listen.
-constexpr u32 kMaxHostWaitFrames = 6000;
-/// Frames between presses of Launch, while no countdown runs.
-constexpr u32 kPressInterval = 600;
-/// Frames after the check that a side waits for kEndTick at most.
-constexpr u32 kWindDownFrames = 600;
+using Clock = std::chrono::steady_clock;
+
+/// How long the flow may take in all before it counts as stuck.
+constexpr auto kMaxTime = std::chrono::seconds(480);
+/// Beats of the host's pause the joiner lets go by before resuming it.
+constexpr u32 kResumeAfterBeats = 10;
+/// How long the joiner waits for its host to listen, and how often it looks.
+constexpr auto kMaxHostWait = std::chrono::seconds(300);
+constexpr auto kHostLookInterval = std::chrono::milliseconds(500);
+/// Between presses of Launch, while no countdown runs.
+constexpr auto kPressInterval = std::chrono::seconds(5);
+/// How long after the check a side waits for its next tick up to kEndTick.
+constexpr auto kStallTime = std::chrono::seconds(60);
 /// Retail's dialog shows a client quiet for 5 s and enables Eject 15 s later.
-constexpr u32 kEjectWaitFrames = 1200;
+constexpr auto kEjectWait = std::chrono::seconds(20);
 
 /// __osc_upvalue(fn, name): the upvalue `name` of the Lua function `fn`,
 /// or nil. The flow reads lobby.lua's own state (its gameInfo, GUI,
@@ -111,6 +118,26 @@ constexpr const char* kPressLaunch = R"(
     gui.launchGameButton.OnClick(gui.launchGameButton)
 )";
 
+/// Whether `source`'s part of the game ended by `beat`: a dropped source ends
+/// in the beat after its last frame (Moho's CommandSourceTerminated).
+bool source_ended_by(const sim::SimState& sim, u32 source, u32 beat) {
+    for (const sim::ScheduledCommand& c : sim.recorded_replay().commands) {
+        if (c.exec_beat > beat || c.source != sim::kEngineSource || !c.callback ||
+            c.callback->func_name != sim::kCommandSourceTerminatedCallback) {
+            continue;
+        }
+        const auto named = c.callback->args.find("Source");
+        if (named == c.callback->args.end()) {
+            continue;
+        }
+        const f64* ended = std::get_if<f64>(&named->second);
+        if (ended && *ended == static_cast<f64>(source)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 u32 joiner_source_of(const lua::MpNetState& mp) {
     const auto joiner = std::find_if(mp.clients.begin(), mp.clients.end(),
                                      [](const lua::SessionClient& c) { return c.uid == 1; });
@@ -127,6 +154,7 @@ LanGameTest::LanGameTest(bool host, std::string address, u16 port, u32 quit_at,
 bool LanGameTest::start(lua::LuaState& ui) {
     spdlog::info("=== LAN game test ({}): retail's lobby to a game on port {} ===",
                  host_ ? "host" : "joiner", port_);
+    started_at_ = Clock::now();
     // Nothing on the LAN finds this game, nor another run's
     lua::set_lan_discovery("127.0.0.1", 0);
     lua_State* L = ui.raw();
@@ -150,8 +178,9 @@ bool LanGameTest::start(lua::LuaState& ui) {
 void LanGameTest::frame(lua::LuaState& ui, const sim::SimState* sim) {
     if (done_) return;
     ++frames_;
-    if (frames_ > kMaxFrames) {
-        fail(fmt::format("stuck after {} frames ({}, tick {})", frames_,
+    if (Clock::now() - started_at_ > kMaxTime) {
+        const auto waited = std::chrono::round<std::chrono::seconds>(Clock::now() - started_at_);
+        fail(fmt::format("stuck after {} s ({}, tick {})", waited.count(),
                          sim ? "in the game" : "in the lobby", sim ? sim->tick_count() : 0));
         done_ = true;
         return;
@@ -233,11 +262,14 @@ void LanGameTest::frame(lua::LuaState& ui, const sim::SimState* sim) {
         check(ui, *sim);
         checked_at_ = frames_;
     }
+    if (const u32 tick = std::min(sim->tick_count(), kEndTick); tick != last_tick_) {
+        last_tick_ = tick;
+        last_tick_at_ = Clock::now();
+    }
     const bool alone = !host_ || quit_at_ == 0 || joiner_defeated(*sim);
-    const u32 wind_down =
-        host_ && quit_at_ > 0 ? kWindDownFrames + kEjectWaitFrames : kWindDownFrames;
+    const auto stall = host_ && quit_at_ > 0 ? kStallTime + kEjectWait : kStallTime;
     const bool over = checked_at_ && ((alone && sim->tick_count() >= kEndTick) ||
-                                      frames_ - *checked_at_ > wind_down);
+                                      Clock::now() - last_tick_at_ > stall);
     if (over && !over_at_) over_at_ = frames_;
     // A frame or two more, so the frame's pumps (the disconnect dialog's
     // update) see what the lockstep did this frame
@@ -258,13 +290,15 @@ void LanGameTest::frame(lua::LuaState& ui, const sim::SimState* sim) {
                 fail(fmt::format("the defeated joiner's focus army is {}, not -1 (observing)",
                                  number_global(ui.raw(), "__osc_lan_focus")));
         }
-        // No one dropped; or, the joiner having left, it alone: its army
-        // defeated, and retail's disconnect dialog shown and closed
+        // No one dropped before the end; or, the joiner having left, it
+        // alone: its army defeated, and retail's disconnect dialog shown and
+        // closed
         const auto& mp = lua::mp_net_state();
         const u32 joiner_source = joiner_source_of(mp);
         for (const u32 source : mp.all_sources) {
-            const bool dropped = mp.session && mp.session->has_dropped(source);
             const bool left = quit_at_ > 0 && source == joiner_source;
+            const bool dropped = mp.session && mp.session->has_dropped(source) &&
+                                 (left || !end_beat_ || source_ended_by(*sim, source, *end_beat_));
             if (dropped != left)
                 fail(dropped ? fmt::format("the lockstep dropped source {}", source)
                              : fmt::format("source {}, which left, wasn't dropped", source));
@@ -370,11 +404,13 @@ void LanGameTest::pause_frame(lua::LuaState& ui, const sim::SimState& sim) {
     }
     if (!paused_tick_) {
         paused_tick_ = sim.tick_count();
+        paused_beat_ = sim.beat_count();
         saw_pause_ = true;
     } else if (sim.tick_count() != *paused_tick_) {
         fail(fmt::format("ticked from {} to {} while paused", *paused_tick_, sim.tick_count()));
     }
-    if (!host_ && ++paused_frames_ == kResumeAfterFrames) {
+    if (!host_ && !resume_sent_ && sim.beat_count() - paused_beat_ >= kResumeAfterBeats) {
+        resume_sent_ = true;
         if (auto s = ui.do_string("SessionResume() SetGameSpeed(2)"); !s)
             fail("resuming: " + s.error().message);
     }
@@ -461,12 +497,18 @@ void LanGameTest::check_chat(lua::LuaState& ui) {
 
 void LanGameTest::lobby_frame(lua::LuaState& ui) {
     if (!host_ && !joined_) {
-        if (frames_ > kMaxHostWaitFrames) {
+        if (Clock::now() - started_at_ > kMaxHostWait) {
             fail(fmt::format("no host listened on port {}", port_));
             done_ = true;
             return;
         }
-        if (frames_ % 30 != 0 || !listening(port_)) return;
+        if (Clock::now() - last_look_ < kHostLookInterval) {
+            return;
+        }
+        last_look_ = Clock::now();
+        if (!listening(port_)) {
+            return;
+        }
         auto r = ui.do_string(fmt::format(R"(
             local lobby = import('/lua/ui/lobby/lobby.lua')
             lobby.CreateLobby('UDP', 0, 'LanJoiner', nil, nil, GetFrame(0), function() end)
@@ -505,8 +547,8 @@ void LanGameTest::lobby_frame(lua::LuaState& ui) {
         number_global(L, "__osc_lan_humans") == 2 && number_global(L, "__osc_lan_ready") == 2;
     const bool counting = number_global(L, "__osc_lan_counting") != 0;
     if (everyone_ready && !counting &&
-        (last_press_ == 0 || frames_ - last_press_ > kPressInterval)) {
-        last_press_ = frames_;
+        (!last_press_ || Clock::now() - *last_press_ > kPressInterval)) {
+        last_press_ = Clock::now();
         spdlog::info("[lan-game] everyone is ready: Launch");
         if (!resume_.empty()) {
             // The saved game, as a host resuming one picks it: the save's

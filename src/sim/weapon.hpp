@@ -26,8 +26,20 @@ class SimRandom;
 class SimState;
 class Unit;
 
-class Weapon {
+struct LiveWeaponTrack {
+    LiveWeaponTrack();
+    LiveWeaponTrack(const LiveWeaponTrack&);
+    LiveWeaponTrack(LiveWeaponTrack&&) noexcept;
+    LiveWeaponTrack& operator=(const LiveWeaponTrack&) = default;
+    LiveWeaponTrack& operator=(LiveWeaponTrack&&) noexcept = default;
+    ~LiveWeaponTrack();
+};
+
+class Weapon : private LiveWeaponTrack {
 public:
+    /// Whether `ptr` points to a currently alive C++ Weapon instance.
+    static bool is_live_instance(const void* ptr);
+
     // Blueprint data (cached from Lua bp table at creation)
     std::string label;
     f32 max_range = 0;

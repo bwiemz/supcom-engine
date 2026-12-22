@@ -2461,3 +2461,72 @@ TEST_CASE("Wave 7 R7d: EngineStats::publish reuses Lua tables in place, updates 
     )")
                 .ok());
 }
+
+TEST_CASE("ClearChildren destroys every child control and invokes OnDestroy", "[ui][lua]") {
+    osc::lua::LuaState lua;
+    osc::sim::SimState sim(lua.raw(), nullptr);
+    osc::ui::UIControlRegistry registry;
+    osc::lua::register_moho_bindings(lua, sim);
+    osc::lua::register_ui_bindings(lua, registry);
+
+    auto result = lua.do_string(R"(
+        destroyed_log = {}
+        local function group(parent, name)
+            local c = setmetatable({
+                OnDestroy = function(self) table.insert(destroyed_log, name) end
+            }, { __index = moho.control_methods })
+            InternalCreateGroup(c, parent)
+            return c
+        end
+        local frame = GetFrame(0)
+        local parent = group(frame, 'parent')
+        local child = group(parent, 'child')
+        local grand = group(child, 'grand')
+        parent:ClearChildren()
+        assert(table.concat(destroyed_log, ',') == 'grand,child', table.concat(destroyed_log, ','))
+        assert(child:GetParent() == nil)
+        assert(grand:GetParent() == nil)
+        assert(parent:GetParent() == frame)
+    )");
+    INFO((result.ok() ? std::string() : result.error().message));
+    CHECK(result.ok());
+    // Root = 1, parent = 2, child = 3, grand = 4
+    CHECK(registry.get(2) != nullptr);
+    CHECK(registry.get(3) == nullptr);
+    CHECK(registry.get(4) == nullptr);
+}
+
+TEST_CASE("Wave E: UIControlRegistry reclaims destroyed controls and coalesces mouse motion",
+          "[ui][perf]") {
+    osc::ui::UIControlRegistry reg;
+    const osc::u32 id1 = reg.create();
+    const osc::u32 id2 = reg.create();
+    const osc::u32 id3 = reg.create();
+    REQUIRE(reg.count() == 3);
+
+    osc::ui::UIControl* c2 = reg.get(id2);
+    REQUIRE(c2 != nullptr);
+    osc::ui::UIControl::WorldMesh wm;
+    wm.hidden = false;
+    c2->set_world_mesh(wm);
+    CHECK(reg.world_meshes().size() == 1);
+
+    // Destroy id2 and collect garbage: slot is freed, count drops, world_meshes_ drops it.
+    reg.destroy(id2);
+    CHECK(reg.count() == 2);
+    CHECK(reg.world_meshes().empty());
+    CHECK(reg.get(id2) == nullptr);
+    reg.collect_garbage();
+    CHECK(reg.all()[id2 - 1] == nullptr);
+    CHECK(reg.get(id1) != nullptr);
+    CHECK(reg.get(id3) != nullptr);
+
+    // Consecutive mouse moves with matching button state coalesce into a single motion event.
+    osc::ui::UIDispatch dispatch;
+    for (int i = 0; i < 20; ++i) {
+        dispatch.on_cursor_pos(10.0 + static_cast<double>(i), 20.0 + static_cast<double>(i));
+    }
+    CHECK(dispatch.mouse_x() == 29.0);
+    CHECK(dispatch.mouse_y() == 39.0);
+    CHECK(dispatch.pending_event_count() == 1);
+}

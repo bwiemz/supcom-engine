@@ -520,8 +520,26 @@ std::optional<int> App::boot_ui() {
             file = osc::platform::known_folder(osc::platform::KnownFolder::Config) / "opensupcom" /
                    "Game.prefs";
         }
-        if (!file.empty()) prefs.load(file);
-        if (opt.interactive && !opt.scripted_window) prefs.set_path(file);
+        if (!file.empty()) {
+            std::error_code ec;
+            const bool existed = std::filesystem::exists(file, ec) && !ec;
+            if (!prefs.load(file) && existed) {
+                std::filesystem::path backup = file;
+                backup += ".bad";
+                std::filesystem::rename(file, backup, ec);
+                if (!ec) {
+                    spdlog::warn("Preferences file '{}' could not be read; preserved as '{}' "
+                                 "before creating a default profile",
+                                 file.string(), backup.string());
+                } else {
+                    spdlog::warn("Preferences file '{}' could not be read (backup rename failed: "
+                                 "{}); leaving original file untouched",
+                                 file.string(), ec.message());
+                    file.clear();
+                }
+            }
+        }
+        if (opt.interactive && !opt.scripted_window && !file.empty()) prefs.set_path(file);
         // Retail's menus need a current profile; it would ask for one in a
         // first-run dialog (and then offer the tutorial). The engine makes
         // "Player" instead.

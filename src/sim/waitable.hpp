@@ -2,6 +2,9 @@
 
 #include "core/types.hpp"
 
+#include <utility>
+#include <vector>
+
 namespace osc::sim {
 
 /// Base class for objects that can be waited on via WaitFor().
@@ -9,6 +12,11 @@ namespace osc::sim {
 class Waitable {
     friend struct StateIO; // snapshots (state_io.hpp)
 public:
+    struct Waiter {
+        int ref = -2;
+        u64 serial = 0;
+    };
+
     virtual ~Waitable() = default;
 
     /// Whether the waitable has reached its goal / is done.
@@ -17,21 +25,28 @@ public:
     /// Whether the waitable has been destroyed/cancelled.
     virtual bool is_cancelled() const = 0;
 
-    // WaitFor support: the thread parked on this object, as its registry
-    // ref and ThreadManager serial. A killed thread's ref returns to Lua's
-    // free list and can name a new thread, so a wake must match both.
-    bool has_waiting_thread() const { return waiting_thread_ref_ >= 0; }
-    int waiting_thread_ref() const { return waiting_thread_ref_; }
-    u64 waiting_thread_serial() const { return waiting_thread_serial_; }
-    void set_waiting_thread(int ref, u64 serial) {
-        waiting_thread_ref_ = ref;
-        waiting_thread_serial_ = serial;
+    // WaitFor support: every thread parked on this object, in wait order, as
+    // its registry ref and ThreadManager serial. A killed thread's ref returns
+    // to Lua's free list and can name a new thread, so a wake must match both.
+    bool has_waiting_thread() const { return !waiters_.empty(); }
+    const std::vector<Waiter>& waiters() const { return waiters_; }
+    void add_waiting_thread(int ref, u64 serial) {
+        if (ref < 0) return;
+        for (const Waiter& w : waiters_) {
+            if (w.ref == ref && w.serial == serial) return;
+        }
+        waiters_.push_back({ref, serial});
     }
-    void clear_waiting_thread() { set_waiting_thread(-2, 0); }
+    void set_waiting_thread(int ref, u64 serial) { add_waiting_thread(ref, serial); }
+    std::vector<Waiter> take_waiters() {
+        std::vector<Waiter> out;
+        out.swap(waiters_);
+        return out;
+    }
+    void clear_waiting_thread() { waiters_.clear(); }
 
 protected:
-    int waiting_thread_ref_ = -2; // LUA_NOREF: no one is waiting
-    u64 waiting_thread_serial_ = 0;
+    std::vector<Waiter> waiters_;
 };
 
 } // namespace osc::sim

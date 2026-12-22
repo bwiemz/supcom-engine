@@ -139,7 +139,17 @@ const MethodEntry ui_map_preview_methods[] = {
 static int worldmesh_Destroy(lua_State* L) {
     auto* ctrl = check_control(L);
     if (ctrl) {
-        ctrl->world_mesh().reset();
+        ctrl->clear_world_mesh();
+        const int ref = ctrl->lua_table_ref();
+        if (ref >= 0) {
+            lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
+            lua_pushstring(L, "_c_object");
+            lua_pushlightuserdata(L, nullptr);
+            lua_rawset(L, -3);
+            lua_pop(L, 1);
+            ctrl->set_lua_table_ref(LUA_NOREF);
+            luaL_unref(L, LUA_REGISTRYINDEX, ref);
+        }
         ctrl->mark_destroyed();
     }
     return 0;
@@ -201,7 +211,7 @@ static int worldmesh_SetMesh(lua_State* L) {
     }
     const sim::SimState* sim = get_sim(L);
     mesh.created_tick = sim ? static_cast<f32>(sim->tick_count() % 36000) : 0.0f;
-    ctrl->world_mesh() = std::move(mesh);
+    ctrl->set_world_mesh(std::move(mesh));
     return 0;
 }
 

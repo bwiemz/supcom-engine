@@ -1,6 +1,8 @@
 #include "core/image.hpp"
 
 #include <cstdlib>
+#include <fstream>
+#include <vector>
 
 // stb is vendored as single-header libraries; this TU owns their
 // implementations. Their internals trip -Wall/-Wextra, which is not ours to fix.
@@ -27,16 +29,30 @@ bool write_png(const std::filesystem::path& path, const ImageRGBA8& image) {
         image.pixels.size() != static_cast<size_t>(image.width) * image.height * 4) {
         return false;
     }
-    const std::string file = path.string();
-    return stbi_write_png(file.c_str(), static_cast<int>(image.width),
-                          static_cast<int>(image.height), 4, image.pixels.data(),
-                          static_cast<int>(image.width * 4)) != 0;
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    const auto writer = [](void* ctx, void* data, int size) {
+        if (size <= 0) return;
+        static_cast<std::ofstream*>(ctx)->write(static_cast<const char*>(data),
+                                                static_cast<std::streamsize>(size));
+    };
+    const int ok = stbi_write_png_to_func(writer, &out, static_cast<int>(image.width),
+                                          static_cast<int>(image.height), 4, image.pixels.data(),
+                                          static_cast<int>(image.width * 4));
+    return ok != 0 && static_cast<bool>(out.flush());
 }
 
 std::optional<ImageRGBA8> read_png(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in) return std::nullopt;
+    const auto sz = in.tellg();
+    if (sz <= 0 || sz > 256 * 1024 * 1024) return std::nullopt;
+    std::vector<unsigned char> buf(static_cast<size_t>(sz));
+    in.seekg(0);
+    if (!in.read(reinterpret_cast<char*>(buf.data()), sz)) return std::nullopt;
     int w = 0, h = 0, channels = 0;
-    const std::string file = path.string();
-    stbi_uc* data = stbi_load(file.c_str(), &w, &h, &channels, 4);
+    stbi_uc* data =
+        stbi_load_from_memory(buf.data(), static_cast<int>(buf.size()), &w, &h, &channels, 4);
     if (!data) return std::nullopt;
     ImageRGBA8 image;
     image.width = static_cast<u32>(w);

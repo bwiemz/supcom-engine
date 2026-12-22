@@ -152,6 +152,11 @@ public:
     /// Moho's SSyncData::mDesyncs, drained.
     std::vector<Desync> take_desyncs();
 
+    /// Number of recent beats retained in checksum history before trimming.
+    static constexpr u32 kKeepChecksumBeats = 128;
+    /// Total entries currently held across local and peer checksum maps.
+    size_t checksum_history_size() const { return my_checksums_.size() + peer_checksums_.size(); }
+
 private:
     static constexpr u8 kFrameMessage = 0;
     static constexpr u8 kDropMessage = 1;
@@ -223,6 +228,7 @@ private:
     void record_local_checksum(u32 beat, const Parts& parts);
     /// Compare a beat's checksums; on the first desync, note its domains.
     void compare_checksums(u32 beat, u32 source, const Parts& mine, const Parts& theirs);
+    void trim_checksums();
 };
 
 } // namespace osc::sim

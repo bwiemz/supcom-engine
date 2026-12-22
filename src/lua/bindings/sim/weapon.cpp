@@ -272,7 +272,9 @@ static int weapon_CreateProjectile(lua_State* L) {
     void* c_obj = nullptr;
     void* c_unit = nullptr;
     const unsigned int flags = lua_get_cobject(L, 1, &c_obj, nullptr, &c_unit);
-    auto* w = (flags & LUA_COBJECT_OBJ) ? static_cast<sim::Weapon*>(c_obj) : nullptr;
+    auto* w = ((flags & LUA_COBJECT_OBJ) && sim::Weapon::is_live_instance(c_obj))
+                  ? static_cast<sim::Weapon*>(c_obj)
+                  : nullptr;
     auto* unit = (flags & LUA_COBJECT_CUNIT) ? static_cast<sim::Unit*>(c_unit) : nullptr;
     // Allow firing during the unit's death tick while it awaits end-of-tick deletion.
     if (!w || !unit) {
@@ -423,7 +425,9 @@ static int weapon_IsFireControl(lua_State* L) {
     void* c_obj = nullptr;
     void* c_unit = nullptr;
     const unsigned int flags = lua_get_cobject(L, 1, &c_obj, nullptr, &c_unit);
-    auto* w = (flags & LUA_COBJECT_OBJ) ? static_cast<sim::Weapon*>(c_obj) : nullptr;
+    auto* w = ((flags & LUA_COBJECT_OBJ) && sim::Weapon::is_live_instance(c_obj))
+                  ? static_cast<sim::Weapon*>(c_obj)
+                  : nullptr;
     bool is = false;
     if (w && lua_type(L, 2) == LUA_TSTRING) {
         const auto* unit =

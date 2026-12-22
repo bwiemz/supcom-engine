@@ -1318,3 +1318,40 @@ TEST_CASE("CreateUnitHPR caches post-beat-1 unit classes, fuses stock weapon cre
     INFO((res.ok() ? std::string() : res.error().message));
     REQUIRE(res.ok());
 }
+
+TEST_CASE("Lua sandbox refuses binary bytecode chunks and removes string.dump", "[lua][security]") {
+    LuaState state;
+    // string.dump is disabled
+    REQUIRE(state.do_string("assert(string.dump == nil)").ok());
+
+    // Precompiled Lua bytecode signature ("\x1bLua...") is rejected cleanly
+    const char bad_chunk[] = "\x1bLua\x50\x00\x01\x04\x04\x04\x06\x08";
+    auto res = state.do_buffer(bad_chunk, sizeof(bad_chunk) - 1, "=malicious");
+    CHECK_FALSE(res.ok());
+
+    // Script-facing loadstring also rejects bytecode cleanly inside pcall
+    REQUIRE(state
+                .do_string(R"(
+        local fn, err = loadstring('\027Lua\080\000\001\004\004\004\006\008')
+        assert(fn == nil and type(err) == 'string')
+    )")
+                .ok());
+}
+
+TEST_CASE("Lua retains EXTRA_STACK margin after caught errors", "[lua][security]") {
+    LuaState state;
+    // Repeated caught errors followed by deep calls must keep stack safety margin intact
+    REQUIRE(state
+                .do_string(R"(
+        for i = 1, 50 do
+            local ok = pcall(function() error('boom') end)
+            assert(not ok)
+        end
+        local function sum(n)
+            if n <= 0 then return 0 end
+            return n + sum(n - 1)
+        end
+        assert(sum(100) == 5050)
+    )")
+                .ok());
+}

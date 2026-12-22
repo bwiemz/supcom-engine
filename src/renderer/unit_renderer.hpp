@@ -227,6 +227,8 @@ public:
     u64 static_prop_grid_rebuilds() const { return static_prop_grid_.rebuilds; }
     u32 static_prop_tiles_visited() const { return last_static_tiles_visited_; }
     u32 static_props_evaluated() const { return last_static_props_evaluated_; }
+    u64 static_prop_instance_cache_hits() const { return static_prop_inst_hits_; }
+    u64 static_prop_instance_cache_misses() const { return static_prop_inst_misses_; }
 
     void set_frame_index(u32 fi) { fi_ = fi; }
 
@@ -379,6 +381,14 @@ private:
         bool override_resolved = false;
         bool bp_resolved = false;
         bool hidden_by_playable = false;
+        // Cached finished MeshInstance (model matrix + color/params) reused
+        // across frames while mesh/scale/color_lookup/birth stay identical.
+        MeshInstance cached_inst{};
+        const GPUMesh* cached_gpu = nullptr;
+        f32 cached_scale = 0.0f;
+        f32 cached_color_lookup = -1.0f;
+        u32 cached_birth = kUnborn;
+        bool cached_valid = false;
     };
     struct StaticPropTile {
         std::array<f32, 3> cull_min{};
@@ -430,6 +440,8 @@ private:
     bool last_dynamic_had_lua_ = false;
     u32 last_static_tiles_visited_ = 0;
     u32 last_static_props_evaluated_ = 0;
+    u64 static_prop_inst_hits_ = 0;
+    u64 static_prop_inst_misses_ = 0;
 
     sim::GameColors game_colors_;
     const ReconView* recon_ = nullptr;

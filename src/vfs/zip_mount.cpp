@@ -30,23 +30,33 @@ ZipMount::ZipMount(const std::filesystem::path& archive_path)
     }
 
     // Read central directory
+    static constexpr u32 kMaxEntryNameLen = 4096;
     int ret = unzGoToFirstFile(static_cast<unzFile>(zip_handle_));
     while (ret == UNZ_OK) {
-        unz_file_info file_info;
-        char filename[512];
-        unzGetCurrentFileInfo(static_cast<unzFile>(zip_handle_), &file_info,
-                              filename, sizeof(filename), nullptr, 0, nullptr, 0);
-
-        std::string name(filename);
-        // Skip directories (entries ending with /)
-        if (!name.empty() && name.back() != '/') {
-            ZipEntryInfo entry;
-            entry.uncompressed_size = file_info.uncompressed_size;
-            unz64_file_pos pos;
-            unzGetFilePos64(static_cast<unzFile>(zip_handle_), &pos);
-            entry.dir_offset = pos.pos_in_zip_directory;
-            entry.file_index = pos.num_of_file;
-            entries_[normalize_key(name)] = entry;
+        unz_file_info file_info{};
+        if (unzGetCurrentFileInfo(static_cast<unzFile>(zip_handle_), &file_info, nullptr, 0,
+                                  nullptr, 0, nullptr, 0) == UNZ_OK &&
+            file_info.size_filename > 0 && file_info.size_filename <= kMaxEntryNameLen) {
+            std::string name(file_info.size_filename, '\0');
+            if (unzGetCurrentFileInfo(static_cast<unzFile>(zip_handle_), &file_info, name.data(),
+                                      static_cast<uLong>(name.size()), nullptr, 0, nullptr,
+                                      0) == UNZ_OK) {
+                // Trim any embedded/trailing NULs without reading past the buffer.
+                if (const size_t nul = name.find('\0'); nul != std::string::npos) {
+                    name.resize(nul);
+                }
+                // Skip directories (entries ending with /)
+                if (!name.empty() && name.back() != '/') {
+                    ZipEntryInfo entry;
+                    entry.uncompressed_size = file_info.uncompressed_size;
+                    unz64_file_pos pos{};
+                    if (unzGetFilePos64(static_cast<unzFile>(zip_handle_), &pos) == UNZ_OK) {
+                        entry.dir_offset = pos.pos_in_zip_directory;
+                        entry.file_index = pos.num_of_file;
+                        entries_[normalize_key(name)] = entry;
+                    }
+                }
+            }
         }
 
         ret = unzGoToNextFile(static_cast<unzFile>(zip_handle_));
@@ -81,18 +91,48 @@ std::optional<std::vector<char>> ZipMount::read_file(
         return std::nullopt;
     }
 
+    // Guard against zip bombs (e.g. a tiny entry claiming 4 GB uncompressed):
+    // cap maximum entry size and read in bounded chunks instead of trusting
+    // file_info.uncompressed_size for an upfront allocation.
+    static constexpr u64 kMaxZipEntryBytes = 512ULL * 1024ULL * 1024ULL;
+    static constexpr size_t kChunkBytes = 64 * 1024;
+    const u64 expected_size = it->second.uncompressed_size;
+    if (expected_size > kMaxZipEntryBytes) {
+        spdlog::warn("ZIP mount {}: refusing oversized entry '{}' ({} bytes)",
+                     archive_path_.filename().string(), relative_path, expected_size);
+        return std::nullopt;
+    }
+
     if (unzOpenCurrentFile(static_cast<unzFile>(zip_handle_)) != UNZ_OK) {
         return std::nullopt;
     }
 
-    std::vector<char> buffer(it->second.uncompressed_size);
-    int bytes_read = unzReadCurrentFile(static_cast<unzFile>(zip_handle_),
-                                         buffer.data(),
-                                         static_cast<unsigned>(buffer.size()));
+    std::vector<char> buffer;
+    buffer.reserve(static_cast<size_t>(std::min<u64>(expected_size, kChunkBytes)));
+    char chunk[kChunkBytes];
+    bool ok = true;
+    for (;;) {
+        const int bytes_read =
+            unzReadCurrentFile(static_cast<unzFile>(zip_handle_), chunk, sizeof(chunk));
+        if (bytes_read < 0) {
+            ok = false;
+            break;
+        }
+        if (bytes_read == 0) {
+            break;
+        }
+        if (buffer.size() + static_cast<size_t>(bytes_read) > kMaxZipEntryBytes ||
+            buffer.size() + static_cast<size_t>(bytes_read) > expected_size) {
+            spdlog::warn("ZIP mount {}: entry '{}' exceeded declared/max size",
+                         archive_path_.filename().string(), relative_path);
+            ok = false;
+            break;
+        }
+        buffer.insert(buffer.end(), chunk, chunk + bytes_read);
+    }
     unzCloseCurrentFile(static_cast<unzFile>(zip_handle_));
 
-    if (bytes_read < 0 ||
-        static_cast<u64>(bytes_read) != it->second.uncompressed_size) {
+    if (!ok || static_cast<u64>(buffer.size()) != expected_size) {
         return std::nullopt;
     }
 

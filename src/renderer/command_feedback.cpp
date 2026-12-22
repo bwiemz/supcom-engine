@@ -24,7 +24,7 @@ void CommandFeedbackBlips::update(f32 dt) {
 
 std::vector<WorldMeshDraw> shown_world_meshes(const ui::UIControlRegistry& registry) {
     std::vector<WorldMeshDraw> out;
-    for (const auto& control : registry.all()) {
+    for (const ui::UIControl* control : registry.world_meshes()) {
         if (!control || control->destroyed() || !control->world_mesh() ||
             control->world_mesh()->hidden) {
             continue;

@@ -184,6 +184,7 @@ void Spline::brake(const SplineUnit& u, const Pose& pose, int mode, const Spline
         up.max_brake *= 2.0f;
     }
     const f32 max_speed_sq = up.max_speed * up.max_speed;
+    constexpr size_t kMaxBrakeNodes = 512;
     bool done = false;
     while (!done) {
         cont_position_ = position;
@@ -197,22 +198,28 @@ void Spline::brake(const SplineUnit& u, const Pose& pose, int mode, const Spline
         f32 speed_sq = pz * pz + px * px;
         if (speed_sq > 0) {
             const f32 limit = bz * pz + bx * px <= 0 ? up.max_brake : up.max_accel;
-            const f32 brake_sq = bz * bz + bx * bx;
-            if (brake_sq > limit * limit) scale_to(bx, bz, brake_sq, limit);
-            f32 nx = bx + px;
-            f32 nz = bz + pz;
-            const f32 new_sq = nz * nz + nx * nx;
-            if (new_sq > max_speed_sq) scale_to(nx, nz, new_sq, up.max_speed);
-            if (nz * nz + nx * nx <= 1.0e-6f) {
+            if (limit <= 1.0e-6f) {
                 step = {};
                 speed_sq = 0;
             } else {
-                position.x = nx + position.x;
-                position.z = -nz + position.z;
-                step = {nx, 0, -nz};
+                const f32 brake_sq = bz * bz + bx * bx;
+                if (brake_sq > limit * limit) scale_to(bx, bz, brake_sq, limit);
+                f32 nx = bx + px;
+                f32 nz = bz + pz;
+                const f32 new_sq = nz * nz + nx * nx;
+                if (new_sq > max_speed_sq) scale_to(nx, nz, new_sq, up.max_speed);
+                if (nz * nz + nx * nx <= 1.0e-6f) {
+                    step = {};
+                    speed_sq = 0;
+                } else {
+                    position.x = nx + position.x;
+                    position.z = -nz + position.z;
+                    step = {nx, 0, -nz};
+                }
             }
         }
-        done = speed_sq <= 1.0e-6f && (mode == 3 || (mode == 4 && nodes_.size() > 5));
+        done = (speed_sq <= 1.0e-6f && (mode == 3 || (mode == 4 && nodes_.size() > 5))) ||
+               nodes_.size() + 1 >= kMaxBrakeNodes;
         if (world.height) position.y = world.height(world.ctx, position.x, position.z);
         nodes_.push_back({position, forward});
     }

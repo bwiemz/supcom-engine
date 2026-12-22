@@ -263,7 +263,8 @@ static int platoon_GetBrain(lua_State* L) {
     // A platoon being destroyed still has its brain: its OnDestroy hands
     // it to the destroy callbacks (platoon.lua's DoDestroyCallbacks), as
     // Moho's does. Afterwards the handle holds no object.
-    auto* platoon = static_cast<sim::Platoon*>(osc_rawget_cobject(L, 1));
+    void* raw = osc_rawget_cobject(L, 1);
+    auto* platoon = sim::Platoon::is_live_instance(raw) ? static_cast<sim::Platoon*>(raw) : nullptr;
     auto* sim = get_sim(L);
     if (!platoon || !sim) { lua_pushnil(L); return 1; }
 
@@ -727,6 +728,32 @@ static int platoon_FindPrioritizedUnit(lua_State* L) {
     const bool include_overflow =
         (army_count > sim::EntityRegistry::kTargetArmySlots) || (alliance == 0);
 
+    // arg 2 = squad name (used to pick its prioritized target list)
+    const int squad_cls = lua_isstring(L, 2) ? sim::Platoon::squad_class(lua_tostring(L, 2)) : 0;
+    int prio_ref = platoon->priority_targets_ref(squad_cls);
+    if (prio_ref < 0 && squad_cls != 0) {
+        prio_ref = platoon->priority_targets_ref(0);
+    }
+
+    std::vector<osc::lua::CategoryMatcher> priorities;
+    if (prio_ref >= 0) {
+        lua_rawgeti(L, LUA_REGISTRYINDEX, prio_ref);
+        if (lua_istable(L, -1)) {
+            const int tbl_idx = lua_gettop(L);
+            const int n = luaL_getn(L, tbl_idx);
+            priorities.reserve(static_cast<size_t>(std::max(0, n)));
+            for (int k = 1; k <= n; ++k) {
+                lua_rawgeti(L, tbl_idx, k);
+                if (is_category_arg(L, -1)) {
+                    priorities.emplace_back(L, lua_gettop(L));
+                }
+                lua_pop(L, 1);
+            }
+        }
+        lua_pop(L, 1);
+    }
+
+    size_t best_prio = priorities.size();
     f32 best_dist = 1e30f;
     sim::Entity* best = nullptr;
 
@@ -738,11 +765,25 @@ static int platoon_FindPrioritizedUnit(lua_State* L) {
                     alliance_with(*sim, my_army, unit.army()) != alliance) {
                     return true;
                 }
+                size_t prio = 0;
+                if (!priorities.empty()) {
+                    const size_t limit = std::min(priorities.size(), best_prio + 1);
+                    size_t matched = priorities.size();
+                    for (size_t k = 0; k < limit; ++k) {
+                        if (priorities[k].matches(unit.category_bits())) {
+                            matched = k;
+                            break;
+                        }
+                    }
+                    if (matched >= priorities.size() || matched > best_prio) return true;
+                    prio = matched;
+                }
                 const f32 dx = unit.position().x - px;
                 const f32 dz = unit.position().z - pz;
                 const f32 dist = dx * dx + dz * dz;
-                if (dist < best_dist ||
-                    (dist == best_dist && best && unit.entity_id() < best->entity_id())) {
+                if (prio < best_prio || !best || dist < best_dist ||
+                    (dist == best_dist && unit.entity_id() < best->entity_id())) {
+                    best_prio = prio;
                     best_dist = dist;
                     best = const_cast<sim::Unit*>(&unit);
                 }
@@ -1309,17 +1350,19 @@ static int platoon_IsOpponentAIRunning(lua_State* L) {
 static int platoon_SetPrioritizedTargetList(lua_State* L) {
     auto* p = check_platoon(L);
     if (!p) return 0;
-    // Free old ref if any
-    if (p->priority_targets_ref() >= 0)
-        luaL_unref(L, LUA_REGISTRYINDEX, p->priority_targets_ref());
-    // arg2 = category string (e.g. "Attack"), arg3 = table of categories
+    // arg2 = squad name (e.g. "Attack"), arg3 = table of categories
     // Some FA code passes (self, string, table), some (self, table)
-    int tbl_idx = lua_istable(L, 3) ? 3 : (lua_istable(L, 2) ? 2 : 0);
+    const int squad_cls = lua_isstring(L, 2) ? sim::Platoon::squad_class(lua_tostring(L, 2)) : 0;
+    // Free old ref for this squad if any
+    if (p->priority_targets_ref(squad_cls) >= 0) {
+        luaL_unref(L, LUA_REGISTRYINDEX, p->priority_targets_ref(squad_cls));
+    }
+    const int tbl_idx = lua_istable(L, 3) ? 3 : (lua_istable(L, 2) ? 2 : 0);
     if (tbl_idx > 0) {
         lua_pushvalue(L, tbl_idx);
-        p->set_priority_targets_ref(luaL_ref(L, LUA_REGISTRYINDEX));
+        p->set_priority_targets_ref(squad_cls, luaL_ref(L, LUA_REGISTRYINDEX));
     } else {
-        p->set_priority_targets_ref(-2);
+        p->set_priority_targets_ref(squad_cls, -2);
     }
     return 0;
 }

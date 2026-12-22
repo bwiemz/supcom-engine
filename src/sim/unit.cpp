@@ -817,6 +817,9 @@ void Unit::on_layer_changed() {
         s->note_proj_collider_changed(*this);
         s->bump_intel_world_epoch();
         s->bump_unit_step_world_epoch();
+        if (has_raised_platforms()) {
+            s->bump_platform_world_epoch();
+        }
         if (s->path_speculator_active()) {
             s->note_path_blocker_entity(*this);
         }
@@ -1006,6 +1009,9 @@ void Unit::begin_dying() {
         s->bump_proj_world_epoch();
         s->bump_intel_world_epoch();
         s->bump_unit_step_world_epoch();
+        if (has_raised_platforms()) {
+            s->bump_platform_world_epoch();
+        }
         if (s->path_speculator_active()) {
             s->note_path_blocker_entity(*this);
         }
@@ -1931,8 +1937,7 @@ void Unit::compute_step_terrain_prepass(const map::Terrain* terrain, bool moho_p
         surface_collision_ && !navigator_.busy()) {
         out.has_ground_stance = true;
         out.ground_stance_normalize = !moho_pathing;
-        out.ground_stance_platform =
-            structure_cold_ ? structure_cold_->raised_platform_id : EntityId{};
+        out.ground_stance_platform = active_raised_platform_id();
         out.ground_stance_result =
             ground_stance(terrain, ppos.x, ppos.z, pori, out.ground_stance_normalize);
     }
@@ -1955,7 +1960,7 @@ void Unit::compute_step_terrain_prepass(const map::Terrain* terrain, bool moho_p
             p.y = stance.y;
             out.has_coast_moho = true;
             out.coast_accel_mult = accel_mult_;
-            out.coast_platform = structure_cold_ ? structure_cold_->raised_platform_id : EntityId{};
+            out.coast_platform = active_raised_platform_id();
             out.coast_next_vel = v;
             out.coast_next_pos = p;
             out.coast_next_ori = stance.orientation;
@@ -4873,8 +4878,7 @@ bool Unit::coast_moho(const map::Terrain* terrain) {
             *pre->terrain_epoch == pre->snapshot_terrain_epoch && !turned_in_place_ &&
             pre->snapshot_snaps_to_ground == snaps_to_ground() &&
             unit_same_f32(pre->coast_accel_mult, accel_mult_) &&
-            pre->coast_platform ==
-                (structure_cold_ ? structure_cold_->raised_platform_id : EntityId{}) &&
+            pre->coast_platform == active_raised_platform_id() &&
             unit_same_vec3(pre->snapshot_motion_vel, v) &&
             unit_same_vec3(pre->snapshot_pending_pos, pending_position()) &&
             unit_same_quat(pre->snapshot_pending_ori, pending_orientation())) {
@@ -5080,8 +5084,7 @@ Unit::GroundStance Unit::ground_stance(const map::Terrain* terrain, f32 x, f32 z
         *pre->terrain_epoch == pre->snapshot_terrain_epoch &&
         pre->ground_stance_normalize == normalize &&
         pre->snapshot_snaps_to_ground == snaps_to_ground() &&
-        pre->ground_stance_platform ==
-            (structure_cold_ ? structure_cold_->raised_platform_id : EntityId{}) &&
+        pre->ground_stance_platform == active_raised_platform_id() &&
         unit_same_f32(pre->snapshot_pending_pos.x, x) &&
         unit_same_f32(pre->snapshot_pending_pos.z, z) &&
         unit_same_quat(pre->snapshot_pending_ori, facing)) {
@@ -5233,6 +5236,11 @@ const Unit* Unit::raised_platform() const {
     }
     const Entity* e = registry->find(structure_cold_->raised_platform_id);
     return e && e->is_unit() && !e->destroyed() ? static_cast<const Unit*>(e) : nullptr;
+}
+
+EntityId Unit::active_raised_platform_id() const {
+    const Unit* rp = raised_platform();
+    return (rp && !rp->is_dying()) ? rp->entity_id() : EntityId{};
 }
 
 void Unit::find_raised_platform() {
@@ -6052,10 +6060,14 @@ bool Unit::aims_alone(const AimManipulator& aim) const {
         return true;
     }
     const auto above = [&](i32 bone) {
-        for (i32 b = aim.yaw_bone(); b >= 0; b = bd->bones[static_cast<size_t>(b)].parent_index) {
+        const size_t bone_count = bd->bones.size();
+        i32 b = aim.yaw_bone();
+        for (size_t steps = 0; b >= 0 && static_cast<size_t>(b) < bone_count && steps < bone_count;
+             ++steps) {
             if (b == bone) {
                 return true;
             }
+            b = bd->bones[static_cast<size_t>(b)].parent_index;
         }
         return false;
     };

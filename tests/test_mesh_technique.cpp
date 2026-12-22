@@ -1,13 +1,16 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "renderer/mesh_cache.hpp"
+#include "renderer/camera.hpp"
 #include "renderer/cartographic_technique.hpp"
+#include "renderer/frustum.hpp"
 #include "renderer/unit_renderer.hpp"
 
 #include <spdlog/sinks/ostream_sink.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <memory>
 #include <set>
@@ -474,4 +477,36 @@ TEST_CASE("cartographic dispatch reports the selected pipeline handle", "[render
           "cartographic:UnitColour");
     CHECK(std::string(cartographic_pipeline_role(pipelines[4], pipelines)) ==
           "cartographic:Shield");
+}
+
+TEST_CASE("GPUMesh and LODSet compute real local bounding radii for frustum culling",
+          "[renderer][mesh]") {
+    GPUMesh empty;
+    CHECK(empty.local_bound_radius() == 0.0f);
+
+    // Long asymmetric ship/wreck mesh extending 20 units along Z and 4 along X/Y.
+    GPUMesh hull;
+    hull.bounds_min = {-4.0f, -1.0f, -20.0f};
+    hull.bounds_max = {3.0f, 5.0f, 18.0f};
+    const osc::f32 expected_hull = std::sqrt(4.0f * 4.0f + 5.0f * 5.0f + 20.0f * 20.0f);
+    CHECK(std::abs(hull.local_bound_radius() - expected_hull) < 1e-4f);
+
+    LODSet lods;
+    LODEntry lod0;
+    lod0.mesh = hull;
+    LODEntry lod1;
+    lod1.mesh.bounds_min = {-2.0f, -2.0f, -2.0f};
+    lod1.mesh.bounds_max = {2.0f, 2.0f, 2.0f};
+    lods.lods.push_back(lod0);
+    lods.lods.push_back(lod1);
+    CHECK(std::abs(lods.max_local_bound_radius() - expected_hull) < 1e-4f);
+
+    // Camera looking straight down from (0, 100, 0) with 45 deg FOV has ground
+    // half-width ~41.4. A wreck centered at X=50 is invisible with a 5m radius,
+    // but visible with its real mesh bounding sphere (~21m).
+    const auto view = math::look_at(0, 100, 0, 0, 0, 0, 0, 0, -1);
+    const auto proj = math::perspective(3.14159f / 4.0f, 1.0f, 1.0f, 500.0f);
+    const Frustum frustum(math::mat4_mul(proj, view));
+    CHECK_FALSE(frustum.is_sphere_visible(50.0f, 0.0f, 0.0f, 5.0f));
+    CHECK(frustum.is_sphere_visible(50.0f, 0.0f, 0.0f, hull.local_bound_radius()));
 }

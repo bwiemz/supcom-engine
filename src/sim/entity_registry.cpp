@@ -175,7 +175,38 @@ void EntityRegistry::insert_static_prop_tombstone(EntityId id) const {
     }
 }
 
+void EntityRegistry::add_prop_checksum_entry(const Entity& e) {
+    const size_t bucket = static_cast<size_t>((e.entity_id().moho() & 0xFFFFFu) >> 8u);
+    if (bucket >= prop_checksum_buckets_.size()) {
+        prop_checksum_buckets_.resize(bucket + 1);
+    }
+    prop_checksum_buckets_[bucket].props.push_back(&e);
+    prop_checksum_buckets_[bucket].dirty = true;
+}
+
+void EntityRegistry::remove_prop_checksum_entry(const Entity& e) {
+    const size_t bucket = static_cast<size_t>((e.entity_id().moho() & 0xFFFFFu) >> 8u);
+    if (bucket >= prop_checksum_buckets_.size()) return;
+    auto& b = prop_checksum_buckets_[bucket];
+    std::erase(b.props, &e);
+    b.dirty = true;
+}
+
+void EntityRegistry::mark_prop_checksum_dirty(const Entity& e) const {
+    const size_t bucket = static_cast<size_t>((e.entity_id().moho() & 0xFFFFFu) >> 8u);
+    if (bucket < prop_checksum_buckets_.size()) {
+        prop_checksum_buckets_[bucket].dirty = true;
+    }
+}
+
+void EntityRegistry::mark_all_prop_checksums_dirty() const {
+    for (auto& b : prop_checksum_buckets_) {
+        b.dirty = true;
+    }
+}
+
 void EntityRegistry::note_prop_mutated(const Prop& prop) const {
+    mark_prop_checksum_dirty(prop);
     if (!static_props_cache_) {
         bump_static_prop_gen();
         return;
@@ -194,6 +225,7 @@ void EntityRegistry::note_prop_mutated(const Prop& prop) const {
 }
 
 void EntityRegistry::note_prop_removed(const Prop& prop) const {
+    mark_prop_checksum_dirty(prop);
     if (!static_props_cache_) {
         bump_static_prop_gen();
         return;
@@ -340,6 +372,7 @@ EntityId EntityRegistry::register_entity(EntityPtr entity) {
     if (entity->is_unit()) unit_order_.push_back({id, entity.get(), seq});
     if (entity->is_prop()) {
         prop_order_.push_back({id, entity.get(), seq});
+        add_prop_checksum_entry(*entity);
         auto& prop = static_cast<Prop&>(*entity);
         prop.set_in_static_snapshot(false);
         if (static_props_cache_) {
@@ -464,6 +497,7 @@ void EntityRegistry::unregister_entity(EntityId id) {
     if (entity->is_prop()) {
         if (Slot* slot = find_slot(prop_order_, seq); slot && slot->entity == entity.get())
             slot->entity = nullptr;
+        remove_prop_checksum_entry(*entity);
         note_prop_removed(static_cast<const Prop&>(*entity));
     } else {
         if (Slot* slot = find_slot(non_prop_order_, seq); slot && slot->entity == entity.get())
@@ -754,6 +788,7 @@ void EntityRegistry::init_spatial_grid(u32 map_width, u32 map_height) {
     // The collision cells start empty: what exists links below, in id order
     // (the order it was made, as Moho links each as it is made).
     for_each([](Entity& e) { e.cell_link() = CellLink{}; });
+    mark_all_prop_checksums_dirty();
     cells_.init(map_width, map_height);
     line_colliders_.init(map_width, map_height);
 
@@ -913,6 +948,9 @@ void EntityRegistry::notify_moved(Entity& entity, bool moved) {
         return;
     }
     cells_.link(entity);
+    if (entity.is_prop()) {
+        mark_prop_checksum_dirty(entity);
+    }
     if (!moved) {
         return;
     }
@@ -1503,6 +1541,9 @@ void EntityRegistry::notify_collision_shape_changed(Entity& entity) {
     // As Moho installs a new collision primitive: relinked at once.
     if (grid_initialized_) {
         cells_.link(entity);
+        if (entity.is_prop()) {
+            mark_prop_checksum_dirty(entity);
+        }
         line_colliders_.add_or_update(entity);
     }
 }
@@ -1661,6 +1702,7 @@ void EntityRegistry::invalidate_unit_indexes() const {
     static_props_cache_.reset();
     dynamic_prop_ids_.clear();
     static_prop_tombstones_.clear();
+    mark_all_prop_checksums_dirty();
     bump_static_prop_gen();
 }
 
@@ -2299,8 +2341,8 @@ std::vector<EntityId> EntityRegistry::take_dirty_blips() const {
 }
 
 void EntityRegistry::note_recon_entity_gone(EntityId id) const {
-    for (auto& q : gone_recon_entities_) {
-        q.push_back(id);
+    for (u32 a = 0; a < active_recon_armies_; ++a) {
+        gone_recon_entities_[a].push_back(id);
     }
 }
 

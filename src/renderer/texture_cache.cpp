@@ -6,6 +6,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 
@@ -16,6 +17,61 @@ namespace {
 constexpr const char* kFailsToLoad = "/textures/engine/b_fails_to_load.dds";
 
 } // namespace
+
+TextureCache::~TextureCache() {
+    stop_workers();
+}
+
+void TextureCache::ensure_workers() {
+    if (!workers_.empty()) return;
+    stop_workers_ = false;
+    workers_.reserve(kAsyncWorkerCount);
+    for (u32 i = 0; i < kAsyncWorkerCount; ++i) {
+        workers_.emplace_back(&TextureCache::worker_loop, this);
+    }
+}
+
+void TextureCache::stop_workers() {
+    if (!workers_.empty()) {
+        {
+            const std::lock_guard lock(async_mu_);
+            stop_workers_ = true;
+        }
+        queue_cv_.notify_all();
+        for (std::thread& t : workers_) {
+            if (t.joinable()) t.join();
+        }
+        workers_.clear();
+    }
+    const std::lock_guard lock(async_mu_);
+    read_queue_.clear();
+    completed_loads_.clear();
+    in_flight_reads_ = 0;
+    stop_workers_ = false;
+}
+
+void TextureCache::worker_loop() {
+    for (;;) {
+        std::string path;
+        vfs::VirtualFileSystem* vfs = nullptr;
+        {
+            std::unique_lock lock(async_mu_);
+            queue_cv_.wait(lock, [&] { return stop_workers_ || !read_queue_.empty(); });
+            if (stop_workers_) return;
+            path = std::move(read_queue_.front());
+            read_queue_.pop_front();
+            ++in_flight_reads_;
+            vfs = vfs_;
+        }
+        auto data = vfs ? vfs->read_file(path) : std::nullopt;
+        {
+            const std::lock_guard lock(async_mu_);
+            completed_loads_.push_back({std::move(path), std::move(data)});
+            --in_flight_reads_;
+        }
+        done_cv_.notify_all();
+    }
+}
 
 void TextureCache::init(VkDevice device, VmaAllocator allocator, GpuUploads& uploads,
                         VkDescriptorSetLayout ds_layout, VkSampler sampler,
@@ -423,15 +479,14 @@ const GPUTexture* TextureCache::get(const std::string& vfs_path) {
         return nullptr;
     }
 
-    // Launch async VFS read on a background thread
+    // Queue async VFS read on the bounded background worker pool
     pending_.insert(vfs_path);
-    auto* vfs = vfs_;
-    async_loads_.push_back({vfs_path,
-        std::async(std::launch::async, [vfs, vfs_path]()
-            -> std::optional<std::vector<char>> {
-            return vfs->read_file(vfs_path);
-        })
-    });
+    ensure_workers();
+    {
+        const std::lock_guard lock(async_mu_);
+        read_queue_.push_back(vfs_path);
+    }
+    queue_cv_.notify_one();
     return nullptr;
 }
 
@@ -447,20 +502,42 @@ const GPUTexture* TextureCache::get_blocking(const std::string& vfs_path) {
 
     if (failed_.count(vfs_path)) return nullptr;
 
-    // If already pending async, block until that specific future completes
+    // If already pending async, either steal it from the queue or wait for its worker.
     if (pending_.count(vfs_path)) {
-        for (auto it2 = async_loads_.begin(); it2 != async_loads_.end(); ++it2) {
-            if (it2->path == vfs_path) {
-                auto file_data = it2->future.get(); // truly blocks
-                auto path = std::move(it2->path);
-                async_loads_.erase(it2);
-                pending_.erase(path);
-                if (file_data)
-                    return finalize_load(path, *file_data);
-                failed_.insert(path);
-                return nullptr;
+        bool stolen = false;
+        std::optional<std::vector<char>> file_data;
+        {
+            std::unique_lock lock(async_mu_);
+            for (auto qit = read_queue_.begin(); qit != read_queue_.end(); ++qit) {
+                if (*qit == vfs_path) {
+                    read_queue_.erase(qit);
+                    stolen = true;
+                    break;
+                }
+            }
+            if (!stolen) {
+                auto find_completed = [&]() {
+                    return std::find_if(completed_loads_.begin(), completed_loads_.end(),
+                                        [&](const CompletedLoad& c) { return c.path == vfs_path; });
+                };
+                done_cv_.wait(lock, [&] {
+                    return find_completed() != completed_loads_.end() ||
+                           (read_queue_.empty() && in_flight_reads_ == 0);
+                });
+                if (auto cit = find_completed(); cit != completed_loads_.end()) {
+                    file_data = std::move(cit->data);
+                    completed_loads_.erase(cit);
+                }
             }
         }
+        pending_.erase(vfs_path);
+        if (stolen && vfs_) {
+            file_data = vfs_->read_file(vfs_path);
+        }
+        if (file_data) {
+            return finalize_load(vfs_path, *file_data);
+        }
+        failed_.insert(vfs_path);
         return nullptr;
     }
 
@@ -480,30 +557,28 @@ const GPUTexture* TextureCache::get_blocking(const std::string& vfs_path) {
 }
 
 void TextureCache::wait_reads() const {
-    for (const auto& load : async_loads_) {
-        load.future.wait();
-    }
+    std::unique_lock lock(async_mu_);
+    done_cv_.wait(lock, [&] { return read_queue_.empty() && in_flight_reads_ == 0; });
 }
 
-void TextureCache::flush_uploads() {
-    for (auto it = async_loads_.begin(); it != async_loads_.end();) {
-        // Check if the future is ready (non-blocking)
-        auto status = it->future.wait_for(std::chrono::seconds(0));
-        if (status != std::future_status::ready) {
-            ++it;
-            continue;
+void TextureCache::flush_uploads(u32 max_uploads) {
+    u32 uploaded = 0;
+    for (;;) {
+        if (max_uploads > 0 && uploaded >= max_uploads) break;
+        CompletedLoad ready;
+        {
+            const std::lock_guard lock(async_mu_);
+            if (completed_loads_.empty()) break;
+            ready = std::move(completed_loads_.front());
+            completed_loads_.pop_front();
         }
-
-        auto file_data = it->future.get();
-        auto path = std::move(it->path);
-        it = async_loads_.erase(it);
-        pending_.erase(path);
-
-        if (!file_data) {
-            spdlog::debug("TextureCache: async VFS read failed for '{}'", path);
-            failed_.insert(path);
+        pending_.erase(ready.path);
+        if (!ready.data) {
+            spdlog::debug("TextureCache: async VFS read failed for '{}'", ready.path);
+            failed_.insert(ready.path);
         } else {
-            finalize_load(path, *file_data);
+            finalize_load(ready.path, *ready.data);
+            ++uploaded;
         }
     }
 }
@@ -564,10 +639,8 @@ void TextureCache::create_cube_fallback() {
 }
 
 void TextureCache::destroy(VkDevice device, VmaAllocator allocator) {
-    // Drain all in-flight async loads before tearing down Vulkan resources
-    for (auto& al : async_loads_)
-        al.future.wait();
-    async_loads_.clear();
+    // Stop and join async worker threads before tearing down Vulkan resources
+    stop_workers();
     pending_.clear();
     if (uploads_) {
         uploads_->finish();

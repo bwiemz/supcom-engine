@@ -3,6 +3,7 @@
 #include "core/types.hpp"
 #include "sim/entity.hpp"
 
+#include <array>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -17,6 +18,17 @@ class EntityRegistry;
 class Platoon {
     friend struct StateIO; // snapshots (state_io.hpp)
 public:
+    Platoon();
+    ~Platoon();
+    Platoon(const Platoon&) = delete;
+    Platoon& operator=(const Platoon&) = delete;
+    Platoon(Platoon&&) = delete;
+    Platoon& operator=(Platoon&&) = delete;
+
+    /// Whether `ptr` points to a currently alive C++ Platoon instance.
+    static bool is_live_instance(const void* ptr);
+
+    static constexpr size_t kSquadClasses = 6;
     /// Compact open-addressed EntityId set for O(1) membership checks on large
     /// platoons (e.g. ArmyPool with thousands of units) while keeping unit_ids_
     /// in exact insertion/removal order.
@@ -127,9 +139,20 @@ public:
     const std::string& formation_override() const { return formation_override_; }
     void set_formation_override(const std::string& f) { formation_override_ = f; }
 
-    // Priority targets (Lua table ref)
-    int priority_targets_ref() const { return priority_targets_ref_; }
-    void set_priority_targets_ref(int ref) { priority_targets_ref_ = ref; }
+    // Priority targets (Lua table refs per Moho squad class 0..5)
+    int priority_targets_ref(int squad_cls = 0) const {
+        const size_t idx = (squad_cls >= 0 && static_cast<size_t>(squad_cls) < kSquadClasses)
+                               ? static_cast<size_t>(squad_cls)
+                               : 0u;
+        return squad_priority_refs_[idx];
+    }
+    void set_priority_targets_ref(int squad_cls, int ref) {
+        const size_t idx = (squad_cls >= 0 && static_cast<size_t>(squad_cls) < kSquadClasses)
+                               ? static_cast<size_t>(squad_cls)
+                               : 0u;
+        squad_priority_refs_[idx] = ref;
+    }
+    void set_priority_targets_ref(int ref) { set_priority_targets_ref(0, ref); }
 
     /// Rebuild transient unit_set_ after StateIO::load.
     void rebuild_caches();
@@ -152,7 +175,7 @@ private:
     std::unordered_map<EntityId, SquadEntry> squad_map_;
     std::unordered_map<EntityId, std::string> formation_map_; // lookup only
     std::string formation_override_;
-    int priority_targets_ref_ = -2; // LUA_NOREF
+    std::array<int, kSquadClasses> squad_priority_refs_{-2, -2, -2, -2, -2, -2}; // LUA_NOREF
     ArmyBrain* owner_brain_ = nullptr; // transient non-owning back-pointer
 };
 

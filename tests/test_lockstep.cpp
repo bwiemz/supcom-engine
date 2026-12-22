@@ -1490,3 +1490,48 @@ TEST_CASE("A network game every player saved resumes from each one's copy as if 
     CHECK_FALSE(sa2.desynced());
     CHECK_FALSE(sb2.desynced());
 }
+
+TEST_CASE("Fixed-speed lockstep session ignores remote speed change messages (2.8)", "[lockstep]") {
+    LuaGuard ga, gb;
+    SimState a(ga.L, nullptr);
+    SimState b(gb.L, nullptr);
+    LoopbackHub hub;
+    LoopbackTransport ta(hub, hub.add_endpoint());
+    LoopbackTransport tb(hub, hub.add_endpoint());
+    LockstepSession sa(a, ta, 0, {0, 1});
+    LockstepSession sb(b, tb, 1, {0, 1});
+    sa.set_speed_option(0, /*adjustable=*/false);
+    sb.set_speed_option(0, /*adjustable=*/true);
+
+    // Local request on fixed-speed session is refused, and peer B's forged
+    // kSpeedMessage must also be ignored.
+    CHECK_FALSE(sa.request_speed(4));
+    REQUIRE(sb.request_speed(4));
+    sa.receive_and_advance();
+    CHECK(sa.speed() == 0);
+    CHECK(sa.take_speed_changes().empty());
+}
+
+TEST_CASE("Wave E: LockstepSession trims old checksum history to bounded window", "[lockstep]") {
+    LuaGuard ga, gb;
+    SimState a(ga.L, nullptr);
+    SimState b(gb.L, nullptr);
+    LoopbackHub hub;
+    LoopbackTransport ta(hub, hub.add_endpoint());
+    LoopbackTransport tb(hub, hub.add_endpoint());
+    LockstepSession sa(a, ta, 0, {0, 1});
+    LockstepSession sb(b, tb, 1, {0, 1});
+
+    for (osc::u32 r = 0; r < 220; ++r) {
+        sa.send_frame();
+        sb.send_frame();
+        sa.receive_and_advance();
+        sb.receive_and_advance();
+    }
+    REQUIRE(a.beat_count() == 220);
+    CHECK_FALSE(sa.desynced());
+    CHECK_FALSE(sb.desynced());
+    // History stays bounded near kKeepChecksumBeats instead of growing forever.
+    CHECK(sa.checksum_history_size() <= 2 * (LockstepSession::kKeepChecksumBeats + 4));
+    CHECK(sb.checksum_history_size() <= 2 * (LockstepSession::kKeepChecksumBeats + 4));
+}

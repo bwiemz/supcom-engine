@@ -126,35 +126,34 @@ std::vector<u8> demux_sfd(const u8* data, size_t size) {
 
             // MPEG-1 video elementary stream: 0xE0-0xEF
             if (stream_id >= 0xE0 && stream_id <= 0xEF && pos + 6 <= size) {
-                u16 packet_len = static_cast<u16>(data[pos + 4]) << 8 |
-                                 static_cast<u16>(data[pos + 5]);
+                const u32 packet_len =
+                    (static_cast<u32>(data[pos + 4]) << 8u) | static_cast<u32>(data[pos + 5]);
+                const size_t hdr_start = pos + 6;
+                const size_t packet_end =
+                    std::min(size, hdr_start + static_cast<size_t>(packet_len));
 
                 // Skip PES header stuffing bytes (0xFF padding)
-                size_t hdr_start = pos + 6;
                 size_t hdr_pos = hdr_start;
-                while (hdr_pos < pos + 6 + packet_len && hdr_pos < size &&
-                       data[hdr_pos] == 0xFF) {
+                while (hdr_pos < packet_end && data[hdr_pos] == 0xFF) {
                     hdr_pos++;
                 }
                 // Skip STD buffer flag (01xxxxxx) and PTS/DTS flags
-                if (hdr_pos < size && (data[hdr_pos] & 0xC0) == 0x40) {
+                if (hdr_pos < packet_end && (static_cast<u32>(data[hdr_pos]) & 0xC0u) == 0x40u) {
                     hdr_pos += 2;
                 }
-                if (hdr_pos < size && (data[hdr_pos] & 0xF0) == 0x20) {
+                if (hdr_pos < packet_end && (static_cast<u32>(data[hdr_pos]) & 0xF0u) == 0x20u) {
                     hdr_pos += 5;
-                } else if (hdr_pos < size && (data[hdr_pos] & 0xF0) == 0x30) {
+                } else if (hdr_pos < packet_end &&
+                           (static_cast<u32>(data[hdr_pos]) & 0xF0u) == 0x30u) {
                     hdr_pos += 10;
-                } else if (hdr_pos < size && data[hdr_pos] == 0x0F) {
+                } else if (hdr_pos < packet_end && data[hdr_pos] == 0x0F) {
                     hdr_pos += 1;
                 }
 
-                size_t payload_len = packet_len - (hdr_pos - hdr_start);
-                if (hdr_pos + payload_len <= size) {
-                    video.insert(video.end(),
-                                 data + hdr_pos,
-                                 data + hdr_pos + payload_len);
+                if (hdr_pos < packet_end) {
+                    video.insert(video.end(), data + hdr_pos, data + packet_end);
                 }
-                pos = pos + 6 + packet_len;
+                pos = packet_end;
                 continue;
             }
             // Pack header (0x000001BA) — skip 12 bytes (MPEG-1 pack)
@@ -167,9 +166,9 @@ std::vector<u8> demux_sfd(const u8* data, size_t size) {
                      stream_id == 0xBE || stream_id == 0xBF ||
                      (stream_id >= 0xC0 && stream_id <= 0xDF)) {
                 if (pos + 6 <= size) {
-                    u16 plen = static_cast<u16>(data[pos + 4]) << 8 |
-                               static_cast<u16>(data[pos + 5]);
-                    pos = pos + 6 + plen;
+                    const u32 plen =
+                        (static_cast<u32>(data[pos + 4]) << 8u) | static_cast<u32>(data[pos + 5]);
+                    pos = std::min(size, pos + 6 + static_cast<size_t>(plen));
                     continue;
                 }
             }
