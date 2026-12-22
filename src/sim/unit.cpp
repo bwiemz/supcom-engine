@@ -852,9 +852,6 @@ void Unit::note_motion_type_changed() {
     if (const EntityRegistry* reg = registry()) {
         reg->note_raised_platform_changed(*this);
         reg->note_rally_unit_changed(*this);
-        if (has_blip_cache() && !in_dirty_blips()) {
-            reg->mark_blip_dirty(*this);
-        }
     }
     if (SimState* s = sim_state(); s && !s->destroying()) {
         s->mark_raised_platforms_grid_dirty();

@@ -123,6 +123,7 @@ TEST_CASE("Parallel recon_detect in recon_tick matches serial bit-for-bit includ
             if (i % 7 == 0) u->set_cloaked(true);
             if (i % 5 == 0) u->set_radar_stealth(true);
             if (i % 9 == 0) u->set_layer("Water");
+            u->add_category("VISIBLETORECON");
             enemies.push_back(u.get());
             all_units.push_back(u.get());
             sim.entity_registry().register_entity(std::move(u));
@@ -183,7 +184,7 @@ TEST_CASE("Parallel recon_detect in recon_tick matches serial bit-for-bit includ
     CHECK(par_vis == serial_vis);
 }
 
-TEST_CASE("S5 inline recon_vis, blip_slot, painted_enabled_mask, and StateIO round-trip parity",
+TEST_CASE("S5 inline recon_vis, blips, painted_enabled_mask, and StateIO round-trip parity",
           "[fow][pool][wave6]") {
     struct PoolRestore {
         ~PoolRestore() { osc::WorkerPool::instance().set_enabled(true); }
@@ -235,6 +236,7 @@ TEST_CASE("S5 inline recon_vis, blip_slot, painted_enabled_mask, and StateIO rou
             u->set_army(1);
             u->set_position({20.0f + static_cast<osc::f32>(i % 20) * 10.0f, 8.3f,
                              20.0f + static_cast<osc::f32>(row) * 14.0f});
+            u->add_category("VISIBLETORECON");
             enemies.push_back(sim.entity_registry().register_entity(std::move(u)));
         }
 
@@ -252,8 +254,7 @@ TEST_CASE("S5 inline recon_vis, blip_slot, painted_enabled_mask, and StateIO rou
             sim.tick();
         }
 
-        // Verify inline recon_vis_bits and blip_slot match canonical SimState queries.
-        int with_blip_slot = 0;
+        int with_blip = 0;
         for (const auto id : enemies) {
             auto* e = sim.entity_registry().find(id);
             REQUIRE(e != nullptr);
@@ -263,15 +264,13 @@ TEST_CASE("S5 inline recon_vis, blip_slot, painted_enabled_mask, and StateIO rou
                 static_cast<osc::u8>((flags.vision ? 1 : 0) | (flags.radar ? 2 : 0) |
                                      (flags.sonar ? 4 : 0) | (flags.omni ? 8 : 0));
             CHECK(u.recon_vis_bits(0) == expected);
-            if (const auto* snap = sim.get_blip_snapshot(id, 0)) {
-                REQUIRE(e->blip_slot() != nullptr);
-                CHECK(e->blip_slot()[0].entity_army == snap->entity_army);
-                ++with_blip_slot;
+            if (const auto* blip = sim.blip_of(u, 0)) {
+                CHECK((blip->flags[0] & osc::sim::SimState::kReconAll) == expected);
+                ++with_blip;
             }
         }
-        CHECK(with_blip_slot > 0);
+        CHECK(with_blip > 0);
 
-        // Save/load round-trip via StateIO: verify transient recon_vis_ and blip_slot_ restore.
         const auto bytes = osc::sim::save_sim_state(sim);
         LuaGuard g2;
         osc::sim::SimState loaded(g2.L, nullptr);

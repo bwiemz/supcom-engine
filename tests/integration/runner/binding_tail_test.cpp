@@ -107,13 +107,12 @@ void test_binding_tail(TestContext& ctx) {
         local brain = ArmyBrains[1]
         local original = brain.OnIntelChange
         brain.OnIntelChange = function(self, blip, recon, val)
-            table.insert(__osc_bt_log, {id = tonumber(blip:GetEntityId()), recon = recon, val = val})
+            table.insert(__osc_bt_log, {source = blip:GetSource(), recon = recon, val = val})
             if original then return original(self, blip, recon, val) end
         end
         function __osc_bt_logged(unit, recon, val)
-            local id = tonumber(unit:GetEntityId())
             for _, e in __osc_bt_log do
-                if e.id == id and e.recon == recon and e.val == val then return true end
+                if e.source == unit and e.recon == recon and e.val == val then return true end
             end
             return false
         end

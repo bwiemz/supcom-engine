@@ -519,6 +519,7 @@ void set_up_attack_vectors(World& w, const char* resource) {
         auto unit = std::make_unique<osc::sim::Unit>();
         unit->set_blueprint_id(blueprint);
         unit->set_army(1);
+        unit->add_category("VISIBLETORECON");
         unit->set_position({x, 0, 10});
         w.sim.entity_registry().register_entity(std::move(unit));
     };

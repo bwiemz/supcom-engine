@@ -1619,6 +1619,7 @@ TEST_CASE("GetUnitsAroundPoint and GetNumUnitsAroundPoint honor alliance masks, 
         auto u = std::make_unique<osc::sim::Unit>();
         u->set_army(army);
         u->add_category(cat);
+        u->add_category("VISIBLETORECON");
         u->set_position({x, 0.0f, z});
         if (vision) {
             u->init_intel("Vision", 30.0f);

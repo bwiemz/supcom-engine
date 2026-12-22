@@ -44,11 +44,19 @@ void test_jammer_blips(TestContext& ctx) {
     const auto lua = [&](const std::string& code) { run_lua(ctx, code); };
     lua("__osc_jb_engineer:SetFireState(1)\n__osc_jb_engineer:SetImmobile(true)\n"
         "__osc_jb_radar:EnableIntel('Radar')\n");
-    const auto key = sim::SimState::jam_key(engineer, 0);
+    std::vector<sim::Vector3> offsets_held;
+    const auto fakes_of = [&](u32 army) {
+        std::vector<sim::Vector3> out;
+        for (const auto& f : ctx.sim.held_fakes(static_cast<i32>(army))) {
+            if (f.jammer == engineer) {
+                out.push_back(ctx.sim.find_blip(f.blip)->jam_offset);
+            }
+        }
+        return out;
+    };
     const auto offsets = [&]() -> const std::vector<sim::Vector3>* {
-        const auto& all = ctx.sim.jam_offsets();
-        const auto it = all.find(key);
-        return it == all.end() ? nullptr : &it->second;
+        offsets_held = fakes_of(0);
+        return offsets_held.empty() ? nullptr : &offsets_held;
     };
     const auto shown = [&] {
         sim::WorldSnapshot snap;
@@ -94,8 +102,7 @@ void test_jammer_blips(TestContext& ctx) {
     if (fakes)
         for (const auto& o : *fakes) within = within && std::hypot(o.x, o.z) <= 12.0f && o.y == 0;
     t.check(within, "the army its radar reaches holds 5 fakes within JamRadius 12");
-    t.check(!ctx.sim.jam_offsets().count(sim::SimState::jam_key(engineer, 1)),
-            "none for the jammer's own army");
+    t.check(fakes_of(1).empty(), "none for the jammer's own army");
     const size_t sensed = shown();
     t.check(sensed == 5,
             "all five are sensed by radar and not known fake (" + std::to_string(sensed) + ")");

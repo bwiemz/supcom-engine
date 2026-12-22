@@ -112,6 +112,10 @@ public:
     static u32 moho_id(EntityId id) { return id.moho(); }
     /// The live entity Moho numbers `moho`; none if there is none.
     EntityId live_id(u32 moho) const;
+    /// Of the unit's army's blip pool, (army | 0x300) << 20 (ReconBlip's ctor).
+    EntityId reserve_blip_id(i32 army);
+    void release_blip_id(EntityId id);
+    void queue_blip_deletion(EntityId id) { deletion_queue_.push_back(id); }
 
     /// Remove an entity by ID: Moho's EntityDB::Purge. The deletion queue
     /// (destroy, purge_destroyed) comes here, so the unregister hook sees each
@@ -597,14 +601,9 @@ public:
     const std::vector<Unit*>& storage_units() const;
     void note_storage_unit_changed(Unit& unit, bool holds_nonzero_storage) const;
 
-    /// Registered units with jammer_blips() > 0 (fast-path for SimState::update_jam_blips).
+    /// Registered units with jammer_blips() > 0.
     const std::vector<Unit*>& jammer_units() const;
     void note_jammer_unit_changed(Unit& unit) const;
-
-    /// Dirty blip tracking for SimState::refresh_blips() (EntityIds whose pending pose/army/bp
-    /// changed while present in SimState::blip_cache_).
-    void mark_blip_dirty(Entity& entity) const;
-    std::vector<EntityId> take_dirty_blips() const;
 
     /// Per-army gone recon entity queues for SimState::forget_gone(army).
     static constexpr size_t kReconVisArmies = 16;
@@ -960,6 +959,7 @@ private:
     };
     std::map<u32, EntityIdPool> id_pools_;
     EntityId reserve_id(const Entity& e);
+    EntityId reserve_id(u32 bits);
     /// Walks in progress (a walk's callback may start another).
     mutable u32 walking_ = 0;
     struct Walking {
@@ -1061,7 +1061,6 @@ private:
     mutable bool storage_units_dirty_ = false;
     mutable std::vector<Unit*> jammer_units_;
     mutable bool jammer_units_dirty_ = false;
-    mutable std::vector<EntityId> dirty_blips_;
     mutable std::array<std::vector<EntityId>, kReconVisArmies> gone_recon_entities_;
     u32 active_recon_armies_ = static_cast<u32>(kReconVisArmies);
     struct PropChecksumBucket {

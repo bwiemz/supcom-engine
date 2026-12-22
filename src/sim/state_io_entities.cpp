@@ -208,9 +208,9 @@ void StateIO::save(StateWriter& w, const Entity& e) {
         w.i32v(c.bone);
     }
     // grid_cell_x_, grid_cell_z_, prop_cell_, registry_, registry_seq_, in_dirty_coords_,
-    // has_blip_cache_, in_dirty_blips_, has_recon_entry_, recon_gone_queued_,
+    // has_recon_entry_, recon_gone_queued_,
     // line_grid_gen_, line_grid_bucket_, line_grid_slot_, line_grid_owner_,
-    // aabb_center_offset_, aabb_half_extents_, blip_slot_, aabb_cache_valid_,
+    // aabb_center_offset_, aabb_half_extents_, aabb_cache_valid_,
     // aabb_y_reliable_, ori_norm_fixed_, arms_noted_:
     // the registry's / recon's / collider-grid's transient bookkeeping, rebuilt on load
     // rare_ (Entity::Rare): its fields, each through its accessor
@@ -1317,6 +1317,7 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.u32v(u.jammer_blips_);
     w.f32v(u.jam_radius_min_);
     w.f32v(u.jam_radius_max_);
+    w.ids(u.recon_blips_);
     w.b(u.is_being_built_);
     w.f32v(u.max_speed_);
     save(w, u.navigator_);
@@ -1938,6 +1939,7 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.jammer_blips_ = r.u32v();
     u.jam_radius_min_ = r.f32v();
     u.jam_radius_max_ = r.f32v();
+    u.recon_blips_ = r.ids();
     u.is_being_built_ = r.b();
     u.max_speed_ = r.f32v();
     load(r, u.navigator_, sim, u.army());
@@ -2645,9 +2647,9 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     // live_queue_command_refs_dirty_,
     // rally_units_, rally_units_dirty_, pending_kill_cleanup_, pending_kill_cleanup_dirty_,
     // storage_units_, storage_units_dirty_, jammer_units_, jammer_units_dirty_,
-    // dirty_blips_, gone_recon_entities_, dirty_coords_, dirty_coords_batch_,
+    // gone_recon_entities_, dirty_coords_, dirty_coords_batch_,
     // dirty_coords_all_, dirty_coords_has_dead_, destroy_epoch_, proj_shooter_epoch_)
-    // and Unit's transient index / recon mask caches (intel_dirty_, recon_held_stamp_,
+    // and Unit's transient index / recon mask caches (intel_dirty_,
     // recon_any_mask_, recon_omni_mask_, los_ever_mask_, target_grid_cell_, target_grid_slot_,
     // target_grid_army_slot_, in_storage_index_)
     // follow from the loaded units and recon state and are rebuilt lazily / in build_intel_grids.
