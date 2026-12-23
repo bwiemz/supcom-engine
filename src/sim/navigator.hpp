@@ -70,7 +70,7 @@ public:
         air_hold_ = wp;
         air_hold_set_ = true;
         if (arrived_final) {
-            status_ = Status::Idle;
+            set_status(Status::Idle);
             if (clear_wps) {
                 waypoints_.clear();
                 waypoint_index_ = 0;
@@ -105,11 +105,18 @@ public:
     struct ParallelNavResult {
         bool need_queue = false;
         bool has_path = false;
+        bool new_status = false; ///< commit_moho_status() would change it
     };
+    /// What navigate() has to do for it: nothing, or something others may see or that wants the
+    /// sim to itself (in turn), or its path navigator's step alone (navigate_moho_deferred()).
+    enum class NavTurn : u8 { None, InTurn, Apart };
+    /// Changes nothing; several threads may ask at once, of `cache` too.
+    NavTurn nav_turn(const Unit& unit, const PathTables& tables, const map::Terrain& map,
+                     PrepareMoveCache& cache) const;
     ParallelNavResult navigate_moho_deferred(Unit& unit, ArmyBrain& army, const PathTables& tables,
                                              const map::Terrain& map);
     void commit_moho_status(bool has_path) {
-        status_ = has_path ? Status::Moving : Status::WaitingForPath;
+        set_status(has_path ? Status::Moving : Status::WaitingForPath);
     }
 
     /// Move the unit toward its goal at up to `max_speed`. Returns true until
@@ -134,7 +141,11 @@ public:
     /// Moho's CAiSteeringImpl::CalcAtTopSpeed1: a target in the goal takes it at once.
     void set_speed_through_goal(bool b);
 
-    void set_sim_state(SimState* sim) { sim_ = sim; }
+    /// `owner`: the unit it moves, whose starts and stops the sim hears of.
+    void set_sim_state(SimState* sim, const Entity* owner = nullptr) {
+        sim_ = sim;
+        owner_ = owner;
+    }
     SimState* sim_state() const { return sim_; }
 
     /// Following, or about to follow, a path as Moho's units do (roadmap
@@ -288,6 +299,14 @@ private:
                        const Vector3& current_pos, const std::string& layer, f32 draft,
                        bool amphibious);
 
+    /// Every change of status_: a unit that sets off or stops is another obstacle to the paths
+    /// looked up ahead (CrossArmyPathSpeculator).
+    void set_status(Status s) {
+        if ((s == Status::Idle) != (status_ == Status::Idle)) note_busy_changed();
+        status_ = s;
+    }
+    void note_busy_changed() const;
+
     /// Moho's spline states (faf-re CAiPathSpline::Generate's PPS_7, PPS_4, PPS_5,
     /// PPS_6 and PPS_3): backing up, for a unit that doesn't rotate on the spot,
     /// and braking to stop on its goal.
@@ -297,48 +316,14 @@ private:
     static constexpr f32 ARRIVAL_TOLERANCE = 0.5f;
     static constexpr f32 WAYPOINT_TOLERANCE = 1.5f;
 
-    // 8-byte aligned sub-objects and handles first to eliminate internal alignment padding.
+    // What every unit's navigator is asked each tick, in one cache line, then what a drive reads.
     SimState* sim_ = nullptr;
-    path::PathNavigator moho_;
-    path::Spline spline_;
-    std::vector<Vector3> waypoints_;
-    std::string moho_layer_;
-    std::unique_ptr<PrepareMoveMemo> prepare_memo_;
-    size_t waypoint_index_ = 0;
-    size_t sidestep_index_ = 0; ///< its index; passed, the sidestep is done
-    Collision collision_;
-    EntityId held_for_{}; ///< the unit it stops for
-
-    // 4-byte aligned vectors / scalars.
+    const Entity* owner_ = nullptr;
     Vector3 goal_;
-    Vector3 air_hold_{};
-    Vector3 gear_target_{};
-    Vector3 steer_dest_{};     ///< mDestination
-    Vector3 avoid_target_{};   ///< mCollisionAvoidTarget
-    path::Node motion_node_{}; ///< CUnitMotion's mNextWaypoint
     Vector3 last_pos_{};       ///< where it was last update (Moho's last transform)
-    Vector3 failed_goal_;
-    Vector3 failed_from_;
-    OccupancyRect moho_square_{};
-    path::Cell moho_waypoint_cell_{-32768, -32768};
-    f32 best_dist_ = 1e30f;
-    f32 moho_draft_ = 0;
-    int stalled_ = 0;
-    i32 next_check_ = 0;
-    int hold_ticks_ = 0; ///< stopping, then this many ticks still
-    int suppressed_requests_ = 0;
     u32 steer_epoch_ = 0; ///< transient mutation epoch (spline + collision) for parallel check_moho
     u32 spline_epoch_ = 0; ///< transient mutation epoch (spline only) for parallel check_moho
-
-    // 1-byte flags/enums packed contiguously at the tail.
     Status status_ = Status::Idle;
-    Gear gear_ = Gear::Forward;
-    bool ended_ = false;
-    bool speed_through_goal_ = false;
-    bool air_hold_set_ = false;
-    bool sidestep_ = false;         ///< a sidestep point is on the path
-    bool backup_ = false;           ///< reversing tail first to a goal close behind (doBackup)
-    bool gear_fresh_ = true;        ///< waypoint its gear was chosen for
     bool moho_pending_ = false;     ///< a goal set, taken up by the next navigate()
     bool moho_active_ = false;      ///< following moho_
     bool moho_steering_ = false;    ///< mStatus Steering, else Thinking
@@ -347,13 +332,45 @@ private:
     bool waypoint_refresh_ = false; ///< mNeedsWaypointRefresh
     bool steer_dest_set_ = false;
     bool motion_node_set_ = false;
-    bool drove_moho_ = false;
     bool motion_node_stops_ = false;
+    bool drove_moho_ = false;
     bool steer_paused_ = false;   ///< mPausedForStateTransition
     bool through_target_ = false; ///< Moho's IAiSteering::UseTopSpeed
     bool moho_amphibious_ = false;
     bool moho_square_set_ = false;
+    bool speed_through_goal_ = false;
+    bool air_hold_set_ = false;
+    bool sidestep_ = false;         ///< a sidestep point is on the path
+    bool backup_ = false;           ///< reversing tail first to a goal close behind (doBackup)
+    bool ended_ = false;
+    Gear gear_ = Gear::Forward;
+    bool gear_fresh_ = true; ///< waypoint its gear was chosen for
     bool has_failed_request_ = false;
+    std::vector<Vector3> waypoints_;
+    Collision collision_;
+    EntityId held_for_{};      ///< the unit it stops for
+    Vector3 steer_dest_{};     ///< mDestination
+    path::Node motion_node_{}; ///< CUnitMotion's mNextWaypoint
+    OccupancyRect moho_square_{};
+    path::Cell moho_waypoint_cell_{-32768, -32768};
+    path::PathNavigator moho_;
+    path::Spline spline_;
+    std::string moho_layer_;
+    std::unique_ptr<PrepareMoveMemo> prepare_memo_;
+    size_t waypoint_index_ = 0;
+    size_t sidestep_index_ = 0; ///< its index; passed, the sidestep is done
+
+    Vector3 air_hold_{};
+    Vector3 gear_target_{};
+    Vector3 avoid_target_{}; ///< mCollisionAvoidTarget
+    Vector3 failed_goal_;
+    Vector3 failed_from_;
+    f32 best_dist_ = 1e30f;
+    f32 moho_draft_ = 0;
+    int stalled_ = 0;
+    i32 next_check_ = 0;
+    int hold_ticks_ = 0; ///< stopping, then this many ticks still
+    int suppressed_requests_ = 0;
 };
 
 /// 3-phase parallel `SimState::navigate_units()` helper (bit-exact to serial `Navigator::navigate`

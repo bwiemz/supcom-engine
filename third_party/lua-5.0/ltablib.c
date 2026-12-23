@@ -103,19 +103,19 @@ static int luaB_tinsert (lua_State *L) {
       setobj2t(luaH_setnum(L, h, pos), L->base + 1);
       return 0;
     }
-    if (h->array_n >= 0) {
-      pos = h->array_n + 1;
+    if (arraycount(h) >= 0) {
+      pos = arraycount(h) + 1;
     }
     else {
       int n = 0;
-      while (n < h->sizearray && !ttisnil(&h->array[n])) n++;
-      if (n == h->sizearray && h->lsizenode > 0) {
+      while (n < sizearray(h) && !ttisnil(&h->array[n])) n++;
+      if (n == sizearray(h) && h->lsizenode > 0) {
         while (!ttisnil(luaH_getnum(h, n + 1))) n++;
       }
       pos = n + 1;
     }
-    h->array_n = pos;
     setobj2t(luaH_setnum(L, h, pos), L->base + 1);
+    luaH_setcount(L, h, pos);
     return 0;
   }
   {

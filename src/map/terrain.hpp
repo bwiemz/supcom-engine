@@ -186,14 +186,15 @@ public:
         return blocking_[type];
     }
 
-    /// Packed 1x1 cell summary for fast map_caps() lookups when Heightmap::scale()
-    /// is an exact positive power of two (all standard FA maps: scale == 1/128).
+    /// What a 1x1 cell's corners say, for map_caps(): in raw heights where
+    /// Heightmap::scale() is an exact power of two (all standard FA maps: 1/128),
+    /// which makes comparing them exact. Worked out from the heights as asked for (a
+    /// table of them was 8 MB on a 20 km map, read only as footprint classes are made).
     struct CellCaps {
         u16 min_raw = 0;
         u16 max_raw = 0;
         u16 max_diff_raw = 0;
         u8 blocking = 0;
-        u8 pad = 0;
     };
 
     /// Exact f32 fallback when Heightmap::scale() is not an exact power of two.
@@ -204,19 +205,11 @@ public:
         u8 blocking = 0;
     };
 
-    /// True when the packed u16 1x1 LUT is bit-exact for this terrain's heightmap scale.
-    bool has_pow2_cell_lut() const { return pow2_scale_; }
-    /// Lazily-built 1x1 cell LUT (map_width() * map_height() entries), kept current across
-    /// flatten(), set_flattenings(), copy_deformations_from(), set_terrain_types(), and
-    /// set_blocking_types().
-    const std::vector<CellCaps>& cell_caps_lut() const {
-        if (!cell_lut_valid_) rebuild_cell_lut();
-        return cell_lut_;
-    }
-    const std::vector<CellCapsF32>& cell_caps_f32_lut() const {
-        if (!cell_lut_valid_) rebuild_cell_lut();
-        return cell_lut_f32_;
-    }
+    /// Whether CellCaps is exact for this terrain's heights; CellCapsF32 always is.
+    bool has_pow2_scale() const { return pow2_scale_; }
+    /// The cells [x0, x1) of row z, which must be on the map, into `out`.
+    void cell_caps_row(i32 x0, i32 x1, i32 z, CellCaps* out) const;
+    void cell_caps_row(i32 x0, i32 x1, i32 z, CellCapsF32* out) const;
 
     /// Changes whenever what a footprint stands on does (the heights, the terrain types or which
     /// block): unique in the process, so a search kept with it (PrepareMoveMemo) knows when to
@@ -233,11 +226,10 @@ private:
     void changed_everywhere() {
         stamp_ = next_stamp();
         changes_.forget_all(stamp_);
-        cell_lut_valid_ = false;
         water_ratio_valid_ = false;
     }
-    void rebuild_cell_lut() const;
-    void update_cell_lut_rect(i32 x0, i32 z0, i32 x1, i32 z1) const;
+    /// Whether the cell's terrain type lets nothing stand there.
+    bool cell_blocked(i32 x, i32 z) const;
 
     Heightmap heightmap_;
     std::vector<Flattening> flattenings_;
@@ -263,9 +255,6 @@ private:
     u64 stamp_ = next_stamp();
     RectChangeLog changes_{stamp_};
     bool pow2_scale_ = false;
-    mutable bool cell_lut_valid_ = false;
-    mutable std::vector<CellCaps> cell_lut_;
-    mutable std::vector<CellCapsF32> cell_lut_f32_;
     mutable bool water_ratio_valid_ = false;
     mutable u32 water_ratio_under_ = 0;
     mutable f32 water_ratio_cached_ = 0.0f;

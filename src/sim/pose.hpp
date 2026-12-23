@@ -211,9 +211,13 @@ struct PoseLocals {
     /// Bones whose entry in `local` is in model space, not relative to the
     /// parent bone.
     std::vector<u8> model_space;
+    bool any_model_space = false; ///< whether any is
     bool changed = false;
 
     bool valid(i32 bone) const { return bone >= 0 && static_cast<size_t>(bone) < local.size(); }
+    bool in_model_space(size_t bone) const {
+        return any_model_space && bone < model_space.size() && model_space[bone] != 0;
+    }
     void set(i32 bone, const BonePose& p) {
         if (!valid(bone)) return;
         local[static_cast<size_t>(bone)] = p;
@@ -225,6 +229,7 @@ struct PoseLocals {
         }
         model_space.resize(local.size(), 0);
         model_space[static_cast<size_t>(bone)] = 1;
+        any_model_space = true;
         set(bone, p);
     }
     void rotate(i32 bone, const Quaternion& q) {

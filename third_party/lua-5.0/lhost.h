@@ -226,6 +226,11 @@ LUA_API int lua_fork_thread_fast (lua_State *L, int nargs,
 LUA_API int lua_resume_thread_fast (lua_State *co, int *out_kind,
                                     int *out_ticks, void **out_waitable);
 
+/* The host is done with `co', and nothing else can reach it: give back its
+   stack and call records now, not at the collection that finds it dead. (It
+   stays a finished coroutine: closures keep the locals they share.) */
+LUA_API void lua_retirethread (lua_State *co);
+
 /* Fast category-table check: returns `(const void *)hvalue(o)` if `idx` is a
    table whose metatable equals the registered category metatable, else NULL. */
 LUA_API const void *lua_category_table_ptr (lua_State *L, int idx);

@@ -16,6 +16,7 @@ extern "C" {
 #include <lgc.h>
 #include <lhost.h>
 #include <llimits.h>
+#include <lslab.h>
 #include <lstate.h>
 #include <lstring.h>
 #include <ltable.h>
@@ -26,6 +27,12 @@ extern "C" {
 #include <vector>
 
 namespace {
+
+/// The slots of a table's array part.
+int array_size(const Table* t) {
+    // NOLINTNEXTLINE(bugprone-casting-through-void): lobject.h's macro, for C
+    return sizearray(t);
+}
 
 struct Lua {
     lua_State* L = lua_open();
@@ -150,8 +157,9 @@ TEST_CASE("A state that collects only when told never collects on its own", "[lu
     REQUIRE(lua.run(kGarbage).empty());
     const int one = lua.kb() - before;
     for (int i = 0; i < 4; ++i) REQUIRE(lua.run(kGarbage).empty());
-    // Lua would have collected each time its heap doubled
-    CHECK(lua.kb() - before >= 4 * one);
+    // Lua would have collected each time its heap doubled. (The first round made the strings
+    // too, which the others find made: a round after it adds some two thirds of `one`.)
+    CHECK(lua.kb() - before >= 3 * one);
     lua.collect(); // when told, it does
     CHECK(lua.kb() - before < one);
     // So too after a lazily swept collection
@@ -725,7 +733,7 @@ TEST_CASE("New C-API primitives: createtable, pushvec3, get_cobject, hostkeys, e
     // 1. lua_createtable: exact array sizing + pairs/getn parity + hash pre-sizing.
     lua_createtable(L, 5, 0);
     const auto* arr_tbl = static_cast<const Table*>(lua_topointer(L, -1));
-    CHECK(arr_tbl->sizearray == 5);
+    CHECK(array_size(arr_tbl) == 5);
     CHECK(arr_tbl->lsizenode == 0);
     for (int i = 1; i <= 5; ++i) {
         lua_pushnumber(L, i * 10);
@@ -743,7 +751,7 @@ TEST_CASE("New C-API primitives: createtable, pushvec3, get_cobject, hostkeys, e
 
     lua_createtable(L, 0, 3);
     const auto* hash_tbl = static_cast<const Table*>(lua_topointer(L, -1));
-    CHECK(hash_tbl->sizearray == 0);
+    CHECK(array_size(hash_tbl) == 0);
     CHECK(hash_tbl->lsizenode >= 2); // >= 4 slots: 3 keys fit with 0 rehashes
     const Node* orig_nodes = hash_tbl->node;
     for (const char* k : {"a", "b", "c"}) {
@@ -764,7 +772,7 @@ TEST_CASE("New C-API primitives: createtable, pushvec3, get_cobject, hostkeys, e
 
     lua_pushvec3(L, 3.0, 4.0, 12.0);
     const auto* vtbl = static_cast<const Table*>(lua_topointer(L, -1));
-    CHECK(vtbl->sizearray == 3);
+    CHECK(array_size(vtbl) == 3);
     CHECK(vtbl->lsizenode == 0);
     lua_setglobal(L, "v");
     REQUIRE(lua.run("assert(v[1] == 3 and v[2] == 4 and v[3] == 12 and v:len2() == 169)").empty());
@@ -1087,7 +1095,7 @@ TEST_CASE("Wave 5 Lua 5.0 VM, stdlib fast paths, and direct C helpers preserve e
     lua_pop(L, 1);
 }
 
-TEST_CASE("Coroutine pool recycles threads across GC cycles and drains cleanly on lua_close",
+TEST_CASE("A second wave of coroutines reuses the first's memory, and lua_close frees it all",
           "[lua_gc]") {
     lua_State* L = lua_open();
     luaopen_base(L);
@@ -1115,18 +1123,16 @@ TEST_CASE("Coroutine pool recycles threads across GC cycles and drains cleanly o
     REQUIRE(luaL_loadbuffer(L, script, std::string(script).size(), "co_pool") == 0);
     REQUIRE(lua_pcall(L, 0, 0, 0) == 0);
 
-    // Collect and sweep to populate and exercise the thread/stack/CI pools.
+    // Collect and sweep: the threads, stacks and call infos go back to the slab.
     lua_setgcthreshold(L, 0);
     while (lua_sweepstep(L, 500) == 0) {}
-    CHECK(G(L)->nthread_pool > 0);
-    CHECK(G(L)->nthread_pool <= THREAD_POOL_MAX);
-    CHECK(G(L)->nstack_pool > 0);
-    CHECK(G(L)->nci_pool > 0);
+    const size_t reserved = luaA_reserved(G(L)->slab);
 
-    // Reuse pooled coroutines in a second wave, then close mid-lazy-sweep to verify
-    // drain_thread_pools + exact nblocks accounting under lua_assert & ASan/LSan.
+    // A second wave takes no more pages; close in the middle of its sweep to verify the exact
+    // nblocks accounting under lua_assert & ASan/LSan.
     REQUIRE(luaL_loadbuffer(L, script, std::string(script).size(), "co_pool_reuse") == 0);
     REQUIRE(lua_pcall(L, 0, 0, 0) == 0);
+    CHECK(luaA_reserved(G(L)->slab) == reserved);
     lua_setgcthreshold(L, 0);
     (void)lua_sweepstep(L, 32);
     lua_close(L);
@@ -1557,7 +1563,7 @@ TEST_CASE(
     CHECK(ret_hooks >= 1);
 }
 
-TEST_CASE("Bounded intrusive small-object freelists and fused effect/projectile C helpers stay "
+TEST_CASE("Freed small objects' memory is reused, and fused effect/projectile C helpers stay "
           "leak-free",
           "[lua_gc]") {
     lua_State* L = lua_open();
@@ -1586,21 +1592,16 @@ TEST_CASE("Bounded intrusive small-object freelists and fused effect/projectile 
     lua_setgcthreshold(L, 0);
     while (lua_sweepstep(L, 1000) == 0) {}
 
-    CHECK(G(L)->ntable_pool > 0);
-    CHECK(G(L)->nnode2_pool > 0);
-    CHECK(G(L)->nnode4_pool > 0);
-    CHECK(G(L)->nvec3_pool > 0);
-    CHECK(G(L)->nlclosure0_pool > 0);
-    CHECK(G(L)->nlclosure1_pool > 0);
-    CHECK(G(L)->nupval_pool > 0);
+    const size_t reserved = luaA_reserved(G(L)->slab);
 
-    // Second wave exercises pop-from-freelist across all 7 pools.
+    // A second wave fits where the first was.
     REQUIRE(luaL_loadbuffer(L, churn, std::string(churn).size(), "pool_reuse") == 0);
     REQUIRE(lua_pcall(L, 0, 0, 0) == 0);
     for (int i = 0; i < 128; ++i) {
         lua_pushvec3(L, i, i, i);
         lua_pop(L, 1);
     }
+    CHECK(luaA_reserved(G(L)->slab) == reserved);
 
     // Fused IEffect ref push + destroy + projectile handle fast + string identity.
     const char* setup = R"(
@@ -1954,4 +1955,213 @@ TEST_CASE("OP_TFORLOOP switch-dispatch under LUA_MASKCOUNT hook terminates clean
     INFO(err);
     REQUIRE(err.empty());
     CHECK(hook_hits > 0);
+}
+
+TEST_CASE("Frozen tables that hold the same share it, and each stays its own to scripts",
+          "[lua_gc]") {
+    Lua lua;
+    lua_State* L = lua.L;
+    luaopen_math(L);
+    lua_settop(L, 0);
+    lua_setlazysweep(L, 1);
+    // Curves' points as blueprints have them, by name and by place; two tables that differ in one
+    // value; and one that holds another table, which is never shared.
+    REQUIRE(lua.run(R"(
+        bp = { points = {}, lists = {}, nests = {} }
+        for i = 1, 300 do
+            bp.points[i] = { x = 1, y = 2.5, name = 'point', on = true }
+            bp.lists[i] = { 'LAND', 'MOBILE', 3 }
+            bp.nests[i] = { sub = { 1, 2 } }
+        end
+        bp.odd = { x = 1, y = 2.25, name = 'point', on = true }
+    )")
+                .empty());
+    lua.collect();
+    lua.sweep_all(1000);
+    const int before = lua.kb();
+    lua.freeze("bp");
+    lua_sharefrozen(L);
+    CHECK(lua.kb() < before - 30);
+    const auto parts = [L](const char* list, int i) {
+        lua_getglobal(L, "bp");
+        lua_pushstring(L, list);
+        lua_gettable(L, -2);
+        lua_rawgeti(L, -1, i);
+        const auto* t = static_cast<const Table*>(lua_topointer(L, -1));
+        lua_pop(L, 3);
+        return t;
+    };
+    CHECK(parts("points", 1) != parts("points", 2)); // two tables still
+    CHECK(parts("points", 1)->node == parts("points", 2)->node);
+    CHECK(parts("lists", 1)->array == parts("lists", 300)->array);
+
+    REQUIRE(lua.run(R"(
+        assert(bp.points[1] ~= bp.points[2] and bp.odd.y == 2.25)
+        -- a write to one, whichever owns the parts, is seen in that one alone
+        for i = 1, 300, 50 do bp.points[i].x = i end
+        for i = 2, 300, 50 do bp.points[i].added = { i } end
+        for i = 3, 300, 50 do bp.points[i].name = nil end
+        for i = 1, 300, 50 do bp.lists[i][4] = 'NAVAL' end
+        for i = 2, 300, 50 do table.insert(bp.lists[i], 'AIR') end
+        for i = 3, 300, 50 do table.remove(bp.lists[i]) end
+        for i = 4, 300, 50 do table.setn(bp.lists[i], 2) end
+        for i = 5, 300, 50 do rawset(bp.lists[i], 1, 'SEA') end
+    )")
+                .empty());
+    const char* const check = R"(
+        for i = 1, 300 do
+            local p, k = bp.points[i], math.mod(i, 50)
+            assert(p.x == (k == 1 and i or 1) and p.y == 2.5 and p.on == true)
+            assert(k == 2 and p.added[1] == i or p.added == nil)
+            assert(p.name == (k ~= 3 and 'point' or nil))
+            local n = 0
+            for _ in pairs(p) do n = n + 1 end
+            assert(n == 4 + (k == 2 and 1 or 0) - (k == 3 and 1 or 0))
+            local l = bp.lists[i]
+            assert(l[1] == (k == 5 and 'SEA' or 'LAND') and l[2] == 'MOBILE')
+            assert(l[3] == (k ~= 3 and 3 or nil))
+            assert(l[4] == (k == 1 and 'NAVAL' or k == 2 and 'AIR' or nil))
+            if k == 4 then assert(table.getn(l) == 2) end
+            if k == 2 then assert(table.getn(l) == 4) end
+            assert(bp.nests[i].sub[2] == 2)
+        end
+    )";
+    CHECK(lua.run(check).empty());
+    // What was written lives through collections, with garbage to take its place
+    for (int i = 0; i < 3; ++i) {
+        REQUIRE(lua.run(kGarbage).empty());
+        lua.collect();
+        lua.sweep_all(5000);
+        CHECK(lua.run(check).empty());
+    }
+    // (Under ASan and LeakSanitizer, closing fails on parts freed twice or never)
+}
+
+TEST_CASE("What a frozen class or table takes on later lives, collection after collection",
+          "[lua_gc]") {
+    const bool parallel = GENERATE(false, true);
+    CAPTURE(parallel);
+    Lua lua;
+    lua_State* L = lua.L;
+    lua_setlazysweep(L, 1);
+    auto& pool = osc::WorkerPool::instance();
+    const bool was_enabled = pool.enabled();
+    if (parallel) {
+        pool.set_enabled(true);
+        lua_setparallelfor(
+            L,
+            [](void* pool_ud, size_t count, size_t grain, lua_ParallelTaskFn task, void* task_ctx) {
+                static_cast<osc::WorkerPool*>(pool_ud)->parallel_for(
+                    count, grain,
+                    [task, task_ctx](size_t lo, size_t hi) { task(task_ctx, lo, hi); });
+            },
+            &pool, 4);
+    }
+    // Class tables that hold closures over locals: frozen roots, whose unfrozen holdings the
+    // collector keeps a list of.
+    REQUIRE(lua.run(R"(
+        classes = {}
+        for i = 1, 200 do
+            local count = { i }
+            classes[i] = { Get = function() return count end, tag = 'c' }
+        end
+    )")
+                .empty());
+    lua.freeze("classes");
+    lua_sharefrozen(L);
+    const auto churn = [&] {
+        REQUIRE(lua.run(kGarbage).empty());
+        lua.collect();
+        lua.sweep_all(5000);
+    };
+    churn();
+    churn();
+    const std::string got = lua.run(R"(
+        for i = 1, 200 do assert(classes[i].Get()[1] == i) end
+        classes[7].late = { 'late' }                      -- into a root on the list
+        classes[8].Get = function() return { 'new' } end  -- in place of what is on it
+        classes[201] = { fresh = { 1 } }                  -- into one that held only frozen tables
+        classes[9].Get()[1] = { 'deep' }                  -- under a closure
+    )");
+    INFO(got);
+    REQUIRE(got.empty());
+    for (int i = 0; i < 3; ++i) {
+        churn();
+        const std::string err = lua.run(R"(
+            assert(classes[7].late[1] == 'late' and classes[7].Get()[1] == 7)
+            assert(classes[8].Get()[1] == 'new')
+            assert(classes[201].fresh[1] == 1)
+            assert(classes[9].Get()[1][1] == 'deep')
+            for i = 10, 200 do assert(classes[i].Get()[1] == i) end
+        )");
+        INFO(err);
+        REQUIRE(err.empty());
+    }
+    // Let go of again, it goes: the list is not what keeps it
+    REQUIRE(lua.run(R"(
+        weak = setmetatable({}, { __mode = 'v' })
+        weak[1] = classes[7].late
+        classes[7].late = nil
+        weak[2] = classes[8].Get
+        classes[8].Get = nil
+    )")
+                .empty());
+    churn();
+    churn();
+    CHECK(lua.run("assert(weak[1] == nil and weak[2] == nil)").empty());
+    pool.set_enabled(was_enabled);
+}
+
+TEST_CASE("Closing a state frees it all, though its coroutines' locals still have to be linked",
+          "[lua_gc]") {
+    // Each coroutine left waiting closes its open upvalues as it is freed, which links them with
+    // the collectable objects: thousands of them, amid the sweep of all there is, whatever number
+    // of chains that has by then. (ASan and LeakSanitizer see what goes wrong.)
+    const int tables = GENERATE(0, 5000, 12000, 20000);
+    CAPTURE(tables);
+    Lua lua;
+    lua_setmanualgc(lua.L, 1);
+    const std::string err = lua.run(R"(
+        waiting, kept = {}, {}
+        for i = 1, 2500 do
+            local co = coroutine.create(function()
+                local a, b, c, d = { i }, { i }, { i }, { i }
+                kept[i] = function() return a, b, c, d end
+                coroutine.yield()
+            end)
+            coroutine.resume(co)
+            waiting[i] = co
+        end
+        for i = 1, )" + std::to_string(tables) +
+                                    R"( do kept[-i] = { i } end
+    )");
+    INFO(err);
+    REQUIRE(err.empty());
+    if (tables % 2000 == 0) lua.collect(); // some with every object on a chain, some not
+}
+
+TEST_CASE("A frozen class's metatable made weak later on makes it weak", "[lua_gc]") {
+    Lua lua;
+    REQUIRE(lua.run(R"(
+        meta = { __index = { shared = 1 } }
+        roots = {}
+        for i = 1, 50 do
+            local own = { i }
+            roots[i] = setmetatable({ Get = function() return own end }, meta)
+        end
+    )")
+                .empty());
+    lua_getglobal(lua.L, "roots");
+    lua_freeze_static_tree(lua.L, -1);
+    lua_rawgeti(lua.L, -1, 1);
+    REQUIRE(lua_isfrozen(lua.L, -1) == 1);
+    lua_getmetatable(lua.L, -1);
+    REQUIRE(lua_isfrozen(lua.L, -1) == 1);
+    lua_pop(lua.L, 3);
+    lua.collect();
+    lua.collect();
+    REQUIRE(lua.run("for i = 1, 50 do assert(roots[i].Get()[1] == i) end").empty());
+    REQUIRE(lua.run("meta.__mode = 'v'").empty());
+    lua.collect();
+    CHECK(lua.run("for i = 1, 50 do assert(roots[i].Get == nil) end").empty());
 }

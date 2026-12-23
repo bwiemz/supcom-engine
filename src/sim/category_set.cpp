@@ -116,4 +116,28 @@ u32 CategoryIds::count() noexcept {
     return registry().count.load(std::memory_order_acquire);
 }
 
+void CategoryBits::share() {
+    if (!words_) return;
+    static std::mutex mutex;
+    static std::unordered_multimap<u64, std::weak_ptr<Words>> seen;
+    u64 hash = words_->size();
+    for (const u64 w : *words_) hash = (hash ^ w) * 0x9E3779B97F4A7C15ull;
+    const std::lock_guard lock(mutex);
+    const auto [first, last] = seen.equal_range(hash);
+    for (auto it = first; it != last;) {
+        const std::shared_ptr<Words> other = it->second.lock();
+        if (!other) {
+            it = seen.erase(it);
+            continue;
+        }
+        // (An owner on its own may have changed it since.)
+        if (*other == *words_) {
+            words_ = other;
+            return;
+        }
+        ++it;
+    }
+    seen.emplace(hash, words_);
+}
+
 } // namespace osc::sim

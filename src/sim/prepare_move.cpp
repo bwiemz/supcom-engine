@@ -5,6 +5,7 @@
 #include "sim/unit_blocking.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <limits>
@@ -243,6 +244,46 @@ bool prepare_move(const Unit& unit, const map::Terrain& map, const OccupancyGrid
     std::vector<Vector3> local;
     return search_prepare_move(unit, map, grid, bounds, fp, on_water, dest, step, exclude, tests,
                                nullptr, nullptr, local);
+}
+
+std::optional<bool> PrepareMoveCache::answer(const Unit& unit, const map::Terrain& map,
+                                             const OccupancyGrid& grid, const OccupancyRect& bounds,
+                                             Vector3& dest) {
+    if (hashes_.empty() || std::isnan(dest.x) || std::isnan(dest.z)) return std::nullopt;
+    const blueprints::Footprint fp = move_footprint(unit, map, dest);
+    const i32 side = std::max<i32>(std::max(fp.size_x, fp.size_z), 1);
+    const Key key{dest.x, dest.z, fp, unit.layer() == "Water", bounds, side * 2};
+    const u64 h = hash_key(key);
+    const size_t base = (static_cast<size_t>(h) & (num_sets_ - 1)) * kWays;
+    for (size_t slot = base; slot < base + kWays; ++slot) {
+        if (hashes_[slot] != h || !(entries_[slot].key == key)) continue;
+        Entry& e = entries_[slot];
+        // Threads that ask the same bring its stamps forward alike, whoever is first.
+        const std::atomic_ref<u64> terrain_stamp(e.terrain_stamp);
+        const std::atomic_ref<u64> grid_stamp(e.grid_stamp);
+        const u64 map_then = terrain_stamp.load(std::memory_order_relaxed);
+        const u64 grid_then = grid_stamp.load(std::memory_order_relaxed);
+        if (map_then > map.stamp() || grid_then > grid.stamp()) return std::nullopt;
+        if (map_then != map.stamp()) {
+            if (!map.unchanged_since(map_then, e.read.x0, e.read.z0, e.read.x1, e.read.z1)) {
+                return std::nullopt;
+            }
+            terrain_stamp.store(map.stamp(), std::memory_order_relaxed);
+        }
+        if (grid_then != grid.stamp()) {
+            if (!grid.unchanged_since(grid_then, e.read, grids_read(fp))) return std::nullopt;
+            grid_stamp.store(grid.stamp(), std::memory_order_relaxed);
+        }
+        const std::atomic_ref<u64> last_use(e.last_use);
+        if (last_use.load(std::memory_order_relaxed) != clock_) {
+            last_use.store(clock_, std::memory_order_relaxed);
+        }
+        if (e.fits) return true;
+        if (e.found.empty()) return false;
+        take_nearest(unit, e.found, dest);
+        return true;
+    }
+    return std::nullopt;
 }
 
 bool prepare_move(const Unit& unit, const map::Terrain& map, const OccupancyGrid& grid,

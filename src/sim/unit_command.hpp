@@ -157,11 +157,36 @@ enum class DockPhase : u8 {
 };
 
 struct UnitCommand {
+    // What every tick reads of a unit's first order comes first, together
+    // (StableQueue::prefetch_front).
     CommandType type = CommandType::Stop;
+    /// Unit::begin_order has run for it: the order has started (a patrol's
+    /// leg, until it goes round). Runtime state.
+    bool begun = false;
+    bool end_walk = false;
+    /// An order a patrol broke off for, ahead of it (Moho's patrol task
+    /// handing its unit to a refuel, attack, reclaim or repair task). A
+    /// refuel gives up, rather than waits, when there is no room, and ends
+    /// without waiting for others. Runtime state.
+    bool from_patrol = false;
+    /// An Attack a guard broke off for, ahead of it (Moho's guard task
+    /// pushing its attack task, SetEnemy). Runtime state.
+    bool from_guard = false;
+    /// A guard back from a fight, going home before it looks about again
+    /// (Moho's guard task in its Starting state). Runtime state.
+    bool guard_returning = false;
+    u32 command_id = 0; // unique ID for IsCommandsActive tracking
+    /// A patrol's or guard's ticks to wait before it next looks about
+    /// (Moho's patrol and guard tasks run every 6 ticks), or a patrol's
+    /// break-off's before it starts. Runtime state.
+    i32 patrol_scan = 0;
+    /// A patrol leg's task runs, and whether it has set out (Moho's
+    /// CUnitPatrolTask mTickCounter and mMoving). Runtime state.
+    i32 patrol_runs = 0;
+    bool patrol_moving = false;
     Vector3 target_pos;
     EntityId target_id{};       // entity ID for Attack/Guard
     std::string blueprint_id;   // for Build commands (empty for non-build)
-    u32 command_id = 0;         // unique ID for IsCommandsActive tracking
     /// Moho's mIndex: the id of the queued order this one goes in before;
     /// with its top byte 0xFF, to the back.
     u32 insert_before = 0xFFFFFFFFu;
@@ -282,7 +307,6 @@ struct UnitCommand {
     f32 rebuild_bonus = 0;
     EntityId clearing_prop_id{};
     bool clearing_approached = false;
-    bool end_walk = false;
     /// A launch order's target is within its weapon's range band this tick:
     /// only then does the weapon take it, as Moho's fire-at task hands the
     /// weapon its target (runtime state).
@@ -322,15 +346,6 @@ struct UnitCommand {
     /// between checks of a docked unit's tank).
     DockPhase dock_phase = DockPhase::Reserve;
     i32 dock_wait = 0;
-    /// An order a patrol broke off for, ahead of it (Moho's patrol task
-    /// handing its unit to a refuel, attack, reclaim or repair task). A
-    /// refuel gives up, rather than waits, when there is no room, and ends
-    /// without waiting for others. Runtime state.
-    bool from_patrol = false;
-    /// A patrol's or guard's ticks to wait before it next looks about
-    /// (Moho's patrol and guard tasks run every 6 ticks), or a patrol's
-    /// break-off's before it starts. Runtime state.
-    i32 patrol_scan = 0;
     /// A guard's ticks until the task it hands its unit first runs; -1 while
     /// it hands none. Runtime state.
     i32 handout_wait = -1;
@@ -347,19 +362,6 @@ struct UnitCommand {
     /// Where the unit stood as its patrol leg began (Moho's patrol task
     /// builds its search box then). Runtime state.
     Vector3 patrol_from;
-    /// A patrol leg's task runs, and whether it has set out (Moho's
-    /// CUnitPatrolTask mTickCounter and mMoving). Runtime state.
-    i32 patrol_runs = 0;
-    bool patrol_moving = false;
-    /// Unit::begin_order has run for it: the order has started (a patrol's
-    /// leg, until it goes round). Runtime state.
-    bool begun = false;
-    /// An Attack a guard broke off for, ahead of it (Moho's guard task
-    /// pushing its attack task, SetEnemy). Runtime state.
-    bool from_guard = false;
-    /// A guard back from a fight, going home before it looks about again
-    /// (Moho's guard task in its Starting state). Runtime state.
-    bool guard_returning = false;
     /// A guard's or patrol's break-off Attack has come within weapon range
     /// of its target (Moho's attacker has its desired target then): from
     /// now on it ends once the unit is GuardReturnRadius from its anchor.

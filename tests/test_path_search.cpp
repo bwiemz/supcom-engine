@@ -902,6 +902,80 @@ TEST_CASE("CrossArmyPathSpeculator matches forced-serial bit-for-bit across hits
     }
 }
 
+TEST_CASE("CrossArmyPathSpeculator runs ahead over a map still being rebuilt, chaining an army's "
+          "searches, and matches forced-serial",
+          "[path_search]") {
+    using osc::sim::path::CrossArmyPathSpeculator;
+
+    // A map with every cluster built, then one wall changed: its clusters are dirty again, and
+    // no background work comes round, so the map is never done.
+    const auto build_world = [] {
+        World w;
+        w.grid.fill(oc::kLand, {110, 0, 112, 120}, true);
+        w.make_tables();
+        while (!w.tables->done()) w.tables->update_background(100000, nullptr);
+        w.grid.fill(oc::kLand, {150, 90, 152, 170}, true);
+        w.tables->dirty({150, 90, 152, 170});
+        return w;
+    };
+    World w_spec = build_world();
+    World w_ser = build_world();
+    REQUIRE(!w_spec.tables->done());
+
+    // Army 0's two short searches stay clear of the dirty clusters; army 1's crosses them.
+    const std::array<std::pair<Cell, Cell>, 3> routes = {{
+        {{12, 12}, {60, 70}},
+        {{20, 40}, {80, 20}},
+        {{120, 130}, {200, 130}},
+    }};
+    std::array<PathFinder, 3> f_spec;
+    std::array<PathFinder, 3> f_ser;
+    std::array<PathQueue, 2> q_spec;
+    std::array<PathQueue, 2> q_ser;
+    for (size_t i = 0; i < routes.size(); ++i) {
+        w_spec.aim(f_spec[i], 0, routes[i].first, routes[i].second);
+        w_ser.aim(f_ser[i], 0, routes[i].first, routes[i].second);
+        q_spec[i / 2].queue(f_spec[i]);
+        q_ser[i / 2].queue(f_ser[i]);
+    }
+
+    CrossArmyPathSpeculator spec;
+    // Small budgets, so searches also stop and go on across ticks.
+    for (int tick = 0; tick < 200; ++tick) {
+        constexpr i32 kBudget = 60;
+        const std::array<CrossArmyPathSpeculator::Request, 2> req = {{
+            {&q_spec[0], kBudget},
+            {&q_spec[1], kBudget},
+        }};
+        spec.speculate(*w_spec.tables, w_spec.grid, req, &osc::WorkerPool::instance());
+        for (size_t a = 0; a < 2; ++a) {
+            i32 b_spec = kBudget;
+            i32 b_ser = kBudget;
+            spec.commit_or_work(a, q_spec[a], *w_spec.tables, w_spec.grid, b_spec,
+                                &osc::WorkerPool::instance());
+            q_ser[a].work(*w_ser.tables, b_ser, nullptr);
+            INFO("tick " << tick << " army " << a);
+            REQUIRE(b_spec == b_ser);
+            osc::sim::Fnv h_spec;
+            osc::sim::Fnv h_ser;
+            q_spec[a].fingerprint(h_spec);
+            q_ser[a].fingerprint(h_ser);
+            w_spec.tables->fingerprint(h_spec);
+            w_ser.tables->fingerprint(h_ser);
+            REQUIRE(h_spec.h == h_ser.h);
+            REQUIRE(q_spec[a].expansions_done() == q_ser[a].expansions_done());
+        }
+    }
+    CHECK(spec.hits() > 0);
+    CHECK(spec.misses() == 0);
+    for (size_t i = 0; i < routes.size(); ++i) {
+        INFO("route " << i);
+        REQUIRE(f_spec[i].has_result());
+        REQUIRE(f_ser[i].has_result());
+        CHECK(f_spec[i].path() == f_ser[i].path());
+    }
+}
+
 TEST_CASE("Separable 1D TerrainCapsCache::fill_rect and footprint_fits_at match map_caps across "
           "non-multiple-of-64 widths and wide footprints",
           "[path_search]") {

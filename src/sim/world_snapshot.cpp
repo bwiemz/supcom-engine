@@ -720,7 +720,7 @@ void capture_sight(const SimState& sim, i32 army, SightMap& out) {
         cell = own.cell_size();
         width = own.width();
         height = own.height();
-        seen.assign(own.cells().size(), 0);
+        seen.assign(static_cast<size_t>(width) * height, 0);
         for (u32 a = 0; a < grids->armies(); ++a) {
             if ((sharers >> a & 1u) == 0) continue;
             const std::vector<i8>& cells = grids->grid(a, layer).cells();

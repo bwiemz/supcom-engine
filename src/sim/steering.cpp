@@ -2273,9 +2273,6 @@ void steer_units(SimState& sim, std::span<Unit* const> units) {
             if (job_count >= 16) {
                 PROFILE_ZONE("Steer::par_prepass");
                 use_pre = true;
-                if (const map::Terrain* t = sim.terrain()) {
-                    (void)t->cell_caps_lut();
-                }
                 // Dense lookup from unit Moho serial (`moho() & 0xFFFFFu`) to position in `units`
                 // so parallel narrowphase can predict the +1 advance_motion_node() shift of
                 // earlier same-army neighbors (whose spline_epoch/steer_epoch will bump by +1).

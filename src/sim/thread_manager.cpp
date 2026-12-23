@@ -55,7 +55,7 @@ inline void push_thread_mt_key(lua_State* L) {
     push_key(L, LuaKey::ThreadMt);
 }
 inline void new_thread_wrapper_table(lua_State* L) {
-    lua_createtable(L, 0, 2);
+    lua_newtable(L);
 }
 
 constexpr i32 encode_pending_slot(size_t idx) {
@@ -757,6 +757,10 @@ void ThreadManager::cleanup_dead_threads() {
             clear_ref_slot(t.lua_ref);
             luaL_unref(L_, LUA_REGISTRYINDEX, t.lua_ref);
             t.lua_ref = -2; // LUA_NOREF — prevent double-unref
+            // Nothing can reach the coroutine now (scripts hold its handle, not it), but the
+            // next collection may be 70 ticks off, and a thousand units' first scripts leave
+            // four thousand of them.
+            lua_retirethread(t.coroutine);
         }
     }
     size_t write = 0;

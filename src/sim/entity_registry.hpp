@@ -1,6 +1,8 @@
 #pragma once
 
+#include "core/open_table.hpp"
 #include "core/types.hpp"
+#include "core/prefetch.hpp"
 #include "sim/collision_cells.hpp"
 #include "sim/entity_id.hpp"
 #include "sim/fnv.hpp"
@@ -138,6 +140,8 @@ public:
     const std::vector<EntityId>& orders() const { return orders_; }
     Unit* orders_unit(size_t at) const;
     void wake_orders(Unit& unit);
+    /// Ask for what the orders stage reads of the units after the one at `at`, before it is run.
+    void prefetch_orders(size_t at) const noexcept;
     void set_orders_running(const Unit* unit) { orders_running_ = unit; }
     void compact_orders();
 
@@ -394,6 +398,8 @@ public:
     /// Called by Entity::set_collision_shape.
     void notify_collision_shape_changed(Entity& entity);
 
+    static void prefetch_unit_state(const Entity* unit) noexcept;
+
     /// Iterate all entities in id order: the same order on every platform,
     /// as lockstep needs (a hash map's order is the standard library's).
     /// Entities created during one are visited by the next;
@@ -435,9 +441,21 @@ public:
     template <typename F> void for_each_unit(F&& fn) const {
         const Walking guard(walking_);
         const size_t n = unit_order_.size();
-        for (size_t i = 0; i < n; ++i)
+        for (size_t i = 0; i < n; ++i) {
+            if (i + kPassAhead < n) prefetch_unit_state(unit_order_[i + kPassAhead].entity);
             if (Entity* e = unit_order_[i].entity) fn(*e);
+        }
     }
+
+    /// for_each_unit's places, and one's unit (none once it is gone): for a pass that shares its
+    /// walk between threads. Only while nothing is created or destroyed.
+    size_t unit_places() const noexcept { return unit_order_.size(); }
+    Entity* unit_in_place(size_t place) const noexcept { return unit_order_[place].entity; }
+
+    /// So many entities ahead a pass asks for the next (osc::prefetch): short steps, so several.
+    static constexpr size_t kPassAhead = 8;
+    /// Ask for what finds an entity by its id, ahead of finding it.
+    void prefetch_find(EntityId id) const noexcept { entities_.prefetch(id); }
 
     /// Iterate non-prop entities alone (units, projectiles, shields, beams, script entities),
     /// skipping stationary map props during per-tick snapshot capture.
@@ -653,12 +671,8 @@ private:
 
         void insert(const void* p) {
             if (!p) return;
-            if (slots_.empty() || (used_ + 1) * 2 > slots_.size()) {
-                const size_t next_cap =
-                    slots_.empty()
-                        ? 64
-                        : ((count_ + 1) * 4 <= slots_.size() ? slots_.size() : slots_.size() * 2);
-                rehash(next_cap);
+            if (open_table_full(used_, slots_.size())) {
+                rehash(open_table_slots(count_, 64));
             }
             const void* tomb = tombstone();
             const size_t mask = slots_.size() - 1;
@@ -889,6 +903,9 @@ private:
             }
         }
         bool contains(EntityId id) const { return find(id) != nullptr; }
+        void prefetch(EntityId id) const noexcept {
+            if (!slots_.empty()) osc::prefetch(&slots_[home(id.key())]);
+        }
         void insert(EntityId id, EntityPtr entity);
         EntityPtr take(EntityId id);
         void clear();
@@ -925,8 +942,7 @@ private:
     /// A removed entity leaves a null slot until compact(), so a walk in
     /// progress keeps its place.
     struct Slot {
-        EntityId id{};
-        Entity* entity;
+        Entity* entity = nullptr;
         /// Its entity's place in the making order (Entity::registry_seq),
         /// kept by the null slot it leaves: it rises along the list.
         u64 seq = 0;

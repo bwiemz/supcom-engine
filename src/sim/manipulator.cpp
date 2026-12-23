@@ -636,7 +636,7 @@ Quaternion bone_model_rotation(const PoseLocals& pose, const BoneData& bd, i32 b
     Quaternion q = pose.local[static_cast<size_t>(bone)].rotation;
     for (i32 b = bone;;) {
         const auto i = static_cast<size_t>(b);
-        if (i < pose.model_space.size() && pose.model_space[i]) {
+        if (pose.in_model_space(i)) {
             break;
         }
         const i32 parent = bd.bones[i].parent_index;
@@ -941,7 +941,7 @@ Quaternion composite_turn(const Unit& unit, const PoseLocals* pose, i32 bone) {
     const auto i = static_cast<size_t>(bone);
     const BoneInfo& info = unit.bone_data()->bones[i];
     const i32 parent = info.parent_index;
-    const bool model = pose && i < pose->model_space.size() && pose->model_space[i] != 0;
+    const bool model = pose && pose->in_model_space(i);
     const Quaternion up = model || parent < 0 || static_cast<size_t>(parent) >= i
                               ? unit.pending_orientation()
                               : composite_turn(unit, pose, parent);
@@ -1085,11 +1085,21 @@ Vector3 AimManipulator::aim_direction(const Unit& unit) const {
 
 void AimManipulator::note_pose() {
     if (const Unit* unit = owner_) {
-        const BonePose muzzle = unit->bone_world_transform(
-            muzzle_bone_ >= 0 ? muzzle_bone_ : (pitch_bone_ >= 0 ? pitch_bone_ : yaw_bone_));
-        aim_from_ = muzzle.position;
-        aim_forward_ = forward_moho(muzzle.rotation);
+        if (!noted_ahead_ || !unit->arms_noted()) look_ahead(*unit);
+        aim_from_ = ahead_from_;
+        aim_forward_ = ahead_forward_;
     }
+}
+
+void AimManipulator::look_ahead(const Unit& unit) {
+    const BonePose muzzle = unit.bone_world_transform(reference_bone());
+    ahead_from_ = muzzle.position;
+    ahead_forward_ = forward_moho(muzzle.rotation);
+}
+
+void AimManipulator::note_ahead() {
+    noted_ahead_ = has_target_ && !builder_arm_ && owner_ && reference_bone() >= 0;
+    if (noted_ahead_) look_ahead(*owner_);
 }
 
 void AimManipulator::track_build_aim(PoseLocals& pose) {

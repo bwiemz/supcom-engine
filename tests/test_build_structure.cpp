@@ -97,7 +97,7 @@ struct World {
         lua_setglobal(L, name);
     }
 
-    const std::deque<osc::sim::UnitCommand>& order(const std::string& args) {
+    const osc::StableQueue<osc::sim::UnitCommand>& order(const std::string& args) {
         const auto r =
             lua.do_string("moho.aibrain_methods.BuildStructure(brain, engineer, " + args + ")");
         INFO(args);

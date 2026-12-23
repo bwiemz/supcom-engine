@@ -1,5 +1,6 @@
 #include "sim/navigator.hpp"
 #include "core/dmath.hpp"
+#include "core/prefetch.hpp"
 #include "core/worker_pool.hpp"
 #include "sim/air_combat.hpp"
 #include "sim/army_brain.hpp"
@@ -38,7 +39,7 @@ void Navigator::set_goal(const Vector3& pos, const map::Pathfinder* pathfinder,
         moho_layer_ = layer;
         moho_draft_ = draft;
         moho_amphibious_ = amphibious;
-        if (!same) status_ = Status::WaitingForPath;
+        if (!same) set_status(Status::WaitingForPath);
         return;
     }
     reset_moho();
@@ -58,7 +59,7 @@ void Navigator::set_goal_grid(const Vector3& pos, const map::Pathfinder* pathfin
     // Air units skip pathfinding — straight line
     if (layer == "Air" || !pathfinder) {
         waypoints_.push_back(pos);
-        status_ = Status::Moving;
+        set_status(Status::Moving);
         return;
     }
 
@@ -70,7 +71,7 @@ void Navigator::set_goal_grid(const Vector3& pos, const map::Pathfinder* pathfin
     if (has_failed_request_ && near(pos, failed_goal_) &&
         near(current_pos, failed_from_) &&
         ++suppressed_requests_ < FAILED_PATH_RETRY_CALLS) {
-        status_ = Status::Idle;
+        set_status(Status::Idle);
         return;
     }
     has_failed_request_ = false;
@@ -88,7 +89,7 @@ void Navigator::set_goal_grid(const Vector3& pos, const map::Pathfinder* pathfin
         // re-requests the path next tick because is_moving() is false. (Going
         // Idle here made Move orders pop as if arrived and spun Patrol forever.)
         spdlog::trace("Navigator: pathfinding throttled, will retry next tick");
-        status_ = Status::WaitingForPath;
+        set_status(Status::WaitingForPath);
         return;
     } else {
         // Nowhere reachable to go (enclosed, or no passable cell near the
@@ -98,11 +99,11 @@ void Navigator::set_goal_grid(const Vector3& pos, const map::Pathfinder* pathfin
         has_failed_request_ = true;
         failed_goal_ = pos;
         failed_from_ = current_pos;
-        status_ = Status::Idle;
+        set_status(Status::Idle);
         return;
     }
 
-    status_ = Status::Moving;
+    set_status(Status::Moving);
 }
 
 void Navigator::set_goal(const Vector3& pos) {
@@ -115,7 +116,7 @@ void Navigator::set_goal(const Vector3& pos) {
     best_dist_ = 1e30f;
     stalled_ = 0;
     waypoints_.push_back(pos);
-    status_ = Status::Moving;
+    set_status(Status::Moving);
 }
 
 void Navigator::set_air_target(const Vector3& at) {
@@ -128,7 +129,7 @@ void Navigator::abort_move(bool keep_spline) {
     ended_ = false;
     air_hold_set_ = false;
     reset_moho(keep_spline);
-    status_ = Status::Idle;
+    set_status(Status::Idle);
     waypoints_.clear();
     waypoint_index_ = 0;
     reset_steering();
@@ -275,10 +276,44 @@ void Navigator::set_speed_through_goal(bool b) {
     }
 }
 
+Navigator::NavTurn Navigator::nav_turn(const Unit& unit, const PathTables& tables,
+                                       const map::Terrain& map, PrepareMoveCache& cache) const {
+    if (!moho_pending_ && !moho_active_) return NavTurn::None;
+    // One that may stop flips busy() or takes back its meetings, which others see.
+    if (!busy() || !sim_->get_army(unit.army())) return NavTurn::InTurn;
+    const blueprints::Footprint& fp = unit.footprint();
+    if (TerrainCapsCache::cacheable(fp) && !tables.caps_cache().find_entry(fp, map)) {
+        return NavTurn::InTurn; // to be prewarmed
+    }
+    if (moho_pending_) {
+        // An order asks for its goal again each tick it is on: the move it is on already, unless
+        // the place it settled on has changed (navigate()'s `same`).
+        const i32 cls = unit.footprint_class();
+        if (!moho_active_ || moho_regoal_ || cls < 0 || static_cast<size_t>(cls) >= tables.size()) {
+            return NavTurn::InTurn;
+        }
+        OccupancyRect at = moho_square_;
+        if (!moho_square_set_) {
+            Vector3 dest = goal_;
+            if (!cache.answer(unit, map, sim_->occupancy(), sim_->move_bounds(unit.army()), dest)) {
+                return NavTurn::InTurn;
+            }
+            const OccupancyRect cell = footprint_rect(fp, dest.x, dest.z);
+            at = {cell.x0, cell.z0, cell.x0 + 1, cell.z0 + 1};
+        }
+        if (!(moho_.goal().outer == at)) return NavTurn::InTurn;
+    }
+    const Vector3& pos = unit.position();
+    return moho_.may_stop(pos.x, pos.z, moved_since_navigate(pos), unit.immobile())
+               ? NavTurn::InTurn
+               : NavTurn::Apart;
+}
+
 Navigator::ParallelNavResult Navigator::navigate_moho_deferred(Unit& unit, ArmyBrain& army,
                                                                const PathTables& tables,
                                                                const map::Terrain& map) {
     using State = path::PathNavigator::State;
+    moho_pending_ = false; // at most its goal again (nav_turn())
     const Vector3 pos = unit.position();
     const bool moved = pos.x != last_pos_.x || pos.y != last_pos_.y || pos.z != last_pos_.z;
     last_pos_ = pos;
@@ -328,6 +363,7 @@ Navigator::ParallelNavResult Navigator::navigate_moho_deferred(Unit& unit, ArmyB
                                                      : !first && moho_.last_node_index() < 0;
     }
     res.has_path = st == State::HasPath;
+    res.new_status = status_ != (res.has_path ? Status::Moving : Status::WaitingForPath);
     return res;
 }
 
@@ -482,7 +518,7 @@ void Navigator::navigate(Unit& unit, PrepareMoveCache* cache) {
         through_target_ = moho_.cell_in_goal(target) ? speed_through_goal_
                                                      : !first && moho_.last_node_index() < 0;
     }
-    status_ = st == State::HasPath ? Status::Moving : Status::WaitingForPath;
+    set_status(st == State::HasPath ? Status::Moving : Status::WaitingForPath);
 }
 
 void navigate_units_parallel(SimState& sim, const std::vector<EntityId>& ids,
@@ -503,17 +539,18 @@ void navigate_units_parallel(SimState& sim, const std::vector<EntityId>& ids,
 
 void navigate_units_parallel(SimState& sim, std::span<Unit* const> units, PrepareMoveCache& cache,
                              WorkerPool* pool) {
-    // Runs this short still go parallel: the pre-scan below keeps every unit that may stop out of
+    // Runs this short still go parallel: the survey below keeps every unit that may stop out of
     // them, so the runs stay long and each parallel_for carries enough work.
     constexpr size_t kParallelThreshold = 16;
     constexpr size_t kGrain = 8;
+    constexpr size_t kSurveyGrain = 16;
 
     PathTables* tables = sim.path_tables();
     const map::Terrain* map = sim.terrain();
 
     const auto eligible = [](const Unit* unit) {
-        return unit && !unit->destroyed() && !unit->is_dying() && !unit->is_being_built() &&
-               !unit->is_air_unit() && !unit->transport_id();
+        return unit && unit->in_registry() && !unit->destroyed() && !unit->is_dying() &&
+               !unit->is_being_built() && !unit->is_air_unit() && !unit->transport_id();
     };
 
     const bool can_parallel = pool && pool->workers() > 0 && tables && map && !sim.steer_log() &&
@@ -527,69 +564,78 @@ void navigate_units_parallel(SimState& sim, std::span<Unit* const> units, Prepar
     }
 
     tables->sync_caps(pool);
-    tables->prepare_parallel_terrain();
+
+    // First, all of them as they stand: whose step is their own, and whose others may see (or
+    // wants the sim to itself: a new goal, a stop, a footprint not met yet). Those go in turn, and
+    // the runs between them in parallel. Whether it moved is read here exactly as
+    // navigate_moho_deferred() will read it (nothing between moves it).
+    using NavTurn = Navigator::NavTurn;
+    thread_local std::vector<NavTurn> turns;
+    turns.resize(units.size());
+    NavTurn* const turn_of = turns.data();
+    const u64 grid_stamp = sim.occupancy().stamp();
+    const u64 map_stamp = map->stamp();
+    pool->parallel_for(units.size(), kSurveyGrain, [&](size_t lo, size_t hi) {
+        for (size_t k = lo; k < hi; ++k) {
+            if (k + 4 < hi && units[k + 4]) {
+                units[k + 4]->prefetch_state();
+                osc::prefetch(&units[k + 4]->navigator());
+            }
+            turn_of[k] = eligible(units[k])
+                             ? units[k]->navigator().nav_turn(*units[k], *tables, *map, cache)
+                             : NavTurn::None;
+        }
+    });
 
     struct Item {
         Unit* unit = nullptr;
-        ArmyBrain* army = nullptr;
-        bool serial_barrier = false;
+        bool in_turn = false;
     };
     thread_local std::vector<Item> items;
     thread_local std::vector<Navigator::ParallelNavResult> results;
     items.clear();
     items.reserve(units.size());
-
-    for (Unit* unit : units) {
-        if (!eligible(unit)) continue;
-        Navigator& nav = unit->navigator();
-        if (!nav.moho_pending() && !nav.moho_active()) continue;
-        ArmyBrain* army = sim.get_army(unit->army());
-        const Vector3& pos = unit->position();
-        // Treat pending goal transitions, non-busy units, or units that may stop (flipping
-        // busy() or calling steer_stop/check_moho) as serial barriers so zero mutations occur
-        // before earlier barriers and parallel runs are 100% independent. Whether it moved is
-        // read here exactly as navigate_moho_deferred() will read it (nothing between moves it).
-        const bool barrier =
-            !army || nav.moho_pending() || !nav.busy() ||
-            nav.moho_path().may_stop(pos.x, pos.z, nav.moved_since_navigate(pos), unit->immobile());
-        if (!barrier) {
-            tables->prewarm_caps(unit->footprint(), pool);
-        }
-        items.push_back({unit, army, barrier});
+    for (size_t k = 0; k < units.size(); ++k) {
+        if (turn_of[k] != NavTurn::None) items.push_back({units[k], turn_of[k] == NavTurn::InTurn});
     }
 
     const size_t n = items.size();
     size_t i = 0;
     while (i < n) {
-        if (items[i].serial_barrier) {
+        if (items[i].in_turn) {
             items[i].unit->navigator().navigate(*items[i].unit, &cache);
             ++i;
             continue;
         }
-        // Contiguous run of !serial_barrier units: zero units in [lo, hi) can flip busy() or
-        // call steer_stop(), so PathNavigator::update_deferred is 100% independent across them.
+        // None of the units in [lo, i) can flip busy() or call steer_stop(), so
+        // PathNavigator::update_deferred is independent across them.
         const size_t lo = i;
-        while (i < n && !items[i].serial_barrier) ++i;
+        while (i < n && !items[i].in_turn) ++i;
         const size_t count = i - lo;
-        if (count < kParallelThreshold) {
+        // (A goal asked again is as it was while the ground it was settled on is.)
+        if (count < kParallelThreshold || sim.occupancy().stamp() != grid_stamp ||
+            map->stamp() != map_stamp) {
             for (size_t k = lo; k < i; ++k) {
                 items[k].unit->navigator().navigate(*items[k].unit, &cache);
             }
             continue;
         }
         results.resize(count);
-        Item* const run_items = items.data() + lo;
+        const Item* const run_items = items.data() + lo;
         Navigator::ParallelNavResult* const run_results = results.data();
         pool->parallel_for(count, kGrain, [&](size_t rlo, size_t rhi) {
             for (size_t k = rlo; k < rhi; ++k) {
-                run_results[k] = run_items[k].unit->navigator().navigate_moho_deferred(
-                    *run_items[k].unit, *run_items[k].army, *tables, *map);
+                Unit& unit = *run_items[k].unit;
+                run_results[k] = unit.navigator().navigate_moho_deferred(
+                    unit, *sim.get_army(unit.army()), *tables, *map);
             }
         });
         for (size_t k = 0; k < count; ++k) {
-            Navigator& nav = run_items[k].unit->navigator();
+            if (!run_results[k].need_queue && !run_results[k].new_status) continue;
+            Unit& unit = *run_items[k].unit;
+            Navigator& nav = unit.navigator();
             if (run_results[k].need_queue) {
-                run_items[k].army->path_queue().queue(nav.moho_path().finder());
+                sim.get_army(unit.army())->path_queue().queue(nav.moho_path().finder());
             }
             nav.commit_moho_status(run_results[k].has_path);
         }
@@ -601,16 +647,20 @@ bool Navigator::drive_moho(Unit& unit, f32 max_speed, f64 dt, const map::Terrain
         return true;
     }
     const Status was = status_;
-    status_ = Status::Moving;
+    set_status(Status::Moving);
     drive_spline(unit, max_speed, dt, terrain);
     if (status_ != Status::Idle) {
-        status_ = was;
+        set_status(was);
     }
     return true;
 }
 
+void Navigator::note_busy_changed() const {
+    if (sim_ && owner_) sim_->note_path_blocker_entity(*owner_);
+}
+
 void Navigator::arrive() {
-    status_ = Status::Idle;
+    set_status(Status::Idle);
     waypoints_.clear();
     waypoint_index_ = 0;
     reset_steering();
@@ -1313,7 +1363,7 @@ bool Navigator::slide(Entity& entity, f32 max_speed, f64 dt, const map::Terrain*
     if (status_ == Status::WaitingForPath) return true; // not there yet
     if (status_ == Status::Idle || max_speed <= 0) return false;
     if (waypoints_.empty() || waypoint_index_ >= waypoints_.size()) {
-        status_ = Status::Idle;
+        set_status(Status::Idle);
         return false;
     }
 
@@ -1337,7 +1387,7 @@ bool Navigator::slide(Entity& entity, f32 max_speed, f64 dt, const map::Terrain*
                 pos.z = wp.z;
                 if (terrain) pos.y = terrain->get_surface_height(pos.x, pos.z);
                 entity.set_position(pos);
-                status_ = Status::Idle;
+                set_status(Status::Idle);
                 waypoints_.clear();
                 waypoint_index_ = 0;
                 return false;
@@ -1357,7 +1407,7 @@ bool Navigator::slide(Entity& entity, f32 max_speed, f64 dt, const map::Terrain*
             if (is_final) {
                 if (terrain) pos.y = terrain->get_surface_height(pos.x, pos.z);
                 entity.set_position(pos);
-                status_ = Status::Idle;
+                set_status(Status::Idle);
                 waypoints_.clear();
                 waypoint_index_ = 0;
                 return false;
@@ -1378,7 +1428,7 @@ bool Navigator::slide(Entity& entity, f32 max_speed, f64 dt, const map::Terrain*
     if (waypoint_index_ >= waypoints_.size()) {
         if (terrain) pos.y = terrain->get_surface_height(pos.x, pos.z);
         entity.set_position(pos);
-        status_ = Status::Idle;
+        set_status(Status::Idle);
         waypoints_.clear();
         waypoint_index_ = 0;
         return false;
@@ -1397,7 +1447,7 @@ bool Navigator::update_air(Unit& unit, f64 dt,
     if (status_ == Status::WaitingForPath) return true; // air never throttles; defensive
     if (status_ == Status::Idle) return false;
     if (waypoints_.empty() || waypoint_index_ >= waypoints_.size()) {
-        status_ = Status::Idle;
+        set_status(Status::Idle);
         return false;
     }
 
@@ -1435,12 +1485,12 @@ bool Navigator::update_air(Unit& unit, f64 dt,
     if (dist2 <= tolerance * tolerance) {
         if (is_final) {
             if (!speed_through_goal_) {
-                status_ = Status::Idle;
+                set_status(Status::Idle);
                 waypoints_.clear();
                 waypoint_index_ = 0;
                 return false;
             }
-            status_ = Status::Idle;
+            set_status(Status::Idle);
             return false;
         }
         waypoint_index_++;

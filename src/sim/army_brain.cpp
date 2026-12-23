@@ -309,9 +309,12 @@ void ArmyBrain::update_economy(EntityRegistry& registry, f64 dt,
         pooled.energy += short_of.energy;
         requests.push_back(&r);
     };
-    for (Unit* up : registry.econ_army_units(index_)) {
-        Unit& unit = *up;
-        if (unit.destroyed() || !unit.has_economy()) continue;
+    const auto& units = registry.econ_army_units(index_);
+    for (size_t i = 0; i < units.size(); ++i) {
+        if (i + 8 < units.size()) units[i + 8]->prefetch_economy_quiet();
+        if (i + 4 < units.size()) units[i + 4]->prefetch_economy();
+        Unit& unit = *units[i];
+        if (unit.economy_quiet() || unit.destroyed() || !unit.has_economy()) continue;
         auto& econ = unit.economy();
         econ.ask_consumption(dt);
 
@@ -402,7 +405,7 @@ void ArmyBrain::update_economy(EntityRegistry& registry, f64 dt,
     if (g.dual < 1.0 || g.single < 1.0) {
         for (Unit* up : registry.econ_army_units(index_)) {
             Unit& unit = *up;
-            if (unit.destroyed() || !unit.has_economy()) continue;
+            if (unit.economy_quiet() || unit.destroyed() || !unit.has_economy()) continue;
             auto& econ = unit.economy();
             if (!econ.maintenance_active || econ.energy_maintenance_override <= 0.0) continue;
             if (g.of(0.0, econ.energy_maintenance_override) >= 1.0) continue;

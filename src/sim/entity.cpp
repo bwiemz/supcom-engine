@@ -263,6 +263,7 @@ bool Entity::needs_coord_advance() const {
 void Entity::set_position(const Vector3& p) {
     const bool pending_changed = !same_vec3_finite(pending_position_, p);
     pending_position_ = p;
+    if (pending_changed) arms_noted_ = false;
     if (!placed_) {
         position_ = p;
         last_position_ = p;
@@ -296,6 +297,7 @@ void Entity::set_orientation(const Quaternion& o) {
     const bool pending_changed = !same_quat_finite(pending_orientation_, o);
     if (pending_changed) {
         ori_norm_fixed_ = false;
+        arms_noted_ = false;
     }
     pending_orientation_ = o;
     if (!placed_) {

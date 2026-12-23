@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/open_table.hpp"
 #include "core/types.hpp"
 #include "sim/entity_id.hpp"
 

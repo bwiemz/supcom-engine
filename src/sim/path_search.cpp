@@ -150,7 +150,7 @@ void OpenHeap::sift_down(size_t i, size_t count) {
     index_by_handle_[static_cast<size_t>(moving.handle)] = static_cast<i32>(i);
 }
 
-u32* CellIndex::slot_of(u32 key, bool& found) {
+CellIndex::Slot& CellIndex::slot_of(u32 key, bool& found) {
     if (slots_.empty() || (size_ + 1) * 2 > slots_.size()) grow();
     const auto mask = static_cast<u32>(slots_.size() - 1);
     for (u32 i = home(key);; i = (i + 1) & mask) {
@@ -160,34 +160,44 @@ u32* CellIndex::slot_of(u32 key, bool& found) {
             slot.key = key;
             ++size_;
             found = false;
-            return &slot.node;
+            return slot;
         }
         if (slot.key == key) {
             found = true;
-            return &slot.node;
+            return slot;
         }
     }
 }
 
 std::pair<u32, bool> CellIndex::try_emplace(u32 key, u32 node) {
     bool found = false;
-    u32* slot = slot_of(key, found);
-    if (!found) *slot = node;
-    return {*slot, !found};
+    Slot& slot = slot_of(key, found);
+    if (!found) {
+        slot.node = node;
+        slot.best = 0;
+    }
+    return {slot.node, !found};
 }
 
-void CellIndex::set(u32 key, u32 node) {
+void CellIndex::set(u32 key, u32 node, f32 best) {
     bool found = false;
-    *slot_of(key, found) = node;
+    Slot& slot = slot_of(key, found);
+    slot.node = node;
+    slot.best = best;
 }
 
 const u32* CellIndex::find(u32 key) const {
+    const Slot* const slot = peek(key);
+    return slot ? &slot->node : nullptr;
+}
+
+const CellIndex::Slot* CellIndex::peek(u32 key) const {
     if (slots_.empty()) return nullptr;
     const auto mask = static_cast<u32>(slots_.size() - 1);
     for (u32 i = home(key);; i = (i + 1) & mask) {
         const Slot& slot = slots_[i];
         if (slot.generation != generation_) return nullptr;
-        if (slot.key == key) return &slot.node;
+        if (slot.key == key) return &slot;
     }
 }
 
@@ -209,17 +219,14 @@ void CellIndex::grow() {
     generation_ = 1;
     size_ = 0;
     for (const Slot& slot : old)
-        if (slot.generation == live) set(slot.key, slot.node);
+        if (slot.generation == live) set(slot.key, slot.node, slot.best);
 }
 
-u32 PathSearch::find_or_create(Cell c) {
-    const auto [node, made] = index_.try_emplace(pack_cell(c), static_cast<u32>(nodes_.size()));
-    if (made) {
-        Node n;
-        n.cell = c;
-        nodes_.push_back(n);
+void PathSearch::close(u32 node) {
+    nodes_[node].state = State::Closed;
+    if (CellIndex::Slot* const slot = index_.peek(pack_cell(nodes_[node].cell))) {
+        slot->best = CellIndex::kClosed;
     }
-    return node;
 }
 
 void PathSearch::note_candidate(Cell c, f32 estimate) {
@@ -239,8 +246,10 @@ void PathSearch::begin(Traveler& t) {
     index_.clear();
     open_.clear();
     // Moho's AddStartNode.
-    const u32 start = find_or_create(closest_);
-    Node& n = nodes_[start];
+    constexpr u32 start = 0;
+    index_.set(pack_cell(closest_), start, 0);
+    Node& n = nodes_.emplace_back();
+    n.cell = closest_;
     n.state = State::Open;
     const f32 estimate = t.heuristic(closest_);
     note_candidate(closest_, estimate);
@@ -251,25 +260,30 @@ void PathSearch::begin(Traveler& t) {
 }
 
 PathSearch::Step PathSearch::run(PathTables& tables, i32& budget) {
-    return run(tables, budget, nullptr);
+    if (!traveler_) return Step::Continue;
+    if (PathFinder* finder = traveler_->as_path_finder()) {
+        return run_impl(*finder, tables, budget, nullptr, false);
+    }
+    return run_impl(*traveler_, tables, budget, nullptr, false);
 }
 
-PathSearch::Step PathSearch::run(PathTables& tables, i32& budget,
-                                 OccupancyRect* out_blocker_bounds) {
+PathSearch::Step PathSearch::run_read_only(PathTables& tables, i32& budget,
+                                           OccupancyRect* out_blocker_bounds) {
     if (out_blocker_bounds) *out_blocker_bounds = {};
     if (!traveler_) return Step::Continue;
     if (PathFinder* finder = traveler_->as_path_finder()) {
-        return run_impl(*finder, tables, budget, out_blocker_bounds);
+        return run_impl(*finder, tables, budget, out_blocker_bounds, true);
     }
-    return run_impl(*traveler_, tables, budget, out_blocker_bounds);
+    return run_impl(*traveler_, tables, budget, out_blocker_bounds, true);
 }
 
 template <class T>
-void PathSearch::relax_neighbour(T& t, u32 cur, f32 cur_cost, Cell to, f32 edge_cost) {
-    const u32 idx = find_or_create(to);
-    const f32 reached = cur_cost + edge_cost;
-    Node& node = nodes_[idx];
-    if (node.state == State::Unvisited) {
+void PathSearch::relax_neighbour(T& t, u32 cur, f32 reached, Cell to, CellIndex::Slot* slot) {
+    if (!slot) {
+        const auto idx = static_cast<u32>(nodes_.size());
+        index_.set(pack_cell(to), idx, reached);
+        Node& node = nodes_.emplace_back();
+        node.cell = to;
         node.state = State::Open;
         const f32 estimate = t.heuristic(to);
         note_candidate(to, estimate);
@@ -277,7 +291,9 @@ void PathSearch::relax_neighbour(T& t, u32 cur, f32 cur_cost, Cell to, f32 edge_
         node.parent = static_cast<i32>(cur);
         node.cost = reached;
         node.handle = open_.push(reached + estimate, idx);
-    } else if (node.state == State::Open && node.cost > reached) {
+    } else if (slot->best > reached) {
+        slot->best = reached;
+        Node& node = nodes_[slot->node];
         node.parent = static_cast<i32>(cur);
         node.cost = reached;
         open_.update(node.handle, node.estimate + reached);
@@ -285,9 +301,27 @@ void PathSearch::relax_neighbour(T& t, u32 cur, f32 cur_cost, Cell to, f32 edge_
     // Closed: never opened again.
 }
 
+template <class T> bool PathSearch::clusters_built(T& t, Cell c, const ClusterMap& map) {
+    const i32 x = wide(c.x);
+    const i32 z = wide(c.z);
+    // The levels an expansion takes, as run_impl walks them.
+    for (u32 level = kClusterLevels; level > 0; --level) {
+        const i32 mask = kClusterSize[level] - 1;
+        if ((x & mask) != 0 && (z & mask) != 0) continue; // not on its grid
+        const OccupancyRect clusters = map.cluster_index_rect(x, z, level);
+        for (i32 cx = clusters.x0; cx < clusters.x1; ++cx) {
+            for (i32 cz = clusters.z0; cz < clusters.z1; ++cz) {
+                if (map.dirty(level, cx, cz)) return false;
+            }
+        }
+        if (!t.should_search_rect(map.cluster_rect(x, z, level))) return true;
+    }
+    return true;
+}
+
 template <class T>
 PathSearch::Step PathSearch::run_impl(T& t, PathTables& tables, i32& budget,
-                                      OccupancyRect* out_blocker_bounds) {
+                                      OccupancyRect* out_blocker_bounds, bool read_only) {
     const i32 cls = t.footprint_class();
     if (cls < 0 || static_cast<size_t>(cls) >= tables.size()) return Step::PathCapExceeded;
     ClusterMap& map = tables.map(static_cast<size_t>(cls));
@@ -326,12 +360,12 @@ PathSearch::Step PathSearch::run_impl(T& t, PathTables& tables, i32& budget,
             t.should_search_rect(map.cluster_rect(x, z, 0)) ? 0 : static_cast<i32>(kClusterLevels);
         if (level == 0) {
             // Level 0 never spends cluster budget, so close, pop, and relax directly inline.
-            nodes_[cur].state = State::Closed;
+            close(cur);
             open_.pop();
             expand_adjacent_inline(t, cur, cur_cost, c, map, cache);
-        } else if (map.done()) {
-            // All clusters built: work_on_cluster never fails, so relax every level inline.
-            nodes_[cur].state = State::Closed;
+        } else if (map.done() || clusters_built(t, c, map)) {
+            // Its clusters are built: work_on_cluster never fails, so relax every level inline.
+            close(cur);
             open_.pop();
             for (; level >= 0; --level) {
                 const i32 mask = kClusterSize[static_cast<size_t>(level)] - 1;
@@ -346,17 +380,23 @@ PathSearch::Step PathSearch::run_impl(T& t, PathTables& tables, i32& budget,
                     break;
                 }
             }
+        } else if (read_only) {
+            // As if this expansion had not begun: the run that may build begins it.
+            ++budget;
+            --expand_count_;
+            return Step::NeedsCluster;
         } else {
-            // Rare fallback while clusters are still building: collect first so BudgetExhausted
+            // Rare fallback where a cluster is still to build: collect first so BudgetExhausted
             // inside work_on_cluster leaves `cur` open and zero neighbours relaxed.
             buffered.clear();
             if (!collect_buffered(t, c, map, budget, cache, buffered)) {
                 return Step::BudgetExhausted;
             }
-            nodes_[cur].state = State::Closed;
+            close(cur);
             open_.pop();
             for (const Neighbour& nb : buffered) {
-                relax_neighbour(t, cur, cur_cost, nb.cell, nb.cost);
+                relax_neighbour(t, cur, cur_cost + nb.cost, nb.cell,
+                                index_.peek(pack_cell(nb.cell)));
             }
         }
     }
@@ -391,7 +431,7 @@ void PathSearch::expand_adjacent_inline(T& t, u32 cur, f32 cur_cost, Cell c, con
         f32 cost = kStepCost[step];
         if (!skip_bounds && !t.in_bounds(c, to, cost)) continue;
         taken |= 1U << step;
-        relax_neighbour(t, cur, cur_cost, to, cost);
+        relax_neighbour(t, cur, cur_cost + cost, to, index_.peek(pack_cell(to)));
     }
 }
 
@@ -415,18 +455,24 @@ void PathSearch::expand_cluster_edges_inline(T& t, u32 cur, f32 cur_cost, Cell c
             if (cl.adj_offset.size() == cl.nodes.size() + 1) {
                 const u32 edge_begin = cl.adj_offset[from];
                 const u32 edge_end = cl.adj_offset[from + 1];
+                bool skip_bounds = false;
+                if constexpr (std::is_same_v<T, PathFinder>) {
+                    skip_bounds = t.all_in_bounds({ox, oz, ox + (1 << shift), oz + (1 << shift)});
+                }
                 for (u32 e = edge_begin; e < edge_end; ++e) {
                     const Cluster::AdjEdge edge = cl.adj_edges[e];
-                    const ClusterNode to_node = cl.nodes[edge.to];
-                    const Cell cand = narrow(ox + to_node.x, oz + to_node.z);
+                    const Cell cand = narrow(ox + edge.x, oz + edge.z);
+                    CellIndex::Slot* const slot = index_.peek(pack_cell(cand));
+                    // The rest only asks whether, and for how much, it can be reached.
+                    if (slot && slot->best == CellIndex::kClosed) continue;
                     if (level != kClusterLevels &&
                         !t.should_search_rect(map.cluster_rect(cand.x, cand.z, level + 1)))
                         continue;
                     f32 cost = dequantize_edge_cost(
-                        edge.bucket, octile_distance(static_cast<i32>(to_node.x) - from_node.x,
-                                                     static_cast<i32>(to_node.z) - from_node.z));
-                    if (!t.in_bounds(c, cand, cost)) continue;
-                    relax_neighbour(t, cur, cur_cost, cand, cost);
+                        edge.bucket, octile_distance(static_cast<i32>(edge.x) - from_node.x,
+                                                     static_cast<i32>(edge.z) - from_node.z));
+                    if (!skip_bounds && !t.in_bounds(c, cand, cost)) continue;
+                    relax_neighbour(t, cur, cur_cost + cost, cand, slot);
                 }
             } else {
                 const auto n = static_cast<u32>(cl.nodes.size());
@@ -443,7 +489,7 @@ void PathSearch::expand_cluster_edges_inline(T& t, u32 cur, f32 cur_cost, Cell c
                         bucket, octile_distance(static_cast<i32>(to_node.x) - from_node.x,
                                                 static_cast<i32>(to_node.z) - from_node.z));
                     if (!t.in_bounds(c, cand, cost)) continue;
-                    relax_neighbour(t, cur, cur_cost, cand, cost);
+                    relax_neighbour(t, cur, cur_cost + cost, cand, index_.peek(pack_cell(cand)));
                 }
             }
         }
@@ -514,7 +560,7 @@ bool PathSearch::add_cluster_edges(T& t, Cell c, u32 level, ClusterMap& map, i32
                 const u32 edge_end = cl.adj_offset[from + 1];
                 for (u32 e = edge_begin; e < edge_end; ++e) {
                     const Cluster::AdjEdge edge = cl.adj_edges[e];
-                    const ClusterNode to_node = cl.nodes[edge.to];
+                    const ClusterNode to_node{edge.x, edge.z};
                     const Cell cand = narrow(ox + to_node.x, oz + to_node.z);
                     // Below the top, only into a parent cluster still wanted.
                     if (level != kClusterLevels &&
@@ -697,7 +743,6 @@ void PathQueue::work(PathTables& tables, i32& budget) {
 void PathQueue::work(PathTables& tables, i32& budget, WorkerPool* pool) {
     if (budget <= 0 || (!search_.traveler() && !head_)) return;
     tables.sync_caps(pool);
-    tables.prepare_parallel_terrain();
 
     constexpr size_t kMinParallelBatch = 4;
     constexpr size_t kMaxParallelBatch = 16;
@@ -826,12 +871,10 @@ void PathQueue::fingerprint(Fnv& f) const {
 
 void CrossArmyPathSpeculator::reset() {
     for (Slot& s : slots_) {
-        s.active = false;
-        s.uses_blockers = false;
+        for (size_t k = 0; k < s.planned; ++k) s.links[k].search.drop();
         s.queue = nullptr;
-        s.traveler = nullptr;
-        s.blocker_bounds = {};
-        s.search.drop();
+        s.planned = 0;
+        s.ran = 0;
     }
     active_indices_.clear();
     blocker_rect_count_ = 0;
@@ -870,47 +913,34 @@ void CrossArmyPathSpeculator::speculate(PathTables& tables, const OccupancyGrid&
                                         std::span<const Request> armies, WorkerPool* pool,
                                         bool allow_blockers) {
     reset();
-    if (!pool || pool->workers() == 0 || !tables.done() || armies.size() < 2) return;
-    tables.sync_caps(pool);
-    tables.prepare_parallel_terrain();
-    terrain_stamp_ = tables.terrain().stamp();
-    occupancy_stamp_ = grid.stamp();
-
+    if (!pool || pool->workers() == 0 || armies.size() < 2) return;
     if (slots_.size() < armies.size()) slots_.resize(armies.size());
-    active_indices_.clear();
 
     for (size_t i = 0; i < armies.size(); ++i) {
         PathQueue* q = armies[i].queue;
-        const i32 budget = armies[i].budget;
-        if (!q || budget <= 0) continue;
-        Traveler* t = q->search_.traveler();
-        const bool was_inflight = t != nullptr;
-        if (!t) t = q->head_;
-        if (!t || !t->parallel_safe()) continue;
-        const bool uses_blockers = t->uses_blockers();
-        if (uses_blockers && !allow_blockers) continue;
-        if (const blueprints::Footprint* fp = t->prewarm_footprint()) {
-            tables.prewarm_caps(*fp, pool);
-        }
+        if (!q || armies[i].budget <= 0) continue;
         Slot& slot = slots_[i];
-        slot.active = true;
-        slot.was_inflight = was_inflight;
-        slot.uses_blockers = uses_blockers;
-        slot.queue = q;
-        slot.traveler = t;
-        slot.owner_id = t->owner();
-        slot.traveler_fp = t->spec_fingerprint();
-        slot.start_expansions = was_inflight ? q->search_.expansions() : 0;
-        slot.start_nodes = was_inflight ? q->search_.nodes().size() : 0;
-        slot.start_budget = budget;
-        slot.budget_after = budget;
-        slot.blocker_bounds = {};
-        slot.step = PathSearch::Step::Continue;
-        if (was_inflight) {
-            slot.search = q->search_;
-        } else {
-            slot.search.begin(*t);
+        const auto plan = [&](Traveler& t, bool inflight) {
+            const bool uses_blockers = t.uses_blockers();
+            if (!t.parallel_safe() || (uses_blockers && !allow_blockers)) return false;
+            Link& link = slot.links[slot.planned++];
+            link.was_inflight = inflight;
+            link.uses_blockers = uses_blockers;
+            link.traveler = &t;
+            link.owner_id = t.owner();
+            link.traveler_fp = t.spec_fingerprint();
+            link.start_expansions = inflight ? q->search_.expansions() : 0;
+            link.start_nodes = inflight ? q->search_.nodes().size() : 0;
+            return true;
+        };
+        Traveler* const inflight = q->search_.traveler();
+        if (inflight && !plan(*inflight, true)) continue;
+        for (Traveler* t = q->head_; t && slot.planned < kMaxChain; t = t->next_) {
+            if (!plan(*t, false)) break;
         }
+        if (slot.planned == 0) continue;
+        slot.queue = q;
+        slot.start_budget = armies[i].budget;
         active_indices_.push_back(i);
     }
 
@@ -919,59 +949,83 @@ void CrossArmyPathSpeculator::speculate(PathTables& tables, const OccupancyGrid&
         return;
     }
 
-    pool->parallel_for(active_indices_.size(), 1, [&](size_t lo, size_t hi) {
-        for (size_t k = lo; k < hi; ++k) {
-            Slot& slot = slots_[active_indices_[k]];
-            i32 b = slot.start_budget;
-            slot.step =
-                slot.search.run(tables, b, slot.uses_blockers ? &slot.blocker_bounds : nullptr);
-            slot.budget_after = b;
+    // Everything the runs share is made current here: they only read it.
+    tables.sync_caps(pool);
+    for (const size_t i : active_indices_) {
+        const Slot& slot = slots_[i];
+        for (size_t k = 0; k < slot.planned; ++k) {
+            if (const blueprints::Footprint* fp = slot.links[k].traveler->prewarm_footprint())
+                tables.prewarm_caps(*fp, pool);
         }
+    }
+    terrain_stamp_ = tables.terrain().stamp();
+    occupancy_stamp_ = grid.stamp();
+
+    pool->parallel_for(active_indices_.size(), 1, [&](size_t lo, size_t hi) {
+        for (size_t k = lo; k < hi; ++k) run_chain(tables, slots_[active_indices_[k]]);
     });
     valid_ = true;
+}
+
+void CrossArmyPathSpeculator::run_chain(PathTables& tables, Slot& slot) const {
+    i32 budget = slot.start_budget;
+    while (slot.ran < slot.planned && budget > 0) {
+        Link& link = slot.links[slot.ran++];
+        if (link.was_inflight) link.search = slot.queue->search_;
+        else link.search.begin(*link.traveler);
+        link.start_budget = budget;
+        link.step = link.search.run_read_only(tables, budget,
+                                              link.uses_blockers ? &link.blocker_bounds : nullptr);
+        link.budget_after = budget;
+        if (link.step == PathSearch::Step::NeedsCluster) return;
+    }
+}
+
+bool CrossArmyPathSpeculator::still_holds(const Link& link, const PathQueue& queue,
+                                          const PathTables& tables, const OccupancyGrid& grid,
+                                          i32 budget) const {
+    // Its place in the queue first: only then is its traveler known to be alive.
+    const bool in_place =
+        link.was_inflight ? (queue.search_.traveler() == link.traveler &&
+                             queue.search_.expansions() == link.start_expansions &&
+                             queue.search_.nodes().size() == link.start_nodes)
+                          : (queue.search_.traveler() == nullptr && queue.head_ == link.traveler);
+    return in_place && budget == link.start_budget && tables.terrain().stamp() == terrain_stamp_ &&
+           grid.stamp() == occupancy_stamp_ &&
+           !(link.uses_blockers && blocker_bounds_mutated(link.blocker_bounds)) &&
+           link.traveler->owner() == link.owner_id &&
+           link.traveler->spec_fingerprint() == link.traveler_fp;
 }
 
 void CrossArmyPathSpeculator::commit_or_work(size_t army_index, PathQueue& queue,
                                              PathTables& tables, const OccupancyGrid& grid,
                                              i32& budget, WorkerPool* pool) {
-    if (valid_ && army_index < slots_.size()) {
+    if (valid_ && army_index < slots_.size() && slots_[army_index].queue == &queue) {
         Slot& slot = slots_[army_index];
-        if (slot.active) {
-            slot.active = false;
-            const bool queue_matches =
-                slot.was_inflight
-                    ? (queue.search_.traveler() == slot.traveler &&
-                       queue.search_.expansions() == slot.start_expansions &&
-                       queue.search_.nodes().size() == slot.start_nodes)
-                    : (queue.search_.traveler() == nullptr && queue.head_ == slot.traveler);
-            const bool blockers_ok =
-                !slot.uses_blockers || !blocker_bounds_mutated(slot.blocker_bounds);
-            const bool match = slot.queue == &queue && tables.done() && blockers_ok &&
-                               tables.terrain().stamp() == terrain_stamp_ &&
-                               grid.stamp() == occupancy_stamp_ && budget == slot.start_budget &&
-                               queue_matches && slot.traveler->owner() == slot.owner_id &&
-                               slot.traveler->spec_fingerprint() == slot.traveler_fp;
-            if (match) {
-                ++hits_;
-                if (!slot.was_inflight) queue.unlink_pending(*slot.traveler);
-                std::swap(queue.search_, slot.search);
-                slot.search.drop();
-                budget = slot.budget_after;
-                if (slot.step != PathSearch::Step::BudgetExhausted) {
-                    ++queue.searches_done_;
-                    queue.expansions_done_ += queue.search_.expansions();
-                    queue.note_search_size(queue.search_.expansions());
-                    queue.search_.traveler()->queue_ = nullptr;
-                    queue.search_.finish(slot.step == PathSearch::Step::GoalReached);
-                }
-                if (budget > 0) {
-                    queue.work(tables, budget, pool);
-                }
-                return;
+        for (size_t k = 0; k < slot.ran; ++k) {
+            Link& link = slot.links[k];
+            if (!still_holds(link, queue, tables, grid, budget)) {
+                ++misses_;
+                break;
             }
-            ++misses_;
-            slot.search.drop();
+            ++hits_;
+            if (!link.was_inflight) queue.unlink_pending(*link.traveler);
+            std::swap(queue.search_, link.search);
+            budget = link.budget_after;
+            if (link.step == PathSearch::Step::BudgetExhausted ||
+                link.step == PathSearch::Step::NeedsCluster) {
+                break; // still in flight
+            }
+            ++queue.searches_done_;
+            queue.expansions_done_ += queue.search_.expansions();
+            queue.note_search_size(queue.search_.expansions());
+            queue.search_.traveler()->queue_ = nullptr;
+            queue.search_.finish(link.step == PathSearch::Step::GoalReached);
         }
+        for (size_t k = 0; k < slot.planned; ++k) slot.links[k].search.drop();
+        slot.queue = nullptr;
+        slot.planned = 0;
+        slot.ran = 0;
     }
     queue.work(tables, budget, pool);
 }

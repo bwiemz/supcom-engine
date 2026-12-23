@@ -5,6 +5,7 @@
 // unit: a unit out of sight fades, a structure stays until the army sees it
 // gone. See docs/plans/2026-09-25-m207b-influence-map-design.md.
 
+#include "core/open_table.hpp"
 #include "core/types.hpp"
 #include "sim/entity.hpp" // Vector3
 
@@ -85,6 +86,9 @@ public:
     /// (UpdateBlipPosition): a new or moved entry starts afresh; one in the
     /// same cell is refreshed to full strength for another 10 updates.
     void report(EntityId id, i32 source_army, const Vector3& pos, const ThreatSource& source);
+    /// report(), if all it does is refresh the entry unit `id` has; false, and nothing done, if
+    /// not. Safe for several units at once from several threads, with no report() meanwhile.
+    bool refresh(EntityId id, const Vector3& pos);
     /// Drop unit `id`'s entry (a dead structure the army has seen gone).
     void remove(EntityId id);
     bool has_entry(EntityId id) const { return entry_cells_.contains(id); }
@@ -193,14 +197,15 @@ private:
     static Lane lane_of(ThreatType type);
 
     struct Entry {
-        i32 source_army = -1;
+        // Every army keeps one of every unit it knows, so the small ones share a word.
         Vector3 position;
         ThreatSource source;
-        ThreatLayer layer = ThreatLayer::None;
-        bool detailed = false;
         f32 strength = 1.0f;
         f32 decay = 0.0f; ///< per update once decay_ticks runs out
-        i32 decay_ticks = 10;
+        ThreatLayer layer = ThreatLayer::None;
+        bool detailed = false;
+        i8 source_army = -1;
+        i8 decay_ticks = 10;
     };
 
     /// Contiguous sorted vector of per-cell entries (ascending EntityId order
@@ -231,11 +236,14 @@ private:
         }
         Entry& operator[](EntityId id) {
             if (items_.empty() || items_.back().first < id) {
+                make_room();
                 return items_.emplace_back(id, Entry{}).second;
             }
             auto it = lower_bound(id);
             if (it != items_.end() && it->first == id) return it->second;
-            return items_.emplace(it, id, Entry{})->second;
+            const auto at = it - items_.begin();
+            make_room();
+            return items_.emplace(items_.begin() + at, id, Entry{})->second;
         }
         void erase(EntityId id) {
             auto it = lower_bound(id);
@@ -243,6 +251,13 @@ private:
         }
 
     private:
+        /// Grows by a quarter, not to double: every army keeps an entry of
+        /// every unit it knows, megabytes of them in a crowd.
+        void make_room() {
+            if (items_.size() == items_.capacity()) {
+                items_.reserve(items_.size() + items_.size() / 4 + 4);
+            }
+        }
         iterator lower_bound(EntityId id) {
             return std::lower_bound(items_.begin(), items_.end(), id,
                                     [](const Item& a, EntityId k) { return a.first < k; });
@@ -255,7 +270,7 @@ private:
         std::vector<Item> items_;
     };
 
-    /// Open-addressed flat EntityId -> cell index table (<= 50% load factor).
+    /// Open-addressed flat EntityId -> cell index table (see core/open_table.hpp).
     class FlatEntryIndex {
     public:
         i32* find(EntityId id) {
@@ -287,12 +302,8 @@ private:
         }
         i32& operator[](EntityId id) {
             if (i32* existing = find(id)) return *existing;
-            if (slots_.empty() || (used_ + 1) * 2 > slots_.size()) {
-                const size_t cap =
-                    slots_.empty()
-                        ? 16
-                        : ((live_ + 1) * 4 <= slots_.size() ? slots_.size() : slots_.size() * 2);
-                rebuild(cap);
+            if (open_table_full(used_, slots_.size())) {
+                rebuild(open_table_slots(live_));
             }
             const u64 key = id.key();
             size_t target = slots_.size();

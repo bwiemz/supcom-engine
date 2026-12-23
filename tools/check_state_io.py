@@ -29,6 +29,7 @@ import cpp_source  # pyright: ignore[reportImplicitRelativeImport]
 TYPES: list[tuple[str, str]] = [
     ("src/sim/entity.hpp", "Entity"),
     ("src/sim/entity.hpp", "Entity::BeamSetup"),
+    ("src/sim/entity.hpp", "Entity::Rare"),
     ("src/sim/entity.hpp", "CollisionShape"),
     ("src/sim/entity.hpp", "CellLink"),
     ("src/sim/collision_cells.hpp", "CollisionCells"),
@@ -36,6 +37,7 @@ TYPES: list[tuple[str, str]] = [
     ("src/sim/entity.hpp", "TextureScroller"),
     ("src/sim/unit.hpp", "Unit"),
     ("src/sim/unit.hpp", "UnitEconomy"),
+    ("src/sim/unit.hpp", "EconomyCell"),
     ("src/sim/unit.hpp", "StagingRules"),
     ("src/sim/unit.hpp", "AirCombatRules"),
     ("src/sim/unit.hpp", "AirCombatState"),
@@ -53,6 +55,8 @@ TYPES: list[tuple[str, str]] = [
     ("src/sim/navigator.hpp", "Navigator::Collision"),
     ("src/sim/weapon.hpp", "Weapon"),
     ("src/sim/category_expr.hpp", "CategoryExpr"),
+    ("src/sim/category_expr.hpp", "CategoryExpr::Term"),
+    ("src/sim/category_expr.hpp", "CategoryList"),
     ("src/sim/waitable.hpp", "Waitable"),
     ("src/sim/manipulator.hpp", "Manipulator"),
     ("src/sim/manipulator.hpp", "RotateManipulator"),
@@ -128,9 +132,9 @@ def find_block(text: str, name: str) -> tuple[int, int] | None:
     as (start after the brace, end at the matching brace)."""
     lo, hi = 0, len(text)
     for part in name.split("::"):
-        m = re.compile(r"\b(?:class|struct)\s+" + re.escape(part) + r"\b[^;{]*\{").search(
-            text, lo, hi
-        )
+        m = re.compile(
+            r"\b(?:class|struct)\s+(?:alignas\s*\([^()]*\)\s+)?" + re.escape(part) + r"\b[^;{]*\{"
+        ).search(text, lo, hi)
         if not m:
             return None
         depth, i = 1, m.end()
@@ -261,6 +265,11 @@ def self_test() -> int:
     block = find_block(nested, "Outer::Inner")
     if block is None or [n for n, _ in members(nested[block[0] : block[1]])] != ["y_", "z_"]:
         print("self-test: nested types")
+        return 1
+    aligned = "class Late; class alignas(64) Late : public Base { int v_; };"
+    block = find_block(aligned, "Late")
+    if block is None or [n for n, _ in members(aligned[block[0] : block[1]])] != ["v_"]:
+        print("self-test: an aligned type")
         return 1
     print("self-test: ok")
     return 0

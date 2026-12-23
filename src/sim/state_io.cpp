@@ -502,13 +502,13 @@ void StateIO::load(StateReader& r, EntityRegistry& reg, SimState& sim) {
         e->set_prop_cell(-1);
         const u64 seq = reg.next_seq_++;
         e->set_registry_seq(seq);
-        reg.order_.push_back({id, e.get(), seq});
-        if (e->is_unit()) reg.unit_order_.push_back({id, e.get(), seq});
+        reg.order_.push_back({e.get(), seq});
+        if (e->is_unit()) reg.unit_order_.push_back({e.get(), seq});
         if (e->is_prop()) {
-            reg.prop_order_.push_back({id, e.get(), seq});
+            reg.prop_order_.push_back({e.get(), seq});
             reg.add_prop_checksum_entry(*e);
         } else {
-            reg.non_prop_order_.push_back({id, e.get(), seq});
+            reg.non_prop_order_.push_back({e.get(), seq});
         }
         reg.live_.insert(e.get());
         Entity& placed = *e;
@@ -780,10 +780,12 @@ void StateIO::save(StateWriter& w, const SimState& sim) {
         const auto sensed = sim.jam_sensed_.find(key);
         w.u64v(sensed == sim.jam_sensed_.end() ? 0 : sensed->second);
     }
+    const BlipSnapshot no_blip;
     save_by_id(w, sim.blip_cache_, [&](const auto& snaps) {
-        for (const BlipSnapshot& s : snaps) {
+        for (size_t a = 0; a < SimState::MAX_VIS_ARMIES; ++a) {
+            const BlipSnapshot& s = a < snaps.size() ? snaps[a] : no_blip;
             w.vec3(s.last_known_position);
-            w.str(s.blueprint_id);
+            w.str(s.blueprint_id.str());
             w.i32v(s.entity_army);
             w.b(s.entity_dead);
         }
@@ -1088,11 +1090,14 @@ void StateIO::load(StateReader& r, SimState& sim) {
     sim.blip_cache_.clear();
     const size_t blips = r.size(8 + 21 * SimState::MAX_VIS_ARMIES);
     for (size_t i = 0; i < blips && r.ok(); ++i) {
-        auto& snaps = sim.blip_cache_[r.id()];
-        for (BlipSnapshot& s : snaps) {
+        BlipRow& snaps = sim.blip_cache_[r.id()];
+        snaps.widen(sim.blip_armies_);
+        BlipSnapshot past; // of an army the game doesn't have: none
+        for (size_t a = 0; a < SimState::MAX_VIS_ARMIES; ++a) {
+            BlipSnapshot& s = a < snaps.size() ? snaps[a] : past;
             s.last_known_position = r.vec3();
             s.blueprint_id = r.str();
-            s.entity_army = r.i32v();
+            s.entity_army = static_cast<i16>(r.i32v());
             s.entity_dead = r.b();
         }
     }

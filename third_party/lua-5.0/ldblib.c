@@ -295,7 +295,7 @@ static int allocated_size (const TObject *o) {
       break;
     case LUA_TTABLE: {  /* the Table, its array and its own nodes */
       const Table *h = hvalue(o);
-      bytes = 36 + 8 * h->sizearray + (h->lsizenode ? 20 * (1 << h->lsizenode) : 0);
+      bytes = 36 + 8 * sizearray(h) + (h->lsizenode ? 20 * (1 << h->lsizenode) : 0);
       break;
     }
     case LUA_TFUNCTION: {  /* a C closure's upvalues are values, a Lua one's pointers */
