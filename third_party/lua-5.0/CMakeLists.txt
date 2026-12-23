@@ -31,6 +31,7 @@ add_library(lua50 STATIC
     lvm.c
     lzio.c
     lpersist.cpp
+    lslab.cpp
 )
 
 # Compile Lua as C++ so lua_error unwinds C++ binding frames with exceptions

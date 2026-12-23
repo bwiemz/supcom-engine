@@ -3408,6 +3408,7 @@ void SimState::tick() {
                 }
                 lua_pop(L_, 1);
             }
+            lua_sharefrozen(L_);
             lua_setlazysweep(L_, 1);
             lua_setmanualgc(L_, 1);
         }

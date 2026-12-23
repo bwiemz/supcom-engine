@@ -979,9 +979,10 @@ public:
     /// about 30 ms there, not 70 (M224g).
     static constexpr u32 LUA_GC_PERIOD_TICKS = 70;
     /// A collection marks at once and sweeps its objects a slice a beat
-    /// after it (M224g: lua_sweepstep): this much work, a live object 1 and a
-    /// freed one 8. So its pause is the mark alone, and no beat frees more
-    /// than 10,000 objects.
+    /// (M224g: lua_sweepstep), starting on the beat after the mark's: so its
+    /// pause is the mark alone. Work counts a live object 1 and a freed one 8;
+    /// the sweep is shared evenly over 20 beats (SWEEPBEATS, lgc.c), and this
+    /// is the most one beat takes on.
     static constexpr int LUA_SWEEP_SLICE = 80'000;
 
     /// Global sim generation — incremented each time a SimState is constructed.

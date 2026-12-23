@@ -5,6 +5,7 @@
 */
 
 #include <algorithm>
+#include <unordered_set>
 #include <string.h>
 #include <vector>
 
@@ -42,6 +43,9 @@ static inline lu_byte gc_atomic_load_byte (const lu_byte *p) {
 static inline lu_byte gc_atomic_fetch_or_byte (lu_byte *p, lu_byte mask) {
   return cast(lu_byte, _InterlockedOr8(cast(volatile char *, p), cast(char, mask)));
 }
+static inline lu_byte gc_atomic_fetch_and_byte (lu_byte *p, lu_byte mask) {
+  return cast(lu_byte, _InterlockedAnd8(cast(volatile char *, p), cast(char, mask)));
+}
 static inline void gc_atomic_store_byte (lu_byte *p, lu_byte val) {
   _InterlockedExchange8(cast(volatile char *, p), cast(char, val));
 }
@@ -61,6 +65,9 @@ static inline lu_byte gc_atomic_load_byte (const lu_byte *p) {
 static inline lu_byte gc_atomic_fetch_or_byte (lu_byte *p, lu_byte mask) {
   return __atomic_fetch_or(p, mask, __ATOMIC_RELAXED);
 }
+static inline lu_byte gc_atomic_fetch_and_byte (lu_byte *p, lu_byte mask) {
+  return __atomic_fetch_and(p, mask, __ATOMIC_RELAXED);
+}
 static inline void gc_atomic_store_byte (lu_byte *p, lu_byte val) {
   __atomic_store_n(p, val, __ATOMIC_RELAXED);
 }
@@ -69,11 +76,13 @@ static inline size_t gc_atomic_fetch_add_size (size_t *p, size_t delta) {
 }
 #endif
 
+/* OpenSupCom: the collector's lists are its own; stock Lua strings them
+   through the objects, a pointer in every table for one use in a collection */
 typedef struct GCState {
-  GCObject *tmark;  /* list of marked objects to be traversed */
-  GCObject *wk;  /* list of traversed key-weak tables (to be cleared) */
-  GCObject *wv;  /* list of traversed value-weak tables */
-  GCObject *wkv;  /* list of traversed key-value weak tables */
+  std::vector<GCObject *> tmark;  /* marked objects to be traversed, the last first */
+  std::vector<Table *> wk;  /* traversed key-weak tables (to be cleared) */
+  std::vector<Table *> wv;  /* traversed value-weak tables */
+  std::vector<Table *> wkv;  /* traversed key-value weak tables */
   global_State *g;
   lu_byte curwhite; /* cached g->currentwhite */
   lu_byte strkeep;  /* STR_FIXED | curwhite: strings with any bit set need no write */
@@ -113,17 +122,15 @@ typedef struct GCState {
 
 
 #define markobject(st,o) do { checkconsistency(o); \
-  int _tt = ttype(o); \
-  if (_tt >= LUA_TSTRING) { \
-    GCObject *_gc = (o)->value.gc; \
-    if (_tt == LUA_TSTRING) { \
+  if (iscollectable(o)) { \
+    GCObject *_gc = rawgcvalue(o); \
+    if (ttisstring(o)) { \
       if ((_gc->ts.tsv.marked & (st)->strkeep) == 0) \
         _gc->ts.tsv.marked = (st)->curwhite; \
-    } else if (_tt == LUA_TTABLE) { \
+    } else if (ttistable(o)) { \
       if (!ismarked(_gc)) { \
         setbit(_gc->gch.marked, 0); \
-        _gc->h.gclist = (st)->tmark; \
-        (st)->tmark = _gc; \
+        (st)->tmark.push_back(_gc); \
       } \
     } else if (!ismarked(_gc)) { \
       reallymarkobject(st, _gc); \
@@ -132,7 +139,7 @@ typedef struct GCState {
 
 #define condmarkobject(st,o,c) do { checkconsistency(o); \
   if ((c) && iscollectable(o)) { \
-    GCObject *_gc = (o)->value.gc; \
+    GCObject *_gc = rawgcvalue(o); \
     if (ttisstring(o)) { \
       if ((_gc->ts.tsv.marked & (st)->strkeep) == 0) \
         _gc->ts.tsv.marked = (st)->curwhite; \
@@ -158,27 +165,11 @@ static void reallymarkobject (GCState *st, GCObject *o) {
       markvalue(st, gcotou(o)->uv.metatable);
       break;
     }
-    case LUA_TFUNCTION: {
-      gcotocl(o)->c.gclist = st->tmark;
-      st->tmark = o;
-      break;
+    default: {
+      lua_assert(o->gch.tt == LUA_TFUNCTION || o->gch.tt == LUA_TTABLE ||
+                 o->gch.tt == LUA_TTHREAD || o->gch.tt == LUA_TPROTO);
+      st->tmark.push_back(o);
     }
-    case LUA_TTABLE: {
-      gcotoh(o)->gclist = st->tmark;
-      st->tmark = o;
-      break;
-    }
-    case LUA_TTHREAD: {
-      gcototh(o)->gclist = st->tmark;
-      st->tmark = o;
-      break;
-    }
-    case LUA_TPROTO: {
-      gcotop(o)->gclist = st->tmark;
-      st->tmark = o;
-      break;
-    }
-    default: lua_assert(o->gch.tt == LUA_TSTRING);
   }
 }
 
@@ -226,7 +217,12 @@ size_t luaC_separateudata (lua_State *L) {
 static void removekey (Node *n) {
   setnilvalue(gval(n));  /* remove corresponding value ... */
   if (iscollectable(gkey(n)))
-    setttype(gkey(n), LUA_TNONE);  /* dead key; remove it */
+    setdeadkey(gkey(n));  /* dead key; remove it */
+}
+
+
+static std::vector<Table *> &weaklist (GCState *st, int weakkey, int weakvalue) {
+  return (weakkey && weakvalue) ? st->wkv : (weakkey ? st->wk : st->wv);
 }
 
 
@@ -236,8 +232,7 @@ static void traversetable (GCState *st, Table *h) {
   Table *mt = h->metatable;
   if (!ismarked(valtogco(mt))) {
     setbit(mt->marked, 0);
-    mt->gclist = st->tmark;
-    st->tmark = valtogco(mt);
+    st->tmark.push_back(valtogco(mt));
   }
   lua_assert(h->lsizenode || h->node == st->g->dummynode);
   if (!(mt->flags & (1u << TM_MODE))) {
@@ -258,24 +253,20 @@ static void traversetable (GCState *st, Table *h) {
       }
     }
     if (weakkey || weakvalue) {  /* is really weak? */
-      GCObject **weaklist;
       h->marked &= ~(KEYWEAK | VALUEWEAK);  /* clear bits */
       h->marked |= cast(lu_byte, (weakkey << KEYWEAKBIT) |
                                  (weakvalue << VALUEWEAKBIT));
-      weaklist = (weakkey && weakvalue) ? &st->wkv :
-                              (weakkey) ? &st->wk :
-                                          &st->wv;
-      h->gclist = *weaklist;  /* must be cleared after GC, ... */
-      *weaklist = valtogco(h);  /* ... so put in the appropriate list */
+      /* must be cleared after GC, so put in the appropriate list */
+      weaklist(st, weakkey, weakvalue).push_back(h);
     }
   }
   if (!weakkey && !weakvalue) {
     /* Fast path for normal (non-weak) tables (~99.9% of heap): forward linear
        scans friendly to HW prefetchers, inline table/string marking, and skip
        the hash loop completely when the table uses dummynode (lsizenode == 0). */
-    if (h->sizearray > 0) {
+    if (sizearray(h) > 0) {
       TObject *o = h->array;
-      TObject *end = o + h->sizearray;
+      TObject *end = o + sizearray(h);
       for (; o < end; o++) {
         markobject(st, o);
       }
@@ -293,9 +284,9 @@ static void traversetable (GCState *st, Table *h) {
     }
     return;
   }
-  if (!weakvalue && h->sizearray > 0) {
+  if (!weakvalue && sizearray(h) > 0) {
     TObject *o = h->array;
-    TObject *end = o + h->sizearray;
+    TObject *end = o + sizearray(h);
     for (; o < end; o++)
       markobject(st, o);
   }
@@ -385,42 +376,32 @@ static void traversestack (GCState *st, lua_State *L1) {
 
 
 static lu_mem propagatemarks_one (GCState *st) {
-  GCObject *o = st->tmark;
+  GCObject *o = st->tmark.back();
+  st->tmark.pop_back();
+  if (!st->tmark.empty()) OSC_PREFETCH(st->tmark.back());
   switch (o->gch.tt) {
     case LUA_TTABLE: {
       Table *h = gcotoh(o);
-      GCObject *next = h->gclist;
-      st->tmark = next;
-      if (next) OSC_PREFETCH(next);
-      if (h->sizearray > 0) OSC_PREFETCH(h->array);
+      OSC_PREFETCH(arrayhead(h));
       if (h->lsizenode > 0) OSC_PREFETCH(h->node);
       traversetable(st, h);
-      return sizeof(Table) + sizeof(TObject) * h->sizearray +
+      return sizeof(Table) + sizeof(TObject) * sizearray(h) +
              sizeof(Node) * sizenode(h);
     }
     case LUA_TFUNCTION: {
       Closure *cl = gcotocl(o);
-      GCObject *next = cl->c.gclist;
-      st->tmark = next;
-      if (next) OSC_PREFETCH(next);
       traverseclosure(st, cl);
       return (cl->c.isC) ? sizeCclosure(cl->c.nupvalues) :
                            sizeLclosure(cl->l.nupvalues);
     }
     case LUA_TTHREAD: {
       lua_State *th = gcototh(o);
-      GCObject *next = th->gclist;
-      st->tmark = next;
-      if (next) OSC_PREFETCH(next);
       traversestack(st, th);
       return sizeof(lua_State) + sizeof(TObject) * th->stacksize +
              sizeof(CallInfo) * th->size_ci;
     }
     case LUA_TPROTO: {
       Proto *p = gcotop(o);
-      GCObject *next = p->gclist;
-      st->tmark = next;
-      if (next) OSC_PREFETCH(next);
       traverseproto(st, p);
       return 0;
     }
@@ -431,7 +412,7 @@ static lu_mem propagatemarks_one (GCState *st) {
 
 static lu_mem propagatemarks (GCState *st) {
   lu_mem mf = 0;
-  while (st->tmark) {  /* traverse marked objects */
+  while (!st->tmark.empty()) {  /* traverse marked objects */
     mf += propagatemarks_one(st);
   }
   return mf;
@@ -447,8 +428,8 @@ static lu_mem propagatemarks (GCState *st) {
 **     (with a fast non-atomic pre-check on already-marked/frozen objects).
 **  2. Reads mt->__mode strictly read-only via luaH_getstr (never mutates
 **     mt->flags during parallel mark).
-**  3. Records weak tables in worker-local vectors and applies KEYWEAK/VALUEWEAK
-**     bits + weak-list linking serially post-barrier (zero RMW race on h->marked).
+**  3. Records weak tables in worker-local vectors, joined post-barrier; their
+**     KEYWEAK/VALUEWEAK bits are set by the worker that claimed them.
 **  4. Uses worker-local vectors instead of intrusive gclist pointers and defers
 **     checkstacksizes() to a serial post-barrier pass (zero heap alloc/free).
 */
@@ -458,7 +439,12 @@ static lu_mem propagatemarks (GCState *st) {
 #define GC_PAR_MIN_FRONTIER    128u
 #define GC_PAR_GIANT_THRESHOLD 1024
 #define GC_PAR_GIANT_CHUNK     512
-#define GC_PAR_WEAK_MIN_SLOTS  1024u
+#define GC_PAR_WEAK_TABLES     64u  /* weak tables cleared at a time */
+/* The heap is far larger than any cache, and most of a mark is waiting for it.
+   So a worker asks for an object's memory when it finds it, and looks at it so
+   many finds later; and again for what it holds, before traversing it. */
+#define GC_PAR_CLAIMS_AHEAD    16u
+#define GC_PAR_PARTS_AHEAD     4u
 
 struct ParWeakRec {
   Table *h;
@@ -477,18 +463,15 @@ struct ParTableRange {
   lu_byte flags; /* bit 0: is_node, bit 1: weakkey, bit 2: weakvalue */
 };
 
-struct ParWeakRange {
-  Table *h;
-  int start;
-  int end;
-  lu_byte is_node;
-};
-
 struct alignas(64) ParWorkerState {
   global_State *g = NULL;
   lu_byte curwhite = 0;
   lu_byte strkeep = 0;
   lu_mem mf = 0;
+  GCObject *claims[GC_PAR_CLAIMS_AHEAD] = {};  /* found, not looked at yet */
+  GCObject *parts[GC_PAR_PARTS_AHEAD] = {};  /* claimed, their parts on the way */
+  unsigned int nclaims = 0;
+  unsigned int nparts = 0;
   std::vector<GCObject *> local;
   std::vector<GCObject *> overflow;
   std::vector<ParTableRange> giant_overflow;
@@ -501,7 +484,6 @@ struct ParMarkScratch {
   std::vector<ParTableRange> giant_ranges;
   std::vector<Table *> par_wv_tables;
   std::vector<Table *> par_wk_tables;
-  std::vector<ParWeakRange> weak_ranges;
   ParWorkerState workers[GC_PAR_MAX_WORKERS];
 };
 
@@ -532,7 +514,10 @@ static inline void par_stringmark (ParWorkerState *w, TString *s) {
     gc_atomic_store_byte(&s->tsv.marked, w->curwhite);
 }
 
-static inline void par_claim_nonstring (ParWorkerState *w, GCObject *gc) {
+static inline void par_claim_nonstring (ParWorkerState *w, GCObject *gc);
+
+/* mark `gc', if no worker has, to be traversed */
+static inline void par_claim_now (ParWorkerState *w, GCObject *gc) {
   if ((gc_atomic_load_byte(&gc->gch.marked) & ((1u << 4u) | 1u)) != 0)
     return;
   if (gc == valtogco(w->g->mainthread))
@@ -542,17 +527,47 @@ static inline void par_claim_nonstring (ParWorkerState *w, GCObject *gc) {
   if (gc->gch.tt == LUA_TUSERDATA) {
     Table *umt = gcotou(gc)->uv.metatable;
     if (umt != NULL) par_claim_nonstring(w, valtogco(umt));
+    return;
   }
-  else {
-    w->local.push_back(gc);
+  if (gc->gch.tt == LUA_TTABLE) {
+    /* an empty one, as half of them are, is done with: weak or not, it has
+       nothing to mark, nor to clear */
+    const Table *h = gcotoh(gc);
+    if (h->lsizenode == 0 && !hasarray(h) &&
+        (gc_atomic_load_byte(&h->metatable->marked) & ((1u << 4u) | 1u)) != 0) {
+      w->mf += sizeof(Table);
+      return;
+    }
   }
+  w->local.push_back(gc);
+}
+
+static inline void par_claim_nonstring (ParWorkerState *w, GCObject *gc) {
+  OSC_PREFETCH(gc);
+  std::swap(gc, w->claims[w->nclaims++ % GC_PAR_CLAIMS_AHEAD]);
+  if (gc != NULL) par_claim_now(w, gc);
+}
+
+/* the claims still waiting (one may add another: a userdata's metatable) */
+static void par_flush_claims (ParWorkerState *w) {
+  int any;
+  do {
+    any = 0;
+    for (unsigned int i = 0; i < GC_PAR_CLAIMS_AHEAD; i++) {
+      GCObject *gc = NULL;
+      std::swap(gc, w->claims[w->nclaims++ % GC_PAR_CLAIMS_AHEAD]);
+      if (gc != NULL) {
+        par_claim_now(w, gc);
+        any = 1;
+      }
+    }
+  } while (any);
 }
 
 static inline void par_markobject (ParWorkerState *w, const TObject *o) {
-  int tt = ttype(o);
-  if (tt >= LUA_TSTRING) {
-    GCObject *gc = o->value.gc;
-    if (tt == LUA_TSTRING) {
+  if (iscollectable(o)) {
+    GCObject *gc = rawgcvalue(o);
+    if (ttisstring(o)) {
       par_stringmark(w, &gc->ts);
     }
     else {
@@ -564,13 +579,13 @@ static inline void par_markobject (ParWorkerState *w, const TObject *o) {
 static void push_giant_table_ranges (std::vector<ParTableRange> &out, Table *h,
                                      int weakkey, int weakvalue) {
   lu_byte base_flags = cast(lu_byte, (weakkey ? 2u : 0u) | (weakvalue ? 4u : 0u));
-  if (!weakvalue && h->sizearray > 0) {
+  if (!weakvalue && sizearray(h) > 0) {
     int s;
-    for (s = 0; s < h->sizearray; s += GC_PAR_GIANT_CHUNK) {
+    for (s = 0; s < sizearray(h); s += GC_PAR_GIANT_CHUNK) {
       ParTableRange r;
       r.h = h;
       r.start = s;
-      r.end = (s + GC_PAR_GIANT_CHUNK < h->sizearray) ? (s + GC_PAR_GIANT_CHUNK) : h->sizearray;
+      r.end = (s + GC_PAR_GIANT_CHUNK < sizearray(h)) ? (s + GC_PAR_GIANT_CHUNK) : sizearray(h);
       r.flags = base_flags;
       out.push_back(r);
     }
@@ -613,6 +628,11 @@ static void par_traversetable_header (ParWorkerState *w, Table *h,
       rec.h = h;
       rec.bits = cast(lu_byte, (weakkey << KEYWEAKBIT) | (weakvalue << VALUEWEAKBIT));
       w->weak.push_back(rec);
+      /* its bits, which the sweep leaves, mostly stand from the last mark */
+      if ((gc_atomic_load_byte(&h->marked) & (KEYWEAK | VALUEWEAK)) != rec.bits) {
+        gc_atomic_fetch_and_byte(&h->marked, cast(lu_byte, ~(KEYWEAK | VALUEWEAK)));
+        gc_atomic_fetch_or_byte(&h->marked, rec.bits);
+      }
     }
   }
   *out_wk = weakkey;
@@ -690,9 +710,9 @@ static void par_traversetable (ParWorkerState *w, Table *h) {
   int weakvalue = 0;
   par_traversetable_header(w, h, &weakkey, &weakvalue);
   if (!weakkey && !weakvalue) {
-    if (h->sizearray > 0) {
+    if (sizearray(h) > 0) {
       TObject *o = h->array;
-      TObject *end = o + h->sizearray;
+      TObject *end = o + sizearray(h);
       for (; o < end; o++) par_markobject(w, o);
     }
     if (h->lsizenode > 0) {
@@ -707,9 +727,9 @@ static void par_traversetable (ParWorkerState *w, Table *h) {
     }
     return;
   }
-  if (!weakvalue && h->sizearray > 0) {
+  if (!weakvalue && sizearray(h) > 0) {
     TObject *o = h->array;
-    TObject *end = o + h->sizearray;
+    TObject *end = o + sizearray(h);
     for (; o < end; o++) par_markobject(w, o);
   }
   if (h->lsizenode > 0) {
@@ -787,55 +807,99 @@ static void par_traversestack (ParWorkerState *w, lua_State *L1) {
   }
 }
 
+/* ask for what traversing `o' will read */
+static inline void par_prefetch_parts (const GCObject *o) {
+  switch (o->gch.tt) {
+    case LUA_TTABLE: {
+      const Table *h = &o->h;
+      OSC_PREFETCH(arrayhead(h));
+      if (h->lsizenode > 0) {
+        OSC_PREFETCH(h->node);
+        OSC_PREFETCH(cast(const char *, cast(const void *, h->node)) + 64);
+      }
+      break;
+    }
+    case LUA_TFUNCTION: {
+      const Closure *cl = &o->cl;
+      if (!cl->c.isC) {
+        for (int i = 0; i < cl->l.nupvalues; i++) OSC_PREFETCH(cl->l.upvals[i]);
+      }
+      break;
+    }
+    case LUA_TTHREAD: {
+      OSC_PREFETCH(o->th.base_ci);
+      OSC_PREFETCH(o->th.stack);
+      break;
+    }
+    default: break;
+  }
+}
+
+static void par_traverse (ParWorkerState *w, GCObject *o) {
+  switch (o->gch.tt) {
+    case LUA_TTABLE: {
+      Table *h = gcotoh(o);
+      int nsize = (h->lsizenode > 0) ? sizenode(h) : 0;
+      if (sizearray(h) + nsize >= GC_PAR_GIANT_THRESHOLD) {
+        int wk = 0, wv = 0;
+        par_traversetable_header(w, h, &wk, &wv);
+        push_giant_table_ranges(w->giant_overflow, h, wk, wv);
+      }
+      else {
+        par_traversetable(w, h);
+      }
+      w->mf += sizeof(Table) + sizeof(TObject) * sizearray(h) +
+               sizeof(Node) * sizenode(h);
+      break;
+    }
+    case LUA_TFUNCTION: {
+      Closure *cl = gcotocl(o);
+      par_traverseclosure(w, cl);
+      w->mf += (cl->c.isC) ? sizeCclosure(cl->c.nupvalues) :
+                             sizeLclosure(cl->l.nupvalues);
+      break;
+    }
+    case LUA_TTHREAD: {
+      lua_State *th = gcototh(o);
+      par_traversestack(w, th);
+      w->mf += sizeof(lua_State) + sizeof(TObject) * th->stacksize +
+               sizeof(CallInfo) * th->size_ci;
+      break;
+    }
+    case LUA_TPROTO: {
+      par_traverseproto(w, gcotop(o));
+      break;
+    }
+    default: break;
+  }
+}
+
 static void par_drain_local (ParWorkerState *w) {
   size_t steps = 0;
-  while (!w->local.empty() && steps < GC_PAR_LOCAL_BUDGET) {
-    GCObject *o = w->local.back();
-    w->local.pop_back();
-    if (!w->local.empty()) OSC_PREFETCH(w->local.back());
-    steps++;
-    switch (o->gch.tt) {
-      case LUA_TTABLE: {
-        Table *h = gcotoh(o);
-        int nsize = (h->lsizenode > 0) ? sizenode(h) : 0;
-        if (h->sizearray + nsize >= GC_PAR_GIANT_THRESHOLD) {
-          int wk = 0, wv = 0;
-          par_traversetable_header(w, h, &wk, &wv);
-          push_giant_table_ranges(w->giant_overflow, h, wk, wv);
-        }
-        else {
-          if (h->sizearray > 0) OSC_PREFETCH(h->array);
-          if (h->lsizenode > 0) OSC_PREFETCH(h->node);
-          par_traversetable(w, h);
-        }
-        w->mf += sizeof(Table) + sizeof(TObject) * h->sizearray +
-                 sizeof(Node) * sizenode(h);
-        break;
-      }
-      case LUA_TFUNCTION: {
-        Closure *cl = gcotocl(o);
-        par_traverseclosure(w, cl);
-        w->mf += (cl->c.isC) ? sizeCclosure(cl->c.nupvalues) :
-                               sizeLclosure(cl->l.nupvalues);
-        break;
-      }
-      case LUA_TTHREAD: {
-        lua_State *th = gcototh(o);
-        par_traversestack(w, th);
-        w->mf += sizeof(lua_State) + sizeof(TObject) * th->stacksize +
-                 sizeof(CallInfo) * th->size_ci;
-        break;
-      }
-      case LUA_TPROTO: {
-        par_traverseproto(w, gcotop(o));
-        break;
-      }
-      default: break;
+  unsigned int none = 0;  /* turns since there was an object to take up */
+  while (steps < GC_PAR_LOCAL_BUDGET) {
+    GCObject *o = NULL;
+    if (w->local.empty()) par_flush_claims(w);
+    if (!w->local.empty()) {
+      o = w->local.back();
+      w->local.pop_back();
+      par_prefetch_parts(o);
+      none = 0;
+    }
+    else if (++none > GC_PAR_PARTS_AHEAD) return;  /* none waiting either */
+    std::swap(o, w->parts[w->nparts++ % GC_PAR_PARTS_AHEAD]);
+    if (o != NULL) {
+      par_traverse(w, o);
+      steps++;
     }
   }
-  if (!w->local.empty()) {
-    w->overflow.insert(w->overflow.end(), w->local.begin(), w->local.end());
-    w->local.clear();
+  /* the rest is for whoever is free */
+  par_flush_claims(w);
+  w->overflow.insert(w->overflow.end(), w->local.begin(), w->local.end());
+  w->local.clear();
+  for (GCObject *&o : w->parts) {
+    if (o != NULL) w->overflow.push_back(o);
+    o = NULL;
   }
 }
 
@@ -852,7 +916,7 @@ static void par_mark_task (void *ctx_ptr, size_t lo, size_t hi) {
       size_t ridx = gc_atomic_fetch_add_size(&ctx->next_range, 1u);
       if (ridx >= total_ranges) break;
       par_traverse_range(w, giant_ranges[ridx]);
-      if (!w->local.empty()) par_drain_local(w);
+      par_drain_local(w);
     }
     for (;;) {
       size_t start = gc_atomic_fetch_add_size(&ctx->next_idx, GC_PAR_CHUNK_SIZE);
@@ -861,30 +925,11 @@ static void par_mark_task (void *ctx_ptr, size_t lo, size_t hi) {
       end = start + GC_PAR_CHUNK_SIZE;
       if (end > total_objs) end = total_objs;
       for (i = start; i < end; i++) {
+        OSC_PREFETCH(frontier[i]);
         w->local.push_back(frontier[i]);
       }
       par_drain_local(w);
     }
-  }
-}
-
-static GCObject *gcobj_next_gclist (GCObject *o) {
-  switch (o->gch.tt) {
-    case LUA_TTABLE: return gcotoh(o)->gclist;
-    case LUA_TFUNCTION: return gcotocl(o)->c.gclist;
-    case LUA_TTHREAD: return gcototh(o)->gclist;
-    case LUA_TPROTO: return gcotop(o)->gclist;
-    default: return NULL;
-  }
-}
-
-static void gcobj_set_gclist (GCObject *o, GCObject *next) {
-  switch (o->gch.tt) {
-    case LUA_TTABLE: gcotoh(o)->gclist = next; break;
-    case LUA_TFUNCTION: gcotocl(o)->c.gclist = next; break;
-    case LUA_TTHREAD: gcototh(o)->gclist = next; break;
-    case LUA_TPROTO: gcotop(o)->gclist = next; break;
-    default: break;
   }
 }
 
@@ -907,20 +952,19 @@ static lu_mem propagatemarks_parallel (GCState *st) {
 
   /* Drain all initial roots directly (splitting giant tables like registry(L)
      into 512-slot parallel ranges immediately in Wave 0). */
-  while (st->tmark != NULL) {
-    GCObject *o = st->tmark;
-    st->tmark = gcobj_next_gclist(o);
+  while (!st->tmark.empty()) {
+    GCObject *o = st->tmark.back();
+    st->tmark.pop_back();
     if (o->gch.tt == LUA_TTABLE) {
       Table *h = gcotoh(o);
       int nsize = (h->lsizenode > 0) ? sizenode(h) : 0;
-      if (h->sizearray + nsize >= GC_PAR_GIANT_THRESHOLD) {
+      if (sizearray(h) + nsize >= GC_PAR_GIANT_THRESHOLD) {
         int weakkey = 0;
         int weakvalue = 0;
         Table *mt = h->metatable;
         if (!ismarked(valtogco(mt))) {
           setbit(mt->marked, 0);
-          mt->gclist = st->tmark;
-          st->tmark = valtogco(mt);
+          st->tmark.push_back(valtogco(mt));
         }
         if (!(mt->flags & (1u << TM_MODE))) {
           if (mt->flags & TM_MODECACHED) {
@@ -940,16 +984,13 @@ static lu_mem propagatemarks_parallel (GCState *st) {
             }
           }
           if (weakkey || weakvalue) {
-            GCObject **weaklist = (weakkey && weakvalue) ? &st->wkv :
-                                  (weakkey) ? &st->wk : &st->wv;
             h->marked &= ~(KEYWEAK | VALUEWEAK);
             h->marked |= cast(lu_byte, (weakkey << KEYWEAKBIT) |
                                        (weakvalue << VALUEWEAKBIT));
-            h->gclist = *weaklist;
-            *weaklist = valtogco(h);
+            weaklist(st, weakkey, weakvalue).push_back(h);
           }
         }
-        total_mf += sizeof(Table) + sizeof(TObject) * h->sizearray +
+        total_mf += sizeof(Table) + sizeof(TObject) * sizearray(h) +
                     sizeof(Node) * sizenode(h);
         push_giant_table_ranges(giant_ranges, h, weakkey, weakvalue);
         continue;
@@ -963,8 +1004,7 @@ static lu_mem propagatemarks_parallel (GCState *st) {
       serial_traverse_range(st, giant_ranges[i]);
     }
     for (size_t i = frontier.size(); i-- > 0;) {
-      gcobj_set_gclist(frontier[i], st->tmark);
-      st->tmark = frontier[i];
+      st->tmark.push_back(frontier[i]);
     }
     frontier.clear();
     giant_ranges.clear();
@@ -1019,19 +1059,15 @@ static lu_mem propagatemarks_parallel (GCState *st) {
     }
   }
 
-  /* Serial post-barrier merge: apply weak-table bits & link lists, run deferred
+  /* Serial post-barrier merge: list the weak tables (without a look at them:
+     there are thousands, and no cache holds them), run deferred
      checkstacksizes, and finish any tiny frontier/giant tail serially. */
   for (int i = 0; i < nw; i++) {
     total_mf += workers[i].mf;
     for (size_t j = 0; j < workers[i].weak.size(); j++) {
-      Table *h = workers[i].weak[j].h;
       lu_byte bits = workers[i].weak[j].bits;
-      int wk = (bits & KEYWEAK) != 0;
-      int wv = (bits & VALUEWEAK) != 0;
-      GCObject **weaklist = (wk && wv) ? &st->wkv : (wk ? &st->wk : &st->wv);
-      h->marked = cast(lu_byte, (h->marked & ~(KEYWEAK | VALUEWEAK)) | bits);
-      h->gclist = *weaklist;
-      *weaklist = valtogco(h);
+      weaklist(st, (bits & KEYWEAK) != 0, (bits & VALUEWEAK) != 0)
+          .push_back(workers[i].weak[j].h);
     }
     workers[i].weak.clear();
     for (size_t j = 0; j < workers[i].shrink.size(); j++) {
@@ -1048,12 +1084,11 @@ static lu_mem propagatemarks_parallel (GCState *st) {
   }
   if (!frontier.empty()) {
     for (size_t i = frontier.size(); i-- > 0;) {
-      gcobj_set_gclist(frontier[i], st->tmark);
-      st->tmark = frontier[i];
+      st->tmark.push_back(frontier[i]);
     }
     frontier.clear();
   }
-  if (st->tmark != NULL) {
+  if (!st->tmark.empty()) {
     total_mf += propagatemarks(st);
   }
   return total_mf;
@@ -1066,16 +1101,15 @@ static int valismarked (GCState *st, const TObject *o) {
     return 1;
   }
   /* (fixed -- a frozen object -- counts as marked: it is never collected) */
-  return !iscollectable(o) || ismarked(o->value.gc);
+  return !iscollectable(o) || ismarked(rawgcvalue(o));
 }
 
 
 /*
 ** clear collected keys from weaktables
 */
-static void cleartablekeys (GCState *st, GCObject *l) {
-  while (l) {
-    Table *h = gcotoh(l);
+static void cleartablekeys (GCState *st, const std::vector<Table *> &l) {
+  for (Table *h : l) {
     int i = sizenode(h);
     lua_assert(h->marked & KEYWEAK);
     while (i--) {
@@ -1083,7 +1117,6 @@ static void cleartablekeys (GCState *st, GCObject *l) {
       if (!valismarked(st, gkey(n)))  /* key was collected? */
         removekey(n);  /* remove entry from table */
     }
-    l = h->gclist;
   }
 }
 
@@ -1091,10 +1124,9 @@ static void cleartablekeys (GCState *st, GCObject *l) {
 /*
 ** clear collected values from weaktables
 */
-static void cleartablevalues (GCState *st, GCObject *l) {
-  while (l) {
-    Table *h = gcotoh(l);
-    int i = h->sizearray;
+static void cleartablevalues (GCState *st, const std::vector<Table *> &l) {
+  for (Table *h : l) {
+    int i = sizearray(h);
     lua_assert(h->marked & VALUEWEAK);
     while (i--) {
       TObject *o = &h->array[i];
@@ -1107,7 +1139,6 @@ static void cleartablevalues (GCState *st, GCObject *l) {
       if (!valismarked(st, gval(n)))  /* value was collected? */
         removekey(n);  /* remove entry from table */
     }
-    l = h->gclist;
   }
 }
 
@@ -1136,25 +1167,149 @@ static void freeobj (lua_State *L, GCObject *o) {
 }
 
 
-static int sweeplist (lua_State *L, GCObject **p, int limit) {
+static void sweeplist (lua_State *L, GCObject **p, int limit) {
   GCObject *curr;
-  int count = 0;  /* number of collected items */
-  int is_rootgc = (p == &G(L)->rootgc);
   while ((curr = *p) != NULL) {
-    GCObject *next = curr->gch.next;
-    if (next) OSC_PREFETCH(next);
     if ((curr->gch.marked & ~(KEYWEAK | VALUEWEAK)) > limit) {
       unmark(curr);
       p = &curr->gch.next;
     }
     else {
-      count++;
-      *p = next;
+      *p = curr->gch.next;
       freeobj(L, curr);
-      if (is_rootgc && G(L)->nrootgc > 0) G(L)->nrootgc--;
     }
   }
-  return count;
+}
+
+
+/* make a chain of `rootgc'; this may move `chains'. (No memory for it:
+   `rootgc' just grows on, for this may be the middle of a sweep, which can't
+   be left.) */
+static int newchain (global_State *g) {
+  if (g->nchains == g->sizechains) {
+    int size = g->sizechains ? g->sizechains * 2 : 64;
+    void *chains = realloc(g->chains, cast(size_t, size) * sizeof(GCChain));
+    if (chains == NULL) return 0;
+    g->chains = cast(GCChain *, chains);
+    g->sizechains = size;
+  }
+  g->chains[g->nchains].head = g->rootgc;
+  g->chains[g->nchains].n = g->nnewgc;
+  g->nchains++;
+  g->rootgc = NULL;
+  g->nnewgc = 0;
+  return 1;
+}
+
+
+/* put `o' with the collectable objects, its mark as it is */
+void luaC_relink (lua_State *L, GCObject *o) {
+  global_State *g = G(L);
+  o->gch.next = g->rootgc;
+  g->rootgc = o;
+  g->nrootgc++;
+  if (++g->nnewgc >= GCCHAIN) newchain(g);
+}
+
+
+/*
+** OpenSupCom: the sweep of the chains. Nearly every object it steps to has to
+** come from memory, so it walks SWEEPLANES chains side by side, and asks for
+** the next object of each before it goes round the others.
+*/
+#define SWEEPLANES	16
+/* what freeing an object costs, against stepping over a live one: a slice
+   is a budget of work, not of objects, since the newest objects -- the first
+   swept -- are mostly garbage, and freeing is most of a sweep's time */
+#define SWEEPFREECOST	4
+#define SWEEPFREESAHEAD	8u  /* and for what freeing one touches, so many before */
+
+static inline void prefetch_free (const GCObject *o) {
+  if (o->gch.tt == LUA_TTABLE) {
+    const Table *h = &o->h;
+    if (h->lsizenode > 0) OSC_PREFETCH(h->node);
+    if (hasarray(h)) OSC_PREFETCH(arrayhead(h));
+  }
+}
+
+static void begin_sweep (global_State *g) {
+  lua_assert(g->rootgc == NULL);  /* luaC_collectgarbage chained it */
+  std::reverse(g->chains, g->chains + g->nchains);  /* the newest are mostly garbage */
+  g->sweepgc_active = 1;
+  g->sweepnext = g->sweepkept = 0;
+  g->sweepend = g->nchains;
+  g->sweeptail = NULL;
+}
+
+/* sweep the next chains; the work it was: an object walked past is 1 */
+static int sweepchains (lua_State *L) {
+  global_State *g = G(L);
+  /* (freeing a thread may link its upvalues, and so move `chains') */
+  GCObject *head[SWEEPLANES];
+  GCObject **at[SWEEPLANES];  /* the link to a lane's next object */
+  int alive[SWEEPLANES];
+  int lane[SWEEPLANES];  /* those that have not ended */
+  GCObject *dead[SWEEPFREESAHEAD] = {};
+  unsigned int ndead = 0;
+  int nlanes = 0;
+  int walked = 0;
+  int i;
+  for (; nlanes < SWEEPLANES && g->sweepnext < g->sweepend; nlanes++) {
+    const GCChain *c = &g->chains[g->sweepnext++];
+    OSC_PREFETCH(c->head);
+    head[nlanes] = c->head;
+    at[nlanes] = &head[nlanes];
+    alive[nlanes] = 0;
+    lane[nlanes] = nlanes;
+    walked += c->n;
+  }
+  for (int left = nlanes; left > 0;) {
+    for (int k = 0; k < left;) {
+      GCObject *curr = *at[lane[k]];
+      if (curr == NULL) {
+        lane[k] = lane[--left];
+        continue;
+      }
+      GCObject *next = curr->gch.next;
+      OSC_PREFETCH(next);
+      if ((curr->gch.marked & ~(KEYWEAK | VALUEWEAK)) > 0) {
+        unmark(curr);
+        at[lane[k]] = &curr->gch.next;
+        alive[lane[k]]++;
+      }
+      else {
+        *at[lane[k]] = next;
+        prefetch_free(curr);
+        std::swap(curr, dead[ndead++ % SWEEPFREESAHEAD]);
+        if (curr != NULL) freeobj(L, curr);
+      }
+      k++;
+    }
+  }
+  for (GCObject *o : dead)
+    if (o != NULL) freeobj(L, o);
+  for (i = 0; i < nlanes; i++) {
+    if (alive[i] == 0) continue;
+    if (g->sweepkept > 0 && g->chains[g->sweepkept - 1].n + alive[i] <= GCCHAIN) {
+      *g->sweeptail = head[i];
+      g->chains[g->sweepkept - 1].n += alive[i];
+    }
+    else {
+      g->chains[g->sweepkept].head = head[i];
+      g->chains[g->sweepkept].n = alive[i];
+      g->sweepkept++;
+    }
+    g->sweeptail = at[i];
+  }
+  g->nrootgc -= ndead;
+  g->sweep_obj_remaining -= cast(size_t, walked);
+  if (g->sweepnext >= g->sweepend) {
+    std::copy(g->chains + g->sweepend, g->chains + g->nchains, g->chains + g->sweepkept);
+    g->nchains -= g->sweepend - g->sweepkept;
+    g->sweepgc_active = 0;
+    g->sweep_obj_remaining = 0;
+  }
+  return walked + cast(int, ndead) * SWEEPFREECOST;
 }
 
 
@@ -1165,6 +1320,7 @@ static void sweepstrings (lua_State *L, int all) {
   for (i=0; i<g->strt.size; i++) {  /* for each list */
     GCObject **p = &g->strt.hash[i];
     GCObject *curr;
+    if (i + SWEEPLANES < g->strt.size) OSC_PREFETCH(g->strt.hash[i + SWEEPLANES]);
     while ((curr = *p) != NULL) {
       if (!all && curr->gch.marked != deadwhite) {
         p = &curr->gch.next;
@@ -1243,11 +1399,27 @@ void luaC_sweep (lua_State *L, int all) {
   sweeplist(L, &g->rootudata, all);
   sweepstrings(L, all);
   sweeplist(L, &g->rootgc, all);
+  for (int i = 0; i < g->nchains; i++) {
+    GCObject *head = g->chains[i].head;  /* (`chains' may move, as in sweepchains) */
+    sweeplist(L, &head, all);
+    g->chains[i].head = head;
+  }
   if (all) {  /* lua_close: the frozen tables go too */
+    /* (a thread's upvalues may have been linked as it went) */
+    sweeplist(L, &g->rootgc, all);
+    free(g->chains);
+    g->chains = NULL;
+    g->nchains = g->sizechains = 0;
     sweeplist(L, &g->frozengc, all);
     luaM_freearray(L, g->frozenroots, g->sizefrozenroots, Table *);
     g->frozenroots = NULL;
     g->nfrozenroots = g->sizefrozenroots = 0;
+    g->outlets = NULL;
+    for (int i = 0; i < g->nleftparts; i++)
+      luaM_free(L, g->leftparts[i].block, g->leftparts[i].bytes);
+    luaM_freearray(L, g->leftparts, g->sizeleftparts, LeftPart);
+    g->leftparts = NULL;
+    g->nleftparts = g->sizeleftparts = 0;
   }
 }
 
@@ -1282,16 +1454,17 @@ static void markroot (GCState *st, lua_State *L) {
     markvalue(st, L);  /* cannot collect it */
   /* OpenSupCom (M224g): frozen roots, traversed though fixed (a frozen
      table is `marked', so markobject would pass it by) */
+  if (g->outlets != NULL) markvalue(st, g->outlets);
   for (i = 0; i < g->nfrozenroots; i++) {
-    Table *h = g->frozenroots[i];
-    h->gclist = st->tmark;
-    st->tmark = valtogco(h);
+    if (g->outlets != NULL && i == g->nscannedroots) i = g->nlistedroots;
+    if (i == g->nfrozenroots) break;
+    st->tmark.push_back(valtogco(g->frozenroots[i]));
   }
 }
 
 
 struct ParWeakClearCtx {
-  const std::vector<ParWeakRange> *ranges = NULL;
+  const std::vector<Table *> *tables = NULL;
   lu_byte curwhite = 0;
   lu_byte strkeep = 0;
   int clear_keys = 0; /* 0 = values, 1 = keys */
@@ -1305,51 +1478,49 @@ static inline int par_valismarked (lu_byte curwhite, lu_byte strkeep,
       gc_atomic_store_byte(&s->tsv.marked, curwhite);
     return 1;
   }
-  return !iscollectable(o) || ismarked(o->value.gc);
+  return !iscollectable(o) || ismarked(rawgcvalue(o));
+}
+
+/* drop what one weak table holds that the mark did not reach: by its keys, or
+   by its values */
+static void par_clear_weak_table (const ParWeakClearCtx *ctx, Table *h) {
+  int i;
+  int nsize = (h->lsizenode > 0) ? sizenode(h) : 0;
+  if (!ctx->clear_keys) {
+    for (i = 0; i < sizearray(h); i++) {
+      TObject *o = &h->array[i];
+      if (!par_valismarked(ctx->curwhite, ctx->strkeep, o))
+        setnilvalue(o);
+    }
+  }
+  for (i = 0; i < nsize; i++) {
+    Node *n = gnode(h, i);
+    if (!par_valismarked(ctx->curwhite, ctx->strkeep,
+                         ctx->clear_keys ? gkey(n) : gval(n)))
+      removekey(n);
+  }
 }
 
 static void par_clear_weak_task (void *ctx_ptr, size_t lo, size_t hi) {
   ParWeakClearCtx *ctx = cast(ParWeakClearCtx *, ctx_ptr);
-  const std::vector<ParWeakRange> &ranges = *ctx->ranges;
-  lu_byte curwhite = ctx->curwhite;
-  lu_byte strkeep = ctx->strkeep;
-  int clear_keys = ctx->clear_keys;
-  size_t idx;
-  for (idx = lo; idx < hi; idx++) {
-    const ParWeakRange &r = ranges[idx];
-    Table *h = r.h;
-    if (clear_keys) {
-      int i;
-      lua_assert(r.is_node);
-      for (i = r.start; i < r.end; i++) {
-        Node *n = gnode(h, i);
-        if (!par_valismarked(curwhite, strkeep, gkey(n)))
-          removekey(n);
-      }
+  const std::vector<Table *> &tables = *ctx->tables;
+  for (size_t i = lo; i < hi; i++) {
+    /* the tables to come, then their slots */
+    if (i + 8u < hi) OSC_PREFETCH(tables[i + 8u]);
+    if (i + 4u < hi) {
+      const Table *next = tables[i + 4u];
+      OSC_PREFETCH(arrayhead(next));
+      if (next->lsizenode > 0) OSC_PREFETCH(next->node);
     }
-    else if (!r.is_node) {
-      int i;
-      for (i = r.start; i < r.end; i++) {
-        TObject *o = &h->array[i];
-        if (!par_valismarked(curwhite, strkeep, o))
-          setnilvalue(o);
-      }
-    }
-    else {
-      int i;
-      for (i = r.start; i < r.end; i++) {
-        Node *n = gnode(h, i);
-        if (!par_valismarked(curwhite, strkeep, gval(n)))
-          removekey(n);
-      }
-    }
+    par_clear_weak_table(ctx, tables[i]);
   }
 }
 
-static void run_parallel_weak_clear (GCState *st, ParMarkScratch *scratch,
+static void run_parallel_weak_clear (GCState *st,
                                      const std::vector<Table *> &tables,
                                      int clear_keys) {
   global_State *g = st->g;
+  ParWeakClearCtx ctx;
   if (tables.empty()) return;
 #ifndef NDEBUG
   {
@@ -1358,116 +1529,47 @@ static void run_parallel_weak_clear (GCState *st, ParMarkScratch *scratch,
     lua_assert(std::adjacent_find(uniq.begin(), uniq.end()) == uniq.end());
   }
 #endif
-  size_t total_slots = 0;
-  for (size_t i = 0; i < tables.size(); i++) {
-    Table *h = tables[i];
-    if (!clear_keys) total_slots += cast(size_t, h->sizearray);
-    if (h->lsizenode > 0) total_slots += cast(size_t, sizenode(h));
-  }
-  if (g->parallel_for == NULL || g->parallel_workers <= 1 ||
-      total_slots < GC_PAR_WEAK_MIN_SLOTS) {
-    for (size_t i = 0; i < tables.size(); i++) {
-      Table *h = tables[i];
-      if (clear_keys) {
-        if (h->lsizenode > 0) {
-          int k = sizenode(h);
-          while (k--) {
-            Node *n = gnode(h, k);
-            if (!valismarked(st, gkey(n))) removekey(n);
-          }
-        }
-      }
-      else {
-        int k = h->sizearray;
-        while (k--) {
-          TObject *o = &h->array[k];
-          if (!valismarked(st, o)) setnilvalue(o);
-        }
-        if (h->lsizenode > 0) {
-          k = sizenode(h);
-          while (k--) {
-            Node *n = gnode(h, k);
-            if (!valismarked(st, gval(n))) removekey(n);
-          }
-        }
-      }
-    }
-    return;
-  }
-
-  std::vector<ParWeakRange> &ranges = scratch->weak_ranges;
-  ranges.clear();
-  for (size_t i = 0; i < tables.size(); i++) {
-    Table *h = tables[i];
-    if (!clear_keys && h->sizearray > 0) {
-      int s;
-      for (s = 0; s < h->sizearray; s += GC_PAR_GIANT_CHUNK) {
-        ParWeakRange r;
-        r.h = h;
-        r.start = s;
-        r.end = (s + GC_PAR_GIANT_CHUNK < h->sizearray) ? (s + GC_PAR_GIANT_CHUNK) : h->sizearray;
-        r.is_node = 0;
-        ranges.push_back(r);
-      }
-    }
-    if (h->lsizenode > 0) {
-      int nsize = sizenode(h);
-      int s;
-      for (s = 0; s < nsize; s += GC_PAR_GIANT_CHUNK) {
-        ParWeakRange r;
-        r.h = h;
-        r.start = s;
-        r.end = (s + GC_PAR_GIANT_CHUNK < nsize) ? (s + GC_PAR_GIANT_CHUNK) : nsize;
-        r.is_node = 1;
-        ranges.push_back(r);
-      }
-    }
-  }
-  if (ranges.empty()) return;
-
-  ParWeakClearCtx ctx;
-  ctx.ranges = &ranges;
+  ctx.tables = &tables;
   ctx.curwhite = st->curwhite;
   ctx.strkeep = st->strkeep;
   ctx.clear_keys = clear_keys;
-  g->parallel_for(g->parallel_ud, ranges.size(), 1u, par_clear_weak_task, &ctx);
-  ranges.clear();
+  if (g->parallel_for == NULL || g->parallel_workers <= 1)
+    par_clear_weak_task(&ctx, 0u, tables.size());
+  else  /* (one lot of tables runs here, without the pool) */
+    g->parallel_for(g->parallel_ud, tables.size(), GC_PAR_WEAK_TABLES,
+                    par_clear_weak_task, &ctx);
 }
 
-static size_t mark (lua_State *L) {
+/* (Nothing may leave this halfway, with objects marked that the next
+   collection would then take for traversed: no memory for its lists ends the
+   program.) */
+static size_t mark (lua_State *L) noexcept {
   size_t deadmem;
   GCState st;
   global_State *g = G(L);
   st.g = g;
   st.curwhite = g->currentwhite;
   st.strkeep = cast(lu_byte, STR_FIXED | st.curwhite);
-  st.tmark = NULL;
-  st.wkv = st.wk = st.wv = NULL;
   markroot(&st, L);
   propagatemarks_parallel(&st);  /* mark all reachable objects */
   if (g->parallel_for != NULL && g->parallel_workers > 1 &&
-      (st.wkv != NULL || st.wv != NULL || st.wk != NULL)) {
+      (!st.wkv.empty() || !st.wv.empty() || !st.wk.empty())) {
     ParMarkScratch *scratch = get_par_scratch(g);
-    GCObject *l;
-    scratch->par_wv_tables.clear();
-    scratch->par_wk_tables.clear();
-    for (l = st.wkv; l != NULL; l = gcotoh(l)->gclist) {
-      scratch->par_wv_tables.push_back(gcotoh(l));
-      scratch->par_wk_tables.push_back(gcotoh(l));
-    }
-    for (l = st.wv; l != NULL; l = gcotoh(l)->gclist) {
-      scratch->par_wv_tables.push_back(gcotoh(l));
-    }
-    for (l = st.wk; l != NULL; l = gcotoh(l)->gclist) {
-      scratch->par_wk_tables.push_back(gcotoh(l));
-    }
-    st.wkv = st.wv = st.wk = NULL;
-    run_parallel_weak_clear(&st, scratch, scratch->par_wv_tables, 0);
+    std::vector<Table *> &values = scratch->par_wv_tables;
+    std::vector<Table *> &keys = scratch->par_wk_tables;
+    values.assign(st.wkv.begin(), st.wkv.end());
+    values.insert(values.end(), st.wv.begin(), st.wv.end());
+    keys.assign(st.wkv.begin(), st.wkv.end());
+    keys.insert(keys.end(), st.wk.begin(), st.wk.end());
+    st.wkv.clear();
+    st.wv.clear();
+    st.wk.clear();
+    run_parallel_weak_clear(&st, scratch->par_wv_tables, 0);
     scratch->par_wv_tables.clear();
     deadmem = luaC_separateudata(L);  /* separate userdata to be preserved */
     marktmu(&st);  /* mark `preserved' userdata */
     deadmem += propagatemarks(&st);  /* remark, to propagate `preserveness' */
-    run_parallel_weak_clear(&st, scratch, scratch->par_wk_tables, 1);
+    run_parallel_weak_clear(&st, scratch->par_wk_tables, 1);
     scratch->par_wk_tables.clear();
     /* `propagatemarks' may resuscitate some weak tables; clear them too */
     cleartablekeys(&st, st.wk);
@@ -1476,12 +1578,11 @@ static size_t mark (lua_State *L) {
     cleartablevalues(&st, st.wkv);
   }
   else {
-    GCObject *wkv;
+    std::vector<Table *> wkv;
     cleartablevalues(&st, st.wkv);
     cleartablevalues(&st, st.wv);
-    wkv = st.wkv;  /* keys must be cleared after preserving udata */
-    st.wkv = NULL;
-    st.wv = NULL;
+    wkv.swap(st.wkv);  /* keys must be cleared after preserving udata */
+    st.wv.clear();
     deadmem = luaC_separateudata(L);  /* separate userdata to be preserved */
     marktmu(&st);  /* mark `preserved' userdata */
     deadmem += propagatemarks(&st);  /* remark, to propagate `preserveness' */
@@ -1500,36 +1601,37 @@ static size_t mark (lua_State *L) {
 
 /*
 ** OpenSupCom (M224g): a lazy sweep. A collection marks everything at once,
-** as Lua 5.0 does, and sweeps userdata at once too. Both `rootgc' objects
+** as Lua 5.0 does, and sweeps userdata at once too. Both the chains' objects
 ** and `strt' string buckets (via 2-white string marking + luaS_newlstr read
 ** barrier) are swept incrementally in `luaC_sweepstep', a slice at a time.
 ** What scripts observe -- weak entries cleared, finalizers run -- still
 ** happens in the collection.
 */
 
-/* what freeing an object costs, against stepping over a live one: a slice
-   is a budget of work, not of objects, since the newest objects -- the first
-   swept -- are mostly garbage, and freeing is most of a sweep's time */
-#define SWEEPFREECOST	8
+/* the beats a lazy sweep is shared out over: garbage waits in memory for it */
+#define SWEEPBEATS	20
 
 /* sweep `work' units of the sweep under way: 1 when none is */
 int luaC_sweepstep (lua_State *L, int work) {
   global_State *g = G(L);
   GCObject *curr;
-  if (!g->sweepstr_active && g->sweeppos == NULL) return 1;
+  if (!g->sweepstr_active && !g->sweepgc_active) return 1;
 
-  /* Adaptive pacing: scale the per-beat slice smoothly when sweep backlog grows
-     so tick-70 luaC_endsweep() rarely flushes leftover dead objects synchronously. */
+  /* A sweep is shared out evenly over the beats after the one that marked:
+     that beat's tick is the longest already. (Twenty times `work' is the most
+     one beat does.) */
+  if (g->sweep_budget_ticks > SWEEPBEATS) {
+    g->sweep_budget_ticks = SWEEPBEATS;
+    return 0;
+  }
   if (work > 0 && work < MAX_INT / 24 && g->sweep_budget_ticks > 0) {
     size_t str_left = g->sweepstr_active && g->sweepstrgc < g->strt.size
                           ? cast(size_t, g->strt.size - g->sweepstrgc)
                           : 0u;
-    size_t est_work = g->sweep_obj_remaining * 4u + str_left * 2u;
-    size_t min_needed = est_work / cast(size_t, g->sweep_budget_ticks);
+    size_t est_work = g->sweep_obj_remaining * 2u + str_left * 2u;
+    size_t share = est_work / cast(size_t, g->sweep_budget_ticks) + 64u;
     int max_slice = work * 20;
-    if (min_needed > cast(size_t, work)) {
-      work = (min_needed > cast(size_t, max_slice)) ? max_slice : cast(int, min_needed);
-    }
+    work = (share > cast(size_t, max_slice)) ? max_slice : cast(int, share);
     if (g->sweep_budget_ticks > 1) g->sweep_budget_ticks--;
   }
 
@@ -1537,6 +1639,8 @@ int luaC_sweepstep (lua_State *L, int work) {
     lu_byte deadwhite = otherwhite(g);
     while (work > 0 && g->sweepstrgc < g->strt.size) {
       GCObject **p = &g->strt.hash[g->sweepstrgc++];
+      if (g->sweepstrgc + SWEEPLANES < g->strt.size)
+        OSC_PREFETCH(g->strt.hash[g->sweepstrgc + SWEEPLANES]);
       if (*p == NULL) {
         work -= 1;
         continue;
@@ -1564,32 +1668,11 @@ int luaC_sweepstep (lua_State *L, int work) {
     if (g->sweepstr_active) return 0;
   }
 
-  if (g->sweeppos != NULL) {
-    while (work > 0 && (curr = *g->sweeppos) != NULL) {
-      GCObject *next = curr->gch.next;
-      if (next) OSC_PREFETCH(next);
-      if (g->sweep_obj_remaining > 0) g->sweep_obj_remaining--;
-      if ((curr->gch.marked & ~(KEYWEAK | VALUEWEAK)) > 0) {  /* alive */
-        unmark(curr);
-        g->sweeppos = &curr->gch.next;
-        work -= 1;
-      }
-      else {  /* garbage */
-        *g->sweeppos = next;
-        freeobj(L, curr);
-        if (g->nrootgc > 0) g->nrootgc--;
-        work -= SWEEPFREECOST;
-      }
-    }
-    if (*g->sweeppos != NULL) return 0;
-    /* ended: the survivors lead, the objects made meanwhile follow */
-    *g->sweeppos = g->rootgc;
-    g->rootgc = g->sweepgc;
-    g->sweepgc = NULL;
-    g->sweeppos = NULL;
-    g->sweep_obj_remaining = 0;
-    g->sweep_budget_ticks = 0;
+  while (g->sweepgc_active) {
+    if (work <= 0) return 0;
+    work -= sweepchains(L);
   }
+  g->sweep_budget_ticks = 0;
 
   if (luaZ_sizebuffer(&g->buff) > LUA_MINBUFFER*2) {
     size_t newsize = luaZ_sizebuffer(&g->buff) / 2;
@@ -1605,6 +1688,65 @@ void luaC_endsweep (lua_State *L) {
 }
 
 
+/* whether metatable `mt' makes its tables weak, or may yet, unseen; if not,
+   a script's write to it will tell (luaC_frozenwrite) */
+static int mayweaken (lua_State *L, Table *mt) {
+  if (mt == hvalue(defaultmeta(L))) return 0;
+  if (!isfrozen(mt) || (mt->extra_flags & TABLE_WRITTEN)) return 1;
+  if (fasttm(L, mt, TM_MODE) != NULL) return 1;
+  mt->extra_flags |= TABLE_ROOTS_META;
+  return 0;
+}
+
+
+/*
+** OpenSupCom: the frozen roots are a game's classes, thousands of tables of
+** hundreds of methods, each copied to every class below its own: 20 MB to
+** read for some thousand closures. A frozen table stays as it is till
+** something writes to it (luaC_frozenwrite), so what the roots hold that is
+** not frozen is found once, and the mark starts from a list of that. The few
+** that scripts do write to are traversed every time, as before; when another
+** joins them the list is made anew, once a collection finds no more of them.
+*/
+static void note_outlets (lua_State *L) {
+  global_State *g = G(L);
+  std::unordered_set<uint64_t> seen;
+  std::vector<TObject> found;
+  const auto note = [&](const TObject *o) {
+    if (!iscollectable(o)) return;
+    if (ttisstring(o) ? (tsvalue(o)->tsv.marked & STR_FIXED) != 0 : isfrozen(&rawgcvalue(o)->gch)) return;
+    if (seen.insert(o->u).second) found.push_back(*o);
+  };
+  if (g->outlets_stale) {
+    g->outlets_stale = 0;
+    g->outlets = NULL;
+    return;
+  }
+  if (g->outlets != NULL || g->nfrozenroots == 0) return;
+  g->nscannedroots = 0;
+  for (int k = 0; k < g->nfrozenroots; k++) {
+    Table *t = g->frozenroots[k];
+    if ((t->extra_flags & TABLE_WRITTEN) || mayweaken(L, t->metatable)) {
+      std::swap(g->frozenroots[k], g->frozenroots[g->nscannedroots]);
+      g->nscannedroots++;
+      continue;
+    }
+    for (int i = 0; i < sizearray(t); i++) note(&t->array[i]);
+    if (t->lsizenode == 0) continue;
+    for (int i = 0; i < sizenode(t); i++) {
+      const Node *n = gnode(t, i);
+      if (ttisnil(gval(n))) continue;
+      note(gkey(n));
+      note(gval(n));
+    }
+  }
+  Table *list = luaH_new(L, cast(int, found.size()), 0);
+  std::copy(found.begin(), found.end(), list->array);
+  g->outlets = list;
+  g->nlistedroots = g->nfrozenroots;
+}
+
+
 void luaC_collectgarbage (lua_State *L) {
   global_State *g = G(L);
   size_t deadmem;
@@ -1612,23 +1754,27 @@ void luaC_collectgarbage (lua_State *L) {
   g->gc_epoch++;
   g->index_cache_epoch++;
   luaC_endsweep(L);  /* the last collection's sweep ends before this one */
+  note_outlets(L);
+  /* what is new goes on a chain before anything is marked: without the memory
+     for that there is no collection, this time */
+  if (g->rootgc != NULL && !newchain(g)) return;
   g->currentwhite = otherwhite(g);  /* flip string white before marking */
   deadmem = mark(L);
   sweeplist(L, &g->rootudata, 0);
   if (g->lazysweep) {
     g->sweepstrgc = 0;
     g->sweepstr_active = 1;
-    g->sweepgc = g->rootgc;
-    g->rootgc = NULL;
-    g->sweeppos = &g->sweepgc;
     g->sweepdead = deadmem;
     g->sweep_obj_remaining = g->nrootgc;
-    g->sweep_budget_ticks = 60;  /* aim to finish cleanly before tick-70 GC */
+    begin_sweep(g);
+    g->sweep_budget_ticks = SWEEPBEATS + 1;  /* none in the next beat */
     g->GCthreshold = MAX_LUMEM;  /* no collection until this sweep ends */
   }
   else {
     sweepstrings(L, 0);
-    sweeplist(L, &g->rootgc, 0);
+    g->sweep_obj_remaining = g->nrootgc;
+    begin_sweep(g);
+    while (g->sweepgc_active) sweepchains(L);
     checkSizes(L, deadmem);
   }
   luaC_callGCTM(L);
@@ -1640,7 +1786,7 @@ void luaC_collectgarbage (lua_State *L) {
 ** Protos, and 0-upvalue C closures -- is most of the live heap, and a Lua 5.0
 ** collection marks and sweeps all of it every time. Freezing takes it out of
 ** both: a frozen object is fixed (its mark bit is `on' for good, so the mark
-** passes it by and weak tables keep it) and moves off `rootgc' to `frozengc',
+** passes it by and weak tables keep it) and moves off the chains to `frozengc',
 ** which only lua_close sweeps. Its strings are fixed too. Only plain tables
 ** (no metatable), immutable Protos, and 0-upvalue C closures freeze; a frozen
 ** table holding anything else -- an LClosure, a CClosure with upvalues, a
@@ -1649,9 +1795,28 @@ void luaC_collectgarbage (lua_State *L) {
 ** luaH_setnum, lua_setmetatable) makes a frozen table written to a root too.
 */
 
+/* a script writes to frozen table `t' */
 void luaC_frozenwrite (lua_State *L, Table *t) {
+  const int listed = testbit(t->marked, FROZENROOTBIT);
+  global_State *g = G(L);
+  if (t->extra_flags & TABLE_SHARED) luaH_unshare(L, t);
+  if ((listed || (t->extra_flags & TABLE_ROOTS_META)) && !(t->extra_flags & TABLE_WRITTEN))
+    g->outlets_stale = 1;
+  t->extra_flags |= TABLE_WRITTEN;
+  if (listed) g->frozen_write_epoch++;
+  else {
+    const int stale = g->outlets_stale;
+    luaC_frozenroot(L, t);
+    g->outlets_stale = stale;  /* (it held nothing of the list's) */
+  }
+}
+
+
+/* frozen table `t' holds something that is not */
+void luaC_frozenroot (lua_State *L, Table *t) {
   global_State *g = G(L);
   g->frozen_write_epoch++;
+  g->outlets_stale = 1;
   if (testbit(t->marked, FROZENROOTBIT)) return;
   luaM_growvector(L, g->frozenroots, g->nfrozenroots, g->sizefrozenroots,
                   Table *, MAX_INT, "frozen roots");
@@ -1732,18 +1897,29 @@ static void freeze_proto (lua_State *L, Proto *root_p) {
 }
 
 
-static void move_frozen_off_rootgc (global_State *g) {
-  GCObject **p = &g->rootgc;
+/* the frozen objects of a list go to `frozengc'; so many they were */
+static int move_frozen (global_State *g, GCObject **p) {
+  int moved = 0;
   GCObject *curr;
   while ((curr = *p) != NULL) {
     if (testbit(curr->gch.marked, FROZENBIT)) {
       *p = curr->gch.next;
       curr->gch.next = g->frozengc;
       g->frozengc = curr;
-      if (g->nrootgc > 0) g->nrootgc--;
+      moved++;
     }
     else p = &curr->gch.next;
   }
+  g->nrootgc -= cast(size_t, moved);
+  return moved;
+}
+
+/* (no sweep is under way) */
+void luaC_movefrozen (lua_State *L) {
+  global_State *g = G(L);
+  g->nnewgc -= move_frozen(g, &g->rootgc);
+  for (int i = 0; i < g->nchains; i++)
+    g->chains[i].n -= move_frozen(g, &g->chains[i].head);
 }
 
 
@@ -1752,19 +1928,19 @@ void luaC_freezeclosure (lua_State *L, Closure *cl) {
   if (cl->c.isC) {
     if (cl->c.nupvalues == 0 && !isfrozen(&cl->c)) {
       cl->c.marked |= cast(lu_byte, (1<<FROZENBIT) | (1<<4));
-      move_frozen_off_rootgc(G(L));
+      luaC_movefrozen(L);
     }
   }
   else {
     freeze_proto(L, cl->l.p);
-    move_frozen_off_rootgc(G(L));
+    luaC_movefrozen(L);
   }
 }
 
 
 static void freeze_cclosures_in_table (Table *t) {
   int i;
-  for (i = 0; i < t->sizearray; i++) {
+  for (i = 0; i < sizearray(t); i++) {
     const TObject *o = &t->array[i];
     if (ttisfunction(o)) {
       Closure *cl = clvalue(o);
@@ -1787,13 +1963,14 @@ static void freeze_cclosures_in_table (Table *t) {
 
 void luaC_freezecode (lua_State *L) {
   global_State *g = G(L);
-  GCObject *o;
-  luaC_endsweep(L);  /* every live object on `rootgc' */
-  for (o = g->rootgc; o != NULL; o = o->gch.next) {
-    if (o->gch.tt == LUA_TPROTO) {
-      freeze_proto(L, gcotop(o));
+  const auto freeze_protos = [L](GCObject *o) {
+    for (; o != NULL; o = o->gch.next) {
+      if (o->gch.tt == LUA_TPROTO) freeze_proto(L, gcotop(o));
     }
-  }
+  };
+  luaC_endsweep(L);  /* none is garbage found and not yet freed */
+  freeze_protos(g->rootgc);
+  for (int i = 0; i < g->nchains; i++) freeze_protos(g->chains[i].head);
   if (ttistable(gt(L))) {
     Table *globals = hvalue(gt(L));
     const TObject *moho;
@@ -1803,7 +1980,7 @@ void luaC_freezecode (lua_State *L) {
       luaC_freeze_static_tree(L, hvalue(moho));
     }
   }
-  move_frozen_off_rootgc(g);
+  luaC_movefrozen(L);
 }
 
 
@@ -1812,21 +1989,21 @@ void luaC_freeze (lua_State *L, Table *root) {
   Table **stack = NULL;
   int n = 0, size = 0;
   if (isfrozen(root) || !freezable(L, root)) return;
-  luaC_endsweep(L);  /* every object on `rootgc' */
+  luaC_endsweep(L);  /* none is garbage found and not yet freed */
   root->marked |= cast(lu_byte, (1<<FROZENBIT) | (1<<4));
   luaM_growvector(L, stack, n, size, Table *, MAX_INT, "freeze");
   stack[n++] = root;
   while (n > 0) {
     Table *t = stack[--n];
     int holdsother = 0;
-    int i = t->sizearray + sizenode(t) * 2;
+    int i = sizearray(t) + sizenode(t) * 2;
     while (i--) {
       const TObject *o;
-      if (i < t->sizearray) o = &t->array[i];
+      if (i < sizearray(t)) o = &t->array[i];
       else {
-        Node *nd = gnode(t, (i - t->sizearray) / 2);
+        Node *nd = gnode(t, (i - sizearray(t)) / 2);
         if (ttisnil(gval(nd))) continue;
-        o = ((i - t->sizearray) % 2) ? gkey(nd) : gval(nd);
+        o = ((i - sizearray(t)) % 2) ? gkey(nd) : gval(nd);
       }
       if (!iscollectable(o)) continue;
       if (ttisstring(o)) {
@@ -1853,10 +2030,10 @@ void luaC_freeze (lua_State *L, Table *root) {
       }
       else holdsother = 1;
     }
-    if (holdsother) luaC_frozenwrite(L, t);
+    if (holdsother) luaC_frozenroot(L, t);
   }
   luaM_freearray(L, stack, size, Table *);
-  move_frozen_off_rootgc(g);
+  luaC_movefrozen(L);
 }
 
 
@@ -1865,7 +2042,7 @@ void luaC_freeze_static_tree (lua_State *L, Table *root) {
   Table **stack = NULL;
   int n = 0, size = 0;
   if (isfrozen(root) || !freezable_static(L, root)) return;
-  luaC_endsweep(L);  /* every live object on `rootgc' */
+  luaC_endsweep(L);  /* none is garbage found and not yet freed */
   root->marked |= cast(lu_byte, (1u << FROZENBIT) | (1u << 4u));
   luaM_growvector(L, stack, n, size, Table *, MAX_INT, "freeze static");
   stack[n++] = root;
@@ -1873,7 +2050,7 @@ void luaC_freeze_static_tree (lua_State *L, Table *root) {
     Table *t = stack[--n];
     Table *mt = t->metatable;
     int holdsother = 0;
-    int i = t->sizearray + sizenode(t) * 2;
+    int i = sizearray(t) + sizenode(t) * 2;
     /* Traverse t->metatable so freezing a metatabled table never strands mt! */
     if (mt != NULL && mt != hvalue(defaultmeta(L))) {
       if (isfrozen(mt)) {
@@ -1890,11 +2067,11 @@ void luaC_freeze_static_tree (lua_State *L, Table *root) {
     }
     while (i--) {
       const TObject *o;
-      if (i < t->sizearray) o = &t->array[i];
+      if (i < sizearray(t)) o = &t->array[i];
       else {
-        Node *nd = gnode(t, (i - t->sizearray) / 2);
+        Node *nd = gnode(t, (i - sizearray(t)) / 2);
         if (ttisnil(gval(nd))) continue;
-        o = ((i - t->sizearray) % 2) ? gkey(nd) : gval(nd);
+        o = ((i - sizearray(t)) % 2) ? gkey(nd) : gval(nd);
       }
       if (!iscollectable(o)) continue;
       if (ttisstring(o)) {
@@ -1921,18 +2098,15 @@ void luaC_freeze_static_tree (lua_State *L, Table *root) {
       }
       else holdsother = 1;
     }
-    if (holdsother) luaC_frozenwrite(L, t);
+    if (holdsother) luaC_frozenroot(L, t);
   }
   luaM_freearray(L, stack, size, Table *);
-  move_frozen_off_rootgc(g);
+  luaC_movefrozen(L);
 }
 
 
 void luaC_link (lua_State *L, GCObject *o, lu_byte tt) {
-  o->gch.next = G(L)->rootgc;
-  G(L)->rootgc = o;
-  G(L)->nrootgc++;
   o->gch.marked = 0;
   o->gch.tt = tt;
+  luaC_relink(L, o);
 }
-

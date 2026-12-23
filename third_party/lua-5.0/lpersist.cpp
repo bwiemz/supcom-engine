@@ -248,7 +248,7 @@ class Persister {
     // into registry[2] (ARRAYSIZE_REF) on wire version 2 without mutating L_.
     reg_tbl_ = hvalue(registry(L_));
     for (GCObject *o : objs_) {
-      if (o->gch.tt == LUA_TTABLE && gcotoh(o)->array_n >= 0) {
+      if (o->gch.tt == LUA_TTABLE && arraycount(gcotoh(o)) >= 0) {
         array_n_tables_.push_back(gcotoh(o));
       }
     }
@@ -270,7 +270,7 @@ class Persister {
         for (Table *t : array_n_tables_) {
           TObject k, v;
           sethvalue(&k, t);
-          setnvalue(&v, static_cast<lua_Number>(t->array_n));
+          setnvalue(&v, static_cast<lua_Number>(arraycount(t)));
           merged_sizes_entries_.emplace_back(k, v);
         }
         sizes_lnhash_ = lnhash_for_count(merged_sizes_entries_.size());
@@ -307,7 +307,7 @@ class Persister {
         w_.u8(T_OBJECT);
         w_.u32(index_.at(valtogco(t)));
         w_.u8(T_NUMBER);
-        w_.num(static_cast<lua_Number>(t->array_n));
+        w_.num(static_cast<lua_Number>(arraycount(t)));
       }
     }
     if (!err_.empty()) return err_;
@@ -358,7 +358,7 @@ class Persister {
   // walks its chain to this node.
   static bool looked_up(const Table *h, const Node *n) {
     for (const Node *m = gnode(h, lmod(tsvalue(gkey(n))->tsv.hash, sizenode(h))); m != nullptr;
-         m = m->next) {
+         m = luaH_nextnode(h, m)) {
       if (m == n) {
         return true;
       }
@@ -373,7 +373,7 @@ class Persister {
       case LUA_TTABLE: {
         Table *h = gcotoh(o);
         if (h->metatable != hvalue(defaultmeta(L_))) add(valtogco(h->metatable));
-        for (int i = 0; i < h->sizearray; ++i) visit(&h->array[i]);
+        for (int i = 0; i < sizearray(h); ++i) visit(&h->array[i]);
         if (h->node != g_->dummynode) {
           for (int i = 0; i < sizenode(h); ++i) {
             Node *n = gnode(h, i);
@@ -470,7 +470,7 @@ class Persister {
       }
       case LUA_TTABLE: {
         Table *h = gcotoh(o);
-        std::int32_t arr_sz = h->sizearray;
+        std::int32_t arr_sz = sizearray(h);
         if (h == reg_tbl_ && has_synth_sizes_ && arr_sz < kArraySizeRef) arr_sz = kArraySizeRef;
         std::uint8_t b = (h->node == g_->dummynode) ? 0 : static_cast<std::uint8_t>(h->lsizenode + 1);
         if (h == existing_sizes_tbl_) b = static_cast<std::uint8_t>(sizes_lnhash_ + 1);
@@ -631,14 +631,14 @@ class Persister {
 
   void table(Table *h) {
     object(h->metatable != hvalue(defaultmeta(L_)) ? valtogco(h->metatable) : nullptr);
-    const int arr_sz = (h == reg_tbl_ && has_synth_sizes_ && h->sizearray < kArraySizeRef)
+    const int arr_sz = (h == reg_tbl_ && has_synth_sizes_ && sizearray(h) < kArraySizeRef)
                            ? kArraySizeRef
-                           : h->sizearray;
+                           : sizearray(h);
     for (int i = 0; i < arr_sz; ++i) {
       if (h == reg_tbl_ && has_synth_sizes_ && i == kArraySizeRef - 1) {
         w_.u8(T_OBJECT);
         w_.u32(synth_sizes_idx_);
-      } else if (i < h->sizearray) {
+      } else if (i < sizearray(h)) {
         value(&h->array[i]);
       } else {
         w_.u8(T_NIL);
@@ -659,7 +659,7 @@ class Persister {
     for (int i = 0; i < size && exact; ++i) {
       Node *n = gnode(h, i);
       const bool removed = ttisnil(gval(n));
-      if (ttisnil(gkey(n)) || ttype(gkey(n)) == LUA_TNONE) continue;
+      if (ttisnil(gkey(n)) || ttisdeadkey(gkey(n))) continue;
       if (removed && !dead_key_alive(h, n)) continue;  // written as a dead key
       if (hashes_by_address(gkey(n))) exact = false;
     }
@@ -667,12 +667,13 @@ class Persister {
     if (exact) {
       for (int i = 0; i < size; ++i) {
         Node *n = gnode(h, i);
-        if (ttype(gkey(n)) == LUA_TNONE) w_.u8(T_DEADKEY);
+        if (ttisdeadkey(gkey(n))) w_.u8(T_DEADKEY);
         else key(h, n);
         value(gval(n));
-        w_.i32(n->next ? static_cast<std::int32_t>(n->next - h->node) : -1);
+        const int next = luaH_link(h, i);
+        w_.i32(next == i ? -1 : next);
       }
-      w_.i32(static_cast<std::int32_t>(h->firstfree - h->node));
+      w_.i32(static_cast<std::int32_t>(h->firstfree));
     } else {
       // In the order the table iterates; a load inserts them again.
       std::uint32_t count = 0;
@@ -835,7 +836,7 @@ class Unpersister {
       if (ttistable(sv)) {
         Table *sizes = hvalue(sv);
         bool any_remaining = false;
-        for (int i = 0; i < sizes->sizearray; ++i) {
+        for (int i = 0; i < sizearray(sizes); ++i) {
           if (!ttisnil(&sizes->array[i])) {
             any_remaining = true;
             break;
@@ -854,9 +855,9 @@ class Unpersister {
                 lua_Number num = 0;
                 if (luaO_str2d(svalue(gval(n)), &num)) val = cast(int, num);
               }
-              if (val >= 0) hvalue(gkey(n))->array_n = val;
+              if (val >= 0) luaH_setcount(L_, hvalue(gkey(n)), val);
               setnilvalue(gval(n));
-              setttype(gkey(n), LUA_TNONE);
+              setdeadkey(gkey(n));
             } else if (sizes->metatable == sizes && ttisstring(gkey(n)) &&
                        std::strcmp(getstr(tsvalue(gkey(n))), "__mode") == 0) {
               // Legacy luaL getsizes() self-metatable weak-key marker.
@@ -912,23 +913,22 @@ class Unpersister {
     if (err.empty()) err = what;
   }
 
-  // The old heap's frozen objects are garbage like the rest of it: back on
-  // `rootgc', no longer marked, for the collection to free. (The strings
+  // The old heap's frozen objects are garbage like the rest of it: back with
+  // the others, no longer marked, for the collection to free. (The strings
   // they fixed stay: a state's own -- reserved words, metamethod names --
   // are fixed too, and must stay so.)
   void thaw() {
     for (GCObject *o = g_->frozengc; o != nullptr;) {
       GCObject *next = o->gch.next;
       o->gch.marked &= static_cast<lu_byte>(~((1 << FROZENBIT) | (1 << FROZENROOTBIT) | (1 << 4)));
-      o->gch.next = g_->rootgc;
-      g_->rootgc = o;
-      g_->nrootgc++;
+      luaC_relink(L_, o);
       o = next;
     }
     g_->frozengc = nullptr;
     luaM_freearray(L_, g_->frozenroots, g_->sizefrozenroots, Table *);
     g_->frozenroots = nullptr;
     g_->nfrozenroots = g_->sizefrozenroots = 0;
+    g_->outlets = nullptr;
     g_->frozen_write_epoch++;
   }
 
@@ -960,18 +960,8 @@ class Unpersister {
         luaS_fix(gcotots(c.o));
       }
     }
-    for (GCObject **p = &g_->rootgc; *p != nullptr;) {
-      GCObject *o = *p;
-      if (o->gch.marked & (1 << FROZENBIT)) {
-        *p = o->gch.next;
-        o->gch.next = g_->frozengc;
-        g_->frozengc = o;
-        if (g_->nrootgc > 0) g_->nrootgc--;
-      } else {
-        p = &o->gch.next;
-      }
-    }
-    for (Table *t : roots) luaC_frozenwrite(L_, t);
+    luaC_movefrozen(L_);
+    for (Table *t : roots) luaC_frozenroot(L_, t);
   }
 
   void make(Created &c) {
@@ -1109,7 +1099,7 @@ class Unpersister {
         return;
       }
       case T_MAIN: setthvalue(o, g_->mainthread); return;
-      case T_DEADKEY: setnilvalue(o); setttype(o, LUA_TNONE); return;
+      case T_DEADKEY: setdeadkey(o); return;
       case T_OBJECT: {
         const std::uint32_t n = r_.u32();
         if (n >= objs_.size()) return fail("a reference past the objects");
@@ -1252,7 +1242,7 @@ class Unpersister {
   void table(Table *h, const Created &c) {
     h->metatable = metatable();
     h->flags = 0;  // the metamethod cache refills as it is used
-    for (int i = 0; i < h->sizearray; ++i) value(&h->array[i]);
+    for (int i = 0; i < sizearray(h); ++i) value(&h->array[i]);
     if (c.b == 0) return;
     const int size = sizenode(h);
     const std::uint8_t layout = r_.u8();
@@ -1264,11 +1254,11 @@ class Unpersister {
         note_loaded_cobj_key(h, gkey(n), gval(n));
         const std::int32_t next = r_.i32();
         if (next < -1 || next >= size) return fail("a table chain past its nodes");
-        n->next = next < 0 ? nullptr : gnode(h, next);
+        luaH_setlink(h, i, next < 0 ? i : next);
       }
       const std::int32_t free = r_.i32();
       if (free < 0 || free >= size) return fail("a table's free node past its nodes");
-      h->firstfree = gnode(h, free);
+      h->firstfree = static_cast<unsigned int>(free);
     } else if (layout == L_INSERT) {
       const std::uint32_t count = r_.u32();
       for (std::uint32_t i = 0; i < count && err.empty() && r_.ok(); ++i) {
@@ -1276,7 +1266,7 @@ class Unpersister {
         value(&k);
         value(&v);
         if (!err.empty()) return;
-        if (ttisnil(&k) || ttype(&k) == LUA_TNONE) return fail("a nil table key");
+        if (ttisnil(&k) || ttisdeadkey(&k)) return fail("a nil table key");
         setobj(luaH_set(L_, h, &k), &v);
         note_loaded_cobj_key(h, &k, &v);
       }

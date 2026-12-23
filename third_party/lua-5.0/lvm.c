@@ -138,29 +138,18 @@ static const TObject *luaV_getnotable (lua_State *L, const TObject *t,
                                        TObject *key, int loop);
 
 static inline const TObject *fast_getstr (const Table *t, const TString *key) {
-  const Node *n = &t->node[lmod(key->tsv.hash, sizenode(t))];
-  do {
-    if (ttisstring(gkey(n)) && tsvalue(gkey(n)) == key)
-      return gval(n);
-    n = n->next;
-  } while (n != NULL);
-  return &luaO_nilobject;
+  const TObject *v = luaH_findstr(t, key);
+  return (v != NULL) ? v : &luaO_nilobject;
 }
 
 static inline TObject *fast_getstr_mut (Table *t, const TString *key) {
-  Node *n = &t->node[lmod(key->tsv.hash, sizenode(t))];
-  do {
-    if (ttisstring(gkey(n)) && tsvalue(gkey(n)) == key)
-      return gval(n);
-    n = n->next;
-  } while (n != NULL);
-  return NULL;
+  return luaH_findstr(t, key);
 }
 
 static inline unsigned int index_cache_slot (const Table *mt, const TString *key) {
-  size_t h = (cast(size_t, mt) >> 6u) ^ (cast(size_t, key) >> 4u);
-  h ^= h >> 11u;
-  return cast(unsigned int, h) & INDEX_CACHE_MASK;
+  uint64_t h = cast(uint64_t, cast(uintptr_t, mt)) + 3 * cast(uint64_t, cast(uintptr_t, key));
+  h *= UINT64_C(0x9E3779B97F4A7C15);
+  return cast(unsigned int, h >> 40) & INDEX_CACHE_MASK;
 }
 
 static inline void index_cache_store (global_State *g, const Table *mt,
@@ -424,12 +413,14 @@ static int luaV_strcmp (const TString *ls, const TString *rs) {
 
 int luaV_lessthan (lua_State *L, const TObject *l, const TObject *r) {
   int res;
+  if (ttisnumber(l) && ttisnumber(r)) {
+    /* (first: most comparisons are) */
+    return nvalue(l) < nvalue(r);
+  }
   if (ttype(l) != ttype(r)) {
     /* LuaPlus: mixed-type comparisons return false instead of error */
     return 0;
   }
-  else if (ttisnumber(l))
-    return nvalue(l) < nvalue(r);
   else if (ttisstring(l))
     return luaV_strcmp(tsvalue(l), tsvalue(r)) < 0;
   else if ((res = call_orderTM(L, l, r, TM_LT)) != -1)
@@ -440,12 +431,14 @@ int luaV_lessthan (lua_State *L, const TObject *l, const TObject *r) {
 
 static int luaV_lessequal (lua_State *L, const TObject *l, const TObject *r) {
   int res;
+  if (ttisnumber(l) && ttisnumber(r)) {
+    /* (first: most comparisons are) */
+    return nvalue(l) <= nvalue(r);
+  }
   if (ttype(l) != ttype(r)) {
     /* LuaPlus: mixed-type comparisons return false instead of error */
     return 0;
   }
-  else if (ttisnumber(l))
-    return nvalue(l) <= nvalue(r);
   else if (ttisstring(l))
     return luaV_strcmp(tsvalue(l), tsvalue(r)) <= 0;
   else if ((res = call_orderTM(L, l, r, TM_LE)) != -1)  /* first try `le' */
@@ -661,7 +654,7 @@ static void Arith (lua_State *L, StkId ra,
           } \
           else if (ttisnumber(rc)) { \
             lua_Number _n = nvalue(rc); \
-            if (_n >= 1.0 && _n <= cast(lua_Number, _h->sizearray)) { \
+            if (_n >= 1.0 && _n <= cast(lua_Number, sizearray(_h))) { \
               int _k = cast(int, _n); \
               if (cast(lua_Number, _k) == _n) { \
                 const TObject *_v = &_h->array[_k - 1]; \
@@ -740,7 +733,7 @@ static void Arith (lua_State *L, StkId ra,
             } \
             else if (ttisnumber(_kb)) { \
               lua_Number _n = nvalue(_kb); \
-              if (_n >= 1.0 && _n <= cast(lua_Number, _h->sizearray)) { \
+              if (_n >= 1.0 && _n <= cast(lua_Number, sizearray(_h))) { \
                 int _k = cast(int, _n); \
                 if (cast(lua_Number, _k) == _n) { \
                   TObject *_slot = &_h->array[_k - 1]; \
@@ -804,7 +797,7 @@ static void Arith (lua_State *L, StkId ra,
         TObject *rb = RKB(i); \
         TObject *rc = RKC(i); \
         if (ttisnumber(rb) && ttisnumber(rc)) { \
-          setnvalue(ra, lua_numfloat(nvalue(rb) + nvalue(rc))); \
+          setarithvalue(ra, lua_numfloat(nvalue(rb) + nvalue(rc))); \
         } \
         else { \
           Arith(L, ra, rb, rc, TM_ADD); \
@@ -816,7 +809,7 @@ static void Arith (lua_State *L, StkId ra,
         TObject *rb = RKB(i); \
         TObject *rc = RKC(i); \
         if (ttisnumber(rb) && ttisnumber(rc)) { \
-          setnvalue(ra, lua_numfloat(nvalue(rb) - nvalue(rc))); \
+          setarithvalue(ra, lua_numfloat(nvalue(rb) - nvalue(rc))); \
         } \
         else { \
           Arith(L, ra, rb, rc, TM_SUB); \
@@ -828,7 +821,7 @@ static void Arith (lua_State *L, StkId ra,
         TObject *rb = RKB(i); \
         TObject *rc = RKC(i); \
         if (ttisnumber(rb) && ttisnumber(rc)) { \
-          setnvalue(ra, lua_numfloat(nvalue(rb) * nvalue(rc))); \
+          setarithvalue(ra, lua_numfloat(nvalue(rb) * nvalue(rc))); \
         } \
         else { \
           Arith(L, ra, rb, rc, TM_MUL); \
@@ -840,7 +833,7 @@ static void Arith (lua_State *L, StkId ra,
         TObject *rb = RKB(i); \
         TObject *rc = RKC(i); \
         if (ttisnumber(rb) && ttisnumber(rc)) { \
-          setnvalue(ra, lua_numfloat(nvalue(rb) / nvalue(rc))); \
+          setarithvalue(ra, lua_numfloat(nvalue(rb) / nvalue(rc))); \
         } \
         else { \
           Arith(L, ra, rb, rc, TM_DIV); \
@@ -883,7 +876,7 @@ static void Arith (lua_State *L, StkId ra,
         const TObject *rb = RB(i); \
         if (ttistable(rb)) { \
           Table *h = hvalue(rb); \
-          int j = h->sizearray; \
+          int j = sizearray(h); \
           while (j > 0 && ttisnil(&h->array[j - 1])) j--; \
           setnvalue(ra, (lua_Number)j); \
         } \
@@ -1145,7 +1138,7 @@ static void Arith (lua_State *L, StkId ra,
           } \
           else if (ttisnumber(_ck)) { \
             lua_Number _kn = nvalue(_ck); \
-            if (_kn >= 1.0 && _kn <= cast(lua_Number, _h->sizearray)) { \
+            if (_kn >= 1.0 && _kn <= cast(lua_Number, sizearray(_h))) { \
               int _ki = cast(int, _kn); \
               if (cast(lua_Number, _ki) == _kn) { \
                 _idx = _ki; \
@@ -1154,7 +1147,7 @@ static void Arith (lua_State *L, StkId ra,
           } \
           if (_idx >= 0) { \
             int _found = 0; \
-            while (_idx < _h->sizearray) { \
+            while (_idx < sizearray(_h)) { \
               if (!ttisnil(&_h->array[_idx])) { \
                 int _j; \
                 setnvalue(ra + 2, cast(lua_Number, _idx + 1)); \

@@ -68,7 +68,7 @@ struct lua_longjmp;  /* defined in ldo.c */
 #define EXTRA_STACK   5
 
 
-#define BASIC_CI_SIZE           8
+#define BASIC_CI_SIZE           4  /* OpenSupCom: most threads call no deeper */
 
 #define BASIC_STACK_SIZE        (2*LUA_MINSTACK)
 
@@ -117,15 +117,6 @@ typedef struct CallInfo {
 #define ci_func(ci)	(clvalue((ci)->base - 1))
 
 
-#define THREAD_POOL_MAX         128
-#define TABLE_POOL_MAX          4096
-#define NODE2_POOL_MAX          2048
-#define NODE4_POOL_MAX          2048
-#define VEC3_POOL_MAX           4096
-#define LCLOSURE0_POOL_MAX      1024
-#define LCLOSURE1_POOL_MAX      1024
-#define UPVAL_POOL_MAX          1024
-
 #define INDEX_CACHE_SIZE        2048
 #define INDEX_CACHE_MASK        (INDEX_CACHE_SIZE - 1)
 
@@ -139,15 +130,42 @@ typedef struct IndexCacheEntry {
 /*
 ** `global state', shared by all threads of this state
 */
+typedef struct LeftPart {
+  void *block;
+  size_t bytes;
+} LeftPart;
+
+
+/*
+** OpenSupCom: some of the collectable objects. A list of all of them is slow
+** to sweep: each object must have come from memory before the next can be
+** asked for. So they are many short ones, and a sweep walks several at once.
+*/
+typedef struct GCChain {
+  GCObject *head;  /* linked by `next' */
+  int n;
+} GCChain;
+
+#define GCCHAIN	256  /* a chain's objects, at most */
+
+
 typedef struct global_State {
   stringtable strt;  /* hash table for strings */
-  GCObject *rootgc;  /* list of (almost) all collectable objects */
+  GCObject *rootgc;  /* the newest collectable objects (luaC_link) ... */
+  int nnewgc;  /* ... so many of them */
+  GCChain *chains;  /* (almost) all the others */
+  int nchains;
+  int sizechains;
   GCObject *rootudata;   /* (separated) list of all userdata */
   GCObject *tmudata;  /* list of userdata to be GC */
-  /* OpenSupCom (M224g): a lazy sweep -- the objects of the last collection
-     still to be swept, a slice at a time, and where it is in them */
-  GCObject *sweepgc;
-  GCObject **sweeppos;  /* NULL: no object sweep under way */
+  /* OpenSupCom (M224g): a sweep of the chains, a slice at a time when it is
+     lazy. The chains before `sweepkept' are what is left of those before
+     `sweepnext'; those from `sweepend' on were made since the collection. */
+  lu_byte sweepgc_active;
+  int sweepnext;
+  int sweepend;
+  int sweepkept;
+  GCObject **sweeptail;  /* the end of the last chain kept */
   lu_mem sweepdead;  /* the collection's dead memory, for its threshold */
   lu_byte lazysweep;  /* sweep `rootgc' and `strt' lazily (lua_setlazysweep) */
   /* OpenSupCom: 2-white lazy string sweep state */
@@ -155,9 +173,9 @@ typedef struct global_State {
   lu_byte sweepstr_active;  /* 1 while a lazy string-table sweep is in progress */
   int sweepstrgc;           /* next string-table bucket index to sweep */
   /* OpenSupCom: adaptive lazy-sweep backlog tracking */
-  size_t nrootgc;             /* objects currently linked on rootgc */
+  size_t nrootgc;             /* objects on `rootgc' and in the chains */
   size_t sweep_obj_remaining; /* remaining objects in active lazy sweep */
-  int sweep_budget_ticks;     /* beats remaining before next tick-70 GC */
+  int sweep_budget_ticks;     /* beats the active lazy sweep has left */
   /* OpenSupCom (M208c): collect only when told (lua_setmanualgc) --
      a collection leaves the threshold at MAX_LUMEM */
   lu_byte manualgc;
@@ -165,6 +183,13 @@ typedef struct global_State {
   struct Table **frozenroots;  /* frozen tables the mark traverses */
   int nfrozenroots;
   int sizefrozenroots;
+  struct Table *outlets;  /* what they hold that is not frozen (lgc.c: note_outlets), or NULL */
+  int outlets_stale;  /* a root they come from was written to, or is new */
+  int nscannedroots;  /* the first so many roots are traversed all the same */
+  int nlistedroots;  /* ... and so are those after these */
+  struct LeftPart *leftparts;  /* parts their owner wrote to and others share (luaH_unshare) */
+  int nleftparts;
+  int sizeleftparts;
   /* OpenSupCom: optional parallel-for callback for exact stop-the-world mark */
   lua_ParallelForFn parallel_for;
   void *parallel_ud;
@@ -177,7 +202,7 @@ typedef struct global_State {
   TObject _registry;
   TObject _defaultmeta;
   struct lua_State *mainthread;
-  Node dummynode[1];  /* common node array for all empty tables */
+  Node dummynode[2];  /* common node array for all empty tables, and its link */
   TString *tmname[TM_N];  /* array with tag-method names */
   Table *mt[NUM_TAGS + 1];  /* LuaPlus: per-type metatables (indexed by LUA_T* type) */
 
@@ -202,28 +227,7 @@ typedef struct global_State {
   /* OpenSupCom: L6a single-generation fast path for _c_sim_gen (0 = unset,
      0xFFFFFFFFu = mixed/non-integer, else unique u32 sim generation). */
   uint32_t single_sim_gen;
-  /* OpenSupCom: recycled coroutine structs / default stacks / default CIs */
-  struct lua_State *thread_pool[THREAD_POOL_MAX];
-  int nthread_pool;
-  TObject *stack_pool[THREAD_POOL_MAX];
-  int nstack_pool;
-  CallInfo *ci_pool[THREAD_POOL_MAX];
-  int nci_pool;
-  /* OpenSupCom: L6a intrusive small-object freelists (next ptr in first 8B) */
-  void *table_pool;
-  int ntable_pool;
-  void *node2_pool;
-  int nnode2_pool;
-  void *node4_pool;
-  int nnode4_pool;
-  void *vec3_pool;
-  int nvec3_pool;
-  void *lclosure0_pool;
-  int nlclosure0_pool;
-  void *lclosure1_pool;
-  int nlclosure1_pool;
-  void *upval_pool;
-  int nupval_pool;
+  struct Slab *slab;  /* OpenSupCom: its small blocks (lslab.h) */
 } global_State;
 
 
@@ -251,7 +255,6 @@ struct lua_State {
   lua_Hook hook;
   TObject _gt;  /* table of globals */
   GCObject *openupval;  /* list of open upvalues in this stack */
-  GCObject *gclist;
   struct lua_longjmp *errorJmp;  /* current error recover point */
   ptrdiff_t errfunc;  /* current error handling function (stack index) */
 };

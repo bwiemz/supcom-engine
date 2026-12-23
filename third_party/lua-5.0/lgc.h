@@ -18,7 +18,7 @@
 /*
 ** OpenSupCom (M224g): frozen objects (lua_freeze). A frozen table, Proto, or
 ** 0-upvalue CClosure is fixed (never collected, and not traversed by the mark),
-** and lives off `rootgc' (not swept). A frozen table that holds anything else
+** and lives off the chains (not swept). A frozen table that holds anything else
 ** -- an LClosure, a CClosure with upvalues, a userdata, a table that can't
 ** freeze -- or is written after it froze is a frozen root: the mark traverses
 ** it every collection, so what it holds lives.
@@ -46,11 +46,14 @@ void luaC_sweep (lua_State *L, int all);
 void luaC_collectgarbage (lua_State *L);
 int luaC_sweepstep (lua_State *L, int work);
 void luaC_endsweep (lua_State *L);
+void luaC_relink (lua_State *L, GCObject *o);
+void luaC_movefrozen (lua_State *L);
 void luaC_link (lua_State *L, GCObject *o, lu_byte tt);
 void luaC_freeze (lua_State *L, Table *t);
 void luaC_freeze_static_tree (lua_State *L, Table *t);
 void luaC_freezeclosure (lua_State *L, Closure *cl);
 void luaC_freezecode (lua_State *L);
+void luaC_frozenroot (lua_State *L, Table *t);
 void luaC_frozenwrite (lua_State *L, Table *t);
 struct global_State;
 void luaC_freeparscratch (struct global_State *g);

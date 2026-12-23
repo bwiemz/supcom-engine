@@ -185,7 +185,7 @@ TEST_CASE("A removed key is saved without a string made where its own was freed"
         TString* made = luaS_newlstr(a.L, text.data(), text.size());
         bool found = false;
         for (const Node* n = gnode(t, lmod(made->tsv.hash, sizenode(t))); n != nullptr;
-             n = n->next) {
+             n = luaH_nextnode(t, n)) {
             found = found || n == removed;
         }
         if (!found) {
