@@ -162,8 +162,7 @@ void check_collision_beam(SimState& sim, lua_State* L, EntityId beam_id, bool be
     if (!beam || beam->destroyed() || !beam->is_collision_beam()) return;
     const std::optional<Vector3> facing = pose(registry, *beam);
     if (!facing) return;
-    auto& setup = beam->beam_setup();
-    setup.check_clock = setup.check_interval + (before_step ? 1 : 0);
+    beam->beam_setup().check_clock = beam->beam_setup().check_interval + (before_step ? 1 : 0);
 
     const EntityId launcher_id = beam->beam_launcher_id();
     const Vector3 from = beam->pending_position();
@@ -249,7 +248,7 @@ void check_collision_beam(SimState& sim, lua_State* L, EntityId beam_id, bool be
         i32 owner_army = -1;
         if (const Entity* e = registry.find(launcher_id); e && !e->destroyed() && e->is_unit()) {
             const auto& owner = static_cast<const Unit&>(*e);
-            const i32 index = setup.weapon;
+            const i32 index = beam->beam_setup().weapon;
             passes_allies = index >= 0 && static_cast<size_t>(index) < owner.weapons().size() &&
                             owner.weapons()[static_cast<size_t>(index)]->ignores_ally;
             owner_army = owner.army();
@@ -311,7 +310,7 @@ void check_collision_beam(SimState& sim, lua_State* L, EntityId beam_id, bool be
     // CheckCollision, ahead of OnImpact). It runs no script.
     if (Entity* e = registry.find(launcher_id); e && !e->destroyed() && e->is_unit()) {
         auto& owner = static_cast<Unit&>(*e);
-        const i32 index = setup.weapon;
+        const i32 index = beam->beam_setup().weapon;
         if (index >= 0 && static_cast<size_t>(index) < owner.weapons().size()) {
             Weapon& weapon = *owner.weapons()[static_cast<size_t>(index)];
             const Entity* hit = hit_id ? registry.find(hit_id) : nullptr;
