@@ -105,8 +105,8 @@ void EntityRegistry::PooledEntityTable::insert(EntityId id, EntityPtr entity) {
             if (slot.key == kEmpty) break;
         }
     }
-    if ((used_ + 1) * 2 > slots_.size()) {
-        rebuild(std::max<size_t>(16, std::bit_ceil((live_ + 1) * 4)));
+    if (open_table_full(used_, slots_.size())) {
+        rebuild(open_table_slots(live_));
     }
     size_t i = home(key);
     while (slots_[i].key != kEmpty && slots_[i].key != kTombstone) i = (i + 1) & mask_;
@@ -347,7 +347,7 @@ void EntityRegistry::fingerprint(Fnv& f) const {
 std::array<u32, 16> EntityRegistry::family_counts() const {
     std::array<u32, 16> counts{};
     for (const Slot& slot : order_)
-        if (slot.entity) ++counts[slot.id.moho() >> 28];
+        if (slot.entity) ++counts[slot.entity->entity_id().moho() >> 28];
     return counts;
 }
 
@@ -368,10 +368,10 @@ EntityId EntityRegistry::register_entity(EntityPtr entity) {
     entity->set_registry(this);
     const u64 seq = next_seq_++;
     entity->set_registry_seq(seq);
-    order_.push_back({id, entity.get(), seq});
-    if (entity->is_unit()) unit_order_.push_back({id, entity.get(), seq});
+    order_.push_back({entity.get(), seq});
+    if (entity->is_unit()) unit_order_.push_back({entity.get(), seq});
     if (entity->is_prop()) {
-        prop_order_.push_back({id, entity.get(), seq});
+        prop_order_.push_back({entity.get(), seq});
         add_prop_checksum_entry(*entity);
         auto& prop = static_cast<Prop&>(*entity);
         prop.set_in_static_snapshot(false);
@@ -383,7 +383,7 @@ EntityId EntityRegistry::register_entity(EntityPtr entity) {
             bump_static_prop_gen();
         }
     } else {
-        non_prop_order_.push_back({id, entity.get(), seq});
+        non_prop_order_.push_back({entity.get(), seq});
     }
     live_.insert(entity.get());
     walk_.push_back(id);
@@ -677,6 +677,28 @@ void EntityRegistry::wake(Entity& entity) {
     walk_.push_back(entity.entity_id());
 }
 
+void EntityRegistry::prefetch_unit_state(const Entity* unit) noexcept {
+    if (unit) static_cast<const Unit*>(unit)->prefetch_state();
+}
+
+void EntityRegistry::prefetch_orders(size_t at) const noexcept {
+    constexpr size_t kFindAhead = 12;
+    constexpr size_t kUnitAhead = 6;
+    constexpr size_t kOrderAhead = 3;
+    if (at + kFindAhead < orders_.size()) prefetch_find(orders_[at + kFindAhead]);
+    if (at + kUnitAhead < orders_.size()) {
+        // Only units have orders: an id whose unit is gone finds nothing.
+        if (const Entity* e = find(orders_[at + kUnitAhead])) {
+            static_cast<const Unit*>(e)->prefetch_orders();
+        }
+    }
+    if (at + kOrderAhead < orders_.size()) {
+        if (const Entity* e = find(orders_[at + kOrderAhead])) {
+            static_cast<const Unit*>(e)->prefetch_first_order();
+        }
+    }
+}
+
 Unit* EntityRegistry::orders_unit(size_t at) const {
     Entity* e = find(orders_[at]);
     if (!e || !e->is_unit()) {
@@ -926,7 +948,20 @@ void EntityRegistry::advance_coords() {
         std::sort(dirty_coords_batch_.begin(), dirty_coords_batch_.end(),
                   [](const DirtyCoordEntry& a, const DirtyCoordEntry& b) { return a.seq < b.seq; });
     }
-    for (const DirtyCoordEntry& entry : dirty_coords_batch_) {
+    for (size_t i = 0; i < dirty_coords_batch_.size(); ++i) {
+        if (i + kPassAhead < dirty_coords_batch_.size()) {
+            if (const Entity* ahead = dirty_coords_batch_[i + kPassAhead].entity) {
+                ahead->prefetch_head();
+                ahead->prefetch_move();
+            }
+        }
+        if (i + 4 < dirty_coords_batch_.size()) {
+            if (const Entity* ahead = dirty_coords_batch_[i + 4].entity;
+                ahead && ahead->is_unit()) {
+                static_cast<const Unit*>(ahead)->prefetch_motion();
+            }
+        }
+        const DirtyCoordEntry& entry = dirty_coords_batch_[i];
         Entity* e = entry.entity;
         if (!e || !e->in_registry()) {
             continue;
@@ -2252,7 +2287,7 @@ std::vector<EntityId> EntityRegistry::take_pending_kill_cleanup() const {
         for (const Slot& slot : unit_order_) {
             if (!slot.entity) continue;
             if (static_cast<const Unit&>(*slot.entity).needs_kill_cleanup()) {
-                pending_kill_cleanup_.push_back(slot.id);
+                pending_kill_cleanup_.push_back(slot.entity->entity_id());
             }
         }
     }

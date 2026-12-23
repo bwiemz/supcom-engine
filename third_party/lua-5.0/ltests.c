@@ -300,16 +300,16 @@ static int table_query (lua_State *L) {
   luaL_checktype(L, 1, LUA_TTABLE);
   t = hvalue(func_at(L, 1));
   if (i == -1) {
-    lua_pushintegral(L, t->sizearray);
+    lua_pushintegral(L, sizearray(t));
     lua_pushintegral(L, sizenode(t));
     lua_pushintegral(L, t->firstfree - t->node);
   }
-  else if (i < t->sizearray) {
+  else if (i < sizearray(t)) {
     lua_pushintegral(L, i);
     luaA_pushobject(L, &t->array[i]);
     lua_pushnil(L); 
   }
-  else if ((i -= t->sizearray) < sizenode(t)) {
+  else if ((i -= sizearray(t)) < sizenode(t)) {
     if (!ttisnil(gval(gnode(t, i))) ||
         ttisnil(gkey(gnode(t, i))) ||
         ttisnumber(gkey(gnode(t, i)))) {

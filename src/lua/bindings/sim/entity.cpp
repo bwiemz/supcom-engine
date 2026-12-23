@@ -140,12 +140,11 @@ static int entity_SetAmbientSound(lua_State* L) {
                 cur && cur->bank == bank_sv && cur->cue == cue_sv && cur->lod_cutoff == lod_sv) {
                 continue;
             }
-            e->set_ambient_sound(slots[i], std::string(bank_sv), std::string(cue_sv),
-                                 std::string(lod_sv));
+            e->set_ambient_sound(slots[i], bank_sv, cue_sv, lod_sv);
         } else {
             std::string bank, cue, lod;
             if (!extract_sound_table(L, arg, bank, cue, &lod)) cue.clear();
-            e->set_ambient_sound(slots[i], std::move(bank), std::move(cue), std::move(lod));
+            e->set_ambient_sound(slots[i], bank, cue, lod);
         }
     }
     return 0;

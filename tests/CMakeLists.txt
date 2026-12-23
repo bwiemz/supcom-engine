@@ -10,6 +10,10 @@ add_executable(osc_tests
     test_bench.cpp
     test_render_bench.cpp
     test_lua_gc.cpp
+    test_lua_values.cpp
+    test_stable_queue.cpp
+    test_open_table.cpp
+    test_crowd_parity.cpp
     test_script_hooks.cpp
     test_lua_bytes.cpp
     test_game_mods.cpp

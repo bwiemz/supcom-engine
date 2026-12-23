@@ -125,10 +125,9 @@ u8 map_caps(const blueprints::Footprint& fp, const map::Terrain& terrain, i32 x0
 
     const f32 water = terrain.has_water() ? terrain.water_elevation() : kNoWater;
     if (single) {
-        const auto idx = static_cast<size_t>(z0) * static_cast<size_t>(terrain.map_width()) +
-                         static_cast<size_t>(x0);
-        if (terrain.has_pow2_cell_lut()) {
-            const map::Terrain::CellCaps& c = terrain.cell_caps_lut()[idx];
+        if (terrain.has_pow2_scale()) {
+            map::Terrain::CellCaps c;
+            terrain.cell_caps_row(x0, x0 + 1, z0, &c);
             if (c.blocking != 0) return 0;
             const f32 scale = hm.scale();
             const f32 lowest = static_cast<f32>(c.min_raw) * scale;
@@ -142,7 +141,8 @@ u8 map_caps(const blueprints::Footprint& fp, const map::Terrain& terrain, i32 x0
             }
             return caps;
         }
-        const map::Terrain::CellCapsF32& c = terrain.cell_caps_f32_lut()[idx];
+        map::Terrain::CellCapsF32 c;
+        terrain.cell_caps_row(x0, x0 + 1, z0, &c);
         if (c.blocking != 0) return 0;
         u8 caps = fp.caps;
         if (fp.min_water_depth > water - c.highest) caps &= static_cast<u8>(~kWaterSubSeabed);

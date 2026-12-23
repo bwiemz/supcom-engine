@@ -10,14 +10,82 @@ extern "C" {
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <functional>
 #include <iterator>
+#include <mutex>
+#include <unordered_map>
 #include <utility>
 
 namespace osc::sim {
 
+const std::vector<CategoryExpr::Term>& CategoryExpr::no_terms() {
+    static const std::vector<Term> none;
+    return none;
+}
+
+std::vector<CategoryExpr::Term>& CategoryExpr::own_terms() {
+    if (!terms_) terms_ = std::make_shared<std::vector<Term>>();
+    else if (terms_.use_count() > 1) terms_ = std::make_shared<std::vector<Term>>(*terms_);
+    return *terms_;
+}
+
+size_t CategoryExpr::hash() const {
+    size_t hash = terms().size();
+    for (const Term& term : terms()) {
+        hash = hash * 0x100000001B3ull ^ (static_cast<size_t>(term.op) << 32u | term.id);
+    }
+    return hash;
+}
+
+namespace {
+
+/// The one copy kept of each distinct `Value` given it. Scripts can make them without end, so
+/// it holds only so many: those it lets go live on in whoever has them.
+template <class Value> class Shared {
+public:
+    template <class Same> Value of(size_t hash, Value value, const Same& same) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        const auto [first, last] = values_.equal_range(hash);
+        for (auto it = first; it != last; ++it) {
+            if (same(it->second, value)) return it->second;
+        }
+        constexpr size_t kMost = 4096;
+        if (values_.size() >= kMost) values_.clear();
+        values_.emplace(hash, value);
+        return value;
+    }
+
+private:
+    std::mutex mutex_;
+    std::unordered_multimap<size_t, Value> values_;
+};
+
+} // namespace
+
+CategoryExpr CategoryExpr::shared() && {
+    if (empty()) return {};
+    static Shared<CategoryExpr> pool;
+    own_terms().shrink_to_fit();
+    return pool.of(hash(), std::move(*this), std::equal_to<>());
+}
+
+CategoryList::CategoryList(std::vector<CategoryExpr> rules) {
+    if (rules.empty()) return;
+    size_t hash = rules.size();
+    for (CategoryExpr& rule : rules) {
+        rule = std::move(rule).shared();
+        hash = hash * 0x100000001B3ull ^ rule.hash();
+    }
+    rules.shrink_to_fit();
+    using Rules = std::shared_ptr<const std::vector<CategoryExpr>>;
+    static Shared<Rules> pool;
+    rules_ = pool.of(hash, std::make_shared<const std::vector<CategoryExpr>>(std::move(rules)),
+                     [](const Rules& a, const Rules& b) { return *a == *b; });
+}
+
 CategoryExpr CategoryExpr::all() {
     CategoryExpr e;
-    e.terms_.push_back({Op::All, 0, {}});
+    e.own_terms().push_back({Op::All, 0, {}});
     return e;
 }
 
@@ -25,18 +93,18 @@ CategoryExpr CategoryExpr::name(std::string category) {
     if (category == "ALLUNITS") return all();
     const u32 id = CategoryIds::intern(category);
     CategoryExpr e;
-    e.terms_.push_back({Op::Name, id, std::move(category)});
+    e.own_terms().push_back({Op::Name, id, std::move(category)});
     return e;
 }
 
 CategoryExpr CategoryExpr::combine(Op op, CategoryExpr left, CategoryExpr right) {
     if (!combines(op)) return {};
-    std::vector<Term>& terms = left.terms_;
+    std::vector<Term>& terms = left.own_terms();
     if (terms.empty()) terms.emplace_back(); // an operand that matches nothing
-    if (right.terms_.empty()) terms.emplace_back();
-    else
-        terms.insert(terms.end(), std::make_move_iterator(right.terms_.begin()),
-                     std::make_move_iterator(right.terms_.end()));
+    std::vector<Term>& others = right.own_terms();
+    if (others.empty()) others.emplace_back();
+    terms.insert(terms.end(), std::make_move_iterator(others.begin()),
+                 std::make_move_iterator(others.end()));
     terms.push_back({op, 0, {}});
     return left;
 }
@@ -50,12 +118,12 @@ std::optional<CategoryExpr> CategoryExpr::from_terms(std::vector<Term> terms) {
     }
     if (operands != 1) return std::nullopt;
     CategoryExpr e;
-    if (terms.size() > 1 || terms.front().op != Op::None) e.terms_ = std::move(terms);
+    if (terms.size() > 1 || terms.front().op != Op::None) e.own_terms() = std::move(terms);
     return e;
 }
 
 bool CategoryExpr::matches(const std::unordered_set<std::string>& categories) const {
-    return category_holds(terms_, [&](const Term& term) {
+    return category_holds(terms(), [&](const Term& term) {
         // ALLUNITS: anything but a projectile (whose set holds ALLPROJECTILES).
         return term.op == Op::All ? categories.count("ALLPROJECTILES") == 0
                                   : categories.count(term.name) > 0;
@@ -64,7 +132,7 @@ bool CategoryExpr::matches(const std::unordered_set<std::string>& categories) co
 
 bool CategoryExpr::matches(const CategoryBits& categories) const {
     static const CategoryName kAllProjectiles{"ALLPROJECTILES"};
-    return category_holds(terms_, [&](const Term& term) {
+    return category_holds(terms(), [&](const Term& term) {
         return term.op == Op::All ? !categories.test(kAllProjectiles.id) : categories.test(term.id);
     });
 }

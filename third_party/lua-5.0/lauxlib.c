@@ -315,7 +315,7 @@ void luaL_setn (lua_State *L, int t, int n) {
         return;
       }
     }
-    h->array_n = (n >= 0) ? n : -1;
+    luaH_setcount(L, h, (n >= 0) ? n : -1);
     return;
   }
   lua_pushliteral(L, "n");
@@ -345,10 +345,10 @@ int luaL_getn (lua_State *L, int t) {
       if (nk == NULL) nk = g->n_key = luaS_newliteral(L, "n");
       if ((n = obj_checkint(luaH_getstr(h, nk))) >= 0) return n;
     }
-    if (h->array_n >= 0) return h->array_n;
+    if (arraycount(h) >= 0) return arraycount(h);
     n = 0;
-    while (n < h->sizearray && !ttisnil(&h->array[n])) n++;
-    if (n == h->sizearray && h->lsizenode > 0) {
+    while (n < sizearray(h) && !ttisnil(&h->array[n])) n++;
+    if (n == sizearray(h) && h->lsizenode > 0) {
       while (!ttisnil(luaH_getnum(h, n + 1))) n++;
     }
     return n;

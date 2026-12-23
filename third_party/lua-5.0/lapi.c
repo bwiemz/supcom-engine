@@ -551,6 +551,16 @@ LUA_API void lua_createtable (lua_State *L, int narr, int nrec) {
 }
 
 
+LUA_API void lua_sharefrozen (lua_State *L) {
+  lua_lock(L);
+  luaH_share(L, G(L)->frozengc);
+  /* (no cache may keep a place in the parts given up) */
+  G(L)->index_cache_epoch++;
+  G(L)->gc_epoch++;
+  lua_unlock(L);
+}
+
+
 LUA_API int lua_getmetatable (lua_State *L, int objindex) {
   const TObject *obj;
   Table *mt = NULL;
@@ -852,7 +862,7 @@ LUA_API void lua_setmanualgc (lua_State *L, int on) {
   lua_lock(L);
   g = G(L);
   g->manualgc = cast(lu_byte, on != 0);
-  if (g->sweeppos == NULL && !g->sweepstr_active)  /* (a sweep under way sets it as it ends) */
+  if (!g->sweepgc_active && !g->sweepstr_active)  /* (a sweep under way sets it as it ends) */
     g->GCthreshold = on ? MAX_LUMEM : 2*g->nblocks;
   lua_unlock(L);
 }
@@ -896,7 +906,7 @@ LUA_API int lua_isfrozen (lua_State *L, int idx) {
   lua_lock(L);
   o = luaA_indexAcceptable(L, idx);
   if (o != NULL && iscollectable(o)) {
-    res = isfrozen(&o->value.gc->gch) != 0 ? 1 : 0;
+    res = isfrozen(&gcvalue(o)->gch) != 0 ? 1 : 0;
   }
   lua_unlock(L);
   return res;
@@ -1002,16 +1012,8 @@ static void *to_userdata_ptr (const TObject *o) {
 }
 
 static inline const TObject *fast_getstr (const Table *t, const TString *key) {
-  if (t->lsizenode == 0) return &luaO_nilobject;
-  {
-    const Node *n = gnode(t, lmod(key->tsv.hash, sizenode(t)));
-    do {
-      if (ttisstring(gkey(n)) && tsvalue(gkey(n)) == key)
-        return gval(n);
-      n = n->next;
-    } while (n);
-  }
-  return &luaO_nilobject;
+  const TObject *v = luaH_findstr(t, key);
+  return (v != NULL) ? v : &luaO_nilobject;
 }
 
 static inline const TObject *fast_index_acceptable (lua_State *L, int idx) {
@@ -1264,7 +1266,7 @@ LUA_API int lua_push_update_vec3_ref (lua_State *L, int ref,
     return 0;
   }
   t = hvalue(v);
-  if (t->sizearray < 3 || isfrozen(t)) {
+  if (sizearray(t) < 3 || isfrozen(t)) {
     lua_unlock(L);
     return 0;
   }
@@ -1285,7 +1287,7 @@ LUA_API int lua_read_vec3 (lua_State *L, int idx, float out[3]) {
   o = fast_index_acceptable(L, idx);
   if (o != NULL && ttistable(o)) {
     t = hvalue(o);
-    if (t->sizearray >= 3 &&
+    if (sizearray(t) >= 3 &&
         ttisnumber(&t->array[0]) &&
         ttisnumber(&t->array[1]) &&
         ttisnumber(&t->array[2])) {
@@ -1370,17 +1372,17 @@ static int fast_registry_ref (lua_State *L, const TObject *val) {
     return ref;
   }
   {
-    int n = reg->array_n;
+    int n = arraycount(reg);
     if (n < 0) {
       n = 0;
-      while (n < reg->sizearray && !ttisnil(&reg->array[n])) n++;
-      if (n == reg->sizearray && reg->lsizenode > 0) {
+      while (n < sizearray(reg) && !ttisnil(&reg->array[n])) n++;
+      if (n == sizearray(reg) && reg->lsizenode > 0) {
         while (!ttisnil(luaH_getnum(reg, n + 1))) n++;
       }
     }
     if (n < 2) n = 2;  /* RESERVED_REFS */
     ref = n + 1;
-    reg->array_n = ref;
+    luaH_setcount(L, reg, ref);
     setobj2t(luaH_setnum(L, reg, ref), val);
     return ref;
   }
@@ -1630,6 +1632,21 @@ LUA_API int lua_resume_thread_fast (lua_State *co, int *out_kind,
   if (out_kind) *out_kind = LUA_THREAD_YIELD_NONE;
   lua_unlock(co);
   return 0;
+}
+
+
+LUA_API void lua_retirethread (lua_State *co) {
+  /* the function's entry, two free slots, and what an error may need */
+  const int stacksize = 1 + 2 + EXTRA_STACK;
+  lua_lock(co);
+  luaF_close(co, co->stack);
+  co->ci = co->base_ci;
+  co->ci->state = CI_C;
+  co->base = co->top = co->ci->base = co->stack + 1;
+  co->ci->top = co->top + 1;
+  luaD_reallocCI(co, 1);
+  luaD_reallocstack(co, stacksize);
+  lua_unlock(co);
 }
 
 

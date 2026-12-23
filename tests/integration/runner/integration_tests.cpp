@@ -21878,8 +21878,8 @@ void test_gameui(TestContext& ctx, const std::function<void(int)>& pump_frames,
     )");
     play(1);
     {
-        const auto& q =
-            planes.size() == 6 ? planes[5]->command_queue() : std::deque<osc::sim::UnitCommand>{};
+        const auto& q = planes.size() == 6 ? planes[5]->command_queue()
+                                           : osc::StableQueue<osc::sim::UnitCommand>{};
         if (q.size() == 2 && q.back().type == osc::sim::CommandType::Dock &&
             q.back().target_id == pads[1]->entity_id())
             spdlog::info("[PASS] Test 10x4: queued, a plane docks nearest where its orders end");

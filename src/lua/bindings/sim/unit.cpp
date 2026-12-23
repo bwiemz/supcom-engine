@@ -155,14 +155,14 @@ static int unit_PlayUnitAmbientSound(lua_State* L) {
         std::string cue(cue_p, cue_len);
         std::string lod = (lod_p && lod_len > 0) ? std::string(lod_p, lod_len) : std::string{};
         lua_pop(L, 3);
-        e->set_ambient_sound(name, std::move(bank), std::move(cue), std::move(lod));
+        e->set_ambient_sound(name, bank, cue, lod);
         lua_pushboolean(L, 1);
         return 1;
     }
     std::string bank, cue, lod;
     const bool ok = extract_sound_table(L, lua_gettop(L), bank, cue, &lod);
     lua_pop(L, 3);
-    if (ok) e->set_ambient_sound(name, std::move(bank), std::move(cue), std::move(lod));
+    if (ok) e->set_ambient_sound(name, bank, cue, lod);
     lua_pushboolean(L, ok ? 1 : 0);
     return 1;
 }
@@ -920,7 +920,7 @@ bool push_unit_weapon_fast(lua_State* L, sim::Unit* unit, int unit_tbl, i32 idx)
     lua_rawset(L, -3);
     // FA accesses weapon.Label (property, not method) in Unit.OnCreate line 299
     lua_pushhostkey(L, LUA_HOSTKEY_LABEL, "Label");
-    lua_pushlstring(L, weapon->label.data(), weapon->label.size());
+    lua_pushlstring(L, weapon->label.str().data(), weapon->label.size());
     lua_rawset(L, -3);
 
     // Class: the unit's weapon class for this label (unit:GetWeaponClass,
@@ -942,7 +942,7 @@ bool push_unit_weapon_fast(lua_State* L, sim::Unit* unit, int unit_tbl, i32 idx)
         lua_gettable(L, utable);
         if (lua_isfunction(L, -1)) {
             lua_pushvalue(L, utable);
-            lua_pushlstring(L, weapon->label.data(), weapon->label.size());
+            lua_pushlstring(L, weapon->label.str().data(), weapon->label.size());
             if (lua_pcall(L, 2, 1, 0) != 0) {
                 sim::log_script_warning(unit, "GetWeaponClass", lua_tostring(L, -1));
             } else if (lua_istable(L, -1)) {
@@ -1050,25 +1050,25 @@ static int unit_SetConsumptionPerSecondMass(lua_State* L) {
 
 static int unit_GetProductionPerSecondEnergy(lua_State* L) {
     auto* u = check_unit(L);
-    lua_pushnumber(L, u ? u->economy().production_energy : 0);
+    lua_pushnumber(L, u ? u->economy_ro().production_energy : 0);
     return 1;
 }
 
 static int unit_GetProductionPerSecondMass(lua_State* L) {
     auto* u = check_unit(L);
-    lua_pushnumber(L, u ? u->economy().production_mass : 0);
+    lua_pushnumber(L, u ? u->economy_ro().production_mass : 0);
     return 1;
 }
 
 static int unit_GetConsumptionPerSecondEnergy(lua_State* L) {
     auto* u = check_unit(L);
-    lua_pushnumber(L, u ? u->economy().consumption_energy : 0);
+    lua_pushnumber(L, u ? u->economy_ro().consumption_energy : 0);
     return 1;
 }
 
 static int unit_GetConsumptionPerSecondMass(lua_State* L) {
     auto* u = check_unit(L);
-    lua_pushnumber(L, u ? u->economy().consumption_mass : 0);
+    lua_pushnumber(L, u ? u->economy_ro().consumption_mass : 0);
     return 1;
 }
 
@@ -1356,7 +1356,7 @@ static int unit_GetResourceConsumed(lua_State* L) {
         lua_pushnumber(L, 1.0);
         return 1;
     }
-    lua_pushnumber(L, u->economy().resource_consumed);
+    lua_pushnumber(L, u->economy_ro().resource_consumed);
     return 1;
 }
 

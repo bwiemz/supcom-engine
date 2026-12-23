@@ -94,8 +94,7 @@ void raster_direct_column_major(std::vector<i8>& cells, u32 width_u, u32 height_
 } // namespace
 
 IntelGrid::IntelGrid(u32 map_width, u32 map_height, u32 cell_size)
-    : cell_(std::max<u32>(cell_size, 1)), width_(map_width / cell_), height_(map_height / cell_),
-      cells_(static_cast<size_t>(width_) * height_, 0) {}
+    : cell_(std::max<u32>(cell_size, 1)), width_(map_width / cell_), height_(map_height / cell_) {}
 
 i32 IntelGrid::cell_x(f32 x) const {
     return static_cast<i32>(std::floor(x * (1.0f / static_cast<f32>(cell_))));
@@ -132,7 +131,8 @@ bool IntelGrid::any_in(f32 x0, f32 z0, f32 x1, f32 z1) const {
 }
 
 void IntelGrid::raster_cells(i32 gx, i32 gz, u32 radius_cells, i8 delta) {
-    if (cells_.empty() || radius_cells == 0 || delta == 0) return;
+    if (empty() || radius_cells == 0 || delta == 0) return;
+    want_cells();
     const auto r = static_cast<i32>(radius_cells);
     if (r > kMaxExactSpanRadius) {
         raster_direct_column_major(cells_, width_, height_, gx, gz, r, delta);
@@ -168,8 +168,9 @@ void IntelGrid::raster_cells(i32 gx, i32 gz, u32 radius_cells, i8 delta) {
 }
 
 void IntelGrid::move_circle(i32 old_gx, i32 old_gz, i32 new_gx, i32 new_gz, u32 radius_cells) {
-    if (cells_.empty() || radius_cells == 0) return;
+    if (empty() || radius_cells == 0) return;
     if (old_gx == new_gx && old_gz == new_gz) return;
+    want_cells();
     const auto r = static_cast<i32>(radius_cells);
     if (r > kMaxExactSpanRadius) {
         raster_direct_column_major(cells_, width_, height_, old_gx, old_gz, r, -1);

@@ -161,7 +161,7 @@ TEST_CASE("A weapon passes over a unit on the ground off the map, and one its un
 
 TEST_CASE("A weapon with no target priorities picks no unit", "[weapon][targets]") {
     Scene s;
-    s.weapon->target_priorities.clear();
+    s.weapon->target_priorities = {};
     s.ticks(5);
     CHECK_FALSE(s.weapon->target_entity_id);
 }

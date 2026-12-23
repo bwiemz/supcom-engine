@@ -909,8 +909,8 @@ TEST_CASE("Only a hovering aircraft guarding with nothing to do flies winged: no
     attack.target_pos = {80.0f, 10.0f, 100.0f};
     attack.from_guard = true;
     g.push_command(attack, false);
-    std::swap(const_cast<std::deque<osc::sim::UnitCommand>&>(g.command_queue()).front(),
-              const_cast<std::deque<osc::sim::UnitCommand>&>(g.command_queue()).back());
+    std::swap(const_cast<osc::StableQueue<osc::sim::UnitCommand>&>(g.command_queue()).front(),
+              const_cast<osc::StableQueue<osc::sim::UnitCommand>&>(g.command_queue()).back());
     CHECK_FALSE(osc::sim::flies_winged_on_guard(g));
     CHECK(osc::sim::circles(g));
 }

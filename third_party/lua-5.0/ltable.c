@@ -21,6 +21,9 @@
 ** performance penalties.
 */
 
+#include <string_view>
+#include <unordered_set>
+
 #include <string.h>
 
 #define ltable_c
@@ -145,10 +148,10 @@ static int luaH_index (lua_State *L, Table *t, StkId key) {
       luaG_runerror(L, "invalid key for `next'");
     i = cast(int, (cast(const lu_byte *, v) -
                    cast(const lu_byte *, gval(gnode(t, 0)))) / sizeof(Node));
-    return i + t->sizearray;
+    return i + sizearray(t);
   }
   i = arrayindex(key);
-  if (0 <= i && i <= t->sizearray) {  /* is `key' inside array part? */
+  if (0 <= i && i <= sizearray(t)) {  /* is `key' inside array part? */
     return i-1;  /* yes; that's the index (corrected to C) */
   }
   else {
@@ -157,14 +160,14 @@ static int luaH_index (lua_State *L, Table *t, StkId key) {
       luaG_runerror(L, "invalid key for `next'");
     i = cast(int, (cast(const lu_byte *, v) -
                    cast(const lu_byte *, gval(gnode(t, 0)))) / sizeof(Node));
-    return i + t->sizearray;  /* hash elements are numbered after array ones */
+    return i + sizearray(t);  /* hash elements are numbered after array ones */
   }
 }
 
 
 int luaH_next (lua_State *L, Table *t, StkId key) {
   int i = luaH_index(L, t, key);  /* find original element */
-  for (i++; i < t->sizearray; i++) {  /* try first array part */
+  for (i++; i < sizearray(t); i++) {  /* try first array part */
     if (!ttisnil(&t->array[i])) {  /* a non-nil value? */
       setnvalue(key, cast(lua_Number, i+1));
       setobj2s(key+1, &t->array[i]);
@@ -173,7 +176,7 @@ int luaH_next (lua_State *L, Table *t, StkId key) {
   }
   if (t->lsizenode > 0) {
     int nsize = sizenode(t);
-    for (i -= t->sizearray; i < nsize; i++) {  /* then hash part */
+    for (i -= sizearray(t); i < nsize; i++) {  /* then hash part */
       Node *n = gnode(t, i);
       if (!ttisnil(gval(n))) {  /* a non-nil value? */
         setobj2s(key, gkey(n));
@@ -221,8 +224,8 @@ static void numuse (const Table *t, int *narray, int *nhash) {
   /* count elements in array part */
   for (i=0, lg=0; lg<=MAXBITS; lg++) {  /* for each slice [2^(lg-1) to 2^lg) */
     int ttlg = twoto(lg);  /* 2^lg */
-    if (ttlg > t->sizearray) {
-      ttlg = t->sizearray;
+    if (ttlg > sizearray(t)) {
+      ttlg = sizearray(t);
       if (i >= ttlg) break;
     }
     nums[lg] = 0;
@@ -252,25 +255,29 @@ static void numuse (const Table *t, int *narray, int *nhash) {
 }
 
 
+static TObject *noarray (void) {
+  return cast(TObject *, const_cast<void *>(static_cast<const void *>(luaO_noarray + 1)));
+}
+
+
 static void setarrayvector (lua_State *L, Table *t, int size) {
   int i;
-  global_State *g = G(L);
-  if (t->sizearray == 0 && size == 3 && g->nvec3_pool > 0) {
-    void *p = g->vec3_pool;
-    g->vec3_pool = *cast(void **, p);
-    g->nvec3_pool--;
-    g->nblocks += cast(lu_mem, 3 * sizeof(TObject));
-    t->array = cast(TObject *, p);
-    setnilvalue(&t->array[0]);
-    setnilvalue(&t->array[1]);
-    setnilvalue(&t->array[2]);
-    t->sizearray = 3;
+  const int had = hasarray(t);
+  const int old = sizearray(t);
+  ArrayHead *head;
+  if (size == 0 && (!had || arraycount(t) < 0)) {  /* no array part? */
+    if (had) luaM_free(L, arrayhead(t), luaH_arraybytes(old));
+    t->array = noarray();
     return;
   }
-  luaM_reallocvector(L, t->array, t->sizearray, size, TObject);
-  for (i=t->sizearray; i<size; i++)
+  head = cast(ArrayHead *, luaM_realloc(L, had ? arrayhead(t) : NULL,
+                                        had ? luaH_arraybytes(old) : 0,
+                                        luaH_arraybytes(size)));
+  if (!had) head->n = -1;
+  head->size = size;
+  t->array = cast(TObject *, cast(void *, head + 1));
+  for (i=old; i<size; i++)
      setnilvalue(&t->array[i]);
-  t->sizearray = size;
 }
 
 
@@ -283,61 +290,25 @@ static void setnodevector (lua_State *L, Table *t, int lsize) {
     t->node = G(L)->dummynode;  /* use common `dummynode' */
     lua_assert(ttisnil(gkey(t->node)));  /* assert invariants: */
     lua_assert(ttisnil(gval(t->node)));
-    lua_assert(t->node->next == NULL);  /* (`dummynode' must be empty) */
+    lua_assert(luaH_link(t, 0) == 0);  /* (`dummynode' must be empty) */
   }
   else {
-    global_State *g = G(L);
-    if (lsize == 1 && g->nnode2_pool > 0) {
-      void *p = g->node2_pool;
-      g->node2_pool = *cast(void **, p);
-      g->nnode2_pool--;
-      g->nblocks += cast(lu_mem, 2 * sizeof(Node));
-      t->node = cast(Node *, p);
-    }
-    else if (lsize == 2 && g->nnode4_pool > 0) {
-      void *p = g->node4_pool;
-      g->node4_pool = *cast(void **, p);
-      g->nnode4_pool--;
-      g->nblocks += cast(lu_mem, 4 * sizeof(Node));
-      t->node = cast(Node *, p);
-    }
-    else {
-      t->node = luaM_newvector(L, size, Node);
-    }
+    t->node = cast(Node *, luaM_malloc(L, luaH_nodebytes(lsize)));
+    t->lsizenode = cast(lu_byte, lsize);
     for (i=0; i<size; i++) {
-      t->node[i].next = NULL;
+      luaH_setlink(t, i, i);
       setnilvalue(gkey(gnode(t, i)));
       setnilvalue(gval(gnode(t, i)));
     }
   }
   t->lsizenode = cast(lu_byte, lsize);
-  t->firstfree = gnode(t, size-1);  /* first free position to be used */
-}
-
-
-static void free_node_array (lua_State *L, Node *nodes, int lsize) {
-  global_State *g = G(L);
-  if (lsize == 1 && g->nnode2_pool < NODE2_POOL_MAX) {
-    g->nblocks -= cast(lu_mem, 2 * sizeof(Node));
-    *cast(void **, nodes) = g->node2_pool;
-    g->node2_pool = nodes;
-    g->nnode2_pool++;
-    return;
-  }
-  if (lsize == 2 && g->nnode4_pool < NODE4_POOL_MAX) {
-    g->nblocks -= cast(lu_mem, 4 * sizeof(Node));
-    *cast(void **, nodes) = g->node4_pool;
-    g->node4_pool = nodes;
-    g->nnode4_pool++;
-    return;
-  }
-  luaM_freearray(L, nodes, twoto(lsize), Node);
+  t->firstfree = cast(unsigned int, size-1);  /* first free position to be used */
 }
 
 
 static void resize (lua_State *L, Table *t, int nasize, int nhsize) {
   int i;
-  int oldasize = t->sizearray;
+  int oldasize = sizearray(t);
   int oldhsize = t->lsizenode;
   Node *nold;
   Node temp[1];
@@ -349,7 +320,6 @@ static void resize (lua_State *L, Table *t, int nasize, int nhsize) {
     nold = temp;
     setnilvalue(gkey(G(L)->dummynode));  /* restate invariant */
     setnilvalue(gval(G(L)->dummynode));
-    lua_assert(G(L)->dummynode->next == NULL);
   }
   if (nasize > oldasize)  /* array part must grow? */
     setarrayvector(L, t, nasize);
@@ -357,14 +327,15 @@ static void resize (lua_State *L, Table *t, int nasize, int nhsize) {
   setnodevector(L, t, nhsize);  
   /* re-insert elements */
   if (nasize < oldasize) {  /* array part must shrink? */
-    t->sizearray = nasize;
+    arrayhead(t)->size = nasize;
     /* re-insert elements from vanishing slice */
     for (i=nasize; i<oldasize; i++) {
       if (!ttisnil(&t->array[i]))
         setobjt2t(luaH_setnum(L, t, i+1), &t->array[i]);
     }
     /* shrink array */
-    luaM_reallocvector(L, t->array, oldasize, nasize, TObject);
+    arrayhead(t)->size = oldasize;  /* (its block's size, until now) */
+    setarrayvector(L, t, nasize);
   }
   /* re-insert elements in hash part */
   for (i = twoto(oldhsize) - 1; i >= 0; i--) {
@@ -373,7 +344,7 @@ static void resize (lua_State *L, Table *t, int nasize, int nhsize) {
       setobjt2t(luaH_set(L, t, gkey(old)), gval(old));
   }
   if (oldhsize)
-    free_node_array(L, nold, oldhsize);  /* free old array */
+    luaM_free(L, nold, luaH_nodebytes(oldhsize));  /* free old array */
 }
 
 
@@ -391,28 +362,15 @@ static void rehash (lua_State *L, Table *t) {
 
 
 Table *luaH_new (lua_State *L, int narray, int lnhash) {
-  global_State *g = G(L);
-  Table *t;
-  if (g->ntable_pool > 0) {
-    void *p = g->table_pool;
-    g->table_pool = *cast(void **, p);
-    g->ntable_pool--;
-    g->nblocks += cast(lu_mem, sizeof(Table));
-    t = cast(Table *, p);
-  }
-  else {
-    t = luaM_new(L, Table);
-  }
+  Table *t = luaM_new(L, Table);
   luaC_link(L, valtogco(t), LUA_TTABLE);
   /* OpenSupCom: during f_luaopen defaultmeta is not a table yet (gc is
      NULL); read the pointer without the member access hvalue() does. */
-  t->metatable = cast(Table *, defaultmeta(L)->value.gc);
+  t->metatable = cast(Table *, cast(void *, rawgcvalue(defaultmeta(L))));
   t->flags = cast(lu_byte, TM_FASTFLAGS_INIT);
   t->extra_flags = 0;
   /* temporary values (kept only if some malloc fails) */
-  t->array = NULL;
-  t->sizearray = 0;
-  t->array_n = -1;
+  t->array = noarray();
   t->lsizenode = 0;
   t->node = NULL;
   setarrayvector(L, t, narray);
@@ -422,49 +380,140 @@ Table *luaH_new (lua_State *L, int narray, int lnhash) {
 
 
 void luaH_free (lua_State *L, Table *t) {
-  global_State *g = G(L);
-  if (t->lsizenode)
-    free_node_array(L, t->node, t->lsizenode);
-  if (t->sizearray == 3 && g->nvec3_pool < VEC3_POOL_MAX) {
-    g->nblocks -= cast(lu_mem, 3 * sizeof(TObject));
-    *cast(void **, t->array) = g->vec3_pool;
-    g->vec3_pool = t->array;
-    g->nvec3_pool++;
+  if (!(t->extra_flags & TABLE_BORROWS)) {
+    if (t->lsizenode)
+      luaM_free(L, t->node, luaH_nodebytes(t->lsizenode));
+    if (hasarray(t))
+      luaM_free(L, arrayhead(t), luaH_arraybytes(sizearray(t)));
   }
-  else {
-    luaM_freearray(L, t->array, t->sizearray, TObject);
-  }
-  if (g->ntable_pool < TABLE_POOL_MAX) {
-    g->nblocks -= cast(lu_mem, sizeof(Table));
-    *cast(void **, t) = g->table_pool;
-    g->table_pool = t;
-    g->ntable_pool++;
-  }
-  else {
-    luaM_freelem(L, t);
-  }
+  luaM_freelem(L, t);
 }
 
 
-#if 0
+void luaH_setcount (lua_State *L, Table *t, int n) {
+  if (t->extra_flags & TABLE_SHARED) luaH_unshare(L, t);
+  if (!hasarray(t)) {
+    ArrayHead *head;
+    if (n < 0) return;
+    head = cast(ArrayHead *, luaM_malloc(L, luaH_arraybytes(0)));
+    head->size = 0;
+    t->array = cast(TObject *, cast(void *, head + 1));
+  }
+  arrayhead(t)->n = n;
+}
+
+
 /*
-** try to remove an element from a hash table; cannot move any element
-** (because gc can call `remove' during a table traversal)
+** OpenSupCom: a game's blueprints say the same small things thousands of
+** times over: a curve's point, a size, a list of names. Every such table is
+** its own to scripts, but once frozen (lua_freeze) equal ones can keep what
+** they hold in one place. The first of them owns it; a script that writes to
+** one, which hardly happens, gives it parts of its own first (lgc.c:
+** luaC_frozenwrite). Only tables that hold no other objects than strings are
+** ever equal.
 */
-void luaH_remove (Table *t, Node *e) {
-  Node *mp = luaH_mainposition(t, gkey(e));
-  if (e != mp) {  /* element not in its main position? */
-    while (mp->next != e) mp = mp->next;  /* find previous */
-    mp->next = e->next;  /* remove `e' from its list */
+
+static int isleaf (const Table *t) {
+  int i;
+  for (i = 0; i < sizearray(t); i++) {
+    const TObject *o = &t->array[i];
+    if (iscollectable(o) && !ttisstring(o)) return 0;
   }
-  else {
-    if (e->next != NULL) ??
+  if (t->lsizenode == 0) return 1;
+  for (i = 0; i < sizenode(t); i++) {
+    const Node *n = gnode(t, i);
+    if ((iscollectable(gkey(n)) && !ttisstring(gkey(n))) ||
+        (iscollectable(gval(n)) && !ttisstring(gval(n)))) return 0;
   }
-  lua_assert(ttisnil(gval(node)));
-  setnilvalue(gkey(e));  /* clear node `e' */
-  e->next = NULL;
+  return 1;
 }
-#endif
+
+
+static size_t nodebytes (const Table *t) {
+  return t->lsizenode ? luaH_nodebytes(t->lsizenode) : 0;
+}
+
+
+static size_t arraybytes (const Table *t) {
+  return hasarray(t) ? luaH_arraybytes(sizearray(t)) : 0;
+}
+
+
+namespace {
+
+struct PartsHash {
+  size_t operator() (const Table *t) const {
+    const std::string_view a(reinterpret_cast<const char *>(arrayhead(t)), arraybytes(t));
+    const std::string_view n(reinterpret_cast<const char *>(t->node), nodebytes(t));
+    return std::hash<std::string_view>()(a) * 31u + std::hash<std::string_view>()(n);
+  }
+};
+
+struct PartsEqual {
+  bool operator() (const Table *a, const Table *b) const {
+    return arraybytes(a) == arraybytes(b) && nodebytes(a) == nodebytes(b) &&
+           memcmp(arrayhead(a), arrayhead(b), arraybytes(a)) == 0 &&
+           memcmp(a->node, b->node, nodebytes(a)) == 0;
+  }
+};
+
+}  // namespace
+
+
+void luaH_share (lua_State *L, GCObject *frozen) {
+  std::unordered_set<Table *, PartsHash, PartsEqual> seen;
+  for (GCObject *o = frozen; o != NULL; o = o->gch.next) {
+    Table *t;
+    if (o->gch.tt != LUA_TTABLE) continue;
+    t = gcotoh(o);
+    if ((t->extra_flags & TABLE_SHARED) || nodebytes(t) + arraybytes(t) == 0 || !isleaf(t))
+      continue;
+    const auto [first, fresh] = seen.insert(t);
+    if (!fresh) {
+      if (hasarray(t)) luaM_free(L, arrayhead(t), arraybytes(t));
+      if (t->lsizenode) luaM_free(L, t->node, nodebytes(t));
+      t->array = (*first)->array;
+      t->node = (*first)->node;
+      t->extra_flags |= TABLE_BORROWS;
+    }
+    t->extra_flags |= TABLE_SHARED;
+  }
+}
+
+
+/* a table's own copy of what it shares; what the owner leaves to the others
+   goes on `leftparts', for lua_close */
+void luaH_unshare (lua_State *L, Table *t) {
+  const int owns = !(t->extra_flags & TABLE_BORROWS);
+  const size_t abytes = arraybytes(t);
+  const size_t nbytes = nodebytes(t);
+  global_State *g = G(L);
+  luaM_growvector(L, g->leftparts, g->nleftparts + 1, g->sizeleftparts, LeftPart, MAX_INT,
+                  "shared parts");  /* (room for two) */
+  ArrayHead *head = NULL;
+  Node *node = NULL;
+  if (abytes) {
+    head = cast(ArrayHead *, luaM_malloc(L, abytes));
+    memcpy(head, arrayhead(t), abytes);
+    /* (its place until the table has both: with no memory for the other copy,
+       the table is as it was and lua_close frees this one) */
+    g->leftparts[g->nleftparts++] = {head, abytes};
+  }
+  if (nbytes) {
+    node = cast(Node *, luaM_malloc(L, nbytes));
+    memcpy(node, t->node, nbytes);
+  }
+  if (abytes) {
+    g->nleftparts--;
+    if (owns) g->leftparts[g->nleftparts++] = {arrayhead(t), abytes};
+    t->array = cast(TObject *, cast(void *, head + 1));
+  }
+  if (nbytes) {
+    if (owns) g->leftparts[g->nleftparts++] = {t->node, nbytes};
+    t->node = node;
+  }
+  t->extra_flags &= ~(TABLE_SHARED | TABLE_BORROWS);
+}
 
 
 /*
@@ -479,28 +528,34 @@ static TObject *newkey (lua_State *L, Table *t, const TObject *key) {
   Node *mp = luaH_mainposition(t, key);
   if (!ttisnil(gval(mp))) {  /* main position is not free? */
     Node *othern = luaH_mainposition(t, gkey(mp));  /* `mp' of colliding node */
-    Node *n = t->firstfree;  /* get a free place */
+    Node *n = gnode(t, t->firstfree);  /* get a free place */
     if (othern != mp) {  /* is colliding node out of its main position? */
       /* yes; move colliding node into free position */
-      while (othern->next != mp) othern = othern->next;  /* find previous */
-      othern->next = n;  /* redo the chain with `n' in place of `mp' */
-      *n = *mp;  /* copy colliding node into free pos. (mp->next also goes) */
-      mp->next = NULL;  /* now `mp' is free */
+      const int mi = cast(int, mp - t->node), ni = cast(int, n - t->node);
+      const int next = luaH_link(t, mi);
+      int oi = cast(int, othern - t->node);
+      while (luaH_link(t, oi) != mi) oi = luaH_link(t, oi);  /* find previous */
+      luaH_setlink(t, oi, ni);  /* redo the chain with `n' in place of `mp' */
+      *n = *mp;  /* copy colliding node into free pos. ... */
+      luaH_setlink(t, ni, (next == mi) ? ni : next);  /* ... its link too */
+      luaH_setlink(t, mi, mi);  /* now `mp' is free */
       setnilvalue(gval(mp));
     }
     else {  /* colliding node is in its own main position */
       /* new node will go into free position */
-      n->next = mp->next;  /* chain new position */
-      mp->next = n;
+      const int mi = cast(int, mp - t->node), ni = cast(int, n - t->node);
+      const int next = luaH_link(t, mi);
+      luaH_setlink(t, ni, (next == mi) ? ni : next);  /* chain new position */
+      luaH_setlink(t, mi, ni);
       mp = n;
     }
   }
   setobj2t(gkey(mp), key);  /* write barrier */
   lua_assert(ttisnil(gval(mp)));
   for (;;) {  /* correct `firstfree' */
-    if (ttisnil(gkey(t->firstfree)))
+    if (ttisnil(gkey(gnode(t, t->firstfree))))
       return gval(mp);  /* OK; table still has a free place */
-    else if (t->firstfree == t->node) break;  /* cannot decrement from here */
+    else if (t->firstfree == 0) break;  /* cannot decrement from here */
     else (t->firstfree)--;
   }
   /* no more free places; must create one */
@@ -522,7 +577,7 @@ static const TObject *luaH_getany (Table *t, const TObject *key) {
     Node *n = luaH_mainposition(t, key);
     do {  /* check whether `key' is somewhere in the chain */
       if (luaO_rawequalObj(gkey(n), key)) return gval(n);  /* that's it */
-      else n = n->next;
+      else n = luaH_nextnode(t, n);
     } while (n);
     return &luaO_nilobject;
   }
@@ -533,7 +588,7 @@ static const TObject *luaH_getany (Table *t, const TObject *key) {
 ** search function for integers
 */
 const TObject *luaH_getnum (Table *t, int key) {
-  if (1 <= key && key <= t->sizearray)
+  if (1 <= key && key <= sizearray(t))
     return &t->array[key-1];
   else {
     lua_Number nk = cast(lua_Number, key);
@@ -541,7 +596,7 @@ const TObject *luaH_getnum (Table *t, int key) {
     do {  /* check whether `key' is somewhere in the chain */
       if (ttisnumber(gkey(n)) && nvalue(gkey(n)) == nk)
         return gval(n);  /* that's it */
-      else n = n->next;
+      else n = luaH_nextnode(t, n);
     } while (n);
     return &luaO_nilobject;
   }
@@ -552,13 +607,8 @@ const TObject *luaH_getnum (Table *t, int key) {
 ** search function for strings
 */
 const TObject *luaH_getstr (Table *t, TString *key) {
-  Node *n = hashstr(t, key);
-  do {  /* check whether `key' is somewhere in the chain */
-    if (ttisstring(gkey(n)) && tsvalue(gkey(n)) == key)
-      return gval(n);  /* that's it */
-    else n = n->next;
-  } while (n);
-  return &luaO_nilobject;
+  const TObject *v = luaH_findstr(t, key);
+  return (v != NULL) ? v : &luaO_nilobject;
 }
 
 

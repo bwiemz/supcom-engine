@@ -11,6 +11,7 @@
 #include "sim/occupancy.hpp"
 
 #include <cstddef>
+#include <optional>
 #include <vector>
 
 namespace osc::map {
@@ -115,6 +116,11 @@ public:
         bool fits = false;
         std::vector<Vector3> found;
     };
+
+    /// As prepare_move() with this cache and the default step and tests, where it holds the answer;
+    /// else nullopt, `dest` untouched. Several threads may ask at once while nothing else uses it.
+    std::optional<bool> answer(const Unit& unit, const map::Terrain& map, const OccupancyGrid& grid,
+                               const OccupancyRect& bounds, Vector3& dest);
 
 private:
     friend bool prepare_move(const Unit& unit, const map::Terrain& map, const OccupancyGrid& grid,

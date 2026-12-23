@@ -197,19 +197,28 @@ class CellIndex {
 public:
     /// `key`'s node, or `node` recorded for it if it has none (and true).
     std::pair<u32, bool> try_emplace(u32 key, u32 node);
-    /// `key`'s node, recorded (or replaced) as `node`.
-    void set(u32 key, u32 node);
+    /// `key`'s node, recorded (or replaced) as `node`, reached for `best`.
+    void set(u32 key, u32 node, f32 best = 0);
     /// `key`'s node, or null.
     const u32* find(u32 key) const;
     void clear();
 
-private:
+    /// What a closed node's `best` is: less than anything reaches it for.
+    static constexpr f32 kClosed = -1.0f;
     struct Slot {
         u32 key = 0;
         u32 node = 0;
         u32 generation = 0; ///< in use while it is generation_
+        /// The least its node was reached for, or kClosed: most edges lead to nodes that are
+        /// closed or were reached for less, which this tells without reading the node.
+        f32 best = 0;
     };
-    u32* slot_of(u32 key, bool& found);
+    /// `key`'s slot, or null; good until something is recorded.
+    Slot* peek(u32 key) { return const_cast<Slot*>(std::as_const(*this).peek(key)); }
+    const Slot* peek(u32 key) const;
+
+private:
+    Slot& slot_of(u32 key, bool& found);
     void grow();
 
     /// Where `key` starts its probe: Fibonacci hashing's top bits, which
@@ -228,7 +237,9 @@ private:
 class PathSearch {
     friend struct osc::sim::StateIO; // snapshots (state_io.hpp)
 public:
-    enum class Step { Continue, GoalReached, BudgetExhausted, PathCapExceeded };
+    /// NeedsCluster: a read-only run reached a cluster still to be built. It stopped before
+    /// expanding there, so a run that may build carries on exactly where it left off.
+    enum class Step { Continue, GoalReached, BudgetExhausted, PathCapExceeded, NeedsCluster };
     enum class State : u8 { Unvisited, Open, Closed };
     struct Node {
         Cell cell;
@@ -244,9 +255,10 @@ public:
     /// Expand from `budget`, building the clusters it reads from it too,
     /// until it ends or the budget is spent (Moho's WorkOnce).
     Step run(PathTables& tables, i32& budget);
-    /// Same, optionally recording the union bounding box of cells queried against
-    /// `MobileBlockers` (returns empty rect with x0 >= x1 if none were queried).
-    Step run(PathTables& tables, i32& budget, OccupancyRect* out_blocker_bounds);
+    /// The same search without building a cluster (Step::NeedsCluster), so searches of the same
+    /// tables may run at once. Records in `out_blocker_bounds`, if given, the union bounding box
+    /// of the cells asked of `MobileBlockers` (x0 >= x1 if none were).
+    Step run_read_only(PathTables& tables, i32& budget, OccupancyRect* out_blocker_bounds);
     /// Hand `t` the path to the goal or the nearest cell (FinishQuery).
     void finish(bool reached);
 
@@ -265,13 +277,18 @@ private:
         f32 cost = 0;
     };
 
-    u32 find_or_create(Cell c);
     void note_candidate(Cell c, f32 estimate);
-    template <class T> void relax_neighbour(T& t, u32 cur, f32 cur_cost, Cell to, f32 edge_cost);
+    /// An edge from node `cur` to `to`, reached so for `reached`; `slot` is `to`'s, if it has one.
+    template <class T>
+    void relax_neighbour(T& t, u32 cur, f32 reached, Cell to, CellIndex::Slot* slot);
+    void close(u32 node);
     // The search over a traveler of type T: PathFinder (final, so its tests are direct calls) or
     // any Traveler through the vtable. Defined and instantiated in path_search.cpp only.
     template <class T>
-    Step run_impl(T& t, PathTables& tables, i32& budget, OccupancyRect* out_blocker_bounds);
+    Step run_impl(T& t, PathTables& tables, i32& budget, OccupancyRect* out_blocker_bounds,
+                  bool read_only);
+    /// Whether every cluster an expansion of `c` would read is built.
+    template <class T> static bool clusters_built(T& t, Cell c, const ClusterMap& map);
     template <class T>
     void expand_adjacent_inline(T& t, u32 cur, f32 cur_cost, Cell c, const ClusterMap& map,
                                 const TraverseCache& cache);
@@ -382,18 +399,21 @@ private:
     u64 expansions_done_ = 0;
 };
 
-/// Speculative cross-army parallel runner for head/in-flight path searches.
+/// Speculative cross-army parallel runner for each army's next path searches.
 ///
 /// Before `SimState::tick_armies()` loops over armies 0..N-1, call `speculate(...)` to run
-/// eligible armies' in-flight or head searches in parallel across `WorkerPool`. When
+/// each army's in-flight search and the ones queued behind it, as far as its budget goes, in
+/// parallel across `WorkerPool`. The runs build no clusters: one that needs a dirty cluster
+/// pauses there and goes on, building, at its commit. (A clean cluster only changes by being
+/// dirtied, which moves the grid's or the terrain's stamp.) When
 /// `allow_blockers` is true, blocker-using searches (`SearchType::Initial`/`Repath`/`Leader`)
 /// are speculated too, recording the union bounding box of cells queried against
 /// `MobileBlockers`; the caller must log any mobile-blocker mutation during `tick_armies()` via
 /// `note_blocker_rect()` or `invalidate_blockers()`.
-/// As the army loop reaches army `index`, call `commit_or_work(...)`: if terrain, occupancy,
-/// blocker bounds (when used), queue head/in-flight identity, and traveler input fingerprint
-/// all match, the completed or paused `PathSearch` is move-swapped in O(1) with zero copy and
-/// 100% bit-exact parity; otherwise it falls back seamlessly to `queue.work(...)`.
+/// As the army loop reaches army `index`, call `commit_or_work(...)`: each search in turn whose
+/// terrain, occupancy, blocker bounds (when used), queue position, budget and traveler input
+/// fingerprint all still match is swapped in with its result; from the first that doesn't,
+/// `queue.work(...)` does the rest.
 class CrossArmyPathSpeculator {
 public:
     struct Request {
@@ -431,11 +451,13 @@ private:
 
     bool blocker_bounds_mutated(const OccupancyRect& q) const noexcept;
 
-    struct Slot {
-        bool active = false;
+    /// The most searches run ahead for one army (its budget rarely ends more).
+    static constexpr size_t kMaxChain = 4;
+
+    /// One search run ahead: what it was given, and what came of it.
+    struct Link {
         bool was_inflight = false;
         bool uses_blockers = false;
-        PathQueue* queue = nullptr;
         Traveler* traveler = nullptr;
         EntityId owner_id{};
         u64 traveler_fp = 0;
@@ -447,6 +469,18 @@ private:
         PathSearch::Step step = PathSearch::Step::Continue;
         PathSearch search;
     };
+    /// One army's: its queue's next searches, in order.
+    struct Slot {
+        PathQueue* queue = nullptr;
+        i32 start_budget = 0;
+        size_t planned = 0; ///< links set up
+        size_t ran = 0;     ///< of them, the ones its budget reached
+        std::array<Link, kMaxChain> links;
+    };
+
+    void run_chain(PathTables& tables, Slot& slot) const;
+    bool still_holds(const Link& link, const PathQueue& queue, const PathTables& tables,
+                     const OccupancyGrid& grid, i32 budget) const;
 
     std::vector<Slot> slots_;
     std::vector<size_t> active_indices_;

@@ -3,6 +3,8 @@
 #include "core/types.hpp"
 #include "sim/category_set.hpp"
 
+#include <initializer_list>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -23,6 +25,10 @@ namespace osc::sim {
 /// is built, copied, saved and tested without recursion: scripts add to one
 /// in a loop, a term at a time, and Moho's (a bit per blueprint) has no
 /// limit on how many.
+///
+/// Copies share their terms: every unit of a type has the same rules, some
+/// thirty of them a unit (its weapons' priorities), so a crowd's were tens of
+/// thousands of lists of strings.
 ///
 /// Moho copies categories when a script hands them over (FAF's
 /// SetWeaponPriorities reuses and clears its table right after calling
@@ -51,18 +57,48 @@ public:
     /// not one expression.
     static std::optional<CategoryExpr> from_terms(std::vector<Term> terms);
 
-    bool empty() const { return terms_.empty(); }
+    bool empty() const { return terms().empty(); }
     bool matches(const std::unordered_set<std::string>& categories) const;
     /// The same test against a unit's categories as ids (Unit::category_bits): a bit test per
     /// name rather than a string hash, for the hot paths (a weapon's target priorities).
     bool matches(const CategoryBits& categories) const;
 
     /// Its terms, each operand before its operator: A + B - C is A, B, +, C, -
-    const std::vector<Term>& terms() const { return terms_; }
-    bool operator==(const CategoryExpr&) const = default;
+    const std::vector<Term>& terms() const { return terms_ ? *terms_ : no_terms(); }
+    bool operator==(const CategoryExpr& other) const {
+        return terms_ == other.terms_ || terms() == other.terms();
+    }
+
+    /// This expression, on the one copy of its terms kept for all that spell
+    /// the same: for the rules many units hold.
+    CategoryExpr shared() &&;
+    /// Equal for equal terms.
+    size_t hash() const;
 
 private:
-    std::vector<Term> terms_;
+    static const std::vector<Term>& no_terms();
+    /// Its terms to change, its own from now on.
+    std::vector<Term>& own_terms();
+
+    std::shared_ptr<std::vector<Term>> terms_; ///< null: none; changed only through own_terms
+};
+
+/// A weapon's target priorities, first to last: one list for all the weapons
+/// that have the same, never changed in place.
+class CategoryList {
+public:
+    CategoryList() = default;
+    CategoryList(std::initializer_list<CategoryExpr> rules) : CategoryList(std::vector(rules)) {}
+    explicit CategoryList(std::vector<CategoryExpr> rules);
+
+    size_t size() const { return rules_ ? rules_->size() : 0; }
+    bool empty() const { return size() == 0; }
+    const CategoryExpr& operator[](size_t i) const { return (*rules_)[i]; }
+    const CategoryExpr* begin() const { return rules_ ? rules_->data() : nullptr; }
+    const CategoryExpr* end() const { return begin() + size(); }
+
+private:
+    std::shared_ptr<const std::vector<CategoryExpr>> rules_; ///< null: none
 };
 
 /// Pure-POD header at the start of an EntityCategory Lua full userdata.

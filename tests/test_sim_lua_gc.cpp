@@ -38,7 +38,7 @@ TEST_CASE("The sim collects its Lua garbage every 70 ticks, as Moho does", "[sim
     STATIC_REQUIRE(SimState::LUA_GC_PERIOD_TICKS == 70);
 
     // Track weak-table clearing on exact collection ticks (70 and 140), while
-    // lazy sweeping reclaims the 1 MB string's memory on the following beat.
+    // lazy sweeping reclaims the 1 MB string's memory over the beats that follow.
     REQUIRE(lua_dostring(L, "w = setmetatable({ t = {} }, { __mode = 'v' })") == 0);
     const auto weak_alive = [L] {
         lua_getglobal(L, "w");
@@ -61,7 +61,7 @@ TEST_CASE("The sim collects its Lua garbage every 70 ticks, as Moho does", "[sim
     CHECK(lua_getgccount(L) >= with_garbage);
     sim.tick(); // tick 70: marks & clears weak tables synchronously
     CHECK_FALSE(weak_alive());
-    sim.tick();                                    // tick 71: lazy sweep frees the 1 MB string
+    tick_to(sim, 91);                              // the lazy sweep has passed everything
     CHECK(lua_getgccount(L) < with_garbage - 900); // the 1 MB string is gone
 
     REQUIRE(lua_dostring(L, "w.t = {}") == 0);
@@ -71,6 +71,6 @@ TEST_CASE("The sim collects its Lua garbage every 70 ticks, as Moho does", "[sim
     const int again = lua_getgccount(L);
     sim.tick(); // tick 140: marks & clears weak tables synchronously
     CHECK_FALSE(weak_alive());
-    sim.tick(); // tick 141: lazy sweep frees the 1 MB string
+    tick_to(sim, 161);
     CHECK(lua_getgccount(L) < again - 900);
 }

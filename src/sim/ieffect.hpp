@@ -688,24 +688,14 @@ public:
         return InternedString(sv);
     }
 
-    /// L3: 256-entry aliasing shared_ptr slab for DecalSpec (zero per-splat malloc;
-    /// slab outlives SimState safely while referenced by any WorldSnapshot).
-    std::shared_ptr<const DecalSpec> alloc_decal_spec(const DecalSpec& spec) {
-        if (!current_decal_slab_ ||
-            current_decal_slab_->used >= current_decal_slab_->specs.size()) {
-            current_decal_slab_ = std::make_shared<DecalSlab>();
-        }
-        DecalSpec& slot = current_decal_slab_->specs[current_decal_slab_->used++];
-        slot = spec;
-        return std::shared_ptr<const DecalSpec>(current_decal_slab_, &slot);
+    /// A decal's record, which a WorldSnapshot may hold after the effect and the registry are
+    /// gone. Each has a block of its own: treads last seconds and scorch marks minutes, so records
+    /// that shared one all waited in memory for the last of them.
+    static std::shared_ptr<const DecalSpec> alloc_decal_spec(const DecalSpec& spec) {
+        return std::make_shared<const DecalSpec>(spec);
     }
 
 private:
-    struct DecalSlab {
-        std::array<DecalSpec, 256> specs;
-        u32 used = 0;
-    };
-
     struct TsBpSlot {
         const void* ts = nullptr;
         CachedEffectBlueprint* entry = nullptr;
@@ -879,7 +869,6 @@ private:
         ts_bp_cache_epoch_ = 0;
         ts_decal_str_cache_.fill({});
         ts_decal_str_epoch_ = 0;
-        current_decal_slab_.reset();
         bp_cache_store_tag_ = nullptr;
         bp_cache_store_count_ = 0;
     }
@@ -1045,7 +1034,6 @@ private:
     u64 ts_bp_cache_epoch_ = 0;                ///< transient gc_epoch guard for ts_bp_cache_
     std::array<TsStrSlot, 64> ts_decal_str_cache_{}; ///< transient TString* L1 decal string cache
     u64 ts_decal_str_epoch_ = 0; ///< transient gc_epoch guard for ts_decal_str_cache_
-    std::shared_ptr<DecalSlab> current_decal_slab_; ///< transient 256-entry aliasing DecalSpec slab
     const void* bp_cache_store_tag_ = nullptr; ///< transient cache guard
     size_t bp_cache_store_count_ = 0;          ///< transient cache guard
     u32 next_id_ = 1;

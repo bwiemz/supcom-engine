@@ -14,6 +14,7 @@
 
 #include <array>
 #include <bit>
+#include <cmath>
 #include <memory>
 #include <unordered_map>
 #include <utility>
@@ -67,8 +68,10 @@ struct ClusterNode {
 /// the order of `x | z << 8`, and the quantised cost between each pair
 /// inside it.
 struct Cluster {
+    /// An edge from a portal: to the one at (x, z), in the cluster's cells.
     struct AdjEdge {
-        u16 to = 0;
+        u8 x = 0;
+        u8 z = 0;
         i8 bucket = 0;
     };
 
@@ -108,13 +111,31 @@ struct Cluster {
 };
 using ClusterRef = std::shared_ptr<const Cluster>;
 
+inline constexpr f32 kOctileFactor = 0.41421354f;
+
+/// exp(q / 6) for q in 0-31: Moho's table (0x00E35DA0), the bits both ways
+/// through a bucket on every platform.
+inline constexpr std::array<f32, 32> kBucketScale = {
+    1.0f,        1.18136041f, 1.39561241f, 1.64872122f, 1.94773400f, 2.30097604f, 2.71828175f,
+    3.21127081f, 3.79366802f, 4.48168898f, 5.29449005f, 6.25470114f, 7.38905621f, 8.72913837f,
+    10.3122587f, 12.1824942f, 14.3919163f, 17.0020409f, 20.0855370f, 23.7282581f, 28.0316257f,
+    33.1154518f, 39.1212845f, 46.2163353f, 54.5981483f, 64.5000916f, 76.1978607f, 90.0171280f,
+    106.342674f, 125.629028f, 148.413162f, 175.329437f,
+};
+
 /// The octile distance between two cells, max + 0.41421354 min.
-f32 octile_distance(i32 dx, i32 dz);
+inline f32 octile_distance(i32 dx, i32 dz) {
+    const f32 x = std::fabs(static_cast<f32>(dx));
+    const f32 z = std::fabs(static_cast<f32>(dz));
+    return z <= x ? z * kOctileFactor + x : x * kOctileFactor + z;
+}
 /// Moho's QuantizeEdgeCost: ceil(6 ln(cost / octile)) clamped to 0-31,
 /// found as the least bucket whose scale reaches the ratio.
 i8 quantize_edge_cost(f32 cost, f32 octile);
 /// Moho's DequantizeEdgeCost: octile x exp(bucket / 6), from its table.
-f32 dequantize_edge_cost(i32 bucket, f32 octile);
+inline f32 dequantize_edge_cost(i32 bucket, f32 octile) {
+    return kBucketScale[static_cast<size_t>(bucket)] * octile;
+}
 
 /// Moho's ClusterBuild(OccupationData): a level-1 cluster from its window.
 Cluster build_cluster(const OccupationWindow& window);
@@ -175,11 +196,8 @@ class OccupationSource {
 public:
     virtual ~OccupationSource() = default;
     virtual OccupationWindow window(i32 x, i32 z) const = 0;
-    /// Whether window(x, z) is safe to call concurrently from worker threads
-    /// once prepare_parallel() has run on the calling thread.
+    /// Whether window(x, z) is safe to call concurrently from worker threads.
     virtual bool thread_safe() const { return false; }
-    /// Warm any lazily-initialized read-only caches before parallel window() calls.
-    virtual void prepare_parallel() const {}
 };
 
 /// Moho's gpg::BitArray2D: bit (x, z) in word x + (z / 32) * width, bit

@@ -33,6 +33,7 @@ extern "C" {
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -960,4 +961,143 @@ TEST_CASE("Continued play after restoring a v140 save preserves active painted i
     // Army 1's untouched unit still retains its vision.
     CHECK(restored.entity_registry().find(enemy_id) != nullptr);
     CHECK(restored.intel_grids()->grid(1, IntelLayer::Vision).visible(210.0f, 48.0f));
+}
+
+namespace {
+
+/// Where two saves first differ; -1: nowhere. (Catch2 would print them whole.)
+std::ptrdiff_t differs_at(const std::vector<osc::u8>& a, const std::vector<osc::u8>& b) {
+    const auto [at, other] = std::mismatch(a.begin(), a.end(), b.begin(), b.end());
+    return at == a.end() && other == b.end() ? -1 : at - a.begin();
+}
+
+} // namespace
+
+TEST_CASE("A save keeps what few entities have: a beam's setup, sounds, children, names",
+          "[savegame][save]") {
+    const auto boot = [](SimState& sim) {
+        sim.set_seed(9);
+        std::vector<osc::u16> heights(129 * 129, 1024);
+        osc::map::Heightmap hm(128, 128, 1.0f / 128.0f, std::move(heights));
+        sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
+        sim.build_pathfinding_grid();
+        sim.add_army("ARMY_1", "ARMY_1");
+        sim.set_fog_of_war("none");
+        sim.set_victory_condition("sandbox");
+    };
+    LuaGuard ga;
+    SimState orig(ga.L, nullptr);
+    boot(orig);
+    const auto add = [&orig](float x) {
+        auto u = std::make_unique<Unit>();
+        u->set_army(0);
+        u->set_position({x, 8.0f, 30.0f});
+        Unit* const raw = u.get();
+        orig.entity_registry().register_entity(std::move(u));
+        return raw;
+    };
+    Unit* const dressed = add(20.0f);
+    Unit* const plain = add(40.0f);
+    Unit* const was_dressed = add(60.0f);
+    dressed->set_custom_name("Old Faithful");
+    dressed->set_strategic_underlay("icon_objective");
+    dressed->set_beam_endpoint({1.0f, 2.0f, 3.0f});
+    dressed->set_beam_launcher_id(plain->entity_id());
+    dressed->beam_setup().length = 17.0f;
+    dressed->set_ambient_sound("__ambient", "Units", "Hum", "Far");
+    dressed->set_ambient_sound("__rumble", "Units", "Roll");
+    dressed->add_child(plain->entity_id(), 4);
+    dressed->add_child(was_dressed->entity_id(), 5);
+    was_dressed->set_ambient_sound("__ambient", "Units", "Hum");
+    was_dressed->set_ambient_sound("__ambient", {}, {}); // and silenced
+    was_dressed->add_child(plain->entity_id(), 1);
+    was_dressed->remove_child(plain->entity_id());
+
+    const auto check = [&](const SimState& sim) {
+        const auto* a = sim.entity_registry().find(dressed->entity_id());
+        const auto* b = sim.entity_registry().find(plain->entity_id());
+        const auto* c = sim.entity_registry().find(was_dressed->entity_id());
+        REQUIRE((a && b && c));
+        CHECK(a->custom_name() == "Old Faithful");
+        CHECK(a->strategic_underlay() == "icon_objective");
+        CHECK(a->beam_endpoint().y == 2.0f);
+        CHECK(a->beam_launcher_id() == b->entity_id());
+        CHECK(a->beam_setup().length == 17.0f);
+        REQUIRE(a->ambient_sounds().size() == 2);
+        REQUIRE(a->ambient_sound("__ambient"));
+        CHECK(a->ambient_sound("__ambient")->cue == "Hum");
+        CHECK(a->ambient_sound("__ambient")->lod_cutoff == "Far");
+        CHECK(a->ambient_sound("__rumble")->bank == "Units");
+        REQUIRE(a->children().size() == 2);
+        CHECK(a->children()[0].entity_id == b->entity_id());
+        CHECK(a->children()[1].bone == 5);
+        for (const auto* bare : {b, c}) {
+            CHECK(bare->custom_name().empty());
+            CHECK(bare->ambient_sounds().empty());
+            CHECK(bare->children().empty());
+            CHECK_FALSE(bare->ambient_sound("__ambient"));
+            CHECK_FALSE(bare->beam_launcher_id());
+        }
+    };
+    check(orig);
+    const std::vector<osc::u8> bytes = osc::sim::save_sim_state(orig);
+    LuaGuard gb;
+    SimState loaded(gb.L, nullptr);
+    boot(loaded);
+    REQUIRE(osc::sim::load_sim_state(loaded, bytes).empty());
+    check(loaded);
+    CHECK(differs_at(osc::sim::save_sim_state(loaded), bytes) == -1);
+}
+
+TEST_CASE("What an army remembers of a blip outlives a new army's coming, and a save",
+          "[savegame][save][fow]") {
+    const auto boot = [](SimState& sim) {
+        sim.set_seed(9);
+        std::vector<osc::u16> heights(129 * 129, 1024);
+        osc::map::Heightmap hm(128, 128, 1.0f / 128.0f, std::move(heights));
+        sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
+        sim.build_pathfinding_grid();
+        sim.add_army("ARMY_1", "ARMY_1");
+        sim.add_army("ARMY_2", "ARMY_2");
+        sim.set_fog_of_war("explored");
+        sim.set_victory_condition("sandbox");
+        sim.build_intel_grids();
+    };
+    LuaGuard ga;
+    SimState orig(ga.L, nullptr);
+    boot(orig);
+    auto scout = std::make_unique<Unit>();
+    scout->set_army(0);
+    scout->set_layer("Land");
+    scout->set_position({30.0f, 8.0f, 30.0f});
+    scout->set_intel_radius("Vision", 20.0f);
+    scout->enable_intel("Vision");
+    orig.entity_registry().register_entity(std::move(scout));
+    auto tower = std::make_unique<Unit>();
+    tower->set_army(1);
+    tower->set_layer("Land");
+    tower->set_position({36.0f, 8.0f, 30.0f});
+    const osc::sim::EntityId tower_id = orig.entity_registry().register_entity(std::move(tower));
+    for (int i = 0; i < 12; ++i) orig.tick();
+    const osc::sim::BlipSnapshot* seen = orig.get_blip_snapshot(tower_id, 0);
+    REQUIRE(seen);
+    CHECK(seen->last_known_position.x == 36.0f);
+    CHECK(seen->entity_army == 1);
+
+    const std::vector<osc::u8> bytes = osc::sim::save_sim_state(orig);
+    LuaGuard gb;
+    SimState loaded(gb.L, nullptr);
+    boot(loaded);
+    REQUIRE(osc::sim::load_sim_state(loaded, bytes).empty());
+    CHECK(differs_at(osc::sim::save_sim_state(loaded), bytes) == -1);
+
+    orig.add_army("ARMY_3", "ARMY_3");
+    for (SimState* sim : {&orig, &loaded}) {
+        seen = sim->get_blip_snapshot(tower_id, 0);
+        REQUIRE(seen);
+        CHECK(seen->last_known_position.x == 36.0f);
+        CHECK(seen->entity_army == 1);
+        CHECK(sim->get_blip_snapshot(tower_id, 900) == nullptr); // no such army
+    }
+    CHECK(orig.get_blip_snapshot(tower_id, 2) == nullptr); // the new one has seen nothing
 }

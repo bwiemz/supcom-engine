@@ -15,6 +15,10 @@ class InternedString {
 public:
     InternedString() : s_(&empty_string()) {}
     explicit InternedString(std::string_view text) : s_(&intern(text)) {}
+    InternedString& operator=(std::string_view text) {
+        s_ = &intern(text);
+        return *this;
+    }
 
     const std::string& str() const { return *s_; }
     operator const std::string&() const { return *s_; } // NOLINT(google-explicit-constructor)

@@ -75,7 +75,7 @@ struct UnitCollisionHit {
 };
 /// The units a unit's motion pushes this tick, in Moho's order (DoCollisionsFor's walk).
 struct UnitCollisionHits {
-    std::array<UnitCollisionHit, 16> small{};
+    std::array<UnitCollisionHit, 4> small{};
     size_t small_count = 0;
     std::vector<UnitCollisionHit> extra;
     void clear() {

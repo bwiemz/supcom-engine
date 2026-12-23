@@ -355,6 +355,10 @@ TEST_CASE("Row-major IntelGrid raster and move_circle match Moho's column-major 
 
     IntelGrid g(320, 320, 2); // 160x160 cells
     std::vector<i8> ref(static_cast<size_t>(g.width()) * g.height(), 0);
+    CHECK(g.cells().empty()); // none until something is painted
+    g.add_circle(80.0f, 80.0f, 2);
+    g.sub_circle(80.0f, 80.0f, 2);
+    REQUIRE(g.cells() == ref);
     for (const u32 r : radii) {
         const auto [gx, gz] = centers[r % centers.size()];
         const f32 wx = static_cast<f32>(gx) * 2.0f + 0.5f;

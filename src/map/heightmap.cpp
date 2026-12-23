@@ -119,9 +119,7 @@ void Heightmap::set_rect(i32 x0, i32 z0, i32 x1, i32 z1, f32 elevation) {
     if (x0 >= x1 || z0 >= z1) {
         return;
     }
-    if (original_.empty()) {
-        original_ = data_;
-    }
+    remember(x0, z0, x1, z1);
     const f32 raw = std::clamp(elevation / scale_, 0.0f, 65535.0f);
     const auto value = static_cast<u16>(raw);
     for (i32 z = z0; z < z1; ++z) {
@@ -141,9 +139,10 @@ void Heightmap::copy_rect(const Heightmap& from, i32 x0, i32 z0, i32 x1, i32 z1)
     z0 = std::max(z0, 0);
     x1 = std::min(x1, static_cast<i32>(grid_width_));
     z1 = std::min(z1, static_cast<i32>(grid_height_));
-    if (x0 >= x1) {
+    if (x0 >= x1 || z0 >= z1) {
         return;
     }
+    if (!overwritten_.empty()) remember(x0, z0, x1, z1); // reset() goes back past this too
     for (i32 z = z0; z < z1; ++z) {
         const size_t row = static_cast<size_t>(z) * grid_width_;
         for (i32 x = x0; x < x1; ++x) {
@@ -156,12 +155,29 @@ void Heightmap::copy_rect(const Heightmap& from, i32 x0, i32 z0, i32 x1, i32 z1)
     update_tiers(x0, z0, x1, z1);
 }
 
+void Heightmap::remember(i32 x0, i32 z0, i32 x1, i32 z1) {
+    Overwritten was{x0, z0, x1, z1, {}};
+    was.heights.reserve(static_cast<size_t>(x1 - x0) * static_cast<size_t>(z1 - z0));
+    for (i32 z = z0; z < z1; ++z) {
+        const auto row = data_.begin() + static_cast<std::ptrdiff_t>(z) * grid_width_;
+        was.heights.insert(was.heights.end(), row + x0, row + x1);
+    }
+    overwritten_.push_back(std::move(was));
+}
+
 void Heightmap::reset() {
-    if (original_.empty()) {
+    if (overwritten_.empty()) {
         return;
     }
-    data_ = std::move(original_);
-    original_.clear();
+    for (auto was = overwritten_.rbegin(); was != overwritten_.rend(); ++was) {
+        auto from = was->heights.begin();
+        for (i32 z = was->z0; z < was->z1; ++z) {
+            const auto row = data_.begin() + static_cast<std::ptrdiff_t>(z) * grid_width_;
+            std::copy_n(from, was->x1 - was->x0, row + was->x0);
+            from += was->x1 - was->x0;
+        }
+    }
+    overwritten_ = {};
     const auto [low, high] = std::minmax_element(data_.begin(), data_.end());
     min_height_ = static_cast<f32>(*low) * scale_;
     max_height_ = static_cast<f32>(*high) * scale_;

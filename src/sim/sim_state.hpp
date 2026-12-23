@@ -133,9 +133,31 @@ struct CameraFollowEvent {
 /// leaves intel coverage, or entity destroyed while previously seen).
 struct BlipSnapshot {
     Vector3 last_known_position;
-    std::string blueprint_id;
-    i32 entity_army = -1; // 0-based
+    i16 entity_army = -1; // 0-based
     bool entity_dead = false;
+    InternedString blueprint_id;
+};
+
+/// What each army holds of one entity: a snapshot an army of the game.
+class BlipRow {
+public:
+    BlipSnapshot* data() noexcept { return at_.data(); }
+    size_t size() const noexcept { return at_.size(); }
+    BlipSnapshot& operator[](size_t army) { return at_[army]; }
+    const BlipSnapshot& operator[](size_t army) const { return at_[army]; }
+    auto begin() noexcept { return at_.begin(); }
+    auto end() noexcept { return at_.end(); }
+    auto begin() const noexcept { return at_.begin(); }
+    auto end() const noexcept { return at_.end(); }
+    /// Room for `armies`; what it holds stays, though not where it was.
+    void widen(size_t armies) {
+        if (armies <= at_.size()) return;
+        at_.reserve(armies);
+        at_.resize(armies);
+    }
+
+private:
+    std::vector<BlipSnapshot> at_;
 };
 
 /// Lightweight context passed to a unit's phases each tick.
@@ -979,9 +1001,10 @@ public:
     /// about 30 ms there, not 70 (M224g).
     static constexpr u32 LUA_GC_PERIOD_TICKS = 70;
     /// A collection marks at once and sweeps its objects a slice a beat
-    /// after it (M224g: lua_sweepstep): this much work, a live object 1 and a
-    /// freed one 8. So its pause is the mark alone, and no beat frees more
-    /// than 10,000 objects.
+    /// (M224g: lua_sweepstep), starting on the beat after the mark's: so its
+    /// pause is the mark alone. Work counts a live object 1 and a freed one 8;
+    /// the sweep is shared evenly over 20 beats (SWEEPBEATS, lgc.c), and this
+    /// is the most one beat takes on.
     static constexpr int LUA_SWEEP_SLICE = 80'000;
 
     /// Global sim generation — incremented each time a SimState is constructed.
@@ -1267,7 +1290,7 @@ private:
     /// searches.
     void tick_armies();
     void navigate_units(const std::vector<EntityId>& ids);
-    void tick_army_weapons(const std::vector<EntityId>& units, SimContext& ctx);
+    void tick_army_weapons(std::span<Unit* const> units, SimContext& ctx);
     /// Moho's stage B: each unit's orders, in creation order.
     void tick_unit_orders();
     /// Moho's stage A (CTaskStage::UserFrame over Entity::TaskTick): each entity in the walk's
@@ -1355,7 +1378,13 @@ private:
     void destroy_gone_blips_list(u32 army, const std::vector<EntityId>& gone);
     void refresh_blips();
     void refresh_one_blip(const Entity& e, BlipSnapshot* snaps);
-    void refresh_one_blip(EntityId id, std::array<BlipSnapshot, MAX_VIS_ARMIES>& snaps);
+    void refresh_one_blip(EntityId id, BlipRow& snaps);
+    /// Every unit in id order: `rest(unit)` for those `settled(unit)` is false for. That is asked
+    /// on the workers when there are enough units, so it may write only what is that unit's own.
+    template <typename Settled, typename Rest>
+    void for_each_unsettled_unit(const Settled& settled, const Rest& rest);
+    /// Every row of blip_cache_ as wide as the game has armies.
+    void widen_blips();
     /// The units alive, by army, then id: the order Moho's ReconTick walks them in (EntId).
     void fill_units_by_army(std::vector<std::pair<EntityId, Unit*>>& out) const;
     void recon_tick(u32 army);
@@ -1479,7 +1508,7 @@ private:
     IEffectRegistry effect_registry_;
     EconomyEventRegistry economy_events_;
     std::vector<std::pair<EntityId, EconomyEvent*>> stepping_events_;
-    std::vector<std::vector<EntityId>> tick_army_units_; // persistent scratch for tick_armies()
+    std::vector<std::vector<Unit*>> tick_armies_scratch_; // persistent scratch for tick_armies()
     std::vector<u32> rally_held_scratch_; // persistent scratch for delete_unheld_commands()
     std::vector<std::unique_ptr<ArmyBrain>> armies_;
     u32 tick_count_ = 0;
@@ -1563,7 +1592,8 @@ private:
     std::map<u64, u64> jam_sensed_;
 
     // Dead-reckoning blip cache: per-entity per-army last-known data
-    std::unordered_map<EntityId, std::array<BlipSnapshot, MAX_VIS_ARMIES>> blip_cache_;
+    std::unordered_map<EntityId, BlipRow> blip_cache_;
+    u32 blip_armies_ = 0; ///< how wide its rows are (transient)
 
     // Entities that have blip objects in Lua (push_blip), in id order.
     std::set<EntityId> blip_objects_;

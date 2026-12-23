@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/interned_string.hpp"
 #include "core/types.hpp"
 #include "sim/entity.hpp" // Vector3, Quaternion
 #include "sim/pose.hpp"
@@ -270,18 +271,21 @@ public:
 
     void set_yaw_bone(i32 b);
     void set_pitch_bone(i32 b);
-    void set_muzzle_bone(i32 b) { muzzle_bone_ = b; }
+    void set_muzzle_bone(i32 b) {
+        muzzle_bone_ = b;
+        noted_ahead_ = false;
+    }
     i32 yaw_bone() const { return yaw_bone_; }
     i32 pitch_bone() const { return pitch_bone_; }
 
     /// The weapon (index within its unit) this controller aims for, and the
     /// label it was created with (OnStartTracking's argument, SetFireControl's).
-    void set_weapon(i32 weapon_index, std::string label) {
+    void set_weapon(i32 weapon_index, std::string_view label) {
         weapon_index_ = weapon_index;
-        label_ = std::move(label);
+        label_ = label;
     }
     i32 weapon_index() const { return weapon_index_; }
-    const std::string& label() const { return label_; }
+    const std::string& label() const { return label_.str(); }
 
     void set_target(const Vector3& world, f32 tolerance_radians) {
         target_ = world;
@@ -333,6 +337,9 @@ public:
     /// Keep where its reference bone stands and faces: it aims from there in its next turn, as
     /// Moho's from its actor's prior pose.
     void note_pose();
+    /// Find that ahead of time, if it aims (Unit::note_arms): what it aims from stays as it was
+    /// until note_pose() takes it.
+    void note_ahead();
     const Vector3& aim_from() const { return aim_from_; }
     const Vector3& aim_forward() const { return aim_forward_; }
 
@@ -346,28 +353,21 @@ private:
         f32 angle;
     };
     Lane lane(const Vector3& dir, bool heading, f32 slew_scale) const;
+    i32 reference_bone() const {
+        return muzzle_bone_ >= 0 ? muzzle_bone_ : (pitch_bone_ >= 0 ? pitch_bone_ : yaw_bone_);
+    }
     /// Moho's CAimManipulator::Track and CBuilderArmManipulator::TrackAimDirection: turn toward
     /// `dir`, in the world or (`ahead`) in the bones' own frames, and tell whether it is there.
     bool track(const Vector3& dir, bool ahead, PoseLocals* pose, f32 slew_scale);
     void turn_bones(PoseLocals& pose, bool heading) const;
     void track_build_aim(PoseLocals& pose);
+    void look_ahead(const Unit& unit);
 
+    // First what each tick asks of every arm, to know whether there is work for it.
     i32 yaw_bone_ = -1;
     i32 pitch_bone_ = -1;
     i32 muzzle_bone_ = -1;
     i32 weapon_index_ = -1;
-    std::string label_;
-    f32 heading_ = 0; // radians, from the rest pose
-    f32 pitch_ = 0;
-    // Arc in radians; speeds in radians per second.
-    f32 yaw_min_ = -3.14159265f, yaw_max_ = 3.14159265f, yaw_speed_ = 3.14159265f;
-    f32 pitch_min_ = -1.5707963f, pitch_max_ = 1.5707963f, pitch_speed_ = 3.14159265f;
-    i32 reset_pose_ticks_ = 0;
-    f32 aim_heading_offset_ = 0; // radians
-    Vector3 target_;
-    Vector3 direction_ = kNoDirection;
-    f32 tolerance_ = 0;
-    i32 reset_ticks_ = 0; // mResetTime
     bool has_target_ = false;
     bool target_gone_ = false;
     bool weapon_aims_ = false;
@@ -375,14 +375,29 @@ private:
     bool builder_arm_ = false;
     bool tracking_ = false;
     bool told_tracking_ = false;
-    Vector3 aim_from_;
-    Vector3 aim_forward_{0.0f, 0.0f, 1.0f};
     bool yaw_only_on_target_ = false;
     bool aims_straight_on_disable_ = false;
     bool pitch_led_ = false; // its pitch turned their one bone before its heading
     bool alone_ = false;
     bool turns_in_pose_ = false;
     bool settled_ = false;
+    bool noted_ahead_ = false; // transient: note_ahead() looked, for its unit's arms_noted()
+    f32 tolerance_ = 0;
+    i32 reset_ticks_ = 0; // mResetTime
+    i32 reset_pose_ticks_ = 0;
+    f32 heading_ = 0; // radians, from the rest pose
+    f32 pitch_ = 0;
+    f32 aim_heading_offset_ = 0; // radians
+    InternedString label_;
+    Vector3 target_;
+    Vector3 direction_ = kNoDirection;
+    Vector3 aim_from_;
+    Vector3 aim_forward_{0.0f, 0.0f, 1.0f};
+    Vector3 ahead_from_; // transient, as noted_ahead_
+    Vector3 ahead_forward_;
+    // Arc in radians; speeds in radians per second.
+    f32 yaw_min_ = -3.14159265f, yaw_max_ = 3.14159265f, yaw_speed_ = 3.14159265f;
+    f32 pitch_min_ = -1.5707963f, pitch_max_ = 1.5707963f, pitch_speed_ = 3.14159265f;
 };
 
 // ---------------------------------------------------------------------------

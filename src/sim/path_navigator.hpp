@@ -156,16 +156,20 @@ private:
 
     PathFinder finder_;
     PathWorld world_;
-    std::vector<Cell> path_;
+    // What every tick's update reads, together.
     PathQueue* queue_ = nullptr;
+    std::vector<Cell> path_;
     size_t path_head_ = 0;
-    NavUnit unit_;
-    NavGoal goal_;
-    blueprints::Footprint footprint_;
     Cell current_;
     Cell target_;
-    u32 last_blocked_cell_ = 0; ///< packed; 0 none
-    u32 last_layer_ = 0;
+    State state_ = State::Idle;
+    bool on_water_ = false;
+    bool forward_probe_ = false;
+    bool repath_requested_ = false;
+    bool extended_probe_ = false;
+    bool target_within_one_cell_ = false;
+    bool pathfinding_ = false;
+    bool goal_problem_ = false;
     i32 last_node_index_ = -1;
     i32 search_fail_count_ = 0;
     i32 retry_delay_ = 0;
@@ -175,14 +179,11 @@ private:
     i32 no_progress_ticks_ = 0;
     i32 request_mode_ = 0;
     i32 request_countdown_ = 0;
-    State state_ = State::Idle;
-    bool on_water_ = false;
-    bool forward_probe_ = false;
-    bool repath_requested_ = false;
-    bool extended_probe_ = false;
-    bool target_within_one_cell_ = false;
-    bool pathfinding_ = false;
-    bool goal_problem_ = false;
+    u32 last_blocked_cell_ = 0; ///< packed; 0 none
+    u32 last_layer_ = 0;
+    NavUnit unit_;
+    NavGoal goal_;
+    blueprints::Footprint footprint_;
 };
 
 } // namespace osc::sim::path

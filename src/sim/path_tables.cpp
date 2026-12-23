@@ -16,14 +16,6 @@ constexpr u8 kLandSeabed = oc::kLand | oc::kSeabed;
 constexpr u8 kWaterSubSeabed = oc::kWater | oc::kSub | oc::kSeabed;
 constexpr f32 kNoWater = -10000.0f;
 
-void warm_terrain_lut(const map::Terrain& terrain) {
-    if (terrain.has_pow2_cell_lut()) {
-        (void)terrain.cell_caps_lut();
-    } else {
-        (void)terrain.cell_caps_f32_lut();
-    }
-}
-
 // The caps a multi-cell footprint has at every corner of a band of rows, as map_caps() gives
 // them one by one, separably. A corner (x, z) reads the interior cells [x, x+sx) x [z, z+sz) for
 // the lowest and highest point and the steepest step, and blocks on any blocking cell of
@@ -31,7 +23,8 @@ void warm_terrain_lut(const map::Terrain& terrain) {
 // order-free (heights are never NaN; a +-0 tie cannot change a comparison), so one horizontal
 // pass over each row (sx cells) and one vertical pass over each column (sz rows) give the very
 // value the sx*sz scan did, for O(sx + sz) reads a corner instead of O(sx * sz).
-template <class T> struct SeparableScratch {
+template <class Cell, class T> struct SeparableScratch {
+    std::vector<Cell> cells;               // one input row
     std::vector<T> lo, hi, st;             // horizontal pass, one entry per (input row, corner)
     std::vector<u8> blk;                   // horizontal blocking over sx + 1 cells
     std::vector<T> acc_lo, acc_hi, acc_st; // vertical accumulators, one output row
@@ -42,9 +35,9 @@ template <class T> struct SeparableScratch {
 /// in [cx0, cx1); 0 off the map. `lo_of`/`hi_of`/`st_of` read a cell's lowest/highest point and
 /// step, `finish(lo, hi, st)` turns the window's into caps.
 template <class Cell, class T, class LoOf, class HiOf, class StOf, class Finish>
-void separable_caps(const Cell* lut, i32 mw, i32 mh, i32 sx, i32 sz, i32 cx0, i32 cx1, i32 z0,
-                    i32 z1, T lo_init, T hi_init, T st_init, LoOf lo_of, HiOf hi_of, StOf st_of,
-                    Finish finish, SeparableScratch<T>& s, u8* out) {
+void separable_caps(const map::Terrain& terrain, i32 mw, i32 mh, i32 sx, i32 sz, i32 cx0, i32 cx1,
+                    i32 z0, i32 z1, T lo_init, T hi_init, T st_init, LoOf lo_of, HiOf hi_of,
+                    StOf st_of, Finish finish, SeparableScratch<Cell, T>& s, u8* out) {
     const i32 w = cx1 - cx0;
     std::fill_n(out, static_cast<size_t>(w) * static_cast<size_t>(z1 - z0), u8{0});
     // A corner fits on the map only with x + sx < mw and z + sz < mh (map_caps' bounds).
@@ -58,11 +51,12 @@ void separable_caps(const Cell* lut, i32 mw, i32 mh, i32 sx, i32 sz, i32 cx0, i3
     s.hi.resize(hn);
     s.st.resize(hn);
     s.blk.resize(hn);
+    s.cells.resize(vw + static_cast<size_t>(sx));
     for (i32 r = 0; r < in_rows; ++r) {
-        const Cell* row = lut + static_cast<size_t>(z0 + r) * static_cast<size_t>(mw);
+        terrain.cell_caps_row(cx0, vx1 + sx, z0 + r, s.cells.data());
         const size_t base = static_cast<size_t>(r) * vw;
         for (size_t i = 0; i < vw; ++i) {
-            const Cell* c = row + static_cast<size_t>(cx0) + i;
+            const Cell* c = s.cells.data() + i;
             T lo = lo_init;
             T hi = hi_init;
             T st = st_init;
@@ -124,10 +118,8 @@ void TerrainCapsCache::fill_rect(Entry& entry, const map::Terrain& terrain, i32 
     const i32 cz1 = std::min(z1, mh);
     if (cx0 >= cx1 || cz0 >= cz1) return;
 
-    const map::Terrain::CellCaps* pow2_lut =
-        terrain.has_pow2_cell_lut() ? terrain.cell_caps_lut().data() : nullptr;
-    const map::Terrain::CellCapsF32* f32_lut =
-        pow2_lut ? nullptr : terrain.cell_caps_f32_lut().data();
+    using RawScratch = SeparableScratch<map::Terrain::CellCaps, u16>;
+    using ExactScratch = SeparableScratch<map::Terrain::CellCapsF32, f32>;
     const f32 scale = terrain.heightmap().scale();
     const f32 water = terrain.has_water() ? terrain.water_elevation() : kNoWater;
     const bool track_slope = (entry.fp.caps & kLandSeabed) != 0 && entry.fp.max_slope != 0.0f;
@@ -141,11 +133,10 @@ void TerrainCapsCache::fill_rect(Entry& entry, const map::Terrain& terrain, i32 
     const auto w = static_cast<size_t>(cx1 - cx0);
 
     // Caps of every corner of rows [r0, r1), in the same arithmetic as map_caps().
-    const auto band_caps = [&](i32 r0, i32 r1, u8* out, SeparableScratch<u16>& s16,
-                               SeparableScratch<f32>& s32) {
-        if (pow2_lut) {
+    const auto band_caps = [&](i32 r0, i32 r1, u8* out, RawScratch& s16, ExactScratch& s32) {
+        if (terrain.has_pow2_scale()) {
             separable_caps(
-                pow2_lut, mw, mh, sx, sz, cx0, cx1, r0, r1, std::numeric_limits<u16>::max(), u16{0},
+                terrain, mw, mh, sx, sz, cx0, cx1, r0, r1, std::numeric_limits<u16>::max(), u16{0},
                 u16{0}, [](const map::Terrain::CellCaps& c) { return c.min_raw; },
                 [](const map::Terrain::CellCaps& c) { return c.max_raw; },
                 [](const map::Terrain::CellCaps& c) { return c.max_diff_raw; },
@@ -166,7 +157,7 @@ void TerrainCapsCache::fill_rect(Entry& entry, const map::Terrain& terrain, i32 
             return;
         }
         separable_caps(
-            f32_lut, mw, mh, sx, sz, cx0, cx1, r0, r1, std::numeric_limits<f32>::infinity(),
+            terrain, mw, mh, sx, sz, cx0, cx1, r0, r1, std::numeric_limits<f32>::infinity(),
             -std::numeric_limits<f32>::infinity(), 0.0f,
             [](const map::Terrain::CellCapsF32& c) { return c.lowest; },
             [](const map::Terrain::CellCapsF32& c) { return c.highest; },
@@ -236,8 +227,8 @@ void TerrainCapsCache::fill_rect(Entry& entry, const map::Terrain& terrain, i32 
     const auto fill_rows = [&](i32 r0, i32 r1) {
         // Rows go through the separable pass in chunks so the scratch stays cache-sized.
         constexpr i32 kChunkRows = 32;
-        SeparableScratch<u16> s16;
-        SeparableScratch<f32> s32;
+        RawScratch s16;
+        ExactScratch s32;
         std::vector<u8> chunk(static_cast<size_t>(kChunkRows) * w);
         for (i32 c0 = r0; c0 < r1; c0 += kChunkRows) {
             const i32 c1 = std::min(r1, c0 + kChunkRows);
@@ -280,7 +271,6 @@ void TerrainCapsCache::sync(const map::Terrain& terrain, WorkerPool* pool) {
         return;
     }
 
-    warm_terrain_lut(terrain);
     const auto& flats = terrain.flattenings();
     const bool incremental =
         terrain_ == &terrain && width_ == mw && height_ == mh &&
@@ -322,7 +312,6 @@ void TerrainCapsCache::prewarm(const blueprints::Footprint& fp, const map::Terra
     for (const auto& e : entries_) {
         if (e->key == key) return;
     }
-    warm_terrain_lut(terrain);
     auto entry = std::make_unique<Entry>();
     entry->key = key;
     entry->fp = fp;
@@ -375,14 +364,6 @@ FootprintOccupation::FootprintOccupation(const blueprints::Footprint& fp,
     fp_.size_z = std::max<u8>(fp_.size_z, 1);
     cell_.size_x = 1;
     cell_.size_z = 1;
-}
-
-void FootprintOccupation::prepare_parallel() const {
-    if (terrain_.has_pow2_cell_lut()) {
-        (void)terrain_.cell_caps_lut();
-    } else {
-        (void)terrain_.cell_caps_f32_lut();
-    }
 }
 
 path::OccupationWindow FootprintOccupation::window(i32 x, i32 z) const {
@@ -442,10 +423,6 @@ void PathTables::sync_caps(WorkerPool* pool) {
 
 void PathTables::prewarm_caps(const blueprints::Footprint& fp, WorkerPool* pool) {
     if (terrain_) caps_cache_.prewarm(fp, *terrain_, pool);
-}
-
-void PathTables::prepare_parallel_terrain() const {
-    if (terrain_) warm_terrain_lut(*terrain_);
 }
 
 void PathTables::dirty(const OccupancyRect& r) {

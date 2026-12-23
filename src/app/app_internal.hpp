@@ -422,6 +422,9 @@ private:
     std::optional<int> boot_game();
     /// The UI state, up to the game's interface or the front end.
     std::optional<int> boot_ui();
+    /// Whether this run has a use for a UI state. A headless game has none: nothing is drawn,
+    /// and the sim never asks its interface. (A test mode may look into one, so it has one.)
+    bool wants_ui_state() const;
     /// A UI state's own setup: bindings, the App's objects, userInit.lua --
     /// or, for a game's (`game_mods`: its mods, as sim::GameSetup::mods),
     /// SessionInit.lua, which takes the UI mods from the player's selection

@@ -227,8 +227,8 @@ std::optional<int> App::boot_game() {
         // Load scenario and map
         {
             osc::lua::ScenarioLoader scenario_loader;
-            auto meta_result =
-                scenario_loader.load_scenario(*sim_lua_state, vfs, opt.map_path, *sim_state);
+            auto meta_result = scenario_loader.load_scenario(*sim_lua_state, vfs, opt.map_path,
+                                                             *sim_state, wants_ui_state());
             if (!meta_result) {
                 spdlog::error("Scenario load failed: {}", meta_result.error().message);
                 return 1;
@@ -502,10 +502,15 @@ std::optional<int> App::init_ui_state(const std::string* game_mods,
     return std::nullopt;
 }
 
+bool App::wants_ui_state() const {
+    return !opt.headless || opt.map_path.empty() || tests || opt.instrument ||
+           !parse_string_arg(argc, argv, "--binding-coverage", "").empty();
+}
+
 std::optional<int> App::boot_ui() {
     // What outlives every UI state: localization, preferences, the user's
     // special files.
-    loc_cache.load_from_vfs(ui_lua_state.raw(), &vfs);
+    if (wants_ui_state()) loc_cache.load_from_vfs(ui_lua_state.raw(), &vfs); // the UI's alone
     // Preferences (Game.prefs). An interactive game keeps them in the user's
     // config dir. Tests and captures never touch that file, so the player's
     // settings cannot change a result: --prefs PATH seeds them instead, and
@@ -563,6 +568,12 @@ std::optional<int> App::boot_ui() {
     }
     temp_user_dir_remover.dir = temp_user_dir;
     special_files.emplace(user_dir);
+    if (!wants_ui_state()) {
+        // A second copy of every blueprint and of FA's UI scripts, for nobody
+        spdlog::info("Headless game: no UI state");
+        osc::set_ui_state(osc::UIState::Game);
+        return std::nullopt;
+    }
     // A --map game's state is the game's when its interface starts; a
     // headless test mode keeps a bare one, as the front end's.
     const bool game_ui = !opt.map_path.empty() && (!opt.headless || request.world_ui);
@@ -745,7 +756,7 @@ void App::reset_ui_state(const std::string* game_mods, const std::vector<std::st
 }
 
 std::optional<int> App::start() {
-    spdlog::info("Dual Lua states initialized (sim_L + ui_L)");
+    if (wants_ui_state()) spdlog::info("Dual Lua states initialized (sim_L + ui_L)");
     osc::WorkerPool::instance().set_enabled(opt.workers);
 
     // Terrain query test
@@ -839,7 +850,7 @@ std::optional<int> App::start() {
     osc::lua::register_console_commands(console);
     osc::lua::register_session_console_commands(console);
     register_option_commands(console, held_convars, range_overlays);
-    osc::lua::load_key_mappings(ui_lua_state.raw(), keymap_registry);
+    if (wants_ui_state()) osc::lua::load_key_mappings(ui_lua_state.raw(), keymap_registry);
     // SetupUI already ran during the UI state's boot above; the initial
     // transitions pass nullptr so it does not run a second time.
     if (!opt.map_path.empty()) {

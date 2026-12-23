@@ -79,11 +79,12 @@ struct IntelHandle {
 
 /// An entity's handles, and where it stood on the last pass.
 struct PaintedIntel {
+    // (Together what a pass reads of a unit that sees and no more, the first source.)
     i32 army = -1; ///< whose grids
-    std::array<IntelHandle, kIntelSources> handles{};
     Vector3 last_pos;
-    bool moved = false; ///< it moved on the last pass
     u32 pass = 0;       ///< the last pass that found it
+    bool moved = false; ///< it moved on the last pass
+    std::array<IntelHandle, kIntelSources> handles{};
 };
 
 } // namespace osc::sim

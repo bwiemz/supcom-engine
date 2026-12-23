@@ -2,6 +2,7 @@
 
 #include "core/types.hpp"
 #include "core/interned_string.hpp"
+#include "core/prefetch.hpp"
 #include "core/dmath.hpp"
 #include "sim/entity_id.hpp"
 
@@ -376,28 +377,35 @@ public:
     /// stops them (Moho's entity loops, begun when the entity is in view;
     /// app/window_frame.cpp) and nothing here depends on whether they play.
     struct AmbientSound {
-        std::string name;
-        std::string bank;
-        std::string cue;
-        std::string lod_cutoff; ///< its Sound{LodCutoff=...} variable, if any
+        // A blueprint's few, on every unit made of it.
+        InternedString name;
+        InternedString bank;
+        InternedString cue;
+        InternedString lod_cutoff; ///< its Sound{LodCutoff=...} variable, if any
     };
-    const std::vector<AmbientSound>& ambient_sounds() const { return ambient_sounds_; }
+    const std::vector<AmbientSound>& ambient_sounds() const {
+        static const std::vector<AmbientSound> none;
+        return ambient_sounds_ ? *ambient_sounds_ : none;
+    }
     /// The loop wanted under `name`, or null.
     const AmbientSound* ambient_sound(std::string_view name) const {
-        for (const auto& a : ambient_sounds_)
+        for (const auto& a : ambient_sounds())
             if (a.name == name) return &a;
         return nullptr;
     }
     /// Want `bank`/`cue` under `name` (an empty cue: want none there).
-    void set_ambient_sound(std::string_view name, std::string bank, std::string cue,
-                           std::string lod_cutoff = {}) {
-        std::erase_if(ambient_sounds_, [&](const AmbientSound& a) { return a.name == name; });
-        if (!cue.empty())
-            ambient_sounds_.push_back(
-                {std::string(name), std::move(bank), std::move(cue), std::move(lod_cutoff)});
+    void set_ambient_sound(std::string_view name, std::string_view bank, std::string_view cue,
+                           std::string_view lod_cutoff = {}) {
+        if (ambient_sounds_) {
+            std::erase_if(*ambient_sounds_, [&](const AmbientSound& a) { return a.name == name; });
+        }
+        if (cue.empty()) return;
+        if (!ambient_sounds_) ambient_sounds_.emplace();
+        ambient_sounds_->push_back({InternedString(name), InternedString(bank), InternedString(cue),
+                                    InternedString(lod_cutoff)});
     }
     /// Want no loops.
-    void clear_ambient_sounds() { ambient_sounds_.clear(); }
+    void clear_ambient_sounds() { ambient_sounds_.reset(); }
 
     const BoneData* bone_data() const { return bone_data_; }
     void set_bone_data(const BoneData* bd) {
@@ -420,12 +428,12 @@ public:
     bool reclaimable() const { return reclaimable_; }
     void set_reclaimable(bool b) { reclaimable_ = b; }
 
-    const std::string& custom_name() const { return custom_name_; }
-    InternedString interned_custom_name() const { return custom_name_; }
+    const std::string& custom_name() const { return rare().custom_name; }
+    InternedString interned_custom_name() const { return rare().custom_name; }
     void set_custom_name(std::string_view name) {
         const InternedString next(name);
-        if (custom_name_ == next) return;
-        custom_name_ = next;
+        if (rare().custom_name == next) return;
+        rare_to_set().custom_name = next;
         if (registry_ && is_prop()) notify_prop_changed();
     }
     u32 ui_refresh_requests() const { return ui_refresh_requests_; }
@@ -434,12 +442,12 @@ public:
     /// The strategic icon underlay a script set (Unit:SetStrategicUnderlay):
     /// an icon's name under the strategic icons' directory, drawn beneath
     /// the unit's icon (the objectives' rings); empty for none.
-    const std::string& strategic_underlay() const { return strategic_underlay_; }
-    InternedString interned_strategic_underlay() const { return strategic_underlay_; }
+    const std::string& strategic_underlay() const { return rare().strategic_underlay; }
+    InternedString interned_strategic_underlay() const { return rare().strategic_underlay; }
     void set_strategic_underlay(std::string_view name) {
         const InternedString next(name);
-        if (strategic_underlay_ == next) return;
-        strategic_underlay_ = next;
+        if (rare().strategic_underlay == next) return;
+        rare_to_set().strategic_underlay = next;
         if (registry_ && is_prop()) notify_prop_changed();
     }
 
@@ -555,17 +563,21 @@ public:
     void set_parent_offset(const Vector3& off) { parent_offset_ = off; }
 
     // Attachment — children tracking
-    const std::vector<ChildAttachment>& children() const { return children_; }
-    void add_child(EntityId eid, i32 bone) { children_.push_back({eid, bone}); }
+    const std::vector<ChildAttachment>& children() const {
+        static const std::vector<ChildAttachment> none;
+        return children_ ? *children_ : none;
+    }
+    void add_child(EntityId eid, i32 bone) {
+        if (!children_) children_.emplace();
+        children_->push_back({eid, bone});
+    }
     void remove_child(EntityId eid) {
-        children_.erase(std::remove_if(children_.begin(), children_.end(),
-            [eid](const ChildAttachment& c) { return c.entity_id == eid; }),
-            children_.end());
+        if (!children_) return;
+        std::erase_if(*children_, [eid](const ChildAttachment& c) { return c.entity_id == eid; });
     }
     void remove_children_at_bone(i32 bone) {
-        children_.erase(std::remove_if(children_.begin(), children_.end(),
-            [bone](const ChildAttachment& c) { return c.bone == bone; }),
-            children_.end());
+        if (!children_) return;
+        std::erase_if(*children_, [bone](const ChildAttachment& c) { return c.bone == bone; });
     }
 
     // Spatial grid cell tracking (managed by EntityRegistry)
@@ -643,12 +655,14 @@ public:
     // CollisionBeam-specific fields
     bool beam_enabled() const { return beam_enabled_; }
     void set_beam_enabled(bool b) { beam_enabled_ = b; }
-    const Vector3& beam_endpoint() const { return beam_endpoint_; }
-    void set_beam_endpoint(const Vector3& p) { beam_endpoint_ = p; }
-    EntityId beam_launcher_id() const { return beam_launcher_id_; }
-    void set_beam_launcher_id(EntityId id) { beam_launcher_id_ = id; }
-    int beam_fx_ref() const { return beam_fx_ref_; }
-    void set_beam_fx_ref(int r) { beam_fx_ref_ = r; }
+    const Vector3& beam_endpoint() const { return rare().beam_endpoint; }
+    void set_beam_endpoint(const Vector3& p) { rare_to_set().beam_endpoint = p; }
+    EntityId beam_launcher_id() const { return rare().beam_launcher_id; }
+    void set_beam_launcher_id(EntityId id) { rare_to_set().beam_launcher_id = id; }
+    int beam_fx_ref() const { return rare().beam_fx_ref; }
+    void set_beam_fx_ref(int r) {
+        if (r != beam_fx_ref()) rare_to_set().beam_fx_ref = r;
+    }
     /// Where a collision beam fires from and how often it checks (M206c):
     /// its launcher's weapon and the muzzle bone (spec.OtherBone) it sits
     /// on, the ticks between checks (spec.CollisionCheckInterval; a check
@@ -662,9 +676,10 @@ public:
         u32 check_clock = 0;
         f32 length = 0;
         f32 reached = 0;
+        bool operator==(const BeamSetup&) const = default;
     };
-    BeamSetup& beam_setup() { return beam_setup_; }
-    const BeamSetup& beam_setup() const { return beam_setup_; }
+    BeamSetup& beam_setup() { return rare_to_set().beam_setup; }
+    const BeamSetup& beam_setup() const { return rare().beam_setup; }
 
     /// Out-of-line optional storage (8 bytes inline vs sizeof(T)), drop-in compatible with
     /// std::optional's observer/emplace/reset interface. All const reads are strictly read-only.
@@ -698,6 +713,20 @@ public:
 
     const HeapOptional<TextureScroller>& scroller() const { return scroller_; }
     void change_scroller(const ScrollerSpec& spec);
+    /// Ask for what a pass reads of it (see the members' order), ahead of reaching it.
+    void prefetch_head() const noexcept { osc::prefetch(this); }
+    void prefetch_blips() const noexcept {
+        osc::prefetch(&parent_entity_id_);
+        osc::prefetch(&blueprint_id_);
+    }
+    void prefetch_move() const noexcept {
+        osc::prefetch(&aabb_center_offset_);
+        osc::prefetch(&parent_entity_id_);
+    }
+    /// Once that is there.
+    void prefetch_scroller() const noexcept {
+        if (scroller_) osc::prefetch(&*scroller_);
+    }
     void tick_scroller() {
         if (scroller_) {
             scroller_->tick(position_, orientation_, scroll_start_, scroll_end_);
@@ -707,73 +736,101 @@ public:
     const Scroll& scroll_start() const { return scroll_start_; }
     const Scroll& scroll_end() const { return scroll_end_; }
 
+protected:
+    /// Whether a unit's arms are noted where it stands (Unit::note_arms); moving it ends that.
+    bool arms_noted_here() const { return arms_noted_; }
+    void set_arms_noted_here(bool noted) const { arms_noted_ = noted; }
+
 private:
+    /// What a collision beam has, and what few entities are given: kept apart, as a map has tens
+    /// of thousands of trees.
+    struct Rare {
+        EntityId beam_launcher_id{};
+        Vector3 beam_endpoint;
+        int beam_fx_ref = -2; // LUA_NOREF — stored IEffect Lua table ref
+        BeamSetup beam_setup;
+        InternedString custom_name;
+        InternedString strategic_underlay;
+    };
+    const Rare& rare() const {
+        static const Rare none;
+        return rare_ ? *rare_ : none;
+    }
+    Rare& rare_to_set() { return rare_ ? *rare_ : rare_.emplace(); }
+
     void notify_prop_changed();
     void note_worth_repairing_changed();
     void report_health_quarter(f32 previous);
     void update_world_aabb_cache();
 
-    // --- Cache Line 0 (0..64 B): vptr + hot spatial/identity core ---
-    EntityId entity_id_{};         // 8 B (off 8)
-    Vector3 position_;             // 12 B (off 16)
-    i32 army_ = -1;                // 4 B (off 28)
-    Quaternion orientation_;       // 16 B (off 32)
-    Vector3 aabb_center_offset_{}; // 12 B (off 48)
-    f32 shape_reach_ = 0;          // 4 B (off 60) ///< collision_reach(collision_shape_)
+    // The first five cache lines are what the passes over all entities read, a line to a group:
+    // a field read by none of them belongs further down.
+    // --- Cache Line 0: the vptr, which entity, where, and whether it is one to pass over ---
+    EntityId entity_id_{};               // 8 B (off 8)
+    EntityRegistry* registry_ = nullptr; // 8 B (off 16) // back-pointer for auto grid update
+    Vector3 position_;                   // 12 B (off 24)
+    i32 army_ = -1;                      // 4 B (off 36)
+    Quaternion orientation_;             // 16 B (off 40)
+    bool destroyed_ = false;             // 1 B (off 56)
+    Walk walk_ = Walk::Stepping;         // 1 B (off 57)
+    bool placed_ = false;                // 1 B (off 58)
+    bool do_not_target_ = false;         // 1 B (off 59)
+    bool is_collision_beam_ = false;     // 1 B (off 60)
+    bool is_wreckage_ = false;           // 1 B (off 61)
+    bool aabb_cache_valid_ = false;      // 1 B (off 62) // transient: world AABB cache valid
+    bool aabb_y_reliable_ = false;       // 1 B (off 63) // transient: unit quat + finite extents
 
-    // --- Cache Line 1 (64..128 B): hot collision AABB + shape + 4x4 cell link ---
-    Vector3 aabb_half_extents_{};    // 12 B (off 64)
-    CollisionShape collision_shape_; // 28 B (off 76)
-    CellLink cell_link_;             // 24 B (off 104) // the registry's CollisionCells'
+    // --- Cache Line 1 (64..128 B): hot collision AABB + shape ---
+    Vector3 aabb_center_offset_{};           // 12 B (off 64)
+    f32 shape_reach_ = 0;                    // 4 B (off 76) ///< collision_reach(collision_shape_)
+    Vector3 aabb_half_extents_{};            // 12 B (off 80)
+    CollisionShape collision_shape_;         // 28 B (off 92)
+    HeapOptional<TextureScroller> scroller_; // 8 B (off 120)
 
-    // --- Cache Line 2 (128..192 B): registry/sim handles + hot spatial flags ---
-    EntityRegistry* registry_ = nullptr; // 8 B (off 128) // back-pointer for auto grid update
-    SimState* sim_ = nullptr;            // 8 B (off 136) // transient back-pointer
-    u64 registry_seq_ = 0;               // 8 B (off 144) // see registry_seq
-    EntityId parent_entity_id_{};        // 8 B (off 152)
-    f32 health_ = 0;                     // 4 B (off 160)
-    f32 max_health_ = 0;                 // 4 B (off 164)
-    i32 grid_cell_x_ = -1;               // 4 B (off 168) // spatial grid cell, -1 = not in grid
-    i32 grid_cell_z_ = -1;               // 4 B (off 172)
-    i32 prop_cell_ = -1;                 // 4 B (off 176)
-    bool destroyed_ = false;             // 1 B (off 180)
-    bool do_not_target_ = false;         // 1 B (off 181)
-    bool aabb_cache_valid_ = false;      // 1 B (off 182) // transient: world AABB cache valid
-    bool aabb_y_reliable_ = false;       // 1 B (off 183) // transient: unit quat + finite extents
-    bool in_dirty_coords_ = false;       // 1 B (off 184) // transient: queued in dirty_coords_
-    bool has_blip_cache_ = false;        // 1 B (off 185) // transient: present in blip_cache_
-    bool in_dirty_blips_ = false;        // 1 B (off 186) // transient: queued in dirty_blips_
-    bool has_recon_entry_ = false;       // 1 B (off 187) // transient: present in recon maps
+    // --- Cache Line 2 (128..192 B): its parent and the move it is making ---
+    EntityId parent_entity_id_{};    // 8 B (off 128)
+    Vector3 pending_position_;       // 12 B (off 136)
+    Quaternion pending_orientation_; // 16 B (off 148)
+    Vector3 last_position_;          // 12 B (off 164)
+    u32 stepped_tick_ = 0;           // 4 B (off 176)
+    u32 snap_serial_ = 0;            // 4 B (off 180)
+    bool in_dirty_coords_ = false;   // 1 B (off 184) // transient: queued in dirty_coords_
+    bool has_blip_cache_ = false;    // 1 B (off 185) // transient: present in blip_cache_
+    bool in_dirty_blips_ = false;    // 1 B (off 186) // transient: queued in dirty_blips_
+    bool has_recon_entry_ = false;   // 1 B (off 187) // transient: present in recon maps
     bool recon_gone_queued_ = false; // 1 B (off 188) // transient: queued in gone_recon_entities_
     bool ori_norm_fixed_ = false;    // 1 B (off 189) // transient: Moho-norm fixed point
-    bool placed_ = false;            // 1 B (off 190)
-    Walk walk_ = Walk::Stepping;     // 1 B (off 191)
+    mutable bool arms_noted_ = false; // 1 B (off 190) // transient: see Unit::note_arms
 
-    // --- Cold / transform-history / attachment / beam / scroller fields ---
-    Vector3 pending_position_;
-    Quaternion pending_orientation_;
-    Vector3 last_position_;
-    Quaternion last_orientation_;
+    // --- Cache Line 3 (192..256 B): 4x4 cell link + spatial grid + what a report reads ---
+    CellLink cell_link_;                  // 24 B (off 192) // the registry's CollisionCells'
+    i32 grid_cell_x_ = -1;                // 4 B (off 216) // spatial grid cell, -1 = not in grid
+    i32 grid_cell_z_ = -1;                // 4 B (off 220)
+    InternedString blueprint_id_;         // 8 B (off 224)
+    const BoneData* bone_data_ = nullptr; // 8 B (off 232) // shared per-blueprint, not owned
+    BlipSnapshot* blip_slot_ = nullptr;   // 8 B (off 240) // transient: into SimState::blip_cache_
+    f32 health_ = 0;                      // 4 B (off 248)
+    f32 max_health_ = 0;                  // 4 B (off 252)
+
+    // --- Cache Line 4 (256..320 B) on ---
+    SimState* sim_ = nullptr; // transient back-pointer
+    u64 registry_seq_ = 0;    // see registry_seq
     const LineColliderGrid* line_grid_owner_ = nullptr;
-    const BoneData* bone_data_ = nullptr; // shared per-blueprint, not owned
-    BlipSnapshot* blip_slot_ = nullptr;   // transient direct pointer into SimState::blip_cache_
-    HeapOptional<TextureScroller> scroller_;
-    std::vector<AmbientSound> ambient_sounds_;
-    std::vector<ChildAttachment> children_;
-    EntityId beam_launcher_id_{};
-    u32 stepped_tick_ = 0;
-    u32 snap_serial_ = 0;
+    i32 prop_cell_ = -1;
+    Quaternion last_orientation_;
+
+    // --- Cold: attachment / beam / scroller fields ---
+    // Few of a map's entities have either, and most of those that do one.
+    HeapOptional<std::vector<AmbientSound>> ambient_sounds_;
+    HeapOptional<std::vector<ChildAttachment>> children_;
     static constexpr u32 kNotFollowed = ~0u;
     u32 followed_parent_snap_ = kNotFollowed;
     f32 regen_rate_ = 0;
     f32 fraction_complete_ = 1.0f;
     f32 footprint_size_x_ = 0;
     f32 footprint_size_z_ = 0;
-    InternedString blueprint_id_;
     int lua_table_ref_ = -2; // LUA_NOREF
     int lua_position_ref_ = -2;
-    InternedString custom_name_;
-    InternedString strategic_underlay_;
     InternedString mesh_override_;
     u32 ui_refresh_requests_ = 0;
     u32 mesh_changes_ = 0;
@@ -787,10 +844,7 @@ private:
     u32 line_grid_gen_ = 0; // transient inline LineColliderGrid handle
     i32 line_grid_bucket_ = -1;
     u32 line_grid_slot_ = 0;
-    // CollisionBeam fields
-    Vector3 beam_endpoint_;
-    int beam_fx_ref_ = -2; // LUA_NOREF — stored IEffect Lua table ref
-    BeamSetup beam_setup_;
+    HeapOptional<Rare> rare_;
     Scroll scroll_start_;
     Scroll scroll_end_;
     VizMode viz_allies_ = VizMode::INTEL;
@@ -799,10 +853,8 @@ private:
     VizMode viz_neutrals_ = VizMode::INTEL;
     bool reclaimable_ = true;
     bool unselectable_ = false;
-    bool is_wreckage_ = false;
     bool script_destroy_notified_ = false;
     bool script_owns_death_ = false;
-    bool is_collision_beam_ = false;
     bool beam_enabled_ = false;
 };
 
