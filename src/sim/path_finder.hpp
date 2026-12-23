@@ -194,6 +194,14 @@ public:
     bool goal_fits() const { return goal_fits_; }
     const FixedHistory& history() const { return history_; }
 
+    /// in_bounds() of every cell of `r`, its far sides included, whatever it costs to reach.
+    bool all_in_bounds(const OccupancyRect& r) const noexcept {
+        if (world_.use_whole_map || !inside_playable_) return true;
+        if (r.x0 < 0 || r.z0 < 0 || r.x1 > 65535 || r.z1 > 65535) return false;
+        const i64 pad = max_span_;
+        const OccupancyRect& p = world_.playable;
+        return p.x0 + pad <= r.x0 && r.x1 + pad <= p.x1 && p.z0 + pad <= r.z0 && r.z1 + pad <= p.z1;
+    }
     /// Fast interior check: true when all 8 neighbours of `(x, z)` are guaranteed `in_bounds`.
     bool all_adjacent_in_bounds(i32 x, i32 z) const noexcept {
         if (world_.use_whole_map || !inside_playable_) return true;

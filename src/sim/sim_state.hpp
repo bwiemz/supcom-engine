@@ -1290,7 +1290,7 @@ private:
     /// searches.
     void tick_armies();
     void navigate_units(const std::vector<EntityId>& ids);
-    void tick_army_weapons(const std::vector<EntityId>& units, SimContext& ctx);
+    void tick_army_weapons(std::span<Unit* const> units, SimContext& ctx);
     /// Moho's stage B: each unit's orders, in creation order.
     void tick_unit_orders();
     /// Moho's stage A (CTaskStage::UserFrame over Entity::TaskTick): each entity in the walk's
@@ -1379,6 +1379,10 @@ private:
     void refresh_blips();
     void refresh_one_blip(const Entity& e, BlipSnapshot* snaps);
     void refresh_one_blip(EntityId id, BlipRow& snaps);
+    /// Every unit in id order: `rest(unit)` for those `settled(unit)` is false for. That is asked
+    /// on the workers when there are enough units, so it may write only what is that unit's own.
+    template <typename Settled, typename Rest>
+    void for_each_unsettled_unit(const Settled& settled, const Rest& rest);
     /// Every row of blip_cache_ as wide as the game has armies.
     void widen_blips();
     /// The units alive, by army, then id: the order Moho's ReconTick walks them in (EntId).
@@ -1504,7 +1508,7 @@ private:
     IEffectRegistry effect_registry_;
     EconomyEventRegistry economy_events_;
     std::vector<std::pair<EntityId, EconomyEvent*>> stepping_events_;
-    std::vector<std::vector<EntityId>> tick_army_units_; // persistent scratch for tick_armies()
+    std::vector<std::vector<Unit*>> tick_armies_scratch_; // persistent scratch for tick_armies()
     std::vector<u32> rally_held_scratch_; // persistent scratch for delete_unheld_commands()
     std::vector<std::unique_ptr<ArmyBrain>> armies_;
     u32 tick_count_ = 0;

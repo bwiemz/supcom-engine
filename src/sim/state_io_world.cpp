@@ -270,7 +270,7 @@ void StateIO::save(StateWriter& w, const ArmyBrain& a, const SimState& sim) {
     save_resource(w, a.economy_.energy);
     w.f64v(a.mass_efficiency_);
     // requests_, econ_requests_scratch_: empty / transient scratch between ticks;
-    // SimState's tick_army_units_, rally_held_scratch_, recon_units_scratch_,
+    // SimState's tick_armies_scratch_, rally_held_scratch_, recon_units_scratch_,
     // recon_held_stamp_, gone_full_scan_mask_, blips_full_refresh_: transient per-tick scratch
     // and recon/blip rebuild flags (reset in build_intel_grids on load)
     w.f64v(a.grant_ratios_.dual);

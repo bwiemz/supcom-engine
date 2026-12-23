@@ -1840,6 +1840,7 @@ bool Unit::can_defer_pure_manipulators() const noexcept {
 void Unit::run_deferred_pure_manipulators(f32 dt) {
     if (!manipulators_deferred_) return;
     manipulators_deferred_ = false;
+    set_arms_noted_here(false);
     if (destroyed() || manipulators_.empty()) return;
 
     in_manipulator_tick_ = true;
@@ -1858,6 +1859,16 @@ void Unit::run_deferred_pure_manipulators(f32 dt) {
     if (!can_defer_pose_ || aims_in_pose()) {
         update_pose();
     }
+}
+
+void Unit::note_arms() {
+    if (!has_aim_manipulator_ || manipulators_deferred_ || destroyed()) return;
+    for (const auto& m : manipulators_) {
+        if (m->kind() == Manipulator::Kind::Aim && !m->is_destroyed()) {
+            static_cast<AimManipulator&>(*m).note_ahead();
+        }
+    }
+    set_arms_noted_here(true);
 }
 
 bool Unit::aims_in_pose() const {
@@ -6100,6 +6111,7 @@ bool Unit::aims_alone(const AimManipulator& aim) const {
 
 void Unit::rebuild_manipulator_flags() {
     ++manipulator_version_;
+    set_arms_noted_here(false);
     // W7-S1 + Branch C L7.4: AnimManipulator ensure_pose() hooks are active, so idle units with
     // only an AnimManipulator defer pose recomputation until render capture or Lua bone reads.
     static constexpr bool kDeferAnimManipulator = true;
@@ -6428,6 +6440,7 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
 
     // By index: a tick may wake script threads, and nothing here may assume
     // the vector is left untouched.
+    set_arms_noted_here(false);
     in_manipulator_tick_ = true;
     for (size_t i = 0; i < manipulators_.size(); ++i) {
         Manipulator* m = manipulators_[i].get();

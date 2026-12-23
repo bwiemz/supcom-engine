@@ -526,7 +526,7 @@ static sim::EntityId create_unit_core(lua_State* L, const char* bp_id, int army,
     unit->set_creation_tick(sim->tick_count());
     sim::EntityId id = sim->entity_registry().register_entity(std::move(unit));
     auto* unit_ptr = static_cast<sim::Unit*>(sim->entity_registry().find(id));
-    unit_ptr->navigator().set_sim_state(sim);
+    unit_ptr->navigator().set_sim_state(sim, unit_ptr);
 
     // An immobile unit claims its ground as it is made, finished or not
     // (Moho's ExecuteOccupyGround): its Physics.OccupyRects (a quantum

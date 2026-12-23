@@ -211,7 +211,7 @@ void StateIO::save(StateWriter& w, const Entity& e) {
     // has_blip_cache_, in_dirty_blips_, has_recon_entry_, recon_gone_queued_,
     // line_grid_gen_, line_grid_bucket_, line_grid_slot_, line_grid_owner_,
     // aabb_center_offset_, aabb_half_extents_, blip_slot_, aabb_cache_valid_,
-    // aabb_y_reliable_, ori_norm_fixed_:
+    // aabb_y_reliable_, ori_norm_fixed_, arms_noted_:
     // the registry's / recon's / collider-grid's transient bookkeeping, rebuilt on load
     // rare_ (Entity::Rare): its fields, each through its accessor
     w.b(e.script_destroy_notified_);
@@ -999,7 +999,8 @@ void StateIO::save(StateWriter& w, const Manipulator& m) {
         w.b(x.yaw_only_on_target_);
         w.b(x.aims_straight_on_disable_);
         w.b(x.pitch_led_);
-        // direction_, turns_in_pose_: within a tick; settled_: the next turn finds it again
+        // direction_, turns_in_pose_: within a tick; settled_: the next turn finds it again;
+        // noted_ahead_, ahead_from_, ahead_forward_: a look ahead, made again when it is wanted
         break;
     }
     case Manipulator::Kind::Slaver: {
@@ -1927,7 +1928,7 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.is_being_built_ = r.b();
     u.max_speed_ = r.f32v();
     load(r, u.navigator_, sim, u.army());
-    u.navigator_.set_sim_state(&sim);
+    u.navigator_.set_sim_state(&sim, &u);
     {
         UnitEconomy ec{};
         ec.production_mass = r.f64v();

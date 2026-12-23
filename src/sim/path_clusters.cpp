@@ -14,18 +14,6 @@ namespace osc::sim::path {
 namespace {
 
 constexpr f32 kDiagonalStep = 1.41421354f;
-constexpr f32 kOctileFactor = 0.41421354f;
-
-/// exp(q / 6) for q in 0-31: Moho's table (0x00E35DA0), the bits both ways
-/// through a bucket on every platform.
-constexpr std::array<f32, 32> kBucketScale = {
-    1.0f,        1.18136041f, 1.39561241f, 1.64872122f, 1.94773400f, 2.30097604f, 2.71828175f,
-    3.21127081f, 3.79366802f, 4.48168898f, 5.29449005f, 6.25470114f, 7.38905621f, 8.72913837f,
-    10.3122587f, 12.1824942f, 14.3919163f, 17.0020409f, 20.0855370f, 23.7282581f, 28.0316257f,
-    33.1154518f, 39.1212845f, 46.2163353f, 54.5981483f, 64.5000916f, 76.1978607f, 90.0171280f,
-    106.342674f, 125.629028f, 148.413162f, 175.329437f,
-};
-
 // The edge search's neighbours in Moho's order (0x00D49430-0x00D49460): the
 // four sides, then the diagonals, each only once both of its sides proved
 // open in this expansion.
@@ -106,7 +94,7 @@ void build_csr(Cluster& c) {
         for (u32 to = 0; to < n; ++to) {
             if (to == from) continue;
             const i8 bucket = c.edge(from, to);
-            if (bucket >= 0) c.adj_edges.push_back({static_cast<u16>(to), bucket});
+            if (bucket >= 0) c.adj_edges.push_back({c.nodes[to].x, c.nodes[to].z, bucket});
         }
     }
     c.adj_offset[n] = static_cast<u32>(c.adj_edges.size());
@@ -143,22 +131,12 @@ private:
 
 } // namespace
 
-f32 octile_distance(i32 dx, i32 dz) {
-    const f32 x = std::fabs(static_cast<f32>(dx));
-    const f32 z = std::fabs(static_cast<f32>(dz));
-    return z <= x ? z * kOctileFactor + x : x * kOctileFactor + z;
-}
-
 i8 quantize_edge_cost(f32 cost, f32 octile) {
     // ceil(6 ln r) <= q exactly when r <= exp(q / 6).
     const f32 ratio = cost / octile;
     size_t q = 0;
     while (q < 31 && ratio > kBucketScale[q]) ++q;
     return static_cast<i8>(q);
-}
-
-f32 dequantize_edge_cost(i32 bucket, f32 octile) {
-    return kBucketScale[static_cast<size_t>(bucket)] * octile;
 }
 
 Cluster build_cluster(const OccupationWindow& window) {
@@ -301,7 +279,7 @@ Cluster build_cluster(const std::array<const Cluster*, 16>& children, u32 child_
                         const u32 edge_end = child->adj_offset[from + 1];
                         for (u32 e = edge_begin; e < edge_end; ++e) {
                             const Cluster::AdjEdge edge = child->adj_edges[e];
-                            const ClusterNode other = child->nodes[edge.to];
+                            const ClusterNode other{edge.x, edge.z};
                             const f32 reached =
                                 d + dequantize_edge_cost(edge.bucket, node_octile(local, other));
                             const size_t cell = at(ox + other.x, oz + other.z);
@@ -708,17 +686,12 @@ void ClusterMap::background_work_batch(const std::vector<ClusterMap*>& maps, i32
         return;
     }
 
-    // Phase 1A: Compute OccupationWindows (in parallel for thread-safe sources after
-    // warming any read-only LUTs on the main thread; serially for non-thread-safe mocks).
+    // Phase 1A: Compute OccupationWindows (in parallel for thread-safe sources; serially
+    // for non-thread-safe mocks).
     std::vector<u32> parallel_l1_indices;
     parallel_l1_indices.reserve(l1_jobs.size());
-    std::vector<u8> map_prepared(maps.size(), 0);
     for (u32 i = 0; i < static_cast<u32>(l1_jobs.size()); ++i) {
         const u32 mi = l1_jobs[i].map_idx;
-        if (!map_prepared[mi]) {
-            map_prepared[mi] = 1;
-            if (maps[mi]->source_.thread_safe()) maps[mi]->source_.prepare_parallel();
-        }
         if (maps[mi]->source_.thread_safe()) {
             parallel_l1_indices.push_back(i);
         } else {

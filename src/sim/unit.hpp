@@ -2683,6 +2683,11 @@ public:
     void ensure_pose() const;
     bool in_manipulator_tick() const noexcept { return in_manipulator_tick_; }
     u32 pose_serial() const { return pose_serial_; }
+    /// After its manipulators' tick, each aiming arm keeps where its muzzle stands, as its weapon
+    /// will ask on the next tick (AimManipulator::note_pose). It holds while neither the unit nor
+    /// its pose changes.
+    void note_arms();
+    bool arms_noted() const { return arms_noted_here(); }
     bool pose_awaited() const {
         if (!can_defer_pose_) {
             return false;
@@ -3882,6 +3887,7 @@ private:
     mutable u32 pose_serial_ = 1;
     void note_pose_changed() const {
         ++pose_serial_;
+        set_arms_noted_here(false);
     }
     u32 los_ever_mask_ = 0;
     mutable i32 target_grid_cell_ = -1;

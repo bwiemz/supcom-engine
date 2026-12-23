@@ -736,6 +736,11 @@ public:
     const Scroll& scroll_start() const { return scroll_start_; }
     const Scroll& scroll_end() const { return scroll_end_; }
 
+protected:
+    /// Whether a unit's arms are noted where it stands (Unit::note_arms); moving it ends that.
+    bool arms_noted_here() const { return arms_noted_; }
+    void set_arms_noted_here(bool noted) const { arms_noted_ = noted; }
+
 private:
     /// What a collision beam has, and what few entities are given: kept apart, as a map has tens
     /// of thousands of trees.
@@ -795,6 +800,7 @@ private:
     bool has_recon_entry_ = false;   // 1 B (off 187) // transient: present in recon maps
     bool recon_gone_queued_ = false; // 1 B (off 188) // transient: queued in gone_recon_entities_
     bool ori_norm_fixed_ = false;    // 1 B (off 189) // transient: Moho-norm fixed point
+    mutable bool arms_noted_ = false; // 1 B (off 190) // transient: see Unit::note_arms
 
     // --- Cache Line 3 (192..256 B): 4x4 cell link + spatial grid + what a report reads ---
     CellLink cell_link_;                  // 24 B (off 192) // the registry's CollisionCells'
