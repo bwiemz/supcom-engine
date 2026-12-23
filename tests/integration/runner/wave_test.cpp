@@ -26,7 +26,7 @@ namespace osc::test {
 namespace {
 
 /// A shore on the map's west side (424 generators within 150), where no
-/// unit's effects are: the civilians' wrecks smoke about the map's middle
+/// unit's effects are
 constexpr f32 kShoreX = 100.0f;
 constexpr f32 kShoreZ = 300.0f;
 /// Inland: no generator within 150.

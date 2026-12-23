@@ -43,7 +43,7 @@ set(OSC_DATA_TESTS_GATE
     feedback-render-test focus-army-test command-sources-test footfall-test full-smoke-test ghost-render-test mesh-texture-test mesh-load-test hull-facing-test
     input-test intel-field-test intel-overlay-test intel-test interp-test issue-checks-test itemlist-render-test
     economy-overlay-test jammer-blip-test jammer-test keyboard-test keymap-test
-    layercap-test lighting-test los-test map-parse-test wave-test material-test bloom-test build-shader-test effect-mesh-test dispatch-matrix-test skinning-test prop-material-test clipped-shadow-test shadow-map-test lowstub-test manip-test massstub-test massstub2-test missile-test
+    layercap-test lighting-test los-test map-parse-test wave-test material-test bloom-test build-shader-test effect-mesh-test dispatch-matrix-test skinning-test prop-material-test clipped-shadow-test shadow-map-test lowstub-test manip-test map-armies-test massstub-test massstub2-test missile-test
     lod-test massstub3-test massstub4-test medstub-test meshless-test move-test naval-depth-test need-unpack-test no-rush-test normal-test notify-upgrade-test
     onframe-test particle-render-test path-test phase2-test phase3-test placement-layers-test pod-rebuild-test phase4-test phase5-test
     patrol-test persist-test platoon-test prebuilt-test profile-test projectile-test prop-test range-render-test range-test reclaim-test refract-render-test
@@ -69,3 +69,8 @@ set(OSC_DATA_TESTS_NO_MAP_GATE
 )
 set(OSC_DATA_TESTS_NO_MAP_RETAIL_GAP
 )
+
+# What a mode is given besides the map. These look for the map's civilian armies, which a lobby's
+# game has and a command-line game has only when asked.
+set(OSC_DATA_TEST_ARGS_stub-test --civilians)
+set(OSC_DATA_TEST_ARGS_wreck-test --civilians)

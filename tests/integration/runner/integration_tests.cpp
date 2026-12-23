@@ -4894,6 +4894,29 @@ void test_wreck(TestContext& ctx) {
                  ctx.sim.thread_manager().active_count());
 }
 
+// ──────────────── MAP ARMIES TEST ────────────────
+// A game from the command line has the map's players and none of its civilian armies, as the
+// original's /map: MapUtils.GetExtraArmies finds none (a lobby's launch reads them itself, and
+// --wreck-test plays with them).
+void test_map_armies(TestContext& ctx) {
+    spdlog::info("=== MAP ARMIES TEST: a command-line game's armies ===");
+    auto r = ctx.lua_state.do_string(R"(
+        local standard = ScenarioInfo.Configurations.standard
+        if not standard.customprops.ExtraArmies then error('the map names no civilian armies') end
+        if standard.teams.ExtraArmies then error('GetExtraArmies would find some') end
+        local wanted, armies = standard.teams[1].armies, ListArmies()
+        if table.getn(armies) ~= table.getn(wanted) then
+            error(table.getn(armies) .. ' armies play, not the ' .. table.getn(wanted) .. ' players')
+        end
+        for i, name in armies do
+            if name ~= wanted[i] then error('army ' .. i .. ' is ' .. name) end
+            if ArmyIsCivilian(i) then error(name .. ' is a civilian') end
+        end
+    )");
+    if (r) spdlog::info("[PASS] Test 1: the players' armies play, and no civilians");
+    else osc::test_status::fail("[FAIL] Test 1: {}", r.error().message);
+}
+
 // ──────────────── ADJACENCY TEST ────────────────
 void test_adjacency(TestContext& ctx) {
     spdlog::info("=== ADJACENCY TEST: Adjacency bonus system + SetFiringRandomness ===");
@@ -7862,10 +7885,11 @@ void test_targeting(TestContext& ctx) {
         __osc_tank:GetWeapon(1):ResetTarget()
     )");
 
-    // ResetTarget looks again on the next tick, though the tank's
-    // TargetCheckInterval is 5 ticks.
-    tick_for(ctx, 1);
-    lua_check("Test 7: SetTargetingPriorities takes effect (a copy, not the table), at once", R"(
+    // ResetTarget only drops the target (Moho's UnitWeapon::SetTarget restages the fire task, not
+    // the acquire task): the tank looks again on its TargetCheckInterval, every 5 ticks.
+    tick_for(ctx, 5);
+    lua_check(
+        "Test 7: SetTargetingPriorities takes effect (a copy, not the table) at the next look", R"(
         if __osc_target(__osc_tank) ~= __osc_pgen then error('target is not the structure') end
         IssueAttack({__osc_tank}, __osc_foe)
     )");

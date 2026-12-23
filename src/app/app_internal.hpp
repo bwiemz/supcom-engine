@@ -163,6 +163,7 @@ struct Options {
     /// --profile-frames: the frames' zones only, the sim on its own thread
     bool profile_frames = false;
     bool ai_skirmish = false;
+    bool civilians = false; ///< --civilians: a command-line game has the map's civilian armies
     bool instrument = false;
     bool builder_debug = false;
     std::string ai_personality;
