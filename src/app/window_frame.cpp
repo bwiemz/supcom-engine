@@ -512,6 +512,9 @@ void App::Window::advance_sim(double dt) {
             while (catch_up && matched && std::chrono::steady_clock::now() < until) {
                 sim_state->tick();
                 matched = check_catch_up();
+                // (--load-flow-test looks at a game that is catching up: a short game would be
+                // done before its first look)
+                if (opt.load_flow_test && !load_flow_saw_catch_up) break;
             }
             sim_accumulator = 0.0;
             if (!matched) {
