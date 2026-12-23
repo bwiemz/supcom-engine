@@ -1237,6 +1237,7 @@ void Weapon::update_targeting(Unit& owner, EntityRegistry& registry, const SimSt
         return;
     }
 
+    if (sim) owner.look_about(sim->tick_count(), std::max(1u, target_check_period));
     const f32 reach = max_range * std::max(1.0f, tracking_radius);
     EntityId best_id{};
     const i32 owner_army = owner.army();

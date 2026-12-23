@@ -817,6 +817,10 @@ SimState::ChecksumParts SimState::checksum_parts() const {
             const auto& u = static_cast<const Unit&>(e);
             weapons.mix(e.entity_id());
             for (const auto& w : u.weapons()) mix_weapon(weapons, *w);
+            // The enemies a patrol of it picks from: when they were listed, and how many.
+            if (const auto [looked_at, count] = u.near_enemies_seen(); looked_at != 0) {
+                weapons.mix((u64{looked_at} << 32) | count);
+            }
         });
         parts.weapons = weapons.h;
     };

@@ -1291,6 +1291,9 @@ private:
     void tick_armies();
     void navigate_units(const std::vector<EntityId>& ids);
     void tick_army_weapons(std::span<Unit* const> units, SimContext& ctx);
+    /// The enemies about each unit whose weapons looked for one (Unit::look_about). Nothing moves
+    /// while weapons tick, so they are as they were at the look, on any number of threads.
+    void gather_near_enemies(std::span<Unit* const> units);
     /// Moho's stage B: each unit's orders, in creation order.
     void tick_unit_orders();
     /// Moho's stage A (CTaskStage::UserFrame over Entity::TaskTick): each entity in the walk's

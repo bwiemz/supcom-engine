@@ -586,6 +586,7 @@ TEST_CASE("A patrol's chase ends at GuardReturnRadius from where it broke off", 
     auto gun = std::make_unique<osc::sim::Weapon>();
     gun->target_priorities = {osc::sim::parse_category_list("ALLUNITS")};
     gun->max_range = 5.0f;
+    gun->target_check_period = 3; // a patrol goes by its weapons' looks
     tank->add_weapon(std::move(gun));
     tank->set_guard_scan_radius(20.0f);
     tank->set_guard_return_radius(30.0f);
@@ -703,6 +704,79 @@ TEST_CASE("A patrol's break-off starts 6 ticks after the patrol looked", "[patro
         walking.push_back(eng->command_queue().front().approached);
     }
     CHECK(walking == std::vector<bool>{false, false, false, false, false, true});
+}
+
+TEST_CASE("A patrol back from an attack picks from the enemies there were before it", "[patrol]") {
+    // Moho's CUnitPatrolTask::FindTarget reads the unit's mBlipsInRange, and no weapon renews that
+    // through an attack: what came meanwhile is found a look later, 6 ticks on.
+    const bool came_later = GENERATE(false, true);
+    INFO("the second enemy came " << (came_later ? "during" : "before") << " the attack");
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    two_armies(sim);
+    Unit* tank = walker(sim, 10.0f, 10.0f);
+    auto gun = std::make_unique<osc::sim::Weapon>();
+    gun->target_priorities = {osc::sim::parse_category_list("ALLUNITS")};
+    gun->max_range = 15.0f;
+    gun->fire_clock = 100000;
+    gun->target_check_period = 3;
+    gun->auto_initiate_attack_command = true;
+    tank->add_weapon(std::move(gun));
+    tank->set_guard_scan_radius(20.0f);
+    Unit* first = still(sim, 1, 18.0f, 12.0f);
+    Unit* second = came_later ? nullptr : still(sim, 1, 24.0f, 12.0f);
+    tank->push_command(patrol(100.0f, 10.0f, 1), true);
+    const auto attacks = [&](const Unit* enemy) {
+        const auto& head = tank->command_queue().front();
+        return head.from_patrol && head.type == CommandType::Attack &&
+               head.target_id == enemy->entity_id();
+    };
+    tick_until([&] { sim.tick(); }, "the patrol breaks off", 30, [&] { return attacks(first); });
+    for (int t = 0; t < 12; ++t) sim.tick();
+    if (came_later) second = still(sim, 1, 24.0f, 12.0f);
+    for (int t = 0; t < 6; ++t) sim.tick();
+    REQUIRE(attacks(first));
+    first->begin_dying();
+    sim.tick();
+    CHECK(attacks(second) == !came_later);
+    for (int t = 0; t < 5; ++t) sim.tick();
+    CHECK(attacks(second) == !came_later);
+    sim.tick();
+    CHECK(attacks(second));
+}
+
+TEST_CASE("The enemies a patrol picks from are saved with its unit", "[patrol][savegame]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    two_armies(sim);
+    Unit* tank = walker(sim, 10.0f, 10.0f);
+    auto gun = std::make_unique<osc::sim::Weapon>();
+    gun->target_priorities = {osc::sim::parse_category_list("ALLUNITS")};
+    gun->max_range = 5.0f;
+    gun->target_check_period = 3;
+    tank->add_weapon(std::move(gun));
+    tank->set_guard_scan_radius(20.0f);
+    still(sim, 1, 18.0f, 12.0f);
+    still(sim, 1, 24.0f, 12.0f);
+    still(sim, 1, 50.0f, 12.0f); // past its GuardScanRadius
+    for (int t = 0; t < 4; ++t) sim.tick();
+    const auto seen = tank->near_enemies_seen();
+    CHECK(seen.first == 4); // its weapon looks at 1, 4, 7
+    CHECK(seen.second == 2);
+
+    std::vector<osc::u8> bytes;
+    osc::sim::StateWriter w(bytes);
+    osc::sim::StateIO::save(w, *tank);
+    Unit back;
+    osc::sim::StateReader r(bytes);
+    osc::sim::StateIO::load(r, back, sim);
+    CHECK(back.near_enemies_seen() == seen);
+    std::vector<osc::u8> again; // the ids too
+    osc::sim::StateWriter w2(again);
+    osc::sim::StateIO::save(w2, back);
+    CHECK(again == bytes);
 }
 
 TEST_CASE("A patrolling engineer reclaims a still enemy at half its distance's weight",
@@ -2371,6 +2445,7 @@ TEST_CASE("Patrol and guard target scans use per-army grid and skip friendly/fil
         w->max_range = 25.0f;
         w->damage = 10.0f;
         w->fire_clock = 100000;
+        w->target_check_period = 1; // a patrol goes by its weapons' looks
         w->fire_target_layer_caps = osc::sim::parse_layer_caps("Land");
         w->target_priorities = {osc::sim::parse_category_list("COMMAND"),
                                 osc::sim::parse_category_list("ALLUNITS")};
@@ -2453,6 +2528,7 @@ TEST_CASE("S3 speculative parallel patrol and guard scans match forced-serial bi
             w->max_range = 22.0f;
             w->damage = 10.0f;
             w->fire_clock = 100000;
+            w->target_check_period = 1; // a patrol goes by its weapons' looks
             w->fire_target_layer_caps = osc::sim::parse_layer_caps("Land");
             w->target_priorities = {osc::sim::parse_category_list("COMMAND"),
                                     osc::sim::parse_category_list("ALLUNITS")};

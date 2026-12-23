@@ -1256,6 +1256,12 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.f32v(u.cap_cost_);
     w.f32v(u.max_build_distance_);
     w.f32v(u.guard_scan_radius_);
+    w.b(u.near_enemies_ != nullptr);
+    if (u.near_enemies_) {
+        w.u32v(u.near_enemies_->looked_at);
+        w.size(u.near_enemies_->ids.size());
+        for (const EntityId id : u.near_enemies_->ids) w.id(id);
+    }
     w.b(u.need_unpack_);
     w.b(u.need_to_face_target_to_build_);
     w.f32v(u.guard_return_radius_);
@@ -1838,6 +1844,13 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.cap_cost_ = r.f32v();
     u.max_build_distance_ = r.f32v();
     u.guard_scan_radius_ = r.f32v();
+    u.near_enemies_.reset();
+    if (r.b()) {
+        u.near_enemies_ = std::make_unique<Unit::NearEnemies>();
+        u.near_enemies_->looked_at = r.u32v();
+        u.near_enemies_->ids.resize(r.size(8));
+        for (EntityId& id : u.near_enemies_->ids) id = r.id();
+    }
     u.need_unpack_ = r.b();
     u.need_to_face_target_to_build_ = r.b();
     u.guard_return_radius_ = r.f32v();
