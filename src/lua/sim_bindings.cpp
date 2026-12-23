@@ -5373,8 +5373,12 @@ static int l_IssueClearCommands(lua_State* L) {
     ctx.L = L;
     for (const sim::EntityId id : collect_unit_ids(L, 1)) {
         auto* e = sim->entity_registry().find(id);
+        // The queue cleared, and no more: each task that ends decides whether its move does
+        // (Moho's ClearCommandQueue, for no order; its tasks take that for an instant one, as a
+        // Stop is). A patrol or attack-move still waiting for its path keeps its place in the
+        // army's queue, and goes there.
         if (e && !e->destroyed() && e->is_unit()) {
-            static_cast<sim::Unit*>(e)->clear_commands(ctx);
+            static_cast<sim::Unit*>(e)->clear_commands(ctx, sim::CommandType::Stop);
         }
         e = sim->entity_registry().find(id);
         if (e && !e->destroyed() && e->is_unit()) {
@@ -5405,7 +5409,7 @@ static int l_IssueToUnitClearCommands(lua_State* L) {
     if (u && sim) {
         sim::SimContext ctx = sim->sim_context();
         ctx.L = L;
-        u->clear_commands(ctx);
+        u->clear_commands(ctx, sim::CommandType::Stop); // as IssueClearCommands
     }
     return 0;
 }
