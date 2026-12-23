@@ -192,7 +192,7 @@ function(osc_add_data_test mode group)
         add_test(NAME data.${mode} COMMAND osc_integration --${mode})
     else()
         add_test(NAME data.${mode}
-                 COMMAND osc_integration --map ${OSC_TEST_MAP} --${mode})
+                 COMMAND osc_integration --map ${OSC_TEST_MAP} --${mode} ${OSC_DATA_TEST_ARGS_${mode}})
     endif()
     set_tests_properties(data.${mode} PROPERTIES
         LABELS "data;${group}"
@@ -790,8 +790,9 @@ endif()
 # and FA's game interface (economy, score, avatars, unit view). The camera is
 # retail's own opening zoom to the commander. Run-to-run noise is ~0.015% of
 # pixels; 0.1% still catches a UI text change (a word-spacing fix: 0.12%).
+# --civilians: the frames were recorded with the map's civilian armies playing.
 add_test(NAME data.golden.scmp009_game_ui
-         COMMAND opensupcom --map ${OSC_TEST_MAP} --golden scmp009_game_ui
+         COMMAND opensupcom --map ${OSC_TEST_MAP} --civilians --golden scmp009_game_ui
                  --screenshot-frame 600 --camera 672,346,60 --golden-tolerance 0.001)
 set_tests_properties(data.golden.scmp009_game_ui PROPERTIES
     LABELS "data;gate;golden"
@@ -801,7 +802,7 @@ set_tests_properties(data.golden.scmp009_game_ui PROPERTIES
 # (retail's `stratview`): preferences load from Game.prefs, retail opens the
 # window, and the engine draws the map into it.
 add_test(NAME data.golden.scmp009_game_ui_minimap
-         COMMAND opensupcom --map ${OSC_TEST_MAP} --golden scmp009_game_ui_minimap
+         COMMAND opensupcom --map ${OSC_TEST_MAP} --civilians --golden scmp009_game_ui_minimap
                  --prefs ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/minimap.prefs
                  --screenshot-frame 600 --camera 672,346,60 --golden-tolerance 0.001)
 set_tests_properties(data.golden.scmp009_game_ui_minimap PROPERTIES
@@ -846,7 +847,7 @@ set_tests_properties(data.golden.map_select_paged PROPERTIES
 # order the engine lists them -- at x 940 the drag lays torpedo launchers,
 # red on land.
 add_test(NAME data.golden.build_drag
-         COMMAND opensupcom --map ${OSC_TEST_MAP} --camera 672,346,60
+         COMMAND opensupcom --map ${OSC_TEST_MAP} --civilians --camera 672,346,60
                  --mouse "610 move 800,430" --mouse "612 press left" --mouse "614 release left"
                  --mouse "620 move 890,812" --mouse "622 press left" --mouse "624 release left"
                  --mouse "630 move w664,341" --mouse "632 press left"
@@ -861,7 +862,7 @@ set_tests_properties(data.golden.build_drag PROPERTIES
 # Six Strikers boxed with the left button, then the right held in a drag
 # east past the formation's settling: their ghosts stand in its slots
 add_test(NAME data.golden.formation_drag
-         COMMAND osc_integration --map ${OSC_TEST_MAP} --camera 672,346,60 --mouse-scene
+         COMMAND osc_integration --map ${OSC_TEST_MAP} --civilians --camera 672,346,60 --mouse-scene
                  --mouse "610 move w659,346" --mouse "612 press left"
                  --mouse "614 move w671,353" --mouse "618 release left"
                  --mouse "624 move w682,344" --mouse "626 press right"

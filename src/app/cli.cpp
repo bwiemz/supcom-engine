@@ -69,7 +69,7 @@ constexpr std::string_view kValueOptions[] = {
 
 constexpr std::string_view kFlagOptions[] = {
     "--help", "--version", "--print-install", "--collect-logs", "--check-mods", "--list-mods",
-    "--json", "--simulate-crash", "--ai-skirmish", "--auto-lobby", "--auto-skirmish",
+    "--json", "--simulate-crash", "--ai-skirmish", "--civilians", "--auto-lobby", "--auto-skirmish",
     "--builder-debug", "--campaign-flow-test", "--dump-threads", "--golden-update",
     "--gpgnet-scripted", "--gpu-passes", "--grid-pathing", "--instrument", "--lan-game-host",
     "--legacy-hud", "--load-by-replay", "--load-flow-test", "--loading-screen-test",
@@ -203,6 +203,8 @@ void print_usage() {
               << "                     join it. They replace the player's selected mods for\n"
               << "                     that game. Without --map, or with a replay or saved\n"
               << "                     game, a mod's path is only mounted\n"
+              << "  --civilians        With --map: the map's civilian armies play, as in a\n"
+              << "                     lobby's game. Forged Alliance's own /map leaves them out\n"
               << "  --difficulty <1-3> A campaign operation's difficulty (default 2)\n"
               << "  --ticks <n>        Number of sim ticks to run (default: 100)\n"
               << "  --seed <n>         The game's random seed (default: fixed for tests and\n"
@@ -572,6 +574,7 @@ std::optional<Options> parse_options(int argc, char* argv[], const TestRequest& 
     o.profile_frames = parse_flag(argc, argv, "--profile-frames");
     if (o.profile_frames) o.profile_enabled = true;
     o.ai_skirmish = parse_flag(argc, argv, "--ai-skirmish");
+    o.civilians = parse_flag(argc, argv, "--civilians");
     o.instrument = parse_flag(argc, argv, "--instrument");
     o.builder_debug = parse_flag(argc, argv, "--builder-debug");
     o.ai_personality = parse_string_arg(argc, argv, "--ai-personality", "adaptive");

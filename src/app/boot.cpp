@@ -244,9 +244,12 @@ std::optional<int> App::boot_game() {
                 for (size_t a = 0; a < sim_state->army_count(); ++a)
                     game_setup.ai_armies.push_back(static_cast<int>(a));
             }
-            // Retail's StartCommandLineSession: a skirmish's civilians, an operation's none
+            // A command-line game has no civilian armies, as in the original: retail's
+            // StartCommandLineSession asks MapUtils.GetExtraArmies for them, which looks for
+            // ExtraArmies beside the configuration's teams, where no map has it (they are in
+            // its customprops, where the lobby's launch finds them).
             if (!opt.replay_to_play && !opt.save_to_load) {
-                game_setup.civilians = scenario_meta.type != "campaign";
+                game_setup.civilians = opt.civilians && scenario_meta.type != "campaign";
             }
             if (game_setup.civilians) {
                 for (const std::string& name : scenario_meta.extra_armies) {

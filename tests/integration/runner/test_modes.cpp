@@ -137,6 +137,7 @@ constexpr Mode kModesBefore[] = {
     {"--armor-test", test_armor, false},
     {"--vet-test", test_vet, false},
     {"--wreck-test", test_wreck, false},
+    {"--map-armies-test", test_map_armies, false},
     {"--adjacency-test", test_adjacency, false},
     {"--stats-test", test_stats, false},
     {"--silo-test", test_silo, false},
@@ -403,6 +404,7 @@ void IntegrationModes::print_usage() const {
               << "  --armor-test      Armor system (damage multipliers by armor/damage type)\n"
               << "  --vet-test         Veterancy system (regen, vet XP dispersal, level up)\n"
               << "  --wreck-test       Wreckage system (SetMaxReclaimValues, GetHeading)\n"
+              << "  --map-armies-test  A command-line game's armies: the players', no civilians\n"
               << "  --adjacency-test   Adjacency bonus system + SetFiringRandomness\n"
               << "  --stats-test       Stats/telemetry system (SetStat/GetStat/UpdateStat)\n"
               << "  --silo-test        Missile silo ammo system (Give/Remove/Get nuke+tactical)\n"

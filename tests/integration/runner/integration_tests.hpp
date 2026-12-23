@@ -71,6 +71,7 @@ void test_canpath(TestContext& ctx);
 void test_armor(TestContext& ctx);
 void test_vet(TestContext& ctx);
 void test_wreck(TestContext& ctx);
+void test_map_armies(TestContext& ctx);
 void test_adjacency(TestContext& ctx);
 void test_stats(TestContext& ctx);
 void test_silo(TestContext& ctx);
