@@ -547,6 +547,36 @@ TEST_CASE("An aircraft breaking off its patrol to attack flies on at its speed, 
     CHECK(*std::min_element(after.begin(), after.end()) > cruise - 3.0f);
 }
 
+TEST_CASE("An aircraft breaking off its patrol flies its leg on for 6 ticks first",
+          "[air_motion]") {
+    World w(true);
+    Unit& a = w.make("uea0102", 30.0f, 128.0f);
+    auto gun = std::make_unique<osc::sim::Weapon>();
+    gun->target_priorities = {osc::sim::parse_category_list("ALLUNITS")};
+    gun->max_range = 25.0f;
+    gun->fire_clock = 1000000;
+    gun->target_check_period = 3;
+    a.add_weapon(std::move(gun));
+    w.make("gunship", 130.0f, 146.0f, 2);
+    osc::sim::UnitCommand patrol;
+    patrol.type = osc::sim::CommandType::Patrol;
+    patrol.target_pos = {230.0f, 10.0f, 128.0f};
+    a.push_command(patrol, true);
+    tick_until([&] { w.sim.tick(); }, "the aircraft breaks off", 300,
+               [&] { return !a.command_queue().empty() && a.command_queue().front().from_patrol; });
+    const auto off_its_leg = [&] {
+        return std::fabs(a.heading() -
+                         std::atan2(230.0f - a.position().x, 128.0f - a.position().z));
+    };
+    for (int t = 1; t <= 5; ++t) {
+        w.sim.tick();
+        INFO("tick " << t);
+        CHECK(off_its_leg() < 0.02f);
+    }
+    for (int t = 0; t < 6; ++t) w.sim.tick();
+    CHECK(off_its_leg() > 0.1f);
+}
+
 TEST_CASE("An aircraft whose ground attack goes round the queue flies on through that tick",
           "[air_motion]") {
     for (const char* id : {"bomber", "gunship"}) {

@@ -805,6 +805,10 @@ bool Unit::tick_orders(f64 dt, SimContext& ctx, f32 econ_eff) {
         UnitCommand& front = command_queue_.front();
         if ((front.from_patrol || front.from_guard) && front.patrol_scan > 0) {
             --front.patrol_scan;
+            // An aircraft flies its patrol's leg on meanwhile
+            if (front.from_patrol && is_air_unit()) {
+                nav_update(command_queue_.size() > 1 ? command_queue_[1].speed_cap : 0.0f);
+            }
             return true;
         }
         const CommandType type = front.type;
@@ -2186,11 +2190,10 @@ OrderStep Unit::order_patrol(UnitCommand& cmd, SimContext& ctx) {
     ++cmd.patrol_runs;
     // Moho's patrol task returns 7 with its new task above it, which so
     // starts 6 ticks on; done, it hands straight back to the patrol's Execute.
-    // An aircraft goes at once: nothing here flies it while it would wait.
     const auto break_off = [&](UnitCommand order) {
         order.command_id = cmd.command_id;
         order.from_patrol = true;
-        order.patrol_scan = is_air_unit() ? 0 : 5;
+        order.patrol_scan = 5;
         cmd.patrol_scan = 0;
         cmd.patrol_moving = false;
         // Of the tasks a patrol hands its unit to, the reclaim task alone aborts the move.
