@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/interned_string.hpp"
 #include "core/types.hpp"
 #include "sim/category_expr.hpp"
 #include "sim/entity.hpp" // Vector3
@@ -40,14 +41,64 @@ public:
     /// Whether `ptr` points to a currently alive C++ Weapon instance.
     static bool is_live_instance(const void* ptr);
 
+    // What a weapon's tick reads first, most of it in one cache line; its blueprint's data after.
+    EntityId target_entity_id{}; // 0 = no target
+    /// The target its unit was last listed a shooter of for it (see sync_shooter).
+    EntityId shooter_of{};
+    EntityId aim_spot_target{};
+    u32 fire_clock = 0;         // ticks until the fire clock is ready again
+    u32 target_check_clock = 0; // ticks until the next target scan
+    int lua_table_ref = -2;     // LUA_NOREF = Lua ref to weapon Lua table
+    i32 weapon_index = 0;       // 0-based index within unit
+    bool enabled = true;
+    /// ManualFire: fires only at what its unit's launch order names.
+    bool manual_fire = false;
+    /// A point on the ground it is aimed at instead of a unit (SetTargetGround,
+    /// a launch order). Only valid while target_entity_id is 0.
+    bool has_ground_target = false;
+    /// Moho's entity target with no entity: the target of the ReTargetOnMiss
+    /// probe, or a target that is gone, held until the weapon next looks. It
+    /// has nothing to aim or fire at, but its script wasn't told it lost its
+    /// target (see report_target_change).
+    bool target_held = false;
+    bool script_class = false; // the Lua object is an instance of a weapon class
+    /// SlavedToBody: the unit's hull turns to bring this weapon's target
+    /// into its reach (Moho's CalcMoveCommon); it may hold a target outside
+    /// its heading arc on a mobile unit, and fires once it is in it.
+    bool slaved_to_body = false;
+    /// IgnoreIfDisabled: switched off, it can attack nothing (Moho's CanAttackTarget)
+    bool ignore_if_disabled = false;
+    bool cannot_attack_ground = false; // CannotAttackGround
+    /// The ground target is its unit's ground attack order's (Moho's
+    /// attacker's desired target): it goes when that order does. One its
+    /// script set stays until the script changes it.
+    bool ground_from_order = false;
+    bool fire_on_death = false;
+
+private:
+    mutable u8 cached_aim_count_ = 0;
+    mutable bool cached_aim_overflow_ = false;
+
+public:
+    Vector3 ground_target;
+    std::vector<std::pair<EntityId, i32>> blacklist;
+
+private:
+    mutable std::array<AimManipulator*, 2> cached_aims_{};
+    mutable u32 cached_aims_manip_ver_ = 0;
+
+public:
+    f32 tracking_radius = 1; // TrackingRadius: acquire out to MaxRadius * this
+    i32 retarget_cooldown = 0;
+
     // Blueprint data (cached from Lua bp table at creation)
-    std::string label;
+    InternedString label;
     f32 max_range = 0;
     f32 min_range = 0;
     f32 rate_of_fire = 1;       // shots per second
     f32 damage = 0;
     f32 damage_radius = 0;
-    std::string damage_type = "Normal";
+    InternedString damage_type{"Normal"};
     f32 muzzle_velocity = 0;
     /// How long its shots live, overriding their projectile blueprint's
     /// Lifetime (FAF's notes on the engine): ProjectileLifetimeUsesMultiplier
@@ -93,12 +144,9 @@ public:
     Vector3 aim_direction(const Unit& owner, const Entity* target, const Vector3& muzzle,
                           const Vector3& muzzle_forward) const;
     void aim(AimManipulator& controller, const Unit& owner);
-    bool fire_on_death = false;
     /// A Death weapon (a commander's explosion): never one a unit attacks
     /// with.
     bool dummy = false;
-    /// ManualFire: fires only at what its unit's launch order names.
-    bool manual_fire = false;
     /// CountedProjectile: fires missiles its unit stores and builds (M206).
     bool counted_projectile = false;
     bool nuke_weapon = false;        ///< NukeWeapon: its missiles are nukes, else tactical
@@ -115,27 +163,22 @@ public:
     bool beam = false;
     /// MaximumBeamLength: how far its beams reach (0: its MaxRadius).
     f32 max_beam_length = 0;
-    std::string muzzle_bone_name; // from RackBones[1].MuzzleBones[1]
+    InternedString muzzle_bone_name; // from RackBones[1].MuzzleBones[1]
     /// FiringRandomness r: each shot's launch turned by a heading and a pitch
     /// each drawn N(0, r) degrees (Moho's CreateProjectile).
     f32 firing_randomness = 0;
     uint8_t fire_target_layer_caps = 0xFF; // bitmask: default = all layers
     f32 max_height_diff = 0;               // MaxHeightDiff / ChangeMaxHeightDiff (<= 0: unlimited)
     f32 firing_tolerance = 0.01f;          // FiringTolerance (degrees) / ChangeFiringTolerance
-    f32 tracking_radius = 1;               // TrackingRadius: acquire out to MaxRadius * this
     f32 heading_arc_center = 0;            // HeadingArcCenter (degrees from the unit's facing)
     f32 heading_arc_range = 180;           // HeadingArcRange (degrees either side)
-    /// SlavedToBody: the unit's hull turns to bring this weapon's target
-    /// into its reach (Moho's CalcMoveCommon); it may hold a target outside
-    /// its heading arc on a mobile unit, and fires once it is in it.
-    bool slaved_to_body = false;
     f32 slaved_arc_range = 1.0f;           // SlavedToBodyArcRange (degrees; Moho's default 1)
     bool turreted = false;                 // Turreted
     /// Moho's UnitWeapon::mBone: its aim controller's muzzle bone, else its pitch, else its yaw
     /// bone (CreateAimController); -1 without one.
     i32 aim_bone = -1;
-    std::string projectile_bp_id;          // ChangeProjectileBlueprint
-    std::string fire_control_label;   // SetFireControl: whose OnTarget gates firing
+    InternedString projectile_bp_id;     // ChangeProjectileBlueprint
+    InternedString fire_control_label;   // SetFireControl: whose OnTarget gates firing
     bool need_compute_bomb_drop = false; // NeedToComputeBombDrop
     /// AutoInitiateAttackCommand: an idle aircraft attacks what this weapon
     /// picks (Moho's CAcquireTargetTask), and a winged one's fires only at
@@ -149,13 +192,11 @@ public:
     // Targeting: SetTargetingPriorities (compiled; a candidate must match
     // one, and earlier ones win), the blueprint's restrictions (empty: none)
     // and how often targets are looked for.
-    std::vector<CategoryExpr> target_priorities;
+    CategoryList target_priorities;
     CategoryExpr restrict_disallow;        // TargetRestrictDisallow
     CategoryExpr restrict_only_allow;      // TargetRestrictOnlyAllow
     bool above_water_targets_only = false; // AboveWaterTargetsOnly
     bool below_water_targets_only = false; // BelowWaterTargetsOnly
-    /// IgnoreIfDisabled: switched off, it can attack nothing (Moho's CanAttackTarget)
-    bool ignore_if_disabled = false;
     bool yaw_only_on_target = false;       // YawOnlyOnTarget: its aim controllers ignore the pitch
     bool aims_straight_on_disable = false; // AimsStraightOnDisable: disabled, its aim turns ahead
     bool above_water_fire_only = false;    // AboveWaterFireOnly
@@ -170,32 +211,17 @@ public:
     u32 target_check_period = 30;          // TargetCheckInterval, in ticks
     /// TargetCheckInterval's ticks rounded up, at least 1: its aim controller's reset time
     i32 aim_reset_ticks = 30;
-    bool cannot_attack_ground = false;     // CannotAttackGround
     /// AttackGroundTries: shots at a ground attack's point before the order
     /// goes to the back of the queue, when another follows (Moho's default 3)
     i32 attack_ground_tries = 3;
     int weapon_priorities_ref = -2;    // LUA_NOREF: SetWeaponPriorities Lua table ref
     int blueprint_ref = -2;     // LUA_NOREF = Lua registry ref to weapon bp table
-    int lua_table_ref = -2;     // LUA_NOREF = Lua ref to weapon Lua table
-    bool script_class = false;  // the Lua object is an instance of a weapon class
-    i32 weapon_index = 0;       // 0-based index within unit
     EntityId owner_entity_id{}; // back-pointer to owning unit
 
-    // Runtime state
-    EntityId target_entity_id{}; // 0 = no target
     /// Which of its target unit's target points it aims at (Moho's
     /// CAiTarget::targetPoint; -1: the unit's centre), and the target it
     /// was picked for: see current_aim_spot and pick_aim_spot.
     i32 aim_spot = -1;
-    EntityId aim_spot_target{};
-    /// A point on the ground it is aimed at instead of a unit (SetTargetGround,
-    /// a launch order). Only valid while target_entity_id is 0.
-    bool has_ground_target = false;
-    Vector3 ground_target;
-    /// The ground target is its unit's ground attack order's (Moho's
-    /// attacker's desired target): it goes when that order does. One its
-    /// script set stays until the script changes it.
-    bool ground_from_order = false;
     /// Shots since it last changed target (Moho's mShotsAtTarget): a
     /// ground attack gives way to the next order after AttackGroundTries.
     u32 shots_at_target = 0;
@@ -205,9 +231,6 @@ public:
     /// the order is gone (a launch cancelled once the silo is opening); the
     /// missile then goes there.
     std::optional<Vector3> last_order_point;
-    bool enabled = true;
-    u32 fire_clock = 0; // ticks until the fire clock is ready again
-    u32 target_check_clock = 0; // ticks until the next target scan
     /// Look for targets again `ticks` ticks on (at least one): Moho's acquire task given that many
     /// pending frames.
     void look_again_in(u32 ticks) { target_check_clock = ticks > 1 ? ticks - 1 : 0; }
@@ -218,15 +241,6 @@ public:
     /// with the target changes it stays given up for, unless it or its unit
     /// moves first.
     i32 retarget_misses = 0;
-    i32 retarget_cooldown = 0;
-    std::vector<std::pair<EntityId, i32>> blacklist;
-    /// Moho's entity target with no entity: the target of the ReTargetOnMiss
-    /// probe, or a target that is gone, held until the weapon next looks. It
-    /// has nothing to aim or fire at, but its script wasn't told it lost its
-    /// target (see report_target_change).
-    bool target_held = false;
-    /// The target its unit was last listed a shooter of for it (see sync_shooter).
-    EntityId shooter_of{};
 
     /// Ticks between shots: 1/RateOfFire, rounded to whole ticks as Moho
     /// does (at least one).
@@ -533,10 +547,6 @@ private:
     mutable const AimManipulator* cached_fire_control_ = nullptr;
     mutable u32 cached_fc_manip_ver_ = 0;
     mutable std::string cached_fc_label_;
-    mutable u32 cached_aims_manip_ver_ = 0;
-    mutable std::array<AimManipulator*, 2> cached_aims_{};
-    mutable u8 cached_aim_count_ = 0;
-    mutable bool cached_aim_overflow_ = false;
 };
 
 /// Moho's UserUnit::CanAttackTarget

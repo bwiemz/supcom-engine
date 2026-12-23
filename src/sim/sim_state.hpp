@@ -133,9 +133,31 @@ struct CameraFollowEvent {
 /// leaves intel coverage, or entity destroyed while previously seen).
 struct BlipSnapshot {
     Vector3 last_known_position;
-    std::string blueprint_id;
-    i32 entity_army = -1; // 0-based
+    i16 entity_army = -1; // 0-based
     bool entity_dead = false;
+    InternedString blueprint_id;
+};
+
+/// What each army holds of one entity: a snapshot an army of the game.
+class BlipRow {
+public:
+    BlipSnapshot* data() noexcept { return at_.data(); }
+    size_t size() const noexcept { return at_.size(); }
+    BlipSnapshot& operator[](size_t army) { return at_[army]; }
+    const BlipSnapshot& operator[](size_t army) const { return at_[army]; }
+    auto begin() noexcept { return at_.begin(); }
+    auto end() noexcept { return at_.end(); }
+    auto begin() const noexcept { return at_.begin(); }
+    auto end() const noexcept { return at_.end(); }
+    /// Room for `armies`; what it holds stays, though not where it was.
+    void widen(size_t armies) {
+        if (armies <= at_.size()) return;
+        at_.reserve(armies);
+        at_.resize(armies);
+    }
+
+private:
+    std::vector<BlipSnapshot> at_;
 };
 
 /// Lightweight context passed to a unit's phases each tick.
@@ -1356,7 +1378,9 @@ private:
     void destroy_gone_blips_list(u32 army, const std::vector<EntityId>& gone);
     void refresh_blips();
     void refresh_one_blip(const Entity& e, BlipSnapshot* snaps);
-    void refresh_one_blip(EntityId id, std::array<BlipSnapshot, MAX_VIS_ARMIES>& snaps);
+    void refresh_one_blip(EntityId id, BlipRow& snaps);
+    /// Every row of blip_cache_ as wide as the game has armies.
+    void widen_blips();
     /// The units alive, by army, then id: the order Moho's ReconTick walks them in (EntId).
     void fill_units_by_army(std::vector<std::pair<EntityId, Unit*>>& out) const;
     void recon_tick(u32 army);
@@ -1564,7 +1588,8 @@ private:
     std::map<u64, u64> jam_sensed_;
 
     // Dead-reckoning blip cache: per-entity per-army last-known data
-    std::unordered_map<EntityId, std::array<BlipSnapshot, MAX_VIS_ARMIES>> blip_cache_;
+    std::unordered_map<EntityId, BlipRow> blip_cache_;
+    u32 blip_armies_ = 0; ///< how wide its rows are (transient)
 
     // Entities that have blip objects in Lua (push_blip), in id order.
     std::set<EntityId> blip_objects_;

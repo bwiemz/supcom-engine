@@ -19,6 +19,7 @@
 #include "sim/bone_cache.hpp"
 #include "audio/sound_manager.hpp"
 #include "core/profiler.hpp"
+#include "core/prefetch.hpp"
 #include "core/test_status.hpp"
 #include "map/pathfinder.hpp"
 #include "map/pathfinding_grid.hpp"
@@ -43,6 +44,7 @@ extern "C" {
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
 #include <mutex>
 #include <string_view>
 #include <unordered_map>
@@ -1707,6 +1709,7 @@ ArmyBrain& SimState::add_army(const std::string& name,
                                 &intel_world_epoch_);
     armies_.push_back(std::move(brain));
     entity_registry_.set_active_recon_armies(static_cast<u32>(armies_.size()));
+    widen_blips();
     generate_army_start(*armies_.back());
     return *armies_.back();
 }
@@ -2162,8 +2165,21 @@ void SimState::build_spatial_grid() {
 
 // --- Blip cache helpers ---
 
+void SimState::widen_blips() {
+    const auto armies =
+        static_cast<u32>(std::min(army_count(), static_cast<size_t>(MAX_VIS_ARMIES)));
+    if (armies <= blip_armies_) return;
+    blip_armies_ = armies;
+    for (auto& [id, snaps] : blip_cache_) {
+        snaps.widen(armies);
+        if (Entity* e = entity_registry_.find(id); e && e->blip_slot()) {
+            e->set_blip_slot(snaps.data());
+        }
+    }
+}
+
 const BlipSnapshot* SimState::get_blip_snapshot(EntityId entity_id, u32 army) const {
-    if (army >= MAX_VIS_ARMIES) return nullptr;
+    if (army >= blip_armies_) return nullptr;
     if (const Entity* e = entity_registry_.find(entity_id)) {
         if (const BlipSnapshot* snaps = e->blip_slot()) {
             const BlipSnapshot& snap = snaps[army];
@@ -3441,9 +3457,13 @@ void SimState::advance_tick() {
     // Paused beats never enter advance_tick, so their last report remains available.
     {
         PROFILE_ZONE("Sim::econ_zero");
-        for (Unit* up : entity_registry_.econ_units()) {
-            Unit& unit = *up;
-            if (!unit.destroyed() && !unit.is_dying() && unit.has_economy()) {
+        const auto& units = entity_registry_.econ_units();
+        for (size_t i = 0; i < units.size(); ++i) {
+            if (i + 12 < units.size()) units[i + 12]->prefetch_economy_quiet();
+            if (i + 6 < units.size()) units[i + 6]->prefetch_economy();
+            Unit& unit = *units[i];
+            if (!unit.economy_quiet() && !unit.destroyed() && !unit.is_dying() &&
+                unit.has_economy()) {
                 auto& economy = unit.economy();
                 economy.produced_mass = 0;
                 economy.produced_energy = 0;
@@ -4224,6 +4244,7 @@ void SimState::tick_unit_orders() {
 
         static const CategoryName kPatrolHelper{"PATROLHELPER"};
         for (size_t at = 0; at < entity_registry_.orders().size(); ++at) {
+            entity_registry_.prefetch_orders(at);
             const Unit* const listed = entity_registry_.orders_unit(at);
             if (!listed || listed->destroyed()) {
                 continue;
@@ -4300,6 +4321,7 @@ void SimState::tick_unit_orders() {
             u32 respec_count = 0;
             u32 quiet_since_mutation = 0;
             for (size_t at = 0; at < entity_registry_.orders().size(); ++at) {
+                entity_registry_.prefetch_orders(at);
                 Unit* const unit = entity_registry_.orders_unit(at);
                 if (!unit) {
                     continue;
@@ -4363,6 +4385,7 @@ void SimState::tick_unit_orders() {
     // CTaskStage::UserFrame runs its list to the end: a unit made during the stage runs in it
     // too, and so does one woken during it, again if it ran before.
     for (size_t at = 0; at < entity_registry_.orders().size(); ++at) {
+        entity_registry_.prefetch_orders(at);
         if (Unit* const unit = entity_registry_.orders_unit(at)) {
             run_orders(*unit);
         }
@@ -4814,9 +4837,32 @@ void SimState::update_entities() {
     }
 
     size_t last_step = 0;
+    // The entities of the next few places in the walk, as they were found (null: not looked up).
+    // None is freed while the walk goes on, but one may leave the registry before its turn.
+    constexpr size_t kAhead = 16;
+    std::array<Entity*, kAhead> ahead{};
     for (size_t i = 0; i < walk.size(); ++i) {
+        if (i + 12 < walk.size()) entity_registry_.prefetch_find(walk[i + 12]);
+        Entity* const third = i + 8 < walk.size() ? entity_registry_.find(walk[i + 8]) : nullptr;
+        ahead[(i + 8) % kAhead] = third;
+        if (third) {
+            third->prefetch_head();
+            third->prefetch_move();
+        }
+        if (const Entity* const second = ahead[(i + 5) % kAhead]; second && second->is_unit()) {
+            static_cast<const Unit*>(second)->prefetch_step();
+        }
+        if (const Entity* const first = ahead[(i + 2) % kAhead]) {
+            first->prefetch_scroller();
+            if (first->is_unit()) {
+                static_cast<const Unit*>(first)->prefetch_arms();
+                static_cast<const Unit*>(first)->prefetch_economy();
+                static_cast<const Unit*>(first)->prefetch_first_order();
+            }
+        }
         const EntityId id = walk[i];
-        Entity* e = entity_registry_.find(id);
+        Entity* e = std::exchange(ahead[i % kAhead], nullptr);
+        if (!e || !e->in_registry() || e->entity_id() != id) e = entity_registry_.find(id);
         if (!e || e->walk() != Entity::Walk::Stepping) {
             continue;
         }
@@ -5831,7 +5877,6 @@ void SimState::refresh_one_blip(const Entity& e, BlipSnapshot* snaps) {
         if (!u.is_mobile()) {
             held_mask |= u.los_ever_mask();
         }
-        held_mask &= (u32{1} << MAX_VIS_ARMIES) - 1u;
     } else {
         const auto vis = prev_entity_vis_.find(e.entity_id());
         if (vis != prev_entity_vis_.end()) {
@@ -5840,6 +5885,7 @@ void SimState::refresh_one_blip(const Entity& e, BlipSnapshot* snaps) {
             }
         }
     }
+    held_mask &= (u32{1} << blip_armies_) - 1u;
     while (held_mask != 0) {
         const u32 a = static_cast<u32>(std::countr_zero(held_mask));
         held_mask &= held_mask - 1;
@@ -5848,14 +5894,14 @@ void SimState::refresh_one_blip(const Entity& e, BlipSnapshot* snaps) {
             continue;
         }
         snap.last_known_position = e.pending_position();
-        if (snap.blueprint_id != e.blueprint_id()) {
-            snap.blueprint_id = e.blueprint_id();
+        if (snap.blueprint_id != e.interned_blueprint_id()) {
+            snap.blueprint_id = e.interned_blueprint_id();
         }
         snap.entity_army = e.army();
     }
 }
 
-void SimState::refresh_one_blip(EntityId id, std::array<BlipSnapshot, MAX_VIS_ARMIES>& snaps) {
+void SimState::refresh_one_blip(EntityId id, BlipRow& snaps) {
     if (Entity* e = entity_registry_.find(id); e && !e->destroyed()) {
         e->set_blip_slot(snaps.data());
         refresh_one_blip(*e, snaps.data());
@@ -5878,7 +5924,20 @@ void SimState::refresh_blips() {
         }
         return;
     }
-    for (const EntityId id : dirty) {
+    for (size_t i = 0; i < dirty.size(); ++i) {
+        if (i + 16 < dirty.size()) entity_registry_.prefetch_find(dirty[i + 16]);
+        if (i + 10 < dirty.size()) {
+            if (const Entity* ahead = entity_registry_.find(dirty[i + 10])) {
+                ahead->prefetch_head();
+                ahead->prefetch_blips();
+            }
+        }
+        if (i + 5 < dirty.size()) {
+            if (const Entity* ahead = entity_registry_.find(dirty[i + 5])) {
+                osc::prefetch(ahead->blip_slot(), 4);
+            }
+        }
+        const EntityId id = dirty[i];
         Entity* e = entity_registry_.find(id);
         if (e) {
             e->set_in_dirty_blips(false);
@@ -6208,14 +6267,15 @@ void SimState::recon_tick(u32 army) {
         } else if (now.vision) {
             los_ever_[f.id] |= bit;
         }
-        auto& snaps = blip_cache_[f.id];
+        BlipRow& snaps = blip_cache_[f.id];
+        snaps.widen(blip_armies_);
         e->set_has_blip_cache(true);
         e->set_blip_slot(snaps.data());
         BlipSnapshot& snap = snaps[army];
         const bool first = snap.entity_army < 0;
         snap.last_known_position = e->pending_position();
-        snap.blueprint_id = e->blueprint_id();
-        snap.entity_army = e->army();
+        snap.blueprint_id = e->interned_blueprint_id();
+        snap.entity_army = static_cast<i16>(e->army());
         snap.entity_dead = false;
         fire(f.id, EntityVisSnapshot{}, now);
         if (first) {

@@ -290,7 +290,7 @@ static int weapon_CreateProjectile(lua_State* L) {
     i32 bone = -1;
     if (!lua_isnoneornil(L, 2)) bone = resolve_bone_index(unit, L, 2);
     else if (!w->muzzle_bone_name.empty() && unit->bone_data())
-        bone = unit->bone_data()->find_bone(w->muzzle_bone_name);
+        bone = unit->bone_data()->find_bone(w->muzzle_bone_name.str());
     sim::Vector3 spawn = unit->position();
     std::optional<sim::Quaternion> muzzle;
     if (bone >= 0) {
@@ -387,7 +387,7 @@ static int weapon_SetOnTransport(lua_State* L) {
 
 static int weapon_GetProjectileBlueprint(lua_State* L) {
     auto* w = check_weapon(L);
-    if (!w || !blueprints::push_blueprint(L, w->projectile_bp_id)) lua_pushnil(L);
+    if (!w || !blueprints::push_blueprint(L, w->projectile_bp_id.str())) lua_pushnil(L);
     return 1;
 }
 
@@ -464,7 +464,7 @@ static int weapon_TransferTarget(lua_State* L) {
 static int weapon_SetTargetingPriorities(lua_State* L) {
     auto* w = check_weapon(L);
     if (!w) return 0;
-    w->target_priorities.clear();
+    std::vector<sim::CategoryExpr> priorities;
     if (lua_istable(L, 2)) {
         for (int i = 1;; ++i) {
             lua_rawgeti(L, 2, i);
@@ -476,9 +476,10 @@ static int weapon_SetTargetingPriorities(lua_State* L) {
                                              ? sim::parse_category_list(lua_tostring(L, -1))
                                              : sim::compile_category(L, -1);
             lua_pop(L, 1);
-            if (!priority.empty()) w->target_priorities.push_back(std::move(priority));
+            if (!priority.empty()) priorities.push_back(std::move(priority));
         }
     }
+    w->target_priorities = sim::CategoryList(std::move(priorities));
     w->note_target_priorities_changed();
     return 0;
 }

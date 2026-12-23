@@ -169,18 +169,18 @@ void StateIO::save(StateWriter& w, const Entity& e) {
     w.str(e.blueprint_id_.str());
     w.i32v(e.lua_table_ref_);
     w.i32v(e.lua_position_ref_);
-    w.size(e.ambient_sounds_.size());
-    for (const auto& a : e.ambient_sounds_) {
-        w.str(a.name);
-        w.str(a.bank);
-        w.str(a.cue);
-        w.str(a.lod_cutoff);
+    w.size(e.ambient_sounds().size());
+    for (const auto& a : e.ambient_sounds()) {
+        w.str(a.name.str());
+        w.str(a.bank.str());
+        w.str(a.cue.str());
+        w.str(a.lod_cutoff.str());
     }
     // bone_data_: from the bone cache (load_unit / load_prop)
     w.b(e.do_not_target_);
     w.b(e.reclaimable_);
-    w.str(e.custom_name_.str());
-    w.str(e.strategic_underlay_.str());
+    w.str(e.custom_name());
+    w.str(e.strategic_underlay());
     w.f32v(e.scale_x_);
     w.f32v(e.scale_y_);
     w.f32v(e.scale_z_);
@@ -202,8 +202,8 @@ void StateIO::save(StateWriter& w, const Entity& e) {
     w.i32v(e.parent_bone_);
     w.i32v(e.attached_bone_);
     w.vec3(e.parent_offset_);
-    w.size(e.children_.size());
-    for (const ChildAttachment& c : e.children_) {
+    w.size(e.children().size());
+    for (const ChildAttachment& c : e.children()) {
         w.id(c.entity_id);
         w.i32v(c.bone);
     }
@@ -213,19 +213,20 @@ void StateIO::save(StateWriter& w, const Entity& e) {
     // aabb_center_offset_, aabb_half_extents_, blip_slot_, aabb_cache_valid_,
     // aabb_y_reliable_, ori_norm_fixed_:
     // the registry's / recon's / collider-grid's transient bookkeeping, rebuilt on load
+    // rare_ (Entity::Rare): its fields, each through its accessor
     w.b(e.script_destroy_notified_);
     w.b(e.script_owns_death_);
     w.b(e.is_collision_beam_);
     w.b(e.beam_enabled_);
-    w.vec3(e.beam_endpoint_);
-    w.id(e.beam_launcher_id_);
-    w.i32v(e.beam_fx_ref_);
-    w.i32v(e.beam_setup_.weapon);
-    w.i32v(e.beam_setup_.muzzle_bone);
-    w.u32v(e.beam_setup_.check_interval);
-    w.u32v(e.beam_setup_.check_clock);
-    w.f32v(e.beam_setup_.length);
-    w.f32v(e.beam_setup_.reached);
+    w.vec3(e.beam_endpoint());
+    w.id(e.beam_launcher_id());
+    w.i32v(e.beam_fx_ref());
+    w.i32v(e.beam_setup().weapon);
+    w.i32v(e.beam_setup().muzzle_bone);
+    w.u32v(e.beam_setup().check_interval);
+    w.u32v(e.beam_setup().check_clock);
+    w.f32v(e.beam_setup().length);
+    w.f32v(e.beam_setup().reached);
     w.b(e.scroller_.has_value());
     if (e.scroller_) {
         const TextureScroller& s = *e.scroller_;
@@ -278,8 +279,11 @@ void StateIO::load(StateReader& r, Entity& e) {
     e.blueprint_id_ = InternedString(r.str());
     e.lua_table_ref_ = r.i32v();
     e.lua_position_ref_ = r.i32v();
-    e.ambient_sounds_.resize(r.size(16));
-    for (auto& a : e.ambient_sounds_) {
+    e.ambient_sounds_.reset();
+    const size_t sounds = r.size(16);
+    if (sounds > 0) e.ambient_sounds_.emplace().resize(sounds);
+    for (size_t i = 0; i < sounds; ++i) {
+        Entity::AmbientSound& a = (*e.ambient_sounds_)[i];
         a.name = r.str();
         a.bank = r.str();
         a.cue = r.str();
@@ -287,9 +291,12 @@ void StateIO::load(StateReader& r, Entity& e) {
     }
     e.do_not_target_ = r.b();
     e.reclaimable_ = r.b();
-    e.custom_name_ = InternedString(r.str());
+    e.rare_.reset();
+    if (const InternedString name(r.str()); !name.empty()) e.rare_to_set().custom_name = name;
     // ui_refresh_requests_ isn't saved: the selection's refresh only looks for a change in it
-    e.strategic_underlay_ = InternedString(r.str());
+    if (const InternedString underlay(r.str()); !underlay.empty()) {
+        e.rare_to_set().strategic_underlay = underlay;
+    }
     e.scale_x_ = r.f32v();
     e.scale_y_ = r.f32v();
     e.scale_z_ = r.f32v();
@@ -310,8 +317,11 @@ void StateIO::load(StateReader& r, Entity& e) {
     e.parent_bone_ = r.i32v();
     e.attached_bone_ = r.i32v();
     e.parent_offset_ = r.vec3();
-    e.children_.resize(r.size(12));
-    for (ChildAttachment& c : e.children_) {
+    e.children_.reset();
+    const size_t children = r.size(12);
+    if (children > 0) e.children_.emplace().resize(children);
+    for (size_t i = 0; i < children; ++i) {
+        ChildAttachment& c = (*e.children_)[i];
         c.entity_id = r.id();
         c.bone = r.i32v();
     }
@@ -319,15 +329,26 @@ void StateIO::load(StateReader& r, Entity& e) {
     e.script_owns_death_ = r.b();
     e.is_collision_beam_ = r.b();
     e.beam_enabled_ = r.b();
-    e.beam_endpoint_ = r.vec3();
-    e.beam_launcher_id_ = r.id();
-    e.beam_fx_ref_ = r.i32v();
-    e.beam_setup_.weapon = r.i32v();
-    e.beam_setup_.muzzle_bone = r.i32v();
-    e.beam_setup_.check_interval = r.u32v();
-    e.beam_setup_.check_clock = r.u32v();
-    e.beam_setup_.length = r.f32v();
-    e.beam_setup_.reached = r.f32v();
+    Entity::Rare beam;
+    beam.beam_endpoint = r.vec3();
+    beam.beam_launcher_id = r.id();
+    beam.beam_fx_ref = r.i32v();
+    beam.beam_setup.weapon = r.i32v();
+    beam.beam_setup.muzzle_bone = r.i32v();
+    beam.beam_setup.check_interval = r.u32v();
+    beam.beam_setup.check_clock = r.u32v();
+    beam.beam_setup.length = r.f32v();
+    beam.beam_setup.reached = r.f32v();
+    const Entity::Rare none;
+    const bool any = beam.beam_launcher_id || beam.beam_fx_ref != none.beam_fx_ref ||
+                     beam.beam_endpoint.x != 0.0f || beam.beam_endpoint.y != 0.0f ||
+                     beam.beam_endpoint.z != 0.0f || beam.beam_setup != none.beam_setup;
+    if (any) {
+        Entity::Rare& kept = e.rare_to_set();
+        beam.custom_name = kept.custom_name;
+        beam.strategic_underlay = kept.strategic_underlay;
+        kept = beam;
+    }
     e.scroller_.reset();
     if (r.b()) {
         TextureScroller& s = e.scroller_.emplace();
@@ -642,8 +663,10 @@ void StateIO::load(StateReader& r, Navigator& n, SimState& sim, i32 army) {
 // ------------------------------------------------------ Category rules
 
 void StateIO::save(StateWriter& w, const CategoryExpr& c) {
-    w.size(c.terms_.size());
-    for (const CategoryExpr::Term& term : c.terms_) {
+    // terms_: shared among all that spell the same (CategoryExpr::shared); a CategoryList's
+    // rules_, likewise, are written one by one. Term's id is its name's, interned again on a load.
+    w.size(c.terms().size());
+    for (const CategoryExpr::Term& term : c.terms()) {
         enum8(w, term.op);
         w.str(term.name);
     }
@@ -661,7 +684,7 @@ void StateIO::load(StateReader& r, CategoryExpr& c) {
     if (terms.empty()) return;
     std::optional<CategoryExpr> rule = CategoryExpr::from_terms(std::move(terms));
     if (!rule) return r.fail("a malformed category rule");
-    c = std::move(*rule);
+    c = std::move(*rule).shared();
 }
 
 // ----------------------------------------------------------------- Weapon
@@ -672,13 +695,13 @@ void StateIO::save(StateWriter& w, const Weapon& wp) {
     // cached_aims_manip_ver_, cached_aims_, cached_aim_count_, cached_aim_overflow_:
     // transient caches/versions.
     w.tag("WEAP");
-    w.str(wp.label);
+    w.str(wp.label.str());
     w.f32v(wp.max_range);
     w.f32v(wp.min_range);
     w.f32v(wp.rate_of_fire);
     w.f32v(wp.damage);
     w.f32v(wp.damage_radius);
-    w.str(wp.damage_type);
+    w.str(wp.damage_type.str());
     w.f32v(wp.muzzle_velocity);
     w.f32v(wp.projectile_lifetime);
     w.f32v(wp.projectile_lifetime_multiplier);
@@ -705,7 +728,7 @@ void StateIO::save(StateWriter& w, const Weapon& wp) {
     w.b(wp.ignores_ally);
     w.b(wp.beam);
     w.f32v(wp.max_beam_length);
-    w.str(wp.muzzle_bone_name);
+    w.str(wp.muzzle_bone_name.str());
     w.f32v(wp.firing_randomness);
     w.u8v(wp.fire_target_layer_caps);
     w.f32v(wp.max_height_diff);
@@ -717,8 +740,8 @@ void StateIO::save(StateWriter& w, const Weapon& wp) {
     w.f32v(wp.slaved_arc_range);
     w.b(wp.turreted);
     w.i32v(wp.aim_bone);
-    w.str(wp.projectile_bp_id);
-    w.str(wp.fire_control_label);
+    w.str(wp.projectile_bp_id.str());
+    w.str(wp.fire_control_label.str());
     w.b(wp.need_compute_bomb_drop);
     w.b(wp.auto_initiate_attack_command);
     w.b(wp.need_prep);
@@ -826,8 +849,9 @@ void StateIO::load(StateReader& r, Weapon& wp) {
     wp.auto_initiate_attack_command = r.b();
     wp.need_prep = r.b();
     wp.bomb_drop_threshold = r.f32v();
-    wp.target_priorities.resize(r.size(5));
-    for (CategoryExpr& c : wp.target_priorities) load(r, c);
+    std::vector<CategoryExpr> priorities(r.size(5));
+    for (CategoryExpr& c : priorities) load(r, c);
+    wp.target_priorities = CategoryList(std::move(priorities));
     wp.note_target_priorities_changed();
     load(r, wp.restrict_disallow);
     load(r, wp.restrict_only_allow);
@@ -949,7 +973,7 @@ void StateIO::save(StateWriter& w, const Manipulator& m) {
         w.i32v(x.pitch_bone_);
         w.i32v(x.muzzle_bone_);
         w.i32v(x.weapon_index_);
-        w.str(x.label_);
+        w.str(x.label_.str());
         w.f32v(x.heading_);
         w.f32v(x.pitch_);
         w.f32v(x.yaw_min_);
@@ -1289,6 +1313,7 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.b(u.is_being_built_);
     w.f32v(u.max_speed_);
     save(w, u.navigator_);
+    // EconomyCell's quiet_ and active_: its next step finds them again
     const UnitEconomy& ec = u.economy_ro();
     w.f64v(ec.production_mass);
     w.f64v(ec.production_energy);
@@ -1821,7 +1846,7 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.turned_in_place_ = r.b();
     u.layer_.set(r.str());
     u.motion_type_.set(r.str());
-    u.economy_.reset();
+    u.economy_.set(nullptr);
     u.silo_.reset();
     u.enhance_.reset();
     u.structure_cold_.reset();
@@ -1954,13 +1979,14 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
             req_non_default(ec.capture_request) || req_non_default(ec.consumption_request) ||
             ec.resource_consumed != 0.0 || ec.spent_mass != 0.0 || ec.spent_energy != 0.0;
         if (ec_non_default) {
-            u.economy_ = std::make_unique<UnitEconomy>(ec);
+            u.economy_.set(std::make_unique<UnitEconomy>(ec));
         }
     }
     {
         auto cats = load_strings<std::unordered_set<std::string>>(r);
         u.category_bits_ = {};
         for (const std::string& c : cats) u.category_bits_.set(CategoryIds::intern(c));
+        u.category_bits_.share();
     }
     u.command_queue_.resize(r.size(8));
     for (UnitCommand& c : u.command_queue_) load(r, c);
@@ -2201,6 +2227,8 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.pose_ = load_poses(r);
     u.pose_locals_.local = load_poses(r);
     u.pose_locals_.model_space = load_bytes(r);
+    u.pose_locals_.any_model_space =
+        std::ranges::any_of(u.pose_locals_.model_space, [](u8 b) { return b != 0; });
     u.pose_order_.clear();
     u.rebuild_manipulator_flags();
     u.pose_order_dirty_ = true;

@@ -36,11 +36,11 @@ class ScenarioLoader {
 public:
     /// Load a *_scenario.lua file, parse metadata, load the .scmap heightmap,
     /// and install the Terrain into SimState.
-    Result<ScenarioMetadata> load_scenario(
-        LuaState& state,
-        const vfs::VirtualFileSystem& vfs,
-        const std::string& scenario_path,
-        sim::SimState& sim);
+    /// The map's drawing (its stratum masks, normal maps, decals, water masks
+    /// and sky, several megabytes) goes with it only where `drawn`.
+    Result<ScenarioMetadata> load_scenario(LuaState& state, const vfs::VirtualFileSystem& vfs,
+                                           const std::string& scenario_path, sim::SimState& sim,
+                                           bool drawn = true);
 };
 
 } // namespace osc::lua

@@ -1307,6 +1307,9 @@ bool Unit::end_gone_attack(lua_State* L) {
 }
 
 bool Unit::end_gone_loading(SimContext& ctx) {
+    if (pickup_phase_ == PickupPhase::None && beam_up_ticks_ <= 0) {
+        return true;
+    }
     const UnitCommand* head = command_queue_.empty() ? nullptr : &command_queue_.front();
     const bool loading_head = head && head->type == CommandType::TransportLoad;
     const bool reverse = head && head->type == CommandType::TransportReverseLoad;
@@ -1701,7 +1704,10 @@ void Unit::advance_coords() {
 void Unit::update(f64 dt, SimContext& ctx, bool known_stationary) {
     take_step(dt, ctx, known_stationary);
     if (in_registry()) {
-        if (economy_ || in_storage_index_) {
+        if (economy_.quiet()) {
+            // As manage_resources left it, but for what else the unit's producing hangs on.
+            holds_storage_ = economy_.quiet_active() && !is_being_built_ && !dying_;
+        } else if (economy_ || in_storage_index_) {
             manage_resources(ctx.sim ? ctx.sim->get_army(army()) : nullptr);
         } else {
             holds_storage_ = false;
@@ -1748,6 +1754,7 @@ void Unit::manage_resources(ArmyBrain* army) {
         economy_->produced_energy = economy_->production_energy * share;
         army->bank_pending(economy_->produced_mass, economy_->produced_energy);
     }
+    economy_.note_step();
 }
 
 void Unit::set_consumption_active(bool on, ArmyBrain* army) {
@@ -6385,7 +6392,7 @@ void Unit::tick_manipulators(f32 dt, lua_State* L) {
     if (manipulators_.empty()) {
         if (!pose_.empty()) {
             pose_.clear();
-            ++pose_serial_;
+            note_pose_changed();
         }
         pose_order_.clear();
         pose_order_dirty_ = false;
@@ -6657,7 +6664,7 @@ void Unit::update_pose() const {
     if (!bd || manipulators_.empty()) {
         if (!pose_.empty()) {
             pose_.clear();
-            ++pose_serial_;
+            note_pose_changed();
         }
         pose_order_.clear();
         pose_order_dirty_ = false;
@@ -6677,7 +6684,7 @@ void Unit::update_pose_locked() const {
     if (!bd || manipulators_.empty()) {
         if (!pose_.empty()) {
             pose_.clear();
-            ++pose_serial_;
+            note_pose_changed();
         }
         pose_order_.clear();
         pose_order_dirty_ = false;
@@ -6710,14 +6717,17 @@ void Unit::update_pose_locked() const {
     if (order.empty() && !has_slaver_) {
         if (!pose_.empty()) {
             pose_.clear();
-            ++pose_serial_;
+            note_pose_changed();
         }
         return;
     }
     PoseLocals& locals = pose_locals_;
     locals.changed = false;
     locals.local.resize(count);
-    locals.model_space.assign(count, 0);
+    if (locals.any_model_space || locals.model_space.size() != count) {
+        locals.model_space.assign(count, 0);
+        locals.any_model_space = false;
+    }
     for (size_t i = 0; i < count; ++i) {
         locals.local[i] = {vec3_scaled(bd->bones[i].local_position, bd->model_scale),
                            bd->bones[i].local_rotation};
@@ -6733,7 +6743,7 @@ void Unit::update_pose_locked() const {
     if (!locals.changed) {
         if (!pose_.empty()) {
             pose_.clear(); // the bind pose
-            ++pose_serial_;
+            note_pose_changed();
         }
         return;
     }
@@ -6741,11 +6751,11 @@ void Unit::update_pose_locked() const {
     pose_.resize(count);
     for (size_t i = 0; i < count; ++i) {
         const i32 parent = bd->bones[i].parent_index;
-        pose_[i] = locals.model_space[i] || parent < 0 || static_cast<size_t>(parent) >= i
+        pose_[i] = locals.in_model_space(i) || parent < 0 || static_cast<size_t>(parent) >= i
                        ? locals.local[i]
                        : pose_compose(pose_[static_cast<size_t>(parent)], locals.local[i]);
     }
-    ++pose_serial_;
+    note_pose_changed();
 }
 
 u32 Unit::append_skinning_matrices(std::vector<std::array<f32, 16>>& out) const {
@@ -6872,8 +6882,7 @@ BonePose Unit::posed_bone_impl(const BoneData& bd, i32 bone, bool use_posed) con
                                : BonePose{vec3_scaled(bd.bones[i].local_position, bd.model_scale),
                                           bd.bones[i].local_rotation};
     const i32 parent = bd.bones[i].parent_index;
-    const bool model_space =
-        use_posed && i < pose_locals_.model_space.size() && pose_locals_.model_space[i] != 0;
+    const bool model_space = use_posed && pose_locals_.in_model_space(i);
     if (model_space || parent < 0 || static_cast<size_t>(parent) >= i) {
         return compose_moho(local, {pending_position(), pending_orientation()});
     }

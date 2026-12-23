@@ -224,7 +224,7 @@ void StateIO::load(StateReader& r, InfluenceMap& m) {
         for (size_t k = 0; k < entries && r.ok(); ++k) {
             const EntityId id = r.id();
             InfluenceMap::Entry& e = c.entries[id];
-            e.source_army = r.i32v();
+            e.source_army = static_cast<i8>(r.i32v());
             e.position = r.vec3();
             e.source.air = r.f32v();
             e.source.surface = r.f32v();
@@ -239,7 +239,7 @@ void StateIO::load(StateReader& r, InfluenceMap& m) {
             e.detailed = r.b();
             e.strength = r.f32v();
             e.decay = r.f32v();
-            e.decay_ticks = r.i32v();
+            e.decay_ticks = static_cast<i8>(r.i32v());
             m.entry_cells_[id] = static_cast<i32>(i);
         }
         c.threats.resize(r.size(sizeof(f32) * c.assigned.size()));
@@ -554,7 +554,7 @@ void StateIO::save(StateWriter& w, const IEffectRegistry& fx) {
     // chunks_, free_slots_, non_decal_effects_, decal_effects_, all_cache_, all_version_,
     // all_cache_version_, decal_changes_, decal_change_seq_, decal_log_min_seq_,
     // decal_reload_epoch_, id_map_, attached_by_entity_, newly_attached_entities_, timed_heap_,
-    // pending_gc_, current_decal_slab_: pool storage and derived indices rebuilt from saved effects
+    // pending_gc_: pool storage and derived indices rebuilt from saved effects
     // on load.
     // lifetime_by_blueprint_, effect_bp_cache_, ts_bp_cache_, ts_bp_cache_epoch_,
     // ts_decal_str_cache_, ts_decal_str_epoch_, bp_cache_store_tag_, bp_cache_store_count_: caches

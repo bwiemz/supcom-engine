@@ -286,8 +286,8 @@ TEST_CASE("IEffect RareData, attached watchlist transitions, timed heap boundari
     CHECK_FALSE(e_c.emitter_checked);
 }
 
-TEST_CASE("DecalString, aliasing DecalSlab pool, and TString* effect caches stay valid past "
-          "registry lifetime",
+TEST_CASE("DecalString, decal specs, and TString* effect caches stay valid past registry "
+          "lifetime",
           "[effects]") {
     using osc::sim::DecalSpec;
     using osc::sim::DecalString;
@@ -329,7 +329,7 @@ TEST_CASE("DecalString, aliasing DecalSlab pool, and TString* effect caches stay
         CHECK(bp2.valid_mask == 2);
     }
 
-    // Registry is destroyed; aliasing shared_ptrs keep every DecalSlab alive cleanly.
+    // The registry is destroyed; each spec lives as long as something holds it.
     REQUIRE(held.size() == 600);
     for (int i = 0; i < 600; ++i) {
         const auto& s = *held[static_cast<size_t>(i)];

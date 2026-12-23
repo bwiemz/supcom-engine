@@ -27,19 +27,19 @@ public:
     u32 cell_size() const { return cell_; }
     u32 width() const { return width_; }
     u32 height() const { return height_; }
-    bool empty() const { return cells_.empty(); }
+    bool empty() const { return width_ == 0 || height_ == 0; }
 
     /// Paint, or rub out, a circle of `radius` world units about (x, z)
     /// (AddCircle/SubtractCircle: the radius in whole cells, rounded down).
     void add_circle(f32 x, f32 z, u32 radius) {
         const u32 rc = radius / cell_;
-        if (rc == 0 || cells_.empty()) return;
+        if (rc == 0 || empty()) return;
         ++active_sources_;
         raster_cells(cell_x(x), cell_z(z), rc, 1);
     }
     void sub_circle(f32 x, f32 z, u32 radius) {
         const u32 rc = radius / cell_;
-        if (rc == 0 || cells_.empty()) return;
+        if (rc == 0 || empty()) return;
         if (active_sources_ > 0) --active_sources_;
         raster_cells(cell_x(x), cell_z(z), rc, -1);
     }
@@ -73,7 +73,10 @@ public:
     bool any_in(f32 x0, f32 z0, f32 x1, f32 z1) const;
 
     /// A cell's count (tests and the snapshot's copies).
-    i8 count(u32 gx, u32 gz) const { return cells_[static_cast<size_t>(gz) * width_ + gx]; }
+    i8 count(u32 gx, u32 gz) const {
+        return cells_.empty() ? i8{0} : cells_[static_cast<size_t>(gz) * width_ + gx];
+    }
+    /// Every cell's count, row by row; none at all while nothing was ever painted.
     const std::vector<i8>& cells() const { return cells_; }
 
 private:
@@ -81,6 +84,10 @@ private:
     /// raster (columns gx-r to gx+r exclusive, each of rows gz-leg to gz+leg
     /// exclusive, leg = (int)sqrt(r^2 - dx^2); clipped to the grid).
     void raster_cells(i32 gx, i32 gz, u32 radius_cells, i8 delta);
+    /// The cells, there to be painted: most armies never paint most of their layers.
+    void want_cells() {
+        if (cells_.empty()) cells_.assign(static_cast<size_t>(width_) * height_, 0);
+    }
 
     u32 cell_ = 1;
     u32 width_ = 0;

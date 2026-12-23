@@ -527,7 +527,6 @@ void navigate_units_parallel(SimState& sim, std::span<Unit* const> units, Prepar
     }
 
     tables->sync_caps(pool);
-    tables->prepare_parallel_terrain();
 
     struct Item {
         Unit* unit = nullptr;

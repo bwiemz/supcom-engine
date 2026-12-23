@@ -1,6 +1,8 @@
 #pragma once
 
 #include "blueprints/footprint.hpp"
+#include "core/stable_queue.hpp"
+#include "core/prefetch.hpp"
 #include "sim/occupancy.hpp"
 #include "sim/category_set.hpp"
 #include "sim/econ_request.hpp"
@@ -483,6 +485,55 @@ struct UnitEconomy {
     f64 energy_produced() const { return produced_energy + reclaimed_energy; }
     f64 mass_consumed() const { return spent_mass; }
     f64 energy_consumed() const { return spent_energy; }
+
+    /// Whether a tick neither changes it nor takes anything from it for its army: it makes, holds,
+    /// asks and spends nothing, and shows nothing of the last tick's.
+    bool settled() const {
+        const auto none = [](const EconValue& v) { return v.mass == 0.0f && v.energy == 0.0f; };
+        return production_mass == 0.0 && production_energy == 0.0 && storage_mass == 0.0 &&
+               storage_energy == 0.0 && none(consumption_request.requested) &&
+               none(silo_request.requested) && none(dock_repair_request.requested) &&
+               none(dock_repair_request.granted) && none(capture_request.requested) &&
+               none(capture_request.granted) && dock_repair_mass == 0.0 &&
+               dock_repair_energy == 0.0 && capture_mass == 0.0 && capture_energy == 0.0 &&
+               produced_mass == 0.0 && produced_energy == 0.0 && reclaimed_mass == 0.0 &&
+               reclaimed_energy == 0.0 && spent_mass == 0.0 && spent_energy == 0.0;
+    }
+};
+
+/// A unit's economy, if it has one, and whether that is quiet: found settled by its last step and
+/// not touched since. Most of an army only fights, and the passes over its economy need not read
+/// a quiet one. Any access that could change it ends that.
+class EconomyCell {
+public:
+    explicit operator bool() const noexcept { return economy_ != nullptr; }
+    UnitEconomy* operator->() noexcept {
+        quiet_ = false;
+        return economy_.get();
+    }
+    UnitEconomy& operator*() noexcept {
+        quiet_ = false;
+        return *economy_;
+    }
+    const UnitEconomy* operator->() const noexcept { return economy_.get(); }
+    const UnitEconomy& operator*() const noexcept { return *economy_; }
+    const UnitEconomy* get() const noexcept { return economy_.get(); }
+    void set(std::unique_ptr<UnitEconomy> economy) noexcept {
+        economy_ = std::move(economy);
+        quiet_ = false;
+    }
+    bool quiet() const noexcept { return quiet_; }
+    /// A quiet economy's production_active.
+    bool quiet_active() const noexcept { return active_; }
+    void note_step() noexcept {
+        quiet_ = economy_ && economy_->settled();
+        active_ = quiet_ && economy_->production_active;
+    }
+
+private:
+    std::unique_ptr<UnitEconomy> economy_;
+    bool quiet_ = false;
+    bool active_ = false;
 };
 
 /// An air staging platform's service (its blueprint's AI.RefuelingMultiplier,
@@ -612,7 +663,7 @@ Quaternion tilt_to(const Quaternion& q, const Vector3& normal);
 struct AirStepPrepass;
 struct UnitStepPrepass;
 
-class Unit : public Entity {
+class alignas(64) Unit : public Entity {
     friend struct StateIO; // snapshots (state_io.hpp)
 public:
     bool is_unit() const override { return true; }
@@ -716,7 +767,9 @@ public:
     bool is_moving() const { return navigator_.is_moving(); }
 
     // Economy (lazy cold sidecar: strictly read-only const accessors never allocate!)
-    bool has_economy() const noexcept { return economy_ != nullptr; }
+    bool has_economy() const noexcept { return static_cast<bool>(economy_); }
+    /// Whether the tick has nothing to do for its economy (EconomyCell).
+    bool economy_quiet() const noexcept { return economy_.quiet(); }
     static const UnitEconomy& empty_economy() noexcept {
         static const UnitEconomy kEmpty{};
         return kEmpty;
@@ -726,7 +779,7 @@ public:
     }
     UnitEconomy& economy() {
         if (!economy_) {
-            economy_ = std::make_unique<UnitEconomy>();
+            economy_.set(std::make_unique<UnitEconomy>());
             on_economy_allocated();
         }
         return *economy_;
@@ -770,6 +823,8 @@ public:
         category_bits_.set(id);
         if (added) on_category_added(id);
     }
+    /// It has all its blueprint gives it: from here on they are one with its kind's.
+    void share_categories() { category_bits_.share(); }
 
     /// A factory's rally orders (Moho's builder factory command queue,
     /// M206j): each unit it finishes takes a copy of them, after the
@@ -1125,7 +1180,7 @@ public:
         if (!command_queue_.empty() && command_queue_.front().type == CommandType::WaitForFerry)
             command_queue_.front().assigned_id = ferry_id;
     }
-    const std::deque<UnitCommand>& command_queue() const { return command_queue_.deque(); }
+    const StableQueue<UnitCommand>& command_queue() const { return command_queue_.items(); }
     /// The unit this one guards (GetGuardedUnit): its current order's
     /// target when that is a Guard, else 0. Fighting for its guard, it still
     /// guards (Moho keeps the guarded unit while the attack task runs).
@@ -1962,6 +2017,43 @@ public:
     /// W7-S2 Phase B / W9: Thread-local collector for deferred parallel pure manipulator ticks.
     static void set_deferred_manip_sink(std::vector<Unit*>* sink) noexcept;
     bool can_defer_pure_manipulators() const noexcept;
+    /// Ask for what a pass reads of it (see the members' order), ahead of reaching it: whether it
+    /// is one to pass over, then what its orders, its step and its weapons read.
+    void prefetch_state() const noexcept {
+        prefetch_head();
+        osc::prefetch(&dying_);
+    }
+    void prefetch_orders() const noexcept {
+        prefetch_state();
+        osc::prefetch(&weapons_);
+        osc::prefetch(&command_queue_);
+        osc::prefetch(&structure_cold_);
+        osc::prefetch(&silo_assist_id_);
+    }
+    /// Once those are there: its first order.
+    void prefetch_first_order() const noexcept { command_queue_.items().prefetch_front(2); }
+    void prefetch_motion() const noexcept {
+        osc::prefetch(&dying_);
+        osc::prefetch(&velocity_);
+    }
+    void prefetch_step() const noexcept {
+        prefetch_orders();
+        osc::prefetch(&velocity_);
+        osc::prefetch(&navigator_);
+    }
+    /// Once those are there: its arms, and its weapons by way of their list.
+    void prefetch_arms() const noexcept {
+        for (const auto& m : manipulators_) osc::prefetch(m.get());
+    }
+    void prefetch_weapon_list() const noexcept { osc::prefetch(weapons_.data()); }
+    void prefetch_weapons() const noexcept {
+        for (const auto& w : weapons_) osc::prefetch(w.get(), 2);
+    }
+    /// Its economy, if the tick has anything to do for it; and whether it has.
+    void prefetch_economy() const noexcept {
+        if (!economy_.quiet()) osc::prefetch(economy_.get(), 4);
+    }
+    void prefetch_economy_quiet() const noexcept { osc::prefetch(&economy_); }
     bool manipulators_deferred() const noexcept { return manipulators_deferred_; }
     bool bone_affected_by_manipulators(i32 bone) const noexcept {
         return !can_defer_pose_ || bone_affected_by_deferred_pose(bone);
@@ -3575,16 +3667,16 @@ private:
     }
     TransportCold& ensure_transport_cold();
 
-    /// Thin wrapper over std::deque<UnitCommand> that keeps EntityRegistry's
+    /// Thin wrapper over StableQueue<UnitCommand> that keeps EntityRegistry's
     /// transient command-holder index synchronized across every queue mutation.
     class CommandQueue {
     public:
         using value_type = UnitCommand;
-        using iterator = std::deque<UnitCommand>::iterator;
-        using const_iterator = std::deque<UnitCommand>::const_iterator;
-        using size_type = std::deque<UnitCommand>::size_type;
-        using reference = std::deque<UnitCommand>::reference;
-        using const_reference = std::deque<UnitCommand>::const_reference;
+        using iterator = StableQueue<UnitCommand>::iterator;
+        using const_iterator = StableQueue<UnitCommand>::const_iterator;
+        using size_type = StableQueue<UnitCommand>::size_type;
+        using reference = StableQueue<UnitCommand>::reference;
+        using const_reference = StableQueue<UnitCommand>::const_reference;
 
         explicit CommandQueue(Unit* owner) : owner_(owner) {}
         CommandQueue(const CommandQueue&) = delete;
@@ -3593,8 +3685,8 @@ private:
         CommandQueue& operator=(CommandQueue&&) = delete;
         ~CommandQueue() = default;
 
-        const std::deque<UnitCommand>& deque() const { return q_; }
-        operator const std::deque<UnitCommand>&() const { return q_; }
+        const StableQueue<UnitCommand>& items() const { return q_; }
+        operator const StableQueue<UnitCommand>&() const { return q_; }
 
         bool empty() const { return q_.empty(); }
         size_type size() const { return q_.size(); }
@@ -3671,53 +3763,154 @@ private:
         void resize(size_type n) { q_.resize(n); }
 
     private:
-        std::deque<UnitCommand> q_;
+        StableQueue<UnitCommand> q_;
         Unit* owner_;
     };
 
-    // --- Hot per-tick identity, combat, targeting, intel, order & motion state ---
-    InternedString unit_id_;
-    InternedString armor_type_{"Default"};
+    static constexpr u8 kPoseClean = 0;
+    static constexpr u8 kPoseDirty = 1;
+    static constexpr u8 kPoseComputing = 2;
+    static constexpr u8 kPosePendingNextTick = 3;
+    // What nearly every pass over the units asks, a cache line at a time (the unit starts on one,
+    // and so does each group below). A field that a pass over all units reads belongs here.
+    EntityId transport_id_{}; // entity ID of transport this unit is on (0 = not loaded)
+    u64 unit_state_bits_ = 0; // known EUnitState bitmask (strict ASCII order)
+
+    // alive, where and whether it moves
     LayerField layer_;
     MotionTypeField motion_type_; // raw MotionType from blueprint
-    u64 unit_state_bits_ = 0;     // known EUnitState bitmask (strict ASCII order)
-    CategoryBits category_bits_;  // categories_, as ids
+    bool dying_ = false;
+    bool is_being_built_ = false;
+    bool immobile_ = false;
+    bool pushed_ = false;
+    bool surface_collision_ = true;
+    VertMotion vert_motion_ = VertMotion::None;
+    MotionState motion_state_ = MotionState::None;
+    MotionHorz motion_horz_ = MotionHorz::Stopped;
+    MotionTurn motion_turn_ = MotionTurn::Straight;
+    MotionTurn motion_turn_next_ = MotionTurn::Straight;
+    bool slaved_turning_ = false;
+    bool turned_in_place_ = false;
+    bool nav_requested_ = false;
+    bool stepping_aside_ = false;
+    RetrievePhase retrieve_phase_ = RetrievePhase::None;
+    PickupPhase pickup_phase_ = PickupPhase::None;
+    bool attack_task_ = false;
+    bool overcharge_armed_ = false;
+    bool teleporting_ = false;
+    bool factory_assist_build_ = false;
+    bool has_manual_fire_weapon_ = false; // transient: cached from weapons_ (rebuilt on load)
+    bool has_builder_arm_ = false;
+    bool lifts_off_ = false;
+    bool arm_awaited_ = false;
+    bool silo_assist_renewed_ = false;
+    bool using_alt_footprint_ = false;
+    bool force_alt_footprint_ = false;
+    bool holds_storage_ = false;
+    bool auto_mode_ = false;
+    bool has_painted_intel_ = false;
+    bool intel_dirty_ = true;
+    u8 painted_enabled_mask_ = 0;
+
+    // its weapons and its speeds
     std::vector<std::unique_ptr<Weapon>> weapons_;
+    std::unique_ptr<AirFlightCold> air_flight_;
+    i32 stun_ticks_ = 0; ///< ticks of stun left (set_stunned)
+    i32 fire_state_ = 0; // 0=ReturnFire, 1=HoldFire, 2=HoldGround
+    i32 beam_up_ticks_ = 0;
+    f32 max_speed_ = 0;
+    f32 fuel_ratio_ = -1.0f; // -1 = no fuel system (sentinel)
+    f32 sub_elevation_ = 0.0f;
+    f32 ground_speed_ = 0;
+    u32 orders_at_ = 0;
+
+    // its orders, arms and economy
     CommandQueue command_queue_{this};
-    std::array<f32, kUnitIntelCount> intel_radii_{};
-    EntityId focus_entity_id_{};
-    EntityId shield_entity_id_{}; // entity ID of shield (set by _c_CreateShield)
-    EntityId transport_id_{};     // entity ID of transport this unit is on (0 = not loaded)
+    std::vector<std::unique_ptr<Manipulator>> manipulators_;
+    EconomyCell economy_;
+
+    // what it works at, and its rarer parts
+    std::unique_ptr<StructureCold> structure_cold_;
+    std::unique_ptr<TransportCold> transport_cold_;
+    std::unique_ptr<MotionFxCold> motion_fx_;
+    std::unique_ptr<SiloCold> silo_;
     EntityId build_target_id_{};  // entity ID of unit being built
     EntityId reclaim_target_id_{};
     EntityId repair_target_id_{};
     EntityId capture_target_id_{};
-    EntityId auto_attack_target_{}; // request_auto_attack's, used the same tick
-    EntityId last_attacker_id_{};
-    EntityId creator_id_{};
-    EntityId silo_assist_id_{}; // the silo a Guard lends its build power, Repairing it
-    EntityId ferry_for_{};      // the beacon the cycle runs from: a new route starts afresh
-    u32 command_caps_bits_ = 0;
-    u32 original_command_caps_bits_ = 0;
-    u32 recon_held_stamp_ = 0;
-    u32 recon_any_mask_ = 0;
-    u32 recon_omni_mask_ = 0;
-    u32 los_ever_mask_ = 0;
-    mutable i32 target_grid_cell_ = -1;
-    mutable u32 target_grid_slot_ = 0;
-    f32 max_speed_ = 0;
-    f32 speed_mult_ = 1.0f; // speed multiplier (reduced when carrying cargo)
-    f32 shield_ratio_ = 0.0f;
-    f32 size_x_ = 1.0f, size_y_ = 1.0f, size_z_ = 1.0f;
+
+    // its motion
     Vector3 velocity_{};
     Vector3 tick_velocity_{};
     Vector3 motion_step_{};
     Vector3 motion_velocity_{}; ///< CUnitMotion's mVelocity, a tick's step
+    Vector3 attack_facing_{};   // a parked attack's or a build's facing; zero: none
+    u32 recon_any_mask_ = 0;
+
+    // its order's head, and what its arms and pose wait for
+    EntityId silo_assist_id_{};     // the silo a Guard lends its build power, Repairing it
+    EntityId auto_attack_target_{}; // request_auto_attack's, used the same tick
+    std::optional<std::pair<u32, CommandType>> noted_head_;
+    u32 build_command_id_ = 0;
+    u32 sacrifice_order_ = 0;
+    u32 attack_task_order_ = 0;
+    u32 owner_weapon_epoch_ = 1;
+    u32 owner_pose_epoch_ = 1;
+    u32 manipulator_version_ = 1;
+    bool manipulators_deferred_ = false; // transient: W7-S2 Phase B deferred pure manipulator tick
+    bool has_aim_manipulator_ = false;
+    bool has_collision_detector_ = false;
+    bool has_external_manip_ = false;
+    bool can_defer_pose_ = false;
+    bool in_manipulator_tick_ = false;
+    mutable std::atomic<u8> pose_state_{kPoseDirty};
+    mutable bool pose_order_dirty_ = true;
+    bool destroyed_before_orders_ = false;
+    bool need_unpack_ = false;
+    bool drove_ = false;
+    CommonMove common_move_ = CommonMove::None;
+
+    // what it is and where it fits
+    CategoryBits category_bits_; // categories_, as ids
+    blueprints::UnitFootprints footprints_;
+
+    // its pose
+    mutable PoseLocals pose_locals_;
+    mutable const BoneData* pose_bone_data_ = nullptr;
+    mutable std::vector<BonePose> pose_; // empty: the bind pose
+    mutable std::vector<Manipulator*> pose_order_;
+    mutable u32 pose_serial_ = 1;
+    void note_pose_changed() const {
+        ++pose_serial_;
+    }
+    u32 los_ever_mask_ = 0;
+    mutable i32 target_grid_cell_ = -1;
+    mutable u32 target_grid_slot_ = 0;
+
+    // its way
+    Navigator navigator_;
+
+    // --- The rest ---
+    InternedString unit_id_;
+    InternedString armor_type_{"Default"};
+    std::array<f32, kUnitIntelCount> intel_radii_{};
+    EntityId focus_entity_id_{};
+    EntityId shield_entity_id_{}; // entity ID of shield (set by _c_CreateShield)
+    EntityId last_attacker_id_{};
+    EntityId creator_id_{};
+    EntityId ferry_for_{};      // the beacon the cycle runs from: a new route starts afresh
+    u32 command_caps_bits_ = 0;
+    u32 original_command_caps_bits_ = 0;
+    u32 recon_held_stamp_ = 0;
+    u32 recon_omni_mask_ = 0;
+    f32 speed_mult_ = 1.0f; // speed multiplier (reduced when carrying cargo)
+    f32 shield_ratio_ = 0.0f;
+    f32 size_x_ = 1.0f;
+    f32 size_y_ = 1.0f;
+    f32 size_z_ = 1.0f;
     Vector3 motion_pos_{};      ///< CUnitMotion's mPos
     Vector3 motion_target_{};
     Vector3 motion_accel_{};                      ///< CUnitMotion's mVector44
-    i32 stun_ticks_ = 0;                          ///< ticks of stun left (set_stunned)
-    i32 fire_state_ = 0;                          // 0=ReturnFire, 1=HoldFire, 2=HoldGround
     u32 creation_tick_ = 0;                       // the tick it was made (Moho's mCreationTick)
     u32 jammer_blips_ = 0;                        // Intel.JammerBlips
     f32 jam_radius_min_ = 0, jam_radius_max_ = 0; // Intel.JamRadius
@@ -3727,7 +3920,6 @@ private:
     f32 guard_scan_radius_ = 25.0f;
     f32 guard_return_radius_ = 50.0f;
     f32 attack_angle_ = 0.0f; // AI.AttackAngle, degrees
-    Vector3 attack_facing_{}; // a parked attack's or a build's facing; zero: none
     f32 work_progress_ = 0.0f;
     f32 build_progress_seen_ = 0.0f; // Moho's CBuildTaskHelper mFractionComplete
     f32 reclaim_time_ = 0;           // Moho's reclaimTime: ticks to reclaim all of it
@@ -3735,7 +3927,6 @@ private:
     i32 capture_ticks_ = 0;
     i32 capture_progress_ = 0;
     i32 captor_count_ = 0;
-    f32 ground_speed_ = 0;
     f32 target_speed_ = 0;
     f32 top_speed_ = 0;
     f32 surface_threat_ = 0;
@@ -3755,14 +3946,12 @@ private:
     f32 turn_mult_ = 1.0f;
     f32 break_off_distance_mult_ = 1.0f;
     f32 break_off_trigger_mult_ = 1.0f;
-    f32 fuel_ratio_ = -1.0f; // -1 = no fuel system (sentinel)
     f32 fuel_use_time_ = 0.0f;
     f32 fuel_recharge_rate_ = 0.0f;
     f32 elevation_ = 0;
     f32 blueprint_elevation_ = 0;
     f32 blueprint_elevation_target_ = 18.0f;
     f32 elevation_target_ = 18.0f; // target altitude above its air floor, from Physics.Elevation
-    f32 sub_elevation_ = 0.0f;
     f32 dive_surface_speed_ = 1.0f; // Physics.DiveSurfaceSpeed
     f32 heading_ = 0;
     f32 pitch_ = 0;
@@ -3785,15 +3974,11 @@ private:
     Vector3 tumble_torque_{};
     Quaternion fall_orientation_{}; // of its SPhysBody, which MoveTo's normalizing doesn't reach
     u32 lift_tick_ = 0;
-    u32 build_command_id_ = 0;
-    u32 sacrifice_order_ = 0;
     u32 next_task_serial_ = 0;
     u32 launch_index_ = 0;
     u32 next_generic_ = 0;
     u32 teleport_snap_ = 0;
     u32 aborted_command_ = 0;
-    u32 orders_at_ = 0;
-    u32 attack_task_order_ = 0;
     i32 script_task_result_ = 0;
     i32 assist_rolloff_wait_ = 0;
     i32 storage_slots_ = 0;
@@ -3802,7 +3987,6 @@ private:
     i32 transport_class_ = 1;
     i32 transport_capacity_ = 0;
     i32 pickup_ticks_ = 0;
-    i32 beam_up_ticks_ = 0;
     i32 ferry_index_ = 0;
     int selection_priority_ = 1;
     i32 docking_slots_ = 0;
@@ -3814,22 +3998,10 @@ private:
     mutable u8 target_grid_army_slot_ = 0;
     u8 vet_level_ = 0;
     u8 terrain_type_ = 0; // Moho's CurrentTerrainType
-    MotionHorz motion_horz_ = MotionHorz::Stopped;
-    CommonMove common_move_ = CommonMove::None;
-    MotionTurn motion_turn_ = MotionTurn::Straight;
-    MotionTurn motion_turn_next_ = MotionTurn::Straight;
-    RetrievePhase retrieve_phase_ = RetrievePhase::None;
-    PickupPhase pickup_phase_ = PickupPhase::None;
     FerryPhase ferry_phase_ = FerryPhase::Load;
-    VertMotion vert_motion_ = VertMotion::None;
     VertEvent vert_event_ = VertEvent::Top;
-    MotionState motion_state_ = MotionState::None;
-    // Densely packed 1-byte boolean flags (eliminates ~200 B of inter-field alignment padding).
-    bool dying_ = false;
     bool needs_kill_cleanup_ = false;
     bool transferred_ = false;
-    bool is_being_built_ = false;
-    bool immobile_ = false;
     bool paused_ = false;
     bool busy_ = false;
     bool block_command_queue_ = false;
@@ -3839,102 +4011,46 @@ private:
     bool cloaked_ = false;
     bool radar_stealth_ = false;
     bool sonar_stealth_ = false;
-    bool auto_mode_ = false;
+    mutable bool in_storage_index_ = false; // transient: tracked in EntityRegistry::storage_units_
     bool repeat_queue_ = false;
     bool auto_surface_mode_ = false;
     bool auto_overcharge_ = false;
     bool overcharge_paused_ = false;
-    bool overcharge_armed_ = false;
-    bool attack_task_ = false;
-    bool nav_requested_ = false;
     bool ending_reclaim_ = false; // stop_reclaiming is running its script
     bool ending_enhance_ = false; // finish_enhance or cancel_enhance is running its script
-    bool destroyed_before_orders_ = false;
-    bool stepping_aside_ = false;
-    bool drove_ = false;
     bool jostled_ = false;
-    bool pushed_ = false;
     bool in_state_transition_ = false;
-    bool surface_collision_ = true;
     bool stand_upright_ = false;
     bool sink_lower_ = false;
-    bool using_alt_footprint_ = false;
-    bool force_alt_footprint_ = false;
-    bool slaved_turning_ = false;
-    bool turned_in_place_ = false;
-    bool need_unpack_ = false;
     bool need_to_face_target_to_build_ = false;
     bool builder_on_target_ = true;
-    bool arm_awaited_ = false;
     bool capturable_ = true;
     bool enhancing_ = false;
-    bool factory_assist_build_ = false;
     bool build_released_with_order_ = false;
     bool mobile_build_ended_ = false;
     bool build_repairs_ = false;
-    bool silo_assist_renewed_ = false;
-    bool teleporting_ = false;
-    bool has_manual_fire_weapon_ =
-        false; // transient: cached from weapons_ (rebuilt on StateIO::load)
-    bool manipulators_deferred_ = false; // transient: W7-S2 Phase B deferred pure manipulator tick
     bool ferry_leg_set_ = false;
     bool refuel_started_ = false;
     bool dock_repair_asked_ = false;
-    bool holds_storage_ = false;
-    mutable bool in_storage_index_ = false; // transient: tracked in EntityRegistry::storage_units_
     bool air_class_ = false;                // Transport.AirClass
     bool lift_ground_set_ = false;
     bool fly_in_water_ = false; // Air.FlyInWater
-    bool lifts_off_ = false;
     mutable bool intel_states_cache_dirty_ = true;
-    bool has_painted_intel_ = false;
-    u8 painted_enabled_mask_ = 0;
-    bool intel_dirty_ = true;
-    static constexpr u8 kPoseClean = 0;
-    static constexpr u8 kPoseDirty = 1;
-    static constexpr u8 kPoseComputing = 2;
-    static constexpr u8 kPosePendingNextTick = 3;
-    mutable std::atomic<u8> pose_state_{kPoseDirty};
-    mutable bool pose_order_dirty_ = true;
-    bool has_builder_arm_ = false;
-    bool has_collision_detector_ = false;
     bool has_slaver_ = false;
-    bool has_aim_manipulator_ = false;
     bool has_anim_manipulator_ = false;
     bool has_always_active_pose_ = false;
-    bool has_external_manip_ = false;
-    bool can_defer_pose_ = false;
-    bool in_manipulator_tick_ = false;
-    mutable u32 pose_serial_ = 1;
-    u32 owner_weapon_epoch_ = 1;
-    u32 owner_pose_epoch_ = 1;
-    u32 manipulator_version_ = 1;
     u64 pose_affected_mask_ = ~u64{0};
     std::array<u64, 2> recon_vis_{0, 0};
 
     // --- Large inline subsystems & 8-byte aligned containers ---
-    Navigator navigator_;
     PaintedIntel painted_intel_{};
-    blueprints::UnitFootprints footprints_;
     Drive drive_;
     HoverPhysics hover_physics_;
     LifeBar life_bar_;
-    std::optional<std::pair<u32, CommandType>> noted_head_;
-    std::vector<std::unique_ptr<Manipulator>> manipulators_;
-    mutable std::vector<BonePose> pose_; // empty: the bind pose
-    mutable std::vector<Manipulator*> pose_order_;
-    mutable PoseLocals pose_locals_;
-    mutable const BoneData* pose_bone_data_ = nullptr;
 
-    // --- Lazily-allocated cold sidecars (nullptr on standard mobile combat units) ---
-    std::unique_ptr<UnitEconomy> economy_;
-    std::unique_ptr<SiloCold> silo_;
+    // --- Lazily-allocated cold sidecars (nullptr on standard mobile combat units); more above ---
     std::unique_ptr<EnhanceCold> enhance_;
-    std::unique_ptr<StructureCold> structure_cold_;
-    std::unique_ptr<TransportCold> transport_cold_;
     mutable std::unique_ptr<RareLuaCold> rare_lua_;
-    std::unique_ptr<AirFlightCold> air_flight_;
-    std::unique_ptr<MotionFxCold> motion_fx_;
 };
 
 /// Whether a reclaim may start on `target` (Moho's Sim.cpp UNITCOMMAND_Reclaim

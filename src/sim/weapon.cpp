@@ -531,7 +531,7 @@ bool Weapon::call_script(lua_State* L, const char* method, const char* arg) cons
         if (lua_pcall(L, arg ? 2 : 1, 1, 0) != 0) {
             const char* err = lua_tostring(L, -1);
             const std::string message =
-                "Weapon " + label + " " + method + " error: " + (err ? err : "(unknown)");
+                "Weapon " + label.str() + " " + method + " error: " + (err ? err : "(unknown)");
             spdlog::warn("{}", message);
             if (test_status::count_lua_failures()) test_status::record_failure(message);
             result = false;
@@ -2035,7 +2035,7 @@ Projectile* Weapon::launch(Unit& owner, const Vector3& spawn_pos, const Entity* 
 
     // Set projectile blueprint for rendering
     if (!projectile_bp_id.empty()) {
-        proj->set_blueprint_id(projectile_bp_id);
+        proj->set_blueprint_id(projectile_bp_id.str());
     }
 
     const Projectile::BlueprintPhysics physics =

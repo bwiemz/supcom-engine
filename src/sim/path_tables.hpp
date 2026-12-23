@@ -145,7 +145,6 @@ public:
                         const OccupancyGrid& grid);
     path::OccupationWindow window(i32 x, i32 z) const override;
     bool thread_safe() const override { return true; }
-    void prepare_parallel() const override;
 
 private:
     blueprints::Footprint fp_;
@@ -187,8 +186,6 @@ public:
     TerrainCapsCache& caps_cache() { return caps_cache_; }
     void sync_caps(WorkerPool* pool = nullptr);
     void prewarm_caps(const blueprints::Footprint& fp, WorkerPool* pool = nullptr);
-    /// Ensure terrain's 1x1 cell LUT is materialized on the main thread before parallel reads.
-    void prepare_parallel_terrain() const;
     const map::Terrain& terrain() const { return *terrain_; }
 
 private:

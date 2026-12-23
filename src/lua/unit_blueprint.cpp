@@ -521,7 +521,9 @@ static sim::Weapon parse_weapon(lua_State* L, int we, i32 index) {
           std::pair{"TargetRestrictOnlyAllow", &weapon->restrict_only_allow}}) {
         lua_pushstring(L, field);
         lua_gettable(L, we);
-        if (lua_type(L, -1) == LUA_TSTRING) *expr = sim::parse_category_list(lua_tostring(L, -1));
+        if (lua_type(L, -1) == LUA_TSTRING) {
+            *expr = sim::parse_category_list(lua_tostring(L, -1)).shared();
+        }
         lua_pop(L, 1);
     }
     for (auto [field, flag] :
@@ -1499,6 +1501,7 @@ static void apply_parsed_unit_blueprint(lua_State* L, const sim::SimState& sim,
         }
     }
     for (const auto& cat : p.categories) unit.add_category(cat);
+    unit.share_categories();
     if (p.has_build) {
         if (p.build_rate) unit.set_build_rate(*p.build_rate);
         if (p.max_build_distance) unit.set_max_build_distance(*p.max_build_distance);

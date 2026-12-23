@@ -8,7 +8,7 @@ namespace osc::sim {
 
 namespace {
 
-constexpr i32 kFreshTicks = 10;     ///< updates at full strength after a report
+constexpr i8 kFreshTicks = 10;      ///< updates at full strength after a report
 constexpr f32 kMobileDecay = 0.02f; ///< per update after that; a structure's is 0
 
 /// Moho's DecayThreatLane: a positive value falls by `decay`, not below 0;
@@ -139,7 +139,7 @@ void InfluenceMap::insert(EntityId id, i32 source_army, const Vector3& pos,
     if (cells_.empty()) return;
     const i32 cell = cell_of(pos);
     Entry entry;
-    entry.source_army = source_army;
+    entry.source_army = static_cast<i8>(source_army);
     entry.position = pos;
     entry.source = source;
     entry.decay = source.mobile ? kMobileDecay : 0.0f;
@@ -149,6 +149,17 @@ void InfluenceMap::insert(EntityId id, i32 source_army, const Vector3& pos,
     if (!source.mobile) track_structure_add(id, cell);
 }
 
+bool InfluenceMap::refresh(EntityId id, const Vector3& pos) {
+    const i32* const known = entry_cells_.find(id);
+    if (!known || *known != cell_of(pos)) return false;
+    if (Entry* entry = cells_[static_cast<size_t>(*known)].entries.find(id)) {
+        entry->strength = 1.0f;
+        entry->decay_ticks = kFreshTicks;
+        entry->position = pos;
+    }
+    return true;
+}
+
 void InfluenceMap::report(EntityId id, i32 source_army, const Vector3& pos,
                           const ThreatSource& source) {
     i32* known = entry_cells_.find(id);
@@ -156,19 +167,12 @@ void InfluenceMap::report(EntityId id, i32 source_army, const Vector3& pos,
         insert(id, source_army, pos, source);
         return;
     }
+    if (refresh(id, pos)) return;
     const i32 next_cell = cell_of(pos);
-    if (*known == next_cell) {
-        if (Entry* entry = cells_[static_cast<size_t>(*known)].entries.find(id)) {
-            entry->strength = 1.0f;
-            entry->decay_ticks = kFreshTicks;
-            entry->position = pos;
-        }
-        return;
-    }
     cells_[static_cast<size_t>(*known)].entries.erase(id);
     *known = next_cell;
     Entry entry;
-    entry.source_army = source_army;
+    entry.source_army = static_cast<i8>(source_army);
     entry.position = pos;
     entry.source = source;
     entry.decay = source.mobile ? kMobileDecay : 0.0f;

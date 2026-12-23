@@ -249,6 +249,29 @@ TEST_CASE("Flattened ground is the look-ahead's highest ground, until it is rese
     CHECK(hm.look_ahead_max(11.0f, 11.0f, 8.0f) == before);
 }
 
+TEST_CASE("Ground flattened again and again resets to the map's own", "[terrain]") {
+    const auto terrain = slope();
+    osc::map::Heightmap ground = terrain->heightmap();
+    const osc::map::Heightmap own = ground;
+    ground.set_rect(5, 5, 20, 20, 3.0f);
+    ground.set_rect(10, 0, 30, 15, 60.0f); // over part of the first
+    ground.set_rect(-4, 60, 90, 90, 1.0f); // past the map's edges
+    ground.copy_rect(own, 12, 2, 14, 12);
+    ground.set_rect(5, 5, 20, 20, 9.0f);
+    CHECK(ground.digest() != own.digest());
+    ground.reset();
+    CHECK(ground.digest() == own.digest());
+    CHECK(ground.min_height() == own.min_height());
+    CHECK(ground.max_height() == own.max_height());
+    for (osc::u32 z = 0; z < own.grid_height(); ++z) {
+        for (osc::u32 x = 0; x < own.grid_width(); ++x) {
+            REQUIRE(ground.get_height_at_grid(x, z) == own.get_height_at_grid(x, z));
+        }
+    }
+    ground.reset(); // nothing left to put back
+    CHECK(ground.digest() == own.digest());
+}
+
 TEST_CASE("FlattenMapRect classes the default pathing's cells under it afresh", "[terrain]") {
     // The slope rises a unit a point, too steep for a cell 2 points across
     // (0.75 a unit); flattened, cell (5, 5), points 10-12, is level.

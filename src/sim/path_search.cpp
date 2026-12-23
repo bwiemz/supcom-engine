@@ -697,7 +697,6 @@ void PathQueue::work(PathTables& tables, i32& budget) {
 void PathQueue::work(PathTables& tables, i32& budget, WorkerPool* pool) {
     if (budget <= 0 || (!search_.traveler() && !head_)) return;
     tables.sync_caps(pool);
-    tables.prepare_parallel_terrain();
 
     constexpr size_t kMinParallelBatch = 4;
     constexpr size_t kMaxParallelBatch = 16;
@@ -872,7 +871,6 @@ void CrossArmyPathSpeculator::speculate(PathTables& tables, const OccupancyGrid&
     reset();
     if (!pool || pool->workers() == 0 || !tables.done() || armies.size() < 2) return;
     tables.sync_caps(pool);
-    tables.prepare_parallel_terrain();
     terrain_stamp_ = tables.terrain().stamp();
     occupancy_stamp_ = grid.stamp();
 

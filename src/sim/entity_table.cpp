@@ -42,8 +42,8 @@ void EntityTable::insert(EntityId id, std::unique_ptr<Entity> entity) {
             if (slot.key == kEmpty) break;
         }
     }
-    if ((used_ + 1) * 2 > slots_.size()) {
-        rebuild(std::max<size_t>(16, std::bit_ceil((live_ + 1) * 4)));
+    if (open_table_full(used_, slots_.size())) {
+        rebuild(open_table_slots(live_));
     }
     size_t i = home(key);
     while (slots_[i].key != kEmpty && slots_[i].key != kTombstone) i = (i + 1) & mask_;

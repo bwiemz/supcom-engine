@@ -150,12 +150,10 @@ std::array<bool, 256> blocking_terrain_types(lua_State* L) {
 
 } // namespace
 
-Result<ScenarioMetadata> ScenarioLoader::load_scenario(
-    LuaState& state,
-    const vfs::VirtualFileSystem& vfs,
-    const std::string& scenario_path,
-    sim::SimState& sim) {
-
+Result<ScenarioMetadata> ScenarioLoader::load_scenario(LuaState& state,
+                                                       const vfs::VirtualFileSystem& vfs,
+                                                       const std::string& scenario_path,
+                                                       sim::SimState& sim, bool drawn) {
     spdlog::info("Loading scenario: {}", scenario_path);
 
     lua_State* L = state.raw();
@@ -289,6 +287,14 @@ Result<ScenarioMetadata> ScenarioLoader::load_scenario(
     terrain->set_terrain_types(std::move(scmap.terrain_types));
     terrain->set_blocking_types(blocking_terrain_types(L));
     terrain->set_lighting(scmap.lighting, std::move(scmap.environment));
+    if (!drawn) { // the drawing's, which nothing in the sim reads
+        scmap.water_masks = {};
+        scmap.waves = {};
+        scmap.sky = {};
+        scmap.normal_maps = {};
+        scmap.strata = {};
+        scmap.decals = {};
+    }
     terrain->set_water(scmap.water, std::move(scmap.water_masks), scmap.water_abyss_elevation);
     terrain->set_waves(std::move(scmap.waves));
     terrain->set_sky(std::move(scmap.sky));

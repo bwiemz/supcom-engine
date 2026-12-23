@@ -899,14 +899,14 @@ TEST_CASE("Terrain 1x1 map_caps LUT and fused multi-cell map_caps match direct c
 
     // Power-of-two heightmap (standard FA 1/128 scale) with gentle slope + cliff + water.
     auto t = terrain(true);
-    REQUIRE(t->has_pow2_cell_lut());
+    REQUIRE(t->has_pow2_scale());
     verify_all(*t);
 
-    // Flattening updates the dirty rect + border cells in place.
+    // Flattened ground, and the cells at its edge.
     REQUIRE(t->flatten(38, 8, 4, 4, 13.5f));
     verify_all(*t);
 
-    // Blocking terrain types + terrain type layer invalidate and rebuild cleanly.
+    // Blocking terrain types.
     std::vector<u8> types(64 * 64, 1);
     types[12 * 64 + 42] = 9;
     types[20 * 64 + 15] = 9;
@@ -916,17 +916,17 @@ TEST_CASE("Terrain 1x1 map_caps LUT and fused multi-cell map_caps match direct c
     t->set_blocking_types(blocking);
     verify_all(*t);
 
-    // copy_deformations_from into a terrain with an already-populated LUT invalidates it.
+    // Ground copied over another terrain's.
     auto t2 = terrain(true);
-    verify_all(*t2); // populate t2's LUT first
+    verify_all(*t2);
     t2->copy_deformations_from(*t);
     verify_all(*t2);
 
-    // set_flattenings reset invalidates cleanly.
+    // The ground reset.
     t->set_flattenings({});
     verify_all(*t);
 
-    // Non-power-of-two scale falls back to exact CellCapsF32 LUT.
+    // A scale that is no power of two is compared in floats (CellCapsF32).
     std::vector<osc::u16> np2_heights(33 * 33);
     for (int z = 0; z <= 32; ++z) {
         for (int x = 0; x <= 32; ++x) {
@@ -935,7 +935,7 @@ TEST_CASE("Terrain 1x1 map_caps LUT and fused multi-cell map_caps match direct c
         }
     }
     osc::map::Terrain np2(osc::map::Heightmap(32, 32, 0.01f, std::move(np2_heights)), 5.0f, true);
-    REQUIRE_FALSE(np2.has_pow2_cell_lut());
+    REQUIRE_FALSE(np2.has_pow2_scale());
     verify_all(np2);
     REQUIRE(np2.flatten(10, 10, 3, 3, 7.25f));
     verify_all(np2);

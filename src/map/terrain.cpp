@@ -134,9 +134,6 @@ std::optional<Flattening> Terrain::flatten(i32 x, i32 z, i32 size_x, i32 size_z,
     stamp_ = next_stamp();
     // The points set, and a point either side for the cells they corner.
     changes_.record(stamp_, f.x0 - 1, f.z0 - 1, f.x1 + 1, f.z1 + 1);
-    if (cell_lut_valid_) {
-        update_cell_lut_rect(f.x0 - 1, f.z0 - 1, f.x1 + 1, f.z1 + 1);
-    }
     return f;
 }
 
@@ -158,88 +155,44 @@ void Terrain::copy_deformations_from(const Terrain& source) {
     changed_everywhere();
 }
 
-void Terrain::rebuild_cell_lut() const {
-    const u32 mw = map_width();
-    const u32 mh = map_height();
-    const size_t total = static_cast<size_t>(mw) * mh;
-    if (pow2_scale_) {
-        cell_lut_f32_.clear();
-        cell_lut_.resize(total);
-    } else {
-        cell_lut_.clear();
-        cell_lut_f32_.resize(total);
-    }
-    if (mw > 0 && mh > 0) {
-        update_cell_lut_rect(0, 0, static_cast<i32>(mw), static_cast<i32>(mh));
-    }
-    cell_lut_valid_ = true;
+bool Terrain::cell_blocked(i32 x, i32 z) const {
+    constexpr u8 kDefault = 1;
+    return blocking_[terrain_types_.empty() ? kDefault
+                                            : terrain_types_[static_cast<size_t>(z) * map_width() +
+                                                             static_cast<size_t>(x)]];
 }
 
-void Terrain::update_cell_lut_rect(i32 x0, i32 z0, i32 x1, i32 z1) const {
-    const i32 mw = static_cast<i32>(map_width());
-    const i32 mh = static_cast<i32>(map_height());
-    if (mw <= 0 || mh <= 0) return;
-    const i32 cx0 = std::max(x0, 0);
-    const i32 cz0 = std::max(z0, 0);
-    const i32 cx1 = std::min(x1, mw);
-    const i32 cz1 = std::min(z1, mh);
-    if (cx0 >= cx1 || cz0 >= cz1) return;
+void Terrain::cell_caps_row(i32 x0, i32 x1, i32 z, CellCaps* out) const {
+    const u16* const top = heightmap_.raw_row(static_cast<u32>(z));
+    const u16* const bottom = heightmap_.raw_row(static_cast<u32>(z) + 1);
+    for (i32 x = x0; x < x1; ++x, ++out) {
+        const u16 h00 = top[x];
+        const u16 h10 = top[x + 1];
+        const u16 h01 = bottom[x];
+        const u16 h11 = bottom[x + 1];
+        const auto step = [](u16 a, u16 b) { return static_cast<u16>(a > b ? a - b : b - a); };
+        out->min_raw = std::min(std::min(h00, h10), std::min(h01, h11));
+        out->max_raw = std::max(std::max(h00, h10), std::max(h01, h11));
+        out->max_diff_raw = std::max(std::max(step(h10, h00), step(h11, h01)),
+                                     std::max(step(h01, h00), step(h11, h10)));
+        out->blocking = cell_blocked(x, z) ? 1 : 0;
+    }
+}
 
-    const auto cell_blocked = [&](i32 x, i32 z) -> u8 {
-        constexpr u8 kDefault = 1;
-        const u8 type = terrain_types_.empty()
-                            ? kDefault
-                            : terrain_types_[static_cast<size_t>(z) * static_cast<size_t>(mw) +
-                                             static_cast<size_t>(x)];
-        return blocking_[type] ? 1 : 0;
+void Terrain::cell_caps_row(i32 x0, i32 x1, i32 z, CellCapsF32* out) const {
+    const auto at = [&](i32 x, i32 row) {
+        return heightmap_.get_height_at_grid(static_cast<u32>(x), static_cast<u32>(row));
     };
-
-    if (pow2_scale_) {
-        const f32 inv_scale = 1.0f / heightmap_.scale();
-        const auto raw_at = [&](i32 x, i32 z) -> u16 {
-            return static_cast<u16>(
-                heightmap_.get_height_at_grid(static_cast<u32>(x), static_cast<u32>(z)) *
-                inv_scale);
-        };
-        for (i32 z = cz0; z < cz1; ++z) {
-            const size_t row = static_cast<size_t>(z) * static_cast<size_t>(mw);
-            u16 h00 = raw_at(cx0, z);
-            u16 h01 = raw_at(cx0, z + 1);
-            for (i32 x = cx0; x < cx1; ++x) {
-                const u16 h10 = raw_at(x + 1, z);
-                const u16 h11 = raw_at(x + 1, z + 1);
-                const u16 lo = std::min({h00, h10, h01, h11});
-                const u16 hi = std::max({h00, h10, h01, h11});
-                const i32 d0 = std::abs(static_cast<i32>(h10) - static_cast<i32>(h00));
-                const i32 d1 = std::abs(static_cast<i32>(h11) - static_cast<i32>(h01));
-                const i32 d2 = std::abs(static_cast<i32>(h01) - static_cast<i32>(h00));
-                const i32 d3 = std::abs(static_cast<i32>(h11) - static_cast<i32>(h10));
-                cell_lut_[row + static_cast<size_t>(x)] = {
-                    lo, hi, static_cast<u16>(std::max({d0, d1, d2, d3})), cell_blocked(x, z), 0,
-                };
-                h00 = h10;
-                h01 = h11;
-            }
-        }
-    } else {
-        for (i32 z = cz0; z < cz1; ++z) {
-            const size_t row = static_cast<size_t>(z) * static_cast<size_t>(mw);
-            f32 h00 = heightmap_.get_height_at_grid(static_cast<u32>(cx0), static_cast<u32>(z));
-            f32 h01 = heightmap_.get_height_at_grid(static_cast<u32>(cx0), static_cast<u32>(z + 1));
-            for (i32 x = cx0; x < cx1; ++x) {
-                const f32 h10 =
-                    heightmap_.get_height_at_grid(static_cast<u32>(x + 1), static_cast<u32>(z));
-                const f32 h11 =
-                    heightmap_.get_height_at_grid(static_cast<u32>(x + 1), static_cast<u32>(z + 1));
-                const f32 lo = std::min({h00, h10, h01, h11});
-                const f32 hi = std::max({h00, h10, h01, h11});
-                const f32 step = std::max({std::fabs(h10 - h00), std::fabs(h11 - h01),
-                                           std::fabs(h01 - h00), std::fabs(h11 - h10)});
-                cell_lut_f32_[row + static_cast<size_t>(x)] = {lo, hi, step, cell_blocked(x, z)};
-                h00 = h10;
-                h01 = h11;
-            }
-        }
+    for (i32 x = x0; x < x1; ++x, ++out) {
+        const f32 h00 = at(x, z);
+        const f32 h10 = at(x + 1, z);
+        const f32 h01 = at(x, z + 1);
+        const f32 h11 = at(x + 1, z + 1);
+        out->lowest = std::min({h00, h10, h01, h11});
+        out->highest = std::max({h00, h10, h01, h11});
+        out->max_step = std::max({std::fabs(h10 - h00), std::fabs(h11 - h01), std::fabs(h01 - h00),
+                                  std::fabs(h11 - h10)});
+        out->blocking = cell_blocked(x, z) ? 1 : 0;
     }
 }
 

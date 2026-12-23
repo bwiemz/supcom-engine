@@ -636,7 +636,7 @@ Quaternion bone_model_rotation(const PoseLocals& pose, const BoneData& bd, i32 b
     Quaternion q = pose.local[static_cast<size_t>(bone)].rotation;
     for (i32 b = bone;;) {
         const auto i = static_cast<size_t>(b);
-        if (i < pose.model_space.size() && pose.model_space[i]) {
+        if (pose.in_model_space(i)) {
             break;
         }
         const i32 parent = bd.bones[i].parent_index;
@@ -941,7 +941,7 @@ Quaternion composite_turn(const Unit& unit, const PoseLocals* pose, i32 bone) {
     const auto i = static_cast<size_t>(bone);
     const BoneInfo& info = unit.bone_data()->bones[i];
     const i32 parent = info.parent_index;
-    const bool model = pose && i < pose->model_space.size() && pose->model_space[i] != 0;
+    const bool model = pose && pose->in_model_space(i);
     const Quaternion up = model || parent < 0 || static_cast<size_t>(parent) >= i
                               ? unit.pending_orientation()
                               : composite_turn(unit, pose, parent);
