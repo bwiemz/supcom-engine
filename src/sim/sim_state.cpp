@@ -3929,8 +3929,10 @@ void SimState::tick_armies() {
             thread_local std::vector<Unit*> armed_ptrs;
             armed_ptrs.assign(armed.begin(), armed.end());
             tick_army_weapons(armed_ptrs, ctx);
+            gather_near_enemies(armed_ptrs);
         } else {
             tick_army_weapons(units, ctx);
+            gather_near_enemies(units);
         }
         if (path_tables_ && index < n) {
             PROFILE_ZONE("Sim::armies_path_queue");
@@ -4094,6 +4096,33 @@ void SimState::tick_army_weapons(std::span<Unit* const> units, SimContext& ctx) 
         }
     }
     Weapon::set_speculative_plan(nullptr);
+}
+
+void SimState::gather_near_enemies(std::span<Unit* const> units) {
+    PROFILE_ZONE("Sim::armies_near_enemies");
+    thread_local std::vector<Unit*> looking;
+    looking.clear();
+    for (Unit* const u : units) {
+        if (u->looks_about()) looking.push_back(u);
+    }
+    if (looking.empty()) {
+        return;
+    }
+    constexpr size_t kGrain = 16;
+    Unit* const* const data = looking.data();
+    const auto gather = [&](size_t lo, size_t hi) {
+        for (size_t k = lo; k < hi; ++k) data[k]->gather_near_enemies(*this, entity_registry_);
+    };
+    if (force_serial_weapons_ || !entity_registry_.grid_initialized() ||
+        worker_pool().workers() == 0 || looking.size() < 2 * kGrain) {
+        gather(0, looking.size());
+        return;
+    }
+    // Pre-warm lazy mutable EntityRegistry indexes on the main thread before concurrent reads.
+    thread_local std::vector<Entity*> warm;
+    entity_registry_.units_in_radius_for_armies_into(0.0f, 0.0f, 0.0f, 0u, false, warm,
+                                                     [](const Entity&) { return false; });
+    worker_pool().parallel_for(looking.size(), kGrain, gather);
 }
 
 void SimState::navigate_units(const std::vector<EntityId>& ids) {

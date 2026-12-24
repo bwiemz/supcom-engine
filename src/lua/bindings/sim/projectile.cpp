@@ -21,6 +21,7 @@
 #include "sim/collision.hpp"
 #include "sim/entity.hpp"
 #include "sim/entity_registry.hpp"
+#include "sim/flight_math.hpp"
 #include "sim/ieffect.hpp"
 #include "sim/manipulator.hpp"
 #include "core/test_status.hpp"
@@ -127,8 +128,6 @@ static int proj_GetVelocity(lua_State* L) {
     return 3;
 }
 
-// projectile:SetVelocity(vx, vy, vz) or projectile:SetVelocity(speed); the
-// one-argument form keeps the direction of travel (or, at rest, the facing).
 /// projectile:SetDamage(amount [, radius]) -- a script's own damage for
 /// this projectile (retail's split tactical missiles set theirs in OnCreate).
 static int proj_SetDamage(lua_State* L) {
@@ -139,20 +138,21 @@ static int proj_SetDamage(lua_State* L) {
     return 0;
 }
 
+// projectile:SetVelocity(vx, vy, vz) or (speed), as Moho's cfunc_ProjectileSetVelocityL.
 static int proj_SetVelocity(lua_State* L) {
+    const int n = lua_gettop(L);
+    if (n != 2 && n != 4) {
+        return luaL_error(L,
+                          "Wrong number of arguments to Projectile:SetVelocity(x,y,z), expected 2 "
+                          "or 4 but got %d",
+                          n);
+    }
     auto* p = check_projectile(L);
     if (!p) { lua_pushvalue(L, 1); return 1; }
-    if (!lua_isnumber(L, 3)) {
+    if (n == 2) {
         const f32 speed = static_cast<f32>(luaL_checknumber(L, 2));
-        sim::Vector3 dir = p->velocity;
-        f32 len = std::sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
-        if (len < 1e-6f) {
-            dir = sim::quat_rotate(p->orientation(), {0.0f, 0.0f, 1.0f});
-            len = std::sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
-        }
-        if (len > 1e-6f) {
-            p->velocity = {dir.x / len * speed, dir.y / len * speed, dir.z / len * speed};
-        }
+        sim::wm3_normalize(p->velocity);
+        p->velocity = {p->velocity.x * speed, p->velocity.y * speed, p->velocity.z * speed};
         lua_pushvalue(L, 1);
         return 1;
     }

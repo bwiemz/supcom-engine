@@ -1666,6 +1666,18 @@ public:
     bool auto_initiate_allowed(const EntityRegistry& registry) const;
     /// Moho's UNITSTATE_Attacking: an attack order's task runs.
     bool attacking() const { return attack_task_; }
+    /// Moho's Unit::GetBlipsInRange: a weapon that looks for an enemy has the list of those about
+    /// its unit made anew once it is `max_age` ticks old. No weapon looks through an attack, so
+    /// a patrol that carries on after one goes by the enemies there were before it.
+    /// gather_near_enemies makes the list, once its army's weapons have ticked.
+    void look_about(u32 tick, u32 max_age);
+    bool looks_about() const { return near_enemies_ && near_enemies_->due; }
+    /// The tick of its last look, 0 for none, and how many it found.
+    std::pair<u32, u32> near_enemies_seen() const {
+        if (!near_enemies_) return {0, 0};
+        return {near_enemies_->looked_at, static_cast<u32>(near_enemies_->ids.size())};
+    }
+    void gather_near_enemies(const SimState& sim, const EntityRegistry& registry);
     /// Whether Moho's FindBestEnemy skips `enemy` whatever the weapon.
     bool passes_over(const Unit& enemy, const SimState* sim, const EntityRegistry& registry) const;
     /// A weapon with AutoInitiateAttackCommand picked `target`: the unit
@@ -3177,8 +3189,10 @@ private:
     OrderStep order_patrol(UnitCommand& cmd, SimContext& ctx);
     bool patrol_leg_reached(const UnitCommand& cmd, const EntityRegistry& registry) const;
     /// An enemy a patrol on leg `cmd` breaks off to attack (Moho's
-    /// CUnitPatrolTask::FindTarget), or null.
+    /// CUnitPatrolTask::FindTarget), or null: one of those about it at its weapons' last look.
     Entity* find_patrol_target(const UnitCommand& cmd, SimContext& ctx);
+    Entity* best_near_enemy(const UnitCommand& cmd, const Weapon& weapon, const SimState& sim,
+                            const EntityRegistry& registry) const;
     /// Whether a guard of `guarded` (null: of a point) takes on enemies.
     bool guard_reacts(const Unit* guarded) const;
     /// Whether Moho's guard task of `guarded` returns 7, not 1: its constructor
@@ -3550,6 +3564,13 @@ private:
         bool arrived = false;
     };
 
+    /// Moho's mBlipsInRange and mBlipLastUpdateTick: only a mobile unit with weapons has them.
+    struct NearEnemies {
+        std::vector<EntityId> ids; // in id order
+        u32 looked_at = 0;
+        bool due = false; // within the weapons' phase only
+    };
+
     /// Cold silo state: allocated lazily only for nuke/tactical missile launchers.
     struct SiloCold {
         std::deque<bool> silo_orders; // builds ordered, oldest first (true: a nuke)
@@ -3839,6 +3860,7 @@ private:
     std::unique_ptr<TransportCold> transport_cold_;
     std::unique_ptr<MotionFxCold> motion_fx_;
     std::unique_ptr<SiloCold> silo_;
+    std::unique_ptr<NearEnemies> near_enemies_;
     EntityId build_target_id_{};  // entity ID of unit being built
     EntityId reclaim_target_id_{};
     EntityId repair_target_id_{};

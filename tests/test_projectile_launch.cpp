@@ -20,6 +20,7 @@ extern "C" {
 #include <lua.h>
 }
 
+#include <bit>
 #include <cmath>
 #include <memory>
 #include <string>
@@ -69,6 +70,10 @@ struct Launch {
         add(osc::blueprints::BlueprintType::Projectile,
             "{BlueprintId = '/still', Physics = {DirectionY = 0, DirectionXRange = 0,"
             " DirectionZRange = 0, InitialSpeed = 4}}");
+        // As UEFNukeEffect03
+        add(osc::blueprints::BlueprintType::Projectile,
+            "{BlueprintId = '/spinner', Physics = {CollideEntity = false, CollideSurface = false,"
+            " InitialSpeed = 0, Lifetime = 33, UseGravity = false, VelocityAlign = true}}");
         add(osc::blueprints::BlueprintType::Projectile,
             "{BlueprintId = '/homing', Physics = {TrackTarget = true, DirectionY = 0,"
             " DirectionXRange = 0, DirectionZRange = 0, InitialSpeed = 50}}");
@@ -258,4 +263,44 @@ TEST_CASE("A destroyed entity awaiting end-of-tick cleanup can still spawn proje
     CHECK(p1.velocity.x > 0.0f);
     const Projectile& p2 = w.shot("EM.CreateProjectileAtBone(tank, '/debris', 0)");
     CHECK(p2.velocity.y > 0.0f);
+}
+
+TEST_CASE("SetVelocity with a speed leaves a projectile at rest where it is",
+          "[projectile][launch]") {
+    Launch w;
+    Projectile& p = w.shot("EM.CreateProjectile(tank, '/spinner', 10, 5, 0, 10, 0, 0)");
+    run(w, "moho.projectile_methods.SetVelocity(shot, 1)");
+    CHECK(p.velocity.x == 0.0f);
+    CHECK(p.velocity.y == 0.0f);
+    CHECK(p.velocity.z == 0.0f);
+    const osc::sim::Vector3 at = p.position();
+    for (int i = 0; i < 10; ++i) {
+        w.sim.tick();
+    }
+    CHECK(p.position().x == at.x);
+    CHECK(p.position().y == at.y);
+    CHECK(p.position().z == at.z);
+    run(w, "moho.projectile_methods.SetVelocity(shot, 0, 3, 0)");
+    w.sim.tick();
+    CHECK(p.position().x == at.x);
+    CHECK(p.position().y == Approx(at.y + 0.3f));
+    CHECK(p.position().z == at.z);
+}
+
+TEST_CASE("SetVelocity with a speed scales the velocity made unit length by Wm3's Normalize",
+          "[projectile][launch]") {
+    Launch w;
+    Projectile& p = w.shot("EM.CreateProjectile(tank, '/still', 0, 0, 0, 0, 0, 1)");
+    p.velocity = {std::bit_cast<f32>(0xbf16791au), 0.0f, std::bit_cast<f32>(0xbf4f1bbau)};
+    run(w, "moho.projectile_methods.SetVelocity(shot, 15)");
+    CHECK(std::bit_cast<osc::u32>(p.velocity.x) == 0xc10d1189u);
+    CHECK(p.velocity.y == 0.0f);
+    CHECK(std::bit_cast<osc::u32>(p.velocity.z) == 0xc1422a00u);
+}
+
+TEST_CASE("SetVelocity takes a speed or three components, nothing else", "[projectile][launch]") {
+    Launch w;
+    w.shot("EM.CreateProjectile(tank, '/still', 0, 0, 0, 0, 0, 1)");
+    run(w, "local ok, err = pcall(moho.projectile_methods.SetVelocity, shot, 1, 2, 3, 4)\n"
+           "assert(not ok and string.find(err, 'expected 2 or 4 but got 5'), err)\n");
 }

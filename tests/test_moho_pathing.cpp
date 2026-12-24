@@ -34,6 +34,7 @@
 #include "support/tick_until.hpp"
 
 extern "C" {
+#include <lauxlib.h>
 #include <lua.h>
 }
 
@@ -1046,6 +1047,50 @@ TEST_CASE("A patrol leg lasts to its task's fourth run", "[patrol][pathing]") {
     CHECK_FALSE(tank->command_queue().empty());
     w.sim.tick();
     CHECK(tank->command_queue().empty());
+}
+
+TEST_CASE("Clearing its orders leaves an attack-move that waits for its path to set off",
+          "[patrol][attack-move][pathing][lua]") {
+    // Moho's CUnitCommandQueue::ClearCommandQueue only ends the tasks: ~CUnitPatrolTask aborts the
+    // move of a unit that is moving, ~CUnitMoveTask any.
+    using osc::sim::CommandType;
+    const auto [type, wait, goes] = GENERATE(table<CommandType, int, bool>({
+        {CommandType::AggressiveMove, 1, true},
+        {CommandType::Patrol, 1, true},
+        {CommandType::Move, 1, false},
+        {CommandType::AggressiveMove, 30, false},
+    }));
+    const std::string call = GENERATE("IssueClearCommands({made})", "platoon:Stop()");
+    INFO("order " << static_cast<int>(type) << ", cleared after " << wait << " by " << call);
+    World w(true);
+    Unit* tank = w.make("tank", 20.5f, 30.5f);
+    if (call != "IssueClearCommands({made})") {
+        lua_State* L = w.state.raw();
+        lua_newtable(L);
+        lua_pushstring(L, "_c_object");
+        lua_pushlightuserdata(L, w.sim.get_army(0));
+        lua_rawset(L, -3);
+        lua_pushvalue(L, -1);
+        w.sim.get_army(0)->set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
+        lua_setglobal(L, "brain");
+        REQUIRE(w.state
+                    .do_string("brain = setmetatable(brain, {__index = moho.aibrain_methods})"
+                               " platoon = brain:MakePlatoon('', '')"
+                               " brain:AssignUnitsToPlatoon(platoon, {made}, 'Attack', 'None')")
+                    .ok());
+    }
+    patrol(*tank, type, 60.5f, 30.5f, true);
+    for (int t = 0; t < wait; ++t) w.sim.tick();
+    const f32 from = tank->position().x;
+    CHECK((from == 20.5f) == (wait == 1));
+    REQUIRE(w.state.do_string(call).ok());
+    CHECK(tank->command_queue().empty());
+    for (int t = 0; t < 60; ++t) w.sim.tick();
+    if (goes) {
+        CHECK(tank->position().x > from + 10.0f);
+    } else {
+        CHECK(tank->position().x < from + 3.0f);
+    }
 }
 
 TEST_CASE("An attack-move ends as its patrol task's leg does, short of its point",

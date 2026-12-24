@@ -332,7 +332,8 @@ static int platoon_Stop(lua_State* L) {
     for (sim::EntityId id : ids) {
         auto* e = sim->entity_registry().find(id);
         if (e && !e->destroyed() && e->is_unit()) {
-            static_cast<sim::Unit*>(e)->clear_commands(ctx);
+            // CSquad::Stop clears the queue as IssueClearCommands does
+            static_cast<sim::Unit*>(e)->clear_commands(ctx, sim::CommandType::Stop);
         }
     }
     return 0;
