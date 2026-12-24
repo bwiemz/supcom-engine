@@ -96,7 +96,8 @@ void register_special_file_bindings(LuaState& state, SpecialFiles* files);
 /// The SpecialFiles registered for L's state, or null.
 SpecialFiles* get_special_files(lua_State* L);
 
-/// Write a replay file (creating its folder); false (logged) on failure.
+/// Write a replay file (creating its folder), replacing the file only once the new one is
+/// whole; false (logged) on failure.
 bool write_replay_file(const sim::Replay& replay, const std::filesystem::path& path);
 /// A replay file that can start its game, or nothing (the reason logged).
 std::optional<sim::Replay> read_replay_file(const std::filesystem::path& path);

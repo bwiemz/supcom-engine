@@ -6,9 +6,11 @@
 #include "lua/moho_bindings.hpp"
 #include "lua/sim_bindings.hpp"
 #include "sim/anim_cache.hpp"
+#include "sim/bone_cache.hpp"
 #include "sim/bone_data.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/sca_parser.hpp"
+#include "sim/sim_snapshot.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/state_io.hpp"
 #include "sim/unit.hpp"
@@ -1728,6 +1730,46 @@ TEST_CASE("A snapshot keeps what a weapon and its turret aim by", "[pose][aim][s
     CHECK(aim2.aim_forward().x == aim.aim_forward().x);
     CHECK(aim2.aim_forward().z == aim.aim_forward().z);
     CHECK(u2->get_weapon(0)->aiming_at.x == gun.aiming_at.x);
+}
+
+TEST_CASE("A pose changed after its unit's step waits for the unit's next one, a load between",
+          "[pose][save]") {
+    lua::LuaState lua;
+    SimState sim(lua.raw(), nullptr);
+    sim.set_bone_cache(std::make_unique<BoneCache>(nullptr, nullptr));
+    auto owned = std::make_unique<Unit>();
+    Unit& u = *owned;
+    u.set_bone_data(sim.bone_cache()->get(u.blueprint_id(), lua.raw()));
+    const EntityId id = sim.entity_registry().register_entity(std::move(owned));
+    auto& slide =
+        static_cast<SlideManipulator&>(*u.add_manipulator(std::make_unique<SlideManipulator>()));
+    slide.set_bone_index(0);
+    slide.set_goal(0.0f, 0.0f, 3.0f);
+    sim.tick();
+    REQUIRE(u.bone_world_position(0).z == 3.0f);
+    slide.set_enabled(false);
+    REQUIRE(u.bone_world_position(0).z == 3.0f);
+
+    std::vector<u8> snapshot;
+    lua_settop(lua.raw(), 0);
+    const std::string unsaved = save_snapshot(sim, snapshot);
+    INFO(unsaved);
+    REQUIRE(unsaved.empty());
+    lua::LuaState lua2;
+    lua_settop(lua2.raw(), 0);
+    SimState restored(lua2.raw(), nullptr);
+    restored.set_bone_cache(std::make_unique<BoneCache>(nullptr, nullptr));
+    const std::string err = load_snapshot(restored, snapshot);
+    INFO(err);
+    REQUIRE(err.empty());
+    const auto* u2 = static_cast<const Unit*>(restored.entity_registry().find(id));
+    REQUIRE(u2);
+    CHECK(u2->bone_world_position(0).z == 3.0f);
+
+    sim.tick();
+    restored.tick();
+    CHECK(u.bone_world_position(0).z == 0.0f);
+    CHECK(u2->bone_world_position(0).z == 0.0f);
 }
 
 TEST_CASE("Dirty-tracked pose_ updates on precedence, enable, aim, and slaver transitions",

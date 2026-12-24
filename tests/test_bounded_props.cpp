@@ -4,6 +4,7 @@
 #include "lua/moho_bindings.hpp"
 #include "sim/bounded_props.hpp"
 #include "sim/prop.hpp"
+#include "sim/sim_snapshot.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/state_io.hpp"
 #include "sim/world_snapshot.hpp"
@@ -114,6 +115,49 @@ TEST_CASE("Bounded props survive a save and load", "[sim][props][save]") {
     REQUIRE(osc::sim::load_sim_state(loaded, bytes).empty());
     CHECK(loaded.bounded_props().size() == 2);
     CHECK(loaded.bounded_props().lowest() == loaded.entity_registry().find(cheap));
+}
+
+TEST_CASE("After a load the wrecks past 1000 go in the order they would have gone",
+          "[sim][props][save]") {
+    Wrecks played;
+    for (int i = 0; i < 1000; ++i) {
+        played.add(i % 3 == 0 ? 400.0 : 500.0);
+    }
+    for (int i = 5; i < 1000; i += 90) {
+        osc::sim::Entity* wreck = played.sim.entity_registry().find(played.ids[i]);
+        REQUIRE(wreck);
+        played.sim.entity_registry().destroy(*wreck);
+    }
+    played.sim.tick();
+    REQUIRE(played.sim.bounded_props().size() == 988);
+    for (int i = 0; i < 12; ++i) {
+        played.add(400.0);
+    }
+
+    std::vector<osc::u8> snapshot;
+    lua_settop(played.lua.raw(), 0);
+    const std::string unsaved = osc::sim::save_snapshot(played.sim, snapshot);
+    INFO(unsaved);
+    REQUIRE(unsaved.empty());
+    Wrecks restored;
+    lua_settop(restored.lua.raw(), 0);
+    const std::string err = osc::sim::load_snapshot(restored.sim, snapshot);
+    INFO(err);
+    REQUIRE(err.empty());
+    REQUIRE(restored.sim.bounded_props().size() == 1000);
+
+    for (int i = 0; i < 100; ++i) {
+        INFO("wreck " << i << " past 1000");
+        const osc::sim::EntityId goes = played.sim.bounded_props().lowest()->entity_id();
+        CHECK(restored.sim.bounded_props().lowest()->entity_id() == goes);
+        const osc::sim::EntityId added = played.add(900.0);
+        CHECK(restored.add(900.0) == added);
+        CHECK_FALSE(played.alive(goes));
+        REQUIRE_FALSE(restored.alive(goes));
+    }
+    played.sim.tick();
+    restored.sim.tick();
+    CHECK(restored.sim.compute_sync_checksum() == played.sim.compute_sync_checksum());
 }
 
 TEST_CASE("Evicting a bounded prop past 1000 tombstones StaticPropTable and drops it",

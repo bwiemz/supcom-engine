@@ -374,7 +374,9 @@ void App::save_last_game() {
         spdlog::warn("Replay: profile's name can't be a folder name; LastGame not saved");
         return;
     }
-    osc::lua::write_replay_file(replay, path);
+    if (!osc::lua::write_replay_file(replay, path)) {
+        return;
+    }
     // And kept under a name of its own, its statistics beside it
     const auto kept = recording_path(kept_game_name(replay.setup.scenario));
     if (kept.empty()) return;

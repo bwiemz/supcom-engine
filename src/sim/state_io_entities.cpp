@@ -1481,7 +1481,8 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.b(u.factory_assist_build_);
     // auto_attack_target_ isn't saved: a weapon sets it and the unit uses it
     // in the same update.
-    // nav_requested_, nav_speed_ and course_ aren't saved: each update clears or sets them before
+    w.f32v(u.nav_speed_);
+    // nav_requested_ and course_ aren't saved: each update clears or sets them before
     // they are read. Nor are destroyed_before_orders_, set for its order step alone, and
     // mobile_build_ended_, whose order goes in the step that sets it, or ending_reclaim_ and
     // ending_enhance_, set only as the unit's script hears of the end.
@@ -1565,7 +1566,8 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     save_poses(w, u.pose_);
     save_poses(w, u.pose_locals_.local);
     save_bytes(w, u.pose_locals_.model_space);
-    // pose_order_, pose_locals_.changed, pose_bone_data_, pose_state_, pose_order_dirty_,
+    w.b(u.pose_state_.load(std::memory_order_acquire) == Unit::kPosePendingNextTick);
+    // pose_order_, pose_locals_.changed, pose_bone_data_, pose_order_dirty_,
     // pose_serial_, has_builder_arm_, has_collision_detector_, has_slaver_, has_aim_manipulator_,
     // has_anim_manipulator_, has_always_active_pose_, has_external_manip_, painted_enabled_mask_,
     // can_defer_pose_, in_manipulator_tick_, owner_weapon_epoch_, owner_pose_epoch_,
@@ -2178,6 +2180,7 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     }
     u.immobile_ = r.b();
     u.factory_assist_build_ = r.b();
+    u.nav_speed_ = r.f32v();
     u.build_command_id_ = r.u32v();
     u.build_released_with_order_ = r.b();
     u.build_repairs_ = r.b();
@@ -2258,6 +2261,7 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     u.pose_ = load_poses(r);
     u.pose_locals_.local = load_poses(r);
     u.pose_locals_.model_space = load_bytes(r);
+    const bool pose_waits = r.b();
     u.pose_locals_.any_model_space =
         std::ranges::any_of(u.pose_locals_.model_space, [](u8 b) { return b != 0; });
     u.pose_order_.clear();
@@ -2321,6 +2325,9 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     // Its skeleton, as creation gave it (the bone cache, by blueprint)
     if (auto* bones = sim.bone_cache())
         u.set_bone_data(bones->get(u.blueprint_id(), sim.lua_state()));
+    if (pose_waits) {
+        u.pose_state_.store(Unit::kPosePendingNextTick, std::memory_order_release);
+    }
     if (r.b()) {
         if (!u.bone_data()) {
             r.fail("a transport's slots, and no skeleton: " + u.blueprint_id());
@@ -2806,7 +2813,7 @@ void StateIO::save(StateWriter& w, const Prop& p) {
         for (f32 v : m) w.f32v(v);
     w.i32v(p.bounded_priority);
     w.i32v(p.bounded_tick);
-    w.b(p.bounded_handle != -1);
+    // bounded_handle: SimState's bounded_props_ gives it again
     // in_static_snapshot_, in_dynamic_props_, fall_settled_, fall_settled_ori_:
     // transient WorldSnapshot / falling fixed-point bookkeeping (reset on load)
 }
@@ -2826,7 +2833,6 @@ void StateIO::load(StateReader& r, Prop& p) {
         for (f32& v : m) v = r.f32v();
     p.bounded_priority = r.i32v();
     p.bounded_tick = r.i32v();
-    p.bounded_handle = r.b() ? 0 : -1;
     p.in_static_snapshot_ = false;
     p.in_dynamic_props_ = false;
 }

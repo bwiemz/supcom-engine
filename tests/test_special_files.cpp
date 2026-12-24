@@ -24,6 +24,11 @@ extern "C" {
 #include <random>
 #include <string>
 
+#ifndef _WIN32
+#include <csignal>
+#include <sys/resource.h>
+#endif
+
 namespace fs = std::filesystem;
 using osc::lua::SpecialFiles;
 
@@ -223,6 +228,57 @@ TEST_CASE("Replay files round-trip, and one without a setup is refused", "[speci
     REQUIRE(osc::lua::write_replay_file(no_setup, dir.path / "old.oscreplay"));
     CHECK_FALSE(osc::lua::read_replay_file(dir.path / "old.oscreplay"));
 }
+
+#ifndef _WIN32
+namespace {
+
+struct FileSizeLimit {
+    rlimit was{};
+    void (*handler)(int) = SIG_DFL;
+    explicit FileSizeLimit(rlim_t bytes) {
+        REQUIRE(getrlimit(RLIMIT_FSIZE, &was) == 0);
+        handler = std::signal(SIGXFSZ, SIG_IGN);
+        rlimit now = was;
+        now.rlim_cur = bytes;
+        REQUIRE(setrlimit(RLIMIT_FSIZE, &now) == 0);
+    }
+    ~FileSizeLimit() {
+        setrlimit(RLIMIT_FSIZE, &was);
+        std::signal(SIGXFSZ, handler);
+    }
+    FileSizeLimit(const FileSizeLimit&) = delete;
+    FileSizeLimit& operator=(const FileSizeLimit&) = delete;
+};
+
+} // namespace
+
+TEST_CASE("A replay cut short as it is written leaves the one before it whole",
+          "[specialfiles][replay]") {
+    TempDir dir;
+    const fs::path path = dir.path / "LastGame.oscreplay";
+    REQUIRE(osc::lua::write_replay_file(playable_replay(), path));
+
+    osc::sim::Replay longer = playable_replay();
+    longer.final_beat = 50000;
+    longer.checksum_from = 1;
+    longer.checksums.assign(50000, 0x12345678u);
+    const size_t size = longer.serialize().size();
+    REQUIRE(size > 8192);
+    bool written = true;
+    {
+        const FileSizeLimit limit(size / 2);
+        written = osc::lua::write_replay_file(longer, path);
+    }
+    CHECK_FALSE(written);
+    const auto kept = osc::lua::read_replay_file(path);
+    REQUIRE(kept);
+    CHECK(kept->final_beat == 10);
+    CHECK(std::distance(fs::directory_iterator(dir.path), fs::directory_iterator()) == 1);
+
+    REQUIRE(osc::lua::write_replay_file(longer, path));
+    CHECK(osc::lua::read_replay_file(path)->final_beat == 50000);
+}
+#endif
 
 TEST_CASE("A snapshot is restored only by the installation and binary that took it",
           "[specialfiles][savegame]") {

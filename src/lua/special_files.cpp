@@ -529,14 +529,35 @@ SpecialFiles* get_special_files(lua_State* L) {
     return files;
 }
 
-bool write_replay_file(const sim::Replay& replay, const fs::path& path) {
+namespace {
+
+bool replace_file(const fs::path& path, const std::vector<u8>& bytes) {
     std::error_code ec;
     fs::create_directories(path.parent_path(), ec);
-    const auto bytes = replay.serialize();
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    out.write(reinterpret_cast<const char*>(bytes.data()),
-              static_cast<std::streamsize>(bytes.size()));
-    if (!out) {
+    fs::path temp = path;
+    temp += ".tmp";
+    bool ok = false;
+    {
+        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+        out.close();
+        ok = static_cast<bool>(out);
+    }
+    if (ok) {
+        fs::rename(temp, path, ec);
+        ok = !ec;
+    }
+    if (!ok) {
+        fs::remove(temp, ec);
+    }
+    return ok;
+}
+
+} // namespace
+
+bool write_replay_file(const sim::Replay& replay, const fs::path& path) {
+    if (!replace_file(path, replay.serialize())) {
         spdlog::error("Replay: cannot write {}", path.string());
         return false;
     }
@@ -567,25 +588,7 @@ std::optional<sim::Replay> read_replay_file(const fs::path& path) {
 }
 
 bool write_saved_game(const sim::SavedGame& save, const fs::path& path) {
-    std::error_code ec;
-    fs::create_directories(path.parent_path(), ec);
-    const auto bytes = save.serialize();
-    fs::path temp = path;
-    temp += ".tmp";
-    bool ok = false;
-    {
-        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-        out.write(reinterpret_cast<const char*>(bytes.data()),
-                  static_cast<std::streamsize>(bytes.size()));
-        out.close();
-        ok = static_cast<bool>(out);
-    }
-    if (ok) {
-        fs::rename(temp, path, ec);
-        ok = !ec;
-    }
-    if (!ok) {
-        fs::remove(temp, ec);
+    if (!replace_file(path, save.serialize())) {
         spdlog::error("Saved game: cannot write {}", path.string());
         return false;
     }
