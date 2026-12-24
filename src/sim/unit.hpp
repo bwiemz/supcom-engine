@@ -1321,6 +1321,7 @@ public:
         u32 command_id = 0;
         u32 owner_epoch = 0;
         u64 weapon_digest = 0;
+        EntityId assumed_current_target{};
         EntityId best_id{};
         EntityId best_work_id{};
         u32 work_claimed_size = 0;
