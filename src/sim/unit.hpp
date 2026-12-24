@@ -2094,7 +2094,7 @@ public:
         return !can_defer_pose_ || bone_affected_by_deferred_pose(bone);
     }
     void run_deferred_pure_manipulators(f32 dt);
-    void run_waiting_manipulators();
+    void run_waiting_manipulators() const;
     bool aims_in_pose() const;
     /// Whether no other manipulator turns `aim`'s heading bone or one above it.
     bool aims_alone(const AimManipulator& aim) const;

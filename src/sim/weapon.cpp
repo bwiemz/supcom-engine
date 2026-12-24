@@ -1674,6 +1674,7 @@ bool Weapon::in_firing_range(const Unit& owner, const Vector3& at) const {
 
 const AimManipulator* Weapon::fire_control(const Unit& owner) const {
     if (!owner.has_aim_manipulator()) return nullptr;
+    owner.run_waiting_manipulators();
     const u32 ver = owner.manipulator_version();
     if (cached_fc_manip_ver_ == ver && cached_fc_label_ == fire_control_label) {
         if (!cached_fire_control_ || !cached_fire_control_->is_destroyed()) {

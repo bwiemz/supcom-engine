@@ -223,6 +223,9 @@ void Entity::set_blueprint_id(std::string_view id) {
 
 void Entity::mark_destroyed() {
     if (destroyed_) return;
+    if (is_unit()) {
+        static_cast<const Unit*>(this)->run_waiting_manipulators();
+    }
     if (registry_) {
         registry_->note_entity_marked_destroyed(*this);
     }
@@ -285,6 +288,9 @@ void Entity::set_position(const Vector3& p) {
 void Entity::set_orientation(const Quaternion& o) {
     const bool pending_changed = !same_quat_finite(pending_orientation_, o);
     if (pending_changed) {
+        if (is_unit()) {
+            static_cast<const Unit*>(this)->run_waiting_manipulators();
+        }
         ori_norm_fixed_ = false;
         arms_noted_ = false;
     }

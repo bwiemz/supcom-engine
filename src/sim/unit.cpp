@@ -1697,6 +1697,7 @@ bool Unit::needs_coord_advance() const {
 }
 
 void Unit::advance_coords() {
+    run_waiting_manipulators();
     Entity::advance_coords();
     // Moho's Unit::GetVelocity: off the air layer, a unit with a motor gives its motor's velocity.
     const Vector3& p = position();
@@ -1870,8 +1871,9 @@ void Unit::run_deferred_pure_manipulators(f32 dt) {
     }
 }
 
-void Unit::run_waiting_manipulators() {
-    run_deferred_pure_manipulators(static_cast<f32>(SimState::SECONDS_PER_TICK));
+void Unit::run_waiting_manipulators() const {
+    const_cast<Unit*>(this)->run_deferred_pure_manipulators(
+        static_cast<f32>(SimState::SECONDS_PER_TICK));
 }
 
 void Unit::note_arms() {
@@ -4389,6 +4391,7 @@ i32 Unit::transport_attach_bone() const {
 }
 
 void Unit::warp(const map::Terrain* terrain, const Vector3& at, lua_State* L) {
+    run_waiting_manipulators();
     Vector3 p = at;
     if (terrain) {
         const char* layer = starting_layer(footprint().caps, has_category("EXPERIMENTAL"), *terrain,

@@ -4704,6 +4704,13 @@ void SimState::update_entities() {
             if (!ce || ce->walk() != Entity::Walk::Stepping || !ce->is_projectile()) continue;
             const auto* cp = static_cast<const Projectile*>(ce);
             if (!cp->can_speculate_step(tick_count_)) continue;
+            // The workers read its target's bones and must not run its waiting tick.
+            if (const Entity* target = cp->tracking && cp->target_entity_id
+                                           ? entity_registry_.find(cp->target_entity_id)
+                                           : nullptr;
+                target && target->is_unit()) {
+                static_cast<const Unit*>(target)->run_waiting_manipulators();
+            }
             proj_jobs.push_back({j, cp});
         }
         if (proj_jobs.size() < min_count) {
@@ -4741,9 +4748,8 @@ void SimState::update_entities() {
         });
     };
 
-    // W7-S2 Phase B: Deferred parallel disjoint pure manipulator batch (flushed before the first
-    // non-unit in `walk`, before `follow_parent` if a parent unit was deferred, and at end of
-    // walk).
+    // W7-S2 Phase B: Deferred parallel disjoint pure manipulator batch, flushed at the end of the
+    // walk; whatever reads or changes a waiting unit's tick before then runs it first.
     thread_local std::vector<Unit*> deferred_manip_units;
     deferred_manip_units.clear();
     const bool enable_deferred_manips = !force_serial_units_ && worker_pool().workers() > 0;
@@ -4850,13 +4856,6 @@ void SimState::update_entities() {
             if (!e->is_collision_beam()) {
                 follow_parent(*e, *parent);
             }
-        }
-        // Only projectiles and collision beams can run Lua callbacks or inspect arbitrary
-        // units' manipulators during step_entity; shields, props, and attached effects do not,
-        // so keeping deferred_manip_units alive across them lets Sim::entities_manips_par batch
-        // across all units in `walk`.
-        if ((e->is_projectile() || e->is_collision_beam()) && !deferred_manip_units.empty()) {
-            flush_deferred_manips();
         }
         if (profiling) {
             StepZone want = StepZone::Other;
