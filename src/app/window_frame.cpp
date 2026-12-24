@@ -213,17 +213,9 @@ void App::Window::count_game_frame() {
     // (the live sim's tick count is the sim thread's while it ticks: the
     // collected one is the frame's)
     if (settled_tick() == 0) return;
-    const double ms = wall_dt * 1000.0;
-    ++game_frames.frames;
-    game_frames.total_ms += ms;
-    game_frames.worst_ms = std::max(game_frames.worst_ms, ms);
-    game_frames.over_20 += ms > 20.0 ? 1 : 0;
-    game_frames.over_33 += ms > 33.0 ? 1 : 0;
-    game_frames.over_50 += ms > 50.0 ? 1 : 0;
-    game_frames.in_game_s += wall_dt;
-    perf_stretch.frame_ms.push_back(static_cast<float>(ms));
-    perf_stretch.over_33 += ms > 33.0 ? 1 : 0;
-    perf_stretch.wall_s += wall_dt;
+    const FrameTime frame{measured_dt, wall_dt};
+    game_frames.count(frame);
+    perf_stretch.count(frame);
     write_perf_sample();
 }
 
@@ -385,6 +377,7 @@ double App::Window::begin_frame() {
     auto now = std::chrono::high_resolution_clock::now();
     double dt = std::chrono::duration<double>(now - prev_time).count();
     prev_time = now;
+    measured_dt = dt;
     if (!screenshot_path.empty() || render_bench) dt = kScreenshotFrameDt;
     if (opt.scripted_window) dt = kInterpFrameDt;
     // --fast-match: the front end and the load on the capture clock (their

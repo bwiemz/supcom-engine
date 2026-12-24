@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
+#include "app/game_frame_times.hpp"
 #include "core/fixed_step.hpp"
 #include "core/frame_times.hpp"
 
@@ -84,4 +85,26 @@ TEST_CASE("a hitch leaves the session's ticks behind the wall clock", "[frametim
     }
     CHECK_THAT(wall, WithinAbs(3.0, 1e-9));
     CHECK(ticks >= 29);
+}
+
+TEST_CASE("a slow frame's own time is counted, though the window plays a fixed step",
+          "[frametimes]") {
+    constexpr osc::app::FrameTime kSlow{.measured_s = 5.0, .step_s = 0.025};
+    constexpr osc::app::FrameTime kQuick{.measured_s = 0.010, .step_s = 0.025};
+    osc::app::GameFrameTimes game;
+    osc::app::PerfStretch stretch;
+    for (const auto& frame : {kSlow, kQuick}) {
+        game.count(frame);
+        stretch.count(frame);
+    }
+    CHECK(game.frames == 2);
+    CHECK_THAT(game.total_ms, WithinAbs(5010.0, 1e-6));
+    CHECK_THAT(game.worst_ms, WithinAbs(5000.0, 1e-6));
+    CHECK(game.over_20 == 1);
+    CHECK(game.over_33 == 1);
+    CHECK(game.over_50 == 1);
+    CHECK(stretch.frame_ms == std::vector<osc::f32>{5000.0f, 10.0f});
+    CHECK(stretch.over_33 == 1);
+    CHECK_THAT(game.in_game_s, WithinAbs(0.050, 1e-9));
+    CHECK_THAT(stretch.wall_s, WithinAbs(0.050, 1e-9));
 }
