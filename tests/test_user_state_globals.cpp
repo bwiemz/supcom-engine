@@ -237,6 +237,29 @@ TEST_CASE("GetSpecialFolder answers a special file type's folder", "[specialfile
           std::string::npos);
 }
 
+TEST_CASE("GetSpecialFolder takes a type's number, and SFT_ only in that case", "[specialfiles]") {
+    TempDir dir;
+    osc::lua::SpecialFiles files(dir.path);
+    osc::lua::LuaState lua;
+    osc::lua::register_special_file_bindings(lua, &files);
+    const std::string root = dir.path.generic_string();
+    CHECK(run(lua, "assert(GetSpecialFolder(0) == '" + root +
+                       "/savegames/')\n"
+                       "assert(GetSpecialFolder(1) == '" +
+                       root +
+                       "/replays/')\n"
+                       "assert(GetSpecialFolder('2') == '" +
+                       root +
+                       "/screenshots/')\n"
+                       "assert(GetSpecialFolder(3) == '" +
+                       root + "/savegames/')\n")
+              .empty());
+    for (const char* type : {"sft_Replay", "Sft_Replay", "4", "-1", "1.5", "SFT_1"}) {
+        CHECK(run(lua, std::string("GetSpecialFolder('") + type + "')")
+                  .find(std::string("Invalid special file type ") + type) != std::string::npos);
+    }
+}
+
 TEST_CASE("The movie volume is kept as Moho's movie manager keeps it", "[ui][movie]") {
     UiGame g;
     // Stored as DirectSound's attenuation, and answered so: not what was

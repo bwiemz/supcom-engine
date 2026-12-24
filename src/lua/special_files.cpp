@@ -24,6 +24,7 @@ extern "C" {
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <ctime>
 #include <fstream>
@@ -103,8 +104,8 @@ int l_GetSpecialFiles(lua_State* L) {
 
 /// GetSpecialFolder(type) -> the folder a special file type's profiles sit
 /// in, as GetSpecialFiles' `directory` gives it (Moho's USER_Get*Dir: with
-/// a trailing separator). The name may carry Moho's SFT_ prefix, in any case
-/// (ESpecialFileType's lexical form). Screenshot is Moho's fourth type: its
+/// a trailing separator). The type is ESpecialFileType's lexical form: its
+/// name, with or without SFT_, or its number. Screenshot is Moho's fourth: its
 /// folder is made as it is asked for, as Moho's USER_GetScreenshotDir does;
 /// the engine writes no screenshots there.
 int l_GetSpecialFolder(lua_State* L) {
@@ -117,7 +118,19 @@ int l_GetSpecialFolder(lua_State* L) {
     }
     static constexpr std::array<std::string_view, 4> kNames{"SaveGame", "Replay", "Screenshot",
                                                             "CampaignSave"};
-    const int which = parse_enum(name, "SFT_", kNames);
+    std::string_view text(name);
+    int which = -1;
+    int number = 0;
+    const auto [end, error] = std::from_chars(name, name + text.size(), number);
+    if (error == std::errc() && end == name + text.size()) {
+        which = number >= 0 && number < static_cast<int>(kNames.size()) ? number : -1;
+    } else {
+        // gpg strips the prefix only in its own case
+        if (text.starts_with("SFT_")) {
+            text.remove_prefix(4);
+        }
+        which = parse_enum(text, "", kNames);
+    }
     if (which < 0) {
         return luaL_error(L, "Invalid special file type %s", name);
     }
