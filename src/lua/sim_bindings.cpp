@@ -4200,7 +4200,7 @@ static int l_EulerToQuaternion(lua_State* L) {
 static int l_OrientFromDir(lua_State* L) {
     sim::Vector3 dir;
     if (lua_istable(L, 1)) read_vec3(L, 1, dir.x, dir.y, dir.z);
-    const sim::Quaternion q = sim::coords_orient(dir);
+    const sim::Quaternion q = sim::coords_orient_moho(dir);
     push_quaternion(L, q.x, q.y, q.z, q.w);
     return 1;
 }

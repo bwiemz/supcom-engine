@@ -124,6 +124,33 @@ TEST_CASE("OrientFromDir faces the direction it is given", "[quaternion]") {
     }
 }
 
+TEST_CASE("OrientFromDir builds Moho's COORDS_Orient, bit for bit", "[quaternion]") {
+    // Retail 3599's OrientFromDir (x, y, z, w).
+    struct Case {
+        const char* dir;
+        osc::u32 want[4];
+    };
+    SimLua s;
+    for (const Case& c :
+         {Case{"1, 0, 2", {0, 0x3e6b445b, 0, 0x3f7926d9}},
+          Case{"1, 0, -2", {0, 0x3f7926d9, 0, 0x3e6b445b}},
+          Case{"1, 1, 1", {0xbe8f4841, 0x3ebabaa3, 0x3ded65d6, 0x3f6166e4}},
+          Case{"-1, -1, 0", {0x3e8a8bd4, 0xbf273d75, 0x3e8a8bd4, 0x3f273d74}},
+          Case{"0, -1, -1", {0, 0x3f6c835e, 0xbec3ef14, 0}},
+          Case{"-3, 0.5, -1", {0xbd3b97a4, 0xbf4f0a3a, 0xbd82229f, 0x3f1539d8}},
+          Case{"0.2, -4, -0.1", {0x3eb8f270, 0x3f1e3922, 0xbf15a012, 0x3ec3931b}},
+          Case{"-0.809017003, 0, 0.587785006", {0x80000000, 0xbee87174, 0, 0x3f641900}},
+          Case{"0, 5, 0", {0xbf3504f3, 0, 0, 0x3f3504f3}},
+          Case{"0, -2, 0", {0x3f3504f3, 0, 0, 0x3f3504f3}},
+          Case{"0, 0, 0", {0, 0, 0, 0x3f800000}}}) {
+        const auto q = s.quat(std::string("OrientFromDir(Vector(") + c.dir + "))");
+        INFO("OrientFromDir " << c.dir);
+        for (size_t k = 0; k < 4; ++k) {
+            CHECK(std::bit_cast<osc::u32>(static_cast<osc::f32>(q[k])) == c.want[k]);
+        }
+    }
+}
+
 TEST_CASE("CreatePropHPR takes its heading, pitch and roll in degrees", "[quaternion]") {
     SimLua s;
     const auto orientation = [&](const std::string& hpr) {
