@@ -2852,7 +2852,6 @@ static int l_SetFocusArmy(lua_State* L) {
 // ====================================================================
 
 /// GetUnitCommandData(units) → availableOrders, availableToggles, buildableCategories
-/// Returns three tables based on the intersection of command caps across all units.
 /// A unit blueprint's Economy.BuildableCategory strings ("BUILTBYCOMMANDER
 /// UEF", ...), read from the blueprint store.
 static std::vector<std::string> buildable_category_strings(lua_State* L,
@@ -2970,39 +2969,8 @@ static int l_GetUnitCommandData(lua_State* L) {
 
     if (!sim || !lua_istable(L, 1)) return 3;
 
-    static const char* all_caps[] = {"RULEUCC_Move",
-                                     "RULEUCC_Attack",
-                                     "RULEUCC_Guard",
-                                     "RULEUCC_Patrol",
-                                     "RULEUCC_Stop",
-                                     "RULEUCC_RetaliateToggle",
-                                     "RULEUCC_Repair",
-                                     "RULEUCC_Capture",
-                                     "RULEUCC_Reclaim",
-                                     "RULEUCC_Overcharge",
-                                     "RULEUCC_Transport",
-                                     "RULEUCC_Ferry",
-                                     "RULEUCC_Sacrifice",
-                                     "RULEUCC_Nuke",
-                                     "RULEUCC_Tactical",
-                                     "RULEUCC_Teleport",
-                                     "RULEUCC_Dive",
-                                     "RULEUCC_Pause",
-                                     "RULEUCC_Dock",
-                                     "RULEUCC_SiloBuildNuke",
-                                     "RULEUCC_SiloBuildTactical",
-                                     "RULEUCC_Script",
-                                     nullptr};
-    // General.ToggleCaps: orders.lua's script buttons
-    static const char* unit_toggles[] = {"RULEUTC_ShieldToggle",     "RULEUTC_WeaponToggle",
-                                         "RULEUTC_JammingToggle",    "RULEUTC_IntelToggle",
-                                         "RULEUTC_ProductionToggle", "RULEUTC_StealthToggle",
-                                         "RULEUTC_GenericToggle",    "RULEUTC_SpecialToggle",
-                                         "RULEUTC_CloakToggle",      nullptr};
-    std::unordered_set<std::string> common_toggles;
-
-    bool first_unit = true;
-    std::unordered_set<std::string> common_caps;
+    u32 orders = 0;
+    u32 toggles = 0;
     std::vector<UnitBuildable> buildable;
     std::map<i32, sim::CategoryExpr> army_restrictions;
 
@@ -3034,31 +3002,12 @@ static int l_GetUnitCommandData(lua_State* L) {
             {buildable_category_strings(L, upgrade ? upgrade->blueprint_id : unit->blueprint_id()),
              std::move(restriction)});
 
-        if (first_unit) {
-            for (const char** cap = all_caps; *cap; ++cap) {
-                if (unit->has_command_cap(*cap)) {
-                    common_caps.insert(*cap);
-                }
+        for (size_t cap = 0; cap < sim::kCommandCapCount; ++cap) {
+            if (unit->has_command_cap(static_cast<sim::CommandCap>(cap))) {
+                orders |= u32{1} << cap;
             }
-            for (const char** cap = unit_toggles; *cap; ++cap) {
-                if (unit->has_toggle_cap(*cap)) {
-                    common_toggles.insert(*cap);
-                }
-            }
-            first_unit = false;
-        } else {
-            // Intersect: remove caps the current unit doesn't have
-            auto it = common_caps.begin();
-            while (it != common_caps.end()) {
-                if (!unit->has_command_cap(*it)) {
-                    it = common_caps.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-            std::erase_if(common_toggles,
-                          [&](const std::string& cap) { return !unit->has_toggle_cap(cap); });
         }
+        toggles |= unit->toggle_cap_bits();
         lua_pop(L, 1); // unit table
     }
 
@@ -3067,27 +3016,21 @@ static int l_GetUnitCommandData(lua_State* L) {
     int orders_tbl   = lua_gettop(L) - 2;
     int toggles_tbl  = lua_gettop(L) - 1;
 
-    // Fill orders table
+    // Moho's cfunc_GetUnitCommandDataL: the caps of any unit selected, in their bits' order, the
+    // orders stopping short of RULEUCC_Script
     int oidx = 1;
-    for (const auto& cap : common_caps) {
-        lua_pushstring(L, cap.c_str());
-        lua_rawseti(L, orders_tbl, oidx++);
-    }
-
-    // Toggle caps: these become toggle buttons in the UI
-    static const char* toggle_caps[] = {
-        "RULEUCC_Pause", "RULEUCC_RetaliateToggle", "RULEUCC_Dive", nullptr
-    };
-    int tidx = 1;
-    for (const char** tc = toggle_caps; *tc; ++tc) {
-        if (common_caps.count(*tc)) {
-            lua_pushstring(L, *tc);
-            lua_rawseti(L, toggles_tbl, tidx++);
+    for (size_t cap = 0; cap < static_cast<size_t>(sim::CommandCap::Script); ++cap) {
+        if ((orders & (u32{1} << cap)) != 0) {
+            const std::string_view name = sim::kCommandCapNames[cap];
+            lua_pushlstring(L, name.data(), name.size());
+            lua_rawseti(L, orders_tbl, oidx++);
         }
     }
-    for (const char** tc = unit_toggles; *tc; ++tc) {
-        if (common_toggles.count(*tc)) {
-            lua_pushstring(L, *tc);
+    int tidx = 1;
+    for (size_t cap = 0; cap < sim::kToggleCapCount; ++cap) {
+        if ((toggles & (u32{1} << cap)) != 0) {
+            const std::string_view name = sim::kToggleCapNames[cap];
+            lua_pushlstring(L, name.data(), name.size());
             lua_rawseti(L, toggles_tbl, tidx++);
         }
     }

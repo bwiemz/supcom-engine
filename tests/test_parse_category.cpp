@@ -348,3 +348,72 @@ TEST_CASE("Blueprints come in the order they were first registered", "[category]
     CategoryWorld backward;
     listed(backward, true);
 }
+
+TEST_CASE(
+    "GetUnitCommandData gives the orders and toggles of any unit selected in their bits' order",
+    "[category][ui]") {
+    osc::GameStateManager game;
+    game.transition_to(osc::GameState::LOADING, nullptr);
+    CategoryWorld w;
+    osc::ui::UIControlRegistry controls;
+    osc::lua::register_ui_bindings(w.state, controls);
+    w.sim.add_army("ARMY_1", "ARMY_1");
+    lua_State* L = w.state.raw();
+    lua_pushstring(L, "__osc_game_state_mgr");
+    lua_pushlightuserdata(L, &game);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+
+    const auto unit_of = [&](const char* name) {
+        lua_getglobal(L, name);
+        lua_pushstring(L, "_c_object");
+        lua_rawget(L, -2);
+        auto* unit = static_cast<osc::sim::Unit*>(lua_touserdata(L, -1));
+        lua_pop(L, 2);
+        return unit;
+    };
+    REQUIRE(w.state
+                .do_string("commander = CreateUnit('acu', 1, 10, 0, 10)\n"
+                           "tank = CreateUnit('tank', 1, 20, 0, 20)")
+                .ok());
+    auto* commander = unit_of("commander");
+    auto* tank = unit_of("tank");
+    REQUIRE(commander);
+    REQUIRE(tank);
+    for (const char* cap :
+         {"RULEUCC_SiloBuildTactical", "RULEUCC_Teleport", "RULEUCC_Tactical", "RULEUCC_Overcharge",
+          "RULEUCC_Script", "RULEUCC_Dive", "RULEUCC_Pause", "RULEUCC_Attack", "RULEUCC_Move"}) {
+        commander->add_command_cap(cap);
+    }
+    commander->add_toggle_cap("RULEUTC_StealthToggle");
+    commander->add_toggle_cap("RULEUTC_ShieldToggle");
+    for (const char* cap : {"RULEUCC_SpecialAction", "RULEUCC_CallTransport",
+                            "RULEUCC_RetaliateToggle", "RULEUCC_Move"}) {
+        tank->add_command_cap(cap);
+    }
+    tank->add_toggle_cap("RULEUTC_WeaponToggle");
+
+    REQUIRE(w.state
+                .do_string("local orders, toggles = GetUnitCommandData({commander})\n"
+                           "__orders = table.concat(orders, ' ')\n"
+                           "__toggles = table.concat(toggles, ' ')\n"
+                           "orders, toggles = GetUnitCommandData({commander, tank})\n"
+                           "__both_orders = table.concat(orders, ' ')\n"
+                           "__both_toggles = table.concat(toggles, ' ')")
+                .ok());
+    const auto global = [&](const char* name) {
+        lua_getglobal(L, name);
+        std::string out = lua_tostring(L, -1);
+        lua_pop(L, 1);
+        return out;
+    };
+    CHECK(global("__orders") ==
+          "RULEUCC_Move RULEUCC_Attack RULEUCC_Tactical RULEUCC_Teleport RULEUCC_SiloBuildTactical "
+          "RULEUCC_Pause RULEUCC_Overcharge RULEUCC_Dive");
+    CHECK(global("__toggles") == "RULEUTC_ShieldToggle RULEUTC_StealthToggle");
+    CHECK(global("__both_orders") ==
+          "RULEUCC_Move RULEUCC_Attack RULEUCC_RetaliateToggle RULEUCC_CallTransport "
+          "RULEUCC_Tactical RULEUCC_Teleport RULEUCC_SiloBuildTactical RULEUCC_Pause "
+          "RULEUCC_Overcharge RULEUCC_Dive RULEUCC_SpecialAction");
+    CHECK(global("__both_toggles") ==
+          "RULEUTC_ShieldToggle RULEUTC_WeaponToggle RULEUTC_StealthToggle");
+}
