@@ -21,6 +21,7 @@
 #include "lua/command_line_mods.hpp"
 #include "lua/init_loader.hpp"
 #include "lua/lua_state.hpp"
+#include "lua/network_saves.hpp"
 #include "lua/scenario_loader.hpp"
 #include "lua/sim_sync.hpp"
 #include "lua/special_files.hpp"
@@ -507,8 +508,7 @@ private:
     std::string network_profile;
     std::mutex network_saves_mutex;
     std::vector<std::pair<std::string, bool>> network_save_notices; ///< name, worked
-    u32 remote_saves_written_ = 0;
-    u32 last_remote_save_tick_ = 0;
+    lua::NetworkSaves network_saves;                                ///< which files they may take
 
     /// FA's LastGame: the game just left, as recorded, in the current
     /// profile's replays -- when a new game starts, on the way back to the

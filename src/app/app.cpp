@@ -246,29 +246,19 @@ void App::save_network_game(sim::SimState& sim, const std::string& name) {
     const auto& mp = lua::mp_net_state();
     const bool local_request = !mp.active() || sim.last_save_request_source() == mp.local_source;
     bool worked = false;
-    static constexpr u32 kMaxRemoteSavesPerSession = 8;
-    static constexpr u32 kMinRemoteSaveIntervalTicks = 100;
-    std::error_code ec;
     if (path.empty() || !special_files) {
         spdlog::warn("Network game: not saved as '{}' (not a plain name, or no saves folder)",
                      name);
-    } else if (!local_request && fs::exists(path, ec)) {
-        spdlog::warn("Network game: refusing remote save '{}' (would overwrite existing file)",
-                     name);
-    } else if (!local_request &&
-               (remote_saves_written_ >= kMaxRemoteSavesPerSession ||
-                (remote_saves_written_ > 0 &&
-                 sim.tick_count() < last_remote_save_tick_ + kMinRemoteSaveIntervalTicks))) {
-        spdlog::warn("Network game: refusing remote save '{}' (rate limit exceeded)", name);
+    } else if (const std::string why =
+                   network_saves.make_way(path, local_request, sim.tick_count());
+               !why.empty()) {
+        spdlog::warn("Network game: not saved as '{}': {}", name, why);
     } else {
         sim::SavedGame save = sim::save_game(sim, name);
         (void)special_files->sign_snapshot(save);
         worked = lua::write_saved_game(save, path);
         if (worked) {
-            if (!local_request) {
-                ++remote_saves_written_;
-                last_remote_save_tick_ = sim.tick_count();
-            }
+            network_saves.wrote(path, local_request, sim.tick_count());
             spdlog::info("Network game saved as '{}' at tick {}: {}", name, save.beat,
                          path.string());
         }

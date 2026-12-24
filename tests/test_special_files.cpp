@@ -5,6 +5,7 @@
 
 #include "core/game_state.hpp"
 #include "lua/lua_state.hpp"
+#include "lua/network_saves.hpp"
 #include "lua/special_files.hpp"
 #include "sim/build_info.hpp"
 #include "sim/lua_bytes.hpp"
@@ -19,6 +20,7 @@ extern "C" {
 
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <random>
 #include <string>
 
@@ -349,4 +351,65 @@ TEST_CASE("InternalSaveGame raises with no session", "[specialfiles][savegame]")
                                 "assert(result.errmsg == 'Games are saved only in the savegames "
                                 "folder.', result.errmsg)\n";
     CHECK(run(lua, outside.c_str()).empty());
+}
+
+TEST_CASE("Other players' saves replace only this game's own (OE-128)",
+          "[specialfiles][savegame]") {
+    TempDir dir;
+    const fs::path folder = dir.path;
+    const auto write = [](const fs::path& path, const std::string& text) {
+        std::ofstream(path, std::ios::binary) << text;
+    };
+    const auto read = [](const fs::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    const fs::path evening = folder / "evening.save";
+    osc::lua::NetworkSaves saves;
+    saves.begin_game({});
+    // A save as `path`, which another player asked for on `tick`
+    const auto remote = [&](const fs::path& path, osc::u32 tick) {
+        const std::string why = saves.make_way(path, false, tick);
+        if (why.empty()) {
+            write(path, "tick " + std::to_string(tick));
+            saves.wrote(path, false, tick);
+        }
+        return why.empty();
+    };
+
+    // Last week's game has the name: it is kept under another
+    write(evening, "last week's");
+    write(folder / "evening (1).save", "older still");
+    REQUIRE(remote(evening, 500));
+    CHECK(read(evening) == "tick 500");
+    CHECK(read(folder / "evening (1).save") == "older still");
+    CHECK(read(folder / "evening (2).save") == "last week's");
+
+    // This game's own is replaced, as often as the players save
+    CHECK_FALSE(remote(evening, 599)); // not at every moment
+    CHECK(read(evening) == "tick 500");
+    for (osc::u32 tick = 600; tick <= 3000; tick += 100) CHECK(remote(evening, tick));
+    CHECK(read(evening) == "tick 3000");
+    CHECK_FALSE(fs::exists(folder / "evening (3).save"));
+
+    // So many files, and no more
+    osc::u32 tick = 3000;
+    for (size_t n = 1; n < osc::lua::NetworkSaves::kMaxRemoteFiles; ++n)
+        CHECK(remote(folder / ("save" + std::to_string(n) + ".save"), tick += 100));
+    CHECK_FALSE(remote(folder / "one more.save", tick += 100));
+    CHECK(remote(evening, tick += 100));
+
+    // This player's own requests go where they say
+    const fs::path mine = folder / "mine.save";
+    write(mine, "mine");
+    CHECK(saves.make_way(mine, true, tick).empty());
+    CHECK(read(mine) == "mine");
+
+    // The next game: it may replace the save it resumed, from its first tick
+    saves.begin_game(evening);
+    REQUIRE(remote(evening, 10));
+    CHECK(read(evening) == "tick 10");
+    CHECK_FALSE(fs::exists(folder / "evening (3).save"));
+    REQUIRE(remote(mine, 200)); // not this game's
+    CHECK(read(folder / "mine (1).save") == "mine");
 }
