@@ -1,5 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include "lua/engine_bindings.hpp"
+#include "lua/lua_state.hpp"
 #include "vfs/directory_mount.hpp"
 #include "vfs/path_utils.hpp"
 #include "vfs/virtual_file_system.hpp"
@@ -14,6 +16,10 @@
 #include <random>
 #include <string>
 #include <vector>
+
+extern "C" {
+#include <lua.h>
+}
 
 using namespace osc::vfs;
 namespace fs = std::filesystem;
@@ -44,6 +50,25 @@ void write_file(const fs::path& p, const std::string& contents) {
 
 std::string to_string(const std::vector<char>& v) {
     return {v.begin(), v.end()};
+}
+
+void write_zip(const fs::path& archive, const std::string& name, const std::string& body) {
+    zipFile zip = zipOpen64(archive.string().c_str(), 0);
+    REQUIRE(zip);
+    zip_fileinfo info{};
+    REQUIRE(zipOpenNewFileInZip64(zip, name.c_str(), &info, nullptr, 0, nullptr, 0, nullptr,
+                                  Z_DEFLATED, Z_DEFAULT_COMPRESSION, 0) == ZIP_OK);
+    REQUIRE(zipWriteInFileInZip(zip, body.data(), static_cast<unsigned>(body.size())) == ZIP_OK);
+    REQUIRE(zipCloseFileInZip(zip) == ZIP_OK);
+    REQUIRE(zipClose(zip, nullptr) == ZIP_OK);
+}
+
+std::string global_string(lua_State* L, const char* name) {
+    lua_getglobal(L, name);
+    const char* s = lua_tostring(L, -1);
+    std::string out = s ? s : "";
+    lua_pop(L, 1);
+    return out;
 }
 
 } // namespace
@@ -265,4 +290,213 @@ TEST_CASE("ZipMount reads a file without searching the archive", "[vfs][zip]") {
     CHECK(std::string(data->begin(), data->end()) == "contents of " + std::to_string(kept));
     // The broken entries are what the mount sees
     CHECK_FALSE(mount.read_file("/textures/ui/file" + std::to_string(kept + 1) + ".dds"));
+}
+
+TEST_CASE("A path not from the root names no file", "[vfs][paths]") {
+    TempDir tmp;
+    write_file(tmp.path / "game" / "lua" / "a.lua", "a");
+    write_zip(tmp.path / "lua.scd", "lua/b.lua", "b");
+
+    VirtualFileSystem vfs;
+    vfs.mount("/", std::make_unique<ZipMount>(tmp.path / "lua.scd"));
+    vfs.mount("/", std::make_unique<DirectoryMount>(tmp.path / "game"));
+    for (const char* path : {"lua/a.lua", "lua/b.lua", "\\lua\\a.lua", "\\lua\\b.lua", "", "."}) {
+        INFO(path);
+        CHECK_FALSE(vfs.file_exists(path));
+        CHECK_FALSE(vfs.read_file(path).has_value());
+        CHECK_FALSE(vfs.get_file_info(path).has_value());
+    }
+    CHECK(vfs.find_files("lua", "*").empty());
+    CHECK(vfs.find_files("\\lua", "*").empty());
+    std::vector<std::string> all = vfs.find_files("", "*.lua");
+    std::sort(all.begin(), all.end());
+    CHECK(all == std::vector<std::string>{"/lua/a.lua", "/lua/b.lua"});
+}
+
+TEST_CASE("An archive answers only its entries' names as written", "[vfs][zip]") {
+    TempDir tmp;
+    write_zip(tmp.path / "lua.scd", "Lua/System/Import.lua", "import");
+
+    VirtualFileSystem vfs;
+    vfs.mount("/", std::make_unique<ZipMount>(tmp.path / "lua.scd"));
+    for (const char* path :
+         {"/lua/system/import.lua", "/LUA/System/Import.lua", "/lua\\system\\import.lua"}) {
+        INFO(path);
+        const auto data = vfs.read_file(path);
+        REQUIRE(data.has_value());
+        CHECK(to_string(*data) == "import");
+    }
+    for (const char* path :
+         {"/lua/system/../system/import.lua", "/lua/x/../system/import.lua",
+          "/lua/./system/import.lua", "/./lua/system/import.lua", "//lua/system/import.lua",
+          "/lua//system/import.lua", "/lua/system/import.lua/", "/lua/system/import.lua.",
+          "/lua/system/import.lua ", "/lua./system/import.lua", "/lua/system/import.lua/.",
+          "/lua/system", "/lua/system/"}) {
+        INFO(path);
+        CHECK_FALSE(vfs.file_exists(path));
+        CHECK_FALSE(vfs.read_file(path).has_value());
+        CHECK_FALSE(vfs.get_file_info(path).has_value());
+    }
+
+    const std::vector<std::string> import{"/lua/system/import.lua"};
+    CHECK(vfs.find_files("/lua/system", "import.lua") == import);
+    CHECK(vfs.find_files("/LUA/System/", "import.lua") == import);
+    for (const char* dir : {"/lua/system/.", "/lua//system", "/lua\\system", "/lua/x/../system"}) {
+        INFO(dir);
+        CHECK(vfs.find_files(dir, "*").empty());
+    }
+}
+
+TEST_CASE("A folder answers a path as Windows resolves it, inside the folder", "[vfs][paths]") {
+    TempDir tmp;
+    write_file(tmp.path / "game" / "rpvfs" / "a.lua", "a");
+    write_file(tmp.path / "game" / "rpvfs" / "sub" / "b.lua", "b");
+    write_file(tmp.path / "secret.lua", "outside");
+
+    VirtualFileSystem vfs;
+    vfs.mount("/", std::make_unique<DirectoryMount>(tmp.path / "game"));
+    for (const char* path : {"/rpvfs/sub/../a.lua", "/rpvfs/nope/../a.lua", "/rpvfs/./a.lua",
+                             "/./rpvfs/a.lua", "//rpvfs/a.lua", "/rpvfs//a.lua", "/rpvfs\\a.lua",
+                             "/RPVFS/A.LUA", "/rpvfs/a.lua.", "/rpvfs/a.lua ", "/rpvfs/a.lua. .",
+                             "/rpvfs/a.lua..", "/rpvfs./a.lua", "/rpvfs/a.lua/."}) {
+        INFO(path);
+        const auto data = vfs.read_file(path);
+        REQUIRE(data.has_value());
+        CHECK(to_string(*data) == "a");
+        const auto info = vfs.get_file_info(path);
+        REQUIRE(info.has_value());
+        CHECK_FALSE(info->is_folder);
+        CHECK(vfs.disk_path(path) == tmp.path / "game" / "rpvfs" / "a.lua");
+    }
+    CHECK(vfs.file_exists("/rpvfs/sub./b.lua"));
+    for (const char* path :
+         {"/rpvfs/a.lua/", "/rpvfs/a.lua/./", "/rpvfs../a.lua", "/rpvfs /a.lua",
+          "/rpvfs/sub../b.lua", "/rpvfs/.../a.lua", "/../secret.lua", "/rpvfs/../../secret.lua"}) {
+        INFO(path);
+        CHECK_FALSE(vfs.file_exists(path));
+        CHECK_FALSE(vfs.read_file(path).has_value());
+        CHECK_FALSE(vfs.get_file_info(path).has_value());
+        CHECK_FALSE(vfs.disk_path(path).has_value());
+    }
+    for (const char* path : {"/rpvfs/", "/rpvfs/.", "/rpvfs/sub/..", "/rpvfs/a.lua/..", "/rpvfs.",
+                             "/rpvfs/ ", "/rpvfs/sub/./", "/rpvfs/sub/../"}) {
+        INFO(path);
+        const auto info = vfs.get_file_info(path);
+        REQUIRE(info.has_value());
+        CHECK(info->is_folder);
+        CHECK(vfs.file_exists(path));
+        CHECK_FALSE(vfs.read_file(path).has_value());
+    }
+
+    CHECK(vfs.find_files("/rpvfs/sub/..", "*.lua") ==
+          std::vector<std::string>{"/rpvfs/sub/../a.lua", "/rpvfs/sub/../sub/b.lua"});
+    CHECK(vfs.find_files("/rpvfs.", "*.lua") ==
+          std::vector<std::string>{"/rpvfs./a.lua", "/rpvfs./sub/b.lua"});
+    CHECK(vfs.find_files("/rpvfs\\sub", "*.lua") == std::vector<std::string>{"/rpvfs\\sub/b.lua"});
+    CHECK(vfs.find_files("/rpvfs/", "*.LUA") ==
+          std::vector<std::string>{"/rpvfs/a.lua", "/rpvfs/sub/b.lua"});
+    CHECK(vfs.find_files("/rpvfs/a.lua", "*").empty());
+    CHECK(vfs.find_files("/..", "*.lua").empty());
+}
+
+TEST_CASE("A mount answers the paths below its mount point and a '/'", "[vfs][paths]") {
+    TempDir tmp;
+    write_file(tmp.path / "runner" / "run.sh", "run");
+    write_file(tmp.path / "runner" / "x" / "y.sh", "y");
+    write_file(tmp.path / "init.lua", "outside");
+    write_file(tmp.path / "hook" / "a.lua", "a");
+
+    VirtualFileSystem vfs;
+    vfs.mount("/rpm", std::make_unique<DirectoryMount>(tmp.path / "runner"));
+    vfs.mount("/", std::make_unique<DirectoryMount>(tmp.path / "hook"));
+    for (const char* path :
+         {"/rpm/run.sh", "/RPM/Run.sh", "/rpm/./run.sh", "/rpm//run.sh", "/rpm/x/../run.sh"}) {
+        INFO(path);
+        const auto data = vfs.read_file(path);
+        REQUIRE(data.has_value());
+        CHECK(to_string(*data) == "run");
+    }
+    for (const char* path : {"/rpm", "/rpm\\run.sh", "//rpm/run.sh", "/./rpm/run.sh",
+                             "/x/../rpm/run.sh", "/rpm/../init.lua", "/rpm/../hook/a.lua"}) {
+        INFO(path);
+        CHECK_FALSE(vfs.file_exists(path));
+        CHECK_FALSE(vfs.get_file_info(path).has_value());
+    }
+    for (const char* path : {"/rpm/", "/rpm/."}) {
+        INFO(path);
+        const auto info = vfs.get_file_info(path);
+        REQUIRE(info.has_value());
+        CHECK(info->is_folder);
+    }
+
+    CHECK(vfs.find_files("/rpm", "*.sh") == std::vector<std::string>{"/rpm/run.sh", "/rpm/x/y.sh"});
+    CHECK(vfs.find_files("/rpm/.", "run.sh") == std::vector<std::string>{"/rpm/./run.sh"});
+    CHECK(vfs.find_files("/", "run.sh") == std::vector<std::string>{"/rpm/run.sh"});
+    CHECK(vfs.find_files("/r", "run.sh").empty());
+    CHECK(vfs.find_files("/rpm/..", "init.lua").empty());
+}
+
+TEST_CASE("collapse_path collapses a path as Moho's FILE_CollapsePath", "[vfs][paths]") {
+    struct Case {
+        const char* path;
+        const char* collapsed;
+        bool success;
+    };
+    for (const Case& c : {Case{"/../x", "/x", true},
+                          Case{"../x", "../x", false},
+                          Case{"/a/../../x", "/x", true},
+                          Case{"a/../../x", "../x", false},
+                          Case{"a\\..\\..\\B", "../B", false},
+                          Case{"..", "..", false},
+                          Case{"/A/./B", "/A/B", true},
+                          Case{"A/B/../C", "A/C", true},
+                          Case{"/a/", "/a", true},
+                          Case{"/a/..", "/", true},
+                          Case{"/a/./", "/a", true},
+                          Case{"a/", "a", true},
+                          Case{"\\a\\b", "/a/b", true},
+                          Case{"//a//b", "//a/b", true},
+                          Case{"//srv/a/../b", "//srv/b", true},
+                          Case{"//", "//", true},
+                          Case{"/..", "/", true},
+                          Case{"/.", "/", true},
+                          Case{".", "", true},
+                          Case{"/", "/", true},
+                          Case{"c:/a/../b", "c:/b", true},
+                          Case{"c:/../b", "c:/b", true},
+                          Case{"c:x/../y", "c:/y", true},
+                          Case{"C:", "C:/", true}}) {
+        INFO(c.path);
+        bool success = !c.success;
+        CHECK(collapse_path(c.path, success) == c.collapsed);
+        CHECK(success == c.success);
+    }
+}
+
+TEST_CASE("FileCollapsePath gives the path and whether it stayed below its start", "[vfs][lua]") {
+    osc::lua::LuaState state;
+    osc::lua::register_blueprint_bindings(state);
+    lua_State* L = state.raw();
+    REQUIRE(state.do_string("p, ok = FileCollapsePath('/Maps/X/../Y.lua')").ok());
+    CHECK(global_string(L, "p") == "/Maps/Y.lua");
+    lua_getglobal(L, "ok");
+    CHECK(lua_toboolean(L, -1) == 1);
+    lua_pop(L, 1);
+    REQUIRE(state.do_string("p, ok = FileCollapsePath('a/../../x')").ok());
+    CHECK(global_string(L, "p") == "../x");
+    lua_getglobal(L, "ok");
+    CHECK(lua_isboolean(L, -1));
+    CHECK(lua_toboolean(L, -1) == 0);
+    lua_pop(L, 1);
+
+    REQUIRE(state.do_string("empty, empty_error = pcall(FileCollapsePath, '')").ok());
+    CHECK(global_string(L, "empty_error").find("Moho::FILE_CollapsePath: Null argument.") !=
+          std::string::npos);
+    REQUIRE(state.do_string("two, two_error = pcall(FileCollapsePath, '/a', '/b')").ok());
+    CHECK(global_string(L, "two_error").find("expected 1 args, but got 2") != std::string::npos);
+    for (const char* flag : {"empty", "two"}) {
+        lua_getglobal(L, flag);
+        CHECK(lua_toboolean(L, -1) == 0);
+        lua_pop(L, 1);
+    }
 }

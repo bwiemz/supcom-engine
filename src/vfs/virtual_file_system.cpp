@@ -1,6 +1,7 @@
 #include "vfs/virtual_file_system.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <iterator>
 #include <set>
 #include <spdlog/spdlog.h>
@@ -8,89 +9,76 @@
 
 namespace osc::vfs {
 
-std::string VirtualFileSystem::normalize(std::string_view path) {
-    std::string result(path);
+namespace {
 
-    // Forward slashes
-    std::replace(result.begin(), result.end(), '\\', '/');
-
-    // Lowercase
-    std::transform(result.begin(), result.end(), result.begin(),
-                   [](unsigned char c) { return std::tolower(c); });
-
-    // Collapse // into /
-    std::string collapsed;
-    collapsed.reserve(result.size());
-    for (size_t i = 0; i < result.size(); i++) {
-        if (result[i] == '/' && !collapsed.empty() && collapsed.back() == '/') {
-            continue;
-        }
-        collapsed += result[i];
-    }
-    result = collapsed;
-
-    // Collapse /./
-    while (true) {
-        auto pos = result.find("/./");
-        if (pos == std::string::npos) break;
-        result.erase(pos, 2);
-    }
-
-    // Collapse /../
-    while (true) {
-        auto pos = result.find("/../");
-        if (pos == std::string::npos) break;
-        if (pos == 0) {
-            result.erase(0, 3);
-            continue;
-        }
-        auto parent = result.rfind('/', pos - 1);
-        if (parent == std::string::npos) {
-            result.erase(0, pos + 4);
-        } else {
-            result.erase(parent, pos - parent + 3);
-        }
-    }
-
-    // Ensure leading slash
-    if (result.empty() || result[0] != '/') {
-        result = "/" + result;
-    }
-
-    // Remove trailing slash (unless it's just "/")
-    if (result.size() > 1 && result.back() == '/') {
-        result.pop_back();
-    }
-
-    return result;
+std::string lowercase(std::string_view path) {
+    std::string out(path);
+    std::transform(out.begin(), out.end(), out.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return out;
 }
 
-bool VirtualFileSystem::mounted_below(std::string_view mountpoint, std::string_view directory) {
-    if (directory == "/") return mountpoint != "/";
-    return mountpoint.size() > directory.size() &&
-           mountpoint.compare(0, directory.size(), directory) == 0 &&
-           mountpoint[directory.size()] == '/';
+/// A path every mount answers as written; only a folder resolves the others.
+bool plain(std::string_view path) {
+    if (path.empty() || path[0] != '/' || path.find('\\') != std::string_view::npos) {
+        return false;
+    }
+    if (path == "/") {
+        return true;
+    }
+    std::string_view rest = path.substr(1);
+    while (true) {
+        const size_t slash = rest.find('/');
+        const std::string_view name = rest.substr(0, slash);
+        if (name.empty() || name == "." || name == "..") {
+            return false;
+        }
+        if (slash == std::string_view::npos) {
+            return name.back() != '.' && name.back() != ' ';
+        }
+        rest = rest.substr(slash + 1);
+    }
+}
+
+} // namespace
+
+std::string VirtualFileSystem::normalize(std::string_view path) {
+    std::string lowered = lowercase(path);
+    std::replace(lowered.begin(), lowered.end(), '\\', '/');
+
+    std::string result;
+    std::string_view rest(lowered);
+    while (!rest.empty()) {
+        const size_t slash = rest.find('/');
+        const std::string_view part = rest.substr(0, slash);
+        rest = slash == std::string_view::npos ? std::string_view() : rest.substr(slash + 1);
+        if (part == "..") {
+            if (!result.empty()) {
+                result.erase(result.rfind('/'));
+            }
+        } else if (!part.empty() && part != ".") {
+            result += '/';
+            result += part;
+        }
+    }
+    if (result.empty()) {
+        result = "/";
+    }
+    return result;
 }
 
 std::optional<std::string> VirtualFileSystem::strip_mountpoint(
     std::string_view path, std::string_view mountpoint) {
-    // Root mount matches everything
     if (mountpoint == "/") {
-        return std::string(path);
-    }
-
-    // Check if path starts with mountpoint
-    if (path.size() >= mountpoint.size() &&
-        path.compare(0, mountpoint.size(), mountpoint) == 0) {
-        // The character after mountpoint must be '/' or end of string
-        if (path.size() == mountpoint.size()) {
-            return std::string("/");
+        if (path.starts_with('/')) {
+            return std::string(path);
         }
-        if (path[mountpoint.size()] == '/') {
-            return std::string(path.substr(mountpoint.size()));
-        }
+        return std::nullopt;
     }
-
+    if (path.size() > mountpoint.size() && path.starts_with(mountpoint) &&
+        path[mountpoint.size()] == '/') {
+        return std::string(path.substr(mountpoint.size()));
+    }
     return std::nullopt;
 }
 
@@ -141,8 +129,11 @@ void VirtualFileSystem::drop_listings() {
 
 bool VirtualFileSystem::listed_file_exists(std::string_view directory,
                                            std::string_view path) const {
-    std::string dir = normalize(directory);
-    const std::string file = normalize(path);
+    const std::string file = lowercase(path);
+    if (!plain(file)) {
+        return file_exists(file);
+    }
+    std::string dir = lowercase(directory);
     const std::lock_guard lock(listings_->mutex);
     auto it = listings_->files.find(dir);
     if (it == listings_->files.end()) {
@@ -157,7 +148,7 @@ bool VirtualFileSystem::listed_file_exists(std::string_view directory,
 
 std::optional<std::vector<char>> VirtualFileSystem::read_file(
     std::string_view path) const {
-    auto norm = normalize(path);
+    const std::string norm = lowercase(path);
     const auto list = mounts();
 
     // Search mounts in order (first-mounted-wins) — FAF mounts patches
@@ -174,7 +165,7 @@ std::optional<std::vector<char>> VirtualFileSystem::read_file(
 }
 
 bool VirtualFileSystem::file_exists(std::string_view path) const {
-    auto norm = normalize(path);
+    const std::string norm = lowercase(path);
     const auto list = mounts();
 
     for (const auto& entry : *list) {
@@ -189,30 +180,33 @@ bool VirtualFileSystem::file_exists(std::string_view path) const {
 
 std::vector<std::string> VirtualFileSystem::find_files(
     std::string_view directory, std::string_view pattern) const {
-    auto norm_dir = normalize(directory);
+    std::string dir = lowercase(directory);
+    if (dir.empty() || dir.back() != '/') {
+        dir += '/';
+    }
     const auto list = mounts();
     std::set<std::string> seen;
     std::vector<std::string> results;
 
     // Search all mounts; first-mounted entries take priority for dedup
     for (const auto& entry : *list) {
-        auto remainder = strip_mountpoint(norm_dir, entry.mountpoint);
-        // A mount below the directory is in it whole: retail's init file
-        // mounts each of the player's mods and maps at /mods/<name> and
-        // /maps/<name>, which DiskFindFiles('/mods', ...) must find.
-        if (!remainder && mounted_below(entry.mountpoint, norm_dir)) remainder = "/";
-        if (!remainder) continue;
+        const std::string mountpoint =
+            entry.mountpoint == "/" ? entry.mountpoint : entry.mountpoint + '/';
+        std::string remainder;
+        if (dir.starts_with(mountpoint)) {
+            remainder = dir.substr(mountpoint.size() - 1);
+        } else if (mountpoint.starts_with(dir)) {
+            // A mount below the directory is in it whole: retail's init file
+            // mounts each of the player's mods and maps at /mods/<name> and
+            // /maps/<name>, which DiskFindFiles('/mods', ...) must find.
+            remainder = "/";
+        } else {
+            continue;
+        }
 
-        auto found = entry.source->find_files(*remainder, pattern);
+        auto found = entry.source->find_files(remainder, pattern);
         for (auto& f : found) {
-            // Reconstruct the full virtual path
-            std::string full_path;
-            if (entry.mountpoint == "/") {
-                full_path = f;
-            } else {
-                full_path = normalize(entry.mountpoint + f);
-            }
-
+            std::string full_path = entry.mountpoint == "/" ? std::move(f) : entry.mountpoint + f;
             if (!seen.contains(full_path)) {
                 seen.insert(full_path);
                 results.push_back(std::move(full_path));
@@ -225,7 +219,7 @@ std::vector<std::string> VirtualFileSystem::find_files(
 
 std::optional<FileInfo> VirtualFileSystem::get_file_info(
     std::string_view path) const {
-    auto norm = normalize(path);
+    const std::string norm = lowercase(path);
     const auto list = mounts();
 
     for (const auto& entry : *list) {
@@ -240,7 +234,7 @@ std::optional<FileInfo> VirtualFileSystem::get_file_info(
 }
 
 std::optional<std::filesystem::path> VirtualFileSystem::disk_path(std::string_view path) const {
-    auto norm = normalize(path);
+    const std::string norm = lowercase(path);
     const auto list = mounts();
 
     for (const auto& entry : *list) {

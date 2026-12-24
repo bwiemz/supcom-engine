@@ -147,7 +147,10 @@ std::vector<std::string> ZipMount::find_files(
     std::string_view directory, std::string_view pattern) const {
     std::vector<std::string> results;
 
-    std::string dir_key = normalize_key(directory);
+    // Moho's EnumerateFiles takes no '\\' here for a '/'.
+    std::string dir_key(directory.starts_with('/') ? directory.substr(1) : directory);
+    std::transform(dir_key.begin(), dir_key.end(), dir_key.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (!dir_key.empty() && dir_key.back() != '/') {
         dir_key += '/';
     }

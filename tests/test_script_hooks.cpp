@@ -5,7 +5,12 @@
 #include "lua/lua_state.hpp"
 #include "lua/script_loader.hpp"
 #include "support/memory_mount.hpp"
+#include "support/temp_path.hpp"
+#include "vfs/directory_mount.hpp"
 #include "vfs/virtual_file_system.hpp"
+#include "vfs/zip_mount.hpp"
+
+#include <minizip/zip.h>
 
 #include <filesystem>
 #include <fstream>
@@ -203,6 +208,45 @@ TEST_CASE("without __active_mods, or with one that isn't a list, only the init h
     REQUIRE(state.do_string("__active_mods = '/mods/a'").ok());
     REQUIRE(run_vfs_script(state.raw(), "/lua/o.lua").ok());
     CHECK(global_string(state.raw(), "order") == "base,schook");
+}
+
+TEST_CASE("a script's hook is the file its hook folder and path name as written", "[lua][hooks]") {
+    const osc::test::TempDir tmp("osc_hook_spelling");
+    const fs::path game = tmp.path() / "game";
+    fs::create_directories(game / "lua");
+    fs::create_directories(game / "rphook" / "lua");
+    std::ofstream(game / "lua" / "a.lua") << "x = 1";
+    std::ofstream(game / "rphook" / "lua" / "a.lua") << "x = x + 100";
+    const fs::path archive = tmp.path() / "schook.scd";
+    {
+        zipFile zip = zipOpen64(archive.string().c_str(), 0);
+        REQUIRE(zip);
+        zip_fileinfo info{};
+        const std::string body = "x = x + 10";
+        REQUIRE(zipOpenNewFileInZip64(zip, "schook/lua/a.lua", &info, nullptr, 0, nullptr, 0,
+                                      nullptr, Z_DEFLATED, Z_DEFAULT_COMPRESSION, 0) == ZIP_OK);
+        REQUIRE(zipWriteInFileInZip(zip, body.data(), static_cast<unsigned>(body.size())) ==
+                ZIP_OK);
+        REQUIRE(zipCloseFileInZip(zip) == ZIP_OK);
+        REQUIRE(zipClose(zip, nullptr) == ZIP_OK);
+    }
+    osc::vfs::VirtualFileSystem vfs;
+    vfs.mount("/", std::make_unique<osc::vfs::ZipMount>(archive));
+    vfs.mount("/", std::make_unique<osc::vfs::DirectoryMount>(game));
+    vfs.set_hook_dirs({"/schook", "/rphook"});
+    LuaState state;
+    state.set_vfs(&vfs);
+
+    for (const char* script : {"/lua/a.lua", "/LUA/A.lua", "/lua\\a.lua"}) {
+        INFO(script);
+        REQUIRE(run_vfs_script(state.raw(), script).ok());
+        CHECK(global_number(state.raw(), "x") == 111);
+    }
+    for (const char* script : {"/lua/./a.lua", "//lua/a.lua", "/lua/x/../a.lua", "/lua/a.lua."}) {
+        INFO(script);
+        REQUIRE(run_vfs_script(state.raw(), script).ok());
+        CHECK(global_number(state.raw(), "x") == 101);
+    }
 }
 
 TEST_CASE("files are joined with a newline where one doesn't end in one", "[lua][hooks]") {

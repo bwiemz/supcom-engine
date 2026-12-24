@@ -26,6 +26,67 @@ TEST_CASE("VFS path normalization", "[vfs]") {
     CHECK(VirtualFileSystem::normalize("/FOO/BAR") == "/foo/bar");
     CHECK(VirtualFileSystem::normalize("foo/bar") == "/foo/bar");
     CHECK(VirtualFileSystem::normalize("/") == "/");
+    CHECK(VirtualFileSystem::normalize("/foo/bar/..") == "/foo");
+    CHECK(VirtualFileSystem::normalize("/foo/.") == "/foo");
+    CHECK(VirtualFileSystem::normalize("/foo/../../bar") == "/bar");
+    CHECK(VirtualFileSystem::normalize("../bar") == "/bar");
+}
+
+TEST_CASE("A path whose .. climbs above the root names no file", "[vfs][security]") {
+    namespace fs = std::filesystem;
+    const fs::path base = osc::test::unique_temp_path("osc_vfs_above_root");
+    const fs::path root = base / "game";
+    fs::create_directories(root / "maps");
+    { std::ofstream(base / "secret.txt") << "outside"; }
+    { std::ofstream(root / "secret.txt") << "inside"; }
+
+    VirtualFileSystem vfs;
+    vfs.mount("/", std::make_unique<DirectoryMount>(root));
+    for (const char* path : {"../secret.txt", "/../secret.txt", "\\..\\secret.txt",
+                             "/maps/../../secret.txt", "maps/../../secret.txt"}) {
+        INFO(path);
+        CHECK_FALSE(vfs.file_exists(path));
+        CHECK_FALSE(vfs.read_file(path).has_value());
+        CHECK_FALSE(vfs.get_file_info(path).has_value());
+        CHECK_FALSE(vfs.disk_path(path).has_value());
+    }
+    CHECK_FALSE(vfs.get_file_info("/..").has_value());
+    CHECK(vfs.find_files("/..", "*").empty());
+    CHECK_FALSE(vfs.listed_file_exists("/..", "../secret.txt"));
+
+    const auto inside = vfs.read_file("/maps/../secret.txt");
+    REQUIRE(inside.has_value());
+    CHECK(std::string(inside->begin(), inside->end()) == "inside");
+    const auto top = vfs.get_file_info("/maps/..");
+    REQUIRE(top.has_value());
+    CHECK(top->is_folder);
+    fs::remove_all(base);
+}
+
+TEST_CASE("A folder names no file whose path has a colon", "[vfs][security]") {
+    namespace fs = std::filesystem;
+    const fs::path base = osc::test::unique_temp_path("osc_vfs_colon");
+    const fs::path root = base / "game";
+    fs::create_directories(root);
+    { std::ofstream(base / "secret.txt") << "outside"; }
+#ifdef _WIN32
+    const std::string path = "/" + (base / "secret.txt").generic_string();
+#else
+    fs::create_directories(root / "c:");
+    { std::ofstream(root / "c:" / "secret.txt") << "colon"; }
+    const std::string path = "/c:/secret.txt";
+#endif
+
+    VirtualFileSystem vfs;
+    vfs.mount("/", std::make_unique<DirectoryMount>(root));
+    vfs.mount("/maps", std::make_unique<DirectoryMount>(root));
+    for (const std::string& p : {path, "/maps" + path, path.substr(1)}) {
+        INFO(p);
+        CHECK_FALSE(vfs.file_exists(p));
+        CHECK_FALSE(vfs.read_file(p).has_value());
+        CHECK_FALSE(vfs.get_file_info(p).has_value());
+    }
+    fs::remove_all(base);
 }
 
 TEST_CASE("VFS mount and read", "[vfs]") {
@@ -68,9 +129,10 @@ TEST_CASE("a listed folder answers as the mounts do, and a new mount lists it ag
 
     VirtualFileSystem vfs;
     vfs.mount("/mods/a", std::make_unique<DirectoryMount>(a));
-    // Any spelling: paths are normalised (lowercase, forward slashes).
     CHECK(vfs.listed_file_exists("/mods/a/hook", "/mods/a/hook/lua/sim/unit.lua"));
-    CHECK(vfs.listed_file_exists("/MODS/A/hook/", "\\mods\\a\\hook\\lua\\sim\\Unit.lua"));
+    CHECK(vfs.listed_file_exists("/MODS/A/hook/", "/mods/a/hook\\lua\\sim\\Unit.lua"));
+    CHECK(vfs.listed_file_exists("/mods/a/hook", "/mods/a/hook/lua/./sim/unit.lua"));
+    CHECK_FALSE(vfs.listed_file_exists("/MODS/A/hook/", "\\mods\\a\\hook\\lua\\sim\\Unit.lua"));
     CHECK_FALSE(vfs.listed_file_exists("/mods/a/hook", "/mods/a/hook/lua/sim/weapon.lua"));
     // A folder is no file
     CHECK_FALSE(vfs.listed_file_exists("/mods/a/hook", "/mods/a/hook/lua/sim"));
