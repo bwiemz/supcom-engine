@@ -1637,6 +1637,53 @@ TEST_CASE("A game runs no faster than its slowest player can", "[lockstep][speed
     CHECK(h.sa.max_speed(1) == LockstepSession::kMinSpeed);
 }
 
+TEST_CASE("No speed message's clock stops later requests", "[lockstep][speed][security]") {
+    LuaGuard ga, gb;
+    SimState a(ga.L, nullptr), b(gb.L, nullptr);
+    LoopbackHub hub;
+    LoopbackTransport ta(hub, hub.add_endpoint()), tb(hub, hub.add_endpoint()),
+        tc(hub, hub.add_endpoint());
+    LockstepSession sa(a, ta, 0, {0, 1, 2});
+    LockstepSession sb(b, tb, 1, {0, 1, 2});
+    sa.set_speed_option(0, true);
+    sb.set_speed_option(0, true);
+    const auto round = [&] {
+        sa.receive_and_advance();
+        sb.receive_and_advance();
+    };
+
+    osc::u32 clock = 0;
+    const auto forge = [&](osc::u32 forged) {
+        std::vector<osc::u8> message;
+        osc::sim::ByteWriter w(message);
+        w.u8v(4); // a speed request
+        w.u32v(2);
+        w.u32v(forged);
+        w.u32v(9);
+        tc.broadcast(message);
+        round();
+    };
+    const auto ask = [&](LockstepSession& from, osc::i32 rate) {
+        REQUIRE(from.request_speed(rate));
+        ++clock;
+        round();
+        CHECK(sa.speed() == rate);
+        CHECK(sb.speed() == rate);
+    };
+
+    forge(0xFFFFFFFFu);
+    ask(sa, 2);
+    ask(sb, 3);
+
+    for (int i = 0; i < 3; ++i) {
+        clock += 0x7FFFFFFFu;
+        forge(clock);
+        CHECK(sa.speed() == 9);
+        ask(sa, 4);
+        ask(sb, 5);
+    }
+}
+
 TEST_CASE("At speed, the lead cap keeps its time (M218i)", "[lockstep][speed]") {
     for (const osc::i32 speed : {10, -10}) {
         DYNAMIC_SECTION("at " << speed) {
