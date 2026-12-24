@@ -71,6 +71,8 @@ public:
     /// Always synchronous (data already in memory).
     const GPUTexture* get_raw(const std::string& key, const std::vector<char>& raw_dds);
 
+    const GPUTexture* find(const std::string& key) const;
+
     /// Call once per frame from the render loop. When `max_uploads > 0`, caps the
     /// number of completed textures uploaded in one call to avoid frame hitches;
     /// 0 uploads all completed loads immediately.

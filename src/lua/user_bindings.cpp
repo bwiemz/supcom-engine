@@ -127,6 +127,18 @@ static int mappreview_SetTextureFromMap(lua_State* L) {
     if (!ctrl) return 0;
     const char* scmap_path = luaL_checkstring(L, 2);
 
+    auto* r = get_renderer(L);
+    if (!r) {
+        return 0;
+    }
+
+    const std::string tex_key = std::string("__osc_mappreview_") + scmap_path;
+    if (r->texture_cache().find(tex_key)) {
+        ctrl->set_texture_path(tex_key);
+        ctrl->set_has_solid_color(false);
+        return 0;
+    }
+
     auto* vfs = lua::LuaState::get_vfs(L);
     if (!vfs) return 0;
 
@@ -145,12 +157,8 @@ static int mappreview_SetTextureFromMap(lua_State* L) {
     }
     auto& scmap = parse_result.value();
 
-    std::string tex_key = std::string("__osc_mappreview_") + scmap_path;
-
-    auto* r = get_renderer(L);
-
     // Try embedded preview DDS first
-    if (!scmap.preview_dds.empty() && r) {
+    if (!scmap.preview_dds.empty()) {
         auto* gpu_tex = r->texture_cache().get_raw(tex_key, scmap.preview_dds);
         if (gpu_tex) {
             ctrl->set_texture_path(tex_key);
@@ -161,7 +169,7 @@ static int mappreview_SetTextureFromMap(lua_State* L) {
     }
 
     // Fallback: generate from heightmap
-    if (!scmap.heightmap.empty() && r) {
+    if (!scmap.heightmap.empty()) {
         auto pixels = ::osc::renderer::generate_terrain_preview(
             scmap.heightmap.data(), scmap.map_width, scmap.map_height, scmap.height_scale,
             scmap.water_elevation, scmap.has_water, 512);

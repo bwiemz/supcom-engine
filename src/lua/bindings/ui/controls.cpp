@@ -133,6 +133,10 @@ static void destroy_control_tree(lua_State* L, ui::UIControlRegistry* reg,
 
     ctrl->set_parent(nullptr);
     ctrl->clear_children();
+    if (ctrl->scrollable_ref() >= 0) {
+        luaL_unref(L, LUA_REGISTRYINDEX, ctrl->scrollable_ref());
+        ctrl->set_scrollable_ref(LUA_NOREF);
+    }
     if (ref >= 0) {
         ctrl->set_lua_table_ref(LUA_NOREF);
         luaL_unref(L, LUA_REGISTRYINDEX, ref);
