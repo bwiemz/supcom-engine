@@ -108,7 +108,8 @@ TEST_CASE("A weapon blueprint's TargetCheckInterval left out is Moho's 3 seconds
     CHECK(weapons[1]->target_check_period == 5);
 }
 
-TEST_CASE("A weapon's aim holds a lost target's pose for its TargetCheckInterval, rounded up",
+TEST_CASE("A weapon's looks, and its aim's hold of a lost target's pose, are its "
+          "TargetCheckInterval rounded up",
           "[weapons]") {
     WeaponWorld w;
     lua_State* L = w.state.raw();
@@ -133,6 +134,7 @@ TEST_CASE("A weapon's aim holds a lost target's pose for its TargetCheckInterval
     const auto& odd = w.unit("odd")->weapons();
     REQUIRE(odd.size() == 1);
     CHECK(odd[0]->aim_reset_ticks == 7);
+    CHECK(odd[0]->target_check_period == 7);
 }
 
 TEST_CASE("A weapon blueprint's IgnoresAlly left out is Moho's true", "[weapons]") {

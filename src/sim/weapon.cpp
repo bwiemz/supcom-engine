@@ -605,6 +605,7 @@ void Weapon::acquire_step(Unit& owner, EntityRegistry& registry, lua_State* L, c
         return;
     }
     if (!enabled) {
+        pass_look();
         update_aim(owner, registry);
         return;
     }
@@ -1126,7 +1127,10 @@ Entity* Weapon::find_best_enemy_impl(const Unit& owner, const std::vector<Entity
 }
 
 void Weapon::update_targeting(Unit& owner, EntityRegistry& registry, const SimState* sim) {
-    if (unpack_search_paused(owner)) return;
+    if (unpack_search_paused(owner)) {
+        pass_look();
+        return;
+    }
     const auto& queue = owner.command_queue();
     // Moho's CAcquireTargetTask checks these before the attacker's desired target.
     if (const Weapon* primary = primary_weapon(owner);
@@ -1134,6 +1138,7 @@ void Weapon::update_targeting(Unit& owner, EntityRegistry& registry, const SimSt
         if (stop_on_primary_weapon_busy &&
             primary->can_attack_target_of(owner, *primary, registry, sim)) {
             set_target_entity(EntityId());
+            pass_look();
             return;
         }
         if (prefers_primary_weapon_target && can_attack_target_of(owner, *primary, registry, sim)) {
@@ -1147,6 +1152,7 @@ void Weapon::update_targeting(Unit& owner, EntityRegistry& registry, const SimSt
                     set_target_ground(primary->ground_target);
                     ground_from_order = true;
                 }
+                pass_look();
                 return;
             }
         }
