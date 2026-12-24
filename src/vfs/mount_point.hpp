@@ -28,6 +28,7 @@ public:
 
     /// Find all files matching a glob pattern under a directory.
     /// Pattern supports '*' wildcard (e.g., "*.bp", "*_unit.bp").
+    /// A path found is `directory` as given and the file's path below it.
     virtual std::vector<std::string> find_files(
         std::string_view directory,
         std::string_view pattern) const = 0;

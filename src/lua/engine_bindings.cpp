@@ -204,12 +204,27 @@ static int l_Dirname(lua_State* L) {
     return 1;
 }
 
-/// FileCollapsePath(path) — collapse .. and . in paths.
+/// FileCollapsePath(fullPath) -> path, success: Moho's FILE_CollapsePath.
 static int l_FileCollapsePath(lua_State* L) {
-    const char* path = luaL_checkstring(L, 1);
-    auto normalized = vfs::VirtualFileSystem::normalize(path);
-    lua_pushstring(L, normalized.c_str());
-    return 1;
+    if (lua_gettop(L) != 1) {
+        return arg_count_error(L,
+                               "path = FileCollapsePath(fullPath) -- collapse out any "
+                               "intermediate /./ or /../ directory names from a path",
+                               1, lua_gettop(L));
+    }
+    const char* path = lua_tostring(L, 1);
+    if (!path) {
+        return arg_type_error(L, 1, "string");
+    }
+    const size_t size = lua_strlen(L, 1);
+    if (size == 0) {
+        return luaL_error(L, "Moho::FILE_CollapsePath: Null argument.");
+    }
+    bool success = true;
+    const std::string collapsed = vfs::collapse_path(std::string_view(path, size), success);
+    lua_pushlstring(L, collapsed.data(), collapsed.size());
+    lua_pushboolean(L, success ? 1 : 0);
+    return 2;
 }
 
 /// Sound({Bank, Cue, ...}) — identity function, returns the table as-is.

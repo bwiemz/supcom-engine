@@ -16,6 +16,8 @@ namespace osc::vfs {
 /// (first-mounted-wins) to match the original engine's patching semantics:
 /// FAF mounts patch .nx2 files first, then base .scd files.
 ///
+/// A path is looked up as Moho's CVFSImpl does, but never above a mounted folder.
+///
 /// Files may be read on any thread while the mounts change: a read goes
 /// through the mounts there were when it began, which stay open for it.
 class VirtualFileSystem {
@@ -39,7 +41,9 @@ public:
     /// Check if a file exists in the VFS.
     bool file_exists(std::string_view path) const;
 
-    /// Find all files matching a pattern under a directory.
+    /// Find all files matching a pattern under a directory. A folder's files
+    /// are named from `directory` as written (lowercased), an archive's from
+    /// the root.
     std::vector<std::string> find_files(
         std::string_view directory, std::string_view pattern) const;
 
@@ -74,6 +78,7 @@ public:
     const std::vector<std::string>& hook_dirs() const { return hook_dirs_; }
 
     /// Normalize a virtual path: lowercase, forward slashes, collapse .. and .
+    /// (a .. above the root is dropped).
     static std::string normalize(std::string_view path);
 
 private:
@@ -104,11 +109,8 @@ private:
     std::unique_ptr<Listings> listings_ = std::make_unique<Listings>();
     void drop_listings();
 
-    /// Whether `mountpoint` lies below `directory` (both normalised).
-    static bool mounted_below(std::string_view mountpoint, std::string_view directory);
-
-    /// Try to strip the mountpoint prefix from a path.
-    /// Returns the remainder if path starts with mountpoint, nullopt otherwise.
+    /// The rest of `path` after `mountpoint`, from its '/'; nullopt if it is
+    /// not below it.
     static std::optional<std::string> strip_mountpoint(
         std::string_view path, std::string_view mountpoint);
 };

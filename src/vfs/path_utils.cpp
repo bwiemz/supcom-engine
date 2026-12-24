@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <string>
+#include <vector>
 
 namespace osc::vfs {
 
@@ -98,6 +99,53 @@ std::optional<fs::path> resolve_case_insensitive(const fs::path& path) {
         current = current.empty() ? match->filename() : *match;
     }
     return current;
+}
+
+std::string collapse_path(std::string_view path, bool& success) {
+    success = true;
+    const auto separator = [](char c) { return c == '/' || c == '\\'; };
+    const bool unc = path.size() >= 2 && separator(path[0]) && path[1] == path[0];
+    const auto has_drive = [](std::string_view p) {
+        return p.size() >= 2 && std::isalpha(static_cast<unsigned char>(p[0])) && p[1] == ':';
+    };
+    const bool drive = has_drive(path);
+    std::string out;
+    std::string_view rest = path;
+    if (unc || drive) {
+        out = unc ? std::string("//") : std::string(path.substr(0, 2));
+        rest = path.substr(2);
+    }
+    const bool from_root = !path.empty() && separator(path[0]) && !unc;
+    const bool rooted = from_root || (drive && path.size() > 2 && separator(path[2]));
+
+    std::vector<std::string_view> names;
+    while (!rest.empty()) {
+        const auto end = std::find_if(rest.begin(), rest.end(), separator);
+        const std::string_view name = rest.substr(0, static_cast<size_t>(end - rest.begin()));
+        rest = end == rest.end() ? std::string_view() : rest.substr(name.size() + 1);
+        if (name.empty() || name == ".") {
+            continue;
+        }
+        if (name != "..") {
+            names.push_back(name);
+        } else if (!names.empty()) {
+            names.pop_back();
+        } else if (!rooted) {
+            names.push_back(name);
+            success = false;
+        }
+    }
+
+    if (from_root || drive) {
+        out += '/';
+    }
+    for (size_t i = 0; i < names.size(); ++i) {
+        out += names[i];
+        if (i + 1 < names.size() || has_drive(names[i])) {
+            out += '/';
+        }
+    }
+    return out;
 }
 
 std::vector<fs::path> expand_glob(const fs::path& pattern) {
