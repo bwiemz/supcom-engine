@@ -28,6 +28,7 @@ add_library(osc_lua STATIC
     mp_net_state.cpp
     lobby_wire.cpp
     net_lobby.cpp
+    network_saves.cpp
     session_clients.cpp
     sim_bindings.cpp
     unit_blueprint.cpp

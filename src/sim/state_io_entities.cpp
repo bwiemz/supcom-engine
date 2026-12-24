@@ -1491,6 +1491,12 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.str(u.build_order());
     w.i32v(u.assist_rolloff_wait_);
     w.str(u.assist_pending_bp());
+    w.size(u.rebuilds().size());
+    for (const Unit::Rebuild& rebuild : u.rebuilds()) {
+        w.str(rebuild.blueprint_id);
+        w.vec3(rebuild.at);
+        w.id(rebuild.fallen);
+    }
     w.u32v(u.sacrifice_order_);
     {
         std::vector<std::string> sorted;
@@ -2183,6 +2189,13 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     {
         std::string apb = r.str();
         if (!apb.empty()) u.ensure_structure_cold().assist_pending_bp = std::move(apb);
+    }
+    for (size_t n = r.size(24); n > 0; --n) {
+        Unit::Rebuild rebuild;
+        rebuild.blueprint_id = r.str();
+        rebuild.at = r.vec3();
+        rebuild.fallen = r.id();
+        u.ensure_structure_cold().rebuilds.push_back(std::move(rebuild));
     }
     u.sacrifice_order_ = r.u32v();
     {

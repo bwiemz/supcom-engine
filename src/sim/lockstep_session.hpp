@@ -94,11 +94,16 @@ public:
     // survivor's eject is only its report (Moho's ejectedBy). Survivors may
     // hold different last frames from it (it died mid-broadcast). So a
     // survivor that ejects it stops taking its frames and reports the last
-    // one it holds, with the peer's recent frames. Once every survivor has
-    // reported, all take the furthest frame reported as the peer's last,
-    // apply any of its frames they missed (relayed in the reports), release
-    // it from the gate, and defeat its army in the beat after -- the same
-    // beat on every survivor.
+    // one it holds, with the peer's recent frames. A survivor reports again
+    // when another's report brings it further, and sends one that lags the
+    // frames it lacks. Once every survivor reports the same last frame, all
+    // apply the frames they missed, release the peer from the gate, and
+    // defeat its army in the beat after -- the same beat on every survivor.
+    //
+    // Peers may go together, one of them having reported another's drop to
+    // some survivors only. So a drop also waits until every survivor has
+    // ejected all that this one has: none can then learn of a later frame
+    // from a peer the others no longer hear.
     /// Sources newly declared dropped since the last call (drained on return).
     std::vector<u32> take_dropped();
     bool has_dropped(u32 src) const;
@@ -137,6 +142,19 @@ public:
     bool request_speed(i32 rate);
     /// The game's speed: 10^(speed/10) times normal.
     i32 speed() const { return speed_; }
+    /// The speed the game runs at (Moho's GetSimRate): speed(), lowered to the
+    /// slowest player's greatest, so that no one falls behind and catches up in fits.
+    i32 pace() const;
+    /// The greatest speed `source` can run the game at, as it last told (Moho's
+    /// maxSP); kMaxSpeed until it has.
+    i32 max_speed(u32 source) const;
+    /// This peer's last `ticks` ticks took `ms`. Every kTimedTicks of them it
+    /// tells the others what speed their average allows, if that is less than
+    /// they know, or more by over one.
+    void note_ticks(f64 ms, u32 ticks);
+    static constexpr i32 kMinSpeed = -10;
+    static constexpr i32 kMaxSpeed = 50;
+    static constexpr u32 kTimedTicks = 30;
     struct SpeedChange {
         u32 source; ///< who asked
         i32 rate;
@@ -161,26 +179,34 @@ private:
     static constexpr u8 kFrameMessage = 0;
     static constexpr u8 kDropMessage = 1;
     static constexpr u8 kSpeedMessage = 4;
-    /// How many of a peer's latest frames are kept to relay if it drops.
-    static constexpr u32 kRelayFrames = 256;
+    static constexpr u8 kMaxSpeedMessage = 5;
+    /// How many of a peer's latest frames are kept to relay if it drops. One
+    /// peer may hold up to twice the greatest lead cap (200 rounds) more of
+    /// its frames than another.
+    static constexpr u32 kRelayFrames = 512;
+
+    using Frames = std::map<u32, std::vector<ScheduledCommand>>; // frame -> commands
 
     /// A drop being agreed: each survivor's report of the dropped peer's last
-    /// frame it holds, and that peer's frames, merged from every report.
+    /// frame it holds (this one's own once it ejects the peer), and that
+    /// peer's frames, merged from every report.
     struct DropVote {
-        std::map<u32, u32> last_frame;                       // reporter -> frame
-        std::map<u32, std::vector<ScheduledCommand>> frames; // frame -> commands
+        std::map<u32, u32> last_frame; // reporter -> frame
+        Frames frames;
+        /// The survivors have been sent every frame from this one to the last this peer holds.
+        u32 relayed_from = 0;
     };
 
     SimState& sim_;
     INetTransport& transport_;
     u32 local_source_;
     std::vector<u32> all_sources_;
-    std::unordered_map<u32, std::map<u32, std::vector<ScheduledCommand>>> recent_frames_;
-    std::map<u32, DropVote> drop_votes_;       // sources being dropped, by source
-    u32 next_frame_ = 1;                       // frame currently accepting input
-    u32 first_frame_ = 1;                      // the session's, every peer's first
+    std::unordered_map<u32, Frames> recent_frames_;
+    std::map<u32, DropVote> drop_votes_; // sources being dropped, by source
+    u32 next_frame_ = 1;                 // frame currently accepting input
+    u32 first_frame_ = 1;                // the session's, every peer's first
     std::function<void(const std::string&)> save_handler_;
-    std::vector<ScheduledCommand> pending_;      // local commands for next_frame_
+    std::vector<ScheduledCommand> pending_; // local commands for next_frame_
     using Parts = std::array<u64, SimState::ChecksumParts::kCount>;
     std::unordered_map<u32, Parts> my_checksums_; // beat -> local checksum, by domain
     std::unordered_map<u32, std::map<u32, Parts>> peer_checksums_; // beat -> source -> checksum
@@ -200,6 +226,9 @@ private:
     u32 speed_clock_ = 0;     // the applied change's clock (Moho's mGameSpeedClock)
     u32 speed_requester_ = 0; // and who asked for it
     std::vector<SpeedChange> speed_changes_;
+    std::map<u32, i32> max_speeds_; ///< by source, this peer's own too
+    f64 timed_ms_ = 0;              ///< note_ticks', since the last average
+    u32 timed_ticks_ = 0;
 
     u32 submit_local_command(const char* name);
     /// Apply a change if it is the newest (a tie: the lower source's).
@@ -207,7 +236,6 @@ private:
     /// kMaxLead, in rounds at the game's speed.
     u32 lead_cap() const;
 
-    bool dropping(u32 source) const { return drop_votes_.count(source) > 0; }
     bool ejecting(u32 source) const {
         const auto vote = drop_votes_.find(source);
         return vote != drop_votes_.end() && vote->second.last_frame.count(local_source_) > 0;
@@ -219,8 +247,21 @@ private:
     }
     void take_frame(u32 sender, ByteReader& r);
     void take_speed(u32 sender, ByteReader& r);
+    void take_max_speed(u32 sender, ByteReader& r);
     void begin_drop(u32 source);
     void take_drop_report(u32 sender, ByteReader& r);
+    /// The last frame this peer had from `source` itself.
+    u32 confirmed_from(u32 source) const;
+    /// Take a report's frames that follow what this peer holds of `source`.
+    void merge_frames(u32 source, DropVote& vote, Frames&& relayed) const;
+    /// Report `source`'s last frame this peer holds, with its frames from
+    /// `first` to `last` that fit one wire message: the newest of them, or the
+    /// oldest. Returns how many went.
+    size_t report_drop(u32 source, const DropVote& vote, u32 first, u32 last, bool newest);
+    /// Send a survivor whose last frame of `source` is `theirs` the ones after it, unless they
+    /// are already on their way.
+    void bring_up(u32 source, DropVote& vote, u32 theirs);
+    bool agreed(const DropVote& vote) const;
     void finalize_drops();
     void finalize_drop(u32 source, const DropVote& vote);
 

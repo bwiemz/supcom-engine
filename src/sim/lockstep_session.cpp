@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <cmath>
 #include <iterator>
-#include <limits>
 #include <utility>
 
 #include <spdlog/spdlog.h>
@@ -71,8 +70,42 @@ void LockstepSession::apply_speed(u32 clock, u32 source, i32 rate) {
     if (clock < speed_clock_ || (clock == speed_clock_ && source >= speed_requester_)) return;
     speed_clock_ = clock;
     speed_requester_ = source;
-    speed_ = std::clamp(rate, -10, 50); // whoever asked (a peer's message too)
+    speed_ = std::clamp(rate, kMinSpeed, kMaxSpeed); // whoever asked (a peer's message too)
     speed_changes_.push_back({source, speed_});
+}
+
+i32 LockstepSession::max_speed(u32 source) const {
+    const auto told = max_speeds_.find(source);
+    return told == max_speeds_.end() ? kMaxSpeed : told->second;
+}
+
+i32 LockstepSession::pace() const {
+    i32 pace = speed_;
+    for (const auto& [source, most] : max_speeds_)
+        if (!has_dropped(source) && !ejecting(source)) pace = std::min(pace, most);
+    return pace;
+}
+
+void LockstepSession::note_ticks(f64 ms, u32 ticks) {
+    timed_ms_ += ms;
+    timed_ticks_ += ticks;
+    if (timed_ticks_ < kTimedTicks) return;
+    const f64 average = std::exchange(timed_ms_, 0) / std::exchange(timed_ticks_, 0);
+    constexpr f64 kNormalMs = SimState::SECONDS_PER_TICK * 1000.0;
+    // (no time at all: any speed)
+    const f64 allowed = average > 0 ? 10.0 * std::log10(kNormalMs / average) : f64{kMaxSpeed};
+    const auto most =
+        static_cast<i32>(std::clamp(std::floor(allowed), f64{kMinSpeed}, f64{kMaxSpeed}));
+    // (an average that wavers about a whole speed doesn't set it to and fro)
+    const i32 known = max_speed(local_source_);
+    if (most >= known && most <= known + 1) return;
+    max_speeds_[local_source_] = most;
+    std::vector<u8> msg;
+    ByteWriter w(msg);
+    w.u8v(kMaxSpeedMessage);
+    w.u32v(local_source_);
+    w.u32v(static_cast<u32>(most));
+    transport_.broadcast(msg);
 }
 
 std::vector<LockstepSession::SpeedChange> LockstepSession::take_speed_changes() {
@@ -106,7 +139,7 @@ bool belongs(const ScheduledCommand& c, u32 source, u32 frame) {
 } // namespace
 
 u32 LockstepSession::lead_cap() const {
-    return scaled_rounds(kMaxLead, speed_);
+    return scaled_rounds(kMaxLead, pace());
 }
 
 void LockstepSession::submit_local(const std::vector<EntityId>& unit_ids, const UnitCommand& cmd,
@@ -164,6 +197,13 @@ void LockstepSession::send_frame() {
     sim_.command_scheduler().confirm_frame(local_source_, next_frame_);
     pending_.clear();
     ++next_frame_;
+}
+
+void LockstepSession::take_max_speed(u32 sender, ByteReader& r) {
+    const u32 source = r.u32v();
+    const auto most = static_cast<i32>(r.u32v());
+    if (r.ok() && source == sender && participant(source) && source != local_source_)
+        max_speeds_[source] = std::clamp(most, kMinSpeed, kMaxSpeed);
 }
 
 void LockstepSession::take_speed(u32 sender, ByteReader& r) {
@@ -230,6 +270,7 @@ void LockstepSession::receive_and_advance() {
         case kFrameMessage: take_frame(message.sender, r); break;
         case kDropMessage: take_drop_report(message.sender, r); break;
         case kSpeedMessage: take_speed(message.sender, r); break;
+        case kMaxSpeedMessage: take_max_speed(message.sender, r); break;
         default: break;
         }
     }
@@ -249,6 +290,85 @@ void LockstepSession::receive_and_advance() {
     }
 }
 
+u32 LockstepSession::confirmed_from(u32 source) const {
+    const auto confirmed = peer_confirmed_.find(source);
+    return confirmed == peer_confirmed_.end() ? first_frame_ - 1 : confirmed->second;
+}
+
+namespace {
+
+/// The last of an unbroken run of `frames` from `held` on.
+template <typename Frames> u32 unbroken_to(const Frames& frames, u32 held) {
+    for (auto it = frames.upper_bound(held); it != frames.end() && it->first == held + 1; ++it)
+        ++held;
+    return held;
+}
+
+} // namespace
+
+void LockstepSession::merge_frames(u32 source, DropVote& vote, Frames&& relayed) const {
+    const u32 held = ejecting(source) ? vote.last_frame.at(local_source_) : confirmed_from(source);
+    // What this peer had since from the source itself, it keeps apart
+    if (!ejecting(source)) vote.frames.erase(vote.frames.begin(), vote.frames.upper_bound(held));
+    for (auto& [frame, commands] : relayed)
+        // (no survivor can hold a frame further on: it would only take room)
+        if (frame > held && frame - held <= kRelayFrames)
+            vote.frames.emplace(frame, std::move(commands));
+}
+
+size_t LockstepSession::report_drop(u32 source, const DropVote& vote, u32 first, u32 last,
+                                    bool newest) {
+    // As many as fit one wire message (one over the limit would get this
+    // peer dropped as hostile)
+    std::vector<std::vector<u8>> encoded;
+    size_t room = kMaxWireMessage - 256; // for the report's header, and the lobby's
+    const auto add = [&](const auto& frame) {
+        std::vector<u8> one;
+        ByteWriter fw(one);
+        fw.u32v(frame.first);
+        fw.u32v(static_cast<u32>(frame.second.size()));
+        for (const auto& c : frame.second) write_command(fw, c);
+        if (one.size() > room) return false;
+        room -= one.size();
+        encoded.push_back(std::move(one));
+        return true;
+    };
+    const auto begin = vote.frames.lower_bound(first);
+    const auto end = last < first ? begin : vote.frames.upper_bound(last);
+    if (newest) {
+        for (auto it = end; it != begin && add(*std::prev(it)); --it) {}
+        std::reverse(encoded.begin(), encoded.end());
+    } else {
+        for (auto it = begin; it != end && add(*it); ++it) {}
+    }
+    std::vector<u8> msg;
+    ByteWriter w(msg);
+    w.u8v(kDropMessage);
+    w.u32v(local_source_);
+    w.u32v(source);
+    w.u32v(vote.last_frame.at(local_source_));
+    w.u32v(static_cast<u32>(encoded.size()));
+    for (const auto& one : encoded) msg.insert(msg.end(), one.begin(), one.end());
+    transport_.broadcast(msg);
+    return encoded.size();
+}
+
+void LockstepSession::bring_up(u32 source, DropVote& vote, u32 theirs) {
+    const u32 mine = vote.last_frame.at(local_source_);
+    if (theirs >= mine || theirs + 1 >= vote.relayed_from) return;
+    // Frames neither holds can't come from here: those too old to have been
+    // kept, which no peer the lead cap holds can lack
+    if (!vote.frames.count(theirs + 1)) {
+        spdlog::error("[lockstep] a survivor holds dropped peer {}'s frames up to {}, and this "
+                      "peer has kept none after it",
+                      source, theirs);
+        return;
+    }
+    const size_t sent = report_drop(source, vote, theirs + 1, mine, false);
+    // The rest goes when its next report asks
+    if (theirs + 1 + sent >= vote.relayed_from) vote.relayed_from = theirs + 1;
+}
+
 void LockstepSession::begin_drop(u32 source) {
     if (source == local_source_ || has_dropped(source) || ejecting(source)) {
         return;
@@ -259,47 +379,34 @@ void LockstepSession::begin_drop(u32 source) {
         it->second.last_frame.erase(source);
         it = it->second.last_frame.empty() ? drop_votes_.erase(it) : std::next(it);
     }
+    // Nor do its checksums of beats this peer has yet to run: it may have run
+    // them with orders no survivor has
+    for (auto& [beat, by_source] : peer_checksums_) by_source.erase(source);
     DropVote& vote = drop_votes_[source];
-    auto confirmed = peer_confirmed_.find(source);
-    const u32 last = confirmed == peer_confirmed_.end() ? 0 : confirmed->second;
+    // The survivors' reports may have brought frames that never reached this
+    // peer from the source itself
+    const u32 confirmed = confirmed_from(source);
+    vote.frames.erase(vote.frames.begin(), vote.frames.upper_bound(confirmed));
+    if (auto kept = recent_frames_.find(source); kept != recent_frames_.end())
+        vote.frames.merge(kept->second);
+    const u32 last = unbroken_to(vote.frames, confirmed);
     vote.last_frame[local_source_] = last;
-    if (auto kept = recent_frames_.find(source); kept != recent_frames_.end()) {
-        for (const auto& [frame, commands] : kept->second) {
-            vote.frames.emplace(frame, commands);
-        }
-    }
 
     // Report it: the last frame this peer holds, and the frames it has kept,
-    // as many of the newest as fit one wire message (the newest are the ones
-    // another survivor may have missed; a message over the limit would get
-    // this peer dropped as hostile).
-    std::vector<std::vector<u8>> encoded;
-    size_t room = kMaxWireMessage - 64; // the report's header
-    for (auto it = vote.frames.rbegin(); it != vote.frames.rend(); ++it) {
-        std::vector<u8> one;
-        ByteWriter fw(one);
-        fw.u32v(it->first);
-        fw.u32v(static_cast<u32>(it->second.size()));
-        for (const auto& c : it->second) write_command(fw, c);
-        if (one.size() > room) break;
-        room -= one.size();
-        encoded.push_back(std::move(one));
-    }
-    if (encoded.size() < vote.frames.size())
+    // the newest first: they are the ones another survivor may have missed
+    const auto keeps =
+        static_cast<size_t>(std::distance(vote.frames.begin(), vote.frames.upper_bound(last)));
+    const size_t sent = report_drop(source, vote, 0, last, true);
+    vote.relayed_from = last + 1 - static_cast<u32>(sent);
+    if (sent < keeps)
         spdlog::warn("[lockstep] drop report for source {} relays its newest {} of {} frames",
-                     source, encoded.size(), vote.frames.size());
-    std::vector<u8> msg;
-    ByteWriter w(msg);
-    w.u8v(kDropMessage);
-    w.u32v(local_source_);
-    w.u32v(source);
-    w.u32v(last);
-    w.u32v(static_cast<u32>(encoded.size()));
-    for (auto it = encoded.rbegin(); it != encoded.rend(); ++it)
-        msg.insert(msg.end(), it->begin(), it->end());
-    transport_.broadcast(msg);
+                     source, sent, keeps);
     spdlog::warn("[lockstep] dropping peer source {}: reported its frame {} to the survivors",
                  source, last);
+    // One that has reported already may lack older frames than those
+    u32 lowest = last;
+    for (const auto& [reporter, theirs] : vote.last_frame) lowest = std::min(lowest, theirs);
+    bring_up(source, vote, lowest);
 }
 
 void LockstepSession::take_drop_report(u32 sender, ByteReader& r) {
@@ -308,7 +415,7 @@ void LockstepSession::take_drop_report(u32 sender, ByteReader& r) {
     const u32 last = r.u32v();
     const u32 frames = r.u32v();
     // Parse it whole first, as a frame.
-    std::map<u32, std::vector<ScheduledCommand>> relayed;
+    Frames relayed;
     for (u32 i = 0; i < frames && r.ok(); ++i) {
         const u32 frame = r.u32v();
         const u32 count = r.u32v();
@@ -323,6 +430,8 @@ void LockstepSession::take_drop_report(u32 sender, ByteReader& r) {
     if (!r.ok() || reporter != sender || !participant(reporter) || !participant(source) ||
         reporter == local_source_ || reporter == source)
         return;
+    // One this peer has ejected has no say, even in this peer's own drop
+    if (has_dropped(reporter) || ejecting(reporter)) return;
     if (source == local_source_) {
         if (!ejected_)
             spdlog::error("[lockstep] peer {} reports this peer as dropped; the game can't "
@@ -331,62 +440,58 @@ void LockstepSession::take_drop_report(u32 sender, ByteReader& r) {
         ejected_ = true;
         return;
     }
-    if (has_dropped(source) || has_dropped(reporter) || ejecting(reporter)) {
-        return;
-    }
+    if (has_dropped(source)) return;
     DropVote& vote = drop_votes_[source];
     vote.last_frame[reporter] = last;
-    for (auto& [frame, commands] : relayed) vote.frames.emplace(frame, std::move(commands));
+    merge_frames(source, vote, std::move(relayed));
+    if (!ejecting(source)) return;
+    // Brought further, this peer says so, with what brought it there: the
+    // report may have reached no one else
+    u32& mine = vote.last_frame.at(local_source_);
+    if (const u32 now = unbroken_to(vote.frames, mine); now != mine) {
+        const u32 first = std::exchange(mine, now) + 1;
+        if (report_drop(source, vote, first, now, false) < now + 1 - first)
+            vote.relayed_from = now + 1; // not all of them
+    }
+    bring_up(source, vote, last);
+}
+
+bool LockstepSession::agreed(const DropVote& vote) const {
+    const auto mine = vote.last_frame.find(local_source_);
+    if (mine == vote.last_frame.end()) return false; // this peer hasn't ejected it
+    // By every survivor: every participant neither dropped nor ejected here
+    return std::all_of(all_sources_.begin(), all_sources_.end(), [&](u32 s) {
+        if (s == local_source_ || has_dropped(s) || ejecting(s)) return true;
+        const auto theirs = vote.last_frame.find(s);
+        if (theirs == vote.last_frame.end() || theirs->second != mine->second) return false;
+        // ...which has ejected all that this one has
+        return std::all_of(drop_votes_.begin(), drop_votes_.end(), [&](const auto& other) {
+            return !ejecting(other.first) || other.second.last_frame.count(s) > 0;
+        });
+    });
 }
 
 void LockstepSession::finalize_drops() {
-    // A drop is agreed once every survivor -- every participant neither
-    // dropped nor being dropped -- has reported it. Finishing one can
-    // complete another (its survivors shrink), so go round until none do.
-    bool progress = true;
-    while (progress) {
-        progress = false;
-        for (auto it = drop_votes_.begin(); it != drop_votes_.end(); ++it) {
-            bool complete = true;
-            for (u32 s : all_sources_) {
-                if (has_dropped(s) || dropping(s)) continue;
-                if (!it->second.last_frame.count(s)) {
-                    complete = false;
-                    break;
-                }
-            }
-            if (!complete) continue;
-            const u32 source = it->first;
-            const DropVote vote = std::move(it->second);
-            drop_votes_.erase(it);
-            finalize_drop(source, vote);
-            progress = true;
-            break;
-        }
+    // Finishing one can complete another, so go round until none is
+    while (true) {
+        const auto done = std::find_if(drop_votes_.begin(), drop_votes_.end(),
+                                       [&](const auto& d) { return agreed(d.second); });
+        if (done == drop_votes_.end()) return;
+        const u32 source = done->first;
+        const DropVote vote = std::move(done->second);
+        drop_votes_.erase(done);
+        finalize_drop(source, vote);
     }
 }
 
 void LockstepSession::finalize_drop(u32 source, const DropVote& vote) {
-    u32 last = 0;
-    for (const auto& [reporter, frame] : vote.last_frame) last = std::max(last, frame);
-    // This peer ran no beat past the frames it holds from the dropped one,
-    // and no survivor holds more than `last`: every survivor applies the
-    // same frames, up to `last`, before its defeat.
-    auto confirmed = peer_confirmed_.find(source);
-    const u32 held = confirmed == peer_confirmed_.end() ? 0 : confirmed->second;
-    // Walk the frames the reports carried, not the frame numbers up to
-    // `last`: that is only a peer's word, and must not set how long this
-    // runs. (Nor may the defeat's beat wrap around.)
-    last = std::min(last, std::numeric_limits<u32>::max() - 1);
-    u64 applied = 0;
-    for (auto it = vote.frames.upper_bound(held); it != vote.frames.end() && it->first <= last;
-         ++it, ++applied) {
+    // This peer ran no beat past the frames it had from the dropped one
+    // itself: every survivor applies the same frames, up to the last they
+    // agree on, before its defeat.
+    const u32 last = vote.last_frame.at(local_source_);
+    for (auto it = vote.frames.upper_bound(confirmed_from(source));
+         it != vote.frames.end() && it->first <= last; ++it) {
         for (const auto& c : it->second) sim_.command_scheduler().submit(c);
-    }
-    if (last > held && applied < static_cast<u64>(last - held)) {
-        spdlog::error("[lockstep] {} frames of dropped peer {} up to frame {} reached no "
-                      "survivor that kept them; the game may desync",
-                      static_cast<u64>(last - held) - applied, source, last);
     }
     sim_.command_scheduler().confirm_frame(source, last);
     sim_.command_scheduler().remove_source(source);

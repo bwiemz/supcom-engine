@@ -8,6 +8,7 @@
 
 #include <chrono>
 #include <map>
+#include <memory>
 #include <random>
 #include <thread>
 #include <utility>
@@ -44,10 +45,16 @@ struct Network {
     /// Data datagrams sent, and those sent again (by sender and segment)
     size_t data = 0;
     size_t resent = 0;
+    /// Goodbyes still to be lost, whatever `loss` says
+    int lose_byes = 0;
     std::map<std::pair<UdpAddress, u32>, int> segments;
 
     void send(const UdpAddress& from, const UdpAddress& to, const std::vector<u8>& d) {
         ++sent;
+        if (d.size() >= 6 && d[1] == 5 && lose_byes > 0) {
+            --lose_byes;
+            return;
+        }
         if (d.size() >= 14 && d[1] == 3) { // a data segment: u32 seq at 6
             ++data;
             const u32 seq = d[6] | (d[7] << 8) | (d[8] << 16) | (static_cast<u32>(d[9]) << 24);
@@ -191,25 +198,52 @@ TEST_CASE("A reliable UDP stream survives loss, duplicates and reordering (M220c
 
 TEST_CASE("Closing a reliable UDP stream delivers what was sent, then says goodbye (M220c)",
           "[udp]") {
+    // What is lost depends on the standard library's distributions too: many seeds, so that
+    // every platform's runs lose the goodbye in some of them.
+    for (u32 seed = 0; seed < 40; ++seed) {
+        CAPTURE(seed);
+        Pair p;
+        p.net.rng.seed(seed);
+        p.net.loss = 0.2;
+        p.net.delay = 30;
+        REQUIRE(p.open());
+        const auto last = bytes(20000, 5);
+        REQUIRE(p.host.send(p.to_joiner, last.data(), last.size()));
+        p.host.close(p.to_joiner);
+        CHECK(p.host.state(p.to_joiner) == State::Closing);
+        CHECK_FALSE(p.host.send(p.to_joiner, last.data(), 1)); // closed here
+        std::vector<u8> got;
+        REQUIRE(p.run(20000, [&] {
+            const auto x = p.joiner.take_received(p.to_host);
+            got.insert(got.end(), x.begin(), x.end());
+            return p.joiner.state(p.to_host) == State::Closed;
+        }));
+        const auto rest = p.joiner.take_received(p.to_host);
+        got.insert(got.end(), rest.begin(), rest.end());
+        CHECK(got == last);
+        REQUIRE(p.run(2000, [&] { return p.host.state(p.to_joiner) == State::Closed; }));
+    }
+}
+
+TEST_CASE("A goodbye that is lost is said again to a peer that sends on", "[udp]") {
     Pair p;
-    p.net.loss = 0.2;
-    p.net.delay = 30;
     REQUIRE(p.open());
-    const auto last = bytes(20000, 5);
-    REQUIRE(p.host.send(p.to_joiner, last.data(), last.size()));
+    p.net.lose_byes = 2;
     p.host.close(p.to_joiner);
-    CHECK(p.host.state(p.to_joiner) == State::Closing);
-    CHECK_FALSE(p.host.send(p.to_joiner, last.data(), 1)); // closed here
-    std::vector<u8> got;
-    REQUIRE(p.run(20000, [&] {
-        const auto x = p.joiner.take_received(p.to_host);
-        got.insert(got.end(), x.begin(), x.end());
-        return p.joiner.state(p.to_host) == State::Closed;
-    }));
-    const auto rest = p.joiner.take_received(p.to_host);
-    got.insert(got.end(), rest.begin(), rest.end());
-    CHECK(got == last);
-    REQUIRE(p.run(2000, [&] { return p.host.state(p.to_joiner) == State::Closed; }));
+    REQUIRE(p.run(100, [&] { return p.host.state(p.to_joiner) == State::Closed; }));
+    CHECK(p.joiner.state(p.to_host) == State::Open);
+    // Its keepalives, one a second, are answered: the second gets it
+    REQUIRE(p.run(500, [&] { return p.joiner.state(p.to_host) == State::Closed; }));
+    CHECK(p.net.lose_byes == 0);
+
+    // One whose stream never was hears nothing, nor does a goodbye bring one
+    const size_t before = p.net.sent;
+    const UdpAddress stranger{0x0A000001u, 7};
+    p.net.send(stranger, kHost, {0xA7, 4, 1, 0, 0, 0, 0, 0, 0, 0});
+    p.net.send(kJoiner, kHost, {0xA7, 5, 1, 0, 0, 0});
+    p.net.now += 10;
+    p.host.pump(p.net.now);
+    CHECK(p.net.sent == before + 2);
 }
 
 TEST_CASE("A reliable UDP stream waits for a quiet peer, however long (M220c)", "[udp]") {
@@ -341,19 +375,45 @@ TEST_CASE("Reliable UDP over the loopback's real sockets (M220c)", "[udp]") {
 TEST_CASE("ReliableUdp caps flood streams and stays fast with O(1) lookup", "[udp][security]") {
     Pair p;
     p.host.listen(true);
-    // Flood with 2,000 distinct peer hellos; cap limits live streams and bye reaps them.
+    // Flood with 2,000 peers' hellos, none of whom hears the answer (their
+    // addresses aren't the sender's): none has a stream.
     for (osc::u16 port = 10000; port < 12000; ++port) {
         const UdpAddress spoof{0x0A000001u, port};
         std::vector<u8> hello{0xA7, 1, 1, 0, 0, 0};
         p.net.send(spoof, kHost, hello);
     }
     p.host.pump(p.net.now);
-    const auto accepted = p.host.take_accepted();
-    CHECK(accepted.size() <= ReliableUdp::kMaxStreams);
+    CHECK(p.host.take_accepted().empty());
+    // Nor does one that makes up what it should have heard.
+    std::vector<u8> guess{0xA7, 1, 1, 0, 0, 0};
+    guess.resize(14, 0x5A);
+    p.net.send(UdpAddress{0x0A000001u, 9999}, kHost, guess);
+    p.host.pump(p.net.now);
+    CHECK(p.host.take_accepted().empty());
+    // Many who do hear it: so many streams, and no more.
+    struct Caller {
+        Port port;
+        ReliableUdp udp{port};
+        explicit Caller(Network& net, osc::u16 at) : port(net, {0x0A000002u, at}) {}
+    };
+    std::vector<std::unique_ptr<Caller>> callers;
+    for (osc::u16 port = 1; port <= ReliableUdp::kMaxStreams + 100; ++port) {
+        callers.push_back(std::make_unique<Caller>(p.net, port));
+        callers.back()->udp.connect(kHost, p.net.now);
+    }
+    std::vector<u32> accepted;
+    for (int i = 0; i < 4; ++i) {
+        p.net.now += 10;
+        for (const auto& c : callers) c->udp.pump(p.net.now);
+        p.host.pump(p.net.now);
+        for (const u32 id : p.host.take_accepted()) accepted.push_back(id);
+    }
+    CHECK(accepted.size() == ReliableUdp::kMaxStreams);
     // Closing and pumping reaps closed streams so new peers can connect cleanly.
     for (u32 id : accepted) {
         p.host.close(id);
     }
+    callers.clear();
     p.net.now += ReliableUdp::kLostMs + 500;
     p.host.pump(p.net.now);
     // Normal peer can now connect cleanly.

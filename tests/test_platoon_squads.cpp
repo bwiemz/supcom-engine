@@ -616,3 +616,64 @@ TEST_CASE("Wave E: disbanded AI platoons are freed at end of tick and omitted fr
                 )")
                 .ok());
 }
+
+TEST_CASE("A platoon's target priorities are freed with it", "[platoon][sim]") {
+    osc::lua::LuaState state;
+    osc::sim::SimState sim{state.raw(), nullptr};
+    osc::lua::register_moho_bindings(state, sim);
+    osc::lua::register_sim_bindings(state, sim);
+    auto& brain = sim.add_army("ARMY_1", "ARMY_1");
+
+    lua_State* L = state.raw();
+    lua_newtable(L);
+    lua_pushstring(L, "_c_object");
+    lua_pushlightuserdata(L, &brain);
+    lua_rawset(L, -3);
+    lua_newtable(L);
+    lua_pushstring(L, "__index");
+    lua_getglobal(L, "moho");
+    lua_pushstring(L, "aibrain_methods");
+    lua_rawget(L, -2);
+    lua_remove(L, -2);
+    lua_rawset(L, -3);
+    lua_setmetatable(L, -2);
+    lua_pushvalue(L, -1);
+    brain.set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
+    lua_setglobal(L, "brain");
+    lua_settop(L, 0);
+
+    // One platoon disbands, one destroys itself; both had lists for two squads.
+    // Weak keys: a list is counted only while something else holds it.
+    REQUIRE(state
+                .do_string(R"(
+                    lists = setmetatable({}, {__mode = 'k'})
+                    local function prioritise(p)
+                        for _, squad in {'Attack', 'Artillery'} do
+                            local list = {'ALLUNITS'}
+                            lists[list] = true
+                            p:SetPrioritizedTargetList(squad, list)
+                        end
+                    end
+                    kept = brain:MakePlatoon('Kept', '')
+                    kept:UniquelyNamePlatoon('Kept')
+                    prioritise(kept)
+                    local disbanded = brain:MakePlatoon('Disbanded', '')
+                    prioritise(disbanded)
+                    brain:DisbandPlatoon(disbanded)
+                    local destroyed = brain:MakePlatoon('Destroyed', '')
+                    prioritise(destroyed)
+                    destroyed:Destroy()
+                    function held()
+                        collectgarbage()
+                        local n = 0
+                        for _ in lists do n = n + 1 end
+                        return n
+                    end
+                    assert(held() == 6, 'before the tick: ' .. held())
+                )")
+                .ok());
+    sim.tick();
+    const auto after = state.do_string("assert(held() == 2, 'after the tick: ' .. held())");
+    INFO((after.ok() ? std::string() : after.error().message));
+    CHECK(after.ok());
+}

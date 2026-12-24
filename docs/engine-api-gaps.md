@@ -32,7 +32,7 @@ How to read it:
 
 | Missing | Effect | Evidence | Status |
 |---|---|---|---|
-| `REBUILDER`: when a structure dies, Moho queues its rebuild, same blueprint and spot, on its army's `REBUILDER` units whose Guard names that blueprint at that spot. A `REBUILDER`'s Guard takes up no live unit and outlives its target. | The Guard part is ported: a support commander guarding a factory doesn't build with it, and its Guard of a destroyed structure stays, keeping it where the structure stood. The rebuild isn't. The original rebuilds nothing for a Guard from `IssueGuard`, which carries no blueprint (faf-re `cfunc_IssueGuardL`). Whether a player's right-click Guard carries one is not yet known. | faf-re `CUnitGuardTask`, `Unit::LookForStructureRebuilder` (`unit/core/Unit.cpp`); `tools/moho_probes` `rebuild`, `scu-assist` (2026-10-13) | Part: the Guard ported (2026-10-13); the rebuild open |
+| `REBUILDER`: when a structure dies, Moho queues its rebuild, same blueprint and spot, on its army's `REBUILDER` units whose Guard names that blueprint at that spot. A `REBUILDER`'s Guard takes up no live unit and outlives its target. | Both are ported. A support commander guarding a factory doesn't build with it, and its Guard of a destroyed structure stays. A player's Guard of a structure names its blueprint and spot, so the support commander builds it again once it is destroyed; a Guard from `IssueGuard` names none (faf-re `cfunc_IssueGuardL`), and rebuilds nothing, as in the original. | faf-re `CUnitGuardTask`, `Unit::LookForStructureRebuilder` (`unit/core/Unit.cpp`); `tools/moho_probes` `rebuild`, `scu-assist` (2026-10-13); the game's manual, on support commanders (a structure they assist is rebuilt when destroyed) | Done: the Guard (2026-10-13), the rebuild (2026-12-24, `tests/test_rebuild_structure.cpp`). Not compared with the original: a player's order can't be given by a probe |
 
 ## Engine callbacks
 
@@ -143,7 +143,7 @@ How to read it:
 | The cursor picks a unit by its mesh's bounds, cut by `SelectionYOffset` and narrowed by `SelectionMeshScaleX/Z`, `SelectionMeshUseTopAmount` | [#525](https://github.com/bwiemz/supcom-engine/pull/525) |
 | A drag box takes a unit whose mesh box it meets, not one whose origin it holds; without Shift that box is scaled by `SelectionMeshScaleX/Y/Z` | [#552](https://github.com/bwiemz/supcom-engine/pull/552) |
 | Console variables and range profiles exist before the window (`range_RenderSelected`/`Highlighted`/`Build`, `Cam_Free`, `UI_RenderUnitBars`, `ren_SelectBoxes`) | [#481](https://github.com/bwiemz/supcom-engine/pull/481) |
-| Partly: Moho's random stream (MT19937 with `CRandomStream`'s conversions), opt-in behind `--moho-random`; the default stays SplitMix64, and `FRandGaussian`'s cached second value isn't Moho's yet | [#480](https://github.com/bwiemz/supcom-engine/pull/480) |
+| Partly: Moho's random stream (MT19937 with `CRandomStream`'s conversions), opt-in behind `--moho-random`; the default stays SplitMix64 | [#480](https://github.com/bwiemz/supcom-engine/pull/480) |
 | Veterancy counts kills (`KILLS`, not BENIGN or unfinished) | [#383](https://github.com/bwiemz/supcom-engine/pull/383) |
 | Reclaiming a unit wears it down, then `CreateWreckageProp` and its wreck | [#380](https://github.com/bwiemz/supcom-engine/pull/380) |
 | `SelectUnits(nil)` clears the selection | [#376](https://github.com/bwiemz/supcom-engine/pull/376) |

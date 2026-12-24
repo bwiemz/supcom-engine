@@ -51,7 +51,8 @@ and bytes), 2 data (the same). Little-endian throughout.
   client gives each player (its FAF id) rather than numbering joiners;
   `JoinGame` names the host; `ConnectToPeer` for a pair the lobby's star
   already joins through the host is a no-op (FAF's ICE adapter relays per
-  pair, so the host's links are enough). Two processes, driven by the fake
+  pair, so the host's links are enough; since 2026-12-24 it tells the lobby
+  where to link to that player, see "The players' own links"). Two processes, driven by the fake
   client through retail's `autolobby.lua` (`CreateLobby` with autolaunch),
   host, join, launch and play in lockstep, the client hearing `Lobby`,
   `Launching`. `EjectPlayer` ejects through the session (M218e); a desync
@@ -178,3 +179,37 @@ the same.
 - **Data:** `data.lan_game`, `data.lan_game_quit`, `data.gpgnet_lobby`,
   `data.gpgnet_game` over UDP; `data.gpgnet_game_relayed` through a relay
   standing in for the ICE adapter, losing 5%.
+
+## The players' own links (2026-12-24)
+Moho's lobby connects every pair of players. The lobby here was a star through
+the host, so a game ended with its host, and a client's orders took two trips.
+
+- **Who calls whom.** A joiner opens a port of its own (its lobby's, over UDP)
+  and tells the host. The host tells each pair where the other is, with a
+  random key only the two get; the one with the higher uid connects, says its
+  uid and the key, and is answered with the same. An address is the one the
+  host sees the player come from; its own, for two behind one router; the
+  host's, for a player on the host's machine; or `ConnectToPeer`'s, which
+  overrides all of these (an ICE adapter's port for that player).
+- **Routers.** Over UDP the one called sends datagrams the other ignores, so
+  that its router lets the caller in.
+- **No link, no loss.** A pair without a link goes through the host as before.
+  Every client numbers its frames and keeps its last 1,024; when the way
+  between two changes, each tells the other the last it holds, and what
+  follows is sent again. A receiver takes a sender's frames in order, once.
+- **The host leaves.** Before the launch the lobby closes, as Moho's does. In a
+  game the players hear of it as of any other's leaving, drop its source
+  together, and play on over their links. Five seconds on, a player without a
+  link is gone too.
+- **Strangers.** A UDP hello makes a stream only once it brings back what was
+  sent to its address. A connection that doesn't join within
+  `kJoinTimeoutMs` is closed, and at most 64 such are held, 16 from an address:
+  the oldest makes way.
+- **Versions.** Join carries the lobby protocol's number; a side with another
+  is refused ("WrongVersion").
+
+**Unit (`test_lobby_net`, `[mesh]`), over TCP and UDP:** four clients link and
+their frames come once and in order; a link lost mid-game loses no frame, and
+is made again when told where; the host leaves a game of four, then two more
+players, and the rest agree each time; a caller without the pair's key gets
+nowhere.

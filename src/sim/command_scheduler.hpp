@@ -168,10 +168,25 @@ private:
         if (it == sources_.end() || *it != s) sources_.insert(it, s);
     }
 
+    /// The source a kCommandSourceTerminatedCallback ends; -1 for any other command.
+    static f64 ended_source(const ScheduledCommand& c) {
+        if (c.source != kEngineSource || !c.callback ||
+            c.callback->func_name != kCommandSourceTerminatedCallback)
+            return -1;
+        const auto it = c.callback->args.find("Source");
+        const f64* source = it == c.callback->args.end() ? nullptr : std::get_if<f64>(&it->second);
+        return source && *source >= 0 ? *source : -1;
+    }
+
     static void sort_canonical(std::vector<ScheduledCommand>& v) {
         std::stable_sort(v.begin(), v.end(),
                          [](const ScheduledCommand& a, const ScheduledCommand& b) {
                              if (a.source != b.source) return a.source < b.source;
+                             // Peers may agree two players' drops in either order: those
+                             // ending in one beat end by their number on every peer
+                             const f64 ended_a = ended_source(a);
+                             const f64 ended_b = ended_source(b);
+                             if (ended_a != ended_b) return ended_a < ended_b;
                              return a.sequence < b.sequence;
                          });
     }

@@ -206,7 +206,7 @@ bool ground_meets(const map::Heightmap& ground, const Vector3& from, const Vecto
 /// Moho's AI_TestForTerrainBlockage.
 bool ground_hides(const Unit& owner, const Vector3& target, Weapon::Arc arc,
                   const map::Heightmap& ground) {
-    if (owner.is_air_unit()) {
+    if (owner.on_air_layer()) {
         return false;
     }
     Vector3 top = owner.position();

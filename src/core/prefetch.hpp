@@ -9,8 +9,9 @@
 namespace osc {
 
 /// Ask the processor for the cache lines from `p` on, so that a loop finds them there when it
-/// gets to them. Only a hint: any address will do, and nothing but the time changes.
+/// gets to them. Only a hint: nothing but the time changes, and null asks for nothing.
 inline void prefetch(const void* p, std::size_t lines = 1) noexcept {
+    if (!p) return; // (not to be stepped from)
     const char* at = static_cast<const char*>(p);
     for (std::size_t i = 0; i < lines; ++i) {
 #if defined(_MSC_VER) && !defined(__clang__)

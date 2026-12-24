@@ -271,6 +271,9 @@ void App::Window::time_ticks(double ms, u32 ticks) {
     perf_stretch.ticks_timed += ticks;
     const double per_tick = ms / static_cast<double>(ticks);
     perf_stretch.tick_ms_worst = std::max(perf_stretch.tick_ms_worst, per_tick);
+    // (a scripted game's frames are no clock: slower, it would only take more of them)
+    if (auto* session = osc::lua::mp_net_state().session.get(); session && !fixed_step())
+        session->note_ticks(ms, ticks);
     sim_tick_ms_ema = sim_tick_ms_ema <= 0.0 ? per_tick : sim_tick_ms_ema * 0.7 + per_tick * 0.3;
     job_ms = 0;
     job_ticks = 0;
@@ -540,8 +543,8 @@ void App::Window::advance_sim(double dt) {
             // A round is a tick's time at the game's speed, which
             // is every peer's (M218i): the local speed follows it
             auto* session = osc::lua::mp_net_state().session.get();
-            if (game_state_mgr.sim_rate() != session->speed())
-                game_state_mgr.set_sim_rate(session->speed());
+            if (game_state_mgr.sim_rate() != session->pace())
+                game_state_mgr.set_sim_rate(session->pace());
             const int rounds = osc::session_ticks(sim_accumulator, world_interp.one_tick_next,
                                                   sim_dt, osc::sim::SimState::SECONDS_PER_TICK, 4);
             for (int r = 0; r < rounds; ++r) {
@@ -637,8 +640,8 @@ void App::Window::start_sim(double dt) {
     if (osc::lua::mp_net_state().active()) {
         // A lockstep game's rounds, as advance_sim paces them
         auto* session = osc::lua::mp_net_state().session.get();
-        if (game_state_mgr.sim_rate() != session->speed())
-            game_state_mgr.set_sim_rate(session->speed());
+        if (game_state_mgr.sim_rate() != session->pace())
+            game_state_mgr.set_sim_rate(session->pace());
         const int max_rounds = uncapped_sim ? 4 : osc::adaptive_sim_batch(sim_tick_ms_ema, 4);
         const int rounds = osc::session_ticks(sim_accumulator, world_interp.one_tick_next, sim_dt,
                                               sim::SimState::SECONDS_PER_TICK, max_rounds);

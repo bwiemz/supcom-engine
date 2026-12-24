@@ -30,8 +30,6 @@ namespace {
 
 /// Moho's limit on a chat message, serialized.
 constexpr size_t kMaxChatBytes = 1024;
-/// Moho's clients report 50 as their sim rate unless told otherwise.
-constexpr int kMaxSimRate = 50;
 
 constexpr const char* kLocalSpeedChanges = "__osc_local_speed_changes";
 
@@ -174,7 +172,9 @@ int push_session_clients(lua_State* L) {
                    local   ? 0.0
                    : heard ? static_cast<double>(now - peer->last_heard_ms)
                            : -1.0);
-        set_number(L, "maxSP", kMaxSimRate);
+        // The greatest speed it can run the game at (a game alone: Moho's 50)
+        set_number(L, "maxSP",
+                   session ? session->max_speed(source) : sim::LockstepSession::kMaxSpeed);
         lua_pushstring(L, "authorizedCommandSources");
         lua_newtable(L);
         if (!dropped) {
@@ -395,6 +395,13 @@ bool session_speed(i32& rate) {
     if (!session_is_multiplayer()) return false;
     const auto& mp = mp_net_state();
     rate = mp.session ? mp.session->speed() : 0;
+    return true;
+}
+
+bool session_pace(i32& rate) {
+    if (!session_is_multiplayer()) return false;
+    const auto& mp = mp_net_state();
+    rate = mp.session ? mp.session->pace() : 0;
     return true;
 }
 

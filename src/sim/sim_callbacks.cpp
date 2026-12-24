@@ -564,6 +564,10 @@ bool SimState::retarget_command(const SimCallbackEntry& cb,
             o.command->blip = blip ? blip->id : EntityId{};
             o.command->target_pos = blip ? blip->position : to->position();
             o.command->target_point = point;
+            if (o.command->type == CommandType::Guard) {
+                Unit::guard_structure(*o.command,
+                                      to->is_unit() ? static_cast<const Unit*>(to) : nullptr);
+            }
             forget_target(*o.command);
         }
         return true;

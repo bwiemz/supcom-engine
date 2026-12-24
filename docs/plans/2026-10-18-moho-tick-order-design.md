@@ -534,6 +534,9 @@ after none and `OnLostTarget` only for none after a target, as Moho's `UnitWeapo
 keeps the weapon's slot until its next look, which turns it to the next target unheard or drops it; under hold fire
 that look drops a target the weapon doesn't keep (`CAcquireTargetTask::Execute`).*
 
+*Orders' waits: done — an order that returns n is looked at again n−1 ticks on, as Moho's task thread counts it
+(`kTaskRetryTicks`, `kRefuelPollTicks`, an attack's `backoff_wait`, a sacrifice's: 9 ticks for Moho's 10).*
+
 *Rotator signals: done (2026-12-18) — fix/manip-signals: a rotator signals as Moho's `CRotateManipulator` decides it,
 in radians per tick: a free spin once its speed is its target speed, a goal reached exactly, a spin-down once it
 has slowed to a fifth of its target speed and turned home; a slider as Moho's `CSlideManipulator`, at its goal
@@ -552,3 +555,12 @@ a tick only once they cover its cost; an event takes its duration's whole ticks,
 *Grants as amounts: done (2026-10-22) — fix/econ-grant-amount: a unit's consumption request keeps what it was granted, as
 Moho's `CEconRequest`, works at `LimitingRate` and withdraws it, gives its grant to the army's income when it stops; the
 army pools what its requests are short of in floats; `GetEconData` reports what a unit spent.*
+
+*Units let go of in the air: done (2026-12-24): a ground unit a transport, a script (`DetachFrom` and `DetachAll`, unless
+`skipBallistic`) or a parent that is gone lets go of falls from where it hung, as Moho's `CUnitMotion::NotifyDetached` and
+`CalcMoveBallistic`: at the speed it was carried, its orders running, its step the fall's alone. Its landing kills it where
+its footprint doesn't fit, off the playable area, or past 48 degrees or so from upright. Still not Moho's: a carried unit
+keeps its own layer, where `MotionTick` gives it its carrier's.*
+
+*Terrain type and lava damage: closed (2026-12-24). A unit told of the terrain under it (`OnTerrainTypeChange`) was done with
+the surface update; faf-re has no damage from lava in the engine: what a terrain type does to a unit is its script's.*

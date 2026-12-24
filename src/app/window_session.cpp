@@ -310,6 +310,7 @@ void App::Window::finish_launch() {
     // Each player's copy of a save the players agree to
     // (OE-128), as this player's profile keeps its saves
     app.network_profile = osc::lua::current_profile(uiL);
+    app.network_saves.begin_game(session_launch ? session_launch->save_file : "");
     osc::lua::mp_set_save_handler([this](osc::sim::SimState& sim, const std::string& name) {
         app.save_network_game(sim, name);
     });

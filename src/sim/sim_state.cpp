@@ -1184,8 +1184,9 @@ void SimState::crash_impact(Unit& unit, const char* surface) {
     // Nothing will play this death out (no OnImpact, or it broke):
     // finish it, as Kill does when OnKilled fails, rather than leave
     // a dead unit lying there forever.
+    // But one that isn't an aircraft plays its death out from OnKilled, wherever it is.
     e = entity_registry_.find(id);
-    if (handled || !e || e->destroyed()) {
+    if (handled || !e || e->destroyed() || !static_cast<Unit*>(e)->can_fly()) {
         return;
     }
     if (e->lua_table_ref() >= 0) {
@@ -2371,6 +2372,15 @@ void SimState::aim_at_blip(UnitCommand& command) const {
     command.target_pos = blip->position;
 }
 
+void SimState::look_for_rebuilders(const Unit& fallen) {
+    static const CategoryName kRebuilder{"REBUILDER"};
+    entity_registry_.for_each_army_unit(fallen.army(), [&](Unit& u) {
+        if (!u.destroyed() && !u.is_dying() && u.has_category(kRebuilder)) {
+            u.queue_rebuild(fallen);
+        }
+    });
+}
+
 void SimState::pick_target_point(UnitCommand& command) {
     if (!command.target_id) {
         return;
@@ -3349,6 +3359,12 @@ void SimState::dispatch_due_commands() {
                 std::max(player_commands_issued_, base.command_id & 0xFFFFFFu);
         }
         aim_at_blip(base);
+        if (base.type == CommandType::Guard) {
+            const Entity* ward = entity_registry_.find(base.target_id);
+            Unit::guard_structure(base, ward && !ward->destroyed() && ward->is_unit()
+                                            ? static_cast<const Unit*>(ward)
+                                            : nullptr);
+        }
         if (base.factory) {
             apply_factory_command(sc.unit_ids, base, sc.clear_existing);
             return;
@@ -3633,6 +3649,12 @@ void SimState::end_beat(bool ticked) {
                     luaL_unref(L_, LUA_REGISTRYINDEX, ref);
                 }
                 p.set_lua_table_ref(LUA_NOREF);
+                // Its squads' target priorities (SetPrioritizedTargetList) go with it
+                for (int squad = 0; squad < static_cast<int>(Platoon::kSquadClasses); ++squad) {
+                    const int priorities = p.priority_targets_ref(squad);
+                    if (L_ && priorities >= 0) luaL_unref(L_, LUA_REGISTRYINDEX, priorities);
+                    p.set_priority_targets_ref(squad, LUA_NOREF);
+                }
             });
         }
     }
@@ -4453,7 +4475,7 @@ void SimState::update_entities() {
             if (!ce || ce->walk() != Entity::Walk::Stepping || !ce->is_unit()) continue;
             const auto* cu = static_cast<const Unit*>(ce);
             if (cu->destroyed() || cu->is_dying() || cu->parent_entity_id() || cu->transport_id() ||
-                cu->is_stationary_step_fast_path()) {
+                cu->is_crashing() || cu->is_stationary_step_fast_path()) {
                 continue;
             }
             unit_jobs.push_back({j, cu, cu->is_air_unit() ? aircraft++ : 0u});
@@ -4999,7 +5021,7 @@ void SimState::separate_ground_units() {
     entity_registry_.for_each_unit([&](Entity& e) {
         auto& u = static_cast<Unit&>(e);
         u.set_jostled(false);
-        if (u.destroyed() || u.is_dying() || u.is_air_unit() || u.max_speed() <= 0 ||
+        if (u.destroyed() || u.is_dying() || u.on_air_layer() || u.max_speed() <= 0 ||
             u.is_being_built() || u.transport_id() || u.parent_entity_id()) {
             return;
         }

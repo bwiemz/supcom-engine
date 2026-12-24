@@ -17044,8 +17044,8 @@ void test_transport_drop(TestContext& ctx) {
         return;
     }
 
-    // Told to unload 40 away: the cargo is set down only once it is down at
-    // its hover height, each tank on the ground where it hung.
+    // Told to unload 40 away: the cargo is let go only once it is down at
+    // its hover height, and each tank falls to the ground under where it hung.
     lua("IssueTransportUnload({__osc_xport}, {640, GetTerrainHeight(640, 100), 100})");
     f32 dropped_at = -1, peak = 0;
     tick_until(
@@ -17059,10 +17059,16 @@ void test_transport_drop(TestContext& ctx) {
                 }
             }
         },
-        "the transport sets its tanks down", 400, [&] { return dropped_at >= 0; });
+        "the transport lets its tanks go", 400, [&] { return dropped_at >= 0; });
     check(peak > 6.0f && dropped_at >= 0 && std::abs(dropped_at - 3.0f) < 0.05f,
-          fmt::format("it flew up ({:.1f}) and came down to 3 before setting them down ({:.2f})",
+          fmt::format("it flew up ({:.1f}) and came down to 3 before letting them go ({:.2f})",
                       peak, dropped_at));
+    const auto falling = [&] {
+        return std::any_of(tanks.begin(), tanks.end(),
+                           [](const auto* t) { return t && t->is_crashing(); });
+    };
+    check(falling(), "let go of, they fall");
+    tick_until(ctx, "the tanks land", 60, [&] { return !falling(); });
     f32 off_ground = 0, nearest = 1e9f, farthest = 0;
     for (size_t i = 0; i < tanks.size(); ++i) {
         const auto& at = tanks[i]->position();
@@ -17074,8 +17080,11 @@ void test_transport_drop(TestContext& ctx) {
                 nearest, std::hypot(at.x - tanks[j]->position().x, at.z - tanks[j]->position().z));
     }
     lua("__osc_n = __osc_attached(__osc_tanks)");
-    check(number("__osc_n") == 0 && off_ground < 0.01f && nearest > 0.3f && farthest < 4.0f,
-          fmt::format("all 6 set down on the ground under the transport ({:.3f} off it, {:.2f} "
+    const bool alive =
+        std::none_of(tanks.begin(), tanks.end(), [](const auto* t) { return t->is_dying(); });
+    check(number("__osc_n") == 0 && alive && off_ground < 0.01f && nearest > 0.3f &&
+              farthest < 4.0f,
+          fmt::format("all 6 landed alive on the ground under the transport ({:.3f} off it, {:.2f} "
                       "apart at least, {:.1f} out at most)",
                       off_ground, nearest, farthest));
 
@@ -17117,7 +17126,7 @@ void test_transport_drop(TestContext& ctx) {
                       "aboard, {:.1f} from the spot, {:.2f} up)",
                       number("__osc_n"), over_water, altitude(*xport)));
 
-    // A lone tank, with none about to jostle it onto the ground, is set down
+    // A lone tank, with none about to jostle it onto the ground, lands
     // on it all the same.
     if (!lua(R"(
         __osc_x2 = CreateUnitHPR('uea0107', 'ARMY_1', 560, GetTerrainHeight(560, 140), 140, 0, 0, 0)
@@ -17127,8 +17136,9 @@ void test_transport_drop(TestContext& ctx) {
     )"))
         return;
     auto* one = unit("__osc_one");
-    tick_until(ctx, "the lone tank is set down", 400, [&] { return !one || !one->transport_id(); });
-    check(one && !one->transport_id() &&
+    tick_until(ctx, "the lone tank lands", 400,
+               [&] { return !one || (!one->transport_id() && !one->is_crashing()); });
+    check(one && !one->transport_id() && !one->is_dying() &&
               std::abs(one->position().y -
                        terrain->get_surface_height(one->position().x, one->position().z)) < 0.01f,
           fmt::format("a lone tank is set down on the ground ({:.3f} off it)",

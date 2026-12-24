@@ -596,7 +596,7 @@ int entity_Kill(lua_State* L) {
                                    ? sim->entity_registry().find(unit->transport_id())
                                    : nullptr;
         if (carrier && carrier->is_unit()) {
-            sim->transport_detach_unit(static_cast<sim::Unit&>(*carrier), *unit);
+            sim->transport_detach_unit(static_cast<sim::Unit&>(*carrier), *unit, sim->terrain());
         }
         if (carrier || (unit->is_being_built() && unit->fraction_complete() < 0.5f)) {
             lua_pushnumber(L, 10);
@@ -1225,28 +1225,28 @@ static int entity_AttachBoneToEntityBone(lua_State* L) {
     return 1;
 }
 
-static void released(sim::Entity& e, lua_State* L) {
+/// `holder` (null if it is gone) has let go of `e`.
+static void released(sim::Entity& e, const sim::Entity* holder, bool skip_ballistic, lua_State* L) {
     auto* sim = get_sim(L);
     if (!e.is_unit() || !sim) {
         return;
     }
-    auto& unit = static_cast<sim::Unit&>(e);
-    if (unit.is_air_unit()) {
-        unit.fly_on_from_here(sim->terrain());
-    }
+    static_cast<sim::Unit&>(e).let_go((holder ? *holder : e).orientation(), skip_ballistic,
+                                      sim->terrain(), L);
 }
 
+// entity:DetachFrom([skipBallistic]): a ground unit falls from where it hung, or, skipping that,
+// is put on the ground there.
 static int entity_DetachFrom(lua_State* L) {
     auto* self = check_entity(L); if (!self) return 0;
+    const bool skip_ballistic = lua_toboolean(L, 2) != 0;
     if (self->parent_entity_id()) {
         auto* sim = get_sim(L);
-        if (sim) {
-            auto* parent = sim->entity_registry().find(self->parent_entity_id());
-            if (parent) parent->remove_child(self->entity_id());
-        }
+        sim::Entity* parent = sim ? sim->entity_registry().find(self->parent_entity_id()) : nullptr;
+        if (parent) parent->remove_child(self->entity_id());
         self->clear_parent();
         set_attached(*self, false);
-        released(*self, L);
+        released(*self, parent, skip_ballistic, L);
     } else if (self->is_unit() && static_cast<sim::Unit*>(self)->transport_id()) {
         // Cargo is attached to its transport (Moho's Entity::DetachFrom): it lets go, as retail's
         // transports' OnAttachedKilled has one let go of a unit killed where it couldn't stand.
@@ -1254,15 +1254,18 @@ static int entity_DetachFrom(lua_State* L) {
         auto* unit = static_cast<sim::Unit*>(self);
         sim::Entity* transport = sim ? sim->entity_registry().find(unit->transport_id()) : nullptr;
         if (transport && transport->is_unit()) {
-            static_cast<sim::Unit*>(transport)->detach_cargo(
-                {unit->entity_id()}, sim->entity_registry(), L, sim->terrain(), false);
+            static_cast<sim::Unit*>(transport)->detach_cargo({unit->entity_id()},
+                                                             sim->entity_registry(), L,
+                                                             sim->terrain(), false, skip_ballistic);
         }
     }
     return 0;
 }
 
+// entity:DetachAll(bone, skipBallistic)
 static int entity_DetachAll(lua_State* L) {
     auto* self = check_entity(L); if (!self) return 0;
+    const bool skip_ballistic = lua_toboolean(L, 3) != 0;
     i32 bone = -1;
     if (lua_type(L, 2) == LUA_TNUMBER)
         bone = static_cast<i32>(lua_tonumber(L, 2));
@@ -1280,7 +1283,7 @@ static int entity_DetachAll(lua_State* L) {
         if (child) {
             child->clear_parent();
             set_attached(*child, false);
-            released(*child, L);
+            released(*child, self, skip_ballistic, L);
         }
         self->remove_child(c.entity_id);
     }

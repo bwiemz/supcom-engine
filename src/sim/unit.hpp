@@ -1115,6 +1115,11 @@ public:
     /// and half what it had, held to a fifth of its top speed a tick, and it is pushed.
     /// `moving`: it had a spline node to stand on (CUnitMotion::IsMoving).
     void add_impulse(const Vector3& impulse, bool moving);
+    /// AddImpulse that throws the unit into the air: an aircraft's body takes it, any other's
+    /// velocity as above, not held to anything, and it falls (Ballistic) from there, tumbling by
+    /// draws from `random`. Not one that is dead, unfinished, or held by another.
+    void throw_up(const Vector3& impulse, const map::Terrain* terrain, SimRandom& random,
+                  lua_State* L);
     /// CalcMoveCommon with no spline node, on its velocity vector: damped to 0.8 and
     /// braked; under 0.001 a tick it stops. False if it stood still.
     bool coast_moho(const map::Terrain* terrain);
@@ -1222,19 +1227,25 @@ public:
     /// `cmd` at the back of the queue as it is (NotifyUpgrade's copy of an
     /// old unit's orders, a patrol's points in their order).
     void append_command(const UnitCommand& cmd) { command_queue_.push_back(cmd); }
-    /// Its Guard of `from`, if it carries one out, becomes one of `to`.
-    void retarget_guard(EntityId from, EntityId to) {
-        for (UnitCommand& cmd : command_queue_) {
-            if (!cmd.from_guard) {
-                if (cmd.type == CommandType::Guard && cmd.target_id == from) {
-                    cmd.target_id = to;
-                }
-                return;
-            }
-            if (cmd.leash_anchor_id == from) {
-                cmd.leash_anchor_id = to;
-            }
-        }
+    /// Its Guard of `from`, if it carries one out, becomes one of `to`; so does one
+    /// waiting in its queue that names the structure it guards (guard_structure).
+    void retarget_guard(EntityId from, const Unit& to);
+    /// `guard`, a player's Guard order of `ward`: it names a structure's blueprint and where
+    /// the structure stands, as Moho's right-click Guard does, so that a REBUILDER rebuilds
+    /// it (queue_rebuild). A script's Guard (IssueGuard) names none.
+    static void guard_structure(UnitCommand& guard, const Unit* ward);
+    /// A structure to rebuild (Moho's builder keeps such a queue): what fell, and where.
+    struct Rebuild {
+        std::string blueprint_id;
+        Vector3 at;
+        EntityId fallen; ///< its site is free once this unit is gone
+    };
+    /// A structure of its army died: a REBUILDER one of whose Guard orders names that
+    /// blueprint at that spot is to rebuild it (Moho's LookForStructureRebuilder).
+    void queue_rebuild(const Unit& fallen);
+    const std::vector<Rebuild>& rebuilds() const {
+        static const std::vector<Rebuild> kNone;
+        return structure_cold_ ? structure_cold_->rebuilds : kNone;
     }
     void clear_commands(const char* source = "?");
     /// Moho's IAiNavigator::AbortMove (CAiNavigatorImpl, CAiNavigatorAir).
@@ -1860,7 +1871,10 @@ public:
     /// A new vertical motion event, told to the script (when `L` is given)
     /// as OnMotionVertEventChange(new, old).
     void set_vert_event(const char* event, lua_State* L);
-    bool is_air_unit() const { return layer_.kind() == UnitLayer::Air; }
+    /// In the air as aircraft are: on the Air layer, and not a ground unit that falls through it.
+    bool is_air_unit() const { return on_air_layer() && (can_fly() || !is_crashing()); }
+    /// On Moho's Air layer, whatever put it there.
+    bool on_air_layer() const { return layer_.kind() == UnitLayer::Air; }
     /// An aircraft, flying or landed (MotionType Air).
     bool can_fly() const { return motion_type_.kind() == MotionType::Air; }
     /// An experimental aircraft made by script starts on the ground (Moho's
@@ -2212,12 +2226,13 @@ public:
     void advance_coords() override;
     bool needs_coord_advance() const override;
 
-    /// Moho's CUnitMotion motion state (EUnitMotionState), as a killed aircraft goes through it:
-    /// Ballistic from the step after it dies in flight, Crashed once its fall has met the ground
-    /// or the water. Scripts hear each change (OnMotionStateChange).
+    /// Moho's CUnitMotion motion state (EUnitMotionState): Ballistic as a unit falls (a killed
+    /// aircraft from the step after it dies in flight, a ground unit let go of in the air), then
+    /// Crashed if it is dead where it meets the ground or the water, None if not. Scripts hear
+    /// each change (OnMotionStateChange).
     enum class MotionState : u8 { None, Ballistic, Crashed };
     MotionState motion_state() const { return motion_state_; }
-    /// Falling, as a killed aircraft does (Ballistic).
+    /// Falling (Ballistic), dead or alive.
     bool is_crashing() const { return motion_state_ == MotionState::Ballistic; }
     /// The torque per unit mass, in world axes, that keeps turning a falling unit (CUnitMotion's
     /// mTorque): drawn as it starts to fall.
@@ -2591,6 +2606,13 @@ public:
     /// origin without one): our AttachPoint bone, or centre, on it, facing
     /// as it does.
     void hang_from(const Unit& transport);
+    /// Moho's CUnitMotion::NotifyDetached, once what held the unit (at orientation `holder`) has
+    /// let go of it: an aircraft flies on from there, any other falls, or with `skip_ballistic`
+    /// is put on the ground by its next tick. Over no `terrain` nothing falls.
+    void let_go(const Quaternion& holder, bool skip_ballistic, const map::Terrain* terrain,
+                lua_State* L);
+    /// What held it is gone, never having let go (MotionTick's Attached, with no attach target).
+    void lose_holder(const map::Terrain* terrain, lua_State* L);
 
     // Carrier storage (M206q; Moho's CAiTransportImpl storage): units a
     // carrier keeps inside -- the aircraft it builds -- beside its cargo
@@ -2665,11 +2687,12 @@ public:
     /// than dropping cargo: a CARRIER that is an air (or pod) staging
     /// platform, with something stored (Moho's dispatch of TransportUnload).
     bool launches_on_unload() const;
-    /// Drop those of `ids` still aboard, in cargo order: each is set down
-    /// where it hung, level, and on the ground when `terrain` is given (M206n).
+    /// Drop those of `ids` still aboard, in cargo order. Over `terrain` a ground unit falls from
+    /// where it hung (let_go), or with `skip_ballistic` is set down on the ground there, level.
     /// Moho's Unit::DetachFrom (`heard` false) leaves out OnTransportDetach.
     void detach_cargo(std::vector<EntityId> ids, EntityRegistry& registry, lua_State* L,
-                      const map::Terrain* terrain = nullptr, bool heard = true);
+                      const map::Terrain* terrain = nullptr, bool heard = true,
+                      bool skip_ballistic = false);
     /// Whether the unit's footprint fits the ground where it is (Moho's
     /// SFootprint::FitsAt): every cell under it passable for it.
     bool footprint_fits(const map::PathfindingGrid& grid) const;
@@ -3131,6 +3154,9 @@ private:
     void transition_between_layers();
     void take_step(f64 dt, SimContext& ctx, bool known_stationary = false);
     void take_dead_step(f64 dt, SimContext& ctx);
+    /// The step of a living unit that falls: Moho's MotionTick in UMS_Ballistic, with no move of
+    /// its own (CalcMoveBallistic).
+    void take_falling_step(f64 dt, SimContext& ctx);
     /// CalcMoveLand, CalcMoveHover or CalcMoveWater of a dead unit, none of them with
     /// CalcMoveCommon's move, then MoveTo.
     void step_dead_on_surface(const map::Terrain* terrain, SimRandom& random, lua_State* L,
@@ -3223,8 +3249,16 @@ private:
     bool guard_finds_work(Unit* ward, const Vector3& point, SimContext& ctx);
     /// Moho's CUnitGuardTask::TryResolveGuardBuildBlueprint.
     const UnitCommand* guard_build_to_take_up(const Unit& ward, SimContext& ctx) const;
-    /// Moho's CUnitGuardTask::DispatchMobileBuildTask.
-    OrderStep take_up_guard_build(UnitCommand& cmd, const Unit& ward, const UnitCommand& build);
+    /// The next structure its guard rebuilds (Moho's BuilderGetNextRebuildStructure), taken
+    /// off rebuilds(): the oldest whose site the fallen one has left. One no Guard of its
+    /// queue names any more is dropped.
+    std::optional<Rebuild> next_rebuild(const EntityRegistry& registry);
+    /// Whether one of its Guard orders names `blueprint_id` at `at`.
+    bool guards_structure(const std::string& blueprint_id, const Vector3& at) const;
+    /// Moho's CUnitGuardTask::DispatchMobileBuildTask: a build of its own for what it is to
+    /// rebuild, or for what `ward` (null: a point) builds. Nothing without either.
+    std::optional<OrderStep> take_up_guard_build(UnitCommand& cmd, const Unit* ward,
+                                                 SimContext& ctx);
     void hand_out_guard_task(UnitCommand& cmd, const Unit* ward, UnitCommand task);
     /// Moho's CUnitGuardTask::SelectAssistOrCaptureCandidateUnit.
     Unit* guard_assist_candidate(Unit& ward, SimContext& ctx) const;
@@ -3376,6 +3410,8 @@ private:
     /// Moho's CUnitMotion::ShouldHoverInsteadOfLand: a transport with a TransportHoverHeight
     /// that is loading or has cargo aboard.
     bool hovers_instead_of_landing() const;
+    /// The torque it tumbles by as it falls, drawn from `random` for a body at `facing`.
+    void draw_tumble(const BodyMass& mass, const Quaternion& facing, SimRandom& random);
     /// CalcMoveAir's dead aircraft: on the Air layer, Ballistic, its tumble drawn, one free fall
     /// step of its flight body under gravity, then its ground collision.
     void start_fall(const map::Terrain* terrain, SimRandom& random, lua_State* L,
@@ -3383,7 +3419,12 @@ private:
     /// CalcMoveBallistic: a tick's fall under gravity, turned by its tumble, to where it meets
     /// the ground or the water.
     void fall(const map::Terrain* terrain, lua_State* L, SimState* sim);
-    void set_motion_state(MotionState next, lua_State* L);
+    /// (`from`: the state its script hears it was in, if not its last: "Attached")
+    void set_motion_state(MotionState next, lua_State* L, const char* from = nullptr);
+    /// Whether a unit that fell alive lives where it lands (CalcMoveBallistic): its footprint fits
+    /// there (`from`, where its last step began), it is on the playable area, and it is upright.
+    bool survives_landing(const Vector3& from, const map::Terrain* terrain,
+                          const SimState& sim) const;
     /// A transport flies to the point and drops all its cargo.
     OrderStep order_transport_unload(UnitCommand& cmd, SimContext& ctx);
     /// Whether any of `ids` (none: any cargo at all) is aboard.
@@ -3599,6 +3640,7 @@ private:
         std::vector<UnitCommand> rally_orders;
         std::string build_order;
         std::string assist_pending_bp;
+        std::vector<Rebuild> rebuilds;
         f64 build_time = 0;
         f64 build_cost_mass = 0;
         f64 build_cost_energy = 0;

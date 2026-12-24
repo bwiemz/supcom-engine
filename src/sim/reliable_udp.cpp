@@ -1,5 +1,6 @@
 #include "sim/reliable_udp.hpp"
 
+#include "core/sha256.hpp"
 #include "sim/socket_platform.hpp"
 
 #include <spdlog/spdlog.h>
@@ -104,12 +105,14 @@ namespace {
 /// Every datagram starts with this, then its type and its stream's tag.
 constexpr u8 kMagic = 0xA7;
 enum Type : u8 {
-    kHello = 1,   ///< a joiner opening a stream
+    kHello = 1,   ///< a joiner opening a stream; then the cookie, once it has one
     kWelcome = 2, ///< the answer
     kData = 3,    ///< u32 segment, u32 next expected from the peer, bytes
     kAck = 4,     ///< u32 next expected from the peer
     kBye = 5,
     kDataBundle = 6, ///< u32 next expected, u8 count, {u32 seq, u16 len, bytes}...
+    kCookie = 7,     ///< the answer to a hello without its cookie: u64 cookie
+    kOpenWay = 8,    ///< nothing: it is for the routers between (open_way)
 };
 /// Redundant bundling caps: small lockstep frames piggyback recent unacked frames
 /// so a single lost datagram recovers on the next frame instead of waiting for RTO.
@@ -143,6 +146,15 @@ u32 get_u32(const std::vector<u8>& d, size_t at) {
     return v;
 }
 
+void put_u64(std::vector<u8>& out, u64 v) {
+    put_u32(out, static_cast<u32>(v));
+    put_u32(out, static_cast<u32>(v >> 32));
+}
+
+u64 get_u64(const std::vector<u8>& d, size_t at) {
+    return get_u32(d, at) | (static_cast<u64>(get_u32(d, at + 4)) << 32);
+}
+
 std::vector<u8> header(u8 type, u32 tag) {
     std::vector<u8> d{kMagic, type};
     put_u32(d, tag);
@@ -166,6 +178,7 @@ struct ReliableUdp::Stream {
     i64 started = 0;
     i64 last_heard = 0;
     i64 last_hello = -1;
+    std::optional<u64> cookie; ///< the listener's, for the next hello
     i64 last_sent = 0;
     // Sending: bytes not yet in a segment, and those unacknowledged
     std::vector<u8> outgoing;
@@ -217,7 +230,27 @@ struct ReliableUdp::Stream {
     bool live() const { return state == State::Open || state == State::Closing; }
 };
 
-ReliableUdp::ReliableUdp(DatagramPort& port) : port_(port) {}
+ReliableUdp::ReliableUdp(DatagramPort& port) : port_(port) {
+    std::random_device random;
+    for (u8& b : secret_) b = static_cast<u8>(random());
+}
+
+u64 ReliableUdp::cookie(const UdpAddress& a, u32 tag) const {
+    std::vector<u8> what;
+    put_u32(what, a.ip);
+    put_u16(what, a.port);
+    put_u32(what, tag);
+    const core::Sha256Digest digest =
+        core::hmac_sha256(secret_.data(), secret_.size(), what.data(), what.size());
+    u64 v = 0;
+    for (size_t i = 0; i < sizeof(v); ++i) v |= static_cast<u64>(digest[i]) << (8 * i);
+    return v;
+}
+
+void ReliableUdp::open_way(const UdpAddress& to) {
+    const std::lock_guard lock(mu_);
+    port_.send_to(to, header(kOpenWay, 0));
+}
 
 ReliableUdp::~ReliableUdp() {
     stop_ = true;
@@ -278,6 +311,13 @@ void ReliableUdp::mark_closed(u32 id, Stream& s) {
         it != addr_to_stream_.end() && it->second == id) {
         addr_to_stream_.erase(it);
     }
+    if (ended_.size() >= kMaxStreams && !ended_.contains(key)) ended_.erase(ended_.begin());
+    ended_[key] = s.tag;
+}
+
+void ReliableUdp::answer_ended(const UdpAddress& from, u32 tag) const {
+    const auto it = ended_.find(addr_key(from));
+    if (it != ended_.end() && it->second == tag) port_.send_to(from, header(kBye, tag));
 }
 
 void ReliableUdp::reap_closed_streams() {
@@ -311,6 +351,7 @@ ReliableUdp::Stream* ReliableUdp::by_address(const UdpAddress& a) const {
 void ReliableUdp::send_control(const Stream& s, u8 type) const {
     std::vector<u8> d = header(type, s.tag);
     if (type == kAck) put_u32(d, s.expected);
+    if (type == kHello && s.cookie) put_u64(d, *s.cookie);
     port_.send_to(s.peer, d);
 }
 
@@ -329,6 +370,15 @@ void ReliableUdp::on_datagram(const UdpAddress& from, const std::vector<u8>& d) 
             return;
         }
         if (!listening_) return;
+        // Nothing is kept for an address until its sender has shown that it
+        // gets what is sent there
+        const u64 expected = cookie(from, tag);
+        if (d.size() < 14 || get_u64(d, 6) != expected) {
+            std::vector<u8> ask = header(kCookie, tag);
+            put_u64(ask, expected);
+            port_.send_to(from, ask);
+            return;
+        }
         if (s) mark_closed(s_id, *s); // the peer started over
         if (streams_.size() >= kMaxStreams) {
             reap_closed_streams();
@@ -347,7 +397,10 @@ void ReliableUdp::on_datagram(const UdpAddress& from, const std::vector<u8>& d) 
         accepted_.push_back(id);
         return;
     }
-    if (!s || s->tag != tag) return; // another stream's, or a stale one's
+    if (!s || s->tag != tag) { // another stream's, or a stale one's
+        if (type != kBye) answer_ended(from, tag);
+        return;
+    }
     s->last_heard = now_;
     const auto acknowledge = [&](u32 next) {
         auto end = s->unacked.lower_bound(next);
@@ -394,6 +447,13 @@ void ReliableUdp::on_datagram(const UdpAddress& from, const std::vector<u8>& d) 
         }
     };
     switch (type) {
+    case kCookie:
+        if (s->state == State::Connecting && d.size() >= 14 && s->cookie != get_u64(d, 6)) {
+            s->cookie = get_u64(d, 6);
+            s->last_hello = now_;
+            send_control(*s, kHello);
+        }
+        return;
     case kWelcome:
         if (s->state == State::Connecting) {
             if (now_ >= s->started) s->note_rtt(now_ - s->started);
@@ -595,6 +655,12 @@ UdpAddress ReliableUdp::address(u32 id) const {
     const std::lock_guard lock(mu_);
     const Stream* s = find(id);
     return s ? s->peer : UdpAddress{};
+}
+
+i64 ReliableUdp::quiet_ms(u32 id) const {
+    const std::lock_guard lock(mu_);
+    const Stream* s = find(id);
+    return s && s->state == State::Open ? now_ - s->last_heard : 0;
 }
 
 i64 ReliableUdp::srtt_ms(u32 id) const {

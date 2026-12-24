@@ -21,6 +21,7 @@ extern "C" {
 #include <algorithm>
 #include <chrono>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -402,9 +403,9 @@ struct LuaGuard {
     LuaGuard& operator=(const LuaGuard&) = delete;
 };
 
-osc::sim::EntityId spawn_mover(osc::sim::SimState& sim) {
+osc::sim::EntityId spawn_mover(osc::sim::SimState& sim, osc::i32 army = 0) {
     auto u = std::make_unique<osc::sim::Unit>();
-    u->set_army(0);
+    u->set_army(army);
     u->set_max_speed(5.0f);
     return sim.entity_registry().register_entity(std::move(u));
 }
@@ -484,6 +485,225 @@ TEST_CASE("Three sims play in lockstep over the lobby's connections (M218c)", "[
 
 namespace {
 
+/// A host and `clients` who joined it one after another, all linked to each other.
+struct Meshed {
+    std::unique_ptr<Side> host = std::make_unique<Side>("Host");
+    std::vector<std::unique_ptr<Side>> clients;
+    explicit Meshed(size_t count) {
+        REQUIRE(host->net.host(0, 1));
+        for (size_t i = 0; i < count; ++i) {
+            auto& c = *clients.emplace_back(std::make_unique<Side>("C" + std::to_string(i + 1)));
+            REQUIRE(c.net.join("127.0.0.1", host->net.port()));
+            REQUIRE(pump(sides(), [&] { return c.net.joined(); }));
+        }
+        REQUIRE(pump(sides(), [&] { return linked(count - 1); }, 5000));
+    }
+    std::vector<Side*> sides() const {
+        std::vector<Side*> out;
+        if (host) out.push_back(host.get());
+        for (const auto& c : clients) out.push_back(c.get());
+        return out;
+    }
+    bool linked(size_t each) const {
+        return std::all_of(clients.begin(), clients.end(),
+                           [&](const auto& c) { return c->net.links() == each; });
+    }
+};
+
+/// "0", "1", ... as frames
+Frames numbered(int count) {
+    Frames out;
+    for (int i = 0; i < count; ++i) out.push_back(bytes(std::to_string(i)));
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("The clients of a lobby link to each other", "[lobby][mesh]") {
+    g_transport = GENERATE(osc::sim::LobbyTransport::Tcp, osc::sim::LobbyTransport::Udp);
+    Meshed m(4);
+    CHECK(m.host->net.links() == 0); // everyone's connection comes to it
+    // A game's frames, over the links and from the host: each once, in order
+    for (int i = 0; i < 20; ++i)
+        for (Side* s : m.sides()) s->net.send_game(bytes(std::to_string(i)));
+    for (Side* s : m.sides()) {
+        std::map<osc::u32, Frames> got;
+        REQUIRE(pump(m.sides(), [&] {
+            for (auto& f : s->net.take_game()) got[f.sender].push_back(std::move(f.bytes));
+            return std::count_if(got.begin(), got.end(),
+                                 [](const auto& g) { return g.second.size() >= 20; }) == 4;
+        }));
+        CHECK(got.count(s->net.local_uid()) == 0);
+        for (const auto& [from, frames] : got) CHECK(frames == numbered(20));
+    }
+    // A player who leaves is gone from the others' links
+    const osc::u32 gone = m.clients.back()->net.local_uid();
+    m.clients.pop_back();
+    REQUIRE(pump(m.sides(), [&] {
+        return m.linked(2) && std::all_of(m.clients.begin(), m.clients.end(), [&](const auto& c) {
+                   return c->saw(Kind::PeerLeft, gone);
+               });
+    }));
+}
+
+TEST_CASE("A lost link costs no frames: they go through the host", "[lobby][mesh]") {
+    g_transport = GENERATE(osc::sim::LobbyTransport::Tcp, osc::sim::LobbyTransport::Udp);
+    // The link closed by the one that called, or by the one it called
+    const size_t closer = GENERATE(0, 1);
+    Meshed m(2);
+    Side& a = *m.clients[0];
+    Side& b = *m.clients[1];
+    Frames at_a;
+    Frames at_b;
+    std::vector<osc::u32> from;
+    for (int i = 0; i < 200; ++i) {
+        a.net.send_game(bytes(std::to_string(i)));
+        b.net.send_game(bytes(std::to_string(i)));
+        if (i == 100) {
+            m.clients[closer]->net.unlink(m.clients[1 - closer]->net.local_uid());
+            // On both sides, or the other would link to it again
+            m.clients[1 - closer]->net.unlink(m.clients[closer]->net.local_uid());
+        }
+        // Each side reads in its own time
+        if (i % 3 == 0) (void)a.net.poll(now_ms());
+        if (i % 5 == 0) (void)b.net.poll(now_ms());
+        if (i % 7 == 0) (void)m.host->net.poll(now_ms());
+    }
+    REQUIRE(pump(m.sides(), [&] {
+        take(a, at_a, from);
+        take(b, at_b, from);
+        return at_a.size() >= 200 && at_b.size() >= 200;
+    }));
+    CHECK(at_a == numbered(200));
+    CHECK(at_b == numbered(200));
+    CHECK(m.linked(0));
+    // Told where the other is, it links to it again
+    Side& caller = a.net.local_uid() > b.net.local_uid() ? a : b;
+    Side& called = &caller == &a ? b : a;
+    caller.net.connect_to_peer(called.net.local_uid(), "127.0.0.1", called.net.link_port());
+    REQUIRE(pump(m.sides(), [&] { return m.linked(1); }, 5000));
+    a.net.send_game(bytes("again"));
+    REQUIRE(pump(m.sides(), [&] {
+        take(b, at_b, from);
+        return at_b.size() > 200;
+    }));
+    CHECK(at_b.back() == bytes("again"));
+}
+
+TEST_CASE("The players play on when the host leaves", "[lobby][mesh][lockstep]") {
+    g_transport = GENERATE(osc::sim::LobbyTransport::Tcp, osc::sim::LobbyTransport::Udp);
+    using osc::sim::LobbyGameTransport;
+    using osc::sim::LockstepSession;
+    using osc::sim::SimState;
+    struct Player {
+        LuaGuard lua;
+        SimState sim{lua.L, nullptr};
+        std::unique_ptr<LobbyGameTransport> net;
+        std::unique_ptr<LockstepSession> session;
+        /// As the game does, a round: the players lost are ejected, and
+        /// those dropped cut off
+        void round(bool send) {
+            if (send) session->send_frame();
+            session->receive_and_advance();
+            for (const osc::u32 uid : net->take_lost()) session->eject(uid);
+            for (const osc::u32 source : session->take_dropped()) net->disconnect(source);
+        }
+    };
+    // The lobby: a host (uid 0) and three players, linked to each other
+    std::vector<std::unique_ptr<LobbyNet>> lobby;
+    const auto poll_until = [&](const std::function<bool()>& done) {
+        const osc::i64 deadline = now_ms() + 5000;
+        while (now_ms() < deadline && !done()) {
+            for (const auto& n : lobby) (void)n->poll(now_ms());
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return done();
+    };
+    lobby.push_back(std::make_unique<LobbyNet>("Host", 8, g_transport));
+    REQUIRE(lobby[0]->host(0, 99));
+    for (size_t i = 1; i <= 3; ++i) {
+        lobby.push_back(std::make_unique<LobbyNet>("P" + std::to_string(i), 8, g_transport));
+        REQUIRE(lobby[i]->join("127.0.0.1", lobby[0]->port()));
+        REQUIRE(poll_until([&] { return lobby[i]->joined(); }));
+        REQUIRE(lobby[i]->local_uid() == i);
+    }
+    REQUIRE(poll_until([&] {
+        return std::all_of(lobby.begin() + 1, lobby.end(),
+                           [](const auto& n) { return n->links() == 2; });
+    }));
+    lobby[0]->stop_joining();
+    std::vector<std::unique_ptr<Player>> players;
+    osc::sim::EntityId id;
+    for (auto& n : lobby) {
+        auto& p = *players.emplace_back(std::make_unique<Player>());
+        p.sim.set_victory_condition("sandbox");
+        for (const char* army : {"ARMY_1", "ARMY_2", "ARMY_3", "ARMY_4"})
+            p.sim.add_army(army, army);
+        id = spawn_mover(p.sim, 2); // the third player's
+        const osc::u32 uid = n->local_uid();
+        p.net = std::make_unique<LobbyGameTransport>(std::move(n), now_ms);
+        p.session = std::make_unique<LockstepSession>(p.sim, *p.net, uid,
+                                                      std::vector<osc::u32>{0, 1, 2, 3});
+    }
+    // Play until every sim is at `beat`
+    const auto play_to = [&](osc::u32 beat) {
+        const osc::i64 until = now_ms() + 10000;
+        const auto behind = [&](const auto& p) { return p->sim.beat_count() < beat; };
+        while (now_ms() < until && std::any_of(players.begin(), players.end(), behind)) {
+            for (const auto& p : players) p->round(p->sim.beat_count() < beat);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return std::none_of(players.begin(), players.end(), behind);
+    };
+    const auto agree = [&] {
+        for (const auto& p : players) {
+            CHECK_FALSE(p->session->desynced());
+            CHECK_FALSE(p->session->ejected());
+            CHECK(p->session->has_dropped(0));
+        }
+    };
+    REQUIRE(play_to(20));
+
+    // The host quits; the others drop it together, and play on
+    players.erase(players.begin());
+    REQUIRE(play_to(60));
+    agree();
+    for (const auto& p : players) {
+        CHECK(p->sim.army_at(0)->is_defeated());
+        CHECK_FALSE(p->sim.army_at(2)->is_defeated());
+        CHECK(p->net->net().peers().size() == 2);
+        CHECK(p->net->net().links() == 2);
+    }
+    // An order still reaches the others, and so does the chat
+    osc::sim::UnitCommand move;
+    move.type = osc::sim::CommandType::Move;
+    move.target_pos = {400.0f, 0.0f, 0.0f};
+    players[1]->session->submit_local({id}, move, true);
+    players[1]->net->send_data(3, bytes("still here"));
+    REQUIRE(play_to(90));
+    agree();
+    for (const auto& p : players) {
+        const auto* moved = static_cast<osc::sim::Unit*>(p->sim.entity_registry().find(id));
+        CHECK(moved->position().x > 0.0f);
+    }
+    const auto chat = players[2]->net->take_data();
+    REQUIRE(chat.size() == 1);
+    CHECK(chat[0].uid == 2);
+    CHECK(chat[0].payload == bytes("still here"));
+
+    // Another goes, and the last two still agree; then the last plays alone
+    players.erase(players.begin());
+    REQUIRE(play_to(130));
+    agree();
+    CHECK(players[0]->session->has_dropped(1));
+    players.erase(players.begin());
+    REQUIRE(play_to(170));
+    CHECK(players[0]->session->has_dropped(2));
+    CHECK(players[0]->net->net().peers().empty());
+}
+
+namespace {
+
 osc::sim::net::socket_t connect_raw_tcp(osc::u16 port) {
     osc::sim::net::startup();
     const osc::sim::net::socket_t s = socket(AF_INET, SOCK_STREAM, 0);
@@ -499,7 +719,7 @@ osc::sim::net::socket_t connect_raw_tcp(osc::u16 port) {
     return s;
 }
 
-std::vector<osc::u8> build_join_frame(const std::string& name) {
+std::vector<osc::u8> build_join_frame(const std::string& name, osc::u8 protocol = 2) {
     std::vector<osc::u8> msg;
     msg.push_back(1); // Msg::Join
     const osc::u32 len = static_cast<osc::u32>(name.size());
@@ -507,6 +727,8 @@ std::vector<osc::u8> build_join_frame(const std::string& name) {
     msg.insert(msg.end(), name.begin(), name.end());
     msg.push_back(0); // has_uid = 0
     for (int i = 0; i < 4; ++i) msg.push_back(0);
+    msg.push_back(protocol);
+    for (int i = 0; i < 8; ++i) msg.push_back(0); // where it takes links: nowhere
     std::vector<osc::u8> framed;
     osc::sim::net::frame_message(framed, msg);
     return framed;
@@ -516,6 +738,9 @@ std::vector<osc::u8> build_game_frame(const std::string& payload) {
     std::vector<osc::u8> msg;
     msg.push_back(10);                            // Msg::Game
     for (int i = 0; i < 4; ++i) msg.push_back(0); // from (ignored by host)
+    msg.push_back(1);                             // its first
+    for (int i = 0; i < 3; ++i) msg.push_back(0);
+    for (int i = 0; i < 4; ++i) msg.push_back(0); // to no one else
     const osc::u32 len = static_cast<osc::u32>(payload.size());
     for (osc::u32 i = 0; i < 4; ++i) msg.push_back(static_cast<osc::u8>((len >> (8u * i)) & 0xFFu));
     msg.insert(msg.end(), payload.begin(), payload.end());
@@ -599,4 +824,99 @@ TEST_CASE("Slow non-reading TCP client cannot block the host thread (2.5)", "[lo
     }));
     CHECK(at_alice.back() == bytes("still-alive"));
     osc::sim::net::close_socket(staller);
+}
+
+TEST_CASE("Only the player the host names can link to a client", "[lobby][mesh][security]") {
+    g_transport = osc::sim::LobbyTransport::Tcp;
+    Meshed m(2);
+    Side& a = *m.clients[0]; // uid 1, which the other calls
+    REQUIRE(a.net.link_port() != 0);
+    const osc::sim::net::socket_t forger = connect_raw_tcp(a.net.link_port());
+    REQUIRE(forger != osc::sim::net::kInvalidSocket);
+    std::vector<osc::u8> hello;
+    hello.push_back(13); // Msg::LinkHello
+    hello.push_back(2);  // as uid 2
+    for (int i = 0; i < 3; ++i) hello.push_back(0);
+    for (int i = 0; i < 8; ++i) hello.push_back(0x55); // not the pair's key
+    std::vector<osc::u8> framed;
+    osc::sim::net::frame_message(framed, hello);
+    REQUIRE(osc::sim::net::send_all(forger, framed.data(), framed.size()));
+    const auto game = build_game_frame("forged");
+    (void)osc::sim::net::send_all(forger, game.data(), game.size());
+    for (int i = 0; i < 20; ++i) {
+        for (Side* s : m.sides()) (void)s->net.poll(now_ms());
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    CHECK(a.net.take_game().empty());
+    // The link that was there stands
+    CHECK(m.linked(1));
+    m.clients[1]->net.send_game(bytes("mine"));
+    Frames got;
+    std::vector<osc::u32> from;
+    REQUIRE(pump(m.sides(), [&] {
+        take(a, got, from);
+        return !got.empty();
+    }));
+    CHECK(got == Frames{bytes("mine")});
+    osc::sim::net::close_socket(forger);
+}
+
+TEST_CASE("A player of another version is told so", "[lobby]") {
+    g_transport = osc::sim::LobbyTransport::Tcp;
+    Side host("Host");
+    REQUIRE(host.net.host(0, 1));
+    const osc::sim::net::socket_t old = connect_raw_tcp(host.net.port());
+    REQUIRE(old != osc::sim::net::kInvalidSocket);
+    const auto join = build_join_frame("Old", 1);
+    REQUIRE(osc::sim::net::send_all(old, join.data(), join.size()));
+    std::vector<osc::u8> answer;
+    osc::sim::net::set_blocking(old, false);
+    REQUIRE(pump({&host}, [&] {
+        osc::u8 tmp[256];
+        const auto n = recv(old, reinterpret_cast<char*>(tmp), sizeof(tmp), 0);
+        if (n > 0) answer.insert(answer.end(), tmp, tmp + n);
+        return n == 0; // and then its connection is closed
+    }));
+    const std::string text(answer.begin(), answer.end());
+    CHECK(text.find("WrongVersion") != std::string::npos);
+    CHECK(host.net.peers().empty());
+    osc::sim::net::close_socket(old);
+}
+
+TEST_CASE("Those who connect and never join make way for a player", "[lobby][security]") {
+    g_transport = osc::sim::LobbyTransport::Tcp;
+    Side host("Host");
+    REQUIRE(host.net.host(0, 1));
+    // Whether the host has closed `s`
+    const auto closed = [](osc::sim::net::socket_t s) {
+        char byte = 0;
+        const auto n = recv(s, &byte, 1, 0);
+        return n == 0 || (n < 0 && !osc::sim::net::would_block());
+    };
+    std::vector<osc::sim::net::socket_t> silent;
+    const auto open = [&] {
+        return std::count_if(silent.begin(), silent.end(), [&](auto s) { return !closed(s); });
+    };
+    for (size_t i = 0; i < 3 * LobbyNet::kMaxStrangersFrom; ++i) {
+        const auto s = connect_raw_tcp(host.net.port());
+        REQUIRE(s != osc::sim::net::kInvalidSocket);
+        osc::sim::net::set_blocking(s, false);
+        silent.push_back(s);
+        (void)host.net.poll(now_ms());
+    }
+    // So many from one address are kept, the newest
+    const auto most = static_cast<std::ptrdiff_t>(LobbyNet::kMaxStrangersFrom);
+    REQUIRE(pump({&host}, [&] { return open() == most; }));
+    CHECK(closed(silent.front()));
+    CHECK_FALSE(closed(silent.back()));
+    // A player joins all the same
+    Side a("Alice");
+    REQUIRE(a.net.join("127.0.0.1", host.net.port()));
+    REQUIRE(pump({&host, &a}, [&] { return a.net.joined(); }));
+    // The silent ones are closed in time, the player is not
+    (void)host.net.poll(now_ms() + LobbyNet::kJoinTimeoutMs + 1000);
+    REQUIRE(pump({&host, &a}, [&] { return open() == 0; }));
+    CHECK(host.net.peers().size() == 1);
+    CHECK(a.net.joined());
+    for (const auto s : silent) osc::sim::net::close_socket(s);
 }

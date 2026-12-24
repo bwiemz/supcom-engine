@@ -1,10 +1,15 @@
-// A killed aircraft's fall, as Moho's CUnitMotion drives it (faf-re unit/CUnitMotion.cpp):
+// How units fall, as Moho's CUnitMotion drives it (faf-re unit/CUnitMotion.cpp). A killed aircraft:
 // CalcMoveAir (0x006BF150 on) puts a dead aircraft still in flight on the Air layer and into
 // UMS_Ballistic, draws its tumble from the sim's stream, and lets its flight body fall one
 // step; MotionTick then gives each tick to CalcMoveBallistic (0x006C0290), which falls by
 // gravity along the last tick's move, turns by the tumble, and stops where the step meets the
 // ground or the water (STIMap::SurfaceIntersection). There the unit takes that layer, its
 // script hears OnImpact, and it is Crashed: MotionTick moves it no more.
+//
+// A ground unit let go of in the air (NotifyDetached: a transport's cargo, or a script's
+// DetachFrom) falls the same way, from the speed it was carried at. Alive where it lands, it
+// drives on from there, unless it can't stand there, is off the map's playable area or isn't
+// upright: that kills it. One thrown up (AddImpulse, by a MetaImpact) falls so too, tumbling.
 
 #include "sim/unit.hpp"
 
@@ -75,7 +80,7 @@ bool Unit::hovers_instead_of_landing() const {
            (has_unit_state("TransportLoading") || !cargo_ids().empty());
 }
 
-void Unit::set_motion_state(MotionState next, lua_State* L) {
+void Unit::set_motion_state(MotionState next, lua_State* L, const char* from) {
     if (next == motion_state_) {
         return;
     }
@@ -92,7 +97,7 @@ void Unit::set_motion_state(MotionState next, lua_State* L) {
     if (lua_isfunction(L, -1)) {
         lua_pushvalue(L, self);
         lua_pushstring(L, motion_state_name(next));
-        lua_pushstring(L, motion_state_name(old));
+        lua_pushstring(L, from ? from : motion_state_name(old));
         if (lua_pcall(L, 3, 0, 0) != 0) {
             const char* err = lua_tostring(L, -1);
             const std::string message =
@@ -168,20 +173,69 @@ void Unit::step_dead_on_surface(const map::Terrain* terrain, SimRandom& random, 
     }
 }
 
+void Unit::draw_tumble(const BodyMass& mass, const Quaternion& facing, SimRandom& random) {
+    // A draw per axis, x first, over its inverse inertia, turned to the world.
+    const Vector3 range = tumble_range(mass.inv_inertia);
+    Vector3 drawn;
+    drawn.x = random.range(-range.x, range.x);
+    drawn.y = random.range(-range.y, range.y);
+    drawn.z = random.range(-range.z, range.z);
+    tumble_torque_ = sim::tumble_torque(facing, mass.inv_inertia, drawn);
+}
+
+void Unit::throw_up(const Vector3& impulse, const map::Terrain* terrain, SimRandom& random,
+                    lua_State* L) {
+    if (dying_ || is_being_built_ || !has_motion() || attached()) {
+        return;
+    }
+    const BodyMass mass = body_mass();
+    if (can_fly()) {
+        if (mass.mass > 0.0f) {
+            air_velocity_.x += impulse.x / mass.mass;
+            lift_velocity_ += impulse.y / mass.mass;
+            air_velocity_.z += impulse.z / mass.mass;
+        }
+        return;
+    }
+    if (!terrain) { // it would fall for ever
+        return;
+    }
+    if (navigator_.busy()) { // CUnitMotion::IsMoving
+        in_state_transition_ = true;
+    }
+    const auto half_as_well = [&](const Vector3& had) {
+        return Vector3{impulse.x + had.x * 0.5f, impulse.y + had.y * 0.5f,
+                       impulse.z + had.z * 0.5f};
+    };
+    motion_velocity_ = half_as_well(motion_velocity_);
+    motion_accel_ = half_as_well(motion_accel_);
+    fall_orientation_ = orientation();
+    draw_tumble(mass, fall_orientation_, random);
+    if (layer_ != "Air") {
+        set_layer_with_callback("Air", L);
+    }
+    set_motion_state(MotionState::Ballistic, L);
+    if (!in_registry()) {
+        return;
+    }
+    // A tick of it at once, which its fall goes on from.
+    const Vector3& at = position();
+    const Vector3& v = motion_velocity_;
+    set_position({at.x + v.x * kBodyStep, at.y + v.y * kBodyStep, at.z + v.z * kBodyStep});
+    set_orientation(orientation());
+    advance_coords();
+    surface_collision_ = false;
+    pushed_ = true;
+}
+
 void Unit::start_fall(const map::Terrain* terrain, SimRandom& random, lua_State* L,
                       const SimState* sim) {
     if (layer_ != "Air") {
         set_layer_with_callback("Air", L);
     }
     set_motion_state(MotionState::Ballistic, L);
-    // Its tumble: a draw per axis, x first, over its inverse inertia, turned to the world.
     const BodyMass mass = body_mass();
-    const Vector3 range = tumble_range(mass.inv_inertia);
-    Vector3 drawn;
-    drawn.x = random.range(-range.x, range.x);
-    drawn.y = random.range(-range.y, range.y);
-    drawn.z = random.range(-range.z, range.z);
-    tumble_torque_ = sim::tumble_torque(pending_orientation(), mass.inv_inertia, drawn);
+    draw_tumble(mass, pending_orientation(), random);
 
     // No control this beat: SPhysBody::IntegrateFreefallStep with no force and no torque.
     const Vector3 pos = pending_position();
@@ -205,6 +259,64 @@ void Unit::start_fall(const map::Terrain* terrain, SimRandom& random, lua_State*
     set_position({body.centre.x - turned.x, body.centre.y - turned.y, body.centre.z - turned.z});
 }
 
+void Unit::let_go(const Quaternion& holder, bool skip_ballistic, const map::Terrain* terrain,
+                  lua_State* L) {
+    if (!has_motion()) {
+        return;
+    }
+    // Carried, it had no speed of its own (MotionTick's Attached). It is to go back from its
+    // holder.
+    motion_velocity_ = {};
+    motion_accel_ = {};
+    const Vector3 ahead = forward_of(holder);
+    const Vector3& at = position();
+    set_motion_target({at.x - ahead.x, at.y - ahead.y, at.z - ahead.z});
+    surface_collision_ = true;
+    if (!skip_ballistic && terrain) { // without any, it would fall for ever
+        if (!can_fly()) {
+            tumble_torque_ = {}; // it falls as it hung
+            set_motion_state(MotionState::Ballistic, L, "Attached");
+        }
+        if (in_registry() && layer_ != "Air") {
+            set_layer_with_callback("Air", L);
+        }
+    }
+    if (in_registry() && can_fly() && is_air_unit()) {
+        fly_on_from_here(terrain);
+    }
+}
+
+void Unit::lose_holder(const map::Terrain* terrain, lua_State* L) {
+    transport_id_ = EntityId();
+    clear_parent();
+    set_unit_state("Attached", false);
+    let_go(orientation(), false, terrain, L);
+}
+
+bool Unit::survives_landing(const Vector3& from, const map::Terrain* terrain,
+                            const SimState& sim) const {
+    // OCCUPY_FootprintFits where its last step began; afloat, a place under water is none.
+    u8 fits = sim.footprint_fits_at(footprint(), from.x, from.z);
+    if (layer_ == "Water") {
+        fits &= static_cast<u8>(~blueprints::occupancy::kSub);
+    }
+    if (fits == 0) {
+        return false;
+    }
+    const Vector3& at = position();
+    const bool bounded = sim.has_playable_rect();
+    const f32 x0 = bounded ? sim.playable_x0() : 0.0f;
+    const f32 z0 = bounded ? sim.playable_z0() : 0.0f;
+    const f32 x1 = bounded ? sim.playable_x1() : static_cast<f32>(terrain->map_width());
+    const f32 z1 = bounded ? sim.playable_z1() : static_cast<f32>(terrain->map_height());
+    if (x0 > at.x || z0 > at.z || at.x > x1 || at.z > z1) {
+        return false;
+    }
+    constexpr f32 kUpright = 0.667f; // the least its up axis may point up
+    const Quaternion& q = orientation();
+    return 1.0f - 2.0f * (q.x * q.x + q.z * q.z) >= kUpright;
+}
+
 void Unit::fall(const map::Terrain* terrain, lua_State* L, SimState* sim) {
     // In the air its velocity is its last tick's move (Unit::GetVelocity), and gravity adds a
     // tick's pull to it.
@@ -223,6 +335,9 @@ void Unit::fall(const map::Terrain* terrain, lua_State* L, SimState* sim) {
         air_spin_ = spin.momentum;
         fall_orientation_ = spin.orientation;
     }
+
+    // Its scripts, told of the landing, may destroy it.
+    const auto gone = [this, was_in = in_registry()] { return was_in && !in_registry(); };
 
     // The step as a line from where it is: Moho's Segment3 from its two ends. An amphibious unit
     // meets the ground alone; the rest the water too.
@@ -256,16 +371,34 @@ void Unit::fall(const map::Terrain* terrain, lua_State* L, SimState* sim) {
     }
     if (new_layer != old_layer) {
         set_layer_with_callback(new_layer, L);
-        // Only a dead unit falls here: the surface it met is its script's to play out, before it
-        // moves there.
-        if (sim) {
-            sim->crash_impact(*this, new_layer == "Land" ? "Terrain" : "Water");
+        if (!gone() && !dying_ && sim && terrain && !survives_landing(from, terrain, *sim)) {
+            sim->kill_unit(*this, "");
         }
-        set_motion_state(MotionState::Crashed, L);
+        if (gone()) {
+            return;
+        }
+        if (dying_) {
+            // The surface it met is its script's to play out, before it moves there.
+            if (sim) {
+                sim->crash_impact(*this, new_layer == "Land" ? "Terrain" : "Water");
+            }
+            set_motion_state(MotionState::Crashed, L);
+        } else {
+            set_motion_state(MotionState::None, L);
+            motion_pos_ = at;
+        }
+    }
+    if (gone()) {
+        return;
     }
     set_position(at);
     set_flight_orientation(
         quat_normalized_moho(tumbles ? fall_orientation_ : pending_orientation()));
+    // Without Moho's motion no step to come puts it on the slope it landed on.
+    if (motion_state_ == MotionState::None && terrain && snaps_to_ground() && !is_hover() &&
+        !(sim && sim->moho_pathing())) {
+        stand_on_ground(terrain, pending_position(), pending_orientation());
+    }
 }
 
 } // namespace osc::sim

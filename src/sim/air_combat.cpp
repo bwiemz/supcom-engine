@@ -869,9 +869,10 @@ bool air_tactics_no_rng(AirCombatState& st, const AirCombatRules& r, const AirTa
 bool compute_air_step_prepass(const Unit& unit, const SimState& sim, const map::Terrain* terrain,
                               f32 dt, AirStepPrepass& out) {
     out.kind = AirStepPrepass::Kind::None;
-    if (!unit.is_air_unit() || unit.is_dying() || unit.is_being_built() || unit.destroyed() ||
-        unit.parent_entity_id() || unit.transport_id() || unit.immobile() || unit.is_stunned() ||
-        unit.in_layer_transition() || !unit.cargo_ids().empty()) {
+    if (!unit.is_air_unit() || !unit.can_fly() || unit.is_crashing() || unit.is_dying() ||
+        unit.is_being_built() || unit.destroyed() || unit.parent_entity_id() ||
+        unit.transport_id() || unit.immobile() || unit.is_stunned() || unit.in_layer_transition() ||
+        !unit.cargo_ids().empty()) {
         return false;
     }
     // Avoid speculating if fuel could run out this tick and trigger Lua OnRunOutOfFuel.

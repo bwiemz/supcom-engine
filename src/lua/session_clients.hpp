@@ -92,6 +92,10 @@ bool session_request_speed(i32 rate);
 /// GetGameSpeed in a network game: the game's speed. False in single-player.
 bool session_speed(i32& rate);
 
+/// GetSimRate in a network game: the speed it runs at, the game's or its
+/// slowest player's. False in single-player.
+bool session_pace(i32& rate);
+
 /// A single-player game's speed asked for, which its one client hears as Moho's
 /// client manager tells it (CClientBase::ApplyIncomingGameSpeedRequest).
 void note_local_speed_change(lua_State* L, i32 rate);

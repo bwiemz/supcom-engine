@@ -8,6 +8,7 @@
 
 #include "core/types.hpp"
 
+#include <array>
 #include <atomic>
 #include <map>
 #include <memory>
@@ -81,7 +82,9 @@ public:
     /// does); a hello unanswered this long fails.
     static constexpr i64 kLostMs = 10000;
     static constexpr i64 kConnectMs = 10000;
-    /// Maximum live streams kept at once (guards against spoofed Hello floods).
+    /// The most streams kept at once. A hello makes one only once its sender
+    /// has said back what this side sent to its address, so a flood of hellos
+    /// from addresses not their senders' makes none.
     static constexpr size_t kMaxStreams = 1024;
 
     enum class State : u8 {
@@ -104,8 +107,12 @@ public:
     ReliableUdp& operator=(const ReliableUdp&) = delete;
 
     /// Whether a hello from an address makes a stream (a host's, until its
-    /// game starts).
+    /// game starts; a client's, for the other clients).
     void listen(bool on);
+    /// A datagram the other side ignores. A router lets in what comes from an
+    /// address only once something has gone there: the side that is called
+    /// sends these to its caller's.
+    void open_way(const UdpAddress& to);
     /// A stream to `to`: hello until it answers. Its id.
     u32 connect(const UdpAddress& to, i64 now);
     /// The streams hellos made since the last call.
@@ -122,6 +129,9 @@ public:
     std::vector<u8> take_received(u32 id);
     State state(u32 id) const;
     UdpAddress address(u32 id) const;
+    /// How long since the last datagram from an open stream's peer, in ms (its
+    /// keepalives come every second, whatever holds up its frame).
+    i64 quiet_ms(u32 id) const;
     /// Smoothed round-trip time in milliseconds, or 0 before the first sample.
     i64 srtt_ms(u32 id) const;
     /// Close a stream: what was sent still goes, then goodbye.
@@ -138,7 +148,11 @@ private:
     i64 now_ = 0;
     std::map<u32, std::unique_ptr<Stream>> streams_;
     std::unordered_map<u64, u32> addr_to_stream_;
+    /// The last stream ended with each address, by its tag: a peer that sends on, on that
+    /// stream, missed the goodbye, and is told again. At most kMaxStreams of them.
+    std::unordered_map<u64, u32> ended_;
     std::vector<u32> accepted_;
+    std::array<u8, 32> secret_{}; ///< keys the cookies (random)
 
     static u64 addr_key(const UdpAddress& a) {
         return (static_cast<u64>(a.ip) << 16) | static_cast<u64>(a.port);
@@ -151,6 +165,10 @@ private:
     void on_datagram(const UdpAddress& from, const std::vector<u8>& d);
     void flush(Stream& s);
     void send_control(const Stream& s, u8 type) const;
+    /// Goodbye again to one who sends on, on a stream that ended here.
+    void answer_ended(const UdpAddress& from, u32 tag) const;
+    /// What a hello from `a` with `tag` must bring back to be answered.
+    u64 cookie(const UdpAddress& a, u32 tag) const;
 };
 
 } // namespace osc::sim

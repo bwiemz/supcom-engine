@@ -3,9 +3,17 @@
 // A game lobby's network (M218a): what Moho's CLobby does for FA's lobby
 // scripts, over TCP. The host listens and is uid 0; each player who joins
 // gets the next uid (1, 2, ...) and a name made unique. Peers reach each
-// other through the host, which relays their messages: a star, where Moho
-// meshes its peers, but the same lobby for the scripts (every peer reaches
-// every other). Lua is the binding's business; this carries bytes.
+// other through the host, which relays their messages, so every peer reaches
+// every other, whatever lies between them. Lua is the binding's business;
+// this carries bytes.
+//
+// The clients also link to each other, as Moho meshes its peers. The host
+// tells each where the others are, with a key for the pair; the one with the
+// higher uid connects. A game's frames take the link where there is one and
+// go through the host where there isn't. Each sender numbers its frames, and
+// a receiver takes them only in turn: when a pair's way changes (a link comes
+// up or is lost), each asks the other for those after the last it has. So the
+// host may leave a game that is on, and the others play on over their links.
 //
 // Messages are framed as the lockstep's are (a u32 length, extract_wire_
 // frames); each is a type byte, then its fields.
@@ -26,11 +34,11 @@ namespace osc::sim {
 struct LobbyPeer {
     u32 uid = 0;
     std::string name;
-    /// The last ping's round trip, in ms. A client knows only its host's;
-    /// the other peers' are the host's too (their messages come through it).
+    /// The last ping's round trip, in ms: over the link to them, or the
+    /// host's (their messages then come through it).
     u32 ping_ms = 0;
-    /// When anything last came from them (their connection; for a client,
-    /// the host's), on poll's clock; -1 if nothing has.
+    /// When anything last came from them (over the link to them, or from the
+    /// host), on poll's clock; -1 if nothing has.
     i64 last_heard_ms = -1;
 };
 
@@ -64,6 +72,14 @@ public:
     static constexpr i64 kJoinTimeoutMs = 10000;
     /// How often each side pings the other, in ms.
     static constexpr i64 kPingIntervalMs = 1000;
+    /// How many connections that haven't joined are kept (the oldest goes for
+    /// a new one), and how many from one address; each has kJoinTimeoutMs.
+    static constexpr size_t kMaxStrangers = 64;
+    static constexpr size_t kMaxStrangersFrom = 16;
+    /// The host gone from a game, how long two clients may still take to link.
+    static constexpr i64 kLinkGraceMs = 5000;
+    /// How many of its own frames a client keeps, for a peer whose way to it changes.
+    static constexpr size_t kKeptFrames = 1024;
 
     /// `max_connections`: the players who may join (Moho's maxConnections;
     /// one more is refused with "LobbyFull").
@@ -86,8 +102,9 @@ public:
     bool host(u16 port, u64 hosted_time);
     /// Join the host at `address` (dotted IPv4) and `port`. The connection
     /// completes, and the welcome comes, through poll(). False if `address`
-    /// is no address or no socket can be made. Over UDP the lobby's own
-    /// port is `local_port` (0: any), where an ICE adapter sends to it.
+    /// is no address or no socket can be made. The other clients' links come
+    /// to `local_port` (0, or one that is taken: any); over UDP it is the
+    /// lobby's own, where an ICE adapter sends to it, and must be had.
     bool join(const std::string& address, u16 port, u16 local_port = 0);
 
     /// Send `payload` to one peer, or to kEveryone.
@@ -104,8 +121,27 @@ public:
     /// after the client's data.
     void report_established();
 
+    /// A client: where a matchmaking client says another is (its ICE adapter's
+    /// port for them), rather than where the host sees them.
+    void connect_to_peer(u32 uid, const std::string& address, u16 port);
+    /// A client: close the link to another, and make none until told where they are again.
+    void unlink(u32 uid);
+    /// How many other clients this one is linked to.
+    size_t links() const;
+    /// Where a client's port for them is (0: none).
+    u16 link_port() const;
+
+    /// The game starts: a client then outlives its host, playing on with the
+    /// clients it is linked to. The host's leaving is a PeerLeft, as is that
+    /// of each client there is no link to.
+    void start_game();
+    /// This side is done with a player the game dropped: the host ejects them
+    /// (telling them `reason`), a client closes its link to them (to the host:
+    /// its connection).
+    void cut_off(u32 uid, const std::string& reason);
+
     /// A launched game's lockstep frames (M218c), apart from the scripts'
-    /// data: to every other player (the host relays a client's).
+    /// data: to every other player, over the link to them or through the host.
     void send_game(const std::vector<u8>& payload);
     /// The game frames poll() has read since the last call, in order, each with
     /// its sender's uid (the host knows a client by its connection, and says so
@@ -166,14 +202,11 @@ public:
     /// The game's messages outside the lockstep (chat, M218d): to one
     /// player, and what came since the last call (their Data events).
     void send_data(u32 to, const std::vector<u8>& payload) { net_->send(to, payload); }
-    /// The host: a player the game dropped is cut off (M218e), as Moho
-    /// closes an ejected client's connection.
-    void disconnect(u32 uid) {
-        if (net_->hosting()) net_->eject(uid, "KickedByHost");
-    }
+    /// A player the game dropped is cut off (M218e), as Moho closes an
+    /// ejected client's connection.
+    void disconnect(u32 uid) { net_->cut_off(uid, "KickedByHost"); }
     std::vector<LobbyEvent> take_data();
-    /// The players whose connection closed since the last call (the host's,
-    /// for a client that lost it), by uid.
+    /// The players whose connection closed since the last call, by uid.
     std::vector<u32> take_lost();
 
 private:
