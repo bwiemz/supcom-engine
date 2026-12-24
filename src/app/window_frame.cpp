@@ -271,7 +271,9 @@ void App::Window::time_ticks(double ms, u32 ticks) {
     perf_stretch.ticks_timed += ticks;
     const double per_tick = ms / static_cast<double>(ticks);
     perf_stretch.tick_ms_worst = std::max(perf_stretch.tick_ms_worst, per_tick);
-    if (auto* session = osc::lua::mp_net_state().session.get()) session->note_ticks(ms, ticks);
+    // (a scripted game's frames are no clock: slower, it would only take more of them)
+    if (auto* session = osc::lua::mp_net_state().session.get(); session && !fixed_step())
+        session->note_ticks(ms, ticks);
     sim_tick_ms_ema = sim_tick_ms_ema <= 0.0 ? per_tick : sim_tick_ms_ema * 0.7 + per_tick * 0.3;
     job_ms = 0;
     job_ticks = 0;
