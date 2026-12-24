@@ -286,7 +286,8 @@ public:
     /// units; what was issued comes back (headless clicks and tests).
     std::vector<IssuedCommand> right_click_at(sim::SimState& sim, f32 wx, f32 wz, bool shift);
 
-    /// CUIWorldView's right button: the orders picked at the press, issued at the release
+    /// CUIWorldView's right button: the orders picked at the press, issued at the release, but a
+    /// move pressed over a waypoint that starts a patrol starts it instead
     void right_press(sim::SimState& sim, f32 wx, f32 wz, bool shift);
     void right_drag(std::optional<std::array<f32, 2>> cursor, f64 dt);
     std::vector<IssuedCommand> right_release(sim::SimState& sim);
@@ -414,9 +415,6 @@ public:
     bool converts_to_patrol() const { return converts_to_patrol_; }
     /// CUIWorldView::HandleEvent's patrol cursor and cursor text, a mouse event at (mx, my)
     void world_mouse_event(sim::SimState& sim, const CommandMode& mode, f32 mx, f32 my);
-    /// The right button down at world (wx, wz): patrol_click if its order is a move, else
-    /// right_press
-    void right_button_down(sim::SimState& sim, f32 wx, f32 wz, bool shift);
 
     /// The shown unit the cursor is on, as it is drawn (an aircraft where it
     /// flies): of those whose box (its mesh's bounds, turned with it) the
@@ -535,6 +533,8 @@ private:
     /// IssueMoveOrderForDrag over a waypoint that starts a patrol: the moves restarted as one, and
     /// the cursor text saying so at the last mouse event; whether it was such a waypoint
     bool patrol_click(sim::SimState& sim);
+    /// The moves from waypoint `command` on restarted as a patrol, the cursor text at `text_at`
+    void initiate_patrol(sim::SimState& sim, u32 command, const std::array<f32, 2>& text_at);
     /// Moho's UI ISSUE_SetCommandTarget: what it refuses as a dragged order's new target
     bool may_move_order_to(const sim::SimState& sim, sim::CommandType type, sim::EntityId target,
                            const sim::Vector3& at) const;
@@ -554,6 +554,8 @@ private:
     struct PendingRight {
         std::vector<std::pair<sim::UnitCommand, std::vector<sim::EntityId>>> orders;
         bool shift = false;
+        u32 hovered_command = 0;
+        std::array<f32, 2> mouse_at{};
     };
     std::optional<PendingRight> pending_right_;
     std::optional<FormationDrag> formation_;

@@ -585,7 +585,7 @@ void InputHandler::update(Renderer& renderer, sim::SimState& sim, f64 dt,
             // Right-click leaves the command mode, as in FA.
             if (mode_hooks_.cancel) mode_hooks_.cancel();
         } else if (!selected_.empty() && cursor_world_) {
-            right_button_down(sim, (*cursor_world_)[0], (*cursor_world_)[1], shift_held);
+            right_press(sim, (*cursor_world_)[0], (*cursor_world_)[1], shift_held);
         }
     }
     rmb_was_pressed_ = rmb;
@@ -843,19 +843,17 @@ bool InputHandler::patrol_click(sim::SimState& sim) {
     if (!converts_to_patrol_) {
         return false;
     }
-    restart_as_patrol(sim, hovered_command_);
-    if (mode_hooks_.start_cursor_text) {
-        mode_hooks_.start_cursor_text(mouse_at_[0], mouse_at_[1],
-                                      "<LOC Engine0012>Patrol Initiated to location!", "ff00ff00",
-                                      3.0f, true);
-    }
+    initiate_patrol(sim, hovered_command_, mouse_at_);
     return true;
 }
 
-void InputHandler::right_button_down(sim::SimState& sim, f32 wx, f32 wz, bool shift) {
-    if (!converts_to_patrol_ || right_button_order(sim, wx, wz) != sim::CommandType::Move ||
-        !patrol_click(sim)) {
-        right_press(sim, wx, wz, shift);
+void InputHandler::initiate_patrol(sim::SimState& sim, u32 command,
+                                   const std::array<f32, 2>& text_at) {
+    restart_as_patrol(sim, command);
+    if (mode_hooks_.start_cursor_text) {
+        mode_hooks_.start_cursor_text(text_at[0], text_at[1],
+                                      "<LOC Engine0012>Patrol Initiated to location!", "ff00ff00",
+                                      3.0f, true);
     }
 }
 
@@ -1289,7 +1287,8 @@ std::vector<IssuedCommand> InputHandler::issue_right_orders(
 
 void InputHandler::right_press(sim::SimState& sim, f32 wx, f32 wz, bool shift) {
     formation_.reset();
-    pending_right_ = PendingRight{right_click_orders(sim, wx, wz), shift};
+    pending_right_ =
+        PendingRight{right_click_orders(sim, wx, wz), shift, hovered_command_, mouse_at_};
     const auto move =
         std::find_if(pending_right_->orders.begin(), pending_right_->orders.end(),
                      [](const auto& order) { return order.first.type == sim::CommandType::Move; });
@@ -1371,14 +1370,19 @@ void InputHandler::right_drag(std::optional<std::array<f32, 2>> cursor, f64 dt) 
 }
 
 std::vector<IssuedCommand> InputHandler::right_release(sim::SimState& sim) {
-    std::vector<IssuedCommand> issued;
-    if (pending_right_) {
-        issued = issue_right_orders(sim, pending_right_->orders, pending_right_->shift,
-                                    formation_ ? &*formation_ : nullptr);
+    const auto press = std::exchange(pending_right_, std::nullopt);
+    const auto formation = std::exchange(formation_, std::nullopt);
+    if (!press) {
+        return {};
     }
-    pending_right_.reset();
-    formation_.reset();
-    return issued;
+    const bool moves =
+        std::any_of(press->orders.begin(), press->orders.end(),
+                    [](const auto& order) { return order.first.type == sim::CommandType::Move; });
+    if (moves && !moves_to_patrol(sim, press->hovered_command).empty()) {
+        initiate_patrol(sim, press->hovered_command, press->mouse_at);
+        return {};
+    }
+    return issue_right_orders(sim, press->orders, press->shift, formation ? &*formation : nullptr);
 }
 
 const std::vector<FormationGhost>& InputHandler::formation_ghosts(const sim::SimState& sim) {

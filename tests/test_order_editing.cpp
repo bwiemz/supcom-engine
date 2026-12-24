@@ -754,7 +754,7 @@ TEST_CASE("Over a waypoint that starts a patrol the cursor text says which click
     CHECK(heard[3].text.empty());
 }
 
-TEST_CASE("A right button that starts a patrol says so at the cursor, any other gives its order",
+TEST_CASE("A right button pressed on a waypoint that starts a patrol starts it when let go",
           "[order_edit][input][patrol]") {
     World w;
     Unit& a = w.walker(10, 10);
@@ -769,25 +769,56 @@ TEST_CASE("A right button that starts a patrol says so at the cursor, any other 
     hear_cursor_text(ui.input, heard);
     ui.input.set_selected({a.entity_id()});
 
-    ui.input.set_hovered_command(ids[2]);
-    ui.input.world_mouse_event(*w.sim, {}, 300, 200);
-    ui.input.right_button_down(*w.sim, 10, 60, false);
-    CHECK(ui.sent.empty());
-    REQUIRE(heard.size() == 1);
-    CHECK(heard[0].text.empty());
-
     ui.input.set_hovered_command(ids[1]);
     ui.input.world_mouse_event(*w.sim, {}, 400, 250);
-    ui.input.right_button_down(*w.sim, 60, 60, false);
+    ui.input.right_press(*w.sim, 60, 60, false);
+    CHECK(ui.sent.empty());
+    CHECK(heard.size() == 1);
+
+    ui.input.set_hovered_command(0);
+    ui.input.world_mouse_event(*w.sim, {}, 500, 300);
+    heard.clear();
+    CHECK(ui.input.right_release(*w.sim).empty());
+    CHECK(w.sim->queues_with_pending().empty());
     REQUIRE(ui.sent.size() == 2);
     CHECK(ui.sent[0].func_name == osc::sim::kSetCommandTypeCallback);
-    REQUIRE(heard.size() == 3);
-    CHECK(heard[2].text == "<LOC Engine0012>Patrol Initiated to location!");
-    CHECK(heard[2].color == "ff00ff00");
-    CHECK(heard[2].x == 400.0f);
-    CHECK(heard[2].y == 250.0f);
-    CHECK(heard[2].seconds == 3.0f);
-    CHECK(heard[2].flash);
+    CHECK(number(ui.sent[0], "Command") == ids[1]);
+    CHECK(number(ui.sent[1], "Command") == ids[2]);
+    REQUIRE(heard.size() == 1);
+    CHECK(heard[0].text == "<LOC Engine0012>Patrol Initiated to location!");
+    CHECK(heard[0].color == "ff00ff00");
+    CHECK(heard[0].x == 400.0f);
+    CHECK(heard[0].y == 250.0f);
+    CHECK(heard[0].seconds == 3.0f);
+    CHECK(heard[0].flash);
+}
+
+TEST_CASE(
+    "A right button let go on a waypoint that starts a patrol, but pressed off it, orders a move",
+    "[order_edit][input][patrol]") {
+    World w;
+    Unit& a = w.walker(10, 10);
+    w.order({a.entity_id()}, CommandType::Move, 60, 10);
+    w.order({a.entity_id()}, CommandType::Move, 60, 60, false);
+    w.order({a.entity_id()}, CommandType::Move, 10, 60, false);
+    w.ticks(2);
+    const auto ids = ids_of(a);
+    REQUIRE(ids.size() == 3);
+    Ui ui(*w.sim);
+    ui.input.set_selected({a.entity_id()});
+    // The last waypoint starts none
+    for (const osc::u32 pressed_on : {0u, ids[2]}) {
+        ui.input.set_hovered_command(pressed_on);
+        ui.input.world_mouse_event(*w.sim, {}, 300, 200);
+        ui.input.right_press(*w.sim, 10, 60, true);
+        ui.input.set_hovered_command(ids[1]);
+        ui.input.world_mouse_event(*w.sim, {}, 400, 250);
+        const auto issued = ui.input.right_release(*w.sim);
+        CHECK(ui.sent.empty());
+        REQUIRE(issued.size() == 1);
+        CHECK(issued[0].type == "Move");
+        CHECK(issued[0].position.x == 10.0f);
+    }
 }
 
 TEST_CASE("A Move order click on a waypoint that starts a patrol makes it one and issues nothing",
