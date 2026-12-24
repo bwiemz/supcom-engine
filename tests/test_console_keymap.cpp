@@ -217,6 +217,64 @@ TEST_CASE("GetSimRate answers the game speed the sim runs at", "[ui][console]") 
     CHECK(lua.do_string("SetGameSpeed(-3) assert(GetSimRate() == -3, GetSimRate())").ok());
 }
 
+TEST_CASE("The original's game speed stops at +10 and FAF's at +50, and a script's request is kept",
+          "[ui][console]") {
+    osc::GameStateManager mgr;
+    osc::lua::LuaState lua;
+    osc::sim::SimState sim(lua.raw(), nullptr);
+    osc::ui::UIControlRegistry registry;
+    osc::lua::register_moho_bindings(lua, sim);
+    osc::lua::register_ui_bindings(lua, registry);
+    Console console;
+    osc::lua::register_console_commands(console);
+    lua_State* L = lua.raw();
+    lua_pushstring(L, "__osc_game_state_mgr");
+    lua_pushlightuserdata(L, &mgr);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+    lua_pushstring(L, "__osc_console");
+    lua_pushlightuserdata(L, &console);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+    mgr.transition_to(osc::GameState::GAME, nullptr);
+    const auto answer = [&](const char* function) {
+        lua_getglobal(L, function);
+        REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+        const auto rate = static_cast<int>(lua_tonumber(L, -1));
+        lua_pop(L, 1);
+        return rate;
+    };
+    for (const bool faf : {false, true}) {
+        CAPTURE(faf);
+        sim.set_faf_exe(faf);
+        const int limit = faf ? 50 : 10;
+
+        REQUIRE(lua.do_string("ConExecute('WLD_GameSpeed 60')").ok());
+        CHECK(answer("GetGameSpeed") == limit);
+        CHECK(mgr.sim_rate() == limit);
+        REQUIRE(lua.do_string("ConExecute('WLD_IncreaseSimRate')").ok());
+        CHECK(answer("GetGameSpeed") == limit);
+        REQUIRE(lua.do_string("ConExecute('WLD_GameSpeed -60')").ok());
+        CHECK(answer("GetGameSpeed") == -10);
+        REQUIRE(lua.do_string("for i = 1, 70 do ConExecute('WLD_IncreaseSimRate') end").ok());
+        CHECK(answer("GetGameSpeed") == limit);
+        CHECK(mgr.sim_rate() == limit);
+
+        REQUIRE(lua.do_string("SetGameSpeed(60)").ok());
+        CHECK(answer("GetGameSpeed") == 60);
+        CHECK(answer("GetSimRate") == limit);
+        CHECK_THAT(mgr.speed(), Catch::Matchers::WithinRel(faf ? 1e5 : 10.0, 1e-12));
+        REQUIRE(lua.do_string("ConExecute('WLD_DecreaseSimRate')").ok());
+        CHECK(answer("GetGameSpeed") == 59);
+        REQUIRE(lua.do_string("SetGameSpeed(-20)").ok());
+        CHECK(answer("GetGameSpeed") == -20);
+        CHECK(answer("GetSimRate") == -20);
+        CHECK_THAT(mgr.speed(), Catch::Matchers::WithinRel(0.01, 1e-12));
+
+        mgr.set_sim_rate(50);
+        CHECK(answer("GetGameSpeed") == 50);
+        CHECK(answer("GetSimRate") == 50);
+    }
+}
+
 TEST_CASE("In a single-player game each speed asked for is heard by uimain, as Moho's client "
           "manager tells it",
           "[ui][console]") {
@@ -255,7 +313,7 @@ TEST_CASE("In a single-player game each speed asked for is heard by uimain, as M
     REQUIRE(lua.do_string("assert(table.getn(heard) == 0, 'heard as the frame pumps')").ok());
     osc::lua::pump_speed_changes(L);
     CHECK(lua.do_string("local all = table.concat(heard, ' ')\n"
-                        "assert(all == '1:0 1:2 1:2 1:3 1:0 1:-3 1:50 1:60', all)")
+                        "assert(all == '1:0 1:2 1:2 1:3 1:0 1:-3 1:10 1:60', all)")
               .ok());
     osc::lua::pump_speed_changes(L);
     CHECK(lua.do_string("assert(table.getn(heard) == 8, table.getn(heard))").ok());

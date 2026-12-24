@@ -3829,8 +3829,18 @@ static int l_WorldIsPlaying(lua_State* L) {
     return 1;
 }
 
-/// GameTime() -> seconds of game time. Moho adds the time since the last
-/// tick; this is the tick's. With no session, Moho's error (faf-re
+/// Moho's (mGameTick + mTimeSinceLastTick) * 0.1, the user side's three time functions'.
+static f64 user_game_time(lua_State* L) {
+    const auto* sim = get_sim(L);
+    if (!sim) {
+        return 0.0;
+    }
+    const auto* mgr = get_game_state_mgr(L);
+    const u32 tick = sim->tick_count();
+    return (tick + (mgr ? mgr->tick_part(tick) : 0.0)) * sim::SimState::SECONDS_PER_TICK;
+}
+
+/// GameTime() -> seconds of game time. With no session, Moho's error (faf-re
 /// cfunc_GameTimeL), as the time queries below.
 static int l_GameTime(lua_State* L) {
     if (lua_gettop(L) != 0)
@@ -3839,8 +3849,7 @@ static int l_GameTime(lua_State* L) {
                                "simulation time, that stops when the game is paused.",
                                0, lua_gettop(L));
     if (!session_active(L)) return luaL_error(L, kNoActiveSession);
-    auto* sim = get_sim(L);
-    lua_pushnumber(L, sim ? sim->game_time() : 0.0);
+    lua_pushnumber(L, user_game_time(L));
     return 1;
 }
 
@@ -4004,8 +4013,7 @@ static int l_ui_GetGameTimeSeconds(lua_State* L) {
         return arg_count_error(L, "float GetGameTimeSeconds() - returns game time in seconds", 0,
                                lua_gettop(L));
     if (!session_active(L)) return luaL_error(L, kNoActiveSession);
-    auto* sim = get_sim(L);
-    lua_pushnumber(L, sim ? sim->game_time() : 0.0);
+    lua_pushnumber(L, user_game_time(L));
     return 1;
 }
 
@@ -4040,8 +4048,7 @@ static int l_GetGameTime(lua_State* L) {
                                "time the game has been played",
                                0, lua_gettop(L));
     if (!session_active(L)) return luaL_error(L, kNoSessionStarted);
-    auto* sim = get_sim(L);
-    push_clock_text(L, sim ? sim->game_time() : 0.0);
+    push_clock_text(L, user_game_time(L));
     return 1;
 }
 
@@ -4163,32 +4170,41 @@ static int l_ui_SessionGetScenarioInfo(lua_State* L) {
 // Speed/pause control bindings (M145d)
 // ====================================================================
 
+/// A network game is held to its lockstep's limit instead.
+static i32 max_game_speed(lua_State* L) {
+    const auto* sim = get_sim(L);
+    const bool retail = sim && !sim->faf_exe() && !session_is_multiplayer();
+    return retail ? osc::GameStateManager::kRetailMaxSimRate : osc::GameStateManager::kMaxSimRate;
+}
+
 /// Ask for game speed `rate`: in a network game, of the lockstep (M218i);
 /// else this game's own.
 static void set_game_speed(lua_State* L, i32 rate) {
     if (session_request_speed(rate)) return;
-    if (auto* mgr = get_game_state_mgr(L)) mgr->set_sim_rate(rate);
+    if (auto* mgr = get_game_state_mgr(L)) {
+        mgr->request_sim_rate(rate, max_game_speed(L));
+    }
     if (session_active(L)) {
         note_local_speed_change(L, rate);
     }
 }
 
-/// The game speed: a network game's, or this game's own.
+/// The game speed asked for: a network game's, or this game's own.
 static i32 game_speed(lua_State* L) {
     i32 rate = 0;
     if (session_speed(rate)) return rate;
     auto* mgr = get_game_state_mgr(L);
-    return mgr ? mgr->sim_rate() : 0;
+    return mgr ? mgr->requested_sim_rate() : 0;
 }
 
-/// SetGameSpeed(rate): the sim rate (Moho's: an integer game speed, -10 to
-/// +50; retail's cutscenes set 0, normal speed).
+/// SetGameSpeed(rate): the sim rate asked for (Moho's: an integer game speed,
+/// kept as given; retail's cutscenes set 0, normal speed).
 static int l_SetGameSpeed(lua_State* L) {
     set_game_speed(L, static_cast<i32>(luaL_checknumber(L, 1)));
     return 0;
 }
 
-/// GetGameSpeed() -> the sim rate.
+/// GetGameSpeed() -> the sim rate asked for.
 static int l_GetGameSpeed(lua_State* L) {
     if (lua_gettop(L) != 0)
         return arg_count_error(L, "Return the current game speed", 0, lua_gettop(L));
@@ -4198,13 +4214,17 @@ static int l_GetGameSpeed(lua_State* L) {
 
 /// GetSimRate() -> the game speed the sim runs at (Moho's client manager's
 /// GetSimRate): GetGameSpeed's, lowered to any slower client's rate
-/// (GetSessionClients' maxSP). (Not the sim's ticks per second:
+/// (GetSessionClients' maxSP). A single-player game's one client runs at its
+/// data's limit (max_game_speed). (Not the sim's ticks per second:
 /// GetSimTicksPerSecond answers those.)
 static int l_GetSimRate(lua_State* L) {
     if (lua_gettop(L) != 0) return arg_count_error(L, "number GetSimRate()", 0, lua_gettop(L));
     if (!session_active(L)) return luaL_error(L, kNoSessionStarted);
     i32 rate = 0;
-    lua_pushnumber(L, session_pace(rate) ? rate : game_speed(L));
+    if (!session_pace(rate)) {
+        rate = get_game_state_mgr(L)->sim_rate();
+    }
+    lua_pushnumber(L, rate);
     return 1;
 }
 
@@ -4346,12 +4366,13 @@ void register_console_commands(ui::Console& console) {
             return;
         }
         const auto rate = static_cast<i32>(std::strtod(args[1].c_str(), nullptr)); // Moho: atof
-        set_game_speed(L, std::clamp(rate, osc::GameStateManager::kMinSimRate,
-                                     osc::GameStateManager::kMaxSimRate));
+        set_game_speed(L, std::clamp(rate, osc::GameStateManager::kMinSimRate, max_game_speed(L)));
     });
-    // As Moho's: one step, within -10..+50; asking for the speed it has is nothing
+    // As Moho's: one step, within -10..+10 (FAF's +50); asking for the speed it has is nothing
     console.add("WLD_IncreaseSimRate", [](lua_State* L, const Args&) {
-        if (const i32 rate = game_speed(L); rate < 50) set_game_speed(L, rate + 1);
+        if (const i32 rate = game_speed(L); rate < max_game_speed(L)) {
+            set_game_speed(L, rate + 1);
+        }
     });
     console.add("WLD_DecreaseSimRate", [](lua_State* L, const Args&) {
         if (const i32 rate = game_speed(L); rate > -10) set_game_speed(L, rate - 1);

@@ -34,7 +34,7 @@ App::Window::Window(App& app) : app(app), offscreen_capture(opt.offscreen) {
         sim_thread = std::make_unique<SimThread>();
 #ifdef OSC_LUA_THREAD_CHECK
         if (opt.lan_game_test() || opt.fast_match_ticks > 0 || opt.play_for > 0 ||
-            opt.loading_screen_test)
+            opt.loading_screen_test || opt.game_clock_flow_test)
             lua::install_lua_thread_check();
 #endif
     }
@@ -481,6 +481,13 @@ std::optional<int> App::Window::start_flows() {
             return finish_test_run("restart-flow-test");
         }
     }
+    if (opt.game_clock_flow_test) {
+        game_clock_flow.emplace(!opt.watch_path.empty());
+        if (!game_clock_flow->start(ui_lua_state)) {
+            game_clock_flow->finish();
+            return finish_test_run("game-clock-flow-test");
+        }
+    }
     if (opt.loading_screen_test) {
         loading_screen.emplace();
         if (!loading_screen->start(ui_lua_state)) {
@@ -518,6 +525,7 @@ bool App::Window::running() const {
            !gpgnet_done && !(mods_flow && mods_flow->done()) &&
            !(self_destruct_flow && self_destruct_flow->done()) &&
            !(restart_flow && restart_flow->done()) && !(loading_screen && loading_screen->done()) &&
+           !(game_clock_flow && game_clock_flow->done()) &&
            !(campaign_flow && campaign_flow->done()) &&
            !(opt.play_for > 0 && game_frames.in_game_s >= opt.play_for) && !played_to_the_end();
 }
@@ -594,6 +602,10 @@ std::optional<int> App::Window::finish() {
     if (restart_flow) {
         restart_flow->finish();
         return finish_test_run("restart-flow-test");
+    }
+    if (game_clock_flow) {
+        game_clock_flow->finish();
+        return finish_test_run("game-clock-flow-test");
     }
     if (loading_screen) {
         loading_screen->finish();
