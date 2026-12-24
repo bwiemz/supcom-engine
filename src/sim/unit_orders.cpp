@@ -3116,6 +3116,7 @@ std::optional<OrderStep> Unit::guard_look(UnitCommand& cmd, const Unit* guarded,
         plan->entry->has_enemy_scan && !plan->entry->is_patrol &&
         plan->entry->command_id == cmd.command_id &&
         owner_weapon_epoch() == plan->entry->owner_epoch &&
+        weapon->target_entity_id == plan->entry->assumed_current_target &&
         weapon->query_digest() == plan->entry->weapon_digest) {
         enemy = plan->entry->best_id ? ctx.registry.find(plan->entry->best_id) : nullptr;
     } else {

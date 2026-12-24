@@ -521,7 +521,13 @@ std::string lowercase_arg(lua_State* L, int idx) {
 /// Extract Manipulator* from self table's _c_object.
 sim::Manipulator* check_manip_base(lua_State* L) {
     auto* m = static_cast<sim::Manipulator*>(osc_rawget_cobject(L, 1));
-    return (m && !m->is_destroyed()) ? m : nullptr;
+    if (!m || m->is_destroyed()) {
+        return nullptr;
+    }
+    if (m->owner()) {
+        m->owner()->run_waiting_manipulators();
+    }
+    return m;
 }
 
 // Destroy/BeenDestroyed for tracked objects (IEffect, CollisionBeam, decal)

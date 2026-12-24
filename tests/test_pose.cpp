@@ -1,10 +1,14 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include "core/dmath.hpp"
+#include "core/worker_pool.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
 #include "lua/sim_bindings.hpp"
+#include "map/heightmap.hpp"
+#include "map/terrain.hpp"
 #include "sim/anim_cache.hpp"
 #include "sim/bone_cache.hpp"
 #include "sim/bone_data.hpp"
@@ -1952,4 +1956,155 @@ TEST_CASE("Threads that ask for a pose at once all read it whole", "[pose][paral
         reader.join();
     }
     CHECK(torn.load() == 0);
+}
+
+TEST_CASE("What a script does to a unit's manipulators after its step comes after their tick, with "
+          "the worker pool and without it",
+          "[pose][lua][pool]") {
+    struct PoolRestore {
+        ~PoolRestore() { WorkerPool::instance().set_enabled(true); }
+    } restore;
+    WorkerPool::instance().set_enabled(true);
+
+    struct Case {
+        const char* make;
+        const char* script;
+    };
+    const char* const spinner = "m = CreateRotator(u, 'master', 'y', nil, 90, 0, 90)";
+    const char* const turner = "m = CreateRotator(u, 'master', 'y', 5, 90, 0, 45)";
+    const char* const brake = "m = CreateRotator(u, 'master', 'y', nil, 90, 200, 0)";
+    const char* const slider = "m = CreateSlider(u, 'master', 0, 0, 10, 10, true)";
+    const char* const turret = "m = CreateAimController(u, 'gun', 'master', 'master') aim()";
+    const Case c = GENERATE_COPY(
+        Case{spinner, "m:SetSpeed(0)"}, Case{spinner, "die() m:SetSpeed(0)"},
+        Case{spinner, "m:SetGoal(-45)"}, Case{spinner, "m:SetCurrentAngle(0)"},
+        Case{spinner, "seen = m:GetCurrentAngle()"}, Case{turner, "m:ClearGoal()"},
+        Case{brake, "m:SetTargetSpeed(90)"}, Case{brake, "m:SetAccel(100)"},
+        Case{"m = CreateRotator(u, 'master', 'y', nil, 90, 200, 90)", "m:SetSpinDown(true)"},
+        Case{slider, "m:SetGoal(0, 0, 0)"}, Case{slider, "m:SetSpeed(1)"},
+        Case{"m = CreateSlider(u, 'master', 0, 0, 10, 10, true) m:SetAcceleration(30)",
+             "m:SetAcceleration(0)"},
+        Case{slider, "if acted == 1 then m:SetDeceleration(1) end"},
+        Case{"CreateRotator(u, 'master', 'y', nil, 90, 0, 90)"
+             " m = CreateSlaver(u, 'slave', 'master')",
+             "if acted == 1 then m:SetMaxRate(10) end"},
+        Case{turret, "m:SetFiringArc(-180, 180, 10, -90, 90, 10)"},
+        Case{turret, "m:SetAimHeadingOffset(170)"}, Case{turret, "m:SetHeadingPitch(0, 0)"},
+        Case{turret, "if acted == 0 then seen = m:GetHeadingPitch() end"},
+        Case{turret, "moho.unit_methods.SetStunned(u, 10)"}, Case{turret, "die()"},
+        Case{turret, "unfinish()"},
+        Case{"m = CreateAimController(w, 'gun', 'root')",
+             "if acted == 0 and moho.weapon_methods.CanFire(w) then seen = 1 end"});
+    CAPTURE(c.make, c.script);
+
+    const BoneData bd = make_master_and_slave();
+    const auto run = [&](bool serial, const char* script) {
+        lua::LuaState lua;
+        lua_State* L = lua.raw();
+        SimState sim(L, nullptr);
+        lua::register_sim_bindings(lua, sim);
+        lua::register_moho_bindings(lua, sim);
+        sim.set_force_serial_units(serial);
+        std::vector<u16> heights(129 * 129, 1000);
+        map::Heightmap hm(128, 128, 1.0f / 128.0f, std::move(heights));
+        sim.set_terrain(std::make_unique<map::Terrain>(std::move(hm), 0.0f, false));
+        sim.build_pathfinding_grid();
+        sim.add_army("ARMY_1", "ARMY_1");
+        sim.add_army("ARMY_2", "ARMY_2");
+        sim.set_fog_of_war("none");
+        sim.set_victory_condition("sandbox");
+
+        const auto unit = [&](int army, f32 z) -> Unit& {
+            auto owned = std::make_unique<Unit>();
+            owned->set_army(army);
+            owned->set_position({64.0f, 7.8125f, z});
+            owned->set_max_health(100.0f);
+            owned->set_health(100.0f);
+            Unit& made = *owned;
+            sim.entity_registry().register_entity(std::move(owned));
+            return made;
+        };
+        Unit& u = unit(0, 40.0f);
+        u.set_bone_data(&bd);
+        u.init_animated_bones();
+        auto gun = std::make_unique<Weapon>();
+        gun->owner_entity_id = u.entity_id();
+        gun->firing_tolerance = 1.0f;
+        gun->max_range = 50.0f;
+        gun->fire_clock = 100000;
+        gun->target_check_clock = 100000;
+        gun->target_entity_id = unit(1, 60.0f).entity_id();
+        Weapon* const w = gun.get();
+        u.add_weapon(std::move(gun));
+        set_lua_handle(L, "u", u);
+        lua_newtable(L);
+        lua_pushstring(L, "_c_object");
+        lua_pushlightuserdata(L, w);
+        lua_rawset(L, -3);
+        lua_pushstring(L, "_c_unit");
+        lua_pushlightuserdata(L, &u);
+        lua_rawset(L, -3);
+        lua_setglobal(L, "w");
+        const auto global = [&](const char* name, lua_CFunction f) {
+            lua_pushlightuserdata(L, &u);
+            lua_pushcclosure(L, f, 1);
+            lua_setglobal(L, name);
+        };
+        global("die", [](lua_State* state) {
+            static_cast<Unit*>(lua_touserdata(state, lua_upvalueindex(1)))->begin_dying();
+            return 0;
+        });
+        global("unfinish", [](lua_State* state) {
+            static_cast<Unit*>(lua_touserdata(state, lua_upvalueindex(1)))
+                ->set_is_being_built(true);
+            return 0;
+        });
+        global("aim", [](lua_State* state) {
+            const auto* owner = static_cast<Unit*>(lua_touserdata(state, lua_upvalueindex(1)));
+            static_cast<AimManipulator&>(*owner->manipulators()[0])
+                .set_target({164.0f, 7.8125f, 40.0f}, 0.1f);
+            return 0;
+        });
+
+        // Its economy event's callback runs in the later unit's step, in the same walk.
+        Unit& later = unit(0, 80.0f);
+        lua_newtable(L);
+        later.set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
+        const std::string code = std::string(c.make) + " acted = 0 seen = 0 function act() " +
+                                 script + " acted = acted + 1 end";
+        const auto loaded = lua.do_string(code);
+        if (!loaded) {
+            FAIL(loaded.error().message);
+        }
+        lua_getglobal(L, "act");
+        sim.economy_events()
+            .create(later.entity_id(), 0.0, 0.0, 0.2)
+            ->set_callback_ref(luaL_ref(L, LUA_REGISTRYINDEX));
+
+        sim.entity_registry().advance_coords();
+        const auto number = [&](const char* name) {
+            lua_getglobal(L, name);
+            const auto v = static_cast<f32>(lua_tonumber(L, -1));
+            lua_pop(L, 1);
+            return v;
+        };
+        std::vector<u32> after;
+        for (int t = 0; t < 4; ++t) {
+            sim.tick();
+            for (const i32 bone : {1, 2}) {
+                const BonePose at = u.bone_world_transform(bone);
+                for (const u32 v : bits(at.rotation)) {
+                    after.push_back(v);
+                }
+                after.push_back(std::bit_cast<u32>(at.position.z));
+            }
+        }
+        REQUIRE(number("acted") == 2.0f);
+        after.push_back(std::bit_cast<u32>(number("seen")));
+        return after;
+    };
+
+    const std::vector<u32> serial = run(true, c.script);
+    CHECK(serial != run(true, ""));
+    CHECK(run(false, c.script) == serial);
 }

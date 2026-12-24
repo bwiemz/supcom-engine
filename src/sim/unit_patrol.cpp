@@ -160,6 +160,7 @@ bool Unit::speculate_order_scan(const EntityRegistry& registry, const SimState& 
         }
         out.has_enemy_scan = true;
         out.weapon_digest = weapon->query_digest();
+        out.assumed_current_target = weapon->target_entity_id;
         out.best_id = best ? best->entity_id() : EntityId{};
     }
 
@@ -369,6 +370,7 @@ Entity* Unit::find_patrol_target(const UnitCommand& cmd, SimContext& ctx) {
         plan->entry->has_enemy_scan && plan->entry->is_patrol &&
         plan->entry->command_id == cmd.command_id &&
         owner_weapon_epoch() == plan->entry->owner_epoch &&
+        weapon->target_entity_id == plan->entry->assumed_current_target &&
         weapon->query_digest() == plan->entry->weapon_digest) {
         return plan->entry->best_id ? ctx.registry.find(plan->entry->best_id) : nullptr;
     }

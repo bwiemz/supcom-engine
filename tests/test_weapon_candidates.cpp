@@ -599,6 +599,89 @@ TEST_CASE("Speculative parallel weapon targeting falls back cleanly when Lua mut
     CHECK(par_targets[12] != p_e12);
 }
 
+TEST_CASE("A repeated look-ahead of weapons ready to fire matches serial",
+          "[weapon][targets][pool]") {
+    struct PoolRestore {
+        ~PoolRestore() { osc::WorkerPool::instance().set_enabled(true); }
+    } restore;
+    osc::WorkerPool::instance().set_enabled(true);
+
+    const auto fired = [](bool serial) {
+        LuaGuard g;
+        SimState sim(g.L, nullptr);
+        sim.set_force_serial_weapons(serial);
+        std::vector<osc::u16> heights(257 * 257, 1000);
+        osc::map::Heightmap hm(256, 256, 1.0f / 128.0f, std::move(heights));
+        sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
+        sim.build_pathfinding_grid();
+        sim.build_spatial_grid();
+        sim.add_army("ARMY_1", "ARMY_1");
+        sim.add_army("ARMY_2", "ARMY_2");
+        sim.set_fog_of_war("none");
+        sim.set_victory_condition("sandbox");
+
+        // Every weapon fires at an enemy it has. The first one's script kills the last one's
+        // enemy, and the weapons left are looked up again once 16 have changed nothing.
+        constexpr int kGuns = 180;
+        std::vector<int> shots(kGuns, 0);
+        struct Shot {
+            int* count;
+            Unit* kills;
+        };
+        std::vector<Shot> scripts;
+        scripts.reserve(kGuns);
+        std::vector<Unit*> enemies;
+        std::vector<Weapon*> guns;
+        for (int i = 0; i < kGuns; ++i) {
+            const int row = i / 18;
+            const f32 x = 20.0f + static_cast<f32>(i % 18) * 12.0f;
+            const f32 z = 20.0f + static_cast<f32>(row) * 18.0f;
+            Unit* u = unit(sim, 0, x, z);
+            enemies.push_back(unit(sim, 1, x + 5.0f, z));
+            auto w = std::make_unique<Weapon>();
+            w->max_range = 8.0f;
+            w->damage = 1.0f;
+            w->fire_clock = 1;
+            w->target_check_clock = 100000;
+            w->target_check_period = 100000;
+            w->target_priorities = {osc::sim::parse_category_list("ALLUNITS")};
+            w->target_entity_id = enemies.back()->entity_id();
+            guns.push_back(w.get());
+            u->add_weapon(std::move(w));
+        }
+        for (int i = 0; i < kGuns; ++i) {
+            const auto n = static_cast<size_t>(i);
+            scripts.push_back({&shots[n], i == 0 ? enemies.back() : nullptr});
+            lua_newtable(g.L);
+            lua_pushstring(g.L, "OnFire");
+            lua_pushlightuserdata(g.L, &scripts.back());
+            lua_pushcclosure(
+                g.L,
+                [](lua_State* L) -> int {
+                    const auto* s = static_cast<Shot*>(lua_touserdata(L, lua_upvalueindex(1)));
+                    ++*s->count;
+                    if (s->kills) {
+                        s->kills->begin_dying();
+                    }
+                    return 0;
+                },
+                1);
+            lua_rawset(g.L, -3);
+            guns[n]->lua_table_ref = luaL_ref(g.L, LUA_REGISTRYINDEX);
+            guns[n]->script_class = true;
+        }
+        sim.entity_registry().advance_coords();
+        sim.tick();
+        return shots;
+    };
+
+    const std::vector<int> serial = fired(true);
+    CHECK(serial.front() == 1);
+    CHECK(serial[serial.size() - 2] == 1);
+    CHECK(serial.back() == 0);
+    CHECK(fired(false) == serial);
+}
+
 TEST_CASE("S1 speculative parallel weapon commit matches forced-serial across query_digest, "
           "one-way alliance, and non-world Lua callbacks",
           "[weapon][targets][pool][wave6]") {
