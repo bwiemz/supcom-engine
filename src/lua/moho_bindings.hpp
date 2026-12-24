@@ -62,6 +62,10 @@ inline constexpr const char* kNoActiveSession = "No active session";
 /// Must be called after register_moho_bindings.
 void register_ui_bindings(LuaState& state, ui::UIControlRegistry& registry);
 
+/// The launch just made was a lobby's: its options give the right to cheat
+/// (Moho's CLobby::LaunchGame), not the debug preference.
+void mark_lobby_launch(lua_State* L);
+
 /// The engine's console commands (Moho's): UI_Lua, the selection sets, the
 /// skin, layout and panel toggles, and the sim rate (WLD_GameSpeed,
 /// WLD_IncreaseSimRate, WLD_DecreaseSimRate, WLD_ResetSimRate). Key map

@@ -2059,7 +2059,7 @@ static int l_DebugFacilitiesEnabled(lua_State* L) {
             L, "bool DebugFacilitiesEnabled() - returns true if debug facilities are enabled.", 0,
             n);
     const auto* prefs = get_prefs(L);
-    lua_pushboolean(L, prefs && prefs->get_bool("debug.enable_debug_facilities", false) ? 1 : 0);
+    lua_pushboolean(L, prefs && prefs->debug_facilities() ? 1 : 0);
     return 1;
 }
 
@@ -3961,7 +3961,14 @@ static int l_LaunchSinglePlayerSession(lua_State* L) {
 
     // Store session config in FrontEndData for loader
     auto* fed = get_front_end_data(L);
-    if (fed) fed->set(L, "sessionConfig", 1);
+    if (fed) {
+        fed->set(L, "sessionConfig", 1);
+        // Moho's WLD_SetupSessionInfo takes the preference, not the options
+        const auto* prefs = get_prefs(L);
+        lua_pushboolean(L, prefs && prefs->debug_facilities() ? 1 : 0);
+        fed->set(L, kLaunchCheatsKey, lua_gettop(L));
+        lua_pop(L, 1);
+    }
 
     // Store scenario path in registry for main loop
     lua_pushstring(L, "__osc_launch_scenario");
@@ -3979,6 +3986,14 @@ static int l_LaunchSinglePlayerSession(lua_State* L) {
 
     spdlog::info("LaunchSinglePlayerSession: scenario={}", scenario);
     return 0;
+}
+
+void mark_lobby_launch(lua_State* L) {
+    if (auto* fed = get_front_end_data(L)) {
+        lua_pushnil(L);
+        fed->set(L, kLaunchCheatsKey, lua_gettop(L));
+        lua_pop(L, 1);
+    }
 }
 
 /// StartFrontEndUI() — transition to FRONT_END, call main.lua:CreateUI()

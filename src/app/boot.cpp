@@ -774,6 +774,9 @@ std::optional<int> App::start() {
 
     // Phase 4: Session lifecycle
     if (!opt.map_path.empty()) {
+        if (!opt.replay_to_play && !opt.save_to_load) {
+            osc::sim::set_cheats_allowed(game_setup.options, prefs.debug_facilities());
+        }
         osc::lua::SessionManager session_mgr;
         session_mgr.configure(game_setup);
         auto session_result =
