@@ -20,41 +20,6 @@ Vector3 normalized_moho(const Vector3& v) {
     return {v.x * inv, v.y * inv, v.z * inv};
 }
 
-Quaternion coords_orient(const Vector3& dir) {
-    f32 fx = dir.x, fy = dir.y, fz = dir.z;
-    const f32 flen = std::sqrt(fx * fx + fy * fy + fz * fz);
-    if (flen == 0.0f) return Quaternion{0, 0, 0, 1};
-    fx /= flen;
-    fy /= flen;
-    fz /= flen;
-    f32 rx = fz, rz = -fx; // right: level, (forward.z, 0, -forward.x)
-    const f32 rlen = std::sqrt(rx * rx + rz * rz);
-    if (rlen == 0.0f) {
-        constexpr f32 kHalfSqrtTwo = 0.70710677f;
-        return Quaternion{fy > 0.0f ? -kHalfSqrtTwo : kHalfSqrtTwo, 0, 0, kHalfSqrtTwo};
-    }
-    rx /= rlen;
-    rz /= rlen;
-    const f32 ry = 0.0f;
-    const f32 ux = fy * rz - fz * ry, uy = fz * rx - rz * fx, uz = ry * fx - fy * rx;
-    // Rows as axes (m): the rotation matrix is its transpose, so
-    // x = m12 - m21, y = m20 - m02, z = m01 - m10 (Moho's MatrixToQuat).
-    const f32 m[3][3] = {{rx, ry, rz}, {ux, uy, uz}, {fx, fy, fz}};
-    const f32 trace = m[0][0] + m[1][1] + m[2][2];
-    if (trace > 0.0f) {
-        const f32 t = std::sqrt(trace + 1.0f) * 2.0f; // 4w
-        return Quaternion{(m[1][2] - m[2][1]) / t, (m[2][0] - m[0][2]) / t, (m[0][1] - m[1][0]) / t,
-                          0.25f * t};
-    }
-    // With right level, m11 = |forward.xz| >= 0, and the trace can only
-    // fall to zero when forward.z < 0, which makes m00 and m22 negative:
-    // m11 is the largest diagonal, so of MatrixToQuat's other branches
-    // only the Y one is reachable.
-    const f32 t = std::sqrt(1.0f + m[1][1] - m[0][0] - m[2][2]) * 2.0f; // 4y
-    return Quaternion{(m[0][1] + m[1][0]) / t, 0.25f * t, (m[1][2] + m[2][1]) / t,
-                      (m[2][0] - m[0][2]) / t};
-}
-
 Vector3 forward_moho(const Quaternion& q) {
     return {(q.z * q.x + q.w * q.y) * 2.0f, (q.y * q.z - q.w * q.x) * 2.0f,
             1.0f - (q.x * q.x + q.y * q.y) * 2.0f};
@@ -82,6 +47,26 @@ Quaternion coords_orient_moho(const Vector3& dir) {
     const Vector3 u{f.y * r.z - f.z * r.y, f.z * r.x - r.z * f.x, r.y * f.x - f.y * r.x};
     const f32 m[3][3] = {{r.x, r.y, r.z}, {u.x, u.y, u.z}, {f.x, f.y, f.z}};
     return matrix_to_quat_moho(m);
+}
+
+Quaternion levelled_at_surface(const Quaternion& facing, f32 depth) {
+    const Vector3 ahead = forward_moho(facing);
+    if (!(ahead.y > 0.0f)) {
+        return facing;
+    }
+    const f32 t = depth / ahead.y;
+    if (!(t < 1.0f)) {
+        return facing;
+    }
+    Vector3 clipped{ahead.x, ahead.y * t, ahead.z};
+    if (1.0e-6f > (clipped.z * clipped.z + clipped.y * clipped.y) + clipped.x * clipped.x) {
+        const Quaternion& q = facing;
+        return coords_orient_moho({(q.y * q.x - q.z * q.w) * 2.0f,
+                                   1.0f - (q.z * q.z + q.x * q.x) * 2.0f,
+                                   (q.y * q.z + q.w * q.x) * 2.0f});
+    }
+    wm3_normalize(clipped);
+    return coords_orient_moho(clipped);
 }
 
 Quaternion matrix_to_quat_moho(const f32 m[3][3]) {

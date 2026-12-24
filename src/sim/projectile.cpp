@@ -334,20 +334,7 @@ bool Projectile::speculate_step(f64 dt, u32 tick, const EntityRegistry& registry
         }
         facing = turned_toward(facing, toward, turn_rate * kTurnPerTick);
         if (stay_underwater && in_water) {
-            const Vector3 ahead = forward_of(facing);
-            if (ahead.y > 0.0f) {
-                const f32 t = (water - from.y) / ahead.y;
-                if (t < 1.0f) {
-                    Vector3 clipped{ahead.x, ahead.y * t, ahead.z};
-                    const f32 len_sq =
-                        clipped.x * clipped.x + clipped.y * clipped.y + clipped.z * clipped.z;
-                    if (len_sq < 1.0e-6f && len_sq > 0.0f) {
-                        const f32 len = std::sqrt(len_sq);
-                        clipped = {clipped.x / len, clipped.y / len, clipped.z / len};
-                    }
-                    facing = coords_orient(clipped);
-                }
-            }
+            facing = levelled_at_surface(facing, water - from.y);
         }
         if (velocity_align) {
             const Vector3 ahead = forward_of(facing);
@@ -808,20 +795,7 @@ bool Projectile::steer(Quaternion& facing, EntityRegistry& registry, lua_State* 
 
     // Under the water, one rising toward the surface levels off at it
     if (stay_underwater && in_water) {
-        const Vector3 ahead = forward_of(facing);
-        if (ahead.y > 0.0f) {
-            const f32 t = (water - pos.y) / ahead.y;
-            if (t < 1.0f) {
-                Vector3 clipped{ahead.x, ahead.y * t, ahead.z};
-                const f32 len_sq =
-                    clipped.x * clipped.x + clipped.y * clipped.y + clipped.z * clipped.z;
-                if (len_sq < 1.0e-6f && len_sq > 0.0f) {
-                    const f32 len = std::sqrt(len_sq);
-                    clipped = {clipped.x / len, clipped.y / len, clipped.z / len};
-                }
-                facing = coords_orient(clipped);
-            }
-        }
+        facing = levelled_at_surface(facing, water - pos.y);
     }
 
     // VelocityAlign: what of its velocity lies along its new facing

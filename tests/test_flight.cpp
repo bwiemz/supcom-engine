@@ -4,6 +4,8 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include "map/heightmap.hpp"
+#include "map/terrain.hpp"
 #include "sim/entity_registry.hpp"
 #include "sim/flight_math.hpp"
 #include "sim/manipulator.hpp"
@@ -48,7 +50,7 @@ Projectile* add_shot(EntityRegistry& reg, const Vector3& at, const Vector3& velo
     auto p = std::make_unique<Projectile>();
     p->set_position(at);
     p->velocity = velocity;
-    p->set_orientation(osc::sim::coords_orient(velocity));
+    p->set_orientation(osc::sim::coords_orient_moho(velocity));
     p->collide_surface = false;
     p->collide_entity = false;
     p->set_lifetime(100.0f, 0);
@@ -72,19 +74,19 @@ EntityId add_unit(EntityRegistry& reg, const Vector3& at) {
 TEST_CASE("COORDS_Orient faces along a direction, its right axis level", "[flight]") {
     for (const Vector3 dir :
          {Vector3{0, 0, 1}, Vector3{1, 0, 0}, Vector3{0.3f, 0.5f, -0.8f}, Vector3{-2, -1, 0.5f}}) {
-        const Quaternion q = osc::sim::coords_orient(dir);
+        const Quaternion q = osc::sim::coords_orient_moho(dir);
         const Vector3 ahead = osc::sim::forward_of(q);
         CHECK(angle_between(ahead, dir) == Approx(0.0f).margin(1e-3));
         const Vector3 right = osc::sim::quat_rotate(q, Vector3{1, 0, 0});
         CHECK(right.y == Approx(0.0f).margin(1e-5));
     }
     // Straight up: a quarter turn about X
-    const Vector3 up = osc::sim::forward_of(osc::sim::coords_orient({0, 5, 0}));
+    const Vector3 up = osc::sim::forward_of(osc::sim::coords_orient_moho({0, 5, 0}));
     CHECK(up.y == Approx(1.0f));
 }
 
 TEST_CASE("QuatFromVecRot turns a facing toward a direction, at most so far", "[flight]") {
-    const Quaternion ahead = osc::sim::coords_orient({0, 0, 1});
+    const Quaternion ahead = osc::sim::coords_orient_moho({0, 0, 1});
     // 10 degrees at most, toward +X (90 away): 10
     const Quaternion turned = osc::sim::turned_toward(ahead, {1, 0, 0}, 10 * kDeg);
     const Vector3 f = osc::sim::forward_of(turned);
@@ -99,6 +101,46 @@ TEST_CASE("QuatFromVecRot turns a facing toward a direction, at most so far", "[
                         {0, 0, 1}) == Approx(0.0f).margin(1e-5));
     CHECK(angle_between(osc::sim::forward_of(osc::sim::turned_toward(ahead, {1, 0, 0}, 4.0f)),
                         {1, 0, 0}) == Approx(0.0f).margin(1e-3));
+}
+
+TEST_CASE("A torpedo rising through the surface levels off as Moho's UpdateTracking, bit for bit",
+          "[flight]") {
+    // (x, y, z, w) from Moho's arithmetic.
+    struct Case {
+        u32 start[4];
+        f32 depth;
+        u32 want[4];
+    };
+    const Case cases[] = {
+        {{0xbe800000, 0x3e4ccccd, 0x3d4ccccd, 0x3f70a3d7},
+         0.25f,
+         {0xbe0bdee8, 0x3e514676, 0x3cec06ce, 0x3f780916}},
+        {{0xbf3504f3, 0, 0, 0x3f3504f3}, 0.0f, {0, 0x3f800000, 0x33000001, 0}},
+    };
+    const osc::map::Terrain terrain(
+        osc::map::Heightmap(128, 128, 1.0f / 128.0f, std::vector<osc::u16>(129 * 129, 0)), 20.0f,
+        true);
+    const auto bits = [](u32 b) { return std::bit_cast<f32>(b); };
+    for (const Case& c : cases) {
+        INFO("depth " << c.depth);
+        EntityRegistry reg;
+        Projectile* torpedo = add_shot(reg, {64, 20.0f - c.depth, 64}, {0, 0, 1});
+        torpedo->set_orientation(
+            {bits(c.start[0]), bits(c.start[1]), bits(c.start[2]), bits(c.start[3])});
+        reg.advance_coords();
+        torpedo->tracking = true;
+        torpedo->has_target_position = true;
+        torpedo->target_position = {100, 19.0f, 64};
+        torpedo->stay_underwater = true;
+        torpedo->in_water = true;
+        torpedo->update(0.1, reg, nullptr, &terrain, 1);
+        reg.advance_coords();
+        const Quaternion q = torpedo->orientation();
+        CHECK(q.x == bits(c.want[0]));
+        CHECK(q.y == bits(c.want[1]));
+        CHECK(q.z == bits(c.want[2]));
+        CHECK(q.w == bits(c.want[3]));
+    }
 }
 
 TEST_CASE("A shell falls on its parabola, as before", "[flight]") {
