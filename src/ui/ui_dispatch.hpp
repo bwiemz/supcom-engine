@@ -6,7 +6,6 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 
 struct lua_State;
 
@@ -118,9 +117,7 @@ public:
     bool ui_has_mouse(lua_State* L, UIControlRegistry& registry, f64 x, f64 y);
 
     /// Find the topmost control at (x, y) via front-to-back tree walk.
-    /// If \p skip is non-null, controls in that set are treated as invisible.
-    UIControl* hit_test(lua_State* L, UIControl* root, f64 x, f64 y,
-                        const std::unordered_set<UIControl*>* skip = nullptr);
+    UIControl* hit_test(lua_State* L, UIControl* root, f64 x, f64 y);
     /// A focused ItemList's navigation keys its script leaves (Moho's
     /// CMauiItemList::HandleEvent, which wx gives them as Char events):
     /// Page Up/Down, Home, End, Up and Down move its selection, then its

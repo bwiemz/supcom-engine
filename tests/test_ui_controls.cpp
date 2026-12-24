@@ -1195,6 +1195,20 @@ TEST_CASE("The hover follows the mouse while a dragger is held", "[ui][lua][inpu
     CHECK(f.check("clicks == 1"));
 }
 
+TEST_CASE("A press or release the topmost control leaves reaches no sibling under it",
+          "[ui][lua][input]") {
+    InputFixture f;
+    f.run("group = box('group', GetFrame(0), 0, 0, 100, 100, 1) "
+          "under = box('under', group, 0, 0, 100, 100, 2) under.eats = true "
+          "top = box('top', group, 0, 0, 100, 100, 3)");
+    f.dispatch.on_cursor_pos(50, 50);
+    f.dispatch.on_mouse_button(GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS, 0);
+    f.dispatch.on_mouse_button(GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE, 0);
+    f.deliver();
+    CHECK(f.check("whos('ButtonPress') == 'top,group'"));
+    CHECK(f.check("whos('ButtonRelease') == 'top,group'"));
+}
+
 TEST_CASE("An input capture takes the mouse and the keys, as Moho's", "[ui][lua][input]") {
     InputFixture f;
     f.run(R"(

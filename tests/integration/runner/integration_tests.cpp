@@ -25536,26 +25536,25 @@ void test_drag_render(TestContext& ctx) {
 
     // --- Test 6: No dragger = normal mouse dispatch ---
     {
-        int err = do_lua_string(L,
-            "do\n"
-            "local root = GetFrame(0)\n"
-            "rawset(_G, '_test_drag_btn', {})\n"
-            "local btn = rawget(_G, '_test_drag_btn')\n"
-            "setmetatable(btn, {__index = moho.control_methods})\n"
-            "InternalCreateGroup(btn, root)\n"
-            "btn.Left:Set(100)\n"
-            "btn.Top:Set(100)\n"
-            "btn.Width:Set(200)\n"
-            "btn.Height:Set(50)\n"
-            "rawset(_G, '_test_normal_dispatch', false)\n"
-            "btn.HandleEvent = function(self, event)\n"
-            "  if event.Type == 'ButtonPress' then\n"
-            "    rawset(_G, '_test_normal_dispatch', true)\n"
-            "  end\n"
-            "  return true\n"
-            "end\n"
-            "end\n"
-        );
+        int err = do_lua_string(L, "do\n"
+                                   "local root = GetFrame(0)\n"
+                                   "rawset(_G, '_test_drag_btn', {})\n"
+                                   "local btn = rawget(_G, '_test_drag_btn')\n"
+                                   "setmetatable(btn, {__index = moho.control_methods})\n"
+                                   "InternalCreateGroup(btn, root)\n"
+                                   "btn.Left:Set(100)\n"
+                                   "btn.Top:Set(100)\n"
+                                   "btn.Width:Set(200)\n"
+                                   "btn.Height:Set(50)\n"
+                                   "btn.Depth:Set(root:GetTopmostDepth() + 1)\n"
+                                   "rawset(_G, '_test_normal_dispatch', false)\n"
+                                   "btn.HandleEvent = function(self, event)\n"
+                                   "  if event.Type == 'ButtonPress' then\n"
+                                   "    rawset(_G, '_test_normal_dispatch', true)\n"
+                                   "  end\n"
+                                   "  return true\n"
+                                   "end\n"
+                                   "end\n");
         bool ok = (err == 0);
         if (ok && reg) {
             osc::ui::UIDispatch dispatch;
