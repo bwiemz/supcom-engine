@@ -259,8 +259,9 @@ TEST_CASE("GetRolloverInfo reports whole units a second, as Moho's does", "[ui][
     economy.spent_energy = 14.4;
     economy.produced_mass = 0.96;
     economy.produced_energy = 9.6;
-    economy.consumption_mass = 2.5;
-    economy.consumption_energy = 30.75;
+    REQUIRE(w.check("moho.unit_methods.SetConsumptionPerSecondMass(worker, 2.5) "
+                    "moho.unit_methods.SetConsumptionPerSecondEnergy(worker, 30.75) "
+                    "moho.unit_methods.SetConsumptionActive(worker, true)"));
     input.set_selected({worker->entity_id()});
     CHECK(w.check("local e = GetRolloverInfo()"
                   " assert(e.massConsumed == 1 and e.energyConsumed == 14, e.energyConsumed)"

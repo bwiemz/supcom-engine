@@ -2578,8 +2578,8 @@ static int l_GetRolloverInfo(lua_State* L) {
     set_num("massConsumed", rate(econ.mass_consumed()));
     set_num("energyProduced", rate(econ.produced_energy));
     set_num("energyConsumed", rate(econ.energy_consumed()));
-    set_num("massRequested", rate(econ.mass_requested()));
-    set_num("energyRequested", rate(econ.energy_requested()));
+    set_num("massRequested", rate(econ.maintenance_mass_per_second()));
+    set_num("energyRequested", rate(econ.maintenance_energy_per_second()));
 
     set_num("tacticalSiloStorageCount", static_cast<lua_Number>(unit->silo_ammo(false)));
     set_num("tacticalSiloMaxStorageCount", static_cast<lua_Number>(unit->silo_max_storage(false)));

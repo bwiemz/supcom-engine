@@ -3513,6 +3513,10 @@ void SimState::advance_tick() {
                 economy.reclaimed_energy = 0;
                 economy.spent_mass = 0;
                 economy.spent_energy = 0;
+                // Moho's CEconomyEvent::ProcessTick clears the cost the tick after it is done.
+                if (std::exchange(economy.event_cost_ends, false)) {
+                    economy.maintenance_cost = {};
+                }
             }
         }
     }
@@ -3853,6 +3857,7 @@ void SimState::step_economy_events_impl(Unit& unit) {
         if (!evt.active()) {
             continue;
         }
+        unit.set_maintenance_cost(evt.request().requested);
         // Like unit task requests, an event without an army works in full.
         if (get_army(unit.army())) {
             const std::optional<EconValue> taken = evt.request().take();
@@ -3862,6 +3867,9 @@ void SimState::step_economy_events_impl(Unit& unit) {
             unit.economy().spend(*taken, SECONDS_PER_TICK);
         }
         evt.step();
+        if (evt.is_done() && unit.has_economy()) {
+            unit.economy().event_cost_ends = true;
+        }
         if (evt.callback_ref() < 0 || unit.lua_table_ref() < 0) {
             continue;
         }
