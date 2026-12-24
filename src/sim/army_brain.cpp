@@ -559,6 +559,30 @@ Platoon* ArmyBrain::UnitPlatoonIndex::find(EntityId id) const {
     }
 }
 
+std::span<Platoon* const> ArmyBrain::UnitPlatoonIndex::owners(EntityId id) const {
+    if (slots.empty()) {
+        return {};
+    }
+    const u64 key = id.key();
+    const size_t mask = slots.size() - 1;
+    for (size_t idx = platoon_index_hash(key, mask);; idx = (idx + 1) & mask) {
+        const Slot& s = slots[idx];
+        if (s.key == key) {
+            if (s.platoon) {
+                return {&s.platoon, 1};
+            }
+            const auto it = overflow.find(key);
+            if (it == overflow.end()) {
+                return {};
+            }
+            return it->second;
+        }
+        if (s.key == kEmptyKey) {
+            return {};
+        }
+    }
+}
+
 void ArmyBrain::UnitPlatoonIndex::rehash(size_t new_cap) {
     std::vector<Slot> old = std::move(slots);
     slots.assign(new_cap, Slot{});
@@ -717,6 +741,23 @@ void ArmyBrain::remove_unit_from_other_platoons(EntityId id, const Platoon* keep
         }
         if (s.key == UnitPlatoonIndex::kEmptyKey) return;
         idx = (idx + 1) & mask;
+    }
+}
+
+void ArmyBrain::remove_units_from_platoons(std::span<const EntityId> ids) {
+    std::vector<std::pair<Platoon*, std::vector<EntityId>>> batches;
+    for (const EntityId id : ids) {
+        for (Platoon* p : unit_platoon_index_.owners(id)) {
+            auto it = std::find_if(batches.begin(), batches.end(),
+                                   [p](const auto& batch) { return batch.first == p; });
+            if (it == batches.end()) {
+                it = batches.insert(it, {p, {}});
+            }
+            it->second.push_back(id);
+        }
+    }
+    for (const auto& [platoon, units] : batches) {
+        platoon->remove_units(units);
     }
 }
 
