@@ -2808,7 +2808,7 @@ void StateIO::save(StateWriter& w, const Prop& p) {
         for (f32 v : m) w.f32v(v);
     w.i32v(p.bounded_priority);
     w.i32v(p.bounded_tick);
-    w.b(p.bounded_handle != -1);
+    // bounded_handle: SimState's bounded_props_ gives it again
     // in_static_snapshot_, in_dynamic_props_, fall_settled_, fall_settled_ori_:
     // transient WorldSnapshot / falling fixed-point bookkeeping (reset on load)
 }
@@ -2828,7 +2828,6 @@ void StateIO::load(StateReader& r, Prop& p) {
         for (f32& v : m) v = r.f32v();
     p.bounded_priority = r.i32v();
     p.bounded_tick = r.i32v();
-    p.bounded_handle = r.b() ? 0 : -1;
     p.in_static_snapshot_ = false;
     p.in_dynamic_props_ = false;
 }

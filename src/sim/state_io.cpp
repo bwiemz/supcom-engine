@@ -216,7 +216,7 @@ constexpr u32 kVersion =
          // 165: recon blips as Moho's ReconBlip entities, ids of their own pool; units' blips
          // 166: the blip an order names
          // 167: the fallen structures a support commander is to rebuild
-         // 168: the speed each unit was last told to drive at
+         // 168: the speed each unit was last told to drive at; the bounded props' heap order
 
 
 // Past any game's ids (entities_ is indexed by id: a late game's runs to a
@@ -570,7 +570,11 @@ void StateIO::save(StateWriter& w, const SimState& sim) {
     w.u64v(sim.sim_random_.state());
     w.u64v(sim.seed_);
     save(w, sim.entity_registry_);
-    // bounded_props_: made again from the props, in id order, as Moho's load
+    // Node by node, not again by id as Moho's load: a load plays on as the saved game would.
+    w.size(sim.bounded_props_.size());
+    for (size_t i = 0; i < sim.bounded_props_.size(); ++i) {
+        w.id(sim.bounded_props_.at(i)->entity_id());
+    }
     save(w, sim.thread_manager_);
     // blueprint_store_: the host's; projectile_info_: a cache; followed_, follow_destroy_epoch_:
     // the entity walk's own transient follow state (cleared on load)
@@ -822,16 +826,15 @@ void StateIO::load(StateReader& r, SimState& sim) {
     load(r, sim.entity_registry_, sim);
     sim.follow_destroy_epoch_ = 0;
     sim.bounded_props_.clear();
-    sim.entity_registry_.for_each([&](Entity& e) {
-        if (!e.is_prop()) {
-            return;
+    for (const EntityId id : r.ids()) {
+        Entity* e = sim.entity_registry_.find(id);
+        if (!e || !e->is_prop() || static_cast<Prop*>(e)->bounded_handle != -1) {
+            return r.fail("the bounded props");
         }
-        auto& prop = static_cast<Prop&>(e);
-        if (prop.bounded_handle != -1) {
-            prop.bounded_handle =
-                sim.bounded_props_.insert(prop.bounded_priority, prop.bounded_tick, &prop);
-        }
-    });
+        auto& prop = static_cast<Prop&>(*e);
+        prop.bounded_handle =
+            sim.bounded_props_.append(prop.bounded_priority, prop.bounded_tick, &prop);
+    }
     load(r, sim.thread_manager_);
     sim.ferry_beacons_ = r.ids();
     sim.beat_checksum_valid_ = false;
