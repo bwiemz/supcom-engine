@@ -78,6 +78,38 @@ std::array<double, 3> rotate(const std::array<double, 4>& q, const std::array<do
             v[2] + qw * tz + (qx * ty - qy * tx)};
 }
 
+struct UnitLua {
+    osc::lua::LuaState state;
+    osc::blueprints::BlueprintStore store{state.raw()};
+    osc::sim::SimState sim{state.raw(), &store};
+    UnitLua() {
+        osc::lua::register_moho_bindings(state, sim);
+        osc::lua::register_sim_bindings(state, sim);
+        std::vector<osc::u16> ground(129 * 129, 0);
+        sim.set_terrain(std::make_unique<osc::map::Terrain>(
+            osc::map::Heightmap(128, 128, 1.0f / 128.0f, std::move(ground)), 0.0f, false));
+        sim.add_army("ARMY_1", "ARMY_1");
+        lua_State* L = state.raw();
+        REQUIRE(state
+                    .do_string("return {BlueprintId = 'civ', Categories = {'STRUCTURE'},"
+                               " Defense = {MaxHealth = 100}, Footprint = {SizeX = 1, SizeZ = 1},"
+                               " SizeX = 1, SizeZ = 1}")
+                    .ok());
+        store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+        lua_pop(L, 1);
+        store.expose_to_lua(L);
+    }
+    osc::sim::Quaternion orientation_at(osc::f32 x) {
+        osc::sim::Quaternion q;
+        sim.entity_registry().for_each_unit([&](osc::sim::Entity& e) {
+            if (e.position().x == x) {
+                q = e.orientation();
+            }
+        });
+        return q;
+    }
+};
+
 } // namespace
 
 TEST_CASE("EulerToQuaternion takes roll, pitch and yaw, as Moho does", "[quaternion]") {
@@ -165,45 +197,89 @@ TEST_CASE("CreatePropHPR and CreateUnitHPR turn as retail's, bit for bit", "[qua
         }
     }
 
-    osc::lua::LuaState state;
-    osc::blueprints::BlueprintStore store{state.raw()};
-    osc::sim::SimState sim{state.raw(), &store};
-    osc::lua::register_moho_bindings(state, sim);
-    osc::lua::register_sim_bindings(state, sim);
-    std::vector<osc::u16> ground(129 * 129, 0);
-    sim.set_terrain(std::make_unique<osc::map::Terrain>(
-        osc::map::Heightmap(128, 128, 1.0f / 128.0f, std::move(ground)), 0.0f, false));
-    sim.add_army("ARMY_1", "ARMY_1");
-    lua_State* L = state.raw();
-    REQUIRE(state
-                .do_string("return {BlueprintId = 'civ', Categories = {'STRUCTURE'},"
-                           " Defense = {MaxHealth = 100}, Footprint = {SizeX = 1, SizeZ = 1},"
-                           " SizeX = 1, SizeZ = 1}")
-                .ok());
-    store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
-    lua_pop(L, 1);
-    store.expose_to_lua(L);
+    UnitLua w;
     osc::f32 x = 0.0f;
     for (const Case& c :
          {Case{"0, 6.283185, 0", {0, 0xb4222169, 0, 0x3f800000}},
           Case{"0.5, 0.3, 0.2", {0x3e840615, 0x3df509a1, 0x3d7113d0, 0x3f74f9da}},
           Case{"0.1, 4.0, -0.2", {0xbde41080, 0x3f66cbd3, 0xbb7426b3, 0xbed60f8e}}}) {
         x += 10.0f;
-        REQUIRE(state
+        REQUIRE(w.state
                     .do_string("CreateUnitHPR('civ', 'ARMY_1', " + std::to_string(x) + ", 0, 10, " +
                                c.angles + ")")
                     .ok());
-        osc::sim::Quaternion q;
-        sim.entity_registry().for_each_unit([&](osc::sim::Entity& e) {
-            if (e.position().x == x) {
-                q = e.orientation();
-            }
-        });
+        const osc::sim::Quaternion q = w.orientation_at(x);
         INFO("CreateUnitHPR " << c.angles);
         CHECK(bits(q.x) == c.want[0]);
         CHECK(bits(q.y) == c.want[1]);
         CHECK(bits(q.z) == c.want[2]);
         CHECK(bits(q.w) == c.want[3]);
+    }
+}
+
+TEST_CASE("CreateUnit takes its quaternion as given, only a zero one as the identity",
+          "[quaternion]") {
+    // Retail 3599's GetOrientation of each (x, y, z, w).
+    struct Case {
+        osc::u32 given[4];
+        osc::u32 want[4];
+    };
+    UnitLua w;
+    lua_State* L = w.state.raw();
+    osc::f32 x = 0.0f;
+    for (const Case& c : {Case{{0, 0x3f2642bd, 0, 0x3f42a98a}, {0, 0x3f2642bd, 0, 0x3f42a98a}},
+                          Case{{0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000},
+                               {0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000}},
+                          Case{{0, 0, 0x40000000, 0}, {0, 0, 0x40000000, 0}},
+                          Case{{0, 0, 0, 0}, {0, 0, 0, 0x3f800000}},
+                          Case{{0, 0, 0, 0x80000000}, {0, 0, 0, 0x80000000}}}) {
+        x += 10.0f;
+        lua_getglobal(L, "CreateUnit");
+        lua_pushstring(L, "civ");
+        lua_pushnumber(L, 1);
+        lua_pushnumber(L, x);
+        lua_pushnumber(L, 0);
+        lua_pushnumber(L, 10);
+        for (const osc::u32 lane : c.given) {
+            lua_pushnumber(L, std::bit_cast<osc::f32>(lane));
+        }
+        REQUIRE(lua_pcall(L, 9, 1, 0) == 0);
+        lua_pop(L, 1);
+        const osc::sim::Quaternion q = w.orientation_at(x);
+        INFO("given " << std::hex << c.given[0] << " " << c.given[1] << " " << c.given[2] << " "
+                      << c.given[3]);
+        CHECK(std::bit_cast<osc::u32>(q.x) == c.want[0]);
+        CHECK(std::bit_cast<osc::u32>(q.y) == c.want[1]);
+        CHECK(std::bit_cast<osc::u32>(q.z) == c.want[2]);
+        CHECK(std::bit_cast<osc::u32>(q.w) == c.want[3]);
+    }
+}
+
+TEST_CASE("CreateUnit2 turns the unit by its heading in degrees, bit for bit", "[quaternion]") {
+    // Retail 3599's GetOrientation (x, y, z, w).
+    struct Case {
+        const char* heading;
+        osc::u32 want[4];
+    };
+    UnitLua w;
+    osc::f32 x = 0.0f;
+    for (const Case& c :
+         {Case{"90", {0, 0x3f3504f3, 0, 0x3f3504f3}},
+          Case{"-30", {0x80000000, 0xbe8483ee, 0x80000000, 0x3f7746ea}},
+          Case{"200", {0, 0x3f7c1c5c, 0, 0xbe31d0d5}}, Case{"45.5", {0, 0x3ec5fefa, 0, 0x3f6c155d}},
+          Case{"-180", {0x80000000, 0xbf800000, 0x80000000, 0xb33bbd2e}},
+          Case{"0", {0, 0, 0, 0x3f800000}}}) {
+        x += 10.0f;
+        REQUIRE(w.state
+                    .do_string("CreateUnit2('civ', 1, 'Land', " + std::to_string(x) + ", 10, " +
+                               c.heading + ")")
+                    .ok());
+        const osc::sim::Quaternion q = w.orientation_at(x);
+        INFO("CreateUnit2 heading " << c.heading);
+        CHECK(std::bit_cast<osc::u32>(q.x) == c.want[0]);
+        CHECK(std::bit_cast<osc::u32>(q.y) == c.want[1]);
+        CHECK(std::bit_cast<osc::u32>(q.z) == c.want[2]);
+        CHECK(std::bit_cast<osc::u32>(q.w) == c.want[3]);
     }
 }
 
