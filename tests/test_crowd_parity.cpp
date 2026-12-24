@@ -70,6 +70,14 @@ osc::sim::BoneData turret_bones() {
     return bd;
 }
 
+struct Drive {
+    const char* speed = "4";
+    const char* accel = "4";
+    const char* size = "0.7";
+    const char* length = "0.9";
+    bool collision_cells = false;
+};
+
 /// Two armies of tanks on a gentle slope, ordered through one another.
 struct Crowd {
     osc::sim::BoneData bones = turret_bones();
@@ -78,7 +86,7 @@ struct Crowd {
     osc::sim::SimState sim{state.raw(), &store};
     std::vector<Unit*> tanks;
 
-    Crowd() {
+    explicit Crowd(const Drive& drive = {}) {
         osc::sim::GameSetup game;
         game.scenario = "/maps/test/test_scenario.lua";
         game.seed = 11;
@@ -106,16 +114,20 @@ struct Crowd {
         sim.set_victory_condition("sandbox");
         sim.set_game_setup(game);
         sim.build_intel_grids();
+        if (drive.collision_cells) {
+            sim.build_spatial_grid();
+        }
 
         lua_State* L = state.raw();
-        REQUIRE(state
-                    .do_string("return {BlueprintId = 'tank', Categories = {'LAND', 'MOBILE',"
-                               " 'VISIBLETORECON'}, Defense = {MaxHealth = 60}, SizeX = 0.7,"
-                               " SizeY = 0.5, SizeZ = 0.9, Footprint = {SizeX = 1, SizeZ = 1},"
-                               " Physics = {MotionType = 'RULEUMT_Land', MaxSpeed = 4,"
-                               " MaxAcceleration = 4, MaxBrake = 4, TurnRate = 180,"
-                               " TurnRadius = 0}}")
-                    .ok());
+        const std::string blueprint =
+            std::string("return {BlueprintId = 'tank', Categories = {'LAND', 'MOBILE',"
+                        " 'VISIBLETORECON'}, Defense = {MaxHealth = 60}, SizeX = ") +
+            drive.size + ", SizeY = 0.5, SizeZ = " + drive.length +
+            ", Footprint = {SizeX = 1, SizeZ = 1}, Physics = {MotionType = 'RULEUMT_Land',"
+            " MaxSpeed = " +
+            drive.speed + ", MaxAcceleration = " + drive.accel + ", MaxBrake = " + drive.accel +
+            ", TurnRate = 180, TurnRadius = 0}}";
+        REQUIRE(state.do_string(blueprint).ok());
         store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
         lua_pop(L, 1);
         store.expose_to_lua(L);
@@ -182,11 +194,12 @@ struct Trace {
     std::vector<std::vector<osc::i8>> seen;
     int aimed = 0;
     int moved = 0;
+    osc::sim::SimState::SteerPrepassCounts prepass;
 };
 
-Trace play(bool pool, int ticks) {
+Trace play(bool pool, int ticks, const Drive& drive = {}) {
     osc::WorkerPool::instance().set_enabled(pool);
-    Crowd crowd;
+    Crowd crowd(drive);
     std::vector<osc::sim::EntityId> ids;
     std::vector<f32> start;
     for (const Unit* u : crowd.tanks) {
@@ -223,6 +236,7 @@ Trace play(bool pool, int ticks) {
                                    .cells());
         }
     }
+    out.prepass = crowd.sim.steer_prepass_counts();
     return out;
 }
 
@@ -240,4 +254,22 @@ TEST_CASE("A crowd that marches and takes aim plays the same on the pool and wit
     CHECK(shared.checksums == alone.checksums);
     CHECK(shared.bits == alone.bits);
     CHECK(shared.seen == alone.seen);
+}
+
+TEST_CASE("A crowd's neighbours gathered on the pool are taken whatever its speed and size",
+          "[sim][parallel][crowd]") {
+    const PoolRestore restore;
+    osc::WorkerPool::instance().set_enabled(true);
+    if (osc::WorkerPool::instance().workers() == 0) {
+        SKIP("one core: no pool to compare with");
+    }
+    const Drive slow{"2.5", "3", "1.3", "1.3", true};
+    const Trace alone = play(false, 120, slow);
+    const Trace shared = play(true, 120, slow);
+    REQUIRE(alone.moved > 0);
+    CHECK(alone.prepass.hits + alone.prepass.misses == 0);
+    // The rest are paths that changed length between the gathering and the check.
+    CHECK(shared.prepass.hits > 10 * shared.prepass.misses);
+    CHECK(shared.checksums == alone.checksums);
+    CHECK(shared.bits == alone.bits);
 }

@@ -473,6 +473,15 @@ public:
     void bump_platform_world_epoch() { ++platform_world_epoch_; }
     bool path_speculator_active() const noexcept { return path_speculator_.active(); }
     void note_path_blocker_entity(const Entity& entity) noexcept;
+    const path::CrossArmyPathSpeculator& path_speculator() const { return path_speculator_; }
+    struct SteerPrepassCounts {
+        u64 hits = 0;
+        u64 misses = 0;
+    };
+    const SteerPrepassCounts& steer_prepass_counts() const { return steer_prepass_counts_; }
+    void note_steer_prepass(bool hit) {
+        ++(hit ? steer_prepass_counts_.hits : steer_prepass_counts_.misses);
+    }
 
     /// Lifecycle hooks invoked by Entity mutators (zero edits to EntityRegistry required).
     void on_entity_registered(Entity& entity);
@@ -1475,6 +1484,7 @@ private:
     PrepareMoveCache prepare_move_cache_;
     /// Transient cross-army path-queue speculator active during `tick_armies()`.
     path::CrossArmyPathSpeculator path_speculator_;
+    SteerPrepassCounts steer_prepass_counts_;
     /// Transient latch: run full predicate scan for `effect_registry_.destroy_detached` on the
     /// first beat and immediately after `StateIO::load`, then O(destroyed) every beat thereafter.
     bool effect_detached_full_scan_ = true;
