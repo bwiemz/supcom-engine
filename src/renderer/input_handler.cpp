@@ -1670,11 +1670,13 @@ std::optional<IssuedCommand> InputHandler::click_in_command_mode(sim::SimState& 
         ids = std::move(rest);
         if (ids.empty()) out.type = "AggressiveMove";
     }
-    if (ids.empty() && attack_movers.empty()) return std::nullopt;
-
     cmd.target_pos = {wx, surface_y(wx, wz), wz};
     out.position = cmd.target_pos;
     out.target_id = cmd.target_id;
+    if (ids.empty() && attack_movers.empty()) {
+        // Moho's IssueScriptCommandForDrag reports a validated order even with no units
+        return cmd.type == sim::CommandType::Script ? std::optional(out) : std::nullopt;
+    }
     const bool moves = mode.name == "RULEUCC_Move";
     const bool attacks = cmd.type == sim::CommandType::Attack;
     // Moho's Patrol and ground Guard arms issue nothing to a group no formation fits

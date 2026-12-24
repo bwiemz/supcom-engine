@@ -229,6 +229,37 @@ TEST_CASE("A command-mode Script order hands OnCommandIssued VerifyScriptCommand
                   "   and c.Target.Position[3] == 60, 'target')"));
 }
 
+TEST_CASE("A Script order VerifyScriptCommand authorizes for no unit tells OnCommandIssued, and "
+          "sends the sim nothing",
+          "[ui][command_issued][script]") {
+    IssueWorld w;
+    lua_State* L = w.ui.raw();
+    REQUIRE(w.check("answer = { TaskName = 'AttackMove', UserValidated = true }"));
+    lua_getglobal(L, "answer");
+    const auto args = osc::sim::lua_to_bytes(L, -1);
+    lua_pop(L, 1);
+    REQUIRE(args);
+    std::optional<osc::renderer::VerifiedScript> verdict = osc::renderer::VerifiedScript{{}, *args};
+    osc::renderer::CommandMode mode;
+    mode.mode = "order";
+    mode.name = "RULEUCC_Script";
+    mode.verify_script = [&](const std::vector<osc::sim::EntityId>&, osc::sim::EntityId,
+                             const osc::sim::Vector3&, bool) { return verdict; };
+    const auto issued = w.input.click_in_command_mode(w.sim, mode, 40.0f, 60.0f, false);
+    REQUIRE(issued);
+    osc::lua::report_command_issued(L, *issued);
+    CHECK(w.check("local c = seen[1]"
+                  " assert(c.CommandType == 'Script' and c.Clear == true, 'kind')"
+                  " assert(table.getn(c.Units) == 0, 'units')"
+                  " assert(c.LuaParams.TaskName == 'AttackMove', 'params')"
+                  " assert(c.Target.Type == 'Position' and c.Target.Position[1] == 40"
+                  "   and c.Target.Position[3] == 60, 'target')"));
+    CHECK(w.sim.command_scheduler().pending().empty());
+
+    verdict.reset();
+    CHECK_FALSE(w.input.click_in_command_mode(w.sim, mode, 40.0f, 60.0f, false));
+}
+
 TEST_CASE("IssueBlueprintCommand's factory build goes count times to each selected factory, each "
           "order told",
           "[ui][command_issued]") {
