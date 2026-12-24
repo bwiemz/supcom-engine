@@ -66,16 +66,14 @@ public:
     size_t total_count() const { return blueprints_.size(); }
 
     /// The blueprints with a table in the bound Lua state: those registered
-    /// since the store was made or last rebound (a rebind keeps the earlier
-    /// ones, without their tables).
+    /// since the store was made or last rebound.
     size_t registered_count() const;
 
     /// The Lua state its tables are in (null between games).
     lua_State* lua_state() const { return L_; }
 
     /// Monotonically incremented whenever entries or their Lua refs change
-    /// (register_blueprint, copy_lua_tables, rebind). Downstream caches use
-    /// this instead of polling for unregistered entries left over from rebind.
+    /// (register_blueprint, copy_lua_tables, rebind). Downstream caches key on it.
     u64 mutation_epoch() const { return mutation_epoch_; }
 
     /// Push the Lua table for a blueprint onto the stack.
@@ -114,9 +112,9 @@ public:
 
     /// Re-bind to a new Lua state after sim reload, or to none (null) once
     /// the old one is closed and no other is made yet.
-    /// Clears all lua_ref values (old state is dead — do NOT unref), and the
-    /// footprint classes. Caller must re-run load_blueprints() afterward to
-    /// repopulate them.
+    /// Empties the store without releasing its refs (the old state is dead),
+    /// and the footprint classes. Caller must re-run load_blueprints() afterward
+    /// to repopulate them.
     void rebind(lua_State* new_L);
 
     /// The footprint classes /lua/footprints.lua specs (SpecFootprints), in
