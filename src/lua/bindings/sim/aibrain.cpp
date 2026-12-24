@@ -2280,29 +2280,38 @@ static int brain_SetUpAttackVectorsToArmy(lua_State* L) {
         brain->set_attack_vectors({});
         return 0;
     }
-    std::vector<sim::Vector3> at;
     static const sim::CategoryName kMobile{"MOBILE"};
     static const sim::CategoryName kStructure{"STRUCTURE"};
-    sim->entity_registry().for_each_army_unit(enemy, [&](const sim::Unit& u) {
-        if (u.destroyed()) return;
-        if (given ? wanted.matches(u.category_bits())
-                  : u.has_category(kMobile) && !u.has_category(kStructure))
-            at.push_back(u.position());
-    });
-    // A cell's bounds take its edges: a unit on one marks both cells.
     const auto cell = [cols](i32 row, i32 col) {
         return static_cast<size_t>(row) * static_cast<size_t>(cols) + static_cast<size_t>(col);
     };
     std::vector<u8> marked(cell(rows, 0), 0);
     const f32 half = kCell * 0.5f;
-    for (i32 row = 0; row < rows; ++row)
-        for (i32 col = 0; col < cols; ++col) {
-            const f32 cx = half + static_cast<f32>(kCell * col);
-            const f32 cz = half + static_cast<f32>(kCell * row);
-            marked[cell(row, col)] = std::any_of(at.begin(), at.end(), [&](const sim::Vector3& p) {
-                return cx - half <= p.x && p.x <= cx + half && cz - half <= p.z && p.z <= cz + half;
-            });
+    // A cell's bounds take its edges: a unit on one marks both cells.
+    const auto holding = [](f32 v, i32 n) -> std::pair<i32, i32> {
+        if (!(v >= 0.0f && v <= static_cast<f32>(kCell * n))) {
+            return {0, -1};
         }
+        const f32 in_cells = v / static_cast<f32>(kCell);
+        return {std::max(static_cast<i32>(std::ceil(in_cells)) - 1, 0),
+                std::min(static_cast<i32>(std::floor(in_cells)), n - 1)};
+    };
+    sim->entity_registry().for_each_army_unit(enemy, [&](const sim::Unit& u) {
+        if (u.destroyed()) {
+            return;
+        }
+        if (given ? !wanted.matches(u.category_bits())
+                  : !u.has_category(kMobile) || u.has_category(kStructure)) {
+            return;
+        }
+        const auto [left, right] = holding(u.position().x, cols);
+        const auto [top, bottom] = holding(u.position().z, rows);
+        for (i32 row = top; row <= bottom; ++row) {
+            for (i32 col = left; col <= right; ++col) {
+                marked[cell(row, col)] = 1;
+            }
+        }
+    });
     const auto is_marked = [&](i32 row, i32 col) { return marked[cell(row, col)] != 0; };
     for (i32 row = 0; row < rows; ++row)
         for (i32 col = 0; col < cols; ++col) {
