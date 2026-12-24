@@ -222,9 +222,8 @@ The rules come from faf-re (`CLobby.cpp`, `CDiscoveryService.cpp`,
   - The drop timer counts rounds without a word from a peer (a frame or an
     alive message), not frames: held at the cap, frames stop, and a dead
     peer must still drop.
-  - A round is a tick's time, whatever this player's speed: a network game
-    runs at normal speed until the game's speed is negotiated (Moho's
-    `CLIMSG_AdjustSimSpeed`, not done yet).
+  - A round is a tick's time at the game's speed, which the players agree on
+    (Moho's `CLIMSG_AdjustSimSpeed`, M218i below).
   - As before, the timer is armed by a peer's first frame: peers load the
     game at their own speed, and one slower to load mustn't drop. A peer
     that never sends one (it died loading) is left to the players, as in
