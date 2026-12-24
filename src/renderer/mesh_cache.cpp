@@ -104,6 +104,14 @@ u64 next_texture_epoch() {
 
 void MeshCache::init(VkDevice device, VmaAllocator allocator, GpuUploads& uploads,
                      vfs::VirtualFileSystem* vfs, blueprints::BlueprintStore* store) {
+    const u64 blueprints = store ? store->mutation_epoch() : 0;
+    if (store_ && (store != store_ || blueprints != blueprints_epoch_)) {
+        if (device_ != VK_NULL_HANDLE) {
+            vkDeviceWaitIdle(device_);
+        }
+        destroy(device_, allocator_);
+    }
+    blueprints_epoch_ = blueprints;
     device_ = device;
     allocator_ = allocator;
     uploads_ = &uploads;
