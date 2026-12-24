@@ -35,9 +35,10 @@ Everything so far: there has been no release yet. The first will be 0.1.0.
 - **Replays and saved games:** every game records itself; replays play back in
   the game or headlessly; saves load through retail's own dialogs.
 - **Multiplayer:** lockstep over the game's own lobby (LAN discovery, a
-  reliable-UDP lobby for FAF's ICE adapter), desync detection, dropped-player
-  handling, pause and game-speed agreement, and GPGNet, so the FAF client can
-  launch the engine.
+  reliable-UDP lobby for FAF's ICE adapter), its players linked to each other,
+  so that a game outlives its host, desync detection, dropped-player handling,
+  pause and game-speed agreement, and GPGNet, so the FAF client can launch the
+  engine.
 - **Presentation:** a Vulkan renderer with FA's own shading: map lighting and
   sky, terrain strata and decals, water, unit materials and build effects,
   shields, beams, trails and particles, fog of war, strategic icons, bloom,

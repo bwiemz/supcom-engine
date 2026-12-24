@@ -70,8 +70,42 @@ void LockstepSession::apply_speed(u32 clock, u32 source, i32 rate) {
     if (clock < speed_clock_ || (clock == speed_clock_ && source >= speed_requester_)) return;
     speed_clock_ = clock;
     speed_requester_ = source;
-    speed_ = std::clamp(rate, -10, 50); // whoever asked (a peer's message too)
+    speed_ = std::clamp(rate, kMinSpeed, kMaxSpeed); // whoever asked (a peer's message too)
     speed_changes_.push_back({source, speed_});
+}
+
+i32 LockstepSession::max_speed(u32 source) const {
+    const auto told = max_speeds_.find(source);
+    return told == max_speeds_.end() ? kMaxSpeed : told->second;
+}
+
+i32 LockstepSession::pace() const {
+    i32 pace = speed_;
+    for (const auto& [source, most] : max_speeds_)
+        if (!has_dropped(source) && !ejecting(source)) pace = std::min(pace, most);
+    return pace;
+}
+
+void LockstepSession::note_ticks(f64 ms, u32 ticks) {
+    timed_ms_ += ms;
+    timed_ticks_ += ticks;
+    if (timed_ticks_ < kTimedTicks) return;
+    const f64 average = std::exchange(timed_ms_, 0) / std::exchange(timed_ticks_, 0);
+    constexpr f64 kNormalMs = SimState::SECONDS_PER_TICK * 1000.0;
+    // (no time at all: any speed)
+    const f64 allowed = average > 0 ? 10.0 * std::log10(kNormalMs / average) : f64{kMaxSpeed};
+    const auto most =
+        static_cast<i32>(std::clamp(std::floor(allowed), f64{kMinSpeed}, f64{kMaxSpeed}));
+    // (an average that wavers about a whole speed doesn't set it to and fro)
+    const i32 known = max_speed(local_source_);
+    if (most >= known && most <= known + 1) return;
+    max_speeds_[local_source_] = most;
+    std::vector<u8> msg;
+    ByteWriter w(msg);
+    w.u8v(kMaxSpeedMessage);
+    w.u32v(local_source_);
+    w.u32v(static_cast<u32>(most));
+    transport_.broadcast(msg);
 }
 
 std::vector<LockstepSession::SpeedChange> LockstepSession::take_speed_changes() {
@@ -105,7 +139,7 @@ bool belongs(const ScheduledCommand& c, u32 source, u32 frame) {
 } // namespace
 
 u32 LockstepSession::lead_cap() const {
-    return scaled_rounds(kMaxLead, speed_);
+    return scaled_rounds(kMaxLead, pace());
 }
 
 void LockstepSession::submit_local(const std::vector<EntityId>& unit_ids, const UnitCommand& cmd,
@@ -163,6 +197,13 @@ void LockstepSession::send_frame() {
     sim_.command_scheduler().confirm_frame(local_source_, next_frame_);
     pending_.clear();
     ++next_frame_;
+}
+
+void LockstepSession::take_max_speed(u32 sender, ByteReader& r) {
+    const u32 source = r.u32v();
+    const auto most = static_cast<i32>(r.u32v());
+    if (r.ok() && source == sender && participant(source) && source != local_source_)
+        max_speeds_[source] = std::clamp(most, kMinSpeed, kMaxSpeed);
 }
 
 void LockstepSession::take_speed(u32 sender, ByteReader& r) {
@@ -229,6 +270,7 @@ void LockstepSession::receive_and_advance() {
         case kFrameMessage: take_frame(message.sender, r); break;
         case kDropMessage: take_drop_report(message.sender, r); break;
         case kSpeedMessage: take_speed(message.sender, r); break;
+        case kMaxSpeedMessage: take_max_speed(message.sender, r); break;
         default: break;
         }
     }

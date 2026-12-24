@@ -1580,6 +1580,63 @@ TEST_CASE("A speed change reaches every peer; the newest wins, a tie the lower s
     CHECK_FALSE(g.sa.desynced());
 }
 
+TEST_CASE("A game runs no faster than its slowest player can", "[lockstep][speed]") {
+    PausePair g;
+    g.sa.set_speed_option(10, true);
+    g.sb.set_speed_option(10, true);
+    constexpr osc::u32 kTicks = LockstepSession::kTimedTicks;
+    CHECK(g.sa.max_speed(1) == LockstepSession::kMaxSpeed); // until told
+    CHECK(g.sa.pace() == 10);
+
+    // B's ticks take 50 ms each: twice normal speed, +3, is the most it can
+    g.sb.note_ticks(50.0 * (kTicks - 1), kTicks - 1);
+    CHECK(g.sb.pace() == 10); // too few to tell
+    g.sb.note_ticks(50.0, 1);
+    g.round();
+    for (auto* s : {&g.sa, &g.sb}) {
+        CHECK(s->max_speed(1) == 3);
+        CHECK(s->pace() == 3);
+        CHECK(s->speed() == 10); // what the players agreed stands
+    }
+    // A little faster is not told; a good deal faster is, and any slower
+    const auto b_takes = [&](double ms) {
+        g.sb.note_ticks(ms * kTicks, kTicks);
+        g.round();
+        return g.sa.max_speed(1);
+    };
+    CHECK(b_takes(39.0) == 3);
+    CHECK(b_takes(30.0) == 5);
+    CHECK(b_takes(35.0) == 4);
+    CHECK(b_takes(5000.0) == LockstepSession::kMinSpeed);
+    CHECK(b_takes(0.0) == LockstepSession::kMaxSpeed);
+    CHECK(g.sa.pace() == 10);
+
+    // One who is gone holds no one back
+    CHECK(b_takes(200.0) == -4);
+    CHECK(g.sa.pace() == -4);
+    REQUIRE(g.sa.eject(1));
+    CHECK(g.sa.pace() == 10);
+
+    // A peer tells of itself alone, and within bounds
+    PausePair h;
+    std::vector<osc::u8> forged;
+    osc::sim::ByteWriter w(forged);
+    w.u8v(5);  // a greatest speed
+    w.u32v(0); // A's, from B
+    w.u32v(static_cast<osc::u32>(-10));
+    h.tb.broadcast(forged);
+    h.round();
+    CHECK(h.sa.max_speed(0) == LockstepSession::kMaxSpeed);
+    std::vector<osc::u8> wild;
+    osc::sim::ByteWriter v(wild);
+    v.u8v(5);
+    v.u32v(1);
+    v.u32v(static_cast<osc::u32>(-1000));
+    h.tb.broadcast(wild);
+    h.round();
+    CHECK(h.sa.max_speed(1) == LockstepSession::kMinSpeed);
+}
+
 TEST_CASE("At speed, the lead cap keeps its time (M218i)", "[lockstep][speed]") {
     for (const osc::i32 speed : {10, -10}) {
         DYNAMIC_SECTION("at " << speed) {

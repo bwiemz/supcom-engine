@@ -249,8 +249,11 @@ The rules come from faf-re (`CLobby.cpp`, `CDiscoveryService.cpp`,
     timeout are counted in rounds scaled to it (their scale held to 0.1–10:
     the frame loop runs a few rounds a frame at most), keeping two and three
     seconds.
-  - Not done: Moho also caps the speed at the slowest client's measured
-    rate (`maxSP`); here the lead cap does the same work, waiting for it.
+  - The speed it runs at is lowered to the slowest client's measured rate
+    (`maxSP`), as Moho's: each averages its ticks' time over 30 of them and
+    tells the others the speed that allows. `GetSimRate` answers that speed,
+    `GetGameSpeed` the one agreed. (2026-12-24; before, only the lead cap held
+    the game back, in fits.)
   - Single-player keeps its own speed, adjustable whatever the option
     (retail fixes it at `normal` unless the lobby says `adjustable`).
 

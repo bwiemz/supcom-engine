@@ -142,6 +142,19 @@ public:
     bool request_speed(i32 rate);
     /// The game's speed: 10^(speed/10) times normal.
     i32 speed() const { return speed_; }
+    /// The speed the game runs at (Moho's GetSimRate): speed(), lowered to the
+    /// slowest player's greatest, so that no one falls behind and catches up in fits.
+    i32 pace() const;
+    /// The greatest speed `source` can run the game at, as it last told (Moho's
+    /// maxSP); kMaxSpeed until it has.
+    i32 max_speed(u32 source) const;
+    /// This peer's last `ticks` ticks took `ms`. Every kTimedTicks of them it
+    /// tells the others what speed their average allows, if that is less than
+    /// they know, or more by over one.
+    void note_ticks(f64 ms, u32 ticks);
+    static constexpr i32 kMinSpeed = -10;
+    static constexpr i32 kMaxSpeed = 50;
+    static constexpr u32 kTimedTicks = 30;
     struct SpeedChange {
         u32 source; ///< who asked
         i32 rate;
@@ -166,6 +179,7 @@ private:
     static constexpr u8 kFrameMessage = 0;
     static constexpr u8 kDropMessage = 1;
     static constexpr u8 kSpeedMessage = 4;
+    static constexpr u8 kMaxSpeedMessage = 5;
     /// How many of a peer's latest frames are kept to relay if it drops. One
     /// peer may hold up to twice the greatest lead cap (200 rounds) more of
     /// its frames than another.
@@ -212,6 +226,9 @@ private:
     u32 speed_clock_ = 0;     // the applied change's clock (Moho's mGameSpeedClock)
     u32 speed_requester_ = 0; // and who asked for it
     std::vector<SpeedChange> speed_changes_;
+    std::map<u32, i32> max_speeds_; ///< by source, this peer's own too
+    f64 timed_ms_ = 0;              ///< note_ticks', since the last average
+    u32 timed_ticks_ = 0;
 
     u32 submit_local_command(const char* name);
     /// Apply a change if it is the newest (a tie: the lower source's).
@@ -230,6 +247,7 @@ private:
     }
     void take_frame(u32 sender, ByteReader& r);
     void take_speed(u32 sender, ByteReader& r);
+    void take_max_speed(u32 sender, ByteReader& r);
     void begin_drop(u32 source);
     void take_drop_report(u32 sender, ByteReader& r);
     /// The last frame this peer had from `source` itself.

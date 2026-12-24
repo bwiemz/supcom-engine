@@ -4151,14 +4151,14 @@ static int l_GetGameSpeed(lua_State* L) {
 }
 
 /// GetSimRate() -> the game speed the sim runs at (Moho's client manager's
-/// GetSimRate): GetGameSpeed's, lowered to any slower client's rate. The
-/// engine's clients each run at Moho's default, 50 (GetSessionClients'
-/// maxSP), the speed's ceiling, so it is the game speed. (Not the sim's
-/// ticks per second: GetSimTicksPerSecond answers those.)
+/// GetSimRate): GetGameSpeed's, lowered to any slower client's rate
+/// (GetSessionClients' maxSP). (Not the sim's ticks per second:
+/// GetSimTicksPerSecond answers those.)
 static int l_GetSimRate(lua_State* L) {
     if (lua_gettop(L) != 0) return arg_count_error(L, "number GetSimRate()", 0, lua_gettop(L));
     if (!session_active(L)) return luaL_error(L, kNoSessionStarted);
-    lua_pushnumber(L, game_speed(L));
+    i32 rate = 0;
+    lua_pushnumber(L, session_pace(rate) ? rate : game_speed(L));
     return 1;
 }
 
