@@ -19,6 +19,7 @@
 #include "sim/lua_sim.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/pose.hpp"
+#include "sim/prop.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 #include "sim/weapon.hpp"
@@ -156,6 +157,25 @@ TEST_CASE("GetBlueprint gives a UI unit's blueprint", "[ui]") {
     CHECK(run(g.ui, "GetBlueprint()").find("blueprint = GetBlueprint(entity)") !=
           std::string::npos);
     CHECK(run(g.ui, "GetBlueprint(5)").find("Expected a game object") != std::string::npos);
+}
+
+TEST_CASE("A player's AddBlinkyBox takes no other army's unit", "[ui]") {
+    UiGame g;
+    auto other = std::make_unique<osc::sim::Unit>();
+    other->set_army(1);
+    const auto enemy = g.sim.entity_registry().register_entity(std::move(other));
+    const auto prop = g.sim.entity_registry().register_entity(std::make_unique<osc::sim::Prop>());
+    lua_State* L = g.ui.raw();
+    osc::lua::push_units_for_ui(L, {enemy});
+    lua_setglobal(L, "others");
+    REQUIRE(run(g.ui, "function blink(u) AddBlinkyBox(tonumber(u:GetEntityId()), 1, 1, 1) end")
+                .empty());
+
+    CHECK(run(g.ui, "blink(units[1])").empty());
+    CHECK(run(g.ui, "AddBlinkyBox(" + std::to_string(prop.moho()) + ", 1, 1, 1)").empty());
+    CHECK(run(g.ui, "blink(others[1])").find("Invalid entity id") != std::string::npos);
+    osc::lua::set_focus_army(nullptr, L, -1);
+    CHECK(run(g.ui, "blink(others[1])").empty());
 }
 
 TEST_CASE("GetResourceSharing asks of the focus army", "[ui][economy]") {

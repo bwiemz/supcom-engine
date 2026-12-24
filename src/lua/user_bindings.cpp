@@ -745,7 +745,8 @@ static int l_AddCommandFeedbackBlip(lua_State* L) {
 /// flash in its army's colour for the player, from off, `onTime` seconds on
 /// and `offTime` off, until `totalTime` seconds have passed or it is gone
 /// (faf-re cfunc_AddBlinkyBoxL, func_PushBlinkyBox). An id the session
-/// doesn't know is an error; the times are read last to first, as Moho's are.
+/// doesn't know is an error, and a player's session knows no other army's
+/// units; the times are read last to first, as Moho's are.
 static int l_AddBlinkyBox(lua_State* L) {
     if (lua_gettop(L) != 4) {
         return arg_count_error(L, "AddBlinkyBox(entityId, onTime, offTime, totalTime)", 4,
@@ -758,7 +759,9 @@ static int l_AddBlinkyBox(lua_State* L) {
     const sim::SimState* sim = session_active(L) ? sim::get_sim(L) : nullptr;
     const sim::EntityId id = sim ? sim->entity_registry().live_id(moho_id) : sim::EntityId();
     const sim::WorldSnapshot* world = id ? ui_world(L) : nullptr;
-    if (!world || !world->find(id)) {
+    const sim::EntityRecord* entity = world ? world->find(id) : nullptr;
+    const int focus = focus_army(L);
+    if (!entity || (focus >= 0 && entity->is_unit && entity->army != focus)) {
         return luaL_error(L, "Invalid entity id");
     }
     f32 times[3] = {};
