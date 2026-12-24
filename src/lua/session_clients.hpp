@@ -108,11 +108,6 @@ void pump_speed_changes(lua_State* L);
 void show_desyncs(lua_State* L, osc::u32 beat, const std::vector<osc::u32>& sources);
 void pump_desyncs(lua_State* L);
 
-/// Each frame of a game: gamemain.OnPause(pausedBy,
-/// timeoutsRemaining) as a pause starts, OnResume() as it ends (Moho's
-/// Sync.PausedBy).
-void pump_pause_state(lua_State* L);
-
 /// The local client's chat not yet delivered, dropped: its game is over
 /// (a UI state resetting, a network game torn down), so none of it may
 /// reach the next.

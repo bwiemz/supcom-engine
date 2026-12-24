@@ -486,38 +486,6 @@ void pump_desyncs(lua_State* L) {
     show_desyncs(L, sim ? sim->beat_count() : 0, sources);
 }
 
-void pump_pause_state(lua_State* L) {
-    // What the UI was last told, for the game it was told of: known by the
-    // sim's generation (each new game's sim has its own), not its address,
-    // which the next game's may reuse
-    static u32 game = 0;
-    static bool shown = false;
-    static u32 shown_serial = 0;
-    const sim::SimState* sim = session_is_multiplayer() ? sim::get_sim(L) : commanded_sim(L);
-    if (!sim) {
-        return;
-    }
-    if (game != sim::SimState::sim_generation()) {
-        game = sim::SimState::sim_generation();
-        shown = false;
-        shown_serial = 0;
-    }
-    const bool paused = sim->paused();
-    // Resumed, or resumed and paused again since the last frame
-    if (shown && (!paused || sim->pause_serial() != shown_serial)) {
-        shown = false;
-        core::call_ui_callback(L, core::kGameMainModule, "OnResume", 0);
-    }
-    if (paused && !shown) {
-        shown = true;
-        shown_serial = sim->pause_serial();
-        const i32 by = sim->paused_by();
-        lua_pushnumber(L, static_cast<double>(by + 1));
-        lua_pushnumber(L, static_cast<double>(sim->pause_timeouts(static_cast<u32>(by))));
-        core::call_ui_callback(L, core::kGameMainModule, "OnPause", 2);
-    }
-}
-
 void reset_session_chat() {
     local_chat().clear();
 }

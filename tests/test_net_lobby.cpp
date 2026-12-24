@@ -664,7 +664,6 @@ TEST_CASE("A replay's pause and resume reach gamemain.OnUserPause", "[lobby][lua
     CHECK(mgr.paused()); // the playback holds
     w.sim.tick();
     CHECK_FALSE(w.sim.paused()); // the sim was sent nothing
-    osc::lua::pump_pause_state(L);
     REQUIRE(w.run("SessionResume()"));
     CHECK_FALSE(mgr.paused());
     CHECK(w.run(R"(
@@ -1294,6 +1293,7 @@ TEST_CASE("A resumed lobby retains saved source ids for continued whole-game rep
     }
     REQUIRE(attached);
     CHECK(mp.local_source == 1);
+    CHECK(w.run("assert(SessionGetLocalCommandSource() == 2)"));
     CHECK(mp.all_sources == std::vector<osc::u32>{0, 1, 2});
     REQUIRE(mp.clients.size() == 3);
     CHECK(mp.clients[0].uid == 42);

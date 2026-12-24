@@ -266,12 +266,8 @@ void App::Window::finish_launch() {
         l.launch.setup = sim_state->recorded_replay().setup;
     session_launch = sim_state ? std::optional<SessionLaunch>(std::move(l.launch)) : std::nullopt;
     if (l.launch_replay && sim_state) {
-        // Watched as an observer, as the replay plays.
         active_playback.emplace(std::move(*l.launch_replay));
-        active_playback->start(*sim_state);
-        lua_pushstring(uiL, "__osc_focus_army");
-        lua_pushnumber(uiL, -1);
-        lua_rawset(uiL, LUA_REGISTRYINDEX);
+        watch_replay(*active_playback, *sim_state, uiL);
     }
     const bool loading_save = l.launch_save && sim_state;
     if (loading_save) {
