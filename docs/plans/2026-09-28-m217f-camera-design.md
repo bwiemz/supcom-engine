@@ -43,9 +43,9 @@ M217g follows with the timed moves: `MoveTo` and `SetZoom` over seconds, Hermite
 | `cam_FarPitch` | 89.9° |
 | `cam_NearFOV` | 65° |
 | `cam_FarFOV` | 60° |
-| `cam_ZoomAmount` | 0.05 |
-| `cam_ZoomSpeedLarge` | 8 |
-| `cam_ZoomSpeedSmall` | 1 |
+| `cam_ZoomAmount` | 0.4 |
+| `cam_ZoomSpeedLarge` | 5 |
+| `cam_ZoomSpeedSmall` | 0.5 |
 | `cam_SpinSpeed` | 360° |
 | `cam_MinSpinPitch` | 0.1 rad |
 | spin pitch ceiling | 1.5607964 rad |
@@ -66,10 +66,10 @@ The zoom is the horizontal world extent at the focus.
 - **A wheel notch** (`rotation / wheelDelta`, ±1) calls
   `CameraZoom(n)`:
   - it first sets the pivot to the cursor;
-  - then `nearZoom = 2^(−0.05 n) · nearZoom`, clamped to [5, max].
+  - then `nearZoom = 2^(−0.4 n) · nearZoom`, clamped to [5, max].
 - **Each frame (`UpdateBasis`):**
   - The target zoom glides toward `nearZoom` in log₂ space, by at most
-    `(|Δ| · 8 + 1) · dt`.
+    `(|Δ| · 5 + 0.5) · dt`.
   - Unless the view is rotated, it is clamped to [5, max].
   - When zooming in (the zoom shrinking), the target is drawn toward the
     ground point under the pivot by `new / old`, so the view closes on the

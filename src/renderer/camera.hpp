@@ -69,9 +69,9 @@ public:
     static constexpr f32 kFarPitchDeg = 89.9f;
     static constexpr f32 kNearFovDeg = 65.0f;
     static constexpr f32 kFarFovDeg = 60.0f;
-    static constexpr f32 kZoomAmount = 0.05f;
-    static constexpr f32 kZoomSpeedLarge = 8.0f;
-    static constexpr f32 kZoomSpeedSmall = 1.0f;
+    static constexpr f32 kZoomAmount = 0.4f;
+    static constexpr f32 kZoomSpeedLarge = 5.0f;
+    static constexpr f32 kZoomSpeedSmall = 0.5f;
     static constexpr f32 kSpinSpeedDeg = 360.0f;
     static constexpr f32 kMinSpinPitch = 0.1f;
     static constexpr f32 kMaxSpinPitch = 1.5607964f;

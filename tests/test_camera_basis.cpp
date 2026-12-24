@@ -83,23 +83,23 @@ TEST_CASE("CameraReset: the whole map from above (M217f)", "[camera]") {
     CHECK_FALSE(cam.rotated());
 }
 
-TEST_CASE("A wheel notch zooms 2^-0.05 and the zoom glides in log space (M217f)", "[camera]") {
+TEST_CASE("A wheel notch zooms 2^-0.4 and the zoom glides in log space (M217f)", "[camera]") {
     const map::Heightmap ground = flat();
     Camera cam = camera_over(ground);
     const f32 start = cam.zoom();
     cam.zoom(1.0f);
-    CHECK_THAT(cam.requested_zoom(), WithinRel(start * std::exp2(-0.05f), 1e-5f));
+    CHECK_THAT(cam.requested_zoom(), WithinRel(start * std::exp2(-0.4f), 1e-5f));
     CHECK_THAT(cam.zoom(), WithinRel(start, 1e-6f)); // not until a frame
     cam.zoom(-3.0f);
     CHECK_THAT(cam.requested_zoom(), WithinRel(start, 1e-5f)); // clamped at the farthest
     cam.zoom(1000.0f);
     CHECK_THAT(cam.requested_zoom(), WithinAbs(5.0, 1e-5)); // and the nearest
 
-    // A frame's step: (|log2 delta| * 8 + 1) * dt in log2
+    // A frame's step: (|log2 delta| * 5 + 0.5) * dt in log2
     const f32 delta = std::log2(5.0f) - std::log2(start);
     const f32 dt = 1.0f / 60.0f;
     cam.frame(dt);
-    const f32 step = (std::abs(delta) * 8.0f + 1.0f) * dt;
+    const f32 step = (std::abs(delta) * 5.0f + 0.5f) * dt;
     CHECK_THAT(cam.zoom(), WithinRel(std::exp2(std::log2(start) - step), 1e-4f));
     // It settles on the zoom asked for
     for (int i = 0; i < 600; ++i) cam.frame(dt);
@@ -606,11 +606,11 @@ TEST_CASE("After a pan onto higher ground, the focus is on it (M217f)", "[camera
 TEST_CASE("The options' variables set the camera's speeds and switches (M217i)", "[camera]") {
     const map::Heightmap ground = flat();
     Camera cam = camera_over(ground);
-    // cam_ZoomAmount: a wheel notch's zoom (FA's default option: 0.4)
+    // cam_ZoomAmount: a wheel notch's zoom
     const f32 start = cam.zoom();
-    cam.set_zoom_amount(0.4f);
+    cam.set_zoom_amount(0.25f);
     cam.zoom(1.0f);
-    CHECK_THAT(cam.requested_zoom(), WithinRel(start * std::exp2(-0.4f), 1e-5f));
+    CHECK_THAT(cam.requested_zoom(), WithinRel(start * std::exp2(-0.25f), 1e-5f));
 
     cam.set_zoom(64.0f);
     cam.set_target(128.0f, 128.0f);

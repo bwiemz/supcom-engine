@@ -545,7 +545,7 @@ void Camera::update_targets(f32 dt) {
 
 void Camera::update_basis(f32 seconds) {
     // UpdateBasis: the target zoom glides toward the zoom asked for in log2
-    // space, by at most (|delta| * 8 + 1) a second
+    // space, by at most (|delta| * 5 + 0.5) a second
     const f32 start = target_zoom_;
     const f32 log_start = std::log2(start);
     const f32 delta = std::log2(near_zoom_) - log_start;
