@@ -441,7 +441,9 @@ bool Projectile::speculate_step(f64 dt, u32 tick, const EntityRegistry& registry
         };
 
         const auto test_candidate = [&](const Entity* e) {
-            if (!e || e->destroyed()) return;
+            if (!e) {
+                return;
+            }
             const EntityId id = e->entity_id();
             if (id == entity_id() || id == launcher_id) return;
             if (e->is_unit() && static_cast<const Unit*>(e)->transport_id()) return;
@@ -510,7 +512,7 @@ void Projectile::update(f64 dt, EntityRegistry& registry, lua_State* L, const ma
         impact_interpolation = -1.0f;
         impact_entity_id = EntityId();
         impact_kind.clear();
-        on_impact(L, hit && !hit->destroyed() ? hit : nullptr, registry, terrain, type.c_str());
+        on_impact(L, hit, registry, terrain, type.c_str());
         return;
     }
     if (launch_tick == 0) {
@@ -578,10 +580,14 @@ void Projectile::update(f64 dt, EntityRegistry& registry, lua_State* L, const ma
                 for (u8 i = 0; i < spec->hit_count; ++i) {
                     const ProjectileLineHit& hit = spec->hits[i];
                     Entity* e = registry.find(hit.id);
-                    if (!e || e->destroyed()) continue;
+                    if (!e) {
+                        continue;
+                    }
                     if (!collision_allowed(L, registry, *e)) continue;
                     e = registry.find(hit.id);
-                    if (!e || e->destroyed()) continue;
+                    if (!e) {
+                        continue;
+                    }
                     impact = PathImpact{hit.at, hit.distance / spec->moved, e, nullptr};
                     break;
                 }
@@ -961,7 +967,9 @@ std::optional<Projectile::PathImpact> Projectile::collide(const Vector3& from,
         std::vector<ProjectileLineHit> overflow_hits;
 
         const auto test_candidate = [&](const Entity* e) {
-            if (!e || e->destroyed()) return;
+            if (!e) {
+                return;
+            }
             const EntityId id = e->entity_id();
             if (id == entity_id() || id == launcher_id) return;
             // A corpse is in the way (Moho's CheckCollision); a unit in a hold isn't.
@@ -1018,10 +1026,14 @@ std::optional<Projectile::PathImpact> Projectile::collide(const Vector3& from,
         for (size_t i = 0; i < hit_count; ++i) {
             const ProjectileLineHit hit = hit_begin[i];
             Entity* e = registry.find(hit.id);
-            if (!e || e->destroyed()) continue;
+            if (!e) {
+                continue;
+            }
             if (!collision_allowed(L, registry, *e)) continue;
             e = registry.find(hit.id);
-            if (!e || e->destroyed()) continue;
+            if (!e) {
+                continue;
+            }
             return PathImpact{hit.at, hit.distance / moved, e, nullptr};
         }
     }
@@ -1136,7 +1148,9 @@ bool Projectile::collision_allowed(lua_State* L, EntityRegistry& registry, Entit
     const auto check = [&](EntityId self, EntityId with) {
         const Entity* a = registry.find(self);
         const Entity* b = registry.find(with);
-        if (!a || !b || a->destroyed() || b->destroyed()) return false;
+        if (!a || !b || b->destroyed()) {
+            return false;
+        }
         if (a->lua_table_ref() < 0 || b->lua_table_ref() < 0) return true;
         const int top = lua_gettop(L);
         lua_rawgeti(L, LUA_REGISTRYINDEX, a->lua_table_ref());
@@ -1463,9 +1477,11 @@ void Projectile::on_impact(lua_State* L, Entity* target, EntityRegistry& registr
         lua_pushvalue(L, top + 1);
         lua_pushstring(L, type);
         Entity* hit = target_id ? registry.find(target_id) : nullptr;
-        if (hit && !hit->destroyed() && hit->lua_table_ref() >= 0)
+        if (hit && hit->lua_table_ref() >= 0) {
             lua_rawgeti(L, LUA_REGISTRYINDEX, hit->lua_table_ref());
-        else lua_pushnil(L);
+        } else {
+            lua_pushnil(L);
+        }
         const bool ok = lua_pcall(L, 3, 0, 0) == 0;
         if (!ok) {
             const char* err = lua_tostring(L, -1);
