@@ -9,6 +9,7 @@
 #include "app/app_internal.hpp"
 #include "app/lan_game_test.hpp"
 #include "app/campaign_flow_test.hpp"
+#include "app/game_frame_times.hpp"
 #include "app/loading_screen_test.hpp"
 #include "app/mods_flow_test.hpp"
 #include "app/self_destruct_flow_test.hpp"
@@ -290,32 +291,8 @@ private:
     u32 collected_tick = 0;
     std::vector<u32> job_dropped;
     std::vector<std::string> job_disconnected;
-    /// The frames' wall times while a game plays: how many, their sum, the
-    /// worst, and those over 20, 33 and 50 ms (at 60 fps: one frame dropped,
-    /// two, three).
-    struct FrameTimes {
-        u64 frames = 0;
-        double total_ms = 0, worst_ms = 0;
-        u64 over_20 = 0, over_33 = 0, over_50 = 0;
-        double in_game_s = 0; ///< for --play-for
-        /// The drawn game time (note_drawn_time): frames it stood still
-        /// while the game ran, and its pace's change from frame to frame,
-        /// summed over the frames counted.
-        u64 held = 0;
-        double uneven = 0, expected = 0, last_drawn = -1.0, last_pace = -1.0;
-    } game_frames;
-    /// The same over the stretch the match record's next `perf` record
-    /// covers (write_perf_sample), with the ticks' own run time.
-    struct PerfStretch {
-        double wall_s = 0;
-        std::vector<float> frame_ms;
-        u32 over_33 = 0, held = 0;
-        double pace_change = 0;
-        u32 paces = 0;
-        double tick_ms = 0, tick_ms_worst = 0;
-        u32 ticks_timed = 0;
-        void clear() { *this = PerfStretch{}; }
-    } perf_stretch;
+    GameFrameTimes game_frames;
+    PerfStretch perf_stretch;
     /// A sim job's run time and ticks (the sim thread's, read once collected).
     double job_ms = 0;
     u32 job_ticks = 0;
@@ -341,6 +318,8 @@ private:
     /// This frame's time, unclamped, for the UI's clock (CurrentTime and
     /// WaitSeconds), which is Moho's system timer: a hitch counts in full.
     double wall_dt = 0.0;
+    /// This frame's time by the machine's clock, where wall_dt may be a fixed step.
+    double measured_dt = 0.0;
     /// The frame's time the drawn world moves on by: the wall's, not the
     /// session's median (units then keep pace with the screen), a hitch's
     /// held to a quarter second; a capture's fixed step (its frames repeat).

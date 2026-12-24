@@ -1843,11 +1843,14 @@ void InputHandler::set_cursor_view(const Camera& camera, f32 width, f32 height, 
             n = {-n.x, -n.y, -n.z};
         }
         solid.inward[i] = n;
-        spread = std::max(spread, std::hypot(a.x - c.x, a.y - c.y, a.z - c.z));
+        const sim::Vector3 off{a.x - c.x, a.y - c.y, a.z - c.z};
+        spread = std::max(spread, std::sqrt(off.x * off.x + off.y * off.y + off.z * off.z));
     }
     cursor_solid_ = solid;
     const sim::Vector3& eye = cursor_ray_->origin;
-    cursor_reach_ = spread * std::hypot(wx - eye.x, eye.y, wz - eye.z);
+    const f32 dx = wx - eye.x;
+    const f32 dz = wz - eye.z;
+    cursor_reach_ = spread * std::sqrt(dx * dx + eye.y * eye.y + dz * dz);
     cursor_view_proj_ = camera.view_proj(width / height);
     cursor_screen_ = {mx, my};
     screen_size_ = {width, height};
