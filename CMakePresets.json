@@ -101,6 +101,32 @@
       }
     },
     {
+      "name": "linux-arm64-base",
+      "hidden": true,
+      "inherits": "linux-base",
+      "cacheVariables": {
+        "VCPKG_TARGET_TRIPLET": "arm64-linux"
+      }
+    },
+    {
+      "name": "linux-arm64-debug",
+      "displayName": "Linux Debug (Ninja, arm64)",
+      "inherits": "linux-arm64-base",
+      "binaryDir": "${sourceDir}/build/linux-arm64-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "linux-arm64-release",
+      "displayName": "Linux Release (Ninja, arm64)",
+      "inherits": "linux-arm64-base",
+      "binaryDir": "${sourceDir}/build/linux-arm64-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo"
+      }
+    },
+    {
       "name": "macos-base",
       "hidden": true,
       "inherits": "vcpkg-base",
@@ -168,6 +194,14 @@
       "configurePreset": "linux-fuzz"
     },
     {
+      "name": "linux-arm64-debug",
+      "configurePreset": "linux-arm64-debug"
+    },
+    {
+      "name": "linux-arm64-release",
+      "configurePreset": "linux-arm64-release"
+    },
+    {
       "name": "macos-debug",
       "configurePreset": "macos-debug"
     },
@@ -201,6 +235,20 @@
     {
       "name": "linux-tsan",
       "configurePreset": "linux-tsan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-arm64-debug",
+      "configurePreset": "linux-arm64-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "linux-arm64-release",
+      "configurePreset": "linux-arm64-release",
       "output": {
         "outputOnFailure": true
       }
