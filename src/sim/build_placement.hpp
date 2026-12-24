@@ -135,8 +135,9 @@ bool structure_overlaps(const EntityRegistry& registry, const StructureSite& sit
 /// out doesn't walk the units at all).
 class StructurePlacement {
 public:
-    /// `scheduled`: orders given and not yet run count too. Never for the sim's own
-    /// queries: a replay's playback holds every order of the game from its start.
+    /// `scheduled`: the interface's check, Moho's USERUNIT_CanBeBuiltAt, by what
+    /// `army` sees and has ordered (-1, an observer: every unit and order). Never
+    /// for the sim's own queries.
     /// `moving`: an order being moved, whose own site doesn't count.
     StructurePlacement(const SimState& sim, i32 army, PlacementRulesLookup rules,
                        bool scheduled = false, u32 moving = 0);
@@ -146,8 +147,8 @@ public:
     /// across the site's, and the footprint's cells free in the occupancy grid.
     bool location_free(const std::string& bp_id, f32 x, f32 z) const;
     /// location_free, clear of reserved() sites (Moho's CanBuildStructureAt).
-    /// The UI's, `scheduled`, asks no occupancy grid, and keeps the footprint
-    /// within the playable area over pathfinding cells of its layers.
+    /// The UI's, `scheduled`, asks no occupancy grid, counts only units in
+    /// sight, and keeps the skirt inside_playable_margin.
     bool can_build(const std::string& bp_id, f32 x, f32 z) const;
     /// No reserved() site across the skirt `bp_id` would have at (x, z).
     bool clear_of_reserved(const std::string& bp_id, f32 x, f32 z) const;
@@ -158,18 +159,20 @@ public:
 private:
     /// The layers location_free leaves the structure, 0 for none.
     u8 free_site_layers(const PlacementRules& r, f32 x, f32 z) const;
-    /// `layers`: the placement_layer bits occupy_layers allows there.
-    bool terrain_allows(const StructureSite& site, u8 layers) const;
-    bool in_playable(const StructureSite& site) const;
+    bool inside_playable_margin(const StructureSite& skirt) const;
+    bool in_sight(const Unit& unit) const;
     bool on_deposit(const PlacementRules& r, f32 x, f32 z) const;
     /// A deposit under `skirt` (Moho's CSimResources::AreaHasDeposit: a
     /// deposit's cells grown by half a cell for mass, a cell and a half for
     /// a hydrocarbon). Only an extractor or a hydrocarbon plant goes there.
     bool deposit_under(const StructureSite& skirt) const;
 
-    /// `scheduled`: the army's build orders; else its brain's live build reservations
+    /// `scheduled`: ordered_sites(); else the army's brain's live build reservations
     /// (Moho's CAiBrain::CanBuildStructureAt).
     const std::vector<StructureSite>& reserved() const;
+    /// The build orders Moho's session command manager holds: those of the
+    /// army's units until the sim drops them, and those given and not yet run.
+    std::vector<StructureSite> ordered_sites() const;
 
     const SimState& sim_;
     i32 army_;

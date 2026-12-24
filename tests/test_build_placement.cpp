@@ -7,6 +7,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "map/heightmap.hpp"
+#include "map/pathfinding_grid.hpp"
 #include "map/terrain.hpp"
 #include "renderer/input_handler.hpp"
 #include "renderer/renderer.hpp"
@@ -17,12 +18,14 @@
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
+#include "support/tick_until.hpp"
 
 extern "C" {
 #include <cmath>
 #include <lua.h>
 }
 
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <vector>
@@ -343,7 +346,8 @@ TEST_CASE("placement: an order not yet in a queue reserves its site", "[placemen
     CHECK(StructurePlacement(sim, 0, rules_for).can_build("pgen", 30.0f, 30.0f));
 }
 
-TEST_CASE("placement: an order not yet run that replaces a queue frees its sites", "[placement]") {
+TEST_CASE("placement: an order not yet run that replaces a queue doesn't free its sites yet",
+          "[placement]") {
     LuaGuard g;
     SimState sim(g.L, nullptr);
     make_coast_world(sim);
@@ -356,8 +360,154 @@ TEST_CASE("placement: an order not yet run that replaces a queue frees its sites
     sim.schedule_command(0, {engineer->entity_id()}, cmd, true);
 
     StructurePlacement p(sim, 0, rules_for, true);
-    CHECK(p.can_build("pgen", 30.0f, 30.0f));
+    CHECK_FALSE(p.can_build("pgen", 30.0f, 30.0f));
     CHECK_FALSE(p.can_build("pgen", 40.0f, 30.0f));
+    CHECK(p.can_build("pgen", 50.0f, 30.0f));
+}
+
+TEST_CASE("placement: the interface keeps a skirt more than 2 inside the playable area, the sim "
+          "doesn't",
+          "[placement][interface]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    make_coast_world(sim);
+    const auto rules = [](const std::string& bp) {
+        PlacementRules r = rules_for(bp);
+        if (bp == "padded") {
+            r.size_x = r.size_z = 2.0f;
+            r.skirt_x = r.skirt_z = 4.0f;
+            r.skirt_off_x = r.skirt_off_z = -1.0f;
+        }
+        return r;
+    };
+    const StructurePlacement ui(sim, 0, rules, true);
+    const StructurePlacement own(sim, 0, rules);
+    struct Case {
+        const char* bp;
+        osc::f32 x, z;
+        bool ui;
+    };
+    const auto check = [&](std::initializer_list<Case> cases) {
+        for (const Case& c : cases) {
+            CAPTURE(c.bp, c.x, c.z);
+            CHECK(ui.can_build(c.bp, c.x, c.z) == c.ui);
+            CHECK(own.can_build(c.bp, c.x, c.z));
+        }
+    };
+    check({{"pgen", 3.0f, 30.0f, false},
+           {"pgen", 4.0f, 30.0f, true},
+           {"padded", 4.0f, 30.0f, false},
+           {"padded", 5.0f, 30.0f, true},
+           {"pgen", 30.0f, 125.0f, false},
+           {"pgen", 30.0f, 124.0f, true}});
+    sim.set_playable_rect(10.0f, 10.0f, 50.0f, 60.0f);
+    check({{"pgen", 13.0f, 30.0f, false},
+           {"pgen", 14.0f, 30.0f, true},
+           {"pgen", 47.0f, 30.0f, false},
+           {"pgen", 46.0f, 30.0f, true},
+           {"pgen", 30.0f, 13.0f, false},
+           {"pgen", 30.0f, 57.0f, false},
+           {"pgen", 30.0f, 56.0f, true}});
+}
+
+TEST_CASE("placement: a structure out of the army's sight doesn't refuse the interface's site, it "
+          "does the sim's",
+          "[placement][interface]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    make_coast_world(sim);
+    sim.add_army("ARMY_1", "ARMY_1");
+    sim.add_army("ARMY_2", "ARMY_2");
+    auto* theirs = spawn(sim, 1, 30.0f, 30.0f);
+    theirs->add_category("STRUCTURE");
+    theirs->set_footprint_size(2.0f, 2.0f);
+    const auto ui = [&](osc::i32 army) {
+        return StructurePlacement(sim, army, rules_for, true).can_build("pgen", 30.0f, 30.0f);
+    };
+    const auto own = [&] {
+        return StructurePlacement(sim, 0, rules_for).can_build("pgen", 30.0f, 30.0f);
+    };
+    sim.tick();
+    sim.tick();
+    CHECK(ui(0));
+    CHECK_FALSE(ui(1));
+    CHECK_FALSE(ui(-1));
+    CHECK_FALSE(own());
+
+    auto* eye = spawn(sim, 0, 40.0f, 30.0f);
+    eye->add_intel("Radar", 20.0f);
+    eye->enable_intel("Radar");
+    osc::test::tick_until([&] { sim.tick(); }, "army 0's radar reaches the structure", 10,
+                          [&] { return sim.recon_flags(theirs->entity_id(), 0).radar; });
+    CHECK(ui(0));
+    eye->add_intel("Vision", 20.0f);
+    eye->enable_intel("Vision");
+    osc::test::tick_until([&] { sim.tick(); }, "army 0 sees the structure", 10,
+                          [&] { return sim.recon_flags(theirs->entity_id(), 0).vision; });
+    CHECK_FALSE(ui(0));
+    CHECK_FALSE(own());
+}
+
+TEST_CASE("placement: what is being built refuses the interface's site, a mobile unit once done "
+          "doesn't",
+          "[placement][interface]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    make_coast_world(sim);
+    auto* unit = spawn(sim, 0, 30.0f, 30.0f);
+    unit->set_footprint_size(2.0f, 2.0f);
+    const auto can = [&](bool interface) {
+        return StructurePlacement(sim, 0, rules_for, interface).can_build("pgen", 31.0f, 30.0f);
+    };
+    unit->set_motion_type("RULEUMT_Land");
+    unit->set_is_being_built(true);
+    CHECK_FALSE(can(true));
+    CHECK(can(false));
+    unit->set_is_being_built(false);
+    CHECK(can(true));
+    CHECK(can(false));
+    unit->set_motion_type("RULEUMT_None");
+    unit->add_category("STRUCTURE");
+    for (const bool being_built : {true, false}) {
+        unit->set_is_being_built(being_built);
+        CHECK_FALSE(can(true));
+        CHECK_FALSE(can(false));
+    }
+}
+
+TEST_CASE("placement: another army's build orders count for an observer alone, a guard's part in "
+          "one for nobody",
+          "[placement][interface]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    make_coast_world(sim);
+    order_build(spawn(sim, 1, 10.0f, 10.0f), "pgen", 30.0f, 30.0f);
+    osc::sim::UnitCommand helped;
+    helped.type = osc::sim::CommandType::BuildMobile;
+    helped.target_pos = {40.0f, 0.0f, 30.0f};
+    helped.blueprint_id = "pgen";
+    helped.command_id = 7;
+    helped.from_guard = true;
+    spawn(sim, 0, 14.0f, 10.0f)->push_command(helped, false);
+    const auto ui = [&](osc::i32 army, osc::f32 x) {
+        return StructurePlacement(sim, army, rules_for, true).can_build("pgen", x, 30.0f);
+    };
+    CHECK(ui(0, 30.0f));
+    CHECK_FALSE(ui(1, 30.0f));
+    CHECK_FALSE(ui(-1, 30.0f));
+    CHECK(ui(0, 40.0f));
+    CHECK(StructurePlacement(sim, 0, rules_for).can_build("pgen", 30.0f, 30.0f));
+}
+
+TEST_CASE("placement: a pathfinding obstacle doesn't refuse a site", "[placement][interface]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    make_coast_world(sim);
+    sim.pathfinding_grid()->mark_obstacle(30.0f, 30.0f, 2.0f, 2.0f);
+    for (const bool interface : {true, false}) {
+        CAPTURE(interface);
+        CHECK(StructurePlacement(sim, 0, rules_for, interface).can_build("pgen", 30.0f, 30.0f));
+    }
 }
 
 TEST_CASE("placement: a seabed structure goes on the ground under the sea", "[placement]") {
