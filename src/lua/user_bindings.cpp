@@ -3,6 +3,7 @@
 // and the UI's own orders (M191). They live apart from the Lua library, which
 // the sim uses, so that library needs no renderer: osc_lua_user links both.
 
+#include "audio/sound_manager.hpp"
 #include "blueprints/blueprint_store.hpp"
 #include "core/color.hpp"
 #include "core/console_output.hpp"
@@ -43,6 +44,7 @@
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
 #include "sim/waitable.hpp"
+#include "sim/work_range.hpp"
 #include "sim/world_snapshot.hpp"
 #include "ui/console.hpp"
 #include "ui/key_codes.hpp"
@@ -3420,6 +3422,11 @@ int parse_int(const std::string& text) {
     return error == std::errc{} && end != begin ? value : 0;
 }
 
+/// Moho's COORDS_GridSnap along one axis.
+f32 snap_to_cells(f32 at, f32 size) {
+    return static_cast<f32>(std::lrint(at - size * 0.5f)) + size * 0.5f;
+}
+
 /// Moho's CON_CreateUnit (0x00897580): CreateUnit <blueprint> [army] [x y], a
 /// complete unit for the army (0-based; the focus army's when not given)
 /// where the cursor points, or under the screen point x, y unless it is the
@@ -3450,7 +3457,8 @@ void create_unit_command(lua_State* L, const std::vector<std::string>& args) {
     if (args.size() >= 3) {
         army = parse_int(args[2]);
         if (army < 0 || army >= armies) {
-            spdlog::info("Invalid army index ({}) -- must be less than {}", army, armies);
+            core::console_print(L, "Invalid army index (" + std::to_string(army) +
+                                       ") -- must be less than " + std::to_string(armies));
             return;
         }
     } else {
@@ -3462,14 +3470,19 @@ void create_unit_command(lua_State* L, const std::vector<std::string>& args) {
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     const auto* store = LuaState::get_blueprint_store(L);
     const auto* entry = store ? store->find(id) : nullptr;
-    // (Moho plays an error cue)
-    if (!entry || entry->type != blueprints::BlueprintType::Unit) return;
+    if (!entry || entry->type != blueprints::BlueprintType::Unit) {
+        if (auto* sound = get_sound_mgr(L)) {
+            sound->play("Interface", "UI_Menu_Error_01", nullptr);
+        }
+        return;
+    }
+    const auto [size_x, size_z] = sim::blueprint_footprint_cells(L, entry->id);
     sim::SimCallbackEntry cb;
     cb.func_name = sim::kCreateUnitCallback;
     cb.args["Blueprint"] = entry->id;
     cb.args["Army"] = static_cast<f64>(army);
-    cb.args["X"] = static_cast<f64>(at.x);
-    cb.args["Z"] = static_cast<f64>(at.z);
+    cb.args["X"] = static_cast<f64>(snap_to_cells(at.x, size_x));
+    cb.args["Z"] = static_cast<f64>(snap_to_cells(at.z, size_z));
     cb.args["Heading"] = 0.0;
     queue->push(std::move(cb));
 }
