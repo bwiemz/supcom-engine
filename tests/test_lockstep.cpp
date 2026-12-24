@@ -922,8 +922,13 @@ TEST_CASE("A pause stops the tick of its own beat, though later frames are in (M
         g.sa.send_frame();
         g.sb.send_frame();
     }
-    g.sa.receive_and_advance();
-    g.sb.receive_and_advance();
+    tick_until(
+        [&g] {
+            g.sa.receive_and_advance();
+            g.sb.receive_and_advance();
+        },
+        "both run every frame sent", 4,
+        [&] { return g.a.beat_count() == pause_tick + 3 && g.b.beat_count() == pause_tick + 3; });
     REQUIRE(g.a.paused());
     REQUIRE(g.b.paused());
     CHECK(g.a.tick_count() == pause_tick - 1);
@@ -979,7 +984,8 @@ TEST_CASE("A peer behind the others meets a pause and its resume in their beats 
     REQUIRE_FALSE(g.a.paused());
     CHECK(g.b.beat_count() < g.a.beat_count());
     // B reads it all at once: the pause, its paused beats and the resume
-    g.sb.receive_and_advance();
+    tick_until([&g] { g.sb.receive_and_advance(); }, "B runs all it has read", 10,
+               [&g] { return g.b.beat_count() == g.a.beat_count(); });
     CHECK_FALSE(g.b.paused());
     CHECK(g.b.pause_serial() == 1);
     CHECK(g.b.beat_count() == g.a.beat_count());
@@ -1482,6 +1488,54 @@ TEST_CASE("The slowest peer sets the game's pace, and isn't dropped (M218h)", "[
     CHECK(a.compute_sync_checksum() == b.compute_sync_checksum());
     CHECK_FALSE(sa.desynced());
     CHECK_FALSE(sb.desynced());
+}
+
+TEST_CASE("A burst of frames runs a few beats a call, and comes to the same game",
+          "[lockstep][pace]") {
+    constexpr osc::u32 kBeats = 60;
+    const auto orders = [](PausePair& g) {
+        const osc::u32 frame = g.sa.current_frame();
+        if (frame == 1) {
+            g.sa.submit_local({g.mover}, move_to(300.0f, 0.0f), true);
+        }
+        if (frame == 9) {
+            g.sb.submit_local({g.mover}, move_to(-50.0f, 80.0f), true);
+        }
+    };
+    PausePair steady;
+    std::vector<osc::u32> checksums{0};
+    for (osc::u32 beat = 1; beat <= kBeats; ++beat) {
+        orders(steady);
+        steady.round();
+        REQUIRE(steady.a.beat_count() == beat);
+        checksums.push_back(steady.a.compute_sync_checksum());
+    }
+
+    PausePair g;
+    for (osc::u32 i = 0; i < LockstepSession::kMaxLead; ++i) {
+        orders(g);
+        g.sa.send_frame();
+        g.sb.send_frame();
+    }
+    const auto beats_ahead = [&g] { return g.sa.current_frame() - 1 - g.a.beat_count(); };
+    REQUIRE(beats_ahead() == LockstepSession::kMaxLead);
+    g.sa.receive_and_advance();
+    g.sb.receive_and_advance();
+    CHECK(g.a.beat_count() == LockstepSession::kMaxBeatsPerCall);
+    CHECK(g.b.beat_count() == LockstepSession::kMaxBeatsPerCall);
+    tick_until(
+        [&] {
+            const osc::u32 before = g.a.beat_count();
+            g.round();
+            CHECK(g.a.beat_count() <= before + LockstepSession::kMaxBeatsPerCall);
+            CHECK(g.a.compute_sync_checksum() == checksums.at(g.a.beat_count()));
+            CHECK(g.b.compute_sync_checksum() == checksums.at(g.b.beat_count()));
+        },
+        "the ready beats have run", LockstepSession::kMaxLead, [&] { return beats_ahead() == 0; });
+    CHECK(g.a.beat_count() > LockstepSession::kMaxLead);
+    CHECK(g.b.beat_count() == g.a.beat_count());
+    CHECK_FALSE(g.sa.desynced());
+    CHECK_FALSE(g.sb.desynced());
 }
 
 TEST_CASE("The slowest peer sets the pace of two at the cap (M218h)", "[lockstep][pace]") {

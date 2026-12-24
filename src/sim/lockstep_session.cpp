@@ -284,8 +284,9 @@ void LockstepSession::receive_and_advance() {
 
     finalize_drops();
 
-    // Beat as far as every peer's confirmations allow.
-    while (sim_.command_scheduler().ready_to_run(sim_.beat_count() + 1)) {
+    for (u32 beats = 0;
+         beats < kMaxBeatsPerCall && sim_.command_scheduler().ready_to_run(sim_.beat_count() + 1);
+         ++beats) {
         sim_.tick();
         record_local_checksum(sim_.beat_count(), sim_.beat_checksum().values());
         // A save every player agreed to, as the tick it ran in left the game
