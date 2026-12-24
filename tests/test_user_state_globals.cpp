@@ -392,6 +392,17 @@ TEST_CASE("SoundIsPrepared answers as Moho's for a cue that never waits to prepa
               .ends_with("bool = SoundIsPrepared(handle)\n  expected 1 args, but got 2"));
 }
 
+TEST_CASE("SoundIsPrepared raises for what can't be a sound handle", "[ui][audio]") {
+    UiGame g;
+    for (const char* value : {"{}", "'1'", "true"}) {
+        INFO(value);
+        CHECK(run(g.ui, std::string("SoundIsPrepared(") + value + ")")
+                  .find("Expected a game object.") != std::string::npos);
+    }
+    CHECK(run(g.ui, "SoundIsPrepared(GetFrame(0))").find("Incorrect type of game object.") !=
+          std::string::npos);
+}
+
 TEST_CASE("WldUIProvider:Destroy drops the provider, so the engine calls it no more, as Moho's",
           "[ui][lua]") {
     // faf-re cfunc_CLuaWldUIProviderDestroyL: the provider and the session's

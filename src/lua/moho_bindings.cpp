@@ -4543,10 +4543,13 @@ static int l_PlaySound(lua_State* L) {
 /// asks the cue's XACT state for XACT_CUESTATE_PREPARING (0x2), and answers
 /// true for nil or a handle without a cue (faf-re cfunc_SoundIsPreparedL,
 /// SoundHandleCueIsPrepared). The engine reads a cue's waves as it prepares
-/// it, so no cue is ever preparing: true, after Moho's count check.
+/// it, so no cue is ever preparing: true. The engine's handles are numbers.
 static int l_SoundIsPrepared(lua_State* L) {
     if (lua_gettop(L) != 1) {
         return arg_count_error(L, "bool = SoundIsPrepared(handle)", 1, lua_gettop(L));
+    }
+    if (!lua_isnil(L, 1) && lua_type(L, 1) != LUA_TNUMBER) {
+        return game_object_error(L, 1);
     }
     lua_pushboolean(L, 1);
     return 1;
