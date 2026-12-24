@@ -26,7 +26,13 @@ class SimState;
 class Unit;
 }
 
+namespace osc::sim {
+struct BoneData;
+}
+
 namespace osc::renderer {
+
+class Frustum;
 
 // renderer/command_graph_renderer.hpp has it, but reaches Vulkan (and VMA), which the Lua
 // bindings that include this header don't build with
@@ -89,6 +95,20 @@ bool aboard(const sim::Unit& unit);
 /// (SetUnSelectable), not aboard, not still being built, and not
 /// INSIGNIFICANTUNIT (the Cybran build bots, which Moho's selection skips)
 bool selectable(const sim::Entity& e);
+
+struct WorldBox {
+    std::array<f32, 3> lo;
+    std::array<f32, 3> hi;
+};
+
+/// The box in the world around `model`'s mesh (which it must have), placed,
+/// turned and scaled so.
+WorldBox mesh_world_box(const sim::BoneData& model, const sim::Vector3& position,
+                        const sim::Quaternion& orientation, const sim::Vector3& scale);
+
+/// Whether a unit's mesh box meets the view; without a mesh, whether its
+/// position is inside (Moho's SpatialDB::CollectInView).
+bool in_view(const Frustum& view, const sim::Entity& e);
 
 sim::EntityId carrier_of(const sim::Entity& e);
 

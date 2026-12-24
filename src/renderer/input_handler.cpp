@@ -1,5 +1,6 @@
 #include "renderer/input_handler.hpp"
 #include "renderer/command_graph_renderer.hpp"
+#include "renderer/frustum.hpp"
 #include "sim/build_placement.hpp"
 #include "renderer/recon_view.hpp"
 #include "renderer/renderer.hpp"
@@ -198,6 +199,39 @@ bool selectable(const sim::Entity& e) {
     return !aboard(unit) && (!unit.is_being_built() || unit.takes_orders_unfinished()) &&
            !unit.is_dying() && !unit.has_category("INSIGNIFICANTUNIT") &&
            unit.has_category("SELECTABLE");
+}
+
+WorldBox mesh_world_box(const sim::BoneData& model, const sim::Vector3& position,
+                        const sim::Quaternion& orientation, const sim::Vector3& scale) {
+    const sim::MeshBounds& m = *model.mesh_bounds;
+    const sim::Vector3 s{model.model_scale * scale.x, model.model_scale * scale.y,
+                         model.model_scale * scale.z};
+    constexpr f32 kFar = std::numeric_limits<f32>::max();
+    WorldBox box{{kFar, kFar, kFar}, {-kFar, -kFar, -kFar}};
+    for (int corner = 0; corner < 8; ++corner) {
+        const sim::Vector3 local{((corner & 1) != 0 ? m.hi.x : m.lo.x) * s.x,
+                                 ((corner & 2) != 0 ? m.hi.y : m.lo.y) * s.y,
+                                 ((corner & 4) != 0 ? m.hi.z : m.lo.z) * s.z};
+        const sim::Vector3 turned = sim::quat_rotate(orientation, local);
+        const std::array<f32, 3> at{position.x + turned.x, position.y + turned.y,
+                                    position.z + turned.z};
+        for (size_t i = 0; i < 3; ++i) {
+            box.lo[i] = std::min(box.lo[i], at[i]);
+            box.hi[i] = std::max(box.hi[i], at[i]);
+        }
+    }
+    return box;
+}
+
+bool in_view(const Frustum& view, const sim::Entity& e) {
+    const sim::Vector3& p = e.position();
+    const sim::BoneData* model = e.bone_data();
+    if (!model || !model->mesh_bounds) {
+        return view.is_sphere_visible(p.x, p.y, p.z, 0.0f);
+    }
+    const WorldBox box =
+        mesh_world_box(*model, p, e.orientation(), {e.scale_x(), e.scale_y(), e.scale_z()});
+    return view.is_box_visible(box.lo, box.hi);
 }
 
 sim::EntityId carrier_of(const sim::Entity& e) {

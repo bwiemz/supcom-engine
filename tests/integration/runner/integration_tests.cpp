@@ -22920,22 +22920,21 @@ void test_uiboot(TestContext& ctx) {
     // --- Test 20: WorldView stub methods don't crash ---
     {
         bool ok = true;
-        int err = do_lua_string(L,
-            "moho.UIWorldView.CameraReset(_test_wv)\n"
-            "moho.UIWorldView.EnableResourceRendering(_test_wv, true)\n"
-            "moho.UIWorldView.GetsGlobalCameraCommands(_test_wv, true)\n"
-            "moho.UIWorldView.SetCartographic(_test_wv, false)\n"
-            "moho.UIWorldView.SetHighlightEnabled(_test_wv, true)\n"
-            "moho.UIWorldView.SetCustomRender(_test_wv, false)\n"
-            "moho.UIWorldView.ZoomScale(_test_wv, 0, 0, 120, 120)\n"
-            "local cmd = moho.UIWorldView.HasHighlightCommand(_test_wv)\n"
-            "local cart = moho.UIWorldView.IsCartographic(_test_wv)\n"
-            "local locked = moho.UIWorldView.IsInputLocked(_test_wv)\n"
-            "local resren = moho.UIWorldView.IsResourceRenderingEnabled(_test_wv)\n"
-            "local patrol = moho.UIWorldView.ShowConvertToPatrolCursor(_test_wv)\n"
-            "local rmb = moho.UIWorldView.GetRightMouseButtonOrder(_test_wv)\n"
-            "local sp = moho.UIWorldView.GetScreenPos(_test_wv, nil)\n"
-        );
+        int err = do_lua_string(
+            L, "moho.UIWorldView.CameraReset(_test_wv)\n"
+               "moho.UIWorldView.EnableResourceRendering(_test_wv, true)\n"
+               "moho.UIWorldView.GetsGlobalCameraCommands(_test_wv, true)\n"
+               "moho.UIWorldView.SetCartographic(_test_wv, false)\n"
+               "moho.UIWorldView.SetHighlightEnabled(_test_wv, true)\n"
+               "moho.UIWorldView.SetCustomRender(_test_wv, false)\n"
+               "moho.UIWorldView.ZoomScale(_test_wv, 0, 0, 120, 120)\n"
+               "local cmd = moho.UIWorldView.HasHighlightCommand(_test_wv)\n"
+               "local cart = moho.UIWorldView.IsCartographic(_test_wv)\n"
+               "local locked = moho.UIWorldView.IsInputLocked(_test_wv)\n"
+               "local resren = moho.UIWorldView.IsResourceRenderingEnabled(_test_wv)\n"
+               "local patrol = moho.UIWorldView.ShowConvertToPatrolCursor(_test_wv)\n"
+               "local rmb = moho.UIWorldView.GetRightMouseButtonOrder(_test_wv)\n"
+               "assert(not pcall(moho.UIWorldView.GetScreenPos, _test_wv, nil))\n");
         if (err != 0) {
             ok = false;
             spdlog::error("  WorldView stubs error: {}", lua_tostring(L, -1));

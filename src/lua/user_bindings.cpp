@@ -402,6 +402,20 @@ static int worldview_ProjectMultiple(lua_State* L) {
     return 1;
 }
 
+static bool is_game_object(lua_State* L, int idx) {
+    if (!lua_istable(L, idx)) {
+        return false;
+    }
+    bool found = false;
+    for (const char* key : {"_c_object", "_c_entity_id"}) {
+        lua_pushstring(L, key);
+        lua_rawget(L, idx);
+        found = found || !lua_isnil(L, -1);
+        lua_pop(L, 1);
+    }
+    return found;
+}
+
 /// WorldView:GetScreenPos(unit): the view's pixel under the unit, as Moho's
 /// gives it (faf-re cfunc_CUIWorldViewGetScreenPosL): its position as the
 /// UI's tick has it, projected and floored. Nil for a unit without a mesh,
@@ -412,6 +426,9 @@ static int worldview_GetScreenPos(lua_State* L) {
         return arg_count_error(L, "(vector2f|nil) = GetScreenPos(unit)", 2, lua_gettop(L));
     }
     auto* wv = check_world_view(L);
+    if (!is_game_object(L, 2)) {
+        return luaL_error(L, "Expected a game object. (Did you call with '.' instead of ':'?)");
+    }
     const sim::EntityRecord* r = user_unit_record(L, 2);
     const sim::SimState* sim = r ? sim::get_sim(L) : nullptr;
     const sim::Entity* e = sim ? sim->entity_registry().find(r->id) : nullptr;
@@ -427,30 +444,12 @@ static int worldview_GetScreenPos(lua_State* L) {
         lua_pushnil(L);
         return 1;
     }
-    // The mesh's box in the world (Moho's mesh instance's), from its bounds
-    // scaled, turned and placed as the tick has the unit.
-    const sim::MeshBounds& m = *model->mesh_bounds;
-    const sim::Vector3 s{model->model_scale * r->scale_x, model->model_scale * r->scale_y,
-                         model->model_scale * r->scale_z};
-    constexpr f32 kFar = std::numeric_limits<f32>::max();
-    std::array<f32, 3> lo{kFar, kFar, kFar};
-    std::array<f32, 3> hi{-kFar, -kFar, -kFar};
-    for (int corner = 0; corner < 8; ++corner) {
-        const sim::Vector3 local{((corner & 1) != 0 ? m.hi.x : m.lo.x) * s.x,
-                                 ((corner & 2) != 0 ? m.hi.y : m.lo.y) * s.y,
-                                 ((corner & 4) != 0 ? m.hi.z : m.lo.z) * s.z};
-        const sim::Vector3 turned = sim::quat_rotate(r->orientation, local);
-        const std::array<f32, 3> at{r->position.x + turned.x, r->position.y + turned.y,
-                                    r->position.z + turned.z};
-        for (size_t i = 0; i < 3; ++i) {
-            lo[i] = std::min(lo[i], at[i]);
-            hi[i] = std::max(hi[i], at[i]);
-        }
-    }
+    const renderer::WorldBox box = renderer::mesh_world_box(*model, r->position, r->orientation,
+                                                            {r->scale_x, r->scale_y, r->scale_z});
     const renderer::Frustum frustum(wv->camera()->view_proj(w / h));
     f32 sx = 0;
     f32 sy = 0;
-    if (!frustum.is_box_visible(lo, hi) ||
+    if (!frustum.is_box_visible(box.lo, box.hi) ||
         !wv->project(r->position.x, r->position.y, r->position.z, sx, sy)) {
         lua_pushnil(L);
         return 1;
@@ -2996,7 +2995,9 @@ void select_units_by_category(lua_State* L, const std::string& expression,
         const auto& u = static_cast<const sim::Unit&>(e);
         if (!renderer::selectable(u) || u.army() != ih->player_army()) return;
         const auto& p = u.position();
-        if (view && !view->is_sphere_visible(p.x, p.y, p.z, 0.0f)) return;
+        if (view && !renderer::in_view(*view, e)) {
+            return;
+        }
         if (idle && (u.busy() || !u.command_queue().empty())) return;
         if (!category.matches(u.category_bits())) return;
         if (exclude_engineers && (u.has_category(kEngineer) || u.has_category(kCommand))) return;
