@@ -358,6 +358,14 @@ TEST_CASE("EngineStartFrontEndUI takes no arguments", "[ui]") {
     CHECK(osc::ui_state() == before);
 }
 
+TEST_CASE("LaunchGPGNet has no client to start", "[ui]") {
+    UiGame g;
+    osc::test::LogCapture log;
+    CHECK(run(g.ui, "assert(LaunchGPGNet() == false)").empty());
+    CHECK(log.count("LaunchGPGNet") == 1);
+    CHECK(run(g.ui, "LaunchGPGNet(1)").ends_with("LaunchGPGNet()\n  expected 0 args, but got 1"));
+}
+
 TEST_CASE("EngineStartSplashScreens starts the splash state", "[ui]") {
     UiGame g;
     const auto before = osc::ui_state();
