@@ -779,3 +779,99 @@ TEST_CASE("Parallel PathTables::update_background matches single-threaded serial
         CHECK(ba == bb);
     }
 }
+
+TEST_CASE("A snapshot's clean clusters are built the same on the pool and without it",
+          "[path_clusters]") {
+    struct PoolRestore {
+        PoolRestore() = default;
+        ~PoolRestore() { osc::WorkerPool::instance().set_enabled(true); }
+        PoolRestore(const PoolRestore&) = delete;
+        PoolRestore& operator=(const PoolRestore&) = delete;
+        PoolRestore(PoolRestore&&) = delete;
+        PoolRestore& operator=(PoolRestore&&) = delete;
+    };
+    struct Loaded {
+        LuaGuard lua;
+        osc::blueprints::BlueprintStore store{lua.L};
+        osc::sim::SimState sim{lua.L, &store};
+        Loaded() {
+            store.add_footprint_class(land_class(1, "Vehicle1x1"));
+            store.add_footprint_class(land_class(3, "Vehicle3x3"));
+            sim.set_terrain(flat_terrain(256));
+            sim.build_pathfinding_grid();
+            sim.add_army("ARMY_1", "ARMY_1");
+            osc::sim::GameSetup game;
+            game.scenario = "/maps/test/test_scenario.lua";
+            game.seed = 3;
+            sim.set_game_setup(game);
+        }
+    };
+    const PoolRestore restore;
+    osc::WorkerPool::instance().set_enabled(true);
+
+    Loaded saved;
+    saved.sim.set_recording(true);
+    const auto claim = [&](u32 id, i32 x, i32 z, i32 w, i32 h) {
+        osc::sim::GroundOccupant g;
+        g.caps = oc::kLand;
+        g.rects.push_back({x, z, x + w, z + h});
+        saved.sim.occupy_ground(EntityId::of(id, 1), g);
+    };
+    for (i32 i = 0; i < 60; ++i) {
+        claim(static_cast<u32>(10 + i), 5 + (i * 37) % 230, 7 + (i * 53) % 225, 1 + i % 7,
+              1 + i % 5);
+    }
+    for (int t = 0; t < 40 && !saved.sim.path_tables()->done(); ++t) {
+        saved.sim.tick();
+    }
+    REQUIRE(saved.sim.path_tables()->done());
+    claim(200, 100, 100, 9, 9);
+    claim(201, 200, 40, 3, 3);
+    REQUIRE_FALSE(saved.sim.path_tables()->done());
+    const osc::sim::SavedGame save = osc::sim::save_game(saved.sim, "clusters");
+    REQUIRE_FALSE(save.snapshot.empty());
+
+    const auto load = [&](Loaded& into, bool pool) {
+        osc::WorkerPool::instance().set_enabled(pool);
+        const std::string err = osc::sim::load_snapshot(into.sim, save.snapshot);
+        INFO(err);
+        REQUIRE(err.empty());
+    };
+    Loaded shared;
+    Loaded alone;
+    load(shared, true);
+    load(alone, false);
+
+    const osc::sim::PathTables& a = *shared.sim.path_tables();
+    const osc::sim::PathTables& b = *alone.sim.path_tables();
+    CHECK(a.cache().builds() == b.cache().builds());
+    CHECK(a.cache().live_payloads() == b.cache().live_payloads());
+    size_t clean = 0;
+    size_t dirty = 0;
+    for (size_t m = 0; m < a.size(); ++m) {
+        CHECK(a.map(m).done() == b.map(m).done());
+        for (u32 level = 1; level <= osc::sim::path::kClusterLevels; ++level) {
+            for (i32 cz = 0; cz < a.map(m).clusters_z(level); ++cz) {
+                for (i32 cx = 0; cx < a.map(m).clusters_x(level); ++cx) {
+                    REQUIRE(a.map(m).dirty(level, cx, cz) == b.map(m).dirty(level, cx, cz));
+                    if (a.map(m).dirty(level, cx, cz)) {
+                        ++dirty;
+                        continue;
+                    }
+                    ++clean;
+                    const Cluster* one = a.map(m).cluster(level, cx, cz);
+                    const Cluster* two = b.map(m).cluster(level, cx, cz);
+                    REQUIRE(one);
+                    REQUIRE(two);
+                    CHECK(one->serial == two->serial);
+                    CHECK(one->same_content(*two));
+                    const Cluster* before = saved.sim.path_tables()->map(m).cluster(level, cx, cz);
+                    REQUIRE(before);
+                    CHECK(one->same_content(*before));
+                }
+            }
+        }
+    }
+    CHECK(clean > 1000);
+    CHECK(dirty > 0);
+}
