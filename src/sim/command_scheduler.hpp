@@ -57,6 +57,13 @@ public:
     /// `ready_to_run` waits for its confirmations in lockstep mode.
     void add_source(u32 source) { register_source(source); }
 
+    void set_sources(const std::vector<u32>& sources) {
+        sources_.clear();
+        for (const u32 source : sources) {
+            register_source(source);
+        }
+    }
+
     /// Stop treating `source` as a participant (e.g. a dropped peer), so
     /// `ready_to_run` no longer waits on its confirmations.
     void remove_source(u32 source) {
