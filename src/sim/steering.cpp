@@ -1255,6 +1255,9 @@ void check_moho(SimState& sim, Unit& owner, PreSteerSlot* pre = nullptr,
             pre_cands = &pre->stop_cands;
         }
     }
+    if (grid && pre) {
+        sim.note_steer_prepass(pre_cands != nullptr);
+    }
     if (use_primary_pre && pre->has_narrow && pre->narrow_ready &&
         pre->narrow_owner_has_spline == nav.has_spline() &&
         pre->narrow_owner_nodes == owner_path.size() &&

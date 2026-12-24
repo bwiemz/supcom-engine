@@ -1193,3 +1193,40 @@ TEST_CASE("Blocker-aware CrossArmyPathSpeculator commits disjoint searches bit-e
         CHECK(spec.misses() == 1);
     }
 }
+
+TEST_CASE("CrossArmyPathSpeculator counts the searches it ran ahead and those taken",
+          "[path_search]") {
+    using osc::sim::path::CrossArmyPathSpeculator;
+
+    World w;
+    w.make_tables();
+    while (!w.tables->done()) {
+        w.tables->update_background(100000, nullptr);
+    }
+
+    std::array<PathFinder, 4> f;
+    std::array<PathQueue, 2> q;
+    for (size_t i = 0; i < f.size(); ++i) {
+        const i32 z = 20 + static_cast<i32>(i) * 40;
+        w.aim(f[i], 0, {20, static_cast<i16>(z)}, {60, static_cast<i16>(z)});
+        q[i / 2].queue(f[i]);
+    }
+
+    CrossArmyPathSpeculator spec;
+    const std::array<CrossArmyPathSpeculator::Request, 2> req = {{{&q[0], 5000}, {&q[1], 5000}}};
+    spec.speculate(*w.tables, w.grid, req, &osc::WorkerPool::instance());
+    if (!spec.active()) {
+        SKIP("one core: nothing runs ahead");
+    }
+    CHECK(spec.speculated() == 4);
+    CHECK(spec.hits() == 0);
+
+    q[1].cancel(f[2]);
+    for (size_t a = 0; a < q.size(); ++a) {
+        i32 budget = 5000;
+        spec.commit_or_work(a, q[a], *w.tables, w.grid, budget, &osc::WorkerPool::instance());
+    }
+    CHECK(spec.speculated() == 4);
+    CHECK(spec.hits() == 2);
+    CHECK(spec.misses() == 1);
+}

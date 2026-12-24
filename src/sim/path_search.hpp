@@ -439,6 +439,7 @@ public:
     bool active() const noexcept { return valid_; }
     u64 hits() const { return hits_; }
     u64 misses() const { return misses_; }
+    u64 speculated() const { return speculated_; }
 
 private:
     static constexpr size_t kMaxBlockerRects = 64;
@@ -492,6 +493,7 @@ private:
     bool valid_ = false;
     u64 hits_ = 0;
     u64 misses_ = 0;
+    u64 speculated_ = 0;
 };
 
 /// Cell `c` packed for a lookup, as Moho's int16 x and z.

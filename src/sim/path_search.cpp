@@ -964,6 +964,9 @@ void CrossArmyPathSpeculator::speculate(PathTables& tables, const OccupancyGrid&
     pool->parallel_for(active_indices_.size(), 1, [&](size_t lo, size_t hi) {
         for (size_t k = lo; k < hi; ++k) run_chain(tables, slots_[active_indices_[k]]);
     });
+    for (const size_t i : active_indices_) {
+        speculated_ += slots_[i].ran;
+    }
     valid_ = true;
 }
 
