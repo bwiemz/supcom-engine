@@ -1949,41 +1949,38 @@ struct BlastScratchGuard {
 
 } // namespace
 
-/// Moho's DamageArea and DamageRing, as FAF's Lua copy of it
-/// (/lua/sim/DamageArea.lua) and retail's shields describe it:
-/// - It reaches what its radius touches by collision shape, all taking the
-///   full amount.
-/// - Allies are spared unless damageFriendly, and the instigator (a shot's
-///   launcher) unless damageSelf; NOSPLASHDAMAGE ones always.
-/// - A shield the blast meets from outside, if it absorbs anything, takes what
-///   it absorbs after the units (a ring's, nothing), and what is under it
-///   takes only what its OnGetDamageAbsorption leaves.
-static void deal_blast(lua_State* L, sim::SimState& sim, const Blast& blast) {
-    auto& registry = sim.entity_registry();
-    const sim::Entity* instigator = extract_entity(L, 1);
-    const sim::EntityId instigator_id = instigator ? instigator->entity_id() : sim::EntityId();
-    const i32 instigator_army = instigator ? instigator->army() : -1;
-    const sim::Entity* source = damage_source(sim, instigator);
-    const sim::EntityId source_id = source ? source->entity_id() : sim::EntityId();
-    const auto spared = [&](const sim::Entity& e) {
-        if (source_id && e.entity_id() == source_id && !blast.self) {
-            return true;
-        }
-        return !blast.friendly && instigator_army >= 0 && e.army() >= 0 &&
-               sim.is_ally(instigator_army, e.army());
-    };
+/// Who a blast spares: its instigator's allies unless it is friendly, and its source unless it
+/// harms itself.
+class BlastSparing {
+public:
+    BlastSparing(lua_State* L, sim::SimState& sim, const Blast& blast)
+        : sim_(&sim), blast_(&blast) {
+        const sim::Entity* instigator = extract_entity(L, 1);
+        army_ = instigator ? instigator->army() : -1;
+        const sim::Entity* source = damage_source(sim, instigator);
+        source_ = source ? source->entity_id() : sim::EntityId();
+    }
+    bool operator()(const sim::Entity& e) const {
+        return (source_ && e.entity_id() == source_ && !blast_->self) || ally(e);
+    }
+    bool ally(const sim::Entity& e) const {
+        return !blast_->friendly && army_ >= 0 && e.army() >= 0 && sim_->is_ally(army_, e.army());
+    }
 
-    BlastScratchGuard scratch_guard;
-    auto& near = scratch_guard.buf->near;
-    auto& covers = scratch_guard.buf->covers;
-    auto& candidates = scratch_guard.buf->candidates;
-    auto& hits = scratch_guard.buf->hits;
+private:
+    const sim::SimState* sim_;
+    const Blast* blast_;
+    i32 army_ = -1;
+    sim::EntityId source_{};
+};
 
-    // The shields it meets from outside, and what each absorbs (asked before
-    // any damage, as a script may drop a shield when it is spent). A shield
-    // takes part as any target does: one the blast spares (an ally's, without
-    // friendly fire) neither takes it nor shields anyone from it, so it gives
-    // no protection for free.
+/// The shields a blast meets from outside, and what each absorbs, if anything (Moho's SIM_DoDamage;
+/// asked before any damage, as a script may drop a shield when it is spent). A shield
+/// takes part as any target does: one the blast spares (an ally's, without
+/// friendly fire) neither takes it nor shields anyone from it, so it gives
+/// no protection for free.
+static void find_covers(lua_State* L, sim::SimState& sim, const Blast& blast,
+                        const BlastSparing& spared, std::vector<Cover>& covers) {
     for (const sim::Entity* e : sim.shield_entities()) {
         if (!e || e->destroyed() || e->collision_shape().type == sim::CollisionShapeType::NONE ||
             e->lua_table_ref() < 0 || spared(*e)) {
@@ -2003,69 +2000,99 @@ static void deal_blast(lua_State* L, sim::SimState& sim, const Blast& blast) {
             {e->entity_id(), 0, e->collision_shape(), e->position(), e->orientation()});
     }
     for (auto& c : covers) {
-        if (const sim::Entity* e = registry.find(c.id)) {
+        if (const sim::Entity* e = sim.entity_registry().find(c.id)) {
             c.absorbed = shield_absorption(L, *e, blast);
         }
     }
     std::erase_if(covers, [](const Cover& c) { return c.absorbed <= 0; });
+}
 
-    // What stands in it, and what reaches each past the shields over it. A
-    // blast reaches what its radius touches: the distance is to a unit's or
-    // prop's shape, not its position (its feet), or a beam ending on a
-    // Galactic Colossus's hull, or a shell on a tall structure's roof, would
-    // miss them. They come in the order of Moho's GatherUnmarkedEntities.
-    // Moho's COGrid::ForAllEntitiesIterator, which DamageArea gathers with: past a radius of 3,
-    // whatever's box meets the cube of 0.707 the radius round the centre is reached untested.
-    const f32 cube = !blast.ring && blast.outer > 3.0f ? blast.outer * 0.70700002f : 0.0f;
-    const auto process_candidate = [&](const sim::Entity* e) {
-        if (!e || e->lua_table_ref() < 0) {
-            return;
+static bool shelters(const Cover& cover, const sim::Entity& e) {
+    return sim::shape_distance(cover.shape, cover.position, cover.orientation, e.position()) < 0;
+}
+
+/// Whether a blast reaches `e`: what its radius touches, by its shape, not its position (its
+/// feet), or a beam ending on a Galactic Colossus's hull, or a shell on a tall structure's roof,
+/// would miss them. Moho's COGrid::ForAllEntitiesIterator, which DamageArea gathers with: past a
+/// radius of 3, whatever's box meets the cube of 0.707 the radius round the centre is reached
+/// untested.
+static bool blast_reaches(const Blast& blast, const sim::Entity& e) {
+    if (!blast.ring && blast.outer > 3.0f &&
+        box_meets_cube(e, blast.at, blast.outer * 0.70700002f)) {
+        return true;
+    }
+    f32 d = 0;
+    if (e.collision_shape().type != sim::CollisionShapeType::NONE) {
+        d = std::max(0.0f, sim::shape_distance(e.collision_shape(), e.position(), e.orientation(),
+                                               blast.at));
+    } else {
+        const f32 dx = e.position().x - blast.at.x;
+        const f32 dy = e.position().y - blast.at.y;
+        const f32 dz = e.position().z - blast.at.z;
+        d = std::sqrt(dx * dx + dy * dy + dz * dz);
+    }
+    return d <= blast.outer && d >= blast.inner;
+}
+
+/// Whatever may be in a blast's reach, in the order of Moho's GatherUnmarkedEntities.
+template <typename Fn>
+static void for_each_near_blast(sim::EntityRegistry& registry, const Blast& blast,
+                                BlastScratch& scratch, const Fn& fn) {
+    const f32 x0 = blast.at.x - blast.outer;
+    const f32 z0 = blast.at.z - blast.outer;
+    const f32 x1 = blast.at.x + blast.outer;
+    const f32 z1 = blast.at.z + blast.outer;
+    if (auto& cells = registry.collision_cells(); cells.initialized()) {
+        cells.for_each_in_rect(sim::CollisionCells::box_rect(x0, z0, x1, z1), true, true, true,
+                               [&](sim::Entity& e) { fn(e); });
+        return;
+    }
+    auto& candidates = scratch.candidates;
+    registry.collect_colliders(x0, z0, x1, z1, scratch.near);
+    candidates = registry.collect_in_radius(blast.at.x, blast.at.z, blast.outer);
+    candidates.insert(candidates.end(), scratch.near.begin(), scratch.near.end());
+    std::sort(candidates.begin(), candidates.end());
+    candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+    for (const sim::EntityId id : candidates) {
+        if (sim::Entity* e = registry.find(id)) {
+            fn(*e);
         }
-        if (!e->is_unit() && !e->is_prop() &&
-            e->collision_shape().type == sim::CollisionShapeType::NONE) {
+    }
+}
+
+/// Moho's DamageArea and DamageRing, as FAF's Lua copy of it
+/// (/lua/sim/DamageArea.lua) and retail's shields describe it:
+/// - It reaches what its radius touches by collision shape, all taking the
+///   full amount.
+/// - Allies are spared unless damageFriendly, and the instigator (a shot's
+///   launcher) unless damageSelf; NOSPLASHDAMAGE ones always.
+/// - A shield the blast meets from outside, if it absorbs anything, takes what
+///   it absorbs after the units (a ring's, nothing), and what is under it
+///   takes only what its OnGetDamageAbsorption leaves.
+static void deal_blast(lua_State* L, sim::SimState& sim, const Blast& blast) {
+    auto& registry = sim.entity_registry();
+    const sim::Entity* instigator = extract_entity(L, 1);
+    const sim::EntityId instigator_id = instigator ? instigator->entity_id() : sim::EntityId();
+    const BlastSparing spared(L, sim, blast);
+
+    BlastScratchGuard scratch_guard;
+    auto& covers = scratch_guard.buf->covers;
+    auto& hits = scratch_guard.buf->hits;
+    find_covers(L, sim, blast, spared, covers);
+
+    // What stands in it, and what reaches each past the shields over it.
+    for_each_near_blast(registry, blast, *scratch_guard.buf, [&](const sim::Entity& e) {
+        if (e.lua_table_ref() < 0 ||
+            (!e.is_unit() && !e.is_prop() &&
+             e.collision_shape().type == sim::CollisionShapeType::NONE) ||
+            no_splash(e) || spared(e) || !blast_reaches(blast, e)) {
             return;
-        }
-        if (no_splash(*e) || spared(*e)) {
-            return;
-        }
-        if (!(cube > 0 && box_meets_cube(*e, blast.at, cube))) {
-            f32 d = 0;
-            if (e->collision_shape().type != sim::CollisionShapeType::NONE) {
-                d = std::max(0.0f, sim::shape_distance(e->collision_shape(), e->position(),
-                                                       e->orientation(), blast.at));
-            } else {
-                const f32 dx = e->position().x - blast.at.x;
-                const f32 dy = e->position().y - blast.at.y;
-                const f32 dz = e->position().z - blast.at.z;
-                d = std::sqrt(dx * dx + dy * dy + dz * dz);
-            }
-            if (d > blast.outer || d < blast.inner) {
-                return;
-            }
         }
         f32 amount = blast.amount;
         for (const auto& c : covers)
-            if (sim::shape_distance(c.shape, c.position, c.orientation, e->position()) < 0)
-                amount -= c.absorbed;
-        if (amount > 0) hits.emplace_back(e->entity_id(), amount);
-    };
-    if (auto& cells = registry.collision_cells(); cells.initialized()) {
-        const auto box =
-            sim::CollisionCells::box_rect(blast.at.x - blast.outer, blast.at.z - blast.outer,
-                                          blast.at.x + blast.outer, blast.at.z + blast.outer);
-        cells.for_each_in_rect(box, true, true, true,
-                               [&](sim::Entity& ent) { process_candidate(&ent); });
-    } else {
-        registry.collect_colliders(blast.at.x - blast.outer, blast.at.z - blast.outer,
-                                   blast.at.x + blast.outer, blast.at.z + blast.outer, near);
-        candidates = registry.collect_in_radius(blast.at.x, blast.at.z, blast.outer);
-        candidates.insert(candidates.end(), near.begin(), near.end());
-        std::sort(candidates.begin(), candidates.end());
-        candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
-        for (const sim::EntityId id : candidates) {
-            process_candidate(registry.find(id));
-        }
-    }
+            if (shelters(c, e)) amount -= c.absorbed;
+        if (amount > 0) hits.emplace_back(e.entity_id(), amount);
+    });
 
     // Moho's SIM_DoDamageArea and func_DoDamageRing: each hit's vector runs from the centre to it.
     const auto from_centre = [&](const sim::Entity& e) {
@@ -2094,6 +2121,45 @@ static void deal_blast(lua_State* L, sim::SimState& sim, const Blast& blast) {
         const sim::Vector3 v = from_centre(*e);
         call_ondamage(L, e->lua_table_ref(), 1, c.absorbed, blast.type_idx, &v, dtype,
                       instigator_id);
+    }
+}
+
+/// MetaImpact's units of `category`, thrown (see l_MetaImpact).
+static void throw_units(lua_State* L, sim::SimState& sim, const Blast& blast,
+                        const sim::CategoryExpr& category) {
+    auto& registry = sim.entity_registry();
+    const BlastSparing spared(L, sim, blast);
+    BlastScratchGuard scratch_guard;
+    auto& covers = scratch_guard.buf->covers;
+    auto& hits = scratch_guard.buf->hits;
+    find_covers(L, sim, blast, spared, covers);
+    for_each_near_blast(registry, blast, *scratch_guard.buf, [&](const sim::Entity& e) {
+        if (!e.is_unit() || !static_cast<const sim::Unit&>(e).has_motion() || spared.ally(e) ||
+            !blast_reaches(blast, e)) {
+            return;
+        }
+        hits.emplace_back(e.entity_id(), 0.0f);
+    });
+    for (const auto& [id, none] : hits) {
+        sim::Entity* e = registry.find(id);
+        if (!e || e->destroyed()) {
+            continue;
+        }
+        auto& unit = static_cast<sim::Unit&>(*e);
+        if (unit.is_dying() || !category.matches(unit.category_bits()) ||
+            std::any_of(covers.begin(), covers.end(),
+                        [&](const Cover& c) { return shelters(c, unit); })) {
+            continue;
+        }
+        // Away from the place, and up the nearer it is.
+        const f32 dx = unit.position().x - blast.at.x;
+        const f32 dz = unit.position().z - blast.at.z;
+        const f32 off = std::sqrt(dx * dx + dz * dz);
+        sim::Vector3 impulse{dx, blast.outer - off, dz};
+        sim::wm3_normalize(impulse);
+        const f32 push = (1.0f - (off / blast.outer) * 0.25f) * blast.amount;
+        impulse = {impulse.x * push, impulse.y * push, impulse.z * push};
+        unit.throw_up(impulse, sim.terrain(), sim.random(), L);
     }
 }
 
@@ -2146,6 +2212,37 @@ static int l_DamageRing(lua_State* L) {
     blast.ring = true;
     if (blast.amount <= 0 || blast.outer <= 0) return 0;
     deal_blast(L, *sim, blast);
+    return 0;
+}
+
+/// MetaImpact(instigator, location, fMaxRadius, iAmount, affectsCategory, [damageFriendly]): no
+/// damage, but what is near is thrown into the air away from the place (faf-re sim/CDamage.cpp,
+/// SIM_MetaImpactArea): the live units of that category that can move, by less further out,
+/// but for the instigator's allies, unless damageFriendly, and those under a shield that would
+/// take some of a blast like it.
+static int l_MetaImpact(lua_State* L) {
+    constexpr const char* kHelp = "MetaImpact(instigator, location, fMaxRadius, iAmount, "
+                                  "affectsCategory, [damageFriendly])";
+    const int args = lua_gettop(L);
+    if (args < 5 || args > 6) return arg_range_error(L, kHelp, 5, 6, args);
+    auto* sim = get_sim(L);
+    if (!sim) return 0;
+    for (const int number : {3, 4}) {
+        if (lua_type(L, number) != LUA_TNUMBER) return arg_type_error(L, number, "number");
+    }
+    const char* category = lua_tostring(L, 5);
+    if (!category) return arg_type_error(L, 5, "string");
+    lua_settop(L, 6);
+    Blast blast;
+    blast.at = lua_position(L, 2);
+    blast.outer = static_cast<f32>(lua_tonumber(L, 3));
+    blast.amount = static_cast<f32>(lua_tonumber(L, 4));
+    blast.type_idx = 5;
+    blast.friendly = arg_boolean(L, 6);
+    if (!(blast.outer > 0)) return luaL_error(L, "Radius given is invalid. It must be > 0");
+    if (!(blast.amount > 0)) return luaL_error(L, "Amount given is invalid. It must be > 0");
+
+    throw_units(L, *sim, blast, sim::CategoryExpr::name(category));
     return 0;
 }
 
@@ -6841,9 +6938,7 @@ void register_sim_bindings(LuaState& state, sim::SimState& sim) {
     state.register_function("GetCurrentCommandSource", l_GetCurrentCommandSource);
     state.register_function("RequestPause", l_sim_RequestPause);
     state.register_function("SimConExecute", stub_noop);
-    // MetaImpact(entity, pos, radius, amount): the physics push a big impact
-    // gives nearby units (Projectile.DoMetaImpact) -- cosmetic, not simulated.
-    state.register_function("MetaImpact", stub_noop);
+    state.register_function("MetaImpact", l_MetaImpact);
     state.register_function("ResumeSim", l_sim_ResumeSim);
 
     // Time/profiling

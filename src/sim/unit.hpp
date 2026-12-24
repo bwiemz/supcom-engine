@@ -1115,6 +1115,11 @@ public:
     /// and half what it had, held to a fifth of its top speed a tick, and it is pushed.
     /// `moving`: it had a spline node to stand on (CUnitMotion::IsMoving).
     void add_impulse(const Vector3& impulse, bool moving);
+    /// AddImpulse that throws the unit into the air: an aircraft's body takes it, any other's
+    /// velocity as above, not held to anything, and it falls (Ballistic) from there, tumbling by
+    /// draws from `random`. Not one that is dead, unfinished, or held by another.
+    void throw_up(const Vector3& impulse, const map::Terrain* terrain, SimRandom& random,
+                  lua_State* L);
     /// CalcMoveCommon with no spline node, on its velocity vector: damped to 0.8 and
     /// braked; under 0.001 a tick it stops. False if it stood still.
     bool coast_moho(const map::Terrain* terrain);
@@ -3405,6 +3410,8 @@ private:
     /// Moho's CUnitMotion::ShouldHoverInsteadOfLand: a transport with a TransportHoverHeight
     /// that is loading or has cargo aboard.
     bool hovers_instead_of_landing() const;
+    /// The torque it tumbles by as it falls, drawn from `random` for a body at `facing`.
+    void draw_tumble(const BodyMass& mass, const Quaternion& facing, SimRandom& random);
     /// CalcMoveAir's dead aircraft: on the Air layer, Ballistic, its tumble drawn, one free fall
     /// step of its flight body under gravity, then its ground collision.
     void start_fall(const map::Terrain* terrain, SimRandom& random, lua_State* L,

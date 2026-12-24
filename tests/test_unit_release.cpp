@@ -21,6 +21,7 @@ extern "C" {
 #include <lua.h>
 }
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <string>
@@ -369,4 +370,107 @@ TEST_CASE("A game saved while a tank falls goes on as it would have", "[release]
         REQUIRE(twin->motion_state() == w.tank.motion_state());
     }
     CHECK_FALSE(w.tank.is_crashing());
+}
+
+TEST_CASE("MetaImpact throws up what is near it, by less further out", "[release][metaimpact]") {
+    World w;
+    Unit& near = w.make("tank", 130.0f, 128.0f);
+    REQUIRE(w.run("near = tank").empty());
+    Unit& far = w.make("tank", 128.0f, 134.0f);
+    Unit& out = w.make("tank", 128.0f, 145.0f);
+    for (int i = 0; i < 3; ++i) w.sim.tick();
+    w.told();
+    const Vector3 was = near.position();
+    REQUIRE(w.run("MetaImpact(nil, {128, 10, 128}, 8, 10, 'LAND')").empty());
+
+    // 2 off, of 8: along (2, 6, 0), by 10 less a sixteenth; a tick of it moved at once
+    CHECK(near.motion_state() == Unit::MotionState::Ballistic);
+    CHECK(near.layer() == "Air");
+    CHECK_FALSE(near.is_air_unit());
+    const f32 by = 0.9375f / std::sqrt(40.0f);
+    CHECK(near.position().x - was.x == Approx(2.0f * by).margin(1e-4));
+    CHECK(near.position().y - was.y == Approx(6.0f * by).margin(1e-4));
+    CHECK(near.position().z == was.z);
+    const Vector3 torque = near.tumble_torque();
+    CHECK(torque.x * torque.x + torque.y * torque.y + torque.z * torque.z > 0.0f);
+    // 6 off, up by less than it is thrown out
+    CHECK(far.is_crashing());
+    CHECK(far.velocity().z > far.velocity().y);
+    CHECK(far.velocity().y > 0.0f);
+    CHECK_FALSE(out.is_crashing());
+
+    // Up, then down under gravity; no damage from being thrown
+    f32 top = near.position().y;
+    int ticks = 0;
+    for (; ticks < 200 && near.is_crashing(); ++ticks) {
+        CHECK(near.health() == near.max_health());
+        w.sim.tick();
+        top = std::max(top, near.position().y);
+    }
+    CHECK(ticks > 10);
+    CHECK(top > was.y + 5.0f);
+    CHECK(near.layer() == "Land");
+    CHECK(near.motion_state() ==
+          (near.is_dying() ? Unit::MotionState::Crashed : Unit::MotionState::None));
+}
+
+TEST_CASE("MetaImpact leaves alone what Moho's does", "[release][metaimpact]") {
+    const auto thrown = [](const std::string& setup, const std::string& call) {
+        World w;
+        Unit& tank = w.make("tank", 130.0f, 128.0f);
+        for (int i = 0; i < 3; ++i) w.sim.tick();
+        REQUIRE(w.run(setup).empty());
+        REQUIRE(w.run(call).empty());
+        return tank.is_crashing();
+    };
+    const std::string by_none = "MetaImpact(nil, {128, 10, 128}, 8, 10, ";
+    CHECK(thrown("", by_none + "'ALLUNITS')"));
+    CHECK_FALSE(thrown("", by_none + "'NAVAL')"));
+    CHECK_FALSE(thrown("tank:Kill()", by_none + "'LAND')"));
+    // Its instigator's own side, unless friendly
+    const std::string by_own = "MetaImpact(tank, {128, 10, 128}, 8, 10, 'LAND'";
+    CHECK_FALSE(thrown("", by_own + ")"));
+    CHECK_FALSE(thrown("", by_own + ", false)"));
+    CHECK(thrown("", by_own + ", true)"));
+    // Under a shield it meets from outside, if that would take any of it
+    const std::string shield = R"(
+        post = CreateUnit('tank', 1, 134, 10, 128)
+        shield = setmetatable({}, {__index = function(_, name)
+            return moho.shield_methods[name] or moho.entity_methods[name]
+        end})
+        _c_CreateShield(shield, {Owner = post, Size = 10, ShieldMaxHealth = 100})
+        shield:SetCollisionShape('Sphere', 0, 0, 0, 6)
+        shield:SetHealth(shield, )";
+    const std::string from_afar = "MetaImpact(nil, {122, 10, 128}, 10, 10, 'LAND')";
+    CHECK(thrown("", from_afar));
+    CHECK_FALSE(thrown(shield + "30)", from_afar));
+    CHECK(thrown(shield + "0)", from_afar));
+}
+
+TEST_CASE("An aircraft MetaImpact reaches is pushed in its flight", "[release][metaimpact]") {
+    World w;
+    Unit& lifter = w.make("lifter", 128.0f, 128.0f);
+    for (int i = 0; i < 5; ++i) w.sim.tick();
+    const Vector3 at = lifter.position();
+    REQUIRE(
+        w.run("MetaImpact(nil, {127, " + std::to_string(at.y) + ", 128}, 8, 10, 'AIR')").empty());
+    CHECK_FALSE(lifter.is_crashing());
+    CHECK(lifter.position().x == at.x);
+    w.sim.tick();
+    w.sim.tick();
+    CHECK(lifter.position().x > at.x);
+    CHECK(lifter.position().y > at.y);
+}
+
+TEST_CASE("MetaImpact raises Moho's errors", "[release][metaimpact]") {
+    World w;
+    const auto error = [&](const char* call, const char* says) {
+        CAPTURE(call);
+        CHECK(w.run(call).find(says) != std::string::npos);
+    };
+    error("MetaImpact(nil, {1, 1, 1}, 2, 3)", "expected between 5 and 6 args, but got 4");
+    error("MetaImpact(nil, {1, 1, 1}, 0, 3, 'LAND')", "Radius given is invalid. It must be > 0");
+    error("MetaImpact(nil, {1, 1, 1}, 2, -3, 'LAND')", "Amount given is invalid. It must be > 0");
+    error("MetaImpact(nil, {1, 1, 1}, 'x', 3, 'LAND')", "attempt to use as number a string value");
+    error("MetaImpact(nil, {1, 1, 1}, 2, 3, nil)", "attempt to use as string a nil value");
 }

@@ -9,7 +9,7 @@
 // A ground unit let go of in the air (NotifyDetached: a transport's cargo, or a script's
 // DetachFrom) falls the same way, from the speed it was carried at. Alive where it lands, it
 // drives on from there, unless it can't stand there, is off the map's playable area or isn't
-// upright: that kills it.
+// upright: that kills it. One thrown up (AddImpulse, by a MetaImpact) falls so too, tumbling.
 
 #include "sim/unit.hpp"
 
@@ -173,20 +173,69 @@ void Unit::step_dead_on_surface(const map::Terrain* terrain, SimRandom& random, 
     }
 }
 
+void Unit::draw_tumble(const BodyMass& mass, const Quaternion& facing, SimRandom& random) {
+    // A draw per axis, x first, over its inverse inertia, turned to the world.
+    const Vector3 range = tumble_range(mass.inv_inertia);
+    Vector3 drawn;
+    drawn.x = random.range(-range.x, range.x);
+    drawn.y = random.range(-range.y, range.y);
+    drawn.z = random.range(-range.z, range.z);
+    tumble_torque_ = sim::tumble_torque(facing, mass.inv_inertia, drawn);
+}
+
+void Unit::throw_up(const Vector3& impulse, const map::Terrain* terrain, SimRandom& random,
+                    lua_State* L) {
+    if (dying_ || is_being_built_ || !has_motion() || attached()) {
+        return;
+    }
+    const BodyMass mass = body_mass();
+    if (can_fly()) {
+        if (mass.mass > 0.0f) {
+            air_velocity_.x += impulse.x / mass.mass;
+            lift_velocity_ += impulse.y / mass.mass;
+            air_velocity_.z += impulse.z / mass.mass;
+        }
+        return;
+    }
+    if (!terrain) { // it would fall for ever
+        return;
+    }
+    if (navigator_.busy()) { // CUnitMotion::IsMoving
+        in_state_transition_ = true;
+    }
+    const auto half_as_well = [&](const Vector3& had) {
+        return Vector3{impulse.x + had.x * 0.5f, impulse.y + had.y * 0.5f,
+                       impulse.z + had.z * 0.5f};
+    };
+    motion_velocity_ = half_as_well(motion_velocity_);
+    motion_accel_ = half_as_well(motion_accel_);
+    fall_orientation_ = orientation();
+    draw_tumble(mass, fall_orientation_, random);
+    if (layer_ != "Air") {
+        set_layer_with_callback("Air", L);
+    }
+    set_motion_state(MotionState::Ballistic, L);
+    if (!in_registry()) {
+        return;
+    }
+    // A tick of it at once, which its fall goes on from.
+    const Vector3& at = position();
+    const Vector3& v = motion_velocity_;
+    set_position({at.x + v.x * kBodyStep, at.y + v.y * kBodyStep, at.z + v.z * kBodyStep});
+    set_orientation(orientation());
+    advance_coords();
+    surface_collision_ = false;
+    pushed_ = true;
+}
+
 void Unit::start_fall(const map::Terrain* terrain, SimRandom& random, lua_State* L,
                       const SimState* sim) {
     if (layer_ != "Air") {
         set_layer_with_callback("Air", L);
     }
     set_motion_state(MotionState::Ballistic, L);
-    // Its tumble: a draw per axis, x first, over its inverse inertia, turned to the world.
     const BodyMass mass = body_mass();
-    const Vector3 range = tumble_range(mass.inv_inertia);
-    Vector3 drawn;
-    drawn.x = random.range(-range.x, range.x);
-    drawn.y = random.range(-range.y, range.y);
-    drawn.z = random.range(-range.z, range.z);
-    tumble_torque_ = sim::tumble_torque(pending_orientation(), mass.inv_inertia, drawn);
+    draw_tumble(mass, pending_orientation(), random);
 
     // No control this beat: SPhysBody::IntegrateFreefallStep with no force and no torque.
     const Vector3 pos = pending_position();
