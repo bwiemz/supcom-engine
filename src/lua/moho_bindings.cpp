@@ -2619,13 +2619,19 @@ static int l_ClearSessionExtraSelectList(lua_State* L) {
 }
 
 /// SessionGetLocalCommandSource() -> this client's command source (1-based).
-/// Command sources are the players' clients; single player has one.
+/// Command sources are the players' clients; single player has one, and a
+/// replay's viewer none (0).
 static int l_SessionGetLocalCommandSource(lua_State* L) {
     if (lua_gettop(L) != 0)
         return arg_count_error(L,
                                "Return the local command source.  Returns 0 if the local client "
                                "can't issue commands.",
                                0, lua_gettop(L));
+    const auto* sim = get_sim(L);
+    if (sim && sim->playback() && !sim->resuming()) {
+        lua_pushnumber(L, 0);
+        return 1;
+    }
     const auto& mp = mp_net_state();
     lua_pushnumber(L, mp.active() ? static_cast<lua_Number>(mp.local_source + 1) : 1);
     return 1;

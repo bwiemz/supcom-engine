@@ -15,6 +15,7 @@
 #include "lua/sim_sync.hpp"
 #include "lua/user_bindings.hpp"
 #include "sim/lua_sim.hpp"
+#include "sim/replay.hpp"
 #include "sim/sim_state.hpp"
 #include "ui/ui_control.hpp"
 
@@ -457,6 +458,21 @@ TEST_CASE("Retail's and FAF's UserSync hear a pause once, from Sync.PausedBy", "
         "assert(table.concat(heard, ', ') == 'pause 1 2, resume', table.concat(heard, ', '))");
     INFO(error);
     CHECK(error.empty());
+}
+
+TEST_CASE("SessionGetLocalCommandSource is 0 in a replay, whose viewer commands nothing",
+          "[session]") {
+    UserState s;
+    CHECK(s.error_of("assert(SessionGetLocalCommandSource() == 1)").empty());
+    s.sim.set_playback(true);
+    CHECK(s.error_of("assert(SessionIsReplay() and SessionGetLocalCommandSource() == 0)").empty());
+
+    UserState loaded;
+    osc::sim::Replay history;
+    history.final_beat = 5;
+    osc::sim::ReplayPlayback(history).resume(loaded.sim);
+    REQUIRE(loaded.sim.playback());
+    CHECK(loaded.error_of("assert(SessionGetLocalCommandSource() == 1)").empty());
 }
 
 TEST_CASE("GetArmiesTable's focusArmy is 1-based, and -1 for an observer", "[session]") {

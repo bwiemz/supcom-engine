@@ -1293,6 +1293,7 @@ TEST_CASE("A resumed lobby retains saved source ids for continued whole-game rep
     }
     REQUIRE(attached);
     CHECK(mp.local_source == 1);
+    CHECK(w.run("assert(SessionGetLocalCommandSource() == 2)"));
     CHECK(mp.all_sources == std::vector<osc::u32>{0, 1, 2});
     REQUIRE(mp.clients.size() == 3);
     CHECK(mp.clients[0].uid == 42);
