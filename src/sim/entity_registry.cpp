@@ -432,6 +432,11 @@ EntityId EntityRegistry::register_entity(EntityPtr entity) {
         if (!captors_dirty_ && u.capture_target_id()) {
             index_add_captor(u, u.capture_target_id());
         }
+        for (const UnitCommand& c : u.command_queue()) {
+            if (c.type == CommandType::Guard) {
+                note_guard_order(u, c.target_id);
+            }
+        }
         static const CategoryName kStaging{"AIRSTAGINGPLATFORM"};
         if (!staging_platforms_dirty_ && u.has_category(kStaging)) {
             staging_platforms_.push_back(&u);
@@ -774,6 +779,9 @@ void EntityRegistry::collect_garbage(const std::function<void(Entity&)>& release
     std::vector<EntityPtr> dead;
     dead.swap(graveyard_);
     for (const auto& e : dead) cells_.unlink(*e);
+    for (const auto& e : dead) {
+        guards_by_target_.erase(e->entity_id());
+    }
     if (release)
         for (const auto& e : dead) release(*e);
     if (dirty_coords_has_dead_) {
@@ -1717,6 +1725,8 @@ void EntityRegistry::invalidate_unit_indexes() const {
     ++favors_water_epoch_;
     captors_by_target_.clear();
     captors_dirty_ = true;
+    guards_by_target_.clear();
+    guards_dirty_ = true;
     staging_platforms_.clear();
     staging_platforms_dirty_ = true;
     raised_platform_structures_.clear();
@@ -1897,6 +1907,65 @@ void EntityRegistry::bump_command_version(u32 command_id) const {
     if (const auto it = command_holders_.find(command_id); it != command_holders_.end()) {
         it->second.version = ++next_command_holder_version_;
     }
+}
+
+void EntityRegistry::note_guard_order(const Unit& unit, EntityId target) const {
+    if (guards_dirty_ || !target) {
+        return;
+    }
+    auto& list = guards_by_target_[target];
+    if (std::find(list.begin(), list.end(), unit.entity_id()) == list.end()) {
+        list.push_back(unit.entity_id());
+    }
+}
+
+void EntityRegistry::ensure_guards() const {
+    if (!guards_dirty_) {
+        return;
+    }
+    guards_by_target_.clear();
+    guards_dirty_ = false;
+    for (const Slot& slot : unit_order_) {
+        if (!slot.entity) {
+            continue;
+        }
+        const auto& u = static_cast<const Unit&>(*slot.entity);
+        for (const UnitCommand& c : u.command_queue()) {
+            if (c.type == CommandType::Guard) {
+                note_guard_order(u, c.target_id);
+            }
+        }
+    }
+}
+
+std::vector<Unit*> EntityRegistry::guards_of(EntityId target) const {
+    ensure_guards();
+    std::vector<Unit*> guards;
+    const auto it = guards_by_target_.find(target);
+    if (it == guards_by_target_.end()) {
+        return guards;
+    }
+    std::erase_if(it->second, [&](EntityId id) {
+        Entity* e = find(id);
+        if (!e || e->destroyed()) {
+            return true;
+        }
+        auto* u = static_cast<Unit*>(e);
+        const bool orders = std::any_of(
+            u->command_queue().begin(), u->command_queue().end(), [target](const UnitCommand& c) {
+                return c.type == CommandType::Guard && c.target_id == target;
+            });
+        if (orders) {
+            guards.push_back(u);
+        }
+        return !orders;
+    });
+    if (it->second.empty()) {
+        guards_by_target_.erase(it);
+    }
+    std::sort(guards.begin(), guards.end(),
+              [](const Unit* a, const Unit* b) { return a->registry_seq() < b->registry_seq(); });
+    return guards;
 }
 
 void EntityRegistry::ensure_captors() const {

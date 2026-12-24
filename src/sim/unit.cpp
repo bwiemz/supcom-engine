@@ -662,6 +662,9 @@ void Unit::on_command_added(const UnitCommand& cmd, bool front_changed) {
     const EntityRegistry* reg = registry();
     if (!reg) return;
     reg->note_command_added(*this, cmd.command_id, cmd.type);
+    if (cmd.type == CommandType::Guard) {
+        reg->note_guard_order(*this, cmd.target_id);
+    }
     if (front_changed) {
         static const CategoryName kFavorsWater{"FAVORSWATER"};
         if (has_category(kFavorsWater)) {

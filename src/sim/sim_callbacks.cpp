@@ -567,6 +567,7 @@ bool SimState::retarget_command(const SimCallbackEntry& cb,
             if (o.command->type == CommandType::Guard) {
                 Unit::guard_structure(*o.command,
                                       to->is_unit() ? static_cast<const Unit*>(to) : nullptr);
+                entity_registry_.note_guard_order(*o.unit, to->entity_id());
             }
             forget_target(*o.command);
         }
