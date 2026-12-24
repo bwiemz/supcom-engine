@@ -2695,7 +2695,7 @@ void update_world_view_icons(lua_State* L) {
     }
 }
 
-void register_user_bindings(LuaState& state) {
+void register_user_bindings(LuaState& state, bool faf_exe) {
     lua_State* L = state.raw();
     // Prime the cached vector metatable for lua_pushvec3
     push_vector_metatable(L);
@@ -2786,10 +2786,12 @@ void register_user_bindings(LuaState& state) {
                       {
                           {"__init", worldview_init},
                           {"Project", worldview_Project},
-                          {"ProjectMultiple", worldview_ProjectMultiple},
                           {"GetScreenPos", worldview_GetScreenPos},
                           {"Register", worldview_Register},
                       });
+    if (faf_exe) {
+        add_class_methods(L, "UIWorldView", {{"ProjectMultiple", worldview_ProjectMultiple}});
+    }
     add_class_methods(L, "camera_methods",
                       {
                           {"SaveSettings", camera_SaveSettings},

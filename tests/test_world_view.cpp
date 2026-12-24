@@ -191,6 +191,18 @@ TEST_CASE("GetMouseScreenPos and GetAntiAliasingOptions answer Moho's types", "[
     lua_pop(L, 1);
 }
 
+TEST_CASE("WorldView:ProjectMultiple is FAF's alone", "[ui][worldview][lua]") {
+    osc::lua::LuaState sim_lua;
+    osc::sim::SimState sim{sim_lua.raw(), nullptr};
+    osc::lua::LuaState ui;
+    osc::lua::register_blueprint_bindings(ui);
+    osc::lua::register_moho_bindings(ui, sim);
+    osc::lua::register_user_bindings(ui);
+    REQUIRE(ui.do_string("assert(moho.UIWorldView.Project ~= nil)\n"
+                         "assert(moho.UIWorldView.ProjectMultiple == nil)")
+                .ok());
+}
+
 TEST_CASE("WorldView:GetScreenPos and ProjectMultiple put world points on the view, as Moho's",
           "[ui][worldview][lua]") {
     osc::renderer::Camera camera;
@@ -223,7 +235,7 @@ TEST_CASE("WorldView:GetScreenPos and ProjectMultiple put world points on the vi
     osc::lua::register_blueprint_bindings(ui);
     osc::lua::register_moho_bindings(ui, sim);
     osc::lua::register_ui_bindings(ui, registry);
-    osc::lua::register_user_bindings(ui);
+    osc::lua::register_user_bindings(ui, true);
     lua_State* L = ui.raw();
     lua_newtable(L);
     lua_pushstring(L, "_c_object");
