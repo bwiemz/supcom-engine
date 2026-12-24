@@ -35,6 +35,7 @@ extern "C" {
 #include <memory>
 #include <random>
 #include <string>
+#include <utility>
 
 namespace fs = std::filesystem;
 
@@ -316,6 +317,23 @@ TEST_CASE("PlayTutorialVO plays a cue, or answers nil", "[ui][audio]") {
               .empty());
     CHECK(run(g.ui, "PlayTutorialVO(Sound{Bank = 'Tutorial', Cue = 'Intro'}, true)")
               .find("PlayTutorialVO(params)\n  expected 1 args, but got 2") != std::string::npos);
+}
+
+TEST_CASE("PlayTutorialVO raises for what isn't a sound", "[ui][audio]") {
+    UiGame g;
+    const std::pair<const char*, const char*> cases[] = {
+        {"nil", "attempt to get as UserData a nil value"},
+        {"5", "attempt to get as UserData a number value"},
+        {"'Intro'", "attempt to get as UserData a string value"},
+        {"{}", "attempt to get as UserData a nil value"},
+        {"{Bank = 'Tutorial'}", "attempt to get as UserData a nil value"},
+        {"GetFrame(0)", "type error: can't convert CScriptObject* to CSndParams*"},
+    };
+    for (const auto& [value, error] : cases) {
+        INFO(value);
+        CHECK(run(g.ui, std::string("PlayTutorialVO(") + value + ")").find(error) !=
+              std::string::npos);
+    }
 }
 
 TEST_CASE("EngineStartSplashScreens starts the splash state", "[ui]") {

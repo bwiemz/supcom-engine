@@ -4590,6 +4590,21 @@ static int l_PlayVoice(lua_State* L) {
     return 1;
 }
 
+/// The error of Moho's func_GetCObj_CSndParams for what isn't a sound.
+static int sound_params_error(lua_State* L, int idx) {
+    int type = lua_type(L, idx);
+    if (type == LUA_TTABLE) {
+        lua_pushstring(L, "_c_object");
+        lua_rawget(L, idx);
+        type = lua_type(L, -1);
+        lua_pop(L, 1);
+    }
+    if (type == LUA_TUSERDATA || type == LUA_TLIGHTUSERDATA) {
+        return luaL_error(L, "type error: can't convert CScriptObject* to CSndParams*");
+    }
+    return luaL_error(L, "attempt to get as UserData a %s value", lua_typename(L, type));
+}
+
 /// PlayTutorialVO(sound) -> handle, or nil: a tutorial's voice cue. Moho's
 /// plays it on its ambient engine, neither prepared first nor ducking
 /// (faf-re cfunc_PlayTutorialVOL); the engine has one engine for all.
@@ -4597,9 +4612,12 @@ static int l_PlayTutorialVO(lua_State* L) {
     if (lua_gettop(L) != 1) {
         return arg_count_error(L, "PlayTutorialVO(params)", 1, lua_gettop(L));
     }
-    auto* mgr = get_sound_mgr(L);
     std::string bank, cue;
-    if (!mgr || !sound_arg(L, 1, bank, cue)) {
+    if (!extract_sound_table(L, 1, bank, cue)) {
+        return sound_params_error(L, 1);
+    }
+    auto* mgr = get_sound_mgr(L);
+    if (!mgr) {
         lua_pushnil(L);
         return 1;
     }
