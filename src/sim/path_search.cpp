@@ -51,6 +51,12 @@ void erase_queue_ewma(const PathQueue* q) {
     }
 }
 
+u64 row_mask(i32 w, i32 x0, i32 x1) {
+    const i32 lo = std::max(x0 - w * 64, 0);
+    const i32 hi = std::min(x1 - w * 64, 63);
+    return (~u64{0} >> (63 - hi)) & (~u64{0} << lo);
+}
+
 } // namespace
 
 i32 OpenHeap::push(f32 priority, u32 node) {
@@ -877,33 +883,57 @@ void CrossArmyPathSpeculator::reset() {
         s.ran = 0;
     }
     active_indices_.clear();
-    blocker_rect_count_ = 0;
-    blockers_overflowed_ = false;
+    if (blockers_marked_) {
+        std::fill(blocker_bits_.begin(), blocker_bits_.end(), 0);
+        blockers_marked_ = false;
+    }
+    blockers_invalidated_ = false;
     valid_ = false;
 }
 
 void CrossArmyPathSpeculator::note_blocker_rect(f32 min_x, f32 min_z, f32 max_x,
                                                 f32 max_z) noexcept {
-    if (!valid_ || blockers_overflowed_) return;
-    if (!std::isfinite(min_x) || !std::isfinite(min_z) || !std::isfinite(max_x) ||
-        !std::isfinite(max_z) || blocker_rect_count_ >= kMaxBlockerRects) {
-        blockers_overflowed_ = true;
+    if (!valid_ || blockers_invalidated_) {
         return;
     }
-    blocker_rects_[blocker_rect_count_++] = {min_x, min_z, max_x, max_z};
+    if (!std::isfinite(min_x) || !std::isfinite(min_z) || !std::isfinite(max_x) ||
+        !std::isfinite(max_z)) {
+        blockers_invalidated_ = true;
+        return;
+    }
+    const i32 x0 = blocker_square(min_x);
+    const i32 x1 = blocker_square(max_x);
+    for (i32 z = blocker_square(min_z); z <= blocker_square(max_z); ++z) {
+        for (i32 w = x0 / 64; w <= x1 / 64; ++w) {
+            blocker_bits_[static_cast<size_t>(z) * kBlockerRowWords + static_cast<size_t>(w)] |=
+                row_mask(w, x0, x1);
+        }
+    }
+    blockers_marked_ = true;
+}
+
+i32 CrossArmyPathSpeculator::blocker_square(f32 v) noexcept {
+    constexpr f32 kLast = static_cast<f32>(kBlockerSide * kBlockerSquare - 1);
+    return static_cast<i32>(std::clamp(v, 0.0f, kLast)) / kBlockerSquare;
 }
 
 bool CrossArmyPathSpeculator::blocker_bounds_mutated(const OccupancyRect& q) const noexcept {
     if (q.x0 >= q.x1 || q.z0 >= q.z1) return false;
-    if (blockers_overflowed_) return true;
-    const f32 qx0 = static_cast<f32>(q.x0);
-    const f32 qz0 = static_cast<f32>(q.z0);
-    const f32 qx1 = static_cast<f32>(q.x1);
-    const f32 qz1 = static_cast<f32>(q.z1);
-    for (size_t i = 0; i < blocker_rect_count_; ++i) {
-        const BlockerRect& r = blocker_rects_[i];
-        if (!(r.min_x > qx1 || qx0 > r.max_x || r.min_z > qz1 || qz0 > r.max_z)) {
-            return true;
+    if (blockers_invalidated_) {
+        return true;
+    }
+    if (!blockers_marked_) {
+        return false;
+    }
+    const i32 x0 = blocker_square(static_cast<f32>(q.x0));
+    const i32 x1 = blocker_square(static_cast<f32>(q.x1));
+    const i32 z1 = blocker_square(static_cast<f32>(q.z1));
+    for (i32 z = blocker_square(static_cast<f32>(q.z0)); z <= z1; ++z) {
+        for (i32 w = x0 / 64; w <= x1 / 64; ++w) {
+            if ((blocker_bits_[static_cast<size_t>(z) * kBlockerRowWords + static_cast<size_t>(w)] &
+                 row_mask(w, x0, x1)) != 0) {
+                return true;
+            }
         }
     }
     return false;
@@ -958,6 +988,7 @@ void CrossArmyPathSpeculator::speculate(PathTables& tables, const OccupancyGrid&
                 tables.prewarm_caps(*fp, pool);
         }
     }
+    blocker_bits_.resize(static_cast<size_t>(kBlockerSide) * kBlockerRowWords);
     terrain_stamp_ = tables.terrain().stamp();
     occupancy_stamp_ = grid.stamp();
 
