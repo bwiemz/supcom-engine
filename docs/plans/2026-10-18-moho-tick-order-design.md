@@ -534,6 +534,9 @@ after none and `OnLostTarget` only for none after a target, as Moho's `UnitWeapo
 keeps the weapon's slot until its next look, which turns it to the next target unheard or drops it; under hold fire
 that look drops a target the weapon doesn't keep (`CAcquireTargetTask::Execute`).*
 
+*Orders' waits: done — an order that returns n is looked at again n−1 ticks on, as Moho's task thread counts it
+(`kTaskRetryTicks`, `kRefuelPollTicks`, an attack's `backoff_wait`, a sacrifice's: 9 ticks for Moho's 10).*
+
 *Rotator signals: done (2026-12-18) — fix/manip-signals: a rotator signals as Moho's `CRotateManipulator` decides it,
 in radians per tick: a free spin once its speed is its target speed, a goal reached exactly, a spin-down once it
 has slowed to a fifth of its target speed and turned home; a slider as Moho's `CSlideManipulator`, at its goal
