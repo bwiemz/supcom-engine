@@ -425,6 +425,33 @@ TEST_CASE("In a campaign's cinematic the middle button's drag doesn't pan", "[ca
     CHECK_THAT(cam.target_x(), WithinAbs(128.0 - 32.0 * 64.0 / kW, 1e-3));
 }
 
+TEST_CASE("In a campaign's cinematic the screen's edges and the arrow keys don't pan", "[camera]") {
+    const map::Heightmap ground = flat();
+    Camera cam = camera_over(ground);
+    cam.set_zoom(64.0f);
+    cam.set_target(128.0f, 128.0f);
+    CameraInput edge;
+    edge.at_left = true;
+    edge.at_top = true;
+    CameraInput keys;
+    keys.right = true;
+    keys.down = true;
+    edge.nis = true;
+    keys.nis = true;
+    for (const CameraInput& in : {edge, keys}) {
+        cam.apply(in, 0.0);
+        CHECK_THAT(cam.target_x(), WithinAbs(128.0, 1e-4));
+        CHECK_THAT(cam.target_z(), WithinAbs(128.0, 1e-4));
+    }
+    edge.nis = false;
+    cam.apply(edge, 0.0);
+    CHECK(std::abs(cam.target_x() - 128.0f) > 0.05f);
+    const f32 x = cam.target_x();
+    keys.nis = false;
+    cam.apply(keys, 0.0);
+    CHECK(std::abs(cam.target_x() - x) > 0.05f);
+}
+
 TEST_CASE("Space spins the view by the pointer's relative motion, not its position", "[camera]") {
     // Moho pins the pointer from the spin's second motion (mouse scrubbing)
     // and turns by its motion away from the pin, with no bound

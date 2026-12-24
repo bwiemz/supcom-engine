@@ -783,7 +783,8 @@ void Camera::apply(const CameraInput& in, f64 dt) {
         }
     }
 
-    // The screen's edges and the arrow keys pan, a fixed step a frame
+    // The screen's edges and the arrow keys pan, a fixed step a frame; in a
+    // cinematic nothing pans (Moho's CameraImpl::CameraPan)
     f32 px = 0.0f;
     f32 py = 0.0f;
     // (each as its option allows: ui_ScreenEdgeScrollView,
@@ -800,7 +801,9 @@ void Camera::apply(const CameraInput& in, f64 dt) {
         if (in.left) px += pan_speed;
         if (in.right) px -= pan_speed;
     }
-    if (!in.alt && (px != 0.0f || py != 0.0f)) pan(px, py);
+    if (!in.alt && !in.nis && (px != 0.0f || py != 0.0f)) {
+        pan(px, py);
+    }
 
     // The middle button drags the ground (CameraDragger, which pins the
     // pointer from its press), from over the world; letting go turns a
