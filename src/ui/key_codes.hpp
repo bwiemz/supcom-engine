@@ -10,7 +10,7 @@ namespace osc::ui {
 /// A key event's KeyCode as Moho gives it to Lua: wxWidgets' key code
 /// (Moho's MKEY_ values). Printable keys keep their ASCII code, as GLFW's
 /// do; the rest have wx's codes (Escape 27, Return 13, Delete 127, F1 342,
-/// the arrows 316-319). 0 for a key wx has no code for.
+/// the arrows 316-319). A key wx has no code for keeps its Windows code.
 i32 moho_key_code(i32 glfw_key);
 
 /// A key event's RawKeyCode: the Windows virtual-key code (wx's raw code),

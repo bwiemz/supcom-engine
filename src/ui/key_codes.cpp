@@ -14,8 +14,8 @@ i32 moho_key_code(i32 glfw_key) {
     // Windows code (FAF exe 0x0096ABB0). It names the OEM keys by a
     // character each, VK_OEM_1..7 as ; + , - . / ~ [ \ ] ', so the = key is
     // + and the ` key is ~; Alt (VK_MENU) is WXK_MENU, 309; the keypad's
-    // operators are WXK_NUMPAD_*, 391 to 396. Print Screen, the Windows keys
-    // and the Menu key aren't in it: 0.
+    // operators are WXK_NUMPAD_*, 391 to 396. A key it doesn't name and that
+    // types no character keeps its Windows code.
     if (const i32 wx = wx_key_code_of_windows(windows_key_code(glfw_key)); wx != 0) {
         return wx;
     }
@@ -23,8 +23,7 @@ i32 moho_key_code(i32 glfw_key) {
     // printable keys are their (unshifted, upper case) ASCII codes, as wx's
     // are.
     if (glfw_key >= GLFW_KEY_SPACE && glfw_key <= GLFW_KEY_GRAVE_ACCENT) return glfw_key;
-    if (glfw_key == kKeyXButton1 || glfw_key == kKeyXButton2) return glfw_key;
-    return 0;
+    return windows_key_code(glfw_key);
 }
 
 i32 windows_key_code(i32 glfw_key) {
@@ -74,6 +73,8 @@ i32 windows_key_code(i32 glfw_key) {
     case GLFW_KEY_KP_MULTIPLY: return 0x6A;
     case GLFW_KEY_KP_SUBTRACT: return 0x6D;
     case GLFW_KEY_KP_ADD: return 0x6B;
+    case GLFW_KEY_KP_EQUAL:
+        return 0x92; // VK_OEM_NEC_EQUAL
     // A key message names the generic modifier, not its side.
     case GLFW_KEY_LEFT_SHIFT:
     case GLFW_KEY_RIGHT_SHIFT: return 0x10;
