@@ -540,6 +540,26 @@ TEST_CASE("A network game's option gives the right to cheat, not a player's debu
     CHECK_FALSE(game.cheats_option());
 }
 
+TEST_CASE("A network game's console and cheat warnings name the player by their lobby name",
+          "[lobby][lua][cheat]") {
+    MpGuard guard;
+    World w;
+    REQUIRE(w.run(kScenarios));
+    REQUIRE(w.run("host = NewLobby('Hosting Player') host:HostGame()"));
+    REQUIRE(w.until("host.hosted"));
+    REQUIRE(w.run("host:LaunchGame(Config('/maps/two/two_scenario.lua',"
+                  " {{Human = true, OwnerID = '0'}}))"));
+    w.sim.add_army("ARMY_1", "ARMY_1");
+    REQUIRE(osc::lua::mp_attach_session(w.sim));
+    osc::sim::SimCallbackEntry command;
+    command.func_name = osc::sim::kDebugCommandCallback;
+    command.args["Command"] = std::string("NoDamage");
+    const osc::test::LogCapture log;
+    w.sim.schedule_callback(0, command);
+    w.sim.tick();
+    CHECK(log.count("Hosting Player is trying to cheat!") == 1);
+}
+
 TEST_CASE("A network lobby answers its local player's id inside GameLaunched, as Moho's CLobby "
           "does",
           "[lobby][lua]") {

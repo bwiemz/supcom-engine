@@ -75,12 +75,6 @@ f32 parse_float(const std::string& text) {
     return end == text.c_str() ? 0.0f : static_cast<f32>(value);
 }
 
-/// GetCurrentCommandSourceName: who sent the command running now.
-std::string source_name(const SimState& sim) {
-    const u32 source = sim.current_command_source();
-    return source == kEngineSource ? std::string("???") : "source " + std::to_string(source);
-}
-
 /// The arguments from the second on, joined by spaces (SimLog, SimWarn).
 std::string joined_args(const std::vector<std::string>& args) {
     std::string out;
@@ -548,7 +542,7 @@ void execute_debug_command(SimState& sim, lua_State* L, std::string_view text, c
             const SimConCommand* command = find_sim_command(tokens.front());
             if (!command) {
                 spdlog::info("Unknown sim command '{}' [invoked by {}]", tokens.front(),
-                             source_name(sim));
+                             sim.current_command_source_name());
             } else {
                 const bool cheat = !command->allow_without_cheats;
                 // One that needs cheats, without them, ends the whole line.
@@ -556,7 +550,8 @@ void execute_debug_command(SimState& sim, lua_State* L, std::string_view text, c
                     return;
                 }
                 if (cheat) {
-                    spdlog::info("{}: {}", source_name(sim), unparse_sim_command(tokens));
+                    spdlog::info("{}: {}", sim.current_command_source_name(),
+                                 unparse_sim_command(tokens));
                 }
                 SimConContext ctx{sim, L, tokens, at, focus_army, units};
                 const int top = L ? lua_gettop(L) : 0;

@@ -554,9 +554,14 @@ Result<void> SessionManager::start_session(LuaState& state,
                 sim.set_command_source(static_cast<i32>(i), static_cast<u32>(source), true);
     } else {
         u32 next_source = 0;
-        for (size_t i = 0; i < army_limit; i++)
-            if (is_human_army(static_cast<int>(i), armies[i]))
+        for (size_t i = 0; i < army_limit; i++) {
+            if (is_human_army(static_cast<int>(i), armies[i])) {
+                if (const auto* brain = sim.get_army(static_cast<i32>(i))) {
+                    sim.set_command_source_name(next_source, brain->nickname());
+                }
                 sim.set_command_source(static_cast<i32>(i), next_source++, true);
+            }
+        }
     }
 
     // Step 5: Call BeginSession()

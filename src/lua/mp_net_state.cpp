@@ -244,6 +244,9 @@ bool mp_attach_session(osc::sim::SimState& sim) {
             s.army_sources[static_cast<size_t>(s.source_armies[source])] = static_cast<i32>(source);
     }
     if (sim.beat_count() == 0) remember_players(sim, s.clients);
+    for (u32 source = 0; source < s.clients.size(); ++source) {
+        sim.set_command_source_name(source, s.clients[source].name);
+    }
     // Each client's messages are its own source's (a resume may have reordered them)
     if (s.lobby_game) {
         std::map<u32, u32> sources;

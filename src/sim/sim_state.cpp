@@ -3197,11 +3197,16 @@ void SimState::set_debug_selection(std::vector<EntityId> ids) {
     debug_selection_ = std::move(ids);
 }
 
+std::string SimState::current_command_source_name() const {
+    const auto it = command_source_names_.find(current_command_source_);
+    return it == command_source_names_.end() ? "???" : it->second;
+}
+
 bool SimState::cheats_enabled() {
-    // As Moho's, which names the source's player ("???" without one)
     if (!cheats_enabled_) {
-        if (current_command_source_ == kEngineSource) spdlog::warn("??? is trying to cheat!");
-        else spdlog::warn("source {} is trying to cheat!", current_command_source_);
+        spdlog::warn("{} is trying to cheat!", current_command_source_name());
+    } else if (report_cheats()) {
+        spdlog::warn("{} is cheating!", current_command_source_name());
     }
     return cheats_enabled_;
 }

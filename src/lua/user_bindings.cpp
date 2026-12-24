@@ -3560,6 +3560,9 @@ void register_session_console_commands(ui::Console& console) {
             send_sim_command(L, line);
         });
     }
+    ui::add_bool_var(
+        console, "sim_ReportCheats", [](lua_State*) { return sim::SimState::report_cheats(); },
+        [](lua_State*, bool on) { sim::SimState::set_report_cheats(on); });
     console.add("CreateUnit", create_unit_command);
     console.add("PopupCreateUnitMenu", popup_create_unit_menu);
     console.add("TeleportSelectedUnits", teleport_selected_units);
