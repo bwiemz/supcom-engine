@@ -212,7 +212,7 @@ TEST_CASE("GetRolloverInfo tells only a blip's army, and a seen one's blueprint 
     )"));
 }
 
-TEST_CASE("GetRolloverInfo reports banked production and reclaim after a stall",
+TEST_CASE("GetRolloverInfo reports banked production without reclaim after a stall",
           "[ui][economy][banked]") {
     KillWorld w;
     osc::lua::register_user_bindings(w.state);
@@ -239,8 +239,8 @@ TEST_CASE("GetRolloverInfo reports banked production and reclaim after a stall",
     economy.production_mass = 100.0;
     economy.production_energy = 200.0;
     input.set_selected({producer->entity_id()});
-    CHECK(w.check("local e = GetRolloverInfo() assert(e.massProduced == 3, e.massProduced)"
-                  " assert(e.energyProduced == 11, e.energyProduced)"));
+    CHECK(w.check("local e = GetRolloverInfo() assert(e.massProduced == 1, e.massProduced)"
+                  " assert(e.energyProduced == 5, e.energyProduced)"));
 }
 
 TEST_CASE("GetRolloverInfo reports whole units a second, as Moho's does", "[ui][economy]") {

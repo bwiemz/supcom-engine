@@ -431,7 +431,7 @@ TEST_CASE("A factory's GetCommandQueue is its rally orders, not its builds", "[u
     CHECK(std::string(lua_tostring(w.ui.raw(), -1)) == "1 Move 40 60");
 }
 
-TEST_CASE("GetEconData reports the production and reclaim banked this tick",
+TEST_CASE("GetEconData reports the production banked this tick, without its reclaim",
           "[userunit][economy][banked]") {
     const bool natural = GENERATE(false, true);
     const double grant = GENERATE(0.0, 0.25, 0.5, 1.0);
@@ -466,15 +466,15 @@ TEST_CASE("GetEconData reports the production and reclaim banked this tick",
     osc::sim::capture_world(w.sim, snapshot);
     const auto* record = snapshot.find(w.id);
     REQUIRE(record);
-    CHECK(record->mass_produced == mass);
-    CHECK(record->energy_produced == energy);
+    CHECK(record->mass_produced == mass - 5);
+    CHECK(record->energy_produced == energy - 20);
 
     auto result =
         w.ui.do_string("local e = units[1]:GetEconData(); return e.massProduced, e.energyProduced");
     INFO((result.ok() ? std::string() : result.error().message));
     REQUIRE(result.ok());
-    CHECK(lua_tonumber(w.ui.raw(), -2) == mass);
-    CHECK(lua_tonumber(w.ui.raw(), -1) == energy);
+    CHECK(lua_tonumber(w.ui.raw(), -2) == mass - 5);
+    CHECK(lua_tonumber(w.ui.raw(), -1) == energy - 20);
 
     osc::lua::register_moho_bindings(w.sim_lua, w.sim);
     osc::lua::push_units_for_ui(w.sim_lua.raw(), {w.id});

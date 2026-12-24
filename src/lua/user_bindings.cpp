@@ -2574,9 +2574,9 @@ static int l_GetRolloverInfo(lua_State* L) {
         return floats ? static_cast<lua_Number>(static_cast<f32>(v))
                       : static_cast<lua_Number>(static_cast<int>(v));
     };
-    set_num("massProduced", rate(econ.mass_produced()));
+    set_num("massProduced", rate(econ.produced_mass));
     set_num("massConsumed", rate(econ.mass_consumed()));
-    set_num("energyProduced", rate(econ.energy_produced()));
+    set_num("energyProduced", rate(econ.produced_energy));
     set_num("energyConsumed", rate(econ.energy_consumed()));
     set_num("massRequested", rate(econ.mass_requested()));
     set_num("energyRequested", rate(econ.energy_requested()));
