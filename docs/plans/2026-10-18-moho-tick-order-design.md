@@ -561,3 +561,6 @@ army pools what its requests are short of in floats; `GetEconData` reports what 
 `CalcMoveBallistic`: at the speed it was carried, its orders running, its step the fall's alone. Its landing kills it where
 its footprint doesn't fit, off the playable area, or past 48 degrees or so from upright. Still not Moho's: a carried unit
 keeps its own layer, where `MotionTick` gives it its carrier's.*
+
+*Terrain type and lava damage: closed (2026-12-24). A unit told of the terrain under it (`OnTerrainTypeChange`) was done with
+the surface update; faf-re has no damage from lava in the engine: what a terrain type does to a unit is its script's.*
