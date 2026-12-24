@@ -2307,9 +2307,10 @@ static std::vector<sim::Entity*> focus_army_units(lua_State* L, Pred pred) {
     if (lua_isnumber(L, -1)) focus = static_cast<int>(lua_tonumber(L, -1));
     lua_pop(L, 1);
     if (focus < 0) return out;
-    sim->entity_registry().for_each_unit([&](sim::Entity& e) {
-        if (!e.is_unit() || e.destroyed() || e.army() != focus) return;
-        if (pred(static_cast<sim::Unit&>(e))) out.push_back(&e);
+    sim->entity_registry().for_each_army_unit(focus, [&](sim::Unit& u) {
+        if (!u.destroyed() && pred(u)) {
+            out.push_back(&u);
+        }
     });
     std::sort(out.begin(), out.end(), [](const sim::Entity* a, const sim::Entity* b) {
         return a->entity_id() < b->entity_id();
@@ -2395,36 +2396,46 @@ static std::vector<sim::Entity*> idle_focus_army_units(lua_State* L, Pred pred) 
 /// observer has none): retail's gamemain and avatars.lua test for nil, as for
 /// GetIdleEngineers.
 static int l_GetArmyAvatars(lua_State* L) {
-    push_ui_unit_array(
-        L, focus_army_units(L, [](const sim::Unit& u) { return u.has_category("COMMAND"); }), true);
+    push_ui_unit_array(L,
+                       focus_army_units(L,
+                                        [](const sim::Unit& u) {
+                                            static const sim::CategoryName kCommand{"COMMAND"};
+                                            return u.has_category(kCommand);
+                                        }),
+                       true);
     return 1;
 }
 
 /// GetIdleEngineers() -> the focus army's idle engineers, as Moho's UserUnit
 /// counts them, or nil if there are none.
 static int l_GetIdleEngineers(lua_State* L) {
-    push_ui_unit_array(L,
-                       idle_focus_army_units(L,
-                                             [](const sim::Unit& u) {
-                                                 return u.has_category("ENGINEER") &&
-                                                        !u.has_category("COMMAND") &&
-                                                        !u.has_category("SCOUT") &&
-                                                        !u.has_category("UNTARGETABLE");
-                                             }),
-                       true);
+    push_ui_unit_array(
+        L,
+        idle_focus_army_units(L,
+                              [](const sim::Unit& u) {
+                                  static const sim::CategoryName kEngineer{"ENGINEER"};
+                                  static const sim::CategoryName kCommand{"COMMAND"};
+                                  static const sim::CategoryName kScout{"SCOUT"};
+                                  static const sim::CategoryName kUntargetable{"UNTARGETABLE"};
+                                  return u.has_category(kEngineer) && !u.has_category(kCommand) &&
+                                         !u.has_category(kScout) && !u.has_category(kUntargetable);
+                              }),
+        true);
     return 1;
 }
 
 /// GetIdleFactories() -> the focus army's idle factories, as Moho's UserUnit
 /// counts them, or nil.
 static int l_GetIdleFactories(lua_State* L) {
-    push_ui_unit_array(L,
-                       idle_focus_army_units(L,
-                                             [](const sim::Unit& u) {
-                                                 return u.has_category("FACTORY") &&
-                                                        u.has_category("STRUCTURE");
-                                             }),
-                       true);
+    push_ui_unit_array(
+        L,
+        idle_focus_army_units(L,
+                              [](const sim::Unit& u) {
+                                  static const sim::CategoryName kFactory{"FACTORY"};
+                                  static const sim::CategoryName kStructure{"STRUCTURE"};
+                                  return u.has_category(kFactory) && u.has_category(kStructure);
+                              }),
+        true);
     return 1;
 }
 

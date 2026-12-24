@@ -1597,3 +1597,37 @@ TEST_CASE("OnFocusArmyUnitDamaged hears the focus army's units whose health fell
     osc::lua::notify_focus_army_damage(w.ui.raw(), next.sim);
     CHECK(ui_text(w, "return heard").empty());
 }
+
+TEST_CASE("The UI's army queries give the focus army's units in id order", "[userunit]") {
+    UiWorld w;
+    osc::ui::UIControlRegistry registry;
+    osc::lua::register_ui_bindings(w.ui, registry);
+    set_ui_focus(w, 1);
+    const auto ids = [&](const char* query) {
+        return ui_text(w, std::string("local out = '' for _, u in ipairs(") + query +
+                              "() or {}) do out = out .. u.EntityId .. ' ' end return out");
+    };
+    const auto engineer = {"ENGINEER"};
+    const auto factory = {"FACTORY", "STRUCTURE"};
+    osc::sim::Unit& com = army_unit(w, 1, {"COMMAND", "ENGINEER"});
+    osc::sim::Unit& e1 = army_unit(w, 1, engineer);
+    osc::sim::Unit& e2 = army_unit(w, 0, engineer, 1);
+    osc::sim::Unit& f1 = army_unit(w, 1, factory);
+    osc::sim::Unit& f2 = army_unit(w, 0, factory, 1);
+    osc::sim::Unit& com2 = army_unit(w, 0, {"COMMAND"}, 1);
+    army_unit(w, 1, engineer, 2);
+    army_unit(w, 2, factory);
+    army_unit(w, 2, {"COMMAND"});
+    CHECK(ids("GetArmyAvatars") == ids_of({&com2, &com}));
+    CHECK(ids("GetIdleEngineers") == ids_of({&e2, &e1}));
+    CHECK(ids("GetIdleFactories") == ids_of({&f2, &f1}));
+
+    osc::sim::UnitCommand move;
+    move.type = osc::sim::CommandType::Move;
+    move.target_pos = {20.0f, 0.0f, 20.0f};
+    w.sim.schedule_command(1, {e2.entity_id(), f1.entity_id()}, move, true);
+    CHECK(ids("GetIdleEngineers") == ids_of({&e1}));
+    CHECK(ids("GetIdleFactories") == ids_of({&f2}));
+    w.sim.entity_registry().destroy(com2);
+    CHECK(ids("GetArmyAvatars") == ids_of({&com}));
+}
