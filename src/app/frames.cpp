@@ -480,6 +480,12 @@ void note_game_over_if_ended(osc::sim::SimState* sim, osc::GameStateManager& mgr
     osc::core::call_note_game_over(uiL);
 }
 
+void watch_replay(const osc::sim::ReplayPlayback& playback, osc::sim::SimState& sim,
+                  lua_State* uiL) {
+    playback.start(sim);
+    osc::lua::set_focus_army(sim.lua_state(), uiL, -1);
+}
+
 /// The world is loaded, as Moho's WLD_DoInitializing hands over: the UI
 /// starts again on cleared root frames (UI_StartGameUI), the sim's first
 /// sync reaches the UI (its OnSync: a campaign's Sync.CampaignMode, set as

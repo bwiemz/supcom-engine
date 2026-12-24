@@ -8,6 +8,7 @@
 #include <fmt/format.h>
 
 #include "app/app_internal.hpp"
+#include "app/support.hpp"
 #include "core/game_state.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
@@ -473,6 +474,25 @@ TEST_CASE("SessionGetLocalCommandSource is 0 in a replay, whose viewer commands 
     osc::sim::ReplayPlayback(history).resume(loaded.sim);
     REQUIRE(loaded.sim.playback());
     CHECK(loaded.error_of("assert(SessionGetLocalCommandSource() == 1)").empty());
+}
+
+TEST_CASE("A replay's viewer is an observer to the sim's scripts, whichever thread runs the ticks",
+          "[session][sync]") {
+    ArmyWorld w;
+    const char* const note_focus = "Sync.Focus = GetFocusArmy()";
+    osc::app::watch_replay(osc::sim::ReplayPlayback(osc::sim::Replay{}), w.sim, w.ui.raw());
+    CHECK(w.sim.playback());
+    SECTION("ticks on the main thread") {
+        CHECK(ArmyWorld::run(w.sim_lua, note_focus).empty());
+        w.sync.queue(w.sim_lua.raw(), w.ui.raw());
+    }
+    SECTION("ticks on the sim's thread") {
+        w.tick_on_thread(note_focus);
+        w.collect();
+    }
+    w.deliver();
+    CHECK(ArmyWorld::run(w.ui, "assert(Sync.Focus == -1 and GetFocusArmy() == -1, Sync.Focus)")
+              .empty());
 }
 
 TEST_CASE("GetArmiesTable's focusArmy is 1-based, and -1 for an observer", "[session]") {
