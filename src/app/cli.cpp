@@ -71,6 +71,7 @@ constexpr std::string_view kFlagOptions[] = {
     "--help", "--version", "--print-install", "--collect-logs", "--check-mods", "--list-mods",
     "--json", "--simulate-crash", "--ai-skirmish", "--civilians", "--auto-lobby", "--auto-skirmish",
     "--builder-debug", "--campaign-flow-test", "--dump-threads", "--golden-update",
+    "--game-clock-flow-test",
     "--gpgnet-scripted", "--gpu-passes", "--grid-pathing", "--instrument", "--lan-game-host",
     "--legacy-hud", "--load-by-replay", "--load-flow-test", "--loading-screen-test",
     "--mods-flow-lobby", "--mods-flow-test", "--moho-random", "--no-decals", "--no-fog",
@@ -199,6 +200,7 @@ Captures and scripted windows (offscreen, silent, on a fixed clock):
   --mods-flow-lobby             With --mods-flow-test: through retail's lobby, picking Resource Rich
   --self-destruct-flow-test     A skirmish whose player, on ARMY_2, self-destructs their commander
   --restart-flow-test           A skirmish restarted from its game menu
+  --game-clock-flow-test        The UI's game time each frame of a skirmish paused and stepped, or of a --watch replay
   --loading-screen-test         A skirmish, then its saved game, each drawing its loading movie
   --campaign-flow-test          The campaign through retail's screens, to X1CA_002's briefing
   --tutorial-flow-test          The tutorial from operation select, through its first missions
@@ -543,6 +545,7 @@ std::optional<Options> parse_options(int argc, char* argv[], const TestRequest& 
     o.self_destruct_flow_test = parse_flag(argc, argv, "--self-destruct-flow-test");
     // --restart-flow-test: a skirmish restarted from its game menu (#811).
     o.restart_flow_test = parse_flag(argc, argv, "--restart-flow-test");
+    o.game_clock_flow_test = parse_flag(argc, argv, "--game-clock-flow-test");
     // --loading-screen-test: a skirmish's load and its saved game's draw the
     // loading screen as they load.
     o.loading_screen_test = parse_flag(argc, argv, "--loading-screen-test");
@@ -623,8 +626,9 @@ std::optional<Options> parse_options(int argc, char* argv[], const TestRequest& 
     o.gpgnet_scripted = !o.gpgnet_endpoint.empty() && parse_flag(argc, argv, "--gpgnet-scripted");
     o.scripted_window = request.windowed || o.replay_flow_test || o.load_flow_test ||
                         o.mods_flow_test || o.self_destruct_flow_test || o.restart_flow_test ||
-                        o.campaign_flow_test || o.loading_screen_test || !o.clicks.empty() ||
-                        !o.mouse.empty() || o.lan_game_test() || o.gpgnet_scripted;
+                        o.game_clock_flow_test || o.campaign_flow_test || o.loading_screen_test ||
+                        !o.clicks.empty() || !o.mouse.empty() || o.lan_game_test() ||
+                        o.gpgnet_scripted;
     o.no_fog = parse_flag(argc, argv, "--no-fog");
     o.legacy_hud = parse_flag(argc, argv, "--legacy-hud");
     o.no_decals = parse_flag(argc, argv, "--no-decals");
@@ -762,8 +766,8 @@ const char* test_mode_flag(int argc, char* argv[]) {
                           arg != "--replay-flow-test" && arg != "--load-flow-test" &&
                           arg != "--mods-flow-test" && arg != "--self-destruct-flow-test" &&
                           arg != "--restart-flow-test" && arg != "--campaign-flow-test" &&
-                          arg != "--tutorial-flow-test" && arg != "--outro-flow-test" &&
-                          arg != "--loading-screen-test";
+                          arg != "--game-clock-flow-test" && arg != "--tutorial-flow-test" &&
+                          arg != "--outro-flow-test" && arg != "--loading-screen-test";
         if (test || arg == "--render-dump" || arg == "--mp-host" || arg == "--mp-join")
             return argv[i];
     }

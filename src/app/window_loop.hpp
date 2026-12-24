@@ -14,6 +14,7 @@
 #include "app/mods_flow_test.hpp"
 #include "app/self_destruct_flow_test.hpp"
 #include "app/restart_flow_test.hpp"
+#include "app/game_clock_flow_test.hpp"
 #include "app/render_bench.hpp"
 #include "app/scripted_mouse.hpp"
 #include "app/sim_thread.hpp"
@@ -109,6 +110,9 @@ private:
     /// This frame's ticks, as advance_sim decides them, started on the sim
     /// thread: the frame draws while they run.
     void start_sim(double dt);
+    void note_tick_part(bool beats);
+    /// Moho's SessionFrame with no beats coming: the clock runs on to the next tick.
+    void run_on_held_clock(double dt);
     /// No tick running: the one in flight waited for and published (before
     /// a game is left, replaced or the window closes).
     void quiesce_sim();
@@ -413,6 +417,7 @@ private:
     std::optional<osc::app::ModsFlowTest> mods_flow;
     std::optional<osc::app::SelfDestructFlowTest> self_destruct_flow;
     std::optional<osc::app::RestartFlowTest> restart_flow;   ///< (#811)
+    std::optional<osc::app::GameClockFlowTest> game_clock_flow;
     std::optional<osc::app::CampaignFlowTest> campaign_flow; ///< (M209b)
     std::optional<osc::app::LoadingScreenTest> loading_screen;
     std::optional<osc::app::UiClicks> ui_clicks;

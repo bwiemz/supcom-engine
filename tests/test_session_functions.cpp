@@ -5,10 +5,12 @@
 // show.
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
 #include <fmt/format.h>
 
 #include "app/app_internal.hpp"
 #include "app/support.hpp"
+#include "core/fixed_step.hpp"
 #include "core/game_state.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
@@ -192,6 +194,101 @@ TEST_CASE("GetGameTime and FormatTime give Moho's hours, minutes and seconds", "
                    fmt::format("assert(FormatTime({0}) == '{1}', FormatTime({0}))", seconds, text))
                   .empty());
     }
+}
+
+TEST_CASE("The user side's game time runs on between ticks, as Moho's", "[session][time]") {
+    UserState s;
+    lua_State* L = s.lua.raw();
+    const auto seconds = [&](const char* function) {
+        lua_getglobal(L, function);
+        REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+        const double answer = lua_tonumber(L, -1);
+        lua_pop(L, 1);
+        return answer;
+    };
+    const auto check_time = [&](double expected) {
+        CHECK_THAT(seconds("GameTime"), Catch::Matchers::WithinAbs(expected, 1e-5));
+        CHECK_THAT(seconds("GetGameTimeSeconds"), Catch::Matchers::WithinAbs(expected, 1e-5));
+        CHECK(seconds("GameTick") == s.sim.tick_count());
+    };
+    for (int i = 0; i < 9; ++i) {
+        s.sim.tick();
+    }
+    check_time(0.9);
+    s.mgr.note_tick_part(9, 0.25, true);
+    check_time(0.925);
+    s.mgr.note_tick_part(9, 0.75, false);
+    check_time(0.975);
+
+    s.sim.tick();
+    check_time(1.0);
+    s.mgr.note_tick_part(10, 0.05, true);
+    check_time(1.005);
+
+    s.mgr.note_tick_part(10, 3.0, false);
+    check_time(1.1);
+    s.mgr.note_tick_part(10, 0.2, false);
+    check_time(1.1);
+
+    s.mgr.transition_to(osc::GameState::SCORE, nullptr);
+    s.mgr.transition_to(osc::GameState::GAME, nullptr);
+    check_time(1.0);
+
+    for (int i = 10; i < 19; ++i) {
+        s.sim.tick();
+    }
+    s.mgr.note_tick_part(19, 0.5, true);
+    CHECK(s.error_of("assert(GetGameTime() == '00:00:01', GetGameTime())").empty());
+    s.mgr.note_tick_part(19, 0.1, true);
+    CHECK(s.error_of("assert(GetGameTime() == '00:00:02', GetGameTime())").empty());
+}
+
+TEST_CASE("Frame by frame the user side's game time follows the loop's clock and never goes back",
+          "[session][time]") {
+    UserState s;
+    constexpr double kStep = osc::sim::SimState::SECONDS_PER_TICK;
+    constexpr double kFrame = 1.0 / 60.0;
+    const auto now = [&s] {
+        lua_State* L = s.lua.raw();
+        lua_getglobal(L, "GetGameTimeSeconds");
+        REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+        const double answer = lua_tonumber(L, -1);
+        lua_pop(L, 1);
+        return answer;
+    };
+    double accumulator = 0.0;
+    double last = 0.0;
+    bool one_tick = false;
+    const auto check_forward = [&] {
+        const double time = now();
+        CHECK(time >= last);
+        CHECK(time >= static_cast<float>(s.sim.tick_count() * kStep));
+        CHECK(time <= static_cast<float>((s.sim.tick_count() + 1) * kStep));
+        last = time;
+    };
+    for (int frame = 1; frame <= 60; ++frame) {
+        const int ticks = osc::session_ticks(accumulator, one_tick, kFrame, kStep, 8);
+        check_forward();
+        for (int i = 0; i < ticks; ++i) {
+            s.sim.tick();
+            check_forward();
+        }
+        s.mgr.note_tick_part(s.sim.tick_count(), accumulator / kStep, ticks > 0);
+        check_forward();
+        CHECK_THAT(last, Catch::Matchers::WithinAbs(frame * kFrame, 1e-5));
+    }
+
+    const osc::u32 held = s.sim.tick_count();
+    for (int frame = 0; frame < 30; ++frame) {
+        const int beats = osc::session_ticks(accumulator, one_tick, kFrame, kStep, 8);
+        s.mgr.note_tick_part(held, accumulator / kStep, beats > 0);
+        check_forward();
+    }
+    CHECK_THAT(last, Catch::Matchers::WithinAbs((held + 1) * kStep, 1e-5));
+    s.sim.tick();
+    check_forward();
+    s.mgr.note_tick_part(held + 1, accumulator / kStep, true);
+    check_forward();
 }
 
 namespace {
