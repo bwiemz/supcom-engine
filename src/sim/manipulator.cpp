@@ -949,6 +949,16 @@ Quaternion composite_turn(const Unit& unit, const PoseLocals* pose, i32 bone) {
         .rotation;
 }
 
+/// CBuilderArmManipulator's direction to its target, the lanes summed z, x, y.
+Vector3 builder_arm_direction(const Vector3& v) {
+    const f32 length = std::sqrt((v.z * v.z + v.x * v.x) + v.y * v.y);
+    if (!(length > 0.0f)) {
+        return {};
+    }
+    const f32 inv = 1.0f / length;
+    return {v.x * inv, v.y * inv, v.z * inv};
+}
+
 Vector3 turned_back(const Quaternion& turn, const Vector3& dir) {
     return mult_quad_vec({-turn.x, -turn.y, -turn.z, turn.w}, dir);
 }
@@ -1080,7 +1090,7 @@ Vector3 AimManipulator::aim_direction(const Unit& unit) const {
         const Vector3 v = unit.step_velocity();
         from = {from.x + v.x, from.y + v.y, from.z + v.z};
     }
-    return unit_vector(sub(target_, from));
+    return builder_arm_direction(sub(target_, from));
 }
 
 void AimManipulator::note_pose() {
@@ -1108,7 +1118,7 @@ void AimManipulator::track_build_aim(PoseLocals& pose) {
         return;
     }
     if (has_target_) {
-        on_target_ = track(unit_vector(sub(target_, aim_from_)), false, &pose, 1.0f);
+        on_target_ = track(builder_arm_direction(sub(target_, aim_from_)), false, &pose, 1.0f);
     } else {
         track({0.0f, 0.0f, 1.0f}, true, &pose, 0.25f);
     }
