@@ -147,16 +147,6 @@ inline Vector3 vec3_scaled(const Vector3& v, f32 s) {
     return {v.x * s, v.y * s, v.z * s};
 }
 
-/// Moho's NormalizeVectorInto: zero unless the length is above zero.
-inline Vector3 unit_vector(const Vector3& v) {
-    const f32 length = std::sqrt((v.z * v.z + v.x * v.x) + v.y * v.y);
-    if (!(length > 0.0f)) {
-        return {};
-    }
-    const f32 inv = 1.0f / length;
-    return {v.x * inv, v.y * inv, v.z * inv};
-}
-
 /// Moho's InvalidAimVector.
 inline constexpr Vector3 kNoDirection{std::numeric_limits<f32>::quiet_NaN(),
                                       std::numeric_limits<f32>::quiet_NaN(),

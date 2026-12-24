@@ -540,6 +540,103 @@ TEST_CASE("a shot leaves along its muzzle unless its weapon fires along its solu
     CHECK(down->velocity.x == Approx(0.0f).margin(1e-4));
 }
 
+TEST_CASE("a shot leaves turned and sped as Moho's CreateProjectile makes it, bit for bit",
+          "[collision]") {
+    constexpr f32 kDegToRad = 3.14159265358979f / 180.0f;
+    EntityRegistry reg;
+    auto& owner = static_cast<Unit&>(*reg.find(add_unit(reg, {0, 0, 0}, box(1, 1, 1))));
+    for (const bool solution : {false, true}) {
+        for (const f32 randomness : {0.0f, 2.0f}) {
+            for (int i = 0; i < 32; ++i) {
+                INFO("solution " << solution << ", randomness " << randomness << ", shot " << i);
+                const f32 a = 0.41f * static_cast<f32>(i);
+                const f32 rise = 0.2f - 0.013f * static_cast<f32>(i);
+                const Vector3 aim{std::sin(a) * 1.7f, rise, std::cos(a) * 1.3f};
+                const Quaternion muzzle = osc::sim::coords_orient_moho({aim.z, aim.x, aim.y});
+                osc::sim::Weapon w;
+                w.muzzle_velocity = 30;
+                w.max_range = 24;
+                w.use_firing_solution = solution;
+                w.firing_randomness = randomness;
+                w.aiming_at = aim;
+                osc::sim::SimRandom draws = reg.sim_random();
+                const Projectile* shot =
+                    w.launch(owner, {0, 0, 0}, nullptr, reg, nullptr, false, muzzle);
+                REQUIRE(shot);
+                Quaternion want = muzzle;
+                if (solution) {
+                    want = osc::sim::coords_orient_moho(osc::sim::normalized_moho(aim));
+                }
+                if (randomness > 0.0f) {
+                    const f32 pitch = draws.gaussian() * randomness * kDegToRad;
+                    const f32 heading = draws.gaussian() * randomness * kDegToRad;
+                    const Quaternion jitter = osc::sim::euler_to_quat(heading, pitch, 0.0f);
+                    want = osc::sim::quat_multiply_moho(want, jitter);
+                }
+                Vector3 velocity = osc::sim::forward_moho(want);
+                osc::sim::wm3_normalize(velocity);
+                const Quaternion q = shot->pending_orientation();
+                CHECK(bits(q.x) == bits(want.x));
+                CHECK(bits(q.y) == bits(want.y));
+                CHECK(bits(q.z) == bits(want.z));
+                CHECK(bits(q.w) == bits(want.w));
+                CHECK(bits(shot->velocity.x) == bits(velocity.x * 30.0f));
+                CHECK(bits(shot->velocity.y) == bits(velocity.y * 30.0f));
+                CHECK(bits(shot->velocity.z) == bits(velocity.z * 30.0f));
+            }
+        }
+    }
+}
+
+TEST_CASE("a weapon aims a shot that doesn't fall along NormalizeVectorInto's direction",
+          "[collision]") {
+    EntityRegistry reg;
+    const auto& owner = static_cast<const Unit&>(*reg.find(add_unit(reg, {0, 0, 0}, box(1, 1, 1))));
+    const Vector3 muzzle{0.3f, 1.1f, -0.2f};
+    for (int i = 0; i < 32; ++i) {
+        INFO("target " << i);
+        const f32 a = 0.37f * static_cast<f32>(i);
+        const Vector3 at{std::sin(a) * 17.0f, 0.4f * static_cast<f32>(i % 5), std::cos(a) * 23.0f};
+        osc::sim::Weapon w;
+        w.muzzle_velocity = 30;
+        w.max_range = 40;
+        w.set_target_ground(at);
+        const Vector3 way = w.aim_direction(owner, nullptr, muzzle, {0, 0, 1});
+        const Vector3 want =
+            osc::sim::normalized_moho({at.x - muzzle.x, at.y - muzzle.y, at.z - muzzle.z});
+        CHECK(bits(way.x) == bits(want.x));
+        CHECK(bits(way.y) == bits(want.y));
+        CHECK(bits(way.z) == bits(want.z));
+    }
+}
+
+TEST_CASE("a shot that turns to its velocity faces as the original game's after its first tick",
+          "[collision]") {
+    // Retail 3599, replay 0908062208_Kazam: the Seraphim commander's Chronotron shot, beat 15.
+    const auto f = [](u32 b) { return std::bit_cast<f32>(b); };
+    osc::lua::LuaState lua;
+    REQUIRE(lua.do_string("__blueprints = {['/chronotron'] = {Physics = {InitialSpeed = 14.6,"
+                          " RotationalVelocity = 900, TurnRate = 360, VelocityAlign = true}}}")
+                .ok());
+    EntityRegistry reg;
+    auto& owner = static_cast<Unit&>(*reg.find(add_unit(reg, {0, 0, 0}, box(1, 1, 1))));
+    osc::sim::Weapon w;
+    w.muzzle_velocity = 35;
+    w.max_range = 22;
+    w.use_firing_solution = true;
+    w.aiming_at = {f(0xbf376186), f(0xbe2094f5), f(0x3f2e0e8b)};
+    w.projectile_bp_id = "/chronotron";
+    Projectile* shot = w.launch(owner, {0, 0, 0}, nullptr, reg, lua.raw(), false, Quaternion{});
+    REQUIRE(shot);
+    shot->angular_velocity = {0, 0, 900.0f * 0.017453292f};
+    fly(reg, *shot);
+    const Quaternion q = shot->pending_orientation();
+    CHECK(bits(q.w) == 0x3f1f9a34u);
+    CHECK(bits(q.x) == 0xbe63d81fu);
+    CHECK(bits(q.y) == 0xbeaad294u);
+    CHECK(bits(q.z) == 0x3f2bd2e8u);
+}
+
 TEST_CASE("firing randomness turns a shot by a normal heading and pitch, in degrees",
           "[collision]") {
     // Moho's CreateProjectile: heading and pitch each N(0, FiringRandomness)
@@ -737,7 +834,7 @@ TEST_CASE("A shot leaves as its muzzle bone is turned, its roll about its axis i
             const f32 pitch = draws.gaussian() * randomness * kDegToRad;
             const f32 heading = draws.gaussian() * randomness * kDegToRad;
             expected =
-                osc::sim::quat_multiply(expected, osc::sim::euler_to_quat(heading, pitch, 0));
+                osc::sim::quat_multiply_moho(expected, osc::sim::euler_to_quat(heading, pitch, 0));
         }
         check_facing(*shot, expected, 1e-7);
         check_direction(*shot, osc::sim::forward_moho(expected));

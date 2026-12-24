@@ -1277,6 +1277,7 @@ Projectile::apply_physics_template(const ProjectilePhysicsTemplate& tmpl, SimRan
     BlueprintPhysics found;
     velocity_align = true;
     if (!tmpl.has_physics) return found;
+    found.has_physics = true;
 
     using P = ProjectilePhysicsTemplate;
     const u32 p = tmpl.present;
