@@ -99,6 +99,7 @@ add_executable(osc_tests
     test_collision.cpp
     test_collision_cells.cpp
     test_damage.cpp
+    test_shield_index.cpp
     test_coords_tilt.cpp
     test_flight.cpp
     test_formation.cpp

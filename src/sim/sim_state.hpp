@@ -18,6 +18,7 @@
 #include "sim/prepare_move.hpp"
 #include "sim/replay.hpp"
 #include "sim/resource_deposit.hpp"
+#include "sim/shield_index.hpp"
 #include "sim/sim_console.hpp"
 #include "sim/thread_manager.hpp"
 #include "sim/unit_blocking.hpp"
@@ -483,9 +484,9 @@ public:
     void on_entity_coords_advanced(Entity& entity);
     void mark_raised_platforms_grid_dirty() { raised_platforms_grid_dirty_ = true; }
 
-    /// Compact list of live Shield entities sorted in ascending EntityId order (S7).
-    /// Rebuilt lazily only when shields register, unregister, or load.
-    const std::vector<Entity*>& shield_entities() const;
+    /// The live shields, kept as they come, move and go; rebuilt after a load.
+    const ShieldIndex& shields() const;
+    const std::vector<Entity*>& shield_entities() const { return shields().all(); }
 
     /// Diagnostic parity switches: force speculative parallel passes onto serial execution.
     void set_force_serial_weapons(bool on) { force_serial_weapons_ = on; }
@@ -1618,9 +1619,8 @@ private:
     u64 platform_world_epoch_ = 1;
     u64 terrain_epoch_ = 1;
 
-    // S7: compact live shield index (ascending EntityId order, lazy rebuild).
-    mutable std::vector<Entity*> shield_entities_;
-    mutable bool shield_entities_dirty_ = true;
+    mutable ShieldIndex shields_;
+    mutable bool shields_dirty_ = true;
 
     // S2a: spatial bitset acceleration for raised-platform structures (32u cells).
     struct RaisedPlatformBox {

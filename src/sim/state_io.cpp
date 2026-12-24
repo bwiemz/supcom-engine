@@ -763,7 +763,7 @@ void StateIO::save(StateWriter& w, const SimState& sim) {
     // destroying_, target_world_epoch_, proj_world_epoch_, intel_world_epoch_,
     // order_work_epoch_, repair_epoch_, occupancy_epoch_, unit_step_world_epoch_,
     // prop_world_epoch_, platform_world_epoch_,
-    // terrain_epoch_, shield_entities_, shield_entities_dirty_, raised_platform_boxes_,
+    // terrain_epoch_, shields_, shields_dirty_, raised_platform_boxes_,
     // raised_platform_cells_,
     // raised_platform_grid_w_, raised_platform_grid_h_, raised_platform_cached_count_,
     // raised_platforms_grid_dirty_, units_by_army_dirty_, units_by_army_cache_,

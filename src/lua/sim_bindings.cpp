@@ -1917,12 +1917,14 @@ namespace {
 /// weapons that recursively call DamageArea).
 struct BlastScratch {
     std::vector<sim::EntityId> near;
+    std::vector<std::pair<sim::EntityId, sim::Entity*>> shields;
     std::vector<Cover> covers;
     std::vector<sim::EntityId> candidates;
     std::vector<sim::EntityId> hits;
 
     void clear() {
         near.clear();
+        shields.clear();
         covers.clear();
         candidates.clear();
         hits.clear();
@@ -1988,14 +1990,16 @@ private:
 /// friendly fire) neither takes it nor shields anyone from it, so it gives
 /// no protection for free.
 static void find_covers(lua_State* L, sim::SimState& sim, const Blast& blast,
-                        const BlastSparing& spared, std::vector<Cover>& covers) {
-    for (const sim::Entity* e : sim.shield_entities()) {
-        if (!e || e->destroyed() || e->collision_shape().type == sim::CollisionShapeType::NONE ||
+                        const BlastSparing& spared, BlastScratch& scratch) {
+    auto& covers = scratch.covers;
+    const f32 radius = std::max(blast.inner, blast.outer);
+    sim.shields().near(blast.at.x, blast.at.z, radius, scratch.shields);
+    for (const auto& [shield_id, e] : scratch.shields) {
+        if (e->destroyed() || e->collision_shape().type == sim::CollisionShapeType::NONE ||
             e->lua_table_ref() < 0 || spared(*e)) {
             continue;
         }
-        const f32 reach = std::max(sim::EntityRegistry::COLLIDER_REACH, e->shape_reach()) +
-                          std::max(blast.inner, blast.outer);
+        const f32 reach = std::max(sim::EntityRegistry::COLLIDER_REACH, e->shape_reach()) + radius;
         const sim::Vector3& sp = e->position();
         if (sp.x < blast.at.x - reach || sp.x > blast.at.x + reach || sp.z < blast.at.z - reach ||
             sp.z > blast.at.z + reach) {
@@ -2080,7 +2084,7 @@ static void deal_blast(lua_State* L, sim::SimState& sim, const Blast& blast) {
     BlastScratchGuard scratch_guard;
     auto& covers = scratch_guard.buf->covers;
     auto& hits = scratch_guard.buf->hits;
-    find_covers(L, sim, blast, spared, covers);
+    find_covers(L, sim, blast, spared, *scratch_guard.buf);
 
     for_each_near_blast(registry, blast, *scratch_guard.buf, [&](const sim::Entity& e) {
         if (e.lua_table_ref() >= 0 && blast_reaches(blast, e)) {
@@ -2135,7 +2139,7 @@ static void throw_units(lua_State* L, sim::SimState& sim, const Blast& blast,
     BlastScratchGuard scratch_guard;
     auto& covers = scratch_guard.buf->covers;
     auto& hits = scratch_guard.buf->hits;
-    find_covers(L, sim, blast, spared, covers);
+    find_covers(L, sim, blast, spared, *scratch_guard.buf);
     for_each_near_blast(registry, blast, *scratch_guard.buf, [&](const sim::Entity& e) {
         if (!e.is_unit() || !static_cast<const sim::Unit&>(e).has_motion() || spared.ally(e) ||
             !blast_reaches(blast, e)) {
