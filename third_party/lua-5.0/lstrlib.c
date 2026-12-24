@@ -680,6 +680,22 @@ static const char *scanformat (lua_State *L, const char *strfrmt,
 }
 
 
+static void formatnan (char *buff, const char *form) {
+  const char *p = form + 1;
+  int left = 0;
+  int width = 0;
+  for (; *p != '\0' && strchr("-+ #0", *p); p++) {
+    if (*p == '-') {
+      left = 1;
+    }
+  }
+  for (; isdigit(uchar(*p)); p++) {
+    width = 10 * width + (*p - '0');
+  }
+  sprintf(buff, left ? "%-*s" : "%*s", width, "nan");
+}
+
+
 static int str_format (lua_State *L) {
   int arg = 1;
   size_t sfl;
@@ -711,7 +727,13 @@ static int str_format (lua_State *L) {
         }
         case 'e':  case 'E': case 'f':
         case 'g': case 'G': {
-          sprintf(buff, form, luaL_checknumber(L, arg));
+          lua_Number n = luaL_checknumber(L, arg);
+          if (n != n) {
+            formatnan(buff, form);
+          }
+          else {
+            sprintf(buff, form, n);
+          }
           break;
         }
         case 'q': {
