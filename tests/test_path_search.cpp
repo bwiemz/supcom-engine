@@ -1193,3 +1193,67 @@ TEST_CASE("Blocker-aware CrossArmyPathSpeculator commits disjoint searches bit-e
         CHECK(spec.misses() == 1);
     }
 }
+
+TEST_CASE("CrossArmyPathSpeculator matches forced-serial after clusters go dirty under something "
+          "that blocks no ground",
+          "[path_search]") {
+    using osc::sim::path::CrossArmyPathSpeculator;
+
+    const auto build_world = [] {
+        World w;
+        w.make_tables();
+        while (!w.tables->done()) {
+            w.tables->update_background(100000, nullptr);
+        }
+        return w;
+    };
+    World w_spec = build_world();
+    World w_ser = build_world();
+    const std::array<std::pair<Cell, Cell>, 2> routes = {{
+        {{12, 12}, {60, 70}},
+        {{20, 130}, {230, 130}},
+    }};
+    std::array<PathFinder, 2> f_spec;
+    std::array<PathFinder, 2> f_ser;
+    std::array<PathQueue, 2> q_spec;
+    std::array<PathQueue, 2> q_ser;
+    for (size_t i = 0; i < routes.size(); ++i) {
+        w_spec.aim(f_spec[i], 0, routes[i].first, routes[i].second);
+        w_ser.aim(f_ser[i], 0, routes[i].first, routes[i].second);
+        q_spec[i].queue(f_spec[i]);
+        q_ser[i].queue(f_ser[i]);
+    }
+
+    constexpr i32 kBudget = 5000;
+    CrossArmyPathSpeculator spec;
+    const std::array<CrossArmyPathSpeculator::Request, 2> req = {{
+        {&q_spec[0], kBudget},
+        {&q_spec[1], kBudget},
+    }};
+    spec.speculate(*w_spec.tables, w_spec.grid, req, &osc::WorkerPool::instance());
+    for (size_t a = 0; a < 2; ++a) {
+        if (a == 1) {
+            // A tree's blueprint has OccupancyCaps 0: it takes its cells and closes none.
+            const OccupancyRect tree{120, 130, 121, 131};
+            for (World* w : {&w_spec, &w_ser}) {
+                w->grid.fill(0, tree, true);
+                w->tables->dirty(tree);
+            }
+        }
+        i32 b_spec = kBudget;
+        i32 b_ser = kBudget;
+        spec.commit_or_work(a, q_spec[a], *w_spec.tables, w_spec.grid, b_spec,
+                            &osc::WorkerPool::instance());
+        q_ser[a].work(*w_ser.tables, b_ser, nullptr);
+        INFO("army " << a);
+        CHECK(b_spec == b_ser);
+        osc::sim::Fnv h_spec;
+        osc::sim::Fnv h_ser;
+        w_spec.tables->fingerprint(h_spec);
+        w_ser.tables->fingerprint(h_ser);
+        CHECK(h_spec.h == h_ser.h);
+        REQUIRE(f_spec[a].has_result());
+        CHECK(f_spec[a].path() == f_ser[a].path());
+        CHECK(spec.hits() == 1);
+    }
+}
