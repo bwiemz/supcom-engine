@@ -5,6 +5,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <catch2/generators/catch_generators_range.hpp>
 
 #include "lua/gpgnet_session.hpp"
 #include "lua/lua_state.hpp"
@@ -26,7 +27,9 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <deque>
 #include <memory>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -1075,8 +1078,9 @@ TEST_CASE("A drop report fits one wire message, keeping the newest frames", "[lo
 }
 
 TEST_CASE("A drop report's frame number can't make a survivor work forever", "[lockstep][drop]") {
-    // B's report about C claims C's last frame is ~4 billion. Survivors walk
-    // the frames the reports carried, not the frame numbers.
+    // B's report about C claims C's last frame is ~4 billion. A survivor takes
+    // the frames a report carries, not its word for the frame numbers: it
+    // agrees to no frame it hasn't been given.
     LuaGuard g;
     SimState a(g.L, nullptr);
     for (const char* army : {"ARMY_1", "ARMY_2", "ARMY_3"}) a.add_army(army, army);
@@ -1096,7 +1100,218 @@ TEST_CASE("A drop report's frame number can't make a survivor work forever", "[l
     sa.send_frame();
     sa.receive_and_advance();
     REQUIRE(sa.eject(2)); // returns: that is the test
+    CHECK_FALSE(sa.has_dropped(2));
+    // B's word stands between them: without B, C's drop is A's to decide
+    REQUIRE(sa.eject(1));
+    CHECK(sa.has_dropped(1));
     CHECK(sa.has_dropped(2));
+}
+
+TEST_CASE("A peer this one has ejected has no say in its game", "[lockstep][drop]") {
+    // A and B eject each other, their link lost. C, who hears both, decides:
+    // B's report that A is gone doesn't end A's game.
+    LuaGuard ga, gb, gc;
+    SimState a(ga.L, nullptr), b(gb.L, nullptr), c(gc.L, nullptr);
+    for (SimState* s : {&a, &b, &c}) {
+        s->set_victory_condition("sandbox");
+        for (const char* army : {"ARMY_1", "ARMY_2", "ARMY_3"}) s->add_army(army, army);
+    }
+    LoopbackHub hub;
+    LoopbackTransport ta(hub, hub.add_endpoint()), tb(hub, hub.add_endpoint()),
+        tc(hub, hub.add_endpoint());
+    LockstepSession sa(a, ta, 0, {0, 1, 2});
+    LockstepSession sb(b, tb, 1, {0, 1, 2});
+    LockstepSession sc(c, tc, 2, {0, 1, 2});
+    const auto rounds = [&](int n) {
+        for (int i = 0; i < n; ++i) {
+            for (LockstepSession* s : {&sa, &sb, &sc}) s->send_frame();
+            for (LockstepSession* s : {&sa, &sb, &sc}) s->receive_and_advance();
+        }
+    };
+    rounds(5);
+    REQUIRE(sa.eject(1));
+    REQUIRE(sb.eject(0));
+    rounds(5);
+    CHECK_FALSE(sa.ejected());
+    CHECK_FALSE(sb.ejected());
+    REQUIRE(sc.eject(1));
+    rounds(10);
+    CHECK(sa.has_dropped(1));
+    CHECK(sc.has_dropped(1));
+    CHECK(sb.ejected());
+    CHECK_FALSE(sa.ejected());
+    CHECK(a.tick_count() > 10);
+    CHECK(a.tick_count() == c.tick_count());
+    CHECK(a.compute_sync_checksum() == c.compute_sync_checksum());
+}
+
+namespace {
+
+/// Peers each linked to each other, as sockets link them: what one sends
+/// reaches another in order, each message in its own time. A peer dies in the
+/// middle of a broadcast: some links carry it and some don't, and each loses
+/// some of what was still on its way.
+struct CrashingNet {
+    struct Link {
+        std::deque<std::pair<osc::u32, std::vector<osc::u8>>> on_way; // due round, message
+        osc::u32 last_due = 0;
+    };
+    explicit CrashingNet(size_t peers, osc::u32 seed)
+        : rng(seed), links(peers, std::vector<Link>(peers)), fuse(peers, -1), dead(peers, false) {}
+
+    osc::u32 roll(osc::u32 below) { return static_cast<osc::u32>(rng() % below); }
+
+    void broadcast(size_t from, const std::vector<osc::u8>& msg) {
+        if (dead[from]) return;
+        const bool last = fuse[from] == 0;
+        if (fuse[from] > 0) --fuse[from];
+        for (size_t to = 0; to < links.size(); ++to) {
+            if (to == from || (last && roll(2) == 0)) continue;
+            Link& link = links[from][to];
+            link.last_due = std::max(link.last_due, now + 1 + roll(4));
+            link.on_way.emplace_back(link.last_due, msg);
+        }
+        if (!last) return;
+        dead[from] = true;
+        for (Link& link : links[from])
+            for (osc::u32 lost = roll(4); lost > 0 && !link.on_way.empty(); --lost)
+                link.on_way.pop_back();
+    }
+
+    std::mt19937 rng;
+    std::vector<std::vector<Link>> links; // from, to
+    std::vector<int> fuse;                // broadcasts before the one it dies in; -1: lives
+    std::vector<bool> dead;
+    osc::u32 now = 0;
+};
+
+class CrashingTransport : public osc::sim::INetTransport {
+public:
+    CrashingTransport(CrashingNet& net, size_t id) : net_(net), id_(id) {}
+    void broadcast(const std::vector<osc::u8>& msg) override { net_.broadcast(id_, msg); }
+    std::vector<osc::sim::NetMessage> receive() override {
+        std::vector<osc::sim::NetMessage> out;
+        for (size_t from = 0; from < net_.links.size(); ++from) {
+            auto& on_way = net_.links[from][id_].on_way;
+            while (!on_way.empty() && on_way.front().first <= net_.now) {
+                out.push_back({static_cast<osc::u32>(from), std::move(on_way.front().second)});
+                on_way.pop_front();
+            }
+        }
+        return out;
+    }
+
+private:
+    CrashingNet& net_;
+    size_t id_;
+};
+
+} // namespace
+
+TEST_CASE("Survivors agree when players drop together", "[lockstep][drop]") {
+    // Five players; two or three die within moments of one another, each in
+    // the middle of a broadcast: of its frame, or of its report of another's
+    // drop, which then reaches some survivors only. Each survivor ejects a
+    // dead peer once its link has closed. All must end each at the same beat,
+    // having run the same orders, and play on.
+    const osc::u32 seed = GENERATE(range(0u, 120u));
+    CAPTURE(seed);
+    constexpr size_t kPeers = 5;
+    CrashingNet net(kPeers, seed);
+    struct Peer {
+        LuaGuard lua;
+        SimState sim{lua.L, nullptr};
+        std::unique_ptr<CrashingTransport> link;
+        std::unique_ptr<LockstepSession> session;
+        std::vector<EntityId> movers;
+        std::vector<osc::u32> closes; // the round each dead peer's link closes here
+    };
+    std::vector<std::unique_ptr<Peer>> peers;
+    for (size_t i = 0; i < kPeers; ++i) {
+        auto& p = *peers.emplace_back(std::make_unique<Peer>());
+        p.sim.set_victory_condition("sandbox");
+        p.sim.set_recording(true);
+        for (size_t army = 0; army < kPeers; ++army) {
+            const std::string name = "ARMY_" + std::to_string(army + 1);
+            p.sim.add_army(name, name);
+        }
+        for (size_t army = 0; army < kPeers; ++army) {
+            auto u = std::make_unique<Unit>();
+            u->set_army(static_cast<osc::i32>(army));
+            u->set_max_speed(6.0f);
+            u->set_position({static_cast<osc::f32>(army) * 50.0f, 0.0f, 0.0f});
+            p.movers.push_back(p.sim.entity_registry().register_entity(std::move(u)));
+        }
+        p.link = std::make_unique<CrashingTransport>(net, i);
+        p.session = std::make_unique<LockstepSession>(p.sim, *p.link, static_cast<osc::u32>(i),
+                                                      std::vector<osc::u32>{0, 1, 2, 3, 4});
+        p.closes.assign(kPeers, 0);
+    }
+    std::vector<size_t> doomed{0, 1, 2, 3, 4};
+    for (size_t i = doomed.size(); i > 1; --i)
+        std::swap(doomed[i - 1], doomed[net.roll(static_cast<osc::u32>(i))]);
+    doomed.resize(2 + net.roll(2));
+    const osc::u32 first_death = 10 + net.roll(10);
+
+    for (net.now = 1; net.now <= 140; ++net.now) {
+        if (net.now == first_death) net.fuse[doomed[0]] = 0;
+        // The next go at about the same time, or as they report a drop
+        for (size_t d = 1; d < doomed.size(); ++d)
+            if (net.now == first_death + 6 + net.roll(6) && net.fuse[doomed[d]] < 0)
+                net.fuse[doomed[d]] = static_cast<int>(net.roll(3));
+        for (size_t i = 0; i < kPeers; ++i) {
+            if (net.dead[i]) continue;
+            Peer& p = *peers[i];
+            if (net.roll(3) == 0)
+                p.session->submit_local({p.movers[i]},
+                                        move_to(static_cast<osc::f32>(net.roll(400)),
+                                                static_cast<osc::f32>(net.roll(400))),
+                                        true);
+            p.session->send_frame();
+            p.session->receive_and_advance();
+            for (size_t gone = 0; gone < kPeers && !net.dead[i]; ++gone) {
+                if (!net.dead[gone] || !net.links[gone][i].on_way.empty()) continue;
+                if (p.closes[gone] == 0) p.closes[gone] = net.now + net.roll(5);
+                if (net.now < p.closes[gone]) continue;
+                const bool reports = p.session->eject(static_cast<osc::u32>(gone));
+                // One doomed may die in this very report
+                if (reports && net.fuse[i] < 0 && net.roll(2) == 0 &&
+                    std::find(doomed.begin(), doomed.end(), i) != doomed.end())
+                    net.fuse[i] = 0;
+            }
+        }
+    }
+
+    std::vector<Peer*> alive;
+    for (size_t i = 0; i < kPeers; ++i)
+        if (!net.dead[i]) alive.push_back(peers[i].get());
+    REQUIRE(alive.size() >= 2);
+    const auto history = [](const Peer& p, osc::u32 to) {
+        std::vector<std::string> out;
+        for (const auto& c : p.sim.recorded_replay().commands) {
+            if (c.exec_beat > to) continue;
+            std::string line = std::to_string(c.exec_beat) + " " + std::to_string(c.source) + " " +
+                               std::to_string(c.command.target_pos.x);
+            if (c.callback) {
+                line += " " + c.callback->func_name;
+                if (const auto s = c.callback->args.find("Source"); s != c.callback->args.end())
+                    line += " " + std::to_string(std::get<osc::f64>(s->second));
+            }
+            out.push_back(std::move(line));
+        }
+        return out;
+    };
+    osc::u32 common = alive.front()->sim.beat_count();
+    for (const Peer* p : alive) common = std::min(common, p->sim.beat_count());
+    CHECK(common > first_death + 40); // they play on
+    const Peer& one = *alive.front();
+    for (const Peer* p : alive) {
+        for (size_t i = 0; i < kPeers; ++i)
+            CHECK(p->session->has_dropped(static_cast<osc::u32>(i)) == net.dead[i]);
+        CHECK_FALSE(p->session->ejected());
+        CHECK_FALSE(p->session->desynced());
+        CHECK(history(*p, common) == history(one, common));
+    }
 }
 
 // ── Pace (M218h) ──────────────────────────────────────────────────────────
