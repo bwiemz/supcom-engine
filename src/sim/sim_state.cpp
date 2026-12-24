@@ -3648,6 +3648,12 @@ void SimState::end_beat(bool ticked) {
                     luaL_unref(L_, LUA_REGISTRYINDEX, ref);
                 }
                 p.set_lua_table_ref(LUA_NOREF);
+                // Its squads' target priorities (SetPrioritizedTargetList) go with it
+                for (int squad = 0; squad < static_cast<int>(Platoon::kSquadClasses); ++squad) {
+                    const int priorities = p.priority_targets_ref(squad);
+                    if (L_ && priorities >= 0) luaL_unref(L_, LUA_REGISTRYINDEX, priorities);
+                    p.set_priority_targets_ref(squad, LUA_NOREF);
+                }
             });
         }
     }
