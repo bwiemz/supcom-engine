@@ -746,14 +746,16 @@ static u8 layer_bit(const char* name) {
 static int l_CreateUnit(lua_State* L) {
     sim::Quaternion orientation;
     if (lua_isnumber(L, 6) && lua_isnumber(L, 7) && lua_isnumber(L, 8) && lua_isnumber(L, 9)) {
-        orientation = {static_cast<f32>(lua_tonumber(L, 6)), static_cast<f32>(lua_tonumber(L, 7)),
-                       static_cast<f32>(lua_tonumber(L, 8)), static_cast<f32>(lua_tonumber(L, 9))};
-        const f32 len = std::sqrt(orientation.x * orientation.x + orientation.y * orientation.y +
-                                  orientation.z * orientation.z + orientation.w * orientation.w);
-        if (len > 1e-6f)
-            orientation = {orientation.x / len, orientation.y / len, orientation.z / len,
-                           orientation.w / len};
-        else orientation = {};
+        const sim::Quaternion given{
+            static_cast<f32>(lua_tonumber(L, 6)), static_cast<f32>(lua_tonumber(L, 7)),
+            static_cast<f32>(lua_tonumber(L, 8)), static_cast<f32>(lua_tonumber(L, 9))};
+        const auto bits = [](f32 v) { return std::bit_cast<u32>(v); };
+        if ((bits(given.x) | bits(given.y) | bits(given.z) | bits(given.w)) == 0) {
+            spdlog::warn("Passed in an invalid quaternion when creating unit {}",
+                         luaL_checkstring(L, 1));
+        } else {
+            orientation = given;
+        }
     }
     const u8 layer = lua_isstring(L, 10) ? layer_bit(lua_tostring(L, 10)) : 0;
     return create_complete_unit(L, orientation, unit_army, "CreateUnit", CapGate::Tell, layer);
@@ -1050,8 +1052,10 @@ static int l_CreateUnit2(lua_State* L) {
     // layer at 3 (ignored for now)
     f32 x = static_cast<f32>(lua_tonumber(L, 4));
     f32 z = static_cast<f32>(lua_tonumber(L, 5));
+    const f32 half = static_cast<f32>(lua_tonumber(L, 6)) * 0.017453292f * 0.5f;
+    const f32 s = osc::dmath::sin(half);
 
-    // Rewrite stack for l_CreateUnit: bp, army, x, y, z -- y where the unit
+    // Rewrite stack for l_CreateUnit: bp, army, x, y, z and its turn about Y -- y where the unit
     // stands at (x, z), as for a structure built there
     const f32 y = sim::structure_elevation(*sim, sim::structure_rules(L, *sim, bp_id_str), x, z);
     lua_settop(L, 0);
@@ -1060,6 +1064,10 @@ static int l_CreateUnit2(lua_State* L) {
     lua_pushnumber(L, x);
     lua_pushnumber(L, y);
     lua_pushnumber(L, z);
+    lua_pushnumber(L, s * 0.0f);
+    lua_pushnumber(L, s);
+    lua_pushnumber(L, s * 0.0f);
+    lua_pushnumber(L, osc::dmath::cos(half));
     return l_CreateUnit(L);
 }
 
