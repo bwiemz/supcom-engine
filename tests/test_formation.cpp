@@ -676,3 +676,54 @@ TEST_CASE("A game saved with a formation under way goes on as the original",
     CHECK(units[2]->command_queue().empty());
     CHECK(std::abs(units[2]->position().x - 69.5f) < 1.0f);
 }
+
+TEST_CASE("A unit pushed after a load keeps to the pace of the formation it came with",
+          "[formation][snapshot]") {
+    const auto scene = [](World& w) {
+        const std::array<Unit*, 3> units{&w.tank(20.5f, 20.5f), &w.tank(28.5f, 20.5f),
+                                         &w.tank(60.5f, 30.5f)};
+        units[0]->set_max_speed(1.0f);
+        units[1]->set_max_speed(12.0f);
+        return units;
+    };
+    World a;
+    const auto units = scene(a);
+    a.sim.set_recording(true);
+    a.ticks(1);
+    a.order({units[0], units[1]}, World::move(28.5f, 30.5f));
+    a.ticks(2);
+    REQUIRE(units[1]->command_queue().front().speed_cap == 1.0f);
+    Vector3 stood = units[1]->position();
+    tick_until([&] { stood = units[1]->position(), a.sim.tick(); },
+               "the fast one arrives and stops", 600,
+               [&] {
+                   return units[1]->command_queue().empty() && units[1]->position().x == stood.x &&
+                          units[1]->position().z == stood.z;
+               });
+    const osc::sim::SavedGame save = osc::sim::save_game(a.sim, "formation");
+    REQUIRE_FALSE(save.snapshot.empty());
+
+    World b;
+    scene(b);
+    const std::string err = osc::sim::load_snapshot(b.sim, save.snapshot);
+    INFO(err);
+    REQUIRE(err.empty());
+
+    const auto* restored =
+        static_cast<const Unit*>(b.sim.entity_registry().find(units[1]->entity_id()));
+    REQUIRE(restored);
+    for (World* w : {&a, &b}) {
+        w->sim.entity_registry()
+            .find(units[2]->entity_id())
+            ->set_position({stood.x + 0.5f, stood.y, stood.z});
+        w->order({units[2]}, World::move(stood.x - 20.0f, stood.z, ""));
+    }
+    for (int t = 0; t < 300; ++t) {
+        a.sim.tick();
+        b.sim.tick();
+        INFO("tick " << t);
+        REQUIRE(restored->position().x == units[1]->position().x);
+        REQUIRE(restored->position().z == units[1]->position().z);
+    }
+    CHECK(units[1]->position().x < stood.x - 0.1f);
+}

@@ -1778,6 +1778,7 @@ public:
     /// The speed it was last told to drive at: its own, or its formation's (Moho's
     /// mInfoCache.mFormationTopSpeed); its own before it is told.
     f32 nav_speed() const { return nav_speed_ > 0 ? nav_speed_ : effective_speed(); }
+    f32 told_speed() const { return nav_speed_; }
 
     // Movement multipliers
     f32 accel_mult() const { return accel_mult_; }

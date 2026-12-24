@@ -1481,7 +1481,8 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.b(u.factory_assist_build_);
     // auto_attack_target_ isn't saved: a weapon sets it and the unit uses it
     // in the same update.
-    // nav_requested_, nav_speed_ and course_ aren't saved: each update clears or sets them before
+    w.f32v(u.nav_speed_);
+    // nav_requested_ and course_ aren't saved: each update clears or sets them before
     // they are read. Nor are destroyed_before_orders_, set for its order step alone, and
     // mobile_build_ended_, whose order goes in the step that sets it, or ending_reclaim_ and
     // ending_enhance_, set only as the unit's script hears of the end.
@@ -2178,6 +2179,7 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     }
     u.immobile_ = r.b();
     u.factory_assist_build_ = r.b();
+    u.nav_speed_ = r.f32v();
     u.build_command_id_ = r.u32v();
     u.build_released_with_order_ = r.b();
     u.build_repairs_ = r.b();

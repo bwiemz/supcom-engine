@@ -661,6 +661,7 @@ void mix_navigation(Fnv& navigation, const Unit& u, bool moho_pathing) {
     mix_vec(navigation, u.velocity());
     navigation.mix_f32(u.heading());
     navigation.mix_f32(u.elevation_target());
+    navigation.mix_f32(u.told_speed());
     u.navigator().fingerprint_gear(navigation);
     // Moho pathing's (--moho-pathing), only with it on: its navigator and finder.
     if (moho_pathing) {
