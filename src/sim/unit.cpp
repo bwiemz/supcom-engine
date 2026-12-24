@@ -1243,7 +1243,15 @@ bool Unit::step_course(f64 dt, SimContext& ctx) {
 }
 
 void Unit::tick_weapons(SimContext& ctx) {
-    if (destroyed() || !in_registry() || dying_ || is_being_built() || transport_id_) {
+    if (destroyed() || !in_registry() || dying_) {
+        return;
+    }
+    if (is_being_built() || transport_id_) {
+        for (auto& weapon : weapons_) {
+            if (!weapon->manual_fire) {
+                weapon->pass_look();
+            }
+        }
         return;
     }
     auto& registry = ctx.registry;
