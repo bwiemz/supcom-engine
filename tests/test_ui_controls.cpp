@@ -2530,3 +2530,34 @@ TEST_CASE("Wave E: UIControlRegistry reclaims destroyed controls and coalesces m
     CHECK(dispatch.mouse_y() == 39.0);
     CHECK(dispatch.pending_event_count() == 1);
 }
+
+TEST_CASE("A destroyed scrollbar lets go of its scrollable", "[ui][lua][scroll]") {
+    osc::lua::LuaState lua;
+    osc::sim::SimState sim(lua.raw(), nullptr);
+    osc::ui::UIControlRegistry registry;
+    osc::lua::register_moho_bindings(lua, sim);
+    osc::lua::register_ui_bindings(lua, registry);
+    const auto run = [&](const char* code) {
+        const auto result = lua.do_string(code);
+        INFO((result.ok() ? std::string() : result.error().message));
+        REQUIRE(result.ok());
+    };
+    const auto collect = [&] { lua_setgcthreshold(lua.raw(), 0); };
+
+    run(R"(
+        weak = setmetatable({}, { __mode = 'v' })
+        list = setmetatable({}, { __index = moho.item_list_methods })
+        InternalCreateItemList(list, GetFrame(0))
+        bar = setmetatable({}, { __index = moho.scrollbar_methods })
+        InternalCreateScrollbar(bar, GetFrame(0), 'Vert')
+        bar:SetScrollable(list)
+        weak[1] = list
+        moho.control_methods.Destroy(list)
+        list = nil
+    )");
+    collect();
+    run("assert(weak[1])");
+    run("moho.control_methods.Destroy(bar)");
+    collect();
+    run("assert(not weak[1])");
+}
