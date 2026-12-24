@@ -31,6 +31,7 @@ struct BlueprintEntry {
     std::string id;     ///< Lowercase blueprint ID (e.g., "uel0001")
     std::string source; ///< Source file path
     int lua_ref = -1;   ///< Lua registry reference to the blueprint table
+    u32 ordinal = 0;    ///< Order of first registration, as Moho's RBlueprint ordinal
 };
 
 /// Central registry of all loaded blueprints.
@@ -136,6 +137,7 @@ public:
 private:
     lua_State* L_;
     u64 mutation_epoch_ = 1;
+    u32 next_ordinal_ = 0;
     std::unordered_map<std::string, BlueprintEntry> blueprints_;
     std::vector<NamedFootprint> footprint_classes_;
     std::function<bool(const std::string&)> file_exists_;

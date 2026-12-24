@@ -299,3 +299,52 @@ TEST_CASE("A selection of any size is offered what all its units can build", "[c
     run("table.insert(selection, CreateUnit('tank', 1, 10, 0, 10))");
     CHECK(offered("selection").empty());
 }
+
+TEST_CASE("Blueprints come in the order they were first registered", "[category]") {
+    constexpr int kBots = 40;
+    const auto id_of = [](int i) { return "bot" + std::to_string(100 + i); };
+    const auto global = [](lua_State* L, const char* name) {
+        lua_getglobal(L, name);
+        std::string out = lua_tostring(L, -1);
+        lua_pop(L, 1);
+        return out;
+    };
+    const auto listed = [&](CategoryWorld& w, bool reversed) {
+        lua_State* L = w.state.raw();
+        const auto add = [&](const std::string& id) {
+            REQUIRE(w.state.do_string("return {BlueprintId = '" + id + "', Categories = {'BOT'}}")
+                        .ok());
+            w.store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+            lua_pop(L, 1);
+        };
+        std::string order;
+        std::string lua_list = "{'mex1', 'mex2', 'mex3', 'tank', 'acu'";
+        for (int i = 0; i < kBots; ++i) {
+            const std::string id = id_of(reversed ? kBots - 1 - i : i);
+            add(id);
+            order += (order.empty() ? "" : " ") + id;
+            lua_list += ", '" + id + "'";
+        }
+        add(id_of(kBots / 2));
+        w.store.expose_to_lua(L);
+        REQUIRE(w.state
+                    .do_string("__units = table.concat(EntityCategoryGetUnitList(categories.BOT), "
+                               "' ')\n"
+                               "local made = {}\n"
+                               "for _, id in " +
+                               lua_list +
+                               "} do made[id] = true end\n"
+                               "local keys, expected = {}, {}\n"
+                               "for id in pairs(__blueprints) do table.insert(keys, id) end\n"
+                               "for id in pairs(made) do table.insert(expected, id) end\n"
+                               "__keys = table.concat(keys, ' ')\n"
+                               "__expected = table.concat(expected, ' ')")
+                    .ok());
+        CHECK(global(L, "__units") == order);
+        CHECK(global(L, "__keys") == global(L, "__expected"));
+    };
+    CategoryWorld forward;
+    listed(forward, false);
+    CategoryWorld backward;
+    listed(backward, true);
+}
