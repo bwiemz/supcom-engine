@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/worker_pool.hpp"
+#include "core/interned_string.hpp"
 #include "sim/ai_personality.hpp"
 #include "sim/armor_definition.hpp"
 #include "sim/army_brain.hpp"
@@ -1095,12 +1096,12 @@ public:
     /// against the player's view and plays it; the sim never learns whether
     /// it did.
     struct SoundRequest {
-        std::string bank, cue, lod_cutoff;
+        InternedString bank, cue, lod_cutoff;
         Vector3 pos;
         bool underwater = false; ///< a sub's or seabed unit's
         EntityId entity_id{};
     };
-    void request_sound(SoundRequest r) { sound_requests_.push_back(std::move(r)); }
+    void request_sound(const SoundRequest& r) { sound_requests_.push_back(r); }
     const std::vector<SoundRequest>& sound_requests() const { return sound_requests_; }
 
     // Playable area bounds (set by SetPlayableRect Lua call)

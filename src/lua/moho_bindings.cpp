@@ -295,8 +295,8 @@ f32 get_unit_threat_for_type(const sim::Unit* unit, const char* type) {
 /// Queue a one-shot world sound at `e` for the audio side (Moho's
 /// SAudioRequest): whether it plays is the player's view's business, never
 /// the sim's.
-void request_world_sound(lua_State* L, const sim::Entity& e, std::string bank, std::string cue,
-                         std::string lod_cutoff) {
+void request_world_sound(lua_State* L, const sim::Entity& e, std::string_view bank,
+                         std::string_view cue, std::string_view lod_cutoff) {
     auto* sim = get_sim(L);
     if (!sim) return;
     bool underwater = false;
@@ -304,8 +304,8 @@ void request_world_sound(lua_State* L, const sim::Entity& e, std::string bank, s
         const auto layer = static_cast<const sim::Unit&>(e).layer_enum();
         underwater = layer == sim::UnitLayer::Sub || layer == sim::UnitLayer::Seabed;
     }
-    sim->request_sound({std::move(bank), std::move(cue), std::move(lod_cutoff), e.position(),
-                        underwater, e.entity_id()});
+    sim->request_sound({InternedString(bank), InternedString(cue), InternedString(lod_cutoff),
+                        e.position(), underwater, e.entity_id()});
 }
 
 namespace {

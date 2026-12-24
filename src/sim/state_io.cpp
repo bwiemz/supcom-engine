@@ -347,7 +347,8 @@ void StateIO::save(StateWriter& w, const EntityRegistry& reg) {
     // unit_order_, non_prop_order_, prop_order_, the grids and large_colliders_ follow from them.
     // projectile_pool_: transient chunked memory arena for pooled Projectiles (live state is in
     // entities_).
-    // graveyard_ is empty between ticks, removed_slots_ is order_'s own.
+    // graveyard_ is empty between ticks, removed_slots_ is order_'s own, and units_removed_,
+    // non_props_removed_ and props_removed_ only spare compact() a list.
     // static_prop_gen_, static_props_cache_, dynamic_prop_ids_, static_prop_tombstones_,
     // prop_checksum_buckets_, prop_checksum_rehashes_, active_recon_armies_:
     // transient WorldSnapshot prop cache, incremental prop checksum buckets, and army count

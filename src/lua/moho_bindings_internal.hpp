@@ -152,8 +152,8 @@ int ui_GetBlueprint(lua_State* L);
 /// else, or once it is gone.
 const sim::EntityRecord* user_unit_record(lua_State* L, int idx);
 f32 get_unit_threat_for_type(const sim::Unit* unit, const char* type);
-void request_world_sound(lua_State* L, const sim::Entity& e, std::string bank, std::string cue,
-                         std::string lod_cutoff);
+void request_world_sound(lua_State* L, const sim::Entity& e, std::string_view bank,
+                         std::string_view cue, std::string_view lod_cutoff);
 i32 resolve_bone_index(const sim::Entity* e, lua_State* L, int arg);
 /// What one of Moho's draw scale units is in the entity's scale: 1 over a
 /// projectile's Display.UniformScale (Moho's draw scale starts there; the

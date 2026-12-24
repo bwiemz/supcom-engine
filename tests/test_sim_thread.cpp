@@ -178,7 +178,12 @@ TEST_CASE("WorldEvents double-buffering loses zero events across overlapped SimT
             sim.add_camera_follow({osc::sim::EntityId::of(static_cast<osc::u32>(iter), 1),
                                    osc::sim::EntityId::of(static_cast<osc::u32>(iter + 1), 1),
                                    1.0f});
-            sim.request_sound({"Bank", "Cue", "UnitMove_LodCutoff", {1.0f, 2.0f, 3.0f}, false, {}});
+            sim.request_sound({osc::InternedString("Bank"),
+                               osc::InternedString("Cue"),
+                               osc::InternedString("UnitMove_LodCutoff"),
+                               {1.0f, 2.0f, 3.0f},
+                               false,
+                               {}});
             history.stage_events(sim);
             history.stage_world(sim);
         });

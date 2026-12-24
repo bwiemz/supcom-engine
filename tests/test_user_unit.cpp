@@ -1631,3 +1631,36 @@ TEST_CASE("The UI's army queries give the focus army's units in id order", "[use
     w.sim.entity_registry().destroy(com2);
     CHECK(ids("GetArmyAvatars") == ids_of({&com}));
 }
+
+TEST_CASE("A world sound reaches the audio side's events with its names", "[userunit][sound]") {
+    osc::lua::LuaState sim_lua;
+    osc::sim::SimState sim(sim_lua.raw(), nullptr);
+    osc::lua::register_moho_bindings(sim_lua, sim);
+    const osc::sim::EntityId id =
+        sim.entity_registry().register_entity(std::make_unique<osc::sim::Unit>());
+    osc::lua::push_units_for_ui(sim_lua.raw(), {id});
+    lua_setglobal(sim_lua.raw(), "units");
+    // Longer than a short string holds, and past an embedded zero.
+    REQUIRE(sim_lua
+                .do_string(R"(
+        local play = moho.entity_methods.PlaySound
+        play(units[1], {Bank = 'UELWeapon', Cue = 'UEL0201_Cannon_Muzzle_Shot',
+                        LodCutoff = 'Weapon_LodCutoff'})
+        play(units[1], {Bank = 'B', Cue = 'C'})
+        play(units[1], {Bank = 'UELWeapon', Cue = 'a\0b'})
+    )")
+                .ok());
+    osc::sim::WorldHistory history;
+    history.capture(sim);
+    osc::sim::WorldEvents events;
+    history.take_events(events);
+    REQUIRE(events.sounds.size() == 3);
+    CHECK(events.sounds[0].bank.str() == "UELWeapon");
+    CHECK(events.sounds[0].cue.str() == "UEL0201_Cannon_Muzzle_Shot");
+    CHECK(events.sounds[0].lod_cutoff.str() == "Weapon_LodCutoff");
+    CHECK(events.sounds[1].bank.str() == "B");
+    CHECK(events.sounds[1].cue.str() == "C");
+    CHECK(events.sounds[1].lod_cutoff.str().empty());
+    CHECK(events.sounds[2].cue.str() == std::string("a\0b", 3));
+    CHECK(events.sounds[0].entity_id == id);
+}

@@ -106,8 +106,8 @@ static int entity_PlaySound(lua_State* L) {
     if (!lua_read_sound_table(L, 2, &bank_p, &bank_len, &cue_p, &cue_len, &lod_p, &lod_len)) {
         return 0;
     }
-    request_world_sound(L, *e, std::string(bank_p, bank_len), std::string(cue_p, cue_len),
-                        std::string(lod_p, lod_len));
+    request_world_sound(L, *e, std::string_view(bank_p, bank_len), std::string_view(cue_p, cue_len),
+                        std::string_view(lod_p, lod_len));
     return 0;
 }
 
