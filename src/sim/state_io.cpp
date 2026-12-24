@@ -216,7 +216,7 @@ constexpr u32 kVersion =
          // 165: recon blips as Moho's ReconBlip entities, ids of their own pool; units' blips
          // 166: the blip an order names
          // 167: the fallen structures a support commander is to rebuild
-         // 168: the speed each unit was last told to drive at; the bounded props' heap order
+         // 168: units' last told speed and waiting pose, the bounded props' heap order
 
 
 // Past any game's ids (entities_ is indexed by id: a late game's runs to a
