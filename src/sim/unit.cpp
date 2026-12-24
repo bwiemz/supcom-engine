@@ -4621,7 +4621,7 @@ void Unit::attach_to_transport(Unit* transport, EntityRegistry& registry,
         return;
     }
 
-    transport_id_ = transport->entity_id();
+    set_transport_id(transport->entity_id());
     transport->add_cargo(entity_id());
     set_unit_state("Attached", true);
     abort_move();

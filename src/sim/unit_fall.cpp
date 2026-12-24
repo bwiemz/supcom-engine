@@ -287,7 +287,7 @@ void Unit::let_go(const Quaternion& holder, bool skip_ballistic, const map::Terr
 }
 
 void Unit::lose_holder(const map::Terrain* terrain, lua_State* L) {
-    transport_id_ = EntityId();
+    set_transport_id(EntityId());
     clear_parent();
     set_unit_state("Attached", false);
     let_go(orientation(), false, terrain, L);
