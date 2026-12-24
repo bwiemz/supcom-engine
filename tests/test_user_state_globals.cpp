@@ -50,6 +50,7 @@ struct UiGame {
     osc::blueprints::BlueprintStore store{ui.raw()};
     osc::ui::UIControlRegistry registry;
     osc::GameStateManager game;
+    osc::sim::EntityId unit;
 
     UiGame() {
         sim.add_army("ARMY_1", "ARMY_1");
@@ -57,7 +58,7 @@ struct UiGame {
         auto unit = std::make_unique<osc::sim::Unit>();
         unit->set_army(0);
         unit->set_blueprint_id("uel0001");
-        const auto id = sim.entity_registry().register_entity(std::move(unit));
+        this->unit = sim.entity_registry().register_entity(std::move(unit));
         osc::lua::register_moho_bindings(ui, sim);
         osc::lua::register_ui_bindings(ui, registry);
         osc::lua::register_user_bindings(ui);
@@ -66,7 +67,7 @@ struct UiGame {
         REQUIRE(ui.do_string("return {BlueprintId = 'uel0001', Description = 'Commander'}").ok());
         store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
         lua_pop(L, 1);
-        osc::lua::push_units_for_ui(L, {id});
+        osc::lua::push_units_for_ui(L, {this->unit});
         lua_setglobal(L, "units");
         lua_pushstring(L, "__osc_game_state_mgr");
         lua_pushlightuserdata(L, &game);
@@ -155,8 +156,6 @@ TEST_CASE("GetBlueprint gives a UI unit's blueprint", "[ui]") {
     CHECK(run(g.ui, "assert(GetBlueprint(units[1]).BlueprintId == 'uel0001')\n"
                     "assert(GetBlueprint(units[1]) == units[1]:GetBlueprint())\n")
               .empty());
-    CHECK(run(g.ui, "GetBlueprint()").find("blueprint = GetBlueprint(entity)") !=
-          std::string::npos);
     CHECK(run(g.ui, "GetBlueprint(5)").find("Expected a game object") != std::string::npos);
 }
 
@@ -177,6 +176,20 @@ TEST_CASE("A player's AddBlinkyBox takes no other army's unit", "[ui]") {
     CHECK(run(g.ui, "blink(others[1])").find("Invalid entity id") != std::string::npos);
     osc::lua::set_focus_army(nullptr, L, -1);
     CHECK(run(g.ui, "blink(others[1])").empty());
+}
+
+TEST_CASE("GetBlueprint raises Moho's errors for what isn't a live unit", "[ui]") {
+    UiGame g;
+    CHECK(run(g.ui, "GetBlueprint()")
+              .ends_with("blueprint = GetBlueprint()\n  expected 1 args, "
+                         "but got 0"));
+    CHECK(run(g.ui, "GetBlueprint({})").find("Expected a game object.") != std::string::npos);
+    CHECK(run(g.ui, "GetBlueprint(GetFrame(0))").find("Incorrect type of game object.") !=
+          std::string::npos);
+    g.sim.entity_registry().unregister_entity(g.unit);
+    CHECK(run(g.ui, "GetBlueprint(units[1])").find("Game object has been destroyed") !=
+          std::string::npos);
+    CHECK(run(g.ui, "assert(units[1]:GetBlueprint() == nil)").empty());
 }
 
 TEST_CASE("GetResourceSharing asks of the focus army", "[ui][economy]") {
