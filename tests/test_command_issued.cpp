@@ -229,6 +229,58 @@ TEST_CASE("A command-mode Script order hands OnCommandIssued VerifyScriptCommand
                   "   and c.Target.Position[3] == 60, 'target')"));
 }
 
+TEST_CASE(
+    "OnCommandIssued's position for an order on a unit is where the unit was at the last beat",
+    "[ui][command_issued]") {
+    IssueWorld w;
+    auto& target = *static_cast<osc::sim::Unit*>(
+        w.sim.entity_registry().find(w.add_unit("uel0105", "ENGINEER", "E")));
+    target.set_position({30.0f, 5.0f, 50.0f});
+    w.sim.tick();
+    osc::renderer::IssuedCommand order;
+    order.type = "Guard";
+    order.units = {w.id};
+    order.target_id = target.entity_id();
+    order.position = {40.0f, 1.0f, 60.0f};
+    const auto report = [&] {
+        osc::lua::report_command_issued(w.ui.raw(), order);
+        REQUIRE(w.check("target = seen[1].Target seen = {}"));
+    };
+    osc::sim::push_entity_id(w.ui.raw(), target.entity_id());
+    lua_setglobal(w.ui.raw(), "target_id");
+    const char* at_unit = "local p = target.Position"
+                          " assert(target.Type == 'Entity' and target.EntityId == target_id)"
+                          " assert(p[1] == 30 and p[2] == 5 and p[3] == 50, p[1] .. ' ' .. p[3])";
+    report();
+    CHECK(w.check(at_unit));
+    target.set_position({31.0f, 5.0f, 50.0f});
+    report();
+    CHECK(w.check(at_unit));
+
+    order.target_id = {};
+    report();
+    CHECK(w.check("local p = target.Position"
+                  " assert(target.Type == 'Position' and target.EntityId == nil)"
+                  " assert(p[1] == 40 and p[2] == 1 and p[3] == 60)"));
+}
+
+TEST_CASE("OnCommandIssued has no id and no position for a target the interface doesn't know",
+          "[ui][command_issued]") {
+    IssueWorld w;
+    const osc::sim::EntityId gone = w.add_unit("uel0105", "ENGINEER", "E");
+    w.sim.entity_registry().destroy(*w.sim.entity_registry().find(gone));
+    w.sim.tick();
+    osc::renderer::IssuedCommand order;
+    order.type = "Guard";
+    order.units = {w.id};
+    order.target_id = gone;
+    order.position = {40.0f, 1.0f, 60.0f};
+    osc::lua::report_command_issued(w.ui.raw(), order);
+    CHECK(w.check("local t = seen[1].Target"
+                  " assert(t.Type == 'Entity', t.Type)"
+                  " assert(t.EntityId == nil and t.Position == nil, 'known')"));
+}
+
 TEST_CASE("IssueBlueprintCommand's factory build goes count times to each selected factory, each "
           "order told",
           "[ui][command_issued]") {

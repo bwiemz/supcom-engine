@@ -2157,20 +2157,30 @@ void push_user_command(lua_State* L, const renderer::IssuedCommand& c) {
     lua_pushstring(L, "Type");
     lua_pushstring(L, !c.targeted ? "None" : (c.target_id ? "Entity" : "Position"));
     lua_rawset(L, -3);
+    // Moho's BuildUserScriptCommandObject: the target entity as the session holds it
+    std::optional<sim::Vector3> at = c.position;
     if (c.target_id) {
-        lua_pushstring(L, "EntityId");
-        sim::push_entity_id(L, c.target_id);
+        const sim::WorldSnapshot* world = ui_world(L);
+        const sim::EntityRecord* target = world ? world->find(c.target_id) : nullptr;
+        at.reset();
+        if (target) {
+            at = target->position;
+            lua_pushstring(L, "EntityId");
+            sim::push_entity_id(L, c.target_id);
+            lua_rawset(L, -3);
+        }
+    }
+    if (at) {
+        lua_pushstring(L, "Position");
+        lua_newtable(L);
+        lua_pushnumber(L, at->x);
+        lua_rawseti(L, -2, 1);
+        lua_pushnumber(L, at->y);
+        lua_rawseti(L, -2, 2);
+        lua_pushnumber(L, at->z);
+        lua_rawseti(L, -2, 3);
         lua_rawset(L, -3);
     }
-    lua_pushstring(L, "Position");
-    lua_newtable(L);
-    lua_pushnumber(L, c.position.x);
-    lua_rawseti(L, -2, 1);
-    lua_pushnumber(L, c.position.y);
-    lua_rawseti(L, -2, 2);
-    lua_pushnumber(L, c.position.z);
-    lua_rawseti(L, -2, 3);
-    lua_rawset(L, -3);
     lua_rawset(L, command);
     if (!c.lua_params.empty()) {
         lua_pushstring(L, "LuaParams");
