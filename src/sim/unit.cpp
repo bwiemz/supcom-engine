@@ -170,7 +170,7 @@ bool reclaim_target_valid(const Entity& target) {
     }
     if (target.is_unit()) {
         const auto& unit = static_cast<const Unit&>(target);
-        return unit.is_being_built() || (unit.has_category(kReclaimable) && !unit.is_air_unit());
+        return unit.is_being_built() || (unit.has_category(kReclaimable) && !unit.on_air_layer());
     }
     return target.is_prop() && static_cast<const Prop&>(target).reclaimable_category;
 }
@@ -2008,6 +2008,12 @@ void Unit::compute_step_terrain_prepass(const map::Terrain* terrain, bool moho_p
 
 void Unit::take_step(f64 dt, SimContext& ctx, bool known_stationary) {
     if (!known_stationary) {
+        if (parent_entity_id() && !attached() && !is_being_built()) {
+            lose_holder(ctx.terrain, ctx.L);
+            if (!in_registry()) {
+                return;
+            }
+        }
         if (attached()) {
             take_attached_step(dt, ctx);
             return;
@@ -2028,6 +2034,10 @@ void Unit::take_step(f64 dt, SimContext& ctx, bool known_stationary) {
     }
     if (!known_stationary && stun_ticks_ > 0) {
         --stun_ticks_;
+    }
+    if (is_crashing() && !is_being_built()) {
+        take_falling_step(dt, ctx);
+        return;
     }
     // W7-S1 + W9 stationary fast path: idle unattached finished structures and idle ground/naval
     // mobile units on a valid layer with zero velocity/steering/slaved weapons skip the full
@@ -2138,6 +2148,32 @@ void Unit::take_dead_step(f64 dt, SimContext& ctx) {
     }
 }
 
+void Unit::take_falling_step(f64 dt, SimContext& ctx) {
+    drove_ = false;
+    common_move_ = CommonMove::None;
+    target_speed_ = 0;
+    ground_speed_ = 0;
+    navigator_.set_ended(false);
+    if (!tick_fuel(dt, ctx, nullptr)) {
+        return;
+    }
+    fall(ctx.terrain, ctx.L, ctx.sim);
+    if (!in_registry()) {
+        return;
+    }
+    set_motion_step(motion_velocity_); // its velocity once it is down
+    if (ctx.sim) {
+        ctx.sim->step_economy_events(*this);
+        if (!in_registry()) {
+            return;
+        }
+    }
+    tick_manipulators(static_cast<f32>(dt), ctx.L);
+    if (in_registry()) {
+        tick_upkeep(dt, ctx);
+    }
+}
+
 bool Unit::attached() const {
     if (transport_id_) {
         return true;
@@ -2181,8 +2217,7 @@ void Unit::take_attached_step(f64 dt, SimContext& ctx) {
 void Unit::stay_aboard(f64 dt, SimContext& ctx) {
     Entity* carrier = ctx.registry.find(transport_id_);
     if (!carrier || !carrier->is_unit()) {
-        transport_id_ = EntityId();
-        set_unit_state("Attached", false);
+        lose_holder(ctx.terrain, ctx.L);
         return;
     }
     auto& transport = static_cast<Unit&>(*carrier);
@@ -4628,7 +4663,7 @@ bool Unit::footprint_fits(const map::PathfindingGrid& grid) const {
 }
 
 void Unit::detach_cargo(std::vector<EntityId> ids, EntityRegistry& registry, lua_State* L,
-                        const map::Terrain* terrain, bool heard) {
+                        const map::Terrain* terrain, bool heard, bool skip_ballistic) {
     // Taken off the cargo list first (safety against modification during
     // Lua callbacks), in cargo order.
     std::vector<EntityId> snapshot;
@@ -4650,8 +4685,8 @@ void Unit::detach_cargo(std::vector<EntityId> ids, EntityRegistry& registry, lua
 
         cargo->set_transport_id(EntityId());
         cargo->set_unit_state("Attached", false);
-        // Set down where it hangs, level, its slot given up (M206l); a
-        // transport without slots drops it at its origin.
+        // It leaves from where it hangs, its slot given up (M206l); a transport without slots
+        // drops it at its origin.
         std::string bone_name = "Attachpoint";
         TransportSlots* slots = transport_cold_ ? transport_cold_->transport_slots.get() : nullptr;
         const TransportSlots::Slot* slot = slots ? slots->slot_of(cargo_id) : nullptr;
@@ -4661,16 +4696,22 @@ void Unit::detach_cargo(std::vector<EntityId> ids, EntityRegistry& registry, lua
         } else {
             cargo->set_position(pending_position());
         }
-        cargo->set_orientation(euler_to_quat(quat_yaw(cargo->pending_orientation()), 0.0f, 0.0f));
-        if (staging && cargo->is_air_unit()) {
-            // An aircraft leaving a staging platform stays where it sat, and
-            // flies from there (M206r; Moho resets only its height hold).
-            cargo->fly_on_from_here(terrain);
-        } else if (terrain) {
-            cargo->stand_on_ground(terrain, cargo->pending_position(),
-                                   cargo->pending_orientation());
+        const bool falls = terrain && !skip_ballistic && cargo->has_motion() && !cargo->can_fly();
+        if (falls) {
+            cargo->let_go(orientation(), false, terrain, L);
+        } else {
+            cargo->set_orientation(
+                euler_to_quat(quat_yaw(cargo->pending_orientation()), 0.0f, 0.0f));
+            if (staging && cargo->is_air_unit()) {
+                // An aircraft leaving a staging platform stays where it sat, and
+                // flies from there (M206r; Moho resets only its height hold).
+                cargo->fly_on_from_here(terrain);
+            } else if (terrain) {
+                cargo->stand_on_ground(terrain, cargo->pending_position(),
+                                       cargo->pending_orientation());
+            }
+            cargo->note_snap();
         }
-        cargo->note_snap();
 
         spdlog::debug("Transport: entity #{} unloaded from transport #{}", cargo_id, entity_id());
 
@@ -4694,6 +4735,9 @@ void Unit::detach_cargo(std::vector<EntityId> ids, EntityRegistry& registry, lua
                 lua_pop(L, 1); // non-function
             }
             lua_pop(L, 1); // transport_tbl
+        }
+        if (falls && heard) {
+            cargo->stop_motion(false); // TransportDetachUnit ends with its navigator's AbortMove
         }
     }
 }

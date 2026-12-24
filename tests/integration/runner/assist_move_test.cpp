@@ -180,7 +180,8 @@ void test_assist_move(TestContext& ctx) {
                 error(string.format('tank %d stands %.1f from the goal, at (%.1f, %.1f)', i, d, p[1], p[3]))
             end
             for layer in s.layers do
-                if layer ~= 'Land' then error('tank ' .. i .. ' was on the ' .. layer .. ' layer') end
+                -- (it falls from the transport on the Air layer)
+                if layer ~= 'Land' and layer ~= 'Air' then error('tank ' .. i .. ' was on the ' .. layer .. ' layer') end
             end
         end
     )");

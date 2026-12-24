@@ -555,3 +555,9 @@ a tick only once they cover its cost; an event takes its duration's whole ticks,
 *Grants as amounts: done (2026-10-22) — fix/econ-grant-amount: a unit's consumption request keeps what it was granted, as
 Moho's `CEconRequest`, works at `LimitingRate` and withdraws it, gives its grant to the army's income when it stops; the
 army pools what its requests are short of in floats; `GetEconData` reports what a unit spent.*
+
+*Units let go of in the air: done (2026-12-24): a ground unit a transport, a script (`DetachFrom` and `DetachAll`, unless
+`skipBallistic`) or a parent that is gone lets go of falls from where it hung, as Moho's `CUnitMotion::NotifyDetached` and
+`CalcMoveBallistic`: at the speed it was carried, its orders running, its step the fall's alone. Its landing kills it where
+its footprint doesn't fit, off the playable area, or past 48 degrees or so from upright. Still not Moho's: a carried unit
+keeps its own layer, where `MotionTick` gives it its carrier's.*

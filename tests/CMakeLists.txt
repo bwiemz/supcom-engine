@@ -75,6 +75,7 @@ add_executable(osc_tests
     test_air_lift.cpp
     test_air_motion.cpp
     test_ballistic_fall.cpp
+    test_unit_release.cpp
     test_air_circling.cpp
     test_unit_blocking.cpp
     test_hull_facing.cpp

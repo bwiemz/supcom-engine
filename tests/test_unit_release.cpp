@@ -1,0 +1,372 @@
+// A ground unit let go of in the air, as Moho's CUnitMotion has it (faf-re unit/CUnitMotion.cpp,
+// NotifyDetached and CalcMoveBallistic): it falls from where it hung, at the speed it was carried,
+// and alive where it lands it drives on, unless it can't stand there, is off the playable area or
+// isn't upright.
+
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include "blueprints/blueprint_store.hpp"
+#include "lua/lua_state.hpp"
+#include "lua/moho_bindings.hpp"
+#include "lua/sim_bindings.hpp"
+#include "map/heightmap.hpp"
+#include "map/terrain.hpp"
+#include "sim/sim_state.hpp"
+#include "sim/state_io.hpp"
+#include "sim/unit.hpp"
+#include "sim/unit_command.hpp"
+
+extern "C" {
+#include <lua.h>
+}
+
+#include <cmath>
+#include <memory>
+#include <string>
+#include <vector>
+
+using Catch::Approx;
+using osc::f32;
+using osc::sim::Unit;
+using osc::sim::Vector3;
+
+namespace {
+
+/// A sim on flat ground at height 10, under water to 15 if `water`, with a tank, an aircraft that
+/// can carry it, and a crane that hangs where it is put. Their script class records what it is
+/// told.
+struct World {
+    osc::lua::LuaState state;
+    osc::blueprints::BlueprintStore store{state.raw()};
+    osc::sim::SimState sim{state.raw(), &store};
+
+    explicit World(bool water = false) {
+        osc::sim::GameSetup game;
+        game.scenario = "/maps/test/test_scenario.lua";
+        game.seed = 3;
+        osc::lua::register_moho_bindings(state, sim);
+        osc::lua::register_sim_bindings(state, sim);
+        std::vector<osc::u16> heights(static_cast<size_t>(257) * 257, 1280);
+        osc::map::Heightmap hm(256, 256, 1.0f / 128.0f, std::move(heights));
+        sim.set_terrain(
+            std::make_unique<osc::map::Terrain>(std::move(hm), water ? 15.0f : 0.0f, water));
+        sim.build_pathfinding_grid();
+        sim.set_moho_pathing(true);
+        sim.add_army("ARMY_1", "ARMY_1");
+        sim.set_game_setup(game);
+        lua_State* L = state.raw();
+        for (const char* bp : {
+                 "{BlueprintId = 'tank', Categories = {'LAND', 'MOBILE'},"
+                 " Defense = {MaxHealth = 100}, SizeX = 1, SizeY = 1, SizeZ = 1,"
+                 " Footprint = {SizeX = 1, SizeZ = 1, OccupancyCaps = 1},"
+                 " Physics = {MotionType = 'RULEUMT_Land', MaxSpeed = 3, MaxAcceleration = 3,"
+                 " TurnRate = 90}}",
+                 "{BlueprintId = 'lifter', Categories = {'AIR', 'MOBILE', 'TRANSPORTATION'},"
+                 " Defense = {MaxHealth = 100}, SizeX = 2, SizeY = 1, SizeZ = 2,"
+                 " Footprint = {SizeX = 2, SizeZ = 2},"
+                 " Air = {CanFly = true, MaxAirspeed = 12, KMove = 0.8, KMoveDamping = 2,"
+                 " StartTurnDistance = 5, AutoLandTime = 0},"
+                 " Physics = {MotionType = 'RULEUMT_Air', MaxSpeed = 12, Elevation = 10}}",
+                 "{BlueprintId = 'crane', Categories = {'AIR', 'MOBILE'},"
+                 " Defense = {MaxHealth = 100}, SizeX = 1, SizeY = 1, SizeZ = 1,"
+                 " Footprint = {SizeX = 1, SizeZ = 1}, Air = {CanFly = true, MaxAirspeed = 1},"
+                 " Physics = {MotionType = 'RULEUMT_Air', MaxSpeed = 1, Elevation = 10}}",
+             }) {
+            REQUIRE(state.do_string(std::string("return ") + bp).ok());
+            store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+            lua_pop(L, 1);
+        }
+        store.expose_to_lua(L);
+        REQUIRE(state
+                    .do_string(R"(
+                        told = {}
+                        Told = setmetatable({}, {__index = function(_, name)
+                            return moho.unit_methods[name] or moho.entity_methods[name]
+                        end})
+                        Told.__index = Told
+                        function Told:OnKilled() end
+                        function Told:OnLayerChange(new, old)
+                            if self == tank then table.insert(told, 'layer ' .. new .. ' ' .. old) end
+                        end
+                        function Told:OnMotionStateChange(new, old)
+                            if self == tank then table.insert(told, 'state ' .. new .. ' ' .. old) end
+                        end
+                        function Told:OnImpact(with) table.insert(told, 'impact ' .. with) end
+                        function Told:OnTransportDetach(bone, unit)
+                            table.insert(told, 'detached')
+                        end
+                    )")
+                    .ok());
+        lua_pushstring(L, "__osc_unit_script_classes");
+        lua_newtable(L);
+        for (const char* id : {"tank", "lifter", "crane"}) {
+            lua_pushstring(L, id);
+            lua_getglobal(L, "Told");
+            lua_rawset(L, -3);
+        }
+        lua_rawset(L, LUA_REGISTRYINDEX);
+        lua_settop(L, 0);
+    }
+
+    /// Make a unit, a script global named as its blueprint.
+    Unit& make(const std::string& bp, f32 x, f32 z) {
+        REQUIRE(run(bp + " = CreateUnit('" + bp + "', 1, " + std::to_string(x) + ", 10, " +
+                    std::to_string(z) + ")")
+                    .empty());
+        Unit* found = nullptr;
+        sim.entity_registry().for_each_unit([&](osc::sim::Entity& e) {
+            auto& u = static_cast<Unit&>(e);
+            if (u.blueprint_id() == bp && !u.is_dying()) found = &u;
+        });
+        REQUIRE(found);
+        return *found;
+    }
+
+    /// Run `code`, answering its error (empty if none).
+    std::string run(const std::string& code) {
+        auto r = state.do_string(code);
+        lua_settop(state.raw(), 0);
+        return r.ok() ? std::string() : r.error().message;
+    }
+
+    /// What the scripts were told since it was last asked, in order, joined by ", ".
+    std::string told() {
+        REQUIRE(state.do_string("told_text = table.concat(told, ', ') told = {}").ok());
+        lua_getglobal(state.raw(), "told_text");
+        std::string out = lua_tostring(state.raw(), -1);
+        lua_pop(state.raw(), 1);
+        return out;
+    }
+
+    /// Tick until the tank is no longer falling; how many ticks that took.
+    int land(const Unit& tank) {
+        int ticks = 0;
+        for (; ticks < 200 && tank.is_crashing(); ++ticks) sim.tick();
+        return ticks;
+    }
+};
+
+osc::sim::UnitCommand move_to(f32 x, f32 z) {
+    osc::sim::UnitCommand move;
+    move.type = osc::sim::CommandType::Move;
+    move.target_pos = {x, 10.0f, z};
+    return move;
+}
+
+/// A tank aboard an aircraft that flies east with it.
+struct Carried : World {
+    Unit& lifter;
+    Unit& tank;
+
+    explicit Carried(bool water = false)
+        : World(water), lifter(make("lifter", 100.0f, 128.0f)), tank(make("tank", 100.0f, 130.0f)) {
+        lifter.set_transport_capacity(4);
+        tank.attach_to_transport(&lifter, sim.entity_registry(), state.raw());
+        REQUIRE(tank.transport_id() == lifter.entity_id());
+        lifter.push_command(move_to(230.0f, 128.0f), true);
+        for (int i = 0; i < 25; ++i) sim.tick();
+        REQUIRE(lifter.position().y > 16.0f);
+        REQUIRE(tank.position().y == lifter.position().y);
+        REQUIRE(lifter.velocity().x > 1.0f);
+        told();
+    }
+};
+
+/// A tank hung from a crane, `up` over the ground.
+struct Hung : World {
+    Unit& crane;
+    Unit& tank;
+
+    explicit Hung(f32 up, bool water = false, f32 x = 128.0f)
+        : World(water), crane(make("crane", x, 128.0f)), tank(make("tank", x + 2.0f, 128.0f)) {
+        const Vector3 at = crane.position();
+        crane.set_position({at.x, 10.0f + up, at.z});
+        crane.advance_coords();
+        crane.set_layer("Air");
+        crane.set_immobile(true);
+        REQUIRE(run("tank:AttachTo(crane, -1)").empty());
+        for (int i = 0; i < 3; ++i) sim.tick();
+        REQUIRE(tank.position().y > 9.0f + up);
+        told();
+    }
+};
+
+} // namespace
+
+TEST_CASE("A tank let go of in flight falls at the speed it was carried", "[release]") {
+    Carried w;
+    const Vector3 from = w.tank.position();
+    const f32 carried = w.tank.position().x - w.tank.last_position().x;
+    REQUIRE(carried > 0.1f);
+    w.sim.transport_detach_unit(w.lifter, w.tank, w.sim.terrain());
+
+    // Where it hung, on the Air layer, before its transport's script hears of it
+    CHECK_FALSE(w.tank.transport_id());
+    CHECK_FALSE(w.tank.has_unit_state("Attached"));
+    CHECK(w.tank.motion_state() == Unit::MotionState::Ballistic);
+    CHECK(w.told() == "state Ballistic Attached, layer Air Land, detached");
+    CHECK(w.tank.pending_position().y == from.y);
+
+    // Down by gravity, 4.9 a second squared, and on as its transport flew
+    f32 fell = 0.0f;
+    f32 was = w.tank.position().y;
+    for (int i = 0; i < 5; ++i) {
+        w.sim.tick();
+        const f32 step = was - w.tank.position().y;
+        if (i > 0) {
+            CHECK(step - fell == Approx(0.049f).margin(1e-4));
+        }
+        fell = step;
+        was = w.tank.position().y;
+        CHECK(w.tank.position().x - w.tank.last_position().x == Approx(carried).margin(1e-4));
+    }
+    CHECK(w.tank.is_crashing());
+
+    // Down, it is a tank on the ground again
+    CHECK(w.land(w.tank) > 5);
+    CHECK_FALSE(w.tank.is_dying());
+    CHECK(w.tank.motion_state() == Unit::MotionState::None);
+    CHECK(w.tank.layer() == "Land");
+    CHECK(w.tank.position().y == Approx(10.0f).margin(1e-3));
+    CHECK(w.told() == "layer Land Air, state None Ballistic");
+    CHECK(w.tank.velocity().x == 0.0f);
+    const Vector3 at = w.tank.position();
+    for (int i = 0; i < 5; ++i) w.sim.tick();
+    CHECK(w.tank.position().x == at.x);
+    CHECK(w.tank.health() == w.tank.max_health());
+}
+
+TEST_CASE("A falling tank's orders run, and it follows them from where it lands", "[release]") {
+    Carried w;
+    w.sim.transport_detach_unit(w.lifter, w.tank, w.sim.terrain());
+    w.tank.push_command(move_to(150.0f, 160.0f), true);
+    w.sim.tick();
+    REQUIRE(w.tank.is_crashing());
+    REQUIRE(w.tank.command_queue().size() == 1);
+    CHECK(w.tank.command_queue().front().begun);
+    w.land(w.tank);
+    REQUIRE_FALSE(w.tank.is_dying());
+    const f32 landed = w.tank.position().z;
+    CHECK(landed == Approx(128.0f).margin(0.5));
+    for (int i = 0; i < 30; ++i) w.sim.tick();
+    CHECK(w.tank.position().z > landed + 2.0f);
+    CHECK(w.tank.position().y == Approx(10.0f).margin(1e-3));
+}
+
+TEST_CASE("Units that hang from others fall when they are let go of, or skip that", "[release]") {
+    {
+        Hung w(6.0f);
+        REQUIRE(w.run("answer = tank:DetachFrom()").empty());
+        CHECK(w.told() == "state Ballistic Attached, layer Air Land");
+        CHECK(w.land(w.tank) > 5);
+        CHECK(w.tank.position().y == Approx(10.0f).margin(1e-3));
+        CHECK_FALSE(w.tank.is_dying());
+    }
+    {
+        Hung w(6.0f);
+        REQUIRE(w.run("crane:DetachAll(-1)").empty());
+        CHECK(w.tank.is_crashing());
+    }
+    // DetachFrom(true) and DetachAll(bone, true): on the ground by the next tick
+    for (const char* skip : {"tank:DetachFrom(true)", "crane:DetachAll(-1, true)"}) {
+        CAPTURE(skip);
+        Hung w(6.0f);
+        REQUIRE(w.run(skip).empty());
+        CHECK_FALSE(w.tank.is_crashing());
+        w.sim.tick();
+        CHECK(w.told().empty());
+        CHECK(w.tank.position().y == Approx(10.0f).margin(1e-3));
+        CHECK(w.tank.layer() == "Land");
+    }
+    // What held it is destroyed
+    {
+        Hung w(6.0f);
+        REQUIRE(w.run("crane:Destroy()").empty());
+        w.sim.tick();
+        w.sim.tick();
+        CHECK(w.tank.is_crashing());
+        CHECK_FALSE(w.tank.has_unit_state("Attached"));
+        CHECK_FALSE(w.tank.parent_entity_id());
+        w.land(w.tank);
+        CHECK_FALSE(w.tank.is_dying());
+        CHECK(w.tank.position().y == Approx(10.0f).margin(1e-3));
+    }
+}
+
+TEST_CASE("A tank dropped where it can't stand is killed by its landing", "[release]") {
+    // Into the sea
+    {
+        Hung w(12.0f, true);
+        REQUIRE(w.run("tank:DetachFrom()").empty());
+        w.land(w.tank);
+        CHECK(w.tank.is_dying());
+        CHECK(w.tank.motion_state() == Unit::MotionState::Crashed);
+        CHECK(w.tank.position().y == Approx(15.0f).margin(1e-3));
+        CHECK(w.told() == "state Ballistic Attached, layer Air Seabed, layer Water Air, "
+                          "impact Water, state Crashed Ballistic");
+    }
+    // Off the playable area
+    {
+        Hung w(6.0f);
+        w.sim.set_playable_rect(0.0f, 0.0f, 100.0f, 100.0f);
+        REQUIRE(w.run("tank:DetachFrom()").empty());
+        w.land(w.tank);
+        CHECK(w.tank.is_dying());
+        CHECK(w.tank.motion_state() == Unit::MotionState::Crashed);
+    }
+    // On its side: past 48 degrees or so
+    for (const f32 degrees : {40.0f, 60.0f}) {
+        CAPTURE(degrees);
+        Hung w(6.0f);
+        const f32 half = degrees * 3.14159265f / 360.0f;
+        REQUIRE(w.run("tank:DetachFrom()").empty());
+        w.tank.set_orientation({0.0f, 0.0f, std::sin(half), std::cos(half)});
+        w.land(w.tank);
+        CHECK(w.tank.is_dying() == (degrees > 48.0f));
+    }
+}
+
+TEST_CASE("A tank killed aboard falls dead from its transport", "[release]") {
+    Carried w;
+    REQUIRE(w.run("tank:Kill()").empty());
+    CHECK(w.tank.is_dying());
+    CHECK_FALSE(w.tank.transport_id());
+    CHECK(w.tank.is_crashing());
+    CHECK(w.land(w.tank) > 5);
+    CHECK(w.tank.motion_state() == Unit::MotionState::Crashed);
+    CHECK(w.told() == "state Ballistic Attached, layer Air Land, detached, layer Land Air, "
+                      "impact Terrain, state Crashed Ballistic");
+    CHECK_FALSE(w.tank.destroyed());
+}
+
+TEST_CASE("A dead tank with no OnImpact is left to its script where it falls", "[release]") {
+    Carried w;
+    REQUIRE(w.run("Told.OnImpact = nil tank:Kill()").empty());
+    w.land(w.tank);
+    CHECK(w.tank.motion_state() == Unit::MotionState::Crashed);
+    CHECK_FALSE(w.tank.destroyed());
+}
+
+TEST_CASE("A game saved while a tank falls goes on as it would have", "[release][save]") {
+    Carried w;
+    w.sim.transport_detach_unit(w.lifter, w.tank, w.sim.terrain());
+    for (int i = 0; i < 4; ++i) w.sim.tick();
+    REQUIRE(w.tank.is_crashing());
+    const auto bytes = osc::sim::save_sim_state(w.sim);
+    World loaded;
+    REQUIRE(osc::sim::load_sim_state(loaded.sim, bytes).empty());
+    auto* twin = static_cast<Unit*>(loaded.sim.entity_registry().find(w.tank.entity_id()));
+    REQUIRE(twin != nullptr);
+    loaded.sim.entity_registry().for_each_unit(
+        [](osc::sim::Entity& e) { e.set_lua_table_ref(-1); }); // the snapshot has no Lua heap
+    for (int i = 0; i < 40; ++i) {
+        w.sim.tick();
+        loaded.sim.tick();
+        CAPTURE(i);
+        REQUIRE(twin->position().x == w.tank.position().x);
+        REQUIRE(twin->position().y == w.tank.position().y);
+        REQUIRE(twin->motion_state() == w.tank.motion_state());
+    }
+    CHECK_FALSE(w.tank.is_crashing());
+}

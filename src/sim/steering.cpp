@@ -88,11 +88,12 @@ V2 forward(const Unit& u) {
 /// A unit the pass steers: on the ground (or the water), able to move, not
 /// carried, not dying or unfinished.
 bool steers(const Unit& u) {
-    return !u.destroyed() && !u.is_dying() && !u.is_being_built() && !u.is_air_unit() &&
+    return !u.destroyed() && !u.is_dying() && !u.is_being_built() && !u.on_air_layer() &&
            u.max_speed() > 0 && !u.transport_id() && !u.parent_entity_id();
 }
 
-/// CAiSteeringImpl::Execute runs for a carried unit too; its attached motion doesn't move it.
+/// CAiSteeringImpl::Execute runs for a carried unit too, and one that falls: neither's motion
+/// moves it there.
 bool steers_moho(const Unit& u) {
     return !u.destroyed() && !u.is_dying() && !u.is_being_built() && !u.is_air_unit() &&
            u.max_speed() > 0;

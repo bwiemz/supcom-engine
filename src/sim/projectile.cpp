@@ -61,7 +61,7 @@ f32 water_line(const map::Terrain* terrain) {
 /// Whether `e` is on Moho's Air layer, as IgnoresAlly tests it: an aircraft in flight, or a
 /// projectile above the water.
 bool on_air_layer(const Entity& e) {
-    if (e.is_unit()) return static_cast<const Unit&>(e).is_air_unit();
+    if (e.is_unit()) return static_cast<const Unit&>(e).on_air_layer();
     return e.is_projectile() && !static_cast<const Projectile&>(e).in_water;
 }
 

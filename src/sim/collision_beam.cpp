@@ -264,7 +264,7 @@ void check_collision_beam(SimState& sim, lua_State* L, EntityId beam_id, bool be
             if (!beam || beam->destroyed()) return;
             e = registry.find(id);
             if (!allowed || !e || e->destroyed()) continue;
-            if (passes_allies && e->is_unit() && static_cast<const Unit*>(e)->is_air_unit() &&
+            if (passes_allies && e->is_unit() && static_cast<const Unit*>(e)->on_air_layer() &&
                 (e->army() < 0 || !sim.is_enemy(owner_army, e->army()))) {
                 continue;
             }

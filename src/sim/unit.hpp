@@ -1866,7 +1866,10 @@ public:
     /// A new vertical motion event, told to the script (when `L` is given)
     /// as OnMotionVertEventChange(new, old).
     void set_vert_event(const char* event, lua_State* L);
-    bool is_air_unit() const { return layer_.kind() == UnitLayer::Air; }
+    /// In the air as aircraft are: on the Air layer, and not a ground unit that falls through it.
+    bool is_air_unit() const { return on_air_layer() && (can_fly() || !is_crashing()); }
+    /// On Moho's Air layer, whatever put it there.
+    bool on_air_layer() const { return layer_.kind() == UnitLayer::Air; }
     /// An aircraft, flying or landed (MotionType Air).
     bool can_fly() const { return motion_type_.kind() == MotionType::Air; }
     /// An experimental aircraft made by script starts on the ground (Moho's
@@ -2218,12 +2221,13 @@ public:
     void advance_coords() override;
     bool needs_coord_advance() const override;
 
-    /// Moho's CUnitMotion motion state (EUnitMotionState), as a killed aircraft goes through it:
-    /// Ballistic from the step after it dies in flight, Crashed once its fall has met the ground
-    /// or the water. Scripts hear each change (OnMotionStateChange).
+    /// Moho's CUnitMotion motion state (EUnitMotionState): Ballistic as a unit falls (a killed
+    /// aircraft from the step after it dies in flight, a ground unit let go of in the air), then
+    /// Crashed if it is dead where it meets the ground or the water, None if not. Scripts hear
+    /// each change (OnMotionStateChange).
     enum class MotionState : u8 { None, Ballistic, Crashed };
     MotionState motion_state() const { return motion_state_; }
-    /// Falling, as a killed aircraft does (Ballistic).
+    /// Falling (Ballistic), dead or alive.
     bool is_crashing() const { return motion_state_ == MotionState::Ballistic; }
     /// The torque per unit mass, in world axes, that keeps turning a falling unit (CUnitMotion's
     /// mTorque): drawn as it starts to fall.
@@ -2597,6 +2601,13 @@ public:
     /// origin without one): our AttachPoint bone, or centre, on it, facing
     /// as it does.
     void hang_from(const Unit& transport);
+    /// Moho's CUnitMotion::NotifyDetached, once what held the unit (at orientation `holder`) has
+    /// let go of it: an aircraft flies on from there, any other falls, or with `skip_ballistic`
+    /// is put on the ground by its next tick. Over no `terrain` nothing falls.
+    void let_go(const Quaternion& holder, bool skip_ballistic, const map::Terrain* terrain,
+                lua_State* L);
+    /// What held it is gone, never having let go (MotionTick's Attached, with no attach target).
+    void lose_holder(const map::Terrain* terrain, lua_State* L);
 
     // Carrier storage (M206q; Moho's CAiTransportImpl storage): units a
     // carrier keeps inside -- the aircraft it builds -- beside its cargo
@@ -2671,11 +2682,12 @@ public:
     /// than dropping cargo: a CARRIER that is an air (or pod) staging
     /// platform, with something stored (Moho's dispatch of TransportUnload).
     bool launches_on_unload() const;
-    /// Drop those of `ids` still aboard, in cargo order: each is set down
-    /// where it hung, level, and on the ground when `terrain` is given (M206n).
+    /// Drop those of `ids` still aboard, in cargo order. Over `terrain` a ground unit falls from
+    /// where it hung (let_go), or with `skip_ballistic` is set down on the ground there, level.
     /// Moho's Unit::DetachFrom (`heard` false) leaves out OnTransportDetach.
     void detach_cargo(std::vector<EntityId> ids, EntityRegistry& registry, lua_State* L,
-                      const map::Terrain* terrain = nullptr, bool heard = true);
+                      const map::Terrain* terrain = nullptr, bool heard = true,
+                      bool skip_ballistic = false);
     /// Whether the unit's footprint fits the ground where it is (Moho's
     /// SFootprint::FitsAt): every cell under it passable for it.
     bool footprint_fits(const map::PathfindingGrid& grid) const;
@@ -3137,6 +3149,9 @@ private:
     void transition_between_layers();
     void take_step(f64 dt, SimContext& ctx, bool known_stationary = false);
     void take_dead_step(f64 dt, SimContext& ctx);
+    /// The step of a living unit that falls: Moho's MotionTick in UMS_Ballistic, with no move of
+    /// its own (CalcMoveBallistic).
+    void take_falling_step(f64 dt, SimContext& ctx);
     /// CalcMoveLand, CalcMoveHover or CalcMoveWater of a dead unit, none of them with
     /// CalcMoveCommon's move, then MoveTo.
     void step_dead_on_surface(const map::Terrain* terrain, SimRandom& random, lua_State* L,
@@ -3397,7 +3412,12 @@ private:
     /// CalcMoveBallistic: a tick's fall under gravity, turned by its tumble, to where it meets
     /// the ground or the water.
     void fall(const map::Terrain* terrain, lua_State* L, SimState* sim);
-    void set_motion_state(MotionState next, lua_State* L);
+    /// (`from`: the state its script hears it was in, if not its last: "Attached")
+    void set_motion_state(MotionState next, lua_State* L, const char* from = nullptr);
+    /// Whether a unit that fell alive lives where it lands (CalcMoveBallistic): its footprint fits
+    /// there (`from`, where its last step began), it is on the playable area, and it is upright.
+    bool survives_landing(const Vector3& from, const map::Terrain* terrain,
+                          const SimState& sim) const;
     /// A transport flies to the point and drops all its cargo.
     OrderStep order_transport_unload(UnitCommand& cmd, SimContext& ctx);
     /// Whether any of `ids` (none: any cargo at all) is aboard.

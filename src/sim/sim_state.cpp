@@ -1184,8 +1184,9 @@ void SimState::crash_impact(Unit& unit, const char* surface) {
     // Nothing will play this death out (no OnImpact, or it broke):
     // finish it, as Kill does when OnKilled fails, rather than leave
     // a dead unit lying there forever.
+    // But one that isn't an aircraft plays its death out from OnKilled, wherever it is.
     e = entity_registry_.find(id);
-    if (handled || !e || e->destroyed()) {
+    if (handled || !e || e->destroyed() || !static_cast<Unit*>(e)->can_fly()) {
         return;
     }
     if (e->lua_table_ref() >= 0) {
@@ -4474,7 +4475,7 @@ void SimState::update_entities() {
             if (!ce || ce->walk() != Entity::Walk::Stepping || !ce->is_unit()) continue;
             const auto* cu = static_cast<const Unit*>(ce);
             if (cu->destroyed() || cu->is_dying() || cu->parent_entity_id() || cu->transport_id() ||
-                cu->is_stationary_step_fast_path()) {
+                cu->is_crashing() || cu->is_stationary_step_fast_path()) {
                 continue;
             }
             unit_jobs.push_back({j, cu, cu->is_air_unit() ? aircraft++ : 0u});
@@ -5020,7 +5021,7 @@ void SimState::separate_ground_units() {
     entity_registry_.for_each_unit([&](Entity& e) {
         auto& u = static_cast<Unit&>(e);
         u.set_jostled(false);
-        if (u.destroyed() || u.is_dying() || u.is_air_unit() || u.max_speed() <= 0 ||
+        if (u.destroyed() || u.is_dying() || u.on_air_layer() || u.max_speed() <= 0 ||
             u.is_being_built() || u.transport_id() || u.parent_entity_id()) {
             return;
         }
