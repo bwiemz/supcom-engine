@@ -581,6 +581,29 @@ TEST_CASE("A thread waiting for a manipulator a thread sets done runs in that pa
     CHECK(heard[2] == "W" + heard[0].substr(1));
 }
 
+TEST_CASE("A thread waiting for a manipulator of a unit that dies goes on and ends",
+          "[tick-phases][threads]") {
+    Phases w;
+    w.make("tank", "tank", 1, 100.0f, 100.0f);
+    REQUIRE(w.run("resumed = false weak = setmetatable({}, {__mode = 'v'})"
+                  " local m = CreateRotator(tank, 0, 'y', 90, 1)"
+                  " local held = {} weak[1] = held"
+                  " ForkThread(function()"
+                  "   WaitFor(m) m:Enable() held.done = true resumed = true"
+                  " end)"));
+    w.sim.tick();
+    w.sim.tick();
+    REQUIRE(w.run("assert(not resumed)"));
+    REQUIRE(w.sim.thread_manager().active_count() == 1);
+
+    REQUIRE(w.run("EM.Destroy(tank)"));
+    tick_until([&] { w.sim.tick(); }, "the waiter goes on", 3,
+               [&] { return w.sim.thread_manager().active_count() == 0; });
+    CHECK(w.run("assert(resumed)"));
+    lua_setgcthreshold(w.state.raw(), 0);
+    CHECK(w.run("assert(not weak[1])"));
+}
+
 TEST_CASE("Any unit takes an IssuePause; only one with RULEUCC_Pause or RULEUTC_GenericToggle "
           "pauses",
           "[tick-phases][commands]") {

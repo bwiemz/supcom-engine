@@ -6268,11 +6268,31 @@ void detach_manipulator_table(lua_State* L, Manipulator& m) {
     m.set_lua_table_ref(LUA_NOREF);
 }
 
+void wake_waiters(Manipulator& m, lua_State* L) {
+    if (!L || !m.has_waiting_thread()) {
+        return;
+    }
+    lua_pushstring(L, "osc_thread_mgr");
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    auto* tmgr = static_cast<ThreadManager*>(lua_touserdata(L, -1));
+    lua_pop(L, 1);
+    if (tmgr) {
+        auto* sim = get_sim(L);
+        if (sim) {
+            tmgr->wake(m, sim->tick_count());
+        }
+    }
+    m.clear_waiting_thread();
+}
+
 } // namespace
 
 void Unit::release_manipulators(lua_State* L) {
     manipulators_deferred_ = false;
-    for (auto& m : manipulators_) detach_manipulator_table(L, *m);
+    for (auto& m : manipulators_) {
+        wake_waiters(*m, L);
+        detach_manipulator_table(L, *m);
+    }
     manipulators_.clear();
     pose_order_.clear();
     rebuild_manipulator_flags();
@@ -6426,20 +6446,9 @@ bool aims_straight_while_disabled(const Manipulator& m) {
 /// A thread waiting for `m` goes on once it is at its goal -- reached in this
 /// tick, or set so between ticks (an animator a script sets to rate 0, say).
 void wake_waiting_thread(Manipulator& m, lua_State* L) {
-    if (!m.is_at_goal() || !m.has_waiting_thread()) {
-        return;
+    if (m.is_at_goal()) {
+        wake_waiters(m, L);
     }
-    lua_pushstring(L, "osc_thread_mgr");
-    lua_rawget(L, LUA_REGISTRYINDEX);
-    auto* tmgr = static_cast<ThreadManager*>(lua_touserdata(L, -1));
-    lua_pop(L, 1);
-    if (tmgr) {
-        auto* sim = get_sim(L);
-        if (sim) {
-            tmgr->wake(m, sim->tick_count());
-        }
-    }
-    m.clear_waiting_thread();
 }
 
 } // namespace
