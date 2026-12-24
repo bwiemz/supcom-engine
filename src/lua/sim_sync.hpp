@@ -62,6 +62,7 @@ struct UserArmyData {
     bool human = false;
     bool out_of_game = false;
     bool show_score = false;
+    bool resource_sharing = false;
     std::optional<std::vector<u32>> command_sources; ///< none before the session numbers them
 };
 

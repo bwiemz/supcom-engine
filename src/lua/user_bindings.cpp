@@ -1428,8 +1428,10 @@ static int l_GetResourceSharing(lua_State* L) {
         return 0;
     }
     const int army = focus_army(L);
-    const auto* brain = army >= 0 ? sim->get_army(army) : nullptr;
-    lua_pushboolean(L, brain && brain->resource_sharing() ? 1 : 0);
+    const std::vector<UserArmyData>& armies = user_armies(L);
+    const bool shares = army >= 0 && static_cast<size_t>(army) < armies.size() &&
+                        armies[static_cast<size_t>(army)].resource_sharing;
+    lua_pushboolean(L, shares ? 1 : 0);
     return 1;
 }
 

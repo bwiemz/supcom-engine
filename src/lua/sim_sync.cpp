@@ -187,6 +187,7 @@ std::optional<std::vector<UserArmyData>> capture_armies(lua_State* sim_L) {
         army.human = brain.is_human();
         army.out_of_game = brain.is_defeated();
         army.show_score = brain.show_score();
+        army.resource_sharing = brain.resource_sharing();
         if (sim->command_sources_known()) {
             army.command_sources = sim->army_command_sources(static_cast<i32>(i));
         }

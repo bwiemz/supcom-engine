@@ -340,6 +340,34 @@ TEST_CASE("GetArmiesTable gives the armies as the last beat delivered left them"
     CHECK(ArmyWorld::run(w.ui, kArmyAfter).empty());
 }
 
+TEST_CASE("GetResourceSharing answers as the last beat delivered left the focus army",
+          "[session][sync]") {
+    ArmyWorld w;
+    w.deliver();
+    const char* const shares = "assert(GetResourceSharing() == true)";
+    REQUIRE(ArmyWorld::run(w.ui, shares).empty());
+    lua_State* S = w.sim_lua.raw();
+    lua_newtable(S);
+    lua_pushstring(S, "_c_object");
+    lua_pushlightuserdata(S, w.sim.get_army(0));
+    lua_rawset(S, -3);
+    lua_setglobal(S, "brain");
+    const char* const stop = "moho.aibrain_methods.SetResourceSharing(brain, false)";
+    SECTION("ticks on the main thread") {
+        CHECK(ArmyWorld::run(w.sim_lua, stop).empty());
+        w.sync.queue(S, w.ui.raw());
+        CHECK(ArmyWorld::run(w.ui, shares).empty());
+    }
+    SECTION("ticks on the sim's thread") {
+        w.tick_on_thread(stop, shares);
+        CHECK(ArmyWorld::run(w.ui, shares).empty());
+        w.collect();
+        CHECK(ArmyWorld::run(w.ui, shares).empty());
+    }
+    w.deliver();
+    CHECK(ArmyWorld::run(w.ui, "assert(GetResourceSharing() == false)").empty());
+}
+
 TEST_CASE("GetArmiesTable's focusArmy is 1-based, and -1 for an observer", "[session]") {
     ArmyWorld w;
     CHECK(ArmyWorld::run(w.ui, "assert(GetArmiesTable().focusArmy == 1)").empty());

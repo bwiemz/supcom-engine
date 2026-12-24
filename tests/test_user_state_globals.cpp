@@ -16,6 +16,7 @@
 #include "lua/user_bindings.hpp"
 #include "sim/army_brain.hpp"
 #include "sim/bone_data.hpp"
+#include "sim/lua_sim.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/pose.hpp"
 #include "sim/sim_state.hpp"
@@ -161,9 +162,13 @@ TEST_CASE("GetResourceSharing asks of the focus army", "[ui][economy]") {
     UiGame g;
     // An army shares its overflow until its brain says otherwise.
     CHECK(run(g.ui, "assert(GetResourceSharing() == true)").empty());
+    osc::sim::set_sim(g.sim_lua.raw(), &g.sim);
+    osc::lua::SyncQueue sync;
+    sync.deliver(g.sim_lua.raw(), g.ui.raw());
     g.sim.get_army(0)->set_resource_sharing(false);
+    CHECK(run(g.ui, "assert(GetResourceSharing() == true)").empty());
+    sync.deliver(g.sim_lua.raw(), g.ui.raw());
     CHECK(run(g.ui, "assert(GetResourceSharing() == false)").empty());
-    g.sim.get_army(1)->set_resource_sharing(true);
     osc::lua::set_focus_army(nullptr, g.ui.raw(), 1);
     CHECK(run(g.ui, "assert(GetResourceSharing() == true)").empty());
     // An observer has none.
