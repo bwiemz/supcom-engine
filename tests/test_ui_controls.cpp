@@ -1145,6 +1145,56 @@ TEST_CASE("A dragger ends only on the release of the button it was posted for",
     CHECK(f.check("not pcall(PostDragger, GetFrame(0), 'SPACE', {})"));
 }
 
+TEST_CASE("The hover follows the mouse while a dragger is held", "[ui][lua][input]") {
+    InputFixture f;
+    // A button as retail's button.lua: it clicks on a release only while over it.
+    f.run(R"(
+        button = box('button', GetFrame(0), 0, 0, 100, 100, 1)
+        other = box('other', GetFrame(0), 200, 0, 300, 100, 1)
+        over, clicks, told = false, 0, ''
+        button.HandleEvent = function(self, event)
+            if event.Type == 'MouseEnter' then
+                over = true
+            elseif event.Type == 'MouseExit' then
+                over = false
+            elseif event.Type == 'ButtonPress' then
+                PostDragger(GetFrame(0), event.Modifiers.Left and 'LBUTTON' or 'RBUTTON', {
+                    OnMove = function() told = over and 'over' or 'off' end,
+                    OnRelease = function() if over then clicks = clicks + 1 end end,
+                })
+            end
+            return true
+        end
+    )");
+    // Far enough apart that the second isn't a double-click
+    double now = 0.0;
+    const auto press = [&] {
+        f.dispatch.on_cursor_pos(50, 50);
+        f.dispatch.on_mouse_button(GLFW_MOUSE_BUTTON_LEFT, GLFW_PRESS, 0, now += 10.0);
+        f.deliver();
+    };
+    const auto release = [&] {
+        f.dispatch.on_mouse_button(GLFW_MOUSE_BUTTON_LEFT, GLFW_RELEASE, 0);
+        f.deliver();
+    };
+
+    press();
+    f.dispatch.on_cursor_pos(250, 50);
+    f.deliver();
+    CHECK(f.check("over == false and told == 'off'"));
+    CHECK(f.check("whos('MouseEnter') == 'other'"));
+    release();
+    CHECK(f.check("clicks == 0"));
+
+    press();
+    f.dispatch.on_cursor_pos(250, 50);
+    f.dispatch.on_cursor_pos(60, 60);
+    f.deliver();
+    CHECK(f.check("told == 'over'"));
+    release();
+    CHECK(f.check("clicks == 1"));
+}
+
 TEST_CASE("An input capture takes the mouse and the keys, as Moho's", "[ui][lua][input]") {
     InputFixture f;
     f.run(R"(

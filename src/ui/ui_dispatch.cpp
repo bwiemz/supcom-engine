@@ -571,6 +571,17 @@ void UIDispatch::dispatch_events(lua_State* L, UIControlRegistry& registry) {
         if (hover_control_ && hover_control_->destroyed())
             hover_control_ = nullptr;
 
+        // Mouse enter and exit for every mouse event, before a dragger sees it
+        // (Moho's CMauiEventMapper::OnMouseMove)
+        UIControl* target = nullptr;
+        if (!is_key_event(ev) && ev.type != UIEventType::CHAR) {
+            target = mouse_target(L, registry, ev.mouse_x, ev.mouse_y);
+            set_hover(L, target, ev);
+            if (target && target->destroyed()) {
+                target = nullptr;
+            }
+        }
+
         // Check for active dragger — intercepts mouse events
         lua_pushstring(L, "__osc_active_dragger");
         lua_rawget(L, LUA_REGISTRYINDEX);
@@ -683,14 +694,6 @@ void UIDispatch::dispatch_events(lua_State* L, UIControlRegistry& registry) {
         // its children (Moho).
         UIControl* const capture = registry.input_capture();
         UIControl* const hit_root = capture ? capture : root_frame(L);
-        UIControl* target = mouse_target(L, registry, ev.mouse_x, ev.mouse_y);
-
-        // Mouse enter/exit tracking -- fire HandleEvent with MouseEnter/MouseExit
-        // FA's Button.HandleEvent expects {Type='MouseEnter'} and {Type='MouseExit'}.
-        // On a press or release too, not only on motion: a button made under the
-        // mouse earlier in this batch is told the mouse is over it before its click.
-        set_hover(L, target, ev);
-        if (target && target->destroyed()) target = nullptr;
 
         if (ev.type == UIEventType::MOUSE_MOTION) {
             hover_item_list(L, target, ev);
