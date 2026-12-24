@@ -1019,8 +1019,8 @@ public:
 
     static constexpr f64 SECONDS_PER_TICK = 0.1;
     /// Every this many ticks the sim forces a full collection of its Lua
-    /// state, as Moho's Sim::AdvanceBeat does (faf-re Sim.cpp). From the
-    /// first beat these are its only collections (lua_setmanualgc, M208c):
+    /// state, as Moho's Sim::AdvanceBeat does (faf-re Sim.cpp). After the
+    /// first beat's these are its only collections (lua_setmanualgc, M208c):
     /// Lua 5.0 also collects when its heap doubles, which the late game's
     /// never did, and which would fall on different ticks on different
     /// builds (see SimState::tick). The heap is mostly live

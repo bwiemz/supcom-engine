@@ -3463,6 +3463,7 @@ void SimState::tick() {
     // - the blueprints, loaded and modded by now, freeze: half the live heap,
     //   which each collection would mark and sweep again;
     // - the last collection's sweep runs a slice a beat;
+    // - one full collection now, so loading's garbage is gone on every peer;
     // - the sim collects only on its schedule (M208c). Lua's own threshold
     //   follows the heap's byte count, which isn't game state: it differs
     //   between builds (Instruction is 8 bytes on Linux, 4 on Windows) and
@@ -3487,6 +3488,7 @@ void SimState::tick() {
             lua_sharefrozen(L_);
             lua_setlazysweep(L_, 1);
             lua_setmanualgc(L_, 1);
+            lua_setgcthreshold(L_, 0);
         }
         {
             PROFILE_ZONE("Sim::lua_sweep");
