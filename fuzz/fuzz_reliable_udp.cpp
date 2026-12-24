@@ -16,8 +16,14 @@ public:
         incoming_.emplace_back(from, std::move(dgram));
     }
 
-    void send_to(const osc::sim::UdpAddress& /*to*/,
-                 const std::vector<osc::u8>& /*datagram*/) override {}
+    /// A hello is answered with a cookie to bring back (type 7, then the tag
+    /// and it): the peers do, or none would get a stream to send more to.
+    void send_to(const osc::sim::UdpAddress& to, const std::vector<osc::u8>& datagram) override {
+        if (datagram.size() < 2 || datagram[1] != 7) return;
+        std::vector<osc::u8> hello = datagram;
+        hello[1] = 1;
+        incoming_.emplace_back(to, std::move(hello));
+    }
 
     std::vector<std::pair<osc::sim::UdpAddress, std::vector<osc::u8>>> receive() override {
         std::vector<std::pair<osc::sim::UdpAddress, std::vector<osc::u8>>> out;

@@ -8,6 +8,7 @@
 
 #include <chrono>
 #include <map>
+#include <memory>
 #include <random>
 #include <thread>
 #include <utility>
@@ -341,19 +342,45 @@ TEST_CASE("Reliable UDP over the loopback's real sockets (M220c)", "[udp]") {
 TEST_CASE("ReliableUdp caps flood streams and stays fast with O(1) lookup", "[udp][security]") {
     Pair p;
     p.host.listen(true);
-    // Flood with 2,000 distinct peer hellos; cap limits live streams and bye reaps them.
+    // Flood with 2,000 peers' hellos, none of whom hears the answer (their
+    // addresses aren't the sender's): none has a stream.
     for (osc::u16 port = 10000; port < 12000; ++port) {
         const UdpAddress spoof{0x0A000001u, port};
         std::vector<u8> hello{0xA7, 1, 1, 0, 0, 0};
         p.net.send(spoof, kHost, hello);
     }
     p.host.pump(p.net.now);
-    const auto accepted = p.host.take_accepted();
-    CHECK(accepted.size() <= ReliableUdp::kMaxStreams);
+    CHECK(p.host.take_accepted().empty());
+    // Nor does one that makes up what it should have heard.
+    std::vector<u8> guess{0xA7, 1, 1, 0, 0, 0};
+    guess.resize(14, 0x5A);
+    p.net.send(UdpAddress{0x0A000001u, 9999}, kHost, guess);
+    p.host.pump(p.net.now);
+    CHECK(p.host.take_accepted().empty());
+    // Many who do hear it: so many streams, and no more.
+    struct Caller {
+        Port port;
+        ReliableUdp udp{port};
+        explicit Caller(Network& net, osc::u16 at) : port(net, {0x0A000002u, at}) {}
+    };
+    std::vector<std::unique_ptr<Caller>> callers;
+    for (osc::u16 port = 1; port <= ReliableUdp::kMaxStreams + 100; ++port) {
+        callers.push_back(std::make_unique<Caller>(p.net, port));
+        callers.back()->udp.connect(kHost, p.net.now);
+    }
+    std::vector<u32> accepted;
+    for (int i = 0; i < 4; ++i) {
+        p.net.now += 10;
+        for (const auto& c : callers) c->udp.pump(p.net.now);
+        p.host.pump(p.net.now);
+        for (const u32 id : p.host.take_accepted()) accepted.push_back(id);
+    }
+    CHECK(accepted.size() == ReliableUdp::kMaxStreams);
     // Closing and pumping reaps closed streams so new peers can connect cleanly.
     for (u32 id : accepted) {
         p.host.close(id);
     }
+    callers.clear();
     p.net.now += ReliableUdp::kLostMs + 500;
     p.host.pump(p.net.now);
     // Normal peer can now connect cleanly.
