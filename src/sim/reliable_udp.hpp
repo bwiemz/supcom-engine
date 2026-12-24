@@ -148,6 +148,9 @@ private:
     i64 now_ = 0;
     std::map<u32, std::unique_ptr<Stream>> streams_;
     std::unordered_map<u64, u32> addr_to_stream_;
+    /// The last stream ended with each address, by its tag: a peer that sends on, on that
+    /// stream, missed the goodbye, and is told again. At most kMaxStreams of them.
+    std::unordered_map<u64, u32> ended_;
     std::vector<u32> accepted_;
     std::array<u8, 32> secret_{}; ///< keys the cookies (random)
 
@@ -162,6 +165,8 @@ private:
     void on_datagram(const UdpAddress& from, const std::vector<u8>& d);
     void flush(Stream& s);
     void send_control(const Stream& s, u8 type) const;
+    /// Goodbye again to one who sends on, on a stream that ended here.
+    void answer_ended(const UdpAddress& from, u32 tag) const;
     /// What a hello from `a` with `tag` must bring back to be answered.
     u64 cookie(const UdpAddress& a, u32 tag) const;
 };

@@ -311,6 +311,13 @@ void ReliableUdp::mark_closed(u32 id, Stream& s) {
         it != addr_to_stream_.end() && it->second == id) {
         addr_to_stream_.erase(it);
     }
+    if (ended_.size() >= kMaxStreams && !ended_.contains(key)) ended_.erase(ended_.begin());
+    ended_[key] = s.tag;
+}
+
+void ReliableUdp::answer_ended(const UdpAddress& from, u32 tag) const {
+    const auto it = ended_.find(addr_key(from));
+    if (it != ended_.end() && it->second == tag) port_.send_to(from, header(kBye, tag));
 }
 
 void ReliableUdp::reap_closed_streams() {
@@ -390,7 +397,10 @@ void ReliableUdp::on_datagram(const UdpAddress& from, const std::vector<u8>& d) 
         accepted_.push_back(id);
         return;
     }
-    if (!s || s->tag != tag) return; // another stream's, or a stale one's
+    if (!s || s->tag != tag) { // another stream's, or a stale one's
+        if (type != kBye) answer_ended(from, tag);
+        return;
+    }
     s->last_heard = now_;
     const auto acknowledge = [&](u32 next) {
         auto end = s->unacked.lower_bound(next);

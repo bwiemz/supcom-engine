@@ -45,10 +45,16 @@ struct Network {
     /// Data datagrams sent, and those sent again (by sender and segment)
     size_t data = 0;
     size_t resent = 0;
+    /// Goodbyes still to be lost, whatever `loss` says
+    int lose_byes = 0;
     std::map<std::pair<UdpAddress, u32>, int> segments;
 
     void send(const UdpAddress& from, const UdpAddress& to, const std::vector<u8>& d) {
         ++sent;
+        if (d.size() >= 6 && d[1] == 5 && lose_byes > 0) {
+            --lose_byes;
+            return;
+        }
         if (d.size() >= 14 && d[1] == 3) { // a data segment: u32 seq at 6
             ++data;
             const u32 seq = d[6] | (d[7] << 8) | (d[8] << 16) | (static_cast<u32>(d[9]) << 24);
@@ -192,25 +198,52 @@ TEST_CASE("A reliable UDP stream survives loss, duplicates and reordering (M220c
 
 TEST_CASE("Closing a reliable UDP stream delivers what was sent, then says goodbye (M220c)",
           "[udp]") {
+    // What is lost depends on the standard library's distributions too: many seeds, so that
+    // every platform's runs lose the goodbye in some of them.
+    for (u32 seed = 0; seed < 40; ++seed) {
+        CAPTURE(seed);
+        Pair p;
+        p.net.rng.seed(seed);
+        p.net.loss = 0.2;
+        p.net.delay = 30;
+        REQUIRE(p.open());
+        const auto last = bytes(20000, 5);
+        REQUIRE(p.host.send(p.to_joiner, last.data(), last.size()));
+        p.host.close(p.to_joiner);
+        CHECK(p.host.state(p.to_joiner) == State::Closing);
+        CHECK_FALSE(p.host.send(p.to_joiner, last.data(), 1)); // closed here
+        std::vector<u8> got;
+        REQUIRE(p.run(20000, [&] {
+            const auto x = p.joiner.take_received(p.to_host);
+            got.insert(got.end(), x.begin(), x.end());
+            return p.joiner.state(p.to_host) == State::Closed;
+        }));
+        const auto rest = p.joiner.take_received(p.to_host);
+        got.insert(got.end(), rest.begin(), rest.end());
+        CHECK(got == last);
+        REQUIRE(p.run(2000, [&] { return p.host.state(p.to_joiner) == State::Closed; }));
+    }
+}
+
+TEST_CASE("A goodbye that is lost is said again to a peer that sends on", "[udp]") {
     Pair p;
-    p.net.loss = 0.2;
-    p.net.delay = 30;
     REQUIRE(p.open());
-    const auto last = bytes(20000, 5);
-    REQUIRE(p.host.send(p.to_joiner, last.data(), last.size()));
+    p.net.lose_byes = 2;
     p.host.close(p.to_joiner);
-    CHECK(p.host.state(p.to_joiner) == State::Closing);
-    CHECK_FALSE(p.host.send(p.to_joiner, last.data(), 1)); // closed here
-    std::vector<u8> got;
-    REQUIRE(p.run(20000, [&] {
-        const auto x = p.joiner.take_received(p.to_host);
-        got.insert(got.end(), x.begin(), x.end());
-        return p.joiner.state(p.to_host) == State::Closed;
-    }));
-    const auto rest = p.joiner.take_received(p.to_host);
-    got.insert(got.end(), rest.begin(), rest.end());
-    CHECK(got == last);
-    REQUIRE(p.run(2000, [&] { return p.host.state(p.to_joiner) == State::Closed; }));
+    REQUIRE(p.run(100, [&] { return p.host.state(p.to_joiner) == State::Closed; }));
+    CHECK(p.joiner.state(p.to_host) == State::Open);
+    // Its keepalives, one a second, are answered: the second gets it
+    REQUIRE(p.run(500, [&] { return p.joiner.state(p.to_host) == State::Closed; }));
+    CHECK(p.net.lose_byes == 0);
+
+    // One whose stream never was hears nothing, nor does a goodbye bring one
+    const size_t before = p.net.sent;
+    const UdpAddress stranger{0x0A000001u, 7};
+    p.net.send(stranger, kHost, {0xA7, 4, 1, 0, 0, 0, 0, 0, 0, 0});
+    p.net.send(kJoiner, kHost, {0xA7, 5, 1, 0, 0, 0});
+    p.net.now += 10;
+    p.host.pump(p.net.now);
+    CHECK(p.net.sent == before + 2);
 }
 
 TEST_CASE("A reliable UDP stream waits for a quiet peer, however long (M220c)", "[udp]") {
