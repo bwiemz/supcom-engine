@@ -145,6 +145,7 @@ public:
         ui_dispatch_.forget_controls();
         movie_textures_.forget();
         cached_world_shapes_.clear();
+        scene_views_.clear();
     }
     /// The UI's input, as the window's callbacks feed it (a scripted test
     /// clicks through it as a player would).
@@ -265,6 +266,7 @@ public:
     CameraSet& cameras() { return cameras_; }
     Camera& add_camera(const std::string& name);
     std::vector<SceneView> drawn_views() const;
+    const std::vector<SceneView>& scene_views() const { return scene_views_; }
     SceneView view_at(f32 x, f32 y) const;
     SceneView view_of(const Camera* camera) const;
     std::vector<SceneView> ui_views() const;

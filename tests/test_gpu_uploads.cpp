@@ -4,6 +4,8 @@
 #include "blueprints/blueprint_store.hpp"
 #include "lua/blueprint_bindings.hpp"
 #include "lua/lua_state.hpp"
+#include "lua/moho_bindings.hpp"
+#include "lua/user_bindings.hpp"
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
 #include "renderer/camera.hpp"
@@ -20,6 +22,7 @@
 #include "renderer/vision_renderer.hpp"
 #include "renderer/vk_cmd.hpp"
 #include "sim/decal.hpp"
+#include "sim/sim_state.hpp"
 #include "sim/world_snapshot.hpp"
 #include "support/memory_mount.hpp"
 #include "support/vulkan_device.hpp"
@@ -1624,4 +1627,69 @@ TEST_CASE("A scene over blueprints loaded again forgets the last game's meshes",
     CHECK(meshes.get_or_load_lod_set(osc::InternedString("b"), second.raw()) != nullptr);
     CHECK(meshes.get_file("/meshes/late.scm", "", "Unit") != nullptr);
     r.clear_scene();
+}
+
+TEST_CASE("A replaced UI's split views aren't drawn", "[renderer][ui]") {
+    if (!osc::test::vulkan_device()) {
+        SKIP("no Vulkan device");
+    }
+
+    osc::vfs::VirtualFileSystem vfs;
+    vfs.mount("/", std::make_unique<osc::test::MemoryMount>());
+    osc::renderer::Renderer r;
+    REQUIRE(r.init(800, 600, "replaced_views", /*offscreen=*/true));
+    r.init_ui_caches(&vfs);
+
+    const auto make_ui = [&](osc::lua::LuaState& lua, osc::sim::SimState& sim,
+                             osc::ui::UIControlRegistry& registry, const char* views) {
+        osc::lua::register_moho_bindings(lua, sim);
+        osc::lua::register_ui_bindings(lua, registry);
+        osc::lua::register_user_bindings(lua);
+        lua_State* L = lua.raw();
+        lua_pushstring(L, "__osc_renderer");
+        lua_pushlightuserdata(L, &r);
+        lua_rawset(L, LUA_REGISTRYINDEX);
+        const std::string code = std::string(R"(
+            drawn = 0
+            local function view(camera, left, width)
+                local v = {}
+                setmetatable(v, { __index = moho.UIWorldView })
+                moho.UIWorldView.__init(v, GetFrame(0), camera)
+                rawset(v, 'Left', left) rawset(v, 'Top', 0)
+                rawset(v, 'Right', left + width) rawset(v, 'Bottom', 600)
+                rawset(v, 'Width', width) rawset(v, 'Height', 600)
+                rawset(v, 'Depth', 1)
+                v:SetCustomRender(true)
+                v.OnRenderWorld = function() drawn = drawn + 1 end
+            end
+        )") + views;
+        const auto result = lua.do_string(code);
+        INFO((result.ok() ? std::string() : result.error().message));
+        REQUIRE(result.ok());
+    };
+
+    osc::sim::WorldEvents events;
+    const osc::sim::FrameView view;
+    {
+        osc::lua::LuaState lua;
+        osc::sim::SimState sim(lua.raw(), nullptr);
+        osc::ui::UIControlRegistry registry;
+        make_ui(lua, sim, registry, "view('WorldCamera', 0, 400) view('WorldCamera2', 400, 400)");
+        r.prepare_live_and_ui(view, events, nullptr, lua.raw(), &registry);
+        r.prepare_live_and_ui(view, events, nullptr, lua.raw(), &registry);
+        REQUIRE(r.drawn_views().size() == 2);
+        r.forget_ui_controls();
+    }
+
+    osc::lua::LuaState lua;
+    osc::sim::SimState sim(lua.raw(), nullptr);
+    osc::ui::UIControlRegistry registry;
+    make_ui(lua, sim, registry, "view('WorldCamera', 0, 800)");
+    CHECK(r.drawn_views().size() == 1);
+    r.prepare_live_and_ui(view, events, nullptr, lua.raw(), &registry);
+    CHECK(r.drawn_views().size() == 1);
+    CHECK(r.camera().viewport_width() == 800.0f);
+    const auto drawn = lua.do_string("assert(drawn == 1, 'drawn ' .. drawn)");
+    INFO((drawn.ok() ? std::string() : drawn.error().message));
+    CHECK(drawn.ok());
 }

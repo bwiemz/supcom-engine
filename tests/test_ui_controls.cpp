@@ -458,6 +458,43 @@ TEST_CASE("mouse_over_ui reuses Renderer's persistent UIDispatch alpha mask cach
     CHECK_FALSE(osc::app::mouse_over_ui(L, 15.5, 11.5));
 }
 
+TEST_CASE("forget_ui_controls drops the old UI's world views", "[ui][lua][renderer]") {
+    osc::lua::LuaState lua;
+    osc::sim::SimState sim(lua.raw(), nullptr);
+    osc::ui::UIControlRegistry registry;
+    osc::lua::register_moho_bindings(lua, sim);
+    osc::lua::register_ui_bindings(lua, registry);
+    osc::lua::register_user_bindings(lua);
+    osc::renderer::Renderer renderer;
+    lua_State* L = lua.raw();
+    lua_pushstring(L, "__osc_renderer");
+    lua_pushlightuserdata(L, &renderer);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+
+    auto result = lua.do_string(R"(
+        local function view(camera, left)
+            local v = {}
+            setmetatable(v, { __index = moho.UIWorldView })
+            moho.UIWorldView.__init(v, GetFrame(0), camera)
+            rawset(v, 'Left', left) rawset(v, 'Top', 0)
+            rawset(v, 'Right', left + 400) rawset(v, 'Bottom', 600)
+            rawset(v, 'Width', 400) rawset(v, 'Height', 600)
+            rawset(v, 'Depth', 1)
+        end
+        view('WorldCamera', 0)
+        view('WorldCamera2', 400)
+    )");
+    INFO((result.ok() ? std::string() : result.error().message));
+    REQUIRE(result.ok());
+
+    osc::sim::WorldEvents events;
+    renderer.prepare_live_and_ui(osc::sim::FrameView{}, events, nullptr, L, &registry);
+    REQUIRE(renderer.scene_views().size() == 2);
+
+    renderer.forget_ui_controls();
+    CHECK(renderer.scene_views().empty());
+}
+
 TEST_CASE("Hiding a control hides its children, each told by OnHide, as Moho's", "[ui][lua]") {
     osc::lua::LuaState lua;
     osc::sim::SimState sim(lua.raw(), nullptr);
