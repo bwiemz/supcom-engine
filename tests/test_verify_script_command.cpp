@@ -77,9 +77,11 @@ TEST_CASE("VerifyScriptCommand hears a Script order as Moho describes it", "[ui]
                   " assert(p[1] == 1 and p[2] == 2 and p[3] == 3, 'position')"));
 
     // On a unit: its id, and where it stands
+    w.sim.entity_registry().find(w.id)->set_position({7, 8, 9});
+    w.sim.tick();
     CHECK_FALSE(w.verify(w.id, {4, 5, 6}, false));
     CHECK(w.check("assert(seen.Target.Type == 'Entity' and seen.Target.EntityId == id, 'entity')"
-                  " assert(seen.Target.Position[1] == 4 and seen.Clear == false, 'where')"));
+                  " assert(seen.Target.Position[1] == 7 and seen.Clear == false, 'where')"));
 }
 
 TEST_CASE("Only a VerifyScriptCommand answer with UserValidated lets the order go, to its "

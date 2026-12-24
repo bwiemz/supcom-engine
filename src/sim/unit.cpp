@@ -376,9 +376,14 @@ std::vector<BuildQueueEntry> Unit::factory_queue() const {
     std::vector<BuildQueueEntry> groups;
     for (const auto& c : command_queue_) {
         if (!queued_build(c)) continue;
-        if (!groups.empty() && groups.back().blueprint_id == c.blueprint_id)
+        if (!groups.empty() && groups.back().blueprint_id == c.blueprint_id) {
             groups.back().count += units_of(c);
-        else groups.push_back({c.blueprint_id, units_of(c)});
+        } else {
+            groups.push_back({c.blueprint_id, units_of(c), {}});
+        }
+        if (!c.from_guard) {
+            groups.back().orders.push_back({c.command_id, units_of(c)});
+        }
     }
     return groups;
 }

@@ -405,8 +405,13 @@ private:
 };
 
 struct BuildQueueEntry {
+    struct Order {
+        u32 command_id = 0;
+        int count = 1;
+    };
     std::string blueprint_id;
     int count = 1;
+    std::vector<Order> orders;
 };
 
 struct UnitEconomy {
