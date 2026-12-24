@@ -3227,8 +3227,10 @@ void SimState::terminate_command_source(u32 source) {
     if (paused_by_ == static_cast<i32>(source)) {
         paused_by_ = -1;
     }
+    const i32 played = army_of_source(source);
+    source_armies_.erase(source);
     if (!command_sources_known_) {
-        defeat_army(army_of_source(source));
+        defeat_army(played);
         return;
     }
     spdlog::info("Command source {} terminated tick {}", source, tick_count_);

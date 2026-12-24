@@ -18,6 +18,7 @@ namespace osc::lua {
 
 /// A client of a lobby's game (M218d): one per owner, by command source.
 struct SessionClient {
+    static constexpr osc::u32 kGone = 0xFFFFFFFEu;
     osc::u32 uid = 0; ///< its lobby uid
     std::string name; ///< its lobby name
 };
