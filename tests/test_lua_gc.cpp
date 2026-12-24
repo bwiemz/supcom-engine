@@ -1142,12 +1142,12 @@ TEST_CASE("Parallel tick-70 GC mark matches serial reachability, weak clearing, 
           "static-tree freezing",
           "[lua_gc]") {
     auto run_gc_scenario = [](bool parallel) {
+        int gc_count = 0; // (before the state, whose closing runs __gc too)
         Lua lua;
         lua_State* L = lua.L;
         lua_setlazysweep(L, 1);
         lua_setmanualgc(L, 1);
 
-        int gc_count = 0;
         lua_sethostdata(L, &gc_count);
         lua_register(L, "make_ud", [](lua_State* sL) -> int {
             lua_newuserdata(sL, sizeof(int));
@@ -1672,12 +1672,12 @@ TEST_CASE("Freed small objects' memory is reused, and fused effect/projectile C 
 TEST_CASE("Parallel GC round 2 giant-table splitting and parallel weak clearing match serial",
           "[lua_gc]") {
     auto run_giant_gc = [](bool parallel) {
+        int gc_count = 0; // (before the state, whose closing runs __gc too)
         Lua lua;
         lua_State* L = lua.L;
         lua_setlazysweep(L, 1);
         lua_setmanualgc(L, 1);
 
-        int gc_count = 0;
         lua_sethostdata(L, &gc_count);
         lua_register(L, "make_ud", [](lua_State* sL) -> int {
             lua_newuserdata(sL, sizeof(int));
