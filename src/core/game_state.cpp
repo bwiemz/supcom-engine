@@ -53,6 +53,8 @@ bool GameStateManager::transition_to(GameState new_state, lua_State* ui_L) {
     if (new_state == GameState::GAME) {
         paused_ = false;
         game_over_ = false;
+        part_tick_ = 0;
+        tick_part_ = 0.0;
         set_sim_rate(0); // a new session starts at normal speed
     }
     // SetupUI after the state is the new one: what it asks (SessionIsActive)
@@ -66,6 +68,15 @@ bool GameStateManager::transition_to(GameState new_state, lua_State* ui_L) {
 void GameStateManager::set_sim_rate(i32 rate) {
     sim_rate_ = std::clamp(rate, kMinSimRate, kMaxSimRate);
     speed_ = std::pow(10.0, sim_rate_ * 0.1);
+}
+
+void GameStateManager::note_tick_part(u32 tick, f64 part, bool beats) {
+    part = std::clamp(part, 0.0, 1.0);
+    if (tick == part_tick_) {
+        part = beats ? 1.0 : std::max(part, tick_part_);
+    }
+    part_tick_ = tick;
+    tick_part_ = part;
 }
 
 void GameStateManager::call_setup_ui(lua_State* ui_L) {

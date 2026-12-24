@@ -17,6 +17,7 @@ add_library(osc_app STATIC
     mods_flow_test.cpp
     self_destruct_flow_test.cpp
     restart_flow_test.cpp
+    game_clock_flow_test.cpp
     campaign_flow_test.cpp
     reload.cpp
     scripted_mouse.cpp

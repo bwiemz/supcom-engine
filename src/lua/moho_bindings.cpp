@@ -3829,8 +3829,18 @@ static int l_WorldIsPlaying(lua_State* L) {
     return 1;
 }
 
-/// GameTime() -> seconds of game time. Moho adds the time since the last
-/// tick; this is the tick's. With no session, Moho's error (faf-re
+/// Moho's (mGameTick + mTimeSinceLastTick) * 0.1, the user side's three time functions'.
+static f64 user_game_time(lua_State* L) {
+    const auto* sim = get_sim(L);
+    if (!sim) {
+        return 0.0;
+    }
+    const auto* mgr = get_game_state_mgr(L);
+    const u32 tick = sim->tick_count();
+    return (tick + (mgr ? mgr->tick_part(tick) : 0.0)) * sim::SimState::SECONDS_PER_TICK;
+}
+
+/// GameTime() -> seconds of game time. With no session, Moho's error (faf-re
 /// cfunc_GameTimeL), as the time queries below.
 static int l_GameTime(lua_State* L) {
     if (lua_gettop(L) != 0)
@@ -3839,8 +3849,7 @@ static int l_GameTime(lua_State* L) {
                                "simulation time, that stops when the game is paused.",
                                0, lua_gettop(L));
     if (!session_active(L)) return luaL_error(L, kNoActiveSession);
-    auto* sim = get_sim(L);
-    lua_pushnumber(L, sim ? sim->game_time() : 0.0);
+    lua_pushnumber(L, user_game_time(L));
     return 1;
 }
 
@@ -4004,8 +4013,7 @@ static int l_ui_GetGameTimeSeconds(lua_State* L) {
         return arg_count_error(L, "float GetGameTimeSeconds() - returns game time in seconds", 0,
                                lua_gettop(L));
     if (!session_active(L)) return luaL_error(L, kNoActiveSession);
-    auto* sim = get_sim(L);
-    lua_pushnumber(L, sim ? sim->game_time() : 0.0);
+    lua_pushnumber(L, user_game_time(L));
     return 1;
 }
 
@@ -4040,8 +4048,7 @@ static int l_GetGameTime(lua_State* L) {
                                "time the game has been played",
                                0, lua_gettop(L));
     if (!session_active(L)) return luaL_error(L, kNoSessionStarted);
-    auto* sim = get_sim(L);
-    push_clock_text(L, sim ? sim->game_time() : 0.0);
+    push_clock_text(L, user_game_time(L));
     return 1;
 }
 

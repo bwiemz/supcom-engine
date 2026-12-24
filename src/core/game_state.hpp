@@ -75,6 +75,10 @@ public:
     /// the sim no longer ticks.
     bool sim_stopped() const { return sim_stopped_; }
     void stop_sim() { sim_stopped_ = true; }
+    /// Moho's CWldSession::mTimeSinceLastTick, as the frame loop noted it for `tick`.
+    f64 tick_part(u32 tick) const { return tick == part_tick_ ? tick_part_ : 0.0; }
+    /// As SessionFrame's: within a tick it never goes back, and beats that didn't tick end it.
+    void note_tick_part(u32 tick, f64 part, bool beats);
 
 private:
     GameState state_ = GameState::INIT;
@@ -83,6 +87,8 @@ private:
     bool sim_stopped_ = false;
     i32 sim_rate_ = 0;
     f64 speed_ = 1.0;
+    u32 part_tick_ = 0;
+    f64 tick_part_ = 0.0;
     static void call_setup_ui(lua_State* ui_L);
 };
 

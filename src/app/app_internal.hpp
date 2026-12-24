@@ -110,6 +110,7 @@ struct Options {
     bool mods_flow_test = false;
     bool self_destruct_flow_test = false;
     bool restart_flow_test = false;   ///< (#811)
+    bool game_clock_flow_test = false;
     bool loading_screen_test = false; ///< --loading-screen-test
     bool campaign_flow_test = false;  ///< (M209b)
     bool tutorial_flow_test = false;  ///< its tutorial route (campaign_flow_test is set too)
