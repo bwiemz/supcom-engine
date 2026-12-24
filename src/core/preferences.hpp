@@ -69,6 +69,9 @@ public:
     void set_bool(std::string_view key, bool val);
     void set_int(std::string_view key, int val);
 
+    /// Moho's USER_DebugFacilitiesEnabled.
+    bool debug_facilities() const { return get_bool("debug.enable_debug_facilities", false); }
+
     /// While it lives, `key` reads as the set of `names` ({[name] = true},
     /// as the mod manager writes the selected mods) and save() writes no
     /// file; then the value it stood in for is back, and saving with it. A

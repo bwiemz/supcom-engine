@@ -5,7 +5,10 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include "app/support.hpp"
+#include "core/front_end_data.hpp"
 #include "core/game_state.hpp"
+#include "core/preferences.hpp"
 #include "log_capture.hpp"
 #include "lua/lobby_wire.hpp"
 #include "lua/lua_state.hpp"
@@ -13,6 +16,7 @@
 #include "lua/mp_net_state.hpp"
 #include "lua/net_lobby.hpp"
 #include "lua/session_clients.hpp"
+#include "lua/session_manager.hpp"
 #include "sim/command_codec.hpp"
 #include "sim/lan_discovery.hpp"
 #include "sim/lobby_net.hpp"
@@ -25,6 +29,7 @@
 #include "sim/manipulator.hpp"
 #include "sim/shield.hpp"
 #include "ui/ui_control.hpp"
+#include "vfs/virtual_file_system.hpp"
 
 extern "C" {
 #include <lua.h>
@@ -498,6 +503,41 @@ TEST_CASE("LaunchGame starts the game over the lobby's connections (M218c)", "[l
     REQUIRE(senders.size() == 2);
     CHECK(senders[0] == senders[1]);
     CHECK(senders[0] != 0); // the host's
+}
+
+TEST_CASE("A network game's option gives the right to cheat, not a player's debug preference",
+          "[lobby][lua][cheat]") {
+    MpGuard guard;
+    World w;
+    osc::FrontEndData front_end_data;
+    osc::core::Preferences prefs;
+    lua_State* L = w.state.raw();
+    lua_pushstring(L, "__osc_front_end_data");
+    lua_pushlightuserdata(L, &front_end_data);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+    lua_pushstring(L, "__osc_preferences");
+    lua_pushlightuserdata(L, &prefs);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+    prefs.set_bool("debug.enable_debug_facilities", true);
+    REQUIRE(w.run(kScenarios));
+    REQUIRE(w.run("host = NewLobby('Host') host:HostGame()"));
+    REQUIRE(w.until("host.hosted"));
+    REQUIRE(w.run(R"(
+        config = Config('/maps/two/two_scenario.lua', {{Human = true, OwnerID = '0'}})
+        config.GameOptions.CheatsEnabled = 'false'
+        host:LaunchGame(config)
+        assert(host.launched)
+    )"));
+    LuaState lua;
+    osc::sim::SimState game(lua.raw(), nullptr);
+    game.add_army("ARMY_1", "ARMY_1");
+    osc::lua::ScenarioMetadata meta;
+    meta.armies = {"ARMY_1"};
+    osc::lua::SessionManager session;
+    session.configure(osc::app::launch_setup(L, nullptr, "/maps/two/two_scenario.lua", 1));
+    REQUIRE(lua.do_string("ScenarioInfo = {}").ok());
+    REQUIRE(session.start_session(lua, osc::vfs::VirtualFileSystem{}, game, meta).ok());
+    CHECK_FALSE(game.cheats_option());
 }
 
 TEST_CASE("A network lobby answers its local player's id inside GameLaunched, as Moho's CLobby "

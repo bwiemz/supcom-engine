@@ -94,14 +94,11 @@ void apply_game_options_to_sim(const GameOptionsConfig& options,
             sim.set_share_condition(value.string_value);
         } else if (key == "FogOfWar" && value.type == GameOptionValue::Type::String) {
             sim.set_fog_of_war(value.string_value);
-        } else if (key == "CheatsEnabled") {
-            // As Moho's lobby launch reads it: the string "true", exactly
-            sim.set_cheats_enabled(value.type == GameOptionValue::Type::String &&
-                                   value.string_value == "true");
         } else if (key == "NoRushOption") {
             no_rush_minutes = option_as_number(value);
         }
     }
+    sim.set_cheats_enabled(sim::cheats_allowed(options));
     if (no_rush_minutes > 0.0) {
         sim.set_no_rush(static_cast<float>(no_rush_minutes * 60.0), 0.0f);
     }
@@ -388,7 +385,7 @@ GameOptionsConfig read_game_options(lua_State* L, int table_idx) {
     while (lua_next(L, table_idx) != 0) {
         if (lua_type(L, -2) == LUA_TSTRING) {
             std::string key = lua_tostring(L, -2);
-            if (key == "ScenarioFile") {
+            if (key == "ScenarioFile" || key == sim::kCheatsFlagOption) {
                 lua_pop(L, 1);
                 continue;
             }
@@ -696,7 +693,10 @@ void SessionManager::setup_army_info(lua_State* L, const std::vector<std::string
 
     if (game_options_.configured) {
         for (const auto& [key, value] : game_options_.values) {
-            if (key == "ScenarioFile" || key == "RestrictedCategories") continue;
+            if (key == "ScenarioFile" || key == "RestrictedCategories" ||
+                key == sim::kCheatsFlagOption) {
+                continue;
+            }
             push_game_option(L, opts_idx, key, value);
         }
 

@@ -36,6 +36,11 @@ osc::sim::GameSetup launch_setup(lua_State* uiL, const osc::sim::Replay* replay,
         fed->get(uiL, "sessionConfig");
         if (lua_istable(uiL, -1)) setup = osc::lua::read_session_config(uiL, lua_gettop(uiL));
         lua_settop(uiL, top);
+        fed->get(uiL, osc::kLaunchCheatsKey);
+        if (lua_isboolean(uiL, -1)) {
+            osc::sim::set_cheats_allowed(setup.options, lua_toboolean(uiL, -1) != 0);
+        }
+        lua_settop(uiL, top);
     }
     setup.scenario = scenario;
     setup.seed = seed;

@@ -4,9 +4,12 @@
 #include "app/support.hpp"
 #include "core/front_end_data.hpp"
 #include "core/game_state.hpp"
+#include "core/preferences.hpp"
 #include "sim/army_brain.hpp"
 #include "sim/entity_registry.hpp"
 #include "sim/manipulator.hpp"
+#include "sim/replay.hpp"
+#include "sim/saved_game.hpp"
 #include "sim/shield.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
@@ -647,6 +650,148 @@ TEST_CASE("LaunchSinglePlayerSession accepts GameOptions ScenarioFile", "[launch
     REQUIRE(scenario == "/maps/the_pass/the_pass_scenario.lua");
 
     front_end_data.clear();
+}
+
+namespace {
+
+struct LaunchWorld {
+    osc::lua::LuaState ui;
+    osc::sim::SimState front_end{ui.raw(), nullptr};
+    osc::ui::UIControlRegistry registry;
+    osc::FrontEndData front_end_data;
+    osc::core::Preferences prefs;
+
+    explicit LaunchWorld(bool facilities) {
+        osc::lua::register_moho_bindings(ui, front_end);
+        osc::lua::register_ui_bindings(ui, registry);
+        lua_State* L = ui.raw();
+        lua_pushstring(L, "__osc_front_end_data");
+        lua_pushlightuserdata(L, &front_end_data);
+        lua_rawset(L, LUA_REGISTRYINDEX);
+        lua_pushstring(L, "__osc_preferences");
+        lua_pushlightuserdata(L, &prefs);
+        lua_rawset(L, LUA_REGISTRYINDEX);
+        prefs.set_bool("debug.enable_debug_facilities", facilities);
+    }
+
+    osc::sim::GameSetup setup(const osc::sim::Replay* replay = nullptr) {
+        return osc::app::launch_setup(ui.raw(), replay, "/maps/x/x_scenario.lua", 1);
+    }
+    osc::sim::GameSetup campaign(const std::string& option) {
+        REQUIRE(ui.do_string("LaunchSinglePlayerSession({teamInfo = {{Human = true}},"
+                             " scenarioInfo = {file = '/maps/x/x_scenario.lua',"
+                             "  Options = {CheatsEnabled = '" +
+                             option + "'}}})")
+                    .ok());
+        return setup();
+    }
+    osc::sim::GameSetup skirmish(const std::string& option) {
+        REQUIRE(ui.do_string("comm = setmetatable({}, {__index = moho.lobby_methods})"
+                             " comm.__index = comm"
+                             " InternalCreateLobby(comm, 'None', 0, 8, 'Solo', nil, nil)"
+                             ":LaunchGame({PlayerOptions = {{Human = true}}, GameOptions = {"
+                             "  ScenarioFile = '/maps/x/x_scenario.lua', CheatsEnabled = '" +
+                             option + "'}})")
+                    .ok());
+        return setup();
+    }
+};
+
+struct LaunchedGame {
+    osc::lua::LuaState lua;
+    osc::sim::SimState sim{lua.raw(), nullptr};
+
+    explicit LaunchedGame(const osc::sim::GameSetup& setup) {
+        sim.add_army("ARMY_1", "ARMY_1");
+        REQUIRE(lua.do_string("ScenarioInfo = {}").ok());
+        osc::lua::ScenarioMetadata meta;
+        meta.armies = {"ARMY_1"};
+        osc::lua::SessionManager session;
+        session.configure(setup);
+        REQUIRE(session.start_session(lua, osc::vfs::VirtualFileSystem{}, sim, meta).ok());
+        sim.set_game_setup(setup);
+        sim.set_recording(true);
+    }
+
+    bool option_is(const std::string& value) {
+        return lua
+            .do_string("for key in ScenarioInfo.Options do"
+                       " assert(not string.find(key, '__osc')) end"
+                       " assert(ScenarioInfo.Options.CheatsEnabled == '" +
+                       value + "')")
+            .ok();
+    }
+};
+
+} // namespace
+
+TEST_CASE("A single-player launch cheats by the debug preference, a lobby's by its option",
+          "[launch][cheat]") {
+    const bool facilities = GENERATE(false, true);
+    const std::string option = GENERATE("false", "true");
+    CAPTURE(facilities, option);
+    LaunchWorld front_end(facilities);
+
+    LaunchedGame campaign(front_end.campaign(option));
+    CHECK(campaign.sim.cheats_option() == facilities);
+    CHECK(campaign.option_is(option));
+
+    LaunchedGame skirmish(front_end.skirmish(option));
+    CHECK(skirmish.sim.cheats_option() == (option == "true"));
+    CHECK(skirmish.option_is(option));
+}
+
+TEST_CASE("A game with no options takes the right to cheat it is given", "[launch][cheat]") {
+    osc::sim::GameSetup command_line;
+    osc::sim::set_cheats_allowed(command_line.options, false);
+    CHECK_FALSE(command_line.options.configured);
+    osc::sim::set_cheats_allowed(command_line.options, true);
+    LaunchedGame game(command_line);
+    CHECK(game.sim.cheats_option());
+    CHECK(game.option_is("false"));
+}
+
+TEST_CASE("A recording and a save hold the right to cheat their game ran with",
+          "[launch][cheat][replay]") {
+    const bool facilities = GENERATE(false, true);
+    CAPTURE(facilities);
+    const std::string option = facilities ? "false" : "true";
+    LaunchedGame played(LaunchWorld(facilities).campaign(option));
+    REQUIRE(played.sim.cheats_option() == facilities);
+
+    osc::sim::Replay replay;
+    REQUIRE(osc::sim::Replay::deserialize(played.sim.recorded_replay().serialize(), replay));
+    LaunchWorld watcher(!facilities);
+    LaunchedGame watched(watcher.setup(&replay));
+    CHECK(watched.sim.cheats_option() == facilities);
+    CHECK(watched.option_is(option));
+
+    osc::sim::SavedGame save;
+    REQUIRE(
+        osc::sim::SavedGame::deserialize(osc::sim::save_game(played.sim, "save", false).serialize(),
+                                         save) == osc::sim::SaveLoadError::None);
+    LaunchedGame loaded(watcher.setup(&save.game));
+    loaded.sim.adopt_history(save.game);
+    CHECK(loaded.sim.cheats_option() == facilities);
+    CHECK(LaunchedGame(watcher.setup(&loaded.sim.recorded_replay())).sim.cheats_option() ==
+          facilities);
+}
+
+TEST_CASE("A recording without the reserved option plays by its CheatsEnabled option",
+          "[launch][cheat][replay]") {
+    const bool facilities = GENERATE(false, true);
+    const std::string option = GENERATE("false", "true");
+    CAPTURE(facilities, option);
+    osc::sim::Replay recorded;
+    recorded.has_setup = true;
+    recorded.setup.scenario = "/maps/x/x_scenario.lua";
+    recorded.setup.options.configured = true;
+    recorded.setup.options.set_string("CheatsEnabled", option);
+    osc::sim::Replay replay;
+    REQUIRE(osc::sim::Replay::deserialize(recorded.serialize(), replay));
+    LaunchedGame watched(LaunchWorld(facilities).setup(&replay));
+    CHECK(watched.sim.cheats_option() == (option == "true"));
+    CHECK(watched.option_is(option));
 }
 
 TEST_CASE("ReturnToLobby is available from UI bindings", "[score][lua]") {
