@@ -4144,13 +4144,13 @@ void SimState::tick_army_weapons(std::span<Unit* const> units, SimContext& ctx) 
         }
         Weapon::set_speculative_plan(&plan);
         units[idx]->tick_weapons(ctx);
+        Weapon::set_speculative_plan(nullptr);
         if (target_world_epoch_ == epoch_before) {
             if (target_world_epoch_ != snapshot_epoch) ++quiet_since_mutation;
         } else {
             quiet_since_mutation = 0;
         }
     }
-    Weapon::set_speculative_plan(nullptr);
 }
 
 void SimState::gather_near_enemies(std::span<Unit* const> units) {
