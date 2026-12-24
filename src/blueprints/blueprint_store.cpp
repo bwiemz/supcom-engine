@@ -268,17 +268,16 @@ void BlueprintStore::expose_to_lua(lua_State* L) const {
 
 void BlueprintStore::rebind(lua_State* new_L) {
     L_ = new_L;
-    // Clear all lua refs — the old Lua state is destroyed, so we must NOT
-    // call luaL_unref. Just reset to -1 (LUA_NOREF equivalent).
-    for (auto& [id, entry] : blueprints_) {
-        entry.lua_ref = -1;
-    }
+    // The old state's refs are dropped, not released: it may be closed. A new
+    // map, not clear(): the old one's buckets would order the next load's
+    // blueprints unlike a fresh store's.
+    blueprints_ = std::unordered_map<std::string, BlueprintEntry>();
     // The reload runs /lua/footprints.lua again: its classes come anew.
     footprint_classes_.clear();
     ++mutation_epoch_;
-    if (new_L)
-        spdlog::info("BlueprintStore rebound to new Lua state ({} blueprints, refs cleared)",
-                     blueprints_.size());
+    if (new_L) {
+        spdlog::info("BlueprintStore rebound to new Lua state");
+    }
 }
 
 bool push_blueprints(lua_State* L) {
