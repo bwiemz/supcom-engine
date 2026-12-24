@@ -750,6 +750,7 @@ public:
     bool is_being_built() const { return is_being_built_; }
     void set_is_being_built(bool b) {
         if (is_being_built_ == b) return;
+        run_waiting_manipulators();
         is_being_built_ = b;
         ++owner_weapon_epoch_;
         note_target_world_changed();
@@ -966,6 +967,7 @@ public:
     /// now; a non-positive time ends it). A stunned unit's weapons don't
     /// fire (Moho's UnitWeapon::CanFire and Fire).
     void set_stunned(f64 seconds) {
+        run_waiting_manipulators();
         stun_ticks_ = seconds > 0 ? static_cast<i32>(std::min(seconds * 10.0, 1e9)) : 0;
         ++owner_weapon_epoch_;
     }
@@ -2092,6 +2094,7 @@ public:
         return !can_defer_pose_ || bone_affected_by_deferred_pose(bone);
     }
     void run_deferred_pure_manipulators(f32 dt);
+    void run_waiting_manipulators();
     bool aims_in_pose() const;
     /// Whether no other manipulator turns `aim`'s heading bone or one above it.
     bool aims_alone(const AimManipulator& aim) const;
