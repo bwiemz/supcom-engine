@@ -67,6 +67,13 @@ bool GameStateManager::transition_to(GameState new_state, lua_State* ui_L) {
 
 void GameStateManager::set_sim_rate(i32 rate) {
     sim_rate_ = std::clamp(rate, kMinSimRate, kMaxSimRate);
+    requested_sim_rate_ = sim_rate_;
+    speed_ = std::pow(10.0, sim_rate_ * 0.1);
+}
+
+void GameStateManager::request_sim_rate(i32 rate, i32 limit) {
+    requested_sim_rate_ = rate;
+    sim_rate_ = std::min(rate, limit);
     speed_ = std::pow(10.0, sim_rate_ * 0.1);
 }
 
