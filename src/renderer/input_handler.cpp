@@ -500,10 +500,13 @@ void InputHandler::update(Renderer& renderer, sim::SimState& sim, f64 dt,
             f32 wx, wz;
             const bool shift = renderer.is_key_pressed(GLFW_KEY_LEFT_SHIFT) ||
                                renderer.is_key_pressed(GLFW_KEY_RIGHT_SHIFT);
+            const bool ctrl = renderer.is_key_pressed(GLFW_KEY_LEFT_CONTROL) ||
+                              renderer.is_key_pressed(GLFW_KEY_RIGHT_CONTROL);
             if (world_at(renderer, sim, mx, my, wx, wz)) {
-                if (auto issued = click_in_command_mode(sim, mode, wx, wz, shift);
-                    issued && mode_hooks_.issued)
+                if (auto issued = click_in_command_mode(sim, mode, wx, wz, shift, ctrl);
+                    issued && mode_hooks_.issued) {
                     mode_hooks_.issued(*issued);
+                }
             }
         } else if (!on_minimap) {
             // A second click soon after and close by is a double-click, not a
@@ -585,7 +588,7 @@ void InputHandler::update(Renderer& renderer, sim::SimState& sim, f64 dt,
             // Right-click leaves the command mode, as in FA.
             if (mode_hooks_.cancel) mode_hooks_.cancel();
         } else if (!selected_.empty() && cursor_world_) {
-            right_press(sim, (*cursor_world_)[0], (*cursor_world_)[1], shift_held);
+            right_press(sim, (*cursor_world_)[0], (*cursor_world_)[1], shift_held, ctrl_held);
         }
     }
     rmb_was_pressed_ = rmb;
@@ -1242,21 +1245,43 @@ std::optional<sim::CommandType> InputHandler::right_button_order(sim::SimState& 
 
 std::vector<IssuedCommand> InputHandler::right_click_at(sim::SimState& sim, f32 wx, f32 wz,
                                                         bool shift) {
-    return issue_right_orders(sim, right_click_orders(sim, wx, wz), shift, nullptr);
+    return issue_right_orders(sim, right_click_orders(sim, wx, wz), shift, false, nullptr);
 }
+
+namespace {
+
+/// Moho's ApplyFormationLanes, for an order to `units` units
+void give_formation(sim::UnitCommand& cmd, const FormationDrag& formation, size_t units,
+                    bool form_move) {
+    if (units < 2) {
+        return;
+    }
+    cmd.formation = formation.script;
+    cmd.has_facing = true;
+    cmd.facing = formation.facing;
+    cmd.form_move = form_move;
+}
+
+/// Whether a move goes as Moho's FormMove. FAF's patched exe skips the Ctrl test.
+bool forms_move(const sim::SimState& sim, const FormationDrag& formation, bool ctrl) {
+    return formation.settled() || (ctrl && !sim.faf_exe());
+}
+
+} // namespace
 
 std::vector<IssuedCommand> InputHandler::issue_right_orders(
     sim::SimState& sim,
     const std::vector<std::pair<sim::UnitCommand, std::vector<sim::EntityId>>>& orders, bool shift,
-    const FormationDrag* formation) {
+    bool ctrl, const FormationDrag* formation) {
     std::vector<IssuedCommand> issued;
     for (const auto& [order, units] : orders) {
         sim::UnitCommand cmd = order;
-        if (formation && cmd.type == sim::CommandType::Move && formation->units.size() > 1) {
-            cmd.formation = formation->script;
-            cmd.has_facing = true;
-            cmd.facing = formation->facing;
-            cmd.form_move = formation->settled();
+        if (formation && cmd.type == sim::CommandType::Move) {
+            give_formation(cmd, *formation, formation->units.size(),
+                           forms_move(sim, *formation, ctrl));
+        } else if (formation && cmd.type == sim::CommandType::Attack) {
+            // Not Moho's FormAttack: the command codec doesn't carry form_attack
+            give_formation(cmd, *formation, units.size(), false);
         }
         // Player-issued: routed so it applies in a beat (and a networked
         // match broadcasts it); a move goes to factories as their rally point.
@@ -1285,29 +1310,29 @@ std::vector<IssuedCommand> InputHandler::issue_right_orders(
     return issued;
 }
 
-void InputHandler::right_press(sim::SimState& sim, f32 wx, f32 wz, bool shift) {
-    formation_.reset();
-    pending_right_ =
-        PendingRight{right_click_orders(sim, wx, wz), shift, hovered_command_, mouse_at_};
-    const auto move =
-        std::find_if(pending_right_->orders.begin(), pending_right_->orders.end(),
-                     [](const auto& order) { return order.first.type == sim::CommandType::Move; });
-    if (move == pending_right_->orders.end()) {
-        return;
+std::vector<sim::EntityId> InputHandler::selected_units(const sim::SimState& sim) const {
+    std::vector<sim::EntityId> ids;
+    for (const sim::EntityId id : selected_) {
+        const sim::Entity* e = sim.entity_registry().find(id);
+        if (e && !e->destroyed() && e->is_unit()) {
+            ids.push_back(id);
+        }
     }
+    std::sort(ids.begin(), ids.end());
+    return ids;
+}
+
+std::optional<FormationDrag> InputHandler::choose_formation(const sim::SimState& sim,
+                                                            const sim::Vector3& at, bool shift) {
     FormationDrag drag;
-    drag.at = move->first.target_pos;
+    drag.at = at;
     drag.mouse = drag.at;
     bool flies = false;
     bool walks = false;
     f32 sx = 0;
     f32 sz = 0;
-    for (const sim::EntityId id : move->second) {
-        const auto* e = sim.entity_registry().find(id);
-        if (!e || !e->is_unit()) {
-            continue;
-        }
-        const auto& u = static_cast<const sim::Unit&>(*e);
+    for (const sim::EntityId id : selected_units(sim)) {
+        const auto& u = static_cast<const sim::Unit&>(*sim.entity_registry().find(id));
         if (u.has_category("RALLYPOINT")) {
             continue;
         }
@@ -1321,14 +1346,14 @@ void InputHandler::right_press(sim::SimState& sim, f32 wx, f32 wz, bool shift) {
         sz += from.z;
     }
     if (drag.units.empty()) {
-        return;
+        return std::nullopt;
     }
     // Moho's mixed formations are its surface ones (FORMATION_GetScriptName)
     const bool air = flies && !walks;
     formation_scripts_ = mode_hooks_.formation_scripts ? mode_hooks_.formation_scripts(air)
                                                        : std::vector<std::string>{};
     if (formation_scripts_.empty()) {
-        return;
+        return std::nullopt;
     }
     if (formation_index_ >= formation_scripts_.size()) {
         formation_index_ = 0;
@@ -1340,7 +1365,14 @@ void InputHandler::right_press(sim::SimState& sim, f32 wx, f32 wz, bool shift) {
     if (dx * dx + dz * dz > 0) {
         drag.facing = std::atan2(dx, dz);
     }
-    formation_ = std::move(drag);
+    return drag;
+}
+
+void InputHandler::right_press(sim::SimState& sim, f32 wx, f32 wz, bool shift, bool ctrl) {
+    const f32 wy = sim.terrain() ? sim.terrain()->get_surface_height(wx, wz) : 0.0f;
+    pending_right_ = PendingRight{
+        right_click_orders(sim, wx, wz), {wx, wy, wz}, shift, ctrl, hovered_command_, mouse_at_};
+    formation_ = choose_formation(sim, {wx, wy, wz}, shift);
 }
 
 void InputHandler::right_drag(std::optional<std::array<f32, 2>> cursor, f64 dt) {
@@ -1370,10 +1402,18 @@ void InputHandler::right_drag(std::optional<std::array<f32, 2>> cursor, f64 dt) 
 }
 
 std::vector<IssuedCommand> InputHandler::right_release(sim::SimState& sim) {
-    const auto press = std::exchange(pending_right_, std::nullopt);
+    auto press = std::exchange(pending_right_, std::nullopt);
     const auto formation = std::exchange(formation_, std::nullopt);
     if (!press) {
         return {};
+    }
+    // Moho's Guard arm: a settled formation moves instead (DispatchOrderCommandMode)
+    if (formation && formation->settled() && !press->orders.empty() &&
+        press->orders.front().first.type == sim::CommandType::Guard) {
+        sim::UnitCommand move;
+        move.type = sim::CommandType::Move;
+        move.target_pos = press->at;
+        press->orders = {{move, selected_units(sim)}};
     }
     const bool moves =
         std::any_of(press->orders.begin(), press->orders.end(),
@@ -1382,7 +1422,8 @@ std::vector<IssuedCommand> InputHandler::right_release(sim::SimState& sim) {
         initiate_patrol(sim, press->hovered_command, press->mouse_at);
         return {};
     }
-    return issue_right_orders(sim, press->orders, press->shift, formation ? &*formation : nullptr);
+    return issue_right_orders(sim, press->orders, press->shift, press->ctrl,
+                              formation ? &*formation : nullptr);
 }
 
 const std::vector<FormationGhost>& InputHandler::formation_ghosts(const sim::SimState& sim) {
@@ -1450,7 +1491,8 @@ constexpr OrderSpec kOrders[] = {
     {"RULEUCC_Move", sim::CommandType::Move, "Move", false},
     {"RULEUCC_Attack", sim::CommandType::Attack, "Attack", false},
     {"RULEUCC_Patrol", sim::CommandType::Patrol, "Patrol", false},
-    {"RULEUCC_Guard", sim::CommandType::Guard, "Guard", true},
+    // On the ground, for the mobile units (Moho's IssueGuardOrderForDrag)
+    {"RULEUCC_Guard", sim::CommandType::Guard, "Guard", false},
     {"RULEUCC_Reclaim", sim::CommandType::Reclaim, "Reclaim", true},
     {"RULEUCC_Repair", sim::CommandType::Repair, "Repair", true},
     {"RULEUCC_Capture", sim::CommandType::Capture, "Capture", true},
@@ -1511,8 +1553,9 @@ std::optional<std::pair<f32, f32>> ferry_anchor(const sim::SimState& sim,
 
 } // namespace
 
-std::optional<IssuedCommand> InputHandler::click_in_command_mode(
-    sim::SimState& sim, const CommandMode& mode, f32 wx, f32 wz, bool shift) {
+std::optional<IssuedCommand> InputHandler::click_in_command_mode(sim::SimState& sim,
+                                                                 const CommandMode& mode, f32 wx,
+                                                                 f32 wz, bool shift, bool ctrl) {
     if (placing_template(mode)) {
         // A click is a drag of no length: every structure it orders, all but
         // the last reported here, the last (which ends the mode without
@@ -1605,6 +1648,9 @@ std::optional<IssuedCommand> InputHandler::click_in_command_mode(
                 if (ferry) {
                     return ferries(u);
                 }
+                if (spec->type == sim::CommandType::Guard && !cmd.target_id && !u.is_mobile()) {
+                    return false;
+                }
                 return u.has_command_cap(spec->cap) && u.entity_id() != cmd.target_id;
             });
         }
@@ -1629,6 +1675,32 @@ std::optional<IssuedCommand> InputHandler::click_in_command_mode(
     cmd.target_pos = {wx, surface_y(wx, wz), wz};
     out.position = cmd.target_pos;
     out.target_id = cmd.target_id;
+    const bool moves = mode.name == "RULEUCC_Move";
+    const bool attacks = cmd.type == sim::CommandType::Attack;
+    // Moho's Patrol and ground Guard arms issue nothing to a group no formation fits
+    const bool needs_formation =
+        (cmd.type == sim::CommandType::Patrol ||
+         (cmd.type == sim::CommandType::Guard && !cmd.target_id)) &&
+        std::count_if(ids.begin(), ids.end(), [&](sim::EntityId id) {
+            return !static_cast<const sim::Unit&>(*sim.entity_registry().find(id))
+                        .has_category("RALLYPOINT");
+        }) > 1;
+    std::optional<FormationDrag> formation;
+    if (moves || attacks || needs_formation) {
+        const sim::Entity* hovered = cmd.type == sim::CommandType::Patrol && cmd.target_id
+                                         ? sim.entity_registry().find(cmd.target_id)
+                                         : nullptr;
+        formation =
+            choose_formation(sim, hovered ? view_.position(*hovered) : cmd.target_pos, shift);
+    }
+    if (needs_formation && !formation && mode_hooks_.formation_scripts) {
+        return std::nullopt;
+    }
+    if (formation && (needs_formation || (attacks && cmd.target_id))) {
+        give_formation(cmd, *formation, ids.size(), false);
+    } else if (formation && moves) {
+        give_formation(cmd, *formation, formation->units.size(), forms_move(sim, *formation, ctrl));
+    }
     // Player-issued order: routed so a networked match broadcasts it.
     sim.set_human_input_active(true);
     if (cmd.type == sim::CommandType::Ferry) {
@@ -1728,6 +1800,9 @@ std::optional<IssuedCommand> InputHandler::click_in_command_mode(
     if (!attack_movers.empty()) {
         sim::UnitCommand move = cmd;
         move.type = sim::CommandType::AggressiveMove;
+        if (formation) {
+            give_formation(move, *formation, attack_movers.size(), ctrl);
+        }
         sim.route_player_command(attack_movers, move, !shift);
     }
     sim.set_human_input_active(false);

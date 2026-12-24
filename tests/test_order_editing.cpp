@@ -30,6 +30,7 @@ extern "C" {
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -1005,6 +1006,311 @@ TEST_CASE("A left press in a drag formation takes the next script, from then on"
     input.right_press(*w.sim, 12, 60, false);
     REQUIRE(input.formation_drag());
     CHECK(input.formation_drag()->script == "GrowthFormation");
+}
+
+namespace {
+
+/// Two units of army 0 at (10, 10) and (14, 10), selected, and an enemy at (60, 60)
+struct GroupWorld : World {
+    Unit& a = walker(10, 10);
+    Unit& b = walker(14, 10);
+    Unit& enemy = walker(60, 60, 1);
+    osc::renderer::InputHandler input = formation_input({a.entity_id(), b.entity_id()});
+
+    GroupWorld() {
+        for (Unit* u : {&a, &b}) {
+            u->set_motion_type("RULEUMT_Land");
+            for (const char* cap : {"RULEUCC_Move", "RULEUCC_Attack", "RULEUCC_Guard"}) {
+                u->add_command_cap(cap);
+            }
+            auto weapon = std::make_unique<osc::sim::Weapon>();
+            weapon->fire_target_layer_caps = osc::sim::parse_layer_caps("Land");
+            u->add_weapon(std::move(weapon));
+        }
+    }
+
+    std::vector<EntityId> both() const { return {a.entity_id(), b.entity_id()}; }
+
+    std::optional<osc::renderer::IssuedCommand> click(const char* cap, osc::f32 x, osc::f32 z,
+                                                      bool ctrl = false) {
+        osc::renderer::CommandMode mode;
+        mode.mode = "order";
+        mode.name = cap;
+        return input.click_in_command_mode(*sim, mode, x, z, false, ctrl);
+    }
+
+    void settle() {
+        input.right_drag(std::array<osc::f32, 2>{90, 60}, 0.3);
+        input.right_drag(std::array<osc::f32, 2>{90, 60}, 0.3);
+        REQUIRE(input.formation_drag());
+        REQUIRE(input.formation_drag()->settled());
+    }
+
+    /// The orders given since the last call
+    std::vector<osc::sim::ScheduledCommand> given() {
+        const auto pending = sim->command_scheduler().pending();
+        std::vector<osc::sim::ScheduledCommand> fresh(
+            pending.begin() + static_cast<std::ptrdiff_t>(given_), pending.end());
+        given_ = pending.size();
+        return fresh;
+    }
+
+    std::size_t given_ = 0;
+};
+
+osc::f32 heading(osc::f32 dx, osc::f32 dz) {
+    return std::atan2(dx, dz);
+}
+
+void no_formation_fits(osc::renderer::InputHandler& input) {
+    osc::renderer::CommandModeHooks hooks;
+    hooks.formation_scripts = [](bool) { return std::vector<std::string>{}; };
+    input.set_command_mode_hooks(hooks);
+}
+
+} // namespace
+
+TEST_CASE("A right button's attack on a unit carries the drag formation",
+          "[order_edit][input][formation]") {
+    GroupWorld w;
+    for (const bool settled : {false, true}) {
+        for (const bool ctrl : {false, true}) {
+            CAPTURE(settled, ctrl);
+            w.input.right_press(*w.sim, 60, 60, false, ctrl);
+            REQUIRE(w.input.formation_drag());
+            if (settled) {
+                w.settle();
+            }
+            w.input.right_release(*w.sim);
+            const auto given = w.given();
+            REQUIRE(given.size() == 1);
+            CHECK(given[0].unit_ids == w.both());
+            const UnitCommand& c = given[0].command;
+            CHECK(c.type == CommandType::Attack);
+            CHECK(c.target_id == w.enemy.entity_id());
+            CHECK(c.formation == "AttackFormation");
+            CHECK(c.has_facing);
+            CHECK(std::abs(c.facing - (settled ? heading(1, 0) : heading(48, 50))) < 1e-4f);
+            CHECK_FALSE(c.form_move);
+            // The recording and the network don't carry it (command_codec.cpp)
+            CHECK_FALSE(c.form_attack);
+        }
+    }
+    w.input.set_selected({w.a.entity_id()});
+    w.input.right_press(*w.sim, 60, 60, false);
+    w.input.right_release(*w.sim);
+    CHECK(w.given().at(0).command.formation.empty());
+}
+
+TEST_CASE("A right button's guard held until its formation settles moves in it to the press",
+          "[order_edit][input][formation][guard]") {
+    GroupWorld w;
+    Unit& ward = w.walker(40, 60);
+    w.input.right_press(*w.sim, 40.25f, 60, false);
+    REQUIRE(w.input.formation_drag());
+    w.input.right_release(*w.sim);
+    auto given = w.given();
+    REQUIRE(given.size() == 1);
+    CHECK(given[0].command.type == CommandType::Guard);
+    CHECK(given[0].command.target_id == ward.entity_id());
+    CHECK(given[0].command.formation.empty());
+
+    w.input.right_press(*w.sim, 40.25f, 60, false);
+    w.settle();
+    const auto issued = w.input.right_release(*w.sim);
+    REQUIRE(issued.size() == 1);
+    CHECK(issued[0].type == "Move");
+    given = w.given();
+    REQUIRE(given.size() == 1);
+    CHECK(given[0].unit_ids == w.both());
+    const UnitCommand& c = given[0].command;
+    CHECK(c.type == CommandType::Move);
+    CHECK_FALSE(c.target_id);
+    CHECK(c.target_pos.x == 40.25f);
+    CHECK(c.formation == "AttackFormation");
+    CHECK(c.form_move);
+    CHECK(std::abs(c.facing - heading(1, 0)) < 1e-4f);
+}
+
+TEST_CASE("Ctrl makes a group's move a formation move on retail's exe, not on FAF's",
+          "[order_edit][input][formation]") {
+    for (const bool faf : {false, true}) {
+        for (const bool ctrl : {false, true}) {
+            CAPTURE(faf, ctrl);
+            GroupWorld w;
+            w.sim->set_faf_exe(faf);
+            w.input.right_press(*w.sim, 30, 90, false, ctrl);
+            w.input.right_release(*w.sim);
+            const auto issued = w.click("RULEUCC_Move", 30, 90, ctrl);
+            REQUIRE(issued);
+            const auto given = w.given();
+            REQUIRE(given.size() == 2);
+            for (const auto& order : given) {
+                CHECK(order.command.type == CommandType::Move);
+                CHECK(order.command.formation == "AttackFormation");
+                CHECK(std::abs(order.command.facing - heading(18, 80)) < 1e-4f);
+                CHECK(order.command.form_move == (ctrl && !faf));
+            }
+        }
+    }
+}
+
+TEST_CASE("A command mode's attack on a unit carries the formation chosen at the click",
+          "[order_edit][input][formation]") {
+    GroupWorld w;
+    REQUIRE(w.click("RULEUCC_Attack", 60, 60));
+    const auto given = w.given();
+    REQUIRE(given.size() == 1);
+    const UnitCommand& c = given[0].command;
+    CHECK(c.type == CommandType::Attack);
+    CHECK(c.target_id == w.enemy.entity_id());
+    CHECK(c.formation == "AttackFormation");
+    CHECK(std::abs(c.facing - heading(48, 50)) < 1e-4f);
+    CHECK_FALSE(c.form_move);
+}
+
+TEST_CASE("A command mode's attack on the ground attack-moves in formation, as one with Ctrl",
+          "[order_edit][input][formation]") {
+    for (const bool faf : {false, true}) {
+        for (const bool ctrl : {false, true}) {
+            CAPTURE(faf, ctrl);
+            GroupWorld w;
+            w.sim->set_faf_exe(faf);
+            Unit& holds = w.walker(12, 10);
+            holds.set_motion_type("RULEUMT_Land");
+            holds.add_command_cap("RULEUCC_Attack");
+            holds.set_fire_state(1);
+            w.input.set_selected({w.a.entity_id(), w.b.entity_id(), holds.entity_id()});
+            REQUIRE(w.click("RULEUCC_Attack", 30, 90, ctrl));
+            int moves = 0;
+            int attacks = 0;
+            for (const auto& order : w.given()) {
+                const UnitCommand& c = order.command;
+                CHECK(c.target_pos.x == 30.0f);
+                CHECK(c.target_pos.z == 90.0f);
+                if (c.type == CommandType::AggressiveMove) {
+                    ++moves;
+                    CHECK(order.unit_ids == w.both());
+                    CHECK(c.formation == "AttackFormation");
+                    CHECK(c.has_facing);
+                    CHECK(c.form_move == ctrl);
+                } else {
+                    ++attacks;
+                    CHECK(c.type == CommandType::Attack);
+                    CHECK(order.unit_ids == std::vector<EntityId>{holds.entity_id()});
+                    CHECK(c.formation.empty());
+                }
+            }
+            CHECK(moves == 1);
+            CHECK(attacks == 1);
+        }
+    }
+}
+
+TEST_CASE("A command mode's patrol carries a formation, facing the unit under the click",
+          "[order_edit][input][formation][patrol]") {
+    GroupWorld w;
+    REQUIRE(w.click("RULEUCC_Patrol", 60.25f, 60, true));
+    auto given = w.given();
+    REQUIRE(given.size() == 2);
+    for (const auto& order : given) {
+        CHECK(order.command.type == CommandType::Patrol);
+        CHECK(order.command.formation == "AttackFormation");
+        CHECK(order.command.has_facing);
+        CHECK(std::abs(order.command.facing - heading(48, 50)) < 1e-5f);
+        CHECK_FALSE(order.command.form_move);
+    }
+    CHECK(given[0].command.target_pos.x == 12.0f);
+    CHECK(given[1].command.target_pos.x == 60.25f);
+
+    w.input.set_selected({w.a.entity_id()});
+    REQUIRE(w.click("RULEUCC_Patrol", 30, 90));
+    given = w.given();
+    REQUIRE(given.size() == 2);
+    CHECK(given[1].command.formation.empty());
+}
+
+TEST_CASE("A command mode's guard on the ground sends the mobile units, in a formation",
+          "[order_edit][input][formation][guard]") {
+    GroupWorld w;
+    Unit& structure = w.walker(12, 14);
+    structure.set_motion_type("RULEUMT_None");
+    structure.add_command_cap("RULEUCC_Guard");
+    w.input.set_selected({w.a.entity_id(), w.b.entity_id(), structure.entity_id()});
+    const auto issued = w.click("RULEUCC_Guard", 30, 90);
+    REQUIRE(issued);
+    CHECK(issued->type == "Guard");
+    CHECK(issued->units == w.both());
+    const auto given = w.given();
+    REQUIRE(given.size() == 1);
+    CHECK(given[0].unit_ids == w.both());
+    const UnitCommand& c = given[0].command;
+    CHECK(c.type == CommandType::Guard);
+    CHECK_FALSE(c.target_id);
+    CHECK(c.target_pos.x == 30.0f);
+    CHECK(c.formation == "AttackFormation");
+    CHECK(c.has_facing);
+    CHECK_FALSE(c.form_move);
+
+    w.input.set_selected({w.a.entity_id()});
+    REQUIRE(w.click("RULEUCC_Guard", 30, 90));
+    CHECK(w.given().at(0).command.formation.empty());
+    w.input.set_selected({structure.entity_id()});
+    CHECK_FALSE(w.click("RULEUCC_Guard", 30, 90));
+}
+
+TEST_CASE("A group no formation fits is given no patrol and no guard on the ground",
+          "[order_edit][input][formation]") {
+    GroupWorld w;
+    no_formation_fits(w.input);
+    CHECK_FALSE(w.click("RULEUCC_Patrol", 30, 90));
+    CHECK_FALSE(w.click("RULEUCC_Guard", 30, 90));
+    CHECK(w.given().empty());
+    CHECK(w.click("RULEUCC_Move", 30, 90));
+    CHECK(w.click("RULEUCC_Attack", 30, 90));
+    w.input.set_selected({w.a.entity_id()});
+    CHECK(w.click("RULEUCC_Patrol", 30, 90));
+    CHECK(w.click("RULEUCC_Guard", 30, 90));
+    w.a.add_category("RALLYPOINT");
+    w.b.add_category("RALLYPOINT");
+    w.input.set_selected({w.a.entity_id(), w.b.entity_id()});
+    CHECK(w.click("RULEUCC_Patrol", 30, 90));
+}
+
+TEST_CASE("The sim keeps a plain patrol, guard or attack given a formation at its own place, moved "
+          "or not",
+          "[order_edit][input][formation]") {
+    for (const char* cap : {"RULEUCC_Patrol", "RULEUCC_Guard", "RULEUCC_Attack"}) {
+        CAPTURE(cap);
+        GroupWorld w;
+        const std::string chunk = "function import(path) return { AttackFormation = function() "
+                                  "return { { -5, 0, {}, 0, true }, { 5, 0, {}, 0, true } } end } "
+                                  "end function EntityCategoryContains() return true end";
+        REQUIRE(luaL_loadbuffer(w.L, chunk.data(), chunk.size(), "formations") == 0);
+        REQUIRE(lua_pcall(w.L, 0, 0, 0) == 0);
+        const bool attack = std::string(cap) == "RULEUCC_Attack";
+        REQUIRE(w.click(cap, 60, attack ? 60.0f : 90.0f));
+        w.ticks(3);
+        const auto check = [&] {
+            for (const Unit* u : {&w.a, &w.b}) {
+                REQUIRE_FALSE(u->command_queue().empty());
+                for (const UnitCommand& c : u->command_queue()) {
+                    CHECK(c.formation == "AttackFormation");
+                    CHECK_FALSE(c.formed);
+                    CHECK_FALSE(c.goal_prepared);
+                    CHECK_FALSE(c.has_slot);
+                }
+            }
+        };
+        check();
+        if (!attack) {
+            w.sim->submit_callback(
+                retarget(w.a.command_queue().back().command_id, w.both(), 90, 30));
+            w.ticks(2);
+            CHECK(w.a.command_queue().back().target_pos.x == 90.0f);
+            check();
+        }
+    }
 }
 
 TEST_CASE("A drag formation's scripts are formations.lua's air or surface ones", "[formation]") {
