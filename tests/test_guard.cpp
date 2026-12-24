@@ -1779,3 +1779,125 @@ TEST_CASE("Help with a build, once begun, goes on within twice the helper's reac
         REQUIRE(eng->is_building() == goes_on);
     }
 }
+
+TEST_CASE("GetGuards lists the units of any army whose current Guard is of the unit, in the "
+          "order they were made",
+          "[guard]") {
+    osc::lua::LuaState state;
+    lua_State* L = state.raw();
+    SimState sim(L, nullptr);
+    osc::lua::register_moho_bindings(state, sim);
+    osc::lua::register_sim_bindings(state, sim);
+    flat(sim);
+    sim.add_army("ARMY_3", "ARMY_3");
+
+    std::vector<Unit*> units;
+    const auto make = [&](const std::string& name, int army) {
+        Unit* u = still(sim, army, 10.0f + 3.0f * static_cast<f32>(units.size()), 10.0f);
+        lua_newtable(L);
+        lua_pushstring(L, "_c_object");
+        lua_pushlightuserdata(L, u);
+        lua_rawset(L, -3);
+        lua_pushstring(L, "name");
+        lua_pushstring(L, name.c_str());
+        lua_rawset(L, -3);
+        lua_pushvalue(L, -1);
+        u->set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
+        lua_setglobal(L, name.c_str());
+        units.push_back(u);
+        return u;
+    };
+    Unit* ward = make("ward", 1);
+    Unit* other = make("other", 0);
+    Unit* a = make("a", 2);
+    Unit* b = make("b", 0);
+    Unit* c = make("c", 1);
+    Unit* d = make("d", 0);
+    const auto guards = [&](const std::string& of) {
+        const std::string code = "names = '' for _, u in ipairs(moho.unit_methods.GetGuards(" + of +
+                                 ")) do names = names .. u.name end";
+        run_lua(L, code.c_str());
+        lua_getglobal(L, "names");
+        std::string names = lua_tostring(L, -1);
+        lua_pop(L, 1);
+        return names;
+    };
+    CHECK(guards("ward").empty());
+
+    d->push_command(guard(ward, 1), true);
+    b->push_command(guard(ward, 2), true);
+    c->push_command(guard(ward, 3), true);
+    a->push_command(guard(ward, 4), true);
+    CHECK(guards("ward") == "abcd");
+    CHECK(guards("other").empty());
+
+    UnitCommand move;
+    move.type = CommandType::Move;
+    move.command_id = 5;
+    b->push_command(move, true);
+    b->push_command(guard(ward, 6), false);
+    CHECK(guards("ward") == "acd");
+    osc::sim::SimContext ctx = sim.sim_context();
+    ctx.L = L;
+    b->remove_command(5, ctx);
+    CHECK(guards("ward") == "abcd");
+
+    UnitCommand attack;
+    attack.type = CommandType::Attack;
+    attack.from_guard = true;
+    attack.command_id = 10;
+    attack.insert_before = 6;
+    attack.leash_anchor_id = ward->entity_id();
+    b->insert_command(attack);
+    REQUIRE(b->command_queue().front().command_id == 10);
+    CHECK(guards("ward") == "abcd");
+
+    c->push_command(guard(other, 7), true);
+    CHECK(guards("ward") == "abd");
+    CHECK(guards("other") == "c");
+    c->push_command(guard(ward, 8), true);
+    CHECK(guards("ward") == "abcd");
+
+    d->push_command(guard(ward, 9), false);
+    d->remove_command(1, ctx);
+    CHECK(guards("ward") == "abcd");
+
+    a->retarget_guard(ward->entity_id(), *other);
+    CHECK(guards("ward") == "bcd");
+    CHECK(guards("other") == "a");
+
+    osc::sim::SimCallbackEntry cb;
+    cb.func_name = osc::sim::kSetCommandTargetCallback;
+    cb.args["Command"] = 9.0;
+    cb.args["Target"] = static_cast<double>(other->entity_id().key());
+    cb.args["X"] = 0.0;
+    cb.args["Y"] = 0.0;
+    cb.args["Z"] = 0.0;
+    cb.unit_ids = {d->entity_id()};
+    other->set_army(1); // an order moves only within its old target's army
+    sim.submit_callback(cb);
+    sim.tick();
+    REQUIRE(d->guarded_unit_id() == other->entity_id());
+    CHECK(guards("other") == "ad");
+
+    Unit* e = make("e", 0);
+    UnitCommand ahead;
+    ahead.type = CommandType::Move;
+    ahead.command_id = 11;
+    e->push_command(ahead, true);
+    UnitCommand structure = guard(ward, 12);
+    structure.blueprint_id = "fac1";
+    e->push_command(structure, false);
+    e->retarget_guard(ward->entity_id(), *other);
+    e->remove_command(11, ctx);
+    CHECK(guards("other") == "ade");
+
+    sim.entity_registry().invalidate_unit_indexes();
+    CHECK(guards("other") == "ade");
+    CHECK(guards("ward") == "bc");
+
+    ward->mark_destroyed();
+    CHECK(guards("ward") == "bc");
+    b->mark_destroyed();
+    CHECK(guards("ward") == "c");
+}

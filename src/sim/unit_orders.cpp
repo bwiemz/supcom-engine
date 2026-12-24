@@ -3561,6 +3561,9 @@ void Unit::retarget_guard(EntityId from, const Unit& to) {
         if (cmd.type == CommandType::Guard && cmd.target_id == from &&
             (carried_out || !cmd.blueprint_id.empty())) {
             cmd.target_id = to.entity_id();
+            if (const EntityRegistry* reg = registry()) {
+                reg->note_guard_order(*this, to.entity_id());
+            }
             if (!cmd.blueprint_id.empty()) {
                 guard_structure(cmd, &to);
             }
