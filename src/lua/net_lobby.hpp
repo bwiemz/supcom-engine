@@ -42,6 +42,7 @@ int net_lobby_GetLocalPlayerName(lua_State* L, NetLobby& lobby);
 int net_lobby_GetLocalPort(lua_State* L, NetLobby& lobby);
 int net_lobby_IsHost(lua_State* L, NetLobby& lobby);
 int net_lobby_EjectPeer(lua_State* L, NetLobby& lobby);
+int net_lobby_ConnectToPeer(lua_State* L, NetLobby& lobby);
 int net_lobby_DisconnectFromPeer(lua_State* L, NetLobby& lobby);
 int net_lobby_MakeValidPlayerName(lua_State* L, NetLobby& lobby);
 int net_lobby_LaunchGame(lua_State* L, NetLobby& lobby);

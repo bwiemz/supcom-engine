@@ -430,26 +430,41 @@ int net_lobby_HostGame(lua_State* L, NetLobby& lobby) {
     return 0;
 }
 
+namespace {
+
+/// "a.b.c.d:port", as the scripts and a matchmaking client give an address
+struct Endpoint {
+    std::string host;
+    std::optional<u16> port; ///< none, if there is no good one
+};
+
+Endpoint parse_endpoint(const std::string& address) {
+    const size_t colon = address.rfind(':');
+    Endpoint out;
+    out.host = colon == std::string::npos ? address : address.substr(0, colon);
+    if (out.host == "localhost") out.host = "127.0.0.1";
+    const std::string port = colon == std::string::npos ? "" : address.substr(colon + 1);
+    if (!port.empty() && port.size() <= 5 &&
+        port.find_first_not_of("0123456789") == std::string::npos && std::stoul(port) <= 65535)
+        out.port = static_cast<u16>(std::stoul(port));
+    return out;
+}
+
+} // namespace
+
 int net_lobby_JoinGame(lua_State* L, NetLobby& lobby) {
     if (lobby.net) return 0;
     // JoinGame(address, remotePlayerName, remotePlayerUID): the host's name
     // and uid (a matchmaking client knows them), not this player's; the
     // host's welcome brings them anyway (M220b)
     const std::string address = lua_type(L, 2) == LUA_TSTRING ? lua_tostring(L, 2) : "";
-    // "a.b.c.d:port"
-    const size_t colon = address.rfind(':');
-    std::string host = colon == std::string::npos ? address : address.substr(0, colon);
-    if (host == "localhost") host = "127.0.0.1";
-    const std::string port_text = colon == std::string::npos ? "" : address.substr(colon + 1);
-    const bool port_ok = !port_text.empty() &&
-                         port_text.find_first_not_of("0123456789") == std::string::npos &&
-                         port_text.size() <= 5 && std::stoul(port_text) <= 65535;
+    const Endpoint at = parse_endpoint(address);
     auto net =
         std::make_unique<sim::LobbyNet>(lobby.player_name, lobby.max_connections, transport(lobby));
     if (lobby.player_uid) net->set_local_uid(*lobby.player_uid);
-    // Over UDP the lobby's own port too: an ICE adapter sends to it (M220c)
-    if (!port_ok ||
-        !net->join(host, static_cast<u16>(std::stoul(port_ok ? port_text : "0")), lobby.port)) {
+    // The lobby's own port too: over UDP an ICE adapter sends to it (M220c),
+    // and the other clients link to it
+    if (!at.port || !net->join(at.host, *at.port, lobby.port)) {
         spdlog::warn("lobby: can't join '{}'", address);
         lobby.join_failed = true; // ConnectionFailed at the next pump
         return 0;
@@ -527,13 +542,25 @@ int net_lobby_EjectPeer(lua_State* L, NetLobby& lobby) {
     return 0;
 }
 
-int net_lobby_DisconnectFromPeer(lua_State* L, NetLobby& lobby) {
-    // Every peer is reached through the host (M218a): the host closes the
-    // peer's connection, as a matchmaking client asks when one leaves
-    // (M220b); a client has only the host's
+int net_lobby_ConnectToPeer(lua_State* L, NetLobby& lobby) {
+    // ConnectToPeer(address, name, uid): the host tells the clients of each
+    // other, and where to link; a matchmaking client knows better where (its
+    // ICE adapter's port for that peer, M220b)
     u32 uid = 0;
-    if (!lobby.net || !lobby.net->hosting() || !parse_uid(L, 2, uid)) return 0;
-    lobby.net->eject(uid, "Disconnected");
+    if (!lobby.net || lua_type(L, 2) != LUA_TSTRING || !parse_uid(L, 4, uid)) return 0;
+    const Endpoint at = parse_endpoint(lua_tostring(L, 2));
+    if (at.port) lobby.net->connect_to_peer(uid, at.host, *at.port);
+    return 0;
+}
+
+int net_lobby_DisconnectFromPeer(lua_State* L, NetLobby& lobby) {
+    // The host closes the peer's connection, as a matchmaking client asks
+    // when one leaves (M220b); a client its link to them, and still hears
+    // them through the host while they stay
+    u32 uid = 0;
+    if (!lobby.net || !parse_uid(L, 2, uid)) return 0;
+    if (lobby.net->hosting()) lobby.net->eject(uid, "Disconnected");
+    else lobby.net->unlink(uid);
     return 0;
 }
 

@@ -275,8 +275,7 @@ static void lobby_store_peer(lua_State* L, int lobby_idx, const char* id,
 }
 
 static int lobby_ConnectToPeer(lua_State* L) {
-    // Networked: every peer is reached through the host (M218a)
-    if (net_lobby_of(L, 1)) return 0;
+    if (NetLobby* nl = net_lobby_of(L, 1)) return net_lobby_ConnectToPeer(L, *nl);
     if (!lua_istable(L, 1)) {
         lua_pushboolean(L, 0);
         return 1;
