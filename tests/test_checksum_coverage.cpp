@@ -291,6 +291,31 @@ TEST_CASE("State that decides a unit's next move changes the sync checksum, in i
         });
 }
 
+TEST_CASE("The speed a unit was last told to drive at changes the sync checksum",
+          "[sync][checksum]") {
+    const auto play = [](osc::f32 mult) {
+        LuaGuard g;
+        SimState sim(g.L, nullptr);
+        const auto ids = setup(sim);
+        Unit& u = unit(sim, ids[0]);
+        UnitCommand here;
+        here.type = CommandType::Move;
+        here.target_pos = u.position();
+        here.command_id = 5;
+        u.set_speed_mult(mult);
+        u.push_command(here, true);
+        for (int i = 0; i < 5; ++i) {
+            sim.tick();
+        }
+        REQUIRE(u.command_queue().empty());
+        REQUIRE(u.position().x == 0.0f);
+        u.set_speed_mult(1.0f);
+        return sim.checksum_parts();
+    };
+    CHECK(changed_domains(play(1.0f), play(1.0f)).empty());
+    CHECK(changed_domains(play(1.0f), play(0.5f)) == "navigation");
+}
+
 TEST_CASE("A script thread shows in the trace's threads, not in the compared checksum",
           "[sync][checksum]") {
     // Retail's sim scripts fork threads by the focus army (aibrain.lua's

@@ -54,7 +54,7 @@ void BoundedProps::sift_down(i32 index, i32 count) {
     }
 }
 
-i32 BoundedProps::insert(i32 priority, i32 tick, Prop* prop) {
+i32 BoundedProps::append(i32 priority, i32 tick, Prop* prop) {
     const i32 index = static_cast<i32>(heap_.size());
     i32 handle = free_handle_;
     if (handle == -1) {
@@ -65,7 +65,12 @@ i32 BoundedProps::insert(i32 priority, i32 tick, Prop* prop) {
         slots_[handle] = index;
     }
     heap_.push_back({priority, tick, prop, handle});
-    sift_up(index);
+    return handle;
+}
+
+i32 BoundedProps::insert(i32 priority, i32 tick, Prop* prop) {
+    const i32 handle = append(priority, tick, prop);
+    sift_up(slots_[handle]);
     return handle;
 }
 

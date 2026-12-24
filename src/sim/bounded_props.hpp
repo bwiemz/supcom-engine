@@ -15,8 +15,10 @@ public:
     static constexpr size_t kLimit = 1000;
 
     i32 insert(i32 priority, i32 tick, Prop* prop);
+    i32 append(i32 priority, i32 tick, Prop* prop);
     void remove(i32 handle);
     Prop* lowest() const { return heap_.empty() ? nullptr : heap_.front().prop; }
+    Prop* at(size_t index) const { return heap_[index].prop; }
     void pop_lowest() { pop_at(0); }
     size_t size() const { return heap_.size(); }
     void clear();
