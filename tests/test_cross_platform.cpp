@@ -6,6 +6,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "lua/lua_state.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
@@ -108,4 +109,30 @@ TEST_CASE("A synthetic game reaches the same checksum on every platform",
     // from a run on any one platform.
     INFO("checksum " << std::hex << first.checksum);
     CHECK(first.checksum == 0xef29d640u);
+}
+
+TEST_CASE("Plain char is signed on every platform", "[determinism][crossplatform]") {
+    volatile char byte = '\x80';
+    CHECK(static_cast<int>(byte) == -128);
+}
+
+TEST_CASE("A Lua pattern's escaped byte from 0x80 up matches nothing on every platform",
+          "[determinism][crossplatform]") {
+    osc::lua::LuaState state;
+    REQUIRE(state
+                .do_string(R"(
+        plain = string.find('\233', '\233') == 1
+        escaped = string.find('\233', '%\233') ~= nil
+        in_set = string.find('\233', '[%\233]') ~= nil
+    )")
+                .ok());
+    const auto is_true = [&](const char* name) {
+        lua_getglobal(state.raw(), name);
+        const bool value = lua_toboolean(state.raw(), -1) != 0;
+        lua_pop(state.raw(), 1);
+        return value;
+    };
+    CHECK(is_true("plain"));
+    CHECK_FALSE(is_true("escaped"));
+    CHECK_FALSE(is_true("in_set"));
 }
