@@ -349,6 +349,15 @@ TEST_CASE("PlayTutorialVO raises for what isn't a sound", "[ui][audio]") {
     }
 }
 
+TEST_CASE("EngineStartFrontEndUI takes no arguments", "[ui]") {
+    UiGame g;
+    const auto before = osc::ui_state();
+    CHECK(run(g.ui, "EngineStartFrontEndUI(1)")
+              .ends_with("EngineStartFrontEndUI() - kill current UI and start main menu from top\n"
+                         "  expected 0 args, but got 1"));
+    CHECK(osc::ui_state() == before);
+}
+
 TEST_CASE("EngineStartSplashScreens starts the splash state", "[ui]") {
     UiGame g;
     const auto before = osc::ui_state();

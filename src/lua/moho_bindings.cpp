@@ -1743,6 +1743,12 @@ static void start_ui_main_entry(lua_State* L, osc::UIState state, const char* co
 /// EngineStartFrontEndUI(): Moho's UI_StartFrontEnd (the splash screen
 /// leaves through it): uimain.lua's StartFrontEndUI shows the main menu.
 static int l_EngineStartFrontEndUI(lua_State* L) {
+    if (lua_gettop(L) != 0) {
+        return arg_count_error(L,
+                               "EngineStartFrontEndUI() - kill current UI and start main menu "
+                               "from top",
+                               0, lua_gettop(L));
+    }
     start_ui_main_entry(L, osc::UIState::FrontEnd, "import('/lua/ui/uimain.lua').StartFrontEndUI()",
                         "'/lua/ui/uimain.lua:StartFrontEndUI'");
     return 0;
