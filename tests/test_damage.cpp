@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "blueprints/blueprint_store.hpp"
 #include "lua/lua_state.hpp"
@@ -10,6 +11,8 @@ extern "C" {
 #include <lua.h>
 }
 
+#include <cmath>
+#include <cstdio>
 #include <string>
 
 namespace {
@@ -136,4 +139,87 @@ TEST_CASE("A blast calls OnDamage on a destroyed unit and on one that can't take
     )"));
     CHECK(w.run("assert(guarded.hits == 1, tostring(guarded.hits))"));
     CHECK(w.run("assert(gone.hits == 1, tostring(gone.hits))"));
+}
+
+TEST_CASE("A blast reaches a shape that reaches into its radius, not one that touches it, and "
+          "nothing without a shape",
+          "[damage]") {
+    const int shape = GENERATE(0, 1, 2);
+    const osc::f32 radius = GENERATE(2.0f, 4.0f);
+    const int step = GENERATE(-1, 0, 1);
+    CAPTURE(shape, radius, step);
+    DamageWorld w;
+    w.register_boxed_crate();
+    REQUIRE(w.run("crate = CreateUnit('crate', 2, 10, 0, 10)"));
+    if (shape == 1) {
+        REQUIRE(w.run("crate:SetCollisionShape('Sphere', 0, 0.25, 0, 0.25)"));
+    } else if (shape == 2) {
+        REQUIRE(w.run("crate:SetCollisionShape('None')"));
+    }
+    const osc::f32 r = step == 0 ? radius : std::nextafter(radius, step > 0 ? 10.0f : 0.0f);
+    const osc::f32 x = shape == 2 ? 10.0f : 10.25f + radius;
+    char blast[160];
+    std::snprintf(blast, sizeof blast,
+                  "DamageArea(nil, {%.17g, 0.25, 10}, %.17g, 1, 'Normal', true, true)",
+                  static_cast<double>(x), static_cast<double>(r));
+    REQUIRE(w.run(blast));
+    const bool reached = shape != 2 && step > 0;
+    CHECK(w.run(reached ? "assert(crate.hits == 1, tostring(crate.hits))"
+                        : "assert(crate.hits == nil, tostring(crate.hits))"));
+}
+
+TEST_CASE("Rings that share a radius strike what touches it once", "[damage]") {
+    DamageWorld w;
+    w.register_boxed_crate();
+    REQUIRE(w.run(R"(
+        near = CreateUnit('crate', 2, 22.25, 0, 20)
+        far = CreateUnit('crate', 2, 20, 0, 24.25)
+        DamageArea(nil, {20, 0.25, 20}, 2, 1, 'Normal', true, true)
+        DamageRing(nil, {20, 0.25, 20}, 2, 4, 1, 'Normal', true, true)
+        DamageRing(nil, {20, 0.25, 20}, 4, 6, 1, 'Normal', true, true)
+    )"));
+    CHECK(w.run("assert(near.hits == 1, tostring(near.hits))"));
+    CHECK(w.run("assert(far.hits == 1, tostring(far.hits))"));
+}
+
+TEST_CASE("A blueprint's shape is a box of 1 without sizes, a point with zero sizes, and its "
+          "CollisionShape's sphere or none",
+          "[damage]") {
+    const int kind = GENERATE(0, 1, 2, 3);
+    const bool past = GENERATE(false, true);
+    CAPTURE(kind, past);
+    const char* fields = "";
+    if (kind == 1) {
+        fields = ", SizeX = 0, SizeY = 0, SizeZ = 0";
+    } else if (kind == 2) {
+        fields = ", CollisionShape = 'Sphere'";
+    } else if (kind == 3) {
+        fields = ", CollisionShape = 'None'";
+    }
+    std::string bp = "return {BlueprintId = 'flat', Categories = {'LAND'}";
+    bp += ", Defense = {MaxHealth = 100}";
+    bp += fields;
+    bp += "}";
+    DamageWorld w;
+    w.sim.entity_registry().init_spatial_grid(512, 512);
+    lua_State* L = w.state.raw();
+    REQUIRE(w.state.do_string(bp).ok());
+    w.store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+    lua_pop(L, 1);
+    w.store.expose_to_lua(L);
+    lua_pushstring(L, "__osc_unit_script_classes");
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    lua_pushstring(L, "flat");
+    lua_getglobal(L, "Tank");
+    lua_rawset(L, -3);
+    lua_pop(L, 1);
+    REQUIRE(w.run("flat = CreateUnit('flat', 2, 10, 0, 10)"));
+    char blast[160];
+    std::snprintf(blast, sizeof blast, "DamageArea(nil, {%s, 10}, %.17g, 1, 'Normal', true, true)",
+                  kind == 1 ? "11, 0" : "11.5, 0.5",
+                  static_cast<double>(past ? std::nextafter(1.0f, 2.0f) : 1.0f));
+    REQUIRE(w.run(blast));
+    const bool hit = past && kind != 3;
+    CHECK(w.run(hit ? "assert(flat.hits == 1, tostring(flat.hits))"
+                    : "assert(flat.hits == nil, tostring(flat.hits))"));
 }

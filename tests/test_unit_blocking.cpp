@@ -3,6 +3,7 @@
 // path search and navigator ask.
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "blueprints/blueprint_store.hpp"
 #include "blueprints/footprint.hpp"
@@ -489,6 +490,28 @@ TEST_CASE("UnitBlockers 4x4 cell lookup handles exact cell boundaries, unregiste
     CHECK(w.blockers().unit_blocked(id, Cell{0, 50}, 2));
     CHECK(w.blockers().unit_blocked(id, Cell{127, 50}, 2));
     CHECK_FALSE(w.blockers().unit_blocked(id, Cell{0, 54}, 2));
+}
+
+TEST_CASE("units_meeting_sphere takes a unit whose box reaches into the sphere, not one it touches",
+          "[unit_blocking]") {
+    const f32 off = GENERATE(2.5f, 4.5f);
+    CAPTURE(off);
+    World w;
+    Unit& tank = *w.make("tank", 40.0f, 40.0f);
+    w.sim.tick();
+    const Vector3& p = tank.position();
+    const Vector3 c{p.x + off, p.y + 0.25f, p.z};
+    const f32 gap = off - 0.4f;
+    const auto met = [&](f32 r) {
+        for (const osc::sim::Entity* e : osc::sim::units_meeting_sphere(w.sim, c, r)) {
+            if (e == &tank) {
+                return true;
+            }
+        }
+        return false;
+    };
+    CHECK(met(std::nextafter(gap, 10.0f)));
+    CHECK_FALSE(met(gap));
 }
 
 TEST_CASE("units_meeting_sphere catches r > 3 inner-box corners and collide_surface short-circuits "

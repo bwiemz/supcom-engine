@@ -3,6 +3,7 @@
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
@@ -259,6 +260,56 @@ TEST_CASE("a shape's world box: a sphere's radius, a box as it is turned", "[col
 
     Unit bare;
     CHECK_FALSE(osc::sim::collision_bounds(bare));
+}
+
+TEST_CASE("a sphere collides with a shape that reaches into it, not with one that touches it",
+          "[collision]") {
+    const int shape = GENERATE(0, 1, 2);
+    CAPTURE(shape);
+    Unit u;
+    u.set_position({10, 0, 10});
+    if (shape == 0) {
+        u.set_default_collision_shape(box(0.5f, 0.5f, 0.5f));
+    } else if (shape == 1) {
+        u.set_default_collision_shape(sphere(0.5f));
+    }
+    const bool shaped = shape != 2;
+    const Vector3 at{12.5f, 0, 10};
+    CHECK(osc::sim::collides_sphere(u, at, std::nextafter(2.0f, 3.0f)) == shaped);
+    CHECK_FALSE(osc::sim::collides_sphere(u, at, 2.0f));
+    CHECK_FALSE(osc::sim::collides_sphere(u, at, std::nextafter(2.0f, 1.0f)));
+    CHECK(osc::sim::collides_sphere(u, {10, 0, 10}, 2.0f) == shaped);
+}
+
+TEST_CASE("a sphere's reach into a shape is squared and summed in floats as Moho sums it",
+          "[collision]") {
+    const auto f = [](u32 b) { return std::bit_cast<f32>(b); };
+    Unit crate;
+    crate.set_default_collision_shape(box(0.5f, 0.5f, 0.5f));
+    const Vector3 near{f(0x3f7dff20), 0, f(0x3faf6c70)};
+    const double dx = near.x - 0.5;
+    const double dz = near.z - 0.5;
+    REQUIRE(dx * dx + dz * dz < 1.0);
+    CHECK_FALSE(osc::sim::collides_sphere(crate, near, 1.0f));
+
+    Unit ball;
+    ball.set_default_collision_shape(sphere(0.25f));
+    const Vector3 by{f(0x3e4e180e), f(0x3eef3913), f(0x3f5c6564)};
+    REQUIRE((by.x * by.x + by.y * by.y) + by.z * by.z < 1.0f);
+    CHECK_FALSE(osc::sim::collides_sphere(ball, by, 0.75f));
+}
+
+TEST_CASE("a point on a box's face is in it, one on a sphere's surface is not", "[collision]") {
+    Unit crate;
+    crate.set_default_collision_shape(box(0.5f, 0.5f, 0.5f));
+    CHECK(osc::sim::point_in_shape(crate, {0.5f, 0, 0}));
+    CHECK_FALSE(osc::sim::point_in_shape(crate, {std::nextafter(0.5f, 1.0f), 0, 0}));
+    Unit ball;
+    ball.set_default_collision_shape(sphere(0.5f));
+    CHECK_FALSE(osc::sim::point_in_shape(ball, {0.5f, 0, 0}));
+    CHECK(osc::sim::point_in_shape(ball, {std::nextafter(0.5f, 0.0f), 0, 0}));
+    Unit bare;
+    CHECK_FALSE(osc::sim::point_in_shape(bare, {0, 0, 0}));
 }
 
 TEST_CASE("the collider query finds shapes near a path, large ones from afar", "[collision]") {

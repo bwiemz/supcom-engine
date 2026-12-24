@@ -9,6 +9,7 @@ extern "C" {
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <utility>
 
@@ -34,10 +35,26 @@ Vector3 to_local(const Vector3& p, const Vector3& position, const Quaternion& or
 CollisionShape blueprint_collision_shape(lua_State* L, int bp_index) {
     CollisionShape shape;
     if (!L || !lua_istable(L, bp_index)) return shape;
-    const f32 sx = number_field(L, bp_index, "SizeX", 0);
-    const f32 sy = number_field(L, bp_index, "SizeY", 0);
-    const f32 sz = number_field(L, bp_index, "SizeZ", 0);
-    if (sx <= 0 || sy <= 0 || sz <= 0) return shape;
+    lua_pushstring(L, "CollisionShape");
+    lua_rawget(L, bp_index);
+    const char* kind = lua_type(L, -1) == LUA_TSTRING ? lua_tostring(L, -1) : "";
+    const bool none = std::strcmp(kind, "None") == 0;
+    const bool sphere = std::strcmp(kind, "Sphere") == 0;
+    lua_pop(L, 1);
+    if (none) {
+        return shape;
+    }
+    const f32 sx = number_field(L, bp_index, "SizeX", 1);
+    const f32 sy = number_field(L, bp_index, "SizeY", 1);
+    const f32 sz = number_field(L, bp_index, "SizeZ", 1);
+    if (sphere) {
+        shape.type = CollisionShapeType::SPHERE;
+        shape.sx = sx * 0.5f;
+        shape.cx = number_field(L, bp_index, "CollisionOffsetX", 0);
+        shape.cy = number_field(L, bp_index, "CollisionOffsetY", 0) + shape.sx;
+        shape.cz = number_field(L, bp_index, "CollisionOffsetZ", 0);
+        return shape;
+    }
     shape.type = CollisionShapeType::BOX;
     shape.cx = number_field(L, bp_index, "CollisionOffsetX", 0);
     shape.cy = number_field(L, bp_index, "CollisionOffsetY", 0) + sy * 0.5f;
@@ -433,6 +450,60 @@ bool shape_meets_box(const Entity& e, const OrientedBox& box) {
         }
     }
     return outside <= s.sx * s.sx;
+}
+
+bool box_collides_sphere(const OrientedBox& box, const Vector3& centre, f32 radius) {
+    const Vector3 d{centre.x - box.centre.x, centre.y - box.centre.y, centre.z - box.centre.z};
+    f32 squared = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        const f32 along = dot(d, box.axis[i]);
+        if (along < -box.extent[i]) {
+            const f32 delta = along + box.extent[i];
+            squared = delta * delta + squared;
+        } else if (along > box.extent[i]) {
+            const f32 delta = along - box.extent[i];
+            squared = delta * delta + squared;
+        }
+    }
+    return radius * radius > squared;
+}
+
+bool sphere_collides_sphere(const Vector3& at, f32 shape_radius, const Vector3& centre,
+                            f32 radius) {
+    const Vector3 d{centre.x - at.x, centre.y - at.y, centre.z - at.z};
+    const f32 reach = radius + shape_radius;
+    return reach * reach > (d.z * d.z + d.x * d.x) + d.y * d.y;
+}
+
+bool collides_sphere(const Entity& e, const Vector3& centre, f32 radius) {
+    const CollisionShape& s = e.collision_shape();
+    if (s.type == CollisionShapeType::BOX) {
+        return box_collides_sphere(*collision_box(e), centre, radius);
+    }
+    if (s.type == CollisionShapeType::SPHERE) {
+        return sphere_collides_sphere(collision_centre(e), s.sx, centre, radius);
+    }
+    return false;
+}
+
+bool point_in_shape(const Entity& e, const Vector3& point) {
+    const CollisionShape& s = e.collision_shape();
+    if (s.type == CollisionShapeType::BOX) {
+        const OrientedBox box = *collision_box(e);
+        const Vector3 d{point.x - box.centre.x, point.y - box.centre.y, point.z - box.centre.z};
+        for (int i = 0; i < 3; ++i) {
+            if (std::abs(dot(d, box.axis[i])) > box.extent[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (s.type == CollisionShapeType::SPHERE) {
+        const Vector3 c = collision_centre(e);
+        const Vector3 d{point.x - c.x, point.y - c.y, point.z - c.z};
+        return s.sx * s.sx > (d.x * d.x + d.z * d.z) + d.y * d.y;
+    }
+    return false;
 }
 
 std::optional<f32> terrain_crossing(const map::Terrain& terrain, const Vector3& from,

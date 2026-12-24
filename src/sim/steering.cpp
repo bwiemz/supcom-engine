@@ -543,7 +543,7 @@ bool ignores_structures(const Unit& u) {
 
 /// Zero-alloc sphere gather visiting every unit meeting `(c, r)` (past radius 3, also its
 /// 0.707 inner box) in exact Moho CollisionCells LIFO order. `pre_filter` runs BEFORE
-/// expensive collision_box/box_sphere_overlap; a conservative unit-quaternion reach check
+/// expensive collision_box/box_collides_sphere; a conservative unit-quaternion reach check
 /// (matching EntityRegistry::any_unit_collider's `shape_reach * 1.01 + 0.01` + NaN bypass)
 /// rejects far BOX candidates before building their OrientedBox.
 template <typename PreFilter, typename Visit>
@@ -613,13 +613,12 @@ void for_each_unit_meeting_sphere(SimState& sim, const Vector3& c, f32 r, PreFil
             }
             lo = {box.centre.x - half.x, box.centre.y - half.y, box.centre.z - half.z};
             hi = {box.centre.x + half.x, box.centre.y + half.y, box.centre.z + half.z};
-            meets = box_sphere_overlap(box, c, r);
+            meets = box_collides_sphere(box, c, r);
         } else if (shape.type == CollisionShapeType::SPHERE) {
             const Vector3 at = collision_centre(e);
             lo = {at.x - shape.sx, at.y - shape.sx, at.z - shape.sx};
             hi = {at.x + shape.sx, at.y + shape.sx, at.z + shape.sx};
-            const f32 dx = at.x - c.x, dy = at.y - c.y, dz = at.z - c.z;
-            meets = dx * dx + dy * dy + dz * dz <= (r + shape.sx) * (r + shape.sx);
+            meets = sphere_collides_sphere(at, shape.sx, c, r);
         } else {
             return;
         }
@@ -1106,7 +1105,7 @@ struct SteerGrid {
                                          box.centre.z - half.z};
                         const Vector3 hi{box.centre.x + half.x, box.centre.y + half.y,
                                          box.centre.z + half.z};
-                        const bool meets = box_sphere_overlap(box, c, r);
+                        const bool meets = box_collides_sphere(box, c, r);
                         const bool in_inner = has_inner && !(c.x - inner > hi.x) &&
                                               !(lo.x > c.x + inner) && !(c.y - inner > hi.y) &&
                                               !(lo.y > c.y + inner) && !(c.z - inner > hi.z) &&
@@ -1117,9 +1116,7 @@ struct SteerGrid {
                         const Vector3 at = collision_centre(*e.unit);
                         const Vector3 lo{at.x - shape.sx, at.y - shape.sx, at.z - shape.sx};
                         const Vector3 hi{at.x + shape.sx, at.y + shape.sx, at.z + shape.sx};
-                        const f32 dx = at.x - c.x, dy = at.y - c.y, dz = at.z - c.z;
-                        const bool meets =
-                            dx * dx + dy * dy + dz * dz <= (r + shape.sx) * (r + shape.sx);
+                        const bool meets = sphere_collides_sphere(at, shape.sx, c, r);
                         const bool in_inner = has_inner && !(c.x - inner > hi.x) &&
                                               !(lo.x > c.x + inner) && !(c.y - inner > hi.y) &&
                                               !(lo.y > c.y + inner) && !(c.z - inner > hi.z) &&
