@@ -2333,6 +2333,13 @@ static int l_IssueDockCommand(lua_State* L) {
         cmd.target_id = pad.entity_id();
         cmd.target_pos = pad.position();
         issue_player_order(L, ids, cmd, clear);
+        renderer::IssuedCommand issued;
+        issued.type = "Dock";
+        issued.position = cmd.target_pos;
+        issued.target_id = cmd.target_id;
+        issued.clear = clear;
+        issued.units = ids;
+        report_command_issued(L, issued);
     };
     const i32 count = static_cast<i32>(docking.size());
     if (count <= pads.front().room) {

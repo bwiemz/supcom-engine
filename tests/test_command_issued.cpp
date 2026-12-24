@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "blueprints/blueprint_store.hpp"
 #include "core/game_state.hpp"
@@ -279,6 +280,48 @@ TEST_CASE("OnCommandIssued has no id and no position for a target the interface 
     CHECK(w.check("local t = seen[1].Target"
                   " assert(t.Type == 'Entity', t.Type)"
                   " assert(t.EntityId == nil and t.Position == nil, 'known')"));
+}
+
+TEST_CASE("IssueDockCommand tells OnCommandIssued each group's Dock, at its platform",
+          "[ui][command_issued][dock]") {
+    const bool clear = GENERATE(true, false);
+    CAPTURE(clear);
+    IssueWorld w;
+    lua_State* L = w.ui.raw();
+    lua_pushstring(L, "__osc_focus_army");
+    lua_pushnumber(L, 0);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+    const auto unit = [&](osc::sim::EntityId id) {
+        return static_cast<osc::sim::Unit*>(w.sim.entity_registry().find(id));
+    };
+    const osc::sim::EntityId a = w.add_unit("uea0102", "AIR", "A");
+    const osc::sim::EntityId b = w.add_unit("uea0102", "AIR", "B");
+    for (const osc::sim::EntityId id : {a, b}) {
+        unit(id)->add_command_cap("RULEUCC_Dock");
+    }
+    w.input.set_selected({a, b});
+    const std::string dock = std::string("IssueDockCommand(") + (clear ? "true" : "false") + ")";
+
+    REQUIRE(w.check(dock));
+    CHECK(w.told().empty());
+    CHECK(w.sim.command_scheduler().pending().empty());
+
+    for (const float x : {20.0f, 40.0f}) {
+        const osc::sim::EntityId pad = w.add_unit("ueb5202", "AIRSTAGINGPLATFORM", "P");
+        unit(pad)->set_position({x, 2.0f, 10.0f});
+        unit(pad)->set_docking_slots(1);
+        osc::sim::push_entity_id(L, pad);
+        lua_setglobal(L, x == 20.0f ? "near" : "far");
+    }
+    w.sim.tick();
+    REQUIRE(w.check(dock));
+    CHECK(w.check("local n, f = seen[1].Target, seen[2].Target"
+                  " assert(n.Type == 'Entity' and n.EntityId == near and n.Position[1] == 20"
+                  "   and n.Position[2] == 2 and n.Position[3] == 10, 'near')"
+                  " assert(f.Type == 'Entity' and f.EntityId == far and f.Position[1] == 40,"
+                  "   'far')"));
+    CHECK(w.told() == (clear ? "Dock::A! Dock::B! " : "Dock::A Dock::B "));
+    CHECK(w.scheduled() == (clear ? ":A! :B! " : ":A :B "));
 }
 
 TEST_CASE("IssueBlueprintCommand's factory build goes count times to each selected factory, each "
