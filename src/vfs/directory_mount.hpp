@@ -3,6 +3,7 @@
 #include "vfs/mount_point.hpp"
 #include <filesystem>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 
@@ -39,13 +40,18 @@ private:
 
     void build_index() const;
 
-    /// Resolve a virtual relative path to an actual filesystem path, matching
-    /// case-insensitively via the index. On an index miss only the exact
-    /// spelling is tried (one stat): this mount often sits last in the VFS
-    /// search order and sees every miss, so no directory walk happens here.
+    struct Resolved {
+        std::filesystem::path path;
+        bool folder_only = false;
+    };
+    /// The file Windows opens for `relative_path` in this folder, by
+    /// RtlGetFullPathName_U's rules; nullopt when a ".." leaves the folder.
+    /// Names match case-insensitively via the index. On an index miss only the
+    /// exact spelling is tried (one stat): this mount often sits last in the
+    /// VFS search order and sees every miss, so no directory walk happens here.
     /// Consequently a mixed-case file created after the index was built is
     /// invisible until the mount is recreated.
-    std::filesystem::path resolve(std::string_view relative_path) const;
+    std::optional<Resolved> resolve(std::string_view relative_path) const;
 };
 
 } // namespace osc::vfs

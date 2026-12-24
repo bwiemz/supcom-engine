@@ -5,6 +5,8 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
+#include <cctype>
 #include <string>
 
 extern "C" {
@@ -51,20 +53,28 @@ void append_script_file(std::string& chunk, const std::vector<char>& data) {
 
 std::vector<std::string> script_hooks(lua_State* L, const vfs::VirtualFileSystem& vfs,
                                       std::string_view path) {
-    const std::string normalized = vfs::VirtualFileSystem::normalize(path);
+    std::string script(path);
+    std::transform(script.begin(), script.end(), script.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     std::vector<std::string> hooks;
     // Looked up in a listing of its hook folder, taken once per folder: with
     // twenty mods, asking the mounts for every script's every candidate cost
     // a disk check apiece.
-    auto take = [&](const std::string& dir, const std::string& candidate) {
-        std::string hook = vfs::VirtualFileSystem::normalize(candidate);
-        if (!vfs.listed_file_exists(dir, hook)) return;
-        spdlog::info("Hooked {} with {}", normalized, hook);
+    auto take = [&](const std::string& dir) {
+        std::string hook = dir + script;
+        std::transform(hook.begin(), hook.end(), hook.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (!vfs.listed_file_exists(dir, hook)) {
+            return;
+        }
+        spdlog::info("Hooked {} with {}", script, hook);
         hooks.push_back(std::move(hook));
     };
 
     // The init file's hook directories: /schook/lua/x.lua for /lua/x.lua.
-    for (const auto& dir : vfs.hook_dirs()) take(dir, dir + normalized);
+    for (const auto& dir : vfs.hook_dirs()) {
+        take(dir);
+    }
 
     // Each active mod's: <location><hookdir or /hook>/lua/x.lua, in order,
     // until the list's first nil.
@@ -82,8 +92,7 @@ std::vector<std::string> script_hooks(lua_State* L, const vfs::VirtualFileSystem
                 std::string hookdir = string_field(L, "hookdir");
                 if (hookdir.empty()) hookdir = "/hook";
                 if (!location.empty()) {
-                    const std::string dir = location + hookdir;
-                    take(dir, dir + normalized);
+                    take(location + hookdir);
                 }
             }
             lua_pop(L, 1);

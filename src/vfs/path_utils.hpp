@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -22,6 +23,10 @@ bool has_wildcard(std::string_view s);
 /// an existence check.
 std::optional<std::filesystem::path> resolve_case_insensitive(
     const std::filesystem::path& path);
+
+/// Moho's FILE_CollapsePath, the case kept: `success` is false when a ".."
+/// stays above a relative path's start.
+std::string collapse_path(std::string_view path, bool& success);
 
 /// Expand a path whose final component is a glob (e.g. ".../gamedata/*.scd")
 /// into the matching directory entries (files and directories), sorted by
