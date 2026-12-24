@@ -34,6 +34,7 @@ extern "C" {
 }
 
 #include <array>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <string>
@@ -1497,4 +1498,102 @@ TEST_CASE("UserUnit resolves units via find_unit amidst static props and rejects
     INFO((result.ok() ? std::string() : result.error().message));
     CHECK(result.ok());
     osc::lua::set_ui_world_source(w.ui.raw(), nullptr);
+}
+
+namespace {
+
+/// A unit of `army` in `w`'s sim, moved to army `then` if that isn't -1 (it keeps its id).
+osc::sim::Unit& army_unit(UiWorld& w, int army, std::initializer_list<const char*> categories,
+                          int then = -1) {
+    auto unit = std::make_unique<osc::sim::Unit>();
+    unit->set_army(army);
+    unit->set_max_health(100);
+    unit->set_health(100);
+    for (const char* c : categories) {
+        unit->add_category(c);
+    }
+    osc::sim::Unit& out = *unit;
+    w.sim.entity_registry().register_entity(std::move(unit));
+    if (then >= 0) {
+        out.set_army(then);
+    }
+    return out;
+}
+
+std::string ids_of(std::initializer_list<const osc::sim::Unit*> units) {
+    std::string out;
+    for (const auto* u : units) {
+        out += std::to_string(u->entity_id().moho()) + " ";
+    }
+    return out;
+}
+
+void set_ui_focus(UiWorld& w, int army) {
+    lua_State* L = w.ui.raw();
+    lua_pushstring(L, "__osc_focus_army");
+    lua_pushnumber(L, army);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+}
+
+std::string ui_text(UiWorld& w, const std::string& code) {
+    auto result = w.ui.do_string(code);
+    INFO((result.ok() ? std::string() : result.error().message));
+    REQUIRE(result.ok());
+    std::string out = lua_tostring(w.ui.raw(), -1);
+    lua_pop(w.ui.raw(), 1);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("OnFocusArmyUnitDamaged hears the focus army's units whose health fell, in id order",
+          "[userunit][damage]") {
+    UiWorld w;
+    set_ui_focus(w, 1);
+    REQUIRE(w.ui.do_string("heard = '' function OnFocusArmyUnitDamaged(u) "
+                           "heard = heard .. u.EntityId .. ' ' end")
+                .ok());
+    const auto beat = [&] {
+        REQUIRE(w.ui.do_string("heard = ''").ok());
+        osc::lua::notify_focus_army_damage(w.ui.raw(), w.sim);
+        return ui_text(w, "return heard");
+    };
+    osc::sim::Unit& first = army_unit(w, 1, {});
+    osc::sim::Unit& taken = army_unit(w, 0, {}, 1); // made after `first`, numbered before it
+    osc::sim::Unit& third = army_unit(w, 1, {});
+    osc::sim::Unit& theirs = army_unit(w, 2, {});
+    REQUIRE(taken.entity_id() < first.entity_id());
+    CHECK(beat().empty());
+    for (auto* u : {&first, &taken, &third, &theirs}) {
+        u->set_health(90);
+    }
+    CHECK(beat() == ids_of({&taken, &first, &third}));
+    CHECK(beat().empty());
+    third.set_health(95);
+    CHECK(beat().empty());
+    third.set_health(94);
+    CHECK(beat() == ids_of({&third}));
+
+    osc::sim::Unit& made = army_unit(w, 1, {});
+    made.set_health(50);
+    theirs.set_army(1);
+    theirs.set_health(10);
+    w.sim.entity_registry().destroy(third);
+    first.set_health(80);
+    CHECK(beat() == ids_of({&first}));
+    made.set_health(40);
+    theirs.set_health(5);
+    CHECK(beat() == ids_of({&made, &theirs}));
+    set_ui_focus(w, 2);
+    CHECK(beat().empty());
+    set_ui_focus(w, 1);
+    first.set_health(1);
+    CHECK(beat().empty());
+
+    // A new sim starts afresh, its ids and places the same as the last one's.
+    UiWorld next;
+    set_ui_focus(next, 1);
+    army_unit(next, 1, {}).set_health(0.5f);
+    osc::lua::notify_focus_army_damage(w.ui.raw(), next.sim);
+    CHECK(ui_text(w, "return heard").empty());
 }

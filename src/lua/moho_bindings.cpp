@@ -2334,7 +2334,8 @@ void notify_focus_army_damage(lua_State* uiL, sim::SimState& sim) {
     // Per sim, told apart by generation: a new SimState can reuse the old
     // one's address, and its entity ids restart.
     static u32 last_generation = 0;
-    static std::unordered_map<sim::EntityId, f32> last_health;
+    static std::vector<std::pair<u64, f32>> last_health;
+    static std::vector<std::pair<u64, f32>> health;
     if (last_generation != sim::SimState::sim_generation()) {
         last_generation = sim::SimState::sim_generation();
         last_health.clear();
@@ -2345,15 +2346,25 @@ void notify_focus_army_damage(lua_State* uiL, sim::SimState& sim) {
     lua_pop(uiL, 1);
 
     std::vector<sim::Entity*> damaged;
-    std::unordered_map<sim::EntityId, f32> health;
-    sim.entity_registry().for_each_unit([&](const sim::Entity& e) {
-        if (focus < 0 || !e.is_unit() || e.destroyed() || e.army() != focus) return;
-        health.emplace(e.entity_id(), e.health());
-        auto it = last_health.find(e.entity_id());
-        if (it != last_health.end() && e.health() < it->second)
-            damaged.push_back(const_cast<sim::Entity*>(&e));
-    });
-    last_health = std::move(health);
+    health.clear();
+    if (focus >= 0) {
+        size_t old = 0;
+        sim.entity_registry().for_each_army_unit(focus, [&](sim::Unit& u) {
+            if (u.destroyed()) {
+                return;
+            }
+            const u64 seq = u.registry_seq();
+            health.emplace_back(seq, u.health());
+            while (old < last_health.size() && last_health[old].first < seq) {
+                ++old;
+            }
+            if (old < last_health.size() && last_health[old].first == seq &&
+                u.health() < last_health[old].second) {
+                damaged.push_back(&u);
+            }
+        });
+    }
+    last_health.swap(health);
     std::sort(damaged.begin(), damaged.end(), [](const sim::Entity* a, const sim::Entity* b) {
         return a->entity_id() < b->entity_id();
     });
