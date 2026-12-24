@@ -188,6 +188,7 @@ void Unit::throw_up(const Vector3& impulse, const map::Terrain* terrain, SimRand
     if (dying_ || is_being_built_ || !has_motion() || attached()) {
         return;
     }
+    run_waiting_manipulators();
     const BodyMass mass = body_mass();
     if (can_fly()) {
         if (mass.mass > 0.0f) {

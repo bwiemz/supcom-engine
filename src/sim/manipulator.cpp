@@ -49,6 +49,13 @@ void Manipulator::mark_owner_pose_dirty() {
     }
 }
 
+bool Manipulator::is_done() const {
+    if (owner_) {
+        owner_->run_waiting_manipulators();
+    }
+    return is_at_goal();
+}
+
 void Manipulator::set_bone_index(i32 b) {
     if (bone_index_ != b) {
         if (owner_ && !owner_->in_manipulator_tick()) owner_->ensure_pose();

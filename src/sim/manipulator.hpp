@@ -78,7 +78,7 @@ public:
     virtual void after_pose(const PoseLocals& /*pose*/) {}
 
     // Waitable interface
-    bool is_done() const override { return is_at_goal(); }
+    bool is_done() const override;
     bool is_cancelled() const override { return destroyed_; }
 
 protected:
