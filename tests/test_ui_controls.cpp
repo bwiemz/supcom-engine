@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include "app/app_internal.hpp"
@@ -6,6 +7,7 @@
 #include "lua/engine_stats.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
+#include "lua/user_bindings.hpp"
 #include "renderer/command_feedback.hpp"
 #include "renderer/renderer.hpp"
 #include "sim/sim_state.hpp"
@@ -2560,4 +2562,102 @@ TEST_CASE("A destroyed scrollbar lets go of its scrollable", "[ui][lua][scroll]"
     run("moho.control_methods.Destroy(bar)");
     collect();
     run("assert(not weak[1])");
+}
+
+namespace {
+
+std::vector<char> scmap_bytes(const std::vector<char>& preview) {
+    std::vector<char> map{'M', 'a', 'p', 0x1a};
+    const auto zeros = [&](std::size_t count) { map.insert(map.end(), count, 0); };
+    const auto put = [&](std::int32_t value) {
+        zeros(4);
+        std::memcpy(&map[map.size() - 4], &value, 4);
+    };
+    zeros(26); // the header, up to the preview's length
+    put(static_cast<std::int32_t>(preview.size()));
+    map.insert(map.end(), preview.begin(), preview.end());
+    put(56);                // version
+    put(2);                 // width
+    put(2);                 // height
+    zeros(4 + 9 * 2);       // height scale and heights
+    zeros(1 + 3);           // flag and three empty strings
+    put(0);                 // no cubemaps
+    zeros(23 * 4 + 1 + 12); // lighting, then no water
+    return map;
+}
+
+struct MapPreviewFixture {
+    osc::vfs::VirtualFileSystem vfs;
+    const CountingMemoryMount* mount = nullptr;
+    osc::lua::LuaState lua;
+    osc::sim::SimState sim{lua.raw(), nullptr};
+    osc::ui::UIControlRegistry registry;
+
+    explicit MapPreviewFixture(const std::vector<char>& preview) {
+        auto files = std::make_unique<CountingMemoryMount>();
+        files->add("/maps/a.scmap", scmap_bytes(preview));
+        mount = files.get();
+        vfs.mount("/", std::move(files));
+        lua.set_vfs(&vfs);
+        osc::lua::register_moho_bindings(lua, sim);
+        osc::lua::register_ui_bindings(lua, registry);
+        osc::lua::register_user_bindings(lua);
+        run(R"(
+            function make()
+                local c = setmetatable({}, { __index = moho.ui_map_preview_methods })
+                InternalCreateMapPreview(c, GetFrame(0))
+                return c
+            end
+        )");
+    }
+
+    void run(const char* code) {
+        const auto result = lua.do_string(code);
+        INFO((result.ok() ? std::string() : result.error().message));
+        REQUIRE(result.ok());
+    }
+
+    void set_renderer(osc::renderer::Renderer& renderer) {
+        lua_pushstring(lua.raw(), "__osc_renderer");
+        lua_pushlightuserdata(lua.raw(), &renderer);
+        lua_rawset(lua.raw(), LUA_REGISTRYINDEX);
+    }
+};
+
+} // namespace
+
+TEST_CASE("A map preview reads no map with nowhere to draw it", "[ui][lua]") {
+    MapPreviewFixture f{{}};
+    f.run("make():SetTextureFromMap('/maps/a.scmap')");
+    CHECK(f.mount->reads() == 0);
+}
+
+TEST_CASE("A map preview whose texture is made reads its map no more", "[ui][lua][renderer]") {
+    if (!osc::test::vulkan_device()) {
+        SKIP("no Vulkan device");
+    }
+
+    const auto preview =
+        GENERATE(dxt5_bytes(255, 0), std::vector<char>{}, std::vector<char>{'b', 'a', 'd'});
+    MapPreviewFixture f{preview};
+    osc::renderer::Renderer r;
+    REQUIRE(r.init(256, 256, "map_preview_reads", /*offscreen=*/true));
+    r.init_ui_caches(&f.vfs);
+    f.set_renderer(r);
+
+    const int before = f.mount->reads();
+    f.run("first = make() first:SetTextureFromMap('/maps/a.scmap')");
+    CHECK(f.mount->reads() == before + 1);
+    f.run("second = make()");
+    control_of(f.lua.raw(), "second")->set_has_solid_color(true);
+    f.run("second:SetTextureFromMap('/maps/a.scmap')");
+    CHECK(f.mount->reads() == before + 1);
+
+    lua_State* L = f.lua.raw();
+    for (const char* name : {"first", "second"}) {
+        INFO(name);
+        const auto* control = control_of(L, name);
+        CHECK(control->texture_path() == "__osc_mappreview_/maps/a.scmap");
+        CHECK_FALSE(control->has_solid_color());
+    }
 }
