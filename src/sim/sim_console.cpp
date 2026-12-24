@@ -409,8 +409,8 @@ void set_production(SimConContext& ctx, bool on) {
 } // namespace
 
 const std::vector<SimConCommand>& sim_commands() {
-    // As SimDebugCommandRegistrations registers them; the first flag is
-    // mAllowWithoutCheats.
+    // As SimDebugCommandRegistrations and, for ScenarioMethod,
+    // SimStartupRegistrations register them; the flag is mAllowWithoutCheats.
     static const std::vector<SimConCommand> kCommands = {
         {"AI_RunOpponentAI", true, run_opponent_ai},
         {"BlingBling", false, bling_bling},
@@ -424,7 +424,7 @@ const std::vector<SimConCommand>& sim_commands() {
         {"NoDamage", false, no_damage},
         {"Purge", false, purge},
         {"SallyShears", false, sally_shears},
-        {"ScenarioMethod", false, scenario_method},
+        {"ScenarioMethod", true, scenario_method},
         {"SimLog", false, sim_log},
         {"SimWarn", false, sim_warn},
         {"WeaponTerrainBlockageTest", false, weapon_terrain_blockage_test},
