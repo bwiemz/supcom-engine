@@ -6,6 +6,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "app/app_internal.hpp"
 #include "blueprints/blueprint_store.hpp"
 #include "core/game_state.hpp"
 #include "log_capture.hpp"
@@ -185,6 +186,24 @@ TEST_CASE("GetResourceSharing asks of the focus army", "[ui][economy]") {
                     "assert(count(GetResourceSharing()) == 0)")
               .empty());
     CHECK(log.count("Attempt to call GetEconomyTotals before world sessions exists.") == 1);
+}
+
+TEST_CASE("GetEconomyTotals reports what the focus army has reclaimed", "[ui][economy]") {
+    UiGame g;
+    osc::app::register_session_ui_globals(g.ui);
+    g.sim.get_army(0)->bank_reclaim(30.0f, 75.0f, 0.1);
+    g.sim.get_army(0)->bank_reclaim(1.5f, 0.25f, 0.1);
+    g.sim.get_army(1)->bank_reclaim(4.0f, 8.0f, 0.1);
+    const auto reads = [&](const char* mass, const char* energy) {
+        return run(g.ui, std::string("local r = GetEconomyTotals().reclaimed\n"
+                                     "assert(r.MASS == ") +
+                             mass + ", r.MASS)\nassert(r.ENERGY == " + energy + ", r.ENERGY)");
+    };
+    CHECK(reads("31.5", "75.25").empty());
+    osc::lua::set_focus_army(nullptr, g.ui.raw(), 1);
+    CHECK(reads("4", "8").empty());
+    osc::lua::set_focus_army(nullptr, g.ui.raw(), -1);
+    CHECK(reads("0", "0").empty());
 }
 
 TEST_CASE("GetSpecialFolder answers a special file type's folder", "[specialfiles]") {
