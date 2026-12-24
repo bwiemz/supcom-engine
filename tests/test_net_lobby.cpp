@@ -664,7 +664,6 @@ TEST_CASE("A replay's pause and resume reach gamemain.OnUserPause", "[lobby][lua
     CHECK(mgr.paused()); // the playback holds
     w.sim.tick();
     CHECK_FALSE(w.sim.paused()); // the sim was sent nothing
-    osc::lua::pump_pause_state(L);
     REQUIRE(w.run("SessionResume()"));
     CHECK_FALSE(mgr.paused());
     CHECK(w.run(R"(

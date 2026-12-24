@@ -4358,7 +4358,7 @@ void load_key_mappings(lua_State* L, ui::KeyMapRegistry& key_map) {
 /// playback here and sends the sim nothing, as Moho's CWldSession's does
 /// (mReplayIsPaused). Either way the player hears it as Moho's
 /// PauseListener tells them, gamemain.OnUserPause(true), and not OnPause,
-/// which the sim's pause state calls (pump_pause_state).
+/// which UserSync.lua calls once the sim's Sync.PausedBy says it paused.
 static int l_SessionRequestPause(lua_State* L) {
     // A network game's pause goes through the lockstep (M218f): pausing
     // alone would stop this player's frames and drop them from the game

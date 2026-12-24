@@ -11,7 +11,6 @@
 #include "core/profiler.hpp"
 #include "core/types.hpp"
 #include "lua/lua_state.hpp"
-#include "lua/session_clients.hpp"
 #include "lua/session_manager.hpp"
 #include "sim/build_placement.hpp"
 #include "map/pathfinding_grid.hpp"
@@ -20919,9 +20918,10 @@ void test_gameui(TestContext& ctx, const std::function<void(int)>& pump_frames,
 
     // 7. A player's pause request reaches gamemain.OnUserPause at once, as
     //    Moho's PauseListener calls it; the sim's pause, once its command
-    //    runs, reaches gamemain.OnPause(pausedBy, timeouts) / OnResume,
-    //    running retail's own handlers (pause banner, tabs). A local pause
-    //    is by this client's command source.
+    //    runs, reaches gamemain.OnPause(pausedBy, timeouts) / OnResume from
+    //    retail's UserSync.lua, which reads the beat's Sync.PausedBy, running
+    //    retail's own handlers (pause banner, tabs). A local pause is by this
+    //    client's command source.
     lua_ok("Test 7a: observe gamemain pause callbacks", R"(
         local gm = import('/lua/ui/game/gamemain.lua')
         local onPause, onResume, onUserPause = gm.OnPause, gm.OnResume, gm.OnUserPause
@@ -20947,7 +20947,6 @@ void test_gameui(TestContext& ctx, const std::function<void(int)>& pump_frames,
         if __osc_test_paused_by then error('OnPause ran before the sim paused') end
     )");
     play(1); // the pause command runs
-    osc::lua::pump_pause_state(L);
     lua_ok("Test 7c: the sim's pause calls OnPause(local command source)", R"(
         if __osc_test_paused_by ~= SessionGetLocalCommandSource() then
             error('OnPause pausedBy = ' .. tostring(__osc_test_paused_by))
@@ -20957,7 +20956,6 @@ void test_gameui(TestContext& ctx, const std::function<void(int)>& pump_frames,
         if table.getn(__osc_test_user_pauses) ~= 2 then error('OnUserPause ran too often') end
     )");
     play(1); // the resume command runs
-    osc::lua::pump_pause_state(L);
     lua_ok("Test 7d: the sim's resume calls OnResume", R"(
         if not __osc_test_resumed then error('OnResume never ran') end
     )");

@@ -444,11 +444,18 @@ namespace {
 
 struct PauseHeard {
     LuaGuard ui;
-    explicit PauseHeard(SimState& sim) {
+    lua_State* sim_L;
+    osc::lua::SyncQueue sync;
+    explicit PauseHeard(SimState& sim) : sim_L(sim.lua_state()) {
         osc::sim::set_sim(ui.L, &sim);
-        const char* hooks = "pauses, resumes = 0, 0 "
-                            "function OnPause() pauses = pauses + 1 end "
-                            "function OnResume() resumes = resumes + 1 end";
+        osc::sim::set_sim(sim_L, &sim);
+        // UserSync.lua's: gamemain.OnPause and OnResume as Sync.PausedBy comes and goes
+        const char* hooks = "pauses, resumes = 0, 0 Sync, PreviousSync = {}, {} "
+                            "function OnSync() "
+                            "  if Sync.PausedBy then "
+                            "    if not PreviousSync.PausedBy then pauses = pauses + 1 end "
+                            "  elseif PreviousSync.PausedBy then resumes = resumes + 1 end "
+                            "end";
         REQUIRE(luaL_loadbuffer(ui.L, hooks, std::strlen(hooks), "hooks") == 0);
         REQUIRE(lua_pcall(ui.L, 0, 0, 0) == 0);
     }
@@ -464,7 +471,7 @@ struct PauseHeard {
         REQUIRE(osc::lua::session_is_paused(ui.L, paused));
         return paused;
     }
-    void frame() const { osc::lua::pump_pause_state(ui.L); }
+    void beat() { sync.deliver(sim_L, ui.L); }
 };
 
 } // namespace
@@ -498,7 +505,7 @@ TEST_CASE("A game saved on pause loads unpaused, as retail's, and replays as it 
     const SavedGame save = osc::sim::save_game(a, "paused");
     REQUIRE_FALSE(save.snapshot.empty());
     PauseHeard paused_ui(a);
-    paused_ui.frame();
+    paused_ui.beat();
     CHECK(paused_ui.count("pauses") == 1);
 
     LuaGuard gb;
@@ -524,10 +531,10 @@ TEST_CASE("A game saved on pause loads unpaused, as retail's, and replays as it 
     CHECK_FALSE(b.paused());
     CHECK_FALSE(ui.session_paused());
     for (int i = 0; i < 5; ++i) {
-        ui.frame();
+        ui.beat();
         b.tick();
     }
-    ui.frame();
+    ui.beat();
     CHECK(b.tick_count() == 10);
     CHECK(ui.count("pauses") == 0);
     CHECK(ui.count("resumes") == 0);

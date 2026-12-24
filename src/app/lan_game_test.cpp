@@ -372,7 +372,13 @@ void LanGameTest::check_pause(lua::LuaState& ui) {
     if (!saw_pause_) fail("the host's pause never held here");
     if (heard != want)
         fail(fmt::format("OnPause heard '{}', not '{}'", heard.empty() ? "nothing" : heard, want));
-    if (number_global(L, "__osc_lan_resumed") < 1) fail("OnResume never came");
+    if (const auto pauses = number_global(L, "__osc_lan_pauses"); pauses != 1) {
+        fail(fmt::format("OnPause came {} times for one pause", pauses));
+    }
+    if (const auto resumes = number_global(L, "__osc_lan_resumed"); resumes != 1) {
+        fail(resumes < 1 ? std::string("OnResume never came")
+                         : fmt::format("OnResume came {} times for one resume", resumes));
+    }
 }
 
 void LanGameTest::check_speed(lua::LuaState& ui) {
@@ -464,9 +470,11 @@ void LanGameTest::listen_for_chat(lua::LuaState& ui) {
             __osc_lan_chat = sender .. ': ' .. tostring(data.text)
         end, 'LanGameTest')
         __osc_lan_resumed = 0 -- (the UI's globals are strict: set before read)
+        __osc_lan_pauses = 0
         local onPause, onResume = gamemain.OnPause, gamemain.OnResume
         gamemain.OnPause = function(pausedBy, timeouts)
             __osc_lan_paused = tostring(pausedBy) .. '/' .. tostring(timeouts)
+            __osc_lan_pauses = __osc_lan_pauses + 1
             return onPause(pausedBy, timeouts)
         end
         gamemain.OnResume = function()

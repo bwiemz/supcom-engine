@@ -368,6 +368,97 @@ TEST_CASE("GetResourceSharing answers as the last beat delivered left the focus 
     CHECK(ArmyWorld::run(w.ui, "assert(GetResourceSharing() == false)").empty());
 }
 
+TEST_CASE("Sync.PausedBy and TimeoutsRemaining tell of the pause in each beat's Sync",
+          "[session][sync]") {
+    ArmyWorld w;
+    w.sim.set_pause_timeouts(1, 3);
+    REQUIRE(ArmyWorld::run(w.sim_lua, R"(
+        sim_saw = false
+        function ResetSyncTable()
+            if Sync.PausedBy or Sync.TimeoutsRemaining then sim_saw = true end
+            Sync = {}
+        end
+    )")
+                .empty());
+    const char* const unpaused =
+        "assert(Sync.PausedBy == nil and Sync.TimeoutsRemaining == nil, tostring(Sync.PausedBy))";
+    const char* const paused = "assert(Sync.PausedBy == 2, tostring(Sync.PausedBy))\n"
+                               "assert(Sync.TimeoutsRemaining == 2, 'timeouts')";
+    const auto play = [&](const auto& beat) {
+        beat();
+        CHECK(ArmyWorld::run(w.ui, unpaused).empty());
+        w.sim.request_pause(1);
+        for (int i = 0; i < 2; ++i) {
+            beat();
+            CHECK(ArmyWorld::run(w.ui, paused).empty());
+        }
+        w.sim.resume(0);
+        beat();
+        CHECK(ArmyWorld::run(w.ui, unpaused).empty());
+        // A source without a limit has -1, as the original's
+        w.sim.request_pause(0);
+        beat();
+        CHECK(ArmyWorld::run(w.ui, "assert(Sync.PausedBy == 1 and Sync.TimeoutsRemaining == -1)")
+                  .empty());
+    };
+    SECTION("queued beats") {
+        play([&] {
+            w.tick_on_thread("");
+            w.collect();
+            w.deliver();
+        });
+    }
+    SECTION("no beat queued") {
+        play([&] { w.deliver(); });
+    }
+    CHECK(ArmyWorld::run(w.sim_lua, "assert(sim_saw == false)").empty());
+}
+
+TEST_CASE("Retail's and FAF's UserSync hear a pause once, from Sync.PausedBy", "[session][sync]") {
+    ArmyWorld w;
+    // schook/lua/UserSync.lua:100-108, as FAF's lua/UserSync.lua:388-395
+    REQUIRE(ArmyWorld::run(w.ui, R"(
+        heard = {}
+        gamemain = {
+            OnPause = function(by, left) table.insert(heard, 'pause ' .. by .. ' ' .. left) end,
+            OnResume = function() table.insert(heard, 'resume') end,
+        }
+        __modules = {['/lua/ui/game/gamemain.lua'] = gamemain}
+        Sync, PreviousSync = {}, {}
+        function OnSync()
+            if Sync.PausedBy then
+                if not PreviousSync.PausedBy then
+                    gamemain.OnPause(Sync.PausedBy, Sync.TimeoutsRemaining)
+                end
+            elseif PreviousSync.PausedBy then
+                gamemain.OnResume()
+            end
+        end
+    )")
+                .empty());
+    SECTION("retail's data") {}
+    SECTION("FAF's data") {
+        w.sim.set_faf_exe(true);
+    }
+    w.sim.set_pause_timeouts(0, 3);
+    const auto beat = [&] {
+        w.sync.queue(w.sim_lua.raw(), w.ui.raw());
+        w.deliver();
+    };
+    beat();
+    w.sim.request_pause(0);
+    beat();
+    beat();
+    w.sim.resume(0);
+    beat();
+    beat();
+    const std::string error = ArmyWorld::run(
+        w.ui,
+        "assert(table.concat(heard, ', ') == 'pause 1 2, resume', table.concat(heard, ', '))");
+    INFO(error);
+    CHECK(error.empty());
+}
+
 TEST_CASE("GetArmiesTable's focusArmy is 1-based, and -1 for an observer", "[session]") {
     ArmyWorld w;
     CHECK(ArmyWorld::run(w.ui, "assert(GetArmiesTable().focusArmy == 1)").empty());
