@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "blueprints/blueprint_store.hpp"
 #include "core/game_state.hpp"
@@ -10,6 +11,7 @@
 #include "sim/lua_bytes.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/script_class.hpp"
+#include "sim/sim_callback_queue.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 #include "ui/ui_control.hpp"
@@ -21,8 +23,10 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -229,6 +233,100 @@ TEST_CASE("A command-mode Script order hands OnCommandIssued VerifyScriptCommand
                   "   and c.Target.Position[3] == 60, 'target')"));
 }
 
+TEST_CASE(
+    "OnCommandIssued's position for an order on a unit is where the unit was at the last beat",
+    "[ui][command_issued]") {
+    IssueWorld w;
+    auto& target = *static_cast<osc::sim::Unit*>(
+        w.sim.entity_registry().find(w.add_unit("uel0105", "ENGINEER", "E")));
+    target.set_position({30.0f, 5.0f, 50.0f});
+    w.sim.tick();
+    osc::renderer::IssuedCommand order;
+    order.type = "Guard";
+    order.units = {w.id};
+    order.target_id = target.entity_id();
+    order.position = {40.0f, 1.0f, 60.0f};
+    const auto report = [&] {
+        osc::lua::report_command_issued(w.ui.raw(), order);
+        REQUIRE(w.check("target = seen[1].Target seen = {}"));
+    };
+    osc::sim::push_entity_id(w.ui.raw(), target.entity_id());
+    lua_setglobal(w.ui.raw(), "target_id");
+    const char* at_unit = "local p = target.Position"
+                          " assert(target.Type == 'Entity' and target.EntityId == target_id)"
+                          " assert(p[1] == 30 and p[2] == 5 and p[3] == 50, p[1] .. ' ' .. p[3])";
+    report();
+    CHECK(w.check(at_unit));
+    target.set_position({31.0f, 5.0f, 50.0f});
+    report();
+    CHECK(w.check(at_unit));
+
+    order.target_id = {};
+    report();
+    CHECK(w.check("local p = target.Position"
+                  " assert(target.Type == 'Position' and target.EntityId == nil)"
+                  " assert(p[1] == 40 and p[2] == 1 and p[3] == 60)"));
+}
+
+TEST_CASE("OnCommandIssued has no id and no position for a target the interface doesn't know",
+          "[ui][command_issued]") {
+    IssueWorld w;
+    const osc::sim::EntityId gone = w.add_unit("uel0105", "ENGINEER", "E");
+    w.sim.entity_registry().destroy(*w.sim.entity_registry().find(gone));
+    w.sim.tick();
+    osc::renderer::IssuedCommand order;
+    order.type = "Guard";
+    order.units = {w.id};
+    order.target_id = gone;
+    order.position = {40.0f, 1.0f, 60.0f};
+    osc::lua::report_command_issued(w.ui.raw(), order);
+    CHECK(w.check("local t = seen[1].Target"
+                  " assert(t.Type == 'Entity', t.Type)"
+                  " assert(t.EntityId == nil and t.Position == nil, 'known')"));
+}
+
+TEST_CASE("IssueDockCommand tells OnCommandIssued each group's Dock, at its platform",
+          "[ui][command_issued][dock]") {
+    const bool clear = GENERATE(true, false);
+    CAPTURE(clear);
+    IssueWorld w;
+    lua_State* L = w.ui.raw();
+    lua_pushstring(L, "__osc_focus_army");
+    lua_pushnumber(L, 0);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+    const auto unit = [&](osc::sim::EntityId id) {
+        return static_cast<osc::sim::Unit*>(w.sim.entity_registry().find(id));
+    };
+    const osc::sim::EntityId a = w.add_unit("uea0102", "AIR", "A");
+    const osc::sim::EntityId b = w.add_unit("uea0102", "AIR", "B");
+    for (const osc::sim::EntityId id : {a, b}) {
+        unit(id)->add_command_cap("RULEUCC_Dock");
+    }
+    w.input.set_selected({a, b});
+    const std::string dock = std::string("IssueDockCommand(") + (clear ? "true" : "false") + ")";
+
+    REQUIRE(w.check(dock));
+    CHECK(w.told().empty());
+    CHECK(w.sim.command_scheduler().pending().empty());
+
+    for (const float x : {20.0f, 40.0f}) {
+        const osc::sim::EntityId pad = w.add_unit("ueb5202", "AIRSTAGINGPLATFORM", "P");
+        unit(pad)->set_position({x, 2.0f, 10.0f});
+        unit(pad)->set_docking_slots(1);
+        osc::sim::push_entity_id(L, pad);
+        lua_setglobal(L, x == 20.0f ? "near" : "far");
+    }
+    w.sim.tick();
+    REQUIRE(w.check(dock));
+    CHECK(w.check("local n, f = seen[1].Target, seen[2].Target"
+                  " assert(n.Type == 'Entity' and n.EntityId == near and n.Position[1] == 20"
+                  "   and n.Position[2] == 2 and n.Position[3] == 10, 'near')"
+                  " assert(f.Type == 'Entity' and f.EntityId == far and f.Position[1] == 40,"
+                  "   'far')"));
+    CHECK(w.told() == (clear ? "Dock::A! Dock::B! " : "Dock::A Dock::B "));
+    CHECK(w.scheduled() == (clear ? ":A! :B! " : ":A :B "));
+}
+
 TEST_CASE("IssueBlueprintCommand's factory build goes count times to each selected factory, each "
           "order told",
           "[ui][command_issued]") {
@@ -329,6 +427,120 @@ TEST_CASE("IncreaseBuildCountInQueue puts factory builds in before its group's l
         CHECK(w.told().empty());
         CHECK(w.sim.command_scheduler().pending().size() == 2);
     }
+}
+
+namespace {
+
+struct QueueSession {
+    osc::GameStateManager game_state;
+    osc::lua::FactoryQueueDisplay display;
+    osc::sim::SimCallbackQueue queue;
+
+    explicit QueueSession(IssueWorld& w) {
+        game_state.transition_to(osc::GameState::GAME, nullptr);
+        publish(w, "__osc_game_state_mgr", &game_state);
+        publish(w, "__osc_factory_queue", &display);
+        publish(w, "__osc_sim_callback_queue", &queue);
+    }
+
+    static void publish(IssueWorld& w, const char* key, void* object) {
+        lua_State* L = w.ui.raw();
+        lua_pushstring(L, key);
+        lua_pushlightuserdata(L, object);
+        lua_rawset(L, LUA_REGISTRYINDEX);
+    }
+};
+
+} // namespace
+
+TEST_CASE("DecreaseBuildCountInQueue makes the shown item's orders fewer by id, the last first",
+          "[ui][command_issued]") {
+    IssueWorld w;
+    lua_State* L = w.ui.raw();
+    QueueSession session(w);
+    auto& factory = *static_cast<osc::sim::Unit*>(
+        w.sim.entity_registry().find(w.add_unit("ueb0101", "FACTORY", "F")));
+    factory.add_category("SHOWQUEUE");
+    for (const auto& [bp, id, count] :
+         {std::tuple{"uel0105", 11u, 1}, std::tuple{"uel0101", 12u, 1},
+          std::tuple{"uel0101", 13u, 3}, std::tuple{"uel0105", 14u, 1}}) {
+        osc::sim::UnitCommand build;
+        build.type = osc::sim::CommandType::BuildFactory;
+        build.blueprint_id = bp;
+        build.command_id = id;
+        build.count = count;
+        factory.push_command(build, false);
+    }
+    session.display.set_current(L, &factory);
+    lua_pop(L, 1);
+
+    using Fewer = std::vector<std::pair<double, double>>;
+    std::vector<osc::sim::SimCallbackEntry> sent;
+    const auto sent_since = [&] {
+        Fewer fewer;
+        for (auto& cb : session.queue.drain()) {
+            CHECK(cb.func_name == osc::sim::kDecreaseCommandCountCallback);
+            const auto number = [&](const char* key) {
+                const auto it = cb.args.find(key);
+                return it != cb.args.end() ? std::get<double>(it->second) : 0.0;
+            };
+            fewer.emplace_back(number("Command"), number("Count"));
+            sent.push_back(cb);
+            w.sim.submit_callback(std::move(cb));
+        }
+        return fewer;
+    };
+
+    REQUIRE(w.check("DecreaseBuildCountInQueue(2, 1) DecreaseBuildCountInQueue(2, 1)"));
+    CHECK(sent_since() == Fewer{{13, 1}, {13, 1}});
+    REQUIRE(w.check("DecreaseBuildCountInQueue(2, 5)"));
+    CHECK(sent_since() == Fewer{{13, 1}, {12, 1}});
+    for (const char* call :
+         {"DecreaseBuildCountInQueue(2, 1)", "DecreaseBuildCountInQueue(4, 1)",
+          "DecreaseBuildCountInQueue(0, 1)", "DecreaseBuildCountInQueue(1, 0)"}) {
+        INFO(call);
+        REQUIRE(w.check(call));
+        CHECK(sent_since().empty());
+    }
+    CHECK(w.error_of("DecreaseBuildCountInQueue('2', 1)")
+              .ends_with("attempt to use as integer a string value"));
+    CHECK(w.error_of("DecreaseBuildCountInQueue(2, nil)")
+              .ends_with("attempt to use as integer a nil value"));
+
+    osc::sim::SimContext ctx = w.sim.sim_context();
+    factory.remove_command(11, ctx);
+    for (const auto& cb : sent) {
+        w.sim.run_sim_callback(cb);
+    }
+    REQUIRE(factory.command_queue().size() == 1);
+    CHECK(factory.command_queue().front().command_id == 14);
+}
+
+TEST_CASE(
+    "DecreaseBuildCountInQueue names the orders the last beat left in an item of the same count",
+    "[ui][command_issued]") {
+    IssueWorld w;
+    QueueSession session(w);
+    lua_State* L = w.ui.raw();
+    osc::sim::UnitCommand build;
+    build.type = osc::sim::CommandType::BuildFactory;
+    build.blueprint_id = "uel0105";
+    auto& factory = *static_cast<osc::sim::Unit*>(
+        w.sim.entity_registry().find(w.add_unit("ueb0101", "FACTORY", "F")));
+    factory.add_category("SHOWQUEUE");
+    build.command_id = 11;
+    factory.push_command(build, false);
+    session.display.set_current(L, &factory);
+    lua_pop(L, 1);
+    build.command_id = 12;
+    factory.push_command(build, true);
+    session.display.report_change(L, w.sim);
+    REQUIRE(w.check("DecreaseBuildCountInQueue(1, 1)"));
+    const auto sent = session.queue.drain();
+    REQUIRE(sent.size() == 1);
+    CHECK(sent[0].func_name == osc::sim::kDecreaseCommandCountCallback);
+    CHECK(sent[0].args ==
+          std::map<std::string, osc::sim::SimCallbackArg>{{"Command", 12.0}, {"Count", 1.0}});
 }
 
 TEST_CASE("IssueBlueprintCommand gives other orders count times to the whole selection, as Moho's",

@@ -425,11 +425,19 @@ void decrease_command_count(SimState& sim, lua_State* L, const SimCallbackEntry&
         if (!e || !e->is_unit() || e->destroyed()) continue;
         auto& u = *static_cast<Unit*>(e);
         bool gone = false;
+        bool upgrade = false;
         for (UnitCommand* c : u.commands_with_id(id)) {
-            if (c->type == CommandType::BuildFactory && c->count > fewer) c->count -= fewer;
-            else gone = true;
+            if (c->type == CommandType::BuildFactory && c->count > fewer) {
+                c->count -= fewer;
+            } else {
+                gone = true;
+                upgrade = upgrade || (c->type == CommandType::Upgrade && !c->from_guard);
+            }
         }
         if (gone) u.remove_command(id, ctx);
+        if (upgrade && !u.destroyed()) {
+            u.prune_upgrade_chain(L);
+        }
     }
 }
 

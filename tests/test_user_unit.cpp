@@ -37,6 +37,7 @@ extern "C" {
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <variant>
@@ -266,6 +267,70 @@ TEST_CASE("GetCommandQueue holds the orders given and not yet run", "[userunit]"
     CHECK(queued() == 2.0);
     CHECK(w.unit().command_queue().empty());
     osc::lua::set_ui_world_source(L, nullptr);
+}
+
+TEST_CASE("GetCommandQueue names each order as Moho's number for it", "[userunit]") {
+    using Type = osc::sim::CommandType;
+    UiWorld w;
+    std::string wanted;
+    const auto queue = [&](Type type, const char* row, bool formed = false) {
+        osc::sim::UnitCommand c;
+        c.type = type;
+        c.formed = formed;
+        c.command_id = static_cast<osc::u32>(w.unit().command_queue().size()) + 1;
+        if (type == Type::TransportUnload && std::string_view(row).ends_with("SpecificUnits")) {
+            c.unload_ids = {w.id};
+        }
+        w.unit().push_command(c, false);
+        wanted += std::string(row) + "\n";
+    };
+    queue(Type::Stop, "1 Stop");
+    queue(Type::Move, "2 Move");
+    queue(Type::Dive, "3 Dive");
+    queue(Type::Move, "4 FormMove", true);
+    queue(Type::SiloBuildTactical, "5 BuildSiloTactical");
+    queue(Type::SiloBuildNuke, "6 BuildSiloNuke");
+    queue(Type::BuildFactory, "7 BuildFactory");
+    queue(Type::BuildMobile, "8 BuildMobile");
+    queue(Type::Attack, "10 Attack");
+    queue(Type::Attack, "11 FormAttack", true);
+    queue(Type::Nuke, "12 Nuke");
+    queue(Type::Tactical, "13 Tactical");
+    queue(Type::Teleport, "14 Teleport");
+    queue(Type::Guard, "15 Guard");
+    queue(Type::Patrol, "16 Patrol");
+    queue(Type::Ferry, "17 Ferry");
+    queue(Type::Patrol, "18 FormPatrol", true);
+    queue(Type::Reclaim, "19 Reclaim");
+    queue(Type::Repair, "20 Repair");
+    queue(Type::Capture, "21 Capture");
+    queue(Type::TransportLoad, "22 TransportLoadUnits");
+    queue(Type::WaitForFerry, "22 TransportLoadUnits");
+    queue(Type::TransportReverseLoad, "23 TransportReverseLoadUnits");
+    queue(Type::TransportUnload, "24 TransportUnloadUnits");
+    queue(Type::TransportUnload, "25 TransportUnloadSpecificUnits");
+    queue(Type::Upgrade, "27 Upgrade");
+    queue(Type::Script, "28 Script");
+    queue(Type::Enhance, "28 Script");
+    queue(Type::DestroySelf, "31 DestroySelf");
+    queue(Type::Sacrifice, "32 Sacrifice");
+    queue(Type::Pause, "33 Pause");
+    queue(Type::Overcharge, "34 OverCharge");
+    queue(Type::AggressiveMove, "35 AggressiveMove");
+    queue(Type::AggressiveMove, "36 FormAggressiveMove", true);
+    queue(Type::AssistMove, "37 AssistMove");
+    queue(Type::SpecialAction, "38 SpecialAction");
+    queue(Type::Dock, "39 Dock");
+    auto result = w.ui.do_string(R"(
+        local text = ''
+        for _, c in units[1]:GetCommandQueue() do
+            text = text .. c.commandType .. ' ' .. c.type .. '\n'
+        end
+        return text
+    )");
+    INFO((result.ok() ? std::string() : result.error().message));
+    REQUIRE(result.ok());
+    CHECK(std::string(lua_tostring(w.ui.raw(), -1)) == wanted);
 }
 
 TEST_CASE("GetIdleEngineers counts the orders given and not yet run", "[userunit]") {

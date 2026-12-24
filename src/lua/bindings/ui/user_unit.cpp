@@ -20,6 +20,7 @@
 #include "sim/world_snapshot.hpp"
 
 #include <algorithm>
+#include <array>
 #include <new>
 #include <string>
 #include <unordered_set>
@@ -349,42 +350,51 @@ int uu_GetMissileInfo(lua_State* L) {
 
 // --- Orders and other units ----------------------------------------------
 
-const char* command_lexical(sim::CommandType type) {
-    switch (type) {
-    case sim::CommandType::Stop: return "Stop";
-    case sim::CommandType::Move: return "Move";
-    case sim::CommandType::Attack: return "Attack";
-    case sim::CommandType::Guard: return "Guard";
-    case sim::CommandType::Patrol: return "Patrol";
-    case sim::CommandType::BuildMobile: return "BuildMobile";
-    case sim::CommandType::BuildFactory: return "BuildFactory";
-    case sim::CommandType::Reclaim: return "Reclaim";
-    case sim::CommandType::Repair: return "Repair";
-    case sim::CommandType::Upgrade: return "Upgrade";
-    case sim::CommandType::Capture: return "Capture";
-    case sim::CommandType::Dive: return "Dive";
-    case sim::CommandType::Enhance: return "Script";
-    case sim::CommandType::TransportLoad: return "TransportLoadUnits";
-    case sim::CommandType::TransportReverseLoad: return "TransportReverseLoadUnits";
-    case sim::CommandType::TransportUnload: return "TransportUnloadUnits";
-    case sim::CommandType::Nuke: return "Nuke";
-    case sim::CommandType::Tactical: return "Tactical";
-    case sim::CommandType::Overcharge: return "OverCharge";
-    case sim::CommandType::Sacrifice: return "Sacrifice";
-    case sim::CommandType::Teleport: return "Teleport";
-    case sim::CommandType::Ferry: return "Ferry";
-    case sim::CommandType::SiloBuildNuke: return "BuildSiloNuke";
-    case sim::CommandType::SiloBuildTactical: return "BuildSiloTactical";
-    case sim::CommandType::WaitForFerry: return "TransportLoadUnits";
-    case sim::CommandType::Dock: return "Dock";
-    case sim::CommandType::Script: return "Script";
-    case sim::CommandType::AggressiveMove: return "AggressiveMove";
-    case sim::CommandType::DestroySelf: return "DestroySelf";
-    case sim::CommandType::SpecialAction: return "SpecialAction";
-    case sim::CommandType::AssistMove: return "AssistMove";
-    case sim::CommandType::Pause: return "Pause";
-    }
-    return "None";
+/// The lexical of Moho's EUnitCommandType `number`.
+const char* command_lexical(u8 number) {
+    static constexpr std::array<const char*, 40> kNames = {
+        "None",
+        "Stop",
+        "Move",
+        "Dive",
+        "FormMove",
+        "BuildSiloTactical",
+        "BuildSiloNuke",
+        "BuildFactory",
+        "BuildMobile",
+        "BuildAssist",
+        "Attack",
+        "FormAttack",
+        "Nuke",
+        "Tactical",
+        "Teleport",
+        "Guard",
+        "Patrol",
+        "Ferry",
+        "FormPatrol",
+        "Reclaim",
+        "Repair",
+        "Capture",
+        "TransportLoadUnits",
+        "TransportReverseLoadUnits",
+        "TransportUnloadUnits",
+        "TransportUnloadSpecificUnits",
+        "DetachFromTransport",
+        "Upgrade",
+        "Script",
+        "AssistCommander",
+        "KillSelf",
+        "DestroySelf",
+        "Sacrifice",
+        "Pause",
+        "OverCharge",
+        "AggressiveMove",
+        "FormAggressiveMove",
+        "AssistMove",
+        "SpecialAction",
+        "Dock",
+    };
+    return number < kNames.size() ? kNames[number] : "None";
 }
 
 // Moho's rows ({ID, type, position}, faf-re cfunc_UserUnitGetCommandQueueL),
@@ -405,7 +415,7 @@ int uu_GetCommandQueue(lua_State* L) {
         lua_pushnumber(L, c.command_id);
         lua_rawset(L, -3);
         lua_pushstring(L, "type");
-        lua_pushstring(L, command_lexical(c.type));
+        lua_pushstring(L, command_lexical(c.moho_command));
         lua_rawset(L, -3);
         sim::Vector3 at = c.target_pos;
         if (c.target_id) {

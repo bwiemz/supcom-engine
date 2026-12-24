@@ -22,7 +22,8 @@ inline constexpr const char* kProcessInfoCallback = "__osc_ProcessInfo";
 inline constexpr const char* kUnitSettingCallback = "__osc_UnitSetting";
 
 /// Func name of DecreaseBuildCountInQueue(index, count) (Args Index, Count;
-/// unit_ids = the factory). Handled by the engine.
+/// unit_ids = the factory). Handled by the engine. Recordings from before it
+/// sent kDecreaseCommandCountCallback still carry it.
 inline constexpr const char* kDecreaseBuildCountCallback = "__osc_DecreaseBuildCount";
 
 /// Func name of IncreaseBuildCountInQueue(index, count) (Args Index, Count;
@@ -75,7 +76,8 @@ inline constexpr const char* kCreateUnitCallback = "__osc_CreateUnit";
 /// a cheat warping unit `Entity` to X, Y, Z (as Unit::Warp places it).
 inline constexpr const char* kWarpEntityCallback = "__osc_WarpEntity";
 
-/// Func name of Moho's CMDST_DecreaseCommandCount, as DeleteCommand sends it:
+/// Func name of Moho's CMDST_DecreaseCommandCount, as DeleteCommand and
+/// DecreaseBuildCountInQueue send it:
 /// order `Command` made `Count` fewer; an order at none leaves every queue.
 inline constexpr const char* kDecreaseCommandCountCallback = "__osc_DecreaseCommandCount";
 
@@ -135,6 +137,7 @@ public:
     }
 
     bool empty() const { return queue_.empty(); }
+    const std::vector<SimCallbackEntry>& waiting() const { return queue_; }
 
 private:
     Send send_;

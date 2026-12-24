@@ -3,7 +3,6 @@
 
 #include "blueprints/blueprint_store.hpp"
 #include "blueprints/flag_enums.hpp"
-#include "map/pathfinding_grid.hpp"
 #include "map/terrain.hpp"
 #include "sim/collision.hpp"
 #include "sim/occupancy.hpp"
@@ -13,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <set>
 
 extern "C" {
 #include <lua.h>
@@ -25,6 +25,26 @@ namespace {
 /// Largest structure half-extent searched around a site (experimentals and
 /// big factories stay well under this).
 constexpr f32 MAX_STRUCTURE_HALF_EXTENT = 16.0f;
+
+template <typename Counts>
+bool skirt_overlaps(const EntityRegistry& registry, const StructureSite& site, Counts counts) {
+    const f32 reach =
+        0.5f * osc::dmath::hypot(site.x1 - site.x0, site.z1 - site.z0) + MAX_STRUCTURE_HALF_EXTENT;
+    for (const auto* e :
+         registry.units_in_radius((site.x0 + site.x1) * 0.5f, (site.z0 + site.z1) * 0.5f, reach)) {
+        const auto& unit = static_cast<const Unit&>(*e);
+        if (unit.footprint_size_x() <= 0 || unit.footprint_size_z() <= 0 || !counts(unit)) {
+            continue;
+        }
+        const StructureSite other = StructureSite::of(
+            unit.position().x, unit.position().z, unit.footprint_size_x(), unit.footprint_size_z(),
+            unit.skirt_size_x(), unit.skirt_size_z(), unit.skirt_offset_x(), unit.skirt_offset_z());
+        if (other.overlaps(site)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 u8 free_layers(const OccupancyGrid& grid, const PlacementRules& r, f32 x, f32 z, u8 layers) {
     namespace layer = placement_layer;
@@ -270,35 +290,59 @@ void drop_stale_build_reservations(const SimState& sim, ArmyBrain& brain) {
 
 const std::vector<StructureSite>& StructurePlacement::reserved() const {
     if (reserved_) return *reserved_;
-    auto& sites = reserved_.emplace();
-    const auto reserve = [&](const UnitCommand& cmd) {
-        if (cmd.type == CommandType::BuildMobile && !cmd.blueprint_id.empty() &&
-            (moving_ == 0 || cmd.command_id != moving_)) {
-            sites.push_back(
-                StructureSite::of(rules(cmd.blueprint_id), cmd.target_pos.x, cmd.target_pos.z));
-        }
-    };
-    if (!scheduled_) {
-        if (const ArmyBrain* brain = sim_.army_at(static_cast<size_t>(army_))) {
-            for (const auto& [cell, reservation] : brain->build_reservations()) {
-                if (const UnitCommand* cmd = reserved_order(sim_, reservation)) {
-                    reserve(*cmd);
-                }
-            }
-        }
-        return sites;
+    if (scheduled_) {
+        return reserved_.emplace(ordered_sites());
     }
-    const auto pending = sim_.queues_with_pending();
-    sim_.entity_registry().for_each_unit([&](const Entity& e) {
-        if (e.destroyed() || !e.is_unit() || e.army() != army_) return;
-        if (const auto it = pending.find(e.entity_id()); it != pending.end()) {
-            for (const auto& cmd : it->second.orders) {
-                reserve(cmd);
+    auto& sites = reserved_.emplace();
+    if (const ArmyBrain* brain = sim_.army_at(static_cast<size_t>(army_))) {
+        for (const auto& [cell, reservation] : brain->build_reservations()) {
+            const UnitCommand* cmd = reserved_order(sim_, reservation);
+            if (cmd && cmd->type == CommandType::BuildMobile && !cmd->blueprint_id.empty() &&
+                (moving_ == 0 || cmd->command_id != moving_)) {
+                sites.push_back(StructureSite::of(rules(cmd->blueprint_id), cmd->target_pos.x,
+                                                  cmd->target_pos.z));
             }
+        }
+    }
+    return sites;
+}
+
+std::vector<StructureSite> StructurePlacement::ordered_sites() const {
+    std::vector<StructureSite> sites;
+    std::set<u32> held;
+    const auto hold = [&](const UnitCommand& cmd) {
+        if (cmd.type != CommandType::BuildMobile || cmd.blueprint_id.empty() || cmd.from_guard ||
+            (moving_ != 0 && cmd.command_id == moving_) ||
+            (cmd.command_id != 0 && !held.insert(cmd.command_id).second)) {
             return;
         }
-        for (const auto& cmd : static_cast<const Unit&>(e).command_queue()) {
-            reserve(cmd);
+        sites.push_back(
+            StructureSite::of(rules(cmd.blueprint_id), cmd.target_pos.x, cmd.target_pos.z));
+    };
+    const auto published = [&](const Entity* e) {
+        return e && !e->destroyed() && e->is_unit() && (army_ < 0 || e->army() == army_);
+    };
+    const EntityRegistry& registry = sim_.entity_registry();
+    // Playback's scheduler holds the whole game's orders, none of them this session's
+    if (!sim_.playback()) {
+        // First, so that an order counts where a pending drag moves it
+        for (const auto& [id, queue] : sim_.queues_with_pending()) {
+            if (published(registry.find(id))) {
+                std::for_each(queue.orders.begin(), queue.orders.end(), hold);
+            }
+        }
+        for (const auto& scheduled : sim_.command_scheduler().pending()) {
+            if (!scheduled.callback &&
+                std::any_of(scheduled.unit_ids.begin(), scheduled.unit_ids.end(),
+                            [&](EntityId id) { return published(registry.find(id)); })) {
+                hold(scheduled.command);
+            }
+        }
+    }
+    registry.for_each_unit([&](const Entity& e) {
+        if (published(&e)) {
+            const auto& queue = static_cast<const Unit&>(e).command_queue();
+            std::for_each(queue.begin(), queue.end(), hold);
         }
     });
     return sites;
@@ -385,7 +429,7 @@ u8 StructurePlacement::free_site_layers(const PlacementRules& r, f32 x, f32 z) c
     if (layers == 0) {
         return 0;
     }
-    if (r.mobile && sim_.terrain() && sim_.footprint_fits_at(*r.mobile, x, z) == 0) {
+    if (r.mobile && !scheduled_ && sim_.terrain() && sim_.footprint_fits_at(*r.mobile, x, z) == 0) {
         return 0;
     }
     const StructureSite site = StructureSite::of(r, x, z);
@@ -396,7 +440,14 @@ u8 StructurePlacement::free_site_layers(const PlacementRules& r, f32 x, f32 z) c
     if (r.deposit == PlacementRules::Deposit::None && !r.mobile && deposit_under(site)) {
         return 0;
     }
-    return structure_overlaps(sim_.entity_registry(), site) ? 0 : layers;
+    const bool taken =
+        scheduled_ ? skirt_overlaps(sim_.entity_registry(), site,
+                                    [&](const Unit& unit) {
+                                        return (!unit.is_mobile() || unit.is_being_built()) &&
+                                               in_sight(unit);
+                                    })
+                   : structure_overlaps(sim_.entity_registry(), site);
+    return taken ? 0 : layers;
 }
 
 bool StructurePlacement::location_free(const std::string& bp_id, f32 x, f32 z) const {
@@ -405,15 +456,9 @@ bool StructurePlacement::location_free(const std::string& bp_id, f32 x, f32 z) c
 
 bool StructurePlacement::can_build(const std::string& bp_id, f32 x, f32 z) const {
     const auto& r = rules(bp_id);
-    const u8 layers = free_site_layers(r, x, z);
-    if (layers == 0) {
+    if (free_site_layers(r, x, z) == 0 ||
+        (scheduled_ && !inside_playable_margin(StructureSite::of(r, x, z)))) {
         return false;
-    }
-    if (scheduled_) {
-        const StructureSite footprint = StructureSite::of(x, z, r.size_x, r.size_z);
-        if (r.mobile ? !in_playable(footprint) : !terrain_allows(footprint, layers)) {
-            return false;
-        }
     }
     return clear_of_reserved(bp_id, x, z);
 }
@@ -492,87 +537,40 @@ std::optional<std::pair<f32, f32>> try_build_structure_at(const SimState& sim,
     }
 }
 
-bool StructurePlacement::terrain_allows(const StructureSite& site, u8 layers) const {
-    namespace layer = placement_layer;
-    const f32 x0 = site.x0, x1 = site.x1;
-    const f32 z0 = site.z0, z1 = site.z1;
-    if (!in_playable(site)) {
-        return false;
+bool StructurePlacement::inside_playable_margin(const StructureSite& skirt) const {
+    constexpr f32 kMargin = 2.0f;
+    const map::Terrain* terrain = sim_.terrain();
+    f32 x0 = 0.0f;
+    f32 z0 = 0.0f;
+    f32 x1 = 0.0f;
+    f32 z1 = 0.0f;
+    if (sim_.has_playable_rect()) {
+        x0 = sim_.playable_x0();
+        z0 = sim_.playable_z0();
+        x1 = sim_.playable_x1();
+        z1 = sim_.playable_z1();
+    } else if (terrain) {
+        x1 = static_cast<f32>(terrain->map_width());
+        z1 = static_cast<f32>(terrain->map_height());
+    } else {
+        return true;
     }
-
-    const auto* grid = sim_.pathfinding_grid();
-    if (!grid) return true; // no terrain data: nothing to check against
-    const f32 map_w = static_cast<f32>(grid->grid_width() * grid->cell_size());
-    const f32 map_h = static_cast<f32>(grid->grid_height() * grid->cell_size());
-    if (x0 < 0 || z0 < 0 || x1 > map_w || z1 > map_h) return false;
-
-    // Cells whose centers lie inside the footprint (a 2x2 structure on a
-    // 2-unit grid covers exactly its own cell, not its neighbours).
-    const f32 cs = static_cast<f32>(grid->cell_size());
-    const auto first = [cs](f32 lo) {
-        return static_cast<u32>(std::max(0.0f, std::ceil(lo / cs - 0.5f)));
-    };
-    const auto last = [cs](f32 hi) {
-        return static_cast<i64>(std::floor(hi / cs - 0.5f));
-    };
-    i64 gx0 = first(x0), gz0 = first(z0);
-    i64 gx1 = std::min<i64>(last(x1), static_cast<i64>(grid->grid_width()) - 1);
-    i64 gz1 = std::min<i64>(last(z1), static_cast<i64>(grid->grid_height()) - 1);
-    if (gx1 < gx0 || gz1 < gz0) {
-        // Smaller than a cell and between centers: judge by the cell it is in.
-        u32 cx, cz;
-        grid->world_to_grid((x0 + x1) * 0.5f, (z0 + z1) * 0.5f, cx, cz);
-        gx0 = gx1 = cx;
-        gz0 = gz1 = cz;
-    }
-    for (i64 gz = gz0; gz <= gz1; ++gz) {
-        for (i64 gx = gx0; gx <= gx1; ++gx) {
-            switch (grid->get(static_cast<u32>(gx), static_cast<u32>(gz))) {
-            case map::CellPassability::Passable:
-                if (!(layers & layer::Land)) return false;
-                break;
-            case map::CellPassability::Water: // afloat, under it, or on the ground below
-                if (!(layers & (layer::Water | layer::Sub | layer::Seabed))) return false;
-                break;
-            case map::CellPassability::Impassable:
-                // Too steep to walk: for a structure, the ground's rise is
-                // occupy_layers' MaxGroundVariation test (Moho's occupancy
-                // grids hold no slope).
-                break;
-            case map::CellPassability::Obstacle:
-                return false;
-            }
-        }
-    }
-    return true;
+    return skirt.x0 > x0 + kMargin && skirt.z0 > z0 + kMargin && skirt.x1 < x1 - kMargin &&
+           skirt.z1 < z1 - kMargin;
 }
 
-bool StructurePlacement::in_playable(const StructureSite& site) const {
-    return !sim_.has_playable_rect() ||
-           (site.x0 >= sim_.playable_x0() && site.x1 <= sim_.playable_x1() &&
-            site.z0 >= sim_.playable_z0() && site.z1 <= sim_.playable_z1());
+bool StructurePlacement::in_sight(const Unit& unit) const {
+    // Moho sends an army's own units to its session as seen, whatever its grids hold
+    return army_ < 0 || unit.army() == army_ || !sim_.intel_grids() ||
+           sim_.recon_flags(unit.entity_id(), static_cast<u32>(army_)).vision;
 }
 
 bool structure_overlaps(const EntityRegistry& registry, const StructureSite& site,
                         const std::function<bool(const Unit&)>& counts) {
     static const CategoryName kStructure{"STRUCTURE"};
-    const f32 reach =
-        0.5f * osc::dmath::hypot(site.x1 - site.x0, site.z1 - site.z0) + MAX_STRUCTURE_HALF_EXTENT;
-    for (const auto* e :
-         registry.units_in_radius((site.x0 + site.x1) * 0.5f, (site.z0 + site.z1) * 0.5f, reach)) {
-        const auto& unit = static_cast<const Unit&>(*e);
-        if (!unit.has_category(kStructure) || unit.footprint_size_x() <= 0 ||
-            unit.footprint_size_z() <= 0 || (counts && !counts(unit))) {
-            continue;
-        }
-        const StructureSite other = StructureSite::of(
-            unit.position().x, unit.position().z, unit.footprint_size_x(), unit.footprint_size_z(),
-            unit.skirt_size_x(), unit.skirt_size_z(), unit.skirt_offset_x(), unit.skirt_offset_z());
-        if (other.overlaps(site)) {
-            return true;
-        }
-    }
-    return false;
+    return skirt_overlaps(registry, site, [&](const Unit& unit) {
+        return unit.has_category(kStructure) && (!counts || counts(unit));
+    });
 }
 
 bool StructurePlacement::on_deposit(const PlacementRules& r, f32 x, f32 z) const {
