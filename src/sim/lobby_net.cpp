@@ -1109,6 +1109,7 @@ void LobbyNet::Impl::linked(Link& l) {
 void LobbyNet::Impl::take_callers(i64 now) {
     accept_all(now, callers);
     std::vector<Conn*> open;
+    open.reserve(callers.size());
     for (Conn& c : callers) open.push_back(&c);
     read_all(open);
     for (Conn& c : callers) {
