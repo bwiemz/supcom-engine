@@ -3159,6 +3159,11 @@ OrderStep Unit::order_guard_point(UnitCommand& cmd, SimContext& ctx) {
     if (const auto step = guard_engage(cmd, nullptr, cmd.target_pos, ctx, looks)) {
         return *step;
     }
+    if (looks) {
+        if (const auto step = take_up_guard_build(cmd, nullptr, ctx)) {
+            return *step;
+        }
+    }
     static const CategoryName kRepair{"REPAIR"};
     if (looks && has_category(kRepair)) {
         if (Unit* help = guard_point_candidate(cmd.target_pos, ctx)) {
@@ -3306,9 +3311,10 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
         }
     }
 
-    const UnitCommand* build = guard_build_to_take_up(*target_unit, ctx);
-    if (build && looks && !helps && cmd.handout_wait < 0 && !task_waits) {
-        return take_up_guard_build(cmd, *target_unit, *build);
+    if (looks && !helps && cmd.handout_wait < 0 && !task_waits) {
+        if (const auto step = take_up_guard_build(cmd, target_unit, ctx)) {
+            return *step;
+        }
     }
 
     // Where a hovering aircraft flying its guard winged makes for (the work
@@ -3423,8 +3429,8 @@ std::optional<OrderStep> Unit::guard_runs(UnitCommand& cmd, Unit& ward, bool loo
             return step;
         }
     }
-    if (const UnitCommand* build = guard_build_to_take_up(ward, ctx)) {
-        return take_up_guard_build(cmd, ward, *build);
+    if (const auto step = take_up_guard_build(cmd, &ward, ctx)) {
+        return step;
     }
     if (guard_finds_work(&ward, cmd.target_pos, ctx)) {
         static const CategoryName kRepair{"REPAIR"};
@@ -3492,7 +3498,7 @@ bool Unit::guard_finds_work(Unit* ward, const Vector3& point, SimContext& ctx) {
 
 const UnitCommand* Unit::guard_build_to_take_up(const Unit& ward, SimContext& ctx) const {
     static const CategoryName kRebuilder{"REBUILDER"};
-    // Moho's BuilderGetNextRebuildStructure
+    // It takes up rebuilds instead (next_rebuild).
     if (has_category(kRebuilder)) {
         return nullptr;
     }
@@ -3517,14 +3523,86 @@ const UnitCommand* Unit::guard_build_to_take_up(const Unit& ward, SimContext& ct
     return nullptr;
 }
 
-OrderStep Unit::take_up_guard_build(UnitCommand& cmd, const Unit& ward, const UnitCommand& build) {
-    cmd.goal_prepared = false;
+std::optional<OrderStep> Unit::take_up_guard_build(UnitCommand& cmd, const Unit* ward,
+                                                   SimContext& ctx) {
     UnitCommand own;
     own.type = CommandType::BuildMobile;
-    own.blueprint_id = build.blueprint_id;
-    own.target_pos = build.target_pos;
-    hand_out_guard_task(cmd, &ward, std::move(own));
+    if (auto rebuild = next_rebuild(ctx.registry)) {
+        own.blueprint_id = std::move(rebuild->blueprint_id);
+        own.target_pos = rebuild->at;
+    } else if (const UnitCommand* build = ward ? guard_build_to_take_up(*ward, ctx) : nullptr) {
+        own.blueprint_id = build->blueprint_id;
+        own.target_pos = build->target_pos;
+    } else {
+        return std::nullopt;
+    }
+    cmd.goal_prepared = false;
+    hand_out_guard_task(cmd, ward, std::move(own));
     return OrderStep::Hold;
+}
+
+void Unit::guard_structure(UnitCommand& guard, const Unit* ward) {
+    guard.blueprint_id.clear();
+    if (ward && !ward->is_mobile()) {
+        guard.blueprint_id = ward->blueprint_id();
+        guard.target_pos = ward->position();
+    }
+}
+
+void Unit::retarget_guard(EntityId from, const Unit& to) {
+    bool carried_out = true;
+    for (UnitCommand& cmd : command_queue_) {
+        if (cmd.from_guard) {
+            if (cmd.leash_anchor_id == from) {
+                cmd.leash_anchor_id = to.entity_id();
+            }
+            continue;
+        }
+        if (cmd.type == CommandType::Guard && cmd.target_id == from &&
+            (carried_out || !cmd.blueprint_id.empty())) {
+            cmd.target_id = to.entity_id();
+            if (!cmd.blueprint_id.empty()) {
+                guard_structure(cmd, &to);
+            }
+        }
+        carried_out = false;
+    }
+}
+
+bool Unit::guards_structure(const std::string& blueprint_id, const Vector3& at) const {
+    return std::any_of(command_queue_.begin(), command_queue_.end(), [&](const UnitCommand& c) {
+        // A script may stand a structure off its cells, and its rebuild goes on them.
+        return c.type == CommandType::Guard && !c.blueprint_id.empty() &&
+               c.blueprint_id == blueprint_id && std::abs(c.target_pos.x - at.x) < 1.0f &&
+               std::abs(c.target_pos.z - at.z) < 1.0f;
+    });
+}
+
+void Unit::queue_rebuild(const Unit& fallen) {
+    if (guards_structure(fallen.blueprint_id(), fallen.position())) {
+        ensure_structure_cold().rebuilds.push_back(
+            {fallen.blueprint_id(), fallen.position(), fallen.entity_id()});
+    }
+}
+
+std::optional<Unit::Rebuild> Unit::next_rebuild(const EntityRegistry& registry) {
+    if (rebuilds().empty()) {
+        return std::nullopt;
+    }
+    std::vector<Rebuild>& queue = structure_cold_->rebuilds;
+    std::erase_if(queue, [&](const Rebuild& r) { return !guards_structure(r.blueprint_id, r.at); });
+    const auto next = std::find_if(queue.begin(), queue.end(), [&](const Rebuild& r) {
+        // Its death plays on, on the site, until its script destroys it.
+        const Entity* fallen = registry.find(r.fallen);
+        return !fallen || fallen->destroyed() || !fallen->is_unit() ||
+               !static_cast<const Unit*>(fallen)->is_dying();
+    });
+    if (next == queue.end()) {
+        return std::nullopt;
+    }
+    Rebuild taken = std::move(*next);
+    queue.erase(next);
+    return taken;
 }
 
 void Unit::hand_out_guard_task(UnitCommand& cmd, const Unit* ward, UnitCommand task) {

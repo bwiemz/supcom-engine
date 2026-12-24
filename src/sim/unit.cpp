@@ -1037,6 +1037,9 @@ void Unit::begin_dying() {
         economy_->capture_mass = 0;
         economy_->capture_energy = 0;
     }
+    if (SimState* s = sim_state(); s && !s->destroying() && !is_mobile()) {
+        s->look_for_rebuilders(*this);
+    }
     // Its missile under way, and a repair on a staging platform (M206r),
     // stop asking for resources.
     abandon_silo_build();

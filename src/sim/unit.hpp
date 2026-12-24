@@ -1222,19 +1222,25 @@ public:
     /// `cmd` at the back of the queue as it is (NotifyUpgrade's copy of an
     /// old unit's orders, a patrol's points in their order).
     void append_command(const UnitCommand& cmd) { command_queue_.push_back(cmd); }
-    /// Its Guard of `from`, if it carries one out, becomes one of `to`.
-    void retarget_guard(EntityId from, EntityId to) {
-        for (UnitCommand& cmd : command_queue_) {
-            if (!cmd.from_guard) {
-                if (cmd.type == CommandType::Guard && cmd.target_id == from) {
-                    cmd.target_id = to;
-                }
-                return;
-            }
-            if (cmd.leash_anchor_id == from) {
-                cmd.leash_anchor_id = to;
-            }
-        }
+    /// Its Guard of `from`, if it carries one out, becomes one of `to`; so does one
+    /// waiting in its queue that names the structure it guards (guard_structure).
+    void retarget_guard(EntityId from, const Unit& to);
+    /// `guard`, a player's Guard order of `ward`: it names a structure's blueprint and where
+    /// the structure stands, as Moho's right-click Guard does, so that a REBUILDER rebuilds
+    /// it (queue_rebuild). A script's Guard (IssueGuard) names none.
+    static void guard_structure(UnitCommand& guard, const Unit* ward);
+    /// A structure to rebuild (Moho's builder keeps such a queue): what fell, and where.
+    struct Rebuild {
+        std::string blueprint_id;
+        Vector3 at;
+        EntityId fallen; ///< its site is free once this unit is gone
+    };
+    /// A structure of its army died: a REBUILDER one of whose Guard orders names that
+    /// blueprint at that spot is to rebuild it (Moho's LookForStructureRebuilder).
+    void queue_rebuild(const Unit& fallen);
+    const std::vector<Rebuild>& rebuilds() const {
+        static const std::vector<Rebuild> kNone;
+        return structure_cold_ ? structure_cold_->rebuilds : kNone;
     }
     void clear_commands(const char* source = "?");
     /// Moho's IAiNavigator::AbortMove (CAiNavigatorImpl, CAiNavigatorAir).
@@ -3223,8 +3229,16 @@ private:
     bool guard_finds_work(Unit* ward, const Vector3& point, SimContext& ctx);
     /// Moho's CUnitGuardTask::TryResolveGuardBuildBlueprint.
     const UnitCommand* guard_build_to_take_up(const Unit& ward, SimContext& ctx) const;
-    /// Moho's CUnitGuardTask::DispatchMobileBuildTask.
-    OrderStep take_up_guard_build(UnitCommand& cmd, const Unit& ward, const UnitCommand& build);
+    /// The next structure its guard rebuilds (Moho's BuilderGetNextRebuildStructure), taken
+    /// off rebuilds(): the oldest whose site the fallen one has left. One no Guard of its
+    /// queue names any more is dropped.
+    std::optional<Rebuild> next_rebuild(const EntityRegistry& registry);
+    /// Whether one of its Guard orders names `blueprint_id` at `at`.
+    bool guards_structure(const std::string& blueprint_id, const Vector3& at) const;
+    /// Moho's CUnitGuardTask::DispatchMobileBuildTask: a build of its own for what it is to
+    /// rebuild, or for what `ward` (null: a point) builds. Nothing without either.
+    std::optional<OrderStep> take_up_guard_build(UnitCommand& cmd, const Unit* ward,
+                                                 SimContext& ctx);
     void hand_out_guard_task(UnitCommand& cmd, const Unit* ward, UnitCommand task);
     /// Moho's CUnitGuardTask::SelectAssistOrCaptureCandidateUnit.
     Unit* guard_assist_candidate(Unit& ward, SimContext& ctx) const;
@@ -3599,6 +3613,7 @@ private:
         std::vector<UnitCommand> rally_orders;
         std::string build_order;
         std::string assist_pending_bp;
+        std::vector<Rebuild> rebuilds;
         f64 build_time = 0;
         f64 build_cost_mass = 0;
         f64 build_cost_energy = 0;

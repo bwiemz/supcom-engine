@@ -84,6 +84,7 @@ add_executable(osc_tests
     test_build_assist.cpp
     test_bounded_props.cpp
     test_build_on_wreck.cpp
+    test_rebuild_structure.cpp
     test_build_site_units.cpp
     test_build_restriction.cpp
     test_entity_health.cpp

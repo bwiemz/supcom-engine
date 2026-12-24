@@ -5771,7 +5771,7 @@ static int l_NotifyUpgrade(lua_State* L) {
     }
     sim->entity_registry().for_each_unit([&](sim::Entity& e) {
         if (!e.destroyed() && e.is_unit()) {
-            static_cast<sim::Unit&>(e).retarget_guard(from_id, to_id);
+            static_cast<sim::Unit&>(e).retarget_guard(from_id, *to);
         }
     });
     return 0;

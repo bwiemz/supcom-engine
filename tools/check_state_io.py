@@ -50,6 +50,7 @@ TYPES: list[tuple[str, str]] = [
     ("src/sim/unit.hpp", "Unit::CarrierLanding"),
     ("src/sim/unit.hpp", "Unit::IdleLanding"),
     ("src/sim/unit.hpp", "Unit::UnitBuiltCallback"),
+    ("src/sim/unit.hpp", "Unit::Rebuild"),
     ("src/sim/unit_command.hpp", "UnitCommand"),
     ("src/sim/navigator.hpp", "Navigator"),
     ("src/sim/navigator.hpp", "Navigator::Collision"),

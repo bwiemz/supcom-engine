@@ -729,6 +729,9 @@ public:
     void pick_target_point(UnitCommand& command);
     /// An order naming a blip keeps it, aimed at its unit (CAiTarget::UpdateTarget).
     void aim_at_blip(UnitCommand& command) const;
+    /// `fallen`, a structure that died: its army's REBUILDER units whose Guard names it are to
+    /// rebuild it (Moho's Unit::LookForStructureRebuilder; Unit::queue_rebuild).
+    void look_for_rebuilders(const Unit& fallen);
     /// Whether a live unit still has the command in its queue.
     bool command_queued(u32 command_id) const;
     /// Whether Moho's CUnitCommand still exists (IsCommandDone is its

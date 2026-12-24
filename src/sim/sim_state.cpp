@@ -2371,6 +2371,15 @@ void SimState::aim_at_blip(UnitCommand& command) const {
     command.target_pos = blip->position;
 }
 
+void SimState::look_for_rebuilders(const Unit& fallen) {
+    static const CategoryName kRebuilder{"REBUILDER"};
+    entity_registry_.for_each_army_unit(fallen.army(), [&](Unit& u) {
+        if (!u.destroyed() && !u.is_dying() && u.has_category(kRebuilder)) {
+            u.queue_rebuild(fallen);
+        }
+    });
+}
+
 void SimState::pick_target_point(UnitCommand& command) {
     if (!command.target_id) {
         return;
@@ -3349,6 +3358,12 @@ void SimState::dispatch_due_commands() {
                 std::max(player_commands_issued_, base.command_id & 0xFFFFFFu);
         }
         aim_at_blip(base);
+        if (base.type == CommandType::Guard) {
+            const Entity* ward = entity_registry_.find(base.target_id);
+            Unit::guard_structure(base, ward && !ward->destroyed() && ward->is_unit()
+                                            ? static_cast<const Unit*>(ward)
+                                            : nullptr);
+        }
         if (base.factory) {
             apply_factory_command(sc.unit_ids, base, sc.clear_existing);
             return;

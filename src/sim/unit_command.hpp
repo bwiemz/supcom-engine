@@ -185,10 +185,12 @@ struct UnitCommand {
     i32 patrol_runs = 0;
     bool patrol_moving = false;
     Vector3 target_pos;
-    EntityId target_id{};       // entity ID for Attack/Guard
+    EntityId target_id{}; // entity ID for Attack/Guard
     /// The recon blip the order names, as Moho's CAiTarget keeps it; target_id is then its unit.
     EntityId blip{};
-    std::string blueprint_id;   // for Build commands (empty for non-build)
+    /// What a build order builds. A player's Guard of a structure names that structure's
+    /// (Unit::guard_structure). Empty for any other order.
+    std::string blueprint_id;
     /// Moho's mIndex: the id of the queued order this one goes in before;
     /// with its top byte 0xFF, to the back.
     u32 insert_before = 0xFFFFFFFFu;
