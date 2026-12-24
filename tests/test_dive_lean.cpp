@@ -14,6 +14,7 @@
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
+#include "support/tick_until.hpp"
 
 extern "C" {
 #include <lua.h>
@@ -145,15 +146,37 @@ struct Swing {
     f32 roll = 0;
 };
 
+void watch_tick(Sea& w, const Unit& u, Swing& s) {
+    w.sim.tick();
+    s.low = std::min(s.low, pitch_deg(u));
+    s.high = std::max(s.high, pitch_deg(u));
+    s.turn = std::max(s.turn, std::abs(course(u) - kHeading));
+    s.roll = std::max(s.roll, std::abs(roll_deg(u)));
+}
+
 Swing watch(Sea& w, const Unit& u, int ticks) {
     Swing s;
     for (int t = 0; t < ticks; ++t) {
-        w.sim.tick();
-        s.low = std::min(s.low, pitch_deg(u));
-        s.high = std::max(s.high, pitch_deg(u));
-        s.turn = std::max(s.turn, std::abs(course(u) - kHeading));
-        s.roll = std::max(s.roll, std::abs(roll_deg(u)));
+        watch_tick(w, u, s);
     }
+    return s;
+}
+
+template <typename Tick> int settle(const Unit& u, const std::string& layer, Tick&& tick) {
+    constexpr int kLevelTicks = 5;
+    constexpr int kLimit = 200;
+    int level = 0;
+    const auto step = [&] {
+        tick();
+        level = u.layer() == layer && std::abs(pitch_deg(u)) < 0.1f ? level + 1 : 0;
+    };
+    return osc::test::tick_until(step, "the sub level in layer " + layer, kLimit,
+                                 [&] { return level == kLevelTicks; });
+}
+
+Swing watch_settle(Sea& w, const Unit& u, const std::string& layer) {
+    Swing s;
+    settle(u, layer, [&] { watch_tick(w, u, s); });
     return s;
 }
 
@@ -169,7 +192,7 @@ TEST_CASE("A sub tips its nose up as it surfaces and down as it dives, then leve
     CHECK(u->position().y == 3.5f);
 
     order(u, CommandType::Dive);
-    const Swing up = watch(w, *u, 60);
+    const Swing up = watch_settle(w, *u, "Water");
     CHECK(u->layer() == "Water");
     CHECK(u->position().y == 5.0f);
     CHECK(std::abs(up.high - 18.531f) < 0.01f);
@@ -179,7 +202,7 @@ TEST_CASE("A sub tips its nose up as it surfaces and down as it dives, then leve
     CHECK(std::abs(pitch_deg(*u)) < 0.1f);
 
     order(u, CommandType::Dive);
-    const Swing down = watch(w, *u, 60);
+    const Swing down = watch_settle(w, *u, "Sub");
     CHECK(u->layer() == "Sub");
     CHECK(std::abs(down.low + 18.531f) < 0.01f);
     CHECK(down.high < 0.01f);
@@ -195,7 +218,7 @@ TEST_CASE("A sub dives nose first under way; a ship beside it stays level", "[di
     Unit* sub = w.make("sub", 30.0f, 40.0f);
     Unit* ship = w.make("ship", 40.0f, 30.0f);
     order(sub, CommandType::Dive);
-    watch(w, *sub, 60);
+    watch_settle(w, *sub, "Water");
     REQUIRE(sub->layer() == "Water");
 
     const Vector3 ahead{std::sin(kHeading) * 60.0f, 0, std::cos(kHeading) * 60.0f};
@@ -309,7 +332,7 @@ TEST_CASE("A sub killed as it dives goes on down as a living one does", "[dive]"
     Unit* other = w.make("sub", 64.0f, 64.0f);
     order(dead, CommandType::Dive);
     order(other, CommandType::Dive);
-    watch(w, *dead, 60);
+    watch_settle(w, *dead, "Water");
     REQUIRE(dead->layer() == "Water");
     order(dead, CommandType::Dive);
     order(other, CommandType::Dive);
@@ -318,13 +341,15 @@ TEST_CASE("A sub killed as it dives goes on down as a living one does", "[dive]"
     REQUIRE(from < 5.0f);
     REQUIRE(from > 3.6f);
     w.sim.kill_unit(*dead, "");
-    for (int t = 0; t < 60; ++t) {
+    int t = 0;
+    settle(*dead, "Sub", [&] {
         w.sim.tick();
         CAPTURE(t);
         REQUIRE(dead->is_dying());
         CHECK(dead->position().y == other->position().y);
         CHECK(pitch_deg(*dead) == pitch_deg(*other));
-    }
+        ++t;
+    });
     CHECK(dead->position().y == 3.5f);
     CHECK(dead->layer() == "Sub");
 }
