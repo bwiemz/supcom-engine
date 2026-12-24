@@ -173,6 +173,70 @@ void apply_debug_selection(lua_State* sim_L, lua_State* ui_L,
     if (sim::SimState* sim = sim::get_sim(sim_L)) sim->set_debug_selection(std::move(ids));
 }
 
+std::optional<std::vector<UserArmyData>> capture_armies(lua_State* sim_L) {
+    const sim::SimState* sim = sim::get_sim(sim_L);
+    if (!sim) {
+        return std::nullopt;
+    }
+    std::vector<UserArmyData> armies(sim->army_count());
+    for (size_t i = 0; i < armies.size(); ++i) {
+        const sim::ArmyBrain& brain = *sim->army_at(i);
+        UserArmyData& army = armies[i];
+        army.faction = brain.faction();
+        army.color = {brain.color_r(), brain.color_g(), brain.color_b()};
+        army.human = brain.is_human();
+        army.out_of_game = brain.is_defeated();
+        army.show_score = brain.show_score();
+        if (sim->command_sources_known()) {
+            army.command_sources = sim->army_command_sources(static_cast<i32>(i));
+        }
+    }
+    return armies;
+}
+
+constexpr const char* kUserArmiesKey = "__osc_user_armies";
+
+struct UserArmies {
+    std::optional<u32> generation;
+    std::vector<UserArmyData> armies;
+
+    bool delivered() const { return generation == sim::SimState::sim_generation(); }
+};
+
+int user_armies_gc(lua_State* L) {
+    static_cast<UserArmies*>(lua_touserdata(L, 1))->~UserArmies();
+    return 0;
+}
+
+UserArmies& user_armies_holder(lua_State* L) {
+    lua_pushstring(L, kUserArmiesKey);
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    auto* held = static_cast<UserArmies*>(lua_touserdata(L, -1));
+    lua_pop(L, 1);
+    if (held) {
+        return *held;
+    }
+    held = new (lua_newuserdata(L, sizeof(UserArmies))) UserArmies();
+    lua_newtable(L);
+    lua_pushstring(L, "__gc");
+    lua_pushcfunction(L, user_armies_gc);
+    lua_rawset(L, -3);
+    lua_setmetatable(L, -2);
+    lua_pushstring(L, kUserArmiesKey);
+    lua_insert(L, -2);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+    return *held;
+}
+
+void deliver_armies(lua_State* ui_L, std::optional<std::vector<UserArmyData>> armies) {
+    if (!armies) {
+        return;
+    }
+    UserArmies& held = user_armies_holder(ui_L);
+    held.generation = sim::SimState::sim_generation();
+    held.armies = std::move(*armies);
+}
+
 /// Capture the sync army's stats into a flat C++ snapshot (zero Lua allocations
 /// in sim_L); deliver() builds Sync.__ArmyStats directly on ui_L.
 std::optional<SyncPacket::ArmyStatsSnapshot> capture_army_stats(lua_State* sim_L) {
@@ -590,6 +654,18 @@ int focus_army(lua_State* ui_L) {
     return registry_int(ui_L, "__osc_focus_army", 0);
 }
 
+const std::vector<UserArmyData>& user_armies(lua_State* ui_L) {
+    UserArmies& held = user_armies_holder(ui_L);
+    if (!held.delivered()) {
+        const sim::SimState* sim = sim::get_sim(ui_L);
+        held.armies.clear();
+        if (sim && !sim->ticking_elsewhere()) {
+            held.armies = *capture_armies(ui_L);
+        }
+    }
+    return held.armies;
+}
+
 void request_debug_selection(lua_State* ui_L, const std::vector<sim::EntityId>& ids) {
     if (!ui_L) return;
     lua_pushstring(ui_L, kDebugSelectionKey);
@@ -655,6 +731,7 @@ void SyncQueue::queue(lua_State* sim_L, lua_State* ui_L) {
     }
 
     pkt.army_stats_tree = capture_army_stats(sim_L);
+    pkt.armies = capture_armies(sim_L);
 
     push_sim_sync(sim_L);
     pack_sync_table(sim_L, -1, pkt);
@@ -685,6 +762,9 @@ void SyncQueue::prepare_threaded(lua_State* sim_L, lua_State* ui_L) {
     if (take_debug_selection(ui_L, selection)) {
         ui_selection_ = std::move(selection);
     }
+    if (!user_armies_holder(ui_L).delivered()) {
+        deliver_armies(ui_L, capture_armies(sim_L));
+    }
 }
 
 void SyncQueue::apply_ui_filter(lua_State* sim_L, lua_State* ui_L) {
@@ -711,6 +791,8 @@ std::string SyncQueue::deliver(lua_State* sim_L, lua_State* ui_L) {
         if (pkt.focus_army_changed) {
             set_registry_int(ui_L, "__osc_focus_army", *pkt.focus_army_changed);
         }
+
+        deliver_armies(ui_L, std::move(pkt.armies));
 
         // PreviousSync = Sync; Sync = unpacked beat's arena (with deferred __ArmyStats)
         lua_pushstring(ui_L, "PreviousSync");
@@ -739,6 +821,7 @@ std::string SyncQueue::deliver(lua_State* sim_L, lua_State* ui_L) {
         }
         apply_ui_filter(sim_L, ui_L);
         const auto stats_snap = capture_army_stats(sim_L);
+        deliver_armies(ui_L, capture_armies(sim_L));
         push_sim_sync(sim_L);
 
         if (const auto focus = read_focus_army_changed(sim_L, -1)) {

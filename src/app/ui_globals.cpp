@@ -7,6 +7,7 @@
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
 #include "lua/mp_net_state.hpp"
+#include "lua/sim_sync.hpp"
 #include "map/terrain.hpp"
 #include "renderer/renderer.hpp"
 #include "sim/lua_sim.hpp"
@@ -245,9 +246,13 @@ static int l_GetArmiesTable(lua_State* L) {
     lua_newtable(L); // armiesTable array
 
     if (sim) {
-        for (size_t i = 0; i < sim->army_count(); ++i) {
-            auto* brain = sim->army_at(i);
-            if (!brain) continue;
+        const std::vector<osc::lua::UserArmyData>& armies = osc::lua::user_armies(L);
+        for (size_t i = 0; i < armies.size(); ++i) {
+            const auto* brain = sim->army_at(i);
+            if (!brain) {
+                continue;
+            }
+            const osc::lua::UserArmyData& army = armies[i];
 
             lua_newtable(L); // per-army entry
 
@@ -264,7 +269,7 @@ static int l_GetArmiesTable(lua_State* L) {
             lua_rawset(L, -3);
 
             lua_pushstring(L, "human");
-            lua_pushboolean(L, brain->is_human() ? 1 : 0);
+            lua_pushboolean(L, army.human ? 1 : 0);
             lua_rawset(L, -3);
 
             lua_pushstring(L, "civilian");
@@ -272,20 +277,20 @@ static int l_GetArmiesTable(lua_State* L) {
             lua_rawset(L, -3);
 
             lua_pushstring(L, "outOfGame");
-            lua_pushboolean(L, brain->is_defeated() ? 1 : 0);
+            lua_pushboolean(L, army.out_of_game ? 1 : 0);
             lua_rawset(L, -3);
 
             // 0-based (UEF 0), as the UI indexes factions.lua's list with
             // faction + 1; the brain's is the sim's 1-based GetFactionIndex
             lua_pushstring(L, "faction");
-            lua_pushnumber(L, brain->faction() - 1);
+            lua_pushnumber(L, army.faction - 1);
             lua_rawset(L, -3);
 
             // Color as ARGB hex string (e.g. "ffFF8000")
             {
                 char color_buf[16];
-                std::snprintf(color_buf, sizeof(color_buf), "ff%02X%02X%02X",
-                    brain->color_r(), brain->color_g(), brain->color_b());
+                std::snprintf(color_buf, sizeof(color_buf), "ff%02X%02X%02X", army.color[0],
+                              army.color[1], army.color[2]);
                 lua_pushstring(L, "color");
                 lua_pushstring(L, color_buf);
                 lua_rawset(L, -3);
@@ -295,7 +300,7 @@ static int l_GetArmiesTable(lua_State* L) {
             // mShowScore): the score screens leave civilians out themselves,
             // and the unit view names a civilian army's units.
             lua_pushstring(L, "showScore");
-            lua_pushboolean(L, brain->show_score() ? 1 : 0);
+            lua_pushboolean(L, army.show_score ? 1 : 0);
             lua_rawset(L, -3);
 
             // The command sources it takes commands from (1-based), as
@@ -308,9 +313,8 @@ static int l_GetArmiesTable(lua_State* L) {
             {
                 const auto& mp = osc::lua::mp_net_state();
                 int n = 0;
-                if (sim->command_sources_known()) {
-                    for (const osc::u32 source :
-                         sim->army_command_sources(static_cast<osc::i32>(i))) {
+                if (army.command_sources) {
+                    for (const osc::u32 source : *army.command_sources) {
                         lua_pushnumber(L, static_cast<double>(source) + 1);
                         lua_rawseti(L, -2, ++n);
                     }
@@ -320,7 +324,7 @@ static int l_GetArmiesTable(lua_State* L) {
                             lua_pushnumber(L, static_cast<double>(source + 1));
                             lua_rawseti(L, -2, ++n);
                         }
-                } else if (brain->is_human() && !brain->is_civilian()) {
+                } else if (army.human && !brain->is_civilian()) {
                     lua_pushnumber(L, 1);
                     lua_rawseti(L, -2, ++n);
                 }
@@ -339,7 +343,7 @@ static int l_GetArmiesTable(lua_State* L) {
     lua_rawget(L, LUA_REGISTRYINDEX);
     int focus = lua_isnumber(L, -1) ? static_cast<int>(lua_tonumber(L, -1)) : 0;
     lua_pop(L, 1);
-    lua_pushnumber(L, focus + 1); // 1-based for Lua
+    lua_pushnumber(L, focus >= 0 ? focus + 1 : -1); // 1-based for Lua
     lua_rawset(L, -3);
 
     // numArmies field

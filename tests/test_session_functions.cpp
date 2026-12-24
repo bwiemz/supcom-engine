@@ -12,6 +12,7 @@
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
 #include "lua/sim_bindings.hpp"
+#include "lua/sim_sync.hpp"
 #include "lua/user_bindings.hpp"
 #include "sim/lua_sim.hpp"
 #include "sim/sim_state.hpp"
@@ -22,6 +23,7 @@ extern "C" {
 }
 
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -190,33 +192,70 @@ TEST_CASE("GetGameTime and FormatTime give Moho's hours, minutes and seconds", "
     }
 }
 
-TEST_CASE("Every army's score is shown, a civilian's too, until SetArmyShowScore hides it",
-          "[session]") {
-    // A sim of a player and a civilian army, its own state with its own
-    // bindings, and the UI state bound to it.
+namespace {
+
+/// A sim of a player and a civilian army, its own state with its own
+/// bindings, and a game's UI state bound to it.
+struct ArmyWorld {
     osc::lua::LuaState sim_lua;
     osc::sim::SimState sim{sim_lua.raw(), nullptr};
-    osc::lua::register_moho_bindings(sim_lua, sim);
-    osc::lua::register_sim_bindings(sim_lua, sim);
-    sim.add_army("ARMY_1", "ARMY_1");
-    sim.add_army("NEUTRAL_CIVILIAN", "NEUTRAL_CIVILIAN");
-    sim.get_army(1)->set_civilian(true);
     osc::lua::LuaState ui;
     osc::ui::UIControlRegistry registry;
     osc::GameStateManager mgr;
-    osc::lua::register_moho_bindings(ui, sim);
-    osc::lua::register_ui_bindings(ui, registry);
-    osc::lua::register_user_bindings(ui);
-    osc::app::register_session_ui_globals(ui);
-    lua_State* L = ui.raw();
-    lua_pushstring(L, "__osc_game_state_mgr");
-    lua_pushlightuserdata(L, &mgr);
-    lua_rawset(L, LUA_REGISTRYINDEX);
-    mgr.transition_to(osc::GameState::GAME, nullptr);
-    const auto run = [](osc::lua::LuaState& state, const char* code) {
+    osc::lua::SyncQueue sync;
+
+    ArmyWorld() {
+        osc::lua::register_moho_bindings(sim_lua, sim);
+        osc::lua::register_sim_bindings(sim_lua, sim);
+        sim.add_army("ARMY_1", "ARMY_1");
+        sim.add_army("NEUTRAL_CIVILIAN", "NEUTRAL_CIVILIAN");
+        sim.get_army(1)->set_civilian(true);
+        osc::lua::register_moho_bindings(ui, sim);
+        osc::lua::register_ui_bindings(ui, registry);
+        osc::lua::register_user_bindings(ui);
+        osc::app::register_session_ui_globals(ui);
+        lua_State* L = ui.raw();
+        lua_pushstring(L, "__osc_game_state_mgr");
+        lua_pushlightuserdata(L, &mgr);
+        lua_rawset(L, LUA_REGISTRYINDEX);
+        mgr.transition_to(osc::GameState::GAME, nullptr);
+        osc::lua::set_focus_army(sim_lua.raw(), L, 0);
+        REQUIRE(run(sim_lua, "function ResetSyncTable() Sync = {} end ResetSyncTable()").empty());
+    }
+
+    static std::string run(osc::lua::LuaState& state, const std::string& code) {
         auto r = state.do_string(code);
         return r.ok() ? std::string() : r.error().message;
-    };
+    }
+
+    void deliver() { sync.deliver(sim_lua.raw(), ui.raw()); }
+
+    void tick_on_thread(const std::string& change, const std::string& meanwhile = {}) {
+        sync.prepare_threaded(sim_lua.raw(), ui.raw());
+        sim.set_ticking_elsewhere(true);
+        std::string error;
+        std::thread worker([&] {
+            error = run(sim_lua, change);
+            sync.queue(sim_lua.raw(), nullptr);
+        });
+        const std::string seen = meanwhile.empty() ? std::string() : run(ui, meanwhile);
+        worker.join();
+        CHECK(error.empty());
+        CHECK(seen.empty());
+    }
+    void collect() { sim.set_ticking_elsewhere(false); }
+};
+
+} // namespace
+
+TEST_CASE("Every army's score is shown, a civilian's too, until SetArmyShowScore hides it",
+          "[session]") {
+    ArmyWorld w;
+    const auto& run = ArmyWorld::run;
+    osc::sim::SimState& sim = w.sim;
+    osc::lua::LuaState& sim_lua = w.sim_lua;
+    osc::lua::LuaState& ui = w.ui;
+    w.deliver();
 
     // Moho's mShowScore starts on for every army: the score screens leave
     // civilians out by `civilian`, and the unit view names their units.
@@ -227,6 +266,8 @@ TEST_CASE("Every army's score is shown, a civilian's too, until SetArmyShowScore
     // SetArmyShowScore takes the army by number or name.
     CHECK(run(sim_lua, "SetArmyShowScore(2, false)").empty());
     CHECK_FALSE(sim.get_army(1)->show_score());
+    CHECK(run(ui, "assert(GetArmiesTable().armiesTable[2].showScore == true)").empty());
+    w.deliver();
     CHECK(run(ui, "assert(GetArmiesTable().armiesTable[2].showScore == false)").empty());
     CHECK(run(sim_lua, "SetArmyShowScore('ARMY_1', false)\nSetArmyShowScore('ARMY_1', true)")
               .empty());
@@ -234,6 +275,78 @@ TEST_CASE("Every army's score is shown, a civilian's too, until SetArmyShowScore
     CHECK(run(sim_lua, "SetArmyShowScore(1)")
               .ends_with("SetArmyColor(army, bool) - determines if the user should be able to "
                          "see the army score\n  expected 2 args, but got 1"));
+}
+
+namespace {
+
+constexpr const char* kChangeArmy = R"(
+    SetArmyShowScore(1, false)
+    SetArmyOutOfGame(1)
+    SetArmyColor(1, 1, 2, 3)
+    SetArmyFactionIndex(1, 2)
+    SetCommandSource(0, 4, true)
+)";
+constexpr const char* kArmyBefore = R"(
+    local t = GetArmiesTable()
+    local army = t.armiesTable[1]
+    assert(t.numArmies == 2 and table.getn(t.armiesTable) == 2, 'armies')
+    assert(army.showScore == true, 'showScore')
+    assert(army.outOfGame == false, 'outOfGame')
+    assert(army.color == 'ffFFFFFF', army.color)
+    assert(army.faction == faction_before, 'faction')
+    assert(table.getn(army.authorizedCommandSources) == 0, 'sources')
+)";
+constexpr const char* kArmyAfter = R"(
+    local army = GetArmiesTable().armiesTable[1]
+    assert(army.showScore == false, 'showScore')
+    assert(army.outOfGame == true, 'outOfGame')
+    assert(army.color == 'ff010203', army.color)
+    assert(army.faction == 2, 'faction')
+    assert(army.authorizedCommandSources[1] == 5, 'sources')
+    assert(army.nickname == 'ARMY_1' and army.ArmyName == 'ARMY_1' and army.armyIndex == 0, 'name')
+    assert(army.human == true and army.civilian == false, 'human')
+)";
+
+} // namespace
+
+TEST_CASE("GetArmiesTable gives the armies as the last beat delivered left them",
+          "[session][sync]") {
+    ArmyWorld w;
+    w.sim.begin_command_sources();
+    REQUIRE(ArmyWorld::run(w.ui, "faction_before = GetArmiesTable().armiesTable[1].faction\n"
+                                 "assert(faction_before ~= 2)")
+                .empty());
+    SECTION("ticks on the main thread") {
+        w.deliver();
+        CHECK(ArmyWorld::run(w.sim_lua, kChangeArmy).empty());
+        CHECK(ArmyWorld::run(w.ui, kArmyBefore).empty());
+        w.sync.queue(w.sim_lua.raw(), w.ui.raw());
+        CHECK(ArmyWorld::run(w.ui, kArmyBefore).empty());
+    }
+    SECTION("ticks on the sim's thread") {
+        w.deliver();
+        w.tick_on_thread(kChangeArmy, kArmyBefore);
+        CHECK(ArmyWorld::run(w.ui, kArmyBefore).empty());
+        w.collect();
+        CHECK(ArmyWorld::run(w.ui, kArmyBefore).empty());
+    }
+    SECTION("a first tick on the sim's thread, before any beat came") {
+        w.tick_on_thread(kChangeArmy, kArmyBefore);
+        CHECK(ArmyWorld::run(w.ui, kArmyBefore).empty());
+        w.collect();
+        CHECK(ArmyWorld::run(w.ui, kArmyBefore).empty());
+    }
+    w.deliver();
+    CHECK(ArmyWorld::run(w.ui, kArmyAfter).empty());
+}
+
+TEST_CASE("GetArmiesTable's focusArmy is 1-based, and -1 for an observer", "[session]") {
+    ArmyWorld w;
+    CHECK(ArmyWorld::run(w.ui, "assert(GetArmiesTable().focusArmy == 1)").empty());
+    osc::lua::set_focus_army(nullptr, w.ui.raw(), 1);
+    CHECK(ArmyWorld::run(w.ui, "assert(GetArmiesTable().focusArmy == 2)").empty());
+    osc::lua::set_focus_army(nullptr, w.ui.raw(), -1);
+    CHECK(ArmyWorld::run(w.ui, "assert(GetArmiesTable().focusArmy == -1)").empty());
 }
 
 TEST_CASE("ShouldCreateInitialArmyUnits is false with /noinitialunits on the command line",
