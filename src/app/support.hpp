@@ -21,6 +21,7 @@ struct lua_State;
 namespace osc::sim {
 class SimCallbackQueue;
 struct Replay;
+class ReplayPlayback;
 } // namespace osc::sim
 
 namespace osc::lua {
@@ -63,6 +64,7 @@ void world_beat(lua::LuaState* sim_lua, sim::SimState* sim, lua_State* uiL, lua:
                 const std::function<void()>& refresh_selection = {});
 /// The game has ended: tell the UI once (NoteGameOver).
 void note_game_over_if_ended(sim::SimState* sim, GameStateManager& mgr, lua_State* uiL);
+void watch_replay(const sim::ReplayPlayback& playback, sim::SimState& sim, lua_State* uiL);
 /// FA's game interface: the loading dialog, then the interface itself.
 void begin_world_ui(lua_State* uiL, ui::WldUIProvider& wld);
 void finish_world_ui(lua_State* uiL, ui::WldUIProvider& wld, bool is_replay, lua::LuaState* sim_lua,

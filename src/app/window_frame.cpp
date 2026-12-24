@@ -867,7 +867,6 @@ void App::Window::update_ui(double dt, double ui_wall_dt) {
     osc::lua::pump_session_chat(ui_lua_state.raw()); // M218d
     if (sim_state) {
         osc::lua::pump_disconnect_dialog(ui_lua_state.raw()); // M218e
-        osc::lua::pump_pause_state(ui_lua_state.raw());       // M218f
         osc::lua::pump_speed_changes(ui_lua_state.raw());     // M218i
         osc::lua::pump_desyncs(ui_lua_state.raw());
     }
