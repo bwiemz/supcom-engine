@@ -51,10 +51,10 @@ void FactoryQueueDisplay::report_change(lua_State* L, sim::SimState& sim) {
                                  [](const sim::BuildQueueEntry& a, const sim::BuildQueueEntry& b) {
                                      return a.blueprint_id == b.blueprint_id && a.count == b.count;
                                  });
+    shown_ = std::move(queue);
     if (same) {
         return;
     }
-    shown_ = std::move(queue);
     push_queue_table(L, shown_);
     core::call_ui_callback(L, core::kGameMainModule, "OnQueueChanged", 1);
 }

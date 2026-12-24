@@ -927,6 +927,63 @@ TEST_CASE("DeleteCommand's DecreaseCommandCount takes one off an order", "[simca
     CHECK(w.unit(factory).command_queue().front().count == 2);
 }
 
+TEST_CASE("DecreaseCommandCount taking an upgrade off drops the builds queued for what it makes",
+          "[simcallback]") {
+    for (const bool upgrade : {true, false}) {
+        CAPTURE(upgrade);
+        osc::lua::LuaState lua;
+        lua_State* L = lua.raw();
+        osc::blueprints::BlueprintStore store(L);
+        REQUIRE(lua.do_string(R"(
+            return {
+                {BlueprintId = 'f1', General = {UpgradesTo = 'f2'},
+                 Economy = {BuildableCategory = {'t1'}}},
+                {BlueprintId = 'f2', General = {UpgradesFrom = 'f1'},
+                 Economy = {BuildableCategory = {'t1', 't2'}}},
+                {BlueprintId = 't1'},
+                {BlueprintId = 't2'},
+            }
+        )")
+                    .ok());
+        const int list = lua_gettop(L);
+        for (int i = 1; i <= luaL_getn(L, list); ++i) {
+            lua_rawgeti(L, list, i);
+            store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+            lua_pop(L, 1);
+        }
+        lua_pop(L, 1);
+        store.expose_to_lua(L);
+        SimState sim{L, &store};
+        auto made = std::make_unique<Unit>();
+        made->set_army(0);
+        made->set_blueprint_id("f1");
+        Unit& factory = *made;
+        sim.entity_registry().register_entity(std::move(made));
+        const auto queue = [&](osc::sim::CommandType type, const char* bp, osc::u32 id) {
+            osc::sim::UnitCommand c;
+            c.type = type;
+            c.blueprint_id = bp;
+            c.command_id = id;
+            factory.push_command(c, false);
+        };
+        queue(osc::sim::CommandType::BuildFactory, "t1", 1);
+        queue(osc::sim::CommandType::Upgrade, "f2", 2);
+        queue(osc::sim::CommandType::BuildFactory, "t2", 3);
+        queue(osc::sim::CommandType::BuildFactory, "t1", 4);
+
+        SimCallbackEntry cb;
+        cb.func_name = osc::sim::kDecreaseCommandCountCallback;
+        cb.args["Command"] = upgrade ? 2.0 : 4.0;
+        cb.args["Count"] = 1.0;
+        sim.run_sim_callback(cb);
+        std::string left;
+        for (const auto& c : factory.command_queue()) {
+            left += std::to_string(c.command_id) + ' ';
+        }
+        CHECK(left == (upgrade ? "1 4 " : "1 2 3 "));
+    }
+}
+
 TEST_CASE("CreateUnitAtMouse's unit is a cheat the sim makes", "[simcallback][cheat]") {
     // Moho's Sim::CreateUnit for CMDST_CreateUnit: nothing without cheats, an
     // army in the game and a unit blueprint; a structure on its footprint's

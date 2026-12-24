@@ -11,6 +11,7 @@
 #include "sim/lua_bytes.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/script_class.hpp"
+#include "sim/sim_callback_queue.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 #include "ui/ui_control.hpp"
@@ -22,8 +23,10 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -424,6 +427,120 @@ TEST_CASE("IncreaseBuildCountInQueue puts factory builds in before its group's l
         CHECK(w.told().empty());
         CHECK(w.sim.command_scheduler().pending().size() == 2);
     }
+}
+
+namespace {
+
+struct QueueSession {
+    osc::GameStateManager game_state;
+    osc::lua::FactoryQueueDisplay display;
+    osc::sim::SimCallbackQueue queue;
+
+    explicit QueueSession(IssueWorld& w) {
+        game_state.transition_to(osc::GameState::GAME, nullptr);
+        publish(w, "__osc_game_state_mgr", &game_state);
+        publish(w, "__osc_factory_queue", &display);
+        publish(w, "__osc_sim_callback_queue", &queue);
+    }
+
+    static void publish(IssueWorld& w, const char* key, void* object) {
+        lua_State* L = w.ui.raw();
+        lua_pushstring(L, key);
+        lua_pushlightuserdata(L, object);
+        lua_rawset(L, LUA_REGISTRYINDEX);
+    }
+};
+
+} // namespace
+
+TEST_CASE("DecreaseBuildCountInQueue makes the shown item's orders fewer by id, the last first",
+          "[ui][command_issued]") {
+    IssueWorld w;
+    lua_State* L = w.ui.raw();
+    QueueSession session(w);
+    auto& factory = *static_cast<osc::sim::Unit*>(
+        w.sim.entity_registry().find(w.add_unit("ueb0101", "FACTORY", "F")));
+    factory.add_category("SHOWQUEUE");
+    for (const auto& [bp, id, count] :
+         {std::tuple{"uel0105", 11u, 1}, std::tuple{"uel0101", 12u, 1},
+          std::tuple{"uel0101", 13u, 3}, std::tuple{"uel0105", 14u, 1}}) {
+        osc::sim::UnitCommand build;
+        build.type = osc::sim::CommandType::BuildFactory;
+        build.blueprint_id = bp;
+        build.command_id = id;
+        build.count = count;
+        factory.push_command(build, false);
+    }
+    session.display.set_current(L, &factory);
+    lua_pop(L, 1);
+
+    using Fewer = std::vector<std::pair<double, double>>;
+    std::vector<osc::sim::SimCallbackEntry> sent;
+    const auto sent_since = [&] {
+        Fewer fewer;
+        for (auto& cb : session.queue.drain()) {
+            CHECK(cb.func_name == osc::sim::kDecreaseCommandCountCallback);
+            const auto number = [&](const char* key) {
+                const auto it = cb.args.find(key);
+                return it != cb.args.end() ? std::get<double>(it->second) : 0.0;
+            };
+            fewer.emplace_back(number("Command"), number("Count"));
+            sent.push_back(cb);
+            w.sim.submit_callback(std::move(cb));
+        }
+        return fewer;
+    };
+
+    REQUIRE(w.check("DecreaseBuildCountInQueue(2, 1) DecreaseBuildCountInQueue(2, 1)"));
+    CHECK(sent_since() == Fewer{{13, 1}, {13, 1}});
+    REQUIRE(w.check("DecreaseBuildCountInQueue(2, 5)"));
+    CHECK(sent_since() == Fewer{{13, 1}, {12, 1}});
+    for (const char* call :
+         {"DecreaseBuildCountInQueue(2, 1)", "DecreaseBuildCountInQueue(4, 1)",
+          "DecreaseBuildCountInQueue(0, 1)", "DecreaseBuildCountInQueue(1, 0)"}) {
+        INFO(call);
+        REQUIRE(w.check(call));
+        CHECK(sent_since().empty());
+    }
+    CHECK(w.error_of("DecreaseBuildCountInQueue('2', 1)")
+              .ends_with("attempt to use as integer a string value"));
+    CHECK(w.error_of("DecreaseBuildCountInQueue(2, nil)")
+              .ends_with("attempt to use as integer a nil value"));
+
+    osc::sim::SimContext ctx = w.sim.sim_context();
+    factory.remove_command(11, ctx);
+    for (const auto& cb : sent) {
+        w.sim.run_sim_callback(cb);
+    }
+    REQUIRE(factory.command_queue().size() == 1);
+    CHECK(factory.command_queue().front().command_id == 14);
+}
+
+TEST_CASE(
+    "DecreaseBuildCountInQueue names the orders the last beat left in an item of the same count",
+    "[ui][command_issued]") {
+    IssueWorld w;
+    QueueSession session(w);
+    lua_State* L = w.ui.raw();
+    osc::sim::UnitCommand build;
+    build.type = osc::sim::CommandType::BuildFactory;
+    build.blueprint_id = "uel0105";
+    auto& factory = *static_cast<osc::sim::Unit*>(
+        w.sim.entity_registry().find(w.add_unit("ueb0101", "FACTORY", "F")));
+    factory.add_category("SHOWQUEUE");
+    build.command_id = 11;
+    factory.push_command(build, false);
+    session.display.set_current(L, &factory);
+    lua_pop(L, 1);
+    build.command_id = 12;
+    factory.push_command(build, true);
+    session.display.report_change(L, w.sim);
+    REQUIRE(w.check("DecreaseBuildCountInQueue(1, 1)"));
+    const auto sent = session.queue.drain();
+    REQUIRE(sent.size() == 1);
+    CHECK(sent[0].func_name == osc::sim::kDecreaseCommandCountCallback);
+    CHECK(sent[0].args ==
+          std::map<std::string, osc::sim::SimCallbackArg>{{"Command", 12.0}, {"Count", 1.0}});
 }
 
 TEST_CASE("IssueBlueprintCommand gives other orders count times to the whole selection, as Moho's",
