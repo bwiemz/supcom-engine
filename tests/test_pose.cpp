@@ -2226,3 +2226,78 @@ TEST_CASE("What a script does to a unit's manipulators after its step comes afte
     CHECK(serial != run(true, ""));
     CHECK(run(false, c.script) == serial);
 }
+
+TEST_CASE("A turn goes onto its bone by Moho's order of sums", "[pose]") {
+    const Quaternion bone{0.2f, 0.4f, -0.4f, 0.8f};
+    const Quaternion turn{-0.5f, -0.7f, 0.5f, 0.1f};
+    // CAniPoseBone::Rotate
+    const Quaternion moho{((bone.x * turn.w + bone.y * turn.z) + bone.w * turn.x) - bone.z * turn.y,
+                          ((bone.z * turn.x + bone.y * turn.w) + bone.w * turn.y) - bone.x * turn.z,
+                          ((bone.x * turn.y + bone.z * turn.w) + bone.w * turn.z) - bone.y * turn.x,
+                          ((bone.w * turn.w - bone.x * turn.x) - bone.y * turn.y) -
+                              bone.z * turn.z};
+    CHECK(bits(moho) == std::array<u32, 4>{0xbeeb851f, 0xbed70a3d, 0x3ed70a3e, 0x3f28f5c3});
+
+    PoseLocals pose;
+    pose.local.push_back({{}, bone});
+    pose.local.push_back({});
+    pose.rotate(0, {});
+    CHECK_FALSE(pose.changed);
+    CHECK(bits(pose.local[0].rotation) == bits(bone));
+
+    pose.rotate(0, turn);
+    CHECK(pose.changed);
+    CHECK(bits(pose.local[0].rotation) == bits(moho));
+
+    pose.rotate(1, turn);
+    CHECK(bits(pose.local[1].rotation) == bits(turn));
+}
+
+TEST_CASE("A slider's and a storage manipulator's offsets are turned by their bone as Moho's "
+          "MultQuadVec does",
+          "[pose]") {
+    const Quaternion q{0.2f, 0.4f, -0.4f, 0.8f};
+    const Vector3 offset{0.1f, 0.5f, 0.25f};
+    // MultQuadVec
+    const f32 x2 = q.x * 2.0f, y2 = q.y * 2.0f, z2 = q.z * 2.0f;
+    const f32 rows[3][3] = {
+        {1.0f - (q.z * z2 + q.y * y2), q.x * y2 - q.w * z2, q.x * z2 + q.w * y2},
+        {q.x * y2 + q.w * z2, 1.0f - (q.z * z2 + q.x * x2), q.y * z2 - q.w * x2},
+        {q.x * z2 - q.w * y2, q.y * z2 + q.w * x2, 1.0f - (q.y * y2 + q.x * x2)}};
+    std::array<u32, 3> moho{};
+    for (size_t r = 0; r < 3; ++r) {
+        moho[r] = std::bit_cast<u32>((offset.x * rows[r][0] + offset.y * rows[r][1]) +
+                                     offset.z * rows[r][2]);
+    }
+    CHECK(moho == std::array<u32, 3>{0x3f0e5604, 0x3dbc6a7a, 0x3d8f5c27});
+    const auto place = [](const BonePose& p) {
+        return std::array<u32, 3>{std::bit_cast<u32>(p.position.x),
+                                  std::bit_cast<u32>(p.position.y),
+                                  std::bit_cast<u32>(p.position.z)};
+    };
+    const std::array<u32, 3> straight = place({offset, {}});
+
+    SlideManipulator slider;
+    slider.set_goal(offset.x, offset.y, offset.z);
+    slider.tick(0.1f);
+    StorageManipulator storage(nullptr, true, offset, {});
+    for (Manipulator* manip :
+         {static_cast<Manipulator*>(&slider), static_cast<Manipulator*>(&storage)}) {
+        INFO("kind " << static_cast<int>(manip->kind()));
+        PoseLocals pose;
+        pose.local.push_back({{}, q});
+        pose.local.push_back({});
+        manip->set_bone_index(0);
+        manip->apply_pose(pose);
+        CHECK(place(pose.local[0]) == moho);
+        manip->set_bone_index(1);
+        manip->apply_pose(pose);
+        CHECK(place(pose.local[1]) == straight);
+    }
+
+    PoseLocals still;
+    still.local.push_back({offset, q});
+    still.slide(0, {});
+    CHECK_FALSE(still.changed);
+    CHECK(place(still.local[0]) == straight);
+}
