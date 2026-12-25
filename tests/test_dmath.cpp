@@ -171,7 +171,7 @@ TEST_CASE("dmath agrees with the system libm to within an ulp or two", "[dmath]"
     CHECK(osc::dmath::pow(0.0, 0.0) == 1.0);
 }
 
-TEST_CASE("Scripts' math library and ^ use the same functions", "[dmath][lua]") {
+TEST_CASE("Scripts' math library and __pow use the same functions", "[dmath][lua]") {
     osc::lua::LuaState lua;
     auto number = [&](const char* code) {
         auto r = lua.do_string(code);
@@ -185,7 +185,7 @@ TEST_CASE("Scripts' math library and ^ use the same functions", "[dmath][lua]") 
     CHECK(bits(number("return math.sin(1.3)")) == bits(f(osc::dmath::sin(f(1.3)))));
     CHECK(bits(number("return math.atan2(0.3, -2)")) == bits(f(osc::dmath::atan2(f(0.3), -2.0))));
     CHECK(bits(number("return math.pow(1.5, 2.25)")) == bits(f(osc::dmath::pow(1.5, 2.25))));
-    CHECK(bits(number("return 1.5 ^ 2.25")) == bits(f(osc::dmath::pow(1.5, 2.25))));
+    CHECK(bits(number("return __pow(1.5, 2.25)")) == bits(f(osc::dmath::pow(1.5, 2.25))));
     CHECK(bits(number("return math.exp(0.7)")) == bits(f(osc::dmath::exp(f(0.7)))));
     CHECK(bits(number("return math.log10(12345.678)")) == bits(f(osc::dmath::log10(f(12345.678)))));
 }

@@ -528,7 +528,8 @@ static void ArithTM (lua_State *L, StkId ra,
 }
 
 
-/* LuaPlus bitwise operators on 32-bit unsigned integers. */
+/* LuaPlus bitwise operators on 32-bit unsigned integers. Moho's `^' is one of
+** them, exclusive or, though its event keeps the name __pow. */
 static uint32_t tobits (lua_Number n) {
   /* out-of-range (and NaN) doubles convert to 0 rather than being UB */
   if (!(n > -9.0e18 && n < 9.0e18)) return 0;
@@ -539,7 +540,8 @@ static void Bitwise (lua_State *L, StkId ra,
                      const TObject *rb, const TObject *rc, OpCode op) {
   uint32_t x, y, r;
   if (!ttisnumber(rb) || !ttisnumber(rc)) {
-    ArithTM(L, ra, rb, rc, cast(TMS, op - OP_BOR + TM_BOR));
+    TMS event = (op == OP_POW) ? TM_POW : cast(TMS, op - OP_BOR + TM_BOR);
+    ArithTM(L, ra, rb, rc, event);
     return;
   }
   x = tobits(nvalue(rb));
@@ -547,29 +549,11 @@ static void Bitwise (lua_State *L, StkId ra,
   switch (op) {
     case OP_BOR: r = x | y; break;
     case OP_BAND: r = x & y; break;
+    case OP_POW: r = x ^ y; break;
     case OP_SHL: r = x << (y & 31); break;
     default: r = x >> (y & 31); break;  /* OP_SHR */
   }
   setnvalue(ra, lua_numfloat(r));
-}
-
-
-static void Pow (lua_State *L, StkId ra, const TObject *rb, const TObject *rc) {
-  TObject tempb, tempc;
-  const TObject *b, *c;
-  if ((b = luaV_tonumber(rb, &tempb)) != NULL &&
-      (c = luaV_tonumber(rc, &tempc)) != NULL) {
-    const TObject *f = luaH_getstr(hvalue(gt(L)), G(L)->tmname[TM_POW]);
-    ptrdiff_t res = savestack(L, ra);
-    if (!ttisfunction(f))
-      luaG_runerror(L, "`__pow' (`^' operator) is not a function");
-    callTMres(L, f, b, c);
-    ra = restorestack(L, res);  /* previous call may change stack */
-    setobjs2s(ra, L->top);
-  }
-  else {
-    ArithTM(L, ra, rb, rc, TM_POW);
-  }
 }
 
 
@@ -848,11 +832,7 @@ static void Pow (lua_State *L, StkId ra, const TObject *rb, const TObject *rc) {
         } \
         VMNEXT(); \
       } \
-      VMCASE(OP_POW) { \
-        Pow(L, ra, RKB(i), RKC(i)); \
-        VMSYNC(); \
-        VMNEXT(); \
-      } \
+      VMCASE(OP_POW) \
       VMCASE(OP_BOR) \
       VMCASE(OP_BAND) \
       VMCASE(OP_SHL) \

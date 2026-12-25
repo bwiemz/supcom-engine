@@ -57,7 +57,7 @@ void test_no_rush(TestContext& ctx) {
         end
         function __nr.dist(u, x, z)
             local p = u:GetPosition()
-            return math.sqrt((p[1] - (x or cx)) ^ 2 + (p[3] - (z or cz)) ^ 2)
+            return math.sqrt(math.pow(p[1] - (x or cx), 2) + math.pow(p[3] - (z or cz), 2))
         end
         local t = make('uel0201', sx + 4, sz + 4)
         function __nr.move(dx, dz)

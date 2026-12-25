@@ -661,6 +661,54 @@ TEST_CASE("Unary minus and a for limit convert a numeric string; a for's start a
     CHECK(has(error_of(state, "for i = 1, 3, '1' do end"), error));
 }
 
+TEST_CASE("^ is exclusive or, as Moho's", "[lua]") {
+    LuaState state;
+    CHECK(error_of(state, R"(
+        local function check(got, want) assert(got == want, tostring(got) .. ', not ' .. want) end
+        check(2 ^ 3, 1)
+        check(5 ^ 1, 4)
+        check(2.5 ^ 2, 0)
+        check(2 ^ 3 ^ 2, 3)
+        check(7.9 ^ 0, 7)
+        check((0.5 * 9) ^ 0, 4)
+        check(4294967296 ^ 5, 5)
+        local less, fraction = -1, -2.5
+        check(less ^ 0, 4294967296)
+        check(fraction ^ 1, 4294967296)
+        check(less ^ 1 ^ 1, 4294967296)
+        check(-2 ^ 3, -1)
+        check(2 * 5 ^ 1, 8)
+    )") == kNoError);
+}
+
+TEST_CASE("^ gives what is no number to its operands' __pow, and never calls the global one",
+          "[lua]") {
+    LuaState state;
+    CHECK(error_of(state, R"(
+        local function named(name)
+            local meta = {}
+            meta.__pow = function(a, b)
+                local function text(v) return type(v) == 'table' and v.name or tostring(v) end
+                return setmetatable({ name = '(' .. text(a) .. '^' .. text(b) .. ')' }, meta)
+            end
+            return setmetatable({ name = name }, meta)
+        end
+        local a, b, c = named('a'), named('b'), named('c')
+        assert((a ^ 2).name == '(a^2)' and (a ^ '2').name == '(a^2)')
+        assert((a ^ b ^ c).name == '(a^(b^c))')
+
+        local pow, calls = __pow, 0
+        __pow = function() calls = calls + 1 return 0 end
+        local got = 2 ^ 3
+        __pow = pow
+        assert(got == 1 and calls == 0)
+        assert(__pow(2, 3) == 8 and math.pow(2, 3) == 8)
+    )") == kNoError);
+    CHECK(has(error_of(state, "return {} ^ 2"), "attempt to perform arithmetic on a table value"));
+    CHECK(
+        has(error_of(state, "return 2 ^ '3'"), "attempt to perform arithmetic on a string value"));
+}
+
 TEST_CASE("math.deg, math.rad and math.pi give Moho's floats", "[lua]") {
     LuaState state;
     const auto result = state.do_string(R"(
