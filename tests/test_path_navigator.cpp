@@ -8,6 +8,7 @@
 #include "blueprints/footprint.hpp"
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
+#include "sim/fnv.hpp"
 #include "sim/occupancy.hpp"
 #include "sim/path_navigator.hpp"
 #include "sim/path_search.hpp"
@@ -539,4 +540,227 @@ TEST_CASE("PathNavigator continuation merges cleanly after consuming a prefix",
     CHECK(w.nav.state() == State::Idle);
     CHECK(w.nav.current() == Cell{120, 64});
     CHECK(w.nav.path().empty());
+}
+
+namespace {
+
+constexpr path::NavGoal cell_goal(Cell c) {
+    return {{c.x, c.z, c.x + 1, c.z + 1}, {}};
+}
+
+void walk_east(Walk& w, bool continued) {
+    w.start(0, 10.5f, 64.5f, {110, 64});
+    for (int i = 0; i < 15; ++i) {
+        w.step();
+    }
+    if (continued) {
+        const osc::sim::OccupancyRect wall{60, 30, 62, 100};
+        w.grid.fill(oc::kLand, wall, true);
+        w.tables->dirty(wall);
+        tick_until([&] { w.step(); }, "it asks the way on", 60,
+                   [&] { return w.nav.state() == State::Continuing; });
+    }
+    tick_until([&] { w.step(); }, "it is on its path", 60,
+               [&] { return w.nav.state() == State::HasPath; });
+}
+
+} // namespace
+
+TEST_CASE("A navigator given a new goal keeps its last node index, gone idle first or not: from a "
+          "continuation its new path's first target has a node ahead, from a first path none",
+          "[path_navigator]") {
+    const bool continued = GENERATE(true, false);
+    const bool idle_first = GENERATE(false, true);
+    INFO("on a continuation " << continued << ", gone idle first " << idle_first);
+    Walk w;
+    walk_east(w, continued);
+    const i32 index = w.nav.last_node_index();
+    REQUIRE((continued ? index > 5 : index == -1));
+    const size_t cells = w.nav.path().size();
+    if (idle_first) {
+        w.nav.reset();
+        REQUIRE(w.nav.state() == State::Idle);
+        CHECK(w.nav.last_node_index() == index);
+    }
+    const Cell goal{w.nav.current().x + 4, w.nav.current().z + 1};
+    w.nav.set_goal(cell_goal(goal), w.x, w.z);
+    CHECK(w.nav.last_node_index() == index);
+    CHECK(w.nav.path().size() == cells);
+    w.step();
+    REQUIRE(w.nav.state() == State::Searching);
+    CHECK(w.nav.last_node_index() ==
+          (continued ? index - static_cast<i32>(cells - w.nav.path().size()) : -1));
+    tick_until([&] { w.step(); }, "it is on its new path", 10,
+               [&] { return w.nav.state() == State::HasPath; });
+    CHECK((w.nav.last_node_index() >= 0) == continued);
+    w.run();
+    CHECK(w.nav.current() == goal);
+}
+
+TEST_CASE("A submarine given a new goal on the layer it last pathed on goes straight along its "
+          "path; on another it asks the way on first",
+          "[path_navigator]") {
+    const bool same_layer = GENERATE(true, false);
+    INFO("the same layer " << same_layer);
+    Walk w;
+    w.surfacing_sub = true;
+    w.start(0, 10.5f, 10.5f, {100, 10});
+    for (int i = 0; i < 20; ++i) {
+        w.step();
+    }
+    REQUIRE(w.nav.state() == State::HasPath);
+    w.nav.set_goal(cell_goal({100, 60}), w.x, w.z);
+    if (!same_layer) {
+        w.layer = 8;
+    }
+    w.step();
+    REQUIRE(w.nav.state() == State::Searching);
+    w.step();
+    CHECK(w.nav.state() == (same_layer ? State::HasPath : State::Continuing));
+}
+
+TEST_CASE("A unit held still carries its no-progress count into a new goal, and gives that up at "
+          "once; one that moved starts afresh",
+          "[path_navigator]") {
+    const bool moves = GENERATE(false, true);
+    INFO("it moves " << moves);
+    Walk w;
+    w.start(0, 20.5f, 20.5f, {100, 20});
+    w.frozen = true;
+    w.run();
+    REQUIRE(w.nav.state() == State::Idle);
+    w.nav.set_goal(cell_goal({100, 60}), w.x, w.z);
+    const int from = w.ticks;
+    if (moves) {
+        w.frozen = false;
+        for (int i = 0; i < 5; ++i) {
+            w.step();
+        }
+        w.frozen = true;
+    }
+    w.run();
+    CHECK(w.nav.state() == State::Idle);
+    if (moves) {
+        CHECK(w.ticks - from > 30);
+    } else {
+        CHECK(w.ticks - from < 15);
+    }
+}
+
+TEST_CASE("A navigator's reset keeps whether it could reach on from its cell, for the checksum",
+          "[path_navigator]") {
+    const auto state_after_reset = [](bool blocked) {
+        FakeBlockers fake;
+        fake.cell = blocked;
+        Walk w;
+        w.blockers = &fake;
+        w.start(0, 10.5f, 10.5f, {100, 10});
+        w.step();
+        REQUIRE(w.nav.state() == State::Searching);
+        w.nav.reset();
+        osc::sim::Fnv f;
+        w.nav.fingerprint(f);
+        return f.h;
+    };
+    CHECK(state_after_reset(false) == state_after_reset(false));
+    CHECK(state_after_reset(true) != state_after_reset(false));
+}
+
+TEST_CASE("A navigator's reset forgets the windows its finder searched round it; till then they "
+          "stay",
+          "[path_navigator]") {
+    const bool new_goal = GENERATE(false, true);
+    INFO("by a new goal " << new_goal);
+    Walk w;
+    walk_east(w, true);
+    CHECK_FALSE(w.nav.finder().history().empty());
+    if (new_goal) {
+        w.nav.set_goal(cell_goal({10, 20}), w.x, w.z);
+    } else {
+        w.nav.reset();
+    }
+    CHECK(w.nav.finder().history().empty());
+}
+
+TEST_CASE("A navigator's reset takes its search off its army's queue, waiting or in flight, and "
+          "leaves the search's kind",
+          "[path_navigator]") {
+    const bool in_flight = GENERATE(false, true);
+    INFO("in flight " << in_flight);
+    Walk w;
+    w.start(0, 10.5f, 64.5f, {110, 64});
+    for (int i = 0; i < 15; ++i) {
+        w.step();
+    }
+    const osc::sim::OccupancyRect wall{60, 30, 62, 100};
+    w.grid.fill(oc::kLand, wall, true);
+    w.tables->dirty(wall);
+    tick_until([&] { w.step(); }, "it asks the way on", 60,
+               [&] { return w.nav.state() == State::Continuing; });
+    const path::Traveler& finder = w.nav.finder();
+    const path::SearchType kind = w.nav.finder().type();
+    REQUIRE(kind != path::SearchType::None);
+    REQUIRE(w.queue.queued(finder));
+    if (in_flight) {
+        i32 budget = 1;
+        w.queue.work(*w.tables, budget, nullptr);
+        REQUIRE(w.queue.search().traveler() == &finder);
+    }
+    w.nav.reset();
+    CHECK_FALSE(w.queue.queued(finder));
+    CHECK(w.nav.finder().type() == kind);
+    i32 budget = 2500;
+    w.queue.work(*w.tables, budget, nullptr);
+    CHECK(budget == 2500);
+}
+
+TEST_CASE("A navigator with its old path kept stands for its own cell, and asks, waits and goes "
+          "for its new goal as one that never had a path",
+          "[path_navigator]") {
+    const bool at_its_end = GENERATE(false, true);
+    INFO("standing on the old path's last cell " << at_its_end);
+    Walk w;
+    walk_east(w, false);
+    w.nav.reset();
+    REQUIRE_FALSE(w.nav.path().empty());
+    CHECK(w.nav.state() == State::Idle);
+    CHECK(w.nav.target() == w.nav.current());
+    CHECK(w.nav.may_stop(w.x, w.z));
+    if (at_its_end) {
+        w.x = 110.5f;
+        w.z = 64.5f;
+        REQUIRE(w.nav.path().back() == Cell{110, 64});
+    }
+    PathNavigator fresh;
+    PathQueue fresh_queue;
+    fresh.set_unit(w.classes[0], 0, false);
+    const auto update_fresh = [&] {
+        NavUnit unit;
+        unit.x = w.x;
+        unit.z = w.z;
+        unit.layer = w.layer;
+        unit.tick = static_cast<u32>(w.ticks);
+        unit.max_speed = 10.0f;
+        fresh.update(unit, w.world(), fresh_queue);
+    };
+    w.nav.set_goal(cell_goal({40, 20}), w.x, w.z);
+    fresh.set_goal(cell_goal({40, 20}), w.x, w.z);
+    w.frozen = true;
+    w.step();
+    update_fresh();
+    REQUIRE(w.nav.state() == State::Searching);
+    CHECK(w.nav.target() == w.nav.current());
+    CHECK_FALSE(w.nav.may_stop(w.x, w.z));
+    CHECK(w.nav.finder().spec_fingerprint() == fresh.finder().spec_fingerprint());
+    w.step();
+    i32 budget = 2500;
+    fresh_queue.work(*w.tables, budget);
+    update_fresh();
+    REQUIRE(w.nav.state() == State::HasPath);
+    CHECK(w.nav.target() == fresh.target());
+    CHECK(std::vector<Cell>(w.nav.path().begin(), w.nav.path().end()) ==
+          std::vector<Cell>(fresh.path().begin(), fresh.path().end()));
+    w.frozen = false;
+    w.run();
+    CHECK(w.nav.current() == Cell{40, 20});
 }
