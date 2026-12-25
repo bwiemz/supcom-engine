@@ -2264,6 +2264,11 @@ void Unit::take_attached_step(f64 dt, SimContext& ctx) {
         if (stun_ticks_ > 0) {
             --stun_ticks_;
         }
+    }
+    motion_velocity_ = {};
+    motion_accel_ = {};
+    motion_pos_ = position();
+    if (!dying_) {
         if (transport_id_) {
             stay_aboard(dt, ctx);
         } else if (!tick_fuel(dt, ctx, nullptr)) {
@@ -2348,6 +2353,16 @@ void Unit::materialize(f32 step) {
     adjust_health(max_health() * step);
 }
 
+void Unit::stand_off_layer(const EntityRegistry& registry) {
+    // CalcMoveCommon weighs its slaved weapon's target before it looks at the layer.
+    (void)hover_node_aim(registry);
+    if (navigator_.busy()) {
+        attack_facing_ = {};
+    }
+    turned_in_place_ = false;
+    common_move_ = CommonMove::Stood;
+}
+
 bool Unit::motion_tick(f64 dt, SimContext& ctx) {
     auto* L = ctx.L;
 
@@ -2364,7 +2379,7 @@ bool Unit::motion_tick(f64 dt, SimContext& ctx) {
     }
     // Moho's CUnitMotion::CalcMoveCommon: a unit on a layer its motion type can't be on loses 1%
     // of its health a tick, moving or not, unless being built, carried, falling or flying.
-    const bool off_layer = is_mobile() && !can_fly() && !is_being_built() && !is_crashing() &&
+    const bool off_layer = has_motion() && !can_fly() && !is_being_built() && !is_crashing() &&
                            !parent_entity_id() && !on_valid_layer();
     if (off_layer) {
         set_health(health() - max_health() * 0.0099999998f);
@@ -2376,26 +2391,39 @@ bool Unit::motion_tick(f64 dt, SimContext& ctx) {
     // Moho's MotionTick: a stunned or immobile unit's motion only brakes (CalcMoveCommon), and
     // doesn't MoveTo.
     if (immobile_ || is_stunned()) {
-        if (!can_fly()) {
+        if (off_layer) {
+            stand_off_layer(ctx.registry);
+        } else if (!can_fly()) {
             face_weapons_work(ctx.registry, true);
-            const bool moved = !off_layer && brake_in_place(ctx.sim && ctx.sim->moho_pathing());
+            const bool moved = brake_in_place(ctx.sim && ctx.sim->moho_pathing());
             common_move_ = moved ? CommonMove::Moved : CommonMove::Stood;
         }
         return true;
     }
-    bool flown = step_course(dt, ctx);
-    if (!in_registry()) {
-        return false;
+    bool flown = false;
+    if (off_layer) {
+        navigator_.set_ended(false);
+        nav_requested_ = false;
+        stand_off_layer(ctx.registry);
+        // CalcMoveLand snaps it on a surface collision, moved or not.
+        if (surface_collision_ && ctx.terrain && !is_hover() &&
+            (layer_ == "Land" || layer_ == "Seabed")) {
+            stand_on_ground(ctx.terrain, pending_position(), pending_orientation(), false);
+        }
+    } else {
+        flown = step_course(dt, ctx);
+        if (!in_registry()) {
+            return false;
+        }
+        // Stopped, its hull turns to its weapons' work (Moho's CalcMoveCommon).
+        face_weapons_work(ctx.registry, false);
     }
-
-    // Stopped, its hull turns to its weapons' work (Moho's CalcMoveCommon).
-    face_weapons_work(ctx.registry, false);
     const bool moho = ctx.sim && ctx.sim->moho_pathing();
     if (turned_in_place_ && ctx.terrain && snaps_to_ground() && !is_hover() && !moho) {
         stand_on_ground(ctx.terrain, pending_position(), pending_orientation());
     }
     bool moved = drove_;
-    if (!drove_ && !is_air_unit()) {
+    if (!drove_ && !off_layer && !is_air_unit()) {
         const Vector3 was = pending_position();
         const Quaternion facing = pending_orientation();
         if (moho) {
@@ -2425,7 +2453,7 @@ bool Unit::motion_tick(f64 dt, SimContext& ctx) {
             }
         }
     }
-    if (moho && !can_fly() && !is_air_unit()) {
+    if (moho && !off_layer && !can_fly() && !is_air_unit()) {
         common_move_ = moved ? CommonMove::Moved : CommonMove::Stood;
     }
     if (!on_water_path()) {

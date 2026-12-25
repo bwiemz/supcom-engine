@@ -3222,6 +3222,8 @@ private:
     void issue_auto_attack(Weapon& weapon, EntityId target_id, SimContext& ctx);
     /// Fuel, the layer, the step its orders asked for, coasting.
     bool motion_tick(f64 dt, SimContext& ctx);
+    /// CUnitMotion::CalcMoveCommon off its valid layers.
+    void stand_off_layer(const EntityRegistry& registry);
     /// Moho's CUnitMotion::UpdateCurrentLayer starting a shore crossing:
     /// from where it stands to `to`, facing `to_facing`.
     void begin_layer_transition(const Vector3& to, const Quaternion& to_facing);
