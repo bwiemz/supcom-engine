@@ -739,7 +739,9 @@ void Unit::set_guard_goal(UnitCommand& cmd, const Unit* guarded, SimContext& ctx
     if (navigator_.busy()) {
         const Vector3& heading = navigator_.goal();
         const OccupancyRect to = footprint_rect(footprint(), heading.x, heading.z);
-        if (!navigator_.is_moving() || !ward || !ward->is_mobile() ||
+        const bool thinking =
+            navigator_.moho_active() ? navigator_.moho_thinking() : !navigator_.is_moving();
+        if (thinking || !ward || !ward->is_mobile() ||
             (to.x0 == at.x0 && to.z0 == at.z0 && !clamped)) {
             return;
         }
@@ -1396,6 +1398,10 @@ bool Unit::walks_for(const UnitCommand& cmd, const EntityRegistry& registry) con
     case CommandType::Patrol:
     case CommandType::AggressiveMove: return cmd.patrol_moving;
     case CommandType::Sacrifice: return cmd.approached && !cmd.started && navigator_.busy();
+    case CommandType::AssistMove:
+        return cmd.assist_phase == AssistPhase::Walking && !cmd.assigned_id;
+    case CommandType::WaitForFerry:
+        return !has_unit_state(UnitState::WaitForFerry) && !cmd.assigned_id && navigator_.busy();
     case CommandType::Guard: {
         const Entity* ward = cmd.target_id ? registry.find(cmd.target_id) : nullptr;
         return ward && !ward->destroyed() && ward->is_unit() && cmd.goal_prepared &&
@@ -1407,8 +1413,8 @@ bool Unit::walks_for(const UnitCommand& cmd, const EntityRegistry& registry) con
 
 void Unit::walk_to_moved(UnitCommand& cmd, SimContext& ctx) {
     if (cmd.type == CommandType::Move || cmd.type == CommandType::Patrol ||
-        cmd.type == CommandType::AggressiveMove) {
-        set_path_goal(move_goal(cmd, ctx), ctx);
+        cmd.type == CommandType::AggressiveMove || cmd.type == CommandType::AssistMove) {
+        set_task_goal(move_goal(cmd, ctx), ctx);
         return;
     }
     Vector3 to = cmd.target_pos;
@@ -1416,7 +1422,7 @@ void Unit::walk_to_moved(UnitCommand& cmd, SimContext& ctx) {
         to = target->is_unit() ? static_cast<const Unit*>(target)->target_point(cmd.target_point)
                                : target->position();
     }
-    set_path_goal(to, ctx);
+    set_task_goal(to, ctx);
 }
 
 namespace {
@@ -5195,6 +5201,18 @@ bool sacrifice_upgrading(const Unit& u) {
            (!u.command_queue().empty() && u.command_queue().front().type == CommandType::Upgrade);
 }
 
+/// Unit::PrepareMove(step) from `of`'s position, clear of its skirt.
+Vector3 place_beside(const Unit& unit, const Unit& of, i32 step, SimContext& ctx) {
+    Vector3 place = of.position();
+    const StructureSite site = StructureSite::of(
+        place.x, place.z, of.footprint_size_x(), of.footprint_size_z(), of.skirt_size_x(),
+        of.skirt_size_z(), of.skirt_offset_x(), of.skirt_offset_z());
+    const MoveExclusion skirt{site.x0, site.z0, site.x1, site.z1};
+    prepare_move(unit, *ctx.terrain, ctx.sim->occupancy(), ctx.sim->move_bounds(unit.army()), place,
+                 step, &skirt, {true, ctx.sim});
+    return place;
+}
+
 } // namespace
 
 void Unit::destroy_through_script(EntityRegistry& registry, lua_State* L) {
@@ -5213,6 +5231,7 @@ OrderStep Unit::order_sacrifice(UnitCommand& cmd, SimContext& ctx) {
     auto* L = ctx.L;
     const auto give_up = [&] {
         end_approach(cmd);
+        free_order_reservation(ctx.sim);
         command_queue_.pop_front();
         return OrderStep::Next;
     };
@@ -5262,18 +5281,10 @@ OrderStep Unit::order_sacrifice(UnitCommand& cmd, SimContext& ctx) {
         cmd.approached = true;
         Vector3 goal = approach_point(*this, go_to->position(), go_to->skirt_size_x() * 0.5f,
                                       go_to->skirt_size_z() * 0.5f);
-        // Moho's sacrifice task: the recipient's place, clear of its skirt (PrepareMove(1)).
+        // CUnitSacrificeTask::Execute, whatever PrepareMove answers
         if (ctx.sim && ctx.terrain) {
-            Vector3 place = go_to->position();
-            const StructureSite site = StructureSite::of(
-                place.x, place.z, go_to->footprint_size_x(), go_to->footprint_size_z(),
-                go_to->skirt_size_x(), go_to->skirt_size_z(), go_to->skirt_offset_x(),
-                go_to->skirt_offset_z());
-            const MoveExclusion skirt{site.x0, site.z0, site.x1, site.z1};
-            if (prepare_move(*this, *ctx.terrain, ctx.sim->occupancy(),
-                             ctx.sim->move_bounds(army()), place, 1, &skirt, {true, ctx.sim})) {
-                goal = place;
-            }
+            goal = place_beside(*this, *go_to, 1, ctx);
+            reserve_for_order(cmd.command_id, goal, ctx.sim);
         }
         set_task_goal(goal, ctx);
         stage_orders();
@@ -5283,10 +5294,11 @@ OrderStep Unit::order_sacrifice(UnitCommand& cmd, SimContext& ctx) {
         if (work_gap(*this, target->position(), footprint_extent(*target)) > max_build_distance_) {
             return give_up();
         }
-        if (target->is_enhancing() &&
-            (target->is_paused() || std::max(target->economy().mass_requested(),
-                                             target->economy().energy_requested()) <= 0.0)) {
-            return give_up();
+        if (target->is_enhancing()) {
+            const EconValue& asked = target->economy_ro().consumption_request.requested;
+            if (target->is_paused() || std::max(asked.mass, asked.energy) <= 0.0f) {
+                return give_up();
+            }
         }
         cmd.started = true;
         cmd.sacrifice_wait = 9;
@@ -5499,13 +5511,14 @@ OrderStep Unit::order_ferry(UnitCommand& cmd, SimContext& ctx) {
 OrderStep Unit::order_wait_for_ferry(UnitCommand& cmd, SimContext& ctx) {
     auto& registry = ctx.registry;
     auto* L = ctx.L;
-    // Waiting for a ferry (Moho's CUnitWaitForFerryTask): walk to the
-    // beacon and wait there. A ferry with room takes the unit
+    // Waiting for a ferry (Moho's CUnitWaitForFerryTask): walk to a place
+    // beside the beacon and wait there. A ferry with room takes the unit
     // (assigned_id), and it boards as for a load order.
     const Entity* beacon = registry.find(cmd.target_id);
     if (!beacon || beacon->destroyed()) {
         set_unit_state(UnitState::WaitForFerry, false);
         release_navigator(); // its walk to the beacon ends too
+        free_order_reservation(ctx.sim);
         command_queue_.pop_front();
         return OrderStep::Next;
     }
@@ -5541,23 +5554,27 @@ OrderStep Unit::order_wait_for_ferry(UnitCommand& cmd, SimContext& ctx) {
             return OrderStep::Hold;
         }
     }
-    constexpr f32 wait_range = 4.0f;
-    const f32 bdx = beacon->position().x - position().x;
-    const f32 bdz = beacon->position().z - position().z;
-    if (has_unit_state(UnitState::WaitForFerry) ||
-        bdx * bdx + bdz * bdz <= wait_range * wait_range) {
-        release_navigator();
-        set_unit_state(UnitState::WaitForFerry, true);
-        return OrderStep::Hold;
-    }
-    if (!navigator_.is_moving() && !navigator_.ended()) {
-        set_path_goal(beacon->position(), ctx);
+    if (!cmd.goal_prepared) {
+        // CUnitWaitForFerryTask's Preparing
+        set_unit_state(UnitState::WaitForFerry, false);
+        cmd.goal_prepared = true;
+        cmd.prepared_goal = beacon->position();
+        if (ctx.sim && ctx.terrain && beacon->is_unit()) {
+            cmd.prepared_goal = place_beside(*this, static_cast<const Unit&>(*beacon), 0, ctx);
+            reserve_for_order(cmd.command_id, cmd.prepared_goal, ctx.sim);
+        }
+        set_task_goal(cmd.prepared_goal, ctx);
         stage_orders();
     }
-    if (!nav_update() && effective_speed() > 0 && navigator_.status() == Navigator::Status::Idle) {
-        // As near as it gets.
+    if (!has_unit_state(UnitState::WaitForFerry)) {
+        approach_update(ctx);
+        if (navigator_.busy()) {
+            return OrderStep::Hold;
+        }
+        free_order_reservation(ctx.sim);
         set_unit_state(UnitState::WaitForFerry, true);
     }
+    release_navigator();
     return OrderStep::Hold;
 }
 
