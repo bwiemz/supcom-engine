@@ -1230,6 +1230,45 @@ TEST_CASE("A command mode's patrol carries a formation, facing the unit under th
     CHECK(given[1].command.formation.empty());
 }
 
+TEST_CASE("A command mode's patrol goes to the point clicked, on a unit or not, and tells of "
+          "both its orders",
+          "[order_edit][input][formation][patrol]") {
+    for (const osc::f32 z : {60.0f, 90.0f}) {
+        CAPTURE(z);
+        GroupWorld w;
+        std::vector<osc::renderer::IssuedCommand> heard;
+        osc::renderer::CommandModeHooks hooks;
+        hooks.formation_scripts = [](bool) { return std::vector<std::string>{"AttackFormation"}; };
+        hooks.issued = [&](const osc::renderer::IssuedCommand& c) { heard.push_back(c); };
+        w.input.set_command_mode_hooks(hooks);
+        const auto issued = w.click("RULEUCC_Patrol", 60, z);
+        REQUIRE(issued);
+        const auto given = w.given();
+        REQUIRE(given.size() == 2);
+        for (const auto& order : given) {
+            CHECK(order.unit_ids == w.both());
+            CHECK(order.command.type == CommandType::Patrol);
+            CHECK_FALSE(order.command.target_id);
+        }
+        CHECK(given[0].command.target_pos.x == 12.0f);
+        CHECK(given[1].command.target_pos.x == 60.0f);
+        CHECK(given[1].command.target_pos.z == z);
+
+        REQUIRE(heard.size() == 1);
+        CHECK(heard[0].type == "Patrol");
+        CHECK(heard[0].position.x == 12.0f);
+        CHECK_FALSE(heard[0].target_id);
+        CHECK(heard[0].clear);
+        CHECK(heard[0].units == w.both());
+        CHECK(issued->type == "Patrol");
+        CHECK(issued->position.x == 60.0f);
+        CHECK(issued->position.z == z);
+        CHECK_FALSE(issued->target_id);
+        CHECK_FALSE(issued->clear);
+        CHECK(issued->units == w.both());
+    }
+}
+
 TEST_CASE("A command mode's guard on the ground sends the mobile units, in a formation",
           "[order_edit][input][formation][guard]") {
     GroupWorld w;

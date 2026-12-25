@@ -1571,6 +1571,7 @@ std::optional<IssuedCommand> InputHandler::click_in_command_mode(sim::SimState& 
     out.clear = !shift;
     sim::UnitCommand cmd;
     std::vector<sim::EntityId> ids;
+    sim::EntityId formation_at;
 
     auto live_selected = [&](auto keep) {
         for (sim::EntityId uid : selected_) {
@@ -1634,10 +1635,14 @@ std::optional<IssuedCommand> InputHandler::click_in_command_mode(sim::SimState& 
         }
         cmd.type = spec->type;
         out.type = spec->fa_type;
-        // A ferry is a ground order, whatever is under the click (Moho's
-        // IssueFerryOrderForDrag)
+        // A ferry and a patrol are ground orders, whatever is under the click (Moho's
+        // IssueFerryOrderForDrag, IssuePatrolOrderForDrag)
         const bool ferry = spec->type == sim::CommandType::Ferry;
         cmd.target_id = ferry ? sim::EntityId() : target_under(sim, wx, wz, spec->type);
+        if (spec->type == sim::CommandType::Patrol) {
+            formation_at = cmd.target_id;
+            cmd.target_id = {};
+        }
         if (spec->targets_unit && !cmd.target_id) {
             return std::nullopt;
         }
@@ -1689,9 +1694,8 @@ std::optional<IssuedCommand> InputHandler::click_in_command_mode(sim::SimState& 
         }) > 1;
     std::optional<FormationDrag> formation;
     if (moves || attacks || needs_formation) {
-        const sim::Entity* hovered = cmd.type == sim::CommandType::Patrol && cmd.target_id
-                                         ? sim.entity_registry().find(cmd.target_id)
-                                         : nullptr;
+        const sim::Entity* hovered =
+            formation_at ? sim.entity_registry().find(formation_at) : nullptr;
         formation =
             choose_formation(sim, hovered ? view_.position(*hovered) : cmd.target_pos, shift);
     }
@@ -1779,6 +1783,7 @@ std::optional<IssuedCommand> InputHandler::click_in_command_mode(sim::SimState& 
             queue_end = last;
         }
     }
+    std::optional<IssuedCommand> start;
     if (cmd.type == sim::CommandType::Patrol && !patrolling) {
         // An order with no place (a factory's build) leaves the group's mean,
         // as Moho keeps it for a zero anchor
@@ -1796,6 +1801,10 @@ std::optional<IssuedCommand> InputHandler::click_in_command_mode(sim::SimState& 
         anchor.target_pos = {ax, surface_y(ax, az), az};
         sim.route_player_command(ids, anchor, !shift);
         sim.route_player_command(ids, cmd, false);
+        start = out;
+        start->position = anchor.target_pos;
+        start->units = ids;
+        out.clear = false;
     } else if (!ids.empty()) {
         sim.route_player_command(ids, cmd, !shift);
     }
@@ -1808,6 +1817,9 @@ std::optional<IssuedCommand> InputHandler::click_in_command_mode(sim::SimState& 
         sim.route_player_command(attack_movers, move, !shift);
     }
     sim.set_human_input_active(false);
+    if (start && mode_hooks_.issued) {
+        mode_hooks_.issued(*start);
+    }
     out.units = std::move(ids);
     out.units.insert(out.units.end(), attack_movers.begin(), attack_movers.end());
     std::sort(out.units.begin(), out.units.end());
