@@ -5625,7 +5625,8 @@ void Unit::take_off(SimContext& ctx) {
 }
 
 bool Unit::circles_its_work() const {
-    return circles(*this) && (is_building() || is_repairing() || is_reclaiming() || is_capturing());
+    return circles(*this) && (is_building() || is_repairing() || is_reclaiming() ||
+                              is_capturing() || silo_assist_id_);
 }
 
 bool Unit::tick_work_circling(f64 dt, SimContext& ctx, bool flown) {
@@ -5643,9 +5644,10 @@ bool Unit::tick_work_circling(f64 dt, SimContext& ctx, bool flown) {
     const bool flying_combat = air_flight_ && air_flight_->air_combat.flying;
     CircleAround around;
     around.center = flying_combat ? air_flight_->air_combat.circle_anchor : pending_position();
-    if (is_building() || is_repairing()) {
-        const Entity* focus =
-            ctx.registry.find(is_building() ? build_target_id_ : repair_target_id_);
+    if (is_building() || is_repairing() || silo_assist_id_) {
+        const Entity* focus = ctx.registry.find(is_building()    ? build_target_id_
+                                                : is_repairing() ? repair_target_id_
+                                                                 : silo_assist_id_);
         if (focus && !focus->destroyed()) around.center = focus->position();
     }
     around.move_goal = flying_combat ? air_flight_->air_combat.circle_anchor : pending_position();
