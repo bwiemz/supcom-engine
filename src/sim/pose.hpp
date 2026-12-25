@@ -227,13 +227,13 @@ struct PoseLocals {
         // manipulators all rest keeps the (cheaper) bind pose.
         if (!valid(bone) || (q.x == 0 && q.y == 0 && q.z == 0 && q.w == 1)) return;
         auto& b = local[static_cast<size_t>(bone)];
-        b.rotation = quat_multiply(b.rotation, q);
+        b.rotation = quat_multiply_moho(b.rotation, q);
         changed = true;
     }
     void slide(i32 bone, const Vector3& offset) {
         if (!valid(bone) || (offset.x == 0 && offset.y == 0 && offset.z == 0)) return;
         auto& b = local[static_cast<size_t>(bone)];
-        const Vector3 d = quat_rotate(b.rotation, offset);
+        const Vector3 d = mult_quad_vec(b.rotation, offset);
         b.position = {b.position.x + d.x, b.position.y + d.y, b.position.z + d.z};
         changed = true;
     }

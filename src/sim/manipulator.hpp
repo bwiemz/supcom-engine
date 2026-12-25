@@ -167,7 +167,7 @@ public:
     const SCAData* sca_data() const { return sca_data_; }
 
     /// Per-bone enable/disable (for weapon firing bone animation control).
-    void set_bone_enabled(i32 scm_idx, bool enabled);
+    void set_bone_enabled(i32 scm_idx, bool enabled, bool with_descendants);
     bool is_bone_enabled(i32 scm_idx) const;
 
     /// Set cross-fade blend duration for animation transitions.
@@ -260,7 +260,7 @@ public:
     /// speeds in degrees per second, as SetFiringArc takes them.
     void set_firing_arc(f32 yaw_min, f32 yaw_max, f32 yaw_speed,
                         f32 pitch_min, f32 pitch_max, f32 pitch_speed);
-    /// Snap to a heading and pitch (radians), within the arc.
+    /// Snap to a heading and pitch (radians), inside the arc or not.
     void set_heading_pitch(f32 h, f32 p);
     f32 heading() const { return heading_; } // radians
     f32 pitch() const { return pitch_; }     // radians
