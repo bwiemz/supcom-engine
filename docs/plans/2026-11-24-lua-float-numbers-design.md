@@ -147,5 +147,6 @@ Found on the way, each its own change:
   Moho (`luaH_mainposition`, FR `lua/LuaObjectStringsTables.inl`) and the double's words in the
   engine, so `pairs` visits such keys in another order (probe: retail
   `1,2,3,-1,10000000000,1.5,2.5,-0.25,100000,0.5`, the engine
-  `1,2,3,-1,1.5,-0.25,2.5,10000000000,100000,0.5`).
+  `1,2,3,-1,1.5,-0.25,2.5,10000000000,100000,0.5`). *Done (2026-12-28): the float's bits; a Lua heap
+  saved under the old hash is refused.*
 - **Bindings that compute in double** what Moho computes in float: each binding, with its system.

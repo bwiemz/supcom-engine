@@ -54,7 +54,7 @@
 namespace {
 
 constexpr char kMagic[8] = {'O', 'S', 'C', 'L', 'U', 'A', '5', '0'};
-constexpr std::uint32_t kVersion = 2;
+constexpr std::uint32_t kVersion = 3;
 
 // What an object is, in the stream.
 enum Kind : std::uint8_t {
@@ -253,7 +253,7 @@ class Persister {
     }
 
     // Gather any reachable tables with Table::array_n >= 0 and project them
-    // into registry[2] (ARRAYSIZE_REF) on wire version 2 without mutating L_.
+    // into registry[2] (ARRAYSIZE_REF) without mutating L_.
     reg_tbl_ = hvalue(registry(L_));
     for (GCObject *o : objs_) {
       if (o->gch.tt == LUA_TTABLE && arraycount(gcotoh(o)) >= 0) {
