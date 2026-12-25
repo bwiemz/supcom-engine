@@ -2119,3 +2119,46 @@ TEST_CASE("A repairer without an arm hears OnPrepareArmToBuild once an order, ho
     s.w.sim.tick();
     CHECK(s.w.log() == name + " stop," + name + " arm," + name + " start Repair");
 }
+
+TEST_CASE("A repairer that must face a unit under construction looks first at the factory building "
+          "it, then at the unit",
+          "[build][assist][repair][face]") {
+    const bool factory = GENERATE(true, false);
+    CAPTURE(factory);
+    Repairing r(true);
+    r.eng->push_command(order(CommandType::Stop, *r.w.site, 2), true);
+    r.w.sim.tick();
+    r.w.log();
+    auto owned = std::make_unique<Unit>();
+    Unit* creator = owned.get();
+    if (factory) {
+        creator->add_category("FACTORY");
+    }
+    r.eng->set_need_to_face_target_to_build(true);
+    r.eng->set_orientation(osc::sim::euler_to_quat(0.0f, 0.0f, 0.0f));
+    SECTION("the factory the other way") {
+        creator->set_position({12.0f, 0.0f, 20.0f});
+        r.w.sim.entity_registry().register_entity(std::move(owned));
+        r.w.site->set_creator_id(creator->entity_id());
+        r.eng->push_command(order(CommandType::Repair, *r.w.site, 3), true);
+        r.w.sim.tick();
+        CHECK(r.eng->attack_facing().x == (factory ? -1.0f : 1.0f));
+        r.w.sim.tick();
+        CHECK(r.eng->attack_facing().x == 1.0f);
+        tick_until([&] { r.w.sim.tick(); }, "it faces the unit and starts", 60,
+                   [&] { return r.works(); });
+        CHECK(osc::sim::quat_yaw(r.eng->orientation()) > 1.2f);
+    }
+    SECTION("the factory ahead of it: it need not turn to the unit") {
+        creator->set_position({16.0f, 0.0f, 24.0f});
+        r.w.sim.entity_registry().register_entity(std::move(owned));
+        r.w.site->set_creator_id(creator->entity_id());
+        r.eng->set_builder_on_target(false);
+        r.eng->push_command(order(CommandType::Repair, *r.w.site, 3), true);
+        r.w.sim.tick();
+        REQUIRE_FALSE(r.works());
+        CHECK(r.eng->attack_facing().x == (factory ? 0.0f : 1.0f));
+        r.w.sim.tick();
+        CHECK(r.works() == factory);
+    }
+}

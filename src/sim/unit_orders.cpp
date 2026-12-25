@@ -2985,7 +2985,8 @@ OrderStep Unit::order_repair_construction(UnitCommand& cmd, f64 dt, SimContext& 
         }
         const BuildEconomy costs = blueprint_build_economy(ctx.L, target.unit_id());
         if (costs.time <= 0) return done();
-        const Vector3 at = target.position();
+        // CUnitRepairTask's Waiting leaves its first look at the target's factory
+        const Vector3 at = (arrives ? *building_factory(target, registry) : target).position();
         aim_at_repair(target, arrives, ctx.L);
         if (order_step_ended()) {
             return OrderStep::Gone;
@@ -2993,7 +2994,11 @@ OrderStep Unit::order_repair_construction(UnitCommand& cmd, f64 dt, SimContext& 
         if (!still_heads(cmd, order_id)) {
             return OrderStep::Next;
         }
-        if (turns_to_face(at) || awaits_arm() || waits_out_task(cmd) || waits_paused(cmd)) {
+        if (!cmd.faced && turns_to_face(at)) {
+            return OrderStep::Hold;
+        }
+        cmd.faced = true;
+        if (awaits_arm() || waits_out_task(cmd) || waits_paused(cmd)) {
             return OrderStep::Hold;
         }
         build_target_id_ = tid;
