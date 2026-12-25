@@ -54,7 +54,7 @@ public:
         draw_hook_ = hook;
         draw_hook_ctx_ = ctx;
     }
-    /// The Lua state drawing now (Random, math.random), so a trace can say
+    /// The Lua state drawing now (Random), so a trace can say
     /// which script drew; null for the engine's own draws.
     void set_caller(void* lua_state) { caller_ = lua_state; }
     void* caller() const { return caller_; }

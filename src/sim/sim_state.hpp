@@ -1028,8 +1028,8 @@ public:
         sim_random_.set_mt19937(on);
         sim_random_.seed(seed_);
     }
-    /// The session's one random stream: weapons, scripts' Random and
-    /// math.random. Deterministic from the seed and the calls made on it.
+    /// The session's one random stream: weapons, scripts' Random.
+    /// Deterministic from the seed and the calls made on it.
     SimRandom& random() { return sim_random_; }
     const SimRandom& random() const { return sim_random_; }
     u32 sim_rand() { return sim_random_.next_u32(); }

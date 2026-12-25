@@ -23,6 +23,7 @@ extern "C" {
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <memory>
 #include <string>
@@ -2454,4 +2455,46 @@ TEST_CASE("A paused builder, or a paused helper of a silo, keeps its work progre
         s.w.sim.tick();
         CHECK(s.eng->work_progress() == (faf ? 1.0f : before));
     }
+}
+
+TEST_CASE(
+    "A build steps by Moho's arithmetic: one over the time it takes, times the grant, times a "
+    "tenth",
+    "[build][assist]") {
+    struct Row {
+        int build_time;
+        osc::f32 build_rate;
+        osc::f32 grant;
+        osc::u32 step;
+        int ticks;
+    };
+    const auto row =
+        GENERATE(Row{100, 13.0f, 1.0f, 0x3C54FDF5u, 70}, Row{130, 30.0f, 1.0f, 0x3CBD0BD0u, 40},
+                 Row{130, 60.0f, 0.5f, 0x3CBD0BD0u, 40}, Row{170, 50.0f, 0.6f, 0x3C909090u, 52});
+    CAPTURE(row.build_time, row.build_rate, row.grant);
+    AssistSim w;
+    run(w.L, "__blueprints.site.Economy.BuildTime = " + std::to_string(row.build_time));
+    Unit* eng = w.engineer("eng", 16.0f);
+    eng->set_build_rate(row.build_rate);
+    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
+    tick_until([&] { w.sim.tick(); }, "the build starts", 10, [&] { return eng->is_building(); });
+
+    const auto step = [&] {
+        return eng->progress_build(SimState::SECONDS_PER_TICK, w.sim.entity_registry(), w.L,
+                                   nullptr, row.grant);
+    };
+    w.site->set_fraction_complete(0.0f);
+    w.site->set_health(0.0f);
+    REQUIRE(step());
+    CHECK(std::bit_cast<osc::u32>(w.site->fraction_complete()) == row.step);
+    CHECK(w.site->health() == 100.0f * std::bit_cast<osc::f32>(row.step));
+
+    w.site->set_fraction_complete(0.1f);
+    w.site->set_health(10.0f);
+    int ticks = 1;
+    while (step() && ticks < 1000) {
+        ++ticks;
+    }
+    CHECK(ticks == row.ticks);
+    CHECK_FALSE(w.site->is_being_built());
 }

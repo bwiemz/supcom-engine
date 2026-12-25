@@ -158,6 +158,7 @@ private:
     std::vector<int> ai_army_indices_;
     std::vector<ArmySlotConfig> army_slot_configs_;
     std::set<std::string> civilian_armies_;
+    std::set<i32> marker_armies_;
     GameOptionsConfig game_options_;
     std::string ai_personality_ = "adaptive";
     double cheat_mult_ = 2.0;

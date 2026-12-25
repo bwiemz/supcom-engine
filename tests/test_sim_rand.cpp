@@ -2,6 +2,7 @@
 // client producing the same random stream from the same seed.
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "sim/sim_random.hpp"
 
@@ -193,7 +194,7 @@ struct SimLua {
         osc::lua::register_sim_bindings(lua, sim);
         sim.set_seed(seed);
     }
-    double number(const char* code) {
+    double number(const std::string& code) {
         auto r = lua.do_string(code);
         INFO((r.ok() ? std::string() : r.error().message));
         REQUIRE(r.ok());
@@ -230,25 +231,90 @@ TEST_CASE("Sim scripts' Random draws from the session's seeded stream", "[simran
     CHECK(a.number("return Random(4, 4)") == 4);
 }
 
-TEST_CASE("Sim math.random is the session's stream; the UI's is its own", "[simrand][lua]") {
-    SimLua sim(11);
-    SimRandom expect(11);
-    CHECK(sim.number("return math.random()") ==
-          static_cast<double>(static_cast<float>(expect.next_double())));
-    CHECK(sim.number("return math.random(10)") == static_cast<double>(expect.next_int(1, 10)));
-    CHECK(sim.number("return math.random(20, 30)") == static_cast<double>(expect.next_int(20, 30)));
-
-    // math.randomseed reseeds it, as a script may to replay a sequence.
-    sim.number("math.randomseed(123) return 0");
-    SimRandom reseeded(123);
-    CHECK(sim.number("return math.random()") ==
-          static_cast<double>(static_cast<float>(reseeded.next_double())));
+TEST_CASE("Sim math.random and math.randomseed leave the session's stream alone",
+          "[simrand][lua]") {
+    const bool mt = GENERATE(false, true);
+    CAPTURE(mt);
+    SimLua s(11);
+    s.sim.set_moho_random(mt);
+    SimLua plain(11);
+    plain.sim.set_moho_random(mt);
+    const osc::u64 state = s.sim.random().state();
+    const osc::u64 rng = s.sim.checksum_parts().rng;
+    s.number("math.randomseed(123) return 0");
+    s.number("return math.random()");
+    s.number("return math.random(10)");
+    s.number("return math.random(20, 30)");
+    CHECK(s.sim.random().state() == state);
+    CHECK(s.sim.random().words_drawn() == 0);
+    CHECK(s.sim.checksum_parts().rng == rng);
+    for (int i = 0; i < 5; ++i) {
+        CHECK(s.number("return Random()") == plain.number("return Random()"));
+    }
 
     // The UI state's math.random never moves the sim's stream.
-    const osc::u64 before = sim.sim.random().state();
+    const osc::u64 before = s.sim.random().state();
     osc::lua::LuaState ui;
     REQUIRE(ui.do_string("local x = math.random() local y = math.random(5)").ok());
-    CHECK(sim.sim.random().state() == before);
+    CHECK(s.sim.random().state() == before);
+}
+
+TEST_CASE("Sim math.random is a SimRandom of its own, seeded 1 until math.randomseed",
+          "[simrand][lua]") {
+    SimLua s(11);
+    SimRandom expect(1);
+    CHECK(s.number("return math.random()") == expect.range(0.0f, 1.0f));
+    CHECK(s.number("return math.random(10)") == static_cast<double>(expect.next_int(1, 10)));
+    CHECK(s.number("return math.random(20, 30)") == static_cast<double>(expect.next_int(20, 30)));
+    CHECK(s.number("return math.random(-2147483648, 1073741824)") ==
+          static_cast<double>(static_cast<float>(expect.next_int(INT32_MIN, 1073741824))));
+    s.number("math.randomseed(9.9) return 0");
+    SimRandom nine(9);
+    CHECK(s.number("return math.random()") == nine.range(0.0f, 1.0f));
+    CHECK(s.number("return math.random(1000)") == static_cast<double>(nine.next_int(1, 1000)));
+    s.number("math.randomseed(-9.9) return 0");
+    SimRandom minus_nine(static_cast<osc::u64>(osc::i64{-9}));
+    CHECK(s.number("return math.random()") == minus_nine.range(0.0f, 1.0f));
+    const double zero = s.number("math.randomseed(0) return math.random()");
+    CHECK(zero == SimRandom(0).range(0.0f, 1.0f));
+    CHECK(zero == s.number("math.randomseed(0/0) return math.random()"));
+    CHECK(zero == s.number("math.randomseed(1e30) return math.random()"));
+}
+
+TEST_CASE("Sim math.random repeats after math.randomseed, each sim's state on its own",
+          "[simrand][lua]") {
+    SimLua a(11);
+    SimLua b(11);
+    const char* three = "return math.random(1000) * 1000000 + math.random(1000) * 1000 "
+                        "+ math.random(1000)";
+    a.number("math.randomseed(77) return 0");
+    const double first = a.number(three);
+    CHECK(a.number(three) != first);
+    a.number("math.randomseed(77) return 0");
+    CHECK(b.number("return math.random()") == SimRandom(1).range(0.0f, 1.0f));
+    CHECK(a.number(three) == first);
+    a.number("math.randomseed(77) return 0");
+    CHECK(a.number("local three = function() " + std::string(three) +
+                   " end return coroutine.wrap(three)()") == first);
+}
+
+TEST_CASE("Sim math.random refuses what Lua 5.0's does, in its words, drawing nothing",
+          "[simrand][lua]") {
+    SimLua s(11);
+    const auto error = [&s](const std::string& call) {
+        const auto r = s.lua.do_string("local ok, why = pcall(function() " + call +
+                                       " end) assert(not ok) return why");
+        REQUIRE(r.ok());
+        std::string why = lua_tostring(s.lua.raw(), -1);
+        lua_pop(s.lua.raw(), 1);
+        return why;
+    };
+    CHECK(error("math.random(0)").find("interval is empty") != std::string::npos);
+    CHECK(error("math.random(3, 2)").find("interval is empty") != std::string::npos);
+    CHECK(error("math.random(1, 2, 3)").find("wrong number of arguments") != std::string::npos);
+    CHECK(error("math.random('x')").find("number expected") != std::string::npos);
+    CHECK(error("math.randomseed()").find("number expected") != std::string::npos);
+    CHECK(s.number("return math.random()") == SimRandom(1).range(0.0f, 1.0f));
 }
 
 TEST_CASE("With Moho's random stream sim scripts' Random draws as Moho's does", "[simrand][lua]") {
@@ -260,9 +326,95 @@ TEST_CASE("With Moho's random stream sim scripts' Random draws as Moho's does", 
     CHECK(s.number("return Random(10, 20)") ==
           static_cast<double>(10 + ((osc::u64{11} * ref()) >> 32)));
     s.number("math.randomseed(9) return 0");
-    auto reseeded = reference_mt(9);
-    CHECK(s.number("return math.random(100)") ==
-          static_cast<double>(1 + ((osc::u64{100} * reseeded()) >> 32)));
+    CHECK(s.number("return Random(100)") ==
+          static_cast<double>(1 + ((osc::u64{100} * ref()) >> 32)));
+}
+
+namespace {
+
+/// Moho's Random(min, max) of a word: every step wraps as u32, the result read back signed.
+double moho_random(osc::i32 min, osc::i32 max, osc::u32 word) {
+    const osc::u32 span = static_cast<osc::u32>(max) + 1u - static_cast<osc::u32>(min);
+    const auto offset = static_cast<osc::u32>((osc::u64{span} * word) >> 32);
+    return static_cast<float>(static_cast<osc::i32>(static_cast<osc::u32>(min) + offset));
+}
+
+} // namespace
+
+TEST_CASE("Random takes its bounds as Moho's does, out of order too, a word each time",
+          "[simrand][lua]") {
+    const bool mt = GENERATE(true, false);
+    CAPTURE(mt);
+    SimLua s(42);
+    s.sim.set_moho_random(mt);
+    SimRandom expect(42);
+    expect.set_mt19937(mt);
+    expect.seed(42);
+    struct Call {
+        const char* code;
+        osc::i32 min;
+        osc::i32 max;
+    };
+    for (const Call& call : {Call{"Random(1, 0)", 1, 0}, Call{"Random(5, 3)", 5, 3},
+                             Call{"Random(0)", 1, 0}, Call{"Random(-1)", 1, -1},
+                             Call{"Random(3, -3.9)", 3, -3}, Call{"Random(0/0)", 1, INT32_MIN}}) {
+        CAPTURE(call.code);
+        CHECK(s.number(std::string("return ") + call.code) ==
+              moho_random(call.min, call.max, expect.next_u32()));
+        CHECK(s.sim.random().digest() == expect.digest());
+    }
+    for (const Call& call : {Call{"Random(6)", 1, 6}, Call{"Random(1, 1)", 1, 1},
+                             Call{"Random(-3.9, 7.9)", -3, 7}, Call{"Random(10, 20)", 10, 20}}) {
+        CAPTURE(call.code);
+        CHECK(s.number(std::string("return ") + call.code) ==
+              static_cast<double>(expect.next_int(call.min, call.max)));
+        CHECK(s.sim.random().digest() == expect.digest());
+    }
+}
+
+TEST_CASE("Random refuses a third argument and what is no number, and draws nothing then",
+          "[simrand][lua]") {
+    SimLua s(42);
+    s.sim.set_moho_random(true);
+    const auto error = [&s](const std::string& call) {
+        const auto r = s.lua.do_string("local ok, why = pcall(function() return " + call +
+                                       " end) return not ok and why or 'no error'");
+        REQUIRE(r.ok());
+        std::string why = lua_tostring(s.lua.raw(), -1);
+        lua_pop(s.lua.raw(), 1);
+        return why;
+    };
+    CHECK(error("Random(1, 2, 3)")
+              .find("Random([[min,] max])\n  expected between 0 and 2 args, but got 3") !=
+          std::string::npos);
+    CHECK(error("Random('6')").find("attempt to use as integer a string value") !=
+          std::string::npos);
+    CHECK(error("Random(nil)").find("attempt to use as integer a nil value") != std::string::npos);
+    CHECK(error("Random(1, {})").find("attempt to use as integer a table value") !=
+          std::string::npos);
+    CHECK(s.sim.random().words_drawn() == 0);
+    CHECK(error("Random(1, 2)") == "no error");
+    CHECK(s.sim.random().words_drawn() == 1);
+}
+
+TEST_CASE("The sim's GetGameTimeSeconds is the tick as a float times a float's 0.1",
+          "[lua][time]") {
+    SimLua s(1);
+    s.sim.set_victory_condition("sandbox");
+    struct Row {
+        osc::u32 tick;
+        osc::u32 seconds;
+    };
+    for (const Row& row :
+         {Row{0, 0x00000000u}, Row{1, 0x3DCCCCCDu}, Row{9, 0x3F666667u}, Row{10, 0x3F800000u},
+          Row{13, 0x3FA66667u}, Row{25, 0x40200000u}, Row{26, 0x40266667u}}) {
+        CAPTURE(row.tick);
+        while (s.sim.tick_count() < row.tick) {
+            s.sim.tick();
+        }
+        const auto seconds = static_cast<float>(s.number("return GetGameTimeSeconds()"));
+        CHECK(std::bit_cast<osc::u32>(seconds) == row.seconds);
+    }
 }
 
 TEST_CASE("Moho's random stream is in the sync checksum's rng part", "[simrand][checksum]") {
@@ -280,8 +432,8 @@ TEST_CASE("Moho's random stream is in the sync checksum's rng part", "[simrand][
     }
 }
 
-TEST_CASE("Each army made takes its start from two words of Moho's stream, and GenerateArmyStart "
-          "two more",
+TEST_CASE("GenerateArmyStart takes an army's start from two words of Moho's stream, and "
+          "InternalCreateArmy its new army's from two more",
           "[simrand][lua]") {
     SimLua s(42);
     s.sim.set_moho_random(true);
@@ -291,16 +443,22 @@ TEST_CASE("Each army made takes its start from two words of Moho's stream, and G
     s.sim.add_army("ARMY_1", "ARMY_1");
     s.sim.add_army("ARMY_2", "ARMY_2");
     const auto bits = [](float v) { return std::bit_cast<osc::u32>(v); };
+    CHECK(s.sim.random().words_drawn() == 0);
+    s.number("GenerateArmyStart(1) return 0");
+    s.number("GenerateArmyStart(2) return 0");
     CHECK(s.sim.random().words_drawn() == 4);
     CHECK(bits(s.sim.get_army(0)->start_position().x) == 0x42cc9c93u);
     CHECK(bits(s.sim.get_army(0)->start_position().z) == 0x433cbb65u);
     CHECK(bits(s.sim.get_army(1)->start_position().x) == 0x435c4e68u);
     CHECK(bits(s.sim.get_army(1)->start_position().z) == 0x427cab76u);
 
-    s.number("GenerateArmyStart(1) return 0");
+    s.number("InternalCreateArmy('ARMY_3') return 0");
     CHECK(s.sim.random().words_drawn() == 6);
-    CHECK(bits(s.sim.get_army(0)->start_position().x) == 0x432f8329u);
-    CHECK(bits(s.sim.get_army(0)->start_position().z) == 0x433947ddu);
+    REQUIRE(s.sim.get_army(2) != nullptr);
+    CHECK(bits(s.sim.get_army(2)->start_position().x) == 0x432f8329u);
+    CHECK(bits(s.sim.get_army(2)->start_position().z) == 0x433947ddu);
+    s.number("InternalCreateArmy('ARMY_3') return 0");
+    CHECK(s.sim.random().words_drawn() == 6);
 }
 
 TEST_CASE("SimRandom::digest includes Gaussian spare presence and exact value bits",
