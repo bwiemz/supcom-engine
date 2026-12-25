@@ -100,6 +100,9 @@ public:
 
     /// Internal helpers for `navigate_units_parallel()` (strictly single-unit state).
     bool moho_pending() const { return moho_pending_; }
+    /// CAiNavigatorLand's AINAVSTATUS_Thinking, with Moho pathing: from a new goal to its first
+    /// waypoint, not while it searches again on the way.
+    bool moho_thinking() const { return moho_pending_ || (moho_active_ && !moho_steering_); }
     /// Whether `pos` differs from where the unit was at its last navigate (NavUnit::moved).
     bool moved_since_navigate(const Vector3& pos) const {
         return pos.x != last_pos_.x || pos.y != last_pos_.y || pos.z != last_pos_.z;

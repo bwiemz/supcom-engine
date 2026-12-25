@@ -10,6 +10,7 @@
 #include "lua/moho_bindings.hpp"
 #include "lua/sim_bindings.hpp"
 #include "map/heightmap.hpp"
+#include "map/pathfinder.hpp"
 #include "map/terrain.hpp"
 #include "sim/bone_data.hpp"
 #include "sim/prop.hpp"
@@ -870,4 +871,102 @@ TEST_CASE("A land unit walking on a Transport order, or to a ferry beacon, heads
     }
     CHECK(b.navigator().goal().x == (dragged ? 40.5f : was.x));
     CHECK(b.navigator().goal().z == (dragged ? 110.5f : was.z));
+}
+
+namespace {
+
+void put_ward(Unit& ward, f32 z) {
+    ward.set_position({90.5f, 10.0f, z});
+    ward.place_now();
+}
+
+} // namespace
+
+TEST_CASE("An engineer following its ward asks its navigator again in the tick it searches its way "
+          "on",
+          "[order-switch][guard]") {
+    const bool moved = GENERATE(true, false);
+    CAPTURE(moved);
+    const auto waits_for_path = [](const Unit& u) {
+        return u.navigator().status() == osc::sim::Navigator::Status::WaitingForPath;
+    };
+    const auto start = [](World& w) {
+        Unit& b = *w.make("helper", 20.5f, 60.5f);
+        Unit& ward = *w.make("helper", 90.5f, 60.5f);
+        w.issue(b, CommandType::Guard, 90.5f, 60.5f, true, ward.entity_id());
+        REQUIRE(w.cruise(b) > 0.19f);
+        const f32 x = std::round(b.position().x) + 6.0f;
+        for (const f32 z : {56.0f, 58.0f, 60.0f, 62.0f, 64.0f}) {
+            w.make("pgen", x, z);
+        }
+        return std::pair<Unit*, Unit*>{&b, &ward};
+    };
+    int ticks = 0;
+    {
+        World w;
+        const Unit& b = *start(w).first;
+        ticks = osc::test::tick_until([&] { w.sim.tick(); }, "its navigator searches again", 60,
+                                      [&] { return waits_for_path(b); });
+    }
+    World w;
+    const auto [b, ward] = start(w);
+    for (int t = 1; t < ticks; ++t) {
+        w.sim.tick();
+    }
+    REQUIRE_FALSE(waits_for_path(*b));
+    const f32 was = b->navigator().goal().z;
+    if (moved) {
+        put_ward(*ward, 100.5f);
+    }
+    w.sim.tick();
+    REQUIRE(waits_for_path(*b));
+    CHECK((b->navigator().goal().z > 90.0f) == moved);
+    CHECK((b->navigator().goal().z == was) != moved);
+}
+
+TEST_CASE("An engineer following its ward asks its navigator again from the tick it takes the "
+          "first goal up, not while it thinks over one given again where the engineer stands",
+          "[order-switch][guard]") {
+    World w;
+    Unit& b = *w.make("helper", 20.5f, 60.5f);
+    Unit& ward = *w.make("helper", 90.5f, 60.5f);
+    w.issue(b, CommandType::Guard, 90.5f, 60.5f, true, ward.entity_id());
+    w.sim.tick();
+    REQUIRE(b.navigator().busy());
+    put_ward(ward, 80.5f);
+    w.sim.tick();
+    const f32 second = b.navigator().goal().z;
+    CHECK(std::abs(second - 80.5f) < 4.0f);
+    put_ward(ward, 100.5f);
+    w.sim.tick();
+    CHECK(b.navigator().goal().z == second);
+    osc::test::tick_until([&] { w.sim.tick(); }, "it asks for the ward's last place", 10,
+                          [&] { return b.navigator().goal().z > 90.0f; });
+}
+
+TEST_CASE("With grid pathing an engineer following its ward asks again as it moves, not while it "
+          "waits for a path",
+          "[order-switch][guard]") {
+    const bool waits = GENERATE(false, true);
+    CAPTURE(waits);
+    World w;
+    w.sim.set_moho_pathing(false);
+    if (waits) {
+        for (int i = 0; i < osc::map::Pathfinder::MAX_REQUESTS_PER_TICK; ++i) {
+            const f32 z = 10.5f + 4.0f * static_cast<f32>(i);
+            w.issue(*w.make("walker", 20.5f, z), CommandType::Move, 60.5f, z, true);
+        }
+    }
+    Unit& ward = *w.make("helper", 90.5f, 60.5f);
+    Unit& b = *w.make("helper", 20.5f, 60.5f);
+    w.issue(b, CommandType::Guard, 90.5f, 60.5f, true, ward.entity_id());
+    w.sim.tick();
+    REQUIRE(b.navigator().busy());
+    REQUIRE(b.navigator().is_moving() != waits);
+    const f32 was = b.navigator().goal().z;
+    ward.set_position({90.5f, 10.0f, 100.5f});
+    ward.place_now();
+    w.sim.tick();
+    CHECK((b.navigator().goal().z > 90.0f) != waits);
+    CHECK((b.navigator().goal().z == was) == waits);
 }

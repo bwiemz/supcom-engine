@@ -711,7 +711,9 @@ void Unit::set_guard_goal(UnitCommand& cmd, const Unit* guarded, SimContext& ctx
     if (navigator_.busy()) {
         const Vector3& heading = navigator_.goal();
         const OccupancyRect to = footprint_rect(footprint(), heading.x, heading.z);
-        if (!navigator_.is_moving() || !ward || !ward->is_mobile() ||
+        const bool thinking =
+            navigator_.moho_active() ? navigator_.moho_thinking() : !navigator_.is_moving();
+        if (thinking || !ward || !ward->is_mobile() ||
             (to.x0 == at.x0 && to.z0 == at.z0 && !clamped)) {
             return;
         }
