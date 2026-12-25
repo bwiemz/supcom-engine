@@ -1,5 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
+#include "log_capture.hpp"
 #include "lua/engine_bindings.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
@@ -375,6 +377,50 @@ TEST_CASE("A thread yielding n ticks runs again n - 1 ticks later as Moho's", "[
     CHECK(state.do_string("assert(five == 4, five)"));
     CHECK(state.do_string("assert(twenty == 19, twenty)"));
     CHECK(state.do_string("assert(zero == 0, zero)"));
+}
+
+TEST_CASE("A thread's first yielded value is its tick count, and without one it ends as Moho's",
+          "[threads]") {
+    struct Yield {
+        const char* values;
+        int runs_at; // 0: never again
+        const char* warning;
+    };
+    const char* const negative = "Invalid args to yield(); tick count must be >=0";
+    const char* const no_count = "Invalid args to yield(); expected tick count";
+    const Yield yield = GENERATE_COPY(values<Yield>({{"", 0, nullptr},
+                                                     {"nil", 0, no_count},
+                                                     {"'5'", 0, no_count},
+                                                     {"{}", 0, no_count},
+                                                     {"-1", 0, negative},
+                                                     {"-0.5", 1, nullptr},
+                                                     {"0", 1, nullptr},
+                                                     {"1", 2, nullptr},
+                                                     {"3", 3, nullptr},
+                                                     {"'x', 1", 0, no_count},
+                                                     {"nil, 3", 0, no_count},
+                                                     {"3, 1", 3, nullptr},
+                                                     {"1, 'x'", 2, nullptr}}));
+    const int budget = GENERATE(0, 100000);
+    CAPTURE(yield.values, budget);
+    osc::lua::LuaState state;
+    lua_State* L = state.raw();
+    osc::sim::ThreadManager tm(L);
+    tm.set_instruction_budget(budget);
+    REQUIRE(state.do_string(std::string("ran = 0 now = 0 function yields() coroutine.yield(") +
+                            yield.values + ") ran = now end"));
+    fork(tm, L, "yields");
+    const osc::test::LogCapture log;
+    for (int tick = 1; tick <= 6; ++tick) {
+        REQUIRE(state.do_string("now = " + std::to_string(tick)));
+        tm.resume_all(static_cast<osc::u32>(tick));
+        CHECK(tm.active_count() == (tick < yield.runs_at ? 1u : 0u));
+    }
+    CHECK(global_text(L, "ran") == std::to_string(yield.runs_at));
+    CHECK(log.count("Invalid args") == (yield.warning ? 1u : 0u));
+    if (yield.warning) {
+        CHECK(log.count(yield.warning) == 1);
+    }
 }
 
 TEST_CASE("A thread forked by a running thread runs the same tick after the rest", "[threads]") {

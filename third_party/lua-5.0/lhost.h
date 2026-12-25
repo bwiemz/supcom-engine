@@ -212,15 +212,21 @@ LUA_API int lua_fork_thread_fast (lua_State *L, int nargs,
                                   const char **out_src_str, size_t *out_src_len,
                                   int *out_line);
 
-/* Return codes for lua_resume_thread_fast (*out_kind): */
-#define LUA_THREAD_DEAD       0
-#define LUA_THREAD_YIELD_NUM  1
-#define LUA_THREAD_YIELD_PTR  2
-#define LUA_THREAD_YIELD_NONE 3
+/* What a coroutine did when it was last resumed, by the first value it
+   yielded: */
+#define LUA_THREAD_DEAD        0
+#define LUA_THREAD_YIELD_NUM   1
+#define LUA_THREAD_YIELD_PTR   2
+#define LUA_THREAD_YIELD_NONE  3
+#define LUA_THREAD_YIELD_OTHER 4
 
-/* Fused ThreadManager::resume_all fast path: computes nargs, runs lua_resume,
-   checks `co->ci == co->base_ci` (dead) without lua_getstack, extracts yielded
-   number or lightuserdata, and clears the coroutine stack on non-error return.
+/* Which of these `co` did, with its number (truncated) or lightuserdata;
+   clears its stack. */
+LUA_API int lua_read_thread_yield (lua_State *co, int *out_ticks,
+                                   void **out_waitable);
+
+/* Fused ThreadManager::resume_all fast path: computes nargs, runs lua_resume
+   and, unless it failed, lua_read_thread_yield.
    Returns 0 on normal yield/completion (with *out_kind set), or non-zero Lua
    error status (leaving error message on top of `co`'s stack). */
 LUA_API int lua_resume_thread_fast (lua_State *co, int *out_kind,

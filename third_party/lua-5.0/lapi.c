@@ -1594,44 +1594,45 @@ LUA_API int lua_fork_thread_fast (lua_State *L, int nargs,
 }
 
 
+LUA_API int lua_read_thread_yield (lua_State *co, int *out_ticks,
+                                   void **out_waitable) {
+  int kind = LUA_THREAD_YIELD_NONE;
+  lua_lock(co);
+  /* Equivalent to lua_getstack(co, 0, &ar) == 0 (ldebug.c:103). */
+  if (co->ci == co->base_ci) {
+    kind = LUA_THREAD_DEAD;
+  }
+  else if (co->top > co->base) {
+    const TObject *first = co->base;
+    if (ttisnumber(first)) {
+      lua_Number n = nvalue(first);
+      /* x86's conversion of what no int holds, on every platform */
+      *out_ticks = (n > -2147483649.0 && n < 2147483648.0) ? cast(int, n)
+                                                           : INT_MIN;
+      kind = LUA_THREAD_YIELD_NUM;
+    }
+    else if (ttislightuserdata(first)) {
+      *out_waitable = pvalue(first);
+      kind = LUA_THREAD_YIELD_PTR;
+    }
+    else {
+      kind = LUA_THREAD_YIELD_OTHER;
+    }
+  }
+  co->top = co->base;
+  lua_unlock(co);
+  return kind;
+}
+
+
 LUA_API int lua_resume_thread_fast (lua_State *co, int *out_kind,
                                     int *out_ticks, void **out_waitable) {
   int top = cast(int, co->top - co->base);
   int nargs = top > 1 ? top - 1 : 0;
   int status = lua_resume(co, nargs);
-  if (status != 0) {
-    if (out_kind) *out_kind = -1;
-    return status;
-  }
-  lua_lock(co);
-  /* Equivalent to lua_getstack(co, 0, &ar) == 0 (ldebug.c:103). */
-  if (co->ci == co->base_ci) {
-    co->top = co->base;
-    if (out_kind) *out_kind = LUA_THREAD_DEAD;
-    lua_unlock(co);
-    return 0;
-  }
-  if (co->top > co->base) {
-    const TObject *last = co->top - 1;
-    if (ttisnumber(last)) {
-      if (out_ticks) *out_ticks = cast(int, nvalue(last));
-      if (out_kind) *out_kind = LUA_THREAD_YIELD_NUM;
-      co->top = co->base;
-      lua_unlock(co);
-      return 0;
-    }
-    if (ttislightuserdata(last)) {
-      if (out_waitable) *out_waitable = pvalue(last);
-      if (out_kind) *out_kind = LUA_THREAD_YIELD_PTR;
-      co->top = co->base;
-      lua_unlock(co);
-      return 0;
-    }
-  }
-  co->top = co->base;
-  if (out_kind) *out_kind = LUA_THREAD_YIELD_NONE;
-  lua_unlock(co);
-  return 0;
+  *out_kind = status == 0 ? lua_read_thread_yield(co, out_ticks, out_waitable)
+                          : -1;
+  return status;
 }
 
 

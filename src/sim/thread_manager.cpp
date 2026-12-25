@@ -540,39 +540,10 @@ void ThreadManager::resume_all(u32 current_tick) {
                 }
             }
             if (status == 0) {
-                if (kind == LUA_THREAD_DEAD) {
-                    mark_dead(i);
-                } else if (t.suspended) {
-                    wake_ticks_[i] = INT32_MAX;
-                } else if (kind == LUA_THREAD_YIELD_NUM) {
-                    if (yield_ticks == 0) {
-                        again = true;
-                        continue;
-                    }
-                    if (!t.dead) {
-                        wake_ticks_[i] = now + std::max(1, yield_ticks - 1);
-                    }
-                } else if (kind == LUA_THREAD_YIELD_PTR) {
-                    auto* waitable = static_cast<Waitable*>(yield_waitable);
-                    waitable->add_waiting_thread(t.lua_ref, t.serial);
-                    wake_ticks_[i] = INT32_MAX;
-                    continue;
-                } else {
-                    if (!t.dead) {
-                        wake_ticks_[i] = now + 1;
-                    }
-                }
+                again = settle(i, kind, yield_ticks, yield_waitable, now);
             } else {
                 const char* err = lua_tostring(t.coroutine, -1);
-                const std::string src = format_source(fork_sites_[i]);
-                spdlog::warn("Thread error: {} [forked at {}]", err ? err : "(unknown)",
-                             src.empty() ? "?" : src);
-                if (test_status::count_lua_failures()) {
-                    test_status::record_failure(fmt::format("Lua thread error: {} [forked at {}]",
-                                                            err ? err : "(unknown)",
-                                                            src.empty() ? "?" : src));
-                }
-                mark_dead(i);
+                end_with_error(i, err ? err : "(unknown)");
             }
             continue;
         }
@@ -614,64 +585,13 @@ void ThreadManager::resume_all(u32 current_tick) {
         }
 
         if (status == 0) {
-            // Lua 5.0: resume returns 0 for both yield and normal return.
-            // Check if the coroutine is dead or suspended using the same
-            // heuristic as Lua 5.0's coroutine.status (lbaselib.c):
-            lua_Debug ar;
-            if (lua_getstack(t.coroutine, 0, &ar) == 0) {
-                // Thread finished normally (dead) — no active frames.
-                // Discard any return values the thread may have produced.
-                lua_settop(t.coroutine, 0);
-                mark_dead(i);
-            } else if (t.suspended) {
-                // SuspendCurrentThread: asleep until ResumeThread
-                lua_settop(t.coroutine, 0);
-                wake_ticks_[i] = INT32_MAX;
-            } else {
-                // Thread yielded. Check what it yielded:
-                // - number → WaitTicks(n), resume after n ticks
-                // - lightuserdata → WaitFor(manipulator), sleep until woken
-                i32 wait_ticks = 1;
-                if (lua_gettop(t.coroutine) > 0) {
-                    if (lua_type(t.coroutine, -1) == LUA_TNUMBER) {
-                        // Moho's CTaskThread keeps n - 1 pending frames for a
-                        // yield of n, and runs a yield of 0 again at once.
-                        const auto n = static_cast<i32>(lua_tonumber(t.coroutine, -1));
-                        if (n == 0) {
-                            lua_settop(t.coroutine, 0);
-                            again = true;
-                            continue;
-                        }
-                        wait_ticks = std::max(1, n - 1);
-                    } else if (lua_type(t.coroutine, -1) == LUA_TLIGHTUSERDATA) {
-                        // WaitFor(waitable) — store thread ref on
-                        // waitable, sleep until it completes
-                        auto* waitable = static_cast<Waitable*>(lua_touserdata(t.coroutine, -1));
-                        waitable->add_waiting_thread(t.lua_ref, t.serial);
-                        lua_settop(t.coroutine, 0);
-                        wake_ticks_[i] = INT32_MAX;
-                        continue;
-                    }
-                }
-                lua_settop(t.coroutine, 0); // clear yielded values
-                if (!t.dead) {
-                    wake_ticks_[i] = now + wait_ticks;
-                }
-            }
+            int yield_ticks = 0;
+            void* yield_waitable = nullptr;
+            const int kind = lua_read_thread_yield(t.coroutine, &yield_ticks, &yield_waitable);
+            again = settle(i, kind, yield_ticks, yield_waitable, now);
         } else {
-            // Thread errored
             const char* err = lua_tostring(t.coroutine, -1);
-            const std::string src = format_source(fork_sites_[i]);
-            spdlog::warn("Thread error: {} [forked at {}]", err ? err : "(unknown)",
-                         src.empty() ? "?" : src);
-            // In test modes a dying script thread is a failed run (the Lua
-            // error budget), even if the test's own checks passed.
-            if (test_status::count_lua_failures()) {
-                test_status::record_failure(fmt::format("Lua thread error: {} [forked at {}]",
-                                                        err ? err : "(unknown)",
-                                                        src.empty() ? "?" : src));
-            }
-            mark_dead(i);
+            end_with_error(i, err ? err : "(unknown)");
         }
     }
 
@@ -679,6 +599,56 @@ void ThreadManager::resume_all(u32 current_tick) {
     if (dead_count_ > 0) {
         cleanup_dead_threads();
     }
+}
+
+bool ThreadManager::settle(size_t slot, int kind, int ticks, void* waitable, i32 now) {
+    ThreadEntry& t = threads_[slot];
+    if (kind == LUA_THREAD_DEAD) {
+        mark_dead(slot);
+        return false;
+    }
+    if (t.dead) {
+        return false;
+    }
+    if (t.suspended) {
+        wake_ticks_[slot] = INT32_MAX;
+        return false;
+    }
+    // CLuaTask::Execute, then CTaskThread's dispatcher for a tick count
+    switch (kind) {
+    case LUA_THREAD_YIELD_PTR:
+        static_cast<Waitable*>(waitable)->add_waiting_thread(t.lua_ref, t.serial);
+        wake_ticks_[slot] = INT32_MAX;
+        return false;
+    case LUA_THREAD_YIELD_NUM:
+        if (ticks < 0) {
+            end_with_error(slot, "Invalid args to yield(); tick count must be >=0, at " +
+                                     where_in(t.coroutine));
+            return false;
+        }
+        if (ticks > 0) {
+            wake_ticks_[slot] = now + std::max(1, ticks - 1);
+        }
+        return ticks == 0;
+    case LUA_THREAD_YIELD_NONE: mark_dead(slot); return false;
+    default:
+        end_with_error(slot,
+                       "Invalid args to yield(); expected tick count, at " + where_in(t.coroutine));
+        return false;
+    }
+}
+
+void ThreadManager::end_with_error(size_t slot, const std::string& message) {
+    const std::string src = format_source(fork_sites_[slot]);
+    const std::string text =
+        fmt::format("{} [forked at {}]", message, src.empty() ? std::string("?") : src);
+    spdlog::warn("Thread error: {}", text);
+    // In test modes a dying script thread is a failed run (the Lua
+    // error budget), even if the test's own checks passed.
+    if (test_status::count_lua_failures()) {
+        test_status::record_failure("Lua thread error: " + text);
+    }
+    mark_dead(slot);
 }
 
 std::string ThreadManager::where_in(lua_State* co) {
