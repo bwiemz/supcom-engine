@@ -554,6 +554,7 @@ void StateIO::save(StateWriter& w, const Navigator& n) {
     w.b(n.speed_through_goal_);
     w.vec3(n.air_hold_);
     w.b(n.air_hold_set_);
+    w.vec3(n.air_goal_);
     w.size(n.waypoints_.size());
     for (const Vector3& p : n.waypoints_) w.vec3(p);
     w.u64v(n.waypoint_index_);
@@ -619,6 +620,7 @@ void StateIO::load(StateReader& r, Navigator& n, SimState& sim, i32 army) {
     n.speed_through_goal_ = r.b();
     n.air_hold_ = r.vec3();
     n.air_hold_set_ = r.b();
+    n.air_goal_ = r.vec3();
     n.waypoints_.resize(r.size(12));
     for (Vector3& p : n.waypoints_) p = r.vec3();
     n.waypoint_index_ = static_cast<size_t>(r.u64v());
