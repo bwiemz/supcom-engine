@@ -128,6 +128,17 @@ static std::string string_entry(lua_State* L, int idx, int i) {
     return text;
 }
 
+/// As LuaPlus's GetNumber and GetInteger read it: a number only; `as` names it in their error.
+static f64 number_entry(lua_State* L, int idx, int i, const char* as) {
+    lua_rawgeti(L, idx, i);
+    if (lua_type(L, -1) != LUA_TNUMBER) {
+        luaL_error(L, "attempt to get as %s a %s value", as, lua_typename(L, lua_type(L, -1)));
+    }
+    const f64 number = lua_tonumber(L, -1);
+    lua_pop(L, 1);
+    return number;
+}
+
 static const blueprints::BlueprintEntry* unit_blueprint(const sim::SimState& sim,
                                                         std::string_view name) {
     const auto* store = sim.blueprint_store();
@@ -240,42 +251,46 @@ static int brain_NumCurrentlyBuilding(lua_State* L) {
     return 1;
 }
 
-/// brain:GetAvailableFactories([position, radius]) — this army's finished,
-/// idle factories (nothing building, empty queue), optionally within radius.
+/// brain:GetAvailableFactories([position, radius]) (Moho's CAiBrain::GetAvailableFactories)
 static int brain_GetAvailableFactories(lua_State* L) {
+    const int args = lua_gettop(L);
+    if (args < 1 || args > 3) {
+        return arg_range_error(L, "brain:GetAvailableFactories()", 1, 3, args);
+    }
+    std::array<f32, 3> from{0, 0, 0};
+    f32 radius = 0;
+    if (args == 3) {
+        if (!lua_istable(L, 2)) {
+            return luaL_error(L, "attempt to index a %s value", lua_typename(L, lua_type(L, 2)));
+        }
+        for (int i = 0; i < 3; ++i) {
+            from[static_cast<size_t>(i)] = static_cast<f32>(number_entry(L, 2, i + 1, "number"));
+        }
+        if (lua_type(L, 3) != LUA_TNUMBER) {
+            return arg_type_error(L, 3, "number");
+        }
+        radius = static_cast<f32>(lua_tonumber(L, 3));
+    }
     auto* brain = check_brain(L);
     auto* sim = get_sim(L);
     lua_newtable(L);
-    const int result = lua_gettop(L);
-    if (!brain || !sim) return 1;
-
-    const bool filter = lua_istable(L, 2);
-    f32 cx = 0, cz = 0, radius_sq = 0;
-    if (filter) {
-        lua_rawgeti(L, 2, 1);
-        cx = static_cast<f32>(lua_tonumber(L, -1));
-        lua_rawgeti(L, 2, 3);
-        cz = static_cast<f32>(lua_tonumber(L, -1));
-        lua_pop(L, 2);
-        const f32 r = static_cast<f32>(luaL_optnumber(L, 3, 0));
-        radius_sq = r * r;
+    if (!brain || !sim) {
+        return 1;
     }
-    int idx = 1;
-    for (auto* e : brain->get_units(sim->entity_registry())) {
-        if (!e || e->destroyed() || !e->is_unit() || e->lua_table_ref() < 0) continue;
-        auto* u = static_cast<sim::Unit*>(e);
-        if (!u->has_category("FACTORY") || u->is_being_built() || u->is_building() ||
-            !u->command_queue().empty()) {
+    int count = 0;
+    for (const sim::Unit* factory : static_factories(*sim, *brain)) {
+        if (!has_builder(L, *factory) || !is_available(L, *factory)) {
             continue;
         }
-        if (filter) {
-            const f32 dx = u->position().x - cx;
-            const f32 dz = u->position().z - cz;
-            if (dx * dx + dz * dz > radius_sq) continue;
+        if (radius > 0) {
+            const f32 dx = from[0] - factory->position().x;
+            const f32 dz = from[2] - factory->position().z;
+            if (std::sqrt(dx * dx + dz * dz) > radius) {
+                continue;
+            }
         }
-        lua_pushnumber(L, idx++);
-        lua_rawgeti(L, LUA_REGISTRYINDEX, e->lua_table_ref());
-        lua_rawset(L, result);
+        lua_rawgeti(L, LUA_REGISTRYINDEX, factory->lua_table_ref());
+        lua_rawseti(L, -2, ++count);
     }
     return 1;
 }

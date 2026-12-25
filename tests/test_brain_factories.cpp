@@ -280,3 +280,47 @@ TEST_CASE("CanBuildPlatoon's wrong arguments", "[sim][ai][factory][platoon]") {
     CHECK_THAT(w.eval("brain:CanBuildPlatoon({}, {a}, 1)"),
                ContainsSubstring("expected between 2 and 3 args, but got 4"));
 }
+
+TEST_CASE("GetAvailableFactories lists the static factories that build and aren't busy",
+          "[sim][ai][factory]") {
+    World w;
+    w.make("boat", "carrier", 10);
+    w.make("shell", "gate", 15);
+    Unit& a = w.make("a", "fac1", 20);
+    w.make("b", "fac1", 40);
+    Unit& c = w.make("c", "fac1", 60);
+    w.make("eng", "engineer", 70);
+    CHECK(w.eval("tags(brain:GetAvailableFactories())") == "a b c ");
+    w.run("IssueFactoryAssist({a}, b) IssueBuildFactory({b}, 'tank1', 1)");
+    REQUIRE(a.command_queue().size() == 1);
+    CHECK(w.eval("tags(brain:GetAvailableFactories())") == "a c ");
+    c.set_is_being_built(true);
+    CHECK(w.eval("tags(brain:GetAvailableFactories())") == "a ");
+    w.run("a:Kill()");
+    CHECK(w.eval("tags(brain:GetAvailableFactories())").empty());
+}
+
+TEST_CASE("GetAvailableFactories keeps to a radius above 0, given with its point",
+          "[sim][ai][factory]") {
+    World w;
+    w.make("a", "fac1", 20, 20);
+    w.make("b", "fac1", 23, 24);
+    w.make("c", "fac1", 60, 20);
+    CHECK(w.eval("tags(brain:GetAvailableFactories({20, 10, 20}, 5))") == "a b ");
+    CHECK(w.eval("tags(brain:GetAvailableFactories({20, 90, 20}, 4.99))") == "a ");
+    CHECK(w.eval("tags(brain:GetAvailableFactories({20, 10, 20}, 0))") == "a b c ");
+    CHECK(w.eval("tags(brain:GetAvailableFactories({20, 10, 20}, -3))") == "a b c ");
+    CHECK(w.eval("tags(brain:GetAvailableFactories({20, 10, 20}))") == "a b c ");
+}
+
+TEST_CASE("GetAvailableFactories' wrong arguments", "[sim][ai][factory]") {
+    World w;
+    CHECK_THAT(w.eval("brain:GetAvailableFactories({1, 1, 1}, '5')"),
+               ContainsSubstring("attempt to use as number a string value"));
+    CHECK_THAT(w.eval("brain:GetAvailableFactories(nil, 5)"),
+               ContainsSubstring("attempt to index a nil value"));
+    CHECK_THAT(w.eval("brain:GetAvailableFactories({1, 1}, 5)"),
+               ContainsSubstring("attempt to get as number a nil value"));
+    CHECK_THAT(w.eval("brain:GetAvailableFactories({1, 1, 1}, 5, 1)"),
+               ContainsSubstring("expected between 1 and 3 args, but got 4"));
+}
