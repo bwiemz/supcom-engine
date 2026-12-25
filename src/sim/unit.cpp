@@ -5457,13 +5457,11 @@ void Unit::update_current_layer(const map::Terrain* terrain, lua_State* L) {
             if (walks_seabed()) {
                 set_layer_with_callback("Seabed", L);
             } else if (floats) {
-                // It settles onto the water where it is (SnapToWater: the water's surface, or
-                // just over the ground, upright)
                 if (layer_transition_duration_ != 0.0f) {
                     const Vector3& at = position();
-                    const f32 water = terrain->has_water() ? terrain->water_elevation() : -10000.0f;
-                    begin_layer_transition({at.x, std::max(ground + 0.25f, water), at.z},
-                                           tilt_to(orientation(), {0.0f, 1.0f, 0.0f}));
+                    const GroundStance stance =
+                        snap_to_water(*terrain, at.x, at.z, orientation(), 0.0f);
+                    begin_layer_transition({at.x, stance.y, at.z}, stance.orientation);
                 }
                 set_layer_with_callback("Water", L);
             }
