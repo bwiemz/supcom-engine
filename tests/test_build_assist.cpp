@@ -7,6 +7,7 @@
 #include "sim/bone_data.hpp"
 #include "sim/lua_sim.hpp"
 #include "sim/manipulator.hpp"
+#include "sim/shield.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
@@ -1903,4 +1904,185 @@ TEST_CASE("A repair granted nothing, or paused, adds no fuel and goes on",
         step(100.0);
     }
     CHECK(w.site->fuel_ratio() > before);
+}
+
+namespace {
+
+int get_work_progress(lua_State* L) {
+    lua_pushstring(L, "_c_object");
+    lua_rawget(L, 1);
+    const auto* unit =
+        static_cast<const Unit*>(static_cast<osc::sim::Entity*>(lua_touserdata(L, -1)));
+    lua_pop(L, 1);
+    lua_pushnumber(L, unit->work_progress());
+    return 1;
+}
+
+/// A builder's OnStartBuild and OnStopBuild log its GetWorkProgress.
+void logs_work_progress(AssistSim& w) {
+    lua_register(w.L, "GetWorkProgress", get_work_progress);
+    run(w.L, R"(
+        Builder.OnStartBuild = function(self)
+            table.insert(log, self.name .. ' start ' .. GetWorkProgress(self))
+        end
+        Builder.OnStopBuild = function(self)
+            table.insert(log, self.name .. ' stop ' .. GetWorkProgress(self))
+        end
+    )");
+}
+
+/// An engineer of build rate 5 and a tank of the original's: 300 health, BuildTime 280.
+struct TankRepair {
+    AssistSim w;
+    Unit* eng = nullptr;
+
+    explicit TankRepair(bool faf_exe = false) {
+        w.sim.set_faf_exe(faf_exe);
+        w.sim.add_army("ARMY_1", "ARMY_1");
+        w.sim.set_victory_condition("sandbox");
+        logs_work_progress(w);
+        run(w.L, "__blueprints.site.Economy = {BuildTime = 280, BuildCostMass = 52,"
+                 " BuildCostEnergy = 260}");
+        w.site->set_army(0);
+        w.site->set_is_being_built(false);
+        w.site->set_fraction_complete(1.0f);
+        w.site->set_max_health(300.0f);
+        w.site->set_health(60.0f);
+        eng = w.engineer("eng", 16.0f);
+        eng->set_army(0);
+        eng->set_build_rate(5.0f);
+        w.sim.get_army(0)->set_extra_storage(1000.0, 1000.0);
+    }
+
+    void tick(double stored) {
+        w.sim.get_army(0)->set_stored_resources(stored, stored);
+        w.sim.tick();
+    }
+
+    void start(double stored) {
+        eng->push_command(order(CommandType::Repair, *w.site, 1), true);
+        tick_until([&] { tick(stored); }, "the repair starts", 10,
+                   [&] { return eng->is_repairing(); });
+    }
+};
+
+} // namespace
+
+TEST_CASE("A repairer's work progress is its target's share of its health from its first step on, "
+          "granted or not, and 0 before and after",
+          "[build][assist][repair][work-progress]") {
+    // Probed of the original: 0.200000 in the tick of OnStartBuild, 0.201786 two ticks on
+    TankRepair r;
+    r.start(1000.0);
+    CHECK(r.w.log() == "eng arm,eng start 0");
+    CHECK(r.eng->work_progress() == Catch::Approx(0.2f).margin(1e-6));
+    r.tick(1000.0);
+    r.tick(1000.0);
+    CHECK(r.w.site->health() == Catch::Approx(60.5357f).margin(1e-4));
+    CHECK(r.eng->work_progress() == Catch::Approx(0.201786f).margin(1e-6));
+
+    SECTION("a step granted nothing") {
+        r.tick(0.0);
+        r.tick(0.0);
+        r.w.site->set_health(75.0f);
+        r.tick(0.0);
+        REQUIRE(r.w.site->health() == 75.0f);
+        CHECK(r.eng->work_progress() == 0.25f);
+    }
+    SECTION("done") {
+        r.w.site->set_health(299.9f);
+        r.tick(1000.0);
+        REQUIRE_FALSE(r.eng->is_repairing());
+        CHECK(r.eng->work_progress() == 0.0f);
+        CHECK(r.w.log() == "eng stop 0");
+    }
+    SECTION("stopped") {
+        r.eng->push_command(order(CommandType::Stop, *r.w.site, 2), true);
+        r.tick(1000.0);
+        REQUIRE_FALSE(r.eng->is_repairing());
+        CHECK(r.eng->work_progress() == 0.0f);
+        CHECK(r.w.log() == "eng stop 0");
+    }
+}
+
+TEST_CASE("A paused repairer keeps its work progress; on FAF's executable it reads its target's "
+          "fraction complete",
+          "[build][assist][repair][work-progress][pause]") {
+    const bool faf = GENERATE(false, true);
+    CAPTURE(faf);
+    TankRepair r(faf);
+    r.start(1000.0);
+    REQUIRE(r.eng->work_progress() == Catch::Approx(0.2f).margin(1e-6));
+    r.eng->set_paused(true);
+    r.w.site->set_health(150.0f);
+    r.tick(1000.0);
+    CHECK(r.eng->work_progress() == Catch::Approx(faf ? 1.0f : 0.2f).margin(1e-6));
+    r.eng->set_paused(false);
+    r.tick(1000.0);
+    CHECK(r.eng->work_progress() == Catch::Approx(0.5f).margin(0.002));
+}
+
+TEST_CASE("An engineer that raises a whole shield generator's bubble reads a work progress of 1",
+          "[build][assist][repair][work-progress]") {
+    AssistSim w;
+    run(w.L, "__blueprints.site.Defense = {Shield = {RegenAssistMult = 60}}");
+    w.site->set_is_being_built(false);
+    w.site->set_fraction_complete(1.0f);
+    w.site->set_health(100.0f);
+    w.site->add_category("SHIELD");
+    lua_rawgeti(w.L, LUA_REGISTRYINDEX, w.site->lua_table_ref());
+    lua_setglobal(w.L, "generator");
+    run(w.L, "generator.ShieldIsOn = function() return true end");
+    auto owned = std::make_unique<osc::sim::Shield>();
+    osc::sim::Shield* bubble = owned.get();
+    bubble->set_max_health(9000.0f);
+    bubble->set_health(0.0f);
+    w.sim.entity_registry().register_entity(std::move(owned));
+    w.bind(*bubble, nullptr);
+    lua_rawgeti(w.L, LUA_REGISTRYINDEX, bubble->lua_table_ref());
+    lua_setglobal(w.L, "bubble");
+    run(w.L, "bubble.RegenRate = 120");
+    w.site->set_focus_entity_id(bubble->entity_id());
+    Unit* eng = w.engineer("eng", 16.0f);
+    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
+    tick_until([&] { w.sim.tick(); }, "the repair starts", 10, [&] { return eng->is_repairing(); });
+    CHECK(eng->work_progress() == 1.0f);
+    w.sim.tick();
+    CHECK(bubble->health() > 0.0f);
+    CHECK(eng->work_progress() == 1.0f);
+    bubble->set_health(9000.0f);
+    w.sim.tick();
+    REQUIRE_FALSE(eng->is_repairing());
+    CHECK(eng->work_progress() == 0.0f);
+}
+
+TEST_CASE("A helper's OnStartBuild on a unit under construction reads the work progress it had, "
+          "the build's fraction from its first step on",
+          "[build][assist][work-progress]") {
+    const bool guards = GENERATE(false, true);
+    CAPTURE(guards);
+    AssistSim w;
+    logs_work_progress(w);
+    w.site->set_fraction_complete(0.25f);
+    w.site->set_health(25.0f);
+    Unit* eng = w.engineer("eng", 16.0f);
+    eng->push_command(order(guards ? CommandType::Guard : CommandType::Repair, *w.site, 1), true);
+    tick_until([&] { w.sim.tick(); }, "the help starts", 20, [&] { return eng->is_building(); });
+    CHECK(w.log() == "eng arm,eng start 0");
+    CHECK(eng->work_progress() == w.site->fraction_complete());
+    CHECK(eng->work_progress() > 0.25f);
+}
+
+TEST_CASE("A repair that goes on with a built unit's damage reads its health's share at once",
+          "[build][assist][repair][work-progress]") {
+    AssistSim w;
+    w.site->set_fraction_complete(0.995f);
+    w.site->set_health(50.0f);
+    Unit* eng = w.engineer("eng", 16.0f);
+    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
+    tick_until([&] { w.sim.tick(); }, "the site is built", 10,
+               [&] { return !w.site->is_being_built(); });
+    REQUIRE(eng->is_repairing());
+    CHECK(eng->work_progress() == Catch::Approx(0.51f));
+    CHECK(eng->work_progress() == w.site->health() / 100.0f);
 }

@@ -3480,6 +3480,7 @@ bool Unit::repair_goes_on(Unit& target, EntityRegistry& registry, lua_State* L) 
         return false;
     }
     set_unit_state(UnitState::Repairing, true);
+    work_progress_ = target.health() / target.max_health();
     return true;
 }
 
@@ -3555,10 +3556,14 @@ bool Unit::progress_repair(f64 dt, EntityRegistry& registry, lua_State* L,
         stop_repairing(L, registry);
         return false;
     }
+    auto& target_unit = static_cast<Unit&>(*target);
     if (paused_) {
+        // FA-Binary-Patches, CBuildTaskHelper::UpdateWorkProgress
+        if (registry.faf_exe()) {
+            work_progress_ = target_unit.fraction_complete();
+        }
         return true;
     }
-    auto& target_unit = static_cast<Unit&>(*target);
     // Moho's CBuildTaskHelper::UpdateWorkProgress
     if (target_unit.enhances()) {
         f32 progress = script_number(L, target_unit, "WorkProgress");
@@ -3630,6 +3635,9 @@ bool Unit::progress_repair(f64 dt, EntityRegistry& registry, lua_State* L,
     }
 
     target->adjust_health(heal_amount);
+    if (is_repairing()) { // OnHealthChanged may have ended it
+        work_progress_ = target->health() / target->max_health();
+    }
 
     const bool rest_whole = target_unit.fuel_use_time_ > 0.0f
                                 ? !target_unit.short_of_fuel()
@@ -3664,6 +3672,7 @@ void Unit::stop_repairing(lua_State* L, EntityRegistry& registry) {
     // Moho's CUnitRepairTask clears Repairing as it ends, whoever set it
     // (FAF's Unit.OnStartRepair sets it from Lua)
     set_unit_state("Repairing", false);
+    work_progress_ = 0.0f;
 
     // Call builder:OnStopBuild(target) — FA handles OnStopRepair inside
     if (target_id) {
