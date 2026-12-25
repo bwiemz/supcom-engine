@@ -438,3 +438,63 @@ TEST_CASE("BuildUnit's wrong arguments", "[sim][ai][factory]") {
                ContainsSubstring("attempt to get as int a string value"));
     CHECK(a.command_queue().empty());
 }
+
+TEST_CASE("BuildPlatoon orders each row's third value times the multiplier, rounded down",
+          "[sim][ai][factory][platoon]") {
+    World w;
+    Unit& a = w.make("a", "fac1", 20);
+    w.run("brain:BuildPlatoon({'N', '', {'tank1', -1, 6, 'attack', 'None'}}, {a}, 1)");
+    CHECK(builds(a) == "tank1 tank1 tank1 tank1 tank1 tank1 ");
+    Unit& b = w.make("b", "fac1", 40);
+    w.run("brain:BuildPlatoon({'N', '', {'tank1', 1, 1}, {'tank2', 1, 3}}, {b}, 1.5)");
+    CHECK(builds(b) == "tank1 tank2 tank2 tank2 tank2 ");
+    Unit& c = w.make("c", "fac1", 60);
+    w.run("brain:BuildPlatoon({'N', '', {'tank1', 1, 1}}, {c}, 0.5)");
+    CHECK(c.command_queue().empty());
+}
+
+TEST_CASE("BuildPlatoon takes a builder for each row, and starts over after the last",
+          "[sim][ai][factory][platoon]") {
+    World w;
+    Unit& a = w.make("a", "fac1", 20);
+    Unit& b = w.make("b", "fac1", 40);
+    w.run("rows = {'N', '', {'tank1', 1, 1}, {'tank2', 1, 1}, {'tank1', 1, 2}}");
+    SECTION("over two") {
+        w.run("brain:BuildPlatoon(rows, {a, b}, 1)");
+        CHECK(builds(a) == "tank1 tank1 tank1 ");
+        CHECK(builds(b) == "tank2 ");
+    }
+    SECTION("over one") {
+        w.run("brain:BuildPlatoon(rows, {a}, 1)");
+        CHECK(builds(a) == "tank1 tank2 tank1 tank1 ");
+        CHECK(b.command_queue().empty());
+    }
+    SECTION("an entry with no unit takes its turn") {
+        w.run("brain:BuildPlatoon(rows, {{}, b}, 1)");
+        CHECK(builds(b) == "tank2 ");
+    }
+    SECTION("a destroyed builder takes its turn") {
+        w.sim.entity_registry().destroy(a);
+        w.sim.tick();
+        w.sim.tick();
+        w.run("brain:BuildPlatoon(rows, {a, b}, 1)");
+        CHECK(builds(b) == "tank2 ");
+    }
+    SECTION("rows from the first") {
+        w.run("brain:BuildPlatoon({{'tank1', 1, 1}, {'tank2', 1, 1}}, {a, b}, 1)");
+        CHECK(builds(a) == "tank1 ");
+        CHECK(builds(b) == "tank2 ");
+    }
+}
+
+TEST_CASE("BuildPlatoon's wrong arguments", "[sim][ai][factory][platoon]") {
+    World w;
+    Unit& a = w.make("a", "fac1", 20);
+    CHECK_THAT(w.eval("brain:BuildPlatoon({{'tank1', 1, 1}}, {a})"),
+               ContainsSubstring("expected 4 args, but got 3"));
+    CHECK_THAT(w.eval("brain:BuildPlatoon({{'tank1', 1}}, {a}, 1)"),
+               ContainsSubstring("attempt to get as int a nil value"));
+    CHECK_THAT(w.eval("brain:BuildPlatoon({{'tank1', 1, 1}}, {a}, {})"),
+               ContainsSubstring("attempt to get as number a table value"));
+    CHECK(a.command_queue().empty());
+}

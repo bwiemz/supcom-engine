@@ -1715,68 +1715,40 @@ static int brain_CanBuildPlatoon(lua_State* L) {
     return 1;
 }
 
-// brain:BuildPlatoon(template, factories, count)
-// template = {name, plan, {bp_id, min, max, squad, formation}, ...}
-// factories = {factory1, ...}
-// count = multiplier for how many of each unit to build
-// Returns: nil (fire-and-forget)
+// brain:BuildPlatoon(template, builders, multiplier) (Moho's cfunc_CAiBrainBuildPlatoonL)
 static int brain_BuildPlatoon(lua_State* L) {
-    auto* brain = check_brain(L);
-    if (!brain || !lua_istable(L, 2) || !lua_istable(L, 3)) return 0;
-
-    int tmpl = 2;
-    int facs = 3;
-    int count = lua_isnumber(L, 4) ? static_cast<int>(lua_tonumber(L, 4)) : 1;
-    if (count < 1) count = 1;
-
-    // Collect factory Unit* pointers
-    std::vector<sim::Unit*> factories;
-    for (int f = 1;; f++) {
-        lua_rawgeti(L, facs, f);
-        if (lua_isnil(L, -1)) { lua_pop(L, 1); break; }
-        auto* e = static_cast<sim::Entity*>(osc_rawget_cobject(L, -1));
-        lua_pop(L, 1); // factory table
-        if (e && e->is_unit() && !e->destroyed())
-            factories.push_back(static_cast<sim::Unit*>(e));
+    const int args = lua_gettop(L);
+    if (args != 4) {
+        return arg_count_error(L, "brain:BuildPlatoon()", 4, args);
     }
-
-    if (factories.empty()) return 0;
-
-    // Iterate template sub-tables starting at index 3
-    for (int i = 3; ; i++) {
-        lua_rawgeti(L, tmpl, i);
-        if (lua_isnil(L, -1)) { lua_pop(L, 1); break; }
-        if (!lua_istable(L, -1)) { lua_pop(L, 1); continue; }
-        int sub = lua_gettop(L);
-
-        // sub[1] = blueprint ID
-        lua_rawgeti(L, sub, 1);
-        if (!lua_isstring(L, -1)) { lua_pop(L, 2); continue; }
-        std::string bp_id = lua_tostring(L, -1);
-        lua_pop(L, 1);
-
-        // sub[2] = min count
-        lua_rawgeti(L, sub, 2);
-        int num = lua_isnumber(L, -1)
-                      ? static_cast<int>(lua_tonumber(L, -1)) * count
-                      : count;
-        lua_pop(L, 1);
-
-        lua_pop(L, 1); // sub
-
-        // Distribute build commands across factories (round-robin)
-        auto* factory = factories[(i - 3) % factories.size()];
-        for (int n = 0; n < num; n++) {
-            sim::UnitCommand cmd;
-            cmd.type = sim::CommandType::BuildFactory;
-            cmd.blueprint_id = bp_id;
-            if (auto* sim = get_sim(L)) {
-                sim->number_command(cmd);
-            }
-            factory->push_command(cmd, false);
+    auto* sim = get_sim(L);
+    if (!sim || !lua_istable(L, 2) || !lua_istable(L, 3)) {
+        return 0;
+    }
+    const int rows = luaL_getn(L, 2);
+    const int builders = luaL_getn(L, 3);
+    int next = 1;
+    for (int i = 1; i <= rows; ++i) {
+        if (next > builders) {
+            next = 1;
         }
+        lua_rawgeti(L, 2, i);
+        const int row = lua_gettop(L);
+        if (lua_istable(L, row)) {
+            const auto squad = static_cast<f32>(static_cast<int>(number_entry(L, row, 3, "int")));
+            if (lua_type(L, 4) != LUA_TNUMBER) {
+                return luaL_error(L, "attempt to get as number a %s value",
+                                  lua_typename(L, lua_type(L, 4)));
+            }
+            const f32 count = std::floor(static_cast<f32>(lua_tonumber(L, 4)) * squad);
+            if (const sim::Unit* builder = unit_entry(L, *sim, 3, next)) {
+                order_factory_builds(L, *sim, *builder, string_entry(L, row, 1),
+                                     static_cast<int>(count));
+            }
+            ++next;
+        }
+        lua_pop(L, 1);
     }
-
     return 0;
 }
 
