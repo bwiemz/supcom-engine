@@ -1939,3 +1939,67 @@ TEST_CASE("GetGuards lists the units of any army whose current Guard is of the u
     b->mark_destroyed();
     CHECK(guards("ward") == "c");
 }
+
+namespace {
+
+UnitCommand sacrifice_to(const Unit& to, osc::u32 id) {
+    UnitCommand c;
+    c.type = CommandType::Sacrifice;
+    c.target_id = to.entity_id();
+    c.target_pos = to.position();
+    c.command_id = id;
+    return c;
+}
+
+} // namespace
+
+TEST_CASE("The place an engineer walks to for its sacrifice is no place for another unit until its "
+          "order ends",
+          "[guard][sacrifice]") {
+    const std::string first = GENERATE("walks", "stopped", "gone", "recipient gone");
+    CAPTURE(first);
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    Unit* pgen = generator(sim, 30.0f, 30.0f);
+    pgen->set_health(50.0f);
+    Unit* other = generator(sim, 30.0f, 30.0f);
+    other->set_health(50.0f);
+    Unit* a = engineer_of(sim, 14.5f, 30.5f);
+    Unit* b = engineer_of(sim, 14.5f, 30.5f);
+    a->push_command(sacrifice_to(*pgen, 1), true);
+    sim.tick();
+    REQUIRE(heads_for(*a, 28.5f, 30.5f));
+    if (first == "stopped") {
+        a->clear_commands();
+        sim.tick();
+    } else if (first == "gone") {
+        sim.entity_registry().unregister_entity(a->entity_id());
+    } else if (first == "recipient gone") {
+        sim.entity_registry().unregister_entity(pgen->entity_id());
+        tick_until([&] { sim.tick(); }, "its order ends", 200,
+                   [&] { return a->command_queue().empty(); });
+    }
+    b->push_command(sacrifice_to(*other, 2), true);
+    sim.tick();
+    REQUIRE(b->navigator().busy());
+    CHECK(heads_for(*b, 28.5f, 30.5f) == (first != "walks"));
+}
+
+TEST_CASE("A sacrifice with no place clear of its recipient reserves the recipient's own and walks "
+          "to it",
+          "[guard][sacrifice]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    Unit* yard = generator(sim, 60.5f, 60.5f);
+    yard->set_skirt(40.0f, 40.0f, -19.5f, -19.5f);
+    yard->set_health(50.0f);
+    Unit* eng = engineer_of(sim, 20.5f, 60.5f);
+    eng->push_command(sacrifice_to(*yard, 1), true);
+    sim.tick();
+    CHECK(heads_for(*eng, 60.5f, 60.5f));
+    REQUIRE(eng->order_reservation().held);
+    CHECK(eng->order_reservation().reserved.x0 == 60);
+    CHECK(eng->order_reservation().reserved.z0 == 60);
+}

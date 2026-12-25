@@ -26,6 +26,7 @@ extern "C" {
 #include <lua.h>
 }
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <memory>
@@ -669,7 +670,7 @@ TEST_CASE("A moving unit whose order finds its target in reach brakes along one 
           "[order-switch]") {
     const std::string what =
         GENERATE("repair", "help build", "capture", "help reclaim", "attack", "attack the ground",
-                 "launch a nuke", "launch a tactical missile", "wait for a ferry");
+                 "launch a nuke", "launch a tactical missile");
     CAPTURE(what);
     World w;
     Unit& b = *w.make("helper", 20.5f, 60.5f);
@@ -701,8 +702,6 @@ TEST_CASE("A moving unit whose order finds its target in reach brakes along one 
         order(CommandType::Attack, *w.make("pgen", x + 8.0f, 63.0f, 2));
     } else if (what == "attack the ground") {
         w.issue(b, CommandType::Attack, x + 8.0f, 63.0f, true);
-    } else if (what == "wait for a ferry") {
-        order(CommandType::WaitForFerry, *w.make("beacon", x - 2.5f, 63.5f));
     } else {
         gun.manual_fire = true;
         gun.counted_projectile = true;
@@ -969,4 +968,48 @@ TEST_CASE("With grid pathing an engineer following its ward asks again as it mov
     w.sim.tick();
     CHECK((b.navigator().goal().z > 90.0f) != waits);
     CHECK((b.navigator().goal().z == was) == waits);
+}
+
+TEST_CASE("Units sent to one ferry beacon each take a place beside it, held until they get there, "
+          "and wait where their walks end",
+          "[order-switch]") {
+    World w;
+    const Unit& beacon = *w.make("beacon", 60.5f, 60.5f);
+    Unit& a = *w.make("helper", 40.5f, 60.5f);
+    Unit& b = *w.make("helper", 40.5f, 66.5f);
+    for (Unit* u : {&a, &b}) {
+        w.issue(*u, CommandType::WaitForFerry, 60.5f, 60.5f, true, beacon.entity_id());
+    }
+    w.sim.tick();
+    const osc::sim::Vector3 place_a = a.navigator().goal();
+    const osc::sim::Vector3 place_b = b.navigator().goal();
+    INFO(place_a.x << "," << place_a.z << " and " << place_b.x << "," << place_b.z);
+    CHECK((place_a.x != place_b.x || place_a.z != place_b.z));
+    const std::array<std::pair<Unit*, osc::sim::Vector3>, 2> sent{{{&a, place_a}, {&b, place_b}}};
+    for (const auto& [u, place] : sent) {
+        const f32 off = std::hypot(place.x - 60.5f, place.z - 60.5f);
+        CHECK(off > 1.0f);
+        CHECK(off < 6.0f);
+    }
+    const auto waits = [](const Unit& u) {
+        return u.has_unit_state(osc::sim::UnitState::WaitForFerry);
+    };
+    bool held = true;
+    osc::test::tick_until(
+        [&] {
+            w.sim.tick();
+            for (const auto& [u, place] : sent) {
+                const auto& taken = u->order_reservation();
+                const bool on_place = taken.held &&
+                                      taken.reserved.x0 == static_cast<int>(place.x) &&
+                                      taken.reserved.z0 == static_cast<int>(place.z);
+                held = held && (waits(*u) ? !taken.held : on_place && u->navigator().busy());
+            }
+        },
+        "both wait for a ferry", 400, [&] { return waits(a) && waits(b); });
+    CHECK(held);
+    for (const auto& [u, place] : sent) {
+        CHECK_FALSE(u->navigator().busy());
+        CHECK(std::hypot(u->position().x - place.x, u->position().z - place.z) < 1.0f);
+    }
 }
