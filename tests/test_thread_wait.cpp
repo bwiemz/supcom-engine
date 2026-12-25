@@ -6,13 +6,16 @@
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
 #include "lua/sim_bindings.hpp"
+#include "sim/manipulator.hpp"
 #include "sim/saved_game.hpp"
 #include "sim/sim_snapshot.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/thread_manager.hpp"
+#include "sim/unit.hpp"
 #include "sim/waitable.hpp"
 #include "ui/ui_control.hpp"
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -787,4 +790,91 @@ TEST_CASE("Multiple threads waiting on the same Waitable all wake in FIFO order"
                             "table.concat(wake_order, ','))"));
     CHECK(tm.active_count() == 0);
     g_wait = nullptr;
+}
+
+namespace {
+
+struct EventSim {
+    osc::lua::LuaState state;
+    osc::sim::SimState sim{state.raw(), nullptr};
+
+    EventSim() {
+        lua_State* L = state.raw();
+        osc::lua::register_moho_bindings(state, sim);
+        osc::lua::register_sim_bindings(state, sim);
+        lua_register(L, "Sleep", sleep_ticks);
+        sim.add_army("ARMY_1", "ARMY_1");
+        osc::sim::GameSetup game;
+        game.scenario = "/maps/test/test_scenario.lua";
+        game.seed = 19;
+        sim.set_game_setup(game);
+        lua_settop(L, 0);
+    }
+
+    void spawn() {
+        lua_State* L = state.raw();
+        auto unit = std::make_unique<osc::sim::Unit>();
+        unit->set_army(0);
+        osc::sim::Unit* raw = unit.get();
+        sim.entity_registry().register_entity(std::move(unit));
+        lua_newtable(L);
+        lua_pushstring(L, "_c_object");
+        lua_pushlightuserdata(L, raw);
+        lua_rawset(L, -3);
+        lua_pushvalue(L, -1);
+        raw->set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
+        lua_pushstring(L, "u");
+        lua_insert(L, -2);
+        lua_rawset(L, LUA_GLOBALSINDEX);
+    }
+
+    void run(const std::string& code) {
+        const auto r = state.do_string(code);
+        INFO((r.ok() ? std::string() : r.error().message));
+        REQUIRE(r.ok());
+    }
+    std::string text(const char* name) { return global_text(state.raw(), name); }
+};
+
+} // namespace
+
+TEST_CASE("WaitFor takes an event, and raises Moho's errors for no object or a destroyed one",
+          "[threads]") {
+    const char* const expected = "Expected a game object. (Did you call with '.' instead of ':'?)";
+    const char* const destroyed = "Game object has been destroyed";
+    struct Case {
+        const char* setup;
+        int ticks; // between the setup and the wait
+        const char* error;
+        bool goes_on;
+    };
+    const Case c = GENERATE_COPY(values<Case>({
+        {"e = nil", 0, expected, false},
+        {"e = 5", 0, expected, false},
+        {"e = {}", 0, expected, false},
+        {"e = CreateRotator(u, 0, 'y', 90, 1) e:Destroy()", 0, destroyed, false},
+        {"e = CreateRotator(u, 0, 'y', 90, 1) e:Destroy()", 2, destroyed, false},
+        {"e = CreateEconomyEvent(u, 0, 0, 5) RemoveEconomyEvent(u, e)", 0, destroyed, false},
+        {"e = CreateEconomyEvent(u, 0, 0, 5) RemoveEconomyEvent(u, e)", 2, destroyed, false},
+        {"e = CreateEconomyEvent(u, 0, 0, 0.1)", 3, nullptr, true},
+        {"e = CreateEconomyEvent(u, 0, 0, 5)", 2, nullptr, false},
+        {"e = CreateRotator(u, 0, 'y', 90)", 2, nullptr, true},
+        {"e = CreateRotator(u, 0, 'y', 90, 1)", 2, nullptr, false},
+    }));
+    CAPTURE(c.setup, c.ticks);
+    EventSim s;
+    s.spawn();
+    s.run(c.setup);
+    for (int i = 0; i < c.ticks; ++i) {
+        s.sim.tick();
+    }
+    const osc::test::LogCapture log;
+    s.run("out = 'waits' ForkThread(function() WaitFor(e) out = 'goes on' end)");
+    s.sim.tick();
+    CHECK(s.text("out") == (c.goes_on ? "goes on" : "waits"));
+    CHECK(s.sim.thread_manager().active_count() == (c.error || c.goes_on ? 0u : 1u));
+    CHECK(log.count("Thread error") == (c.error ? 1u : 0u));
+    if (c.error) {
+        CHECK(log.count(c.error) == 1);
+    }
 }

@@ -3675,15 +3675,40 @@ static int l_CreateResourceDeposit(lua_State* L) {
     return 0;
 }
 
+/// Moho's SCR_FromLua_CScriptEvent; null for an economy event that finished and was freed.
+static sim::Waitable* check_event(lua_State* L, int idx) {
+    CObjectFields f;
+    if (osc_get_cobject(L, idx, f)) {
+        auto* event = static_cast<sim::Waitable*>(f.c_object);
+        if (event && !event->is_cancelled()) {
+            return event;
+        }
+        if (f.has_c_object) {
+            luaL_error(L, "Game object has been destroyed");
+            return nullptr;
+        }
+        lua_pushstring(L, "_c_finished");
+        lua_rawget(L, idx);
+        const bool finished = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+        if (finished) {
+            return nullptr;
+        }
+    }
+    luaL_error(L, "Expected a game object. (Did you call with '.' instead of ':'?)");
+    return nullptr;
+}
+
 // ====================================================================
 // WaitFor(waitable) — yield until manipulator/economy event completes
 // ====================================================================
 static int l_WaitFor(lua_State* L) {
-    auto* waitable = static_cast<sim::Waitable*>(osc_rawget_cobject(L, 1));
-    if (!waitable || waitable->is_cancelled()) return 0;
+    auto* waitable = check_event(L, 1);
 
     // If already done, return immediately (no yield)
-    if (waitable->is_done()) return 0;
+    if (!waitable || waitable->is_done()) {
+        return 0;
+    }
     sim::ThreadManager::hold_wait_object(L, 1);
 
     // Yield with the waitable pointer as a lightuserdata sentinel.
