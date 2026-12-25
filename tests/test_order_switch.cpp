@@ -798,3 +798,76 @@ TEST_CASE("A unit that comes in reach of what it attacks stops the tick after it
     w.sim.tick();
     CHECK_FALSE(b.navigator().is_moving());
 }
+
+namespace {
+
+bool thinks_where_it_stands(const Unit& u) {
+    const osc::sim::Vector3* to = u.navigator().waypoint();
+    REQUIRE(to);
+    return std::abs(to->x - u.position().x) <= 0.5f && std::abs(to->z - u.position().z) <= 0.5f;
+}
+
+} // namespace
+
+TEST_CASE("A walk whose order is dragged, within its goal's cell too, is searched again from where "
+          "the unit stands in the tick of the drag",
+          "[order-switch]") {
+    struct Case {
+        const char* what;
+        std::optional<std::pair<f32, f32>> to;
+    };
+    const Case c = GENERATE(Case{"not dragged", std::nullopt},
+                            Case{"within the cell", std::pair{110.7f, 60.3f}},
+                            Case{"to another cell", std::pair{110.5f, 70.5f}});
+    CAPTURE(c.what);
+    World w;
+    Unit& b = *w.make("walker", 20.5f, 60.5f);
+    w.issue(b, CommandType::Move, 110.5f, 60.5f, true);
+    REQUIRE(w.cruise(b) > 0.19f);
+    REQUIRE_FALSE(thinks_where_it_stands(b));
+    if (c.to) {
+        move_order(w, b, b.command_queue().front().command_id, c.to->first, c.to->second);
+    }
+    w.sim.tick();
+    CHECK(thinks_where_it_stands(b) == c.to.has_value());
+    CHECK(b.navigator().goal().x == (c.to ? c.to->first : 110.5f));
+    CHECK(b.navigator().goal().z == (c.to ? c.to->second : 60.5f));
+}
+
+TEST_CASE("A land unit walking on a Transport order, or to a ferry beacon, heads for the new place "
+          "in the tick its order is dragged",
+          "[order-switch]") {
+    const bool ferry = GENERATE(false, true);
+    const bool dragged = GENERATE(false, true);
+    CAPTURE(ferry, dragged);
+    World w;
+    Unit& b = *w.make("helper", 20.5f, 60.5f);
+    EntityId next;
+    if (ferry) {
+        const Unit& beacon = *w.make("beacon", 110.5f, 60.5f);
+        next = w.make("beacon", 40.5f, 110.5f)->entity_id();
+        w.issue(b, CommandType::WaitForFerry, 110.5f, 60.5f, true, beacon.entity_id());
+    } else {
+        Unit& transport = *w.make("walker", 20.5f, 20.5f);
+        transport.add_category("TRANSPORTATION");
+        UnitCommand order;
+        order.type = CommandType::AssistMove;
+        order.target_pos = {110.5f, 10.0f, 60.5f};
+        w.sim.route_command({b.entity_id(), transport.entity_id()}, order, true);
+    }
+    REQUIRE(w.cruise(b) > 0.19f);
+    REQUIRE_FALSE(thinks_where_it_stands(b));
+    const osc::sim::Vector3 was = b.navigator().goal();
+    if (dragged) {
+        move_order(w, b, b.command_queue().front().command_id, 40.5f, 110.5f, next);
+    }
+    w.sim.tick();
+    CHECK(thinks_where_it_stands(b) == dragged);
+    CHECK(b.navigator().goal().x == (dragged ? 40.5f : was.x));
+    CHECK(b.navigator().goal().z == (dragged ? 110.5f : was.z));
+    for (int t = 0; t < 10; ++t) {
+        w.sim.tick();
+    }
+    CHECK(b.navigator().goal().x == (dragged ? 40.5f : was.x));
+    CHECK(b.navigator().goal().z == (dragged ? 110.5f : was.z));
+}

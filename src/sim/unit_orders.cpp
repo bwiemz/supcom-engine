@@ -1318,6 +1318,10 @@ bool Unit::walks_for(const UnitCommand& cmd, const EntityRegistry& registry) con
     case CommandType::Patrol:
     case CommandType::AggressiveMove: return cmd.patrol_moving;
     case CommandType::Sacrifice: return cmd.approached && !cmd.started && navigator_.busy();
+    case CommandType::AssistMove:
+        return cmd.assist_phase == AssistPhase::Walking && !cmd.assigned_id;
+    case CommandType::WaitForFerry:
+        return !has_unit_state(UnitState::WaitForFerry) && !cmd.assigned_id && navigator_.busy();
     case CommandType::Guard: {
         const Entity* ward = cmd.target_id ? registry.find(cmd.target_id) : nullptr;
         return ward && !ward->destroyed() && ward->is_unit() && cmd.goal_prepared &&
@@ -1329,8 +1333,8 @@ bool Unit::walks_for(const UnitCommand& cmd, const EntityRegistry& registry) con
 
 void Unit::walk_to_moved(UnitCommand& cmd, SimContext& ctx) {
     if (cmd.type == CommandType::Move || cmd.type == CommandType::Patrol ||
-        cmd.type == CommandType::AggressiveMove) {
-        set_path_goal(move_goal(cmd, ctx), ctx);
+        cmd.type == CommandType::AggressiveMove || cmd.type == CommandType::AssistMove) {
+        set_task_goal(move_goal(cmd, ctx), ctx);
         return;
     }
     Vector3 to = cmd.target_pos;
@@ -1338,7 +1342,7 @@ void Unit::walk_to_moved(UnitCommand& cmd, SimContext& ctx) {
         to = target->is_unit() ? static_cast<const Unit*>(target)->target_point(cmd.target_point)
                                : target->position();
     }
-    set_path_goal(to, ctx);
+    set_task_goal(to, ctx);
 }
 
 namespace {
