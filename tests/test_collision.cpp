@@ -397,7 +397,7 @@ TEST_CASE("a beam stops at a dying unit as at a living one", "[collision]") {
         beam->set_beam_launcher_id(shooter);
         beam->beam_setup().length = 20;
         const EntityId beam_id = reg.register_entity(std::move(beam));
-        osc::sim::check_collision_beam(sim, nullptr, beam_id, false);
+        osc::sim::check_collision_beam(sim, nullptr, beam_id);
         // As far as its centre (its face is at 104)
         CHECK(reg.find(beam_id)->beam_endpoint().z == Approx(105.0f));
     }
@@ -418,7 +418,7 @@ TEST_CASE("a beam from inside a shield meets it where it leaves, as Moho's", "[c
     beam->set_beam_launcher_id(shooter);
     beam->beam_setup().length = 20;
     const EntityId beam_id = reg.register_entity(std::move(beam));
-    osc::sim::check_collision_beam(sim, nullptr, beam_id, false);
+    osc::sim::check_collision_beam(sim, nullptr, beam_id);
     // On the bubble, ahead: not at the muzzle, and not at its full length.
     const Vector3 end = reg.find(beam_id)->beam_endpoint();
     const f32 dy = end.y;
@@ -461,7 +461,7 @@ TEST_CASE("a beam passes what has no OnCollisionCheckWeapon or fails it", "[coll
     beam->beam_setup().weapon = 0;
     beam->beam_setup().length = 20;
     const EntityId beam_id = reg.register_entity(std::move(beam));
-    osc::sim::check_collision_beam(sim, L, beam_id, false);
+    osc::sim::check_collision_beam(sim, L, beam_id);
     // The tank's: as far as its centre
     CHECK(reg.find(beam_id)->beam_endpoint().z == Approx(110.0f));
 }
@@ -1712,7 +1712,7 @@ TEST_CASE("a beam passes a prop, unasked, even one whose script would let it hit
     beam->beam_setup().weapon = 0;
     beam->beam_setup().length = 20;
     const EntityId beam_id = reg.register_entity(std::move(beam));
-    osc::sim::check_collision_beam(sim, L, beam_id, false);
+    osc::sim::check_collision_beam(sim, L, beam_id);
     CHECK(global_number(L, "asked") == 0);
     CHECK(reg.find(beam_id)->beam_endpoint().z == Approx(110.0f)); // the tank's centre
 }
@@ -2041,7 +2041,7 @@ TEST_CASE("a beam stops at a unit destroyed earlier in its tick, and not once th
         beam->set_beam_launcher_id(shooter);
         beam->beam_setup().length = 20;
         const EntityId beam_id = reg.register_entity(std::move(beam));
-        osc::sim::check_collision_beam(sim, nullptr, beam_id, false);
+        osc::sim::check_collision_beam(sim, nullptr, beam_id);
         CHECK(reg.find(beam_id)->beam_endpoint().z == Approx(tick_over ? 120.0f : 105.0f));
     }
 }
@@ -2095,7 +2095,7 @@ struct BeamScene {
     /// One check: the kind its OnImpact heard.
     std::string check() {
         run_lua(L, "kind = nil");
-        osc::sim::check_collision_beam(sim, L, beam_id, false);
+        osc::sim::check_collision_beam(sim, L, beam_id);
         lua_getglobal(L, "kind");
         const char* k = lua_tostring(L, -1);
         std::string kind = k ? k : "(none)";
@@ -2611,7 +2611,7 @@ TEST_CASE("a beam goes through an aircraft that isn't its unit's enemy, as Moho'
         beam->beam_setup().weapon = 0;
         beam->beam_setup().length = 20;
         const EntityId beam_id = w.reg.register_entity(std::move(beam));
-        osc::sim::check_collision_beam(w.sim, w.L, beam_id, false);
+        osc::sim::check_collision_beam(w.sim, w.L, beam_id);
         return w.reg.find(beam_id)->beam_endpoint().z;
     };
     for (const InTheWay& c : {InTheWay{"an ally's gunship", 1, "Air", true, false},

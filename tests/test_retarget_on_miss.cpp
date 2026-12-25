@@ -336,9 +336,9 @@ TEST_CASE("A ReTargetOnMiss weapon's beam tells it whether each check struck its
     beam->beam_setup().length = 20;
     beam->set_position({64.0f, 9.0f, 64.0f});
     const EntityId beam_id = s.registry().register_entity(std::move(beam));
-    osc::sim::check_collision_beam(s.sim, nullptr, beam_id, false);
+    osc::sim::check_collision_beam(s.sim, nullptr, beam_id);
     CHECK(gun.retarget_misses == 1);
-    osc::sim::check_collision_beam(s.sim, nullptr, beam_id, false);
+    osc::sim::check_collision_beam(s.sim, nullptr, beam_id);
     CHECK(gun.retarget_misses == 2);
 }
 
@@ -363,7 +363,7 @@ TEST_CASE("A ReTargetOnMiss weapon's beam check that strikes its target starts t
     beam->beam_setup().weapon = 0;
     beam->beam_setup().length = 20;
     const EntityId beam_id = s.registry().register_entity(std::move(beam));
-    osc::sim::check_collision_beam(s.sim, nullptr, beam_id, false);
+    osc::sim::check_collision_beam(s.sim, nullptr, beam_id);
     CHECK(gun.retarget_misses == 0);
 }
 

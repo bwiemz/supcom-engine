@@ -2204,6 +2204,127 @@ TEST_CASE("A beam deals its damage at its place in the entity walk, after its un
     CHECK(w.run(std::string("assert(after_beam == ") + (beam_first ? "true" : "false") + ")"));
 }
 
+namespace {
+
+struct BeamScene : Phases {
+    Weapon* gun = nullptr;
+
+    BeamScene() {
+        Unit& launcher = make("launcher", "tank", 1, 100.0f, 100.0f);
+        gun = &arm(launcher, nullptr);
+        make("shooter", "tank", 1, 90.0f, 110.0f);
+        give_box(make("target", "tank", 1, 100.0f, 110.0f));
+        REQUIRE(run("function target:OnCollisionCheck(other) return true end"
+                    " Beam = moho.CollisionBeamEntity struck = {} started = 0"));
+        lua_State* L = state.raw();
+        lua_newtable(L);
+        lua_pushstring(L, "_c_object");
+        lua_pushlightuserdata(L, gun);
+        lua_rawset(L, -3);
+        lua_pushstring(L, "unit");
+        lua_getglobal(L, "launcher");
+        lua_rawset(L, -3);
+        lua_setglobal(L, "gun");
+    }
+
+    osc::sim::Entity& beam(int interval, const std::string& on_enable,
+                           const std::string& on_impact = "") {
+        REQUIRE(run("beam = setmetatable({OnImpact = function(self, kind, other)"
+                    "   table.insert(struck, tostring(GetGameTick())) " +
+                    on_impact + " end, OnEnable = function(self) " + on_enable +
+                    " end}, {__index = Beam})"
+                    " Beam.__init(beam, {Weapon = gun, CollisionCheckInterval = " +
+                    std::to_string(interval) + "})"));
+        lua_State* L = state.raw();
+        lua_getglobal(L, "beam");
+        lua_pushstring(L, "_c_object");
+        lua_rawget(L, -2);
+        auto* e = static_cast<osc::sim::Entity*>(lua_touserdata(L, -1));
+        lua_settop(L, 0);
+        REQUIRE(e);
+        return *e;
+    }
+
+    std::vector<int> struck_since(int from) {
+        REQUIRE(run("listed = table.concat(struck, ' ')"));
+        std::istringstream in(text("listed"));
+        std::vector<int> out;
+        for (int t = 0; in >> t;) {
+            out.push_back(t - from);
+        }
+        return out;
+    }
+};
+
+} // namespace
+
+TEST_CASE("A beam enabled with SetBeamFx's check checks at once, and again in its next step",
+          "[tick-phases][walk]") {
+    const bool checks = GENERATE(false, true);
+    const bool stepped = GENERATE(false, true);
+    CAPTURE(checks, stepped);
+    BeamScene w;
+    // The shell enables it: made before the beam, ahead of the beam's step; made after, behind it
+    w.projectile_class("/shell", "OnImpact = function(self, kind, other)"
+                                 "   started = GetGameTick() Beam.Enable(beam) EM.Destroy(self)"
+                                 " end");
+    const auto shoot = [&] {
+        REQUIRE(w.run("shot = EM.CreateProjectile(shooter, '/shell', 0, 1, 0)"
+                      " PM.SetBallisticAcceleration(shot, 0) PM.SetVelocity(shot, 35, 0, 0)"));
+    };
+    if (!stepped) {
+        shoot();
+    }
+    w.beam(2, std::string("Beam.SetBeamFx(self, {}, ") + (checks ? "true" : "false") + ")");
+    if (stepped) {
+        shoot();
+    }
+    tick_until([&] { w.sim.tick(); }, "the shell enables the beam", 40,
+               [&] { return w.number("started") != 0; });
+    for (int i = 0; i < 7; ++i) {
+        w.sim.tick();
+    }
+    std::vector<int> expected = stepped ? std::vector<int>{1, 4, 7} : std::vector<int>{0, 3, 6};
+    if (checks) {
+        expected.insert(expected.begin(), 0);
+    }
+    CHECK(w.struck_since(static_cast<int>(w.number("started"))) == expected);
+}
+
+TEST_CASE("SetBeamFx's check on a beam already on leaves its countdown as it was",
+          "[tick-phases][walk]") {
+    const bool checks = GENERATE(false, true);
+    CAPTURE(checks);
+    BeamScene w;
+    const osc::sim::Entity& beam = w.beam(4, "");
+    REQUIRE(w.run("Beam.Enable(beam)"));
+    w.sim.tick();
+    const auto first = static_cast<int>(w.sim.tick_count());
+    w.sim.tick();
+    REQUIRE(w.struck_since(first) == std::vector<int>{0});
+    REQUIRE(beam.beam_setup().check_clock == 3);
+    REQUIRE(w.run(std::string("Beam.SetBeamFx(beam, {}, ") + (checks ? "true" : "false") + ")"));
+    CHECK(beam.beam_setup().check_clock == 3);
+    for (int i = 0; i < 4; ++i) {
+        w.sim.tick();
+    }
+    CHECK(w.struck_since(first) == (checks ? std::vector<int>{0, 1, 5} : std::vector<int>{0, 5}));
+}
+
+TEST_CASE("A beam's OnImpact during SetBeamFx's check may destroy the beam or its launcher",
+          "[tick-phases][walk]") {
+    const std::string gone = GENERATE("", "self", "launcher");
+    CAPTURE(gone);
+    BeamScene w;
+    w.beam(0, "Beam.SetBeamFx(self, {}, true)", gone.empty() ? "" : "EM.Destroy(" + gone + ")");
+    REQUIRE(w.run("ForkThread(function() started = GetGameTick() Beam.Enable(beam) end)"));
+    for (int i = 0; i < 3; ++i) {
+        w.sim.tick();
+    }
+    const std::vector<int> struck = w.struck_since(static_cast<int>(w.number("started")));
+    CHECK(struck == (gone.empty() ? std::vector<int>{0, 0, 1, 2} : std::vector<int>{0}));
+}
+
 TEST_CASE("A downed aircraft's OnImpact runs in its own step: a shot it makes moves that tick",
           "[tick-phases][walk]") {
     Phases w;

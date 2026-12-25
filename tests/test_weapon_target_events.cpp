@@ -6,12 +6,15 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "lua/lua_state.hpp"
+#include "lua/moho_bindings.hpp"
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
 #include "sim/entity_registry.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
+#include "sim/unit_command.hpp"
 #include "sim/weapon.hpp"
 #include "support/tick_until.hpp"
 
@@ -20,6 +23,7 @@ extern "C" {
 #include <lua.h>
 }
 
+#include <cmath>
 #include <memory>
 #include <string>
 #include <utility>
@@ -102,6 +106,14 @@ struct Scene {
         std::string text = lua_isstring(g.L, -1) ? lua_tostring(g.L, -1) : "";
         lua_pop(g.L, 1);
         return text;
+    }
+
+    double number(const char* global) {
+        lua_pushstring(g.L, global);
+        lua_gettable(g.L, LUA_GLOBALSINDEX);
+        const double v = lua_tonumber(g.L, -1);
+        lua_pop(g.L, 1);
+        return v;
     }
 
     // The gun takes the near enemy.
@@ -253,5 +265,137 @@ TEST_CASE("A gun holds its fire at a target that is dying", "[weapon][target-eve
         s.sim.tick();
         CHECK(s.gun->target_entity_id == s.near->entity_id());
         CHECK(s.heard() == (dying ? "got " : "got fire "));
+    }
+}
+
+namespace {
+
+double fire_clock_pct(Scene& s) {
+    osc::lua::LuaState lua;
+    osc::lua::register_moho_bindings(lua, s.sim);
+    lua_State* L = lua.raw();
+    lua_newtable(L);
+    lua_pushstring(L, "_c_object");
+    lua_pushlightuserdata(L, s.gun);
+    lua_rawset(L, -3);
+    lua_setglobal(L, "gun");
+    REQUIRE(lua.do_string("pct = moho.weapon_methods.GetFireClockPct(gun)").ok());
+    lua_getglobal(L, "pct");
+    REQUIRE(lua_type(L, -1) == LUA_TNUMBER);
+    return lua_tonumber(L, -1);
+}
+
+} // namespace
+
+TEST_CASE("A gun's rate of fire becomes whole ticks between shots as Moho rounds 10 / rate",
+          "[weapon][target-events][fire-clock]") {
+    struct Case {
+        f32 rate;
+        osc::u32 clock;
+        osc::u32 shots;
+    };
+    // 10 / 4 is a half, to even; 10 / (4 / 3) is 7.5 as a float, less as a double
+    for (const Case& c :
+         {Case{0.0f, 0x80000000u, 1}, Case{1.0f, 10, 5}, Case{4.0f, 2, 25}, Case{5.0f, 2, 25},
+          Case{4.0f / 3.0f, 8, 7}, Case{1.25f, 8, 7}, Case{20.0f, 1, 50}, Case{25.0f, 1, 50}}) {
+        CAPTURE(c.rate);
+        Scene s;
+        s.engage();
+        REQUIRE(lua_dostring(s.g.L, "fires = 0 gun.OnFire = function() fires = fires + 1 end") ==
+                0);
+        s.gun->rate_of_fire = c.rate;
+        s.gun->fire_clock = 0;
+        s.sim.tick();
+        CHECK(s.gun->fire_clock == c.clock);
+        CHECK(fire_clock_pct(s) == 0.0);
+        s.sim.tick();
+        const double pct = fire_clock_pct(s);
+        CHECK(std::isfinite(pct));
+        CHECK(pct >= 0.0);
+        CHECK(pct <= 1.0);
+        for (int i = 2; i < 50; ++i) {
+            s.sim.tick();
+        }
+        CHECK(s.number("fires") == c.shots);
+        CHECK(s.gun->shots_at_target == c.shots);
+    }
+}
+
+TEST_CASE("A gun's automatic fire doesn't ask its script's CanWeaponFire",
+          "[weapon][target-events][fire-clock]") {
+    for (const char* answer : {"false", "true"}) {
+        CAPTURE(answer);
+        Scene s;
+        s.engage();
+        const std::string script = std::string("gun.OnFire = function() heard = heard .. 'fire ' "
+                                               "end gun.CanWeaponFire = function() heard = heard "
+                                               ".. 'asked ' return ") +
+                                   answer + " end";
+        REQUIRE(lua_dostring(s.g.L, script.c_str()) == 0);
+        s.gun->fire_clock = 0;
+        s.sim.tick();
+        CHECK(s.heard() == "got fire ");
+        CHECK(s.gun->fire_clock == 10);
+        CHECK(s.gun->shots_at_target == 1);
+        for (int i = 0; i < 10; ++i) {
+            s.sim.tick();
+        }
+        CHECK(s.heard() == "got fire fire ");
+        CHECK(s.gun->fire_clock == 10);
+        CHECK(s.gun->shots_at_target == 2);
+    }
+}
+
+TEST_CASE("A gun fired by an order asks its script's CanWeaponFire",
+          "[weapon][target-events][fire-clock]") {
+    for (const bool allowed : {false, true}) {
+        CAPTURE(allowed);
+        Scene s;
+        const std::string script = std::string("gun.OnFire = function() heard = heard .. 'fire ' "
+                                               "end gun.CanWeaponFire = function() heard = heard "
+                                               ".. 'asked ' return ") +
+                                   (allowed ? "true" : "false") + " end";
+        REQUIRE(lua_dostring(s.g.L, script.c_str()) == 0);
+        s.gun->manual_fire = true;
+        s.gun->overcharge = true;
+        s.tank->add_command_cap("RULEUCC_Overcharge");
+        osc::sim::UnitCommand order;
+        order.type = osc::sim::CommandType::Overcharge;
+        order.target_id = s.near->entity_id();
+        order.target_pos = s.near->position();
+        s.tank->push_command(order, true);
+        tick_until([&] { s.sim.tick(); }, "the gun asks its script", 20,
+                   [&] { return s.heard().find("asked ") != std::string::npos; });
+        CHECK(s.heard() == (allowed ? "got asked fire " : "got asked "));
+        CHECK(s.gun->fire_clock == (allowed ? 10u : 0u));
+    }
+}
+
+TEST_CASE("A gun whose OnFire ends its unit stops there", "[weapon][target-events][fire-clock]") {
+    for (const bool ends : {false, true}) {
+        CAPTURE(ends);
+        Scene s;
+        s.engage();
+        lua_pushlightuserdata(s.g.L, &s);
+        lua_pushcclosure(
+            s.g.L,
+            [](lua_State* L) {
+                auto* scene = static_cast<Scene*>(lua_touserdata(L, lua_upvalueindex(1)));
+                scene->sim.entity_registry().destroy(*scene->tank);
+                return 0;
+            },
+            1);
+        lua_setglobal(s.g.L, "end_unit");
+        REQUIRE(lua_dostring(s.g.L,
+                             ends ? "gun.OnFire = function() heard = heard .. 'fire ' "
+                                    "end_unit() end"
+                                  : "gun.OnFire = function() heard = heard .. 'fire ' end") == 0);
+        const EntityId tank_id = s.tank->entity_id();
+        s.gun->fire_clock = 0;
+        for (int i = 0; i < 12; ++i) {
+            s.sim.tick();
+        }
+        CHECK(s.heard() == (ends ? "got fire " : "got fire fire "));
+        CHECK((s.sim.entity_registry().find(tank_id) == nullptr) == ends);
     }
 }

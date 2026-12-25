@@ -156,13 +156,13 @@ f32 struck_reach(const Entity& hit, const Vector3& from, f32 met) {
 
 } // namespace
 
-void check_collision_beam(SimState& sim, lua_State* L, EntityId beam_id, bool before_step) {
+void check_collision_beam(SimState& sim, lua_State* L, EntityId beam_id) {
     EntityRegistry& registry = sim.entity_registry();
     Entity* beam = registry.find(beam_id);
     if (!beam || beam->destroyed() || !beam->is_collision_beam()) return;
     const std::optional<Vector3> facing = pose(registry, *beam);
     if (!facing) return;
-    beam->beam_setup().check_clock = beam->beam_setup().check_interval + (before_step ? 1 : 0);
+    beam->beam_setup().check_clock = beam->beam_setup().check_interval;
 
     const EntityId launcher_id = beam->beam_launcher_id();
     const Vector3 from = beam->pending_position();
@@ -366,7 +366,7 @@ bool step_collision_beam(SimState& sim, lua_State* L, Entity& beam) {
         reach_on(beam, *facing);
         return true;
     }
-    check_collision_beam(sim, L, beam.entity_id(), false);
+    check_collision_beam(sim, L, beam.entity_id());
     return true;
 }
 

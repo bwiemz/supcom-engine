@@ -448,20 +448,21 @@ static int proj_CreateChildProjectile(lua_State* L) {
     auto* sim = get_sim(L);
     if (!sim) { lua_pushnil(L); return 1; }
 
-    // Its own blueprint (script class, mesh), its parent's flight: speed,
-    // orientation and target. Retail's split missiles and cluster shells.
+    // Its own blueprint (script class, mesh), its parent's place, orientation
+    // and target. Retail's split missiles and cluster shells.
     auto child = sim->entity_registry().create_projectile();
     child->set_blueprint_id(lowercase_arg(L, 2));
     child->set_position(parent->position());
     child->set_orientation(parent->orientation());
     child->set_army(parent->army());
     child->launcher_id = parent->launcher_id;
-    child->velocity = parent->velocity;
     child->target_entity_id = parent->target_entity_id;
     child->target_point = parent->target_point;
     child->target_position = parent->target_position;
     child->has_target_position = parent->has_target_position;
-    apply_script_projectile_physics(L, *child);
+    const f32 speed = apply_script_projectile_physics(L, *child);
+    const sim::Vector3 ahead = sim::forward_moho(child->orientation());
+    child->velocity = {ahead.x * speed, ahead.y * speed, ahead.z * speed};
     child->arm_lost_target_aim(sim->entity_registry());
 
     sim::EntityId child_id = sim->entity_registry().register_entity(std::move(child));
