@@ -634,8 +634,9 @@ TEST_CASE("A factory guarding a factory sends the order it takes round as the gu
                                   ")\n"
                                   "IssueFactoryAssist({b}, __osc_a)\n"
                                   "__osc_b = b\n"));
-        h.sim.tick();
-        h.sim.tick();
+        for (int i = 0; i < 7; ++i) {
+            h.sim.tick();
+        }
         REQUIRE(h.state.do_string(
             "if not moho.unit_methods.IsUnitState(__osc_b, 'Building') then error('B idle') end"));
         CHECK(factory_orders(*a) ==
@@ -2112,4 +2113,173 @@ TEST_CASE("IssueStop queues a Stop behind the build under way, which finishes",
     REQUIRE(built);
     CHECK_FALSE(built->destroyed());
     CHECK_FALSE(built->is_being_built());
+}
+
+namespace {
+
+/// Factories in a row, 10 apart, making more than their builds use: `count` of them, as the Lua
+/// globals f1, f2...
+struct AssistHarness : BuildRuleHarness {
+    std::vector<osc::sim::Unit*> f;
+    int now = 0;
+
+    explicit AssistHarness(int count) {
+        REQUIRE(state.do_string("local bp = __blueprints.test_factory\n"
+                                "bp.Economy.BuildableCategory = {'MOBILE LAND'}\n"
+                                "bp.General.CommandCaps.RULEUCC_Guard = true\n"));
+        run("for i = 1, " + std::to_string(count) +
+            " do _G['f' .. i] = CreateUnit('test_factory', 1, 10 * i, 0, 0) end");
+        for (int i = 1; i <= count; ++i) {
+            lua_getglobal(state.raw(), ("f" + std::to_string(i)).c_str());
+            lua_pushstring(state.raw(), "_c_object");
+            lua_rawget(state.raw(), -2);
+            f.push_back(static_cast<osc::sim::Unit*>(lua_touserdata(state.raw(), -1)));
+            lua_pop(state.raw(), 2);
+            REQUIRE(f.back());
+            auto& economy = f.back()->economy();
+            economy.production_mass = economy.production_energy = 100.0;
+            economy.production_active = economy.natural_producer = true;
+        }
+    }
+    void run(const std::string& code) {
+        const auto r = state.do_string(code);
+        if (!r) {
+            FAIL(r.error().message);
+        }
+    }
+    void tick() {
+        sim.tick();
+        ++now;
+    }
+    void tick_to(int then) {
+        while (now < then) {
+            tick();
+        }
+    }
+    /// The tick `u` next begins a build at.
+    int next_build(const osc::sim::Unit& u) {
+        tick_until([&] { tick(); }, "the build under way ends", 400,
+                   [&] { return !u.is_building(); });
+        return begins(u);
+    }
+    int begins(const osc::sim::Unit& u) {
+        tick_until([&] { tick(); }, "a build begins", 400, [&] { return u.is_building(); });
+        return now;
+    }
+    /// The tick `u`'s build under way is done at.
+    int built(const osc::sim::Unit& u) {
+        tick_until([&] { tick(); }, "the build is done", 400, [&] { return !u.is_building(); });
+        return now;
+    }
+};
+
+} // namespace
+
+TEST_CASE("A factory assisting another begins its builds when the original game's does",
+          "[session][rules]") {
+    AssistHarness h(2);
+    // As long as the build of the game measured, where the helper began at ticks 14 and 155.
+    h.run("__blueprints.test_tank.Economy.BuildTime = 266");
+    h.tick_to(7);
+    h.run("IssueBuildFactory({f1}, 'test_tank', 9)\n"
+          "IssueFactoryAssist({f2}, f1)");
+    CHECK(h.begins(*h.f[0]) == 8);
+    CHECK(h.begins(*h.f[1]) == 14);
+    CHECK(h.next_build(*h.f[1]) == 155);
+}
+
+TEST_CASE("A factory assisting another looks for work every 6 ticks, and begins it 6 later",
+          "[session][rules]") {
+    const auto [given, begins] = GENERATE(table<int, int>({{0, 7}, {1, 13}, {6, 13}, {7, 19}}));
+    CAPTURE(given);
+    AssistHarness h(2);
+    h.run("IssueFactoryAssist({f2}, f1)");
+    h.tick_to(given);
+    h.run("IssueBuildFactory({f1}, 'test_tank', 2)");
+    CHECK(h.begins(*h.f[1]) == begins);
+}
+
+TEST_CASE("A factory assisting another looks for work as its last build rolls off",
+          "[session][rules]") {
+    const auto [busy, waits] = GENERATE(table<int, int>({{0, 7}, {5, 16}, {12, 25}}));
+    CAPTURE(busy);
+    AssistHarness h(2);
+    h.run("IssueBuildFactory({f1}, 'test_tank', 9)\n"
+          "IssueFactoryAssist({f2}, f1)");
+    h.begins(*h.f[1]);
+    const int built = h.built(*h.f[1]);
+    h.f[1]->set_busy(busy > 0);
+    h.tick_to(built + busy);
+    h.f[1]->set_busy(false);
+    CHECK(h.begins(*h.f[1]) == built + waits);
+}
+
+TEST_CASE("A factory's own builds begin 6 ticks after its guard finds them", "[session][rules]") {
+    const std::string own = GENERATE("two orders", "an order of two", "a repeating order");
+    const bool guards = GENERATE(true, false);
+    CAPTURE(own, guards);
+    AssistHarness h(2);
+    if (guards) {
+        h.run("IssueFactoryAssist({f2}, f1)");
+    }
+    h.run("IssueBuildFactory({f2}, 'test_tank', 1)");
+    if (own == "two orders") {
+        h.run("IssueBuildFactory({f2}, 'test_experimental', 1)");
+    } else if (own == "an order of two") {
+        h.f[1]->increase_build_count(1, 1);
+    } else {
+        h.f[1]->set_repeat_queue(true);
+    }
+    CHECK(h.begins(*h.f[1]) == (guards ? 7 : 1));
+    int wait = guards ? 7 : 1;
+    if (!guards && own == "a repeating order") {
+        wait = 2;
+    }
+    int built = 0;
+    if (!guards && own == "an order of two") {
+        tick_until([&] { h.tick(); }, "the first is built", 100,
+                   [&] { return finished_units(h) == 1; });
+        built = h.now;
+    } else {
+        built = h.built(*h.f[1]);
+    }
+    CHECK(h.begins(*h.f[1]) == built + wait);
+}
+
+TEST_CASE("A paused factory takes a build for the one it assists, and begins it 9 ticks on at a "
+          "time",
+          "[session][rules]") {
+    const auto [paused, begins] = GENERATE(table<int, int>({{6, 7}, {7, 16}, {16, 25}}));
+    CAPTURE(paused);
+    AssistHarness h(2);
+    h.run("IssueBuildFactory({f1}, 'test_tank', 2)\n"
+          "IssueFactoryAssist({f2}, f1)");
+    h.f[1]->set_paused(true);
+    h.tick();
+    CHECK(h.f[0]->command_queue().size() == 1);
+    h.tick_to(paused);
+    h.f[1]->set_paused(false);
+    CHECK(h.begins(*h.f[1]) == begins);
+}
+
+TEST_CASE("At the unit cap an assisting factory takes the order and tries it at its build's ticks",
+          "[session][rules]") {
+    const auto [capped, begins] = GENERATE(table<int, int>({{0, 7}, {6, 7}, {7, 16}, {16, 25}}));
+    CAPTURE(capped);
+    AssistHarness h(2);
+    h.run("IssueBuildFactory({f1}, 'test_tank', 2)\n"
+          "IssueFactoryAssist({f2}, f1)");
+    if (capped > 0) {
+        h.sim.get_army(0)->set_unit_cap(2);
+    }
+    h.tick_to(capped);
+    if (capped > 0) {
+        CHECK(h.f[0]->command_queue().size() == 1);
+        CHECK(h.f[1]->assist_pending_bp() == "test_tank");
+        CHECK_FALSE(h.f[1]->is_building());
+    }
+    h.f[0]->set_paused(true);
+    h.sim.get_army(0)->set_unit_cap(100);
+    CHECK(h.begins(*h.f[1]) == begins);
+    CHECK(h.f[0]->command_queue().size() == 1);
 }
