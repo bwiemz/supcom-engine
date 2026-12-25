@@ -194,21 +194,29 @@ TEST_CASE("A jammer's fake the army knows fake adds nothing, and goes", "[influe
     CHECK(cell(map, 40, 40, ThreatType::Overall) == 0.0f);
 }
 
-TEST_CASE("An ally's units count only as Overall, Unknown, Structures and Air", "[influence]") {
+TEST_CASE("An ally's units and the owner's own add no threat", "[influence]") {
+    // CInfluenceMap::Update goes to the next entry past an allied one's decay
     InfluenceMap map(512, 512, 3);
     map.report(unit(1), 2, {40, 0, 40}, tank()); // army 2 is allied with the owner
+    map.report(unit(2), 0, {40, 0, 40}, structure());
     update(map, true);
-    CHECK_THAT(cell(map, 40, 40, ThreatType::Overall), WithinAbs(10.0, 1e-5));
-    CHECK_THAT(cell(map, 40, 40, ThreatType::Unknown), WithinAbs(10.0, 1e-5));
-    CHECK(cell(map, 40, 40, ThreatType::Land) == 0.0f);
-    CHECK(cell(map, 40, 40, ThreatType::AntiSurface) == 0.0f);
+    for (int type = 0; type <= static_cast<int>(ThreatType::Unknown); ++type) {
+        CAPTURE(type);
+        CHECK(cell(map, 40, 40, static_cast<ThreatType>(type)) == 0.0f);
+    }
 
-    // Asked for one army, only its units count.
-    map.report(unit(2), 1, {40, 0, 40}, tank());
+    map.report(unit(3), 1, {40, 0, 40}, tank());
     update(map, true);
-    CHECK_THAT(cell(map, 40, 40, ThreatType::Overall, 1), WithinAbs(10.0, 1e-5));
-    CHECK_THAT(cell(map, 40, 40, ThreatType::Overall, 2), WithinAbs(10.0, 1e-5));
-    CHECK_THAT(cell(map, 40, 40, ThreatType::Overall), WithinAbs(20.0, 1e-5));
+    CHECK(cell(map, 40, 40, ThreatType::Overall) == 10.0f);
+    CHECK(cell(map, 40, 40, ThreatType::Land) == 10.0f);
+    CHECK(cell(map, 40, 40, ThreatType::Overall, 1) == 10.0f);
+    CHECK(cell(map, 40, 40, ThreatType::Overall, 2) == 0.0f);
+
+    for (int i = 0; i < 8; ++i) {
+        update(map);
+    }
+    CHECK_THAT(map.strength(unit(1)), WithinAbs(0.98, 1e-6));
+    CHECK(map.strength(unit(2)) == 1.0f);
 }
 
 TEST_CASE("A script's threat fades by its rate, and shows as Overall after an update",

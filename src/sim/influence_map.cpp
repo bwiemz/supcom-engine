@@ -224,7 +224,8 @@ void InfluenceMap::update(const std::function<bool(i32 army)>& allied_or_self,
             // What the army knows now of an enemy's unit that still exists:
             // its layer, and whether it has seen it closely (Moho reads the
             // recon flags; see the design's note on detail).
-            if (!allied_or_self(entry.source_army)) {
+            const bool counts = !allied_or_self(entry.source_army);
+            if (counts) {
                 if (const auto state = unit_state(id)) {
                     entry.layer = state->layer;
                     if (state->known_fake) entry.strength = 0.0f;
@@ -232,7 +233,7 @@ void InfluenceMap::update(const std::function<bool(i32 army)>& allied_or_self,
                 }
             }
 
-            if (entry.source_army >= 0 &&
+            if (counts && entry.source_army >= 0 &&
                 static_cast<size_t>(entry.source_army) < cell.threats.size()) {
                 Lanes& lanes = cell.threats[static_cast<size_t>(entry.source_army)];
                 const ThreatSource& src = entry.source;
