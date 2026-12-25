@@ -352,6 +352,104 @@ TEST_CASE("Vectors and quaternions share the one metatable FAF extends", "[quate
     )"));
 }
 
+TEST_CASE("MinLerp blends from L to R the short way round, as Moho's QuatLERP", "[quaternion]") {
+    SimLua s;
+    const auto expect = [&](const std::string& code, const std::array<float, 4>& want) {
+        INFO(code);
+        const auto got = s.quat(code);
+        for (size_t k = 0; k < 4; ++k) {
+            CHECK(got[k] == static_cast<double>(want[k]));
+        }
+    };
+    const std::string opposite = "{0, 0, 0, 1}, {0, -0.6, 0, -0.8})";
+    expect("MinLerp(0.25, " + opposite, {0.0f, 0.155962586f, 0.0f, 0.987763047f});
+    expect("MinLerp(0.5, " + opposite, {0.0f, 0.316227794f, 0.0f, 0.948683381f});
+    expect("MinLerp(0.25, {0, 0, 0, 1}, {0, 0.6, 0, 0.8})",
+           {0.0f, 0.155962586f, 0.0f, 0.987763047f});
+    expect("MinLerp(-3, " + opposite, {0.0f, 0.0f, 0.0f, 1.0f});
+    expect("MinLerp(7, " + opposite, {0.0f, 0.600000024f, 0.0f, 0.800000012f});
+    expect("MinLerp(1, {0, 0, 0, 2}, {0.0000005, 0, 0, 2})", {0.0f, 0.0f, 0.0f, 2.0f});
+    CHECK(s.check("assert(getmetatable(MinLerp(0.5, {0, 0, 0, 1}, {0, 1, 0, 0})) == "
+                  "getmetatable(Vector(0, 0, 0)))"));
+}
+
+TEST_CASE("MinSlerp turns from L to R the short way round, as Moho's SLERP", "[quaternion]") {
+    SimLua s;
+    const auto expect = [&](const std::string& code, const std::array<float, 4>& want) {
+        INFO(code);
+        const auto got = s.quat(code);
+        for (size_t k = 0; k < 4; ++k) {
+            CHECK(got[k] == static_cast<double>(want[k]));
+        }
+    };
+    // Worked out on an x87 at the original's 24-bit precision
+    const std::string opposite = "{0, 0, 0, 1}, {0, -0.6, 0, -0.8})";
+    expect("MinSlerp(0.25, " + opposite, {0.0f, 0.160182238f, 0.0f, 0.987087429f});
+    expect("MinSlerp(0.5, " + opposite, {0.0f, 0.316227764f, 0.0f, 0.948683262f});
+    expect("MinSlerp(0.25, {0.5, 0.5, -0.5, 0.5}, {0, -0.6, 0, -0.8})",
+           {0.393332362f, 0.559300721f, -0.393332362f, 0.614623487f});
+    expect("MinSlerp(-3, " + opposite, {0.0f, 0.0f, 0.0f, 0.99999994f});
+    expect("MinSlerp(7, " + opposite, {0.0f, 0.599999964f, 0.0f, 0.799999952f});
+    expect("MinSlerp(1, {0, 0, 0, 2}, {0.0000005, 0, 0, 2})", {0.0f, 0.0f, 0.0f, 2.0f});
+    const auto near = s.quat("MinSlerp(0.5, {0, 0, 0, 1}, {0.02, 0, 0, 0.9998})");
+    CHECK(near == s.quat("MinLerp(0.5, {0, 0, 0, 1}, {0.02, 0, 0, 0.9998})"));
+    CHECK(s.check("assert(getmetatable(MinSlerp(0.5, {0, 0, 0, 1}, {0, 1, 0, 0})) == "
+                  "getmetatable(Vector(0, 0, 0)))"));
+}
+
+TEST_CASE("PointVector is a plain table of a point and a vector", "[quaternion]") {
+    SimLua s;
+    CHECK(s.check(R"(
+        local p = PointVector(1, 2, 3, 4, 5, 6.1)
+        local want = {px = 1, py = 2, pz = 3, vx = 4, vy = 5, vz = 6.1}
+        for key, value in want do
+            assert(p[key] == value, key)
+        end
+        local fields = 0
+        for key in p do fields = fields + 1 end
+        assert(fields == 6, fields)
+        assert(getmetatable(p) == nil, 'a metatable')
+    )"));
+}
+
+TEST_CASE("MinLerp, MinSlerp and PointVector refuse what Moho's do, in either state",
+          "[quaternion]") {
+    SimLua s;
+    osc::lua::LuaState ui;
+    osc::lua::register_core_bindings(ui);
+    for (osc::lua::LuaState* state : {&s.lua, &ui}) {
+        const auto error_of = [&](const std::string& code) {
+            const auto r = state->do_string(code);
+            return r.ok() ? std::string() : r.error().message;
+        };
+        CHECK(error_of("MinLerp(1, {0, 0, 0, 1}, {0, 1, 0, 0})").empty());
+        CHECK(error_of("MinSlerp(1, {0, 0, 0, 1}, {0, 1, 0, 0})").empty());
+        CHECK(error_of("PointVector(1, 2, 3, 4, 5, 6)").empty());
+        CHECK(
+            error_of("MinLerp(1, {0, 0, 0, 1})")
+                .ends_with("quaternion MinLerp(float alpha, quaternion L, quaternion R) - returns "
+                           "minimal lerp between L and R\n  expected 3 args, but got 2"));
+        CHECK(
+            error_of("MinSlerp(1, {0, 0, 0, 1}, {0, 1, 0, 0}, 1)")
+                .ends_with("quaternion MinSlerp(float alpha, quaternion L, quaternion R) - returns "
+                           "minimal slerp between L and R\n  expected 3 args, but got 4"));
+        CHECK(error_of("PointVector(1, 2, 3)")
+                  .ends_with("Create a point vector(px,py,pz, vx,vy,vz)\n"
+                             "  expected 6 args, but got 3"));
+        for (const std::string name : {"MinLerp", "MinSlerp"}) {
+            INFO(name);
+            CHECK(error_of(name + "('1', {0, 0, 0, 1}, {0, 1, 0, 0})")
+                      .ends_with("attempt to use as number a string value"));
+            CHECK(
+                error_of(name + "(1, nil, {0, 1, 0, 0})").ends_with("index expected but got nil"));
+            CHECK(error_of(name + "(1, {0, 0, 0, 1}, {0, 1, 0})")
+                      .ends_with("get as number expected but got nil"));
+        }
+        CHECK(error_of("PointVector(1, 2, 3, 4, 5, '6')")
+                  .ends_with("attempt to use as number a string value"));
+    }
+}
+
 TEST_CASE("MATH_Lerp takes Moho's two forms, in either state", "[quaternion]") {
     SimLua s;
     // The UI state has the core functions too (register_core_bindings).
