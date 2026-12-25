@@ -56,6 +56,18 @@ double global_number(lua_State* L, const char* name) {
     return value;
 }
 
+constexpr std::string_view kNoError;
+
+/// Run `code`: its error, or "" if none.
+std::string error_of(LuaState& state, const std::string& code) {
+    const auto result = state.do_string(code);
+    return result.ok() ? std::string() : result.error().message;
+}
+
+bool has(const std::string& text, std::string_view part) {
+    return text.find(part) != std::string::npos;
+}
+
 } // namespace
 
 TEST_CASE("LuaState creation and basic execution", "[lua]") {
@@ -508,6 +520,74 @@ TEST_CASE("Bit operators wrap their shift count and give a float, as Moho's", "[
     CHECK(global_number(state.raw(), "wrapped") == 1);
     CHECK(global_number(state.raw(), "wrapped_more") == 2);
     CHECK(global_number(state.raw(), "right") == 128);
+}
+
+TEST_CASE("Values of different types order by their type, as Moho's", "[lua]") {
+    LuaState state;
+    lua_State* L = state.raw();
+    int object = 0;
+    lua_pushlightuserdata(L, &object);
+    lua_setglobal(L, "light");
+    lua_newuserdata(L, 4);
+    lua_setglobal(L, "full");
+
+    // Moho's tags, in order: values[1] is nil
+    CHECK(error_of(state, R"(
+        local values = {
+            [2] = true, [3] = light, [4] = 100, [5] = '1', [6] = {}, [7] = print,
+            [8] = function() end, [9] = full, [10] = coroutine.create(function() end),
+        }
+        local wrong = ''
+        for i = 1, 10 do
+            for j = 1, 10 do
+                if i ~= j then
+                    local a, b = values[i], values[j]
+                    if (a < b) ~= (i < j) then wrong = wrong .. i .. '<' .. j .. ' ' end
+                    if (a <= b) ~= (i < j) then wrong = wrong .. i .. '<=' .. j .. ' ' end
+                    if (a > b) ~= (i > j) then wrong = wrong .. i .. '>' .. j .. ' ' end
+                    if (a >= b) ~= (i > j) then wrong = wrong .. i .. '>=' .. j .. ' ' end
+                end
+            end
+        end
+        assert(wrong == '', wrong)
+    )") == kNoError);
+    CHECK(error_of(state, R"(
+        local function fails() error('called') end
+        local t = setmetatable({}, { __lt = fails, __le = fails })
+        assert(5 < t and 5 <= t and not (t < 5) and not (t <= 5))
+    )") == kNoError);
+}
+
+TEST_CASE("Values of one type compare as before", "[lua]") {
+    LuaState state;
+    CHECK(error_of(state, R"(
+        assert(1 < 2 and not (2 < 1) and not (2 < 2) and 2 <= 2)
+        assert('a' < 'b' and '10' < '9' and 'a' <= 'a' and not ('b' <= 'a'))
+        local meta = { __lt = function(a, b) return a.n < b.n end }
+        local one, two = setmetatable({ n = 1 }, meta), setmetatable({ n = 2 }, meta)
+        assert(one < two and not (two < one) and one <= two and one <= one)
+    )") == kNoError);
+    CHECK(has(error_of(state, "return {} < {}"), "attempt to compare two table values"));
+    CHECK(has(error_of(state, "return true <= false"), "attempt to compare two boolean values"));
+    CHECK(has(error_of(state, "return nil < nil"), "attempt to compare two nil values"));
+    CHECK(has(error_of(state, "return print < type"), "attempt to compare two function values"));
+    CHECK(has(error_of(state, "return (function() end) <= (function() end)"),
+              "attempt to compare two function values"));
+}
+
+TEST_CASE("table.sort puts nil fields first, and mixed values by type, as Moho's", "[lua]") {
+    LuaState state;
+    CHECK(error_of(state, R"(
+        local list = { { 'c', 3 }, { 'none' }, { 'a', 1 }, { 'b', 2 } }
+        table.sort(list, function(l, r) return l[2] < r[2] end)
+        local order = list[1][1] .. ' ' .. list[2][1] .. ' ' .. list[3][1] .. ' ' .. list[4][1]
+        assert(order == 'none a b c', order)
+
+        local mixed = { 'b', 2, true, 'a', 1 }
+        table.sort(mixed)
+        assert(mixed[1] == true and mixed[2] == 1 and mixed[3] == 2)
+        assert(mixed[4] == 'a' and mixed[5] == 'b')
+    )") == kNoError);
 }
 
 TEST_CASE("math.deg, math.rad and math.pi give Moho's floats", "[lua]") {

@@ -416,15 +416,21 @@ static int luaV_strcmp (const TString *ls, const TString *rs) {
 }
 
 
+/* Moho's order of the types (its luaV_lessthan): the tags', where a C
+** function's comes before a Lua function's. */
+static int typeorder (const TObject *o) {
+  return 2 * ttype(o) + (ttisfunction(o) && !iscfunction(o));
+}
+
+
 int luaV_lessthan (lua_State *L, const TObject *l, const TObject *r) {
   int res;
   if (ttisnumber(l) && ttisnumber(r)) {
     /* (first: most comparisons are) */
     return nvalue(l) < nvalue(r);
   }
-  if (ttype(l) != ttype(r)) {
-    /* LuaPlus: mixed-type comparisons return false instead of error */
-    return 0;
+  if (typeorder(l) != typeorder(r)) {
+    return typeorder(l) < typeorder(r);
   }
   else if (ttisstring(l))
     return luaV_strcmp(tsvalue(l), tsvalue(r)) < 0;
@@ -440,9 +446,8 @@ static int luaV_lessequal (lua_State *L, const TObject *l, const TObject *r) {
     /* (first: most comparisons are) */
     return nvalue(l) <= nvalue(r);
   }
-  if (ttype(l) != ttype(r)) {
-    /* LuaPlus: mixed-type comparisons return false instead of error */
-    return 0;
+  if (typeorder(l) != typeorder(r)) {
+    return typeorder(l) < typeorder(r);
   }
   else if (ttisstring(l))
     return luaV_strcmp(tsvalue(l), tsvalue(r)) <= 0;
