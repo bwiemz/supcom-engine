@@ -1073,6 +1073,7 @@ void Unit::kill_cleanup(lua_State* L) {
 void Unit::stop_air() {
     navigator_.abort_move();
     navigator_.set_air_hold(air_stop_point());
+    navigator_.set_speed_through_goal(false);
 }
 
 void Unit::wake_orders() {
@@ -1110,7 +1111,11 @@ void Unit::update_speed_through() {
         return type == CommandType::Move || type == CommandType::Attack ||
                type == CommandType::Patrol || type == CommandType::Guard;
     };
-    if (is_being_built() || dying_ || destroyed() || has_unit_state(UnitState::Refueling)) {
+    if (is_being_built() || dying_ || destroyed()) {
+        return;
+    }
+    if (has_unit_state(UnitState::Refueling)) {
+        navigator_.set_speed_through_goal(false);
         return;
     }
     bool through = has_unit_state(UnitState::ForceSpeedThrough) ||
@@ -1122,8 +1127,8 @@ void Unit::update_speed_through() {
             !has_category(kExperimental)) {
             through = true;
         } else {
-            through =
-                command_queue_.size() > 1 && busy(current.type) && busy(command_queue_[1].type);
+            through = command_queue_.size() > 1 && busy(current.type) &&
+                      busy(command_queue_[1].type) && !has_unit_state(UnitState::AssistMoving);
         }
     }
     navigator_.set_speed_through_goal(through);
@@ -1151,7 +1156,6 @@ bool Unit::nav_step(f64 dt, const map::Terrain* terrain) {
         return false;
     }
     if (is_air_unit()) {
-        update_speed_through();
         navigator_.update_air(*this, dt, terrain);
         navigator_.set_ended(!navigator_.busy());
         if (navigator_.ended()) {
@@ -1185,10 +1189,13 @@ void Unit::set_course(const AirCourse& course) {
 }
 
 bool Unit::step_course(f64 dt, SimContext& ctx) {
+    // The step that clears the state works the flag out before its arrival test, which the prepass
+    // made with the old flag
+    const bool clears_no_place = has_unit_state(UnitState::CannotFindPlaceToLand);
     if (const StepPrepass* pre = active_step_prepass();
         pre && pre->unit == this && pre->air_step &&
-        pre->air_step->kind != AirStepPrepass::Kind::None && ctx.sim && pre->terrain_epoch &&
-        *pre->terrain_epoch == pre->snapshot_terrain_epoch) {
+        pre->air_step->kind != AirStepPrepass::Kind::None && !clears_no_place && ctx.sim &&
+        pre->terrain_epoch && *pre->terrain_epoch == pre->snapshot_terrain_epoch) {
         if (apply_air_step_prepass(*this, *ctx.sim, *pre->air_step)) {
             if (air_flight_) air_flight_->course = {};
             nav_requested_ = false;
@@ -5640,7 +5647,7 @@ bool Unit::tick_idle_landing(f64 dt, SimContext& ctx, bool flown) {
     SimState& sim = *ctx.sim;
     lua_State* L = ctx.L;
     // Up at its height after a take-off: level flight.
-    if (is_air_unit() && has_unit_state("MovingUp") &&
+    if (is_air_unit() && (has_unit_state("MovingUp") || vert_event_ == VertEvent::Up) &&
         current_altitude_ >= elevation_target_ - 0.1f) {
         set_unit_state("MovingUp", false);
         set_vert_event("Top", L);
@@ -5653,44 +5660,44 @@ bool Unit::tick_idle_landing(f64 dt, SimContext& ctx, bool flown) {
     if (!is_air_unit() && !touched_down) {
         return false;
     }
-    if (!command_queue_.empty() || navigator_.busy()) {
-        // An order: no clock, no landing.
+    const u32 now = sim.tick_count();
+    if (!command_queue_.empty()) {
         if (air_flight_) {
-            IdleLanding& land = air_flight_->idle_landing;
-            land.idle_since = 0;
-            if (land.descending) {
-                land.descending = false;
-                free_landing_reservation(sim);
-                set_unit_state("MovingDown", false);
-            }
+            air_flight_->idle_landing.idle_since = 0;
+        }
+    } else if (IdleLanding& idle = ensure_air_flight().idle_landing; idle.idle_since == 0) {
+        idle.idle_since = now;
+    }
+    if (!command_queue_.empty() || navigator_.busy()) {
+        if (air_flight_ && air_flight_->idle_landing.descending) {
+            air_flight_->idle_landing.descending = false;
+            free_landing_reservation(sim);
+            set_unit_state("MovingDown", false);
         }
         return false;
     }
     IdleLanding& land = ensure_air_flight().idle_landing;
-    const u32 now = sim.tick_count();
-    if (land.idle_since == 0) {
-        land.idle_since = now + 1;
-    }
     if (flown) {
         return false;
     }
     const Vector3 pos = pending_position();
+    // CalcMoveAir takes its speed before it looks for a place to land
+    const bool through = navigator_.speed_through_goal();
     const auto hold = [&] {
         if (!navigator_.air_hold()) {
             navigator_.set_air_hold(air_stop_point());
         }
-        update_speed_through();
         AirMove move;
         move.target = *navigator_.air_hold();
         move.elevation = elevation_target_;
-        move.top_speed = navigator_.speed_through_goal();
+        move.top_speed = through;
         fly_air_move(*this, move, &sim, ctx.terrain, static_cast<f32>(dt));
         return true;
     };
     Vector3 aim = land.target;
     if (!land.descending) {
         const auto wait = static_cast<i32>(auto_land_time_ * 10.0f);
-        if (wait <= 0 || now <= land.idle_since + static_cast<u32>(wait)) {
+        if (wait <= 0 || land.idle_since == 0 || now <= land.idle_since + static_cast<u32>(wait)) {
             return hold();
         }
         if (transport_hover_height_ > 0 && transport_cold_ && !transport_cold_->cargo_ids.empty()) {
@@ -5711,9 +5718,13 @@ bool Unit::tick_idle_landing(f64 dt, SimContext& ctx, bool flown) {
                           nullptr, {true, &sim})) {
             land.idle_since = now; // and looks again later
             set_unit_state("CannotFindPlaceToLand", true);
+            update_speed_through();
             return hold();
         }
-        set_unit_state("CannotFindPlaceToLand", false);
+        if (has_unit_state(UnitState::CannotFindPlaceToLand)) {
+            set_unit_state("CannotFindPlaceToLand", false);
+            update_speed_through();
+        }
         // Its own footprint's rect there (COORDS_ToGridRect), reserved.
         land.reserved = footprint_rect(footprint(), target.x, target.z);
         sim.reserve_ground(land.reserved, true);
@@ -5785,7 +5796,6 @@ void Unit::fly_unflown_tick(f64 dt, SimContext& ctx) {
     if (!navigator_.air_hold()) {
         navigator_.set_air_hold(air_stop_point());
     }
-    update_speed_through();
     AirMove move;
     move.target = *navigator_.air_hold();
     move.elevation = elevation_target_;

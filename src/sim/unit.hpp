@@ -2034,6 +2034,14 @@ public:
     /// build site (build_site_units.cpp): it walks there on no order, for as
     /// long as its navigator keeps that goal.
     void step_aside(const Vector3& goal, const SimContext& ctx);
+    /// Moho's Unit::UpdateSpeedThroughStatus.
+    void update_speed_through();
+    /// CUnitMotion::SetTarget with no order at the head restarts mPreparationTick.
+    void restart_idle_clock(u32 tick) {
+        if (is_air_unit() && command_queue_.empty()) {
+            ensure_air_flight().idle_landing.idle_since = tick;
+        }
+    }
     bool stepping_aside() const { return stepping_aside_; }
     f32 naval_draft() const { return naval_draft_; }
     void set_naval_draft(f32 d) { naval_draft_ = d; }
@@ -3079,8 +3087,18 @@ private:
     bool step_course(f64 dt, SimContext& ctx);
     /// Moho's CAiNavigatorAir::AbortMove for an aircraft.
     void stop_air();
-    /// Moho's Unit::UpdateSpeedThroughStatus.
-    void update_speed_through();
+    /// CUnitMoveTask's constructor works the speed-through flag out: for an aircraft here, for a
+    /// ground unit in set_path_goal.
+    void air_move_task_made() {
+        if (is_air_unit()) {
+            update_speed_through();
+        }
+    }
+    /// CUnitGuardTask::UpdateGuardFollowMoveGoal for a flier flown by a course or held: the flag
+    /// is worked out unless its cell is within the goal's (IsOwnerCellInsideGoalBounds).
+    void follow_goal_set(const Vector3& goal);
+    /// CUnitMotion::SetTarget on an aircraft: its vertical states cleared, its landing given up.
+    void drop_landing_for_goal(SimState* sim);
     /// Walk toward work out of reach (the goal set when the order sent the
     /// unit): nav_update, first asking again for a path the pathfinder put
     /// off (the navigator keeps a throttled request without retrying it).

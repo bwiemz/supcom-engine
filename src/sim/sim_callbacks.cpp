@@ -286,7 +286,7 @@ bool wakes_on_retarget(CommandType type) {
 }
 
 void forget_target(UnitCommand& c) {
-    c.approached = false;
+    c.approached = c.type == CommandType::Move && c.approached; // its move task lives on
     c.site_cleared = false;
     c.prepared = false; // Moho's build task rewinds to TASKSTATE_Preparing
     c.reached = false;

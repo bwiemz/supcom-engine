@@ -1452,7 +1452,7 @@ TEST_CASE("A docked group given another order lifts off once the last of them ha
         "the group sets off", 300, [&] { return left[0] != 0 && left[1] != 0 && left[2] != 0; });
     CAPTURE(stopped, left[0], left[1], left[2]);
     CHECK(stopped == 26);
-    CHECK(left[0] == 27);
+    CHECK(left[0] == 26);
     CHECK(left[1] == 26);
     CHECK(left[2] == 26);
 }
