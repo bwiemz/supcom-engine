@@ -53,6 +53,8 @@ struct SplineUnit {
     f32 turn_mult = 1;        ///< attributes.turnMult
     /// mInfoCache.mFormationTopSpeed: its own top speed, or its formation's.
     f32 top_speed = 0;
+    bool amphibious_floater = false; ///< Physics.MotionType RULEUMT_AmphibiousFloating
+    f32 layer_change_offset = -0.1f; ///< Physics.LayerChangeOffsetHeight
     /// 20; 5 for a unit whose formation is forming (sFormationPathNodeLimit).
     int node_limit = 20;
 };
@@ -80,6 +82,9 @@ struct SplineWorld {
     bool (*blocked)(const void* ctx, f32 x, f32 z) = nullptr;
     /// A node's height: the ground, or the water for a unit that floats.
     f32 (*height)(const void* ctx, f32 x, f32 z) = nullptr;
+    /// The ground's own height, under the water too.
+    f32 (*ground)(const void* ctx, f32 x, f32 z) = nullptr;
+    f32 water_level = 0; ///< the map's, read even with its water off (mWaterElevation)
 };
 
 /// Moho's CAiPathSpline: the nodes a ground unit stands on, a tick apart,

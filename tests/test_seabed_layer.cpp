@@ -11,6 +11,7 @@
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
 #include "sim/manipulator.hpp"
+#include "sim/pose.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
@@ -436,4 +437,55 @@ TEST_CASE("A floating unit is stopped while it crosses the shore", "[seabed][lay
     events = heard();
     REQUIRE(events.size() == at_crossing + 1);
     CHECK((events.back() == "Cruise<Stopped" || events.back() == "TopSpeed<Stopped"));
+}
+
+TEST_CASE("A floating unit reaching the water settles on the tilt of its rock, stepped once more",
+          "[seabed][layer-transition]") {
+    // Moho's SnapToWater and CalcRollHack, with RollDamping 0.5 and RollStability 0.2.
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    lake(sim);
+    const bool rocks = GENERATE(false, true);
+    CAPTURE(rocks);
+    Unit* u = mover(sim, "RULEUMT_AmphibiousFloating", 70.0f, 40.0f);
+    u->set_layer_transition_duration(4.0f);
+    u->push_command(move_to({30.0f, 0.0f, 40.0f}), true);
+    ticks(sim, 5);
+    if (rocks) {
+        u->add_recoil_impulse({0.5f, 0.0f, 4.0f});
+    }
+    const Vector3 recoil = u->recoil_impulse();
+    REQUIRE((std::abs(recoil.z) > 0.1f) == rocks);
+
+    osc::sim::Quaternion facing;
+    tick_until(
+        [&] {
+            facing = u->orientation();
+            REQUIRE(u->recoil_impulse().z == recoil.z);
+            sim.tick();
+        },
+        "the unit's layer becomes Water", 200, [&] { return u->layer() == "Water"; });
+    REQUIRE(u->in_layer_transition());
+
+    const f32 tilt_x = recoil.x * 0.5f;
+    const f32 tilt_z = recoil.z * 0.5f;
+    const auto stepped_once = [&] {
+        CHECK(u->body_tilt().x == Catch::Approx(tilt_x));
+        CHECK(u->body_tilt().z == Catch::Approx(tilt_z));
+        CHECK(u->recoil_impulse().x == Catch::Approx(tilt_x - tilt_x * 0.2f));
+        CHECK(u->recoil_impulse().z == Catch::Approx(tilt_z - tilt_z * 0.2f));
+    };
+    stepped_once();
+
+    ticks(sim, 38);
+    REQUIRE_FALSE(u->in_layer_transition());
+    stepped_once();
+    const auto target = osc::sim::tilt_to(facing, {tilt_x, 1.0f, tilt_z});
+    const Vector3 up = osc::sim::quat_rotate(osc::sim::quat_nlerp(facing, target, 39.0f / 40.0f),
+                                             {0.0f, 1.0f, 0.0f});
+    const Vector3 got = osc::sim::quat_rotate(u->orientation(), {0.0f, 1.0f, 0.0f});
+    CHECK(got.x == Catch::Approx(up.x).margin(1e-5));
+    CHECK(got.y == Catch::Approx(up.y).margin(1e-5));
+    CHECK(got.z == Catch::Approx(up.z).margin(1e-5));
+    CHECK((got.y < 0.999f) == rocks);
 }

@@ -1,7 +1,9 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "blueprints/blueprint_store.hpp"
 #include "blueprints/footprint.hpp"
+#include "core/worker_pool.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
 #include "lua/sim_bindings.hpp"
@@ -199,7 +201,7 @@ struct MohoSea {
     osc::blueprints::BlueprintStore store{state.raw()};
     SimState sim{state.raw(), &store};
 
-    MohoSea() {
+    explicit MohoSea(const std::string& physics = "") {
         osc::sim::GameSetup game;
         game.scenario = "/maps/test/test_scenario.lua";
         game.seed = 3;
@@ -219,7 +221,8 @@ struct MohoSea {
                                " Footprint = {SizeX = 2, SizeZ = 8}, SizeX = 1.5, SizeZ = 5.4,"
                                " Physics = {MotionType = 'RULEUMT_AmphibiousFloating',"
                                " AltMotionType = 'RULEUMT_Water', MaxSpeed = 20,"
-                               " MaxAcceleration = 50, MaxBrake = 50, TurnRate = 720}}")
+                               " MaxAcceleration = 50, MaxBrake = 50, TurnRate = 720" +
+                               physics + "}}")
                     .ok());
         store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
         lua_pop(L, 1);
@@ -286,6 +289,32 @@ TEST_CASE("A unit without LifeBarSize has Moho's 1", "[blueprint-defaults]") {
     MohoSea w;
     // retail's /synclog beat 0: the 12 units that leave it out hold 1.
     CHECK(w.make(40.0f, 40.0f)->life_bar().size == 1.0f);
+}
+
+TEST_CASE("A floating unit's hull rocks by its blueprint's RollDamping and RollStability",
+          "[blueprint-defaults]") {
+    struct Case {
+        const char* physics;
+        f32 damping;
+        f32 stability;
+    };
+    const Case c = GENERATE(Case{"", 0.5f, 0.2f}, Case{", RollDamping = 0.25", 0.25f, 0.2f},
+                            Case{", RollStability = 0.4", 0.5f, 0.4f},
+                            Case{", RollDamping = 0.25, RollStability = 0.4", 0.25f, 0.4f});
+    CAPTURE(c.physics);
+    MohoSea w(c.physics);
+    Unit* u = w.make(40.0f, 40.0f);
+    REQUIRE(u->layer() == "Water");
+    REQUIRE_FALSE(u->is_naval());
+    u->add_recoil_impulse({4.0f, 0.0f, 0.0f});
+    const f32 pushed = u->recoil_impulse().x;
+    REQUIRE(pushed > 0.3f);
+    u->push_command(move_to({40.0f, 0.0f, 60.0f}), true);
+    tick_until([&] { w.sim.tick(); }, "the hull first rocks", 20,
+               [&] { return u->body_tilt().x != 0.0f; });
+    const f32 tilt = pushed * (1.0f - c.damping);
+    CHECK(std::abs(u->body_tilt().x - tilt) < 1e-5f);
+    CHECK(std::abs(u->recoil_impulse().x - (tilt - tilt * c.stability)) < 1e-5f);
 }
 
 TEST_CASE("Moho replaces a mobile unit's footprint and skirt with its class's", "[footprints]") {
@@ -376,4 +405,47 @@ TEST_CASE("FAVORSWATER group cache invalidates on dying, front-order change, ter
         static_cast<Unit*>(loaded.entity_registry().find(group.front()->entity_id()));
     REQUIRE(loaded_first != nullptr);
     CHECK(loaded_first->footprint().caps == oc::kWater);
+}
+
+TEST_CASE("An amphibious floater crosses shallow water slower, on workers as without them",
+          "[spline][determinism]") {
+    struct Case {
+        const char* physics;
+        f32 share;
+    };
+    const Case c = GENERATE(Case{", LayerChangeOffsetHeight = -1", 2.0f / 3.0f},
+                            Case{", LayerChangeOffsetHeight = -0.5", 1.0f}, Case{"", 1.0f});
+    CAPTURE(c.physics);
+    struct PoolRestore {
+        ~PoolRestore() { osc::WorkerPool::instance().set_enabled(true); }
+    } restore;
+    const auto cross = [&](bool pool) {
+        osc::WorkerPool::instance().set_enabled(pool);
+        MohoSea w(c.physics);
+        w.sim.set_force_serial_units(!pool);
+        w.sim.set_force_serial_orders(!pool);
+        w.sim.build_spatial_grid();
+        // The steering makes splines on workers from 128 units on.
+        std::vector<Unit*> units;
+        for (int i = 0; i < 160; ++i) {
+            const int column = i % 16;
+            const int row = i / 16;
+            const f32 x = (column < 8 ? 6.0f : 30.0f) + static_cast<f32>(column) * 6.0f;
+            const f32 z = 6.0f + static_cast<f32>(row) * 6.0f;
+            units.push_back(w.make(x, z));
+            units.back()->push_command(move_to({x, 0.0f, z + 36.0f}), true);
+        }
+        std::vector<osc::u32> sums;
+        f32 fastest = 0.0f;
+        for (int t = 0; t < 40; ++t) {
+            const Vector3 was = units[0]->position();
+            w.sim.tick();
+            sums.push_back(w.sim.beat_checksum().total());
+            const Vector3& now = units[0]->position();
+            fastest = std::max(fastest, std::hypot(now.x - was.x, now.z - was.z));
+        }
+        CHECK(std::abs(fastest - 2.0f * c.share) < 1e-3f);
+        return sums;
+    };
+    CHECK(cross(true) == cross(false));
 }

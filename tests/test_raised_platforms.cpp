@@ -1,6 +1,8 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include "blueprints/blueprint_store.hpp"
+#include "blueprints/footprint.hpp"
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
 #include "sim/manipulator.hpp"
@@ -11,9 +13,11 @@
 #include "sim/weapon.hpp"
 
 extern "C" {
+#include <lauxlib.h>
 #include <lua.h>
 }
 
+#include <cstring>
 #include <memory>
 #include <string>
 #include <tuple>
@@ -28,6 +32,7 @@ using osc::sim::CommandType;
 using osc::sim::SimState;
 using osc::sim::Unit;
 using osc::sim::UnitCommand;
+namespace oc = osc::blueprints::occupancy;
 
 namespace {
 
@@ -91,6 +96,84 @@ Unit* tank(SimState& sim, f32 x, f32 z, const char* motion = "RULEUMT_Land") {
     auto* raw = u.get();
     sim.entity_registry().register_entity(std::move(u));
     return raw;
+}
+
+constexpr f32 kSea = kGround + 4.0f;
+
+osc::blueprints::Footprint water_footprint() {
+    osc::blueprints::Footprint f;
+    f.size_x = 1;
+    f.size_z = 1;
+    f.caps = oc::kLand | oc::kWater | oc::kSub;
+    f.max_slope = 0.75f;
+    f.max_water_depth = 100.0f;
+    return f;
+}
+
+/// `flat`'s ground under 4 of water, with a class for `boat` to path as.
+struct Sea {
+    LuaGuard g;
+    osc::blueprints::BlueprintStore store{g.L};
+    SimState sim{g.L, &store};
+
+    Sea() {
+        osc::blueprints::NamedFootprint named;
+        static_cast<osc::blueprints::Footprint&>(named) = water_footprint();
+        named.name = "Boat1x1";
+        store.add_footprint_class(named);
+        sim.set_moho_pathing(true);
+        flat(sim);
+        std::vector<osc::u16> heights(129 * 129, 1000);
+        osc::map::Heightmap hm(128, 128, 1.0f / 128.0f, std::move(heights));
+        sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), kSea, true));
+        sim.build_pathfinding_grid();
+    }
+};
+
+Unit* sea_factory(SimState& sim, f32 x, f32 z) {
+    Unit* f = factory(sim, x, z);
+    f->set_position({x, kSea, z});
+    return f;
+}
+
+/// On the water, its script's OnLayerChange calls kept in the global `heard`.
+Unit* boat(SimState& sim, f32 x, f32 z, const char* motion = "RULEUMT_AmphibiousFloating") {
+    Unit* u = tank(sim, x, z, motion);
+    osc::blueprints::UnitFootprints footprints;
+    footprints.main = water_footprint();
+    footprints.main_class = 0;
+    u->set_footprints(footprints);
+    u->navigator().set_sim_state(&sim, u);
+    Unit::Drive drive;
+    drive.max_accel = 50.0f;
+    drive.max_brake = 50.0f;
+    drive.turn_rate = 12.0f;
+    drive.turn_degrees = 720.0f;
+    u->set_drive(drive);
+    u->set_layer("Water");
+    u->set_position({x, kSea, z});
+    lua_State* L = sim.lua_state();
+    const char* code = "heard = '' return {Layer = 'unset', OnLayerChange = "
+                       "function(self, new, old) heard = heard .. new .. '<' .. old .. ' ' end}";
+    REQUIRE(luaL_loadbuffer(L, code, std::strlen(code), "boat") == 0);
+    REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+    u->set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
+    return u;
+}
+
+std::string heard(SimState& sim) {
+    lua_State* L = sim.lua_state();
+    lua_getglobal(L, "heard");
+    std::string s = lua_tostring(L, -1);
+    lua_pop(L, 1);
+    return s;
+}
+
+void send(Unit* u, f32 x, f32 z) {
+    UnitCommand move;
+    move.type = CommandType::Move;
+    move.target_pos = {x, 0.0f, z};
+    u->push_command(move, true);
 }
 
 } // namespace
@@ -293,4 +376,143 @@ TEST_CASE("Workers on vs off match bit-for-bit when a factory dies mid-tick unde
     CHECK(died_ser);
     CHECK(y_par == y_ser);
     CHECK(cs_par == cs_ser);
+}
+
+TEST_CASE("A floating unit tells its script as it leaves the deck it is on", "[platforms][water]") {
+    Sea w;
+    SimState& sim = w.sim;
+    sea_factory(sim, 64.0f, 64.0f);
+    Unit* u = boat(sim, 63.5f, 64.0f);
+    send(u, 72.0f, 64.0f);
+    int on_deck = 0;
+    int off = 0;
+    for (int t = 0; t < 100; ++t) {
+        sim.tick();
+        const f32 x = u->position().x;
+        CAPTURE(t, x);
+        if (x == 63.5f) {
+            continue;
+        }
+        if (u->raised_platform()) {
+            ++on_deck;
+            CHECK(heard(sim).empty());
+        } else {
+            ++off;
+        }
+        CHECK(u->layer() == "Water");
+    }
+    CHECK(on_deck > 0);
+    CHECK(off > 0);
+    CHECK(u->raised_platform() == nullptr);
+    CHECK(heard(sim) == "Water<Land ");
+}
+
+TEST_CASE("A floating unit beside a deck hears of no layer change", "[platforms][water]") {
+    Sea w;
+    SimState& sim = w.sim;
+    sea_factory(sim, 64.0f, 64.0f);
+    Unit* u = boat(sim, 60.0f, 70.0f);
+    send(u, 68.0f, 70.0f);
+    for (int t = 0; t < 100; ++t) {
+        sim.tick();
+        CHECK(u->raised_platform() == nullptr);
+    }
+    REQUIRE(u->position().x > 66.0f);
+    CHECK(heard(sim).empty());
+}
+
+TEST_CASE("A floating unit that stays on a deck, or doesn't move, hears of no layer change",
+          "[platforms][water]") {
+    Sea w;
+    SimState& sim = w.sim;
+    sea_factory(sim, 64.0f, 64.0f);
+    Unit* u = boat(sim, 63.5f, 64.0f);
+    send(u, 64.5f, 64.0f);
+    for (int t = 0; t < 40; ++t) {
+        sim.tick();
+    }
+    REQUIRE(u->position().x > 63.6f);
+    REQUIRE(u->raised_platform() != nullptr);
+    CHECK(heard(sim).empty());
+
+    REQUIRE_FALSE(u->surface_collision());
+    u->set_raised_platform_candidates({});
+    for (int t = 0; t < 5; ++t) {
+        sim.tick();
+    }
+    CHECK(u->raised_platform() != nullptr);
+    CHECK(heard(sim).empty());
+}
+
+TEST_CASE("A floating unit turning in place where its deck was hears of leaving it once",
+          "[platforms][water]") {
+    // A turn in place is a move to Moho's CalcMoveCommon.
+    Sea w;
+    SimState& sim = w.sim;
+    sea_factory(sim, 64.0f, 64.0f);
+    Unit* u = boat(sim, 63.5f, 64.0f);
+    send(u, 64.5f, 64.0f);
+    for (int t = 0; t < 40; ++t) {
+        sim.tick();
+    }
+    REQUIRE(u->raised_platform() != nullptr);
+    u->set_raised_platform_candidates({});
+    u->set_attack_facing({-1.0f, 0.0f, 0.0f});
+    int turning = 0;
+    for (int t = 0; t < 10; ++t) {
+        sim.tick();
+        turning += u->turned_in_place() ? 1 : 0;
+        CHECK(heard(sim) == "Water<Land ");
+    }
+    CHECK(turning > 1);
+    CHECK(u->raised_platform() == nullptr);
+}
+
+TEST_CASE("A deck destroyed under a floating unit is no deck it leaves", "[platforms][water]") {
+    Sea w;
+    SimState& sim = w.sim;
+    Unit* f = sea_factory(sim, 64.0f, 64.0f);
+    Unit* u = boat(sim, 63.5f, 64.0f);
+    send(u, 72.0f, 64.0f);
+    for (int t = 0; t < 5; ++t) {
+        sim.tick();
+    }
+    REQUIRE(u->raised_platform() == f);
+    sim.entity_registry().destroy(*f);
+    for (int t = 0; t < 60; ++t) {
+        sim.tick();
+    }
+    REQUIRE(u->position().x > 67.0f);
+    CHECK(heard(sim).empty());
+}
+
+TEST_CASE("A sub on a deck names the Water layer as it leaves it", "[platforms][water]") {
+    Sea w;
+    SimState& sim = w.sim;
+    sea_factory(sim, 64.0f, 64.0f);
+    Unit* u = boat(sim, 63.5f, 64.0f, "RULEUMT_SurfacingSub");
+    u->set_elevation_target(-1.5f);
+    u->set_dive_surface_speed(5.0f);
+    send(u, 64.5f, 64.0f);
+    for (int t = 0; t < 40; ++t) {
+        sim.tick();
+    }
+    REQUIRE(u->raised_platform() != nullptr);
+    UnitCommand dive;
+    dive.type = CommandType::Dive;
+    u->push_command(dive, true);
+    for (int t = 0; t < 60; ++t) {
+        sim.tick();
+    }
+    REQUIRE(u->layer() == "Sub");
+    CHECK(heard(sim) == "Sub<Water ");
+
+    send(u, 72.0f, 64.0f);
+    for (int t = 0; t < 60; ++t) {
+        sim.tick();
+    }
+    REQUIRE(u->position().x > 67.0f);
+    CHECK(u->layer() == "Sub");
+    CHECK(u->position().y == Approx(kSea - 1.5f));
+    CHECK(heard(sim) == "Sub<Water Water<Land ");
 }
