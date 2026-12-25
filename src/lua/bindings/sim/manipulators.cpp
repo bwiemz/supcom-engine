@@ -527,14 +527,28 @@ const MethodEntry aim_manipulator_methods[] = {
 };
 // clang-format on
 
-// animator:SetBoneEnabled(boneName, enabled)
+/// Whether the argument names a bone `e` has: resolve_bone_index takes any other for the root.
+static bool names_bone(const sim::Entity& e, lua_State* L, int arg) {
+    const sim::BoneData* bd = e.bone_data();
+    if (!bd) {
+        return false;
+    }
+    if (lua_type(L, arg) == LUA_TSTRING) {
+        return bd->find_bone(std::string_view(lua_tostring(L, arg), lua_strlen(L, arg))) >= 0;
+    }
+    return lua_type(L, arg) == LUA_TNUMBER && bd->is_valid(static_cast<i32>(lua_tonumber(L, arg)));
+}
+
+// animator:SetBoneEnabled(bone, enabled[, alone]): Moho reads the last inverted, against the
+// name its help gives it (include_decscendants).
 static int anim_SetBoneEnabled(lua_State* L) {
     auto* m = check_manip_base(L);
     if (!m || !m->owner()) { lua_pushvalue(L, 1); return 1; }
     auto* anim = static_cast<sim::AnimManipulator*>(m);
     i32 bone_idx = resolve_bone_index(m->owner(), L, 2);
     bool enabled = lua_toboolean(L, 3) != 0;
-    anim->set_bone_enabled(bone_idx, enabled);
+    const bool alone = lua_toboolean(L, 4) != 0 || !names_bone(*m->owner(), L, 2);
+    anim->set_bone_enabled(bone_idx, enabled, !alone);
     lua_pushvalue(L, 1); // setters return self for chaining
     return 1;
 }

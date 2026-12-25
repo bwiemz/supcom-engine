@@ -167,7 +167,7 @@ public:
     const SCAData* sca_data() const { return sca_data_; }
 
     /// Per-bone enable/disable (for weapon firing bone animation control).
-    void set_bone_enabled(i32 scm_idx, bool enabled);
+    void set_bone_enabled(i32 scm_idx, bool enabled, bool with_descendants);
     bool is_bone_enabled(i32 scm_idx) const;
 
     /// Set cross-fade blend duration for animation transitions.

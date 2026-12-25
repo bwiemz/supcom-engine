@@ -363,14 +363,29 @@ bool AnimManipulator::is_at_goal() const {
     return signaled_;
 }
 
-void AnimManipulator::set_bone_enabled(i32 scm_idx, bool enabled) {
+void AnimManipulator::set_bone_enabled(i32 scm_idx, bool enabled, bool with_descendants) {
+    if (scm_idx < 0) {
+        return;
+    }
     if (owner_ && !owner_->in_manipulator_tick()) {
         owner_->ensure_pose();
     }
-    if (enabled)
-        disabled_bones_.erase(scm_idx);
-    else
-        disabled_bones_.insert(scm_idx);
+    std::vector<i32> bones{scm_idx};
+    const BoneData* bd = with_descendants && owner_ ? owner_->bone_data() : nullptr;
+    for (size_t i = 0; bd && i < bones.size(); ++i) {
+        for (i32 b = 0; b < bd->bone_count(); ++b) {
+            if (bd->bones[static_cast<size_t>(b)].parent_index == bones[i]) {
+                bones.push_back(b);
+            }
+        }
+    }
+    for (const i32 bone : bones) {
+        if (enabled) {
+            disabled_bones_.erase(bone);
+        } else {
+            disabled_bones_.insert(bone);
+        }
+    }
     mark_owner_pose_dirty();
 }
 

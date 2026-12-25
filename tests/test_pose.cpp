@@ -2367,3 +2367,50 @@ TEST_CASE("SetHeadingPitch writes the angles it is given, outside the arc too, a
               "assert(count(a:SetHeadingPitch(0, 0)) == 0)");
     }
 }
+
+TEST_CASE(
+    "SetBoneEnabled switches a bone's descendants with it, unless its fourth argument is true",
+    "[pose][lua]") {
+    BoneData bones;
+    const std::array<std::pair<const char*, i32>, 5> tree{
+        {{"root", -1}, {"arm", 0}, {"hand", 1}, {"finger", 2}, {"leg", 0}}};
+    for (const auto& [name, parent] : tree) {
+        BoneInfo bone;
+        bone.name = name;
+        bone.parent_index = parent;
+        bones.name_to_index[name] = bones.bone_count();
+        bones.bones.push_back(bone);
+    }
+    struct Call {
+        const char* rest;
+        bool descendants;
+    };
+    for (const Call& call : {Call{")", true}, Call{", false)", true}, Call{", true)", false}}) {
+        INFO(call.rest);
+        ScriptedUnit s(bones);
+        s.run("a = CreateAnimator(u)");
+        const auto& anim = static_cast<const AnimManipulator&>(*s.unit->manipulators()[0]);
+        const auto enabled = [&] {
+            std::string on;
+            for (i32 b = 0; b < s.bd.bone_count(); ++b) {
+                on += anim.is_bone_enabled(b) ? '1' : '0';
+            }
+            return on;
+        };
+        const std::string rest = call.rest;
+
+        s.run("assert(a:SetBoneEnabled('arm', false" + rest + " == a)");
+        CHECK(enabled() == (call.descendants ? "10001" : "10111"));
+        s.run("a:SetBoneEnabled('arm', true" + rest);
+        CHECK(enabled() == "11111");
+
+        s.run("a:SetBoneEnabled('root', false) a:SetBoneEnabled('arm', true" + rest);
+        CHECK(enabled() == (call.descendants ? "01110" : "01000"));
+        s.run("a:SetBoneEnabled('root', true)");
+        CHECK(enabled() == "11111");
+
+        // A bone it lacks reads as the root, which it switches alone.
+        s.run("a:SetBoneEnabled('tail', false" + rest);
+        CHECK(enabled() == "01111");
+    }
+}
