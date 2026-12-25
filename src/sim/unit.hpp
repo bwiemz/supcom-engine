@@ -4211,4 +4211,8 @@ struct UnitStepPrepass {
     const AirStepPrepass* air_step = nullptr;
 };
 
+/// Moho's Unit::CanBuild of `cmd`'s blueprint.
+bool unit_can_build(lua_State* L, const Unit& builder, const UnitCommand& cmd,
+                    const SimContext& ctx);
+
 } // namespace osc::sim

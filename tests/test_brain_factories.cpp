@@ -1,0 +1,175 @@
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
+
+#include "blueprints/blueprint_store.hpp"
+#include "lua/lua_state.hpp"
+#include "lua/moho_bindings.hpp"
+#include "lua/sim_bindings.hpp"
+#include "map/heightmap.hpp"
+#include "map/terrain.hpp"
+#include "sim/army_brain.hpp"
+#include "sim/sim_state.hpp"
+#include "sim/unit.hpp"
+#include "support/tick_until.hpp"
+
+extern "C" {
+#include <lauxlib.h>
+#include <lua.h>
+}
+
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+using Catch::Matchers::ContainsSubstring;
+using osc::sim::Unit;
+using osc::test::tick_until;
+
+namespace {
+
+struct World {
+    osc::lua::LuaState state;
+    osc::blueprints::BlueprintStore store{state.raw()};
+    osc::sim::SimState sim{state.raw(), &store};
+
+    World() {
+        osc::lua::register_moho_bindings(state, sim);
+        osc::lua::register_sim_bindings(state, sim);
+        std::vector<osc::u16> heights(static_cast<size_t>(129) * 129, 1280);
+        osc::map::Heightmap hm(128, 128, 1.0f / 128.0f, std::move(heights));
+        sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
+        sim.build_pathfinding_grid();
+        sim.build_spatial_grid();
+        sim.add_army("ARMY_1", "ARMY_1");
+        sim.add_army("ARMY_2", "ARMY_2");
+        sim.set_fog_of_war("none");
+        sim.set_victory_condition("sandbox");
+        sim.get_army(0)->set_extra_storage(100000.0, 100000.0);
+        sim.get_army(0)->set_stored_resources(100000.0, 100000.0);
+        lua_State* L = state.raw();
+        const std::string structure = " Defense = {MaxHealth = 100}, SizeX = 2, SizeY = 1,"
+                                      " SizeZ = 2, Footprint = {SizeX = 2, SizeZ = 2},"
+                                      " Physics = {MotionType = 'RULEUMT_None'}}";
+        const std::string mobile =
+            " Defense = {MaxHealth = 100}, SizeX = 0.6, SizeY = 0.5, SizeZ = 0.6,"
+            " Footprint = {SizeX = 1, SizeZ = 1}, Physics = {MotionType = 'RULEUMT_Land',"
+            " MaxSpeed = 2, MaxAcceleration = 2, MaxBrake = 2, TurnRate = 180}}";
+        const std::string cost = " BuildTime = 1000, BuildCostMass = 1, BuildCostEnergy = 1";
+        const std::vector<std::pair<std::string, std::string>> blueprints = {
+            {"fac1", "Categories = {'STRUCTURE', 'FACTORY'}, General = {UpgradesTo = 'fac2',"
+                     " CommandCaps = {RULEUCC_Guard = true}},"
+                     " Economy = {BuildRate = 10, BuildableCategory = {'TECH1 MOBILE', 'fac2'}}," +
+                         structure},
+            {"fac2", "Categories = {'STRUCTURE', 'FACTORY'}, Economy = {BuildRate = 10,"
+                     " BuildableCategory = {'TECH2 MOBILE'}," +
+                         cost + "}," + structure},
+            {"gate", "Categories = {'STRUCTURE', 'FACTORY'}," + structure},
+            {"carrier", "Categories = {'MOBILE', 'FACTORY'}, Economy = {BuildRate = 10,"
+                        " BuildableCategory = {'TECH1 MOBILE'}}," +
+                            mobile},
+            {"engineer", "Categories = {'MOBILE', 'ENGINEER', 'REPAIR'}, General = {"
+                         " CommandCaps = {RULEUCC_Repair = true}}, Economy = {BuildRate = 10,"
+                         " MaxBuildDistance = 20, BuildableCategory = {'TECH1 STRUCTURE'}}," +
+                             mobile},
+            {"tank1", "Categories = {'MOBILE', 'TECH1'}, Economy = {" + cost + "}," + mobile},
+            {"tank2", "Categories = {'MOBILE', 'TECH2'}, Economy = {" + cost + "}," + mobile},
+            {"mex1", "Categories = {'STRUCTURE', 'TECH1'}, Economy = {" + cost + "}," + structure},
+            {"mex2", "Categories = {'STRUCTURE', 'TECH2'}, Economy = {" + cost + "}," + structure},
+        };
+        for (const auto& [id, rest] : blueprints) {
+            std::string code = "return {BlueprintId = '" + id + "', ";
+            code += rest;
+            REQUIRE(state.do_string(code).ok());
+            store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+            lua_pop(L, 1);
+        }
+        store.expose_to_lua(L);
+        run(R"(
+            Plain = setmetatable({}, {__index = moho.unit_methods})
+            Plain.__index = Plain
+            function Plain:CheckBuildRestriction(bp) return true end
+            function tags(list)
+                if list == nil then return 'nil' end
+                if type(list) ~= 'table' then return tostring(list) end
+                local s = ''
+                for _, unit in ipairs(list) do s = s .. unit.tag .. ' ' end
+                return s
+            end
+        )");
+        lua_pushstring(L, "__osc_unit_script_classes");
+        lua_newtable(L);
+        for (const auto& [id, rest] : blueprints) {
+            lua_pushstring(L, id.c_str());
+            lua_getglobal(L, "Plain");
+            lua_rawset(L, -3);
+        }
+        lua_rawset(L, LUA_REGISTRYINDEX);
+        lua_newtable(L);
+        lua_pushstring(L, "_c_object");
+        lua_pushlightuserdata(L, sim.get_army(0));
+        lua_rawset(L, -3);
+        lua_pushvalue(L, -1);
+        sim.get_army(0)->set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
+        lua_setglobal(L, "brain");
+        run("setmetatable(brain, {__index = moho.aibrain_methods})");
+        lua_settop(L, 0);
+    }
+
+    void run(const std::string& code) {
+        const auto r = state.do_string(code);
+        INFO((r.ok() ? std::string() : r.error().message));
+        REQUIRE(r.ok());
+        lua_settop(state.raw(), 0);
+    }
+
+    std::string eval(const std::string& expression) {
+        const auto r = state.do_string("return tostring(" + expression + ")");
+        const std::string text = r.ok() ? lua_tostring(state.raw(), -1) : r.error().message;
+        lua_settop(state.raw(), 0);
+        return text;
+    }
+
+    Unit& make(const std::string& tag, const std::string& bp, int x, int z = 20) {
+        run(tag + " = CreateUnit('" + bp + "', 1, " + std::to_string(x) + ", 10, " +
+            std::to_string(z) + ") " + tag + ".tag = '" + tag + "'");
+        lua_State* L = state.raw();
+        lua_getglobal(L, tag.c_str());
+        lua_pushstring(L, "_c_object");
+        lua_rawget(L, -2);
+        auto* unit = static_cast<Unit*>(static_cast<osc::sim::Entity*>(lua_touserdata(L, -1)));
+        lua_settop(L, 0);
+        REQUIRE(unit);
+        return *unit;
+    }
+
+    template <typename Done> void until(const char* what, Done&& done) {
+        tick_until([&] { sim.tick(); }, what, 100, done);
+    }
+};
+
+} // namespace
+
+TEST_CASE("A unit's CanBuild leaves out what its own restriction holds", "[sim][ai][factory]") {
+    World w;
+    w.make("held", "fac1", 20);
+    w.make("free", "fac1", 40);
+    REQUIRE(w.eval("held:CanBuild('tank1')") == "true");
+    w.run("held:AddBuildRestriction(categories.TECH1)");
+    CHECK(w.eval("held:CanBuild('tank1')") == "false");
+    CHECK(w.eval("held:CanBuild('fac2')") == "true");
+    CHECK(w.eval("free:CanBuild('TANK1')") == "true");
+    CHECK(w.eval("free:CanBuild('tank2')") == "false");
+}
+
+TEST_CASE("A unit's CanBuild raises for an unknown blueprint and for wrong arguments",
+          "[sim][ai][factory]") {
+    World w;
+    w.make("fac", "fac1", 20);
+    CHECK_THAT(w.eval("fac:CanBuild('nosuch')"),
+               ContainsSubstring("Unknown unit blueprint id: nosuch"));
+    CHECK_THAT(w.eval("fac:CanBuild({})"),
+               ContainsSubstring("attempt to use as string a table value"));
+    CHECK_THAT(w.eval("fac:CanBuild()"), ContainsSubstring("expected 2 args, but got 1"));
+    CHECK_THAT(w.eval("fac:CanBuild('tank1', 1)"), ContainsSubstring("expected 2 args, but got 3"));
+}

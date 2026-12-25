@@ -1416,15 +1416,30 @@ static int unit_IsPaused(lua_State* L) {
     return 1;
 }
 
-// unit:CanBuild(bp_id) -> bool — Economy.BuildableCategory less its army's restriction
+// unit:CanBuild(bp_id) -> bool (Moho's cfunc_UnitCanBuildL)
 static int unit_CanBuild(lua_State* L) {
-    auto* u = check_unit(L);
-    const char* target_bp = luaL_checkstring(L, 2);
+    const int args = lua_gettop(L);
+    if (args != 2) {
+        return arg_count_error(L, "CanBuild(self, blueprint", 2, args);
+    }
+    const auto* u = check_unit(L);
+    const char* name = lua_tostring(L, 2);
+    if (!name) {
+        return arg_type_error(L, 2, "string");
+    }
     auto* sim = get_sim(L);
-    auto* brain = sim && u ? sim->get_army(u->army()) : nullptr;
-    lua_pushboolean(L, u && target_bp &&
-                           sim::blueprint_can_build(L, u->blueprint_id(), target_bp) &&
-                           !(brain && brain->is_build_restricted(target_bp)));
+    if (!u || !sim) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    const auto* store = sim->blueprint_store();
+    const auto* blueprint = store ? store->find(name) : nullptr;
+    if (!blueprint || blueprint->type != blueprints::BlueprintType::Unit) {
+        return luaL_error(L, "Unknown unit blueprint id: %s", name);
+    }
+    sim::UnitCommand cmd;
+    cmd.blueprint_id = blueprint->id;
+    lua_pushboolean(L, sim::unit_can_build(L, *u, cmd, sim->sim_context()));
     return 1;
 }
 
