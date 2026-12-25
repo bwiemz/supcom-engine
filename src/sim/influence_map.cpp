@@ -242,7 +242,7 @@ void InfluenceMap::update(const std::function<bool(i32 army)>& allied_or_self,
                 const f32 anti_surface = src.surface * s;
                 const f32 anti_sub = src.sub * s;
                 const f32 economy = src.economy * s;
-                const f32 total = anti_air + anti_surface + anti_sub + economy;
+                const f32 total = ((economy + anti_sub) + anti_surface) + anti_air;
                 lanes[kOverall] += total;
                 if (!src.mobile) {
                     lanes[kStructures] += total;

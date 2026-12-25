@@ -164,6 +164,30 @@ TEST_CASE("Threat is laned by what the unit is and how well it was seen", "[infl
     CHECK_THAT(cell(blip, 40, 40, ThreatType::AntiSurface), WithinAbs(10.0, 1e-5));
 }
 
+TEST_CASE("A unit's threat is summed economy, sub, surface, air", "[influence]") {
+    // CInfluenceMap::Update's order; air first, these four sum to 50.7000008
+    ThreatSource s;
+    s.air = 11.1f;
+    s.surface = 4.2f;
+    s.sub = 9.8f;
+    s.economy = 25.6f;
+    InfluenceMap map(512, 512, 2);
+    map.report(unit(1), 1, {40, 0, 40}, s);
+    update(map);
+    CHECK(cell(map, 40, 40, ThreatType::Overall) == 50.7000046f);
+    CHECK(cell(map, 40, 40, ThreatType::Structures) == 50.7000046f);
+
+    // Tenths are rounded; quarters sum alike in any order
+    s.air = 11.25f;
+    s.surface = 4.25f;
+    s.sub = 9.75f;
+    s.economy = 25.5f;
+    InfluenceMap exact(512, 512, 2);
+    exact.report(unit(1), 1, {40, 0, 40}, s);
+    update(exact);
+    CHECK(cell(exact, 40, 40, ThreatType::Overall) == 50.75f);
+}
+
 TEST_CASE("A jammer's fake the army knows fake adds nothing, and goes", "[influence]") {
     // Moho's Update: a blip with RECON_KnownFake drops to strength 0; it
     // adds nothing now and is erased at the next update.
@@ -386,7 +410,7 @@ TEST_CASE("Flat InfluenceMap preserves ascending EntityId order, churn integrity
     // Reference iterates expected (std::map) in ascending EntityId order, matching
     // std::map<EntityId, Entry>.
     for (const auto& [id, ref] : expected) {
-        const f32 total = ref.air * 1.0f + ref.surface * 1.0f + 0.0f + ref.economy * 1.0f;
+        const f32 total = ((ref.economy * 1.0f + 0.0f) + ref.surface * 1.0f) + ref.air * 1.0f;
         ref_overall[static_cast<size_t>(ref.cell)][static_cast<size_t>(ref.army)] += total;
         ref_antisurf[static_cast<size_t>(ref.cell)][static_cast<size_t>(ref.army)] +=
             ref.surface * 1.0f;
