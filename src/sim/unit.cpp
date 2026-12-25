@@ -3474,7 +3474,8 @@ bool Unit::take_on_repair(const Unit& target, lua_State* L) {
 }
 
 bool Unit::repair_goes_on(Unit& target, EntityRegistry& registry, lua_State* L) {
-    if ((target.health() >= target.max_health() && !target.shield_needs_repair(registry, L)) ||
+    if ((target.health() >= target.max_health() && !target.shield_needs_repair(registry, L) &&
+         !target.short_of_fuel()) ||
         !take_on_repair(target, L)) {
         return false;
     }
@@ -3491,7 +3492,8 @@ bool Unit::start_repair(const UnitCommand& cmd, EntityRegistry& registry,
     // Don't repair units that are being built (use build-assist instead)
     if (target_unit->is_being_built()) return false;
     if (target->health() >= target->max_health() &&
-        !target_unit->shield_needs_repair(registry, L) && !target_unit->enhances()) {
+        !target_unit->shield_needs_repair(registry, L) && !target_unit->enhances() &&
+        !target_unit->short_of_fuel()) {
         return false;
     }
 
@@ -3618,11 +3620,21 @@ bool Unit::progress_repair(f64 dt, EntityRegistry& registry, lua_State* L,
         }
     }
 
+    if (efficiency != 0.0f && target_unit.short_of_fuel()) {
+        f32 fuel = target_unit.fuel_recharge_rate_ / target_unit.fuel_use_time_ * 0.1f;
+        if (damaged) {
+            heal_amount *= 0.5f;
+            fuel *= 0.5f;
+        }
+        target_unit.fuel_ratio_ = std::min(fuel + target_unit.fuel_ratio_, 1.0f);
+    }
+
     target->adjust_health(heal_amount);
 
-    if ((target->health() >= target->max_health() &&
-         (!bubble || bubble->health() >= bubble->max_health())) ||
-        repair_inherits_work()) {
+    const bool rest_whole = target_unit.fuel_use_time_ > 0.0f
+                                ? !target_unit.short_of_fuel()
+                                : !bubble || bubble->health() >= bubble->max_health();
+    if ((target->health() >= target->max_health() && rest_whole) || repair_inherits_work()) {
         spdlog::debug("repair complete: entity #{} finished repairing #{}", entity_id(),
                       repair_target_id_);
         stop_repairing(L, registry);

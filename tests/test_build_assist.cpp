@@ -1794,3 +1794,113 @@ TEST_CASE("A new Repair order whose old work's script destroys the engineer or t
     CHECK(r.w.log().empty());
     CHECK_FALSE(r.w.sim.entity_registry().find(id));
 }
+
+namespace {
+
+/// The site a finished aircraft on the ground, its tank filled by a hundredth a step (its
+/// FuelRechargeRate 10 over its FuelUseTime 100, a tenth of a second at a time).
+void land_aircraft(AssistSim& w, osc::f32 health, osc::f32 fuel) {
+    w.site->set_is_being_built(false);
+    w.site->set_fraction_complete(1.0f);
+    w.site->set_health(health);
+    w.site->set_motion_type("RULEUMT_Air");
+    w.site->set_layer("Land");
+    w.site->set_fuel_use_time(100.0f);
+    w.site->set_fuel_recharge_rate(10.0f);
+    w.site->set_fuel_ratio(fuel);
+}
+
+} // namespace
+
+TEST_CASE("A repair fills a landed aircraft's tank, at half the pace with its healing halved while "
+          "it is damaged, and ends once both are full",
+          "[build][assist][repair][fuel]") {
+    // Moho's CBuildTaskHelper::UpdateWorkProgress; the engineer heals 1 a step
+    struct Case {
+        const char* what;
+        osc::f32 health;
+        osc::f32 fuel;
+    };
+    const Case c = GENERATE(Case{"undamaged, half a tank", 100.0f, 0.5f},
+                            Case{"damaged, its tank full first", 50.0f, 0.9f},
+                            Case{"damaged, whole first", 90.0f, 0.5f},
+                            Case{"damaged, a full tank", 50.0f, 1.0f});
+    const bool guards = c.health < 100.0f && GENERATE(false, true);
+    CAPTURE(c.what, guards);
+    AssistSim w;
+    land_aircraft(w, c.health, c.fuel);
+    Unit* eng = w.engineer("eng", 16.0f);
+    eng->push_command(order(guards ? CommandType::Guard : CommandType::Repair, *w.site, 1), true);
+    osc::f32 health = c.health;
+    osc::f32 fuel = c.fuel;
+    tick_until([&] { w.sim.tick(); }, "the repair starts", 20, [&] { return eng->is_repairing(); });
+    for (int step = 1;; ++step) {
+        CAPTURE(step);
+        const bool damaged = health < 100.0f;
+        const bool refuels = fuel < 1.0f;
+        if (refuels) {
+            fuel = std::min(fuel + 10.0f / 100.0f * 0.1f * (damaged ? 0.5f : 1.0f), 1.0f);
+        }
+        health = std::min(health + (damaged && refuels ? 0.5f : 1.0f), 100.0f);
+        REQUIRE(w.site->fuel_ratio() == fuel);
+        REQUIRE(w.site->health() == Catch::Approx(health));
+        const bool done = fuel == 1.0f && health == 100.0f;
+        REQUIRE(eng->is_repairing() == !done);
+        if (done) {
+            break;
+        }
+        REQUIRE(step < 200);
+        w.sim.tick();
+    }
+    CHECK(w.log().find("eng stop") != std::string::npos);
+}
+
+TEST_CASE("A repair of an undamaged unit with a full tank, or none, ends at once",
+          "[build][assist][repair][fuel]") {
+    const bool tank = GENERATE(false, true);
+    CAPTURE(tank);
+    AssistSim w;
+    land_aircraft(w, 100.0f, 1.0f);
+    if (!tank) {
+        w.site->set_fuel_use_time(0.0f);
+        w.site->set_fuel_ratio(-1.0f);
+    }
+    Unit* eng = w.engineer("eng", 16.0f);
+    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
+    w.sim.tick();
+    CHECK(eng->command_queue().empty());
+    CHECK(w.log().empty());
+    CHECK(w.site->fuel_ratio() == (tank ? 1.0f : -1.0f));
+}
+
+TEST_CASE("A repair granted nothing, or paused, adds no fuel and goes on",
+          "[build][assist][repair][fuel]") {
+    const bool paused = GENERATE(false, true);
+    CAPTURE(paused);
+    AssistSim w;
+    w.sim.add_army("ARMY_1", "ARMY_1");
+    w.sim.set_victory_condition("sandbox");
+    land_aircraft(w, 100.0f, 0.5f);
+    w.site->set_army(0);
+    Unit* eng = w.engineer("eng", 16.0f);
+    eng->set_army(0);
+    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
+    const auto step = [&](double stored) {
+        w.sim.get_army(0)->set_stored_resources(stored, stored);
+        w.sim.tick();
+    };
+    const double store = paused ? 100.0 : 0.0;
+    tick_until([&] { step(store); }, "the repair starts", 10, [&] { return eng->is_repairing(); });
+    eng->set_paused(paused);
+    const osc::f32 before = w.site->fuel_ratio();
+    for (int t = 0; t < 5; ++t) {
+        step(store);
+    }
+    CHECK(w.site->fuel_ratio() == before);
+    CHECK(eng->is_repairing());
+    eng->set_paused(false);
+    for (int t = 0; t < 5; ++t) {
+        step(100.0);
+    }
+    CHECK(w.site->fuel_ratio() > before);
+}

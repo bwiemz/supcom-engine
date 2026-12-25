@@ -2809,7 +2809,8 @@ OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ
     const bool under_construction = static_cast<const Unit&>(*rtarget).is_being_built();
     if ((!under_construction && !cmd.silo_assist && rtarget->health() >= rtarget->max_health() &&
          !static_cast<Unit*>(rtarget)->shield_needs_repair(registry, L) &&
-         !static_cast<const Unit&>(*rtarget).enhances()) ||
+         !static_cast<const Unit&>(*rtarget).enhances() &&
+         !static_cast<const Unit&>(*rtarget).short_of_fuel()) ||
         !static_cast<const Unit&>(*rtarget).holds_for_repair()) {
         return let_go();
     }

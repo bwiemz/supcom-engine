@@ -1821,6 +1821,10 @@ public:
     f32 fuel_ratio() const { return fuel_ratio_; }
     void set_fuel_ratio(f32 r) { fuel_ratio_ = r; }
     f32 fuel_use_time() const { return fuel_use_time_; }
+    /// A repair of it goes on till its tank is full (Moho's CUnitRepairTask::CanRepair).
+    bool short_of_fuel() const {
+        return fuel_use_time_ > 0.0f && fuel_ratio_ >= 0.0f && fuel_ratio_ < 1.0f;
+    }
     void set_fuel_use_time(f32 t) { fuel_use_time_ = t; }
     /// Physics.FuelRechargeRate: how fast it refuels (M206r).
     void set_fuel_recharge_rate(f32 r) { fuel_recharge_rate_ = r; }
