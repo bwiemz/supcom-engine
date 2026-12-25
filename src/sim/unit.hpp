@@ -3425,7 +3425,7 @@ private:
     bool reverse_load_makes_task(const UnitCommand& cmd, EntityRegistry& registry) const;
     /// A pickup's start (CUnitLoadUnits::DoTask): slots for `wanted`, the
     /// largest first, and the flight to their centre (or, on the ground,
-    /// the wait where it is). `announce_full`: the script hears
+    /// the wait where it is). `announce_full`: the army's brain hears
     /// OnTransportFull when one has no room. False if a script destroyed
     /// the unit; pickup_ids_ empty when none got a slot.
     bool begin_pickup(const std::vector<Unit*>& wanted, bool announce_full, lua_State* L);

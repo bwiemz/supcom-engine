@@ -4509,7 +4509,9 @@ bool Unit::begin_pickup(const std::vector<Unit*>& wanted, bool announce_full, lu
                   centre.z + c.unit->position().z};
     }
     if (full && announce_full) {
-        call_lua_method(L, "OnTransportFull");
+        if (SimState* sim = sim_state()) {
+            sim->brain_hears(army(), "OnTransportFull");
+        }
         if (order_step_ended()) {
             return false;
         }

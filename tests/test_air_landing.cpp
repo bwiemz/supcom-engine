@@ -1199,3 +1199,80 @@ TEST_CASE("A Move as an aircraft comes down frees the place it had reserved, and
     CHECK_FALSE(u.has_unit_state("MovingDown"));
     CHECK_FALSE(w.sim.occupancy().reserved_any(place));
 }
+
+namespace {
+
+/// Transports and their cargo. What the army's brain and the units' scripts hear is `heard`; a
+/// unit is a script global named by its tag.
+struct Boarding : World {
+    Boarding() {
+        lua_State* L = state.raw();
+        lua_newtable(L);
+        lua_pushvalue(L, -1);
+        lua_setglobal(L, "brain");
+        sim.get_army(0)->set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
+        run(R"(
+            heard = ''
+            function brain:OnTransportFull() heard = heard .. 'brain full; ' end
+            function Plain:OnTransportFull() heard = heard .. self.tag .. ' full; ' end
+        )");
+    }
+
+    void run(const std::string& code) {
+        const auto r = state.do_string(code);
+        INFO((r.ok() ? std::string() : r.error().message));
+        REQUIRE(r.ok());
+    }
+
+    Unit& make(const std::string& tag, const char* bp, f32 x, f32 z) {
+        Unit& u = *World::make(bp, x, z);
+        run(tag + " = made " + tag + ".tag = '" + tag + "'");
+        return u;
+    }
+
+    std::string heard() {
+        lua_State* L = state.raw();
+        lua_getglobal(L, "heard");
+        std::string s = lua_tostring(L, -1);
+        lua_pop(L, 1);
+        return s;
+    }
+
+    /// `u` told to board `transport`: by a load order, or by the transport's own reverse load.
+    void board(Unit& u, Unit& transport, bool reverse = false) {
+        osc::sim::UnitCommand load;
+        load.type = reverse ? osc::sim::CommandType::TransportReverseLoad
+                            : osc::sim::CommandType::TransportLoad;
+        load.target_id = reverse ? u.entity_id() : transport.entity_id();
+        load.target_pos = transport.position();
+        sim.number_command(load);
+        if (reverse) {
+            load.assigned_id = transport.entity_id();
+            transport.push_command(load, false);
+        }
+        u.push_command(load, true);
+    }
+};
+
+} // namespace
+
+TEST_CASE("The army's brain hears that a transport is full, not the transport",
+          "[air_landing][transport]") {
+    const int room = GENERATE(1, 2);
+    CAPTURE(room);
+    Boarding w;
+    Unit& transport = w.make("transport", "ferry", 40.0f, 40.0f);
+    transport.set_transport_capacity(room);
+    Unit& a = w.make("a", "tank", 60.0f, 40.0f);
+    Unit& b = w.make("b", "tank", 62.0f, 40.0f);
+    w.board(a, transport);
+    w.board(b, transport);
+    osc::sim::UnitCommand own;
+    own.type = osc::sim::CommandType::TransportLoad;
+    own.target_id = transport.entity_id();
+    transport.push_command(own, true);
+    tick_until([&] { w.sim.tick(); }, "the transport gives its slots", 10,
+               [&] { return !transport.pickup_ids().empty(); });
+    CHECK(transport.pickup_ids().size() == static_cast<size_t>(room));
+    CHECK(w.heard() == (room == 1 ? "brain full; " : ""));
+}
