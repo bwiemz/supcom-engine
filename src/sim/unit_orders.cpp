@@ -1457,6 +1457,11 @@ bool has_desired_target(const EntityRegistry& registry, EntityId id) {
            (t && !t->destroyed() && !(t->is_unit() && static_cast<const Unit*>(t)->is_dying()));
 }
 
+bool sub_under_water(const Unit& unit) {
+    return unit.motion_type_enum() == MotionType::SurfacingSub &&
+           unit.layer_enum() == UnitLayer::Sub;
+}
+
 /// An attack order its unit keeps with no weapon that can hit its target
 /// (CUnitAttackTargetTask::TaskTick's first test, which ends the task
 /// otherwise): a FormAttack's, whose task the dispatch makes with byte +0x8D
@@ -1467,8 +1472,7 @@ bool has_desired_target(const EntityRegistry& registry, EntityId id) {
 bool keeps_attack_without_weapon(const Unit& unit, const UnitCommand& cmd) {
     static const CategoryName kDirectFire{"DIRECTFIRE"};
     return (cmd.form_attack && !cmd.formation_dropped) || unit.has_category(kDirectFire) ||
-           (unit.motion_type_enum() == MotionType::SurfacingSub &&
-            unit.layer_enum() == UnitLayer::Sub);
+           sub_under_water(unit);
 }
 
 /// Moho's CAiAttackerImpl::IsTooClose: no weapon that can hit the target has a solution for it,
@@ -1652,7 +1656,21 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
         // Preparing, then Waiting, Update's first look on the ground and Processing (or an
         // immobile unit's Complete), each returning 0
         cmd.prepared = true;
-        target_weapon(*this, *target, ctx.sim, rng);
+        if (!target_weapon(*this, *target, ctx.sim, rng) && sub_under_water(*this)) {
+            if (!auto_surface_mode()) {
+                return task_ends();
+            }
+            if (!surfacing()) {
+                const u32 order = cmd.command_id;
+                start_surfacing(ctx.L);
+                if (order_step_ended()) {
+                    return OrderStep::Gone;
+                }
+                if (is_dying() || !still_heads(cmd, order)) {
+                    return OrderStep::Hold;
+                }
+            }
+        }
         if (is_mobile() && !can_fly() && target_weapon(*this, *target, ctx.sim, rng)) {
             target_weapon(*this, *target, ctx.sim, rng);
         }

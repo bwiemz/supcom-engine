@@ -1461,6 +1461,9 @@ int entity_SetDoNotTarget(lua_State* L) {
     if (!e) return 0;
     bool val = lua_toboolean(L, 2) != 0;
     e->set_do_not_target(val);
+    if (e->is_unit()) {
+        static_cast<sim::Unit*>(e)->set_unit_state("DoNotTarget", val);
+    }
     return 0;
 }
 
