@@ -4,6 +4,9 @@
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
 #include "lua/sim_bindings.hpp"
+#include "map/heightmap.hpp"
+#include "map/terrain.hpp"
+#include "sim/bone_data.hpp"
 #include "sim/prop.hpp"
 #include "sim/sim_state.hpp"
 
@@ -23,6 +26,49 @@ namespace {
 Vector3 up_of(const Prop& p) {
     return quat_rotate(p.orientation(), {0, 1, 0});
 }
+
+constexpr f32 kGround = 10.0f;
+
+struct TreeOnGround {
+    lua::LuaState lua;
+    SimState sim{lua.raw(), nullptr};
+    Prop* tree = nullptr;
+
+    TreeOnGround() {
+        lua::register_sim_bindings(lua, sim);
+        lua::register_moho_bindings(lua, sim);
+        std::vector<u16> heights(17 * 17, static_cast<u16>(kGround * 128.0f));
+        sim.set_terrain(std::make_unique<map::Terrain>(
+            map::Heightmap(16, 16, 1.0f / 128.0f, std::move(heights)), 0.0f, false));
+        auto owned = std::make_unique<Prop>();
+        tree = owned.get();
+        tree->set_position({8.0f, kGround, 8.0f});
+        sim.entity_registry().register_entity(std::move(owned));
+        lua_State* L = lua.raw();
+        lua_newtable(L);
+        lua_pushstring(L, "_c_object");
+        lua_pushlightuserdata(L, tree);
+        lua_rawset(L, -3);
+        lua_setglobal(L, "tree");
+        run("tree.Blueprint = {SizeX = 1}");
+    }
+
+    void run(const char* code) {
+        const auto result = lua.do_string(code);
+        INFO((result.ok() ? std::string() : result.error().message));
+        REQUIRE(result.ok());
+    }
+
+    f32 height_after(int ticks) {
+        for (int i = 0; i < ticks; ++i) {
+            sim.tick();
+        }
+        return tree->pending_position().y;
+    }
+};
+
+const char* const kSink = "moho.prop_methods.SinkAway(tree, -0.1)";
+const char* const kFall = "moho.prop_methods.FallDown(tree):Whack(1, 0, 0, 0.1, true)";
 
 } // namespace
 
@@ -168,4 +214,77 @@ TEST_CASE("MotorFallDown:Whack leaves the tree standing until its motor runs", "
                 .ok());
     CHECK_THAT(up_of(tree).y, WithinAbs(1.0, 1e-6));
     CHECK(lua.do_string("assert(whacked == motor)").ok());
+}
+
+TEST_CASE("A tree told to sink goes down a tenth of its rate a tick", "[prop][lua]") {
+    TreeOnGround w;
+    w.run(kSink);
+    CHECK_THAT(w.height_after(20), WithinAbs(kGround - 0.2, 1e-4));
+    CHECK_THAT(w.height_after(20), WithinAbs(kGround - 0.4, 1e-4));
+}
+
+TEST_CASE("A sinking tree told to fall stops sinking and uproots", "[prop][lua]") {
+    TreeOnGround w;
+    w.run(kSink);
+    const f32 sunk = w.height_after(20);
+    REQUIRE_THAT(sunk, WithinAbs(kGround - 0.2, 1e-4));
+
+    w.run(kFall);
+    int held = 0;
+    f32 height = w.height_after(1);
+    while (w.tree->fall_angle <= 0.785398f && held < 50) {
+        CHECK(height == sunk);
+        ++held;
+        height = w.height_after(1);
+    }
+    CHECK(held > 1);
+    CHECK(height > sunk);
+    CHECK_THAT(w.height_after(20), WithinAbs(kGround + 0.1, 1e-4));
+    CHECK_THAT(w.height_after(20), WithinAbs(kGround + 0.1, 1e-4));
+}
+
+TEST_CASE("A falling tree told to sink stops falling and sinks", "[prop][lua]") {
+    TreeOnGround w;
+    w.run(kFall);
+    REQUIRE(w.height_after(2) == kGround);
+    const f32 angle = w.tree->fall_angle;
+    const Vector3 up = up_of(*w.tree);
+    REQUIRE(angle > 0.0f);
+
+    w.run(kSink);
+    CHECK_THAT(w.height_after(20), WithinAbs(kGround - 0.2, 1e-4));
+    CHECK(w.tree->fall_angle == angle);
+    CHECK_THAT(up_of(*w.tree).x, WithinAbs(up.x, 1e-6));
+}
+
+TEST_CASE("A script-made prop's blueprint id is in lower case with forward slashes",
+          "[prop][lua]") {
+    BoneData bones;
+    bones.bones.emplace_back().name = "Pine06_Big_V1";
+    bones.name_to_index["Pine06_Big_V1"] = 0;
+    TreeOnGround w;
+    w.tree->set_bone_data(&bones);
+    lua_State* L = w.lua.raw();
+    const auto made_id = [&](const std::string& call) {
+        w.run(("made = " + call).c_str());
+        lua_getglobal(L, "made");
+        REQUIRE(lua_istable(L, -1));
+        lua_pushstring(L, "_c_object");
+        lua_rawget(L, -2);
+        const auto* prop = static_cast<const Entity*>(lua_touserdata(L, -1));
+        lua_pop(L, 2);
+        REQUIRE(prop);
+        return prop->blueprint_id();
+    };
+    const std::string want = "/env/evergreen/props/trees/pine06_big_v1_prop.bp";
+    for (const std::string id : {
+             "'/env/evergreen/props/trees/pine06_big_v1_prop.bp'",
+             "'/env/Evergreen/Props/Trees/Pine06_Big_V1_prop.bp'",
+             "'\\\\env\\\\evergreen\\\\props\\\\trees\\\\Pine06_Big_V1_prop.bp'",
+         }) {
+        INFO(id);
+        CHECK(made_id("CreatePropHPR(" + id + ", 1, 2, 3, 0, 0, 0)") == want);
+        CHECK(made_id("moho.prop_methods.CreatePropAtBone(tree, 'Pine06_Big_V1', " + id + ")") ==
+              want);
+    }
 }

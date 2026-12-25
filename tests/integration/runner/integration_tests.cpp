@@ -15391,7 +15391,7 @@ void test_right_click(TestContext& ctx) {
         float best = 1e9f;
         ctx.sim.entity_registry().for_each([&](const osc::sim::Entity& e) {
             if (e.destroyed() || !e.is_prop() || !e.reclaimable() ||
-                e.blueprint_id().find("Deposit01_prop") != std::string::npos) {
+                e.blueprint_id().find("deposit01_prop") != std::string::npos) {
                 return;
             }
             const float d =
@@ -15580,7 +15580,7 @@ void test_right_click(TestContext& ctx) {
         const osc::sim::Entity* deposit = nullptr;
         ctx.sim.entity_registry().for_each([&](const osc::sim::Entity& e) {
             if (!deposit && !e.destroyed() && e.is_prop() &&
-                e.blueprint_id().find("massDeposit01_prop") != std::string::npos) {
+                e.blueprint_id().find("massdeposit01_prop") != std::string::npos) {
                 deposit = &e;
             }
         });

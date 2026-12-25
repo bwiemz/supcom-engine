@@ -210,10 +210,22 @@ void create_prop_object(lua_State* L, SimState& sim, Prop& prop, bool push) {
     lua_settop(L, push ? obj : top);
 }
 
+std::string normalize_prop_id(std::string id) {
+    for (char& c : id) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+        if (c == '\\') {
+            c = '/';
+        }
+    }
+    return id;
+}
+
 Prop* spawn_prop(lua_State* L, SimState& sim, const std::string& bp_id, const Vector3& position,
                  const Quaternion& orientation, bool push) {
     auto made = std::make_unique<Prop>();
-    made->set_blueprint_id(bp_id);
+    made->set_blueprint_id(normalize_prop_id(bp_id));
     made->set_position(position);
     made->set_orientation(orientation);
     made->set_fraction_complete(1.0f);

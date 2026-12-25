@@ -3,9 +3,17 @@
 #include <catch2/generators/catch_generators_range.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
+#include "lua/lua_state.hpp"
+#include "lua/moho_bindings.hpp"
+#include "lua/scenario_loader.hpp"
+#include "lua/sim_bindings.hpp"
 #include "map/heightmap.hpp"
 #include "map/scmap_parser.hpp"
 #include "map/terrain.hpp"
+#include "sim/entity_registry.hpp"
+#include "sim/sim_state.hpp"
+#include "support/memory_mount.hpp"
+#include "vfs/virtual_file_system.hpp"
 
 #include <array>
 #include <bit>
@@ -13,6 +21,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -815,6 +824,8 @@ struct MapContents {
     u32 entries = 0; ///< in each group
     u32 props = 1;
     i32 version = 56;
+    f32 prop_scale = 0;
+    std::string prop_id = {};
 };
 
 std::vector<u8> map_with(const MapContents& c) {
@@ -886,8 +897,9 @@ std::vector<u8> map_with(const MapContents& c) {
     }
     words(1, c.props);
     for (u32 i = 0; i < c.props; ++i) {
-        bytes(1);
-        words(15);
+        text(c.prop_id);
+        words(12);
+        words(3, std::bit_cast<u32>(c.prop_scale));
     }
     return buf;
 }
@@ -1072,4 +1084,66 @@ TEST_CASE("Terrain without water", "[map]") {
     CHECK(terrain.has_water() == false);
     CHECK_THAT(terrain.get_terrain_height(1, 1), WithinAbs(20.0, 0.01));
     CHECK_THAT(terrain.get_surface_height(1, 1), WithinAbs(20.0, 0.01));
+}
+
+namespace {
+struct LoadedMap {
+    lua::LuaState state;
+    vfs::VirtualFileSystem files;
+    sim::SimState sim{state.raw(), nullptr};
+
+    explicit LoadedMap(const std::vector<u8>& bytes) {
+        lua::register_moho_bindings(state, sim);
+        lua::register_sim_bindings(state, sim);
+        auto mount = std::make_unique<test::MemoryMount>();
+        mount->add("/maps/m/m_scenario.lua",
+                   "ScenarioInfo = {name = 'm', type = 'skirmish', size = {2, 2},"
+                   " map = '/maps/m/m.scmap'}");
+        mount->add("/maps/m/m.scmap", std::vector<char>(bytes.begin(), bytes.end()));
+        files.mount("/", std::move(mount));
+        const auto loaded =
+            lua::ScenarioLoader().load_scenario(state, files, "/maps/m/m_scenario.lua", sim);
+        INFO((loaded.ok() ? std::string() : loaded.error().message));
+        REQUIRE(loaded.ok());
+        REQUIRE(sim.terrain());
+    }
+};
+} // namespace
+
+TEST_CASE("A map's prop keeps no scale from the map file", "[map]") {
+    const f32 scale = GENERATE(1.0f, 2.0f);
+    CAPTURE(scale);
+    const std::vector<u8> bytes = map_with({.prop_scale = scale});
+    const auto parsed = parse_scmap(bytes);
+    REQUIRE(parsed.ok());
+    REQUIRE(parsed.value().props.size() == 1);
+    REQUIRE(parsed.value().props[0].sx == scale);
+
+    LoadedMap m(bytes);
+    int props = 0;
+    m.sim.entity_registry().for_each([&](const sim::Entity& e) {
+        ++props;
+        CHECK(e.is_prop());
+        CHECK(e.scale_x() == 1.0f);
+        CHECK(e.scale_y() == 1.0f);
+        CHECK(e.scale_z() == 1.0f);
+    });
+    CHECK(props == 1);
+}
+
+TEST_CASE("A map's prop takes its blueprint id in lower case with forward slashes", "[map]") {
+    for (const std::string id : {
+             "/env/evergreen/props/trees/pine06_big_prop.bp",
+             "/env/Evergreen/Props/Trees/Pine06_Big_prop.bp",
+             "\\env\\evergreen\\props\\trees\\Pine06_Big_prop.bp",
+         }) {
+        INFO(id);
+        LoadedMap m(map_with({.prop_id = id}));
+        int props = 0;
+        m.sim.entity_registry().for_each([&](const sim::Entity& e) {
+            ++props;
+            CHECK(e.blueprint_id() == "/env/evergreen/props/trees/pine06_big_prop.bp");
+        });
+        CHECK(props == 1);
+    }
 }
