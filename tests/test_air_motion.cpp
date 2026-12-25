@@ -1511,3 +1511,65 @@ TEST_CASE("An aircraft called to a staging platform waits for the others of its 
     CAPTURE(t);
     CHECK(t == 7);
 }
+
+TEST_CASE("A staging platform that repairs with no order takes an aircraft to refuel, one with an "
+          "order doesn't",
+          "[air_motion][unit-state]") {
+    osc::sim::BoneData skeleton;
+    skeleton.bones.push_back({"root", {}, {}, -1, {}, {}});
+    osc::sim::BoneInfo point;
+    point.name = "Attachpoint01";
+    point.parent_index = 0;
+    point.local_position = point.world_position = {0.0f, 1.0f, 0.0f};
+    skeleton.bones.push_back(point);
+    const bool ordered = GENERATE(false, true);
+    const bool patrols = GENERATE(false, true);
+    CAPTURE(ordered, patrols);
+    World w;
+    // Made before the platform, whose own step ends a repair it has no order for
+    Unit& plane = w.make("gunship", 30.0f, 128.0f);
+    plane.set_air_class(true);
+    plane.add_command_cap("RULEUCC_Dock");
+    plane.set_fuel_use_time(100.0f);
+    plane.set_fuel_ratio(0.1f);
+    Unit& pad = w.make("pad", 80.0f, 128.0f);
+    pad.set_bone_data(&skeleton);
+    osc::sim::StagingRules rules;
+    rules.scan_radius = 200.0f;
+    pad.set_staging_rules(rules);
+    const Unit& hurt = w.make("tank", 84.0f, 128.0f);
+    if (ordered) {
+        osc::sim::UnitCommand guard;
+        guard.type = osc::sim::CommandType::Guard;
+        guard.target_id = hurt.entity_id();
+        pad.push_command(guard, true);
+    }
+    osc::sim::UnitCommand order;
+    order.type = patrols ? osc::sim::CommandType::Patrol : osc::sim::CommandType::Dock;
+    order.target_pos = pad.position();
+    if (patrols) {
+        order.target_pos = {200.0f, 10.0f, 128.0f};
+    } else {
+        order.target_id = pad.entity_id();
+    }
+    plane.push_command(order, true);
+    const auto tick = [&] {
+        if (!ordered) {
+            pad.set_repair_target_id(hurt.entity_id());
+        }
+        w.sim.tick();
+    };
+    if (ordered) {
+        bool docks = false;
+        for (int t = 0; t < 150; ++t) {
+            tick();
+            REQUIRE_FALSE(pad.command_queue().empty());
+            docks = docks || plane.has_unit_state("Refueling");
+        }
+        CHECK_FALSE(docks);
+        CHECK_FALSE(plane.transport_id());
+    } else {
+        tick_until(tick, "the plane is taken aboard", 400,
+                   [&] { return plane.transport_id() == pad.entity_id(); });
+    }
+}

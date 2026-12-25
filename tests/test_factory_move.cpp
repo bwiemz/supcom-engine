@@ -163,6 +163,17 @@ struct World {
         return found;
     }
 
+    bool holds(const std::string& expr) {
+        lua_State* L = state.raw();
+        const auto ran = state.do_string("holds = (" + expr + ")");
+        INFO(expr << ": " << (ran ? std::string() : ran.error().message));
+        REQUIRE(ran.ok());
+        lua_getglobal(L, "holds");
+        const bool yes = lua_toboolean(L, -1) != 0;
+        lua_settop(L, 0);
+        return yes;
+    }
+
     bool reserved(int x, int z) const {
         return sim.occupancy().reserved_any(OccupancyRect{x, z, x + 1, z + 1});
     }
@@ -466,4 +477,139 @@ TEST_CASE("An empty ferry's stop at its beacon settles off the beacon's own cell
     CHECK(l.navigator().waypoint()->x == 32.5f);
     CHECK(l.navigator().waypoint()->z == 51.0f);
     CHECK(l.order_reservation().held);
+}
+
+TEST_CASE("IsMoving is whether the unit's place differs from its last, whatever its navigator does",
+          "[factory_move][unit-state]") {
+    World w;
+    Unit& u = *w.make("walker", 40.5f, 50.5f, "u");
+    for (int i = 0; i < 3; ++i) {
+        w.sim.tick();
+        CHECK(w.holds("u:IsMoving() == false"));
+    }
+
+    SECTION("placed elsewhere with no move, it moves for that tick alone") {
+        u.set_position({44.5f, 10.0f, 50.5f});
+        w.sim.tick();
+        REQUIRE(u.position().x == 44.5f);
+        REQUIRE_FALSE(u.navigator().is_moving());
+        CHECK(w.holds("u:IsMoving() == true"));
+        w.sim.tick();
+        CHECK(w.holds("u:IsMoving() == false"));
+    }
+    SECTION("held still with a move under way, it doesn't move") {
+        u.set_immobile(true);
+        u.push_command(move_to(60.5f, 50.5f, false), true);
+        tick_until([&] { w.sim.tick(); }, "its navigator sets out", 10,
+                   [&] { return u.navigator().is_moving(); });
+        w.sim.tick();
+        REQUIRE(u.navigator().is_moving());
+        REQUIRE(u.position().x == 40.5f);
+        CHECK(w.holds("u:IsMoving() == false"));
+        u.set_immobile(false);
+        tick_until([&] { w.sim.tick(); }, "let go, it drives", 20,
+                   [&] { return u.position().x > 40.5f; });
+        CHECK(w.holds("u:IsMoving() == true"));
+    }
+    SECTION("its move aborted at speed, it moves until it has rolled out") {
+        u.push_command(move_to(60.5f, 50.5f, false), true);
+        tick_until([&] { w.sim.tick(); }, "it is under way", 60,
+                   [&] { return u.position().x > 44.0f; });
+        REQUIRE(w.state.do_string("IssueClearCommands({u})").ok());
+        int rolled = 0;
+        tick_until(
+            [&] {
+                const f32 before = u.position().x;
+                w.sim.tick();
+                const bool moved = u.position().x != before;
+                rolled += moved && !u.navigator().is_moving() ? 1 : 0;
+                CHECK(w.holds(moved ? "u:IsMoving() == true" : "u:IsMoving() == false"));
+            },
+            "it stands", 60, [&] { return !u.moved_last_tick(); });
+        CHECK(rolled > 0);
+    }
+}
+
+TEST_CASE("IsIdleState is whether a unit has no order, whatever it does without one",
+          "[factory_move][unit-state]") {
+    World w;
+    Unit& b = *w.make("builder", 36.5f, 62.5f, "b");
+    const Unit& hurt = *w.make("walker", 38.5f, 62.5f, "hurt");
+    w.sim.tick();
+    REQUIRE(w.holds("b:IsIdleState() == true"));
+
+    SECTION("a build or a repair with no order leaves it idle") {
+        b.set_build_target_id(hurt.entity_id());
+        REQUIRE(b.is_building());
+        CHECK(w.holds("b:IsIdleState() == true"));
+        b.set_build_target_id({});
+        b.set_repair_target_id(hurt.entity_id());
+        REQUIRE(b.is_repairing());
+        CHECK(w.holds("b:IsIdleState() == true"));
+    }
+    SECTION("a builder with its order isn't idle; what it builds, which has none, is") {
+        REQUIRE(w.state.do_string("IssueBuildMobile({b}, {41, 0, 62}, 'pgen', {})").ok());
+        CHECK(w.holds("b:IsIdleState() == false"));
+        tick_until([&] { w.sim.tick(); }, "the build starts", 300, [&] { return b.is_building(); });
+        lua_rawgeti(w.state.raw(), LUA_REGISTRYINDEX,
+                    w.sim.entity_registry().find(b.build_target_id())->lua_table_ref());
+        lua_setglobal(w.state.raw(), "site");
+        CHECK(w.holds("b:IsIdleState() == false"));
+        CHECK(w.holds("site:IsBeingBuilt() and site:IsIdleState()"));
+        REQUIRE(w.state.do_string("IssueClearCommands({b})").ok());
+        CHECK(w.holds("b:IsIdleState() == true"));
+    }
+}
+
+TEST_CASE("GetNumBuildOrders sums the counts of a unit's build orders, not a build its guard "
+          "has taken up",
+          "[factory_move][unit-state]") {
+    World w;
+    lua_State* L = w.state.raw();
+    REQUIRE(w.state
+                .do_string("return {BlueprintId = 'plant', Categories = {'FACTORY', 'STRUCTURE'},"
+                           " Defense = {MaxHealth = 100}, Footprint = {SizeX = 5, SizeZ = 5},"
+                           " Economy = {BuildRate = 1, BuildableCategory = {'MOBILE'}},"
+                           " Physics = {MotionType = 'RULEUMT_None'}}")
+                .ok());
+    w.store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+    w.store.expose_to_lua(L);
+    lua_pushstring(L, "__osc_unit_script_classes");
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    lua_pushstring(L, "plant");
+    lua_getglobal(L, "Plain");
+    lua_rawset(L, -3);
+    lua_settop(L, 0);
+    REQUIRE(w.state.do_string("all = {__name = 'ALLUNITS'}").ok());
+    const auto build = [](osc::sim::CommandType type, const char* bp, int count = 1) {
+        UnitCommand c;
+        c.type = type;
+        c.blueprint_id = bp;
+        c.target_pos = {60.0f, 10.0f, 60.0f};
+        c.count = c.max_count = count;
+        return c;
+    };
+    using osc::sim::CommandType;
+
+    SECTION("a factory's") {
+        Unit& f = *w.make("plant", 35.5f, 71.5f, "f");
+        CHECK(w.holds("f:GetNumBuildOrders(all) == 0"));
+        f.push_command(build(CommandType::BuildFactory, "walker", 3), true);
+        f.push_command(build(CommandType::BuildFactory, "fighter", 2), false);
+        f.push_command(build(CommandType::BuildFactory, "walker"), false);
+        CHECK(w.holds("f:GetNumBuildOrders(all) == 6"));
+    }
+    SECTION("an engineer's, but not a build its guard has taken up") {
+        Unit& b = *w.make("builder", 36.5f, 62.5f, "b");
+        b.push_command(build(CommandType::BuildMobile, "pgen"), true);
+        b.push_command(move_to(50.5f, 62.5f, false), false);
+        CHECK(w.holds("b:GetNumBuildOrders(all) == 1"));
+        UnitCommand taken = build(CommandType::BuildMobile, "pgen");
+        taken.from_guard = true;
+        UnitCommand guard;
+        guard.type = CommandType::Guard;
+        b.push_command(taken, true);
+        b.push_command(guard, false);
+        CHECK(w.holds("b:GetNumBuildOrders(all) == 0"));
+    }
 }
