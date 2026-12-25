@@ -163,6 +163,17 @@ struct World {
         return found;
     }
 
+    bool holds(const std::string& expr) {
+        lua_State* L = state.raw();
+        const auto ran = state.do_string("holds = (" + expr + ")");
+        INFO(expr << ": " << (ran ? std::string() : ran.error().message));
+        REQUIRE(ran.ok());
+        lua_getglobal(L, "holds");
+        const bool yes = lua_toboolean(L, -1) != 0;
+        lua_settop(L, 0);
+        return yes;
+    }
+
     bool reserved(int x, int z) const {
         return sim.occupancy().reserved_any(OccupancyRect{x, z, x + 1, z + 1});
     }
@@ -466,4 +477,55 @@ TEST_CASE("An empty ferry's stop at its beacon settles off the beacon's own cell
     CHECK(l.navigator().waypoint()->x == 32.5f);
     CHECK(l.navigator().waypoint()->z == 51.0f);
     CHECK(l.order_reservation().held);
+}
+
+TEST_CASE("IsMoving is whether the unit's place differs from its last, whatever its navigator does",
+          "[factory_move][unit-state]") {
+    World w;
+    Unit& u = *w.make("walker", 40.5f, 50.5f, "u");
+    for (int i = 0; i < 3; ++i) {
+        w.sim.tick();
+        CHECK(w.holds("u:IsMoving() == false"));
+    }
+
+    SECTION("placed elsewhere with no move, it moves for that tick alone") {
+        u.set_position({44.5f, 10.0f, 50.5f});
+        w.sim.tick();
+        REQUIRE(u.position().x == 44.5f);
+        REQUIRE_FALSE(u.navigator().is_moving());
+        CHECK(w.holds("u:IsMoving() == true"));
+        w.sim.tick();
+        CHECK(w.holds("u:IsMoving() == false"));
+    }
+    SECTION("held still with a move under way, it doesn't move") {
+        u.set_immobile(true);
+        u.push_command(move_to(60.5f, 50.5f, false), true);
+        tick_until([&] { w.sim.tick(); }, "its navigator sets out", 10,
+                   [&] { return u.navigator().is_moving(); });
+        w.sim.tick();
+        REQUIRE(u.navigator().is_moving());
+        REQUIRE(u.position().x == 40.5f);
+        CHECK(w.holds("u:IsMoving() == false"));
+        u.set_immobile(false);
+        tick_until([&] { w.sim.tick(); }, "let go, it drives", 20,
+                   [&] { return u.position().x > 40.5f; });
+        CHECK(w.holds("u:IsMoving() == true"));
+    }
+    SECTION("its move aborted at speed, it moves until it has rolled out") {
+        u.push_command(move_to(60.5f, 50.5f, false), true);
+        tick_until([&] { w.sim.tick(); }, "it is under way", 60,
+                   [&] { return u.position().x > 44.0f; });
+        REQUIRE(w.state.do_string("IssueClearCommands({u})").ok());
+        int rolled = 0;
+        tick_until(
+            [&] {
+                const f32 before = u.position().x;
+                w.sim.tick();
+                const bool moved = u.position().x != before;
+                rolled += moved && !u.navigator().is_moving() ? 1 : 0;
+                CHECK(w.holds(moved ? "u:IsMoving() == true" : "u:IsMoving() == false"));
+            },
+            "it stands", 60, [&] { return !u.moved_last_tick(); });
+        CHECK(rolled > 0);
+    }
 }

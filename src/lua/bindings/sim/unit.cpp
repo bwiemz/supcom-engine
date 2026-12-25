@@ -741,7 +741,7 @@ static int unit_GetNavigator(lua_State* L) {
 
 static int unit_IsMoving(lua_State* L) {
     auto* unit = check_unit(L);
-    lua_pushboolean(L, unit && unit->is_moving() ? 1 : 0);
+    lua_pushboolean(L, unit && unit->moved_last_tick() ? 1 : 0);
     return 1;
 }
 
