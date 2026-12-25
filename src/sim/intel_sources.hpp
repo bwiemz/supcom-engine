@@ -68,13 +68,15 @@ constexpr bool intel_source_is_field(IntelSource s) {
 
 /// One kind of an entity's intel as painted (CIntelPosHandle). While off it
 /// follows its entity unpainted; on, it is painted at `pos` and repainted
-/// there when its entity moves a third of its radius, or after 30 ticks of
-/// moving (5 on FAF's data, as FAF's exe), or when it stops.
+/// there when its entity has moved a third of its radius, when its timer runs
+/// past 30 ticks (5 on FAF's data, as FAF's exe), or when it stops.
 struct IntelHandle {
     u32 radius = 0; ///< whole units (SetIntelRadius truncates)
     bool enabled = false;
     Vector3 pos;
-    u32 last_tick = 0; ///< when it last repainted for moving
+    /// Moho's mLastTickUpdated: the tick its timer started on, not counting the
+    /// restarts of a unit that has stood since the pass that last looked at it.
+    u32 last_tick = 0;
 };
 
 /// An entity's handles, and where it stood on the last pass.

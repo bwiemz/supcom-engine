@@ -5376,6 +5376,16 @@ bool intel_repaint_due(const IntelHandle& h, const Vector3& pos, u32 tick, i64 i
     return dx * dx + dz * dz + dy * dy >= range * range ||
            static_cast<i64>(tick) - static_cast<i64>(h.last_tick) > interval;
 }
+
+/// UpdatePos's timer over the ticks before `tick` that a handle's unit stood through: it runs out
+/// every interval + 1 of them, and at a radius of 0 on each.
+void run_standing_timer(IntelHandle& h, u32 tick, i64 interval) {
+    const i64 stood = static_cast<i64>(tick) - 1 - static_cast<i64>(h.last_tick);
+    const i64 period = h.radius == 0 ? 1 : interval + 1;
+    if (stood > 0) {
+        h.last_tick += static_cast<u32>(stood / period * period);
+    }
+}
 } // namespace
 
 void SimState::sync_intel() {
@@ -5386,7 +5396,9 @@ void SimState::sync_intel() {
         intel_grids_->fog_of_war() != (fog_mode_ != FogMode::None))
         build_intel_grids();
     const u32 pass = ++intel_pass_;
-    const u32 tick = tick_count_;
+    // The last tick's: its coordinate pass placed what this one paints.
+    const u32 tick = tick_count_ - 1;
+    // FAF's patched exe makes it 5 (FA-Binary-Patches hooks/IntelUpdate.cpp).
     const i64 interval = faf_exe_ ? 5 : 30;
 
     // Visible areas (scrying): seen for their ticks, rubbed out the pass
@@ -5407,10 +5419,20 @@ void SimState::sync_intel() {
     }
 
     // An entity's handles, as Moho's CIntel keeps them up to date: `wanted`
-    // is each source's switch and radius.
+    // is each source's switch and radius, `reached` whether Moho's coordinate
+    // pass comes to the entity even while it stands.
     using Wanted = std::array<std::pair<bool, u32>, kIntelSources>;
+    const auto as_wanted = [](const PaintedIntel& rec, const Wanted& wanted) {
+        for (size_t s = 0; s < kIntelSources; ++s) {
+            if (rec.handles[s].enabled != wanted[s].first ||
+                rec.handles[s].radius != wanted[s].second) {
+                return false;
+            }
+        }
+        return true;
+    };
     const auto track_record = [&](PaintedIntel& rec, bool fresh, i32 army, const Vector3& pos,
-                                  const Wanted& wanted) {
+                                  const Wanted& wanted, bool reached) {
         if (!fresh && rec.army != army) { // its intel given to another army
             for (size_t s = 0; s < kIntelSources; ++s)
                 if (const IntelHandle& h = rec.handles[s]; h.enabled)
@@ -5436,13 +5458,23 @@ void SimState::sync_intel() {
                 // is painted where it is (EnableIntel's AddViz).
                 h.pos = pos;
                 h.radius = radius;
+                if (stopped) {
+                    h.last_tick = tick;
+                }
                 if (on) {
                     h.enabled = true;
+                    // Run out while off, its timer starts again with the coming tick.
+                    if (static_cast<i64>(tick_count_) - static_cast<i64>(h.last_tick) > interval) {
+                        h.last_tick = tick - static_cast<u32>(interval);
+                    }
                     paint_intel(army, source, h.pos, h.radius, 1);
                 }
                 continue;
             }
             if (!on) { // DisableIntel's SubViz
+                if (stopped || ((moved || reached) && intel_repaint_due(h, pos, tick, interval))) {
+                    h.last_tick = tick;
+                }
                 paint_intel(army, source, h.pos, h.radius, -1);
                 h.enabled = false;
                 h.pos = pos;
@@ -5454,10 +5486,8 @@ void SimState::sync_intel() {
                 h.radius = radius;
                 paint_intel(army, source, h.pos, h.radius, 1);
             }
-            // Moving, a third of its radius or 30 ticks on (UpdatePos; FAF's
-            // patched exe makes it 5, FA-Binary-Patches hooks/IntelUpdate.cpp);
-            // stopping, at once (the motion's Stopped event).
-            const bool update = moved && intel_repaint_due(h, pos, tick, interval);
+            // Stopping, at once (the motion's Stopped event).
+            const bool update = (moved || reached) && intel_repaint_due(h, pos, tick, interval);
             if (update || stopped) {
                 h.last_tick = tick;
                 if (pos.x != h.pos.x || pos.y != h.pos.y || pos.z != h.pos.z) {
@@ -5505,8 +5535,9 @@ void SimState::sync_intel() {
     };
 
     // Each live unit keeps its PaintedIntel inline (zero map lookups); stationary units whose
-    // painting intel did not change take an O(1) skip, and moving units with unchanged switches
-    // iterate only their active source bitmask (typically 1 bit: Vision).
+    // painting intel did not change take an O(1) skip, their timers caught up once they are next
+    // looked at, and moving units with unchanged switches iterate only their active source bitmask
+    // (typically 1 bit: Vision).
     const auto sync_enabled_mask = [](Unit& u) {
         u8 mask = 0;
         const PaintedIntel& rec = u.painted_intel();
@@ -5543,6 +5574,7 @@ void SimState::sync_intel() {
                     const auto s = static_cast<size_t>(std::countr_zero(active_bits));
                     active_bits = static_cast<u8>(active_bits & (active_bits - 1));
                     IntelHandle& h = rec.handles[s];
+                    run_standing_timer(h, tick, interval);
                     const bool update = moved && intel_repaint_due(h, pos, tick, interval);
                     if (update || stopped) {
                         h.last_tick = tick;
@@ -5551,6 +5583,11 @@ void SimState::sync_intel() {
                                              h.radius);
                             h.pos = pos;
                         }
+                    }
+                }
+                if (stopped) { // CIntel::Update sets every handle's, on or off
+                    for (IntelHandle& h : rec.handles) {
+                        h.last_tick = tick;
                     }
                 }
                 rec.moved = moved;
@@ -5584,7 +5621,19 @@ void SimState::sync_intel() {
             wanted[s] = {(enabled & bit) != 0, intel_radius(radii[s])};
             bits = static_cast<u16>(bits & (bits - 1));
         }
-        track_record(unit.painted_intel(), fresh, army, pos, wanted);
+        PaintedIntel& rec = unit.painted_intel();
+        // Marked dirty with nothing changed (after a load), it is skipped as any that stood still.
+        if (!fresh && rec.army == army && !rec.moved && pos.x == rec.last_pos.x &&
+            pos.y == rec.last_pos.y && pos.z == rec.last_pos.z && as_wanted(rec, wanted)) {
+            rec.pass = pass;
+        } else {
+            for (IntelHandle& h : rec.handles) {
+                if (h.enabled) {
+                    run_standing_timer(h, tick, interval);
+                }
+            }
+            track_record(rec, fresh, army, pos, wanted, true);
+        }
         sync_enabled_mask(unit);
         unit.clear_intel_dirty();
     });
@@ -5639,17 +5688,20 @@ void SimState::sync_intel() {
             }
             EntityIntel& ei = it->second;
             if (!e->is_unit()) {
+                // Standing on its own it leaves Moho's coordinate list (Entity::Sync), where a
+                // unit always stays and an attached entity returns every tick (Entity::TaskTick).
+                const bool attached = static_cast<bool>(e->parent_entity_id());
                 if (!ei.dirty && ei.painted_hint != nullptr) {
                     PaintedIntel& rec = *ei.painted_hint;
                     const Vector3& pos = e->position();
-                    if (rec.army == ei.army && !rec.moved && pos.x == rec.last_pos.x &&
+                    if (!attached && rec.army == ei.army && !rec.moved && pos.x == rec.last_pos.x &&
                         pos.y == rec.last_pos.y && pos.z == rec.last_pos.z) {
                         rec.pass = pass;
                         ++visited_painted;
                         ++it;
                         continue;
                     }
-                    track_record(rec, false, ei.army, pos, ei.cached_wanted);
+                    track_record(rec, false, ei.army, pos, ei.cached_wanted, attached);
                     ++visited_painted;
                     ++it;
                     continue;
@@ -5666,7 +5718,16 @@ void SimState::sync_intel() {
                     ei.painted_hint = rec_ptr;
                     fresh = inserted;
                 }
-                track_record(*rec_ptr, fresh, ei.army, e->position(), ei.cached_wanted);
+                const bool switched =
+                    rec_ptr->army != ei.army || !as_wanted(*rec_ptr, ei.cached_wanted);
+                track_record(*rec_ptr, fresh, ei.army, e->position(), ei.cached_wanted, attached);
+                // The switch put it back on the list for the coming tick's pass.
+                for (IntelHandle& h : rec_ptr->handles) {
+                    if (switched && !attached && h.enabled &&
+                        static_cast<i64>(tick_count_) - static_cast<i64>(h.last_tick) > interval) {
+                        h.last_tick = tick_count_;
+                    }
+                }
                 ++visited_painted;
             } else {
                 if (ei.dirty) {
@@ -5679,7 +5740,8 @@ void SimState::sync_intel() {
                     u.painted_intel() = PaintedIntel{};
                     u.set_has_painted_intel(true);
                 }
-                track_record(u.painted_intel(), fresh, ei.army, e->position(), ei.cached_wanted);
+                track_record(u.painted_intel(), fresh, ei.army, e->position(), ei.cached_wanted,
+                             true);
                 sync_enabled_mask(u);
             }
             ++it;
