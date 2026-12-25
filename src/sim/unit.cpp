@@ -1111,7 +1111,11 @@ void Unit::update_speed_through() {
         return type == CommandType::Move || type == CommandType::Attack ||
                type == CommandType::Patrol || type == CommandType::Guard;
     };
-    if (is_being_built() || dying_ || destroyed() || has_unit_state(UnitState::Refueling)) {
+    if (is_being_built() || dying_ || destroyed()) {
+        return;
+    }
+    if (has_unit_state(UnitState::Refueling)) {
+        navigator_.set_speed_through_goal(false);
         return;
     }
     bool through = has_unit_state(UnitState::ForceSpeedThrough) ||
@@ -1123,8 +1127,8 @@ void Unit::update_speed_through() {
             !has_category(kExperimental)) {
             through = true;
         } else {
-            through =
-                command_queue_.size() > 1 && busy(current.type) && busy(command_queue_[1].type);
+            through = command_queue_.size() > 1 && busy(current.type) &&
+                      busy(command_queue_[1].type) && !has_unit_state(UnitState::AssistMoving);
         }
     }
     navigator_.set_speed_through_goal(through);

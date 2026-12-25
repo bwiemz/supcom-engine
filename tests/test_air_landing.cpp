@@ -1020,3 +1020,30 @@ TEST_CASE("CannotFindPlaceToLand turns an idle aircraft's flag on as it is set, 
     CHECK(serial.cleared_found > 0);
     CHECK(pool.sums == serial.sums);
 }
+
+TEST_CASE("An order given a refuelling aircraft turns its flag off; given one that isn't it works "
+          "it out",
+          "[air_landing][speed_through]") {
+    const bool refuels = GENERATE(false, true);
+    CAPTURE(refuels);
+    World w;
+    Unit& u = *w.make("flier", 20.0f, 64.0f);
+    World::move(u, 60.0f, 64.0f);
+    u.set_unit_state("Refueling", refuels);
+    u.navigator().set_speed_through_goal(true);
+    World::move(u, 100.0f, 64.0f, false);
+    CHECK(through(u) == !refuels);
+}
+
+TEST_CASE("Two moves queued make an aircraft fly through the first, unless it is AssistMoving",
+          "[air_landing][speed_through]") {
+    const bool assists = GENERATE(false, true);
+    CAPTURE(assists);
+    World w;
+    Unit& u = *w.make("flier", 20.0f, 64.0f);
+    u.set_unit_state("AssistMoving", assists);
+    World::move(u, 60.0f, 64.0f);
+    CHECK_FALSE(through(u));
+    World::move(u, 100.0f, 64.0f, false);
+    CHECK(through(u) == !assists);
+}
