@@ -23,6 +23,7 @@
 #include "sim/unit_command.hpp"
 #include "sim/weapon.hpp"
 #include "sim/world_snapshot.hpp"
+#include "ui/ui_control.hpp"
 
 extern "C" {
 #include <lauxlib.h>
@@ -680,4 +681,70 @@ TEST_CASE("IsOpponentAIRunning answers false under /noai, as Moho's", "[brain][n
     w.sim.set_run_opponent_ai(false);
     CHECK(w.sim_lua.do_string("assert(moho.aibrain_methods.IsOpponentAIRunning(brain) == false)")
               .ok());
+}
+
+TEST_CASE("The UI's GetUnitById finds a player's own units, and any unit for an observer",
+          "[ui][units]") {
+    World w;
+    osc::ui::UIControlRegistry controls;
+    osc::lua::register_ui_bindings(w.ui, controls);
+    w.sim.add_army("ARMY_2", "ARMY_2");
+    auto other = std::make_unique<osc::sim::Unit>();
+    other->set_army(1);
+    other->set_blueprint_id("uel0105");
+    w.sim.entity_registry().register_entity(std::move(other));
+    const auto set_focus = [&](int army) {
+        lua_State* L = w.ui.raw();
+        lua_pushstring(L, "__osc_focus_army");
+        lua_pushnumber(L, army);
+        lua_rawset(L, LUA_REGISTRYINDEX);
+    };
+    lua_pushnumber(w.ui.raw(), w.id.moho());
+    lua_setglobal(w.ui.raw(), "own");
+
+    set_focus(0);
+    CHECK(run(w.ui, "assert(GetUnitById(own).Army == 1)").empty());
+    CHECK(run(w.ui, "assert(GetUnitById(1048576) == nil, 'army 2 found')").empty());
+    CHECK(run(w.ui, "assert(GetUnitById('1048576') == nil, 'army 2 found')").empty());
+
+    set_focus(1);
+    CHECK(run(w.ui, "assert(GetUnitById(1048576).Army == 2)").empty());
+    CHECK(run(w.ui, "assert(GetUnitById(own) == nil, 'army 1 found')").empty());
+
+    w.sim.army_at(0)->set_alliance(1, osc::sim::Alliance::Ally);
+    w.sim.army_at(1)->set_alliance(0, osc::sim::Alliance::Ally);
+    CHECK(run(w.ui, "assert(GetUnitById(own) == nil, 'an ally found')").empty());
+
+    set_focus(-1);
+    CHECK(run(w.ui, "assert(GetUnitById(own).Army == 1)").empty());
+    CHECK(run(w.ui, "assert(GetUnitById(1048576).Army == 2)").empty());
+}
+
+TEST_CASE("The UI's GetUnitById reads its id as Moho's does", "[ui][units]") {
+    World w;
+    osc::ui::UIControlRegistry controls;
+    osc::lua::register_ui_bindings(w.ui, controls);
+    w.sim.add_army("ARMY_2", "ARMY_2");
+    auto unit = std::make_unique<osc::sim::Unit>();
+    unit->set_army(1);
+    w.sim.entity_registry().register_entity(std::move(unit));
+    auto thing = std::make_unique<osc::sim::Entity>();
+    thing->set_army(1);
+    lua_State* L = w.ui.raw();
+    lua_pushnumber(L, w.sim.entity_registry().register_entity(std::move(thing)).moho());
+    lua_setglobal(L, "thing");
+    lua_pushstring(L, "__osc_focus_army");
+    lua_pushnumber(L, 1);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+
+    CHECK(run(w.ui, "assert(GetUnitById('1048576').Army == 2)").empty());
+    CHECK(run(w.ui, "assert(GetUnitById(' 1048576 units').Army == 2)").empty());
+    CHECK(run(w.ui, "assert(GetUnitById('4296015872') == nil, 'the id wrapped')").empty());
+    CHECK(run(w.ui, "assert(GetUnitById(thing) == nil, 'not a unit')").empty());
+
+    CHECK(run(w.ui, "GetUnitById()").ends_with("GetUnitById(id)\n  expected 1 args, but got 0"));
+    CHECK(run(w.ui, "GetUnitById(1048576, 1)")
+              .ends_with("GetUnitById(id)\n  expected 1 args, but got 2"));
+    CHECK(run(w.ui, "GetUnitById({})").ends_with("attempt to use as string a table value"));
+    CHECK(run(w.ui, "GetUnitById(nil)").ends_with("attempt to use as string a nil value"));
 }
