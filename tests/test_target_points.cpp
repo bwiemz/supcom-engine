@@ -7,6 +7,7 @@
 // target point of it is above the surface (CanAttackTarget).
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
@@ -22,13 +23,19 @@
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
 #include "sim/weapon.hpp"
+#include "support/tick_until.hpp"
 
 extern "C" {
 #include <lua.h>
 }
 
+#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <set>
+#include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 using osc::f32;
@@ -403,8 +410,10 @@ TEST_CASE("SetTargetEntity takes only a target on the weapon's layers", "[target
     CHECK(gun.target_entity_id == target);
 }
 
-TEST_CASE("An order with a unit target picks its target point as it is made, whatever the order",
+TEST_CASE("An order with a unit target picks its target point as a unit takes it, whatever the "
+          "order",
           "[targetpoints]") {
+    using osc::sim::CommandType;
     osc::lua::LuaState lua;
     SimState sim(lua.raw(), nullptr);
     osc::lua::register_sim_bindings(lua, sim);
@@ -414,26 +423,170 @@ TEST_CASE("An order with a unit target picks its target point as it is made, wha
     sim.random().seed(1);
     const BoneData bones = walker_bones(3.0f, 8.0f);
     const EntityId worker = add_unit(sim, 1, {0, 0, 0}, nullptr);
+    unit(sim, worker).add_command_cap("RULEUCC_Guard");
+    unit(sim, worker).add_category("REPAIR");
+    unit(sim, worker).add_category("CAPTURE");
+    struct Case {
+        CommandType type;
+        bool taken;
+    };
     for (const bool boned : {true, false}) {
-        CAPTURE(boned);
         const EntityId target = add_unit(sim, 1, {0, 0, 20}, boned ? &bones : nullptr);
-        for (const auto type : {osc::sim::CommandType::Guard, osc::sim::CommandType::Repair,
-                                osc::sim::CommandType::Capture, osc::sim::CommandType::Attack}) {
-            CAPTURE(static_cast<int>(type));
+        for (const Case c : {Case{CommandType::Guard, true}, Case{CommandType::Repair, true},
+                             Case{CommandType::Capture, false}, Case{CommandType::Attack, false}}) {
+            CAPTURE(boned, static_cast<int>(c.type));
             osc::sim::UnitCommand cmd;
-            cmd.type = type;
+            cmd.type = c.type;
             cmd.target_id = target;
             cmd.target_pos = {0, 0, 20};
             const auto before = sim.random().words_drawn();
-            sim.route_command({worker}, cmd, true);
-            CHECK(sim.random().words_drawn() - before == (boned ? 1u : 0u));
-            const auto& queue = unit(sim, worker).command_queue();
-            if (!queue.empty()) {
-                const i32 point = queue.front().target_point;
+            CHECK((sim.route_command({worker}, cmd, true) != 0) == c.taken);
+            CHECK(sim.random().words_drawn() - before == (boned && c.taken ? 1u : 0u));
+            if (c.taken) {
+                REQUIRE_FALSE(unit(sim, worker).command_queue().empty());
+                const i32 point = unit(sim, worker).command_queue().front().target_point;
                 CHECK((boned ? (point == 0 || point == 1) : point == -1));
             }
         }
     }
+}
+
+TEST_CASE("An order draws its target point once as its first unit takes it, and none if none does",
+          "[targetpoints]") {
+    using osc::sim::CommandType;
+    enum class Units { Itself, Immobile, Dying, One, Several };
+    for (const bool player : {true, false}) {
+        for (const Units units :
+             {Units::Itself, Units::Immobile, Units::Dying, Units::One, Units::Several}) {
+            for (const bool boned : {true, false}) {
+                CAPTURE(player, static_cast<int>(units), boned);
+                LuaGuard g;
+                SimState sim(g.L, nullptr);
+                two_armies(sim);
+                sim.random().set_mt19937(true);
+                sim.random().seed(1);
+                const BoneData bones = walker_bones(3.0f, 8.0f);
+                const EntityId target = add_unit(sim, 0, {20, 0, 20}, boned ? &bones : nullptr);
+                unit(sim, target).add_command_cap("RULEUCC_Guard");
+                const auto guard_unit = [&](f32 x) {
+                    const EntityId id = add_unit(sim, 0, {x, 0, 0}, nullptr);
+                    unit(sim, id).add_command_cap("RULEUCC_Guard");
+                    unit(sim, id).set_block_command_queue(true);
+                    return id;
+                };
+                osc::sim::UnitCommand cmd;
+                cmd.type = CommandType::Guard;
+                cmd.target_id = target;
+                cmd.target_pos = {20, 0, 20};
+                std::vector<EntityId> ids{target};
+                std::vector<EntityId> takers;
+                switch (units) {
+                case Units::Itself: break;
+                case Units::Immobile:
+                    cmd.type = CommandType::Move;
+                    ids = {guard_unit(0)};
+                    unit(sim, ids.front()).set_motion_type("RULEUMT_None");
+                    break;
+                case Units::Dying:
+                    ids = {guard_unit(0)};
+                    unit(sim, ids.front()).begin_dying();
+                    break;
+                case Units::Several:
+                    takers.push_back(guard_unit(4));
+                    takers.push_back(guard_unit(8));
+                    [[fallthrough]];
+                case Units::One: takers.push_back(guard_unit(0)); break;
+                }
+                ids.insert(ids.end(), takers.begin(), takers.end());
+
+                const auto before = sim.random().words_drawn();
+                if (player) {
+                    cmd.command_id = 0x01000001;
+                    sim.schedule_command(0, ids, cmd, true);
+                    sim.tick();
+                } else {
+                    CHECK((sim.route_command(ids, cmd, true) != 0) == !takers.empty());
+                }
+                CHECK(sim.random().words_drawn() - before == (boned && !takers.empty() ? 1u : 0u));
+                for (const EntityId id : ids) {
+                    CAPTURE(id);
+                    const bool takes = std::find(takers.begin(), takers.end(), id) != takers.end();
+                    const auto& queue = unit(sim, id).command_queue();
+                    REQUIRE(queue.size() == (takes ? 1u : 0u));
+                    if (takes) {
+                        const auto& first = unit(sim, takers.front()).command_queue().front();
+                        CHECK(queue.front().target_point == first.target_point);
+                        CHECK(queue.front().command_id == first.command_id);
+                        CHECK((queue.front().target_point >= 0) == boned);
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("A factory order on a unit draws its target point once as its first factory takes it",
+          "[targetpoints][factory]") {
+    for (const int factories : {0, 1, 2}) {
+        for (const bool boned : {true, false}) {
+            CAPTURE(factories, boned);
+            LuaGuard g;
+            SimState sim(g.L, nullptr);
+            two_armies(sim);
+            sim.random().set_mt19937(true);
+            sim.random().seed(1);
+            const BoneData bones = walker_bones(3.0f, 8.0f);
+            const EntityId transport = add_unit(sim, 0, {20, 0, 20}, boned ? &bones : nullptr);
+            std::vector<EntityId> ids{add_unit(sim, 0, {0, 0, 0}, nullptr)};
+            for (int i = 0; i < factories; ++i) {
+                ids.push_back(add_unit(sim, 0, {static_cast<f32>(i) * 10.0f, 0, 40}, nullptr));
+                unit(sim, ids.back()).set_motion_type("RULEUMT_None");
+                unit(sim, ids.back()).add_category("FACTORY");
+            }
+            osc::sim::UnitCommand cmd;
+            cmd.type = osc::sim::CommandType::TransportLoad;
+            cmd.target_id = transport;
+            cmd.target_pos = {20, 0, 20};
+            cmd.factory = true;
+            const auto before = sim.random().words_drawn();
+            sim.route_command(ids, cmd, true);
+            CHECK(sim.random().words_drawn() - before == (boned && factories > 0 ? 1u : 0u));
+            for (size_t i = 1; i < ids.size(); ++i) {
+                const auto& rally = unit(sim, ids[i]).rally_orders();
+                REQUIRE(rally.size() == 1);
+                CHECK((rally.front().target_point >= 0) == boned);
+            }
+        }
+    }
+}
+
+TEST_CASE("While No Rush runs a factory takes no call to a transport, which names a unit",
+          "[targetpoints][factory]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    two_armies(sim);
+    sim.random().set_mt19937(true);
+    sim.random().seed(1);
+    sim.army_at(0)->set_start_position({100, 0, 100});
+    sim.set_no_rush(300.0f, 50.0f);
+    const BoneData bones = walker_bones(3.0f, 8.0f);
+    const EntityId transport = add_unit(sim, 0, {110, 0, 100}, &bones);
+    const EntityId factory = add_unit(sim, 0, {100, 0, 100}, nullptr);
+    unit(sim, factory).set_motion_type("RULEUMT_None");
+    unit(sim, factory).add_category("FACTORY");
+    osc::sim::UnitCommand cmd;
+    cmd.type = osc::sim::CommandType::TransportLoad;
+    cmd.target_id = transport;
+    cmd.target_pos = {110, 0, 100};
+    cmd.factory = true;
+    const auto before = sim.random().words_drawn();
+    sim.route_command({factory}, cmd, true);
+    CHECK(sim.random().words_drawn() - before == 0);
+    CHECK(unit(sim, factory).rally_orders().empty());
+    cmd.type = osc::sim::CommandType::Move;
+    cmd.target_id = {};
+    sim.route_command({factory}, cmd, true);
+    CHECK(unit(sim, factory).rally_orders().size() == 1);
 }
 
 TEST_CASE("A script's order picks its target's target point as it reads it, and again as its "
@@ -451,9 +604,12 @@ TEST_CASE("A script's order picks its target's target point as it reads it, and 
     const EntityId plain = add_unit(sim, 1, {0, 0, 30}, nullptr);
     const EntityId worker = add_unit(sim, 1, {0, 0, 0}, nullptr);
     const EntityId idle = add_unit(sim, 1, {5, 0, 0}, nullptr);
+    const EntityId enemy = add_unit(sim, 0, {0, 0, 40}, &bones);
     for (const char* cap : {"RULEUCC_Guard", "RULEUCC_Repair", "RULEUCC_Attack"}) {
         unit(sim, worker).add_command_cap(cap);
     }
+    unit(sim, worker).set_motion_type("RULEUMT_Land");
+    unit(sim, worker).add_category("REPAIR");
     lua_State* L = lua.raw();
     const auto handle = [&](const char* name, EntityId id) {
         lua_newtable(L);
@@ -464,6 +620,7 @@ TEST_CASE("A script's order picks its target's target point as it reads it, and 
     };
     handle("target", target);
     handle("plain", plain);
+    handle("enemy", enemy);
     handle("worker", worker);
     handle("idle", idle);
     const auto drawn = [&](const char* order) {
@@ -473,12 +630,172 @@ TEST_CASE("A script's order picks its target's target point as it reads it, and 
     };
     CHECK(drawn("IssueGuard({worker}, target)") == 2);
     CHECK(drawn("IssueRepair({worker}, target)") == 2);
-    CHECK(drawn("IssueAttack({worker}, target)") == 2);
+    CHECK(drawn("IssueAttack({worker}, enemy)") == 2);
+    CHECK(drawn("IssueAttack({worker}, target)") == 1);
     CHECK(drawn("IssueGuard({worker}, plain)") == 0);
     // Moho's IssueGuard reads its target before it looks for units that can take the order,
     // IssueRepair only once it has them.
     CHECK(drawn("IssueGuard({idle}, target)") == 1);
     CHECK(drawn("IssueRepair({idle}, target)") == 0);
+}
+
+TEST_CASE(
+    "A script's order to a place, given a unit, reads the unit's target point and goes to the "
+    "one its command picks",
+    "[targetpoints][lua]") {
+    struct Case {
+        const char* call;
+        const char* cap;
+        osc::u64 taken;
+        osc::u64 refused;
+    };
+    const Case c =
+        GENERATE(Case{"IssueMove(who, at)", "RULEUCC_Move", 2, 0},
+                 Case{"IssueMoveOffFactory(who, at)", "RULEUCC_Move", 2, 0},
+                 Case{"IssueAggressiveMove(who, at)", "RULEUCC_Move", 2, 1},
+                 Case{"IssuePatrol(who, at)", "RULEUCC_Patrol", 2, 1},
+                 Case{"IssueFerry(who, at)", "RULEUCC_Ferry", 2, 1},
+                 Case{"IssueNuke(who, at)", "RULEUCC_Nuke", 2, 0},
+                 Case{"IssueTeleport(who, at)", "RULEUCC_Teleport", 2, 0},
+                 Case{"IssueTransportUnload(who, at)", "RULEUCC_Transport", 1, 0},
+                 Case{"IssueFormMove(who, at, 'NoFormation', 0)", "RULEUCC_Move", 2, 0},
+                 Case{"IssueFormAggressiveMove(who, at, 'NoFormation', 0)", "RULEUCC_Move", 2, 0},
+                 Case{"IssueFormPatrol(who, at, 'NoFormation', 0)", "RULEUCC_Patrol", 2, 0},
+                 Case{"IssueFactoryRallyPoint(who, at)", "RULEUCC_Move", 2, 0});
+    CAPTURE(c.call);
+    const bool rally = std::string_view(c.call).starts_with("IssueFactoryRallyPoint");
+    osc::lua::LuaState lua;
+    SimState sim(lua.raw(), nullptr);
+    osc::lua::register_sim_bindings(lua, sim);
+    osc::lua::register_moho_bindings(lua, sim);
+    two_armies(sim);
+    sim.random().set_mt19937(true);
+    sim.random().seed(1);
+    BoneData bones = walker_bones(3.0f, 8.0f);
+    bones.bones[1].local_position.x = bones.bones[1].world_position.x = -4.0f;
+    bones.bones[2].local_position.x = bones.bones[2].world_position.x = 6.0f;
+    const auto place = [&](const char* name, const Vector3& at, const BoneData* b) {
+        const EntityId id = add_unit(sim, 0, at, b);
+        lua_State* L = lua.raw();
+        lua_newtable(L);
+        lua_pushstring(L, "_c_object");
+        lua_pushlightuserdata(L, sim.entity_registry().find(id));
+        lua_rawset(L, -3);
+        lua_setglobal(L, name);
+        return id;
+    };
+    const EntityId target = place("target", {40, 0, 20}, &bones);
+    const EntityId plain = place("plain", {60, 0, 30}, nullptr);
+    const EntityId able = place("able", {0, 0, 0}, nullptr);
+    place("idle", {5, 0, 0}, nullptr);
+    unit(sim, able).set_motion_type(rally ? "RULEUMT_None" : "RULEUMT_Land");
+    unit(sim, able).add_command_cap(c.cap);
+    unit(sim, able).add_command_cap("RULEUCC_Transport");
+    unit(sim, able).add_category("TRANSPORTATION");
+    if (rally) {
+        unit(sim, able).add_category("FACTORY");
+    }
+    const auto drawn = [&](const char* who, const char* at) {
+        const auto before = sim.random().words_drawn();
+        const std::string chunk =
+            std::string("local who, at = {") + who + "}, " + at + " " + c.call;
+        REQUIRE(lua.do_string(chunk).ok());
+        return sim.random().words_drawn() - before;
+    };
+    const auto last = [&]() -> const osc::sim::UnitCommand& {
+        const Unit& u = unit(sim, able);
+        if (rally) {
+            REQUIRE_FALSE(u.rally_orders().empty());
+            return u.rally_orders().back();
+        }
+        REQUIRE_FALSE(u.command_queue().empty());
+        return u.command_queue().back();
+    };
+
+    osc::sim::SimRandom twin;
+    twin.set_mt19937(true);
+    twin.seed(1);
+    i32 aim = -1;
+    for (osc::u64 word = 0; word < c.taken; ++word) {
+        aim = unit(sim, target).pick_target_point(twin);
+    }
+    CHECK(drawn("able", "target") == c.taken);
+    CHECK(same(last().target_pos, unit(sim, target).target_point(aim)));
+
+    CHECK(drawn("idle", "target") == c.refused);
+    CHECK(drawn("able", "plain") == 0);
+    CHECK(same(last().target_pos, unit(sim, plain).target_point(-1)));
+    CHECK(drawn("idle", "plain") == 0);
+    CHECK(drawn("able", "{12, 0, 34}") == 0);
+    CHECK(same(last().target_pos, {12, 0, 34}));
+}
+
+TEST_CASE("A unit moved onto another walks to its target point", "[targetpoints][lua]") {
+    osc::lua::LuaState lua;
+    SimState sim(lua.raw(), nullptr);
+    osc::lua::register_sim_bindings(lua, sim);
+    osc::lua::register_moho_bindings(lua, sim);
+    std::vector<osc::u16> heights(129 * 129, 0);
+    osc::map::Heightmap hm(128, 128, 1.0f / 128.0f, std::move(heights));
+    sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
+    sim.build_pathfinding_grid();
+    two_armies(sim);
+    BoneData bones = walker_bones(3.0f, 8.0f);
+    for (const size_t bone : {1u, 2u}) {
+        bones.bones[bone].local_position.x = bones.bones[bone].world_position.x = 12.0f;
+    }
+    const EntityId target = add_unit(sim, 1, {40.5f, 0, 60.5f}, &bones);
+    const EntityId walker = add_unit(sim, 0, {40.5f, 0, 20.5f}, nullptr);
+    unit(sim, walker).set_motion_type("RULEUMT_Land");
+    unit(sim, walker).set_max_speed(5.0f);
+    unit(sim, walker).add_command_cap("RULEUCC_Move");
+    lua_State* L = lua.raw();
+    for (const auto& [name, id] : {std::pair{"target", target}, std::pair{"walker", walker}}) {
+        lua_newtable(L);
+        lua_pushstring(L, "_c_object");
+        lua_pushlightuserdata(L, sim.entity_registry().find(id));
+        lua_rawset(L, -3);
+        lua_setglobal(L, name);
+    }
+    REQUIRE(lua.do_string("IssueMove({walker}, target)").ok());
+    REQUIRE(unit(sim, walker).command_queue().size() == 1);
+    osc::test::tick_until([&] { sim.tick(); }, "the walker arrives", 400,
+                          [&] { return unit(sim, walker).command_queue().empty(); });
+    CHECK(std::abs(unit(sim, walker).position().x - 52.5f) < 2.0f);
+    CHECK(std::abs(unit(sim, walker).position().z - 60.5f) < 2.0f);
+}
+
+TEST_CASE("While No Rush runs a factory takes no rally point on a unit, and only reads its target",
+          "[targetpoints][lua][factory]") {
+    osc::lua::LuaState lua;
+    SimState sim(lua.raw(), nullptr);
+    osc::lua::register_sim_bindings(lua, sim);
+    osc::lua::register_moho_bindings(lua, sim);
+    two_armies(sim);
+    sim.random().set_mt19937(true);
+    sim.random().seed(1);
+    sim.army_at(0)->set_start_position({100, 0, 100});
+    sim.set_no_rush(300.0f, 50.0f);
+    const BoneData bones = walker_bones(3.0f, 8.0f);
+    const EntityId target = add_unit(sim, 0, {110, 0, 100}, &bones);
+    const EntityId factory = add_unit(sim, 0, {100, 0, 100}, nullptr);
+    unit(sim, factory).set_motion_type("RULEUMT_None");
+    unit(sim, factory).add_category("FACTORY");
+    unit(sim, factory).add_command_cap("RULEUCC_Move");
+    lua_State* L = lua.raw();
+    for (const auto& [name, id] : {std::pair{"target", target}, std::pair{"factory", factory}}) {
+        lua_newtable(L);
+        lua_pushstring(L, "_c_object");
+        lua_pushlightuserdata(L, sim.entity_registry().find(id));
+        lua_rawset(L, -3);
+        lua_setglobal(L, name);
+    }
+    const auto before = sim.random().words_drawn();
+    REQUIRE(lua.do_string("IssueFactoryRallyPoint({factory}, target)").ok());
+    CHECK(sim.random().words_drawn() - before == 1);
+    CHECK(unit(sim, factory).rally_orders().empty());
+    REQUIRE(lua.do_string("IssueFactoryRallyPoint({factory}, {110, 0, 100})").ok());
+    CHECK(unit(sim, factory).rally_orders().size() == 1);
 }
 
 TEST_CASE("An order moved onto another unit picks that unit's target point; a preview draws none",

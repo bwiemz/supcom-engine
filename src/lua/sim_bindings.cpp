@@ -5369,6 +5369,56 @@ static void route_capable_command_but_target(lua_State* L, const std::string& ca
     sim->route_command(ids, cmd, false);
 }
 
+/// A unit, a blip or a position, as Moho's CAiTarget::SetTarget reads it.
+static void read_place(lua_State* L, int idx, sim::UnitCommand& cmd) {
+    if (auto* sim = get_sim(L); sim && lua_istable(L, idx)) {
+        lua_pushstring(L, "_c_blip");
+        lua_rawget(L, idx);
+        const sim::EntityId id = sim::to_entity_key(L, -1);
+        lua_pop(L, 1);
+        if (const sim::ReconBlip* blip = id ? sim->find_blip(id) : nullptr) {
+            cmd.target_id = blip->id;
+            cmd.target_pos = blip->position;
+            return;
+        }
+    }
+    const sim::Entity* target = extract_entity(L, idx);
+    if (target && target->is_unit() && !target->destroyed()) {
+        cmd.target_id = target->entity_id();
+        cmd.target_pos = target->position();
+        return;
+    }
+    cmd.target_pos = extract_position(L, idx);
+}
+
+static std::vector<sim::EntityId> live_units_with_command_cap(lua_State* L,
+                                                              const std::string& cap) {
+    auto ids = units_with_command_cap(L, cap);
+    auto* sim = get_sim(L);
+    std::erase_if(ids, [&](sim::EntityId id) {
+        const auto* unit =
+            sim ? static_cast<const sim::Unit*>(sim->entity_registry().find(id)) : nullptr;
+        return !unit || unit->dead();
+    });
+    return ids;
+}
+
+enum class TargetRead : u8 { BeforeUnits, WithUnits };
+
+static u32 route_to_place(lua_State* L, const std::string& cap, const sim::UnitCommand& cmd,
+                          TargetRead read) {
+    auto* sim = get_sim(L);
+    if (!sim) {
+        return 0;
+    }
+    const auto ids = live_units_with_command_cap(L, cap);
+    if (read == TargetRead::BeforeUnits || !ids.empty()) {
+        sim::UnitCommand target = cmd;
+        sim->pick_target_point(target);
+    }
+    return ids.empty() ? 0 : sim->route_command(ids, cmd, false, sim::UnitTarget::Place);
+}
+
 /// What IssueMove and the other Issue* that return their command return: the
 /// command its units took (its id, the handle IsCommandDone and
 /// platoon:IsCommandsActive take), or nil when none took it -- as Moho returns
@@ -5414,21 +5464,20 @@ static int l_IsCommandDone(lua_State* L) {
     return 1;
 }
 
-// IssueMove(units_table, position)
+// IssueMove(units_table, target)
 static int l_IssueMove(lua_State* L) {
-    auto target_pos = extract_position(L, 2);
     sim::UnitCommand cmd;
     cmd.type = sim::CommandType::Move;
-    cmd.target_pos = target_pos;
-    return push_command_handle(L, route_capable_command(L, "RULEUCC_Move", cmd));
+    read_place(L, 2, cmd);
+    return push_command_handle(L, route_to_place(L, "RULEUCC_Move", cmd, TargetRead::WithUnits));
 }
 
-// IssueAggressiveMove(units_table, position): an attack-move.
+// IssueAggressiveMove(units_table, target): an attack-move.
 static int l_IssueAggressiveMove(lua_State* L) {
     sim::UnitCommand cmd;
     cmd.type = sim::CommandType::AggressiveMove;
-    cmd.target_pos = extract_position(L, 2);
-    return push_command_handle(L, route_capable_command(L, "RULEUCC_Move", cmd));
+    read_place(L, 2, cmd);
+    return push_command_handle(L, route_to_place(L, "RULEUCC_Move", cmd, TargetRead::BeforeUnits));
 }
 
 // IssueFormMove(units, position, formation, degrees),
@@ -5438,13 +5487,13 @@ static int l_IssueAggressiveMove(lua_State* L) {
 static int form_order(lua_State* L, sim::CommandType type, const char* cap = "RULEUCC_Move") {
     sim::UnitCommand cmd;
     cmd.type = type;
-    cmd.target_pos = extract_position(L, 2);
+    read_place(L, 2, cmd);
     if (lua_type(L, 3) == LUA_TSTRING) cmd.formation = lua_tostring(L, 3);
     if (lua_isnumber(L, 4)) {
         cmd.has_facing = true;
         cmd.facing = static_cast<f32>(lua_tonumber(L, 4)) * 3.14159265358979f / 180.0f;
     }
-    return push_command_handle(L, route_capable_command(L, cap, cmd));
+    return push_command_handle(L, route_to_place(L, cap, cmd, TargetRead::WithUnits));
 }
 static int l_IssueFormMove(lua_State* L) {
     return form_order(L, sim::CommandType::Move);
@@ -6048,45 +6097,54 @@ static int l_IssueBuildFactory(lua_State* L) {
     return 0;
 }
 
-// IssueMoveOffFactory(units_table, position) — clears commands, issues Move
+// IssueMoveOffFactory(units_table, target) — clears commands, issues Move
 static int l_IssueMoveOffFactory(lua_State* L) {
-    auto target_pos = extract_position(L, 2);
     sim::UnitCommand cmd;
     cmd.type = sim::CommandType::Move;
-    cmd.target_pos = target_pos;
+    read_place(L, 2, cmd);
     cmd.from_factory = true;
-    return push_command_handle(L, route_capable_command(L, "RULEUCC_Move", cmd));
+    return push_command_handle(L, route_to_place(L, "RULEUCC_Move", cmd, TargetRead::WithUnits));
 }
 
-// IssueFactoryRallyPoint(units_table, position): a Move, after their other
+// IssueFactoryRallyPoint(units_table, target): a Move, after their other
 // rally orders, for what each factory among the units builds (Moho: one
 // command in each factory's command queue; M206j).
 static int l_IssueFactoryRallyPoint(lua_State* L) {
-    struct Rally {
-        sim::SimState* sim;
-        sim::UnitCommand move;
-    } rally{get_sim(L), {}};
-    rally.move.type = sim::CommandType::Move;
-    rally.move.target_pos = extract_position(L, 2);
-    for_each_unit_in_table(
-        L, 1,
-        [](sim::Unit* u, void* c) {
-            auto& r = *static_cast<Rally*>(c);
-            if (!u->keeps_rally_orders() || !u->has_command_cap("RULEUCC_Move") ||
-                (r.sim && r.sim->outside_no_rush(u->army(), r.move.target_pos))) {
-                return;
-            }
-            // One command id for them all, taken only if a factory gets it.
-            if (r.move.serial == 0 && r.sim) {
-                r.sim->number_command(r.move);
-            }
-            u->add_rally_order(r.move);
-        },
-        &rally);
-    if (rally.move.command_id == 0) {
+    auto* sim = get_sim(L);
+    if (!sim) {
         return 0;
     }
-    lua_pushdouble(L, rally.move.command_id);
+    std::vector<sim::Unit*> factories;
+    for_each_unit_in_table(
+        L, 1,
+        [](sim::Unit* u, void* out) {
+            if (!u->dead() && u->keeps_rally_orders() && u->has_command_cap("RULEUCC_Move")) {
+                static_cast<std::vector<sim::Unit*>*>(out)->push_back(u);
+            }
+        },
+        &factories);
+    if (factories.empty()) {
+        return 0;
+    }
+    sim::UnitCommand move;
+    move.type = sim::CommandType::Move;
+    read_place(L, 2, move);
+    const sim::Vector3 no_rush_at = move.target_id ? sim::Vector3{} : move.target_pos;
+    sim::UnitCommand read = move;
+    sim->pick_target_point(read);
+    for (sim::Unit* u : factories) {
+        if (sim->outside_no_rush(u->army(), no_rush_at)) {
+            continue;
+        }
+        if (move.serial == 0) {
+            move = sim->make_command(std::move(move), sim::UnitTarget::Place);
+        }
+        u->add_rally_order(move);
+    }
+    if (move.command_id == 0) {
+        return 0;
+    }
+    lua_pushdouble(L, move.command_id);
     return 1;
 }
 
@@ -6350,13 +6408,12 @@ static int l_GetReclaimablesInRect(lua_State* L) {
     return push_rect_gather(L, true);
 }
 
-// IssuePatrol(units_table, position) — append patrol waypoint (no clear)
+// IssuePatrol(units_table, target) — append patrol waypoint (no clear)
 static int l_IssuePatrol(lua_State* L) {
-    auto target_pos = extract_position(L, 2);
     sim::UnitCommand cmd;
     cmd.type = sim::CommandType::Patrol;
-    cmd.target_pos = target_pos;
-    route_capable_command(L, "RULEUCC_Patrol", cmd);
+    read_place(L, 2, cmd);
+    route_to_place(L, "RULEUCC_Patrol", cmd, TargetRead::BeforeUnits);
     return 0;
 }
 
@@ -6387,16 +6444,20 @@ static int l_IssueTransportLoad(lua_State* L) {
     return 0;
 }
 
-// IssueTransportUnload(transports_table, position)
-// Transports → unload all cargo at position
+// IssueTransportUnload(transports_table, target)
+// Transports → unload all cargo at the target
 static int l_IssueTransportUnload(lua_State* L) {
-    auto target_pos = extract_position(L, 2);
-
+    auto* sim = get_sim(L);
+    const auto ids = live_units_with_command_cap(L, "RULEUCC_Transport");
+    if (!sim || ids.empty()) {
+        return 0;
+    }
     sim::UnitCommand cmd;
     cmd.type = sim::CommandType::TransportUnload;
-    cmd.target_pos = target_pos;
-
-    route_capable_command(L, "RULEUCC_Transport", cmd);
+    read_place(L, 2, cmd);
+    // Moho's issues it at the place it read (cfunc_IssueTransportUnloadL).
+    sim->aim_at_target_point(cmd);
+    sim->route_command(ids, cmd, false);
     return 0;
 }
 
@@ -6429,11 +6490,10 @@ static int l_IssueTransportUnloadSpecific(lua_State* L) {
 // IssueNuke(units_table, position): launch a nuke at the position. Like
 // Moho's Issue* orders it queues (retail's NukeAI clears the queue itself).
 static int l_IssueNuke(lua_State* L) {
-    auto target_pos = extract_position(L, 2);
     sim::UnitCommand cmd;
     cmd.type = sim::CommandType::Nuke;
-    cmd.target_pos = target_pos;
-    route_capable_command(L, "RULEUCC_Nuke", cmd);
+    read_place(L, 2, cmd);
+    route_to_place(L, "RULEUCC_Nuke", cmd, TargetRead::WithUnits);
     return 0;
 }
 
@@ -6500,11 +6560,10 @@ static int l_IssueSacrifice(lua_State* L) {
 
 // IssueTeleport(units_table, location) — teleport to position
 static int l_IssueTeleport(lua_State* L) {
-    auto target_pos = extract_position(L, 2);
     sim::UnitCommand cmd;
     cmd.type = sim::CommandType::Teleport;
-    cmd.target_pos = target_pos;
-    route_capable_command(L, "RULEUCC_Teleport", cmd);
+    read_place(L, 2, cmd);
+    route_to_place(L, "RULEUCC_Teleport", cmd, TargetRead::WithUnits);
     return 0;
 }
 
@@ -6549,12 +6608,11 @@ static int l_IssueKillSelf(lua_State* L) {
 
 // IssueFerry(units_table, waypoint) — ferry route waypoint for transports
 static int l_IssueFerry(lua_State* L) {
-    auto target_pos = extract_position(L, 2);
     sim::UnitCommand cmd;
     cmd.type = sim::CommandType::Ferry;
-    cmd.target_pos = target_pos;
+    read_place(L, 2, cmd);
     // Ferry appends like Patrol, doesn't clear
-    route_capable_command(L, "RULEUCC_Ferry", cmd);
+    route_to_place(L, "RULEUCC_Ferry", cmd, TargetRead::BeforeUnits);
     return 0;
 }
 
