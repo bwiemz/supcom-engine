@@ -493,20 +493,53 @@ static int l_STR_Utf8SubString(lua_State* L) {
     return 1;
 }
 
-/// STR_itox / STR_xtoi
-static int l_STR_itox(lua_State* L) {
-    int n = static_cast<int>(luaL_checknumber(L, 1));
-    char buf[32];
-    snprintf(buf, sizeof(buf), "%x", n);
+int l_STR_itox(lua_State* L) {
+    if (lua_gettop(L) != 1) {
+        return arg_count_error(
+            L, "string STR_itox(int) - converts an integer into a hexidecimal string", 1,
+            lua_gettop(L));
+    }
+    if (lua_type(L, 1) != LUA_TNUMBER) {
+        return arg_type_error(L, 1, "integer");
+    }
+    // Moho's cast is _ftol2_sse: a NaN or a number past an int is INT32_MIN
+    const double n = lua_tonumber(L, 1);
+    const i32 value = n > -2147483649.0 && n < 2147483648.0 ? static_cast<i32>(n) : INT32_MIN;
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%X", static_cast<u32>(value));
     lua_pushstring(L, buf);
     return 1;
 }
 
-static int l_STR_xtoi(lua_State* L) {
-    const char* str = luaL_checkstring(L, 1);
-    unsigned int val = 0;
-    sscanf(str, "%x", &val);
-    lua_pushnumber(L, val);
+/// gpg::STR_Xtoi
+static i32 hex_to_int(std::string_view text) {
+    u32 value = 0;
+    for (const char c : text) {
+        value *= 16;
+        if (c >= '0' && c <= '9') {
+            value += static_cast<u32>(c - '0');
+        } else if (c >= 'A' && c <= 'F') {
+            value += static_cast<u32>(c - 'A' + 10);
+        } else if (c >= 'a' && c <= 'f') {
+            value += static_cast<u32>(c - 'a' + 10);
+        } else {
+            break;
+        }
+    }
+    return static_cast<i32>(value);
+}
+
+int l_STR_xtoi(lua_State* L) {
+    if (lua_gettop(L) != 1) {
+        return arg_count_error(L,
+                               "int STR_xtoi(string) - converts a hexidecimal string to an integer",
+                               1, lua_gettop(L));
+    }
+    const char* text = lua_tostring(L, 1);
+    if (!text) {
+        return arg_type_error(L, 1, "string");
+    }
+    lua_pushnumber(L, static_cast<lua_Number>(hex_to_int(text)));
     return 1;
 }
 
