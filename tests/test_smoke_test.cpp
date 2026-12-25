@@ -2283,3 +2283,165 @@ TEST_CASE("At the unit cap an assisting factory takes the order and tries it at 
     CHECK(h.begins(*h.f[1]) == begins);
     CHECK(h.f[0]->command_queue().size() == 1);
 }
+
+namespace {
+
+/// f1 assists f2, which assists f3. f3 is paused, a tank its order under way.
+struct ChainHarness : AssistHarness {
+    osc::sim::Unit& a = *f[0];
+    osc::sim::Unit& b = *f[1];
+    osc::sim::Unit& c = *f[2];
+
+    ChainHarness() : AssistHarness(3) {
+        c.set_paused(true);
+        run("IssueBuildFactory({f3}, 'test_tank', 1)\n"
+            "IssueFactoryAssist({f2}, f3)");
+        tick();
+    }
+    /// Of f3's orders b takes the first it may, and holds it.
+    void occupy_b() {
+        b.set_paused(true);
+        run("IssueBuildFactory({f3}, 'test_tank', 1)");
+        tick_until([&] { tick(); }, "b takes an order", 10,
+                   [&] { return c.command_queue().size() == 1; });
+    }
+    std::string builds(const osc::sim::Unit& u) {
+        begins(u);
+        return sim.entity_registry().find(u.build_target_id())->blueprint_id();
+    }
+};
+
+} // namespace
+
+TEST_CASE("A factory assisting one that assists a third builds the third's orders",
+          "[session][rules]") {
+    const bool repeats = GENERATE(false, true);
+    const bool raised = GENERATE(false, true);
+    CAPTURE(repeats, raised);
+    ChainHarness h;
+    h.occupy_b();
+    h.run("IssueBuildFactory({f3}, 'test_experimental', 1)\n"
+          "IssueBuildFactory({f3}, 'test_tank', 1)\n"
+          "IssueFactoryAssist({f1}, f2)");
+    h.c.set_repeat_queue(repeats);
+    if (raised) {
+        h.c.increase_build_count(2, 1);
+    }
+    CHECK(h.builds(h.a) == "test_experimental");
+    CHECK(factory_orders(h.c) == (raised    ? "test_tank test_experimental test_tank"
+                                  : repeats ? "test_tank test_tank test_experimental"
+                                            : "test_tank test_tank"));
+}
+
+TEST_CASE("A factory assisting one with builds of its own to spare takes them, not a third's",
+          "[session][rules]") {
+    const std::string own = GENERATE("one", "two", "one of two", "one, repeating");
+    CAPTURE(own);
+    ChainHarness h;
+    h.run("__blueprints.test_experimental.Economy.BuildTime = 1000\n"
+          "IssueBuildFactory({f2}, 'test_experimental', 1)");
+    if (own == "two") {
+        h.run("IssueBuildFactory({f2}, 'test_experimental', 1)");
+    } else if (own == "one of two") {
+        h.b.increase_build_count(1, 1);
+    } else if (own == "one, repeating") {
+        h.b.set_repeat_queue(true);
+    }
+    h.begins(h.b);
+    const osc::sim::EntityId frame = h.b.build_target_id();
+    h.run("IssueBuildFactory({f3}, 'test_tank', 1)\n"
+          "IssueFactoryAssist({f1}, f2)");
+    const bool spare = own != "one";
+    CHECK(h.builds(h.a) == (spare ? "test_experimental" : "test_tank"));
+    CHECK(factory_orders(h.b) == "test_experimental");
+    CHECK(factory_orders(h.c) == (spare ? "test_tank test_tank" : "test_tank"));
+    CHECK(h.b.build_target_id() == frame);
+}
+
+TEST_CASE("A chain of assisting factories that loops back ends where it does", "[session][rules]") {
+    const int back_to = GENERATE(1, 2);
+    CAPTURE(back_to);
+    AssistHarness h(4);
+    h.run("IssueFactoryAssist({f1}, f2)\n"
+          "IssueFactoryAssist({f2}, f3)\n"
+          "IssueFactoryAssist({f3}, f4)\n"
+          "IssueFactoryAssist({f4}, f" +
+          std::to_string(back_to) + ")");
+    h.tick_to(20);
+    for (const osc::sim::Unit* u : h.f) {
+        CHECK_FALSE(u->is_building());
+        CHECK(u->command_queue().size() == 1);
+    }
+    h.f[1]->set_paused(true);
+    h.f[2]->set_paused(true);
+    h.run("IssueBuildFactory({f4}, 'test_tank', 4)");
+    h.begins(*h.f[0]);
+}
+
+TEST_CASE("A unit built down a chain of assisting factories takes the rally of the one it is for",
+          "[session][rules]") {
+    const bool gone = GENERATE(false, true);
+    CAPTURE(gone);
+    ChainHarness h;
+    h.occupy_b();
+    std::vector<osc::u32> rallies;
+    for (osc::sim::Unit* u : h.f) {
+        osc::sim::UnitCommand guard;
+        guard.type = osc::sim::CommandType::Guard;
+        guard.target_id = h.b.entity_id();
+        h.sim.number_command(guard);
+        u->add_rally_order(guard);
+        rallies.push_back(guard.command_id);
+    }
+    h.run("IssueBuildFactory({f3}, 'test_experimental', 1)\n"
+          "IssueFactoryAssist({f1}, f2)");
+    REQUIRE(h.builds(h.a) == "test_experimental");
+    REQUIRE(factory_orders(h.c) == "test_tank");
+    const osc::sim::EntityId id = h.a.build_target_id();
+    if (gone) {
+        h.c.mark_destroyed();
+    }
+    h.built(h.a);
+    const auto* unit = static_cast<const osc::sim::Unit*>(h.sim.entity_registry().find(id));
+    REQUIRE(unit);
+    REQUIRE_FALSE(unit->is_being_built());
+    REQUIRE_FALSE(unit->command_queue().empty());
+    CHECK(unit->command_queue().back().command_id == rallies[gone ? 0 : 2]);
+}
+
+TEST_CASE("At the unit cap a factory down a chain takes the order and holds it for its build",
+          "[session][rules]") {
+    ChainHarness h;
+    h.occupy_b();
+    h.run("IssueBuildFactory({f3}, 'test_experimental', 1)\n"
+          "IssueBuildFactory({f3}, 'test_tank', 1)\n"
+          "IssueFactoryAssist({f1}, f2)");
+    h.sim.get_army(0)->set_unit_cap(3);
+    const int start = h.now;
+    h.tick_to(start + 20);
+    CHECK_FALSE(h.a.is_building());
+    CHECK(h.a.assist_pending_bp() == "test_experimental");
+    CHECK(factory_orders(h.c) == "test_tank test_tank");
+    h.sim.get_army(0)->set_unit_cap(100);
+    CHECK(h.builds(h.a) == "test_experimental");
+    CHECK(factory_orders(h.c) == "test_tank test_tank");
+}
+
+TEST_CASE("A factory down a chain looks through another once that one's assist has begun",
+          "[session][rules]") {
+    const bool together = GENERATE(true, false);
+    CAPTURE(together);
+    AssistHarness h(3);
+    h.f[2]->set_paused(true);
+    h.run("IssueBuildFactory({f3}, 'test_tank', 1)\n"
+          "IssueBuildFactory({f3}, 'test_experimental', 1)\n"
+          "IssueBuildFactory({f3}, 'test_tank', 1)");
+    if (!together) {
+        h.run("IssueFactoryAssist({f2}, f3)");
+        h.tick();
+    }
+    const int given = h.now;
+    h.run(together ? "IssueFactoryAssist({f2}, f3)\nIssueFactoryAssist({f1}, f2)"
+                   : "IssueFactoryAssist({f1}, f2)");
+    CHECK(h.begins(*h.f[0]) == given + (together ? 13 : 7));
+}

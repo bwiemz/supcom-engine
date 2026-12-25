@@ -3327,6 +3327,9 @@ private:
     /// task for an immobile FACTORY, TryDispatchFactoryOrUpgradeFromGuardQueues).
     OrderStep guard_factory_queue(UnitCommand& cmd, Unit& target_unit, f64 dt, SimContext& ctx,
                                   f32 econ_eff);
+    /// Moho's CUnitGuardTask::ResolveGuardCommandSourceUnit from `ward` on; null where it gives
+    /// this factory.
+    Unit* guard_work_source(Unit& ward, const EntityRegistry& registry) const;
     OrderStep start_assist_build(UnitCommand& cmd, SimContext& ctx);
     /// The Guard whose task dispatched the factory's own build or upgrade at the head of its
     /// queue, or null: Moho keeps that Guard ahead of it.
