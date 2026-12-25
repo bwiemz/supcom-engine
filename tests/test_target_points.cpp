@@ -65,12 +65,12 @@ BoneData walker_bones(f32 low, f32 high) {
         b.parent_index = bd.bones.empty() ? -1 : 0;
         b.local_position = {0, y, 0};
         b.world_position = {0, y, 0};
-        bd.name_to_index[name] = static_cast<i32>(bd.bones.size());
         bd.bones.push_back(b);
     };
     bone("root", 0);
     bone("hip", low);
     bone("head", high);
+    bd.index_names();
     bd.target_bones = {1, 2};
     return bd;
 }

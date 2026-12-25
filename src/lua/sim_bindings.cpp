@@ -2546,46 +2546,12 @@ static sim::Entity* effect_check_entity(lua_State* L, int idx) {
 }
 
 /// A bone argument to an effect function: a bone name (as retail scripts
-/// mostly pass), an index, or nil. Unknown names and nil give `fallback`.
+/// mostly pass), an index, or nil, which gives `fallback`.
 static i32 effect_bone_arg(lua_State* L, int idx, const sim::Entity* entity, i32 fallback) {
     const int tt = lua_type(L, idx);
     if (tt == LUA_TNUMBER) return static_cast<i32>(lua_tonumber(L, idx));
     if (tt == LUA_TSTRING && entity && entity->bone_data()) {
-        const auto* bd = entity->bone_data();
-        const char* name = nullptr;
-        size_t len = 0;
-        if (const void* ts = lua_string_identity(L, idx, &name, &len)) {
-            struct EffectBoneCache {
-                struct Slot {
-                    const sim::BoneData* bd = nullptr;
-                    const void* ts = nullptr;
-                    i32 bone = -1;
-                };
-                const void* reg_key = nullptr;
-                u64 gc_epoch = 0;
-                std::array<Slot, 64> slots{};
-            };
-            thread_local EffectBoneCache cache;
-            const void* rk = lua_topointer(L, LUA_REGISTRYINDEX);
-            const u64 ep = osc_lua_gc_epoch(L);
-            if (cache.reg_key != rk || cache.gc_epoch != ep) {
-                cache.slots.fill({});
-                cache.reg_key = rk;
-                cache.gc_epoch = ep;
-            }
-            const auto h = (reinterpret_cast<std::uintptr_t>(bd) >> 5u) ^
-                           (reinterpret_cast<std::uintptr_t>(ts) >> 4u);
-            auto& slot = cache.slots[(h ^ (h >> 6u)) & 63u];
-            if (slot.bd == bd && slot.ts == ts) {
-                return slot.bone >= 0 ? slot.bone : fallback;
-            }
-            const i32 bone = name ? bd->find_bone(std::string_view(name, len)) : -1;
-            slot = {bd, ts, bone};
-            return bone >= 0 ? bone : fallback;
-        }
-        const char* raw = lua_tostring(L, idx);
-        const i32 bone = raw ? bd->find_bone(std::string_view(raw, lua_strlen(L, idx))) : -1;
-        return bone >= 0 ? bone : fallback;
+        return named_bone_arg(L, idx, *entity->bone_data(), fallback);
     }
     return fallback;
 }
@@ -2879,12 +2845,14 @@ static int create_attached_emitter(lua_State* L, bool beam) {
     auto* sim = get_sim(L);
     if (!sim) { lua_pushnil(L); return 1; }
     auto* entity = effect_check_entity(L, 1);
-    const i32 bone = effect_bone_arg(L, 2, entity, -1);
-    const i32 army = static_cast<i32>(luaL_optnumber(L, 3, 0));
     sim::IEffectRegistry::CachedEffectBlueprint* cached = nullptr;
     if (beam) {
         cached = check_beam_name(L, *sim, 4);
-    } else if (unknown_effect(L, *sim, 4, blueprints::BlueprintType::Emitter, "emitter", &cached)) {
+    }
+    const i32 bone = effect_bone_arg(L, 2, entity, -1);
+    const i32 army = static_cast<i32>(luaL_optnumber(L, 3, 0));
+    if (!beam &&
+        unknown_effect(L, *sim, 4, blueprints::BlueprintType::Emitter, "emitter", &cached)) {
         return 0;
     }
     auto* fx = sim->effect_registry().create();
@@ -2979,8 +2947,9 @@ static int l_AttachBeamToEntity(lua_State* L) {
         auto* fx = sim ? sim->effect_registry().find(id) : nullptr;
         if (fx) {
             auto* entity = effect_check_entity(L, 2);
+            const i32 bone = effect_bone_arg(L, 3, entity, -1);
             fx->set_entity_id(entity ? entity->entity_id() : sim::EntityId());
-            fx->set_bone_index(effect_bone_arg(L, 3, entity, -1));
+            fx->set_bone_index(bone);
         }
     }
     lua_pushvalue(L, 1); // return emitter
@@ -3018,8 +2987,12 @@ static int create_light_particle(lua_State* L, sim::EffectType type) {
         return 0;
     }
     auto* entity = effect_check_entity(L, 1);
+    if (!entity) {
+        return 0;
+    }
+    const i32 bone = effect_bone_arg(L, 2, entity, -1);
     const std::string ramp = luaL_optstring(L, 7, "");
-    if (!entity || ramp.empty()) {
+    if (ramp.empty()) {
         return 0;
     }
     const std::string glow = luaL_optstring(L, 6, "");
@@ -3028,7 +3001,7 @@ static int create_light_particle(lua_State* L, sim::EffectType type) {
     auto* fx = sim->effect_registry().create();
     fx->set_type(type);
     fx->set_entity_id(entity->entity_id());
-    fx->set_bone_index(effect_bone_arg(L, 2, entity, -1));
+    fx->set_bone_index(bone);
     fx->set_army(static_cast<i32>(luaL_optnumber(L, 3, 0)));
     fx->set_light_size(size);
     fx->set_light_duration(duration);
@@ -3191,21 +3164,8 @@ static sim::Unit* manip_check_unit(lua_State* L, int idx = 1) {
     return nullptr;
 }
 
-/// Resolve bone argument (string name or number) → bone index. Returns 0 if
-/// not found. Same logic as moho_bindings resolve_bone_index.
 static i32 manip_resolve_bone(const sim::Entity* e, lua_State* L, int arg) {
-    auto* bd = e->bone_data();
-    if (!bd) return 0;
-    if (lua_type(L, arg) == LUA_TSTRING) {
-        const char* name = lua_tostring(L, arg);
-        const i32 idx = name ? bd->find_bone(std::string_view(name, lua_strlen(L, arg))) : -1;
-        return (idx >= 0) ? idx : 0;
-    }
-    if (lua_type(L, arg) == LUA_TNUMBER) {
-        i32 idx = static_cast<i32>(lua_tonumber(L, arg));
-        return bd->is_valid(idx) ? idx : 0;
-    }
-    return 0;
+    return resolve_bone_index(e, L, arg, UnknownBone::Actor);
 }
 
 /// Set a cached metatable for a manipulator Lua table.
@@ -3307,7 +3267,7 @@ static int l_CreateRotator(lua_State* L) {
     auto* unit = manip_check_unit(L, 1);
     if (!unit) return stub_dummy_object(L);
 
-    i32 bone = manip_resolve_bone(unit, L, 2);
+    i32 bone = resolve_bone_index(unit, L, 2);
 
     const char* axis_text = luaL_checkstring(L, 3);
     sim::Vector3 axis{};
@@ -3475,7 +3435,6 @@ static int l_CreateBuilderArmController(lua_State* L) {
     auto manip = std::make_unique<sim::AimManipulator>();
     manip->set_builder_arm(true);
     manip->set_yaw_only_on_target(true);
-    unit->set_builder_on_target(false);
 
     // arg 2 = yawBone
     if (lua_gettop(L) >= 2) {
@@ -3489,6 +3448,7 @@ static int l_CreateBuilderArmController(lua_State* L) {
     if (lua_gettop(L) >= 4) {
         manip->set_muzzle_bone(manip_resolve_bone(unit, L, 4));
     }
+    unit->set_builder_on_target(false);
 
     auto* raw = unit->add_manipulator(std::move(manip));
     static_cast<sim::AimManipulator*>(raw)->note_pose();

@@ -848,8 +848,7 @@ TEST_CASE("A shot leaves as its muzzle bone is turned, its roll about its axis i
     muzzle.local_position = {f(0x3ca5d100), f(0x3e9ed800), f(0x41241b49)};
     muzzle.local_rotation = {f(0xa6b504f2), f(0x26b504f4), f(0x3f3504f4), f(0x3f3504f2)};
     bones.bones.push_back(muzzle);
-    bones.name_to_index["xaa0202"] = 0;
-    bones.name_to_index["muzzle"] = 1;
+    bones.index_names();
 
     for (const f32 randomness : {0.0f, 2.0f}) {
         osc::lua::LuaState lua;
@@ -1038,8 +1037,7 @@ struct Turret {
         barrel.world_position = {0, 0.5f, 0.5f};
         barrel.inverse_bind_pose = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -0.5f, -0.5f, 1};
         bones.bones.push_back(barrel);
-        bones.name_to_index["turret"] = 0;
-        bones.name_to_index["barrel"] = 1;
+        bones.index_names();
         owner = static_cast<Unit*>(reg.find(add_unit(reg, {0, 0, 0}, box(1, 1, 1, 1))));
         owner->set_bone_data(&bones);
         owner->init_animated_bones();
@@ -1172,12 +1170,12 @@ TEST_CASE("a weapon's aim controllers each turn their own muzzle to the target, 
         bone.local_position = {x, 0, 0};
         bone.world_position = {x, 0, 0};
         bone.inverse_bind_pose = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -x, 0, 0, 1};
-        bones.name_to_index[name] = static_cast<osc::i32>(bones.bones.size());
         bones.bones.push_back(bone);
     };
     add_bone("root", -1, 0);
     add_bone("left", 0, -2);
     add_bone("right", 0, 2);
+    bones.index_names();
     EntityRegistry reg;
     auto& owner = static_cast<Unit&>(*reg.find(add_unit(reg, {0, 0, 0}, box(1, 1, 1))));
     owner.set_bone_data(&bones);

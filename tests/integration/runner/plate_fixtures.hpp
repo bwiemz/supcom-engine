@@ -142,6 +142,10 @@ struct Plate {
     std::string secondary; // its SecondaryName, if any (the build shaders', M211f)
 };
 
+/// The mesh file stand_plate gives unit `bp`: `plate.mesh` with the bones of
+/// `bp`'s own model after its own, so that its scripts find the bones they name.
+std::string plate_mesh(const std::string& bp, const Plate& plate);
+
 /// Stand a plate in for blueprint `bp`'s mesh at (x, z), `lift` over half a
 /// unit above `ground_y`, through a mesh blueprint of the test's own whose
 /// files are under `root` (a VFS mount): a unit of ARMY_1's, or a prop. Lua's

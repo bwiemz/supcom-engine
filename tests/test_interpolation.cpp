@@ -93,9 +93,9 @@ osc::sim::BoneData make_test_bones(int count) {
         bi.name = "bone" + std::to_string(i);
         bi.parent_index = -1;
         bi.inverse_bind_pose = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-        bd.name_to_index[bi.name] = i;
         bd.bones.push_back(std::move(bi));
     }
+    bd.index_names();
     return bd;
 }
 

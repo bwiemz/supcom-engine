@@ -447,31 +447,53 @@ bool push_entity_blueprint(lua_State* L, const sim::Entity* e) {
 
 // --- Bone helper functions ---
 
-/// Resolve bone argument (string name or integer index) → bone index.
-/// Returns 0 (root) if not found.
-i32 resolve_bone_index(const sim::Entity* e, lua_State* L, int arg) {
+static int unknown_bone_error(lua_State* L, int arg, const char* name, UnknownBone error) {
+    switch (error) {
+    case UnknownBone::Actor: return luaL_error(L, "Arg %d: unit has no bone \"%s\".", arg, name);
+    case UnknownBone::Animator: return luaL_error(L, "Unknown bone %s", name);
+    case UnknownBone::Entity: break;
+    }
+    return luaL_error(L, "Invalid bone name \"%s\".", name);
+}
+
+i32 named_bone_arg(lua_State* L, int arg, const sim::BoneData& bones, i32 fallback,
+                   UnknownBone error) {
+    const char* name = nullptr;
+    const void* ts = lua_string_identity(L, arg, &name, nullptr);
+    if (!ts) {
+        return fallback;
+    }
+    auto& cache = bone_index_cache();
+    const void* rk = lua_topointer(L, LUA_REGISTRYINDEX);
+    const u64 ep = osc_lua_gc_epoch(L);
+    if (cache.reg_key != rk || cache.gc_epoch != ep) {
+        cache.slots.fill({});
+        cache.reg_key = rk;
+        cache.gc_epoch = ep;
+    }
+    auto& slot = cache.slots[BoneIndexCache::slot_of(&bones, ts)];
+    // A new Lua state or skeleton may be where an old one was.
+    if (slot.bd == &bones && slot.ts == ts && bones.is_valid(slot.bone_idx) &&
+        bones.bones[static_cast<size_t>(slot.bone_idx)].name == name) {
+        return slot.bone_idx;
+    }
+    const i32 bone = bones.find_bone(name);
+    if (bone >= 0) {
+        slot = {&bones, ts, bone};
+        return bone;
+    }
+    if (!bones.stand_in) {
+        unknown_bone_error(L, arg, name, error);
+    }
+    return fallback;
+}
+
+i32 resolve_bone_index(const sim::Entity* e, lua_State* L, int arg, UnknownBone error) {
     auto* bd = e->bone_data();
     if (!bd) return 0; // fallback root
 
-    const char* name = nullptr;
-    size_t len = 0;
-    if (const void* ts = lua_string_identity(L, arg, &name, &len)) {
-        auto& cache = bone_index_cache();
-        const void* rk = lua_topointer(L, LUA_REGISTRYINDEX);
-        const u64 ep = osc_lua_gc_epoch(L);
-        if (cache.reg_key != rk || cache.gc_epoch != ep) {
-            cache.slots.fill({});
-            cache.reg_key = rk;
-            cache.gc_epoch = ep;
-        }
-        auto& slot = cache.slots[BoneIndexCache::slot_of(bd, ts)];
-        if (slot.bd == bd && slot.ts == ts) {
-            return slot.bone_idx;
-        }
-        const i32 idx = name ? bd->find_bone(std::string_view(name, len)) : -1;
-        const i32 resolved = (idx >= 0) ? idx : 0;
-        slot = {bd, ts, resolved};
-        return resolved;
+    if (lua_type(L, arg) == LUA_TSTRING) {
+        return named_bone_arg(L, arg, *bd, 0, error);
     }
     if (lua_type(L, arg) == LUA_TNUMBER) {
         i32 idx = static_cast<i32>(lua_tonumber(L, arg));
@@ -560,7 +582,7 @@ static int coldet_WatchBone(lua_State* L) {
     auto* m = check_manip_base(L);
     if (!m || !m->owner()) return 0;
     auto* cd = static_cast<sim::CollisionDetectorManipulator*>(m);
-    i32 bone_idx = resolve_bone_index(m->owner(), L, 2);
+    i32 bone_idx = resolve_bone_index(m->owner(), L, 2, UnknownBone::Actor);
     cd->watch_bone(bone_idx);
     // Return self for chaining
     lua_pushvalue(L, 1);

@@ -1,8 +1,16 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "sim/bone_data.hpp"
+#include "sim/manipulator.hpp"
+#include "sim/sim_state.hpp"
 #include "sim/transport_slots.hpp"
+#include "sim/unit.hpp"
 
+extern "C" {
+#include <lua.h>
+}
+
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -22,6 +30,7 @@ BoneData skeleton(const std::vector<std::pair<std::string, Vector3>>& bones) {
         bone.local_position = bone.world_position = pos;
         data.bones.push_back(bone);
     }
+    data.index_names();
     return data;
 }
 
@@ -168,4 +177,49 @@ TEST_CASE("A carrier launches from its Launchpoint bones, else its generic point
     const BoneData hooks = skeleton({{"Attachpoint01", {1, 0, 0}}, {"Attachpoint02", {2, 0, 0}}});
     CHECK(TransportSlots(hooks, generic).launch_bones() == std::vector<i32>{1, 2});
     CHECK(TransportSlots(hooks, TransportLayout{}).launch_bones().empty()); // class 1, not generic
+}
+
+TEST_CASE("A carried unit hangs by its AttachPoint bone, not by one of another case",
+          "[transport]") {
+    const std::pair<std::string, Vector3> hook{"AttachPoint", {0, 9, 0}};
+    const std::pair<std::string, Vector3> other{"Attachpoint", {0, 12, 0}};
+    struct Cargo {
+        std::vector<std::pair<std::string, Vector3>> bones;
+        const char* motion;
+        i32 bone;
+        f32 below; // its place under the transport's hook
+    };
+    const std::vector<Cargo> cargos = {
+        {{other, hook}, "RULEUMT_Land", 2, 9.0f}, // XEL0209's order
+        {{hook, other}, "RULEUMT_Land", 1, 9.0f},
+        {{other}, "RULEUMT_Land", -1, 1.0f}, // its centre
+        {{other}, "RULEUMT_Air", 0, 0.0f},
+    };
+    for (const Cargo& cargo : cargos) {
+        INFO(cargo.bones[0].first << " first of " << cargo.bones.size() << ", " << cargo.motion);
+        const std::unique_ptr<lua_State, decltype(&lua_close)> L(lua_open(), &lua_close);
+        SimState sim(L.get(), nullptr);
+        const BoneData hooks = skeleton({{"Attachpoint01", {0, 0, 0}}});
+        const BoneData bones = skeleton(cargo.bones);
+        const auto add = [&](const BoneData& bd) {
+            auto unit = std::make_unique<Unit>();
+            unit->set_bone_data(&bd);
+            unit->init_animated_bones();
+            unit->set_position({0, 50, 0});
+            Unit& made = *unit;
+            sim.entity_registry().register_entity(std::move(unit));
+            return &made;
+        };
+        Unit* transport = add(hooks);
+        Unit* unit = add(bones);
+        unit->set_size_y(2.0f);
+        unit->set_motion_type(cargo.motion);
+
+        unit->attach_to_transport(transport, sim.entity_registry(), L.get());
+        REQUIRE(unit->transport_id() == transport->entity_id());
+        const TransportSlots::Slot* slot = transport->transport_slots()->slot_of(unit->entity_id());
+        REQUIRE(slot);
+        CHECK(slot->unit_bone == cargo.bone);
+        CHECK(unit->pending_position().y == 50.0f - cargo.below);
+    }
 }

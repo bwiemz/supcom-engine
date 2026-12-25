@@ -16,8 +16,6 @@ extern "C" {
 #include <lua.h>
 }
 
-#include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <memory>
 #include <string>
@@ -57,12 +55,9 @@ BoneData skeleton(const std::vector<Joint>& joints) {
         }
         bone.world_position = rest.position;
         bone.world_rotation = rest.rotation;
-        std::string key = joint.name;
-        std::transform(key.begin(), key.end(), key.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        data.name_to_index[key] = data.bone_count();
         data.bones.push_back(bone);
     }
+    data.index_names();
     return data;
 }
 
