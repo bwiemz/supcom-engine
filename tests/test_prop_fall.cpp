@@ -4,6 +4,8 @@
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
 #include "lua/sim_bindings.hpp"
+#include "map/heightmap.hpp"
+#include "map/terrain.hpp"
 #include "sim/prop.hpp"
 #include "sim/sim_state.hpp"
 
@@ -23,6 +25,49 @@ namespace {
 Vector3 up_of(const Prop& p) {
     return quat_rotate(p.orientation(), {0, 1, 0});
 }
+
+constexpr f32 kGround = 10.0f;
+
+struct TreeOnGround {
+    lua::LuaState lua;
+    SimState sim{lua.raw(), nullptr};
+    Prop* tree = nullptr;
+
+    TreeOnGround() {
+        lua::register_sim_bindings(lua, sim);
+        lua::register_moho_bindings(lua, sim);
+        std::vector<u16> heights(17 * 17, static_cast<u16>(kGround * 128.0f));
+        sim.set_terrain(std::make_unique<map::Terrain>(
+            map::Heightmap(16, 16, 1.0f / 128.0f, std::move(heights)), 0.0f, false));
+        auto owned = std::make_unique<Prop>();
+        tree = owned.get();
+        tree->set_position({8.0f, kGround, 8.0f});
+        sim.entity_registry().register_entity(std::move(owned));
+        lua_State* L = lua.raw();
+        lua_newtable(L);
+        lua_pushstring(L, "_c_object");
+        lua_pushlightuserdata(L, tree);
+        lua_rawset(L, -3);
+        lua_setglobal(L, "tree");
+        run("tree.Blueprint = {SizeX = 1}");
+    }
+
+    void run(const char* code) {
+        const auto result = lua.do_string(code);
+        INFO((result.ok() ? std::string() : result.error().message));
+        REQUIRE(result.ok());
+    }
+
+    f32 height_after(int ticks) {
+        for (int i = 0; i < ticks; ++i) {
+            sim.tick();
+        }
+        return tree->pending_position().y;
+    }
+};
+
+const char* const kSink = "moho.prop_methods.SinkAway(tree, -0.1)";
+const char* const kFall = "moho.prop_methods.FallDown(tree):Whack(1, 0, 0, 0.1, true)";
 
 } // namespace
 
@@ -168,4 +213,45 @@ TEST_CASE("MotorFallDown:Whack leaves the tree standing until its motor runs", "
                 .ok());
     CHECK_THAT(up_of(tree).y, WithinAbs(1.0, 1e-6));
     CHECK(lua.do_string("assert(whacked == motor)").ok());
+}
+
+TEST_CASE("A tree told to sink goes down a tenth of its rate a tick", "[prop][lua]") {
+    TreeOnGround w;
+    w.run(kSink);
+    CHECK_THAT(w.height_after(20), WithinAbs(kGround - 0.2, 1e-4));
+    CHECK_THAT(w.height_after(20), WithinAbs(kGround - 0.4, 1e-4));
+}
+
+TEST_CASE("A sinking tree told to fall stops sinking and uproots", "[prop][lua]") {
+    TreeOnGround w;
+    w.run(kSink);
+    const f32 sunk = w.height_after(20);
+    REQUIRE_THAT(sunk, WithinAbs(kGround - 0.2, 1e-4));
+
+    w.run(kFall);
+    int held = 0;
+    f32 height = w.height_after(1);
+    while (w.tree->fall_angle <= 0.785398f && held < 50) {
+        CHECK(height == sunk);
+        ++held;
+        height = w.height_after(1);
+    }
+    CHECK(held > 1);
+    CHECK(height > sunk);
+    CHECK_THAT(w.height_after(20), WithinAbs(kGround + 0.1, 1e-4));
+    CHECK_THAT(w.height_after(20), WithinAbs(kGround + 0.1, 1e-4));
+}
+
+TEST_CASE("A falling tree told to sink stops falling and sinks", "[prop][lua]") {
+    TreeOnGround w;
+    w.run(kFall);
+    REQUIRE(w.height_after(2) == kGround);
+    const f32 angle = w.tree->fall_angle;
+    const Vector3 up = up_of(*w.tree);
+    REQUIRE(angle > 0.0f);
+
+    w.run(kSink);
+    CHECK_THAT(w.height_after(20), WithinAbs(kGround - 0.2, 1e-4));
+    CHECK(w.tree->fall_angle == angle);
+    CHECK_THAT(up_of(*w.tree).x, WithinAbs(up.x, 1e-6));
 }
