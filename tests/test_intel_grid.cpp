@@ -307,6 +307,48 @@ TEST_CASE("A creeping source repaints after 30 ticks, after 5 in FAF's patched e
     CHECK(creep(true) == std::pair{false, true});
 }
 
+TEST_CASE("A repaint's distance is measured in CIntelPosHandle's arithmetic, to the bit",
+          "[intel]") {
+    const auto repaints = [](f32 radius, const sim::Vector3& from, const sim::Vector3& to) {
+        std::vector<bool> out;
+        for (const bool switched : {false, true}) {
+            World w;
+            Unit* radar = w.unit(0, from.x, from.z, "Land", from.y);
+            World::give(radar, "Radar", radius);
+            w.sim.tick();
+            radar->set_position(to);
+            radar->place_now();
+            if (switched) {
+                World::give(radar, "Sonar", 20);
+            }
+            w.sim.tick();
+            const auto& handles = radar->painted_intel().handles;
+            out.push_back(handles[static_cast<size_t>(sim::IntelSource::Radar)].pos.x == to.x);
+        }
+        REQUIRE(out[0] == out[1]);
+        return bool{out[0]};
+    };
+    const sim::Vector3 start{30, 6, 64};
+
+    SECTION("a third of the radius is a float product") {
+        // 45 * 0.333f squared is 224.55024719, 45 * 0.333 rounded once 224.55021667;
+        // this move's square is 224.55023193
+        CHECK_FALSE(repaints(45, start, {40.94f, 7.182f, 74.172f}));
+        CHECK(repaints(45, start, {40.94f, 7.182f, 74.173f}));
+        CHECK_FALSE(repaints(45, start, {40.94f, 7.182f, 74.171f}));
+    }
+    SECTION("the height's square is added last") {
+        // 30's threshold is 99.80009460 either way; x, z, y sum to 99.80008698, x, y, z to it
+        CHECK_FALSE(repaints(30, start, {34.441f, 6.715f, 72.92f}));
+        CHECK(repaints(30, start, {34.441f, 6.715f, 72.921f}));
+    }
+    SECTION("the heights are compared raised by 1") {
+        // 7.699 - 5.932 is 1.76699972, 8.699 - 6.932 is 1.76699924: short of the threshold
+        CHECK_FALSE(repaints(30, {30, 5.932f, 64}, {39.436f, 7.699f, 66.764f}));
+        CHECK(repaints(30, {30, 5.932f, 64}, {39.436f, 7.7f, 66.764f}));
+    }
+}
+
 TEST_CASE("Without fog of war every army is in sight of everything but a cloak", "[intel][fow]") {
     World w;
     w.sim.set_fog_of_war("none");

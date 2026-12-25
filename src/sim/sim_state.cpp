@@ -5365,6 +5365,17 @@ namespace {
 u32 intel_radius(f32 r) {
     return r > 0.0f ? static_cast<u32>(r) : 0;
 }
+
+/// CIntelPosHandle::UpdatePos's test. Moho's handles hold their entity's position raised by 1
+/// (Entity::AdvanceCoords), which rounds the heights before they are compared.
+bool intel_repaint_due(const IntelHandle& h, const Vector3& pos, u32 tick, i64 interval) {
+    const f32 dx = pos.x - h.pos.x;
+    const f32 dy = (pos.y + 1.0f) - (h.pos.y + 1.0f);
+    const f32 dz = pos.z - h.pos.z;
+    const f32 range = static_cast<f32>(h.radius) * 0.333f;
+    return dx * dx + dz * dz + dy * dy >= range * range ||
+           static_cast<i64>(tick) - static_cast<i64>(h.last_tick) > interval;
+}
 } // namespace
 
 void SimState::sync_intel() {
@@ -5376,6 +5387,7 @@ void SimState::sync_intel() {
         build_intel_grids();
     const u32 pass = ++intel_pass_;
     const u32 tick = tick_count_;
+    const i64 interval = faf_exe_ ? 5 : 30;
 
     // Visible areas (scrying): seen for their ticks, rubbed out the pass
     // after.
@@ -5445,16 +5457,7 @@ void SimState::sync_intel() {
             // Moving, a third of its radius or 30 ticks on (UpdatePos; FAF's
             // patched exe makes it 5, FA-Binary-Patches hooks/IntelUpdate.cpp);
             // stopping, at once (the motion's Stopped event).
-            bool update = false;
-            if (moved) {
-                const f32 dx = pos.x - h.pos.x;
-                const f32 dy = pos.y - h.pos.y;
-                const f32 dz = pos.z - h.pos.z;
-                const auto range = static_cast<f32>(static_cast<f64>(h.radius) * 0.333);
-                const i64 interval = faf_exe_ ? 5 : 30;
-                update = dx * dx + dy * dy + dz * dz >= range * range ||
-                         static_cast<i64>(tick) - static_cast<i64>(h.last_tick) > interval;
-            }
+            const bool update = moved && intel_repaint_due(h, pos, tick, interval);
             if (update || stopped) {
                 h.last_tick = tick;
                 if (pos.x != h.pos.x || pos.y != h.pos.y || pos.z != h.pos.z) {
@@ -5504,7 +5507,6 @@ void SimState::sync_intel() {
     // Each live unit keeps its PaintedIntel inline (zero map lookups); stationary units whose
     // painting intel did not change take an O(1) skip, and moving units with unchanged switches
     // iterate only their active source bitmask (typically 1 bit: Vision).
-    const i64 move_interval = faf_exe_ ? 5 : 30;
     const auto sync_enabled_mask = [](Unit& u) {
         u8 mask = 0;
         const PaintedIntel& rec = u.painted_intel();
@@ -5541,16 +5543,7 @@ void SimState::sync_intel() {
                     const auto s = static_cast<size_t>(std::countr_zero(active_bits));
                     active_bits = static_cast<u8>(active_bits & (active_bits - 1));
                     IntelHandle& h = rec.handles[s];
-                    bool update = false;
-                    if (moved) {
-                        const f32 dx = pos.x - h.pos.x;
-                        const f32 dy = pos.y - h.pos.y;
-                        const f32 dz = pos.z - h.pos.z;
-                        const auto range = static_cast<f32>(static_cast<f64>(h.radius) * 0.333);
-                        update =
-                            dx * dx + dy * dy + dz * dz >= range * range ||
-                            static_cast<i64>(tick) - static_cast<i64>(h.last_tick) > move_interval;
-                    }
+                    const bool update = moved && intel_repaint_due(h, pos, tick, interval);
                     if (update || stopped) {
                         h.last_tick = tick;
                         if (pos.x != h.pos.x || pos.y != h.pos.y || pos.z != h.pos.z) {
