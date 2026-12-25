@@ -222,6 +222,21 @@ static sim::Unit* find_available_factory(lua_State* L, sim::SimState& sim,
     return nullptr;
 }
 
+/// Moho's CAiBrain::BuildUnit.
+static void order_factory_builds(lua_State* L, sim::SimState& sim, const sim::Unit& builder,
+                                 std::string_view name, int count) {
+    const auto* blueprint = unit_blueprint(sim, name);
+    if (!blueprint || builder.destroyed() || builder.is_dying() || !has_builder(L, builder)) {
+        return;
+    }
+    sim::UnitCommand cmd;
+    cmd.type = sim::CommandType::BuildFactory;
+    cmd.blueprint_id = blueprint->id;
+    for (int i = 0; i < count; ++i) {
+        sim.route_command({builder.entity_id()}, cmd, false);
+    }
+}
+
 // ====================================================================
 // aibrain_methods — real implementations
 // ====================================================================
@@ -1630,23 +1645,25 @@ static int brain_BuildStructure(lua_State* L) {
     return 1;
 }
 
-// brain:BuildUnit(factory, blueprintId)
-// factory = arg 2 (Lua table with _c_object), blueprintId = arg 3 (string)
+// brain:BuildUnit(builder, blueprintId, count) -> its last argument
+// (Moho's cfunc_CAiBrainBuildUnitL)
 static int brain_BuildUnit(lua_State* L) {
-    auto* e = static_cast<sim::Entity*>(osc_rawget_cobject(L, 2));
-    if (!e || !e->is_unit() || e->destroyed()) return 0;
-    auto* unit = static_cast<sim::Unit*>(e);
-
-    const char* bp_id = luaL_checkstring(L, 3);
-
-    sim::UnitCommand cmd;
-    cmd.type = sim::CommandType::BuildFactory;
-    cmd.blueprint_id = bp_id;
-    if (auto* sim = get_sim(L)) {
-        sim->number_command(cmd);
+    const int args = lua_gettop(L);
+    if (args != 4) {
+        return arg_count_error(L, "brain:BuildUnit()", 4, args);
     }
-    unit->push_command(cmd, false);
-    return 0;
+    if (lua_type(L, 3) != LUA_TSTRING) {
+        return 1;
+    }
+    if (lua_type(L, 4) != LUA_TNUMBER) {
+        return luaL_error(L, "attempt to get as int a %s value", lua_typename(L, lua_type(L, 4)));
+    }
+    auto* sim = get_sim(L);
+    if (const sim::Unit* builder = sim ? held_unit(L, *sim, 2) : nullptr) {
+        order_factory_builds(L, *sim, *builder, lua_tostring(L, 3),
+                             static_cast<int>(lua_tonumber(L, 4)));
+    }
+    return 1;
 }
 
 // brain:CanBuildPlatoon(template[, factories]) (Moho's cfunc_CAiBrainCanBuildPlatoonL)

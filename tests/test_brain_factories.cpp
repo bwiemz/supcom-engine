@@ -148,6 +148,16 @@ struct World {
     }
 };
 
+std::string builds(const Unit& unit) {
+    std::string s;
+    for (const auto& order : unit.command_queue()) {
+        if (order.type == osc::sim::CommandType::BuildFactory) {
+            s += order.blueprint_id + " ";
+        }
+    }
+    return s;
+}
+
 } // namespace
 
 TEST_CASE("A unit's CanBuild leaves out what its own restriction holds", "[sim][ai][factory]") {
@@ -386,4 +396,45 @@ TEST_CASE("NumCurrentlyBuilding takes two categories", "[sim][ai][factory]") {
                ContainsSubstring("expected 3 args, but got 2"));
     CHECK_THAT(w.eval("brain:NumCurrentlyBuilding(categories.TECH1, categories.TECH1, 1)"),
                ContainsSubstring("expected 3 args, but got 4"));
+}
+
+TEST_CASE("BuildUnit orders as many of a known blueprint as asked", "[sim][ai][factory]") {
+    World w;
+    Unit& a = w.make("a", "fac1", 20);
+    CHECK(w.eval("brain:BuildUnit(a, 'tank1', 1)") == "1");
+    CHECK(builds(a) == "tank1 ");
+    w.run("brain:BuildUnit(a, 'TANK2', 3)");
+    CHECK(builds(a) == "tank1 tank2 tank2 tank2 ");
+    w.run("brain:BuildUnit(a, 'tank1', 0) brain:BuildUnit(a, 'nosuch', 1)");
+    w.run("brain:BuildUnit(a, nil, 1)");
+    CHECK(a.command_queue().size() == 4);
+}
+
+TEST_CASE("BuildUnit's orders go only to a unit that takes IssueBuildFactory's",
+          "[sim][ai][factory]") {
+    World w;
+    Unit& a = w.make("a", "fac1", 20);
+    Unit& shell = w.make("shell", "gate", 40);
+    Unit& tank = w.make("tank", "tank1", 60);
+    Unit& site = w.make("site", "engineer", 80);
+    Unit& dead = w.make("dead", "fac1", 100);
+    site.set_is_being_built(true);
+    w.run("dead:Kill()");
+    w.run("for _, unit in ipairs({a, shell, tank, site, dead}) do"
+          " brain:BuildUnit(unit, 'tank1', 1) end");
+    CHECK(builds(a) == "tank1 ");
+    CHECK(shell.command_queue().empty());
+    CHECK(tank.command_queue().empty());
+    CHECK(site.command_queue().empty());
+    CHECK(dead.command_queue().empty());
+}
+
+TEST_CASE("BuildUnit's wrong arguments", "[sim][ai][factory]") {
+    World w;
+    Unit& a = w.make("a", "fac1", 20);
+    CHECK_THAT(w.eval("brain:BuildUnit(a, 'tank1')"),
+               ContainsSubstring("expected 4 args, but got 3"));
+    CHECK_THAT(w.eval("brain:BuildUnit(a, 'tank1', 'x')"),
+               ContainsSubstring("attempt to get as int a string value"));
+    CHECK(a.command_queue().empty());
 }
