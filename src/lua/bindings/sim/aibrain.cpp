@@ -101,6 +101,109 @@ static sim::ArmyBrain* check_brain(lua_State* L, int idx = 1) {
     return static_cast<sim::ArmyBrain*>(f.c_object);
 }
 
+static sim::Unit* held_unit(lua_State* L, const sim::SimState& sim, int idx) {
+    void* object = osc_rawget_cobject(L, idx);
+    if (!object || !sim.entity_registry().holds(object)) {
+        return nullptr;
+    }
+    auto* entity = static_cast<sim::Entity*>(object);
+    return entity->is_unit() ? static_cast<sim::Unit*>(entity) : nullptr;
+}
+
+static sim::Unit* unit_entry(lua_State* L, const sim::SimState& sim, int idx, int i) {
+    lua_rawgeti(L, idx, i);
+    sim::Unit* unit = held_unit(L, sim, lua_gettop(L));
+    lua_pop(L, 1);
+    return unit;
+}
+
+/// As LuaPlus's GetString reads it: text only.
+static std::string string_entry(lua_State* L, int idx, int i) {
+    lua_rawgeti(L, idx, i);
+    if (lua_type(L, -1) != LUA_TSTRING) {
+        luaL_error(L, "attempt to get as string a %s value", lua_typename(L, lua_type(L, -1)));
+    }
+    std::string text = lua_tostring(L, -1);
+    lua_pop(L, 1);
+    return text;
+}
+
+static const blueprints::BlueprintEntry* unit_blueprint(const sim::SimState& sim,
+                                                        std::string_view name) {
+    const auto* store = sim.blueprint_store();
+    const auto* blueprint = store ? store->find(name) : nullptr;
+    return blueprint && blueprint->type == blueprints::BlueprintType::Unit ? blueprint : nullptr;
+}
+
+static bool can_build(lua_State* L, sim::SimState& sim, const sim::Unit& builder,
+                      const blueprints::BlueprintEntry& blueprint) {
+    sim::UnitCommand cmd;
+    cmd.blueprint_id = blueprint.id;
+    return sim::unit_can_build(L, builder, cmd, sim.sim_context());
+}
+
+/// Whether Moho's Unit has an IAiBuilder (its constructor).
+static bool has_builder(lua_State* L, const sim::Unit& unit) {
+    static const sim::CategoryName kRebuilder{"REBUILDER"};
+    return sim::blueprint_builds(L, unit.blueprint_id()) || unit.has_category(kRebuilder);
+}
+
+/// Moho's Unit::IsBusy.
+static bool is_busy(lua_State* L, const sim::Unit& unit) {
+    if (unit.has_motion() && unit.navigator().busy()) {
+        return true;
+    }
+    const auto& queue = unit.command_queue();
+    if (queue.empty() || !has_builder(L, unit)) {
+        return false;
+    }
+    switch (queue.front().type) {
+    case sim::CommandType::BuildFactory:
+    case sim::CommandType::BuildMobile:
+    case sim::CommandType::Script:
+    case sim::CommandType::Enhance:
+    case sim::CommandType::Upgrade: return true;
+    default: return false;
+    }
+}
+
+static std::vector<sim::Unit*> static_factories(const sim::SimState& sim,
+                                                const sim::ArmyBrain& brain) {
+    static const sim::CategoryName kFactory{"FACTORY"};
+    static const sim::CategoryName kMobile{"MOBILE"};
+    std::vector<sim::Unit*> factories;
+    sim.entity_registry().for_each_army_unit(brain.index(), [&](sim::Unit& unit) {
+        if (unit.lua_table_ref() >= 0 && unit.has_category(kFactory) &&
+            !unit.has_category(kMobile)) {
+            factories.push_back(&unit);
+        }
+    });
+    return factories;
+}
+
+static bool is_available(lua_State* L, const sim::Unit& factory) {
+    return !factory.destroyed() && !factory.is_dying() && !factory.is_being_built() &&
+           !is_busy(L, factory);
+}
+
+/// Moho's FindAvailableFactory.
+static sim::Unit* find_available_factory(lua_State* L, sim::SimState& sim,
+                                         const sim::ArmyBrain& brain,
+                                         const std::vector<sim::Unit*>& candidates,
+                                         const std::string& name) {
+    const auto* blueprint = unit_blueprint(sim, name);
+    if (!blueprint) {
+        spdlog::warn("Passed in a bad unit blueprint name ({}) to FindAvailableFactory!", name);
+        return nullptr;
+    }
+    for (sim::Unit* factory : candidates.empty() ? static_factories(sim, brain) : candidates) {
+        if (is_available(L, *factory) && can_build(L, sim, *factory, *blueprint)) {
+            return factory;
+        }
+    }
+    return nullptr;
+}
+
 // ====================================================================
 // aibrain_methods — real implementations
 // ====================================================================
@@ -1517,68 +1620,52 @@ static int brain_BuildUnit(lua_State* L) {
     return 0;
 }
 
-// brain:CanBuildPlatoon(template, factories)
-// template = {name, plan, {bp_id, min, max, squad, formation}, ...}
-// factories = {factory1, factory2, ...}
-// Returns: factories table (truthy) on success, false on failure.
+// brain:CanBuildPlatoon(template[, factories]) (Moho's cfunc_CAiBrainCanBuildPlatoonL)
 static int brain_CanBuildPlatoon(lua_State* L) {
+    const int args = lua_gettop(L);
+    if (args < 2 || args > 3) {
+        return arg_range_error(L, "brain:CanBuildPlatoon()", 2, 3, args);
+    }
     auto* brain = check_brain(L);
-    if (!brain || !lua_istable(L, 2) || !lua_istable(L, 3)) {
-        lua_pushboolean(L, 0);
+    auto* sim = get_sim(L);
+    if (!brain || !sim || !lua_istable(L, 2)) {
+        lua_pushnil(L);
         return 1;
     }
-
-    int tmpl = 2;
-    int facs = 3;
-
-    // Extract live factory Unit* once instead of re-reading Lua tables per template entry.
-    std::vector<const sim::Unit*> factories;
-    for (int f = 1;; f++) {
-        lua_rawgeti(L, facs, f);
-        if (lua_isnil(L, -1)) {
-            lua_pop(L, 1);
-            break;
+    std::vector<sim::Unit*> candidates;
+    if (args == 3) {
+        if (!lua_istable(L, 3)) {
+            return luaL_error(L, "Suggested factory list is not a table!");
         }
-        auto* e = static_cast<sim::Entity*>(osc_rawget_cobject(L, -1));
-        lua_pop(L, 1);
-        if (e && e->is_unit() && !e->destroyed()) {
-            factories.push_back(static_cast<const sim::Unit*>(e));
-        }
-    }
-
-    // Iterate template sub-tables starting at index 3
-    for (int i = 3;; i++) {
-        lua_rawgeti(L, tmpl, i);
-        if (lua_isnil(L, -1)) { lua_pop(L, 1); break; }
-        if (!lua_istable(L, -1)) { lua_pop(L, 1); continue; }
-        int sub = lua_gettop(L);
-
-        // sub[1] = blueprint ID string
-        lua_rawgeti(L, sub, 1);
-        if (!lua_isstring(L, -1)) { lua_pop(L, 2); continue; }
-        const char* raw_id = lua_tostring(L, -1);
-        std::string bp_id(raw_id ? raw_id : "", raw_id ? lua_strlen(L, -1) : 0);
-        lua_pop(L, 1);
-
-        // Check if any factory can build this blueprint
-        bool found = false;
-        for (const sim::Unit* fac : factories) {
-            if (sim::blueprint_matches_buildable_category(L, fac->blueprint_id(), bp_id)) {
-                found = true;
-                break;
+        const int count = luaL_getn(L, 3);
+        for (int i = 1; i <= count; ++i) {
+            if (sim::Unit* unit = unit_entry(L, *sim, 3, i)) {
+                candidates.push_back(unit);
             }
         }
-
-        lua_pop(L, 1); // sub
-
-        if (!found) {
-            lua_pushboolean(L, 0);
+        if (candidates.empty()) {
+            lua_pushnil(L);
             return 1;
         }
     }
-
-    // All template entries satisfied — return the factories table
-    lua_pushvalue(L, facs);
+    lua_newtable(L);
+    const int chosen = lua_gettop(L);
+    int chosen_count = 0;
+    const int rows = luaL_getn(L, 2);
+    for (int i = 1; i <= rows; ++i) {
+        lua_rawgeti(L, 2, i);
+        if (lua_istable(L, -1)) {
+            const std::string name = string_entry(L, lua_gettop(L), 1);
+            const sim::Unit* factory = find_available_factory(L, *sim, *brain, candidates, name);
+            if (!factory) {
+                lua_pushnil(L);
+                return 1;
+            }
+            lua_rawgeti(L, LUA_REGISTRYINDEX, factory->lua_table_ref());
+            lua_rawseti(L, chosen, ++chosen_count);
+        }
+        lua_pop(L, 1);
+    }
     return 1;
 }
 

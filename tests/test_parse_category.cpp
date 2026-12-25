@@ -231,9 +231,6 @@ TEST_CASE("Precomputed blueprint category bitsets stay exact across store growth
         CHECK(osc::sim::blueprint_can_build(L, "nfac", "boat"));
         CHECK(osc::sim::blueprint_can_build(L, "nfac", "mex2"));
         CHECK_FALSE(osc::sim::blueprint_can_build(L, "nfac", "tank"));
-        CHECK(osc::sim::blueprint_matches_buildable_category(L, "nfac", "boat"));
-        CHECK(osc::sim::blueprint_matches_buildable_category(L, "nfac", "mex2"));
-        CHECK_FALSE(osc::sim::blueprint_matches_buildable_category(L, "nfac", "tank"));
         CHECK(osc::sim::blueprint_is_mobile(L, "boat"));
         CHECK_FALSE(osc::sim::blueprint_is_mobile(L, "nfac"));
         CHECK(osc::sim::blueprint_builds(L, "nfac"));

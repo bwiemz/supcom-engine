@@ -136,12 +136,6 @@ void invalidate_blueprint_category_index(lua_State* L);
 /// the Lua stack is left balanced.
 bool blueprint_can_build(lua_State* L, const std::string& builder_bp, const std::string& target_bp);
 
-/// Platoon-template check (CAiBrain:CanBuildPlatoon): whether `target_bp` has
-/// non-empty categories and at least one Economy.BuildableCategory entry of
-/// `builder_bp` has all its whitespace-separated tokens in `target_bp`'s categories.
-bool blueprint_matches_buildable_category(lua_State* L, std::string_view builder_bp,
-                                          std::string_view target_bp);
-
 /// Whether the blueprint `id` makes a unit that moves (Moho's IsMobile: a
 /// Physics.MotionType other than RULEUMT_None).
 bool blueprint_is_mobile(lua_State* L, const std::string& id);

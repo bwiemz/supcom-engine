@@ -173,3 +173,110 @@ TEST_CASE("A unit's CanBuild raises for an unknown blueprint and for wrong argum
     CHECK_THAT(w.eval("fac:CanBuild()"), ContainsSubstring("expected 2 args, but got 1"));
     CHECK_THAT(w.eval("fac:CanBuild('tank1', 1)"), ContainsSubstring("expected 2 args, but got 3"));
 }
+
+TEST_CASE("CanBuildPlatoon picks from the army's static factories without a list, else from the "
+          "list",
+          "[sim][ai][factory][platoon]") {
+    World w;
+    w.make("boat", "carrier", 10);
+    w.make("a", "fac1", 20);
+    w.make("b", "fac1", 40);
+    w.run("template = {'Name', 'Plan', {'tank1', 1, 1, 'attack', 'None'}}");
+    CHECK(w.eval("tags(brain:CanBuildPlatoon(template))") == "a ");
+    CHECK(w.eval("tags(brain:CanBuildPlatoon(template, {b, a}))") == "b ");
+    CHECK(w.eval("tags(brain:CanBuildPlatoon(template, {boat}))") == "boat ");
+    CHECK(w.eval("tags(brain:CanBuildPlatoon({'Name', 'Plan', {'TANK1', 1, 1}}, {a}))") == "a ");
+    CHECK(w.eval("tags(brain:CanBuildPlatoon({'Name', 'Plan'}, {a}))").empty());
+}
+
+TEST_CASE("CanBuildPlatoon passes over a factory that can't take the build now",
+          "[sim][ai][factory][platoon]") {
+    World w;
+    Unit& bad = w.make("bad", "fac1", 20);
+    w.make("good", "fac1", 40);
+    w.run("template = {'Name', 'Plan', {'tank1', 1, 1}}");
+    REQUIRE(w.eval("tags(brain:CanBuildPlatoon(template, {bad}))") == "bad ");
+
+    SECTION("busy") {
+        w.run("IssueBuildFactory({bad}, 'tank1', 1)");
+    }
+    SECTION("upgrading") {
+        w.run("IssueUpgrade({bad}, 'fac2')");
+        REQUIRE(bad.command_queue().size() == 1);
+    }
+    SECTION("being built") {
+        bad.set_is_being_built(true);
+    }
+    SECTION("dead") {
+        w.run("bad:Kill()");
+        REQUIRE(bad.is_dying());
+    }
+    SECTION("destroyed") {
+        w.sim.entity_registry().destroy(bad);
+    }
+    SECTION("destroyed, its memory gone") {
+        w.sim.entity_registry().destroy(bad);
+        w.sim.tick();
+        w.sim.tick();
+    }
+    SECTION("restricted itself") {
+        w.run("bad:AddBuildRestriction(categories.TECH1)");
+    }
+    SECTION("of a blueprint that doesn't build it") {
+        w.make("bad", "fac2", 60);
+    }
+    CHECK(w.eval("tags(brain:CanBuildPlatoon(template, {bad, good}))") == "good ");
+    CHECK(w.eval("tags(brain:CanBuildPlatoon(template, {bad}))") == "nil");
+}
+
+TEST_CASE("CanBuildPlatoon takes a factory whose first order isn't a build",
+          "[sim][ai][factory][platoon]") {
+    World w;
+    Unit& a = w.make("a", "fac1", 20);
+    w.make("b", "fac1", 40);
+    w.run("IssueFactoryAssist({a}, b) IssueBuildFactory({a}, 'tank1', 1)");
+    REQUIRE(a.command_queue().size() == 2);
+    REQUIRE(a.command_queue().front().type == osc::sim::CommandType::Guard);
+    CHECK(w.eval("tags(brain:CanBuildPlatoon({{'tank1', 1, 1}}, {a, b}))") == "a ");
+}
+
+TEST_CASE("CanBuildPlatoon gives nil for an army restriction and for a list with no units",
+          "[sim][ai][factory][platoon]") {
+    World w;
+    w.make("a", "fac1", 20);
+    w.run("template = {{'tank1', 1, 1}}");
+    CHECK(w.eval("tags(brain:CanBuildPlatoon(template, {}))") == "nil");
+    CHECK(w.eval("tags(brain:CanBuildPlatoon(template, {{}, 5, 'a', brain}))") == "nil");
+    CHECK(w.eval("tags(brain:CanBuildPlatoon(template, {{}, a}))") == "a ");
+    w.run("AddBuildRestriction(1, categories.TECH1)");
+    CHECK(w.eval("tags(brain:CanBuildPlatoon(template, {a}))") == "nil");
+}
+
+TEST_CASE("CanBuildPlatoon gives the factory of each row, in the rows' order",
+          "[sim][ai][factory][platoon]") {
+    World w;
+    w.make("a", "fac1", 20);
+    w.make("b", "fac2", 40);
+    CHECK(w.eval("tags(brain:CanBuildPlatoon({'N', '', {'tank2', 1, 1}, {'tank1', 1, 1}},"
+                 " {a, b}))") == "b a ");
+    CHECK(w.eval("tags(brain:CanBuildPlatoon({'N', '', {'tank1', 1, 1}, {'tank1', 1, 2}},"
+                 " {a}))") == "a a ");
+    CHECK(w.eval("tags(brain:CanBuildPlatoon({'N', '', {'tank1', 1, 1}, {'tank2', 1, 1}},"
+                 " {a}))") == "nil");
+    CHECK(w.eval("tags(brain:CanBuildPlatoon({'N', '', {'nosuch', 1, 1}, {'tank1', 1, 1}},"
+                 " {a}))") == "nil");
+}
+
+TEST_CASE("CanBuildPlatoon's wrong arguments", "[sim][ai][factory][platoon]") {
+    World w;
+    w.make("a", "fac1", 20);
+    CHECK(w.eval("brain:CanBuildPlatoon('Name', {a})") == "nil");
+    CHECK_THAT(w.eval("brain:CanBuildPlatoon({{'tank1', 1, 1}}, a.tag)"),
+               ContainsSubstring("Suggested factory list is not a table!"));
+    CHECK_THAT(w.eval("brain:CanBuildPlatoon({{'tank1', 1, 1}}, nil)"),
+               ContainsSubstring("Suggested factory list is not a table!"));
+    CHECK_THAT(w.eval("brain:CanBuildPlatoon()"),
+               ContainsSubstring("expected between 2 and 3 args, but got 1"));
+    CHECK_THAT(w.eval("brain:CanBuildPlatoon({}, {a}, 1)"),
+               ContainsSubstring("expected between 2 and 3 args, but got 4"));
+}
