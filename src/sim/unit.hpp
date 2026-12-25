@@ -2342,8 +2342,9 @@ public:
     /// Moho's mIsDead, set by Unit::Kill and Unit::OnDestroy.
     bool dead() const { return dying_ || script_destroy_notified(); }
     void begin_dying();
-    /// The ends of the builders' tasks, which Moho deletes in Unit::Kill (ClearCommandQueue) and
-    /// in ~Unit. They tell a dead unit less than a living one: CBuildTaskHelper::OnStopBuild.
+    /// The ends of the builders' tasks, a transport's load and AssistMove, a call for a transport
+    /// and a teleport, which Moho deletes in Unit::Kill (ClearCommandQueue) and in ~Unit. A build's
+    /// tells a dead unit less than a living one: CBuildTaskHelper::OnStopBuild.
     void end_work(SimContext& ctx);
     /// Moho's CUnitMotion::MotionTick for a dead unit, none while it is being built. An aircraft
     /// in flight, or a transport hovering instead of landing, neither stunned nor Immobile,
@@ -3434,16 +3435,19 @@ private:
     /// pickup finished.
     enum class PickupStep : u8 { Running, Done, Gone };
     PickupStep pickup_step(SimContext& ctx);
-    /// End the pickup: slots of units that never came are given up.
+    /// End the pickup (~CUnitLoadUnits): slots of units that never came are given up, and unless
+    /// it `completed` those units stop.
     void finish_pickup(bool completed, lua_State* L);
     /// A transport at its drop (M206n, Moho's CUnitUnloadUnits): it comes
     /// down to its hover height, then sets down the cargo (`ids`, or all of
     /// it) whose footprint fits the ground under it; the rest stays aboard.
     /// True once it has set them down.
     bool unload_step(SimContext& ctx, const std::vector<EntityId>& ids);
-    /// A beam up cut short: back down on the ground, level, and the script
-    /// told it has stopped.
+    /// A beam up cut short (~CUnitCallTransport): the script is told it has stopped, and once it
+    /// has risen the unit falls from where it is.
     void abandon_beam_up(const map::Terrain* terrain, lua_State* L);
+    /// end_work's part for the load, the call for a transport, the AssistMove and the teleport.
+    void end_transport_tasks(SimContext& ctx);
     /// Hold still at `altitude` over the ground, climbing or sinking to it.
     void hold_altitude(f64 dt, const map::Terrain* terrain, f32 altitude);
     /// A transport down to its TransportHoverHeight as to a landing (Moho's

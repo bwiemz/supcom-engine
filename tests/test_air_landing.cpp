@@ -1315,3 +1315,189 @@ TEST_CASE("A tank told to board a transport that isn't loading yet goes on to wh
     tick_until([&] { w.sim.tick(); }, "the tank is aboard", 800,
                [&] { return tank.transport_id() == ferry.entity_id(); });
 }
+
+namespace {
+
+/// A transport and a tank whose load, call and falls are `heard`.
+struct Pickup : Boarding {
+    Unit& ferry;
+    Unit& tank;
+
+    explicit Pickup(f32 apart)
+        : ferry(make("ferry", "ferry", 40.0f, 40.0f)),
+          tank(make("tank", "tank", 40.0f + apart, 40.0f)) {
+        run(R"(
+            for _, name in ipairs({'OnStopTransportLoading', 'OnTransportAborted',
+                                   'OnStopTransportBeamUp', 'OnKilled', 'OnDestroy'}) do
+                local what = name
+                Plain[what] = function(self) heard = heard .. self.tag .. ' ' .. what .. '; ' end
+            end
+            function Plain:OnMotionStateChange(new)
+                if self == tank then heard = heard .. 'tank ' .. new .. '; ' end
+            end
+        )");
+        board(tank, ferry);
+    }
+
+    template <typename Done> void until(const char* what, Done&& done) {
+        tick_until([&] { sim.tick(); }, what, 600, done);
+    }
+
+    /// `code` run, then what it made the scripts hear, that tick's end included.
+    std::string hears(const std::string& code) {
+        run("heard = '' " + code);
+        sim.tick();
+        return heard();
+    }
+};
+
+} // namespace
+
+TEST_CASE("A transport's load ends as it is killed, destroyed, stopped or done, once, and the "
+          "tank it was to pick up stops with it unless it is done",
+          "[air_landing][transport]") {
+    Pickup w(40.0f);
+    const auto id = w.ferry.entity_id();
+    w.until("the tank walks to the pickup",
+            [&] { return w.ferry.pickup_running() && w.tank.navigator().busy(); });
+    const std::string stops = "ferry OnStopTransportLoading; ferry OnTransportAborted; ";
+
+    SECTION("killed") {
+        w.run("heard = '' ferry:Kill()");
+        CHECK(w.heard() == stops + "ferry OnKilled; ");
+        CHECK_FALSE(w.ferry.has_unit_state("TransportLoading"));
+        CHECK_FALSE(w.ferry.pickup_running());
+        CHECK_FALSE(w.tank.navigator().busy());
+        CHECK(w.hears("moho.entity_methods.Destroy(ferry)") == "ferry OnDestroy; ");
+        CHECK(w.sim.entity_registry().find(id) == nullptr);
+    }
+    SECTION("destroyed") {
+        CHECK(w.hears("moho.entity_methods.Destroy(ferry)") == "ferry OnDestroy; " + stops);
+        CHECK(w.sim.entity_registry().find(id) == nullptr);
+        CHECK_FALSE(w.tank.navigator().busy());
+    }
+    SECTION("destroyed by its script as it hears, killed, that the load is over") {
+        w.run("local stop = Plain.OnStopTransportLoading"
+              " function Plain:OnStopTransportLoading() stop(self) "
+              "moho.entity_methods.Destroy(self) end"
+              " heard = '' ferry:Kill()");
+        CHECK(w.heard() == "ferry OnStopTransportLoading; ferry OnKilled; ");
+        CHECK(w.hears("") == "ferry OnDestroy; ");
+    }
+    SECTION("stopped") {
+        w.run("heard = '' IssueClearCommands({ferry})");
+        CHECK(w.heard() == stops);
+        CHECK_FALSE(w.tank.navigator().busy());
+    }
+    SECTION("done") {
+        w.run("heard = ''");
+        w.until("the load is over", [&] { return !w.ferry.pickup_running(); });
+        CHECK(w.heard() == "tank OnStopTransportBeamUp; ferry OnStopTransportLoading; ");
+        CHECK(w.tank.transport_id() == id);
+    }
+}
+
+TEST_CASE("A transport killed by a script its load runs ends that load once",
+          "[air_landing][transport]") {
+    const std::string at = GENERATE("Plain:OnStartTransportLoading", "brain:OnTransportFull",
+                                    "Plain:OnTransportOrdered");
+    CAPTURE(at);
+    Pickup w(20.0f);
+    w.ferry.set_transport_capacity(1);
+    w.board(w.make("other", "tank", 62.0f, 40.0f), w.ferry);
+    w.run("function " + at + "() ferry:Kill() end");
+    w.until("the transport is killed", [&] { return w.ferry.is_dying(); });
+    const std::string once =
+        std::string(at == "Plain:OnTransportOrdered" ? "brain full; " : "") +
+        "ferry OnStopTransportLoading; ferry OnTransportAborted; ferry OnKilled; ";
+    CHECK(w.heard() == once);
+    CHECK_FALSE(w.ferry.pickup_running());
+    CHECK(w.hears("").empty());
+    CHECK(w.hears("moho.entity_methods.Destroy(ferry)") == "ferry OnDestroy; ");
+}
+
+TEST_CASE("A beam up cut short is told of first, and the tank falls from where it is once it has "
+          "risen",
+          "[air_landing][transport]") {
+    const bool risen = GENERATE(false, true);
+    CAPTURE(risen);
+    Pickup w(6.0f);
+    const auto id = w.tank.entity_id();
+    w.until("the tank beams up", [&] { return w.tank.beam_up_ticks() == (risen ? 5 : 10); });
+    const f32 up = w.tank.position().y;
+    REQUIRE((up > 10.5f) == risen);
+    const std::string cut =
+        std::string("tank OnStopTransportBeamUp; ") + (risen ? "tank Ballistic; " : "");
+    const auto falls = [&] {
+        CHECK(w.tank.beam_up_ticks() == 0);
+        CHECK(w.tank.is_crashing() == risen);
+        CHECK(w.tank.layer() == (risen ? "Air" : "Land"));
+        CHECK(w.tank.position().y == up);
+    };
+
+    SECTION("the tank killed") {
+        w.run("heard = '' tank:Kill()");
+        CHECK(w.heard() == cut + "tank OnKilled; ");
+        falls();
+        w.run("heard = '' moho.entity_methods.Destroy(tank)");
+        w.sim.tick();
+        CHECK(w.heard().find("OnStopTransportBeamUp") == std::string::npos);
+    }
+    SECTION("the tank destroyed") {
+        // Its order runs once more before the tick's end takes it, and lifts it if it hadn't risen.
+        CHECK(w.hears("moho.entity_methods.Destroy(tank)") ==
+              "tank OnDestroy; tank OnStopTransportBeamUp; tank Ballistic; ");
+        CHECK(w.sim.entity_registry().find(id) == nullptr);
+    }
+    SECTION("its order taken away") {
+        w.run("heard = '' IssueClearCommands({tank})");
+        CHECK(w.heard() == cut);
+        falls();
+        w.until("the tank is down", [&] { return !w.tank.is_crashing(); });
+        CHECK_FALSE(w.tank.is_dying());
+        CHECK(std::abs(w.tank.position().y - 10.0f) < 1e-3f);
+    }
+    SECTION("told to board another transport") {
+        w.board(w.tank, w.make("other", "ferry", 40.0f, 46.0f));
+        w.run("heard = ''");
+        w.sim.tick();
+        CHECK(w.heard().find(cut) != std::string::npos);
+        CHECK(w.tank.is_crashing() == risen);
+    }
+    SECTION("the transport killed") {
+        w.run("ferry:Kill() heard = ''");
+        w.until("the tank hears of it", [&] { return w.tank.beam_up_ticks() == 0; });
+        CHECK(w.heard() == cut);
+        CHECK(w.tank.is_crashing() == risen);
+        CHECK(w.tank.command_queue().empty());
+    }
+    SECTION("not cut short") {
+        w.run("heard = ''");
+        w.until("the tank is aboard", [&] { return static_cast<bool>(w.tank.transport_id()); });
+        CHECK(w.heard() == "tank OnStopTransportBeamUp; ");
+        CHECK_FALSE(w.tank.is_crashing());
+    }
+}
+
+TEST_CASE("A tank destroyed by its script as its beam up begins hears that it stopped, and doesn't "
+          "fall",
+          "[air_landing][transport]") {
+    Pickup w(6.0f);
+    const auto id = w.tank.entity_id();
+    w.run("function Plain:OnStartTransportBeamUp() moho.entity_methods.Destroy(self) end");
+    w.until("the tank is gone", [&] { return w.sim.entity_registry().find(id) == nullptr; });
+    CHECK(w.heard() == "tank OnDestroy; tank OnStopTransportBeamUp; ");
+}
+
+TEST_CASE("A beam up that a script ends on its last tick leaves the tank falling, not aboard",
+          "[air_landing][transport]") {
+    const std::string ends = GENERATE("ferry:Kill()", "self:Kill()");
+    CAPTURE(ends);
+    Pickup w(6.0f);
+    w.run("function Plain:OnStopTransportBeamUp() heard = heard .. 'stop; ' " + ends + " end");
+    w.until("the beam up is over", [&] { return w.heard().find("stop; ") != std::string::npos; });
+    CHECK_FALSE(w.tank.transport_id());
+    CHECK(w.tank.is_crashing());
+    CHECK(w.heard().rfind("stop; ") == w.heard().find("stop; "));
+    CHECK(w.tank.command_queue().empty());
+}

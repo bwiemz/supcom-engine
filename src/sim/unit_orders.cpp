@@ -4402,12 +4402,15 @@ OrderStep Unit::order_transport_pickup(UnitCommand& cmd, SimContext& ctx) {
     };
     if (pickup_phase_ == PickupPhase::None) {
         set_unit_state(UnitState::TransportLoading, true);
-        call_lua_method(L, "OnStartTransportLoading");
-        if (order_step_ended()) {
-            return OrderStep::Gone;
-        }
         pickup_phase_ = PickupPhase::Holding;
         pickup_ticks_ = 0;
+        call_lua_method(L, "OnStartTransportLoading");
+        if (order_step_ended() || dying_) {
+            return OrderStep::Gone;
+        }
+        if (!still_heads(cmd, order_id)) {
+            return OrderStep::Next;
+        }
     }
     if (pickup_phase_ == PickupPhase::Holding && cmd.type == CommandType::TransportReverseLoad) {
         std::vector<Unit*> wanted;
@@ -4421,6 +4424,9 @@ OrderStep Unit::order_transport_pickup(UnitCommand& cmd, SimContext& ctx) {
         }
         if (!begin_pickup(wanted, true, L)) {
             return OrderStep::Gone;
+        }
+        if (pickup_phase_ == PickupPhase::None) {
+            return finish_order();
         }
         if (!transport_cold_ || transport_cold_->pickup_ids.empty()) {
             finish_pickup(false, L);
@@ -4451,6 +4457,9 @@ OrderStep Unit::order_transport_pickup(UnitCommand& cmd, SimContext& ctx) {
         });
         if (holding) return OrderStep::Hold;
         if (!begin_pickup(wanted, true, L)) return OrderStep::Gone;
+        if (pickup_phase_ == PickupPhase::None) {
+            return finish_order();
+        }
         if (!transport_cold_ || transport_cold_->pickup_ids.empty()) {
             finish_pickup(false, L);
             if (order_step_ended()) {
@@ -4473,6 +4482,7 @@ bool Unit::begin_pickup(const std::vector<Unit*>& wanted, bool announce_full, lu
         f32 metric;
         f32 d2;
     };
+    const PickupPhase phase = pickup_phase_; // a script that takes the order away ends the pickup
     std::vector<Candidate> candidates;
     candidates.reserve(wanted.size());
     for (Unit* u : wanted) {
@@ -4512,8 +4522,11 @@ bool Unit::begin_pickup(const std::vector<Unit*>& wanted, bool announce_full, lu
         if (SimState* sim = sim_state()) {
             sim->brain_hears(army(), "OnTransportFull");
         }
-        if (order_step_ended()) {
+        if (order_step_ended() || dying_) {
             return false;
+        }
+        if (pickup_phase_ != phase) {
+            return true;
         }
     }
     if (!transport_cold_ || transport_cold_->pickup_ids.empty()) {
@@ -4529,8 +4542,11 @@ bool Unit::begin_pickup(const std::vector<Unit*>& wanted, bool announce_full, lu
         fx * fx + fz * fz > 1e-6f ? euler_to_quat(dmath::atan2(fx, fz), 0, 0) : orientation();
     if (is_air_unit()) {
         call_lua_method(L, "OnTransportOrdered");
-        if (order_step_ended()) {
+        if (order_step_ended() || dying_) {
             return false;
+        }
+        if (pickup_phase_ != phase) {
+            return true;
         }
         pickup_phase_ = PickupPhase::Flying;
     } else {
@@ -4574,8 +4590,8 @@ Unit::PickupStep Unit::pickup_step(SimContext& ctx) {
     // never called stays till the 300-tick wait runs out.
     std::erase_if(tc.pickup_ids, [&](EntityId id) {
         const Entity* e = registry.find(id);
-        const auto* u =
-            e && !e->destroyed() && e->is_unit() ? static_cast<const Unit*>(e) : nullptr;
+        // (one destroyed calls on until it is purged)
+        const auto* u = e && e->is_unit() ? static_cast<const Unit*>(e) : nullptr;
         if (u && u->transport_id() == me) {
             return true;
         }
@@ -4608,13 +4624,14 @@ Unit::PickupStep Unit::pickup_step(SimContext& ctx) {
 void Unit::finish_pickup(bool completed, lua_State* L) {
     // Units that never came give their slots up (Moho removes them at the
     // timeout).
+    std::vector<EntityId> left;
     if (transport_cold_) {
         if (transport_cold_->transport_slots) {
             for (const EntityId id : transport_cold_->pickup_ids) {
                 transport_cold_->transport_slots->release(id);
             }
         }
-        transport_cold_->pickup_ids.clear();
+        left = std::exchange(transport_cold_->pickup_ids, {});
         transport_cold_->pickup_called.clear();
     }
     pickup_phase_ = PickupPhase::None;
@@ -4624,14 +4641,25 @@ void Unit::finish_pickup(bool completed, lua_State* L) {
     if (!completed && !order_step_ended()) {
         call_lua_method(L, "OnTransportAborted");
     }
+    // ~CUnitLoadUnits; an AssistMove's load forgets its units once they are called.
+    if (completed || !registry() || has_unit_state(UnitState::AssistMoving)) {
+        return;
+    }
+    for (const EntityId id : left) {
+        Unit* u = live_unit(*registry(), id);
+        if (u && !u->is_dying() && u->transport_id() != entity_id()) {
+            u->abort_move();
+        }
+    }
 }
 
 void Unit::abandon_beam_up(const map::Terrain* terrain, lua_State* L) {
+    const bool risen = beam_up_ticks_ < kBeamUpTicks;
     beam_up_ticks_ = 0;
-    stand_on_ground(terrain, position(), euler_to_quat(quat_yaw(orientation()), 0.0f, 0.0f));
-    note_snap();
-    place_now();
     call_lua_method(L, "OnStopTransportBeamUp");
+    if (risen) {
+        let_go(orientation(), false, terrain, L);
+    }
 }
 
 void Unit::hold_altitude(f64 dt, const map::Terrain* terrain, f32 altitude) {
@@ -4751,13 +4779,10 @@ OrderStep Unit::order_call_transport(UnitCommand& cmd, SimContext& ctx) {
             if (order_step_ended()) {
                 return OrderStep::Gone;
             }
-            if (transport->destroyed() || !transport->in_registry() || transport->is_dying()) {
-                // The transport went while the unit rose: it comes back down.
-                stand_on_ground(ctx.terrain, position(),
-                                euler_to_quat(quat_yaw(orientation()), 0.0f, 0.0f));
-                note_snap();
-                place_now();
-                return finish_order();
+            if (dying_ || transport->destroyed() || !transport->in_registry() ||
+                transport->is_dying()) {
+                let_go(orientation(), false, ctx.terrain, L);
+                return order_step_ended() ? OrderStep::Gone : finish_order();
             }
             attach_to_transport(transport, registry, L);
             if (order_step_ended()) {

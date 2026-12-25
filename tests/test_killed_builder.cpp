@@ -631,3 +631,156 @@ TEST_CASE("A script that gives its unit the same work each time it begins doesn'
     w.run("assert(calls > 0)");
     CHECK(a.command_queue().size() == 1);
 }
+
+TEST_CASE("A teleport cut short is told of once, and one that has warped isn't",
+          "[kill][teleport]") {
+    World w;
+    w.run("function Plain:OnTeleportUnit() heard = heard .. self.tag .. ' OnTeleportUnit; ' end"
+          " function Plain:OnFailedTeleport() heard = heard .. self.tag .. ' OnFailedTeleport; '"
+          " end");
+    Unit& a = w.make("a", "builder", 1, 20.5f, 20.5f);
+    const EntityId id = a.entity_id();
+    w.order(a, CommandType::Teleport, EntityId(), {60.0f, 10.0f, 60.0f});
+    w.until("the teleport begins", [&] { return a.teleporting(); });
+
+    SECTION("killed") {
+        w.run("a:Kill()");
+        CHECK(w.heard() == "a OnFailedTeleport; a OnKilled; ");
+        CHECK_FALSE(a.teleporting());
+        w.run("moho.entity_methods.Destroy(a)");
+        w.sim.tick();
+        CHECK(w.heard() == "a OnFailedTeleport; a OnKilled; a OnDestroy; ");
+        CHECK_FALSE(w.unit(id));
+    }
+    SECTION("destroyed") {
+        w.run("moho.entity_methods.Destroy(a)");
+        w.sim.tick();
+        CHECK(w.heard() == "a OnDestroy; a OnFailedTeleport; ");
+        CHECK_FALSE(w.unit(id));
+    }
+    SECTION("stopped") {
+        w.run("IssueClearCommands({a})");
+        CHECK(w.heard() == "a OnFailedTeleport; ");
+        w.run("a:Kill()");
+        CHECK(w.heard() == "a OnFailedTeleport; a OnKilled; ");
+    }
+    SECTION("done") {
+        w.run("Warp(a, {60, 10, 60})");
+        w.sim.tick();
+        w.sim.tick();
+        CHECK(a.command_queue().empty());
+        w.run("a:Kill()");
+        CHECK(w.heard() == "a OnKilled; ");
+    }
+}
+
+namespace {
+
+/// An air transport on an AssistMove that takes it to a builder ('walker'), with two units aboard
+/// that can't be killed and don't fit under it: a structure's claim covers the map.
+struct AssistWorld : World {
+    Unit* lift = nullptr;
+    Unit* walker = nullptr;
+    std::vector<Unit*> aboard;
+
+    AssistWorld() {
+        lua_State* L = state.raw();
+        run("bp = {BlueprintId = 'lift', Categories = {'AIR', 'MOBILE', 'TRANSPORTATION'},"
+            " Defense = {MaxHealth = 100}, SizeX = 2, SizeY = 1, SizeZ = 2,"
+            " Footprint = {SizeX = 2, SizeZ = 2}, AI = {GuardScanRadius = 10},"
+            " Air = {CanFly = true, MaxAirspeed = 20, StartTurnDistance = 5,"
+            "  TransportHoverHeight = 3},"
+            " Physics = {MotionType = 'RULEUMT_Air', MaxSpeed = 20, Elevation = 10}}");
+        lua_getglobal(L, "bp");
+        store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+        store.expose_to_lua(L);
+        lua_pushstring(L, "__osc_unit_script_classes");
+        lua_rawget(L, LUA_REGISTRYINDEX);
+        lua_pushstring(L, "lift");
+        lua_getglobal(L, "Plain");
+        lua_rawset(L, -3);
+        lua_settop(L, 0);
+        run(R"(
+            function Plain:CheckCanBeKilled() return self.tag ~= 'p1' and self.tag ~= 'p2' end
+            for _, name in ipairs({'OnStopTransportLoading', 'OnTransportAborted', 'OnKilled'}) do
+                local what = name
+                Plain[what] = function(self)
+                    local state = self:IsUnitState('AssistMoving') and ' AssistMoving' or ''
+                    heard = heard .. self.tag .. ' ' .. what .. state .. '; '
+                end
+            end
+        )");
+        lift = &make("lift", "lift", 1, 20.0f, 20.0f);
+        lift->add_command_cap("RULEUCC_Transport");
+        walker = &make("walker", "builder", 1, 60.5f, 20.5f);
+        for (const char* tag : {"p1", "p2"}) {
+            Unit& p = make(tag, "builder", 1, 20.5f, 30.5f);
+            p.attach_to_transport(lift, sim.entity_registry(), L);
+            order(p, CommandType::Move, EntityId(), {90.0f, 10.0f, 90.0f});
+            aboard.push_back(&p);
+        }
+        UnitCommand assist;
+        assist.type = CommandType::AssistMove;
+        assist.target_pos = {60.0f, 10.0f, 120.0f};
+        sim.number_command(assist);
+        lift->push_command(assist, false);
+        walker->push_command(assist, false);
+    }
+
+    void cover_map() {
+        osc::sim::GroundOccupant all;
+        all.caps = 0xff;
+        all.rects.push_back({0, 0, 128, 128});
+        sim.occupy_ground(make("cover", "pgen", 1, 100.0f, 100.0f).entity_id(), all);
+    }
+};
+
+} // namespace
+
+TEST_CASE("A transport's AssistMove ends with its transport, the load it runs first, and the units "
+          "still aboard lose their orders",
+          "[kill][transport]") {
+    AssistWorld w;
+    const EntityId id = w.lift->entity_id();
+    const bool picking_up = GENERATE(false, true);
+    CAPTURE(picking_up);
+    w.until("the load begins", [&] {
+        return picking_up ? w.lift->pickup_running() : w.lift->has_unit_state("TransportLoading");
+    });
+    REQUIRE(w.lift->pickup_running() == picking_up);
+    REQUIRE(w.lift->has_unit_state("AssistMoving"));
+    w.cover_map();
+    const std::string ends =
+        "lift OnStopTransportLoading AssistMoving; lift OnTransportAborted AssistMoving; ";
+
+    SECTION("killed") {
+        w.run("lift:Kill()");
+        CHECK(w.heard() == ends + "lift OnKilled; ");
+        CHECK_FALSE(w.lift->has_unit_state("AssistMoving"));
+        CHECK_FALSE(w.lift->has_unit_state("TransportLoading"));
+        w.run("moho.entity_methods.Destroy(lift)");
+        w.sim.tick();
+        CHECK(w.heard() == ends + "lift OnKilled; lift OnDestroy; ");
+    }
+    SECTION("destroyed") {
+        w.run("moho.entity_methods.Destroy(lift)");
+        w.sim.tick();
+        CHECK(w.heard() == "lift OnDestroy; " + ends);
+    }
+    for (const Unit* p : w.aboard) {
+        CHECK_FALSE(p->is_dying());
+        CHECK(p->command_queue().empty());
+    }
+    CHECK_FALSE(w.unit(id));
+}
+
+TEST_CASE("An AssistMove that is done ends its load once and is over", "[transport]") {
+    AssistWorld w;
+    w.until("the walker is picked up", [&] { return static_cast<bool>(w.walker->transport_id()); });
+    tick_until([&] { w.sim.tick(); }, "the order is done", 400,
+               [&] { return w.lift->command_queue().empty(); });
+    CHECK(w.heard() == "lift OnStopTransportLoading AssistMoving; ");
+    CHECK_FALSE(w.lift->has_unit_state("AssistMoving"));
+    w.run("heard = '' Plain.CheckCanBeKilled = nil lift:Kill()");
+    CHECK(w.heard() == "lift OnKilled; ");
+}
