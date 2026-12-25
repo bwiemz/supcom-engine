@@ -1620,19 +1620,17 @@ public:
     /// Builds of that kind ordered and not yet finished (the one under way
     /// included), as GetMissileInfo reports them.
     i32 silo_build_count(bool nuke) const;
-    /// The first enabled counted weapon of that kind: the one the silo
-    /// builds for. Null when there is none.
+    /// The last counted weapon of that kind with a projectile, switched on or
+    /// not: the one the silo builds for. Null when there is none.
     Weapon* silo_weapon(bool nuke) const;
     /// That kind's storage: its silo weapon's MaxProjectileStorage (0 with none).
     i32 silo_max_storage(bool nuke) const;
     /// Moho's SiloTick; `billed`: its army pays for each segment.
     void update_silo(lua_State* L, bool billed);
-    /// StopSiloBuild: the missile under way is abandoned and the builds
-    /// ordered are dropped.
-    void stop_silo_build();
+    /// Moho's SiloStopBuild, for StopSiloBuild and a Stop order.
+    void stop_silo_build(lua_State* L);
     /// What a Stop order does as it reaches the head (faf-re
-    /// IAiCommandDispatchImpl::Stop): the attacker stops, then a silo's auto
-    /// mode goes off and its missile under way is dropped, with the builds ordered.
+    /// IAiCommandDispatchImpl::Stop): the attacker stops, then its silo.
     void run_stop(lua_State* L);
     /// Moho's CAiAttackerImpl::Stop, SetDesiredTarget with no target: every
     /// weapon drops its target, its script told, and looks again two ticks on
@@ -1659,14 +1657,13 @@ public:
         return repair_target_id_;
     }
 
-    /// The weapon a launch order uses: the first enabled one with ManualFire
-    /// and CountedProjectile (a NukeWeapon for a nuke), OverCharge aside.
-    Weapon* launch_weapon(bool nuke) const;
+    /// The weapon a launch order's task takes: the index of the first with ManualFire (a
+    /// NukeWeapon for a nuke), OverCharge aside, -1 for none.
+    i32 launch_weapon(bool nuke) const;
     /// Its OverChargeWeapon (switched off until an OverCharge order), if any.
     Weapon* overcharge_weapon() const;
-    /// The launch or OverCharge order at the head of the queue, if `w` is
-    /// the weapon it fires and the order has handed it its target (a launch
-    /// within the weapon's range band, an OverCharge switched on); else null.
+    /// The OverCharge order at the head of the queue, if `w` is the weapon it
+    /// fires and the order has handed it its target; else null.
     const UnitCommand* launch_order_for(const Weapon& w) const;
     UnitCommand* launch_order_for(const Weapon& w);
 
@@ -3223,6 +3220,8 @@ private:
     /// is gone from the head of the queue (done, cleared or replaced), the
     /// attacker stops. False when a script took the unit.
     bool end_gone_attack(lua_State* L);
+    /// ~CUnitFireAtTask, once the launch order whose task runs no longer heads the queue.
+    void end_gone_fire_at();
     /// The attack order a weapon's search asked for (request_auto_attack),
     /// issued now to this unit alone, its queue cleared.
     void issue_auto_attack(Weapon& weapon, EntityId target_id, SimContext& ctx);
@@ -3618,8 +3617,9 @@ private:
     OrderStep order_staging_release(UnitCommand& cmd, SimContext& ctx);
     /// A carrier's unload: its stored units are launched (M206q).
     OrderStep order_carrier_launch(UnitCommand& cmd, SimContext& ctx);
-    /// A nuke, a tactical missile or an OverCharge, by its weapon.
-    OrderStep order_launch(UnitCommand& cmd, SimContext& ctx);
+    /// A Nuke or Tactical order: Moho's CUnitFireAtTask::Execute.
+    OrderStep order_fire_at(UnitCommand& cmd, SimContext& ctx);
+    void walk_to_fire(const Vector3& goal, SimContext& ctx);
     OrderStep order_sacrifice(UnitCommand& cmd, SimContext& ctx);
     /// Handed to the script, and held until the warp.
     OrderStep order_teleport(UnitCommand& cmd, lua_State* L);
@@ -4061,6 +4061,7 @@ private:
     u32 build_command_id_ = 0;
     u32 sacrifice_order_ = 0;
     u32 attack_task_order_ = 0;
+    std::optional<u32> fire_at_order_; ///< the launch order whose task runs
     u32 owner_weapon_epoch_ = 1;
     u32 owner_pose_epoch_ = 1;
     u32 manipulator_version_ = 1;

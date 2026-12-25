@@ -13209,7 +13209,7 @@ void test_range(TestContext& ctx) {
         if u:IsUnitState('Moving') then error('the guard is still Moving') end
     )");
     // A launcher backing off from a target too close (MinRadius 5) whose
-    // target goes: its launch order ends, and its back-off with it.
+    // target goes: a target that is nowhere is in the band, so it stops and fires.
     lua_check("setup: an ACU backs off from a tank 3 off it was ordered to strike", R"(
         __osc_far.lobber = __osc_spawn('uel0001', 'ARMY_1', 590.5, 120.5)
         __osc_far.lobber:SetFireState(1)
@@ -13225,13 +13225,14 @@ void test_range(TestContext& ctx) {
         __osc_far.mark:Destroy()
     )");
     tick_for(ctx, 2);
-    lua_check("Test 12k: a launcher whose target goes as it backs off is left neither ordered nor "
-              "Moving",
-              R"(
+    lua_check("Test 12k: a launcher whose target goes as it backs off stops, its order firing", R"(
         local n = table.getn(__osc_far.lobber:GetCommandQueue())
-        if n ~= 0 then error('the ACU has ' .. n .. ' orders') end
+        if n ~= 1 then error('the ACU has ' .. n .. ' orders') end
         if __osc_far.lobber:IsUnitState('Moving') then error('the ACU is still Moving') end
     )");
+    tick_until(ctx, "Test 12k: its order ends once it has fired", 300,
+               "table.getn(__osc_far.lobber:GetCommandQueue()) == 0 and "
+               "__osc_far.lobber:GetTacticalSiloAmmoCount() == 0");
     check(osc::test_status::failure_count() - fail == failures_before, "Test 13: no script errors");
     spdlog::info("Range test: {}/{} passed", pass, pass + fail);
 }
