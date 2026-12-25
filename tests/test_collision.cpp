@@ -3115,3 +3115,130 @@ TEST_CASE("shots strike a turned box and a sphere where retail's do, at retail's
         CHECK(bits(s.speed()) == shot.speed);
     }
 }
+
+namespace {
+
+/// Where Moho's SetTransform puts `u`'s shape: its position plus its local centre by MultQuadVec.
+Vector3 primitive_centre(const Unit& u) {
+    const CollisionShape& s = u.collision_shape();
+    const Vector3 turned = osc::sim::mult_quad_vec(u.orientation(), {s.cx, s.cy, s.cz});
+    return {u.position().x + turned.x, u.position().y + turned.y, u.position().z + turned.z};
+}
+
+void check_same_bits(const Vector3& got, const Vector3& want) {
+    CHECK(bits(got.x) == bits(want.x));
+    CHECK(bits(got.y) == bits(want.y));
+    CHECK(bits(got.z) == bits(want.z));
+}
+
+std::vector<Quaternion> turns() {
+    return {{0.0f, 0.0f, 0.0f, 1.0f},
+            {-0.0081586195f, 0.1986303f, -0.018069261f, 0.97987401f},
+            osc::sim::euler_to_quat(0.35f, 0.0f, 0.0f),
+            osc::sim::euler_to_quat(2.3f, 0.21f, -0.13f),
+            osc::sim::euler_to_quat(-1.1f, -0.4f, 0.6f)};
+}
+
+/// A unit near the origin, where the last bits of a turned offset aren't rounded away.
+const Unit& turned_unit(EntityRegistry& reg, const CollisionShape& shape, const Quaternion& turn) {
+    auto u = std::make_unique<Unit>();
+    u->set_position({0.0625f, 0.03125f, 0.09375f});
+    u->set_orientation(turn);
+    u->set_default_collision_shape(shape);
+    return static_cast<const Unit&>(*reg.find(reg.register_entity(std::move(u))));
+}
+
+void check_centred(const Unit& u, const Vector3& half) {
+    const Vector3 c = primitive_centre(u);
+    const Vector3 lo{c.x - half.x, c.y - half.y, c.z - half.z};
+    const Vector3 hi{c.x + half.x, c.y + half.y, c.z + half.z};
+
+    check_same_bits(osc::sim::collision_centre(u), c);
+    const auto bounds = osc::sim::collision_bounds(u);
+    REQUIRE(bounds);
+    check_same_bits(bounds->first, lo);
+    check_same_bits(bounds->second, hi);
+
+    Vector3 both_lo;
+    Vector3 both_hi;
+    osc::sim::OrientedBox both_box;
+    bool is_box = false;
+    REQUIRE(osc::sim::collision_bounds_and_box(u, both_lo, both_hi, both_box, is_box));
+    check_same_bits(both_lo, lo);
+    check_same_bits(both_hi, hi);
+    check_same_bits(both_box.centre, c);
+
+    f32 x0 = 0;
+    f32 z0 = 0;
+    f32 x1 = 0;
+    f32 z1 = 0;
+    REQUIRE(osc::sim::collision_bounds_xz(u, x0, z0, x1, z1));
+    CHECK(bits(x0) == bits(lo.x));
+    CHECK(bits(z0) == bits(lo.z));
+    CHECK(bits(x1) == bits(hi.x));
+    CHECK(bits(z1) == bits(hi.z));
+
+    REQUIRE(u.has_reliable_world_aabb_y());
+    Vector3 cached_lo;
+    Vector3 cached_hi;
+    REQUIRE(u.cached_world_aabb(cached_lo, cached_hi));
+    check_same_bits(cached_lo, lo);
+    check_same_bits(cached_hi, hi);
+    CHECK(bits(cached_lo.x) == bits(x0));
+    CHECK(bits(cached_lo.z) == bits(z0));
+    CHECK(bits(cached_hi.x) == bits(x1));
+    CHECK(bits(cached_hi.z) == bits(z1));
+}
+
+} // namespace
+
+TEST_CASE("A turned unit's offset box is centred where Moho's MultQuadVec puts it",
+          "[collision][centre]") {
+    EntityRegistry reg;
+    reg.init_spatial_grid(512, 512);
+    CollisionShape shape = box(0.7f, 0.45f, 1.1f, 0.83f);
+    shape.cx = 0.37f;
+    shape.cz = -0.59f;
+    for (const Quaternion& turn : turns()) {
+        INFO("turn " << turn.x << ' ' << turn.y << ' ' << turn.z << ' ' << turn.w);
+        const Unit& u = turned_unit(reg, shape, turn);
+        const auto oriented = osc::sim::collision_box(u);
+        REQUIRE(oriented);
+        check_same_bits(oriented->centre, primitive_centre(u));
+        Vector3 half;
+        for (int i = 0; i < 3; ++i) {
+            const osc::sim::Vector3 only{i == 0 ? shape.sx : 0.0f, i == 1 ? shape.sy : 0.0f,
+                                         i == 2 ? shape.sz : 0.0f};
+            const Vector3 along = osc::sim::quat_rotate(turn, only);
+            half = {half.x + std::abs(along.x), half.y + std::abs(along.y),
+                    half.z + std::abs(along.z)};
+        }
+        check_centred(u, half);
+    }
+}
+
+TEST_CASE("A turned unit's offset sphere is centred where Moho's MultQuadVec puts it",
+          "[collision][centre]") {
+    EntityRegistry reg;
+    reg.init_spatial_grid(512, 512);
+    CollisionShape shape = sphere(0.9f);
+    shape.cx = 0.37f;
+    shape.cy = 0.83f;
+    shape.cz = -0.59f;
+    for (const Quaternion& turn : turns()) {
+        INFO("turn " << turn.x << ' ' << turn.y << ' ' << turn.z << ' ' << turn.w);
+        const Unit& u = turned_unit(reg, shape, turn);
+        check_centred(u, {shape.sx, shape.sx, shape.sx});
+    }
+}
+
+TEST_CASE("A broken orientation still leaves a unit's cached bounds unreliable",
+          "[collision][centre]") {
+    EntityRegistry reg;
+    reg.init_spatial_grid(512, 512);
+    CollisionShape shape = box(0.7f, 0.45f, 1.1f, 0.83f);
+    shape.cx = 0.37f;
+    CHECK_FALSE(
+        turned_unit(reg, shape, {0.0f, std::nanf(""), 0.0f, 1.0f}).has_reliable_world_aabb_y());
+    CHECK_FALSE(turned_unit(reg, shape, {0.0f, 2.0f, 0.0f, 1.0f}).has_reliable_world_aabb_y());
+}
