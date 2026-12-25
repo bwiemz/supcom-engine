@@ -2240,3 +2240,117 @@ TEST_CASE("A unit set down starts from rest, picked up on the move or standing",
         CHECK(tank.position().z == at.z);
     }
 }
+
+namespace {
+
+osc::sim::UnitCommand order(osc::sim::CommandType type, f32 x, f32 z) {
+    osc::sim::UnitCommand cmd;
+    cmd.type = type;
+    cmd.target_pos = {x, 10.0f, z};
+    return cmd;
+}
+
+/// A tank or a carrier driving east, or standing, and then given a move it doesn't begin and
+/// `next` in the same tick: the move, not begun, ends without a stop.
+void give(World& w, Unit& u, bool moving, const osc::sim::UnitCommand& next) {
+    if (moving) {
+        World::move(u, 110.5f, u.position().z);
+    }
+    for (int t = 0; t < 15; ++t) {
+        w.sim.tick();
+    }
+    REQUIRE((u.motion_velocity().x > 0.3f) == moving);
+    if (moving) {
+        World::move(u, 110.5f, u.position().z + 20.0f);
+    }
+    u.push_command(next, true);
+}
+
+/// From 4 a second at a MaxBrake of 4, a stop takes less than this.
+constexpr f32 kBrakingRoom = 2.0f;
+
+} // namespace
+
+TEST_CASE("A unit told to teleport stands through its charge, moving before it or not",
+          "[moho_pathing][orders]") {
+    const bool moving = GENERATE(true, false);
+    INFO((moving ? "moving" : "standing"));
+    World w(true);
+    REQUIRE(
+        w.state.do_string("charges = 0 Plain.OnTeleportUnit = function() charges = charges + 1 end")
+            .ok());
+    Unit& tank = *w.make("tank", 20.5f, 20.5f);
+    give(w, tank, moving, order(osc::sim::CommandType::Teleport, 100.5f, 100.5f));
+    const osc::sim::Vector3 at = tank.position();
+    for (int t = 0; t < 15; ++t) {
+        w.sim.tick();
+    }
+    CHECK(tank.position().x < at.x + kBrakingRoom);
+    CHECK((tank.position().x > at.x) == moving);
+    CHECK_FALSE(tank.moved_last_tick());
+    REQUIRE(tank.command_queue().size() == 1);
+    CHECK(tank.command_queue().front().type == osc::sim::CommandType::Teleport);
+    REQUIRE(w.state.do_string("return charges").ok());
+    CHECK(lua_tonumber(w.state.raw(), -1) == 1);
+}
+
+TEST_CASE("A transport with cargo stops for its unload order, an empty one doesn't",
+          "[moho_pathing][orders][transport]") {
+    const auto [moving, laden] =
+        GENERATE(table<bool, bool>({{true, true}, {true, false}, {false, true}}));
+    INFO((moving ? "moving, " : "standing, ") << (laden ? "laden" : "empty"));
+    World w(true);
+    Unit& carrier = *w.make("bigtank", 20.5f, 20.5f);
+    Unit& other = *w.make("bigtank", 20.5f, 90.5f);
+    Unit& aboard = *w.make("tank", 20.5f, 60.5f);
+    Unit& elsewhere = *w.make("tank", 40.5f, 90.5f);
+    carrier.set_transport_capacity(1);
+    other.set_transport_capacity(1);
+    elsewhere.attach_to_transport(&other, w.sim.entity_registry(), w.state.raw());
+    if (laden) {
+        aboard.attach_to_transport(&carrier, w.sim.entity_registry(), w.state.raw());
+    }
+    // Cargo another transport holds: the order has nothing to set down here, and ends.
+    osc::sim::UnitCommand unload = order(osc::sim::CommandType::TransportUnload, 20.5f, 100.5f);
+    unload.unload_ids = {elsewhere.entity_id()};
+    give(w, carrier, moving, unload);
+    const osc::sim::Vector3 at = carrier.position();
+    for (int t = 0; t < 15; ++t) {
+        w.sim.tick();
+    }
+    CHECK(carrier.command_queue().empty());
+    CHECK((carrier.position().x > at.x) == moving);
+    CHECK((carrier.position().x > at.x + kBrakingRoom) == (moving && !laden));
+    CHECK(static_cast<bool>(aboard.transport_id()) == laden);
+}
+
+TEST_CASE("A transport given an unload order on the move still goes to its point and unloads",
+          "[moho_pathing][orders][transport]") {
+    World w(true);
+    Unit& carrier = *w.make("bigtank", 20.5f, 20.5f);
+    Unit& tank = *w.make("tank", 20.5f, 60.5f);
+    carrier.set_transport_capacity(1);
+    tank.attach_to_transport(&carrier, w.sim.entity_registry(), w.state.raw());
+    give(w, carrier, true, order(osc::sim::CommandType::TransportUnload, 24.5f, 60.5f));
+    tick_until([&] { w.sim.tick(); }, "the cargo is set down", 300,
+               [&] { return !tank.transport_id(); });
+    CHECK(std::abs(tank.position().z - 60.5f) < 8.0f);
+}
+
+TEST_CASE("A ferry order that ends for want of a beacon stops its transport",
+          "[moho_pathing][orders][transport]") {
+    const bool moving = GENERATE(true, false);
+    INFO((moving ? "moving" : "standing"));
+    World w(true);
+    Unit& carrier = *w.make("bigtank", 20.5f, 20.5f); // its blueprint names no beacon
+    carrier.set_transport_capacity(1);
+    give(w, carrier, moving, order(osc::sim::CommandType::Ferry, 20.5f, 100.5f));
+    const osc::sim::Vector3 at = carrier.position();
+    for (int t = 0; t < 15; ++t) {
+        w.sim.tick();
+    }
+    CHECK(carrier.command_queue().empty());
+    CHECK(carrier.position().x < at.x + kBrakingRoom);
+    CHECK((carrier.position().x > at.x) == moving);
+    CHECK_FALSE(carrier.moved_last_tick());
+}

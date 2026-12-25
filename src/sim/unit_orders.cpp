@@ -918,6 +918,13 @@ void Unit::begin_order(UnitCommand& cmd, SimContext& ctx) {
     if (cmd.type == CommandType::Reclaim && !cmd.from_patrol) {
         abort_move();
     }
+    // CUnitTeleportTask's constructor, and CUnitUnloadUnits', which the dispatch makes for a
+    // transport with cargo that is no carrier.
+    if (cmd.type == CommandType::Teleport ||
+        (cmd.type == CommandType::TransportUnload && is_mobile() && !cargo_ids().empty() &&
+         !launches_on_unload())) {
+        abort_move();
+    }
     // Moho's CUnitMoveTask constructor (ShouldUseCurrentCommandTargetPosition):
     // a factory-issued move that is the unit's last order settles its goal.
     if (cmd.type == CommandType::Move && cmd.from_factory && command_queue_.size() == 1 &&
@@ -5653,6 +5660,7 @@ OrderStep Unit::order_ferry(UnitCommand& cmd, SimContext& ctx) {
     }
     if (!beacon_id || !still_heads(cmd, order_id)) {
         finish_order(cmd, order_id);
+        abort_move(); // ~CUnitFerryTask
         return OrderStep::Next;
     }
     // A new route (Moho makes a new task for each order) starts from
