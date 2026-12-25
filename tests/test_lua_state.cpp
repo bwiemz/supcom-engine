@@ -1400,3 +1400,33 @@ TEST_CASE("Every NaN makes the same string", "[lua]") {
     }
     CHECK(global_string(L, "others") == "inf -inf inf -INF +inf 0.25 -0   2.5");
 }
+
+TEST_CASE("string.format makes integers of any number as the original's runtime does", "[lua]") {
+    LuaState state;
+    lua_State* L = state.raw();
+    REQUIRE(state
+                .do_string(R"(
+        local zero = 0
+        local nan, inf = zero / zero, 1 / zero
+        local signed = {nan, -nan, inf, -inf, 2147483648, -2147483649, -2147483648, 2147483520, -3.75}
+        local unsigned = {nan, -nan, inf, -inf, -1, -3.75, 4294967808, 9223372036854775808,
+                          -9223372036854775808, 255}
+        local out = {}
+        for i = 1, table.getn(signed) do
+            table.insert(out, string.format('%d', signed[i]))
+        end
+        ints = table.concat(out, ' ')
+        out = {}
+        for i = 1, table.getn(unsigned) do
+            table.insert(out, string.format('%x', unsigned[i]))
+        end
+        hex = table.concat(out, ' ')
+        mixed = string.format('[%c%c] %i %u %o %X', nan, 65, inf, -1, -1, 255)
+    )")
+                .ok());
+    CHECK(global_string(L, "ints") ==
+          "-2147483648 -2147483648 -2147483648 -2147483648 -2147483648 -2147483648 -2147483648 "
+          "2147483520 -3");
+    CHECK(global_string(L, "hex") == "0 0 0 0 ffffffff fffffffd 200 0 0 ff");
+    CHECK(global_string(L, "mixed") == "[A] -2147483648 4294967295 37777777777 FF");
+}
