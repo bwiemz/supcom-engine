@@ -582,7 +582,12 @@ void Weapon::fire_step(Unit& owner, EntityRegistry& registry, lua_State* L, cons
     }
     const u64 destroy_before = registry.destroy_epoch();
     if (L && fires_through_script()) {
-        fire_scripted(owner, registry, L, sim);
+        // Moho's CFireWeaponTask::Execute never asks CanWeaponFire
+        if (fire_clock == 0 && !ground_fire_barred() && can_fire(owner, registry, sim)) {
+            call_script(L, "OnFire");
+            fire_clock = fire_period();
+            ++shots_at_target;
+        }
         if (registry.destroy_epoch() != destroy_before || target_entity_id != cached_target_id) {
             cached_target_id = EntityId{};
             cached_target = nullptr;
