@@ -5660,24 +5660,23 @@ bool Unit::tick_idle_landing(f64 dt, SimContext& ctx, bool flown) {
     if (!is_air_unit() && !touched_down) {
         return false;
     }
-    if (!command_queue_.empty() || navigator_.busy()) {
-        // An order: no clock, no landing.
+    const u32 now = sim.tick_count();
+    if (!command_queue_.empty()) {
         if (air_flight_) {
-            IdleLanding& land = air_flight_->idle_landing;
-            land.idle_since = 0;
-            if (land.descending) {
-                land.descending = false;
-                free_landing_reservation(sim);
-                set_unit_state("MovingDown", false);
-            }
+            air_flight_->idle_landing.idle_since = 0;
+        }
+    } else if (IdleLanding& idle = ensure_air_flight().idle_landing; idle.idle_since == 0) {
+        idle.idle_since = now;
+    }
+    if (!command_queue_.empty() || navigator_.busy()) {
+        if (air_flight_ && air_flight_->idle_landing.descending) {
+            air_flight_->idle_landing.descending = false;
+            free_landing_reservation(sim);
+            set_unit_state("MovingDown", false);
         }
         return false;
     }
     IdleLanding& land = ensure_air_flight().idle_landing;
-    const u32 now = sim.tick_count();
-    if (land.idle_since == 0) {
-        land.idle_since = now + 1;
-    }
     if (flown) {
         return false;
     }
@@ -5698,7 +5697,7 @@ bool Unit::tick_idle_landing(f64 dt, SimContext& ctx, bool flown) {
     Vector3 aim = land.target;
     if (!land.descending) {
         const auto wait = static_cast<i32>(auto_land_time_ * 10.0f);
-        if (wait <= 0 || now <= land.idle_since + static_cast<u32>(wait)) {
+        if (wait <= 0 || land.idle_since == 0 || now <= land.idle_since + static_cast<u32>(wait)) {
             return hold();
         }
         if (transport_hover_height_ > 0 && transport_cold_ && !transport_cold_->cargo_ids.empty()) {

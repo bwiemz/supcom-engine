@@ -2036,6 +2036,12 @@ public:
     void step_aside(const Vector3& goal, const SimContext& ctx);
     /// Moho's Unit::UpdateSpeedThroughStatus.
     void update_speed_through();
+    /// CUnitMotion::SetTarget with no order at the head restarts mPreparationTick.
+    void restart_idle_clock(u32 tick) {
+        if (is_air_unit() && command_queue_.empty()) {
+            ensure_air_flight().idle_landing.idle_since = tick;
+        }
+    }
     bool stepping_aside() const { return stepping_aside_; }
     f32 naval_draft() const { return naval_draft_; }
     void set_naval_draft(f32 d) { naval_draft_ = d; }

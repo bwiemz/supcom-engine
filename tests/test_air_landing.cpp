@@ -1047,3 +1047,74 @@ TEST_CASE("Two moves queued make an aircraft fly through the first, unless it is
     World::move(u, 100.0f, 64.0f, false);
     CHECK(through(u) == !assists);
 }
+
+TEST_CASE("An aircraft starts down eleven ticks after the first tick it finds no order, counted "
+          "from that tick; with an order still queued it doesn't",
+          "[air_landing][idle_clock]") {
+    World w;
+    Unit& u = *w.make("plane", 30.0f, 30.0f);
+    Unit& busy = *w.make("plane", 30.0f, 60.0f);
+    World::move(u, 60.0f, 30.0f);
+    World::move(busy, 60.0f, 60.0f);
+    World::move(busy, 60.0f, 120.0f, false);
+    tick_until([&] { w.sim.tick(); }, "its move ends", 400,
+               [&] { return u.command_queue().empty(); });
+    const u32 idle = w.sim.tick_count();
+    CHECK(u.idle_landing().idle_since == idle);
+    tick_until([&] { w.sim.tick(); }, "it starts down", 40,
+               [&] { return u.idle_landing().descending; });
+    CHECK(w.sim.tick_count() == idle + 11);
+    CHECK(u.has_unit_state("MovingDown"));
+    REQUIRE_FALSE(busy.command_queue().empty());
+    CHECK(busy.idle_landing().idle_since == 0);
+    CHECK_FALSE(busy.idle_landing().descending);
+}
+
+TEST_CASE("An aircraft that finds no place to land looks again eleven ticks after",
+          "[air_landing][idle_clock]") {
+    const bool frees = GENERATE(false, true);
+    CAPTURE(frees);
+    World w;
+    take_ground(w, 128, true);
+    Unit& u = *w.make("plane", 64.0f, 64.0f);
+    tick_until([&] { w.sim.tick(); }, "it finds no place", 60,
+               [&] { return u.has_unit_state("CannotFindPlaceToLand"); });
+    const u32 looked = w.sim.tick_count();
+    CHECK(u.idle_landing().idle_since == looked);
+    u.navigator().set_speed_through_goal(false); // it stays over its place
+    if (frees) {
+        take_ground(w, 128, false);
+    }
+    for (int t = 0; t < 10; ++t) {
+        w.sim.tick();
+        CHECK(u.idle_landing().idle_since == looked);
+        CHECK_FALSE(u.idle_landing().descending);
+    }
+    w.sim.tick();
+    CHECK(u.idle_landing().descending == frees);
+    CHECK(u.has_unit_state("CannotFindPlaceToLand") == !frees);
+    CHECK(u.idle_landing().idle_since == (frees ? looked : looked + 11));
+}
+
+TEST_CASE("A goal a script gives an idle aircraft's navigator starts its landing clock again; "
+          "aborting it doesn't",
+          "[air_landing][idle_clock]") {
+    World w;
+    Unit& u = *w.make("plane", 64.0f, 64.0f);
+    w.sim.tick();
+    const u32 idle = w.sim.tick_count();
+    CHECK(u.idle_landing().idle_since == idle);
+    for (int t = 0; t < 4; ++t) {
+        w.sim.tick();
+    }
+    REQUIRE(w.state.do_string("made:GetNavigator():SetGoal({64, 20, 64})").ok());
+    const u32 given = w.sim.tick_count();
+    REQUIRE(given == idle + 4);
+    REQUIRE(u.navigator().busy());
+    w.sim.tick();
+    CHECK(u.idle_landing().idle_since == given);
+    REQUIRE(w.state.do_string("made:GetNavigator():AbortMove()").ok());
+    tick_until([&] { w.sim.tick(); }, "it starts down", 40,
+               [&] { return u.idle_landing().descending; });
+    CHECK(w.sim.tick_count() == given + 11);
+}
