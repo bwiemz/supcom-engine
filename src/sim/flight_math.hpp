@@ -113,8 +113,8 @@ Vector3 to_body(const Quaternion& body, const Vector3& v);
 /// REntityBlueprint's inertia tensor for a box of these sizes, per unit mass.
 Vector3 box_inertia(f32 size_x, f32 size_y, f32 size_z);
 
-/// Entity::GetPhysBody's mass and inverse inertia, 1 / (`inertia` x mass); a box's inertia when
-/// the blueprint's has a zero.
+/// The mass and inverse inertia CUnitMotion's constructor gives a unit's body,
+/// 1 / (`inertia` x mass); a box's inertia when the blueprint's has a zero.
 struct BodyMass {
     f32 mass = 1.0f;
     Vector3 inv_inertia{1.0f, 1.0f, 1.0f};
