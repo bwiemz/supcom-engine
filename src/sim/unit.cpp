@@ -690,6 +690,7 @@ void Unit::on_command_removed(u32 cmd_id, CommandType type, bool front_changed) 
     if (front_changed) {
         note_unit_step_and_blocker_changed();
         wake_orders();
+        drop_unstarted_reclaim(type);
     }
     if (destroyed()) return;
     const EntityRegistry* reg = registry();
@@ -705,10 +706,18 @@ void Unit::on_command_removed(u32 cmd_id, CommandType type, bool front_changed) 
     }
 }
 
+void Unit::drop_unstarted_reclaim(CommandType ended) {
+    if (ended == CommandType::Reclaim && !is_reclaiming()) {
+        focus_entity_id_ = EntityId();
+        set_unit_state(UnitState::Reclaiming, false);
+    }
+}
+
 void Unit::on_commands_clearing() {
     ++owner_weapon_epoch_;
     note_unit_step_and_blocker_changed();
     wake_orders();
+    drop_unstarted_reclaim(command_queue_.front().type);
     if (destroyed()) return;
     const EntityRegistry* reg = registry();
     if (!reg) return;
@@ -1540,8 +1549,9 @@ void Unit::end_moved_work(const UnitCommand& cmd, lua_State* L, EntityRegistry& 
         return;
     case CommandType::Reclaim:
         if (reclaim_target_id_) {
-            stop_reclaiming(L, &registry);
+            stop_reclaiming(L, &registry, true);
         }
+        focus_entity_id_ = registry.find(target) ? target : EntityId();
         break;
     case CommandType::Capture:
         if (capture_target_id_) {
@@ -3104,7 +3114,7 @@ void Unit::begin_reclaim(EntityId target_id, lua_State* L, EntityRegistry& regis
     }
 }
 
-void Unit::stop_reclaiming(lua_State* L, EntityRegistry* registry) {
+void Unit::stop_reclaiming(lua_State* L, EntityRegistry* registry, bool moved) {
     // A script that clears the orders as it hears of the stop would stop it again
     if (ending_reclaim_) return;
     if (L && registry && reclaim_target_id_) {
@@ -3118,8 +3128,12 @@ void Unit::stop_reclaiming(lua_State* L, EntityRegistry* registry) {
     }
     if (reclaim_target_id_) {
         work_progress_ = 0.0f;
+        focus_entity_id_ = EntityId();
     }
-    set_unit_state("Reclaiming", false);
+    // CUnitReclaimTask::OnEvent leaves Reclaiming: its destructor clears it, or a script
+    if (!moved) {
+        set_unit_state("Reclaiming", false);
+    }
     reclaim_target_id_ = EntityId();
     reclaim_time_ = 0;
     reclaim_wait_ = 0;
@@ -3321,71 +3335,6 @@ bool Unit::progress_reclaim(bool held, ArmyBrain* army, EntityRegistry& registry
     spdlog::debug("Reclaim complete: entity #{} finished reclaiming #{}", entity_id(),
                   reclaim_target_id_);
     return true;
-}
-
-bool Unit::progress_reclaim_assist(bool held, ArmyBrain* army, EntityRegistry& registry,
-                                   lua_State* L) {
-    auto* target = registry.find(reclaim_target_id_);
-    if (!target || target->destroyed())
-        return false;
-
-    if (reclaim_time_ <= 0) {
-        return false;
-    }
-
-    if (reclaim_wait_ > 0) {
-        if (reclaim_wait_ == 2) {
-            if (!reclaim_arm_ready(*target)) {
-                return true;
-            }
-            if (!price_reclaim(*target, L)) {
-                return false;
-            }
-            set_unit_state("Reclaiming", true);
-            reclaim_from_health(*target);
-        }
-        if (--reclaim_wait_ > 0) {
-            return true;
-        }
-    }
-
-    if (reclaim_wears_down(*target)) {
-        if (reclaim_arm_ready(*target)) {
-            if (!time_reclaim(*target, L)) {
-                return false;
-            }
-            set_unit_state("Reclaiming", true);
-            // Its reclaim task's Starting state, a guard's as anyone's: the
-            // unit is its focus each tick it wears it down.
-            const EntityId target_id = reclaim_target_id_;
-            notify_focus_assigned(L);
-            if (order_step_ended() || reclaim_target_id_ != target_id) {
-                return true;
-            }
-            target = registry.find(target_id);
-            if (!target || target->destroyed()) {
-                return false;
-            }
-            if (reclaim_wears_down(*target)) {
-                wear_down(static_cast<Unit&>(*target));
-            }
-        }
-        return true;
-    }
-
-    const f32 was = target->fraction_complete();
-    if (was <= 0.0f) {
-        return false;
-    }
-
-    const f32 rate = held ? kHeldReclaimRate : 1.0f / reclaim_time_;
-    const f32 left = reclaim_step(*target, rate);
-    work_progress_ = 1.0f - left;
-    if (!held) {
-        award_reclaim(army, was - left, rate);
-    }
-
-    return left > 0.0f;
 }
 
 BuildEconomy blueprint_build_economy(lua_State* L, const std::string& blueprint_id) {

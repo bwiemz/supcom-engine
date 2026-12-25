@@ -1439,12 +1439,9 @@ public:
     i32 reclaim_wait() const { return reclaim_wait_; }
     void set_reclaim_wait(i32 ticks) { reclaim_wait_ = ticks; }
     void begin_reclaim(EntityId target_id, lua_State* L, EntityRegistry& registry);
-    void stop_reclaiming(lua_State* L = nullptr, EntityRegistry* registry = nullptr);
+    void stop_reclaiming(lua_State* L = nullptr, EntityRegistry* registry = nullptr,
+                         bool moved = false);
     bool progress_reclaim(bool held, ArmyBrain* army, EntityRegistry& registry, lua_State* L);
-    /// A guard's help with its guarded unit's reclaim. A unit it wears down
-    /// is its focus each tick it does (OnAssignedFocusEntity, through `L`).
-    bool progress_reclaim_assist(bool held, ArmyBrain* army, EntityRegistry& registry,
-                                 lua_State* L);
     /// Moho's CUnitReclaimTask Processing state: the time and the tick's take
     /// from the reclaimer's GetReclaimCosts(target). False, the target told
     /// OnReclaimed, when the call fails or a cost is negative.
@@ -2337,6 +2334,7 @@ public:
     /// do not surface by themselves yet.
     bool auto_surface_mode() const { return auto_surface_mode_; }
     void set_auto_surface_mode(bool v) { auto_surface_mode_ = v; }
+    /// Moho's focus entity where focus_id() has none: what a reclaim or a script made it.
     EntityId focus_entity_id() const { return focus_entity_id_; }
     void set_focus_entity_id(EntityId id) { focus_entity_id_ = id; }
 
@@ -3282,6 +3280,10 @@ private:
     bool guard_sleeps(const Unit* guarded) const;
     /// Moho's RefreshGuardedUnitFromTarget: a REBUILDER binds no structure it guards.
     bool guard_binds(const Unit& ward) const;
+    /// The ends CUnitGuardTask::Execute looks for in a ward it binds, at the top of each run.
+    bool guard_ends_with(const Unit& ward) const;
+    /// Whether a build its Guard took from the guarded factory is under way or waits to start.
+    bool guard_build_out() const;
     /// What it guards if it binds it, else null.
     const Unit* bound_ward(const Unit* guarded) const;
     /// Moho's CUnitGuardTask::ResolveGuardReferencePosition.
@@ -3296,13 +3298,15 @@ private:
     /// Moho's CUnitGuardTask::GetBestEnemy and SetEnemy.
     std::optional<OrderStep> guard_look(UnitCommand& cmd, const Unit* guarded, const Vector3& ref,
                                         SimContext& ctx);
-    std::optional<OrderStep> guard_runs(UnitCommand& cmd, Unit& ward, bool looked, bool help_ended,
-                                        SimContext& ctx);
+    /// Moho's CUnitGuardTask's Processing state, after GetBestEnemy.
+    std::optional<OrderStep> guard_runs(UnitCommand& cmd, Unit& ward, SimContext& ctx);
     /// Moho's CUnitGuardTask constructor's flag.
     bool guard_ward_unfinished(const UnitCommand& cmd, EntityRegistry& registry) const;
     /// Moho's CUnitGuardTask::ShouldAbortGuardForBuilderContext.
     bool guard_ends_for_builder(const UnitCommand& cmd, Unit* ward, SimContext& ctx);
     bool guard_finds_work(Unit* ward, const Vector3& point, SimContext& ctx);
+    /// Moho's CUnitGuardTask::ResolveGuardedReclaimFocusEntity.
+    Entity* guard_reclaim_target(const Unit& ward, const SimContext& ctx) const;
     /// Moho's CUnitGuardTask::TryResolveGuardBuildBlueprint.
     const UnitCommand* guard_build_to_take_up(const Unit& ward, SimContext& ctx) const;
     /// The next structure its guard rebuilds (Moho's BuilderGetNextRebuildStructure), taken
@@ -3573,6 +3577,8 @@ private:
     void on_command_added(const UnitCommand& cmd, bool front_changed);
     void on_command_removed(u32 cmd_id, CommandType type, bool front_changed);
     void on_commands_clearing();
+    /// ~CUnitReclaimTask clears the focus and the Reclaiming state its OnEvent left.
+    void drop_unstarted_reclaim(CommandType ended);
     void on_category_added(u32 cat_id);
     void note_command_edited();
     void note_skirt_changed();

@@ -571,7 +571,8 @@ bool flies_winged_on_guard(const Unit& unit) {
         return false;
     }
     const UnitCommand& head = unit.command_queue().front();
-    const bool helps = head.from_guard && head.type == CommandType::Repair;
+    const bool helps =
+        head.from_guard && (head.type == CommandType::Repair || head.type == CommandType::Reclaim);
     // The walk to its work is a move task's, which makes it Moving.
     if (head.type != CommandType::Guard &&
         !(helps && !(head.approached && unit.navigator().is_moving()))) {

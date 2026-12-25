@@ -656,17 +656,24 @@ TEST_CASE("A guarding engineer walks up to a factory, or to the reclaim it is ha
     REQUIRE(osc::sim::outranks(*eng, *standing));
     if (work == "reclaim") {
         eng->add_category("RECLAIM");
+        run_lua(g.L, "__blueprints.builder = { Economy = { BuildableCategory = { 'ENGINEER' } } }");
+        eng->set_blueprint_id("builder");
     }
-    const Unit* const wreck = still(sim, 1, 62.5f, 50.5f);
+    Unit* const wreck = still(sim, 1, 62.5f, 50.5f);
+    wreck->add_category("RECLAIMABLE");
     const auto tick = [&] {
         if (work == "reclaim") {
             ward->set_reclaim_target_id(wreck->entity_id());
+            ward->set_focus_entity_id(wreck->entity_id());
+            ward->set_unit_state("Reclaiming", true);
         }
         sim.tick();
     };
     eng->push_command(guard(ward, 1), true);
-    tick_until(tick, "the engineer sets out", 10, [&] { return eng->navigator().busy(); });
-    REQUIRE(eng->command_queue().front().type == CommandType::Guard);
+    const CommandType task = work == "reclaim" ? CommandType::Reclaim : CommandType::Guard;
+    tick_until(tick, "the engineer sets out", 10, [&] {
+        return eng->navigator().busy() && eng->command_queue().front().type == task;
+    });
     CHECK(osc::sim::outranks(*standing, *eng) == (work != "follow"));
     if (work == "factory") {
         tick_until([&] { sim.tick(); }, "it is there", 400,
@@ -1938,4 +1945,94 @@ TEST_CASE("GetGuards lists the units of any army whose current Guard is of the u
     CHECK(guards("ward") == "bc");
     b->mark_destroyed();
     CHECK(guards("ward") == "c");
+}
+
+namespace {
+
+/// The tick in (from, to] on which the unit's guard, its order 1, gave way to its Move, order 2;
+/// 0 if it hasn't.
+int guard_gave_way(SimState& sim, const Unit& u, int from, int to) {
+    for (int t = from + 1; t <= to; ++t) {
+        sim.tick();
+        if (heads(u, CommandType::Move, 2)) {
+            return t;
+        }
+    }
+    return 0;
+}
+
+} // namespace
+
+TEST_CASE(
+    "A guard ends once a transport has its ward, not while a factory holds it as it builds it",
+    "[guard][guard_end]") {
+    const std::string held = GENERATE("by a transport", "as it is built", "not at all");
+    CAPTURE(held);
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    Unit* ward = walker(sim, 0, 50.0f, 50.0f);
+    ward->set_motion_type("RULEUMT_Land");
+    Unit* guard_unit = walker(sim, 0, 53.0f, 50.0f);
+    guard_unit->push_command(guard(ward, 1), true);
+    guard_unit->push_command(move_to(80.0f, 50.0f, 2), false);
+    REQUIRE(guard_gave_way(sim, *guard_unit, 0, 3) == 0);
+    if (held == "by a transport") {
+        Unit* transport = still(sim, 0, 50.0f, 50.0f);
+        transport->set_transport_capacity(10);
+        ward->attach_to_transport(transport, sim.entity_registry(), g.L);
+    } else if (held == "as it is built") {
+        ward->set_is_being_built(true);
+        ward->set_unit_state("Attached", true);
+    }
+    CHECK(guard_gave_way(sim, *guard_unit, 3, 30) == (held == "by a transport" ? 7 : 0));
+}
+
+TEST_CASE("A guard ends on its task's next run after its ward is killed, its death still playing: "
+          "the next tick guarding an engineer, every 6 ticks guarding another unit",
+          "[guard][guard_end]") {
+    const bool every_tick = GENERATE(false, true);
+    const bool killed = GENERATE(false, true);
+    CAPTURE(every_tick, killed);
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    Unit* ward = still(sim, 0, 50.0f, 50.0f);
+    Unit* guard_unit = walker(sim, 0, 53.0f, 50.0f);
+    if (every_tick) {
+        ward->add_category("ENGINEER");
+        guard_unit->add_category("ENGINEER");
+        guard_unit->add_category("REPAIR");
+        // Else a builder with nothing to help goes on to its next order
+        ward->set_fuel_use_time(2.0f);
+        ward->set_fuel_ratio(0.5f);
+    }
+    guard_unit->push_command(guard(ward, 1), true);
+    guard_unit->push_command(move_to(80.0f, 50.0f, 2), false);
+    REQUIRE(guard_gave_way(sim, *guard_unit, 0, 3) == 0);
+    if (killed) {
+        ward->begin_dying();
+    }
+    CHECK(guard_gave_way(sim, *guard_unit, 3, 15) == (!killed ? 0 : every_tick ? 4 : 7));
+    CHECK_FALSE(ward->destroyed());
+}
+
+TEST_CASE("An engineer on its walk up to a factory it guards walks on as the factory dies, and its "
+          "guard ends there",
+          "[guard][guard_end]") {
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    Unit* factory = idle_factory(sim, 80.5f, 50.5f);
+    Unit* eng = engineer_of(sim, 60.0f, 50.5f);
+    eng->push_command(guard(factory, 1), true);
+    eng->push_command(move_to(20.0f, 50.0f, 2), false);
+    sim.tick();
+    sim.tick();
+    const osc::sim::Vector3 place = eng->navigator().goal();
+    REQUIRE(eng->is_moving());
+    factory->begin_dying();
+    tick_until([&] { sim.tick(); }, "the guard ends", 200,
+               [&] { return heads(*eng, CommandType::Move, 2); });
+    CHECK(std::hypot(eng->position().x - place.x, eng->position().z - place.z) < 1.5f);
 }
