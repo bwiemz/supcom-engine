@@ -1668,10 +1668,12 @@ static int unit_RemoveTacticalSiloAmmo(lua_State* L) {
 }
 
 /// StopSiloBuild(): the missile under way is abandoned, and the builds
-/// ordered with it.
+/// ordered with it; auto mode goes off.
 static int unit_StopSiloBuild(lua_State* L) {
     auto* unit = check_unit(L);
-    if (unit) unit->stop_silo_build();
+    if (unit) {
+        unit->stop_silo_build(L);
+    }
     return 0;
 }
 

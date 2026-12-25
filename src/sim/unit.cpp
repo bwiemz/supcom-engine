@@ -7493,7 +7493,22 @@ void Unit::abandon_silo_build() {
     silo_->silo_build.laid = 0.0f;
 }
 
-void Unit::stop_silo_build() {
+void Unit::stop_silo_build(lua_State* L) {
+    if (std::none_of(weapons_.begin(), weapons_.end(),
+                     [](const auto& w) { return w->counted_projectile; })) {
+        return;
+    }
+    if (auto_mode_) {
+        auto_mode_ = false;
+        call_lua_method(L, "OnAutoModeOff");
+        repeat_queue_ = true;
+        if (order_step_ended()) {
+            return;
+        }
+    }
+    if (!is_building() && !enhancing_) {
+        work_progress_ = 0;
+    }
     if (!silo_) {
         return;
     }
@@ -7502,9 +7517,6 @@ void Unit::stop_silo_build() {
         set_silo_upkeep({});
     }
     set_unit_state("SiloBuildingAmmo", false);
-    if (!is_building() && !enhancing_) {
-        work_progress_ = 0;
-    }
     b.stage = SiloStage::Idle;
     silo_->silo_orders.clear();
     b.laid = 0.0f;
@@ -7515,18 +7527,7 @@ void Unit::run_stop(lua_State* L) {
     if (order_step_ended() || dying_) {
         return;
     }
-    if (std::none_of(weapons_.begin(), weapons_.end(),
-                     [](const auto& w) { return w->counted_projectile; })) {
-        return;
-    }
-    if (auto_mode_) {
-        auto_mode_ = false;
-        call_lua_method(L, "OnAutoModeOff");
-        if (order_step_ended()) {
-            return;
-        }
-    }
-    stop_silo_build();
+    stop_silo_build(L);
 }
 
 void Unit::set_silo_blocks(i32 blocks) {

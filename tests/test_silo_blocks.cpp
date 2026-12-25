@@ -137,3 +137,75 @@ TEST_CASE("A silo's build cost script that raises is reported, and counts as 0, 
     CHECK(s.silo->economy().silo_energy == 0.0);
     CHECK(s.silo->economy().silo_mass == Approx(0.5 * per_second));
 }
+
+TEST_CASE("StopSiloBuild and a Stop drop a silo's builds, and in auto mode turn it off, its script "
+          "told, and set the repeat flag",
+          "[silo]") {
+    const bool by_order = GENERATE(false, true);
+    const bool auto_mode = GENERATE(false, true);
+    const bool building = GENERATE(false, true);
+    CAPTURE(by_order, auto_mode, building);
+    SiloSim s;
+    lua_State* L = s.state.raw();
+    lua_getglobal(L, "silo");
+    s.silo->set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
+    REQUIRE(s.state
+                .do_string("__heard = ''\n"
+                           "function silo:OnAutoModeOff()\n"
+                           "  __heard = __heard .. 'off ' .. tostring(self:IsAutoMode()) .. ' '\n"
+                           "    .. tostring(self:IsRepeatQueue())\n"
+                           "end")
+                .ok());
+    s.silo->set_auto_mode(auto_mode);
+    if (building) {
+        s.silo->order_silo_build(true);
+        s.silo->update_silo(L, false);
+        s.silo->update_silo(L, false);
+        REQUIRE(s.silo->silo_building());
+    }
+    if (by_order) {
+        osc::sim::UnitCommand stop;
+        stop.type = osc::sim::CommandType::Stop;
+        s.silo->push_command(stop, false);
+        s.sim.tick();
+    } else {
+        REQUIRE(s.state.do_string("silo:StopSiloBuild()").ok());
+    }
+    lua_getglobal(L, "__heard");
+    CHECK(std::string(lua_tostring(L, -1)) == (auto_mode ? "off false false" : ""));
+    lua_pop(L, 1);
+    CHECK_FALSE(s.silo->auto_mode());
+    CHECK(s.silo->repeat_queue() == auto_mode);
+    CHECK_FALSE(s.silo->silo_building());
+    CHECK(s.silo->work_progress() == 0.0f);
+    for (int t = 0; t < 3; ++t) {
+        s.sim.tick();
+    }
+    CHECK(s.silo->silo_build_count(true) == 0);
+}
+
+TEST_CASE("A silo whose OnAutoModeOff destroys its unit stops there", "[silo]") {
+    const bool by_order = GENERATE(false, true);
+    CAPTURE(by_order);
+    SiloSim s;
+    lua_State* L = s.state.raw();
+    lua_getglobal(L, "silo");
+    s.silo->set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
+    REQUIRE(s.state
+                .do_string("function silo:OnAutoModeOff()\n"
+                           "  moho.entity_methods.Destroy(self)\n"
+                           "end")
+                .ok());
+    s.silo->set_auto_mode(true);
+    if (by_order) {
+        osc::sim::UnitCommand stop;
+        stop.type = osc::sim::CommandType::Stop;
+        s.silo->push_command(stop, false);
+    } else {
+        REQUIRE(s.state.do_string("silo:StopSiloBuild()").ok());
+        CHECK(s.silo->repeat_queue());
+    }
+    const auto id = s.silo->entity_id();
+    s.sim.tick();
+    CHECK_FALSE(s.sim.entity_registry().find(id));
+}
