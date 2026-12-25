@@ -76,7 +76,6 @@ void PathNavigator::set_goal(const NavGoal& goal, f32 x, f32 z) {
     reset();
     // Moho's ConfigureGoal (formation and leader state aside).
     goal_ = goal;
-    last_layer_ = 0;
     extended_probe_ = false;
     target_within_one_cell_ = false;
     set_current(x, z);
@@ -88,23 +87,16 @@ void PathNavigator::set_goal(const NavGoal& goal, f32 x, f32 z) {
 
 void PathNavigator::reset() {
     target_ = current_;
-    clear_path();
     if (finder_.listener() == this) finder_.listen(nullptr);
-    finder_.set_type(SearchType::None);
+    finder_.leave_queue();
+    finder_.clear_history();
     state_ = State::Idle;
     retry_delay_ = 0;
     search_fail_count_ = 0;
     no_forward_fail_count_ = 0;
-    last_layer_ = 0;
-    forward_probe_ = false;
     repath_requested_ = false;
     extended_probe_ = false;
     target_within_one_cell_ = false;
-    request_countdown_ = 0;
-    last_node_index_ = -1;
-    last_blocked_cell_ = 0;
-    repath_threshold_ = kInfinity;
-    no_progress_ticks_ = 0;
     pathfinding_ = false;
     goal_problem_ = false;
 }
@@ -488,7 +480,7 @@ void PathNavigator::update_impl(const NavUnit& unit, const PathWorld& world, Pat
     // branch below, entered once the unit is within the threshold.
     //
     // A submarine on a new layer asks the way on again (the binary asks only
-    // of a MotionType RULEUMT_SurfacingSub; a new goal clears the layer it
+    // of a MotionType RULEUMT_SurfacingSub; a new goal keeps the layer it
     // last pathed on).
     if (unit.surfacing_sub && unit.layer != last_layer_) {
         last_layer_ = unit.layer;

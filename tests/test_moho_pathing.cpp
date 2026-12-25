@@ -1330,6 +1330,40 @@ TEST_CASE("A move aborted on its way to a waypoint short of its goal brakes and 
     CHECK(cruised == short_of_goal);
 }
 
+TEST_CASE("With Moho pathing a tank given a new move brakes at its new path's first point if more "
+          "nodes of the continuation it ran along were left, and drives through it if it ran along "
+          "a first path",
+          "[moho_pathing]") {
+    const bool continued = GENERATE(true, false);
+    INFO("on a continuation " << continued);
+    World w(true);
+    if (continued) {
+        osc::sim::GroundOccupant wall;
+        wall.caps = oc::kLand;
+        wall.rects = {{60, 0, 62, 70}, {60, 76, 62, static_cast<i32>(kMap)}};
+        w.sim.occupy_ground(EntityId::of(9999, 1), wall);
+    }
+    Unit& tank = *w.make("tank", 30.5f, 20.5f);
+    World::move(tank, 100.5f, 20.5f);
+    const osc::sim::Navigator& nav = tank.navigator();
+    tick_until([&] { w.sim.tick(); }, "the tank is on the path wanted", 400,
+               [&] {
+                   return tank.position().x > 32.0f &&
+                          (nav.moho_path().last_node_index() >= 10) == continued;
+               });
+    w.sim.tick();
+    World::move(tank, 100.5f, 100.5f);
+    tick_until([&] { w.sim.tick(); }, "its navigator takes the new goal", 5,
+               [&] { return nav.goal_pos(tank).z == 100.5f; });
+    CHECK_FALSE(nav.through_target());
+    const osc::sim::Vector3 own = *nav.waypoint();
+    tick_until(
+        [&] { w.sim.tick(); }, "the tank steers along its new path", 10,
+        [&] { return std::hypot(nav.waypoint()->x - own.x, nav.waypoint()->z - own.z) > 2.0f; });
+    REQUIRE(nav.waypoint()->z != 100.5f);
+    CHECK(nav.through_target() == !continued);
+}
+
 TEST_CASE("A move whose navigator aborts ends as Moho's move task hears AINAVEVENT_Aborted",
           "[pathing]") {
     const bool moho = GENERATE(false, true);

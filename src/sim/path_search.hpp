@@ -109,6 +109,7 @@ public:
     virtual ~Traveler();
     /// The queue it is on, if any.
     const PathQueue* queue() const { return queue_; }
+    void leave_queue();
     /// Its footprint class (which cluster map it searches).
     virtual i32 footprint_class() const = 0;
     /// Where the search starts.
