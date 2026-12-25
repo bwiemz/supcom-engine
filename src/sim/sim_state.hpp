@@ -746,6 +746,9 @@ public:
     /// units, whatever the order (Moho's CUnitCommand decodes its target with
     /// CAiTarget::UpdateTarget, which calls Unit::PickTargetPoint).
     void pick_target_point(UnitCommand& command);
+    /// The one command an order's units share, made as the first of them takes it (Moho's
+    /// IssueCommandToSelectedUnitsImpl).
+    UnitCommand make_command(UnitCommand order);
     /// An order naming a blip keeps it, aimed at its unit (CAiTarget::UpdateTarget).
     void aim_at_blip(UnitCommand& command) const;
     /// `fallen`, a structure that died: its army's REBUILDER units whose Guard names it are to

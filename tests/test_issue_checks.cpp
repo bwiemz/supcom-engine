@@ -487,7 +487,7 @@ TEST_CASE("Bulk repeats_only_order drops identical repeats and updates on mixed-
     REQUIRE(replaced_id != first_id);
     for (const Unit* u : units) {
         REQUIRE(u->command_queue().size() == 1);
-        CHECK(u->command_queue().front().command_id == replaced_id);
+        CHECK(u->command_queue().front().command_id == (u->is_dying() ? first_id : replaced_id));
     }
 
     // insert_command ahead of a begun head swaps command_id in place; command_holders_ stays
@@ -511,6 +511,45 @@ TEST_CASE("Bulk repeats_only_order drops identical repeats and updates on mixed-
     single.clear_commands();
     CHECK(w.sim.entity_registry().command_holders(500) == nullptr);
     CHECK(w.sim.entity_registry().command_holders(501) == nullptr);
+}
+
+TEST_CASE("A dead unit takes no order, nor a Stop that clears its queue", "[routing]") {
+    enum class Life { Alive, Dying, OnDestroyRun };
+    struct Case {
+        bool player;
+        Life life;
+    };
+    for (const Case c :
+         {Case{false, Life::Alive}, Case{false, Life::Dying}, Case{false, Life::OnDestroyRun},
+          Case{true, Life::Alive}, Case{true, Life::OnDestroyRun}}) {
+        CAPTURE(c.player, static_cast<int>(c.life));
+        IssueWorld w;
+        Unit& u = w.make(0, {}, "RULEUMT_Land", {10.0f, 0.0f, 10.0f});
+        u.set_block_command_queue(true);
+        UnitCommand move;
+        move.type = CommandType::Move;
+        move.target_pos = {50.0f, 0.0f, 50.0f};
+        const osc::u32 queued = w.sim.route_command({u.entity_id()}, move, false);
+        REQUIRE(queued != 0);
+        if (c.life == Life::Dying) {
+            u.begin_dying();
+        } else if (c.life == Life::OnDestroyRun) {
+            u.set_script_destroy_notified();
+        }
+        UnitCommand stop;
+        stop.type = CommandType::Stop;
+        if (c.player) {
+            w.sim.schedule_command(0, {u.entity_id()}, stop, true);
+            w.sim.tick();
+        } else {
+            w.sim.route_command({u.entity_id()}, stop, true);
+        }
+        std::vector<osc::u32> kept;
+        for (const UnitCommand& cmd : u.command_queue()) {
+            kept.push_back(cmd.command_id);
+        }
+        CHECK(kept == (c.life == Life::Alive ? std::vector<osc::u32>{} : std::vector{queued}));
+    }
 }
 
 TEST_CASE("AssistMove uses command-holder counts across bulk groups and StateIO round-trips",

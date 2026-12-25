@@ -2296,23 +2296,26 @@ u32 SimState::route_command(const std::vector<EntityId>& unit_ids, const UnitCom
     // It goes into queues as one command its units share, as Moho's issue
     // returns the one CUnitCommand, numbered as the first of them takes it.
     UnitCommand issued = command;
-    pick_target_point(issued);
     const std::vector<EntityId> issue_ids = issued.type == CommandType::TransportReverseLoad
                                                 ? reverse_load_units(unit_ids, issued)
                                                 : unit_ids;
     issued = with_formation(issue_ids, std::move(issued));
+    std::optional<UnitCommand> made;
     bool queued = false;
     RepeatOrderBatch repeat_batch;
     for (const EntityId uid : issue_ids) {
         auto* e = entity_registry_.find(uid);
         if (!e || e->destroyed() || !e->is_unit()) continue;
         auto* unit = static_cast<Unit*>(e);
+        if (unit->dead()) {
+            continue;
+        }
         if (issued.type == CommandType::Stop && clear_existing) {
             stop_unit(*unit);
         } else if (!apply_silo_build(*unit, issued) &&
                    issue_takes(*unit, issued, clear_existing, issue_ids, &repeat_batch)) {
-            if (issued.type != CommandType::Stop && issued.serial == 0) {
-                number_command(issued);
+            if (!made) {
+                made = make_command(issued);
             }
             if (clear_existing) {
                 SimContext ctx = sim_context();
@@ -2321,11 +2324,11 @@ u32 SimState::route_command(const std::vector<EntityId>& unit_ids, const UnitCom
                     continue;
                 }
             }
-            unit->push_command(issued, false);
+            unit->push_command(*made, false);
             queued = true;
         }
     }
-    return queued ? issued.command_id : 0;
+    return queued ? made->command_id : 0;
 }
 
 namespace {
@@ -2406,6 +2409,14 @@ void SimState::pick_target_point(UnitCommand& command) {
     if (target && !target->destroyed() && target->is_unit()) {
         command.target_point = static_cast<const Unit*>(target)->pick_target_point(sim_random_);
     }
+}
+
+UnitCommand SimState::make_command(UnitCommand order) {
+    pick_target_point(order);
+    if (order.type != CommandType::Stop) {
+        number_command(order);
+    }
+    return order;
 }
 
 namespace {
@@ -2605,7 +2616,7 @@ bool SimState::repeats_only_order(const Unit& unit, const UnitCommand& order,
 
 bool SimState::issue_takes(Unit& unit, const UnitCommand& order, bool clear_existing,
                            const std::vector<EntityId>& unit_ids, RepeatOrderBatch* batch) {
-    if (clear_existing && repeats_only_order(unit, order, unit_ids, batch)) {
+    if (unit.dead() || (clear_existing && repeats_only_order(unit, order, unit_ids, batch))) {
         return false;
     }
     const auto& queue = unit.command_queue();
@@ -3030,15 +3041,18 @@ void SimState::apply_factory_command(const std::vector<EntityId>& unit_ids,
     UnitCommand rally = command;
     rally.factory = false;
     rally.formation.clear();
+    // Moho tests No Rush on the order's raw position, zero for a unit
+    // (IssueFactoryCommandToSelectedUnitsImpl).
+    const Vector3 no_rush_at = rally.target_id ? Vector3{} : rally.target_pos;
     for (const EntityId id : unit_ids) {
         Entity* e = entity_registry_.find(id);
         if (!e || e->destroyed() || !e->is_unit()) continue;
         auto& unit = static_cast<Unit&>(*e);
-        if (!unit.keeps_rally_orders() || outside_no_rush(unit.army(), rally.target_pos)) {
+        if (unit.dead() || !unit.keeps_rally_orders() || outside_no_rush(unit.army(), no_rush_at)) {
             continue;
         }
         if (rally.serial == 0) {
-            number_command(rally);
+            rally = make_command(std::move(rally));
         }
         if (clear_existing) unit.clear_rally_orders();
         unit.add_rally_order(rally);
@@ -3392,16 +3406,19 @@ void SimState::dispatch_due_commands() {
             apply_factory_command(sc.unit_ids, base, sc.clear_existing);
             return;
         }
-        pick_target_point(base);
         const std::vector<EntityId> issue_ids = base.type == CommandType::TransportReverseLoad
                                                     ? reverse_load_units(sc.unit_ids, base)
                                                     : sc.unit_ids;
         base = with_formation(issue_ids, std::move(base));
+        std::optional<UnitCommand> made;
         RepeatOrderBatch repeat_batch;
         for (const EntityId uid : issue_ids) {
             auto* e = entity_registry_.find(uid);
             if (!e || e->destroyed() || !e->is_unit()) continue;
             auto* unit = static_cast<Unit*>(e);
+            if (unit->dead()) {
+                continue;
+            }
             if (sc.command.type == CommandType::Stop && sc.clear_existing) {
                 stop_unit(*unit);
                 continue;
@@ -3417,8 +3434,8 @@ void SimState::dispatch_due_commands() {
             if (!issue_takes(*unit, base, sc.clear_existing, issue_ids, &repeat_batch)) {
                 continue;
             }
-            if (base.type != CommandType::Stop && base.serial == 0) {
-                number_command(base);
+            if (!made) {
+                made = make_command(base);
             }
             if (sc.clear_existing) {
                 SimContext ctx = sim_context();
@@ -3428,9 +3445,9 @@ void SimState::dispatch_due_commands() {
                 }
             }
             if (base.insert_before >> 24 == 0xFF) {
-                unit->push_command(base, false);
+                unit->push_command(*made, false);
             } else {
-                unit->insert_command(base);
+                unit->insert_command(*made);
             }
         }
     });
