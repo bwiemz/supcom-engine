@@ -564,15 +564,19 @@ void notify_kill(lua_State* L, sim::EntityRegistry& registry, sim::EntityId id) 
 // entity is destroyed. SetCanBeKilled(false) blocks it.
 int entity_Kill(lua_State* L) {
     auto* e = check_entity(L);
-    if (!e || e->destroyed() || e->script_owns_death()) return 0;
+    if (!e) {
+        return 0;
+    }
     if (e->is_unit()) {
         auto* u = static_cast<sim::Unit*>(e);
-        if (!u->can_be_killed() || u->is_dying()) return 0;
+        if (!u->can_be_killed() || u->dead()) return 0;
         lua_pushstring(L, "CanBeKilled"); // SetCanBeKilled sets this Lua field
         lua_rawget(L, 1);
         const bool blocked = lua_isboolean(L, -1) && !lua_toboolean(L, -1);
         lua_pop(L, 1);
         if (blocked) return 0;
+    } else if (e->destroyed() || e->script_owns_death()) {
+        return 0;
     }
     lua_settop(L, 4); // self, instigator, damageType, excessDamageRatio
     // Moho's cfunc_EntityKillL: a bare Kill() is (nil, '', 0)

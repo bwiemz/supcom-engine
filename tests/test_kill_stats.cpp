@@ -233,6 +233,41 @@ TEST_CASE("A transport's passengers die in its Kill after its SetDead, each let 
     }
 }
 
+TEST_CASE("A passenger killed after its destruction was queued is let go first, as any passenger",
+          "[kill][transport]") {
+    const bool queued = GENERATE(false, true);
+    CAPTURE(queued);
+    DeathWorld w;
+    REQUIRE(w.run("t = make('lift', 1, 't') a = make('tank', 1, 'a')"));
+    osc::sim::Unit& lift = *w.unit("t");
+    lift.set_transport_capacity(4);
+    w.unit("a")->attach_to_transport(&lift, w.sim.entity_registry(), w.state.raw());
+    REQUIRE(w.run(queued ? "a:Destroy() a:Kill()" : "a:Kill()"));
+    CHECK(w.run("assert(heard_as_text() == 't drops a, a dead, a killed', heard_as_text())"));
+    CHECK(w.run("assert(a.ratio == 10, a.ratio)"));
+    CHECK(lift.cargo_ids().empty());
+    CHECK_FALSE(w.unit("a")->transport_id());
+    w.sim.run_deletion_queue();
+    CHECK(w.run("assert(heard_as_text() == 't drops a, a dead, a killed', heard_as_text())"));
+}
+
+TEST_CASE("A transport killed after its destruction was queued takes its passengers with it",
+          "[kill][transport]") {
+    DeathWorld w;
+    REQUIRE(w.run("t = make('lift', 1, 't') a = make('tank', 1, 'a') b = make('tank', 1, 'b')"));
+    osc::sim::Unit& lift = *w.unit("t");
+    lift.set_transport_capacity(4);
+    for (const char* name : {"a", "b"}) {
+        w.unit(name)->attach_to_transport(&lift, w.sim.entity_registry(), w.state.raw());
+    }
+    REQUIRE(w.run("t:Destroy() t:Kill()"));
+    const char* expected =
+        "t dead, t drops a, a dead, a killed, t drops b, b dead, b killed, t killed";
+    CHECK(w.run(std::string("assert(heard_as_text() == '") + expected + "', heard_as_text())"));
+    w.sim.run_deletion_queue();
+    CHECK(w.run(std::string("assert(heard_as_text() == '") + expected + "', heard_as_text())"));
+}
+
 TEST_CASE("A transport killed where its passengers cannot stand keeps those its kill spares, "
           "unheard",
           "[kill][transport]") {
