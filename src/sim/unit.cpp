@@ -2252,6 +2252,11 @@ void Unit::take_attached_step(f64 dt, SimContext& ctx) {
         if (stun_ticks_ > 0) {
             --stun_ticks_;
         }
+    }
+    motion_velocity_ = {};
+    motion_accel_ = {};
+    motion_pos_ = position();
+    if (!dying_) {
         if (transport_id_) {
             stay_aboard(dt, ctx);
         } else if (!tick_fuel(dt, ctx, nullptr)) {

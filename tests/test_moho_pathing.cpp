@@ -2201,3 +2201,42 @@ TEST_CASE("A unit turns its hull to a parked attack's facing only on a layer of 
     CHECK((u.orientation().y != facing.y) == (valid && !held));
     CHECK(u.health() == Catch::Approx(valid ? 100.0f : 99.0f));
 }
+
+TEST_CASE("A unit set down starts from rest, picked up on the move or standing",
+          "[moho_pathing][transport]") {
+    const bool moving = GENERATE(true, false);
+    INFO("picked up " << (moving ? "moving" : "at rest"));
+    World w(true);
+    Unit& carrier = *w.make("bigtank", 40.5f, 40.5f);
+    Unit& tank = *w.make("tank", 20.5f, 20.5f);
+    carrier.set_transport_capacity(1);
+    if (moving) {
+        World::move(tank, 60.5f, 20.5f);
+    }
+    for (int t = 0; t < 10; ++t) {
+        w.sim.tick();
+    }
+    REQUIRE((tank.motion_velocity().x > 0.1f) == moving);
+    tank.clear_commands();
+    tank.attach_to_transport(&carrier, w.sim.entity_registry(), w.state.raw());
+    REQUIRE(tank.transport_id());
+    w.sim.tick();
+    for (int t = 0; t < 30; ++t) {
+        w.sim.tick();
+        CAPTURE(t);
+        CHECK(tank.motion_velocity().x == 0.0f);
+        CHECK(tank.motion_pos().x == tank.position().x);
+        CHECK(tank.motion_pos().z == tank.position().z);
+    }
+    w.sim.transport_detach_unit(carrier, tank, w.sim.terrain());
+    REQUIRE_FALSE(tank.transport_id());
+    carrier.set_position({100.5f, carrier.position().y, 100.5f}); // off it, so they don't push
+    carrier.place_now();
+    const osc::sim::Vector3 at = tank.pending_position();
+    for (int t = 0; t < 10; ++t) {
+        w.sim.tick();
+        CAPTURE(t);
+        CHECK(tank.position().x == at.x);
+        CHECK(tank.position().z == at.z);
+    }
+}
