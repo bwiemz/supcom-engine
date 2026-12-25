@@ -225,9 +225,9 @@ TEST_CASE("GetResourceSharing asks of the focus army", "[ui][economy]") {
 TEST_CASE("GetEconomyTotals reports what the focus army has reclaimed", "[ui][economy]") {
     UiGame g;
     osc::app::register_session_ui_globals(g.ui);
-    g.sim.get_army(0)->bank_reclaim(30.0f, 75.0f, 0.1);
-    g.sim.get_army(0)->bank_reclaim(1.5f, 0.25f, 0.1);
-    g.sim.get_army(1)->bank_reclaim(4.0f, 8.0f, 0.1);
+    g.sim.get_army(0)->bank_reclaim({30.0f, 75.0f});
+    g.sim.get_army(0)->bank_reclaim({1.5f, 0.25f});
+    g.sim.get_army(1)->bank_reclaim({4.0f, 8.0f});
     const auto reads = [&](const char* mass, const char* energy) {
         return run(g.ui, std::string("local r = GetEconomyTotals().reclaimed\n"
                                      "assert(r.MASS == ") +

@@ -1036,6 +1036,26 @@ TEST_CASE("The army's reclaimed total has each step of a reclaim in that step's 
     }
 }
 
+TEST_CASE("A reclaim step banks its own tick's float, before the reclaimer's production",
+          "[reclaim][economy]") {
+    const double produces = GENERATE(0.0, 5.9);
+    CAPTURE(produces);
+    ReclaimSim w;
+    w.sim.add_army("ARMY_1", "ARMY_1");
+    const osc::sim::ArmyBrain& army = *w.sim.get_army(0);
+    Unit* eng = w.engineer(10.0f);
+    eng->set_army(0);
+    eng->economy().production_active = true;
+    eng->economy().production_mass = produces;
+    eng->push_command(order(CommandType::Reclaim, w.wreck->entity_id()), true);
+    tick_until([&] { w.sim.tick(); }, "the reclaim's first step", 10,
+               [&] { return eng->economy().reclaimed_mass > 0.0; });
+    const osc::f32 step = army.economy().mass.reclaimed;
+    REQUIRE(step == Catch::Approx(3.0));
+    w.sim.tick();
+    CHECK(army.economy().mass.income == (step + static_cast<osc::f32>(produces) * 0.1f) / 0.1);
+}
+
 TEST_CASE("A unit under construction reclaimed to nothing ends by its own decay, not as reclaimed",
           "[reclaim][build]") {
     // CUnitReclaimTask never ends a frame it takes to nothing: the frame's own decay check
