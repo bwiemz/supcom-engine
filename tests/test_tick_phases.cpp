@@ -16,11 +16,13 @@
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
 #include "sim/anim_cache.hpp"
+#include "sim/bone_data.hpp"
 #include "sim/lua_bytes.hpp"
 #include "sim/lua_profile.hpp"
 #include "sim/projectile.hpp"
 #include "sim/prop.hpp"
 #include "sim/sca_parser.hpp"
+#include "sim/script_class.hpp"
 #include "sim/shield.hpp"
 #include "sim/sim_callback_queue.hpp"
 #include "sim/sim_snapshot.hpp"
@@ -3406,4 +3408,59 @@ TEST_CASE("An attack on a blip with an order after it lasts while the blip does,
     if (on_blip) {
         CHECK_FALSE(w.sim.find_blip(blip_id));
     }
+}
+
+TEST_CASE(
+    "A script's move onto a blip goes to its unit's target point, a jammer's fake to where the "
+    "fake stands",
+    "[tick-phases][recon][blip][targetpoints]") {
+    const bool fake = GENERATE(false, true);
+    osc::sim::BoneData bones;
+    for (const f32 x : {0.0f, 3.0f}) {
+        osc::sim::BoneInfo bone;
+        bone.name = x == 0.0f ? "root" : "side";
+        bone.parent_index = x == 0.0f ? -1 : 0;
+        bone.local_position = bone.world_position = {x, 0, 0};
+        bones.name_to_index[bone.name] = static_cast<osc::i32>(bones.bones.size());
+        bones.bones.push_back(bone);
+    }
+    bones.target_bones = {1};
+    Recon w(2);
+    w.sim.random().set_mt19937(true);
+    w.sim.random().seed(1);
+    w.eye("eye", 0, 100.0f, 100.0f, "Radar", 40.0f);
+    Unit& jammer = w.make("jammer", "tank", 2, 120.0f, 100.0f);
+    jammer.set_bone_data(&bones);
+    jammer.set_jammer(2, 5.0f, 10.0f);
+    jammer.add_intel("Jammer", 0.0f);
+    jammer.enable_intel("Jammer");
+    Unit& walker = w.make("walker", "tank", 1, 95.0f, 100.0f);
+    walker.add_command_cap("RULEUCC_Move");
+    osc::sim::EntityId blip;
+    tick_until([&] { w.sim.tick(); }, "the army holds the blip", 12,
+               [&] {
+                   for (const auto& [id, b] : w.sim.recon_blips()) {
+                       if (b.source == jammer.entity_id() && b.fake == fake) {
+                           blip = id;
+                       }
+                   }
+                   return static_cast<bool>(blip);
+               });
+    lua_State* L = w.state.raw();
+    lua_newtable(L);
+    lua_pushstring(L, "_c_blip");
+    osc::sim::push_entity_key(L, blip);
+    lua_rawset(L, -3);
+    lua_pushstring(L, "_c_entity_id");
+    osc::sim::push_entity_key(L, jammer.entity_id());
+    lua_rawset(L, -3);
+    lua_setglobal(L, "blip");
+    const auto before = w.sim.random().words_drawn();
+    REQUIRE(w.run("IssueMove({walker}, blip)"));
+    CHECK(w.sim.random().words_drawn() - before == 2);
+    REQUIRE(walker.command_queue().size() == 1);
+    const osc::sim::Vector3 off = w.sim.find_blip(blip)->jam_offset;
+    CHECK((off.x != 0.0f || off.z != 0.0f) == fake);
+    CHECK(walker.command_queue().front().target_pos.x == 123.0f + off.x);
+    CHECK(walker.command_queue().front().target_pos.z == 100.0f + off.z);
 }

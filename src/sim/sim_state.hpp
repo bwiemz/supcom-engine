@@ -166,6 +166,8 @@ struct SimContext {
     SimState* sim;
 };
 
+enum class UnitTarget : u8 { Kept, Place };
+
 class SimState {
     friend struct StateIO; // snapshots (state_io.hpp)
 public:
@@ -728,7 +730,7 @@ public:
     /// scripts for IsCommandDone; 0 for a scheduled order, a Stop, a factory
     /// command, or one no unit took.
     u32 route_command(const std::vector<EntityId>& unit_ids, const UnitCommand& command,
-                      bool clear_existing);
+                      bool clear_existing, UnitTarget target = UnitTarget::Kept);
     /// The source whose player's orders get ids from its own pool, as Moho's
     /// ISSUE_Command packs the issuing source into the id it allocates.
     void set_issuing_source(u32 source) { issuing_source_ = source; }
@@ -746,9 +748,12 @@ public:
     /// units, whatever the order (Moho's CUnitCommand decodes its target with
     /// CAiTarget::UpdateTarget, which calls Unit::PickTargetPoint).
     void pick_target_point(UnitCommand& command);
+    /// The order's unit or blip given up for the place of a target point it picks
+    /// (CAiTarget::GetTargetPosGun).
+    void aim_at_target_point(UnitCommand& command);
     /// The one command an order's units share, made as the first of them takes it (Moho's
     /// IssueCommandToSelectedUnitsImpl).
-    UnitCommand make_command(UnitCommand order);
+    UnitCommand make_command(UnitCommand order, UnitTarget target = UnitTarget::Kept);
     /// An order naming a blip keeps it, aimed at its unit (CAiTarget::UpdateTarget).
     void aim_at_blip(UnitCommand& command) const;
     /// `fallen`, a structure that died: its army's REBUILDER units whose Guard names it are to

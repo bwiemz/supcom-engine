@@ -2267,7 +2267,7 @@ bool apply_silo_build(Unit& unit, const UnitCommand& cmd) {
 } // namespace
 
 u32 SimState::route_command(const std::vector<EntityId>& unit_ids, const UnitCommand& command,
-                            bool clear_existing) {
+                            bool clear_existing, UnitTarget target) {
     // A player's order is a command, applied in a beat as Moho applies it:
     // under a network session it is broadcast and every peer schedules it
     // for the same beat; in single-player it is scheduled for the next beat.
@@ -2315,7 +2315,7 @@ u32 SimState::route_command(const std::vector<EntityId>& unit_ids, const UnitCom
         } else if (!apply_silo_build(*unit, issued) &&
                    issue_takes(*unit, issued, clear_existing, issue_ids, &repeat_batch)) {
             if (!made) {
-                made = make_command(issued);
+                made = make_command(issued, target);
             }
             if (clear_existing) {
                 SimContext ctx = sim_context();
@@ -2411,8 +2411,28 @@ void SimState::pick_target_point(UnitCommand& command) {
     }
 }
 
-UnitCommand SimState::make_command(UnitCommand order) {
-    pick_target_point(order);
+void SimState::aim_at_target_point(UnitCommand& command) {
+    if (!command.target_id) {
+        return;
+    }
+    pick_target_point(command);
+    const ReconBlip* blip = find_blip(command.target_id);
+    const Entity* target = entity_registry_.find(blip ? blip->source : command.target_id);
+    if (target && !target->destroyed() && target->is_unit()) {
+        const Vector3 at = static_cast<const Unit*>(target)->target_point(command.target_point);
+        const Vector3 off = blip ? blip->jam_offset : Vector3{};
+        command.target_pos = {at.x + off.x, at.y + off.y, at.z + off.z};
+    }
+    command.target_id = {};
+    command.target_point = -1;
+}
+
+UnitCommand SimState::make_command(UnitCommand order, UnitTarget target) {
+    if (target == UnitTarget::Place) {
+        aim_at_target_point(order);
+    } else {
+        pick_target_point(order);
+    }
     if (order.type != CommandType::Stop) {
         number_command(order);
     }
