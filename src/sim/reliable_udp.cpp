@@ -382,7 +382,19 @@ void ReliableUdp::on_datagram(const UdpAddress& from, const std::vector<u8>& d) 
         if (s) mark_closed(s_id, *s); // the peer started over
         if (streams_.size() >= kMaxStreams) {
             reap_closed_streams();
-            if (streams_.size() >= kMaxStreams) return;
+            if (streams_.size() >= kMaxStreams) {
+                const auto closing =
+                    std::find_if(streams_.begin(), streams_.end(),
+                                 [](const auto& e) { return e.second->state == State::Closing; });
+                if (closing == streams_.end()) {
+                    return;
+                }
+                mark_closed(closing->first, *closing->second);
+                reap_closed_streams();
+                if (streams_.size() >= kMaxStreams) {
+                    return;
+                }
+            }
         }
         auto fresh = std::make_unique<Stream>();
         fresh->peer = from;
@@ -431,11 +443,16 @@ void ReliableUdp::on_datagram(const UdpAddress& from, const std::vector<u8>& d) 
     const auto deliver_segment = [&](u32 seq, const u8* payload, size_t len) {
         if (seq == s->expected) {
             if (s->ack_owed_since < 0) s->ack_owed_since = now_;
-            s->received.insert(s->received.end(), payload, payload + len);
+            const bool keep = s->state != State::Closing;
+            if (keep) {
+                s->received.insert(s->received.end(), payload, payload + len);
+            }
             ++s->expected;
             for (auto it = s->early.find(s->expected); it != s->early.end();
                  it = s->early.find(s->expected)) {
-                s->received.insert(s->received.end(), it->second.begin(), it->second.end());
+                if (keep) {
+                    s->received.insert(s->received.end(), it->second.begin(), it->second.end());
+                }
                 s->early.erase(it);
                 ++s->expected;
             }
@@ -673,6 +690,7 @@ void ReliableUdp::close(u32 id) {
     const std::lock_guard lock(mu_);
     Stream* s = find(id);
     if (!s) return;
+    s->received.clear();
     if (s->state == State::Open) s->state = State::Closing;
     else if (s->state == State::Connecting) mark_closed(id, *s);
 }

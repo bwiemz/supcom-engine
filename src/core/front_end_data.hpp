@@ -8,6 +8,8 @@ extern "C" {
 
 namespace osc {
 
+inline constexpr const char* kLaunchCheatsKey = "__osc_launch_cheats";
+
 /// What the front end, the lobby and the game hand each other
 /// (SetFrontEndData / GetFrontEndData): the session config, a replay's file
 /// name, the next operation's briefing. Moho gives the front end and each

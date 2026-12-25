@@ -67,7 +67,11 @@ bool LockstepSession::request_speed(i32 rate) {
 
 void LockstepSession::apply_speed(u32 clock, u32 source, i32 rate) {
     if (!adjustable_speed_) return;
-    if (clock < speed_clock_ || (clock == speed_clock_ && source >= speed_requester_)) return;
+    // Serial-number order (RFC 1982): every clock has a newer one
+    const u32 ahead = clock - speed_clock_;
+    if (ahead > 0x7FFFFFFFu || (ahead == 0 && source >= speed_requester_)) {
+        return;
+    }
     speed_clock_ = clock;
     speed_requester_ = source;
     speed_ = std::clamp(rate, kMinSpeed, kMaxSpeed); // whoever asked (a peer's message too)

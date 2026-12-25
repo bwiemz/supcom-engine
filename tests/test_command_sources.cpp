@@ -6,12 +6,14 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "core/game_state.hpp"
+#include "log_capture.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
 #include "lua/mp_net_state.hpp"
 #include "lua/session_manager.hpp"
 #include "lua/sim_bindings.hpp"
 #include "lua/sim_sync.hpp"
+#include "lua/user_bindings.hpp"
 #include "sim/army_brain.hpp"
 #include "sim/command_scheduler.hpp"
 #include "sim/lua_sim.hpp"
@@ -21,6 +23,7 @@
 #include "sim/state_io.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
+#include "ui/console.hpp"
 #include "ui/ui_control.hpp"
 #include "vfs/virtual_file_system.hpp"
 
@@ -378,6 +381,48 @@ TEST_CASE("A lobby's game gives each army its owner's source, as the lobby numbe
     CHECK(start(true) == Sources{{0}, {}, {1}, {0}});
     // Without one, the players' armies in order
     CHECK(start(false) == Sources{{0}, {}, {1}, {2}});
+}
+
+TEST_CASE("A cheat is reported by its player's name, as Moho's Sim::CheatsEnabled",
+          "[sources][cheat]") {
+    osc::lua::LuaState lua;
+    SimState sim(lua.raw(), nullptr);
+    osc::lua::ScenarioMetadata meta;
+    meta.armies = {"ARMY_1", "ARMY_2"};
+    sim.add_army("ARMY_1", "The AI");
+    sim.add_army("ARMY_2", "Commander");
+    osc::lua::SessionManager session;
+    session.set_ai_armies({0});
+    REQUIRE(lua.do_string("ScenarioInfo = {}").ok());
+    REQUIRE(session.start_session(lua, osc::vfs::VirtualFileSystem{}, sim, meta).ok());
+    osc::ui::Console console;
+    osc::lua::register_session_console_commands(console);
+
+    const osc::test::LogCapture log;
+    const auto command = [&](osc::u32 source, const std::string& line) {
+        SimCallbackEntry cb;
+        cb.func_name = osc::sim::kDebugCommandCallback;
+        cb.args["Command"] = line;
+        sim.schedule_callback(source, cb);
+        sim.tick();
+    };
+    command(0, "NoDamage");
+    CHECK(log.count("Commander is trying to cheat!") == 1);
+    command(osc::sim::kEngineSource, "NoDamage");
+    CHECK(log.count("??? is trying to cheat!") == 1);
+    command(0, "NoSuchCommand");
+    CHECK(log.count("'NoSuchCommand' [invoked by Commander]") == 1);
+
+    sim.set_cheats_enabled(true);
+    command(0, "NoDamage");
+    CHECK(log.count("Commander: NoDamage") == 1);
+    CHECK(log.count("is cheating!") == 0);
+    console.execute(lua.raw(), "sim_ReportCheats on");
+    command(0, "NoDamage");
+    CHECK(log.count("Commander is cheating!") == 1);
+    console.execute(lua.raw(), "sim_ReportCheats off");
+    command(0, "NoDamage");
+    CHECK(log.count("is cheating!") == 1);
 }
 
 TEST_CASE("Command sources and the cheats option survive a save", "[sources][save]") {

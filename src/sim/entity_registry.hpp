@@ -557,6 +557,10 @@ public:
     bool has_raised_platform_structures() const { return !raised_platform_structures().empty(); }
     void note_raised_platform_changed(Unit& unit) const;
 
+    /// The live units with a Guard of `target` anywhere in their queue, in for_each_unit's order.
+    std::vector<Unit*> guards_of(EntityId target) const;
+    void note_guard_order(const Unit& unit, EntityId target) const;
+
     /// Upper bound on how far any skirted unit's skirt can reach from its position.
     f32 max_skirt_reach() const;
     void note_skirt_reach(f32 reach) const;
@@ -1031,6 +1035,9 @@ private:
     u64 proj_shooter_epoch_ = 1;
     mutable std::unordered_map<EntityId, std::vector<Unit*>> captors_by_target_;
     mutable bool captors_dirty_ = false;
+    // May also list units whose Guard of the key is gone: guards_of drops them.
+    mutable std::unordered_map<EntityId, std::vector<EntityId>> guards_by_target_;
+    mutable bool guards_dirty_ = false;
     mutable std::vector<Unit*> staging_platforms_;
     mutable bool staging_platforms_dirty_ = false;
     mutable std::vector<Unit*> raised_platform_structures_;
@@ -1093,6 +1100,7 @@ private:
     void index_add_command(Unit& unit, u32 command_id, CommandType type) const;
     void index_remove_command(Unit& unit, u32 command_id, CommandType type) const;
     void ensure_captors() const;
+    void ensure_guards() const;
     void index_add_captor(Unit& unit, EntityId target_id) const;
     void index_remove_captor(Unit& unit, EntityId target_id) const;
     void ensure_staging_platforms() const;

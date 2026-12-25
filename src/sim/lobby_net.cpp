@@ -293,22 +293,11 @@ void read_all(std::vector<Conn*>& conns) {
         }
     }
     for (;;) {
-        fd_set fds;
-        FD_ZERO(&fds);
-        socket_t maxfd = 0;
-        bool any = false;
-        for (Conn* c : conns) {
-            if (c->udp || !c->open() || c->connecting) continue;
-            FD_SET(c->fd, &fds);
-            maxfd = std::max(maxfd, c->fd);
-            any = true;
-        }
-        if (!any) return;
-        timeval tv{0, 0};
-        if (select(static_cast<int>(maxfd) + 1, &fds, nullptr, nullptr, &tv) <= 0) return;
         bool progressed = false;
         for (Conn* c : conns) {
-            if (c->udp || !c->open() || c->connecting || !FD_ISSET(c->fd, &fds)) continue;
+            if (c->udp || !c->open() || c->connecting || !net::readable(c->fd)) {
+                continue;
+            }
             u8 tmp[4096];
             const int n =
                 static_cast<int>(recv(c->fd, reinterpret_cast<char*>(tmp), sizeof(tmp), 0));
@@ -374,20 +363,11 @@ socket_t start_connect(const UdpAddress& to) {
 /// Look whether a TCP connection being made is done: made (no longer
 /// connecting), or failed (closed).
 void finish_connect(Conn& c) {
-    // Writable, or (Winsock reports a failed connect only there) in the
-    // exception set
-    fd_set wfds;
-    fd_set efds;
-    FD_ZERO(&wfds);
-    FD_ZERO(&efds);
-    FD_SET(c.fd, &wfds);
-    FD_SET(c.fd, &efds);
-    timeval tv{0, 0};
-    if (select(static_cast<int>(c.fd) + 1, nullptr, &wfds, &efds, &tv) <= 0) return;
-    int err = 0;
-    socklen_t len = sizeof(err);
-    getsockopt(c.fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &len);
-    if (err != 0 || FD_ISSET(c.fd, &efds)) {
+    const auto connected = net::connect_result(c.fd);
+    if (!connected) {
+        return;
+    }
+    if (!*connected) {
         c.close();
         return;
     }
@@ -462,6 +442,10 @@ void erase_closed(std::vector<Conn>& conns) {
 } // namespace
 
 struct LobbyNet::Impl {
+    // A peer runs at most lead_cap (200 at +10) frames ahead of a game not yet started
+    static constexpr size_t kMaxGameMessages = 1024;
+    static constexpr size_t kMaxGameBytes = 4 * size_t{kMaxWireMessage};
+
     std::string local_name;
     u32 max_connections = 0;
     u32 local_uid = 0;
@@ -490,6 +474,11 @@ struct LobbyNet::Impl {
     std::vector<NetMessage> game_inbox; ///< game frames, for take_game
     u32 game_number = 0;                ///< this side's last
     std::map<u32, u32> game_held;       ///< each other's last taken, by uid
+    struct GameQueued {
+        size_t messages = 0;
+        size_t bytes = 0;
+    };
+    std::map<u32, GameQueued> game_queued; ///< what waits in game_inbox, by sender
 
     /// A client's link to another client: the one with the higher uid calls.
     struct Link {
@@ -566,12 +555,21 @@ struct LobbyNet::Impl {
     /// A client: a message of the host's.
     void host_said(const std::vector<u8>& f, i64 now, std::vector<LobbyEvent>& events);
 
-    /// Take a game frame, in its sender's turn.
-    void take_frame(u32 from, u32 number, std::vector<u8> payload) {
+    /// Take a game frame, in its sender's turn; false if more of its sender's would wait than may.
+    bool take_frame(u32 from, u32 number, std::vector<u8> payload) {
         u32& held = game_held[from];
-        if (number != held + 1) return; // had already, or to be asked for (ask_resume)
+        if (number != held + 1) {
+            return true; // had already, or to be asked for (ask_resume)
+        }
+        GameQueued& queued = game_queued[from];
+        if (queued.messages >= kMaxGameMessages || queued.bytes + payload.size() > kMaxGameBytes) {
+            return false;
+        }
+        ++queued.messages;
+        queued.bytes += payload.size();
         held = number;
         game_inbox.push_back({from, std::move(payload)});
+        return true;
     }
 
     // --- A client's links ---
@@ -803,6 +801,7 @@ void LobbyNet::send_game(const std::vector<u8>& payload) {
 std::vector<NetMessage> LobbyNet::take_game() {
     std::vector<NetMessage> frames;
     std::swap(frames, impl_->game_inbox);
+    impl_->game_queued.clear();
     return frames;
 }
 
@@ -838,12 +837,7 @@ std::vector<LobbyEvent> LobbyNet::poll(i64 now_ms) {
 }
 
 void LobbyNet::Impl::accept_all(i64 now, std::vector<Conn>& into) {
-    while (listen_fd != kInvalidSocket) {
-        fd_set fds;
-        FD_ZERO(&fds);
-        FD_SET(listen_fd, &fds);
-        timeval tv{0, 0};
-        if (select(static_cast<int>(listen_fd) + 1, &fds, nullptr, nullptr, &tv) <= 0) break;
+    while (listen_fd != kInvalidSocket && net::readable(listen_fd)) {
         sockaddr_in from{};
         socklen_t len = sizeof(from);
         const socket_t s = accept(listen_fd, reinterpret_cast<sockaddr*>(&from), &len);
@@ -1020,11 +1014,18 @@ void LobbyNet::Impl::host_frame(Conn& c, const std::vector<u8>& f, i64 now,
         }
         const auto payload = r.bytes();
         if (!payload) return;
-        const std::vector<u8> relay = game_message(c.uid, *number, {}, *payload);
         const u32 from = c.uid;
-        for (const u32 uid : relay_to)
-            if (Conn* to = uid == from ? nullptr : conn_of(uid)) to->send(relay);
-        take_frame(from, *number, *payload);
+        if (!take_frame(from, *number, *payload)) {
+            spdlog::warn("[lobby] player {} sent more game messages than may wait; closing", from);
+            c.close();
+            return;
+        }
+        const std::vector<u8> relay = game_message(from, *number, {}, *payload);
+        for (const u32 uid : relay_to) {
+            if (Conn* to = uid == from ? nullptr : conn_of(uid)) {
+                to->send(relay);
+            }
+        }
         return;
     }
     case Msg::Resume: {
@@ -1428,7 +1429,11 @@ void LobbyNet::Impl::host_said(const std::vector<u8>& f, i64 now, std::vector<Lo
         const auto number = r.u32v();
         const auto count = r.u32v();
         if (!from || !number || !count || *count != 0 || !find_peer(*from)) return;
-        if (auto payload = r.bytes()) take_frame(*from, *number, std::move(*payload));
+        const auto payload = r.bytes();
+        if (payload && !take_frame(*from, *number, *payload) && *from == host_uid && host.open()) {
+            spdlog::warn("[lobby] the host sent more game messages than may wait; closing");
+            host.close();
+        }
         return;
     }
     case Msg::Resume: {

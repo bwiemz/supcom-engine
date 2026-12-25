@@ -98,6 +98,9 @@ struct TaskSim {
                 ['/lua/sim/tasks/Unit.lua'] = { Unit = Unit },
                 ['/lua/sim/ScriptTask.lua'] = { ScriptTask = ScriptTask },
             }
+            modules['/lua/sim/tasks/seq.lua'] = setmetatable({ Seq = Seq }, {
+                __index = function(_, k) error('access to nonexistent global variable ' .. k) end,
+            })
             function import(path) return modules[path] or error('no module ' .. path) end
         )";
         REQUIRE(luaL_loadbuffer(L, code, std::string(code).size(), "stub") == 0);
@@ -287,6 +290,20 @@ TEST_CASE("A Script task: the fallback class, errors, endless repeats, no status
     CHECK(w.log() == "mute");
     CHECK(u.command_queue().empty());
     CHECK(osc::test_status::failure_count() == 3);
+}
+
+TEST_CASE("A Script order whose module has no class of its name uses ScriptTask",
+          "[script_orders][security]") {
+    TaskSim w;
+    CountingLuaFailures counting;
+    const EntityId id = w.spawn();
+    Unit& u = w.unit(id);
+
+    u.push_command(w.script("{ TaskName = 'seq' }"), false);
+    w.sim.tick();
+    CHECK(w.log() == "base,base tick");
+    CHECK(u.command_queue().empty());
+    CHECK(osc::test_status::failure_count() == 0);
 }
 
 TEST_CASE("A script error the run allows is not a failure, and any other still is",

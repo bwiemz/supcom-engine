@@ -204,17 +204,8 @@ std::vector<GpgNetLink::Event> GpgNetLink::poll(i64 now_ms) {
     if (l.fd == kInvalidSocket) return events;
     if (l.connecting) {
         if (l.connect_started < 0) l.connect_started = now_ms;
-        fd_set wfds, efds;
-        FD_ZERO(&wfds);
-        FD_ZERO(&efds);
-        FD_SET(l.fd, &wfds);
-        FD_SET(l.fd, &efds);
-        timeval tv{0, 0};
-        if (select(static_cast<int>(l.fd) + 1, nullptr, &wfds, &efds, &tv) > 0) {
-            int err = 0;
-            socklen_t len = sizeof(err);
-            getsockopt(l.fd, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &len);
-            if (err != 0 || FD_ISSET(l.fd, &efds)) {
+        if (const auto connected = net::connect_result(l.fd)) {
+            if (!*connected) {
                 l.close(events, "couldn't connect");
                 return events;
             }
@@ -230,13 +221,7 @@ std::vector<GpgNetLink::Event> GpgNetLink::poll(i64 now_ms) {
             return events;
         }
     }
-    // Read what has come, a select at a time
-    for (;;) {
-        fd_set fds;
-        FD_ZERO(&fds);
-        FD_SET(l.fd, &fds);
-        timeval tv{0, 0};
-        if (select(static_cast<int>(l.fd) + 1, &fds, nullptr, nullptr, &tv) <= 0) break;
+    while (net::readable(l.fd)) {
         u8 tmp[4096];
         const int n = static_cast<int>(recv(l.fd, reinterpret_cast<char*>(tmp), sizeof(tmp), 0));
         if (n <= 0) {

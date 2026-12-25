@@ -7,6 +7,7 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include "audio/sound_manager.hpp"
 #include "blueprints/blueprint_store.hpp"
 #include "core/game_state.hpp"
 #include "lua/lua_state.hpp"
@@ -16,6 +17,7 @@
 #include "lua/user_bindings.hpp"
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
+#include "renderer/camera.hpp"
 #include "renderer/input_handler.hpp"
 #include "sim/sim_callback_queue.hpp"
 #include "sim/sim_state.hpp"
@@ -23,9 +25,17 @@
 #include "sim/unit_command.hpp"
 #include "ui/console.hpp"
 #include "ui/ui_control.hpp"
+#include "ui/world_view.hpp"
+#include "vfs/directory_mount.hpp"
+#include "vfs/virtual_file_system.hpp"
+#include "xact_fixtures.hpp"
 
+#include <cmath>
+#include <filesystem>
 #include <memory>
+#include <random>
 #include <string>
+#include <tuple>
 #include <variant>
 #include <vector>
 
@@ -194,6 +204,116 @@ TEST_CASE("CreateUnit makes a unit for the army given, or the focus army, where 
         CHECK(e.army() == 1);
     });
     CHECK(units == 1);
+}
+
+TEST_CASE("CreateUnit snaps the cursor's place to the unit's cells, where the sim's own snap "
+          "leaves it",
+          "[console][cheat]") {
+    CheatWorld w;
+    w.sim.set_cheats_enabled(true);
+    REQUIRE(w.ui.do_string("__blueprints = {}").ok());
+    for (const auto& [id, x, z] : {std::tuple{"odd", 1, 3}, std::tuple{"even", 2, 4}}) {
+        const std::string footprint =
+            "Footprint = {SizeX = " + std::to_string(x) + ", SizeZ = " + std::to_string(z) + "}";
+        REQUIRE(w.ui.do_string(std::string("__blueprints.") + id + " = {" + footprint + "}").ok());
+        lua_State* L = w.sim_lua.raw();
+        REQUIRE(w.sim_lua
+                    .do_string(std::string("return {BlueprintId = '") + id + "', " + footprint +
+                               ", Categories = {'STRUCTURE'}, Defense = {MaxHealth = 100},"
+                               " Physics = {MotionType = 'RULEUMT_None'}}")
+                    .ok());
+        w.store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+        lua_pop(L, 1);
+    }
+    w.store.expose_to_lua(w.sim_lua.raw());
+
+    osc::renderer::Camera camera;
+    camera.init(128.0f, 128.0f);
+    camera.set_zoom(20.0f);
+    osc::ui::WorldView view;
+    view.register_camera("WorldCamera", &camera);
+    view.set_viewport(1280, 720);
+    lua_State* U = w.ui.raw();
+    lua_pushstring(U, "__osc_world_view");
+    lua_pushlightuserdata(U, &view);
+    lua_rawset(U, LUA_REGISTRYINDEX);
+
+    const auto snapped = [](float at, float size) {
+        return std::nearbyint(at - size / 2) + size / 2;
+    };
+    const auto left_by_sim = [](double at, float size) {
+        const auto place = static_cast<float>(at);
+        return std::trunc(place - size * 0.5f) + size * 0.5f == place;
+    };
+    for (const auto& [id, size_x, size_z] :
+         {std::tuple{"odd", 1.0f, 3.0f}, std::tuple{"even", 2.0f, 4.0f}}) {
+        for (const float target : {60.3f, 61.7f, 64.0f, 0.2f, -7.4f, -20.8f}) {
+            camera.set_target(target, target + 0.4f);
+            float x = 0, y = 0, z = 0;
+            REQUIRE(view.get_mouse_world_pos(0.0f, 0.0f, x, y, z));
+            w.run(std::string("CreateUnit ") + id);
+            const auto sent = w.queue.drain();
+            REQUIRE(sent.size() == 1);
+            const double sent_x = std::get<double>(sent[0].args.at("X"));
+            const double sent_z = std::get<double>(sent[0].args.at("Z"));
+            CAPTURE(id, target, x, z);
+            CHECK(sent_x == snapped(x, size_x));
+            CHECK(sent_z == snapped(z, size_z));
+            CHECK(left_by_sim(sent_x, size_x));
+            CHECK(left_by_sim(sent_z, size_z));
+            w.sim.run_sim_callback(sent[0]);
+            size_t made = 0;
+            w.sim.entity_registry().for_each_unit([&](osc::sim::Entity& e) {
+                if (e.position().x == sent_x && e.position().z == sent_z) {
+                    ++made;
+                }
+            });
+            CHECK(made == 1);
+        }
+    }
+
+    view.set_viewport(0, 0);
+    w.run("CreateUnit tank");
+    const auto sent = w.queue.drain();
+    REQUIRE(sent.size() == 1);
+    CHECK(std::get<double>(sent[0].args.at("X")) == 0.5);
+}
+
+TEST_CASE("CreateUnit tells the console of an army out of range, and sounds an unknown blueprint",
+          "[console][cheat]") {
+    CheatWorld w;
+    namespace fixtures = osc::test::xact_fixtures;
+    std::random_device rd;
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("osc_create_unit_test_" + std::to_string(rd()) + std::to_string(rd()));
+    std::filesystem::create_directories(dir);
+    fixtures::write(dir / "SupCom.xgs", fixtures::make_xgs());
+    fixtures::write(dir / "Interface.xsb", fixtures::make_xsb("Waves", 1234, 0, 0, 0x40, false,
+                                                              "Interface", "UI_Menu_Error_01"));
+    fixtures::write(dir / "Waves.xwb", fixtures::make_xwb("Waves", 4, 2205));
+    osc::vfs::VirtualFileSystem vfs;
+    vfs.mount("/sounds", std::make_unique<osc::vfs::DirectoryMount>(dir));
+    osc::audio::SoundManager sound(vfs, /*output=*/false);
+    lua_State* U = w.ui.raw();
+    lua_pushstring(U, "osc_sound_manager");
+    lua_pushlightuserdata(U, &sound);
+    lua_rawset(U, LUA_REGISTRYINDEX);
+    REQUIRE(w.ui_run("lines = {}"
+                     " AddConsoleOutputReciever(function(text) table.insert(lines, text) end)")
+                .empty());
+
+    w.run("CreateUnit tank 2");
+    w.run("CreateUnit tank -1");
+    CHECK(
+        w.ui_run("assert(table.getn(lines) == 2, table.getn(lines))"
+                 " assert(lines[1] == 'Invalid army index (2) -- must be less than 2', lines[1])"
+                 " assert(lines[2] == 'Invalid army index (-1) -- must be less than 2', lines[2])")
+            .empty());
+    CHECK(sound.active_count() == 0);
+    w.run("CreateUnit no_such_unit 0");
+    CHECK(sound.is_cue_playing("Interface", "UI_Menu_Error_01"));
+    CHECK(w.queue.drain().empty());
+    std::filesystem::remove_all(dir);
 }
 
 TEST_CASE("PopupCreateUnitMenu opens retail's create-unit dialog where the cursor is",

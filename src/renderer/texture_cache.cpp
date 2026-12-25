@@ -328,6 +328,11 @@ void TextureCache::set_sampler(VkSampler sampler) {
     }
 }
 
+const GPUTexture* TextureCache::find(const std::string& key) const {
+    auto it = cache_.find(key);
+    return it != cache_.end() ? it->second.get() : nullptr;
+}
+
 const GPUTexture* TextureCache::get_raw(const std::string& key,
                                         const std::vector<char>& raw_dds) {
     if (device_ == VK_NULL_HANDLE) return nullptr;
