@@ -9,6 +9,7 @@
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
 #include "lua/session_clients.hpp"
+#include "lua/sim_bindings.hpp"
 #include "lua/sim_sync.hpp"
 #include "map/heightmap.hpp"
 #include "map/intel_grid.hpp"
@@ -344,6 +345,49 @@ TEST_CASE("A snapshot holds Moho's random stream where the game left it", "[save
     REQUIRE(osc::sim::load_snapshot(d, plain.snapshot).empty());
     CHECK_FALSE(d.moho_random());
     CHECK(d.random().next_u64() == c.random().next_u64());
+}
+
+TEST_CASE("A snapshot holds the sim's math.random where the game left it", "[savegame][lua]") {
+    struct Game {
+        osc::lua::LuaState lua;
+        SimState sim{lua.raw(), nullptr};
+        Game() {
+            osc::lua::register_moho_bindings(lua, sim);
+            osc::lua::register_sim_bindings(lua, sim);
+            sim.set_seed(31);
+            setup(sim);
+            lua_settop(lua.raw(), 0);
+        }
+        double draw(const char* code = "return math.random()") {
+            REQUIRE(lua.do_string(code).ok());
+            const double v = lua_tonumber(lua.raw(), -1);
+            lua_pop(lua.raw(), 1);
+            return v;
+        }
+    };
+    const bool drawn = GENERATE(true, false);
+    CAPTURE(drawn);
+    Game a;
+    osc::sim::SimRandom expect(drawn ? 77 : 1);
+    if (drawn) {
+        a.draw("math.randomseed(77) return math.random()");
+        expect.range(0.0f, 1.0f);
+    }
+    std::vector<osc::u8> snap;
+    std::string err = osc::sim::save_snapshot(a.sim, snap);
+    INFO(err);
+    REQUIRE(err.empty());
+
+    Game b;
+    b.draw("math.randomseed(5) return math.random()");
+    err = osc::sim::load_snapshot(b.sim, snap);
+    REQUIRE(err.empty());
+    const double first = b.draw();
+    CHECK(first == expect.range(0.0f, 1.0f));
+    REQUIRE(first == a.draw());
+    for (int i = 0; i < 20; ++i) {
+        REQUIRE(b.draw() == a.draw());
+    }
 }
 
 TEST_CASE("A snapshot keeps where an order not yet run goes in its queue", "[savegame]") {

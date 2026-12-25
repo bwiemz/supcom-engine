@@ -671,8 +671,8 @@ std::optional<Options> parse_options(int argc, char* argv[], const TestRequest& 
     o.sound = !o.headless && !o.offscreen && !parse_flag(argc, argv, "--no-sound") &&
               !moho_option(argc, argv, "/nosound", 0);
     o.no_music = moho_option(argc, argv, "/nomusic", 0).has_value();
-    // --seed N: the game's random seed (weapon spread, scripts' Random and
-    // math.random). Runs that must repeat default to a fixed one.
+    // --seed N: the game's random seed (weapon spread, scripts' Random).
+    // Runs that must repeat default to a fixed one.
     o.seed_arg = parse_string_arg(argc, argv, "--seed", "");
     o.reproducible_run = o.headless || o.scripted_window || capture || o.fast_match_ticks > 0;
     o.interactive = !o.headless && !capture && o.fast_match_ticks == 0;

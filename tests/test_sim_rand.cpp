@@ -2,6 +2,7 @@
 // client producing the same random stream from the same seed.
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "sim/sim_random.hpp"
 
@@ -193,7 +194,7 @@ struct SimLua {
         osc::lua::register_sim_bindings(lua, sim);
         sim.set_seed(seed);
     }
-    double number(const char* code) {
+    double number(const std::string& code) {
         auto r = lua.do_string(code);
         INFO((r.ok() ? std::string() : r.error().message));
         REQUIRE(r.ok());
@@ -230,25 +231,90 @@ TEST_CASE("Sim scripts' Random draws from the session's seeded stream", "[simran
     CHECK(a.number("return Random(4, 4)") == 4);
 }
 
-TEST_CASE("Sim math.random is the session's stream; the UI's is its own", "[simrand][lua]") {
-    SimLua sim(11);
-    SimRandom expect(11);
-    CHECK(sim.number("return math.random()") ==
-          static_cast<double>(static_cast<float>(expect.next_double())));
-    CHECK(sim.number("return math.random(10)") == static_cast<double>(expect.next_int(1, 10)));
-    CHECK(sim.number("return math.random(20, 30)") == static_cast<double>(expect.next_int(20, 30)));
-
-    // math.randomseed reseeds it, as a script may to replay a sequence.
-    sim.number("math.randomseed(123) return 0");
-    SimRandom reseeded(123);
-    CHECK(sim.number("return math.random()") ==
-          static_cast<double>(static_cast<float>(reseeded.next_double())));
+TEST_CASE("Sim math.random and math.randomseed leave the session's stream alone",
+          "[simrand][lua]") {
+    const bool mt = GENERATE(false, true);
+    CAPTURE(mt);
+    SimLua s(11);
+    s.sim.set_moho_random(mt);
+    SimLua plain(11);
+    plain.sim.set_moho_random(mt);
+    const osc::u64 state = s.sim.random().state();
+    const osc::u64 rng = s.sim.checksum_parts().rng;
+    s.number("math.randomseed(123) return 0");
+    s.number("return math.random()");
+    s.number("return math.random(10)");
+    s.number("return math.random(20, 30)");
+    CHECK(s.sim.random().state() == state);
+    CHECK(s.sim.random().words_drawn() == 0);
+    CHECK(s.sim.checksum_parts().rng == rng);
+    for (int i = 0; i < 5; ++i) {
+        CHECK(s.number("return Random()") == plain.number("return Random()"));
+    }
 
     // The UI state's math.random never moves the sim's stream.
-    const osc::u64 before = sim.sim.random().state();
+    const osc::u64 before = s.sim.random().state();
     osc::lua::LuaState ui;
     REQUIRE(ui.do_string("local x = math.random() local y = math.random(5)").ok());
-    CHECK(sim.sim.random().state() == before);
+    CHECK(s.sim.random().state() == before);
+}
+
+TEST_CASE("Sim math.random is a SimRandom of its own, seeded 1 until math.randomseed",
+          "[simrand][lua]") {
+    SimLua s(11);
+    SimRandom expect(1);
+    CHECK(s.number("return math.random()") == expect.range(0.0f, 1.0f));
+    CHECK(s.number("return math.random(10)") == static_cast<double>(expect.next_int(1, 10)));
+    CHECK(s.number("return math.random(20, 30)") == static_cast<double>(expect.next_int(20, 30)));
+    CHECK(s.number("return math.random(-2147483648, 1073741824)") ==
+          static_cast<double>(static_cast<float>(expect.next_int(INT32_MIN, 1073741824))));
+    s.number("math.randomseed(9.9) return 0");
+    SimRandom nine(9);
+    CHECK(s.number("return math.random()") == nine.range(0.0f, 1.0f));
+    CHECK(s.number("return math.random(1000)") == static_cast<double>(nine.next_int(1, 1000)));
+    s.number("math.randomseed(-9.9) return 0");
+    SimRandom minus_nine(static_cast<osc::u64>(osc::i64{-9}));
+    CHECK(s.number("return math.random()") == minus_nine.range(0.0f, 1.0f));
+    const double zero = s.number("math.randomseed(0) return math.random()");
+    CHECK(zero == SimRandom(0).range(0.0f, 1.0f));
+    CHECK(zero == s.number("math.randomseed(0/0) return math.random()"));
+    CHECK(zero == s.number("math.randomseed(1e30) return math.random()"));
+}
+
+TEST_CASE("Sim math.random repeats after math.randomseed, each sim's state on its own",
+          "[simrand][lua]") {
+    SimLua a(11);
+    SimLua b(11);
+    const char* three = "return math.random(1000) * 1000000 + math.random(1000) * 1000 "
+                        "+ math.random(1000)";
+    a.number("math.randomseed(77) return 0");
+    const double first = a.number(three);
+    CHECK(a.number(three) != first);
+    a.number("math.randomseed(77) return 0");
+    CHECK(b.number("return math.random()") == SimRandom(1).range(0.0f, 1.0f));
+    CHECK(a.number(three) == first);
+    a.number("math.randomseed(77) return 0");
+    CHECK(a.number("local three = function() " + std::string(three) +
+                   " end return coroutine.wrap(three)()") == first);
+}
+
+TEST_CASE("Sim math.random refuses what Lua 5.0's does, in its words, drawing nothing",
+          "[simrand][lua]") {
+    SimLua s(11);
+    const auto error = [&s](const std::string& call) {
+        const auto r = s.lua.do_string("local ok, why = pcall(function() " + call +
+                                       " end) assert(not ok) return why");
+        REQUIRE(r.ok());
+        std::string why = lua_tostring(s.lua.raw(), -1);
+        lua_pop(s.lua.raw(), 1);
+        return why;
+    };
+    CHECK(error("math.random(0)").find("interval is empty") != std::string::npos);
+    CHECK(error("math.random(3, 2)").find("interval is empty") != std::string::npos);
+    CHECK(error("math.random(1, 2, 3)").find("wrong number of arguments") != std::string::npos);
+    CHECK(error("math.random('x')").find("number expected") != std::string::npos);
+    CHECK(error("math.randomseed()").find("number expected") != std::string::npos);
+    CHECK(s.number("return math.random()") == SimRandom(1).range(0.0f, 1.0f));
 }
 
 TEST_CASE("With Moho's random stream sim scripts' Random draws as Moho's does", "[simrand][lua]") {
@@ -260,9 +326,8 @@ TEST_CASE("With Moho's random stream sim scripts' Random draws as Moho's does", 
     CHECK(s.number("return Random(10, 20)") ==
           static_cast<double>(10 + ((osc::u64{11} * ref()) >> 32)));
     s.number("math.randomseed(9) return 0");
-    auto reseeded = reference_mt(9);
-    CHECK(s.number("return math.random(100)") ==
-          static_cast<double>(1 + ((osc::u64{100} * reseeded()) >> 32)));
+    CHECK(s.number("return Random(100)") ==
+          static_cast<double>(1 + ((osc::u64{100} * ref()) >> 32)));
 }
 
 TEST_CASE("The sim's GetGameTimeSeconds is the tick as a float times a float's 0.1",

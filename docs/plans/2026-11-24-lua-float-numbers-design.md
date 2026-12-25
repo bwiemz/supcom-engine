@@ -144,7 +144,8 @@ Found on the way, each its own change:
 - **The `math` functions that are not correctly rounded** (`exp`, `log`, `log10`, `asin`, `acos`,
   `pow`, `mod`): step 2's `osc::dmath`.
 - **`math.random`**: Moho's draws from the C runtime's `rand()`; the engine's from the session's
-  stream.
+  stream. *Done (2026-12-31): the sim state's `math.random` and `math.randomseed` have a `SimRandom`
+  of their own, kept in its Lua registry, and leave the session's stream alone.*
 - **Numeric table keys**: a key outside the array part hashes the bits of the float `n + 1.0f` in
   Moho (`luaH_mainposition`, FR `lua/LuaObjectStringsTables.inl`) and the double's words in the
   engine, so `pairs` visits such keys in another order (probe: retail
