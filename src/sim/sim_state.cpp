@@ -401,7 +401,7 @@ void SimState::release_ground(EntityId id, const OccupancyRect& cells) {
     if (path_tables_) path_tables_->dirty(cells);
 }
 
-OccupancyRect SimState::move_bounds(i32 army, bool whole_map_if_allowed) {
+OccupancyRect SimState::move_bounds(i32 army, bool whole_map_if_allowed) const {
     const OccupancyRect whole{0, 0, terrain_ ? static_cast<i32>(terrain_->map_width()) : 0,
                               terrain_ ? static_cast<i32>(terrain_->map_height()) : 0};
     if (!has_playable_rect_) return whole;
@@ -420,6 +420,27 @@ u8 SimState::footprint_fits_at(const blueprints::Footprint& fp, f32 wx, f32 wz) 
     }
     const OccupancyRect r = footprint_rect(fp, wx, wz);
     return footprint_fits(fp, *terrain_, occupancy_, r.x0, r.z0);
+}
+
+MoveArea SimState::move_area(i32 army) const {
+    const ArmyBrain* a = get_army(army);
+    return {move_bounds(army), a && a->use_whole_map()};
+}
+
+bool SimState::unit_wont_fit_at(const Unit& unit, f32 x, f32 z) const {
+    if (!terrain_ || !move_area(unit.army()).contains(x, z)) {
+        return true;
+    }
+    const blueprints::Footprint& fp = unit.footprint();
+    const OccupancyRect r = footprint_rect(fp, x, z);
+    u8 caps =
+        mobile_caps(fp, *terrain_, r.x0, r.z0,
+                    path_tables_ ? path_tables_->caps_cache().lookup(fp, *terrain_, r.x0, r.z0)
+                                 : map_caps(fp, *terrain_, r.x0, r.z0));
+    if (unit.layer_enum() == UnitLayer::Water) {
+        caps &= static_cast<u8>(~blueprints::occupancy::kSub);
+    }
+    return footprint_fits(fp, *terrain_, occupancy_, r.x0, r.z0, caps) == 0;
 }
 
 void SimState::notify_script_destroy(Entity& entity) {
@@ -1774,6 +1795,13 @@ void SimState::generate_army_start(ArmyBrain& brain) {
 ArmyBrain* SimState::get_army(i32 index) {
     if (index < 0 || index >= static_cast<i32>(armies_.size()))
         return nullptr;
+    return armies_[index].get();
+}
+
+const ArmyBrain* SimState::get_army(i32 index) const {
+    if (index < 0 || index >= static_cast<i32>(armies_.size())) {
+        return nullptr;
+    }
     return armies_[index].get();
 }
 
@@ -5214,8 +5242,8 @@ void SimState::separate_ground_units() {
         }
         // With Moho pathing, as its drive does (Moho's CUnitMotion): no push
         // onto ground the unit won't fit, from ground it does.
-        if (moho_pathing_ && footprint_fits_at(u.footprint(), p.x, p.z) == 0 &&
-            footprint_fits_at(u.footprint(), u.pending_position().x, u.pending_position().z) != 0) {
+        if (moho_pathing_ && unit_wont_fit_at(u, p.x, p.z) &&
+            !unit_wont_fit_at(u, u.pending_position().x, u.pending_position().z)) {
             continue;
         }
         // On the surface as it drives; a submarine keeps its depth.

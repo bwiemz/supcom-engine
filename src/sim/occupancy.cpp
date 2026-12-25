@@ -112,6 +112,18 @@ void OccupancyGrid::fill(u8 caps, const OccupancyRect& r, bool occupied) {
     if ((grids & kWaterGrid) != 0) set(water_, r, occupied);
 }
 
+bool MoveArea::contains(f32 x, f32 z) const {
+    const auto x0 = static_cast<f32>(rect.x0);
+    const auto z0 = static_cast<f32>(rect.z0);
+    const auto x1 = static_cast<f32>(rect.x1);
+    const auto z1 = static_cast<f32>(rect.z1);
+    if (x0 > x || z0 > z) {
+        return false;
+    }
+    // The map's far edges are outside it, a playable area's are inside.
+    return whole_map ? !(x >= x1 || z >= z1) : !(x > x1 || z > z1);
+}
+
 u8 map_caps(const blueprints::Footprint& fp, const map::Terrain& terrain, i32 x0, i32 z0) {
     const map::Heightmap& hm = terrain.heightmap();
     const auto width = static_cast<i32>(hm.grid_width()); // vertices
@@ -194,6 +206,16 @@ u8 map_caps(const blueprints::Footprint& fp, const map::Terrain& terrain, i32 x0
     if (water - lowest > fp.max_water_depth) caps &= static_cast<u8>(~kLandSeabed);
     if (track_slope && (caps & kLandSeabed) != 0 && step > fp.max_slope) {
         caps &= static_cast<u8>(~kLandSeabed);
+    }
+    return caps;
+}
+
+u8 mobile_caps(const blueprints::Footprint& fp, const map::Terrain& terrain, i32 x0, i32 z0,
+               u8 caps) {
+    if (caps != 0 && std::max(fp.size_x, fp.size_z) == 1 &&
+        (terrain.is_blocking_cell(x0 + 1, z0) || terrain.is_blocking_cell(x0, z0 + 1) ||
+         terrain.is_blocking_cell(x0 + 1, z0 + 1))) {
+        return 0;
     }
     return caps;
 }

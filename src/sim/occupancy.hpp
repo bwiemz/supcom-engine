@@ -28,6 +28,16 @@ struct OccupancyRect {
     bool operator==(const OccupancyRect&) const = default;
 };
 
+/// Where an army's units may go: the playable area, or the whole map with UseWholeMap.
+struct MoveArea {
+    OccupancyRect rect;
+    bool whole_map = false;
+
+    bool operator==(const MoveArea&) const = default;
+    /// Moho's STIMap::IsWithin with no border.
+    bool contains(f32 x, f32 z) const;
+};
+
 /// Moho's SFootprint::ToCellPos: the cell a footprint centred at (wx, wz)
 /// has its corner in, lrint(world - size / 2).
 OccupancyRect footprint_rect(const blueprints::Footprint& fp, f32 wx, f32 wz);
@@ -109,6 +119,11 @@ private:
 /// is deeper than MaxWaterDepth, or the ground under it steps more than
 /// MaxSlope between neighbouring points.
 u8 map_caps(const blueprints::Footprint& fp, const map::Terrain& terrain, i32 x0, i32 z0);
+
+/// Moho's OCCUPY_MobileCheck from `caps`, map_caps() at the same cell: it finds blocking ground at
+/// every corner, a single cell's three other corners too.
+u8 mobile_caps(const blueprints::Footprint& fp, const map::Terrain& terrain, i32 x0, i32 z0,
+               u8 caps);
 
 /// Moho's OCCUPY_FootprintFits: the caps `fp` has at cell `x0, z0` with
 /// what stands there -- `caps` (map_caps when kAnyCaps) less LAND and
