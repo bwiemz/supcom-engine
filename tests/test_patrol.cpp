@@ -1821,6 +1821,7 @@ TEST_CASE("A plain attack's unit with no weapon that can hit its target gives it
     Unit* sub = w.tank(10.0f, 18.0f, 20.0f);
     sub->set_motion_type("RULEUMT_SurfacingSub");
     sub->set_layer("Sub");
+    sub->set_auto_surface_mode(true);
     Unit* surfaced = w.tank(10.0f, 22.0f, 20.0f);
     surfaced->set_motion_type("RULEUMT_SurfacingSub");
     surfaced->set_layer("Water");
