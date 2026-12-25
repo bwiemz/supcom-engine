@@ -3337,13 +3337,15 @@ private:
     /// it builds alongside any builder, and completes it if it gets there
     /// first.
     OrderStep order_repair_construction(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff,
-                                        Unit& target);
+                                        Unit& target, bool arrives);
+    /// `arrives`: the repair order's step that found its target in reach.
+    void aim_at_repair(const Unit& target, bool arrives, lua_State* L);
     /// The factory building `target`, or `target` itself.
     static const Unit* building_factory(const Unit& target, EntityRegistry& registry);
     static Unit* guard_repair_target(Unit& target, EntityRegistry& registry);
     /// Moho's CUnitRepairTask with isSilo.
-    OrderStep order_silo_assist(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff,
-                                Unit& silo);
+    OrderStep order_silo_assist(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff, Unit& silo,
+                                bool arrives);
     OrderStep order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff);
     /// A factory guarding a factory takes work from its queue (Moho's guard
     /// task for an immobile FACTORY, TryDispatchFactoryOrUpgradeFromGuardQueues).

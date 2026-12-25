@@ -2086,3 +2086,36 @@ TEST_CASE("A repair that goes on with a built unit's damage reads its health's s
     CHECK(eng->work_progress() == Catch::Approx(0.51f));
     CHECK(eng->work_progress() == w.site->health() / 100.0f);
 }
+
+TEST_CASE("A repairer without an arm hears OnPrepareArmToBuild once an order, however long it "
+          "waits to start",
+          "[build][assist][repair][prepare-arm]") {
+    const ArmWork work = GENERATE(kArmWorks[0], kArmWorks[1], kArmWorks[2]);
+    const bool arm = GENERATE(false, true);
+    CAPTURE(work.name, arm);
+    ArmScene s(work, false);
+    Unit* eng = arm ? s.eng : s.w.engineer("bare", 24.0f, true, false);
+    if (!arm) {
+        eng->set_army(0);
+        UnitCommand cmd = order(CommandType::Repair, *s.w.site, 5);
+        cmd.silo_assist = work.silo_assist;
+        eng->push_command(cmd, true);
+        s.eng->clear_commands();
+    }
+    eng->set_paused(true);
+    for (int t = 0; t < 25; ++t) {
+        s.w.sim.tick();
+    }
+    const std::string name = arm ? "eng" : "bare";
+    CHECK(s.w.log() == name + " arm");
+    eng->set_paused(false);
+    tick_until([&] { s.w.sim.tick(); }, "the work starts", 15,
+               [&] { return eng->has_unit_state("Repairing"); });
+    CHECK(s.w.log() == name + " start Repair");
+
+    UnitCommand again = order(CommandType::Repair, *s.w.site, 6);
+    again.silo_assist = work.silo_assist;
+    eng->push_command(again, true);
+    s.w.sim.tick();
+    CHECK(s.w.log() == name + " stop," + name + " arm," + name + " start Repair");
+}
