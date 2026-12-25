@@ -2,6 +2,8 @@
 
 #include "sim/collision.hpp"
 #include "sim/entity.hpp"
+#include "sim/pose.hpp"
+#include "sim/unit.hpp"
 
 #include <algorithm>
 #include <array>
@@ -32,6 +34,43 @@ u16 clamp_start(i32 v) {
 /// An extent from a clamped start (ClampCollisionCellExtentToU16).
 u16 clamp_extent(i32 v, u16 start) {
     return static_cast<u16>(std::clamp(v, 0, kMaxCell - static_cast<i32>(start)));
+}
+
+/// A box's bounds along one axis as Moho's AxisAlignedBoundsFromBox rounds them: from its
+/// centre and its three turned half-extents there, by way of its corners.
+void corner_bounds(f32 centre, f32 a, f32 b, f32 c, f32& lo, f32& hi) {
+    const f32 least = ((centre - std::abs(a)) - std::abs(b)) - std::abs(c);
+    const f32 greatest = ((centre + std::abs(a)) + std::abs(b)) + std::abs(c);
+    const f32 middle = 0.5f * (least + greatest);
+    const f32 half = 0.5f * (greatest - least);
+    lo = middle - half;
+    hi = middle + half;
+}
+
+/// Whether `e` is filed by its skirt; a unit no blueprint was read for has none.
+bool files_by_skirt(const Entity& e) {
+    if (!e.is_unit() || e.collision_shape().type != CollisionShapeType::BOX ||
+        e.cell_link().by_shape) {
+        return false;
+    }
+    const auto& u = static_cast<const Unit&>(e);
+    return u.skirt_size_x() > 0.0f && u.skirt_size_z() > 0.0f;
+}
+
+/// Moho's Unit::UpdateCollision: the bounds of `u`'s box, as wide and deep as its skirt (or
+/// its blueprint's size) in place of its own extents.
+void skirt_bounds_xz(const Unit& u, f32& min_x, f32& min_z, f32& max_x, f32& max_z) {
+    const CollisionShape& s = u.collision_shape();
+    const Vector3& p = u.position();
+    const Quaternion& q = u.orientation();
+    const f32 half_x = 0.5f * std::max(u.size_x(), std::abs(u.skirt_offset_x()) + u.skirt_size_x());
+    const f32 half_z = 0.5f * std::max(u.size_z(), std::abs(u.skirt_offset_z()) + u.skirt_size_z());
+    const Vector3 centre = mult_quad_vec(q, {s.cx, s.cy, s.cz});
+    const Vector3 ax = mult_quad_vec(q, {half_x, 0.0f, 0.0f});
+    const Vector3 ay = mult_quad_vec(q, {0.0f, s.sy, 0.0f});
+    const Vector3 az = mult_quad_vec(q, {0.0f, 0.0f, half_z});
+    corner_bounds(p.x + centre.x, ax.x, ay.x, az.x, min_x, max_x);
+    corner_bounds(p.z + centre.z, ax.z, ay.z, az.z, min_z, max_z);
 }
 
 bool same(const CellLink& l, const CollisionCells::Rect& r) {
@@ -183,7 +222,9 @@ std::optional<CollisionCells::Rect> CollisionCells::cells_of(const Entity& e, bo
     f32 max_z = 0.0f;
     Vector3 lo;
     Vector3 hi;
-    if (e.has_reliable_world_aabb_y() && e.cached_world_aabb(lo, hi)) {
+    if (files_by_skirt(e)) {
+        skirt_bounds_xz(static_cast<const Unit&>(e), min_x, min_z, max_x, max_z);
+    } else if (e.has_reliable_world_aabb_y() && e.cached_world_aabb(lo, hi)) {
         // The cached offsets give collision_bounds_xz()'s very values (same products, same
         // order; the half-extents' zero signs vanish under abs) for a shape and orientation
         // that are all finite, which a reliable cache is.
@@ -293,11 +334,12 @@ void CollisionCells::remove(Entity& e) {
     if (e.is_unit()) ++units_epoch_;
 }
 
-void CollisionCells::link(Entity& e) {
+void CollisionCells::link(Entity& e, bool shape_set) {
     if (!initialized()) {
         return;
     }
     CellLink& l = e.cell_link();
+    l.by_shape = shape_set;
     bool finite = true;
     const auto cells = cells_of(e, finite);
     if (!cells) {
@@ -332,12 +374,8 @@ void CollisionCells::link(Entity& e) {
 }
 
 void CollisionCells::unlink(Entity& e) {
-    CellLink& l = e.cell_link();
-    if (l.seq == 0) {
-        return;
-    }
     remove(e);
-    l = CellLink{};
+    e.cell_link() = CellLink{};
 }
 
 bool CollisionCells::for_each_in_rect_impl(const Rect& r, bool units, bool props, bool others,
@@ -424,10 +462,12 @@ void CollisionCells::restore(std::vector<Entity*> entities, u64 count) {
     for (Entity* e : entities) {
         CellLink& l = e->cell_link();
         const u64 seq = l.seq;
+        const bool by_shape = l.by_shape;
         l = CellLink{};
         if (seq == 0 || !initialized()) {
             continue;
         }
+        l.by_shape = by_shape;
         bool finite = true;
         const auto cells = cells_of(*e, finite);
         if (!cells) continue;

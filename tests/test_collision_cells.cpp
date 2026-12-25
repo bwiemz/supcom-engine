@@ -7,6 +7,7 @@
 #include "sim/collision_cells.hpp"
 #include "sim/entity_registry.hpp"
 #include "sim/manipulator.hpp"
+#include "sim/pose.hpp"
 #include "sim/prop.hpp"
 #include "sim/unit.hpp"
 
@@ -432,4 +433,190 @@ TEST_CASE("UnitCellView occupancy bitmap and units_epoch track cell changes", "[
     reg.unregister_entity(b);
     reg.collect_garbage();
     CHECK(count_bits() == 0);
+}
+
+namespace {
+
+struct Skirt {
+    f32 size_x = 0;
+    f32 size_z = 0;
+    f32 offset_x = 0;
+    f32 offset_z = 0;
+};
+
+Unit& add_skirted(EntityRegistry& reg, const Vector3& at, const CollisionShape& shape, f32 size,
+                  const Skirt& skirt, const Quaternion& turn = {}) {
+    auto u = std::make_unique<Unit>();
+    u->set_position(at);
+    u->set_orientation(turn);
+    u->set_size_xz(size, size);
+    u->set_skirt(skirt.size_x, skirt.size_z, skirt.offset_x, skirt.offset_z);
+    u->set_default_collision_shape(shape);
+    return static_cast<Unit&>(*reg.find(reg.register_entity(std::move(u))));
+}
+
+bool filed(const Entity& e, int x, int z, int w, int h) {
+    const auto& l = e.cell_link();
+    return l.x == x && l.z == z && l.w == w && l.h == h;
+}
+
+constexpr f32 kHalfRoot2 = 0.70710677f;
+const Quaternion kQuarterTurn{0, kHalfRoot2, 0, kHalfRoot2};
+
+/// Moho's AxisAlignedBoundsFromBox, corner by corner: Box3::ComputeVertices, then
+/// ContAlignedBox3's centre and half-diagonal.
+CollisionCells::Rect corner_rect(const Unit& u, f32 half_x, f32 half_z) {
+    const CollisionShape& s = u.collision_shape();
+    const Quaternion& q = u.orientation();
+    const Vector3 c = osc::sim::mult_quad_vec(q, {s.cx, s.cy, s.cz});
+    const f32 xx = q.x * 2.0f * q.x;
+    const f32 yy = q.y * 2.0f * q.y;
+    const f32 zz = q.z * 2.0f * q.z;
+    const f32 wx = q.w * 2.0f * q.x;
+    const f32 wy = q.w * 2.0f * q.y;
+    const f32 wz = q.w * 2.0f * q.z;
+    const f32 xy = q.y * 2.0f * q.x;
+    const f32 xz = q.z * 2.0f * q.x;
+    const f32 yz = q.z * 2.0f * q.y;
+    const f32 centre[2] = {u.position().x + c.x, u.position().z + c.z};
+    const f32 axes[2][3] = {{1.0f - (zz + yy), xy - wz, wy + xz},
+                            {xz - wy, yz + wx, 1.0f - (yy + xx)}};
+    const f32 extents[3] = {half_x, s.sy, half_z};
+    f32 lo[2];
+    f32 hi[2];
+    for (int lane = 0; lane < 2; ++lane) {
+        for (int corner = 0; corner < 8; ++corner) {
+            f32 v = centre[lane];
+            for (int axis = 0; axis < 3; ++axis) {
+                const f32 along = extents[axis] * axes[lane][axis];
+                v = ((corner >> axis) & 1) != 0 ? v + along : v - along;
+            }
+            lo[lane] = corner == 0 ? v : std::min(lo[lane], v);
+            hi[lane] = corner == 0 ? v : std::max(hi[lane], v);
+        }
+        const f32 middle = 0.5f * (lo[lane] + hi[lane]);
+        const f32 half = 0.5f * (hi[lane] - lo[lane]);
+        lo[lane] = middle - half;
+        hi[lane] = middle + half;
+    }
+    return CollisionCells::box_rect(lo[0], lo[1], hi[0], hi[1]);
+}
+
+} // namespace
+
+TEST_CASE("A unit is found by a rect its skirt reaches and its box doesn't, turned or not",
+          "[collision_cells][skirt]") {
+    EntityRegistry reg;
+    reg.init_spatial_grid(512, 512);
+    // Its box covers cell (25, 25). Half of |-2| + 8 is 5: x from 97 to 107, cells 24 to 26.
+    const Unit& plain = add_skirted(reg, {102, 0, 102}, box(2, 2), 4, {4, 4, 0, 0});
+    const Unit& unit = add_skirted(reg, {102, 0, 102}, box(2, 2), 4, {8, 4, -2, 0});
+    CHECK(filed(plain, 25, 25, 1, 1));
+    CHECK(filed(unit, 24, 25, 3, 1));
+    CHECK(gather(reg, 104, 100, 108, 104) == std::vector<EntityId>{unit.entity_id()});
+    CHECK(gather(reg, 96, 100, 100, 104) == std::vector<EntityId>{unit.entity_id()});
+    CHECK(gather(reg, 100, 104, 104, 108).empty());
+
+    // Its cached bounds stay its box's (UpdateAABox).
+    Vector3 lo;
+    Vector3 hi;
+    REQUIRE(unit.cached_world_aabb(lo, hi));
+    CHECK(lo.x == 100.0f);
+    CHECK(hi.x == 104.0f);
+
+    const Unit& made_turned =
+        add_skirted(reg, {202, 0, 202}, box(2, 2), 4, {8, 4, -2, 0}, kQuarterTurn);
+    CHECK(filed(made_turned, 50, 49, 1, 3));
+    reg.find(unit.entity_id())->set_orientation(kQuarterTurn);
+    reg.advance_coords();
+    CHECK(filed(unit, 25, 24, 1, 3));
+    CHECK(gather(reg, 104, 100, 108, 104).empty());
+    CHECK(gather(reg, 100, 104, 104, 108) == std::vector<EntityId>{unit.entity_id()});
+
+    CHECK(filed(add_skirted(reg, {302, 0, 302}, box(2, 2), 12, {4, 4, 0, 0}), 74, 74, 3, 3));
+}
+
+TEST_CASE("A unit's box past its skirt is filed by the skirt once it moves or turns",
+          "[collision_cells][skirt]") {
+    EntityRegistry reg;
+    reg.init_spatial_grid(512, 512);
+    // A box 12 wide round a blueprint 4 wide: x from 96 to 108, filed as if from 100 to 104.
+    Unit& unit = add_skirted(reg, {102, 0, 102}, box(6, 2), 4, {4, 4, 0, 0});
+    CHECK(filed(unit, 25, 25, 1, 1));
+    CHECK(gather(reg, 104, 100, 108, 104).empty());
+    unit.set_orientation(kQuarterTurn);
+    reg.advance_coords();
+    CHECK(filed(unit, 25, 25, 1, 1));
+    CHECK(gather(reg, 100, 104, 104, 108).empty());
+
+    unit.set_collision_shape(box(6, 2));
+    CHECK(filed(unit, 25, 24, 1, 3));
+    CHECK(gather(reg, 100, 104, 104, 108) == std::vector<EntityId>{unit.entity_id()});
+    unit.set_position({102, 1, 102});
+    reg.advance_coords();
+    CHECK(filed(unit, 25, 25, 1, 1));
+    CHECK(gather(reg, 100, 104, 104, 108).empty());
+}
+
+TEST_CASE("A sphere unit and a prop are filed by their shapes, whatever the skirt",
+          "[collision_cells][skirt]") {
+    EntityRegistry reg;
+    reg.init_spatial_grid(512, 512);
+    Unit& ball = add_skirted(reg, {102, 0, 102}, sphere(1.5f), 4, {12, 12, -4, -4});
+    CHECK(filed(ball, 25, 25, 1, 1));
+    ball.set_orientation(kQuarterTurn);
+    reg.advance_coords();
+    CHECK(filed(ball, 25, 25, 1, 1));
+    const EntityId prop = add_prop(reg, {202, 0, 202}, box(2, 2));
+    CHECK(filed(*reg.find(prop), 50, 50, 1, 1));
+    CHECK(
+        filed(add_skirted(reg, {102, 0, 102}, box(1.5f, 1.5f), 4, {12, 12, -4, -4}), 23, 23, 5, 5));
+    CHECK(filed(add_skirted(reg, {202, 0, 202}, box(2, 2), 4, {12, 12, -4, -4}), 48, 48, 5, 5));
+}
+
+TEST_CASE("A unit turned any way is filed where Moho's corners of its widened box reach",
+          "[collision_cells][skirt]") {
+    EntityRegistry reg;
+    reg.init_spatial_grid(512, 512);
+    osc::u32 word = 7;
+    const auto pick = [&word](f32 lo, f32 hi) {
+        word = word * 1664525u + 1013904223u;
+        return lo + (hi - lo) * static_cast<f32>((word >> 8) % 10000) / 10000.0f;
+    };
+    CollisionShape shape = box(1.25f, 0.75f);
+    shape.sy = 1.5f;
+    shape.cx = 0.5f;
+    shape.cy = 1.5f;
+    shape.cz = -0.25f;
+    for (int i = 0; i < 2000; ++i) {
+        // Heading by eighths of a turn on whole places too, where an edge lies on a cell's.
+        const bool square = i % 2 == 0;
+        const f32 heading = square ? static_cast<f32>(i % 16) * 0.7853982f : pick(-3.0f, 3.0f);
+        const Quaternion turn =
+            square ? osc::sim::euler_to_quat(heading, 0.0f, 0.0f)
+                   : osc::sim::euler_to_quat(heading, pick(-1.0f, 1.0f), pick(-1.0f, 1.0f));
+        const Vector3 at{square ? static_cast<f32>(20 + i % 90) : pick(20, 480), 0,
+                         square ? static_cast<f32>(20 + i % 70) : pick(20, 480)};
+        const Unit& u = add_skirted(reg, at, shape, 3, {8, 5, -2, -1}, turn);
+        const CollisionCells::Rect want = corner_rect(u, 5.0f, 3.0f);
+        INFO("at " << at.x << ", " << at.z << " heading " << heading);
+        REQUIRE(filed(u, want.x, want.z, want.w, want.h));
+    }
+}
+
+TEST_CASE("A load files a unit as it was filed: by its skirt, or by the shape it was given",
+          "[collision_cells][skirt]") {
+    EntityRegistry reg;
+    reg.init_spatial_grid(512, 512);
+    Unit& moved = add_skirted(reg, {102, 0, 102}, box(2, 2), 4, {8, 4, -2, 0});
+    Unit& reshaped = add_skirted(reg, {102, 0, 102}, box(2, 2), 4, {8, 4, -2, 0});
+    reshaped.revert_collision_shape();
+    REQUIRE(filed(moved, 24, 25, 3, 1));
+    REQUIRE(filed(reshaped, 25, 25, 1, 1));
+    auto& cells = reg.collision_cells();
+    const auto count = cells.link_count();
+    cells.clear();
+    cells.restore({&moved, &reshaped}, count);
+    CHECK(filed(moved, 24, 25, 3, 1));
+    CHECK(filed(reshaped, 25, 25, 1, 1));
 }

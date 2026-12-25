@@ -405,8 +405,9 @@ public:
     /// shape that could reach the rectangle [x0, x1] x [z0, z1].
     void props_touching(f32 x0, f32 z0, f32 x1, f32 z1, std::vector<Entity*>& out) const;
 
-    /// Called by Entity::set_collision_shape.
-    void notify_collision_shape_changed(Entity& entity);
+    /// Called by Entity::set_collision_shape, and as an entity is made: Moho places a unit
+    /// once it has its shape, so its collision cells are those of a move.
+    void notify_collision_shape_changed(Entity& entity, bool made = false);
 
     static void prefetch_unit_state(const Entity* unit) noexcept;
 
