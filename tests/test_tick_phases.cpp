@@ -20,6 +20,7 @@
 #include "sim/bone_data.hpp"
 #include "sim/lua_bytes.hpp"
 #include "sim/lua_profile.hpp"
+#include "sim/manipulator.hpp"
 #include "sim/projectile.hpp"
 #include "sim/prop.hpp"
 #include "sim/replay.hpp"
@@ -29,6 +30,7 @@
 #include "sim/sim_callback_queue.hpp"
 #include "sim/sim_snapshot.hpp"
 #include "sim/sim_state.hpp"
+#include "sim/state_io.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
 #include "sim/weapon.hpp"
@@ -3849,4 +3851,554 @@ TEST_CASE("A weapon takes the blip with another weapon's target, and passing ove
     CHECK(gun.aim_spot_target == nearest);
     tick_until([&] { w.sim.tick(); }, "the gun takes the blip again", 10,
                [&] { return gun.target_blip == blip_id; });
+}
+
+namespace {
+
+/// A launcher with a missile weapon of band 10 to 30, whose script sets Busy as it fires, as
+/// retail's does. `heard`: what it and its weapon hear, each after the ticks since the order.
+struct Launches : Phases {
+    Unit& launcher;
+    Weapon& gun;
+    bool nuke;
+    osc::u32 ordered = 0;
+
+    Launches(bool mobile, bool nuke_)
+        : launcher(make("launcher", mobile ? "tank" : "block", 1, 100.0f, 100.0f)),
+          gun(add_gun(nuke_)), nuke(nuke_) {
+        if (mobile) {
+            launcher.set_max_speed(5.0f);
+            Unit::Drive drive;
+            drive.max_accel = 50.0f;
+            launcher.set_drive(drive);
+        }
+        launcher.add_command_cap("RULEUCC_Nuke");
+        launcher.add_command_cap("RULEUCC_Tactical");
+        launcher.add_command_cap("RULEUCC_Move");
+    }
+
+    Weapon& add_gun(bool nuke_, bool counted = true) {
+        REQUIRE(run("__blueprints['/missile'] = {Economy = {BuildTime = 1000000,"
+                    " BuildCostEnergy = 1, BuildCostMass = 1}}"
+                    " heard = '' ordered = 0"
+                    " function hear(what) heard = heard .. (GetGameTick() - ordered) .. ':' .. what"
+                    "   .. ' ' end"
+                    " function Plain:OnNukeLaunched() hear('nuke') end"
+                    " function Plain:OnFailedToBuild() end"
+                    " gun = {OnGotTarget = function() hear('got') end,"
+                    "   OnLostTarget = function() hear('lost') end,"
+                    "   OnHaltFire = function() hear('halt') end,"
+                    "   CanWeaponFire = function() hear('ask') return true end,"
+                    "   OnFire = function() hear('fire') launcher:SetBusy(true) end}"));
+        auto w = std::make_unique<Weapon>();
+        w->target_priorities = {osc::sim::parse_category_list("ALLUNITS")};
+        w->min_range = 10.0f;
+        w->max_range = 30.0f;
+        w->manual_fire = true;
+        w->counted_projectile = counted;
+        w->nuke_weapon = nuke_;
+        w->max_projectile_storage = 5;
+        w->projectile_bp_id = "/missile";
+        w->fire_clock = 1000000;
+        lua_State* L = state.raw();
+        lua_getglobal(L, "gun");
+        w->lua_table_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+        w->script_class = true;
+        launcher.add_weapon(std::move(w));
+        return *launcher.weapons().back();
+    }
+
+    void give(bool nukes) {
+        nukes ? launcher.give_nuke_silo_ammo(1) : launcher.give_tactical_silo_ammo(1);
+    }
+
+    void launch(f32 x, osc::sim::EntityId target = {}, osc::sim::EntityId blip = {}) {
+        UnitCommand cmd;
+        cmd.type = nuke ? CommandType::Nuke : CommandType::Tactical;
+        cmd.target_pos = {x, 10.0f, 100.0f};
+        cmd.target_id = target;
+        cmd.blip = blip;
+        sim.route_command({launcher.entity_id()}, cmd, true);
+        ordered = sim.tick_count() + 1;
+        REQUIRE(run("heard = '' ordered = " + std::to_string(ordered)));
+    }
+
+    /// Up to `tick` ticks after the order's first.
+    void to(osc::u32 tick) {
+        while (sim.tick_count() < ordered + tick) {
+            sim.tick();
+        }
+    }
+
+    bool holds() const { return !launcher.command_queue().empty(); }
+
+    void blips() {
+        sim.set_fog_of_war("explored");
+        REQUIRE(run("BlipClass = setmetatable({}, {__index = moho.blip_methods})"
+                    " BlipClass.__index = BlipClass"
+                    " function import(path) return {Blip = BlipClass} end"));
+        brain("B0", 0);
+        brain("B1", 1);
+    }
+
+    /// A radar of the launcher's army over its band.
+    Unit& radar() {
+        blips();
+        Unit& eye = make("eye", "tank", 1, 100.0f, 130.0f);
+        eye.add_intel("Radar", 80.0f);
+        eye.set_intel_radius("Radar", 80.0f);
+        eye.enable_intel("Radar");
+        return eye;
+    }
+};
+
+} // namespace
+
+TEST_CASE("A launch in its weapon's band with a missile fires in the order's first tick, whatever "
+          "its aim and fire clock, and ends by its unit's Busy",
+          "[tick-phases][launch]") {
+    const bool mobile = GENERATE(false, true);
+    const bool nuke = GENERATE(false, true);
+    CAPTURE(mobile, nuke);
+    Launches w(mobile, nuke);
+    auto aim = std::make_unique<osc::sim::AimManipulator>();
+    aim->set_weapon(w.gun.weapon_index, "");
+    w.launcher.add_manipulator(std::move(aim));
+    w.give(nuke);
+    const std::string shot = nuke ? "0:nuke 0:got 0:fire " : "0:got 0:fire ";
+    w.launch(120.0f);
+    w.to(0);
+    CHECK(w.text("heard") == shot);
+    CHECK(w.gun.shots_at_target == 1);
+    // Processing at 2, Complete at 4 and 6
+    w.to(4);
+    CHECK(w.holds());
+    REQUIRE(w.run("launcher:SetBusy(false)"));
+    w.to(5);
+    CHECK(w.holds());
+    w.to(6);
+    CHECK_FALSE(w.holds());
+    w.to(40);
+    CHECK(w.text("heard") == shot);
+    CHECK(w.gun.has_ground_target);
+}
+
+TEST_CASE("A launch whose weapon's script leaves its unit free holds until it is Busy, then free",
+          "[tick-phases][launch]") {
+    Launches w(false, false);
+    REQUIRE(w.run("gun.OnFire = function() hear('fire') end"));
+    w.give(false);
+    w.launch(120.0f);
+    w.to(19);
+    CHECK(w.holds());
+    CHECK(w.text("heard") == "0:got 0:fire ");
+    w.launcher.set_busy(true);
+    w.to(20);
+    w.launcher.set_busy(false);
+    w.to(21);
+    CHECK(w.holds());
+    w.to(22);
+    CHECK_FALSE(w.holds());
+}
+
+TEST_CASE("A launch out of its weapon's band ends for an immobile unit, and moves a mobile one",
+          "[tick-phases][launch]") {
+    const bool mobile = GENERATE(false, true);
+    const bool held = GENERATE(false, true);
+    const f32 x = GENERATE(105.0f, 140.0f);
+    CAPTURE(mobile, held, x);
+    Launches w(mobile, false);
+    w.give(false);
+    // Moho asks whether it has a motion at all (Unit::IsMobile), not SetImmobile's flag
+    w.launcher.set_immobile(held);
+    w.launch(x);
+    w.to(0);
+    CHECK(w.text("heard").empty());
+    CHECK(w.holds() == mobile);
+    if (!mobile) {
+        return;
+    }
+    REQUIRE(w.launcher.navigator().busy());
+    // Too close: 1.1 x 10 from the target, through the unit
+    CHECK(w.launcher.navigator().goal().x == Catch::Approx(x < 110.0f ? 94.0f : 140.0f));
+    CHECK(w.launcher.navigator().goal().z == Catch::Approx(100.0f));
+    w.launcher.set_immobile(false);
+    tick_until([&] { w.sim.tick(); }, "it fires", 200, [&] { return !w.text("heard").empty(); });
+    const f32 dist = std::abs(w.launcher.position().x - x);
+    CHECK(dist >= 10.0f);
+    CHECK(dist <= 30.0f);
+}
+
+TEST_CASE("A launch walking to its target keeps the goal it set until its navigator is idle",
+          "[tick-phases][launch]") {
+    Launches w(true, false);
+    Unit& rival = w.make("rival", "tank", 2, 160.0f, 100.0f);
+    w.give(false);
+    w.launch(160.0f, rival.entity_id());
+    w.to(0);
+    const osc::sim::Vector3 goal = w.launcher.navigator().goal();
+    REQUIRE(goal.x == Catch::Approx(160.0f).margin(2.0));
+    REQUIRE(w.run("Warp(rival, {160, 10, 140})"));
+    w.to(5);
+    REQUIRE(w.launcher.navigator().busy());
+    CHECK(w.launcher.navigator().goal().x == goal.x);
+    CHECK(w.launcher.navigator().goal().z == goal.z);
+}
+
+TEST_CASE("A launch at a target gone from the sim is in the band, and fires",
+          "[tick-phases][launch]") {
+    Launches w(false, false);
+    Unit& rival = w.make("rival", "tank", 2, 140.0f, 100.0f);
+    w.give(false);
+    w.launch(140.0f, rival.entity_id());
+    REQUIRE(w.run("EM.Destroy(rival)"));
+    w.to(0);
+    CHECK(w.text("heard") == "0:got 0:fire ");
+    CHECK_FALSE(w.gun.target_entity_id);
+    CHECK_FALSE(w.gun.last_order_point);
+}
+
+TEST_CASE("A launch at a blip goes by the blip: a unit's at its unit, a jammer's fake where it "
+          "is, and one whose unit is gone at its place, its blueprint's lift counted twice",
+          "[tick-phases][launch][blip]") {
+    const std::string at = GENERATE("unit", "fake", "unit gone");
+    CAPTURE(at);
+    Launches w(false, false);
+    w.gun.max_range = 60.0f;
+    w.radar();
+    REQUIRE(w.run("Plain.OnKilled = function(self) EM.Destroy(self) end"
+                  " local b = __blueprints['block'] b.SizeY = 0.8 b.CollisionOffsetX = 0.25"
+                  " b.CollisionOffsetY = -0.25 b.CollisionOffsetZ = 0.5"));
+    Unit& block = w.make("site", "block", 2, 120.0f, 100.0f);
+    const osc::sim::EntityId site = block.entity_id();
+    Unit& jammer = w.make("jammer", "tank", 2, 125.0f, 115.0f);
+    jammer.set_jammer(2, 5.0f, 10.0f);
+    jammer.add_intel("Jammer", 0.0f);
+    jammer.enable_intel("Jammer");
+    tick_until([&] { w.sim.tick(); }, "army 1 holds the blips", 20,
+               [&] { return w.sim.held_fakes(0).size() == 2 && w.sim.blip_of(block, 0); });
+    osc::sim::EntityId blip_id =
+        at == "fake" ? w.sim.held_fakes(0).front().blip : w.sim.blip_of(block, 0)->id;
+    if (at == "unit gone") {
+        REQUIRE(w.run("Warp(eye, {200, 10, 200})"));
+        for (int t = 0; t < 4; ++t) {
+            w.sim.tick();
+        }
+        REQUIRE(w.run("site:Kill()"));
+        tick_until([&] { w.sim.tick(); }, "the site is gone", 10,
+                   [&] {
+                       const osc::sim::Entity* e = w.sim.entity_registry().find(site);
+                       return !e || e->destroyed();
+                   });
+    }
+    const osc::sim::ReconBlip* blip = w.sim.find_blip(blip_id);
+    REQUIRE(blip);
+    osc::sim::Vector3 aim = blip->position;
+    if (at == "fake") {
+        const osc::sim::Vector3 tp = jammer.target_point(-1);
+        aim = {tp.x + blip->jam_offset.x, tp.y + blip->jam_offset.y, tp.z + blip->jam_offset.z};
+    } else if (at == "unit gone") {
+        const f32 lift = -0.25f + 0.8f * 0.5f;
+        aim = {aim.x + 0.25f, aim.y + lift + lift, aim.z + 0.5f};
+    }
+    w.give(false);
+    UnitCommand cmd = order(CommandType::Tactical, blip_id);
+    cmd.target_pos = blip->position;
+    w.sim.schedule_command(0, {w.launcher.entity_id()}, cmd, true);
+    tick_until([&] { w.sim.tick(); }, "it fires", 5,
+               [&] { return w.text("heard").find("fire") != std::string::npos; });
+    if (at == "unit") {
+        CHECK(w.gun.target_entity_id == site);
+        CHECK(w.gun.target_blip == blip_id);
+        return;
+    }
+    REQUIRE(w.gun.has_ground_target);
+    CHECK(w.gun.ground_target.x == aim.x);
+    CHECK(w.gun.ground_target.y == aim.y);
+    CHECK(w.gun.ground_target.z == aim.z);
+}
+
+TEST_CASE("A launch without a missile asks its silo for one unless the silo's front build is of "
+          "its kind or that kind is full, and fires with none when it is full",
+          "[tick-phases][launch]") {
+    const std::string silo =
+        GENERATE("empty", "building it", "building the other", "it queued behind the other",
+                 "full behind the other", "no storage");
+    const bool nuke = GENERATE(false, true);
+    CAPTURE(silo, nuke);
+    Launches w(false, nuke);
+    w.add_gun(!nuke);
+    int asked = 1;
+    if (silo == "building it") {
+        w.launcher.order_silo_build(nuke);
+    } else if (silo == "building the other") {
+        w.launcher.order_silo_build(!nuke);
+    } else if (silo == "it queued behind the other") {
+        w.launcher.order_silo_build(!nuke);
+        w.launcher.order_silo_build(nuke);
+        asked = 2;
+    } else if (silo == "full behind the other") {
+        w.gun.max_projectile_storage = 1;
+        w.launcher.order_silo_build(!nuke);
+        w.launcher.order_silo_build(nuke);
+    } else if (silo == "no storage") {
+        w.gun.max_projectile_storage = 0;
+        asked = 0;
+    }
+    w.launch(120.0f);
+    w.to(0);
+    CHECK(w.launcher.silo_build_count(nuke) == asked);
+    CHECK(w.holds());
+    const bool fires = silo == "full behind the other" || silo == "no storage";
+    CHECK((w.text("heard").find("fire") != std::string::npos) == fires);
+    w.to(30);
+    CHECK(w.launcher.silo_build_count(nuke) == asked);
+    CHECK((w.text("heard").find("fire") != std::string::npos) == fires);
+}
+
+TEST_CASE("A launch waiting for its missile looks every 9 ticks, neither follows its target nor "
+          "gives up, and fires 9 ticks after it sees one",
+          "[tick-phases][launch]") {
+    const bool mobile = GENERATE(false, true);
+    const bool nuke = GENERATE(false, true);
+    CAPTURE(mobile, nuke);
+    Launches w(mobile, nuke);
+    Unit& rival = w.make("rival", "tank", 2, 120.0f, 100.0f);
+    w.launch(120.0f, rival.entity_id());
+    w.to(1);
+    w.give(nuke);
+    REQUIRE(w.run("Warp(rival, {170, 10, 100})"));
+    w.to(18);
+    CHECK(w.holds());
+    CHECK(w.text("heard").empty());
+    CHECK_FALSE(w.launcher.navigator().busy());
+    CHECK(w.launcher.position().x == 100.0f);
+    w.to(19);
+    CHECK(w.text("heard") == (nuke ? "19:nuke 19:got 19:fire " : "19:got 19:fire "));
+    CHECK(w.gun.target_entity_id == rival.entity_id());
+}
+
+TEST_CASE("A launch queued behind another makes its own task as that one ends, and fires",
+          "[tick-phases][launch]") {
+    Launches w(false, false);
+    w.give(false);
+    w.give(false);
+    w.launch(120.0f);
+    UnitCommand next;
+    next.type = CommandType::Tactical;
+    next.target_pos = {125.0f, 10.0f, 100.0f};
+    w.sim.route_command({w.launcher.entity_id()}, next, false);
+    w.to(4);
+    REQUIRE(w.run("launcher:SetBusy(false)"));
+    w.to(6);
+    CHECK(w.text("heard") == "0:got 0:fire 6:fire ");
+    CHECK(w.gun.ground_target.x == 125.0f);
+    CHECK(w.launcher.command_queue().size() == 1);
+}
+
+TEST_CASE("A launch holds its shot while its unit is Busy, looking every 2 ticks",
+          "[tick-phases][launch]") {
+    Launches w(false, true);
+    w.give(true);
+    w.launcher.set_busy(true);
+    w.launch(120.0f);
+    w.to(2);
+    w.launcher.set_busy(false);
+    w.to(3);
+    CHECK(w.text("heard").empty());
+    w.to(4);
+    CHECK(w.text("heard") == "4:nuke 4:got 4:fire ");
+}
+
+TEST_CASE("A launch by a stunned unit hands its weapon the target but doesn't fire",
+          "[tick-phases][launch]") {
+    Launches w(false, false);
+    w.give(false);
+    w.gun.fire_clock = 0;
+    w.launcher.set_stunned(1.0);
+    w.launch(120.0f);
+    w.to(20);
+    CHECK(w.text("heard") == "0:got ");
+    CHECK(w.gun.shots_at_target == 0);
+    CHECK(w.holds());
+}
+
+TEST_CASE("A launch takes the first ManualFire weapon of its kind, counted or not, and ends if "
+          "that one is off",
+          "[tick-phases][launch]") {
+    const bool off = GENERATE(false, true);
+    CAPTURE(off);
+    Launches w(false, false);
+    w.gun.counted_projectile = false;
+    w.gun.enabled = !off;
+    const Weapon& second = w.add_gun(false);
+    w.launch(120.0f);
+    w.to(0);
+    CHECK(w.holds() == !off);
+    CHECK(w.text("heard") == (off ? "" : "0:got 0:fire "));
+    CHECK_FALSE(second.has_target());
+    CHECK(w.launcher.silo_build_count(false) == 0);
+}
+
+TEST_CASE("A launch whose weapon is switched off while it waits ends when it next looks",
+          "[tick-phases][launch]") {
+    Launches w(false, false);
+    w.launch(120.0f);
+    w.to(1);
+    w.gun.enabled = false;
+    w.to(9);
+    CHECK(w.holds());
+    w.to(10);
+    CHECK_FALSE(w.holds());
+    CHECK(w.text("heard").empty());
+}
+
+TEST_CASE("A launch whose weapon is switched off as it walks ends, and its unit walks on to the "
+          "goal the launch set",
+          "[tick-phases][launch]") {
+    Launches w(true, false);
+    w.give(false);
+    w.launch(160.0f);
+    w.to(2);
+    REQUIRE(w.launcher.navigator().busy());
+    const osc::sim::Vector3 goal = w.launcher.navigator().goal();
+    w.gun.enabled = false;
+    w.to(3);
+    CHECK_FALSE(w.holds());
+    CHECK(w.launcher.navigator().busy());
+    CHECK(w.launcher.navigator().goal().x == goal.x);
+    CHECK(w.launcher.navigator().goal().z == goal.z);
+    const f32 x = w.launcher.position().x;
+    w.to(20);
+    CHECK(w.launcher.navigator().busy());
+    CHECK(w.launcher.position().x > x + 2.0f);
+}
+
+TEST_CASE("A launch taken away clears its unit's Busy; its weapon keeps its target unless the "
+          "attacker is stopped",
+          "[tick-phases][launch]") {
+    const std::string by = GENERATE("a move", "IssueClearCommands", "no launch");
+    CAPTURE(by);
+    Launches w(true, false);
+    w.give(false);
+    if (by == "no launch") {
+        w.launcher.set_busy(true);
+    } else {
+        w.launch(120.0f);
+        w.to(1);
+    }
+    REQUIRE(w.launcher.busy());
+    if (by == "a move") {
+        UnitCommand move;
+        move.type = CommandType::Move;
+        move.target_pos = {100.0f, 10.0f, 100.0f};
+        w.sim.route_command({w.launcher.entity_id()}, move, true);
+    } else {
+        REQUIRE(w.run("IssueClearCommands({launcher})"));
+    }
+    w.sim.tick();
+    CHECK(w.launcher.busy() == (by == "no launch"));
+    CHECK(w.gun.has_target() == (by == "a move"));
+    CHECK(w.text("heard") == (by == "a move"      ? "0:got 0:fire "
+                              : by == "no launch" ? ""
+                                                  : "0:got 0:fire 1:lost "));
+}
+
+TEST_CASE("A launch moved once its task is made keeps the target it was made with",
+          "[tick-phases][launch]") {
+    Launches w(false, false);
+    w.launch(120.0f);
+    w.to(1);
+    osc::sim::SimCallbackEntry cb;
+    cb.func_name = osc::sim::kSetCommandTargetCallback;
+    cb.args["Command"] = static_cast<double>(w.launcher.command_queue().front().command_id);
+    cb.args["X"] = 80.0;
+    cb.args["Y"] = 10.0;
+    cb.args["Z"] = 100.0;
+    cb.unit_ids = {w.launcher.entity_id()};
+    w.sim.submit_callback(cb);
+    w.give(false);
+    w.to(19);
+    REQUIRE(w.launcher.command_queue().front().target_pos.x == 80.0f);
+    CHECK(w.text("heard") == "19:got 19:fire ");
+    CHECK(w.gun.ground_target.x == 120.0f);
+}
+
+TEST_CASE("A launch whose scripts take its unit or its order away stops there",
+          "[tick-phases][launch]") {
+    const std::string hook = GENERATE("OnNukeLaunched", "OnGotTarget", "OnFire");
+    const std::string act =
+        GENERATE("EM.Destroy(launcher)", "launcher:Kill()", "IssueClearCommands({launcher})");
+    CAPTURE(hook, act);
+    Launches w(false, true);
+    REQUIRE(w.run((hook == "OnNukeLaunched" ? "Plain." : "gun.") + hook +
+                  " = function() hear('taken') " + act + " end"));
+    w.give(true);
+    w.launch(120.0f);
+    const auto id = w.launcher.entity_id();
+    w.to(0);
+    w.sim.tick();
+    w.sim.tick();
+    const std::string heard = w.text("heard");
+    const std::string until = hook == "OnNukeLaunched" ? "0:taken "
+                              : hook == "OnGotTarget"  ? "0:nuke 0:taken "
+                                                       : "0:nuke 0:got 0:taken ";
+    CHECK(heard.substr(0, until.size()) == until);
+    if (hook == "OnNukeLaunched") {
+        CHECK(heard.find("fire") == std::string::npos);
+    }
+    const auto* left = static_cast<const Unit*>(w.sim.entity_registry().find(id));
+    CHECK((!left || left->destroyed() || left->command_queue().empty()));
+}
+
+TEST_CASE("A launch waiting for its missile goes on after a save, at a jammer's fake too",
+          "[tick-phases][launch][save]") {
+    const bool fake = GENERATE(false, true);
+    CAPTURE(fake);
+    Launches w(false, false);
+    if (fake) {
+        w.gun.max_range = 60.0f;
+        w.radar();
+        Unit& jammer = w.make("jammer", "tank", 2, 125.0f, 115.0f);
+        jammer.set_jammer(1, 5.0f, 10.0f);
+        jammer.add_intel("Jammer", 0.0f);
+        jammer.enable_intel("Jammer");
+        tick_until([&] { w.sim.tick(); }, "army 1 holds the fake", 20,
+                   [&] { return w.sim.held_fakes(0).size() == 1; });
+        const osc::sim::EntityId blip = w.sim.held_fakes(0).front().blip;
+        w.launch(120.0f, blip, blip);
+    } else {
+        w.launch(120.0f);
+    }
+    w.to(5);
+    const auto bytes = osc::sim::save_sim_state(w.sim);
+    Launches back(false, false);
+    if (fake) {
+        back.blips();
+    }
+    const std::string error = osc::sim::load_sim_state(back.sim, bytes);
+    INFO(error);
+    REQUIRE(error.empty());
+    auto* u = static_cast<Unit*>(back.sim.entity_registry().find(w.launcher.entity_id()));
+    REQUIRE(u);
+    Weapon& gun = *u->weapons().front();
+    gun.lua_table_ref = -1;
+    gun.script_class = false;
+    u->give_tactical_silo_ammo(1);
+    const auto at = [&](osc::u32 tick) {
+        while (back.sim.tick_count() < w.ordered + tick) {
+            back.sim.tick();
+        }
+    };
+    at(18);
+    CHECK(gun.shots_at_target == 0);
+    at(19);
+    CHECK(gun.shots_at_target == 1);
+    CHECK(gun.has_ground_target);
+    if (fake) {
+        const osc::sim::ReconBlip* blip = back.sim.find_blip(back.sim.held_fakes(0).front().blip);
+        REQUIRE(blip);
+        CHECK(gun.ground_target.x == blip->position.x);
+        CHECK(gun.ground_target.z == blip->position.z);
+    }
 }

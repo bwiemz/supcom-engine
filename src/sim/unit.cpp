@@ -1336,6 +1336,19 @@ bool Unit::end_gone_attack(lua_State* L) {
     return !order_step_ended();
 }
 
+void Unit::end_gone_fire_at() {
+    if (!fire_at_order_) {
+        return;
+    }
+    const UnitCommand* head = command_queue_.empty() ? nullptr : &command_queue_.front();
+    if (head && head->begun && head->command_id == *fire_at_order_ &&
+        (head->type == CommandType::Nuke || head->type == CommandType::Tactical)) {
+        return;
+    }
+    fire_at_order_.reset();
+    set_busy(false);
+}
+
 bool Unit::end_gone_loading(SimContext& ctx) {
     if (pickup_phase_ == PickupPhase::None && beam_up_ticks_ <= 0 && !holds_call_states()) {
         return true;
@@ -1378,7 +1391,7 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
         (u64{1} << static_cast<u8>(UnitState::LandingOnPlatform)) |
         (u64{1} << static_cast<u8>(UnitState::Refueling)) |
         (u64{1} << static_cast<u8>(UnitState::Repairing));
-    if (!attack_task_ && !teleporting_ && !overcharge_armed_ &&
+    if (!attack_task_ && !fire_at_order_ && !teleporting_ && !overcharge_armed_ &&
         (unit_state_bits_ & kGoneTaskStateMask) == 0 && sacrifice_order_ == 0 &&
         !has_script_task() && retrieve_phase_ == RetrievePhase::None &&
         (!air_flight_ || air_flight_->landing.phase == LandPhase::None) && !factory_assist_build_ &&
@@ -1388,6 +1401,7 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
         !silo_assist_id_) {
         return true;
     }
+    end_gone_fire_at();
     // An attack order taken away (cleared, replaced, removed): its task's end.
     if (!end_gone_attack(ctx.L)) {
         return false;
@@ -1643,7 +1657,7 @@ void Unit::tick_commands(f64 dt, SimContext& ctx) {
                               structure_cold_->assist_pending_bp.empty())) &&
         (!air_flight_ || (!air_flight_->air_combat.flying && air_flight_->air_combat.state == 0 &&
                           air_flight_->landing.phase == LandPhase::None)) &&
-        !attack_task_ && !teleporting_ && !overcharge_armed_ &&
+        !attack_task_ && !fire_at_order_ && !teleporting_ && !overcharge_armed_ &&
         (unit_state_bits_ & kIdleGoneStateMask) == 0 && sacrifice_order_ == 0 &&
         !has_script_task() && retrieve_phase_ == RetrievePhase::None && !factory_assist_build_ &&
         !build_target_id_ && !awaits_rebuild() && !repair_target_id_ && !repair_inherits_work() &&
@@ -7564,13 +7578,11 @@ void Unit::settle_interrupted_orders(lua_State* L) {
     }
 }
 
-Weapon* Unit::launch_weapon(bool nuke) const {
-    for (const auto& w : weapons_) {
-        if (w->enabled && w->manual_fire && w->counted_projectile && !w->overcharge &&
-            w->nuke_weapon == nuke)
-            return w.get();
-    }
-    return nullptr;
+i32 Unit::launch_weapon(bool nuke) const {
+    const auto it = std::find_if(weapons_.begin(), weapons_.end(), [nuke](const auto& w) {
+        return w->manual_fire && !w->overcharge && w->nuke_weapon == nuke;
+    });
+    return it == weapons_.end() ? -1 : static_cast<i32>(it - weapons_.begin());
 }
 
 const UnitCommand* Unit::launch_order_for(const Weapon& w) const {
@@ -7580,8 +7592,7 @@ const UnitCommand* Unit::launch_order_for(const Weapon& w) const {
     if (head.type == CommandType::Overcharge) {
         return head.started && head.engaged && overcharge_weapon() == &w ? &head : nullptr;
     }
-    if (head.type != CommandType::Nuke && head.type != CommandType::Tactical) return nullptr;
-    return head.in_band && launch_weapon(head.type == CommandType::Nuke) == &w ? &head : nullptr;
+    return nullptr;
 }
 
 UnitCommand* Unit::launch_order_for(const Weapon& w) {

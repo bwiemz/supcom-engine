@@ -27,7 +27,7 @@ namespace {
 
 constexpr char kMagic[8] = {'O', 'S', 'C', 'S', 'I', 'M', '0', '1'};
 constexpr u32 kVersion =
-    191; // 2: entities' wanted loops (M216b);
+    192; // 2: entities' wanted loops (M216b);
          // 162: Waitable multi-waiter list, Platoon per-squad target priorities;
          // 3: emitter overrides (M214d);
          // 4: jammers' fake blips (M215e); 5: intel handles (M215g);
@@ -228,6 +228,7 @@ constexpr u32 kVersion =
          // 186: the units a transport's load gave a slot
          // 188: whether a guard is bound to its ward
          // 191: the recon blip a weapon targets
+         // 192: launch orders' fire-at task
 
 
 // Past any game's ids (entities_ is indexed by id: a late game's runs to a
