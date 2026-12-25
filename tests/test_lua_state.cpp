@@ -25,6 +25,7 @@
 extern "C" {
 #include <lauxlib.h>
 #include <lua.h>
+#include <lualib.h>
 }
 
 #include <stdexcept>
@@ -707,6 +708,28 @@ TEST_CASE("^ gives what is no number to its operands' __pow, and never calls the
     CHECK(has(error_of(state, "return {} ^ 2"), "attempt to perform arithmetic on a table value"));
     CHECK(
         has(error_of(state, "return 2 ^ '3'"), "attempt to perform arithmetic on a string value"));
+}
+
+TEST_CASE("The base library has Moho's functions, and no xpcall", "[lua]") {
+    lua_State* L = lua_open();
+    luaopen_base(L);
+    lua_settop(L, 0);
+    const auto type_of = [L](const char* name) {
+        lua_getglobal(L, name);
+        const int type = lua_type(L, -1);
+        lua_pop(L, 1);
+        return type;
+    };
+    CHECK(type_of("xpcall") == LUA_TNIL);
+    for (const char* name :
+         {"error",  "getmetatable", "setmetatable", "getfenv",        "setfenv",    "next",
+          "ipairs", "pairs",        "print",        "tonumber",       "tostring",   "type",
+          "assert", "unpack",       "rawequal",     "rawget",         "rawset",     "pcall",
+          "gcinfo", "loadfile",     "dofile",       "collectgarbage", "loadstring", "require"}) {
+        INFO(name);
+        CHECK(type_of(name) == LUA_TFUNCTION);
+    }
+    lua_close(L);
 }
 
 TEST_CASE("math.deg, math.rad and math.pi give Moho's floats", "[lua]") {
