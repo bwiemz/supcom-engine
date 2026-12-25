@@ -3308,27 +3308,39 @@ static int l_AddCommandFeedbackBlip(lua_State* /*L*/) {
     return 0;
 }
 
-/// GetUnitById(entityId) — retrieves a unit table by entity ID.
+/// GetUnitById(id): Moho's cfunc_GetUnitByIdUserL, a unit the session holds.
 static int l_GetUnitById(lua_State* L) {
-    auto* sim = get_sim(L);
-    if (!sim) { lua_pushnil(L); return 1; }
-
-    luaL_checknumber(L, 1);
-    const sim::EntityId id = sim::to_entity_id(L, 1, sim->entity_registry());
-    auto* entity = sim->entity_registry().find(id);
-    if (!entity) {
-        const sim::WorldSnapshot* world = id ? ui_world(L) : nullptr;
-        const sim::EntityRecord* blip = world ? world->find_blip(id) : nullptr;
-        if (blip && session_holds(*world, *blip, focus_army(L))) {
-            push_user_unit(L, id, blip->army);
-            return 1;
-        }
+    if (lua_gettop(L) != 1) {
+        return arg_count_error(L, "GetUnitById(id)", 1, lua_gettop(L));
     }
-    if (!entity || entity->destroyed()) {
+    auto* sim = get_sim(L);
+    if (!sim) {
         lua_pushnil(L);
         return 1;
     }
-
+    const char* text = lua_tostring(L, 1);
+    if (!text) {
+        return arg_type_error(L, 1, "string");
+    }
+    const auto id = static_cast<i32>(
+        std::clamp<long long>(std::strtoll(text, nullptr, 10), INT32_MIN, INT32_MAX));
+    const sim::EntityRegistry& registry = sim->entity_registry();
+    const sim::EntityId unit_id = registry.live_id(static_cast<u32>(id));
+    sim::Entity* entity = registry.find(unit_id);
+    const int focus = focus_army(L);
+    if (!entity) {
+        const sim::WorldSnapshot* world = unit_id ? ui_world(L) : nullptr;
+        const sim::EntityRecord* blip = world ? world->find_blip(unit_id) : nullptr;
+        if (blip && session_holds(*world, *blip, focus)) {
+            push_user_unit(L, unit_id, blip->army);
+            return 1;
+        }
+    }
+    if (!entity || !entity->is_unit() || entity->destroyed() ||
+        (focus >= 0 && entity->army() != focus)) {
+        lua_pushnil(L);
+        return 1;
+    }
     push_unit_for_ui(L, entity);
     return 1;
 }
