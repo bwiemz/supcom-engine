@@ -188,7 +188,7 @@ TEST_CASE("Economy_Reclaimed totals what reclaim brought in, and nothing else",
     registry.register_entity(std::move(engineer));
 
     for (int i = 0; i < 10; ++i) {
-        brain.bank(5.0, 50.0);
+        brain.bank({0.5f, 5.0f});
         economy_tick(brain, registry, 0.1);
     }
     CHECK(brain.get_stat("Economy_Reclaimed_" + lane) == take * 10.0f);
@@ -220,7 +220,7 @@ TEST_CASE("Economy_Trend is what the units produce less what the army asks, a se
     registry.register_entity(std::move(unit));
 
     for (int i = 0; i < 5; ++i) {
-        brain.bank(30.0, 300.0);
+        brain.bank({3.0f, 30.0f});
         economy_tick(brain, registry, 0.1);
     }
     CHECK(brain.get_stat("Economy_Trend_" + lane) == Catch::Approx(produced - asked).margin(1e-9));
@@ -228,7 +228,7 @@ TEST_CASE("Economy_Trend is what the units produce less what the army asks, a se
 
 TEST_CASE("Economy_TotalProduced sums each tick's Economy_Income, whatever its sign",
           "[army][stats][economy]") {
-    const double given = GENERATE(-30.0, -10.0, 0.0, 20.0);
+    const osc::f32 given = GENERATE(-3.0f, -1.0f, 0.0f, 2.0f);
     osc::sim::EntityRegistry registry;
     osc::sim::ArmyBrain brain;
     brain.set_index(0);
@@ -242,12 +242,12 @@ TEST_CASE("Economy_TotalProduced sums each tick's Economy_Income, whatever its s
     double incomes_mass = 0.0;
     double incomes_energy = 0.0;
     for (int i = 0; i < 10; ++i) {
-        brain.bank(given, given);
+        brain.bank({given, given});
         economy_tick(brain, registry, 0.1);
         incomes_mass += brain.get_stat("Economy_Income_Mass");
         incomes_energy += brain.get_stat("Economy_Income_Energy");
     }
-    CHECK(incomes_mass == Catch::Approx(10.0 + given).margin(1e-9));
+    CHECK(incomes_mass == Catch::Approx(10.0 + 10.0 * given).margin(1e-9));
     CHECK(brain.get_stat("Economy_TotalProduced_Mass") == Catch::Approx(incomes_mass).margin(1e-9));
     CHECK(brain.get_stat("Economy_TotalProduced_Energy") ==
           Catch::Approx(incomes_energy).margin(1e-9));
@@ -275,7 +275,7 @@ TEST_CASE("A paused unit keeps producing, and its army pays what the unit asks",
     for (int i = 0; i < 10; ++i) {
         economy_tick(brain, registry, 0.1);
     }
-    CHECK(std::abs(brain.get_stat("Economy_TotalProduced_Mass") - 2.0) < 1e-9);
+    CHECK(brain.get_stat("Economy_TotalProduced_Mass") == Catch::Approx(2.0));
     CHECK(brain.economy().mass.requested == Catch::Approx(4.0));
     CHECK(brain.get_stat("Economy_TotalConsumed_Mass") > 0.0);
 
@@ -300,7 +300,7 @@ TEST_CASE("A reclaimer's own production stays beside its reclaim, and after it",
     for (int i = 0; i < 10; ++i) {
         economy_tick(brain, registry, 0.1);
     }
-    CHECK(std::abs(brain.get_stat("Economy_TotalProduced_Mass") - 3.5) < 1e-9);
+    CHECK(brain.get_stat("Economy_TotalProduced_Mass") == Catch::Approx(3.5));
 
     a->stop_reclaiming();
     CHECK(a->economy().production_mass == 1.0);
@@ -341,6 +341,70 @@ TEST_CASE("A producer with a request produces at its grant, unless it is a natur
     x->economy().consumption_active = false;
     economy_tick(brain, registry, 0.1);
     CHECK(brain.economy().mass.income == Catch::Approx(4.0));
+}
+
+TEST_CASE("An army takes in each producer's own tick as a float, in their order",
+          "[army][economy]") {
+    const auto [rates, as_rates] = GENERATE(std::pair{std::vector<double>{2.0}, true},
+                                            std::pair{std::vector<double>{1.1}, false},
+                                            std::pair{std::vector{2.0, 1.5, 12.0, 0.9}, false});
+    const bool mass = GENERATE(true, false);
+    CAPTURE(rates, mass);
+    osc::sim::EntityRegistry registry;
+    osc::sim::ArmyBrain brain;
+    brain.set_index(0);
+    brain.set_extra_storage(1000.0, 1000.0);
+    osc::f32 banked = 0.0f;
+    double per_second = 0.0;
+    for (const double rate : rates) {
+        auto producer = std::make_unique<osc::sim::Unit>();
+        producer->set_army(0);
+        producer->economy().production_active = true;
+        (mass ? producer->economy().production_mass : producer->economy().production_energy) = rate;
+        registry.register_entity(std::move(producer));
+        banked += static_cast<osc::f32>(rate) * 0.1f;
+        per_second += rate;
+    }
+    REQUIRE((banked == static_cast<osc::f32>(per_second * 0.1)) == as_rates);
+
+    economy_tick(brain, registry, 0.1);
+    const auto& lane = mass ? brain.economy().mass : brain.economy().energy;
+    CHECK(lane.stored == banked);
+    CHECK(lane.income == banked / 0.1);
+    CHECK(brain.get_stat(mass ? "Economy_Income_Mass" : "Economy_Income_Energy") == banked);
+}
+
+TEST_CASE("An ally's share is banked as a tick's float, after what the ally has banked",
+          "[army][economy]") {
+    const bool sharing = GENERATE(true, false);
+    CAPTURE(sharing);
+    osc::sim::EntityRegistry registry;
+    osc::sim::ArmyBrain taker;
+    taker.set_index(0);
+    taker.set_extra_storage(1000.0, 1000.0);
+    auto producer = std::make_unique<osc::sim::Unit>();
+    producer->set_army(0);
+    producer->economy().production_active = true;
+    producer->economy().production_mass = 7.2;
+    producer->manage_resources(&taker);
+    registry.register_entity(std::move(producer));
+
+    osc::f32 banked = 7.2f * 0.1f;
+    int index = 1;
+    for (const osc::f32 held : {207.2f, 207.4f}) {
+        osc::sim::ArmyBrain giver;
+        giver.set_index(index++);
+        giver.set_resource_sharing(sharing);
+        giver.set_extra_storage(200.0, 200.0);
+        giver.set_stored_resources(held, 0.0);
+        giver.update_economy(registry, 0.1, {&taker});
+        if (sharing) {
+            banked += held - 200.0f;
+        }
+    }
+    taker.update_economy(registry, 0.1);
+    CHECK(taker.economy().mass.stored == banked);
+    CHECK(taker.economy().mass.income == banked / 0.1);
 }
 
 TEST_CASE("A stats trigger fires once, when all its conditions hold", "[army][stats]") {
@@ -432,6 +496,88 @@ TEST_CASE("GiveStorage replaces the army's one extra pair, which outlives the re
     brain.set_extra_storage(-5000.0, 0.0);
     economy_tick(brain, registry, 0.1);
     REQUIRE(brain.economy().mass.max_storage == 0.0);
+}
+
+TEST_CASE("Each storage adds its whole number to the army's", "[army][economy]") {
+    struct Case {
+        std::vector<double> units;
+        double extra;
+        osc::f32 held;
+    };
+    const auto [units, extra, held] =
+        GENERATE(Case{{650.0}, 0.0, 650.0f}, Case{{650.0, 1000.0}, 100.0, 1750.0f},
+                 Case{{650.7}, 0.0, 650.0f}, Case{{0.6, 0.6}, 0.0, 0.0f},
+                 Case{{650.7, 0.6}, 100.7, 750.0f}, Case{{650.7}, -100.7, 550.0f});
+    const bool mass = GENERATE(true, false);
+    CAPTURE(units, extra, mass);
+    osc::lua::LuaState lua;
+    osc::sim::SimState sim{lua.raw(), nullptr};
+    sim.add_army("ARMY_1", "ARMY_1");
+    osc::sim::ArmyBrain& brain = *sim.get_army(0);
+    for (const double amount : units) {
+        auto store = std::make_unique<osc::sim::Unit>();
+        store->set_army(0);
+        store->economy().production_active = true;
+        (mass ? store->economy().storage_mass : store->economy().storage_energy) = amount;
+        sim.entity_registry().register_entity(std::move(store));
+    }
+    const osc::f32& most =
+        mass ? brain.economy().mass.max_storage : brain.economy().energy.max_storage;
+    sim.tick();
+    brain.set_extra_storage(mass ? extra : 0.0, mass ? 0.0 : extra);
+    CHECK(most == held);
+    sim.tick();
+    CHECK(most == held);
+    CHECK(brain.get_stat(mass ? "Economy_MaxStorage_Mass" : "Economy_MaxStorage_Energy") == held);
+}
+
+TEST_CASE("The economy's stats are added up as floats", "[army][stats][economy]") {
+    osc::sim::EntityRegistry registry;
+    osc::sim::ArmyBrain brain;
+    osc::sim::ArmyBrain ally;
+    brain.set_index(0);
+    ally.set_index(1);
+    ally.set_extra_storage(20.0, 0.0);
+    auto producer = std::make_unique<osc::sim::Unit>();
+    producer->set_army(0);
+    producer->economy().production_active = true;
+    producer->economy().production_mass = 7.3;
+    producer->economy().production_energy = 1.3;
+    producer->economy().consumption_active = true;
+    producer->economy().consumption_mass = 2.9;
+    producer->economy().natural_producer = true;
+    auto* unit = producer.get();
+    registry.register_entity(std::move(producer));
+
+    const osc::f32 made = 7.3f * 0.1f;
+    const osc::f32 made_energy = 1.3f * 0.1f;
+    const osc::f32 asked = 2.9f * 0.1f;
+    osc::f32 produced = 0.0f;
+    osc::f32 consumed = 0.0f;
+    osc::f32 shared = 0.0f;
+    osc::f32 wasted = 0.0f;
+    osc::f32 wasted_energy = 0.0f;
+    ally.update_economy(registry, 0.1);
+    for (int i = 0; i < 1000; ++i) {
+        unit->manage_resources(&brain);
+        const osc::f32 room = ally.economy().mass.max_storage - ally.economy().mass.stored;
+        brain.update_economy(registry, 0.1, {&ally});
+        ally.update_economy(registry, 0.1);
+        const osc::f32 left = made - asked;
+        const osc::f32 given = std::min(left, std::max(room, 0.0f));
+        produced += made;
+        consumed += asked;
+        shared += given;
+        wasted += left - given;
+        wasted_energy += made_energy;
+    }
+    REQUIRE(wasted > 0.0f);
+    CHECK(brain.get_stat("Economy_TotalProduced_Mass") == produced);
+    CHECK(brain.get_stat("Economy_TotalConsumed_Mass") == consumed);
+    CHECK(brain.get_stat("Economy_Shared_Mass") == shared);
+    CHECK(brain.get_stat("Economy_AccumExcess_Mass") == wasted);
+    CHECK(brain.get_stat("Economy_AccumExcess_Energy") == wasted_energy);
+    CHECK(brain.get_stat("Economy_Trend_Mass") == (made - asked) * 10.0f);
 }
 
 TEST_CASE("EnableIntel only enables intel the unit has", "[intel]") {

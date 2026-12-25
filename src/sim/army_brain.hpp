@@ -68,6 +68,11 @@ struct ResourceState {
     f32 max_storage = 200.0f;
 };
 
+/// Moho's CEconStorage::Chng adds int64(float).
+inline i64 add_storage(i64 held, f64 amount) {
+    return held + static_cast<i64>(static_cast<f32>(amount));
+}
+
 struct EconomyState {
     ResourceState mass;
     ResourceState energy;
@@ -168,34 +173,32 @@ public:
     f64 get_economy_stored(const std::string& resource_type) const;
     f64 get_economy_stored_ratio(const std::string& resource_type) const;
     f64 get_economy_usage(const std::string& resource_type) const;
-    /// Income less what it spent (Moho's mIncome - mLastUseActual).
-    f64 get_economy_trend(const std::string& resource_type) const;
 
     /// Per-tick economy update: grant the units' requests, take in the bank, update stored.
     void update_economy(EntityRegistry& registry, f64 dt,
                         const std::vector<ArmyBrain*>& allies = {});
-    /// Moho's CEconomy::mResources, per second: what its units produced and
-    /// reclaimed since its last economy, which the next one takes in.
-    void bank(f64 mass, f64 energy) {
-        bank_mass_ += mass;
-        bank_energy_ += energy;
+    /// Moho's CEconomy::mResources: what its units produced and reclaimed and its scripts gave
+    /// since its last economy, which the next one takes in.
+    void bank(const EconValue& tick) {
+        bank_.mass += tick.mass;
+        bank_.energy += tick.energy;
     }
-    void count_storage(f64 held_mass, f64 held_energy) {
+    void count_storage(i64 held_mass, i64 held_energy) {
         economy_.mass.max_storage =
-            static_cast<f32>(std::max(0.0, extra_storage_mass_ + held_mass));
+            static_cast<f32>(std::max(i64{0}, add_storage(held_mass, extra_storage_mass_)));
         economy_.energy.max_storage =
-            static_cast<f32>(std::max(0.0, extra_storage_energy_ + held_energy));
+            static_cast<f32>(std::max(i64{0}, add_storage(held_energy, extra_storage_energy_)));
     }
     /// Units' production and an ally's overflow: also Moho's mPendingResources (Economy_Trend_*).
-    void bank_pending(f64 mass, f64 energy) {
-        bank(mass, energy);
-        pending_mass_ += mass;
-        pending_energy_ += energy;
+    void bank_pending(const EconValue& tick) {
+        bank(tick);
+        pending_.mass += tick.mass;
+        pending_.energy += tick.energy;
     }
-    void bank_reclaim(f32 mass, f32 energy, f64 dt) {
-        bank(mass / dt, energy / dt);
-        economy_.mass.reclaimed += mass;
-        economy_.energy.reclaimed += energy;
+    void bank_reclaim(const EconValue& tick) {
+        bank(tick);
+        economy_.mass.reclaimed += tick.mass;
+        economy_.energy.reclaimed += tick.energy;
     }
     void update_unit_cap_stats(const EntityRegistry& registry);
     /// A request beyond its units' own, for the next update_economy only: an
@@ -213,10 +216,13 @@ public:
     f64 extra_storage_mass() const { return extra_storage_mass_; }
     f64 extra_storage_energy() const { return extra_storage_energy_; }
     void set_extra_storage(f64 mass, f64 energy) {
-        economy_.mass.max_storage += static_cast<f32>(mass - extra_storage_mass_);
-        economy_.energy.max_storage += static_cast<f32>(energy - extra_storage_energy_);
+        const i64 held_mass =
+            add_storage(add_storage(0, economy_.mass.max_storage), -extra_storage_mass_);
+        const i64 held_energy =
+            add_storage(add_storage(0, economy_.energy.max_storage), -extra_storage_energy_);
         extra_storage_mass_ = mass;
         extra_storage_energy_ = energy;
+        count_storage(held_mass, held_energy);
     }
     /// The share of what it asked the economy's last tick granted each
     /// resource, as Moho reports it (mLastUseActual over the requests).
@@ -520,10 +526,8 @@ private:
     f64 handicap_ = 0.0;
     f64 extra_storage_mass_ = 0.0; // GiveStorage's pair
     f64 extra_storage_energy_ = 0.0;
-    f64 pending_mass_ = 0.0;
-    f64 pending_energy_ = 0.0;
-    f64 bank_mass_ = 0.0;
-    f64 bank_energy_ = 0.0;
+    EconValue pending_;
+    EconValue bank_;
 
     std::unordered_map<i32, Alliance> alliances_;
     std::array<Alliance, kDenseAlliances> dense_alliances_{};

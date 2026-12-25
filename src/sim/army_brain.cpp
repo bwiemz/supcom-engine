@@ -33,7 +33,7 @@ bool turn_off_maintained_shield(Unit& unit, const EntityRegistry& registry) {
 // The share loop of Moho's ProcessArmyEconomy (sim/CEconomy.cpp), in floats: each ally
 // is offered an equal cut of what is still unplaced, up to its room. Returns what was
 // shared; `excess` keeps what no ally took.
-EconValue share_overflow(const std::vector<ArmyBrain*>& allies, f64 dt, EconValue& excess) {
+EconValue share_overflow(const std::vector<ArmyBrain*>& allies, EconValue& excess) {
     if (excess.mass <= 0.0f && excess.energy <= 0.0f) {
         return {};
     }
@@ -54,7 +54,7 @@ EconValue share_overflow(const std::vector<ArmyBrain*>& allies, f64 dt, EconValu
         const EconomyState& e = takers[i]->economy();
         const EconValue share{cut(excess.mass * fraction, e.mass),
                               cut(excess.energy * fraction, e.energy)};
-        takers[i]->bank_pending(share.mass / dt, share.energy / dt);
+        takers[i]->bank_pending(share);
         excess.mass = std::max(0.0f, excess.mass - share.mass);
         excess.energy = std::max(0.0f, excess.energy - share.energy);
         shared.mass += share.mass;
@@ -156,11 +156,6 @@ f64 ArmyBrain::get_economy_usage(const std::string& resource_type) const {
     if (resource_type == "MASS") return economy_.mass.requested * mass_efficiency_;
     if (resource_type == "ENERGY") return economy_.energy.requested * energy_efficiency_;
     return 0.0;
-}
-
-f64 ArmyBrain::get_economy_trend(const std::string& resource_type) const {
-    if (resource_type != "MASS" && resource_type != "ENERGY") return 0.0;
-    return get_economy_income(resource_type) - get_economy_usage(resource_type);
 }
 
 f32 ArmyBrain::get_unit_cost_total(const EntityRegistry& registry) const {
@@ -283,14 +278,12 @@ void ArmyBrain::update_unit_cap_stats(const EntityRegistry& registry) {
 
 void ArmyBrain::update_economy(EntityRegistry& registry, f64 dt,
                                const std::vector<ArmyBrain*>& allies) {
-    f64 mass_income = std::exchange(bank_mass_, 0.0);
-    f64 energy_income = std::exchange(bank_energy_, 0.0);
-    const f64 pending_mass = std::exchange(pending_mass_, 0.0);
-    const f64 pending_energy = std::exchange(pending_energy_, 0.0);
+    EconValue income = std::exchange(bank_, {});
+    const EconValue pending = std::exchange(pending_, {});
     // The units' storage and GiveStorage's pair: an army has none of its
     // own (the original's starts with its commander's 4000 and 650)
-    f64 held_mass = 0.0;
-    f64 held_energy = 0.0;
+    i64 held_mass = 0;
+    i64 held_energy = 0;
 
     // Moho's two classes of request (ProcessArmyEconomy), by what each is
     // still short of, in floats: those that want both resources, and those
@@ -319,8 +312,8 @@ void ArmyBrain::update_economy(EntityRegistry& registry, f64 dt,
         econ.ask_consumption(dt);
 
         if (unit.holds_storage()) {
-            held_mass += econ.storage_mass;
-            held_energy += econ.storage_energy;
+            held_mass = add_storage(held_mass, econ.storage_mass);
+            held_energy = add_storage(held_energy, econ.storage_energy);
         }
 
         // Each its own request, as Moho's tasks each hold one: its
@@ -342,13 +335,13 @@ void ArmyBrain::update_economy(EntityRegistry& registry, f64 dt,
 
     // Lobby handicap reduces this army's resource income.
     if (handicap_ > 0.0) {
-        const f64 factor = 1.0 - handicap_;
-        mass_income *= factor;
-        energy_income *= factor;
+        const auto factor = static_cast<f32>(1.0 - handicap_);
+        income.mass *= factor;
+        income.energy *= factor;
     }
 
-    economy_.mass.income = mass_income;
-    economy_.energy.income = energy_income;
+    economy_.mass.income = income.mass / dt;
+    economy_.energy.income = income.energy / dt;
     economy_.mass.requested = demand.mass / dt;
     economy_.energy.requested = demand.energy / dt;
     count_storage(held_mass, held_energy);
@@ -356,8 +349,8 @@ void ArmyBrain::update_economy(EntityRegistry& registry, f64 dt,
     // ProcessArmyEconomy: what the army holds this tick against what is
     // asked, in floats. Both classes' demand bounds the pooled ratio, energy
     // first; the resource that bounds it last is the limiting one.
-    const EconValue avail{economy_.mass.stored + static_cast<f32>(mass_income * dt),
-                          economy_.energy.stored + static_cast<f32>(energy_income * dt)};
+    const EconValue avail{economy_.mass.stored + income.mass,
+                          economy_.energy.stored + income.energy};
     GrantRatios g;
     if (demand.energy * g.dual > avail.energy) {
         g.dual = avail.energy / demand.energy;
@@ -389,15 +382,15 @@ void ArmyBrain::update_economy(EntityRegistry& registry, f64 dt,
     }
     EconValue excess{std::max(0.0f, left_over.mass - economy_.mass.max_storage),
                      std::max(0.0f, left_over.energy - economy_.energy.max_storage)};
-    const EconValue shared = resource_sharing_ ? share_overflow(allies, dt, excess) : EconValue{};
+    const EconValue shared = resource_sharing_ ? share_overflow(allies, excess) : EconValue{};
     economy_.mass.stored = std::max(0.0f, std::min(left_over.mass, economy_.mass.max_storage));
     economy_.energy.stored =
         std::max(0.0f, std::min(left_over.energy, economy_.energy.max_storage));
     // What Moho reports used (mLastUseActual): each class at its own ratio
     const f32 mass_used = dual.mass * g.dual + single.mass * g.single;
     const f32 energy_used = dual.energy * g.dual + single.energy * g.single;
-    mass_efficiency_ = demand.mass > 0.0f ? mass_used / demand.mass : 1.0;
-    energy_efficiency_ = demand.energy > 0.0f ? energy_used / demand.energy : 1.0;
+    mass_efficiency_ = demand.mass > 0.0f ? f64{mass_used} / demand.mass : 1.0;
+    energy_efficiency_ = demand.energy > 0.0f ? f64{energy_used} / demand.energy : 1.0;
 
     // An upkeep stops when its own request isn't granted in full (which
     // Moho's report of usage can hide): an energy stall's, never a mass
@@ -420,18 +413,19 @@ void ArmyBrain::update_economy(EntityRegistry& registry, f64 dt,
     // this tick's income and spending (Moho's are a tick's amounts, like its
     // other economy figures), and what full storage wasted.
     ensure_cached_stats();
-    *cached_stats_.total_produced_mass += economy_.mass.income * dt;
-    *cached_stats_.total_produced_energy += economy_.energy.income * dt;
-    *cached_stats_.total_consumed_mass += consumed.mass;
-    *cached_stats_.total_consumed_energy += consumed.energy;
-    *cached_stats_.income_mass = mass_income * dt;
-    *cached_stats_.income_energy = energy_income * dt;
+    const auto add = [](f64* stat, f32 amount) { *stat = static_cast<f32>(*stat) + amount; };
+    add(cached_stats_.total_produced_mass, income.mass);
+    add(cached_stats_.total_produced_energy, income.energy);
+    add(cached_stats_.total_consumed_mass, consumed.mass);
+    add(cached_stats_.total_consumed_energy, consumed.energy);
+    *cached_stats_.income_mass = income.mass;
+    *cached_stats_.income_energy = income.energy;
     *cached_stats_.output_mass = consumed.mass;
     *cached_stats_.output_energy = consumed.energy;
-    *cached_stats_.shared_mass += shared.mass;
-    *cached_stats_.shared_energy += shared.energy;
-    *cached_stats_.accum_excess_mass += excess.mass;
-    *cached_stats_.accum_excess_energy += excess.energy;
+    add(cached_stats_.shared_mass, shared.mass);
+    add(cached_stats_.shared_energy, shared.energy);
+    add(cached_stats_.accum_excess_mass, excess.mass);
+    add(cached_stats_.accum_excess_energy, excess.energy);
     *cached_stats_.ratio_mass = get_economy_stored_ratio("MASS");
     *cached_stats_.ratio_energy = get_economy_stored_ratio("ENERGY");
     *cached_stats_.stored_mass = economy_.mass.stored;
@@ -444,8 +438,9 @@ void ArmyBrain::update_economy(EntityRegistry& registry, f64 dt,
     peak_energy = std::max(peak_energy, static_cast<f64>(economy_.energy.max_storage));
     *cached_stats_.reclaimed_mass = economy_.mass.reclaimed;
     *cached_stats_.reclaimed_energy = economy_.energy.reclaimed;
-    *cached_stats_.trend_mass = pending_mass - economy_.mass.requested;
-    *cached_stats_.trend_energy = pending_energy - economy_.energy.requested;
+    const auto ticks_per_second = static_cast<f32>(1.0 / dt);
+    *cached_stats_.trend_mass = (pending.mass - demand.mass) * ticks_per_second;
+    *cached_stats_.trend_energy = (pending.energy - demand.energy) * ticks_per_second;
 }
 
 void ArmyBrain::add_blueprint_stat(const std::string& stat, const std::string& bp_id, f64 delta) {
