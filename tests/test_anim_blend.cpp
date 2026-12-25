@@ -364,3 +364,51 @@ TEST_CASE("AnimCache caches SCA-to-SCM bone maps, invalidates on inject, and ble
     REQUIRE(bm3.sca_to_scm.size() == 1);
     CHECK(bm3.sca_to_scm[0] == -1);
 }
+
+TEST_CASE("A track moves its own bone of two whose names differ by case, and of two with the same "
+          "name the one Moho finds",
+          "[anim]") {
+    struct Skeleton {
+        std::vector<const char*> bones;
+        const char* track;
+        i32 moved;
+    };
+    const std::vector<Skeleton> skeletons = {
+        // XEL0209_lod0.scm's pair, whose first XEL0209_Afold.sca folds, and its reverse
+        {{"root", "Attachpoint", "AttachPoint"}, "Attachpoint", 1},
+        {{"root", "Attachpoint", "AttachPoint"}, "AttachPoint", 2},
+        {{"root", "AttachPoint", "Attachpoint"}, "Attachpoint", 2},
+        {{"root", "AttachPoint", "Attachpoint"}, "AttachPoint", 1},
+        {{"root", "Attachpoint", "AttachPoint"}, "ATTACHPOINT", -1},
+        {{"base", "pod", "pod"}, "pod", 1},
+        {{"root", "pod", "pod"}, "pod", 2},
+    };
+    for (const Skeleton& skeleton : skeletons) {
+        INFO(skeleton.bones[0] << ", " << skeleton.bones[1] << ", " << skeleton.bones[2] << ": "
+                               << skeleton.track);
+        BoneData bd;
+        for (const char* name : skeleton.bones) {
+            BoneInfo bone;
+            bone.name = name;
+            bd.bones.push_back(bone);
+        }
+        bd.index_names();
+        Unit unit;
+        unit.set_bone_data(&bd);
+        unit.init_animated_bones();
+        AnimCache cache(nullptr);
+        SCAData fold = make_linear_sca({0, 0, 0}, {1, 0, 0}, 1.0f);
+        fold.bone_names[0] = skeleton.track;
+        cache.inject("/fold.sca", std::move(fold));
+
+        auto& anim = add_animator(unit);
+        anim.play_anim("/fold.sca", false, &cache);
+        anim.set_rate(1.0f);
+        unit.tick_manipulators(1.0f, nullptr);
+        for (i32 bone = 0; bone < bd.bone_count(); ++bone) {
+            INFO("bone " << bone);
+            CHECK_THAT(static_cast<double>(unit.bone_pose(bone).position.x),
+                       WithinAbs(bone == skeleton.moved ? 1.0 : 0.0, 1e-6));
+        }
+    }
+}
