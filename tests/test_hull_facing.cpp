@@ -249,6 +249,7 @@ TEST_CASE("AttackAngle puts the target that far off the bow, on its own side", "
     std::vector<Unit*> ships;
     for (const auto& c : cases) {
         Unit* u = hull(sim, x, 40.0f, "RULEUMT_Water");
+        u->set_layer("Water");
         u->set_attack_angle(60.0f);
         gun(*u).slaved_to_body = true;
         Unit* foe = dummy(sim, 0, 0);

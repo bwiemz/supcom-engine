@@ -2076,3 +2076,128 @@ TEST_CASE("With Moho pathing a unit let go after a stun or a hold sets off again
         CHECK(tank.position().x == held_at);
     }
 }
+
+namespace {
+
+/// The world's map as a lake: its bed at 0 west of x = 40, a ramp up to land at 10 from x = 64,
+/// and its water at 5. A walker's class stands on both, whatever its motion type.
+struct LakeWorld : World {
+    LakeWorld() : World(true) {
+        std::vector<osc::u16> heights(static_cast<size_t>(kMap + 1) * (kMap + 1), 1280);
+        for (size_t z = 0; z <= kMap; ++z) {
+            for (size_t x = 0; x < 64; ++x) {
+                heights[z * (kMap + 1) + x] =
+                    x < 40 ? 0 : static_cast<osc::u16>((x - 40) * 1280 / 24);
+            }
+        }
+        osc::map::Heightmap hm(kMap, kMap, 1.0f / 128.0f, std::move(heights));
+        sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 5.0f, true));
+        NamedFootprint walks = land_class(1, "Amphibious1x1");
+        walks.caps = oc::kLand | oc::kSeabed;
+        walks.max_water_depth = 25.0f;
+        store.add_footprint_class(walks);
+        sim.build_pathfinding_grid();
+        add_blueprint("walker", "{BlueprintId = 'walker', Categories = {'LAND', 'MOBILE'},"
+                                " Defense = {MaxHealth = 100}, SizeX = 0.7, SizeY = 0.5,"
+                                " SizeZ = 0.9, Footprint = {SizeX = 1, SizeZ = 1},"
+                                " Physics = {MotionType = 'RULEUMT_Amphibious', MaxSpeed = 4,"
+                                "  MaxAcceleration = 4, MaxBrake = 4, TurnRate = 180,"
+                                "  TurnRadius = 0}}");
+    }
+
+    Unit& walking() {
+        Unit& u = *make("walker", 10.5f, 20.5f);
+        REQUIRE(u.layer() == "Seabed");
+        move(u, 34.5f, 20.5f);
+        for (int t = 0; t < 15; ++t) {
+            sim.tick();
+        }
+        REQUIRE(u.position().x > 12.0f);
+        REQUIRE(u.motion_horz() != Unit::MotionHorz::Stopped);
+        return u;
+    }
+};
+
+} // namespace
+
+TEST_CASE("A unit on a layer its motion type can't be on stands and wears away, whatever its order",
+          "[moho_pathing][layer]") {
+    const bool valid = GENERATE(true, false);
+    INFO((valid ? "amphibious" : "land") << " on the seabed");
+    LakeWorld w;
+    Unit& u = w.walking();
+    if (!valid) {
+        u.set_motion_type("RULEUMT_Land");
+    }
+    const osc::sim::Vector3 at = u.position();
+    const osc::sim::Quaternion facing = u.orientation();
+    for (int t = 1; t <= 20; ++t) {
+        w.sim.tick();
+        CAPTURE(t);
+        CHECK(u.layer() == "Seabed");
+        if (valid) {
+            CHECK(u.health() == 100.0f);
+            CHECK(u.motion_horz() != Unit::MotionHorz::Stopped);
+        } else {
+            CHECK(u.health() == Catch::Approx(100.0f - static_cast<f32>(t)));
+            CHECK(u.motion_horz() == Unit::MotionHorz::Stopped);
+            CHECK(u.position().x == at.x);
+            CHECK(u.position().z == at.z);
+        }
+    }
+    CHECK(u.command_queue().size() == 1);
+    if (valid) {
+        CHECK(u.position().x > at.x + 4.0f);
+        return;
+    }
+    CHECK(u.orientation().y == Catch::Approx(facing.y));
+    u.set_motion_type("RULEUMT_Amphibious");
+    for (int t = 0; t < 40; ++t) {
+        w.sim.tick();
+    }
+    CHECK(u.health() == Catch::Approx(80.0f));
+    CHECK(u.position().x > at.x + 4.0f);
+}
+
+TEST_CASE("A unit off its layers dies where it stands, at its hundredth tick there",
+          "[moho_pathing][layer]") {
+    LakeWorld w;
+    Unit& u = w.walking();
+    u.set_motion_type("RULEUMT_Land");
+    const osc::sim::Vector3 at = u.position();
+    const osc::sim::EntityId id = u.entity_id();
+    f32 last = 0.0f;
+    const int ticks = tick_until(
+        [&] {
+            last = u.position().x;
+            w.sim.tick();
+        },
+        "the unit dies", 110,
+        [&] {
+            const osc::sim::Entity* e = w.sim.entity_registry().find(id);
+            return !e || e->destroyed() || static_cast<const Unit*>(e)->is_dying();
+        });
+    CHECK(ticks == 100);
+    CHECK(last == at.x);
+}
+
+TEST_CASE("A unit turns its hull to a parked attack's facing only on a layer of its own, held or "
+          "free",
+          "[moho_pathing][layer]") {
+    const bool valid = GENERATE(true, false);
+    const bool held = GENERATE(true, false);
+    INFO((valid ? "amphibious" : "land") << " on the seabed, " << (held ? "held" : "free"));
+    LakeWorld w;
+    Unit& u = *w.make("walker", 10.5f, 20.5f);
+    if (!valid) {
+        u.set_motion_type("RULEUMT_Land");
+    }
+    u.set_immobile(held);
+    const osc::sim::Quaternion facing = u.orientation();
+    u.set_attack_facing({1.0f, 0.0f, 0.0f});
+    w.sim.tick();
+    CHECK(u.turned_in_place() == valid);
+    CHECK((u.motion_horz() != Unit::MotionHorz::Stopped) == valid);
+    CHECK((u.orientation().y != facing.y) == (valid && !held));
+    CHECK(u.health() == Catch::Approx(valid ? 100.0f : 99.0f));
+}

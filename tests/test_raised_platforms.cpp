@@ -141,6 +141,9 @@ Unit* boat(SimState& sim, f32 x, f32 z, const char* motion = "RULEUMT_Amphibious
     Unit* u = tank(sim, x, z, motion);
     osc::blueprints::UnitFootprints footprints;
     footprints.main = water_footprint();
+    if (std::strcmp(motion, "RULEUMT_SurfacingSub") != 0) {
+        footprints.main.caps = static_cast<osc::u8>(footprints.main.caps & ~oc::kSub);
+    }
     footprints.main_class = 0;
     u->set_footprints(footprints);
     u->navigator().set_sim_state(&sim, u);
