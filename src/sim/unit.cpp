@@ -483,7 +483,7 @@ void Unit::remove_command(u32 id, SimContext& ctx) {
     }
     const bool factory_build = building_factory_order();
     const bool upgrade = upgrading();
-    const bool enhancing = it->type == CommandType::Enhance && is_enhancing();
+    const bool enhancing = command_queue_.front().type == CommandType::Enhance && is_enhancing();
     command_queue_.pop_front();
     abort_move();
     if (factory_build) {
