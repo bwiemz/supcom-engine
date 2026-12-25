@@ -7,6 +7,7 @@
 #include "core/dmath.hpp"
 #include "map/terrain.hpp"
 #include "sim/army_brain.hpp"
+#include "sim/attach_transform.hpp"
 #include "sim/category_set.hpp"
 #include "sim/entity_registry.hpp"
 #include "sim/sim_state.hpp"
@@ -62,17 +63,6 @@ bool still_waiting(i32& wait) {
 
 bool refuels(const UnitCommand& cmd) {
     return cmd.type == CommandType::Dock || cmd.type == CommandType::TransportLoad;
-}
-
-/// The heading a unit docks at (TransportGetAttachFacing): its bone's
-/// forward, flattened.
-f32 bone_heading(const Unit& platform, i32 bone) {
-    const Quaternion facing =
-        quat_multiply(platform.pending_orientation(), platform.bone_pose(bone).rotation);
-    const Vector3 forward = quat_rotate(facing, Vector3{0.0f, 0.0f, 1.0f});
-    if (forward.x * forward.x + forward.z * forward.z < 1e-6f)
-        return quat_yaw(platform.pending_orientation());
-    return dmath::atan2(forward.x, forward.z);
 }
 
 /// `from` turned toward `to` by at most `step`, in [0, 2 pi).

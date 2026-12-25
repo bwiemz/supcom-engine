@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
 
+#include "core/dmath.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
 #include "lua/sim_bindings.hpp"
@@ -144,6 +145,37 @@ struct Scene {
     void run(const std::string& code) { REQUIRE(state.do_string(code).ok()); }
 };
 
+Quaternion about_y(f32 radians) {
+    return {0.0f, dmath::sin(radians * 0.5f), 0.0f, dmath::cos(radians * 0.5f)};
+}
+
+Quaternion nose_up(f32 radians) {
+    return {-dmath::sin(radians * 0.5f), 0.0f, 0.0f, dmath::cos(radians * 0.5f)};
+}
+
+f32 turn_between(f32 a, f32 b) {
+    return std::abs(std::remainder(a - b, 6.2831853f));
+}
+
+/// TransportGetAttachFacing's heading.
+f32 docking_heading(const Quaternion& own, const Quaternion& stands) {
+    const f32 xx = (own.x * 2.0f) * own.x;
+    const f32 yy = (own.y * 2.0f) * own.y;
+    const f32 wy = (own.w * 2.0f) * own.y;
+    const f32 xz = (own.z * 2.0f) * own.x;
+    const Vector3 v = mult_quad_vec(stands, {wy + xz, 0.0f, 1.0f - (yy + xx)});
+    const f32 inverse = 1.0f / std::sqrt((v.x * v.x) + (v.y * v.y) + (v.z * v.z));
+    return dmath::atan2(v.x * inverse, v.z * inverse);
+}
+
+/// CUnitCarrierLand's heading.
+f32 landing_heading(const Quaternion& bone) {
+    const f32 x = ((bone.x * bone.z) + (bone.w * bone.y)) * 2.0f;
+    const f32 z = 1.0f - (((bone.x * bone.x) + (bone.y * bone.y)) * 2.0f);
+    const f32 inverse = 1.0f / std::sqrt(x * x + z * z);
+    return dmath::atan2(x * inverse, z * inverse);
+}
+
 std::vector<Joint> holder_joints() {
     return {{"root", {}}};
 }
@@ -264,5 +296,73 @@ TEST_CASE("A stored unit's centre is on its carrier's, turned as the carrier", "
         scene.sim.tick();
         check_same(at_of(cargo), want);
         CHECK(alike(cargo.pending_orientation(), carrier.pending_orientation()) > 0.99999f);
+    }
+}
+
+TEST_CASE("A docking aircraft faces along the attach bone, flattened in the platform's frame",
+          "[attach]") {
+    constexpr f32 kSteep = 1.13f; // as steep as retail's Seraphim platform's bones
+    for (const bool pitched : {true, false}) {
+        const Quaternion turn =
+            compose_moho({{}, nose_up(pitched ? kSteep : 0.0f)}, {{}, about_y(0.7f)}).rotation;
+        const std::vector<Joint> joints{{"root", {}},
+                                        {"Attachpoint01", {{0.4f, 1.1f, -0.6f}, turn}}};
+        for (const bool level : {true, false}) {
+            CAPTURE(pitched, level);
+            for (int i = 0; i < 32; ++i) {
+                CAPTURE(i);
+                const Quaternion yaw = about_y(0.19f * static_cast<f32>(i));
+                const Quaternion lean = quat_normalized_moho({0.2f, 0.0f, -0.15f, 1.0f});
+                const BonePose at{{40.3f, 21.7f, 33.1f},
+                                  level ? yaw : compose_moho({{}, yaw}, {{}, lean}).rotation};
+                Scene scene;
+                const Unit& pad = scene.make("pad", joints, at, 1.6f);
+                const BoneData bones = skeleton(joints);
+                const f32 heading = bone_heading(pad, 1);
+                CHECK(heading == docking_heading(own_bone(bones, 1, at).rotation, at.rotation));
+
+                const f32 in_world = landing_heading(composite(bones, 1, at).rotation);
+                if (pitched && !level) {
+                    CHECK(turn_between(heading, in_world) > 0.02f);
+                } else if (level) {
+                    CHECK(turn_between(heading, in_world) < 1e-5f);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("The platform's turn a docking aircraft faces by is the one it stands at", "[attach]") {
+    const std::vector<Joint> joints{{"root", {}}, {"Attachpoint01", {{0.4f, 1.1f, -0.6f}, {}}}};
+    Scene scene;
+    Unit& pad = scene.make("pad", joints, {{40.3f, 21.7f, 33.1f}, about_y(0.5f)}, 1.6f);
+    pad.advance_coords();
+    pad.set_orientation(about_y(0.8f));
+    CHECK_THAT(bone_heading(pad, 1), WithinAbs(0.5f, 1e-5));
+}
+
+TEST_CASE("A place in storage faces as its bone does in the world, its height over where the "
+          "carrier stands",
+          "[attach]") {
+    TransportLayout generic;
+    generic.class_generic_up_to = 1;
+    for (const bool pitched : {true, false}) {
+        const std::vector<Joint> joints{
+            {"root", {}}, {"Attachpoint01", {{0.4f, 1.1f, -0.6f}, nose_up(pitched ? 0.6f : 0.0f)}}};
+        for (int i = 0; i < 32; ++i) {
+            CAPTURE(pitched, i);
+            const BonePose at{{40.3f, 21.7f, 33.1f}, about_y(0.19f * static_cast<f32>(i))};
+            Scene scene;
+            Unit& carrier = scene.make("carrier", joints, at, 1.6f);
+            carrier.set_transport_layout(generic);
+            carrier.advance_coords();
+            carrier.set_position({at.position.x, at.position.y + 2.0f, at.position.z});
+            const auto place = carrier.reserve_storage(EntityId::of(7, 1));
+            REQUIRE(place);
+            const BonePose bone = composite(skeleton(joints), 1, at_of(carrier));
+            CHECK(place->point.y == bone.position.y);
+            CHECK(place->heading == landing_heading(bone.rotation));
+            CHECK(place->height == bone.position.y - at.position.y);
+        }
     }
 }
