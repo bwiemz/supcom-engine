@@ -131,6 +131,9 @@ public:
     /// out); a repath remembers the 16 x 16 round the unit, searched cell by
     /// cell.
     void prepare(const PathWorld& world, SearchType type, Cell anchor, f32 x, f32 z);
+    /// Moho's mUseGoalBoundaryProbe: the footprint tested on every cell, structures ignored.
+    /// Before set_goal.
+    void prepare_probe(const PathWorld& world, Cell anchor, f32 x, f32 z);
 
     // Traveler
     i32 footprint_class() const override { return class_; }

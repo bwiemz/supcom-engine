@@ -16,6 +16,7 @@ namespace osc::sim::path {
 namespace {
 
 constexpr f32 kInfinity = std::numeric_limits<f32>::infinity();
+constexpr i32 kMaxInstantWork = 500; // path_MaxInstantWorkUnits
 
 f32 cell_distance(Cell a, Cell b) {
     const auto dx = static_cast<f32>(a.x - b.x);
@@ -83,6 +84,26 @@ void PathNavigator::set_goal(const NavGoal& goal, f32 x, f32 z) {
     state_ = State::Thinking;
     request_mode_ = 0;
     request_countdown_ = 1;
+}
+
+PathNavigator::Probe PathNavigator::can_path_to(const blueprints::Footprint& fp,
+                                                i32 footprint_class, bool on_water,
+                                                const PathWorld& world, PathTables& tables,
+                                                const NavGoal& goal, f32 x, f32 z) {
+    const OccupancyRect at = footprint_rect(fp, x, z);
+    PathFinder finder;
+    finder.set_unit(fp, footprint_class, on_water);
+    finder.prepare_probe(world, {static_cast<i16>(at.x0), static_cast<i16>(at.z0)}, x, z);
+    finder.set_goal(goal);
+    if (!finder.goal_fits()) {
+        return {};
+    }
+    PathSearch search;
+    search.begin(finder);
+    i32 budget = kMaxInstantWork;
+    const PathSearch::Step step = search.run(tables, budget);
+    search.finish(step == PathSearch::Step::GoalReached);
+    return {finder.reached(), finder.path().empty() ? Cell{} : finder.path().back()};
 }
 
 void PathNavigator::reset() {
