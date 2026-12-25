@@ -211,7 +211,7 @@ static const char *luaI_classend (MatchState *ms, const char *p) {
 }
 
 
-static int match_class (int c, int cl) {
+static int match_class (int c, signed char cl) {
   int res;
   switch (tolower(cl)) {
     case 'a' : res = isalpha(c); break;

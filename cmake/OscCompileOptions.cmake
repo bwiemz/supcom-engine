@@ -33,6 +33,11 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 4)
                     "deterministic across platforms")
 endif()
 
+# Plain char is unsigned on aarch64 Linux, signed on x86-64, under MSVC and on Apple's arm64.
+if(NOT MSVC)
+    add_compile_options(-fsigned-char)
+endif()
+
 # Release / RelWithDebInfo optimization: CMake's RelWithDebInfo defaults to -O2
 # on GCC/Clang (and /Ob1 on MSVC). Upgrade to -O3 while keeping -g so profiles
 # and crash backtraces retain full DWARF symbolication.

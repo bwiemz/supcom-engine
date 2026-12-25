@@ -57,8 +57,8 @@ typedef struct GCheader {
 **   0x0000... - 0xFFF8...  a number (0xFFF8... is x86's own NaN)
 **   0xFFF9  nil, a boolean, or no value at all (a dead key: LUA_TNONE);
 **           the low byte is the type + 1, the next one a boolean's value
-**   0xFFFA  a light userdata (its sign bit is extended: any address the
-**           hardware takes comes back whole)
+**   0xFFFA  a light userdata (a user-space address: below 2^48 on x86-64
+**           and on aarch64, where it may be above 2^47)
 **   0xFFFB - 0xFFFF  a string, table, function, userdata, thread
 **
 ** A NaN from outside with a payload of its own could pass for one of those:
@@ -122,7 +122,7 @@ static inline void luaO_setnumber (TObject *o, lua_Number n) {
 #define rawgcvalue(o)	(cast(GCObject *, cast(uintptr_t, (o)->u & LV_PAYLOAD)))
 #define gcvalue(o)	check_exp(iscollectable(o), rawgcvalue(o))
 #define pvalue(o)	check_exp(ttislightuserdata(o), \
-	cast(void *, cast(intptr_t, cast(int64_t, (o)->u << 16) >> 16)))
+	cast(void *, cast(uintptr_t, (o)->u & LV_PAYLOAD)))
 #define nvalue(o)	check_exp(ttisnumber(o), (o)->n)
 #define tsvalue(o)	check_exp(ttisstring(o), &rawgcvalue(o)->ts)
 #define uvalue(o)	check_exp(ttisuserdata(o), &rawgcvalue(o)->u)
