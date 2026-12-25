@@ -517,8 +517,10 @@ TEST_CASE("Banked production and reclaim reports survive a snapshot",
     osc::sim::capture_world(b, world);
     const auto* record = world.find(ids[0]);
     REQUIRE(record);
-    CHECK(record->mass_produced == 3);
-    CHECK(record->energy_produced == 11);
+    CHECK(record->mass_produced == 1);
+    CHECK(record->energy_produced == 5);
+    CHECK(unit(b, ids[0]).economy().reclaimed_mass == Catch::Approx(2.0));
+    CHECK(unit(b, ids[0]).economy().reclaimed_energy == Catch::Approx(6.0));
 }
 
 // The registry's own order: which entities a rect query finds first, which

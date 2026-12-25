@@ -726,6 +726,13 @@ void Unit::tick_docked(SimContext& ctx, Unit& platform) {
     }
 }
 
+void Unit::end_dock_cost() {
+    if (economy_) {
+        economy_->maintenance_cost = {};
+        economy_->dock_cost_held = false;
+    }
+}
+
 bool Unit::tick_fuel(f64 dt, SimContext& ctx, Unit* platform) {
     // The repair asks for resources only while the unit is docked and damaged.
     if (!platform) {
@@ -739,6 +746,9 @@ bool Unit::tick_fuel(f64 dt, SimContext& ctx, Unit* platform) {
     auto* L = ctx.L;
     const f32 before = fuel_ratio_;
     if (!platform) {
+        if (refuel_started_) {
+            end_dock_cost();
+        }
         refuel_started_ = false;
         // Landed, or hovering, it refuels by itself (Moho's ProcessFuelLevels,
         // for the vertical events Bottom and Hover): kFuelTickScale again
@@ -782,6 +792,11 @@ bool Unit::tick_fuel(f64 dt, SimContext& ctx, Unit* platform) {
         dock_repair_asked_ = true;
         econ.dock_repair_energy = static_cast<f64>(pad.repair_energy) * 10.0;
         econ.dock_repair_mass = static_cast<f64>(pad.repair_mass) * 10.0;
+        // Moho's ProcessFuelLevels writes the cost only as it makes its request.
+        if (!econ.dock_cost_held) {
+            econ.maintenance_cost = {pad.repair_mass, pad.repair_energy};
+            econ.dock_cost_held = true;
+        }
     } else {
         dock_repair_asked_ = false;
         if (economy_) {
@@ -789,7 +804,10 @@ bool Unit::tick_fuel(f64 dt, SimContext& ctx, Unit* platform) {
             economy_->dock_repair_mass = 0;
         }
     }
-    if (refuel_started_ && before > kFullTank && !needs_repair) refuel_started_ = false;
+    if (refuel_started_ && before > kFullTank && !needs_repair) {
+        refuel_started_ = false;
+        end_dock_cost();
+    }
     fuel_ratio_ = std::min(before + fuel_recharge_rate_ / fuel_use_time_ * kFuelTickScale *
                                         pad.refuel_multiplier,
                            1.0f);

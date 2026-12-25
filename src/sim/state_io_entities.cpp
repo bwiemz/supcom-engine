@@ -1356,6 +1356,12 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.f64v(ec.resource_consumed);
     w.f64v(ec.spent_mass);
     w.f64v(ec.spent_energy);
+    for (const EconValue* v : {&ec.maintenance_cost, &ec.script_consumption}) {
+        w.f32v(v->mass);
+        w.f32v(v->energy);
+    }
+    w.b(ec.event_cost_ends);
+    w.b(ec.dock_cost_held);
     save_strings(w, u.categories());
     // category_bits_: serialized via u.categories() (interned ids are process-local)
     w.size(u.command_queue_.size());
@@ -1987,6 +1993,12 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
         ec.resource_consumed = r.f64v();
         ec.spent_mass = r.f64v();
         ec.spent_energy = r.f64v();
+        for (EconValue* v : {&ec.maintenance_cost, &ec.script_consumption}) {
+            v->mass = r.f32v();
+            v->energy = r.f32v();
+        }
+        ec.event_cost_ends = r.b();
+        ec.dock_cost_held = r.b();
         auto req_non_default = [](const EconRequest& q) {
             return q.requested.mass != 0.0f || q.requested.energy != 0.0f ||
                    q.granted.mass != 0.0f || q.granted.energy != 0.0f;
@@ -2003,7 +2015,10 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
             ec.capture_mass != 0.0 || ec.capture_energy != 0.0 ||
             req_non_default(ec.silo_request) || req_non_default(ec.dock_repair_request) ||
             req_non_default(ec.capture_request) || req_non_default(ec.consumption_request) ||
-            ec.resource_consumed != 0.0 || ec.spent_mass != 0.0 || ec.spent_energy != 0.0;
+            ec.resource_consumed != 0.0 || ec.spent_mass != 0.0 || ec.spent_energy != 0.0 ||
+            ec.maintenance_cost.mass != 0.0f || ec.maintenance_cost.energy != 0.0f ||
+            ec.script_consumption.mass != 0.0f || ec.script_consumption.energy != 0.0f ||
+            ec.event_cost_ends || ec.dock_cost_held;
         if (ec_non_default) {
             u.economy_.set(std::make_unique<UnitEconomy>(ec));
         }

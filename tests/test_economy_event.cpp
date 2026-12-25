@@ -12,6 +12,7 @@
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
 #include "sim/weapon.hpp"
+#include "support/requested.hpp"
 #include "support/tick_until.hpp"
 
 extern "C" {
@@ -30,6 +31,8 @@ using osc::sim::EconomyEventRegistry;
 using osc::sim::EntityId;
 using osc::sim::SimState;
 using osc::sim::Unit;
+using osc::test::Cost;
+using osc::test::requested;
 using osc::test::tick_until;
 
 namespace {
@@ -167,6 +170,66 @@ TEST_CASE("Silo builds, captures, dock repairs and economy events step only once
     } else {
         CHECK(steps == 0);
     }
+}
+
+TEST_CASE("A silo's missile under way shows its segment as requested, and none once stopped",
+          "[economy_event][economy][userunit]") {
+    Stall s(Work::Silo, 2000.0);
+    s.sim.set_faf_exe(true);
+    s.sim.tick();
+    CHECK(requested(s.sim, s.worker->entity_id()) == Cost{0.0f, 0.0f});
+    s.worker->economy().consumption_mass = 3.0;
+    for (int i = 0; i < 5; ++i) {
+        s.sim.tick();
+        const auto& segment = s.worker->silo_build().segment_cost;
+        REQUIRE(segment.energy > 0.0f);
+        CHECK(requested(s.sim, s.worker->entity_id()) ==
+              Cost{segment.mass * 10.0f, segment.energy * 10.0f});
+    }
+    s.worker->stop_silo_build();
+    CHECK(requested(s.sim, s.worker->entity_id()) == Cost{0.0f, 0.0f});
+}
+
+TEST_CASE("A stalled silo doesn't write its segment as requested again",
+          "[economy_event][economy][userunit]") {
+    Stall s(Work::Silo, 0.25 * 1010.0);
+    s.sim.set_faf_exe(true);
+    tick_until([&] { s.sim.tick(); }, "the silo starts its missile", 5,
+               [&] { return s.worker->silo_build().stage == Unit::SiloStage::Active; });
+    const auto& segment = s.worker->silo_build().segment_cost;
+    CHECK(requested(s.sim, s.worker->entity_id()) ==
+          Cost{segment.mass * 10.0f, segment.energy * 10.0f});
+    s.worker->set_consumption_active(false, s.sim.get_army(0));
+    for (int i = 0; i < 3; ++i) {
+        s.sim.tick();
+        CHECK(requested(s.sim, s.worker->entity_id()) == Cost{0.0f, 0.0f});
+    }
+    CHECK(s.worker->silo_build().laid == 0.0f);
+}
+
+TEST_CASE("A docked aircraft's repair shows as requested until its refuelling ends",
+          "[economy_event][economy][userunit]") {
+    Stall s(Work::DockRepair, 2000.0);
+    s.sim.set_faf_exe(true);
+    const Cost repair{0.1f * 10.0f, 1.0f * 10.0f};
+    s.sim.tick();
+    CHECK(requested(s.sim, s.worker->entity_id()) == repair);
+    s.worker->set_health(s.worker->max_health());
+    s.sim.tick();
+    CHECK(requested(s.sim, s.worker->entity_id()) == repair);
+    s.worker->set_fuel_ratio(1.0f);
+    s.sim.tick();
+    CHECK(requested(s.sim, s.worker->entity_id()) == Cost{0.0f, 0.0f});
+}
+
+TEST_CASE("A capture's cost is not a unit's requested", "[economy_event][economy][userunit]") {
+    Stall s(Work::Capture, 2000.0);
+    s.sim.set_faf_exe(true);
+    tick_until([&] { s.sim.tick(); }, "the capture asks for its energy", 20,
+               [&] { return s.worker->economy().capture_energy > 0.0; });
+    s.sim.tick();
+    CHECK(s.worker->is_capturing());
+    CHECK(requested(s.sim, s.worker->entity_id()) == Cost{0.0f, 0.0f});
 }
 
 TEST_CASE("An economy event takes its duration's whole ticks, a tick at least, asking for its "
