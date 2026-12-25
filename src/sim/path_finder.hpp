@@ -193,6 +193,7 @@ public:
     const std::vector<Cell>& path() const { return path_; }
     bool goal_fits() const { return goal_fits_; }
     const FixedHistory& history() const { return history_; }
+    void clear_history() { history_.clear(); } ///< Moho's ClearRectHistory
 
     /// in_bounds() of every cell of `r`, its far sides included, whatever it costs to reach.
     bool all_in_bounds(const OccupancyRect& r) const noexcept {

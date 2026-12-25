@@ -631,7 +631,13 @@ void PathSearch::fingerprint(Fnv& f) const {
 }
 
 Traveler::~Traveler() {
-    if (queue_) queue_->cancel(*this);
+    leave_queue();
+}
+
+void Traveler::leave_queue() {
+    if (queue_) {
+        queue_->cancel(*this);
+    }
 }
 
 PathQueue::~PathQueue() {

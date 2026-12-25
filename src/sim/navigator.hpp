@@ -46,7 +46,8 @@ public:
 
     /// Set goal with straight-line movement (legacy/fallback).
     void set_goal(const Vector3& pos);
-    /// Where an aircraft flies for its goal (CAiNavigatorAir's mCurrentTargetPos).
+    /// Where an aircraft flies for the goal it was just given, not a unit it follows
+    /// (CAiNavigatorAir::SetGoal's mGoalPos and mCurrentTargetPos).
     void set_air_target(const Vector3& at);
 
     /// `keep_spline`: a spline it is on stays, for its steering to brake along
@@ -55,7 +56,8 @@ public:
 
     const Vector3& goal() const { return goal_; }
     /// CAiNavigatorLand::GetGoalPos, its x and z: the centre of the goal cell its move took
-    /// for `unit`'s footprint, or where `unit` is while it has no move.
+    /// for `unit`'s footprint, or where `unit` is while it has no move. An aircraft's
+    /// (CAiNavigatorAir's) is the last set_air_target, height and all.
     Vector3 goal_pos(const Unit& unit) const;
     /// The goal's cells when set_goal was given them (with Moho pathing), else null.
     const OccupancyRect* square() const { return moho_square_set_ ? &moho_square_ : nullptr; }
@@ -363,6 +365,7 @@ private:
     size_t sidestep_index_ = 0; ///< its index; passed, the sidestep is done
 
     Vector3 air_hold_{};
+    Vector3 air_goal_{}; ///< CAiNavigatorAir's mGoalPos
     Vector3 gear_target_{};
     Vector3 avoid_target_{}; ///< mCollisionAvoidTarget
     Vector3 failed_goal_;

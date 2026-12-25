@@ -1237,3 +1237,65 @@ TEST_CASE("A unit waits for its transport in the cell twice the transport's bone
         CHECK(tank.navigator().goal().z == 40.5f);
     }
 }
+
+TEST_CASE("An aircraft's goal position is its goal cell's centre on the ground or the water while "
+          "it flies there, whatever unit it then follows, and its own place once there; a ground "
+          "unit's is its goal",
+          "[air_landing]") {
+    const f32 water = GENERATE(0.0f, 20.0f);
+    INFO("water at " << water);
+    const f32 surface = water > 0.0f ? water : 10.0f;
+    World w(128, water);
+    Unit& drone = *w.make("drone", 40.0f, 40.0f);
+    const osc::sim::Navigator& nav = drone.navigator();
+    CHECK(nav.goal_pos(drone).x == drone.position().x);
+    CHECK(nav.goal_pos(drone).y == drone.position().y);
+    World::move(drone, 90.7f, 64.2f);
+    tick_until([&] { w.sim.tick(); }, "the drone is on its way", 40,
+               [&] { return drone.position().x > 50.0f; });
+    REQUIRE(nav.busy());
+    const auto at_goal = [&](const Unit& u) {
+        const osc::sim::Vector3 goal = u.navigator().goal_pos(u);
+        CHECK(goal.x == 91.0f);
+        CHECK(goal.y == surface);
+        CHECK(goal.z == 64.0f);
+    };
+    at_goal(drone);
+
+    w.sim.set_recording(true);
+    w.sim.tick();
+    const osc::sim::SavedGame save = osc::sim::save_game(w.sim, "goal position");
+    REQUIRE_FALSE(save.snapshot.empty());
+    World b(128, water);
+    b.make("drone", 40.0f, 40.0f);
+    const std::string err = osc::sim::load_snapshot(b.sim, save.snapshot);
+    INFO(err);
+    REQUIRE(err.empty());
+    const auto* loaded = static_cast<Unit*>(b.sim.entity_registry().find(drone.entity_id()));
+    REQUIRE(loaded);
+    at_goal(*loaded);
+
+    const osc::sim::Vector3 followed{70.3f, 10.0f, 80.4f};
+    drone.set_path_goal(followed, w.sim.sim_context(), true);
+    REQUIRE(nav.waypoint());
+    CHECK(nav.waypoint()->x == followed.x);
+    at_goal(drone);
+
+    World::move(drone, 90.7f, 64.2f);
+    tick_until([&] { w.sim.tick(); }, "the drone's move ends", 400,
+               [&] { return drone.command_queue().empty(); });
+    REQUIRE_FALSE(nav.busy());
+    CHECK(nav.goal_pos(drone).x == drone.position().x);
+    CHECK(nav.goal_pos(drone).y == drone.position().y);
+    CHECK(nav.goal_pos(drone).z == drone.position().z);
+
+    if (water == 0.0f) {
+        Unit& tank = *w.make("tank", 20.0f, 20.0f);
+        World::move(tank, 60.7f, 20.2f);
+        w.sim.tick();
+        w.sim.tick();
+        REQUIRE(tank.navigator().busy());
+        CHECK(tank.navigator().goal_pos(tank).x == 60.7f);
+        CHECK(tank.navigator().goal_pos(tank).z == 20.2f);
+    }
+}
