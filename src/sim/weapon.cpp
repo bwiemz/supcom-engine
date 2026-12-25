@@ -426,9 +426,15 @@ bool impact_missed(const Weapon::TargetMark& target, const Entity* hit, const ch
 }
 
 u32 Weapon::fire_period() const {
-    if (rate_of_fire <= 0) return 10;
-    const f64 ticks = std::floor(10.0 / static_cast<f64>(rate_of_fire) + 0.5);
-    return static_cast<u32>(std::clamp(ticks, 1.0, 1.0e6));
+    if (rate_of_fire < 0) {
+        return 10;
+    }
+    // Moho's CFireWeaponTask::Execute: x87 fistp, a half to even, 0x80000000 for what no i32 holds
+    const f32 ticks = 10.0f / rate_of_fire;
+    if (!(ticks >= 0.0f && ticks < 2147483648.0f)) {
+        return 0x80000000u;
+    }
+    return std::max(static_cast<u32>(std::nearbyint(ticks)), 1u);
 }
 
 std::optional<Vector3> Weapon::target_point(const EntityRegistry& registry) const {
@@ -576,7 +582,12 @@ void Weapon::fire_step(Unit& owner, EntityRegistry& registry, lua_State* L, cons
     }
     const u64 destroy_before = registry.destroy_epoch();
     if (L && fires_through_script()) {
-        fire_scripted(owner, registry, L, sim);
+        // Moho's CFireWeaponTask::Execute never asks CanWeaponFire
+        if (fire_clock == 0 && !ground_fire_barred() && can_fire(owner, registry, sim)) {
+            call_script(L, "OnFire");
+            fire_clock = fire_period();
+            ++shots_at_target;
+        }
         if (registry.destroy_epoch() != destroy_before || target_entity_id != cached_target_id) {
             cached_target_id = EntityId{};
             cached_target = nullptr;
