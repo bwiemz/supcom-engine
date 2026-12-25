@@ -6,6 +6,7 @@
 #include "lua/sim_bindings.hpp"
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
+#include "sim/bone_data.hpp"
 #include "sim/prop.hpp"
 #include "sim/sim_state.hpp"
 
@@ -254,4 +255,36 @@ TEST_CASE("A falling tree told to sink stops falling and sinks", "[prop][lua]") 
     CHECK_THAT(w.height_after(20), WithinAbs(kGround - 0.2, 1e-4));
     CHECK(w.tree->fall_angle == angle);
     CHECK_THAT(up_of(*w.tree).x, WithinAbs(up.x, 1e-6));
+}
+
+TEST_CASE("A script-made prop's blueprint id is in lower case with forward slashes",
+          "[prop][lua]") {
+    BoneData bones;
+    bones.bones.emplace_back().name = "Pine06_Big_V1";
+    bones.name_to_index["Pine06_Big_V1"] = 0;
+    TreeOnGround w;
+    w.tree->set_bone_data(&bones);
+    lua_State* L = w.lua.raw();
+    const auto made_id = [&](const std::string& call) {
+        w.run(("made = " + call).c_str());
+        lua_getglobal(L, "made");
+        REQUIRE(lua_istable(L, -1));
+        lua_pushstring(L, "_c_object");
+        lua_rawget(L, -2);
+        const auto* prop = static_cast<const Entity*>(lua_touserdata(L, -1));
+        lua_pop(L, 2);
+        REQUIRE(prop);
+        return prop->blueprint_id();
+    };
+    const std::string want = "/env/evergreen/props/trees/pine06_big_v1_prop.bp";
+    for (const std::string id : {
+             "'/env/evergreen/props/trees/pine06_big_v1_prop.bp'",
+             "'/env/Evergreen/Props/Trees/Pine06_Big_V1_prop.bp'",
+             "'\\\\env\\\\evergreen\\\\props\\\\trees\\\\Pine06_Big_V1_prop.bp'",
+         }) {
+        INFO(id);
+        CHECK(made_id("CreatePropHPR(" + id + ", 1, 2, 3, 0, 0, 0)") == want);
+        CHECK(made_id("moho.prop_methods.CreatePropAtBone(tree, 'Pine06_Big_V1', " + id + ")") ==
+              want);
+    }
 }
