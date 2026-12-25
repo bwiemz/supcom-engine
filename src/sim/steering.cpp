@@ -1735,6 +1735,25 @@ void steer_stop_impl(SimState& sim, Unit& u, PreSteerSlot* pre = nullptr,
     u.stop_motion(nav.through_target());
 }
 
+/// Moho's Moving, Patrolling or Attacking, the last two set by the patrol task and the attack
+/// task (an OverCharge's too) for as long as they live, whatever task runs above them.
+bool sets_off_let_go(const Unit& u) {
+    if (u.runs_move_task()) {
+        return true;
+    }
+    if (u.command_queue().empty()) {
+        return false;
+    }
+    const UnitCommand& head = u.command_queue().front();
+    switch (head.type) {
+    case CommandType::Patrol:
+    case CommandType::AggressiveMove:
+    case CommandType::Attack:
+    case CommandType::Overcharge: return head.begun || head.from_patrol;
+    default: return head.from_patrol;
+    }
+}
+
 /// ProcessSplineMovement's mPausedForStateTransition: held still, the steering stops and
 /// does nothing more till let go. True while paused.
 bool pause_steering(SimState& sim, Unit& u, path::PathType type, const SteerGrid* grid = nullptr) {
@@ -1750,7 +1769,7 @@ bool pause_steering(SimState& sim, Unit& u, path::PathType type, const SteerGrid
     if (held) {
         return true;
     }
-    if (const Vector3* dest = nav.steer_destination()) {
+    if (const Vector3* dest = nav.steer_destination(); dest && sets_off_let_go(u)) {
         nav.spline_generate(u, *dest, type, false);
         check_moho(sim, u, nullptr, grid);
     }

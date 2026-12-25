@@ -1883,3 +1883,65 @@ TEST_CASE("With Moho pathing a meeting reads a push a unit took since its last s
     }
     CHECK(m.avoids() == pushed);
 }
+
+TEST_CASE("With Moho pathing a unit let go after a stun or a hold sets off again only if it moves, "
+          "patrols or attacks",
+          "[moho_pathing][steering]") {
+    struct Row {
+        const char* order;
+        bool sets_off;
+    };
+    const bool stun = GENERATE(true, false);
+    const Row row = GENERATE(Row{"move", true}, Row{"patrol", true}, Row{"attack-move", true},
+                             Row{"attack", true}, Row{"a guard's follow", false},
+                             Row{"no order, stepping aside", false});
+    CAPTURE(row.order, stun);
+    const std::string_view kind = row.order;
+    World w(true);
+    const Unit& mark = *w.make("pgen", 90.0f, 30.0f);
+    Unit& tank = *w.make("tank", 20.5f, 30.5f);
+    tank.add_category("DIRECTFIRE");
+    osc::sim::UnitCommand order;
+    order.target_pos = {90.5f, 10.0f, 30.5f};
+    if (kind == "move") {
+        order.type = osc::sim::CommandType::Move;
+    } else if (kind == "patrol") {
+        order.type = osc::sim::CommandType::Patrol;
+    } else if (kind == "attack-move") {
+        order.type = osc::sim::CommandType::AggressiveMove;
+    } else {
+        order.type =
+            kind == "attack" ? osc::sim::CommandType::Attack : osc::sim::CommandType::Guard;
+        order.target_id = mark.entity_id();
+    }
+    if (kind == "no order, stepping aside") {
+        tank.step_aside(order.target_pos, w.sim.sim_context());
+    } else {
+        tank.push_command(order, true);
+    }
+    tick_until([&] { w.sim.tick(); }, "it is under way", 30,
+               [&] { return tank.position().x > 22.0f; });
+    const f32 ahead = tank.navigator().spline().nodes().back().position.x;
+    REQUIRE(ahead > tank.position().x + 2.0f);
+    if (stun) {
+        tank.set_stunned(2.0);
+    } else {
+        tank.set_immobile(true);
+    }
+    for (int t = 0; t < 15; ++t) {
+        w.sim.tick();
+        REQUIRE_FALSE(tank.navigator().has_spline());
+    }
+    REQUIRE(tank.navigator().busy());
+    REQUIRE(tank.navigator().steer_destination());
+    const f32 held_at = tank.position().x;
+    tank.set_immobile(false);
+    tick_until([&] { w.sim.tick(); }, "its steering is let go", 10,
+               [&] { return !tank.navigator().steer_paused(); });
+    CHECK(tank.navigator().has_spline() == row.sets_off);
+    if (row.sets_off) {
+        CHECK(std::abs(tank.navigator().spline().nodes().front().position.x - held_at) < 0.5f);
+    } else {
+        CHECK(tank.position().x == held_at);
+    }
+}
