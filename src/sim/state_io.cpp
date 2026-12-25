@@ -27,7 +27,7 @@ namespace {
 
 constexpr char kMagic[8] = {'O', 'S', 'C', 'S', 'I', 'M', '0', '1'};
 constexpr u32 kVersion =
-    176; // 2: entities' wanted loops (M216b);
+    186; // 2: entities' wanted loops (M216b);
          // 162: Waitable multi-waiter list, Platoon per-squad target priorities;
          // 3: emitter overrides (M214d);
          // 4: jammers' fake blips (M215e); 5: intel handles (M215g);
@@ -224,6 +224,7 @@ constexpr u32 kVersion =
          // 173: a formation's groups and leaders, an attack's slot in it
          // 175: intel handles' last ticks on Moho's clock, set as they switch on
          // 176: a navigator's top-speed flags of its last waypoint
+         // 186: the units a transport's load gave a slot
 
 
 // Past any game's ids (entities_ is indexed by id: a late game's runs to a

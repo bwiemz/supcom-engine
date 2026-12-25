@@ -4501,6 +4501,9 @@ bool Unit::begin_pickup(const std::vector<Unit*>& wanted, bool announce_full, lu
                                        : std::numeric_limits<i32>::max();
     Vector3 centre{0.0f, 0.0f, 0.0f};
     bool full = false;
+    // DoTask: a ferry's or an AssistMove's load forgets the units it calls.
+    const bool forgets =
+        has_unit_state(UnitState::AssistMoving) || has_unit_state(UnitState::Ferrying);
     for (const Candidate& c : candidates) {
         const bool fits = slotted ? slots
                                         ->assign(c.unit->entity_id(), c.unit->transport_class(),
@@ -4511,7 +4514,11 @@ bool Unit::begin_pickup(const std::vector<Unit*>& wanted, bool announce_full, lu
             full = true;
             continue;
         }
-        ensure_transport_cold().pickup_ids.push_back(c.unit->entity_id());
+        auto& tc = ensure_transport_cold();
+        tc.pickup_ids.push_back(c.unit->entity_id());
+        if (!forgets) {
+            tc.pickup_slotted.push_back(c.unit->entity_id());
+        }
         centre = {centre.x + c.unit->position().x, centre.y + c.unit->position().y,
                   centre.z + c.unit->position().z};
     }
@@ -4621,15 +4628,16 @@ Unit::PickupStep Unit::pickup_step(SimContext& ctx) {
 void Unit::finish_pickup(bool completed, lua_State* L) {
     // Units that never came give their slots up (Moho removes them at the
     // timeout).
-    std::vector<EntityId> left;
+    std::vector<EntityId> slotted;
     if (transport_cold_) {
         if (transport_cold_->transport_slots) {
             for (const EntityId id : transport_cold_->pickup_ids) {
                 transport_cold_->transport_slots->release(id);
             }
         }
-        left = std::exchange(transport_cold_->pickup_ids, {});
+        transport_cold_->pickup_ids.clear();
         transport_cold_->pickup_called.clear();
+        slotted = std::exchange(transport_cold_->pickup_slotted, {});
     }
     pickup_phase_ = PickupPhase::None;
     pickup_ticks_ = 0;
@@ -4638,11 +4646,10 @@ void Unit::finish_pickup(bool completed, lua_State* L) {
     if (!completed && !order_step_ended()) {
         call_lua_method(L, "OnTransportAborted");
     }
-    // ~CUnitLoadUnits; an AssistMove's load forgets its units once they are called.
-    if (completed || !registry() || has_unit_state(UnitState::AssistMoving)) {
+    if (completed || !registry()) {
         return;
     }
-    for (const EntityId id : left) {
+    for (const EntityId id : slotted) {
         Unit* u = live_unit(*registry(), id);
         if (u && !u->is_dying() && u->transport_id() != entity_id()) {
             u->abort_move();

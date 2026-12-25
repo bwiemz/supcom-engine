@@ -2611,6 +2611,10 @@ public:
     const std::vector<EntityId>& pickup_called() const {
         return transport_cold_ ? transport_cold_->pickup_called : empty_id_vec();
     }
+    /// The units its load gave a slot, for the load's end (CUnitLoadUnits' mPickupQueue).
+    const std::vector<EntityId>& pickup_slotted() const {
+        return transport_cold_ ? transport_cold_->pickup_slotted : empty_id_vec();
+    }
     const std::vector<EntityId>& load_requested() const {
         return transport_cold_ ? transport_cold_->load_requested : empty_id_vec();
     }
@@ -3437,7 +3441,7 @@ private:
     enum class PickupStep : u8 { Running, Done, Gone };
     PickupStep pickup_step(SimContext& ctx);
     /// End the pickup (~CUnitLoadUnits): slots of units that never came are given up, and unless
-    /// it `completed` those units stop.
+    /// it `completed` the units it gave a slot that aren't aboard stop.
     void finish_pickup(bool completed, lua_State* L);
     /// A transport at its drop (M206n, Moho's CUnitUnloadUnits): it comes
     /// down to its hover height, then sets down the cargo (`ids`, or all of
@@ -3710,6 +3714,7 @@ private:
         std::vector<EntityId> retrieve_ids;
         std::vector<EntityId> pickup_ids;
         std::vector<EntityId> pickup_called;
+        std::vector<EntityId> pickup_slotted;
         std::vector<EntityId> load_requested;
         std::unique_ptr<TransportSlots> transport_slots;
         Vector3 pickup_center{};

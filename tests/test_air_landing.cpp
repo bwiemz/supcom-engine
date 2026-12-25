@@ -1416,6 +1416,42 @@ TEST_CASE("A transport killed by a script its load runs ends that load once",
     CHECK(w.hears("moho.entity_methods.Destroy(ferry)") == "ferry OnDestroy; ");
 }
 
+TEST_CASE("A load that fails stops a unit it gave a slot that left for another order, not one it "
+          "gave none",
+          "[air_landing][transport]") {
+    Boarding w;
+    Unit& ferry = w.make("ferry", "ferry", 40.0f, 40.0f);
+    ferry.set_transport_capacity(2);
+    Unit& left = w.make("left", "tank", 44.0f, 40.0f);
+    Unit& late = w.make("late", "tank", 40.0f, 60.0f);
+    Unit& refused = w.make("refused", "tank", 40.0f, 80.0f);
+    for (Unit* u : {&left, &late, &refused}) {
+        w.board(*u, ferry);
+    }
+    osc::sim::UnitCommand own;
+    own.type = osc::sim::CommandType::TransportLoad;
+    own.target_id = ferry.entity_id();
+    ferry.push_command(own, true);
+    tick_until([&] { w.sim.tick(); }, "the ferry is at the pickup", 400,
+               [&] { return ferry.pickup_ready(); });
+    REQUIRE(ferry.pickup_ids() ==
+            std::vector<osc::sim::EntityId>{left.entity_id(), late.entity_id()});
+    REQUIRE(std::count(ferry.pickup_called().begin(), ferry.pickup_called().end(),
+                       left.entity_id()) == 1);
+
+    World::move(left, 44.0f, 120.0f);
+    World::move(refused, 40.0f, 120.0f);
+    w.sim.tick();
+    REQUIRE(ferry.pickup_ids() == std::vector<osc::sim::EntityId>{late.entity_id()});
+    REQUIRE(left.navigator().busy());
+    REQUIRE(refused.navigator().busy());
+
+    w.run("IssueClearCommands({ferry})");
+    CHECK_FALSE(ferry.pickup_running());
+    CHECK_FALSE(left.navigator().busy());
+    CHECK(refused.navigator().busy());
+}
+
 TEST_CASE("A beam up cut short is told of first, and the tank falls from where it is once it has "
           "risen",
           "[air_landing][transport]") {
