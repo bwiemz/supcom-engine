@@ -383,7 +383,7 @@ struct UnitCommand {
     /// move that was the unit's last order settled on, as it started, and the
     /// target it was for (runtime state; see Unit::begin_order). A Guard's:
     /// its place by what it guards (Unit::guard_place), kept once its
-    /// reservation is freed.
+    /// reservation is freed, or in its formation (Unit::guard_point_place).
     bool goal_prepared = false;
     Vector3 prepared_goal;
     Vector3 prepared_for;

@@ -1317,17 +1317,24 @@ TEST_CASE("A group no formation fits is given no patrol and no guard on the grou
     CHECK(w.click("RULEUCC_Patrol", 30, 90));
 }
 
-TEST_CASE("The sim keeps a plain patrol, guard or attack given a formation at its own place, moved "
-          "or not",
+namespace {
+
+void attack_formation(lua_State* L) {
+    const std::string chunk = "function import(path) return { AttackFormation = function() "
+                              "return { { -5, 0, {}, 0, true }, { 5, 0, {}, 0, true } } end } "
+                              "end function EntityCategoryContains() return true end";
+    REQUIRE(luaL_loadbuffer(L, chunk.data(), chunk.size(), "formations") == 0);
+    REQUIRE(lua_pcall(L, 0, 0, 0) == 0);
+}
+
+} // namespace
+
+TEST_CASE("The sim keeps a plain patrol or attack given a formation at its own place, moved or not",
           "[order_edit][input][formation]") {
-    for (const char* cap : {"RULEUCC_Patrol", "RULEUCC_Guard", "RULEUCC_Attack"}) {
+    for (const char* cap : {"RULEUCC_Patrol", "RULEUCC_Attack"}) {
         CAPTURE(cap);
         GroupWorld w;
-        const std::string chunk = "function import(path) return { AttackFormation = function() "
-                                  "return { { -5, 0, {}, 0, true }, { 5, 0, {}, 0, true } } end } "
-                                  "end function EntityCategoryContains() return true end";
-        REQUIRE(luaL_loadbuffer(w.L, chunk.data(), chunk.size(), "formations") == 0);
-        REQUIRE(lua_pcall(w.L, 0, 0, 0) == 0);
+        attack_formation(w.L);
         const bool attack = std::string(cap) == "RULEUCC_Attack";
         REQUIRE(w.click(cap, 60, attack ? 60.0f : 90.0f));
         w.ticks(3);
@@ -1351,6 +1358,44 @@ TEST_CASE("The sim keeps a plain patrol, guard or attack given a formation at it
             check();
         }
     }
+}
+
+TEST_CASE("A guard of the ground given a formation takes places in it about its point, moved or "
+          "not",
+          "[order_edit][input][formation]") {
+    GroupWorld w;
+    attack_formation(w.L);
+    osc::blueprints::UnitFootprints footprints;
+    footprints.main.size_x = 1;
+    footprints.main.size_z = 1;
+    footprints.main.caps = osc::blueprints::occupancy::kLand;
+    footprints.main.max_slope = 0.75f;
+    for (Unit* u : {&w.a, &w.b}) {
+        u->set_footprints(footprints);
+        lua_newtable(w.L);
+        u->set_lua_table_ref(luaL_ref(w.L, LUA_REGISTRYINDEX));
+    }
+    REQUIRE(w.click("RULEUCC_Guard", 60, 90));
+    w.ticks(3);
+    const auto check = [&](osc::f32 x, osc::f32 z) {
+        std::vector<osc::sim::Vector3> places;
+        for (const Unit* u : {&w.a, &w.b}) {
+            REQUIRE(u->command_queue().size() == 1);
+            const UnitCommand& c = u->command_queue().front();
+            CHECK(c.formation == "AttackFormation");
+            CHECK_FALSE(c.formed);
+            REQUIRE(c.goal_prepared);
+            places.push_back(c.prepared_goal);
+        }
+        CHECK(std::hypot(places[0].x - places[1].x, places[0].z - places[1].z) > 20);
+        CHECK(std::abs((places[0].x + places[1].x) * 0.5f - x) <= 1);
+        CHECK(std::abs((places[0].z + places[1].z) * 0.5f - z) <= 1);
+    };
+    check(60, 90);
+    w.sim->submit_callback(retarget(w.a.command_queue().back().command_id, w.both(), 90, 30));
+    w.ticks(8);
+    CHECK(w.a.command_queue().back().target_pos.x == 90.0f);
+    check(90, 30);
 }
 
 TEST_CASE("A drag formation's scripts are formations.lua's air or surface ones", "[formation]") {

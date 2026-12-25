@@ -3112,8 +3112,8 @@ UnitCommand SimState::with_formation(const std::vector<EntityId>& unit_ids,
         (unit_ids.size() < 2 || !has_formation_script(L_, command.formation))) {
         command.formation.clear();
     }
-    command.formed =
-        takes_formation(command) && command.form_move && command.type != CommandType::Attack;
+    command.formed = takes_formation(command) && command.form_move &&
+                     command.type != CommandType::Attack && command.type != CommandType::Guard;
     return command;
 }
 

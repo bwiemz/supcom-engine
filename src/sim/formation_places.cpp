@@ -70,6 +70,7 @@ bool takes_formation(const UnitCommand& cmd) {
     case CommandType::AggressiveMove: return true;
     case CommandType::Patrol: return cmd.form_move;
     case CommandType::Attack: return true;
+    case CommandType::Guard: return !cmd.target_id;
     default: return false;
     }
 }
