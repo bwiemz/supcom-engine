@@ -2301,3 +2301,69 @@ TEST_CASE("A slider's and a storage manipulator's offsets are turned by their bo
     CHECK_FALSE(still.changed);
     CHECK(place(still.local[0]) == straight);
 }
+
+namespace {
+
+struct ScriptedUnit {
+    lua::LuaState lua;
+    SimState sim{lua.raw(), nullptr};
+    BoneData bd;
+    Unit* unit = nullptr;
+
+    explicit ScriptedUnit(BoneData bones) : bd(std::move(bones)) {
+        lua::register_sim_bindings(lua, sim);
+        lua::register_moho_bindings(lua, sim);
+        sim.set_anim_cache(std::make_unique<AnimCache>(nullptr));
+        auto owned = std::make_unique<Unit>();
+        owned->set_bone_data(&bd);
+        owned->init_animated_bones();
+        unit = owned.get();
+        sim.entity_registry().register_entity(std::move(owned));
+        set_lua_handle(lua.raw(), "u", *unit);
+    }
+
+    void run(const std::string& script) {
+        const auto ran = lua.do_string(script);
+        INFO(script << ": " << (ran.ok() ? std::string() : ran.error().message));
+        REQUIRE(ran.ok());
+    }
+};
+
+} // namespace
+
+TEST_CASE("SetHeadingPitch writes the angles it is given, outside the arc too, and returns nothing",
+          "[pose][aim][lua]") {
+    struct Arm {
+        const char* make;
+        f32 back;
+    };
+    for (const Arm& arm : {Arm{"a = CreateAimController(u, 'gun', 'root', 'child') "
+                               "a:SetFiringArc(-30, 30, 90, -30, 30, 90)",
+                               1.0f},
+                           Arm{"a = CreateBuilderArmController(u, 'root', 'child') "
+                               "a:SetAimingArc(-30, 30, 90, -30, 30, 90)",
+                               0.25f}}) {
+        INFO(arm.make);
+        ScriptedUnit s(make_two_bones());
+        s.run(arm.make);
+        const auto& aim = static_cast<const AimManipulator&>(*s.unit->manipulators()[0]);
+
+        s.run("a:SetHeadingPitch(0.25, -0.125)");
+        CHECK(aim.heading() == 0.25f);
+        CHECK(aim.pitch() == -0.125f);
+
+        s.run("a:SetHeadingPitch(1.25, -1)");
+        CHECK(aim.heading() == 1.25f);
+        CHECK(aim.pitch() == -1.0f);
+        s.unit->tick_manipulators(0.1f, s.lua.raw());
+        CHECK_THAT(aim.heading(), WithinAbs(1.25 - 0.15707963 * arm.back, 1e-6));
+        CHECK_THAT(aim.pitch(), WithinAbs(-1.0 + 0.15707963 * arm.back, 1e-6));
+
+        s.run("a:SetFiringArc(-180, 180, 90, -90, 90, 90) a:SetHeadingPitch(4, 2)");
+        CHECK(aim.heading() == 4.0f);
+        CHECK(aim.pitch() == 2.0f);
+
+        s.run("count = function(...) return arg.n end "
+              "assert(count(a:SetHeadingPitch(0, 0)) == 0)");
+    }
+}

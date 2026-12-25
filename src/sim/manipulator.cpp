@@ -548,13 +548,6 @@ namespace {
 constexpr f32 kPi = 3.14159265358979f;
 constexpr f32 kDegToRad = kPi / 180.0f;
 
-/// An angle difference wrapped to [-pi, pi].
-f32 wrap_angle(f32 a) {
-    while (a > kPi) a -= 2.0f * kPi;
-    while (a < -kPi) a += 2.0f * kPi;
-    return a;
-}
-
 Vector3 sub(const Vector3& a, const Vector3& b) {
     return {a.x - b.x, a.y - b.y, a.z - b.z};
 }
@@ -783,15 +776,10 @@ void AimManipulator::set_aim_heading_offset(f32 degrees) {
 }
 
 void AimManipulator::set_heading_pitch(f32 h, f32 p) {
-    const f32 prev_h = heading_;
-    const f32 prev_p = pitch_;
-    const bool full_circle = yaw_max_ - yaw_min_ >= 2.0f * kPi - 1e-4f;
-    const f32 next_h = full_circle ? wrap_angle(h) : std::clamp(h, yaw_min_, yaw_max_);
-    const f32 next_p = std::clamp(p, pitch_min_, pitch_max_);
-    if (next_h != prev_h || next_p != prev_p) {
+    if (h != heading_ || p != pitch_) {
         if (owner_ && !owner_->in_manipulator_tick()) owner_->ensure_pose();
-        heading_ = next_h;
-        pitch_ = next_p;
+        heading_ = h;
+        pitch_ = p;
         settled_ = false;
         mark_owner_pose_dirty();
     }

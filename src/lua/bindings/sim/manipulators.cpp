@@ -457,8 +457,7 @@ static int aim_SetHeadingPitch(lua_State* L) {
             static_cast<f32>(lua_tonumber(L, 2)),
             static_cast<f32>(lua_tonumber(L, 3)));
     }
-    lua_pushvalue(L, 1); // setters return self for chaining
-    return 1;
+    return 0;
 }
 
 static int aim_GetHeadingPitch(lua_State* L) {
