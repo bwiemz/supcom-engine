@@ -12346,10 +12346,12 @@ void test_beam_weapon(TestContext& ctx) {
         end
         if ticks[3] - ticks[1] ~= 7 then error('the next shot came ' .. (ticks[3] - ticks[1]) .. ' ticks on') end
     )");
-    lua_check("Test 3: a continuous beam checks every other tick (interval 1)", R"(
+    lua_check("Test 3: a continuous beam checks twice on the tick it starts, then every other tick",
+              R"(
         local ticks = {}
         for _, i in __osc_ml.__osc_impacts do table.insert(ticks, i.tick) end
-        for k = 2, 50 do
+        if ticks[2] ~= ticks[1] then error('it starts with checks at ' .. ticks[1] .. ' and ' .. ticks[2]) end
+        for k = 3, 50 do
             if ticks[k] - ticks[k - 1] ~= 2 then error('checks at ' .. ticks[k - 1] .. ' and ' .. ticks[k]) end
         end
     )");

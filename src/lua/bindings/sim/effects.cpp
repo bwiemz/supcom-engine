@@ -381,12 +381,15 @@ static int collision_beam_SetBeamFx(lua_State* L) {
         ent->set_beam_fx_ref(ref);
     }
 
-    // arg3 = checkCollision: a continuous beam checks at once, and the next
-    // check comes its interval + 1 ticks later.
+    // arg3 = checkCollision: a check that leaves the countdown alone, as Moho's SetBeamFx
     if (lua_toboolean(L, 3) && ent->beam_enabled()) {
         if (auto* sim = get_sim(L)) {
-            sim::check_collision_beam(*sim, L, ent->entity_id(),
-                                      ent->stepped_tick() != sim->tick_count());
+            const sim::EntityId id = ent->entity_id();
+            const u32 clock = ent->beam_setup().check_clock;
+            sim::check_collision_beam(*sim, L, id);
+            if (sim::Entity* beam = sim->entity_registry().find(id)) {
+                beam->beam_setup().check_clock = clock;
+            }
         }
     }
     return 0;
