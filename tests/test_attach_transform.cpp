@@ -28,6 +28,7 @@ using Catch::Matchers::WithinAbs;
 
 namespace {
 
+const Quaternion kLevel{};
 const Quaternion kHalfTurn{0.0f, 1.0f, 0.0f, 0.0f};
 
 /// No lane is zero.
@@ -214,5 +215,54 @@ TEST_CASE("A unit a script attaches by no bone hangs by its centre at -1, else b
         const BonePose held = compose_moho(at_of(holder), centre(1.6f));
         scene.sim.tick();
         check_same(at_of(cargo), attached(by_centre ? centre(1.1f) : BonePose{}, held));
+    }
+}
+
+TEST_CASE("A unit aboard hangs by its AttachPoint, turned as that is in its model", "[attach]") {
+    const std::vector<Joint> ferry_joints{
+        {"root", {}},
+        {"Attachpoint01",
+         {{0.9f, -0.35f, 1.7f}, quat_normalized_moho({0.05f, 0.1f, -0.02f, 1.0f})}}};
+    for (const bool level : {true, false}) {
+        for (const bool turned : {true, false}) {
+            CAPTURE(level, turned);
+            const std::vector<Joint> cargo_joints{
+                {"root", {{}, turned ? kHalfTurn : kLevel}},
+                {"AttachPoint", {{0.21f, 0.83f, -0.37f}, kLevel}}};
+            Scene scene;
+            Unit& ferry = scene.make("ferry", ferry_joints,
+                                     {{40.3f, 21.7f, 33.1f}, level ? kLevel : tilted()}, 1.6f);
+            Unit& cargo = scene.make("cargo", cargo_joints, cargo_at(), 1.1f);
+            const BonePose point = composite(skeleton(ferry_joints), 1, at_of(ferry));
+
+            const BonePose boarding = own_bone(skeleton(cargo_joints), 1, at_of(cargo));
+            cargo.attach_to_transport(&ferry, scene.sim.entity_registry(), scene.state.raw());
+            REQUIRE(cargo.transport_id() == ferry.entity_id());
+            check_same(at_of(cargo), attached(boarding, point));
+
+            scene.sim.tick();
+            const BonePose riding = own_bone(skeleton(cargo_joints), 1, at_of(cargo));
+            scene.sim.tick();
+            check_same(at_of(cargo), attached(riding, point));
+            CHECK_THAT(alike(cargo.pending_orientation(), point.rotation),
+                       WithinAbs(turned ? 0.0f : 1.0f, 1e-5));
+        }
+    }
+}
+
+TEST_CASE("A stored unit's centre is on its carrier's, turned as the carrier", "[attach]") {
+    for (const bool level : {true, false}) {
+        CAPTURE(level);
+        Scene scene;
+        Unit& carrier = scene.make("carrier", holder_joints(),
+                                   {{40.3f, 21.7f, 33.1f}, level ? kLevel : tilted()}, 1.6f);
+        Unit& cargo = scene.make("cargo", hooked_joints(), cargo_at(), 1.1f);
+        const BonePose want = attached(centre(1.1f), compose_moho(at_of(carrier), centre(1.6f)));
+        carrier.add_to_storage(cargo, scene.sim.entity_registry(), scene.state.raw());
+        REQUIRE(carrier.is_stored_unit(cargo.entity_id()));
+        check_same(at_of(cargo), want);
+        scene.sim.tick();
+        check_same(at_of(cargo), want);
+        CHECK(alike(cargo.pending_orientation(), carrier.pending_orientation()) > 0.99999f);
     }
 }

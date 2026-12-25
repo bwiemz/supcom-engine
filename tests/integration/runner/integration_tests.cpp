@@ -15145,18 +15145,19 @@ void test_carrier(TestContext& ctx) {
         __osc_touchable = __osc_planes[1].CanTakeDamage and 1 or 0
     )");
     ctx.sim.tick();
-    const auto at = [](const osc::sim::Unit& a, const osc::sim::Unit& b) {
-        const osc::f32 dx = a.position().x - b.position().x, dy = a.position().y - b.position().y,
-                       dz = a.position().z - b.position().z;
+    const auto apart = [](const osc::sim::Unit& a, const osc::sim::Unit& b) {
+        const osc::sim::Vector3 ca = a.bone_world_transform(-1).position;
+        const osc::sim::Vector3 cb = b.bone_world_transform(-1).position;
+        const osc::f32 dx = ca.x - cb.x, dy = ca.y - cb.y, dz = ca.z - cb.z;
         return std::sqrt(dx * dx + dy * dy + dz * dz);
     };
     check(first->transport_id() == carrier->entity_id() &&
               carrier->is_stored_unit(first->entity_id()) && first->has_unit_state("Attached") &&
-              at(*first, *carrier) < 0.01f && number("__osc_touchable") == 0 &&
+              apart(*first, *carrier) < 0.01f && number("__osc_touchable") == 0 &&
               carrier->cargo_ids().empty(),
           fmt::format("a stored plane rides inside, attached and untouchable ({:.2f} off, "
                       "touchable {})",
-                      at(*first, *carrier), number("__osc_touchable")));
+                      apart(*first, *carrier), number("__osc_touchable")));
 
     // Full at 50: the 51st isn't taken.
     lua(R"(

@@ -4,6 +4,7 @@
 #include "core/test_status.hpp"
 #include "blueprints/blueprint_store.hpp"
 #include "sim/air_combat.hpp"
+#include "sim/attach_transform.hpp"
 #include "sim/blueprint_categories.hpp"
 #include "sim/bone_data.hpp"
 #include "sim/build_site_props.hpp"
@@ -4572,21 +4573,20 @@ f32 Unit::transport_load_factor(const EntityRegistry& registry) const {
 void Unit::hang_from(const Unit& transport) {
     const TransportSlots* slots = transport.built_transport_slots();
     const TransportSlots::Slot* slot = slots ? slots->slot_of(entity_id()) : nullptr;
-    if (!slot) {
+    if (const auto& cargo = transport.cargo_ids();
+        !slot && std::find(cargo.begin(), cargo.end(), entity_id()) != cargo.end()) {
+        // A transport without attach points, which Moho never loads.
         set_position(transport.pending_position());
         return;
     }
-    const Vector3 at = transport.bone_world_position(slot->bone);
-    const Quaternion facing =
-        quat_multiply(transport.pending_orientation(), transport.bone_pose(slot->bone).rotation);
-    // Our AttachPoint bone, or our centre (Moho's bone -1: half our height up).
-    Vector3 anchor{0.0f, size_y_ * 0.5f, 0.0f};
-    if (bone_data() && bone_data()->is_valid(slot->unit_bone)) {
-        anchor = bone_pose(slot->unit_bone).position;
-    }
-    const Vector3 offset = quat_rotate(facing, anchor);
-    set_position({at.x - offset.x, at.y - offset.y, at.z - offset.z});
-    set_orientation(facing);
+    // Stored: Moho's TransportAddToStorage.
+    const i32 own_bone = slot ? slot->unit_bone : -1;
+    const i32 held_by = slot ? slot->bone : -1;
+    const BonePose at =
+        attached_moho(unit_bone_local_transform(*this, own_bone),
+                      compose_moho(BonePose{}, transport.bone_world_transform(held_by)));
+    set_position(at.position);
+    set_orientation(at.rotation);
 }
 
 void Unit::release_stale_slots(const EntityRegistry& registry) {
