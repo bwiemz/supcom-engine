@@ -311,8 +311,9 @@ if(OSC_LINT AND OSC_BUILD_TESTS)
              COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/clang_tidy_ratchet.py
                      -p ${CMAKE_BINARY_DIR}
              WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-    # The full-repository scan can exceed 30 minutes on small CI runners.
-    set_tests_properties(lint.clang_tidy PROPERTIES LABELS "lint" TIMEOUT 3600)
+    # The full-repository scan takes 30 to 60 minutes on CI's runners, depending on the
+    # runner, and has gone past an hour; 90 minutes leaves it room.
+    set_tests_properties(lint.clang_tidy PROPERTIES LABELS "lint" TIMEOUT 5400)
 endif()
 if(OSC_BUILD_TESTS)
     osc_gate_tests_retail_only()
