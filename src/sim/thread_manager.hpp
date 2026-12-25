@@ -87,6 +87,9 @@ public:
     /// again at `current_tick`), and clear the waiter.
     void wake(Waitable& w, u32 current_tick);
 
+    /// Kill the threads parked on `w`, which is destroyed (Moho's ~CTaskEvent).
+    void kill_waiters(Waitable& w);
+
     /// Moho's thread calls, for a Lua state whose manager registered itself:
     /// CurrentThread() -> the running thread's handle (ForkThread's);
     /// SuspendCurrentThread() -> it sleeps until ResumeThread(handle), as
@@ -149,6 +152,9 @@ private:
     void clear_ref_slot(int ref);
     i32 lookup_ref_slot(int ref) const;
     void mark_dead(size_t slot);
+    /// `kind`: lhost.h's LUA_THREAD_*. True: the thread runs again at once.
+    bool settle(size_t slot, int kind, int ticks, void* waitable, i32 now);
+    void end_with_error(size_t slot, const std::string& message);
     /// CTaskThread::Unstage: the thread joins its stage's list at the end.
     void requeue(i32 slot, i32 wake_tick);
     void splice_pending();

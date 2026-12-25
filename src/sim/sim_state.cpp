@@ -3988,21 +3988,32 @@ void SimState::tick_economy_events() {
             evt.step();
         }
     });
-    // Wake threads waiting on completed/cancelled events
     economy_events_.for_each([&](EconomyEvent& evt) {
         if ((evt.is_done() || evt.is_cancelled()) && evt.callback_ref() >= 0) {
             luaL_unref(L_, LUA_REGISTRYINDEX, evt.callback_ref());
             evt.set_callback_ref(LUA_NOREF);
         }
-        if ((evt.is_done() || evt.is_cancelled()) && evt.has_waiting_thread())
+        if (evt.is_done()) {
             thread_manager_.wake(evt, tick_count_);
+        } else if (evt.is_cancelled()) {
+            thread_manager_.kill_waiters(evt);
+        }
         // gc() frees finished events now; detach the script's handle first.
         if ((evt.is_done() || evt.is_cancelled()) && evt.lua_table_ref() >= 0) {
             lua_rawgeti(L_, LUA_REGISTRYINDEX, evt.lua_table_ref());
             if (lua_istable(L_, -1)) {
                 lua_pushstring(L_, "_c_object");
-                lua_pushnil(L_);
+                if (evt.is_cancelled()) {
+                    lua_pushlightuserdata(L_, nullptr);
+                } else {
+                    lua_pushnil(L_);
+                }
                 lua_rawset(L_, -3);
+                if (!evt.is_cancelled()) {
+                    lua_pushstring(L_, "_c_finished");
+                    lua_pushboolean(L_, 1);
+                    lua_rawset(L_, -3);
+                }
             }
             lua_pop(L_, 1);
             luaL_unref(L_, LUA_REGISTRYINDEX, evt.lua_table_ref());

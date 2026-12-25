@@ -58,6 +58,7 @@ public:
     /// Registry ref to the script's handle table (LUA_NOREF if none): the
     /// handle's _c_object is nulled before the registry frees a finished
     /// event, since scripts RemoveEconomyEvent() it after WaitFor returns.
+    /// Moho keeps a finished event until then: _c_finished marks its handle.
     int lua_table_ref() const { return lua_table_ref_; }
     void set_lua_table_ref(int ref) { lua_table_ref_ = ref; }
 private:
