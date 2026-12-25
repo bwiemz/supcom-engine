@@ -232,10 +232,15 @@ static int brain_GetArmyIndex(lua_State* L) {
     return 1;
 }
 
-/// brain:NumCurrentlyBuilding(built_category, builder_category) — how many of
-/// this army's units matching builder_category are building something that
-/// matches built_category (retail build conditions cap parallel builds).
+/// brain:NumCurrentlyBuilding(built_category, builder_category)
+/// (Moho's cfunc_CAiBrainNumCurrentlyBuildingL)
 static int brain_NumCurrentlyBuilding(lua_State* L) {
+    const int args = lua_gettop(L);
+    if (args != 3) {
+        return arg_count_error(
+            L, "brain:NumCurrentlyBuilding( entityCategoryOfBuildee, entityCategoryOfBuilder )", 3,
+            args);
+    }
     auto* brain = check_brain(L);
     auto* sim = get_sim(L);
     if (!brain || !sim || !is_category_arg(L, 2) || !is_category_arg(L, 3)) {
@@ -246,13 +251,22 @@ static int brain_NumCurrentlyBuilding(lua_State* L) {
     const CategoryMatcher builder_category(L, 3);
     const CategoryMatcher target_category(L, 2);
     sim->entity_registry().for_each_army_unit(brain->index(), [&](const sim::Unit& builder) {
-        if (builder.destroyed() || !builder.is_building()) return;
-        const auto* target = sim->entity_registry().find(builder.build_target_id());
-        if (!target || target->destroyed() || !target->is_unit()) return;
-        if (!builder_category.matches(builder.category_bits())) return;
-        if (!target_category.matches(static_cast<const sim::Unit*>(target)->category_bits()))
+        if (builder.destroyed() || builder.is_dying()) {
             return;
-        ++count;
+        }
+        const bool builds = (builder.is_building() && !builder.build_repairs()) ||
+                            builder.has_unit_state(sim::UnitState::Building);
+        if (!builds && !builder.upgrades()) {
+            return;
+        }
+        const auto* focus = sim->entity_registry().find(builder.focus_id());
+        if (!focus || focus->destroyed() || !focus->is_unit()) {
+            return;
+        }
+        if (builder_category.matches(builder.category_bits()) &&
+            target_category.matches(static_cast<const sim::Unit*>(focus)->category_bits())) {
+            ++count;
+        }
     });
     lua_pushnumber(L, count);
     return 1;

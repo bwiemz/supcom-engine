@@ -353,3 +353,37 @@ TEST_CASE("DecideWhatToBuild's wrong arguments", "[sim][ai][factory]") {
     CHECK_THAT(w.eval("brain:DecideWhatToBuild(eng, 'A', {{1, 'mex1'}})"),
                ContainsSubstring("attempt to get as string a number value"));
 }
+
+TEST_CASE("NumCurrentlyBuilding counts those who build or upgrade, not those who help",
+          "[sim][ai][factory]") {
+    World w;
+    Unit& eng = w.make("eng", "engineer", 20);
+    Unit& helper = w.make("helper", "engineer", 24);
+    Unit& fac = w.make("fac", "fac1", 60);
+    w.run("IssueBuildMobile({eng}, {22, 10, 26}, 'mex1', {}) IssueUpgrade({fac}, 'fac2')");
+    w.until("both builds begin", [&] { return eng.is_building() && fac.is_building(); });
+    w.run("site = eng:GetUnitBeingBuilt()");
+    const auto count = [&](const std::string& buildee, const std::string& builder) {
+        return w.eval("brain:NumCurrentlyBuilding(categories." + buildee + ", categories." +
+                      builder + ")");
+    };
+    CHECK(count("mex1", "ENGINEER") == "1");
+    w.run("IssueRepair({helper}, site)");
+    w.until("the help begins", [&] { return helper.build_repairs(); });
+    REQUIRE(helper.build_target_id() == eng.build_target_id());
+    CHECK(count("mex1", "ENGINEER") == "1");
+    CHECK(count("mex2", "ENGINEER") == "0");
+    CHECK(count("mex1", "FACTORY") == "0");
+    CHECK(count("fac2", "FACTORY") == "1");
+    CHECK(count("STRUCTURE", "ALLUNITS") == "2");
+    w.run("eng:Kill()");
+    CHECK(count("mex1", "ENGINEER") == "0");
+}
+
+TEST_CASE("NumCurrentlyBuilding takes two categories", "[sim][ai][factory]") {
+    World w;
+    CHECK_THAT(w.eval("brain:NumCurrentlyBuilding(categories.TECH1)"),
+               ContainsSubstring("expected 3 args, but got 2"));
+    CHECK_THAT(w.eval("brain:NumCurrentlyBuilding(categories.TECH1, categories.TECH1, 1)"),
+               ContainsSubstring("expected 3 args, but got 4"));
+}
