@@ -656,11 +656,16 @@ TEST_CASE("A guarding engineer walks up to a factory, or to the reclaim it is ha
     REQUIRE(osc::sim::outranks(*eng, *standing));
     if (work == "reclaim") {
         eng->add_category("RECLAIM");
+        run_lua(g.L, "__blueprints.builder = { Economy = { BuildableCategory = { 'ENGINEER' } } }");
+        eng->set_blueprint_id("builder");
     }
-    const Unit* const wreck = still(sim, 1, 62.5f, 50.5f);
+    Unit* const wreck = still(sim, 1, 62.5f, 50.5f);
+    wreck->add_category("RECLAIMABLE");
     const auto tick = [&] {
         if (work == "reclaim") {
             ward->set_reclaim_target_id(wreck->entity_id());
+            ward->set_focus_entity_id(wreck->entity_id());
+            ward->set_unit_state("Reclaiming", true);
         }
         sim.tick();
     };

@@ -2738,6 +2738,7 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, SimContext& ctx) {
         // Each tick it wears the unit down, the task makes it its focus
         // (Unit::SetFocusEntity in CUnitReclaimTask's Starting state):
         // OnAssignedFocusEntity, before the unit loses its health.
+        focus_entity_id_ = target_id;
         notify_focus_assigned(L);
         if (order_step_ended()) {
             return OrderStep::Gone;
@@ -2773,6 +2774,7 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, SimContext& ctx) {
         reclaim_wait_ = 2;
         // The wreck is its focus now (SetFocusEntity on what
         // CreateWreckageProp returned).
+        focus_entity_id_ = wreck_id;
         notify_focus_assigned(L);
         if (order_step_ended()) {
             return OrderStep::Gone;
@@ -3484,7 +3486,6 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
     // tools/moho_probes `rebuild`).
     static const CategoryName kRebuilder{"REBUILDER"};
     static const CategoryName kFactory{"FACTORY"};
-    static const CategoryName kReclaim{"RECLAIM"};
     const bool rebuilder = has_category(kRebuilder);
     auto* target = registry.find(cmd.target_id);
     if (!target || target->destroyed() || !target->is_unit()) {
@@ -3608,14 +3609,11 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
         return false;
     };
     bool working = false;
-    const bool reclaims = has_category(kReclaim) && build_rate_ > 0 && guard_binds(*target_unit);
-    const Entity* guarded_reclaim = reclaims && target_unit->is_reclaiming()
-                                        ? registry.find(target_unit->reclaim_target_id())
-                                        : nullptr;
-    if (guarded_reclaim && !guarded_reclaim->destroyed() && guarded_reclaim->reclaimable()) {
+    const Entity* guarded_reclaim = guard_reclaim_target(*target_unit, ctx);
+    if (guarded_reclaim && guarded_reclaim->reclaimable()) {
         // Assist reclaim: contribute reclaim power
         working = true;
-        EntityId target_reclaim_id = target_unit->reclaim_target_id();
+        const EntityId target_reclaim_id = guarded_reclaim->entity_id();
         if (reclaim_target_id_ != target_reclaim_id && hands_out(*guarded_reclaim)) {
             return held();
         }
@@ -3742,18 +3740,26 @@ bool Unit::guard_ends_for_builder(const UnitCommand& cmd, Unit* ward, SimContext
 
 bool Unit::guard_finds_work(Unit* ward, const Vector3& point, SimContext& ctx) {
     static const CategoryName kRepair{"REPAIR"};
-    static const CategoryName kReclaim{"RECLAIM"};
     if (!ward) {
         return has_category(kRepair) && guard_point_candidate(point, ctx);
     }
-    if (has_category(kReclaim) && ward->is_reclaiming() && ctx.L &&
-        blueprint_builds(ctx.L, blueprint_id())) {
-        const Entity* focus = ctx.registry.find(ward->reclaim_target_id());
-        if (focus && !focus->destroyed()) {
-            return true;
-        }
+    return guard_reclaim_target(*ward, ctx) ||
+           (has_category(kRepair) && guard_assist_candidate(*ward, ctx));
+}
+
+Entity* Unit::guard_reclaim_target(const Unit& ward, const SimContext& ctx) const {
+    static const CategoryName kReclaim{"RECLAIM"};
+    static const CategoryName kRebuilder{"REBUILDER"};
+    if (!has_category(kReclaim) || !guard_binds(ward) ||
+        !ward.has_unit_state(UnitState::Reclaiming)) {
+        return nullptr;
     }
-    return has_category(kRepair) && guard_assist_candidate(*ward, ctx);
+    // Moho's Unit::Unit makes an AiBuilder for BuildableCategories or REBUILDER
+    if (!has_category(kRebuilder) && !(ctx.L && blueprint_builds(ctx.L, blueprint_id()))) {
+        return nullptr;
+    }
+    Entity* focus = ctx.registry.find(ward.focus_entity_id());
+    return focus && !focus->destroyed() ? focus : nullptr;
 }
 
 const UnitCommand* Unit::guard_build_to_take_up(const Unit& ward, SimContext& ctx) const {

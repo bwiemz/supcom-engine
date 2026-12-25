@@ -412,14 +412,15 @@ static int unit_GetGuardedUnit(lua_State* L) {
 }
 
 // GetFocusUnit(): return the unit this unit is actively building/assisting/
-// capturing/repairing (Moho's focus entity: a repair task's is its target).
+// capturing/repairing (Moho's focus entity: a repair task's is its target),
+// else the focus its reclaim or a script set, when that is a unit.
 // FAF's UpdateConsumptionValues prices a repair by it, and a repair asking
 // nothing is switched off and mends nothing.
 static int unit_GetFocusUnit(lua_State* L) {
     auto* u = check_unit(L);
     if (!u) { lua_pushnil(L); return 1; }
 
-    const sim::EntityId focus_id = u->focus_id();
+    const sim::EntityId focus_id = u->focus_id() ? u->focus_id() : u->focus_entity_id();
 
     if (!focus_id) {
         lua_pushnil(L);
@@ -429,7 +430,7 @@ static int unit_GetFocusUnit(lua_State* L) {
     auto* sim = get_sim(L);
     if (!sim) { lua_pushnil(L); return 1; }
     auto* target = sim->entity_registry().find(focus_id);
-    if (!target || target->destroyed() || target->lua_table_ref() < 0) {
+    if (!target || target->destroyed() || !target->is_unit() || target->lua_table_ref() < 0) {
         lua_pushnil(L);
         return 1;
     }
