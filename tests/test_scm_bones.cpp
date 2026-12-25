@@ -1,15 +1,28 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include "blueprints/blueprint_store.hpp"
+#include "lua/lua_state.hpp"
+#include "sim/bone_cache.hpp"
+#include "sim/manipulator.hpp"
 #include "sim/pose.hpp"
 #include "sim/sca_parser.hpp"
 #include "sim/scm_parser.hpp"
+#include "sim/unit.hpp"
+#include "support/memory_mount.hpp"
+#include "vfs/virtual_file_system.hpp"
+
+extern "C" {
+#include <lua.h>
+}
 
 #include <array>
 #include <bit>
 
 #include <cstring>
+#include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -206,25 +219,89 @@ TEST_CASE("SCM bones: a bone's rest transform and box are CAniSkel's", "[scm]") 
     CHECK(root_box.hi.y == 0.0f);
 }
 
-TEST_CASE("BoneData::find_bone matches ASCII case-insensitively with string_view slices", "[scm]") {
-    osc::sim::BoneData bd;
-    const std::string long_name(88, 'b');
-    const std::string long_upper(88, 'B');
-    bd.name_to_index["turret_muzzle_01"] = 3;
-    bd.name_to_index["attachpoint"] = 7;
-    bd.name_to_index[long_name] = 11;
+TEST_CASE("A name finds the bone of exactly its spelling, and nothing in another case", "[scm]") {
+    // The order of XEL0209_lod0.scm's bones 9 and 10, and its reverse
+    const std::array<std::array<const char*, 2>, 2> orders{
+        {{"Attachpoint", "AttachPoint"}, {"AttachPoint", "Attachpoint"}}};
+    for (const auto& [first, second] : orders) {
+        INFO(first << " before " << second);
+        osc::sim::BoneData by_hand;
+        std::vector<TestBone> file;
+        for (const char* name : {"Root", first, second}) {
+            osc::sim::BoneInfo bone;
+            bone.name = name;
+            by_hand.bones.push_back(bone);
+            file.push_back({name, 0, 0, 0, 1, 0, 0, 0, file.empty() ? -1 : 0});
+        }
+        by_hand.index_names();
+        const auto read = osc::sim::parse_scm_bones(scm_with(file));
+        REQUIRE(read.has_value());
+        for (const osc::sim::BoneData& made : {by_hand, *read}) {
+            const osc::sim::BoneData bones = made;
+            CHECK(bones.find_bone(first) == 1);
+            CHECK(bones.find_bone(second) == 2);
+            CHECK(bones.find_bone("Root") == 0);
+            for (const char* absent : {"ATTACHPOINT", "attachpoint", "root", "Attach", ""}) {
+                CHECK(bones.find_bone(absent) == -1);
+            }
+            CHECK(bones.find_bone(std::string_view("xxAttachPointyy").substr(2, 11)) ==
+                  bones.find_bone("AttachPoint"));
+        }
+    }
+    CHECK(osc::sim::BoneData{}.find_bone("Root") == -1);
+}
 
-    CHECK(bd.find_bone("turret_muzzle_01") == 3);
-    CHECK(bd.find_bone("TURRET_MUZZLE_01") == 3);
-    CHECK(bd.find_bone("Turret_Muzzle_01") == 3);
-    CHECK(bd.find_bone("AttachPoint") == 7);
-    CHECK(bd.find_bone(long_upper) == 11);
-    CHECK(bd.find_bone("missing_bone") == -1);
-    CHECK(bd.find_bone("") == -1);
+TEST_CASE("Of bones with the same name, the one Moho's search meets first is found", "[scm]") {
+    struct Layout {
+        std::vector<TestBone> bones;
+        int found;
+    };
+    const auto bone = [](const char* name) { return TestBone{name, 0, 0, 0, 1, 0, 0, 0, -1}; };
+    // CAniSkel::FindBoneIndex halves the bones sorted by strcmp, then index: (low + high) >> 1.
+    const std::vector<Layout> layouts = {
+        {{bone("base"), bone("pod"), bone("pod")}, 1}, // base, pod 1, pod 2
+        {{bone("root"), bone("pod"), bone("pod")}, 2}, // pod 1, pod 2, root
+        {{bone("Root"), bone("pod"), bone("tail"), bone("pod"), bone("arm")}, 1},
+        {{bone("base"), bone("arm"), bone("leg"), bone("pod"), bone("pod")}, 4},
+    };
+    for (const Layout& layout : layouts) {
+        const auto read = osc::sim::parse_scm_bones(scm_with(layout.bones));
+        REQUIRE(read.has_value());
+        CHECK(read->find_bone("pod") == layout.found);
+    }
+}
 
-    // Non-null-terminated string_view slice into a larger buffer.
-    const std::string buf = "xxxAttachPointyyy";
-    CHECK(bd.find_bone(std::string_view(buf.data() + 3, 11)) == 7);
+TEST_CASE("A blueprint's TargetBones are found by their exact names, else the unit's centre",
+          "[scm][targetpoints]") {
+    osc::lua::LuaState lua;
+    lua_State* L = lua.raw();
+    osc::blueprints::BlueprintStore store(L);
+    REQUIRE(lua.do_string("return {BlueprintId = 'walker',"
+                          " Display = {MeshBlueprint = '/walker_mesh'},"
+                          " AI = {TargetBones = {'Head', 'head', 'HEAD', 'Tail'}}}")
+                .ok());
+    store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+    lua_pop(L, 1);
+    REQUIRE(
+        lua.do_string("__blueprints = {['/walker_mesh'] = {LODs = {{MeshName = '/w.scm'}}}}").ok());
+    auto files = std::make_unique<osc::test::MemoryMount>();
+    files->add("/w.scm", scm_with({{"Root", 0, 0, 0, 1, 0, 0, 0, -1},
+                                   {"Head", 0, 8, 0, 1, 0, 0, 0, 0},
+                                   {"head", 0, 3, 0, 1, 0, 0, 0, 0}}));
+    osc::vfs::VirtualFileSystem vfs;
+    vfs.mount("/", std::move(files));
+    osc::sim::BoneCache cache(&vfs, &store);
+
+    const osc::sim::BoneData* bones = cache.get("walker", L);
+    REQUIRE(bones->bone_count() == 3);
+    CHECK(bones->target_bones == std::vector<osc::i32>{1, 2, -1, -1});
+    osc::sim::Unit unit;
+    unit.set_size_y(2.0f);
+    unit.set_bone_data(bones);
+    CHECK(unit.target_point(0).y == 8.0f);
+    CHECK(unit.target_point(1).y == 3.0f);
+    CHECK(unit.target_point(2).y == 1.0f);
+    CHECK(unit.target_point(3).y == 1.0f);
 }
 
 TEST_CASE("SCM and SCA parsers reject malformed indices, overflows, and break bone cycles",

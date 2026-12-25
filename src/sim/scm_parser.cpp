@@ -3,7 +3,6 @@
 #include "sim/pose.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <cstring>
 #include <string>
 
@@ -207,13 +206,7 @@ std::optional<BoneData> parse_scm_bones(const std::vector<char>& file_data) {
         bone.inverse_bind = {{m[12], m[13], m[14]}, matrix_rows_to_quat_canonical(rows)};
     }
 
-    // Build name_to_index map (lowercase keys for case-insensitive lookup)
-    for (i32 i = 0; i < static_cast<i32>(result.bones.size()); i++) {
-        std::string lower = result.bones[i].name;
-        std::transform(lower.begin(), lower.end(), lower.begin(),
-                       [](unsigned char c) { return std::tolower(c); });
-        result.name_to_index[lower] = i;
-    }
+    result.index_names();
 
     // Sanitize parent indices: out-of-range parents and self/cyclic parent
     // chains are broken to -1 (root) so downstream walks (e.g. Unit::aims_alone)

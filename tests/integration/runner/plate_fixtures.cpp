@@ -2,13 +2,19 @@
 
 #include "integration_tests.hpp"
 #include "lua/lua_state.hpp"
+#include "sim/bone_data.hpp"
+#include "sim/scm_parser.hpp"
 #include "sim/sim_state.hpp"
+#include "support/memory_mount.hpp"
+#include "vfs/virtual_file_system.hpp"
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <initializer_list>
+#include <memory>
 
 namespace osc::test {
 
@@ -183,19 +189,108 @@ void write_wall_scm(const std::filesystem::path& path, f32 half, f32 height, f32
     std::ofstream(path, std::ios::binary).write(d.data(), static_cast<std::streamsize>(d.size()));
 }
 
+namespace {
+
+std::string plate_key(const std::string& bp) {
+    std::string key = bp;
+    for (char& c : key) {
+        if (c == '/' || c == '.') {
+            c = '_';
+        }
+    }
+    return key;
+}
+
+/// `scm`, as the writers above lay one out, with `names` as bones after its own: the root's
+/// children, at rest.
+std::vector<char> with_bones(const std::vector<char>& scm, const std::vector<std::string>& names) {
+    const auto get = [&](size_t offset) {
+        u32 v = 0;
+        std::memcpy(&v, scm.data() + offset, 4);
+        return v;
+    };
+    const u32 bone_offset = get(8);
+    const u32 own = std::max(get(12), get(44));
+    const size_t bones_end = bone_offset + size_t{108} * own;
+    std::vector<std::string> all;
+    for (size_t at = 52; all.size() < own; at += all.back().size() + 1) {
+        all.emplace_back(scm.data() + at);
+    }
+    for (const std::string& name : names) {
+        if (std::find(all.begin(), all.end(), name) == all.end()) {
+            all.push_back(name);
+        }
+    }
+    std::vector<char> d(scm.begin(), scm.begin() + 48);
+    const auto append = [&](const void* p, size_t n) {
+        const char* c = static_cast<const char*>(p);
+        d.insert(d.end(), c, c + n);
+    };
+    const auto put = [&](size_t offset, u32 v) { std::memcpy(d.data() + offset, &v, 4); };
+    append("NAME", 4);
+    std::vector<u32> name_at;
+    for (const std::string& name : all) {
+        name_at.push_back(static_cast<u32>(d.size()));
+        append(name.c_str(), name.size() + 1);
+    }
+    d.resize((d.size() + 3) / 4 * 4, 0);
+    append("SKEL", 4);
+    const auto new_bone_offset = static_cast<u32>(d.size());
+    constexpr std::array<f32, 23> kRest{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0,
+                                        0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+    constexpr std::array<u32, 4> kUnderRoot{0, 0, 0, 0};
+    for (size_t b = 0; b < all.size(); ++b) {
+        if (b < own) {
+            append(scm.data() + bone_offset + 108 * b, 108);
+        } else {
+            append(kRest.data(), sizeof(kRest));
+            append(kUnderRoot.data(), sizeof(kUnderRoot));
+        }
+        put(d.size() - 16, name_at[b]);
+    }
+    const i64 shift = static_cast<i64>(d.size()) - static_cast<i64>(bones_end);
+    d.insert(d.end(), scm.begin() + static_cast<std::ptrdiff_t>(bones_end), scm.end());
+    put(8, new_bone_offset);
+    put(44, static_cast<u32>(all.size()));
+    for (const size_t field : {16, 20, 28, 36}) {
+        if (const u32 v = get(field); v >= bones_end) {
+            put(field, static_cast<u32>(v + shift));
+        }
+    }
+    return d;
+}
+
+} // namespace
+
+std::string plate_mesh(const std::string& bp, const Plate& plate) {
+    return fmt::format("{}_{}", plate_key(bp), plate.mesh);
+}
+
 void stand_plate(TestContext& ctx, const std::string& root, const std::string& bp,
                  const Plate& plate, f32 x, f32 z, f32 ground_y, bool prop, f32 lift) {
-    std::string key = bp;
-    for (char& c : key)
-        if (c == '/' || c == '.') c = '_';
+    const std::string key = plate_key(bp);
+    const std::string mesh = prop ? plate.mesh : plate_mesh(bp, plate);
+    if (!prop && !ctx.vfs.file_exists(fmt::format("{}/{}", root, mesh))) {
+        std::vector<std::string> names;
+        if (const auto model = ctx.vfs.read_file(fmt::format("/units/{0}/{0}_lod0.scm", bp))) {
+            if (const auto bones = sim::parse_scm_bones(*model)) {
+                for (const sim::BoneInfo& bone : bones->bones) {
+                    names.push_back(bone.name);
+                }
+            }
+        }
+        if (const auto own = ctx.vfs.read_file(fmt::format("{}/{}", root, plate.mesh))) {
+            auto files = std::make_unique<MemoryMount>();
+            files->add("/" + mesh, with_bones(*own, names));
+            ctx.vfs.mount(root, std::move(files));
+        }
+    }
     const auto file = [&](const std::string& name) {
         return name.empty() ? std::string("nil") : fmt::format("'{}/{}'", root, name);
     };
     const std::string create =
         prop ? fmt::format("CreatePropHPR('{}', {}, {}, {}, 0, 0, 0)", bp, x, ground_y, z)
              : fmt::format("CreateUnitHPR('{}', 'ARMY_1', {}, 0, {}, 0, 0, 0)", bp, x, z);
-    // A naval factory slides its build point (BuildAttachBone) aside; the
-    // plate's mesh has no such bone, so the slide would take the whole plate.
     // FAF's StructureUnit.OnCreate tilts a structure to the sim's terrain
     // under its footprint (and turns a weapon toward the enemy); the plates
     // stand level on the test's flat ground, as retail's scripts leave them.
@@ -220,13 +315,10 @@ void stand_plate(TestContext& ctx, const std::string& root, const std::string& b
         "bp.Physics = bp.Physics or {{}}\n"
         "bp.Physics.FlattenSkirt = false\n"
         "__osc_last_plate = {6}\n"
-        "if __osc_last_plate.BuildPointSlider then\n"
-        "  __osc_last_plate.BuildPointSlider:Destroy()\n"
-        "end\n"
         "__osc_last_plate:SetOrientation({{0, 0, 0, 1}}, true)\n"
         "__osc_last_plate:SetPosition(Vector({7}, {8}, {9}), true)\n",
         key, plate.shader, plate.albedo, plate.normals, file(plate.lookup), bp, create, x,
-        ground_y + 0.5f + lift, z, plate.specteam, plate.mesh, root, file(plate.secondary));
+        ground_y + 0.5f + lift, z, plate.specteam, mesh, root, file(plate.secondary));
     const auto made = ctx.lua_state.do_string(lua);
     if (!made) spdlog::warn("the plate: {}", made.error().message);
     ctx.sim.tick();

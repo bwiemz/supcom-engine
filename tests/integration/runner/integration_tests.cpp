@@ -18574,9 +18574,8 @@ void test_medstub(TestContext& ctx) {
     // --- SetBoneEnabled tests ---
     // Test 1: Create AnimManipulator and call SetBoneEnabled(bone, false)
     {
-        auto r = lua(
-            "local animator = CreateAnimator(e)\n"
-            "animator:SetBoneEnabled('Head', false)\n");
+        auto r = lua("local animator = CreateAnimator(e)\n"
+                     "animator:SetBoneEnabled('Torso', false)\n");
         bool ok = !!r;
         if (ok) { pass++; spdlog::info("[PASS] Test 1: SetBoneEnabled(bone, false) no crash"); }
         else { fail++; osc::test_status::fail("[FAIL] Test 1: SetBoneEnabled — {}", r.error().message); }
@@ -18584,22 +18583,31 @@ void test_medstub(TestContext& ctx) {
 
     // Test 2: SetBoneEnabled(bone, true) re-enable
     {
-        auto r = lua(
-            "local animator = CreateAnimator(e)\n"
-            "animator:SetBoneEnabled('Head', true)\n");
+        auto r = lua("local animator = CreateAnimator(e)\n"
+                     "animator:SetBoneEnabled('Torso', true)\n");
         bool ok = !!r;
         if (ok) { pass++; spdlog::info("[PASS] Test 2: SetBoneEnabled(bone, true) re-enable"); }
         else { fail++; osc::test_status::fail("[FAIL] Test 2: SetBoneEnabled re-enable — {}", r.error().message); }
     }
 
-    // Test 3: SetBoneEnabled with nonexistent bone name (resolves to root=0)
+    // Test 3: SetBoneEnabled with a bone the unit lacks is Moho's error
     {
-        auto r = lua(
-            "local animator = CreateAnimator(e)\n"
-            "animator:SetBoneEnabled('NonExistentBone', false)\n");
+        auto r =
+            lua("local animator = CreateAnimator(e)\n"
+                "local ok, err = pcall(animator.SetBoneEnabled, animator, 'NonExistentBone', "
+                "false)\n"
+                "if ok or not string.find(tostring(err), 'Unknown bone NonExistentBone') then\n"
+                "    error('expected an error, got ' .. tostring(err))\n"
+                "end\n");
         bool ok = !!r;
-        if (ok) { pass++; spdlog::info("[PASS] Test 3: SetBoneEnabled nonexistent bone (root fallback)"); }
-        else { fail++; osc::test_status::fail("[FAIL] Test 3: SetBoneEnabled nonexistent — {}", r.error().message); }
+        if (ok) {
+            pass++;
+            spdlog::info("[PASS] Test 3: SetBoneEnabled refuses a nonexistent bone");
+        } else {
+            fail++;
+            osc::test_status::fail("[FAIL] Test 3: SetBoneEnabled nonexistent — {}",
+                                   r.error().message);
+        }
     }
 
     // --- ChangeUnitArmy test ---
@@ -18747,9 +18755,10 @@ void test_lowstub(TestContext& ctx) {
     // Test 6: CreateBuilderArmController returns non-nil with SetAimingArc/SetPrecedence/Disable
     {
         auto r = ctx.lua_state.do_string(
-            "local e = GetEntityById(" + id_str + ")\n"
+            "local e = GetEntityById(" + id_str +
+            ")\n"
             "if not e then error('entity not found') end\n"
-            "local manip = CreateBuilderArmController(e, 'Torso', 'Right_Arm_B01', 'Right_Arm_Muzzle01')\n"
+            "local manip = CreateBuilderArmController(e, 'Torso', 'Torso', 'Torso')\n"
             "if not manip then error('CreateBuilderArmController returned nil') end\n"
             "manip:SetAimingArc(-180, 180, 360, -90, 90, 360)\n"
             "manip:SetPrecedence(5)\n"

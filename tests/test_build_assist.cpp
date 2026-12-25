@@ -248,9 +248,9 @@ struct ArmScene {
             osc::sim::BoneInfo bone;
             bone.name = name;
             bone.parent_index = static_cast<osc::i32>(bones.bones.size()) - 1;
-            bones.name_to_index[name] = static_cast<osc::i32>(bones.bones.size());
             bones.bones.push_back(bone);
         }
+        bones.index_names();
         w.sim.set_faf_exe(faf_exe);
         w.sim.set_victory_condition("sandbox");
         w.sim.add_army("ARMY_1", "ARMY_1");

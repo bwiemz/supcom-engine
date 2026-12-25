@@ -1225,13 +1225,14 @@ static int entity_AttachBoneToEntityBone(lua_State* L) {
                              "':'?)");
     }
     auto* unit = static_cast<sim::Unit*>(self);
+    const i32 unit_bone = resolve_bone_index(unit, L, 2);
     auto* target = check_entity_arg(L, 3);
     if (!target) {
         return luaL_error(L, "Expected a game object. (Did you call with '.' instead of ':'?)");
     }
     auto manip = std::make_unique<sim::BoneEntityManipulator>(get_sim(L), target->entity_id(),
                                                               attach_bone_index(target, L, 4));
-    manip->set_bone_index(resolve_bone_index(unit, L, 2));
+    manip->set_bone_index(unit_bone);
     auto* raw = unit->add_manipulator(std::move(manip));
     osc_createtable(L, 0, 1);
     const int tbl = lua_gettop(L);

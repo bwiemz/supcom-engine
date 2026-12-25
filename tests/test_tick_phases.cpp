@@ -3648,9 +3648,9 @@ TEST_CASE(
         bone.name = x == 0.0f ? "root" : "side";
         bone.parent_index = x == 0.0f ? -1 : 0;
         bone.local_position = bone.world_position = {x, 0, 0};
-        bones.name_to_index[bone.name] = static_cast<osc::i32>(bones.bones.size());
         bones.bones.push_back(bone);
     }
+    bones.index_names();
     bones.target_bones = {1};
     Recon w(2);
     w.sim.random().set_mt19937(true);

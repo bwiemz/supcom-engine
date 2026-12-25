@@ -81,14 +81,14 @@ void test_dispatch_matrix(TestContext& ctx, TestContext& ui) {
         ctx.store.register_blueprint(ctx.L, blueprints::BlueprintType::Mesh, lua_gettop(ctx.L));
         lua_pop(ctx.L, 2);
         // Both Lua states resolve the same test material, including the minimap's LODs.
-        const auto copied = ui.lua_state.do_string(fmt::format(
-            "local mesh = '{0}/{1}_plate'\n"
-            "__blueprints['{1}'].Display.MeshBlueprint = mesh\n"
-            "__blueprints[mesh] = {{ BlueprintId = mesh, IconFadeInZoom = 130, "
-            "LODs = {{ {{ LODCutoff = 1000, ShaderName = '{2}', MeshName = '{0}/plate.scm', "
-            "AlbedoName = '{0}/{3}', NormalsName = '{0}/plate_normals.dds', "
-            "SpecularName = '{0}/plate_specteam.dds' }} }} }}\n",
-            root, bp, plate.shader, plate.albedo));
+        const auto copied = ui.lua_state.do_string(
+            fmt::format("local mesh = '{0}/{1}_plate'\n"
+                        "__blueprints['{1}'].Display.MeshBlueprint = mesh\n"
+                        "__blueprints[mesh] = {{ BlueprintId = mesh, IconFadeInZoom = 130, "
+                        "LODs = {{ {{ LODCutoff = 1000, ShaderName = '{2}', MeshName = '{0}/{4}', "
+                        "AlbedoName = '{0}/{3}', NormalsName = '{0}/plate_normals.dds', "
+                        "SpecularName = '{0}/plate_specteam.dds' }} }} }}\n",
+                        root, bp, plate.shader, plate.albedo, plate_mesh(bp, plate)));
         shared &= static_cast<bool>(copied);
     }
     renderer::BuildGhost ghost;

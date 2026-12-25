@@ -261,7 +261,7 @@ TEST_CASE("A script-made prop's blueprint id is in lower case with forward slash
           "[prop][lua]") {
     BoneData bones;
     bones.bones.emplace_back().name = "Pine06_Big_V1";
-    bones.name_to_index["Pine06_Big_V1"] = 0;
+    bones.index_names();
     TreeOnGround w;
     w.tree->set_bone_data(&bones);
     lua_State* L = w.lua.raw();
