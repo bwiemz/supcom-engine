@@ -134,7 +134,8 @@ On the change (the engine with every rule of section 3):
 Found on the way, each its own change:
 
 - **String operands of arithmetic and bit operators**, and a string initial value or step of a
-  numeric `for`: Moho raises, the engine converts them.
+  numeric `for`: Moho raises, the engine converts them. *Done (2026-12-28): they go to the operands'
+  metamethods, then raise; unary minus and a `for` limit still convert.*
 - **`^`** is exclusive or in Moho, a power in the engine.
 - **Number text**: MSVC8 writes three exponent digits (`tostring(1e15)` = "9.999999869911e+014",
   `"%.17g"` of 0.540302276611328125 ends in 3, not 2) and rounds a `%f` half away from zero

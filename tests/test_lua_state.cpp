@@ -340,7 +340,6 @@ TEST_CASE("LuaState bitwise operators (LuaPlus patch)", "[lua]") {
         cmp = (1 | 2) == 3
         wide = 1 << 32             -- the count wraps at 32, as x86's shift
         neg = -1 & 255             -- two's complement low byte
-        str = "5" | 2              -- numeric strings convert, as in arithmetic
     )");
     REQUIRE(result.ok());
 
@@ -355,7 +354,6 @@ TEST_CASE("LuaState bitwise operators (LuaPlus patch)", "[lua]") {
     CHECK(num("shifted") == 16);
     CHECK(num("wide") == 1);
     CHECK(num("neg") == 255);
-    CHECK(num("str") == 7);
 
     lua_getglobal(state.raw(), "cmp");
     CHECK(lua_toboolean(state.raw(), -1));
@@ -373,6 +371,7 @@ TEST_CASE("LuaState bitwise operators (LuaPlus patch)", "[lua]") {
 
     // A non-number operand is a runtime error, like arithmetic.
     CHECK_FALSE(state.do_string("x = {} | 1").ok());
+    CHECK_FALSE(state.do_string("x = '5' | 2").ok());
     // Table size hints still parse after '{'.
     CHECK(state.do_string("t = {&1&1 n = 1 | 2}").ok());
 }
@@ -588,6 +587,78 @@ TEST_CASE("table.sort puts nil fields first, and mixed values by type, as Moho's
         assert(mixed[1] == true and mixed[2] == 1 and mixed[3] == 2)
         assert(mixed[4] == 'a' and mixed[5] == 'b')
     )") == kNoError);
+}
+
+TEST_CASE("Arithmetic and bit operators convert no string, as Moho's", "[lua]") {
+    LuaState state;
+    for (const char* op : {"+", "-", "*", "/", "&", "|", "<<", ">>"}) {
+        INFO(op);
+        const std::string define = std::string("function op(a, b) return a ") + op + " b end";
+        CHECK(error_of(state, define) == kNoError);
+        CHECK(error_of(state, "assert(type(op(10, 5)) == 'number')") == kNoError);
+        CHECK(has(error_of(state, "op('10', 5)"),
+                  "attempt to perform arithmetic on local `a' (a string value)"));
+        CHECK(has(error_of(state, "op(10, '5')"),
+                  "attempt to perform arithmetic on local `b' (a string value)"));
+        CHECK(has(error_of(state, "op('10', {})"),
+                  "attempt to perform arithmetic on local `a' (a string value)"));
+        CHECK(has(error_of(state, "op({}, '5')"),
+                  "attempt to perform arithmetic on local `a' (a table value)"));
+    }
+    CHECK(
+        has(error_of(state, "return '10' + 5"), "attempt to perform arithmetic on a string value"));
+}
+
+TEST_CASE("Arithmetic and bit operators on a string try its operands' metamethods, as Moho's",
+          "[lua]") {
+    LuaState state;
+    CHECK(error_of(state, R"(
+        local function told(name)
+            return function(a, b) return name .. type(a) .. type(b) end
+        end
+        local events = {}
+        for _, name in {'__add', '__sub', '__mul', '__div', '__band', '__bor', '__bshl', '__bshr'} do
+            events[name] = told(name)
+        end
+        local t = setmetatable({}, events)
+        local function check(got, want) assert(got == want, tostring(got) .. ', not ' .. want) end
+        check(t + '5', '__addtablestring')
+        check(t - '5', '__subtablestring')
+        check(t * '5', '__multablestring')
+        check(t / '5', '__divtablestring')
+        check(t & '5', '__bandtablestring')
+        check(t | '5', '__bortablestring')
+        check(t << 5, '__bshltablenumber')
+        check(t >> '5', '__bshrtablestring')
+    )") == kNoError);
+}
+
+TEST_CASE("A bit operator's metamethod may grow the stack", "[lua]") {
+    LuaState state;
+    CHECK(error_of(state, R"(
+        local function deep(n) if n == 0 then return 0 end return 1 + deep(n - 1) end
+        local t = setmetatable({}, { __bor = function(_, n) return deep(n) end })
+        local before, got, after = 'before', nil, 'after'
+        got = t | 1000
+        assert(before == 'before' and got == 1000 and after == 'after')
+    )") == kNoError);
+}
+
+TEST_CASE("Unary minus and a for limit convert a numeric string; a for's start and step do not",
+          "[lua]") {
+    LuaState state;
+    CHECK(error_of(state, R"(
+        assert(-'3' == -3)
+        local steps = 0
+        for i = 1, '3' do steps = steps + 1 end
+        assert(steps == 3)
+        steps = 0
+        for i = 1, 3, 1 do steps = steps + 1 end
+        assert(steps == 3)
+    )") == kNoError);
+    const char* error = "attempt to perform arithmetic on";
+    CHECK(has(error_of(state, "for i = '1', 3 do end"), error));
+    CHECK(has(error_of(state, "for i = 1, 3, '1' do end"), error));
 }
 
 TEST_CASE("math.deg, math.rad and math.pi give Moho's floats", "[lua]") {

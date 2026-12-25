@@ -31,7 +31,8 @@ void luaT_init (lua_State *L) {
     "__gc", "__mode", "__eq",
     "__add", "__sub", "__mul", "__div",
     "__pow", "__unm", "__lt", "__le",
-    "__concat", "__call"
+    "__concat", "__call",
+    "__bor", "__band", "__bshl", "__bshr"
   };
   int i;
   for (i=0; i<TM_N; i++) {

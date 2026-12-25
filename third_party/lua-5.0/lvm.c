@@ -519,8 +519,16 @@ void luaV_concat (lua_State *L, int total, int last) {
 }
 
 
-/* LuaPlus bitwise operators on 32-bit unsigned integers (numeric strings
-** convert as in arithmetic; anything else is an arithmetic error). */
+/* Moho's arithmetic and bit operators convert no string. */
+static void ArithTM (lua_State *L, StkId ra,
+                     const TObject *rb, const TObject *rc, TMS event) {
+  if (!call_binTM(L, rb, rc, ra, event)) {
+    luaG_aritherror(L, rb, rc);
+  }
+}
+
+
+/* LuaPlus bitwise operators on 32-bit unsigned integers. */
 static uint32_t tobits (lua_Number n) {
   /* out-of-range (and NaN) doubles convert to 0 rather than being UB */
   if (!(n > -9.0e18 && n < 9.0e18)) return 0;
@@ -529,14 +537,13 @@ static uint32_t tobits (lua_Number n) {
 
 static void Bitwise (lua_State *L, StkId ra,
                      const TObject *rb, const TObject *rc, OpCode op) {
-  TObject tempb, tempc;
-  const TObject *b, *c;
   uint32_t x, y, r;
-  if ((b = luaV_tonumber(rb, &tempb)) == NULL ||
-      (c = luaV_tonumber(rc, &tempc)) == NULL)
-    luaG_aritherror(L, rb, rc);
-  x = tobits(nvalue(b));
-  y = tobits(nvalue(c));
+  if (!ttisnumber(rb) || !ttisnumber(rc)) {
+    ArithTM(L, ra, rb, rc, cast(TMS, op - OP_BOR + TM_BOR));
+    return;
+  }
+  x = tobits(nvalue(rb));
+  y = tobits(nvalue(rc));
   switch (op) {
     case OP_BOR: r = x | y; break;
     case OP_BAND: r = x & y; break;
@@ -547,32 +554,22 @@ static void Bitwise (lua_State *L, StkId ra,
 }
 
 
-static void Arith (lua_State *L, StkId ra,
-                   const TObject *rb, const TObject *rc, TMS op) {
+static void Pow (lua_State *L, StkId ra, const TObject *rb, const TObject *rc) {
   TObject tempb, tempc;
   const TObject *b, *c;
   if ((b = luaV_tonumber(rb, &tempb)) != NULL &&
       (c = luaV_tonumber(rc, &tempc)) != NULL) {
-    switch (op) {
-      case TM_ADD: setnvalue(ra, lua_numfloat(nvalue(b) + nvalue(c))); break;
-      case TM_SUB: setnvalue(ra, lua_numfloat(nvalue(b) - nvalue(c))); break;
-      case TM_MUL: setnvalue(ra, lua_numfloat(nvalue(b) * nvalue(c))); break;
-      case TM_DIV: setnvalue(ra, lua_numfloat(nvalue(b) / nvalue(c))); break;
-      case TM_POW: {
-        const TObject *f = luaH_getstr(hvalue(gt(L)), G(L)->tmname[TM_POW]);
-        ptrdiff_t res = savestack(L, ra);
-        if (!ttisfunction(f))
-          luaG_runerror(L, "`__pow' (`^' operator) is not a function");
-        callTMres(L, f, b, c);
-        ra = restorestack(L, res);  /* previous call may change stack */
-        setobjs2s(ra, L->top);
-        break;
-      }
-      default: lua_assert(0); break;
-    }
+    const TObject *f = luaH_getstr(hvalue(gt(L)), G(L)->tmname[TM_POW]);
+    ptrdiff_t res = savestack(L, ra);
+    if (!ttisfunction(f))
+      luaG_runerror(L, "`__pow' (`^' operator) is not a function");
+    callTMres(L, f, b, c);
+    ra = restorestack(L, res);  /* previous call may change stack */
+    setobjs2s(ra, L->top);
   }
-  else if (!call_binTM(L, rb, rc, ra, op))
-    luaG_aritherror(L, rb, rc);
+  else {
+    ArithTM(L, ra, rb, rc, TM_POW);
+  }
 }
 
 
@@ -810,7 +807,7 @@ static void Arith (lua_State *L, StkId ra,
           setarithvalue(ra, lua_numfloat(nvalue(rb) + nvalue(rc))); \
         } \
         else { \
-          Arith(L, ra, rb, rc, TM_ADD); \
+          ArithTM(L, ra, rb, rc, TM_ADD); \
           VMSYNC(); \
         } \
         VMNEXT(); \
@@ -822,7 +819,7 @@ static void Arith (lua_State *L, StkId ra,
           setarithvalue(ra, lua_numfloat(nvalue(rb) - nvalue(rc))); \
         } \
         else { \
-          Arith(L, ra, rb, rc, TM_SUB); \
+          ArithTM(L, ra, rb, rc, TM_SUB); \
           VMSYNC(); \
         } \
         VMNEXT(); \
@@ -834,7 +831,7 @@ static void Arith (lua_State *L, StkId ra,
           setarithvalue(ra, lua_numfloat(nvalue(rb) * nvalue(rc))); \
         } \
         else { \
-          Arith(L, ra, rb, rc, TM_MUL); \
+          ArithTM(L, ra, rb, rc, TM_MUL); \
           VMSYNC(); \
         } \
         VMNEXT(); \
@@ -846,13 +843,13 @@ static void Arith (lua_State *L, StkId ra,
           setarithvalue(ra, lua_numfloat(nvalue(rb) / nvalue(rc))); \
         } \
         else { \
-          Arith(L, ra, rb, rc, TM_DIV); \
+          ArithTM(L, ra, rb, rc, TM_DIV); \
           VMSYNC(); \
         } \
         VMNEXT(); \
       } \
       VMCASE(OP_POW) { \
-        Arith(L, ra, RKB(i), RKC(i), TM_POW); \
+        Pow(L, ra, RKB(i), RKC(i)); \
         VMSYNC(); \
         VMNEXT(); \
       } \
@@ -861,6 +858,7 @@ static void Arith (lua_State *L, StkId ra,
       VMCASE(OP_SHL) \
       VMCASE(OP_SHR) { \
         Bitwise(L, ra, RKB(i), RKC(i), GET_OPCODE(i)); \
+        VMSYNC(); \
         VMNEXT(); \
       } \
       VMCASE(OP_UNM) { \
