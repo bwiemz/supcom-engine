@@ -1119,7 +1119,7 @@ static int l_KillThread(lua_State* L) {
 
 static int l_GetGameTimeSeconds(lua_State* L) {
     auto* sim = get_sim(L);
-    lua_pushnumber(L, sim ? sim->game_time() : 0);
+    lua_pushnumber(L, sim ? static_cast<f32>(sim->tick_count()) * 0.1f : 0.0f);
     return 1;
 }
 
@@ -4186,17 +4186,15 @@ static void push_quaternion(lua_State* L, f32 x, f32 y, f32 z, f32 w) {
 /// EulerToQuaternion(roll, pitch, yaw), as Moho converts (faf-re
 /// MathReflection.cpp, func_EulerToQuaternion).
 static int l_EulerToQuaternion(lua_State* L) {
-    const f32 roll = static_cast<f32>(lua_tonumber(L, 1));
-    const f32 pitch = static_cast<f32>(lua_tonumber(L, 2));
-    const f32 yaw = static_cast<f32>(lua_tonumber(L, 3));
-    const f32 cr = osc::dmath::cos(roll * 0.5f), sr = osc::dmath::sin(roll * 0.5f);
-    const f32 cp = osc::dmath::cos(pitch * 0.5f), sp = osc::dmath::sin(pitch * 0.5f);
-    const f32 cy = osc::dmath::cos(yaw * 0.5f), sy = osc::dmath::sin(yaw * 0.5f);
-    push_quaternion(L,
-                    cy * cp * sr - sy * sp * cr,  // x
-                    sp * cy * cr + sy * cp * sr,  // y
-                    sy * cp * cr - sp * cy * sr,  // z
-                    cy * cp * cr + sy * sp * sr); // w
+    const f32 roll = static_cast<f32>(lua_tonumber(L, 1)) * 0.5f;
+    const f32 pitch = static_cast<f32>(lua_tonumber(L, 2)) * 0.5f;
+    const f32 yaw = static_cast<f32>(lua_tonumber(L, 3)) * 0.5f;
+    const sim::Quaternion about_y{0.0f, osc::dmath::sin(yaw), 0.0f, osc::dmath::cos(yaw)};
+    const sim::Quaternion about_x{osc::dmath::sin(pitch), 0.0f, 0.0f, osc::dmath::cos(pitch)};
+    const sim::Quaternion about_z{0.0f, 0.0f, osc::dmath::sin(roll), osc::dmath::cos(roll)};
+    const sim::Quaternion q =
+        sim::quat_multiply_moho(sim::quat_multiply_moho(about_y, about_x), about_z);
+    push_quaternion(L, q.x, q.y, q.z, q.w);
     return 1;
 }
 
@@ -4597,7 +4595,7 @@ static int l_AITarget(lua_State* L) {
     return 1;
 }
 
-// Sim scripts' randomness all comes from the session's SimRandom: seeded
+// Sim scripts' Random draws from the session's SimRandom: seeded
 // per game (and shared by lockstep peers), drawn with our own distributions
 // so every platform rolls the same numbers.
 static sim::SimRandom* session_random(lua_State* L) {
@@ -4614,63 +4612,96 @@ struct RandomCaller {
     RandomCaller& operator=(const RandomCaller&) = delete;
 };
 
-/// Random() -> [0, 1); Random(n) -> an integer in [1, n]; Random(a, b) ->
-/// an integer in [a, b] (either order).
+/// x86's truncation to an integer: 0x80000000 for NaN and for what doesn't fit.
+static i32 truncated_i32(f64 value) {
+    return value > -2147483649.0 && value < 2147483648.0 ? static_cast<i32>(value)
+                                                         : std::numeric_limits<i32>::min();
+}
+
+static i32 integer_arg(lua_State* L, int idx) {
+    if (lua_type(L, idx) != LUA_TNUMBER) {
+        arg_type_error(L, idx, "integer");
+    }
+    return truncated_i32(lua_tonumber(L, idx));
+}
+
+/// Moho's cfunc_RandomSimL: bounds out of order wrap as u32.
 static int l_Random(lua_State* L) {
+    const int n = lua_gettop(L);
+    if (n > 2) {
+        return arg_range_error(L, "Random([[min,] max])", 0, 2, n);
+    }
     auto* session = session_random(L);
     if (!session) return luaL_error(L, "Random: no sim");
     auto& rng = *session;
     const RandomCaller caller(rng, L);
-    const int n = lua_gettop(L);
     if (n == 0) {
         lua_pushnumber(L, rng.next_double());
         return 1;
     }
-    i64 lo = 1;
-    i64 hi = static_cast<i64>(luaL_checknumber(L, 1));
-    if (n >= 2) {
-        lo = hi;
-        hi = static_cast<i64>(luaL_checknumber(L, 2));
+    const i32 lo = n == 2 ? integer_arg(L, 1) : 1;
+    const i32 hi = integer_arg(L, n);
+    if (!rng.mt19937() && lo <= hi) {
+        lua_pushnumber(L, static_cast<lua_Number>(rng.next_int(lo, hi)));
+        return 1;
     }
-    if (lo > hi) std::swap(lo, hi);
-    lua_pushnumber(L, static_cast<lua_Number>(rng.next_int(lo, hi)));
+    const u32 span = static_cast<u32>(hi) + 1u - static_cast<u32>(lo);
+    const auto offset = static_cast<u32>((static_cast<u64>(span) * rng.next_u32()) >> 32);
+    lua_pushnumber(L, static_cast<i32>(static_cast<u32>(lo) + offset));
     return 1;
 }
 
-/// math.random in the sim state: Lua 5.0's contract (errors included) on the
-/// session's stream, instead of the C library's rand(), which differs
-/// between platforms and is shared with the UI state and the renderer.
+/// The state of the sim's math.random, a SimRandom apart from the session's: in the registry, so
+/// a snapshot of the Lua heap carries it; seeded 1 until math.randomseed, as C's rand() is.
+static u64& math_random_state(lua_State* L) {
+    static constexpr const char* kKey = "__osc_math_random";
+    lua_pushstring(L, kKey);
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    auto* state = static_cast<u64*>(lua_touserdata(L, -1));
+    lua_pop(L, 1);
+    if (!state) {
+        lua_pushstring(L, kKey);
+        state = static_cast<u64*>(lua_newuserdata(L, sizeof(u64)));
+        *state = 1;
+        lua_rawset(L, LUA_REGISTRYINDEX);
+    }
+    return *state;
+}
+
 static int l_sim_math_random(lua_State* L) {
-    auto* session = session_random(L);
-    if (!session) return luaL_error(L, "math.random: no sim");
-    auto& rng = *session;
-    const RandomCaller caller(rng, L);
-    switch (lua_gettop(L)) {
-    case 0: lua_pushnumber(L, rng.next_double()); break;
+    const int n = lua_gettop(L);
+    i32 lo = 1;
+    i32 hi = 1;
+    switch (n) {
+    case 0: break;
     case 1: {
-        const int u = luaL_checkint(L, 1);
-        luaL_argcheck(L, 1 <= u, 1, "interval is empty");
-        lua_pushnumber(L, static_cast<lua_Number>(rng.next_int(1, u)));
+        hi = truncated_i32(luaL_checknumber(L, 1));
+        luaL_argcheck(L, 1 <= hi, 1, "interval is empty");
         break;
     }
     case 2: {
-        const int l = luaL_checkint(L, 1);
-        const int u = luaL_checkint(L, 2);
-        luaL_argcheck(L, l <= u, 2, "interval is empty");
-        lua_pushnumber(L, static_cast<lua_Number>(rng.next_int(l, u)));
+        lo = truncated_i32(luaL_checknumber(L, 1));
+        hi = truncated_i32(luaL_checknumber(L, 2));
+        luaL_argcheck(L, lo <= hi, 2, "interval is empty");
         break;
     }
     default: return luaL_error(L, "wrong number of arguments");
     }
+    u64& state = math_random_state(L);
+    sim::SimRandom rng(state);
+    if (n == 0) {
+        lua_pushnumber(L, static_cast<lua_Number>(rng.range(0.0f, 1.0f)));
+    } else {
+        lua_pushnumber(L, static_cast<lua_Number>(rng.next_int(lo, hi)));
+    }
+    state = rng.state();
     return 1;
 }
 
-/// math.randomseed in the sim state reseeds the session's stream (as
-/// deterministic as the seed a script passes).
 static int l_sim_math_randomseed(lua_State* L) {
-    auto* session = session_random(L);
-    if (!session) return luaL_error(L, "math.randomseed: no sim");
-    session->seed(static_cast<u64>(static_cast<i64>(luaL_checkint(L, 1))));
+    const f64 seed = luaL_checknumber(L, 1);
+    const bool fits = seed >= -0x1p63 && seed < 0x1p63;
+    math_random_state(L) = fits ? static_cast<u64>(static_cast<i64>(seed)) : 0u;
     return 0;
 }
 
@@ -4939,7 +4970,7 @@ static int l_InternalCreateArmy(lua_State* L) {
     auto* existing = sim->get_army_by_name(name);
     if (!existing) {
         spdlog::info("InternalCreateArmy: creating '{}'", name);
-        sim->add_army(name, name);
+        sim->generate_army_start(sim->add_army(name, name));
     }
     return 0;
 }
@@ -6840,7 +6871,6 @@ void register_sim_bindings(LuaState& state, sim::SimState& sim) {
     register_core_bindings(state);
     state.register_function("Random", l_Random);
     {
-        // math.random/randomseed on the session's stream (see above).
         lua_State* L = state.raw();
         lua_pushstring(L, "math");
         lua_rawget(L, LUA_GLOBALSINDEX);

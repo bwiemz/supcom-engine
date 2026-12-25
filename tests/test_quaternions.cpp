@@ -6,6 +6,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "blueprints/blueprint_store.hpp"
+#include "core/dmath.hpp"
 #include "lua/engine_bindings.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
@@ -23,6 +24,7 @@ extern "C" {
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <utility>
@@ -59,13 +61,20 @@ struct SimLua {
     }
 };
 
-/// Moho's func_EulerToQuaternion (faf-re MathReflection.cpp).
-std::array<double, 4> moho_euler(double roll, double pitch, double yaw) {
-    const double cr = std::cos(roll / 2), sr = std::sin(roll / 2);
-    const double cp = std::cos(pitch / 2), sp = std::sin(pitch / 2);
-    const double cy = std::cos(yaw / 2), sy = std::sin(yaw / 2);
-    return {cy * cp * sr - sy * sp * cr, sp * cy * cr + sy * cp * sr, sy * cp * cr - sp * cy * sr,
-            cy * cp * cr + sy * sp * sr};
+/// Moho's MultiplyQuat (faf-re QuaternionMath.cpp), x, y, z, w.
+std::array<float, 4> moho_multiply(const std::array<float, 4>& a, const std::array<float, 4>& b) {
+    const auto [ax, ay, az, aw] = a;
+    const auto [bx, by, bz, bw] = b;
+    return {((ax * bw + ay * bz) + aw * bx) - az * by, ((az * bx + ay * bw) + aw * by) - ax * bz,
+            ((ax * by + az * bw) + aw * bz) - ay * bx, ((aw * bw - ax * bx) - ay * by) - az * bz};
+}
+
+/// Moho's EulerToQuaternion (faf-re MathReflection.cpp).
+std::array<float, 4> moho_euler(float roll, float pitch, float yaw) {
+    const auto s = [](float angle) { return osc::dmath::sin(angle * 0.5f); };
+    const auto c = [](float angle) { return osc::dmath::cos(angle * 0.5f); };
+    return moho_multiply(moho_multiply({0, s(yaw), 0, c(yaw)}, {s(pitch), 0, 0, c(pitch)}),
+                         {0, 0, s(roll), c(roll)});
 }
 
 /// v rotated by q (x, y, z, w).
@@ -113,18 +122,33 @@ struct UnitLua {
 
 } // namespace
 
-TEST_CASE("EulerToQuaternion takes roll, pitch and yaw, as Moho does", "[quaternion]") {
+TEST_CASE("EulerToQuaternion turns by yaw about Y, then pitch about X, then roll about Z, as Moho "
+          "does",
+          "[quaternion]") {
     SimLua s;
-    for (const auto& [r, p, y] : {std::array<double, 3>{0.3, 0.0, 0.0},
-                                  {0.0, 0.7, 0.0},
-                                  {0.0, 0.0, 1.1},
-                                  {0.4, -0.2, 2.5},
-                                  {-1.2, 0.9, -0.6}}) {
-        const auto got = s.quat("EulerToQuaternion(" + std::to_string(r) + ", " +
-                                std::to_string(p) + ", " + std::to_string(y) + ")");
+    const auto euler = [&s](float roll, float pitch, float yaw) {
+        std::array<char, 96> code{};
+        std::snprintf(code.data(), code.size(), "EulerToQuaternion(%.9g, %.9g, %.9g)",
+                      static_cast<double>(roll), static_cast<double>(pitch),
+                      static_cast<double>(yaw));
+        return s.quat(code.data());
+    };
+    const double half_sin = osc::dmath::sin(0.15f);
+    const double half_cos = osc::dmath::cos(0.15f);
+    CHECK(euler(0.3f, 0, 0) == std::array<double, 4>{0, 0, half_sin, half_cos});
+    CHECK(euler(0, 0.3f, 0) == std::array<double, 4>{half_sin, 0, 0, half_cos});
+    CHECK(euler(0, 0, 0.3f) == std::array<double, 4>{0, half_sin, 0, half_cos});
+    for (const auto& [r, p, y] : {std::array<float, 3>{0.4f, -0.2f, 2.5f},
+                                  {-1.2f, 0.9f, -0.6f},
+                                  {3.0f, 1.3f, 0.7f},
+                                  {0.05f, -2.9f, -1.7f}}) {
+        CAPTURE(r, p, y);
+        const auto got = euler(r, p, y);
         const auto want = moho_euler(r, p, y);
-        INFO("roll " << r << " pitch " << p << " yaw " << y);
-        for (size_t k = 0; k < 4; ++k) CHECK(got[k] == Catch::Approx(want[k]).margin(1e-6));
+        for (size_t k = 0; k < 4; ++k) {
+            CHECK(std::bit_cast<osc::u32>(static_cast<float>(got[k])) ==
+                  std::bit_cast<osc::u32>(want[k]));
+        }
     }
 }
 

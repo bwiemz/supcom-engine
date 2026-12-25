@@ -1258,8 +1258,9 @@ TEST_CASE("A lobby's session keeps the draws of a sim its seed booted, and seeds
     w.sim.add_army("ARMY_1", "ARMY_1");
     w.sim.add_army("ARMY_2", "ARMY_2");
     osc::sim::SimRandom expect(5);
-    if (same_seed) {
-        for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 4; ++i) {
+        w.sim.random().next_u32();
+        if (same_seed) {
             expect.next_u32();
         }
     }

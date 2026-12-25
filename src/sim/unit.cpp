@@ -2772,8 +2772,10 @@ bool Unit::progress_build(f64 dt, EntityRegistry& registry, lua_State* L,
         return false;
     }
 
-    f32 progress_rate = build_rate_ / static_cast<f32>(bt);
-    static_cast<Unit*>(target)->materialize(progress_rate * static_cast<f32>(dt) * efficiency);
+    // In the order of Moho's ComputeBuildProgressDelta: the last bit can move the finishing tick
+    const f32 time_to_build = static_cast<f32>(bt) / build_rate_;
+    static_cast<Unit*>(target)->materialize(1.0f / time_to_build * efficiency *
+                                            static_cast<f32>(dt));
     work_progress_ = target->fraction_complete();
     const EntityId target_id = target->entity_id();
     report_build_progress(L, registry, target_id);

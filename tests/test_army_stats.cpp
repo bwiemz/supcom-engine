@@ -30,9 +30,12 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <memory>
 #include <optional>
+#include <random>
 #include <set>
 #include <string>
 #include <string_view>
@@ -1435,6 +1438,111 @@ TEST_CASE("Each army starts at the marker bearing its name", "[session]") {
         assert(setup.ARMY_1 == nil and setup.ARMY_3 == nil, 'only the armies that play')
     )");
     CHECK(result.ok());
+}
+
+TEST_CASE("Each army draws its start just before its OnCreateArmyBrain, after SetupSession, and "
+          "one with a marker still starts there",
+          "[session][simrand]") {
+    const int marked = GENERATE(0, 1, 2, 3);
+    CAPTURE(marked);
+    osc::lua::LuaState lua;
+    osc::sim::SimState sim(lua.raw(), nullptr);
+    osc::lua::register_moho_bindings(lua, sim);
+    osc::lua::register_sim_bindings(lua, sim);
+    std::vector<osc::u16> heights(static_cast<size_t>(257) * 257, 1280);
+    osc::map::Heightmap hm(256, 256, 1.0f / 128.0f, std::move(heights));
+    sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
+    sim.set_seed(42);
+    sim.set_moho_random(true);
+    osc::lua::ScenarioMetadata meta;
+    meta.armies = {"ARMY_1", "ARMY_2", "ARMY_3"};
+    for (const std::string& name : meta.armies) {
+        sim.add_army(name, name);
+    }
+    CHECK(sim.random().words_drawn() == 0);
+
+    REQUIRE(lua.do_string(R"(
+        ScenarioInfo = {}
+        drawn = {}
+        function SetupSession() table.insert(drawn, Random()) end
+        function OnCreateArmyBrain(index, brain, name, nickname)
+            table.insert(drawn, Random())
+        end
+    )")
+                .ok());
+    if (marked != 0) {
+        const std::string army = std::to_string(marked);
+        REQUIRE(lua.do_string("Scenario = {MasterChain = {_MASTERCHAIN_ = {Markers = {ARMY_" +
+                              army + " = {position = {20, 2, 30}}}}}}")
+                    .ok());
+    }
+    osc::lua::SessionManager mgr;
+    REQUIRE(mgr.start_session(lua, osc::vfs::VirtualFileSystem{}, sim, meta).ok());
+
+    std::mt19937 words(static_cast<std::mt19937::result_type>(sim.seed()));
+    const auto unit = [&words] {
+        return static_cast<float>(static_cast<osc::u32>(words())) * 0x1p-32f;
+    };
+    const auto drawn = [&lua](int i) {
+        lua_getglobal(lua.raw(), "drawn");
+        lua_rawgeti(lua.raw(), -1, i);
+        const auto value = static_cast<float>(lua_tonumber(lua.raw(), -1));
+        lua_pop(lua.raw(), 2);
+        return value;
+    };
+    CHECK(drawn(1) == unit());
+    for (int army = 0; army < 3; ++army) {
+        CAPTURE(army);
+        const float x = unit() * 0.8f * 256.0f + 25.6f;
+        const float z = unit() * 0.8f * 256.0f + 25.6f;
+        CHECK(drawn(army + 2) == unit());
+        const osc::sim::Vector3 start = sim.get_army(army)->start_position();
+        if (army + 1 == marked) {
+            CHECK(start.x == 20.0f);
+            CHECK(start.y == 2.0f);
+            CHECK(start.z == 30.0f);
+        } else {
+            CHECK(start.x == Catch::Approx(x));
+            CHECK(start.z == Catch::Approx(z));
+        }
+    }
+    CHECK(sim.random().words_drawn() == 10);
+}
+
+TEST_CASE("Armies whose scripts call GenerateArmyStart take words 2 and 3 of each army's four",
+          "[session][simrand]") {
+    osc::lua::LuaState lua;
+    osc::sim::SimState sim(lua.raw(), nullptr);
+    osc::lua::register_moho_bindings(lua, sim);
+    osc::lua::register_sim_bindings(lua, sim);
+    std::vector<osc::u16> heights(static_cast<size_t>(257) * 257, 1280);
+    osc::map::Heightmap hm(256, 256, 1.0f / 128.0f, std::move(heights));
+    sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
+    sim.set_seed(42);
+    sim.set_moho_random(true);
+    osc::lua::ScenarioMetadata meta;
+    meta.armies = {"ARMY_1", "ARMY_2"};
+    sim.add_army("ARMY_1", "ARMY_1");
+    sim.add_army("ARMY_2", "ARMY_2");
+    REQUIRE(lua.do_string(R"(
+        ScenarioInfo = {}
+        function OnCreateArmyBrain(index, brain, name, nickname) GenerateArmyStart(name) end
+    )")
+                .ok());
+    osc::lua::SessionManager mgr;
+    REQUIRE(mgr.start_session(lua, osc::vfs::VirtualFileSystem{}, sim, meta).ok());
+
+    std::mt19937 words(static_cast<std::mt19937::result_type>(sim.seed()));
+    for (int army = 0; army < 2; ++army) {
+        CAPTURE(army);
+        words.discard(2);
+        const osc::sim::Vector3 start = sim.get_army(army)->start_position();
+        for (const float at : {start.x, start.z}) {
+            const auto word = static_cast<float>(static_cast<osc::u32>(words()));
+            CHECK(at == Catch::Approx(word * 0x1p-32f * 0.8f * 256.0f + 25.6f));
+        }
+    }
+    CHECK(sim.random().words_drawn() == 8);
 }
 
 TEST_CASE("A lobby's sessionConfig becomes the game's setup", "[session][config][replay]") {

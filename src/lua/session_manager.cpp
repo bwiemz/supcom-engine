@@ -827,6 +827,7 @@ Result<void> SessionManager::call_setup_session(lua_State* L) {
 
 void SessionManager::extract_start_positions(lua_State* L,
                                               sim::SimState& sim) {
+    marker_armies_.clear();
     // Navigate: Scenario.MasterChain['_MASTERCHAIN_'].Markers
     lua_getglobal(L, "Scenario");
     if (!lua_istable(L, -1)) { lua_pop(L, 1); return; }
@@ -882,6 +883,7 @@ void SessionManager::extract_start_positions(lua_State* L,
         const auto marker = markers.find(brain->name());
         if (marker == markers.end()) continue;
         brain->set_start_position(marker->second);
+        marker_armies_.insert(brain->index());
         spdlog::debug("  {} starts at ({:.0f}, {:.1f}, {:.0f})", brain->name(), marker->second.x,
                       marker->second.y, marker->second.z);
     }
@@ -894,10 +896,16 @@ Result<void> SessionManager::create_army_brain(lua_State* L,
                                                 i32 index,
                                                 const std::string& name,
                                                 const std::string& nickname) {
-    // Get the C++ ArmyBrain (already created in main.cpp when armies added)
     auto* brain = sim.get_army(index);
     if (!brain) {
         return Error("Army index out of range: " + std::to_string(index));
+    }
+
+    // Moho's CArmyImpl draws a start for every army, one with a marker too
+    const sim::Vector3 marker = brain->start_position();
+    sim.generate_army_start(*brain);
+    if (marker_armies_.contains(index)) {
+        brain->set_start_position(marker);
     }
 
     // Create a Lua table for this brain

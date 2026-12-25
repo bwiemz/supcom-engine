@@ -108,7 +108,7 @@ TEST_CASE("A synthetic game reaches the same checksum on every platform",
     // changes, a rule or the sim's arithmetic changed: update it on purpose,
     // from a run on any one platform.
     INFO("checksum " << std::hex << first.checksum);
-    CHECK(first.checksum == 0x55297aa5u);
+    CHECK(first.checksum == 0xbff7d437u);
 }
 
 TEST_CASE("Plain char is signed on every platform", "[determinism][crossplatform]") {
