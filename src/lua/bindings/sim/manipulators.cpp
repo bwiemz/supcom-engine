@@ -311,7 +311,7 @@ static int anim_SetAnimationFraction(lua_State* L) {
         fraction = fraction > 0.0f ? fraction : 0.0f;
         static_cast<sim::AnimManipulator*>(m)->set_animation_fraction(fraction);
     }
-    lua_pushvalue(L, 1); // setters return self for chaining
+    lua_settop(L, 2);
     return 1;
 }
 
@@ -351,7 +351,7 @@ static int anim_SetAnimationTime(lua_State* L) {
         static_cast<sim::AnimManipulator*>(m)->set_animation_time(
             static_cast<f32>(lua_tonumber(L, 2)));
     }
-    lua_pushvalue(L, 1); // setters return self for chaining
+    lua_settop(L, 2);
     return 1;
 }
 

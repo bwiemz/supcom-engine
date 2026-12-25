@@ -2450,3 +2450,26 @@ TEST_CASE(
     AnimCache cache(nullptr);
     CHECK(cache.bone_map(&sca, bones).sca_to_scm == std::vector<i32>{1, 2});
 }
+
+TEST_CASE("SetAnimationFraction and SetAnimationTime return the number they were given",
+          "[pose][lua]") {
+    ScriptedUnit s(make_two_bones());
+    s.sim.anim_cache()->inject("/slide.sca", root_slide());
+    s.run("a = CreateAnimator(u) a:PlayAnim('/slide.sca')");
+    const auto& anim = static_cast<const AnimManipulator&>(*s.unit->manipulators()[0]);
+
+    SECTION("SetAnimationFraction") {
+        s.run("assert(a:SetAnimationFraction(0.25) == 0.25)");
+        CHECK(anim.animation_fraction() == 0.25f);
+        s.run("assert(a:SetAnimationFraction(2.5) == 2.5)");
+        CHECK(anim.animation_fraction() == 1.0f);
+        s.run("assert(a:SetAnimationFraction(-3) == -3)");
+        CHECK(anim.animation_fraction() == 0.0f);
+    }
+    SECTION("SetAnimationTime") {
+        s.run("assert(a:SetAnimationTime(0.5) == 0.5)");
+        CHECK(anim.animation_time() == 0.5f);
+        s.run("assert(a:SetAnimationTime(7) == 7)");
+        s.run("assert(a:SetAnimationTime(-7) == -7)");
+    }
+}
