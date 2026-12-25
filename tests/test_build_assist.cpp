@@ -1548,3 +1548,249 @@ TEST_CASE("A guard's help with a build that is done ends in that step, though it
     CHECK_FALSE(bot->has_unit_state("Repairing"));
     CHECK(w.log().find("bot stop") != std::string::npos);
 }
+
+namespace {
+
+/// An engineer that can walk, 4 off a unit at half its health (or built halfway), at work on it
+/// under order 1.
+struct Repairing {
+    AssistSim w;
+    Unit* eng = nullptr;
+
+    explicit Repairing(bool under_construction = false, CommandType type = CommandType::Repair) {
+        w.site->set_is_being_built(under_construction);
+        w.site->set_fraction_complete(under_construction ? 0.5f : 1.0f);
+        w.site->set_health(50.0f);
+        eng = w.engineer("eng", 16.0f);
+        eng->set_max_speed(2.0f);
+        Unit::Drive drive;
+        drive.turn_rate = 1.5f;
+        drive.turn_degrees = 1.5f * 57.29578f;
+        drive.max_accel = 50.0f;
+        eng->set_drive(drive);
+        eng->push_command(order(type, *w.site, 1), true);
+        tick_until([&] { w.sim.tick(); }, "the work starts", 40, [&] { return works(); });
+        w.sim.tick();
+        w.log();
+    }
+
+    bool works() const { return eng->is_repairing() || eng->is_building(); }
+
+    /// `next` takes the place of order 1: the queue replaced, or order 1 taken out ahead of it.
+    void replace(const UnitCommand& next, bool removed) {
+        if (!removed) {
+            eng->push_command(next, true);
+            return;
+        }
+        eng->push_command(next, false);
+        osc::sim::SimContext ctx = w.sim.sim_context();
+        eng->remove_command(1, ctx);
+    }
+};
+
+} // namespace
+
+TEST_CASE("A new Repair order of the unit under repair lets the old work go and starts afresh; one "
+          "queued after it doesn't",
+          "[build][assist][repair][new-order]") {
+    const bool under_construction = GENERATE(false, true);
+    CAPTURE(under_construction);
+    SECTION("replacing it") {
+        const bool removed = GENERATE(false, true);
+        CAPTURE(removed);
+        Repairing r(under_construction);
+        r.replace(order(CommandType::Repair, *r.w.site, 2), removed);
+        r.w.sim.tick();
+        CHECK(r.w.log() == "eng stop,eng arm,eng start Repair");
+        CHECK(r.works());
+        CHECK(r.eng->has_unit_state("Repairing"));
+        r.w.sim.tick();
+        CHECK(r.w.log().empty());
+    }
+    SECTION("replacing a guard's") {
+        Repairing r(under_construction, CommandType::Guard);
+        r.replace(order(CommandType::Repair, *r.w.site, 2), false);
+        r.w.sim.tick();
+        CHECK(r.w.log() == "eng stop,eng arm,eng start Repair");
+    }
+    SECTION("ordered by a player, who can't repeat a unit's only order") {
+        const bool only = GENERATE(true, false);
+        CAPTURE(only);
+        Repairing r(under_construction);
+        if (!only) {
+            r.eng->push_command(order(CommandType::Repair, *r.w.site, 2), false);
+        }
+        r.w.sim.schedule_command(0, {r.eng->entity_id()}, order(CommandType::Repair, *r.w.site, 3),
+                                 true);
+        r.w.sim.tick();
+        CHECK(r.w.log() == (only ? "" : "eng stop,eng arm,eng start Repair"));
+    }
+    SECTION("queued after it") {
+        Repairing r(under_construction);
+        r.eng->push_command(order(CommandType::Repair, *r.w.site, 2), false);
+        r.w.sim.tick();
+        CHECK(r.w.log().empty());
+        CHECK(r.works());
+    }
+}
+
+TEST_CASE("A new Repair order checks the reach at the build distance again, where one under way "
+          "has twice that",
+          "[build][assist][repair][new-order]") {
+    const bool under_construction = GENERATE(false, true);
+    CAPTURE(under_construction);
+    Repairing r(under_construction);
+    r.eng->set_position({4.0f, 0.0f, 20.0f});
+    r.w.sim.tick();
+    REQUIRE(r.works());
+    REQUIRE(r.w.log().empty());
+    SECTION("a new order of the same unit walks closer first") {
+        const bool removed = GENERATE(false, true);
+        CAPTURE(removed);
+        r.replace(order(CommandType::Repair, *r.w.site, 2), removed);
+        r.w.sim.tick();
+        CHECK(r.w.log() == "eng stop");
+        CHECK_FALSE(r.works());
+        CHECK_FALSE(r.eng->has_unit_state("Repairing"));
+        tick_until([&] { r.w.sim.tick(); }, "the repair starts again", 100,
+                   [&] { return r.works(); });
+        CHECK(r.eng->position().x > 5.0f);
+        CHECK(r.w.log() == "eng arm,eng start Repair");
+    }
+    SECTION("a new order of another unit leaves the old work before its walk") {
+        auto other = std::make_unique<Unit>();
+        other->set_unit_id("site");
+        other->set_position({4.0f, 0.0f, 50.0f});
+        other->set_max_health(100.0f);
+        other->set_health(50.0f);
+        const Unit& next = *other;
+        r.w.sim.entity_registry().register_entity(std::move(other));
+        r.replace(order(CommandType::Repair, next, 2), false);
+        r.w.sim.tick();
+        CHECK(r.w.log() == "eng stop");
+        CHECK_FALSE(r.works());
+    }
+    SECTION("an order queued after it leaves it at work from there") {
+        r.eng->push_command(order(CommandType::Repair, *r.w.site, 2), false);
+        r.w.sim.tick();
+        CHECK(r.w.log().empty());
+        CHECK(r.works());
+        CHECK(r.eng->position().x == 4.0f);
+    }
+}
+
+TEST_CASE("A new Repair order waits for its arm and turns to its target again",
+          "[build][assist][repair][new-order]") {
+    const bool under_construction = GENERATE(false, true);
+    const bool replaced = GENERATE(true, false);
+    CAPTURE(under_construction, replaced);
+    Repairing r(under_construction);
+    const auto order_again = [&] {
+        const UnitCommand again = order(CommandType::Repair, *r.w.site, 2);
+        if (replaced) {
+            r.replace(again, false);
+        } else {
+            r.eng->push_command(again, false);
+        }
+        r.w.sim.tick();
+        CHECK(r.w.log() == (replaced ? "eng stop,eng arm" : ""));
+        CHECK(r.works() == !replaced);
+    };
+    SECTION("the arm") {
+        r.eng->set_builder_on_target(false);
+        order_again();
+        r.w.sim.tick();
+        CHECK(r.w.log() == (replaced ? "eng start Repair" : ""));
+    }
+    SECTION("the turn") {
+        r.eng->set_need_to_face_target_to_build(true);
+        r.eng->set_orientation(osc::sim::euler_to_quat(0.0f, 0.0f, 0.0f));
+        order_again();
+        if (replaced) {
+            const int ticks = tick_until([&] { r.w.sim.tick(); }, "it faces the unit and starts",
+                                         60, [&] { return r.works(); });
+            CHECK(ticks > 5);
+            CHECK(osc::sim::quat_yaw(r.eng->orientation()) > 1.2f);
+            CHECK(r.w.log() == "eng start Repair");
+        }
+    }
+}
+
+TEST_CASE("A new order to help a silo's missile lets the old help go and starts afresh",
+          "[build][assist][repair][new-order]") {
+    const bool replaced = GENERATE(true, false);
+    CAPTURE(replaced);
+    ArmScene s(kArmWorks[2], false);
+    tick_until([&] { s.w.sim.tick(); }, "the help starts", 10,
+               [&] { return s.eng->has_silo_assist(); });
+    s.w.log();
+    UnitCommand again = order(CommandType::Repair, *s.w.site, 2);
+    again.silo_assist = true;
+    s.eng->push_command(again, replaced);
+    s.w.sim.tick();
+    CHECK(s.w.log() == (replaced ? "eng stop,eng arm,eng start Repair" : ""));
+    CHECK(s.eng->has_silo_assist());
+}
+
+TEST_CASE("A Repair order taken out of the queue ends its work as it goes, though a Repair is next",
+          "[build][assist][repair][new-order]") {
+    const bool guard = GENERATE(false, true);
+    CAPTURE(guard);
+    Repairing r(false, guard ? CommandType::Guard : CommandType::Repair);
+    r.eng->push_command(order(CommandType::Repair, *r.w.site, 2), false);
+    osc::sim::SimContext ctx = r.w.sim.sim_context();
+    SECTION("the order at work") {
+        r.eng->remove_command(1, ctx);
+        CHECK(r.w.log() == "eng stop");
+        CHECK_FALSE(r.works());
+        CHECK_FALSE(r.eng->has_unit_state("Repairing"));
+        r.w.sim.tick();
+        CHECK(r.w.log() == "eng arm,eng start Repair");
+    }
+    SECTION("the one after it") {
+        r.eng->remove_command(2, ctx);
+        CHECK(r.w.log().empty());
+        CHECK(r.works());
+    }
+}
+
+TEST_CASE("A help with a silo's missile taken out of the queue ends as it goes, though another is "
+          "next",
+          "[build][assist][repair][new-order]") {
+    ArmScene s(kArmWorks[2], false);
+    tick_until([&] { s.w.sim.tick(); }, "the help starts", 10,
+               [&] { return s.eng->has_silo_assist(); });
+    s.w.log();
+    UnitCommand again = order(CommandType::Repair, *s.w.site, 2);
+    again.silo_assist = true;
+    s.eng->push_command(again, false);
+    osc::sim::SimContext ctx = s.w.sim.sim_context();
+    s.eng->remove_command(1, ctx);
+    CHECK(s.w.log() == "eng stop");
+    CHECK_FALSE(s.eng->has_silo_assist());
+    CHECK_FALSE(s.eng->has_unit_state("Repairing"));
+}
+
+TEST_CASE("A new Repair order whose old work's script destroys the engineer or the target starts "
+          "nothing",
+          "[build][assist][repair][new-order]") {
+    const bool under_construction = GENERATE(false, true);
+    const bool engineer_goes = GENERATE(false, true);
+    CAPTURE(under_construction, engineer_goes);
+    Repairing r(under_construction);
+    lua_rawgeti(r.w.L, LUA_REGISTRYINDEX, r.w.site->lua_table_ref());
+    lua_pushstring(r.w.L, "name");
+    lua_pushstring(r.w.L, "site");
+    lua_rawset(r.w.L, -3);
+    lua_pop(r.w.L, 1);
+    const Unit& goes = engineer_goes ? *r.eng : *r.w.site;
+    const osc::sim::EntityId id = goes.entity_id();
+    r.w.destroys_on_stop_build(*r.eng, goes);
+    r.replace(order(CommandType::Repair, *r.w.site, 2), false);
+    r.w.sim.tick();
+    CHECK(r.w.log() ==
+          (engineer_goes ? "eng stop,eng destroys eng" : "eng stop,eng destroys site"));
+    r.w.sim.tick();
+    CHECK(r.w.log().empty());
+    CHECK_FALSE(r.w.sim.entity_registry().find(id));
+}

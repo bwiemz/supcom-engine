@@ -1488,7 +1488,12 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
     // So does a repair and a capture: stopped or replaced, the unit had
     // gone on Repairing or Capturing, never idle, its consumption paid
     // each tick for no work.
-    if (is_repairing() && !(head && head->type == CommandType::Repair)) {
+    // Moho's dispatch ends a repair task as its order leaves the queue: the work is the head
+    // Repair's only once that has reached its target.
+    const auto repair_heads = [&] {
+        return head && head->type == CommandType::Repair && head->reached;
+    };
+    if (is_repairing() && !repair_heads()) {
         stop_repairing(ctx.L, ctx.registry);
         if (order_step_ended()) {
             return false;
@@ -1502,7 +1507,7 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
         }
         head = command_queue_.empty() ? nullptr : &command_queue_.front(); // scripts ran
     }
-    if (silo_assist_id_ && !(head && head->type == CommandType::Repair)) {
+    if (silo_assist_id_ && !repair_heads()) {
         end_silo_assist(ctx.L, ctx.registry);
         if (order_step_ended()) {
             return false;
