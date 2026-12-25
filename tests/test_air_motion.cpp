@@ -21,6 +21,7 @@
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
 #include "sim/weapon.hpp"
+#include "support/moho_predict.hpp"
 #include "support/tick_until.hpp"
 
 extern "C" {
@@ -486,9 +487,8 @@ TEST_CASE("An aircraft stopped while turning holds where its turn would carry it
           "[air_motion]") {
     World w;
     Unit& a = w.make("uea0102", 30.0f, 128.0f);
-    a.set_orientation(osc::sim::euler_to_quat(1.5707964f, 0.0f, 0.0f));
-    a.set_air_velocity({10.0f, 0.0f, 0.0f});
-    a.set_air_velocity({10.0f, 0.0f, 0.0f});
+    osc::test::move_a_tick(a, {29.0f, 10.0f, 128.0f}, {30.0f, 10.0f, 128.0f},
+                           osc::sim::euler_to_quat(1.5707964f, 0.0f, 0.0f));
     a.set_air_turn_rate(1.0f);
     CHECK(a.air_turn_rate() == Approx(1.0f));
     const osc::sim::Vector3 at = a.air_stop_point();

@@ -259,6 +259,8 @@ Evidence: the Appendix A model, with UEA0103 starting 60 u out on a straight app
 
 **Recommendation:** port the inferred reading. Add a test that bombs land on the target, and record the decision in memory so it is not "fixed" back to faf-re.
 
+*Done (2026-12-28): neither reading. `UnitWeapon::CanFire` (faf-re `moho/unit/core/UnitWeapon.cpp`, read again) returns false when `dist >= 2·BombDropThreshold`, `mCanFire` when `dist < BombDropThreshold`, and between the two runs the heading checks of §3.1 step 10: the text quoted above had the outer results swapped, and the inferred reading halves both radii. Run with the original on SCMP_009, UEA0103 taking off at (700, 80) to attack a UEB1101 at (700, 180) that takes no damage drops its first five bombs on ticks 81 to 85; the engine with these windows drops the same five on the same ticks at the same places, and with the inferred ones dropped them on ticks 82 to 86.*
+
 ### 3.4 `PredictAheadBomb(precision)`
 
 FR Unit.cpp:14423-14469 [read].
