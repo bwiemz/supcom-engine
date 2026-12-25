@@ -58,8 +58,7 @@ BoneData make_two_bones() {
     // Inverse bind: translate by -1 along Z (column-major).
     child.inverse_bind_pose = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -1, 1};
     bd.bones.push_back(child);
-    bd.name_to_index["root"] = 0;
-    bd.name_to_index["child"] = 1;
+    bd.index_names();
     return bd;
 }
 
@@ -92,9 +91,7 @@ BoneData make_master_and_slave() {
     slave.name = "slave";
     slave.parent_index = 0;
     bd.bones.push_back(slave);
-    bd.name_to_index["root"] = 0;
-    bd.name_to_index["master"] = 1;
-    bd.name_to_index["slave"] = 2;
+    bd.index_names();
     return bd;
 }
 
@@ -759,7 +756,7 @@ TEST_CASE("An idle builder arm's pitch settles where Moho's fast arc cosine puts
     barrel.name = "barrel";
     barrel.parent_index = 1;
     bd.bones.push_back(barrel);
-    bd.name_to_index["barrel"] = 2;
+    bd.index_names();
     Unit unit;
     unit.set_bone_data(&bd);
     unit.init_animated_bones();
@@ -869,7 +866,7 @@ TEST_CASE("A turret aims from its muzzle in the last pose", "[pose][aim]") {
     muzzle.parent_index = 1;
     muzzle.local_position = {10, 0, 0};
     bd.bones.push_back(muzzle);
-    bd.name_to_index["muzzle"] = 2;
+    bd.index_names();
     Unit unit;
     unit.set_bone_data(&bd);
     unit.init_animated_bones();
@@ -2378,9 +2375,9 @@ TEST_CASE(
         BoneInfo bone;
         bone.name = name;
         bone.parent_index = parent;
-        bones.name_to_index[name] = bones.bone_count();
         bones.bones.push_back(bone);
     }
+    bones.index_names();
     struct Call {
         const char* rest;
         bool descendants;
@@ -2415,12 +2412,11 @@ TEST_CASE(
     }
 }
 
-TEST_CASE(
-    "An animation's track moves the bone of exactly its name; scripts find a bone by any case",
-    "[pose][anim][lua]") {
+TEST_CASE("An animation's track and a script find only the bone of exactly the name they give",
+          "[pose][anim][lua]") {
     BoneData bones = make_two_bones();
     bones.bones[1].name = "Torso";
-    bones.name_to_index = {{"root", 0}, {"torso", 1}};
+    bones.index_names();
     for (const char* track : {"Torso", "torso"}) {
         INFO(track);
         const bool same = std::string(track) == "Torso";
@@ -2437,13 +2433,13 @@ TEST_CASE(
         CHECK_THAT(s.unit->bone_pose(1).position.x, WithinAbs(same ? 1.0 : 0.0, 1e-6));
 
         s.run(std::string("CreateSlider(u, '") + track + "', 0, 5, 0)");
-        CHECK(s.unit->manipulators()[1]->bone_index() == 1);
+        CHECK(s.unit->manipulators()[1]->bone_index() == (same ? 1 : 0));
     }
 
     BoneInfo other = bones.bones[1];
     other.name = "torso";
     bones.bones.push_back(other);
-    bones.name_to_index["torso"] = 2;
+    bones.index_names();
     SCAData sca = root_slide();
     sca.num_bones = 2;
     sca.bone_names = {"Torso", "torso"};
@@ -2471,5 +2467,42 @@ TEST_CASE("SetAnimationFraction and SetAnimationTime return the number they were
         CHECK(anim.animation_time() == 0.5f);
         s.run("assert(a:SetAnimationTime(7) == 7)");
         s.run("assert(a:SetAnimationTime(-7) == -7)");
+    }
+}
+
+namespace {
+
+/// Bones each a child of the first, one unit higher than the one before.
+BoneData named_bones(const std::vector<const char*>& names) {
+    BoneData bd;
+    for (const char* name : names) {
+        BoneInfo bone;
+        bone.name = name;
+        bone.parent_index = bd.bones.empty() ? -1 : 0;
+        bone.local_position = {0, static_cast<f32>(bd.bone_count()), 0};
+        bone.world_position = bone.local_position;
+        bone.inverse_bind_pose[13] = -bone.local_position.y;
+        bd.bones.push_back(bone);
+    }
+    bd.index_names();
+    return bd;
+}
+
+} // namespace
+
+TEST_CASE("Scripts tell apart two bones whose names differ by case", "[pose][lua]") {
+    for (const auto& [first, second] :
+         {std::pair{"Attachpoint", "AttachPoint"}, std::pair{"AttachPoint", "Attachpoint"}}) {
+        INFO(first << " before " << second);
+        ScriptedUnit s(named_bones({"Root", first, second}));
+        s.run(std::string("first, second = '") + first + "', '" + second + "'");
+        s.run("EM = moho.entity_methods assert(EM.GetPosition(u, first)[2] == 1)");
+        s.run("assert(EM.GetPosition(u, second)[2] == 2)");
+        s.run("CreateSlider(u, first) CreateSlider(u, second)");
+        CHECK(s.unit->manipulators()[0]->bone_index() == 1);
+        CHECK(s.unit->manipulators()[1]->bone_index() == 2);
+        s.run("assert(EM.IsValidBone(u, first) == true)");
+        s.run("assert(EM.IsValidBone(u, second) == true)");
+        s.run("assert(EM.IsValidBone(u, 'ATTACHPOINT') == false)");
     }
 }

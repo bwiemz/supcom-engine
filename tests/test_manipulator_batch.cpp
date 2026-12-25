@@ -47,12 +47,12 @@ BoneData turret_bones() {
         bone.parent_index = parent;
         bone.local_position = local;
         bone.world_position = world;
-        bd.name_to_index[name] = at;
     };
     put(0, "root", -1, {}, {});
     put(kYaw, "yaw", 0, {0.0f, 1.0f, 0.0f}, {0.0f, 1.0f, 0.0f});
     put(kPitch, "pitch", kYaw, {0.0f, 0.5f, 1.0f}, {0.0f, 1.5f, 1.0f});
     put(kSpinner, "spinner", 0, {0.0f, 2.0f, 0.0f}, {0.0f, 2.0f, 0.0f});
+    bd.index_names();
     return bd;
 }
 

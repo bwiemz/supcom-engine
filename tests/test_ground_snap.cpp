@@ -287,8 +287,7 @@ TEST_CASE("A turret on a slope aims and lobs at a target on level ground", "[gro
     barrel.world_position = {0, 0.5f, 0.5f};
     barrel.inverse_bind_pose = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -0.5f, -0.5f, 1};
     bd.bones.push_back(barrel);
-    bd.name_to_index["turret"] = 0;
-    bd.name_to_index["barrel"] = 1;
+    bd.index_names();
 
     const auto terrain = ridge(0.0f, false);
     const auto tank = unit("RULEUMT_Land", 0.0f);

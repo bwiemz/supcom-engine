@@ -468,8 +468,7 @@ TEST_CASE("A turret on a turning hull fires along its aim", "[hull-facing][weapo
     turret.world_position = {0, 0.5f, 0};
     turret.inverse_bind_pose = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, -0.5f, 0, 1};
     bones.bones.push_back(turret);
-    bones.name_to_index["root"] = 0;
-    bones.name_to_index["turret"] = 1;
+    bones.index_names();
     u->set_bone_data(&bones);
     u->init_animated_bones();
     auto* aim = static_cast<osc::sim::AimManipulator*>(
@@ -539,7 +538,7 @@ TEST_CASE("A turret leads a target that steps before its unit by one tick more",
         osc::sim::BoneInfo turret;
         turret.name = "turret";
         bones.bones.push_back(turret);
-        bones.name_to_index["turret"] = 0;
+        bones.index_names();
         u->set_bone_data(&bones);
         u->init_animated_bones();
         auto* aim = static_cast<osc::sim::AimManipulator*>(

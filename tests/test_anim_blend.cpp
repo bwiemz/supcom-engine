@@ -30,7 +30,7 @@ static BoneData make_one_bone() {
     // Identity inverse bind pose
     bi.inverse_bind_pose = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     bd.bones.push_back(bi);
-    bd.name_to_index["root"] = 0;
+    bd.index_names();
     return bd;
 }
 

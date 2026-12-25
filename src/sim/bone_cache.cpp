@@ -22,7 +22,7 @@ BoneCache::BoneCache(vfs::VirtualFileSystem* vfs,
     root.name = "root";
     root.parent_index = -1;
     fallback_->bones.push_back(std::move(root));
-    fallback_->name_to_index["root"] = 0;
+    fallback_->index_names();
 }
 
 const BoneData* BoneCache::get(const std::string& blueprint_id,
