@@ -8,10 +8,12 @@
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
 #include "sim/army_brain.hpp"
+#include "sim/projectile.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 
 extern "C" {
+#include <lauxlib.h>
 #include <lua.h>
 }
 
@@ -91,6 +93,19 @@ struct DeathWorld {
                 end,
             }, {__index = function(_, k) return moho.unit_methods[k] or moho.entity_methods[k] end})
             Kept.__index = Kept
+            function Thing(methods, name)
+                return setmetatable({
+                    name = name,
+                    OnKilled = Kept.OnKilled,
+                    OnAttachedKilled = Kept.OnAttachedKilled,
+                    OnParentKilled = function(self, parent)
+                        table.insert(heard, self.name .. ': parent ' .. parent.name .. ' killed')
+                    end,
+                    OnDestroy = function(self)
+                        table.insert(heard, self.name .. ' destroyed')
+                    end,
+                }, {__index = function(_, k) return methods[k] or moho.entity_methods[k] end})
+            end
             placed = 0
             function make(bp, army, name)
                 placed = placed + 1
@@ -117,6 +132,29 @@ struct DeathWorld {
         auto r = state.do_string(code);
         UNSCOPED_INFO((r.ok() ? std::string() : r.error().message));
         return r.ok();
+    }
+
+    void shot(const char* global, int army, bool benign) {
+        auto owned = std::make_unique<osc::sim::Projectile>();
+        owned->set_army(army - 1);
+        owned->set_position({40, 60, 60});
+        if (benign) {
+            auto info = std::make_shared<osc::sim::ProjectileBlueprintInfo>();
+            info->categories.insert("BENIGN");
+            owned->set_blueprint_info(std::move(info));
+        }
+        script(global, *owned, "projectile_methods");
+        sim.entity_registry().register_entity(std::move(owned));
+    }
+
+    void script(const std::string& global, osc::sim::Entity& e, const std::string& methods) {
+        REQUIRE(run(global + " = Thing(moho." + methods + ", '" + global + "')"));
+        lua_State* L = state.raw();
+        lua_getglobal(L, global.c_str());
+        lua_pushstring(L, "_c_object");
+        lua_pushlightuserdata(L, &e);
+        lua_rawset(L, -3);
+        e.set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
     }
 
     osc::sim::Unit* unit(const char* global) {
@@ -338,4 +376,32 @@ TEST_CASE("A unit killed in its carrier's storage leaves it unheard, but stays i
     CHECK(w.run("assert(a.ratio == 10, a.ratio)"));
     CHECK(carrier.is_stored_unit(stored.entity_id()) == aircraft);
     CHECK(stored.transport_id() == (aircraft ? carrier.entity_id() : osc::sim::EntityId()));
+}
+
+TEST_CASE("GetParent answers what an entity is attached to, its transport for a carried unit, else "
+          "itself",
+          "[attach][transport]") {
+    DeathWorld w;
+    REQUIRE(w.run("u = make('pgen', 1, 'u') t = make('lift', 1, 't') a = make('tank', 1, 'a')"));
+    osc::sim::Unit& lift = *w.unit("t");
+    lift.set_transport_capacity(4);
+    w.shot("shot", 1, false);
+    CHECK(w.run("assert(a:GetParent() == a and shot:GetParent() == shot)"));
+
+    SECTION("a unit a script attached, as a factory does the unit it builds") {
+        REQUIRE(w.run("a:AttachBoneTo(-2, u, 0)"));
+        CHECK(w.run("assert(a:GetParent() == u and u:GetParent() == u)"));
+        REQUIRE(w.run("u:Destroy()"));
+        CHECK(w.run("assert(a:GetParent() == u)"));
+        REQUIRE(w.run("a:DetachFrom()"));
+        CHECK(w.run("assert(a:GetParent() == a)"));
+    }
+    SECTION("a carried unit") {
+        w.unit("a")->attach_to_transport(&lift, w.sim.entity_registry(), w.state.raw());
+        CHECK(w.run("assert(a:GetParent() == t and t:GetParent() == t)"));
+    }
+    SECTION("a projectile") {
+        REQUIRE(w.run("shot:AttachTo(u, -1)"));
+        CHECK(w.run("assert(shot:GetParent() == u)"));
+    }
 }

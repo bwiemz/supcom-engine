@@ -531,18 +531,21 @@ std::vector<sim::EntityId> held_by(const sim::Entity& e) {
     return ids;
 }
 
+/// What `e` is attached to; a carried unit, its transport.
+sim::EntityId attached_to(const sim::Entity& e) {
+    if (!e.parent_entity_id() && e.is_unit()) {
+        return static_cast<const sim::Unit&>(e).transport_id();
+    }
+    return e.parent_entity_id();
+}
+
 /// Moho's Entity::Kill (faf-re Entity.cpp, 0x00679A80): what `id` is attached to hears
 /// OnAttachedKilled(it), then each thing attached to it OnParentKilled(it), the list read again
-/// at each step (a script may detach one). A transport still holding a unit counts as what it is
-/// attached to, and a transport's cargo as attached to it.
+/// at each step (a script may detach one).
 void notify_kill(lua_State* L, sim::EntityRegistry& registry, sim::EntityId id) {
     const sim::Entity* e = registry.find(id);
     if (!e) return;
-    sim::EntityId parent = e->parent_entity_id();
-    if (!parent && e->is_unit()) {
-        parent = static_cast<const sim::Unit*>(e)->transport_id();
-    }
-    if (parent) {
+    if (const sim::EntityId parent = attached_to(*e)) {
         call_with_entity(L, registry, parent, "OnAttachedKilled", id);
     }
     for (size_t i = 0;; ++i) {
@@ -644,6 +647,19 @@ int entity_Kill(lua_State* L) {
         unit_kill(L, static_cast<sim::Unit&>(*e));
     }
     return 0;
+}
+
+static int entity_GetParent(lua_State* L) {
+    const auto* e = check_entity(L);
+    if (!e || e->lua_table_ref() < 0) {
+        lua_pushnil(L);
+        return 1;
+    }
+    const auto* sim = get_sim(L);
+    const sim::Entity* parent = sim ? sim->entity_registry().find(attached_to(*e)) : nullptr;
+    const bool held = parent && parent->lua_table_ref() >= 0;
+    lua_rawgeti(L, LUA_REGISTRYINDEX, (held ? parent : e)->lua_table_ref());
+    return 1;
 }
 
 static int entity_BeenDestroyed(lua_State* L) {
@@ -1427,6 +1443,7 @@ const MethodEntry entity_methods[] = {
     {"IsIntelEnabled",          entity_IsIntelEnabled},
     {"GetIntelRadius",          entity_GetIntelRadius},
     {"SetParentOffset",         entity_SetParentOffset},
+    {"GetParent",               entity_GetParent},
     {"SetVizToAllies",          entity_SetVizToAllies},
     {"SetVizToEnemies",         entity_SetVizToEnemies},
     {"SetVizToFocusPlayer",     entity_SetVizToFocusPlayer},

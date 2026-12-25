@@ -487,29 +487,6 @@ static int unit_SetCapturable(lua_State* L) {
     return 0;
 }
 
-// GetParent(): returns transport if loaded, otherwise self
-static int unit_GetParent(lua_State* L) {
-    auto* u = check_unit(L);
-    if (!u || u->lua_table_ref() < 0) {
-        lua_pushnil(L);
-        return 1;
-    }
-    if (u->transport_id()) {
-        auto* sim = get_sim(L);
-        if (sim) {
-            auto* transport = sim->entity_registry().find(u->transport_id());
-            if (transport && !transport->destroyed() &&
-                transport->lua_table_ref() >= 0) {
-                lua_rawgeti(L, LUA_REGISTRYINDEX, transport->lua_table_ref());
-                return 1;
-            }
-        }
-    }
-    // Not loaded — return self
-    lua_rawgeti(L, LUA_REGISTRYINDEX, u->lua_table_ref());
-    return 1;
-}
-
 static int unit_GetCargo(lua_State* L) {
     auto* u = check_unit(L);
     auto* sim = get_sim(L);
@@ -2533,7 +2510,6 @@ const MethodEntry unit_methods[] = {
     {"SetReclaimable",              entity_SetReclaimable},
     {"SetCapturable",               unit_SetCapturable},
     {"IsCapturable",                unit_IsCapturable},
-    {"GetParent",                   unit_GetParent},
     {"SetCanTakeDamage",            unit_SetCanTakeDamage},
     {"SetCanBeKilled",              unit_SetCanBeKilled},
     {"SetUnSelectable",             entity_SetUnSelectable},
