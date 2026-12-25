@@ -87,6 +87,9 @@ public:
     /// again at `current_tick`), and clear the waiter.
     void wake(Waitable& w, u32 current_tick);
 
+    /// Kill the threads parked on `w`, which is destroyed (Moho's ~CTaskEvent).
+    void kill_waiters(Waitable& w);
+
     /// Moho's thread calls, for a Lua state whose manager registered itself:
     /// CurrentThread() -> the running thread's handle (ForkThread's);
     /// SuspendCurrentThread() -> it sleeps until ResumeThread(handle), as

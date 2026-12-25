@@ -84,16 +84,20 @@ namespace osc::lua {
 // Creates a projectile at entity position with optional velocity direction
 // --- Base manipulator methods ---
 
-static void wake_waiter(lua_State* L, sim::Manipulator& m) {
-    if (!m.has_waiting_thread()) {
-        return;
-    }
+static sim::ThreadManager* thread_manager(lua_State* L) {
     lua_pushstring(L, "osc_thread_mgr");
     lua_rawget(L, LUA_REGISTRYINDEX);
     auto* mgr =
         lua_isuserdata(L, -1) ? static_cast<sim::ThreadManager*>(lua_touserdata(L, -1)) : nullptr;
     lua_pop(L, 1);
-    if (mgr) {
+    return mgr;
+}
+
+static void wake_waiter(lua_State* L, sim::Manipulator& m) {
+    if (!m.has_waiting_thread()) {
+        return;
+    }
+    if (auto* mgr = thread_manager(L)) {
         auto* ss = get_sim(L);
         u32 tick = ss ? ss->tick_count() : 0;
         mgr->wake(m, tick);
@@ -117,10 +121,10 @@ static int manip_Destroy(lua_State* L) {
     lua_rawset(L, 1);
     auto* m = static_cast<sim::Manipulator*>(osc_rawget_cobject(L, 1));
     if (m) {
-        // If a thread is WaitFor-ing on this manipulator, wake it so it
-        // doesn't sleep forever at INT32_MAX.
         m->mark_destroyed();
-        wake_waiter(L, *m);
+        if (auto* mgr = m->has_waiting_thread() ? thread_manager(L) : nullptr) {
+            mgr->kill_waiters(*m);
+        }
     }
     return 0;
 }

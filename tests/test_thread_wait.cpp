@@ -878,3 +878,34 @@ TEST_CASE("WaitFor takes an event, and raises Moho's errors for no object or a d
         CHECK(log.count(c.error) == 1);
     }
 }
+
+TEST_CASE("A destroyed event ends the threads waiting on it; one reached wakes them", "[threads]") {
+    struct Case {
+        const char* event;
+        const char* end;
+        bool wakes;
+    };
+    const Case c = GENERATE(values<Case>({
+        {"CreateRotator(u, 0, 'y', 90, 0)", "e:Destroy()", false},
+        {"CreateRotator(u, 0, 'y', 90, 0)", "e:SetGoal(0)", true},
+        {"CreateRotator(u, 0, 'y', 90, 0)", "e:SetGoal(0) e:Destroy()", true},
+        {"CreateRotator(u, 0, 'y', 90, 0)", "e:SetSpeed(900)", true},
+        {"CreateEconomyEvent(u, 0, 0, 1)", "RemoveEconomyEvent(u, e)", false},
+        {"CreateEconomyEvent(u, 0, 0, 1)", "", true},
+        {"CreateEconomyEvent(u, 0, 0, 1)", "moho.entity_methods.Destroy(u)", false},
+    }));
+    CAPTURE(c.event, c.end);
+    EventSim s;
+    s.spawn();
+    s.run(std::string("woken = 0 e = ") + c.event +
+          " for i = 1, 2 do ForkThread(function() WaitFor(e) woken = woken + 1 end) end");
+    s.sim.tick();
+    s.sim.tick();
+    REQUIRE(s.sim.thread_manager().active_count() == 2);
+    s.run(c.end);
+    for (int i = 0; i < 12; ++i) {
+        s.sim.tick();
+    }
+    CHECK(s.text("woken") == (c.wakes ? "2" : "0"));
+    CHECK(s.sim.thread_manager().active_count() == 0);
+}

@@ -696,6 +696,12 @@ void ThreadManager::wake(Waitable& w, u32 current_tick) {
     }
 }
 
+void ThreadManager::kill_waiters(Waitable& w) {
+    for (const Waitable::Waiter& waiter : w.take_waiters()) {
+        kill_thread(waiter.ref, waiter.serial);
+    }
+}
+
 void ThreadManager::requeue(i32 slot, i32 wake_tick) {
     const bool pending = slot < 0;
     const size_t idx = pending ? decode_pending_slot(slot) : static_cast<size_t>(slot);
