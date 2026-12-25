@@ -6583,25 +6583,18 @@ static int l_CreateVisibleAreaAtPoint(lua_State* L) {
     return 0;
 }
 
-// IssueKillSelf(units_table) — ctrl+K self-destruct: each unit is killed, so
-// its script plays the death out (death weapon, wreck) as for any other.
+// Moho's cfunc_IssueKillSelfL: IssueSimpleUnitCommand, which issues without clearing.
 static int l_IssueKillSelf(lua_State* L) {
-    std::vector<sim::EntityId> ids;
-    for_each_unit_in_table(
-        L, 1,
-        [](sim::Unit* u, void* out) {
-            if (u && !u->is_dying() && !u->destroyed())
-                static_cast<std::vector<sim::EntityId>*>(out)->push_back(u->entity_id());
-        },
-        &ids);
+    const int n = lua_gettop(L);
+    if (n != 1) {
+        return arg_count_error(L, "IssueKillSelf", 1, n);
+    }
+    const auto ids = live_unit_list(L, 1, "IssueKillSelf");
     auto* sim = get_sim(L);
-    if (!sim) return 0;
-    for (const sim::EntityId id : ids) {
-        auto* e = sim->entity_registry().find(id);
-        if (e && !e->destroyed() && e->is_unit() &&
-            sim->takes_kill_self(static_cast<sim::Unit&>(*e))) {
-            sim->kill_unit(static_cast<sim::Unit&>(*e));
-        }
+    if (sim && !ids.empty()) {
+        sim::UnitCommand cmd;
+        cmd.type = sim::CommandType::KillSelf;
+        sim->route_command(ids, cmd, false);
     }
     return 0;
 }

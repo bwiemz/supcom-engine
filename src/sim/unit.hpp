@@ -3511,6 +3511,8 @@ private:
     void end_assist_move(SimContext& ctx);
     /// A cheat's DestroySelf order: the unit destroyed.
     OrderStep order_destroy_self(SimContext& ctx);
+    /// A KillSelf order: the unit killed, as its own instigator.
+    OrderStep order_kill_self(UnitCommand& cmd, SimContext& ctx);
     /// A SpecialAction order: its script hears OnSpecialAction(location), and
     /// the order ends (IAiCommandDispatchImpl, Moho's dispatch of it).
     OrderStep order_special_action(UnitCommand& cmd, SimContext& ctx);

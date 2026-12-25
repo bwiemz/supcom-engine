@@ -460,7 +460,7 @@ void call_with(lua_State* L, Entity& self, const char* method, const Entity& oth
     lua_settop(L, top);
 }
 
-bool script_says(lua_State* L, Entity& self, const char* method) {
+bool script_says(lua_State* L, const Entity& self, const char* method) {
     if (!L || self.lua_table_ref() < 0) {
         return false;
     }
@@ -2498,7 +2498,8 @@ bool has_target(const UnitCommand& command) {
     case CommandType::Enhance:
     case CommandType::SiloBuildNuke:
     case CommandType::SiloBuildTactical:
-    case CommandType::Pause: return false;
+    case CommandType::Pause:
+    case CommandType::KillSelf: return false;
     default:
         return static_cast<bool>(command.target_id) || command.target_pos.x != 0.0f ||
                command.target_pos.y != 0.0f || command.target_pos.z != 0.0f;
@@ -2792,6 +2793,9 @@ bool SimState::takes_command(const Unit& unit, const UnitCommand& command, bool 
     }
     if (command.type == CommandType::SpecialAction) {
         return unit.has_command_cap("RULEUCC_SpecialAction");
+    }
+    if (command.type == CommandType::KillSelf) {
+        return takes_kill_self(unit);
     }
     // func_ProcessUnitCommand has no arm for an AssistMove: past the checks
     // every order has, each unit given it takes it, and its dispatch decides
@@ -6893,11 +6897,11 @@ void SimState::defeat_army(i32 army) {
     spdlog::info("Army {} ({}) defeated (player drop)", army, b->name());
 }
 
-bool SimState::takes_kill_self(Unit& unit) {
+bool SimState::takes_kill_self(const Unit& unit) const {
     return !unit.is_being_built() && script_says(L_, unit, "CheckCanBeKilled");
 }
 
-void SimState::kill_unit(Unit& unit, const char* damage_type) {
+void SimState::kill_unit(Unit& unit, const char* damage_type, const Entity* instigator) {
     if (unit.destroyed() || unit.is_dying()) return;
     if (L_ && unit.lua_table_ref() >= 0) {
         const int top = lua_gettop(L_);
@@ -6908,7 +6912,11 @@ void SimState::kill_unit(Unit& unit, const char* damage_type) {
             lua_pushvalue(L_, top + 1);
             int args = 1;
             if (damage_type) {
-                lua_pushnil(L_); // no instigator
+                if (instigator && instigator->lua_table_ref() >= 0) {
+                    lua_rawgeti(L_, LUA_REGISTRYINDEX, instigator->lua_table_ref());
+                } else {
+                    lua_pushnil(L_);
+                }
                 lua_pushstring(L_, damage_type);
                 lua_pushnumber(L_, 0); // no excess damage
                 args = 4;

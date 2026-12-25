@@ -71,6 +71,9 @@ enum class CommandType : u8 {
     // Moho's UNITCOMMAND_TransportReverseLoadUnits: a transport's Transport
     // order on a unit that calls transports. target_id = that unit.
     TransportReverseLoad = 86,
+    // Moho's UNITCOMMAND_KillSelf (IssueKillSelf, the console's
+    // KillSelectedUnits): the unit killed as the order comes up.
+    KillSelf = 87,
 };
 
 /// Moho's CommandIsInstant: an order that takes no move of its own.
@@ -85,7 +88,8 @@ inline bool instant_order(CommandType type) {
     case CommandType::Reclaim:
     case CommandType::Capture:
     case CommandType::Upgrade:
-    case CommandType::DestroySelf: return true;
+    case CommandType::DestroySelf:
+    case CommandType::KillSelf: return true;
     default: return false;
     }
 }
@@ -128,6 +132,7 @@ inline int moho_command_number(CommandType type, bool formed) {
     case CommandType::Overcharge: return 34;
     case CommandType::AggressiveMove: return formed ? 36 : 35;
     case CommandType::Dock: return 39;
+    case CommandType::KillSelf: return 30;
     case CommandType::DestroySelf: return 31;
     case CommandType::AssistMove: return 37;
     case CommandType::SpecialAction: return 38;
@@ -387,7 +392,7 @@ struct UnitCommand {
 /// Moho's UNITCOMMAND number of order `c` (see the CommandType overload): an
 /// unload of chosen cargo is TransportUnloadSpecificUnits. The engine has no
 /// order Moho numbers 9 (BuildAssist: a build helped is a Repair here), 26,
-/// 29 (AssistCommander: a Guard), 30, 31, 33, 37 or 38.
+/// 29 (AssistCommander: a Guard), 31, 33, 37 or 38.
 inline int moho_command_number(const UnitCommand& c) {
     if (c.type == CommandType::TransportUnload && !c.unload_ids.empty()) return 25;
     return moho_command_number(c.type, c.formed || c.form_attack);
