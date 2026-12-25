@@ -1665,9 +1665,6 @@ bool SimState::flatten_map_rect(i32 x, i32 z, i32 size_x, i32 size_z, f32 elevat
     entity_registry_.note_favors_water_changed();
     const i32 lo_x = std::max(0, x - 1);
     const i32 lo_z = std::max(0, z - 1);
-    if (path_tables_) {
-        path_tables_->dirty({lo_x, lo_z, flat->x1, flat->z1});
-    }
     // The default pathing's cells there are classed afresh (structures
     // stay marked on them).
     if (pathfinding_grid_) {

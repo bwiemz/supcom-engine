@@ -228,7 +228,8 @@ constexpr u32 kVersion =
          // 186: the units a transport's load gave a slot
          // 188: whether a guard is bound to its ward
          // 191: the recon blip a weapon targets
-         // 192: a collision-cell link by a shape just set, not by the unit's skirt
+         // 192: a collision-cell link by a shape just set, not by the unit's skirt; path
+         //      clusters built from ground flattened since
 
 
 // Past any game's ids (entities_ is indexed by id: a late game's runs to a
