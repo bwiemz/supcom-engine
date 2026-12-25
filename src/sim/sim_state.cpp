@@ -3847,9 +3847,9 @@ void SimState::fire_stat_triggers(ArmyBrain& army) {
 
 void SimState::count_held_storage() {
     const size_t n = armies_.size();
-    std::array<std::pair<f64, f64>, 32> small_held{};
-    std::vector<std::pair<f64, f64>> large_held;
-    std::pair<f64, f64>* held = small_held.data();
+    std::array<std::pair<i64, i64>, 32> small_held{};
+    std::vector<std::pair<i64, i64>> large_held;
+    std::pair<i64, i64>* held = small_held.data();
     if (n > small_held.size()) {
         large_held.resize(n);
         held = large_held.data();
@@ -3861,8 +3861,9 @@ void SimState::count_held_storage() {
             continue;
         }
         const auto& ec = unit->economy_ro();
-        held[static_cast<size_t>(army)].first += ec.storage_mass;
-        held[static_cast<size_t>(army)].second += ec.storage_energy;
+        auto& [mass, energy] = held[static_cast<size_t>(army)];
+        mass = add_storage(mass, ec.storage_mass);
+        energy = add_storage(energy, ec.storage_energy);
     }
     for (size_t i = 0; i < n; ++i) {
         armies_[i]->count_storage(held[i].first, held[i].second);
