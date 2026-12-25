@@ -8796,17 +8796,22 @@ void test_impact(TestContext& ctx) {
             error('speed ' .. __osc_grow_speed .. ' -> ' .. __osc_grow:GetCurrentSpeed())
         end
     )");
-    lua_check("Test 13: a child projectile has its own blueprint and its parent's flight", R"(
+    lua_check("Test 13: a child projectile has its own blueprint, and leaves along its parent's "
+              "nose at its own InitialSpeed",
+              R"(
+        local bp = '/projectiles/tdfgauss02/tdfgauss02_proj.bp'
         local c = __osc_child
-        if string.lower(c:GetBlueprint().BlueprintId) ~= '/projectiles/tdfgauss02/tdfgauss02_proj.bp' then
+        if string.lower(c:GetBlueprint().BlueprintId) ~= bp then
             error('blueprint ' .. tostring(c:GetBlueprint().BlueprintId))
         end
-        -- Its parent's heading and speed; its own blueprint's physics, by
-        -- which it falls where the (levelled) parent doesn't.
+        local speed = __blueprints[bp].Physics.InitialSpeed
         local ax, ay, az = __osc_grow:GetVelocity()
         local bx, by, bz = c:GetVelocity()
-        if math.abs(ax - bx) + math.abs(az - bz) > 1e-3 then
-            error('child heading differs')
+        if math.abs(bx) > 1e-3 or bz <= 0 then
+            error('child heading ' .. bx .. ',' .. by .. ',' .. bz .. ', not +Z')
+        end
+        if math.abs(bz * 10 - speed) > 0.5 then
+            error('child speed ' .. bz .. ' a tick, blueprint ' .. speed)
         end
         if by >= ay then error('the child does not fall') end
     )");
