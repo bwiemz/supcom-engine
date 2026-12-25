@@ -770,6 +770,7 @@ TEST_CASE("Unit hot/cold lazy sidecars and pooled Projectiles round-trip through
     {
         auto launcher = std::make_unique<osc::sim::Weapon>();
         launcher->counted_projectile = true;
+        launcher->projectile_bp_id = "missile";
         launcher->nuke_weapon = true;
         launcher->max_projectile_storage = 3;
         u_full->add_weapon(std::move(launcher));

@@ -186,7 +186,7 @@ TEST_CASE("A silo's missile under way shows its segment as requested, and none o
         CHECK(requested(s.sim, s.worker->entity_id()) ==
               Cost{segment.mass * 10.0f, segment.energy * 10.0f});
     }
-    s.worker->stop_silo_build();
+    s.worker->stop_silo_build(s.g.L);
     CHECK(requested(s.sim, s.worker->entity_id()) == Cost{0.0f, 0.0f});
 }
 

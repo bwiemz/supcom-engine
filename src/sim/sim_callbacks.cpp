@@ -302,7 +302,6 @@ void forget_target(const Unit& u, UnitCommand& c) {
     c.clearing_prop_id = EntityId();
     c.clearing_approached = false;
     c.engaged = false;
-    c.in_band = false;
 }
 
 // Moho's FindCommandById and OkayToMessWith(command): the order with the id, wherever it is held,

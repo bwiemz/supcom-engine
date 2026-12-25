@@ -1717,7 +1717,7 @@ TEST_CASE("A guard of a silo, or of a point by it, lends its missile its build p
     CHECK(std::abs(silo->silo_build().progress() - paused - 5.0 * own_steps) < 1e-9);
     CHECK(silo->work_progress() == static_cast<f32>(silo->silo_build().progress()));
 
-    silo->stop_silo_build();
+    silo->stop_silo_build(g.L);
     sim.tick();
     CHECK(eng->silo_assist_id() == osc::sim::EntityId());
     CHECK_FALSE(eng->has_unit_state("Repairing"));

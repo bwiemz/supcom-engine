@@ -821,6 +821,7 @@ bool Unit::tick_orders(f64 dt, SimContext& ctx, f32 econ_eff) {
     while (!command_queue_.empty()) {
         // An attack order that ended (done or taken away) ends its task first; its weapons'
         // scripts may change the queue.
+        end_gone_fire_at();
         if (!end_gone_attack(ctx.L)) return false;
         if (command_queue_.empty()) break;
         note_queue_head();
@@ -898,6 +899,7 @@ bool Unit::tick_orders(f64 dt, SimContext& ctx, f32 econ_eff) {
         }
         if (step == OrderStep::Hold) return true;
     }
+    end_gone_fire_at();
     return end_gone_attack(ctx.L);
 }
 
@@ -1105,7 +1107,7 @@ OrderStep Unit::run_order(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_ef
     case CommandType::TransportUnload: return order_transport_unload(cmd, ctx);
     case CommandType::TransportReverseLoad: return order_reverse_load(cmd, ctx);
     case CommandType::Nuke:
-    case CommandType::Tactical: return order_launch(cmd, ctx);
+    case CommandType::Tactical: return order_fire_at(cmd, ctx);
     case CommandType::Overcharge:
         if (!cmd.started) {
             command_queue_.pop_front();
@@ -5496,88 +5498,195 @@ bool Unit::unload_step(SimContext& ctx, const std::vector<EntityId>& ids) {
     return true;
 }
 
-OrderStep Unit::order_launch(UnitCommand& cmd, SimContext& ctx) {
-    auto& registry = ctx.registry;
-    auto* L = ctx.L;
-    // A launch: its weapon takes the order's target (see
-    // Weapon::take_order_target) and fires when it has a missile,
-    // and the weapon's script spends it. The order waits in range
-    // until then, and ends when the missile leaves.
-    Weapon* weapon = launch_weapon(cmd.type == CommandType::Nuke);
-    if (!weapon || cmd.launched) {
-        release_navigator(); // a back-off under way ends with it
-        command_queue_.pop_front();
-        return OrderStep::Next;
+namespace {
+
+/// ReconBlip::GetTargetPoint.
+Vector3 blip_target_point(const ReconBlip& blip, i32 target_point, const SimContext& ctx) {
+    if (const Unit* unit = live_unit(ctx.registry, blip.source)) {
+        const Vector3 at = unit->target_point(target_point);
+        return {at.x + blip.jam_offset.x, at.y + blip.jam_offset.y, at.z + blip.jam_offset.z};
     }
-    Vector3 at = cmd.target_pos;
-    if (cmd.target_id) {
-        const Entity* target = registry.find(cmd.target_id);
-        if (!target || target->destroyed()) {
-            release_navigator();
-            command_queue_.pop_front();
-            return OrderStep::Next;
+    Vector3 anchor;
+    f32 lift = 0.0f;
+    if (lua_State* L = ctx.L) {
+        const int top = lua_gettop(L);
+        if (blueprints::push_blueprint(L, blip.blueprint_id)) {
+            const int bp = lua_gettop(L);
+            const auto number = [L, bp](const char* key, f32 fallback) {
+                lua_pushstring(L, key);
+                lua_rawget(L, bp);
+                const f32 v = lua_type(L, -1) == LUA_TNUMBER ? static_cast<f32>(lua_tonumber(L, -1))
+                                                             : fallback;
+                lua_pop(L, 1);
+                return v;
+            };
+            lift = number("CollisionOffsetY", 0.0f) + number("SizeY", 1.0f) * 0.5f;
+            anchor = quat_rotate(blip.orientation, {number("CollisionOffsetX", 0.0f), lift,
+                                                    number("CollisionOffsetZ", 0.0f)});
         }
-        at = target->position();
+        lua_settop(L, top);
     }
-    const f32 dx = at.x - position().x;
-    const f32 dz = at.z - position().z;
-    const f32 dist2 = dx * dx + dz * dz;
-    const bool was_in_band =
-        std::exchange(cmd.in_band, dist2 >= weapon->min_range * weapon->min_range &&
-                                       dist2 <= weapon->max_range * weapon->max_range);
-    // Too close: a launcher that can move backs off along the line
-    // from its target through itself, to 1.1 x its minimum range
-    // (Moho's CUnitFireAtTask); one that can't gives up.
-    if (dist2 < weapon->min_range * weapon->min_range) {
-        if (immobile_ || effective_speed() <= 0) {
-            command_queue_.pop_front();
-            return OrderStep::Next;
+    // Its root, Entity::GetBoneWorldTransform(-1), is lifted already: the lift counts twice
+    return {blip.position.x + anchor.x, blip.position.y + anchor.y + lift,
+            blip.position.z + anchor.z};
+}
+
+/// CAiTarget::GetTargetPosGun(false) of a fire-at task's target.
+Vector3 fire_at_point(const FireAtTask& task, const SimContext& ctx) {
+    const f32 nan = std::numeric_limits<f32>::quiet_NaN();
+    if (task.blip) {
+        const ReconBlip* blip = ctx.sim ? ctx.sim->find_blip(task.blip) : nullptr;
+        return blip ? blip_target_point(*blip, task.target_point, ctx) : Vector3{nan, nan, nan};
+    }
+    if (!task.target_id) {
+        return task.target_pos;
+    }
+    const Entity* target = ctx.registry.find(task.target_id);
+    if (!target || target->destroyed()) {
+        return {nan, nan, nan};
+    }
+    return target->is_unit() ? static_cast<const Unit*>(target)->target_point(task.target_point)
+                             : target->position();
+}
+
+} // namespace
+
+void Unit::walk_to_fire(const Vector3& goal, SimContext& ctx) {
+    if (!navigator_.busy()) {
+        Vector3 place = goal;
+        if (ctx.sim && ctx.terrain) {
+            prepare_move(*this, *ctx.terrain, ctx.sim->occupancy(), ctx.sim->move_bounds(army()),
+                         place, 0, nullptr, {true, ctx.sim});
         }
-        if (!navigator_.is_moving()) {
-            const f32 dist = std::sqrt(dist2);
-            const f32 ox = dist > 1e-3f ? -dx / dist : 0.0f;
-            const f32 oz = dist > 1e-3f ? -dz / dist : -1.0f;
-            const f32 back = weapon->min_range * 1.1f;
-            set_path_goal({at.x + ox * back, at.y, at.z + oz * back}, ctx);
-        }
-        nav_update();
+        set_task_goal(place, ctx);
+    }
+    approach_update(ctx);
+}
+
+OrderStep Unit::order_fire_at(UnitCommand& cmd, SimContext& ctx) {
+    const bool nuke = cmd.type == CommandType::Nuke;
+    FireAtTask& task = cmd.fire_at;
+    if (!fire_at_order_) {
+        fire_at_order_ = cmd.command_id;
+        task = {
+            FireAtPhase::Preparing, launch_weapon(nuke), cmd.target_pos, cmd.target_id, cmd.blip,
+            cmd.target_point};
+        cmd.task_wait = 0;
+    }
+    if (waits_out_task(cmd)) {
         return OrderStep::Hold;
     }
-    if (dist2 > weapon->max_range * weapon->max_range) {
-        // Out of range: a launcher that can move goes closer; a
-        // silo can't fire at it.
-        if (immobile_ || effective_speed() <= 0) {
-            command_queue_.pop_front();
-            return OrderStep::Next;
+    const auto end = [&] {
+        command_queue_.pop_front();
+        return OrderStep::Next;
+    };
+    // Moho's task returning n runs again n - 1 ticks on.
+    const auto wait = [&](i32 returned) {
+        cmd.task_wait = returned - 1;
+        return OrderStep::Hold;
+    };
+    const auto index = static_cast<size_t>(task.weapon);
+    Weapon* weapon = task.weapon >= 0 && index < weapons_.size() ? weapons_[index].get() : nullptr;
+    if (!weapon || !weapon->enabled) {
+        return end();
+    }
+    const auto holds_round = [&] {
+        return !weapon->counted_projectile || silo_ammo(weapon->nuke_weapon) != 0;
+    };
+
+    if (task.phase == FireAtPhase::Preparing) {
+        const Vector3 at = fire_at_point(task, ctx);
+        const Vector3 off{position().x - at.x, position().y - at.y, position().z - at.z};
+        const f32 dist = std::sqrt(off.x * off.x + off.z * off.z);
+        if (weapon->min_range > dist) {
+            if (!has_motion()) {
+                return end();
+            }
+            const f32 length2 = off.x * off.x + off.y * off.y + off.z * off.z;
+            const f32 scale = length2 > 0.0f ? weapon->min_range * 1.1f / std::sqrt(length2) : 1.0f;
+            walk_to_fire({at.x + off.x * scale, at.y + off.y * scale, at.z + off.z * scale}, ctx);
+            return OrderStep::Hold;
         }
-        if (!navigator_.is_moving() || navigator_.goal().x != at.x || navigator_.goal().z != at.z) {
-            set_path_goal(at, ctx);
+        // A NaN distance is in the band
+        if (dist > weapon->max_range) {
+            if (!has_motion()) {
+                return end();
+            }
+            walk_to_fire(at, ctx);
+            return OrderStep::Hold;
         }
-        nav_update();
-    } else {
-        // CUnitFireAtTask's Preparing, once
-        if (!was_in_band) {
+        if (has_motion()) {
             abort_move();
         }
-        // With no missile, the order asks the silo for one when
-        // it is neither building one of the kind nor full (Moho's
-        // fire-at task); a silo that can't build one ends it.
-        const bool nuke = cmd.type == CommandType::Nuke;
-        if (silo_ammo(nuke) <= 0 && silo_build_count(nuke) == 0 &&
-            silo_ammo(nuke) < silo_max_storage(nuke)) {
-            if (!order_silo_build(nuke)) {
-                command_queue_.pop_front();
-                return OrderStep::Next;
+        if (!holds_round()) {
+            const bool building =
+                silo_ && !silo_->silo_orders.empty() && silo_->silo_orders.front() == nuke;
+            const bool full = silo_ammo(nuke) + silo_build_count(nuke) >= silo_max_storage(nuke);
+            if (building || !full) {
+                if (!building && !order_silo_build(nuke)) {
+                    return end();
+                }
+                task.phase = FireAtPhase::Waiting;
+                return OrderStep::Hold;
             }
         }
-        // A nuke's unit hears OnNukeLaunched as it fires.
-        if (nuke && !cmd.started && silo_ammo(true) > 0) {
-            cmd.started = true;
-            call_lua_method(L, "OnNukeLaunched");
+        task.phase = FireAtPhase::Starting;
+    }
+
+    switch (task.phase) {
+    case FireAtPhase::Preparing: break;
+    case FireAtPhase::Waiting:
+        if (holds_round()) {
+            task.phase = FireAtPhase::Starting;
+        }
+        return wait(10);
+    case FireAtPhase::Starting: {
+        if (busy()) {
+            return wait(3);
+        }
+        const u32 order = cmd.command_id;
+        if (nuke) {
+            call_lua_method(ctx.L, "OnNukeLaunched");
             if (order_step_ended()) {
                 return OrderStep::Gone;
             }
+            if (!still_heads(cmd, order)) {
+                return OrderStep::Next;
+            }
         }
+        // UnitWeapon::SetTarget: a jammer's fake, or a blip whose unit is gone, where it is
+        EntityId target = task.target_id;
+        EntityId target_blip;
+        std::optional<Vector3> ground;
+        if (task.blip) {
+            const ReconBlip* blip = ctx.sim ? ctx.sim->find_blip(task.blip) : nullptr;
+            const bool behind = blip && !blip->fake && live_unit(ctx.registry, blip->source);
+            target = behind ? blip->source : EntityId();
+            target_blip = behind ? task.blip : EntityId();
+            if (blip && !behind) {
+                ground = fire_at_point(task, ctx);
+            }
+        } else if (!task.target_id) {
+            ground = task.target_pos;
+        }
+        weapon->fire_launch(*this, target, target_blip, ground, ctx.registry, ctx.L, ctx.sim);
+        if (order_step_ended()) {
+            return OrderStep::Gone;
+        }
+        if (!still_heads(cmd, order)) {
+            return OrderStep::Next;
+        }
+        // With no script nothing sets Busy
+        task.phase =
+            weapon->fires_through_script() ? FireAtPhase::Processing : FireAtPhase::Complete;
+        return wait(3);
+    }
+    case FireAtPhase::Processing:
+        if (busy()) {
+            task.phase = FireAtPhase::Complete;
+        }
+        return wait(3);
+    case FireAtPhase::Complete: return busy() ? wait(3) : end();
     }
     return OrderStep::Hold;
 }
