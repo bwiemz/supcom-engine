@@ -239,15 +239,15 @@ TEST_CASE("GetUnitById finds the blip the player holds of another army's unit, w
     w.name("blip", w.blip(*w.foe));
     w.name("unit", w.foe->entity_id());
     CHECK(w.check(R"(
+        assert(GetUnitById(unit) == nil, 'the unit by its own id')
         local b = GetUnitById(blip)
         assert(b, 'no blip')
         assert(b:GetEntityId() == blip and b:GetArmy() == 3, b:GetArmy())
         assert(b:GetBlueprint().BlueprintId == 'uel0201' and b:GetUnitId() == 'uel0201')
         assert(b:IsInCategory('DIRECTFIRE') and not b:IsInCategory('FACTORY'))
-        local p, q = b:GetPosition(), GetUnitById(unit):GetPosition()
-        assert(p[1] == q[1] and p[3] == q[3], p[1] .. ' ' .. q[1])
+        local p = b:GetPosition()
+        assert(p[1] == 88 and p[3] == 100, p[1] .. ' ' .. p[3])
         assert(table.getn(b:GetCommandQueue()) == 0 and b:IsIdle(), 'orders')
-        assert(table.getn(GetUnitById(unit):GetCommandQueue()) == 1, 'the unit has none')
         assert(b:GetFocus() == nil and b:GetGuardedEntity() == nil and b:GetCreator() == nil)
         assert(b:GetBuildRate() == 1, b:GetBuildRate())
         assert(not IsDestroyed(b))
