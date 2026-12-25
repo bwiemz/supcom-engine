@@ -189,13 +189,13 @@ struct ParsedUnitBlueprint {
     std::optional<std::vector<f32>> raised_platforms;
     bool stand_upright = false;
     bool sink_lower = false;
+    f32 roll_damping = 0.5f;
+    f32 roll_stability = 0.2f;
 
     // Naval
     bool has_naval_physics = false;
     std::optional<f32> naval_elevation;
     std::optional<f32> dive_surface_speed;
-    f32 roll_damping = 0.5f;
-    f32 roll_stability = 0.2f;
 
     // Air
     std::optional<f32> air_elevation_target;
@@ -1088,7 +1088,7 @@ static void parse_life_bar(lua_State* L, int bp, ParsedUnitBlueprint& out) {
 }
 
 /// Physics.MotionType, and the layer it starts on (for pathfinding);
-/// its layer change offset, raised platforms and ground snap.
+/// its layer change offset, raised platforms, ground snap and roll.
 static void parse_motion(lua_State* L, int bp, ParsedUnitBlueprint& out) {
     lua_pushstring(L, "Physics");
     lua_gettable(L, bp);
@@ -1137,6 +1137,18 @@ static void parse_motion(lua_State* L, int bp, ParsedUnitBlueprint& out) {
         lua_pushstring(L, "SinkLower");
         lua_gettable(L, -2);
         out.sink_lower = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+        lua_pushstring(L, "RollDamping");
+        lua_gettable(L, -2);
+        if (lua_isnumber(L, -1)) {
+            out.roll_damping = static_cast<f32>(lua_tonumber(L, -1));
+        }
+        lua_pop(L, 1);
+        lua_pushstring(L, "RollStability");
+        lua_gettable(L, -2);
+        if (lua_isnumber(L, -1)) {
+            out.roll_stability = static_cast<f32>(lua_tonumber(L, -1));
+        }
         lua_pop(L, 1);
     }
     lua_pop(L, 1);
@@ -1214,7 +1226,7 @@ static void parse_footprints(lua_State* L, const sim::SimState& sim, const Bluep
                           motion == "RULEUMT_Biped";
 }
 
-/// A ship's or sub's Physics.Elevation, DiveSurfaceSpeed, RollDamping and RollStability.
+/// A ship's or sub's Physics.Elevation and DiveSurfaceSpeed.
 static void parse_naval(lua_State* L, int bp, ParsedUnitBlueprint& out) {
     lua_pushstring(L, "Physics");
     lua_gettable(L, bp);
@@ -1228,16 +1240,6 @@ static void parse_naval(lua_State* L, int bp, ParsedUnitBlueprint& out) {
         lua_gettable(L, -2);
         if (lua_isnumber(L, -1)) out.dive_surface_speed = static_cast<f32>(lua_tonumber(L, -1));
         lua_pop(L, 1);
-        f32 roll[2] = {0.5f, 0.2f};
-        const char* roll_fields[2] = {"RollDamping", "RollStability"};
-        for (int i = 0; i < 2; ++i) {
-            lua_pushstring(L, roll_fields[i]);
-            lua_gettable(L, -2);
-            if (lua_isnumber(L, -1)) roll[i] = static_cast<f32>(lua_tonumber(L, -1));
-            lua_pop(L, 1);
-        }
-        out.roll_damping = roll[0];
-        out.roll_stability = roll[1];
     }
     lua_pop(L, 1);
 }
@@ -1558,6 +1560,7 @@ static void apply_parsed_unit_blueprint(lua_State* L, const sim::SimState& sim,
             unit.set_layer_transition_duration(*p.layer_transition_duration);
         if (p.raised_platforms) unit.set_raised_platforms(*p.raised_platforms);
         unit.set_ground_snap_flags(p.stand_upright, p.sink_lower);
+        unit.set_roll_physics(p.roll_damping, p.roll_stability);
     }
 
     unit.set_footprints(p.resolved_footprints);
@@ -1572,7 +1575,6 @@ static void apply_parsed_unit_blueprint(lua_State* L, const sim::SimState& sim,
             unit.set_naval_draft(std::abs(*p.naval_elevation));
         }
         if (p.dive_surface_speed) unit.set_dive_surface_speed(*p.dive_surface_speed);
-        unit.set_roll_physics(p.roll_damping, p.roll_stability);
     }
 
     if (unit.motion_type() == "RULEUMT_SurfacingSub") start_submerged(sim, unit, x, z);

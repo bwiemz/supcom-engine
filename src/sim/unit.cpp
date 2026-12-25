@@ -2103,19 +2103,15 @@ void Unit::take_step(f64 dt, SimContext& ctx, bool known_stationary) {
     const Vector3 from = pending_position();
     const u32 snaps = snap_serial();
     const f32 crossing = motion_fx_ ? motion_fx_->layer_transition_ticks : 0.0f;
-    const EntityId deck = structure_cold_ ? structure_cold_->raised_platform_id : EntityId{};
     const bool meets = surface_collision_;
     find_raised_platform();
     const bool goes_on = motion_tick(dt, ctx);
     if (!in_registry()) {
         return;
     }
-    if (!meets && pending_position().x == from.x && pending_position().z == from.z) {
-        if (deck) {
-            ensure_structure_cold().raised_platform_id = deck;
-        } else if (structure_cold_) {
-            structure_cold_->raised_platform_id = EntityId{};
-        }
+    if (!meets && structure_cold_ && pending_position().x == from.x &&
+        pending_position().z == from.z) {
+        structure_cold_->raised_platform_id = structure_cold_->last_raised_platform_id;
     }
     if (goes_on && ctx.sim) {
         tick_hover(ctx.terrain, ctx.sim->tick_count(), ctx.sim->random(), ctx.sim->moho_pathing(),
@@ -5379,6 +5375,15 @@ void Unit::stand_on_ground(const map::Terrain* terrain, Vector3 at, const Quater
     set_orientation(stance.orientation);
 }
 
+bool Unit::left_raised_platform() const {
+    const EntityRegistry* registry = this->registry();
+    if (!registry || !structure_cold_ || structure_cold_->raised_platform_id) {
+        return false;
+    }
+    const Entity* e = registry->find(structure_cold_->last_raised_platform_id);
+    return e && !e->destroyed();
+}
+
 const Unit* Unit::raised_platform() const {
     const EntityRegistry* registry = this->registry();
     if (!registry || !structure_cold_ || !structure_cold_->raised_platform_id) {
@@ -5397,6 +5402,7 @@ void Unit::find_raised_platform() {
     if (!structure_cold_) {
         return;
     }
+    structure_cold_->last_raised_platform_id = structure_cold_->raised_platform_id;
     structure_cold_->raised_platform_id = EntityId();
     if (structure_cold_->raised_platform_candidates.empty()) {
         return;
@@ -5512,13 +5518,11 @@ void Unit::update_current_layer(const map::Terrain* terrain, lua_State* L) {
             if (walks_seabed()) {
                 set_layer_with_callback("Seabed", L);
             } else if (floats) {
-                // It settles onto the water where it is (SnapToWater: the water's surface, or
-                // just over the ground, upright)
                 if (layer_transition_duration_ != 0.0f) {
                     const Vector3& at = position();
-                    const f32 water = terrain->has_water() ? terrain->water_elevation() : -10000.0f;
-                    begin_layer_transition({at.x, std::max(ground + 0.25f, water), at.z},
-                                           tilt_to(orientation(), {0.0f, 1.0f, 0.0f}));
+                    const GroundStance stance =
+                        snap_to_water(*terrain, at.x, at.z, orientation(), 0.0f);
+                    begin_layer_transition({at.x, stance.y, at.z}, stance.orientation);
                 }
                 set_layer_with_callback("Water", L);
             }
@@ -5977,6 +5981,14 @@ void Unit::tick_dive(const map::Terrain* terrain, lua_State* L, bool moved, bool
     if (can_fly() || snaps_to_ground()) {
         return;
     }
+    if (moved && left_raised_platform()) {
+        structure_cold_->last_raised_platform_id = EntityId{};
+        // Moho's CalcMoveWater names these two, submerged or not.
+        run_on_layer_change(L, "Water", "Land");
+        if (!in_registry()) {
+            return;
+        }
+    }
     Vector3 at = pending_position();
     if (!moved && !dived && !has_dive_lean) {
         if (sub_elevation_ != 0.0f) {
@@ -5985,14 +5997,22 @@ void Unit::tick_dive(const map::Terrain* terrain, lua_State* L, bool moved, bool
         }
         return;
     }
-    at.y = std::max(terrain->get_terrain_height(at.x, at.z) + 0.25f, water + sub_elevation_);
-    if (sub_elevation_ < 0.0f) {
-        at.y = std::min(at.y, water);
-        sub_elevation_ = at.y - water;
-    }
+    const GroundStance stance = snap_to_water(*terrain, at.x, at.z, pending_orientation(), speed);
+    at.y = stance.y;
     set_position(at);
-    const Quaternion tilted = tilt_to(pending_orientation(), dive_lean_normal(speed));
-    set_orientation(normalize ? quat_normalized(tilted) : tilted);
+    set_orientation(normalize ? quat_normalized(stance.orientation) : stance.orientation);
+}
+
+Unit::GroundStance Unit::snap_to_water(const map::Terrain& terrain, f32 x, f32 z,
+                                       const Quaternion& facing, f32 diving_speed) {
+    const Vector3 normal = dive_lean_normal(diving_speed);
+    const f32 water = terrain.has_water() ? terrain.water_elevation() : -10000.0f;
+    f32 y = std::max(terrain.get_terrain_height(x, z) + 0.25f, water + sub_elevation_);
+    if (sub_elevation_ < 0.0f) {
+        y = std::min(y, water);
+        sub_elevation_ = y - water;
+    }
+    return {y, tilt_to(facing, normal)};
 }
 
 void Unit::add_recoil_impulse(const Vector3& impulse) {
@@ -6062,14 +6082,21 @@ void Unit::call_on_layer_change(lua_State* L, const std::string& old_layer) {
         lua_pushstring(L, "Layer");
         lua_pushstring(L, layer_.c_str());
         lua_rawset(L, tbl);
+        lua_pop(L, 1);
+        run_on_layer_change(L, layer_.c_str(), old_layer.c_str());
+    }
+}
 
-        // Call self:OnLayerChange(new, old)
+void Unit::run_on_layer_change(lua_State* L, const char* new_layer, const char* old_layer) {
+    if (lua_table_ref() >= 0) {
+        lua_rawgeti(L, LUA_REGISTRYINDEX, lua_table_ref());
+        const int tbl = lua_gettop(L);
         lua_pushstring(L, "OnLayerChange");
         lua_gettable(L, tbl);
         if (lua_isfunction(L, -1)) {
             lua_pushvalue(L, tbl); // self
-            lua_pushstring(L, layer_.c_str());
-            lua_pushstring(L, old_layer.c_str());
+            lua_pushstring(L, new_layer);
+            lua_pushstring(L, old_layer);
             if (lua_pcall(L, 3, 0, 0) != 0) {
                 spdlog::warn("OnLayerChange error: {}", lua_tostring(L, -1));
                 lua_pop(L, 1);

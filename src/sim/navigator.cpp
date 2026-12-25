@@ -706,6 +706,8 @@ path::SplineUnit spline_unit(const Unit& unit) {
     su.accel_mult = unit.accel_mult();
     su.turn_mult = unit.turn_mult();
     su.top_speed = unit.nav_speed();
+    su.amphibious_floater = unit.motion_type_enum() == MotionType::AmphibiousFloating;
+    su.layer_change_offset = unit.layer_change_offset();
     return su;
 }
 
@@ -751,6 +753,10 @@ f32 nav_spline_height(const void* raw, f32 x, f32 z) {
     return c.clamp_water && c.water_elevation > ground ? c.water_elevation : ground;
 }
 
+f32 nav_spline_ground(const void* raw, f32 x, f32 z) {
+    return static_cast<const NavigatorSplineCtx*>(raw)->terrain->get_terrain_height(x, z);
+}
+
 u8 nav_footprint_fits_at(const SimState& sim, const blueprints::Footprint& fp, f32 x, f32 z) {
     if (const PathTables* tables = sim.path_tables()) {
         if (const map::Terrain* t = sim.terrain()) {
@@ -788,6 +794,8 @@ void make_spline_world(NavigatorSplineCtx& ctx, path::SplineWorld& world, const 
         ctx.clamp_water = rides_water && terrain->has_water();
         ctx.water_elevation = terrain->water_elevation();
         world.height = &nav_spline_height;
+        world.ground = &nav_spline_ground;
+        world.water_level = terrain->water_elevation();
     }
     if (with_checks) {
         world.wont_fit = &nav_spline_wont_fit;
