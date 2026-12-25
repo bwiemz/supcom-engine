@@ -3278,6 +3278,10 @@ private:
     bool guard_sleeps(const Unit* guarded) const;
     /// Moho's RefreshGuardedUnitFromTarget: a REBUILDER binds no structure it guards.
     bool guard_binds(const Unit& ward) const;
+    /// The ends CUnitGuardTask::Execute looks for in a ward it binds, at the top of each run.
+    bool guard_ends_with(const Unit& ward) const;
+    /// Whether a build its Guard took from the guarded factory is under way or waits to start.
+    bool guard_build_out() const;
     /// What it guards if it binds it, else null.
     const Unit* bound_ward(const Unit* guarded) const;
     /// A guard's fight (Moho's guard task, GetBestEnemy and its Starting

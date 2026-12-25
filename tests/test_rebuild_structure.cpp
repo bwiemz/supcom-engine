@@ -3,6 +3,7 @@
 // nothing (tools/moho_probes `rebuild`).
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "blueprints/footprint.hpp"
 #include "lua/lua_state.hpp"
@@ -334,4 +335,85 @@ TEST_CASE("A support commander's rebuilds survive a save", "[guard][rebuild][sav
     CHECK(kept.at.z == 40.5f);
     CHECK(kept.fallen == pgen->entity_id());
     CHECK(commander->command_queue().front().blueprint_id == "ueb1101");
+}
+
+TEST_CASE("A support commander's guard of a mobile unit ends with the unit, one of a structure "
+          "keeps guarding its place",
+          "[guard][guard_end]") {
+    const bool mobile = GENERATE(false, true);
+    const std::string end = GENERATE("dying", "gone", "gone after a load");
+    CAPTURE(mobile, end);
+    Base b;
+    Unit* ward = b.spawn(mobile ? "uel0201" : "ueb1101", 0, 50.5f, 40.5f);
+    if (mobile) {
+        ward->set_motion_type("RULEUMT_Land");
+    }
+    b.guard(b.commander, ward, false);
+    b.tick(2);
+    REQUIRE(guards(*b.commander));
+    if (end == "gone after a load") {
+        const auto bytes = osc::sim::save_sim_state(b.sim);
+        osc::lua::LuaState lua;
+        SimState loaded(lua.raw(), nullptr);
+        Base::set_up(loaded);
+        const std::string error = osc::sim::load_sim_state(loaded, bytes);
+        INFO(error);
+        REQUIRE(error.empty());
+        auto& registry = loaded.entity_registry();
+        registry.destroy(*registry.find(ward->entity_id()));
+        const auto* commander = static_cast<const Unit*>(registry.find(b.commander->entity_id()));
+        for (int t = 0; t < 10; ++t) {
+            loaded.tick();
+        }
+        CHECK(guards(*commander) == !mobile);
+        return;
+    }
+    if (end == "dying") {
+        ward->begin_dying();
+    } else {
+        b.sim.entity_registry().destroy(*ward);
+    }
+    b.tick(10);
+    CHECK(guards(*b.commander) == !mobile);
+}
+
+TEST_CASE("A factory builds on the unit it took from a factory it guards as that one dies, and "
+          "its guard ends after",
+          "[guard][guard_end]") {
+    Base b;
+    REQUIRE(b.lua.do_string("__blueprints.ueb0101.Economy.BuildableCategory = { 'MOBILE' }"
+                            " __blueprints.uel0201.Categories = { 'MOBILE' }"));
+    std::vector<Unit*> factories;
+    for (const f32 x : {40.5f, 60.5f}) {
+        Unit* factory = b.structure("ueb0101", 0, x, 60.5f);
+        factory->add_category("FACTORY");
+        factory->add_command_cap("RULEUCC_Guard");
+        factory->set_build_rate(10.0f);
+        lua_rawgeti(b.L, LUA_REGISTRYINDEX, factory->lua_table_ref());
+        lua_setglobal(b.L, "factory");
+        REQUIRE(b.lua.do_string("function factory:CheckBuildRestriction() return true end"));
+        factories.push_back(factory);
+    }
+    Unit* ward = factories[0];
+    Unit* helper = factories[1];
+    UnitCommand build;
+    build.type = CommandType::BuildFactory;
+    build.blueprint_id = "uel0201";
+    build.count = 3;
+    build.max_count = 3;
+    ward->push_command(build, true);
+    b.guard(helper, ward, false);
+    tick_until([&] { b.sim.tick(); }, "the helper takes a build", 20,
+               [&] { return helper->factory_assist_build() && helper->build_target_id(); });
+    const auto* unit =
+        static_cast<const Unit*>(b.sim.entity_registry().find(helper->build_target_id()));
+    REQUIRE(unit->is_being_built());
+    ward->begin_dying();
+    b.tick(1);
+    CHECK(guards(*helper));
+    CHECK(helper->build_target_id() == unit->entity_id());
+    tick_until([&] { b.sim.tick(); }, "the unit is built", 400,
+               [&] { return !unit->is_being_built(); });
+    tick_until([&] { b.sim.tick(); }, "the guard ends", 20,
+               [&] { return helper->command_queue().empty(); });
 }

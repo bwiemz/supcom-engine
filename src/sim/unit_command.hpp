@@ -356,6 +356,8 @@ struct UnitCommand {
     bool guard_prepared = false;
     /// Moho's CUnitGuardTask constructor's flag.
     bool guard_ward_unfinished = false;
+    /// Moho's CUnitGuardTask::mTrackGuardedUnit, of the ward as the guard last found it.
+    bool guard_bound = false;
     /// Moho's CUnitRepairTask isSilo.
     bool silo_assist = false;
     /// What a patrol leg has gone to reclaim, not to be picked again on it

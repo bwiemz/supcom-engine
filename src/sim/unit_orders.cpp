@@ -3264,6 +3264,16 @@ bool Unit::guard_binds(const Unit& ward) const {
     return ward.is_mobile() || !has_category(kRebuilder);
 }
 
+bool Unit::guard_ends_with(const Unit& ward) const {
+    return guard_binds(ward) &&
+           (ward.dead() || (ward.has_unit_state(UnitState::Attached) && !ward.is_being_built()));
+}
+
+bool Unit::guard_build_out() const {
+    return factory_assist_build_ ||
+           (structure_cold_ && !structure_cold_->assist_pending_bp.empty());
+}
+
 const Unit* Unit::bound_ward(const Unit* guarded) const {
     return guarded && guard_binds(*guarded) ? guarded : nullptr;
 }
@@ -3503,7 +3513,7 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
         if (const auto step = lost()) {
             return *step;
         }
-        if (rebuilder) {
+        if (rebuilder && !cmd.guard_bound) {
             return order_guard_point(cmd, ctx);
         }
         release_navigator(); // the walk to it ends too
@@ -3512,6 +3522,13 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
     }
     auto* target_unit = static_cast<Unit*>(target);
     if (rebuilder) cmd.target_pos = target_unit->position(); // where it stood, should it go
+    cmd.guard_bound = guard_binds(*target_unit);
+
+    const bool walking_up = cmd.goal_prepared && guard_walks_up(cmd, *target_unit);
+    const bool runs = !guard_sleeps(target_unit) || cmd.patrol_scan <= 0;
+    if (runs && !walking_up && !guard_build_out() && guard_ends_with(*target_unit)) {
+        return end_guard();
+    }
 
     // A factory guarding a factory takes work from its queue.
     if (!is_mobile() && has_category(kFactory) && target_unit->has_category(kFactory))
@@ -3540,6 +3557,9 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
                 return OrderStep::Hold;
             }
             free_order_reservation(ctx.sim);
+            if (guard_ends_with(*target_unit)) {
+                return end_guard();
+            }
             cmd.guard_prepared = true;
             return OrderStep::Hold;
         }
