@@ -377,53 +377,7 @@ static f32 per_tick(f64 per_second) {
     return static_cast<f32>(per_second * sim::SimState::SECONDS_PER_TICK);
 }
 
-static int brain_GetEconomyIncome(lua_State* L) {
-    auto* brain = check_brain(L);
-    const char* res = luaL_checkstring(L, 2);
-    lua_pushnumber(L, brain ? per_tick(brain->get_economy_income(res)) : 0.0);
-    return 1;
-}
-
-static int brain_GetEconomyRequested(lua_State* L) {
-    auto* brain = check_brain(L);
-    const char* res = luaL_checkstring(L, 2);
-    lua_pushnumber(L, brain ? per_tick(brain->get_economy_requested(res)) : 0.0);
-    return 1;
-}
-
-// GetEconomyUsage = actual consumption (capped by available resources).
-static int brain_GetEconomyUsage(lua_State* L) {
-    auto* brain = check_brain(L);
-    const char* res = luaL_checkstring(L, 2);
-    lua_pushnumber(L, brain ? per_tick(brain->get_economy_usage(res)) : 0.0);
-    return 1;
-}
-
-// GetEconomyTrend = income less use (Moho's mIncome - mLastUseActual).
-static int brain_GetEconomyTrend(lua_State* L) {
-    auto* brain = check_brain(L);
-    const char* res = luaL_checkstring(L, 2);
-    lua_pushnumber(L, brain ? per_tick(brain->get_economy_income(res)) -
-                                  per_tick(brain->get_economy_usage(res))
-                            : 0.0f);
-    return 1;
-}
-
-static int brain_GetEconomyStored(lua_State* L) {
-    auto* brain = check_brain(L);
-    const char* res = luaL_checkstring(L, 2);
-    lua_pushnumber(L, brain ? brain->get_economy_stored(res) : 0.0);
-    return 1;
-}
-
-static int brain_GetEconomyStoredRatio(lua_State* L) {
-    auto* brain = check_brain(L);
-    const char* res = luaL_checkstring(L, 2);
-    lua_pushnumber(L, brain ? brain->get_economy_stored_ratio(res) : 1.0);
-    return 1;
-}
-
-static sim::EconValue resource_amount(lua_State* L) {
+static bool mass_resource(lua_State* L) {
     static constexpr std::array<std::string_view, 2> kResources{"ENERGY", "MASS"};
     if (!lua_isstring(L, 2)) {
         arg_type_error(L, 2, "string");
@@ -433,11 +387,71 @@ static sim::EconValue resource_amount(lua_State* L) {
     if (resource < 0) {
         luaL_error(L, "Invalid enum value %s", name);
     }
+    return resource == 1;
+}
+
+// Moho's DecodeEconomyResourceQueryArgs.
+static std::pair<sim::ArmyBrain*, const char*> economy_query(lua_State* L, const char* help) {
+    const int n = lua_gettop(L);
+    if (n != 2) {
+        arg_count_error(L, help, 2, n);
+    }
+    auto* brain = check_brain(L);
+    const char* resource = mass_resource(L) ? "MASS" : "ENERGY";
+    return {brain, resource};
+}
+
+static int brain_GetEconomyIncome(lua_State* L) {
+    const auto [brain, res] = economy_query(L, "CAiBrain:GetEconomyIncome()");
+    lua_pushnumber(L, brain ? per_tick(brain->get_economy_income(res)) : 0.0);
+    return 1;
+}
+
+static int brain_GetEconomyRequested(lua_State* L) {
+    const auto [brain, res] = economy_query(L, "CAiBrain:GetEconomyRequested()");
+    lua_pushnumber(L, brain ? per_tick(brain->get_economy_requested(res)) : 0.0);
+    return 1;
+}
+
+// GetEconomyUsage = actual consumption (capped by available resources).
+static int brain_GetEconomyUsage(lua_State* L) {
+    const auto [brain, res] = economy_query(L, "CAiBrain:GetEconomyUsage()");
+    lua_pushnumber(L, brain ? per_tick(brain->get_economy_usage(res)) : 0.0);
+    return 1;
+}
+
+// GetEconomyTrend = income less use (Moho's mIncome - mLastUseActual).
+static int brain_GetEconomyTrend(lua_State* L) {
+    const auto [brain, res] = economy_query(L, "CAiBrain:GetEconomyTrend()");
+    lua_pushnumber(L, brain ? per_tick(brain->get_economy_income(res)) -
+                                  per_tick(brain->get_economy_usage(res))
+                            : 0.0f);
+    return 1;
+}
+
+static int brain_GetEconomyStored(lua_State* L) {
+    const auto [brain, res] = economy_query(L, "CAiBrain:GetEconomyStored()");
+    lua_pushnumber(L, brain ? brain->get_economy_stored(res) : 0.0);
+    return 1;
+}
+
+static int brain_GetEconomyStoredRatio(lua_State* L) {
+    const auto [brain, res] = economy_query(L, "CAiBrain:GetEconomyStoredRatio()");
+    lua_pushnumber(L, brain ? brain->get_economy_stored_ratio(res) : 1.0);
+    return 1;
+}
+
+static f32 amount_arg(lua_State* L) {
     if (lua_type(L, 3) != LUA_TNUMBER) {
         arg_type_error(L, 3, "number");
     }
-    const auto amount = static_cast<f32>(lua_tonumber(L, 3));
-    return resource == 0 ? sim::EconValue{0.0f, amount} : sim::EconValue{amount, 0.0f};
+    return static_cast<f32>(lua_tonumber(L, 3));
+}
+
+static sim::EconValue resource_amount(lua_State* L) {
+    const bool mass = mass_resource(L);
+    const f32 amount = amount_arg(L);
+    return mass ? sim::EconValue{amount, 0.0f} : sim::EconValue{0.0f, amount};
 }
 
 static int brain_GiveResource(lua_State* L) {
@@ -453,24 +467,21 @@ static int brain_GiveResource(lua_State* L) {
 // Rhianne pays its scrying this way). A NaN amount is taken as is, as
 // Moho's `request > stored ? stored : request` does.
 static int brain_TakeResource(lua_State* L) {
+    const int n = lua_gettop(L);
+    if (n != 3) {
+        return arg_count_error(L, "taken = TakeResource(type,amount)", 3, n);
+    }
     auto* brain = check_brain(L);
-    if (!brain || lua_type(L, 2) != LUA_TSTRING || lua_type(L, 3) != LUA_TNUMBER) {
+    const bool mass = mass_resource(L);
+    const f32 request = amount_arg(L);
+    if (!brain) {
         lua_pushnumber(L, 0);
         return 1;
     }
-    const char* res = lua_tostring(L, 2);
-    const f64 request = lua_tonumber(L, 3);
-    auto& econ = brain->economy();
-    auto* store = std::strcmp(res, "ENERGY") == 0 || std::strcmp(res, "Energy") == 0 ? &econ.energy
-                  : std::strcmp(res, "MASS") == 0 || std::strcmp(res, "Mass") == 0   ? &econ.mass
-                                                                                     : nullptr;
-    if (!store) {
-        lua_pushnumber(L, 0);
-        return 1;
-    }
-    const f32 taken = request > store->stored ? store->stored : static_cast<f32>(request);
-    const f32 left = store->stored - taken;
-    store->stored = left > 0.0f ? left : 0.0f;
+    f32& stored = mass ? brain->economy().mass.stored : brain->economy().energy.stored;
+    const f32 taken = request > stored ? stored : request;
+    const f32 left = stored - taken;
+    stored = left > 0.0f ? left : 0.0f;
     lua_pushnumber(L, taken);
     return 1;
 }
