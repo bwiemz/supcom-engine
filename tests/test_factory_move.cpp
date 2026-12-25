@@ -560,3 +560,56 @@ TEST_CASE("IsIdleState is whether a unit has no order, whatever it does without 
         CHECK(w.holds("b:IsIdleState() == true"));
     }
 }
+
+TEST_CASE("GetNumBuildOrders sums the counts of a unit's build orders, not a build its guard "
+          "has taken up",
+          "[factory_move][unit-state]") {
+    World w;
+    lua_State* L = w.state.raw();
+    REQUIRE(w.state
+                .do_string("return {BlueprintId = 'plant', Categories = {'FACTORY', 'STRUCTURE'},"
+                           " Defense = {MaxHealth = 100}, Footprint = {SizeX = 5, SizeZ = 5},"
+                           " Economy = {BuildRate = 1, BuildableCategory = {'MOBILE'}},"
+                           " Physics = {MotionType = 'RULEUMT_None'}}")
+                .ok());
+    w.store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+    w.store.expose_to_lua(L);
+    lua_pushstring(L, "__osc_unit_script_classes");
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    lua_pushstring(L, "plant");
+    lua_getglobal(L, "Plain");
+    lua_rawset(L, -3);
+    lua_settop(L, 0);
+    REQUIRE(w.state.do_string("all = {__name = 'ALLUNITS'}").ok());
+    const auto build = [](osc::sim::CommandType type, const char* bp, int count = 1) {
+        UnitCommand c;
+        c.type = type;
+        c.blueprint_id = bp;
+        c.target_pos = {60.0f, 10.0f, 60.0f};
+        c.count = c.max_count = count;
+        return c;
+    };
+    using osc::sim::CommandType;
+
+    SECTION("a factory's") {
+        Unit& f = *w.make("plant", 35.5f, 71.5f, "f");
+        CHECK(w.holds("f:GetNumBuildOrders(all) == 0"));
+        f.push_command(build(CommandType::BuildFactory, "walker", 3), true);
+        f.push_command(build(CommandType::BuildFactory, "fighter", 2), false);
+        f.push_command(build(CommandType::BuildFactory, "walker"), false);
+        CHECK(w.holds("f:GetNumBuildOrders(all) == 6"));
+    }
+    SECTION("an engineer's, but not a build its guard has taken up") {
+        Unit& b = *w.make("builder", 36.5f, 62.5f, "b");
+        b.push_command(build(CommandType::BuildMobile, "pgen"), true);
+        b.push_command(move_to(50.5f, 62.5f, false), false);
+        CHECK(w.holds("b:GetNumBuildOrders(all) == 1"));
+        UnitCommand taken = build(CommandType::BuildMobile, "pgen");
+        taken.from_guard = true;
+        UnitCommand guard;
+        guard.type = CommandType::Guard;
+        b.push_command(taken, true);
+        b.push_command(guard, false);
+        CHECK(w.holds("b:GetNumBuildOrders(all) == 0"));
+    }
+}
