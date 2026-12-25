@@ -136,8 +136,10 @@ TEST_CASE("The kinds of value stay apart", "[lua_values]") {
 TEST_CASE("Light userdata keep their address, at either end of memory", "[lua_values]") {
     const Lua lua;
     lua_State* L = lua.L;
-    for (const intptr_t at : {intptr_t{0}, intptr_t{1}, intptr_t{-1}, intptr_t{-2},
-                              intptr_t{0x7FFFFFFFFFFF}, intptr_t{0x123456789ABC}}) {
+    for (const intptr_t at :
+         {intptr_t{0}, intptr_t{1}, intptr_t{0x7FFFFFFFFFFF}, intptr_t{0x800000000000},
+          intptr_t{0x800000001000}, intptr_t{0xFFFFFFFFFFFE}, intptr_t{0xFFFFFFFFFFFF},
+          intptr_t{0x123456789ABC}}) {
         // NOLINTNEXTLINE(performance-no-int-to-ptr): addresses no object has are the test
         void* const p = reinterpret_cast<void*>(at);
         lua_pushlightuserdata(L, p);
