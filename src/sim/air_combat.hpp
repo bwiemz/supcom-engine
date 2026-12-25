@@ -70,8 +70,8 @@ std::optional<Vector3> calc_bomb_drop(const Vector3& velocity, const Vector3& po
 bool bomb_release_ok(const Vector3& position, f32 heading, const Vector3& release,
                      const Vector3& target, f32 threshold);
 
-/// Moho's PredictAheadBomb for a unit that doesn't spin: where `target`
-/// will be in `seconds` at its last tick's velocity.
+/// Unit::PredictAheadBomb: where `target` will be in `seconds`, its velocity turned
+/// each tick by its spin.
 Vector3 predict_ahead(const Entity& target, f32 seconds);
 
 /// A winged aircraft attacking `target` this tick: its tactics, the velocity
@@ -209,6 +209,9 @@ struct AirStepPrepass {
     EntityId snapshot_target_id{};
     Vector3 snapshot_target_pos{};
     Vector3 snapshot_target_vel{};
+    Vector3 snapshot_target_step{};
+    Vector3 snapshot_target_spin{};
+    Quaternion snapshot_target_body{};
     size_t snapshot_wp_index = 0;
     size_t snapshot_wp_count = 0;
     AirCombatState snapshot_combat{};

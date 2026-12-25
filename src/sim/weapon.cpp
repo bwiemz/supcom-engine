@@ -497,16 +497,12 @@ bool Weapon::bomb_ready(const Unit& owner, const Vector3& at,
     const AirCombatRules& air = owner.air_combat_rules();
     if (!air.winged) return true; // Moho computes no drop for a hovering flier
     if (!owner.has_unit_state(UnitState::MakingAttackRun)) return false;
-    // At a unit, its target point; where a moving one will be, for a bomber
-    // that predicts ahead (Moho's CanFire).
     Vector3 aim = at;
     const Entity* target = target_entity_id ? registry.find(target_entity_id) : nullptr;
     if (target && target->is_unit()) {
         const auto& unit = static_cast<const Unit&>(*target);
         if (air.predict_ahead_for_bomb_drop > 0.0f && unit.is_mobile()) {
-            const Vector3& v = unit.velocity();
-            aim.x += v.x * air.predict_ahead_for_bomb_drop;
-            aim.z += v.z * air.predict_ahead_for_bomb_drop;
+            aim = predict_ahead(unit, air.predict_ahead_for_bomb_drop);
         } else {
             aim = unit.target_point(current_aim_spot());
         }

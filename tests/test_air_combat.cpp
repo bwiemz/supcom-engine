@@ -5,7 +5,12 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "sim/air_combat.hpp"
+#include "sim/manipulator.hpp"
 #include "sim/sim_random.hpp"
+#include "sim/unit.hpp"
+#include "support/moho_predict.hpp"
+
+#include <catch2/generators/catch_generators.hpp>
 
 #include <cmath>
 
@@ -15,7 +20,9 @@ using osc::sim::AirCombatMode;
 using osc::sim::AirCombatRules;
 using osc::sim::AirCombatState;
 using osc::sim::AirTacticsInput;
+using osc::sim::Quaternion;
 using osc::sim::SimRandom;
+using osc::sim::Unit;
 using osc::sim::Vector3;
 
 namespace {
@@ -85,6 +92,81 @@ TEST_CASE("bomb_release_ok: only at the release point", "[air_combat]") {
     CHECK_FALSE(osc::sim::bomb_release_ok(pos, 0.0f, {0.0f, 0.0f, 2.0f}, target, 3.0f));
     CHECK_FALSE(
         osc::sim::bomb_release_ok(pos, 0.0f, {0.0f, 0.0f, -2.0f}, {0.0f, 0.0f, 0.5f}, 3.0f));
+}
+
+TEST_CASE(
+    "predict_ahead: PredictAheadBomb's sums, a tick's velocity turned each tick by its body's "
+    "spin",
+    "[air_combat]") {
+    const f32 seconds = GENERATE(1.0f, 2.7f, 2.75f);
+    const bool turning = GENERATE(true, false);
+    INFO(seconds << " s, " << (turning ? "turning" : "straight"));
+    Unit u;
+    u.set_motion_type("RULEUMT_Air");
+    u.set_layer("Air");
+    u.set_air_spin(turning ? Vector3{0.013f, 0.021f, -0.008f} : Vector3{});
+    osc::test::move_a_tick(u, {60.3f, 28.1f, 41.7f}, {61.55f, 28.0f, 42.36f},
+                           osc::sim::euler_to_quat(1.1f, 0.2f, 0.45f));
+    const Vector3 want = osc::test::predict_flier(u, seconds);
+    const Vector3 got = osc::sim::predict_ahead(u, seconds);
+    CHECK(got.x == want.x);
+    CHECK(got.y == 28.0f);
+    CHECK(got.z == want.z);
+}
+
+TEST_CASE("predict_ahead: 2.7 seconds are 27 steps, 2.75 a half one more", "[air_combat]") {
+    const auto [seconds, last] = GENERATE(table<f32, f32>({{2.7f, 0.0f}, {2.75f, 0.5f}}));
+    INFO(seconds << " s");
+    Unit u;
+    u.set_motion_type("RULEUMT_Air");
+    u.set_layer("Air");
+    osc::test::move_a_tick(u, {-1.3f, 18.0f, 0.0f}, {0.0f, 18.0f, 0.0f}, Quaternion{});
+    f32 x = 0.0f;
+    for (int step = 0; step < 27; ++step) {
+        x += 1.3f;
+    }
+    x += 1.3f * last;
+    CHECK(osc::sim::predict_ahead(u, seconds).x == x);
+}
+
+TEST_CASE("predict_ahead: a tilted body turns by GetImpulse's y, not by its yaw rate through its "
+          "own axes",
+          "[air_combat]") {
+    int apart = 0;
+    for (int i = 1; i <= 20; ++i) {
+        INFO("spin " << i);
+        const f32 k = 0.017f * static_cast<f32>(i);
+        Unit u;
+        u.set_motion_type("RULEUMT_Air");
+        u.set_layer("Air");
+        u.set_air_spin({0.53f * k, 0.37f * k, -0.21f * k});
+        osc::test::move_a_tick(u, {-1.25f, 18.0f, -0.66f}, {0.0f, 18.0f, 0.0f},
+                               osc::sim::euler_to_quat(2.3f, -0.3f, 0.7f));
+        const Vector3 want = osc::test::predict_flier(u, 2.7f);
+        const Vector3 by_yaw = osc::test::predict_ahead_bomb(u.position(), {1.25f, 0.0f, 0.66f},
+                                                             u.air_turn_rate(), 2.7f);
+        apart += want.x != by_yaw.x || want.z != by_yaw.z;
+        const Vector3 got = osc::sim::predict_ahead(u, 2.7f);
+        CHECK(got.x == want.x);
+        CHECK(got.z == want.z);
+    }
+    CHECK(apart > 0);
+}
+
+TEST_CASE("predict_ahead: a unit without a motion stays where it is", "[air_combat]") {
+    const std::string motion =
+        GENERATE("RULEUMT_None", "RULEUMT_Special", "RULEUMT_Air", "RULEUMT_Land");
+    INFO(motion);
+    Unit u;
+    u.set_motion_type(motion);
+    u.set_layer(motion == "RULEUMT_Air" ? "Air" : "Land");
+    osc::test::move_a_tick(u, {9.5f, 5.0f, 20.0f}, {10.0f, 5.0f, 20.0f}, Quaternion{});
+    u.set_velocity({5.0f, 0.0f, 0.0f});
+    const bool moves = motion == "RULEUMT_Air" || motion == "RULEUMT_Land";
+    const Vector3 at = osc::sim::predict_ahead(u, 1.0f);
+    CHECK(at.x == (moves ? 15.0f : 10.0f));
+    CHECK(at.y == 5.0f);
+    CHECK(at.z == 20.0f);
 }
 
 TEST_CASE("air_tactics: Moho's combat state machine", "[air_combat]") {

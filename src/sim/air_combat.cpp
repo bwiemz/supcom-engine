@@ -4,6 +4,7 @@
 #include "map/terrain.hpp"
 #include "sim/build_placement.hpp"
 #include "sim/flight_math.hpp"
+#include "sim/pose.hpp"
 #include "sim/sim_random.hpp"
 #include "sim/sim_state.hpp"
 
@@ -219,6 +220,15 @@ bool in_map(const SimState& sim, const Unit& unit, const Vector3& p, f32 margin)
     return within_map(sim, p.x, p.z, margin, brain && brain->use_whole_map());
 }
 
+/// Unit::GetVelocity as it stands: off the air layer the motion's mVelocity, which here a unit
+/// carried or driving without path tables doesn't keep.
+const Vector3& velocity_now(const Unit& unit) {
+    const SimState* sim = unit.sim_state();
+    const bool kept = sim && sim->moho_pathing() && sim->path_tables() && !unit.transport_id() &&
+                      !unit.parent_entity_id();
+    return kept && !unit.on_air_layer() ? unit.motion_velocity() : unit.tick_velocity();
+}
+
 } // namespace
 
 void air_tactics(AirCombatState& st, const AirCombatRules& r, const AirTacticsInput& in,
@@ -318,10 +328,26 @@ bool bomb_release_ok(const Vector3& position, f32 heading, const Vector3& releas
 
 Vector3 predict_ahead(const Entity& target, f32 seconds) {
     Vector3 at = target.position();
-    if (target.is_unit()) {
-        const Vector3& v = static_cast<const Unit&>(target).velocity();
-        at.x += v.x * seconds;
-        at.z += v.z * seconds;
+    if (!target.is_unit()) {
+        return at;
+    }
+    const auto& unit = static_cast<const Unit&>(target);
+    if (!unit.has_motion()) {
+        return at;
+    }
+    PhysBody body;
+    body.mass = unit.body_mass();
+    body.orientation = unit.pending_orientation();
+    body.impulse = unit.air_spin();
+    const Quaternion turn = quat_euler_roll({0.0f, 1.0f, 0.0f}, world_spin(body).y * 0.1f);
+    Vector3 step = velocity_now(unit);
+    f32 left = seconds * 10.0f;
+    while (left > 0.0f) {
+        step = mult_quad_vec(turn, step);
+        const f32 share = std::min(left, 1.0f);
+        at.x += step.x * share;
+        at.z += step.z * share;
+        left -= 1.0f;
     }
     return at;
 }
@@ -1062,6 +1088,9 @@ bool compute_air_step_prepass(const Unit& unit, const SimState& sim, const map::
         out.snapshot_target_in_air = target_unit && target_unit->layer_enum() == UnitLayer::Air;
         out.snapshot_target_mobile = target_unit && target_unit->is_mobile();
         out.snapshot_target_vel = target_unit ? target_unit->velocity() : Vector3{};
+        out.snapshot_target_step = target_unit ? velocity_now(*target_unit) : Vector3{};
+        out.snapshot_target_spin = target_unit ? target_unit->air_spin() : Vector3{};
+        out.snapshot_target_body = target_unit ? target_unit->pending_orientation() : Quaternion{};
         out.snapshot_target_heading = target_unit ? target_unit->heading() : 0.0f;
         out.snapshot_target_elevation = target_unit ? target_unit->elevation_target() : 0.0f;
 
@@ -1111,8 +1140,7 @@ bool compute_air_step_prepass(const Unit& unit, const SimState& sim, const map::
                 const f32 ahead = r.predict_ahead_for_bomb_drop > 0.0f && !in.target_in_air
                                       ? r.predict_ahead_for_bomb_drop
                                       : 1.0f;
-                const Vector3 aim{at.x + out.snapshot_target_vel.x * ahead, at.y,
-                                  at.z + out.snapshot_target_vel.z * ahead};
+                const Vector3 aim = predict_ahead(*target_unit, ahead);
                 want = {aim.x - pos.x, 0.0f, aim.z - pos.z};
             }
             if (mode == M::NormalTurn && in.target_in_air && in.target_moved) {
@@ -1342,6 +1370,9 @@ bool apply_air_step_prepass(Unit& unit, SimState& sim, const AirStepPrepass& pre
                 return false;
             }
             if (tu && (!air_same_v3(tu->velocity(), pre.snapshot_target_vel) ||
+                       !air_same_v3(velocity_now(*tu), pre.snapshot_target_step) ||
+                       !air_same_v3(tu->air_spin(), pre.snapshot_target_spin) ||
+                       !air_same_q(tu->pending_orientation(), pre.snapshot_target_body) ||
                        !air_same_f32(tu->heading(), pre.snapshot_target_heading) ||
                        !air_same_f32(tu->elevation_target(), pre.snapshot_target_elevation))) {
                 return false;

@@ -8,6 +8,7 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include "blueprints/blueprint_store.hpp"
+#include "blueprints/footprint.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
 #include "lua/sim_bindings.hpp"
@@ -15,6 +16,7 @@
 #include "map/terrain.hpp"
 #include "sim/air_combat.hpp"
 #include "sim/bone_data.hpp"
+#include "sim/projectile.hpp"
 #include "sim/saved_game.hpp"
 #include "sim/sim_random.hpp"
 #include "sim/sim_snapshot.hpp"
@@ -22,6 +24,7 @@
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
 #include "sim/weapon.hpp"
+#include "support/moho_predict.hpp"
 #include "support/tick_until.hpp"
 
 extern "C" {
@@ -29,6 +32,8 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <deque>
 #include <memory>
@@ -1407,4 +1412,223 @@ TEST_CASE("A hovering aircraft's guard and attack hand its flight a goal kept to
     } else {
         CHECK(goal.z == 64.0f);
     }
+}
+
+namespace {
+
+/// A 1x1 tank's footprint class, so its motion keeps its velocity (Moho's pathing).
+void path_tables(World& w) {
+    osc::blueprints::NamedFootprint f;
+    f.name = "Vehicle1x1";
+    f.size_x = 1;
+    f.size_z = 1;
+    f.caps = osc::blueprints::occupancy::kLand;
+    w.store.add_footprint_class(f);
+    w.sim.build_pathfinding_grid();
+    REQUIRE(w.sim.path_tables());
+}
+
+/// A plane at (30, 60) heading east whose run predicts `ahead` seconds.
+Unit& runner(World& w, f32 ahead) {
+    Unit& a = *w.make("plane", 30.0f, 60.0f);
+    AirCombatRules rules = a.air_combat_rules();
+    rules.predict_ahead_for_bomb_drop = ahead;
+    a.set_air_combat_rules(rules);
+    osc::test::move_a_tick(a, {28.9f, 20.0f, 60.0f}, {30.0f, 20.0f, 60.0f},
+                           osc::sim::euler_to_quat(kPi / 2.0f, 0.0f, 0.0f));
+    a.set_air_velocity({11.0f, 0.0f, 0.0f});
+    return a;
+}
+
+} // namespace
+
+TEST_CASE("A run at a moving unit flies as one at a still unit where PredictAheadBomb puts it: a "
+          "second on, or PredictAheadForBombDrop off the air",
+          "[air_circling]") {
+    const auto [in_air, rule, seconds] = GENERATE(
+        table<bool, f32, f32>({{true, 2.7f, 1.0f}, {false, 2.7f, 2.7f}, {false, 0.0f, 1.0f}}));
+    INFO((in_air ? "aircraft" : "tank") << ", PredictAheadForBombDrop " << rule);
+    const Vector3 was{88.3f, 20.0f, 66.2f};
+    const Vector3 now{87.4f, 20.0f, 65.9f};
+    const auto west = osc::sim::euler_to_quat(-1.8f, 0.0f, 0.3f);
+    const auto fly = [&, in_air = in_air, rule = rule](bool moving, Vector3 at, Vector3& ahead) {
+        World w;
+        w.foe();
+        Unit& a = runner(w, rule);
+        Unit& target = *w.make(in_air ? "plane" : "tank", 100.0f, 100.0f, 2);
+        osc::test::move_a_tick(target, moving ? was : at, at, west);
+        if (moving && in_air) {
+            target.set_air_spin({0.0f, 1.4f, 0.0f});
+            ahead = osc::test::predict_flier(target, seconds);
+        } else if (moving) {
+            target.set_velocity({-9.1f, 0.0f, -3.3f});
+            ahead = osc::test::predict_ahead_bomb(at, target.tick_velocity(), 0.0f, seconds);
+        }
+        osc::sim::fly_attack_run(a, target, w.sim, w.sim.terrain(), 0.1f);
+        CHECK(a.air_combat().state == static_cast<osc::u8>(osc::sim::AirCombatMode::Combat));
+        return std::array{a.air_spin().x, a.air_spin().y, a.air_spin().z, a.air_velocity().x,
+                          a.air_velocity().z};
+    };
+    Vector3 ahead{};
+    Vector3 unused{};
+    const auto moving = fly(true, now, ahead);
+    const auto still = fly(false, ahead, unused);
+    CHECK(moving == still);
+}
+
+TEST_CASE("A bomb leaves by where PredictAheadBomb puts a mobile target, by an immobile one's "
+          "target point",
+          "[air_circling]") {
+    const int kind = GENERATE(0, 1, 2);
+    INFO((kind == 0 ? "a turning aircraft" : kind == 1 ? "a tank" : "a wall"));
+    World w;
+    w.foe();
+    Unit& a = runner(w, 2.7f);
+    a.set_velocity({11.0f, 0.0f, 0.0f});
+    a.set_unit_state("MakingAttackRun", true);
+    Unit& target = *w.make(kind == 0 ? "plane" : kind == 1 ? "tank" : "wall", 100.0f, 100.0f, 2);
+    osc::test::move_a_tick(target, {70.3f, 10.0f, 61.2f}, {70.9f, 10.0f, 61.5f},
+                           osc::sim::euler_to_quat(1.1f, 0.0f, 0.2f));
+    Vector3 aim;
+    if (kind == 0) {
+        target.set_air_spin({0.0f, 1.4f, 0.0f});
+        aim = osc::test::predict_flier(target, 2.7f);
+    } else if (kind == 1) {
+        target.set_velocity({5.3f, 0.0f, 3.1f});
+        aim = osc::test::predict_ahead_bomb(target.position(), target.tick_velocity(), 0.0f, 2.7f);
+    } else {
+        aim = target.target_point(-1);
+    }
+    const auto release =
+        osc::sim::calc_bomb_drop(a.velocity(), a.position(), aim, osc::sim::Projectile::GRAVITY);
+    REQUIRE(release);
+    const f32 dx = release->x - a.position().x;
+    const f32 dz = release->z - a.position().z;
+    REQUIRE(dx > 1.0f);
+    const f32 dist = std::sqrt(dx * dx + dz * dz);
+    osc::sim::Weapon bomb;
+    bomb.need_compute_bomb_drop = true;
+    bomb.target_entity_id = target.entity_id();
+    bomb.bomb_drop_threshold = 2.0f * dist;
+    CHECK(bomb.bomb_ready(a, target.position(), w.sim.entity_registry()));
+    bomb.bomb_drop_threshold = std::nextafter(2.0f * dist, 0.0f);
+    CHECK_FALSE(bomb.bomb_ready(a, target.position(), w.sim.entity_registry()));
+}
+
+TEST_CASE("PredictAheadBomb takes a ground unit's velocity from its motion as it stands, a push "
+          "since the last commit and all",
+          "[air_circling]") {
+    World w;
+    path_tables(w);
+    Unit& tank = *w.make("tank", 60.0f, 60.0f);
+    osc::sim::UnitCommand move;
+    move.type = osc::sim::CommandType::Move;
+    move.target_pos = {60.0f, 10.0f, 100.0f};
+    tank.push_command(move, true);
+    tick_until([&] { w.sim.tick(); }, "the tank drives", 40,
+               [&] { return tank.motion_velocity().z > 0.05f; });
+    const auto ahead = [&] {
+        return osc::test::predict_ahead_bomb(tank.position(), tank.motion_velocity(), 0.0f, 2.7f);
+    };
+    const auto same = [](Vector3 a, Vector3 b) { return a.x == b.x && a.y == b.y && a.z == b.z; };
+    CHECK(same(osc::sim::predict_ahead(tank, 2.7f), ahead()));
+    tank.add_impulse({0.03f, 0.0f, 0.0f}, true);
+    REQUIRE(tank.motion_velocity().x != tank.tick_velocity().x);
+    CHECK(same(osc::sim::predict_ahead(tank, 2.7f), ahead()));
+}
+
+TEST_CASE("An aircraft told to stop holds where PredictAheadBomb puts it in a second",
+          "[air_circling]") {
+    const bool turning = GENERATE(true, false);
+    INFO((turning ? "turning" : "straight"));
+    World w;
+    Unit& a = *w.make("plane", 60.0f, 30.0f);
+    osc::sim::UnitCommand move;
+    move.type = osc::sim::CommandType::Move;
+    move.target_pos = {turning ? 110.0f : 60.0f, 10.0f, 100.0f};
+    a.push_command(move, true);
+    for (int t = 0; t < 12; ++t) {
+        w.sim.tick();
+    }
+    REQUIRE((std::abs(a.air_turn_rate()) > 0.05f) == turning);
+    REQUIRE(flat_dist(a, a.last_position()) > 0.1f);
+    const Vector3 want = osc::test::predict_flier(a, 1.0f);
+    a.abort_move();
+    REQUIRE(a.navigator().air_hold());
+    const Vector3 held = *a.navigator().air_hold();
+    CHECK(held.x == want.x);
+    CHECK(held.y == want.y);
+    CHECK(held.z == want.z);
+}
+
+TEST_CASE("Attack runs at a turning aircraft and at a driving tank, stepped before and after their "
+          "attackers, are the same with and without the workers",
+          "[air_circling][parallel]") {
+    const auto fly = [](bool serial) {
+        World w;
+        path_tables(w);
+        w.foe();
+        w.sim.set_fog_of_war("none");
+        w.sim.set_force_serial_units(serial);
+        w.sim.build_spatial_grid();
+        std::vector<Unit*> targets;
+        std::vector<Unit*> planes;
+        const auto add_targets = [&](f32 z) {
+            targets.push_back(w.make("plane", 90.0f, z, 2));
+            targets.push_back(w.make("tank", 100.0f, z, 2));
+        };
+        const auto add_planes = [&](f32 x) {
+            for (int i = 0; i < 20; ++i) {
+                Unit& a = runner(w, 2.7f);
+                a.set_position({x + static_cast<f32>(i % 4) * 6.0f, 20.0f,
+                                20.0f + static_cast<f32>(i) * 4.0f});
+                a.advance_coords();
+                World::arm(a, 200.0f);
+                planes.push_back(&a);
+            }
+        };
+        add_targets(40.0f);
+        add_planes(10.0f);
+        add_targets(80.0f);
+        add_planes(13.0f);
+        const auto send = [](Unit& u, Vector3 to, bool clear) {
+            osc::sim::UnitCommand move;
+            move.type = osc::sim::CommandType::Patrol;
+            move.target_pos = to;
+            u.push_command(move, clear);
+        };
+        for (Unit* t : targets) {
+            const f32 z = t->position().z;
+            send(*t, {60.0f, 10.0f, z + 10.0f}, true);
+            send(*t, {110.0f, 10.0f, z - 10.0f}, false);
+        }
+        for (size_t i = 0; i < planes.size(); ++i) {
+            World::attack(*planes[i], *targets[i % targets.size()]);
+        }
+        std::vector<u32> sums;
+        bool turned = false;
+        bool ran = false;
+        for (int t = 0; t < 60; ++t) {
+            for (const Unit* p : planes) {
+                for (const auto& gun : p->weapons()) {
+                    gun->fire_clock = 1000000;
+                }
+                ran |= p->has_unit_state("MakingAttackRun");
+            }
+            w.sim.tick();
+            turned |= std::abs(targets[0]->air_turn_rate()) > 0.1f;
+            sums.push_back(w.sim.beat_checksum().total());
+            for (const Unit* p : planes) {
+                for (const f32 v : {p->position().x, p->position().y, p->position().z,
+                                    p->air_spin().y, p->air_velocity().x}) {
+                    sums.push_back(std::bit_cast<u32>(v));
+                }
+            }
+        }
+        CHECK(turned);
+        CHECK(ran);
+        CHECK(targets[1]->motion_velocity().x != 0.0f);
+        return sums;
+    };
+    CHECK(fly(false) == fly(true));
 }
