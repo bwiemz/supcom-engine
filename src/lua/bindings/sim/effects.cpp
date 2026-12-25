@@ -241,18 +241,18 @@ static int collision_beam_init(lua_State* L) {
                 }
             }
             lua_pop(L, 1); // pop unit
-            if (auto* weapon = check_weapon(L, weapon_idx)) {
-                weapon->beam = true;
-                setup.weapon = weapon->weapon_index;
-                setup.length =
-                    weapon->max_beam_length > 0 ? weapon->max_beam_length : weapon->max_range;
-            }
             if (unit) {
                 lua_pushstring(L, "OtherBone");
                 lua_rawget(L, 2);
                 if (!lua_isnil(L, -1) && unit->bone_data())
                     setup.muzzle_bone = resolve_bone_index(unit, L, lua_gettop(L));
                 lua_pop(L, 1);
+            }
+            if (auto* weapon = check_weapon(L, weapon_idx)) {
+                weapon->beam = true;
+                setup.weapon = weapon->weapon_index;
+                setup.length =
+                    weapon->max_beam_length > 0 ? weapon->max_beam_length : weapon->max_range;
             }
         }
         lua_pop(L, 1); // pop Weapon

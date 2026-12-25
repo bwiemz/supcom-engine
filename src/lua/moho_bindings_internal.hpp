@@ -31,6 +31,7 @@ class SimCallbackQueue;
 class SimState;
 class Unit;
 class Weapon;
+struct BoneData;
 struct EntityRecord;
 struct UnitCommand;
 struct Vector3;
@@ -158,7 +159,17 @@ const sim::EntityRecord* user_unit_record(lua_State* L, int idx);
 f32 get_unit_threat_for_type(const sim::Unit* unit, const char* type);
 void request_world_sound(lua_State* L, const sim::Entity& e, std::string_view bank,
                          std::string_view cue, std::string_view lod_cutoff);
-i32 resolve_bone_index(const sim::Entity* e, lua_State* L, int arg);
+/// Whose error a name no bone has raises: ENTSCR_ResolveBoneIndex's, CAniActor::ResolveBoneIndex's
+/// or the animator's own (func_GetAnimationBone).
+enum class UnknownBone { Entity, Actor, Animator };
+/// The bone a string argument names. One that names none raises `error`, or, on a skeleton that
+/// stands in for a missing model, gives `fallback`.
+i32 named_bone_arg(lua_State* L, int arg, const sim::BoneData& bones, i32 fallback,
+                   UnknownBone error = UnknownBone::Entity);
+/// The bone an argument names (named_bone_arg) or numbers. Bone 0 for anything else, and for an
+/// entity with no skeleton.
+i32 resolve_bone_index(const sim::Entity* e, lua_State* L, int arg,
+                       UnknownBone error = UnknownBone::Entity);
 /// What one of Moho's draw scale units is in the entity's scale: 1 over a
 /// projectile's Display.UniformScale (Moho's draw scale starts there; the
 /// entity's scale here multiplies it), else 1.

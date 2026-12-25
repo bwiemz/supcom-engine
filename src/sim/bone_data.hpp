@@ -46,6 +46,8 @@ struct BoneData {
     std::vector<i32> target_bones;
     /// The LOD0 mesh's vertices' box, in the model's own units
     std::optional<MeshBounds> mesh_bounds;
+    /// It stands in for a model that couldn't be read, so its names say nothing of the model's.
+    bool stand_in = false;
 
     /// Build what find_bone searches, once `bones` have their names.
     void index_names();

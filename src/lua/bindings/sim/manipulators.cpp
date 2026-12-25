@@ -527,7 +527,7 @@ const MethodEntry aim_manipulator_methods[] = {
 };
 // clang-format on
 
-/// Whether the argument names a bone `e` has: resolve_bone_index takes any other for the root.
+/// Whether the argument names a bone `e` has: resolve_bone_index may take another for the root.
 static bool names_bone(const sim::Entity& e, lua_State* L, int arg) {
     const sim::BoneData* bd = e.bone_data();
     if (!bd) {
@@ -545,7 +545,7 @@ static int anim_SetBoneEnabled(lua_State* L) {
     auto* m = check_manip_base(L);
     if (!m || !m->owner()) { lua_pushvalue(L, 1); return 1; }
     auto* anim = static_cast<sim::AnimManipulator*>(m);
-    i32 bone_idx = resolve_bone_index(m->owner(), L, 2);
+    i32 bone_idx = resolve_bone_index(m->owner(), L, 2, UnknownBone::Animator);
     bool enabled = lua_toboolean(L, 3) != 0;
     const bool alone = lua_toboolean(L, 4) != 0 || !names_bone(*m->owner(), L, 2);
     anim->set_bone_enabled(bone_idx, enabled, !alone);

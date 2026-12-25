@@ -1,7 +1,9 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
+#include "blueprints/blueprint_store.hpp"
 #include "core/dmath.hpp"
 #include "core/worker_pool.hpp"
 #include "lua/lua_state.hpp"
@@ -39,6 +41,7 @@ extern "C" {
 
 using namespace osc;
 using namespace osc::sim;
+using Catch::Matchers::EndsWith;
 using Catch::Matchers::WithinAbs;
 
 namespace {
@@ -2303,7 +2306,8 @@ namespace {
 
 struct ScriptedUnit {
     lua::LuaState lua;
-    SimState sim{lua.raw(), nullptr};
+    blueprints::BlueprintStore store{lua.raw()};
+    SimState sim{lua.raw(), &store};
     BoneData bd;
     Unit* unit = nullptr;
 
@@ -2323,6 +2327,11 @@ struct ScriptedUnit {
         const auto ran = lua.do_string(script);
         INFO(script << ": " << (ran.ok() ? std::string() : ran.error().message));
         REQUIRE(ran.ok());
+    }
+
+    std::string error_of(const std::string& script) {
+        const auto ran = lua.do_string(script);
+        return ran.ok() ? std::string() : ran.error().message;
     }
 };
 
@@ -2406,8 +2415,8 @@ TEST_CASE(
         s.run("a:SetBoneEnabled('root', true)");
         CHECK(enabled() == "11111");
 
-        // A bone it lacks reads as the root, which it switches alone.
-        s.run("a:SetBoneEnabled('tail', false" + rest);
+        // A bone out of range reads as the root, which it switches alone.
+        s.run("a:SetBoneEnabled(9, false" + rest);
         CHECK(enabled() == "01111");
     }
 }
@@ -2432,8 +2441,14 @@ TEST_CASE("An animation's track and a script find only the bone of exactly the n
         s.unit->tick_manipulators(1.0f, s.lua.raw());
         CHECK_THAT(s.unit->bone_pose(1).position.x, WithinAbs(same ? 1.0 : 0.0, 1e-6));
 
-        s.run(std::string("CreateSlider(u, '") + track + "', 0, 5, 0)");
-        CHECK(s.unit->manipulators()[1]->bone_index() == (same ? 1 : 0));
+        const std::string slider = std::string("CreateSlider(u, '") + track + "', 0, 5, 0)";
+        if (same) {
+            s.run(slider);
+            CHECK(s.unit->manipulators()[1]->bone_index() == 1);
+        } else {
+            CHECK_THAT(s.error_of(slider), EndsWith("Arg 2: unit has no bone \"torso\"."));
+            CHECK(s.unit->manipulators().size() == 1);
+        }
     }
 
     BoneInfo other = bones.bones[1];
@@ -2504,5 +2519,185 @@ TEST_CASE("Scripts tell apart two bones whose names differ by case", "[pose][lua
         s.run("assert(EM.IsValidBone(u, first) == true)");
         s.run("assert(EM.IsValidBone(u, second) == true)");
         s.run("assert(EM.IsValidBone(u, 'ATTACHPOINT') == false)");
+    }
+}
+
+namespace {
+
+/// A unit `u` with a weapon `w`, an animator `a`, a collision detector `d` and a beam `b`, and
+/// another entity `other`.
+struct BoneCalls : ScriptedUnit {
+    explicit BoneCalls(const BoneData* bones) : ScriptedUnit({}) {
+        unit->set_bone_data(bones);
+        unit->init_animated_bones();
+        unit->set_position({10, 20, 30});
+        unit->place_now();
+        unit->add_weapon(std::make_unique<Weapon>());
+        auto entity = std::make_unique<Entity>();
+        set_lua_handle(lua.raw(), "other", *entity);
+        sim.entity_registry().register_entity(std::move(entity));
+        lua_State* L = lua.raw();
+        lua_newtable(L);
+        lua_pushstring(L, "_c_object");
+        lua_pushlightuserdata(L, unit->get_weapon(0));
+        lua_rawset(L, -3);
+        lua_pushstring(L, "_c_unit");
+        lua_pushlightuserdata(L, unit);
+        lua_rawset(L, -3);
+        lua_setglobal(L, "w");
+        using blueprints::BlueprintType;
+        for (const auto& [type, id] :
+             {std::pair{BlueprintType::Emitter, "/emit"}, std::pair{BlueprintType::Beam, "/beam"},
+              std::pair{BlueprintType::TrailEmitter, "/trail"}}) {
+            run(std::string("return {BlueprintId = '") + id + "'}");
+            store.register_blueprint(L, type, lua_gettop(L));
+            lua_pop(L, 1);
+        }
+        run("EM, UM, WM = moho.entity_methods, moho.unit_methods, moho.weapon_methods "
+            "w.unit = u a = CreateAnimator(u) d = CreateCollisionDetector(u) "
+            "b = CreateBeamEmitter('/beam', 1)");
+    }
+
+    struct Made {
+        size_t manipulators;
+        size_t effects;
+        size_t entities;
+        bool operator==(const Made&) const = default;
+    };
+    Made made() const {
+        size_t entities = 0;
+        sim.entity_registry().for_each([&](const Entity&) { ++entities; });
+        return {unit->manipulators().size(), sim.effect_registry().count(), entities};
+    }
+};
+
+std::string naming(std::string text, const std::string& bone) {
+    return text.replace(text.find('$'), 1, bone);
+}
+
+struct BoneCall {
+    const char* call;
+    const char* error;
+};
+
+constexpr const char* kEntityError = "Invalid bone name \"$\".";
+constexpr const char* kArg2Error = "Arg 2: unit has no bone \"$\".";
+constexpr const char* kArg3Error = "Arg 3: unit has no bone \"$\".";
+constexpr const char* kArg4Error = "Arg 4: unit has no bone \"$\".";
+constexpr const char* kArg5Error = "Arg 5: unit has no bone \"$\".";
+
+const std::vector<BoneCall>& bone_calls() {
+    static const std::vector<BoneCall> calls = {
+        // ENTSCR_ResolveBoneIndex
+        {"assert(EM.GetPosition(u, '$')[2] == 21)", kEntityError},
+        {"local x, y, z = EM.GetBoneDirection(u, '$') assert(z == 1)", kEntityError},
+        {"assert(EM.CreateProjectileAtBone(u, '/shell', '$'))", kEntityError},
+        {"EM.AttachTo(other, u, '$')", kEntityError},
+        {"EM.AttachBoneTo(u, '$', other, -1)", kEntityError},
+        {"EM.AttachBoneTo(other, -1, u, '$')", kEntityError},
+        {"assert(EM.AttachBoneToEntityBone(u, '$', other, -1, false))", kEntityError},
+        {"assert(EM.AttachBoneToEntityBone(u, 0, u, '$', false))", kEntityError},
+        {"EM.DetachAll(u, '$')", kEntityError},
+        {"moho.prop_methods.CreatePropAtBone(u, '$', '/prop')", kEntityError},
+        {"UM.ShowBone(u, '$', true)", kEntityError},
+        {"UM.HideBone(u, '$', true)", kEntityError},
+        {"WM.CreateProjectile(w, '$')", kEntityError},
+        {"moho.CollisionBeamEntity.__init({}, {Weapon = w, BeamBone = 0, OtherBone = '$', "
+         "CollisionCheckInterval = 1})",
+         kEntityError},
+        {"assert(CreateRotator(u, '$', 'y'))", kEntityError},
+        {"assert(CreateEmitterAtBone(u, '$', 1, '/emit'))", kEntityError},
+        {"assert(CreateAttachedEmitter(u, '$', 1, '/emit'))", kEntityError},
+        {"assert(CreateBeamEmitterOnEntity(u, '$', 1, '/beam'))", kEntityError},
+        {"assert(CreateTrail(u, '$', 1, '/trail'))", kEntityError},
+        {"assert(CreateAttachedBeam(u, '$', 1, 2, 1, '/beam.dds'))", kEntityError},
+        {"AttachBeamToEntity(b, u, '$', 1)", kEntityError},
+        {"assert(AttachBeamEntityToEntity(u, '$', other, -1, 1, '/beam'))", kEntityError},
+        {"assert(AttachBeamEntityToEntity(other, -1, u, '$', 1, '/beam'))", kEntityError},
+        {"assert(CreateBeamEntityToEntity(u, '$', other, -1, 1, '/beam'))", kEntityError},
+        {"assert(CreateBeamEntityToEntity(other, -1, u, '$', 1, '/beam'))", kEntityError},
+        {"CreateLightParticle(u, '$', 1, 4, 5, 'glow_03', 'ramp_flare_02')", kEntityError},
+        {"CreateLightParticleIntel(u, '$', 1, 4, 5, 'glow_03', 'ramp_flare_02')", kEntityError},
+        {"CreateSplatOnBone(u, {0, 0, 0}, '$', 'mark', 1, 1, 100, 10, 1)", kEntityError},
+        // CAniActor::ResolveBoneIndex
+        {"d:WatchBone('$')", kArg2Error},
+        {"assert(CreateSlider(u, '$'))", kArg2Error},
+        {"assert(CreateAimController(w, 'gun', '$'))", kArg3Error},
+        {"assert(CreateAimController(w, 'gun', 0, '$'))", kArg4Error},
+        {"assert(CreateAimController(w, 'gun', 0, 0, '$'))", kArg5Error},
+        {"assert(CreateBuilderArmController(u, '$'))", kArg2Error},
+        {"assert(CreateBuilderArmController(u, 0, '$'))", kArg3Error},
+        {"assert(CreateBuilderArmController(u, 0, 0, '$'))", kArg4Error},
+        {"assert(CreateFootPlantController(u, '$', 0, 0))", kArg2Error},
+        {"assert(CreateFootPlantController(u, 0, '$', 0))", kArg3Error},
+        {"assert(CreateFootPlantController(u, 0, 0, '$'))", kArg4Error},
+        {"assert(CreateSlaver(u, '$', 0))", kArg2Error},
+        {"assert(CreateSlaver(u, 0, '$'))", kArg3Error},
+        {"assert(CreateStorageManip(u, '$', 'MASS', 0, 0, 0, 0, 0, 1))", kArg2Error},
+        {"assert(CreateThrustController(u, 'thruster', '$'))", kArg3Error},
+        // func_GetAnimationBone
+        {"a:SetBoneEnabled('$', false)", "Unknown bone $"},
+    };
+    return calls;
+}
+
+} // namespace
+
+TEST_CASE("A script that names a bone the model lacks, or in another case, gets Moho's error",
+          "[pose][lua]") {
+    const BoneData bones = named_bones({"Root", "Arm"});
+    for (const BoneCall& call : bone_calls()) {
+        INFO(call.call);
+        BoneCalls right(&bones);
+        right.run(naming(call.call, "Arm"));
+
+        BoneCalls wrong(&bones);
+        const BoneCalls::Made before = wrong.made();
+        wrong.run("EM.GetPosition(u, 'Arm')");
+        for (const char* name : {"arm", "Leg", "arm", "Leg"}) {
+            CHECK_THAT(wrong.error_of(naming(call.call, name)), EndsWith(naming(call.error, name)));
+        }
+        CHECK(wrong.made() == before);
+        CHECK_FALSE(wrong.unit->get_weapon(0)->beam);
+        CHECK(wrong.unit->builder_on_target());
+    }
+}
+
+TEST_CASE("A thread that names a bone the model lacks ends there", "[pose][lua]") {
+    const BoneData bones = named_bones({"Root", "Arm"});
+    BoneCalls s(&bones);
+    s.run("reached = {} "
+          "for _, name in {'Arm', 'arm', 'Leg'} do "
+          "  local bone = name "
+          "  ForkThread(function() "
+          "    reached[bone] = 'called' EM.GetPosition(u, bone) reached[bone] = 'went on' "
+          "  end) "
+          "end");
+    s.sim.tick();
+    s.run("assert(reached.Arm == 'went on')");
+    s.run("assert(reached.arm == 'called')");
+    s.run("assert(reached.Leg == 'called')");
+}
+
+TEST_CASE("Where a unit has no model to look in, a bone's name raises nothing", "[pose][lua]") {
+    BoneCache cache(nullptr, nullptr);
+    const BoneData* stand_in = cache.get("unread", nullptr);
+    REQUIRE(stand_in);
+    for (const BoneData* bones : {stand_in, static_cast<const BoneData*>(nullptr)}) {
+        INFO((bones ? "the stand-in skeleton" : "no skeleton"));
+        for (const BoneCall& call : bone_calls()) {
+            const std::string named = naming(call.call, "Leg");
+            INFO(named);
+            if (named.find("== 21") == std::string::npos) {
+                BoneCalls(bones).run(named);
+            }
+        }
+        BoneCalls s(bones);
+        s.run("assert(EM.GetPosition(u, 'Leg')[2] == 20)");
+        s.run("assert(EM.IsValidBone(u, 'Leg') == false)");
+        s.run("CreateSlider(u, 'Leg')");
+        CHECK(s.unit->manipulators()[2]->bone_index() == 0);
+        s.run("CreateAttachedEmitter(u, 'Leg', 1, '/emit')");
+        CHECK(s.sim.effect_registry().all().back()->bone_index() == -1);
     }
 }
