@@ -2414,3 +2414,39 @@ TEST_CASE(
         CHECK(enabled() == "01111");
     }
 }
+
+TEST_CASE(
+    "An animation's track moves the bone of exactly its name; scripts find a bone by any case",
+    "[pose][anim][lua]") {
+    BoneData bones = make_two_bones();
+    bones.bones[1].name = "Torso";
+    bones.name_to_index = {{"root", 0}, {"torso", 1}};
+    for (const char* track : {"Torso", "torso"}) {
+        INFO(track);
+        const bool same = std::string(track) == "Torso";
+        ScriptedUnit s(bones);
+        SCAData sca = root_slide();
+        sca.bone_names[0] = track;
+        s.sim.anim_cache()->inject("/slide.sca", sca);
+        CHECK(
+            s.sim.anim_cache()->bone_map(s.sim.anim_cache()->get("/slide.sca"), s.bd).sca_to_scm ==
+            std::vector<i32>{same ? 1 : -1});
+
+        s.run("CreateAnimator(u):PlayAnim('/slide.sca')");
+        s.unit->tick_manipulators(1.0f, s.lua.raw());
+        CHECK_THAT(s.unit->bone_pose(1).position.x, WithinAbs(same ? 1.0 : 0.0, 1e-6));
+
+        s.run(std::string("CreateSlider(u, '") + track + "', 0, 5, 0)");
+        CHECK(s.unit->manipulators()[1]->bone_index() == 1);
+    }
+
+    BoneInfo other = bones.bones[1];
+    other.name = "torso";
+    bones.bones.push_back(other);
+    bones.name_to_index["torso"] = 2;
+    SCAData sca = root_slide();
+    sca.num_bones = 2;
+    sca.bone_names = {"Torso", "torso"};
+    AnimCache cache(nullptr);
+    CHECK(cache.bone_map(&sca, bones).sca_to_scm == std::vector<i32>{1, 2});
+}
