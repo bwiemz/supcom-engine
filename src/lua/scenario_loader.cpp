@@ -372,7 +372,6 @@ Result<ScenarioMetadata> ScenarioLoader::load_scenario(LuaState& state,
             const f32* r = sp.rot;
             const f32 rows[3][3] = {{r[0], r[1], r[2]}, {r[3], r[4], r[5]}, {r[6], r[7], r[8]}};
             prop->set_orientation(sim::map_prop_orientation(rows));
-            prop->set_scale(sp.sx, sp.sy, sp.sz);
             prop->set_fraction_complete(1.0f);
             sim.entity_registry().register_entity(std::move(prop));
             created++;
