@@ -4940,7 +4940,7 @@ static int l_InternalCreateArmy(lua_State* L) {
     auto* existing = sim->get_army_by_name(name);
     if (!existing) {
         spdlog::info("InternalCreateArmy: creating '{}'", name);
-        sim->add_army(name, name);
+        sim->generate_army_start(sim->add_army(name, name));
     }
     return 0;
 }

@@ -1757,7 +1757,6 @@ ArmyBrain& SimState::add_army(const std::string& name,
                                 &intel_world_epoch_);
     armies_.push_back(std::move(brain));
     entity_registry_.set_active_recon_armies(static_cast<u32>(armies_.size()));
-    generate_army_start(*armies_.back());
     return *armies_.back();
 }
 

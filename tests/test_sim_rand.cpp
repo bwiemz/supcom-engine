@@ -280,8 +280,8 @@ TEST_CASE("Moho's random stream is in the sync checksum's rng part", "[simrand][
     }
 }
 
-TEST_CASE("Each army made takes its start from two words of Moho's stream, and GenerateArmyStart "
-          "two more",
+TEST_CASE("GenerateArmyStart takes an army's start from two words of Moho's stream, and "
+          "InternalCreateArmy its new army's from two more",
           "[simrand][lua]") {
     SimLua s(42);
     s.sim.set_moho_random(true);
@@ -291,16 +291,22 @@ TEST_CASE("Each army made takes its start from two words of Moho's stream, and G
     s.sim.add_army("ARMY_1", "ARMY_1");
     s.sim.add_army("ARMY_2", "ARMY_2");
     const auto bits = [](float v) { return std::bit_cast<osc::u32>(v); };
+    CHECK(s.sim.random().words_drawn() == 0);
+    s.number("GenerateArmyStart(1) return 0");
+    s.number("GenerateArmyStart(2) return 0");
     CHECK(s.sim.random().words_drawn() == 4);
     CHECK(bits(s.sim.get_army(0)->start_position().x) == 0x42cc9c93u);
     CHECK(bits(s.sim.get_army(0)->start_position().z) == 0x433cbb65u);
     CHECK(bits(s.sim.get_army(1)->start_position().x) == 0x435c4e68u);
     CHECK(bits(s.sim.get_army(1)->start_position().z) == 0x427cab76u);
 
-    s.number("GenerateArmyStart(1) return 0");
+    s.number("InternalCreateArmy('ARMY_3') return 0");
     CHECK(s.sim.random().words_drawn() == 6);
-    CHECK(bits(s.sim.get_army(0)->start_position().x) == 0x432f8329u);
-    CHECK(bits(s.sim.get_army(0)->start_position().z) == 0x433947ddu);
+    REQUIRE(s.sim.get_army(2) != nullptr);
+    CHECK(bits(s.sim.get_army(2)->start_position().x) == 0x432f8329u);
+    CHECK(bits(s.sim.get_army(2)->start_position().z) == 0x433947ddu);
+    s.number("InternalCreateArmy('ARMY_3') return 0");
+    CHECK(s.sim.random().words_drawn() == 6);
 }
 
 TEST_CASE("SimRandom::digest includes Gaussian spare presence and exact value bits",
