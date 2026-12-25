@@ -48,6 +48,7 @@ extern "C" {
 #include <vector>
 
 using osc::f32;
+using osc::f64;
 using osc::i32;
 using osc::u32;
 using osc::u8;
@@ -1334,8 +1335,8 @@ TEST_CASE("With Moho pathing a unit passing one pushed toward it steps aside onl
         const osc::sim::Vector3 at = a.position();
         a.set_position({at.x, at.y + rise, at.z});
         a.advance_coords();
-        a.set_velocity({-0.05f, 0, -0.4f});
-        b.set_velocity({0, 0, 2.0f});
+        a.set_motion_velocity({-0.005f, 0, -0.04f});
+        b.set_motion_velocity({0, 0, 0.2f});
         const auto now = static_cast<i32>(w.sim.tick_count());
         b.navigator().set_collision({a.entity_id(), now, a.position(), 1});
         osc::sim::steer_units(w.sim, {b.entity_id()});
@@ -1464,6 +1465,43 @@ TEST_CASE("A crowd steers the same with the worker pool and without it",
     same_with_and_without_the_pool(120, cross_two_blocks);
 }
 
+TEST_CASE("A crowd of moving, patrolling, attacking and guarding tanks, some of them stunned, "
+          "steers the same with the worker pool and without it",
+          "[moho_pathing][parallel][steering]") {
+    same_with_and_without_the_pool(150, [](World& w) {
+        const EntityId mark = w.make("pgen", 60.0f, 116.0f)->entity_id();
+        EntityId last{};
+        for (int i = 0; i < 160; ++i) {
+            const bool east = i % 2 != 0;
+            const auto across = static_cast<f32>(i / 2 % 10) * 3.0f;
+            const int row = i / 20;
+            const auto down = static_cast<f32>(row) * 3.0f;
+            Unit& u = *w.make("tank", east ? 90.5f - across : 20.5f + across, 40.5f + down);
+            u.add_category("DIRECTFIRE");
+            osc::sim::UnitCommand cmd;
+            cmd.target_pos = {east ? 20.5f : 90.5f, 10.0f, 60.5f - down};
+            switch (i % 5) {
+            case 0: cmd.type = osc::sim::CommandType::Patrol; break;
+            case 1: cmd.type = osc::sim::CommandType::AggressiveMove; break;
+            case 2:
+                cmd.type = osc::sim::CommandType::Attack;
+                cmd.target_id = mark;
+                break;
+            case 3:
+                cmd.type = osc::sim::CommandType::Guard;
+                cmd.target_id = last;
+                break;
+            default: cmd.type = osc::sim::CommandType::Move; break;
+            }
+            u.push_command(cmd, true);
+            if (i % 11 == 0) {
+                u.set_stunned(2.0 + 0.1 * i);
+            }
+            last = u.entity_id();
+        }
+    });
+}
+
 TEST_CASE("Floating units cross a shore the same with the worker pool and without it",
           "[moho_pathing][parallel]") {
     same_with_and_without_the_pool(200, [](World& w) {
@@ -1587,4 +1625,323 @@ TEST_CASE("A unit's motion target is kept to the playable area, or to the map fo
     CHECK(tank.motion_target().x == (whole_map ? 0.0f : 8.0f));
     CHECK(tank.motion_target().z == (whole_map ? 90.0f : 64.0f));
     CHECK(tank.motion_target().y == 10.0f);
+}
+
+TEST_CASE("With Moho pathing a unit checking whom it meets yields to a smaller one that attacks, "
+          "not to one on a move, in a crowd too",
+          "[moho_pathing][steering]") {
+    const bool crowd = GENERATE(false, true);
+    const bool attacks = GENERATE(false, true);
+    CAPTURE(crowd, attacks);
+    World w(true);
+    w.sim.build_spatial_grid();
+    w.add_blueprint("wide",
+                    "{BlueprintId = 'wide', Categories = {'LAND', 'MOBILE'},"
+                    " Defense = {MaxHealth = 100}, SizeX = 2.4, SizeY = 1, SizeZ = 2.4,"
+                    " Footprint = {SizeX = 3, SizeZ = 3},"
+                    " Physics = {MotionType = 'RULEUMT_Land', MaxSpeed = 4, MaxAcceleration = 4,"
+                    "  MaxBrake = 4, TurnRate = 180, TurnRadius = 0}}");
+    if (crowd) {
+        for (int i = 0; i < 128; ++i) {
+            const osc::sim::Vector3 at = grid_spot(i, 32, 10.5f, 100.5f, 3.0f, 3.0f);
+            w.make("tank", at.x, at.z);
+        }
+    }
+    Unit& wide = *w.make("wide", 60.5f, 60.5f);
+    Unit& tank = *w.make("tank", 60.5f, 56.5f);
+    World::move(wide, 60.5f, 90.5f);
+    osc::sim::UnitCommand order;
+    order.type = osc::sim::CommandType::Move;
+    order.target_pos = {60.5f, 10.0f, 90.5f};
+    order.command_id = 77;
+    tank.push_command(order, true);
+    tick_until([&] { w.sim.tick(); }, "both on their splines", 10,
+               [&] { return wide.navigator().has_spline() && tank.navigator().has_spline(); });
+    if (attacks) {
+        tank.commands_with_id(77).front()->type = osc::sim::CommandType::Attack;
+    }
+    wide.navigator().clear_collision();
+    tank.navigator().clear_collision();
+    osc::sim::steer_stop(w.sim, wide);
+    CHECK((wide.navigator().collision().other == tank.entity_id()) == attacks);
+    CHECK((tank.navigator().collision().other == wide.entity_id()) == !attacks);
+}
+
+namespace {
+
+constexpr f32 kLong = 0.9f;
+constexpr f32 kAccel = 4.0f;
+
+/// Moho's ComputeBrakingLeadDistance of a velocity a tick.
+f32 lead_a_tick(const osc::sim::Vector3& v) {
+    const f32 speed = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z) * 10.0f;
+    return speed * speed / (kAccel * 2.0f);
+}
+
+f32 lead_a_second(const osc::sim::Vector3& v) {
+    return (v.x * v.x + v.y * v.y + v.z * v.z) / (kAccel * 2.0f);
+}
+
+bool boxes_touch(f32 at, f32 lead, f32 other) {
+    const f32 apart = other - (lead + at);
+    return !(std::abs(apart) > static_cast<f32>(static_cast<f64>((kLong + lead) * 0.5f) +
+                                                static_cast<f64>(kLong * 0.5f)));
+}
+
+std::optional<f32> edge_of(f32 at, f32 lead, f32 other_lead, bool meets) {
+    f32 z = at + lead * 1.5f + kLong;
+    for (int k = 0; k < 4; ++k) {
+        z = std::nextafter(z, 0.0f);
+    }
+    for (int k = 0; k < 8; ++k) {
+        z = std::nextafter(z, 1000.0f);
+        if (boxes_touch(at, lead, z) == meets && boxes_touch(at, other_lead, z) != meets) {
+            return z;
+        }
+    }
+    return std::nullopt;
+}
+
+struct Edge {
+    osc::sim::Vector3 v;
+    f32 z = 0;
+};
+
+std::optional<Edge> edge_from(f32 at, bool meets) {
+    osc::sim::Vector3 v{0.12f, 0.0f, 0.28f};
+    for (int i = 0; i < 100000; ++i) {
+        v.x = std::nextafter(v.x, 1.0f);
+        const f32 second = lead_a_second({v.x * 10.0f, v.y * 10.0f, v.z * 10.0f});
+        if (const auto z = edge_of(at, lead_a_tick(v), second, meets)) {
+            return Edge{v, *z};
+        }
+    }
+    return std::nullopt;
+}
+
+void drives_at(Unit& u, const osc::sim::Vector3& v) {
+    u.set_velocity({v.x * 10.0f, v.y * 10.0f, v.z * 10.0f});
+    u.set_motion_velocity(v);
+}
+
+struct Meeting {
+    World w{true};
+    Unit& a = *w.make("tank", 64.5f, 4.5f);
+    Unit& b = *w.make("tank", 64.5f, 8.5f);
+
+    Meeting(const osc::sim::Vector3& a_at, const osc::sim::Vector3& b_at) {
+        World::move(a, 64.5f, 60.5f);
+        tick_until([&] { w.sim.tick(); }, "the first on its spline", 10,
+                   [&] { return a.navigator().has_spline(); });
+        a.navigator().spline_stop();
+        a.set_orientation({0.0f, 0.0f, 0.0f, 1.0f});
+        a.set_position(a_at);
+        b.set_position(b_at);
+        a.advance_coords();
+        b.advance_coords();
+    }
+
+    bool avoids() {
+        const auto now = static_cast<i32>(w.sim.tick_count());
+        a.navigator().set_collision({b.entity_id(), now, b.position(), 1});
+        osc::sim::steer_units(w.sim, {a.entity_id()});
+        REQUIRE(a.navigator().has_spline());
+        const auto type = a.navigator().spline().type();
+        return type == osc::sim::path::PathType::Brake ||
+               type == osc::sim::path::PathType::Sidestep;
+    }
+};
+
+} // namespace
+
+TEST_CASE(
+    "With Moho pathing a unit at a meeting leads its box by a tick's velocity ten times over, "
+    "to the last bit",
+    "[moho_pathing][steering]") {
+    const bool meets = GENERATE(true, false);
+    constexpr f32 kAt = 2.5f;
+    const std::optional<Edge> edge = edge_from(kAt, meets);
+    REQUIRE(edge);
+    CAPTURE(meets, edge->v.x, edge->z);
+    Meeting m({64.5f, 10.0f, kAt}, {64.5f, 10.0f, edge->z});
+    drives_at(m.a, edge->v);
+    m.b.set_drive({});
+    drives_at(m.b, {0.02f, 0.0f, 0.0f});
+    CHECK(m.avoids() == meets);
+}
+
+TEST_CASE("With Moho pathing a unit looking along its path leads its box by its velocity a tick at "
+          "first, then by its raw steps between nodes, to the last bit",
+          "[moho_pathing][steering]") {
+    struct Row {
+        int step;
+        bool meets;
+    };
+    const Row row = GENERATE(Row{0, true}, Row{0, false}, Row{3, true}, Row{3, false});
+    CAPTURE(row.step, row.meets);
+    World w(true);
+    Unit& runner = *w.make("tank", 64.5f, 4.5f);
+    Unit& still = *w.make("tank", 64.5f, 40.5f);
+    World::move(runner, 64.5f, 90.5f);
+    tick_until([&] { w.sim.tick(); }, "it is on its spline", 10,
+               [&] { return runner.navigator().has_spline(); });
+    runner.set_position({64.5f, 10.0f, 4.5f});
+    const auto node = [&](int i) {
+        const osc::sim::path::Spline& spline = runner.navigator().spline();
+        return spline.nodes()[spline.current() + static_cast<size_t>(i)].position;
+    };
+    std::optional<f32> at;
+    for (int i = 0; i < 1000 && !at; ++i) {
+        runner.set_orientation(osc::sim::euler_to_quat(0.6f, 0.0f, 0.0f));
+        runner.advance_coords();
+        runner.set_motion_velocity({});
+        const f32 far = 84.5f + static_cast<f32>(i) * 0.01f;
+        runner.navigator().spline_generate(runner, {far, 10.0f, 34.5f},
+                                           osc::sim::path::PathType::Normal, false);
+        if (row.step == 0) {
+            if (const auto edge = edge_from(node(0).z, row.meets)) {
+                at = edge->z;
+                drives_at(runner, edge->v);
+            }
+        } else {
+            const osc::sim::Vector3 raw{node(row.step).x - node(row.step - 3).x, 0.0f,
+                                        node(row.step).z - node(row.step - 3).z};
+            at = edge_of(node(row.step).z, lead_a_tick(raw),
+                         lead_a_second({raw.x / 0.1f, 0.0f, raw.z / 0.1f}), row.meets);
+        }
+    }
+    REQUIRE(at);
+    runner.set_orientation({0.0f, 0.0f, 0.0f, 1.0f});
+    runner.advance_coords();
+    still.set_position({node(row.step).x, node(0).y, *at});
+    still.advance_coords();
+    osc::sim::UnitCommand guard;
+    guard.type = osc::sim::CommandType::Guard;
+    guard.target_id = runner.entity_id();
+    still.push_command(guard, true);
+    const auto now = static_cast<i32>(w.sim.tick_count());
+    runner.navigator().set_collision({still.entity_id(), now, still.position(), 1});
+    osc::sim::steer_units(w.sim, {runner.entity_id()});
+    const osc::sim::Navigator::Collision& met = still.navigator().collision();
+    CHECK((met.other == runner.entity_id() && met.tick == now + row.step) == row.meets);
+}
+
+TEST_CASE("With Moho pathing two units closing at a thousandth a tick or less don't meet, their "
+          "speeds a tick squared and summed z, x, y",
+          "[moho_pathing][steering]") {
+    const auto closing = [](f32 speed) {
+        return osc::sim::Vector3{speed * 0.86602540f, 0.0f, speed * -0.5f};
+    };
+    const auto avoids = [&](const osc::sim::Vector3& v) {
+        Meeting m({64.5f, 10.0f, 4.5f}, {64.5f, 10.0f, 5.1f});
+        drives_at(m.a, {});
+        drives_at(m.b, v);
+        return m.avoids();
+    };
+    CHECK(avoids(closing(0.00101f)));
+    CHECK_FALSE(avoids(closing(0.00099f)));
+
+    const auto closes = [](const osc::sim::Vector3& v) {
+        return v.z * v.z + v.x * v.x + v.y * v.y > 1.0e-6f;
+    };
+    const auto closes_a_second = [](const osc::sim::Vector3& v) {
+        const f32 x = v.x * 10.0f;
+        const f32 z = v.z * 10.0f;
+        return z * z + x * x > 1.0e-4f;
+    };
+    for (const bool above : {true, false}) {
+        CAPTURE(above);
+        std::optional<osc::sim::Vector3> v;
+        for (int i = 0; i < 10000 && !v; ++i) {
+            osc::sim::Vector3 at = closing(0.001f);
+            at.x += static_cast<f32>(i) * 1.0e-9f;
+            at.z = -std::sqrt(1.0e-6f - at.x * at.x);
+            for (int k = 0; k < 4; ++k) {
+                at.z = std::nextafter(at.z, -1.0f);
+            }
+            for (int k = 0; k < 8 && !v; ++k) {
+                if (closes(at) == above && closes_a_second(at) != above) {
+                    v = at;
+                }
+                at.z = std::nextafter(at.z, 0.0f);
+            }
+        }
+        REQUIRE(v);
+        CHECK(avoids(*v) == above);
+    }
+}
+
+TEST_CASE("With Moho pathing a meeting reads a push a unit took since its last step",
+          "[moho_pathing][steering]") {
+    const bool pushed = GENERATE(true, false);
+    CAPTURE(pushed);
+    Meeting m({64.5f, 10.0f, 4.5f}, {64.5f, 10.0f, 5.1f});
+    drives_at(m.a, {});
+    drives_at(m.b, {});
+    if (pushed) {
+        m.b.set_motion_velocity({0.05f, 0.0f, -0.03f});
+    }
+    CHECK(m.avoids() == pushed);
+}
+
+TEST_CASE("With Moho pathing a unit let go after a stun or a hold sets off again only if it moves, "
+          "patrols or attacks",
+          "[moho_pathing][steering]") {
+    struct Row {
+        const char* order;
+        bool sets_off;
+    };
+    const bool stun = GENERATE(true, false);
+    const Row row = GENERATE(Row{"move", true}, Row{"patrol", true}, Row{"attack-move", true},
+                             Row{"attack", true}, Row{"a guard's follow", false},
+                             Row{"no order, stepping aside", false});
+    CAPTURE(row.order, stun);
+    const std::string_view kind = row.order;
+    World w(true);
+    const Unit& mark = *w.make("pgen", 90.0f, 30.0f);
+    Unit& tank = *w.make("tank", 20.5f, 30.5f);
+    tank.add_category("DIRECTFIRE");
+    osc::sim::UnitCommand order;
+    order.target_pos = {90.5f, 10.0f, 30.5f};
+    if (kind == "move") {
+        order.type = osc::sim::CommandType::Move;
+    } else if (kind == "patrol") {
+        order.type = osc::sim::CommandType::Patrol;
+    } else if (kind == "attack-move") {
+        order.type = osc::sim::CommandType::AggressiveMove;
+    } else {
+        order.type =
+            kind == "attack" ? osc::sim::CommandType::Attack : osc::sim::CommandType::Guard;
+        order.target_id = mark.entity_id();
+    }
+    if (kind == "no order, stepping aside") {
+        tank.step_aside(order.target_pos, w.sim.sim_context());
+    } else {
+        tank.push_command(order, true);
+    }
+    tick_until([&] { w.sim.tick(); }, "it is under way", 30,
+               [&] { return tank.position().x > 22.0f; });
+    const f32 ahead = tank.navigator().spline().nodes().back().position.x;
+    REQUIRE(ahead > tank.position().x + 2.0f);
+    if (stun) {
+        tank.set_stunned(2.0);
+    } else {
+        tank.set_immobile(true);
+    }
+    for (int t = 0; t < 15; ++t) {
+        w.sim.tick();
+        REQUIRE_FALSE(tank.navigator().has_spline());
+    }
+    REQUIRE(tank.navigator().busy());
+    REQUIRE(tank.navigator().steer_destination());
+    const f32 held_at = tank.position().x;
+    tank.set_immobile(false);
+    tick_until([&] { w.sim.tick(); }, "its steering is let go", 10,
+               [&] { return !tank.navigator().steer_paused(); });
+    CHECK(tank.navigator().has_spline() == row.sets_off);
+    if (row.sets_off) {
+        CHECK(std::abs(tank.navigator().spline().nodes().front().position.x - held_at) < 0.5f);
+    } else {
+        CHECK(tank.position().x == held_at);
+    }
 }

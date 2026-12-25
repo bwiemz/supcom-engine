@@ -65,6 +65,13 @@ Vector3 minus(const Vector3& a, const Vector3& b) {
 f32 dot(const Vector3& a, const Vector3& b) {
     return a.y * b.y + a.z * b.z + a.x * b.x;
 }
+/// The same, in the order IsCollisionApproachThreat sums.
+f32 dot_zxy(const Vector3& a, const Vector3& b) {
+    return a.z * b.z + a.x * b.x + a.y * b.y;
+}
+f32 length(const Vector3& v) {
+    return std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+}
 f32 distance_sq(const Vector3& a, const Vector3& b) {
     const Vector3 d = minus(a, b);
     return d.z * d.z + d.y * d.y + d.x * d.x;
@@ -77,6 +84,14 @@ Vector3 normalized_or_zero(const Vector3& v) {
     }
     const f32 inverse = 1.0f / length;
     return {v.x * inverse, inverse * v.y, inverse * v.z};
+}
+
+/// Moho's Unit::GetVelocity: off the air layer CUnitMotion's mVelocity, which the grid's drive
+/// doesn't keep.
+const Vector3& motor_velocity(const Unit& u) {
+    const Navigator& nav = u.navigator();
+    const bool grid_drive = nav.is_moving() && !nav.moho_active();
+    return u.on_air_layer() || grid_drive ? u.tick_velocity() : u.motion_velocity();
 }
 
 /// Its facing, flattened (heading 0 is +z, pi/2 is +x).
@@ -219,11 +234,11 @@ struct UnitObb2D {
 };
 
 /// Moho's braking lead (sub_596930's helper): how far ahead of it a unit
-/// going `v` a second would stop.
+/// going `v` a tick would stop.
 f32 braking_lead(const Vector3& v, const UnitObb2D& o, bool ignore_braking) {
     if (ignore_braking || !(o.max_accel > 0.0f)) return 0.0f;
-    const f32 speed_sq = v.x * v.x + v.y * v.y + v.z * v.z;
-    return speed_sq / o.two_accel;
+    const f32 speed = length(v) * 10.0f;
+    return speed * speed / o.two_accel;
 }
 
 /// A unit's box in plan view, led by its braking distance: Moho's
@@ -299,6 +314,7 @@ struct SplineView {
     bool empty() const { return count == 0; }
     size_t size() const { return count; }
     const Vector3& at(size_t i) const { return data[i].position; }
+    static const Vector3& velocity(const Unit& u) { return motor_velocity(u); }
 };
 
 struct VecPathView {
@@ -307,6 +323,7 @@ struct VecPathView {
     bool empty() const { return !vec || vec->empty(); }
     size_t size() const { return vec ? vec->size() : 0; }
     const Vector3& at(size_t i) const { return (*vec)[i]; }
+    static const Vector3& velocity(const Unit& u) { return u.tick_velocity(); }
 };
 
 /// Where the unit expects to be each of the next ticks.
@@ -348,8 +365,8 @@ bool predict_collision_readonly(const Unit& rec, const UnitObb2D& rec_obb, const
     // three back, read as one tick's (retail 0x0059E2D0 subtracts the nodes and
     // UnitsWillCollide scales by 10): three times its speed, so its braking lead is nine
     // times its own. The grid drive's sampled path keeps its true speed.
-    const f32 rec_per = rec_obb.per;
-    const f32 other_per = other_obb.per;
+    const f32 rec_per = rec_obb.per / kTick;
+    const f32 other_per = other_obb.per / kTick;
     const int rec_size = static_cast<int>(rec_path.size());
     const int other_size = static_cast<int>(other_path.size());
     for (int step = 0;; step += kStep) {
@@ -359,7 +376,7 @@ bool predict_collision_readonly(const Unit& rec, const UnitObb2D& rec_obb, const
             const Vector3& p = rec_path.at(static_cast<size_t>(step));
             rec_vel = step > 0 ? Vector3{(p.x - rec_at.x) / rec_per, (p.y - rec_at.y) / rec_per,
                                          (p.z - rec_at.z) / rec_per}
-                               : rec.velocity();
+                               : rec_path.velocity(rec);
             rec_at = p;
         }
         if (other_size > 0) {
@@ -368,7 +385,7 @@ bool predict_collision_readonly(const Unit& rec, const UnitObb2D& rec_obb, const
             other_vel =
                 step > 0 ? Vector3{(p.x - other_at.x) / other_per, (p.y - other_at.y) / other_per,
                                    (p.z - other_at.z) / other_per}
-                         : other.velocity();
+                         : other_path.velocity(other);
             other_at = p;
         }
         const bool has_col = static_cast<bool>(rec_col.other);
@@ -685,7 +702,7 @@ struct OwnerRankCtx {
             (u.footprint().flags & blueprints::kFootprintIgnoreStructures) != 0,
             can_fly(u) && !u.is_air_unit(),
             static_cast<bool>(awaited_transport(u)),
-            moving(u),
+            u.runs_move_task(),
             footprint(u),
             u.position().x,
             u.position().z,
@@ -721,7 +738,7 @@ inline bool outranks_entry(const SteerEntry& a, const OwnerRankCtx& b) {
     if (awaited_transport(au) && !b.has_awaited) return true;
     if (guarded(au) == b.entity_id) return false;
     if (b.guarded_id == a.entity_id) return true;
-    const bool a_moving = moving(au);
+    const bool a_moving = au.runs_move_task();
     if (a_moving != b.is_moving) return !a_moving;
     if (a.footprint != b.fp_size) return a.footprint > b.fp_size;
     // more_in_line(b, a): a1 = b (owner), a2 = a (candidate) — exact sqrt-free fast path
@@ -1454,8 +1471,8 @@ void resolve_moho(SimState& sim, Unit& owner) {
     auto& other = static_cast<Unit&>(*oe);
     const Vector3 owner_live = owner.position();
     const Vector3 other_live = other.position();
-    const Vector3 owner_vel = owner.velocity();
-    const Vector3 other_vel = other.velocity();
+    const Vector3 owner_vel = motor_velocity(owner);
+    const Vector3 other_vel = motor_velocity(other);
     const auto set = [&](u8 type, Vector3 avoid) {
         col.type = type;
         nav.set_collision(col);
@@ -1469,12 +1486,11 @@ void resolve_moho(SimState& sim, Unit& owner) {
     const Vector3 owner_at = probe_at(owner);
     const Vector3 other_at = probe_at(other);
     steer_log(sim, owner, "resolve");
-    // Velocities a tick apart in Moho's units: 1e-6 a tick squared is 1e-4 a second.
     const Vector3 dv = minus(other_vel, owner_vel);
     const bool threat = dot(other_vel, other_vel) > 0 &&
                         will_collide(owner, owner_at, owner_vel, other, other_at, other_vel,
                                      same_formation_layer(owner, other)) &&
-                        dot(dv, dv) > 1e-4f && dot(minus(other_live, owner_live), dv) < 0;
+                        dot_zxy(dv, dv) > 1e-6f && dot_zxy(minus(other_live, owner_live), dv) < 0;
     if (!threat) {
         set(0, owner.position());
         return;
@@ -1722,6 +1738,25 @@ void steer_stop_impl(SimState& sim, Unit& u, PreSteerSlot* pre = nullptr,
     u.stop_motion(nav.through_target());
 }
 
+/// Moho's Moving, Patrolling or Attacking, the last two set by the patrol task and the attack
+/// task (an OverCharge's too) for as long as they live, whatever task runs above them.
+bool sets_off_let_go(const Unit& u) {
+    if (u.runs_move_task()) {
+        return true;
+    }
+    if (u.command_queue().empty()) {
+        return false;
+    }
+    const UnitCommand& head = u.command_queue().front();
+    switch (head.type) {
+    case CommandType::Patrol:
+    case CommandType::AggressiveMove:
+    case CommandType::Attack:
+    case CommandType::Overcharge: return head.begun || head.from_patrol;
+    default: return head.from_patrol;
+    }
+}
+
 /// ProcessSplineMovement's mPausedForStateTransition: held still, the steering stops and
 /// does nothing more till let go. True while paused.
 bool pause_steering(SimState& sim, Unit& u, path::PathType type, const SteerGrid* grid = nullptr) {
@@ -1737,7 +1772,7 @@ bool pause_steering(SimState& sim, Unit& u, path::PathType type, const SteerGrid
     if (held) {
         return true;
     }
-    if (const Vector3* dest = nav.steer_destination()) {
+    if (const Vector3* dest = nav.steer_destination(); dest && sets_off_let_go(u)) {
         nav.spline_generate(u, *dest, type, false);
         check_moho(sim, u, nullptr, grid);
     }
@@ -1866,8 +1901,8 @@ void resolve(SimState& sim, Unit& owner, i32 now, PathCache& cache) {
     const V2 rel_vel{owner_vel.x - other_vel.x, owner_vel.z - other_vel.z};
     const bool closing =
         !zero(other_vel) && !zero(rel_vel) &&
-        will_collide(owner, owner.position(), owner.velocity(), other, other.position(),
-                     other.velocity(), same_formation_layer(owner, other)) &&
+        will_collide(owner, owner.position(), owner.tick_velocity(), other, other.position(),
+                     other.tick_velocity(), same_formation_layer(owner, other)) &&
         dot({owner_at.x - other_at.x, owner_at.z - other_at.z}, rel_vel) < 0;
     if (!closing) {
         nav.set_next_check(now);
@@ -2010,7 +2045,10 @@ bool outranks(const Unit& a, const Unit& b) {
     }
     if (guarded(a) == b.entity_id()) return false;
     if (guarded(b) == a.entity_id()) return true;
-    if (moving(a) != moving(b)) return !moving(a);
+    const bool a_moving = a.runs_move_task();
+    if (a_moving != b.runs_move_task()) {
+        return !a_moving;
+    }
     if (footprint(a) != footprint(b)) return footprint(a) > footprint(b);
     if (const Unit* line = more_in_line(b, a)) return line == &a;
     return a.entity_id() < b.entity_id();
