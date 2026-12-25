@@ -6,6 +6,7 @@
 
 
 #include <ctype.h>
+#include <limits.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -680,6 +681,42 @@ static const char *scanformat (lua_State *L, const char *strfrmt,
 }
 
 
+/* as Moho's runtime converts: an int by __ftol2_sse (0x80000000 for a NaN or
+** a number out of range), an unsigned as the low half of __ftol2's int64 */
+static int formatint (lua_State *L, int arg) {
+  lua_Number n = luaL_checknumber(L, arg);
+  if (n > -2147483649.0 && n < 2147483648.0) {
+    return (int)n;
+  }
+  return INT_MIN;
+}
+
+
+static unsigned int formatuint (lua_State *L, int arg) {
+  lua_Number n = luaL_checknumber(L, arg);
+  if (n >= -9223372036854775808.0 && n < 9223372036854775808.0) {
+    return (unsigned int)(long long)n;
+  }
+  return 0;
+}
+
+
+static void formatnan (char *buff, const char *form) {
+  const char *p = form + 1;
+  int left = 0;
+  int width = 0;
+  for (; *p != '\0' && strchr("-+ #0", *p); p++) {
+    if (*p == '-') {
+      left = 1;
+    }
+  }
+  for (; isdigit(uchar(*p)); p++) {
+    width = 10 * width + (*p - '0');
+  }
+  sprintf(buff, left ? "%-*s" : "%*s", width, "nan");
+}
+
+
 static int str_format (lua_State *L) {
   int arg = 1;
   size_t sfl;
@@ -702,16 +739,22 @@ static int str_format (lua_State *L) {
       strfrmt = scanformat(L, strfrmt, form, &hasprecision);
       switch (*strfrmt++) {
         case 'c':  case 'd':  case 'i': {
-          sprintf(buff, form, luaL_checkint(L, arg));
+          sprintf(buff, form, formatint(L, arg));
           break;
         }
         case 'o':  case 'u':  case 'x':  case 'X': {
-          sprintf(buff, form, (unsigned int)(luaL_checknumber(L, arg)));
+          sprintf(buff, form, formatuint(L, arg));
           break;
         }
         case 'e':  case 'E': case 'f':
         case 'g': case 'G': {
-          sprintf(buff, form, luaL_checknumber(L, arg));
+          lua_Number n = luaL_checknumber(L, arg);
+          if (n != n) {
+            formatnan(buff, form);
+          }
+          else {
+            sprintf(buff, form, n);
+          }
           break;
         }
         case 'q': {

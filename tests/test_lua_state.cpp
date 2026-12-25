@@ -16,6 +16,7 @@
 #include "vfs/virtual_file_system.hpp"
 #include "support/memory_mount.hpp"
 
+#include <cmath>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -1354,4 +1355,78 @@ TEST_CASE("Lua retains EXTRA_STACK margin after caught errors", "[lua][security]
         assert(sum(100) == 5050)
     )")
                 .ok());
+}
+
+TEST_CASE("Every NaN makes the same string", "[lua]") {
+    LuaState state;
+    lua_State* L = state.raw();
+    lua_pushnumber(L, std::copysign(std::nan("0x1234"), 1.0));
+    lua_setglobal(L, "plus");
+    lua_pushnumber(L, std::copysign(std::nan("0x1234"), -1.0));
+    lua_setglobal(L, "minus");
+    const auto result = state.do_string(R"(
+        local zero = 0
+        local nans = {zero / zero, -(zero / zero), plus, minus}
+        local formats = {'%s', '%e', '%E', '%f', '%g', '%G', '%.3f', '%+08.2f', '%6.1f', '%-6g'}
+        local lines = {}
+        for i = 1, table.getn(nans) do
+            local n = nans[i]
+            local out = {tostring(n), n .. ''}
+            for f = 1, table.getn(formats) do
+                table.insert(out, '[' .. string.format(formats[f], n) .. ']')
+            end
+            lines[i] = table.concat(out, ' ')
+        end
+        first, second, third, fourth = lines[1], lines[2], lines[3], lines[4]
+
+        local one = 1
+        others = table.concat({tostring(one / zero), tostring(-one / zero),
+                               string.format('%f %G %+.2f', one / zero, -one / zero, one / zero),
+                               tostring(one / 4), tostring(-zero),
+                               string.format('%5.1f', 2.5)}, ' ')
+    )");
+    REQUIRE(result.ok());
+
+    const std::string expected = "nan nan [nan] [nan] [nan] [nan] [nan] [nan] [nan] [     nan] "
+                                 "[   nan] [nan   ]";
+    const auto line = [L](const char* name) {
+        lua_getglobal(L, name);
+        std::string out(lua_tostring(L, -1), lua_strlen(L, -1));
+        lua_pop(L, 1);
+        return out;
+    };
+    for (const char* name : {"first", "second", "third", "fourth"}) {
+        CHECK(line(name) == expected);
+    }
+    CHECK(global_string(L, "others") == "inf -inf inf -INF +inf 0.25 -0   2.5");
+}
+
+TEST_CASE("string.format makes integers of any number as the original's runtime does", "[lua]") {
+    LuaState state;
+    lua_State* L = state.raw();
+    REQUIRE(state
+                .do_string(R"(
+        local zero = 0
+        local nan, inf = zero / zero, 1 / zero
+        local signed = {nan, -nan, inf, -inf, 2147483648, -2147483649, -2147483648, 2147483520, -3.75}
+        local unsigned = {nan, -nan, inf, -inf, -1, -3.75, 4294967808, 9223372036854775808,
+                          -9223372036854775808, 255}
+        local out = {}
+        for i = 1, table.getn(signed) do
+            table.insert(out, string.format('%d', signed[i]))
+        end
+        ints = table.concat(out, ' ')
+        out = {}
+        for i = 1, table.getn(unsigned) do
+            table.insert(out, string.format('%x', unsigned[i]))
+        end
+        hex = table.concat(out, ' ')
+        mixed = string.format('[%c%c] %i %u %o %X', nan, 65, inf, -1, -1, 255)
+    )")
+                .ok());
+    CHECK(global_string(L, "ints") ==
+          "-2147483648 -2147483648 -2147483648 -2147483648 -2147483648 -2147483648 -2147483648 "
+          "2147483520 -3");
+    CHECK(global_string(L, "hex") == "0 0 0 0 ffffffff fffffffd 200 0 0 ff");
+    CHECK(global_string(L, "mixed") == "[A] -2147483648 4294967295 37777777777 FF");
 }
