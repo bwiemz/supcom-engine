@@ -8,6 +8,9 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "blueprints/footprint.hpp"
+#include "lua/lua_state.hpp"
+#include "lua/moho_bindings.hpp"
+#include "lua/sim_bindings.hpp"
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
 #include "sim/manipulator.hpp"
@@ -178,6 +181,12 @@ Unit* submarine(SimState& sim, f32 x, f32 z, osc::u8 layers) {
     u->set_position({x, 3.5f, z});
     u->place_now();
     return u;
+}
+
+int projectiles(const SimState& sim) {
+    int n = 0;
+    sim.entity_registry().for_each([&](const osc::sim::Entity& e) { n += e.is_projectile(); });
+    return n;
 }
 
 // Layer caps, as layer_to_bit's: Land | Water | Seabed, and Air.
@@ -687,4 +696,113 @@ TEST_CASE("A sub under water ordered to attack what its weapons can't hit surfac
             }
         }
     }
+}
+
+TEST_CASE("An attack order's target marked DoNotTarget is taken, kept and fired at",
+          "[attack-reach][do-not-target]") {
+    for (const bool marked : {true, false}) {
+        CAPTURE(marked);
+        LuaGuard g;
+        SimState sim(g.L, nullptr);
+        land(sim);
+        sim.con_vars().weapon_terrain_blockage_test = false;
+        Unit* u = attacker(sim, 20.0f, 64.0f, {{10.0f, kSurface}});
+        Unit* target = foe(sim, 25.0f, 64.0f);
+        target->set_do_not_target(marked);
+        attack(*u, *target);
+        tick_until([&] { tick(sim, *u); }, "its gun takes the target", 5,
+                   [&] { return u->weapons()[0]->target_entity_id == target->entity_id(); });
+        REQUIRE(projectiles(sim) == 0);
+        u->weapons()[0]->fire_clock = 0;
+        tick_until([&] { sim.tick(); }, "its gun fires", 3, [&] { return projectiles(sim) > 0; });
+        CHECK(u->weapons()[0]->target_entity_id == target->entity_id());
+    }
+}
+
+TEST_CASE("A search for a target passes over a unit marked DoNotTarget, and a weapon that doesn't "
+          "search again keeps one marked since it took it",
+          "[attack-reach][do-not-target]") {
+    for (const bool marked : {true, false}) {
+        for (const bool recheck : {true, false}) {
+            CAPTURE(marked, recheck);
+            LuaGuard g;
+            SimState sim(g.L, nullptr);
+            land(sim);
+            sim.con_vars().weapon_terrain_blockage_test = false;
+            Unit* u = attacker(sim, 20.0f, 64.0f, {{10.0f, kSurface}});
+            Weapon& gun = *u->weapons()[0];
+            gun.target_check_period = 1;
+            gun.always_recheck_target = recheck;
+            Unit* near = foe(sim, 23.0f, 64.0f);
+            Unit* far = foe(sim, 28.0f, 64.0f);
+            near->set_do_not_target(marked);
+            const Unit* taken = marked ? far : near;
+            tick_until([&] { tick(sim, *u); }, "its gun takes an enemy", 5,
+                       [&] { return gun.has_target(); });
+            REQUIRE(gun.target_entity_id == taken->entity_id());
+            far->set_do_not_target(true);
+            near->set_do_not_target(true);
+            for (int t = 0; t < 5; ++t) {
+                tick(sim, *u);
+            }
+            CHECK((gun.target_entity_id == taken->entity_id()) == !recheck);
+        }
+    }
+}
+
+TEST_CASE("A weapon refuses a dying unit, marked DoNotTarget or not",
+          "[attack-reach][do-not-target]") {
+    for (const bool marked : {true, false}) {
+        CAPTURE(marked);
+        LuaGuard g;
+        SimState sim(g.L, nullptr);
+        land(sim);
+        const Unit* u = attacker(sim, 20.0f, 64.0f, {{10.0f, kSurface}});
+        const Weapon& gun = *u->weapons()[0];
+        Unit* target = foe(sim, 25.0f, 64.0f);
+        target->set_do_not_target(marked);
+        CHECK(gun.can_pick(*u, *target, &sim));
+        CHECK(gun.can_target(*u, *target, &sim));
+        target->begin_dying();
+        target->set_do_not_target(marked);
+        CHECK_FALSE(gun.can_pick(*u, *target, &sim));
+        CHECK_FALSE(gun.can_target(*u, *target, &sim));
+    }
+}
+
+TEST_CASE("IsUnitState reports the DoNotTarget SetDoNotTarget sets, not a unit's death",
+          "[attack-reach][do-not-target]") {
+    osc::lua::LuaState lua;
+    SimState sim(lua.raw(), nullptr);
+    osc::lua::register_moho_bindings(lua, sim);
+    osc::lua::register_sim_bindings(lua, sim);
+    land(sim);
+    lua_State* L = lua.raw();
+    Unit* unit = foe(sim, 25.0f, 64.0f);
+    lua_newtable(L);
+    lua_pushstring(L, "_c_object");
+    lua_pushlightuserdata(L, unit);
+    lua_rawset(L, -3);
+    lua_setglobal(L, "u");
+    const auto state = [&] {
+        REQUIRE(lua.do_string("state = moho.unit_methods.IsUnitState(u, 'DoNotTarget')").ok());
+        lua_getglobal(L, "state");
+        const bool on = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+        return on;
+    };
+    const auto mark = [&](const char* on) {
+        REQUIRE(lua.do_string(std::string("moho.unit_methods.SetDoNotTarget(u, ") + on + ")").ok());
+    };
+    CHECK_FALSE(state());
+    mark("true");
+    CHECK(state());
+    CHECK(unit->do_not_target());
+    mark("false");
+    CHECK_FALSE(state());
+    CHECK_FALSE(unit->do_not_target());
+    unit->begin_dying();
+    CHECK_FALSE(state());
+    mark("true");
+    CHECK(state());
 }

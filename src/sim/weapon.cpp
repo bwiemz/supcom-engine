@@ -867,9 +867,13 @@ void Weapon::fire_scripted(Unit& owner, EntityRegistry& registry, lua_State* L,
 bool Weapon::can_pick(const Unit& owner, const Entity& target, const SimState* sim) const {
     // A weapon shoots units, or, with TargetType RULEWTT_Projectile, the
     // other side's projectiles (M206b).
-    if (target.destroyed() || target.entity_id() == owner.entity_id()) return false;
+    if (is_gone(target) || target.entity_id() == owner.entity_id()) {
+        return false;
+    }
     if (targets_projectiles ? !target.is_projectile() : !target.is_unit()) return false;
-    if (target.do_not_target() || target.army() < 0) return false;
+    if (target.army() < 0) {
+        return false;
+    }
     if (sim ? !sim->is_enemy(owner.army(), target.army()) : target.army() == owner.army())
         return false;
     if (target.is_unit() && !is_weapon_targetable(owner, target, sim)) {
@@ -1787,8 +1791,7 @@ bool Weapon::try_fire(Unit& owner, EntityRegistry& registry, lua_State* L, const
     // At a unit, or at its ground target.
     auto* target = target_entity_id ? registry.find(target_entity_id) : nullptr;
     if (target_entity_id &&
-        (!target || target->destroyed() || target->do_not_target() ||
-         !is_weapon_targetable(owner, *target, sim) ||
+        (!target || is_gone(*target) || !is_weapon_targetable(owner, *target, sim) ||
          (fire_target_layer_caps != 0xFF && target->is_unit() &&
           !(static_cast<Unit*>(target)->layer_bit() & fire_target_layer_caps)))) {
         target_entity_id = EntityId();
