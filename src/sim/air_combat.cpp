@@ -367,19 +367,23 @@ std::optional<Vector3> calc_bomb_drop(const Vector3& v, const Vector3& p, const 
                    t.z - v.z * time};
 }
 
-bool bomb_release_ok(const Vector3& position, f32 heading, const Vector3& release,
+bool bomb_release_ok(const Vector3& position, const Vector3& forward, const Vector3& release,
                      const Vector3& target, f32 threshold) {
     const f32 rx = release.x - position.x;
     const f32 rz = release.z - position.z;
     const f32 dist = std::sqrt(rx * rx + rz * rz);
-    if (dist > threshold) return false;        // not at the release point yet
-    if (2.0f * dist <= threshold) return true; // right on it
-    const f32 fx = osc::dmath::sin(heading);
-    const f32 fz = osc::dmath::cos(heading);
-    if (rx * fx + rz * fz > 0.0f) return false; // the point is still ahead
-    const f32 tx = target.x - position.x;
-    const f32 tz = target.z - position.z;
-    return tx * fx + tz * fz >= 0.866f; // and the target still before the nose
+    if (dist >= threshold * 2.0f) {
+        return false;
+    }
+    if (dist < threshold) {
+        return true;
+    }
+    if (rz * forward.z + rx * forward.x > 0.0f) {
+        return false;
+    }
+    const f32 target_dot =
+        (target.z - position.z) * forward.z + (target.x - position.x) * forward.x;
+    return target_dot >= 0.866f;
 }
 
 Vector3 predict_ahead(const Entity& target, f32 seconds) {

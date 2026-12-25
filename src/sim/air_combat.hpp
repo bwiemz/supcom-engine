@@ -72,12 +72,9 @@ AirRunWant air_run_want(AirCombatMode mode, const AirCombatRules& rules, const A
 std::optional<Vector3> calc_bomb_drop(const Vector3& velocity, const Vector3& position,
                                       const Vector3& target, f32 gravity);
 
-/// Moho's bomb release gate (UnitWeapon::CanFire, winged): at the release
-/// point, within `threshold` (BombDropThreshold); half that out, only with
-/// the point behind or abeam and the target still ahead. faf-re's text has
-/// the two outer answers swapped, which drops long before the point; this is
-/// the reading under which the bombs land on the target (the design's §3.3).
-bool bomb_release_ok(const Vector3& position, f32 heading, const Vector3& release,
+/// UnitWeapon::CanFire's bomb release: nearer `release` than `threshold`, or than twice it with
+/// `release` not ahead and `target` 0.866 ahead along `forward` (QuatForwardAxis, unnormalized).
+bool bomb_release_ok(const Vector3& position, const Vector3& forward, const Vector3& release,
                      const Vector3& target, f32 threshold);
 
 /// Unit::PredictAheadBomb: where `target` will be in `seconds`, its velocity turned

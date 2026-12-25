@@ -1509,10 +1509,40 @@ TEST_CASE("A bomb leaves by where PredictAheadBomb puts a mobile target, by an i
     osc::sim::Weapon bomb;
     bomb.need_compute_bomb_drop = true;
     bomb.target_entity_id = target.entity_id();
-    bomb.bomb_drop_threshold = 2.0f * dist;
+    bomb.bomb_drop_threshold = std::nextafter(dist, 2.0f * dist);
     CHECK(bomb.bomb_ready(a, target.position(), w.sim.entity_registry()));
-    bomb.bomb_drop_threshold = std::nextafter(2.0f * dist, 0.0f);
+    bomb.bomb_drop_threshold = dist;
     CHECK_FALSE(bomb.bomb_ready(a, target.position(), w.sim.entity_registry()));
+}
+
+TEST_CASE("A bomber's release reads its nose as the tick began, whatever its own step has turned "
+          "it to",
+          "[air_circling]") {
+    const bool east = GENERATE(true, false);
+    INFO((east ? "faced east" : "faced west"));
+    World w;
+    w.foe();
+    Unit& a = runner(w, 0.0f);
+    const auto facing = [](bool to_east) {
+        return osc::sim::euler_to_quat(to_east ? kPi / 2.0f : -kPi / 2.0f, 0.0f, 0.0f);
+    };
+    osc::test::move_a_tick(a, {28.9f, 20.0f, 60.0f}, {30.0f, 20.0f, 60.0f}, facing(east));
+    a.set_flight_orientation(facing(!east));
+    a.set_velocity({11.0f, 0.0f, 0.0f});
+    a.set_unit_state("MakingAttackRun", true);
+    Unit& wall = *w.make("wall", 40.0f, 60.0f, 2);
+    osc::test::move_a_tick(wall, {40.0f, 10.0f, 60.0f}, {40.0f, 10.0f, 60.0f},
+                           osc::sim::Quaternion{});
+    const auto release = osc::sim::calc_bomb_drop(a.velocity(), a.position(), wall.target_point(-1),
+                                                  osc::sim::Projectile::GRAVITY);
+    REQUIRE(release);
+    const f32 behind = a.position().x - release->x;
+    REQUIRE(behind > 1.0f);
+    osc::sim::Weapon bomb;
+    bomb.need_compute_bomb_drop = true;
+    bomb.target_entity_id = wall.entity_id();
+    bomb.bomb_drop_threshold = behind * 0.75f;
+    CHECK(bomb.bomb_ready(a, wall.position(), w.sim.entity_registry()) == east);
 }
 
 TEST_CASE("PredictAheadBomb takes a ground unit's velocity from its motion as it stands, a push "

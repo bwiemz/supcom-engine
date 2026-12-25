@@ -82,18 +82,22 @@ TEST_CASE("calc_bomb_drop: the point a bomb with the aircraft's velocity leaves 
                                          {40.0f, 18.0f, 0.0f}, 4.9f));
 }
 
-TEST_CASE("bomb_release_ok: only at the release point", "[air_combat]") {
-    const Vector3 pos{0.0f, 18.0f, 0.0f}; // nose north
+TEST_CASE("bomb_release_ok: CanFire's windows, BombDropThreshold and twice it", "[air_combat]") {
+    const Vector3 pos{0.0f, 18.0f, 0.0f};
+    const Vector3 north{0.0f, 0.0f, 1.0f};
     const Vector3 target{0.0f, 0.0f, 27.0f};
-    // Beyond the threshold: not yet.
-    CHECK_FALSE(osc::sim::bomb_release_ok(pos, 0.0f, {0.0f, 0.0f, 3.1f}, target, 3.0f));
-    // Within half of it: drop.
-    CHECK(osc::sim::bomb_release_ok(pos, 0.0f, {0.0f, 0.0f, 1.4f}, target, 3.0f));
-    // Between: the point must be behind or abeam, and the target ahead.
-    CHECK(osc::sim::bomb_release_ok(pos, 0.0f, {0.0f, 0.0f, -2.0f}, target, 3.0f));
-    CHECK_FALSE(osc::sim::bomb_release_ok(pos, 0.0f, {0.0f, 0.0f, 2.0f}, target, 3.0f));
-    CHECK_FALSE(
-        osc::sim::bomb_release_ok(pos, 0.0f, {0.0f, 0.0f, -2.0f}, {0.0f, 0.0f, 0.5f}, 3.0f));
+    const auto ok = [&](f32 release_z, const Vector3& at, const Vector3& forward) {
+        return osc::sim::bomb_release_ok(pos, forward, {0.0f, 0.0f, release_z}, at, 3.0f);
+    };
+    CHECK(ok(2.9f, target, north));
+    CHECK_FALSE(ok(3.0f, target, north));
+    CHECK(ok(-3.0f, target, north));
+    CHECK(ok(-5.9f, target, north));
+    CHECK_FALSE(ok(-6.0f, target, north));
+    CHECK(ok(-4.0f, {0.0f, 0.0f, 0.866f}, north));
+    CHECK_FALSE(ok(-4.0f, {0.0f, 0.0f, 0.8f}, north));
+    CHECK(ok(-4.0f, {0.0f, 0.0f, 1.0f}, north));
+    CHECK_FALSE(ok(-4.0f, {0.0f, 0.0f, 1.0f}, {0.0f, 0.6f, 0.8f}));
 }
 
 TEST_CASE(

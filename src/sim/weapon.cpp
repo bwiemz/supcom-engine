@@ -509,8 +509,8 @@ bool Weapon::bomb_ready(const Unit& owner, const Vector3& at,
     }
     const std::optional<Vector3> release =
         calc_bomb_drop(owner.velocity(), owner.position(), aim, kGravity);
-    return release &&
-           bomb_release_ok(owner.position(), owner.heading(), *release, aim, bomb_drop_threshold);
+    return release && bomb_release_ok(owner.position(), forward_moho(owner.orientation()), *release,
+                                      aim, bomb_drop_threshold);
 }
 
 bool Weapon::call_script(lua_State* L, const char* method, const char* arg) const {
