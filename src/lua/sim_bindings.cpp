@@ -4186,17 +4186,15 @@ static void push_quaternion(lua_State* L, f32 x, f32 y, f32 z, f32 w) {
 /// EulerToQuaternion(roll, pitch, yaw), as Moho converts (faf-re
 /// MathReflection.cpp, func_EulerToQuaternion).
 static int l_EulerToQuaternion(lua_State* L) {
-    const f32 roll = static_cast<f32>(lua_tonumber(L, 1));
-    const f32 pitch = static_cast<f32>(lua_tonumber(L, 2));
-    const f32 yaw = static_cast<f32>(lua_tonumber(L, 3));
-    const f32 cr = osc::dmath::cos(roll * 0.5f), sr = osc::dmath::sin(roll * 0.5f);
-    const f32 cp = osc::dmath::cos(pitch * 0.5f), sp = osc::dmath::sin(pitch * 0.5f);
-    const f32 cy = osc::dmath::cos(yaw * 0.5f), sy = osc::dmath::sin(yaw * 0.5f);
-    push_quaternion(L,
-                    cy * cp * sr - sy * sp * cr,  // x
-                    sp * cy * cr + sy * cp * sr,  // y
-                    sy * cp * cr - sp * cy * sr,  // z
-                    cy * cp * cr + sy * sp * sr); // w
+    const f32 roll = static_cast<f32>(lua_tonumber(L, 1)) * 0.5f;
+    const f32 pitch = static_cast<f32>(lua_tonumber(L, 2)) * 0.5f;
+    const f32 yaw = static_cast<f32>(lua_tonumber(L, 3)) * 0.5f;
+    const sim::Quaternion about_y{0.0f, osc::dmath::sin(yaw), 0.0f, osc::dmath::cos(yaw)};
+    const sim::Quaternion about_x{osc::dmath::sin(pitch), 0.0f, 0.0f, osc::dmath::cos(pitch)};
+    const sim::Quaternion about_z{0.0f, 0.0f, osc::dmath::sin(roll), osc::dmath::cos(roll)};
+    const sim::Quaternion q =
+        sim::quat_multiply_moho(sim::quat_multiply_moho(about_y, about_x), about_z);
+    push_quaternion(L, q.x, q.y, q.z, q.w);
     return 1;
 }
 
