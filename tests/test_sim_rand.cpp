@@ -265,6 +265,26 @@ TEST_CASE("With Moho's random stream sim scripts' Random draws as Moho's does", 
           static_cast<double>(1 + ((osc::u64{100} * reseeded()) >> 32)));
 }
 
+TEST_CASE("The sim's GetGameTimeSeconds is the tick as a float times a float's 0.1",
+          "[lua][time]") {
+    SimLua s(1);
+    s.sim.set_victory_condition("sandbox");
+    struct Row {
+        osc::u32 tick;
+        osc::u32 seconds;
+    };
+    for (const Row& row :
+         {Row{0, 0x00000000u}, Row{1, 0x3DCCCCCDu}, Row{9, 0x3F666667u}, Row{10, 0x3F800000u},
+          Row{13, 0x3FA66667u}, Row{25, 0x40200000u}, Row{26, 0x40266667u}}) {
+        CAPTURE(row.tick);
+        while (s.sim.tick_count() < row.tick) {
+            s.sim.tick();
+        }
+        const auto seconds = static_cast<float>(s.number("return GetGameTimeSeconds()"));
+        CHECK(std::bit_cast<osc::u32>(seconds) == row.seconds);
+    }
+}
+
 TEST_CASE("Moho's random stream is in the sync checksum's rng part", "[simrand][checksum]") {
     SimLua a(3);
     SimLua b(3);

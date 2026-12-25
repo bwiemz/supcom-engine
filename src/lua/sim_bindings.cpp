@@ -1119,7 +1119,7 @@ static int l_KillThread(lua_State* L) {
 
 static int l_GetGameTimeSeconds(lua_State* L) {
     auto* sim = get_sim(L);
-    lua_pushnumber(L, sim ? sim->game_time() : 0);
+    lua_pushnumber(L, sim ? static_cast<f32>(sim->tick_count()) * 0.1f : 0.0f);
     return 1;
 }
 
