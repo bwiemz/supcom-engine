@@ -534,10 +534,15 @@ void SimState::detach_all_units(Unit& transport, bool destroy_some) {
             cargo.push_back(id);
         }
     }
-    std::vector<EntityId> set_down;
+    std::sort(cargo.begin(), cargo.end()); // Moho's entity sets are in id order
     for (const EntityId id : cargo) {
-        auto& unit = static_cast<Unit&>(*entity_registry_.find(id));
-        if (destroy_some && sim_random_.range(0.0f, 1.0f) < 0.99f) {
+        const bool taken = destroy_some && sim_random_.range(0.0f, 1.0f) < 0.99f;
+        Entity* e = entity_registry_.find(id);
+        if (!e || e->destroyed() || static_cast<Unit*>(e)->is_dying()) {
+            continue;
+        }
+        auto& unit = static_cast<Unit&>(*e);
+        if (taken) {
             if (script_says(L_, unit, "CheckCanBeKilled")) {
                 if (L_ && unit.lua_table_ref() >= 0) {
                     const int top = lua_gettop(L_);
@@ -591,11 +596,8 @@ void SimState::detach_all_units(Unit& transport, bool destroy_some) {
                 continue;
             }
         }
-        set_down.push_back(id);
-    }
-    for (const EntityId id : set_down) {
-        if (Entity* e = entity_registry_.find(id); e && !e->destroyed()) {
-            transport_detach_unit(transport, static_cast<Unit&>(*e), terrain_.get());
+        if (!unit.destroyed()) {
+            transport_detach_unit(transport, unit, terrain_.get());
         }
     }
     const std::vector<EntityId> stored = transport.stored_ids();
@@ -614,6 +616,20 @@ void SimState::detach_all_units(Unit& transport, bool destroy_some) {
         if (!unit.destroyed()) {
             entity_registry_.destroy(unit);
         }
+    }
+}
+
+void SimState::destroy_cargo(Unit& transport) {
+    detach_all_units(transport, true);
+    std::vector<EntityId> dead;
+    for (const EntityId id : transport.cargo_ids()) {
+        const Entity* e = entity_registry_.find(id);
+        if (e && e->is_unit() && static_cast<const Unit*>(e)->is_dying()) {
+            dead.push_back(id);
+        }
+    }
+    if (!dead.empty()) {
+        transport.detach_cargo(std::move(dead), entity_registry_, L_, terrain_.get(), false);
     }
 }
 
@@ -852,7 +868,11 @@ void SimState::run_deletion_queue() {
     SimContext ctx = sim_context();
     for (const EntityId id : purged) {
         if (Entity* e = entity_registry_.find(id); e && e->is_unit()) {
-            static_cast<Unit*>(e)->end_work(ctx);
+            auto& unit = static_cast<Unit&>(*e);
+            unit.end_work(ctx);
+            if (!unit.is_dying() && !unit.transferred()) {
+                destroy_cargo(unit);
+            }
         }
         entity_registry_.unregister_entity(id);
     }

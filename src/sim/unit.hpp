@@ -2342,8 +2342,9 @@ public:
     /// Moho's mIsDead, set by Unit::Kill and Unit::OnDestroy.
     bool dead() const { return dying_ || script_destroy_notified(); }
     void begin_dying();
-    /// The ends of the builders' tasks, which Moho deletes in Unit::Kill (ClearCommandQueue) and
-    /// in ~Unit. They tell a dead unit less than a living one: CBuildTaskHelper::OnStopBuild.
+    /// The ends of the builders' tasks, a transport's load and AssistMove, a call for a transport
+    /// and a teleport, which Moho deletes in Unit::Kill (ClearCommandQueue) and in ~Unit. A build's
+    /// tells a dead unit less than a living one: CBuildTaskHelper::OnStopBuild.
     void end_work(SimContext& ctx);
     /// Moho's CUnitMotion::MotionTick for a dead unit, none while it is being built. An aircraft
     /// in flight, or a transport hovering instead of landing, neither stunned nor Immobile,
@@ -2609,6 +2610,10 @@ public:
     }
     const std::vector<EntityId>& pickup_called() const {
         return transport_cold_ ? transport_cold_->pickup_called : empty_id_vec();
+    }
+    /// The units its load gave a slot, for the load's end (CUnitLoadUnits' mPickupQueue).
+    const std::vector<EntityId>& pickup_slotted() const {
+        return transport_cold_ ? transport_cold_->pickup_slotted : empty_id_vec();
     }
     const std::vector<EntityId>& load_requested() const {
         return transport_cold_ ? transport_cold_->load_requested : empty_id_vec();
@@ -3251,8 +3256,9 @@ private:
     static bool lost_work(const UnitCommand& cmd, const SimContext& ctx);
     /// Whether the unit is paused, `cmd` then waiting kTaskRetryTicks.
     bool waits_paused(UnitCommand& cmd) const;
-    /// A build its army's unit cap stopped: the order `command_id` (if
-    /// still at the head -- the brain's scripts ran) waits kTaskRetryTicks.
+    /// A build its army's unit cap stopped, or a mobile one whose unit couldn't be
+    /// made: the order `command_id` (if still at the head -- scripts ran) waits
+    /// kTaskRetryTicks.
     OrderStep hold_for_unit_cap(u32 command_id);
     /// A leg of Moho's CUnitPatrolTask; done, the order goes to the back, or ends.
     OrderStep order_patrol(UnitCommand& cmd, SimContext& ctx);
@@ -3424,7 +3430,7 @@ private:
     bool reverse_load_makes_task(const UnitCommand& cmd, EntityRegistry& registry) const;
     /// A pickup's start (CUnitLoadUnits::DoTask): slots for `wanted`, the
     /// largest first, and the flight to their centre (or, on the ground,
-    /// the wait where it is). `announce_full`: the script hears
+    /// the wait where it is). `announce_full`: the army's brain hears
     /// OnTransportFull when one has no room. False if a script destroyed
     /// the unit; pickup_ids_ empty when none got a slot.
     bool begin_pickup(const std::vector<Unit*>& wanted, bool announce_full, lua_State* L);
@@ -3433,16 +3439,19 @@ private:
     /// pickup finished.
     enum class PickupStep : u8 { Running, Done, Gone };
     PickupStep pickup_step(SimContext& ctx);
-    /// End the pickup: slots of units that never came are given up.
+    /// End the pickup (~CUnitLoadUnits): slots of units that never came are given up, and unless
+    /// it `completed` the units it gave a slot that aren't aboard stop.
     void finish_pickup(bool completed, lua_State* L);
     /// A transport at its drop (M206n, Moho's CUnitUnloadUnits): it comes
     /// down to its hover height, then sets down the cargo (`ids`, or all of
     /// it) whose footprint fits the ground under it; the rest stays aboard.
     /// True once it has set them down.
     bool unload_step(SimContext& ctx, const std::vector<EntityId>& ids);
-    /// A beam up cut short: back down on the ground, level, and the script
-    /// told it has stopped.
+    /// A beam up cut short (~CUnitCallTransport): the script is told it has stopped, and once it
+    /// has risen the unit falls from where it is.
     void abandon_beam_up(const map::Terrain* terrain, lua_State* L);
+    /// end_work's part for the load, the call for a transport, the AssistMove and the teleport.
+    void end_transport_tasks(SimContext& ctx);
     /// Hold still at `altitude` over the ground, climbing or sinking to it.
     void hold_altitude(f64 dt, const map::Terrain* terrain, f32 altitude);
     /// A transport down to its TransportHoverHeight as to a landing (Moho's
@@ -3704,6 +3713,7 @@ private:
         std::vector<EntityId> retrieve_ids;
         std::vector<EntityId> pickup_ids;
         std::vector<EntityId> pickup_called;
+        std::vector<EntityId> pickup_slotted;
         std::vector<EntityId> load_requested;
         std::unique_ptr<TransportSlots> transport_slots;
         Vector3 pickup_center{};

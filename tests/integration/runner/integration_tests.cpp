@@ -14792,10 +14792,12 @@ void test_transport_pickup(TestContext& ctx) {
             __osc_note(__osc_tanks[i], 'OnStopTransportBeamUp')
         end
         __osc_xport = spawn('uea0107', 600, 100)
-        for _, m in {'OnStartTransportLoading', 'OnTransportOrdered', 'OnTransportFull',
-                     'OnStopTransportLoading', 'OnTransportAborted'} do
+        for _, m in {'OnStartTransportLoading', 'OnTransportOrdered', 'OnStopTransportLoading',
+                     'OnTransportAborted'} do
             __osc_note(__osc_xport, m)
         end
+        __osc_note(__osc_xport, 'OnTransportFull', 'transport full')
+        __osc_note(GetArmyBrain('ARMY_1'), 'OnTransportFull')
         function __osc_count(what)
             local n = 0
             for _, h in __osc_heard do if h == what then n = n + 1 end end
@@ -14892,7 +14894,7 @@ void test_transport_pickup(TestContext& ctx) {
     lua(R"(
         __osc_c = __osc_count('OnStartTransportLoading') .. __osc_count('OnTransportOrdered') ..
                   __osc_count('OnTransportFull') .. __osc_count('OnStopTransportLoading') ..
-                  __osc_count('OnTransportAborted')
+                  __osc_count('OnTransportAborted') .. __osc_count('transport full')
     )");
     {
         lua_State* L = ctx.lua_state.raw();
@@ -14901,8 +14903,10 @@ void test_transport_pickup(TestContext& ctx) {
         const std::string heard = lua_tostring(L, -1) ? lua_tostring(L, -1) : "";
         lua_pop(L, 1);
         check(
-            heard == "11110",
-            fmt::format("the transport heard: loading, ordered, full, stop, no abort ({})", heard));
+            heard == "111100",
+            fmt::format("the transport heard: loading, ordered, stop, no abort; its army's brain, "
+                        "not it, that it is full ({})",
+                        heard));
     }
 
     // Stopped on its way, a second transport's pickup is aborted; its units'
