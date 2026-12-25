@@ -4,6 +4,7 @@
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
 #include "lua/sim_bindings.hpp"
+#include "sim/army_brain.hpp"
 #include "sim/sim_state.hpp"
 
 extern "C" {
@@ -116,6 +117,57 @@ TEST_CASE("A function taking an army raises Moho's error for one that isn't ther
         INFO(call);
         CHECK(w.error_of(call, "'ARMY_2'").empty());
         CHECK(w.error_of(call, "1.7").empty());
+    }
+}
+
+TEST_CASE("GiveStorage and GiveResource take a resource's name in any case, and a number",
+          "[army][economy]") {
+    World w;
+    lua_State* L = w.state.raw();
+    lua_newtable(L);
+    lua_pushstring(L, "_c_object");
+    lua_pushlightuserdata(L, w.sim.get_army(0));
+    lua_rawset(L, -3);
+    lua_setglobal(L, "brain");
+    REQUIRE(w.state.do_string("setmetatable(brain, {__index = moho.aibrain_methods})").ok());
+    w.sim.tick();
+    osc::sim::EconomyState& economy = w.sim.get_army(0)->economy();
+
+    const std::vector<std::pair<std::string, std::string>> bad = {
+        {"nil, 100", "attempt to use as string a nil value"},
+        {"{}, 100", "attempt to use as string a table value"},
+        {"'Gold', 100", "Invalid enum value Gold"},
+        {"'Energy', '100'", "attempt to use as number a string value"},
+        {"'Energy', nil", "attempt to use as number a nil value"},
+    };
+    for (const std::string call : {"brain:GiveStorage(@)", "brain:GiveResource(@)"}) {
+        for (const auto& [args, text] : bad) {
+            INFO(call << " with " << args);
+            CHECK(says(w.error_of(call, args), text));
+        }
+    }
+    w.sim.tick();
+    CHECK(economy.energy.max_storage == 0.0f);
+    CHECK(economy.energy.income == 0.0);
+
+    struct Good {
+        std::string args;
+        float mass, energy;
+    };
+    for (const auto& [args, mass, energy] :
+         {Good{"'Energy', 100", 0.0f, 100.0f}, Good{"'energy', 100", 0.0f, 100.0f},
+          Good{"'ENERGY', 100.7", 0.0f, 100.0f}, Good{"'ECON_MASS', 100", 100.0f, 0.0f},
+          Good{"'mass', 100", 100.0f, 0.0f}}) {
+        INFO(args);
+        w.sim.get_army(0)->set_extra_storage(0.0, 0.0);
+        w.sim.get_army(0)->set_stored_resources(0.0, 0.0);
+        CHECK(w.error_of("brain:GiveStorage(@)", args).empty());
+        CHECK(economy.mass.max_storage == mass);
+        CHECK(economy.energy.max_storage == energy);
+        CHECK(w.error_of("brain:GiveResource(@)", args).empty());
+        w.sim.tick();
+        CHECK(economy.mass.stored == mass);
+        CHECK(economy.energy.stored == energy);
     }
 }
 

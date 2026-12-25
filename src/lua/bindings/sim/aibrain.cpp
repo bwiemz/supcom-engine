@@ -423,17 +423,28 @@ static int brain_GetEconomyStoredRatio(lua_State* L) {
     return 1;
 }
 
+static sim::EconValue resource_amount(lua_State* L) {
+    static constexpr std::array<std::string_view, 2> kResources{"ENERGY", "MASS"};
+    if (!lua_isstring(L, 2)) {
+        arg_type_error(L, 2, "string");
+    }
+    const char* name = lua_tostring(L, 2);
+    const int resource = parse_enum(name, "ECON_", kResources);
+    if (resource < 0) {
+        luaL_error(L, "Invalid enum value %s", name);
+    }
+    if (lua_type(L, 3) != LUA_TNUMBER) {
+        arg_type_error(L, 3, "number");
+    }
+    const auto amount = static_cast<f32>(lua_tonumber(L, 3));
+    return resource == 0 ? sim::EconValue{0.0f, amount} : sim::EconValue{amount, 0.0f};
+}
+
 static int brain_GiveResource(lua_State* L) {
     auto* brain = check_brain(L);
     if (!brain) return 0;
-    const char* res = luaL_checkstring(L, 2);
     // Moho's cfunc_CAiBrainGiveResourceL banks it: income at the next economy, then storage.
-    const auto amount = static_cast<f32>(luaL_checknumber(L, 3));
-    if (std::strcmp(res, "ENERGY") == 0 || std::strcmp(res, "Energy") == 0) {
-        brain->bank({0.0f, amount});
-    } else if (std::strcmp(res, "MASS") == 0 || std::strcmp(res, "Mass") == 0) {
-        brain->bank({amount, 0.0f});
-    }
+    brain->bank(resource_amount(L));
     return 0;
 }
 
@@ -2310,11 +2321,8 @@ static int brain_SetCurrentPlan(lua_State* L) {
 static int brain_GiveStorage(lua_State* L) {
     auto* brain = check_brain(L);
     if (!brain) return 0;
-    if (lua_type(L, 2) != LUA_TSTRING) return 0;
-    std::string type = lua_tostring(L, 2);
-    f64 amount = lua_tonumber(L, 3);
-    if (type == "MASS" || type == "Mass") brain->set_extra_storage(amount, 0.0);
-    else if (type == "ENERGY" || type == "Energy") brain->set_extra_storage(0.0, amount);
+    const sim::EconValue extra = resource_amount(L);
+    brain->set_extra_storage(extra.mass, extra.energy);
     return 0;
 }
 
