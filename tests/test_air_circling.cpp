@@ -1238,6 +1238,34 @@ TEST_CASE("A drone a script makes mid-tick takes its first step before its guard
     CHECK(osc::sim::quat_yaw(d.orientation()) > -0.46356f);
 }
 
+TEST_CASE("A drone that finds work as its guard begins goes to it with its speed-through off; one "
+          "with none gets it with its goal to follow",
+          "[air_circling][speed_through]") {
+    const bool work = GENERATE(false, true);
+    CAPTURE(work);
+    World w;
+    w.sim.tick();
+    Unit& wall = *w.make("wall", 72.5f, 62.5f);
+    if (work) {
+        wall.set_health(100.0f);
+    }
+    Unit& d = *w.make("buildbot", 64.0f, 64.0f);
+    d.set_builder_on_target(true);
+    osc::sim::UnitCommand guard;
+    guard.type = osc::sim::CommandType::Guard;
+    guard.target_id = wall.entity_id();
+    guard.target_pos = wall.position();
+    d.push_command(guard, true);
+    CHECK_FALSE(d.navigator().speed_through_goal());
+    for (int t = 0; t < 12; ++t) {
+        w.sim.tick();
+        INFO("tick " << t);
+        CHECK(d.guarding());
+        CHECK(d.navigator().speed_through_goal() == !work);
+    }
+    CHECK(d.is_repairing() == work);
+}
+
 TEST_CASE("A flier moves its collision box's centre by its velocity and stands that far from it "
           "as it is turned after, as Moho's SPhysBody",
           "[air_circling]") {

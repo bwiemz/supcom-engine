@@ -130,6 +130,7 @@ static int nav_SetGoal(lua_State* L) {
     nav->set_goal(pos);
     if (unit->is_air_unit()) {
         nav->set_air_target(unit->air_target(pos, get_sim(L)->terrain()));
+        unit->restart_idle_clock(get_sim(L)->tick_count());
     }
     return 0;
 }
