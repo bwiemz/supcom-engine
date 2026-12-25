@@ -31,6 +31,10 @@ typedef enum {
   TM_LE,
   TM_CONCAT,
   TM_CALL,
+  TM_BOR,  /* LuaPlus bitwise; ORDER OP */
+  TM_BAND,
+  TM_SHL,
+  TM_SHR,
   TM_N		/* number of elements in the enum */
 } TMS;
 

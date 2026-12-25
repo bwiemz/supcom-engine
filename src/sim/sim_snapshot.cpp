@@ -32,7 +32,7 @@ namespace osc::sim {
 namespace {
 
 constexpr char kMagic[8] = {'O', 'S', 'C', 'S', 'N', 'A', 'P', '1'};
-constexpr u32 kVersion = 1;
+constexpr u32 kVersion = 2;
 
 // What a light userdata is, in the Lua heap's snapshot.
 enum Kind : u32 {

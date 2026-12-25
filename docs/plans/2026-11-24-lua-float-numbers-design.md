@@ -134,8 +134,10 @@ On the change (the engine with every rule of section 3):
 Found on the way, each its own change:
 
 - **String operands of arithmetic and bit operators**, and a string initial value or step of a
-  numeric `for`: Moho raises, the engine converts them.
-- **`^`** is exclusive or in Moho, a power in the engine.
+  numeric `for`: Moho raises, the engine converts them. *Done (2026-12-28): they go to the operands'
+  metamethods, then raise; unary minus and a `for` limit still convert.*
+- **`^`** is exclusive or in Moho, a power in the engine. *Done (2026-12-28): exclusive or, with
+  `__pow` for anything but two numbers.*
 - **Number text**: MSVC8 writes three exponent digits (`tostring(1e15)` = "9.999999869911e+014",
   `"%.17g"` of 0.540302276611328125 ends in 3, not 2) and rounds a `%f` half away from zero
   (`string.format("%5.1f", 2.25)` = "  2.3").
@@ -147,5 +149,6 @@ Found on the way, each its own change:
   Moho (`luaH_mainposition`, FR `lua/LuaObjectStringsTables.inl`) and the double's words in the
   engine, so `pairs` visits such keys in another order (probe: retail
   `1,2,3,-1,10000000000,1.5,2.5,-0.25,100000,0.5`, the engine
-  `1,2,3,-1,1.5,-0.25,2.5,10000000000,100000,0.5`).
+  `1,2,3,-1,1.5,-0.25,2.5,10000000000,100000,0.5`). *Done (2026-12-28): the float's bits; a Lua heap
+  saved under the old hash is refused.*
 - **Bindings that compute in double** what Moho computes in float: each binding, with its system.

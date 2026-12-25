@@ -25,6 +25,7 @@
 extern "C" {
 #include <lauxlib.h>
 #include <lua.h>
+#include <lualib.h>
 }
 
 #include <stdexcept>
@@ -54,6 +55,18 @@ double global_number(lua_State* L, const char* name) {
     double value = lua_type(L, -1) == LUA_TNUMBER ? lua_tonumber(L, -1) : 0.0;
     lua_pop(L, 1);
     return value;
+}
+
+constexpr std::string_view kNoError;
+
+/// Run `code`: its error, or "" if none.
+std::string error_of(LuaState& state, const std::string& code) {
+    const auto result = state.do_string(code);
+    return result.ok() ? std::string() : result.error().message;
+}
+
+bool has(const std::string& text, std::string_view part) {
+    return text.find(part) != std::string::npos;
 }
 
 } // namespace
@@ -328,7 +341,6 @@ TEST_CASE("LuaState bitwise operators (LuaPlus patch)", "[lua]") {
         cmp = (1 | 2) == 3
         wide = 1 << 32             -- the count wraps at 32, as x86's shift
         neg = -1 & 255             -- two's complement low byte
-        str = "5" | 2              -- numeric strings convert, as in arithmetic
     )");
     REQUIRE(result.ok());
 
@@ -343,7 +355,6 @@ TEST_CASE("LuaState bitwise operators (LuaPlus patch)", "[lua]") {
     CHECK(num("shifted") == 16);
     CHECK(num("wide") == 1);
     CHECK(num("neg") == 255);
-    CHECK(num("str") == 7);
 
     lua_getglobal(state.raw(), "cmp");
     CHECK(lua_toboolean(state.raw(), -1));
@@ -361,6 +372,7 @@ TEST_CASE("LuaState bitwise operators (LuaPlus patch)", "[lua]") {
 
     // A non-number operand is a runtime error, like arithmetic.
     CHECK_FALSE(state.do_string("x = {} | 1").ok());
+    CHECK_FALSE(state.do_string("x = '5' | 2").ok());
     // Table size hints still parse after '{'.
     CHECK(state.do_string("t = {&1&1 n = 1 | 2}").ok());
 }
@@ -508,6 +520,229 @@ TEST_CASE("Bit operators wrap their shift count and give a float, as Moho's", "[
     CHECK(global_number(state.raw(), "wrapped") == 1);
     CHECK(global_number(state.raw(), "wrapped_more") == 2);
     CHECK(global_number(state.raw(), "right") == 128);
+}
+
+TEST_CASE("Values of different types order by their type, as Moho's", "[lua]") {
+    LuaState state;
+    lua_State* L = state.raw();
+    int object = 0;
+    lua_pushlightuserdata(L, &object);
+    lua_setglobal(L, "light");
+    lua_newuserdata(L, 4);
+    lua_setglobal(L, "full");
+
+    // Moho's tags, in order: values[1] is nil
+    CHECK(error_of(state, R"(
+        local values = {
+            [2] = true, [3] = light, [4] = 100, [5] = '1', [6] = {}, [7] = print,
+            [8] = function() end, [9] = full, [10] = coroutine.create(function() end),
+        }
+        local wrong = ''
+        for i = 1, 10 do
+            for j = 1, 10 do
+                if i ~= j then
+                    local a, b = values[i], values[j]
+                    if (a < b) ~= (i < j) then wrong = wrong .. i .. '<' .. j .. ' ' end
+                    if (a <= b) ~= (i < j) then wrong = wrong .. i .. '<=' .. j .. ' ' end
+                    if (a > b) ~= (i > j) then wrong = wrong .. i .. '>' .. j .. ' ' end
+                    if (a >= b) ~= (i > j) then wrong = wrong .. i .. '>=' .. j .. ' ' end
+                end
+            end
+        end
+        assert(wrong == '', wrong)
+    )") == kNoError);
+    CHECK(error_of(state, R"(
+        local function fails() error('called') end
+        local t = setmetatable({}, { __lt = fails, __le = fails })
+        assert(5 < t and 5 <= t and not (t < 5) and not (t <= 5))
+    )") == kNoError);
+}
+
+TEST_CASE("Values of one type compare as before", "[lua]") {
+    LuaState state;
+    CHECK(error_of(state, R"(
+        assert(1 < 2 and not (2 < 1) and not (2 < 2) and 2 <= 2)
+        assert('a' < 'b' and '10' < '9' and 'a' <= 'a' and not ('b' <= 'a'))
+        local meta = { __lt = function(a, b) return a.n < b.n end }
+        local one, two = setmetatable({ n = 1 }, meta), setmetatable({ n = 2 }, meta)
+        assert(one < two and not (two < one) and one <= two and one <= one)
+    )") == kNoError);
+    CHECK(has(error_of(state, "return {} < {}"), "attempt to compare two table values"));
+    CHECK(has(error_of(state, "return true <= false"), "attempt to compare two boolean values"));
+    CHECK(has(error_of(state, "return nil < nil"), "attempt to compare two nil values"));
+    CHECK(has(error_of(state, "return print < type"), "attempt to compare two function values"));
+    CHECK(has(error_of(state, "return (function() end) <= (function() end)"),
+              "attempt to compare two function values"));
+}
+
+TEST_CASE("table.sort puts nil fields first, and mixed values by type, as Moho's", "[lua]") {
+    LuaState state;
+    CHECK(error_of(state, R"(
+        local list = { { 'c', 3 }, { 'none' }, { 'a', 1 }, { 'b', 2 } }
+        table.sort(list, function(l, r) return l[2] < r[2] end)
+        local order = list[1][1] .. ' ' .. list[2][1] .. ' ' .. list[3][1] .. ' ' .. list[4][1]
+        assert(order == 'none a b c', order)
+
+        local mixed = { 'b', 2, true, 'a', 1 }
+        table.sort(mixed)
+        assert(mixed[1] == true and mixed[2] == 1 and mixed[3] == 2)
+        assert(mixed[4] == 'a' and mixed[5] == 'b')
+    )") == kNoError);
+}
+
+TEST_CASE("Arithmetic and bit operators convert no string, as Moho's", "[lua]") {
+    LuaState state;
+    for (const char* op : {"+", "-", "*", "/", "&", "|", "<<", ">>"}) {
+        INFO(op);
+        const std::string define = std::string("function op(a, b) return a ") + op + " b end";
+        CHECK(error_of(state, define) == kNoError);
+        CHECK(error_of(state, "assert(type(op(10, 5)) == 'number')") == kNoError);
+        CHECK(has(error_of(state, "op('10', 5)"),
+                  "attempt to perform arithmetic on local `a' (a string value)"));
+        CHECK(has(error_of(state, "op(10, '5')"),
+                  "attempt to perform arithmetic on local `b' (a string value)"));
+        CHECK(has(error_of(state, "op('10', {})"),
+                  "attempt to perform arithmetic on local `a' (a string value)"));
+        CHECK(has(error_of(state, "op({}, '5')"),
+                  "attempt to perform arithmetic on local `a' (a table value)"));
+    }
+    CHECK(
+        has(error_of(state, "return '10' + 5"), "attempt to perform arithmetic on a string value"));
+}
+
+TEST_CASE("Arithmetic and bit operators on a string try its operands' metamethods, as Moho's",
+          "[lua]") {
+    LuaState state;
+    CHECK(error_of(state, R"(
+        local function told(name)
+            return function(a, b) return name .. type(a) .. type(b) end
+        end
+        local events = {}
+        for _, name in {'__add', '__sub', '__mul', '__div', '__band', '__bor', '__bshl', '__bshr'} do
+            events[name] = told(name)
+        end
+        local t = setmetatable({}, events)
+        local function check(got, want) assert(got == want, tostring(got) .. ', not ' .. want) end
+        check(t + '5', '__addtablestring')
+        check(t - '5', '__subtablestring')
+        check(t * '5', '__multablestring')
+        check(t / '5', '__divtablestring')
+        check(t & '5', '__bandtablestring')
+        check(t | '5', '__bortablestring')
+        check(t << 5, '__bshltablenumber')
+        check(t >> '5', '__bshrtablestring')
+    )") == kNoError);
+}
+
+TEST_CASE("A bit operator's metamethod may grow the stack", "[lua]") {
+    LuaState state;
+    CHECK(error_of(state, R"(
+        local function deep(n) if n == 0 then return 0 end return 1 + deep(n - 1) end
+        local t = setmetatable({}, { __bor = function(_, n) return deep(n) end })
+        local before, got, after = 'before', nil, 'after'
+        got = t | 1000
+        assert(before == 'before' and got == 1000 and after == 'after')
+    )") == kNoError);
+}
+
+TEST_CASE("Unary minus and a for limit convert a numeric string; a for's start and step do not",
+          "[lua]") {
+    LuaState state;
+    CHECK(error_of(state, R"(
+        assert(-'3' == -3)
+        local steps = 0
+        for i = 1, '3' do steps = steps + 1 end
+        assert(steps == 3)
+        steps = 0
+        for i = 1, 3, 1 do steps = steps + 1 end
+        assert(steps == 3)
+    )") == kNoError);
+    const char* error = "attempt to perform arithmetic on";
+    CHECK(has(error_of(state, "for i = '1', 3 do end"), error));
+    CHECK(has(error_of(state, "for i = 1, 3, '1' do end"), error));
+}
+
+TEST_CASE("^ is exclusive or, as Moho's", "[lua]") {
+    LuaState state;
+    CHECK(error_of(state, R"(
+        local function check(got, want) assert(got == want, tostring(got) .. ', not ' .. want) end
+        check(2 ^ 3, 1)
+        check(5 ^ 1, 4)
+        check(2.5 ^ 2, 0)
+        check(2 ^ 3 ^ 2, 3)
+        check(7.9 ^ 0, 7)
+        check((0.5 * 9) ^ 0, 4)
+        check(4294967296 ^ 5, 5)
+        local less, fraction = -1, -2.5
+        check(less ^ 0, 4294967296)
+        check(fraction ^ 1, 4294967296)
+        check(less ^ 1 ^ 1, 4294967296)
+        check(-2 ^ 3, -1)
+        check(2 * 5 ^ 1, 8)
+    )") == kNoError);
+}
+
+TEST_CASE("^ gives what is no number to its operands' __pow, and never calls the global one",
+          "[lua]") {
+    LuaState state;
+    CHECK(error_of(state, R"(
+        local function named(name)
+            local meta = {}
+            meta.__pow = function(a, b)
+                local function text(v) return type(v) == 'table' and v.name or tostring(v) end
+                return setmetatable({ name = '(' .. text(a) .. '^' .. text(b) .. ')' }, meta)
+            end
+            return setmetatable({ name = name }, meta)
+        end
+        local a, b, c = named('a'), named('b'), named('c')
+        assert((a ^ 2).name == '(a^2)' and (a ^ '2').name == '(a^2)')
+        assert((a ^ b ^ c).name == '(a^(b^c))')
+
+        local pow, calls = __pow, 0
+        __pow = function() calls = calls + 1 return 0 end
+        local got = 2 ^ 3
+        __pow = pow
+        assert(got == 1 and calls == 0)
+        assert(__pow(2, 3) == 8 and math.pow(2, 3) == 8)
+    )") == kNoError);
+    CHECK(has(error_of(state, "return {} ^ 2"), "attempt to perform arithmetic on a table value"));
+    CHECK(
+        has(error_of(state, "return 2 ^ '3'"), "attempt to perform arithmetic on a string value"));
+}
+
+TEST_CASE("The base library has Moho's functions, and no xpcall", "[lua]") {
+    lua_State* L = lua_open();
+    luaopen_base(L);
+    lua_settop(L, 0);
+    const auto type_of = [L](const char* name) {
+        lua_getglobal(L, name);
+        const int type = lua_type(L, -1);
+        lua_pop(L, 1);
+        return type;
+    };
+    CHECK(type_of("xpcall") == LUA_TNIL);
+    for (const char* name :
+         {"error",  "getmetatable", "setmetatable", "getfenv",        "setfenv",    "next",
+          "ipairs", "pairs",        "print",        "tonumber",       "tostring",   "type",
+          "assert", "unpack",       "rawequal",     "rawget",         "rawset",     "pcall",
+          "gcinfo", "loadfile",     "dofile",       "collectgarbage", "loadstring", "require"}) {
+        INFO(name);
+        CHECK(type_of(name) == LUA_TFUNCTION);
+    }
+    lua_close(L);
+}
+
+TEST_CASE("table.concat refuses a number, as Moho's", "[lua]") {
+    LuaState state;
+    CHECK(error_of(state, R"(
+        assert(table.concat({'a', 'b', '3'}, ', ') == 'a, b, 3')
+        assert(table.concat({'a', tostring(1)}) == 'a1')
+        assert(table.concat({'a', 'b', 3}, '', 1, 2) == 'ab')
+        assert('a' .. 1 == 'a1')
+    )") == kNoError);
+    CHECK(
+        has(error_of(state, "return table.concat({'a', 1}, ', ')"), "table contains non-strings"));
+    CHECK(has(error_of(state, "return table.concat({'a', {}})"), "table contains non-strings"));
 }
 
 TEST_CASE("math.deg, math.rad and math.pi give Moho's floats", "[lua]") {

@@ -533,9 +533,9 @@ void luaG_concaterror (lua_State *L, StkId p1, StkId p2) {
 
 
 void luaG_aritherror (lua_State *L, const TObject *p1, const TObject *p2) {
-  TObject temp;
-  if (luaV_tonumber(p1, &temp) == NULL)
+  if (!ttisnumber(p1)) {
     p2 = p1;  /* first operand is wrong */
+  }
   luaG_typeerror(L, p2, "perform arithmetic on");
 }
 

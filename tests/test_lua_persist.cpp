@@ -18,6 +18,8 @@ extern "C" {
 #include <lstring.h>
 #include <ltable.h>
 
+#include <cstdint>
+#include <cstring>
 #include <string>
 
 namespace {
@@ -160,6 +162,36 @@ TEST_CASE("A table iterates as it did, and goes on to", "[lua_persist]") {
     a.run(more);
     b.run(more);
     CHECK(b.str("order(t)") == a.str("order(t)"));
+}
+
+TEST_CASE("A table of number keys keeps its order through a save", "[lua_persist]") {
+    State a;
+    a.run(kOrder);
+    a.run(R"(
+        t = {}
+        for i, k in ipairs({0.5, 1.5, -1, 100000, 3, 2, 1, 2.5, 1e10, -0.25}) do t[k] = i end
+    )");
+    // The keys' order is the original game's, as a probe of it recorded
+    const std::string order = "1=7;2=6;3=5;-1=3;10000000000=9;1.5=2;2.5=8;-0.25=10;100000=4;0.5=1;";
+    REQUIRE(a.str("order(t)") == order);
+    State b;
+    copy(a, b);
+    CHECK(b.str("order(t)") == order);
+    CHECK(b.str("t[0.5] + t[-0.25] + t[1e10]") == "20");
+}
+
+TEST_CASE("A heap saved when number keys hashed otherwise is refused", "[lua_persist]") {
+    constexpr std::size_t kVersionAt = 8; // after the magic
+    constexpr std::uint32_t kDoubleHash = 2;
+    State a;
+    a.run("t = {[0.5] = 'half'}");
+    std::string old = persist(a);
+    std::memcpy(old.data() + kVersionAt, &kDoubleHash, sizeof kDoubleHash);
+    lua_persist_seal(old);
+    State b;
+    b.run("mine = 'kept'");
+    CHECK(lua_unpersist(b.L, old, kNoHooks) == "a Lua snapshot of another version");
+    CHECK(b.str("mine .. tostring(t)") == "keptnil");
 }
 
 TEST_CASE("A removed key is saved without a string made where its own was freed", "[lua_persist]") {
@@ -894,7 +926,7 @@ TEST_CASE("lpersist restores TABLE_HAS_CUNIT and single_sim_gen across L_EXACT a
     CHECK(cu_c2 == nullptr);
 }
 
-TEST_CASE("Table::array_n preserves Lua 5.0 getn/setn precedence and kVersion=2 snapshots",
+TEST_CASE("Table::array_n preserves Lua 5.0 getn/setn precedence and snapshots' sizes tables",
           "[lua_persist]") {
     State a;
     a.run(R"(
@@ -954,7 +986,7 @@ TEST_CASE("Table::array_n preserves Lua 5.0 getn/setn precedence and kVersion=2 
     CHECK(b.str("grown[1] .. grown[2]") == "xz");
     CHECK(b.str("table.getn(reset_t)") == "3");
 
-    // Legacy kVersion=2 compatibility: a snapshot holding a weak-key sizes table
+    // A snapshot holding a weak-key sizes table
     // in registry[2] hydrates Table::array_n and clears registry[2] on load.
     State legacy;
     legacy.run("t = { [1] = 1, [7] = 7 }");

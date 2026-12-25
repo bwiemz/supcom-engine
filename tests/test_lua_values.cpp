@@ -15,6 +15,7 @@ extern "C" {
 #include <lobject.h>
 #include <lslab.h>
 #include <lstate.h>
+#include <ltable.h>
 
 #include <bit>
 #include <cmath>
@@ -178,6 +179,63 @@ TEST_CASE("Tables of every size find their keys, whatever their links' width", "
                       "for i = 2, n, 2 do assert(t['j' .. i] == i and t['k' .. i] == nil) end\n"
                       "for i = 1, n, 2 do assert(t['k' .. i] == i) end") == kNoError);
     }
+}
+
+TEST_CASE("pairs visits number keys in the original game's order", "[lua_values]") {
+    const Lua lua;
+    CHECK(lua.run("local t = {}\n"
+                  "for _, k in ipairs({0.5, 1.5, -1, 100000, 3, 2, 1, 2.5, 1e10, -0.25}) do\n"
+                  "    t[k] = true\n"
+                  "end\n"
+                  "local s = ''\n"
+                  "for k in pairs(t) do s = s .. k .. ' ' end\n"
+                  "assert(s == '1 2 3 -1 10000000000 1.5 2.5 -0.25 100000 0.5 ', s)") == kNoError);
+}
+
+TEST_CASE("pairs visits a table's array part in its keys' order", "[lua_values]") {
+    const Lua lua;
+    CHECK(lua.run("local t = {}\n"
+                  "for i = 1, 100 do t[i] = i end\n"
+                  "t[0.5] = 'half' t[-7] = 'less'\n"
+                  "local last = 0\n"
+                  "for k, v in pairs(t) do\n"
+                  "    if last < 100 then assert(k == last + 1 and v == k) last = k end\n"
+                  "end\n"
+                  "assert(last == 100 and t[0.5] == 'half' and t[-7] == 'less')") == kNoError);
+}
+
+TEST_CASE("A number no float equals shares the bucket of the float nearest it", "[lua_values]") {
+    const Lua lua;
+    lua_State* L = lua.L;
+    constexpr double kFloat = 16777216.0;
+    constexpr double kBetween = 16777217.0;
+    lua_newtable(L);
+    for (int i = 1; i <= 20; ++i) {
+        lua_pushnumber(L, i + 0.5);
+        lua_pushboolean(L, 1);
+        lua_rawset(L, -3);
+    }
+    lua_pushdouble(L, kFloat);
+    lua_pushstring(L, "float");
+    lua_rawset(L, -3);
+    lua_pushdouble(L, kBetween);
+    lua_pushstring(L, "between");
+    lua_rawset(L, -3);
+
+    const auto* t = static_cast<const Table*>(lua_topointer(L, -1));
+    TObject on_float;
+    TObject between;
+    setnvalue(&on_float, kFloat);
+    setnvalue(&between, kBetween);
+    CHECK(luaH_mainposition(t, &on_float) == luaH_mainposition(t, &between));
+    lua_pushdouble(L, kFloat);
+    lua_rawget(L, -2);
+    CHECK(std::string(lua_tostring(L, -1)) == "float");
+    lua_pop(L, 1);
+    lua_pushdouble(L, kBetween);
+    lua_rawget(L, -2);
+    CHECK(std::string(lua_tostring(L, -1)) == "between");
+    lua_pop(L, 2);
 }
 
 TEST_CASE("Keys of every kind share one table", "[lua_values]") {
