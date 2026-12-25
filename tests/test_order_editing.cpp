@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "blueprints/footprint.hpp"
 #include "map/heightmap.hpp"
@@ -1048,6 +1049,8 @@ TEST_CASE("A settled drag formation shows each unit's ghost in its slot, facing 
 
 TEST_CASE("Taking a guard off its queue takes the build it runs for the guard with it",
           "[order_edit][guard]") {
+    const bool move_after = GENERATE(true, false);
+    const bool by_count = GENERATE(false, true);
     World w;
     Unit& a = w.walker(10, 10);
     Unit& ward = w.walker(30, 10);
@@ -1067,7 +1070,14 @@ TEST_CASE("Taking a guard off its queue takes the build it runs for the guard wi
     move.command_id = 6;
     a.push_command(own, true);
     a.push_command(guard, false);
-    a.push_command(move, false);
-    w.sim->run_sim_callback(removal(5, {a.entity_id()}));
-    CHECK(ids_of(a) == std::vector<osc::u32>{6});
+    if (move_after) {
+        a.push_command(move, false);
+    }
+    SimCallbackEntry cb = removal(5, {a.entity_id()});
+    if (by_count) {
+        cb.func_name = osc::sim::kDecreaseCommandCountCallback;
+        cb.args["Count"] = 1.0;
+    }
+    w.sim->run_sim_callback(cb);
+    CHECK(ids_of(a) == (move_after ? std::vector<osc::u32>{6} : std::vector<osc::u32>{}));
 }
