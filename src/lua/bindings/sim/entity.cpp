@@ -559,16 +559,56 @@ void notify_kill(lua_State* L, sim::EntityRegistry& registry, sim::EntityId id) 
 
 } // namespace
 
+// Moho's IsWithinPlayableRectOrNotCommander.
+static bool refusal_holds(const sim::SimState* sim, const sim::Unit& unit) {
+    static const sim::CategoryName kCommand{"COMMAND"};
+    if (!sim || !unit.has_category(kCommand)) {
+        return true;
+    }
+    f32 x0 = 0;
+    f32 z0 = 0;
+    f32 x1 = 0;
+    f32 z1 = 0;
+    if (sim->has_playable_rect()) {
+        x0 = sim->playable_x0();
+        z0 = sim->playable_z0();
+        x1 = sim->playable_x1();
+        z1 = sim->playable_z1();
+    } else if (sim->terrain()) {
+        x1 = static_cast<f32>(sim->terrain()->map_width());
+        z1 = static_cast<f32>(sim->terrain()->map_height());
+    } else {
+        return true;
+    }
+    const sim::Vector3& at = unit.position();
+    return !(x0 > at.x || z0 > at.z || at.x > x1 || at.z > z1);
+}
+
+// Moho's Unit::Kill asks the script's CheckCanBeKilled(self, self), an error refusing. A script
+// without one lets the unit die: retail's and FAF's Unit define it.
+static bool may_die(lua_State* L, sim::Unit& unit) {
+    const int top = lua_gettop(L);
+    lua_pushstring(L, "CheckCanBeKilled");
+    lua_gettable(L, 1);
+    if (!lua_isfunction(L, -1)) {
+        lua_settop(L, top);
+        return true;
+    }
+    lua_pushvalue(L, 1);
+    lua_pushvalue(L, 1);
+    bool may = false;
+    if (lua_pcall(L, 2, 1, 0) == 0) {
+        may = lua_toboolean(L, -1) != 0;
+    } else {
+        sim::log_script_warning(&unit, "CheckCanBeKilled", lua_tostring(L, -1));
+    }
+    lua_settop(L, top);
+    return may || !refusal_holds(get_sim(L), unit);
+}
+
 // Moho's Unit::Kill: the script's OnKilled plays the death and calls Destroy() when it ends.
 static void unit_kill(lua_State* L, sim::Unit& unit) {
-    if (!unit.can_be_killed() || unit.dead()) {
-        return;
-    }
-    lua_pushstring(L, "CanBeKilled"); // SetCanBeKilled sets this Lua field
-    lua_rawget(L, 1);
-    const bool blocked = lua_isboolean(L, -1) && !lua_toboolean(L, -1);
-    lua_pop(L, 1);
-    if (blocked) {
+    if (unit.dead() || !may_die(L, unit)) {
         return;
     }
     lua_settop(L, 4); // self, instigator, damageType, excessDamageRatio

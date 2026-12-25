@@ -1875,13 +1875,7 @@ static int unit_ToggleFireState(lua_State* L) {
     return 0;
 }
 
-// --- Damage/kill flags + attacker ---
-
-static int unit_SetCanBeKilled(lua_State* L) {
-    auto* u = check_unit(L);
-    if (u) u->set_can_be_killed(lua_toboolean(L, 2) != 0);
-    return 0;
-}
+// --- Attacker ---
 
 static int unit_GetAttacker(lua_State* L) {
     auto* u = check_unit(L);
@@ -2504,7 +2498,6 @@ const MethodEntry unit_methods[] = {
     {"SetReclaimable",              entity_SetReclaimable},
     {"SetCapturable",               unit_SetCapturable},
     {"IsCapturable",                unit_IsCapturable},
-    {"SetCanBeKilled",              unit_SetCanBeKilled},
     {"SetUnSelectable",             entity_SetUnSelectable},
     {"SetAutoOvercharge",           unit_SetAutoOvercharge},
     {"ToggleScriptBit",             unit_ToggleScriptBit},

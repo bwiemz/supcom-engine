@@ -57,6 +57,9 @@ struct DeathWorld {
                  "{BlueprintId = 'lift', Categories = {'AIR', 'MOBILE'},"
                  " Defense = {MaxHealth = 100}, Physics = {MotionType = 'RULEUMT_Air', MaxSpeed = "
                  "10}}",
+                 "{BlueprintId = 'acu', Categories = {'COMMAND', 'LAND', 'MOBILE'},"
+                 " Defense = {MaxHealth = 100}, Economy = {BuildCostMass = 50},"
+                 " Physics = {MotionType = 'RULEUMT_Land', MaxSpeed = 1}}",
              }) {
             REQUIRE(state.do_string(std::string("return ") + bp).ok());
             store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
@@ -119,7 +122,7 @@ struct DeathWorld {
         )"));
         lua_pushstring(L, "__osc_unit_script_classes");
         lua_newtable(L);
-        for (const char* id : {"tank", "pgen", "lift"}) {
+        for (const char* id : {"tank", "pgen", "lift", "acu"}) {
             lua_pushstring(L, id);
             lua_getglobal(L, "Kept");
             lua_rawset(L, -3);
@@ -241,6 +244,28 @@ TEST_CASE("Kill hands OnKilled its damage type and excess ratio as Moho's Kill d
     REQUIRE(w.run(row.call));
     CHECK(w.run(std::string("assert(victim.type == '") + row.type + "', victim.type)"));
     CHECK(w.run("assert(victim.ratio == " + std::to_string(row.ratio) + ", victim.ratio)"));
+}
+
+TEST_CASE("Kill asks the unit's script whether it can die, and a commander outside the playable "
+          "area dies anyway",
+          "[kill]") {
+    const std::string refusal = GENERATE(as<std::string>{}, "", "a.killable = false",
+                                         "function a:CheckCanBeKilled() error('no') end");
+    const bool commander = GENERATE(false, true);
+    const bool outside = GENERATE(false, true);
+    CAPTURE(refusal, commander, outside);
+    DeathWorld w;
+    REQUIRE(w.run(std::string("a = make('") + (commander ? "acu" : "tank") + "', 1, 'a')"));
+    REQUIRE(w.run(refusal));
+    const float x = w.unit("a")->position().x;
+    w.sim.set_playable_rect(outside ? x + 1.0f : x - 1.0f, 0.0f, x + 50.0f, 256.0f);
+    CHECK(w.run("assert(moho.unit_methods.SetCanBeKilled == nil)"));
+
+    REQUIRE(w.run("a:Kill()"));
+    const bool dies = refusal.empty() || (commander && outside);
+    CHECK(w.run(std::string("assert(heard_as_text() == '") + (dies ? "a dead, a killed" : "") +
+                "', heard_as_text())"));
+    CHECK(w.unit("a")->is_dying() == dies);
 }
 
 TEST_CASE("A transport's passengers die in its Kill after its SetDead, each let go first and "
