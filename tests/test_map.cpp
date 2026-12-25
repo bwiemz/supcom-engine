@@ -825,6 +825,7 @@ struct MapContents {
     u32 props = 1;
     i32 version = 56;
     f32 prop_scale = 0;
+    std::string prop_id = {};
 };
 
 std::vector<u8> map_with(const MapContents& c) {
@@ -896,7 +897,7 @@ std::vector<u8> map_with(const MapContents& c) {
     }
     words(1, c.props);
     for (u32 i = 0; i < c.props; ++i) {
-        bytes(1);
+        text(c.prop_id);
         words(12);
         words(3, std::bit_cast<u32>(c.prop_scale));
     }
@@ -1128,4 +1129,21 @@ TEST_CASE("A map's prop keeps no scale from the map file", "[map]") {
         CHECK(e.scale_z() == 1.0f);
     });
     CHECK(props == 1);
+}
+
+TEST_CASE("A map's prop takes its blueprint id in lower case with forward slashes", "[map]") {
+    for (const std::string id : {
+             "/env/evergreen/props/trees/pine06_big_prop.bp",
+             "/env/Evergreen/Props/Trees/Pine06_Big_prop.bp",
+             "\\env\\evergreen\\props\\trees\\Pine06_Big_prop.bp",
+         }) {
+        INFO(id);
+        LoadedMap m(map_with({.prop_id = id}));
+        int props = 0;
+        m.sim.entity_registry().for_each([&](const sim::Entity& e) {
+            ++props;
+            CHECK(e.blueprint_id() == "/env/evergreen/props/trees/pine06_big_prop.bp");
+        });
+        CHECK(props == 1);
+    }
 }
