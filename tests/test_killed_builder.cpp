@@ -784,3 +784,51 @@ TEST_CASE("An AssistMove that is done ends its load once and is over", "[transpo
     w.run("heard = '' Plain.CheckCanBeKilled = nil lift:Kill()");
     CHECK(w.heard() == "lift OnKilled; ");
 }
+
+TEST_CASE("A mobile build whose unit couldn't be made tries again as one at the unit cap does",
+          "[build]") {
+    World w;
+    const bool at_cap = GENERATE(false, true);
+    CAPTURE(at_cap);
+    osc::sim::ArmyBrain& army = *w.sim.get_army(0);
+    lua_State* L = w.state.raw();
+    lua_newtable(L);
+    lua_pushvalue(L, -1);
+    lua_setglobal(L, "brain");
+    army.set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
+    lua_pushstring(L, "__osc_create_building_unit");
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    lua_setglobal(L, "make_unit");
+    w.run("tries, refuse = {}, " + std::string(at_cap ? "false" : "true") + R"(
+        function brain:OnUnitCapLimitReached() heard = heard .. 'cap; ' end
+        function try(...)
+            table.insert(tries, GetGameTick())
+            if refuse then
+                refuse = false
+                return nil
+            end
+            return make_unit(unpack(arg))
+        end)");
+    lua_pushstring(L, "__osc_create_building_unit");
+    lua_getglobal(L, "try");
+    lua_rawset(L, LUA_REGISTRYINDEX);
+
+    Unit& a = w.make("a", "builder", 1, 20.5f, 20.5f);
+    army.set_unit_cap(at_cap ? 1 : 1000);
+    w.order(a, CommandType::BuildMobile, "pgen", 24.0f, 20.0f);
+    const auto tries = [&] {
+        lua_getglobal(L, "tries");
+        const int n = luaL_getn(L, -1);
+        lua_settop(L, 0);
+        return n;
+    };
+    tick_until([&] { w.sim.tick(); }, "the unit is refused", 60, [&] { return tries() == 1; });
+    CHECK(w.heard() == (at_cap ? "cap; " : ""));
+    CHECK_FALSE(a.is_building());
+    REQUIRE(a.command_queue().size() == 1);
+    army.set_unit_cap(1000);
+    CHECK(tick_until([&] { w.sim.tick(); }, "the build begins", 20,
+                     [&] { return a.is_building(); }) == 9);
+    CHECK(tries() == 2);
+    CHECK(w.heard() == (at_cap ? "cap; " : ""));
+}

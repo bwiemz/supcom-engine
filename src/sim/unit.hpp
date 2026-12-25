@@ -3253,8 +3253,9 @@ private:
     static bool lost_work(const UnitCommand& cmd, const SimContext& ctx);
     /// Whether the unit is paused, `cmd` then waiting kTaskRetryTicks.
     bool waits_paused(UnitCommand& cmd) const;
-    /// A build its army's unit cap stopped: the order `command_id` (if
-    /// still at the head -- the brain's scripts ran) waits kTaskRetryTicks.
+    /// A build its army's unit cap stopped, or a mobile one whose unit couldn't be
+    /// made: the order `command_id` (if still at the head -- scripts ran) waits
+    /// kTaskRetryTicks.
     OrderStep hold_for_unit_cap(u32 command_id);
     /// A leg of Moho's CUnitPatrolTask; done, the order goes to the back, or ends.
     OrderStep order_patrol(UnitCommand& cmd, SimContext& ctx);

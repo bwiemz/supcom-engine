@@ -2194,11 +2194,8 @@ OrderStep Unit::order_build_mobile(UnitCommand& cmd, f64 dt, SimContext& ctx, f3
         const f32 bonus = cmd.rebuild_bonus;
         switch (start_build(cmd, registry, L)) {
         case BuildStart::Started: break;
-        case BuildStart::AtCap: return hold_for_unit_cap(building);
-        case BuildStart::Failed:
-            if (!command_queue_.empty() && command_queue_.front().command_id == building)
-                command_queue_.pop_front();
-            return OrderStep::Next;
+        case BuildStart::AtCap:
+        case BuildStart::Failed: return hold_for_unit_cap(building);
         }
         if (order_step_ended()) {
             return OrderStep::Gone;
