@@ -35,6 +35,7 @@ struct UnitParams {
     f32 max_speed = 0, max_reverse = 0, max_accel = 0, max_brake = 0, max_steer = 0;
     f32 turn_rate = 0;
     f32 turn_radius = 0; // TurnRadius / turnMult; infinite for none
+    f32 max_speed_sq = 0, max_reverse_sq = 0, max_steer_sq = 0;
 };
 
 UnitParams unit_params_for(const SplineUnit& u, f32 speed_limit) {
@@ -51,7 +52,28 @@ UnitParams unit_params_for(const SplineUnit& u, f32 speed_limit) {
         u.max_steer_force != 0 ? u.max_steer_force * u.accel_mult * kAccelPerTick : p.max_accel;
     p.turn_radius =
         u.turn_radius == 0 ? std::numeric_limits<f32>::infinity() : u.turn_radius / u.turn_mult;
+    p.max_speed_sq = p.max_speed * p.max_speed;
+    p.max_reverse_sq = p.max_reverse * p.max_reverse;
+    p.max_steer_sq = p.max_steer * p.max_steer;
     return p;
+}
+
+UnitParams generate_params_for(const SplineUnit& u, PathType type, f32 speed_scale) {
+    UnitParams p = unit_params_for(u, speed_scale * u.top_speed);
+    if (type == PathType::Sidestep) {
+        p.max_accel *= 2.0f;
+        p.max_brake *= 2.0f;
+    }
+    return p;
+}
+
+f32 shallow_speed_scale(f32 layer_change_offset, f32 depth) {
+    const f32 limit = layer_change_offset * 3.0f;
+    if (!(depth > limit && depth < 0.0f)) {
+        return 1.0f;
+    }
+    const f32 share = depth / limit;
+    return share > 0.5f ? share : 0.5f;
 }
 
 /// Per-node planar geometry of SteeringParams: destination delta and normalized heading
@@ -290,16 +312,9 @@ void Spline::generate(const SplineUnit& u, const Pose& pose, const Vector3& dest
     }
 
     // Hoist loop-invariant SteeringParams derived from `u` once per generate() call.
-    // shortcut: an amphibious floater's slowing in shallow water (LayerChangeOffsetHeight)
-    // is left out; add it with naval units.
-    UnitParams up = unit_params_for(u, u.top_speed);
-    if (type == PathType::Sidestep) {
-        up.max_accel *= 2.0f;
-        up.max_brake *= 2.0f;
-    }
-    const f32 max_steer_sq = up.max_steer * up.max_steer;
-    const f32 max_speed_sq = up.max_speed * up.max_speed;
-    const f32 max_reverse_sq = up.max_reverse * up.max_reverse;
+    const UnitParams full = generate_params_for(u, type, 1.0f);
+    UnitParams slowed;
+    const bool slows = u.amphibious_floater && u.layer_change_offset < -0.5f && world.ground;
     const f32 unit_span = std::max(u.size_x, u.size_z);
 
     for (;;) {
@@ -307,6 +322,16 @@ void Spline::generate(const SplineUnit& u, const Pose& pose, const Vector3& dest
         cont_direction_ = forward;
         cont_velocity_ = velocity;
         cont_state_ = PointState::None;
+
+        const f32 speed_scale =
+            slows ? shallow_speed_scale(u.layer_change_offset,
+                                        world.ground(world.ctx, position.x, position.z) -
+                                            world.water_level)
+                  : 1.0f;
+        if (speed_scale != 1.0f) {
+            slowed = generate_params_for(u, type, speed_scale);
+        }
+        const UnitParams& up = speed_scale != 1.0f ? slowed : full;
 
         const StepParams sp = step_params_for(position, destination, forward);
         const f32 vx = velocity.x;
@@ -345,7 +370,9 @@ void Spline::generate(const SplineUnit& u, const Pose& pose, const Vector3& dest
         f32 side_x = vx - along_x;
         f32 side_z = vz - along_z;
         const f32 side_sq = side_x * side_x + side_z * side_z;
-        if (side_sq > max_steer_sq) scale_to(side_x, side_z, side_sq, up.max_steer);
+        if (side_sq > up.max_steer_sq) {
+            scale_to(side_x, side_z, side_sq, up.max_steer);
+        }
         f32 drive_x = vx - side_x;
         f32 drive_z = vz - side_z;
 
@@ -406,7 +433,7 @@ void Spline::generate(const SplineUnit& u, const Pose& pose, const Vector3& dest
         f32 move_x = accel_x + drive_x;
         f32 move_z = accel_z + drive_z;
         const f32 move_cap = backing ? up.max_reverse : up.max_speed;
-        const f32 move_cap_sq = backing ? max_reverse_sq : max_speed_sq;
+        const f32 move_cap_sq = backing ? up.max_reverse_sq : up.max_speed_sq;
         const f32 move_sq = move_x * move_x + move_z * move_z;
         if (move_sq > move_cap_sq) scale_to(move_x, move_z, move_sq, move_cap);
 

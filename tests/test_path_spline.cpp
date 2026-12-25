@@ -1,6 +1,7 @@
 // Moho's path spline (faf-re CAiPathSpline::Generate), against retail's drive
 // grid probe: a unit's position each tick as it follows the spline.
 
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
 #include "core/dmath.hpp"
@@ -271,4 +272,121 @@ TEST_CASE("Spline::brake terminates cleanly when accel_mult is zero", "[path][sp
     s.brake(u, pose, 3, SplineWorld{});
     REQUIRE_FALSE(s.nodes().empty());
     CHECK(s.nodes().size() <= 512);
+}
+
+namespace {
+
+/// Ground at `at_origin` rising `slope` a unit along z, under water at 20.
+struct Shore {
+    f32 at_origin = 0;
+    f32 slope = 0;
+};
+
+SplineWorld shore_world(const Shore& shore) {
+    SplineWorld world;
+    world.ctx = &shore;
+    world.ground = [](const void* raw, f32 /*x*/, f32 z) -> f32 {
+        const auto& s = *static_cast<const Shore*>(raw);
+        return s.at_origin + s.slope * z;
+    };
+    world.water_level = 20.0f;
+    return world;
+}
+
+SplineUnit floater(f32 layer_change_offset) {
+    SplineUnit u;
+    u.max_speed = 4.0f;
+    u.max_accel = 100.0f;
+    u.max_brake = 100.0f;
+    u.turn_rate = 90.0f;
+    u.top_speed = 4.0f;
+    u.amphibious_floater = true;
+    u.layer_change_offset = layer_change_offset;
+    return u;
+}
+
+/// Its nodes' steps along z, from the origin toward a goal straight ahead.
+std::vector<f32> steps(const SplineUnit& u, const Shore& shore, PathType type) {
+    Spline s;
+    s.generate(u, Pose{}, {0.0f, 0.0f, 60.0f}, type, false, false, shore_world(shore));
+    std::vector<f32> out;
+    f32 z = 0.0f;
+    for (const Node& n : s.nodes()) {
+        out.push_back(n.position.z - z);
+        z = n.position.z;
+    }
+    REQUIRE(out.size() == 20);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("An amphibious floater's spline slows in water shallower than three times its "
+          "LayerChangeOffsetHeight",
+          "[spline]") {
+    struct Case {
+        f32 offset;
+        f32 depth; // the ground less the water's level
+        f32 share;
+    };
+    const std::vector<Case> cases{
+        {-1.0f, -2.25f, 0.75f}, {-1.0f, -1.0f, 0.5f}, {-1.0f, -0.125f, 0.5f}, {-1.0f, -3.0f, 1.0f},
+        {-1.0f, -5.0f, 1.0f},   {-1.0f, 0.0f, 1.0f},  {-1.0f, 2.0f, 1.0f},    {-2.0f, -4.5f, 0.75f},
+        {-0.625f, -1.5f, 0.8f}, {-0.5f, -1.0f, 1.0f}, {-0.1f, -0.125f, 1.0f}, {1.0f, -1.0f, 1.0f},
+    };
+    for (const Case& c : cases) {
+        CAPTURE(c.offset, c.depth);
+        const Shore shore{20.0f + c.depth, 0.0f};
+        for (const f32 step : steps(floater(c.offset), shore, PathType::Normal)) {
+            CHECK(step == Catch::Approx(0.4f * c.share).epsilon(1e-4));
+        }
+        SplineUnit other = floater(c.offset);
+        other.amphibious_floater = false;
+        for (const f32 step : steps(other, shore, PathType::Normal)) {
+            CHECK(step == Catch::Approx(0.4f).epsilon(1e-4));
+        }
+    }
+}
+
+TEST_CASE("Each node of an amphibious floater's spline takes its speed from the depth it starts at",
+          "[spline]") {
+    const Shore shore{16.0f, 0.8f};
+    f32 z = 0.0f;
+    int full = 0;
+    int between = 0;
+    int half = 0;
+    for (const f32 step : steps(floater(-1.0f), shore, PathType::Normal)) {
+        CAPTURE(z);
+        const f32 depth = shore.at_origin + shore.slope * z - 20.0f;
+        f32 share = 1.0f;
+        if (depth > -3.0f && depth < 0.0f) {
+            share = depth < -1.5f ? depth / -3.0f : 0.5f;
+        }
+        CHECK(step == Catch::Approx(0.4f * share).epsilon(1e-3));
+        full += share == 1.0f ? 1 : 0;
+        half += share == 0.5f ? 1 : 0;
+        between += share < 1.0f && share > 0.5f ? 1 : 0;
+        z += step;
+    }
+    CHECK(full > 0);
+    CHECK(between > 0);
+    CHECK(half > 0);
+}
+
+TEST_CASE("A sidestep in shallow water keeps its doubled acceleration under the lower speed",
+          "[spline]") {
+    SplineUnit u = floater(-1.0f);
+    u.max_accel = 5.0f;
+    u.max_brake = 5.0f; // from a standstill, it is the brake that limits it
+    const Shore shallow{19.0f, 0.0f};
+    const Shore deep{10.0f, 0.0f};
+    const auto slow = steps(u, shallow, PathType::Sidestep);
+    const auto fast = steps(u, deep, PathType::Sidestep);
+    const std::vector<f32> want_slow{0.1f, 0.2f, 0.2f, 0.2f, 0.2f, 0.2f};
+    const std::vector<f32> want_fast{0.1f, 0.2f, 0.3f, 0.4f, 0.4f, 0.4f};
+    for (size_t i = 0; i < want_slow.size(); ++i) {
+        CAPTURE(i);
+        CHECK(slow[i] == Catch::Approx(want_slow[i]).epsilon(1e-4));
+        CHECK(fast[i] == Catch::Approx(want_fast[i]).epsilon(1e-4));
+    }
 }
