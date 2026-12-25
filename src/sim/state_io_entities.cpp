@@ -1676,6 +1676,7 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     enum8(w, u.pickup_phase_);
     w.ids(u.pickup_ids());
     w.ids(u.pickup_called());
+    w.ids(u.pickup_slotted());
     w.ids(u.load_requested());
     w.vec3(u.transport_cold_ ? u.transport_cold_->pickup_center : Vector3{});
     w.quat(u.transport_cold_ ? u.transport_cold_->pickup_facing : Quaternion{});
@@ -2420,13 +2421,16 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     {
         auto pids = r.ids();
         auto pcal = r.ids();
+        auto pslot = r.ids();
         auto lreq = r.ids();
         const Vector3 pc = r.vec3();
         const Quaternion pf = r.quat();
-        if (!pids.empty() || !pcal.empty() || !lreq.empty() || !is_zero_v3(pc) || !is_id_quat(pf)) {
+        if (!pids.empty() || !pcal.empty() || !pslot.empty() || !lreq.empty() || !is_zero_v3(pc) ||
+            !is_id_quat(pf)) {
             auto& tc = u.ensure_transport_cold();
             tc.pickup_ids = std::move(pids);
             tc.pickup_called = std::move(pcal);
+            tc.pickup_slotted = std::move(pslot);
             tc.load_requested = std::move(lreq);
             tc.pickup_center = pc;
             tc.pickup_facing = pf;

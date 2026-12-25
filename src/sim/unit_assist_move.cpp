@@ -127,7 +127,7 @@ OrderStep Unit::order_assist_transport(UnitCommand& cmd, SimContext& ctx) {
                 // The load's constructor: TransportLoading, OnStartTransportLoading.
                 set_unit_state("TransportLoading", true);
                 call_lua_method(L, "OnStartTransportLoading");
-                if (order_step_ended()) {
+                if (order_step_ended() || dying_) {
                     return OrderStep::Gone;
                 }
                 if (!still_head()) {

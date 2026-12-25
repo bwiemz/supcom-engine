@@ -1337,10 +1337,10 @@ bool Unit::end_gone_loading(SimContext& ctx) {
         head = command_queue_.empty() ? nullptr : &command_queue_.front(); // scripts ran
     }
     if (beam_up_ticks_ > 0 &&
-        !(head && head->type == CommandType::TransportLoad && head->target_id != entity_id()) &&
-        !(head && head->type == CommandType::TransportReverseLoad &&
-          head->target_id == entity_id()) &&
-        !(head && head->type == CommandType::AssistMove && head->assigned_id)) {
+        !(head && head->started &&
+          ((head->type == CommandType::TransportLoad && head->target_id != entity_id()) ||
+           (head->type == CommandType::TransportReverseLoad && head->target_id == entity_id()) ||
+           (head->type == CommandType::AssistMove && head->assigned_id)))) {
         abandon_beam_up(ctx.terrain, ctx.L);
         if (order_step_ended()) {
             return false;
@@ -3010,10 +3010,40 @@ bool Unit::mobile_build_unmade() const {
            command_queue_.front().type == CommandType::BuildMobile && command_queue_.front().begun;
 }
 
+void Unit::end_transport_tasks(SimContext& ctx) {
+    // The top of Moho's task stack goes first: a load before the AssistMove it runs for.
+    if (pickup_phase_ != PickupPhase::None ||
+        (has_unit_state(UnitState::AssistMoving) && has_unit_state(UnitState::TransportLoading))) {
+        finish_pickup(false, ctx.L);
+        if (order_step_ended()) {
+            return;
+        }
+    }
+    if (beam_up_ticks_ > 0) {
+        abandon_beam_up(ctx.terrain, ctx.L);
+        if (order_step_ended()) {
+            return;
+        }
+    }
+    if (has_unit_state(UnitState::AssistMoving)) {
+        end_assist_move(ctx);
+        if (order_step_ended()) {
+            return;
+        }
+    }
+    if (std::exchange(teleporting_, false)) {
+        call_lua_method(ctx.L, "OnFailedTeleport");
+    }
+}
+
 void Unit::end_work(SimContext& ctx) {
     EntityRegistry& registry = ctx.registry;
     lua_State* L = ctx.L;
     const bool unmade = mobile_build_unmade();
+    // Destroyed before this, its tasks' scripts still run (~Unit).
+    const bool before = std::exchange(destroyed_before_orders_, destroyed());
+    end_transport_tasks(ctx);
+    destroyed_before_orders_ = before;
     if (is_reclaiming()) {
         stop_reclaiming(L, &registry);
     }
