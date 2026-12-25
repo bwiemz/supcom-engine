@@ -36,12 +36,12 @@ enum class AirCombatMode : u8 {
 
 /// The geometry a tactics step looks at (so the rules can be tested alone).
 struct AirTacticsInput {
-    Vector3 position;   ///< the aircraft's
-    f32 heading = 0.0f; ///< its nose, atan2(x, z)
-    Vector3 target;     ///< the target's position
+    Vector3 position;               ///< the aircraft's
+    Vector3 nose{0.0f, 0.0f, 1.0f}; ///< its forward axis, flat, of length 1
+    Vector3 target;                 ///< the target's position
     bool target_in_air = false;
-    bool target_moved = false; ///< it moved over its last tick
-    f32 target_heading = 0.0f; ///< its nose (for an aircraft)
+    bool target_moved = false; ///< between its last two committed positions
+    Vector3 target_forward{};  ///< its committed orientation's forward axis
     bool in_map = true;        ///< the aircraft is in the playable area
     bool in_map_by_5 = true;   ///< ... and 5 inside its edge
     u32 tick = 0;
@@ -56,22 +56,29 @@ struct AirTacticsInput {
 void air_tactics(AirCombatState& state, const AirCombatRules& rules, const AirTacticsInput& in,
                  SimRandom& rng);
 
+/// The velocity ComputeAirCombatTactics asks in Combat, NormalTurn, the combat turns and Realign,
+/// flat, before its height; VecSetLength then makes it `length` long.
+struct AirRunWant {
+    Vector3 velocity;
+    f32 length = 0.0f;
+};
+/// `ahead`: where a mobile target will be (predict_ahead), none for an immobile one.
+AirRunWant air_run_want(AirCombatMode mode, const AirCombatRules& rules, const AirTacticsInput& in,
+                        const std::optional<Vector3>& ahead);
+
 /// Moho's CalcBombDrop: where the aircraft must be for a bomb dropped now
 /// with its velocity (per second) to land on `target`, falling at
 /// `gravity`; none when no fall reaches it.
 std::optional<Vector3> calc_bomb_drop(const Vector3& velocity, const Vector3& position,
                                       const Vector3& target, f32 gravity);
 
-/// Moho's bomb release gate (UnitWeapon::CanFire, winged): at the release
-/// point, within `threshold` (BombDropThreshold); half that out, only with
-/// the point behind or abeam and the target still ahead. faf-re's text has
-/// the two outer answers swapped, which drops long before the point; this is
-/// the reading under which the bombs land on the target (the design's §3.3).
-bool bomb_release_ok(const Vector3& position, f32 heading, const Vector3& release,
+/// UnitWeapon::CanFire's bomb release: nearer `release` than `threshold`, or than twice it with
+/// `release` not ahead and `target` 0.866 ahead along `forward` (QuatForwardAxis, unnormalized).
+bool bomb_release_ok(const Vector3& position, const Vector3& forward, const Vector3& release,
                      const Vector3& target, f32 threshold);
 
-/// Moho's PredictAheadBomb for a unit that doesn't spin: where `target`
-/// will be in `seconds` at its last tick's velocity.
+/// Unit::PredictAheadBomb: where `target` will be in `seconds`, its velocity turned
+/// each tick by its spin.
 Vector3 predict_ahead(const Entity& target, f32 seconds);
 
 /// A winged aircraft attacking `target` this tick: its tactics, the velocity
@@ -189,12 +196,12 @@ struct AirStepPrepass {
     bool snapshot_speed_through = false;
     bool snapshot_target_in_air = false;
     bool snapshot_target_mobile = false;
+    bool snapshot_target_moved = false;
     f32 snapshot_lift_ground = 0.0f;
     f32 snapshot_speed_mult = 1.0f;
     f32 snapshot_turn_mult = 1.0f;
     f32 snapshot_max_airspeed = 0.0f;
     f32 snapshot_elevation_target = 0.0f;
-    f32 snapshot_target_heading = 0.0f;
     f32 snapshot_target_elevation = 0.0f;
     Vector3 snapshot_pos{};
     Quaternion snapshot_ori{};
@@ -208,7 +215,10 @@ struct AirStepPrepass {
     Vector3 snapshot_motion_target{};
     EntityId snapshot_target_id{};
     Vector3 snapshot_target_pos{};
-    Vector3 snapshot_target_vel{};
+    Vector3 snapshot_target_step{};
+    Vector3 snapshot_target_spin{};
+    Quaternion snapshot_target_body{};
+    Quaternion snapshot_target_ori{};
     size_t snapshot_wp_index = 0;
     size_t snapshot_wp_count = 0;
     AirCombatState snapshot_combat{};

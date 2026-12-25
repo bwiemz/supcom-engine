@@ -1102,21 +1102,7 @@ void Unit::abort_move() {
 }
 
 Vector3 Unit::air_stop_point() const {
-    Vector3 at = pending_position();
-    const Vector3 dv = air_flight_ ? air_flight_->air_dv : Vector3{};
-    f32 vx = (air_velocity_.x - dv.x * 0.5f) * 0.1f;
-    f32 vz = (air_velocity_.z - dv.z * 0.5f) * 0.1f;
-    const f32 turn = air_turn_rate() * 0.1f;
-    const f32 c = osc::dmath::cos(turn);
-    const f32 s = osc::dmath::sin(turn);
-    for (int step = 0; step < 10; ++step) {
-        const f32 x = vx * c + vz * s;
-        vz = vz * c - vx * s;
-        vx = x;
-        at.x += vx;
-        at.z += vz;
-    }
-    return at;
+    return predict_ahead(*this, 1.0f);
 }
 
 void Unit::update_speed_through() {
