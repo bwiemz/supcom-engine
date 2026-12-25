@@ -282,10 +282,10 @@ void StateIO::save(StateWriter& w, const ArmyBrain& a, const SimState& sim) {
     w.f64v(a.handicap_);
     w.f64v(a.extra_storage_mass_);
     w.f64v(a.extra_storage_energy_);
-    w.f64v(a.pending_mass_);
-    w.f64v(a.pending_energy_);
-    w.f64v(a.bank_mass_);
-    w.f64v(a.bank_energy_);
+    w.f32v(a.pending_.mass);
+    w.f32v(a.pending_.energy);
+    w.f32v(a.bank_.mass);
+    w.f32v(a.bank_.energy);
     {
         // dense_alliances_, dense_alliance_set_mask_, ally_mask_, enemy_mask_, neutral_mask_:
         // derived from index_ and alliances_ (restored by sync_dense_alliances on load).
@@ -390,10 +390,10 @@ void StateIO::load(StateReader& r, ArmyBrain& a, SimState& sim) {
     a.handicap_ = r.f64v();
     a.extra_storage_mass_ = r.f64v();
     a.extra_storage_energy_ = r.f64v();
-    a.pending_mass_ = r.f64v();
-    a.pending_energy_ = r.f64v();
-    a.bank_mass_ = r.f64v();
-    a.bank_energy_ = r.f64v();
+    a.pending_.mass = r.f32v();
+    a.pending_.energy = r.f32v();
+    a.bank_.mass = r.f32v();
+    a.bank_.energy = r.f32v();
     a.alliances_.clear();
     const size_t alliances = r.size(8);
     for (size_t i = 0; i < alliances; ++i) {

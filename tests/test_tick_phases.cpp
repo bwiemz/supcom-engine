@@ -1380,6 +1380,85 @@ TEST_CASE("SetArmyEconomy is income at the next economy, stored through it, as G
     CHECK(w.number("stE") == Catch::Approx(std::clamp(c.energy + c.income_energy, 0.0, 4000.0)));
 }
 
+TEST_CASE("An army's income is the float sum of what each source banks, in the order they bank",
+          "[tick-phases][economy]") {
+    Phases w;
+    w.brain("brain", 0);
+    osc::sim::ArmyBrain& army = *w.sim.get_army(0);
+    army.set_extra_storage(1000.0, 1000.0);
+    Unit& unit = w.make("unit", "tank", 1, 100.0f, 100.0f);
+    unit.economy().production_active = true;
+    unit.economy().production_mass = 0.6;
+    unit.economy().reclaim_mass = 7.8f;
+    w.sim.tick();
+    REQUIRE(army.economy().mass.income == 0.0);
+
+    unit.award_reclaim(&army, 1.0f, 3.0f);
+    unit.economy().consumption_request.granted = {5.2f, 0.0f};
+    unit.set_consumption_active(false, &army);
+    REQUIRE(w.run("brain:GiveResource('MASS', 1.9) SetArmyEconomy('ARMY_1', 4.6, 0)"));
+    w.sim.tick();
+    REQUIRE(w.run("income = brain:GetEconomyIncome('MASS')"));
+
+    f32 banked = 0.6f * 0.1f;
+    for (const f32 tick : {7.8f * (1.0f / 3.0f), 5.2f, 1.9f, 4.6f}) {
+        banked += tick;
+    }
+    CHECK(w.number("income") == banked);
+    CHECK(army.economy().mass.stored == banked);
+    CHECK(army.economy().mass.income == banked / 0.1);
+}
+
+TEST_CASE("What a tick's Lua threads give is banked before what its units produce",
+          "[tick-phases][economy]") {
+    Phases w;
+    w.brain("brain", 0);
+    w.sim.get_army(0)->set_extra_storage(1000.0, 1000.0);
+    REQUIRE(w.run("ForkThread(function()"
+                  "   brain:GiveResource('MASS', 4.4) SetArmyEconomy('ARMY_1', 3.3, 0)"
+                  " end)"));
+    Unit& unit = w.make("unit", "tank", 1, 100.0f, 100.0f);
+    unit.economy().production_active = true;
+    unit.economy().production_mass = 3.2;
+    w.sim.tick();
+    w.sim.tick();
+    const f32 given = 4.4f + 3.3f;
+    const f32 produced = 3.2f * 0.1f;
+    REQUIRE(given + produced != produced + 4.4f + 3.3f);
+    CHECK(w.sim.get_army(0)->economy().mass.stored == given + produced);
+}
+
+TEST_CASE("The brain's economy figures are the tick's own floats", "[tick-phases][economy]") {
+    Phases w;
+    w.brain("brain", 0);
+    osc::sim::ArmyBrain& army = *w.sim.get_army(0);
+    army.set_stored_resources(0.0, 1.5);
+    Unit& builder = w.make("builder", "tank", 1, 100.0f, 100.0f);
+    builder.economy().consumption_active = true;
+    builder.economy().consumption_mass = 0.1;
+    builder.economy().consumption_energy = 29.0;
+    Unit& radar = w.make("radar", "tank", 1, 110.0f, 100.0f);
+    radar.economy().consumption_active = true;
+    radar.economy().consumption_energy = 19.0;
+    REQUIRE(w.run("brain:GiveResource('MASS', 10) brain:GiveResource('ENERGY', 0.7)"));
+    w.sim.tick();
+    REQUIRE(w.run("income = brain:GetEconomyIncome('ENERGY')"
+                  " asked = brain:GetEconomyRequested('ENERGY')"
+                  " used = brain:GetEconomyUsage('ENERGY')"
+                  " trend = brain:GetEconomyTrend('ENERGY')"));
+
+    const osc::sim::GrantRatios& g = army.grant_ratios();
+    REQUIRE_FALSE(g.mass_limits);
+    REQUIRE(g.dual < 1.0f);
+    const f32 both = 2.9f;
+    const f32 one = 1.9f;
+    const f32 used = both * g.dual + one * g.single;
+    CHECK(w.number("income") == 0.7f);
+    CHECK(w.number("asked") == both + one);
+    CHECK(w.number("used") == used);
+    CHECK(w.number("trend") == 0.7f - used);
+}
+
 TEST_CASE("An army's overflow reaches a higher-index ally that tick, a lower-index one the next",
           "[tick-phases]") {
     const int giver = GENERATE(0, 1);

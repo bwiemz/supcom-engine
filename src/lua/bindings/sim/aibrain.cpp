@@ -373,8 +373,8 @@ static int brain_GetArmyStartPos(lua_State* L) {
 // keeps each tick's income, request and use). Retail's AI multiplies them by
 // 10 against per-second drains (EconomyBuildConditions), and its economy bar
 // by GetSimTicksPerSecond.
-static f64 per_tick(f64 per_second) {
-    return per_second * sim::SimState::SECONDS_PER_TICK;
+static f32 per_tick(f64 per_second) {
+    return static_cast<f32>(per_second * sim::SimState::SECONDS_PER_TICK);
 }
 
 static int brain_GetEconomyIncome(lua_State* L) {
@@ -403,7 +403,9 @@ static int brain_GetEconomyUsage(lua_State* L) {
 static int brain_GetEconomyTrend(lua_State* L) {
     auto* brain = check_brain(L);
     const char* res = luaL_checkstring(L, 2);
-    lua_pushnumber(L, brain ? per_tick(brain->get_economy_trend(res)) : 0.0);
+    lua_pushnumber(L, brain ? per_tick(brain->get_economy_income(res)) -
+                                  per_tick(brain->get_economy_usage(res))
+                            : 0.0f);
     return 1;
 }
 
@@ -426,11 +428,11 @@ static int brain_GiveResource(lua_State* L) {
     if (!brain) return 0;
     const char* res = luaL_checkstring(L, 2);
     // Moho's cfunc_CAiBrainGiveResourceL banks it: income at the next economy, then storage.
-    const f64 per_second = luaL_checknumber(L, 3) / sim::SimState::SECONDS_PER_TICK;
+    const auto amount = static_cast<f32>(luaL_checknumber(L, 3));
     if (std::strcmp(res, "ENERGY") == 0 || std::strcmp(res, "Energy") == 0) {
-        brain->bank(0.0, per_second);
+        brain->bank({0.0f, amount});
     } else if (std::strcmp(res, "MASS") == 0 || std::strcmp(res, "Mass") == 0) {
-        brain->bank(per_second, 0.0);
+        brain->bank({amount, 0.0f});
     }
     return 0;
 }

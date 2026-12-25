@@ -4852,8 +4852,7 @@ static int l_SetArmyEconomy(lua_State* L) {
     f64 energy = luaL_checknumber(L, 3);
     auto* brain = sim ? sim->get_army(army) : nullptr;
     if (brain) {
-        brain->bank(mass / sim::SimState::SECONDS_PER_TICK,
-                    energy / sim::SimState::SECONDS_PER_TICK);
+        brain->bank({static_cast<f32>(mass), static_cast<f32>(energy)});
     }
     return 0;
 }
