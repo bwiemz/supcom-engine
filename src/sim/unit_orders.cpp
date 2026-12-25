@@ -164,7 +164,8 @@ bool build_blocked_by_lobby_rules(const Unit& builder, const UnitCommand& cmd,
     return false;
 }
 
-/// Moho's Unit::CanBuild.
+} // namespace
+
 bool unit_can_build(lua_State* L, const Unit& builder, const UnitCommand& cmd,
                     const SimContext& ctx) {
     if (!blueprint_can_build(L, builder.blueprint_id(), cmd.blueprint_id) ||
@@ -182,6 +183,8 @@ bool unit_can_build(lua_State* L, const Unit& builder, const UnitCommand& cmd,
     lua_settop(L, top);
     return !builder.build_restriction().matches(categories);
 }
+
+namespace {
 
 /// Moho's IAiCommandDispatchImpl::DispatchTask for a build.
 bool dispatch_makes_build_task(lua_State* L, const Unit& builder, const UnitCommand& cmd,
