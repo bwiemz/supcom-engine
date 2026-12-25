@@ -301,6 +301,8 @@ public:
     void drop_adjacency(Unit& unit);
     /// Moho's CAiTransportImpl::TransportDetachAllUnits (ai/CAiTransportImpl.cpp:1533).
     void detach_all_units(Unit& transport, bool destroy_some);
+    /// ~Unit of a transport destroyed without a kill: the end of the units still aboard.
+    void destroy_cargo(Unit& transport);
     /// Moho's CAiTransportImpl::TransportDetachUnit.
     void transport_detach_unit(Unit& transport, Unit& unit, const map::Terrain* terrain = nullptr);
     /// A killed unit: its army's loss, and the kill for the killer's army if
