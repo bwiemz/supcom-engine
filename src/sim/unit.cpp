@@ -7340,10 +7340,10 @@ MissileCost missile_cost(lua_State* L, const std::string& projectile_bp_id) {
 } // namespace
 
 Weapon* Unit::silo_weapon(bool nuke) const {
-    for (const auto& w : weapons_) {
-        if (w->enabled && w->counted_projectile && w->nuke_weapon == nuke) return w.get();
-    }
-    return nullptr;
+    const auto last = std::find_if(weapons_.rbegin(), weapons_.rend(), [nuke](const auto& w) {
+        return w->counted_projectile && !w->projectile_bp_id.empty() && w->nuke_weapon == nuke;
+    });
+    return last == weapons_.rend() ? nullptr : last->get();
 }
 
 i32 Unit::silo_max_storage(bool nuke) const {
@@ -7357,7 +7357,9 @@ i32 Unit::silo_build_count(bool nuke) const {
 }
 
 bool Unit::order_silo_build(bool nuke) {
-    if (!silo_weapon(nuke) || silo_ammo(nuke) + silo_build_count(nuke) >= silo_max_storage(nuke)) {
+    const Weapon* weapon = silo_weapon(nuke);
+    if (!weapon || !weapon->enabled ||
+        silo_ammo(nuke) + silo_build_count(nuke) >= weapon->max_projectile_storage) {
         return false;
     }
     ensure_silo().silo_orders.push_back(nuke);

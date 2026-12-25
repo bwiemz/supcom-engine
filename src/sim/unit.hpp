@@ -1622,8 +1622,8 @@ public:
     /// Builds of that kind ordered and not yet finished (the one under way
     /// included), as GetMissileInfo reports them.
     i32 silo_build_count(bool nuke) const;
-    /// The first enabled counted weapon of that kind: the one the silo
-    /// builds for. Null when there is none.
+    /// The last counted weapon of that kind with a projectile, switched on or
+    /// not: the one the silo builds for. Null when there is none.
     Weapon* silo_weapon(bool nuke) const;
     /// That kind's storage: its silo weapon's MaxProjectileStorage (0 with none).
     i32 silo_max_storage(bool nuke) const;

@@ -1,5 +1,6 @@
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
@@ -204,4 +205,58 @@ TEST_CASE("A paused silo holds its stage: the economy grants its request once, a
     s.run_to(46);
     CHECK(s.events == "2: start;46: end armed;");
     CHECK(s.silo->nuke_silo_ammo() == 1);
+}
+
+TEST_CASE("A silo builds for its kind's last counted weapon with a projectile, on or off, and "
+          "holds as many as that one stores",
+          "[silo][silo-stages]") {
+    const bool off = GENERATE(false, true);
+    CAPTURE(off);
+    Launcher s(5);
+    const auto add = [&](bool nuke, int storage, const char* projectile) {
+        auto w = std::make_unique<osc::sim::Weapon>();
+        w->counted_projectile = true;
+        w->nuke_weapon = nuke;
+        w->max_projectile_storage = storage;
+        w->projectile_bp_id = projectile;
+        w->weapon_index = static_cast<int>(s.silo->weapons().size());
+        s.silo->add_weapon(std::move(w));
+    };
+    add(true, 2, "missile");
+    add(false, 7, "missile");
+    add(true, 9, "");
+    s.silo->weapons()[1]->enabled = !off;
+    CHECK(s.silo->silo_max_storage(true) == 2);
+    CHECK(s.silo->silo_max_storage(false) == 7);
+    CHECK(s.silo->order_silo_build(true) == !off);
+    CHECK(s.silo->order_silo_build(true) == !off);
+    CHECK_FALSE(s.silo->order_silo_build(true));
+    s.run_to(2);
+    CHECK(s.silo->silo_building() == !off);
+    if (!off) {
+        CHECK(s.silo->silo_build().weapon == 1);
+    }
+}
+
+TEST_CASE("A missile ordered before its weapon was switched off is built; one ordered while it is "
+          "off is refused",
+          "[silo][silo-stages]") {
+    const osc::u32 off_at = GENERATE(0u, 1u, 10u);
+    CAPTURE(off_at);
+    Launcher s(5);
+    s.silo->order_silo_build(true);
+    s.run_to(off_at);
+    s.silo->weapons().front()->enabled = false;
+    CHECK(s.silo->silo_max_storage(true) == 5);
+    REQUIRE(s.state
+                .do_string("assert(silo:GetMissileInfo().nukeSiloMaxStorageCount == 5,"
+                           " 'its storage reads 0')")
+                .ok());
+    CHECK_FALSE(s.silo->order_silo_build(true));
+    CHECK(s.silo->silo_build_count(true) == 1);
+    s.run_to(40);
+    CHECK(s.events == "2: start;33: end armed;");
+    CHECK(s.silo->nuke_silo_ammo() == 1);
+    s.silo->weapons().front()->enabled = true;
+    CHECK(s.silo->order_silo_build(true));
 }

@@ -635,6 +635,7 @@ TEST_CASE("ProcessInfo sets the fire state, toggles a script bit and orders a mi
         auto launcher = std::make_unique<osc::sim::Weapon>();
         launcher->enabled = true;
         launcher->counted_projectile = true;
+        launcher->projectile_bp_id = "missile";
         launcher->nuke_weapon = nuke;
         launcher->max_projectile_storage = 5;
         w.unit(id).add_weapon(std::move(launcher));
@@ -712,6 +713,7 @@ TEST_CASE("ProcessInfo's silo builds are ordered by the value add", "[simcallbac
         auto launcher = std::make_unique<osc::sim::Weapon>();
         launcher->enabled = true;
         launcher->counted_projectile = true;
+        launcher->projectile_bp_id = "missile";
         launcher->nuke_weapon = nuke;
         launcher->max_projectile_storage = 5;
         w.unit(id).add_weapon(std::move(launcher));
