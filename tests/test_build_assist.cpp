@@ -2162,3 +2162,30 @@ TEST_CASE("A repairer that must face a unit under construction looks first at th
         CHECK(r.works() == factory);
     }
 }
+
+TEST_CASE("A repair heals by the build step of its target's maximum health, in the original's "
+          "order of operations",
+          "[build][assist][repair][heal]") {
+    struct Case {
+        osc::f32 max_health;
+        osc::f32 build_time;
+        osc::f32 rate;
+        osc::f32 after;
+    };
+    const Case c =
+        GENERATE(Case{1100.0f, 350.0f, 5.0f, 2.57142854f}, Case{100.0f, 100.0f, 20.0f, 3.00000024f},
+                 Case{100.0f, 100.0f, 0.0f, 1.0f});
+    CAPTURE(c.max_health);
+    AssistSim w;
+    run(w.L, "__blueprints.site.Economy.BuildTime = " + std::to_string(c.build_time));
+    w.site->set_is_being_built(false);
+    w.site->set_fraction_complete(1.0f);
+    w.site->set_max_health(c.max_health);
+    w.site->set_health(1.0f);
+    Unit* eng = w.engineer("eng", 16.0f);
+    eng->set_build_rate(c.rate);
+    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
+    tick_until([&] { w.sim.tick(); }, "the repair starts", 10, [&] { return eng->is_repairing(); });
+    CHECK(w.site->health() == c.after);
+    CHECK(w.site->fraction_complete() == 1.0f);
+}

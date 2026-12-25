@@ -3588,9 +3588,9 @@ bool Unit::progress_repair(f64 dt, EntityRegistry& registry, lua_State* L,
         return true;
     }
 
-    // heal_per_tick = (build_rate / build_time) * max_health * dt * efficiency
-    f32 heal_rate = build_rate_ / static_cast<f32>(repair_build_time);
-    f32 heal_amount = heal_rate * target->max_health() * static_cast<f32>(dt) * efficiency;
+    // Moho's build step (ComputeBuildProgressDelta), in its order of operations
+    f32 step = 1.0f / (static_cast<f32>(repair_build_time) / build_rate_) * efficiency *
+               static_cast<f32>(dt);
 
     // Moho's CBuildTaskHelper::UpdateWorkProgress: a SHIELD unit's focus entity is its bubble.
     const bool damaged = target->health() < target->max_health();
@@ -3611,7 +3611,7 @@ bool Unit::progress_repair(f64 dt, EntityRegistry& registry, lua_State* L,
             if (mult != 0.0f) {
                 if (damaged) {
                     mult *= 2.0f;
-                    heal_amount *= 0.5f;
+                    step *= 0.5f;
                 }
                 const f32 regen = script_number(L, *bubble, "RegenRate") * static_cast<f32>(dt);
                 // FA-Binary-Patches section/Fixes/ShieldRepairEfficiency.cpp
@@ -3628,13 +3628,13 @@ bool Unit::progress_repair(f64 dt, EntityRegistry& registry, lua_State* L,
     if (efficiency != 0.0f && target_unit.short_of_fuel()) {
         f32 fuel = target_unit.fuel_recharge_rate_ / target_unit.fuel_use_time_ * 0.1f;
         if (damaged) {
-            heal_amount *= 0.5f;
+            step *= 0.5f;
             fuel *= 0.5f;
         }
         target_unit.fuel_ratio_ = std::min(fuel + target_unit.fuel_ratio_, 1.0f);
     }
 
-    target->adjust_health(heal_amount);
+    target_unit.materialize(step);
     if (is_repairing()) { // OnHealthChanged may have ended it
         work_progress_ = target->health() / target->max_health();
     }
