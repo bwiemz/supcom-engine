@@ -118,14 +118,16 @@ inline std::vector<u8> make_xgs(u32* rpc_code = nullptr, u8 music_limit = 1, u8 
 /// (0x40 pitch, 0x80 volume); `new_variation_on_loop` picks a wave per loop.
 inline std::vector<u8> make_xsb(const std::string& wave_bank, u32 rpc_code = 1234,
                                 u16 click_category = 0, u8 click_priority = 0,
-                                u8 variation_flags = 0x40, bool new_variation_on_loop = false) {
+                                u8 variation_flags = 0x40, bool new_variation_on_loop = false,
+                                const std::string& bank = "Test",
+                                const std::string& click_cue = "Click") {
     Bytes b;
     b.tag("SDBK").u16_(43).u16_(43).u16_(0).zeros(8).u8_(1);
     b.u16_(1).u16_(1).u16_(0).u16_(2); // simple, complex, unknown, total
     b.u8_(1).u16_(2).u16_(0).u16_(0);  // wave banks, sounds, name length, unknown
     const size_t offs = b.pos();       // simple, complex, names, ?, variation, transition,
     b.zeros(10 * 4);                   // wave bank names, hash, name index, sounds
-    b.name64("Test");
+    b.name64(bank);
 
     const size_t wb_names = b.pos();
     b.name64(wave_bank);
@@ -158,7 +160,7 @@ inline std::vector<u8> make_xsb(const std::string& wave_bank, u32 rpc_code = 123
     b.u8_(0x04).u32_(static_cast<u32>(complex_sound)).u32_(0xFFFFFFFF).u8_(2).u16_(10).u16_(300).u8_(2 << 3);
 
     const size_t click = b.pos();
-    b.cstr("Click");
+    b.cstr(click_cue);
     const size_t shot = b.pos();
     b.cstr("Shot");
     const size_t name_index = b.pos();

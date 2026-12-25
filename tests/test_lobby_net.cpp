@@ -18,6 +18,11 @@ extern "C" {
 #include <lua.h>
 }
 
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/resource.h>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <functional>
@@ -920,3 +925,110 @@ TEST_CASE("Those who connect and never join make way for a player", "[lobby][sec
     CHECK(a.net.joined());
     for (const auto s : silent) osc::sim::net::close_socket(s);
 }
+
+TEST_CASE("Game messages waiting for a game are bounded", "[lobby][security]") {
+    g_transport = GENERATE(osc::sim::LobbyTransport::Tcp, osc::sim::LobbyTransport::Udp);
+    Meshed m(2);
+    Side& host = *m.host;
+    Side& alice = *m.clients[0];
+    Side& bob = *m.clients[1];
+    const std::vector<Side*> all = m.sides();
+    const osc::u32 alice_uid = alice.net.local_uid();
+    const osc::u32 bob_uid = bob.net.local_uid();
+    const auto send_frames = [](Side& from, int count) {
+        for (int i = 0; i < count; ++i) {
+            from.net.send_game(bytes("frame"));
+        }
+    };
+
+    SECTION("a faster peer's frames wait for the game") {
+        send_frames(alice, 1000);
+        alice.net.broadcast(bytes("sent"));
+        send_frames(host, 1000);
+        host.net.broadcast(bytes("sent"));
+        REQUIRE(pump(
+            all, [&] { return host.saw(Kind::Data, alice_uid) && alice.saw(Kind::Data, 0); },
+            10000));
+        CHECK(host.net.take_game().size() == 1000);
+        CHECK(alice.net.take_game().size() == 1000);
+        CHECK(host.net.peers().size() == 2);
+        CHECK(alice.net.joined());
+    }
+    SECTION("the host cuts off a peer that sends too many") {
+        send_frames(alice, 3000);
+        CHECK(pump(all, [&] { return host.saw(Kind::PeerLeft, alice_uid); }, 10000));
+        CHECK(host.net.take_game().size() == 1024);
+        CHECK(bob.net.joined());
+    }
+    SECTION("or too many bytes") {
+        const std::vector<osc::u8> big(1u << 20, 0x5A);
+        for (int i = 0; i < 24 && !host.saw(Kind::PeerLeft, alice_uid); ++i) {
+            alice.net.send_game(big);
+            REQUIRE(pump(
+                all,
+                [&] { return !bob.net.take_game().empty() || host.saw(Kind::PeerLeft, alice_uid); },
+                10000));
+        }
+        CHECK(host.saw(Kind::PeerLeft, alice_uid));
+        CHECK(host.net.take_game().size() == 16);
+    }
+    SECTION("a client bounds what its host sends") {
+        send_frames(host, 3000);
+        CHECK(pump(all, [&] { return alice.saw(Kind::ConnectionFailed, 0); }, 10000));
+        CHECK(alice.net.take_game().size() == 1024);
+    }
+    SECTION("and what the host relays from each player, keeping the host") {
+        alice.net.unlink(bob_uid);
+        bob.net.unlink(alice_uid);
+        REQUIRE(pump(all, [&] { return m.linked(0); }));
+        size_t at_host = 0;
+        for (int batch = 1; batch <= 30; ++batch) {
+            send_frames(bob, 100);
+            REQUIRE(pump(
+                all,
+                [&] {
+                    at_host += host.net.take_game().size();
+                    return at_host == static_cast<size_t>(batch) * 100;
+                },
+                10000));
+        }
+        bob.net.broadcast(bytes("sent"));
+        REQUIRE(pump(all, [&] { return alice.saw(Kind::Data, bob_uid); }, 10000));
+        CHECK(alice.net.take_game().size() == 1024);
+        CHECK(alice.net.joined());
+        CHECK(alice.net.peers().size() == 2);
+    }
+}
+
+#ifndef _WIN32
+TEST_CASE("A lobby's sockets may be numbered past select's sets", "[lobby][security]") {
+    g_transport = osc::sim::LobbyTransport::Tcp;
+    rlimit before{};
+    REQUIRE(getrlimit(RLIMIT_NOFILE, &before) == 0);
+    rlimit raised = before;
+    raised.rlim_cur = std::max<rlim_t>(before.rlim_cur, FD_SETSIZE + 64);
+    if (before.rlim_max < raised.rlim_cur) {
+        SKIP("the descriptor limit can't be raised");
+    }
+    REQUIRE(setrlimit(RLIMIT_NOFILE, &raised) == 0);
+    std::vector<int> held;
+    while (held.empty() || held.back() < FD_SETSIZE) {
+        const int fd = open("/dev/null", O_RDONLY);
+        REQUIRE(fd >= 0);
+        held.push_back(fd);
+    }
+    {
+        Side host("Host");
+        REQUIRE(host.net.host(0, 1));
+        Side alice("Alice");
+        REQUIRE(alice.net.join("127.0.0.1", host.net.port()));
+        REQUIRE(pump({&host, &alice}, [&] { return alice.net.joined(); }));
+        alice.net.broadcast(bytes("high"));
+        CHECK(pump({&host, &alice}, [&] { return host.saw(Kind::Data, 1); }));
+    }
+    for (const int fd : held) {
+        close(fd);
+    }
+    CHECK(setrlimit(RLIMIT_NOFILE, &before) == 0);
+}
+#endif

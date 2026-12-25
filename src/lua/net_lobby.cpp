@@ -1,6 +1,7 @@
 #include "lua/net_lobby.hpp"
 
 #include "lua/lobby_wire.hpp"
+#include "lua/moho_bindings.hpp"
 #include "lua/mp_net_state.hpp"
 #include "lua/special_files.hpp"
 #include "sim/lan_discovery.hpp"
@@ -866,6 +867,7 @@ int net_lobby_LaunchGame(lua_State* L, NetLobby& lobby) {
             spdlog::warn("lobby LaunchGame: {}", lua_tostring(L, -1));
             lua_pop(L, 1);
         }
+        mark_lobby_launch(L);
     }
     // Last: the scripts tear their lobby down here (retail's destroys this
     // object), so nothing after may touch it

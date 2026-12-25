@@ -53,7 +53,8 @@ void push_task_class(lua_State* L, const std::string& task_name) {
         lua_pushstring(L, path.c_str());
         if (lua_pcall(L, 1, 1, 0) != 0 || !lua_istable(L, -1)) return false;
         lua_pushstring(L, name.c_str());
-        lua_gettable(L, -2);
+        // Raw, as Moho's LuaObject::GetByName: a module's missing key would raise (config.lua)
+        lua_rawget(L, -2);
         if (!lua_istable(L, -1)) return false;
         lua_replace(L, top + 1);
         lua_settop(L, top + 1);

@@ -2658,6 +2658,7 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
     }
     // EntityRegistry's derived unit indexes (command_holders_, command_holders_dirty_,
     // next_command_holder_version_, favors_water_epoch_, captors_by_target_, captors_dirty_,
+    // guards_by_target_, guards_dirty_,
     // staging_platforms_, staging_platforms_dirty_, raised_platform_structures_,
     // raised_platform_structures_dirty_, max_skirt_reach_, max_skirt_reach_dirty_,
     // target_grid_width_, target_grid_height_, target_cells_, target_army_counts_,

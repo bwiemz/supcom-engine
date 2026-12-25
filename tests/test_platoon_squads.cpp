@@ -19,6 +19,7 @@ extern "C" {
 #include <lua.h>
 }
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <vector>
@@ -676,4 +677,132 @@ TEST_CASE("A platoon's target priorities are freed with it", "[platoon][sim]") {
     const auto after = state.do_string("assert(held() == 2, 'after the tick: ' .. held())");
     INFO((after.ok() ? std::string() : after.error().message));
     CHECK(after.ok());
+}
+
+namespace {
+
+struct TankWorld {
+    osc::lua::LuaState state;
+    osc::blueprints::BlueprintStore store{state.raw()};
+    osc::sim::SimState sim{state.raw(), &store};
+
+    TankWorld() {
+        lua_State* L = state.raw();
+        osc::lua::register_moho_bindings(state, sim);
+        osc::lua::register_sim_bindings(state, sim);
+        std::vector<osc::u16> heights(65 * 65, 1280);
+        osc::map::Heightmap hm(64, 64, 1.0f / 128.0f, std::move(heights));
+        sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
+        sim.add_army("ARMY_1", "ARMY_1");
+        sim.add_army("ARMY_2", "ARMY_2");
+        sim.set_victory_condition("sandbox");
+        REQUIRE(state
+                    .do_string("return {BlueprintId = 'tank', Categories = {'LAND', 'MOBILE'},"
+                               " Defense = {MaxHealth = 100}, SizeX = 0.8, SizeY = 0.5,"
+                               " SizeZ = 0.8, Footprint = {SizeX = 1, SizeZ = 1},"
+                               " Physics = {MotionType = 'RULEUMT_Land', MaxSpeed = 4}}")
+                    .ok());
+        store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+        lua_pop(L, 1);
+        store.expose_to_lua(L);
+        REQUIRE(state
+                    .do_string("Plain = setmetatable({}, {__index = moho.unit_methods})"
+                               " Plain.__index = Plain")
+                    .ok());
+        lua_pushstring(L, "__osc_unit_script_classes");
+        lua_newtable(L);
+        lua_pushstring(L, "tank");
+        lua_getglobal(L, "Plain");
+        lua_rawset(L, -3);
+        lua_rawset(L, LUA_REGISTRYINDEX);
+        for (int army = 0; army < 2; ++army) {
+            lua_newtable(L);
+            lua_pushstring(L, "_c_object");
+            lua_pushlightuserdata(L, sim.get_army(army));
+            lua_rawset(L, -3);
+            lua_newtable(L);
+            lua_pushstring(L, "__index");
+            lua_getglobal(L, "moho");
+            lua_pushstring(L, "aibrain_methods");
+            lua_rawget(L, -2);
+            lua_remove(L, -2);
+            lua_rawset(L, -3);
+            lua_setmetatable(L, -2);
+            lua_pushvalue(L, -1);
+            sim.get_army(army)->set_lua_table_ref(luaL_ref(L, LUA_REGISTRYINDEX));
+            lua_setglobal(L, army == 0 ? "brain" : "brain2");
+        }
+    }
+
+    void run(const char* code) {
+        const auto ran = state.do_string(code);
+        INFO((ran.ok() ? std::string() : ran.error().message));
+        REQUIRE(ran.ok());
+    }
+};
+
+} // namespace
+
+TEST_CASE("A freed unit leaves every platoon that holds it", "[sim][platoon]") {
+    TankWorld w;
+    w.run(R"(
+        pool = brain:MakePlatoon('ArmyPool', '')
+        pool:UniquelyNamePlatoon('ArmyPool')
+        units = {}
+        for i = 1, 40 do units[i] = CreateUnit('tank', 1, 4 + i, 10, 20) end
+        borrowed = brain2:MakePlatoon('', '')
+        borrowed:UniquelyNamePlatoon('Borrowed')
+        brain2:AssignUnitsToPlatoon(borrowed, {units[2], units[3]}, 'Attack', 'AttackFormation')
+        function listed(p)
+            local ids = {}
+            for _, u in ipairs(p:GetPlatoonUnits()) do table.insert(ids, moho.entity_methods.GetEntityId(u)) end
+            return table.concat(ids, ',')
+        end
+    )");
+    ArmyBrain& army = *w.sim.get_army(0);
+    ArmyBrain& army2 = *w.sim.get_army(1);
+    Platoon* pool = army.army_pool();
+    Platoon* borrowed = army2.find_platoon_by_name("Borrowed");
+    REQUIRE(pool != nullptr);
+    REQUIRE(borrowed != nullptr);
+    const std::vector<EntityId> made = pool->unit_ids();
+    REQUIRE(made.size() == 40);
+    for (const EntityId id : made) {
+        pool->set_unit_squad(id, "Guard");
+        pool->set_unit_formation(id, "GrowthFormation");
+    }
+    REQUIRE(borrowed->unit_ids() == std::vector<EntityId>{made[1], made[2]});
+
+    const std::vector<std::vector<size_t>> deaths = {
+        {0}, {1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31, 33, 35, 37, 39}};
+    std::vector<EntityId> alive = made;
+    for (const auto& batch : deaths) {
+        std::vector<EntityId> dead;
+        for (const size_t i : batch) {
+            dead.push_back(made[i]);
+            std::erase(alive, made[i]);
+            const std::string destroy =
+                "moho.entity_methods.Destroy(units[" + std::to_string(i + 1) + "])";
+            w.run(destroy.c_str());
+        }
+        w.run("before, borrowed_before = listed(pool), listed(borrowed)");
+        w.sim.tick();
+        w.run("assert(listed(pool) == before, listed(pool))"
+              "assert(listed(borrowed) == borrowed_before, listed(borrowed))");
+        CHECK(pool->unit_ids() == alive);
+        for (const EntityId id : dead) {
+            CHECK_FALSE(pool->has_unit(id));
+            CHECK_FALSE(borrowed->has_unit(id));
+            CHECK(pool->get_unit_squad(id).empty());
+            CHECK(pool->unit_formation(id).empty());
+            CHECK(army.find_unit_platoon(id) == nullptr);
+            CHECK(army2.find_unit_platoon(id) == nullptr);
+        }
+        for (const EntityId id : alive) {
+            CHECK(pool->get_unit_squad(id) == "Guard");
+            CHECK(army.find_unit_platoon(id) == pool);
+        }
+    }
+    CHECK(borrowed->unit_ids() == std::vector<EntityId>{made[2]});
+    CHECK(borrowed->get_unit_squad(made[2]) == "Attack");
 }

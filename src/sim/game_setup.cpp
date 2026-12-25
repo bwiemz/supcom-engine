@@ -17,6 +17,28 @@ int read_int(ByteReader& r) {
 
 } // namespace
 
+bool cheats_allowed(const GameOptionsConfig& options) {
+    bool allowed = false;
+    for (const auto& [key, value] : options.values) {
+        if (key == kCheatsFlagOption) {
+            return value.bool_value;
+        }
+        if (key == "CheatsEnabled") {
+            allowed = value.type == GameOptionValue::Type::String && value.string_value == "true";
+        }
+    }
+    return allowed;
+}
+
+void set_cheats_allowed(GameOptionsConfig& options, bool allowed) {
+    std::erase_if(options.values,
+                  [](const auto& entry) { return entry.first == kCheatsFlagOption; });
+    if (cheats_allowed(options) != allowed) {
+        options.configured = true;
+        options.set_bool(kCheatsFlagOption, allowed);
+    }
+}
+
 std::vector<std::string> session_army_names(const GameSetup& setup,
                                             const std::vector<std::string>& scenario_armies) {
     std::vector<std::string> names;

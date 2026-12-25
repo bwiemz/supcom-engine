@@ -9,6 +9,7 @@
 
 #include "blueprints/blueprint_store.hpp"
 #include "core/game_state.hpp"
+#include "log_capture.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
 #include "lua/sim_bindings.hpp"
@@ -336,6 +337,16 @@ TEST_CASE("ScenarioMethod calls the scenario's own; never one of Lua's loaders",
     // dofile() would read standard input; by name or another, it isn't run
     w.exec("ScenarioMethod dofile; ScenarioMethod load_it");
     CHECK(w.run("assert(called == 1)").empty());
+}
+
+TEST_CASE("ScenarioMethod needs no cheats, as Moho registers it", "[sim-console]") {
+    ConWorld w;
+    REQUIRE(w.run("called = 0 ScenarioInfo = {Env = {OnF3 = function() called = called + 1 end}}")
+                .empty());
+    const osc::test::LogCapture log;
+    w.exec("ScenarioMethod OnF3; NoDamage; ScenarioMethod OnF3");
+    CHECK(w.run("assert(called == 1, called)").empty());
+    CHECK(log.count("trying to cheat") == 1);
 }
 
 TEST_CASE("DoSimCommand sends the line through the command stream; each sim command's alias too",

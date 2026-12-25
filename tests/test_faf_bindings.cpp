@@ -29,6 +29,8 @@ extern "C" {
 #include <lua.h>
 }
 
+#include <algorithm>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -586,6 +588,81 @@ TEST_CASE("An attack vector's scorer may query categories and set up new vectors
     const std::string error = run(w.sim_lua, code.c_str());
     INFO(scorer << ": " << error);
     CHECK(error.empty());
+}
+
+TEST_CASE("Attack vectors mark every cell a unit is in, its edges included",
+          "[ai][attack-vectors]") {
+    World w;
+    std::vector<osc::u16> heights(273 * 273, 0);
+    w.sim.set_terrain(std::make_unique<osc::map::Terrain>(
+        osc::map::Heightmap(272, 272, 1.0f, std::move(heights)), 0.0f, false));
+    w.sim.add_army("ARMY_2", "ARMY_2");
+    auto* brain = w.sim.get_army(0);
+    brain->set_current_enemy_index(1);
+    lua_State* L = w.sim_lua.raw();
+    lua_newtable(L);
+    lua_pushstring(L, "_c_object");
+    lua_pushlightuserdata(L, brain);
+    lua_rawset(L, -3);
+    lua_setglobal(L, "brain");
+
+    using Cells = std::vector<std::pair<int, int>>;
+    const auto [x, z, cells] = GENERATE(table<float, float, Cells>({
+        {48.0f, 80.0f, {{1, 2}}},
+        {64.0f, 80.0f, {{1, 2}, {2, 2}}},
+        {80.0f, 64.0f, {{2, 1}, {2, 2}}},
+        {64.0f, 96.0f, {{1, 2}, {2, 2}, {1, 3}, {2, 3}}},
+        {63.999996f, 80.0f, {{1, 2}}},
+        {64.00001f, 80.0f, {{2, 2}}},
+        {0.0f, 0.0f, {{0, 0}}},
+        {-0.0f, 16.0f, {{0, 0}}},
+        {1.0e-45f, 16.0f, {{0, 0}}},
+        {256.0f, 256.0f, {{7, 7}}},
+        {256.0f, 32.0f, {{7, 0}, {7, 1}}},
+        {256.00003f, 100.0f, {}},
+        {260.0f, 100.0f, {}},
+        {-0.001f, 100.0f, {}},
+        {100.0f, -1.0f, {}},
+        {100.0f, 300.0f, {}},
+        {1.0e30f, 100.0f, {}},
+        {std::numeric_limits<float>::quiet_NaN(), 100.0f, {}},
+    }));
+    CAPTURE(x, z);
+    auto unit = std::make_unique<osc::sim::Unit>();
+    unit->set_army(1);
+    unit->add_category("MOBILE");
+    unit->set_position({x, 0, z});
+    w.sim.entity_registry().register_entity(std::move(unit));
+    REQUIRE(run(w.sim_lua, "moho.aibrain_methods.SetUpAttackVectorsToArmy(brain)").empty());
+
+    const auto marked = [&cells](int col, int row) {
+        return std::find(cells.begin(), cells.end(), std::pair{col, row}) != cells.end();
+    };
+    std::vector<float> expected;
+    for (int row = 0; row < 8; ++row) {
+        for (int col = 0; col < 8; ++col) {
+            if (marked(col, row)) {
+                continue;
+            }
+            for (int r = row - 1; r <= row + 1; ++r) {
+                for (int c = col - 1; c <= col + 1; ++c) {
+                    if (marked(c, r)) {
+                        const float px = 16.0f + 32.0f * static_cast<float>(col);
+                        const float pz = 16.0f + 32.0f * static_cast<float>(row);
+                        const float vx = 32.0f * static_cast<float>(c - col);
+                        const float vz = 32.0f * static_cast<float>(r - row);
+                        expected.insert(expected.end(), {px, 0.0f, pz, vx, 0.0f, vz});
+                    }
+                }
+            }
+        }
+    }
+    std::vector<float> got;
+    for (const auto& v : brain->attack_vectors()) {
+        got.insert(got.end(), {v.position.x, v.position.y, v.position.z, v.direction.x,
+                               v.direction.y, v.direction.z});
+    }
+    CHECK(got == expected);
 }
 
 TEST_CASE("IsOpponentAIRunning answers false under /noai, as Moho's", "[brain][noai]") {

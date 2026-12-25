@@ -8,6 +8,7 @@
 #include "core/types.hpp"
 
 #include <cerrno>
+#include <optional>
 #include <vector>
 
 #ifdef _WIN32
@@ -21,7 +22,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -120,6 +121,49 @@ inline void ignore_udp_resets(socket_t s) {
 #else
     (void)s;
 #endif
+}
+
+// POSIX polls: an fd_set takes no descriptor of FD_SETSIZE or more. Winsock's
+// takes any socket, but at most 64, so one goes alone.
+inline bool readable(socket_t s) {
+#ifdef _WIN32
+    fd_set fds;
+    FD_ZERO(&fds);
+    FD_SET(s, &fds);
+    timeval tv{0, 0};
+    return select(0, &fds, nullptr, nullptr, &tv) > 0;
+#else
+    pollfd p{s, POLLIN, 0};
+    return poll(&p, 1, 0) > 0;
+#endif
+}
+
+inline std::optional<bool> connect_result(socket_t s) {
+#ifdef _WIN32
+    // Winsock reports a failed connect only in the exception set
+    fd_set wfds;
+    fd_set efds;
+    FD_ZERO(&wfds);
+    FD_ZERO(&efds);
+    FD_SET(s, &wfds);
+    FD_SET(s, &efds);
+    timeval tv{0, 0};
+    if (select(0, nullptr, &wfds, &efds, &tv) <= 0) {
+        return std::nullopt;
+    }
+    if (FD_ISSET(s, &efds)) {
+        return false;
+    }
+#else
+    pollfd p{s, POLLOUT, 0};
+    if (poll(&p, 1, 0) <= 0) {
+        return std::nullopt;
+    }
+#endif
+    int err = 0;
+    socklen_t len = sizeof(err);
+    getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &len);
+    return err == 0;
 }
 
 /// Blocking send of the whole buffer; false on error.

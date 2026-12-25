@@ -14,6 +14,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -347,6 +348,7 @@ public:
         size_t used = 0;
 
         Platoon* find(EntityId id) const;
+        std::span<Platoon* const> owners(EntityId id) const;
         void add(EntityId id, Platoon* platoon);
         void erase_if_matches(EntityId id, const Platoon* platoon);
         void clear() {
@@ -367,6 +369,7 @@ public:
     Platoon* find_unit_platoon(EntityId id) const;
     /// Remove `id` from whichever other live platoon in this army holds it, in O(1).
     void remove_unit_from_other_platoons(EntityId id, const Platoon* keep = nullptr);
+    void remove_units_from_platoons(std::span<const EntityId> ids);
     /// O(1) cached pointer to the army's live "ArmyPool" platoon, or nullptr.
     Platoon* army_pool() const { return army_pool_; }
     /// Live (non-destroyed) platoons in exact creation order.

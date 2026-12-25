@@ -381,17 +381,13 @@ static int unit_GetGuards(lua_State* L) {
     sim::EntityId my_id = u->entity_id();
     int idx = 1;
 
-    sim->entity_registry().for_each_unit([&](sim::Entity& e) {
-        if (e.destroyed() || !e.is_unit()) return;
-        auto* other = static_cast<sim::Unit*>(&e);
-        if (other->guarded_unit_id() == my_id) {
-            if (other->lua_table_ref() >= 0) {
-                lua_pushnumber(L, idx++);
-                lua_rawgeti(L, LUA_REGISTRYINDEX, other->lua_table_ref());
-                lua_rawset(L, result);
-            }
+    for (const sim::Unit* other : sim->entity_registry().guards_of(my_id)) {
+        if (other->guarded_unit_id() == my_id && other->lua_table_ref() >= 0) {
+            lua_pushnumber(L, idx++);
+            lua_rawgeti(L, LUA_REGISTRYINDEX, other->lua_table_ref());
+            lua_rawset(L, result);
         }
-    });
+    }
     return 1;
 }
 
