@@ -6,6 +6,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "lua/lua_state.hpp"
+#include "lua/moho_bindings.hpp"
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
 #include "sim/entity_registry.hpp"
@@ -20,6 +22,7 @@ extern "C" {
 #include <lua.h>
 }
 
+#include <cmath>
 #include <memory>
 #include <string>
 #include <utility>
@@ -102,6 +105,14 @@ struct Scene {
         std::string text = lua_isstring(g.L, -1) ? lua_tostring(g.L, -1) : "";
         lua_pop(g.L, 1);
         return text;
+    }
+
+    double number(const char* global) {
+        lua_pushstring(g.L, global);
+        lua_gettable(g.L, LUA_GLOBALSINDEX);
+        const double v = lua_tonumber(g.L, -1);
+        lua_pop(g.L, 1);
+        return v;
     }
 
     // The gun takes the near enemy.
@@ -253,5 +264,58 @@ TEST_CASE("A gun holds its fire at a target that is dying", "[weapon][target-eve
         s.sim.tick();
         CHECK(s.gun->target_entity_id == s.near->entity_id());
         CHECK(s.heard() == (dying ? "got " : "got fire "));
+    }
+}
+
+namespace {
+
+double fire_clock_pct(Scene& s) {
+    osc::lua::LuaState lua;
+    osc::lua::register_moho_bindings(lua, s.sim);
+    lua_State* L = lua.raw();
+    lua_newtable(L);
+    lua_pushstring(L, "_c_object");
+    lua_pushlightuserdata(L, s.gun);
+    lua_rawset(L, -3);
+    lua_setglobal(L, "gun");
+    REQUIRE(lua.do_string("pct = moho.weapon_methods.GetFireClockPct(gun)").ok());
+    lua_getglobal(L, "pct");
+    REQUIRE(lua_type(L, -1) == LUA_TNUMBER);
+    return lua_tonumber(L, -1);
+}
+
+} // namespace
+
+TEST_CASE("A gun's rate of fire becomes whole ticks between shots as Moho rounds 10 / rate",
+          "[weapon][target-events][fire-clock]") {
+    struct Case {
+        f32 rate;
+        osc::u32 clock;
+        osc::u32 shots;
+    };
+    // 10 / 4 is a half, to even; 10 / (4 / 3) is 7.5 as a float, less as a double
+    for (const Case& c :
+         {Case{0.0f, 0x80000000u, 1}, Case{1.0f, 10, 5}, Case{4.0f, 2, 25}, Case{5.0f, 2, 25},
+          Case{4.0f / 3.0f, 8, 7}, Case{1.25f, 8, 7}, Case{20.0f, 1, 50}, Case{25.0f, 1, 50}}) {
+        CAPTURE(c.rate);
+        Scene s;
+        s.engage();
+        REQUIRE(lua_dostring(s.g.L, "fires = 0 gun.OnFire = function() fires = fires + 1 end") ==
+                0);
+        s.gun->rate_of_fire = c.rate;
+        s.gun->fire_clock = 0;
+        s.sim.tick();
+        CHECK(s.gun->fire_clock == c.clock);
+        CHECK(fire_clock_pct(s) == 0.0);
+        s.sim.tick();
+        const double pct = fire_clock_pct(s);
+        CHECK(std::isfinite(pct));
+        CHECK(pct >= 0.0);
+        CHECK(pct <= 1.0);
+        for (int i = 2; i < 50; ++i) {
+            s.sim.tick();
+        }
+        CHECK(s.number("fires") == c.shots);
+        CHECK(s.gun->shots_at_target == c.shots);
     }
 }
