@@ -291,6 +291,32 @@ TEST_CASE("A unit without LifeBarSize has Moho's 1", "[blueprint-defaults]") {
     CHECK(w.make(40.0f, 40.0f)->life_bar().size == 1.0f);
 }
 
+TEST_CASE("A floating unit's hull rocks by its blueprint's RollDamping and RollStability",
+          "[blueprint-defaults]") {
+    struct Case {
+        const char* physics;
+        f32 damping;
+        f32 stability;
+    };
+    const Case c = GENERATE(Case{"", 0.5f, 0.2f}, Case{", RollDamping = 0.25", 0.25f, 0.2f},
+                            Case{", RollStability = 0.4", 0.5f, 0.4f},
+                            Case{", RollDamping = 0.25, RollStability = 0.4", 0.25f, 0.4f});
+    CAPTURE(c.physics);
+    MohoSea w(c.physics);
+    Unit* u = w.make(40.0f, 40.0f);
+    REQUIRE(u->layer() == "Water");
+    REQUIRE_FALSE(u->is_naval());
+    u->add_recoil_impulse({4.0f, 0.0f, 0.0f});
+    const f32 pushed = u->recoil_impulse().x;
+    REQUIRE(pushed > 0.3f);
+    u->push_command(move_to({40.0f, 0.0f, 60.0f}), true);
+    tick_until([&] { w.sim.tick(); }, "the hull first rocks", 20,
+               [&] { return u->body_tilt().x != 0.0f; });
+    const f32 tilt = pushed * (1.0f - c.damping);
+    CHECK(std::abs(u->body_tilt().x - tilt) < 1e-5f);
+    CHECK(std::abs(u->recoil_impulse().x - (tilt - tilt * c.stability)) < 1e-5f);
+}
+
 TEST_CASE("Moho replaces a mobile unit's footprint and skirt with its class's", "[footprints]") {
     MohoSea w;
     Unit* u = w.make(40.0f, 40.0f);
