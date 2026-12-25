@@ -5647,7 +5647,7 @@ bool Unit::tick_idle_landing(f64 dt, SimContext& ctx, bool flown) {
     SimState& sim = *ctx.sim;
     lua_State* L = ctx.L;
     // Up at its height after a take-off: level flight.
-    if (is_air_unit() && has_unit_state("MovingUp") &&
+    if (is_air_unit() && (has_unit_state("MovingUp") || vert_event_ == VertEvent::Up) &&
         current_altitude_ >= elevation_target_ - 0.1f) {
         set_unit_state("MovingUp", false);
         set_vert_event("Top", L);

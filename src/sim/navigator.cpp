@@ -58,6 +58,7 @@ void Navigator::set_goal_grid(const Vector3& pos, const map::Pathfinder* pathfin
 
     // Air units skip pathfinding — straight line
     if (layer == "Air" || !pathfinder) {
+        air_hold_set_ = false; // CUnitMotion::SetTarget works the facing out anew
         waypoints_.push_back(pos);
         set_status(Status::Moving);
         return;

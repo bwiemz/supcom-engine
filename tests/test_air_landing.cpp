@@ -1118,3 +1118,84 @@ TEST_CASE("A goal a script gives an idle aircraft's navigator starts its landing
                [&] { return u.idle_landing().descending; });
     CHECK(w.sim.tick_count() == given + 11);
 }
+
+TEST_CASE("A Move to the point an aircraft already flies to is a new move: it faces, once there, "
+          "the way it flew from where the order found it",
+          "[air_landing][repeated_move]") {
+    enum class Again { None, Same, Other };
+    const Again again = GENERATE(Again::None, Again::Same, Again::Other);
+    CAPTURE(static_cast<int>(again));
+    World w;
+    Unit& u = *w.make("drone", 30.0f, 30.0f);
+    World::move(u, 30.0f, 110.0f);
+    for (int t = 0; t < 30; ++t) {
+        w.sim.tick();
+    }
+    const auto way = [&](f32 x, f32 z) {
+        const f32 dx = x - u.position().x;
+        const f32 dz = z - u.position().z;
+        const f32 d = std::sqrt(dx * dx + dz * dz);
+        return osc::sim::Vector3{dx / d, 0.0f, dz / d};
+    };
+    osc::sim::Vector3 facing = way(70.0f, 60.0f);
+    World::move(u, 70.0f, 60.0f);
+    for (int t = 0; t < 15; ++t) {
+        w.sim.tick();
+    }
+    const osc::sim::Vector3 from_there = way(70.0f, 60.0f);
+    REQUIRE(std::hypot(from_there.x - facing.x, from_there.z - facing.z) > 0.05f);
+    if (again == Again::Same) {
+        facing = from_there;
+        World::move(u, 70.0f, 60.0f);
+    } else if (again == Again::Other) {
+        facing = way(80.0f, 90.0f);
+        World::move(u, 80.0f, 90.0f);
+    }
+    tick_until([&] { w.sim.tick(); }, "the move ends", 400,
+               [&] { return u.command_queue().empty(); });
+    CHECK(std::abs(u.air_facing().x - facing.x) < 1e-5f);
+    CHECK(std::abs(u.air_facing().z - facing.z) < 1e-5f);
+}
+
+TEST_CASE("A second Move to one point as an aircraft climbs ends its MovingUp, as a Move to "
+          "another does; it still hears Top at its height",
+          "[air_landing][repeated_move]") {
+    const int again = GENERATE(0, 1, 2);
+    INFO((again == 0 ? "no second move" : again == 1 ? "the same point" : "another point"));
+    World w;
+    Unit& u = *w.make("plane", 30.0f, 40.0f);
+    tick_until([&] { w.sim.tick(); }, "it lands", 300, [&] { return !u.is_air_unit(); });
+    World::move(u, 100.0f, 40.0f);
+    w.sim.tick();
+    CHECK(u.has_unit_state("MovingUp"));
+    w.sim.tick();
+    w.sim.tick();
+    REQUIRE(u.has_unit_state("MovingUp"));
+    if (again > 0) {
+        World::move(u, 100.0f, again == 1 ? 40.0f : 90.0f);
+    }
+    w.sim.tick();
+    CHECK(u.has_unit_state("MovingUp") == (again == 0));
+    CHECK_FALSE(u.has_unit_state("MovingDown"));
+    CHECK(u.vert_event() == "Up");
+    tick_until([&] { w.sim.tick(); }, "it is at its height", 200,
+               [&] { return u.vert_event() == "Top"; });
+    CHECK(u.current_altitude() > 9.0f);
+    CHECK_FALSE(u.has_unit_state("MovingUp"));
+}
+
+TEST_CASE("A Move as an aircraft comes down frees the place it had reserved, and its MovingDown",
+          "[air_landing][repeated_move]") {
+    World w;
+    Unit& u = *w.make("plane", 40.0f, 40.0f);
+    tick_until([&] { w.sim.tick(); }, "it comes down", 200,
+               [&] { return u.idle_landing().descending; });
+    const auto place = u.idle_landing().reserved;
+    REQUIRE(w.sim.occupancy().reserved_any(place));
+    REQUIRE(u.has_unit_state("MovingDown"));
+    World::move(u, 41.0f, 40.0f);
+    w.sim.tick();
+    CHECK_FALSE(u.idle_landing().descending);
+    CHECK_FALSE(u.has_unit_state("MovingDown"));
+    CHECK_FALSE(w.sim.occupancy().reserved_any(place));
+}

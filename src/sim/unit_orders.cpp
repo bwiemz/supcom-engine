@@ -1209,6 +1209,20 @@ bool Unit::reach_land_goal(const Vector3& goal, SimContext& ctx) {
     return true;
 }
 
+void Unit::drop_landing_for_goal(SimState* sim) {
+    // One taking off this tick is MovingUp again from CalcMoveAir
+    if (current_altitude_ > 0.0f) {
+        set_unit_state(UnitState::MovingUp, false);
+    }
+    set_unit_state(UnitState::MovingDown, false);
+    if (air_flight_ && air_flight_->idle_landing.descending) {
+        air_flight_->idle_landing.descending = false;
+        if (sim) {
+            free_landing_reservation(*sim);
+        }
+    }
+}
+
 OrderStep Unit::order_move(UnitCommand& cmd, SimContext& ctx) {
     // Moho's move task hears AINAVEVENT_Aborted as a failure: the order ends.
     if (aborted_command_ != 0 && cmd.command_id == aborted_command_) {
@@ -1221,10 +1235,14 @@ OrderStep Unit::order_move(UnitCommand& cmd, SimContext& ctx) {
         return OrderStep::Next;
     }
     const Vector3 goal = move_goal(cmd, ctx);
-    if ((!navigator_.is_moving() && !navigator_.ended()) || navigator_.goal().x != goal.x ||
-        navigator_.goal().z != goal.z) {
-        set_path_goal(goal, ctx);
+    const bool task_made = is_air_unit() && !std::exchange(cmd.approached, true);
+    if (task_made) {
+        drop_landing_for_goal(ctx.sim);
         air_move_task_made();
+    }
+    if (task_made || (!navigator_.is_moving() && !navigator_.ended()) ||
+        navigator_.goal().x != goal.x || navigator_.goal().z != goal.z) {
+        set_path_goal(goal, ctx);
         stage_orders();
     }
     if (!nav_update(cmd.speed_cap)) {
