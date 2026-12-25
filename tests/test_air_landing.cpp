@@ -1276,3 +1276,42 @@ TEST_CASE("The army's brain hears that a transport is full, not the transport",
     CHECK(transport.pickup_ids().size() == static_cast<size_t>(room));
     CHECK(w.heard() == (room == 1 ? "brain full; " : ""));
 }
+
+TEST_CASE("A tank told to board a transport that isn't loading yet goes on to where it was going "
+          "and no further, then walks to the transport",
+          "[air_landing][transport]") {
+    const bool reverse = GENERATE(false, true);
+    const bool driving = GENERATE(false, true);
+    CAPTURE(reverse, driving);
+    Boarding w;
+    Unit& ferry = w.make("ferry", "ferry", 20.0f, 100.0f);
+    ferry.add_command_cap("RULEUCC_Transport");
+    Unit& tank = w.make("tank", "tank", 60.0f, 40.0f);
+    World::move(ferry, 110.0f, 100.0f);
+    for (const f32 x : {20.0f, 110.0f}) {
+        osc::sim::UnitCommand back;
+        back.type = osc::sim::CommandType::Move;
+        back.target_pos = {x, 20.0f, 100.0f};
+        ferry.push_command(back, false);
+    }
+    if (driving) {
+        World::move(tank, 64.0f, 40.0f);
+        tick_until([&] { w.sim.tick(); }, "the tank is on its way", 40,
+                   [&] { return tank.position().x > 61.0f; });
+    }
+    const f32 from = tank.position().x;
+    w.board(tank, ferry, reverse);
+    f32 furthest = from;
+    for (int t = 0; t < 120; ++t) {
+        w.sim.tick();
+        furthest = std::max(furthest, tank.position().x);
+    }
+    REQUIRE_FALSE(ferry.pickup_running());
+    REQUIRE(tank.command_queue().size() == 1);
+    CHECK(std::abs(tank.position().x - (driving ? 64.0f : 60.0f)) < 0.75f);
+    CHECK(furthest < (driving ? 64.75f : 60.01f));
+    CHECK_FALSE(tank.navigator().busy());
+
+    tick_until([&] { w.sim.tick(); }, "the tank is aboard", 800,
+               [&] { return tank.transport_id() == ferry.entity_id(); });
+}

@@ -4717,12 +4717,9 @@ OrderStep Unit::order_call_transport(UnitCommand& cmd, SimContext& ctx) {
         transport->pickup_phase_ != PickupPhase::None &&
         transport->pickup_phase_ != PickupPhase::Holding;
     if (!running && (cmd.started || assist)) return end();
-    if (!running && reverse) {
-        navigator_.abort_move();
-        return OrderStep::Hold;
-    }
     if (!running) {
-        if (std::none_of(transport->command_queue_.begin(), transport->command_queue_.end(),
+        if (!reverse &&
+            std::none_of(transport->command_queue_.begin(), transport->command_queue_.end(),
                          [&](const UnitCommand& c) { return loads_itself(c, tid); })) {
             UnitCommand load;
             load.type = CommandType::TransportLoad;
@@ -4731,7 +4728,10 @@ OrderStep Unit::order_call_transport(UnitCommand& cmd, SimContext& ctx) {
             load.command_id = cmd.command_id;
             transport->command_queue_.push_back(load);
         }
-        navigator_.abort_move();
+        // CUnitCallTransport's Preparing leaves the move its last order left it.
+        if (navigator_.busy()) {
+            nav_update();
+        }
         return OrderStep::Hold;
     }
     // A unit the transport gave no slot is left behind (TransportIsUnitAssignedForPickup).
