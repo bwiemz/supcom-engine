@@ -205,6 +205,7 @@ add_executable(osc_tests
     test_world_shapes.cpp
     test_platoon_squads.cpp
     test_brain_factories.cpp
+    test_platoon_threat.cpp
     test_wave_stream.cpp
     test_emitter_params.cpp
     test_decal.cpp

@@ -936,11 +936,13 @@ static int platoon_CalculatePlatoonThreat(lua_State* L) {
     f32 total = 0;
     for (sim::EntityId id : platoon->unit_ids()) {
         auto* e = sim->entity_registry().find(id);
-        if (!e || e->destroyed() || !e->is_unit()) continue;
+        if (!e || e->destroyed() || !e->is_unit()) {
+            continue;
+        }
         auto* unit = static_cast<sim::Unit*>(e);
-
-        if (category && !category->matches(unit->category_bits())) continue;
-
+        if (unit->dead() || (category && !category->matches(unit->category_bits()))) {
+            continue;
+        }
         total += get_unit_threat_for_type(unit, threat_type);
     }
 
@@ -981,19 +983,18 @@ static int platoon_CalculatePlatoonThreatAroundPosition(lua_State* L) {
     f32 total = 0;
     for (sim::EntityId id : platoon->unit_ids()) {
         auto* e = sim->entity_registry().find(id);
-        if (!e || e->destroyed() || !e->is_unit()) continue;
-        auto* unit = static_cast<sim::Unit*>(e);
-
-        if (category && !category->matches(unit->category_bits())) continue;
-
-        // Distance filter (2D, ignoring Y)
-        if (radius > 0) {
-            auto pos = unit->position();
-            f32 dx = pos.x - px;
-            f32 dz = pos.z - pz;
-            if (dx * dx + dz * dz > radius_sq) continue;
+        if (!e || e->destroyed() || !e->is_unit()) {
+            continue;
         }
-
+        auto* unit = static_cast<sim::Unit*>(e);
+        if (unit->dead() || (category && !category->matches(unit->category_bits()))) {
+            continue;
+        }
+        const f32 dx = unit->position().x - px;
+        const f32 dz = unit->position().z - pz;
+        if (dx * dx + dz * dz > radius_sq) {
+            continue;
+        }
         total += get_unit_threat_for_type(unit, threat_type);
     }
 

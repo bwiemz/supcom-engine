@@ -164,6 +164,30 @@ TEST_CASE("Threat is laned by what the unit is and how well it was seen", "[infl
     CHECK_THAT(cell(blip, 40, 40, ThreatType::AntiSurface), WithinAbs(10.0, 1e-5));
 }
 
+TEST_CASE("A unit's threat is summed economy, sub, surface, air", "[influence]") {
+    // CInfluenceMap::Update's order; air first, these four sum to 50.7000008
+    ThreatSource s;
+    s.air = 11.1f;
+    s.surface = 4.2f;
+    s.sub = 9.8f;
+    s.economy = 25.6f;
+    InfluenceMap map(512, 512, 2);
+    map.report(unit(1), 1, {40, 0, 40}, s);
+    update(map);
+    CHECK(cell(map, 40, 40, ThreatType::Overall) == 50.7000046f);
+    CHECK(cell(map, 40, 40, ThreatType::Structures) == 50.7000046f);
+
+    // Tenths are rounded; quarters sum alike in any order
+    s.air = 11.25f;
+    s.surface = 4.25f;
+    s.sub = 9.75f;
+    s.economy = 25.5f;
+    InfluenceMap exact(512, 512, 2);
+    exact.report(unit(1), 1, {40, 0, 40}, s);
+    update(exact);
+    CHECK(cell(exact, 40, 40, ThreatType::Overall) == 50.75f);
+}
+
 TEST_CASE("A jammer's fake the army knows fake adds nothing, and goes", "[influence]") {
     // Moho's Update: a blip with RECON_KnownFake drops to strength 0; it
     // adds nothing now and is erased at the next update.
@@ -194,21 +218,29 @@ TEST_CASE("A jammer's fake the army knows fake adds nothing, and goes", "[influe
     CHECK(cell(map, 40, 40, ThreatType::Overall) == 0.0f);
 }
 
-TEST_CASE("An ally's units count only as Overall, Unknown, Structures and Air", "[influence]") {
+TEST_CASE("An ally's units and the owner's own add no threat", "[influence]") {
+    // CInfluenceMap::Update goes to the next entry past an allied one's decay
     InfluenceMap map(512, 512, 3);
     map.report(unit(1), 2, {40, 0, 40}, tank()); // army 2 is allied with the owner
+    map.report(unit(2), 0, {40, 0, 40}, structure());
     update(map, true);
-    CHECK_THAT(cell(map, 40, 40, ThreatType::Overall), WithinAbs(10.0, 1e-5));
-    CHECK_THAT(cell(map, 40, 40, ThreatType::Unknown), WithinAbs(10.0, 1e-5));
-    CHECK(cell(map, 40, 40, ThreatType::Land) == 0.0f);
-    CHECK(cell(map, 40, 40, ThreatType::AntiSurface) == 0.0f);
+    for (int type = 0; type <= static_cast<int>(ThreatType::Unknown); ++type) {
+        CAPTURE(type);
+        CHECK(cell(map, 40, 40, static_cast<ThreatType>(type)) == 0.0f);
+    }
 
-    // Asked for one army, only its units count.
-    map.report(unit(2), 1, {40, 0, 40}, tank());
+    map.report(unit(3), 1, {40, 0, 40}, tank());
     update(map, true);
-    CHECK_THAT(cell(map, 40, 40, ThreatType::Overall, 1), WithinAbs(10.0, 1e-5));
-    CHECK_THAT(cell(map, 40, 40, ThreatType::Overall, 2), WithinAbs(10.0, 1e-5));
-    CHECK_THAT(cell(map, 40, 40, ThreatType::Overall), WithinAbs(20.0, 1e-5));
+    CHECK(cell(map, 40, 40, ThreatType::Overall) == 10.0f);
+    CHECK(cell(map, 40, 40, ThreatType::Land) == 10.0f);
+    CHECK(cell(map, 40, 40, ThreatType::Overall, 1) == 10.0f);
+    CHECK(cell(map, 40, 40, ThreatType::Overall, 2) == 0.0f);
+
+    for (int i = 0; i < 8; ++i) {
+        update(map);
+    }
+    CHECK_THAT(map.strength(unit(1)), WithinAbs(0.98, 1e-6));
+    CHECK(map.strength(unit(2)) == 1.0f);
 }
 
 TEST_CASE("A script's threat fades by its rate, and shows as Overall after an update",
@@ -378,7 +410,7 @@ TEST_CASE("Flat InfluenceMap preserves ascending EntityId order, churn integrity
     // Reference iterates expected (std::map) in ascending EntityId order, matching
     // std::map<EntityId, Entry>.
     for (const auto& [id, ref] : expected) {
-        const f32 total = ref.air * 1.0f + ref.surface * 1.0f + 0.0f + ref.economy * 1.0f;
+        const f32 total = ((ref.economy * 1.0f + 0.0f) + ref.surface * 1.0f) + ref.air * 1.0f;
         ref_overall[static_cast<size_t>(ref.cell)][static_cast<size_t>(ref.army)] += total;
         ref_antisurf[static_cast<size_t>(ref.cell)][static_cast<size_t>(ref.army)] +=
             ref.surface * 1.0f;
