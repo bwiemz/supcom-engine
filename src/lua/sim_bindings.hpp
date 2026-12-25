@@ -19,6 +19,8 @@ class LuaState;
 /// ForkThread, categories, and many stubs). Must be called before the sim
 /// Lua environment boots.
 void register_sim_bindings(LuaState& state, sim::SimState& sim);
+/// Moho's Core math but Vector, Vector2 and MATH_IRound: the blueprints' state has its own.
+void register_core_math_bindings(LuaState& state);
 /// Moho's Core functions both Lua states have (FAF's engine/Core.lua): the
 /// vector math and the alliance queries. The UI's scripts use them too
 /// (FAF's utilities.lua, imported by its orders and key actions, needs VDist3).

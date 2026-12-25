@@ -6693,11 +6693,13 @@ static int l_print_sim(lua_State* L) {
 // Registration
 // ====================================================================
 
-void register_core_bindings(LuaState& state) {
+void register_core_math_bindings(LuaState& state) {
+    // osc_pushvec3 gives a vector the metatable only once the state has it
+    push_vector_metatable(state.raw());
+    lua_pop(state.raw(), 1);
+
     state.register_function("EulerToQuaternion", l_EulerToQuaternion);
     state.register_function("OrientFromDir", l_OrientFromDir);
-    state.register_function("Vector", l_Vector);
-    state.register_function("Vector2", l_Vector2);
     state.register_function("VDist3", l_VDist3);
     state.register_function("VDist3Sq", l_VDist3Sq);
     state.register_function("VDist2", l_VDist2);
@@ -6707,11 +6709,17 @@ void register_core_bindings(LuaState& state) {
     state.register_function("VMult", l_VMult);
     state.register_function("VDot", l_VDot);
     state.register_function("VPerpDot", l_VPerpDot);
-    state.register_function("MATH_IRound", l_MATH_IRound);
     state.register_function("MATH_Lerp", l_MATH_Lerp);
     state.register_function("MinLerp", l_MinLerp);
     state.register_function("MinSlerp", l_MinSlerp);
     state.register_function("PointVector", l_PointVector);
+}
+
+void register_core_bindings(LuaState& state) {
+    register_core_math_bindings(state);
+    state.register_function("Vector", l_Vector);
+    state.register_function("Vector2", l_Vector2);
+    state.register_function("MATH_IRound", l_MATH_IRound);
     state.register_function("AITarget", l_AITarget);
     // The game's alliances (the UI's state reads the sim it shows, as the
     // sim's own does: both hold it under osc_sim_state)

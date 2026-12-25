@@ -602,6 +602,7 @@ void register_blueprint_bindings(LuaState& state) {
     state.register_function("Vector", l_Vector);
     state.register_function("Vector2", l_Vector2);
     state.register_function("Vector3", l_Vector3);
+    register_core_math_bindings(state);
 
     // Game state stubs
     state.register_function("GetGameTimeSeconds", l_GetGameTimeSeconds);

@@ -6,6 +6,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "blueprints/blueprint_store.hpp"
+#include "lua/engine_bindings.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
 #include "lua/sim_bindings.hpp"
@@ -448,6 +449,24 @@ TEST_CASE("MinLerp, MinSlerp and PointVector refuse what Moho's do, in either st
         CHECK(error_of("PointVector(1, 2, 3, 4, 5, '6')")
                   .ends_with("attempt to use as number a string value"));
     }
+}
+
+TEST_CASE("The blueprints' state has the Core math functions, and its own Vector", "[quaternion]") {
+    osc::lua::LuaState state;
+    osc::lua::register_blueprint_bindings(state);
+    const auto r = state.do_string(R"(
+        local sum = VAdd({1, 2, 3}, {4, 5, 6})
+        assert(sum.x == 5 and sum.y == 7 and sum.z == 9, 'named components')
+        for _, name in {'EulerToQuaternion', 'OrientFromDir', 'VDist3', 'VDist3Sq', 'VDist2',
+                        'VDist2Sq', 'VAdd', 'VDiff', 'VMult', 'VDot', 'VPerpDot', 'MATH_Lerp',
+                        'MinLerp', 'MinSlerp', 'PointVector'} do
+            assert(rawget(_G, name), name)
+        end
+        assert(MinLerp(0, {0, 0, 0, 1}, {0, 1, 0, 0})[4] == 1)
+        assert(not pcall(Vector, 1, 2), 'three numbers')
+    )");
+    INFO((r.ok() ? std::string() : r.error().message));
+    CHECK(r.ok());
 }
 
 TEST_CASE("MATH_Lerp takes Moho's two forms, in either state", "[quaternion]") {
