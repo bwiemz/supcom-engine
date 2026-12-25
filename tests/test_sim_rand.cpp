@@ -330,6 +330,73 @@ TEST_CASE("With Moho's random stream sim scripts' Random draws as Moho's does", 
           static_cast<double>(1 + ((osc::u64{100} * ref()) >> 32)));
 }
 
+namespace {
+
+/// Moho's Random(min, max) of a word: every step wraps as u32, the result read back signed.
+double moho_random(osc::i32 min, osc::i32 max, osc::u32 word) {
+    const osc::u32 span = static_cast<osc::u32>(max) + 1u - static_cast<osc::u32>(min);
+    const auto offset = static_cast<osc::u32>((osc::u64{span} * word) >> 32);
+    return static_cast<float>(static_cast<osc::i32>(static_cast<osc::u32>(min) + offset));
+}
+
+} // namespace
+
+TEST_CASE("Random takes its bounds as Moho's does, out of order too, a word each time",
+          "[simrand][lua]") {
+    const bool mt = GENERATE(true, false);
+    CAPTURE(mt);
+    SimLua s(42);
+    s.sim.set_moho_random(mt);
+    SimRandom expect(42);
+    expect.set_mt19937(mt);
+    expect.seed(42);
+    struct Call {
+        const char* code;
+        osc::i32 min;
+        osc::i32 max;
+    };
+    for (const Call& call : {Call{"Random(1, 0)", 1, 0}, Call{"Random(5, 3)", 5, 3},
+                             Call{"Random(0)", 1, 0}, Call{"Random(-1)", 1, -1},
+                             Call{"Random(3, -3.9)", 3, -3}, Call{"Random(0/0)", 1, INT32_MIN}}) {
+        CAPTURE(call.code);
+        CHECK(s.number(std::string("return ") + call.code) ==
+              moho_random(call.min, call.max, expect.next_u32()));
+        CHECK(s.sim.random().digest() == expect.digest());
+    }
+    for (const Call& call : {Call{"Random(6)", 1, 6}, Call{"Random(1, 1)", 1, 1},
+                             Call{"Random(-3.9, 7.9)", -3, 7}, Call{"Random(10, 20)", 10, 20}}) {
+        CAPTURE(call.code);
+        CHECK(s.number(std::string("return ") + call.code) ==
+              static_cast<double>(expect.next_int(call.min, call.max)));
+        CHECK(s.sim.random().digest() == expect.digest());
+    }
+}
+
+TEST_CASE("Random refuses a third argument and what is no number, and draws nothing then",
+          "[simrand][lua]") {
+    SimLua s(42);
+    s.sim.set_moho_random(true);
+    const auto error = [&s](const std::string& call) {
+        const auto r = s.lua.do_string("local ok, why = pcall(function() return " + call +
+                                       " end) return not ok and why or 'no error'");
+        REQUIRE(r.ok());
+        std::string why = lua_tostring(s.lua.raw(), -1);
+        lua_pop(s.lua.raw(), 1);
+        return why;
+    };
+    CHECK(error("Random(1, 2, 3)")
+              .find("Random([[min,] max])\n  expected between 0 and 2 args, but got 3") !=
+          std::string::npos);
+    CHECK(error("Random('6')").find("attempt to use as integer a string value") !=
+          std::string::npos);
+    CHECK(error("Random(nil)").find("attempt to use as integer a nil value") != std::string::npos);
+    CHECK(error("Random(1, {})").find("attempt to use as integer a table value") !=
+          std::string::npos);
+    CHECK(s.sim.random().words_drawn() == 0);
+    CHECK(error("Random(1, 2)") == "no error");
+    CHECK(s.sim.random().words_drawn() == 1);
+}
+
 TEST_CASE("The sim's GetGameTimeSeconds is the tick as a float times a float's 0.1",
           "[lua][time]") {
     SimLua s(1);

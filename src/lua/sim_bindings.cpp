@@ -4620,26 +4620,36 @@ static i32 truncated_i32(f64 value) {
                                                          : std::numeric_limits<i32>::min();
 }
 
-/// Random() -> [0, 1); Random(n) -> an integer in [1, n]; Random(a, b) ->
-/// an integer in [a, b] (either order).
+static i32 integer_arg(lua_State* L, int idx) {
+    if (lua_type(L, idx) != LUA_TNUMBER) {
+        arg_type_error(L, idx, "integer");
+    }
+    return truncated_i32(lua_tonumber(L, idx));
+}
+
+/// Moho's cfunc_RandomSimL: bounds out of order wrap as u32.
 static int l_Random(lua_State* L) {
+    const int n = lua_gettop(L);
+    if (n > 2) {
+        return arg_range_error(L, "Random([[min,] max])", 0, 2, n);
+    }
     auto* session = session_random(L);
     if (!session) return luaL_error(L, "Random: no sim");
     auto& rng = *session;
     const RandomCaller caller(rng, L);
-    const int n = lua_gettop(L);
     if (n == 0) {
         lua_pushnumber(L, rng.next_double());
         return 1;
     }
-    i64 lo = 1;
-    i64 hi = static_cast<i64>(luaL_checknumber(L, 1));
-    if (n >= 2) {
-        lo = hi;
-        hi = static_cast<i64>(luaL_checknumber(L, 2));
+    const i32 lo = n == 2 ? integer_arg(L, 1) : 1;
+    const i32 hi = integer_arg(L, n);
+    if (!rng.mt19937() && lo <= hi) {
+        lua_pushnumber(L, static_cast<lua_Number>(rng.next_int(lo, hi)));
+        return 1;
     }
-    if (lo > hi) std::swap(lo, hi);
-    lua_pushnumber(L, static_cast<lua_Number>(rng.next_int(lo, hi)));
+    const u32 span = static_cast<u32>(hi) + 1u - static_cast<u32>(lo);
+    const auto offset = static_cast<u32>((static_cast<u64>(span) * rng.next_u32()) >> 32);
+    lua_pushnumber(L, static_cast<i32>(static_cast<u32>(lo) + offset));
     return 1;
 }
 
