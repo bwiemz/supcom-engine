@@ -1464,6 +1464,43 @@ TEST_CASE("A crowd steers the same with the worker pool and without it",
     same_with_and_without_the_pool(120, cross_two_blocks);
 }
 
+TEST_CASE("A crowd of moving, patrolling, attacking and guarding tanks, some of them stunned, "
+          "steers the same with the worker pool and without it",
+          "[moho_pathing][parallel][steering]") {
+    same_with_and_without_the_pool(150, [](World& w) {
+        const EntityId mark = w.make("pgen", 60.0f, 116.0f)->entity_id();
+        EntityId last{};
+        for (int i = 0; i < 160; ++i) {
+            const bool east = i % 2 != 0;
+            const auto across = static_cast<f32>(i / 2 % 10) * 3.0f;
+            const int row = i / 20;
+            const auto down = static_cast<f32>(row) * 3.0f;
+            Unit& u = *w.make("tank", east ? 90.5f - across : 20.5f + across, 40.5f + down);
+            u.add_category("DIRECTFIRE");
+            osc::sim::UnitCommand cmd;
+            cmd.target_pos = {east ? 20.5f : 90.5f, 10.0f, 60.5f - down};
+            switch (i % 5) {
+            case 0: cmd.type = osc::sim::CommandType::Patrol; break;
+            case 1: cmd.type = osc::sim::CommandType::AggressiveMove; break;
+            case 2:
+                cmd.type = osc::sim::CommandType::Attack;
+                cmd.target_id = mark;
+                break;
+            case 3:
+                cmd.type = osc::sim::CommandType::Guard;
+                cmd.target_id = last;
+                break;
+            default: cmd.type = osc::sim::CommandType::Move; break;
+            }
+            u.push_command(cmd, true);
+            if (i % 11 == 0) {
+                u.set_stunned(2.0 + 0.1 * i);
+            }
+            last = u.entity_id();
+        }
+    });
+}
+
 TEST_CASE("Floating units cross a shore the same with the worker pool and without it",
           "[moho_pathing][parallel]") {
     same_with_and_without_the_pool(200, [](World& w) {
@@ -1587,4 +1624,44 @@ TEST_CASE("A unit's motion target is kept to the playable area, or to the map fo
     CHECK(tank.motion_target().x == (whole_map ? 0.0f : 8.0f));
     CHECK(tank.motion_target().z == (whole_map ? 90.0f : 64.0f));
     CHECK(tank.motion_target().y == 10.0f);
+}
+
+TEST_CASE("With Moho pathing a unit checking whom it meets yields to a smaller one that attacks, "
+          "not to one on a move, in a crowd too",
+          "[moho_pathing][steering]") {
+    const bool crowd = GENERATE(false, true);
+    const bool attacks = GENERATE(false, true);
+    CAPTURE(crowd, attacks);
+    World w(true);
+    w.sim.build_spatial_grid();
+    w.add_blueprint("wide",
+                    "{BlueprintId = 'wide', Categories = {'LAND', 'MOBILE'},"
+                    " Defense = {MaxHealth = 100}, SizeX = 2.4, SizeY = 1, SizeZ = 2.4,"
+                    " Footprint = {SizeX = 3, SizeZ = 3},"
+                    " Physics = {MotionType = 'RULEUMT_Land', MaxSpeed = 4, MaxAcceleration = 4,"
+                    "  MaxBrake = 4, TurnRate = 180, TurnRadius = 0}}");
+    if (crowd) {
+        for (int i = 0; i < 128; ++i) {
+            const osc::sim::Vector3 at = grid_spot(i, 32, 10.5f, 100.5f, 3.0f, 3.0f);
+            w.make("tank", at.x, at.z);
+        }
+    }
+    Unit& wide = *w.make("wide", 60.5f, 60.5f);
+    Unit& tank = *w.make("tank", 60.5f, 56.5f);
+    World::move(wide, 60.5f, 90.5f);
+    osc::sim::UnitCommand order;
+    order.type = osc::sim::CommandType::Move;
+    order.target_pos = {60.5f, 10.0f, 90.5f};
+    order.command_id = 77;
+    tank.push_command(order, true);
+    tick_until([&] { w.sim.tick(); }, "both on their splines", 10,
+               [&] { return wide.navigator().has_spline() && tank.navigator().has_spline(); });
+    if (attacks) {
+        tank.commands_with_id(77).front()->type = osc::sim::CommandType::Attack;
+    }
+    wide.navigator().clear_collision();
+    tank.navigator().clear_collision();
+    osc::sim::steer_stop(w.sim, wide);
+    CHECK((wide.navigator().collision().other == tank.entity_id()) == attacks);
+    CHECK((tank.navigator().collision().other == wide.entity_id()) == !attacks);
 }

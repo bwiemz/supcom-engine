@@ -3,6 +3,7 @@
 // path search and navigator ask.
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "blueprints/blueprint_store.hpp"
 #include "blueprints/footprint.hpp"
@@ -26,13 +27,16 @@ extern "C" {
 #include <cmath>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using osc::f32;
 using osc::u32;
+using osc::sim::CommandType;
 using osc::sim::EntityId;
 using osc::sim::OrientedBox;
 using osc::sim::Unit;
+using osc::sim::UnitCommand;
 using osc::sim::Vector3;
 using osc::sim::path::Cell;
 using osc::test::tick_until;
@@ -145,7 +149,49 @@ struct World {
     }
 
     const osc::sim::UnitBlockers& blockers() const { return sim.unit_blockers(); }
+
+    Unit* make_builder(f32 x, f32 z) {
+        lua_State* L = state.raw();
+        for (const char* bp :
+             {"{BlueprintId = 'builder', Categories = {'LAND', 'MOBILE', 'ENGINEER'},"
+              " Defense = {MaxHealth = 100}, SizeX = 1.8, SizeY = 1, SizeZ = 1.8,"
+              " Footprint = {SizeX = 2, SizeZ = 2},"
+              " Economy = {BuildableCategory = {'site'}, BuildRate = 5, MaxBuildDistance = 3},"
+              " Physics = {MotionType = 'RULEUMT_Land', MaxSpeed = 4}}",
+              "{BlueprintId = 'site', Categories = {'STRUCTURE'}, Defense = {MaxHealth = 100},"
+              " SizeX = 1, SizeY = 1, SizeZ = 1, Footprint = {SizeX = 2, SizeZ = 2},"
+              " Economy = {BuildTime = 1000}, Physics = {MotionType = 'RULEUMT_None'}}"}) {
+            REQUIRE(state.do_string(std::string("return ") + bp).ok());
+            store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+            lua_pop(L, 1);
+        }
+        store.expose_to_lua(L);
+        REQUIRE(state.do_string("function Plain:CheckBuildRestriction() return true end").ok());
+        lua_pushstring(L, "__osc_unit_script_classes");
+        lua_rawget(L, LUA_REGISTRYINDEX);
+        for (const char* id : {"builder", "site"}) {
+            lua_pushstring(L, id);
+            lua_getglobal(L, "Plain");
+            lua_rawset(L, -3);
+        }
+        lua_pop(L, 1);
+        return make("builder", x, z);
+    }
 };
+
+UnitCommand order(CommandType type, const Vector3& at) {
+    UnitCommand cmd;
+    cmd.type = type;
+    cmd.target_pos = at;
+    cmd.command_id = 77;
+    return cmd;
+}
+
+UnitCommand order(CommandType type, const Unit& target) {
+    UnitCommand cmd = order(type, target.position());
+    cmd.target_id = target.entity_id();
+    return cmd;
+}
 
 } // namespace
 
@@ -540,4 +586,134 @@ TEST_CASE("units_meeting_sphere catches r > 3 inner-box corners and collide_surf
     CHECK(other1.pushed());
     CHECK_FALSE(ally.pushed());
     CHECK_FALSE(other2.pushed());
+}
+
+TEST_CASE("A unit a move task drives gives way to a smaller one standing still, and one that "
+          "attacks, patrols or follows what it guards doesn't",
+          "[unit_blocking][steering]") {
+    struct Row {
+        const char* order;
+        bool moving;
+    };
+    const Row row =
+        GENERATE(Row{"move", true}, Row{"a walk to its build site", true}, Row{"attack", false},
+                 Row{"patrol", false}, Row{"attack-move", false}, Row{"a guard's follow", false});
+    CAPTURE(row.order);
+    const std::string kind = row.order;
+    World w;
+    const Unit& standing = *w.make("tank", 20.5f, 40.5f);
+    Unit& driven = kind == "a walk to its build site" ? *w.make_builder(20.0f, 20.0f)
+                                                      : *w.make("bigtank", 20.0f, 20.0f);
+    REQUIRE(osc::sim::outranks(driven, standing));
+    const Vector3 there{90.0f, 10.0f, 20.0f};
+    if (kind == "move") {
+        driven.push_command(order(CommandType::Move, there), true);
+    } else if (kind == "a walk to its build site") {
+        UnitCommand build = order(CommandType::BuildMobile, there);
+        build.blueprint_id = "site";
+        driven.push_command(build, true);
+    } else if (kind == "attack") {
+        driven.add_category("DIRECTFIRE");
+        driven.push_command(order(CommandType::Attack, *w.make("tank", 90.5f, 20.5f, 2)), true);
+    } else if (kind == "patrol") {
+        driven.push_command(order(CommandType::Patrol, there), true);
+    } else if (kind == "attack-move") {
+        driven.push_command(order(CommandType::AggressiveMove, there), true);
+    } else {
+        driven.push_command(order(CommandType::Guard, *w.make("tank", 90.5f, 20.5f)), true);
+    }
+    tick_until([&] { w.sim.tick(); }, "it is on its way", 10,
+               [&] { return driven.navigator().busy(); });
+    w.sim.tick();
+    REQUIRE(driven.navigator().busy());
+    REQUIRE(driven.command_queue().size() == 1);
+    CHECK(osc::sim::outranks(standing, driven) == row.moving);
+    CHECK(osc::sim::outranks(driven, standing) == !row.moving);
+
+    driven.navigator().abort_move();
+    CHECK_FALSE(osc::sim::outranks(standing, driven));
+    CHECK(osc::sim::outranks(driven, standing));
+}
+
+TEST_CASE("Of an order that walks its unit to its work only the walk counts as a move",
+          "[unit_blocking][steering]") {
+    struct Row {
+        const char* phase;
+        CommandType type;
+        void (*set)(UnitCommand&);
+        bool moving;
+    };
+    const Row row = GENERATE(
+        Row{"a move not begun", CommandType::Move, [](UnitCommand& c) { c.begun = false; }, false},
+        Row{"build, before its walk", CommandType::BuildMobile, [](UnitCommand&) {}, false},
+        Row{"build, walking", CommandType::BuildMobile, [](UnitCommand& c) { c.approached = true; },
+            true},
+        Row{"build, at its site", CommandType::BuildMobile,
+            [](UnitCommand& c) { c.approached = c.reached = true; }, false},
+        Row{"build, walking to a wreck on its site", CommandType::BuildMobile,
+            [](UnitCommand& c) {
+                c.clearing_prop_id = EntityId::of(9, 1);
+                c.clearing_approached = true;
+            },
+            true},
+        Row{"repair, on what its patrol left it", CommandType::Repair, [](UnitCommand&) {}, false},
+        Row{"repair, walking", CommandType::Repair, [](UnitCommand& c) { c.approached = true; },
+            true},
+        Row{"repair, there", CommandType::Repair,
+            [](UnitCommand& c) { c.approached = c.reached = true; }, false},
+        Row{"reclaim, before its walk", CommandType::Reclaim, [](UnitCommand&) {}, false},
+        Row{"reclaim, walking", CommandType::Reclaim, [](UnitCommand& c) { c.approached = true; },
+            true},
+        Row{"capture, before its walk", CommandType::Capture, [](UnitCommand&) {}, false},
+        Row{"capture, walking", CommandType::Capture, [](UnitCommand& c) { c.approached = true; },
+            true},
+        Row{"sacrifice, walking", CommandType::Sacrifice,
+            [](UnitCommand& c) { c.approached = true; }, true},
+        Row{"sacrifice, giving itself", CommandType::Sacrifice,
+            [](UnitCommand& c) { c.approached = c.started = true; }, false},
+        Row{"load", CommandType::TransportLoad, [](UnitCommand&) {}, true},
+        Row{"unload", CommandType::TransportUnload, [](UnitCommand&) {}, true},
+        Row{"ferry", CommandType::Ferry, [](UnitCommand&) {}, true},
+        Row{"wait for a ferry", CommandType::WaitForFerry, [](UnitCommand&) {}, true},
+        Row{"assist-move", CommandType::AssistMove, [](UnitCommand&) {}, true},
+        Row{"overcharge", CommandType::Overcharge, [](UnitCommand&) {}, false},
+        Row{"tactical launch", CommandType::Tactical, [](UnitCommand&) {}, false},
+        Row{"script", CommandType::Script, [](UnitCommand&) {}, false});
+    CAPTURE(row.phase);
+    World w;
+    const Unit& standing = *w.make("tank", 20.5f, 40.5f);
+    const Unit& target = *w.make("tank", 90.5f, 40.5f, 2);
+    Unit& driven = *w.make("bigtank", 20.0f, 20.0f);
+    UnitCommand cmd = order(row.type, target);
+    cmd.begun = true;
+    row.set(cmd);
+    driven.push_command(cmd, true);
+    CHECK(osc::sim::outranks(driven, standing));
+    driven.navigator().set_goal({90.0f, 10.0f, 20.0f});
+    REQUIRE(driven.navigator().busy());
+    CHECK(osc::sim::outranks(standing, driven) == row.moving);
+}
+
+TEST_CASE("The path speculator's key of a unit's state tells a move from an attack on the same way",
+          "[unit_blocking][steering]") {
+    World w;
+    Unit& driven = *w.make("bigtank", 20.0f, 20.0f);
+    UnitCommand cmd = order(CommandType::Move, {90.0f, 10.0f, 20.0f});
+    cmd.begun = true;
+    driven.push_command(cmd, true);
+    const auto keys = [&] {
+        const EntityId id = driven.entity_id();
+        driven.commands_with_id(77).front()->type = CommandType::Move;
+        const auto move = w.blockers().owner_fingerprint(id);
+        driven.commands_with_id(77).front()->type = CommandType::Attack;
+        return std::pair{move, w.blockers().owner_fingerprint(id)};
+    };
+    const auto [idle_move, idle_attack] = keys();
+    CHECK(idle_move == idle_attack);
+    driven.navigator().set_goal({90.0f, 10.0f, 20.0f});
+    const auto [move, attack] = keys();
+    CHECK(move != attack);
+    driven.set_orientation({0.0f, 1.0f, 0.0f, 0.0f});
+    driven.advance_coords();
+    CHECK(keys().first != move);
 }

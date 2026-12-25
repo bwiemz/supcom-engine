@@ -686,7 +686,7 @@ struct OwnerRankCtx {
             (u.footprint().flags & blueprints::kFootprintIgnoreStructures) != 0,
             can_fly(u) && !u.is_air_unit(),
             static_cast<bool>(awaited_transport(u)),
-            moving(u),
+            u.runs_move_task(),
             footprint(u),
             u.position().x,
             u.position().z,
@@ -722,7 +722,7 @@ inline bool outranks_entry(const SteerEntry& a, const OwnerRankCtx& b) {
     if (awaited_transport(au) && !b.has_awaited) return true;
     if (guarded(au) == b.entity_id) return false;
     if (b.guarded_id == a.entity_id) return true;
-    const bool a_moving = moving(au);
+    const bool a_moving = au.runs_move_task();
     if (a_moving != b.is_moving) return !a_moving;
     if (a.footprint != b.fp_size) return a.footprint > b.fp_size;
     // more_in_line(b, a): a1 = b (owner), a2 = a (candidate) — exact sqrt-free fast path
@@ -2007,7 +2007,10 @@ bool outranks(const Unit& a, const Unit& b) {
     }
     if (guarded(a) == b.entity_id()) return false;
     if (guarded(b) == a.entity_id()) return true;
-    if (moving(a) != moving(b)) return !moving(a);
+    const bool a_moving = a.runs_move_task();
+    if (a_moving != b.runs_move_task()) {
+        return !a_moving;
+    }
     if (footprint(a) != footprint(b)) return footprint(a) > footprint(b);
     if (const Unit* line = more_in_line(b, a)) return line == &a;
     return a.entity_id() < b.entity_id();

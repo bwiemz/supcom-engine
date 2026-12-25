@@ -485,7 +485,7 @@ u64 UnitBlockers::owner_fingerprint(EntityId unit_id) const {
           (static_cast<u64>(ctx.ignores_structures ? 1 : 0) << 25) |
           (static_cast<u64>(ctx.upgrading ? 1 : 0) << 26) |
           (static_cast<u64>(unit->immobile() ? 1 : 0) << 27) |
-          (static_cast<u64>(unit->navigator().busy() ? 1 : 0) << 28) |
+          (static_cast<u64>(unit->runs_move_task() ? 1 : 0) << 28) |
           (static_cast<u64>(unit->is_air_unit() ? 1 : 0) << 29) |
           (static_cast<u64>(static_cast<u8>(unit->motion_type_enum())) << 32));
     if (ctx.layer_enum == UnitLayer::Custom && ctx.layer) {
@@ -498,6 +498,10 @@ u64 UnitBlockers::owner_fingerprint(EntityId unit_id) const {
     f.mix_f32(unit->footprint_size_z());
     f.mix_f32(unit->position().x);
     f.mix_f32(unit->position().z);
+    f.mix_f32(unit->orientation().x);
+    f.mix_f32(unit->orientation().y);
+    f.mix_f32(unit->orientation().z);
+    f.mix_f32(unit->orientation().w);
     f.mix_f32(unit->velocity().x);
     f.mix_f32(unit->velocity().z);
     return f.h;

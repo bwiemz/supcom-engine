@@ -1246,6 +1246,34 @@ Vector3 Unit::move_goal(UnitCommand& cmd, SimContext& ctx) {
     return cmd.goal_prepared ? cmd.prepared_goal : cmd.target_pos;
 }
 
+bool Unit::runs_move_task() const {
+    if (!navigator_.busy() || command_queue_.empty() || !command_queue_.front().begun) {
+        return false;
+    }
+    const UnitCommand& head = command_queue_.front();
+    switch (head.type) {
+    case CommandType::Move:
+    case CommandType::AssistMove:
+    case CommandType::TransportLoad:
+    case CommandType::TransportReverseLoad:
+    case CommandType::TransportUnload:
+    case CommandType::Dock:
+    case CommandType::Ferry:
+    case CommandType::WaitForFerry: return true;
+    case CommandType::BuildMobile:
+        return head.clearing_prop_id
+                   ? head.clearing_approached && reclaim_target_id_ != head.clearing_prop_id
+                   : head.approached && !head.reached;
+    case CommandType::Repair: return head.approached && !head.reached;
+    case CommandType::Reclaim: return head.approached && reclaim_target_id_ != head.target_id;
+    case CommandType::Capture: return head.approached && capture_target_id_ != head.target_id;
+    case CommandType::Sacrifice: return head.approached && !head.started;
+    // An engineer's walk up to its factory (TASKSTATE_Preparing), or to the reclaim it was handed.
+    case CommandType::Guard: return head.prepared || head.handout_wait == 0;
+    default: return false;
+    }
+}
+
 bool Unit::walks_for(const UnitCommand& cmd, const EntityRegistry& registry) const {
     if (command_queue_.empty() || &command_queue_.front() != &cmd || !cmd.begun || !is_mobile()) {
         return false;
@@ -3212,6 +3240,7 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
         if (!still_heads(cmd, order_id)) return OrderStep::Next;
         return std::nullopt;
     };
+    cmd.prepared = false;
     if (!cmd.target_id) {
         end_guard_build(registry, L);
         if (const auto step = lost()) {
@@ -3302,7 +3331,8 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
                 set_task_goal(guard_place(cmd, target_unit, ctx), ctx);
                 stage_orders();
             }
-            if (approach_update(ctx)) {
+            cmd.prepared = approach_update(ctx);
+            if (cmd.prepared) {
                 return OrderStep::Hold;
             }
             free_order_reservation(ctx.sim);
