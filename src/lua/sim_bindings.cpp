@@ -4513,6 +4513,68 @@ static f32 object_number(lua_State* L, int table, int i) {
     return v;
 }
 
+/// A quaternion argument, as Moho's SCR_FromLuaCopy<Quaternion> reads one.
+static sim::Quaternion object_quaternion(lua_State* L, int idx) {
+    if (!lua_istable(L, idx)) {
+        luaL_error(L, "index expected but got %s", lua_typename(L, lua_type(L, idx)));
+    }
+    return {object_number(L, idx, 1), object_number(L, idx, 2), object_number(L, idx, 3),
+            object_number(L, idx, 4)};
+}
+
+static f32 number_arg(lua_State* L, int idx) {
+    if (lua_type(L, idx) != LUA_TNUMBER) {
+        arg_type_error(L, idx, "number");
+    }
+    return static_cast<f32>(lua_tonumber(L, idx));
+}
+
+static int l_MinLerp(lua_State* L) {
+    if (const int n = lua_gettop(L); n != 3) {
+        return arg_count_error(L,
+                               "quaternion MinLerp(float alpha, quaternion L, quaternion R) - "
+                               "returns minimal lerp between L and R",
+                               3, n);
+    }
+    const f32 alpha = number_arg(L, 1);
+    const sim::Quaternion from = object_quaternion(L, 2);
+    const sim::Quaternion q = sim::quat_lerp_moho(from, object_quaternion(L, 3), alpha);
+    push_quaternion(L, q.x, q.y, q.z, q.w);
+    return 1;
+}
+
+static int l_MinSlerp(lua_State* L) {
+    if (const int n = lua_gettop(L); n != 3) {
+        return arg_count_error(L,
+                               "quaternion MinSlerp(float alpha, quaternion L, quaternion R) - "
+                               "returns minimal slerp between L and R",
+                               3, n);
+    }
+    const f32 alpha = number_arg(L, 1);
+    const sim::Quaternion from = object_quaternion(L, 2);
+    const sim::Quaternion q = sim::quat_slerp_moho(from, object_quaternion(L, 3), alpha);
+    push_quaternion(L, q.x, q.y, q.z, q.w);
+    return 1;
+}
+
+static int l_PointVector(lua_State* L) {
+    if (const int n = lua_gettop(L); n != 6) {
+        return arg_count_error(L, "Create a point vector(px,py,pz, vx,vy,vz)", 6, n);
+    }
+    static constexpr std::array<const char*, 6> kFields{"px", "py", "pz", "vx", "vy", "vz"};
+    std::array<f32, 6> values{};
+    for (size_t i = 0; i < values.size(); ++i) {
+        values[i] = number_arg(L, static_cast<int>(i) + 1);
+    }
+    osc_createtable(L, 0, 6);
+    for (size_t i = 0; i < values.size(); ++i) {
+        lua_pushstring(L, kFields[i]);
+        lua_pushnumber(L, values[i]);
+        lua_rawset(L, -3);
+    }
+    return 1;
+}
+
 /// AITarget([target]): an AI target as a table -- Moho's cfunc_AITargetL makes
 /// a CAiTarget of its argument and SCR_ToLua<CAiTarget> writes it (faf-re
 /// ai/AITarget_LuaFuncDef.cpp, ai/CAiTarget.cpp), a Core function both states
@@ -6619,11 +6681,13 @@ static int l_print_sim(lua_State* L) {
 // Registration
 // ====================================================================
 
-void register_core_bindings(LuaState& state) {
+void register_core_math_bindings(LuaState& state) {
+    // osc_pushvec3 gives a vector the metatable only once the state has it
+    push_vector_metatable(state.raw());
+    lua_pop(state.raw(), 1);
+
     state.register_function("EulerToQuaternion", l_EulerToQuaternion);
     state.register_function("OrientFromDir", l_OrientFromDir);
-    state.register_function("Vector", l_Vector);
-    state.register_function("Vector2", l_Vector2);
     state.register_function("VDist3", l_VDist3);
     state.register_function("VDist3Sq", l_VDist3Sq);
     state.register_function("VDist2", l_VDist2);
@@ -6633,8 +6697,17 @@ void register_core_bindings(LuaState& state) {
     state.register_function("VMult", l_VMult);
     state.register_function("VDot", l_VDot);
     state.register_function("VPerpDot", l_VPerpDot);
-    state.register_function("MATH_IRound", l_MATH_IRound);
     state.register_function("MATH_Lerp", l_MATH_Lerp);
+    state.register_function("MinLerp", l_MinLerp);
+    state.register_function("MinSlerp", l_MinSlerp);
+    state.register_function("PointVector", l_PointVector);
+}
+
+void register_core_bindings(LuaState& state) {
+    register_core_math_bindings(state);
+    state.register_function("Vector", l_Vector);
+    state.register_function("Vector2", l_Vector2);
+    state.register_function("MATH_IRound", l_MATH_IRound);
     state.register_function("AITarget", l_AITarget);
     // The game's alliances (the UI's state reads the sim it shows, as the
     // sim's own does: both hold it under osc_sim_state)

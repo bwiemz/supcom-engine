@@ -139,6 +139,38 @@ inline Quaternion quat_lerp_moho(const Quaternion& from, const Quaternion& to, f
          from.z * keep + amount * (sign * to.z), from.w * keep + amount * (sign * to.w)});
 }
 
+/// Moho's SLERP, `from` at 0 and `to` at 1. Its x87 rounds each step to a float but the sines,
+/// kept in double here.
+inline Quaternion quat_slerp_moho(const Quaternion& from, const Quaternion& to, f32 amount) {
+    constexpr f32 kSame = 1.0e-6f;
+    if (std::fabs(from.x - to.x) <= kSame && std::fabs(from.y - to.y) <= kSame &&
+        std::fabs(from.z - to.z) <= kSame && std::fabs(from.w - to.w) <= kSame) {
+        return from;
+    }
+    if (!(amount < 1.0f)) {
+        amount = 1.0f;
+    }
+    if (amount < 0.0f) {
+        amount = 0.0f;
+    }
+    const f32 dot = from.w * to.w + from.x * to.x + from.y * to.y + from.z * to.z;
+    const f32 cosine = dot < 0.0f ? -dot : dot;
+    const Quaternion end = dot < 0.0f ? Quaternion{-to.x, -to.y, -to.z, -to.w} : to;
+    const f32 keep = 1.0f - amount;
+    const auto blend = [&](f32 a, f32 b) {
+        return Quaternion{from.x * a + end.x * b, from.y * a + end.y * b, from.z * a + end.z * b,
+                          from.w * a + end.w * b};
+    };
+    if (!(1.0f - cosine > 0.001f)) {
+        return quat_normalized_moho(blend(keep, amount));
+    }
+    const f32 angle = osc::dmath::acos(cosine);
+    const auto sine = [](f32 x) { return osc::dmath::sin(static_cast<f64>(x)); };
+    const auto inverse = static_cast<f32>(1.0 / sine(angle));
+    return blend(static_cast<f32>(sine(angle * keep) * inverse),
+                 static_cast<f32>(sine(angle * amount) * inverse));
+}
+
 inline Vector3 vec3_lerp(const Vector3& a, const Vector3& b, f32 t) {
     return {a.x + t * (b.x - a.x), a.y + t * (b.y - a.y), a.z + t * (b.z - a.z)};
 }
