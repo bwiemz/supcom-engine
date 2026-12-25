@@ -1561,6 +1561,25 @@ TEST_CASE("An aircraft told to stop holds where PredictAheadBomb puts it in a se
     CHECK(held.z == want.z);
 }
 
+TEST_CASE("A run chases an aircraft by the way it faced as the tick began, whatever its own step "
+          "has turned it to",
+          "[air_circling]") {
+    const bool away = GENERATE(true, false);
+    INFO((away ? "faced away" : "faced it"));
+    World w;
+    w.foe();
+    Unit& a = runner(w, 0.0f);
+    Unit& target = *w.make("plane", 100.0f, 100.0f, 2);
+    const auto facing = [](bool east) {
+        return osc::sim::euler_to_quat(east ? kPi / 2.0f : -kPi / 2.0f, 0.0f, 0.0f);
+    };
+    osc::test::move_a_tick(target, {89.0f, 20.0f, 60.0f}, {90.0f, 20.0f, 60.0f}, facing(away));
+    target.set_flight_orientation(facing(!away));
+    osc::sim::fly_attack_run(a, target, w.sim, w.sim.terrain(), 0.1f);
+    CHECK(a.air_combat().state == static_cast<osc::u8>(away ? osc::sim::AirCombatMode::NormalTurn
+                                                            : osc::sim::AirCombatMode::Combat));
+}
+
 TEST_CASE("Attack runs at a turning aircraft and at a driving tank, stepped before and after their "
           "attackers, are the same with and without the workers",
           "[air_circling][parallel]") {

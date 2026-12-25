@@ -229,69 +229,125 @@ const Vector3& velocity_now(const Unit& unit) {
     return kept && !unit.on_air_layer() ? unit.motion_velocity() : unit.tick_velocity();
 }
 
-} // namespace
+/// ComputeAirCombatTactics' way to the target.
+struct TargetWay {
+    Vector3 dir;
+    f32 dist = 0.0f;
+    f32 flat = 0.0f;
+};
 
-void air_tactics(AirCombatState& st, const AirCombatRules& r, const AirTacticsInput& in,
-                 SimRandom& rng) {
-    using M = AirCombatMode;
-    const auto prev = static_cast<M>(st.state);
+TargetWay target_way(const AirTacticsInput& in) {
     const f32 dx = in.target.x - in.position.x;
     const f32 dy = in.target.y - in.position.y;
     const f32 dz = in.target.z - in.position.z;
-    const f32 horz = std::sqrt(dx * dx + dz * dz);
-    const f32 dist = std::sqrt(horz * horz + dy * dy); // 3-D, as Moho's break-off test
-    const f32 hx = osc::dmath::sin(in.heading);
-    const f32 hz = osc::dmath::cos(in.heading);
+    TargetWay way;
+    way.dist = std::sqrt((dx * dx + dz * dz) + dy * dy);
+    way.flat = std::sqrt(dz * dz + dx * dx);
+    if (way.dist > 0.0f) {
+        const f32 inv = 1.0f / way.dist;
+        way.dir = {dx * inv, dy * inv, dz * inv};
+    }
+    return way;
+}
+
+f32 dot_xzy(const Vector3& a, const Vector3& b) {
+    return (a.x * b.x + a.z * b.z) + a.y * b.y;
+}
+
+bool moved(const Entity& e) {
+    const Vector3& p = e.position();
+    const Vector3& was = e.last_position();
+    return p.x != was.x || p.y != was.y || p.z != was.z;
+}
+
+/// air_tactics; without `rng`, false where it would draw.
+bool step_tactics(AirCombatState& st, const AirCombatRules& r, const AirTacticsInput& in,
+                  SimRandom* rng) {
+    using M = AirCombatMode;
+    const auto prev = static_cast<M>(st.state);
+    const TargetWay way = target_way(in);
 
     const auto break_off = [&] {
         st.state = static_cast<u8>(M::BreakOff);
         const f32 speed = std::max(in.max_airspeed, 1e-3f);
         const auto lo = static_cast<i32>(std::ceil(in.break_off_distance / speed * 10.0f));
         const auto hi = static_cast<i32>(static_cast<f32>(lo) * r.random_break_off_distance_mult);
-        st.timeout_tick = in.tick + static_cast<u32>(std::max(0, uniform(rng, lo, hi)));
+        st.timeout_tick = in.tick + static_cast<u32>(std::max(0, uniform(*rng, lo, hi)));
     };
 
-    if (prev == M::ReturnToMap && !in.in_map_by_5) return;
-    // The target's bearing against the nose, flat (none straight overhead).
-    const f32 hdot = horz > 0.0f ? (dx * hx + dz * hz) / horz : 0.0f;
+    if (prev == M::ReturnToMap && !in.in_map_by_5) {
+        return true;
+    }
+    const f32 hdot = dot_xzy(normalized_moho({way.dir.x, 0.0f, way.dir.z}), in.nose);
     const bool aligned = hdot > (prev == M::CombatTurn ? 0.0f : 0.866f);
     if (in.target_in_air && !in.in_map) {
         st.state = static_cast<u8>(M::ReturnToMap);
-        return;
+        return true;
     }
-    if ((prev == M::Combat && in.break_off_trigger > dist) ||
-        (r.break_off_if_near_new_target && prev == M::None && in.break_off_distance > horz) ||
+    if ((prev == M::Combat && in.break_off_trigger > way.dist) ||
+        (r.break_off_if_near_new_target && prev == M::None && in.break_off_distance > way.flat) ||
         (prev == M::NormalTurn && hdot < 0.0f) ||
         st.sustained_turn_ticks >
             static_cast<i32>(std::floor(r.sustained_turn_threshold * 10.0f))) {
+        if (!rng) {
+            return false;
+        }
         break_off();
-        return;
+        return true;
     }
     const bool timeout_active = st.timeout_tick >= in.tick;
-    if (timeout_active && (!aligned || prev == M::BreakOff)) return;
+    if (timeout_active && (!aligned || prev == M::BreakOff)) {
+        return true;
+    }
     if (!aligned) {
-        bool roll = true;
-        if (prev == M::NormalTurn) {
-            // Still ahead in three dimensions: the turn goes on.
-            const f32 dot3 = dist > 0.0f ? (dx * hx + dz * hz) / dist : 0.0f;
-            if (dot3 >= 0.0f) roll = false;
-        }
-        if (roll) {
+        if (prev != M::NormalTurn || dot_xzy(way.dir, in.nose) < 0.0f) {
+            if (!rng) {
+                return false;
+            }
             st.state = static_cast<u8>(
-                uniform(rng, static_cast<i32>(M::CombatTurn), static_cast<i32>(M::BreakOff)));
+                uniform(*rng, static_cast<i32>(M::CombatTurn), static_cast<i32>(M::BreakOff)));
             const auto lo =
                 static_cast<i32>(std::floor(r.random_min_change_combat_state_time * 10.0f));
             const auto hi =
                 static_cast<i32>(std::floor(r.random_max_change_combat_state_time * 10.0f));
-            st.timeout_tick = in.tick + static_cast<u32>(std::max(0, uniform(rng, lo, hi)));
+            st.timeout_tick = in.tick + static_cast<u32>(std::max(0, uniform(*rng, lo, hi)));
         }
-        return;
+        return true;
     }
     st.state = static_cast<u8>(M::Combat);
     // An aircraft on its tail, going its way: the chase.
-    if (in.target_in_air && in.target_moved &&
-        osc::dmath::sin(in.target_heading) * hx + osc::dmath::cos(in.target_heading) * hz > 0.0f)
+    if (in.target_in_air && in.target_moved && dot_xzy(in.target_forward, in.nose) > 0.0f) {
         st.state = static_cast<u8>(M::NormalTurn);
+    }
+    return true;
+}
+
+} // namespace
+
+void air_tactics(AirCombatState& st, const AirCombatRules& r, const AirTacticsInput& in,
+                 SimRandom& rng) {
+    step_tactics(st, r, in, &rng);
+}
+
+AirRunWant air_run_want(AirCombatMode mode, const AirCombatRules& r, const AirTacticsInput& in,
+                        const std::optional<Vector3>& ahead) {
+    using M = AirCombatMode;
+    const TargetWay way = target_way(in);
+    const bool run = mode == M::Combat || mode == M::NormalTurn;
+    AirRunWant out;
+    if (run && ahead) {
+        out.velocity = {ahead->x - in.position.x, 0.0f, ahead->z - in.position.z};
+    } else {
+        out.velocity = {way.dir.x * way.dist, 0.0f, way.dir.z * way.dist};
+    }
+    if (mode == M::CombatTurn || mode == M::CombatTurnB) {
+        out.length = r.min_airspeed;
+    } else if (mode == M::NormalTurn && in.target_in_air && in.target_moved) {
+        out.length = std::max(r.min_airspeed, way.dist);
+    } else {
+        out.length = in.max_airspeed;
+    }
+    return out;
 }
 
 std::optional<Vector3> calc_bomb_drop(const Vector3& v, const Vector3& p, const Vector3& t,
@@ -354,6 +410,15 @@ Vector3 predict_ahead(const Entity& target, f32 seconds) {
 
 namespace {
 
+std::optional<Vector3> run_ahead(const Unit* target, const AirCombatRules& r,
+                                 const AirTacticsInput& in) {
+    if (!target || !target->is_mobile()) {
+        return std::nullopt;
+    }
+    const bool bombs = r.predict_ahead_for_bomb_drop > 0.0f && !in.target_in_air;
+    return predict_ahead(*target, bombs ? r.predict_ahead_for_bomb_drop : 1.0f);
+}
+
 /// fly_attack_run at `at`: `target`'s position, or a ground attack's point
 /// (no target).
 void fly_run(Unit& unit, const Entity* target, const Vector3& at, SimState& sim,
@@ -371,13 +436,12 @@ void fly_run(Unit& unit, const Entity* target, const Vector3& at, SimState& sim,
         target && target->is_unit() ? static_cast<const Unit*>(target) : nullptr;
     AirTacticsInput in;
     in.position = pos;
-    in.heading = unit.heading();
+    in.nose = flat_nose(unit);
     in.target = at;
     in.target_in_air = target_unit && target_unit->layer() == "Air";
     if (target_unit) {
-        const Vector3& v = target_unit->velocity();
-        in.target_moved = v.x != 0.0f || v.y != 0.0f || v.z != 0.0f;
-        in.target_heading = target_unit->heading();
+        in.target_moved = moved(*target_unit);
+        in.target_forward = forward_moho(target_unit->orientation());
     }
     in.in_map = in_map(sim, unit, pos, 0.0f);
     in.in_map_by_5 = in_map(sim, unit, pos, 5.0f);
@@ -388,35 +452,22 @@ void fly_run(Unit& unit, const Entity* target, const Vector3& at, SimState& sim,
     air_tactics(st, r, in, sim.random());
     const auto mode = static_cast<M>(st.state);
 
-    const Vector3 nose = flat_nose(unit);
+    const Vector3 nose = in.nose;
     const f32 top = in.max_airspeed;
-    const f32 dist = std::sqrt((in.target.x - pos.x) * (in.target.x - pos.x) +
-                               (in.target.y - pos.y) * (in.target.y - pos.y) +
-                               (in.target.z - pos.z) * (in.target.z - pos.z));
     Vector3 want{in.target.x - pos.x, 0.0f, in.target.z - pos.z};
     f32 length = top;
     bool do_set_length = true;
     switch (mode) {
-    case M::Combat:
-    case M::NormalTurn:
-        if (target_unit && target_unit->is_mobile()) {
-            const f32 ahead = r.predict_ahead_for_bomb_drop > 0.0f && !in.target_in_air
-                                  ? r.predict_ahead_for_bomb_drop
-                                  : 1.0f;
-            const Vector3 aim = predict_ahead(*target_unit, ahead);
-            want = {aim.x - pos.x, 0.0f, aim.z - pos.z};
-        }
-        // A moving one, as retail trails it; faf-re's text reads the test the other way.
-        if (mode == M::NormalTurn && in.target_in_air && in.target_moved) {
-            length = std::max(r.min_airspeed, dist);
-        }
-        break;
     case M::CombatTurn:
     case M::CombatTurnB:
-        length = r.min_airspeed;
-        ++st.sustained_turn_ticks;
+    case M::Realign: ++st.sustained_turn_ticks; [[fallthrough]];
+    case M::Combat:
+    case M::NormalTurn: {
+        const AirRunWant ask = air_run_want(mode, r, in, run_ahead(target_unit, r, in));
+        want = ask.velocity;
+        length = ask.length;
         break;
-    case M::Realign: ++st.sustained_turn_ticks; break;
+    }
     case M::BreakOff:
         want = {nose.x * top, 0.0f, nose.z * top};
         do_set_length = false;
@@ -843,53 +894,6 @@ void compute_air_move_into(const Unit& unit, const AirMove& move, const Vector3&
     out.next_airspeed = ctrl.next_airspeed;
 }
 
-/// Mirror of `air_tactics` that returns false whenever any RNG draw would be needed.
-bool air_tactics_no_rng(AirCombatState& st, const AirCombatRules& r, const AirTacticsInput& in) {
-    using M = AirCombatMode;
-    const auto prev = static_cast<M>(st.state);
-    const f32 dx = in.target.x - in.position.x;
-    const f32 dy = in.target.y - in.position.y;
-    const f32 dz = in.target.z - in.position.z;
-    const f32 horz = std::sqrt(dx * dx + dz * dz);
-    const f32 dist = std::sqrt(horz * horz + dy * dy);
-    const f32 hx = osc::dmath::sin(in.heading);
-    const f32 hz = osc::dmath::cos(in.heading);
-
-    if (prev == M::ReturnToMap && !in.in_map_by_5) return true;
-    const f32 hdot = horz > 0.0f ? (dx * hx + dz * hz) / horz : 0.0f;
-    const bool aligned = hdot > (prev == M::CombatTurn ? 0.0f : 0.866f);
-    if (in.target_in_air && !in.in_map) {
-        st.state = static_cast<u8>(M::ReturnToMap);
-        return true;
-    }
-    if ((prev == M::Combat && in.break_off_trigger > dist) ||
-        (r.break_off_if_near_new_target && prev == M::None && in.break_off_distance > horz) ||
-        (prev == M::NormalTurn && hdot < 0.0f) ||
-        st.sustained_turn_ticks >
-            static_cast<i32>(std::floor(r.sustained_turn_threshold * 10.0f))) {
-        // break_off() draws RNG when hi > lo; defer to serial for exact RNG stream.
-        return false;
-    }
-    const bool timeout_active = st.timeout_tick >= in.tick;
-    if (timeout_active && (!aligned || prev == M::BreakOff)) return true;
-    if (!aligned) {
-        bool roll = true;
-        if (prev == M::NormalTurn) {
-            const f32 dot3 = dist > 0.0f ? (dx * hx + dz * hz) / dist : 0.0f;
-            if (dot3 >= 0.0f) roll = false;
-        }
-        if (roll) {
-            return false; // draws RNG
-        }
-        return true;
-    }
-    st.state = static_cast<u8>(M::Combat);
-    if (in.target_in_air && in.target_moved &&
-        osc::dmath::sin(in.target_heading) * hx + osc::dmath::cos(in.target_heading) * hz > 0.0f)
-        st.state = static_cast<u8>(M::NormalTurn);
-    return true;
-}
-
 } // namespace
 
 bool compute_air_step_prepass(const Unit& unit, const SimState& sim, const map::Terrain* terrain,
@@ -1087,11 +1091,11 @@ bool compute_air_step_prepass(const Unit& unit, const SimState& sim, const map::
         out.snapshot_target_pos = at;
         out.snapshot_target_in_air = target_unit && target_unit->layer_enum() == UnitLayer::Air;
         out.snapshot_target_mobile = target_unit && target_unit->is_mobile();
-        out.snapshot_target_vel = target_unit ? target_unit->velocity() : Vector3{};
+        out.snapshot_target_moved = target_unit && moved(*target_unit);
+        out.snapshot_target_ori = target_unit ? target_unit->orientation() : Quaternion{};
         out.snapshot_target_step = target_unit ? velocity_now(*target_unit) : Vector3{};
         out.snapshot_target_spin = target_unit ? target_unit->air_spin() : Vector3{};
         out.snapshot_target_body = target_unit ? target_unit->pending_orientation() : Quaternion{};
-        out.snapshot_target_heading = target_unit ? target_unit->heading() : 0.0f;
         out.snapshot_target_elevation = target_unit ? target_unit->elevation_target() : 0.0f;
 
         const AirCombatRules& r = unit.air_combat_rules();
@@ -1106,13 +1110,12 @@ bool compute_air_step_prepass(const Unit& unit, const SimState& sim, const map::
 
         AirTacticsInput in;
         in.position = pos;
-        in.heading = unit.heading();
+        in.nose = flat_nose(unit);
         in.target = at;
         in.target_in_air = out.snapshot_target_in_air;
         if (target_unit) {
-            const Vector3& v = out.snapshot_target_vel;
-            in.target_moved = v.x != 0.0f || v.y != 0.0f || v.z != 0.0f;
-            in.target_heading = out.snapshot_target_heading;
+            in.target_moved = out.snapshot_target_moved;
+            in.target_forward = forward_moho(out.snapshot_target_ori);
         }
         in.in_map = in_map(sim, unit, pos, 0.0f);
         in.in_map_by_5 = in_map(sim, unit, pos, 5.0f);
@@ -1120,39 +1123,27 @@ bool compute_air_step_prepass(const Unit& unit, const SimState& sim, const map::
         in.max_airspeed = out.snapshot_max_airspeed * out.snapshot_speed_mult;
         in.break_off_trigger = r.break_off_trigger * unit.break_off_trigger_mult();
         in.break_off_distance = r.break_off_distance * unit.break_off_distance_mult();
-        if (!air_tactics_no_rng(st, r, in)) {
+        if (!step_tactics(st, r, in, nullptr)) {
             return false;
         }
         const auto mode = static_cast<M>(st.state);
 
-        const Vector3 nose = flat_nose(unit);
+        const Vector3 nose = in.nose;
         const f32 top = in.max_airspeed;
-        const f32 dist = std::sqrt((in.target.x - pos.x) * (in.target.x - pos.x) +
-                                   (in.target.y - pos.y) * (in.target.y - pos.y) +
-                                   (in.target.z - pos.z) * (in.target.z - pos.z));
         Vector3 want{in.target.x - pos.x, 0.0f, in.target.z - pos.z};
         f32 length = top;
         bool do_set_length = true;
         switch (mode) {
-        case M::Combat:
-        case M::NormalTurn:
-            if (target_unit && out.snapshot_target_mobile) {
-                const f32 ahead = r.predict_ahead_for_bomb_drop > 0.0f && !in.target_in_air
-                                      ? r.predict_ahead_for_bomb_drop
-                                      : 1.0f;
-                const Vector3 aim = predict_ahead(*target_unit, ahead);
-                want = {aim.x - pos.x, 0.0f, aim.z - pos.z};
-            }
-            if (mode == M::NormalTurn && in.target_in_air && in.target_moved) {
-                length = std::max(r.min_airspeed, dist);
-            }
-            break;
         case M::CombatTurn:
         case M::CombatTurnB:
-            length = r.min_airspeed;
-            ++st.sustained_turn_ticks;
+        case M::Realign: ++st.sustained_turn_ticks; [[fallthrough]];
+        case M::Combat:
+        case M::NormalTurn: {
+            const AirRunWant ask = air_run_want(mode, r, in, run_ahead(target_unit, r, in));
+            want = ask.velocity;
+            length = ask.length;
             break;
-        case M::Realign: ++st.sustained_turn_ticks; break;
+        }
         case M::BreakOff:
             want = {nose.x * top, 0.0f, nose.z * top};
             do_set_length = false;
@@ -1369,11 +1360,11 @@ bool apply_air_step_prepass(Unit& unit, SimState& sim, const AirStepPrepass& pre
                 (tu && tu->is_mobile()) != pre.snapshot_target_mobile) {
                 return false;
             }
-            if (tu && (!air_same_v3(tu->velocity(), pre.snapshot_target_vel) ||
+            if (tu && (moved(*tu) != pre.snapshot_target_moved ||
+                       !air_same_q(tu->orientation(), pre.snapshot_target_ori) ||
                        !air_same_v3(velocity_now(*tu), pre.snapshot_target_step) ||
                        !air_same_v3(tu->air_spin(), pre.snapshot_target_spin) ||
                        !air_same_q(tu->pending_orientation(), pre.snapshot_target_body) ||
-                       !air_same_f32(tu->heading(), pre.snapshot_target_heading) ||
                        !air_same_f32(tu->elevation_target(), pre.snapshot_target_elevation))) {
                 return false;
             }
