@@ -3,6 +3,7 @@
 // the decompile (docs/plans/2026-10-01-m215g-intel-grids-design.md).
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "lua/lua_state.hpp"
 #include "map/heightmap.hpp"
@@ -12,6 +13,7 @@
 #include "sim/manipulator.hpp"
 #include "sim/shield.hpp"
 #include "sim/sim_state.hpp"
+#include "sim/state_io.hpp"
 #include "sim/unit.hpp"
 
 #include <algorithm>
@@ -305,6 +307,319 @@ TEST_CASE("A creeping source repaints after 30 ticks, after 5 in FAF's patched e
     CHECK(creep(false) == std::pair{true, false});
     // FAF: repainted at least twice on the way, a cell on
     CHECK(creep(true) == std::pair{false, true});
+}
+
+TEST_CASE("A repaint's distance is measured in CIntelPosHandle's arithmetic, to the bit",
+          "[intel]") {
+    const auto repaints = [](f32 radius, const sim::Vector3& from, const sim::Vector3& to) {
+        std::vector<bool> out;
+        for (const bool switched : {false, true}) {
+            World w;
+            Unit* radar = w.unit(0, from.x, from.z, "Land", from.y);
+            World::give(radar, "Radar", radius);
+            w.sim.tick();
+            radar->set_position(to);
+            radar->place_now();
+            if (switched) {
+                World::give(radar, "Sonar", 20);
+            }
+            w.sim.tick();
+            const auto& handles = radar->painted_intel().handles;
+            out.push_back(handles[static_cast<size_t>(sim::IntelSource::Radar)].pos.x == to.x);
+        }
+        REQUIRE(out[0] == out[1]);
+        return bool{out[0]};
+    };
+    const sim::Vector3 start{30, 6, 64};
+
+    SECTION("a third of the radius is a float product") {
+        // 45 * 0.333f squared is 224.55024719, 45 * 0.333 rounded once 224.55021667;
+        // this move's square is 224.55023193
+        CHECK_FALSE(repaints(45, start, {40.94f, 7.182f, 74.172f}));
+        CHECK(repaints(45, start, {40.94f, 7.182f, 74.173f}));
+        CHECK_FALSE(repaints(45, start, {40.94f, 7.182f, 74.171f}));
+    }
+    SECTION("the height's square is added last") {
+        // 30's threshold is 99.80009460 either way; x, z, y sum to 99.80008698, x, y, z to it
+        CHECK_FALSE(repaints(30, start, {34.441f, 6.715f, 72.92f}));
+        CHECK(repaints(30, start, {34.441f, 6.715f, 72.921f}));
+    }
+    SECTION("the heights are compared raised by 1") {
+        // 7.699 - 5.932 is 1.76699972, 8.699 - 6.932 is 1.76699924: short of the threshold
+        CHECK_FALSE(repaints(30, {30, 5.932f, 64}, {39.436f, 7.699f, 66.764f}));
+        CHECK(repaints(30, {30, 5.932f, 64}, {39.436f, 7.7f, 66.764f}));
+    }
+}
+
+namespace {
+
+constexpr auto kRadarHandle = static_cast<size_t>(sim::IntelSource::Radar);
+
+/// A radar of 45 creeping along x, never a third of its radius from where it last painted: only
+/// its timer repaints it. Ticks are those a move is committed on, as Moho counts them: the next
+/// tick's pass paints it.
+struct Creep {
+    World& w;
+    Unit* radar;
+
+    explicit Creep(World& world, f32 x = 30, f32 z = 64)
+        : w(world), radar(world.unit(0, x, z, "Land")) {}
+    void step() { radar->set_position({radar->position().x + 0.1f, 6, radar->position().z}); }
+    void stand_until(u32 tick) {
+        while (w.sim.tick_count() < tick) {
+            w.sim.tick();
+        }
+    }
+    void move_until(u32 tick) {
+        while (w.sim.tick_count() < tick) {
+            step();
+            w.sim.tick();
+        }
+    }
+    f32 painted_x() const { return radar->painted_intel().handles[kRadarHandle].pos.x; }
+    u32 first_repaint() {
+        const f32 before = painted_x();
+        for (int i = 0; i < 100; ++i) {
+            step();
+            w.sim.tick();
+            if (painted_x() != before) {
+                return w.sim.tick_count() - 1;
+            }
+        }
+        return 0;
+    }
+};
+
+} // namespace
+
+TEST_CASE("A standing unit's repaint timer runs on", "[intel]") {
+    // CIntelPosHandle::UpdatePos restarts the timer of every handle its unit's coordinate pass
+    // finds run out (31 ticks on, 6 in FAF's exe), whether the unit moved or not
+    const bool faf = GENERATE(false, true);
+    CAPTURE(faf);
+    World w;
+    w.sim.set_victory_condition("sandbox"); // else an army without a commander is destroyed
+    w.sim.set_faf_exe(faf);
+    Creep c(w);
+
+    SECTION("moving from the start") {
+        World::give(c.radar, "Radar", 45);
+        c.stand_until(1);
+        CHECK(c.first_repaint() == (faf ? 6 : 31));
+    }
+    SECTION("standing from the start") {
+        World::give(c.radar, "Radar", 45);
+        c.stand_until(45);
+        CHECK(c.first_repaint() == (faf ? 48 : 62));
+    }
+    SECTION("standing after a move") {
+        World::give(c.radar, "Radar", 45);
+        c.move_until(40);
+        c.stand_until(90); // stopped on tick 41, which painted it
+        CHECK(c.first_repaint() == (faf ? 95 : 103));
+    }
+    SECTION("moving again before the timer ran out") {
+        World::give(c.radar, "Radar", 45);
+        c.move_until(40);
+        c.stand_until(43);
+        CHECK(c.first_repaint() == (faf ? 47 : 72));
+    }
+    SECTION("switched on late: a handle starts at 0, run out by then") {
+        c.stand_until(49);
+        World::give(c.radar, "Radar", 45);
+        c.stand_until(59);
+        CHECK(c.first_repaint() == (faf ? 62 : 81));
+    }
+    SECTION("switched off and on") {
+        World::give(c.radar, "Radar", 45);
+        c.stand_until(99); // run out on 93 (96)
+        c.radar->disable_intel("Radar");
+        c.stand_until(109);
+        c.radar->enable_intel("Radar"); // on tick 110: not run out (FAF: it is)
+        c.stand_until(114);
+        CHECK(c.first_repaint() == (faf ? 116 : 124));
+    }
+    SECTION("switched on soon after a stop, which sets the ticks of what is off too") {
+        c.move_until(100);
+        c.stand_until(103); // stopped on tick 101
+        World::give(c.radar, "Radar", 45);
+        c.stand_until(105);
+        CHECK(c.first_repaint() == (faf ? 107 : 132));
+    }
+    SECTION("its other intel changed as it moves off") {
+        World::give(c.radar, "Radar", 45);
+        c.stand_until(45);
+        c.step();
+        w.sim.tick();
+        World::give(c.radar, "Sonar", 20);
+        CHECK(c.first_repaint() == (faf ? 48 : 62));
+    }
+}
+
+TEST_CASE("Standing units' timers agree with an update every tick, with the worker pool or without",
+          "[intel][pool]") {
+    const auto run = [](bool faf, bool serial) {
+        World w;
+        w.sim.set_victory_condition("sandbox");
+        w.sim.set_faf_exe(faf);
+        w.sim.set_force_serial_recon(serial);
+        const i64 interval = faf ? 5 : 30;
+        struct Walker {
+            Creep creep;
+            f32 painted; // where Moho's handle is painted after the tick,
+            f32 shown;   // and after the tick before, which the engine's pass shows
+            i64 last = 0;
+            bool moved = false;
+        };
+        std::vector<Walker> walkers;
+        for (int i = 0; i < 600; ++i) { // from 512 on, the workers look for those that stood
+            const f32 at = 20.0f + 0.1f * static_cast<f32>(i);
+            Creep c(w, at, at);
+            World::give(c.radar, "Radar", 45);
+            walkers.push_back({c, at, at});
+        }
+        w.sim.tick();
+        size_t wrong = 0;
+        size_t repaints = 0;
+        std::vector<u32> sums;
+        for (int tick = 2; tick <= 160; ++tick) {
+            for (size_t i = 0; i < walkers.size(); ++i) {
+                Walker& k = walkers[i];
+                const bool moves = (tick / (7 + static_cast<int>(i % 71))) % 2 == 1;
+                if (moves) {
+                    k.creep.step();
+                }
+                k.shown = k.painted;
+                if ((k.moved && !moves) || tick - k.last > interval) {
+                    k.last = tick;
+                    k.painted = k.creep.radar->pending_position().x;
+                    ++repaints;
+                }
+                k.moved = moves;
+            }
+            w.sim.tick();
+            for (const Walker& k : walkers) {
+                wrong += k.creep.painted_x() != k.shown ? 1 : 0;
+            }
+            sums.push_back(w.sim.beat_checksum().total());
+        }
+        CHECK(wrong == 0);
+        CHECK(repaints > walkers.size());
+        return std::pair{std::move(sums),
+                         w.sim.intel_grids()->grid(0, map::IntelLayer::Radar).cells()};
+    };
+    const bool faf = GENERATE(false, true);
+    CAPTURE(faf);
+    const auto serial = run(faf, true);
+    const auto pooled = run(faf, false);
+    CHECK(pooled.first == serial.first);
+    CHECK(pooled.second == serial.second);
+}
+
+TEST_CASE("A script entity's repaint timer waits while it stands, unless it is attached",
+          "[intel]") {
+    World w;
+    w.sim.set_victory_condition("sandbox");
+    auto owned = std::make_unique<sim::Entity>();
+    owned->set_position({30, 6, 64});
+    sim::Entity* marker = owned.get();
+    const sim::EntityId id = w.sim.entity_registry().register_entity(std::move(owned));
+    Unit* carrier = w.unit(0, 30, 64, "Land");
+    const auto tick_until = [&](u32 tick) {
+        while (w.sim.tick_count() < tick) {
+            w.sim.tick();
+        }
+    };
+    const auto first_repaint = [&](sim::Entity& mover) {
+        const std::vector<i8> before = w.sim.intel_grids()->grid(0, map::IntelLayer::Radar).cells();
+        for (int i = 0; i < 100; ++i) {
+            const sim::Vector3 at = mover.position();
+            mover.set_position({at.x + (i == 0 ? 5.0f : 0.01f), at.y, at.z});
+            w.sim.tick();
+            if (w.sim.intel_grids()->grid(0, map::IntelLayer::Radar).cells() != before) {
+                return w.sim.tick_count() - 1;
+            }
+        }
+        return u32{0};
+    };
+    const auto switch_on = [&] {
+        auto& intel = w.sim.entity_intel(id);
+        intel.army = 0;
+        intel.sources["Radar"] = {45, true};
+    };
+
+    SECTION("on its own, it is repainted as it moves off") {
+        tick_until(39);
+        switch_on();
+        tick_until(99);
+        CHECK(first_repaint(*marker) == 100);
+    }
+    SECTION("but not until 31 ticks after it was switched on") {
+        tick_until(39);
+        switch_on(); // on tick 40
+        tick_until(44);
+        CHECK(first_repaint(*marker) == 71);
+    }
+    SECTION("attached, its timer runs on") {
+        marker->set_parent(carrier->entity_id(), -1);
+        tick_until(39);
+        switch_on();
+        tick_until(99);
+        CHECK(first_repaint(*carrier) == 102); // 40 + 2 * 31
+    }
+}
+
+TEST_CASE("A loaded game keeps the repaint timers of what stands", "[intel][snapshot]") {
+    // A load marks all intel to be looked at again, and so does a script that only reads it
+    struct Scene {
+        World w;
+        sim::EntityId unit;
+        sim::EntityId marker;
+
+        void tick_until(u32 tick) {
+            while (w.sim.tick_count() < tick) {
+                w.sim.tick();
+            }
+        }
+        std::vector<std::vector<i8>> moving_off() {
+            std::vector<std::vector<i8>> out;
+            for (int i = 0; i < 40; ++i) {
+                for (const sim::EntityId id : {unit, marker}) {
+                    sim::Entity* const e = w.sim.entity_registry().find(id);
+                    const sim::Vector3 at = e->position();
+                    e->set_position({at.x + (i == 0 ? 5.0f : 0.01f), at.y, at.z});
+                }
+                w.sim.tick();
+                out.push_back(w.sim.intel_grids()->grid(0, map::IntelLayer::Radar).cells());
+            }
+            return out;
+        }
+    };
+    Scene kept;
+    kept.w.sim.set_victory_condition("sandbox");
+    Unit* const radar = kept.w.unit(0, 30, 64, "Land");
+    World::give(radar, "Radar", 45);
+    kept.unit = radar->entity_id();
+    auto owned = std::make_unique<sim::Entity>();
+    owned->set_position({90, 6, 64});
+    kept.marker = kept.w.sim.entity_registry().register_entity(std::move(owned));
+    auto& intel = kept.w.sim.entity_intel(kept.marker);
+    intel.army = 0;
+    intel.sources["Radar"] = {45, true};
+    kept.tick_until(50);
+
+    Scene loaded;
+    loaded.w.sim.set_victory_condition("sandbox");
+    loaded.unit = kept.unit;
+    loaded.marker = kept.marker;
+    REQUIRE(sim::load_sim_state(loaded.w.sim, sim::save_sim_state(kept.w.sim)).empty());
+    kept.tick_until(100);
+    loaded.tick_until(100);
+    const bool same_save = sim::save_sim_state(loaded.w.sim) == sim::save_sim_state(kept.w.sim);
+    CHECK(same_save);
+    kept.w.sim.entity_intel(kept.marker);
+    const bool same_grids = loaded.moving_off() == kept.moving_off();
+    CHECK(same_grids);
 }
 
 TEST_CASE("Without fog of war every army is in sight of everything but a cloak", "[intel][fow]") {
