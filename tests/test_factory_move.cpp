@@ -529,3 +529,34 @@ TEST_CASE("IsMoving is whether the unit's place differs from its last, whatever 
         CHECK(rolled > 0);
     }
 }
+
+TEST_CASE("IsIdleState is whether a unit has no order, whatever it does without one",
+          "[factory_move][unit-state]") {
+    World w;
+    Unit& b = *w.make("builder", 36.5f, 62.5f, "b");
+    const Unit& hurt = *w.make("walker", 38.5f, 62.5f, "hurt");
+    w.sim.tick();
+    REQUIRE(w.holds("b:IsIdleState() == true"));
+
+    SECTION("a build or a repair with no order leaves it idle") {
+        b.set_build_target_id(hurt.entity_id());
+        REQUIRE(b.is_building());
+        CHECK(w.holds("b:IsIdleState() == true"));
+        b.set_build_target_id({});
+        b.set_repair_target_id(hurt.entity_id());
+        REQUIRE(b.is_repairing());
+        CHECK(w.holds("b:IsIdleState() == true"));
+    }
+    SECTION("a builder with its order isn't idle; what it builds, which has none, is") {
+        REQUIRE(w.state.do_string("IssueBuildMobile({b}, {41, 0, 62}, 'pgen', {})").ok());
+        CHECK(w.holds("b:IsIdleState() == false"));
+        tick_until([&] { w.sim.tick(); }, "the build starts", 300, [&] { return b.is_building(); });
+        lua_rawgeti(w.state.raw(), LUA_REGISTRYINDEX,
+                    w.sim.entity_registry().find(b.build_target_id())->lua_table_ref());
+        lua_setglobal(w.state.raw(), "site");
+        CHECK(w.holds("b:IsIdleState() == false"));
+        CHECK(w.holds("site:IsBeingBuilt() and site:IsIdleState()"));
+        REQUIRE(w.state.do_string("IssueClearCommands({b})").ok());
+        CHECK(w.holds("b:IsIdleState() == true"));
+    }
+}
