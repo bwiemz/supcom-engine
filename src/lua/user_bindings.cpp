@@ -2568,7 +2568,7 @@ static int l_GetRolloverInfo(lua_State* L) {
     // Moho's rollover reports whole units a second (an int cast of each).
     // FAF's patched exe reports Moho's float instead (FA-Binary-Patches
     // hooks/GetRolloverInfoFix.cpp).
-    const auto& econ = unit->economy();
+    const auto& econ = unit->economy_ro();
     const bool floats = sim->faf_exe();
     const auto rate = [floats](f64 v) {
         return floats ? static_cast<lua_Number>(static_cast<f32>(v))

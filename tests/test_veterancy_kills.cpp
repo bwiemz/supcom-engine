@@ -7,6 +7,7 @@
 #include "lua/user_bindings.hpp"
 #include "renderer/input_handler.hpp"
 #include "renderer/recon_view.hpp"
+#include "sim/manipulator.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 #include "sim/world_snapshot.hpp"
@@ -15,6 +16,7 @@ extern "C" {
 #include <lua.h>
 }
 
+#include <memory>
 #include <string>
 #include <utility>
 
@@ -241,6 +243,32 @@ TEST_CASE("GetRolloverInfo reports banked production without reclaim after a sta
     input.set_selected({producer->entity_id()});
     CHECK(w.check("local e = GetRolloverInfo() assert(e.massProduced == 1, e.massProduced)"
                   " assert(e.energyProduced == 5, e.energyProduced)"));
+}
+
+TEST_CASE("GetRolloverInfo leaves a unit's economy as it was", "[ui][economy]") {
+    KillWorld w;
+    osc::lua::register_user_bindings(w.state);
+    osc::renderer::InputHandler input;
+    lua_State* L = w.state.raw();
+    lua_pushstring(L, "__osc_input_handler");
+    lua_pushlightuserdata(L, &input);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+    auto bare = std::make_unique<osc::sim::Unit>();
+    bare->set_army(0);
+    auto* plain = bare.get();
+    w.sim.entity_registry().register_entity(std::move(bare));
+    REQUIRE(w.check("tank = CreateUnit('tank', 1, 5, 0, 0)"));
+    auto* tank = w.unit("tank");
+    REQUIRE(tank);
+    REQUIRE_FALSE(plain->has_economy());
+    tank->manage_resources(w.sim.get_army(0));
+    REQUIRE(tank->economy_quiet());
+    for (const auto* u : {plain, tank}) {
+        input.set_selected({u->entity_id()});
+        CHECK(w.check("assert(GetRolloverInfo().massRequested == 0)"));
+    }
+    CHECK_FALSE(plain->has_economy());
+    CHECK(tank->economy_quiet());
 }
 
 TEST_CASE("GetRolloverInfo reports whole units a second, as Moho's does", "[ui][economy]") {
