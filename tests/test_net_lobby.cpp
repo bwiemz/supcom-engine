@@ -470,7 +470,7 @@ TEST_CASE("LaunchGame starts the game over the lobby's connections (M218c)", "[l
             players[5] = {Human = true, OwnerID = '0', PlayerName = 'Gap'}
             players[2] = {Human = true, OwnerID = '0', PlayerName = 'Gap'}
             local order = {}
-            for slot in players do table.insert(order, slot) end
+            for slot in players do table.insert(order, tostring(slot)) end
             __osc_gap_order = table.concat(order, ',')
             gap:LaunchGame(Config('/maps/eight/eight_scenario.lua', players))
             assert(gap.launched)

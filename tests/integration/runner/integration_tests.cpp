@@ -6558,7 +6558,7 @@ void test_prop(TestContext& ctx) {
         end
         function __osc_cell_order()
             local t = {}
-            for _, u in GetUnitsInRect(__osc_cell) or {} do table.insert(t, u.__osc_index or 0) end
+            for _, u in GetUnitsInRect(__osc_cell) or {} do table.insert(t, tostring(u.__osc_index or 0)) end
             return table.concat(t, ' ')
         end
         if __osc_cell_order() ~= '3 2 1' then error('as made: ' .. __osc_cell_order()) end
@@ -9381,7 +9381,8 @@ void test_collide(TestContext& ctx) {
             local r = l.rec
             local what = r.target == l.held and 'the shell held in its way'
                          or r.target == l.target and 'its target' or tostring(r.target)
-            local held = l.held:BeenDestroyed() and 'gone' or table.concat(l.held:GetPosition(), ' ')
+            local at = not l.held:BeenDestroyed() and l.held:GetPosition()
+            local held = at and at[1] .. ' ' .. at[2] .. ' ' .. at[3] or 'gone'
             return tostring(r.type) .. ' on ' .. what .. '; the held shell, asked: ' ..
                    tostring(l.asked) .. ', at ' .. held
         end
@@ -12331,7 +12332,7 @@ void test_beam_weapon(TestContext& ctx) {
         end
         if table.getn(ticks) < 4 then error('only ' .. table.getn(ticks) .. ' pulses') end
         if ticks[2] - ticks[1] ~= 3 or ticks[4] - ticks[3] ~= 3 then
-            error('pulses at ' .. table.concat(ticks, ',', 1, 4))
+            error('pulses at ' .. ticks[1] .. ',' .. ticks[2] .. ',' .. ticks[3] .. ',' .. ticks[4])
         end
         if ticks[3] - ticks[1] ~= 7 then error('the next shot came ' .. (ticks[3] - ticks[1]) .. ' ticks on') end
     )");
@@ -20016,7 +20017,7 @@ void test_edit(TestContext& ctx) {
             "    'The quick brown fox', '0123456789' }\n"
             "local function widths()\n"
             "    local out = {}\n"
-            "    for _, t in texts do table.insert(out, il:GetStringAdvance(t)) end\n"
+            "    for _, t in texts do table.insert(out, tostring(il:GetStringAdvance(t))) end\n"
             "    return table.concat(out, ' ')\n"
             "end\n"
             "il:SetNewFont('Arial', 16)\n"

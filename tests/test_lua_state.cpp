@@ -732,6 +732,19 @@ TEST_CASE("The base library has Moho's functions, and no xpcall", "[lua]") {
     lua_close(L);
 }
 
+TEST_CASE("table.concat refuses a number, as Moho's", "[lua]") {
+    LuaState state;
+    CHECK(error_of(state, R"(
+        assert(table.concat({'a', 'b', '3'}, ', ') == 'a, b, 3')
+        assert(table.concat({'a', tostring(1)}) == 'a1')
+        assert(table.concat({'a', 'b', 3}, '', 1, 2) == 'ab')
+        assert('a' .. 1 == 'a1')
+    )") == kNoError);
+    CHECK(
+        has(error_of(state, "return table.concat({'a', 1}, ', ')"), "table contains non-strings"));
+    CHECK(has(error_of(state, "return table.concat({'a', {}})"), "table contains non-strings"));
+}
+
 TEST_CASE("math.deg, math.rad and math.pi give Moho's floats", "[lua]") {
     LuaState state;
     const auto result = state.do_string(R"(

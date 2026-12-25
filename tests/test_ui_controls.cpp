@@ -1442,8 +1442,8 @@ TEST_CASE("A press on a scrollbar's track pages once, and its thumb drags the to
         pages = {} tops = {} top = 10
         list = setmetatable({
             GetScrollValues = function(self, axis) return 0, 40, top, top + 10 end,
-            ScrollPages = function(self, axis, delta) table.insert(pages, delta) end,
-            ScrollSetTop = function(self, axis, t) table.insert(tops, t) end,
+            ScrollPages = function(self, axis, delta) table.insert(pages, tostring(delta)) end,
+            ScrollSetTop = function(self, axis, t) table.insert(tops, tostring(t)) end,
         }, { __index = moho.control_methods })
         InternalCreateGroup(list, GetFrame(0))
         bar = setmetatable({}, { __index = moho.scrollbar_methods })
@@ -1583,7 +1583,7 @@ TEST_CASE("An ItemList takes a press on a row and tells of the row under the mou
             table.insert(clicks, row .. ':' .. event.Type)
         end
         over = {}
-        list.OnMouseoverItem = function(self, row) table.insert(over, row) end
+        list.OnMouseoverItem = function(self, row) table.insert(over, tostring(row)) end
     )");
     REQUIRE(control_of(f.lua.raw(), "list")->scroll_top() == 3);
 
