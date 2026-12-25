@@ -670,8 +670,10 @@ TEST_CASE("A guarding engineer walks up to a factory, or to the reclaim it is ha
         sim.tick();
     };
     eng->push_command(guard(ward, 1), true);
-    tick_until(tick, "the engineer sets out", 10, [&] { return eng->navigator().busy(); });
-    REQUIRE(eng->command_queue().front().type == CommandType::Guard);
+    const CommandType task = work == "reclaim" ? CommandType::Reclaim : CommandType::Guard;
+    tick_until(tick, "the engineer sets out", 10, [&] {
+        return eng->navigator().busy() && eng->command_queue().front().type == task;
+    });
     CHECK(osc::sim::outranks(*standing, *eng) == (work != "follow"));
     if (work == "factory") {
         tick_until([&] { sim.tick(); }, "it is there", 400,

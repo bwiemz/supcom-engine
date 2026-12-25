@@ -617,6 +617,178 @@ TEST_CASE("A guard helps with its ward's reclaim only if it has a builder: it ma
     CHECK(helped == (helper_kind != "neither"));
 }
 
+TEST_CASE("A guard helps reclaim a unit, then its wreck, with no focus set by a script",
+          "[reclaim][guard][focus]") {
+    ReclaimSim w;
+    Unit* eng = w.engineer(10.0f);
+    Unit* helper = w.engineer(12.0f);
+    eng->add_category("ENGINEER");
+    helper->add_category("ENGINEER");
+    eng->push_command(order(CommandType::Reclaim, w.target->entity_id()), true);
+    helper->push_command(order(CommandType::Guard, eng->entity_id()), true);
+    const EntityId target_id = w.target->entity_id();
+    const EntityId wreck_id = w.wreck->entity_id();
+    tick_until([&] { w.sim.tick(); }, "the guard helps with the unit", 10,
+               [&] { return helper->reclaim_target_id() == target_id; });
+    tick_until([&] { w.sim.tick(); }, "the guard helps with the wreck", 10,
+               [&] { return helper->reclaim_target_id() == wreck_id; });
+}
+
+namespace {
+
+/// An engineer reclaiming the wreck, its script making it its focus, and its guard, registered
+/// before it (so that it ticks first) or after.
+struct HelpedReclaim : ReclaimSim {
+    Unit* guard = nullptr;
+    Unit* eng = nullptr;
+
+    explicit HelpedReclaim(const char* costs, bool guard_first = false) {
+        run(std::string("function Reclaimer:GetReclaimCosts(target) return ") + costs + " end");
+        focuses_as_faf();
+        run(R"(
+            function Reclaimer:OnStopReclaim(target)
+                table.insert(log, self.name .. ' stop ' .. tostring(target ~= nil))
+            end
+            function wreck:OnReclaimed(by) table.insert(log, 'by ' .. by.name) end
+        )");
+        for (const char* who : {guard_first ? "guard" : "eng", guard_first ? "eng" : "guard"}) {
+            const bool guards = std::string(who) == "guard";
+            Unit* u = engineer(guards ? 12.0f : 10.0f);
+            u->add_category("ENGINEER");
+            lua_rawgeti(L, LUA_REGISTRYINDEX, u->lua_table_ref());
+            lua_pushstring(L, "name");
+            lua_pushstring(L, who);
+            lua_rawset(L, -3);
+            lua_pop(L, 1);
+            (guards ? guard : eng) = u;
+        }
+        eng->push_command(order(CommandType::Reclaim, wreck->entity_id()), true);
+        UnitCommand help = order(CommandType::Guard, eng->entity_id());
+        help.command_id = 7;
+        guard->push_command(help, true);
+    }
+
+    bool wreck_gone(EntityId id) const {
+        const osc::sim::Entity* prop = sim.entity_registry().find(id);
+        return !prop || prop->destroyed();
+    }
+};
+
+} // namespace
+
+TEST_CASE("A guard's help with a reclaim is a Reclaim of its own ahead of its Guard, begun the "
+          "tick after it is handed out",
+          "[reclaim][guard]") {
+    HelpedReclaim w("10, 100, 50");
+    const EntityId wreck_id = w.wreck->entity_id();
+    tick_until([&] { w.sim.tick(); }, "the help is handed out", 10,
+               [&] { return w.guard->command_queue().size() == 2; });
+    const UnitCommand& help = w.guard->command_queue().front();
+    CHECK(help.type == CommandType::Reclaim);
+    CHECK(help.from_guard);
+    CHECK(help.target_id == wreck_id);
+    CHECK(help.command_id == 7);
+    CHECK_FALSE(w.guard->is_reclaiming());
+    w.sim.tick();
+    CHECK(w.guard->reclaim_target_id() == wreck_id);
+    CHECK_FALSE(w.in_state(*w.guard, "Reclaiming"));
+    w.sim.tick();
+    CHECK(w.in_state(*w.guard, "Reclaiming"));
+}
+
+TEST_CASE("A guard helps reclaim a prop worth nothing as one with a price", "[reclaim][guard]") {
+    const char* costs = GENERATE("2, 0, 0", "2, 0, 30");
+    CAPTURE(costs);
+    HelpedReclaim w(costs);
+    const int steps = reclaim_steps(w);
+    CHECK(steps < 20);
+}
+
+TEST_CASE("The guard's step that takes the last of a prop destroys it at once, and the guard hears "
+          "OnStopReclaim the tick after, with nil",
+          "[reclaim][guard]") {
+    const bool guard_first = GENERATE(false, true);
+    CAPTURE(guard_first);
+    HelpedReclaim w("1.6, 0, 30", guard_first);
+    const EntityId wreck_id = w.wreck->entity_id();
+    std::string heard;
+    tick_until(
+        [&] {
+            REQUIRE_FALSE(w.wreck_gone(wreck_id));
+            w.sim.tick();
+            heard = w.heard();
+        },
+        "the prop is reclaimed", 40, [&] { return !heard.empty(); });
+    CHECK(w.wreck_gone(wreck_id));
+    CHECK(heard == (guard_first ? "by guard,eng stop true" : "by guard"));
+    w.sim.tick();
+    CHECK(w.heard() == (guard_first ? "guard stop false" : "eng stop false,guard stop false"));
+}
+
+TEST_CASE("A guard keeps at a unit worn down until its ward finishes it", "[reclaim][guard]") {
+    ReclaimSim w;
+    w.run("function Reclaimer:GetReclaimCosts(target) return 0.5, 100, 50 end");
+    Unit* eng = w.engineer(10.0f);
+    Unit* helper = w.engineer(12.0f);
+    eng->add_category("ENGINEER");
+    helper->add_category("ENGINEER");
+    const EntityId target_id = w.target->entity_id();
+    eng->push_command(order(CommandType::Reclaim, target_id), true);
+    helper->push_command(order(CommandType::Guard, eng->entity_id()), true);
+    tick_until([&] { w.sim.tick(); }, "the guard helps", 10,
+               [&] { return helper->reclaim_target_id() == target_id; });
+    REQUIRE(w.log().empty());
+    eng->push_command(order(CommandType::Stop, EntityId()), true);
+    for (int t = 0; t < 10; ++t) {
+        w.sim.tick();
+    }
+    CHECK(w.log().empty());
+    CHECK(w.target->health() == 20.0f);
+    CHECK(helper->reclaim_target_id() == target_id);
+    eng->push_command(order(CommandType::Reclaim, target_id), true);
+    w.sim.tick();
+    CHECK(w.log() == "reclaimed,wreck 0");
+}
+
+TEST_CASE("A guard its ward reclaims reclaims itself no more than an ordered one could",
+          "[reclaim][guard]") {
+    ReclaimSim w;
+    w.run("function Reclaimer:GetReclaimCosts(target) return 1, 100, 50 end");
+    Unit* eng = w.engineer(10.0f);
+    Unit* helper = w.engineer(12.0f);
+    eng->add_category("ENGINEER");
+    helper->add_category("ENGINEER");
+    helper->add_category("RECLAIMABLE");
+    helper->set_max_health(100.0f);
+    helper->set_health(100.0f);
+    eng->push_command(order(CommandType::Reclaim, helper->entity_id()), true);
+    helper->push_command(order(CommandType::Guard, eng->entity_id()), true);
+    for (int t = 0; t < 5; ++t) {
+        w.sim.tick();
+        CHECK_FALSE(helper->is_reclaiming());
+    }
+    CHECK(helper->health() == 50.0f);
+}
+
+TEST_CASE("A guard ordered in place of a reclaim ends the reclaim, as any other order",
+          "[reclaim][guard]") {
+    const bool of_a_point = GENERATE(false, true);
+    CAPTURE(of_a_point);
+    ReclaimSim w;
+    w.run("function Reclaimer:OnStopReclaim(target) table.insert(log, 'stop') end");
+    Unit* eng = w.engineer(10.0f);
+    const Unit* other = w.engineer(12.0f);
+    eng->push_command(order(CommandType::Reclaim, w.wreck->entity_id()), true);
+    w.sim.tick();
+    REQUIRE(eng->is_reclaiming());
+    UnitCommand guard = order(CommandType::Guard, of_a_point ? EntityId() : other->entity_id());
+    guard.target_pos = other->position();
+    eng->push_command(guard, true);
+    w.sim.tick();
+    CHECK_FALSE(eng->is_reclaiming());
+    CHECK(w.log() == "stop");
+}
+
 TEST_CASE("GetFocusUnit gives the unit a reclaimer wears down, not its wreck or a prop, and "
           "nothing once the reclaim ends",
           "[reclaim][focus]") {

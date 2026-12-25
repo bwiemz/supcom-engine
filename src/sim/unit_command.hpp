@@ -348,8 +348,8 @@ struct UnitCommand {
     /// between checks of a docked unit's tank).
     DockPhase dock_phase = DockPhase::Reserve;
     i32 dock_wait = 0;
-    /// A guard's ticks until the task it hands its unit first runs; -1 while
-    /// it hands none. Runtime state.
+    /// Always -1: the tasks a guard hands out are orders of their own, their wait `patrol_scan`.
+    /// Kept for the save's and the checksum's layout.
     i32 handout_wait = -1;
     /// An engineer guarding a factory has walked up to it (Moho's guard
     /// task's Preparing). Runtime state.
