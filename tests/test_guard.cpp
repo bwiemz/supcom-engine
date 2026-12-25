@@ -2003,3 +2003,36 @@ TEST_CASE("A sacrifice with no place clear of its recipient reserves the recipie
     CHECK(eng->order_reservation().reserved.x0 == 60);
     CHECK(eng->order_reservation().reserved.z0 == 60);
 }
+
+TEST_CASE("A sacrifice to an enhancing unit begins only while the unit asks for resources",
+          "[guard][sacrifice]") {
+    struct Case {
+        const char* what;
+        bool enhancing;
+        bool asks;
+        bool begins;
+    };
+    const Case c = GENERATE(Case{"enhancing, asking", true, true, true},
+                            Case{"enhancing, its consumption off", true, false, false},
+                            Case{"not enhancing", false, false, true});
+    CAPTURE(c.what);
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    Unit* to = generator(sim, 30.0f, 30.0f);
+    to->set_health(50.0f);
+    to->set_enhancing(c.enhancing);
+    to->economy().consumption_mass = 10.0;
+    to->economy().consumption_energy = 100.0;
+    to->economy().consumption_active = c.asks;
+    Unit* eng = engineer_of(sim, 26.5f, 30.5f);
+    eng->push_command(sacrifice_to(*to, 1), true);
+    bool began = false;
+    tick_until([&] { sim.tick(); }, "the sacrifice begins or its order ends", 120,
+               [&] {
+                   const auto& q = eng->command_queue();
+                   began = began || (!q.empty() && q.front().started);
+                   return began || q.empty();
+               });
+    CHECK(began == c.begins);
+}

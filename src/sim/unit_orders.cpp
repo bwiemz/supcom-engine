@@ -5299,10 +5299,11 @@ OrderStep Unit::order_sacrifice(UnitCommand& cmd, SimContext& ctx) {
         if (work_gap(*this, target->position(), footprint_extent(*target)) > max_build_distance_) {
             return give_up();
         }
-        if (target->is_enhancing() &&
-            (target->is_paused() || std::max(target->economy().mass_requested(),
-                                             target->economy().energy_requested()) <= 0.0)) {
-            return give_up();
+        if (target->is_enhancing()) {
+            const EconValue& asked = target->economy_ro().consumption_request.requested;
+            if (target->is_paused() || std::max(asked.mass, asked.energy) <= 0.0f) {
+                return give_up();
+            }
         }
         cmd.started = true;
         cmd.sacrifice_wait = 9;
