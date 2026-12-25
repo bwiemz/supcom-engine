@@ -89,8 +89,11 @@ struct World {
                  " Defense = {MaxHealth = 100}, SizeX = 2, SizeZ = 2,"
                  " Footprint = {SizeX = 2, SizeZ = 2},"
                  " Air = {CanFly = true, MaxAirspeed = 10, AutoLandTime = 1, StartTurnDistance = 5,"
-                 " TransportHoverHeight = 3},"
+                 " TransportHoverHeight = 3}, AI = {BeaconName = 'beacon'},"
                  " Physics = {MotionType = 'RULEUMT_Air', MaxSpeed = 10, Elevation = 10}}",
+                 "{BlueprintId = 'beacon', Categories = {'FERRYBEACON', 'STRUCTURE'},"
+                 " Defense = {MaxHealth = 100}, Footprint = {SizeX = 1, SizeZ = 1},"
+                 " Physics = {MotionType = 'RULEUMT_None'}}",
                  "{BlueprintId = 'pod', Categories = {'AIR', 'MOBILE', 'CANLANDONWATER'},"
                  " Defense = {MaxHealth = 100}, SizeX = 2, SizeZ = 2,"
                  " Footprint = {SizeX = 2, SizeZ = 2},"
@@ -125,7 +128,7 @@ struct World {
         lua_pushstring(L, "__osc_unit_script_classes");
         lua_newtable(L);
         for (const char* id :
-             {"plane", "giant", "drone", "ferry", "pod", "fighter", "flier", "tank"}) {
+             {"plane", "giant", "drone", "ferry", "beacon", "pod", "fighter", "flier", "tank"}) {
             lua_pushstring(L, id);
             lua_getglobal(L, "Plain");
             lua_rawset(L, -3);
@@ -166,11 +169,11 @@ struct World {
         return u;
     }
 
-    static void move(Unit& u, f32 x, f32 z) {
+    static void move(Unit& u, f32 x, f32 z, bool clear = true) {
         osc::sim::UnitCommand cmd;
         cmd.type = osc::sim::CommandType::Move;
         cmd.target_pos = {x, 20.0f, z};
-        u.push_command(cmd, true);
+        u.push_command(cmd, clear);
     }
 };
 
@@ -346,6 +349,7 @@ TEST_CASE("An idle aircraft that can't land, or is told to speed through, flies 
         tick_until([&] { w.sim.tick(); }, "the flier finishes its move", 400,
                    [&] { return flier.command_queue().empty(); });
         flier.set_unit_state("ForceSpeedThrough", true);
+        flier.navigator().set_speed_through_goal(true);
         const Flight seen = watch(w, flier, place, 20, 300);
         CHECK(seen.slowest > 2.0f);
         CHECK(seen.farthest < 30.0f);
@@ -356,7 +360,7 @@ TEST_CASE("An idle aircraft that can't land, or is told to speed through, flies 
         World::move(flier, place.x, place.z);
         tick_until([&] { w.sim.tick(); }, "the flier finishes its move", 400,
                    [&] { return flier.command_queue().empty(); });
-        flier.navigator().set_speed_through_goal(true);
+        CHECK_FALSE(flier.navigator().speed_through_goal());
         CHECK(watch(w, flier, place, 100, 100).slowest < 0.1f);
     }
 }
@@ -784,4 +788,235 @@ TEST_CASE("A transport comes down over its pickup a step a tick, ready for its c
     REQUIRE(low >= 0);
     CHECK(descending > 5);
     CHECK(ready == low + 1);
+}
+
+namespace {
+
+bool through(const Unit& u) {
+    return u.navigator().speed_through_goal();
+}
+
+void take_ground(World& w, i32 size, bool taken) {
+    const auto id = osc::sim::EntityId::of(9999, 1);
+    if (!taken) {
+        w.sim.release_ground(id);
+        return;
+    }
+    osc::sim::GroundOccupant everything;
+    everything.caps = oc::kLand;
+    everything.rects = {{0, 0, size, size}};
+    w.sim.occupy_ground(id, everything);
+}
+
+} // namespace
+
+TEST_CASE("An aircraft's speed-through flag holds from tick to tick; an order put in its queue "
+          "works it out",
+          "[air_landing][speed_through]") {
+    const bool idle = GENERATE(false, true);
+    CAPTURE(idle);
+    World w;
+    Unit& u = *w.make("flier", 20.0f, 64.0f);
+    if (!idle) {
+        World::move(u, 110.0f, 64.0f);
+    }
+    w.sim.tick();
+    CHECK_FALSE(through(u));
+    u.navigator().set_speed_through_goal(true);
+    for (int t = 0; t < 5; ++t) {
+        w.sim.tick();
+        INFO("tick " << t);
+        CHECK(through(u));
+    }
+    World::move(u, 100.0f, 64.0f);
+    CHECK_FALSE(through(u));
+    World::move(u, 100.0f, 90.0f, false);
+    CHECK(through(u));
+    w.sim.tick();
+    CHECK(through(u));
+    u.navigator().set_speed_through_goal(false);
+    w.sim.tick();
+    w.sim.tick();
+    CHECK(u.command_queue().size() == 2);
+    CHECK_FALSE(through(u));
+}
+
+TEST_CASE("An aircraft's aborted move turns its flag off", "[air_landing][speed_through]") {
+    const bool aborted = GENERATE(false, true);
+    CAPTURE(aborted);
+    World w;
+    Unit& u = *w.make("flier", 20.0f, 64.0f);
+    World::move(u, 100.0f, 64.0f);
+    World::move(u, 100.0f, 90.0f, false);
+    w.sim.tick();
+    REQUIRE(through(u));
+    if (aborted) {
+        u.abort_move();
+    }
+    CHECK(through(u) == !aborted);
+}
+
+TEST_CASE("An aircraft's flag is worked out as its Move begins: the last of two stops at its point",
+          "[air_landing][speed_through]") {
+    World w;
+    Unit& u = *w.make("flier", 20.0f, 64.0f);
+    World::move(u, 60.0f, 64.0f);
+    World::move(u, 60.0f, 100.0f, false);
+    CHECK(through(u));
+    tick_until([&] { w.sim.tick(); }, "the first move ends", 200,
+               [&] {
+                   if (u.command_queue().size() == 2) {
+                       CHECK(through(u));
+                   }
+                   return u.command_queue().size() == 1;
+               });
+    CHECK_FALSE(through(u));
+}
+
+TEST_CASE("A guarding aircraft gets the flag when its guard sets it a goal to follow, not when "
+          "its guard begins",
+          "[air_landing][speed_through]") {
+    const f32 off = GENERATE(-34.0f, 0.0f, 1.0f);
+    CAPTURE(off);
+    World w;
+    const osc::sim::Vector3 post{64.0f, 20.0f, 64.0f};
+    Unit& u = *w.make("flier", post.x + off, post.z);
+    osc::sim::UnitCommand guard;
+    guard.type = osc::sim::CommandType::Guard;
+    guard.target_pos = post;
+    u.push_command(guard, true);
+    CHECK_FALSE(u.guarding());
+    CHECK_FALSE(through(u));
+    for (int t = 0; t < 10; ++t) {
+        w.sim.tick();
+        INFO("tick " << t);
+        CHECK(u.guarding());
+        CHECK(through(u) == (off < -1.0f));
+    }
+}
+
+TEST_CASE("A ferry flies through its route's waypoints and stops at its drop",
+          "[air_landing][speed_through][transport]") {
+    World w;
+    Unit& ferry = *w.make("ferry", 20.0f, 64.0f);
+    Unit& tank = *w.make("tank", 24.0f, 64.0f);
+    tank.attach_to_transport(&ferry, w.sim.entity_registry(), w.state.raw());
+    for (const f32 x : {20.0f, 60.0f, 100.0f}) {
+        osc::sim::UnitCommand leg;
+        leg.type = osc::sim::CommandType::Ferry;
+        leg.target_pos = {x, 10.0f, 64.0f};
+        ferry.push_command(leg, false);
+    }
+    bool out = false;
+    tick_until([&] { w.sim.tick(); }, "the ferry heads for its waypoint", 50,
+               [&] {
+                   out = ferry.navigator().is_moving() &&
+                         std::abs(ferry.navigator().goal().x - 60.0f) < 1.5f;
+                   return out;
+               });
+    REQUIRE(out);
+    tick_until([&] { w.sim.tick(); }, "the ferry heads for its drop", 200,
+               [&] {
+                   const bool on =
+                       ferry.navigator().is_moving() && ferry.navigator().goal().x > 90.0f;
+                   if (!on && ferry.navigator().is_moving()) {
+                       CHECK(through(ferry));
+                   }
+                   return on;
+               });
+    CHECK_FALSE(through(ferry));
+}
+
+TEST_CASE("An aircraft called to a staging platform flies through over it till it has its slot",
+          "[air_landing][speed_through]") {
+    const bool sent_through = GENERATE(false, true);
+    CAPTURE(sent_through);
+    World w;
+    Unit& pad = *w.make("tank", 64.0f, 64.0f);
+    pad.add_category("AIRSTAGINGPLATFORM");
+    pad.set_staging_rules(osc::sim::StagingRules{});
+    pad.set_block_command_queue(true);
+    Unit& u = *w.make("flier", 20.0f, 64.0f);
+    osc::sim::UnitCommand call;
+    call.type = osc::sim::CommandType::TransportReverseLoad;
+    call.target_id = u.entity_id();
+    call.assigned_id = pad.entity_id();
+    call.command_id = 77;
+    pad.push_command(call, true);
+    pad.set_unit_state("TransportLoading", true);
+    if (sent_through) {
+        u.push_command(call, true);
+    } else {
+        World::move(u, 64.0f, 64.0f);
+    }
+    tick_until([&] { w.sim.tick(); }, "the aircraft heads for the platform", 40,
+               [&] { return u.navigator().is_moving(); });
+    for (int t = 0; t < 5; ++t) {
+        w.sim.tick();
+        INFO("tick " << t);
+        CHECK(u.navigator().is_moving());
+        CHECK(through(u) == sent_through);
+    }
+}
+
+TEST_CASE("CannotFindPlaceToLand turns an idle aircraft's flag on as it is set, and off as a place "
+          "is found or it is far from its target, the same with the worker pool",
+          "[air_landing][speed_through][parallel]") {
+    struct Seen {
+        std::vector<u32> sums;
+        int set = 0;
+        int cleared_far = 0;
+        int cleared_found = 0;
+    };
+    const auto run = [](bool serial) {
+        World w;
+        w.sim.set_force_serial_units(serial);
+        w.sim.build_spatial_grid();
+        take_ground(w, 128, true);
+        std::vector<Unit*> planes;
+        planes.reserve(48);
+        for (int i = 0; i < 48; ++i) {
+            const int column = i % 12;
+            const int row = i / 12;
+            planes.push_back(w.make(i % 2 ? "fighter" : "plane",
+                                    16.0f + 8.0f * static_cast<f32>(column),
+                                    30.0f + 12.0f * static_cast<f32>(row)));
+        }
+        Seen seen;
+        seen.sums.reserve(90);
+        for (int t = 0; t < 90; ++t) {
+            if (t == 20) {
+                for (size_t i = 0; i < planes.size(); i += 3) {
+                    World::move(*planes[i], planes[i]->position().x, 110.0f);
+                }
+            }
+            if (t == 60) {
+                take_ground(w, 128, false);
+            }
+            std::vector<bool> was;
+            was.reserve(planes.size());
+            for (const Unit* p : planes) {
+                was.push_back(p->has_unit_state("CannotFindPlaceToLand"));
+            }
+            w.sim.tick();
+            seen.sums.push_back(w.sim.beat_checksum().total());
+            for (size_t i = 0; i < planes.size(); ++i) {
+                const Unit& p = *planes[i];
+                const bool on = p.has_unit_state("CannotFindPlaceToLand");
+                INFO("tick " << t << " aircraft " << i << (serial ? " serially" : " on the pool"));
+                CHECK(through(p) == on);
+                seen.set += on && !was[i] ? 1 : 0;
+                if (!on && was[i]) {
+                    ++(p.idle_landing().descending ? seen.cleared_found : seen.cleared_far);
+                }
+            }
+        }
+        return seen;
+    };
+    const Seen serial = run(true);
+    const Seen pool = run(false);
+    CHECK(serial.set >= 48);
+    CHECK(serial.cleared_far > 0);
+    CHECK(serial.cleared_found > 0);
+    CHECK(pool.sums == serial.sums);
 }

@@ -600,8 +600,10 @@ bool fly_air_move(Unit& unit, const AirMove& move, SimState* sim, const map::Ter
     const Vector3& raw = w.raw;
     const f32 dist = w.dist;
     const f32 height = w.height;
-    if (dist > unit.start_turn_distance()) {
-        unit.set_unit_state("CannotFindPlaceToLand", false);
+    if (dist > unit.start_turn_distance() &&
+        unit.has_unit_state(UnitState::CannotFindPlaceToLand)) {
+        unit.set_unit_state(UnitState::CannotFindPlaceToLand, false);
+        unit.update_speed_through();
     }
 
     const Quaternion body = unit.pending_orientation();
@@ -778,27 +780,7 @@ u32 air_state_bits(const Unit& u) noexcept {
 }
 
 bool compute_speed_through_readonly(const Unit& u) {
-    if (u.has_unit_state(UnitState::Refueling)) {
-        return u.navigator().speed_through_goal();
-    }
-    const auto busy = [](CommandType type) {
-        return type == CommandType::Move || type == CommandType::Attack ||
-               type == CommandType::Patrol || type == CommandType::Guard;
-    };
-    bool through = u.has_unit_state(UnitState::ForceSpeedThrough) ||
-                   u.has_unit_state(UnitState::CannotFindPlaceToLand);
-    const auto& q = u.command_queue();
-    if (!through && !q.empty()) {
-        const UnitCommand& current = q.front();
-        static const CategoryName kExperimental{"EXPERIMENTAL"};
-        if (u.guarding() && u.can_fly() && !u.has_unit_state(UnitState::Ferrying) &&
-            !u.has_category(kExperimental)) {
-            through = true;
-        } else {
-            through = q.size() > 1 && busy(current.type) && busy(q[1].type);
-        }
-    }
-    return through;
+    return u.navigator().speed_through_goal();
 }
 
 AirWant compute_air_want_readonly(const Unit& unit, const AirMove& move,

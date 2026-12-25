@@ -714,9 +714,22 @@ void Unit::set_guard_goal(UnitCommand& cmd, const Unit* guarded, SimContext& ctx
     set_task_goal(goal, ctx);
 }
 
+void Unit::follow_goal_set(const Vector3& goal) {
+    const OccupancyRect at = footprint_rect(footprint(), goal.x, goal.z);
+    const OccupancyRect own = footprint_rect(footprint(), position().x, position().z);
+    if (own.x0 < at.x0 || own.x0 > at.x0 + 1 || own.z0 < at.z0 || own.z0 > at.z0 + 1) {
+        air_move_task_made();
+    }
+}
+
 void Unit::walk_to_guard_place(UnitCommand& cmd, const Unit* guarded, SimContext& ctx) {
+    const bool going = navigator_.busy();
+    const Vector3 heading = navigator_.goal();
     set_guard_goal(cmd, guarded, ctx);
     if (navigator_.busy()) {
+        if (!going || navigator_.goal().x != heading.x || navigator_.goal().z != heading.z) {
+            air_move_task_made();
+        }
         approach_update(ctx);
     }
 }
@@ -1185,6 +1198,7 @@ bool Unit::reach_land_goal(const Vector3& goal, SimContext& ctx) {
     if ((!navigator_.is_moving() && !navigator_.ended()) || heading.x != at.x ||
         heading.z != at.z) {
         set_path_goal(at, ctx);
+        air_move_task_made();
         stage_orders();
     }
     if (nav_update()) {
@@ -1210,6 +1224,7 @@ OrderStep Unit::order_move(UnitCommand& cmd, SimContext& ctx) {
     if ((!navigator_.is_moving() && !navigator_.ended()) || navigator_.goal().x != goal.x ||
         navigator_.goal().z != goal.z) {
         set_path_goal(goal, ctx);
+        air_move_task_made();
         stage_orders();
     }
     if (!nav_update(cmd.speed_cap)) {
@@ -2087,6 +2102,7 @@ OrderStep Unit::order_build_mobile(UnitCommand& cmd, f64 dt, SimContext& ctx, f3
                     const Vector3 place = build_place(at, site, ctx);
                     reserve_for_order(cmd.command_id, place, ctx.sim);
                     set_task_goal(place, ctx);
+                    air_move_task_made();
                     stage_orders();
                 }
             }
@@ -2565,6 +2581,7 @@ OrderStep Unit::reclaim_work(UnitCommand& cmd, SimContext& ctx) {
                 }
                 cmd.approached = true;
                 set_task_goal(reclaim_place(*target, ctx), ctx);
+                air_move_task_made();
                 stage_orders();
             }
             if (cmd.approached && approach_update(ctx)) {
@@ -2785,6 +2802,7 @@ OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ
                 const Vector3 place = repair_place(reach, ctx);
                 reserve_for_order(cmd.command_id, place, ctx.sim);
                 set_task_goal(place, ctx);
+                air_move_task_made();
                 stage_orders();
                 if (approach_update(ctx)) {
                     return OrderStep::Hold;
@@ -3041,6 +3059,7 @@ OrderStep Unit::order_capture(UnitCommand& cmd, f64 /*dt*/, SimContext& ctx) {
                 reserve_for_order(cmd.command_id, place, ctx.sim);
             }
             set_task_goal(place, ctx);
+            air_move_task_made();
             stage_orders();
             if (approach_update(ctx)) return OrderStep::Hold;
         }
@@ -3198,6 +3217,7 @@ void Unit::walk_to(const Vector3& goal, SimContext& ctx) {
     if (!navigator_.is_moving() || std::abs(heading.x - goal.x) > 1.0f ||
         std::abs(heading.z - goal.z) > 1.0f) {
         set_path_goal(goal, ctx);
+        air_move_task_made();
     }
     nav_update();
 }
@@ -3338,6 +3358,7 @@ OrderStep Unit::order_guard_point(UnitCommand& cmd, SimContext& ctx) {
     // A hovering aircraft with nothing to do flies as a winged one, hunting
     // round its point rather than hanging still (flies_winged_on_guard).
     if (flies_winged_on_guard(*this) && ctx.sim) {
+        follow_goal_set(cmd.target_pos);
         navigator_.abort_move();
         set_course({.kind = AirCourse::Kind::Winged,
                     .at = ctx.sim->keep_motion_target(cmd.target_pos, army())});
@@ -3355,8 +3376,11 @@ OrderStep Unit::order_guard_point(UnitCommand& cmd, SimContext& ctx) {
     const f32 dz = cmd.target_pos.z - position().z;
     if (dx * dx + dz * dz > 2.0f * 2.0f) {
         walk_to(cmd.target_pos, ctx);
-    } else if (navigator_.is_moving()) {
-        navigator_.abort_move();
+    } else {
+        follow_goal_set(cmd.target_pos);
+        if (navigator_.is_moving()) {
+            navigator_.abort_move();
+        }
     }
     return OrderStep::Hold;
 }
@@ -4081,6 +4105,9 @@ OrderStep Unit::guard_follow(UnitCommand& cmd, const Unit& target, bool working,
             : at_focus  ? focus->position()
                         : approach_point(*this, target.position(), target.skirt_size_x() * 0.5f,
                                          target.skirt_size_z() * 0.5f);
+        if (!at_focus) {
+            follow_goal_set(goal);
+        }
         navigator_.abort_move();
         set_course(
             {.kind = AirCourse::Kind::Winged, .at = ctx.sim->keep_motion_target(goal, army())});
@@ -4094,18 +4121,21 @@ OrderStep Unit::guard_follow(UnitCommand& cmd, const Unit& target, bool working,
         constexpr f32 kFollow = 10.0f;
         const f32 gdx = target.position().x - position().x;
         const f32 gdz = target.position().z - position().z;
+        const Vector3 goal = approach_point(*this, target.position(), target.skirt_size_x() * 0.5f,
+                                            target.skirt_size_z() * 0.5f);
         if (gdx * gdx + gdz * gdz > kFollow * kFollow) {
-            const Vector3 goal =
-                approach_point(*this, target.position(), target.skirt_size_x() * 0.5f,
-                               target.skirt_size_z() * 0.5f);
             const Vector3 heading = navigator_.goal();
             if (!navigator_.is_moving() || std::abs(heading.x - goal.x) > 1.0f ||
                 std::abs(heading.z - goal.z) > 1.0f) {
                 set_path_goal(goal, ctx);
+                air_move_task_made();
             }
             nav_update();
-        } else if (navigator_.is_moving()) {
-            navigator_.abort_move();
+        } else {
+            follow_goal_set(goal);
+            if (navigator_.is_moving()) {
+                navigator_.abort_move();
+            }
         }
     }
 
