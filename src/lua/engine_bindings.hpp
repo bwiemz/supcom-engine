@@ -38,6 +38,9 @@ inline constexpr const char* kEngineVersion = "1.6.6";
 /// GetVersion(): kEngineVersion, in every state, as Moho's CoreLuaInitSet
 /// registers it; retail's main menu shows it.
 int l_GetVersion(lua_State* L);
+/// STR_itox(int) and STR_xtoi(string), in every state (Moho's CoreLuaInitSet)
+int l_STR_itox(lua_State* L);
+int l_STR_xtoi(lua_State* L);
 /// Whether `f` is the blueprint phase's ForkThread or KillThread: stand-ins a
 /// sim or UI state must replace with its thread manager's
 bool is_thread_stand_in(lua_CFunction f);

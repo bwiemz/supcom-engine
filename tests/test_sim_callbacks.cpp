@@ -1459,3 +1459,64 @@ TEST_CASE("A SimCallback sent at once keeps its place after the order issued bef
     CHECK(sim.command_scheduler().pending().size() == 2);
     CHECK(queue.drain().size() == 1);
 }
+
+TEST_CASE("Lockstep peers run an order and a SimCallback of one frame in the order given",
+          "[simcallback][lockstep]") {
+    CallbackSim a, b;
+    const EntityId id = a.spawn();
+    REQUIRE(b.spawn() == id);
+    for (CallbackSim* s : {&a, &b}) {
+        lua_State* L = s->L;
+        lua_pushstring(L, "queued_orders");
+        lua_pushlightuserdata(L, &s->unit(id));
+        lua_pushcclosure(
+            L,
+            [](lua_State* state) {
+                const auto* unit = static_cast<Unit*>(lua_touserdata(state, lua_upvalueindex(1)));
+                lua_pushnumber(state, static_cast<lua_Number>(unit->command_queue().size()));
+                return 1;
+            },
+            1);
+        lua_rawset(L, LUA_GLOBALSINDEX);
+        const std::string code = "orders_seen = {}"
+                                 " local record = import().DoCallback"
+                                 " import().DoCallback = function(name, args, units)"
+                                 "     record(name, args, units)"
+                                 "     table.insert(orders_seen, tostring(queued_orders()))"
+                                 " end";
+        REQUIRE(luaL_loadbuffer(L, code.c_str(), code.size(), "probe") == 0);
+        REQUIRE(lua_pcall(L, 0, 0, 0) == 0);
+    }
+
+    LoopbackHub hub;
+    LoopbackTransport ta(hub, hub.add_endpoint());
+    LoopbackTransport tb(hub, hub.add_endpoint());
+    LockstepSession sa(a.sim, ta, 0, {0, 1});
+    LockstepSession sb(b.sim, tb, 1, {0, 1});
+    const auto move = [&](float x) {
+        osc::sim::UnitCommand order;
+        order.type = osc::sim::CommandType::Move;
+        order.target_pos = {x, 0, 0};
+        sa.submit_local({id}, order, false);
+    };
+    for (int round = 0; round < 10; ++round) {
+        if (round == 3) {
+            sa.submit_local_callback(toggle(id));
+            move(500.0f);
+            sa.submit_local_callback(toggle(id));
+            move(600.0f);
+            sa.submit_local_callback(toggle(id));
+        }
+        sa.send_frame();
+        sb.send_frame();
+        sa.receive_and_advance();
+        sb.receive_and_advance();
+    }
+    for (CallbackSim* s : {&a, &b}) {
+        REQUIRE(s->call_count() == 3);
+        CHECK(s->field(1, "table.concat(orders_seen, ' ')") == "0 1 2");
+        CHECK(s->field(1, "c.tick") == s->field(3, "c.tick"));
+    }
+    CHECK(a.field(1, "c.tick") == b.field(1, "c.tick"));
+    CHECK(a.sim.compute_sync_checksum() == b.sim.compute_sync_checksum());
+}

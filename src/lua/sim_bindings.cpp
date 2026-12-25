@@ -4678,19 +4678,6 @@ static int l_STR_Utf8SubString(lua_State* L) {
     return 1;
 }
 
-static int l_STR_itox(lua_State* L) {
-    char buf[20];
-    snprintf(buf, sizeof(buf), "%x", static_cast<unsigned>(lua_tonumber(L, 1)));
-    lua_pushstring(L, buf);
-    return 1;
-}
-
-static int l_STR_xtoi(lua_State* L) {
-    const char* s = luaL_checkstring(L, 1);
-    lua_pushnumber(L, static_cast<int>(std::strtoul(s, nullptr, 16)));
-    return 1;
-}
-
 static int l_Trace(lua_State*) { return 0; }
 
 // ====================================================================
