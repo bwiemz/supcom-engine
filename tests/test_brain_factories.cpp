@@ -324,3 +324,32 @@ TEST_CASE("GetAvailableFactories' wrong arguments", "[sim][ai][factory]") {
     CHECK_THAT(w.eval("brain:GetAvailableFactories({1, 1, 1}, 5, 1)"),
                ContainsSubstring("expected between 1 and 3 args, but got 4"));
 }
+
+TEST_CASE("DecideWhatToBuild gives the type's first blueprint its builder can build",
+          "[sim][ai][factory]") {
+    World w;
+    w.make("eng", "engineer", 20);
+    CHECK(w.eval("brain:DecideWhatToBuild(eng, 't1RESOURCE', {{'T1Resource', 'mex1'}})") == "mex1");
+    CHECK(w.eval("brain:DecideWhatToBuild(eng, 'T1Resource', {{'T1Resource', 'mex2'}})") == "nil");
+    CHECK(w.eval("brain:DecideWhatToBuild(eng, 'A', {{'A', 'mex2', 'nosuch', 'MEX1'}})") == "MEX1");
+    CHECK(w.eval(
+              "brain:DecideWhatToBuild(eng, 'A', {{'B', 'mex1'}, {'A', 'mex2'}, {'A', 'mex1'}})") ==
+          "mex1");
+    CHECK(w.eval("brain:DecideWhatToBuild(eng, 'A', {{'B', 'mex1'}})") == "nil");
+    CHECK(w.eval("brain:DecideWhatToBuild(eng, 'A', 'mex1')") == "nil");
+    w.run("eng:AddBuildRestriction(categories.mex1)");
+    CHECK(w.eval("brain:DecideWhatToBuild(eng, 'A', {{'A', 'mex1'}})") == "nil");
+}
+
+TEST_CASE("DecideWhatToBuild's wrong arguments", "[sim][ai][factory]") {
+    World w;
+    w.make("eng", "engineer", 20);
+    CHECK_THAT(w.eval("brain:DecideWhatToBuild(eng, 'A')"),
+               ContainsSubstring("expected 4 args, but got 3"));
+    CHECK_THAT(w.eval("brain:DecideWhatToBuild(eng, 'A', {}, 1)"),
+               ContainsSubstring("expected 4 args, but got 5"));
+    CHECK_THAT(w.eval("brain:DecideWhatToBuild(eng, {}, {})"),
+               ContainsSubstring("attempt to use as string a table value"));
+    CHECK_THAT(w.eval("brain:DecideWhatToBuild(eng, 'A', {{1, 'mex1'}})"),
+               ContainsSubstring("attempt to get as string a number value"));
+}

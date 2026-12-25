@@ -139,6 +139,13 @@ static f64 number_entry(lua_State* L, int idx, int i, const char* as) {
     return number;
 }
 
+static bool same_name(std::string_view a, std::string_view b) {
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](char x, char y) {
+        return std::tolower(static_cast<unsigned char>(x)) ==
+               std::tolower(static_cast<unsigned char>(y));
+    });
+}
+
 static const blueprints::BlueprintEntry* unit_blueprint(const sim::SimState& sim,
                                                         std::string_view name) {
     const auto* store = sim.blueprint_store();
@@ -1452,13 +1459,6 @@ static int brain_FindPlaceToBuild(lua_State* L) {
         return 1;
     }
 
-    const auto same_name = [](std::string_view a, std::string_view b) {
-        return a.size() == b.size() &&
-               std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
-                   return std::tolower(static_cast<unsigned char>(x)) ==
-                          std::tolower(static_cast<unsigned char>(y));
-               });
-    };
     const auto not_indexable = [L](int idx) {
         return luaL_error(L, "attempt to index a %s value", lua_typename(L, lua_type(L, idx)));
     };
@@ -1749,31 +1749,39 @@ static int brain_BuildPlatoon(lua_State* L) {
     return 0;
 }
 
-// brain:DecideWhatToBuild(builder, buildingType, template)
-// builder = arg 2, buildingType = arg 3 (string),
-// template = arg 4 (array of {typeName, bpId} pairs)
-// Returns bpId string or nil.
+// brain:DecideWhatToBuild(builder, type, buildingTypes) (Moho's cfunc_CAiBrainDecideWhatToBuildL)
 static int brain_DecideWhatToBuild(lua_State* L) {
-    const char* building_type = luaL_checkstring(L, 3);
-    if (!lua_istable(L, 4)) { lua_pushnil(L); return 1; }
-
-    // Iterate template array: each entry is {[1]=typeName, [2]=bpId}
-    int len = luaL_getn(L, 4);
-    for (int i = 1; i <= len; i++) {
-        lua_rawgeti(L, 4, i);
-        if (lua_istable(L, -1)) {
-            lua_rawgeti(L, -1, 1); // typeName
-            const char* tn = lua_tostring(L, -1);
-            if (tn && std::strcmp(tn, building_type) == 0) {
-                lua_pop(L, 1); // pop typeName
-                lua_rawgeti(L, -1, 2); // bpId
-                // Move result below the template entry then pop template entry
-                lua_remove(L, -2);
+    const int args = lua_gettop(L);
+    if (args != 4) {
+        return arg_count_error(L, "brain:DecideWhatToBuild(builder, type, buildingTypes)", 4, args);
+    }
+    const char* type = lua_tostring(L, 3);
+    if (!type) {
+        return arg_type_error(L, 3, "string");
+    }
+    auto* sim = get_sim(L);
+    const sim::Unit* builder = sim ? held_unit(L, *sim, 2) : nullptr;
+    if (!builder || builder->destroyed() || !lua_istable(L, 4)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    const int groups = luaL_getn(L, 4);
+    for (int g = 1; g <= groups; ++g) {
+        lua_rawgeti(L, 4, g);
+        const int group = lua_gettop(L);
+        if (!lua_istable(L, group)) {
+            return luaL_error(L, "attempt to index a %s value",
+                              lua_typename(L, lua_type(L, group)));
+        }
+        const int entries = same_name(string_entry(L, group, 1), type) ? luaL_getn(L, group) : 0;
+        for (int i = 2; i <= entries; ++i) {
+            const auto* blueprint = unit_blueprint(*sim, string_entry(L, group, i));
+            if (blueprint && can_build(L, *sim, *builder, *blueprint)) {
+                lua_rawgeti(L, group, i);
                 return 1;
             }
-            lua_pop(L, 1); // pop typeName
         }
-        lua_pop(L, 1); // pop entry
+        lua_pop(L, 1);
     }
     lua_pushnil(L);
     return 1;
