@@ -1160,7 +1160,7 @@ TEST_CASE("Projectile homing tracks toward target", "[m160]") {
     // and thrusts along it, up to its top speed.
     osc::sim::Projectile proj;
     proj.set_position({0, 0, 0});
-    proj.set_orientation(osc::sim::coords_orient({1, 0, 0}));
+    proj.set_orientation(osc::sim::coords_orient_moho({1, 0, 0}));
     proj.velocity = {10, 0, 0}; // moving +X
     proj.tracking = true;
     proj.velocity_align = true;

@@ -11,11 +11,6 @@ namespace osc::sim {
 /// Which way `q` faces: its forward axis, R(q)·(0, 0, 1).
 Vector3 forward_of(const Quaternion& q);
 
-/// COORDS_Orient: the orientation whose forward axis is `dir`, its right axis
-/// level. A zero vector gives the identity; straight up or down, a quarter
-/// turn about X.
-Quaternion coords_orient(const Vector3& dir);
-
 /// The forward axis of an orientation as Moho's Projectile and MotionTick take it.
 Vector3 forward_moho(const Quaternion& q);
 
@@ -29,6 +24,10 @@ Vector3 normalized_moho(const Vector3& v);
 /// COORDS_Orient (0x0050B480) bit for bit: Wm3's Normalize (times the inverse length)
 /// and func_MatrixToQuat (0x004EB3F0) on the rows right, up, forward.
 Quaternion coords_orient_moho(const Vector3& dir);
+
+/// Projectile::UpdateTracking under the water: `facing` levelled at the surface `depth` above
+/// when it rises through it within one unit, else unchanged.
+Quaternion levelled_at_surface(const Quaternion& facing, f32 depth);
 
 /// func_MatrixToQuat (0x004EB3F0): the rotation of a matrix given by its rows, as axes.
 Quaternion matrix_to_quat_moho(const f32 m[3][3]);
