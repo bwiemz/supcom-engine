@@ -2312,14 +2312,266 @@ TEST_CASE("a shot still hits the aircraft it was fired at, as Moho's CheckCollis
 TEST_CASE("a shot that barely moves meets an ally's aircraft, as Moho's CheckCollision",
           "[collision]") {
     // A step under 0.01 is Moho's short move (Steam's exe 0x006A42C9), whose sphere gather has no
-    // IgnoresAlly test (0x006A4391 to 0x006A43E4). The shot starts just short of the aircraft's
-    // box (z 99 to 101), so its step comes in through the face, which the line test meets.
+    // IgnoresAlly test (0x006A4391 to 0x006A43E4)
     AlliedArmies w;
     const EntityId ally = w.unit({100, 0, 100}, 1, "Air");
     Projectile* shot = w.shot({100, 1, 98.998f}, {0, 0, 0.05f}, 0); // 0.005 a tick
     w.step(*shot);
     REQUIRE(shot->impact_waiting());
     CHECK(shot->impact_entity_id == ally);
+}
+
+TEST_CASE("a shot that moves under 0.01 meets what reaches within 1 of it, where it is, as "
+          "Moho's CheckCollision",
+          "[collision]") {
+    for (const f32 speed : {0.05f, 0.2f}) {
+        for (const bool ahead : {false, true}) {
+            CAPTURE(speed, ahead);
+            EntityRegistry reg;
+            reg.init_spatial_grid(512, 512);
+            const EntityId near = add_unit(reg, {100, 0, 100}, box(1, 1, 1, 1));
+            Projectile* shot = add_shot(reg, {100, 1, 98.5f}, {0, 0, speed});
+            const bool short_step = speed < 0.1f;
+            osc::sim::ProjectileSpeculativeStep spec;
+            if (ahead) {
+                CHECK(shot->speculate_step(0.1, 1, reg, nullptr, nullptr, nullptr, 0, spec) ==
+                      !short_step);
+            }
+            shot->update(0.1, reg, nullptr, nullptr, 1, nullptr, ahead ? &spec : nullptr, 0);
+            REQUIRE(shot->impact_waiting() == short_step);
+            if (short_step) {
+                CHECK(shot->impact_entity_id == near);
+                CHECK(shot->impact_interpolation == 0.0f);
+                CHECK(shot->pending_position().z == 98.5f);
+                shot->advance_coords();
+                CHECK(shot->frame_velocity().z == 0.0f);
+            }
+        }
+    }
+}
+
+TEST_CASE("a shot that moves under 0.01 passes its launcher, with none anything not a unit, and "
+          "takes the first unit in reach before other entities, as Moho's CheckCollision",
+          "[collision]") {
+    enum class Meets { Nothing, Unit, Other };
+    struct Case {
+        const char* what;
+        bool unit_near;
+        bool other_near;
+        bool launched_by_near;
+        bool launched;
+        Meets meets;
+    };
+    for (const Case& c :
+         {Case{"an entity, launched from afar", false, true, false, true, Meets::Other},
+          Case{"an entity, no launcher", false, true, false, false, Meets::Nothing},
+          Case{"its launcher", true, false, true, true, Meets::Nothing},
+          Case{"a unit, launched from afar", true, false, false, true, Meets::Unit},
+          Case{"a unit, no launcher", true, false, false, false, Meets::Unit},
+          Case{"a unit farther than an entity", true, true, false, true, Meets::Unit}}) {
+        CAPTURE(c.what);
+        EntityRegistry reg;
+        reg.init_spatial_grid(512, 512);
+        const EntityId far = add_unit(reg, {200, 0, 200}, box(1, 1, 1, 1));
+        EntityId unit{};
+        if (c.unit_near) {
+            unit = add_unit(reg, {100, 0, 100}, box(1, 1, 1, 1));
+        }
+        EntityId other{};
+        if (c.other_near) {
+            Projectile* missile = add_shot(reg, {100, 1, 98.0f}, {});
+            missile->set_collision_shape(sphere(0.25f));
+            other = missile->entity_id();
+        }
+        const EntityId launcher = !c.launched ? EntityId{} : c.launched_by_near ? unit : far;
+        Projectile* shot = add_shot(reg, {100, 1, 98.5f}, {0, 0, 0.05f}, launcher);
+        fly(reg, *shot);
+        REQUIRE(shot->impact_waiting() == (c.meets != Meets::Nothing));
+        if (c.meets != Meets::Nothing) {
+            CHECK(shot->impact_entity_id == (c.meets == Meets::Unit ? unit : other));
+        }
+    }
+}
+
+TEST_CASE("a shot that moves under 0.01 into the ground asks nothing in reach, as Moho's "
+          "CheckCollision",
+          "[collision]") {
+    osc::lua::LuaState state;
+    lua_State* L = state.raw();
+    const osc::map::Terrain terrain(
+        osc::map::Heightmap(64, 64, 1.0f / 128.0f, std::vector<osc::u16>(65 * 65, 1024)), 0.0f,
+        false);
+    for (const f32 above : {0.002f, 0.02f}) {
+        CAPTURE(above);
+        EntityRegistry reg;
+        reg.init_spatial_grid(64, 64);
+        run_lua(L, "asked = 0");
+        const EntityId near = add_unit(reg, {20, 8, 20.8f}, box(0.5f, 1, 0.5f, 1));
+        reg.find(near)->set_lua_table_ref(
+            script_of(L, "{ OnCollisionCheck = function() asked = asked + 1 return true end }"));
+        Projectile* shot = add_shot(reg, {20, 8 + above, 20}, {0, -0.05f, 0});
+        shot->set_lua_table_ref(script_of(L, "{}"));
+        shot->update(0.1, reg, L, &terrain, 1);
+        REQUIRE(shot->impact_waiting());
+        const bool into_ground = above < 0.005f;
+        CHECK(shot->impact_kind == (into_ground ? "Terrain" : "Unit"));
+        CHECK(global_number(L, "asked") == (into_ground ? 0 : 1));
+    }
+}
+
+TEST_CASE("what a shot that moves under 0.01 meets stands, its detonate band untested, as Moho's "
+          "CheckCollision",
+          "[collision]") {
+    const osc::map::Terrain terrain(
+        osc::map::Heightmap(64, 64, 1.0f / 128.0f, std::vector<osc::u16>(65 * 65, 0)), 0.0f, false);
+    for (const bool near : {false, true}) {
+        CAPTURE(near);
+        EntityRegistry reg;
+        reg.init_spatial_grid(64, 64);
+        EntityId unit{};
+        if (near) {
+            unit = add_unit(reg, {20, 0, 20.8f}, box(0.5f, 1, 0.5f, 1));
+        }
+        Projectile* shot = add_shot(reg, {20, 1, 20}, {0, -0.05f, 0});
+        shot->detonate_below_height = 3.0f;
+        shot->update(0.1, reg, nullptr, &terrain, 1);
+        REQUIRE(shot->impact_waiting());
+        CHECK(shot->impact_kind == (near ? "Unit" : "Air"));
+        CHECK(shot->impact_entity_id == unit);
+    }
+}
+
+TEST_CASE("a shot sent at a projectile with no collision shape meets it within the root of its "
+          "speed squared and a half, and nothing else, as Moho's CheckCollision",
+          "[collision]") {
+    struct Case {
+        const char* what;
+        f32 off;
+        bool shaped;
+        bool meets_target;
+    };
+    for (const Case& c :
+         {Case{"in reach", 0.75f, false, true}, Case{"out of reach", 0.78f, false, false},
+          Case{"in reach, with a shape", 0.75f, true, false}}) {
+        for (const bool ahead : {false, true}) {
+            CAPTURE(c.what, ahead);
+            EntityRegistry reg;
+            reg.init_spatial_grid(512, 512);
+            const EntityId in_way = add_unit(reg, {100, 0, 101.6f}, box(0.2f, 1, 0.2f, 1));
+            Projectile* torpedo = add_flying(reg, {100 + c.off, 1, 101}, {0.3f, 0, 0});
+            if (c.shaped) {
+                torpedo->set_collision_shape(sphere(0.1f));
+            }
+            Projectile* shot = add_shot(reg, {100, 1, 100}, {0, 0, 20});
+            shot->target_entity_id = torpedo->entity_id();
+            osc::sim::ProjectileSpeculativeStep spec;
+            if (ahead) {
+                CHECK(shot->speculate_step(0.1, 1, reg, nullptr, nullptr, nullptr, 0, spec) ==
+                      c.shaped);
+            }
+            shot->update(0.1, reg, nullptr, nullptr, 1, nullptr, ahead ? &spec : nullptr, 0);
+            if (c.meets_target) {
+                REQUIRE(shot->impact_waiting());
+                CHECK(shot->impact_entity_id == torpedo->entity_id());
+                CHECK(shot->impact_kind == "Projectile");
+                CHECK(shot->impact_interpolation == 0.5f);
+                CHECK(shot->pending_position().z == 102.0f);
+            } else if (c.shaped) {
+                REQUIRE(shot->impact_waiting());
+                CHECK(shot->impact_entity_id == in_way);
+            } else {
+                CHECK_FALSE(shot->impact_waiting());
+            }
+        }
+    }
+}
+
+TEST_CASE("a shot whose detonate band takes the place of what it struck tells OnImpact what it "
+          "struck, as Moho's CheckCollision",
+          "[collision]") {
+    for (const bool ahead : {false, true}) {
+        CAPTURE(ahead);
+        osc::lua::LuaState state;
+        lua_State* L = state.raw();
+        const osc::map::Terrain terrain(
+            osc::map::Heightmap(64, 64, 1.0f / 128.0f, std::vector<osc::u16>(65 * 65, 0)), 0.0f,
+            false);
+        EntityRegistry reg;
+        reg.init_spatial_grid(64, 64);
+        const EntityId plane = add_unit(reg, {20, 5, 20}, box(1, 1, 1, 1));
+        reg.find(plane)->set_lua_table_ref(
+            script_of(L, "{ name = 'plane', OnCollisionCheck = function() return true end }"));
+        Projectile* flak = add_shot(reg, {20, 2, 20}, {0, 300, 0});
+        flak->detonate_above_override = 10.0f;
+        flak->set_lua_table_ref(script_of(
+            L,
+            "{ OnImpact = function(self, kind, other) struck = kind .. ' ' .. other.name end }"));
+        osc::sim::ProjectileSpeculativeStep spec;
+        if (ahead) {
+            REQUIRE(flak->speculate_step(0.1, 1, reg, nullptr, &terrain, nullptr, 0, spec));
+        }
+        flak->update(0.1, reg, L, &terrain, 1, nullptr, ahead ? &spec : nullptr, 0);
+        REQUIRE(flak->impact_waiting());
+        CHECK(flak->impact_kind == "Air");
+        CHECK(flak->pending_position().y == Approx(10.0f));
+        CHECK(flak->impact_entity_id == plane);
+        reg.advance_coords();
+        flak->update(0.1, reg, L, &terrain, 2);
+        CHECK(global_string(L, "struck") == "Air plane");
+    }
+}
+
+TEST_CASE("a shot meets what launched it unless that is a unit, as Moho's CheckCollision",
+          "[collision]") {
+    for (const bool unit : {false, true}) {
+        CAPTURE(unit);
+        EntityRegistry reg;
+        reg.init_spatial_grid(512, 512);
+        EntityId launcher{};
+        if (unit) {
+            launcher = add_unit(reg, {100, 0, 103}, box(1, 1, 1, 1));
+        } else {
+            auto e = std::make_unique<osc::sim::Entity>();
+            e->set_position({100, 1, 103});
+            e->set_default_collision_shape(box(1, 1, 1));
+            launcher = reg.register_entity(std::move(e));
+        }
+        const EntityId behind = add_unit(reg, {100, 0, 106}, box(1, 1, 1, 1));
+        Projectile* shot = add_shot(reg, {100, 1, 100}, {0, 0, 80}, launcher);
+        fly(reg, *shot);
+        REQUIRE(shot->impact_waiting());
+        CHECK(shot->impact_entity_id == (unit ? behind : launcher));
+    }
+}
+
+TEST_CASE("a shot crossing the water's surface hears OnLayerChange before OnEnterWater or "
+          "OnExitWater, as Moho's SetCurrentLayer",
+          "[collision]") {
+    for (const bool faf : {false, true}) {
+        for (const bool entering : {false, true}) {
+            CAPTURE(faf, entering);
+            osc::lua::LuaState state;
+            lua_State* L = state.raw();
+            const osc::map::Terrain terrain(
+                osc::map::Heightmap(64, 64, 1.0f / 128.0f, std::vector<osc::u16>(65 * 65, 0)),
+                10.0f, true);
+            EntityRegistry reg;
+            reg.init_spatial_grid(64, 64);
+            reg.set_faf_exe(faf);
+            run_lua(L, "heard = ''");
+            Projectile* shot =
+                add_shot(reg, {20, entering ? 12.0f : 8.0f, 20}, {0, entering ? -40.0f : 40.0f, 0});
+            shot->in_water = !entering;
+            shot->set_lua_table_ref(script_of(L, R"({
+                OnLayerChange = function(self, new, old) heard = heard .. new .. ' from ' .. old .. '; ' end,
+                OnEnterWater = function() heard = heard .. 'in' end,
+                OnExitWater = function() heard = heard .. 'out' end,
+            })"));
+            shot->update(0.1, reg, L, &terrain, 1);
+            CHECK(global_string(L, "heard") ==
+                  (entering ? "Water from Air; in" : "Air from Water; out"));
+        }
+    }
 }
 
 TEST_CASE("a shell goes through an ally's missile in the air, not under the water, as Moho's "

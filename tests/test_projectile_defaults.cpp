@@ -10,6 +10,8 @@
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
 #include "lua/sim_bindings.hpp"
+#include "map/heightmap.hpp"
+#include "map/terrain.hpp"
 #include "sim/entity_registry.hpp"
 #include "sim/flight_math.hpp"
 #include "sim/projectile.hpp"
@@ -340,6 +342,61 @@ TEST_CASE("A projectile a script aims faces as retail's, bit for bit", "[bluepri
     CHECK(std::bit_cast<osc::u32>(q.y) == 0x3f731ddcu);
     CHECK(std::bit_cast<osc::u32>(q.z) == 0x3e83d126u);
     CHECK(std::bit_cast<osc::u32>(q.w) == 0x3e305782u);
+}
+
+TEST_CASE("A projectile hears its layer as it is made, and one made under the water that "
+          "DestroyOnWater is gone before its OnCreate, as Moho's Projectile",
+          "[blueprints]") {
+    for (const bool under : {false, true}) {
+        for (const bool destroy_on_water : {false, true}) {
+            CAPTURE(under, destroy_on_water);
+            osc::lua::LuaState lua;
+            osc::sim::SimState sim(lua.raw(), nullptr);
+            osc::lua::register_sim_bindings(lua, sim);
+            osc::lua::register_moho_bindings(lua, sim);
+            sim.set_terrain(std::make_unique<osc::map::Terrain>(
+                osc::map::Heightmap(64, 64, 1.0f / 128.0f, std::vector<osc::u16>(65 * 65, 0)),
+                10.0f, true));
+            REQUIRE(lua.do_string(std::string("__blueprints = {shell = {Physics = "
+                                              "{DestroyOnWater = ") +
+                                  (destroy_on_water ? "true" : "false") + R"(}}}
+                moho.projectile_methods.OnLayerChange = function(self, new, old)
+                    heard = heard .. new .. ' from ' .. old .. '; '
+                end
+                moho.projectile_methods.OnCreate = function(self, under)
+                    heard = heard .. 'made ' .. tostring(under)
+                end
+                heard = ''
+            )")
+                        .ok());
+            lua_State* L = lua.raw();
+            auto parent = std::make_unique<osc::sim::Projectile>();
+            parent->set_position({20, under ? 5.0f : 15.0f, 20});
+            const osc::sim::EntityId id = sim.entity_registry().register_entity(std::move(parent));
+            osc::sim::create_projectile_object(
+                L, *static_cast<osc::sim::Projectile*>(sim.entity_registry().find(id)), under,
+                true);
+            lua_setglobal(L, "parent");
+            lua_settop(L, 0);
+            REQUIRE(lua.do_string("heard = '' child = moho.entity_methods.CreateProjectile(parent, "
+                                  "'shell', 0, 0, 0, 0, 0, 1)")
+                        .ok());
+            lua_getglobal(L, "child");
+            lua_pushstring(L, "_c_object");
+            lua_rawget(L, -2);
+            const auto* child = static_cast<const osc::sim::Projectile*>(lua_touserdata(L, -1));
+            lua_settop(L, 0);
+            REQUIRE(child);
+            lua_getglobal(L, "heard");
+            const std::string heard = lua_tostring(L, -1);
+            lua_settop(L, 0);
+            const bool gone = under && destroy_on_water;
+            CHECK(heard == (!under ? "Air from None; made false"
+                            : gone ? "Water from None; "
+                                   : "Water from None; made true"));
+            CHECK(child->destroyed() == gone);
+        }
+    }
 }
 
 TEST_CASE("ProjectilePhysicsTemplate preserves absent fields and replays RNG bit-for-bit",

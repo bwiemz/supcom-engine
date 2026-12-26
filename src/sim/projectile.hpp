@@ -101,7 +101,6 @@ struct ProjectileSpeculativeStep {
     u8 hit_count = 0;
     bool hits_overflowed = false;
 
-    bool has_detonate_band_result = false;
     bool has_detonate_burst = false;
     Vector3 detonate_at;
     f32 detonate_interpolation = 0.0f;
@@ -283,6 +282,9 @@ public:
     /// gone (keep_last_aim), from its target's layer.
     void arm_lost_target_aim(const EntityRegistry& registry);
 
+    /// self:OnLayerChange(its layer, `was`), as Moho's SetCurrentLayer; false once it is gone.
+    bool tell_layer_change(lua_State* L, EntityRegistry& registry, const char* was);
+
     /// What its blueprint's Physics leaves to whoever creates it.
     struct BlueprintPhysics {
         std::optional<bool> use_gravity; ///< Moho's default is to fall
@@ -320,9 +322,10 @@ private:
     /// detonation in flight).
     void on_impact(lua_State* L, Entity* target, EntityRegistry& registry,
                    const map::Terrain* terrain, const char* type = nullptr);
-    /// self:method() on its script, if it has one. False once the projectile
-    /// is gone (the script may destroy it).
-    bool call_script(lua_State* L, EntityRegistry& registry, const char* method);
+    /// self:method(first, second) on its script, if it has one, each argument a string or left
+    /// out. False once the projectile is gone (the script may destroy it).
+    bool call_script(lua_State* L, EntityRegistry& registry, const char* method,
+                     const char* first = nullptr, const char* second = nullptr);
     /// Moho's UpdateTracking: turn `facing` toward its aim (led, zig-zagged,
     /// kept under the water), at most its turn rate. False once the
     /// projectile is gone (OnLostTarget may destroy it).
@@ -341,19 +344,31 @@ private:
     };
     ProjectileFlightInputs capture_flight_inputs() const;
 
-    /// This tick's path, `from` to where it is now, against what it can hit: the nearest hit
-    /// (its scripts may have destroyed it).
+    /// This tick's path, `from` to where it is now, against what it can hit (Moho's
+    /// CheckCollision): the impact it records (its scripts may have destroyed it).
     std::optional<PathImpact> collide(const Vector3& from, EntityRegistry& registry, lua_State* L,
                                       const map::Terrain* terrain,
                                       const LineColliderGrid* line_grid = nullptr);
+    /// Whether its target is a projectile with no collision shape, which CheckCollision tests
+    /// its path against alone.
+    bool aims_at_shapeless_projectile(const EntityRegistry& registry) const;
+    std::optional<PathImpact> meet_shapeless_target(Entity& target, const Vector3& from,
+                                                    EntityRegistry& registry, lua_State* L);
+    /// CheckCollision's step under 0.01: what reaches within 1 of `from`, the first in gather
+    /// order whose script lets it meet.
+    std::optional<PathImpact> short_step_hit(const Vector3& from, EntityRegistry& registry,
+                                             lua_State* L);
     /// Moho's detonate band, CheckCollision's last test: an 'Air' burst where this tick's path
-    /// crosses its height above the ground, which stands in place of anything else it met.
+    /// crosses its height above the ground.
     std::optional<PathImpact> detonate_band(const Vector3& from, const Vector3& to,
                                             const map::Terrain* terrain) const;
     std::optional<PathImpact> detonate_band(const Vector3& from,
                                             const map::Terrain* terrain) const {
         return detonate_band(from, pending_position(), terrain);
     }
+    /// `impact` with the band's place and type in place of its own, what it struck kept.
+    std::optional<PathImpact> with_detonate_band(const Vector3& from, const map::Terrain* terrain,
+                                                 const std::optional<PathImpact>& impact) const;
     void record_impact(const Vector3& at, f32 interpolation, const Entity* hit, const char* type,
                        const map::Terrain* terrain);
     void set_pending_velocity_scale(f32 scale);
