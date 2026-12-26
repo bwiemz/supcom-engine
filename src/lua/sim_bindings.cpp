@@ -3724,7 +3724,14 @@ static int l_RemoveEconomyEvent(lua_State* L) {
     auto* waitable = static_cast<sim::Waitable*>(osc_rawget_cobject(L, handle_idx));
     if (waitable) {
         auto* evt = dynamic_cast<sim::EconomyEvent*>(waitable);
-        if (evt) evt->cancel();
+        if (evt) {
+            evt->cancel();
+            auto* sim = get_sim(L);
+            auto* unit = sim ? sim->entity_registry().find(evt->unit_id()) : nullptr;
+            if (unit && unit->is_unit()) {
+                static_cast<sim::Unit*>(unit)->set_maintenance_cost({});
+            }
+        }
     }
     return 0;
 }

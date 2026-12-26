@@ -970,13 +970,29 @@ static int unit_SetProductionPerSecondMass(lua_State* L) {
 
 static int unit_SetConsumptionPerSecondEnergy(lua_State* L) {
     auto* u = check_unit(L);
-    if (u) u->economy().consumption_energy = lua_tonumber(L, 2);
+    if (!u) {
+        return 0;
+    }
+    auto& econ = u->economy();
+    econ.consumption_energy = lua_tonumber(L, 2);
+    econ.script_consumption.energy = std::max(static_cast<f32>(econ.consumption_energy), 0.0f);
+    if (econ.script_consumption_active) {
+        econ.write_consumption_cost(true);
+    }
     return 0;
 }
 
 static int unit_SetConsumptionPerSecondMass(lua_State* L) {
     auto* u = check_unit(L);
-    if (u) u->economy().consumption_mass = lua_tonumber(L, 2);
+    if (!u) {
+        return 0;
+    }
+    auto& econ = u->economy();
+    econ.consumption_mass = lua_tonumber(L, 2);
+    econ.script_consumption.mass = std::max(static_cast<f32>(econ.consumption_mass), 0.0f);
+    if (econ.script_consumption_active) {
+        econ.write_consumption_cost(true);
+    }
     return 0;
 }
 

@@ -82,7 +82,8 @@ void test_economy_overlay(TestContext& ctx) {
             "Test 4: no readout for a unit without economy, nor for another army's");
 
     run_lua(ctx, "__osc_eo_gen:SetMaintenanceConsumptionActive()\n"
-                 "__osc_eo_gen:SetConsumptionPerSecondEnergy(35)\n");
+                 "__osc_eo_gen:SetConsumptionPerSecondEnergy(35)\n"
+                 "__osc_eo_gen:SetConsumptionActive(true)\n");
     ctx.sim.tick();
     shots.recapture();
     shots.redraw();

@@ -465,6 +465,21 @@ struct UnitEconomy {
     /// What it spent this tick, a second (Moho's mResourcesSpent).
     f64 spent_mass = 0.0;
     f64 spent_energy = 0.0;
+    /// Moho's mMaintainenceCost, a tick's worth: the UI's "requested" and nothing of the sim's.
+    /// Whatever wrote it last owns it.
+    EconValue maintenance_cost;
+    /// Moho's attributes consumptionPerSecond*: only its scripts set them, not the engine's drain.
+    EconValue script_consumption;
+    bool event_cost_ends = false;
+    bool dock_cost_held = false;
+
+    f32 maintenance_mass_per_second() const { return maintenance_cost.mass * 10.0f; }
+    f32 maintenance_energy_per_second() const { return maintenance_cost.energy * 10.0f; }
+    /// The part of Moho's Unit::SetConsumptionActive that writes mMaintainenceCost.
+    void write_consumption_cost(bool active) {
+        const EconValue rate = active ? script_consumption : EconValue{};
+        maintenance_cost = {rate.mass * 0.1f, rate.energy * 0.1f};
+    }
 
     bool asking() const {
         return consumption_active || (maintenance_active && energy_maintenance_override > 0.0);
@@ -1359,6 +1374,7 @@ public:
     /// Moho's Unit::SetConsumptionActive: each call that stops it banks the
     /// request's grant as `army`'s next income, and the request keeps it.
     void set_consumption_active(bool on, ArmyBrain* army);
+    void set_maintenance_cost(EconValue per_tick);
     /// Moho's AwardReclaimedResources: the share of a tick's take that the
     /// fraction `taken` is of `rate`, in floats, into `army`.
     void award_reclaim(ArmyBrain* army, f32 taken, f32 rate);
@@ -3472,6 +3488,7 @@ private:
     /// Unit::FindPlatform): the first of its army's idle staging platforms
     /// in reach with room for it; null when it needs none or finds none.
     Unit* find_platform(SimContext& ctx);
+    void end_dock_cost();
     /// Fuel (Moho's CUnitMotion::ProcessFuelLevels): it refuels and repairs
     /// docked at `platform`, and burns in flight. False if a script killed it.
     bool tick_fuel(f64 dt, SimContext& ctx, Unit* platform);
