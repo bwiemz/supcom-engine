@@ -1816,6 +1816,90 @@ TEST_CASE("a shot its OnImpact leaves alive meets what it struck again while tha
     }
 }
 
+TEST_CASE("a shot stops at an entity destroyed earlier in its tick, and not once the tick is over, "
+          "as Moho's",
+          "[collision]") {
+    // Moho's Entity::Destroy only queues the removal: the box stays in the grid CheckCollision
+    // gathers from until the tick ends
+    for (const bool tick_over : {false, true}) {
+        CAPTURE(tick_over);
+        osc::lua::LuaState state;
+        lua_State* L = state.raw();
+        EntityRegistry reg;
+        reg.init_spatial_grid(512, 512);
+        run_lua(L, "asked = 0");
+        const EntityId wreck = add_unit(reg, {100, 0, 104}, box(1, 1, 1, 1));
+        reg.find(wreck)->set_lua_table_ref(
+            script_of(L, "{ OnCollisionCheck = function() asked = asked + 1 return true end }"));
+        reg.destroy(*reg.find(wreck));
+        if (tick_over) {
+            reg.purge_destroyed();
+        }
+        Projectile* shot = add_shot(reg, {100, 1, 100}, {0, 0, 60});
+        shot->set_lua_table_ref(script_of(L, "{}"));
+        shot->update(0.1, reg, L);
+        CHECK(global_number(L, "asked") == (tick_over ? 0 : 1));
+        CHECK(shot->impact_waiting() == !tick_over);
+        CHECK(shot->pending_position().z == Approx(tick_over ? 106.0f : 103.0f));
+    }
+}
+
+TEST_CASE("a shot's OnImpact is given what it struck, though that was destroyed earlier in the "
+          "tick, and nil once the tick is over, as Moho's",
+          "[collision]") {
+    for (const bool tick_over : {false, true}) {
+        CAPTURE(tick_over);
+        osc::lua::LuaState state;
+        lua_State* L = state.raw();
+        EntityRegistry reg;
+        reg.init_spatial_grid(512, 512);
+        run_lua(L, "struck = ''");
+        const EntityId wall = add_unit(reg, {100, 0, 104}, box(1, 1, 1, 1));
+        reg.find(wall)->set_lua_table_ref(
+            script_of(L, "{ name = 'wall', OnCollisionCheck = function() return true end }"));
+        Projectile* shot = add_shot(reg, {100, 1, 100}, {0, 0, 60});
+        shot->set_lua_table_ref(script_of(
+            L, "{ OnImpact = function(self, kind, other) struck = other and other.name or 'nil' "
+               "end }"));
+        shot->update(0.1, reg, L);
+        reg.advance_coords();
+        REQUIRE(shot->impact_waiting());
+        reg.destroy(*reg.find(wall));
+        if (tick_over) {
+            reg.purge_destroyed();
+        }
+        shot->update(0.1, reg, L);
+        CHECK(global_string(L, "struck") == (tick_over ? "nil" : "wall"));
+    }
+}
+
+TEST_CASE("a beam stops at a unit destroyed earlier in its tick, and not once the tick is over, as "
+          "Moho's",
+          "[collision]") {
+    for (const bool tick_over : {false, true}) {
+        CAPTURE(tick_over);
+        osc::lua::LuaState state;
+        osc::sim::SimState sim{state.raw(), nullptr};
+        EntityRegistry& reg = sim.entity_registry();
+        reg.init_spatial_grid(512, 512);
+        const EntityId shooter = add_unit(reg, {100, 1, 100}, CollisionShape{});
+        static_cast<Unit*>(reg.find(shooter))->set_size_y(0);
+        const EntityId in_way = add_unit(reg, {100, 0, 105}, box(1, 1, 1, 1));
+        static_cast<Unit*>(reg.find(in_way))->set_size_y(2);
+        reg.destroy(*reg.find(in_way));
+        if (tick_over) {
+            reg.purge_destroyed();
+        }
+        auto beam = std::make_unique<osc::sim::Entity>();
+        beam->set_collision_beam(true);
+        beam->set_beam_launcher_id(shooter);
+        beam->beam_setup().length = 20;
+        const EntityId beam_id = reg.register_entity(std::move(beam));
+        osc::sim::check_collision_beam(sim, nullptr, beam_id, false);
+        CHECK(reg.find(beam_id)->beam_endpoint().z == Approx(tick_over ? 120.0f : 105.0f));
+    }
+}
+
 namespace {
 
 /// A beam weapon of MaxRadius `range` on a unit whose muzzle (its bone -1, its position: it has
@@ -2240,7 +2324,7 @@ TEST_CASE("LineColliderGrid skips props, catches boundary grazes, and updates in
     grid.collect_along_segment_ids(500.0f, 490.0f, 550.0f, 540.0f, ids, true);
     CHECK(ids == std::vector<EntityId>{oob_hi});
 
-    // Destroyed entities are skipped immediately, and swap-and-pop removal keeps peers intact.
+    // A destroyed entity stays until it is removed, and swap-and-pop removal keeps peers intact.
     const EntityId peer_a = add_unit(reg, {40.0f, 0.0f, 40.0f}, box(1, 1, 1));
     const EntityId peer_b = add_unit(reg, {41.0f, 0.0f, 41.0f}, box(1, 1, 1));
     const EntityId peer_c = add_unit(reg, {42.0f, 0.0f, 42.0f}, box(1, 1, 1));
@@ -2248,8 +2332,9 @@ TEST_CASE("LineColliderGrid skips props, catches boundary grazes, and updates in
     grid.add_or_update(*reg.find(peer_b));
     grid.add_or_update(*reg.find(peer_c));
     reg.find(peer_b)->mark_destroyed();
+    grid.add_or_update(*reg.find(peer_b));
     grid.collect_along_segment_ids(39.0f, 39.0f, 43.0f, 43.0f, ids, true);
-    CHECK(ids == std::vector<EntityId>{peer_a, peer_c});
+    CHECK(ids == std::vector<EntityId>{peer_a, peer_b, peer_c});
 
     grid.remove(peer_a);
     grid.remove(peer_b);

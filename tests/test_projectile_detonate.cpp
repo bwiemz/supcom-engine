@@ -349,6 +349,69 @@ TEST_CASE("S4b speculative parallel ballistic projectiles match forced-serial bi
     CHECK(p_csums == s_csums);
 }
 
+TEST_CASE("Shots stepped on the pool or not stop at a unit destroyed before their turn in the "
+          "tick, and pass where it stood the tick after",
+          "[projectile][pool]") {
+    struct PoolRestore {
+        ~PoolRestore() { osc::WorkerPool::instance().set_enabled(true); }
+    } restore;
+    osc::WorkerPool::instance().set_enabled(true);
+
+    struct LuaGuard {
+        lua_State* L = lua_open();
+        ~LuaGuard() { lua_close(L); }
+    };
+
+    for (const bool force_serial : {true, false}) {
+        CAPTURE(force_serial);
+        LuaGuard g;
+        osc::sim::SimState sim(g.L, nullptr);
+        sim.set_force_serial_projectiles(force_serial);
+        osc::map::Heightmap hm(256, 256, 1.0f / 128.0f, std::vector<osc::u16>(257 * 257, 0));
+        sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
+        sim.build_pathfinding_grid();
+        sim.build_spatial_grid();
+        sim.add_army("ARMY_1", "ARMY_1");
+        sim.add_army("ARMY_2", "ARMY_2");
+        sim.set_fog_of_war("none");
+        sim.set_victory_condition("sandbox");
+        EntityRegistry& reg = sim.entity_registry();
+
+        auto wreck = std::make_unique<osc::sim::Unit>();
+        wreck->set_army(1);
+        wreck->set_position({100.0f, 0.0f, 100.0f});
+        wreck->set_collision_shape(
+            {osc::sim::CollisionShapeType::BOX, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f});
+        const osc::sim::EntityId doomed = reg.register_entity(std::move(wreck));
+
+        const auto shoot = [&](f32 x, f32 z) {
+            auto p = std::make_unique<Projectile>();
+            p->set_army(0);
+            p->set_position({x, 1.0f, z});
+            p->velocity = {60.0f, 0.0f, 0.0f};
+            return static_cast<Projectile*>(reg.find(reg.register_entity(std::move(p))));
+        };
+        Projectile* first = shoot(95.0f, 100.0f);
+        Projectile* second = shoot(89.0f, 100.0f);
+        for (int i = 0; i < 40; ++i) {
+            shoot(20.0f, 22.0f + static_cast<f32>(i) * 4.0f);
+        }
+        reg.advance_coords();
+
+        reg.destroy(*reg.find(doomed));
+        sim.tick();
+        CHECK(first->impact_waiting());
+        CHECK(first->impact_entity_id == doomed);
+        CHECK(first->position().x == Approx(99.0f));
+        CHECK_FALSE(second->impact_waiting());
+
+        sim.tick();
+        CHECK_FALSE(reg.find(doomed));
+        CHECK_FALSE(second->impact_waiting());
+        CHECK(second->position().x == Approx(101.0f));
+    }
+}
+
 TEST_CASE("W7-S4 tracking projectiles and LineColliderGrid delta invalidation match serial",
           "[projectile][pool][wave7]") {
     struct PoolRestore {
