@@ -22,8 +22,7 @@ LockstepSession::LockstepSession(SimState& sim, INetTransport& transport, u32 lo
         all_sources_.push_back(local_source);
     std::sort(all_sources_.begin(), all_sources_.end());
     sim_.command_scheduler().set_lockstep(true);
-    for (u32 s : all_sources) sim_.command_scheduler().add_source(s);
-    sim_.command_scheduler().add_source(local_source);
+    sim_.command_scheduler().set_sources(all_sources_);
     sim_.set_pause_holds(true); // until a peer resumes it
     sim_.set_issuing_source(local_source);
 }
@@ -285,8 +284,9 @@ void LockstepSession::receive_and_advance() {
 
     finalize_drops();
 
-    // Beat as far as every peer's confirmations allow.
-    while (sim_.command_scheduler().ready_to_run(sim_.beat_count() + 1)) {
+    for (u32 beats = 0;
+         beats < kMaxBeatsPerCall && sim_.command_scheduler().ready_to_run(sim_.beat_count() + 1);
+         ++beats) {
         sim_.tick();
         record_local_checksum(sim_.beat_count(), sim_.beat_checksum().values());
         // A save every player agreed to, as the tick it ran in left the game
