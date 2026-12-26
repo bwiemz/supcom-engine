@@ -1006,6 +1006,7 @@ void Unit::fire_adjacency_callbacks(SimState& sim, lua_State* L) {
 
 void Unit::begin_dying() {
     if (dying_) return;
+    run_waiting_manipulators();
     dying_ = true;
     needs_kill_cleanup_ = true;
     ++owner_weapon_epoch_;
@@ -1867,6 +1868,10 @@ void Unit::run_deferred_pure_manipulators(f32 dt) {
     if (!can_defer_pose_ || aims_in_pose()) {
         update_pose();
     }
+}
+
+void Unit::run_waiting_manipulators() {
+    run_deferred_pure_manipulators(static_cast<f32>(SimState::SECONDS_PER_TICK));
 }
 
 void Unit::note_arms() {
@@ -4621,7 +4626,7 @@ void Unit::attach_to_transport(Unit* transport, EntityRegistry& registry,
         return;
     }
 
-    transport_id_ = transport->entity_id();
+    set_transport_id(transport->entity_id());
     transport->add_cargo(entity_id());
     set_unit_state("Attached", true);
     abort_move();

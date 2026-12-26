@@ -91,7 +91,7 @@ void Unit::add_to_storage(Unit& unit, EntityRegistry& registry, lua_State* L) {
         return;
     }
     clear_storage_reservation(id); // landed (M206s)
-    unit.transport_id_ = entity_id();
+    unit.set_transport_id(entity_id());
     unit.set_unit_state("Attached", true);
     unit.navigator_.abort_move();
     unit.ground_speed_ = 0;
@@ -107,7 +107,7 @@ void Unit::remove_from_storage(Unit& unit, EntityRegistry& registry, lua_State* 
     unit.call_lua_method_with_entity(L, "OnRemoveFromStorage", this);
     forget_stored(id);
     if (!live_unit(registry, id)) return;
-    unit.transport_id_ = EntityId();
+    unit.set_transport_id(EntityId());
     unit.set_unit_state("Attached", false);
 
     // Out at the next launch bone, facing as it does (else at the carrier).

@@ -405,15 +405,16 @@ private:
 /// each army's in-flight search and the ones queued behind it, as far as its budget goes, in
 /// parallel across `WorkerPool`. The runs build no clusters: one that needs a dirty cluster
 /// pauses there and goes on, building, at its commit. (A clean cluster only changes by being
-/// dirtied, which moves the grid's or the terrain's stamp.) When
+/// dirtied, which moves the tables' dirty_epoch(); the grid's stamp stays for caps that block
+/// neither ground nor water.) When
 /// `allow_blockers` is true, blocker-using searches (`SearchType::Initial`/`Repath`/`Leader`)
 /// are speculated too, recording the union bounding box of cells queried against
 /// `MobileBlockers`; the caller must log any mobile-blocker mutation during `tick_armies()` via
 /// `note_blocker_rect()` or `invalidate_blockers()`.
 /// As the army loop reaches army `index`, call `commit_or_work(...)`: each search in turn whose
-/// terrain, occupancy, blocker bounds (when used), queue position, budget and traveler input
-/// fingerprint all still match is swapped in with its result; from the first that doesn't,
-/// `queue.work(...)` does the rest.
+/// terrain, occupancy, dirty epoch, blocker bounds (when used), queue position, budget and
+/// traveler input fingerprint all still match is swapped in with its result; from the first that
+/// doesn't, `queue.work(...)` does the rest.
 class CrossArmyPathSpeculator {
 public:
     struct Request {
@@ -489,6 +490,7 @@ private:
     bool blockers_overflowed_ = false;
     u64 terrain_stamp_ = 0;
     u64 occupancy_stamp_ = 0;
+    u64 dirty_epoch_ = 0;
     bool valid_ = false;
     u64 hits_ = 0;
     u64 misses_ = 0;

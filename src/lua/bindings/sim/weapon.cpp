@@ -175,8 +175,11 @@ static int weapon_CanFire(lua_State* L) {
     bool can = false;
     if (w && sim) {
         auto* owner = sim->entity_registry().find(w->owner_entity_id);
-        can = owner && !owner->destroyed() && owner->is_unit() &&
-              w->can_fire(static_cast<const sim::Unit&>(*owner), sim->entity_registry(), sim);
+        if (owner && !owner->destroyed() && owner->is_unit()) {
+            auto& unit = static_cast<sim::Unit&>(*owner);
+            unit.run_waiting_manipulators();
+            can = w->can_fire(unit, sim->entity_registry(), sim);
+        }
     }
     lua_pushboolean(L, can);
     return 1;

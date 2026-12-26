@@ -426,6 +426,7 @@ void PathTables::prewarm_caps(const blueprints::Footprint& fp, WorkerPool* pool)
 }
 
 void PathTables::dirty(const OccupancyRect& r) {
+    ++dirty_epoch_;
     for (const auto& m : maps_) m->dirty_rect(r);
 }
 
