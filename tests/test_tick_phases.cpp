@@ -1536,7 +1536,9 @@ f32 blast_by_tank(bool tank_first) {
     if (tank_first) {
         shoot();
     }
-    tank.set_collision_shape({});
+    osc::sim::CollisionShape point;
+    point.type = osc::sim::CollisionShapeType::BOX;
+    tank.set_collision_shape(point);
     Phases::drive_east(tank);
     watch_rival(w);
     tick_until([&] { w.sim.tick(); }, "the blast reaches the tank", 20,

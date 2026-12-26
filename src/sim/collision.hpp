@@ -14,9 +14,10 @@ class Terrain;
 namespace osc::sim {
 
 /// The shape a unit or prop blueprint (the table at `bp_index`) gives an
-/// entity until a script sets another: a box SizeX by SizeY by SizeZ whose
-/// base sits at CollisionOffsetX/Y/Z, as retail's wrecks and GetRandomOffset
-/// read those fields. None for a blueprint without sizes.
+/// entity until a script sets another, as Moho's Entity::RevertCollisionShape
+/// builds it: by its CollisionShape, a box SizeX by SizeY by SizeZ (the
+/// default) or a sphere of SizeX across, whose base sits at
+/// CollisionOffsetX/Y/Z; sizes default to 1.
 CollisionShape blueprint_collision_shape(lua_State* L, int bp_index);
 
 /// The footprint, in whole cells, that the blueprint at `bp_index` gives an
@@ -98,6 +99,18 @@ std::optional<BoxContact> box_contact(const OrientedBox& shape, const OrientedBo
 
 /// Whether `e`'s collision shape meets `box` (Moho's CollideBox of its box or sphere primitive).
 bool shape_meets_box(const Entity& e, const OrientedBox& box);
+
+/// Moho's CColPrimitive_Box::CollideSphere.
+bool box_collides_sphere(const OrientedBox& box, const Vector3& centre, f32 radius);
+
+/// Moho's CColPrimitive_Sphere::CollideSphere.
+bool sphere_collides_sphere(const Vector3& at, f32 shape_radius, const Vector3& centre, f32 radius);
+
+/// Moho's CollideSphere of `e`'s collision primitive; false without one.
+bool collides_sphere(const Entity& e, const Vector3& centre, f32 radius);
+
+/// Moho's PointInShape of `e`'s collision primitive; false without one.
+bool point_in_shape(const Entity& e, const Vector3& point);
 
 /// Where along the segment `from` to `to` (0 to 1) it first goes below the
 /// terrain, sampled about every unit (the heightmap's spacing) and refined

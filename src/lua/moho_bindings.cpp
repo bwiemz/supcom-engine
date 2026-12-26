@@ -295,8 +295,8 @@ f32 get_unit_threat_for_type(const sim::Unit* unit, const char* type) {
 /// Queue a one-shot world sound at `e` for the audio side (Moho's
 /// SAudioRequest): whether it plays is the player's view's business, never
 /// the sim's.
-void request_world_sound(lua_State* L, const sim::Entity& e, std::string bank, std::string cue,
-                         std::string lod_cutoff) {
+void request_world_sound(lua_State* L, const sim::Entity& e, std::string_view bank,
+                         std::string_view cue, std::string_view lod_cutoff) {
     auto* sim = get_sim(L);
     if (!sim) return;
     bool underwater = false;
@@ -304,8 +304,8 @@ void request_world_sound(lua_State* L, const sim::Entity& e, std::string bank, s
         const auto layer = static_cast<const sim::Unit&>(e).layer_enum();
         underwater = layer == sim::UnitLayer::Sub || layer == sim::UnitLayer::Seabed;
     }
-    sim->request_sound({std::move(bank), std::move(cue), std::move(lod_cutoff), e.position(),
-                        underwater, e.entity_id()});
+    sim->request_sound({InternedString(bank), InternedString(cue), InternedString(lod_cutoff),
+                        e.position(), underwater, e.entity_id()});
 }
 
 namespace {
@@ -2307,9 +2307,10 @@ static std::vector<sim::Entity*> focus_army_units(lua_State* L, Pred pred) {
     if (lua_isnumber(L, -1)) focus = static_cast<int>(lua_tonumber(L, -1));
     lua_pop(L, 1);
     if (focus < 0) return out;
-    sim->entity_registry().for_each_unit([&](sim::Entity& e) {
-        if (!e.is_unit() || e.destroyed() || e.army() != focus) return;
-        if (pred(static_cast<sim::Unit&>(e))) out.push_back(&e);
+    sim->entity_registry().for_each_army_unit(focus, [&](sim::Unit& u) {
+        if (!u.destroyed() && pred(u)) {
+            out.push_back(&u);
+        }
     });
     std::sort(out.begin(), out.end(), [](const sim::Entity* a, const sim::Entity* b) {
         return a->entity_id() < b->entity_id();
@@ -2334,7 +2335,8 @@ void notify_focus_army_damage(lua_State* uiL, sim::SimState& sim) {
     // Per sim, told apart by generation: a new SimState can reuse the old
     // one's address, and its entity ids restart.
     static u32 last_generation = 0;
-    static std::unordered_map<sim::EntityId, f32> last_health;
+    static std::vector<std::pair<u64, f32>> last_health;
+    static std::vector<std::pair<u64, f32>> health;
     if (last_generation != sim::SimState::sim_generation()) {
         last_generation = sim::SimState::sim_generation();
         last_health.clear();
@@ -2345,15 +2347,25 @@ void notify_focus_army_damage(lua_State* uiL, sim::SimState& sim) {
     lua_pop(uiL, 1);
 
     std::vector<sim::Entity*> damaged;
-    std::unordered_map<sim::EntityId, f32> health;
-    sim.entity_registry().for_each_unit([&](const sim::Entity& e) {
-        if (focus < 0 || !e.is_unit() || e.destroyed() || e.army() != focus) return;
-        health.emplace(e.entity_id(), e.health());
-        auto it = last_health.find(e.entity_id());
-        if (it != last_health.end() && e.health() < it->second)
-            damaged.push_back(const_cast<sim::Entity*>(&e));
-    });
-    last_health = std::move(health);
+    health.clear();
+    if (focus >= 0) {
+        size_t old = 0;
+        sim.entity_registry().for_each_army_unit(focus, [&](sim::Unit& u) {
+            if (u.destroyed()) {
+                return;
+            }
+            const u64 seq = u.registry_seq();
+            health.emplace_back(seq, u.health());
+            while (old < last_health.size() && last_health[old].first < seq) {
+                ++old;
+            }
+            if (old < last_health.size() && last_health[old].first == seq &&
+                u.health() < last_health[old].second) {
+                damaged.push_back(&u);
+            }
+        });
+    }
+    last_health.swap(health);
     std::sort(damaged.begin(), damaged.end(), [](const sim::Entity* a, const sim::Entity* b) {
         return a->entity_id() < b->entity_id();
     });
@@ -2384,36 +2396,46 @@ static std::vector<sim::Entity*> idle_focus_army_units(lua_State* L, Pred pred) 
 /// observer has none): retail's gamemain and avatars.lua test for nil, as for
 /// GetIdleEngineers.
 static int l_GetArmyAvatars(lua_State* L) {
-    push_ui_unit_array(
-        L, focus_army_units(L, [](const sim::Unit& u) { return u.has_category("COMMAND"); }), true);
+    push_ui_unit_array(L,
+                       focus_army_units(L,
+                                        [](const sim::Unit& u) {
+                                            static const sim::CategoryName kCommand{"COMMAND"};
+                                            return u.has_category(kCommand);
+                                        }),
+                       true);
     return 1;
 }
 
 /// GetIdleEngineers() -> the focus army's idle engineers, as Moho's UserUnit
 /// counts them, or nil if there are none.
 static int l_GetIdleEngineers(lua_State* L) {
-    push_ui_unit_array(L,
-                       idle_focus_army_units(L,
-                                             [](const sim::Unit& u) {
-                                                 return u.has_category("ENGINEER") &&
-                                                        !u.has_category("COMMAND") &&
-                                                        !u.has_category("SCOUT") &&
-                                                        !u.has_category("UNTARGETABLE");
-                                             }),
-                       true);
+    push_ui_unit_array(
+        L,
+        idle_focus_army_units(L,
+                              [](const sim::Unit& u) {
+                                  static const sim::CategoryName kEngineer{"ENGINEER"};
+                                  static const sim::CategoryName kCommand{"COMMAND"};
+                                  static const sim::CategoryName kScout{"SCOUT"};
+                                  static const sim::CategoryName kUntargetable{"UNTARGETABLE"};
+                                  return u.has_category(kEngineer) && !u.has_category(kCommand) &&
+                                         !u.has_category(kScout) && !u.has_category(kUntargetable);
+                              }),
+        true);
     return 1;
 }
 
 /// GetIdleFactories() -> the focus army's idle factories, as Moho's UserUnit
 /// counts them, or nil.
 static int l_GetIdleFactories(lua_State* L) {
-    push_ui_unit_array(L,
-                       idle_focus_army_units(L,
-                                             [](const sim::Unit& u) {
-                                                 return u.has_category("FACTORY") &&
-                                                        u.has_category("STRUCTURE");
-                                             }),
-                       true);
+    push_ui_unit_array(
+        L,
+        idle_focus_army_units(L,
+                              [](const sim::Unit& u) {
+                                  static const sim::CategoryName kFactory{"FACTORY"};
+                                  static const sim::CategoryName kStructure{"STRUCTURE"};
+                                  return u.has_category(kFactory) && u.has_category(kStructure);
+                              }),
+        true);
     return 1;
 }
 
