@@ -151,6 +151,49 @@ TEST_CASE("A blast deals a shield it meets what passes it, as it does the units,
     CHECK(w.check(std::string("assert(heard_as_text() == '") + expected + "', heard_as_text())"));
 }
 
+TEST_CASE("A blast just under a sphere shield's surface is stopped by it, one deeper is not",
+          "[damage]") {
+    const bool deep = GENERATE(false, true);
+    CAPTURE(deep);
+    CallbackWorld w;
+    REQUIRE(w.check(R"(
+        attacker = tank('attacker', 1, 150)
+        local gen = tank('gen', 2, 100)
+        shield = setmetatable({}, ShieldClass)
+        _c_CreateShield(shield, {Owner = gen, Size = 20, ShieldMaxHealth = 1000})
+        shield:SetCollisionShape('Sphere', 0, 0, 0, 10)
+        shield:SetHealth(shield, 30)
+        tank('under', 2, 109)
+    )"));
+    REQUIRE(w.check(std::string("DamageArea(attacker, {") + (deep ? "109.8" : "109.95") +
+                    ", 0.5, 100}, 1, 100, 'Normal', false)"));
+    const char* expected = deep ? "under 100" : "under 70";
+    CHECK(w.check(std::string("assert(string.find(heard_as_text(), '") + expected +
+                  "', 1, true), heard_as_text())"));
+}
+
+TEST_CASE("A blast inside a box shield is stopped by it, and what stands on its face is under it",
+          "[damage]") {
+    CallbackWorld w;
+    REQUIRE(w.check(R"(
+        attacker = tank('attacker', 1, 150)
+        local gen = tank('gen', 2, 100)
+        shield = setmetatable({}, ShieldClass)
+        _c_CreateShield(shield, {Owner = gen, Size = 20, ShieldMaxHealth = 1000})
+        shield:SetCollisionShape('Box', 0, 0, 0, 5, 5, 5)
+        shield:SetHealth(shield, 30)
+        tank('inside', 2, 103)
+        tank('face', 2, 105)
+        DamageArea(attacker, {103, 0.5, 100}, 3, 100, 'Normal', false)
+    )"));
+    CHECK(w.check(R"(
+        local text = heard_as_text()
+        assert(string.find(text, 'inside 70', 1, true), text)
+        assert(string.find(text, 'face 70', 1, true), text)
+        assert(string.find(text, 'shield 30$'), text)
+    )"));
+}
+
 TEST_CASE("A shield has no blueprint", "[damage]") {
     CallbackWorld w;
     REQUIRE(w.check(R"(

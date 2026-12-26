@@ -5,6 +5,7 @@
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "blueprints/blueprint_store.hpp"
 #include "lua/lua_state.hpp"
@@ -23,6 +24,7 @@ extern "C" {
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <vector>
@@ -445,6 +447,47 @@ TEST_CASE("MetaImpact leaves alone what Moho's does", "[release][metaimpact]") {
     CHECK(thrown("", from_afar));
     CHECK_FALSE(thrown(shield + "30)", from_afar));
     CHECK(thrown(shield + "0)", from_afar));
+}
+
+TEST_CASE("MetaImpact throws a unit whose shape reaches into its radius, not one that touches it",
+          "[release][metaimpact]") {
+    const bool past = GENERATE(false, true);
+    CAPTURE(past);
+    World w;
+    Unit& tank = w.make("tank", 130.0f, 128.0f);
+    for (int i = 0; i < 3; ++i) {
+        w.sim.tick();
+    }
+    const f32 r = past ? std::nextafter(1.5f, 2.0f) : 1.5f;
+    char call[96];
+    std::snprintf(call, sizeof call, "MetaImpact(nil, {130, 12.5, 128}, %.17g, 10, 'LAND')",
+                  static_cast<double>(r));
+    REQUIRE(w.run(call).empty());
+    CHECK(tank.is_crashing() == past);
+}
+
+TEST_CASE("MetaImpact inside a box shield spares what is under it", "[release][metaimpact]") {
+    const bool shielded = GENERATE(false, true);
+    CAPTURE(shielded);
+    World w;
+    Unit& tank = w.make("tank", 130.0f, 128.0f);
+    for (int i = 0; i < 3; ++i) {
+        w.sim.tick();
+    }
+    if (shielded) {
+        REQUIRE(w.run(R"(
+            post = CreateUnit('tank', 1, 134, 10, 128)
+            shield = setmetatable({}, {__index = function(_, name)
+                return moho.shield_methods[name] or moho.entity_methods[name]
+            end})
+            _c_CreateShield(shield, {Owner = post, Size = 10, ShieldMaxHealth = 100})
+            shield:SetCollisionShape('Box', 0, 0, 0, 5, 5, 5)
+            shield:SetHealth(shield, 30)
+        )")
+                    .empty());
+    }
+    REQUIRE(w.run("MetaImpact(nil, {131, 10, 128}, 8, 10, 'LAND')").empty());
+    CHECK(tank.is_crashing() != shielded);
 }
 
 TEST_CASE("An aircraft MetaImpact reaches is pushed in its flight", "[release][metaimpact]") {

@@ -297,8 +297,7 @@ struct BuildRuleHarness {
         // a finished unit off the factory, and a unit left on its footprint would
         // hold the next build up (CFactoryBuildTask asks Sim::LocationIsFree).
         REQUIRE(state.do_string("for _, id in {'test_tank', 'test_experimental'} do\n"
-                                "    local bp = __blueprints[id]\n"
-                                "    bp.SizeX, bp.SizeY, bp.SizeZ = 0, 0, 0\n"
+                                "    __blueprints[id].CollisionShape = 'None'\n"
                                 "end\n"));
     }
 };
