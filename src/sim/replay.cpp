@@ -21,6 +21,11 @@ std::vector<u8> Replay::serialize() const {
     w.u32v(checksum_from);
     w.u32v(static_cast<u32>(checksums.size()));
     for (u32 c : checksums) w.u32v(c);
+    w.u32v(static_cast<u32>(pause_timeouts.size()));
+    for (const auto& [source, timeouts] : pause_timeouts) {
+        w.u32v(source);
+        w.u32v(static_cast<u32>(timeouts));
+    }
     w.u32v(static_cast<u32>(commands.size()));
     for (const auto& c : commands) write_command(w, c);
     return b;
@@ -49,6 +54,13 @@ bool Replay::deserialize(const std::vector<u8>& bytes, Replay& out) {
         const u32 trail = r.u32v();
         for (u32 i = 0; i < trail && r.ok(); ++i) out.checksums.push_back(r.u32v());
     }
+    if (out.version >= 21) {
+        const u32 sources = r.u32v();
+        for (u32 i = 0; i < sources && r.ok(); ++i) {
+            const u32 source = r.u32v();
+            out.pause_timeouts[source] = static_cast<i32>(r.u32v());
+        }
+    }
     const u32 count = r.u32v();
     for (u32 i = 0; i < count && r.ok(); ++i) {
         ScheduledCommand c;
@@ -58,7 +70,8 @@ bool Replay::deserialize(const std::vector<u8>& bytes, Replay& out) {
                          /*with_script=*/out.version >= 11,
                          /*with_lua_args=*/out.version >= 13,
                          /*with_form_move=*/out.version >= 15, /*with_keys=*/out.version >= 18,
-                         /*with_insert=*/out.version >= 20))
+                         /*with_insert=*/out.version >= 20,
+                         /*with_issue_data=*/out.version >= 21))
             out.commands.push_back(std::move(c));
     }
     if (!r.ok()) {

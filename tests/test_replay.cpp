@@ -676,6 +676,85 @@ TEST_CASE("An order's insert index round-trips; a version 19 command loads to th
     CHECK(out.commands[0].unit_ids == c.unit_ids);
 }
 
+TEST_CASE("A FormAttack, the order it goes with, its formation's orientation and the sources' "
+          "pause timeouts round-trip; a version 20 replay loads without them",
+          "[replay]") {
+    Replay r;
+    r.pause_timeouts = {{0, 3}, {1, -1}, {2, 0}};
+    ScheduledCommand c;
+    c.exec_beat = 5;
+    c.command.type = CommandType::Attack;
+    c.command.target_id = EntityId::of(9, 1);
+    c.command.command_id = 0x01000007u;
+    c.command.formation = "AttackFormation";
+    c.command.has_facing = true;
+    c.command.facing = 180.0f;
+    c.command.orientation = {0.0f, 0.0f, 1.0f, 0.0f};
+    c.command.form_attack = true;
+    c.command.coordinate_with = 0x02000005u;
+    c.unit_ids = {EntityId::of(3, 1), EntityId::of(4, 1)};
+    r.commands.push_back(c);
+    Replay out;
+    REQUIRE(Replay::deserialize(r.serialize(), out));
+    CHECK(out.pause_timeouts == r.pause_timeouts);
+    REQUIRE(out.commands.size() == 1);
+    const UnitCommand& back = out.commands[0].command;
+    CHECK(back.form_attack);
+    CHECK(back.coordinate_with == 0x02000005u);
+    CHECK(back.orientation.x == 0.0f);
+    CHECK(back.orientation.y == 0.0f);
+    CHECK(back.orientation.z == 1.0f);
+    CHECK(back.orientation.w == 0.0f);
+    CHECK(back.facing == 180.0f);
+    CHECK(out.commands[0].unit_ids == c.unit_ids);
+
+    std::vector<osc::u8> bytes;
+    osc::sim::ByteWriter w(bytes);
+    for (char ch : {'O', 'S', 'C', 'R'}) {
+        w.u8v(static_cast<osc::u8>(ch));
+    }
+    w.u32v(20);
+    w.u32v(12);
+    w.u32v(0);
+    w.u64v(77);
+    w.str("domination");
+    w.str("build");
+    w.u8v(0);
+    w.u32v(0);
+    w.u32v(0);
+    w.u32v(1);
+    w.u32v(5);
+    w.u32v(0);
+    w.u8v(0);
+    w.u8v(static_cast<osc::u8>(CommandType::Attack));
+    w.f32v(0.0f);
+    w.f32v(0.0f);
+    w.f32v(0.0f);
+    w.u64v(EntityId::of(9, 1).key());
+    w.u32v(0x01000007u);
+    w.str("");
+    w.str("AttackFormation");
+    w.u8v(1);
+    w.f32v(180.0f);
+    w.u8v(1);
+    w.u32v(0);
+    w.u8v(0);
+    w.str("");
+    w.u32v(0xFFFFFFFFu);
+    w.u32v(2);
+    w.u64v(EntityId::of(3, 1).key());
+    w.u64v(EntityId::of(4, 1).key());
+    w.u8v(0);
+    REQUIRE(Replay::deserialize(bytes, out));
+    CHECK(out.pause_timeouts.empty());
+    REQUIRE(out.commands.size() == 1);
+    CHECK_FALSE(out.commands[0].command.form_attack);
+    CHECK(out.commands[0].command.coordinate_with == 0);
+    CHECK(out.commands[0].command.orientation.w == 1.0f);
+    CHECK(out.commands[0].command.formation == "AttackFormation");
+    CHECK(out.commands[0].unit_ids == c.unit_ids);
+}
+
 TEST_CASE("A recorded replay reproduces the match", "[replay][sync]") {
     // --- Record ---
     LuaGuard ga;

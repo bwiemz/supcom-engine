@@ -100,6 +100,44 @@ TEST_CASE("Two lockstep peers stay in sync over a transport", "[lockstep]") {
     CHECK(ub->position().x > 0.0f);
 }
 
+TEST_CASE("A FormAttack reaches the other peer as a FormAttack", "[lockstep]") {
+    LuaGuard ga, gb;
+    SimState a(ga.L, nullptr);
+    SimState b(gb.L, nullptr);
+    const EntityId id = spawn_mover(a, 5.0f);
+    REQUIRE(spawn_mover(b, 5.0f) == id);
+    a.set_recording(true);
+    b.set_recording(true);
+
+    LoopbackHub hub;
+    LoopbackTransport ta(hub, hub.add_endpoint());
+    LoopbackTransport tb(hub, hub.add_endpoint());
+    LockstepSession sa(a, ta, 0, {0, 1});
+    LockstepSession sb(b, tb, 1, {0, 1});
+
+    UnitCommand attack;
+    attack.type = CommandType::Attack;
+    attack.target_pos = {60.0f, 0.0f, 0.0f};
+    attack.form_attack = true;
+    for (int round = 0; round < 5; ++round) {
+        if (round == 0) {
+            sa.submit_local({id}, attack, true);
+        }
+        sa.send_frame();
+        sb.send_frame();
+        sa.receive_and_advance();
+        sb.receive_and_advance();
+    }
+
+    for (const SimState* sim : {&a, &b}) {
+        const auto& applied = sim->recorded_replay().commands;
+        REQUIRE(applied.size() == 1);
+        CHECK(applied[0].command.type == CommandType::Attack);
+        CHECK(applied[0].command.form_attack);
+    }
+    CHECK(a.compute_sync_checksum() == b.compute_sync_checksum());
+}
+
 TEST_CASE("Lockstep peers hold on the tick that ended the game", "[lockstep]") {
     LuaGuard ga, gb;
     SimState a(ga.L, nullptr);
