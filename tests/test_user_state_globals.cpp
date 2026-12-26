@@ -19,6 +19,7 @@
 #include "sim/lua_sim.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/pose.hpp"
+#include "sim/prop.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 #include "sim/weapon.hpp"
@@ -34,6 +35,7 @@ extern "C" {
 #include <memory>
 #include <random>
 #include <string>
+#include <utility>
 
 namespace fs = std::filesystem;
 
@@ -48,6 +50,7 @@ struct UiGame {
     osc::blueprints::BlueprintStore store{ui.raw()};
     osc::ui::UIControlRegistry registry;
     osc::GameStateManager game;
+    osc::sim::EntityId unit;
 
     UiGame() {
         sim.add_army("ARMY_1", "ARMY_1");
@@ -55,7 +58,7 @@ struct UiGame {
         auto unit = std::make_unique<osc::sim::Unit>();
         unit->set_army(0);
         unit->set_blueprint_id("uel0001");
-        const auto id = sim.entity_registry().register_entity(std::move(unit));
+        this->unit = sim.entity_registry().register_entity(std::move(unit));
         osc::lua::register_moho_bindings(ui, sim);
         osc::lua::register_ui_bindings(ui, registry);
         osc::lua::register_user_bindings(ui);
@@ -64,7 +67,7 @@ struct UiGame {
         REQUIRE(ui.do_string("return {BlueprintId = 'uel0001', Description = 'Commander'}").ok());
         store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
         lua_pop(L, 1);
-        osc::lua::push_units_for_ui(L, {id});
+        osc::lua::push_units_for_ui(L, {this->unit});
         lua_setglobal(L, "units");
         lua_pushstring(L, "__osc_game_state_mgr");
         lua_pushlightuserdata(L, &game);
@@ -153,9 +156,40 @@ TEST_CASE("GetBlueprint gives a UI unit's blueprint", "[ui]") {
     CHECK(run(g.ui, "assert(GetBlueprint(units[1]).BlueprintId == 'uel0001')\n"
                     "assert(GetBlueprint(units[1]) == units[1]:GetBlueprint())\n")
               .empty());
-    CHECK(run(g.ui, "GetBlueprint()").find("blueprint = GetBlueprint(entity)") !=
-          std::string::npos);
     CHECK(run(g.ui, "GetBlueprint(5)").find("Expected a game object") != std::string::npos);
+}
+
+TEST_CASE("A player's AddBlinkyBox takes no other army's unit", "[ui]") {
+    UiGame g;
+    auto other = std::make_unique<osc::sim::Unit>();
+    other->set_army(1);
+    const auto enemy = g.sim.entity_registry().register_entity(std::move(other));
+    const auto prop = g.sim.entity_registry().register_entity(std::make_unique<osc::sim::Prop>());
+    lua_State* L = g.ui.raw();
+    osc::lua::push_units_for_ui(L, {enemy});
+    lua_setglobal(L, "others");
+    REQUIRE(run(g.ui, "function blink(u) AddBlinkyBox(tonumber(u:GetEntityId()), 1, 1, 1) end")
+                .empty());
+
+    CHECK(run(g.ui, "blink(units[1])").empty());
+    CHECK(run(g.ui, "AddBlinkyBox(" + std::to_string(prop.moho()) + ", 1, 1, 1)").empty());
+    CHECK(run(g.ui, "blink(others[1])").find("Invalid entity id") != std::string::npos);
+    osc::lua::set_focus_army(nullptr, L, -1);
+    CHECK(run(g.ui, "blink(others[1])").empty());
+}
+
+TEST_CASE("GetBlueprint raises Moho's errors for what isn't a live unit", "[ui]") {
+    UiGame g;
+    CHECK(run(g.ui, "GetBlueprint()")
+              .ends_with("blueprint = GetBlueprint()\n  expected 1 args, "
+                         "but got 0"));
+    CHECK(run(g.ui, "GetBlueprint({})").find("Expected a game object.") != std::string::npos);
+    CHECK(run(g.ui, "GetBlueprint(GetFrame(0))").find("Incorrect type of game object.") !=
+          std::string::npos);
+    g.sim.entity_registry().unregister_entity(g.unit);
+    CHECK(run(g.ui, "GetBlueprint(units[1])").find("Game object has been destroyed") !=
+          std::string::npos);
+    CHECK(run(g.ui, "assert(units[1]:GetBlueprint() == nil)").empty());
 }
 
 TEST_CASE("GetResourceSharing asks of the focus army", "[ui][economy]") {
@@ -206,14 +240,73 @@ TEST_CASE("GetSpecialFolder answers a special file type's folder", "[specialfile
               .empty());
     // Moho's fourth type: its folder is made as it is asked for.
     CHECK_FALSE(fs::exists(dir.path / "screenshots"));
-    CHECK(
-        run(lua, "assert(GetSpecialFolder('Screenshot') == '" + root + "/screenshots/')").empty());
+    CHECK(run(lua, "assert(GetSpecialFolder(2) == '" + root + "/screenshots/')").empty());
     CHECK(fs::is_directory(dir.path / "screenshots"));
 
     CHECK(run(lua, "GetSpecialFolder('Movie')").find("Invalid special file type Movie") !=
           std::string::npos);
     CHECK(run(lua, "GetSpecialFolder()").find("expected 1 args, but got 0") != std::string::npos);
     CHECK(run(lua, "GetSpecialFolder({})").find("attempt to use as string a table value") !=
+          std::string::npos);
+}
+
+TEST_CASE("GetSpecialFolder takes a type's number, and SFT_ only in that case", "[specialfiles]") {
+    TempDir dir;
+    osc::lua::SpecialFiles files(dir.path);
+    osc::lua::LuaState lua;
+    osc::lua::register_special_file_bindings(lua, &files);
+    const std::string root = dir.path.generic_string();
+    CHECK(run(lua, "assert(GetSpecialFolder(0) == '" + root +
+                       "/savegames/')\n"
+                       "assert(GetSpecialFolder(1) == '" +
+                       root +
+                       "/replays/')\n"
+                       "assert(GetSpecialFolder('2') == '" +
+                       root +
+                       "/screenshots/')\n"
+                       "assert(GetSpecialFolder(3) == '" +
+                       root + "/savegames/')\n")
+              .empty());
+    for (const char* type : {"sft_Replay", "Sft_Replay", "4", "-1", "1.5"}) {
+        CHECK(run(lua, std::string("GetSpecialFolder('") + type + "')")
+                  .find(std::string("Invalid special file type ") + type) != std::string::npos);
+    }
+}
+
+TEST_CASE("GetSpecialFolder reads its type as Moho's enum parse does", "[specialfiles]") {
+    TempDir dir;
+    osc::lua::SpecialFiles files(dir.path);
+    osc::lua::LuaState lua;
+    osc::lua::register_special_file_bindings(lua, &files);
+    const std::string root = dir.path.generic_string();
+    const std::pair<const char*, const char*> folders[] = {
+        {"replay", "replays"},
+        {"REPLAY", "replays"},
+        {"SFT_replay", "replays"},
+        {"Replay|SaveGame", "replays"},
+        {"SFT_Replay|SFT_SaveGame", "replays"},
+        {"Replay|2", "savegames"},
+        {"1|2", "savegames"},
+        {"SFT_1", "replays"},
+        {"01", "replays"},
+        {"0x1", "replays"},
+    };
+    for (const auto& [type, folder] : folders) {
+        INFO(type);
+        CHECK(run(lua, std::string("assert(GetSpecialFolder('") + type + "') == '" + root + "/" +
+                           folder + "/')")
+                  .empty());
+    }
+    for (const char* type :
+         {"Screenshot", "SFT_Screenshot", "screenshot", "sft_replay", "Replay|", "|Replay",
+          "Replay\\\\SaveGame", "\\\\Replay", "Replay/", "", " 1", "1 ", "+1"}) {
+        INFO(type);
+        CHECK(run(lua, std::string("GetSpecialFolder('") + type + "')")
+                  .find("Invalid special file type") != std::string::npos);
+    }
+    CHECK(run(lua, "GetSpecialFolder('Replay|4')").find("Invalid special file type 5") !=
+          std::string::npos);
+    CHECK(run(lua, "GetSpecialFolder('7')").find("Invalid special file type 7") !=
           std::string::npos);
 }
 
@@ -275,6 +368,40 @@ TEST_CASE("PlayTutorialVO plays a cue, or answers nil", "[ui][audio]") {
               .find("PlayTutorialVO(params)\n  expected 1 args, but got 2") != std::string::npos);
 }
 
+TEST_CASE("PlayTutorialVO raises for what isn't a sound", "[ui][audio]") {
+    UiGame g;
+    const std::pair<const char*, const char*> cases[] = {
+        {"nil", "attempt to get as UserData a nil value"},
+        {"5", "attempt to get as UserData a number value"},
+        {"'Intro'", "attempt to get as UserData a string value"},
+        {"{}", "attempt to get as UserData a nil value"},
+        {"{Bank = 'Tutorial'}", "attempt to get as UserData a nil value"},
+        {"GetFrame(0)", "type error: can't convert CScriptObject* to CSndParams*"},
+    };
+    for (const auto& [value, error] : cases) {
+        INFO(value);
+        CHECK(run(g.ui, std::string("PlayTutorialVO(") + value + ")").find(error) !=
+              std::string::npos);
+    }
+}
+
+TEST_CASE("EngineStartFrontEndUI takes no arguments", "[ui]") {
+    UiGame g;
+    const auto before = osc::ui_state();
+    CHECK(run(g.ui, "EngineStartFrontEndUI(1)")
+              .ends_with("EngineStartFrontEndUI() - kill current UI and start main menu from top\n"
+                         "  expected 0 args, but got 1"));
+    CHECK(osc::ui_state() == before);
+}
+
+TEST_CASE("LaunchGPGNet has no client to start", "[ui]") {
+    UiGame g;
+    osc::test::LogCapture log;
+    CHECK(run(g.ui, "assert(LaunchGPGNet() == false)").empty());
+    CHECK(log.count("LaunchGPGNet") == 1);
+    CHECK(run(g.ui, "LaunchGPGNet(1)").ends_with("LaunchGPGNet()\n  expected 0 args, but got 1"));
+}
+
 TEST_CASE("EngineStartSplashScreens starts the splash state", "[ui]") {
     UiGame g;
     const auto before = osc::ui_state();
@@ -299,6 +426,17 @@ TEST_CASE("SoundIsPrepared answers as Moho's for a cue that never waits to prepa
               .ends_with("bool = SoundIsPrepared(handle)\n  expected 1 args, but got 0"));
     CHECK(run(g.ui, "SoundIsPrepared(1, 2)")
               .ends_with("bool = SoundIsPrepared(handle)\n  expected 1 args, but got 2"));
+}
+
+TEST_CASE("SoundIsPrepared raises for what can't be a sound handle", "[ui][audio]") {
+    UiGame g;
+    for (const char* value : {"{}", "'1'", "true"}) {
+        INFO(value);
+        CHECK(run(g.ui, std::string("SoundIsPrepared(") + value + ")")
+                  .find("Expected a game object.") != std::string::npos);
+    }
+    CHECK(run(g.ui, "SoundIsPrepared(GetFrame(0))").find("Incorrect type of game object.") !=
+          std::string::npos);
 }
 
 TEST_CASE("WldUIProvider:Destroy drops the provider, so the engine calls it no more, as Moho's",

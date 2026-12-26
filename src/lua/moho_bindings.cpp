@@ -1743,6 +1743,12 @@ static void start_ui_main_entry(lua_State* L, osc::UIState state, const char* co
 /// EngineStartFrontEndUI(): Moho's UI_StartFrontEnd (the splash screen
 /// leaves through it): uimain.lua's StartFrontEndUI shows the main menu.
 static int l_EngineStartFrontEndUI(lua_State* L) {
+    if (lua_gettop(L) != 0) {
+        return arg_count_error(L,
+                               "EngineStartFrontEndUI() - kill current UI and start main menu "
+                               "from top",
+                               0, lua_gettop(L));
+    }
     start_ui_main_entry(L, osc::UIState::FrontEnd, "import('/lua/ui/uimain.lua').StartFrontEndUI()",
                         "'/lua/ui/uimain.lua:StartFrontEndUI'");
     return 0;
@@ -4537,10 +4543,13 @@ static int l_PlaySound(lua_State* L) {
 /// asks the cue's XACT state for XACT_CUESTATE_PREPARING (0x2), and answers
 /// true for nil or a handle without a cue (faf-re cfunc_SoundIsPreparedL,
 /// SoundHandleCueIsPrepared). The engine reads a cue's waves as it prepares
-/// it, so no cue is ever preparing: true, after Moho's count check.
+/// it, so no cue is ever preparing: true. The engine's handles are numbers.
 static int l_SoundIsPrepared(lua_State* L) {
     if (lua_gettop(L) != 1) {
         return arg_count_error(L, "bool = SoundIsPrepared(handle)", 1, lua_gettop(L));
+    }
+    if (!lua_isnil(L, 1) && lua_type(L, 1) != LUA_TNUMBER) {
+        return game_object_error(L, 1);
     }
     lua_pushboolean(L, 1);
     return 1;
@@ -4590,6 +4599,21 @@ static int l_PlayVoice(lua_State* L) {
     return 1;
 }
 
+/// The error of Moho's func_GetCObj_CSndParams for what isn't a sound.
+static int sound_params_error(lua_State* L, int idx) {
+    int type = lua_type(L, idx);
+    if (type == LUA_TTABLE) {
+        lua_pushstring(L, "_c_object");
+        lua_rawget(L, idx);
+        type = lua_type(L, -1);
+        lua_pop(L, 1);
+    }
+    if (type == LUA_TUSERDATA || type == LUA_TLIGHTUSERDATA) {
+        return luaL_error(L, "type error: can't convert CScriptObject* to CSndParams*");
+    }
+    return luaL_error(L, "attempt to get as UserData a %s value", lua_typename(L, type));
+}
+
 /// PlayTutorialVO(sound) -> handle, or nil: a tutorial's voice cue. Moho's
 /// plays it on its ambient engine, neither prepared first nor ducking
 /// (faf-re cfunc_PlayTutorialVOL); the engine has one engine for all.
@@ -4597,9 +4621,12 @@ static int l_PlayTutorialVO(lua_State* L) {
     if (lua_gettop(L) != 1) {
         return arg_count_error(L, "PlayTutorialVO(params)", 1, lua_gettop(L));
     }
-    auto* mgr = get_sound_mgr(L);
     std::string bank, cue;
-    if (!mgr || !sound_arg(L, 1, bank, cue)) {
+    if (!extract_sound_table(L, 1, bank, cue)) {
+        return sound_params_error(L, 1);
+    }
+    auto* mgr = get_sound_mgr(L);
+    if (!mgr) {
         lua_pushnil(L);
         return 1;
     }

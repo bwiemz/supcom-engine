@@ -148,6 +148,9 @@ int ui_is_destroyed(lua_State* L);
 /// GetBlueprint(unit) in the UI state: the unit's blueprint, as its
 /// GetBlueprint method gives it (Moho's cfunc_GetBlueprintUserL).
 int ui_GetBlueprint(lua_State* L);
+/// Raises Moho's error for a value at `idx` that isn't the game object a
+/// function wants (as SCR_FromLua's do).
+int game_object_error(lua_State* L, int idx);
 /// The UI unit object at `idx` as the UI's tick shows it; null for anything
 /// else, or once it is gone.
 const sim::EntityRecord* user_unit_record(lua_State* L, int idx);

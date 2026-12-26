@@ -28,7 +28,7 @@ namespace osc::lua {
 
 class LuaState;
 
-void register_user_bindings(LuaState& state);
+void register_user_bindings(LuaState& state, bool faf_exe = false);
 
 /// The main world view's OnUpdateCursor, as Moho's CUIWorldView calls it each
 /// frame the cursor is over it: retail's worldview.lua picks the cursor from
