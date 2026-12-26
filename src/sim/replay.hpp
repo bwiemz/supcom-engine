@@ -5,6 +5,7 @@
 #include "sim/game_setup.hpp"
 #include "sim/sim_random.hpp"
 
+#include <map>
 #include <string>
 #include <vector>
 
@@ -26,8 +27,10 @@ struct Replay {
     // 14: the game's random stream; 15: a formation's Move or FormMove;
     // 16: the game's pathing (--moho-pathing); 17: beats, not ticks, and
     // pauses held until a resume command; 18: entity keys; 19: the game's
-    // civilian armies; 20: an order's place in its queue (Moho's mIndex)
-    static constexpr u32 kVersion = 20;
+    // civilian armies; 20: an order's place in its queue (Moho's mIndex);
+    // 21: a FormAttack, the order a coordinated attack goes with, a
+    // formation's whole orientation, and each source's pause timeouts
+    static constexpr u32 kVersion = 21;
 
     u32 version = kVersion;
     u32 final_beat = 0;               // last beat the recording covers
@@ -42,6 +45,9 @@ struct Replay {
     /// The sync checksum after each beat from `checksum_from` on.
     u32 checksum_from = 0;
     std::vector<u32> checksums;
+    /// The pauses each command source may ask for, as the game started
+    /// (Moho's replay header: -1 for no limit). Empty: none recorded.
+    std::map<u32, i32> pause_timeouts;
     std::vector<ScheduledCommand> commands; // as the sim applied them
 
     /// Serialize to a self-describing little-endian byte buffer.

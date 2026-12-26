@@ -1280,7 +1280,6 @@ std::vector<IssuedCommand> InputHandler::issue_right_orders(
             give_formation(cmd, *formation, formation->units.size(),
                            forms_move(sim, *formation, ctrl));
         } else if (formation && cmd.type == sim::CommandType::Attack) {
-            // Not Moho's FormAttack: the command codec doesn't carry form_attack
             give_formation(cmd, *formation, units.size(), false);
         }
         // Player-issued: routed so it applies in a beat (and a networked

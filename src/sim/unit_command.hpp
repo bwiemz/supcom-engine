@@ -206,6 +206,8 @@ struct UnitCommand {
     /// BuildStructure's place gives it.
     bool has_facing = false;
     f32 facing = 0;
+    /// The formation's whole orientation, as Moho's order carries it (mOri).
+    Quaternion orientation;
     /// The formation moves as one, at its slowest unit's pace (Moho's
     /// FormMove); false: Moho's Move given a formation, each unit to its
     /// slot at its own pace.
@@ -239,6 +241,8 @@ struct UnitCommand {
     /// A Script order's Lua table (TaskName and its task's data), as
     /// lua_to_bytes wrote it.
     std::string script_args;
+    /// The order a coordinated attack goes with (Moho's SSTICommandIssueData second id); 0: none.
+    u32 coordinate_with = 0;
     /// Which script task runs this order (runtime state; 0 until one
     /// starts): the unit's task serial.
     u32 task_serial = 0;

@@ -396,6 +396,7 @@ TEST_CASE("A version 10 replay's commands load without a Script table", "[script
     const auto differ = std::mismatch(plain.begin(), plain.end(), marked.begin());
     const size_t at =
         bytes.size() - plain.size() + static_cast<size_t>(differ.first - plain.begin());
+    const size_t pauses_at = bytes.size() - plain.size() - 2 * sizeof(osc::u32);
     osc::sim::ScheduledCommand inserted = r.commands.back();
     inserted.command.insert_before = 0;
     std::vector<osc::u8> placed;
@@ -427,10 +428,11 @@ TEST_CASE("A version 10 replay's commands load without a Script table", "[script
                     bytes.begin() + static_cast<std::ptrdiff_t>(from + n));
     };
     erase(unit_at + 4, 4);
-    erase(insert_at, 4);
+    erase(insert_at, 4 + sizeof(osc::u8) + sizeof(osc::u32) + sizeof(osc::sim::Quaternion));
     erase(at, 4);
     erase(form_move_at, 1);
     erase(target_at + 4, 4);
+    erase(pauses_at, 4);
     const osc::u32 v10 = 10;
     std::memcpy(bytes.data() + 4, &v10, 4); // after "OSCR"
     osc::sim::Replay back;
