@@ -101,12 +101,68 @@ int l_GetSpecialFiles(lua_State* L) {
     return 1;
 }
 
+/// A number as gpg's ParseNum reads one: a sign, then 0x for hex or a leading
+/// 0 for octal.
+bool parse_type_number(std::string_view text, int& value) {
+    const bool negative = text.starts_with('-');
+    if (negative) {
+        text.remove_prefix(1);
+    }
+    u32 base = 10;
+    if (text.starts_with("0x")) {
+        base = 16;
+        text.remove_prefix(2);
+    } else if (text.starts_with('0')) {
+        base = 8;
+    }
+    if (text.empty()) {
+        return false;
+    }
+    u32 number = 0;
+    for (const char c : text) {
+        const u32 digit = c >= '0' && c <= '9'   ? static_cast<u32>(c - '0')
+                          : c >= 'a' && c <= 'z' ? static_cast<u32>(c - 'a' + 10)
+                                                 : base;
+        if (digit >= base) {
+            return false;
+        }
+        number = number * base + digit;
+    }
+    value = static_cast<int>(negative ? 0u - number : number);
+    return true;
+}
+
+/// ESpecialFileType's lexical form as gpg's REnumType::SetLexical reads it:
+/// names or numbers joined by | and or'ed. Screenshot has no name.
+bool parse_special_file_type(std::string_view text, int& type) {
+    static constexpr std::array<std::string_view, 3> kNames{"SaveGame", "Replay", "CampaignSave"};
+    static constexpr std::array<int, 3> kValues{0, 1, 3};
+    type = 0;
+    for (;;) {
+        const std::size_t bar = text.find('|');
+        std::string_view token = text.substr(0, bar);
+        if (token.starts_with("SFT_")) {
+            token.remove_prefix(4);
+        }
+        int value = 0;
+        if (const int name = parse_enum(token, "", kNames); name >= 0) {
+            value = kValues[name];
+        } else if (!parse_type_number(token, value)) {
+            return false;
+        }
+        type |= value;
+        if (bar == std::string_view::npos) {
+            return true;
+        }
+        text.remove_prefix(bar + 1);
+    }
+}
+
 /// GetSpecialFolder(type) -> the folder a special file type's profiles sit
 /// in, as GetSpecialFiles' `directory` gives it (Moho's USER_Get*Dir: with
-/// a trailing separator). The name may carry Moho's SFT_ prefix, in any case
-/// (ESpecialFileType's lexical form). Screenshot is Moho's fourth type: its
-/// folder is made as it is asked for, as Moho's USER_GetScreenshotDir does;
-/// the engine writes no screenshots there.
+/// a trailing separator). Screenshot is Moho's fourth type: its folder is
+/// made as it is asked for, as Moho's USER_GetScreenshotDir does; the engine
+/// writes no screenshots there.
 int l_GetSpecialFolder(lua_State* L) {
     if (lua_gettop(L) != 1) {
         return arg_count_error(L, "string GetSpecialFolder(string type)", 1, lua_gettop(L));
@@ -115,11 +171,14 @@ int l_GetSpecialFolder(lua_State* L) {
     if (!name) {
         return arg_type_error(L, 1, "string");
     }
+    int which = 0;
+    if (!parse_special_file_type(name, which)) {
+        return luaL_error(L, "Invalid special file type %s", name);
+    }
     static constexpr std::array<std::string_view, 4> kNames{"SaveGame", "Replay", "Screenshot",
                                                             "CampaignSave"};
-    const int which = parse_enum(name, "SFT_", kNames);
-    if (which < 0) {
-        return luaL_error(L, "Invalid special file type %s", name);
+    if (which < 0 || which >= static_cast<int>(kNames.size())) {
+        return luaL_error(L, "Invalid special file type %d", which);
     }
     auto* files = get_special_files(L);
     std::string dir;

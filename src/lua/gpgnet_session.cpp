@@ -1,5 +1,6 @@
 #include "lua/gpgnet_session.hpp"
 
+#include "lua/arg_count.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/mp_net_state.hpp"
 #include "lua/net_lobby.hpp"
@@ -273,6 +274,17 @@ int l_GpgNetSend(lua_State* L) {
     return 0;
 }
 
+// LaunchGPGNet() -> whether the old GPGNet client started: there is none to
+// start (Moho's cfunc_LaunchGPGNetL)
+int l_LaunchGPGNet(lua_State* L) {
+    if (lua_gettop(L) != 0) {
+        return arg_count_error(L, "LaunchGPGNet()", 0, lua_gettop(L));
+    }
+    spdlog::warn("LaunchGPGNet: the GPGNet client is not available");
+    lua_pushboolean(L, 0);
+    return 1;
+}
+
 } // namespace
 
 sim::GpgNetCommand gpgnet_desync_report(const sim::LockstepSession& session, i32 army) {
@@ -347,6 +359,7 @@ void gpgnet_send(const sim::GpgNetCommand& command) {
 void register_gpgnet_bindings(LuaState& state) {
     state.register_function("GpgNetActive", l_GpgNetActive);
     state.register_function("GpgNetSend", l_GpgNetSend);
+    state.register_function("LaunchGPGNet", l_LaunchGPGNet);
 }
 
 void gpgnet_detach() {

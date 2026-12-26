@@ -61,10 +61,12 @@ TEST_CASE("Keys reach Lua with wx's key codes, as Moho gives them", "[ui][input]
     CHECK(moho_key_code(GLFW_KEY_NUM_LOCK) == 366);
     CHECK(moho_key_code(GLFW_KEY_SCROLL_LOCK) == 367);
     // Keys wx 2.4 has no code for.
-    CHECK(moho_key_code(GLFW_KEY_LEFT_SUPER) == 0);
-    CHECK(moho_key_code(GLFW_KEY_MENU) == 0);
-    CHECK(moho_key_code(GLFW_KEY_PRINT_SCREEN) == 0);
-    CHECK(moho_key_code(GLFW_KEY_KP_EQUAL) == 0);
+    CHECK(moho_key_code(GLFW_KEY_LEFT_SUPER) == 91);
+    CHECK(moho_key_code(GLFW_KEY_RIGHT_SUPER) == 92);
+    CHECK(moho_key_code(GLFW_KEY_MENU) == 93);
+    CHECK(moho_key_code(GLFW_KEY_PRINT_SCREEN) == 44);
+    CHECK(moho_key_code(GLFW_KEY_KP_EQUAL) == 146);
+    CHECK(moho_key_code(GLFW_KEY_WORLD_1) == 226);
     CHECK(moho_key_code(GLFW_KEY_F25) == 0);
     CHECK(moho_key_code(GLFW_KEY_UNKNOWN) == 0);
 }
@@ -79,6 +81,7 @@ TEST_CASE("RawKeyCode is the Windows virtual-key code keyNames.lua names", "[ui]
     CHECK(windows_key_code(GLFW_KEY_F24) == 0x87);
     CHECK(windows_key_code(GLFW_KEY_KP_0) == 0x60);
     CHECK(windows_key_code(GLFW_KEY_KP_DIVIDE) == 0x6F);
+    CHECK(windows_key_code(GLFW_KEY_KP_EQUAL) == 0x92);
     CHECK(windows_key_code(GLFW_KEY_LEFT) == 0x25);
     CHECK(windows_key_code(GLFW_KEY_DOWN) == 0x28);
     CHECK(windows_key_code(GLFW_KEY_DELETE) == 0x2E);
