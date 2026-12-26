@@ -366,8 +366,8 @@ public:
         f32 fraction_health = 1.0f;
         f32 auxiliary = 0.0f;
     };
-    std::optional<WorldMesh>& world_mesh() { return world_mesh_; }
-    const std::optional<WorldMesh>& world_mesh() const { return world_mesh_; }
+    WorldMesh* world_mesh() { return world_mesh_ ? &*world_mesh_ : nullptr; }
+    const WorldMesh* world_mesh() const { return world_mesh_ ? &*world_mesh_ : nullptr; }
     void set_world_mesh(WorldMesh mesh);
     void clear_world_mesh();
 
