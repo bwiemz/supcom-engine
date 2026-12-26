@@ -453,7 +453,7 @@ void StateIO::save(StateWriter& w, const UnitCommand& c) {
     w.vec3(c.leash_anchor_pos);
     w.b(c.form_attack);
     w.b(c.has_slot);
-    w.vec3(c.slot_offset);
+    w.b(c.formation_dropped);
     w.i32v(c.target_point);
     w.b(c.goal_prepared);
     w.vec3(c.prepared_goal);
@@ -534,7 +534,7 @@ void StateIO::load(StateReader& r, UnitCommand& c) {
     c.leash_anchor_pos = r.vec3();
     c.form_attack = r.b();
     c.has_slot = r.b();
-    c.slot_offset = r.vec3();
+    c.formation_dropped = r.b();
     c.target_point = r.i32v();
     c.goal_prepared = r.b();
     c.prepared_goal = r.vec3();

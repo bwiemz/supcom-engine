@@ -33,6 +33,7 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -1668,6 +1669,11 @@ struct FormAttackWorld {
         gun->target_priorities = {osc::sim::parse_category_list("ALLUNITS")};
         gun->max_range = range;
         u->add_weapon(std::move(gun));
+        osc::blueprints::UnitFootprints footprints;
+        footprints.main.size_x = 1;
+        footprints.main.size_z = 1;
+        footprints.main.caps = osc::blueprints::occupancy::kLand;
+        u->set_footprints(footprints);
         // Its script object, which a formation's script is handed
         lua_newtable(lua.raw());
         u->set_lua_table_ref(luaL_ref(lua.raw(), LUA_REGISTRYINDEX));
@@ -1687,13 +1693,16 @@ struct FormAttackWorld {
     }
 };
 
+osc::f32 cell_middle(osc::f32 at) {
+    return static_cast<osc::f32>(std::lrint(at - 0.5f)) + 0.5f;
+}
+
 } // namespace
 
-TEST_CASE("IssueFormAttack lays its units out about the target, each heading for its slot",
+TEST_CASE("IssueFormAttack lays its units out about the target, each making for its gun's square "
+          "about its slot",
           "[attack][lua][formation]") {
-    // faf-re cfunc_IssueFormAttackL issues UNITCOMMAND_FormAttack; its
-    // attack task centres the formation on the target and sends each unit to
-    // its place in it (SetCoords, GetAdjustedFormationPosition).
+    // CUnitAttackTargetTask::Update: SetWeaponGoal about GetFormationPosition
     FormAttackWorld w;
     Unit* a = w.tank(10.0f, 10.0f, 5.0f);
     Unit* b = w.tank(10.0f, 14.0f, 5.0f);
@@ -1704,6 +1713,7 @@ TEST_CASE("IssueFormAttack lays its units out about the target, each heading for
     // Facing east (90): the formation lies across, north-south.
     w.run("if IssueFormAttack({a, b}, enemy, 'Line', 90) ~= nil then error('it returned') end");
     w.sim.tick();
+    std::vector<std::array<osc::f32, 2>> offsets;
     for (const Unit* u : {a, b}) {
         REQUIRE(u->command_queue().size() == 1);
         const auto& cmd = u->command_queue().front();
@@ -1711,20 +1721,22 @@ TEST_CASE("IssueFormAttack lays its units out about the target, each heading for
         CHECK(cmd.target_id == enemy->entity_id());
         CHECK(cmd.form_attack);
         REQUIRE(cmd.has_slot);
-        CHECK(std::abs(cmd.slot_offset.x) < 1e-3f);
-        CHECK(std::abs(cmd.slot_offset.z) > 1.0f);
+        const osc::sim::Formation* formation = w.sim.formation_of(cmd);
+        REQUIRE(formation);
+        const auto& offset = formation->offsets.at(u->entity_id());
+        CHECK(std::abs(offset[0]) < 1e-3f);
+        CHECK(std::abs(offset[1]) > 1.0f);
+        offsets.push_back(offset);
     }
-    const auto& sa = a->command_queue().front().slot_offset;
-    const auto& sb = b->command_queue().front().slot_offset;
-    CHECK(std::abs(sa.z + sb.z) < 1e-3f); // either side of the target
+    CHECK(std::abs(offsets[0][1] + offsets[1][1]) < 1e-3f);
     CHECK(a->command_queue().front().command_id == b->command_queue().front().command_id);
 
-    // Each heads for the target plus its own offset, not for the target.
     for (int i = 0; i < 3; ++i) w.sim.tick();
-    for (const Unit* u : {a, b}) {
-        const auto& slot = u->command_queue().front().slot_offset;
-        CHECK(u->navigator().goal().x == enemy->position().x + slot.x);
-        CHECK(u->navigator().goal().z == enemy->position().z + slot.z);
+    for (size_t i = 0; i < 2; ++i) {
+        const Unit* u = i == 0 ? a : b;
+        CHECK(u->navigator().goal().x == static_cast<osc::f32>(std::lrint(60.0f - 2.5f)));
+        const auto z0 = static_cast<osc::f32>(std::lrint(12.0f + offsets[i][1] - 2.5f));
+        CHECK(u->navigator().goal().z == std::clamp(i == 0 ? 10.0f : 14.0f, z0, z0 + 5.0f));
     }
 }
 
@@ -1903,9 +1915,7 @@ TEST_CASE("A switched-off IgnoreIfDisabled weapon doesn't keep a plain attack go
 
 TEST_CASE("A FormAttack's unit with no weapon that can hit its target keeps its slot",
           "[attack][lua][formation]") {
-    // FormAttack's task is made with +0x8D set (0x5F92A0 passes 1), so
-    // TaskTick's first test lets it carry on: the unit keeps heading for its
-    // slot about the target.
+    // mIgnoreFormationUpdates keeps the task; SetPosGoal at GetAdjustedFormationPosition
     FormAttackWorld w;
     Unit* a = w.tank(10.0f, 10.0f, 5.0f);
     Unit* b = w.tank(10.0f, 14.0f, 5.0f);
@@ -1923,8 +1933,150 @@ TEST_CASE("A FormAttack's unit with no weapon that can hit its target keeps its 
         const auto& cmd = u->command_queue().front();
         CHECK(cmd.form_attack);
         REQUIRE(cmd.has_slot);
-        CHECK(u->navigator().goal().x == enemy->position().x + cmd.slot_offset.x);
-        CHECK(u->navigator().goal().z == enemy->position().z + cmd.slot_offset.z);
+        const osc::sim::Formation* formation = w.sim.formation_of(cmd);
+        REQUIRE(formation);
+        const auto& offset = formation->offsets.at(u->entity_id());
+        CHECK(u->navigator().goal().x == cell_middle(enemy->position().x + offset[0]));
+        CHECK(u->navigator().goal().z == cell_middle(enemy->position().z + offset[1]));
+    }
+}
+
+namespace {
+
+osc::sim::UnitCommand formation_attack(const Unit& target) {
+    osc::sim::UnitCommand attack;
+    attack.type = CommandType::Attack;
+    attack.target_id = target.entity_id();
+    attack.target_pos = target.position();
+    attack.formation = "Line";
+    attack.has_facing = true;
+    attack.facing = 3.14159265358979f / 2.0f;
+    return attack;
+}
+
+} // namespace
+
+TEST_CASE("A plain attack given a formation makes each unit for its gun's square about its slot",
+          "[attack][formation]") {
+    // CAttackTargetTask::CreateRespectFormation
+    FormAttackWorld w;
+    Unit* a = w.tank(10.0f, 10.0f, 5.0f);
+    Unit* b = w.tank(10.0f, 14.0f, 5.0f);
+    const Unit* enemy = still(w.sim, 1, 60.0f, 12.0f);
+    w.sim.route_command({a->entity_id(), b->entity_id()}, formation_attack(*enemy), true);
+    w.sim.tick();
+    for (const Unit* u : {a, b}) {
+        REQUIRE(u->command_queue().size() == 1);
+        const auto& cmd = u->command_queue().front();
+        CHECK_FALSE(cmd.form_attack);
+        REQUIRE(cmd.has_slot);
+        const osc::sim::Formation* formation = w.sim.formation_of(cmd);
+        REQUIRE(formation);
+        const auto& offset = formation->offsets.at(u->entity_id());
+        const auto z0 = static_cast<osc::f32>(std::lrint(12.0f + offset[1] - 2.5f));
+        CHECK(u->navigator().goal().x == static_cast<osc::f32>(std::lrint(60.0f - 2.5f)));
+        CHECK(u->navigator().goal().z == std::clamp(u == a ? 10.0f : 14.0f, z0, z0 + 5.0f));
+    }
+}
+
+TEST_CASE("A formation attack's unit that reaches its square out of range makes for the target",
+          "[attack][formation]") {
+    // Update after the first look: SetPosGoalFromWorldPosition
+    FormAttackWorld w;
+    w.run("function import(path) return { Line = function(units) return "
+          "{ { -3, 0, {}, 0, true }, { 3, 0, {}, 0, true } } end } end");
+    Unit* a = w.tank(10.0f, 10.0f, 3.0f);
+    Unit* b = w.tank(10.0f, 14.0f, 3.0f);
+    const Unit* enemy = still(w.sim, 1, 60.0f, 12.0f);
+    w.sim.route_command({a->entity_id(), b->entity_id()}, formation_attack(*enemy), true);
+    w.sim.tick();
+    REQUIRE(a->command_queue().front().has_slot);
+    tick_until(
+        [&] { w.sim.tick(); }, "it makes for the target", 400,
+        [&] { return a->navigator().goal().x == 60.0f && a->navigator().goal().z == 12.0f; });
+}
+
+TEST_CASE("A formation attack's unit whose still target dies short of it goes to its slot",
+          "[attack][formation]") {
+    // Update's formation branch about a target that can't move: GetAdjustedFormationPosition
+    FormAttackWorld w;
+    Unit* a = w.tank(10.0f, 10.0f, 5.0f);
+    Unit* b = w.tank(10.0f, 14.0f, 5.0f);
+    Unit* enemy = still(w.sim, 1, 60.0f, 12.0f);
+    w.sim.route_command({a->entity_id(), b->entity_id()}, formation_attack(*enemy), true);
+    w.sim.tick();
+    enemy->begin_dying();
+    w.sim.tick();
+    for (const Unit* u : {a, b}) {
+        REQUIRE(u->command_queue().size() == 1);
+        const auto& cmd = u->command_queue().front();
+        const osc::sim::Formation* formation = w.sim.formation_of(cmd);
+        REQUIRE(formation);
+        const auto& offset = formation->offsets.at(u->entity_id());
+        CHECK(u->navigator().goal().x == cell_middle(60.0f + offset[0]));
+        CHECK(u->navigator().goal().z == cell_middle(12.0f + offset[1]));
+    }
+}
+
+TEST_CASE("A FormAttack's unit that doesn't lead its formation waits for its leader's target",
+          "[attack][lua][formation]") {
+    // HasFormationLeadDesiredTarget
+    FormAttackWorld w;
+    Unit* a = w.tank(10.0f, 10.0f, 5.0f);
+    Unit* b = w.tank(10.0f, 14.0f, 5.0f);
+    const Unit* enemy = still(w.sim, 1, 60.0f, 12.0f);
+    w.global("a", a);
+    w.global("b", b);
+    w.global("enemy", enemy);
+    w.run("IssueFormAttack({a, b}, enemy, 'Line', 90)");
+    w.sim.tick();
+    for (Unit* u : {a, b}) {
+        u->weapons().front()->max_range = 80.0f;
+    }
+    w.sim.tick();
+    const auto engaged = [](const Unit* u) { return u->command_queue().front().engaged; };
+    CHECK(engaged(a) != engaged(b));
+    for (int i = 0; i < 2; ++i) w.sim.tick();
+    CHECK(engaged(a));
+    CHECK(engaged(b));
+}
+
+TEST_CASE("A FormAttack's unit that has taken its target gives it up with no weapon for it",
+          "[attack][lua][formation]") {
+    // Processing in reach clears mIgnoreFormationUpdates
+    FormAttackWorld w;
+    Unit* a = w.tank(10.0f, 10.0f, 30.0f);
+    const Unit* enemy = still(w.sim, 1, 30.0f, 10.0f);
+    w.global("a", a);
+    w.global("enemy", enemy);
+    w.run("IssueFormAttack({a}, enemy, 'Line', 90)");
+    w.sim.tick();
+    REQUIRE(a->command_queue().size() == 1);
+    REQUIRE(a->command_queue().front().engaged);
+    a->weapons().front()->fire_target_layer_caps = osc::sim::parse_layer_caps("Air");
+    w.sim.tick();
+    CHECK(a->command_queue().empty());
+}
+
+TEST_CASE("A FormAttack on the ground makes each unit for its gun's square about its slot",
+          "[attack][lua][formation][ground-attack]") {
+    FormAttackWorld w;
+    Unit* a = w.tank(10.0f, 10.0f, 5.0f);
+    Unit* b = w.tank(10.0f, 14.0f, 5.0f);
+    w.global("a", a);
+    w.global("b", b);
+    w.run("IssueFormAttack({a, b}, {60, 0, 12}, 'Line', 90)");
+    w.sim.tick();
+    for (const Unit* u : {a, b}) {
+        REQUIRE(u->command_queue().size() == 1);
+        const auto& cmd = u->command_queue().front();
+        REQUIRE(cmd.has_slot);
+        const osc::sim::Formation* formation = w.sim.formation_of(cmd);
+        REQUIRE(formation);
+        const auto& offset = formation->offsets.at(u->entity_id());
+        const auto z0 = static_cast<osc::f32>(std::lrint(12.0f + offset[1] - 2.5f));
+        CHECK(u->navigator().goal().x == static_cast<osc::f32>(std::lrint(60.0f - 2.5f)));
+        CHECK(u->navigator().goal().z == std::clamp(u == a ? 10.0f : 14.0f, z0, z0 + 5.0f));
     }
 }
 
