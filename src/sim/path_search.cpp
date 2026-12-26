@@ -960,6 +960,7 @@ void CrossArmyPathSpeculator::speculate(PathTables& tables, const OccupancyGrid&
     }
     terrain_stamp_ = tables.terrain().stamp();
     occupancy_stamp_ = grid.stamp();
+    dirty_epoch_ = tables.dirty_epoch();
 
     pool->parallel_for(active_indices_.size(), 1, [&](size_t lo, size_t hi) {
         for (size_t k = lo; k < hi; ++k) run_chain(tables, slots_[active_indices_[k]]);
@@ -991,7 +992,7 @@ bool CrossArmyPathSpeculator::still_holds(const Link& link, const PathQueue& que
                              queue.search_.nodes().size() == link.start_nodes)
                           : (queue.search_.traveler() == nullptr && queue.head_ == link.traveler);
     return in_place && budget == link.start_budget && tables.terrain().stamp() == terrain_stamp_ &&
-           grid.stamp() == occupancy_stamp_ &&
+           grid.stamp() == occupancy_stamp_ && tables.dirty_epoch() == dirty_epoch_ &&
            !(link.uses_blockers && blocker_bounds_mutated(link.blocker_bounds)) &&
            link.traveler->owner() == link.owner_id &&
            link.traveler->spec_fingerprint() == link.traveler_fp;

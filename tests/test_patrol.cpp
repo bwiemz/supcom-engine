@@ -32,6 +32,7 @@ extern "C" {
 #include <lua.h>
 }
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -2597,6 +2598,125 @@ TEST_CASE("S3 speculative parallel patrol and guard scans match forced-serial bi
         if (type == static_cast<int>(CommandType::Attack) && target) ++attacks;
     }
     CHECK(attacks >= 40);
+}
+
+TEST_CASE("A patrol or a guard looks from the target its weapon has at its turn, with the worker "
+          "pool and without it",
+          "[patrol][guard][pool]") {
+    struct PoolRestore {
+        ~PoolRestore() { osc::WorkerPool::instance().set_enabled(true); }
+    } restore;
+    osc::WorkerPool::instance().set_enabled(true);
+
+    // Of two enemies alike a weapon keeps the one it has, else takes the nearer.
+    const bool given = GENERATE(false, true);
+    INFO("a script " << (given ? "gives the weapon the far enemy" : "takes the far enemy away"));
+
+    struct Look {
+        osc::sim::Weapon* gun;
+        EntityId target;
+    };
+
+    const auto picks = [given](bool serial) {
+        LuaGuard g;
+        SimState sim(g.L, nullptr);
+        sim.set_force_serial_orders(serial);
+        std::vector<osc::u16> heights(257 * 257, 0);
+        osc::map::Heightmap hm(256, 256, 1.0f / 128.0f, std::move(heights));
+        sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
+        sim.build_pathfinding_grid();
+        sim.build_spatial_grid();
+        two_armies(sim);
+        const auto arm = [](Unit* u) {
+            auto w = std::make_unique<osc::sim::Weapon>();
+            w->weapon_index = 0;
+            w->max_range = 14.0f;
+            w->fire_clock = 100000;
+            w->target_check_period = 1;
+            w->target_priorities = {osc::sim::parse_category_list("ALLUNITS")};
+            u->add_weapon(std::move(w));
+            u->set_guard_scan_radius(14.0f);
+            return u->weapons()[0].get();
+        };
+
+        Unit* first = walker(sim, 240.0f, 240.0f);
+        osc::sim::Weapon* gun = arm(first);
+        osc::sim::UnitCommand attack;
+        attack.type = CommandType::Attack;
+        attack.target_id = still(sim, 1, 246.0f, 240.0f)->entity_id();
+        attack.command_id = 1000;
+        attack.serial = 1000;
+        first->push_command(attack, true);
+
+        std::vector<Unit*> units;
+        for (int i = 0; i < 40; ++i) {
+            const int row = i / 8;
+            const osc::f32 x = 16.0f + static_cast<osc::f32>(i % 8) * 28.0f;
+            const osc::f32 z = 16.0f + static_cast<osc::f32>(row) * 40.0f;
+            Unit* u = walker(sim, x, z);
+            u->set_max_speed(0.1f);
+            arm(u);
+            osc::sim::UnitCommand order = patrol(x + 12.0f, z, static_cast<osc::u32>(i + 1));
+            if (i % 2 == 1) {
+                order.type = CommandType::Guard;
+                order.target_pos = u->position();
+            }
+            u->push_command(order, true);
+            units.push_back(u);
+        }
+        sim.entity_registry().advance_coords();
+        tick_until([&] { sim.tick(); }, "every unit looks at its next tick", 20,
+                   [&] {
+                       return std::all_of(units.begin(), units.end(), [](const Unit* u) {
+                           const auto& head = u->command_queue().front();
+                           return head.begun && head.patrol_scan == 0;
+                       });
+                   });
+
+        std::vector<Look> looks;
+        std::vector<EntityId> far;
+        for (Unit* u : units) {
+            const auto& at = u->position();
+            still(sim, 1, at.x + 5.0f, at.z);
+            far.push_back(still(sim, 1, at.x + 10.0f, at.z)->entity_id());
+            osc::sim::Weapon* w = u->weapons()[0].get();
+            if (!given) {
+                w->set_target_entity(far.back());
+            }
+            looks.push_back({w, given ? far.back() : EntityId()});
+        }
+        lua_newtable(g.L);
+        lua_pushstring(g.L, "OnLostTarget");
+        lua_pushlightuserdata(g.L, &looks);
+        lua_pushcclosure(
+            g.L,
+            [](lua_State* L) -> int {
+                for (const Look& look :
+                     *static_cast<std::vector<Look>*>(lua_touserdata(L, lua_upvalueindex(1)))) {
+                    look.gun->set_target_entity(look.target);
+                }
+                return 0;
+            },
+            1);
+        lua_rawset(g.L, -3);
+        gun->lua_table_ref = luaL_ref(g.L, LUA_REGISTRYINDEX);
+        gun->script_class = true;
+        REQUIRE(gun->has_target());
+        first->clear_commands();
+        sim.tick();
+
+        std::vector<int> took_far;
+        for (size_t i = 0; i < units.size(); ++i) {
+            const auto& head = units[i]->command_queue().front();
+            REQUIRE(head.type == CommandType::Attack);
+            took_far.push_back(head.target_id == far[i] ? 1 : 0);
+        }
+        return took_far;
+    };
+
+    const std::vector<int> serial = picks(true);
+    CHECK(serial == std::vector<int>(40, given ? 1 : 0));
+    CHECK(picks(false) == serial);
 }
 
 TEST_CASE("A patrol repairs what is under nine tenths of its health when it looks, with the worker "

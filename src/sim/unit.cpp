@@ -1006,6 +1006,7 @@ void Unit::fire_adjacency_callbacks(SimState& sim, lua_State* L) {
 
 void Unit::begin_dying() {
     if (dying_) return;
+    run_waiting_manipulators();
     dying_ = true;
     needs_kill_cleanup_ = true;
     ++owner_weapon_epoch_;
@@ -1696,6 +1697,7 @@ bool Unit::needs_coord_advance() const {
 }
 
 void Unit::advance_coords() {
+    run_waiting_manipulators();
     Entity::advance_coords();
     // Moho's Unit::GetVelocity: off the air layer, a unit with a motor gives its motor's velocity.
     const Vector3& p = position();
@@ -1867,6 +1869,11 @@ void Unit::run_deferred_pure_manipulators(f32 dt) {
     if (!can_defer_pose_ || aims_in_pose()) {
         update_pose();
     }
+}
+
+void Unit::run_waiting_manipulators() const {
+    const_cast<Unit*>(this)->run_deferred_pure_manipulators(
+        static_cast<f32>(SimState::SECONDS_PER_TICK));
 }
 
 void Unit::note_arms() {
@@ -4384,6 +4391,7 @@ i32 Unit::transport_attach_bone() const {
 }
 
 void Unit::warp(const map::Terrain* terrain, const Vector3& at, lua_State* L) {
+    run_waiting_manipulators();
     Vector3 p = at;
     if (terrain) {
         const char* layer = starting_layer(footprint().caps, has_category("EXPERIMENTAL"), *terrain,
@@ -4621,7 +4629,7 @@ void Unit::attach_to_transport(Unit* transport, EntityRegistry& registry,
         return;
     }
 
-    transport_id_ = transport->entity_id();
+    set_transport_id(transport->entity_id());
     transport->add_cargo(entity_id());
     set_unit_state("Attached", true);
     abort_move();

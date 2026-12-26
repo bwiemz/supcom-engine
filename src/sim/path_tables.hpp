@@ -170,6 +170,7 @@ public:
     /// Cells `r` changed what stands on them: dirty every class's clusters
     /// over them (Moho's DirtyClusters).
     void dirty(const OccupancyRect& r);
+    u64 dirty_epoch() const { return dirty_epoch_; }
     /// Every class's map's dirty clusters and background cursor, for the
     /// sync checksum.
     void fingerprint(Fnv& f) const;
@@ -194,6 +195,7 @@ private:
     path::ClusterCache cache_;
     std::vector<std::unique_ptr<FootprintOccupation>> sources_;
     std::vector<std::unique_ptr<path::ClusterMap>> maps_;
+    u64 dirty_epoch_ = 0;
 };
 
 } // namespace osc::sim
