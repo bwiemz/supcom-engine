@@ -292,6 +292,8 @@ public:
         bool realistic_ordinance = false;
         /// Physics.InitialSpeed, spread by InitialSpeedRange with `rng`.
         f32 initial_speed = 0.0f;
+        /// Its blueprint has a Physics table (Moho's InitialSpeed is 1 without one).
+        bool has_physics = false;
         /// What a bomb's launch velocity gains across (x, z).
         Vector3 launch_jitter;
     };

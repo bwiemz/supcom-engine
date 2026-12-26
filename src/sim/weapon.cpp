@@ -1880,7 +1880,7 @@ Vector3 Weapon::aim_point(const Entity& target, const Unit& owner, const Vector3
 Vector3 Weapon::way(const Vector3& from, const Vector3& to, f32 speed) const {
     const Vector3 d{to.x - from.x, to.y - from.y, to.z - from.z};
     if (!lobs()) {
-        return unit_vector(d);
+        return normalized_moho(d);
     }
     const f32 flat = flat_distance(to, from);
     const std::optional<f32> pitch = firing_pitch(flat, d.y, speed);
@@ -1971,9 +1971,8 @@ Projectile* Weapon::launch(Unit& owner, const Vector3& spawn_pos, const Entity* 
         if (projectile_physics && projectile_physics->straight_down) {
             dir = {0.0f, -1.0f, 0.0f};
         } else if (use_firing_solution && has_direction(aiming_at)) {
-            dir = unit_vector(aiming_at);
+            dir = normalized_moho(aiming_at);
         } else if (ml > 0.001f) {
-            dir = {m.x / ml, m.y / ml, m.z / ml};
             along_muzzle = true;
         } else {
             Vector3 to = vel;
@@ -1989,21 +1988,16 @@ Projectile* Weapon::launch(Unit& owner, const Vector3& spawn_pos, const Entity* 
             }
         }
         launch = along_muzzle ? *muzzle : coords_orient_moho(dir);
-        if (!need_compute_bomb_drop) {
-            vel = dir;
-        }
     }
     if (firing_randomness > 0.0f) {
         constexpr f32 kDegToRad = kPi / 180.0f;
         const f32 pitch_jitter = registry.sim_random().gaussian() * firing_randomness * kDegToRad;
         const f32 heading_jitter = registry.sim_random().gaussian() * firing_randomness * kDegToRad;
-        launch = quat_multiply(launch, euler_to_quat(heading_jitter, pitch_jitter, 0.0f));
+        launch = quat_multiply_moho(launch, euler_to_quat(heading_jitter, pitch_jitter, 0.0f));
         if (counted_projectile) {
             facing = forward_moho(launch);
             vel = {facing.x * muzzle_velocity, facing.y * muzzle_velocity,
                    facing.z * muzzle_velocity};
-        } else if (!need_compute_bomb_drop) {
-            vel = forward_moho(launch);
         }
     }
 
@@ -2046,10 +2040,17 @@ Projectile* Weapon::launch(Unit& owner, const Vector3& spawn_pos, const Entity* 
     const Vector3 now = target ? point_on(*target) : aim;
     const Vector3 off{spawn_pos.x - now.x, spawn_pos.y - now.y, spawn_pos.z - now.z};
     const f32 away = std::sqrt((off.z * off.z + off.y * off.y) + off.x * off.x);
-    const f32 speed = muzzle_velocity != 0.0f ? muzzle_speed_at(away, &registry.sim_random())
-                                              : physics.initial_speed;
+    const f32 speed =
+        muzzle_velocity != 0.0f ? muzzle_speed_at(away, &registry.sim_random()) : 0.0f;
     if (!counted_projectile && !need_compute_bomb_drop) {
-        vel = {vel.x * speed, vel.y * speed, vel.z * speed};
+        const Vector3 ahead = forward_moho(launch);
+        const f32 initial =
+            physics.has_physics || muzzle_velocity == 0.0f ? physics.initial_speed : 1.0f;
+        vel = {ahead.x * initial, ahead.y * initial, ahead.z * initial};
+        if (muzzle_velocity != 0.0f) {
+            wm3_normalize(vel);
+            vel = {vel.x * speed, vel.y * speed, vel.z * speed};
+        }
         proj->velocity = vel;
     }
     proj->set_lifetime(physics.lifetime, registry.tick());
