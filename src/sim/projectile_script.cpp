@@ -1,6 +1,7 @@
 #include "sim/projectile_script.hpp"
 
 #include "core/test_status.hpp"
+#include "sim/entity_registry.hpp"
 #include "sim/lua_sim.hpp"
 #include "sim/projectile.hpp"
 #include "sim/script_class.hpp"
@@ -245,6 +246,18 @@ void create_projectile_object(lua_State* L, Projectile& proj, bool in_water, boo
         sim_of_registry->entity_registry().destroy(proj);
         lua_settop(L, push ? obj : top);
         return;
+    }
+    if (EntityRegistry* registry = proj.registry()) {
+        if (!proj.tell_layer_change(L, *registry, "None")) {
+            lua_settop(L, push ? obj : top);
+            return;
+        }
+        if (in_water && proj.destroy_on_water) {
+            proj.set_walk(Entity::Walk::Done);
+            registry->destroy(proj);
+            lua_settop(L, push ? obj : top);
+            return;
+        }
     }
 
     // OnCreate(inWater): damage data, trails, sounds, homing ground targets.
