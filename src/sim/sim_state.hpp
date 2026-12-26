@@ -780,6 +780,13 @@ public:
     /// without a formation. `under_way`: the unit is in it, whose units leave it their places.
     std::optional<Vector3> formation_place(const Unit& unit, const UnitCommand& cmd,
                                            bool under_way);
+    /// CFormationInstance::GetFormationPosition, the formation centred on (x, z)
+    std::optional<std::array<f32, 2>> formation_spot(const Unit& unit, const UnitCommand& cmd,
+                                                     f32 x, f32 z, bool under_way);
+    /// CFormationInstance::SetCoords
+    void centre_formation(const UnitCommand& cmd, f32 x, f32 z);
+    /// Moho's mFormationLeadRef (CAiFormationInstance::GetLeader)
+    EntityId formation_leader(const Unit& unit, const UnitCommand& cmd) const;
     /// A factory command (Moho's UNIT_IssueFactoryCommand): each unit that
     /// keeps rally orders takes it, clearing them first when `clear_existing`.
     void apply_factory_command(const std::vector<EntityId>& unit_ids, const UnitCommand& command,

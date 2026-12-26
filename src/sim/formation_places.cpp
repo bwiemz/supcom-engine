@@ -69,7 +69,7 @@ bool takes_formation(const UnitCommand& cmd) {
     case CommandType::Move:
     case CommandType::AggressiveMove: return true;
     case CommandType::Patrol: return cmd.form_move;
-    case CommandType::Attack: return cmd.form_attack;
+    case CommandType::Attack: return true;
     default: return false;
     }
 }
@@ -82,6 +82,7 @@ void SimState::lay_out(Formation& formation) {
     formation.offsets.clear();
     formation.places.clear();
     formation.taken.clear();
+    formation.groups.clear();
     formation.pace = 0;
     std::vector<FormationMember> members;
     for (const EntityId id : formation.units) {
@@ -115,6 +116,7 @@ void SimState::lay_out(Formation& formation) {
     for (const FormationSlot& slot : plan.slots) {
         formation.offsets[slot.unit_id] = {slot.x, slot.z};
     }
+    formation.groups = plan.groups;
     for (const EntityId id : plan.left_over) {
         std::erase(formation.units, id);
     }
@@ -170,13 +172,25 @@ std::optional<Vector3> SimState::formation_place(const Unit& unit, const UnitCom
     if (!formation_of(cmd)) {
         return std::nullopt;
     }
-    Formation& formation = formations_.at(cmd.command_id);
-    if (formation.x != cmd.target_pos.x || formation.z != cmd.target_pos.z) { // SetCoords
-        formation.x = cmd.target_pos.x;
-        formation.z = cmd.target_pos.z;
-        formation.places.clear();
-        formation.taken.clear();
+    const std::array<f32, 2> at =
+        *formation_spot(unit, cmd, cmd.target_pos.x, cmd.target_pos.z, under_way);
+    const OccupancyRect cell = footprint_rect(unit.footprint(), at[0], at[1]);
+    Vector3 place{static_cast<f32>(cell.x0 + cell.x1) * 0.5f, cmd.target_pos.y,
+                  static_cast<f32>(cell.z0 + cell.z1) * 0.5f};
+    if (terrain_) {
+        place.y = terrain_->get_surface_height(place.x, place.z);
     }
+    return place;
+}
+
+std::optional<std::array<f32, 2>> SimState::formation_spot(const Unit& unit, const UnitCommand& cmd,
+                                                           f32 x, f32 z, bool under_way) {
+    const auto it = formations_.find(cmd.command_id);
+    if (it == formations_.end()) {
+        return std::nullopt;
+    }
+    centre_formation(cmd, x, z);
+    Formation& formation = it->second;
     std::array<f32, 2> at{unit.position().x, unit.position().z};
     const EntityId id = unit.entity_id();
     if (const auto kept = formation.places.find(id); kept != formation.places.end()) {
@@ -187,13 +201,55 @@ std::optional<Vector3> SimState::formation_place(const Unit& unit, const UnitCom
             {formation.x + offset->second[0], formation.z + offset->second[1]}, under_way);
         formation.places[id] = at;
     }
-    const OccupancyRect cell = footprint_rect(unit.footprint(), at[0], at[1]);
-    Vector3 place{static_cast<f32>(cell.x0 + cell.x1) * 0.5f, cmd.target_pos.y,
-                  static_cast<f32>(cell.z0 + cell.z1) * 0.5f};
-    if (terrain_) {
-        place.y = terrain_->get_surface_height(place.x, place.z);
+    return at;
+}
+
+void SimState::centre_formation(const UnitCommand& cmd, f32 x, f32 z) {
+    const auto it = formations_.find(cmd.command_id);
+    if (it == formations_.end() || std::isnan(x) || std::isnan(z)) {
+        return;
     }
-    return place;
+    Formation& formation = it->second;
+    if (formation.x != x || formation.z != z) {
+        formation.x = x;
+        formation.z = z;
+        formation.places.clear();
+        formation.taken.clear();
+    }
+}
+
+EntityId SimState::formation_leader(const Unit& unit, const UnitCommand& cmd) const {
+    const auto it = formations_.find(cmd.command_id);
+    if (it == formations_.end()) {
+        return {};
+    }
+    const std::vector<FormationGroup>& groups = it->second.groups;
+    const auto own = std::find_if(groups.begin(), groups.end(), [&](const FormationGroup& g) {
+        return std::find(g.units.begin(), g.units.end(), unit.entity_id()) != g.units.end();
+    });
+    if (own == groups.end()) {
+        return {};
+    }
+    const FormationGroup* led = &*own;
+    if (own->air) {
+        for (const FormationGroup& g : groups) {
+            if (!g.air && !(own->x - own->extent_x > g.extent_x + g.x) &&
+                !(g.x - g.extent_x > own->extent_x + own->x) &&
+                !(own->z - own->extent_z > g.extent_z + g.z) &&
+                !(g.z - g.extent_z > own->extent_z + own->z)) {
+                led = &g;
+                break;
+            }
+        }
+    }
+    const std::vector<EntityId> live =
+        live_holders(entity_registry_.command_holders(cmd.command_id));
+    for (auto u = led->units.rbegin(); u != led->units.rend(); ++u) {
+        if (std::binary_search(live.begin(), live.end(), *u)) {
+            return *u;
+        }
+    }
+    return {};
 }
 
 /// CAiFormationInstance::FindSlotFor

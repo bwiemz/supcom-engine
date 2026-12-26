@@ -1129,13 +1129,7 @@ void Unit::settle_factory_move(UnitCommand& cmd, Vector3 dest, SimContext& ctx) 
 void Unit::take_formation_place(UnitCommand& cmd, SimContext& ctx, bool under_way) {
     const Formation* formation = ctx.sim->formation_of(cmd);
     if (cmd.type == CommandType::Attack) {
-        if (cmd.form_attack && formation) {
-            const auto slot = formation->offsets.find(entity_id());
-            cmd.has_slot = slot != formation->offsets.end();
-            if (cmd.has_slot) {
-                cmd.slot_offset = {slot->second[0], 0.0f, slot->second[1]};
-            }
-        }
+        cmd.has_slot = formation && formation->offsets.contains(entity_id());
         return;
     }
     const auto place = ctx.sim->formation_place(*this, cmd, under_way);
@@ -1280,6 +1274,22 @@ void Unit::walk_to_moved(UnitCommand& cmd, SimContext& ctx) {
 
 namespace {
 
+/// CAiAttackerImpl::GetDesiredTarget()->HasTarget()
+bool has_desired_target(const EntityRegistry& registry, EntityId id) {
+    const Entity* e = id ? registry.find(id) : nullptr;
+    if (!e || e->destroyed() || !e->is_unit()) {
+        return false;
+    }
+    const auto& queue = static_cast<const Unit*>(e)->command_queue();
+    if (queue.empty() || queue.front().type != CommandType::Attack || !queue.front().engaged) {
+        return false;
+    }
+    const EntityId target = queue.front().target_id;
+    const Entity* t = target ? registry.find(target) : nullptr;
+    return !target ||
+           (t && !t->destroyed() && !(t->is_unit() && static_cast<const Unit*>(t)->is_dying()));
+}
+
 /// An attack order its unit keeps with no weapon that can hit its target
 /// (CUnitAttackTargetTask::TaskTick's first test, which ends the task
 /// otherwise): a FormAttack's, whose task the dispatch makes with byte +0x8D
@@ -1289,7 +1299,7 @@ namespace {
 /// says otherwise; no retail or FAF blueprint does, so it is not read here.
 bool keeps_attack_without_weapon(const Unit& unit, const UnitCommand& cmd) {
     static const CategoryName kDirectFire{"DIRECTFIRE"};
-    return cmd.form_attack || unit.has_category(kDirectFire) ||
+    return (cmd.form_attack && !cmd.formation_dropped) || unit.has_category(kDirectFire) ||
            (unit.motion_type_enum() == MotionType::SurfacingSub &&
             unit.layer_enum() == UnitLayer::Sub);
 }
@@ -1301,7 +1311,9 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
     auto& registry = ctx.registry;
     // A structure or a TARGETCHASER keeps no slot in its formation (Moho's
     // attack task drops the formation as it starts for them).
-    if (cmd.has_slot && (!is_mobile() || has_category(kTargetChaser))) cmd.has_slot = false;
+    if (cmd.has_slot && (!is_mobile() || has_category(kTargetChaser) || !ctx.sim)) {
+        cmd.has_slot = false;
+    }
     // Attack: move toward target if out of weapon range, else stop
     if (!cmd.target_id) {
         return order_attack_ground(cmd, ctx);
@@ -1367,12 +1379,28 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
     if ((cmd.from_guard || cmd.from_patrol) && !cmd.leash_armed && !cmd.engaged) {
         range2 = reach2();
     }
+    static const CategoryName kMobile{"MOBILE"};
+    const bool mobile_target =
+        target->is_unit() && static_cast<const Unit*>(target)->has_category(kMobile);
+    const auto target_aim = [&] {
+        return target->is_unit() ? static_cast<const Unit*>(target)->target_point(cmd.target_point)
+                                 : target->position();
+    };
+    // CFormationInstance::GetAdjustedFormationPosition
+    const auto formation_cell = [&](const Vector3& aim) {
+        const std::array<f32, 2> at = ctx.sim->formation_spot(*this, cmd, aim.x, aim.z, false)
+                                          .value_or(std::array<f32, 2>{aim.x, aim.z});
+        const OccupancyRect cell = footprint_rect(footprint(), at[0], at[1]);
+        return Vector3{static_cast<f32>(cell.x0 + cell.x1) * 0.5f, aim.y,
+                       static_cast<f32>(cell.z0 + cell.z1) * 0.5f};
+    };
     if (dead) {
         if (cmd.engaged) {
             end_attack_run(*this);
             cmd.engaged = false;
         }
-        return go_to_place(target->position());
+        return go_to_place(cmd.has_slot && !mobile_target ? formation_cell(target_aim())
+                                                          : target->position());
     }
     // A guard's or patrol's fight goes only so far (Moho's acquire task,
     // CheckTargetGuardExempt): once the unit has come within reach of its
@@ -1441,6 +1469,118 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
         command_queue_.pop_front();
         return OrderStep::Next;
     }
+    // CUnitAttackTargetTask::SetWeaponGoal
+    const auto weapon_goal = [&](f32 x, f32 z, f32 y) {
+        const i32 side = static_cast<i32>(weapon->max_range);
+        const auto x0 = static_cast<i32>(std::lrint(x - static_cast<f32>(side) * 0.5f));
+        const auto z0 = static_cast<i32>(std::lrint(z - static_cast<f32>(side) * 0.5f));
+        const OccupancyRect square{x0, z0, x0 + side, z0 + side};
+        set_task_goal({std::clamp(position().x, static_cast<f32>(x0), static_cast<f32>(x0 + side)),
+                       y,
+                       std::clamp(position().z, static_cast<f32>(z0), static_cast<f32>(z0 + side))},
+                      ctx, &square);
+    };
+    // CUnitAttackTargetTask::Update's formation branch
+    const auto formation_look = [&] {
+        const Vector3 aim = target_aim();
+        cmd.goal_aim = aim;
+        if (mobile_target) {
+            ctx.sim->centre_formation(cmd, aim.x, aim.z);
+        } else {
+            formation_cell(aim);
+        }
+        const bool grounded = !cmd.approached && !can_fly();
+        cmd.approached = true;
+        if (!grounded) {
+            set_task_goal(aim, ctx);
+        } else if (!weapon) {
+            set_task_goal(formation_cell(aim), ctx);
+        } else {
+            const std::array<f32, 2> at = ctx.sim->formation_spot(*this, cmd, aim.x, aim.z, false)
+                                              .value_or(std::array<f32, 2>{aim.x, aim.z});
+            weapon_goal(at[0], at[1], aim.y);
+        }
+    };
+    // in the task's Waiting state, before Processing
+    const bool looked = cmd.has_slot && !cmd.approached;
+    if (looked) {
+        formation_look();
+    }
+    const auto close_in = [&](bool look_again) {
+        const Vector3 aim = target_aim();
+        // Moho's TaskTick, Processing: the goal stays while the navigator is busy, till a mobile
+        // target is more than 10 (an aircraft's, 2) off where it was when the goal was set
+        const auto stays = [&] {
+            const f32 ax = cmd.goal_aim.x - aim.x;
+            const f32 ay = cmd.goal_aim.y - aim.y;
+            const f32 az = cmd.goal_aim.z - aim.z;
+            const f32 apart = can_fly() ? 2.0f : 10.0f;
+            const bool moved = mobile_target && std::sqrt(az * az + ay * ay + ax * ax) > apart;
+            return !moved ||
+                   (ctx.sim && ctx.sim->footprint_fits_at(footprint(), aim.x, aim.z) == 0);
+        };
+        if (cmd.has_slot) {
+            if (looked) {
+                nav_update();
+            } else if (!look_again && navigator_.busy() && stays()) {
+                approach_update(ctx);
+            } else if (!look_again && navigator_.busy()) {
+                set_task_goal(formation_cell(aim), ctx); // RefreshNavigationGoal
+                cmd.goal_aim = aim;
+                nav_update();
+            } else {
+                formation_look();
+                nav_update();
+            }
+            return;
+        }
+        const Vector3 goal = target->position();
+        if (can_fly()) {
+            if (!navigator_.is_moving() || navigator_.goal().x != goal.x ||
+                navigator_.goal().z != goal.z) {
+                set_path_goal(goal, ctx, mobile_target);
+            }
+            nav_update();
+            return;
+        }
+        if (cmd.approached && !look_again && navigator_.busy() && stays()) {
+            approach_update(ctx);
+            return;
+        }
+        cmd.goal_aim = aim;
+        // Moho's Update: the task's first look sends its unit to its target weapon's square about
+        // the target (SetWeaponGoal, while mIsGrounded)
+        if (!cmd.approached && weapon) {
+            cmd.approached = true;
+            weapon_goal(aim.x, aim.z, goal.y);
+            nav_update();
+            return;
+        }
+        cmd.approached = true;
+        if (!navigator_.is_moving() || navigator_.goal().x != goal.x ||
+            navigator_.goal().z != goal.z) {
+            set_path_goal(goal, ctx, mobile_target);
+        }
+        nav_update();
+    };
+    // TaskTick's Processing while mIgnoreFormationUpdates
+    if (cmd.form_attack && cmd.has_slot) {
+        const EntityId leader = ctx.sim->formation_leader(*this, cmd);
+        if (leader != entity_id()) {
+            if (!has_desired_target(registry, leader)) {
+                if (looked) {
+                    nav_update();
+                } else {
+                    approach_update(ctx);
+                }
+                return OrderStep::Hold;
+            }
+            cmd.has_slot = false;
+            cmd.formation_dropped = true;
+            close_in(true);
+            return OrderStep::Hold;
+        }
+    }
     // Moho's CAiAttackerImpl::IsTooClose: no weapon that can hit the target has a solution for
     // it, and one has it inside its minimum range
     const auto too_close = [&] {
@@ -1492,6 +1632,8 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
     if (air_combat_rules().winged && layer_enum() == UnitLayer::Air && ctx.sim) {
         const f32 engage_distance = air_combat_rules().engage_distance;
         if (!cmd.engaged && (in_reach || dist2 < engage_distance * engage_distance)) {
+            cmd.has_slot = false;
+            cmd.formation_dropped = true;
             ask_attacker();
             if (!engage(cmd, ctx.L)) {
                 return order_step_ended() ? OrderStep::Gone : OrderStep::Hold;
@@ -1509,6 +1651,8 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
     if (circles(*this) && ctx.sim) {
         const f32 engage_distance = air_combat_rules().engage_distance;
         if (!cmd.engaged && (in_reach || dist2 < engage_distance * engage_distance)) {
+            cmd.has_slot = false;
+            cmd.formation_dropped = true;
             ask_attacker();
             if (!engage(cmd, ctx.L)) {
                 return order_step_ended() ? OrderStep::Gone : OrderStep::Hold;
@@ -1531,65 +1675,6 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
             return OrderStep::Hold;
         }
     }
-    // Move toward target: a FormAttack's unit toward its slot about it,
-    // the formation centred on the target wherever it goes (Moho's
-    // attack task, Update: SetCoords, GetAdjustedFormationPosition)
-    const auto target_aim = [&] {
-        return target->is_unit() ? static_cast<const Unit*>(target)->target_point(cmd.target_point)
-                                 : target->position();
-    };
-    const auto close_in = [&](bool look_again) {
-        Vector3 goal = target->position();
-        if (cmd.has_slot) {
-            goal.x += cmd.slot_offset.x;
-            goal.z += cmd.slot_offset.z;
-        }
-        static const CategoryName kMobile{"MOBILE"};
-        const bool mobile =
-            target->is_unit() && static_cast<const Unit*>(target)->has_category(kMobile);
-        if (can_fly()) {
-            if (!navigator_.is_moving() || navigator_.goal().x != goal.x ||
-                navigator_.goal().z != goal.z) {
-                set_path_goal(goal, ctx, mobile && !cmd.has_slot);
-            }
-            nav_update();
-            return;
-        }
-        // Moho's TaskTick, Processing: on the ground the goal stays while the navigator is busy,
-        // till a mobile target is more than 10 off where it was when the goal was set
-        const Vector3 aim = target_aim();
-        if (cmd.approached && !look_again && navigator_.busy()) {
-            const f32 ax = cmd.goal_aim.x - aim.x;
-            const f32 ay = cmd.goal_aim.y - aim.y;
-            const f32 az = cmd.goal_aim.z - aim.z;
-            const bool moved = mobile && std::sqrt(az * az + ay * ay + ax * ax) > 10.0f;
-            if (!moved || (ctx.sim && ctx.sim->footprint_fits_at(footprint(), aim.x, aim.z) == 0)) {
-                approach_update(ctx);
-                return;
-            }
-        }
-        cmd.goal_aim = aim;
-        // Moho's Update: the task's first look sends its unit to its target weapon's square about
-        // the target (SetWeaponGoal, while mIsGrounded)
-        if (!cmd.approached && weapon && !cmd.has_slot) {
-            cmd.approached = true;
-            const i32 side = static_cast<i32>(weapon->max_range);
-            const auto x0 = static_cast<i32>(std::lrint(aim.x - static_cast<f32>(side) * 0.5f));
-            const auto z0 = static_cast<i32>(std::lrint(aim.z - static_cast<f32>(side) * 0.5f));
-            const OccupancyRect square{x0, z0, x0 + side, z0 + side};
-            goal.x = std::clamp(position().x, static_cast<f32>(x0), static_cast<f32>(x0 + side));
-            goal.z = std::clamp(position().z, static_cast<f32>(z0), static_cast<f32>(z0 + side));
-            set_task_goal(goal, ctx, &square);
-            nav_update();
-            return;
-        }
-        cmd.approached = true;
-        if (!navigator_.is_moving() || navigator_.goal().x != goal.x ||
-            navigator_.goal().z != goal.z) {
-            set_path_goal(goal, ctx, mobile && !cmd.has_slot);
-        }
-        nav_update();
-    };
     if (!in_reach && is_mobile()) {
         cmd.facing_clock = 0;
         if (too_close()) {
@@ -1602,6 +1687,7 @@ OrderStep Unit::order_attack(UnitCommand& cmd, SimContext& ctx) {
         // In reach, the formation is dropped: from now on the unit attacks
         // as a plain attack does (TaskTick's Processing: mFormation = null).
         cmd.has_slot = false;
+        cmd.formation_dropped = cmd.formation_dropped || is_mobile();
         cmd.approached = true;
         // ...and its attacker is handed the target (UpdateAttacker's
         // SetDesiredTarget)
@@ -1710,6 +1796,8 @@ OrderStep Unit::order_attack_ground(UnitCommand& cmd, SimContext& ctx) {
         auto finished = std::move(cmd); // cmd is the element pop_front destroys
         finished.begun = false;
         finished.engaged = false;
+        finished.approached = false;
+        finished.formation_dropped = false;
         command_queue_.pop_front();
         command_queue_.push_back(std::move(finished));
         return OrderStep::Hold; // the next order starts next tick
@@ -1718,6 +1806,44 @@ OrderStep Unit::order_attack_ground(UnitCommand& cmd, SimContext& ctx) {
     const f32 dx = at.x - position().x;
     const f32 dz = at.z - position().z;
     const f32 dist2 = dx * dx + dz * dz;
+    // CUnitAttackTargetTask::Update's formation branch, in the task's Waiting state
+    const bool looked = cmd.has_slot && !cmd.approached && ctx.sim;
+    if (looked) {
+        cmd.approached = true;
+        const std::array<f32, 2> spot = ctx.sim->formation_spot(*this, cmd, at.x, at.z, false)
+                                            .value_or(std::array<f32, 2>{at.x, at.z});
+        const i32 side = weapon ? static_cast<i32>(weapon->max_range) : 0;
+        const auto x0 = static_cast<i32>(std::lrint(spot[0] - static_cast<f32>(side) * 0.5f));
+        const auto z0 = static_cast<i32>(std::lrint(spot[1] - static_cast<f32>(side) * 0.5f));
+        const OccupancyRect square{x0, z0, x0 + side, z0 + side};
+        const OccupancyRect cell = footprint_rect(footprint(), spot[0], spot[1]);
+        if (can_fly()) {
+            set_task_goal(at, ctx);
+        } else if (weapon) {
+            set_task_goal(
+                {std::clamp(position().x, static_cast<f32>(x0), static_cast<f32>(x0 + side)), at.y,
+                 std::clamp(position().z, static_cast<f32>(z0), static_cast<f32>(z0 + side))},
+                ctx, &square);
+        } else {
+            set_task_goal({static_cast<f32>(cell.x0 + cell.x1) * 0.5f, at.y,
+                           static_cast<f32>(cell.z0 + cell.z1) * 0.5f},
+                          ctx);
+        }
+    }
+    if (cmd.form_attack && cmd.has_slot && ctx.sim) {
+        const EntityId leader = ctx.sim->formation_leader(*this, cmd);
+        if (leader != entity_id()) {
+            if (!has_desired_target(ctx.registry, leader)) {
+                nav_update();
+                return OrderStep::Hold;
+            }
+            cmd.has_slot = false;
+            cmd.formation_dropped = true;
+            set_task_goal(at, ctx);
+            nav_update();
+            return OrderStep::Hold;
+        }
+    }
     // A winged aircraft flies at the point and, within its weapon's reach or
     // its EngageDistance, makes its runs over it. With no weapon that can
     // hit it, the order ends there (the attacker can't attack it).
@@ -1779,7 +1905,8 @@ OrderStep Unit::order_attack_ground(UnitCommand& cmd, SimContext& ctx) {
         if (taken && !engage(cmd, ctx.L)) {
             return order_step_ended() ? OrderStep::Gone : OrderStep::Hold;
         }
-        cmd.has_slot = false; // the formation dropped, as on a unit
+        cmd.has_slot = false;
+        cmd.formation_dropped = true;
         if (!can_fly()) {
             if (attack_completes(cmd, taken, ctx) && attack_angle_ > 0.0f) {
                 face_attacked(cmd, at);
@@ -1792,27 +1919,28 @@ OrderStep Unit::order_attack_ground(UnitCommand& cmd, SimContext& ctx) {
     // inside its weapon's minimum range it backs off GuardScanRadius from
     // the point (the task's Starting state). With no weapon that can hit
     // the point it goes there and stays.
-    // A FormAttack's unit heads for its slot about the point.
     Vector3 goal = at;
-    if (cmd.has_slot) {
-        goal.x += cmd.slot_offset.x;
-        goal.z += cmd.slot_offset.z;
-    }
     const bool backs_off = weapon && dist2 < weapon->min_range * weapon->min_range && dist2 > 0;
     if (backs_off) {
         const f32 dist = std::sqrt(dist2);
         goal = {at.x - dx / dist * guard_scan_radius_, at.y, at.z - dz / dist * guard_scan_radius_};
     }
+    if (cmd.has_slot && !backs_off && ctx.sim) {
+        const f32 gx = at.x - position().x;
+        const f32 gz = at.z - position().z;
+        if (!looked && !navigator_.busy() && (weapon || gx * gx + gz * gz > 1.0f)) {
+            set_task_goal(at, ctx);
+        }
+        nav_update();
+        return OrderStep::Hold;
+    }
     // A unit on the ground with a weapon for the point is given the square of
     // side its weapon's MaxRadius about the point (Moho's SetWeaponGoal, set
     // as the task starts): it makes for the square's nearest part and stops
     // once in range, so a group keeps its breadth. In retail FA six Strikers
-    // attacking one point stopped 11 apart, having driven straight on. (Moho
-    // centres a formation's square on each unit's slot; a FormAttack's unit
-    // makes for its slot here until that is probed, since a square about a
-    // slot can stop it short of the point's range.) An aircraft is given the
-    // point.
-    if (weapon && !backs_off && !can_fly() && !cmd.has_slot) {
+    // attacking one point stopped 11 apart, having driven straight on. An
+    // aircraft is given the point.
+    if (weapon && !backs_off && !can_fly()) {
         const i32 side = static_cast<i32>(weapon->max_range);
         const f32 x0 = static_cast<f32>(std::lrint(goal.x - static_cast<f32>(side) * 0.5f));
         const f32 z0 = static_cast<f32>(std::lrint(goal.z - static_cast<f32>(side) * 0.5f));

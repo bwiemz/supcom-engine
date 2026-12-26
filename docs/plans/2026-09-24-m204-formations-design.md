@@ -93,7 +93,7 @@ These findings come from reading retail's `formations.lua` and AI scripts, FAF's
 
 - **Row staggering:** rows start in `moveDelay` order.
 - **Formation on the move:** the group holds its shape along the path, turning at corners, and regroups after obstacles.
-- **Attack and patrol in formation:** `IssueFormAttack` and `IssueFormPatrol`. *Done: the attack in #605, the patrol (2026-12-21) with a platoon's.*
+- **Attack and patrol in formation:** `IssueFormAttack` and `IssueFormPatrol`. *Done: the attack in #605, the patrol (2026-12-21) with a platoon's; a plain attack given a formation, and the attack's squares about the units' slots, as Moho's attack task (2026-12-27).*
 - **Player formation moves** once the world view has right-click drag (M217).
 
 ## Risks

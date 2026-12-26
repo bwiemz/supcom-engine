@@ -27,7 +27,7 @@ namespace {
 
 constexpr char kMagic[8] = {'O', 'S', 'C', 'S', 'I', 'M', '0', '1'};
 constexpr u32 kVersion =
-    168; // 2: entities' wanted loops (M216b);
+    171; // 2: entities' wanted loops (M216b);
          // 162: Waitable multi-waiter list, Platoon per-squad target priorities;
          // 3: emitter overrides (M214d);
          // 4: jammers' fake blips (M215e); 5: intel handles (M215g);
@@ -217,6 +217,7 @@ constexpr u32 kVersion =
          // 166: the blip an order names
          // 167: the fallen structures a support commander is to rebuild
          // 168: units' last told speed and waiting pose, the bounded props' heap order
+         // 171: a formation's groups and leaders, an attack's slot in it
 
 
 // Past any game's ids (entities_ is indexed by id: a late game's runs to a
@@ -269,6 +270,15 @@ void save_formation(StateWriter& w, const Formation& f) {
         w.i32v(t.size);
     }
     w.f32v(f.pace);
+    w.size(f.groups.size());
+    for (const FormationGroup& g : f.groups) {
+        w.b(g.air);
+        w.ids(g.units);
+        w.f32v(g.x);
+        w.f32v(g.z);
+        w.f32v(g.extent_x);
+        w.f32v(g.extent_z);
+    }
 }
 
 Formation load_formation(StateReader& r) {
@@ -292,6 +302,15 @@ Formation load_formation(StateReader& r) {
         t.size = r.i32v();
     }
     f.pace = r.f32v();
+    f.groups.resize(r.size(21));
+    for (FormationGroup& g : f.groups) {
+        g.air = r.b();
+        g.units = r.ids();
+        g.x = r.f32v();
+        g.z = r.f32v();
+        g.extent_x = r.f32v();
+        g.extent_z = r.f32v();
+    }
     return f;
 }
 
