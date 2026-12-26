@@ -4,6 +4,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include "blueprints/blueprint_store.hpp"
 #include "core/game_state.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
@@ -388,6 +389,39 @@ TEST_CASE("A restored game's history records the pathing it plays with", "[saveg
     REQUIRE(Replay::deserialize(s.recorded_replay().serialize(), again));
     CHECK(again.version == Replay::kVersion);
     CHECK(again.setup.moho_pathing);
+}
+
+TEST_CASE("A snapshot after another game loads in a fresh process", "[savegame]") {
+    const auto register_unit = [](lua_State* L, osc::blueprints::BlueprintStore& store,
+                                  const std::string& id) {
+        const std::string chunk = "return { BlueprintId = '" + id + "' }";
+        REQUIRE(luaL_loadbuffer(L, chunk.data(), chunk.size(), "bp") == 0);
+        REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+        store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+        lua_pop(L, 1);
+    };
+
+    LuaGuard last;
+    LuaGuard ga;
+    osc::blueprints::BlueprintStore played{last.L};
+    register_unit(last.L, played, "modunit");
+    played.rebind(ga.L);
+    register_unit(ga.L, played, "tank");
+    SimState a(ga.L, &played);
+    setup(a);
+    a.tick();
+    std::vector<osc::u8> snap;
+    REQUIRE(osc::sim::save_snapshot(a, snap).empty());
+
+    LuaGuard gb;
+    osc::blueprints::BlueprintStore fresh{gb.L};
+    register_unit(gb.L, fresh, "tank");
+    SimState b(gb.L, &fresh);
+    setup(b);
+    const std::string err = osc::sim::load_snapshot(b, snap);
+    INFO(err);
+    CHECK(err.empty());
+    CHECK(b.tick_count() == 1);
 }
 
 TEST_CASE("A damaged snapshot is refused before anything loads", "[savegame]") {

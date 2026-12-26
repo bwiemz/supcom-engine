@@ -1,6 +1,13 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "blueprints/blueprint_store.hpp"
+#include "lua/lua_state.hpp"
+#include "lua/moho_bindings.hpp"
+#include "lua/sim_bindings.hpp"
+#include "sim/sim_state.hpp"
+
+#include <spdlog/sinks/ostream_sink.h>
+#include <spdlog/spdlog.h>
 
 extern "C" {
 #include <lauxlib.h>
@@ -8,6 +15,8 @@ extern "C" {
 #include <lualib.h>
 }
 
+#include <memory>
+#include <sstream>
 #include <string>
 
 using osc::blueprints::BlueprintStore;
@@ -140,4 +149,66 @@ TEST_CASE("find_effect finds an effect blueprint as Moho's STR_InitFilename name
           nullptr);
     CHECK(b.store.find_effect("xea3204", BlueprintType::Emitter) == nullptr);
     CHECK(b.store.find_effect("", BlueprintType::Emitter) == nullptr);
+}
+
+namespace {
+
+void register_unit(osc::lua::LuaState& state, BlueprintStore& store, const std::string& id) {
+    lua_State* L = state.raw();
+    REQUIRE(state
+                .do_string("return {BlueprintId = '" + id +
+                           "', Categories = {'LAND'}, Defense = {MaxHealth = 100},"
+                           " Footprint = {SizeX = 1, SizeZ = 1},"
+                           " Physics = {MotionType = 'RULEUMT_Land', MaxSpeed = 1}}")
+                .ok());
+    store.register_blueprint(L, BlueprintType::Unit, lua_gettop(L));
+    lua_pop(L, 1);
+}
+
+} // namespace
+
+TEST_CASE("A rebind leaves none of the last game's blueprints", "[blueprints]") {
+    osc::lua::LuaState last;
+    osc::lua::LuaState next;
+    BlueprintStore store{last.raw()};
+    register_unit(last, store, "tank");
+    register_unit(last, store, "modunit");
+
+    const osc::u64 before = store.mutation_epoch();
+    store.rebind(next.raw());
+    CHECK(store.mutation_epoch() > before);
+    register_unit(next, store, "tank");
+
+    CHECK(store.find("tank") != nullptr);
+    CHECK(store.find("modunit") == nullptr);
+    CHECK(store.total_count() == 1);
+    CHECK(store.get_all(BlueprintType::Unit).size() == 1);
+}
+
+TEST_CASE("CreateUnit makes nothing of a unit only the last game had", "[blueprints]") {
+    osc::lua::LuaState last;
+    osc::lua::LuaState state;
+    BlueprintStore store{last.raw()};
+    register_unit(last, store, "modunit");
+    store.rebind(state.raw());
+    register_unit(state, store, "tank");
+    store.expose_to_lua(state.raw());
+
+    osc::sim::SimState sim{state.raw(), &store};
+    osc::lua::register_moho_bindings(state, sim);
+    osc::lua::register_sim_bindings(state, sim);
+    sim.add_army("ARMY_1", "ARMY_1");
+
+    std::ostringstream log;
+    const auto previous = spdlog::default_logger();
+    spdlog::set_default_logger(std::make_shared<spdlog::logger>(
+        "capture", std::make_shared<spdlog::sinks::ostream_sink_st>(log)));
+    const auto made = state.do_string("made = CreateUnit('modunit', 1, 0, 0, 0, 0, 0, 0, 1)");
+    spdlog::set_default_logger(previous);
+
+    INFO((made.ok() ? std::string() : made.error().message));
+    CHECK(made.ok());
+    CHECK(log.str().find("CreateUnit: unknown unit blueprint 'modunit'") != std::string::npos);
+    CHECK(state.do_string("assert(rawget(_G, 'made') == nil)").ok());
+    CHECK(sim.entity_registry().count() == 0);
 }
