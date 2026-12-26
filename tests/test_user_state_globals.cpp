@@ -240,8 +240,7 @@ TEST_CASE("GetSpecialFolder answers a special file type's folder", "[specialfile
               .empty());
     // Moho's fourth type: its folder is made as it is asked for.
     CHECK_FALSE(fs::exists(dir.path / "screenshots"));
-    CHECK(
-        run(lua, "assert(GetSpecialFolder('Screenshot') == '" + root + "/screenshots/')").empty());
+    CHECK(run(lua, "assert(GetSpecialFolder(2) == '" + root + "/screenshots/')").empty());
     CHECK(fs::is_directory(dir.path / "screenshots"));
 
     CHECK(run(lua, "GetSpecialFolder('Movie')").find("Invalid special file type Movie") !=
@@ -268,10 +267,47 @@ TEST_CASE("GetSpecialFolder takes a type's number, and SFT_ only in that case", 
                        "assert(GetSpecialFolder(3) == '" +
                        root + "/savegames/')\n")
               .empty());
-    for (const char* type : {"sft_Replay", "Sft_Replay", "4", "-1", "1.5", "SFT_1"}) {
+    for (const char* type : {"sft_Replay", "Sft_Replay", "4", "-1", "1.5"}) {
         CHECK(run(lua, std::string("GetSpecialFolder('") + type + "')")
                   .find(std::string("Invalid special file type ") + type) != std::string::npos);
     }
+}
+
+TEST_CASE("GetSpecialFolder reads its type as Moho's enum parse does", "[specialfiles]") {
+    TempDir dir;
+    osc::lua::SpecialFiles files(dir.path);
+    osc::lua::LuaState lua;
+    osc::lua::register_special_file_bindings(lua, &files);
+    const std::string root = dir.path.generic_string();
+    const std::pair<const char*, const char*> folders[] = {
+        {"replay", "replays"},
+        {"REPLAY", "replays"},
+        {"SFT_replay", "replays"},
+        {"Replay|SaveGame", "replays"},
+        {"SFT_Replay|SFT_SaveGame", "replays"},
+        {"Replay|2", "savegames"},
+        {"1|2", "savegames"},
+        {"SFT_1", "replays"},
+        {"01", "replays"},
+        {"0x1", "replays"},
+    };
+    for (const auto& [type, folder] : folders) {
+        INFO(type);
+        CHECK(run(lua, std::string("assert(GetSpecialFolder('") + type + "') == '" + root + "/" +
+                           folder + "/')")
+                  .empty());
+    }
+    for (const char* type :
+         {"Screenshot", "SFT_Screenshot", "screenshot", "sft_replay", "Replay|", "|Replay",
+          "Replay\\\\SaveGame", "\\\\Replay", "Replay/", "", " 1", "1 ", "+1"}) {
+        INFO(type);
+        CHECK(run(lua, std::string("GetSpecialFolder('") + type + "')")
+                  .find("Invalid special file type") != std::string::npos);
+    }
+    CHECK(run(lua, "GetSpecialFolder('Replay|4')").find("Invalid special file type 5") !=
+          std::string::npos);
+    CHECK(run(lua, "GetSpecialFolder('7')").find("Invalid special file type 7") !=
+          std::string::npos);
 }
 
 TEST_CASE("The movie volume is kept as Moho's movie manager keeps it", "[ui][movie]") {
