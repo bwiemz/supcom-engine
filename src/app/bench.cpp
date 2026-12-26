@@ -246,7 +246,12 @@ bool BenchRecorder::write(const sim::SimState& sim) const {
           {"moho_random", sim.moho_random()},
           {"random_words", sim.random().words_drawn()},
           {"path_searches", searches},
-          {"path_expansions", expansions}}},
+          {"path_expansions", expansions},
+          {"path_speculated", sim.path_speculator().speculated()},
+          {"path_speculation_hits", sim.path_speculator().hits()},
+          {"path_speculation_misses", sim.path_speculator().misses()},
+          {"steer_prepass_hits", sim.steer_prepass_counts().hits},
+          {"steer_prepass_misses", sim.steer_prepass_counts().misses}}},
         {"peak_memory_mb", static_cast<double>(platform::peak_memory_bytes()) / (1024.0 * 1024.0)},
     };
     nlohmann::json full = report;

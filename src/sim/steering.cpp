@@ -1220,6 +1220,12 @@ std::vector<Entity*> units_meeting_sphere(SimState& sim, const Vector3& c, f32 r
 
 namespace {
 
+f32 neighbour_radius(const Unit& owner, f32 nodes) {
+    const f32 top = owner.max_speed();
+    const f32 a = owner.drive().max_accel;
+    return nodes * top * kTick + (a > 0 ? top * top / (a * 2.0f) : 0.0f) + larger_size(owner);
+}
+
 /// Moho's CheckCollisions on the units' splines: the units near `owner` it would
 /// meet, predicted for whichever of the two yields (CollectCollisionCandidates: the
 /// ones it steers round first, then those of its army that yield to it).
@@ -1230,11 +1236,8 @@ void check_moho(SimState& sim, Unit& owner, PreSteerSlot* pre = nullptr,
     if (owner.layer() == "Sub") return;
     const i32 now = static_cast<i32>(sim.tick_count());
     const SplineView owner_path = spline_view(owner);
-    const f32 top = owner.max_speed();
-    const f32 a = owner.drive().max_accel;
     const f32 nodes = nav.has_spline() ? static_cast<f32>(nav.spline().nodes().size()) : 0.0f;
-    const f32 radius =
-        nodes * top * kTick + (a > 0 ? top * top / (a * 2.0f) : 0.0f) + larger_size(owner);
+    const f32 radius = neighbour_radius(owner, nodes);
     const OwnerIgnoreCtx owner_ctx = OwnerIgnoreCtx::make(owner);
     const Vector3 owner_at0 = owner_path.empty() ? owner.position() : owner_path.at(0);
     const auto first_pos_of = [](const Unit& u) -> Vector3 {
@@ -1254,6 +1257,9 @@ void check_moho(SimState& sim, Unit& owner, PreSteerSlot* pre = nullptr,
         } else if (pre->has_stop_cands && pre->stop_radius == radius) {
             pre_cands = &pre->stop_cands;
         }
+    }
+    if (grid && pre) {
+        sim.note_steer_prepass(pre_cands != nullptr);
     }
     if (use_primary_pre && pre->has_narrow && pre->narrow_ready &&
         pre->narrow_owner_has_spline == nav.has_spline() &&
@@ -2225,11 +2231,8 @@ void steer_units(SimState& sim, std::span<Unit* const> units) {
                             nodes_n = s.spline.nodes().size();
                         }
                         if (owner.layer() == "Sub") continue;
-                        const f32 top = owner.max_speed();
-                        const f32 a = owner.drive().max_accel;
-                        const f32 base_r =
-                            (a > 0 ? top * top / (a * 2.0f) : 0.0f) + larger_size(owner);
-                        const f32 radius = static_cast<f32>(nodes_n) * top * kTick + base_r;
+                        const f32 base_r = neighbour_radius(owner, 0.0f);
+                        const f32 radius = neighbour_radius(owner, static_cast<f32>(nodes_n));
                         s.radius = radius;
                         const OwnerIgnoreCtx owner_ctx = OwnerIgnoreCtx::make(owner);
                         const OwnerRankCtx owner_rank = OwnerRankCtx::make(owner);

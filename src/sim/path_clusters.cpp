@@ -8,6 +8,9 @@
 #include <cmath>
 #include <functional>
 #include <limits>
+#include <optional>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace osc::sim::path {
 
@@ -127,6 +130,26 @@ private:
     static constexpr i32 kHead = kCells;
     std::array<u8, kCells + 1> prev_{};
     std::array<u8, kCells + 1> next_{};
+};
+
+struct WindowKeyHash {
+    size_t operator()(const OccupationWindow& w) const noexcept {
+        size_t h = 0;
+        for (const u16 row : w.rows) {
+            h = h * 1000003U ^ row;
+        }
+        return h;
+    }
+};
+struct RawChildrenHash {
+    size_t operator()(const std::array<const Cluster*, 16>& raw) const noexcept {
+        size_t h = 0;
+        for (const Cluster* c : raw) {
+            const auto v = reinterpret_cast<uintptr_t>(c);
+            h = h * 1000003U ^ static_cast<size_t>(v ^ (v >> 3));
+        }
+        return h;
+    }
 };
 
 } // namespace
@@ -527,23 +550,85 @@ bool ClusterMap::work_on_cluster(i32 cx, i32 cz, u32 level, i32& budget) {
     return true;
 }
 
-void ClusterMap::rebuild_clean() {
+void ClusterMap::rebuild_clean(WorkerPool* pool) {
+    const bool shared = pool && pool->workers() > 0;
     for (u32 level = 1; level <= kClusterLevels; ++level) {
+        std::vector<std::pair<i32, i32>> clean;
         for (i32 cz = 0; cz < clusters_z(level); ++cz) {
             for (i32 cx = 0; cx < clusters_x(level); ++cx) {
-                if (dirty_[level].test(cx, cz)) continue;
-                if (level == 1) {
-                    levels_[1][index(1, cx, cz)] = cache_.fetch(
-                        source_.window(cx << kClusterShift[1], cz << kClusterShift[1]));
-                    continue;
+                if (!dirty_[level].test(cx, cz)) {
+                    clean.emplace_back(cx, cz);
                 }
-                std::array<ClusterRef, 16> children;
-                for (i32 z = 0; z < 4; ++z)
-                    for (i32 x = 0; x < 4; ++x)
-                        children[grid_index(x, z, 4)] =
-                            levels_[level - 1][index(level - 1, cx * 4 + x, cz * 4 + z)];
-                levels_[level][index(level, cx, cz)] = cache_.fetch(children, level - 1);
             }
+        }
+        std::vector<std::optional<Cluster>> built(clean.size());
+        std::vector<size_t> missing;
+        const auto build_missing = [&](const auto& build) {
+            if (!shared) {
+                return;
+            }
+            pool->parallel_for(missing.size(), 1, [&](size_t begin, size_t end) {
+                for (size_t k = begin; k < end; ++k) {
+                    built[missing[k]] = build(missing[k]);
+                }
+            });
+        };
+        if (level == 1) {
+            std::vector<OccupationWindow> windows(clean.size());
+            const auto look = [&](size_t begin, size_t end) {
+                for (size_t i = begin; i < end; ++i) {
+                    windows[i] = source_.window(clean[i].first << kClusterShift[1],
+                                                clean[i].second << kClusterShift[1]);
+                }
+            };
+            if (shared && source_.thread_safe()) {
+                pool->parallel_for(clean.size(), 16, look);
+            } else {
+                look(0, clean.size());
+            }
+            std::unordered_set<OccupationWindow, WindowKeyHash> seen;
+            for (size_t i = 0; i < clean.size(); ++i) {
+                if (!cache_.find_live(windows[i]) && seen.insert(windows[i]).second) {
+                    missing.push_back(i);
+                }
+            }
+            build_missing([&](size_t i) { return build_cluster(windows[i]); });
+            for (size_t i = 0; i < clean.size(); ++i) {
+                levels_[1][index(1, clean[i].first, clean[i].second)] =
+                    cache_.commit_or_fetch(windows[i], built[i] ? &*built[i] : nullptr);
+            }
+            continue;
+        }
+        const auto children_of = [&](size_t i) {
+            std::array<ClusterRef, 16> children;
+            for (i32 z = 0; z < 4; ++z) {
+                for (i32 x = 0; x < 4; ++x) {
+                    children[grid_index(x, z, 4)] =
+                        levels_[level - 1]
+                               [index(level - 1, clean[i].first * 4 + x, clean[i].second * 4 + z)];
+                }
+            }
+            return children;
+        };
+        const auto raw_of = [&](size_t i) {
+            const std::array<ClusterRef, 16> children = children_of(i);
+            std::array<const Cluster*, 16> raw{};
+            for (size_t k = 0; k < raw.size(); ++k) {
+                raw[k] = children[k].get();
+            }
+            return raw;
+        };
+        std::unordered_set<std::array<const Cluster*, 16>, RawChildrenHash> seen;
+        for (size_t i = 0; i < clean.size(); ++i) {
+            const auto raw = raw_of(i);
+            if (!cache_.find_live(raw, level - 1) && seen.insert(raw).second) {
+                missing.push_back(i);
+            }
+        }
+        build_missing([&](size_t i) { return build_cluster(raw_of(i), level - 1); });
+        for (size_t i = 0; i < clean.size(); ++i) {
+            levels_[level][index(level, clean[i].first, clean[i].second)] =
+                cache_.commit_or_fetch(children_of(i), level - 1, built[i] ? &*built[i] : nullptr);
         }
     }
 }
@@ -612,24 +697,6 @@ void ClusterMap::background_work_batch(const std::vector<ClusterMap*>& maps, i32
         Cluster built;
         bool consumed = false;
     };
-    struct WindowKeyHash {
-        size_t operator()(const OccupationWindow& w) const noexcept {
-            size_t h = 0;
-            for (const u16 row : w.rows) h = h * 1000003U ^ row;
-            return h;
-        }
-    };
-    struct RawChildrenHash {
-        size_t operator()(const std::array<const Cluster*, 16>& raw) const noexcept {
-            size_t h = 0;
-            for (const Cluster* c : raw) {
-                const auto v = reinterpret_cast<uintptr_t>(c);
-                h = h * 1000003U ^ static_cast<size_t>(v ^ (v >> 3));
-            }
-            return h;
-        }
-    };
-
     // Dry-run the exact serial scan & budget accounting across all maps in canonical
     // order without mutating dirty_ / progress_ / cache_.
     std::vector<L1Job> l1_jobs;

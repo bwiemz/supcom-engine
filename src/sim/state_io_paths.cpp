@@ -4,6 +4,7 @@
 // search in flight on a load; the engine resumes it, so a loaded game goes
 // on exactly as the saved one would (the save/load oracle compares them).
 
+#include "core/worker_pool.hpp"
 #include "sim/army_brain.hpp"
 #include "sim/entity_registry.hpp"
 #include "sim/navigator.hpp"
@@ -439,7 +440,7 @@ void StateIO::load_path_maps(StateReader& r, SimState& sim) {
         }
         map.progress_ = r.u32v();
         map.done_ = r.b();
-        map.rebuild_clean();
+        map.rebuild_clean(&WorkerPool::instance());
     }
 }
 
