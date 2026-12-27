@@ -181,6 +181,10 @@ else()
     message(STATUS "Python3 not found: two-process multiplayer tests not registered")
 endif()
 
+add_test(NAME cli.help COMMAND opensupcom --help)
+add_test(NAME cli.integration_help COMMAND osc_integration --help)
+set_tests_properties(cli.help cli.integration_help PROPERTIES LABELS cli TIMEOUT 60)
+
 # ── Data-backed modes (need Forged Alliance) ───────────────────────────────
 set(OSC_TEST_MAP "/maps/SCMP_009/SCMP_009_scenario.lua"
     CACHE STRING "Scenario used by data-backed integration tests")

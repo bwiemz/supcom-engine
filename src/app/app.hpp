@@ -10,6 +10,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace osc {
 class GameStateManager;
@@ -94,13 +96,22 @@ struct TestRequest {
     bool splash = false;
 };
 
+/// An option of the command line, and whether the argument after it is its
+/// value.
+struct CommandLineOption {
+    std::string_view name;
+    bool takes_value = false;
+};
+
 /// The test modes an integration runner adds to the run. The hooks sit
 /// where the modes ran when they were part of main(); opensupcom has none.
 class TestModes {
 public:
     virtual ~TestModes() = default;
     /// The modes' part of --help.
-    virtual void print_usage() const = 0;
+    virtual std::string usage() const = 0;
+    /// The options the modes read, each listed in usage().
+    virtual std::vector<CommandLineOption> options() const = 0;
     /// Which modes the command line asks for. Called once, first.
     virtual TestRequest parse(int argc, char* argv[]) = 0;
     /// Before any engine init: modes that need none. A value ends the run.

@@ -174,8 +174,13 @@ struct Options {
     /// A checked run: headless, and its exit code is the checks' result.
     bool any_test = false;
     bool headless = false;
-    /// A capture or scripted window: no audio output.
-    bool silent_capture = false;
+    /// Drawn offscreen: a capture, a scripted window, --fast-match, --play-for
+    /// or --render-bench.
+    bool offscreen = false;
+    /// An audio device plays the game's sound: a window on screen, without
+    /// --no-sound or /nosound.
+    bool sound = false;
+    bool no_music = false; ///< /nomusic
     std::string seed_arg; ///< --seed
     /// A run that must repeat: a fixed seed unless --seed says otherwise.
     bool reproducible_run = false;
@@ -190,7 +195,15 @@ struct Options {
 };
 
 // cli.cpp
-void print_usage();
+/// The engine's part of --help.
+std::string usage_text();
+/// The engine's options (the integration runner adds its own).
+std::vector<CommandLineOption> engine_options();
+/// The names of `options` that `help` doesn't list at the start of a line
+/// indented by two spaces (a `--name` of Forged Alliance's own may be listed
+/// as its `/name`).
+std::vector<std::string> unlisted_options(std::string_view help,
+                                          const std::vector<CommandLineOption>& options);
 /// The install to play from: the command line's, else the search's
 /// (platform::locate_game_install), with `chosen` as the folder the player
 /// chose (else the engine settings'). A command line with a value option
@@ -207,11 +220,15 @@ const char* test_mode_flag(int argc, char* argv[]);
 /// The mods --check-mods names: the arguments after it that are neither
 /// options nor an option's value.
 std::vector<std::string> check_mods_names(int argc, char* argv[]);
-/// An option that takes a value given last, with none after it, or null.
-/// parse_args and parse_options refuse such a command line, naming it.
-const char* option_without_value(int argc, char* argv[]);
-/// Returns any unrecognized `--...` options on the command line.
-std::vector<std::string> unknown_options(int argc, char* argv[]);
+/// An option that takes a value given last, with none after it, or null:
+/// the engine's, or one of `more`. parse_args and parse_options refuse such
+/// a command line, naming it.
+const char* option_without_value(int argc, char* argv[],
+                                 const std::vector<CommandLineOption>& more = {});
+/// The `--...` options on the command line that are neither the engine's
+/// nor one of `more`.
+std::vector<std::string> unknown_options(int argc, char* argv[],
+                                         const std::vector<CommandLineOption>& more = {});
 /// The run's options, or null (logged) when an option lacks its value,
 /// the --replay or --load file can't be read, or --save can't be done.
 std::optional<Options> parse_options(int argc, char* argv[], const TestRequest& request);
