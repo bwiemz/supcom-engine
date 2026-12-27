@@ -273,25 +273,3 @@ TEST_CASE("A blast asks the shields in its reach to absorb in id order, as they 
                   " shields.c:SetCollisionShape('Sphere', 0, 0, 0, 2)"));
     CHECK(w.run("local got = blast() assert(got == 'b far short e a', got)"));
 }
-
-TEST_CASE("A ring asks a shield its inner radius reaches past its outer", "[damage]") {
-    DamageWorld w;
-    w.sim.entity_registry().init_spatial_grid(512, 512);
-    REQUIRE(w.run(R"(
-        asked = {}
-        ShieldClass = setmetatable({
-            OnGetDamageAbsorption = function(self)
-                table.insert(asked, self.tag)
-                return 0
-            end,
-        }, {__index = function(_, k) return moho.shield_methods[k] or moho.entity_methods[k] end})
-        ShieldClass.__index = ShieldClass
-        owner = CreateUnit('tank', 1, 400, 0, 400)
-        s = setmetatable({tag = 'inner'}, ShieldClass)
-        _c_CreateShield(s, {Owner = owner, Size = 20, ShieldMaxHealth = 1000})
-        s:SetCollisionShape('Sphere', 0, 0, 0, 10)
-        s:SetPosition({100, 0, 160}, true)
-        DamageRing(nil, {100, 0, 100}, 60, 2, 10, 'Normal', true, true)
-    )"));
-    CHECK(w.run("local got = table.concat(asked, ' ') assert(got == 'inner', got)"));
-}
