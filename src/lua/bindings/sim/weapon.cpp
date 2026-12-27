@@ -108,13 +108,13 @@ static int weapon_PlaySound(lua_State* L) {
     size_t cue_len = 0;
     size_t lod_len = 0;
     if (lua_read_sound_table(L, 2, &bank_p, &bank_len, &cue_p, &cue_len, &lod_p, &lod_len)) {
-        request_world_sound(L, *unit, std::string(bank_p, bank_len), std::string(cue_p, cue_len),
-                            std::string(lod_p, lod_len));
+        request_world_sound(L, *unit, std::string_view(bank_p, bank_len),
+                            std::string_view(cue_p, cue_len), std::string_view(lod_p, lod_len));
         return 0;
     }
     std::string bank, cue, lod;
     if (!extract_sound_table(L, 2, bank, cue, &lod)) return 0;
-    request_world_sound(L, *unit, std::move(bank), std::move(cue), std::move(lod));
+    request_world_sound(L, *unit, bank, cue, lod);
     return 0;
 }
 

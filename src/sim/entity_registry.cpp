@@ -522,15 +522,18 @@ void EntityRegistry::unregister_entity(EntityId id) {
     if (entity->is_prop()) {
         if (Slot* slot = find_slot(prop_order_, seq); slot && slot->entity == entity.get())
             slot->entity = nullptr;
+        props_removed_ = true;
         remove_prop_checksum_entry(*entity);
         note_prop_removed(static_cast<const Prop&>(*entity));
     } else {
         if (Slot* slot = find_slot(non_prop_order_, seq); slot && slot->entity == entity.get())
             slot->entity = nullptr;
+        non_props_removed_ = true;
     }
     if (entity->is_unit()) {
         if (Slot* slot = find_slot(unit_order_, seq); slot && slot->entity == entity.get())
             slot->entity = nullptr;
+        units_removed_ = true;
         auto& u = static_cast<Unit&>(*entity);
         if (!command_holders_dirty_ && !u.destroyed()) {
             for (const UnitCommand& c : u.command_queue()) {
@@ -800,9 +803,15 @@ void EntityRegistry::compact() {
     // finds them where they move to.
     const auto empty = [](const Slot& s) { return s.entity == nullptr; };
     std::erase_if(order_, empty);
-    std::erase_if(unit_order_, empty);
-    std::erase_if(non_prop_order_, empty);
-    std::erase_if(prop_order_, empty);
+    if (std::exchange(units_removed_, false)) {
+        std::erase_if(unit_order_, empty);
+    }
+    if (std::exchange(non_props_removed_, false)) {
+        std::erase_if(non_prop_order_, empty);
+    }
+    if (std::exchange(props_removed_, false)) {
+        std::erase_if(prop_order_, empty);
+    }
     removed_slots_ = 0;
 }
 

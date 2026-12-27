@@ -39,6 +39,20 @@ Unit* live_unit(EntityRegistry& registry, EntityId id) {
     return e && !e->destroyed() && e->is_unit() ? static_cast<Unit*>(e) : nullptr;
 }
 
+bool others_at_order(const EntityRegistry& registry, u32 order_id, const Unit& self,
+                     const char* state) {
+    const auto* holders = registry.command_holders(order_id);
+    return holders && std::any_of(holders->entries.begin(), holders->entries.end(),
+                                  [&](const EntityRegistry::CommandHolderSet::Entry& entry) {
+                                      const Unit& other = *entry.unit;
+                                      const auto& queue = other.command_queue();
+                                      return &other != &self && !other.destroyed() &&
+                                             !queue.empty() &&
+                                             queue.front().command_id == order_id &&
+                                             other.has_unit_state(state);
+                                  });
+}
+
 /// A tick of a task's wait (Moho's "return n"): true while it still waits.
 bool still_waiting(i32& wait) {
     if (wait <= 0) return false;
@@ -345,15 +359,7 @@ OrderStep Unit::order_refuel(UnitCommand& cmd, SimContext& ctx) {
     }
     set_unit_state("Refueling", false);
     if (command_queue_.size() > 1 && !cmd.from_patrol) {
-        bool waiting_for_others = false;
-        registry.for_each_unit([&](Entity& e) {
-            if (waiting_for_others || e.destroyed() || !e.is_unit() || &e == this) return;
-            const auto& other = static_cast<const Unit&>(e);
-            waiting_for_others = !other.command_queue_.empty() &&
-                                 other.command_queue_.front().command_id == order_id &&
-                                 other.has_unit_state("Refueling");
-        });
-        if (waiting_for_others) {
+        if (others_at_order(registry, order_id, *this, "Refueling")) {
             circle(*pad);
             if (still_waiting(cmd.dock_wait)) return OrderStep::Hold;
             cmd.dock_wait = kRefuelPollTicks;
@@ -660,17 +666,7 @@ OrderStep Unit::order_call_staging(UnitCommand& cmd, SimContext& ctx) {
         if (still_waiting(cmd.dock_wait)) {
             return OrderStep::Hold;
         }
-        bool others_landing = false;
-        registry.for_each_unit([&](Entity& e) {
-            if (others_landing || e.destroyed() || !e.is_unit() || &e == this) {
-                return;
-            }
-            const auto& other = static_cast<const Unit&>(e);
-            others_landing = !other.command_queue_.empty() &&
-                             other.command_queue_.front().command_id == order_id &&
-                             other.has_unit_state("LandingOnPlatform");
-        });
-        if (others_landing) {
+        if (others_at_order(registry, order_id, *this, "LandingOnPlatform")) {
             cmd.dock_wait = kRefuelPollTicks;
             return OrderStep::Hold;
         }

@@ -950,7 +950,10 @@ private:
     std::vector<Slot> unit_order_;     ///< the units of order_, for for_each_unit
     std::vector<Slot> non_prop_order_; ///< order_ without props, for fast snapshot capture
     std::vector<Slot> prop_order_;     ///< the props of order_, for StaticPropTable rebuilds
-    size_t removed_slots_ = 0;         ///< null slots in order_ (and so in unit_order_)
+    size_t removed_slots_ = 0;         ///< null slots in order_
+    bool units_removed_ = false;
+    bool non_props_removed_ = false;
+    bool props_removed_ = false;
     /// The next entity's Slot::seq.
     u64 next_seq_ = 1;
     /// The slot of `slots` (order_ or unit_order_) whose seq is `seq`, by a

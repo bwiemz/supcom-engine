@@ -115,18 +115,20 @@ static int unit_PlayUnitSound(lua_State* L) {
     size_t bank_len = 0, cue_len = 0, lod_len = 0;
     if (lua_read_sound_table(L, lua_gettop(L), &bank_p, &bank_len, &cue_p, &cue_len, &lod_p,
                              &lod_len)) {
-        std::string bank(bank_p, bank_len);
-        std::string cue(cue_p, cue_len);
-        std::string lod = (lod_p && lod_len > 0) ? std::string(lod_p, lod_len) : std::string{};
+        const std::string_view lod =
+            (lod_p && lod_len > 0) ? std::string_view(lod_p, lod_len) : std::string_view{};
+        request_world_sound(L, *e, std::string_view(bank_p, bank_len),
+                            std::string_view(cue_p, cue_len), lod);
         lua_pop(L, 3);
-        request_world_sound(L, *e, std::move(bank), std::move(cue), std::move(lod));
         lua_pushboolean(L, 1);
         return 1;
     }
     std::string bank, cue, lod;
     const bool ok = extract_sound_table(L, lua_gettop(L), bank, cue, &lod);
     lua_pop(L, 3);
-    if (ok) request_world_sound(L, *e, std::move(bank), std::move(cue), std::move(lod));
+    if (ok) {
+        request_world_sound(L, *e, bank, cue, lod);
+    }
     lua_pushboolean(L, ok ? 1 : 0);
     return 1;
 }
