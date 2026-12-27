@@ -803,7 +803,7 @@ static const struct {
 } priority[] = {  /* ORDER OPR */
    {9, 9}, {9, 9}, {10, 10}, {10, 10},  /* arithmetic */
    {13, 12},                            /* power (right associative) */
-   {4, 4}, {5, 5}, {6, 6}, {6, 6},      /* LuaPlus | & << >> (as Lua 5.3) */
+   {11, 11}, {11, 11}, {11, 11}, {11, 11},  /* LuaPlus | & << >>: Moho's, the unary level */
    {8, 7},                              /* concat (right associative) */
    {3, 3}, {3, 3},                      /* equality */
    {3, 3}, {3, 3}, {3, 3}, {3, 3},      /* order */
