@@ -62,6 +62,7 @@ sim::SimCallbackQueue* get_callback_queue(lua_State* L);
 void push_unit_for_ui(lua_State* L, sim::Entity* entity);
 /// Push an entity's blueprint table; false (nothing pushed) without one.
 bool push_entity_blueprint(lua_State* L, const sim::Entity* e);
+void to_coord_tail(sim::Entity& e);
 /// A LazyVar field `name` on the table at `self_idx`.
 void create_lazyvar(lua_State* L, int self_idx, const char* name);
 /// Run a new control's OnInit, as Moho's constructors do.

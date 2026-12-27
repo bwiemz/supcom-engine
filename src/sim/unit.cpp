@@ -3185,6 +3185,9 @@ void Unit::reclaim_from_health(Entity& target) {
 
 f32 Unit::reclaim_step(Entity& target, f32 amount) {
     if (!target.is_unit()) {
+        if (amount != 0.0f && target.is_prop() && target.registry()) {
+            target.registry()->coords_to_tail(target);
+        }
         target.set_fraction_complete(std::max(0.0f, target.fraction_complete() - amount));
         return target.fraction_complete();
     }
