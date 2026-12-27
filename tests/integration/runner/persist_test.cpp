@@ -1,16 +1,10 @@
 // --persist-test (M208c-a): the sim's whole Lua heap -- blueprints, the
 // class system, an AI's threads suspended mid-function, frozen tables --
-// saves, loads into a fresh Lua state, and saves again. The loaded heap
-// reads the same and iterates its tables in the same order, and its save
-// loads too. Once at load, and again 300 ticks in: the blueprints frozen,
-// the AI's threads under way, collections behind it and a sweep maybe under
-// way.
-//
-// Not the same bytes: a table with a key that hashes by address (the
-// registry's light userdata, a set of units) is built again on a load and
-// iterates in an order of its own, which numbers the objects after it
-// differently. Its order differs between two runs of a game anyway (see
-// lpersist.cpp). The same size says the same objects came back.
+// saves, loads into a fresh Lua state, and saves again, to the same bytes.
+// The loaded heap reads the same and iterates its tables in the same order,
+// and its save loads too. Once at load, and again 300 ticks in: the
+// blueprints frozen, the AI's threads under way, collections behind it and
+// a sweep maybe under way.
 //
 // The loaded state's C functions and light userdata are the sim's own (the
 // hooks keep each address as it is), so it is only read, never run.
@@ -145,10 +139,10 @@ void test_persist(TestContext& ctx) {
                             (got.rfind("error", 0) == 0 ? ", " + got : "") + ")");
                 std::string again;
                 err = lua_persist(loaded, again, addresses.hooks());
-                t.check(err.empty() && again.size() == saved.size(),
-                        what + ": it saves, to as many bytes (" + std::to_string(saved.size()) +
-                            " and " + std::to_string(again.size()) +
-                            (err.empty() ? "" : ", " + err) + ")");
+                t.check(err.empty() && again == saved, what + ": it saves, to the same bytes (" +
+                                                           std::to_string(saved.size()) + " and " +
+                                                           std::to_string(again.size()) +
+                                                           (err.empty() ? "" : ", " + err) + ")");
                 from = std::move(again);
             }
             lua_close(loaded);
