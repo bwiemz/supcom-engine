@@ -72,10 +72,9 @@ int run(int argc, char* argv[], TestModes* tests) {
     auto opt = parse_options(argc, argv, request);
     if (!opt) return 1;
     open_run_log(*opt, explicit_log);
-    if (!tests) {
-        for (const std::string& bad : unknown_options(argc, argv)) {
-            spdlog::warn("Unknown command-line option '{}'; ignored (run --help for options)", bad);
-        }
+    for (const std::string& bad :
+         unknown_options(argc, argv, tests ? tests->options() : std::vector<CommandLineOption>{})) {
+        spdlog::warn("Unknown command-line option '{}'; ignored (run --help for options)", bad);
     }
     if (parse_flag(argc, argv, "--simulate-crash")) {
         spdlog::warn("--simulate-crash: crashing on purpose");
@@ -143,7 +142,7 @@ App::App(int arg_count, char* arg_values[], TestModes* test_modes, lua::InitConf
       // Audio: FA's sounds for the whole run (front end, lobby, games). Tests
       // and captures run it without an output device; headless runs have no
       // frames, so their sim tick is its clock.
-      sound(!opt.headless && !opt.silent_capture), // banks: once the VFS is mounted
+      sound(opt.sound), // banks: once the VFS is mounted
       ui_store(ui_lua_state.raw()), ui_thread_manager(ui_lua_state.raw()),
       engine{config,
              opt.map_path,

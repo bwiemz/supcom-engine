@@ -15,7 +15,8 @@ namespace osc::test {
 
 class IntegrationModes : public app::TestModes {
 public:
-    void print_usage() const override;
+    std::string usage() const override;
+    std::vector<app::CommandLineOption> options() const override;
     app::TestRequest parse(int argc, char* argv[]) override;
     std::optional<int> before_boot(int argc, char* argv[]) override;
     std::optional<int> before_init(const lua::InitConfig& config) override;
