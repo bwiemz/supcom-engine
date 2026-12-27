@@ -821,7 +821,19 @@ static int unit_SetStrategicUnderlay(lua_State* L) {
     std::string icon = luaL_checkstring(L, 2);
     std::transform(icon.begin(), icon.end(), icon.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (unit) unit->set_strategic_underlay(std::move(icon));
+    if (!unit) {
+        return 0;
+    }
+    // Moho's Entity::SetStrategicUnderlay keeps what it had for an absolute path (FILE_IsAbsolute)
+    const size_t drive = icon.size() > 1 && icon[1] == ':' ? 2 : 0;
+    if (icon.size() > drive && (icon[drive] == '/' || icon[drive] == '\\')) {
+        return 0;
+    }
+    const bool named = !icon.empty();
+    unit->set_strategic_underlay(std::move(icon));
+    if (named) {
+        to_coord_tail(*unit);
+    }
     return 0;
 }
 
@@ -1329,6 +1341,7 @@ static int unit_InitIntel(lua_State* L) {
     const char* intel_type = luaL_checkstring(L, 3);
     f32 radius = static_cast<f32>(luaL_checknumber(L, 4));
     u->init_intel(intel_type, radius);
+    to_coord_tail(*u);
     return 0;
 }
 
@@ -1354,6 +1367,7 @@ static int unit_SetIntelRadius(lua_State* L) {
     const char* intel_type = luaL_checkstring(L, 2);
     f32 radius = static_cast<f32>(luaL_checknumber(L, 3));
     u->set_intel_radius(intel_type, radius);
+    to_coord_tail(*u);
     return 0;
 }
 
@@ -1362,6 +1376,7 @@ static int unit_EnableIntel(lua_State* L) {
     if (!u) return 0;
     const char* intel_type = luaL_checkstring(L, 2);
     u->enable_intel(intel_type);
+    to_coord_tail(*u);
     return 0;
 }
 
@@ -1370,6 +1385,7 @@ static int unit_DisableIntel(lua_State* L) {
     if (!u) return 0;
     const char* intel_type = luaL_checkstring(L, 2);
     u->disable_intel(intel_type);
+    to_coord_tail(*u);
     return 0;
 }
 

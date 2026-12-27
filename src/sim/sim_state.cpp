@@ -1754,9 +1754,18 @@ ArmyBrain* SimState::get_army_by_name(const std::string& name) {
     return nullptr;
 }
 
+void SimState::set_alliance_one_way(i32 army, i32 other, Alliance alliance) {
+    ArmyBrain* brain = get_army(army);
+    if (!brain) {
+        return;
+    }
+    brain->set_alliance(other, alliance);
+    entity_registry_.coords_army_to_tail(army);
+}
+
 void SimState::set_alliance(i32 army1, i32 army2, Alliance alliance) {
-    if (auto* a1 = get_army(army1)) a1->set_alliance(army2, alliance);
-    if (auto* a2 = get_army(army2)) a2->set_alliance(army1, alliance);
+    set_alliance_one_way(army1, army2, alliance);
+    set_alliance_one_way(army2, army1, alliance);
     ++target_world_epoch_;
     ++proj_world_epoch_;
     ++terrain_epoch_;
@@ -3711,6 +3720,7 @@ void SimState::end_beat(bool ticked) {
         playback_ = false;
     }
     game_over_ = game_ended_;
+    entity_registry_.coords_end_beat();
 }
 
 void SimState::tick_army_economy(size_t index) {

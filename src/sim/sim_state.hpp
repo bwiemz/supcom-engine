@@ -420,6 +420,7 @@ public:
 
     // Alliance convenience
     void set_alliance(i32 army1, i32 army2, Alliance alliance);
+    void set_alliance_one_way(i32 army, i32 other, Alliance alliance);
     bool is_ally(i32 army1, i32 army2) const;
     bool is_enemy(i32 army1, i32 army2) const;
     bool is_neutral(i32 army1, i32 army2) const;

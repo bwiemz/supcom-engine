@@ -388,6 +388,7 @@ EntityId EntityRegistry::register_entity(EntityPtr entity) {
     entity->set_registry(this);
     const u64 seq = next_seq_++;
     entity->set_registry_seq(seq);
+    entity->set_coord_place(next_coord_seq_++, coord_beat_);
     order_.push_back({entity.get(), seq});
     if (entity->is_unit()) unit_order_.push_back({entity.get(), seq});
     if (entity->is_prop()) {
@@ -671,6 +672,7 @@ void EntityRegistry::destroy(Entity& entity) {
     entity.mark_destroyed();
     deletion_queue_.push_back(entity.entity_id());
     destroyed_this_tick_.push_back(entity.entity_id());
+    coords_to_tail(entity);
 }
 
 void EntityRegistry::note_entity_marked_destroyed(Entity& entity) const {
@@ -949,28 +951,68 @@ void EntityRegistry::mark_coord_dirty(Entity& entity) {
         return;
     }
     entity.set_in_dirty_coords(true);
-    dirty_coords_.push_back({entity.registry_seq(), &entity});
+    dirty_coords_.push_back({entity.coord_seq(), &entity});
+}
+
+void EntityRegistry::coords_to_tail(Entity& e) {
+    e.set_coord_place(next_coord_seq_++, coord_beat_);
+}
+
+void EntityRegistry::coords_join(Entity& e) {
+    if (coords_listed(e)) {
+        e.set_coord_place(e.coord_seq(), coord_beat_);
+    } else {
+        coords_to_tail(e);
+    }
+}
+
+bool EntityRegistry::coords_listed(const Entity& e) const {
+    if (e.is_unit() || e.coord_beat() >= coord_beat_) {
+        return true;
+    }
+    if (!e.is_prop()) {
+        return false;
+    }
+    const Vector3& p = e.position();
+    const Vector3& was = e.last_position();
+    const Quaternion& o = e.orientation();
+    const Quaternion& wo = e.last_orientation();
+    return !(p.x == was.x && p.y == was.y && p.z == was.z && o.x == wo.x && o.y == wo.y &&
+             o.z == wo.z && o.w == wo.w);
+}
+
+void EntityRegistry::coords_army_to_tail(i32 army) {
+    std::vector<Entity*> owned;
+    for_each([&](Entity& e) {
+        if (e.army() == army) {
+            owned.push_back(&e);
+        }
+    });
+    std::sort(owned.begin(), owned.end(), [](const Entity* a, const Entity* b) {
+        return a->entity_id().moho() < b->entity_id().moho();
+    });
+    for (Entity* e : owned) {
+        coords_to_tail(*e);
+    }
 }
 
 void EntityRegistry::advance_coords() {
+    dirty_coords_batch_.clear();
     if (dirty_coords_all_) {
         dirty_coords_all_ = false;
         dirty_coords_.clear();
-        dirty_coords_has_dead_ = false;
-        for_each([this](Entity& e) {
-            e.set_in_dirty_coords(false);
-            e.advance_coords();
-            if (e.needs_coord_advance()) {
-                mark_coord_dirty(e);
+        for_each([this](Entity& e) { dirty_coords_batch_.push_back({e.coord_seq(), &e}); });
+    } else {
+        if (dirty_coords_.empty()) {
+            return;
+        }
+        dirty_coords_batch_.swap(dirty_coords_);
+        for (DirtyCoordEntry& d : dirty_coords_batch_) {
+            if (d.entity) {
+                d.seq = d.entity->coord_seq();
             }
-        });
-        return;
+        }
     }
-    if (dirty_coords_.empty()) {
-        return;
-    }
-    dirty_coords_batch_.clear();
-    dirty_coords_batch_.swap(dirty_coords_);
     dirty_coords_has_dead_ = false;
     if (dirty_coords_batch_.size() > 1) {
         std::sort(dirty_coords_batch_.begin(), dirty_coords_batch_.end(),
@@ -995,6 +1037,9 @@ void EntityRegistry::advance_coords() {
             continue;
         }
         e->set_in_dirty_coords(false);
+        if (e->is_prop() && coords_listed(*e)) {
+            e->set_coord_place(e->coord_seq(), coord_beat_);
+        }
         e->advance_coords();
         if (e->needs_coord_advance()) {
             mark_coord_dirty(*e);

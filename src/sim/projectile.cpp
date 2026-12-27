@@ -513,6 +513,7 @@ void Projectile::update(f64 dt, EntityRegistry& registry, lua_State* L, const ma
         on_impact(L, hit && !hit->destroyed() ? hit : nullptr, registry, terrain, type.c_str());
         return;
     }
+    registry.coords_to_tail(*this);
     if (launch_tick == 0) {
         launch_tick = tick;
         launch_position = pending_position();

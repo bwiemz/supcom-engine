@@ -27,7 +27,7 @@ namespace {
 
 constexpr char kMagic[8] = {'O', 'S', 'C', 'S', 'I', 'M', '0', '1'};
 constexpr u32 kVersion =
-    168; // 2: entities' wanted loops (M216b);
+    169; // 2: entities' wanted loops (M216b);
          // 162: Waitable multi-waiter list, Platoon per-squad target priorities;
          // 3: emitter overrides (M214d);
          // 4: jammers' fake blips (M215e); 5: intel handles (M215g);
@@ -217,6 +217,7 @@ constexpr u32 kVersion =
          // 166: the blip an order names
          // 167: the fallen structures a support commander is to rebuild
          // 168: units' last told speed and waiting pose, the bounded props' heap order
+         // 169: entities' places in the coordinate list (Moho's mCoordEntities)
 
 
 // Past any game's ids (entities_ is indexed by id: a late game's runs to a
@@ -404,6 +405,8 @@ void StateIO::save(StateWriter& w, const EntityRegistry& reg) {
     // entities and their order; units_epoch_ is a transient cache-invalidation
     // epoch; gather_ only tells one gather's finds apart
     w.u64v(reg.cells_.link_count());
+    w.u64v(reg.next_coord_seq_);
+    w.u64v(reg.coord_beat_);
     // default_random_, sim_random_: the sim's generator (SimState's); tick_: its tick count;
     // faf_exe_: the host's, as SimState's;
     // walking_, orders_running_: no walk is under way between ticks; unregister_hook_: the
@@ -555,6 +558,8 @@ void StateIO::load(StateReader& r, EntityRegistry& reg, SimState& sim) {
         static_cast<Unit*>(e)->set_orders_at(static_cast<u32>(i));
     }
     const u64 links = r.u64v();
+    reg.next_coord_seq_ = r.u64v();
+    reg.coord_beat_ = r.u64v();
     if (!r.ok()) return;
     std::vector<Entity*> linked;
     for (const auto& slot : reg.order_)

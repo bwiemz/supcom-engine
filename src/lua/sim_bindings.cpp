@@ -4698,7 +4698,7 @@ static int l_SetAllianceOneWay(lua_State* L) {
     const i32 a1 = resolve_army(L, 1, sim);
     const i32 a2 = resolve_army(L, 2, sim);
     const sim::Alliance alliance = parse_alliance(luaL_checkstring(L, 3));
-    if (auto* brain = sim->get_army(a1)) brain->set_alliance(a2, alliance);
+    sim->set_alliance_one_way(a1, a2, alliance);
     return 0;
 }
 
@@ -6304,6 +6304,7 @@ static int l_SplitProp(lua_State* L) {
         }
         const f32 unit = own->model_scale;
         child->set_scale(sized.x / unit, sized.y / unit, sized.z / unit);
+        sim->entity_registry().coords_to_tail(*child);
     }
     lua_pushstring(L, "Destroy");
     lua_gettable(L, 1);
