@@ -339,6 +339,27 @@ TEST_CASE("ScenarioMethod calls the scenario's own; never one of Lua's loaders",
     CHECK(w.run("assert(called == 1)").empty());
 }
 
+TEST_CASE("ScenarioMethod reads ScenarioInfo.Env and the method raw", "[sim-console]") {
+    ConWorld w;
+    REQUIRE(w.run("asked = '' called = 0"
+                  " local function ask(t, k) asked = asked .. k .. ' ' end"
+                  " ScenarioInfo = setmetatable({Env = setmetatable({OnF3 = function()"
+                  "   called = called + 1 end}, {__index = ask})}, {__index = ask})")
+                .empty());
+    const osc::test::LogCapture log;
+    w.exec("ScenarioMethod OnShiftF5; ScenarioMethod OnF3");
+    CHECK(w.run("assert(asked == '', asked) assert(called == 1, called)").empty());
+    CHECK(log.count("ScenarioMethod 'OnShiftF5' not defined") == 1);
+
+    REQUIRE(w.run("ScenarioInfo = setmetatable({}, {__index = function(t, k)"
+                  "   asked = asked .. k .. ' ' return {OnF3 = function() called = called + 1 end}"
+                  " end})")
+                .empty());
+    w.exec("ScenarioMethod OnF3");
+    CHECK(w.run("assert(asked == '', asked) assert(called == 1, called)").empty());
+    CHECK(log.count("ScenarioMethod 'OnF3' not defined") == 1);
+}
+
 TEST_CASE("ScenarioMethod needs no cheats, as Moho registers it", "[sim-console]") {
     ConWorld w;
     REQUIRE(w.run("called = 0 ScenarioInfo = {Env = {OnF3 = function() called = called + 1 end}}")
