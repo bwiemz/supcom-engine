@@ -291,21 +291,40 @@ TEST_CASE("debug.allocatedsize answers each argument's bytes as LuaPlus counts t
     CHECK(static_cast<long>(thread) % 8 == 0);
 }
 
+TEST_CASE("Bitwise operators bind as Moho's: one level, above * and /, left to right", "[lua]") {
+    LuaState state;
+    auto result = state.do_string(R"(
+        a = 1 / 2 & 3 + 4
+        b = 4 | 1 & 2
+        c = 1 | 1 << 2
+        d = 1 << 1 + 1
+        e = "a" .. 1 | 2
+    )");
+    REQUIRE(result.ok());
+    auto global = [&](const char* name) {
+        lua_getglobal(state.raw(), name);
+        std::string v = lua_tostring(state.raw(), -1);
+        lua_pop(state.raw(), 1);
+        return v;
+    };
+    CHECK(global("a") == "4.5");
+    CHECK(global("b") == "0");
+    CHECK(global("c") == "4");
+    CHECK(global("d") == "3");
+    CHECK(global("e") == "a3");
+}
+
 TEST_CASE("LuaState bitwise operators (LuaPlus patch)", "[lua]") {
     LuaState state;
 
     // Retail uses `|` (footprints.lua Caps, worldview SetRenderPass) and
     // `<<` (commandmode.lua RULEUCC_* flags); & and >> complete the set.
-    // Precedence follows Lua 5.3: | < & < shifts < .. < + -.
     auto result = state.do_string(R"(
         LAND, SEABED = 1, 4
         caps = LAND|SEABED
         flags = { Move = (1 << 0), Attack = (1 << 2), Big = 1 << 30 }
         masked = 13 & 6
         shifted = 256 >> 4
-        prec1 = 1 | 2 & 3          -- 1 | (2 & 3) = 3
-        prec2 = 1 | 1 << 2         -- 1 | 4 = 5
-        prec3 = 1 << 1 + 1         -- 1 << 2 = 4
         cmp = (1 | 2) == 3
         wide = 1 << 32             -- the count wraps at 32, as x86's shift
         neg = -1 & 255             -- two's complement low byte
@@ -322,9 +341,6 @@ TEST_CASE("LuaState bitwise operators (LuaPlus patch)", "[lua]") {
     CHECK(num("caps") == 5);
     CHECK(num("masked") == 4);
     CHECK(num("shifted") == 16);
-    CHECK(num("prec1") == 3);
-    CHECK(num("prec2") == 5);
-    CHECK(num("prec3") == 4);
     CHECK(num("wide") == 1);
     CHECK(num("neg") == 255);
     CHECK(num("str") == 7);
