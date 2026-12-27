@@ -3684,6 +3684,7 @@ static int l_WaitFor(lua_State* L) {
 
     // If already done, return immediately (no yield)
     if (waitable->is_done()) return 0;
+    sim::ThreadManager::hold_wait_object(L, 1);
 
     // Yield with the waitable pointer as a lightuserdata sentinel.
     // ThreadManager::resume_all() recognizes this and sets wait_until_tick

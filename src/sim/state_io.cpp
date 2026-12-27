@@ -27,7 +27,7 @@ namespace {
 
 constexpr char kMagic[8] = {'O', 'S', 'C', 'S', 'I', 'M', '0', '1'};
 constexpr u32 kVersion =
-    170; // 2: entities' wanted loops (M216b);
+    171; // 2: entities' wanted loops (M216b);
          // 162: Waitable multi-waiter list, Platoon per-squad target priorities;
          // 3: emitter overrides (M214d);
          // 4: jammers' fake blips (M215e); 5: intel handles (M215g);
@@ -219,6 +219,7 @@ constexpr u32 kVersion =
          // 168: units' last told speed and waiting pose, the bounded props' heap order
          // 169: units' maintenance cost and their scripts' consumption
          // 170: the order a coordinated attack goes with, a formation's whole orientation
+         // 171: the object a thread waits on (WaitFor)
 
 
 // Past any game's ids (entities_ is indexed by id: a late game's runs to a
