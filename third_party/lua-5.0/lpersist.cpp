@@ -8,7 +8,9 @@
 ** snapshot fails before anything is made. (A crafted one could still name
 ** any address as a C function; see the design's Risks.) Objects are numbered in the order a
 ** breadth-first walk from the roots meets them, so nothing recurses however
-** deep the heap is.
+** deep the heap is. Where a key's address decides a table's order, the walk
+** goes by what the keys are instead: a heap saves to the same bytes wherever
+** it lies.
 **
 ** What is written is what the program can reach, through weak references
 ** too: a weakly held object stays until the next collection in both games.
@@ -38,11 +40,15 @@
 #include "ltable.h"
 #include "lzio.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -116,7 +122,7 @@ bool is_io_file(lua_State *L, Table *io_meta, const Udata *u) {
 
 // A table whose keys all hash by value is written slot by slot and comes
 // back in the same slots, iterating as it did; one with a key that hashes
-// by address is written in its iteration order and inserted again. (Its
+// by address is written in its keys' order and inserted again. (Its
 // other keys can't keep their slots either: an address key's new main
 // position may hold a key out of its own, and ltable.c's newkey assumes no
 // chain starts at such a slot.)
@@ -232,12 +238,14 @@ class Persister {
     if (g_->vector_mt != nullptr) add(valtogco(g_->vector_mt));
     if (g_->category_mt != nullptr) add(valtogco(g_->category_mt));
     for (int i = 0; i < g_->nfrozenroots; ++i) add(valtogco(g_->frozenroots[i]));
-    // Walk until nothing new appears: values reached through upvalues left
-    // open on threads the walk doesn't reach join late.
+    // Walk until nothing new appears: the entries under objects in tables
+    // their addresses order, and values reached through upvalues left open on
+    // threads the walk doesn't reach, join late.
     std::size_t walked = 0;
     for (;;) {
       for (; walked < objs_.size() && err_.empty(); ++walked) children(objs_[walked]);
       if (!err_.empty()) return err_;
+      if (walk_later()) continue;
       const std::size_t before = objs_.size();
       open_upvals();
       if (!err_.empty()) return err_;
@@ -273,6 +281,8 @@ class Persister {
           setnvalue(&v, static_cast<lua_Number>(arraycount(t)));
           merged_sizes_entries_.emplace_back(k, v);
         }
+        std::sort(merged_sizes_entries_.begin(), merged_sizes_entries_.end(),
+                  [&](const auto &a, const auto &b) { return less(&a.first, &b.first); });
         sizes_lnhash_ = lnhash_for_count(merged_sizes_entries_.size());
         if (existing_sizes_tbl_->node != g_->dummynode &&
             existing_sizes_tbl_->lsizenode > sizes_lnhash_) {
@@ -344,14 +354,13 @@ class Persister {
     if (iscollectable(o)) add(gcvalue(o));
   }
 
-  // A removed key is written only when alive: met otherwise, or an interned
-  // string whose lookup still comes to this node (its own may have been freed).
+  // A removed key is written only when a lookup still comes to its node: a
+  // number or a boolean, or an interned string whose lookup still does (its
+  // own may have been freed). One that hashes by address is written dead.
   bool dead_key_alive(const Table *h, const Node *n) const {
     const TObject *k = gkey(n);
-    if (!iscollectable(k)) return true;
-    GCObject *o = gcvalue(k);
-    if (ttisstring(k)) return strings_.count(o) != 0 && looked_up(h, n);
-    return index_.count(o) != 0;
+    if (ttisstring(k)) return strings_.count(gcvalue(k)) != 0 && looked_up(h, n);
+    return !hashes_by_address(k);
   }
 
   // Whether ltable.c's luaH_getstr, looking up the string the key names,
@@ -366,6 +375,142 @@ class Persister {
     return false;
   }
 
+  bool keyed_by_address(const Table *h) const {
+    if (h->node == g_->dummynode) {
+      return false;
+    }
+    for (int i = 0; i < sizenode(h); ++i) {
+      const Node *n = gnode(h, i);
+      if (!ttisnil(gval(n)) && hashes_by_address(gkey(n))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void walk_by_key(Table *h) {
+    std::vector<const Node *> now;
+    for (int i = 0; i < sizenode(h); ++i) {
+      const Node *n = gnode(h, i);
+      const TObject *k = gkey(n);
+      if (ttisnil(gval(n))) {
+        continue;
+      }
+      if (iscollectable(k) && !ttisstring(k)) {
+        later_.push_back({index_.at(valtogco(h)), n});
+      } else {
+        now.push_back(n);
+      }
+    }
+    std::stable_sort(now.begin(), now.end(),
+                     [&](const Node *a, const Node *b) { return entry_less(a, b); });
+    for (const Node *n : now) {
+      visit(gkey(n));
+      visit(gval(n));
+    }
+  }
+
+  // An entry under an object waits for the walk to stop: its key ranks by the
+  // number the walk gives it. A key only such entries reach goes by its value.
+  bool walk_later() {
+    if (later_.empty()) {
+      return false;
+    }
+    std::vector<Later> met;
+    std::vector<Later> rest;
+    for (const Later &e : later_) {
+      (index_.count(gcvalue(gkey(e.node))) != 0 ? met : rest).push_back(e);
+    }
+    const bool by_key = !met.empty();
+    std::vector<Later> &now = by_key ? met : rest;
+    std::stable_sort(now.begin(), now.end(), [&](const Later &a, const Later &b) {
+      if (a.table != b.table) {
+        return a.table < b.table;
+      }
+      return by_key ? less(gkey(a.node), gkey(b.node)) : less(gval(a.node), gval(b.node));
+    });
+    for (const Later &e : now) {
+      visit(gkey(e.node));
+      visit(gval(e.node));
+    }
+    later_ = by_key ? std::move(rest) : std::vector<Later>();
+    return true;
+  }
+
+  // An order of values their addresses don't decide.
+  bool less(const TObject *a, const TObject *b) {
+    const int ra = rank(a);
+    const int rb = rank(b);
+    if (ra != rb) {
+      return ra < rb;
+    }
+    switch (ra) {
+      case 0:
+        return bvalue(a) < bvalue(b);
+      case 1: {
+        const lua_Number x = nvalue(a);
+        const lua_Number y = nvalue(b);
+        return x < y || (!std::isnan(x) && std::isnan(y));
+      }
+      case 2: {
+        const TString *x = tsvalue(a);
+        const TString *y = tsvalue(b);
+        const int c = std::memcmp(getstr(x), getstr(y), std::min(x->tsv.len, y->tsv.len));
+        return c != 0 ? c < 0 : x->tsv.len < y->tsv.len;
+      }
+      case 3:
+        return light_name(pvalue(a)) < light_name(pvalue(b));
+      case 4:
+        return number(gcvalue(a)) < number(gcvalue(b));
+      default:
+        return false;
+    }
+  }
+
+  bool entry_less(const Node *a, const Node *b) {
+    if (less(gkey(a), gkey(b))) {
+      return true;
+    }
+    return !less(gkey(b), gkey(a)) && less(gval(a), gval(b));
+  }
+
+  static int rank(const TObject *o) {
+    if (ttisboolean(o)) {
+      return 0;
+    }
+    if (ttisnumber(o)) {
+      return 1;
+    }
+    if (ttisstring(o)) {
+      return 2;
+    }
+    if (ttislightuserdata(o)) {
+      return 3;
+    }
+    return iscollectable(o) ? 4 : 5;
+  }
+
+  std::uint32_t number(const GCObject *o) const {
+    const auto it = index_.find(o);
+    return it == index_.end() ? UINT32_MAX : it->second;
+  }
+
+  std::tuple<bool, std::uint32_t, std::uint64_t> light_name(void *p) {
+    const auto it = light_names_.find(p);
+    if (it != light_names_.end()) {
+      return it->second;
+    }
+    std::uint32_t kind = 0;
+    std::uint64_t id = 0;
+    const bool named =
+        p != nullptr && hooks_.name != nullptr && hooks_.name(hooks_.ud, p, &kind, &id);
+    if (!named) {
+      kind = 0;
+      id = 0;
+    }
+    return light_names_[p] = {named, kind, id};
+  }
+
   void children(GCObject *o) {
     switch (o->gch.tt) {
       case LUA_TSTRING:
@@ -374,7 +519,9 @@ class Persister {
         Table *h = gcotoh(o);
         if (h->metatable != hvalue(defaultmeta(L_))) add(valtogco(h->metatable));
         for (int i = 0; i < sizearray(h); ++i) visit(&h->array[i]);
-        if (h->node != g_->dummynode) {
+        if (keyed_by_address(h)) {
+          walk_by_key(h);
+        } else if (h->node != g_->dummynode) {
           for (int i = 0; i < sizenode(h); ++i) {
             Node *n = gnode(h, i);
             if (ttisnil(gval(n))) {
@@ -655,14 +802,7 @@ class Persister {
     }
     if (h->node == g_->dummynode) return;
     const int size = sizenode(h);
-    bool exact = true;
-    for (int i = 0; i < size && exact; ++i) {
-      Node *n = gnode(h, i);
-      const bool removed = ttisnil(gval(n));
-      if (ttisnil(gkey(n)) || ttisdeadkey(gkey(n))) continue;
-      if (removed && !dead_key_alive(h, n)) continue;  // written as a dead key
-      if (hashes_by_address(gkey(n))) exact = false;
-    }
+    const bool exact = !keyed_by_address(h);
     w_.u8(exact ? L_EXACT : L_INSERT);
     if (exact) {
       for (int i = 0; i < size; ++i) {
@@ -675,14 +815,17 @@ class Persister {
       }
       w_.i32(static_cast<std::int32_t>(h->firstfree));
     } else {
-      // In the order the table iterates; a load inserts them again.
-      std::uint32_t count = 0;
-      for (int i = 0; i < size; ++i)
-        if (!ttisnil(gval(gnode(h, i)))) ++count;
-      w_.u32(count);
+      // In its keys' order; a load inserts them again.
+      std::vector<const Node *> entries;
       for (int i = 0; i < size; ++i) {
-        Node *n = gnode(h, i);
-        if (ttisnil(gval(n))) continue;
+        if (!ttisnil(gval(gnode(h, i)))) {
+          entries.push_back(gnode(h, i));
+        }
+      }
+      std::stable_sort(entries.begin(), entries.end(),
+                       [&](const Node *a, const Node *b) { return entry_less(a, b); });
+      w_.u32(static_cast<std::uint32_t>(entries.size()));
+      for (const Node *n : entries) {
         value(gkey(n));
         value(gval(n));
       }
@@ -739,6 +882,12 @@ class Persister {
   std::uint8_t sizes_lnhash_ = 0;
   std::vector<Table *> array_n_tables_;
   std::vector<std::pair<TObject, TObject>> merged_sizes_entries_;
+  struct Later {
+    std::uint32_t table;
+    const Node *node;
+  };
+  std::vector<Later> later_;
+  std::unordered_map<const void *, std::tuple<bool, std::uint32_t, std::uint64_t>> light_names_;
 };
 
 // ----------------------------------------------------------------- loading
