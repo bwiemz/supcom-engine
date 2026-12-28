@@ -187,6 +187,10 @@ const FlagEnum kBallisticArcEnum{kBallisticArcs, ""};
 const FlagEnum kTargetTypeEnum{kTargetTypes, ""};
 const FlagEnum kCollisionShapeEnum{kCollisionShapes, "COLSHAPE_"};
 
+std::optional<u32> parse_flag_enum(const FlagEnum& e, std::string_view text) {
+    return parse_lexical(e, text);
+}
+
 std::optional<u32> read_flag_enum(lua_State* L, int index, const FlagEnum& e) {
     if (index < 0 && index > LUA_REGISTRYINDEX) {
         index = lua_gettop(L) + index + 1;

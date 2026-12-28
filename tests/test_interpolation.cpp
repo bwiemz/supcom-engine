@@ -892,7 +892,8 @@ TEST_CASE("capture_world records what the renderer draws a unit with", "[interp]
     gun->min_range = 3;
     gun->max_range = 26;
     u.add_weapon(std::move(gun));
-    u.set_script_bit(3, true);
+    u.add_toggle_cap("RULEUTC_IntelToggle");
+    u.set_script_bit(3, true, nullptr);
     sim.army_at(0)->set_start_position({100, 0, 200});
     sim.army_at(0)->set_no_rush_offset({15, 0, 40});
     sim.set_no_rush(300, 60);

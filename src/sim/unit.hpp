@@ -1009,17 +1009,13 @@ public:
     bool get_script_bit(i32 bit) const {
         return (bit >= 0 && bit <= 8) ? ((script_bits_ >> bit) & 1) != 0 : false;
     }
-    void set_script_bit(i32 bit, bool value) {
+    void set_script_bit(i32 bit, bool value, lua_State* L) {
         if (get_script_bit(bit) != value) {
-            toggle_script_bit(bit);
+            toggle_script_bit(bit, L);
         }
     }
-    void toggle_script_bit(i32 bit) {
-        if (bit >= 0 && bit <= 8) {
-            script_bits_ ^= static_cast<u16>(1u << bit);
-            request_ui_refresh();
-        }
-    }
+    /// Moho's Unit::ToggleScriptBit
+    void toggle_script_bit(i32 bit, lua_State* L);
 
     // Toggle caps (which RULEUTC_* toggles this unit supports)
     bool has_toggle_cap(ToggleCap cap) const {

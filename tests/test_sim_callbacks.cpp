@@ -3,6 +3,7 @@
 // replays -- never applied locally between beats.
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "blueprints/blueprint_store.hpp"
 #include "core/game_state.hpp"
@@ -21,6 +22,7 @@
 #include "sim/state_io.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
+#include "sim/weapon.hpp"
 #include "ui/ui_control.hpp"
 
 extern "C" {
@@ -178,6 +180,15 @@ SimCallbackEntry setting(const char* name, osc::sim::SimCallbackArg value, Entit
     cb.args["Setting"] = std::string(name);
     cb.args["Value"] = std::move(value);
     if (bit) cb.args["Bit"] = *bit;
+    cb.unit_ids = {unit};
+    return cb;
+}
+
+SimCallbackEntry process_info(const char* action, const char* value, EntityId unit) {
+    SimCallbackEntry cb;
+    cb.func_name = osc::sim::kProcessInfoCallback;
+    cb.args["Action"] = std::string(action);
+    cb.args["Value"] = std::string(value);
     cb.unit_ids = {unit};
     return cb;
 }
@@ -489,6 +500,7 @@ TEST_CASE("The UI's unit settings apply in a beat, with their script hooks", "[s
     CallbackSim w;
     const EntityId id = w.spawn();
     w.unit(id).economy().consumption_active = true;
+    w.unit(id).add_toggle_cap("RULEUTC_IntelToggle");
 
     w.sim.submit_callback(setting("Paused", true, id));
     CHECK_FALSE(w.unit(id).is_paused()); // not between ticks
@@ -540,6 +552,44 @@ TEST_CASE("Unit settings out of range are ignored", "[simcallback]") {
     CHECK(w.unit(id).fire_state() == 2);
 }
 
+TEST_CASE("A script-bit setting takes the unit's toggle cap, and none aboard a transport",
+          "[simcallback][scriptbit]") {
+    const bool loaded = GENERATE(false, true);
+    CAPTURE(loaded);
+    CallbackSim w;
+    const EntityId id = w.spawn();
+    const EntityId carrier = w.spawn();
+    const auto set_bit = [&](bool on) {
+        w.sim.submit_callback(setting("ScriptBit", on, id, 5.0));
+        w.sim.tick();
+    };
+    set_bit(true);
+    CHECK_FALSE(w.unit(id).get_script_bit(5));
+    w.unit(id).add_toggle_cap("RULEUTC_StealthToggle");
+    set_bit(true);
+    CHECK(w.unit(id).get_script_bit(5));
+    w.unit(id).remove_toggle_cap("RULEUTC_StealthToggle");
+    set_bit(false);
+    CHECK(w.unit(id).get_script_bit(5));
+
+    w.unit(id).add_toggle_cap("RULEUTC_StealthToggle");
+    if (loaded) {
+        w.unit(id).set_transport_id(carrier);
+    } else {
+        w.unit(id).set_parent(carrier, 0);
+    }
+    w.unit(id).set_unit_state("Attached", true);
+    set_bit(false);
+    CHECK_FALSE(w.unit(id).get_script_bit(5));
+    w.unit(carrier).add_category("TRANSPORTATION");
+    set_bit(true);
+    CHECK_FALSE(w.unit(id).get_script_bit(5));
+    w.unit(id).set_unit_state("Attached", false);
+    set_bit(true);
+    CHECK(w.unit(id).get_script_bit(5));
+    CHECK(w.hooks() == "OnScriptBitSet5,OnScriptBitClear5,OnScriptBitSet5");
+}
+
 TEST_CASE("ProcessInfo's pause and auto mode call the same hooks", "[simcallback]") {
     CallbackSim w;
     const EntityId id = w.spawn();
@@ -560,6 +610,205 @@ TEST_CASE("ProcessInfo's pause and auto mode call the same hooks", "[simcallback
     CHECK(w.unit(id).auto_mode());
     CHECK(w.unit(id).repeat_queue());
     CHECK(w.hooks() == "OnPaused,OnAutoModeOn");
+}
+
+TEST_CASE("ProcessInfo sets the fire state, toggles a script bit and orders a missile",
+          "[simcallback]") {
+    struct Pair {
+        const char* action;
+        const char* value;
+        bool (*took)(const Unit&);
+    };
+    const Pair pair = GENERATE(
+        Pair{"SetFireState", "HoldFire", [](const Unit& u) { return u.fire_state() == 1; }},
+        Pair{"SetFireState", "HoldGround", [](const Unit& u) { return u.fire_state() == 2; }},
+        Pair{"ToggleScriptBit", "5", [](const Unit& u) { return u.get_script_bit(5); }},
+        Pair{"SiloBuildTactical", "add",
+             [](const Unit& u) { return u.silo_build_count(false) == 1; }},
+        Pair{"SiloBuildNuke", "add", [](const Unit& u) { return u.silo_build_count(true) == 1; }});
+    const bool sent = GENERATE(false, true);
+    CAPTURE(pair.action, pair.value, sent);
+    CallbackSim w;
+    const EntityId id = w.spawn();
+    w.unit(id).add_toggle_cap("RULEUTC_StealthToggle");
+    for (const bool nuke : {false, true}) {
+        auto launcher = std::make_unique<osc::sim::Weapon>();
+        launcher->enabled = true;
+        launcher->counted_projectile = true;
+        launcher->nuke_weapon = nuke;
+        launcher->max_projectile_storage = 5;
+        w.unit(id).add_weapon(std::move(launcher));
+    }
+    if (sent) {
+        w.sim.run_sim_callback(process_info(pair.action, pair.value, id));
+    }
+    CHECK(pair.took(w.unit(id)) == sent);
+}
+
+TEST_CASE("ProcessInfo's SetFireState reads its value as Moho's EFireState", "[simcallback]") {
+    CallbackSim w;
+    const EntityId id = w.spawn();
+    struct Case {
+        const char* value;
+        int from;
+        int to;
+    };
+    for (const Case& c :
+         {Case{"ReturnFire", 2, 0}, Case{"HoldFire", 0, 1}, Case{"HoldGround", 0, 2},
+          Case{"holdground", 0, 2}, Case{"FIRESTATE_HoldFire", 0, 1},
+          Case{"FIRESTATE_HOLDFIRE", 0, 1}, Case{"2", 0, 2}, Case{"0x1", 0, 1},
+          Case{"ReturnFire|HoldGround", 1, 2}, Case{"0|1", 2, 1},
+          // past 2, or Mix (-1, which any OR with it stays): nothing
+          Case{"3", 1, 1}, Case{"HoldFire|HoldGround", 1, 1}, Case{"Mix", 1, 1}, Case{"-1", 1, 1},
+          Case{"Mix|HoldGround", 1, 1},
+          // no fire state: the original sets its 0
+          Case{"firestate_HoldGround", 2, 0}, Case{"Hold", 2, 0}, Case{"", 2, 0},
+          Case{"HoldFire|", 2, 0}, Case{"HoldFire ", 2, 0}}) {
+        INFO(c.value);
+        w.unit(id).set_fire_state(c.from);
+        w.sim.submit_callback(process_info("SetFireState", c.value, id));
+        w.sim.tick();
+        CHECK(w.unit(id).fire_state() == c.to);
+    }
+}
+
+TEST_CASE("ProcessInfo's switches take true and false in any case, and nothing else",
+          "[simcallback]") {
+    CallbackSim w;
+    const EntityId id = w.spawn();
+    struct Switch {
+        const char* key;
+        bool (*read)(const Unit&);
+    };
+    for (const Switch& s :
+         {Switch{"SetPaused", [](const Unit& u) { return u.is_paused(); }},
+          Switch{"SetAutoMode", [](const Unit& u) { return u.auto_mode(); }},
+          Switch{"SetAutoSurfaceMode", [](const Unit& u) { return u.auto_surface_mode(); }},
+          Switch{"SetRepeatQueue", [](const Unit& u) { return u.repeat_queue(); }}}) {
+        INFO(s.key);
+        const auto send = [&](const char* value) {
+            w.sim.submit_callback(process_info(s.key, value, id));
+            w.sim.tick();
+            return s.read(w.unit(id));
+        };
+        CHECK(send("TRUE"));
+        for (const char* neither : {"", "0", "off", "falsey", "false "}) {
+            INFO(neither);
+            CHECK(send(neither));
+        }
+        CHECK_FALSE(send("False"));
+        CHECK_FALSE(send("1"));
+        CHECK(send("true"));
+        CHECK_FALSE(send("false"));
+    }
+    CHECK(w.hooks() == "OnPaused,OnUnpaused,OnPaused,OnUnpaused,"
+                       "OnAutoModeOn,OnAutoModeOff,OnAutoModeOn,OnAutoModeOff");
+}
+
+TEST_CASE("ProcessInfo's silo builds are ordered by the value add", "[simcallback][silo]") {
+    CallbackSim w;
+    const EntityId id = w.spawn();
+    for (const bool nuke : {false, true}) {
+        auto launcher = std::make_unique<osc::sim::Weapon>();
+        launcher->enabled = true;
+        launcher->counted_projectile = true;
+        launcher->nuke_weapon = nuke;
+        launcher->max_projectile_storage = 5;
+        w.unit(id).add_weapon(std::move(launcher));
+    }
+    w.sim.run_sim_callback(process_info("SiloBuildTactical", "add", id));
+    CHECK(w.unit(id).silo_build_count(false) == 1);
+    CHECK(w.unit(id).silo_build_count(true) == 0);
+    w.sim.run_sim_callback(process_info("SiloBuildNuke", "ADD", id));
+    w.sim.run_sim_callback(process_info("silobuildnuke", "Add", id));
+    CHECK(w.unit(id).silo_build_count(false) == 1);
+    CHECK(w.unit(id).silo_build_count(true) == 2);
+    for (const char* other : {"", "true", "remove", "add "}) {
+        w.sim.run_sim_callback(process_info("SiloBuildTactical", other, id));
+        w.sim.run_sim_callback(process_info("SiloBuildNuke", other, id));
+    }
+    CHECK(w.unit(id).silo_build_count(false) == 1);
+    CHECK(w.unit(id).silo_build_count(true) == 2);
+}
+
+TEST_CASE("ProcessInfo's ToggleScriptBit flips a bit by its index", "[simcallback][scriptbit]") {
+    CallbackSim w;
+    const EntityId id = w.spawn();
+    const EntityId carrier = w.spawn();
+    const auto flip = [&](const char* value) {
+        w.sim.submit_callback(process_info("ToggleScriptBit", value, id));
+        w.sim.tick();
+        return w.unit(id).script_bits();
+    };
+    CHECK(flip("5") == 0);
+    w.unit(id).add_toggle_cap("RULEUTC_ShieldToggle");
+    w.unit(id).add_toggle_cap("RULEUTC_StealthToggle");
+    CHECK(flip("5") == 1u << 5);
+    CHECK(flip("4") == 1u << 5);
+    CHECK(flip("5") == 0);
+    CHECK(flip(" 5th") == 1u << 5);  // as atoi reads it
+    CHECK(flip("stealth") == 0x21u); // 0 to atoi
+    w.unit(id).remove_toggle_cap("RULEUTC_StealthToggle");
+    CHECK(flip("5") == 0x21u);
+
+    w.unit(id).set_parent(carrier, 0);
+    w.unit(id).set_unit_state("Attached", true);
+    CHECK(flip("0") == 0x20u);
+    w.unit(carrier).add_category("TRANSPORTATION");
+    CHECK(flip("0") == 0x20u);
+    w.unit(id).set_unit_state("Attached", false);
+    CHECK(flip("0") == 0x21u);
+    CHECK(w.hooks() == "OnScriptBitSet5,OnScriptBitClear5,OnScriptBitSet5,OnScriptBitSet0,"
+                       "OnScriptBitClear0,OnScriptBitSet0");
+}
+
+TEST_CASE("ProcessInfo's keys match in any case", "[simcallback]") {
+    CallbackSim w;
+    const EntityId id = w.spawn();
+    w.unit(id).add_toggle_cap("RULEUTC_CloakToggle");
+    w.sim.submit_callback(process_info("setfirestate", "HoldGround", id));
+    w.sim.submit_callback(process_info("SETPAUSED", "true", id));
+    w.sim.submit_callback(process_info("setAutoMode", "true", id));
+    w.sim.submit_callback(process_info("SetAutosurfaceMode", "true", id));
+    w.sim.submit_callback(process_info("setrepeatqueue", "true", id));
+    w.sim.submit_callback(process_info("customname", "Fred", id));
+    w.sim.submit_callback(process_info("togglescriptbit", "8", id));
+    w.sim.submit_callback(process_info("SetFireStates", "HoldFire", id));
+    w.sim.tick();
+    CHECK(w.unit(id).fire_state() == 2);
+    CHECK(w.unit(id).is_paused());
+    CHECK(w.unit(id).auto_mode());
+    CHECK(w.unit(id).auto_surface_mode());
+    CHECK(w.unit(id).repeat_queue());
+    CHECK(w.unit(id).custom_name() == "Fred");
+    CHECK(w.unit(id).get_script_bit(8));
+}
+
+TEST_CASE("ProcessInfo leaves a dying unit alone", "[simcallback]") {
+    CallbackSim w;
+    const EntityId dying = w.spawn();
+    const EntityId live = w.spawn();
+    for (const EntityId id : {dying, live}) {
+        w.unit(id).add_toggle_cap("RULEUTC_ShieldToggle");
+    }
+    w.unit(dying).begin_dying();
+    for (const auto& [key, value] :
+         {std::pair{"SetFireState", "HoldFire"}, std::pair{"SetRepeatQueue", "true"},
+          std::pair{"SetAutoMode", "true"}, std::pair{"CustomName", "Fred"},
+          std::pair{"ToggleScriptBit", "0"}}) {
+        SimCallbackEntry cb = process_info(key, value, dying);
+        cb.unit_ids.push_back(live);
+        w.sim.run_sim_callback(cb);
+    }
+    CHECK(w.unit(dying).fire_state() == 0);
+    CHECK_FALSE(w.unit(dying).repeat_queue());
+    CHECK_FALSE(w.unit(dying).auto_mode());
+    CHECK(w.unit(dying).custom_name().empty());
+    CHECK(w.unit(dying).script_bits() == 0);
+    CHECK(w.unit(live).fire_state() == 1);
+    CHECK(w.unit(live).repeat_queue());
+    CHECK(w.unit(live).custom_name() == "Fred");
+    CHECK(w.hooks() == "OnAutoModeOn,OnScriptBitSet0");
 }
 
 TEST_CASE("The UI pauses only a unit with RULEUCC_Pause or RULEUTC_GenericToggle",
@@ -650,7 +899,8 @@ TEST_CASE("The sync checksum sees a unit setting", "[simcallback][sync]") {
     a.unit(ua).set_paused(true);
     CHECK(a.sim.compute_sync_checksum() != b.sim.compute_sync_checksum());
     a.unit(ua).set_paused(false);
-    a.unit(ua).set_script_bit(5, true);
+    a.unit(ua).add_toggle_cap("RULEUTC_StealthToggle");
+    a.unit(ua).set_script_bit(5, true, nullptr);
     CHECK(a.sim.compute_sync_checksum() != b.sim.compute_sync_checksum());
 }
 

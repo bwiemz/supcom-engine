@@ -1121,28 +1121,6 @@ static i32 toggle_cap_to_bit(const char* name) {
     return -1;
 }
 
-/// Fire OnScriptBitSet(bit) or OnScriptBitClear(bit) Lua callback on a unit.
-static void fire_script_bit_callback(lua_State* L, sim::Unit* u, i32 bit, bool set) {
-    if (!u || u->lua_table_ref() < 0) return;
-    lua_rawgeti(L, LUA_REGISTRYINDEX, u->lua_table_ref());
-    int tbl = lua_gettop(L);
-    lua_pushstring(L, set ? "OnScriptBitSet" : "OnScriptBitClear");
-    lua_gettable(L, tbl);
-    if (lua_isfunction(L, -1)) {
-        lua_pushvalue(L, tbl); // self
-        lua_pushnumber(L, static_cast<lua_Number>(bit));
-        if (lua_pcall(L, 2, 0, 0) != 0) {
-            spdlog::warn("{} error: {}",
-                         set ? "OnScriptBitSet" : "OnScriptBitClear",
-                         lua_tostring(L, -1));
-            lua_pop(L, 1);
-        }
-    } else {
-        lua_pop(L, 1); // non-function
-    }
-    lua_pop(L, 1); // tbl
-}
-
 // SetScriptBit(self, capNameOrBit, value)
 static int unit_SetScriptBit(lua_State* L) {
     auto* u = check_unit(L);
@@ -1158,14 +1136,7 @@ static int unit_SetScriptBit(lua_State* L) {
     }
     if (bit < 0 || bit > 8) return 0;
 
-    bool value = lua_toboolean(L, 3) != 0;
-    bool old_value = u->get_script_bit(bit);
-    u->set_script_bit(bit, value);
-
-    // Only fire callback if state actually changed (prevents infinite recursion)
-    if (value != old_value) {
-        fire_script_bit_callback(L, u, bit, value);
-    }
+    u->set_script_bit(bit, lua_toboolean(L, 3) != 0, L);
     return 0;
 }
 
@@ -1200,9 +1171,7 @@ static int unit_ToggleScriptBit(lua_State* L) {
     }
     if (bit < 0 || bit > 8) return 0;
 
-    u->toggle_script_bit(bit);
-    bool new_value = u->get_script_bit(bit);
-    fire_script_bit_callback(L, u, bit, new_value);
+    u->toggle_script_bit(bit, L);
     return 0;
 }
 
