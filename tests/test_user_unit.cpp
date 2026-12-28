@@ -1353,6 +1353,7 @@ TEST_CASE("A selected unit's settings, Stop and its army's build restrictions re
         auto u = std::make_unique<osc::sim::Unit>();
         u->set_army(army);
         u->add_command_cap("RULEUCC_Pause");
+        u->add_toggle_cap("RULEUTC_ShieldToggle");
         const osc::sim::EntityId id = sim.entity_registry().register_entity(std::move(u));
         ids[static_cast<size_t>(army)] = id;
         lua_newtable(S);

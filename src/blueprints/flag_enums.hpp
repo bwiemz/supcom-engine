@@ -35,6 +35,9 @@ extern const FlagEnum kBallisticArcEnum;     ///< ERuleBPUnitWeaponBallisticArc
 extern const FlagEnum kTargetTypeEnum;       ///< ERuleBPUnitWeaponTargetType
 extern const FlagEnum kCollisionShapeEnum;   ///< ECollisionShape
 
+/// REnumType::SetLexical; nothing for text Moho can't read.
+std::optional<u32> parse_flag_enum(const FlagEnum& e, std::string_view text);
+
 /// The value at `index` as SCR_LuaBuildObject reads it (REnumType::SetLexical);
 /// nothing for nil or what Moho can't read.
 std::optional<u32> read_flag_enum(lua_State* L, int index, const FlagEnum& e);
