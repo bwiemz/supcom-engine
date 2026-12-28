@@ -3,6 +3,7 @@
 // replays -- never applied locally between beats.
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "blueprints/blueprint_store.hpp"
 #include "core/game_state.hpp"
@@ -489,6 +490,7 @@ TEST_CASE("The UI's unit settings apply in a beat, with their script hooks", "[s
     CallbackSim w;
     const EntityId id = w.spawn();
     w.unit(id).economy().consumption_active = true;
+    w.unit(id).add_toggle_cap("RULEUTC_IntelToggle");
 
     w.sim.submit_callback(setting("Paused", true, id));
     CHECK_FALSE(w.unit(id).is_paused()); // not between ticks
@@ -538,6 +540,44 @@ TEST_CASE("Unit settings out of range are ignored", "[simcallback]") {
     w.sim.submit_callback(setting("FireState", 2.0, id));
     w.sim.tick();
     CHECK(w.unit(id).fire_state() == 2);
+}
+
+TEST_CASE("A script-bit setting takes the unit's toggle cap, and none aboard a transport",
+          "[simcallback][scriptbit]") {
+    const bool loaded = GENERATE(false, true);
+    CAPTURE(loaded);
+    CallbackSim w;
+    const EntityId id = w.spawn();
+    const EntityId carrier = w.spawn();
+    const auto set_bit = [&](bool on) {
+        w.sim.submit_callback(setting("ScriptBit", on, id, 5.0));
+        w.sim.tick();
+    };
+    set_bit(true);
+    CHECK_FALSE(w.unit(id).get_script_bit(5));
+    w.unit(id).add_toggle_cap("RULEUTC_StealthToggle");
+    set_bit(true);
+    CHECK(w.unit(id).get_script_bit(5));
+    w.unit(id).remove_toggle_cap("RULEUTC_StealthToggle");
+    set_bit(false);
+    CHECK(w.unit(id).get_script_bit(5));
+
+    w.unit(id).add_toggle_cap("RULEUTC_StealthToggle");
+    if (loaded) {
+        w.unit(id).set_transport_id(carrier);
+    } else {
+        w.unit(id).set_parent(carrier, 0);
+    }
+    w.unit(id).set_unit_state("Attached", true);
+    set_bit(false);
+    CHECK_FALSE(w.unit(id).get_script_bit(5));
+    w.unit(carrier).add_category("TRANSPORTATION");
+    set_bit(true);
+    CHECK_FALSE(w.unit(id).get_script_bit(5));
+    w.unit(id).set_unit_state("Attached", false);
+    set_bit(true);
+    CHECK(w.unit(id).get_script_bit(5));
+    CHECK(w.hooks() == "OnScriptBitSet5,OnScriptBitClear5,OnScriptBitSet5");
 }
 
 TEST_CASE("ProcessInfo's pause and auto mode call the same hooks", "[simcallback]") {
@@ -650,7 +690,8 @@ TEST_CASE("The sync checksum sees a unit setting", "[simcallback][sync]") {
     a.unit(ua).set_paused(true);
     CHECK(a.sim.compute_sync_checksum() != b.sim.compute_sync_checksum());
     a.unit(ua).set_paused(false);
-    a.unit(ua).set_script_bit(5, true);
+    a.unit(ua).add_toggle_cap("RULEUTC_StealthToggle");
+    a.unit(ua).set_script_bit(5, true, nullptr);
     CHECK(a.sim.compute_sync_checksum() != b.sim.compute_sync_checksum());
 }
 

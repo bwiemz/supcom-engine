@@ -70,22 +70,6 @@ template <typename Fn> void for_each_unit(SimState& sim, const SimCallbackEntry&
     }
 }
 
-/// self:OnScriptBitSet(bit) / OnScriptBitClear(bit).
-void script_bit_hook(lua_State* L, const Unit& u, i32 bit, bool set) {
-    if (u.lua_table_ref() < 0) return;
-    const char* name = set ? "OnScriptBitSet" : "OnScriptBitClear";
-    lua_rawgeti(L, LUA_REGISTRYINDEX, u.lua_table_ref());
-    const int self = lua_gettop(L);
-    lua_pushstring(L, name);
-    lua_gettable(L, self);
-    if (lua_isfunction(L, -1)) {
-        lua_pushvalue(L, self);
-        lua_pushnumber(L, bit);
-        if (lua_pcall(L, 2, 0, 0) != 0) spdlog::warn("{} error: {}", name, lua_tostring(L, -1));
-    }
-    lua_settop(L, self - 1);
-}
-
 // A setting applies to each unit, and a unit whose setting changes gets the
 // script hook Moho calls for it.
 
@@ -93,12 +77,6 @@ void set_auto_mode(lua_State* L, Unit& u, bool v) {
     if (u.auto_mode() == v) return;
     u.set_auto_mode(v);
     u.call_lua_method(L, v ? "OnAutoModeOn" : "OnAutoModeOff");
-}
-
-void set_script_bit(lua_State* L, Unit& u, i32 bit, bool v) {
-    if (u.get_script_bit(bit) == v) return;
-    u.set_script_bit(bit, v);
-    script_bit_hook(L, u, bit, v);
 }
 
 /// The UI's unit settings (kUnitSettingCallback).
@@ -121,7 +99,7 @@ void unit_setting(SimState& sim, lua_State* L, const SimCallbackEntry& cb) {
     } else if (name == "ScriptBit" && flag && bit && *bit >= 0 && *bit <= 8 &&
                *bit == static_cast<f64>(static_cast<i32>(*bit))) {
         const auto b = static_cast<i32>(*bit);
-        for_each_unit(sim, cb, [&](Unit& u) { set_script_bit(L, u, b, *flag); });
+        for_each_unit(sim, cb, [&](Unit& u) { u.set_script_bit(b, *flag, L); });
     } else {
         spdlog::warn("unit setting: unsupported '{}'", name);
     }

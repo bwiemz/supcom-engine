@@ -1516,6 +1516,78 @@ TEST_CASE("unit:SetPaused pauses only a unit with RULEUCC_Pause or RULEUTC_Gener
 
 namespace {
 
+struct ScriptBitHarness : BuildRuleHarness {
+    ScriptBitHarness() {
+        run("M = moho.unit_methods heard = {}\n"
+            "u = CreateUnit('test_tank', 1, 0, 0, 0)\n"
+            "u.OnScriptBitSet = function(self, bit) table.insert(heard, 'set' .. bit) end\n"
+            "u.OnScriptBitClear = function(self, bit) table.insert(heard, 'clear' .. bit) end\n");
+    }
+    void run(const std::string& code) {
+        const auto r = state.do_string(code);
+        if (!r) {
+            FAIL(r.error().message);
+        }
+    }
+    std::string text(const std::string& expr) {
+        run("__osc_text = tostring(" + expr + ")");
+        lua_State* L = state.raw();
+        lua_getglobal(L, "__osc_text");
+        std::string out = lua_tostring(L, -1);
+        lua_pop(L, 1);
+        return out;
+    }
+    std::string heard() { return text("table.concat(heard, ',')"); }
+};
+
+} // namespace
+
+TEST_CASE("A script switches only the script bits the unit has the toggle cap for",
+          "[session][scriptbit]") {
+    ScriptBitHarness h;
+    h.run("M.SetScriptBit(u, 'RULEUTC_ShieldToggle', true) "
+          "M.ToggleScriptBit(u, 'RULEUTC_ShieldToggle')");
+    CHECK(h.text("M.GetScriptBit(u, 'RULEUTC_ShieldToggle')") == "false");
+    CHECK(h.heard().empty());
+
+    h.run("M.AddToggleCap(u, 'RULEUTC_ShieldToggle') "
+          "M.SetScriptBit(u, 'RULEUTC_ShieldToggle', true)");
+    CHECK(h.text("M.GetScriptBit(u, 'RULEUTC_ShieldToggle')") == "true");
+    h.run("M.SetScriptBit(u, 'RULEUTC_ShieldToggle', true)");
+    CHECK(h.heard() == "set0");
+    h.run("M.ToggleScriptBit(u, 'RULEUTC_ShieldToggle') "
+          "M.ToggleScriptBit(u, 'RULEUTC_ShieldToggle') "
+          "M.RemoveToggleCap(u, 'RULEUTC_ShieldToggle') "
+          "M.ToggleScriptBit(u, 'RULEUTC_ShieldToggle') "
+          "M.SetScriptBit(u, 'RULEUTC_ShieldToggle', false)");
+    CHECK(h.text("M.GetScriptBit(u, 'RULEUTC_ShieldToggle')") == "true");
+    CHECK(h.heard() == "set0,clear0,set0");
+}
+
+TEST_CASE("A script switches no script bit of a unit aboard a transport", "[session][scriptbit]") {
+    ScriptBitHarness h;
+    h.run("carrier = CreateUnit('test_tank', 1, 0, 0, 0)");
+    h.sim.entity_registry().for_each_unit([](osc::sim::Entity& e) {
+        static_cast<osc::sim::Unit&>(e).set_motion_type("RULEUMT_Land");
+    });
+    h.run("M.AddToggleCap(u, 'RULEUTC_CloakToggle') moho.entity_methods.AttachTo(u, carrier, -1)");
+    REQUIRE(h.text("M.IsUnitState(u, 'Attached')") == "true");
+    h.run("M.ToggleScriptBit(u, 'RULEUTC_CloakToggle')");
+    CHECK(h.heard() == "set8");
+    h.sim.entity_registry().for_each_unit([&](osc::sim::Entity& e) {
+        if (!e.parent_entity_id()) {
+            static_cast<osc::sim::Unit&>(e).add_category("TRANSPORTATION");
+        }
+    });
+    h.run("M.ToggleScriptBit(u, 'RULEUTC_CloakToggle') "
+          "M.SetScriptBit(u, 'RULEUTC_CloakToggle', false)");
+    CHECK(h.heard() == "set8");
+    h.run("moho.entity_methods.DetachFrom(u) M.ToggleScriptBit(u, 'RULEUTC_CloakToggle')");
+    CHECK(h.heard() == "set8,clear8");
+}
+
+namespace {
+
 osc::sim::Unit* enhancing_factory(BuildRuleHarness& h) {
     REQUIRE(h.state.do_string(
         "__blueprints.test_factory.Enhancements = {Gun = {BuildTime = 100, BuildCostMass = 1,"

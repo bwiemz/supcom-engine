@@ -6092,6 +6092,39 @@ void Unit::call_lua_method(lua_State* L, const char* method_name) {
     lua_pop(L, 1); // tbl
 }
 
+void Unit::toggle_script_bit(i32 bit, lua_State* L) {
+    const u32 mask = 1u << (static_cast<u32>(bit) & 31u);
+    if ((toggle_caps_bits_ & mask) == 0) {
+        return;
+    }
+    if (has_unit_state(UnitState::Attached) && registry()) {
+        static const CategoryName kTransportation{"TRANSPORTATION"};
+        const Entity* parent = registry()->find(transport_id_ ? transport_id_ : parent_entity_id());
+        if (parent && parent->is_unit() &&
+            static_cast<const Unit*>(parent)->has_category(kTransportation)) {
+            return;
+        }
+    }
+    script_bits_ ^= static_cast<u16>(mask);
+    request_ui_refresh();
+    if (!L || lua_table_ref() < 0) {
+        return;
+    }
+    const char* hook = (script_bits_ & mask) != 0 ? "OnScriptBitSet" : "OnScriptBitClear";
+    const int top = lua_gettop(L);
+    lua_rawgeti(L, LUA_REGISTRYINDEX, lua_table_ref());
+    lua_pushstring(L, hook);
+    lua_gettable(L, top + 1);
+    if (lua_isfunction(L, -1)) {
+        lua_pushvalue(L, top + 1);
+        lua_pushnumber(L, bit);
+        if (lua_pcall(L, 2, 0, 0) != 0) {
+            spdlog::warn("{} error: {}", hook, lua_tostring(L, -1));
+        }
+    }
+    lua_settop(L, top);
+}
+
 void Unit::notify_focus_assigned(lua_State* L) {
     if (L) {
         call_lua_method(L, "OnAssignedFocusEntity");
