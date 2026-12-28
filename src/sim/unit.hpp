@@ -3349,9 +3349,6 @@ private:
     /// this factory.
     Unit* guard_work_source(Unit& ward, const EntityRegistry& registry) const;
     OrderStep start_assist_build(UnitCommand& cmd, SimContext& ctx);
-    /// The Guard whose task dispatched the factory's own build or upgrade at the head of its
-    /// queue, or null: Moho keeps that Guard ahead of it.
-    const UnitCommand* guard_under_build() const;
     /// A guard's move after its help this tick (Moho's CUnitGuardTask). A
     /// hovering aircraft flies as a winged one, never hanging still
     /// (flies_winged_on_guard): to `winged_goal` when its help set one, else

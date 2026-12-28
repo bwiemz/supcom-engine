@@ -337,8 +337,10 @@ void Unit::clear_commands(SimContext& ctx, std::optional<CommandType> issued) {
 namespace {
 
 bool queued_build(const UnitCommand& c) {
-    return c.type == CommandType::BuildFactory || c.type == CommandType::Upgrade ||
-           (c.type == CommandType::BuildMobile && !c.blueprint_id.empty());
+    if (c.type == CommandType::BuildFactory || c.type == CommandType::Upgrade) {
+        return !c.from_guard;
+    }
+    return c.type == CommandType::BuildMobile && !c.blueprint_id.empty();
 }
 
 bool upgrades_to(lua_State* L, const std::string& from, const std::string& to) {
@@ -441,7 +443,7 @@ void Unit::prune_upgrade_chain(lua_State* L) {
     std::vector<std::string> stages{blueprint_id()};
     for (auto it = command_queue_.begin(); it != command_queue_.end();) {
         bool keep = true;
-        if (it->type == CommandType::Upgrade) {
+        if (it->type == CommandType::Upgrade && !it->from_guard) {
             keep = upgrades_to(L, stages.back(), it->blueprint_id);
             if (keep) {
                 stages.push_back(it->blueprint_id);
@@ -478,11 +480,11 @@ void Unit::remove_command(u32 id, SimContext& ctx) {
         return;
     }
     const bool unmade = mobile_build_unmade();
+    const bool factory_build = building_factory_order();
+    const bool upgrade = upgrading();
     while (command_queue_.front().from_guard) {
         command_queue_.pop_front();
     }
-    const bool factory_build = building_factory_order();
-    const bool upgrade = upgrading();
     const bool enhancing = command_queue_.front().type == CommandType::Enhance && is_enhancing();
     command_queue_.pop_front();
     abort_move();
