@@ -170,6 +170,9 @@ TEST_CASE("LAN lobby data, ejection, departures and failures (M218a)", "[lobby][
         b = NewLobby('Bob') b:JoinGame('127.0.0.1:' .. port, 'Bob', nil)
     )"));
     REQUIRE(w.until("a.me ~= nil and b.me ~= nil and table.getn(a:GetPeers()) == 2"));
+    REQUIRE(w.run(R"(
+        assert((a.me == '1' and b.me == '2') or (a.me == '2' and b.me == '1'), a.me .. ', ' .. b.me)
+    )"));
 
     // Data to one player, and to all: tables whole, the sender named
     REQUIRE(w.run(R"(
@@ -181,7 +184,7 @@ TEST_CASE("LAN lobby data, ejection, departures and failures (M218a)", "[lobby][
         local fromA, fromHost = b.got[1], b.got[2]
         if fromA.Type ~= 'SetPlayerOption' then fromA, fromHost = fromHost, fromA end
         assert(fromA.Slot == 2 and fromA.Options.Faction == 3)
-        assert(fromA.SenderID == '1' and fromA.SenderName == 'Alice')
+        assert(fromA.SenderID == a.me and fromA.SenderName == 'Alice')
         assert(fromHost.Text == 'hello' and fromHost.SenderID == '0' and fromHost.SenderName == 'Host')
         assert(a.got[1].Text == 'hello')
         assert(host.got == nil, 'the host sent it: not to itself')
@@ -192,13 +195,13 @@ TEST_CASE("LAN lobby data, ejection, departures and failures (M218a)", "[lobby][
     REQUIRE(w.until("b.ejected ~= nil and a.left ~= nil"));
     REQUIRE(w.run(R"(
         assert(b.ejected == 'KickedByHost')
-        assert(a.left[1] == 'Bob' and a.left[2] == '2')
+        assert(a.left[1] == 'Bob' and a.left[2] == b.me)
         assert(table.getn(host:GetPeers()) == 1)
     )"));
 
     // A player leaves; then the host
     REQUIRE(w.run("a:Destroy()"));
-    REQUIRE(w.until("host.left ~= nil and host.left[2] == '1'"));
+    REQUIRE(w.until("host.left ~= nil and host.left[2] == a.me"));
     REQUIRE(w.run(R"(
         c = NewLobby('Carol') c:JoinGame('127.0.0.1:' .. port, 'Carol', nil)
     )"));
@@ -368,9 +371,10 @@ TEST_CASE("LaunchGame starts the game over the lobby's connections (M218c)", "[l
     REQUIRE(w.run(R"(
         port = host:GetLocalPort()
         a = NewLobby('Alice') a:JoinGame('127.0.0.1:' .. port, 'Alice', nil)
-        b = NewLobby('Bob') b:JoinGame('127.0.0.1:' .. port, 'Bob', nil)
     )"));
-    REQUIRE(w.until("a.me == '1' and b.me == '2'"));
+    REQUIRE(w.until("a.me == '1'"));
+    REQUIRE(w.run("b = NewLobby('Bob') b:JoinGame('127.0.0.1:' .. port, 'Bob', nil)"));
+    REQUIRE(w.until("b.me == '2'"));
 
     // What can't launch: the lobby stays
     REQUIRE(w.run(R"(
@@ -958,9 +962,10 @@ TEST_CASE("Another player's eject shows in ejectedBy; this one ejects for itself
     REQUIRE(w.run(R"(
         port = host:GetLocalPort()
         a = NewLobby('Alice') a:JoinGame('127.0.0.1:' .. port, 'Alice', nil)
-        b = NewLobby('Bob') b:JoinGame('127.0.0.1:' .. port, 'Bob', nil)
     )"));
-    REQUIRE(w.until("a.me == '1' and b.me == '2'"));
+    REQUIRE(w.until("a.me == '1'"));
+    REQUIRE(w.run("b = NewLobby('Bob') b:JoinGame('127.0.0.1:' .. port, 'Bob', nil)"));
+    REQUIRE(w.until("b.me == '2'"));
     REQUIRE(w.run(R"(
         function GameInfo()
             return Config('/maps/two/two_scenario.lua', {
