@@ -278,6 +278,15 @@ TEST_CASE("WorldView:GetScreenPos and ProjectMultiple put world points on the vi
     REQUIRE_FALSE(r.ok());
     CHECK(r.error().message.find("(vector2f|nil) = GetScreenPos(unit)\n  expected 2 args, but "
                                  "got 1") != std::string::npos);
+    for (const char* call :
+         {"moho.UIWorldView.GetScreenPos(view, 5)", "moho.UIWorldView.GetScreenPos(view, {})"}) {
+        INFO(call);
+        r = ui.do_string(call);
+        REQUIRE_FALSE(r.ok());
+        CHECK(r.error().message.find(
+                  "Expected a game object. (Did you call with '.' instead of ':'?)") !=
+              std::string::npos);
+    }
     r = ui.do_string("moho.UIWorldView.ProjectMultiple(view, 5)");
     REQUIRE_FALSE(r.ok());
     CHECK(r.error().message.find("table expected.") != std::string::npos);

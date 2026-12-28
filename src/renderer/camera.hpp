@@ -23,8 +23,8 @@ struct CameraInput {
     bool insert = false, del = false, space = false;
     bool control = false, alt = false;
     bool middle = false; ///< the middle button
-    /// A campaign's cinematic (gamemain.IsNISMode): a middle-button drag
-    /// doesn't pan (CameraImpl::CameraPan)
+    /// A campaign's cinematic (gamemain.IsNISMode): nothing pans
+    /// (CameraImpl::CameraPan)
     bool nis = false;
     /// The cursor on the screen's edges (windowed, focused and over it).
     bool at_left = false, at_right = false, at_top = false, at_bottom = false;
@@ -69,9 +69,9 @@ public:
     static constexpr f32 kFarPitchDeg = 89.9f;
     static constexpr f32 kNearFovDeg = 65.0f;
     static constexpr f32 kFarFovDeg = 60.0f;
-    static constexpr f32 kZoomAmount = 0.05f;
-    static constexpr f32 kZoomSpeedLarge = 8.0f;
-    static constexpr f32 kZoomSpeedSmall = 1.0f;
+    static constexpr f32 kZoomAmount = 0.4f;
+    static constexpr f32 kZoomSpeedLarge = 5.0f;
+    static constexpr f32 kZoomSpeedSmall = 0.5f;
     static constexpr f32 kSpinSpeedDeg = 360.0f;
     static constexpr f32 kMinSpinPitch = 0.1f;
     static constexpr f32 kMaxSpinPitch = 1.5607964f;
@@ -123,7 +123,8 @@ public:
         pivot_x_ = screen_x;
         pivot_y_ = screen_y;
     }
-    /// CameraPan: a drag of (dx, dy) pixels across the ground.
+    /// CameraPan: a drag of (dx, dy) pixels across the ground, from a place
+    /// (TargetNothing).
     void pan(f32 dx, f32 dy);
     /// CameraSpin: (dx, dy) pixels of turn and tilt.
     void spin(f32 dx, f32 dy);
