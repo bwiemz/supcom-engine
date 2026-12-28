@@ -56,10 +56,21 @@ public:
         FollowingLeader ///< (formations: not yet)
     };
 
+    /// Its unit, whose alt footprint Moho's ResetPathState clears and RequestPath chooses.
+    class Owner {
+    public:
+        virtual void on_path_reset() = 0;
+        virtual void on_path_request(PathNavigator& nav) = 0;
+
+    protected:
+        ~Owner() = default;
+    };
+
     PathNavigator() = default;
     PathNavigator(const PathNavigator&) = delete;
     PathNavigator& operator=(const PathNavigator&) = delete;
 
+    void set_owner(Owner* owner) { owner_ = owner; }
     void set_unit(const blueprints::Footprint& fp, i32 footprint_class, bool on_water);
     /// CAiNavigatorLand::ApplyGoalAndStartPathing: drop the old goal, take
     /// `goal`, note the unit's cell at (x, z), and ask next tick.
@@ -122,6 +133,7 @@ private:
         bool blocker_tried = false;
     };
 
+    NavQueryCtx query_ctx() const;
     const BlockerOwner* resolve_blocker_owner(NavQueryCtx* ctx) const;
 
     // Moho's helpers (CAiPathNavigator.cpp's file-local functions).
@@ -155,6 +167,7 @@ private:
 
     PathFinder finder_;
     PathWorld world_;
+    Owner* owner_ = nullptr;
     // What every tick's update reads, together.
     PathQueue* queue_ = nullptr;
     std::vector<Cell> path_;

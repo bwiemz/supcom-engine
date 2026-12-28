@@ -28,7 +28,7 @@ void Navigator::set_goal(const Vector3& pos, const map::Pathfinder* pathfinder,
     ended_ = false;
     // Moho pathing: the goal is taken up by navigate() in the next army phase, where its
     // footprint is to hand (Moho's SetGoal only sets it thinking).
-    if (sim_ && sim_->moho_pathing() && sim_->path_tables() && layer != "Air") {
+    if (takes_moho_goals() && layer != "Air") {
         moho_regoal_ = moho_regoal_ || (anew && moho_active_ && moho_steering_);
         const bool same = moho_active_ && !moho_regoal_ && pos.x == goal_.x && pos.z == goal_.z &&
                           (square != nullptr) == moho_square_set_;
@@ -221,6 +221,30 @@ bool Navigator::update(Unit& unit, f32 max_speed, f64 dt, const map::Terrain* te
         return drive_moho(unit, max_speed, dt, terrain);
     }
     return drive(unit, max_speed, dt, terrain);
+}
+
+bool Navigator::takes_moho_goals() const {
+    return sim_ && sim_->moho_pathing() && sim_->path_tables();
+}
+
+void Navigator::on_path_reset() {
+    if (owner_ && owner_->is_unit() && takes_moho_goals()) {
+        static_cast<Unit*>(owner_)->drop_alt_footprint();
+    }
+}
+
+void Navigator::on_path_request(path::PathNavigator& nav) {
+    if (!owner_ || !owner_->is_unit() || !sim_) {
+        return;
+    }
+    auto& unit = *static_cast<Unit*>(owner_);
+    unit.drop_alt_footprint();
+    const blueprints::Footprint& fp = unit.footprint();
+    const OccupancyRect& at = nav.goal().outer;
+    const Vector3 anchor{static_cast<f32>(at.x0) + static_cast<f32>(fp.size_x) * 0.5f, goal_.y,
+                         static_cast<f32>(at.z0) + static_cast<f32>(fp.size_z) * 0.5f};
+    unit.choose_alt_footprint(anchor, sim_->sim_context(), true);
+    nav.set_unit(unit.footprint(), unit.footprint_class(), unit.layer_enum() == UnitLayer::Water);
 }
 
 void Navigator::reset_moho(bool keep_spline) {
