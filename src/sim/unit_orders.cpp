@@ -2830,7 +2830,8 @@ OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ
     const bool under_construction = static_cast<const Unit&>(*rtarget).is_being_built();
     if ((!under_construction && !cmd.silo_assist && rtarget->health() >= rtarget->max_health() &&
          !static_cast<Unit*>(rtarget)->shield_needs_repair(registry, L) &&
-         !static_cast<const Unit&>(*rtarget).enhances()) ||
+         !static_cast<const Unit&>(*rtarget).enhances() &&
+         !static_cast<const Unit&>(*rtarget).short_of_fuel()) ||
         !static_cast<const Unit&>(*rtarget).holds_for_repair()) {
         return let_go();
     }
@@ -2877,7 +2878,8 @@ OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ
         }
     }
     // CUnitRepairTask::Execute, Waiting to Starting
-    if (!cmd.reached) {
+    const bool arrives = !cmd.reached;
+    if (arrives) {
         cmd.reached = true;
         abort_move();
     }
@@ -2887,10 +2889,11 @@ OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ
         if (order_step_ended() || !still_heads(cmd, order_id)) {
             return done();
         }
-        return order_repair_construction(cmd, dt, ctx, econ_eff, *static_cast<Unit*>(rtarget));
+        return order_repair_construction(cmd, dt, ctx, econ_eff, *static_cast<Unit*>(rtarget),
+                                         arrives);
     }
     if (cmd.silo_assist) {
-        return order_silo_assist(cmd, dt, ctx, econ_eff, *static_cast<Unit*>(rtarget));
+        return order_silo_assist(cmd, dt, ctx, econ_eff, *static_cast<Unit*>(rtarget), arrives);
     }
 
     if (build_target_id_ == cmd.target_id) {
@@ -2901,7 +2904,7 @@ OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ
     if (repair_target_id_ != target_id) {
         if (is_repairing()) stop_repairing(L, registry);
         const Vector3 at = rtarget->position();
-        aim_builder_arms_at(static_cast<const Unit&>(*rtarget), L);
+        aim_at_repair(static_cast<const Unit&>(*rtarget), arrives, L);
         if (order_step_ended() || !still_heads(cmd, order_id)) {
             return done();
         }
@@ -2920,8 +2923,15 @@ OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ
     return OrderStep::Hold;
 }
 
+void Unit::aim_at_repair(const Unit& target, bool arrives, lua_State* L) {
+    // CUnitRepairTask aims once, leaving Waiting; without an arm each aim runs OnPrepareArmToBuild
+    if (arrives || has_builder_arm()) {
+        aim_builder_arms_at(target, L);
+    }
+}
+
 OrderStep Unit::order_silo_assist(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff,
-                                  Unit& silo) {
+                                  Unit& silo, bool arrives) {
     const u32 order_id = cmd.command_id;
     const EntityId target_id = cmd.target_id;
     // The scripts it runs may end the unit, or take its order away.
@@ -2937,7 +2947,7 @@ OrderStep Unit::order_silo_assist(UnitCommand& cmd, f64 dt, SimContext& ctx, f32
             stop_repairing(ctx.L, ctx.registry);
         }
         const Vector3 at = silo.position();
-        aim_builder_arms_at(silo, ctx.L);
+        aim_at_repair(silo, arrives, ctx.L);
         if (order_step_ended() || !still_heads(cmd, order_id)) {
             return done();
         }
@@ -2964,7 +2974,9 @@ OrderStep Unit::order_silo_assist(UnitCommand& cmd, f64 dt, SimContext& ctx, f32
     }
     silo_assist_renewed_ = true;
     if (paused_) {
-        work_progress_ = silo.fraction_complete();
+        if (ctx.registry.faf_exe()) {
+            work_progress_ = silo.fraction_complete();
+        }
         return OrderStep::Hold;
     }
     const SiloBuild& missile = silo.silo_build();
@@ -2981,7 +2993,7 @@ OrderStep Unit::order_silo_assist(UnitCommand& cmd, f64 dt, SimContext& ctx, f32
 }
 
 OrderStep Unit::order_repair_construction(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff,
-                                          Unit& target) {
+                                          Unit& target, bool arrives) {
     auto& registry = ctx.registry;
     const u32 order_id = cmd.command_id;
     const EntityId tid = target.entity_id();
@@ -2996,15 +3008,20 @@ OrderStep Unit::order_repair_construction(UnitCommand& cmd, f64 dt, SimContext& 
         }
         const BuildEconomy costs = blueprint_build_economy(ctx.L, target.unit_id());
         if (costs.time <= 0) return done();
-        const Vector3 at = target.position();
-        aim_builder_arms_at(target, ctx.L);
+        // CUnitRepairTask's Waiting leaves its first look at the target's factory
+        const Vector3 at = (arrives ? *building_factory(target, registry) : target).position();
+        aim_at_repair(target, arrives, ctx.L);
         if (order_step_ended()) {
             return OrderStep::Gone;
         }
         if (!still_heads(cmd, order_id)) {
             return OrderStep::Next;
         }
-        if (turns_to_face(at) || awaits_arm() || waits_out_task(cmd) || waits_paused(cmd)) {
+        if (!cmd.faced && turns_to_face(at)) {
+            return OrderStep::Hold;
+        }
+        cmd.faced = true;
+        if (awaits_arm() || waits_out_task(cmd) || waits_paused(cmd)) {
             return OrderStep::Hold;
         }
         build_target_id_ = tid;
@@ -3016,7 +3033,6 @@ OrderStep Unit::order_repair_construction(UnitCommand& cmd, f64 dt, SimContext& 
         sc.build_time = costs.time;
         sc.build_cost_mass = costs.mass;
         sc.build_cost_energy = costs.energy;
-        work_progress_ = target.fraction_complete();
         build_progress_seen_ = 0.0f;
         {
             auto& ec = economy();

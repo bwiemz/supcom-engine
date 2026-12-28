@@ -7,6 +7,7 @@
 #include "sim/bone_data.hpp"
 #include "sim/lua_sim.hpp"
 #include "sim/manipulator.hpp"
+#include "sim/shield.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
@@ -1547,4 +1548,678 @@ TEST_CASE("A guard's help with a build that is done ends in that step, though it
     CHECK_FALSE(bot->is_building());
     CHECK_FALSE(bot->has_unit_state("Repairing"));
     CHECK(w.log().find("bot stop") != std::string::npos);
+}
+
+namespace {
+
+/// An engineer that can walk, 4 off a unit at half its health (or built halfway), at work on it
+/// under order 1.
+struct Repairing {
+    AssistSim w;
+    Unit* eng = nullptr;
+
+    explicit Repairing(bool under_construction = false, CommandType type = CommandType::Repair) {
+        w.site->set_is_being_built(under_construction);
+        w.site->set_fraction_complete(under_construction ? 0.5f : 1.0f);
+        w.site->set_health(50.0f);
+        eng = w.engineer("eng", 16.0f);
+        eng->set_max_speed(2.0f);
+        Unit::Drive drive;
+        drive.turn_rate = 1.5f;
+        drive.turn_degrees = 1.5f * 57.29578f;
+        drive.max_accel = 50.0f;
+        eng->set_drive(drive);
+        eng->push_command(order(type, *w.site, 1), true);
+        tick_until([&] { w.sim.tick(); }, "the work starts", 40, [&] { return works(); });
+        w.sim.tick();
+        w.log();
+    }
+
+    bool works() const { return eng->is_repairing() || eng->is_building(); }
+
+    /// `next` takes the place of order 1: the queue replaced, or order 1 taken out ahead of it.
+    void replace(const UnitCommand& next, bool removed) {
+        if (!removed) {
+            eng->push_command(next, true);
+            return;
+        }
+        eng->push_command(next, false);
+        osc::sim::SimContext ctx = w.sim.sim_context();
+        eng->remove_command(1, ctx);
+    }
+};
+
+} // namespace
+
+TEST_CASE("A new Repair order of the unit under repair lets the old work go and starts afresh; one "
+          "queued after it doesn't",
+          "[build][assist][repair][new-order]") {
+    const bool under_construction = GENERATE(false, true);
+    CAPTURE(under_construction);
+    SECTION("replacing it") {
+        const bool removed = GENERATE(false, true);
+        CAPTURE(removed);
+        Repairing r(under_construction);
+        r.replace(order(CommandType::Repair, *r.w.site, 2), removed);
+        r.w.sim.tick();
+        CHECK(r.w.log() == "eng stop,eng arm,eng start Repair");
+        CHECK(r.works());
+        CHECK(r.eng->has_unit_state("Repairing"));
+        r.w.sim.tick();
+        CHECK(r.w.log().empty());
+    }
+    SECTION("replacing a guard's") {
+        Repairing r(under_construction, CommandType::Guard);
+        r.replace(order(CommandType::Repair, *r.w.site, 2), false);
+        r.w.sim.tick();
+        CHECK(r.w.log() == "eng stop,eng arm,eng start Repair");
+    }
+    SECTION("ordered by a player, who can't repeat a unit's only order") {
+        const bool only = GENERATE(true, false);
+        CAPTURE(only);
+        Repairing r(under_construction);
+        if (!only) {
+            r.eng->push_command(order(CommandType::Repair, *r.w.site, 2), false);
+        }
+        r.w.sim.schedule_command(0, {r.eng->entity_id()}, order(CommandType::Repair, *r.w.site, 3),
+                                 true);
+        r.w.sim.tick();
+        CHECK(r.w.log() == (only ? "" : "eng stop,eng arm,eng start Repair"));
+    }
+    SECTION("queued after it") {
+        Repairing r(under_construction);
+        r.eng->push_command(order(CommandType::Repair, *r.w.site, 2), false);
+        r.w.sim.tick();
+        CHECK(r.w.log().empty());
+        CHECK(r.works());
+    }
+}
+
+TEST_CASE("A new Repair order checks the reach at the build distance again, where one under way "
+          "has twice that",
+          "[build][assist][repair][new-order]") {
+    const bool under_construction = GENERATE(false, true);
+    CAPTURE(under_construction);
+    Repairing r(under_construction);
+    r.eng->set_position({4.0f, 0.0f, 20.0f});
+    r.w.sim.tick();
+    REQUIRE(r.works());
+    REQUIRE(r.w.log().empty());
+    SECTION("a new order of the same unit walks closer first") {
+        const bool removed = GENERATE(false, true);
+        CAPTURE(removed);
+        r.replace(order(CommandType::Repair, *r.w.site, 2), removed);
+        r.w.sim.tick();
+        CHECK(r.w.log() == "eng stop");
+        CHECK_FALSE(r.works());
+        CHECK_FALSE(r.eng->has_unit_state("Repairing"));
+        tick_until([&] { r.w.sim.tick(); }, "the repair starts again", 100,
+                   [&] { return r.works(); });
+        CHECK(r.eng->position().x > 5.0f);
+        CHECK(r.w.log() == "eng arm,eng start Repair");
+    }
+    SECTION("a new order of another unit leaves the old work before its walk") {
+        auto other = std::make_unique<Unit>();
+        other->set_unit_id("site");
+        other->set_position({4.0f, 0.0f, 50.0f});
+        other->set_max_health(100.0f);
+        other->set_health(50.0f);
+        const Unit& next = *other;
+        r.w.sim.entity_registry().register_entity(std::move(other));
+        r.replace(order(CommandType::Repair, next, 2), false);
+        r.w.sim.tick();
+        CHECK(r.w.log() == "eng stop");
+        CHECK_FALSE(r.works());
+    }
+    SECTION("an order queued after it leaves it at work from there") {
+        r.eng->push_command(order(CommandType::Repair, *r.w.site, 2), false);
+        r.w.sim.tick();
+        CHECK(r.w.log().empty());
+        CHECK(r.works());
+        CHECK(r.eng->position().x == 4.0f);
+    }
+}
+
+TEST_CASE("A new Repair order waits for its arm and turns to its target again",
+          "[build][assist][repair][new-order]") {
+    const bool under_construction = GENERATE(false, true);
+    const bool replaced = GENERATE(true, false);
+    CAPTURE(under_construction, replaced);
+    Repairing r(under_construction);
+    const auto order_again = [&] {
+        const UnitCommand again = order(CommandType::Repair, *r.w.site, 2);
+        if (replaced) {
+            r.replace(again, false);
+        } else {
+            r.eng->push_command(again, false);
+        }
+        r.w.sim.tick();
+        CHECK(r.w.log() == (replaced ? "eng stop,eng arm" : ""));
+        CHECK(r.works() == !replaced);
+    };
+    SECTION("the arm") {
+        r.eng->set_builder_on_target(false);
+        order_again();
+        r.w.sim.tick();
+        CHECK(r.w.log() == (replaced ? "eng start Repair" : ""));
+    }
+    SECTION("the turn") {
+        r.eng->set_need_to_face_target_to_build(true);
+        r.eng->set_orientation(osc::sim::euler_to_quat(0.0f, 0.0f, 0.0f));
+        order_again();
+        if (replaced) {
+            const int ticks = tick_until([&] { r.w.sim.tick(); }, "it faces the unit and starts",
+                                         60, [&] { return r.works(); });
+            CHECK(ticks > 5);
+            CHECK(osc::sim::quat_yaw(r.eng->orientation()) > 1.2f);
+            CHECK(r.w.log() == "eng start Repair");
+        }
+    }
+}
+
+TEST_CASE("A new order to help a silo's missile lets the old help go and starts afresh",
+          "[build][assist][repair][new-order]") {
+    const bool replaced = GENERATE(true, false);
+    CAPTURE(replaced);
+    ArmScene s(kArmWorks[2], false);
+    tick_until([&] { s.w.sim.tick(); }, "the help starts", 10,
+               [&] { return s.eng->has_silo_assist(); });
+    s.w.log();
+    UnitCommand again = order(CommandType::Repair, *s.w.site, 2);
+    again.silo_assist = true;
+    s.eng->push_command(again, replaced);
+    s.w.sim.tick();
+    CHECK(s.w.log() == (replaced ? "eng stop,eng arm,eng start Repair" : ""));
+    CHECK(s.eng->has_silo_assist());
+}
+
+TEST_CASE("A Repair order taken out of the queue ends its work as it goes, though a Repair is next",
+          "[build][assist][repair][new-order]") {
+    const bool guard = GENERATE(false, true);
+    CAPTURE(guard);
+    Repairing r(false, guard ? CommandType::Guard : CommandType::Repair);
+    r.eng->push_command(order(CommandType::Repair, *r.w.site, 2), false);
+    osc::sim::SimContext ctx = r.w.sim.sim_context();
+    SECTION("the order at work") {
+        r.eng->remove_command(1, ctx);
+        CHECK(r.w.log() == "eng stop");
+        CHECK_FALSE(r.works());
+        CHECK_FALSE(r.eng->has_unit_state("Repairing"));
+        r.w.sim.tick();
+        CHECK(r.w.log() == "eng arm,eng start Repair");
+    }
+    SECTION("the one after it") {
+        r.eng->remove_command(2, ctx);
+        CHECK(r.w.log().empty());
+        CHECK(r.works());
+    }
+}
+
+TEST_CASE("A help with a silo's missile taken out of the queue ends as it goes, though another is "
+          "next",
+          "[build][assist][repair][new-order]") {
+    ArmScene s(kArmWorks[2], false);
+    tick_until([&] { s.w.sim.tick(); }, "the help starts", 10,
+               [&] { return s.eng->has_silo_assist(); });
+    s.w.log();
+    UnitCommand again = order(CommandType::Repair, *s.w.site, 2);
+    again.silo_assist = true;
+    s.eng->push_command(again, false);
+    osc::sim::SimContext ctx = s.w.sim.sim_context();
+    s.eng->remove_command(1, ctx);
+    CHECK(s.w.log() == "eng stop");
+    CHECK_FALSE(s.eng->has_silo_assist());
+    CHECK_FALSE(s.eng->has_unit_state("Repairing"));
+}
+
+TEST_CASE("A new Repair order whose old work's script destroys the engineer or the target starts "
+          "nothing",
+          "[build][assist][repair][new-order]") {
+    const bool under_construction = GENERATE(false, true);
+    const bool engineer_goes = GENERATE(false, true);
+    CAPTURE(under_construction, engineer_goes);
+    Repairing r(under_construction);
+    lua_rawgeti(r.w.L, LUA_REGISTRYINDEX, r.w.site->lua_table_ref());
+    lua_pushstring(r.w.L, "name");
+    lua_pushstring(r.w.L, "site");
+    lua_rawset(r.w.L, -3);
+    lua_pop(r.w.L, 1);
+    const Unit& goes = engineer_goes ? *r.eng : *r.w.site;
+    const osc::sim::EntityId id = goes.entity_id();
+    r.w.destroys_on_stop_build(*r.eng, goes);
+    r.replace(order(CommandType::Repair, *r.w.site, 2), false);
+    r.w.sim.tick();
+    CHECK(r.w.log() ==
+          (engineer_goes ? "eng stop,eng destroys eng" : "eng stop,eng destroys site"));
+    r.w.sim.tick();
+    CHECK(r.w.log().empty());
+    CHECK_FALSE(r.w.sim.entity_registry().find(id));
+}
+
+namespace {
+
+/// The site a finished aircraft on the ground, its tank filled by a hundredth a step (its
+/// FuelRechargeRate 10 over its FuelUseTime 100, a tenth of a second at a time).
+void land_aircraft(AssistSim& w, osc::f32 health, osc::f32 fuel) {
+    w.site->set_is_being_built(false);
+    w.site->set_fraction_complete(1.0f);
+    w.site->set_health(health);
+    w.site->set_motion_type("RULEUMT_Air");
+    w.site->set_layer("Land");
+    w.site->set_fuel_use_time(100.0f);
+    w.site->set_fuel_recharge_rate(10.0f);
+    w.site->set_fuel_ratio(fuel);
+}
+
+} // namespace
+
+TEST_CASE("A repair fills a landed aircraft's tank, at half the pace with its healing halved while "
+          "it is damaged, and ends once both are full",
+          "[build][assist][repair][fuel]") {
+    // Moho's CBuildTaskHelper::UpdateWorkProgress; the engineer heals 1 a step
+    struct Case {
+        const char* what;
+        osc::f32 health;
+        osc::f32 fuel;
+    };
+    const Case c = GENERATE(Case{"undamaged, half a tank", 100.0f, 0.5f},
+                            Case{"damaged, its tank full first", 50.0f, 0.9f},
+                            Case{"damaged, whole first", 90.0f, 0.5f},
+                            Case{"damaged, a full tank", 50.0f, 1.0f});
+    const bool guards = c.health < 100.0f && GENERATE(false, true);
+    CAPTURE(c.what, guards);
+    AssistSim w;
+    land_aircraft(w, c.health, c.fuel);
+    Unit* eng = w.engineer("eng", 16.0f);
+    eng->push_command(order(guards ? CommandType::Guard : CommandType::Repair, *w.site, 1), true);
+    osc::f32 health = c.health;
+    osc::f32 fuel = c.fuel;
+    tick_until([&] { w.sim.tick(); }, "the repair starts", 20, [&] { return eng->is_repairing(); });
+    for (int step = 1;; ++step) {
+        CAPTURE(step);
+        const bool damaged = health < 100.0f;
+        const bool refuels = fuel < 1.0f;
+        if (refuels) {
+            fuel = std::min(fuel + 10.0f / 100.0f * 0.1f * (damaged ? 0.5f : 1.0f), 1.0f);
+        }
+        health = std::min(health + (damaged && refuels ? 0.5f : 1.0f), 100.0f);
+        REQUIRE(w.site->fuel_ratio() == fuel);
+        REQUIRE(w.site->health() == Catch::Approx(health));
+        const bool done = fuel == 1.0f && health == 100.0f;
+        REQUIRE(eng->is_repairing() == !done);
+        if (done) {
+            break;
+        }
+        REQUIRE(step < 200);
+        w.sim.tick();
+    }
+    CHECK(w.log().find("eng stop") != std::string::npos);
+}
+
+TEST_CASE("A repair of an undamaged unit with a full tank, or none, ends at once",
+          "[build][assist][repair][fuel]") {
+    const bool tank = GENERATE(false, true);
+    CAPTURE(tank);
+    AssistSim w;
+    land_aircraft(w, 100.0f, 1.0f);
+    if (!tank) {
+        w.site->set_fuel_use_time(0.0f);
+        w.site->set_fuel_ratio(-1.0f);
+    }
+    Unit* eng = w.engineer("eng", 16.0f);
+    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
+    w.sim.tick();
+    CHECK(eng->command_queue().empty());
+    CHECK(w.log().empty());
+    CHECK(w.site->fuel_ratio() == (tank ? 1.0f : -1.0f));
+}
+
+TEST_CASE("A repair granted nothing, or paused, adds no fuel and goes on",
+          "[build][assist][repair][fuel]") {
+    const bool paused = GENERATE(false, true);
+    CAPTURE(paused);
+    AssistSim w;
+    w.sim.add_army("ARMY_1", "ARMY_1");
+    w.sim.set_victory_condition("sandbox");
+    land_aircraft(w, 100.0f, 0.5f);
+    w.site->set_army(0);
+    Unit* eng = w.engineer("eng", 16.0f);
+    eng->set_army(0);
+    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
+    const auto step = [&](double stored) {
+        w.sim.get_army(0)->set_stored_resources(stored, stored);
+        w.sim.tick();
+    };
+    const double store = paused ? 100.0 : 0.0;
+    tick_until([&] { step(store); }, "the repair starts", 10, [&] { return eng->is_repairing(); });
+    eng->set_paused(paused);
+    const osc::f32 before = w.site->fuel_ratio();
+    for (int t = 0; t < 5; ++t) {
+        step(store);
+    }
+    CHECK(w.site->fuel_ratio() == before);
+    CHECK(eng->is_repairing());
+    eng->set_paused(false);
+    for (int t = 0; t < 5; ++t) {
+        step(100.0);
+    }
+    CHECK(w.site->fuel_ratio() > before);
+}
+
+namespace {
+
+int get_work_progress(lua_State* L) {
+    lua_pushstring(L, "_c_object");
+    lua_rawget(L, 1);
+    const auto* unit =
+        static_cast<const Unit*>(static_cast<osc::sim::Entity*>(lua_touserdata(L, -1)));
+    lua_pop(L, 1);
+    lua_pushnumber(L, unit->work_progress());
+    return 1;
+}
+
+/// A builder's OnStartBuild and OnStopBuild log its GetWorkProgress.
+void logs_work_progress(AssistSim& w) {
+    lua_register(w.L, "GetWorkProgress", get_work_progress);
+    run(w.L, R"(
+        Builder.OnStartBuild = function(self)
+            table.insert(log, self.name .. ' start ' .. GetWorkProgress(self))
+        end
+        Builder.OnStopBuild = function(self)
+            table.insert(log, self.name .. ' stop ' .. GetWorkProgress(self))
+        end
+    )");
+}
+
+/// An engineer of build rate 5 and a tank of the original's: 300 health, BuildTime 280.
+struct TankRepair {
+    AssistSim w;
+    Unit* eng = nullptr;
+
+    explicit TankRepair(bool faf_exe = false) {
+        w.sim.set_faf_exe(faf_exe);
+        w.sim.add_army("ARMY_1", "ARMY_1");
+        w.sim.set_victory_condition("sandbox");
+        logs_work_progress(w);
+        run(w.L, "__blueprints.site.Economy = {BuildTime = 280, BuildCostMass = 52,"
+                 " BuildCostEnergy = 260}");
+        w.site->set_army(0);
+        w.site->set_is_being_built(false);
+        w.site->set_fraction_complete(1.0f);
+        w.site->set_max_health(300.0f);
+        w.site->set_health(60.0f);
+        eng = w.engineer("eng", 16.0f);
+        eng->set_army(0);
+        eng->set_build_rate(5.0f);
+        w.sim.get_army(0)->set_extra_storage(1000.0, 1000.0);
+    }
+
+    void tick(double stored) {
+        w.sim.get_army(0)->set_stored_resources(stored, stored);
+        w.sim.tick();
+    }
+
+    void start(double stored) {
+        eng->push_command(order(CommandType::Repair, *w.site, 1), true);
+        tick_until([&] { tick(stored); }, "the repair starts", 10,
+                   [&] { return eng->is_repairing(); });
+    }
+};
+
+} // namespace
+
+TEST_CASE("A repairer's work progress is its target's share of its health from its first step on, "
+          "granted or not, and 0 before and after",
+          "[build][assist][repair][work-progress]") {
+    // Probed of the original: 0.200000 in the tick of OnStartBuild, 0.201786 two ticks on
+    TankRepair r;
+    r.start(1000.0);
+    CHECK(r.w.log() == "eng arm,eng start 0");
+    CHECK(r.eng->work_progress() == Catch::Approx(0.2f).margin(1e-6));
+    r.tick(1000.0);
+    r.tick(1000.0);
+    CHECK(r.w.site->health() == Catch::Approx(60.5357f).margin(1e-4));
+    CHECK(r.eng->work_progress() == Catch::Approx(0.201786f).margin(1e-6));
+
+    SECTION("a step granted nothing") {
+        r.tick(0.0);
+        r.tick(0.0);
+        r.w.site->set_health(75.0f);
+        r.tick(0.0);
+        REQUIRE(r.w.site->health() == 75.0f);
+        CHECK(r.eng->work_progress() == 0.25f);
+    }
+    SECTION("done") {
+        r.w.site->set_health(299.9f);
+        r.tick(1000.0);
+        REQUIRE_FALSE(r.eng->is_repairing());
+        CHECK(r.eng->work_progress() == 0.0f);
+        CHECK(r.w.log() == "eng stop 0");
+    }
+    SECTION("stopped") {
+        r.eng->push_command(order(CommandType::Stop, *r.w.site, 2), true);
+        r.tick(1000.0);
+        REQUIRE_FALSE(r.eng->is_repairing());
+        CHECK(r.eng->work_progress() == 0.0f);
+        CHECK(r.w.log() == "eng stop 0");
+    }
+}
+
+TEST_CASE("A paused repairer keeps its work progress; on FAF's executable it reads its target's "
+          "fraction complete",
+          "[build][assist][repair][work-progress][pause]") {
+    const bool faf = GENERATE(false, true);
+    CAPTURE(faf);
+    TankRepair r(faf);
+    r.start(1000.0);
+    REQUIRE(r.eng->work_progress() == Catch::Approx(0.2f).margin(1e-6));
+    r.eng->set_paused(true);
+    r.w.site->set_health(150.0f);
+    r.tick(1000.0);
+    CHECK(r.eng->work_progress() == Catch::Approx(faf ? 1.0f : 0.2f).margin(1e-6));
+    r.eng->set_paused(false);
+    r.tick(1000.0);
+    CHECK(r.eng->work_progress() == Catch::Approx(0.5f).margin(0.002));
+}
+
+TEST_CASE("An engineer that raises a whole shield generator's bubble reads a work progress of 1",
+          "[build][assist][repair][work-progress]") {
+    AssistSim w;
+    run(w.L, "__blueprints.site.Defense = {Shield = {RegenAssistMult = 60}}");
+    w.site->set_is_being_built(false);
+    w.site->set_fraction_complete(1.0f);
+    w.site->set_health(100.0f);
+    w.site->add_category("SHIELD");
+    lua_rawgeti(w.L, LUA_REGISTRYINDEX, w.site->lua_table_ref());
+    lua_setglobal(w.L, "generator");
+    run(w.L, "generator.ShieldIsOn = function() return true end");
+    auto owned = std::make_unique<osc::sim::Shield>();
+    osc::sim::Shield* bubble = owned.get();
+    bubble->set_max_health(9000.0f);
+    bubble->set_health(0.0f);
+    w.sim.entity_registry().register_entity(std::move(owned));
+    w.bind(*bubble, nullptr);
+    lua_rawgeti(w.L, LUA_REGISTRYINDEX, bubble->lua_table_ref());
+    lua_setglobal(w.L, "bubble");
+    run(w.L, "bubble.RegenRate = 120");
+    w.site->set_focus_entity_id(bubble->entity_id());
+    Unit* eng = w.engineer("eng", 16.0f);
+    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
+    tick_until([&] { w.sim.tick(); }, "the repair starts", 10, [&] { return eng->is_repairing(); });
+    CHECK(eng->work_progress() == 1.0f);
+    w.sim.tick();
+    CHECK(bubble->health() > 0.0f);
+    CHECK(eng->work_progress() == 1.0f);
+    bubble->set_health(9000.0f);
+    w.sim.tick();
+    REQUIRE_FALSE(eng->is_repairing());
+    CHECK(eng->work_progress() == 0.0f);
+}
+
+TEST_CASE("A helper's OnStartBuild on a unit under construction reads the work progress it had, "
+          "the build's fraction from its first step on",
+          "[build][assist][work-progress]") {
+    const bool guards = GENERATE(false, true);
+    CAPTURE(guards);
+    AssistSim w;
+    logs_work_progress(w);
+    w.site->set_fraction_complete(0.25f);
+    w.site->set_health(25.0f);
+    Unit* eng = w.engineer("eng", 16.0f);
+    eng->push_command(order(guards ? CommandType::Guard : CommandType::Repair, *w.site, 1), true);
+    tick_until([&] { w.sim.tick(); }, "the help starts", 20, [&] { return eng->is_building(); });
+    CHECK(w.log() == "eng arm,eng start 0");
+    CHECK(eng->work_progress() == w.site->fraction_complete());
+    CHECK(eng->work_progress() > 0.25f);
+}
+
+TEST_CASE("A repair that goes on with a built unit's damage reads its health's share at once",
+          "[build][assist][repair][work-progress]") {
+    AssistSim w;
+    w.site->set_fraction_complete(0.995f);
+    w.site->set_health(50.0f);
+    Unit* eng = w.engineer("eng", 16.0f);
+    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
+    tick_until([&] { w.sim.tick(); }, "the site is built", 10,
+               [&] { return !w.site->is_being_built(); });
+    REQUIRE(eng->is_repairing());
+    CHECK(eng->work_progress() == Catch::Approx(0.51f));
+    CHECK(eng->work_progress() == w.site->health() / 100.0f);
+}
+
+TEST_CASE("A repairer without an arm hears OnPrepareArmToBuild once an order, however long it "
+          "waits to start",
+          "[build][assist][repair][prepare-arm]") {
+    const ArmWork work = GENERATE(kArmWorks[0], kArmWorks[1], kArmWorks[2]);
+    const bool arm = GENERATE(false, true);
+    CAPTURE(work.name, arm);
+    ArmScene s(work, false);
+    Unit* eng = arm ? s.eng : s.w.engineer("bare", 24.0f, true, false);
+    if (!arm) {
+        eng->set_army(0);
+        UnitCommand cmd = order(CommandType::Repair, *s.w.site, 5);
+        cmd.silo_assist = work.silo_assist;
+        eng->push_command(cmd, true);
+        s.eng->clear_commands();
+    }
+    eng->set_paused(true);
+    for (int t = 0; t < 25; ++t) {
+        s.w.sim.tick();
+    }
+    const std::string name = arm ? "eng" : "bare";
+    CHECK(s.w.log() == name + " arm");
+    eng->set_paused(false);
+    tick_until([&] { s.w.sim.tick(); }, "the work starts", 15,
+               [&] { return eng->has_unit_state("Repairing"); });
+    CHECK(s.w.log() == name + " start Repair");
+
+    UnitCommand again = order(CommandType::Repair, *s.w.site, 6);
+    again.silo_assist = work.silo_assist;
+    eng->push_command(again, true);
+    s.w.sim.tick();
+    CHECK(s.w.log() == name + " stop," + name + " arm," + name + " start Repair");
+}
+
+TEST_CASE("A repairer that must face a unit under construction looks first at the factory building "
+          "it, then at the unit",
+          "[build][assist][repair][face]") {
+    const bool factory = GENERATE(true, false);
+    CAPTURE(factory);
+    Repairing r(true);
+    r.eng->push_command(order(CommandType::Stop, *r.w.site, 2), true);
+    r.w.sim.tick();
+    r.w.log();
+    auto owned = std::make_unique<Unit>();
+    Unit* creator = owned.get();
+    if (factory) {
+        creator->add_category("FACTORY");
+    }
+    r.eng->set_need_to_face_target_to_build(true);
+    r.eng->set_orientation(osc::sim::euler_to_quat(0.0f, 0.0f, 0.0f));
+    SECTION("the factory the other way") {
+        creator->set_position({12.0f, 0.0f, 20.0f});
+        r.w.sim.entity_registry().register_entity(std::move(owned));
+        r.w.site->set_creator_id(creator->entity_id());
+        r.eng->push_command(order(CommandType::Repair, *r.w.site, 3), true);
+        r.w.sim.tick();
+        CHECK(r.eng->attack_facing().x == (factory ? -1.0f : 1.0f));
+        r.w.sim.tick();
+        CHECK(r.eng->attack_facing().x == 1.0f);
+        tick_until([&] { r.w.sim.tick(); }, "it faces the unit and starts", 60,
+                   [&] { return r.works(); });
+        CHECK(osc::sim::quat_yaw(r.eng->orientation()) > 1.2f);
+    }
+    SECTION("the factory ahead of it: it need not turn to the unit") {
+        creator->set_position({16.0f, 0.0f, 24.0f});
+        r.w.sim.entity_registry().register_entity(std::move(owned));
+        r.w.site->set_creator_id(creator->entity_id());
+        r.eng->set_builder_on_target(false);
+        r.eng->push_command(order(CommandType::Repair, *r.w.site, 3), true);
+        r.w.sim.tick();
+        REQUIRE_FALSE(r.works());
+        CHECK(r.eng->attack_facing().x == (factory ? 0.0f : 1.0f));
+        r.w.sim.tick();
+        CHECK(r.works() == factory);
+    }
+}
+
+TEST_CASE("A repair heals by the build step of its target's maximum health, in the original's "
+          "order of operations",
+          "[build][assist][repair][heal]") {
+    struct Case {
+        osc::f32 max_health;
+        osc::f32 build_time;
+        osc::f32 rate;
+        osc::f32 after;
+    };
+    const Case c =
+        GENERATE(Case{1100.0f, 350.0f, 5.0f, 2.57142854f}, Case{100.0f, 100.0f, 20.0f, 3.00000024f},
+                 Case{100.0f, 100.0f, 0.0f, 1.0f});
+    CAPTURE(c.max_health);
+    AssistSim w;
+    run(w.L, "__blueprints.site.Economy.BuildTime = " + std::to_string(c.build_time));
+    w.site->set_is_being_built(false);
+    w.site->set_fraction_complete(1.0f);
+    w.site->set_max_health(c.max_health);
+    w.site->set_health(1.0f);
+    Unit* eng = w.engineer("eng", 16.0f);
+    eng->set_build_rate(c.rate);
+    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
+    tick_until([&] { w.sim.tick(); }, "the repair starts", 10, [&] { return eng->is_repairing(); });
+    CHECK(w.site->health() == c.after);
+    CHECK(w.site->fraction_complete() == 1.0f);
+}
+
+TEST_CASE("A paused builder, or a paused helper of a silo, keeps its work progress; on FAF's "
+          "executable it reads its target's fraction complete",
+          "[build][assist][work-progress][pause]") {
+    const bool faf = GENERATE(false, true);
+    CAPTURE(faf);
+    SECTION("a build") {
+        AssistSim w;
+        w.sim.set_faf_exe(faf);
+        Unit* eng = w.engineer("eng", 16.0f, true, false);
+        eng->push_command(order(CommandType::Repair, *w.site, 1), true);
+        tick_until([&] { w.sim.tick(); }, "the build starts", 10,
+                   [&] { return eng->is_building(); });
+        w.sim.tick();
+        const osc::f32 before = eng->work_progress();
+        REQUIRE(before == w.site->fraction_complete());
+        eng->set_paused(true);
+        w.site->set_fraction_complete(0.6f);
+        w.sim.tick();
+        CHECK(eng->work_progress() == (faf ? 0.6f : before));
+    }
+    SECTION("the help with a silo's missile") {
+        ArmScene s(kArmWorks[2], faf);
+        tick_until([&] { s.w.sim.tick(); }, "the help starts", 10,
+                   [&] { return s.eng->has_silo_assist(); });
+        s.w.sim.tick();
+        const osc::f32 before = s.eng->work_progress();
+        REQUIRE(before > 0.0f);
+        REQUIRE(before < 1.0f);
+        s.eng->set_paused(true);
+        s.w.sim.tick();
+        CHECK(s.eng->work_progress() == (faf ? 1.0f : before));
+    }
 }

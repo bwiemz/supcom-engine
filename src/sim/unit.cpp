@@ -1491,7 +1491,12 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
     // So does a repair and a capture: stopped or replaced, the unit had
     // gone on Repairing or Capturing, never idle, its consumption paid
     // each tick for no work.
-    if (is_repairing() && !(head && head->type == CommandType::Repair)) {
+    // Moho's dispatch ends a repair task as its order leaves the queue: the work is the head
+    // Repair's only once that has reached its target.
+    const auto repair_heads = [&] {
+        return head && head->type == CommandType::Repair && head->reached;
+    };
+    if (is_repairing() && !repair_heads()) {
         stop_repairing(ctx.L, ctx.registry);
         if (order_step_ended()) {
             return false;
@@ -1505,7 +1510,7 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
         }
         head = command_queue_.empty() ? nullptr : &command_queue_.front(); // scripts ran
     }
-    if (silo_assist_id_ && !(head && head->type == CommandType::Repair)) {
+    if (silo_assist_id_ && !repair_heads()) {
         end_silo_assist(ctx.L, ctx.registry);
         if (order_step_ended()) {
             return false;
@@ -2658,7 +2663,10 @@ bool Unit::progress_build(f64 dt, EntityRegistry& registry, lua_State* L,
         return false;
     }
     if (paused_ || idle_helper) {
-        work_progress_ = target->fraction_complete();
+        // FA-Binary-Patches, CBuildTaskHelper::UpdateWorkProgress
+        if (!paused_ || registry.faf_exe()) {
+            work_progress_ = target->fraction_complete();
+        }
         if (paused_) {
             seen_while_paused(L, target->fraction_complete());
             return true;
@@ -3502,11 +3510,13 @@ bool Unit::take_on_repair(const Unit& target, lua_State* L) {
 }
 
 bool Unit::repair_goes_on(Unit& target, EntityRegistry& registry, lua_State* L) {
-    if ((target.health() >= target.max_health() && !target.shield_needs_repair(registry, L)) ||
+    if ((target.health() >= target.max_health() && !target.shield_needs_repair(registry, L) &&
+         !target.short_of_fuel()) ||
         !take_on_repair(target, L)) {
         return false;
     }
     set_unit_state(UnitState::Repairing, true);
+    work_progress_ = target.health() / target.max_health();
     return true;
 }
 
@@ -3519,7 +3529,8 @@ bool Unit::start_repair(const UnitCommand& cmd, EntityRegistry& registry,
     // Don't repair units that are being built (use build-assist instead)
     if (target_unit->is_being_built()) return false;
     if (target->health() >= target->max_health() &&
-        !target_unit->shield_needs_repair(registry, L) && !target_unit->enhances()) {
+        !target_unit->shield_needs_repair(registry, L) && !target_unit->enhances() &&
+        !target_unit->short_of_fuel()) {
         return false;
     }
 
@@ -3581,10 +3592,14 @@ bool Unit::progress_repair(f64 dt, EntityRegistry& registry, lua_State* L,
         stop_repairing(L, registry);
         return false;
     }
+    auto& target_unit = static_cast<Unit&>(*target);
     if (paused_) {
+        // FA-Binary-Patches, CBuildTaskHelper::UpdateWorkProgress
+        if (registry.faf_exe()) {
+            work_progress_ = target_unit.fraction_complete();
+        }
         return true;
     }
-    auto& target_unit = static_cast<Unit&>(*target);
     // Moho's CBuildTaskHelper::UpdateWorkProgress
     if (target_unit.enhances()) {
         f32 progress = script_number(L, target_unit, "WorkProgress");
@@ -3609,9 +3624,9 @@ bool Unit::progress_repair(f64 dt, EntityRegistry& registry, lua_State* L,
         return true;
     }
 
-    // heal_per_tick = (build_rate / build_time) * max_health * dt * efficiency
-    f32 heal_rate = build_rate_ / static_cast<f32>(repair_build_time);
-    f32 heal_amount = heal_rate * target->max_health() * static_cast<f32>(dt) * efficiency;
+    // Moho's build step (ComputeBuildProgressDelta), in its order of operations
+    f32 step = 1.0f / (static_cast<f32>(repair_build_time) / build_rate_) * efficiency *
+               static_cast<f32>(dt);
 
     // Moho's CBuildTaskHelper::UpdateWorkProgress: a SHIELD unit's focus entity is its bubble.
     const bool damaged = target->health() < target->max_health();
@@ -3632,7 +3647,7 @@ bool Unit::progress_repair(f64 dt, EntityRegistry& registry, lua_State* L,
             if (mult != 0.0f) {
                 if (damaged) {
                     mult *= 2.0f;
-                    heal_amount *= 0.5f;
+                    step *= 0.5f;
                 }
                 const f32 regen = script_number(L, *bubble, "RegenRate") * static_cast<f32>(dt);
                 // FA-Binary-Patches section/Fixes/ShieldRepairEfficiency.cpp
@@ -3646,11 +3661,24 @@ bool Unit::progress_repair(f64 dt, EntityRegistry& registry, lua_State* L,
         }
     }
 
-    target->adjust_health(heal_amount);
+    if (efficiency != 0.0f && target_unit.short_of_fuel()) {
+        f32 fuel = target_unit.fuel_recharge_rate_ / target_unit.fuel_use_time_ * 0.1f;
+        if (damaged) {
+            step *= 0.5f;
+            fuel *= 0.5f;
+        }
+        target_unit.fuel_ratio_ = std::min(fuel + target_unit.fuel_ratio_, 1.0f);
+    }
 
-    if ((target->health() >= target->max_health() &&
-         (!bubble || bubble->health() >= bubble->max_health())) ||
-        repair_inherits_work()) {
+    target_unit.materialize(step);
+    if (is_repairing()) { // OnHealthChanged may have ended it
+        work_progress_ = target->health() / target->max_health();
+    }
+
+    const bool rest_whole = target_unit.fuel_use_time_ > 0.0f
+                                ? !target_unit.short_of_fuel()
+                                : !bubble || bubble->health() >= bubble->max_health();
+    if ((target->health() >= target->max_health() && rest_whole) || repair_inherits_work()) {
         spdlog::debug("repair complete: entity #{} finished repairing #{}", entity_id(),
                       repair_target_id_);
         stop_repairing(L, registry);
@@ -3680,6 +3708,7 @@ void Unit::stop_repairing(lua_State* L, EntityRegistry& registry) {
     // Moho's CUnitRepairTask clears Repairing as it ends, whoever set it
     // (FAF's Unit.OnStartRepair sets it from Lua)
     set_unit_state("Repairing", false);
+    work_progress_ = 0.0f;
 
     // Call builder:OnStopBuild(target) — FA handles OnStopRepair inside
     if (target_id) {
@@ -5631,7 +5660,8 @@ void Unit::take_off(SimContext& ctx) {
 }
 
 bool Unit::circles_its_work() const {
-    return circles(*this) && (is_building() || is_repairing() || is_reclaiming() || is_capturing());
+    return circles(*this) && (is_building() || is_repairing() || is_reclaiming() ||
+                              is_capturing() || silo_assist_id_);
 }
 
 bool Unit::tick_work_circling(f64 dt, SimContext& ctx, bool flown) {
@@ -5649,9 +5679,10 @@ bool Unit::tick_work_circling(f64 dt, SimContext& ctx, bool flown) {
     const bool flying_combat = air_flight_ && air_flight_->air_combat.flying;
     CircleAround around;
     around.center = flying_combat ? air_flight_->air_combat.circle_anchor : pending_position();
-    if (is_building() || is_repairing()) {
-        const Entity* focus =
-            ctx.registry.find(is_building() ? build_target_id_ : repair_target_id_);
+    if (is_building() || is_repairing() || silo_assist_id_) {
+        const Entity* focus = ctx.registry.find(is_building()    ? build_target_id_
+                                                : is_repairing() ? repair_target_id_
+                                                                 : silo_assist_id_);
         if (focus && !focus->destroyed()) around.center = focus->position();
     }
     around.move_goal = flying_combat ? air_flight_->air_combat.circle_anchor : pending_position();
