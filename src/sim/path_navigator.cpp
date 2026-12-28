@@ -90,6 +90,9 @@ void PathNavigator::reset() {
     if (finder_.listener() == this) finder_.listen(nullptr);
     finder_.leave_queue();
     finder_.clear_history();
+    if (owner_) {
+        owner_->on_path_reset();
+    }
     state_ = State::Idle;
     retry_delay_ = 0;
     search_fail_count_ = 0;
@@ -361,7 +364,12 @@ void PathNavigator::request_path(i32 mode, bool* deferred_queue, NavQueryCtx* ct
     last_blocked_cell_ = 0;
     retry_delay_ = 0;
     repath_requested_ = false;
-    // (Moho's FAVORSWATER alt footprint choice is left to the unit.)
+    if (owner_) {
+        owner_->on_path_request(*this);
+        if (ctx) {
+            *ctx = query_ctx();
+        }
+    }
     pathfinding_ = true;
     queue_search(search_type(mode), goal_, deferred_queue);
     state_ = State::Searching;
@@ -419,6 +427,14 @@ bool PathNavigator::may_stop(f32 x, f32 z, bool moved, bool immobile) const {
     return path_size() <= 2 || cur == path_back() || no_progress_stop;
 }
 
+PathNavigator::NavQueryCtx PathNavigator::query_ctx() const {
+    NavQueryCtx ctx{};
+    if (world_.caps_cache && world_.terrain) {
+        ctx.caps_entry = world_.caps_cache->find_entry(footprint_, *world_.terrain);
+    }
+    return ctx;
+}
+
 bool PathNavigator::update_deferred(const NavUnit& unit, const PathWorld& world, PathQueue& queue) {
     bool queued = false;
     update_impl(unit, world, queue, &queued);
@@ -435,10 +451,7 @@ void PathNavigator::update_impl(const NavUnit& unit, const PathWorld& world, Pat
     world_ = world;
     queue_ = &queue;
     set_current(unit.x, unit.z);
-    NavQueryCtx qctx{};
-    if (world_.caps_cache && world_.terrain) {
-        qctx.caps_entry = world_.caps_cache->find_entry(footprint_, *world_.terrain);
-    }
+    NavQueryCtx qctx = query_ctx();
     if (request_countdown_ > 0) {
         if (--request_countdown_ == 0) request_path(request_mode_, deferred_queue, &qctx);
         target_ = current_;

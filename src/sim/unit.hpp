@@ -2021,6 +2021,8 @@ public:
     }
     bool uses_alt_footprint() const { return using_alt_footprint_ || force_alt_footprint_; }
     void set_force_alt_footprint(bool on) { force_alt_footprint_ = on; }
+    void choose_alt_footprint(const Vector3& goal, const SimContext& ctx);
+    void drop_alt_footprint() { using_alt_footprint_ = false; }
     /// Where an aircraft flies for `goal`: the centre of the cells its
     /// footprint takes there, on the ground or the water (Moho's
     /// CAiNavigatorAir::SetGoal, COORDS_ToWorldPos).

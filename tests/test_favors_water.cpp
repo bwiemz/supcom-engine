@@ -11,6 +11,7 @@
 #include "map/terrain.hpp"
 #include "sim/game_setup.hpp"
 #include "sim/manipulator.hpp"
+#include "sim/occupancy.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/state_io.hpp"
 #include "sim/unit.hpp"
@@ -37,6 +38,7 @@ using osc::sim::SimState;
 using osc::sim::Unit;
 using osc::sim::UnitCommand;
 using osc::sim::Vector3;
+using PathState = osc::sim::path::PathNavigator::State;
 using osc::test::tick_until;
 namespace oc = osc::blueprints::occupancy;
 
@@ -275,6 +277,54 @@ TEST_CASE("With Moho pathing a FAVORSWATER unit sails round a strip of land it c
     CHECK(moho);
     CHECK(u->position().x > 85.0f);
     CHECK_FALSE(landed);
+}
+
+TEST_CASE("With Moho pathing a FAVORSWATER unit takes its alt footprint as it asks its way to "
+          "water, and its own once its move ends or is aborted",
+          "[favorswater]") {
+    const bool to_water = GENERATE(true, false);
+    const bool aborted = GENERATE(false, true);
+    INFO("to water " << to_water << ", aborted " << aborted);
+    MohoSea w;
+    Unit* u = w.make(40.0f, 40.0f);
+    u->push_command(move_to({to_water ? 50.0f : 64.0f, 0.0f, 40.0f}), true);
+    tick_until([&] { w.sim.tick(); }, "it asks its way", 5,
+               [&] { return u->navigator().moho_path().state() != PathState::Idle; });
+    CHECK(u->uses_alt_footprint() == to_water);
+    CHECK(u->navigator().moho_path().finder().footprint_class() == u->footprint_class());
+    if (aborted) {
+        u->clear_commands();
+        u->navigator().abort_move();
+    } else {
+        tick_until([&] { w.sim.tick(); }, "the move ends", 600,
+                   [&] { return u->command_queue().empty(); });
+    }
+    CHECK_FALSE(u->uses_alt_footprint());
+    CHECK(u->footprint().caps == (oc::kLand | oc::kWater));
+}
+
+TEST_CASE("With Moho pathing a FAVORSWATER unit's goal is the cell the footprint it has takes "
+          "there, its alt one only if it had it before it asks its way",
+          "[favorswater]") {
+    const bool moving = GENERATE(false, true);
+    INFO("moving " << moving);
+    MohoSea w;
+    Unit* u = w.make(40.0f, 40.0f);
+    const osc::blueprints::Footprint own = u->footprint();
+    if (moving) {
+        u->push_command(move_to({30.0f, 0.0f, 20.0f}), true);
+        tick_until([&] { w.sim.tick(); }, "it asks its way", 5,
+                   [&] { return u->uses_alt_footprint(); });
+    }
+    const osc::blueprints::Footprint& had = moving ? u->alt_footprint() : own;
+    const osc::blueprints::Footprint& other = moving ? own : u->alt_footprint();
+    u->set_path_goal({50.6f, 5.0f, 40.6f}, w.sim.sim_context(), false, nullptr, true);
+    u->navigator().navigate(*u);
+    const osc::sim::OccupancyRect at = osc::sim::footprint_rect(had, 50.6f, 40.6f);
+    REQUIRE(osc::sim::footprint_rect(other, 50.6f, 40.6f).x0 != at.x0);
+    CHECK(u->navigator().moho_path().goal().outer.x0 == at.x0);
+    CHECK(u->navigator().moho_path().goal().outer.z0 == at.z0);
+    CHECK(u->uses_alt_footprint());
 }
 
 TEST_CASE("A unit without BackUpDistance backs up within three times its length",

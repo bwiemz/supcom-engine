@@ -427,13 +427,8 @@ Vector3 Unit::air_target(const Vector3& goal, const map::Terrain* terrain) const
 // faf-re CAiPathNavigator's UpdateWaterFavorAltFootprintMode: the alt
 // footprint while it, and every FAVORSWATER unit given its order, are on
 // water and bound for water.
-void Unit::set_path_goal(const Vector3& goal, const SimContext& ctx, bool chase,
-                         const OccupancyRect* square, bool anew) {
+void Unit::choose_alt_footprint(const Vector3& goal, const SimContext& ctx) {
     static const CategoryName kFavorsWater{"FAVORSWATER"};
-    // CUnitMoveTask's constructor
-    if (!is_air_unit()) {
-        update_speed_through();
-    }
     if (has_category(kFavorsWater) && ctx.terrain) {
         const map::Terrain& t = *ctx.terrain;
         const f32 water = t.has_water() ? t.water_elevation() : -10000.0f;
@@ -500,6 +495,17 @@ void Unit::set_path_goal(const Vector3& goal, const SimContext& ctx, bool chase,
             }
             using_alt_footprint_ = all;
         }
+    }
+}
+
+void Unit::set_path_goal(const Vector3& goal, const SimContext& ctx, bool chase,
+                         const OccupancyRect* square, bool anew) {
+    // CUnitMoveTask's constructor
+    if (!is_air_unit()) {
+        update_speed_through();
+    }
+    if (!navigator_.takes_moho_goals()) {
+        choose_alt_footprint(goal, ctx);
     }
     if (!uses_alt_footprint()) {
         navigator_.set_goal(goal, ctx.pathfinder, position(), layer_, naval_draft_,
