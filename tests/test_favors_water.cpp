@@ -327,6 +327,33 @@ TEST_CASE("With Moho pathing a FAVORSWATER unit's goal is the cell the footprint
     CHECK(u->uses_alt_footprint());
 }
 
+TEST_CASE("With Moho pathing a FAVORSWATER unit tests the water at the centre of the cell its "
+          "footprint takes at its goal, not at the goal's point, with an order and without",
+          "[favorswater]") {
+    const bool shore = GENERATE(true, false);
+    const bool by_order = GENERATE(true, false);
+    INFO("at the shore " << shore << ", by an order " << by_order);
+    MohoSea w;
+    Unit* u = w.make(40.0f, 40.0f);
+    const Vector3 to{shore ? 59.1f : 50.0f, 5.0f, 40.5f};
+    const osc::map::Terrain& terrain = *w.sim.terrain();
+    REQUIRE(terrain.get_terrain_height(to.x, to.z) < kWater);
+    const osc::blueprints::Footprint own = u->footprint();
+    const osc::sim::OccupancyRect at = osc::sim::footprint_rect(own, to.x, to.z);
+    const f32 centre = static_cast<f32>(at.x0) + static_cast<f32>(own.size_x) * 0.5f;
+    REQUIRE((terrain.get_terrain_height(centre, to.z) > kWater) == shore);
+    if (by_order) {
+        u->push_command(move_to(to), true);
+        tick_until([&] { w.sim.tick(); }, "it asks its way", 5,
+                   [&] { return u->navigator().moho_path().state() != PathState::Idle; });
+    } else {
+        u->set_path_goal(to, w.sim.sim_context(), false, nullptr, true);
+        u->navigator().navigate(*u);
+        REQUIRE(u->navigator().moho_path().goal().outer.x0 == at.x0);
+    }
+    CHECK(u->uses_alt_footprint() == !shore);
+}
+
 TEST_CASE("A unit without BackUpDistance backs up within three times its length",
           "[blueprint-defaults]") {
     MohoSea w;

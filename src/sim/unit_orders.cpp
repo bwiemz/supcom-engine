@@ -427,7 +427,7 @@ Vector3 Unit::air_target(const Vector3& goal, const map::Terrain* terrain) const
 // faf-re CAiPathNavigator's UpdateWaterFavorAltFootprintMode: the alt
 // footprint while it, and every FAVORSWATER unit given its order, are on
 // water and bound for water.
-void Unit::choose_alt_footprint(const Vector3& goal, const SimContext& ctx) {
+void Unit::choose_alt_footprint(const Vector3& goal, const SimContext& ctx, bool by_cells) {
     static const CategoryName kFavorsWater{"FAVORSWATER"};
     if (has_category(kFavorsWater) && ctx.terrain) {
         const map::Terrain& t = *ctx.terrain;
@@ -435,13 +435,23 @@ void Unit::choose_alt_footprint(const Vector3& goal, const SimContext& ctx) {
         const auto on_water = [&](const Vector3& p) {
             return !(t.get_terrain_height(p.x, p.z) > water);
         };
+        // IsUnderwaterRouteCellForUnit: the centre of the cell u's footprint takes at p
+        const auto place_on_water = [&](const Unit& u, const Vector3& p) {
+            if (!by_cells) {
+                return on_water(p);
+            }
+            const blueprints::Footprint& fp = u.footprint();
+            const OccupancyRect at = footprint_rect(fp, p.x, p.z);
+            return on_water({static_cast<f32>(at.x0) + static_cast<f32>(fp.size_x) * 0.5f, p.y,
+                             static_cast<f32>(at.z0) + static_cast<f32>(fp.size_z) * 0.5f});
+        };
         const auto destination = [&](const UnitCommand& c) {
             const Entity* target = c.target_id ? ctx.registry.find(c.target_id) : nullptr;
             return target ? target->position() : order_position(c);
         };
-        using_alt_footprint_ = false;
+        set_alt_footprint(false);
         if (command_queue_.empty()) {
-            using_alt_footprint_ = on_water(position()) && on_water(goal);
+            set_alt_footprint(on_water(position()) && on_water(goal));
         } else {
             const UnitCommand& order = command_queue_.front();
             const auto keeps_to_water = [&](const Unit& u) {
@@ -456,8 +466,9 @@ void Unit::choose_alt_footprint(const Vector3& goal, const SimContext& ctx) {
                     return true;
                 }
                 const UnitCommand& current = u.command_queue_.front();
-                return on_water(u.position()) && on_water(destination(*own)) &&
-                       (current.command_id == order.command_id || on_water(destination(current)));
+                return on_water(u.position()) && place_on_water(u, destination(*own)) &&
+                       (current.command_id == order.command_id ||
+                        place_on_water(u, destination(current)));
             };
             bool all = keeps_to_water(*this);
             if (all && order.command_id != 0) {
@@ -493,8 +504,18 @@ void Unit::choose_alt_footprint(const Vector3& goal, const SimContext& ctx) {
                     }
                 }
             }
-            using_alt_footprint_ = all;
+            set_alt_footprint(all);
         }
+    }
+}
+
+void Unit::set_alt_footprint(bool on) {
+    if (using_alt_footprint_ == on) {
+        return;
+    }
+    using_alt_footprint_ = on;
+    if (const EntityRegistry* reg = registry()) {
+        reg->note_favors_water_changed();
     }
 }
 
@@ -505,7 +526,7 @@ void Unit::set_path_goal(const Vector3& goal, const SimContext& ctx, bool chase,
         update_speed_through();
     }
     if (!navigator_.takes_moho_goals()) {
-        choose_alt_footprint(goal, ctx);
+        choose_alt_footprint(goal, ctx, false);
     }
     if (!uses_alt_footprint()) {
         navigator_.set_goal(goal, ctx.pathfinder, position(), layer_, naval_draft_,

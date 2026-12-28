@@ -238,7 +238,12 @@ void Navigator::on_path_request(path::PathNavigator& nav) {
         return;
     }
     auto& unit = *static_cast<Unit*>(owner_);
-    unit.choose_alt_footprint(goal_, sim_->sim_context());
+    unit.drop_alt_footprint();
+    const blueprints::Footprint& fp = unit.footprint();
+    const OccupancyRect& at = nav.goal().outer;
+    const Vector3 anchor{static_cast<f32>(at.x0) + static_cast<f32>(fp.size_x) * 0.5f, goal_.y,
+                         static_cast<f32>(at.z0) + static_cast<f32>(fp.size_z) * 0.5f};
+    unit.choose_alt_footprint(anchor, sim_->sim_context(), true);
     nav.set_unit(unit.footprint(), unit.footprint_class(), unit.layer_enum() == UnitLayer::Water);
 }
 

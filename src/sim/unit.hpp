@@ -2021,8 +2021,8 @@ public:
     }
     bool uses_alt_footprint() const { return using_alt_footprint_ || force_alt_footprint_; }
     void set_force_alt_footprint(bool on) { force_alt_footprint_ = on; }
-    void choose_alt_footprint(const Vector3& goal, const SimContext& ctx);
-    void drop_alt_footprint() { using_alt_footprint_ = false; }
+    void choose_alt_footprint(const Vector3& goal, const SimContext& ctx, bool by_cells);
+    void drop_alt_footprint() { set_alt_footprint(false); }
     /// Where an aircraft flies for `goal`: the centre of the cells its
     /// footprint takes there, on the ground or the water (Moho's
     /// CAiNavigatorAir::SetGoal, COORDS_ToWorldPos).
@@ -3937,6 +3937,7 @@ private:
     bool lifts_off_ = false;
     bool arm_awaited_ = false;
     bool silo_assist_renewed_ = false;
+    void set_alt_footprint(bool on);
     bool using_alt_footprint_ = false;
     bool force_alt_footprint_ = false;
     bool holds_storage_ = false;
