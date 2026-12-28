@@ -222,6 +222,7 @@ bool Navigator::update(Unit& unit, f32 max_speed, f64 dt, const map::Terrain* te
 void Navigator::reset_moho(bool keep_spline) {
     if (!keep_spline) {
         spline_stop();
+        through_target_ = false;
     }
     steer_dest_set_ = false;
     waypoint_refresh_ = false;
@@ -230,7 +231,6 @@ void Navigator::reset_moho(bool keep_spline) {
     moho_active_ = false;
     moho_steering_ = false;
     moho_regoal_ = false;
-    through_target_ = false;
     moho_waypoint_cell_ = {-32768, -32768};
 }
 
@@ -272,9 +272,7 @@ i32 unit_pathcap(const ArmyBrain& army, const Unit& unit, const map::Terrain& ma
 
 void Navigator::set_speed_through_goal(bool b) {
     speed_through_goal_ = b;
-    if (moho_active_ && moho_steering_ && moho_.cell_in_goal(moho_waypoint_cell_)) {
-        through_target_ = b;
-    }
+    through_target_ = force_top_speed_ ? b : top_speed_calc2_;
 }
 
 Navigator::NavTurn Navigator::nav_turn(const Unit& unit, const PathTables& tables,
@@ -360,8 +358,9 @@ Navigator::ParallelNavResult Navigator::navigate_moho_deferred(Unit& unit, ArmyB
         waypoints_.assign(1, Vector3{moho_.target_x(), pos.y, moho_.target_z()});
         waypoint_index_ = 0;
         sidestep_ = false;
-        through_target_ = moho_.cell_in_goal(target) ? speed_through_goal_
-                                                     : !first && moho_.last_node_index() < 0;
+        force_top_speed_ = moho_.cell_in_goal(target);
+        top_speed_calc2_ = !first && moho_.last_node_index() < 0;
+        through_target_ = force_top_speed_ ? speed_through_goal_ : top_speed_calc2_;
     }
     res.has_path = st == State::HasPath;
     res.new_status = status_ != (res.has_path ? Status::Moving : Status::WaitingForPath);
@@ -516,8 +515,9 @@ void Navigator::navigate(Unit& unit, PrepareMoveCache* cache) {
         // UseTopSpeed(IsCellInGoal) picks the flag GetVal reads: in the goal, the
         // order's speed through it (CalcAtTopSpeed1); short of it, none left of its
         // path and not its first waypoint (CalcAtTopSpeed2), CAiNavigatorLand::Execute.
-        through_target_ = moho_.cell_in_goal(target) ? speed_through_goal_
-                                                     : !first && moho_.last_node_index() < 0;
+        force_top_speed_ = moho_.cell_in_goal(target);
+        top_speed_calc2_ = !first && moho_.last_node_index() < 0;
+        through_target_ = force_top_speed_ ? speed_through_goal_ : top_speed_calc2_;
     }
     set_status(st == State::HasPath ? Status::Moving : Status::WaitingForPath);
 }
