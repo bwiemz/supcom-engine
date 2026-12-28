@@ -139,6 +139,10 @@ bool meets_build_restriction(lua_State* L, const SimState* sim, const std::strin
 /// on, the brain hearing OnUnitCapLimitReached at each try at the cap.
 constexpr i32 kTaskRetryTicks = 9;
 
+/// Moho's CUnitGuardTask::Execute returns 7: it, or a task it has put above itself, runs 6 ticks
+/// on.
+constexpr i32 kGuardRunTicks = 6;
+
 /// FAF's StopReclaimWhenPaused: on FAF's data a paused unit's reclaim of a
 /// prop holds. Retail's paused reclaimer goes on, and a unit target (a wreck
 /// to be, or a unit being built) is reclaimed either way.
@@ -2371,14 +2375,16 @@ OrderStep Unit::end_factory_build_order(UnitCommand& cmd) {
     // Moho's command dispatch, a unit built: an order with more to make
     // counts down and builds the next at once; one done goes, or, on a
     // repeating factory, to the back with its count back at its most, the
-    // next order starting next tick.
+    // next order starting next tick. One a guard dispatched hands back to it
+    // instead (CUnitGuardTask::Execute), which looks for the next at once.
+    const bool for_guard = guard_under_build() != nullptr;
     if (cmd.count > 1) {
         --cmd.count;
         cmd.rolloff_wait = 0;
-        cmd.task_wait = 0;
+        cmd.task_wait = for_guard ? kGuardRunTicks : 0;
         cmd.begun = false;
         cmd.work_order = 0;
-        return OrderStep::Next;
+        return for_guard ? OrderStep::Hold : OrderStep::Next;
     }
     if (repeat_queue_) {
         auto finished = std::move(cmd); // cmd is the element pop_front destroys
@@ -2387,10 +2393,23 @@ OrderStep Unit::end_factory_build_order(UnitCommand& cmd) {
         finished.count = std::max(finished.max_count, 1);
         command_queue_.pop_front();
         command_queue_.push_back(std::move(finished));
-        return OrderStep::Hold;
+        return for_guard ? OrderStep::Next : OrderStep::Hold;
     }
     command_queue_.pop_front();
     return OrderStep::Next;
+}
+
+const UnitCommand* Unit::guard_under_build() const {
+    size_t i = 0;
+    while (i < command_queue_.size() && (command_queue_[i].type == CommandType::BuildFactory ||
+                                         command_queue_[i].type == CommandType::Upgrade)) {
+        ++i;
+    }
+    if (i == 0 || i == command_queue_.size()) {
+        return nullptr;
+    }
+    const UnitCommand& next = command_queue_[i];
+    return next.type == CommandType::Guard && next.begun ? &next : nullptr;
 }
 
 OrderStep Unit::order_patrol(UnitCommand& cmd, SimContext& ctx) {
@@ -3963,30 +3982,95 @@ OrderStep Unit::end_guard() {
     return OrderStep::Next;
 }
 
+Unit* Unit::guard_work_source(Unit& ward, const EntityRegistry& registry) const {
+    std::vector<EntityId> seen{entity_id()};
+    Unit* at = &ward;
+    while (std::find(seen.begin(), seen.end(), at->entity_id()) == seen.end()) {
+        i32 orders = 0;
+        i32 units = 0;
+        for (const UnitCommand& c : at->command_queue_) {
+            if (c.type == CommandType::BuildFactory) {
+                ++orders;
+                units += c.count;
+            }
+        }
+        if (orders > 1 || units > 1 || (orders > 0 && at->repeat_queue_)) {
+            return at;
+        }
+        seen.push_back(at->entity_id());
+        const UnitCommand* guard = at->guard_under_build();
+        if (!guard) {
+            guard = at->guard_order();
+        }
+        // Moho's Unit::GetGuardedUnit: set as the guard's task begins.
+        if (!guard || !guard->begun) {
+            break;
+        }
+        Entity* next = registry.find(guard->target_id);
+        if (!next || next->destroyed() || !next->is_unit()) {
+            break;
+        }
+        at = static_cast<Unit*>(next);
+    }
+    return nullptr;
+}
+
+OrderStep Unit::start_assist_build(UnitCommand& cmd, SimContext& ctx) {
+    auto& registry = ctx.registry;
+    auto* L = ctx.L;
+    if (waits_out_task(cmd) || waits_paused(cmd)) {
+        return OrderStep::Hold;
+    }
+    UnitCommand build;
+    build.type = CommandType::BuildFactory;
+    build.blueprint_id = structure_cold_->assist_pending_bp;
+    if (!unit_can_build(L, *this, build, ctx)) {
+        structure_cold_->assist_pending_bp.clear();
+        drop_rebuild();
+        return OrderStep::Hold;
+    }
+    const u32 guard_id = cmd.command_id; // cmd may go with the scripts' changes
+    const BuildStart started = start_build(build, registry, L);
+    if (started == BuildStart::AtCap) {
+        return hold_for_unit_cap(guard_id);
+    }
+    factory_assist_build_ = started == BuildStart::Started;
+    if (factory_assist_build_) {
+        build_command_id_ = guard_id;
+    } else if (structure_cold_) {
+        structure_cold_->assist_pending_bp.clear();
+    }
+    return OrderStep::Hold;
+}
+
 OrderStep Unit::guard_factory_queue(UnitCommand& cmd, Unit& target_unit, f64 dt, SimContext& ctx,
                                     f32 econ_eff) {
     auto& registry = ctx.registry;
     auto* L = ctx.L;
-    if (factory_assist_build_) {
-        // Its unit built, it rolls it off as a build of its own does.
-        if (assist_rolloff_wait_ > 0) {
-            if (!holds_for_rolloff(assist_rolloff_wait_)) factory_assist_build_ = false;
+    if (factory_assist_build_ && assist_rolloff_wait_ > 0) {
+        if (holds_for_rolloff(assist_rolloff_wait_)) {
             return OrderStep::Hold;
         }
+        factory_assist_build_ = false;
+    }
+    if (factory_assist_build_) {
         if (!build_target_good(registry)) {
             factory_assist_build_ = false;
             return retry_build(cmd.command_id, registry, L);
         }
         const EntityId built_id = build_target_id_;
-        const EntityId guarded_id = cmd.target_id; // cmd may go with the scripts' changes
+        const EntityId source_id = cmd.assigned_id; // cmd may go with the scripts' changes
         bool built = false;
         if (!progress_build(dt, registry, L, ctx.pathfinding_grid, econ_eff, &built)) {
-            // Built for the guarded factory, the unit takes its rally
-            // orders: Moho's guard task hands the build task that
-            // factory as the one whose orders the unit takes.
-            if (built) hand_over_rally_orders(built_id, guarded_id, ctx);
-            if (built) assist_rolloff_wait_ = 1;
-            else factory_assist_build_ = false; // failed: free again
+            if (built) {
+                // CFactoryBuildTask::InheritQueuedCommandsTo: its own, if that factory is gone.
+                const Entity* source = registry.find(source_id);
+                const bool lives = source && !source->destroyed();
+                hand_over_rally_orders(built_id, lives ? source_id : entity_id(), ctx);
+                assist_rolloff_wait_ = 1;
+            } else {
+                factory_assist_build_ = false; // failed: free again
+            }
             if (structure_cold_) {
                 structure_cold_->assist_pending_bp.clear();
             }
@@ -3994,113 +4078,71 @@ OrderStep Unit::guard_factory_queue(UnitCommand& cmd, Unit& target_unit, f64 dt,
         return OrderStep::Hold;
     }
     if (structure_cold_ && !structure_cold_->assist_pending_bp.empty()) {
-        if (waits_out_task(cmd) || waits_paused(cmd)) {
-            return OrderStep::Hold;
-        }
-        UnitCommand build;
-        build.type = CommandType::BuildFactory;
-        build.blueprint_id = structure_cold_->assist_pending_bp;
-        if (!unit_can_build(L, *this, build, ctx)) {
-            structure_cold_->assist_pending_bp.clear();
-            drop_rebuild();
-            return OrderStep::Hold;
-        }
-        const u32 guard_id = cmd.command_id;
-        const BuildStart started = start_build(build, registry, L);
-        if (started == BuildStart::AtCap) {
-            return hold_for_unit_cap(guard_id);
-        }
-        factory_assist_build_ = started == BuildStart::Started;
-        if (factory_assist_build_) {
-            build_command_id_ = guard_id;
-        } else if (structure_cold_) {
-            structure_cold_->assist_pending_bp.clear();
-        }
-        return OrderStep::Hold;
-    }
-    // Its own builds and upgrades come first: Moho's guard task dispatches
-    // them from the guarding factory's queue before the guarded one's.
-    // Only the head order runs here, so the first of them moves ahead of
-    // the guard and runs; the guard carries on when it is done. (Moho's
-    // queue shows the guard first all the while.)
-    for (size_t i = 1; i < command_queue_.size(); ++i) {
-        const CommandType own = command_queue_[i].type;
-        if (own != CommandType::BuildFactory && own != CommandType::Upgrade) continue;
-        UnitCommand order = std::move(command_queue_[i]);
-        command_queue_.erase(command_queue_.begin() + static_cast<std::ptrdiff_t>(i));
-        // The erase may leave cmd (the guard) dangling: it is not used again.
-        command_queue_.push_front(std::move(order));
-        return OrderStep::Next;
+        return start_assist_build(cmd, ctx);
     }
     if (waits_out_task(cmd)) {
         return OrderStep::Hold;
     }
-    const EntityId guarded_factory = cmd.target_id;
-    auto& queue = target_unit.command_queue_;
-    const bool repeats = target_unit.repeat_queue_;
+    if (cmd.patrol_scan > 0) {
+        --cmd.patrol_scan;
+        return OrderStep::Hold;
+    }
+    cmd.patrol_scan = kGuardRunTicks - 1;
+    // Its own builds and upgrades come first. Only the head order runs here, so the first of them
+    // moves ahead of the guard. (Moho's queue shows the guard first all the while.)
+    for (size_t i = 1; i < command_queue_.size(); ++i) {
+        const CommandType own = command_queue_[i].type;
+        if (own != CommandType::BuildFactory && own != CommandType::Upgrade) continue;
+        cmd.patrol_scan = 0;
+        UnitCommand order = std::move(command_queue_[i]);
+        command_queue_.erase(command_queue_.begin() + static_cast<std::ptrdiff_t>(i));
+        order.task_wait = kGuardRunTicks;
+        command_queue_.push_front(std::move(order));
+        return OrderStep::Hold;
+    }
+    Unit* const source = guard_work_source(target_unit, registry);
+    if (!source) {
+        return OrderStep::Hold;
+    }
+    auto& queue = source->command_queue_;
+    const bool repeats = source->repeat_queue_;
+    const bool lone = queue.size() == (source->guard_under_build() ? 2 : 1);
     for (size_t i = 0; i < queue.size() && L; ++i) {
         if (queue[i].type != CommandType::BuildFactory) continue;
-        // Not the guarded factory's own build, unless it has more to make
-        // than the one under way, or is all there is and the guarded
-        // factory repeats (Moho's CUnitGuardTask).
+        // Not that factory's own build, unless it has more to make than the
+        // one under way, or is all there is and the factory repeats (Moho's
+        // CUnitGuardTask).
         const bool spare = queue[i].count > 1;
-        if (i == 0 && !spare && !(queue.size() == 1 && repeats)) continue;
-        if (!blueprint_can_build(L, blueprint_id(), queue[i].blueprint_id)) continue;
+        if (i == 0 && !spare && !(lone && repeats)) {
+            continue;
+        }
         UnitCommand build;
         build.type = CommandType::BuildFactory;
         build.blueprint_id = queue[i].blueprint_id;
-        const UnitCommand taken = queue[i];
+        if (!unit_can_build(L, *this, build, ctx)) {
+            continue;
+        }
         // One of an order with more is counted off it; else the order
         // is taken.
-        if (spare) --queue[i].count;
-        else queue.erase(queue.begin() + static_cast<std::ptrdiff_t>(i));
-        // Taken even if the factory may not build it, as Moho's build task
-        // fails after the take; such an order is dropped, repeating or
-        // not, as the guarded factory drops it when it comes to it.
-        if (!unit_can_build(L, *this, build, ctx)) break;
-        // A repeating guarded factory has the order sent round, its count
-        // back at its most (Moho's MoveCommandToBackOfQueue)
-        if (repeats && !spare) {
-            UnitCommand round = taken;
-            round.count = std::max(round.max_count, 1);
-            queue.push_back(std::move(round));
-        }
-        if (waits_paused(cmd)) {
-            ensure_structure_cold().assist_pending_bp = build.blueprint_id;
-            break;
-        }
-        const u32 guard_id = cmd.command_id; // cmd may go with the scripts' changes
-        const BuildStart started = start_build(build, registry, L);
-        if (started == BuildStart::AtCap) {
-            // At the army's unit cap the order goes back where it was
-            // (Moho's build task holds it, waiting), and the factory
-            // tries again later.
-            auto* guarded = registry.find(guarded_factory);
-            if (guarded && !guarded->destroyed() && guarded->is_unit()) {
-                auto& its = static_cast<Unit*>(guarded)->command_queue_;
-                if (spare) {
-                    // Counted back onto its order, if it is still there
-                    for (UnitCommand& c : its)
-                        if (c.command_id == taken.command_id &&
-                            c.type == CommandType::BuildFactory) {
-                            ++c.count;
-                            break;
-                        }
-                } else {
-                    if (repeats && !its.empty() && its.back().command_id == taken.command_id) {
-                        its.pop_back();
-                    }
-                    its.insert(its.begin() + static_cast<std::ptrdiff_t>(std::min(i, its.size())),
-                               taken);
-                }
+        if (spare) {
+            --queue[i].count;
+        } else if (i == 0) {
+            // Its build is under way: it goes round to where it is.
+            queue[i].count = std::max(queue[i].max_count, 1);
+        } else {
+            UnitCommand taken = std::move(queue[i]);
+            queue.erase(queue.begin() + static_cast<std::ptrdiff_t>(i));
+            // A repeating factory has the order sent round, its count
+            // back at its most (Moho's MoveCommandToBackOfQueue)
+            if (repeats) {
+                taken.count = std::max(taken.max_count, 1);
+                queue.push_back(std::move(taken));
             }
-            return hold_for_unit_cap(guard_id);
         }
-        factory_assist_build_ = started == BuildStart::Started;
-        if (factory_assist_build_) {
-            build_command_id_ = guard_id; // the guard's
-            ensure_structure_cold().assist_pending_bp = build.blueprint_id;
-        }
+        cmd.patrol_scan = 0;
+        cmd.assigned_id = source->entity_id();
+        ensure_structure_cold().assist_pending_bp = std::move(build.blueprint_id);
+        cmd.task_wait = kGuardRunTicks;
         break;
     }
     return OrderStep::Hold;

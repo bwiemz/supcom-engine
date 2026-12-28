@@ -13273,28 +13273,28 @@ void test_factory_assist(TestContext& ctx) {
         end
     )");
 
-    // An order the lobby forbids is taken and dropped, as Moho's build task
-    // fails after the take (and as A would drop it), rather than left for B
-    // to find again every tick -- even with A repeating, which would
-    // otherwise send it round A's queue for good.
+    // An order the lobby forbids is passed over for the next (Moho's guard task asks the
+    // factory's CanBuild, which holds the army's restrictions, before it takes one).
     lua_check("A and B are cleared", R"(
         AddBuildRestriction(1, categories.ENGINEER)
         IssueClearCommands({__osc_a, __osc_b})
         if not __osc_a:IsRepeatQueue() then error('A is not repeating') end
     )");
     tick_for(ctx, 2);
-    lua_check("B takes an order the lobby forbids", R"(
+    lua_check("B guards A, given a tank, an order the lobby forbids and a tank", R"(
         if __osc_building(__osc_b) then error('B still builds') end
         IssueBuildFactory({__osc_a}, 'uel0201', 1)
         IssueBuildFactory({__osc_a}, 'uel0105', 1)
+        IssueBuildFactory({__osc_a}, 'uel0201', 1)
         IssueFactoryAssist({__osc_b}, __osc_a)
     )");
-    tick_until(ctx, "B takes the order the lobby forbids, and drops it", 40,
-               "__osc_queue(__osc_a) == 1");
-    lua_check("and builds nothing from it", R"(
-        -- (A's lone tank order it may take, A repeating: Moho's rule above)
-        local b = __osc_building(__osc_b)
-        if b and b:GetBlueprint().BlueprintId == 'uel0105' then error('B builds the engineer') end
+    tick_until(ctx, "B builds", 40, "__osc_building(__osc_b) ~= nil");
+    lua_check("B passes over the order the lobby forbids and takes the tank behind it", R"(
+        local id = __osc_building(__osc_b):GetBlueprint().BlueprintId
+        if id ~= 'uel0201' then error('B builds ' .. id) end
+        if __osc_queue(__osc_a) ~= 3 then
+            error('A has ' .. __osc_queue(__osc_a) .. ' orders; 3 expected (the tank sent round)')
+        end
     )");
     lua_check("the lobby's rule lifted", "RemoveBuildRestriction(1, categories.ENGINEER)");
 
