@@ -2660,7 +2660,10 @@ bool Unit::progress_build(f64 dt, EntityRegistry& registry, lua_State* L,
         return false;
     }
     if (paused_ || idle_helper) {
-        work_progress_ = target->fraction_complete();
+        // FA-Binary-Patches, CBuildTaskHelper::UpdateWorkProgress
+        if (!paused_ || registry.faf_exe()) {
+            work_progress_ = target->fraction_complete();
+        }
         if (paused_) {
             seen_while_paused(L, target->fraction_complete());
             return true;

@@ -2189,3 +2189,37 @@ TEST_CASE("A repair heals by the build step of its target's maximum health, in t
     CHECK(w.site->health() == c.after);
     CHECK(w.site->fraction_complete() == 1.0f);
 }
+
+TEST_CASE("A paused builder, or a paused helper of a silo, keeps its work progress; on FAF's "
+          "executable it reads its target's fraction complete",
+          "[build][assist][work-progress][pause]") {
+    const bool faf = GENERATE(false, true);
+    CAPTURE(faf);
+    SECTION("a build") {
+        AssistSim w;
+        w.sim.set_faf_exe(faf);
+        Unit* eng = w.engineer("eng", 16.0f, true, false);
+        eng->push_command(order(CommandType::Repair, *w.site, 1), true);
+        tick_until([&] { w.sim.tick(); }, "the build starts", 10,
+                   [&] { return eng->is_building(); });
+        w.sim.tick();
+        const osc::f32 before = eng->work_progress();
+        REQUIRE(before == w.site->fraction_complete());
+        eng->set_paused(true);
+        w.site->set_fraction_complete(0.6f);
+        w.sim.tick();
+        CHECK(eng->work_progress() == (faf ? 0.6f : before));
+    }
+    SECTION("the help with a silo's missile") {
+        ArmScene s(kArmWorks[2], faf);
+        tick_until([&] { s.w.sim.tick(); }, "the help starts", 10,
+                   [&] { return s.eng->has_silo_assist(); });
+        s.w.sim.tick();
+        const osc::f32 before = s.eng->work_progress();
+        REQUIRE(before > 0.0f);
+        REQUIRE(before < 1.0f);
+        s.eng->set_paused(true);
+        s.w.sim.tick();
+        CHECK(s.eng->work_progress() == (faf ? 1.0f : before));
+    }
+}

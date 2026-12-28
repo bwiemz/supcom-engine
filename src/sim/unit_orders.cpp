@@ -2953,7 +2953,9 @@ OrderStep Unit::order_silo_assist(UnitCommand& cmd, f64 dt, SimContext& ctx, f32
     }
     silo_assist_renewed_ = true;
     if (paused_) {
-        work_progress_ = silo.fraction_complete();
+        if (ctx.registry.faf_exe()) {
+            work_progress_ = silo.fraction_complete();
+        }
         return OrderStep::Hold;
     }
     const SiloBuild& missile = silo.silo_build();
