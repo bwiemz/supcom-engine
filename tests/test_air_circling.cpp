@@ -15,6 +15,7 @@
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
 #include "sim/air_combat.hpp"
+#include "sim/army_brain.hpp"
 #include "sim/bone_data.hpp"
 #include "sim/projectile.hpp"
 #include "sim/saved_game.hpp"
@@ -1468,6 +1469,37 @@ Unit& runner(World& w, f32 ahead) {
     return a;
 }
 
+/// A whole tank that lays a missile too long to finish.
+Unit& missile_silo(World& w, f32 x, f32 z) {
+    REQUIRE(w.state
+                .do_string("__blueprints.missile = {Economy = {BuildTime = 100000,"
+                           " BuildCostEnergy = 1, BuildCostMass = 1}}")
+                .ok());
+    w.sim.get_army(0)->set_extra_storage(1000.0, 1000.0);
+    w.sim.get_army(0)->set_stored_resources(1000.0, 1000.0);
+    Unit& silo = *w.make("tank", x, z);
+    silo.set_build_rate(1.0f);
+    auto launcher = std::make_unique<osc::sim::Weapon>();
+    launcher->counted_projectile = true;
+    launcher->nuke_weapon = true;
+    launcher->max_projectile_storage = 5;
+    launcher->projectile_bp_id = "missile";
+    silo.add_weapon(std::move(launcher));
+    silo.order_silo_build(true);
+    tick_until([&] { w.tick(silo); }, "the missile is laid", 10,
+               [&] { return silo.silo_building(); });
+    return silo;
+}
+
+void help_missile(Unit& u, const Unit& silo) {
+    osc::sim::UnitCommand cmd;
+    cmd.type = osc::sim::CommandType::Repair;
+    cmd.target_id = silo.entity_id();
+    cmd.target_pos = silo.position();
+    cmd.silo_assist = true;
+    u.push_command(cmd, true);
+}
+
 } // namespace
 
 TEST_CASE("A run at a moving unit flies as one at a still unit where PredictAheadBomb puts it: a "
@@ -1708,4 +1740,69 @@ TEST_CASE("Attack runs at a turning aircraft and at a driving tank, stepped befo
         return sums;
     };
     CHECK(fly(false) == fly(true));
+}
+
+TEST_CASE("A hovering builder helping a silo's missile circles the silo, a winged one doesn't",
+          "[air_circling]") {
+    World w;
+    Unit& silo = missile_silo(w, 64.0f, 64.0f);
+    SECTION("hovering") {
+        Unit& d = *w.make("repairdrone", 66.0f, 64.0f);
+        const bool guards = GENERATE(false, true);
+        CAPTURE(guards);
+        if (guards) {
+            guard(d, silo);
+        } else {
+            help_missile(d, silo);
+        }
+        tick_until([&] { w.tick(d); }, "the help starts", 60, [&] { return d.has_silo_assist(); });
+        for (int t = 0; t < 100; ++t) {
+            w.tick(d);
+        }
+        f32 nearest = 1e9f;
+        f32 farthest = 0.0f;
+        f32 path = 0.0f;
+        Vector3 last = d.position();
+        for (int t = 0; t < 200; ++t) {
+            w.tick(d);
+            nearest = std::min(nearest, flat_dist(d, silo.position()));
+            farthest = std::max(farthest, flat_dist(d, silo.position()));
+            path += flat_dist(d, last);
+            last = d.position();
+        }
+        INFO("nearest " << nearest << " farthest " << farthest << " path " << path);
+        REQUIRE(d.has_silo_assist());
+        CHECK(d.air_combat().flying);
+        CHECK(nearest > 0.6f * 5.0f - 1.0f);
+        CHECK(farthest < 0.9f * 5.0f + 1.0f);
+        CHECK(path > 15.0f);
+
+        d.clear_commands();
+        w.tick(d);
+        w.tick(d);
+        CHECK_FALSE(d.has_silo_assist());
+        CHECK_FALSE(d.air_combat().flying);
+    }
+    SECTION("winged") {
+        Unit& p = *w.make("plane", 66.0f, 64.0f);
+        p.set_build_rate(5.0f);
+        p.set_max_build_distance(100.0f);
+        help_missile(p, silo);
+        tick_until([&] { w.tick(p); }, "the help starts", 60, [&] { return p.has_silo_assist(); });
+        w.tick(p);
+        CHECK_FALSE(p.air_combat().flying);
+    }
+}
+
+TEST_CASE("A hovering builder guarding a silo with no missile to help doesn't circle it",
+          "[air_circling]") {
+    World w;
+    Unit& idle = *w.make("tank", 64.0f, 64.0f);
+    Unit& d = *w.make("repairdrone", 66.0f, 64.0f);
+    guard(d, idle);
+    for (int t = 0; t < 60; ++t) {
+        w.tick(d);
+        REQUIRE(osc::sim::flies_winged_on_guard(d));
+        REQUIRE(d.air_combat().timeout_tick == 0);
+    }
 }

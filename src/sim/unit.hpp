@@ -1821,6 +1821,10 @@ public:
     f32 fuel_ratio() const { return fuel_ratio_; }
     void set_fuel_ratio(f32 r) { fuel_ratio_ = r; }
     f32 fuel_use_time() const { return fuel_use_time_; }
+    /// A repair of it goes on till its tank is full (Moho's CUnitRepairTask::CanRepair).
+    bool short_of_fuel() const {
+        return fuel_use_time_ > 0.0f && fuel_ratio_ >= 0.0f && fuel_ratio_ < 1.0f;
+    }
     void set_fuel_use_time(f32 t) { fuel_use_time_ = t; }
     /// Physics.FuelRechargeRate: how fast it refuels (M206r).
     void set_fuel_recharge_rate(f32 r) { fuel_recharge_rate_ = r; }
@@ -3338,13 +3342,15 @@ private:
     /// it builds alongside any builder, and completes it if it gets there
     /// first.
     OrderStep order_repair_construction(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff,
-                                        Unit& target);
+                                        Unit& target, bool arrives);
+    /// `arrives`: the repair order's step that found its target in reach.
+    void aim_at_repair(const Unit& target, bool arrives, lua_State* L);
     /// The factory building `target`, or `target` itself.
     static const Unit* building_factory(const Unit& target, EntityRegistry& registry);
     static Unit* guard_repair_target(Unit& target, EntityRegistry& registry);
     /// Moho's CUnitRepairTask with isSilo.
-    OrderStep order_silo_assist(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff,
-                                Unit& silo);
+    OrderStep order_silo_assist(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff, Unit& silo,
+                                bool arrives);
     OrderStep order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff);
     /// A factory guarding a factory takes work from its queue (Moho's guard
     /// task for an immobile FACTORY, TryDispatchFactoryOrUpgradeFromGuardQueues).
