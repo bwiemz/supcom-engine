@@ -745,7 +745,8 @@ static int l_AddCommandFeedbackBlip(lua_State* L) {
 /// flash in its army's colour for the player, from off, `onTime` seconds on
 /// and `offTime` off, until `totalTime` seconds have passed or it is gone
 /// (faf-re cfunc_AddBlinkyBoxL, func_PushBlinkyBox). An id the session
-/// doesn't know is an error; the times are read last to first, as Moho's are.
+/// doesn't know is an error, and a player's session knows no other army's
+/// units; the times are read last to first, as Moho's are.
 static int l_AddBlinkyBox(lua_State* L) {
     if (lua_gettop(L) != 4) {
         return arg_count_error(L, "AddBlinkyBox(entityId, onTime, offTime, totalTime)", 4,
@@ -758,7 +759,9 @@ static int l_AddBlinkyBox(lua_State* L) {
     const sim::SimState* sim = session_active(L) ? sim::get_sim(L) : nullptr;
     const sim::EntityId id = sim ? sim->entity_registry().live_id(moho_id) : sim::EntityId();
     const sim::WorldSnapshot* world = id ? ui_world(L) : nullptr;
-    if (!world || !world->find(id)) {
+    const sim::EntityRecord* entity = world ? world->find(id) : nullptr;
+    const int focus = focus_army(L);
+    if (!entity || (focus >= 0 && entity->is_unit && entity->army != focus)) {
         return luaL_error(L, "Invalid entity id");
     }
     f32 times[3] = {};
@@ -2568,18 +2571,18 @@ static int l_GetRolloverInfo(lua_State* L) {
     // Moho's rollover reports whole units a second (an int cast of each).
     // FAF's patched exe reports Moho's float instead (FA-Binary-Patches
     // hooks/GetRolloverInfoFix.cpp).
-    const auto& econ = unit->economy();
+    const auto& econ = unit->economy_ro();
     const bool floats = sim->faf_exe();
     const auto rate = [floats](f64 v) {
         return floats ? static_cast<lua_Number>(static_cast<f32>(v))
                       : static_cast<lua_Number>(static_cast<int>(v));
     };
-    set_num("massProduced", rate(econ.mass_produced()));
+    set_num("massProduced", rate(econ.produced_mass));
     set_num("massConsumed", rate(econ.mass_consumed()));
-    set_num("energyProduced", rate(econ.energy_produced()));
+    set_num("energyProduced", rate(econ.produced_energy));
     set_num("energyConsumed", rate(econ.energy_consumed()));
-    set_num("massRequested", rate(econ.mass_requested()));
-    set_num("energyRequested", rate(econ.energy_requested()));
+    set_num("massRequested", rate(econ.maintenance_mass_per_second()));
+    set_num("energyRequested", rate(econ.maintenance_energy_per_second()));
 
     set_num("tacticalSiloStorageCount", static_cast<lua_Number>(unit->silo_ammo(false)));
     set_num("tacticalSiloMaxStorageCount", static_cast<lua_Number>(unit->silo_max_storage(false)));
@@ -2692,7 +2695,7 @@ void update_world_view_icons(lua_State* L) {
     }
 }
 
-void register_user_bindings(LuaState& state) {
+void register_user_bindings(LuaState& state, bool faf_exe) {
     lua_State* L = state.raw();
     // Prime the cached vector metatable for lua_pushvec3
     push_vector_metatable(L);
@@ -2783,10 +2786,12 @@ void register_user_bindings(LuaState& state) {
                       {
                           {"__init", worldview_init},
                           {"Project", worldview_Project},
-                          {"ProjectMultiple", worldview_ProjectMultiple},
                           {"GetScreenPos", worldview_GetScreenPos},
                           {"Register", worldview_Register},
                       });
+    if (faf_exe) {
+        add_class_methods(L, "UIWorldView", {{"ProjectMultiple", worldview_ProjectMultiple}});
+    }
     add_class_methods(L, "camera_methods",
                       {
                           {"SaveSettings", camera_SaveSettings},

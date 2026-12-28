@@ -23,6 +23,7 @@
 #include "sim/sca_parser.hpp"
 #include "sim/shield.hpp"
 #include "sim/sim_callback_queue.hpp"
+#include "sim/sim_snapshot.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
@@ -579,6 +580,44 @@ TEST_CASE("A thread waiting for a manipulator a thread sets done runs in that pa
     CHECK(heard[0][0] == 'S');
     CHECK(heard[1] == "O" + heard[0].substr(1));
     CHECK(heard[2] == "W" + heard[0].substr(1));
+}
+
+TEST_CASE("A woken thread waits on if its manipulator is no longer done when its turn comes",
+          "[tick-phases][threads]") {
+    const bool loaded = GENERATE(false, true);
+    CAPTURE(loaded);
+    Phases a;
+    a.make("tank", "tank", 1, 100.0f, 100.0f);
+    REQUIRE(a.run("heard = '' m = CreateRotator(tank, 0, 'y', 90, 0)"
+                  " ForkThread(function()"
+                  "   WaitFor(m) heard = heard .. 'W' .. GetGameTick() .. ' '"
+                  " end)"));
+    a.sim.tick();
+    a.sim.tick();
+    std::unique_ptr<Phases> b;
+    if (loaded) {
+        std::vector<osc::u8> snapshot;
+        lua_settop(a.state.raw(), 0);
+        REQUIRE(osc::sim::save_snapshot(a.sim, snapshot).empty());
+        b = std::make_unique<Phases>();
+        b->make("tank", "tank", 1, 100.0f, 100.0f);
+        lua_settop(b->state.raw(), 0);
+        const std::string err = osc::sim::load_snapshot(b->sim, snapshot);
+        INFO(err);
+        REQUIRE(err.empty());
+    }
+    Phases& w = loaded ? *b : a;
+    REQUIRE(w.run("ForkThread(function()"
+                  "   m:SetGoal(0) m:SetGoal(90) heard = heard .. 'S' .. GetGameTick() .. ' '"
+                  "   WaitTicks(3) m:SetGoal(0) heard = heard .. 'D' .. GetGameTick() .. ' '"
+                  " end)"));
+    tick_until([&] { w.sim.tick(); }, "the waiter goes on", 10,
+               [&] { return w.text("heard").find('W') != std::string::npos; });
+    const auto heard = words(w.text("heard"));
+    REQUIRE(heard.size() == 3);
+    CHECK(heard[0][0] == 'S');
+    CHECK(heard[1][0] == 'D');
+    CHECK(heard[2] == "W" + heard[1].substr(1));
 }
 
 TEST_CASE("A thread waiting for a manipulator of a unit that dies goes on and ends",
@@ -1536,7 +1575,9 @@ f32 blast_by_tank(bool tank_first) {
     if (tank_first) {
         shoot();
     }
-    tank.set_collision_shape({});
+    osc::sim::CollisionShape point;
+    point.type = osc::sim::CollisionShapeType::BOX;
+    tank.set_collision_shape(point);
     Phases::drive_east(tank);
     watch_rival(w);
     tick_until([&] { w.sim.tick(); }, "the blast reaches the tank", 20,

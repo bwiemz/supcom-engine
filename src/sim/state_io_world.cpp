@@ -725,6 +725,7 @@ void StateIO::save(StateWriter& w, const ThreadManager& t) {
         w.b(e.suspended);
         w.str(t.format_source(t.fork_sites_[i]));
         w.u64v(e.serial);
+        w.i32v(e.wait_ref);
     }
     // pending_threads_, pending_wake_ticks_, pending_fork_sites_, resuming_, running_slot_:
     // empty and inactive between ticks; ref_to_slot_, dead_count_, source_pool_,
@@ -748,7 +749,7 @@ void StateIO::load(StateReader& r, ThreadManager& t) {
     t.resuming_ = false;
     t.running_slot_ = -1;
     t.dead_count_ = 0;
-    const size_t n = r.size(22);
+    const size_t n = r.size(26);
     t.threads_.resize(n);
     t.wake_ticks_.resize(n, 0);
     t.fork_sites_.resize(n);
@@ -763,6 +764,7 @@ void StateIO::load(StateReader& r, ThreadManager& t) {
         const std::string src = r.str();
         t.fork_sites_[i] = {t.intern_source(src), 0};
         e.serial = r.u64v();
+        e.wait_ref = r.i32v();
     }
     t.next_serial_ = r.u64v();
     t.instruction_budget_ = r.i32v();

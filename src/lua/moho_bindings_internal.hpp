@@ -62,6 +62,7 @@ sim::SimCallbackQueue* get_callback_queue(lua_State* L);
 void push_unit_for_ui(lua_State* L, sim::Entity* entity);
 /// Push an entity's blueprint table; false (nothing pushed) without one.
 bool push_entity_blueprint(lua_State* L, const sim::Entity* e);
+void to_coord_tail(sim::Entity& e);
 /// A LazyVar field `name` on the table at `self_idx`.
 void create_lazyvar(lua_State* L, int self_idx, const char* name);
 /// Run a new control's OnInit, as Moho's constructors do.
@@ -148,12 +149,15 @@ int ui_is_destroyed(lua_State* L);
 /// GetBlueprint(unit) in the UI state: the unit's blueprint, as its
 /// GetBlueprint method gives it (Moho's cfunc_GetBlueprintUserL).
 int ui_GetBlueprint(lua_State* L);
+/// Raises Moho's error for a value at `idx` that isn't the game object a
+/// function wants (as SCR_FromLua's do).
+int game_object_error(lua_State* L, int idx);
 /// The UI unit object at `idx` as the UI's tick shows it; null for anything
 /// else, or once it is gone.
 const sim::EntityRecord* user_unit_record(lua_State* L, int idx);
 f32 get_unit_threat_for_type(const sim::Unit* unit, const char* type);
-void request_world_sound(lua_State* L, const sim::Entity& e, std::string bank, std::string cue,
-                         std::string lod_cutoff);
+void request_world_sound(lua_State* L, const sim::Entity& e, std::string_view bank,
+                         std::string_view cue, std::string_view lod_cutoff);
 i32 resolve_bone_index(const sim::Entity* e, lua_State* L, int arg);
 /// What one of Moho's draw scale units is in the entity's scale: 1 over a
 /// projectile's Display.UniformScale (Moho's draw scale starts there; the

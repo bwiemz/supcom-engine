@@ -300,10 +300,7 @@ public:
     bool recon_gone_queued() const { return recon_gone_queued_; }
     void set_recon_gone_queued(bool on) { recon_gone_queued_ = on; }
     /// Moho's Warp: committed at once, with no move between the last and the current.
-    void place_now() {
-        advance_coords();
-        advance_coords();
-    }
+    void place_now();
 
     /// The entity teleported (Warp, or SetPosition with `immediate`): the
     /// renderer jumps it to its new pose instead of sliding it there.
@@ -637,6 +634,14 @@ public:
     /// to set): how the registry finds its slot in that order.
     u64 registry_seq() const { return registry_seq_; }
     void set_registry_seq(u64 seq) { registry_seq_ = seq; }
+    /// Its place in Moho's coordinate list (Sim::mCoordEntities), and the last beat it is in
+    /// the list through: the registry's to set.
+    u64 coord_seq() const { return coord_seq_; }
+    u64 coord_beat() const { return coord_beat_; }
+    void set_coord_place(u64 seq, u64 beat) {
+        coord_seq_ = seq;
+        coord_beat_ = beat;
+    }
 
     virtual bool is_unit() const { return false; }
     virtual bool is_projectile() const { return false; }
@@ -801,6 +806,8 @@ private:
     // --- Cache Line 4 (256..320 B) on ---
     SimState* sim_ = nullptr; // transient back-pointer
     u64 registry_seq_ = 0;    // see registry_seq
+    u64 coord_seq_ = 0;
+    u64 coord_beat_ = 0;
     const LineColliderGrid* line_grid_owner_ = nullptr;
     i32 prop_cell_ = -1;
     Quaternion last_orientation_;

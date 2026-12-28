@@ -101,8 +101,8 @@ weakly held objects included:
     `next` index, and `firstfree`.
   - A table whose keys all hash by value is restored into the same slots, so it iterates
     identically.
-  - A table with any key that hashes by address is rebuilt by inserting its entries in the
-    saved iteration order, with its sizes kept (see point 2 above). Its value-keyed entries
+  - A table with any key that hashes by address is rebuilt by inserting its entries, written
+    in the order of their keys, with its sizes kept (see point 2 above). Its value-keyed entries
     can't keep their slots either. An address key's new main position can land on a slot
     whose occupant isn't at its own main position. Lua's insert then moves that occupant and
     clears the slot's link, so a key chained from it would be lost (`ltable.c`'s `newkey`).
@@ -282,10 +282,11 @@ on a short game.
 
 **Other checks:**
 
-- **Idempotence:** for a heap without address-keyed tables, save, load, then save again gives
-  the same bytes. A real heap has such tables (the registry's light userdata, sets of units),
-  and their order after a load renumbers the objects after them. So the data test checks:
-  - the loaded heap saves to as many bytes;
+- **Idempotence:** save, load, then save again gives the same bytes. Address-keyed tables (the
+  registry's io metatable, sets of units) are walked and written in the order of their keys:
+  by value, an object by the number the walk gave it. A heap then saves to the same bytes
+  wherever it lies: in another run of the binary or after a load. So the data test checks:
+  - the loaded heap saves to the same bytes;
   - it iterates its value-keyed tables and reads its values as the sim's did;
   - a load of that save does too.
 - **Unit tests** (`tests/test_lua_persist.cpp`, `tests/test_lua_gc.cpp`):

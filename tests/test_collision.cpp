@@ -3,6 +3,7 @@
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
@@ -259,6 +260,56 @@ TEST_CASE("a shape's world box: a sphere's radius, a box as it is turned", "[col
 
     Unit bare;
     CHECK_FALSE(osc::sim::collision_bounds(bare));
+}
+
+TEST_CASE("a sphere collides with a shape that reaches into it, not with one that touches it",
+          "[collision]") {
+    const int shape = GENERATE(0, 1, 2);
+    CAPTURE(shape);
+    Unit u;
+    u.set_position({10, 0, 10});
+    if (shape == 0) {
+        u.set_default_collision_shape(box(0.5f, 0.5f, 0.5f));
+    } else if (shape == 1) {
+        u.set_default_collision_shape(sphere(0.5f));
+    }
+    const bool shaped = shape != 2;
+    const Vector3 at{12.5f, 0, 10};
+    CHECK(osc::sim::collides_sphere(u, at, std::nextafter(2.0f, 3.0f)) == shaped);
+    CHECK_FALSE(osc::sim::collides_sphere(u, at, 2.0f));
+    CHECK_FALSE(osc::sim::collides_sphere(u, at, std::nextafter(2.0f, 1.0f)));
+    CHECK(osc::sim::collides_sphere(u, {10, 0, 10}, 2.0f) == shaped);
+}
+
+TEST_CASE("a sphere's reach into a shape is squared and summed in floats as Moho sums it",
+          "[collision]") {
+    const auto f = [](u32 b) { return std::bit_cast<f32>(b); };
+    Unit crate;
+    crate.set_default_collision_shape(box(0.5f, 0.5f, 0.5f));
+    const Vector3 near{f(0x3f7dff20), 0, f(0x3faf6c70)};
+    const double dx = near.x - 0.5;
+    const double dz = near.z - 0.5;
+    REQUIRE(dx * dx + dz * dz < 1.0);
+    CHECK_FALSE(osc::sim::collides_sphere(crate, near, 1.0f));
+
+    Unit ball;
+    ball.set_default_collision_shape(sphere(0.25f));
+    const Vector3 by{f(0x3e4e180e), f(0x3eef3913), f(0x3f5c6564)};
+    REQUIRE((by.x * by.x + by.y * by.y) + by.z * by.z < 1.0f);
+    CHECK_FALSE(osc::sim::collides_sphere(ball, by, 0.75f));
+}
+
+TEST_CASE("a point on a box's face is in it, one on a sphere's surface is not", "[collision]") {
+    Unit crate;
+    crate.set_default_collision_shape(box(0.5f, 0.5f, 0.5f));
+    CHECK(osc::sim::point_in_shape(crate, {0.5f, 0, 0}));
+    CHECK_FALSE(osc::sim::point_in_shape(crate, {std::nextafter(0.5f, 1.0f), 0, 0}));
+    Unit ball;
+    ball.set_default_collision_shape(sphere(0.5f));
+    CHECK_FALSE(osc::sim::point_in_shape(ball, {0.5f, 0, 0}));
+    CHECK(osc::sim::point_in_shape(ball, {std::nextafter(0.5f, 0.0f), 0, 0}));
+    Unit bare;
+    CHECK_FALSE(osc::sim::point_in_shape(bare, {0, 0, 0}));
 }
 
 TEST_CASE("the collider query finds shapes near a path, large ones from afar", "[collision]") {
@@ -540,6 +591,103 @@ TEST_CASE("a shot leaves along its muzzle unless its weapon fires along its solu
     CHECK(down->velocity.x == Approx(0.0f).margin(1e-4));
 }
 
+TEST_CASE("a shot leaves turned and sped as Moho's CreateProjectile makes it, bit for bit",
+          "[collision]") {
+    constexpr f32 kDegToRad = 3.14159265358979f / 180.0f;
+    EntityRegistry reg;
+    auto& owner = static_cast<Unit&>(*reg.find(add_unit(reg, {0, 0, 0}, box(1, 1, 1))));
+    for (const bool solution : {false, true}) {
+        for (const f32 randomness : {0.0f, 2.0f}) {
+            for (int i = 0; i < 32; ++i) {
+                INFO("solution " << solution << ", randomness " << randomness << ", shot " << i);
+                const f32 a = 0.41f * static_cast<f32>(i);
+                const f32 rise = 0.2f - 0.013f * static_cast<f32>(i);
+                const Vector3 aim{std::sin(a) * 1.7f, rise, std::cos(a) * 1.3f};
+                const Quaternion muzzle = osc::sim::coords_orient_moho({aim.z, aim.x, aim.y});
+                osc::sim::Weapon w;
+                w.muzzle_velocity = 30;
+                w.max_range = 24;
+                w.use_firing_solution = solution;
+                w.firing_randomness = randomness;
+                w.aiming_at = aim;
+                osc::sim::SimRandom draws = reg.sim_random();
+                const Projectile* shot =
+                    w.launch(owner, {0, 0, 0}, nullptr, reg, nullptr, false, muzzle);
+                REQUIRE(shot);
+                Quaternion want = muzzle;
+                if (solution) {
+                    want = osc::sim::coords_orient_moho(osc::sim::normalized_moho(aim));
+                }
+                if (randomness > 0.0f) {
+                    const f32 pitch = draws.gaussian() * randomness * kDegToRad;
+                    const f32 heading = draws.gaussian() * randomness * kDegToRad;
+                    const Quaternion jitter = osc::sim::euler_to_quat(heading, pitch, 0.0f);
+                    want = osc::sim::quat_multiply_moho(want, jitter);
+                }
+                Vector3 velocity = osc::sim::forward_moho(want);
+                osc::sim::wm3_normalize(velocity);
+                const Quaternion q = shot->pending_orientation();
+                CHECK(bits(q.x) == bits(want.x));
+                CHECK(bits(q.y) == bits(want.y));
+                CHECK(bits(q.z) == bits(want.z));
+                CHECK(bits(q.w) == bits(want.w));
+                CHECK(bits(shot->velocity.x) == bits(velocity.x * 30.0f));
+                CHECK(bits(shot->velocity.y) == bits(velocity.y * 30.0f));
+                CHECK(bits(shot->velocity.z) == bits(velocity.z * 30.0f));
+            }
+        }
+    }
+}
+
+TEST_CASE("a weapon aims a shot that doesn't fall along NormalizeVectorInto's direction",
+          "[collision]") {
+    EntityRegistry reg;
+    const auto& owner = static_cast<const Unit&>(*reg.find(add_unit(reg, {0, 0, 0}, box(1, 1, 1))));
+    const Vector3 muzzle{0.3f, 1.1f, -0.2f};
+    for (int i = 0; i < 32; ++i) {
+        INFO("target " << i);
+        const f32 a = 0.37f * static_cast<f32>(i);
+        const Vector3 at{std::sin(a) * 17.0f, 0.4f * static_cast<f32>(i % 5), std::cos(a) * 23.0f};
+        osc::sim::Weapon w;
+        w.muzzle_velocity = 30;
+        w.max_range = 40;
+        w.set_target_ground(at);
+        const Vector3 way = w.aim_direction(owner, nullptr, muzzle, {0, 0, 1});
+        const Vector3 want =
+            osc::sim::normalized_moho({at.x - muzzle.x, at.y - muzzle.y, at.z - muzzle.z});
+        CHECK(bits(way.x) == bits(want.x));
+        CHECK(bits(way.y) == bits(want.y));
+        CHECK(bits(way.z) == bits(want.z));
+    }
+}
+
+TEST_CASE("a shot that turns to its velocity faces as the original game's after its first tick",
+          "[collision]") {
+    // Retail 3599, replay 0908062208_Kazam: the Seraphim commander's Chronotron shot, beat 15.
+    const auto f = [](u32 b) { return std::bit_cast<f32>(b); };
+    osc::lua::LuaState lua;
+    REQUIRE(lua.do_string("__blueprints = {['/chronotron'] = {Physics = {InitialSpeed = 14.6,"
+                          " RotationalVelocity = 900, TurnRate = 360, VelocityAlign = true}}}")
+                .ok());
+    EntityRegistry reg;
+    auto& owner = static_cast<Unit&>(*reg.find(add_unit(reg, {0, 0, 0}, box(1, 1, 1))));
+    osc::sim::Weapon w;
+    w.muzzle_velocity = 35;
+    w.max_range = 22;
+    w.use_firing_solution = true;
+    w.aiming_at = {f(0xbf376186), f(0xbe2094f5), f(0x3f2e0e8b)};
+    w.projectile_bp_id = "/chronotron";
+    Projectile* shot = w.launch(owner, {0, 0, 0}, nullptr, reg, lua.raw(), false, Quaternion{});
+    REQUIRE(shot);
+    shot->angular_velocity = {0, 0, 900.0f * 0.017453292f};
+    fly(reg, *shot);
+    const Quaternion q = shot->pending_orientation();
+    CHECK(bits(q.w) == 0x3f1f9a34u);
+    CHECK(bits(q.x) == 0xbe63d81fu);
+    CHECK(bits(q.y) == 0xbeaad294u);
+    CHECK(bits(q.z) == 0x3f2bd2e8u);
+}
+
 TEST_CASE("firing randomness turns a shot by a normal heading and pitch, in degrees",
           "[collision]") {
     // Moho's CreateProjectile: heading and pitch each N(0, FiringRandomness)
@@ -737,7 +885,7 @@ TEST_CASE("A shot leaves as its muzzle bone is turned, its roll about its axis i
             const f32 pitch = draws.gaussian() * randomness * kDegToRad;
             const f32 heading = draws.gaussian() * randomness * kDegToRad;
             expected =
-                osc::sim::quat_multiply(expected, osc::sim::euler_to_quat(heading, pitch, 0));
+                osc::sim::quat_multiply_moho(expected, osc::sim::euler_to_quat(heading, pitch, 0));
         }
         check_facing(*shot, expected, 1e-7);
         check_direction(*shot, osc::sim::forward_moho(expected));
@@ -1816,6 +1964,90 @@ TEST_CASE("a shot its OnImpact leaves alive meets what it struck again while tha
     }
 }
 
+TEST_CASE("a shot stops at an entity destroyed earlier in its tick, and not once the tick is over, "
+          "as Moho's",
+          "[collision]") {
+    // Moho's Entity::Destroy only queues the removal: the box stays in the grid CheckCollision
+    // gathers from until the tick ends
+    for (const bool tick_over : {false, true}) {
+        CAPTURE(tick_over);
+        osc::lua::LuaState state;
+        lua_State* L = state.raw();
+        EntityRegistry reg;
+        reg.init_spatial_grid(512, 512);
+        run_lua(L, "asked = 0");
+        const EntityId wreck = add_unit(reg, {100, 0, 104}, box(1, 1, 1, 1));
+        reg.find(wreck)->set_lua_table_ref(
+            script_of(L, "{ OnCollisionCheck = function() asked = asked + 1 return true end }"));
+        reg.destroy(*reg.find(wreck));
+        if (tick_over) {
+            reg.purge_destroyed();
+        }
+        Projectile* shot = add_shot(reg, {100, 1, 100}, {0, 0, 60});
+        shot->set_lua_table_ref(script_of(L, "{}"));
+        shot->update(0.1, reg, L);
+        CHECK(global_number(L, "asked") == (tick_over ? 0 : 1));
+        CHECK(shot->impact_waiting() == !tick_over);
+        CHECK(shot->pending_position().z == Approx(tick_over ? 106.0f : 103.0f));
+    }
+}
+
+TEST_CASE("a shot's OnImpact is given what it struck, though that was destroyed earlier in the "
+          "tick, and nil once the tick is over, as Moho's",
+          "[collision]") {
+    for (const bool tick_over : {false, true}) {
+        CAPTURE(tick_over);
+        osc::lua::LuaState state;
+        lua_State* L = state.raw();
+        EntityRegistry reg;
+        reg.init_spatial_grid(512, 512);
+        run_lua(L, "struck = ''");
+        const EntityId wall = add_unit(reg, {100, 0, 104}, box(1, 1, 1, 1));
+        reg.find(wall)->set_lua_table_ref(
+            script_of(L, "{ name = 'wall', OnCollisionCheck = function() return true end }"));
+        Projectile* shot = add_shot(reg, {100, 1, 100}, {0, 0, 60});
+        shot->set_lua_table_ref(script_of(
+            L, "{ OnImpact = function(self, kind, other) struck = other and other.name or 'nil' "
+               "end }"));
+        shot->update(0.1, reg, L);
+        reg.advance_coords();
+        REQUIRE(shot->impact_waiting());
+        reg.destroy(*reg.find(wall));
+        if (tick_over) {
+            reg.purge_destroyed();
+        }
+        shot->update(0.1, reg, L);
+        CHECK(global_string(L, "struck") == (tick_over ? "nil" : "wall"));
+    }
+}
+
+TEST_CASE("a beam stops at a unit destroyed earlier in its tick, and not once the tick is over, as "
+          "Moho's",
+          "[collision]") {
+    for (const bool tick_over : {false, true}) {
+        CAPTURE(tick_over);
+        osc::lua::LuaState state;
+        osc::sim::SimState sim{state.raw(), nullptr};
+        EntityRegistry& reg = sim.entity_registry();
+        reg.init_spatial_grid(512, 512);
+        const EntityId shooter = add_unit(reg, {100, 1, 100}, CollisionShape{});
+        static_cast<Unit*>(reg.find(shooter))->set_size_y(0);
+        const EntityId in_way = add_unit(reg, {100, 0, 105}, box(1, 1, 1, 1));
+        static_cast<Unit*>(reg.find(in_way))->set_size_y(2);
+        reg.destroy(*reg.find(in_way));
+        if (tick_over) {
+            reg.purge_destroyed();
+        }
+        auto beam = std::make_unique<osc::sim::Entity>();
+        beam->set_collision_beam(true);
+        beam->set_beam_launcher_id(shooter);
+        beam->beam_setup().length = 20;
+        const EntityId beam_id = reg.register_entity(std::move(beam));
+        osc::sim::check_collision_beam(sim, nullptr, beam_id, false);
+        CHECK(reg.find(beam_id)->beam_endpoint().z == Approx(tick_over ? 120.0f : 105.0f));
+    }
+}
+
 namespace {
 
 /// A beam weapon of MaxRadius `range` on a unit whose muzzle (its bone -1, its position: it has
@@ -2080,14 +2312,266 @@ TEST_CASE("a shot still hits the aircraft it was fired at, as Moho's CheckCollis
 TEST_CASE("a shot that barely moves meets an ally's aircraft, as Moho's CheckCollision",
           "[collision]") {
     // A step under 0.01 is Moho's short move (Steam's exe 0x006A42C9), whose sphere gather has no
-    // IgnoresAlly test (0x006A4391 to 0x006A43E4). The shot starts just short of the aircraft's
-    // box (z 99 to 101), so its step comes in through the face, which the line test meets.
+    // IgnoresAlly test (0x006A4391 to 0x006A43E4)
     AlliedArmies w;
     const EntityId ally = w.unit({100, 0, 100}, 1, "Air");
     Projectile* shot = w.shot({100, 1, 98.998f}, {0, 0, 0.05f}, 0); // 0.005 a tick
     w.step(*shot);
     REQUIRE(shot->impact_waiting());
     CHECK(shot->impact_entity_id == ally);
+}
+
+TEST_CASE("a shot that moves under 0.01 meets what reaches within 1 of it, where it is, as "
+          "Moho's CheckCollision",
+          "[collision]") {
+    for (const f32 speed : {0.05f, 0.2f}) {
+        for (const bool ahead : {false, true}) {
+            CAPTURE(speed, ahead);
+            EntityRegistry reg;
+            reg.init_spatial_grid(512, 512);
+            const EntityId near = add_unit(reg, {100, 0, 100}, box(1, 1, 1, 1));
+            Projectile* shot = add_shot(reg, {100, 1, 98.5f}, {0, 0, speed});
+            const bool short_step = speed < 0.1f;
+            osc::sim::ProjectileSpeculativeStep spec;
+            if (ahead) {
+                CHECK(shot->speculate_step(0.1, 1, reg, nullptr, nullptr, nullptr, 0, spec) ==
+                      !short_step);
+            }
+            shot->update(0.1, reg, nullptr, nullptr, 1, nullptr, ahead ? &spec : nullptr, 0);
+            REQUIRE(shot->impact_waiting() == short_step);
+            if (short_step) {
+                CHECK(shot->impact_entity_id == near);
+                CHECK(shot->impact_interpolation == 0.0f);
+                CHECK(shot->pending_position().z == 98.5f);
+                shot->advance_coords();
+                CHECK(shot->frame_velocity().z == 0.0f);
+            }
+        }
+    }
+}
+
+TEST_CASE("a shot that moves under 0.01 passes its launcher, with none anything not a unit, and "
+          "takes the first unit in reach before other entities, as Moho's CheckCollision",
+          "[collision]") {
+    enum class Meets { Nothing, Unit, Other };
+    struct Case {
+        const char* what;
+        bool unit_near;
+        bool other_near;
+        bool launched_by_near;
+        bool launched;
+        Meets meets;
+    };
+    for (const Case& c :
+         {Case{"an entity, launched from afar", false, true, false, true, Meets::Other},
+          Case{"an entity, no launcher", false, true, false, false, Meets::Nothing},
+          Case{"its launcher", true, false, true, true, Meets::Nothing},
+          Case{"a unit, launched from afar", true, false, false, true, Meets::Unit},
+          Case{"a unit, no launcher", true, false, false, false, Meets::Unit},
+          Case{"a unit farther than an entity", true, true, false, true, Meets::Unit}}) {
+        CAPTURE(c.what);
+        EntityRegistry reg;
+        reg.init_spatial_grid(512, 512);
+        const EntityId far = add_unit(reg, {200, 0, 200}, box(1, 1, 1, 1));
+        EntityId unit{};
+        if (c.unit_near) {
+            unit = add_unit(reg, {100, 0, 100}, box(1, 1, 1, 1));
+        }
+        EntityId other{};
+        if (c.other_near) {
+            Projectile* missile = add_shot(reg, {100, 1, 98.0f}, {});
+            missile->set_collision_shape(sphere(0.25f));
+            other = missile->entity_id();
+        }
+        const EntityId launcher = !c.launched ? EntityId{} : c.launched_by_near ? unit : far;
+        Projectile* shot = add_shot(reg, {100, 1, 98.5f}, {0, 0, 0.05f}, launcher);
+        fly(reg, *shot);
+        REQUIRE(shot->impact_waiting() == (c.meets != Meets::Nothing));
+        if (c.meets != Meets::Nothing) {
+            CHECK(shot->impact_entity_id == (c.meets == Meets::Unit ? unit : other));
+        }
+    }
+}
+
+TEST_CASE("a shot that moves under 0.01 into the ground asks nothing in reach, as Moho's "
+          "CheckCollision",
+          "[collision]") {
+    osc::lua::LuaState state;
+    lua_State* L = state.raw();
+    const osc::map::Terrain terrain(
+        osc::map::Heightmap(64, 64, 1.0f / 128.0f, std::vector<osc::u16>(65 * 65, 1024)), 0.0f,
+        false);
+    for (const f32 above : {0.002f, 0.02f}) {
+        CAPTURE(above);
+        EntityRegistry reg;
+        reg.init_spatial_grid(64, 64);
+        run_lua(L, "asked = 0");
+        const EntityId near = add_unit(reg, {20, 8, 20.8f}, box(0.5f, 1, 0.5f, 1));
+        reg.find(near)->set_lua_table_ref(
+            script_of(L, "{ OnCollisionCheck = function() asked = asked + 1 return true end }"));
+        Projectile* shot = add_shot(reg, {20, 8 + above, 20}, {0, -0.05f, 0});
+        shot->set_lua_table_ref(script_of(L, "{}"));
+        shot->update(0.1, reg, L, &terrain, 1);
+        REQUIRE(shot->impact_waiting());
+        const bool into_ground = above < 0.005f;
+        CHECK(shot->impact_kind == (into_ground ? "Terrain" : "Unit"));
+        CHECK(global_number(L, "asked") == (into_ground ? 0 : 1));
+    }
+}
+
+TEST_CASE("what a shot that moves under 0.01 meets stands, its detonate band untested, as Moho's "
+          "CheckCollision",
+          "[collision]") {
+    const osc::map::Terrain terrain(
+        osc::map::Heightmap(64, 64, 1.0f / 128.0f, std::vector<osc::u16>(65 * 65, 0)), 0.0f, false);
+    for (const bool near : {false, true}) {
+        CAPTURE(near);
+        EntityRegistry reg;
+        reg.init_spatial_grid(64, 64);
+        EntityId unit{};
+        if (near) {
+            unit = add_unit(reg, {20, 0, 20.8f}, box(0.5f, 1, 0.5f, 1));
+        }
+        Projectile* shot = add_shot(reg, {20, 1, 20}, {0, -0.05f, 0});
+        shot->detonate_below_height = 3.0f;
+        shot->update(0.1, reg, nullptr, &terrain, 1);
+        REQUIRE(shot->impact_waiting());
+        CHECK(shot->impact_kind == (near ? "Unit" : "Air"));
+        CHECK(shot->impact_entity_id == unit);
+    }
+}
+
+TEST_CASE("a shot sent at a projectile with no collision shape meets it within the root of its "
+          "speed squared and a half, and nothing else, as Moho's CheckCollision",
+          "[collision]") {
+    struct Case {
+        const char* what;
+        f32 off;
+        bool shaped;
+        bool meets_target;
+    };
+    for (const Case& c :
+         {Case{"in reach", 0.75f, false, true}, Case{"out of reach", 0.78f, false, false},
+          Case{"in reach, with a shape", 0.75f, true, false}}) {
+        for (const bool ahead : {false, true}) {
+            CAPTURE(c.what, ahead);
+            EntityRegistry reg;
+            reg.init_spatial_grid(512, 512);
+            const EntityId in_way = add_unit(reg, {100, 0, 101.6f}, box(0.2f, 1, 0.2f, 1));
+            Projectile* torpedo = add_flying(reg, {100 + c.off, 1, 101}, {0.3f, 0, 0});
+            if (c.shaped) {
+                torpedo->set_collision_shape(sphere(0.1f));
+            }
+            Projectile* shot = add_shot(reg, {100, 1, 100}, {0, 0, 20});
+            shot->target_entity_id = torpedo->entity_id();
+            osc::sim::ProjectileSpeculativeStep spec;
+            if (ahead) {
+                CHECK(shot->speculate_step(0.1, 1, reg, nullptr, nullptr, nullptr, 0, spec) ==
+                      c.shaped);
+            }
+            shot->update(0.1, reg, nullptr, nullptr, 1, nullptr, ahead ? &spec : nullptr, 0);
+            if (c.meets_target) {
+                REQUIRE(shot->impact_waiting());
+                CHECK(shot->impact_entity_id == torpedo->entity_id());
+                CHECK(shot->impact_kind == "Projectile");
+                CHECK(shot->impact_interpolation == 0.5f);
+                CHECK(shot->pending_position().z == 102.0f);
+            } else if (c.shaped) {
+                REQUIRE(shot->impact_waiting());
+                CHECK(shot->impact_entity_id == in_way);
+            } else {
+                CHECK_FALSE(shot->impact_waiting());
+            }
+        }
+    }
+}
+
+TEST_CASE("a shot whose detonate band takes the place of what it struck tells OnImpact what it "
+          "struck, as Moho's CheckCollision",
+          "[collision]") {
+    for (const bool ahead : {false, true}) {
+        CAPTURE(ahead);
+        osc::lua::LuaState state;
+        lua_State* L = state.raw();
+        const osc::map::Terrain terrain(
+            osc::map::Heightmap(64, 64, 1.0f / 128.0f, std::vector<osc::u16>(65 * 65, 0)), 0.0f,
+            false);
+        EntityRegistry reg;
+        reg.init_spatial_grid(64, 64);
+        const EntityId plane = add_unit(reg, {20, 5, 20}, box(1, 1, 1, 1));
+        reg.find(plane)->set_lua_table_ref(
+            script_of(L, "{ name = 'plane', OnCollisionCheck = function() return true end }"));
+        Projectile* flak = add_shot(reg, {20, 2, 20}, {0, 300, 0});
+        flak->detonate_above_override = 10.0f;
+        flak->set_lua_table_ref(script_of(
+            L,
+            "{ OnImpact = function(self, kind, other) struck = kind .. ' ' .. other.name end }"));
+        osc::sim::ProjectileSpeculativeStep spec;
+        if (ahead) {
+            REQUIRE(flak->speculate_step(0.1, 1, reg, nullptr, &terrain, nullptr, 0, spec));
+        }
+        flak->update(0.1, reg, L, &terrain, 1, nullptr, ahead ? &spec : nullptr, 0);
+        REQUIRE(flak->impact_waiting());
+        CHECK(flak->impact_kind == "Air");
+        CHECK(flak->pending_position().y == Approx(10.0f));
+        CHECK(flak->impact_entity_id == plane);
+        reg.advance_coords();
+        flak->update(0.1, reg, L, &terrain, 2);
+        CHECK(global_string(L, "struck") == "Air plane");
+    }
+}
+
+TEST_CASE("a shot meets what launched it unless that is a unit, as Moho's CheckCollision",
+          "[collision]") {
+    for (const bool unit : {false, true}) {
+        CAPTURE(unit);
+        EntityRegistry reg;
+        reg.init_spatial_grid(512, 512);
+        EntityId launcher{};
+        if (unit) {
+            launcher = add_unit(reg, {100, 0, 103}, box(1, 1, 1, 1));
+        } else {
+            auto e = std::make_unique<osc::sim::Entity>();
+            e->set_position({100, 1, 103});
+            e->set_default_collision_shape(box(1, 1, 1));
+            launcher = reg.register_entity(std::move(e));
+        }
+        const EntityId behind = add_unit(reg, {100, 0, 106}, box(1, 1, 1, 1));
+        Projectile* shot = add_shot(reg, {100, 1, 100}, {0, 0, 80}, launcher);
+        fly(reg, *shot);
+        REQUIRE(shot->impact_waiting());
+        CHECK(shot->impact_entity_id == (unit ? behind : launcher));
+    }
+}
+
+TEST_CASE("a shot crossing the water's surface hears OnLayerChange before OnEnterWater or "
+          "OnExitWater, as Moho's SetCurrentLayer",
+          "[collision]") {
+    for (const bool faf : {false, true}) {
+        for (const bool entering : {false, true}) {
+            CAPTURE(faf, entering);
+            osc::lua::LuaState state;
+            lua_State* L = state.raw();
+            const osc::map::Terrain terrain(
+                osc::map::Heightmap(64, 64, 1.0f / 128.0f, std::vector<osc::u16>(65 * 65, 0)),
+                10.0f, true);
+            EntityRegistry reg;
+            reg.init_spatial_grid(64, 64);
+            reg.set_faf_exe(faf);
+            run_lua(L, "heard = ''");
+            Projectile* shot =
+                add_shot(reg, {20, entering ? 12.0f : 8.0f, 20}, {0, entering ? -40.0f : 40.0f, 0});
+            shot->in_water = !entering;
+            shot->set_lua_table_ref(script_of(L, R"({
+                OnLayerChange = function(self, new, old) heard = heard .. new .. ' from ' .. old .. '; ' end,
+                OnEnterWater = function() heard = heard .. 'in' end,
+                OnExitWater = function() heard = heard .. 'out' end,
+            })"));
+            shot->update(0.1, reg, L, &terrain, 1);
+            CHECK(global_string(L, "heard") ==
+                  (entering ? "Water from Air; in" : "Air from Water; out"));
+        }
+    }
 }
 
 TEST_CASE("a shell goes through an ally's missile in the air, not under the water, as Moho's "
@@ -2240,7 +2724,7 @@ TEST_CASE("LineColliderGrid skips props, catches boundary grazes, and updates in
     grid.collect_along_segment_ids(500.0f, 490.0f, 550.0f, 540.0f, ids, true);
     CHECK(ids == std::vector<EntityId>{oob_hi});
 
-    // Destroyed entities are skipped immediately, and swap-and-pop removal keeps peers intact.
+    // A destroyed entity stays until it is removed, and swap-and-pop removal keeps peers intact.
     const EntityId peer_a = add_unit(reg, {40.0f, 0.0f, 40.0f}, box(1, 1, 1));
     const EntityId peer_b = add_unit(reg, {41.0f, 0.0f, 41.0f}, box(1, 1, 1));
     const EntityId peer_c = add_unit(reg, {42.0f, 0.0f, 42.0f}, box(1, 1, 1));
@@ -2248,8 +2732,9 @@ TEST_CASE("LineColliderGrid skips props, catches boundary grazes, and updates in
     grid.add_or_update(*reg.find(peer_b));
     grid.add_or_update(*reg.find(peer_c));
     reg.find(peer_b)->mark_destroyed();
+    grid.add_or_update(*reg.find(peer_b));
     grid.collect_along_segment_ids(39.0f, 39.0f, 43.0f, 43.0f, ids, true);
-    CHECK(ids == std::vector<EntityId>{peer_a, peer_c});
+    CHECK(ids == std::vector<EntityId>{peer_a, peer_b, peer_c});
 
     grid.remove(peer_a);
     grid.remove(peer_b);

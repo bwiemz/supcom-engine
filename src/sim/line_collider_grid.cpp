@@ -78,8 +78,7 @@ bool segment_hits_square(const SegmentQuery& q, f32 px, f32 pz, f32 r) {
 }
 
 bool is_indexable(const Entity& entity) {
-    return !entity.is_prop() && !entity.destroyed() &&
-           entity.collision_shape().type != CollisionShapeType::NONE &&
+    return !entity.is_prop() && entity.collision_shape().type != CollisionShapeType::NONE &&
            static_cast<bool>(entity.entity_id());
 }
 
@@ -572,8 +571,7 @@ void LineColliderGrid::visit_along_segment(f32 x0, f32 y0, f32 z0, f32 x1, f32 y
                         continue;
                     }
                 }
-                if (segment_hits_square(q, entry.x, entry.z, MAX_INLINE_REACH) &&
-                    !entry.entity->destroyed()) {
+                if (segment_hits_square(q, entry.x, entry.z, MAX_INLINE_REACH)) {
                     emit(entry.entity, entry.id);
                 }
             }
@@ -587,7 +585,7 @@ void LineColliderGrid::visit_along_segment(f32 x0, f32 y0, f32 z0, f32 x1, f32 y
                 continue;
             }
         }
-        if (segment_hits_square(q, entry.x, entry.z, entry.reach) && !entry.entity->destroyed()) {
+        if (segment_hits_square(q, entry.x, entry.z, entry.reach)) {
             emit(entry.entity, entry.id);
         }
     }

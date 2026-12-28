@@ -206,6 +206,8 @@ struct UnitCommand {
     /// BuildStructure's place gives it.
     bool has_facing = false;
     f32 facing = 0;
+    /// The formation's whole orientation, as Moho's order carries it (mOri).
+    Quaternion orientation;
     /// The formation moves as one, at its slowest unit's pace (Moho's
     /// FormMove); false: Moho's Move given a formation, each unit to its
     /// slot at its own pace.
@@ -216,18 +218,12 @@ struct UnitCommand {
     /// A formation order that moves as one (`form_move`): its units, which
     /// share its command_id, move in one formation layer.
     bool formed = false;
-    /// Moho's FormAttack (IssueFormAttack): the order keeps its formation,
-    /// each unit heading for its slot about the target until a weapon can
-    /// reach the target; one with no weapon that can hit it carries on,
-    /// where a plain Attack's gives the order up (CUnitAttackTargetTask's
-    /// byte +0x8D). A plain Attack given a formation (a platoon's) is not one.
+    /// Moho's FormAttack (IssueFormAttack): its task's mIgnoreFormationUpdates
     bool form_attack = false;
-    /// A formation attack's slot, as an offset from its target: set as the
-    /// unit starts the order, Moho's formation centred on the target.
-    /// Cleared once the unit's weapon can reach the target (Moho drops the
-    /// formation then).
+    /// The attack task's mFormation: the unit has a place in its order's formation
     bool has_slot = false;
-    Vector3 slot_offset;
+    /// The FormAttack task's mIgnoreFormationUpdates cleared
+    bool formation_dropped = false;
     /// An Attack's target point on its unit (Moho's CAiTarget targetPoint);
     /// -1: the unit's centre.
     i32 target_point = -1;
@@ -239,6 +235,8 @@ struct UnitCommand {
     /// A Script order's Lua table (TaskName and its task's data), as
     /// lua_to_bytes wrote it.
     std::string script_args;
+    /// The order a coordinated attack goes with (Moho's SSTICommandIssueData second id); 0: none.
+    u32 coordinate_with = 0;
     /// Which script task runs this order (runtime state; 0 until one
     /// starts): the unit's task serial.
     u32 task_serial = 0;

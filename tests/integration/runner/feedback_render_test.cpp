@@ -112,7 +112,7 @@ void test_feedback_render(TestContext& ctx) {
     flag_mesh.uniform_scale = 0.1f;
     flag_mesh.lifetime = 10.0f;
     flag_mesh.position = {flag.position.x, flag.position.y, flag.position.z};
-    rally.world_mesh() = flag_mesh;
+    rally.set_world_mesh(flag_mesh);
     shots.set_ui(&ui);
     const Pixels hidden_flag = shot(2);
     const u32 hidden_draws = r.mesh_draws(renderer::MeshTechnique::RallyPoint);

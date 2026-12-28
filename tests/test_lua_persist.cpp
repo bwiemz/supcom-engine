@@ -497,6 +497,92 @@ TEST_CASE("A restored heap saves to the same bytes", "[lua_persist]") {
     CHECK(persist(b) == first);
 }
 
+TEST_CASE("A heap saves to the same bytes wherever it lies, and so does its load",
+          "[lua_persist]") {
+    static int things[3] = {};
+    lua_PersistHooks hooks;
+    hooks.name = [](void*, void* p, std::uint32_t* kind, std::uint64_t* id) {
+        for (int i = 0; i < 3; ++i) {
+            if (p == things + i) {
+                *kind = 1;
+                *id = static_cast<std::uint64_t>(i);
+                return true;
+            }
+        }
+        return false;
+    };
+    hooks.find = [](void*, std::uint32_t kind, std::uint64_t id, void** p) {
+        if (kind != 1 || id > 2) {
+            return false;
+        }
+        *p = things + id;
+        return true;
+    };
+    // The same heap, moved by `junk` garbage before it
+    const auto make = [](State& s, int junk) {
+        lua_setmanualgc(s.L, 1);
+        s.run("local junk = {} for i = 1, " + std::to_string(junk) + " do junk[i] = {} end");
+        s.run(R"(
+            set, named, mixed, list = {}, {}, {}, {}
+            for i = 1, 100 do set[{}] = i end
+            for i = 1, 30 do
+                local f = function() return i end
+                list[i] = f
+                named[f] = 'f' .. i
+                named[{}] = 'only' .. i
+                mixed['k' .. i] = {}
+            end
+            mixed[set] = true
+            set['tmp' .. 1] = 1
+            set['tmp' .. 1] = nil
+            function values(t)
+                local s = ''
+                for _, v in pairs(t) do s = s .. tostring(v) .. ';' end
+                return s
+            end
+        )");
+        lua_pushstring(s.L, "mixed");
+        lua_rawget(s.L, LUA_GLOBALSINDEX);
+        for (int i = 0; i < 3; ++i) {
+            lua_pushlightuserdata(s.L, things + i);
+            lua_newtable(s.L);
+            lua_rawset(s.L, -3);
+        }
+        lua_settop(s.L, 0);
+    };
+    State a;
+    make(a, 0);
+    const std::string bytes = persist(a, hooks);
+    const std::string order = a.str("values(set)");
+    bool moved = false;
+    for (int junk : {1, 10, 100}) {
+        State b;
+        make(b, junk);
+        CHECK((persist(b, hooks) == bytes));
+        moved = moved || b.str("values(set)") != order;
+    }
+    REQUIRE(moved);
+    State c;
+    unpersist(c, bytes, hooks);
+    CHECK((persist(c, hooks) == bytes));
+
+    // Keys removed by the collector and by a script
+    a.run(R"(
+        weak = setmetatable({}, {__mode = 'k'})
+        weak[{}] = 1
+        weak.x = 1
+        collectgarbage()
+        kept = {}
+        removed = {a = 1, b = 2}
+        removed[kept] = 1
+        removed[kept] = nil
+    )");
+    const std::string later = persist(a, hooks);
+    State d;
+    unpersist(d, later, hooks);
+    CHECK((persist(d, hooks) == later));
+}
+
 TEST_CASE("A corrupted snapshot fails, and leaves the state as it was", "[lua_persist]") {
     State a;
     a.run("x = {1, 2, 3} s = 'saved'");

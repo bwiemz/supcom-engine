@@ -234,6 +234,14 @@ public:
     /// Look for targets again `ticks` ticks on (at least one): Moho's acquire task given that many
     /// pending frames.
     void look_again_in(u32 ticks) { target_check_clock = ticks > 1 ? ticks - 1 : 0; }
+    /// A tick its acquire task waits through without looking (Moho's CAcquireTargetTask::Execute).
+    void pass_look() {
+        if (target_check_clock > 0) {
+            --target_check_clock;
+        } else {
+            target_check_clock = target_check_period > 0 ? target_check_period - 1 : 0;
+        }
+    }
     /// ReTargetOnMiss's state (Moho's UnitWeapon mUnknown170 and mBlacklist,
     /// its CAcquireTargetTask's mTargetCooldown): misses in a row of a
     /// target standing still, since a hit or a change of target; ticks its

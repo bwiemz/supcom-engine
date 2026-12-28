@@ -146,9 +146,8 @@ TEST_CASE("The blueprints load through /lua/RuleInit.lua, hooked by the game's m
     CHECK(store.find("uel0001") != nullptr);
     CHECK(store.registered_count() == 1);
     CHECK(lua_true(state, "__blueprints.uel0001.BlueprintId == 'UEL0001'"));
-    // (a rebind for the next game's state keeps the entry, without its table)
     store.rebind(state.raw());
-    CHECK(store.total_count() == 1);
+    CHECK(store.total_count() == 0);
     CHECK(store.registered_count() == 0);
 
     // A hook that doesn't compile stops the whole script, as in Moho: no
@@ -177,6 +176,54 @@ TEST_CASE("The blueprints load through /lua/RuleInit.lua, hooked by the game's m
     const auto missing = loader.load_blueprints(bare, empty, none);
     REQUIRE_FALSE(missing.ok());
     CHECK(missing.error().message.find("/lua/RuleInit.lua") != std::string::npos);
+}
+
+TEST_CASE("A game after another loads its blueprints as a fresh process does", "[lua][mods]") {
+    auto mount = std::make_unique<osc::test::MemoryMount>();
+    mount->add("/lua/RuleInit.lua", "doscript '/lua/system/Blueprints.lua'\n"
+                                    "LoadBlueprints()\n");
+    mount->add("/lua/system/Blueprints.lua",
+               "function LoadBlueprints()\n"
+               "    for i = 1, 300 do RegisterUnitBlueprint { BlueprintId = 'unit' .. i } end\n"
+               "end\n");
+    mount->add("/mods/more/hook/lua/RuleInit.lua",
+               "for i = 1, 200 do RegisterUnitBlueprint { BlueprintId = 'mod' .. i } end\n");
+    osc::vfs::VirtualFileSystem vfs;
+    vfs.mount("/", std::move(mount));
+    InitLoader loader;
+
+    const auto loaded = [&](LuaState& state, osc::blueprints::BlueprintStore& store) {
+        REQUIRE(loader.load_blueprints(state, vfs, store).ok());
+        std::string seen;
+        for (const auto* e : store.get_all(osc::blueprints::BlueprintType::Unit)) {
+            seen += e->id + "=" + std::to_string(e->lua_ref) + " ";
+        }
+        const auto listed = state.do_string("__order = ''\n"
+                                            "for id in pairs(__blueprints) do\n"
+                                            "    __order = __order .. id .. ' '\n"
+                                            "end\n");
+        REQUIRE(listed.ok());
+        lua_getglobal(state.raw(), "__order");
+        seen += lua_tostring(state.raw(), -1);
+        lua_pop(state.raw(), 1);
+        return seen;
+    };
+
+    auto first = std::make_unique<LuaState>();
+    LuaState second;
+    osc::blueprints::BlueprintStore store(first->raw());
+    REQUIRE(first->do_string("__active_mods = { { location = '/mods/more' } }").ok());
+    loaded(*first, store);
+    REQUIRE(store.find("mod1") != nullptr);
+    first.reset();
+    store.rebind(nullptr);
+    store.rebind(second.raw());
+    const std::string again = loaded(second, store);
+
+    LuaState fresh_state;
+    osc::blueprints::BlueprintStore fresh(fresh_state.raw());
+    CHECK(again == loaded(fresh_state, fresh));
+    CHECK(store.find("mod1") == nullptr);
 }
 
 TEST_CASE("A UI state remembers that it ran SessionInit.lua", "[lua][mods]") {

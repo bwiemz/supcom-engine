@@ -1,8 +1,8 @@
 # The functions Moho's user state defines: the globals its "User" Lua init
 # set registers (faf-re's CScrLuaBinder entries of class <global> in
 # UserLuaInitSet, Draiget/faf-re 22a00a44), each also a string of retail
-# FA's SupremeCommander.exe (`strings -a`; GpgNetActive, GpgNetSend,
-# LaunchGPGNet and SetInvertMidMouseButton are FAF's executable's alone).
+# FA's SupremeCommander.exe (`strings -a`; SetInvertMidMouseButton is FAF's
+# executable's alone).
 # Names only. The "Core" set, which both states get, is not here.
 #
 # data.binding_coverage (--binding-moho-user) fails on a name the UI state
@@ -98,6 +98,8 @@ GetUnitCommandData
 GetUnitCommandFromCommandCap
 GetValidAttackingUnits
 GetVolume
+GpgNetActive
+GpgNetSend
 HasCommandLineArg
 HasLocalizedVO
 IN_AddKeyMapTable
@@ -133,6 +135,7 @@ IssueDockCommand
 IssueUnitCommand
 KeycodeMSWToMaui
 KeycodeMauiToMSW
+LaunchGPGNet
 LaunchReplaySession
 LaunchSinglePlayerSession
 LoadSavedGame
@@ -209,4 +212,5 @@ WorldIsLoading
 WorldIsPlaying
 _c_CreateCursor
 _c_CreateDecal
+_c_CreatePathDebugger
 print

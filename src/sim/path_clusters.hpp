@@ -303,7 +303,7 @@ public:
     /// Every clean cluster built, at no cost: a loaded game's maps, whose
     /// clean clusters the original had built (a clean cluster is exactly
     /// what its window or its children make).
-    void rebuild_clean();
+    void rebuild_clean(WorkerPool* pool);
     /// What is dirty and where the background work has got to, for the
     /// sync checksum (a clean cluster is what its cells make).
     void fingerprint(Fnv& f) const;

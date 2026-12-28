@@ -141,6 +141,31 @@ bool steps_are_edges(const PathTables& tables, i32 cls, const std::vector<Cell>&
     return true;
 }
 
+struct MockBlockers final : osc::sim::path::MobileBlockers {
+    std::vector<OccupancyRect> blocked_rects;
+    osc::u64 owner_epoch = 1;
+
+    bool unit_blocked(osc::sim::EntityId, Cell c, i32) const override {
+        for (const OccupancyRect& r : blocked_rects) {
+            if (c.x >= r.x0 && c.x < r.x1 && c.z >= r.z0 && c.z < r.z1) {
+                return true;
+            }
+        }
+        return false;
+    }
+    bool unit_blocked_at(osc::sim::EntityId id, f32 x, f32 z, i32 mode) const override {
+        return unit_blocked(id, {static_cast<i32>(x), static_cast<i32>(z)}, mode);
+    }
+    bool swept_blocked(osc::sim::EntityId, const osc::sim::path::WorldPoint&,
+                       const osc::sim::path::WorldPoint&, i32) const override {
+        return false;
+    }
+    osc::u64 owner_fingerprint(osc::sim::EntityId id) const override {
+        return id.key() ^ (owner_epoch * 0x9E3779B97F4A7C15ull);
+    }
+    bool thread_safe() const override { return true; }
+};
+
 } // namespace
 
 TEST_CASE("Moho's open heap: the cheapest first, an equal priority over the older, handles "
@@ -1065,30 +1090,7 @@ TEST_CASE("Separable 1D TerrainCapsCache::fill_rect and footprint_fits_at match 
 TEST_CASE("Blocker-aware CrossArmyPathSpeculator commits disjoint searches bit-exact and misses "
           "cleanly on overlapping or overflowed mutations",
           "[path_search]") {
-    using osc::u64;
     using osc::sim::path::CrossArmyPathSpeculator;
-    struct MockBlockers final : osc::sim::path::MobileBlockers {
-        std::vector<OccupancyRect> blocked_rects;
-        u64 owner_epoch = 1;
-
-        bool unit_blocked(osc::sim::EntityId, Cell c, i32) const override {
-            for (const OccupancyRect& r : blocked_rects) {
-                if (c.x >= r.x0 && c.x < r.x1 && c.z >= r.z0 && c.z < r.z1) return true;
-            }
-            return false;
-        }
-        bool unit_blocked_at(osc::sim::EntityId id, f32 x, f32 z, i32 mode) const override {
-            return unit_blocked(id, {static_cast<i32>(x), static_cast<i32>(z)}, mode);
-        }
-        bool swept_blocked(osc::sim::EntityId, const osc::sim::path::WorldPoint&,
-                           const osc::sim::path::WorldPoint&, i32) const override {
-            return false;
-        }
-        u64 owner_fingerprint(osc::sim::EntityId id) const override {
-            return id.key() ^ (owner_epoch * 0x9E3779B97F4A7C15ull);
-        }
-        bool thread_safe() const override { return true; }
-    };
 
     const auto build_world = [] {
         World w;
@@ -1191,5 +1193,187 @@ TEST_CASE("Blocker-aware CrossArmyPathSpeculator commits disjoint searches bit-e
         CHECK(f_spec[3].path() == f_ser[3].path());
         CHECK(spec.hits() == 3);
         CHECK(spec.misses() == 1);
+    }
+}
+
+TEST_CASE("CrossArmyPathSpeculator counts the searches it ran ahead and those taken",
+          "[path_search]") {
+    using osc::sim::path::CrossArmyPathSpeculator;
+
+    World w;
+    w.make_tables();
+    while (!w.tables->done()) {
+        w.tables->update_background(100000, nullptr);
+    }
+
+    std::array<PathFinder, 4> f;
+    std::array<PathQueue, 2> q;
+    for (size_t i = 0; i < f.size(); ++i) {
+        const i32 z = 20 + static_cast<i32>(i) * 40;
+        w.aim(f[i], 0, {20, static_cast<i16>(z)}, {60, static_cast<i16>(z)});
+        q[i / 2].queue(f[i]);
+    }
+
+    CrossArmyPathSpeculator spec;
+    const std::array<CrossArmyPathSpeculator::Request, 2> req = {{{&q[0], 5000}, {&q[1], 5000}}};
+    spec.speculate(*w.tables, w.grid, req, &osc::WorkerPool::instance());
+    if (!spec.active()) {
+        SKIP("one core: nothing runs ahead");
+    }
+    CHECK(spec.speculated() == 4);
+    CHECK(spec.hits() == 0);
+
+    q[1].cancel(f[2]);
+    for (size_t a = 0; a < q.size(); ++a) {
+        i32 budget = 5000;
+        spec.commit_or_work(a, q[a], *w.tables, w.grid, budget, &osc::WorkerPool::instance());
+    }
+    CHECK(spec.speculated() == 4);
+    CHECK(spec.hits() == 2);
+    CHECK(spec.misses() == 1);
+}
+
+TEST_CASE("Blocker-aware CrossArmyPathSpeculator keeps a distant search through any number of "
+          "mutations, and still refuses one that a mutation reaches",
+          "[path_search]") {
+    using osc::sim::path::CrossArmyPathSpeculator;
+
+    World w_spec;
+    World w_ser;
+    for (World* w : {&w_spec, &w_ser}) {
+        w->make_tables();
+        while (!w->tables->done()) {
+            w->tables->update_background(100000, nullptr);
+        }
+    }
+    MockBlockers blockers_spec;
+    MockBlockers blockers_ser;
+    std::array<PathQueue, 3> q_spec;
+    std::array<PathQueue, 3> q_ser;
+    std::array<PathFinder, 3> f_spec;
+    std::array<PathFinder, 3> f_ser;
+    const std::array<std::pair<Cell, Cell>, 3> routes = {{
+        {{20, 20}, {34, 20}},
+        {{20, 180}, {34, 180}},
+        {{180, 180}, {194, 180}},
+    }};
+    for (size_t i = 0; i < routes.size(); ++i) {
+        const auto aim = [&](World& w, MockBlockers& b, PathFinder& f) {
+            PathWorld pw = w.world();
+            pw.blockers = &b;
+            pw.owner = osc::sim::EntityId::of(static_cast<u32>(100 + i), 1);
+            const Cell from = routes[i].first;
+            const Cell to = routes[i].second;
+            f.set_unit(w.classes[0], 0, false);
+            f.set_goal({{to.x, to.z, to.x + 1, to.z + 1}, {}});
+            f.prepare(pw, SearchType::Repath, from, static_cast<f32>(from.x) + 0.5f,
+                      static_cast<f32>(from.z) + 0.5f);
+        };
+        aim(w_spec, blockers_spec, f_spec[i]);
+        aim(w_ser, blockers_ser, f_ser[i]);
+        q_spec[i].queue(f_spec[i]);
+        q_ser[i].queue(f_ser[i]);
+    }
+
+    CrossArmyPathSpeculator spec;
+    const std::array<CrossArmyPathSpeculator::Request, 3> reqs = {
+        {{&q_spec[0], 5000}, {&q_spec[1], 5000}, {&q_spec[2], 5000}}};
+    spec.speculate(*w_spec.tables, w_spec.grid, reqs, &osc::WorkerPool::instance(),
+                   /*allow_blockers=*/true);
+    if (!spec.active()) {
+        SKIP("one core: nothing runs ahead");
+    }
+    const auto commit = [&](size_t a) {
+        i32 b_spec = 5000;
+        i32 b_ser = 5000;
+        spec.commit_or_work(a, q_spec[a], *w_spec.tables, w_spec.grid, b_spec,
+                            &osc::WorkerPool::instance());
+        q_ser[a].work(*w_ser.tables, b_ser, nullptr);
+        CHECK(b_spec == b_ser);
+        CHECK(f_spec[a].path() == f_ser[a].path());
+    };
+
+    for (int i = 0; i < 200; ++i) {
+        const f32 x = static_cast<f32>(100 + i % 50);
+        spec.note_blocker_rect(x, 20.0f, x + 2.0f, 23.0f);
+    }
+    commit(1);
+    CHECK(spec.hits() == 1);
+    CHECK(spec.misses() == 0);
+
+    blockers_spec.blocked_rects.push_back({186, 178, 188, 183});
+    blockers_ser.blocked_rects.push_back({186, 178, 188, 183});
+    spec.note_blocker_rect(186.0f, 178.0f, 188.0f, 183.0f);
+    commit(2);
+    CHECK(spec.hits() == 1);
+    CHECK(spec.misses() == 1);
+
+    spec.note_blocker_rect(-1.0e30f, -50.0f, -10.0f, -40.0f);
+    spec.note_blocker_rect(5000.0f, 5000.0f, 1.0e30f, 1.0e30f);
+    commit(0);
+    CHECK(spec.hits() == 2);
+}
+
+TEST_CASE("CrossArmyPathSpeculator matches forced-serial after clusters go dirty under something "
+          "that blocks no ground",
+          "[path_search]") {
+    using osc::sim::path::CrossArmyPathSpeculator;
+
+    const auto build_world = [] {
+        World w;
+        w.make_tables();
+        while (!w.tables->done()) {
+            w.tables->update_background(100000, nullptr);
+        }
+        return w;
+    };
+    World w_spec = build_world();
+    World w_ser = build_world();
+    const std::array<std::pair<Cell, Cell>, 2> routes = {{
+        {{12, 12}, {60, 70}},
+        {{20, 130}, {230, 130}},
+    }};
+    std::array<PathFinder, 2> f_spec;
+    std::array<PathFinder, 2> f_ser;
+    std::array<PathQueue, 2> q_spec;
+    std::array<PathQueue, 2> q_ser;
+    for (size_t i = 0; i < routes.size(); ++i) {
+        w_spec.aim(f_spec[i], 0, routes[i].first, routes[i].second);
+        w_ser.aim(f_ser[i], 0, routes[i].first, routes[i].second);
+        q_spec[i].queue(f_spec[i]);
+        q_ser[i].queue(f_ser[i]);
+    }
+
+    constexpr i32 kBudget = 5000;
+    CrossArmyPathSpeculator spec;
+    const std::array<CrossArmyPathSpeculator::Request, 2> req = {{
+        {&q_spec[0], kBudget},
+        {&q_spec[1], kBudget},
+    }};
+    spec.speculate(*w_spec.tables, w_spec.grid, req, &osc::WorkerPool::instance());
+    for (size_t a = 0; a < 2; ++a) {
+        if (a == 1) {
+            // A tree's blueprint has OccupancyCaps 0: it takes its cells and closes none.
+            const OccupancyRect tree{120, 130, 121, 131};
+            for (World* w : {&w_spec, &w_ser}) {
+                w->grid.fill(0, tree, true);
+                w->tables->dirty(tree);
+            }
+        }
+        i32 b_spec = kBudget;
+        i32 b_ser = kBudget;
+        spec.commit_or_work(a, q_spec[a], *w_spec.tables, w_spec.grid, b_spec,
+                            &osc::WorkerPool::instance());
+        q_ser[a].work(*w_ser.tables, b_ser, nullptr);
+        INFO("army " << a);
+        CHECK(b_spec == b_ser);
+        osc::sim::Fnv h_spec;
+        osc::sim::Fnv h_ser;
+        w_spec.tables->fingerprint(h_spec);
+        w_ser.tables->fingerprint(h_ser);
+        CHECK(h_spec.h == h_ser.h);
+        REQUIRE(f_spec[a].has_result());
+        CHECK(f_spec[a].path() == f_ser[a].path());
+        CHECK(spec.hits() == 1);
     }
 }

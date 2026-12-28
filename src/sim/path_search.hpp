@@ -405,15 +405,16 @@ private:
 /// each army's in-flight search and the ones queued behind it, as far as its budget goes, in
 /// parallel across `WorkerPool`. The runs build no clusters: one that needs a dirty cluster
 /// pauses there and goes on, building, at its commit. (A clean cluster only changes by being
-/// dirtied, which moves the grid's or the terrain's stamp.) When
+/// dirtied, which moves the tables' dirty_epoch(); the grid's stamp stays for caps that block
+/// neither ground nor water.) When
 /// `allow_blockers` is true, blocker-using searches (`SearchType::Initial`/`Repath`/`Leader`)
 /// are speculated too, recording the union bounding box of cells queried against
 /// `MobileBlockers`; the caller must log any mobile-blocker mutation during `tick_armies()` via
 /// `note_blocker_rect()` or `invalidate_blockers()`.
 /// As the army loop reaches army `index`, call `commit_or_work(...)`: each search in turn whose
-/// terrain, occupancy, blocker bounds (when used), queue position, budget and traveler input
-/// fingerprint all still match is swapped in with its result; from the first that doesn't,
-/// `queue.work(...)` does the rest.
+/// terrain, occupancy, dirty epoch, blocker bounds (when used), queue position, budget and
+/// traveler input fingerprint all still match is swapped in with its result; from the first that
+/// doesn't, `queue.work(...)` does the rest.
 class CrossArmyPathSpeculator {
 public:
     struct Request {
@@ -425,12 +426,11 @@ public:
                    WorkerPool* pool, bool allow_blockers = false);
 
     /// Record a localized mobile-blocker mutation covering world XZ `[min_x, max_x] x [min_z,
-    /// max_z]`. Non-finite bounds or > kMaxBlockerRects entries overflow to
-    /// `invalidate_blockers()`.
+    /// max_z]`. Non-finite bounds fall back to `invalidate_blockers()`.
     void note_blocker_rect(f32 min_x, f32 min_z, f32 max_x, f32 max_z) noexcept;
     /// Invalidate all speculated slots that queried `MobileBlockers` (blocker-free slots stay
     /// valid).
-    void invalidate_blockers() noexcept { blockers_overflowed_ = true; }
+    void invalidate_blockers() noexcept { blockers_invalidated_ = true; }
 
     void commit_or_work(size_t army_index, PathQueue& queue, PathTables& tables,
                         const OccupancyGrid& grid, i32& budget, WorkerPool* pool);
@@ -439,16 +439,15 @@ public:
     bool active() const noexcept { return valid_; }
     u64 hits() const { return hits_; }
     u64 misses() const { return misses_; }
+    u64 speculated() const { return speculated_; }
 
 private:
-    static constexpr size_t kMaxBlockerRects = 64;
-    struct BlockerRect {
-        f32 min_x = 0.0f;
-        f32 min_z = 0.0f;
-        f32 max_x = 0.0f;
-        f32 max_z = 0.0f;
-    };
+    /// The largest map has 4096 cells a side; what lies beyond counts as its edge.
+    static constexpr i32 kBlockerSquare = 8;
+    static constexpr i32 kBlockerSide = 4096 / kBlockerSquare;
+    static constexpr size_t kBlockerRowWords = kBlockerSide / 64;
 
+    static i32 blocker_square(f32 v) noexcept;
     bool blocker_bounds_mutated(const OccupancyRect& q) const noexcept;
 
     /// The most searches run ahead for one army (its budget rarely ends more).
@@ -484,14 +483,16 @@ private:
 
     std::vector<Slot> slots_;
     std::vector<size_t> active_indices_;
-    BlockerRect blocker_rects_[kMaxBlockerRects]{};
-    size_t blocker_rect_count_ = 0;
-    bool blockers_overflowed_ = false;
+    std::vector<u64> blocker_bits_;
+    bool blockers_marked_ = false;
+    bool blockers_invalidated_ = false;
     u64 terrain_stamp_ = 0;
     u64 occupancy_stamp_ = 0;
+    u64 dirty_epoch_ = 0;
     bool valid_ = false;
     u64 hits_ = 0;
     u64 misses_ = 0;
+    u64 speculated_ = 0;
 };
 
 /// Cell `c` packed for a lookup, as Moho's int16 x and z.

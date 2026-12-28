@@ -250,10 +250,20 @@ public:
     /// Prop-free 16u spatial grid for projectile and collision-beam line queries.
     const LineColliderGrid& line_colliders() const { return line_colliders_; }
     LineColliderGrid& line_colliders_mut() { return line_colliders_; }
-    /// Commit every entity's move, in id order (Moho's AdvanceCoords over its coordinate list).
+    /// Commit every entity's move in the order of Moho's coordinate list, Sim::mCoordEntities.
     void advance_coords();
     /// Record an entity whose pending/last transform or velocity needs advance_coords().
     void mark_coord_dirty(Entity& entity);
+    /// Moho's ListLinkBefore(&mCoordEntities): `e` goes to the list's tail.
+    void coords_to_tail(Entity& e);
+    /// The same for one not in the list (Moho's ListIsSingleton test before it).
+    void coords_join(Entity& e);
+    /// CArmyImpl::SetAlliance: every entity of `army` goes to the tail, in id order.
+    void coords_army_to_tail(i32 army);
+    /// Sim::Sync's Entity::Sync: a unit stays in the list, a prop until it stands still,
+    /// any other entity leaves.
+    void coords_end_beat() { ++coord_beat_; }
+    bool coords_listed(const Entity& e) const;
 
     /// Collect entity IDs within radius of a point (2D distance, ignoring Y),
     /// in ascending id order.
@@ -950,9 +960,14 @@ private:
     std::vector<Slot> unit_order_;     ///< the units of order_, for for_each_unit
     std::vector<Slot> non_prop_order_; ///< order_ without props, for fast snapshot capture
     std::vector<Slot> prop_order_;     ///< the props of order_, for StaticPropTable rebuilds
-    size_t removed_slots_ = 0;         ///< null slots in order_ (and so in unit_order_)
+    size_t removed_slots_ = 0;         ///< null slots in order_
+    bool units_removed_ = false;
+    bool non_props_removed_ = false;
+    bool props_removed_ = false;
     /// The next entity's Slot::seq.
     u64 next_seq_ = 1;
+    u64 next_coord_seq_ = 1;
+    u64 coord_beat_ = 1;
     /// The slot of `slots` (order_ or unit_order_) whose seq is `seq`, by a
     /// binary search; null if none is. A compaction renumbers nothing.
     static Slot* find_slot(std::vector<Slot>& slots, u64 seq);

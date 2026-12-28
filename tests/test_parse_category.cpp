@@ -231,9 +231,6 @@ TEST_CASE("Precomputed blueprint category bitsets stay exact across store growth
         CHECK(osc::sim::blueprint_can_build(L, "nfac", "boat"));
         CHECK(osc::sim::blueprint_can_build(L, "nfac", "mex2"));
         CHECK_FALSE(osc::sim::blueprint_can_build(L, "nfac", "tank"));
-        CHECK(osc::sim::blueprint_matches_buildable_category(L, "nfac", "boat"));
-        CHECK(osc::sim::blueprint_matches_buildable_category(L, "nfac", "mex2"));
-        CHECK_FALSE(osc::sim::blueprint_matches_buildable_category(L, "nfac", "tank"));
         CHECK(osc::sim::blueprint_is_mobile(L, "boat"));
         CHECK_FALSE(osc::sim::blueprint_is_mobile(L, "nfac"));
         CHECK(osc::sim::blueprint_builds(L, "nfac"));
@@ -298,4 +295,122 @@ TEST_CASE("A selection of any size is offered what all its units can build", "[c
     // One that builds nothing leaves nothing
     run("table.insert(selection, CreateUnit('tank', 1, 10, 0, 10))");
     CHECK(offered("selection").empty());
+}
+
+TEST_CASE("Blueprints come in the order they were first registered", "[category]") {
+    constexpr int kBots = 40;
+    const auto id_of = [](int i) { return "bot" + std::to_string(100 + i); };
+    const auto global = [](lua_State* L, const char* name) {
+        lua_getglobal(L, name);
+        std::string out = lua_tostring(L, -1);
+        lua_pop(L, 1);
+        return out;
+    };
+    const auto listed = [&](CategoryWorld& w, bool reversed) {
+        lua_State* L = w.state.raw();
+        const auto add = [&](const std::string& id) {
+            REQUIRE(w.state.do_string("return {BlueprintId = '" + id + "', Categories = {'BOT'}}")
+                        .ok());
+            w.store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+            lua_pop(L, 1);
+        };
+        std::string order;
+        std::string lua_list = "{'mex1', 'mex2', 'mex3', 'tank', 'acu'";
+        for (int i = 0; i < kBots; ++i) {
+            const std::string id = id_of(reversed ? kBots - 1 - i : i);
+            add(id);
+            order += (order.empty() ? "" : " ") + id;
+            lua_list += ", '" + id + "'";
+        }
+        add(id_of(kBots / 2));
+        w.store.expose_to_lua(L);
+        REQUIRE(w.state
+                    .do_string("__units = table.concat(EntityCategoryGetUnitList(categories.BOT), "
+                               "' ')\n"
+                               "local made = {}\n"
+                               "for _, id in " +
+                               lua_list +
+                               "} do made[id] = true end\n"
+                               "local keys, expected = {}, {}\n"
+                               "for id in pairs(__blueprints) do table.insert(keys, id) end\n"
+                               "for id in pairs(made) do table.insert(expected, id) end\n"
+                               "__keys = table.concat(keys, ' ')\n"
+                               "__expected = table.concat(expected, ' ')")
+                    .ok());
+        CHECK(global(L, "__units") == order);
+        CHECK(global(L, "__keys") == global(L, "__expected"));
+    };
+    CategoryWorld forward;
+    listed(forward, false);
+    CategoryWorld backward;
+    listed(backward, true);
+}
+
+TEST_CASE(
+    "GetUnitCommandData gives the orders and toggles of any unit selected in their bits' order",
+    "[category][ui]") {
+    osc::GameStateManager game;
+    game.transition_to(osc::GameState::LOADING, nullptr);
+    CategoryWorld w;
+    osc::ui::UIControlRegistry controls;
+    osc::lua::register_ui_bindings(w.state, controls);
+    w.sim.add_army("ARMY_1", "ARMY_1");
+    lua_State* L = w.state.raw();
+    lua_pushstring(L, "__osc_game_state_mgr");
+    lua_pushlightuserdata(L, &game);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+
+    const auto unit_of = [&](const char* name) {
+        lua_getglobal(L, name);
+        lua_pushstring(L, "_c_object");
+        lua_rawget(L, -2);
+        auto* unit = static_cast<osc::sim::Unit*>(lua_touserdata(L, -1));
+        lua_pop(L, 2);
+        return unit;
+    };
+    REQUIRE(w.state
+                .do_string("commander = CreateUnit('acu', 1, 10, 0, 10)\n"
+                           "tank = CreateUnit('tank', 1, 20, 0, 20)")
+                .ok());
+    auto* commander = unit_of("commander");
+    auto* tank = unit_of("tank");
+    REQUIRE(commander);
+    REQUIRE(tank);
+    for (const char* cap :
+         {"RULEUCC_SiloBuildTactical", "RULEUCC_Teleport", "RULEUCC_Tactical", "RULEUCC_Overcharge",
+          "RULEUCC_Script", "RULEUCC_Dive", "RULEUCC_Pause", "RULEUCC_Attack", "RULEUCC_Move"}) {
+        commander->add_command_cap(cap);
+    }
+    commander->add_toggle_cap("RULEUTC_StealthToggle");
+    commander->add_toggle_cap("RULEUTC_ShieldToggle");
+    for (const char* cap : {"RULEUCC_SpecialAction", "RULEUCC_CallTransport",
+                            "RULEUCC_RetaliateToggle", "RULEUCC_Move"}) {
+        tank->add_command_cap(cap);
+    }
+    tank->add_toggle_cap("RULEUTC_WeaponToggle");
+
+    REQUIRE(w.state
+                .do_string("local orders, toggles = GetUnitCommandData({commander})\n"
+                           "__orders = table.concat(orders, ' ')\n"
+                           "__toggles = table.concat(toggles, ' ')\n"
+                           "orders, toggles = GetUnitCommandData({commander, tank})\n"
+                           "__both_orders = table.concat(orders, ' ')\n"
+                           "__both_toggles = table.concat(toggles, ' ')")
+                .ok());
+    const auto global = [&](const char* name) {
+        lua_getglobal(L, name);
+        std::string out = lua_tostring(L, -1);
+        lua_pop(L, 1);
+        return out;
+    };
+    CHECK(global("__orders") ==
+          "RULEUCC_Move RULEUCC_Attack RULEUCC_Tactical RULEUCC_Teleport RULEUCC_SiloBuildTactical "
+          "RULEUCC_Pause RULEUCC_Overcharge RULEUCC_Dive");
+    CHECK(global("__toggles") == "RULEUTC_ShieldToggle RULEUTC_StealthToggle");
+    CHECK(global("__both_orders") ==
+          "RULEUCC_Move RULEUCC_Attack RULEUCC_RetaliateToggle RULEUCC_CallTransport "
+          "RULEUCC_Tactical RULEUCC_Teleport RULEUCC_SiloBuildTactical RULEUCC_Pause "
+          "RULEUCC_Overcharge RULEUCC_Dive RULEUCC_SpecialAction");
+    CHECK(global("__both_toggles") ==
+          "RULEUTC_ShieldToggle RULEUTC_WeaponToggle RULEUTC_StealthToggle");
 }

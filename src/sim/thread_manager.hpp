@@ -25,6 +25,8 @@ struct ThreadEntry {
     bool dead = false;
     /// SuspendCurrentThread: asleep until ResumeThread wakes it.
     bool suspended = false;
+    /// WaitFor's object (a registry ref) while the thread waits on it.
+    int wait_ref = -2;
 };
 
 class Waitable;
@@ -93,6 +95,9 @@ public:
     static int lua_suspend_current_thread(lua_State* L);
     static int lua_resume_thread(lua_State* L);
 
+    /// WaitFor(object): the running thread keeps the object at `idx`.
+    static void hold_wait_object(lua_State* L, int idx);
+
     /// Set the maximum number of Lua VM instructions per coroutine resume.
     /// Set to 0 to disable the instruction limit.
     void set_instruction_budget(i32 budget) { instruction_budget_ = budget; }
@@ -147,6 +152,9 @@ private:
     /// CTaskThread::Unstage: the thread joins its stage's list at the end.
     void requeue(i32 slot, i32 wake_tick);
     void splice_pending();
+    /// Moho's CWaitForTask::Execute, run again as the woken thread's turn
+    /// comes: true, and parked on it again, if its object is not done by now.
+    bool waits_again(ThreadEntry& t);
     void cleanup_dead_threads();
     void rebuild_indices();
     u32 intern_source(std::string_view src);

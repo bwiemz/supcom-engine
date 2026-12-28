@@ -19,6 +19,7 @@
 #include "sim/shield.hpp"
 #include "sim/sim_callback_queue.hpp"
 #include "sim/sim_state.hpp"
+#include "sim/steering.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
 #include "sim/weapon.hpp"
@@ -636,6 +637,43 @@ TEST_CASE("A guarding engineer walks up to an idle factory at once, to the neare
         sim.tick();
         REQUIRE_FALSE(eng->is_moving());
         REQUIRE_FALSE(eng->is_building());
+    }
+}
+
+TEST_CASE("A guarding engineer walks up to a factory, or to the reclaim it is handed, by a move "
+          "task; it follows its ward without one",
+          "[guard][steering]") {
+    const std::string work = GENERATE("factory", "reclaim", "follow");
+    CAPTURE(work);
+    LuaGuard g;
+    SimState sim(g.L, nullptr);
+    flat(sim);
+    const Unit* const standing = still(sim, 0, 20.5f, 90.5f);
+    Unit* eng = engineer_of(sim, 20.5f, 50.5f);
+    Unit* ward =
+        work == "factory" ? idle_factory(sim, 60.5f, 50.5f) : engineer_of(sim, 60.5f, 50.5f);
+    eng->set_footprint_size(2.0f, 2.0f);
+    REQUIRE(osc::sim::outranks(*eng, *standing));
+    if (work == "reclaim") {
+        eng->add_category("RECLAIM");
+    }
+    const Unit* const wreck = still(sim, 1, 62.5f, 50.5f);
+    const auto tick = [&] {
+        if (work == "reclaim") {
+            ward->set_reclaim_target_id(wreck->entity_id());
+        }
+        sim.tick();
+    };
+    eng->push_command(guard(ward, 1), true);
+    tick_until(tick, "the engineer sets out", 10, [&] { return eng->navigator().busy(); });
+    REQUIRE(eng->command_queue().front().type == CommandType::Guard);
+    CHECK(osc::sim::outranks(*standing, *eng) == (work != "follow"));
+    if (work == "factory") {
+        tick_until([&] { sim.tick(); }, "it is there", 400,
+                   [&] { return eng->command_queue().front().guard_prepared; });
+        eng->navigator().set_goal({90.5f, 0.0f, 50.5f});
+        REQUIRE(eng->navigator().busy());
+        CHECK_FALSE(osc::sim::outranks(*standing, *eng));
     }
 }
 

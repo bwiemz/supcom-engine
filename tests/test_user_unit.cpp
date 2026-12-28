@@ -17,16 +17,21 @@
 #include "map/heightmap.hpp"
 #include "renderer/camera.hpp"
 #include "renderer/input_handler.hpp"
+#include "sim/army_brain.hpp"
 #include "sim/bone_data.hpp"
+#include "sim/economy_event.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/pose.hpp"
 #include "sim/projectile.hpp"
 #include "sim/prop.hpp"
+#include "sim/saved_game.hpp"
 #include "sim/sim_callback_queue.hpp"
+#include "sim/sim_snapshot.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 #include "sim/weapon.hpp"
 #include "sim/world_snapshot.hpp"
+#include "support/requested.hpp"
 #include "ui/ui_control.hpp"
 
 extern "C" {
@@ -34,6 +39,7 @@ extern "C" {
 }
 
 #include <array>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <string>
@@ -42,6 +48,8 @@ extern "C" {
 #include <utility>
 #include <variant>
 #include <vector>
+
+using osc::test::Cost;
 
 namespace {
 
@@ -89,7 +97,140 @@ std::string text_arg(const osc::sim::SimCallbackEntry& cb, const char* key) {
                : std::string();
 }
 
+void sim_run(UiWorld& w, const std::string& code) {
+    auto result = w.sim_lua.do_string(code);
+    INFO((result.ok() ? std::string() : result.error().message));
+    REQUIRE(result.ok());
+}
+
+void ask(UiWorld& w, const std::string& setter, double per_second) {
+    lua_State* L = w.sim_lua.raw();
+    lua_pushnumber(L, per_second);
+    lua_setglobal(L, "rate");
+    sim_run(w, "moho.unit_methods." + setter + "(units[1], rate)");
+}
+
+void switch_consumption(UiWorld& w, bool on) {
+    sim_run(w, std::string("moho.unit_methods.SetConsumptionActive(units[1], ") +
+                   (on ? "true)" : "false)"));
+}
+
+/// On FAF's exe, so that fractions show.
+struct EconWorld : UiWorld {
+    EconWorld() {
+        sim.add_army("ARMY_1", "ARMY_1");
+        sim.set_faf_exe(true);
+        osc::lua::register_sim_bindings(sim_lua, sim);
+        osc::lua::register_moho_bindings(sim_lua, sim);
+        bind_units();
+    }
+
+    void bind_units() {
+        osc::lua::push_units_for_ui(sim_lua.raw(), {id});
+        lua_setglobal(sim_lua.raw(), "units");
+        lua_settop(sim_lua.raw(), 0); // a save needs the sim's Lua thread at rest
+    }
+
+    Cost requested() { return osc::test::requested(sim, id); }
+
+    void restore(EconWorld& saved) {
+        const auto save = osc::sim::save_game(saved.sim, "requested");
+        REQUIRE_FALSE(save.snapshot.empty());
+        const std::string error = osc::sim::load_snapshot(sim, save.snapshot);
+        INFO(error);
+        REQUIRE(error.empty());
+        bind_units();
+    }
+};
+
+/// A second's rate as Moho reports it: a float tick's worth, ten times over.
+float shown(double per_second) {
+    return static_cast<float>(per_second) * 0.1f * 10.0f;
+}
+
 } // namespace
+
+TEST_CASE("A unit's requested is the consumption its script last switched on",
+          "[userunit][economy]") {
+    EconWorld w;
+    ask(w, "SetConsumptionPerSecondMass", 0.96);
+    ask(w, "SetConsumptionPerSecondEnergy", 1.44);
+    CHECK(w.requested() == Cost{0.0f, 0.0f});
+    switch_consumption(w, true);
+    CHECK(w.requested() == Cost{shown(0.96), shown(1.44)});
+    ask(w, "SetConsumptionPerSecondEnergy", 30.75);
+    CHECK(w.requested() == Cost{shown(0.96), shown(30.75)});
+
+    w.unit().economy().consumption_mass = 50.0;
+    CHECK(w.requested() == Cost{shown(0.96), shown(30.75)});
+    switch_consumption(w, true);
+    CHECK(w.requested() == Cost{shown(0.96), shown(30.75)});
+
+    switch_consumption(w, false);
+    ask(w, "SetConsumptionPerSecondMass", 5.0);
+    CHECK(w.requested() == Cost{0.0f, 0.0f});
+    switch_consumption(w, true);
+    CHECK(w.requested() == Cost{shown(5.0), shown(30.75)});
+}
+
+TEST_CASE("An economy event's tick shows as requested until the event ends or goes",
+          "[userunit][economy][economy_event]") {
+    EconWorld w;
+    w.sim.get_army(0)->set_extra_storage(1000.0, 1000.0);
+    w.sim.get_army(0)->set_stored_resources(1000.0, 1000.0);
+    sim_run(w, "drain = CreateEconomyEvent(units[1], 35, 5, 0.3)");
+    CHECK(w.requested() == Cost{0.0f, 0.0f});
+    const float third = 1.0f / 3.0f;
+    const Cost tick{5.0f * third * 10.0f, 35.0f * third * 10.0f};
+    for (int i = 0; i < 3; ++i) {
+        w.sim.tick();
+        CHECK(w.requested() == tick);
+    }
+    CHECK(w.sim.economy_events().count() == 0);
+    w.sim.tick();
+    CHECK(w.requested() == Cost{0.0f, 0.0f});
+
+    sim_run(w, "drain = CreateEconomyEvent(units[1], 100, 10, 10)");
+    w.sim.tick();
+    CHECK(w.requested() == Cost{10.0f * 0.01f * 10.0f, 100.0f * 0.01f * 10.0f});
+    sim_run(w, "RemoveEconomyEvent(units[1], drain)");
+    CHECK(w.requested() == Cost{0.0f, 0.0f});
+    w.sim.tick();
+    CHECK(w.requested() == Cost{0.0f, 0.0f});
+}
+
+TEST_CASE("A unit's requested and its script's consumption survive a saved game",
+          "[userunit][economy][snapshot]") {
+    EconWorld a;
+    ask(a, "SetConsumptionPerSecondMass", 0.96);
+    ask(a, "SetConsumptionPerSecondEnergy", 1.44);
+    switch_consumption(a, true);
+    a.unit().economy().consumption_mass = 50.0;
+
+    EconWorld b;
+    b.restore(a);
+    CHECK(b.requested() == Cost{shown(0.96), shown(1.44)});
+    ask(b, "SetConsumptionPerSecondEnergy", 30.75);
+    CHECK(b.requested() == Cost{shown(0.96), shown(30.75)});
+}
+
+TEST_CASE("An economy event that ended as the game was saved shows nothing requested a tick on",
+          "[userunit][economy][economy_event][snapshot]") {
+    EconWorld a;
+    a.sim.get_army(0)->set_extra_storage(1000.0, 1000.0);
+    a.sim.get_army(0)->set_stored_resources(1000.0, 1000.0);
+    sim_run(a, "CreateEconomyEvent(units[1], 35, 5, 0.1)");
+    a.sim.tick();
+    REQUIRE(a.sim.economy_events().count() == 0);
+    const Cost tick{5.0f * 10.0f, 35.0f * 10.0f};
+    CHECK(a.requested() == tick);
+
+    EconWorld b;
+    b.restore(a);
+    CHECK(b.requested() == tick);
+    b.sim.tick();
+    CHECK(b.requested() == Cost{0.0f, 0.0f});
+}
 
 TEST_CASE("A UI script's SetCustomName reaches the sim as a command", "[userunit]") {
     // The rename dialog and gamemain's naming of the commander: Moho sends
@@ -431,7 +572,7 @@ TEST_CASE("A factory's GetCommandQueue is its rally orders, not its builds", "[u
     CHECK(std::string(lua_tostring(w.ui.raw(), -1)) == "1 Move 40 60");
 }
 
-TEST_CASE("GetEconData reports the production and reclaim banked this tick",
+TEST_CASE("GetEconData reports the production banked this tick, without its reclaim",
           "[userunit][economy][banked]") {
     const bool natural = GENERATE(false, true);
     const double grant = GENERATE(0.0, 0.25, 0.5, 1.0);
@@ -466,15 +607,15 @@ TEST_CASE("GetEconData reports the production and reclaim banked this tick",
     osc::sim::capture_world(w.sim, snapshot);
     const auto* record = snapshot.find(w.id);
     REQUIRE(record);
-    CHECK(record->mass_produced == mass);
-    CHECK(record->energy_produced == energy);
+    CHECK(record->mass_produced == mass - 5);
+    CHECK(record->energy_produced == energy - 20);
 
     auto result =
         w.ui.do_string("local e = units[1]:GetEconData(); return e.massProduced, e.energyProduced");
     INFO((result.ok() ? std::string() : result.error().message));
     REQUIRE(result.ok());
-    CHECK(lua_tonumber(w.ui.raw(), -2) == mass);
-    CHECK(lua_tonumber(w.ui.raw(), -1) == energy);
+    CHECK(lua_tonumber(w.ui.raw(), -2) == mass - 5);
+    CHECK(lua_tonumber(w.ui.raw(), -1) == energy - 20);
 
     osc::lua::register_moho_bindings(w.sim_lua, w.sim);
     osc::lua::push_units_for_ui(w.sim_lua.raw(), {w.id});
@@ -509,8 +650,12 @@ TEST_CASE("GetEconData reports whole units a second, as the original game's UI d
     econ.spent_energy = rate * 10.0;
     econ.produced_mass = rate;
     econ.produced_energy = rate * 10.0;
-    econ.consumption_mass = rate;
-    econ.consumption_energy = rate * 10.0;
+    osc::lua::register_moho_bindings(w.sim_lua, w.sim);
+    osc::lua::push_units_for_ui(w.sim_lua.raw(), {w.id});
+    lua_setglobal(w.sim_lua.raw(), "units");
+    ask(w, "SetConsumptionPerSecondMass", rate);
+    ask(w, "SetConsumptionPerSecondEnergy", rate * 10.0);
+    switch_consumption(w, true);
     auto result = w.ui.do_string("local e = units[1]:GetEconData(); return e.massConsumed, "
                                  "e.energyConsumed, e.massProduced, e.energyProduced, "
                                  "e.massRequested, e.energyRequested");
@@ -1497,4 +1642,169 @@ TEST_CASE("UserUnit resolves units via find_unit amidst static props and rejects
     INFO((result.ok() ? std::string() : result.error().message));
     CHECK(result.ok());
     osc::lua::set_ui_world_source(w.ui.raw(), nullptr);
+}
+
+namespace {
+
+/// A unit of `army` in `w`'s sim, moved to army `then` if that isn't -1 (it keeps its id).
+osc::sim::Unit& army_unit(UiWorld& w, int army, std::initializer_list<const char*> categories,
+                          int then = -1) {
+    auto unit = std::make_unique<osc::sim::Unit>();
+    unit->set_army(army);
+    unit->set_max_health(100);
+    unit->set_health(100);
+    for (const char* c : categories) {
+        unit->add_category(c);
+    }
+    osc::sim::Unit& out = *unit;
+    w.sim.entity_registry().register_entity(std::move(unit));
+    if (then >= 0) {
+        out.set_army(then);
+    }
+    return out;
+}
+
+std::string ids_of(std::initializer_list<const osc::sim::Unit*> units) {
+    std::string out;
+    for (const auto* u : units) {
+        out += std::to_string(u->entity_id().moho()) + " ";
+    }
+    return out;
+}
+
+void set_ui_focus(UiWorld& w, int army) {
+    lua_State* L = w.ui.raw();
+    lua_pushstring(L, "__osc_focus_army");
+    lua_pushnumber(L, army);
+    lua_rawset(L, LUA_REGISTRYINDEX);
+}
+
+std::string ui_text(UiWorld& w, const std::string& code) {
+    auto result = w.ui.do_string(code);
+    INFO((result.ok() ? std::string() : result.error().message));
+    REQUIRE(result.ok());
+    std::string out = lua_tostring(w.ui.raw(), -1);
+    lua_pop(w.ui.raw(), 1);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("OnFocusArmyUnitDamaged hears the focus army's units whose health fell, in id order",
+          "[userunit][damage]") {
+    UiWorld w;
+    set_ui_focus(w, 1);
+    REQUIRE(w.ui.do_string("heard = '' function OnFocusArmyUnitDamaged(u) "
+                           "heard = heard .. u.EntityId .. ' ' end")
+                .ok());
+    const auto beat = [&] {
+        REQUIRE(w.ui.do_string("heard = ''").ok());
+        osc::lua::notify_focus_army_damage(w.ui.raw(), w.sim);
+        return ui_text(w, "return heard");
+    };
+    osc::sim::Unit& first = army_unit(w, 1, {});
+    osc::sim::Unit& taken = army_unit(w, 0, {}, 1); // made after `first`, numbered before it
+    osc::sim::Unit& third = army_unit(w, 1, {});
+    osc::sim::Unit& theirs = army_unit(w, 2, {});
+    REQUIRE(taken.entity_id() < first.entity_id());
+    CHECK(beat().empty());
+    for (auto* u : {&first, &taken, &third, &theirs}) {
+        u->set_health(90);
+    }
+    CHECK(beat() == ids_of({&taken, &first, &third}));
+    CHECK(beat().empty());
+    third.set_health(95);
+    CHECK(beat().empty());
+    third.set_health(94);
+    CHECK(beat() == ids_of({&third}));
+
+    osc::sim::Unit& made = army_unit(w, 1, {});
+    made.set_health(50);
+    theirs.set_army(1);
+    theirs.set_health(10);
+    w.sim.entity_registry().destroy(third);
+    first.set_health(80);
+    CHECK(beat() == ids_of({&first}));
+    made.set_health(40);
+    theirs.set_health(5);
+    CHECK(beat() == ids_of({&made, &theirs}));
+    set_ui_focus(w, 2);
+    CHECK(beat().empty());
+    set_ui_focus(w, 1);
+    first.set_health(1);
+    CHECK(beat().empty());
+
+    // A new sim starts afresh, its ids and places the same as the last one's.
+    UiWorld next;
+    set_ui_focus(next, 1);
+    army_unit(next, 1, {}).set_health(0.5f);
+    osc::lua::notify_focus_army_damage(w.ui.raw(), next.sim);
+    CHECK(ui_text(w, "return heard").empty());
+}
+
+TEST_CASE("The UI's army queries give the focus army's units in id order", "[userunit]") {
+    UiWorld w;
+    osc::ui::UIControlRegistry registry;
+    osc::lua::register_ui_bindings(w.ui, registry);
+    set_ui_focus(w, 1);
+    const auto ids = [&](const char* query) {
+        return ui_text(w, std::string("local out = '' for _, u in ipairs(") + query +
+                              "() or {}) do out = out .. u.EntityId .. ' ' end return out");
+    };
+    const auto engineer = {"ENGINEER"};
+    const auto factory = {"FACTORY", "STRUCTURE"};
+    osc::sim::Unit& com = army_unit(w, 1, {"COMMAND", "ENGINEER"});
+    osc::sim::Unit& e1 = army_unit(w, 1, engineer);
+    osc::sim::Unit& e2 = army_unit(w, 0, engineer, 1);
+    osc::sim::Unit& f1 = army_unit(w, 1, factory);
+    osc::sim::Unit& f2 = army_unit(w, 0, factory, 1);
+    osc::sim::Unit& com2 = army_unit(w, 0, {"COMMAND"}, 1);
+    army_unit(w, 1, engineer, 2);
+    army_unit(w, 2, factory);
+    army_unit(w, 2, {"COMMAND"});
+    CHECK(ids("GetArmyAvatars") == ids_of({&com2, &com}));
+    CHECK(ids("GetIdleEngineers") == ids_of({&e2, &e1}));
+    CHECK(ids("GetIdleFactories") == ids_of({&f2, &f1}));
+
+    osc::sim::UnitCommand move;
+    move.type = osc::sim::CommandType::Move;
+    move.target_pos = {20.0f, 0.0f, 20.0f};
+    w.sim.schedule_command(1, {e2.entity_id(), f1.entity_id()}, move, true);
+    CHECK(ids("GetIdleEngineers") == ids_of({&e1}));
+    CHECK(ids("GetIdleFactories") == ids_of({&f2}));
+    w.sim.entity_registry().destroy(com2);
+    CHECK(ids("GetArmyAvatars") == ids_of({&com}));
+}
+
+TEST_CASE("A world sound reaches the audio side's events with its names", "[userunit][sound]") {
+    osc::lua::LuaState sim_lua;
+    osc::sim::SimState sim(sim_lua.raw(), nullptr);
+    osc::lua::register_moho_bindings(sim_lua, sim);
+    const osc::sim::EntityId id =
+        sim.entity_registry().register_entity(std::make_unique<osc::sim::Unit>());
+    osc::lua::push_units_for_ui(sim_lua.raw(), {id});
+    lua_setglobal(sim_lua.raw(), "units");
+    // Longer than a short string holds, and past an embedded zero.
+    REQUIRE(sim_lua
+                .do_string(R"(
+        local play = moho.entity_methods.PlaySound
+        play(units[1], {Bank = 'UELWeapon', Cue = 'UEL0201_Cannon_Muzzle_Shot',
+                        LodCutoff = 'Weapon_LodCutoff'})
+        play(units[1], {Bank = 'B', Cue = 'C'})
+        play(units[1], {Bank = 'UELWeapon', Cue = 'a\0b'})
+    )")
+                .ok());
+    osc::sim::WorldHistory history;
+    history.capture(sim);
+    osc::sim::WorldEvents events;
+    history.take_events(events);
+    REQUIRE(events.sounds.size() == 3);
+    CHECK(events.sounds[0].bank.str() == "UELWeapon");
+    CHECK(events.sounds[0].cue.str() == "UEL0201_Cannon_Muzzle_Shot");
+    CHECK(events.sounds[0].lod_cutoff.str() == "Weapon_LodCutoff");
+    CHECK(events.sounds[1].bank.str() == "B");
+    CHECK(events.sounds[1].cue.str() == "C");
+    CHECK(events.sounds[1].lod_cutoff.str().empty());
+    CHECK(events.sounds[2].cue.str() == std::string("a\0b", 3));
+    CHECK(events.sounds[0].entity_id == id);
 }

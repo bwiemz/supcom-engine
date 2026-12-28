@@ -329,6 +329,7 @@ TEST_CASE("A v7 replay's callbacks load without the value byte", "[simcallback][
     size_t insert_at = 0;
     size_t form_move_at = 0;
     size_t target_at = 0;
+    size_t pauses_at = 0;
     {
         CallbackSim rec;
         const EntityId unit = rec.spawn();
@@ -348,6 +349,7 @@ TEST_CASE("A v7 replay's callbacks load without the value byte", "[simcallback][
         osc::sim::write_command(wm, c);
         const auto differ = std::mismatch(plain.begin(), plain.end(), marked.begin());
         script_at = bytes.size() - plain.size() + static_cast<size_t>(differ.first - plain.begin());
+        pauses_at = bytes.size() - plain.size() - 2 * sizeof(osc::u32);
         ScheduledCommand inserted = recorded.commands.back();
         inserted.command.insert_before = 0;
         std::vector<osc::u8> placed;
@@ -377,13 +379,16 @@ TEST_CASE("A v7 replay's callbacks load without the value byte", "[simcallback][
     REQUIRE(bytes.back() == 0);
     bytes.pop_back();
     bytes.resize(bytes.size() - 4);
+    const size_t issue_data = sizeof(osc::u8) + sizeof(osc::u32) + sizeof(osc::sim::Quaternion);
     bytes.erase(bytes.begin() + static_cast<std::ptrdiff_t>(insert_at),
-                bytes.begin() + static_cast<std::ptrdiff_t>(insert_at) + 4);
+                bytes.begin() + static_cast<std::ptrdiff_t>(insert_at + 4 + issue_data));
     bytes.erase(bytes.begin() + static_cast<std::ptrdiff_t>(script_at),
                 bytes.begin() + static_cast<std::ptrdiff_t>(script_at) + 4);
     bytes.erase(bytes.begin() + static_cast<std::ptrdiff_t>(form_move_at));
     bytes.erase(bytes.begin() + static_cast<std::ptrdiff_t>(target_at) + 4,
                 bytes.begin() + static_cast<std::ptrdiff_t>(target_at) + 8);
+    bytes.erase(bytes.begin() + static_cast<std::ptrdiff_t>(pauses_at),
+                bytes.begin() + static_cast<std::ptrdiff_t>(pauses_at) + 4);
     const osc::u32 v7 = 7;
     std::memcpy(bytes.data() + 4, &v7, 4); // after "OSCR"
     Replay back;

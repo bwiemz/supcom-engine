@@ -1377,3 +1377,137 @@ TEST_CASE("An aircraft fighting an aircraft turns back off the map, and off the 
         fighter.air_combat().state == static_cast<osc::u8>(osc::sim::AirCombatMode::ReturnToMap);
     CHECK(back == (kind != 2));
 }
+
+TEST_CASE("A docked group given another order lifts off once the last of them has refuelled",
+          "[air_motion][staging]") {
+    osc::sim::BoneData skeleton;
+    skeleton.bones.push_back({"root", {}, {}, -1, {}, {}});
+    for (int i = 0; i < 4; ++i) {
+        osc::sim::BoneInfo point;
+        point.name = "Attachpoint0" + std::to_string(i + 1);
+        point.parent_index = 0;
+        point.local_position =
+            point.world_position = {3.0f * static_cast<f32>(i) - 4.5f, 1.0f, 0.0f};
+        skeleton.bones.push_back(point);
+    }
+    World w;
+    Unit& pad = w.make("pad", 80.0f, 128.0f);
+    pad.set_bone_data(&skeleton);
+    std::vector<Unit*> planes;
+    for (int i = 0; i < 4; ++i) {
+        Unit& plane = w.make("gunship", 40.0f, 110.0f + 12.0f * static_cast<f32>(i));
+        plane.set_air_class(true);
+        planes.push_back(&plane);
+    }
+    Unit& straggler = *planes[2];
+    // Holds the order too, behind a move it won't finish: nothing waits for it.
+    Unit& busy = *planes[3];
+    busy.set_speed_mult(0.01f);
+    World::move(busy, 240.0f, 240.0f);
+    osc::sim::UnitCommand dock;
+    dock.type = osc::sim::CommandType::Dock;
+    dock.command_id = 77;
+    dock.target_id = pad.entity_id();
+    dock.target_pos = pad.position();
+    osc::sim::UnitCommand next;
+    next.type = osc::sim::CommandType::Move;
+    next.command_id = 78;
+    next.target_pos = {200.0f, 10.0f, 128.0f};
+    for (Unit* plane : planes) {
+        plane->push_command(dock, plane != &busy);
+        plane->push_command(next, false);
+    }
+    w.sim.tick();
+    straggler.set_health(50.0f);
+
+    const auto docking = [](const Unit& plane) {
+        return plane.command_queue().front().type == osc::sim::CommandType::Dock;
+    };
+    for (int t = 0; t < 600; ++t) {
+        w.sim.tick();
+    }
+    CHECK(straggler.transport_id() == pad.entity_id());
+    for (const Unit* plane : {planes[0], planes[1]}) {
+        CHECK(docking(*plane));
+        CHECK(plane->transport_id() != pad.entity_id());
+    }
+
+    straggler.set_health(straggler.max_health());
+    int left[3] = {0, 0, 0};
+    int stopped = 0;
+    int t = 0;
+    tick_until(
+        [&] {
+            w.sim.tick();
+            ++t;
+            if (stopped == 0 && !straggler.has_unit_state("Refueling")) {
+                stopped = t;
+            }
+            for (int i = 0; i < 3; ++i) {
+                if (left[i] == 0 && !docking(*planes[static_cast<size_t>(i)])) {
+                    left[i] = t;
+                }
+            }
+        },
+        "the group sets off", 300, [&] { return left[0] != 0 && left[1] != 0 && left[2] != 0; });
+    CAPTURE(stopped, left[0], left[1], left[2]);
+    CHECK(stopped == 26);
+    CHECK(left[0] == 27);
+    CHECK(left[1] == 26);
+    CHECK(left[2] == 26);
+}
+
+TEST_CASE("An aircraft called to a staging platform waits for the others of its order to land",
+          "[air_motion][staging]") {
+    World w;
+    Unit& pad = w.make("pad", 80.0f, 128.0f);
+    Unit& landed = w.make("gunship", 40.0f, 120.0f);
+    Unit& landing = w.make("gunship", 40.0f, 140.0f);
+    // The pad holds the call behind a guard it never ends, so it doesn't run it.
+    osc::sim::UnitCommand guard;
+    guard.type = osc::sim::CommandType::Guard;
+    guard.target_id = w.make("tank", 90.0f, 128.0f).entity_id();
+    pad.push_command(guard, true);
+    osc::sim::UnitCommand call;
+    call.type = osc::sim::CommandType::TransportReverseLoad;
+    call.command_id = 77;
+    call.assigned_id = pad.entity_id();
+    pad.push_command(call, false);
+    osc::sim::UnitCommand next;
+    next.type = osc::sim::CommandType::Move;
+    next.target_pos = {200.0f, 10.0f, 128.0f};
+
+    call.target_id = landing.entity_id();
+    call.dock_wait = 10000;
+    landing.push_command(call, true);
+    call.target_id = landed.entity_id();
+    call.dock_wait = 0;
+    call.prepared = true;
+    call.dock_phase = osc::sim::DockPhase::Docked;
+    landed.push_command(call, true);
+    landed.push_command(next, false);
+    landing.set_unit_state("LandingOnPlatform", true);
+
+    const auto run = [&](int ticks) {
+        for (int i = 0; i < ticks; ++i) {
+            pad.set_unit_state("TransportLoading", true);
+            w.sim.tick();
+        }
+    };
+    const auto waiting = [&] {
+        return landed.command_queue().front().type == osc::sim::CommandType::TransportReverseLoad;
+    };
+    run(30);
+    REQUIRE(landing.has_unit_state("LandingOnPlatform"));
+    CHECK(waiting());
+    landing.clear_commands();
+    int t = 0;
+    tick_until(
+        [&] {
+            run(1);
+            ++t;
+        },
+        "the landed one sets off", 20, [&] { return !waiting(); });
+    CAPTURE(t);
+    CHECK(t == 7);
+}

@@ -2009,7 +2009,8 @@ void Renderer::build_scene(const map::Terrain* terrain, blueprints::BlueprintSto
         }
         // Every scene's, not only the first's: a front end's caches
         // (init_ui_caches) have no mesh cache, and every game launched from
-        // one drew its units as cubes. The meshes it has loaded stay.
+        // one drew its units as cubes. The meshes it has loaded stay while
+        // its blueprints do.
         mesh_cache_.init(device_, allocator_, uploads_, vfs, store);
         unit_renderer_.preload_meshes(preload, mesh_cache_, &texture_cache_, L);
         // Their strategic icons, as Moho loads a blueprint's with it (M215c).

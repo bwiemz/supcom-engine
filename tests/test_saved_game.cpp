@@ -4,6 +4,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include "blueprints/blueprint_store.hpp"
 #include "core/game_state.hpp"
 #include "lua/lua_state.hpp"
 #include "lua/moho_bindings.hpp"
@@ -369,6 +370,37 @@ TEST_CASE("A snapshot keeps where an order not yet run goes in its queue", "[sav
     CHECK(pending[0].command.insert_before == 0x01000004u);
 }
 
+TEST_CASE("A snapshot keeps the order a coordinated attack goes with, and its formation's "
+          "orientation",
+          "[savegame]") {
+    LuaGuard ga;
+    SimState a(ga.L, nullptr);
+    a.set_seed(31);
+    const auto ids = setup(a);
+    a.set_recording(true);
+    UnitCommand order;
+    order.type = CommandType::Attack;
+    order.target_id = ids[1];
+    order.coordinate_with = 0x01000004u;
+    order.orientation = {0.0f, 0.0f, 1.0f, 0.0f};
+    a.schedule_command(0, {ids[0]}, order, false);
+    const SavedGame save = osc::sim::save_game(a, "coordinated");
+    REQUIRE_FALSE(save.snapshot.empty());
+
+    LuaGuard gb;
+    SimState b(gb.L, nullptr);
+    b.set_seed(31);
+    REQUIRE(setup(b) == ids);
+    const std::string err = osc::sim::load_snapshot(b, save.snapshot);
+    INFO(err);
+    REQUIRE(err.empty());
+    const auto pending = b.command_scheduler().pending();
+    REQUIRE(pending.size() == 1);
+    CHECK(pending[0].command.coordinate_with == 0x01000004u);
+    CHECK(pending[0].command.orientation.z == 1.0f);
+    CHECK(pending[0].command.orientation.w == 0.0f);
+}
+
 TEST_CASE("A restored game's history records the pathing it plays with", "[savegame]") {
     // A save from before replay format 16 doesn't say; its snapshot does,
     // and a save of the restored game must carry it.
@@ -388,6 +420,39 @@ TEST_CASE("A restored game's history records the pathing it plays with", "[saveg
     REQUIRE(Replay::deserialize(s.recorded_replay().serialize(), again));
     CHECK(again.version == Replay::kVersion);
     CHECK(again.setup.moho_pathing);
+}
+
+TEST_CASE("A snapshot after another game loads in a fresh process", "[savegame]") {
+    const auto register_unit = [](lua_State* L, osc::blueprints::BlueprintStore& store,
+                                  const std::string& id) {
+        const std::string chunk = "return { BlueprintId = '" + id + "' }";
+        REQUIRE(luaL_loadbuffer(L, chunk.data(), chunk.size(), "bp") == 0);
+        REQUIRE(lua_pcall(L, 0, 1, 0) == 0);
+        store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+        lua_pop(L, 1);
+    };
+
+    LuaGuard last;
+    LuaGuard ga;
+    osc::blueprints::BlueprintStore played{last.L};
+    register_unit(last.L, played, "modunit");
+    played.rebind(ga.L);
+    register_unit(ga.L, played, "tank");
+    SimState a(ga.L, &played);
+    setup(a);
+    a.tick();
+    std::vector<osc::u8> snap;
+    REQUIRE(osc::sim::save_snapshot(a, snap).empty());
+
+    LuaGuard gb;
+    osc::blueprints::BlueprintStore fresh{gb.L};
+    register_unit(gb.L, fresh, "tank");
+    SimState b(gb.L, &fresh);
+    setup(b);
+    const std::string err = osc::sim::load_snapshot(b, snap);
+    INFO(err);
+    CHECK(err.empty());
+    CHECK(b.tick_count() == 1);
 }
 
 TEST_CASE("A damaged snapshot is refused before anything loads", "[savegame]") {

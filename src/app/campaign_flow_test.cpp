@@ -260,6 +260,9 @@ std::optional<FoundControl> playing_movie(lua_State* L, ui::UIControlRegistry& c
     std::transform(want.begin(), want.end(), want.begin(),
                    [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
     for (const auto& c : controls.all()) {
+        if (!c) {
+            continue;
+        }
         std::string file = c->movie_filename();
         std::transform(file.begin(), file.end(), file.begin(),
                        [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });

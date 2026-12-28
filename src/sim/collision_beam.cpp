@@ -211,7 +211,9 @@ void check_collision_beam(SimState& sim, lua_State* L, EntityId beam_id, bool be
     for (const EntityId id : candidates) {
         if (id == beam_id || id == launcher_id) continue;
         const Entity* e = registry.find(id);
-        if (!e || e->destroyed() || e->is_collision_beam()) continue;
+        if (!e || e->is_collision_beam()) {
+            continue;
+        }
         if (!e->is_unit() && !e->is_shield() && !e->is_projectile()) continue;
         if (e->is_unit() && static_cast<const Unit*>(e)->transport_id()) {
             continue;
@@ -257,13 +259,17 @@ void check_collision_beam(SimState& sim, lua_State* L, EntityId beam_id, bool be
         for (size_t i = 0; i < hit_count; ++i) {
             const auto [distance, id] = hit_begin[i];
             const Entity* e = registry.find(id);
-            if (!e || e->destroyed()) continue;
+            if (!e) {
+                continue;
+            }
             const bool allowed = weapon_allowed(L, *e, weapon);
             // The check ran a script: the beam may be gone.
             beam = registry.find(beam_id);
             if (!beam || beam->destroyed()) return;
             e = registry.find(id);
-            if (!allowed || !e || e->destroyed()) continue;
+            if (!allowed || !e) {
+                continue;
+            }
             if (passes_allies && e->is_unit() && static_cast<const Unit*>(e)->on_air_layer() &&
                 (e->army() < 0 || !sim.is_enemy(owner_army, e->army()))) {
                 continue;

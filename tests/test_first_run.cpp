@@ -306,7 +306,7 @@ TEST_CASE("A value option given last is refused", "[app][cli]") {
     const std::string map = "/maps/SCMP_009/SCMP_009_scenario.lua";
     for (const char* option : {"--ticks", "--init", "--fa-path", "--faf-data", "--map", "--click",
                                "--click-at", "--mouse", "--load", "--save", "--seed", "--log",
-                               "--user-dir", "--screenshot", "--gpgnet", "--count-marks"}) {
+                               "--user-dir", "--screenshot", "--gpgnet"}) {
         CAPTURE(option);
         const auto [missing, parsed] = parse({"--map", map, option});
         CHECK(missing == option);
@@ -325,14 +325,18 @@ TEST_CASE("A value option given last is refused", "[app][cli]") {
     CHECK(parse({"--map", map, "--no-fog"}) == passes);
 }
 
+TEST_CASE("A test runner's value option given last is refused", "[app][cli]") {
+    const std::vector<osc::app::CommandLineOption> runner{{"--count-marks", true}};
+    CommandLine line({"--map", "/maps/SCMP_009/SCMP_009_scenario.lua", "--count-marks"});
+    CHECK(osc::app::option_without_value(line.argc(), line.argv.data()) == nullptr);
+    const char* missing = osc::app::option_without_value(line.argc(), line.argv.data(), runner);
+    CHECK(std::string(missing ? missing : "") == "--count-marks");
+}
+
 TEST_CASE("Every option the help gives a value takes one", "[app][cli]") {
     // Each "--name <value>" of --help is refused given last, so a new one
     // must be listed with the others
-    std::ostringstream help;
-    auto* const was = std::cout.rdbuf(help.rdbuf());
-    osc::app::print_usage();
-    std::cout.rdbuf(was);
-    const std::string text = help.str();
+    const std::string text = osc::app::usage_text();
     const std::regex value_option(R"((--[a-z][a-z-]*) [<"])");
     int found = 0;
     for (std::sregex_iterator it(text.begin(), text.end(), value_option), end; it != end; ++it) {
@@ -357,15 +361,88 @@ TEST_CASE("A load that must restore refuses --load-by-replay", "[app][cli]") {
     CHECK(parses({"--load-by-replay"}));
 }
 
+TEST_CASE("--help lists every option the engine reads", "[app][cli]") {
+    const auto unlisted =
+        osc::app::unlisted_options(osc::app::usage_text(), osc::app::engine_options());
+    CAPTURE(unlisted);
+    CHECK(unlisted.empty());
+}
+
+TEST_CASE("An option is listed in --help on a line of its own, one of Moho's by its /name",
+          "[app][cli]") {
+    const std::string help = "Group:\n"
+                             "  --shown <file>     Does a thing with --mentioned\n"
+                             "  --first, /second   Two names for one thing\n"
+                             "                     --continued on a second line\n";
+    const std::vector<osc::app::CommandLineOption> options{
+        {"--shown", true}, {"--mentioned"}, {"--first"}, {"--second"}, {"--continued"}};
+    CHECK(osc::app::unlisted_options(help, options) ==
+          std::vector<std::string>{"--mentioned", "--continued"});
+}
+
 TEST_CASE("unknown_options reports unrecognized -- flags while accepting valid ones",
           "[app][cli]") {
     CommandLine good({"--ticks", "10", "--map", "scmp_009", "--no-fog", "--ultra-visuals",
-                      "/gpgnet", "127.0.0.1:5000"});
+                      "/gpgnet", "127.0.0.1:5000", "--no-sound", "--maximized"});
     CHECK(osc::app::unknown_options(good.argc(), good.argv.data()).empty());
+
+    CommandLine runner({"--count-marks", "660", "--mouse-scene"});
+    CHECK(osc::app::unknown_options(runner.argc(), runner.argv.data()) ==
+          std::vector<std::string>{"--count-marks", "--mouse-scene"});
+    const std::vector<osc::app::CommandLineOption> more{{"--count-marks", true}, {"--mouse-scene"}};
+    CHECK(osc::app::unknown_options(runner.argc(), runner.argv.data(), more).empty());
 
     CommandLine bad({"--ticks", "10", "--bogus-flag", "--another-bad"});
     const auto unk = osc::app::unknown_options(bad.argc(), bad.argv.data());
     REQUIRE(unk.size() == 2);
     CHECK(unk[0] == "--bogus-flag");
     CHECK(unk[1] == "--another-bad");
+}
+
+TEST_CASE("A window on screen has sound, unless --no-sound or /nosound", "[app][cli][audio]") {
+    const auto sound = [](std::vector<std::string> args) {
+        CommandLine line(std::move(args));
+        const auto opt = osc::app::parse_options(line.argc(), line.argv.data(), {});
+        REQUIRE(opt);
+        return opt->sound;
+    };
+    const std::string map = "/maps/SCMP_009/SCMP_009_scenario.lua";
+    CHECK(sound({}));
+    CHECK(sound({"--map", map}));
+    CHECK_FALSE(sound({"--map", map, "--no-sound"}));
+    CHECK_FALSE(sound({"/nosound"}));
+    CHECK_FALSE(sound({"/NoSound", "--map", map}));
+    CHECK_FALSE(sound({"--map", map, "--ticks", "10"}));
+}
+
+TEST_CASE("Offscreen runs have no sound", "[app][cli][audio]") {
+    const auto offscreen_and_sound = [](std::vector<std::string> args) {
+        CommandLine line(std::move(args));
+        const auto opt = osc::app::parse_options(line.argc(), line.argv.data(), {});
+        REQUIRE(opt);
+        return std::pair{opt->offscreen, opt->sound};
+    };
+    const std::string map = "/maps/SCMP_009/SCMP_009_scenario.lua";
+    for (const auto& args : std::vector<std::vector<std::string>>{
+             {"--map", map, "--play-for", "5"},
+             {"--render-bench", "report.json"},
+             {"--map", map, "--fast-match", "100"},
+             {"--map", map, "--screenshot", "frame.png"},
+             {"--click", "Skirmish", "--golden", "skirmish_lobby"}}) {
+        CAPTURE(args);
+        CHECK(offscreen_and_sound(args) == std::pair{true, false});
+    }
+    CHECK(offscreen_and_sound({"--map", map}) == std::pair{false, true});
+}
+
+TEST_CASE("Moho's /nomusic option is read in any case", "[app][cli][audio]") {
+    const auto no_music = [](std::vector<std::string> args) {
+        CommandLine line(std::move(args));
+        const auto opt = osc::app::parse_options(line.argc(), line.argv.data(), {});
+        REQUIRE(opt);
+        return opt->no_music;
+    };
+    CHECK(no_music({"/nomusic"}));
+    CHECK(no_music({"/NoMusic"}));
+    CHECK_FALSE(no_music({}));
 }

@@ -714,12 +714,16 @@ void test_effect_meshes(TestContext& ctx) {
         // SetScale names the draw scale, whatever the blueprint's UniformScale:
         // the dome's (17) set to 8.5 is drawn 8.5 times its mesh, a debris's
         // (0.15) set to 0.3 is drawn 0.3 times its. Each stands off the
-        // commander, which the frame draws too.
-        const auto scaled_width = [&](const char* bp, f32 scale, f32 offset, f32 distance) {
+        // commander, which the frame draws too; the debris over the sea, as
+        // one made under it that DestroyOnWater is gone at once.
+        const auto scaled_width = [&](const char* bp, f32 scale, f32 offset, f32 distance,
+                                      bool over_water) {
             const auto made = ctx.lua_state.do_string(fmt::format(
-                "__osc_scaled = __osc_nuke_acu:CreateProjectile('{}', {}, 0, 0, nil, nil, nil)\n"
+                "local at = __osc_nuke_acu:GetPosition()\n"
+                "local up = {} and GetSurfaceHeight(at[1] + {}, at[3]) + 1 - at[2] or 0\n"
+                "__osc_scaled = __osc_nuke_acu:CreateProjectile('{}', {}, up, 0, nil, nil, nil)\n"
                 "__osc_scaled:SetScale({})\n",
-                bp, offset, scale));
+                over_water ? "true" : "false", offset, bp, offset, scale));
             if (!made) spdlog::warn("{}: {}", bp, made.error().message);
             // Read whole: a projectile's id is past a float's 24 bits.
             (void)ctx.lua_state.do_string("__osc_number = __osc_scaled:GetEntityId()");
@@ -737,9 +741,9 @@ void test_effect_meshes(TestContext& ctx) {
             return d;
         };
         const Drawn dome = scaled_width("/effects/entities/UEFNukeEffect01/UEFNukeEffect01_proj.bp",
-                                        8.5f, 40.0f, 160.0f);
-        const Drawn debris =
-            scaled_width("/effects/entities/DebrisMisc04/DebrisMisc04_proj.bp", 0.3f, 10.0f, 30.0f);
+                                        8.5f, 40.0f, 160.0f, false);
+        const Drawn debris = scaled_width("/effects/entities/DebrisMisc04/DebrisMisc04_proj.bp",
+                                          0.3f, 10.0f, 60.0f, true);
         t.check(dome.mesh_width > 0.0f && debris.mesh_width > 0.0f &&
                     std::abs(dome.width - 8.5f * dome.mesh_width) < 1e-3f * dome.width &&
                     std::abs(debris.width - 0.3f * debris.mesh_width) < 1e-3f * debris.width,

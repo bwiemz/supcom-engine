@@ -106,8 +106,8 @@ static int entity_PlaySound(lua_State* L) {
     if (!lua_read_sound_table(L, 2, &bank_p, &bank_len, &cue_p, &cue_len, &lod_p, &lod_len)) {
         return 0;
     }
-    request_world_sound(L, *e, std::string(bank_p, bank_len), std::string(cue_p, cue_len),
-                        std::string(lod_p, lod_len));
+    request_world_sound(L, *e, std::string_view(bank_p, bank_len), std::string_view(cue_p, cue_len),
+                        std::string_view(lod_p, lod_len));
     return 0;
 }
 
@@ -1030,24 +1030,40 @@ static sim::VizMode parse_viz_mode(lua_State* L, int arg) {
     return sim::VizMode::INTEL; // default and 'Intel'
 }
 
+static void join_coords(sim::Entity& e) {
+    if (auto* reg = e.registry()) {
+        reg->coords_join(e);
+    }
+}
+
+void to_coord_tail(sim::Entity& e) {
+    if (auto* reg = e.registry()) {
+        reg->coords_to_tail(e);
+    }
+}
+
 static int entity_SetVizToAllies(lua_State* L) {
     auto* e = check_entity(L); if (!e) return 0;
     e->set_viz_allies(parse_viz_mode(L, 2));
+    join_coords(*e);
     return 0;
 }
 static int entity_SetVizToEnemies(lua_State* L) {
     auto* e = check_entity(L); if (!e) return 0;
     e->set_viz_enemies(parse_viz_mode(L, 2));
+    join_coords(*e);
     return 0;
 }
 static int entity_SetVizToFocusPlayer(lua_State* L) {
     auto* e = check_entity(L); if (!e) return 0;
     e->set_viz_focus_player(parse_viz_mode(L, 2));
+    join_coords(*e);
     return 0;
 }
 static int entity_SetVizToNeutrals(lua_State* L) {
     auto* e = check_entity(L); if (!e) return 0;
     e->set_viz_neutrals(parse_viz_mode(L, 2));
+    join_coords(*e);
     return 0;
 }
 
@@ -1058,6 +1074,7 @@ static int entity_SetScale(lua_State* L) {
     const auto z = lua_isnumber(L, 4) ? static_cast<f32>(lua_tonumber(L, 4)) : x;
     const f32 per = draw_scale_unit(L, *e);
     e->set_scale(x * per, y * per, z * per);
+    to_coord_tail(*e);
     return 0;
 }
 
@@ -1321,6 +1338,7 @@ static int entity_InitIntel(lua_State* L) {
     intel.army = lua_isnumber(L, 2) ? static_cast<i32>(lua_tonumber(L, 2)) - 1 : e->army();
     // A new handle, off until EnableIntel (Moho's InitIntel)
     intel.sources[lua_tostring(L, 3)] = {static_cast<f32>(luaL_optnumber(L, 4, 0)), false};
+    to_coord_tail(*e);
     return 0;
 }
 
@@ -1334,18 +1352,29 @@ static sim::SimState::EntityIntel::Source* entity_intel_source(lua_State* L) {
     return it != sources.end() ? &it->second : nullptr;
 }
 
+static void intel_to_coord_tail(lua_State* L) {
+    auto* e = check_entity(L);
+    auto* sim = get_sim(L);
+    if (e && sim && lua_type(L, 2) == LUA_TSTRING && sim->find_entity_intel(e->entity_id())) {
+        to_coord_tail(*e);
+    }
+}
+
 static int entity_EnableIntel(lua_State* L) {
     if (auto* s = entity_intel_source(L)) s->enabled = true;
+    intel_to_coord_tail(L);
     return 0;
 }
 
 static int entity_DisableIntel(lua_State* L) {
     if (auto* s = entity_intel_source(L)) s->enabled = false;
+    intel_to_coord_tail(L);
     return 0;
 }
 
 static int entity_SetIntelRadius(lua_State* L) {
     if (auto* s = entity_intel_source(L)) s->radius = static_cast<f32>(luaL_checknumber(L, 3));
+    intel_to_coord_tail(L);
     return 0;
 }
 

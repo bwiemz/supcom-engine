@@ -31,9 +31,18 @@ struct FormationSlot {
     f32 x = 0, z = 0;
 };
 
+/// Moho's SOffsetInfo
+struct FormationGroup {
+    bool air = false;
+    std::vector<EntityId> units; ///< by leader priority
+    f32 x = 0, z = 0;
+    f32 extent_x = 0, extent_z = 0;
+};
+
 struct FormationPlan {
     std::vector<FormationSlot> slots; ///< by unit
     std::vector<EntityId> left_over;  ///< units the script gave no slot
+    std::vector<FormationGroup> groups;
 };
 
 /// /lua/formations.lua's AirFormations, else its SurfaceFormations (FORMATION_GetScriptName)
@@ -53,7 +62,7 @@ FormationPlan plan_formation(lua_State* L, const std::vector<FormationMember>& u
 
 struct UnitCommand;
 /// Whether an order's units take their places in its formation (Moho's command dispatch): a plain
-/// Patrol's or Attack's keep to its target
+/// Patrol's keep to its target
 bool takes_formation(const UnitCommand& cmd);
 /// CUnitCommand::GetPosition: a unit's place in its order's formation, else the order's target
 const Vector3& order_position(const UnitCommand& cmd);
@@ -73,6 +82,7 @@ struct Formation {
     std::map<EntityId, std::array<f32, 2>> places;
     std::vector<Taken> taken;
     f32 pace = 0; ///< its slowest surface unit's speed, 0 with none
+    std::vector<FormationGroup> groups;
 };
 
 } // namespace osc::sim

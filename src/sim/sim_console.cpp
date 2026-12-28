@@ -350,8 +350,9 @@ void sim_warn(SimConContext& ctx) {
 }
 
 /// ScenarioMethod <name>: the scenario's ScenarioInfo.Env[name](), or a
-/// warning that it has none. A base library loader isn't run: Env falls
-/// through to the globals, and the command can come from another player.
+/// warning that it has none. Each read is raw, as LuaPlus's
+/// LuaObject::operator[]: Env's fall-through to the globals isn't asked. A
+/// base library loader isn't run: the command can come from another player.
 void scenario_method(SimConContext& ctx) {
     lua_State* L = ctx.L;
     if (ctx.args.size() < 2 || !L) {
@@ -362,10 +363,10 @@ void scenario_method(SimConContext& ctx) {
     lua_rawget(L, LUA_GLOBALSINDEX);
     if (lua_istable(L, -1)) {
         lua_pushstring(L, "Env");
-        lua_gettable(L, -2);
+        lua_rawget(L, -2);
         if (lua_istable(L, -1)) {
             lua_pushlstring(L, name.data(), name.size());
-            lua_gettable(L, -2);
+            lua_rawget(L, -2);
             if (lua_isfunction(L, -1)) {
                 if (is_base_loader(L, name, -1)) {
                     spdlog::warn("ScenarioMethod: '{}' is one of Lua's loaders; not run", name);

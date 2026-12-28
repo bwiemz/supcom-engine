@@ -60,6 +60,9 @@ void Entity::set_health(f32 h) {
         note_worth_repairing_changed();
     }
     report_health_quarter(previous);
+    if (registry_) {
+        registry_->coords_to_tail(*this);
+    }
 }
 
 void Entity::report_health_quarter(f32 previous) {
@@ -223,6 +226,9 @@ void Entity::set_blueprint_id(std::string_view id) {
 
 void Entity::mark_destroyed() {
     if (destroyed_) return;
+    if (is_unit()) {
+        static_cast<const Unit*>(this)->run_waiting_manipulators();
+    }
     if (registry_) {
         registry_->note_entity_marked_destroyed(*this);
     }
@@ -263,6 +269,9 @@ void Entity::set_position(const Vector3& p) {
             notify_prop_changed();
         }
     } else if (registry_) {
+        if (pending_changed && !is_unit()) {
+            registry_->coords_join(*this);
+        }
         if (!in_dirty_coords_ && !same_vec3_finite(position_, p)) {
             registry_->mark_coord_dirty(*this);
         }
@@ -285,6 +294,9 @@ void Entity::set_position(const Vector3& p) {
 void Entity::set_orientation(const Quaternion& o) {
     const bool pending_changed = !same_quat_finite(pending_orientation_, o);
     if (pending_changed) {
+        if (is_unit()) {
+            static_cast<const Unit*>(this)->run_waiting_manipulators();
+        }
         ori_norm_fixed_ = false;
         arms_noted_ = false;
     }
@@ -297,6 +309,9 @@ void Entity::set_orientation(const Quaternion& o) {
             notify_prop_changed();
         }
     } else if (registry_) {
+        if (pending_changed && !is_unit()) {
+            registry_->coords_join(*this);
+        }
         if (!in_dirty_coords_ && !same_quat_finite(orientation_, o)) {
             registry_->mark_coord_dirty(*this);
         }
@@ -314,6 +329,14 @@ void Entity::set_orientation(const Quaternion& o) {
             sim_->bump_proj_world_epoch();
         }
     }
+}
+
+void Entity::place_now() {
+    if (registry_ && !is_unit()) {
+        registry_->coords_join(*this);
+    }
+    advance_coords();
+    advance_coords();
 }
 
 void Entity::advance_coords() {

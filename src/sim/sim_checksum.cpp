@@ -524,10 +524,9 @@ void mix_command(Fnv& orders, const UnitCommand& cmd, bool need_unpack) {
         orders.mix_f32(cmd.facing);
         mix_str(orders, cmd.formation);
     }
-    // A FormAttack, and its slot until it is dropped, only then.
-    if (cmd.form_attack) {
-        orders.mix(0x46415454u | (cmd.has_slot ? 1ull << 32 : 0u)); // "FATT"
-        if (cmd.has_slot) mix_vec(orders, cmd.slot_offset);
+    if (cmd.form_attack || cmd.has_slot) {
+        orders.mix(0x46415454u | (cmd.has_slot ? 1ull << 32 : 0u) | // "FATT"
+                   (cmd.form_attack ? 2ull << 32 : 0u) | (cmd.formation_dropped ? 4ull << 32 : 0u));
     }
     if (cmd.target_point >= 0) {
         orders.mix(0x54504e54u); // "TPNT"
@@ -649,6 +648,14 @@ void mix_formation(Fnv& orders, u32 command, const Formation& formation) {
         orders.mix_f32(t.x);
         orders.mix_f32(t.z);
         orders.mix(static_cast<u64>(static_cast<u32>(t.size)));
+    }
+    for (const FormationGroup& g : formation.groups) {
+        orders.mix(static_cast<u64>(g.units.size()) << 1 | (g.air ? 1u : 0u));
+        for (const EntityId id : g.units) {
+            orders.mix(id);
+        }
+        mix_vec(orders, {g.x, g.extent_x, g.z});
+        orders.mix_f32(g.extent_z);
     }
 }
 

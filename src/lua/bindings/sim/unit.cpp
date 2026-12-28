@@ -115,18 +115,20 @@ static int unit_PlayUnitSound(lua_State* L) {
     size_t bank_len = 0, cue_len = 0, lod_len = 0;
     if (lua_read_sound_table(L, lua_gettop(L), &bank_p, &bank_len, &cue_p, &cue_len, &lod_p,
                              &lod_len)) {
-        std::string bank(bank_p, bank_len);
-        std::string cue(cue_p, cue_len);
-        std::string lod = (lod_p && lod_len > 0) ? std::string(lod_p, lod_len) : std::string{};
+        const std::string_view lod =
+            (lod_p && lod_len > 0) ? std::string_view(lod_p, lod_len) : std::string_view{};
+        request_world_sound(L, *e, std::string_view(bank_p, bank_len),
+                            std::string_view(cue_p, cue_len), lod);
         lua_pop(L, 3);
-        request_world_sound(L, *e, std::move(bank), std::move(cue), std::move(lod));
         lua_pushboolean(L, 1);
         return 1;
     }
     std::string bank, cue, lod;
     const bool ok = extract_sound_table(L, lua_gettop(L), bank, cue, &lod);
     lua_pop(L, 3);
-    if (ok) request_world_sound(L, *e, std::move(bank), std::move(cue), std::move(lod));
+    if (ok) {
+        request_world_sound(L, *e, bank, cue, lod);
+    }
     lua_pushboolean(L, ok ? 1 : 0);
     return 1;
 }
@@ -821,7 +823,19 @@ static int unit_SetStrategicUnderlay(lua_State* L) {
     std::string icon = luaL_checkstring(L, 2);
     std::transform(icon.begin(), icon.end(), icon.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (unit) unit->set_strategic_underlay(std::move(icon));
+    if (!unit) {
+        return 0;
+    }
+    // Moho's Entity::SetStrategicUnderlay keeps what it had for an absolute path (FILE_IsAbsolute)
+    const size_t drive = icon.size() > 1 && icon[1] == ':' ? 2 : 0;
+    if (icon.size() > drive && (icon[drive] == '/' || icon[drive] == '\\')) {
+        return 0;
+    }
+    const bool named = !icon.empty();
+    unit->set_strategic_underlay(std::move(icon));
+    if (named) {
+        to_coord_tail(*unit);
+    }
     return 0;
 }
 
@@ -970,13 +984,29 @@ static int unit_SetProductionPerSecondMass(lua_State* L) {
 
 static int unit_SetConsumptionPerSecondEnergy(lua_State* L) {
     auto* u = check_unit(L);
-    if (u) u->economy().consumption_energy = lua_tonumber(L, 2);
+    if (!u) {
+        return 0;
+    }
+    auto& econ = u->economy();
+    econ.consumption_energy = lua_tonumber(L, 2);
+    econ.script_consumption.energy = std::max(static_cast<f32>(econ.consumption_energy), 0.0f);
+    if (econ.script_consumption_active) {
+        econ.write_consumption_cost(true);
+    }
     return 0;
 }
 
 static int unit_SetConsumptionPerSecondMass(lua_State* L) {
     auto* u = check_unit(L);
-    if (u) u->economy().consumption_mass = lua_tonumber(L, 2);
+    if (!u) {
+        return 0;
+    }
+    auto& econ = u->economy();
+    econ.consumption_mass = lua_tonumber(L, 2);
+    econ.script_consumption.mass = std::max(static_cast<f32>(econ.consumption_mass), 0.0f);
+    if (econ.script_consumption_active) {
+        econ.write_consumption_cost(true);
+    }
     return 0;
 }
 
@@ -1329,6 +1359,7 @@ static int unit_InitIntel(lua_State* L) {
     const char* intel_type = luaL_checkstring(L, 3);
     f32 radius = static_cast<f32>(luaL_checknumber(L, 4));
     u->init_intel(intel_type, radius);
+    to_coord_tail(*u);
     return 0;
 }
 
@@ -1354,6 +1385,7 @@ static int unit_SetIntelRadius(lua_State* L) {
     const char* intel_type = luaL_checkstring(L, 2);
     f32 radius = static_cast<f32>(luaL_checknumber(L, 3));
     u->set_intel_radius(intel_type, radius);
+    to_coord_tail(*u);
     return 0;
 }
 
@@ -1362,6 +1394,7 @@ static int unit_EnableIntel(lua_State* L) {
     if (!u) return 0;
     const char* intel_type = luaL_checkstring(L, 2);
     u->enable_intel(intel_type);
+    to_coord_tail(*u);
     return 0;
 }
 
@@ -1370,6 +1403,7 @@ static int unit_DisableIntel(lua_State* L) {
     if (!u) return 0;
     const char* intel_type = luaL_checkstring(L, 2);
     u->disable_intel(intel_type);
+    to_coord_tail(*u);
     return 0;
 }
 
@@ -1416,15 +1450,30 @@ static int unit_IsPaused(lua_State* L) {
     return 1;
 }
 
-// unit:CanBuild(bp_id) -> bool — Economy.BuildableCategory less its army's restriction
+// unit:CanBuild(bp_id) -> bool (Moho's cfunc_UnitCanBuildL)
 static int unit_CanBuild(lua_State* L) {
-    auto* u = check_unit(L);
-    const char* target_bp = luaL_checkstring(L, 2);
+    const int args = lua_gettop(L);
+    if (args != 2) {
+        return arg_count_error(L, "CanBuild(self, blueprint", 2, args);
+    }
+    const auto* u = check_unit(L);
+    const char* name = lua_tostring(L, 2);
+    if (!name) {
+        return arg_type_error(L, 2, "string");
+    }
     auto* sim = get_sim(L);
-    auto* brain = sim && u ? sim->get_army(u->army()) : nullptr;
-    lua_pushboolean(L, u && target_bp &&
-                           sim::blueprint_can_build(L, u->blueprint_id(), target_bp) &&
-                           !(brain && brain->is_build_restricted(target_bp)));
+    if (!u || !sim) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    const auto* store = sim->blueprint_store();
+    const auto* blueprint = store ? store->find(name) : nullptr;
+    if (!blueprint || blueprint->type != blueprints::BlueprintType::Unit) {
+        return luaL_error(L, "Unknown unit blueprint id: %s", name);
+    }
+    sim::UnitCommand cmd;
+    cmd.blueprint_id = blueprint->id;
+    lua_pushboolean(L, sim::unit_can_build(L, *u, cmd, sim->sim_context()));
     return 1;
 }
 

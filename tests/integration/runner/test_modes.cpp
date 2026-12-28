@@ -357,10 +357,11 @@ bool IntegrationModes::has(const char* flag) const {
     return given_.contains(flag);
 }
 
-void IntegrationModes::print_usage() const {
+std::string IntegrationModes::usage() const {
     // The option table is laid out by hand.
     // clang-format off
-    std::cout << "\nTest modes (osc_integration):\n"
+    std::ostringstream out;
+    out << "\nTest modes (osc_integration):\n"
               << "  --damage-test      After ticks, kill entity #1 and run 10 more ticks\n"
               << "  --move-test        After ticks, move entity #1 and run 200 more ticks\n"
               << "  --fire-test        Teleport entities #1 and #2 close, run 100 combat ticks\n"
@@ -582,8 +583,85 @@ void IntegrationModes::print_usage() const {
               << "  --construction-test Construction panel (EntityCategoryGetUnitList)\n"
               << "  --phase2-test      Phase 2 integration (construction, orders, unitview, tooltips)\n"
               << "  --phase3-test      Phase 3 integration (state machine, beat system, score flow)\n"
-              << "  --profile-test     Profiler system (zones, nesting, rolling stats)\n";
+              << "  --profile-test     Profiler system (zones, nesting, rolling stats)\n"
+              << "  --air-attack-run-test A bomber's attack runs, as Moho flies them\n"
+              << "  --air-auto-engage-test An idle fighter attacks an enemy passing within its reach\n"
+              << "  --air-staging-test Aircraft dock at a staging platform, refuel, repair and leave\n"
+              << "  --air-turn-test    Aircraft turn at most at their Air.TurnSpeed\n"
+              << "  --attack-move-test Attack-moves fight on the way, then end\n"
+              << "  --carrier-test     A carrier stores the aircraft it builds and launches them\n"
+              << "  --carrier-land-test Aircraft land on carriers\n"
+              << "  --change-army-test ChangeUnitArmy: a unit of the new army takes the old one's place\n"
+              << "  --guard-abort-test An engineer's guard ends\n"
+              << "  --guard-engage-test A guard takes on an enemy near it\n"
+              << "  --issue-checks-test The orders a unit takes\n"
+              << "  --naval-depth-test Subs dive and surface as Moho's do\n"
+              << "  --need-unpack-test A deployed artillery piece packs up to move\n"
+              << "  --no-rush-test     Each army's no-rush zone, as the original game's\n"
+              << "  --notify-upgrade-test An upgraded unit takes over from the old one\n"
+              << "  --placement-layers-test Moho's OCCUPY_Check with retail's blueprints\n"
+              << "  --prebuilt-test    The lobby's Prebuilt Units: extractors, a factory and power\n"
+              << "  --rebuilder-guard-test A support commander guards a place\n"
+              << "  --right-click-test FA's default right-click orders\n"
+              << "  --steer-test       Units on paths step aside or wait for others they would meet\n"
+              << "  --stun-test        A stunned or immobile unit stands still\n"
+              << "  --transport-drop-test A transport comes down to set its cargo down\n"
+              << "  --transport-pickup-test A transport comes for its units; they beam up\n"
+              << "  --transport-slots-test A transport carries by its attach points\n"
+              << "  --unit-cap-test    The unit cap gates CreateUnit, as Moho's\n"
+              << "  --unit-hooks-test  Auto mode, economy switches, sacrifice\n"
+              << "  --upgrade-orders-test The upgrades a unit takes\n"
+              << "  --weapon-retarget-test A weapon turns from a dead target to the next\n"
+              << "  --yaw-only-test    The Torrent's fixed-pitch racks fire\n"
+              << "  --anim-render-test A multi-frame bitmap's frames\n"
+              << "  --cursor-render-test The cursor control: its texture and hotspot\n"
+              << "  --drag-render-test Dragger controls\n"
+              << "  --input-test       UI input: event buffering, dispatch and hit tests\n"
+              << "  --itemlist-render-test ItemList controls\n"
+              << "  --scrollbar-render-test Scrollbar controls\n"
+              << "  --onframe-test     Controls' OnFrame callbacks, with the frame's time\n"
+              << "  --tiled-render-test Tiled bitmaps\n"
+              << "  --map-border-test  The map's border meshes, as Moho's MapImager draws them\n"
+              << "  --minimap-mesh-test The cartographic minimap's meshes, by its LOD scale\n"
+              << "  --viz-render-test  SetVizTo...('Never') hides an entity\n"
+              << "  --smoke-test       100 sim ticks and UI frames, reporting the engine calls that fail\n"
+              << "  --full-smoke-test  Front end, lobby, a game, score and return, reporting the same\n"
+              << "  --draw-test        Both commanders dying at once is a draw\n"
+              << "  --stress-test      A 10,000-tick AI-vs-AI game\n"
+              << "  --phase4-test      Phase 4 integration (FrontEndData, command line, skins, prefs)\n"
+              << "  --phase5-test      Phase 5 integration (key maps, camera, chat, sim callbacks)\n"
+              << "\nTwo-process multiplayer (osc_integration, no game data):\n"
+              << "  --mp-host          Host a lobby, launch, and play a lockstep match\n"
+              << "  --mp-join <address> Join the --mp-host process there (its --mp-port)\n"
+              << "  --mp-frames <n>    Rounds played (default 60)\n"
+              << "  --mp-desync        The host's sim diverges on purpose, to be caught\n"
+              << "  --mp-drop-at <n>   The joiner leaves at round n, without a goodbye\n"
+              << "  --mp-slow <ms>     Each of the joiner's rounds takes this long\n"
+              << "  --mp-freeze-at <n> The joiner's process stops at round n until continued\n";
     // clang-format on
+    return out.str();
+}
+
+std::vector<app::CommandLineOption> IntegrationModes::options() const {
+    std::vector<app::CommandLineOption> options;
+    for (const Mode& m : kModesBefore) {
+        options.push_back({m.flag});
+    }
+    for (const Mode& m : kModesAfter) {
+        options.push_back({m.flag});
+    }
+    for (const char* flag : kOwnModes) {
+        options.push_back({flag});
+    }
+    for (const char* flag : {"--interp-test", "--attack-move-click-test", "--mouse-scene",
+                             "--mp-host", "--mp-desync"}) {
+        options.push_back({flag});
+    }
+    for (const char* flag : {"--render-dump", "--count-marks", "--mp-join", "--mp-port",
+                             "--mp-frames", "--mp-drop-at", "--mp-slow", "--mp-freeze-at"}) {
+        options.push_back({flag, true});
+    }
+    return options;
 }
 
 app::TestRequest IntegrationModes::parse(int argc, char* argv[]) {

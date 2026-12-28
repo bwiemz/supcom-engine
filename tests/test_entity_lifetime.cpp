@@ -1302,3 +1302,41 @@ TEST_CASE("Wave 9: stationary mobile fast path settles cleanly and exits on slav
     u->add_impulse({0.5f, 0.0f, 0.0f}, false);
     CHECK_FALSE(u->is_stationary_step_fast_path());
 }
+
+TEST_CASE("Each walk keeps its live entities, in order, after removals of one kind or another",
+          "[entity][lifetime]") {
+    using Ids = std::vector<osc::sim::EntityId>;
+    osc::sim::EntityRegistry reg;
+    Ids units;
+    Ids props;
+    Ids shots;
+    for (int i = 0; i < 3; ++i) {
+        units.push_back(reg.register_entity(std::make_unique<Unit>()));
+        props.push_back(reg.register_entity(std::make_unique<osc::sim::Prop>()));
+        shots.push_back(reg.register_entity(std::make_unique<osc::sim::Projectile>()));
+    }
+    const auto seen = [](Ids& out) {
+        return [&out](const osc::sim::Entity& e) { out.push_back(e.entity_id()); };
+    };
+    const auto check = [&] {
+        Ids walked_units;
+        Ids walked_props;
+        Ids walked_others;
+        Ids walked_all;
+        reg.for_each_unit(seen(walked_units));
+        reg.for_each_prop(seen(walked_props));
+        reg.for_each_non_prop(seen(walked_others));
+        reg.for_each(seen(walked_all));
+        CHECK(walked_units == units);
+        CHECK(walked_props == props);
+        CHECK(walked_others.size() == units.size() + shots.size());
+        CHECK(walked_all.size() == units.size() + props.size() + shots.size());
+        CHECK(reg.unit_places() == units.size());
+    };
+    for (Ids* kind : {&shots, &props, &units, &shots}) {
+        reg.unregister_entity((*kind)[1]);
+        kind->erase(kind->begin() + 1);
+        reg.collect_garbage();
+        check();
+    }
+}

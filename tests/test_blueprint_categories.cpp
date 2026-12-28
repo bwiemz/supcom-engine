@@ -68,8 +68,7 @@ TEST_CASE("the blueprint's own id is one of its categories", "[categories]") {
           std::unordered_set<std::string>{"LAND"});
 }
 
-TEST_CASE("BlueprintCategoryIndex stays cached when rebind leaves unregistered blueprints",
-          "[categories]") {
+TEST_CASE("BlueprintCategoryIndex stays cached after a rebind and a smaller load", "[categories]") {
     LuaGuard g;
     osc::blueprints::BlueprintStore store{g.L};
 
@@ -81,13 +80,11 @@ TEST_CASE("BlueprintCategoryIndex stays cached when rebind leaves unregistered b
         lua_pop(g.L, 1);
     };
 
-    // Simulate lobby -> modded match reload: old front-end blueprint stays in store
-    // with lua_ref == -1 after rebind, while only modded/active blueprints re-register.
     reg("{ BlueprintId = 'stale_lobby_unit', Categories = { 'LAND' } }");
     reg("{ BlueprintId = 'uel0201', Categories = { 'LAND', 'TECH1' } }");
     store.rebind(g.L);
     reg("{ BlueprintId = 'uel0201', Categories = { 'LAND', 'TECH1' } }");
-    REQUIRE(store.total_count() == 2);
+    REQUIRE(store.total_count() == 1);
     REQUIRE(store.registered_count() == 1);
 
     const auto* first = osc::sim::get_blueprint_category_index(g.L, &store);

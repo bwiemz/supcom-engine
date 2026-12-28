@@ -169,7 +169,7 @@ void UIControlRegistry::on_control_destroyed(UIControl* ctrl) {
     if (ctrl->control_type() == UIControl::ControlType::Movie) {
         erase_sorted_by_id(movies_, ctrl);
     }
-    if (ctrl->world_mesh().has_value()) {
+    if (ctrl->world_mesh()) {
         erase_sorted_by_id(world_meshes_, ctrl);
     }
     if (auto* wv = dynamic_cast<WorldView*>(ctrl)) {
@@ -202,7 +202,7 @@ u32 UIControlRegistry::add(std::unique_ptr<UIControl> ctrl) {
         if (raw->control_type() == UIControl::ControlType::Movie) {
             insert_sorted_by_id(movies_, raw);
         }
-        if (raw->world_mesh().has_value()) {
+        if (raw->world_mesh()) {
             insert_sorted_by_id(world_meshes_, raw);
         }
         if (auto* wv = dynamic_cast<WorldView*>(raw)) {

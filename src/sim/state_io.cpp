@@ -27,7 +27,7 @@ namespace {
 
 constexpr char kMagic[8] = {'O', 'S', 'C', 'S', 'I', 'M', '0', '1'};
 constexpr u32 kVersion =
-    168; // 2: entities' wanted loops (M216b);
+    173; // 2: entities' wanted loops (M216b);
          // 162: Waitable multi-waiter list, Platoon per-squad target priorities;
          // 3: emitter overrides (M214d);
          // 4: jammers' fake blips (M215e); 5: intel handles (M215g);
@@ -217,6 +217,11 @@ constexpr u32 kVersion =
          // 166: the blip an order names
          // 167: the fallen structures a support commander is to rebuild
          // 168: units' last told speed and waiting pose, the bounded props' heap order
+         // 169: units' maintenance cost and their scripts' consumption
+         // 170: the order a coordinated attack goes with, a formation's whole orientation
+         // 171: the object a thread waits on (WaitFor)
+         // 172: entities' places in the coordinate list (Moho's mCoordEntities)
+         // 173: a formation's groups and leaders, an attack's slot in it
 
 
 // Past any game's ids (entities_ is indexed by id: a late game's runs to a
@@ -269,6 +274,15 @@ void save_formation(StateWriter& w, const Formation& f) {
         w.i32v(t.size);
     }
     w.f32v(f.pace);
+    w.size(f.groups.size());
+    for (const FormationGroup& g : f.groups) {
+        w.b(g.air);
+        w.ids(g.units);
+        w.f32v(g.x);
+        w.f32v(g.z);
+        w.f32v(g.extent_x);
+        w.f32v(g.extent_z);
+    }
 }
 
 Formation load_formation(StateReader& r) {
@@ -292,6 +306,15 @@ Formation load_formation(StateReader& r) {
         t.size = r.i32v();
     }
     f.pace = r.f32v();
+    f.groups.resize(r.size(21));
+    for (FormationGroup& g : f.groups) {
+        g.air = r.b();
+        g.units = r.ids();
+        g.x = r.f32v();
+        g.z = r.f32v();
+        g.extent_x = r.f32v();
+        g.extent_z = r.f32v();
+    }
     return f;
 }
 
@@ -347,7 +370,8 @@ void StateIO::save(StateWriter& w, const EntityRegistry& reg) {
     // unit_order_, non_prop_order_, prop_order_, the grids and large_colliders_ follow from them.
     // projectile_pool_: transient chunked memory arena for pooled Projectiles (live state is in
     // entities_).
-    // graveyard_ is empty between ticks, removed_slots_ is order_'s own.
+    // graveyard_ is empty between ticks, removed_slots_ is order_'s own, and units_removed_,
+    // non_props_removed_ and props_removed_ only spare compact() a list.
     // static_prop_gen_, static_props_cache_, dynamic_prop_ids_, static_prop_tombstones_,
     // prop_checksum_buckets_, prop_checksum_rehashes_, active_recon_armies_:
     // transient WorldSnapshot prop cache, incremental prop checksum buckets, and army count
@@ -404,6 +428,8 @@ void StateIO::save(StateWriter& w, const EntityRegistry& reg) {
     // entities and their order; units_epoch_ is a transient cache-invalidation
     // epoch; gather_ only tells one gather's finds apart
     w.u64v(reg.cells_.link_count());
+    w.u64v(reg.next_coord_seq_);
+    w.u64v(reg.coord_beat_);
     // default_random_, sim_random_: the sim's generator (SimState's); tick_: its tick count;
     // faf_exe_: the host's, as SimState's;
     // walking_, orders_running_: no walk is under way between ticks; unregister_hook_: the
@@ -555,6 +581,8 @@ void StateIO::load(StateReader& r, EntityRegistry& reg, SimState& sim) {
         static_cast<Unit*>(e)->set_orders_at(static_cast<u32>(i));
     }
     const u64 links = r.u64v();
+    reg.next_coord_seq_ = r.u64v();
+    reg.coord_beat_ = r.u64v();
     if (!r.ok()) return;
     std::vector<Entity*> linked;
     for (const auto& slot : reg.order_)
@@ -763,12 +791,13 @@ void StateIO::save(StateWriter& w, const SimState& sim) {
     // destroying_, target_world_epoch_, proj_world_epoch_, intel_world_epoch_,
     // order_work_epoch_, repair_epoch_, occupancy_epoch_, unit_step_world_epoch_,
     // prop_world_epoch_, platform_world_epoch_,
-    // terrain_epoch_, shield_entities_, shield_entities_dirty_, raised_platform_boxes_,
+    // terrain_epoch_, shields_, shields_dirty_, raised_platform_boxes_,
     // raised_platform_cells_,
     // raised_platform_grid_w_, raised_platform_grid_h_, raised_platform_cached_count_,
     // raised_platforms_grid_dirty_, units_by_army_dirty_, units_by_army_cache_,
     // force_serial_weapons_, force_serial_orders_, force_serial_projectiles_,
-    // force_serial_recon_, force_serial_units_, path_speculator_, effect_detached_full_scan_,
+    // force_serial_recon_, force_serial_units_, path_speculator_, steer_prepass_counts_,
+    // effect_detached_full_scan_,
     // pending_command_checks_, prev_rally_held_, command_gc_full_scan_:
     // transient caches/epochs/test-knobs.
     save_by_id(w, sim.prev_entity_vis_, [&](const auto& snaps) {

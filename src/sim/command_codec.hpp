@@ -53,10 +53,12 @@ void write_command(ByteWriter& w, const ScheduledCommand& c);
 /// (v5), a specific unload's cargo (v6), the factory-command flag (v7), a
 /// callback's Args as one value (v8), a Script order's table (v11), a
 /// callback's Args as Lua data (v13), a formation's Move or FormMove (v15),
-/// entity keys (v18) or an order's place in its queue (v20).
+/// entity keys (v18), an order's place in its queue (v20) or a FormAttack, the
+/// order it coordinates with and its formation's orientation (v21).
 bool read_command(ByteReader& r, ScheduledCommand& c, bool with_callback = true,
                   bool with_formation = true, bool with_unload = true, bool with_factory = true,
                   bool with_value = true, bool with_script = true, bool with_lua_args = true,
-                  bool with_form_move = true, bool with_keys = true, bool with_insert = true);
+                  bool with_form_move = true, bool with_keys = true, bool with_insert = true,
+                  bool with_issue_data = true);
 
 } // namespace osc::sim

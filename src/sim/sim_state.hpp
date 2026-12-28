@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/worker_pool.hpp"
+#include "core/interned_string.hpp"
 #include "sim/ai_personality.hpp"
 #include "sim/armor_definition.hpp"
 #include "sim/army_brain.hpp"
@@ -18,6 +19,7 @@
 #include "sim/prepare_move.hpp"
 #include "sim/replay.hpp"
 #include "sim/resource_deposit.hpp"
+#include "sim/shield_index.hpp"
 #include "sim/sim_console.hpp"
 #include "sim/thread_manager.hpp"
 #include "sim/unit_blocking.hpp"
@@ -420,6 +422,7 @@ public:
 
     // Alliance convenience
     void set_alliance(i32 army1, i32 army2, Alliance alliance);
+    void set_alliance_one_way(i32 army, i32 other, Alliance alliance);
     bool is_ally(i32 army1, i32 army2) const;
     bool is_enemy(i32 army1, i32 army2) const;
     bool is_neutral(i32 army1, i32 army2) const;
@@ -473,6 +476,15 @@ public:
     void bump_platform_world_epoch() { ++platform_world_epoch_; }
     bool path_speculator_active() const noexcept { return path_speculator_.active(); }
     void note_path_blocker_entity(const Entity& entity) noexcept;
+    const path::CrossArmyPathSpeculator& path_speculator() const { return path_speculator_; }
+    struct SteerPrepassCounts {
+        u64 hits = 0;
+        u64 misses = 0;
+    };
+    const SteerPrepassCounts& steer_prepass_counts() const { return steer_prepass_counts_; }
+    void note_steer_prepass(bool hit) {
+        ++(hit ? steer_prepass_counts_.hits : steer_prepass_counts_.misses);
+    }
 
     /// Lifecycle hooks invoked by Entity mutators (zero edits to EntityRegistry required).
     void on_entity_registered(Entity& entity);
@@ -483,9 +495,9 @@ public:
     void on_entity_coords_advanced(Entity& entity);
     void mark_raised_platforms_grid_dirty() { raised_platforms_grid_dirty_ = true; }
 
-    /// Compact list of live Shield entities sorted in ascending EntityId order (S7).
-    /// Rebuilt lazily only when shields register, unregister, or load.
-    const std::vector<Entity*>& shield_entities() const;
+    /// The live shields, kept as they come, move and go; rebuilt after a load.
+    const ShieldIndex& shields() const;
+    const std::vector<Entity*>& shield_entities() const { return shields().all(); }
 
     /// Diagnostic parity switches: force speculative parallel passes onto serial execution.
     void set_force_serial_weapons(bool on) { force_serial_weapons_ = on; }
@@ -780,6 +792,13 @@ public:
     /// without a formation. `under_way`: the unit is in it, whose units leave it their places.
     std::optional<Vector3> formation_place(const Unit& unit, const UnitCommand& cmd,
                                            bool under_way);
+    /// CFormationInstance::GetFormationPosition, the formation centred on (x, z)
+    std::optional<std::array<f32, 2>> formation_spot(const Unit& unit, const UnitCommand& cmd,
+                                                     f32 x, f32 z, bool under_way);
+    /// CFormationInstance::SetCoords
+    void centre_formation(const UnitCommand& cmd, f32 x, f32 z);
+    /// Moho's mFormationLeadRef (CAiFormationInstance::GetLeader)
+    EntityId formation_leader(const Unit& unit, const UnitCommand& cmd) const;
     /// A factory command (Moho's UNIT_IssueFactoryCommand): each unit that
     /// keeps rally orders takes it, clearing them first when `clear_existing`.
     void apply_factory_command(const std::vector<EntityId>& unit_ids, const UnitCommand& command,
@@ -1094,12 +1113,12 @@ public:
     /// against the player's view and plays it; the sim never learns whether
     /// it did.
     struct SoundRequest {
-        std::string bank, cue, lod_cutoff;
+        InternedString bank, cue, lod_cutoff;
         Vector3 pos;
         bool underwater = false; ///< a sub's or seabed unit's
         EntityId entity_id{};
     };
-    void request_sound(SoundRequest r) { sound_requests_.push_back(std::move(r)); }
+    void request_sound(const SoundRequest& r) { sound_requests_.push_back(r); }
     const std::vector<SoundRequest>& sound_requests() const { return sound_requests_; }
 
     // Playable area bounds (set by SetPlayableRect Lua call)
@@ -1475,6 +1494,7 @@ private:
     PrepareMoveCache prepare_move_cache_;
     /// Transient cross-army path-queue speculator active during `tick_armies()`.
     path::CrossArmyPathSpeculator path_speculator_;
+    SteerPrepassCounts steer_prepass_counts_;
     /// Transient latch: run full predicate scan for `effect_registry_.destroy_detached` on the
     /// first beat and immediately after `StateIO::load`, then O(destroyed) every beat thereafter.
     bool effect_detached_full_scan_ = true;
@@ -1618,9 +1638,8 @@ private:
     u64 platform_world_epoch_ = 1;
     u64 terrain_epoch_ = 1;
 
-    // S7: compact live shield index (ascending EntityId order, lazy rebuild).
-    mutable std::vector<Entity*> shield_entities_;
-    mutable bool shield_entities_dirty_ = true;
+    mutable ShieldIndex shields_;
+    mutable bool shields_dirty_ = true;
 
     // S2a: spatial bitset acceleration for raised-platform structures (32u cells).
     struct RaisedPlatformBox {

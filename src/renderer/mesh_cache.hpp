@@ -501,6 +501,7 @@ private:
     GpuUploads* uploads_ = nullptr;
     vfs::VirtualFileSystem* vfs_ = nullptr;
     blueprints::BlueprintStore* store_ = nullptr;
+    u64 blueprints_epoch_ = 0;
 };
 
 } // namespace osc::renderer

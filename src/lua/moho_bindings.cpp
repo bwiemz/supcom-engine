@@ -295,8 +295,8 @@ f32 get_unit_threat_for_type(const sim::Unit* unit, const char* type) {
 /// Queue a one-shot world sound at `e` for the audio side (Moho's
 /// SAudioRequest): whether it plays is the player's view's business, never
 /// the sim's.
-void request_world_sound(lua_State* L, const sim::Entity& e, std::string bank, std::string cue,
-                         std::string lod_cutoff) {
+void request_world_sound(lua_State* L, const sim::Entity& e, std::string_view bank,
+                         std::string_view cue, std::string_view lod_cutoff) {
     auto* sim = get_sim(L);
     if (!sim) return;
     bool underwater = false;
@@ -304,8 +304,8 @@ void request_world_sound(lua_State* L, const sim::Entity& e, std::string bank, s
         const auto layer = static_cast<const sim::Unit&>(e).layer_enum();
         underwater = layer == sim::UnitLayer::Sub || layer == sim::UnitLayer::Seabed;
     }
-    sim->request_sound({std::move(bank), std::move(cue), std::move(lod_cutoff), e.position(),
-                        underwater, e.entity_id()});
+    sim->request_sound({InternedString(bank), InternedString(cue), InternedString(lod_cutoff),
+                        e.position(), underwater, e.entity_id()});
 }
 
 namespace {
@@ -521,7 +521,13 @@ std::string lowercase_arg(lua_State* L, int idx) {
 /// Extract Manipulator* from self table's _c_object.
 sim::Manipulator* check_manip_base(lua_State* L) {
     auto* m = static_cast<sim::Manipulator*>(osc_rawget_cobject(L, 1));
-    return (m && !m->is_destroyed()) ? m : nullptr;
+    if (!m || m->is_destroyed()) {
+        return nullptr;
+    }
+    if (m->owner()) {
+        m->owner()->run_waiting_manipulators();
+    }
+    return m;
 }
 
 // Destroy/BeenDestroyed for tracked objects (IEffect, CollisionBeam, decal)
@@ -1743,6 +1749,12 @@ static void start_ui_main_entry(lua_State* L, osc::UIState state, const char* co
 /// EngineStartFrontEndUI(): Moho's UI_StartFrontEnd (the splash screen
 /// leaves through it): uimain.lua's StartFrontEndUI shows the main menu.
 static int l_EngineStartFrontEndUI(lua_State* L) {
+    if (lua_gettop(L) != 0) {
+        return arg_count_error(L,
+                               "EngineStartFrontEndUI() - kill current UI and start main menu "
+                               "from top",
+                               0, lua_gettop(L));
+    }
     start_ui_main_entry(L, osc::UIState::FrontEnd, "import('/lua/ui/uimain.lua').StartFrontEndUI()",
                         "'/lua/ui/uimain.lua:StartFrontEndUI'");
     return 0;
@@ -2307,9 +2319,10 @@ static std::vector<sim::Entity*> focus_army_units(lua_State* L, Pred pred) {
     if (lua_isnumber(L, -1)) focus = static_cast<int>(lua_tonumber(L, -1));
     lua_pop(L, 1);
     if (focus < 0) return out;
-    sim->entity_registry().for_each_unit([&](sim::Entity& e) {
-        if (!e.is_unit() || e.destroyed() || e.army() != focus) return;
-        if (pred(static_cast<sim::Unit&>(e))) out.push_back(&e);
+    sim->entity_registry().for_each_army_unit(focus, [&](sim::Unit& u) {
+        if (!u.destroyed() && pred(u)) {
+            out.push_back(&u);
+        }
     });
     std::sort(out.begin(), out.end(), [](const sim::Entity* a, const sim::Entity* b) {
         return a->entity_id() < b->entity_id();
@@ -2334,7 +2347,8 @@ void notify_focus_army_damage(lua_State* uiL, sim::SimState& sim) {
     // Per sim, told apart by generation: a new SimState can reuse the old
     // one's address, and its entity ids restart.
     static u32 last_generation = 0;
-    static std::unordered_map<sim::EntityId, f32> last_health;
+    static std::vector<std::pair<u64, f32>> last_health;
+    static std::vector<std::pair<u64, f32>> health;
     if (last_generation != sim::SimState::sim_generation()) {
         last_generation = sim::SimState::sim_generation();
         last_health.clear();
@@ -2345,15 +2359,25 @@ void notify_focus_army_damage(lua_State* uiL, sim::SimState& sim) {
     lua_pop(uiL, 1);
 
     std::vector<sim::Entity*> damaged;
-    std::unordered_map<sim::EntityId, f32> health;
-    sim.entity_registry().for_each_unit([&](const sim::Entity& e) {
-        if (focus < 0 || !e.is_unit() || e.destroyed() || e.army() != focus) return;
-        health.emplace(e.entity_id(), e.health());
-        auto it = last_health.find(e.entity_id());
-        if (it != last_health.end() && e.health() < it->second)
-            damaged.push_back(const_cast<sim::Entity*>(&e));
-    });
-    last_health = std::move(health);
+    health.clear();
+    if (focus >= 0) {
+        size_t old = 0;
+        sim.entity_registry().for_each_army_unit(focus, [&](sim::Unit& u) {
+            if (u.destroyed()) {
+                return;
+            }
+            const u64 seq = u.registry_seq();
+            health.emplace_back(seq, u.health());
+            while (old < last_health.size() && last_health[old].first < seq) {
+                ++old;
+            }
+            if (old < last_health.size() && last_health[old].first == seq &&
+                u.health() < last_health[old].second) {
+                damaged.push_back(&u);
+            }
+        });
+    }
+    last_health.swap(health);
     std::sort(damaged.begin(), damaged.end(), [](const sim::Entity* a, const sim::Entity* b) {
         return a->entity_id() < b->entity_id();
     });
@@ -2384,36 +2408,46 @@ static std::vector<sim::Entity*> idle_focus_army_units(lua_State* L, Pred pred) 
 /// observer has none): retail's gamemain and avatars.lua test for nil, as for
 /// GetIdleEngineers.
 static int l_GetArmyAvatars(lua_State* L) {
-    push_ui_unit_array(
-        L, focus_army_units(L, [](const sim::Unit& u) { return u.has_category("COMMAND"); }), true);
+    push_ui_unit_array(L,
+                       focus_army_units(L,
+                                        [](const sim::Unit& u) {
+                                            static const sim::CategoryName kCommand{"COMMAND"};
+                                            return u.has_category(kCommand);
+                                        }),
+                       true);
     return 1;
 }
 
 /// GetIdleEngineers() -> the focus army's idle engineers, as Moho's UserUnit
 /// counts them, or nil if there are none.
 static int l_GetIdleEngineers(lua_State* L) {
-    push_ui_unit_array(L,
-                       idle_focus_army_units(L,
-                                             [](const sim::Unit& u) {
-                                                 return u.has_category("ENGINEER") &&
-                                                        !u.has_category("COMMAND") &&
-                                                        !u.has_category("SCOUT") &&
-                                                        !u.has_category("UNTARGETABLE");
-                                             }),
-                       true);
+    push_ui_unit_array(
+        L,
+        idle_focus_army_units(L,
+                              [](const sim::Unit& u) {
+                                  static const sim::CategoryName kEngineer{"ENGINEER"};
+                                  static const sim::CategoryName kCommand{"COMMAND"};
+                                  static const sim::CategoryName kScout{"SCOUT"};
+                                  static const sim::CategoryName kUntargetable{"UNTARGETABLE"};
+                                  return u.has_category(kEngineer) && !u.has_category(kCommand) &&
+                                         !u.has_category(kScout) && !u.has_category(kUntargetable);
+                              }),
+        true);
     return 1;
 }
 
 /// GetIdleFactories() -> the focus army's idle factories, as Moho's UserUnit
 /// counts them, or nil.
 static int l_GetIdleFactories(lua_State* L) {
-    push_ui_unit_array(L,
-                       idle_focus_army_units(L,
-                                             [](const sim::Unit& u) {
-                                                 return u.has_category("FACTORY") &&
-                                                        u.has_category("STRUCTURE");
-                                             }),
-                       true);
+    push_ui_unit_array(
+        L,
+        idle_focus_army_units(L,
+                              [](const sim::Unit& u) {
+                                  static const sim::CategoryName kFactory{"FACTORY"};
+                                  static const sim::CategoryName kStructure{"STRUCTURE"};
+                                  return u.has_category(kFactory) && u.has_category(kStructure);
+                              }),
+        true);
     return 1;
 }
 
@@ -2852,7 +2886,6 @@ static int l_SetFocusArmy(lua_State* L) {
 // ====================================================================
 
 /// GetUnitCommandData(units) → availableOrders, availableToggles, buildableCategories
-/// Returns three tables based on the intersection of command caps across all units.
 /// A unit blueprint's Economy.BuildableCategory strings ("BUILTBYCOMMANDER
 /// UEF", ...), read from the blueprint store.
 static std::vector<std::string> buildable_category_strings(lua_State* L,
@@ -2970,39 +3003,8 @@ static int l_GetUnitCommandData(lua_State* L) {
 
     if (!sim || !lua_istable(L, 1)) return 3;
 
-    static const char* all_caps[] = {"RULEUCC_Move",
-                                     "RULEUCC_Attack",
-                                     "RULEUCC_Guard",
-                                     "RULEUCC_Patrol",
-                                     "RULEUCC_Stop",
-                                     "RULEUCC_RetaliateToggle",
-                                     "RULEUCC_Repair",
-                                     "RULEUCC_Capture",
-                                     "RULEUCC_Reclaim",
-                                     "RULEUCC_Overcharge",
-                                     "RULEUCC_Transport",
-                                     "RULEUCC_Ferry",
-                                     "RULEUCC_Sacrifice",
-                                     "RULEUCC_Nuke",
-                                     "RULEUCC_Tactical",
-                                     "RULEUCC_Teleport",
-                                     "RULEUCC_Dive",
-                                     "RULEUCC_Pause",
-                                     "RULEUCC_Dock",
-                                     "RULEUCC_SiloBuildNuke",
-                                     "RULEUCC_SiloBuildTactical",
-                                     "RULEUCC_Script",
-                                     nullptr};
-    // General.ToggleCaps: orders.lua's script buttons
-    static const char* unit_toggles[] = {"RULEUTC_ShieldToggle",     "RULEUTC_WeaponToggle",
-                                         "RULEUTC_JammingToggle",    "RULEUTC_IntelToggle",
-                                         "RULEUTC_ProductionToggle", "RULEUTC_StealthToggle",
-                                         "RULEUTC_GenericToggle",    "RULEUTC_SpecialToggle",
-                                         "RULEUTC_CloakToggle",      nullptr};
-    std::unordered_set<std::string> common_toggles;
-
-    bool first_unit = true;
-    std::unordered_set<std::string> common_caps;
+    u32 orders = 0;
+    u32 toggles = 0;
     std::vector<UnitBuildable> buildable;
     std::map<i32, sim::CategoryExpr> army_restrictions;
 
@@ -3034,31 +3036,12 @@ static int l_GetUnitCommandData(lua_State* L) {
             {buildable_category_strings(L, upgrade ? upgrade->blueprint_id : unit->blueprint_id()),
              std::move(restriction)});
 
-        if (first_unit) {
-            for (const char** cap = all_caps; *cap; ++cap) {
-                if (unit->has_command_cap(*cap)) {
-                    common_caps.insert(*cap);
-                }
+        for (size_t cap = 0; cap < sim::kCommandCapCount; ++cap) {
+            if (unit->has_command_cap(static_cast<sim::CommandCap>(cap))) {
+                orders |= u32{1} << cap;
             }
-            for (const char** cap = unit_toggles; *cap; ++cap) {
-                if (unit->has_toggle_cap(*cap)) {
-                    common_toggles.insert(*cap);
-                }
-            }
-            first_unit = false;
-        } else {
-            // Intersect: remove caps the current unit doesn't have
-            auto it = common_caps.begin();
-            while (it != common_caps.end()) {
-                if (!unit->has_command_cap(*it)) {
-                    it = common_caps.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-            std::erase_if(common_toggles,
-                          [&](const std::string& cap) { return !unit->has_toggle_cap(cap); });
         }
+        toggles |= unit->toggle_cap_bits();
         lua_pop(L, 1); // unit table
     }
 
@@ -3067,27 +3050,21 @@ static int l_GetUnitCommandData(lua_State* L) {
     int orders_tbl   = lua_gettop(L) - 2;
     int toggles_tbl  = lua_gettop(L) - 1;
 
-    // Fill orders table
+    // Moho's cfunc_GetUnitCommandDataL: the caps of any unit selected, in their bits' order, the
+    // orders stopping short of RULEUCC_Script
     int oidx = 1;
-    for (const auto& cap : common_caps) {
-        lua_pushstring(L, cap.c_str());
-        lua_rawseti(L, orders_tbl, oidx++);
-    }
-
-    // Toggle caps: these become toggle buttons in the UI
-    static const char* toggle_caps[] = {
-        "RULEUCC_Pause", "RULEUCC_RetaliateToggle", "RULEUCC_Dive", nullptr
-    };
-    int tidx = 1;
-    for (const char** tc = toggle_caps; *tc; ++tc) {
-        if (common_caps.count(*tc)) {
-            lua_pushstring(L, *tc);
-            lua_rawseti(L, toggles_tbl, tidx++);
+    for (size_t cap = 0; cap < static_cast<size_t>(sim::CommandCap::Script); ++cap) {
+        if ((orders & (u32{1} << cap)) != 0) {
+            const std::string_view name = sim::kCommandCapNames[cap];
+            lua_pushlstring(L, name.data(), name.size());
+            lua_rawseti(L, orders_tbl, oidx++);
         }
     }
-    for (const char** tc = unit_toggles; *tc; ++tc) {
-        if (common_toggles.count(*tc)) {
-            lua_pushstring(L, *tc);
+    int tidx = 1;
+    for (size_t cap = 0; cap < sim::kToggleCapCount; ++cap) {
+        if ((toggles & (u32{1} << cap)) != 0) {
+            const std::string_view name = sim::kToggleCapNames[cap];
+            lua_pushlstring(L, name.data(), name.size());
             lua_rawseti(L, toggles_tbl, tidx++);
         }
     }
@@ -4537,10 +4514,13 @@ static int l_PlaySound(lua_State* L) {
 /// asks the cue's XACT state for XACT_CUESTATE_PREPARING (0x2), and answers
 /// true for nil or a handle without a cue (faf-re cfunc_SoundIsPreparedL,
 /// SoundHandleCueIsPrepared). The engine reads a cue's waves as it prepares
-/// it, so no cue is ever preparing: true, after Moho's count check.
+/// it, so no cue is ever preparing: true. The engine's handles are numbers.
 static int l_SoundIsPrepared(lua_State* L) {
     if (lua_gettop(L) != 1) {
         return arg_count_error(L, "bool = SoundIsPrepared(handle)", 1, lua_gettop(L));
+    }
+    if (!lua_isnil(L, 1) && lua_type(L, 1) != LUA_TNUMBER) {
+        return game_object_error(L, 1);
     }
     lua_pushboolean(L, 1);
     return 1;
@@ -4590,6 +4570,21 @@ static int l_PlayVoice(lua_State* L) {
     return 1;
 }
 
+/// The error of Moho's func_GetCObj_CSndParams for what isn't a sound.
+static int sound_params_error(lua_State* L, int idx) {
+    int type = lua_type(L, idx);
+    if (type == LUA_TTABLE) {
+        lua_pushstring(L, "_c_object");
+        lua_rawget(L, idx);
+        type = lua_type(L, -1);
+        lua_pop(L, 1);
+    }
+    if (type == LUA_TUSERDATA || type == LUA_TLIGHTUSERDATA) {
+        return luaL_error(L, "type error: can't convert CScriptObject* to CSndParams*");
+    }
+    return luaL_error(L, "attempt to get as UserData a %s value", lua_typename(L, type));
+}
+
 /// PlayTutorialVO(sound) -> handle, or nil: a tutorial's voice cue. Moho's
 /// plays it on its ambient engine, neither prepared first nor ducking
 /// (faf-re cfunc_PlayTutorialVOL); the engine has one engine for all.
@@ -4597,9 +4592,12 @@ static int l_PlayTutorialVO(lua_State* L) {
     if (lua_gettop(L) != 1) {
         return arg_count_error(L, "PlayTutorialVO(params)", 1, lua_gettop(L));
     }
-    auto* mgr = get_sound_mgr(L);
     std::string bank, cue;
-    if (!mgr || !sound_arg(L, 1, bank, cue)) {
+    if (!extract_sound_table(L, 1, bank, cue)) {
+        return sound_params_error(L, 1);
+    }
+    auto* mgr = get_sound_mgr(L);
+    if (!mgr) {
         lua_pushnil(L);
         return 1;
     }

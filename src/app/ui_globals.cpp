@@ -207,7 +207,7 @@ static int l_GetEconomyTotals(lua_State* L) {
                            econ.energy.requested * kPerTick);
     push_resource_subtable("maxStorage", econ.mass.max_storage, econ.energy.max_storage);
     push_resource_subtable("stored", econ.mass.stored, econ.energy.stored);
-    push_resource_subtable("reclaimed", 0.0, 0.0); // TODO: track cumulative reclaim
+    push_resource_subtable("reclaimed", econ.mass.reclaimed, econ.energy.reclaimed);
 
     return 1;
 }

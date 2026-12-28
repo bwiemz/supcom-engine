@@ -288,7 +288,13 @@ void run_formation_script(lua_State* L, const std::vector<const FormationMember*
     const f32 inverse_slots = 1.0f / static_cast<f32>(slots.size());
     const f32 centre_x = sum_x * inverse_slots;
     const f32 centre_z = sum_z * inverse_slots;
-    const f32 extent = std::max(std::max(2.0f, high_x - low_x), std::max(2.0f, high_z - low_z));
+    FormationGroup group;
+    group.air = units.front()->air;
+    group.x = mean_x;
+    group.z = mean_z;
+    group.extent_x = std::max(2.0f, high_x - low_x);
+    group.extent_z = std::max(2.0f, high_z - low_z);
+    const f32 extent = std::max(group.extent_x, group.extent_z);
     const f32 ahead_x = slots.front().script_x;
     const f32 ahead_z = extent + slots.front().script_z;
     for (Slot& slot : slots) {
@@ -601,7 +607,9 @@ void run_formation_script(lua_State* L, const std::vector<const FormationMember*
         taken[best] = true;
         remove_unit(best);
         out.slots.push_back({units[best]->id, slot.x, slot.z});
+        group.units.push_back(units[best]->id);
     }
+    out.groups.push_back(std::move(group));
     for (size_t i = 0; i < num_units; ++i) {
         if (!taken[i]) {
             out.left_over.push_back(units[i]->id);

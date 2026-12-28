@@ -746,14 +746,16 @@ static u8 layer_bit(const char* name) {
 static int l_CreateUnit(lua_State* L) {
     sim::Quaternion orientation;
     if (lua_isnumber(L, 6) && lua_isnumber(L, 7) && lua_isnumber(L, 8) && lua_isnumber(L, 9)) {
-        orientation = {static_cast<f32>(lua_tonumber(L, 6)), static_cast<f32>(lua_tonumber(L, 7)),
-                       static_cast<f32>(lua_tonumber(L, 8)), static_cast<f32>(lua_tonumber(L, 9))};
-        const f32 len = std::sqrt(orientation.x * orientation.x + orientation.y * orientation.y +
-                                  orientation.z * orientation.z + orientation.w * orientation.w);
-        if (len > 1e-6f)
-            orientation = {orientation.x / len, orientation.y / len, orientation.z / len,
-                           orientation.w / len};
-        else orientation = {};
+        const sim::Quaternion given{
+            static_cast<f32>(lua_tonumber(L, 6)), static_cast<f32>(lua_tonumber(L, 7)),
+            static_cast<f32>(lua_tonumber(L, 8)), static_cast<f32>(lua_tonumber(L, 9))};
+        const auto bits = [](f32 v) { return std::bit_cast<u32>(v); };
+        if ((bits(given.x) | bits(given.y) | bits(given.z) | bits(given.w)) == 0) {
+            spdlog::warn("Passed in an invalid quaternion when creating unit {}",
+                         luaL_checkstring(L, 1));
+        } else {
+            orientation = given;
+        }
     }
     const u8 layer = lua_isstring(L, 10) ? layer_bit(lua_tostring(L, 10)) : 0;
     return create_complete_unit(L, orientation, unit_army, "CreateUnit", CapGate::Tell, layer);
@@ -1050,8 +1052,10 @@ static int l_CreateUnit2(lua_State* L) {
     // layer at 3 (ignored for now)
     f32 x = static_cast<f32>(lua_tonumber(L, 4));
     f32 z = static_cast<f32>(lua_tonumber(L, 5));
+    const f32 half = static_cast<f32>(lua_tonumber(L, 6)) * 0.017453292f * 0.5f;
+    const f32 s = osc::dmath::sin(half);
 
-    // Rewrite stack for l_CreateUnit: bp, army, x, y, z -- y where the unit
+    // Rewrite stack for l_CreateUnit: bp, army, x, y, z and its turn about Y -- y where the unit
     // stands at (x, z), as for a structure built there
     const f32 y = sim::structure_elevation(*sim, sim::structure_rules(L, *sim, bp_id_str), x, z);
     lua_settop(L, 0);
@@ -1060,6 +1064,10 @@ static int l_CreateUnit2(lua_State* L) {
     lua_pushnumber(L, x);
     lua_pushnumber(L, y);
     lua_pushnumber(L, z);
+    lua_pushnumber(L, s * 0.0f);
+    lua_pushnumber(L, s);
+    lua_pushnumber(L, s * 0.0f);
+    lua_pushnumber(L, osc::dmath::cos(half));
     return l_CreateUnit(L);
 }
 
@@ -1842,13 +1850,7 @@ struct Blast {
 struct Cover {
     sim::EntityId id{};
     f32 absorbed = 0;
-    sim::CollisionShape shape;
-    sim::Vector3 position;
-    sim::Quaternion orientation;
 };
-
-/// A blast on a shield's surface counts as outside it (shots stop there).
-constexpr f32 kShieldSurface = 0.01f;
 
 } // namespace
 
@@ -1891,6 +1893,20 @@ static bool box_meets_cube(const sim::Entity& e, const sim::Vector3& c, f32 half
            !(lo.y > c.y + half) && !(c.z - half > hi.z) && !(lo.z > c.z + half);
 }
 
+/// Moho's SIM_DoDamage: a blast starts inside a sphere shield at least 0.1 under its surface,
+/// inside a box one never.
+static bool blast_inside_shield(const sim::Entity& shield, const sim::Vector3& at) {
+    const sim::CollisionShape& s = shield.collision_shape();
+    if (s.type != sim::CollisionShapeType::SPHERE) {
+        return false;
+    }
+    const sim::Vector3 c = sim::collision_centre(shield);
+    const f32 dx = at.x - c.x;
+    const f32 dy = at.y - c.y;
+    const f32 dz = at.z - c.z;
+    return s.sx - 0.1f >= std::sqrt((dx * dx + dy * dy) + dz * dz);
+}
+
 static bool no_splash(const sim::Entity& e) {
     static const sim::CategoryName kNoSplash{"NOSPLASHDAMAGE"};
     static const std::string kNoSplashStr{"NOSPLASHDAMAGE"};
@@ -1909,12 +1925,14 @@ namespace {
 /// weapons that recursively call DamageArea).
 struct BlastScratch {
     std::vector<sim::EntityId> near;
+    std::vector<std::pair<sim::EntityId, sim::Entity*>> shields;
     std::vector<Cover> covers;
     std::vector<sim::EntityId> candidates;
-    std::vector<std::pair<sim::EntityId, f32>> hits;
+    std::vector<sim::EntityId> hits;
 
     void clear() {
         near.clear();
+        shields.clear();
         covers.clear();
         candidates.clear();
         hits.clear();
@@ -1980,24 +1998,29 @@ private:
 /// friendly fire) neither takes it nor shields anyone from it, so it gives
 /// no protection for free.
 static void find_covers(lua_State* L, sim::SimState& sim, const Blast& blast,
-                        const BlastSparing& spared, std::vector<Cover>& covers) {
-    for (const sim::Entity* e : sim.shield_entities()) {
-        if (!e || e->destroyed() || e->collision_shape().type == sim::CollisionShapeType::NONE ||
+                        const BlastSparing& spared, BlastScratch& scratch) {
+    auto& covers = scratch.covers;
+    const f32 radius = std::max(blast.inner, blast.outer);
+    sim.shields().near(blast.at.x, blast.at.z, radius, scratch.shields);
+    for (const auto& [shield_id, e] : scratch.shields) {
+        if (e->destroyed() || e->collision_shape().type == sim::CollisionShapeType::NONE ||
             e->lua_table_ref() < 0 || spared(*e)) {
             continue;
         }
-        const f32 reach =
-            std::max(sim::EntityRegistry::COLLIDER_REACH, e->shape_reach()) + blast.outer;
+        const f32 reach = std::max(sim::EntityRegistry::COLLIDER_REACH, e->shape_reach()) + radius;
         const sim::Vector3& sp = e->position();
         if (sp.x < blast.at.x - reach || sp.x > blast.at.x + reach || sp.z < blast.at.z - reach ||
             sp.z > blast.at.z + reach) {
             continue;
         }
-        const f32 d =
-            sim::shape_distance(e->collision_shape(), e->position(), e->orientation(), blast.at);
-        if (d < -kShieldSurface || d > blast.outer) continue; // inside it, or out of reach
-        covers.push_back(
-            {e->entity_id(), 0, e->collision_shape(), e->position(), e->orientation()});
+        if (blast_inside_shield(*e, blast.at)) {
+            continue;
+        }
+        if (!sim::collides_sphere(*e, blast.at, blast.ring ? blast.inner : blast.outer) &&
+            !(blast.ring && sim::collides_sphere(*e, blast.at, blast.outer))) {
+            continue;
+        }
+        covers.push_back({e->entity_id(), 0});
     }
     for (auto& c : covers) {
         if (const sim::Entity* e = sim.entity_registry().find(c.id)) {
@@ -2007,31 +2030,22 @@ static void find_covers(lua_State* L, sim::SimState& sim, const Blast& blast,
     std::erase_if(covers, [](const Cover& c) { return c.absorbed <= 0; });
 }
 
-static bool shelters(const Cover& cover, const sim::Entity& e) {
-    return sim::shape_distance(cover.shape, cover.position, cover.orientation, e.position()) < 0;
+static bool shelters(const sim::EntityRegistry& registry, const Cover& cover,
+                     const sim::Entity& e) {
+    const sim::Entity* shield = registry.find(cover.id);
+    return shield && sim::point_in_shape(*shield, e.position());
 }
 
-/// Whether a blast reaches `e`: what its radius touches, by its shape, not its position (its
-/// feet), or a beam ending on a Galactic Colossus's hull, or a shell on a tall structure's roof,
-/// would miss them. Moho's COGrid::ForAllEntitiesIterator, which DamageArea gathers with: past a
-/// radius of 3, whatever's box meets the cube of 0.707 the radius round the centre is reached
-/// untested.
+/// Whether a blast reaches `e`'s collision shape. Moho's COGrid::ForAllEntitiesIterator, which
+/// DamageArea gathers with: past a radius of 3, whatever's box meets the cube of 0.707 the radius
+/// round the centre is reached untested. A ring's GatherEntitiesInDamageRing has no cube.
 static bool blast_reaches(const Blast& blast, const sim::Entity& e) {
-    if (!blast.ring && blast.outer > 3.0f &&
-        box_meets_cube(e, blast.at, blast.outer * 0.70700002f)) {
-        return true;
+    if (blast.ring) {
+        return !sim::collides_sphere(e, blast.at, blast.inner) &&
+               sim::collides_sphere(e, blast.at, blast.outer);
     }
-    f32 d = 0;
-    if (e.collision_shape().type != sim::CollisionShapeType::NONE) {
-        d = std::max(0.0f, sim::shape_distance(e.collision_shape(), e.position(), e.orientation(),
-                                               blast.at));
-    } else {
-        const f32 dx = e.position().x - blast.at.x;
-        const f32 dy = e.position().y - blast.at.y;
-        const f32 dz = e.position().z - blast.at.z;
-        d = std::sqrt(dx * dx + dy * dy + dz * dz);
-    }
-    return d <= blast.outer && d >= blast.inner;
+    return (blast.outer > 3.0f && box_meets_cube(e, blast.at, blast.outer * 0.70700002f)) ||
+           sim::collides_sphere(e, blast.at, blast.outer);
 }
 
 /// Whatever may be in a blast's reach, in the order of Moho's GatherUnmarkedEntities.
@@ -2062,8 +2076,8 @@ static void for_each_near_blast(sim::EntityRegistry& registry, const Blast& blas
 
 /// Moho's DamageArea and DamageRing, as FAF's Lua copy of it
 /// (/lua/sim/DamageArea.lua) and retail's shields describe it:
-/// - It reaches what its radius touches by collision shape, all taking the
-///   full amount.
+/// - It reaches the collision shapes that reach into its radius, all taking
+///   the full amount.
 /// - Allies are spared unless damageFriendly, and the instigator (a shot's
 ///   launcher) unless damageSelf; NOSPLASHDAMAGE ones always.
 /// - A shield the blast meets from outside, if it absorbs anything, takes what
@@ -2078,20 +2092,12 @@ static void deal_blast(lua_State* L, sim::SimState& sim, const Blast& blast) {
     BlastScratchGuard scratch_guard;
     auto& covers = scratch_guard.buf->covers;
     auto& hits = scratch_guard.buf->hits;
-    find_covers(L, sim, blast, spared, covers);
+    find_covers(L, sim, blast, spared, *scratch_guard.buf);
 
-    // What stands in it, and what reaches each past the shields over it.
     for_each_near_blast(registry, blast, *scratch_guard.buf, [&](const sim::Entity& e) {
-        if (e.lua_table_ref() < 0 ||
-            (!e.is_unit() && !e.is_prop() &&
-             e.collision_shape().type == sim::CollisionShapeType::NONE) ||
-            no_splash(e) || spared(e) || !blast_reaches(blast, e)) {
-            return;
+        if (e.lua_table_ref() >= 0 && blast_reaches(blast, e)) {
+            hits.push_back(e.entity_id());
         }
-        f32 amount = blast.amount;
-        for (const auto& c : covers)
-            if (shelters(c, e)) amount -= c.absorbed;
-        if (amount > 0) hits.emplace_back(e.entity_id(), amount);
     });
 
     // Moho's SIM_DoDamageArea and func_DoDamageRing: each hit's vector runs from the centre to it.
@@ -2102,9 +2108,18 @@ static void deal_blast(lua_State* L, sim::SimState& sim, const Blast& blast) {
     const char* dtype = (blast.type_idx > 0 && lua_type(L, blast.type_idx) == LUA_TSTRING)
                             ? lua_tostring(L, blast.type_idx)
                             : "Normal";
-    for (const auto& [id, amount] : hits) {
+    for (const sim::EntityId id : hits) {
         const sim::Entity* e = registry.find(id);
-        if (!e || e->lua_table_ref() < 0) {
+        if (!e || e->lua_table_ref() < 0 || no_splash(*e) || spared(*e)) {
+            continue;
+        }
+        f32 amount = blast.amount;
+        for (const auto& c : covers) {
+            if (shelters(registry, c, *e)) {
+                amount -= c.absorbed;
+            }
+        }
+        if (amount <= 0) {
             continue;
         }
         const sim::Vector3 v = from_centre(*e);
@@ -2132,15 +2147,15 @@ static void throw_units(lua_State* L, sim::SimState& sim, const Blast& blast,
     BlastScratchGuard scratch_guard;
     auto& covers = scratch_guard.buf->covers;
     auto& hits = scratch_guard.buf->hits;
-    find_covers(L, sim, blast, spared, covers);
+    find_covers(L, sim, blast, spared, *scratch_guard.buf);
     for_each_near_blast(registry, blast, *scratch_guard.buf, [&](const sim::Entity& e) {
         if (!e.is_unit() || !static_cast<const sim::Unit&>(e).has_motion() || spared.ally(e) ||
             !blast_reaches(blast, e)) {
             return;
         }
-        hits.emplace_back(e.entity_id(), 0.0f);
+        hits.push_back(e.entity_id());
     });
-    for (const auto& [id, none] : hits) {
+    for (const sim::EntityId id : hits) {
         sim::Entity* e = registry.find(id);
         if (!e || e->destroyed()) {
             continue;
@@ -2148,7 +2163,7 @@ static void throw_units(lua_State* L, sim::SimState& sim, const Blast& blast,
         auto& unit = static_cast<sim::Unit&>(*e);
         if (unit.is_dying() || !category.matches(unit.category_bits()) ||
             std::any_of(covers.begin(), covers.end(),
-                        [&](const Cover& c) { return shelters(c, unit); })) {
+                        [&](const Cover& c) { return shelters(registry, c, unit); })) {
             continue;
         }
         // Away from the place, and up the nearer it is.
@@ -3669,6 +3684,7 @@ static int l_WaitFor(lua_State* L) {
 
     // If already done, return immediately (no yield)
     if (waitable->is_done()) return 0;
+    sim::ThreadManager::hold_wait_object(L, 1);
 
     // Yield with the waitable pointer as a lightuserdata sentinel.
     // ThreadManager::resume_all() recognizes this and sets wait_until_tick
@@ -3724,7 +3740,14 @@ static int l_RemoveEconomyEvent(lua_State* L) {
     auto* waitable = static_cast<sim::Waitable*>(osc_rawget_cobject(L, handle_idx));
     if (waitable) {
         auto* evt = dynamic_cast<sim::EconomyEvent*>(waitable);
-        if (evt) evt->cancel();
+        if (evt) {
+            evt->cancel();
+            auto* sim = get_sim(L);
+            auto* unit = sim ? sim->entity_registry().find(evt->unit_id()) : nullptr;
+            if (unit && unit->is_unit()) {
+                static_cast<sim::Unit*>(unit)->set_maintenance_cost({});
+            }
+        }
     }
     return 0;
 }
@@ -4200,7 +4223,7 @@ static int l_EulerToQuaternion(lua_State* L) {
 static int l_OrientFromDir(lua_State* L) {
     sim::Vector3 dir;
     if (lua_istable(L, 1)) read_vec3(L, 1, dir.x, dir.y, dir.z);
-    const sim::Quaternion q = sim::coords_orient(dir);
+    const sim::Quaternion q = sim::coords_orient_moho(dir);
     push_quaternion(L, q.x, q.y, q.z, q.w);
     return 1;
 }
@@ -4698,7 +4721,7 @@ static int l_SetAllianceOneWay(lua_State* L) {
     const i32 a1 = resolve_army(L, 1, sim);
     const i32 a2 = resolve_army(L, 2, sim);
     const sim::Alliance alliance = parse_alliance(luaL_checkstring(L, 3));
-    if (auto* brain = sim->get_army(a1)) brain->set_alliance(a2, alliance);
+    sim->set_alliance_one_way(a1, a2, alliance);
     return 0;
 }
 
@@ -6304,6 +6327,7 @@ static int l_SplitProp(lua_State* L) {
         }
         const f32 unit = own->model_scale;
         child->set_scale(sized.x / unit, sized.y / unit, sized.z / unit);
+        sim->entity_registry().coords_to_tail(*child);
     }
     lua_pushstring(L, "Destroy");
     lua_gettable(L, 1);

@@ -40,6 +40,11 @@
 #include <charconv>
 
 static void osc_number2str (char *s, lua_Number n) {
+  /* a NaN's sign depends on the CPU that made it */
+  if (n != n) {
+    strcpy(s, "nan");
+    return;
+  }
   /* 32 bytes: "%.14g" of a double needs at most 22 */
   std::to_chars_result r = std::to_chars(s, s + 31, n, std::chars_format::general, 14);
   *r.ptr = '\0';

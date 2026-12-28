@@ -188,6 +188,7 @@ void Unit::throw_up(const Vector3& impulse, const map::Terrain* terrain, SimRand
     if (dying_ || is_being_built_ || !has_motion() || attached()) {
         return;
     }
+    run_waiting_manipulators();
     const BodyMass mass = body_mass();
     if (can_fly()) {
         if (mass.mass > 0.0f) {
@@ -287,7 +288,7 @@ void Unit::let_go(const Quaternion& holder, bool skip_ballistic, const map::Terr
 }
 
 void Unit::lose_holder(const map::Terrain* terrain, lua_State* L) {
-    transport_id_ = EntityId();
+    set_transport_id(EntityId());
     clear_parent();
     set_unit_state("Attached", false);
     let_go(orientation(), false, terrain, L);

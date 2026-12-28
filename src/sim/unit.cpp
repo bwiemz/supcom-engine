@@ -1006,6 +1006,7 @@ void Unit::fire_adjacency_callbacks(SimState& sim, lua_State* L) {
 
 void Unit::begin_dying() {
     if (dying_) return;
+    run_waiting_manipulators();
     dying_ = true;
     needs_kill_cleanup_ = true;
     ++owner_weapon_epoch_;
@@ -1243,7 +1244,15 @@ bool Unit::step_course(f64 dt, SimContext& ctx) {
 }
 
 void Unit::tick_weapons(SimContext& ctx) {
-    if (destroyed() || !in_registry() || dying_ || is_being_built() || transport_id_) {
+    if (destroyed() || !in_registry() || dying_) {
+        return;
+    }
+    if (is_being_built() || transport_id_) {
+        for (auto& weapon : weapons_) {
+            if (!weapon->manual_fire) {
+                weapon->pass_look();
+            }
+        }
         return;
     }
     auto& registry = ctx.registry;
@@ -1696,6 +1705,7 @@ bool Unit::needs_coord_advance() const {
 }
 
 void Unit::advance_coords() {
+    run_waiting_manipulators();
     Entity::advance_coords();
     // Moho's Unit::GetVelocity: off the air layer, a unit with a motor gives its motor's velocity.
     const Vector3& p = position();
@@ -1769,10 +1779,17 @@ void Unit::set_consumption_active(bool on, ArmyBrain* army) {
     if (!economy_ && !on) return;
     auto& ec = economy();
     ec.consumption_active = on;
+    ec.write_consumption_cost(on);
     const EconValue& held = ec.consumption_request.granted;
     if (!on && army && (held.mass > 0.0f || held.energy > 0.0f)) {
         constexpr f64 dt = SimState::SECONDS_PER_TICK;
         army->bank(held.mass / dt, held.energy / dt);
+    }
+}
+
+void Unit::set_maintenance_cost(EconValue per_tick) {
+    if (has_economy() || per_tick.mass != 0.0f || per_tick.energy != 0.0f) {
+        economy().maintenance_cost = per_tick;
     }
 }
 
@@ -1867,6 +1884,11 @@ void Unit::run_deferred_pure_manipulators(f32 dt) {
     if (!can_defer_pose_ || aims_in_pose()) {
         update_pose();
     }
+}
+
+void Unit::run_waiting_manipulators() const {
+    const_cast<Unit*>(this)->run_deferred_pure_manipulators(
+        static_cast<f32>(SimState::SECONDS_PER_TICK));
 }
 
 void Unit::note_arms() {
@@ -3163,6 +3185,9 @@ void Unit::reclaim_from_health(Entity& target) {
 
 f32 Unit::reclaim_step(Entity& target, f32 amount) {
     if (!target.is_unit()) {
+        if (amount != 0.0f && target.is_prop() && target.registry()) {
+            target.registry()->coords_to_tail(target);
+        }
         target.set_fraction_complete(std::max(0.0f, target.fraction_complete() - amount));
         return target.fraction_complete();
     }
@@ -4384,6 +4409,7 @@ i32 Unit::transport_attach_bone() const {
 }
 
 void Unit::warp(const map::Terrain* terrain, const Vector3& at, lua_State* L) {
+    run_waiting_manipulators();
     Vector3 p = at;
     if (terrain) {
         const char* layer = starting_layer(footprint().caps, has_category("EXPERIMENTAL"), *terrain,
@@ -4621,7 +4647,7 @@ void Unit::attach_to_transport(Unit* transport, EntityRegistry& registry,
         return;
     }
 
-    transport_id_ = transport->entity_id();
+    set_transport_id(transport->entity_id());
     transport->add_cargo(entity_id());
     set_unit_state("Attached", true);
     abort_move();
@@ -7193,6 +7219,7 @@ void Unit::lay_silo_segment(bool billed) {
     const std::optional<EconValue> paid =
         billed ? economy().silo_request.take() : std::optional<EconValue>{EconValue{}};
     if (paid) {
+        set_maintenance_cost(b.segment_cost);
         economy().spend(*paid, SimState::SECONDS_PER_TICK);
         if (!is_building() && !enhancing_) {
             work_progress_ = b.progress();
@@ -7242,6 +7269,7 @@ void Unit::set_silo_upkeep(EconValue per_tick) {
     auto& ec = economy();
     ec.silo_mass = static_cast<f64>(per_tick.mass) / SimState::SECONDS_PER_TICK;
     ec.silo_energy = static_cast<f64>(per_tick.energy) / SimState::SECONDS_PER_TICK;
+    ec.maintenance_cost = per_tick;
 }
 
 void Unit::abandon_silo_build() {

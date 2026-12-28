@@ -169,7 +169,9 @@ void SimState::on_entity_registered(Entity& entity) {
         note_path_blocker_entity(entity);
     } else if (entity.is_shield()) {
         note_proj_collider_changed(entity);
-        shield_entities_dirty_ = true;
+        if (!shields_dirty_ && !entity.destroyed()) {
+            shields_.add(entity);
+        }
     } else if (entity.is_prop()) {
         ++order_work_epoch_;
         ++prop_world_epoch_;
@@ -195,7 +197,9 @@ void SimState::on_entity_unlinking(Entity& entity) {
         note_path_blocker_entity(entity);
     } else if (entity.is_shield()) {
         note_proj_collider_removed(entity.entity_id());
-        shield_entities_dirty_ = true;
+        if (!shields_dirty_) {
+            shields_.remove(entity);
+        }
     } else if (entity.is_prop()) {
         ++order_work_epoch_;
         ++prop_world_epoch_;
@@ -221,7 +225,9 @@ void SimState::on_entity_destroyed_flag(Entity& entity) {
         note_path_blocker_entity(entity);
     } else if (entity.is_shield()) {
         note_proj_collider_removed(entity.entity_id());
-        shield_entities_dirty_ = true;
+        if (!shields_dirty_) {
+            shields_.remove(entity);
+        }
     } else if (entity.is_prop()) {
         ++order_work_epoch_;
         ++prop_world_epoch_;
@@ -261,6 +267,9 @@ void SimState::on_entity_shape_changed(Entity& entity) {
         if (path_speculator_.active()) path_speculator_.invalidate_blockers();
     } else if (!entity.is_prop()) {
         note_proj_collider_changed(entity);
+        if (entity.is_shield() && !shields_dirty_) {
+            shields_.update(entity);
+        }
     } else {
         ++order_work_epoch_;
         ++prop_world_epoch_;
@@ -280,6 +289,9 @@ void SimState::on_entity_coords_advanced(Entity& entity) {
         note_path_blocker_entity(entity);
     } else if (entity.is_shield()) {
         note_proj_collider_changed(entity);
+        if (!shields_dirty_) {
+            shields_.update(entity);
+        }
     } else if (entity.is_prop()) {
         ++order_work_epoch_;
         ++prop_world_epoch_;
@@ -313,22 +325,17 @@ u64 SimState::alliance_digest() const {
     return h;
 }
 
-const std::vector<Entity*>& SimState::shield_entities() const {
-    if (shield_entities_dirty_) {
-        shield_entities_.clear();
+const ShieldIndex& SimState::shields() const {
+    if (shields_dirty_) {
+        shields_.clear();
         entity_registry_.for_each_non_prop([this](Entity& e) {
             if (e.is_shield() && !e.destroyed()) {
-                shield_entities_.push_back(&e);
+                shields_.add(e);
             }
         });
-        if (shield_entities_.size() > 1) {
-            std::sort(
-                shield_entities_.begin(), shield_entities_.end(),
-                [](const Entity* a, const Entity* b) { return a->entity_id() < b->entity_id(); });
-        }
-        shield_entities_dirty_ = false;
+        shields_dirty_ = false;
     }
-    return shield_entities_;
+    return shields_;
 }
 
 void SimState::occupy_footprint(Unit& unit) {
@@ -1754,9 +1761,18 @@ ArmyBrain* SimState::get_army_by_name(const std::string& name) {
     return nullptr;
 }
 
+void SimState::set_alliance_one_way(i32 army, i32 other, Alliance alliance) {
+    ArmyBrain* brain = get_army(army);
+    if (!brain) {
+        return;
+    }
+    brain->set_alliance(other, alliance);
+    entity_registry_.coords_army_to_tail(army);
+}
+
 void SimState::set_alliance(i32 army1, i32 army2, Alliance alliance) {
-    if (auto* a1 = get_army(army1)) a1->set_alliance(army2, alliance);
-    if (auto* a2 = get_army(army2)) a2->set_alliance(army1, alliance);
+    set_alliance_one_way(army1, army2, alliance);
+    set_alliance_one_way(army2, army1, alliance);
     ++target_world_epoch_;
     ++proj_world_epoch_;
     ++terrain_epoch_;
@@ -2132,7 +2148,7 @@ void SimState::build_intel_grids() {
     ++terrain_epoch_;
     ++unit_step_world_epoch_;
     ++intel_world_epoch_;
-    shield_entities_dirty_ = true;
+    shields_dirty_ = true;
     units_by_army_dirty_ = true;
     raised_platforms_grid_dirty_ = true;
     sync_unit_recon_masks();
@@ -3227,8 +3243,10 @@ void SimState::terminate_command_source(u32 source) {
     if (paused_by_ == static_cast<i32>(source)) {
         paused_by_ = -1;
     }
+    const i32 played = army_of_source(source);
+    source_armies_.erase(source);
     if (!command_sources_known_) {
-        defeat_army(army_of_source(source));
+        defeat_army(played);
         return;
     }
     spdlog::info("Command source {} terminated tick {}", source, tick_count_);
@@ -3513,6 +3531,10 @@ void SimState::advance_tick() {
                 economy.reclaimed_energy = 0;
                 economy.spent_mass = 0;
                 economy.spent_energy = 0;
+                // Moho's CEconomyEvent::ProcessTick clears the cost the tick after it is done.
+                if (std::exchange(economy.event_cost_ends, false)) {
+                    economy.maintenance_cost = {};
+                }
             }
         }
     }
@@ -3711,6 +3733,7 @@ void SimState::end_beat(bool ticked) {
         playback_ = false;
     }
     game_over_ = game_ended_;
+    entity_registry_.coords_end_beat();
 }
 
 void SimState::tick_army_economy(size_t index) {
@@ -3853,6 +3876,7 @@ void SimState::step_economy_events_impl(Unit& unit) {
         if (!evt.active()) {
             continue;
         }
+        unit.set_maintenance_cost(evt.request().requested);
         // Like unit task requests, an event without an army works in full.
         if (get_army(unit.army())) {
             const std::optional<EconValue> taken = evt.request().take();
@@ -3862,6 +3886,9 @@ void SimState::step_economy_events_impl(Unit& unit) {
             unit.economy().spend(*taken, SECONDS_PER_TICK);
         }
         evt.step();
+        if (evt.is_done() && unit.has_economy()) {
+            unit.economy().event_cost_ends = true;
+        }
         if (evt.callback_ref() < 0 || unit.lua_table_ref() < 0) {
             continue;
         }
@@ -4144,13 +4171,13 @@ void SimState::tick_army_weapons(std::span<Unit* const> units, SimContext& ctx) 
         }
         Weapon::set_speculative_plan(&plan);
         units[idx]->tick_weapons(ctx);
+        Weapon::set_speculative_plan(nullptr);
         if (target_world_epoch_ == epoch_before) {
             if (target_world_epoch_ != snapshot_epoch) ++quiet_since_mutation;
         } else {
             quiet_since_mutation = 0;
         }
     }
-    Weapon::set_speculative_plan(nullptr);
 }
 
 void SimState::gather_near_enemies(std::span<Unit* const> units) {
@@ -4704,6 +4731,13 @@ void SimState::update_entities() {
             if (!ce || ce->walk() != Entity::Walk::Stepping || !ce->is_projectile()) continue;
             const auto* cp = static_cast<const Projectile*>(ce);
             if (!cp->can_speculate_step(tick_count_)) continue;
+            // The workers read its target's bones and must not run its waiting tick.
+            if (const Entity* target = cp->tracking && cp->target_entity_id
+                                           ? entity_registry_.find(cp->target_entity_id)
+                                           : nullptr;
+                target && target->is_unit()) {
+                static_cast<const Unit*>(target)->run_waiting_manipulators();
+            }
             proj_jobs.push_back({j, cp});
         }
         if (proj_jobs.size() < min_count) {
@@ -4741,9 +4775,8 @@ void SimState::update_entities() {
         });
     };
 
-    // W7-S2 Phase B: Deferred parallel disjoint pure manipulator batch (flushed before the first
-    // non-unit in `walk`, before `follow_parent` if a parent unit was deferred, and at end of
-    // walk).
+    // W7-S2 Phase B: Deferred parallel disjoint pure manipulator batch, flushed at the end of the
+    // walk; whatever reads or changes a waiting unit's tick before then runs it first.
     thread_local std::vector<Unit*> deferred_manip_units;
     deferred_manip_units.clear();
     const bool enable_deferred_manips = !force_serial_units_ && worker_pool().workers() > 0;
@@ -4850,13 +4883,6 @@ void SimState::update_entities() {
             if (!e->is_collision_beam()) {
                 follow_parent(*e, *parent);
             }
-        }
-        // Only projectiles and collision beams can run Lua callbacks or inspect arbitrary
-        // units' manipulators during step_entity; shields, props, and attached effects do not,
-        // so keeping deferred_manip_units alive across them lets Sim::entities_manips_par batch
-        // across all units in `walk`.
-        if ((e->is_projectile() || e->is_collision_beam()) && !deferred_manip_units.empty()) {
-            flush_deferred_manips();
         }
         if (profiling) {
             StepZone want = StepZone::Other;

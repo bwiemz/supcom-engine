@@ -17,8 +17,6 @@
 #include "sim/formation.hpp"
 #include "sim/lockstep_session.hpp"
 
-#include <algorithm>
-#include <cctype>
 #include <cstdlib>
 #include <string>
 
@@ -29,11 +27,7 @@ std::optional<int> App::run_window() {
     return window.run();
 }
 
-App::Window::Window(App& app)
-    : app(app), offscreen_capture(!parse_string_arg(argc, argv, "--screenshot", "").empty() ||
-                                  !parse_string_arg(argc, argv, "--golden", "").empty() ||
-                                  !opt.render_bench_report.empty() || opt.scripted_window ||
-                                  opt.fast_match_ticks > 0 || opt.play_for > 0) {
+App::Window::Window(App& app) : app(app), offscreen_capture(opt.offscreen) {
     // The sim's own thread (OE-134), unless asked not to; the runs that
     // test the game check no other thread touches the sim's Lua meanwhile
     if (opt.sim_thread) {
@@ -136,12 +130,9 @@ std::optional<int> App::Window::set_up() {
     // (OPTIONS_Apply, M217i). Captures and checks keep the engine's own.
     if (!offscreen_capture) apply_options(ui_lua_state.raw());
     // Moho's /nomusic: its audio engine starts with Music at 0.
-    if (std::any_of(opt.cmdline_args.begin(), opt.cmdline_args.end(), [](const std::string& a) {
-            return a.size() == 8 && std::equal(a.begin(), a.end(), "/nomusic", [](char x, char y) {
-                       return std::tolower(static_cast<unsigned char>(x)) == y;
-                   });
-        }))
+    if (opt.no_music) {
         sound.set_category_volume("Music", 0.0f);
+    }
 
     // Store scenario path for SessionGetScenarioInfo (M145c2)
     if (!opt.map_path.empty()) {

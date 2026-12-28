@@ -87,5 +87,9 @@ TEST_CASE("BenchRecorder captures slow-tick spikes with top profiler zones", "[b
     CHECK(doc["slow_ticks"][0]["ms"].get<double>() >= 75.0);
     REQUIRE(doc["slow_ticks"][0].contains("zones"));
     CHECK_FALSE(doc["slow_ticks"][0]["zones"].empty());
+    for (const char* key : {"path_speculated", "path_speculation_hits", "path_speculation_misses",
+                            "steer_prepass_hits", "steer_prepass_misses"}) {
+        CHECK(doc["game"].contains(key));
+    }
     std::filesystem::remove(path);
 }

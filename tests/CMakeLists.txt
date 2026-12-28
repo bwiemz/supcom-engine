@@ -43,6 +43,7 @@ add_executable(osc_tests
     test_primary_weapon_target.cpp
     test_retarget_on_miss.cpp
     test_weapon_target_events.cpp
+    test_acquire_clock.cpp
     test_projectile_bounce.cpp
     test_projectile_detonate.cpp
     test_weapon_candidates.cpp
@@ -91,6 +92,7 @@ add_executable(osc_tests
     test_entity_health.cpp
     test_entity_position.cpp
     test_entity_lifetime.cpp
+    test_manipulator_batch.cpp
     test_entity_ids.cpp
     test_fixed_step.cpp
     test_frame_times.cpp
@@ -98,7 +100,9 @@ add_executable(osc_tests
     test_ordered_iteration.cpp
     test_collision.cpp
     test_collision_cells.cpp
+    test_coord_list.cpp
     test_damage.cpp
+    test_shield_index.cpp
     test_coords_tilt.cpp
     test_flight.cpp
     test_formation.cpp
@@ -200,6 +204,7 @@ add_executable(osc_tests
     test_vision_circles.cpp
     test_world_shapes.cpp
     test_platoon_squads.cpp
+    test_brain_factories.cpp
     test_wave_stream.cpp
     test_emitter_params.cpp
     test_decal.cpp

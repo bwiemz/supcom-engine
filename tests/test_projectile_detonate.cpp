@@ -349,6 +349,69 @@ TEST_CASE("S4b speculative parallel ballistic projectiles match forced-serial bi
     CHECK(p_csums == s_csums);
 }
 
+TEST_CASE("Shots stepped on the pool or not stop at a unit destroyed before their turn in the "
+          "tick, and pass where it stood the tick after",
+          "[projectile][pool]") {
+    struct PoolRestore {
+        ~PoolRestore() { osc::WorkerPool::instance().set_enabled(true); }
+    } restore;
+    osc::WorkerPool::instance().set_enabled(true);
+
+    struct LuaGuard {
+        lua_State* L = lua_open();
+        ~LuaGuard() { lua_close(L); }
+    };
+
+    for (const bool force_serial : {true, false}) {
+        CAPTURE(force_serial);
+        LuaGuard g;
+        osc::sim::SimState sim(g.L, nullptr);
+        sim.set_force_serial_projectiles(force_serial);
+        osc::map::Heightmap hm(256, 256, 1.0f / 128.0f, std::vector<osc::u16>(257 * 257, 0));
+        sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
+        sim.build_pathfinding_grid();
+        sim.build_spatial_grid();
+        sim.add_army("ARMY_1", "ARMY_1");
+        sim.add_army("ARMY_2", "ARMY_2");
+        sim.set_fog_of_war("none");
+        sim.set_victory_condition("sandbox");
+        EntityRegistry& reg = sim.entity_registry();
+
+        auto wreck = std::make_unique<osc::sim::Unit>();
+        wreck->set_army(1);
+        wreck->set_position({100.0f, 0.0f, 100.0f});
+        wreck->set_collision_shape(
+            {osc::sim::CollisionShapeType::BOX, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f});
+        const osc::sim::EntityId doomed = reg.register_entity(std::move(wreck));
+
+        const auto shoot = [&](f32 x, f32 z) {
+            auto p = std::make_unique<Projectile>();
+            p->set_army(0);
+            p->set_position({x, 1.0f, z});
+            p->velocity = {60.0f, 0.0f, 0.0f};
+            return static_cast<Projectile*>(reg.find(reg.register_entity(std::move(p))));
+        };
+        Projectile* first = shoot(95.0f, 100.0f);
+        Projectile* second = shoot(89.0f, 100.0f);
+        for (int i = 0; i < 40; ++i) {
+            shoot(20.0f, 22.0f + static_cast<f32>(i) * 4.0f);
+        }
+        reg.advance_coords();
+
+        reg.destroy(*reg.find(doomed));
+        sim.tick();
+        CHECK(first->impact_waiting());
+        CHECK(first->impact_entity_id == doomed);
+        CHECK(first->position().x == Approx(99.0f));
+        CHECK_FALSE(second->impact_waiting());
+
+        sim.tick();
+        CHECK_FALSE(reg.find(doomed));
+        CHECK_FALSE(second->impact_waiting());
+        CHECK(second->position().x == Approx(101.0f));
+    }
+}
+
 TEST_CASE("W7-S4 tracking projectiles and LineColliderGrid delta invalidation match serial",
           "[projectile][pool][wave7]") {
     struct PoolRestore {
@@ -497,4 +560,113 @@ TEST_CASE("W7-S4 tracking projectiles and LineColliderGrid delta invalidation ma
     CHECK(s_triggers > 0);
     CHECK(p_triggers == s_triggers);
     CHECK(p_csums == s_csums);
+}
+
+TEST_CASE("A shot meets a unit that started or stopped being carried earlier in the tick as it "
+          "is then, with the worker pool and without it",
+          "[projectile][transport][pool]") {
+    struct PoolRestore {
+        ~PoolRestore() { osc::WorkerPool::instance().set_enabled(true); }
+    } restore;
+    osc::WorkerPool::instance().set_enabled(true);
+
+    enum class Change { TransportGone, OutOfStorage, IntoStorage, Boards };
+    const Change change =
+        GENERATE(Change::TransportGone, Change::OutOfStorage, Change::IntoStorage, Change::Boards);
+    const bool freed = change == Change::TransportGone || change == Change::OutOfStorage;
+    INFO("change " << static_cast<int>(change));
+
+    struct LuaGuard {
+        lua_State* L = lua_open();
+        ~LuaGuard() { lua_close(L); }
+    };
+    struct Carry {
+        osc::sim::SimState* sim;
+        osc::sim::Unit* carrier;
+        osc::sim::Unit* cargo;
+        Change change;
+    };
+
+    const auto hits = [change, freed](bool serial) {
+        LuaGuard g;
+        osc::sim::SimState sim(g.L, nullptr);
+        sim.set_force_serial_projectiles(serial);
+        osc::map::Heightmap hm(256, 256, 1.0f / 128.0f, std::vector<osc::u16>(257 * 257, 1000));
+        sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 0.0f, false));
+        sim.build_pathfinding_grid();
+        sim.build_spatial_grid();
+        sim.add_army("ARMY_1", "ARMY_1");
+        sim.add_army("ARMY_2", "ARMY_2");
+        sim.set_fog_of_war("none");
+        sim.set_victory_condition("sandbox");
+        EntityRegistry& reg = sim.entity_registry();
+
+        const auto unit = [&](bool collides, const char* motion) {
+            auto u = std::make_unique<osc::sim::Unit>();
+            u->set_army(1);
+            u->set_motion_type(motion);
+            u->set_position({128.0f, 40.0f, 128.0f});
+            if (collides) {
+                u->set_collision_shape(
+                    {osc::sim::CollisionShapeType::BOX, 0.0f, 0.0f, 0.0f, 2.0f, 2.0f, 2.0f});
+            }
+            u->set_max_health(100.0f);
+            u->set_health(100.0f);
+            return static_cast<osc::sim::Unit*>(reg.find(reg.register_entity(std::move(u))));
+        };
+        const auto shot = [&](f32 x, f32 y, f32 z) {
+            auto p = std::make_unique<Projectile>();
+            p->set_army(0);
+            p->set_position({x, y, z});
+            p->velocity = {40.0f, 0.0f, 0.0f};
+            p->lifetime_end = 1000000;
+            return static_cast<Projectile*>(reg.find(reg.register_entity(std::move(p))));
+        };
+
+        // The shots ahead of it in the tick have the batch computed before the unit's change.
+        for (int i = 0; i < 40; ++i) {
+            shot(20.0f, 60.0f, 20.0f + static_cast<f32>(i) * 5.0f);
+        }
+        osc::sim::Unit* carrier = unit(false, "RULEUMT_None");
+        osc::sim::Unit* cargo = unit(true, "RULEUMT_Land");
+        const Projectile* last = shot(126.0f, 40.0f, 128.0f);
+        Carry carry{&sim, carrier, cargo, change};
+        if (change == Change::TransportGone) {
+            cargo->set_transport_id(carrier->entity_id());
+            reg.unregister_entity(carrier->entity_id());
+        } else {
+            if (change == Change::OutOfStorage) {
+                carrier->add_to_storage(*cargo, reg, g.L);
+            }
+            lua_newtable(g.L);
+            carrier->set_lua_table_ref(luaL_ref(g.L, LUA_REGISTRYINDEX));
+            lua_pushlightuserdata(g.L, &carry);
+            lua_pushcclosure(
+                g.L,
+                [](lua_State* L) -> int {
+                    const auto* c = static_cast<Carry*>(lua_touserdata(L, lua_upvalueindex(1)));
+                    EntityRegistry& registry = c->sim->entity_registry();
+                    if (c->change == Change::OutOfStorage) {
+                        c->carrier->remove_from_storage(*c->cargo, registry, L);
+                    } else if (c->change == Change::IntoStorage) {
+                        c->carrier->add_to_storage(*c->cargo, registry, L);
+                    } else {
+                        c->cargo->attach_to_transport(c->carrier, registry, L);
+                    }
+                    return 0;
+                },
+                1);
+            sim.economy_events()
+                .create(carrier->entity_id(), 0.0, 0.0, 0.1)
+                ->set_callback_ref(luaL_ref(g.L, LUA_REGISTRYINDEX));
+        }
+        reg.advance_coords();
+        REQUIRE(static_cast<bool>(cargo->transport_id()) == freed);
+        sim.tick();
+        REQUIRE(static_cast<bool>(cargo->transport_id()) == !freed);
+        return last->impact_entity_id == cargo->entity_id();
+    };
+
+    CHECK(hits(true) == freed);
+    CHECK(hits(false) == freed);
 }

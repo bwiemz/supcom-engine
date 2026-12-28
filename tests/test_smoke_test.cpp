@@ -297,8 +297,7 @@ struct BuildRuleHarness {
         // a finished unit off the factory, and a unit left on its footprint would
         // hold the next build up (CFactoryBuildTask asks Sim::LocationIsFree).
         REQUIRE(state.do_string("for _, id in {'test_tank', 'test_experimental'} do\n"
-                                "    local bp = __blueprints[id]\n"
-                                "    bp.SizeX, bp.SizeY, bp.SizeZ = 0, 0, 0\n"
+                                "    __blueprints[id].CollisionShape = 'None'\n"
                                 "end\n"));
     }
 };
@@ -1160,7 +1159,7 @@ TEST_CASE("Projectile homing tracks toward target", "[m160]") {
     // and thrusts along it, up to its top speed.
     osc::sim::Projectile proj;
     proj.set_position({0, 0, 0});
-    proj.set_orientation(osc::sim::coords_orient({1, 0, 0}));
+    proj.set_orientation(osc::sim::coords_orient_moho({1, 0, 0}));
     proj.velocity = {10, 0, 0}; // moving +X
     proj.tracking = true;
     proj.velocity_align = true;

@@ -9339,7 +9339,7 @@ void test_collide(TestContext& ctx) {
             local from = shooter:GetPosition()
             local to = t.target:GetPosition()
             -- other_army's shell, held still on that line halfway; its launcher goes
-            local owner = __osc_spawn('uel0201', other_army, 570, z)
+            local owner = __osc_spawn('uel0201', other_army, 650, z)
             local m = owner:CreateProjectile('/projectiles/TIFArtillery01/TIFArtillery01_proj.bp',
                                              0, 1, 0, 0, 0, 1)
             m:SetCollisionShape('Sphere', 0, 0, 0, 1)
@@ -11113,12 +11113,12 @@ void test_missile(TestContext& ctx) {
         __osc_e1 = __osc_spawn('ueb1101', 'ARMY_2', 740, 130)
         IssueSiloBuildTactical({__osc_a})
         IssueTactical({__osc_a}, __osc_e1)
-        __osc_b = __osc_watch(__osc_spawn('ueb2108', 'ARMY_3', 620, 170))
+        __osc_b = __osc_watch(__osc_spawn('ueb2108', 'ARMY_3', 629, 170))
         __osc_engineers = {}
         -- Within reach: 8 of B's centre (MaxBuildDistance 5 past a
         -- footprint of 1 and B's skirt of 2).
         for i = 1, 4 do
-            table.insert(__osc_engineers, __osc_spawn('uel0105', 'ARMY_3', 614 + 3 * i, 165))
+            table.insert(__osc_engineers, __osc_spawn('uel0105', 'ARMY_3', 623 + 3 * i, 165))
         end
         IssueGuard(__osc_engineers, __osc_b)
         IssueSiloBuildTactical({__osc_b})
@@ -11896,10 +11896,10 @@ void test_defence(TestContext& ctx) {
         for i, tmd in {false, 'ueb4201', 'xsb4201', 'uab4201'} do
             local z = 50 + 40 * i
             local lane = {}
-            lane.tml = __osc_watch(__osc_spawn('ueb2108', 'ARMY_1', 620, z))
+            lane.tml = __osc_watch(__osc_spawn('ueb2108', 'ARMY_1', 650, z))
             lane.tml:GiveTacticalSiloAmmo(1)
-            lane.target = __osc_spawn('ueb1101', 'ARMY_2', 740, z)
-            if tmd then lane.tmd = __osc_watch(__osc_spawn(tmd, 'ARMY_2', 734, z + 6)) end
+            lane.target = __osc_spawn('ueb1101', 'ARMY_2', 770, z)
+            if tmd then lane.tmd = __osc_watch(__osc_spawn(tmd, 'ARMY_2', 764, z + 6)) end
             IssueTactical({lane.tml}, lane.target)
             __osc_lanes[i] = lane
         end

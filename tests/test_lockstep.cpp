@@ -100,6 +100,44 @@ TEST_CASE("Two lockstep peers stay in sync over a transport", "[lockstep]") {
     CHECK(ub->position().x > 0.0f);
 }
 
+TEST_CASE("A FormAttack reaches the other peer as a FormAttack", "[lockstep]") {
+    LuaGuard ga, gb;
+    SimState a(ga.L, nullptr);
+    SimState b(gb.L, nullptr);
+    const EntityId id = spawn_mover(a, 5.0f);
+    REQUIRE(spawn_mover(b, 5.0f) == id);
+    a.set_recording(true);
+    b.set_recording(true);
+
+    LoopbackHub hub;
+    LoopbackTransport ta(hub, hub.add_endpoint());
+    LoopbackTransport tb(hub, hub.add_endpoint());
+    LockstepSession sa(a, ta, 0, {0, 1});
+    LockstepSession sb(b, tb, 1, {0, 1});
+
+    UnitCommand attack;
+    attack.type = CommandType::Attack;
+    attack.target_pos = {60.0f, 0.0f, 0.0f};
+    attack.form_attack = true;
+    for (int round = 0; round < 5; ++round) {
+        if (round == 0) {
+            sa.submit_local({id}, attack, true);
+        }
+        sa.send_frame();
+        sb.send_frame();
+        sa.receive_and_advance();
+        sb.receive_and_advance();
+    }
+
+    for (const SimState* sim : {&a, &b}) {
+        const auto& applied = sim->recorded_replay().commands;
+        REQUIRE(applied.size() == 1);
+        CHECK(applied[0].command.type == CommandType::Attack);
+        CHECK(applied[0].command.form_attack);
+    }
+    CHECK(a.compute_sync_checksum() == b.compute_sync_checksum());
+}
+
 TEST_CASE("Lockstep peers hold on the tick that ended the game", "[lockstep]") {
     LuaGuard ga, gb;
     SimState a(ga.L, nullptr);
@@ -922,8 +960,13 @@ TEST_CASE("A pause stops the tick of its own beat, though later frames are in (M
         g.sa.send_frame();
         g.sb.send_frame();
     }
-    g.sa.receive_and_advance();
-    g.sb.receive_and_advance();
+    tick_until(
+        [&g] {
+            g.sa.receive_and_advance();
+            g.sb.receive_and_advance();
+        },
+        "both run every frame sent", 4,
+        [&] { return g.a.beat_count() == pause_tick + 3 && g.b.beat_count() == pause_tick + 3; });
     REQUIRE(g.a.paused());
     REQUIRE(g.b.paused());
     CHECK(g.a.tick_count() == pause_tick - 1);
@@ -979,7 +1022,8 @@ TEST_CASE("A peer behind the others meets a pause and its resume in their beats 
     REQUIRE_FALSE(g.a.paused());
     CHECK(g.b.beat_count() < g.a.beat_count());
     // B reads it all at once: the pause, its paused beats and the resume
-    g.sb.receive_and_advance();
+    tick_until([&g] { g.sb.receive_and_advance(); }, "B runs all it has read", 10,
+               [&g] { return g.b.beat_count() == g.a.beat_count(); });
     CHECK_FALSE(g.b.paused());
     CHECK(g.b.pause_serial() == 1);
     CHECK(g.b.beat_count() == g.a.beat_count());
@@ -1482,6 +1526,54 @@ TEST_CASE("The slowest peer sets the game's pace, and isn't dropped (M218h)", "[
     CHECK(a.compute_sync_checksum() == b.compute_sync_checksum());
     CHECK_FALSE(sa.desynced());
     CHECK_FALSE(sb.desynced());
+}
+
+TEST_CASE("A burst of frames runs a few beats a call, and comes to the same game",
+          "[lockstep][pace]") {
+    constexpr osc::u32 kBeats = 60;
+    const auto orders = [](PausePair& g) {
+        const osc::u32 frame = g.sa.current_frame();
+        if (frame == 1) {
+            g.sa.submit_local({g.mover}, move_to(300.0f, 0.0f), true);
+        }
+        if (frame == 9) {
+            g.sb.submit_local({g.mover}, move_to(-50.0f, 80.0f), true);
+        }
+    };
+    PausePair steady;
+    std::vector<osc::u32> checksums{0};
+    for (osc::u32 beat = 1; beat <= kBeats; ++beat) {
+        orders(steady);
+        steady.round();
+        REQUIRE(steady.a.beat_count() == beat);
+        checksums.push_back(steady.a.compute_sync_checksum());
+    }
+
+    PausePair g;
+    for (osc::u32 i = 0; i < LockstepSession::kMaxLead; ++i) {
+        orders(g);
+        g.sa.send_frame();
+        g.sb.send_frame();
+    }
+    const auto beats_ahead = [&g] { return g.sa.current_frame() - 1 - g.a.beat_count(); };
+    REQUIRE(beats_ahead() == LockstepSession::kMaxLead);
+    g.sa.receive_and_advance();
+    g.sb.receive_and_advance();
+    CHECK(g.a.beat_count() == LockstepSession::kMaxBeatsPerCall);
+    CHECK(g.b.beat_count() == LockstepSession::kMaxBeatsPerCall);
+    tick_until(
+        [&] {
+            const osc::u32 before = g.a.beat_count();
+            g.round();
+            CHECK(g.a.beat_count() <= before + LockstepSession::kMaxBeatsPerCall);
+            CHECK(g.a.compute_sync_checksum() == checksums.at(g.a.beat_count()));
+            CHECK(g.b.compute_sync_checksum() == checksums.at(g.b.beat_count()));
+        },
+        "the ready beats have run", LockstepSession::kMaxLead, [&] { return beats_ahead() == 0; });
+    CHECK(g.a.beat_count() > LockstepSession::kMaxLead);
+    CHECK(g.b.beat_count() == g.a.beat_count());
+    CHECK_FALSE(g.sa.desynced());
+    CHECK_FALSE(g.sb.desynced());
 }
 
 TEST_CASE("The slowest peer sets the pace of two at the cap (M218h)", "[lockstep][pace]") {

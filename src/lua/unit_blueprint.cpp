@@ -552,10 +552,10 @@ static sim::Weapon parse_weapon(lua_State* L, int we, i32 index) {
     lua_pushstring(L, "TargetCheckInterval");
     lua_gettable(L, we);
     if (lua_isnumber(L, -1)) {
-        const f64 ticks = std::floor(lua_tonumber(L, -1) * 10.0 + 0.5);
-        weapon->target_check_period = static_cast<u32>(std::clamp(ticks, 1.0, 1.0e4));
         const auto interval = static_cast<f32>(lua_tonumber(L, -1));
-        weapon->aim_reset_ticks = std::max(1, static_cast<i32>(std::ceil(interval * 10.0f)));
+        const f32 ticks = std::ceil(interval * 10.0f);
+        weapon->target_check_period = static_cast<u32>(std::clamp(ticks, 1.0f, 1.0e4f));
+        weapon->aim_reset_ticks = std::max(1, static_cast<i32>(ticks));
     }
     lua_pop(L, 1);
     lua_pushstring(L, "AttackGroundTries");

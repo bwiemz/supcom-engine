@@ -193,6 +193,8 @@ void StateIO::save(StateWriter& w, const Entity& e) {
     // cell_link_: its order alone (seq); its cells follow from its committed transform, and mark
     // is a gather's own
     w.u64v(e.cell_link_.seq);
+    w.u64v(e.coord_seq_);
+    w.u64v(e.coord_beat_);
     w.str(e.mesh_override_
               .str()); // (mesh_changes_ isn't: the renderer's, whose meshes a load remakes)
 
@@ -309,6 +311,8 @@ void StateIO::load(StateReader& r, Entity& e) {
     e.default_collision_shape_ = load_shape(r);
     e.cell_link_ = CellLink{};
     e.cell_link_.seq = r.u64v(); // linked in this order once all are loaded
+    e.coord_seq_ = r.u64v();
+    e.coord_beat_ = r.u64v();
     e.mesh_override_ = InternedString(r.str());
 
     e.unselectable_ = r.b();
@@ -449,12 +453,14 @@ void StateIO::save(StateWriter& w, const UnitCommand& c) {
     w.vec3(c.leash_anchor_pos);
     w.b(c.form_attack);
     w.b(c.has_slot);
-    w.vec3(c.slot_offset);
+    w.b(c.formation_dropped);
     w.i32v(c.target_point);
     w.b(c.goal_prepared);
     w.vec3(c.prepared_goal);
     w.vec3(c.prepared_for);
     w.id(c.blip);
+    w.u32v(c.coordinate_with);
+    w.quat(c.orientation);
 }
 
 void StateIO::load(StateReader& r, UnitCommand& c) {
@@ -528,12 +534,14 @@ void StateIO::load(StateReader& r, UnitCommand& c) {
     c.leash_anchor_pos = r.vec3();
     c.form_attack = r.b();
     c.has_slot = r.b();
-    c.slot_offset = r.vec3();
+    c.formation_dropped = r.b();
     c.target_point = r.i32v();
     c.goal_prepared = r.b();
     c.prepared_goal = r.vec3();
     c.prepared_for = r.vec3();
     c.blip = r.id();
+    c.coordinate_with = r.u32v();
+    c.orientation = r.quat();
 }
 
 // ------------------------------------------------------------- Navigator
@@ -1356,6 +1364,12 @@ void StateIO::save(StateWriter& w, const Unit& u) {
     w.f64v(ec.resource_consumed);
     w.f64v(ec.spent_mass);
     w.f64v(ec.spent_energy);
+    for (const EconValue* v : {&ec.maintenance_cost, &ec.script_consumption}) {
+        w.f32v(v->mass);
+        w.f32v(v->energy);
+    }
+    w.b(ec.event_cost_ends);
+    w.b(ec.dock_cost_held);
     save_strings(w, u.categories());
     // category_bits_: serialized via u.categories() (interned ids are process-local)
     w.size(u.command_queue_.size());
@@ -1987,6 +2001,12 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
         ec.resource_consumed = r.f64v();
         ec.spent_mass = r.f64v();
         ec.spent_energy = r.f64v();
+        for (EconValue* v : {&ec.maintenance_cost, &ec.script_consumption}) {
+            v->mass = r.f32v();
+            v->energy = r.f32v();
+        }
+        ec.event_cost_ends = r.b();
+        ec.dock_cost_held = r.b();
         auto req_non_default = [](const EconRequest& q) {
             return q.requested.mass != 0.0f || q.requested.energy != 0.0f ||
                    q.granted.mass != 0.0f || q.granted.energy != 0.0f;
@@ -2003,7 +2023,10 @@ void StateIO::load(StateReader& r, Unit& u, SimState& sim) {
             ec.capture_mass != 0.0 || ec.capture_energy != 0.0 ||
             req_non_default(ec.silo_request) || req_non_default(ec.dock_repair_request) ||
             req_non_default(ec.capture_request) || req_non_default(ec.consumption_request) ||
-            ec.resource_consumed != 0.0 || ec.spent_mass != 0.0 || ec.spent_energy != 0.0;
+            ec.resource_consumed != 0.0 || ec.spent_mass != 0.0 || ec.spent_energy != 0.0 ||
+            ec.maintenance_cost.mass != 0.0f || ec.maintenance_cost.energy != 0.0f ||
+            ec.script_consumption.mass != 0.0f || ec.script_consumption.energy != 0.0f ||
+            ec.event_cost_ends || ec.dock_cost_held;
         if (ec_non_default) {
             u.economy_.set(std::make_unique<UnitEconomy>(ec));
         }
