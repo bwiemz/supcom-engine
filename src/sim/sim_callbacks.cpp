@@ -3,6 +3,7 @@
 // so in multiplayer every peer runs each one in the same beat.
 
 #include "blueprints/blueprint_store.hpp"
+#include "blueprints/flag_enums.hpp"
 #include "map/terrain.hpp"
 #include "sim/army_brain.hpp"
 #include "sim/blueprint_categories.hpp"
@@ -23,6 +24,8 @@ extern "C" {
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -105,31 +108,89 @@ void unit_setting(SimState& sim, lua_State* L, const SimCallbackEntry& cb) {
     }
 }
 
-/// ProcessInfo(action, value): UserUnit's request for one of the settings
-/// the UI sends this way (retail: auto mode, repeat build; FAF's
-/// construction panel also pauses factories). The value arrives as text.
+// EFireState (Mix is -1)
+constexpr blueprints::EnumEntry kFireStates[] = {
+    {"FIRESTATE_Mix", 0xFFFFFFFFu},
+    {"FIRESTATE_ReturnFire", 0},
+    {"FIRESTATE_HoldFire", 1},
+    {"FIRESTATE_HoldGround", 2},
+};
+
+bool equals_no_case(std::string_view a, std::string_view b) {
+    const auto lower = [](char c) {
+        return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+    };
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(),
+                      [&](char x, char y) { return lower(x) == lower(y); });
+}
+
+std::optional<bool> bool_literal(std::string_view text) {
+    if (equals_no_case(text, "true")) {
+        return true;
+    }
+    if (equals_no_case(text, "false")) {
+        return false;
+    }
+    return std::nullopt;
+}
+
+/// atoi, clamped as the original's C runtime does on every platform
+i32 to_int(const std::string& text) {
+    return static_cast<i32>(std::clamp<long long>(std::strtoll(text.c_str(), nullptr, 10),
+                                                  std::numeric_limits<i32>::min(),
+                                                  std::numeric_limits<i32>::max()));
+}
+
+/// Moho's Sim::ProcessInfoPair: a key and a value, as text, for each live unit.
 void process_info(SimState& sim, lua_State* L, const SimCallbackEntry& cb) {
     const auto* action = arg<std::string>(cb, "Action");
     const auto* text = arg<std::string>(cb, "Value");
-    const bool value = text && *text == "true";
-    const std::string name = action ? *action : std::string();
-    if (name == "SetPaused") {
-        for_each_unit(sim, cb, [&](Unit& u) { u.pause(L, value); });
-    } else if (name == "SetAutoMode") {
-        for_each_unit(sim, cb, [&](Unit& u) { set_auto_mode(L, u, value); });
-    } else if (name == "SetRepeatQueue") {
-        for_each_unit(sim, cb, [&](Unit& u) { u.set_repeat_queue(value); });
-    } else if (name == "CustomName") {
-        // UserUnit:SetCustomName (Moho's ProcessInfoPair "CustomName").
-        if (text) for_each_unit(sim, cb, [&](Unit& u) { u.set_custom_name(*text); });
-    } else if (name == "PlayNoStagingPlatformsVO") {
-        for_each_unit(sim, cb,
-                      [&](Unit& u) { sim.brain_hears(u.army(), "OnPlayNoStagingPlatformsVO"); });
-    } else if (name == "PlayBusyStagingPlatformsVO") {
-        for_each_unit(sim, cb,
-                      [&](Unit& u) { sim.brain_hears(u.army(), "OnPlayBusyStagingPlatformsVO"); });
+    const std::string key = action ? *action : std::string();
+    const auto is = [&](std::string_view name) { return equals_no_case(key, name); };
+    const auto each = [&](auto fn) {
+        for_each_unit(sim, cb, [&](Unit& u) {
+            if (!u.dead()) {
+                fn(u);
+            }
+        });
+    };
+    const auto each_flag = [&](auto fn) {
+        if (const std::optional<bool> on = bool_literal(*text)) {
+            each([&](Unit& u) { fn(u, *on); });
+        }
+    };
+    if (is("PlayNoStagingPlatformsVO")) {
+        each([&](Unit& u) { sim.brain_hears(u.army(), "OnPlayNoStagingPlatformsVO"); });
+    } else if (is("PlayBusyStagingPlatformsVO")) {
+        each([&](Unit& u) { sim.brain_hears(u.army(), "OnPlayBusyStagingPlatformsVO"); });
+    } else if (!text) {
+        spdlog::warn("ProcessInfo: '{}' without a value", key);
+    } else if (is("SetFireState")) {
+        // Text the enum can't read leaves the original's local at 0, which it then sets.
+        const u32 state =
+            blueprints::parse_flag_enum({kFireStates, "FIRESTATE_"}, *text).value_or(0);
+        if (state <= 2) {
+            each([&](Unit& u) { u.set_fire_state(static_cast<i32>(state)); });
+        }
+    } else if (is("SetAutoMode")) {
+        each_flag([&](Unit& u, bool on) { set_auto_mode(L, u, on); });
+    } else if (is("SetAutoSurfaceMode")) {
+        each_flag([](Unit& u, bool on) { u.set_auto_surface_mode(on); });
+    } else if (is("SetRepeatQueue")) {
+        each_flag([](Unit& u, bool on) { u.set_repeat_queue(on); });
+    } else if (is("SetPaused")) {
+        each_flag([&](Unit& u, bool on) { u.pause(L, on); });
+    } else if (is("SiloBuildTactical") || is("SiloBuildNuke")) {
+        if (equals_no_case(*text, "add")) {
+            const bool nuke = is("SiloBuildNuke");
+            each([&](Unit& u) { u.order_silo_build(nuke); });
+        }
+    } else if (is("CustomName")) {
+        each([&](Unit& u) { u.set_custom_name(*text); });
+    } else if (is("ToggleScriptBit")) {
+        each([&](Unit& u) { u.toggle_script_bit(to_int(*text), L); });
     } else {
-        spdlog::warn("ProcessInfo: unsupported action '{}'", name);
+        spdlog::warn("ProcessInfo: unsupported action '{}'", key);
     }
 }
 
