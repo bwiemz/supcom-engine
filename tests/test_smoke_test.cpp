@@ -2335,14 +2335,12 @@ TEST_CASE("A factory assisting one that assists a third builds the third's order
 
 TEST_CASE("A factory assisting one with builds of its own to spare takes them, not a third's",
           "[session][rules]") {
-    const std::string own = GENERATE("one", "two", "one of two", "one, repeating");
+    const std::string own = GENERATE("one", "one of two", "one, repeating");
     CAPTURE(own);
     ChainHarness h;
     h.run("__blueprints.test_experimental.Economy.BuildTime = 1000\n"
           "IssueBuildFactory({f2}, 'test_experimental', 1)");
-    if (own == "two") {
-        h.run("IssueBuildFactory({f2}, 'test_experimental', 1)");
-    } else if (own == "one of two") {
+    if (own == "one of two") {
         h.b.increase_build_count(1, 1);
     } else if (own == "one, repeating") {
         h.b.set_repeat_queue(true);
@@ -2463,4 +2461,49 @@ TEST_CASE("A factory assisting another passes over an order it may not build", "
           (restricted ? "test_tank" : "test_experimental"));
     CHECK(factory_orders(*h.f[0]) ==
           (restricted ? "test_tank test_experimental" : "test_tank test_tank"));
+}
+
+TEST_CASE(
+    "A guarding factory building an order of its own keeps its Guard at the head of its queue",
+    "[session][rules]") {
+    AssistHarness h(2);
+    h.run("IssueFactoryAssist({f2}, f1)\n"
+          "IssueBuildFactory({f2}, 'test_tank', 1)");
+    h.begins(*h.f[1]);
+    h.run("local u = moho.unit_methods\n"
+          "local q = u.GetCommandQueue(f2)\n"
+          "if table.getn(q) ~= 2 or q[1].commandType ~= 15 or q[2].commandType ~= 7 then\n"
+          "    error('queue ' .. table.getn(q) .. ', ' .. tostring(q[1].commandType) .. ' first')\n"
+          "end\n"
+          "if not u.IsUnitState(f2, 'Guarding') then error('not guarding') end");
+    h.built(*h.f[1]);
+    tick_until([&] { h.tick(); }, "the order is gone", 20,
+               [&] { return h.f[1]->command_queue().size() == 1; });
+    CHECK(h.f[1]->command_queue().front().type == osc::sim::CommandType::Guard);
+}
+
+TEST_CASE("A factory assisting one with two orders of its own takes the one that one builds",
+          "[session][rules]") {
+    const bool repeats = GENERATE(false, true);
+    CAPTURE(repeats);
+    ChainHarness h;
+    h.run("__blueprints.test_experimental.Economy.BuildTime = 1000\n"
+          "IssueBuildFactory({f2}, 'test_experimental', 1)\n"
+          "IssueBuildFactory({f2}, 'test_tank', 1)");
+    h.b.set_repeat_queue(repeats);
+    h.begins(h.b);
+    const osc::sim::EntityId frame = h.b.build_target_id();
+    h.run("IssueFactoryAssist({f1}, f2)");
+    const int given = h.now;
+    CHECK(h.builds(h.a) == "test_experimental");
+    CHECK(h.now == given + 7);
+    if (repeats) {
+        CHECK(h.b.build_target_id() == frame);
+        CHECK(factory_orders(h.b) == "test_tank test_experimental");
+    } else {
+        CHECK(h.b.build_target_id() != frame);
+        CHECK(h.builds(h.b) == "test_tank");
+        CHECK(h.now == given + 8);
+        CHECK(factory_orders(h.b) == "test_tank");
+    }
 }
