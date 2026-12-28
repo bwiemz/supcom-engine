@@ -20,6 +20,7 @@
 #include "sim/category_expr.hpp"
 #include "sim/collision_cells.hpp"
 #include "sim/fnv.hpp"
+#include "sim/manipulator.hpp"
 #include "sim/occupancy.hpp"
 #include "sim/path_navigator.hpp"
 #include "sim/path_tables.hpp"
@@ -27,6 +28,7 @@
 #include "sim/saved_game.hpp"
 #include "sim/sim_snapshot.hpp"
 #include "sim/sim_state.hpp"
+#include "sim/state_io.hpp"
 #include "sim/steering.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
@@ -1275,6 +1277,57 @@ TEST_CASE("With Moho pathing a long move drives through its target from its seco
             CHECK_FALSE(b);
         }
     }
+}
+
+TEST_CASE("A move aborted on its way to a waypoint short of its goal brakes and heads on at "
+          "speed, one aborted at a waypoint in its goal stops at itself",
+          "[pathing]") {
+    const f32 to = GENERATE(60.0f, 4.0f);
+    const bool short_of_goal = to > 30.0f;
+    INFO("a move of " << to);
+    World w(true);
+    Unit* tank = w.make("tank", 20.5f, 30.5f);
+    w.sim.tick();
+    osc::sim::UnitCommand go;
+    go.type = osc::sim::CommandType::Move;
+    go.target_pos = {20.5f + to, 10.0f, 30.5f};
+    go.command_id = 1;
+    tank->push_command(go, true);
+    const osc::sim::Navigator& nav = tank->navigator();
+    for (int t = 0; t < 40 && tank->motion_horz() != Unit::MotionHorz::TopSpeed; ++t) {
+        w.sim.tick();
+    }
+    REQUIRE(tank->motion_horz() == Unit::MotionHorz::TopSpeed);
+    for (int t = 0; t < 5; ++t) {
+        w.sim.tick();
+    }
+    REQUIRE(nav.through_target() == short_of_goal);
+    tank->abort_move();
+    CHECK(nav.through_target() == short_of_goal);
+    {
+        std::vector<osc::u8> bytes;
+        osc::sim::StateWriter out(bytes);
+        osc::sim::StateIO::save(out, *tank);
+        Unit back;
+        osc::sim::StateReader in(bytes);
+        osc::sim::StateIO::load(in, back, w.sim);
+        back.navigator().set_speed_through_goal(false);
+        CHECK(back.navigator().through_target() == short_of_goal);
+    }
+    for (int t = 0; t < 60 && nav.has_spline(); ++t) {
+        w.sim.tick();
+    }
+    REQUIRE_FALSE(nav.has_spline());
+    const osc::sim::Vector3 p = tank->position();
+    const osc::sim::Vector3 m = tank->motion_target();
+    const f32 ahead = std::sqrt((m.x - p.x) * (m.x - p.x) + (m.z - p.z) * (m.z - p.z));
+    CHECK((ahead > 50.0f) == short_of_goal);
+    bool cruised = false;
+    for (int t = 0; t < 20; ++t) {
+        w.sim.tick();
+        cruised = cruised || tank->motion_horz() == Unit::MotionHorz::Cruise;
+    }
+    CHECK(cruised == short_of_goal);
 }
 
 TEST_CASE("A move whose navigator aborts ends as Moho's move task hears AINAVEVENT_Aborted",

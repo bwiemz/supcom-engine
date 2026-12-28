@@ -1095,8 +1095,8 @@ void Unit::abort_move() {
         stop_air();
         return;
     }
-    navigator_.abort_move(true);
     navigator_.set_speed_through_goal(false);
+    navigator_.abort_move(true);
     if (SimState* sim = navigator_.sim_state()) {
         steer_no_waypoints(*sim, *this);
     }

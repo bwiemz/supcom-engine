@@ -336,6 +336,8 @@ private:
     bool drove_moho_ = false;
     bool steer_paused_ = false;   ///< mPausedForStateTransition
     bool through_target_ = false; ///< Moho's IAiSteering::UseTopSpeed
+    bool force_top_speed_ = false; ///< mForceTopSpeed: the last waypoint was in the goal
+    bool top_speed_calc2_ = false; ///< mTopSpeedFromCalc2
     bool moho_amphibious_ = false;
     bool moho_square_set_ = false;
     bool speed_through_goal_ = false;

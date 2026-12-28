@@ -582,6 +582,8 @@ void StateIO::save(StateWriter& w, const Navigator& n) {
     w.b(n.moho_steering_);
     w.b(n.moho_regoal_);
     w.b(n.through_target_);
+    w.b(n.force_top_speed_);
+    w.b(n.top_speed_calc2_);
     w.i32v(n.moho_waypoint_cell_.x);
     w.i32v(n.moho_waypoint_cell_.z);
     w.vec3(n.last_pos_);
@@ -644,6 +646,8 @@ void StateIO::load(StateReader& r, Navigator& n, SimState& sim, i32 army) {
     n.moho_steering_ = r.b();
     n.moho_regoal_ = r.b();
     n.through_target_ = r.b();
+    n.force_top_speed_ = r.b();
+    n.top_speed_calc2_ = r.b();
     n.moho_waypoint_cell_.x = r.i32v();
     n.moho_waypoint_cell_.z = r.i32v();
     n.last_pos_ = r.vec3();
