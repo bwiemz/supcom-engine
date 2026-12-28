@@ -12,6 +12,7 @@
 #include "lua/sim_bindings.hpp"
 #include "map/heightmap.hpp"
 #include "map/terrain.hpp"
+#include "sim/bone_data.hpp"
 #include "sim/occupancy.hpp"
 #include "sim/saved_game.hpp"
 #include "sim/script_class.hpp"
@@ -1198,4 +1199,41 @@ TEST_CASE("A Move as an aircraft comes down frees the place it had reserved, and
     CHECK_FALSE(u.idle_landing().descending);
     CHECK_FALSE(u.has_unit_state("MovingDown"));
     CHECK_FALSE(w.sim.occupancy().reserved_any(place));
+}
+
+TEST_CASE("A unit waits for its transport in the cell twice the transport's bone out from the "
+          "pickup, or in the pickup's own when the transport has one attach point",
+          "[air_landing][transport]") {
+    for (const bool one : {true, false}) {
+        CAPTURE(one);
+        osc::sim::BoneData skeleton;
+        skeleton.bones.push_back({"root", {}, {}, -1, {}, {}});
+        const auto bone = [&](const char* name, osc::sim::Vector3 at) {
+            osc::sim::BoneInfo info;
+            info.name = name;
+            info.parent_index = 0;
+            info.local_position = info.world_position = at;
+            skeleton.bones.push_back(info);
+        };
+        bone("Attachpoint01", {0.0f, 0.0f, 2.6f});
+        bone("Launchpoint01", {0.0f, 0.0f, -2.0f});
+        bone("AttachSpecial01", {0.0f, 0.5f, -1.0f});
+        if (!one) {
+            bone("Attachpoint_Lrg01", {0.0f, 0.5f, 2.6f});
+        }
+        World w;
+        Unit& ferry = *w.make("ferry", 40.0f, 40.0f);
+        ferry.set_bone_data(&skeleton);
+        Unit& tank = *w.make("tank", 70.2f, 40.3f);
+        osc::sim::UnitCommand load;
+        load.type = osc::sim::CommandType::TransportLoad;
+        load.target_id = ferry.entity_id();
+        load.target_pos = ferry.position();
+        tank.push_command(load, true);
+        tick_until([&] { w.sim.tick(); }, "the unit heads for its place", 50,
+                   [&] { return tank.navigator().goal().x != 0.0f; });
+        REQUIRE_FALSE(ferry.pickup_ready());
+        CHECK(tank.navigator().goal().x == (one ? 70.5f : 75.5f));
+        CHECK(tank.navigator().goal().z == 40.5f);
+    }
 }

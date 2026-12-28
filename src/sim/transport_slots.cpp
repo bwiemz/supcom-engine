@@ -56,6 +56,11 @@ bool TransportSlots::has_points() const {
            !special_.empty() || !generic_.empty();
 }
 
+i32 TransportSlots::attach_point_count() const {
+    return static_cast<i32>(class1_.size() + class2_.size() + class3_.size() + class4_.size() +
+                            generic_.size());
+}
+
 bool TransportSlots::can_carry_class(i32 transport_class) const {
     if (layout_.class_generic_up_to >= transport_class && !generic_.empty()) return true;
     const auto hooks =

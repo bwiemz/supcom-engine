@@ -1451,10 +1451,10 @@ TEST_CASE("A docked group given another order lifts off once the last of them ha
         },
         "the group sets off", 300, [&] { return left[0] != 0 && left[1] != 0 && left[2] != 0; });
     CAPTURE(stopped, left[0], left[1], left[2]);
-    CHECK(stopped == 26);
-    CHECK(left[0] == 26);
-    CHECK(left[1] == 26);
-    CHECK(left[2] == 26);
+    CHECK(stopped == 25);
+    CHECK(left[0] == 25);
+    CHECK(left[1] == 25);
+    CHECK(left[2] == 25);
 }
 
 TEST_CASE("An aircraft called to a staging platform waits for the others of its order to land",

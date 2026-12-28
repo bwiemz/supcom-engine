@@ -187,6 +187,22 @@ TEST_CASE("The tumble's draws are within each axis' inverse inertia, clamped to 
     CHECK(step.momentum.x == Approx(0.6f));
 }
 
+TEST_CASE("A body's mass is its density by its SizeZ, then its SizeY, then its SizeX",
+          "[ballistic]") {
+    const Vector3 tensor{0.7f, 1.3f, 0.9f};
+    const auto check = [&](f32 density, f32 x, f32 y, f32 z) {
+        const f32 mass = ((density * z) * y) * x;
+        const osc::sim::BodyMass body = osc::sim::body_mass(density, x, y, z, tensor);
+        CHECK(body.mass == mass);
+        CHECK(body.inv_inertia.x == 1.0f / (tensor.x * mass));
+        CHECK(body.inv_inertia.y == 1.0f / (tensor.y * mass));
+        CHECK(body.inv_inertia.z == 1.0f / (tensor.z * mass));
+        return mass != ((density * z) * x) * y;
+    };
+    CHECK(check(1.0f, 2.23f, 1.68f, 2.34f));
+    CHECK_FALSE(check(0.49f, 1.7f, 1.7f, 1.7f));
+}
+
 TEST_CASE("Moho's SurfaceIntersection: the ground, the water over it, a start under it",
           "[ballistic]") {
     std::vector<osc::u16> heights(static_cast<size_t>(17) * 17, 1280);

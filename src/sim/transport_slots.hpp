@@ -42,6 +42,8 @@ public:
     /// Whether the skeleton has any attach point. Without one, the
     /// transport's capacity is its blueprint's Class1Capacity instead.
     bool has_points() const;
+    /// Moho's mAttachpoints: the Attachpoint bones of every class.
+    i32 attach_point_count() const;
 
     /// Whether a unit of this class could ride at all: its class has points,
     /// or hooks enough for its attach size (TransportCanCarryUnit's test).
