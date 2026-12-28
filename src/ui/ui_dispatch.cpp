@@ -266,13 +266,12 @@ namespace {
 /// after it. Each control's own flag decides, as there: a hidden control's
 /// children are still walked (a Grid keeps its cells shown).
 template <typename Opaque>
-void collect_hit(lua_State* L, UIControl* ctrl, f32 x, f32 y,
-                 const std::unordered_set<UIControl*>* skip, const Opaque& opaque, UIControl*& best,
-                 f32& best_depth) {
+void collect_hit(lua_State* L, UIControl* ctrl, f32 x, f32 y, const Opaque& opaque,
+                 UIControl*& best, f32& best_depth) {
     if (!ctrl || ctrl->destroyed()) return;
     if (ctrl->lua_table_ref() < 0) return;
 
-    if (!ctrl->hidden() && !ctrl->hit_test_disabled() && !(skip && skip->count(ctrl))) {
+    if (!ctrl->hidden() && !ctrl->hit_test_disabled()) {
         lua_rawgeti(L, LUA_REGISTRYINDEX, ctrl->lua_table_ref());
         const int tbl = lua_gettop(L);
         const UILayout layout = read_ui_rect_layout(L, tbl);
@@ -289,7 +288,7 @@ void collect_hit(lua_State* L, UIControl* ctrl, f32 x, f32 y,
         }
     }
     for (auto* child : ctrl->children()) {
-        collect_hit(L, child, x, y, skip, opaque, best, best_depth);
+        collect_hit(L, child, x, y, opaque, best, best_depth);
     }
 }
 
@@ -298,14 +297,13 @@ void collect_hit(lua_State* L, UIControl* ctrl, f32 x, f32 y,
 // Moho hit-tests by depth: of the visible, hit-testable controls under the
 // point, the deepest wins -- not the last in the tree. Retail relies on it
 // (a panel created early with a raised Depth sits above later siblings).
-UIControl* UIDispatch::hit_test(lua_State* L, UIControl* root, f64 x, f64 y,
-                                const std::unordered_set<UIControl*>* skip) {
+UIControl* UIDispatch::hit_test(lua_State* L, UIControl* root, f64 x, f64 y) {
     UIControl* best = nullptr;
     f32 best_depth = 0.0f;
     const auto opaque = [&](const UIControl& ctrl, f32 local_x, f32 local_y) {
         return texel_opaque(L, ctrl, local_x, local_y);
     };
-    collect_hit(L, root, static_cast<f32>(x), static_cast<f32>(y), skip, opaque, best, best_depth);
+    collect_hit(L, root, static_cast<f32>(x), static_cast<f32>(y), opaque, best, best_depth);
     return best;
 }
 
@@ -571,6 +569,17 @@ void UIDispatch::dispatch_events(lua_State* L, UIControlRegistry& registry) {
         if (hover_control_ && hover_control_->destroyed())
             hover_control_ = nullptr;
 
+        // Mouse enter and exit for every mouse event, before a dragger sees it
+        // (Moho's CMauiEventMapper::OnMouseMove)
+        UIControl* target = nullptr;
+        if (!is_key_event(ev) && ev.type != UIEventType::CHAR) {
+            target = mouse_target(L, registry, ev.mouse_x, ev.mouse_y);
+            set_hover(L, target, ev);
+            if (target && target->destroyed()) {
+                target = nullptr;
+            }
+        }
+
         // Check for active dragger — intercepts mouse events
         lua_pushstring(L, "__osc_active_dragger");
         lua_rawget(L, LUA_REGISTRYINDEX);
@@ -678,20 +687,6 @@ void UIDispatch::dispatch_events(lua_State* L, UIControlRegistry& registry) {
             continue;
         }
 
-        // Mouse events: hit-test the control tree -- under the top input
-        // capture, if any, whose own control takes a point over none of
-        // its children (Moho).
-        UIControl* const capture = registry.input_capture();
-        UIControl* const hit_root = capture ? capture : root_frame(L);
-        UIControl* target = mouse_target(L, registry, ev.mouse_x, ev.mouse_y);
-
-        // Mouse enter/exit tracking -- fire HandleEvent with MouseEnter/MouseExit
-        // FA's Button.HandleEvent expects {Type='MouseEnter'} and {Type='MouseExit'}.
-        // On a press or release too, not only on motion: a button made under the
-        // mouse earlier in this batch is told the mouse is over it before its click.
-        set_hover(L, target, ev);
-        if (target && target->destroyed()) target = nullptr;
-
         if (ev.type == UIEventType::MOUSE_MOTION) {
             hover_item_list(L, target, ev);
         }
@@ -778,37 +773,7 @@ void UIDispatch::dispatch_events(lua_State* L, UIControlRegistry& registry) {
             }
         }
 
-        // Dispatch to hit target, then walk up ancestors.
-        // If no one consumes a click, retry hit-test skipping the
-        // already-tried leaf — this lets sibling controls (e.g. Combo)
-        // receive events when an overlapping non-interactive control
-        // is on top in child order.
-        bool consumed = false;
-        std::unordered_set<UIControl*> skip_set;
-        std::unordered_set<UIControl*> told;
-        constexpr int kMaxRetries = 16;
-
-        for (int attempt = 0; attempt < kMaxRetries && !consumed; ++attempt) {
-            if (!target) break;
-
-            UIControl* c = target;
-            while (c) {
-                if (told.insert(c).second && fire_handle_event(L, c, ev)) {
-                    consumed = true;
-                    break;
-                }
-                c = c->parent();
-            }
-
-            // For clicks: retry with the non-consuming leaf skipped
-            if (!consumed && (is_press(ev.type) || ev.type == UIEventType::BUTTON_RELEASE)) {
-                skip_set.insert(target);
-                target =
-                    hit_root ? hit_test(L, hit_root, ev.mouse_x, ev.mouse_y, &skip_set) : nullptr;
-            } else {
-                break;
-            }
-        }
+        post_event(L, target, ev);
     }
 }
 

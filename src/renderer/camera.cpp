@@ -427,6 +427,7 @@ std::array<f32, 3> Camera::direction() const {
 void Camera::pan(f32 dx, f32 dy) {
     // CameraPan: along the view's right for x, its up flattened onto the
     // ground for y, a pixel the zoom over the view's width
+    target_nothing();
     const std::array<f32, 16> v = view();
     const f32 right[3] = {v[0], v[4], v[8]};
     f32 fx = v[1];
@@ -545,7 +546,7 @@ void Camera::update_targets(f32 dt) {
 
 void Camera::update_basis(f32 seconds) {
     // UpdateBasis: the target zoom glides toward the zoom asked for in log2
-    // space, by at most (|delta| * 8 + 1) a second
+    // space, by at most (|delta| * 5 + 0.5) a second
     const f32 start = target_zoom_;
     const f32 log_start = std::log2(start);
     const f32 delta = std::log2(near_zoom_) - log_start;
@@ -783,7 +784,8 @@ void Camera::apply(const CameraInput& in, f64 dt) {
         }
     }
 
-    // The screen's edges and the arrow keys pan, a fixed step a frame
+    // The screen's edges and the arrow keys pan, a fixed step a frame; in a
+    // cinematic nothing pans (Moho's CameraImpl::CameraPan)
     f32 px = 0.0f;
     f32 py = 0.0f;
     // (each as its option allows: ui_ScreenEdgeScrollView,
@@ -800,7 +802,9 @@ void Camera::apply(const CameraInput& in, f64 dt) {
         if (in.left) px += pan_speed;
         if (in.right) px -= pan_speed;
     }
-    if (!in.alt && (px != 0.0f || py != 0.0f)) pan(px, py);
+    if (!in.alt && !in.nis && (px != 0.0f || py != 0.0f)) {
+        pan(px, py);
+    }
 
     // The middle button drags the ground (CameraDragger, which pins the
     // pointer from its press), from over the world; letting go turns a
@@ -808,7 +812,9 @@ void Camera::apply(const CameraInput& in, f64 dt) {
     if (in.middle && (dragging_ || mouse_enabled_)) {
         // (pinned, the scrub's sign is in dx already)
         const f32 sign = !in.pinned && invert_middle_ ? -1.0f : 1.0f;
-        if (dragging_ && !in.nis) pan(sign * dx, sign * dy);
+        if (dragging_ && moved && !in.nis) {
+            pan(sign * dx, sign * dy);
+        }
         dragging_ = true;
     } else if (dragging_) {
         dragging_ = false;

@@ -16,6 +16,7 @@
 #include "lua/user_bindings.hpp"
 #include "map/heightmap.hpp"
 #include "renderer/camera.hpp"
+#include "renderer/frustum.hpp"
 #include "renderer/input_handler.hpp"
 #include "sim/army_brain.hpp"
 #include "sim/bone_data.hpp"
@@ -39,6 +40,7 @@ extern "C" {
 }
 
 #include <array>
+#include <cmath>
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -858,6 +860,35 @@ TEST_CASE("Only a SELECTABLE unit can be selected", "[selection]") {
     CHECK_FALSE(osc::renderer::selectable(beacon));
     beacon.add_category("SELECTABLE");
     CHECK(osc::renderer::selectable(beacon));
+}
+
+TEST_CASE("A unit is in view when its mesh's box meets the view, else when its position is in it",
+          "[selection]") {
+    osc::renderer::Camera camera;
+    camera.init(512.0f, 512.0f);
+    camera.set_target(256.0f, 256.0f);
+    camera.set_zoom(100.0f);
+    const osc::renderer::Frustum view(camera.view_proj(16.0f / 9.0f));
+    const osc::sim::Vector3 off{256.0f + 70.0f, 0.0f, 256.0f};
+    REQUIRE_FALSE(view.is_sphere_visible(off.x, off.y, off.z, 0.0f));
+
+    osc::sim::BoneData small_model;
+    small_model.mesh_bounds = osc::sim::MeshBounds{{-1.0f, 0.0f, -1.0f}, {1.0f, 2.0f, 1.0f}};
+    osc::sim::BoneData large_model;
+    large_model.mesh_bounds = osc::sim::MeshBounds{{-40.0f, 0.0f, -4.0f}, {40.0f, 8.0f, 4.0f}};
+    osc::sim::Unit unit;
+    unit.set_position(off);
+    CHECK_FALSE(osc::renderer::in_view(view, unit));
+    unit.set_bone_data(&small_model);
+    CHECK_FALSE(osc::renderer::in_view(view, unit));
+    unit.set_bone_data(&large_model);
+    CHECK(osc::renderer::in_view(view, unit));
+    unit.set_orientation({0.0f, std::sqrt(0.5f), 0.0f, std::sqrt(0.5f)});
+    CHECK_FALSE(osc::renderer::in_view(view, unit));
+
+    osc::sim::Unit centred;
+    centred.set_position({256.0f, 0.0f, 256.0f});
+    CHECK(osc::renderer::in_view(view, centred));
 }
 
 TEST_CASE("A unit aboard can't be selected, unless a POD or a structure", "[selection]") {

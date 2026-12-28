@@ -168,11 +168,11 @@ void test_camera(TestContext& ctx) {
                                 live.focus_y(), ground_mid));
     }
 
-    // Test 7: forty notches of the wheel ask a quarter of the zoom; it glides
+    // Test 7: five notches of the wheel ask a quarter of the zoom; it glides
     // there, tilting the view down to the zoom's pitch as it comes
     {
         live.set_pivot(sw * 0.5f, sh * 0.5f);
-        live.zoom(40.0f);
+        live.zoom(5.0f);
         const f32 want = max_zoom * 0.25f;
         f32 prev_zoom = live.zoom();
         f32 prev_pitch = live.pitch();

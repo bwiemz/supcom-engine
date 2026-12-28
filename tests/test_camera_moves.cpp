@@ -331,6 +331,55 @@ TEST_CASE("The camera tells its tracking as it starts and stops following", "[ca
     CHECK(told == std::vector<bool>{true, true});
 }
 
+TEST_CASE("A pan by the screen's edge, the arrow keys or the middle button lets go of the "
+          "entities followed, outside a cinematic",
+          "[camera][moves]") {
+    const map::Heightmap ground = flat();
+    CameraEntityPose unit;
+    unit.pos = {90.0f, kGround, 90.0f};
+    CameraInput edge;
+    edge.at_left = true;
+    CameraInput keys;
+    keys.up = true;
+    CameraInput drag;
+    drag.middle = true;
+    for (const bool nis : {false, true}) {
+        for (CameraInput in : {edge, keys, drag}) {
+            INFO("cinematic " << nis << ", edge " << in.at_left << ", keys " << in.up);
+            Camera cam = camera_over(ground);
+            cam.set_entity_lookup([&](sim::EntityId, CameraEntityPose& out) {
+                out = unit;
+                return true;
+            });
+            std::vector<bool> told;
+            cam.set_tracking_listener([&](bool tracking) { told.push_back(tracking); });
+            cam.target_entities({ent(7)}, true, 50.0f, 0.0f);
+            in.nis = nis;
+            in.mouse_x = 500.0f;
+            in.mouse_y = 400.0f;
+            cam.apply(in, 0.0);
+            if (in.middle) {
+                cam.apply(in, 0.0);
+                CHECK(cam.target_entity() == ent(7));
+                in.mouse_x = 532.0f;
+                cam.apply(in, 0.0);
+            }
+            cam.frame(1.0 / 60.0);
+            if (nis) {
+                CHECK(cam.target_entity() == ent(7));
+                CHECK(told == std::vector<bool>{true});
+                CHECK_THAT(cam.target_x(), WithinAbs(90.0, 1e-3));
+                CHECK_THAT(cam.target_z(), WithinAbs(90.0, 1e-3));
+            } else {
+                CHECK(cam.target_entity() == sim::EntityId());
+                CHECK(cam.target_type() == CameraTarget::Location);
+                CHECK(told == std::vector<bool>{true, false});
+                CHECK(std::abs(cam.target_x() - 90.0f) + std::abs(cam.target_z() - 90.0f) > 1.0f);
+            }
+        }
+    }
+}
+
 TEST_CASE("The nose camera looks along its entity (M217g)", "[camera][moves]") {
     const map::Heightmap ground = flat();
     Camera cam = camera_over(ground);
