@@ -45,9 +45,15 @@
       ]
     },
     "mimalloc": {
-      "description": "Optional mimalloc allocator override (pair with -DOSC_MIMALLOC=ON)",
+      "description": "mimalloc in place of malloc on Linux (pair with -DOSC_MIMALLOC=ON)",
       "dependencies": [
-        "mimalloc"
+        {
+          "name": "mimalloc",
+          "features": [
+            "override"
+          ],
+          "platform": "linux"
+        }
       ]
     }
   }
