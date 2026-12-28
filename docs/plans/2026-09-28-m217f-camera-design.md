@@ -104,6 +104,9 @@ Both follow the log of the target zoom:
 ### Moves
 
 - **Pan (`CameraPan(dx, dy)`, in pixels):**
+  - Nothing pans in a cinematic (`gamemain.IsNISMode()`). Otherwise the
+    camera first targets nothing (`TargetNothing`): it lets go of the
+    entities it follows, and its target is a place.
   - The target moves by `(zoom / viewportWidth) · cam_PanSpeed` a pixel.
   - It moves against the view's right for dx, and along its up, flattened
     onto the ground, for dy.

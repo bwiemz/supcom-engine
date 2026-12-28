@@ -427,6 +427,7 @@ std::array<f32, 3> Camera::direction() const {
 void Camera::pan(f32 dx, f32 dy) {
     // CameraPan: along the view's right for x, its up flattened onto the
     // ground for y, a pixel the zoom over the view's width
+    target_nothing();
     const std::array<f32, 16> v = view();
     const f32 right[3] = {v[0], v[4], v[8]};
     f32 fx = v[1];
@@ -811,7 +812,9 @@ void Camera::apply(const CameraInput& in, f64 dt) {
     if (in.middle && (dragging_ || mouse_enabled_)) {
         // (pinned, the scrub's sign is in dx already)
         const f32 sign = !in.pinned && invert_middle_ ? -1.0f : 1.0f;
-        if (dragging_ && !in.nis) pan(sign * dx, sign * dy);
+        if (dragging_ && moved && !in.nis) {
+            pan(sign * dx, sign * dy);
+        }
         dragging_ = true;
     } else if (dragging_) {
         dragging_ = false;
