@@ -282,6 +282,52 @@ TEST_CASE("A unit aboard hangs by its AttachPoint, turned as that is in its mode
     }
 }
 
+TEST_CASE("A unit waits for its transport twice the transport's bone out from the pickup, "
+          "whether or not the transport's pose is complete",
+          "[attach]") {
+    const std::vector<Joint> ferry_joints{
+        {"root", {{0.3f, 1.7f, -0.9f}, about_y(0.6f)}},
+        {"Attachpoint01",
+         {{3.7f, -0.35f, 5.3f}, quat_normalized_moho({0.05f, 0.1f, -0.02f, 1.0f})}},
+        {"Engine", {{-1.2f, 0.3f, 0.8f}, kLevel}},
+        {"Attachpoint02", {{-3.7f, -0.35f, 5.3f}, kLevel}}};
+    Scene scene;
+    Unit& ferry = scene.make("ferry", ferry_joints, {{400.3f, 21.7f, 433.1f}, tilted()}, 1.6f);
+    BoneData& bones = *scene.skeletons.back();
+    bones.model_scale = 0.07f;
+    REQUIRE(ferry.transport_slots()->attach_point_count() == 2);
+    auto& rotator = static_cast<RotateManipulator&>(
+        *ferry.add_manipulator(std::make_unique<RotateManipulator>()));
+    rotator.set_bone_index(2);
+    rotator.set_axis({0, 1, 0});
+    rotator.set_speed(90.0f);
+    rotator.set_target_speed(90.0f);
+    ferry.tick_manipulators(0.1f, nullptr);
+    REQUIRE(ferry.pose_awaited());
+
+    BonePose bone = at_of(ferry);
+    for (const i32 i : {0, 1}) {
+        const BoneInfo& info = bones.bones[static_cast<size_t>(i)];
+        bone = compose_moho(
+            {vec3_scaled(info.local_position, bones.model_scale), info.local_rotation}, bone);
+    }
+    const Vector3 centre{3.7f, 9.4f, 1.2f};
+    const Quaternion facing = about_y(2.3f);
+    const Vector3 out =
+        mult_quad_vec(facing, compose_moho(bone, inverse_moho(at_of(ferry))).position);
+    const Vector3 want{centre.x + out.x * 2.0f, centre.y, centre.z + out.z * 2.0f};
+
+    const Vector3 awaited = pickup_wait_point(ferry, 1, centre, facing);
+    ferry.ensure_pose();
+    REQUIRE_FALSE(ferry.pose_awaited());
+    const Vector3 complete = pickup_wait_point(ferry, 1, centre, facing);
+    for (const Vector3& got : {awaited, complete}) {
+        CHECK(got.x == want.x);
+        CHECK(got.y == want.y);
+        CHECK(got.z == want.z);
+    }
+}
+
 TEST_CASE("A stored unit's centre is on its carrier's, turned as the carrier", "[attach]") {
     for (const bool level : {true, false}) {
         CAPTURE(level);

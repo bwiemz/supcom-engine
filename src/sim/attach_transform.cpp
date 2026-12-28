@@ -4,6 +4,7 @@
 #include "sim/bone_data.hpp"
 #include "sim/flight_math.hpp"
 #include "sim/pose.hpp"
+#include "sim/transport_slots.hpp"
 #include "sim/unit.hpp"
 
 namespace osc::sim {
@@ -26,6 +27,16 @@ BonePose unit_bone_local_transform(const Unit& unit, i32 bone) {
                             inverse_moho({unit.pending_position(), unit.pending_orientation()}));
     }
     return {{0.0f, bone == -1 ? unit.size_y() * 0.5f : 0.0f, 0.0f}, Quaternion{}};
+}
+
+Vector3 pickup_wait_point(const Unit& transport, i32 bone, const Vector3& centre,
+                          const Quaternion& facing) {
+    if (const TransportSlots* slots = transport.built_transport_slots();
+        slots && slots->attach_point_count() == 1) {
+        return centre;
+    }
+    const Vector3 out = mult_quad_vec(facing, unit_bone_local_transform(transport, bone).position);
+    return {centre.x + out.x * 2.0f, centre.y, centre.z + out.z * 2.0f};
 }
 
 f32 bone_heading(const Unit& platform, i32 bone) {
