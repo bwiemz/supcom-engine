@@ -121,6 +121,9 @@ add_executable(osc_integration
 target_include_directories(osc_integration PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/runner ${CMAKE_CURRENT_SOURCE_DIR}/..)
 target_link_libraries(osc_integration PRIVATE osc::warnings osc::app)
+if(OSC_MIMALLOC)
+    target_link_libraries(osc_integration PRIVATE mimalloc-static)
+endif()
 # Beside opensupcom (on Windows with the same DLLs, which the cross-OS
 # check's artifact carries); crash backtraces show function names.
 set_target_properties(osc_integration PROPERTIES
@@ -184,6 +187,18 @@ endif()
 add_test(NAME cli.help COMMAND opensupcom --help)
 add_test(NAME cli.integration_help COMMAND osc_integration --help)
 set_tests_properties(cli.help cli.integration_help PROPERTIES LABELS cli TIMEOUT 60)
+
+if(OSC_MIMALLOC)
+    foreach(_bin opensupcom osc_integration)
+        add_test(NAME alloc.mimalloc_${_bin}
+                 COMMAND ${CMAKE_COMMAND} -E env LD_BIND_NOW=1 LD_DEBUG=bindings
+                         $<TARGET_FILE:${_bin}> --version)
+        set_tests_properties(alloc.mimalloc_${_bin} PROPERTIES
+            LABELS alloc TIMEOUT 60
+            PASS_REGULAR_EXPRESSION "/${_bin} \\[0\\]: normal symbol `malloc'"
+            FAIL_REGULAR_EXPRESSION "/libc\\.so\\.6 \\[0\\]: normal symbol `malloc'")
+    endforeach()
+endif()
 
 # ── Data-backed modes (need Forged Alliance) ───────────────────────────────
 set(OSC_TEST_MAP "/maps/SCMP_009/SCMP_009_scenario.lua"

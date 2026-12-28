@@ -115,7 +115,7 @@ cd build && cpack -G ZIP -C Release -B ../dist
 
 - **`-DOSC_LTO=ON`**: Link-Time Optimization (LTO on GCC/MSVC, ThinLTO on Clang) for `Release`/`RelWithDebInfo`. Enabled in release packages; `osc_fdlibm` automatically opts out to preserve IEEE determinism.
 - **`-DOSC_PGO_GENERATE=<dir>` / `-DOSC_PGO_USE=<path>`**: Two-pass Profile-Guided Optimization (mutually exclusive). Train on a representative workload (e.g. `tools/bench.py`) and rebuild with `-DOSC_PGO_USE` pointing at the collected profiles.
-- **`-DOSC_MIMALLOC=ON`**: Links `mimalloc` as the allocator override for `opensupcom` when available on the system or in vcpkg.
+- **`-DOSC_MIMALLOC=ON`** (Linux, with `-DVCPKG_MANIFEST_FEATURES=mimalloc`): mimalloc in place of malloc in `opensupcom` and `osc_integration`. The tests `alloc.mimalloc_*` check that `malloc` binds to the program, not to libc.
 - **`linux-tsan` preset** (`-DOSC_SANITIZE=thread`): Builds with ThreadSanitizer to check for data races across worker threads, network threads, and async loaders.
 - **`linux-fuzz` preset** (`-DOSC_BUILD_FUZZERS=ON`, Clang): Builds libFuzzer harnesses under `fuzz/` (`fuzz_sca`, `fuzz_scm`, `fuzz_dds`, `fuzz_scmap`, `fuzz_sfd`, `fuzz_wire`, `fuzz_lobby_wire`, `fuzz_reliable_udp`) with ASan/UBSan coverage instrumentation.
 
