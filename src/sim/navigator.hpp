@@ -28,7 +28,7 @@ class SimState;
 class Unit;
 struct UnitStepPrepass;
 
-class Navigator {
+class Navigator : private path::PathNavigator::Owner {
     friend struct StateIO; // snapshots (state_io.hpp)
 public:
     /// Idle: no goal. Moving: following a path. WaitingForPath: the per-tick
@@ -144,10 +144,12 @@ public:
     void set_speed_through_goal(bool b);
 
     /// `owner`: the unit it moves, whose starts and stops the sim hears of.
-    void set_sim_state(SimState* sim, const Entity* owner = nullptr) {
+    void set_sim_state(SimState* sim, Entity* owner = nullptr) {
         sim_ = sim;
         owner_ = owner;
+        moho_.set_owner(this);
     }
+    bool takes_moho_goals() const;
     SimState* sim_state() const { return sim_; }
 
     /// Following, or about to follow, a path as Moho's units do (roadmap
@@ -295,6 +297,8 @@ private:
     void drive_spline(Unit& unit, f32 max_speed, f64 dt, const map::Terrain* terrain);
     /// Drop the Moho path, if any.
     void reset_moho(bool keep_spline = false);
+    void on_path_reset() override;
+    void on_path_request(path::PathNavigator& nav) override;
     /// The goal by the grid pathfinder (set_goal's own way, and Moho
     /// pathing's for a unit with no footprint class).
     void set_goal_grid(const Vector3& pos, const map::Pathfinder* pathfinder,
@@ -320,7 +324,7 @@ private:
 
     // What every unit's navigator is asked each tick, in one cache line, then what a drive reads.
     SimState* sim_ = nullptr;
-    const Entity* owner_ = nullptr;
+    Entity* owner_ = nullptr;
     Vector3 goal_;
     Vector3 last_pos_{};       ///< where it was last update (Moho's last transform)
     u32 steer_epoch_ = 0; ///< transient mutation epoch (spline + collision) for parallel check_moho
