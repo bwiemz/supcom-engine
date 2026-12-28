@@ -2445,3 +2445,22 @@ TEST_CASE("A factory down a chain looks through another once that one's assist h
                    : "IssueFactoryAssist({f1}, f2)");
     CHECK(h.begins(*h.f[0]) == given + (together ? 13 : 7));
 }
+
+TEST_CASE("A factory assisting another passes over an order it may not build", "[session][rules]") {
+    const bool restricted = GENERATE(false, true);
+    CAPTURE(restricted);
+    AssistHarness h(2);
+    h.f[0]->set_paused(true);
+    if (restricted) {
+        h.run("moho.unit_methods.AddBuildRestriction(f2, categories.EXPERIMENTAL)");
+    }
+    h.run("IssueBuildFactory({f1}, 'test_tank', 1)\n"
+          "IssueBuildFactory({f1}, 'test_experimental', 1)\n"
+          "IssueBuildFactory({f1}, 'test_tank', 1)\n"
+          "IssueFactoryAssist({f2}, f1)");
+    CHECK(h.begins(*h.f[1]) == 7);
+    CHECK(h.sim.entity_registry().find(h.f[1]->build_target_id())->blueprint_id() ==
+          (restricted ? "test_tank" : "test_experimental"));
+    CHECK(factory_orders(*h.f[0]) ==
+          (restricted ? "test_tank test_experimental" : "test_tank test_tank"));
+}

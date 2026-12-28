@@ -4074,11 +4074,12 @@ OrderStep Unit::guard_factory_queue(UnitCommand& cmd, Unit& target_unit, f64 dt,
         if (i == 0 && !spare && !(lone && repeats)) {
             continue;
         }
-        if (!blueprint_can_build(L, blueprint_id(), queue[i].blueprint_id)) continue;
         UnitCommand build;
         build.type = CommandType::BuildFactory;
         build.blueprint_id = queue[i].blueprint_id;
-        const bool may_build = unit_can_build(L, *this, build, ctx);
+        if (!unit_can_build(L, *this, build, ctx)) {
+            continue;
+        }
         // One of an order with more is counted off it; else the order
         // is taken.
         if (spare) {
@@ -4091,16 +4092,10 @@ OrderStep Unit::guard_factory_queue(UnitCommand& cmd, Unit& target_unit, f64 dt,
             queue.erase(queue.begin() + static_cast<std::ptrdiff_t>(i));
             // A repeating factory has the order sent round, its count
             // back at its most (Moho's MoveCommandToBackOfQueue)
-            if (repeats && may_build) {
+            if (repeats) {
                 taken.count = std::max(taken.max_count, 1);
                 queue.push_back(std::move(taken));
             }
-        }
-        // Taken even if the factory may not build it, as Moho's build task
-        // fails after the take; such an order is dropped, repeating or
-        // not, as that factory drops it when it comes to it.
-        if (!may_build) {
-            break;
         }
         cmd.patrol_scan = 0;
         cmd.assigned_id = source->entity_id();
