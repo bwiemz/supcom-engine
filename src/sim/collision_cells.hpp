@@ -36,10 +36,6 @@ public:
     bool initialized() const { return width_ > 0 && height_ > 0; }
     i32 width() const { return width_; }
     i32 height() const { return height_; }
-    /// True if any unit is linked with non-finite collision bounds or zero cell extent
-    /// (w == 0 || h == 0), so spatial callers that expect every live unit in its cells
-    /// can fall back cleanly.
-    bool has_unindexed_units() const { return !units_.unindexed.empty(); }
     /// Units whose collision bounds were non-finite or zero-extent (outside cells).
     const std::vector<const Entity*>& unindexed_units() const { return units_.unindexed; }
     /// Empty every cell, keeping their size (a snapshot's load refills them).
