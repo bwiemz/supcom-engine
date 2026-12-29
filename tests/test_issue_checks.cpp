@@ -10,6 +10,7 @@
 #include "sim/state_io.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
+#include "sim/weapon.hpp"
 
 extern "C" {
 #include <lua.h>
@@ -549,6 +550,56 @@ TEST_CASE("A dead unit takes no order, nor a Stop that clears its queue", "[rout
             kept.push_back(cmd.command_id);
         }
         CHECK(kept == (c.life == Life::Alive ? std::vector<osc::u32>{} : std::vector{queued}));
+    }
+}
+
+TEST_CASE("A unit being built takes a Stop into its queue if it takes orders, and hears it once "
+          "finished",
+          "[routing]") {
+    struct Case {
+        bool built;
+        bool factory;
+    };
+    for (const bool player : {false, true}) {
+        for (const Case c : {Case{true, false}, Case{false, true}, Case{false, false}}) {
+            CAPTURE(c.built, c.factory, player);
+            IssueWorld w;
+            Unit& u = c.factory ? w.make(0, {"FACTORY"}, "RULEUMT_None", {10.0f, 0.0f, 10.0f})
+                                : w.make(0, {}, "RULEUMT_None", {10.0f, 0.0f, 10.0f});
+            auto launcher = std::make_unique<osc::sim::Weapon>();
+            launcher->enabled = true;
+            launcher->counted_projectile = true;
+            u.add_weapon(std::move(launcher));
+            u.set_auto_mode(true);
+            u.set_is_being_built(!c.built);
+            UnitCommand move;
+            move.type = CommandType::Move;
+            move.target_pos = {50.0f, 0.0f, 50.0f};
+            move.command_id = 7;
+            u.push_command(move, false);
+            UnitCommand stop;
+            stop.type = CommandType::Stop;
+            if (player) {
+                w.sim.schedule_command(0, {u.entity_id()}, stop, true);
+                w.sim.tick();
+            } else {
+                w.sim.route_command({u.entity_id()}, stop, true);
+            }
+            std::vector<CommandType> queued;
+            for (const UnitCommand& cmd : u.command_queue()) {
+                queued.push_back(cmd.type);
+            }
+            const std::vector<CommandType> expected = c.built     ? std::vector<CommandType>{}
+                                                      : c.factory ? std::vector{CommandType::Stop}
+                                                                  : std::vector{CommandType::Move};
+            CHECK(queued == expected);
+            CHECK(u.auto_mode() == !c.built);
+            if (!c.built) {
+                u.set_is_being_built(false);
+                w.sim.tick();
+                CHECK(u.auto_mode() == !c.factory);
+            }
+        }
     }
 }
 

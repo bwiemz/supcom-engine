@@ -2333,7 +2333,7 @@ u32 SimState::route_command(const std::vector<EntityId>& unit_ids, const UnitCom
         if (unit->dead()) {
             continue;
         }
-        if (issued.type == CommandType::Stop && clear_existing) {
+        if (issued.type == CommandType::Stop && clear_existing && !unit->is_being_built()) {
             stop_unit(*unit);
         } else if (!apply_silo_build(*unit, issued) &&
                    issue_takes(*unit, issued, clear_existing, issue_ids, &repeat_batch)) {
@@ -3462,7 +3462,8 @@ void SimState::dispatch_due_commands() {
             if (unit->dead()) {
                 continue;
             }
-            if (sc.command.type == CommandType::Stop && sc.clear_existing) {
+            if (sc.command.type == CommandType::Stop && sc.clear_existing &&
+                !unit->is_being_built()) {
                 stop_unit(*unit);
                 continue;
             }
