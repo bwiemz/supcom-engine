@@ -330,6 +330,12 @@ void set_command_target(SimState& sim, lua_State* L, const SimCallbackEntry& cb)
     std::vector<SimState::CommandToRetarget> orders;
     std::vector<std::pair<Unit*, UnitCommand*>> heads;
     std::vector<std::pair<Unit*, UnitCommand*>> walks;
+    struct Help {
+        Unit* unit;
+        UnitCommand* task;
+        const UnitCommand* guard;
+    };
+    std::vector<Help> helps;
     const auto id = static_cast<u32>(*command);
     for (const auto& [u, c] : orders_with_id(sim, id)) {
         if (c->from_patrol || c->from_guard) {
@@ -343,6 +349,15 @@ void set_command_target(SimState& sim, lua_State* L, const SimCallbackEntry& cb)
         if (u->walks_for(*c, sim.entity_registry())) {
             walks.emplace_back(u, c);
         }
+        // CUnitReclaimTask::OnEvent: a guard's reclaim listens to its Guard's command
+        if (c->type == CommandType::Guard) {
+            for (UnitCommand* task : u->commands_with_id(id)) {
+                if (task->from_guard && task->type == CommandType::Reclaim &&
+                    &u->command_queue().front() == task) {
+                    helps.push_back({u, task, c});
+                }
+            }
+        }
     }
     std::optional<std::pair<f32, f32>> footprint;
     if (!orders.empty() && orders.front().command->type == CommandType::BuildMobile) {
@@ -351,6 +366,13 @@ void set_command_target(SimState& sim, lua_State* L, const SimCallbackEntry& cb)
     if (!sim.retarget_command(cb, orders, footprint, &sim.random())) {
         return;
     }
+    for (const Help& h : helps) {
+        h.task->target_id = h.guard->target_id;
+        h.task->blip = h.guard->blip;
+        h.task->target_pos = h.guard->target_pos;
+        h.task->target_point = h.guard->target_point;
+        forget_target(*h.task);
+    }
     for (const auto& [u, c] : heads) {
         if (!u->destroyed()) {
             if (c->begun && wakes_on_retarget(c->type)) {
@@ -358,6 +380,16 @@ void set_command_target(SimState& sim, lua_State* L, const SimCallbackEntry& cb)
             }
             u->end_moved_work(*c, L, sim.entity_registry());
         }
+    }
+    for (const Help& h : helps) {
+        if (h.unit->destroyed() || h.unit->command_queue().empty() ||
+            &h.unit->command_queue().front() != h.task) {
+            continue;
+        }
+        if (h.task->begun) {
+            h.unit->wake_orders();
+        }
+        h.unit->end_moved_work(*h.task, L, sim.entity_registry());
     }
     SimContext ctx = sim.sim_context();
     ctx.L = L;
