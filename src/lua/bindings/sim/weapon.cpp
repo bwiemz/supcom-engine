@@ -137,6 +137,10 @@ static int weapon_GetCurrentTarget(lua_State* L) {
     }
     auto* sim = get_sim(L);
     if (!sim) { lua_pushnil(L); return 1; }
+    if (w->target_blip) {
+        sim->push_blip(L, w->target_blip);
+        return 1;
+    }
     auto* target = sim->entity_registry().find(w->target_entity_id);
     if (!target || target->destroyed() || target->lua_table_ref() < 0) {
         lua_pushnil(L);
@@ -219,7 +223,7 @@ static int weapon_SetTargetEntity(lua_State* L) {
         (void)unit.pick_target_point(sim->entity_registry().sim_random());
     }
     w->set_target_entity(target->entity_id());
-    if (sim && w->aim_spot_target != w->target_entity_id) {
+    if (sim && w->aim_spot_target != w->target_key()) {
         w->pick_aim_spot(sim->entity_registry(), sim);
     }
     target_changed(L, *w, previous);
@@ -454,7 +458,7 @@ static int weapon_TransferTarget(lua_State* L) {
     if (!src->target_entity_id && src->has_ground_target) {
         dst->set_target_ground(src->ground_target);
     } else {
-        dst->set_target_entity(src->target_entity_id);
+        dst->set_target_entity(src->target_entity_id, src->target_blip);
     }
     dst->shots_at_target = 0;
     if (sim) dst->pick_aim_spot(sim->entity_registry(), sim);
