@@ -3485,6 +3485,7 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
         if (!still_heads(cmd, order_id)) return OrderStep::Next;
         return std::nullopt;
     };
+    const bool walked_up = cmd.prepared;
     cmd.prepared = false;
     // Its help is a task of its own above the guard: one under way here is an order's gone.
     if (is_reclaiming()) {
@@ -3509,16 +3510,14 @@ OrderStep Unit::order_guard(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_
     const bool rebuilder = has_category(kRebuilder);
     auto* target = registry.find(cmd.target_id);
     if (!target || target->destroyed() || !target->is_unit()) {
+        if (!rebuilder || cmd.guard_bound) {
+            return guard_outlives_ward(cmd, walked_up, dt, ctx, econ_eff);
+        }
         end_guard_build(registry, L); // scripts may run: `cmd` may be gone
         if (const auto step = lost()) {
             return *step;
         }
-        if (rebuilder && !cmd.guard_bound) {
-            return order_guard_point(cmd, ctx);
-        }
-        release_navigator(); // the walk to it ends too
-        command_queue_.pop_front();
-        return OrderStep::Next;
+        return order_guard_point(cmd, ctx);
     }
     auto* target_unit = static_cast<Unit*>(target);
     if (rebuilder) cmd.target_pos = target_unit->position(); // where it stood, should it go
@@ -3982,8 +3981,36 @@ OrderStep Unit::start_assist_build(UnitCommand& cmd, SimContext& ctx) {
     return OrderStep::Hold;
 }
 
-OrderStep Unit::guard_factory_queue(UnitCommand& cmd, Unit& target_unit, f64 dt, SimContext& ctx,
+OrderStep Unit::guard_outlives_ward(UnitCommand& cmd, bool walked_up, f64 dt, SimContext& ctx,
                                     f32 econ_eff) {
+    if (walked_up) {
+        cmd.prepared = approach_update(ctx);
+        if (cmd.prepared) {
+            return OrderStep::Hold;
+        }
+        free_order_reservation(ctx.sim);
+    } else if (const auto step = guard_factory_build(cmd, dt, ctx, econ_eff)) {
+        return *step;
+    } else if (cmd.patrol_scan > 0) {
+        --cmd.patrol_scan;
+        if (navigator_.busy()) {
+            nav_update();
+        }
+        return OrderStep::Hold;
+    }
+    const u32 order_id = cmd.command_id;
+    end_guard_build(ctx.registry, ctx.L);
+    if (order_step_ended()) {
+        return OrderStep::Gone;
+    }
+    if (!still_heads(cmd, order_id)) {
+        return OrderStep::Next;
+    }
+    return end_guard();
+}
+
+std::optional<OrderStep> Unit::guard_factory_build(UnitCommand& cmd, f64 dt, SimContext& ctx,
+                                                   f32 econ_eff) {
     auto& registry = ctx.registry;
     auto* L = ctx.L;
     if (factory_assist_build_ && assist_rolloff_wait_ > 0) {
@@ -4019,6 +4046,16 @@ OrderStep Unit::guard_factory_queue(UnitCommand& cmd, Unit& target_unit, f64 dt,
     if (structure_cold_ && !structure_cold_->assist_pending_bp.empty()) {
         return start_assist_build(cmd, ctx);
     }
+    return std::nullopt;
+}
+
+OrderStep Unit::guard_factory_queue(UnitCommand& cmd, Unit& target_unit, f64 dt, SimContext& ctx,
+                                    f32 econ_eff) {
+    if (const auto step = guard_factory_build(cmd, dt, ctx, econ_eff)) {
+        return *step;
+    }
+    auto& registry = ctx.registry;
+    auto* L = ctx.L;
     if (waits_out_task(cmd)) {
         return OrderStep::Hold;
     }
