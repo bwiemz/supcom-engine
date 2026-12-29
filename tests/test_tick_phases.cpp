@@ -3546,13 +3546,18 @@ TEST_CASE("An order on a blip acts on its unit, in sight or only on radar",
 }
 
 TEST_CASE("An attack on a blip whose unit is gone goes to the blip's place and ends there within "
-          "the attacker's reach",
+          "the attacker's reach, or ends at once with no DIRECTFIRE",
           "[tick-phases][recon][blip][commands]") {
     const bool died_first = GENERATE(true, false);
+    const bool direct_fire = GENERATE(true, false);
+    CAPTURE(died_first, direct_fire);
     Recon w(2);
     w.eye("eye", 0, 100.0f, 100.0f, "Vision", 20.0f);
     Unit& a = w.make("a", "tank", 1, 60.0f, 100.0f);
     w.arm(a, nullptr);
+    if (direct_fire) {
+        a.add_category("DIRECTFIRE");
+    }
     REQUIRE(w.run("Plain.OnKilled = function(self) EM.Destroy(self) end"));
     const osc::sim::EntityId target =
         w.make("s", died_first ? "block" : "tank", 2, 110.0f, 100.0f).entity_id();
@@ -3575,11 +3580,14 @@ TEST_CASE("An attack on a blip whose unit is gone goes to the blip's place and e
     const osc::sim::Vector3 place = w.sim.find_blip(blip_id)->position;
     w.sim.schedule_command(0, {a.entity_id()}, order(CommandType::Attack, blip_id), true);
     w.sim.tick();
-    REQUIRE_FALSE(a.command_queue().empty());
     if (!died_first) {
+        REQUIRE_FALSE(a.command_queue().empty());
         REQUIRE(w.run("s:Kill()"));
         w.sim.tick();
-        REQUIRE_FALSE(a.command_queue().empty());
+    }
+    REQUIRE(a.command_queue().empty() == !direct_fire);
+    if (!direct_fire) {
+        return;
     }
     CHECK(a.command_queue().front().target_pos.x == place.x);
     CHECK(a.command_queue().front().target_pos.z == place.z);
@@ -3587,18 +3595,23 @@ TEST_CASE("An attack on a blip whose unit is gone goes to the blip's place and e
                [&] { return a.command_queue().empty(); });
     const f32 dx = a.position().x - place.x;
     const f32 dz = a.position().z - place.z;
-    CHECK(dx * dx + dz * dz <= 30.0f * 30.0f);
+    CHECK(dx * dx + dz * dz < 30.0f * 30.0f);
     CHECK(dx * dx + dz * dz > 25.0f * 25.0f);
 }
 
-TEST_CASE("An attack on a blip with an order after it lasts while the blip does, its unit dead, "
-          "and one on the unit ends as the unit dies",
+TEST_CASE("A DIRECTFIRE unit's attack on a blip with an order after it lasts while the blip does, "
+          "its unit gone, and another's or one on the unit ends with the unit",
           "[tick-phases][recon][blip][commands]") {
     const bool on_blip = GENERATE(true, false);
+    const bool direct_fire = GENERATE(true, false);
+    CAPTURE(on_blip, direct_fire);
     Recon w(2);
     w.eye("eye", 0, 100.0f, 100.0f, "Vision", 20.0f);
     Unit& a = w.make("a", "tank", 1, 60.0f, 100.0f);
     w.arm(a, nullptr);
+    if (direct_fire) {
+        a.add_category("DIRECTFIRE");
+    }
     REQUIRE(w.run("Plain.OnKilled = function(self) EM.Destroy(self) end"));
     Unit& t = w.make("t", "tank", 2, 110.0f, 100.0f);
     w.tick_to(5);
@@ -3615,10 +3628,11 @@ TEST_CASE("An attack on a blip with an order after it lasts while the blip does,
     REQUIRE(a.command_queue().front().type == CommandType::Attack);
     REQUIRE(w.run("t:Kill()"));
     w.sim.tick();
-    CHECK(a.command_queue().front().type == (on_blip ? CommandType::Attack : CommandType::Move));
+    CHECK(a.command_queue().front().type ==
+          (on_blip && direct_fire ? CommandType::Attack : CommandType::Move));
     tick_until([&] { w.sim.tick(); }, "the move is next", 10,
                [&] { return a.command_queue().front().type == CommandType::Move; });
-    if (on_blip) {
+    if (on_blip && direct_fire) {
         CHECK_FALSE(w.sim.find_blip(blip_id));
     }
 }

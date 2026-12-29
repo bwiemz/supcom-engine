@@ -118,6 +118,26 @@ void tick(SimState& sim, Unit& u) {
     sim.tick();
 }
 
+/// Ticks till `u`'s attack ends: whether it ended the first tick its unit started within `reach`
+/// of (x, z), and aborted its move.
+bool ends_entering_reach(SimState& sim, Unit& u, f32 x, f32 z, f32 reach) {
+    const auto off = [&](const osc::sim::Vector3& at) { return std::hypot(at.x - x, at.z - z); };
+    osc::sim::Vector3 seen = u.position();
+    osc::sim::Vector3 before = seen;
+    tick_until(
+        [&] {
+            before = seen;
+            seen = u.position();
+            tick(sim, u);
+        },
+        "the attack ends", 200, [&] { return u.command_queue().empty(); });
+    return off(seen) < reach && off(before) >= reach && !u.navigator().busy();
+}
+
+bool attacks(const Unit& u) {
+    return !u.command_queue().empty() && u.command_queue().front().type == CommandType::Attack;
+}
+
 /// It has stopped, its attack in reach, weapon `i` on the target.
 bool at_rest_on(const Unit& u, size_t i, const Unit& target) {
     return !u.command_queue().empty() && u.command_queue().front().engaged &&
@@ -496,4 +516,126 @@ TEST_CASE("A structure's gun takes its attack's target out of reach at once, and
     tick_until([&] { tick(sim, *u); }, "the attack ends", 2,
                [&] { return u->command_queue().empty(); });
     CHECK(heard(g.L) == "got lost ");
+}
+
+TEST_CASE("An attack on a unit that dies on the way goes on till its unit is within a weapon's "
+          "reach of where the target was when the goal was last set",
+          "[attack-reach]") {
+    for (const bool moved : {false, true}) {
+        CAPTURE(moved);
+        LuaGuard g;
+        SimState sim(g.L, nullptr);
+        land(sim);
+        Unit* u = attacker(sim, 20.0f, 64.0f, {{10.0f, kSurface}});
+        Unit* target = foe(sim, 60.0f, 64.0f);
+        target->add_category("MOBILE");
+        attack(*u, *target);
+        tick(sim, *u);
+        if (moved) {
+            target->set_position({68.0f, 7.8f, 64.0f});
+            target->place_now();
+        }
+        tick(sim, *u);
+        target->begin_dying();
+        CHECK(ends_entering_reach(sim, *u, 60.0f, 64.0f, 10.0f));
+    }
+}
+
+TEST_CASE("An attack on a unit gone, the last order, goes on for a DIRECTFIRE unit to where the "
+          "target was, stays put if it was gone before the attack started, and ends at once for "
+          "another unit",
+          "[attack-reach]") {
+    for (const bool direct : {false, true}) {
+        for (const bool before : {false, true}) {
+            CAPTURE(direct, before);
+            LuaGuard g;
+            SimState sim(g.L, nullptr);
+            land(sim);
+            Unit* u = attacker(sim, 20.0f, 64.0f, {{10.0f, kSurface}});
+            if (direct) {
+                u->add_category("DIRECTFIRE");
+            }
+            Unit* target = foe(sim, 60.0f, 64.0f);
+            if (before) {
+                sim.entity_registry().destroy(*target);
+            }
+            attack(*u, *target);
+            if (!before) {
+                tick(sim, *u);
+                tick(sim, *u);
+                sim.entity_registry().destroy(*target);
+            }
+            tick(sim, *u);
+            CHECK(u->command_queue().empty() == !direct);
+            if (u->command_queue().empty()) {
+                continue;
+            }
+            if (!before) {
+                CHECK(ends_entering_reach(sim, *u, 60.0f, 64.0f, 10.0f));
+            } else {
+                for (int t = 0; t < 20; ++t) {
+                    tick(sim, *u);
+                }
+                CHECK_FALSE(u->command_queue().empty());
+                CHECK(u->position().x == 20.0f);
+                CHECK_FALSE(u->navigator().busy());
+            }
+        }
+    }
+}
+
+TEST_CASE("A guard's or a patrol's fight whose target dies on the way goes on, as a lone attack "
+          "does, unless another order follows its guard or patrol",
+          "[attack-reach]") {
+    for (const CommandType of : {CommandType::Attack, CommandType::Guard, CommandType::Patrol}) {
+        for (const bool more : {false, true}) {
+            CAPTURE(static_cast<int>(of), more);
+            LuaGuard g;
+            SimState sim(g.L, nullptr);
+            land(sim);
+            Unit* u = attacker(sim, 20.0f, 64.0f, {{10.0f, kSurface}});
+            Unit* target = foe(sim, 60.0f, 64.0f);
+            UnitCommand fight;
+            fight.type = CommandType::Attack;
+            fight.target_id = target->entity_id();
+            fight.target_pos = target->position();
+            fight.from_guard = of == CommandType::Guard;
+            fight.from_patrol = of == CommandType::Patrol;
+            u->push_command(fight, true);
+            if (of != CommandType::Attack) {
+                UnitCommand order;
+                order.type = of;
+                order.target_pos = u->position();
+                u->push_command(order, false);
+            }
+            if (more) {
+                UnitCommand move;
+                move.type = CommandType::Move;
+                move.target_pos = {20.0f, 7.8f, 100.0f};
+                u->push_command(move, false);
+            }
+            tick(sim, *u);
+            tick(sim, *u);
+            target->begin_dying();
+            tick(sim, *u);
+            REQUIRE(attacks(*u) == !more);
+            if (more) {
+                continue;
+            }
+            const auto off = [&](const osc::sim::Vector3& at) {
+                return std::hypot(at.x - 60.0f, at.z - 64.0f);
+            };
+            osc::sim::Vector3 seen = u->position();
+            osc::sim::Vector3 before = seen;
+            tick_until(
+                [&] {
+                    before = seen;
+                    seen = u->position();
+                    tick(sim, *u);
+                },
+                "the fight ends", 200, [&] { return !attacks(*u); });
+            CHECK(off(seen) < 10.0f);
+            CHECK(off(before) >= 10.0f);
+        }
+    }
 }

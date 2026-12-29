@@ -1996,25 +1996,42 @@ TEST_CASE("A formation attack's unit that reaches its square out of range makes 
         [&] { return a->navigator().goal().x == 60.0f && a->navigator().goal().z == 12.0f; });
 }
 
-TEST_CASE("A formation attack's unit whose still target dies short of it goes to its slot",
+TEST_CASE("A formation attack's unit whose still target dies short of it keeps on for its gun's "
+          "square, and stops once its gun reaches its slot",
           "[attack][formation]") {
-    // Update's formation branch about a target that can't move: GetAdjustedFormationPosition
+    // TaskTick's Processing with no target: VectorIsWithinAttackRange(mTargetPosition), which
+    // Update's formation branch set to the slot about a target that can't move
     FormAttackWorld w;
     Unit* a = w.tank(10.0f, 10.0f, 5.0f);
     Unit* b = w.tank(10.0f, 14.0f, 5.0f);
     Unit* enemy = still(w.sim, 1, 60.0f, 12.0f);
     w.sim.route_command({a->entity_id(), b->entity_id()}, formation_attack(*enemy), true);
     w.sim.tick();
+    const std::array<Unit*, 2> units{a, b};
+    std::array<osc::sim::Vector3, 2> going{};
+    std::array<osc::sim::Vector3, 2> slot{};
+    for (size_t i = 0; i < units.size(); ++i) {
+        const osc::sim::Formation* formation =
+            w.sim.formation_of(units[i]->command_queue().front());
+        REQUIRE(formation);
+        const auto& offset = formation->offsets.at(units[i]->entity_id());
+        going[i] = units[i]->navigator().goal();
+        slot[i] = {cell_middle(60.0f + offset[0]), 0.0f, cell_middle(12.0f + offset[1])};
+    }
     enemy->begin_dying();
     w.sim.tick();
-    for (const Unit* u : {a, b}) {
-        REQUIRE(u->command_queue().size() == 1);
-        const auto& cmd = u->command_queue().front();
-        const osc::sim::Formation* formation = w.sim.formation_of(cmd);
-        REQUIRE(formation);
-        const auto& offset = formation->offsets.at(u->entity_id());
-        CHECK(u->navigator().goal().x == cell_middle(60.0f + offset[0]));
-        CHECK(u->navigator().goal().z == cell_middle(12.0f + offset[1]));
+    for (size_t i = 0; i < units.size(); ++i) {
+        REQUIRE(units[i]->command_queue().size() == 1);
+        CHECK(units[i]->navigator().goal().x == going[i].x);
+        CHECK(units[i]->navigator().goal().z == going[i].z);
+    }
+    tick_until([&] { w.sim.tick(); }, "both attacks end", 400,
+               [&] { return a->command_queue().empty() && b->command_queue().empty(); });
+    for (size_t i = 0; i < units.size(); ++i) {
+        const osc::f32 off =
+            std::hypot(units[i]->position().x - slot[i].x, units[i]->position().z - slot[i].z);
+        CHECK(off < 5.0f);
+        CHECK(off > 4.0f);
     }
 }
 
