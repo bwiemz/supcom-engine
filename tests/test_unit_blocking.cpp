@@ -106,6 +106,10 @@ struct World {
                  " Defense = {MaxHealth = 100}, SizeX = 0.8, SizeY = 0.5, SizeZ = 0.8,"
                  " Footprint = {SizeX = 1, SizeZ = 1},"
                  " Physics = {MotionType = 'RULEUMT_Land', MaxSpeed = 4}}",
+                 "{BlueprintId = 'block', Categories = {'LAND', 'MOBILE'},"
+                 " Defense = {MaxHealth = 100}, SizeX = 2, SizeY = 1, SizeZ = 2,"
+                 " Footprint = {SizeX = 2, SizeZ = 2},"
+                 " Physics = {MotionType = 'RULEUMT_Land', MaxSpeed = 4}}",
                  "{BlueprintId = 'gunship', Categories = {'AIR', 'MOBILE'},"
                  " Defense = {MaxHealth = 100}, SizeX = 2, SizeY = 1, SizeZ = 2,"
                  " Footprint = {SizeX = 2, SizeZ = 2}, Air = {CanFly = true, MaxAirspeed = 10},"
@@ -122,7 +126,7 @@ struct World {
                     .ok());
         lua_pushstring(L, "__osc_unit_script_classes");
         lua_newtable(L);
-        for (const char* id : {"tank", "fasttank", "bigtank", "engineer", "gunship"}) {
+        for (const char* id : {"tank", "fasttank", "bigtank", "block", "engineer", "gunship"}) {
             lua_pushstring(L, id);
             lua_getglobal(L, "Plain");
             lua_rawset(L, -3);
@@ -298,12 +302,10 @@ TEST_CASE("UnitIsBlocked sees a box as far as it reaches turned, and stretched b
     parked.set_orientation({0.0f, half, 0.0f, half});
     parked.place_now();
     CHECK_FALSE(w.blockers().unit_blocked(id, Cell{35, 30}, 2));
-    // A NaN (a script's normalized zero vector) fails every comparison, so
-    // its box passes every overlap test: it blocks all the grid looks at.
+    // A NaN (a script's normalized zero vector) puts its box in no collision cell.
     parked.set_orientation({std::nanf(""), 0.0f, 0.0f, 1.0f});
     parked.place_now();
-    CHECK(w.blockers().unit_blocked(id, Cell{35, 30}, 2));
-    CHECK_FALSE(w.blockers().unit_blocked(id, Cell{40, 30}, 2)); // past COLLIDER_REACH
+    CHECK_FALSE(w.blockers().unit_blocked(id, Cell{30, 30}, 2));
 }
 
 TEST_CASE("SweptPathBlockedByUnit: a unit across the way blocks it; beside it, not",
@@ -500,27 +502,38 @@ TEST_CASE("Overtaking in one formation, the slower unit isn't stopped for the fa
     CHECK_FALSE(slow_held(true));
 }
 
-TEST_CASE("UnitBlockers 4x4 cell lookup handles exact cell boundaries, unregistered graveyard "
-          "units, and map-edge fallback",
+TEST_CASE("A blocking test offers the units of the collision cells its box covers: one touching "
+          "it on a cell's edge is not seen, one touching it inside a cell is",
+          "[unit_blocking]") {
+    const bool cells = GENERATE(true, false);
+    const bool on_edge = GENERATE(true, false);
+    CAPTURE(cells, on_edge);
+    World w;
+    if (cells) {
+        w.sim.build_spatial_grid();
+    }
+    Unit& mover = *w.make("tank", 20.5f, 20.5f);
+    const osc::i16 x = on_edge ? 8 : 7;
+    w.make("block", static_cast<f32>(x) - 1.0f, 30.5f);
+    w.sim.tick();
+    w.sim.tick();
+    REQUIRE(w.sim.entity_registry().collision_cells().initialized() == cells);
+    CHECK(osc::sim::can_move_at(w.sim, mover, x, 30) == on_edge);
+    CHECK(w.blockers().unit_blocked(mover.entity_id(), Cell{x, 30}, 2) == !on_edge);
+}
+
+TEST_CASE("UnitBlockers' cell lookup leaves out unregistered graveyard units, and doesn't wrap at "
+          "the map's edge",
           "[unit_blocking]") {
     World w;
+    w.sim.build_spatial_grid();
     Unit& owner = *w.make("tank", 10.5f, 10.5f);
-    // bigtank has half-extent 0.9: at x=3.1 its box [2.2, 4.0] is strictly in cell 0 while
-    // Cell{4, 30} queries [4.0, 5.0] in cell 1; at x=8.9 its box [8.0, 9.8] is strictly in cell 2
-    // while Cell{7, 30} queries [7.0, 8.0] in cell 1.
-    w.make("bigtank", 3.1f, 30.0f);
-    w.make("bigtank", 8.9f, 30.0f);
     Unit& grave = *w.make("bigtank", 30.0f, 30.0f);
     w.make("bigtank", 0.5f, 50.0f);
     w.make("bigtank", 127.5f, 50.0f);
     w.sim.tick();
     w.sim.tick();
     const EntityId id = owner.entity_id();
-
-    CHECK(w.blockers().unit_blocked(id, Cell{4, 30}, 2));
-    CHECK_FALSE(w.blockers().unit_blocked(id, Cell{5, 30}, 2));
-    CHECK(w.blockers().unit_blocked(id, Cell{7, 30}, 2));
-    CHECK_FALSE(w.blockers().unit_blocked(id, Cell{6, 30}, 2));
 
     // Unregistered graveyard unit stays in CollisionCells until collect_garbage(), yet must not
     // block unit_blocked or swept_blocked.
@@ -531,7 +544,6 @@ TEST_CASE("UnitBlockers 4x4 cell lookup handles exact cell boundaries, unregiste
     CHECK_FALSE(w.blockers().unit_blocked(id, Cell{30, 30}, 2));
     CHECK_FALSE(w.blockers().swept_blocked(id, WorldPoint{20, 0, 30}, WorldPoint{40, 0, 30}, 2));
 
-    // Map-edge queries fall back cleanly without wraparound from x=127.5 into row+1 cell 0.
     CHECK(w.blockers().unit_blocked(id, Cell{0, 50}, 2));
     CHECK(w.blockers().unit_blocked(id, Cell{127, 50}, 2));
     CHECK_FALSE(w.blockers().unit_blocked(id, Cell{0, 54}, 2));

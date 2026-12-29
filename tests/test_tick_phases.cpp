@@ -3344,7 +3344,7 @@ TEST_CASE("A repairer's or a captor's place is no place another unit stands on",
     walk.w.sim.tick();
     REQUIRE(eng.navigator().busy());
     CHECK(eng.navigator().goal().x == walk.place_x());
-    CHECK(eng.navigator().goal().z == (!stands ? 100.5f : repair ? 98.5f : 102.5f));
+    CHECK(eng.navigator().goal().z == (!stands ? 100.5f : 99.5f));
 }
 
 TEST_CASE("A repairer in reach that stands where it doesn't fit walks off first",

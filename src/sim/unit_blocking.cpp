@@ -129,11 +129,9 @@ bool is_source_unit_fast(i32 mode, const OwnerBlockCtx& o, const Unit& c) {
 }
 
 /// Whether `pre_filter` + AABB touch + `post_filter` says yes to any live unit whose collision
-/// box touches `[lo, hi]` (touching counts). Uses the 4x4 CollisionCells grid (64x finer cell
-/// area than the 32x32 unit grid) when safely inside map bounds and all units are indexed, with
-/// 1-cell boundary padding for exact 4u touching and graveyard (`in_registry()`) filtering; falls
-/// back to `any_unit_collider` on off-map rects, uninitialized CollisionCells, or NaN/unindexed
-/// units. Cheap `pre_filter` runs BEFORE `collision_bounds` and `post_filter`.
+/// box touches `[lo, hi]` (touching counts), of those linked in the collision cells the box
+/// covers (Moho's GatherUnmarkedUnitsInBox, func_AABoxToRect). Cheap `pre_filter` runs BEFORE
+/// `collision_bounds` and `post_filter`.
 template <typename PreFilter, typename PostFilter>
 bool any_unit_touching(const SimState& sim, const Vector3& lo, const Vector3& hi,
                        PreFilter&& pre_filter, PostFilter&& post_filter) {
@@ -157,26 +155,9 @@ bool any_unit_touching(const SimState& sim, const Vector3& lo, const Vector3& hi
         return post_filter(u, cand_box, cand_is_box);
     };
 
-    // CollisionCells::for_each_in_rect is const and read-only (thread-local dedup).
+    const CollisionCells::Rect rect = CollisionCells::box_rect(lo.x, lo.z, hi.x, hi.z);
     const CollisionCells& cells = sim.entity_registry().collision_cells();
-    const f32 world_w = static_cast<f32>(cells.width() << 2);
-    const f32 world_h = static_cast<f32>(cells.height() << 2);
-    if (cells.initialized() && !cells.has_unindexed_units() && std::isfinite(lo.x) &&
-        std::isfinite(lo.z) && std::isfinite(hi.x) && std::isfinite(hi.z) && lo.x > 0.0f &&
-        lo.z > 0.0f && hi.x < world_w && hi.z < world_h) {
-        // Pad by 1 cell around exact 4u boundaries so touching boxes (bmax == 4k, lo == 4k)
-        // are never missed, clamped cleanly to [0, width) x [0, height) to prevent wrapping.
-        const i32 min_cx = std::max(0, (static_cast<i32>(std::floor(lo.x)) - 1) >> 2);
-        const i32 min_cz = std::max(0, (static_cast<i32>(std::floor(lo.z)) - 1) >> 2);
-        const i32 max_cx = std::min(cells.width(), (static_cast<i32>(std::ceil(hi.x)) + 4) >> 2);
-        const i32 max_cz = std::min(cells.height(), (static_cast<i32>(std::ceil(hi.z)) + 4) >> 2);
-        if (max_cx <= min_cx || max_cz <= min_cz) return false;
-        const CollisionCells::Rect rect{
-            static_cast<u16>(min_cx),
-            static_cast<u16>(min_cz),
-            static_cast<u16>(max_cx - min_cx),
-            static_cast<u16>(max_cz - min_cz),
-        };
+    if (cells.initialized()) {
         return cells.for_each_in_rect(rect, true, false, false, [&](Entity& e) -> bool {
             // Graveyard guard: unregistered units stay in CollisionCells until collect_garbage().
             if (e.destroyed() || !e.in_registry() ||
@@ -197,7 +178,21 @@ bool any_unit_touching(const SimState& sim, const Vector3& lo, const Vector3& hi
         });
     }
 
-    return sim.entity_registry().any_unit_collider(lo.x, lo.z, hi.x, hi.z, check_bounds_and_post);
+    return sim.entity_registry().any_unit_collider(lo.x, lo.z, hi.x, hi.z, [&](const Entity& e) {
+        f32 x0 = 0.0f;
+        f32 z0 = 0.0f;
+        f32 x1 = 0.0f;
+        f32 z1 = 0.0f;
+        if (!collision_bounds_xz(e, x0, z0, x1, z1)) {
+            return false;
+        }
+        const CollisionCells::Rect r = CollisionCells::box_rect(x0, z0, x1, z1);
+        const auto meet = [](i32 a, i32 a_len, i32 b, i32 b_len) {
+            return std::max(a, b) < std::min(a + a_len, b + b_len);
+        };
+        return meet(r.x, r.w, rect.x, rect.w) && meet(r.z, r.h, rect.z, rect.h) &&
+               check_bounds_and_post(e);
+    });
 }
 
 const Unit* find_unit(const SimState& sim, EntityId id) {
