@@ -962,14 +962,14 @@ TEST_CASE("Game messages waiting for a game are bounded", "[lobby][security]") {
     }
     SECTION("or too many bytes") {
         const std::vector<osc::u8> big(1u << 20, 0x5A);
-        for (int i = 0; i < 24 && !host.saw(Kind::PeerLeft, alice_uid); ++i) {
+        for (int i = 0; i < 17; ++i) {
             alice.net.send_game(big);
             REQUIRE(pump(
                 all,
                 [&] { return !bob.net.take_game().empty() || host.saw(Kind::PeerLeft, alice_uid); },
                 10000));
         }
-        CHECK(host.saw(Kind::PeerLeft, alice_uid));
+        CHECK(pump(all, [&] { return host.saw(Kind::PeerLeft, alice_uid); }, 10000));
         CHECK(host.net.take_game().size() == 16);
     }
     SECTION("a client bounds what its host sends") {
