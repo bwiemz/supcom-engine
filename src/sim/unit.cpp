@@ -1982,8 +1982,8 @@ void Unit::compute_step_terrain_prepass(const map::Terrain* terrain, bool moho_p
     }
 
     // Stationary/surface-collision ground stance probe (4-corner terrain height + normal + tilt).
-    if (!is_air_unit() && !can_fly() && !is_hover() && !immobile_ && !is_stunned() &&
-        surface_collision_ && !navigator_.busy()) {
+    if (!is_air_unit() && !can_fly() && !is_hover() && snaps_to_ground() && !immobile_ &&
+        !is_stunned() && surface_collision_ && !navigator_.busy()) {
         out.has_ground_stance = true;
         out.ground_stance_normalize = !moho_pathing;
         out.ground_stance_platform = active_raised_platform_id();
@@ -2109,8 +2109,8 @@ void Unit::take_step(f64 dt, SimContext& ctx, bool known_stationary) {
     if (!in_registry()) {
         return;
     }
-    if (!meets && structure_cold_ && pending_position().x == from.x &&
-        pending_position().z == from.z) {
+    if (structure_cold_ && (on_water_path() || (!meets && pending_position().x == from.x &&
+                                                pending_position().z == from.z))) {
         structure_cold_->raised_platform_id = structure_cold_->last_raised_platform_id;
     }
     if (goes_on && ctx.sim) {
@@ -2382,7 +2382,9 @@ bool Unit::motion_tick(f64 dt, SimContext& ctx) {
     if (moho && !can_fly() && !is_air_unit()) {
         common_move_ = moved ? CommonMove::Moved : CommonMove::Stood;
     }
-    surface_collision_ = false; // CalcMoveLand has met what it touched
+    if (!on_water_path()) {
+        surface_collision_ = false; // CalcMoveWater leaves it set
+    }
     // A sub dives or surfaces, moving or not (M206o).
     tick_dive(ctx.terrain, L, moved, !moho);
     if (!in_registry()) {
@@ -5026,7 +5028,7 @@ bool Unit::coast_moho(const map::Terrain* terrain) {
         ground_speed_ = 0;
         // Still, it is snapped to the ground only when its motion asks (CalcMoveLand:
         // mProcessSurfaceCollision, set as it is made and as it is pushed).
-        if (surface_collision_ && terrain && !is_hover()) {
+        if (surface_collision_ && terrain && !is_hover() && snaps_to_ground()) {
             stand_on_ground(terrain, pending_position(), pending_orientation(), false);
         }
         return false;
@@ -5991,15 +5993,18 @@ void Unit::tick_dive(const map::Terrain* terrain, lua_State* L, bool moved, bool
         motion_fx_ && motion_fx_->dive_lean.x * motion_fx_->dive_lean.x +
                               motion_fx_->dive_lean.z * motion_fx_->dive_lean.z >
                           0.000001f;
-    if (can_fly() || snaps_to_ground()) {
+    if (!on_water_path()) {
         return;
     }
-    if (moved && left_raised_platform()) {
-        structure_cold_->last_raised_platform_id = EntityId{};
-        // Moho's CalcMoveWater names these two, submerged or not.
-        run_on_layer_change(L, "Water", "Land");
-        if (!in_registry()) {
-            return;
+    if (moved && structure_cold_) {
+        const bool left = left_raised_platform();
+        structure_cold_->last_raised_platform_id = structure_cold_->raised_platform_id;
+        if (left) {
+            // Moho's CalcMoveWater names these two, submerged or not.
+            run_on_layer_change(L, "Water", "Land");
+            if (!in_registry()) {
+                return;
+            }
         }
     }
     Vector3 at = pending_position();
