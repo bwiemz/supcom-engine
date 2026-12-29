@@ -1413,9 +1413,11 @@ public:
     void fail_build(EntityRegistry& registry, lua_State* L);
 
     /// Assist helpers (Guard command)
-    void stop_assisting(lua_State* L = nullptr, EntityRegistry* registry = nullptr);
+    /// `task_ends` false: Moho's CUnitRepairTask::OnEvent, its task going on.
+    void stop_assisting(lua_State* L = nullptr, EntityRegistry* registry = nullptr,
+                        bool task_ends = true);
     /// The build put down, no script told: its target and its order.
-    std::pair<EntityId, std::string> retire_build();
+    std::pair<EntityId, std::string> retire_build(bool keeps_repairing = false);
     /// A build that ends with its order, let go (faf-re ~CUnitMobileBuildTask,
     /// ~CUnitRepairTask): OnStopBuild, then OnFailedToBuild for a mobile build.
     void release_build(lua_State* L, EntityRegistry& registry);
@@ -1488,7 +1490,7 @@ public:
     bool repair_goes_on(Unit& target, EntityRegistry& registry, lua_State* L);
     bool progress_repair(f64 dt, EntityRegistry& registry, lua_State* L,
                           f32 efficiency = 1.0f);
-    void stop_repairing(lua_State* L, EntityRegistry& registry);
+    void stop_repairing(lua_State* L, EntityRegistry& registry, bool task_ends = true);
     bool shield_needs_repair(EntityRegistry& registry, lua_State* L);
 
     /// Capture helpers (Moho's CUnitCaptureTask): the target of the capture

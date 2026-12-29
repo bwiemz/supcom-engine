@@ -551,14 +551,15 @@ void destroy_unfinished(EntityRegistry& registry, lua_State* L, EntityId target_
 }
 
 // A target that's gone goes as nil (faf-re CScriptObject::OnStopBuild).
-void tell_stop_build(const Unit& builder, lua_State* L, int target_ref, const char* order) {
+void tell_stop_build(const Unit& builder, lua_State* L, int target_ref, const char* order,
+                     bool task_ends = true) {
     if (!L || builder.dead() || builder.lua_table_ref() < 0) {
         return;
     }
     const int top = lua_gettop(L);
     lua_rawgeti(L, LUA_REGISTRYINDEX, builder.lua_table_ref());
     const int self = lua_gettop(L);
-    if (order && std::string_view(order) == "Repair") {
+    if (task_ends && order && std::string_view(order) == "Repair") {
         // ~CUnitRepairTask
         lua_pushstring(L, "ClearWork");
         lua_gettable(L, self);
@@ -1357,7 +1358,8 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
         (u64{1} << static_cast<u8>(UnitState::WaitForFerry)) |
         (u64{1} << static_cast<u8>(UnitState::AssistMoving)) |
         (u64{1} << static_cast<u8>(UnitState::LandingOnPlatform)) |
-        (u64{1} << static_cast<u8>(UnitState::Refueling));
+        (u64{1} << static_cast<u8>(UnitState::Refueling)) |
+        (u64{1} << static_cast<u8>(UnitState::Repairing));
     if (!attack_task_ && !teleporting_ && !overcharge_armed_ &&
         (unit_state_bits_ & kGoneTaskStateMask) == 0 && sacrifice_order_ == 0 &&
         !has_script_task() && retrieve_phase_ == RetrievePhase::None &&
@@ -1511,6 +1513,9 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
         }
         head = command_queue_.empty() ? nullptr : &command_queue_.front();
     }
+    if (has_unit_state(UnitState::Repairing) && !(head && head->type == CommandType::Repair)) {
+        set_unit_state(UnitState::Repairing, false);
+    }
     if (is_capturing() && !(head && head->type == CommandType::Capture)) {
         stop_capturing(ctx.L, ctx.registry);
         if (order_step_ended()) {
@@ -1537,10 +1542,10 @@ void Unit::end_moved_work(const UnitCommand& cmd, lua_State* L, EntityRegistry& 
         return;
     case CommandType::Repair:
         if (build_target_id_ && build_command_id_ == cmd.command_id) {
-            stop_assisting(L, &registry);
+            stop_assisting(L, &registry, false);
         }
         if (repair_target_id_) {
-            stop_repairing(L, registry);
+            stop_repairing(L, registry, false);
         }
         if (silo_assist_id_) {
             end_silo_assist(L, registry);
@@ -1598,7 +1603,8 @@ void Unit::tick_commands(f64 dt, SimContext& ctx) {
         (u64{1} << static_cast<u8>(UnitState::WaitForFerry)) |
         (u64{1} << static_cast<u8>(UnitState::AssistMoving)) |
         (u64{1} << static_cast<u8>(UnitState::LandingOnPlatform)) |
-        (u64{1} << static_cast<u8>(UnitState::Refueling));
+        (u64{1} << static_cast<u8>(UnitState::Refueling)) |
+        (u64{1} << static_cast<u8>(UnitState::Repairing));
     if (command_queue_.empty() && pickup_phase_ == PickupPhase::None && beam_up_ticks_ == 0 &&
         (!transport_cold_ ||
          (!transport_cold_->transport_slots && transport_cold_->storage_reserved.empty())) &&
@@ -2893,7 +2899,7 @@ void Unit::call_build_callback(lua_State* L, const char* method, Entity* target,
     lua_pop(L, 1);
 }
 
-std::pair<EntityId, std::string> Unit::retire_build() {
+std::pair<EntityId, std::string> Unit::retire_build(bool keeps_repairing) {
     const EntityId target_id = std::exchange(build_target_id_, EntityId());
     std::string order;
     if (structure_cold_) {
@@ -2904,7 +2910,7 @@ std::pair<EntityId, std::string> Unit::retire_build() {
     }
     build_command_id_ = 0;
     build_released_with_order_ = false;
-    if (std::exchange(build_repairs_, false)) {
+    if (std::exchange(build_repairs_, false) && !keeps_repairing) {
         set_unit_state("Repairing", false);
     }
     if (economy_) {
@@ -2916,12 +2922,12 @@ std::pair<EntityId, std::string> Unit::retire_build() {
     return {target_id, std::move(order)};
 }
 
-void Unit::stop_assisting(lua_State* L, EntityRegistry* registry) {
-    const auto [target_id, order] = retire_build();
+void Unit::stop_assisting(lua_State* L, EntityRegistry* registry, bool task_ends) {
+    const auto [target_id, order] = retire_build(!task_ends);
     // A callback may clear the queue again or begin a new task.
     if (L && registry && target_id) {
         tell_stop_build(*this, L, lua_ref_of(*registry, target_id),
-                        order.empty() ? nullptr : order.c_str());
+                        order.empty() ? nullptr : order.c_str(), task_ends);
     }
 }
 
@@ -3710,7 +3716,7 @@ bool Unit::progress_repair(f64 dt, EntityRegistry& registry, lua_State* L,
     return true; // still repairing
 }
 
-void Unit::stop_repairing(lua_State* L, EntityRegistry& registry) {
+void Unit::stop_repairing(lua_State* L, EntityRegistry& registry, bool task_ends) {
     EntityId target_id = repair_target_id_;
 
     // Zero repair state BEFORE lua_pcall to prevent re-entrant double-callback
@@ -3719,7 +3725,9 @@ void Unit::stop_repairing(lua_State* L, EntityRegistry& registry) {
         structure_cold_->repair_build_time = 0;
         structure_cold_->repair_cost_mass = 0;
         structure_cold_->repair_cost_energy = 0;
-        structure_cold_->repair_inherits_work = false;
+        if (task_ends) {
+            structure_cold_->repair_inherits_work = false;
+        }
     }
 
     // Clear economy drain
@@ -3730,12 +3738,14 @@ void Unit::stop_repairing(lua_State* L, EntityRegistry& registry) {
     }
     // Moho's CUnitRepairTask clears Repairing as it ends, whoever set it
     // (FAF's Unit.OnStartRepair sets it from Lua)
-    set_unit_state("Repairing", false);
+    if (task_ends) {
+        set_unit_state("Repairing", false);
+    }
     work_progress_ = 0.0f;
 
     // Call builder:OnStopBuild(target) — FA handles OnStopRepair inside
     if (target_id) {
-        tell_stop_build(*this, L, lua_ref_of(registry, target_id), "Repair");
+        tell_stop_build(*this, L, lua_ref_of(registry, target_id), "Repair", task_ends);
     }
 }
 
