@@ -1320,7 +1320,7 @@ bool Unit::end_gone_attack(lua_State* L) {
 }
 
 bool Unit::end_gone_loading(SimContext& ctx) {
-    if (pickup_phase_ == PickupPhase::None && beam_up_ticks_ <= 0) {
+    if (pickup_phase_ == PickupPhase::None && beam_up_ticks_ <= 0 && !holds_call_states()) {
         return true;
     }
     const UnitCommand* head = command_queue_.empty() ? nullptr : &command_queue_.front();
@@ -1347,6 +1347,12 @@ bool Unit::end_gone_loading(SimContext& ctx) {
         if (order_step_ended()) {
             return false;
         }
+    }
+    if (!(head && head->begun &&
+          ((head->type == CommandType::TransportLoad && head->target_id != entity_id()) ||
+           (head->type == CommandType::TransportReverseLoad && head->target_id == entity_id()) ||
+           (head->type == CommandType::AssistMove && head->assigned_id)))) {
+        end_call_states();
     }
     return true;
 }
@@ -1590,8 +1596,11 @@ void Unit::tick_commands(f64 dt, SimContext& ctx) {
         (u64{1} << static_cast<u8>(UnitState::WaitForFerry)) |
         (u64{1} << static_cast<u8>(UnitState::AssistMoving)) |
         (u64{1} << static_cast<u8>(UnitState::LandingOnPlatform)) |
-        (u64{1} << static_cast<u8>(UnitState::Refueling));
+        (u64{1} << static_cast<u8>(UnitState::Refueling)) |
+        (u64{1} << static_cast<u8>(UnitState::TransportLoading)) |
+        (u64{1} << static_cast<u8>(UnitState::WaitingForTransport));
     if (command_queue_.empty() && pickup_phase_ == PickupPhase::None && beam_up_ticks_ == 0 &&
+        (is_air_unit() || !navigator_.busy()) &&
         (!transport_cold_ ||
          (!transport_cold_->transport_slots && transport_cold_->storage_reserved.empty())) &&
         !transport_id_ && !(can_fly() && lifts_off_) && !has_builder_arm() &&
@@ -3031,6 +3040,7 @@ void Unit::end_transport_tasks(SimContext& ctx) {
             return;
         }
     }
+    end_call_states();
     if (has_unit_state(UnitState::AssistMoving)) {
         end_assist_move(ctx);
         if (order_step_ended()) {

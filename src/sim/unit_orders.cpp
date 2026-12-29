@@ -778,6 +778,10 @@ bool Unit::tick_orders(f64 dt, SimContext& ctx, f32 econ_eff) {
         (!air_flight_ || (!air_flight_->air_combat.flying && air_flight_->air_combat.state == 0)) &&
         !attack_task_) {
         arm_awaited_ = false;
+        // Moho's navigator goes on to its goal with no task over it.
+        if (!is_air_unit() && navigator_.busy()) {
+            nav_update();
+        }
         return true;
     }
     if (structure_cold_ && structure_cold_->order_reservation.held &&
@@ -4730,10 +4734,24 @@ void Unit::finish_pickup(bool completed, lua_State* L) {
     }
 }
 
+bool Unit::holds_call_states() const {
+    return has_unit_state(UnitState::WaitingForTransport) ||
+           (has_unit_state(UnitState::TransportLoading) && pickup_phase_ == PickupPhase::None &&
+            !has_transport_ai());
+}
+
+void Unit::end_call_states() {
+    if (holds_call_states()) {
+        set_unit_state(UnitState::TransportLoading, false);
+        set_unit_state(UnitState::WaitingForTransport, false);
+    }
+}
+
 void Unit::abandon_beam_up(const map::Terrain* terrain, lua_State* L) {
     const bool risen = beam_up_ticks_ < kBeamUpTicks;
     beam_up_ticks_ = 0;
     call_lua_method(L, "OnStopTransportBeamUp");
+    set_unit_state(UnitState::Teleporting, false);
     if (risen) {
         let_go(orientation(), false, terrain, L);
     }
@@ -4781,6 +4799,7 @@ OrderStep Unit::order_call_transport(UnitCommand& cmd, SimContext& ctx) {
     // cmd with it) or replace it: the order goes only if it is still the head.
     const u32 order_id = cmd.command_id;
     const auto finish_order = [&] {
+        end_call_states();
         if (!command_queue_.empty() && &command_queue_.front() == &cmd &&
             command_queue_.front().command_id == order_id)
             command_queue_.pop_front();
@@ -4793,37 +4812,50 @@ OrderStep Unit::order_call_transport(UnitCommand& cmd, SimContext& ctx) {
                 return OrderStep::Gone;
             }
         }
-        release_navigator(); // its walk to the transport ends with it
         return finish_order();
     };
+    // CUnitCallTransport's constructor (CallTransportPending is UNITSTATE_TransportLoading).
+    set_unit_state(UnitState::TransportLoading, true);
+    // Its walk is a move task over it: the call looks again once the walk is over.
+    if (cmd.reached && beam_up_ticks_ == 0 && navigator_.busy()) {
+        nav_update();
+        return OrderStep::Hold;
+    }
+    if (cmd.task_wait > 0) {
+        --cmd.task_wait;
+        if (cmd.task_wait > 0) {
+            if (navigator_.busy()) {
+                nav_update();
+            }
+            return OrderStep::Hold;
+        }
+    }
     const bool assist = cmd.type == CommandType::AssistMove;
     const bool reverse = cmd.type == CommandType::TransportReverseLoad;
     const EntityId called = assist || reverse ? cmd.assigned_id : cmd.target_id;
-    if (!called || transport_id_) {
+    if (!called || transport_id_ || dying_) {
         return end();
     }
     Entity* target = registry.find(called);
-    if (!target || target->destroyed() || !target->is_unit()) return end();
+    if (!target || !target->is_unit()) return end();
     auto* transport = static_cast<Unit*>(target);
-    if (transport->is_dying()) return end();
+    if (transport->dead()) return end();
     const EntityId tid = transport->entity_id();
 
-    // The transport runs the pickup once its head is the load order, or
-    // under its AssistMove (CUnitCallTransport takes an AssistMoving
-    // transport's whatever its order); one without the load order queued is
-    // given it (Moho's command is the transport's too). Once the unit has a
-    // slot, a transport no longer loading ends its order; an AssistMove's,
-    // whose transport took it, ends with that transport's pickup.
-    const bool running =
-        !transport->command_queue_.empty() &&
-        (loads_itself(transport->command_queue_.front(), tid) ||
-         transport->command_queue_.front().type == CommandType::AssistMove ||
-         (reverse && transport->command_queue_.front().command_id == cmd.command_id)) &&
-        transport->pickup_phase_ != PickupPhase::None &&
-        transport->pickup_phase_ != PickupPhase::Holding;
-    if (!running && (cmd.started || assist)) return end();
-    if (!running) {
-        if (!reverse &&
+    if (!cmd.prepared) {
+        // TASKSTATE_Preparing: the transport runs the pickup once its head is
+        // the load order, or under its AssistMove (CUnitCallTransport takes an
+        // AssistMoving transport's whatever its order); one without the load
+        // order queued is given it (Moho's command is the transport's too).
+        const bool running =
+            !transport->command_queue_.empty() &&
+            (loads_itself(transport->command_queue_.front(), tid) ||
+             transport->command_queue_.front().type == CommandType::AssistMove ||
+             (reverse && transport->command_queue_.front().command_id == cmd.command_id)) &&
+            transport->pickup_phase_ != PickupPhase::None &&
+            transport->pickup_phase_ != PickupPhase::Holding;
+        if (!running && assist) return end();
+        if (!running && !reverse &&
             std::none_of(transport->command_queue_.begin(), transport->command_queue_.end(),
                          [&](const UnitCommand& c) { return loads_itself(c, tid); })) {
             UnitCommand load;
@@ -4833,16 +4865,17 @@ OrderStep Unit::order_call_transport(UnitCommand& cmd, SimContext& ctx) {
             load.command_id = cmd.command_id;
             transport->command_queue_.push_back(load);
         }
-        // CUnitCallTransport's Preparing leaves the move its last order left it.
         if (navigator_.busy()) {
             nav_update();
         }
+        cmd.task_wait = running ? 2 : kTaskRetryTicks;
+        cmd.prepared = running;
         return OrderStep::Hold;
     }
+    if (!transport->has_unit_state(UnitState::TransportLoading)) return end();
     // A unit the transport gave no slot is left behind (TransportIsUnitAssignedForPickup).
     const auto& assigned = transport->pickup_ids();
-    if (std::find(assigned.begin(), assigned.end(), me) == assigned.end()) return end();
-    cmd.started = true;
+    const bool slotted = std::find(assigned.begin(), assigned.end(), me) != assigned.end();
 
     const TransportSlots* slots = transport->built_transport_slots();
     const TransportSlots::Slot* slot = slots ? slots->slot_of(me) : nullptr;
@@ -4856,8 +4889,8 @@ OrderStep Unit::order_call_transport(UnitCommand& cmd, SimContext& ctx) {
             if (order_step_ended()) {
                 return OrderStep::Gone;
             }
-            if (dying_ || transport->destroyed() || !transport->in_registry() ||
-                transport->is_dying()) {
+            set_unit_state(UnitState::Teleporting, false);
+            if (dying_ || transport->dead() || !transport->in_registry()) {
                 let_go(orientation(), false, ctx.terrain, L);
                 return order_step_ended() ? OrderStep::Gone : finish_order();
             }
@@ -4885,54 +4918,62 @@ OrderStep Unit::order_call_transport(UnitCommand& cmd, SimContext& ctx) {
         return OrderStep::Hold;
     }
 
-    const auto walk_to = [&](const Vector3& at, const OccupancyRect* cell = nullptr) {
-        const Vector3 goal = navigator_.goal();
-        if (!navigator_.is_moving() || std::abs(goal.x - at.x) > 1.0f ||
-            std::abs(goal.z - at.z) > 1.0f) {
-            set_path_goal(at, ctx, false, cell);
-            stage_orders();
+    if (cmd.reached) {
+        // TASKSTATE_Starting, its walk over.
+        if (!slotted || !transport->pickup_ready()) {
+            return OrderStep::Hold;
         }
-        nav_update();
-    };
+        const f32 reach =
+            2.0f * std::max(transport->footprint_size_x(), transport->footprint_size_z());
+        const f32 dx = bone_at.x - position().x;
+        const f32 dz = bone_at.z - position().z;
+        if (dx * dx + dz * dz <= reach * reach) {
+            abort_move();
+            ground_speed_ = 0;
+            {
+                auto& tc = ensure_transport_cold();
+                tc.beam_from = position();
+                tc.beam_from_orientation = orientation();
+            }
+            beam_up_ticks_ = kBeamUpTicks;
+            call_with_entity_and_number(L, *this, "OnStartTransportBeamUp", *transport,
+                                        slot ? static_cast<f64>(slot->bone) : -1.0);
+            if (order_step_ended()) {
+                return OrderStep::Gone;
+            }
+            set_unit_state(UnitState::Teleporting, true);
+            return OrderStep::Hold;
+        }
+        if (++cmd.site_tries > 5) {
+            return end();
+        }
+        cmd.reached = false;
+    }
+
+    // TASKSTATE_Waiting: one walk, to its place by the bone once the transport
+    // is ready, else to where it waits for it (TransportGetPickupUnitPos).
+    if (!slotted) return end();
+    cmd.started = true;
+    set_unit_state(UnitState::WaitingForTransport, true);
+    Vector3 at = bone_at;
     if (!transport->pickup_ready()) {
-        Vector3 wait =
-            transport->transport_cold_ ? transport->transport_cold_->pickup_center : Vector3{};
+        at = transport->transport_cold_ ? transport->transport_cold_->pickup_center : Vector3{};
         if (slot && transport->bone_data()) {
             const Quaternion pf = transport->transport_cold_
                                       ? transport->transport_cold_->pickup_facing
                                       : Quaternion{};
-            wait = pickup_wait_point(*transport, slot->bone, wait, pf);
+            at = pickup_wait_point(*transport, slot->bone, at, pf);
         }
-        const blueprints::Footprint& fp = footprint();
-        const OccupancyRect at = footprint_rect(fp, wait.x, wait.z);
-        const OccupancyRect cell{at.x0, at.z0, at.x0 + 1, at.z0 + 1};
-        walk_to({static_cast<f32>(at.x0) + static_cast<f32>(fp.size_x) * 0.5f, wait.y,
-                 static_cast<f32>(at.z0) + static_cast<f32>(fp.size_z) * 0.5f},
-                &cell);
-        return OrderStep::Hold;
     }
-    // The transport is there: under the bone, and within twice its footprint
-    // of it, beam up.
-    const f32 reach = 2.0f * std::max(transport->footprint_size_x(), transport->footprint_size_z());
-    const f32 dx = bone_at.x - position().x;
-    const f32 dz = bone_at.z - position().z;
-    if (dx * dx + dz * dz > reach * reach) {
-        walk_to({bone_at.x, position().y, bone_at.z});
-        return OrderStep::Hold;
-    }
-    abort_move();
-    ground_speed_ = 0;
-    {
-        auto& tc = ensure_transport_cold();
-        tc.beam_from = position();
-        tc.beam_from_orientation = orientation();
-    }
-    beam_up_ticks_ = kBeamUpTicks;
-    call_with_entity_and_number(L, *this, "OnStartTransportBeamUp", *transport,
-                                slot ? static_cast<f64>(slot->bone) : -1.0);
-    if (order_step_ended()) {
-        return OrderStep::Gone;
-    }
+    const blueprints::Footprint& fp = footprint();
+    const OccupancyRect rect = footprint_rect(fp, at.x, at.z);
+    const OccupancyRect cell{rect.x0, rect.z0, rect.x0 + 1, rect.z0 + 1};
+    set_path_goal({static_cast<f32>(rect.x0) + static_cast<f32>(fp.size_x) * 0.5f, at.y,
+                   static_cast<f32>(rect.z0) + static_cast<f32>(fp.size_z) * 0.5f},
+                  ctx, false, &cell);
+    stage_orders();
+    nav_update();
+    cmd.reached = true;
     return OrderStep::Hold;
 }
 
