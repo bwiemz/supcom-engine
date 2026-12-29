@@ -71,8 +71,7 @@ enum class CommandType : u8 {
     // Moho's UNITCOMMAND_TransportReverseLoadUnits: a transport's Transport
     // order on a unit that calls transports. target_id = that unit.
     TransportReverseLoad = 86,
-    // Moho's UNITCOMMAND_KillSelf (IssueKillSelf, the console's
-    // KillSelectedUnits): the unit killed as the order comes up.
+    // Moho's UNITCOMMAND_KillSelf (IssueKillSelf, the console's KillSelectedUnits).
     KillSelf = 87,
 };
 

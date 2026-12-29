@@ -632,7 +632,6 @@ UnitCommand guard_at(f32 x, f32 z, const char* formation = "Row") {
     return c;
 }
 
-/// Two tanks that may guard, 20 from `x`, 60.5
 std::array<Unit*, 2> guards(World& w) {
     const std::array<Unit*, 2> made{&w.tank(56.5f, 40.5f), &w.tank(64.5f, 40.5f)};
     for (Unit* u : made) {
@@ -641,9 +640,15 @@ std::array<Unit*, 2> guards(World& w) {
     return made;
 }
 
-bool near(const Unit& u, Goal at, f32 within) {
-    return std::hypot(u.position().x - at[0], u.position().z - at[1]) <= within;
+/// In CUnitGuardTask's goal: the two cells from `at`'s each way
+bool in_goal(const Unit& u, Goal at) {
+    const auto cell = [](f32 v) { return std::lrint(v - 0.5f); };
+    const long dx = cell(u.position().x) - cell(at[0]);
+    const long dz = cell(u.position().z) - cell(at[1]);
+    return dx >= 0 && dx <= 1 && dz >= 0 && dz <= 1;
 }
+
+constexpr f32 kGuardPace = 0.85f * (0.85f * 4.0f);
 
 void arm(Unit& u) {
     auto gun = std::make_unique<osc::sim::Weapon>();
@@ -669,35 +674,83 @@ TEST_CASE("A group guarding a point with a formation stands at its places about 
         const UnitCommand& order = u->command_queue().front();
         CHECK(order.target_pos.x == 60.5f);
         CHECK_FALSE(order.formed);
-        CHECK(order.speed_cap == 0);
+        CHECK(order.speed_cap == kGuardPace);
         CHECK(osc::sim::moho_command_number(order) == 15);
     }
     CHECK(a->navigator().goal().x == 57.5f);
     CHECK(b->navigator().goal().x == 63.5f);
     w.ticks(150);
-    CHECK(near(*a, {57.5f, 60.5f}, 2.0f));
-    CHECK(near(*b, {63.5f, 60.5f}, 2.0f));
+    CHECK(in_goal(*a, {57.5f, 60.5f}));
+    CHECK(in_goal(*b, {63.5f, 60.5f}));
     CHECK_FALSE(a->navigator().is_moving());
 }
 
-TEST_CASE("A guard of a point by one unit, or with no formation, stands at the point",
+TEST_CASE("A group guarding a point in formation goes at its slowest unit's pace",
+          "[formation][guard]") {
+    World w;
+    lua_State* L = w.state.raw();
+    w.run("return {BlueprintId = 'scout', Categories = {'LAND', 'MOBILE'},"
+          " Defense = {MaxHealth = 100}, SizeX = 0.7, SizeY = 0.5, SizeZ = 0.9,"
+          " Footprint = {SizeX = 1, SizeZ = 1}, General = {CommandCaps = {RULEUCC_Guard = true}},"
+          " Physics = {MotionType = 'RULEUMT_Land', MaxSpeed = 6, MaxAcceleration = 6,"
+          "  MaxBrake = 6, TurnRate = 180, TurnRadius = 0}}");
+    w.store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+    w.store.expose_to_lua(L);
+    lua_pushstring(L, "__osc_unit_script_classes");
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    lua_pushstring(L, "scout");
+    lua_getglobal(L, "Plain");
+    lua_rawset(L, -3);
+    lua_settop(L, 0);
+    Unit& tank = w.tank(56.5f, 20.5f);
+    tank.add_command_cap("RULEUCC_Guard");
+    w.run("CreateUnit('scout', 1, 64.5, 10, 20.5)");
+    Unit* scout = nullptr;
+    w.sim.entity_registry().for_each_unit([&](osc::sim::Entity& e) {
+        if (static_cast<Unit&>(e).blueprint_id() == "scout") {
+            scout = static_cast<Unit*>(&e);
+        }
+    });
+    REQUIRE(scout);
+    w.order({&tank, scout}, guard_at(60.5f, 60.5f));
+    w.ticks(40);
+    for (const Unit* u : {&tank, scout}) {
+        CHECK(u->command_queue().front().speed_cap == kGuardPace);
+        const Vector3 from = u->position();
+        w.ticks(1);
+        CHECK(std::hypot(u->position().x - from.x, u->position().z - from.z) ==
+              Catch::Approx(kGuardPace * 0.1f).margin(1e-3));
+    }
+}
+
+TEST_CASE("A guard of a point by one unit, or with no formation, heads for the point's cell",
           "[formation][guard]") {
     World w;
     const auto [a, b] = guards(w);
-    SECTION("one unit") {
-        w.order({a}, guard_at(60.5f, 60.5f));
-        w.ticks(2);
-        CHECK(w.goal(*a) == Goal{60.5f, 60.5f});
-        CHECK(a->navigator().goal().x == 60.5f);
-    }
+    std::vector<const Unit*> group{a};
+    UnitCommand order = guard_at(60.2f, 60.9f);
+    SECTION("one unit") {}
     SECTION("no formation") {
-        w.order({a, b}, guard_at(60.5f, 60.5f, ""));
-        w.ticks(2);
-        for (const Unit* u : {a, b}) {
-            CHECK(w.goal(*u) == Goal{60.5f, 60.5f});
-            CHECK(u->navigator().goal().x == 60.5f);
-        }
+        group.push_back(b);
+        order.formation.clear();
     }
+    w.order(group, order);
+    w.ticks(2);
+    for (const Unit* u : group) {
+        CHECK(u->command_queue().front().speed_cap == 0);
+        CHECK(u->navigator().goal().x == 60.5f);
+        CHECK(u->navigator().goal().z == 60.5f);
+    }
+}
+
+TEST_CASE("A unit guarding a point stops in the point's cell", "[formation][guard]") {
+    World w;
+    const auto [a, b] = guards(w);
+    w.order({a}, guard_at(60.2f, 60.9f));
+    w.ticks(150);
+    INFO(a->position().x << ", " << a->position().z);
+    CHECK(in_goal(*a, {60.5f, 60.5f}));
+    CHECK_FALSE(a->navigator().is_moving());
 }
 
 TEST_CASE("A guard of a unit takes no formation", "[formation][guard]") {
@@ -721,7 +774,7 @@ TEST_CASE("Moving a formation's guard point moves its places", "[formation][guar
     const auto [a, b] = guards(w);
     w.order({a, b}, guard_at(60.5f, 60.5f));
     w.ticks(100);
-    REQUIRE(near(*a, {57.5f, 60.5f}, 2.0f));
+    REQUIRE(in_goal(*a, {57.5f, 60.5f}));
     osc::sim::SimCallbackEntry cb;
     cb.func_name = osc::sim::kSetCommandTargetCallback;
     cb.args["Command"] = static_cast<double>(a->command_queue().front().command_id);
@@ -736,16 +789,21 @@ TEST_CASE("Moving a formation's guard point moves its places", "[formation][guar
     CHECK(b->navigator().goal().x == 83.5f);
 }
 
-TEST_CASE("The last unit guarding a point in formation goes to the point", "[formation][guard]") {
+TEST_CASE("The last unit guarding a point in formation goes into the point's cell at its pace",
+          "[formation][guard]") {
     World w;
     const auto [a, b] = guards(w);
-    w.order({a, b}, guard_at(60.5f, 60.5f));
+    w.order({a, b}, guard_at(60.2f, 60.9f));
     w.ticks(100);
-    REQUIRE(near(*a, {57.5f, 60.5f}, 2.0f));
+    REQUIRE(in_goal(*a, {57.5f, 60.5f}));
     w.order({b}, World::move(90.5f, 90.5f, ""));
     w.ticks(8);
-    CHECK(w.goal(*a) == Goal{60.5f, 60.5f});
     CHECK(a->navigator().goal().x == 60.5f);
+    CHECK(a->navigator().goal().z == 60.5f);
+    CHECK(a->command_queue().front().speed_cap == kGuardPace);
+    w.ticks(60);
+    CHECK(in_goal(*a, {60.5f, 60.5f}));
+    CHECK_FALSE(a->navigator().is_moving());
 }
 
 TEST_CASE("A formation's guard fights about the point, and goes back to its place",
@@ -756,7 +814,7 @@ TEST_CASE("A formation's guard fights about the point, and goes back to its plac
     const auto [a, b] = guards(w);
     w.order({a, b}, guard_at(60.5f, 60.5f));
     w.ticks(100);
-    REQUIRE(near(*b, {63.5f, 60.5f}, 2.0f));
+    REQUIRE(in_goal(*b, {63.5f, 60.5f}));
     arm(*b);
     w.run("CreateUnit('tank', 2, 73.5, 10, 60.5)");
     Unit* enemy = nullptr;
@@ -769,7 +827,7 @@ TEST_CASE("A formation's guard fights about the point, and goes back to its plac
     tick_until([&] { w.sim.tick(); }, "the guard takes it on", 30,
                [&] { return b->command_queue().front().type == CommandType::Attack; });
     CHECK(b->command_queue().front().leash_anchor_pos.x == 60.5f);
-    b->set_position({80.5f, 10.0f, 60.5f}); // far from home, past the enemy
+    b->set_position({80.5f, 10.0f, 60.5f});
     w.sim.entity_registry().destroy(*enemy);
     tick_until([&] { w.sim.tick(); }, "the guard heads home", 30,
                [&] {
@@ -778,7 +836,7 @@ TEST_CASE("A formation's guard fights about the point, and goes back to its plac
                });
     CHECK(b->navigator().goal().x == 63.5f);
     tick_until([&] { w.sim.tick(); }, "the guard is home", 200,
-               [&] { return near(*b, {63.5f, 60.5f}, 2.0f); });
+               [&] { return in_goal(*b, {63.5f, 60.5f}); });
 }
 
 TEST_CASE("Gunships guarding a point in formation fly to their places", "[formation][guard][air]") {

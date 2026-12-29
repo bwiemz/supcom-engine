@@ -530,12 +530,12 @@ bool Unit::ferry_fly(SimContext& ctx, const Vector3& to, bool through) {
     return going;
 }
 
-bool Unit::approach_update(SimContext& ctx) {
+bool Unit::approach_update(SimContext& ctx, f32 speed_cap) {
     if (navigator_.status() == Navigator::Status::WaitingForPath) {
         const Vector3 goal = navigator_.goal();
         set_path_goal(goal, ctx, false, navigator_.square());
     }
-    return nav_update();
+    return nav_update(speed_cap);
 }
 
 Vector3 Unit::build_place(const Vector3& site, f32 skirt_x, f32 skirt_z, SimContext& ctx) const {
@@ -691,7 +691,8 @@ void Unit::set_guard_goal(UnitCommand& cmd, const Unit* guarded, SimContext& ctx
         }
         leave_guard_place(cmd, ctx.sim);
     }
-    Vector3 goal = guard_place(cmd, guarded, ctx);
+    Vector3 goal =
+        guard_takes_place(guarded) ? guard_place(cmd, guarded, ctx) : guard_point_place(cmd, ctx);
     bool clamped = false;
     if (ctx.sim && ctx.terrain) {
         const MoveExclusion skirt = ward ? skirt_rect(*ward) : MoveExclusion{};
@@ -735,7 +736,7 @@ void Unit::walk_to_guard_place(UnitCommand& cmd, const Unit* guarded, SimContext
         if (!going || navigator_.goal().x != heading.x || navigator_.goal().z != heading.z) {
             air_move_task_made();
         }
-        approach_update(ctx);
+        approach_update(ctx, cmd.speed_cap);
     }
 }
 
@@ -1167,18 +1168,47 @@ void Unit::settle_factory_move(UnitCommand& cmd, Vector3 dest, SimContext& ctx) 
     reserve_for_order(cmd.command_id, dest, ctx.sim);
 }
 
+namespace {
+
+/// CAiFormationInstance::CalcFormationSpeed for a guard's group: 0.85 of the group's speed, itself
+/// 0.85 of the least MaxSpeed of its surface units
+f32 guard_pace(const Unit& unit, const Formation* formation, const EntityRegistry& registry) {
+    f32 slowest = unit.max_speed();
+    if (formation) {
+        for (const EntityId id : formation->units) {
+            const Entity* e = registry.find(id);
+            if (!e || e->destroyed() || !e->is_unit()) {
+                continue;
+            }
+            const auto& u = static_cast<const Unit&>(*e);
+            if (!u.can_fly() && !u.is_dying()) {
+                slowest = std::min(slowest, u.max_speed());
+            }
+        }
+    }
+    return 0.85f * std::min(0.85f * slowest, unit.effective_speed());
+}
+
+} // namespace
+
 void Unit::take_formation_place(UnitCommand& cmd, SimContext& ctx, bool under_way) {
     const Formation* formation = ctx.sim->formation_of(cmd);
     if (cmd.type == CommandType::Attack) {
         cmd.has_slot = formation && formation->offsets.contains(entity_id());
         return;
     }
+    const bool placed = cmd.goal_prepared;
     const auto place = ctx.sim->formation_place(*this, cmd, under_way);
     cmd.goal_prepared = place.has_value();
     cmd.prepared_goal = place.value_or(cmd.target_pos);
     cmd.prepared_for = cmd.target_pos;
-    cmd.speed_cap =
-        formation && cmd.form_move && cmd.type != CommandType::Guard ? formation->pace : 0;
+    if (cmd.type != CommandType::Guard) {
+        cmd.speed_cap = formation && cmd.form_move ? formation->pace : 0;
+    } else if (can_fly()) {
+        cmd.speed_cap = 0;
+    } else if (formation || placed) {
+        cmd.speed_cap = guard_pace(*this, formation, ctx.registry);
+    }
     ctx.registry.bump_command_version(cmd.command_id);
 }
 
@@ -3317,16 +3347,24 @@ void Unit::walk_to(const Vector3& goal, SimContext& ctx) {
     nav_update();
 }
 
-const Vector3& Unit::guard_point_place(UnitCommand& cmd, SimContext& ctx) {
-    if (!takes_formation(cmd) || !ctx.sim || guard_takes_place(nullptr)) {
-        return cmd.target_pos;
+Vector3 Unit::guard_point_place(UnitCommand& cmd, SimContext& ctx) {
+    if (takes_formation(cmd) && ctx.sim && !guard_takes_place(nullptr)) {
+        const auto place = ctx.sim->formation_place(*this, cmd, true);
+        if (place.has_value() != cmd.goal_prepared ||
+            (place && (place->x != cmd.prepared_goal.x || place->z != cmd.prepared_goal.z))) {
+            take_formation_place(cmd, ctx, true);
+        }
+        if (cmd.goal_prepared) {
+            return cmd.prepared_goal;
+        }
     }
-    const auto place = ctx.sim->formation_place(*this, cmd, true);
-    if (place.has_value() != cmd.goal_prepared ||
-        (place && (place->x != cmd.prepared_goal.x || place->z != cmd.prepared_goal.z))) {
-        take_formation_place(cmd, ctx, true);
+    const OccupancyRect cell = footprint_rect(footprint(), cmd.target_pos.x, cmd.target_pos.z);
+    Vector3 at{static_cast<f32>(cell.x0 + cell.x1) * 0.5f, cmd.target_pos.y,
+               static_cast<f32>(cell.z0 + cell.z1) * 0.5f};
+    if (ctx.terrain) {
+        at.y = ctx.terrain->get_surface_height(at.x, at.z);
     }
-    return order_position(cmd);
+    return at;
 }
 
 std::optional<OrderStep> Unit::guard_engage(UnitCommand& cmd, const Unit* guarded,
@@ -3343,7 +3381,7 @@ std::optional<OrderStep> Unit::guard_engage(UnitCommand& cmd, const Unit* guarde
         if (cmd.patrol_scan > 0) {
             --cmd.patrol_scan;
             if (navigator_.busy()) {
-                approach_update(ctx);
+                approach_update(ctx, cmd.speed_cap);
             }
             return OrderStep::Hold;
         }
@@ -3359,7 +3397,7 @@ std::optional<OrderStep> Unit::guard_engage(UnitCommand& cmd, const Unit* guarde
         const f32 dy = position().y - from.y;
         const f32 dz = position().z - from.z;
         if (dx * dx + dy * dy + dz * dz > home * home) {
-            if (takes_place) {
+            if (takes_place || !guarded) {
                 walk_to_guard_place(cmd, guarded, ctx);
             } else {
                 walk_to(from, ctx);
@@ -3421,7 +3459,9 @@ std::optional<OrderStep> Unit::guard_look(UnitCommand& cmd, const Unit* guarded,
                                                  ctx.sim, ctx.registry);
     }
     if (!enemy) return std::nullopt;
-    leave_guard_place(cmd, ctx.sim);
+    if (guard_takes_place(guarded)) {
+        leave_guard_place(cmd, ctx.sim);
+    }
     // Moho's SetEnemy: its attack task above the guard's, the fight
     // leashed to what it guards.
     UnitCommand attack;
@@ -3467,30 +3507,17 @@ OrderStep Unit::order_guard_point(UnitCommand& cmd, SimContext& ctx) {
     // A hovering aircraft with nothing to do flies as a winged one, hunting
     // round its point rather than hanging still (flies_winged_on_guard).
     if (flies_winged_on_guard(*this) && ctx.sim) {
-        follow_goal_set(guard_point_place(cmd, ctx));
-        navigator_.abort_move();
-        set_course({.kind = AirCourse::Kind::Winged,
-                    .at = ctx.sim->keep_motion_target(guard_point_place(cmd, ctx), army())});
-        return OrderStep::Hold;
-    }
-    if (guard_takes_place(nullptr)) {
-        if (looks) {
-            walk_to_guard_place(cmd, nullptr, ctx);
-        } else if (navigator_.busy()) {
-            nav_update();
-        }
-        return OrderStep::Hold;
-    }
-    const Vector3 place = guard_point_place(cmd, ctx);
-    const f32 dx = place.x - position().x;
-    const f32 dz = place.z - position().z;
-    if (dx * dx + dz * dz > 2.0f * 2.0f) {
-        walk_to(place, ctx);
-    } else {
+        const Vector3 place = guard_point_place(cmd, ctx);
         follow_goal_set(place);
-        if (navigator_.is_moving()) {
-            navigator_.abort_move();
-        }
+        navigator_.abort_move();
+        set_course(
+            {.kind = AirCourse::Kind::Winged, .at = ctx.sim->keep_motion_target(place, army())});
+        return OrderStep::Hold;
+    }
+    if (looks) {
+        walk_to_guard_place(cmd, nullptr, ctx);
+    } else if (navigator_.busy()) {
+        nav_update(cmd.speed_cap);
     }
     return OrderStep::Hold;
 }

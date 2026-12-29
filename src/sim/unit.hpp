@@ -3112,7 +3112,7 @@ private:
     /// unit): nav_update, first asking again for a path the pathfinder put
     /// off (the navigator keeps a throttled request without retrying it).
     /// True until the unit gets there.
-    bool approach_update(SimContext& ctx);
+    bool approach_update(SimContext& ctx, f32 speed_cap = 0);
     /// Where work on `site` (a skirt of the given size) is done from: the
     /// place nearest the site clear of its skirt grown by a cell, else the
     /// point toward the unit where its own cell clears it.
@@ -3138,7 +3138,7 @@ private:
     /// The place of guard order `cmd`, found and reserved once.
     const Vector3& guard_place(UnitCommand& cmd, const Unit* guarded, SimContext& ctx);
     void leave_guard_place(UnitCommand& cmd, SimState* sim);
-    /// Moho's CUnitGuardTask::UpdateGuardFollowMoveGoal, for a guard with a place.
+    /// Moho's CUnitGuardTask::UpdateGuardFollowMoveGoal, for a guard with a place or of a point.
     void set_guard_goal(UnitCommand& cmd, const Unit* guarded, SimContext& ctx);
     void walk_to_guard_place(UnitCommand& cmd, const Unit* guarded, SimContext& ctx);
     /// An order that walked toward its target lets the navigator go when it
@@ -3282,9 +3282,8 @@ private:
     bool guard_binds(const Unit& ward) const;
     /// What it guards if it binds it, else null.
     const Unit* bound_ward(const Unit* guarded) const;
-    /// Where a guard of a point stands: its place in the order's formation, as it is now, or the
-    /// point without one (Moho's CUnitGuardTask::ResolveGuardReferencePosition).
-    const Vector3& guard_point_place(UnitCommand& cmd, SimContext& ctx);
+    /// Moho's CUnitGuardTask::ResolveGuardReferencePosition.
+    Vector3 guard_point_place(UnitCommand& cmd, SimContext& ctx);
     /// A guard's fight (Moho's guard task, GetBestEnemy and its Starting
     /// state): going home after one, or, every 6 ticks, an enemy within its
     /// GuardScanRadius taken on as an Attack ahead of the guard. The step,
