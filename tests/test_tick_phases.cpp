@@ -770,25 +770,30 @@ TEST_CASE("A woken thread waits on if its manipulator is no longer done when its
     CHECK(heard[2] == "W" + heard[1].substr(1));
 }
 
-TEST_CASE("A thread waiting for a manipulator of a unit that dies goes on and ends",
+TEST_CASE("A thread waiting for a manipulator of a unit that is destroyed ends with it",
           "[tick-phases][threads]") {
+    const bool reached = GENERATE(false, true);
+    const bool from_thread = GENERATE(false, true);
+    CAPTURE(reached, from_thread);
     Phases w;
     w.make("tank", "tank", 1, 100.0f, 100.0f);
     REQUIRE(w.run("resumed = false weak = setmetatable({}, {__mode = 'v'})"
-                  " local m = CreateRotator(tank, 0, 'y', 90, 1)"
+                  " m = CreateRotator(tank, 0, 'y', 90, 0)"
                   " local held = {} weak[1] = held"
                   " ForkThread(function()"
-                  "   WaitFor(m) m:Enable() held.done = true resumed = true"
+                  "   WaitFor(m) held.done = true resumed = true"
                   " end)"));
     w.sim.tick();
     w.sim.tick();
     REQUIRE(w.run("assert(not resumed)"));
     REQUIRE(w.sim.thread_manager().active_count() == 1);
 
-    REQUIRE(w.run("EM.Destroy(tank)"));
-    tick_until([&] { w.sim.tick(); }, "the waiter goes on", 3,
+    const std::string end = std::string(reached ? "m:SetGoal(0) " : "") + "EM.Destroy(tank)";
+    REQUIRE(w.run(from_thread ? "ForkThread(function() " + end + " end)" : end));
+    tick_until([&] { w.sim.tick(); }, "the threads end", 3,
                [&] { return w.sim.thread_manager().active_count() == 0; });
-    CHECK(w.run("assert(resumed)"));
+    CHECK(w.run(reached ? "assert(resumed)" : "assert(not resumed)"));
+    w.sim.tick();
     lua_setgcthreshold(w.state.raw(), 0);
     CHECK(w.run("assert(not weak[1])"));
 }
