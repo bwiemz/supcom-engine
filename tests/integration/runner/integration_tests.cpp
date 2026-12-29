@@ -6558,7 +6558,7 @@ void test_prop(TestContext& ctx) {
         end
         function __osc_cell_order()
             local t = {}
-            for _, u in GetUnitsInRect(__osc_cell) or {} do table.insert(t, u.__osc_index or 0) end
+            for _, u in GetUnitsInRect(__osc_cell) or {} do table.insert(t, tostring(u.__osc_index or 0)) end
             return table.concat(t, ' ')
         end
         if __osc_cell_order() ~= '3 2 1' then error('as made: ' .. __osc_cell_order()) end
@@ -7926,7 +7926,7 @@ void test_targeting(TestContext& ctx) {
     tick_for(ctx, 200);
     lua_check("Test 14: the tank comes within range and fires at the point, the order kept", R"(
         local p = __osc_ground_tank:GetPosition()
-        local d = math.sqrt((p[1] - __osc_ground_point[1])^2 + (p[3] - __osc_ground_point[2])^2)
+        local d = math.sqrt(math.pow(p[1] - __osc_ground_point[1], 2) + math.pow(p[3] - __osc_ground_point[2], 2))
         if d > 18 then error('still ' .. d .. ' from the point') end
         if d < 10 then error('it walked onto the point (' .. d .. ')') end
         if __osc_ground_weapon.__osc_ground_shots < 3 then
@@ -8914,7 +8914,7 @@ void test_arc(TestContext& ctx) {
         local rise = s.top - s.from[2]
         if rise < 10 then error('it rose only ' .. rise) end
         local m = __osc_mark:GetPosition()
-        local miss = math.sqrt((s.at[1] - m[1]) ^ 2 + (s.at[3] - m[3]) ^ 2)
+        local miss = math.sqrt(math.pow(s.at[1] - m[1], 2) + math.pow(s.at[3] - m[3], 2))
         if miss > 3 then error(s.type .. ' impact ' .. miss .. ' from the target') end
     )");
     lua_check("Test 3: its turret pitches up to the arc", R"(
@@ -9381,7 +9381,8 @@ void test_collide(TestContext& ctx) {
             local r = l.rec
             local what = r.target == l.held and 'the shell held in its way'
                          or r.target == l.target and 'its target' or tostring(r.target)
-            local held = l.held:BeenDestroyed() and 'gone' or table.concat(l.held:GetPosition(), ' ')
+            local at = not l.held:BeenDestroyed() and l.held:GetPosition()
+            local held = at and at[1] .. ' ' .. at[2] .. ' ' .. at[3] or 'gone'
             return tostring(r.type) .. ' on ' .. what .. '; the held shell, asked: ' ..
                    tostring(l.asked) .. ', at ' .. held
         end
@@ -9859,7 +9860,7 @@ void test_drive(TestContext& ctx) {
             local out = {}
             for i = 2, table.getn(t.samples) do
                 local a, b = t.samples[i - 1], t.samples[i]
-                table.insert(out, math.sqrt((b[1] - a[1]) ^ 2 + (b[2] - a[2]) ^ 2) * 10)
+                table.insert(out, math.sqrt(math.pow(b[1] - a[1], 2) + math.pow(b[2] - a[2], 2)) * 10)
             end
             return out
         end
@@ -9909,7 +9910,7 @@ void test_drive(TestContext& ctx) {
         for i = 1, table.getn(s) do
             local off = __osc_turned(s[i][3], math.pi)
             if off > math.rad(12) then
-                local moved = math.sqrt((s[i][1] - 620) ^ 2 + (s[i][2] - 100) ^ 2)
+                local moved = math.sqrt(math.pow(s[i][1] - 620, 2) + math.pow(s[i][2] - 100, 2))
                 if moved > 0.05 then error('it moved ' .. moved .. ' before turning, at tick ' .. i) end
             end
         end
@@ -9927,7 +9928,7 @@ void test_drive(TestContext& ctx) {
     lua_check("Test 4: it brakes to a stop on its goal", R"(
         local s = __osc_striker.samples
         local last = s[table.getn(s)]
-        local miss = math.sqrt((last[1] - __osc_goal[1]) ^ 2 + (last[2] - __osc_goal[3]) ^ 2)
+        local miss = math.sqrt(math.pow(last[1] - __osc_goal[1], 2) + math.pow(last[2] - __osc_goal[3], 2))
         -- Moho's path navigator is done once the unit's cell is its path's
         -- last (CAiPathNavigator::UpdateCurrentPosition): anywhere in the
         -- goal's cell, up to its half-diagonal off.
@@ -10029,13 +10030,13 @@ void test_drive(TestContext& ctx) {
         -- Halfway through its turn it has already moved off.
         for i = 1, table.getn(s) do
             if __osc_turned(s[i][3], 0) >= math.rad(45) then
-                local moved = math.sqrt((s[i][1] - 700) ^ 2 + (s[i][2] - 80) ^ 2)
+                local moved = math.sqrt(math.pow(s[i][1] - 700, 2) + math.pow(s[i][2] - 80, 2))
                 if moved < 0.3 then error('it pivoted: moved ' .. moved .. ' turning 45 degrees') end
                 break
             end
         end
         local last = s[table.getn(s)]
-        local miss = math.sqrt((last[1] - __osc_mantis_goal[1]) ^ 2 + (last[2] - __osc_mantis_goal[3]) ^ 2)
+        local miss = math.sqrt(math.pow(last[1] - __osc_mantis_goal[1], 2) + math.pow(last[2] - __osc_mantis_goal[3], 2))
         -- In its goal's cell with Moho's pathing (Test 4).
         if miss > (__osc_moho_pathing and 0.75 or 0.5) then error('it ended ' .. miss .. ' from its goal') end
     )");
@@ -10609,11 +10610,11 @@ void test_crowd(TestContext& ctx) {
         local n = table.getn(__osc_group)
         for i = 1, n do
             local p = __osc_group[i]:GetPosition()
-            local d = math.sqrt((p[1] - __osc_spot[1]) ^ 2 + (p[3] - __osc_spot[3]) ^ 2)
+            local d = math.sqrt(math.pow(p[1] - __osc_spot[1], 2) + math.pow(p[3] - __osc_spot[3], 2))
             if d > 6 then error('a tank stopped ' .. d .. ' from the point') end
             for j = i + 1, n do
                 local q = __osc_group[j]:GetPosition()
-                local apart = math.sqrt((p[1] - q[1]) ^ 2 + (p[3] - q[3]) ^ 2)
+                local apart = math.sqrt(math.pow(p[1] - q[1], 2) + math.pow(p[3] - q[3], 2))
                 -- A Striker is 0.9 long: two apart by less than 0.8 overlap. Retail's six
                 -- end 0.22 to 1.2 apart, by the tick they are made (crowd probe).
                 local least = __osc_moho_pathing and 0.1 or 0.8
@@ -10661,7 +10662,7 @@ void test_crowd(TestContext& ctx) {
             error('the idle tank never moved')
         end
         local m = __osc_mover:GetPosition()
-        local miss = math.sqrt((m[1] - __osc_through[1]) ^ 2 + (m[3] - __osc_through[3]) ^ 2)
+        local miss = math.sqrt(math.pow(m[1] - __osc_through[1], 2) + math.pow(m[3] - __osc_through[3], 2))
         if miss > (__osc_moho_pathing and 0.75 or 0.6) then error('the mover stopped ' .. miss .. ' short') end
     )");
 
@@ -10679,7 +10680,7 @@ void test_crowd(TestContext& ctx) {
         if a[2] > surface - 0.5 or b[2] > surface - 0.5 then
             error('a submarine is at ' .. a[2] .. ' / ' .. b[2] .. ', the surface ' .. surface)
         end
-        local apart = math.sqrt((a[1] - b[1]) ^ 2 + (a[3] - b[3]) ^ 2)
+        local apart = math.sqrt(math.pow(a[1] - b[1], 2) + math.pow(a[3] - b[3], 2))
         if __osc_moho_pathing then
             if apart > 0.2 then error('they were pushed ' .. apart .. ' apart') end
         elseif apart < 0.3 then
@@ -10727,13 +10728,13 @@ void test_formation(TestContext& ctx) {
                         table.insert(t.trail, p)
                         if table.getn(t.trail) > 10 then
                             local a = table.remove(t.trail, 1)
-                            local v = math.sqrt((p[1] - a[1]) ^ 2 + (p[3] - a[3]) ^ 2)
+                            local v = math.sqrt(math.pow(p[1] - a[1], 2) + math.pow(p[3] - a[3], 2))
                             if v > t.top then t.top = v end
                         end
                     end
                     t.last = p
                     if t.near then
-                        local d = math.sqrt((p[1] - t.near[1]) ^ 2 + (p[3] - t.near[3]) ^ 2)
+                        local d = math.sqrt(math.pow(p[1] - t.near[1], 2) + math.pow(p[3] - t.near[3], 2))
                         if d < t.closest then t.closest = d end
                     end
                 end
@@ -10964,14 +10965,14 @@ void test_formation(TestContext& ctx) {
         for i, t in __osc_tracks do
             if t.closest > 5 then error('unit ' .. i .. ' came no nearer than ' .. t.closest .. ' to the first waypoint') end
             local p = t.u:GetPosition()
-            local d = math.sqrt((p[1] - __osc_wp2[1]) ^ 2 + (p[3] - __osc_wp2[3]) ^ 2)
+            local d = math.sqrt(math.pow(p[1] - __osc_wp2[1], 2) + math.pow(p[3] - __osc_wp2[3], 2))
             if d > 5 then error('unit ' .. i .. ' ended ' .. d .. ' from the second') end
         end
     )");
     lua_check("Test 7: MoveToTarget heads for the unit", R"(
         local p = __osc_chaser:GetPosition()
         local q = __osc_quarry:GetPosition()
-        local d = math.sqrt((p[1] - q[1]) ^ 2 + (p[3] - q[3]) ^ 2)
+        local d = math.sqrt(math.pow(p[1] - q[1], 2) + math.pow(p[3] - q[3], 2))
         if d > 4 then error('the chaser is ' .. d .. ' from its target') end
     )");
 
@@ -11384,7 +11385,7 @@ void test_missile(TestContext& ctx) {
     lua_check("Test 6: the nuke rose from its silo before turning", R"(
         local m = __osc_missile_of(__osc_s, 1)
         local p0, p5 = m.path[1], m.path[50]
-        local drift = math.sqrt((p5[1] - p0[1]) ^ 2 + (p5[3] - p0[3]) ^ 2)
+        local drift = math.sqrt(math.pow(p5[1] - p0[1], 2) + math.pow(p5[3] - p0[3], 2))
         if drift > 2 or p5[2] - p0[2] < 20 then
             error(string.format('in 5 s it drifted %g and rose %g', drift, p5[2] - p0[2]))
         end
@@ -11410,7 +11411,7 @@ void test_missile(TestContext& ctx) {
     lua_check("Test 8: the nuke destroyed what stood about its target", R"(
         local m = __osc_missile_of(__osc_s, 1)
         local last = m.path[table.getn(m.path)]
-        local miss = math.sqrt((last[1] - __osc_zero[1]) ^ 2 + (last[3] - __osc_zero[3]) ^ 2)
+        local miss = math.sqrt(math.pow(last[1] - __osc_zero[1], 2) + math.pow(last[3] - __osc_zero[3], 2))
         if miss > 10 then error('it came down ' .. miss .. ' from its target') end
     )");
     lua_check("Test 8b: the silo is credited with what its nuke killed", R"(
@@ -11537,7 +11538,7 @@ void test_missile(TestContext& ctx) {
     lua_check("Test 12: a missile fired at the ground lands there", R"(
         local m = __osc_missile_of(__osc_b, 1)
         local last = m.path[table.getn(m.path)]
-        local miss = math.sqrt((last[1] - __osc_spot[1]) ^ 2 + (last[3] - __osc_spot[3]) ^ 2)
+        local miss = math.sqrt(math.pow(last[1] - __osc_spot[1], 2) + math.pow(last[3] - __osc_spot[3], 2))
         if miss > 4 then error('it came down ' .. miss .. ' from the spot') end
     )");
     // C's launch, ordered with its silo empty, asked the silo for a missile
@@ -11596,7 +11597,7 @@ void test_missile(TestContext& ctx) {
     lua_check("Test 16: sent again, the missile lands there", R"(
         local m = __osc_missile_of(__osc_c, 1)
         local last = m.path[table.getn(m.path)]
-        local miss = math.sqrt((last[1] - __osc_spot2[1]) ^ 2 + (last[3] - __osc_spot2[3]) ^ 2)
+        local miss = math.sqrt(math.pow(last[1] - __osc_spot2[1], 2) + math.pow(last[3] - __osc_spot2[3], 2))
         if miss > 4 then error('it came down ' .. miss .. ' from where it was sent') end
     )");
 
@@ -11731,7 +11732,7 @@ void test_defence(TestContext& ctx) {
             end
         end
         function __osc_last(m) return m.path[table.getn(m.path)] end
-        function __osc_dist2d(a, b) return math.sqrt((a[1] - b[1]) ^ 2 + (a[3] - b[3]) ^ 2) end
+        function __osc_dist2d(a, b) return math.sqrt(math.pow(a[1] - b[1], 2) + math.pow(a[3] - b[3], 2)) end
     )");
 
     // A nuke launched at power generators two anti-nukes cover, each holding
@@ -12331,7 +12332,7 @@ void test_beam_weapon(TestContext& ctx) {
         end
         if table.getn(ticks) < 4 then error('only ' .. table.getn(ticks) .. ' pulses') end
         if ticks[2] - ticks[1] ~= 3 or ticks[4] - ticks[3] ~= 3 then
-            error('pulses at ' .. table.concat(ticks, ',', 1, 4))
+            error('pulses at ' .. ticks[1] .. ',' .. ticks[2] .. ',' .. ticks[3] .. ',' .. ticks[4])
         end
         if ticks[3] - ticks[1] ~= 7 then error('the next shot came ' .. (ticks[3] - ticks[1]) .. ' ticks on') end
     )");
@@ -15145,18 +15146,19 @@ void test_carrier(TestContext& ctx) {
         __osc_touchable = __osc_planes[1].CanTakeDamage and 1 or 0
     )");
     ctx.sim.tick();
-    const auto at = [](const osc::sim::Unit& a, const osc::sim::Unit& b) {
-        const osc::f32 dx = a.position().x - b.position().x, dy = a.position().y - b.position().y,
-                       dz = a.position().z - b.position().z;
+    const auto apart = [](const osc::sim::Unit& a, const osc::sim::Unit& b) {
+        const osc::sim::Vector3 ca = a.bone_world_transform(-1).position;
+        const osc::sim::Vector3 cb = b.bone_world_transform(-1).position;
+        const osc::f32 dx = ca.x - cb.x, dy = ca.y - cb.y, dz = ca.z - cb.z;
         return std::sqrt(dx * dx + dy * dy + dz * dz);
     };
     check(first->transport_id() == carrier->entity_id() &&
               carrier->is_stored_unit(first->entity_id()) && first->has_unit_state("Attached") &&
-              at(*first, *carrier) < 0.01f && number("__osc_touchable") == 0 &&
+              apart(*first, *carrier) < 0.01f && number("__osc_touchable") == 0 &&
               carrier->cargo_ids().empty(),
           fmt::format("a stored plane rides inside, attached and untouchable ({:.2f} off, "
                       "touchable {})",
-                      at(*first, *carrier), number("__osc_touchable")));
+                      apart(*first, *carrier), number("__osc_touchable")));
 
     // Full at 50: the 51st isn't taken.
     lua(R"(
@@ -15389,7 +15391,7 @@ void test_right_click(TestContext& ctx) {
         float best = 1e9f;
         ctx.sim.entity_registry().for_each([&](const osc::sim::Entity& e) {
             if (e.destroyed() || !e.is_prop() || !e.reclaimable() ||
-                e.blueprint_id().find("Deposit01_prop") != std::string::npos) {
+                e.blueprint_id().find("deposit01_prop") != std::string::npos) {
                 return;
             }
             const float d =
@@ -15578,7 +15580,7 @@ void test_right_click(TestContext& ctx) {
         const osc::sim::Entity* deposit = nullptr;
         ctx.sim.entity_registry().for_each([&](const osc::sim::Entity& e) {
             if (!deposit && !e.destroyed() && e.is_prop() &&
-                e.blueprint_id().find("massDeposit01_prop") != std::string::npos) {
+                e.blueprint_id().find("massdeposit01_prop") != std::string::npos) {
                 deposit = &e;
             }
         });
@@ -20016,7 +20018,7 @@ void test_edit(TestContext& ctx) {
             "    'The quick brown fox', '0123456789' }\n"
             "local function widths()\n"
             "    local out = {}\n"
-            "    for _, t in texts do table.insert(out, il:GetStringAdvance(t)) end\n"
+            "    for _, t in texts do table.insert(out, tostring(il:GetStringAdvance(t))) end\n"
             "    return table.concat(out, ' ')\n"
             "end\n"
             "il:SetNewFont('Arial', 16)\n"

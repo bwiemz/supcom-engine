@@ -5,6 +5,7 @@
 #include "map/terrain.hpp"
 #include "sim/flight_math.hpp"
 #include "sim/prop.hpp"
+#include "sim/prop_script.hpp"
 #include "sim/sim_state.hpp"
 #include "vfs/virtual_file_system.hpp"
 
@@ -367,12 +368,11 @@ Result<ScenarioMetadata> ScenarioLoader::load_scenario(LuaState& state,
         u32 created = 0;
         for (auto& sp : scmap.props) {
             auto prop = std::make_unique<sim::Prop>();
-            prop->set_blueprint_id(sp.blueprint_path);
+            prop->set_blueprint_id(sim::normalize_prop_id(sp.blueprint_path));
             prop->set_position({sp.px, sp.py, sp.pz});
             const f32* r = sp.rot;
             const f32 rows[3][3] = {{r[0], r[1], r[2]}, {r[3], r[4], r[5]}, {r[6], r[7], r[8]}};
             prop->set_orientation(sim::map_prop_orientation(rows));
-            prop->set_scale(sp.sx, sp.sy, sp.sz);
             prop->set_fraction_complete(1.0f);
             sim.entity_registry().register_entity(std::move(prop));
             created++;

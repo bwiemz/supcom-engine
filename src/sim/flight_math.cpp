@@ -387,7 +387,7 @@ BodyMass body_mass(f32 density, f32 size_x, f32 size_y, f32 size_z, const Vector
         tensor = box_inertia(size_x, size_y, size_z);
     }
     BodyMass out;
-    out.mass = density * size_z * size_x * size_y;
+    out.mass = density * size_z * size_y * size_x;
     out.inv_inertia = {1.0f / (tensor.x * out.mass), 1.0f / (tensor.y * out.mass),
                        1.0f / (tensor.z * out.mass)};
     return out;

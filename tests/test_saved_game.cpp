@@ -844,6 +844,17 @@ TEST_CASE("A sim snapshot of the version before the current one is rejected even
     CHECK(snap_err == "the sim's state: a sim snapshot of another version");
     CHECK(target2.tick_count() == 0);
     CHECK(target2.compute_sync_checksum() == checksum2_before);
+
+    // 3. load_snapshot's own version gate.
+    std::vector<osc::u8> old_heap = osc::sim::save_game(src, "old-heap").snapshot;
+    REQUIRE(old_heap.size() > 16);
+    write_u32_le(old_heap, 8, 1);
+    const size_t old_body = old_heap.size() - sizeof(osc::u64);
+    const osc::u64 old_hash = snapshot_hash(old_heap.data(), old_body);
+    std::memcpy(old_heap.data() + old_body, &old_hash, sizeof old_hash);
+    CHECK(osc::sim::load_snapshot(target2, old_heap) == "a sim snapshot of another version");
+    CHECK(target2.tick_count() == 0);
+    CHECK(target2.compute_sync_checksum() == checksum2_before);
 }
 
 TEST_CASE("Continued play after restoring a v140 save preserves active painted intel through "

@@ -37,6 +37,7 @@ add_library(osc_sim STATIC
     weapon.cpp
     projectile.cpp
     flight_math.cpp
+    attach_transform.cpp
     shield.cpp
     navigator.cpp
     path_spline.cpp

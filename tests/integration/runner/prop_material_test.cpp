@@ -51,6 +51,20 @@ int differing(const Pixels& a, const Pixels& b) {
     return n;
 }
 
+struct RetailProp {
+    const char* bp;
+    renderer::MeshTechnique technique;
+};
+
+constexpr RetailProp kRetailProps[] = {
+    {"/env/devtest/props/rock02_prop.bp", renderer::MeshTechnique::VertexNormal},
+    {"/env/crystalline/props/clutter/crys_clutter01_prop.bp",
+     renderer::MeshTechnique::NormalMappedTerrain},
+    {"/env/evergreen/props/trees/brch01_prop.bp",
+     renderer::MeshTechnique::UndulatingNormalMappedAlpha},
+    {"/env/common/props/lavasteam01_prop.bp", renderer::MeshTechnique::VertexNormal},
+};
+
 } // namespace
 
 void test_prop_materials(TestContext& ctx) {
@@ -121,14 +135,20 @@ void test_prop_materials(TestContext& ctx) {
     write_dds(dir / "spec_highlight.dds", 1, flat(0, 255, 0, 0));
     ctx.vfs.mount(kRoot, std::make_unique<vfs::DirectoryMount>(dir));
 
-    // Prop blueprints the map has none of (none are drawn but the test's).
+    // Prop blueprints neither the map nor Test 1 draws: the renderer keeps the mesh it first
+    // resolved for a blueprint.
     std::vector<std::string> prop_bps;
     {
         const std::vector<std::string> world = sim::world_blueprints(ctx.sim);
-        for (const auto* e : ctx.sim.blueprint_store()->get_all(blueprints::BlueprintType::Prop))
+        const auto in_test_1 = [](const std::string& id) {
+            return std::ranges::any_of(kRetailProps, [&](const auto& p) { return id == p.bp; });
+        };
+        for (const auto* e : ctx.sim.blueprint_store()->get_all(blueprints::BlueprintType::Prop)) {
             if (prop_bps.size() < 16 && e->id.find("/env/") != std::string::npos &&
-                std::find(world.begin(), world.end(), e->id) == world.end())
+                std::find(world.begin(), world.end(), e->id) == world.end() && !in_test_1(e->id)) {
                 prop_bps.push_back(e->id);
+            }
+        }
     }
     size_t next_prop = 0;
     size_t next_unit = 0;
@@ -186,21 +206,9 @@ void test_prop_materials(TestContext& ctx) {
     // Evergreen birch (UndulatingNormalMappedAlpha), and a lava steam vent
     // (TMeshNoNormals, which is VertexNormal).
     {
-        struct Retail {
-            const char* bp;
-            MeshTechnique technique;
-        };
-        const Retail props[] = {
-            {"/env/devtest/props/rock02_prop.bp", MeshTechnique::VertexNormal},
-            {"/env/crystalline/props/clutter/crys_clutter01_prop.bp",
-             MeshTechnique::NormalMappedTerrain},
-            {"/env/evergreen/props/trees/brch01_prop.bp",
-             MeshTechnique::UndulatingNormalMappedAlpha},
-            {"/env/common/props/lavasteam01_prop.bp", MeshTechnique::VertexNormal},
-        };
         bool ok = true;
         std::string seen;
-        for (const Retail& p : props) {
+        for (const RetailProp& p : kRetailProps) {
             const MeshTechnique got = r.mesh_technique(p.bp, ctx.L);
             ok = ok && got == p.technique;
             seen += fmt::format(" {} {};", p.bp, static_cast<u32>(got));

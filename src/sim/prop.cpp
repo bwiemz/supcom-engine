@@ -66,6 +66,7 @@ Quaternion tilt_arc(const Vector3& target, const Vector3& up) {
 } // namespace
 
 void Prop::fall_down(f32 size_x) {
+    sink_rate = 0;
     fall_motor = true;
     fall_breaks = false;
     fall_direction = 0;

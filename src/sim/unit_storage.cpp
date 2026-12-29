@@ -7,6 +7,7 @@
 
 #include "core/dmath.hpp"
 #include "map/terrain.hpp"
+#include "sim/attach_transform.hpp"
 #include "sim/entity_registry.hpp"
 #include "sim/sim_state.hpp"
 
@@ -57,12 +58,8 @@ std::optional<Unit::StoragePlace> Unit::reserve_storage(EntityId unit_id) {
     const i32 bone = points[next_generic_ % points.size()];
     StoragePlace place;
     place.point = bone_world_position(bone);
-    const Quaternion facing = quat_multiply(pending_orientation(), bone_pose(bone).rotation);
-    const Vector3 forward = quat_rotate(facing, Vector3{0.0f, 0.0f, 1.0f});
-    place.heading = forward.x * forward.x + forward.z * forward.z > 1e-6f
-                        ? dmath::atan2(forward.x, forward.z)
-                        : quat_yaw(pending_orientation());
-    place.height = place.point.y - pending_position().y;
+    place.heading = storage_heading(*this, bone);
+    place.height = place.point.y - position().y;
     place.delay = generic_overflow_;
     next_generic_ = (next_generic_ + 1) % static_cast<u32>(points.size());
     if (next_generic_ == 0) generic_overflow_ = (generic_overflow_ + 3) % 50;

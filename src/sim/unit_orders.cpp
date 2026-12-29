@@ -6,6 +6,7 @@
 #include "blueprints/blueprint_store.hpp"
 #include "core/dmath.hpp"
 #include "sim/air_combat.hpp"
+#include "sim/attach_transform.hpp"
 #include "sim/bone_data.hpp"
 #include "core/test_status.hpp"
 #include "sim/blueprint_categories.hpp"
@@ -4781,28 +4782,30 @@ OrderStep Unit::order_call_transport(UnitCommand& cmd, SimContext& ctx) {
         return OrderStep::Hold;
     }
 
-    const auto walk_to = [&](const Vector3& at) {
+    const auto walk_to = [&](const Vector3& at, const OccupancyRect* cell = nullptr) {
         const Vector3 goal = navigator_.goal();
         if (!navigator_.is_moving() || std::abs(goal.x - at.x) > 1.0f ||
             std::abs(goal.z - at.z) > 1.0f) {
-            set_path_goal(at, ctx);
+            set_path_goal(at, ctx, false, cell);
             stage_orders();
         }
         nav_update();
     };
     if (!transport->pickup_ready()) {
-        // Wait about the centre, twice its bone's offset out
-        // (TransportGetPickupUnitPos).
         Vector3 wait =
             transport->transport_cold_ ? transport->transport_cold_->pickup_center : Vector3{};
         if (slot && transport->bone_data()) {
             const Quaternion pf = transport->transport_cold_
                                       ? transport->transport_cold_->pickup_facing
                                       : Quaternion{};
-            const Vector3 offset = quat_rotate(pf, transport->bone_pose(slot->bone).position);
-            wait = {wait.x + offset.x * 2.0f, wait.y, wait.z + offset.z * 2.0f};
+            wait = pickup_wait_point(*transport, slot->bone, wait, pf);
         }
-        walk_to(wait);
+        const blueprints::Footprint& fp = footprint();
+        const OccupancyRect at = footprint_rect(fp, wait.x, wait.z);
+        const OccupancyRect cell{at.x0, at.z0, at.x0 + 1, at.z0 + 1};
+        walk_to({static_cast<f32>(at.x0) + static_cast<f32>(fp.size_x) * 0.5f, wait.y,
+                 static_cast<f32>(at.z0) + static_cast<f32>(fp.size_z) * 0.5f},
+                &cell);
         return OrderStep::Hold;
     }
     // The transport is there: under the bone, and within twice its footprint

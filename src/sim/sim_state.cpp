@@ -1,5 +1,6 @@
 #include "sim/sim_state.hpp"
 #include "sim/air_combat.hpp"
+#include "sim/attach_transform.hpp"
 #include "sim/lua_sim.hpp"
 #include "sim/fnv.hpp"
 #include "sim/lua_profile.hpp"
@@ -1114,8 +1115,10 @@ void SimState::follow_parent(Entity& e, const Entity& parent) {
         }
         return;
     }
-    // Moho's CalculateAttachedTransform (M211k); a unit's own bone is taken as its origin.
-    const BonePose own = e.is_unit() ? BonePose{} : e.bone_local_transform(e.attached_bone());
+    // Moho's CalculateAttachedTransform (M211k).
+    const BonePose own =
+        e.is_unit() ? unit_bone_local_transform(static_cast<const Unit&>(e), e.attached_bone())
+                    : e.bone_local_transform(e.attached_bone());
     const BonePose at =
         attached_moho(own, compose_moho({e.parent_offset(), Quaternion{}},
                                         parent.bone_world_transform(e.parent_bone())));
