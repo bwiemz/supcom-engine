@@ -1297,3 +1297,57 @@ TEST_CASE("A guard helps reclaim the new target of its ward's moved reclaim, unl
         [&] { return captures || helper->reclaim_target_id() == next_id; });
     CHECK(captures == faf);
 }
+
+TEST_CASE("A guard's reclaim of its ward's focus turns to the unit its Guard is moved onto, and "
+          "wears it down to its last health",
+          "[reclaim][guard][focus]") {
+    const bool helps = GENERATE(true, false);
+    CAPTURE(helps);
+    ReclaimSim w;
+    w.run("function Reclaimer:GetReclaimCosts(target) return 2, 100, 50 end");
+    Unit* eng = w.engineer(10.0f);
+    Unit* helper = w.engineer(12.0f);
+    eng->add_category("ENGINEER");
+    helper->add_category("ENGINEER");
+    auto made = std::make_unique<Unit>();
+    made->set_position({14.0f, 0.0f, 12.0f});
+    made->set_max_health(100.0f);
+    made->set_health(100.0f);
+    made->add_category("RECLAIMABLE");
+    Unit* next = made.get();
+    w.sim.entity_registry().register_entity(std::move(made));
+    w.bind(*next, nullptr, "next_unit");
+    w.run("function Reclaimer:OnStopReclaim(target)"
+          " table.insert(log, 'stop ' .. tostring(target == next_unit)) end");
+    if (helps) {
+        eng->push_command(order(CommandType::Reclaim, w.target->entity_id()), true);
+    }
+    UnitCommand guard = order(CommandType::Guard, eng->entity_id());
+    guard.command_id = 7;
+    helper->push_command(guard, true);
+    if (helps) {
+        tick_until([&] { w.sim.tick(); }, "the guard helps", 10,
+                   [&] { return helper->reclaim_target_id() == w.target->entity_id(); });
+    } else {
+        for (int t = 0; t < 4; ++t) {
+            w.sim.tick();
+        }
+    }
+    w.heard();
+    w.move_order(*helper, 7, *next);
+    REQUIRE(helper->command_queue().front().type ==
+            (helps ? CommandType::Reclaim : CommandType::Guard));
+    CHECK(helper->command_queue().front().target_id == next->entity_id());
+    CHECK(w.heard() == (helps ? "stop false" : ""));
+    CHECK((helper->focus_entity_id() == next->entity_id()) == helps);
+    for (int t = 0; t < 40; ++t) {
+        w.sim.tick();
+    }
+    CHECK_FALSE(next->destroyed());
+    if (helps) {
+        CHECK(next->health() > 0.0f);
+        CHECK(next->health() <= 5.0f);
+    } else {
+        CHECK(next->health() == 100.0f);
+    }
+}
