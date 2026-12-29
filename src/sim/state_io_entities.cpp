@@ -791,6 +791,7 @@ void StateIO::save(StateWriter& w, const Weapon& wp) {
     w.id(wp.target_entity_id);
     w.i32v(wp.aim_spot);
     w.id(wp.aim_spot_target);
+    w.id(wp.target_blip);
     w.b(wp.has_ground_target);
     w.vec3(wp.ground_target);
     w.b(wp.ground_from_order);
@@ -896,6 +897,7 @@ void StateIO::load(StateReader& r, Weapon& wp) {
     wp.target_entity_id = r.id();
     wp.aim_spot = r.i32v();
     wp.aim_spot_target = r.id();
+    wp.target_blip = r.id();
     wp.has_ground_target = r.b();
     wp.ground_target = r.vec3();
     wp.ground_from_order = r.b();

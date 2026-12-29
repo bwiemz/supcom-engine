@@ -46,6 +46,9 @@ public:
     /// The target its unit was last listed a shooter of for it (see sync_shooter).
     EntityId shooter_of{};
     EntityId aim_spot_target{};
+    /// The recon blip it targets, target_entity_id being the blip's unit (Moho's CAiTarget on a
+    /// blip); 0 for a unit targeted as itself.
+    EntityId target_blip{};
     u32 fire_clock = 0;         // ticks until the fire clock is ready again
     u32 target_check_clock = 0; // ticks until the next target scan
     int lua_table_ref = -2;     // LUA_NOREF = Lua ref to weapon Lua table
@@ -268,7 +271,10 @@ public:
     bool has_target() const { return target_entity_id || has_ground_target; }
     /// The target point it aims at on its target now: -1 (the centre) for
     /// a target it hasn't picked one on yet.
-    i32 current_aim_spot() const { return aim_spot_target == target_entity_id ? aim_spot : -1; }
+    i32 current_aim_spot() const { return aim_spot_target == target_key() ? aim_spot : -1; }
+    /// What its target is as Moho's UnitWeapon::SetTarget tells targets apart: a blip, else a
+    /// unit.
+    EntityId target_key() const { return target_blip ? target_blip : target_entity_id; }
     /// Pick where on its target to aim (Moho's PickNewTargetAimSpot, which
     /// SetTarget calls on every change of target): one of the target's
     /// target points at random, of those above the water for an
@@ -284,18 +290,21 @@ public:
             retarget_misses = 0;
         }
         target_entity_id = EntityId();
+        target_blip = EntityId();
         has_ground_target = true;
         ground_target = at;
         ground_from_order = false;
         target_held = false;
     }
-    /// Aim at a unit (0: at nothing), dropping any ground target.
-    void set_target_entity(EntityId id) {
-        if (id != target_entity_id || has_ground_target) {
+    /// Aim at a unit (0: at nothing), or at `blip`, the unit's recon blip, dropping any ground
+    /// target.
+    void set_target_entity(EntityId id, EntityId blip = {}) {
+        if (id != target_entity_id || blip != target_blip || has_ground_target) {
             shots_at_target = 0;
             retarget_misses = 0;
         }
         target_entity_id = id;
+        target_blip = blip;
         has_ground_target = false;
         ground_from_order = false;
         target_held = false;
@@ -479,14 +488,15 @@ public:
         bool ground = false;
         Vector3 point;
         bool held = false;
+        EntityId blip{};
         bool operator==(const TargetMark& o) const {
-            return entity == o.entity && ground == o.ground && held == o.held &&
+            return entity == o.entity && blip == o.blip && ground == o.ground && held == o.held &&
                    (!ground ||
                     (point.x == o.point.x && point.y == o.point.y && point.z == o.point.z));
         }
     };
     TargetMark target_mark() const {
-        return {target_entity_id, has_ground_target, ground_target, target_held};
+        return {target_entity_id, has_ground_target, ground_target, target_held, target_blip};
     }
     /// After a script's UnitWeapon::SetTarget (SetTargetEntity, SetTargetGround, ResetTarget,
     /// TransferTarget): its unit's place among the shooters, and its script's event.
@@ -512,6 +522,9 @@ private:
     void acquire_step(Unit& owner, EntityRegistry& registry, lua_State* L, const SimState* sim,
                       const Entity*& cached_target, EntityId& cached_target_id);
     void update_aim_impl(Unit& owner, const Entity* cached_target);
+    /// CAiTarget::HasTarget, `target` its unit: a blip while the sim holds it (unasked without
+    /// `sim`), the unit dying or not; a unit until it dies.
+    bool target_alive(const Entity& target, const SimState* sim) const;
     /// Tell the script of a change from `previous` as Moho's UnitWeapon::SetTarget does:
     /// OnGotTarget for a target after none, OnLostTarget (a manual weapon's OnHaltFire first) for
     /// none after a target, nothing for one target after another. False if the script killed
