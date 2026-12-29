@@ -1637,3 +1637,161 @@ TEST_CASE("A beam up that a script ends on its last tick leaves the tank falling
     CHECK(w.heard().rfind("stop; ") == w.heard().find("stop; "));
     CHECK(w.tank.command_queue().empty());
 }
+
+TEST_CASE("A unit called to a transport is TransportLoading while the call lasts, "
+          "WaitingForTransport from its walk on, and Teleporting while it beams up",
+          "[air_landing][transport]") {
+    Pickup w(20.0f);
+    w.sim.tick();
+    CHECK(w.tank.has_unit_state("TransportLoading"));
+    CHECK_FALSE(w.tank.has_unit_state("WaitingForTransport"));
+    w.until("the tank walks", [&] { return w.tank.has_unit_state("WaitingForTransport"); });
+    CHECK(w.tank.has_unit_state("TransportLoading"));
+    CHECK_FALSE(w.tank.has_unit_state("Teleporting"));
+
+    SECTION("aboard") {
+        bool teleporting = false;
+        w.until("the tank is aboard", [&] {
+            teleporting = teleporting || w.tank.has_unit_state("Teleporting");
+            return static_cast<bool>(w.tank.transport_id());
+        });
+        CHECK(teleporting);
+        for (const char* state : {"TransportLoading", "WaitingForTransport", "Teleporting"}) {
+            CAPTURE(state);
+            CHECK_FALSE(w.tank.has_unit_state(state));
+        }
+    }
+    SECTION("its order taken away") {
+        w.run("IssueClearCommands({tank})");
+        CHECK_FALSE(w.tank.has_unit_state("TransportLoading"));
+        CHECK_FALSE(w.tank.has_unit_state("WaitingForTransport"));
+    }
+    SECTION("killed") {
+        w.run("function Plain:OnKilled()"
+              " heard = tostring(self:IsUnitState('TransportLoading')) .. ' '"
+              " .. tostring(self:IsUnitState('WaitingForTransport')) end"
+              " tank:Kill()");
+        CHECK(w.heard() == "false false");
+    }
+}
+
+TEST_CASE("A unit told to board a busy transport looks at it every 9 ticks, and walks 2 ticks "
+          "after the look that finds it loading",
+          "[air_landing][transport]") {
+    const int busy = GENERATE(0, 1, 2, 3, 4, 5, 6, 7, 8, 9);
+    CAPTURE(busy);
+    Boarding w;
+    Unit& ferry = w.make("ferry", "ferry", 40.0f, 40.0f);
+    Unit& tank = w.make("tank", "tank", 50.0f, 40.0f);
+    World::move(ferry, 100.0f, 40.0f);
+    w.board(tank, ferry);
+    const u32 order = tank.command_queue().front().command_id;
+    int first = -1;
+    int loading = -1;
+    int walked = -1;
+    for (int t = 0; t < 60 && walked < 0; ++t) {
+        if (t == busy) {
+            osc::sim::UnitCommand load;
+            load.type = osc::sim::CommandType::TransportLoad;
+            load.target_id = ferry.entity_id();
+            load.command_id = order;
+            ferry.push_command(load, true);
+        }
+        w.sim.tick();
+        if (first < 0 && tank.has_unit_state("TransportLoading")) {
+            first = t;
+        }
+        if (loading < 0 && !ferry.pickup_ids().empty()) {
+            loading = t;
+        }
+        if (walked < 0 && tank.navigator().busy()) {
+            walked = t;
+        }
+    }
+    REQUIRE(first >= 0);
+    REQUIRE(loading >= 0);
+    const int look = loading <= first ? first : first + ((loading - first) / 9 + 1) * 9;
+    CHECK(walked == look + 2);
+}
+
+TEST_CASE("A unit that ends its walk out of reach of its transport walks to its place again, "
+          "five times at most, and then gives up",
+          "[air_landing][transport]") {
+    Boarding w;
+    lua_State* L = w.state.raw();
+    REQUIRE(w.state
+                .do_string("return {BlueprintId = 'runner', Categories = {'LAND', 'MOBILE'},"
+                           " Defense = {MaxHealth = 100}, SizeX = 1, SizeZ = 1,"
+                           " Physics = {MotionType = 'RULEUMT_Land', MaxSpeed = 10}}")
+                .ok());
+    w.store.register_blueprint(L, osc::blueprints::BlueprintType::Unit, lua_gettop(L));
+    lua_settop(L, 0);
+    w.store.expose_to_lua(L);
+    Unit& ferry = w.make("ferry", "ferry", 40.0f, 40.0f);
+    Unit& runner = w.make("runner", "runner", 46.0f, 40.0f);
+    w.board(runner, ferry);
+    int moved = 0;
+    for (int t = 0; t < 1000 && !runner.command_queue().empty(); ++t) {
+        w.sim.tick();
+        if (ferry.pickup_ready() && runner.has_unit_state("WaitingForTransport") &&
+            !runner.navigator().busy() && runner.beam_up_ticks() == 0) {
+            const auto at = ferry.position();
+            ferry.set_position({at.x + (moved % 2 == 0 ? 15.0f : -15.0f), at.y, at.z});
+            ++moved;
+        }
+    }
+    CHECK(moved == 6);
+    CHECK(runner.command_queue().empty());
+    CHECK_FALSE(runner.transport_id());
+    CHECK_FALSE(runner.has_unit_state("WaitingForTransport"));
+}
+
+TEST_CASE("A unit whose call ends before its transport loads goes on with the move its last "
+          "order left it",
+          "[air_landing][transport]") {
+    Boarding w;
+    Unit& ferry = w.make("ferry", "ferry", 20.0f, 100.0f);
+    Unit& tank = w.make("tank", "tank", 60.0f, 40.0f);
+    World::move(ferry, 110.0f, 100.0f);
+    World::move(tank, 70.0f, 40.0f);
+    tick_until([&] { w.sim.tick(); }, "the tank is on its way", 40,
+               [&] { return tank.position().x > 60.5f; });
+    w.board(tank, ferry);
+    w.sim.tick();
+    w.run("ferry:Kill()");
+    tick_until([&] { w.sim.tick(); }, "the call is over", 12,
+               [&] { return tank.command_queue().empty(); });
+    CHECK_FALSE(tank.has_unit_state("TransportLoading"));
+    CHECK(tank.navigator().busy());
+    tick_until([&] { w.sim.tick(); }, "the tank is where it was going", 200,
+               [&] { return std::abs(tank.position().x - 70.0f) < 0.75f; });
+}
+
+TEST_CASE("A transport its script destroys on a beam up's last tick still takes the unit, and "
+          "sets it down as it goes",
+          "[air_landing][transport]") {
+    Pickup w(6.0f);
+    const auto ferry = w.ferry.entity_id();
+    w.run("function Plain:OnTransportAttach(cargo) heard = heard .. 'attach; ' end"
+          " function Plain:OnStopTransportBeamUp() moho.entity_methods.Destroy(ferry) end");
+    w.until("the tank's beam up is over",
+            [&] { return w.sim.entity_registry().find(ferry) == nullptr; });
+    CHECK(w.heard().find("attach; ") != std::string::npos);
+    CHECK_FALSE(w.tank.transport_id());
+    CHECK_FALSE(w.tank.is_dying());
+}
+
+TEST_CASE("IssueTransportLoad gives the transport the load order too", "[air_landing][transport]") {
+    Boarding w;
+    Unit& ferry = w.make("ferry", "ferry", 40.0f, 40.0f);
+    Unit& tank = w.make("tank", "tank", 50.0f, 40.0f);
+    ferry.add_command_cap("RULEUCC_Transport");
+    tank.add_command_cap("RULEUCC_CallTransport");
+    w.run("IssueTransportLoad({tank}, ferry)");
+    REQUIRE(tank.command_queue().size() == 1);
+    REQUIRE(ferry.command_queue().size() == 1);
+    const auto& load = ferry.command_queue().front();
+    CHECK(load.type == osc::sim::CommandType::TransportLoad);
+    CHECK(load.target_id == ferry.entity_id());
+    CHECK(load.command_id == tank.command_queue().front().command_id);
+}

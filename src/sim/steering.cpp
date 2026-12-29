@@ -136,9 +136,9 @@ EntityId guarded(const Unit& u) {
     return u.guarded_unit_id();
 }
 
-/// The transport its head order waits for, or 0.
+/// The transport it waits for, or 0.
 EntityId awaited_transport(const Unit& u) {
-    return u.awaited_transport();
+    return u.waits_for_transport();
 }
 
 /// Both in one formation (attacking or not), of one army: a formation is an

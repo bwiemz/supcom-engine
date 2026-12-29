@@ -6511,9 +6511,15 @@ static int l_IssueTransportLoad(lua_State* L) {
     cmd.target_pos = target->position();
 
     auto* sim = get_sim(L);
-    const auto ids = collect_unit_ids(L, 1);
+    auto ids = collect_unit_ids(L, 1);
     if (sim && !ids.empty()) {
         read_target(L, *target);
+        // Moho's IssueTransportLoad gives the transport the order too.
+        if (cmd.type == sim::CommandType::TransportLoad &&
+            !static_cast<sim::Unit*>(target)->is_staging_platform() &&
+            std::find(ids.begin(), ids.end(), target->entity_id()) == ids.end()) {
+            ids.push_back(target->entity_id());
+        }
         sim->route_command(ids, cmd, false);
     }
     return 0;

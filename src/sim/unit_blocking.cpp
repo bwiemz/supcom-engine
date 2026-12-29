@@ -34,10 +34,9 @@ void project(const OrientedBox& b, const Vector3& axis, f32& lo, f32& hi) {
     hi = c + r;
 }
 
-/// The transport its head order waits for, or 0 (Moho's
-/// UNITSTATE_WaitingForTransport, and its focus).
+/// The transport it waits for, or 0.
 EntityId awaited_transport(const Unit& u) {
-    return u.awaited_transport();
+    return u.waits_for_transport();
 }
 
 bool ignores_structures(const Unit& u) {

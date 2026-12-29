@@ -2634,10 +2634,14 @@ public:
     i32 beam_up_ticks() const { return beam_up_ticks_; }
     /// Whether the unit's head order calls that transport (awaited_transport).
     bool calls_transport(EntityId transport_id) const;
-    /// The transport its head order calls (Moho's UNITSTATE_WaitingForTransport,
-    /// and its focus): a load order's target, or the transport that took it
-    /// for its AssistMove; 0 for none.
+    /// The transport its head order calls: a load order's target, or the
+    /// transport that took it for its AssistMove; 0 for none.
     EntityId awaited_transport() const;
+    /// The transport it walks to or waits at (Moho's UNITSTATE_WaitingForTransport, and its
+    /// focus); 0 for none.
+    EntityId waits_for_transport() const {
+        return has_unit_state(UnitState::WaitingForTransport) ? awaited_transport() : EntityId{};
+    }
     /// Whether this transport could carry `cargo` at all (Moho's
     /// TransportCanCarryUnit): a mobile unit, an aircraft only onto a staging
     /// platform and nothing else onto one, a commander only onto a
@@ -3470,6 +3474,10 @@ private:
     /// A beam up cut short (~CUnitCallTransport): the script is told it has stopped, and once it
     /// has risen the unit falls from where it is.
     void abandon_beam_up(const map::Terrain* terrain, lua_State* L);
+    /// The states ~CUnitCallTransport clears: CallTransportPending (UNITSTATE_TransportLoading)
+    /// and WaitingForTransport.
+    bool holds_call_states() const;
+    void end_call_states();
     /// end_work's part for the load, the call for a transport, the AssistMove and the teleport.
     void end_transport_tasks(SimContext& ctx);
     /// Hold still at `altitude` over the ground, climbing or sinking to it.
