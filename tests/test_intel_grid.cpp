@@ -257,13 +257,13 @@ TEST_CASE("A moving source repaints as Moho's handles do", "[intel]") {
     CHECK_FALSE(g.visible(6, 64));
     CHECK(g.visible(66, 64));
 
-    // Stopping, at once
     radar->set_position({45, 6, 64});
     radar->place_now();
     w.sim.tick();
+    w.sim.tick();
     CHECK(g.visible(18, 64));
     CHECK_FALSE(g.visible(70, 64));
-    w.sim.tick(); // it stood still: the motion stopped
+    w.sim.update_intel(*radar);
     // About cell 11: columns 5 to 17
     CHECK_FALSE(g.visible(18, 64));
     CHECK(g.visible(70, 64));
@@ -377,6 +377,7 @@ struct Creep {
         }
     }
     f32 painted_x() const { return radar->painted_intel().handles[kRadarHandle].pos.x; }
+    f32 painted_y() const { return radar->painted_intel().handles[kRadarHandle].pos.y; }
     u32 first_repaint() {
         const f32 before = painted_x();
         for (int i = 0; i < 100; ++i) {
@@ -412,17 +413,39 @@ TEST_CASE("A standing unit's repaint timer runs on", "[intel]") {
         c.stand_until(45);
         CHECK(c.first_repaint() == (faf ? 48 : 62));
     }
-    SECTION("standing after a move") {
+    SECTION("standing after a move, with no Stopped event") {
         World::give(c.radar, "Radar", 45);
         c.move_until(40);
-        c.stand_until(90); // stopped on tick 41, which painted it
-        CHECK(c.first_repaint() == (faf ? 95 : 103));
+        c.stand_until(90);
+        CHECK(c.first_repaint() == (faf ? 96 : 93));
     }
-    SECTION("moving again before the timer ran out") {
+    SECTION("stopped after a move") {
         World::give(c.radar, "Radar", 45);
         c.move_until(40);
+        w.sim.update_intel(*c.radar);
+        c.stand_until(90);
+        CHECK(c.first_repaint() == (faf ? 94 : 102));
+    }
+    SECTION("stopped, its height still settling") {
+        World::give(c.radar, "Radar", 45);
+        c.move_until(40);
+        w.sim.update_intel(*c.radar);
+        for (int i = 1; i <= 5; ++i) {
+            const sim::Vector3 at = c.radar->position();
+            c.radar->set_position({at.x, 6.0f + 0.001f * static_cast<f32>(i), at.z});
+            w.sim.tick();
+        }
+        c.stand_until(faf ? 46 : 71);
+        CHECK(c.painted_y() == 6.0f);
+        c.stand_until(faf ? 47 : 72);
+        CHECK(c.painted_y() == c.radar->position().y);
+    }
+    SECTION("stopped, moving again before the timer ran out") {
+        World::give(c.radar, "Radar", 45);
+        c.move_until(40);
+        w.sim.update_intel(*c.radar);
         c.stand_until(43);
-        CHECK(c.first_repaint() == (faf ? 47 : 72));
+        CHECK(c.first_repaint() == (faf ? 46 : 71));
     }
     SECTION("switched on late: a handle starts at 0, run out by then") {
         c.stand_until(49);
@@ -440,11 +463,21 @@ TEST_CASE("A standing unit's repaint timer runs on", "[intel]") {
         CHECK(c.first_repaint() == (faf ? 116 : 124));
     }
     SECTION("switched on soon after a stop, which sets the ticks of what is off too") {
+        c.radar->add_intel("Radar", 45);
         c.move_until(100);
-        c.stand_until(103); // stopped on tick 101
+        w.sim.update_intel(*c.radar);
+        c.stand_until(103);
+        c.radar->enable_intel("Radar");
+        c.stand_until(105);
+        CHECK(c.first_repaint() == (faf ? 106 : 131));
+    }
+    SECTION("given its intel after a stop, which doesn't set its ticks") {
+        c.move_until(100);
+        w.sim.update_intel(*c.radar);
+        c.stand_until(103);
         World::give(c.radar, "Radar", 45);
         c.stand_until(105);
-        CHECK(c.first_repaint() == (faf ? 107 : 132));
+        CHECK(c.first_repaint() == (faf ? 110 : 135));
     }
     SECTION("its other intel changed as it moves off") {
         World::give(c.radar, "Radar", 45);
@@ -486,11 +519,16 @@ TEST_CASE("Standing units' timers agree with an update every tick, with the work
             for (size_t i = 0; i < walkers.size(); ++i) {
                 Walker& k = walkers[i];
                 const bool moves = (tick / (7 + static_cast<int>(i % 71))) % 2 == 1;
+                if (k.moved && !moves && i % 2 == 0) {
+                    w.sim.update_intel(*k.creep.radar);
+                    k.last = tick - 1;
+                    k.painted = k.creep.radar->position().x;
+                }
                 if (moves) {
                     k.creep.step();
                 }
                 k.shown = k.painted;
-                if ((k.moved && !moves) || tick - k.last > interval) {
+                if (tick - k.last > interval) {
                     k.last = tick;
                     k.painted = k.creep.radar->pending_position().x;
                     ++repaints;
@@ -566,6 +604,20 @@ TEST_CASE("A script entity's repaint timer waits while it stands, unless it is a
         switch_on();
         tick_until(99);
         CHECK(first_repaint(*carrier) == 102); // 40 + 2 * 31
+    }
+    SECTION("attached, its carrier's stop doesn't repaint it") {
+        marker->set_parent(carrier->entity_id(), -1);
+        tick_until(39);
+        switch_on();
+        tick_until(49);
+        const std::vector<i8> before = w.sim.intel_grids()->grid(0, map::IntelLayer::Radar).cells();
+        carrier->set_position({35, 6, 64});
+        tick_until(51);
+        w.sim.update_intel(*carrier);
+        tick_until(71);
+        CHECK(w.sim.intel_grids()->grid(0, map::IntelLayer::Radar).cells() == before);
+        tick_until(72);
+        CHECK(w.sim.intel_grids()->grid(0, map::IntelLayer::Radar).cells() != before);
     }
 }
 

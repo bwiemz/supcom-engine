@@ -4437,6 +4437,11 @@ void Unit::warp(const map::Terrain* terrain, const Vector3& at, lua_State* L) {
     set_motion_target(p);
     note_snap(); // a jump, not drawn sliding there
     place_now();
+    if (!has_motion()) {
+        if (SimState* sim = sim_state()) {
+            sim->update_intel(*this);
+        }
+    }
     // CUnitMotion::Warp advances its coords twice: no velocity is left to coast on.
     ground_speed_ = 0;
     reset_lift_ground();
@@ -4832,25 +4837,33 @@ void Unit::raise_motion_horz(MotionHorz next, lua_State* L) {
     const MotionHorz old = motion_horz_;
     motion_horz_ = next;
 
-    if (!L || lua_table_ref() < 0) return;
-    const int top = lua_gettop(L);
-    lua_rawgeti(L, LUA_REGISTRYINDEX, lua_table_ref());
-    const int self = lua_gettop(L);
-    lua_pushstring(L, "OnMotionHorzEventChange");
-    lua_gettable(L, self);
-    if (lua_isfunction(L, -1)) {
-        lua_pushvalue(L, self);
-        lua_pushstring(L, motion_horz_name(next));
-        lua_pushstring(L, motion_horz_name(old));
-        if (lua_pcall(L, 3, 0, 0) != 0) {
-            const char* err = lua_tostring(L, -1);
-            const std::string message =
-                "OnMotionHorzEventChange error: " + std::string(err ? err : "(unknown)");
-            spdlog::warn("{}", message);
-            if (test_status::count_lua_failures()) test_status::record_failure(message);
+    if (L && lua_table_ref() >= 0) {
+        const int top = lua_gettop(L);
+        lua_rawgeti(L, LUA_REGISTRYINDEX, lua_table_ref());
+        const int self = lua_gettop(L);
+        lua_pushstring(L, "OnMotionHorzEventChange");
+        lua_gettable(L, self);
+        if (lua_isfunction(L, -1)) {
+            lua_pushvalue(L, self);
+            lua_pushstring(L, motion_horz_name(next));
+            lua_pushstring(L, motion_horz_name(old));
+            if (lua_pcall(L, 3, 0, 0) != 0) {
+                const char* err = lua_tostring(L, -1);
+                const std::string message =
+                    "OnMotionHorzEventChange error: " + std::string(err ? err : "(unknown)");
+                spdlog::warn("{}", message);
+                if (test_status::count_lua_failures()) {
+                    test_status::record_failure(message);
+                }
+            }
+        }
+        lua_settop(L, top);
+    }
+    if (motion_horz_ == MotionHorz::Stopped && in_registry()) {
+        if (SimState* sim = sim_state()) {
+            sim->update_intel(*this);
         }
     }
-    lua_settop(L, top);
 }
 
 Unit::MotionHorz Unit::common_motion_horz(const Vector3& at) const {

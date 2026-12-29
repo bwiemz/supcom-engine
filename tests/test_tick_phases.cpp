@@ -14,6 +14,7 @@
 #include "lua/sim_bindings.hpp"
 #include "lua/sim_sync.hpp"
 #include "map/heightmap.hpp"
+#include "map/intel_grid.hpp"
 #include "map/terrain.hpp"
 #include "sim/anim_cache.hpp"
 #include "sim/lua_bytes.hpp"
@@ -2457,6 +2458,63 @@ TEST_CASE("A unit without VISIBLETORECON is given no blip and hears no OnDetecte
     w.tick_to(5);
     CHECK(w.run("assert(table.concat(met) == 't', table.concat(met))"
                 " assert(t:GetBlip(1) and m:GetBlip(1) == nil)"));
+}
+
+TEST_CASE("A unit's Stopped event repaints its intel where it stands and starts its timers on "
+          "that tick",
+          "[tick-phases][recon]") {
+    Recon w(2);
+    Unit& eye = w.eye("eye", 0, 100.0f, 100.0f, "Radar", 45.0f);
+    REQUIRE(w.run("stopped = 0 function eye:OnMotionHorzEventChange(new, old)"
+                  "   if new == 'Stopped' then"
+                  "     local at = EM.GetPosition(self)"
+                  "     stopped, ax, ay, az = GetGameTick(), at[1], at[2], at[3]"
+                  "   end"
+                  " end"));
+    Phases::drive_east(eye);
+    tick_until([&] { w.sim.tick(); }, "the eye stops", 300,
+               [&] { return w.number("stopped") != 0; });
+    const osc::sim::IntelHandle& radar =
+        eye.painted_intel().handles[static_cast<size_t>(osc::sim::IntelSource::Radar)];
+    CHECK(radar.last_tick == static_cast<osc::u32>(w.number("stopped")));
+    CHECK(radar.pos.x == w.number("ax"));
+    CHECK(radar.pos.y == w.number("ay"));
+    CHECK(radar.pos.z == w.number("az"));
+}
+
+TEST_CASE("A warp repaints the intel of what has no motion at once, and not of a unit with one",
+          "[tick-phases][recon]") {
+    const int kind = GENERATE(0, 1, 2);
+    INFO((kind == 0 ? "a tank" : kind == 1 ? "a structure" : "a script entity"));
+    Recon w(2);
+    if (kind == 2) {
+        auto owned = std::make_unique<osc::sim::Entity>();
+        owned->set_position({100.0f, 10.0f, 100.0f});
+        osc::sim::Entity* const marker = owned.get();
+        const osc::sim::EntityId id = w.sim.entity_registry().register_entity(std::move(owned));
+        auto& intel = w.sim.entity_intel(id);
+        intel.army = 0;
+        intel.sources["Radar"] = {45, true};
+        lua_State* L = w.state.raw();
+        lua_newtable(L);
+        lua_pushstring(L, "_c_object");
+        lua_pushlightuserdata(L, marker);
+        lua_rawset(L, -3);
+        lua_setglobal(L, "subject");
+    } else {
+        Unit& u = w.make("subject", kind == 0 ? "tank" : "block", 1, 100.0f, 100.0f);
+        u.add_intel("Radar", 45.0f);
+        u.set_intel_radius("Radar", 45.0f);
+        u.enable_intel("Radar");
+    }
+    w.tick_to(10);
+    const osc::map::IntelGrid& grid = w.sim.intel_grids()->grid(0, osc::map::IntelLayer::Radar);
+    const std::vector<osc::i8> before = grid.cells();
+    REQUIRE(w.run("Warp(subject, {105, 10, 100})"));
+    CHECK((grid.cells() == before) == (kind == 0));
+    const std::vector<osc::i8> warped = grid.cells();
+    w.tick_to(13);
+    CHECK(grid.cells() == warped);
 }
 
 TEST_CASE("A jammer's fakes are shared by the armies holding its blip, and its allies know them "
