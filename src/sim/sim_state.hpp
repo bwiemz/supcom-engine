@@ -345,6 +345,8 @@ public:
         const auto it = entity_intel_.find(id);
         return it != entity_intel_.end() ? &it->second : nullptr;
     }
+    /// Moho's Entity::UpdateIntel (CIntel::Update), on a unit's Stopped event and on a warp.
+    void update_intel(Entity& e);
 
     void add_temp_vision(u32 army, f32 x, f32 z, f32 radius, f32 lifetime_sec) {
         temp_visions_.push_back(
