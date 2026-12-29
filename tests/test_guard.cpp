@@ -1997,12 +1997,13 @@ TEST_CASE(
     CHECK(guard_gave_way(sim, *guard_unit, 3, 30) == (held == "by a transport" ? 7 : 0));
 }
 
-TEST_CASE("A guard ends on its task's next run after its ward is killed, its death still playing: "
-          "the next tick guarding an engineer, every 6 ticks guarding another unit",
+TEST_CASE("A guard ends on its task's next run after its ward is killed, its death still playing, "
+          "or taken out of the game: the next tick guarding an engineer, every 6 ticks guarding "
+          "another unit",
           "[guard][guard_end]") {
     const bool every_tick = GENERATE(false, true);
-    const bool killed = GENERATE(false, true);
-    CAPTURE(every_tick, killed);
+    const std::string end = GENERATE("lives", "killed", "taken out");
+    CAPTURE(every_tick, end);
     LuaGuard g;
     SimState sim(g.L, nullptr);
     flat(sim);
@@ -2019,16 +2020,19 @@ TEST_CASE("A guard ends on its task's next run after its ward is killed, its dea
     guard_unit->push_command(guard(ward, 1), true);
     guard_unit->push_command(move_to(80.0f, 50.0f, 2), false);
     REQUIRE(guard_gave_way(sim, *guard_unit, 0, 3) == 0);
-    if (killed) {
+    if (end == "killed") {
         ward->begin_dying();
+    } else if (end == "taken out") {
+        sim.entity_registry().destroy(*ward);
     }
-    CHECK(guard_gave_way(sim, *guard_unit, 3, 15) == (!killed ? 0 : every_tick ? 4 : 7));
-    CHECK_FALSE(ward->destroyed());
+    CHECK(guard_gave_way(sim, *guard_unit, 3, 15) == (end == "lives" ? 0 : every_tick ? 4 : 7));
 }
 
-TEST_CASE("An engineer on its walk up to a factory it guards walks on as the factory dies, and its "
-          "guard ends there",
+TEST_CASE("An engineer on its walk up to a factory it guards walks on as the factory dies or is "
+          "taken out of the game, and its guard ends there",
           "[guard][guard_end]") {
+    const bool taken_out = GENERATE(false, true);
+    CAPTURE(taken_out);
     LuaGuard g;
     SimState sim(g.L, nullptr);
     flat(sim);
@@ -2040,7 +2044,11 @@ TEST_CASE("An engineer on its walk up to a factory it guards walks on as the fac
     sim.tick();
     const osc::sim::Vector3 place = eng->navigator().goal();
     REQUIRE(eng->is_moving());
-    factory->begin_dying();
+    if (taken_out) {
+        sim.entity_registry().destroy(*factory);
+    } else {
+        factory->begin_dying();
+    }
     tick_until([&] { sim.tick(); }, "the guard ends", 200,
                [&] { return heads(*eng, CommandType::Move, 2); });
     CHECK(std::hypot(eng->position().x - place.x, eng->position().z - place.z) < 1.5f);

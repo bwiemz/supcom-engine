@@ -3373,6 +3373,13 @@ private:
     /// task for an immobile FACTORY, TryDispatchFactoryOrUpgradeFromGuardQueues).
     OrderStep guard_factory_queue(UnitCommand& cmd, Unit& target_unit, f64 dt, SimContext& ctx,
                                   f32 econ_eff);
+    /// A tick of the build a factory guarding a factory has taken up; nullopt when it has none.
+    std::optional<OrderStep> guard_factory_build(UnitCommand& cmd, f64 dt, SimContext& ctx,
+                                                 f32 econ_eff);
+    /// Moho's CUnitGuardTask::Execute with its bound ward gone: the task above it runs to its end,
+    /// and the guard ends at its next run.
+    OrderStep guard_outlives_ward(UnitCommand& cmd, bool walked_up, f64 dt, SimContext& ctx,
+                                  f32 econ_eff);
     /// Moho's CUnitGuardTask::ResolveGuardCommandSourceUnit from `ward` on; null where it gives
     /// this factory.
     Unit* guard_work_source(Unit& ward, const EntityRegistry& registry) const;

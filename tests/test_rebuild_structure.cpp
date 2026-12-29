@@ -377,9 +377,11 @@ TEST_CASE("A support commander's guard of a mobile unit ends with the unit, one 
     CHECK(guards(*b.commander) == !mobile);
 }
 
-TEST_CASE("A factory builds on the unit it took from a factory it guards as that one dies, and "
-          "its guard ends after",
+TEST_CASE("A factory builds on the unit it took from a factory it guards as that one dies or is "
+          "taken out of the game, and its guard ends after",
           "[guard][guard_end]") {
+    const bool taken_out = GENERATE(false, true);
+    CAPTURE(taken_out);
     Base b;
     REQUIRE(b.lua.do_string("__blueprints.ueb0101.Economy.BuildableCategory = { 'MOBILE' }"
                             " __blueprints.uel0201.Categories = { 'MOBILE' }"));
@@ -408,7 +410,11 @@ TEST_CASE("A factory builds on the unit it took from a factory it guards as that
     const auto* unit =
         static_cast<const Unit*>(b.sim.entity_registry().find(helper->build_target_id()));
     REQUIRE(unit->is_being_built());
-    ward->begin_dying();
+    if (taken_out) {
+        b.sim.entity_registry().destroy(*ward);
+    } else {
+        ward->begin_dying();
+    }
     b.tick(1);
     CHECK(guards(*helper));
     CHECK(helper->build_target_id() == unit->entity_id());
