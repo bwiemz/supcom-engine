@@ -1637,3 +1637,16 @@ TEST_CASE("A beam up that a script ends on its last tick leaves the tank falling
     CHECK(w.heard().rfind("stop; ") == w.heard().find("stop; "));
     CHECK(w.tank.command_queue().empty());
 }
+
+TEST_CASE("IssueTransportLoad gives the transport the load order too", "[air_landing][transport]") {
+    Boarding w;
+    Unit& ferry = w.make("ferry", "ferry", 40.0f, 40.0f);
+    Unit& tank = w.make("tank", "tank", 50.0f, 40.0f);
+    w.run("IssueTransportLoad({tank}, ferry)");
+    REQUIRE(tank.command_queue().size() == 1);
+    REQUIRE(ferry.command_queue().size() == 1);
+    const auto& load = ferry.command_queue().front();
+    CHECK(load.type == osc::sim::CommandType::TransportLoad);
+    CHECK(load.target_id == ferry.entity_id());
+    CHECK(load.command_id == tank.command_queue().front().command_id);
+}
