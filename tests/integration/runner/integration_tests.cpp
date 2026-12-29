@@ -13061,9 +13061,8 @@ void test_range(TestContext& ctx) {
         if n ~= 1 then error(n .. ' calls') end
     )");
 
-    // A worker walking to its target whose target goes first: its order
-    // ends, and with it its move, so it isn't left Moving with nothing to
-    // do. An attack's chase and a guard's walk.
+    // A worker walking to its target whose target goes first: a guard's walk
+    // ends, and with it its move, so it isn't left Moving with nothing to do.
     lua_check("setup: three workers walk to targets 30 off", R"(
         __osc_far = {}
         __osc_far.mender = __osc_spawn('uel0105', 'ARMY_1', 595.5, 140.5)
@@ -13100,14 +13099,20 @@ void test_range(TestContext& ctx) {
         for _, name in {'hurt', 'scrap', 'prize', 'foe', 'ward'} do __osc_far[name]:Destroy() end
     )");
     tick_for(ctx, 2);
-    lua_check("Test 12j: a worker whose target goes on its way is left neither ordered nor Moving",
+    lua_check("Test 12j: a guard whose ward goes on its way is left neither ordered nor Moving",
               R"(
-        for _, name in {'attacker', 'guard'} do
-            local u = __osc_far[name]
-            local n = table.getn(u:GetCommandQueue())
-            if n ~= 0 then error('the ' .. name .. ' has ' .. n .. ' orders') end
-            if u:IsUnitState('Moving') then error('the ' .. name .. ' is still Moving') end
-        end
+        local u = __osc_far.guard
+        local n = table.getn(u:GetCommandQueue())
+        if n ~= 0 then error('the guard has ' .. n .. ' orders') end
+        if u:IsUnitState('Moving') then error('the guard is still Moving') end
+    )");
+    lua_check(
+        "Test 12j: a DIRECTFIRE attacker whose target goes on its way drives on with its order",
+        R"(
+        local u = __osc_far.attacker
+        local n = table.getn(u:GetCommandQueue())
+        if n ~= 1 then error('the attacker has ' .. n .. ' orders') end
+        if not u:IsUnitState('Moving') then error('the attacker stopped') end
     )");
     lua_check("Test 12j: a reclaimer, mender or taker whose target goes on its way walks on with "
               "its order",
