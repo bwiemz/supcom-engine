@@ -421,8 +421,7 @@ TEST_CASE("A floating unit beside a deck hears of no layer change", "[platforms]
     CHECK(heard(sim).empty());
 }
 
-TEST_CASE("A floating unit that stays on a deck, or doesn't move, hears of no layer change",
-          "[platforms][water]") {
+TEST_CASE("A floating unit that stays on a deck hears of no layer change", "[platforms][water]") {
     Sea w;
     SimState& sim = w.sim;
     sea_factory(sim, 64.0f, 64.0f);
@@ -432,19 +431,12 @@ TEST_CASE("A floating unit that stays on a deck, or doesn't move, hears of no la
         sim.tick();
     }
     REQUIRE(u->position().x > 63.6f);
-    REQUIRE(u->raised_platform() != nullptr);
-    CHECK(heard(sim).empty());
-
-    REQUIRE_FALSE(u->surface_collision());
-    u->set_raised_platform_candidates({});
-    for (int t = 0; t < 5; ++t) {
-        sim.tick();
-    }
     CHECK(u->raised_platform() != nullptr);
+    CHECK(u->position().y == kSea);
     CHECK(heard(sim).empty());
 }
 
-TEST_CASE("A floating unit turning in place where its deck was hears of leaving it once",
+TEST_CASE("A floating unit warped off its deck hears of leaving it as it turns in place",
           "[platforms][water]") {
     // A turn in place is a move to Moho's CalcMoveCommon.
     Sea w;
@@ -456,7 +448,7 @@ TEST_CASE("A floating unit turning in place where its deck was hears of leaving 
         sim.tick();
     }
     REQUIRE(u->raised_platform() != nullptr);
-    u->set_raised_platform_candidates({});
+    u->warp(sim.terrain(), {67.0f, kSea, 64.0f}, sim.lua_state());
     u->set_attack_facing({-1.0f, 0.0f, 0.0f});
     int turning = 0;
     for (int t = 0; t < 10; ++t) {
@@ -466,6 +458,59 @@ TEST_CASE("A floating unit turning in place where its deck was hears of leaving 
     }
     CHECK(turning > 1);
     CHECK(u->raised_platform() == nullptr);
+}
+
+TEST_CASE("A floating unit warped off its deck keeps it while it stands, and hears of leaving it "
+          "as it moves",
+          "[platforms][water]") {
+    Sea w;
+    SimState& sim = w.sim;
+    const Unit* f = sea_factory(sim, 64.0f, 64.0f);
+    Unit* u = boat(sim, 63.5f, 64.0f);
+    send(u, 64.5f, 64.0f);
+    for (int t = 0; t < 40; ++t) {
+        sim.tick();
+    }
+    REQUIRE(u->raised_platform() == f);
+    u->warp(sim.terrain(), {54.0f, kSea, 64.0f}, sim.lua_state());
+    for (int t = 0; t < 10; ++t) {
+        sim.tick();
+        CHECK(u->raised_platform() == f);
+    }
+    CHECK(heard(sim).empty());
+    send(u, 54.0f, 90.0f);
+    int moved_at = -1;
+    for (int t = 0; t < 30 && moved_at < 0; ++t) {
+        sim.tick();
+        if (u->position().z != 64.0f) {
+            moved_at = t;
+        }
+    }
+    REQUIRE(moved_at >= 0);
+    CHECK(heard(sim) == "Water<Land ");
+}
+
+TEST_CASE("A floating unit standing as a factory's box comes to meet its own hears of leaving it "
+          "as it moves off",
+          "[platforms][water]") {
+    Sea w;
+    SimState& sim = w.sim;
+    Unit* u = boat(sim, 64.0f, 66.58f);
+    u->add_category("NAVAL");
+    for (int t = 0; t < 5; ++t) {
+        sim.tick();
+    }
+    sea_factory(sim, 64.0f, 64.0f);
+    for (int t = 0; t < 3; ++t) {
+        sim.tick();
+    }
+    CHECK(u->raised_platform() == nullptr);
+    send(u, 64.0f, 90.0f);
+    for (int t = 0; t < 30; ++t) {
+        sim.tick();
+    }
+    REQUIRE(u->position().z > 68.0f);
+    CHECK(heard(sim) == "Water<Land ");
 }
 
 TEST_CASE("A deck destroyed under a floating unit is no deck it leaves", "[platforms][water]") {

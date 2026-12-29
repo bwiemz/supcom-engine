@@ -2154,6 +2154,8 @@ public:
         return !can_fly() && (is_hover() || layer_.kind() == UnitLayer::Land ||
                               layer_.kind() == UnitLayer::Seabed);
     }
+    /// Moho's CalcMoveWater moves it.
+    bool on_water_path() const { return !can_fly() && !snaps_to_ground(); }
     /// Physics.StandUpright and Physics.SinkLower.
     void set_ground_snap_flags(bool stand_upright, bool sink_lower) {
         stand_upright_ = stand_upright;

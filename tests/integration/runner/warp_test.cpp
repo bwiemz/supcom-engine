@@ -291,7 +291,11 @@ void test_warp(TestContext& ctx) {
         const auto* e = static_cast<const sim::Entity*>(lua_touserdata(L, -1));
         lua_pop(L, 2);
         const auto* u = e && e->is_unit() ? static_cast<const sim::Unit*>(e) : nullptr;
-        const f32 ground = u ? terrain->get_terrain_height(u->position().x, u->position().z) : 0.0f;
+        f32 ground = 0.0f;
+        if (u) {
+            const sim::Vector3& at = u->position();
+            ground = u->ground_stance(terrain, at.x, at.z, u->orientation(), false).y;
+        }
         t.check(u && u->layer() == "Land" && std::abs(u->position().y - ground) < 0.01f &&
                     u->sub_elevation() == 0.0f,
                 fmt::format("a dived sub warped onto dry ground stands on it ({}, {:.2f}, the "
