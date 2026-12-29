@@ -5422,6 +5422,42 @@ void SimState::paint_intel_move(i32 army, IntelSource source, const Vector3& fro
     }
 }
 
+void SimState::update_intel(Entity& e) {
+    PaintedIntel* rec = nullptr;
+    u16 present = 0;
+    if (e.is_unit()) {
+        auto& unit = static_cast<Unit&>(e);
+        if (unit.has_painted_intel()) {
+            rec = &unit.painted_intel();
+            present = unit.intel_present_mask();
+        }
+    } else if (const EntityIntel* ei = find_entity_intel(e.entity_id())) {
+        if (const auto it = painted_intel_.find(e.entity_id()); it != painted_intel_.end()) {
+            rec = &it->second;
+            for (const auto& [name, source] : ei->sources) {
+                if (const int s = intel_source_index(name); s >= 0) {
+                    present = static_cast<u16>(present | (1u << s));
+                }
+            }
+        }
+    }
+    if (!rec) {
+        return;
+    }
+    const Vector3& pos = e.position();
+    for (size_t s = 0; s < kIntelSources; ++s) {
+        if ((present >> s & 1u) == 0) {
+            continue;
+        }
+        IntelHandle& h = rec->handles[s];
+        if (h.enabled && (pos.x != h.pos.x || pos.y != h.pos.y || pos.z != h.pos.z)) {
+            paint_intel_move(rec->army, static_cast<IntelSource>(s), h.pos, pos, h.radius);
+        }
+        h.pos = pos;
+        h.last_tick = tick_count_;
+    }
+}
+
 namespace {
 /// A radius as Moho's handles keep it: whole units, never below 0.
 u32 intel_radius(f32 r) {
@@ -5447,6 +5483,27 @@ void run_standing_timer(IntelHandle& h, u32 tick, i64 interval) {
     if (stood > 0) {
         h.last_tick += static_cast<u32>(stood / period * period);
     }
+}
+
+u8 enabled_handles(const PaintedIntel& rec) {
+    u8 mask = 0;
+    for (size_t s = 0; s < kIntelSources; ++s) {
+        if (rec.handles[s].enabled) {
+            mask |= static_cast<u8>(1u << s);
+        }
+    }
+    return mask;
+}
+
+bool painted_at(const PaintedIntel& rec, u8 handles, const Vector3& pos) {
+    while (handles != 0) {
+        const Vector3& at = rec.handles[static_cast<size_t>(std::countr_zero(handles))].pos;
+        if (at.x != pos.x || at.y != pos.y || at.z != pos.z) {
+            return false;
+        }
+        handles = static_cast<u8>(handles & (handles - 1));
+    }
+    return true;
 }
 } // namespace
 
@@ -5510,7 +5567,6 @@ void SimState::sync_intel() {
         rec.pass = pass;
         const bool moved = !fresh && (pos.x != rec.last_pos.x || pos.y != rec.last_pos.y ||
                                       pos.z != rec.last_pos.z);
-        const bool stopped = rec.moved && !moved;
         for (size_t s = 0; s < kIntelSources; ++s) {
             const auto source = static_cast<IntelSource>(s);
             IntelHandle& h = rec.handles[s];
@@ -5520,9 +5576,6 @@ void SimState::sync_intel() {
                 // is painted where it is (EnableIntel's AddViz).
                 h.pos = pos;
                 h.radius = radius;
-                if (stopped) {
-                    h.last_tick = tick;
-                }
                 if (on) {
                     h.enabled = true;
                     // Run out while off, its timer starts again with the coming tick.
@@ -5534,7 +5587,7 @@ void SimState::sync_intel() {
                 continue;
             }
             if (!on) { // DisableIntel's SubViz
-                if (stopped || ((moved || reached) && intel_repaint_due(h, pos, tick, interval))) {
+                if ((moved || reached) && intel_repaint_due(h, pos, tick, interval)) {
                     h.last_tick = tick;
                 }
                 paint_intel(army, source, h.pos, h.radius, -1);
@@ -5548,9 +5601,7 @@ void SimState::sync_intel() {
                 h.radius = radius;
                 paint_intel(army, source, h.pos, h.radius, 1);
             }
-            // Stopping, at once (the motion's Stopped event).
-            const bool update = (moved || reached) && intel_repaint_due(h, pos, tick, interval);
-            if (update || stopped) {
+            if ((moved || reached) && intel_repaint_due(h, pos, tick, interval)) {
                 h.last_tick = tick;
                 if (pos.x != h.pos.x || pos.y != h.pos.y || pos.z != h.pos.z) {
                     paint_intel_move(army, source, h.pos, pos, h.radius);
@@ -5601,21 +5652,13 @@ void SimState::sync_intel() {
     // looked at, and moving units with unchanged switches iterate only their active source bitmask
     // (typically 1 bit: Vision).
     const auto sync_enabled_mask = [](Unit& u) {
-        u8 mask = 0;
-        const PaintedIntel& rec = u.painted_intel();
-        for (size_t s = 0; s < kIntelSources; ++s) {
-            if (rec.handles[s].enabled) mask |= static_cast<u8>(1u << s);
-        }
-        u.set_painted_enabled_mask(mask);
+        u.set_painted_enabled_mask(enabled_handles(u.painted_intel()));
     };
-    // Whether nothing about its intel changed since the last pass, which is then all there is to
-    // do.
     const auto stood_still = [pass](Unit& unit) {
         if (!unit.has_painted_intel() || unit.intel_dirty()) return false;
         PaintedIntel& rec = unit.painted_intel();
-        const Vector3& pos = unit.position();
-        if (rec.army != unit.army() || rec.moved || pos.x != rec.last_pos.x ||
-            pos.y != rec.last_pos.y || pos.z != rec.last_pos.z) {
+        if (rec.army != unit.army() ||
+            !painted_at(rec, unit.painted_enabled_mask(), unit.position())) {
             return false;
         }
         rec.pass = pass;
@@ -5630,26 +5673,19 @@ void SimState::sync_intel() {
                 const bool moved =
                     pos.x != rec.last_pos.x || pos.y != rec.last_pos.y || pos.z != rec.last_pos.z;
                 rec.pass = pass;
-                const bool stopped = rec.moved && !moved;
                 u8 active_bits = unit.painted_enabled_mask();
                 while (active_bits != 0) {
                     const auto s = static_cast<size_t>(std::countr_zero(active_bits));
                     active_bits = static_cast<u8>(active_bits & (active_bits - 1));
                     IntelHandle& h = rec.handles[s];
                     run_standing_timer(h, tick, interval);
-                    const bool update = moved && intel_repaint_due(h, pos, tick, interval);
-                    if (update || stopped) {
+                    if (intel_repaint_due(h, pos, tick, interval)) {
                         h.last_tick = tick;
                         if (pos.x != h.pos.x || pos.y != h.pos.y || pos.z != h.pos.z) {
                             queue_intel_move(army, static_cast<IntelSource>(s), h.pos, pos,
                                              h.radius);
                             h.pos = pos;
                         }
-                    }
-                }
-                if (stopped) { // CIntel::Update sets every handle's, on or off
-                    for (IntelHandle& h : rec.handles) {
-                        h.last_tick = tick;
                     }
                 }
                 rec.moved = moved;
@@ -5685,8 +5721,8 @@ void SimState::sync_intel() {
         }
         PaintedIntel& rec = unit.painted_intel();
         // Marked dirty with nothing changed (after a load), it is skipped as any that stood still.
-        if (!fresh && rec.army == army && !rec.moved && pos.x == rec.last_pos.x &&
-            pos.y == rec.last_pos.y && pos.z == rec.last_pos.z && as_wanted(rec, wanted)) {
+        if (!fresh && rec.army == army && painted_at(rec, enabled_handles(rec), pos) &&
+            as_wanted(rec, wanted)) {
             rec.pass = pass;
         } else {
             for (IntelHandle& h : rec.handles) {

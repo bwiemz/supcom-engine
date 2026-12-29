@@ -1297,6 +1297,7 @@ static int l_Warp(lua_State* L) {
             entity->set_position(v);
             entity->note_snap();
             entity->place_now();
+            sim->update_intel(*entity);
         }
     }
     return 0;
