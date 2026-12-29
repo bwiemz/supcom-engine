@@ -2909,6 +2909,7 @@ OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ
         if (order_step_ended()) {
             return OrderStep::Gone;
         }
+        set_unit_state(UnitState::Repairing, false);
         finish_order(cmd, order_id);
         return OrderStep::Next;
     };
@@ -3110,6 +3111,7 @@ OrderStep Unit::order_repair_construction(UnitCommand& cmd, f64 dt, SimContext& 
     const u32 order_id = cmd.command_id;
     const EntityId tid = target.entity_id();
     const auto done = [&] {
+        set_unit_state(UnitState::Repairing, false);
         finish_order(cmd, order_id);
         return OrderStep::Next;
     };
