@@ -1474,6 +1474,179 @@ TEST_CASE("A repair of an enhancing unit adds to its WorkProgress at the repaire
     CHECK(eng->command_queue().empty());
 }
 
+namespace {
+
+void works_on_enhancement(AssistSim& w, bool on) {
+    w.site->set_enhancing(on);
+    lua_rawgeti(w.L, LUA_REGISTRYINDEX, w.site->lua_table_ref());
+    lua_pushstring(w.L, "WorkItem");
+    if (on) {
+        lua_pushstring(w.L, "AdvancedEngineering");
+    } else {
+        lua_pushnil(w.L);
+    }
+    lua_rawset(w.L, -3);
+    lua_pushstring(w.L, "WorkItemBuildTime");
+    lua_pushnumber(w.L, 100);
+    lua_rawset(w.L, -3);
+    lua_pop(w.L, 1);
+}
+
+Unit* enhancement_helper(AssistSim& w) {
+    w.sim.set_victory_condition("sandbox");
+    w.sim.add_army("ARMY_1", "ARMY_1");
+    w.sim.get_army(0)->set_extra_storage(1000.0, 1000.0);
+    w.sim.get_army(0)->set_stored_resources(1000.0, 1000.0);
+    w.site->set_army(0);
+    w.site->set_is_being_built(false);
+    w.site->set_fraction_complete(1.0f);
+    w.site->set_health(50.0f);
+    run(w.L, "function Builder:InheritWork(target) "
+             "table.insert(log, self.name .. ' inherits ' .. tostring(target.WorkItem)) end "
+             "function Builder:ClearWork() table.insert(log, self.name .. ' clears') end");
+    Unit* eng = w.engineer("eng", 16.0f);
+    eng->set_army(0);
+    eng->add_category("PATROLHELPER");
+    return eng;
+}
+
+size_t occurrences(const std::string& text, const std::string& what) {
+    size_t n = 0;
+    for (size_t at = text.find(what); at != std::string::npos; at = text.find(what, at + 1)) {
+        ++n;
+    }
+    return n;
+}
+
+} // namespace
+
+TEST_CASE("A repair task made for an enhancing unit takes over its work as it is made: a repair "
+          "order's as the order begins, a guard's or a patrol's as it hands the help out",
+          "[build][assist][enhance]") {
+    const CommandType given =
+        GENERATE(CommandType::Repair, CommandType::Guard, CommandType::Patrol);
+    const bool enhancing = GENERATE(false, true);
+    CAPTURE(static_cast<int>(given), enhancing);
+    AssistSim w;
+    Unit* eng = enhancement_helper(w);
+    works_on_enhancement(w, enhancing);
+    eng->manipulators().front()->set_enabled(false);
+    if (given == CommandType::Patrol) {
+        UnitCommand leg;
+        leg.type = CommandType::Patrol;
+        leg.target_pos = {0.0f, 0.0f, 20.0f};
+        leg.command_id = 1;
+        eng->push_command(leg, true);
+    } else {
+        eng->push_command(order(given, *w.site, 1), true);
+    }
+    w.sim.tick();
+    tick_until([&] { w.sim.tick(); }, "the repair task is made", 40,
+               [&] { return eng->command_queue().front().type == CommandType::Repair; });
+    const std::string heard = w.log();
+    CHECK_FALSE(eng->is_repairing());
+    CHECK(occurrences(heard, "eng inherits AdvancedEngineering") == (enhancing ? 1 : 0));
+}
+
+TEST_CASE("A guard's help that took over its target's work clears it as it ends, its work begun "
+          "or not: its orders cleared, or the enhancement over",
+          "[build][assist][enhance]") {
+    const bool begun = GENERATE(false, true);
+    const bool cleared = GENERATE(false, true);
+    CAPTURE(begun, cleared);
+    AssistSim w;
+    Unit* eng = enhancement_helper(w);
+    w.site->set_health(w.site->max_health());
+    works_on_enhancement(w, true);
+    eng->manipulators().front()->set_enabled(begun);
+    eng->push_command(order(CommandType::Guard, *w.site, 1), true);
+    w.sim.tick();
+    tick_until([&] { w.sim.tick(); }, "the guard hands out its help", 20,
+               [&] { return eng->command_queue().front().type == CommandType::Repair; });
+    if (begun) {
+        tick_until([&] { w.sim.tick(); }, "the repair starts", 20,
+                   [&] { return eng->is_repairing(); });
+    }
+    REQUIRE(eng->is_repairing() == begun);
+    w.log();
+    const auto helps = [&] {
+        const auto& queue = eng->command_queue();
+        return std::any_of(queue.begin(), queue.end(),
+                           [](const UnitCommand& c) { return c.type == CommandType::Repair; });
+    };
+    if (cleared) {
+        osc::sim::SimContext ctx = w.sim.sim_context();
+        eng->clear_commands(ctx);
+        CHECK_FALSE(helps());
+    } else {
+        works_on_enhancement(w, false);
+        tick_until([&] { w.sim.tick(); }, "the help ends", 10, [&] { return !helps(); });
+    }
+    CHECK(occurrences(w.log(), "eng clears") == 1);
+}
+
+TEST_CASE("A repair task that took over its target's work, replaced by another repair order before "
+          "its work began, clears that work before the next task is made",
+          "[build][assist][enhance]") {
+    const bool next_enhancing = GENERATE(false, true);
+    CAPTURE(next_enhancing);
+    AssistSim w;
+    Unit* eng = enhancement_helper(w);
+    works_on_enhancement(w, true);
+    auto o = std::make_unique<Unit>();
+    o->set_unit_id("site");
+    o->set_army(0);
+    o->set_position({10.0f, 0.0f, 20.0f});
+    o->set_max_health(100.0f);
+    o->set_health(50.0f);
+    o->set_enhancing(next_enhancing);
+    Unit* other = o.get();
+    w.sim.entity_registry().register_entity(std::move(o));
+    w.bind(*other, nullptr);
+    if (next_enhancing) {
+        lua_rawgeti(w.L, LUA_REGISTRYINDEX, other->lua_table_ref());
+        lua_pushstring(w.L, "WorkItem");
+        lua_pushstring(w.L, "RightPod");
+        lua_rawset(w.L, -3);
+        lua_pop(w.L, 1);
+    }
+    eng->manipulators().front()->set_enabled(false);
+    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
+    w.sim.tick();
+    REQUIRE_FALSE(eng->is_repairing());
+    REQUIRE(occurrences(w.log(), "eng inherits AdvancedEngineering") == 1);
+    eng->push_command(order(CommandType::Repair, *other, 2), true);
+    w.sim.tick();
+    const std::string heard = w.log();
+    CHECK(occurrences(heard, "eng clears") == 1);
+    CHECK(occurrences(heard, "eng inherits RightPod") == (next_enhancing ? 1 : 0));
+    CHECK(heard.find("eng clears") < heard.find("eng inherits"));
+}
+
+TEST_CASE("A repair task ends with its target's enhancement only if the target was enhancing as "
+          "the task was made; else it goes on mending it",
+          "[build][assist][enhance]") {
+    const bool enhancing_when_made = GENERATE(false, true);
+    CAPTURE(enhancing_when_made);
+    AssistSim w;
+    Unit* eng = enhancement_helper(w);
+    works_on_enhancement(w, enhancing_when_made);
+    auto& arm = *eng->manipulators().front();
+    arm.set_enabled(false);
+    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
+    w.sim.tick();
+    works_on_enhancement(w, true);
+    arm.set_enabled(true);
+    tick_until([&] { w.sim.tick(); }, "the repair starts", 20, [&] { return eng->is_repairing(); });
+    w.sim.tick();
+    works_on_enhancement(w, false);
+    w.sim.tick();
+    w.sim.tick();
+    REQUIRE(w.site->health() < w.site->max_health());
+    CHECK(eng->is_repairing() == !enhancing_when_made);
+    CHECK(eng->command_queue().empty() == enhancing_when_made);
+}
+
 TEST_CASE("A build bot its builder's script destroys as the build is done ends its help in its own "
           "step that tick",
           "[build][assist][guard]") {

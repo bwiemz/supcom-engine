@@ -954,6 +954,13 @@ void Unit::begin_order(UnitCommand& cmd, SimContext& ctx) {
     if (cmd.type == CommandType::Capture && cmd.from_guard) {
         return;
     }
+    if (cmd.type == CommandType::Repair) {
+        Entity* target = cmd.target_id ? ctx.registry.find(cmd.target_id) : nullptr;
+        if (!cmd.from_guard && !cmd.from_patrol && target && target->is_unit()) {
+            inherit_work(static_cast<Unit&>(*target), L);
+        }
+        return;
+    }
     if (cmd.type == CommandType::Capture || cmd.type == CommandType::WaitForFerry) {
         const Entity* target = cmd.target_id ? ctx.registry.find(cmd.target_id) : nullptr;
         if (target) {
@@ -2574,14 +2581,22 @@ OrderStep Unit::order_patrol(UnitCommand& cmd, SimContext& ctx) {
         UnitCommand order;
         order.target_id = work->entity_id();
         order.target_pos = work->position();
-        if (work->is_unit() && ctx.sim->is_ally(army(), work->army())) {
+        const bool repairs = work->is_unit() && ctx.sim->is_ally(army(), work->army());
+        if (repairs) {
             order.type = CommandType::Repair;
         } else {
             order.type = CommandType::Reclaim;
             cmd.patrol_claimed.push_back(work->entity_id());
             ctx.sim->pick_target_point(order);
         }
-        return break_off(std::move(order));
+        const OrderStep step = break_off(std::move(order));
+        if (repairs) {
+            inherit_work(static_cast<Unit&>(*work), ctx.L);
+            if (order_step_ended()) {
+                return OrderStep::Gone;
+            }
+        }
+        return step;
     }
     if (cmd.patrol_moving && cmd.patrol_runs > 3 && patrol_leg_reached(cmd, ctx.registry)) {
         // ~CUnitPatrolTask aborts the move of a unit that moved this tick (AbortMove).
@@ -2883,6 +2898,10 @@ OrderStep Unit::order_repair(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ
     const EntityId target_id = cmd.target_id;
     // The scripts it runs may end the unit, or take its order away.
     const auto done = [&] {
+        if (order_step_ended()) {
+            return OrderStep::Gone;
+        }
+        clear_inherited_work(L);
         if (order_step_ended()) {
             return OrderStep::Gone;
         }
@@ -3998,7 +4017,9 @@ bool Unit::guard_dispatch(UnitCommand& cmd, const Unit* ward, Unit& help, SimCon
     task.target_id = target->entity_id();
     task.target_pos = target->position();
     hand_out_guard_task(cmd, ward, std::move(task));
-    if (!allied) {
+    if (allied) {
+        inherit_work(help, ctx.L);
+    } else {
         // CUnitGuardTask::DispatchAssistOrCaptureTask picks a target point on it, then
         // CUnitCaptureTask's constructor another before the script hears its focus.
         (void)help.pick_target_point(ctx.registry.sim_random());
