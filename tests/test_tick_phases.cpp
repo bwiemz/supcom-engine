@@ -22,6 +22,7 @@
 #include "sim/lua_profile.hpp"
 #include "sim/projectile.hpp"
 #include "sim/prop.hpp"
+#include "sim/replay.hpp"
 #include "sim/sca_parser.hpp"
 #include "sim/script_class.hpp"
 #include "sim/shield.hpp"
@@ -465,6 +466,152 @@ TEST_CASE("An IssuePause from a Lua thread toggles its unit's pause at the next 
     CHECK(tank.is_paused());
     CHECK(tank.command_queue().empty());
     CHECK(w.text("heard") == "paused " + first + " unpaused " + next + " paused " + next + " ");
+}
+
+namespace {
+
+constexpr const char* kKillable = R"(
+    deaths = {}
+    canKill = true
+    function Plain:CheckCanBeKilled(other) return canKill and other == self end
+    function Plain:SetDead()
+        table.insert(deaths, 'SetDead ' .. table.getn(self:GetCommandQueue()))
+    end
+    function Plain:OnKilled(instigator, type, overkill)
+        local by = instigator == self and 'itself' or tostring(instigator)
+        table.insert(deaths, 'OnKilled ' .. table.getn(self:GetCommandQueue()) .. ' by ' .. by ..
+                             ' ' .. type .. ' ' .. overkill .. ' at ' .. GetGameTick())
+    end
+    function died() all = table.concat(deaths, ', ') end)";
+
+std::string deaths(Phases& w) {
+    REQUIRE(w.run("died()"));
+    return w.text("all");
+}
+
+} // namespace
+
+TEST_CASE("IssueKillSelf's order kills its unit as it heads the queue",
+          "[tick-phases][commands][killself]") {
+    Phases w;
+    REQUIRE(w.run(kKillable));
+    Unit& tank = w.make("tank", "tank", 1, 100.0f, 100.0f);
+    REQUIRE(w.run("IssueKillSelf({tank})"));
+    CHECK(deaths(w).empty());
+    REQUIRE(tank.command_queue().size() == 1);
+    CHECK(tank.command_queue().front().type == CommandType::KillSelf);
+    w.sim.tick();
+    CHECK(tank.is_dying());
+    CHECK(tank.command_queue().empty());
+    CHECK(deaths(w) ==
+          "SetDead 1, OnKilled 0 by itself Damage 0 at " + std::to_string(w.sim.tick_count()));
+}
+
+TEST_CASE("A KillSelf waits behind its unit's orders", "[tick-phases][commands][killself]") {
+    Phases w;
+    REQUIRE(w.run(kKillable));
+    Unit& tank = w.make("tank", "tank", 1, 100.0f, 100.0f);
+    Phases::drive_east(tank);
+    REQUIRE(w.run("IssueKillSelf({tank})"));
+    REQUIRE(tank.command_queue().size() == 2);
+    CHECK(tank.command_queue().back().type == CommandType::KillSelf);
+    for (int i = 0; i < 5; ++i) {
+        w.sim.tick();
+    }
+    CHECK_FALSE(tank.is_dying());
+    CHECK(tank.command_queue().size() == 2);
+    tick_until([&] { w.sim.tick(); }, "the tank's move ends and it dies", 300,
+               [&] { return tank.is_dying(); });
+    CHECK(tank.command_queue().empty());
+}
+
+TEST_CASE("A unit takes a KillSelf once finished, if its script's CheckCanBeKilled agrees",
+          "[tick-phases][commands][killself]") {
+    Phases w;
+    REQUIRE(w.run(kKillable));
+    Unit& tank = w.make("tank", "tank", 1, 100.0f, 100.0f);
+    Unit& unfinished = w.make("unfinished", "tank", 1, 110.0f, 100.0f);
+    unfinished.set_is_being_built(true);
+    REQUIRE(w.run("canKill = false IssueKillSelf({tank, unfinished})"));
+    CHECK(tank.command_queue().empty());
+    CHECK(unfinished.command_queue().empty());
+    REQUIRE(w.run("canKill = true IssueKillSelf({tank, unfinished})"));
+    CHECK(tank.command_queue().size() == 1);
+    CHECK(unfinished.command_queue().empty());
+    w.sim.tick();
+    CHECK(tank.is_dying());
+    CHECK_FALSE(unfinished.is_dying());
+}
+
+TEST_CASE("A KillSelf whose unit may no longer be killed goes, and the next order starts",
+          "[tick-phases][commands][killself]") {
+    Phases w;
+    REQUIRE(w.run(kKillable));
+    Unit& tank = w.make("tank", "tank", 1, 100.0f, 100.0f);
+    tank.add_command_cap("RULEUCC_Pause");
+    REQUIRE(w.run("IssueKillSelf({tank}) IssuePause({tank}) tank:SetCanBeKilled(false)"));
+    REQUIRE(tank.command_queue().size() == 2);
+    w.sim.tick();
+    CHECK(deaths(w).empty());
+    CHECK_FALSE(tank.is_dying());
+    CHECK(tank.command_queue().empty());
+    CHECK(tank.is_paused());
+}
+
+TEST_CASE("A KillSelf ends the order step of a unit its script destroys at once",
+          "[tick-phases][commands][killself]") {
+    Phases w;
+    REQUIRE(w.run(kKillable));
+    const bool scripted = GENERATE(true, false);
+    CAPTURE(scripted);
+    REQUIRE(w.run(scripted ? "function Plain:OnKilled() self:Destroy() IssuePause({self}) end"
+                           : "Plain.OnKilled = nil"));
+    const osc::sim::EntityId id = w.make("tank", "tank", 1, 100.0f, 100.0f).entity_id();
+    REQUIRE(w.run("IssueKillSelf({tank}) IssuePause({tank})"));
+    w.sim.tick();
+    w.sim.tick();
+    const osc::sim::Entity* gone = w.sim.entity_registry().find(id);
+    CHECK((!gone || gone->destroyed()));
+}
+
+TEST_CASE("IssueKillSelf takes its units and nothing more", "[tick-phases][commands][killself]") {
+    Phases w;
+    REQUIRE(w.run(kKillable));
+    Unit& tank = w.make("tank", "tank", 1, 100.0f, 100.0f);
+    CHECK_FALSE(w.state.do_string("IssueKillSelf()"));
+    CHECK_FALSE(w.state.do_string("IssueKillSelf({tank}, true)"));
+    CHECK_FALSE(w.state.do_string("IssueKillSelf(tank, nil)"));
+    CHECK(tank.command_queue().empty());
+    w.sim.tick();
+    CHECK(deaths(w).empty());
+    REQUIRE(w.run("IssueKillSelf({tank})"));
+    CHECK(tank.command_queue().size() == 1);
+}
+
+TEST_CASE("A replay's KillSelf kills its units in its beat",
+          "[tick-phases][commands][killself][replay]") {
+    Phases w;
+    REQUIRE(w.run(kKillable));
+    Unit& tank = w.make("tank", "tank", 1, 100.0f, 100.0f);
+    Unit& other = w.make("other", "tank", 1, 110.0f, 100.0f);
+    osc::sim::Replay replay;
+    osc::sim::ScheduledCommand kill;
+    kill.exec_beat = 3;
+    kill.clear_existing = true;
+    kill.command.type = CommandType::KillSelf;
+    kill.unit_ids = {tank.entity_id()};
+    replay.commands.push_back(kill);
+    osc::sim::Replay read;
+    REQUIRE(osc::sim::Replay::deserialize(replay.serialize(), read));
+    REQUIRE(read.commands.size() == 1);
+    CHECK(static_cast<int>(read.commands[0].command.type) == 87);
+    w.sim.queue_replay(read);
+    w.sim.tick();
+    w.sim.tick();
+    CHECK_FALSE(tank.is_dying());
+    w.sim.tick();
+    CHECK(tank.is_dying());
+    CHECK_FALSE(other.is_dying());
 }
 
 TEST_CASE("An IssuePause waits behind its unit's orders", "[tick-phases][commands]") {

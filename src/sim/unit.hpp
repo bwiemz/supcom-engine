@@ -3114,7 +3114,7 @@ private:
     /// unit): nav_update, first asking again for a path the pathfinder put
     /// off (the navigator keeps a throttled request without retrying it).
     /// True until the unit gets there.
-    bool approach_update(SimContext& ctx);
+    bool approach_update(SimContext& ctx, f32 speed_cap = 0);
     /// Where work on `site` (a skirt of the given size) is done from: the
     /// place nearest the site clear of its skirt grown by a cell, else the
     /// point toward the unit where its own cell clears it.
@@ -3140,7 +3140,7 @@ private:
     /// The place of guard order `cmd`, found and reserved once.
     const Vector3& guard_place(UnitCommand& cmd, const Unit* guarded, SimContext& ctx);
     void leave_guard_place(UnitCommand& cmd, SimState* sim);
-    /// Moho's CUnitGuardTask::UpdateGuardFollowMoveGoal, for a guard with a place.
+    /// Moho's CUnitGuardTask::UpdateGuardFollowMoveGoal, for a guard with a place or of a point.
     void set_guard_goal(UnitCommand& cmd, const Unit* guarded, SimContext& ctx);
     void walk_to_guard_place(UnitCommand& cmd, const Unit* guarded, SimContext& ctx);
     /// An order that walked toward its target lets the navigator go when it
@@ -3284,6 +3284,8 @@ private:
     bool guard_binds(const Unit& ward) const;
     /// What it guards if it binds it, else null.
     const Unit* bound_ward(const Unit* guarded) const;
+    /// Moho's CUnitGuardTask::ResolveGuardReferencePosition.
+    Vector3 guard_point_place(UnitCommand& cmd, SimContext& ctx);
     /// A guard's fight (Moho's guard task, GetBestEnemy and its Starting
     /// state): going home after one, or, every 6 ticks, an enemy within its
     /// GuardScanRadius taken on as an Attack ahead of the guard. The step,
@@ -3513,6 +3515,8 @@ private:
     void end_assist_move(SimContext& ctx);
     /// A cheat's DestroySelf order: the unit destroyed.
     OrderStep order_destroy_self(SimContext& ctx);
+    /// A KillSelf order: the unit killed, as its own instigator.
+    OrderStep order_kill_self(UnitCommand& cmd, SimContext& ctx);
     /// A SpecialAction order: its script hears OnSpecialAction(location), and
     /// the order ends (IAiCommandDispatchImpl, Moho's dispatch of it).
     OrderStep order_special_action(UnitCommand& cmd, SimContext& ctx);

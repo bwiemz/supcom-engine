@@ -557,12 +557,12 @@ bool Unit::ferry_fly(SimContext& ctx, const Vector3& to, bool through) {
     return going;
 }
 
-bool Unit::approach_update(SimContext& ctx) {
+bool Unit::approach_update(SimContext& ctx, f32 speed_cap) {
     if (navigator_.status() == Navigator::Status::WaitingForPath) {
         const Vector3 goal = navigator_.goal();
         set_path_goal(goal, ctx, false, navigator_.square());
     }
-    return nav_update();
+    return nav_update(speed_cap);
 }
 
 Vector3 Unit::build_place(const Vector3& site, f32 skirt_x, f32 skirt_z, SimContext& ctx) const {
@@ -718,7 +718,8 @@ void Unit::set_guard_goal(UnitCommand& cmd, const Unit* guarded, SimContext& ctx
         }
         leave_guard_place(cmd, ctx.sim);
     }
-    Vector3 goal = guard_place(cmd, guarded, ctx);
+    Vector3 goal =
+        guard_takes_place(guarded) ? guard_place(cmd, guarded, ctx) : guard_point_place(cmd, ctx);
     bool clamped = false;
     if (ctx.sim && ctx.terrain) {
         const MoveExclusion skirt = ward ? skirt_rect(*ward) : MoveExclusion{};
@@ -762,7 +763,7 @@ void Unit::walk_to_guard_place(UnitCommand& cmd, const Unit* guarded, SimContext
         if (!going || navigator_.goal().x != heading.x || navigator_.goal().z != heading.z) {
             air_move_task_made();
         }
-        approach_update(ctx);
+        approach_update(ctx, cmd.speed_cap);
     }
 }
 
@@ -899,7 +900,10 @@ void Unit::begin_order(UnitCommand& cmd, SimContext& ctx) {
             command_queue_.front().command_id != order) {
             return;
         }
-        take_formation_place(cmd, ctx, false);
+        // A REBUILDER guards from its own place (guard_place).
+        if (cmd.type != CommandType::Guard || !guard_takes_place(nullptr)) {
+            take_formation_place(cmd, ctx, false);
+        }
     }
     mobile_build_ended_ = false;
     // A move task hears only aborts made while it lives (~CUnitMoveTask unlinks its listener).
@@ -1031,6 +1035,7 @@ OrderStep Unit::run_order(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_ef
     case CommandType::Ferry: return order_ferry(cmd, ctx);
     case CommandType::WaitForFerry: return order_wait_for_ferry(cmd, ctx);
     case CommandType::DestroySelf: return order_destroy_self(ctx);
+    case CommandType::KillSelf: return order_kill_self(cmd, ctx);
     case CommandType::SpecialAction: return order_special_action(cmd, ctx);
     case CommandType::Pause: return order_pause(ctx.L);
     case CommandType::AssistMove: return order_assist_move(cmd, ctx);
@@ -1136,6 +1141,22 @@ OrderStep Unit::order_destroy_self(SimContext& ctx) {
     return OrderStep::Gone;
 }
 
+OrderStep Unit::order_kill_self(UnitCommand& cmd, SimContext& ctx) {
+    // IAiCommandDispatchImpl::KillSelf: Unit::Kill clears the queue itself before OnKilled; an
+    // order whose kill the script refused goes with the next dispatch.
+    const u32 order_id = cmd.command_id;
+    if (ctx.sim) {
+        ctx.sim->kill_unit(*this, "Damage", this);
+    }
+    if (order_step_ended() || dead()) {
+        return OrderStep::Gone;
+    }
+    if (still_heads(cmd, order_id)) {
+        command_queue_.pop_front();
+    }
+    return OrderStep::Next;
+}
+
 OrderStep Unit::order_pause(lua_State* L) {
     // IAiCommandDispatchImpl's UNITCOMMAND_Pause: SetPaused(!IsPaused()) as
     // the order comes up. It makes no task, so the order is done and the next
@@ -1174,17 +1195,47 @@ void Unit::settle_factory_move(UnitCommand& cmd, Vector3 dest, SimContext& ctx) 
     reserve_for_order(cmd.command_id, dest, ctx.sim);
 }
 
+namespace {
+
+/// CAiFormationInstance::CalcFormationSpeed for a guard's group: 0.85 of the group's speed, itself
+/// 0.85 of the least MaxSpeed of its surface units
+f32 guard_pace(const Unit& unit, const Formation* formation, const EntityRegistry& registry) {
+    f32 slowest = unit.max_speed();
+    if (formation) {
+        for (const EntityId id : formation->units) {
+            const Entity* e = registry.find(id);
+            if (!e || e->destroyed() || !e->is_unit()) {
+                continue;
+            }
+            const auto& u = static_cast<const Unit&>(*e);
+            if (!u.can_fly() && !u.is_dying()) {
+                slowest = std::min(slowest, u.max_speed());
+            }
+        }
+    }
+    return 0.85f * std::min(0.85f * slowest, unit.effective_speed());
+}
+
+} // namespace
+
 void Unit::take_formation_place(UnitCommand& cmd, SimContext& ctx, bool under_way) {
     const Formation* formation = ctx.sim->formation_of(cmd);
     if (cmd.type == CommandType::Attack) {
         cmd.has_slot = formation && formation->offsets.contains(entity_id());
         return;
     }
+    const bool placed = cmd.goal_prepared;
     const auto place = ctx.sim->formation_place(*this, cmd, under_way);
     cmd.goal_prepared = place.has_value();
     cmd.prepared_goal = place.value_or(cmd.target_pos);
     cmd.prepared_for = cmd.target_pos;
-    cmd.speed_cap = formation && cmd.form_move ? formation->pace : 0;
+    if (cmd.type != CommandType::Guard) {
+        cmd.speed_cap = formation && cmd.form_move ? formation->pace : 0;
+    } else if (can_fly()) {
+        cmd.speed_cap = 0;
+    } else if (formation || placed) {
+        cmd.speed_cap = guard_pace(*this, formation, ctx.registry);
+    }
     ctx.registry.bump_command_version(cmd.command_id);
 }
 
@@ -3323,6 +3374,26 @@ void Unit::walk_to(const Vector3& goal, SimContext& ctx) {
     nav_update();
 }
 
+Vector3 Unit::guard_point_place(UnitCommand& cmd, SimContext& ctx) {
+    if (takes_formation(cmd) && ctx.sim && !guard_takes_place(nullptr)) {
+        const auto place = ctx.sim->formation_place(*this, cmd, true);
+        if (place.has_value() != cmd.goal_prepared ||
+            (place && (place->x != cmd.prepared_goal.x || place->z != cmd.prepared_goal.z))) {
+            take_formation_place(cmd, ctx, true);
+        }
+        if (cmd.goal_prepared) {
+            return cmd.prepared_goal;
+        }
+    }
+    const OccupancyRect cell = footprint_rect(footprint(), cmd.target_pos.x, cmd.target_pos.z);
+    Vector3 at{static_cast<f32>(cell.x0 + cell.x1) * 0.5f, cmd.target_pos.y,
+               static_cast<f32>(cell.z0 + cell.z1) * 0.5f};
+    if (ctx.terrain) {
+        at.y = ctx.terrain->get_surface_height(at.x, at.z);
+    }
+    return at;
+}
+
 std::optional<OrderStep> Unit::guard_engage(UnitCommand& cmd, const Unit* guarded,
                                             const Vector3& ref, SimContext& ctx, bool& looks,
                                             bool task_out) {
@@ -3337,13 +3408,15 @@ std::optional<OrderStep> Unit::guard_engage(UnitCommand& cmd, const Unit* guarde
         if (cmd.patrol_scan > 0) {
             --cmd.patrol_scan;
             if (navigator_.busy()) {
-                approach_update(ctx);
+                approach_update(ctx, cmd.speed_cap);
             }
             return OrderStep::Hold;
         }
         cmd.patrol_scan = 5;
         const bool takes_place = guard_takes_place(guarded);
-        const Vector3 from = takes_place ? guard_place(cmd, guarded, ctx) : ref;
+        const Vector3 from = takes_place ? guard_place(cmd, guarded, ctx)
+                             : guarded   ? ref
+                                         : guard_point_place(cmd, ctx);
         const Unit* ward = bound_ward(guarded);
         const f32 size = ward ? std::max(ward->footprint_size_x(), ward->footprint_size_z()) : 1.0f;
         const f32 home = size + 0.5f * guard_scan_radius_;
@@ -3351,10 +3424,10 @@ std::optional<OrderStep> Unit::guard_engage(UnitCommand& cmd, const Unit* guarde
         const f32 dy = position().y - from.y;
         const f32 dz = position().z - from.z;
         if (dx * dx + dy * dy + dz * dz > home * home) {
-            if (takes_place) {
+            if (takes_place || !guarded) {
                 walk_to_guard_place(cmd, guarded, ctx);
             } else {
-                walk_to(ref, ctx);
+                walk_to(from, ctx);
             }
             return OrderStep::Hold;
         }
@@ -3413,7 +3486,9 @@ std::optional<OrderStep> Unit::guard_look(UnitCommand& cmd, const Unit* guarded,
                                                  ctx.sim, ctx.registry);
     }
     if (!enemy) return std::nullopt;
-    leave_guard_place(cmd, ctx.sim);
+    if (guard_takes_place(guarded)) {
+        leave_guard_place(cmd, ctx.sim);
+    }
     // Moho's SetEnemy: its attack task above the guard's, the fight
     // leashed to what it guards.
     UnitCommand attack;
@@ -3435,7 +3510,7 @@ std::optional<OrderStep> Unit::guard_look(UnitCommand& cmd, const Unit* guarded,
 
 OrderStep Unit::order_guard_point(UnitCommand& cmd, SimContext& ctx) {
     // A place to guard (IssueGuard at a position): Moho's guard task with
-    // no guarded unit, its reference the point.
+    // no guarded unit; it fights and finds work about the order's point (GuardedPos).
     bool looks = false;
     if (const auto step = guard_engage(cmd, nullptr, cmd.target_pos, ctx, looks)) {
         return *step;
@@ -3459,29 +3534,17 @@ OrderStep Unit::order_guard_point(UnitCommand& cmd, SimContext& ctx) {
     // A hovering aircraft with nothing to do flies as a winged one, hunting
     // round its point rather than hanging still (flies_winged_on_guard).
     if (flies_winged_on_guard(*this) && ctx.sim) {
-        follow_goal_set(cmd.target_pos);
+        const Vector3 place = guard_point_place(cmd, ctx);
+        follow_goal_set(place);
         navigator_.abort_move();
-        set_course({.kind = AirCourse::Kind::Winged,
-                    .at = ctx.sim->keep_motion_target(cmd.target_pos, army())});
+        set_course(
+            {.kind = AirCourse::Kind::Winged, .at = ctx.sim->keep_motion_target(place, army())});
         return OrderStep::Hold;
     }
-    if (guard_takes_place(nullptr)) {
-        if (looks) {
-            walk_to_guard_place(cmd, nullptr, ctx);
-        } else if (navigator_.busy()) {
-            nav_update();
-        }
-        return OrderStep::Hold;
-    }
-    const f32 dx = cmd.target_pos.x - position().x;
-    const f32 dz = cmd.target_pos.z - position().z;
-    if (dx * dx + dz * dz > 2.0f * 2.0f) {
-        walk_to(cmd.target_pos, ctx);
-    } else {
-        follow_goal_set(cmd.target_pos);
-        if (navigator_.is_moving()) {
-            navigator_.abort_move();
-        }
+    if (looks) {
+        walk_to_guard_place(cmd, nullptr, ctx);
+    } else if (navigator_.busy()) {
+        nav_update(cmd.speed_cap);
     }
     return OrderStep::Hold;
 }

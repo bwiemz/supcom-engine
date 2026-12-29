@@ -8367,8 +8367,11 @@ void test_death(TestContext& ctx) {
         end
         if table.getn(__osc_tank:GetCommandQueue()) ~= 0 then error('orders kept') end
     )");
+    (void)ctx.lua_state.do_string("IssueKillSelf({__osc_selfd})");
+    if (!tick_until(ctx, "the self-destruct order runs", 2, "__osc_selfd:IsDead()")) {
+        fail++;
+    }
     lua_check("Test 2: self-destruct kills through the script", R"(
-        IssueKillSelf({__osc_selfd})
         if not __osc_deaths.selfd.killed then error('OnKilled not called') end
         if not __osc_selfd:IsDead() then error('not dead') end
     )");

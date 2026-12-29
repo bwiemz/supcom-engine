@@ -306,8 +306,9 @@ void test_issue_checks(TestContext& ctx) {
     )")) {
         return;
     }
-    tick_until(ctx, "issue-checks-test: the ferry route sets its beacon", 60,
-               "GetArmyBrain('ARMY_1'):GetListOfUnits(categories.FERRYBEACON, false)[1] ~= nil");
+    tick_until(ctx, "issue-checks-test: the ferry route sets its beacon, and a KillSelf runs", 60,
+               "GetArmyBrain('ARMY_1'):GetListOfUnits(categories.FERRYBEACON, false)[1] ~= nil "
+               "and __ic_k1:IsDead()");
     if (!run(ctx, "the beacon",
              "__ic_beacon = GetArmyBrain('ARMY_1'):GetListOfUnits(categories.FERRYBEACON, "
              "false)[1]")) {
