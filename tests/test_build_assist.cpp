@@ -8,6 +8,7 @@
 #include "sim/lua_sim.hpp"
 #include "sim/manipulator.hpp"
 #include "sim/shield.hpp"
+#include "sim/sim_callback_queue.hpp"
 #include "sim/sim_state.hpp"
 #include "sim/unit.hpp"
 #include "sim/unit_command.hpp"
@@ -1583,6 +1584,64 @@ TEST_CASE("A guard's help that took over its target's work clears it as it ends,
         tick_until([&] { w.sim.tick(); }, "the help ends", 10, [&] { return !helps(); });
     }
     CHECK(occurrences(w.log(), "eng clears") == 1);
+}
+
+TEST_CASE("A repair order moved onto another unit goes on as the same task: its work stops with no "
+          "ClearWork, the work it took over, its flag and Repairing kept, its work progress back "
+          "to 0; Repairing goes as the task ends",
+          "[build][assist][enhance]") {
+    const bool builds = GENERATE(false, true);
+    CAPTURE(builds);
+    AssistSim w;
+    Unit* eng = enhancement_helper(w);
+    if (builds) {
+        w.site->set_is_being_built(true);
+        w.site->set_fraction_complete(0.1f);
+        w.site->set_health(10.0f);
+    } else {
+        works_on_enhancement(w, true);
+    }
+    auto o = std::make_unique<Unit>();
+    o->set_unit_id("site");
+    o->set_army(0);
+    o->set_position({10.0f, 0.0f, 20.0f});
+    o->set_max_health(100.0f);
+    o->set_health(50.0f);
+    Unit* other = o.get();
+    w.sim.entity_registry().register_entity(std::move(o));
+    w.bind(*other, nullptr);
+    eng->push_command(order(CommandType::Repair, *w.site, 1), true);
+    tick_until([&] { w.sim.tick(); }, "the work starts", 20,
+               [&] { return eng->is_repairing() || eng->is_building(); });
+    tick_until([&] { w.sim.tick(); }, "the work goes on", 5,
+               [&] { return eng->work_progress() > 0.0f; });
+    REQUIRE(eng->has_unit_state("Repairing"));
+    w.log();
+    eng->manipulators().front()->set_enabled(false);
+    eng->set_builder_on_target(false);
+    osc::sim::SimCallbackEntry cb;
+    cb.func_name = osc::sim::kSetCommandTargetCallback;
+    cb.args["Command"] = 1.0;
+    cb.args["Target"] = static_cast<double>(other->entity_id().key());
+    cb.unit_ids = {eng->entity_id()};
+    w.sim.submit_callback(cb);
+    w.sim.tick();
+    REQUIRE(eng->command_queue().front().target_id == other->entity_id());
+    CHECK_FALSE(eng->is_repairing());
+    CHECK_FALSE(eng->is_building());
+    const std::string heard = w.log();
+    CHECK(occurrences(heard, "eng stop") == 1);
+    CHECK(occurrences(heard, "eng clears") == 0);
+    CHECK(eng->has_unit_state("Repairing"));
+    CHECK(eng->repair_inherits_work() == !builds);
+    CHECK(eng->work_progress() == 0.0f);
+
+    osc::sim::SimContext ctx = w.sim.sim_context();
+    eng->clear_commands(ctx);
+    CHECK_FALSE(eng->has_unit_state("Repairing"));
+    if (!builds) {
+        CHECK(occurrences(w.log(), "eng clears") == 1);
+    }
 }
 
 TEST_CASE("A repair task that took over its target's work, replaced by another repair order before "
