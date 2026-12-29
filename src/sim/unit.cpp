@@ -6421,19 +6421,33 @@ void detach_manipulator_table(lua_State* L, Manipulator& m) {
     m.set_lua_table_ref(LUA_NOREF);
 }
 
-void wake_waiters(Manipulator& m, lua_State* L) {
-    if (!L || !m.has_waiting_thread()) {
-        return;
-    }
+ThreadManager* thread_manager(lua_State* L) {
     lua_pushstring(L, "osc_thread_mgr");
     lua_rawget(L, LUA_REGISTRYINDEX);
     auto* tmgr = static_cast<ThreadManager*>(lua_touserdata(L, -1));
     lua_pop(L, 1);
-    if (tmgr) {
-        auto* sim = get_sim(L);
-        if (sim) {
-            tmgr->wake(m, sim->tick_count());
-        }
+    return tmgr;
+}
+
+void wake_waiters(Manipulator& m, lua_State* L) {
+    if (!L || !m.has_waiting_thread()) {
+        return;
+    }
+    auto* tmgr = thread_manager(L);
+    auto* sim = get_sim(L);
+    if (tmgr && sim) {
+        tmgr->wake(m, sim->tick_count());
+    }
+    m.clear_waiting_thread();
+}
+
+/// Moho's ~CAniActor deletes a unit's manipulators; ~CTaskEvent destroys their waiting threads.
+void kill_waiters(Manipulator& m, lua_State* L) {
+    if (!L || !m.has_waiting_thread()) {
+        return;
+    }
+    if (auto* tmgr = thread_manager(L)) {
+        tmgr->kill_waiters(m);
     }
     m.clear_waiting_thread();
 }
@@ -6443,7 +6457,7 @@ void wake_waiters(Manipulator& m, lua_State* L) {
 void Unit::release_manipulators(lua_State* L) {
     manipulators_deferred_ = false;
     for (auto& m : manipulators_) {
-        wake_waiters(*m, L);
+        kill_waiters(*m, L);
         detach_manipulator_table(L, *m);
     }
     manipulators_.clear();
