@@ -1364,6 +1364,50 @@ TEST_CASE("With Moho pathing a tank given a new move brakes at its new path's fi
     CHECK(nav.through_target() == !continued);
 }
 
+TEST_CASE("An attack's end aborts its unit's move, whether it drives or already brakes",
+          "[pathing]") {
+    const bool braking = GENERATE(false, true);
+    INFO("braking: " << braking);
+    World w(true);
+    Unit* tank = w.make("tank", 20.5f, 30.5f);
+    Unit* other = w.make("tank", 60.5f, 60.5f);
+    w.sim.tick();
+    osc::sim::UnitCommand go;
+    go.type = osc::sim::CommandType::Move;
+    go.target_pos = {80.5f, 10.0f, 30.5f};
+    go.command_id = 1;
+    tank->push_command(go, true);
+    const osc::sim::Navigator& nav = tank->navigator();
+    for (int t = 0; t < 40 && tank->motion_horz() != Unit::MotionHorz::TopSpeed; ++t) {
+        w.sim.tick();
+    }
+    REQUIRE(tank->motion_horz() == Unit::MotionHorz::TopSpeed);
+    osc::u32 id = 1;
+    const auto attack = [&] {
+        osc::sim::UnitCommand c;
+        c.type = osc::sim::CommandType::Attack;
+        c.target_id = other->entity_id();
+        c.target_pos = other->position();
+        c.command_id = ++id;
+        tank->push_command(c, true);
+        w.sim.tick();
+        REQUIRE(tank->command_queue().empty());
+    };
+    attack();
+    REQUIRE_FALSE(nav.busy());
+    REQUIRE(nav.has_spline());
+    const size_t fresh = nav.spline().current();
+    if (braking) {
+        for (int t = 0; t < 3; ++t) {
+            w.sim.tick();
+        }
+        REQUIRE(nav.has_spline());
+        REQUIRE(nav.spline().current() > fresh);
+        attack();
+    }
+    CHECK(nav.spline().current() == fresh);
+}
+
 TEST_CASE("A move whose navigator aborts ends as Moho's move task hears AINAVEVENT_Aborted",
           "[pathing]") {
     const bool moho = GENERATE(false, true);

@@ -50,6 +50,7 @@ struct SimContext;
 struct StructureSite;
 class ArmyBrain;
 class EntityRegistry;
+struct ReconBlip;
 class SimRandom;
 class SimState;
 
@@ -3167,6 +3168,12 @@ private:
     void release_navigator() {
         if (navigator_.busy()) abort_move();
     }
+    /// ~CUnitAttackTargetTask: its navigator's AbortMove, busy or not.
+    void end_attack_task() {
+        if (is_mobile()) {
+            abort_move();
+        }
+    }
 
     bool attached() const;
     void take_attached_step(f64 dt, SimContext& ctx);
@@ -3248,6 +3255,15 @@ private:
     OrderStep order_attack(UnitCommand& cmd, SimContext& ctx);
     /// An Attack with no target unit: at a point on the ground.
     OrderStep order_attack_ground(UnitCommand& cmd, SimContext& ctx);
+    /// `behind`: the unit still behind the lost target, if any.
+    OrderStep order_attack_lost(UnitCommand& cmd, const Unit* behind, const ReconBlip* blip,
+                                bool mobile_target, SimContext& ctx);
+    /// CAiTarget::GetTargetPosGun for an attack's target, while it has one.
+    std::optional<Vector3> attack_aim(const UnitCommand& cmd, const SimContext& ctx) const;
+    /// The attack task's back-off from a target too close (TaskTick's Starting state).
+    void back_off(UnitCommand& cmd, const Entity& target, SimContext& ctx);
+    /// CUnitAttackTargetTask::SetWeaponGoal
+    void set_weapon_goal(const Weapon& weapon, f32 x, f32 z, f32 y, SimContext& ctx);
     bool attack_completes(UnitCommand& cmd, bool taken, SimContext& ctx);
     void face_attacked(UnitCommand& cmd, const Vector3& at);
     /// Reach the site, start the structure, build it.
