@@ -1364,7 +1364,8 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
         (!air_flight_ || air_flight_->landing.phase == LandPhase::None) && !factory_assist_build_ &&
         (!structure_cold_ || structure_cold_->assist_pending_bp.empty()) &&
         !(build_target_id_ && build_released_with_order_) && !awaits_rebuild() &&
-        !is_reclaiming() && !is_repairing() && !is_capturing() && !silo_assist_id_) {
+        !is_reclaiming() && !is_repairing() && !repair_inherits_work() && !is_capturing() &&
+        !silo_assist_id_) {
         return true;
     }
     // An attack order taken away (cleared, replaced, removed): its task's end.
@@ -1503,6 +1504,13 @@ bool Unit::end_gone_tasks(SimContext& ctx) {
         }
         head = command_queue_.empty() ? nullptr : &command_queue_.front(); // scripts ran
     }
+    if (repair_inherits_work() && !(head && head->type == CommandType::Repair)) {
+        clear_inherited_work(ctx.L);
+        if (order_step_ended()) {
+            return false;
+        }
+        head = command_queue_.empty() ? nullptr : &command_queue_.front();
+    }
     if (is_capturing() && !(head && head->type == CommandType::Capture)) {
         stop_capturing(ctx.L, ctx.registry);
         if (order_step_ended()) {
@@ -1602,8 +1610,9 @@ void Unit::tick_commands(f64 dt, SimContext& ctx) {
         !attack_task_ && !teleporting_ && !overcharge_armed_ &&
         (unit_state_bits_ & kIdleGoneStateMask) == 0 && sacrifice_order_ == 0 &&
         !has_script_task() && retrieve_phase_ == RetrievePhase::None && !factory_assist_build_ &&
-        !build_target_id_ && !awaits_rebuild() && !repair_target_id_ && !reclaim_target_id_ &&
-        !capture_target_id_ && !stepping_aside_ && !silo_assist_id_ && !has_manual_fire_weapon_) {
+        !build_target_id_ && !awaits_rebuild() && !repair_target_id_ && !repair_inherits_work() &&
+        !reclaim_target_id_ && !capture_target_id_ && !stepping_aside_ && !silo_assist_id_ &&
+        !has_manual_fire_weapon_) {
         arm_awaited_ = false;
         silo_assist_renewed_ = false;
         return;
@@ -3487,6 +3496,25 @@ bool Unit::upgrades() const {
            has_unit_state("Upgrading");
 }
 
+void Unit::inherit_work(Unit& target, lua_State* L) {
+    clear_inherited_work(L);
+    const bool inherits = target.enhances();
+    if (inherits || structure_cold_) {
+        ensure_structure_cold().repair_inherits_work = inherits;
+    }
+    if (inherits) {
+        call_lua_method_with_entity(L, "InheritWork", &target);
+    }
+}
+
+void Unit::clear_inherited_work(lua_State* L) {
+    if (!repair_inherits_work()) {
+        return;
+    }
+    structure_cold_->repair_inherits_work = false;
+    call_lua_method(L, "ClearWork");
+}
+
 bool Unit::take_on_repair(const Unit& target, lua_State* L) {
     const BuildEconomy costs = blueprint_build_economy(L, target.unit_id());
     if (costs.time <= 0) {
@@ -3496,7 +3524,6 @@ bool Unit::take_on_repair(const Unit& target, lua_State* L) {
     sc.repair_build_time = costs.time;
     sc.repair_cost_mass = costs.mass;
     sc.repair_cost_energy = costs.energy;
-    sc.repair_inherits_work = target.enhances();
     repair_target_id_ = target.entity_id();
     auto& ec = economy();
     ec.consumption_mass = costs.mass * static_cast<f64>(build_rate_) / costs.time;

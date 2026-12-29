@@ -1476,6 +1476,10 @@ public:
     bool repair_inherits_work() const {
         return structure_cold_ && structure_cold_->repair_inherits_work;
     }
+    /// Moho's CUnitRepairTask constructor (CUnitRepairTask.cpp).
+    void inherit_work(Unit& target, lua_State* L);
+    /// ~CUnitRepairTask's ClearWork for a task that took over its target's work.
+    void clear_inherited_work(lua_State* L);
     bool start_repair(const UnitCommand& cmd, EntityRegistry& registry, lua_State* L);
     /// The repair of `target` under way, its costs asked for; false for one that takes no time.
     bool take_on_repair(const Unit& target, lua_State* L);
