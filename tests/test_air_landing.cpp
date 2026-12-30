@@ -2012,3 +2012,38 @@ TEST_CASE("Units of one ferry wait with a formation, dragged to another beacon, 
         CHECK(off < 20.0f);
     }
 }
+
+TEST_CASE("An AssistMove's transport flies its last leg to where its order first sent it, or to "
+          "where the order is dragged on that leg",
+          "[air_landing][transport]") {
+    const bool on_leg = GENERATE(false, true);
+    CAPTURE(on_leg);
+    Boarding w;
+    Unit& ferry = w.make("ferry", "ferry", 20.0f, 64.0f);
+    ferry.add_command_cap("RULEUCC_Transport");
+    Unit& tank = w.make("tank", "tank", 97.5f, 64.5f);
+    osc::sim::UnitCommand order;
+    order.type = osc::sim::CommandType::AssistMove;
+    order.target_pos = {100.5f, 10.0f, 64.5f};
+    w.sim.number_command(order);
+    tank.push_command(order, true);
+    ferry.push_command(order, true);
+    const u32 id = order.command_id;
+    w.sim.tick();
+    if (!on_leg) {
+        drag(w, ferry, id, 101.5f, 64.5f);
+    }
+    tick_until([&] { w.sim.tick(); }, "the transport sets off on its last leg", 60,
+               [&] {
+                   return !ferry.command_queue().empty() &&
+                          ferry.command_queue().front().assist_phase ==
+                              osc::sim::AssistPhase::Finishing &&
+                          ferry.navigator().busy();
+               });
+    if (on_leg) {
+        drag(w, ferry, id, 101.5f, 64.5f);
+    }
+    w.sim.tick();
+    CHECK(std::abs(ferry.navigator().goal().x - (on_leg ? 101.5f : 100.5f)) < 0.25f);
+    CHECK(std::abs(ferry.navigator().goal().z - 64.5f) < 0.25f);
+}

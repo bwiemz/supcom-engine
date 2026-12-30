@@ -1327,6 +1327,10 @@ void Unit::drop_landing_for_goal(SimState* sim) {
 }
 
 OrderStep Unit::order_move(UnitCommand& cmd, SimContext& ctx) {
+    return order_move_to(cmd, move_goal(cmd, ctx), ctx);
+}
+
+OrderStep Unit::order_move_to(UnitCommand& cmd, const Vector3& goal, SimContext& ctx) {
     // Moho's move task hears AINAVEVENT_Aborted as a failure: the order ends.
     if (aborted_command_ != 0 && cmd.command_id == aborted_command_) {
         aborted_command_ = 0;
@@ -1337,7 +1341,6 @@ OrderStep Unit::order_move(UnitCommand& cmd, SimContext& ctx) {
         abort_move();
         return OrderStep::Next;
     }
-    const Vector3 goal = move_goal(cmd, ctx);
     const bool task_made = is_air_unit() && !std::exchange(cmd.approached, true);
     if (task_made) {
         drop_landing_for_goal(ctx.sim);

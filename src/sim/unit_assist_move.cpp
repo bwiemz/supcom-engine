@@ -73,6 +73,7 @@ OrderStep Unit::order_assist_move(UnitCommand& cmd, SimContext& ctx) {
             // CUnitAssistMoveTask's constructor: UNITSTATE_AssistMoving, and
             // done at once without a transport's AI.
             set_unit_state("AssistMoving", true);
+            cmd.prepared_goal = cmd.target_pos;
             if (!has_transport_ai()) {
                 command_queue_.pop_front();
                 end_assist_move(ctx);
@@ -151,6 +152,7 @@ OrderStep Unit::order_assist_transport(UnitCommand& cmd, SimContext& ctx) {
             // goal (TASKSTATE_Starting, TASKSTATE_Processing).
             if (cargo_ids().empty()) {
                 cmd.assist_phase = AssistPhase::Finishing;
+                cmd.prepared_for = cmd.target_pos;
                 // Its own pickups' stops are not the move's failure.
                 if (aborted_command_ == order_id) aborted_command_ = 0;
             } else {
@@ -229,9 +231,14 @@ OrderStep Unit::order_assist_transport(UnitCommand& cmd, SimContext& ctx) {
             continue;
         }
         case AssistPhase::Finishing: {
-            // IssueMoveTaskAndComplete: to the goal, and the order is done
+            // IssueMoveTaskAndComplete: to the goal the task was made with (mMoveGoal), or where
+            // the order is moved to as it goes (its move task hears that), and the order is done
             // there.
-            const OrderStep step = order_move(cmd, ctx);
+            if (cmd.target_pos.x != cmd.prepared_for.x || cmd.target_pos.z != cmd.prepared_for.z) {
+                cmd.prepared_goal = cmd.target_pos;
+                cmd.prepared_for = cmd.target_pos;
+            }
+            const OrderStep step = order_move_to(cmd, cmd.prepared_goal, ctx);
             if (step != OrderStep::Next) return step;
             end_assist_move(ctx);
             return order_step_ended() ? OrderStep::Gone : OrderStep::Next;

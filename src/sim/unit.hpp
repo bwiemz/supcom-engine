@@ -3244,6 +3244,8 @@ private:
     OrderStep run_order(UnitCommand& cmd, f64 dt, SimContext& ctx, f32 econ_eff);
     OrderStep order_stop(lua_State* L);
     OrderStep order_move(UnitCommand& cmd, SimContext& ctx);
+    /// A move task's tick, to `goal`: the order ends once its unit is there.
+    OrderStep order_move_to(UnitCommand& cmd, const Vector3& goal, SimContext& ctx);
     /// Close to the best weapon's range of the target, and stay on it.
     OrderStep order_attack(UnitCommand& cmd, SimContext& ctx);
     /// An Attack with no target unit: at a point on the ground.
