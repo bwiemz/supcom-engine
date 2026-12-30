@@ -559,6 +559,15 @@ void notify_kill(lua_State* L, sim::EntityRegistry& registry, sim::EntityId id) 
 
 } // namespace
 
+// Moho's cfunc_EntityKillL hands Kill an instigator only if it has an army.
+static void drop_armyless_instigator(lua_State* L) {
+    const sim::Entity* by = check_entity(L, 2);
+    if (!by || by->army() < 0) {
+        lua_pushnil(L);
+        lua_replace(L, 2);
+    }
+}
+
 // Moho's IsWithinPlayableRectOrNotCommander.
 static bool refusal_holds(const sim::SimState* sim, const sim::Unit& unit) {
     static const sim::CategoryName kCommand{"COMMAND"};
@@ -612,6 +621,7 @@ static void unit_kill(lua_State* L, sim::Unit& unit) {
         return;
     }
     lua_settop(L, 4); // self, instigator, damageType, excessDamageRatio
+    drop_armyless_instigator(L);
     // Moho's cfunc_EntityKillL: a bare Kill() is (nil, '', 0)
     if (lua_type(L, 3) != LUA_TSTRING) {
         lua_pushstring(L, "");
@@ -1566,6 +1576,7 @@ static int prop_Kill(lua_State* L) {
         return 0;
     }
     lua_settop(L, 4);
+    drop_armyless_instigator(L);
     lua_pushstring(L, "OnKilled");
     lua_gettable(L, 1);
     const bool scripted = lua_isfunction(L, -1);
