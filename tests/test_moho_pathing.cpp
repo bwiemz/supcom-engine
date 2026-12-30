@@ -41,6 +41,7 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <functional>
 #include <memory>
@@ -2353,4 +2354,235 @@ TEST_CASE("A ferry order that ends for want of a beacon stops its transport",
     CHECK(carrier.position().x < at.x + kBrakingRoom);
     CHECK((carrier.position().x > at.x) == moving);
     CHECK_FALSE(carrier.moved_last_tick());
+}
+
+namespace {
+
+/// Whether a tick's coasting takes `u`, put at (x, z) with a velocity of (dx, dz) a tick, off its
+/// place.
+bool steps(World& w, Unit& u, f32 x, f32 z, f32 dx, f32 dz) {
+    u.set_position({x, u.position().y, z});
+    u.place_now();
+    u.set_motion_velocity({dx, 0.0f, dz});
+    w.sim.tick();
+    return u.position().x != x || u.position().z != z;
+}
+
+void add_two_cell_tank(World& w) {
+    w.store.add_footprint_class(land_class(2, "Vehicle2x2"));
+    w.add_blueprint("tank2", "{BlueprintId = 'tank2', Categories = {'LAND', 'MOBILE'},"
+                             " Defense = {MaxHealth = 100}, Footprint = {SizeX = 2, SizeZ = 2},"
+                             " Physics = {MotionType = 'RULEUMT_Land', MaxSpeed = 4,"
+                             "  MaxAcceleration = 4, MaxBrake = 4, TurnRate = 180,"
+                             "  TurnRadius = 0}}");
+}
+
+} // namespace
+
+TEST_CASE("No step takes a unit into the map's last row or column, one cell wide or two",
+          "[moho_pathing][fit]") {
+    World w(true);
+    add_two_cell_tank(w);
+    Unit& one = *w.make("tank", 60.5f, 20.5f);
+    Unit& two = *w.make("tank2", 60.0f, 40.0f);
+    // Its corners reach the last cell, 127, once its first cell is 127, or 126 for a two-cell one.
+    CHECK(steps(w, one, 126.5f, 60.5f, 0.3f, 0.0f));
+    CHECK_FALSE(steps(w, one, 126.9f, 60.5f, 0.3f, 0.0f));
+    CHECK(steps(w, one, 60.5f, 126.5f, 0.0f, 0.3f));
+    CHECK_FALSE(steps(w, one, 60.5f, 126.9f, 0.0f, 0.3f));
+    CHECK(steps(w, two, 126.0f, 60.0f, 0.3f, 0.0f));
+    CHECK_FALSE(steps(w, two, 126.4f, 60.0f, 0.3f, 0.0f));
+    CHECK(steps(w, two, 90.0f, 126.0f, 0.0f, 0.3f));
+    CHECK_FALSE(steps(w, two, 90.0f, 126.4f, 0.0f, 0.3f));
+    // SFootprint::FitsAt still asks a single cell's own ground alone.
+    CHECK(w.sim.footprint_fits_at(one.footprint(), 127.5f, 60.5f) != 0);
+    CHECK(w.sim.footprint_fits_at(one.footprint(), 60.5f, 127.5f) != 0);
+    CHECK(w.sim.footprint_fits_at(two.footprint(), 127.0f, 60.0f) == 0);
+}
+
+TEST_CASE("A step beside blocking ground is refused where a corner of the unit's cells touches it",
+          "[moho_pathing][fit]") {
+    World w(true);
+    add_two_cell_tank(w);
+    std::vector<u8> types(static_cast<size_t>(kMap) * kMap, 1);
+    types[static_cast<size_t>(60) * kMap + 60] = 7;
+    std::array<bool, 256> blocking{};
+    blocking[7] = true;
+    auto terrain = flat_terrain();
+    terrain->set_terrain_types(std::move(types));
+    terrain->set_blocking_types(blocking);
+    w.sim.set_terrain(std::move(terrain));
+    w.sim.build_pathfinding_grid();
+    Unit& one = *w.make("tank", 20.5f, 20.5f);
+    Unit& two = *w.make("tank2", 20.0f, 40.0f);
+    const osc::blueprints::Footprint& cell = one.footprint();
+    CHECK_FALSE(steps(w, one, 58.9f, 60.5f, 0.3f, 0.0f));
+    CHECK_FALSE(steps(w, one, 60.5f, 58.9f, 0.0f, 0.3f));
+    CHECK_FALSE(steps(w, one, 58.9f, 59.5f, 0.3f, 0.0f));
+    CHECK(steps(w, one, 57.9f, 60.5f, 0.3f, 0.0f));
+    CHECK(steps(w, one, 58.9f, 61.5f, 0.3f, 0.0f));
+    CHECK_FALSE(steps(w, two, 58.4f, 60.0f, 0.3f, 0.0f));
+    CHECK(steps(w, two, 57.4f, 60.0f, 0.3f, 0.0f));
+    CHECK(w.sim.footprint_fits_at(cell, 59.5f, 60.5f) != 0);
+    CHECK(w.sim.footprint_fits_at(cell, 60.5f, 60.5f) == 0);
+}
+
+TEST_CASE("A step out of the playable area is refused but for an army that ignores it",
+          "[moho_pathing][fit][playable]") {
+    const bool whole_map = GENERATE(true, false);
+    INFO((whole_map ? "whole map" : "playable area"));
+    World w(true);
+    w.sim.set_playable_rect(8.0f, 8.0f, 64.0f, 64.0f);
+    w.sim.get_army(0)->set_use_whole_map(whole_map);
+    Unit& tank = *w.make("tank", 30.5f, 30.5f);
+    CHECK(steps(w, tank, 63.7f, 30.5f, 0.3f, 0.0f));
+    CHECK(steps(w, tank, 63.9f, 30.5f, 0.3f, 0.0f) == whole_map);
+    CHECK(steps(w, tank, 30.5f, 63.9f, 0.0f, 0.3f) == whole_map);
+    CHECK(steps(w, tank, 8.1f, 30.5f, -0.3f, 0.0f) == whole_map);
+    CHECK(steps(w, tank, 30.5f, 8.1f, 0.0f, -0.3f) == whole_map);
+    CHECK(steps(w, tank, 70.5f, 30.5f, 0.3f, 0.0f));
+}
+
+TEST_CASE("Water a structure holds stops a surfaced sub, not a submerged one",
+          "[moho_pathing][fit]") {
+    const auto [layer, held, goes] = GENERATE(table<const char*, bool, bool>(
+        {{"Water", true, false}, {"Water", false, true}, {"Sub", true, true}}));
+    INFO(layer << (held ? ", a held cell" : ", a free one"));
+    World w(true);
+    osc::map::Heightmap hm(kMap, kMap, 1.0f / 128.0f,
+                           std::vector<osc::u16>(static_cast<size_t>(kMap + 1) * (kMap + 1), 1280));
+    w.sim.set_terrain(std::make_unique<osc::map::Terrain>(std::move(hm), 20.0f, true));
+    NamedFootprint dives = land_class(1, "Sub1x1");
+    dives.caps = oc::kWater | oc::kSub;
+    dives.min_water_depth = 1.5f;
+    dives.max_slope = 0.0f;
+    w.store.add_footprint_class(dives);
+    w.sim.build_pathfinding_grid();
+    w.add_blueprint("sub", "{BlueprintId = 'sub', Categories = {'NAVAL', 'MOBILE'},"
+                           " Defense = {MaxHealth = 100}, Footprint = {SizeX = 1, SizeZ = 1},"
+                           " Physics = {MotionType = 'RULEUMT_SurfacingSub', MaxSpeed = 4,"
+                           "  MaxAcceleration = 4, MaxBrake = 4, TurnRate = 180,"
+                           "  TurnRadius = 0}}");
+    Unit& sub = *w.make("sub", 20.5f, 60.5f);
+    REQUIRE(sub.footprint().caps == (oc::kWater | oc::kSub));
+    sub.set_layer(layer);
+    if (held) {
+        w.sim.occupy_cells(oc::kWater, {31, 59, 33, 62}, true);
+    }
+    CHECK(steps(w, sub, 30.9f, 60.5f, 0.3f, 0.0f) == goes);
+    CHECK(sub.layer() == layer);
+}
+
+TEST_CASE("A tank driving at the playable area's edge stops inside it",
+          "[moho_pathing][fit][playable]") {
+    const bool whole_map = GENERATE(true, false);
+    INFO((whole_map ? "whole map" : "playable area"));
+    World w(true);
+    Unit& tank = *w.make("tank", 50.5f, 30.5f);
+    World::move(tank, 90.5f, 30.5f);
+    for (int t = 0; t < 10; ++t) {
+        w.sim.tick();
+    }
+    // The area shrinks under the drive, whose spline runs out of it.
+    w.sim.set_playable_rect(0.0f, 0.0f, 56.0f, 64.0f);
+    w.sim.get_army(0)->set_use_whole_map(whole_map);
+    REQUIRE(tank.position().x < 56.0f);
+    f32 furthest = 0.0f;
+    for (int t = 0; t < 40; ++t) {
+        w.sim.tick();
+        furthest = std::max(furthest, tank.position().x);
+    }
+    CHECK((furthest > 56.0f) == whole_map);
+}
+
+TEST_CASE("A tank braking after its orders are cleared stops inside the playable area's edge",
+          "[moho_pathing][fit][playable]") {
+    const bool whole_map = GENERATE(true, false);
+    INFO((whole_map ? "whole map" : "playable area"));
+    World w(true);
+    Unit& tank = *w.make("tank", 20.5f, 30.5f);
+    World::move(tank, 90.5f, 30.5f);
+    const f32 edge = 40.0f;
+    tick_until([&] { w.sim.tick(); }, "the tank comes up to the edge", 100,
+               [&] { return tank.position().x > edge - 0.45f; });
+    REQUIRE(tank.position().x < edge);
+    w.sim.set_playable_rect(0.0f, 0.0f, edge, 64.0f);
+    w.sim.get_army(0)->set_use_whole_map(whole_map);
+    tank.clear_commands();
+    f32 furthest = 0.0f;
+    for (int t = 0; t < 20; ++t) {
+        w.sim.tick();
+        furthest = std::max(furthest, tank.position().x);
+    }
+    CHECK((furthest > edge) == whole_map);
+}
+
+TEST_CASE("Tanks refused at the playable area's edge step the same with the worker pool and "
+          "without it, as a script lifts it and sets it",
+          "[moho_pathing][fit][parallel]") {
+    same_with_and_without_the_pool(60, [](World& w) {
+        REQUIRE(w.state
+                    .do_string("Plain.OnMotionHorzEventChange = function(self, new, old)"
+                               " lifted = not lifted"
+                               " SetIgnorePlayableRect('ARMY_1', lifted) end")
+                    .ok());
+        for (int i = 0; i < 80; ++i) {
+            const f32 z = 10.5f + static_cast<f32>(i);
+            World::move(*w.make("tank", 50.5f - static_cast<f32>(i % 7), z), 90.5f, z);
+        }
+        for (int t = 0; t < 5; ++t) {
+            w.sim.tick();
+        }
+        w.sim.set_playable_rect(0.0f, 0.0f, 56.0f, 128.0f);
+    });
+}
+
+namespace {
+
+void block_cells(World& w, const std::function<bool(u32, u32)>& blocked) {
+    std::vector<u8> types(static_cast<size_t>(kMap) * kMap, 1);
+    for (u32 z = 0; z < kMap; ++z) {
+        for (u32 x = 0; x < kMap; ++x) {
+            if (blocked(x, z)) {
+                types[static_cast<size_t>(z) * kMap + x] = 7;
+            }
+        }
+    }
+    std::array<bool, 256> blocking{};
+    blocking[7] = true;
+    auto terrain = flat_terrain();
+    terrain->set_terrain_types(std::move(types));
+    terrain->set_blocking_types(blocking);
+    w.sim.set_terrain(std::move(terrain));
+    w.sim.build_pathfinding_grid();
+}
+
+} // namespace
+
+TEST_CASE("A one-cell tank goes round the end of a wall of blocking ground",
+          "[moho_pathing][fit][path]") {
+    World w(true);
+    block_cells(w, [](u32 x, u32 z) { return x == 60 && z < 100; });
+    Unit& tank = *w.make("tank", 40.5f, 50.5f);
+    World::move(tank, 80.5f, 50.5f);
+    int ticks = 0;
+    w.run(tank, "the tank's move ends", 600, ticks);
+    CHECK(tank.position().x == Catch::Approx(80.5f).margin(1.0f));
+    CHECK(tank.position().z == Catch::Approx(50.5f).margin(1.0f));
+}
+
+TEST_CASE("A one-cell tank passes a gap in a wall of blocking ground two cells wide, not one",
+          "[moho_pathing][fit][path]") {
+    const u32 gap = GENERATE(1u, 2u);
+    INFO("a gap " << gap << " wide");
+    World w(true);
+    block_cells(w, [gap](u32 x, u32 z) { return x == 60 && (z < 50 || z >= 50 + gap); });
+    Unit& tank = *w.make("tank", 40.5f, 50.5f);
+    World::move(tank, 80.5f, 50.5f);
+    f32 furthest = 0.0f;
+    for (int t = 0; t < 400 && !tank.command_queue().empty(); ++t) {
+        w.sim.tick();
+        furthest = std::max(furthest, tank.position().x);
+    }
+    CHECK((furthest > 61.0f) == (gap == 2));
 }

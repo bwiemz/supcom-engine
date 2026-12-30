@@ -42,7 +42,7 @@ private:
 
 /// The footprint test along a line (Moho's IsFootprintClearAlongCellLine):
 /// each cell the line from `from` to `to` crosses, both displaced by the
-/// same point inside their cell, must take `fp` (map_caps then
+/// same point inside their cell, must take `fp` (mobile_caps then
 /// footprint_fits, SUB dropped on the Water layer). The first cell is
 /// always tested.
 bool footprint_clear_along_line(const blueprints::Footprint& fp, bool on_water,

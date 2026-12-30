@@ -2437,8 +2437,8 @@ bool Unit::motion_tick(f64 dt, SimContext& ctx) {
         // is pushed back toward where it was.
         const Vector3& now = pending_position();
         if (moho && (now.x != was.x || now.z != was.z) &&
-            ctx.sim->footprint_fits_at(footprint(), now.x, now.z) == 0 &&
-            ctx.sim->footprint_fits_at(footprint(), was.x, was.z) != 0) {
+            ctx.sim->unit_wont_fit_at(*this, now.x, now.z) &&
+            !ctx.sim->unit_wont_fit_at(*this, was.x, was.z)) {
             Vector3 back{was.x - now.x, 0, was.z - now.z};
             set_position(was);
             set_orientation(facing);

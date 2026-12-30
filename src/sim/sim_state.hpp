@@ -288,10 +288,13 @@ public:
     void reserve_ground(const OccupancyRect& r, bool reserved) { occupancy_.reserve(r, reserved); }
     /// Where `army`'s units may go: the playable area (the whole map without
     /// one, or for an army that may go anywhere when `whole_map_if_allowed`).
-    OccupancyRect move_bounds(i32 army, bool whole_map_if_allowed = true);
+    OccupancyRect move_bounds(i32 army, bool whole_map_if_allowed = true) const;
+    MoveArea move_area(i32 army) const;
     /// The caps footprint `fp` has centred at (wx, wz): Moho's
     /// SFootprint::FitsAt (OCCUPY_FootprintFits). None without a map.
     u8 footprint_fits_at(const blueprints::Footprint& fp, f32 wx, f32 wz) const;
+    /// Moho's UnitWontFitAt. Read-only: the drive's prepass calls it on worker threads.
+    bool unit_wont_fit_at(const Unit& unit, f32 x, f32 z) const;
 
     /// Run the entity's script OnDestroy, once (see
     /// Entity::script_destroy_notified). Both removal paths call it before
@@ -405,6 +408,7 @@ public:
     /// Moho's CArmyImpl::GenerateArmyStart, which its constructor runs for every army.
     void generate_army_start(ArmyBrain& brain);
     ArmyBrain* get_army(i32 index);
+    const ArmyBrain* get_army(i32 index) const;
     ArmyBrain* get_army_by_name(const std::string& name);
     size_t army_count() const { return armies_.size(); }
 

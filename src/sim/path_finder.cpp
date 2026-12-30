@@ -61,9 +61,10 @@ void PathFinder::set_goal(const NavGoal& goal) {
             if (x != r.x0 && x != r.x1 && z != r.z0 && z != r.z1) {
                 continue;
             }
-            u8 caps = world_.caps_cache
-                          ? world_.caps_cache->lookup(footprint_, *world_.terrain, x, z)
-                          : map_caps(footprint_, *world_.terrain, x, z);
+            u8 caps = mobile_caps(footprint_, *world_.terrain, x, z,
+                                  world_.caps_cache
+                                      ? world_.caps_cache->lookup(footprint_, *world_.terrain, x, z)
+                                      : map_caps(footprint_, *world_.terrain, x, z));
             if (on_water_) {
                 caps = static_cast<u8>(caps & ~blueprints::occupancy::kSub);
             }
@@ -169,6 +170,7 @@ bool PathFinder::can_traverse_fast(Cell c, const TraverseCache& cache) const {
                       : (world_.caps_cache
                              ? world_.caps_cache->lookup(footprint_, *world_.terrain, c.x, c.z)
                              : map_caps(footprint_, *world_.terrain, c.x, c.z));
+        caps = mobile_caps(footprint_, *world_.terrain, c.x, c.z, caps);
         if (on_water_) caps = static_cast<u8>(caps & ~blueprints::occupancy::kSub);
         if (footprint_fits(footprint_, *world_.terrain, *world_.grid, c.x, c.z, caps) == 0)
             ok = false;
@@ -187,9 +189,10 @@ bool PathFinder::can_traverse_fast(Cell c, const TraverseCache& cache) const {
 
 bool PathFinder::can_traverse(Cell c) const {
     if (has_occupancy_mask_ && world_.terrain && world_.grid) {
-        u8 caps = world_.caps_cache
-                      ? world_.caps_cache->lookup(footprint_, *world_.terrain, c.x, c.z)
-                      : map_caps(footprint_, *world_.terrain, c.x, c.z);
+        u8 caps = mobile_caps(footprint_, *world_.terrain, c.x, c.z,
+                              world_.caps_cache
+                                  ? world_.caps_cache->lookup(footprint_, *world_.terrain, c.x, c.z)
+                                  : map_caps(footprint_, *world_.terrain, c.x, c.z));
         if (on_water_) caps = static_cast<u8>(caps & ~blueprints::occupancy::kSub);
         if (footprint_fits(footprint_, *world_.terrain, *world_.grid, c.x, c.z, caps) == 0)
             return false;
